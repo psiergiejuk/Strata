@@ -1027,6 +1027,7 @@ class _LowerState:
         self.rodata: list[dict[str, Any]] = []
         self.simd_diagnostics: list[dict[str, Any]] = []
         self.needs_print_i64: bool = False
+        self.needs_print_i64_nonl: bool = False
         self.needs_read_to: bool = False
         self.label_counter = 0
         self.loop_stack: list[tuple[str, str]] = []
@@ -1366,8 +1367,6 @@ class _LowerState:
             _emit_store_var(self.var_regs[stmt["len_name"]], "r10", span, tags, self.instructions)
         elif kind == "SysWriteSlice":
             span = copy_span(stmt["span"])
-            nl_label = f".rodata.{len(self.rodata)}"
-            self.rodata.append({"label": nl_label, "bytes": "0a", "span": copy_span(span)})
             _emit_expr(stmt["ptr"], "rsi", self.var_regs, 0, self.instructions, tags, self)
             _emit_expr(stmt["length"], "rdx", self.var_regs, 1, self.instructions, tags, self)
             self.instructions.extend(
@@ -1375,13 +1374,20 @@ class _LowerState:
                     {"node": "MovImm", "layer": "core1", "dst": "rax", "value": LINUX_X86_64_SYS_WRITE, "span": span, "tags": copy_tags(tags)},
                     {"node": "MovImm", "layer": "core1", "dst": "rdi", "value": stmt["fd"], "span": copy_span(span), "tags": copy_tags(tags)},
                     {"node": "Syscall", "layer": "core1", "span": copy_span(span), "tags": copy_tags(tags)},
-                    {"node": "MovImm", "layer": "core1", "dst": "rax", "value": LINUX_X86_64_SYS_WRITE, "span": copy_span(span), "tags": copy_tags(tags)},
-                    {"node": "MovImm", "layer": "core1", "dst": "rdi", "value": stmt["fd"], "span": copy_span(span), "tags": copy_tags(tags)},
-                    {"node": "MovSym", "layer": "core1", "dst": "rsi", "symbol": nl_label, "span": copy_span(span), "tags": copy_tags(tags)},
-                    {"node": "MovImm", "layer": "core1", "dst": "rdx", "value": 1, "span": copy_span(span), "tags": copy_tags(tags)},
-                    {"node": "Syscall", "layer": "core1", "span": copy_span(span), "tags": copy_tags(tags)},
                 ]
             )
+            if not stmt.get("no_newline"):
+                nl_label = f".rodata.{len(self.rodata)}"
+                self.rodata.append({"label": nl_label, "bytes": "0a", "span": copy_span(span)})
+                self.instructions.extend(
+                    [
+                        {"node": "MovImm", "layer": "core1", "dst": "rax", "value": LINUX_X86_64_SYS_WRITE, "span": copy_span(span), "tags": copy_tags(tags)},
+                        {"node": "MovImm", "layer": "core1", "dst": "rdi", "value": stmt["fd"], "span": copy_span(span), "tags": copy_tags(tags)},
+                        {"node": "MovSym", "layer": "core1", "dst": "rsi", "symbol": nl_label, "span": copy_span(span), "tags": copy_tags(tags)},
+                        {"node": "MovImm", "layer": "core1", "dst": "rdx", "value": 1, "span": copy_span(span), "tags": copy_tags(tags)},
+                        {"node": "Syscall", "layer": "core1", "span": copy_span(span), "tags": copy_tags(tags)},
+                    ]
+                )
         elif kind == "VarStore":
             dst_loc = self.var_regs[stmt["name"]]
             if isinstance(dst_loc, int):
@@ -1508,7 +1514,11 @@ class _LowerState:
                 {"node": "Syscall", "layer": "core1", "span": copy_span(stmt["span"]), "tags": copy_tags(tags)}
             )
         elif kind == "SysWriteInt":
-            self.needs_print_i64 = True
+            no_nl = bool(stmt.get("no_newline", False))
+            if no_nl:
+                self.needs_print_i64_nonl = True
+            else:
+                self.needs_print_i64 = True
             if "fd_expr" in stmt:
                 _emit_expr(stmt["fd_expr"], "rax", self.var_regs, 0, self.instructions, tags, self)
                 self.instructions.append({"node": "PushReg", "layer": "core1", "reg": "rax", "span": copy_span(stmt["span"]), "tags": copy_tags(tags)})
@@ -1521,7 +1531,7 @@ class _LowerState:
                 {
                     "node": "Call",
                     "layer": "core1",
-                    "target": ".L_rt_print_i64",
+                    "target": ".L_rt_print_i64_nonl" if no_nl else ".L_rt_print_i64",
                     "span": copy_span(stmt["span"]),
                     "tags": copy_tags(tags),
                 }
@@ -1712,6 +1722,62 @@ def _emit_rt_print_i64(state: _LowerState, span: dict[str, Any]) -> None:
     )
 
 
+def _emit_rt_print_i64_nonl(state: _LowerState, span: dict[str, Any]) -> None:
+    """Emit zero-libc x86-64 stack-allocated i64-to-ASCII without trailing newline."""
+    tags = ["@no_alloc"]
+
+    def ins(node: str, **kw: Any) -> dict[str, Any]:
+        return {"node": node, "layer": "core1", "span": copy_span(span), "tags": list(tags), **kw}
+
+    state.instructions.extend(
+        [
+            ins("Label", name=".L_rt_print_i64_nonl"),
+            ins("PushReg", reg="rbp"),
+            ins("MovReg", dst="rbp", src="rsp"),
+            ins("PushReg", reg="rsi"),
+            ins("SubImm", dst="rsp", imm=32),
+            ins("MovReg", dst="rcx", src="rsp"),
+            ins("AddImm", dst="rcx", imm=32),
+            ins("MovImm", dst="r8", value=0),
+            ins("MovImm", dst="r9", value=0),
+            ins("MovReg", dst="rax", src="rdi"),
+            ins("MovImm", dst="r11", value=0),
+            ins("CmpReg", left="rax", right="r11"),
+            ins("Jcc", cond="jge", target=".L_rt_itoan_loop"),
+            ins("MovImm", dst="r9", value=1),
+            ins("NegReg", dst="rax"),
+            ins("Label", name=".L_rt_itoan_loop"),
+            ins("MovImm", dst="r10", value=10),
+            ins("Cqo"),
+            ins("IdivReg", src="r10"),
+            ins("AddImm", dst="rdx", imm=48),
+            ins("SubImm", dst="rcx", imm=1),
+            ins("StoreByte", addr="rcx", src="rdx"),
+            ins("AddImm", dst="r8", imm=1),
+            ins("MovImm", dst="r11", value=0),
+            ins("CmpReg", left="rax", right="r11"),
+            ins("Jcc", cond="jne", target=".L_rt_itoan_loop"),
+            ins("MovImm", dst="r11", value=0),
+            ins("CmpReg", left="r9", right="r11"),
+            ins("Jcc", cond="je", target=".L_rt_itoan_write"),
+            ins("SubImm", dst="rcx", imm=1),
+            ins("MovImm", dst="rdx", value=45),
+            ins("StoreByte", addr="rcx", src="rdx"),
+            ins("AddImm", dst="r8", imm=1),
+            ins("Label", name=".L_rt_itoan_write"),
+            ins("MovImm", dst="rax", value=LINUX_X86_64_SYS_WRITE),
+            ins("LoadFrame64", dst="rdi", offset=-8),
+            ins("MovReg", dst="rsi", src="rcx"),
+            ins("MovReg", dst="rdx", src="r8"),
+            ins("Syscall"),
+            ins("AddImm", dst="rsp", imm=32),
+            ins("PopReg", reg="rsi"),
+            ins("PopReg", reg="rbp"),
+            ins("Ret"),
+        ]
+    )
+
+
 def _emit_rt_read_to(state: _LowerState, span: dict[str, Any]) -> None:
     """Emit zero-libc x86-64 stream copy: read(rdi) -> write(rsi), returns total bytes in rax."""
     tags = ["@no_alloc"]
@@ -1832,6 +1898,8 @@ def lower(ir: dict[str, Any], arch: str = "x86_64") -> dict[str, Any]:
 
     if state.needs_print_i64:
         _emit_rt_print_i64(state, copy_span(ir["span"]))
+    if state.needs_print_i64_nonl:
+        _emit_rt_print_i64_nonl(state, copy_span(ir["span"]))
     if state.needs_read_to:
         _emit_rt_read_to(state, copy_span(ir["span"]))
 

@@ -46,6 +46,22 @@ def _rewrite_calls(
     if not isinstance(node, dict):
         return
 
+    if node.get("node") == "MockScope":
+        for b in node.get("bindings", []):
+            for key in ("orig", "mock"):
+                val_name = b[key]
+                if "." in val_name:
+                    mod_alias, fn_name = val_name.split(".", 1)
+                    if mod_alias not in imported_aliases:
+                        raise ModuleError(
+                            f"Unknown imported module '{mod_alias}' in mock binding",
+                            span=Span.from_dict(node["span"]),
+                            layer="core4",
+                        )
+                    b[key] = f"{imported_aliases[mod_alias]}__{fn_name}"
+                elif local_prefix is not None and val_name in local_fns:
+                    b[key] = f"{local_prefix}__{val_name}"
+
     if node.get("node") == "CallExpr":
         mod = node.pop("module", None)
         if mod is not None:

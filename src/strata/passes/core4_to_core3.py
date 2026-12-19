@@ -808,9 +808,32 @@ def _lower_test_stmts(
             if emit_mocks:
                 mock_counter[0] += 1
                 mid = mock_counter[0]
+                # Collect only functions reachable from stmt["body"] so unrelated functions are not cloned
+                def _collect_direct_calls(obj: Any, out_set: set[str]) -> None:
+                    if isinstance(obj, list):
+                        for it in obj:
+                            _collect_direct_calls(it, out_set)
+                    elif isinstance(obj, dict):
+                        if obj.get("node") == "CallExpr":
+                            out_set.add(obj["callee"])
+                        for v in obj.values():
+                            if isinstance(v, (dict, list)):
+                                _collect_direct_calls(v, out_set)
+
+                reachable: set[str] = set()
+                queue: set[str] = set()
+                _collect_direct_calls(stmt["body"], queue)
+                while queue:
+                    fn_n = queue.pop()
+                    if fn_n in reachable:
+                        continue
+                    reachable.add(fn_n)
+                    if fn_n in raw_fns and fn_n not in bindings:
+                        _collect_direct_calls(raw_fns[fn_n]["body"], queue)
+
                 call_map: dict[str, str] = dict(bindings)
-                for fname in raw_fns:
-                    if fname not in call_map:
+                for fname in reachable:
+                    if fname in raw_fns and fname not in call_map:
                         call_map[fname] = f"{fname}__mock_{mid}"
                 # Register specialized signatures first (for mutual recursion)
                 for fname, spec_name in list(call_map.items()):
@@ -868,6 +891,65 @@ def lower(ir: dict[str, Any], *, test_mode: bool = False) -> dict[str, Any]:
         if fn["node"] == "FnDef":
             raw_fns[fn["name"]] = fn
 
+    # Compute transitive @no_io effect map across all functions
+    _IO_NODES = frozenset(
+        {
+            "PrintStmt",
+            "FileWriteStmt",
+            "FileCloseStmt",
+            "OsPathStmt",
+            "OsPathExpr",
+            "FileOpenExpr",
+            "FileReadToExpr",
+            "FileReadBufExpr",
+            "FileWriteBufExpr",
+            "SysTcpListenExpr",
+            "SysAcceptExpr",
+            "SysSleepMsExpr",
+        }
+    )
+
+    def _has_direct_io(obj: Any) -> bool:
+        if isinstance(obj, list):
+            return any(_has_direct_io(it) for it in obj)
+        if isinstance(obj, dict):
+            if obj.get("node") in _IO_NODES:
+                return True
+            return any(_has_direct_io(v) for v in obj.values())
+        return False
+
+    def _direct_callees(obj: Any, out_s: set[str]) -> None:
+        if isinstance(obj, list):
+            for it in obj:
+                _direct_callees(it, out_s)
+        elif isinstance(obj, dict):
+            if obj.get("node") == "CallExpr":
+                out_s.add(obj["callee"])
+            for v in obj.values():
+                if isinstance(v, (dict, list)):
+                    _direct_callees(v, out_s)
+
+    io_fns: set[str] = {name for name, fn in raw_fns.items() if _has_direct_io(fn["body"])}
+    changed = True
+    while changed:
+        changed = False
+        for name, fn in raw_fns.items():
+            if name in io_fns:
+                continue
+            callees: set[str] = set()
+            _direct_callees(fn["body"], callees)
+            if callees & io_fns:
+                io_fns.add(name)
+                changed = True
+
+    for name, fn in raw_fns.items():
+        if fn.get("explicit_no_io") and name in io_fns:
+            raise ContractError(
+                f"@no_io function '{name}' performs or calls I/O",
+                span=Span.from_dict(fn["span"]),
+                layer="core3",
+            )
+
     global_tables: dict[str, dict[str, str]] = {}
     global_consts: dict[str, int] = {}
     global_structs: dict[str, list[tuple[str, str]]] = {}
@@ -884,9 +966,141 @@ def lower(ir: dict[str, Any], *, test_mode: bool = False) -> dict[str, Any]:
     global_tables["__structs__"] = global_structs  # type: ignore[assignment]
 
     def _expand_struct_stmts(stmts: list[dict[str, Any]], cur_env: dict[str, str], cur_tables: dict[str, Any], *, forbid: bool = False) -> list[dict[str, Any]]:
+        import re as _pyre
+
         res: list[dict[str, Any]] = []
+        deferred: list[dict[str, Any]] = []
+        terminated = False
+
+        def _flush_deferred() -> None:
+            for d_stmt in reversed(deferred):
+                res.extend(_expand_struct_stmts([d_stmt], cur_env, cur_tables, forbid=forbid))
+
         for s in stmts:
             if s["node"] in ("ConstDecl", "StructDecl", "TestDecl"):
+                continue
+            if s["node"] == "DeferStmt":
+                deferred.append(s["stmt"])
+                continue
+            if s["node"] == "PrintStmt" and s["value"]["node"] == "StrLit" and "{" in s["value"]["value"]:
+                raw_txt = s["value"]["value"]
+                parts = _pyre.split(r"(\{[A-Za-z_][A-Za-z0-9_]*\})", raw_txt)
+                has_var = any(
+                    len(p) > 2 and p.startswith("{") and p.endswith("}") and (p[1:-1] in cur_env or p[1:-1] in global_consts)
+                    for p in parts
+                )
+                if has_var:
+                    sp = copy_span(s["span"])
+                    for part in parts:
+                        if not part:
+                            continue
+                        if part.startswith("{") and part.endswith("}") and (part[1:-1] in cur_env or part[1:-1] in global_consts):
+                            vname = part[1:-1]
+                            p_stmt = _lower_stmt(
+                                {
+                                    "node": "PrintStmt",
+                                    "layer": "core4",
+                                    "value": {"node": "VarRef", "layer": "core4", "name": vname, "span": copy_span(sp), "tags": []},
+                                    "span": copy_span(sp),
+                                    "tags": copy_tags(s["tags"]),
+                                },
+                                cur_env,
+                                fn_sigs,
+                                cur_tables,
+                                forbid_alloc=forbid,
+                            )
+                            p_stmt["no_newline"] = True
+                            res.append(p_stmt)
+                        else:
+                            p_stmt = _lower_stmt(
+                                {
+                                    "node": "PrintStmt",
+                                    "layer": "core4",
+                                    "value": {"node": "StrLit", "layer": "core4", "type": "[]u8", "value": part, "span": copy_span(sp), "tags": ["@readonly"]},
+                                    "span": copy_span(sp),
+                                    "tags": copy_tags(s["tags"]),
+                                },
+                                cur_env,
+                                fn_sigs,
+                                cur_tables,
+                                forbid_alloc=forbid,
+                            )
+                            p_stmt["no_newline"] = True
+                            res.append(p_stmt)
+                    # Final newline
+                    res.append(
+                        _lower_stmt(
+                            {
+                                "node": "PrintStmt",
+                                "layer": "core4",
+                                "value": {"node": "StrLit", "layer": "core4", "type": "[]u8", "value": "", "span": copy_span(sp), "tags": ["@readonly"]},
+                                "span": copy_span(sp),
+                                "tags": copy_tags(s["tags"]),
+                            },
+                            cur_env,
+                            fn_sigs,
+                            cur_tables,
+                            forbid_alloc=forbid,
+                        )
+                    )
+                    continue
+            if s["node"] == "ReturnStmt" and deferred:
+                sp = copy_span(s["span"])
+                lowered_val = _lower_expr(s["value"], cur_env, fn_sigs, cur_tables)
+                if lowered_val.get("type") != "[]u8":
+                    cur_env["__defer_ret"] = lowered_val["type"]
+                    res.append(
+                        {
+                            "node": "AssignStmt",
+                            "layer": "core3",
+                            "name": "__defer_ret",
+                            "type": lowered_val["type"],
+                            "value": lowered_val,
+                            "span": copy_span(sp),
+                            "tags": ["@no_alloc"],
+                        }
+                    )
+                    _flush_deferred()
+                    res.append(
+                        {
+                            "node": "ReturnStmt",
+                            "layer": "core3",
+                            "value": {"node": "VarRef", "layer": "core3", "name": "__defer_ret", "type": lowered_val["type"], "span": copy_span(sp), "tags": []},
+                            "span": sp,
+                            "tags": copy_tags(s["tags"]),
+                        }
+                    )
+                else:
+                    _flush_deferred()
+                    res.append(_lower_stmt(s, cur_env, fn_sigs, cur_tables, forbid_alloc=forbid))
+                terminated = True
+                continue
+            if s["node"] == "ExitStmt" and deferred:
+                sp = copy_span(s["span"])
+                lowered_code = _lower_expr(s["code"], cur_env, fn_sigs, cur_tables)
+                cur_env["__defer_exit"] = lowered_code["type"]
+                res.append(
+                    {
+                        "node": "AssignStmt",
+                        "layer": "core3",
+                        "name": "__defer_exit",
+                        "type": lowered_code["type"],
+                        "value": lowered_code,
+                        "span": copy_span(sp),
+                        "tags": ["@no_alloc"],
+                    }
+                )
+                _flush_deferred()
+                res.append(
+                    {
+                        "node": "ExitStmt",
+                        "layer": "core3",
+                        "code": {"node": "VarRef", "layer": "core3", "name": "__defer_exit", "type": lowered_code["type"], "span": copy_span(sp), "tags": []},
+                        "span": sp,
+                        "tags": copy_tags(s["tags"]),
+                    }
+                )
+                terminated = True
                 continue
             if s["node"] == "ForStmt":
                 vname = s["var"]
@@ -997,6 +1211,8 @@ def lower(ir: dict[str, Any], *, test_mode: bool = False) -> dict[str, Any]:
                     )
             else:
                 res.append(_lower_stmt(s, cur_env, fn_sigs, cur_tables, forbid_alloc=forbid))
+        if deferred and not terminated:
+            _flush_deferred()
         return res
 
     lowered_fns: list[dict[str, Any]] = []

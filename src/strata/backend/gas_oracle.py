@@ -129,12 +129,22 @@ def core1_to_gas(core1_ir: dict[str, Any]) -> str:
         else:
             raise ValueError(f"Unsupported Core 1 instruction for gas oracle: {kind}")
 
-    for entry in core1_ir.get("rodata", []):
+    ro_entries = [e for e in core1_ir.get("rodata", []) if not e["label"].startswith(".global.")]
+    rw_entries = [e for e in core1_ir.get("rodata", []) if e["label"].startswith(".global.")]
+    for entry in ro_entries:
         lines.append(f"{_gas_label(entry['label'])}:")
         raw = bytes.fromhex(entry["bytes"])
         if raw:
             byte_list = ", ".join(f"0x{b:02x}" for b in raw)
             lines.append(f"  .byte {byte_list}")
+    if rw_entries:
+        lines.append("  .skip 0x1000")
+        for entry in rw_entries:
+            lines.append(f"{_gas_label(entry['label'])}:")
+            raw = bytes.fromhex(entry["bytes"])
+            if raw:
+                byte_list = ", ".join(f"0x{b:02x}" for b in raw)
+                lines.append(f"  .byte {byte_list}")
 
     return "\n".join(lines) + "\n"
 

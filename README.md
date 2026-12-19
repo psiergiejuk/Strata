@@ -8,13 +8,14 @@ Instead of a monolithic compiler making a single leap from abstract syntax to ma
 Core 4 (Ergonomics & Tests) → Core 3 (Scoped Arenas) → Core 2 (Portable Anchor) → Core 1 (Structured Assembly) → Core 0 (x86-64 Machine Code) → ELF64
 ```
 
-👉 **New to STRATA?** Read the complete [Language Tutorial](docs/TUTORIAL.md).
+👉 **New to STRATA?** Read the [Language Tutorial](docs/TUTORIAL.md) and the frozen [Core 2 Memory & Execution Contract](docs/CORE2_CONTRACT.md).
 
-## Highlights (v0.3.0)
+## Highlights (v0.4.0)
 
-- **Stage 1 Self-Hosting (`compiler/stratac.core`):** a standalone Linux x86-64 compiler written in 100% pure STRATA (`51 KB`, zero `libc`) that compiles itself to a **bit-for-bit identical fixed point** (`stratac1 == stratac2`).
-- **Built-in Testing, Static DI & Safe Mocking:** first-class `test "name" { ... }`, `assert(...)`, and compile-time `with mock f = fake_f { ... }` run via `./strata test`. Mocks are forbidden outside `test`, signature-checked at compile time, isolated via call-graph specialization, and **completely stripped (0 bytes)** from production builds.
-- **Standalone Linux x86-64 ELF64 Binaries:** `hello.core` compiles to a **176-byte** native executable with zero external linker or `libc`.
+- **Stage 1 Self-Hosting Subset (`compiler/stratac.core`):** a standalone Linux x86-64 compiler written in 100% pure STRATA (`51 KB`, zero `libc`) that compiles its own language subset (`fn`, `if`/`loop`, `buf`/`table`, `const`, bitwise, CLI/file I/O) to a **bit-for-bit identical fixed point** (`stratac1 == stratac2`). *Stage 2* migrates the full 5-layer cascade into STRATA against `CORE2_CONTRACT.md` to retire the Python bootstrap.
+- **Strict W^X ELF64 Binaries:** zero `libc`, zero `RWE` pages (`PT_LOAD` split into `R+X` code/rodata and `R+W` globals); `hello.core` compiles to **176 bytes**, and a standalone TCP HTTP server compiles to **824 bytes**.
+- **Built-in Testing, Doctests & Safe Static DI:** first-class `test`, `assert` (with `file:line`), `///` doctests (`./strata doc` + `./strata test`), and compile-time `with mock` (including imported `std.*` modules, reachable-only specialization, forbidden outside `test`, **0 bytes** in production builds).
+- **Effect & Safety Contracts:** `@no_alloc`, `@no_io` (checked transitively at `Core 4 → Core 3`), `clobbers(...)` for `core1 fn`, `defer` scope-exit cleanup, and `-g` debug builds with ELF64 `.symtab` + runtime bounds checks (`PANIC: index out of bounds`).
 - **Columnar SoA / AoS Tables + AVX2 SIMD:** `table sensors[N]` with `@layout(SoA)` / `@layout(AoS)`, scoped `mmap`/`munmap` arenas, mutable byte buffers (`buf`), and 256-bit AVX2 `count`/`sum` pipelines.
 - **Standard Library & Systems I/O:** static `import` modules, `std.math`, `std.os` (`argc`/`argv`, `mkdir`/`rmdir`/`remove`/`rename`/`exists`, `getpid`), `std.time`, `std.datetime`, pure `@no_alloc` regex engine `std.re`, pure `@no_alloc` JSON parser `std.json`, native TCP sockets `std.net` (`examples/http_server.core`), and native `file_open`/`file_read`/`file_write`/`file_write_buf`/`file_close`.
 - **Ergonomics, Safety & Debugging:** zero-cost SROA `struct`, first-class `[]u8` string slices, char literals (`'a'`, `'\n'`), hex literals (`0xFF`), `const`, `+=`/`-=`/`*=`, bitwise ops, `break`/`continue`, stack spilling, >6-parameter System V ABI, interactive `./strata debug`, and `-g` ELF64 `.symtab` symbols + runtime bounds checks (`PANIC: index out of bounds`).
@@ -57,7 +58,7 @@ sha256sum /tmp/stratac1 /tmp/stratac2
 ./strata xray examples/table_simd.core
 ```
 
-## Benchmarks (v0.2.0)
+## Benchmarks (v0.4.0)
 
 Measured on Linux `x86_64` via `python3 benchmarks/run_benchmarks.py` (median of 3 runs, identical results verified across all languages):
 
@@ -65,42 +66,42 @@ Measured on Linux `x86_64` via `python3 benchmarks/run_benchmarks.py` (median of
 
 | Language / Compiler | Median Time | Binary Size | vs STRATA AVX2 |
 |---|---:|---:|---:|
-| **STRATA (AVX2 SIMD)** | **148.2 ms** | **391 B** | **1.00x** |
-| C (`gcc -O2`) | 153.5 ms | 12.3 KB | 1.04x |
-| Rust (`rustc -O`) | 136.6 ms | 9.82 MB | 0.92x |
-| C (`gcc -O0`) | 188.6 ms | 12.3 KB | 1.27x |
-| STRATA (scalar loop) | 192.4 ms | 399 B | 1.30x |
-| Java (OpenJDK) | 264.5 ms | 568 B | 1.79x |
-| Node.js (V8) | 409.0 ms | — | 2.76x |
-| Python 3.14 | 5072.7 ms | — | 34.23x |
+| **STRATA (AVX2 SIMD)** | **75.5 ms** | **391 B** | **1.00x** |
+| C (`gcc -O2`) | 67.3 ms | 12.3 KB | 0.89x |
+| Rust (`rustc -O`) | 69.8 ms | 9.82 MB | 0.93x |
+| STRATA (scalar loop) | 89.4 ms | 399 B | 1.18x |
+| C (`gcc -O0`) | 95.3 ms | 12.3 KB | 1.26x |
+| Java (OpenJDK) | 135.7 ms | 568 B | 1.80x |
+| Node.js (V8) | 212.9 ms | — | 2.82x |
+| Python 3.14 | 2827.5 ms | — | 37.46x |
 
 ### 2. File I/O (`50,000` writes + `1.6 MB` stream copy)
 
 | Language / Compiler | Median Time | Binary Size | vs STRATA |
 |---|---:|---:|---:|
-| **STRATA (x86-64 ELF64)** | **30.2 ms** | **557 B** | **1.00x** |
-| C (`gcc -O2`) | 31.9 ms | 12.4 KB | 1.06x |
-| Rust (`rustc -O`) | 40.2 ms | 9.83 MB | 1.33x |
-| Python 3.14 | 125.4 ms | — | 4.16x |
-| Java (OpenJDK) | 126.6 ms | 1.6 KB | 4.20x |
-| Node.js (V8) | 288.8 ms | — | 9.57x |
+| **STRATA (x86-64 ELF64)** | **16.2 ms** | **557 B** | **1.00x** |
+| C (`gcc -O2`) | 17.0 ms | 12.4 KB | 1.05x |
+| Rust (`rustc -O`) | 17.5 ms | 9.83 MB | 1.08x |
+| Python 3.14 | 45.1 ms | — | 2.79x |
+| Java (OpenJDK) | 59.4 ms | 1.6 KB | 3.67x |
+| Node.js (V8) | 146.9 ms | — | 9.07x |
 
 ### 3. Recursive `fib(35)`
 
 | Language / Compiler | Median Time | Binary Size | vs STRATA |
 |---|---:|---:|---:|
-| **STRATA (x86-64 ELF64)** | **111.8 ms** | **233 B** | **1.00x** |
-| C (`gcc -O2`) | 39.5 ms | 12.1 KB | 0.35x |
-| Rust (`rustc -O`) | 55.5 ms | 9.82 MB | 0.50x |
-| Java (OpenJDK) | 144.0 ms | 460 B | 1.29x |
-| C (`gcc -O0`) | 144.9 ms | 12.1 KB | 1.30x |
-| Node.js (V8) | 471.9 ms | — | 4.22x |
-| Python 3.14 | 2638.7 ms | — | 23.59x |
+| **STRATA (x86-64 ELF64)** | **58.1 ms** | **233 B** | **1.00x** |
+| C (`gcc -O2`) | 19.0 ms | 12.1 KB | 0.33x |
+| Rust (`rustc -O`) | 27.6 ms | 9.82 MB | 0.47x |
+| C (`gcc -O0`) | 68.0 ms | 12.1 KB | 1.17x |
+| Java (OpenJDK) | 70.2 ms | 460 B | 1.21x |
+| Node.js (V8) | 249.1 ms | — | 4.29x |
+| Python 3.14 | 1499.4 ms | — | 25.80x |
 
 ## Testing & Verification
 
 ```bash
-# Run all 244 tests (unit, layer boundaries, golden snapshots, E2E ELF64, differential, Stage 1 bootstrap)
+# Run all 265 tests (unit, layer boundaries, golden snapshots, E2E ELF64, W^X, differential, Stage 1 bootstrap)
 pytest -q
 
 # Run mutation testing on compiler passes

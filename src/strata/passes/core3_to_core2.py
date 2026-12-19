@@ -638,9 +638,10 @@ def _lower_stmt(
         }
     if kind == "PrintStmt":
         val_node = stmt["value"]
+        no_nl = bool(stmt.get("no_newline", False))
         if val_node["node"] == "StrLit":
-            text_with_nl = val_node["value"] + "\n"
-            byte_len = len(text_with_nl.encode("utf-8"))
+            text_out = val_node["value"] if no_nl else (val_node["value"] + "\n")
+            byte_len = len(text_out.encode("utf-8"))
             tags = copy_tags(stmt["tags"])
             if "@readonly" not in tags:
                 tags.append("@readonly")
@@ -654,14 +655,14 @@ def _lower_stmt(
                     "node": "SliceConst",
                     "layer": "core2",
                     "type": "[]u8",
-                    "data": text_with_nl,
+                    "data": text_out,
                     "len": byte_len,
                     "span": copy_span(val_node["span"]),
                     "tags": ["@readonly"],
                 },
             }
         if val_node["node"] == "VarRef" and val_node.get("type") == "[]u8":
-            return {
+            out_ws: dict[str, Any] = {
                 "node": "SysWriteSlice",
                 "layer": "core2",
                 "fd": STDOUT_FD,
@@ -670,7 +671,10 @@ def _lower_stmt(
                 "span": copy_span(stmt["span"]),
                 "tags": copy_tags(stmt["tags"]),
             }
-        return {
+            if no_nl:
+                out_ws["no_newline"] = True
+            return out_ws
+        out_wi: dict[str, Any] = {
             "node": "SysWriteInt",
             "layer": "core2",
             "fd": STDOUT_FD,
@@ -678,6 +682,9 @@ def _lower_stmt(
             "tags": copy_tags(stmt["tags"]),
             "value": _lower_expr(val_node, table_layouts),
         }
+        if no_nl:
+            out_wi["no_newline"] = True
+        return out_wi
     raise ValueError(f"Unsupported Core 3 statement node: {kind}")
 
 

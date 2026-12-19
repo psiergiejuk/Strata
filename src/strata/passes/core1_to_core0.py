@@ -164,8 +164,10 @@ def lower(ir: dict[str, Any]) -> dict[str, Any]:
 
     rodata_offsets: dict[str, int] = {}
     rodata_out: list[dict[str, Any]] = []
+    ro_entries = [e for e in ir.get("rodata", []) if not e["label"].startswith(".global.")]
+    rw_entries = [e for e in ir.get("rodata", []) if e["label"].startswith(".global.")]
     ro_cursor = text_size
-    for entry in ir.get("rodata", []):
+    for entry in ro_entries:
         rodata_offsets[entry["label"]] = ro_cursor
         ro_cursor += len(bytes.fromhex(entry["bytes"]))
         rodata_out.append(
@@ -175,6 +177,19 @@ def lower(ir: dict[str, Any]) -> dict[str, Any]:
                 "span": copy_span(entry["span"]),
             }
         )
+    if rw_entries:
+        # W^X split PT_LOAD: writable .global.* segment is mapped +0x1000 bytes higher in vaddr
+        ro_cursor += 0x1000
+        for entry in rw_entries:
+            rodata_offsets[entry["label"]] = ro_cursor
+            ro_cursor += len(bytes.fromhex(entry["bytes"]))
+            rodata_out.append(
+                {
+                    "label": entry["label"],
+                    "bytes": entry["bytes"],
+                    "span": copy_span(entry["span"]),
+                }
+            )
 
     encoded: list[dict[str, Any]] = []
     for inst, inst_off in zip(ir["instructions"], inst_offsets):

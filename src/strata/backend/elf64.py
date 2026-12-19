@@ -20,14 +20,19 @@ def emit_elf64(
     code: bytes,
     *,
     writable: bool = False,
+    rw_data: bytes = b"",
     symbols: list[tuple[str, int]] | None = None,
 ) -> bytes:
-    """Package raw x86-64 machine code into a standalone Linux ELF64 executable."""
+    """Package raw x86-64 machine code into a standalone Linux ELF64 executable (W^X)."""
     if not code:
         raise ValueError("Cannot emit ELF64 executable with empty machine code")
 
-    total_size = ELF_ENTRY_OFFSET + len(code)
-    entry_addr = ELF_BASE_ADDR + ELF_ENTRY_OFFSET
+    has_rw_seg = bool(rw_data)
+    phnum = 2 if has_rw_seg else 1
+    entry_offset = ELF_EHDR_SIZE + phnum * ELF_PHDR_SIZE
+    entry_addr = ELF_BASE_ADDR + entry_offset
+    seg1_size = entry_offset + len(code)
+    total_file_payload = seg1_size + len(rw_data)
 
     # Optional ELF64 symbol table sections (.symtab, .strtab, .shstrtab) for gdb/nm/readelf
     trailing = b""
@@ -46,7 +51,6 @@ def emit_elf64(
         for sym_name, sym_off in symbols:
             name_off = len(strtab)
             strtab.extend(sym_name.encode("utf-8") + b"\x00")
-            # Elf64_Sym: st_name(I), st_info(B), st_other(B), st_shndx(H), st_value(Q), st_size(Q)
             sym_entries.extend(
                 struct.pack(
                     "<IBBHQQ",
@@ -59,9 +63,8 @@ def emit_elf64(
                 )
             )
 
-        # Align trailing section data to 8 bytes
-        pad_len = (-total_size) & 7
-        cur = total_size + pad_len
+        pad_len = (-total_file_payload) & 7
+        cur = total_file_payload + pad_len
         symtab_off = cur
         cur += len(sym_entries)
         strtab_off = cur
@@ -73,30 +76,25 @@ def emit_elf64(
         shnum = 5
         shstrndx = 4
 
-        # Section headers (5 * 64 bytes): NULL, .text, .symtab, .strtab, .shstrtab
-        shdrs = bytearray(64)  # index 0: SHT_NULL
-        # 1: .text (SHT_PROGBITS=1, SHF_ALLOC|SHF_EXECINSTR=6)
+        shdrs = bytearray(64)
         shdrs.extend(
             struct.pack(
                 "<IIQQQQIIQQ",
-                sh_names[".text"], 1, 6, entry_addr, ELF_ENTRY_OFFSET, len(code), 0, 0, 16, 0
+                sh_names[".text"], 1, 6, entry_addr, entry_offset, len(code), 0, 0, 16, 0
             )
         )
-        # 2: .symtab (SHT_SYMTAB=2, sh_link=3 (.strtab), sh_info=1 (first global), sh_entsize=24)
         shdrs.extend(
             struct.pack(
                 "<IIQQQQIIQQ",
                 sh_names[".symtab"], 2, 0, 0, symtab_off, len(sym_entries), 3, 1, 8, 24
             )
         )
-        # 3: .strtab (SHT_STRTAB=3)
         shdrs.extend(
             struct.pack(
                 "<IIQQQQIIQQ",
                 sh_names[".strtab"], 3, 0, 0, strtab_off, len(strtab), 0, 0, 1, 0
             )
         )
-        # 4: .shstrtab (SHT_STRTAB=3)
         shdrs.extend(
             struct.pack(
                 "<IIQQQQIIQQ",
@@ -132,27 +130,44 @@ def emit_elf64(
         0,  # e_flags
         ELF_EHDR_SIZE,  # e_ehsize
         ELF_PHDR_SIZE,  # e_phentsize
-        1,  # e_phnum
+        phnum,  # e_phnum
         64 if shnum else 0,  # e_shentsize
         shnum,  # e_shnum
         shstrndx,  # e_shstrndx
     )
 
-    # Single PT_LOAD Program Header (56 bytes) mapping the file at ELF_BASE_ADDR
-    flags = (PF_R | PF_W | PF_X) if writable else (PF_R | PF_X)
-    phdr = struct.pack(
+    # PT_LOAD #1: strictly R+X (code + read-only data)
+    seg1_flags = (PF_R | PF_W | PF_X) if (writable and not has_rw_seg) else (PF_R | PF_X)
+    phdr1 = struct.pack(
         "<IIQQQQQQ",
         PT_LOAD,  # p_type
-        flags,  # p_flags
+        seg1_flags,  # p_flags
         0,  # p_offset
         ELF_BASE_ADDR,  # p_vaddr
         ELF_BASE_ADDR,  # p_paddr
-        total_size,  # p_filesz
-        total_size,  # p_memsz
+        seg1_size,  # p_filesz
+        seg1_size,  # p_memsz
         0x1000,  # p_align
     )
 
-    return ehdr + phdr + code + trailing
+    phdrs = phdr1
+    if has_rw_seg:
+        # PT_LOAD #2: strictly R+W (.global.* slots), mapped +0x1000 higher in vaddr (W^X!)
+        rw_vaddr = ELF_BASE_ADDR + seg1_size + 0x1000
+        phdr2 = struct.pack(
+            "<IIQQQQQQ",
+            PT_LOAD,  # p_type
+            PF_R | PF_W,  # p_flags (strictly non-executable!)
+            seg1_size,  # p_offset
+            rw_vaddr,  # p_vaddr (congruent to p_offset mod 0x1000)
+            rw_vaddr,  # p_paddr
+            len(rw_data),  # p_filesz
+            len(rw_data),  # p_memsz
+            0x1000,  # p_align
+        )
+        phdrs += phdr2
+
+    return ehdr + phdrs + code + rw_data + trailing
 
 
 def emit_from_core0(core0_ir: dict[str, Any], *, debug: bool = False) -> bytes:
@@ -160,11 +175,11 @@ def emit_from_core0(core0_ir: dict[str, Any], *, debug: bool = False) -> bytes:
     validate_ir(core0_ir, "core0")
     text_bytes = b"".join(bytes.fromhex(inst["bytes"]) for inst in core0_ir["instructions"])
     rodata_entries = core0_ir.get("rodata", [])
-    rodata_bytes = b"".join(bytes.fromhex(entry["bytes"]) for entry in rodata_entries)
-    needs_write = any(entry["label"].startswith(".global.") for entry in rodata_entries)
+    ro_only = b"".join(bytes.fromhex(e["bytes"]) for e in rodata_entries if not e["label"].startswith(".global."))
+    rw_data = b"".join(bytes.fromhex(e["bytes"]) for e in rodata_entries if e["label"].startswith(".global."))
     syms: list[tuple[str, int]] | None = None
     if debug:
         syms = [("_start", 0)]
         for s in core0_ir.get("symbols", []):
             syms.append((s["name"], int(s["offset"])))
-    return emit_elf64(text_bytes + rodata_bytes, writable=needs_write, symbols=syms)
+    return emit_elf64(text_bytes + ro_only, rw_data=rw_data, symbols=syms)
