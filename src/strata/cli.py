@@ -32,6 +32,9 @@ def _build_parser() -> argparse.ArgumentParser:
     p_run = sub.add_parser("run", help="Compile and execute a .core file")
     p_run.add_argument("source", type=Path)
 
+    p_test = sub.add_parser("test", help="Compile and run native test blocks in a .core file")
+    p_test.add_argument("source", type=Path)
+
     p_xray = sub.add_parser("xray", help="Inspect lowering across STRATA layers")
     p_xray.add_argument("source", type=Path)
     p_xray.add_argument("--all", action="store_true", help="Render all layers Core 4 -> Core 0")
@@ -76,15 +79,16 @@ def main(argv: list[str] | None = None) -> int:
     source = src_path.read_text(encoding="utf-8")
 
     try:
+        src_dir = src_path.resolve().parent
         if args.command == "build":
-            elf = compile_to_elf64(source, filename=src_path.name)
+            elf = compile_to_elf64(source, filename=src_path.name, base_dir=src_dir)
             out_path: Path = args.output if args.output is not None else src_path.with_suffix("")
             out_path.write_bytes(elf)
             out_path.chmod(out_path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
             return 0
 
         if args.command == "run":
-            elf = compile_to_elf64(source, filename=src_path.name)
+            elf = compile_to_elf64(source, filename=src_path.name, base_dir=src_dir)
             with tempfile.TemporaryDirectory() as tmp:
                 exe = Path(tmp) / src_path.stem
                 exe.write_bytes(elf)
@@ -92,8 +96,17 @@ def main(argv: list[str] | None = None) -> int:
                 proc = subprocess.run([str(exe)], check=False)
                 return proc.returncode
 
+        if args.command == "test":
+            elf = compile_to_elf64(source, filename=src_path.name, base_dir=src_dir, test_mode=True)
+            with tempfile.TemporaryDirectory() as tmp:
+                exe = Path(tmp) / f"{src_path.stem}_test"
+                exe.write_bytes(elf)
+                exe.chmod(0o755)
+                proc = subprocess.run([str(exe)], check=False)
+                return proc.returncode
+
         if args.command == "xray":
-            layers = compile_all_layers(source, filename=src_path.name)
+            layers = compile_all_layers(source, filename=src_path.name, base_dir=src_dir)
             if args.layer:
                 sys.stdout.write(render_layer(layers[args.layer]) + "\n")
             else:
@@ -101,7 +114,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.command == "ir":
-            layers = compile_all_layers(source, filename=src_path.name)
+            layers = compile_all_layers(source, filename=src_path.name, base_dir=src_dir)
             payload = layers[args.layer] if args.layer else layers
             sys.stdout.write(json.dumps(payload, indent=2) + "\n")
             return 0

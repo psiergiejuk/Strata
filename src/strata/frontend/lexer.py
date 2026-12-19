@@ -22,6 +22,8 @@ TWO_CHAR_TOKENS: dict[str, str] = {
     "+=": "PLUSEQ",
     "-=": "MINUSEQ",
     "*=": "STAREQ",
+    "<<": "SHL",
+    ">>": "SHR",
 }
 
 SINGLE_CHAR_TOKENS: dict[str, str] = {
@@ -42,6 +44,9 @@ SINGLE_CHAR_TOKENS: dict[str, str] = {
     "-": "MINUS",
     "*": "STAR",
     "/": "SLASH",
+    "&": "AMP",
+    "|": "PIPE",
+    "^": "CARET",
 }
 
 STRING_ESCAPES: dict[str, str] = {
@@ -49,6 +54,16 @@ STRING_ESCAPES: dict[str, str] = {
     "t": "\t",
     '"': '"',
     "\\": "\\",
+}
+
+CHAR_ESCAPES: dict[str, int] = {
+    "n": 10,
+    "t": 9,
+    "r": 13,
+    "0": 0,
+    "\\": 92,
+    "'": 39,
+    '"': 34,
 }
 
 
@@ -100,6 +115,32 @@ def tokenize(source: str, filename: str = "<stdin>") -> list[Token]:
             col += 1
             continue
 
+        if ch == "'":
+            start_line, start_col = line, col
+            i += 1
+            col += 1
+            if i >= n:
+                raise LexError("Unterminated char literal", span=Span(filename, start_line, start_col), layer="core4")
+            if source[i] == "\\":
+                i += 1
+                col += 1
+                if i >= n or source[i] not in CHAR_ESCAPES:
+                    bad = source[i] if i < n else "EOF"
+                    raise LexError(f"Unknown char escape '\\{bad}'", span=Span(filename, start_line, col), layer="core4")
+                byte_val = CHAR_ESCAPES[source[i]]
+                i += 1
+                col += 1
+            else:
+                byte_val = ord(source[i])
+                i += 1
+                col += 1
+            if i >= n or source[i] != "'":
+                raise LexError("Expected closing quote in char literal", span=Span(filename, start_line, start_col), layer="core4")
+            i += 1
+            col += 1
+            tokens.append(Token("INT", str(byte_val), Span(filename, start_line, start_col).to_dict()))
+            continue
+
         if ch == '"':
             start_line, start_col = line, col
             i += 1
@@ -143,6 +184,19 @@ def tokenize(source: str, filename: str = "<stdin>") -> list[Token]:
                 )
             tokens.append(
                 Token("STRING", "".join(chars), Span(filename, start_line, start_col).to_dict())
+            )
+            continue
+
+        if ch == "0" and i + 1 < n and source[i + 1] in ("x", "X"):
+            start_col = col
+            start = i
+            i += 2
+            col += 2
+            while i < n and source[i] in "0123456789abcdefABCDEF_":
+                i += 1
+                col += 1
+            tokens.append(
+                Token("INT", source[start:i].replace("_", ""), Span(filename, line, start_col).to_dict())
             )
             continue
 

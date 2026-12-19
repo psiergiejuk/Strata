@@ -9,6 +9,11 @@ from strata.backend.x86_64 import (
     LEA_RIP_SIZE,
     encode_add_imm8,
     encode_add_reg,
+    encode_and_reg,
+    encode_or_reg,
+    encode_xor_reg,
+    encode_shl_cl,
+    encode_sar_cl,
     encode_avx2_add_ymm0,
     encode_avx2_cmp_ymm,
     encode_avx2_hsum_ymm0_to_rax,
@@ -26,7 +31,9 @@ from strata.backend.x86_64 import (
     encode_jcc_rel32,
     encode_jmp_rel32,
     encode_lea_rip,
+    encode_load_frame64,
     encode_load_mem64,
+    encode_load_mem_byte,
     encode_mov_from_xmm0,
     encode_mov_imm,
     encode_mov_reg,
@@ -37,6 +44,7 @@ from strata.backend.x86_64 import (
     encode_ret,
     encode_shl_imm,
     encode_store_byte,
+    encode_store_frame64,
     encode_store_mem64,
     encode_sub_imm8,
     encode_sub_reg,
@@ -70,6 +78,16 @@ def _inst_size(inst: dict[str, Any]) -> int:
         return len(encode_cqo())
     if kind == "IdivReg":
         return len(encode_idiv_reg(inst["src"]))
+    if kind == "AndReg":
+        return len(encode_and_reg(inst["dst"], inst["src"]))
+    if kind == "OrReg":
+        return len(encode_or_reg(inst["dst"], inst["src"]))
+    if kind == "XorReg":
+        return len(encode_xor_reg(inst["dst"], inst["src"]))
+    if kind == "ShlCl":
+        return len(encode_shl_cl(inst["dst"]))
+    if kind == "SarCl":
+        return len(encode_sar_cl(inst["dst"]))
     if kind == "CmpReg":
         return len(encode_cmp_reg(inst["left"], inst["right"]))
     if kind == "Jcc":
@@ -88,6 +106,8 @@ def _inst_size(inst: dict[str, Any]) -> int:
         return len(encode_shl_imm(inst["dst"], inst["imm"]))
     if kind == "LoadMem64":
         return len(encode_load_mem64(inst["dst"], inst["addr"]))
+    if kind == "LoadMemByte":
+        return len(encode_load_mem_byte(inst["dst"], inst["addr"]))
     if kind == "StoreMem64":
         return len(encode_store_mem64(inst["addr"], inst["src"]))
     if kind == "StoreByte":
@@ -118,6 +138,10 @@ def _inst_size(inst: dict[str, Any]) -> int:
         return len(encode_f64_binop(inst["op"]))
     if kind == "F64Cmp":
         return len(encode_f64_cmp())
+    if kind == "LoadFrame64":
+        return len(encode_load_frame64(inst["dst"], inst["offset"]))
+    if kind == "StoreFrame64":
+        return len(encode_store_frame64(inst["offset"], inst["src"]))
     if kind == "Syscall":
         return len(encode_syscall())
     raise ValueError(f"Unsupported Core 1 instruction node: {kind}")
@@ -186,6 +210,21 @@ def lower(ir: dict[str, Any]) -> dict[str, Any]:
         elif kind == "IdivReg":
             raw = encode_idiv_reg(inst["src"])
             mnemonic = f"idiv {inst['src']}"
+        elif kind == "AndReg":
+            raw = encode_and_reg(inst["dst"], inst["src"])
+            mnemonic = f"and {inst['dst']}, {inst['src']}"
+        elif kind == "OrReg":
+            raw = encode_or_reg(inst["dst"], inst["src"])
+            mnemonic = f"or {inst['dst']}, {inst['src']}"
+        elif kind == "XorReg":
+            raw = encode_xor_reg(inst["dst"], inst["src"])
+            mnemonic = f"xor {inst['dst']}, {inst['src']}"
+        elif kind == "ShlCl":
+            raw = encode_shl_cl(inst["dst"])
+            mnemonic = f"shl {inst['dst']}, cl"
+        elif kind == "SarCl":
+            raw = encode_sar_cl(inst["dst"])
+            mnemonic = f"sar {inst['dst']}, cl"
         elif kind == "CmpReg":
             raw = encode_cmp_reg(inst["left"], inst["right"])
             mnemonic = f"cmp {inst['left']}, {inst['right']}"
@@ -219,6 +258,9 @@ def lower(ir: dict[str, Any]) -> dict[str, Any]:
         elif kind == "LoadMem64":
             raw = encode_load_mem64(inst["dst"], inst["addr"])
             mnemonic = f"mov {inst['dst']}, [{inst['addr']}]"
+        elif kind == "LoadMemByte":
+            raw = encode_load_mem_byte(inst["dst"], inst["addr"])
+            mnemonic = f"movzbq {inst['dst']}, byte [{inst['addr']}]"
         elif kind == "StoreMem64":
             raw = encode_store_mem64(inst["addr"], inst["src"])
             mnemonic = f"mov [{inst['addr']}], {inst['src']}"
@@ -266,6 +308,12 @@ def lower(ir: dict[str, Any]) -> dict[str, Any]:
         elif kind == "F64Cmp":
             raw = encode_f64_cmp()
             mnemonic = "ucomisd xmm0, xmm1"
+        elif kind == "LoadFrame64":
+            raw = encode_load_frame64(inst["dst"], inst["offset"])
+            mnemonic = f"mov {inst['dst']}, [rbp {inst['offset']:+d}]"
+        elif kind == "StoreFrame64":
+            raw = encode_store_frame64(inst["offset"], inst["src"])
+            mnemonic = f"mov [rbp {inst['offset']:+d}], {inst['src']}"
         elif kind == "Syscall":
             raw = encode_syscall()
             mnemonic = "syscall"

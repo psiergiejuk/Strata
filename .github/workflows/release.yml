@@ -1,0 +1,52 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install package and test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      - name: Run full test suite (including Stage 1 bootstrap)
+        run: pytest -q
+
+      - name: Build Stage 1 self-hosted native binaries
+        run: |
+          mkdir -p dist/release
+          ./strata build compiler/stratac.core -o dist/stratac0
+          ./dist/stratac0 compiler/stratac.core dist/release/stratac-linux-x86_64
+          ./dist/release/stratac-linux-x86_64 compiler/stratac.core dist/stratac2
+          cmp dist/release/stratac-linux-x86_64 dist/stratac2
+          echo "Stage 1 bit-for-bit fixed point verified!"
+          chmod +x dist/release/stratac-linux-x86_64
+          tar -czf "dist/release/strata-${GITHUB_REF_NAME}-linux-x86_64.tar.gz" \
+            -C dist/release stratac-linux-x86_64
+          (cd dist/release && sha256sum stratac-linux-x86_64 "strata-${GITHUB_REF_NAME}-linux-x86_64.tar.gz" > SHA256SUMS.txt)
+          ls -lh dist/release/
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/release/stratac-linux-x86_64
+            dist/release/strata-${{ github.ref_name }}-linux-x86_64.tar.gz
+            dist/release/SHA256SUMS.txt

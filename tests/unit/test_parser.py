@@ -266,7 +266,7 @@ def test_parse_typed_assign_float_and_bool_literals():
         "exit()",
         "exit(42",
         "exit 42)",
-        "unknown(42)",
+        "42 = 1",
         "exit(1 + )",
         "exit(42) exit(1)",
     ],

@@ -205,6 +205,10 @@ def render_layer(ir: dict[str, Any]) -> str:
                 text = f"qword [{inst['addr']}] = {inst['src']}"
             elif kind == "StoreByte":
                 text = f"byte [{inst['addr']}] = {inst['src']}"
+            elif kind == "LoadFrame64":
+                text = f"{inst['dst']} = qword [rbp {inst['offset']:+d}]"
+            elif kind == "StoreFrame64":
+                text = f"qword [rbp {inst['offset']:+d}] = {inst['src']}"
             elif kind == "AddImm":
                 text = f"{inst['dst']} += {inst['imm']}"
             elif kind == "SubImm":

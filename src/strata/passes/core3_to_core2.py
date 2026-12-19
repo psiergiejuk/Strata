@@ -10,7 +10,18 @@ STDOUT_FD = 1
 I64_SIZE = 8
 
 
-def _make_simd_info(label: str, rows: int) -> dict[str, Any]:
+def _make_simd_info(label: str, rows: int, layout: str = "SoA") -> dict[str, Any]:
+    if layout != "SoA":
+        return {
+            "label": label,
+            "vectorized": False,
+            "isa": "scalar",
+            "width": 1,
+            "vec_iters": 0,
+            "tail_rows": rows,
+            "guarantees": ["@readonly", "@bounds_ok"],
+            "reason": "AoS layout is non-contiguous per column; transpose explicitly to SoA",
+        }
     if rows >= 4:
         return {
             "label": label,
@@ -36,7 +47,7 @@ def _make_simd_info(label: str, rows: int) -> dict[str, Any]:
 
 def _lower_expr(
     expr: dict[str, Any],
-    table_layouts: dict[str, tuple[int, dict[str, int]]],
+    table_layouts: dict[str, tuple[int, str, int, dict[str, int]]],
 ) -> dict[str, Any]:
     kind = expr["node"]
     if kind == "IntLit":
@@ -75,21 +86,69 @@ def _lower_expr(
             "span": copy_span(expr["span"]),
             "tags": copy_tags(expr["tags"]),
         }
+    if kind == "SliceLen":
+        vname = expr["var"]
+        if vname in table_layouts and table_layouts[vname][1] == "Buf":
+            return {
+                "node": "IntConst",
+                "layer": "core2",
+                "type": "i64",
+                "value": table_layouts[vname][0],
+                "span": copy_span(expr["span"]),
+                "tags": copy_tags(expr["tags"]),
+            }
+        return {
+            "node": "VarLoad",
+            "layer": "core2",
+            "name": f"{vname}__len",
+            "type": "i64",
+            "span": copy_span(expr["span"]),
+            "tags": copy_tags(expr["tags"]),
+        }
+    if kind == "SliceIndex":
+        vname = expr["var"]
+        if vname in table_layouts and table_layouts[vname][1] == "Buf":
+            return {
+                "node": "LoadByte",
+                "layer": "core2",
+                "buf": vname,
+                "index": _lower_expr(expr["index"], table_layouts),
+                "type": "u8",
+                "span": copy_span(expr["span"]),
+                "tags": copy_tags(expr["tags"]),
+            }
+        return {
+            "node": "LoadByte",
+            "layer": "core2",
+            "base": {
+                "node": "VarLoad",
+                "layer": "core2",
+                "name": vname,
+                "type": "i64",
+                "span": copy_span(expr["span"]),
+                "tags": [],
+            },
+            "index": _lower_expr(expr["index"], table_layouts),
+            "type": "u8",
+            "span": copy_span(expr["span"]),
+            "tags": copy_tags(expr["tags"]),
+        }
     if kind == "FieldLoad":
-        _, cols = table_layouts[expr["table"]]
+        _, _, stride, cols = table_layouts[expr["table"]]
         col_offset = cols[expr["field"]]
         return {
             "node": "SoALoad",
             "layer": "core2",
             "table": expr["table"],
             "col_offset": col_offset,
+            "stride": stride,
             "type": expr["type"],
             "index": _lower_expr(expr["index"], table_layouts),
             "span": copy_span(expr["span"]),
             "tags": copy_tags(expr["tags"]),
         }
     if kind == "TableCount":
-        rows, cols = table_layouts[expr["table"]]
+        rows, layout, stride, cols = table_layouts[expr["table"]]
         lbl = f"{expr['table']}.count({expr['left_field']} {expr['op']} {expr['right_field']})"
         return {
             "node": "SoACount",
@@ -97,34 +156,125 @@ def _lower_expr(
             "table": expr["table"],
             "left_offset": cols[expr["left_field"]],
             "right_offset": cols[expr["right_field"]],
+            "stride": stride,
             "op": expr["op"],
             "rows": rows,
             "type": expr["type"],
-            "simd": _make_simd_info(lbl, rows),
+            "simd": _make_simd_info(lbl, rows, layout),
             "span": copy_span(expr["span"]),
             "tags": copy_tags(expr["tags"]),
         }
     if kind == "TableSum":
-        rows, cols = table_layouts[expr["table"]]
+        rows, layout, stride, cols = table_layouts[expr["table"]]
         lbl = f"{expr['table']}.sum({expr['field']})"
         return {
             "node": "SoASum",
             "layer": "core2",
             "table": expr["table"],
             "col_offset": cols[expr["field"]],
+            "stride": stride,
             "rows": rows,
             "type": expr["type"],
-            "simd": _make_simd_info(lbl, rows),
+            "simd": _make_simd_info(lbl, rows, layout),
+            "span": copy_span(expr["span"]),
+            "tags": copy_tags(expr["tags"]),
+        }
+    if kind == "SysTimeExpr":
+        return {"node": "SysTime", "layer": "core2", "type": "i64", "span": copy_span(expr["span"]), "tags": copy_tags(expr["tags"])}
+    if kind == "SysMonotonicNsExpr":
+        return {"node": "SysMonotonicNs", "layer": "core2", "type": "i64", "span": copy_span(expr["span"]), "tags": copy_tags(expr["tags"])}
+    if kind == "SysSleepMsExpr":
+        return {"node": "SysSleepMs", "layer": "core2", "ms": _lower_expr(expr["ms"], table_layouts), "type": "i64", "span": copy_span(expr["span"]), "tags": copy_tags(expr["tags"])}
+    if kind == "OsPathExpr":
+        out_e: dict[str, Any] = {
+            "node": "SysPathOp",
+            "layer": "core2",
+            "op": expr["op"],
+            "path": expr["path"],
+            "type": "i64",
+            "span": copy_span(expr["span"]),
+            "tags": copy_tags(expr["tags"]),
+        }
+        if "path2" in expr:
+            out_e["path2"] = expr["path2"]
+        return out_e
+    if kind == "OsArgcExpr":
+        return {"node": "SysArgc", "layer": "core2", "type": "i64", "span": copy_span(expr["span"]), "tags": copy_tags(expr["tags"])}
+    if kind == "FileOpenExpr":
+        out_open: dict[str, Any] = {
+            "node": "SysOpen",
+            "layer": "core2",
+            "mode": expr["mode"],
+            "type": "i64",
+            "span": copy_span(expr["span"]),
+            "tags": copy_tags(expr["tags"]),
+        }
+        if "path" in expr:
+            out_open["path"] = expr["path"]
+        else:
+            pe = expr["path_expr"]
+            out_open["path_ptr"] = {
+                "node": "VarLoad",
+                "layer": "core2",
+                "name": pe["name"],
+                "type": "i64",
+                "span": copy_span(pe["span"]),
+                "tags": [],
+            }
+        return out_open
+    if kind == "FileReadToExpr":
+        return {
+            "node": "SysReadTo",
+            "layer": "core2",
+            "in_fd": _lower_expr(expr["in_fd"], table_layouts),
+            "out_fd": _lower_expr(expr["out_fd"], table_layouts),
+            "type": "i64",
+            "span": copy_span(expr["span"]),
+            "tags": copy_tags(expr["tags"]),
+        }
+    if kind in ("FileReadBufExpr", "FileWriteBufExpr"):
+        return {
+            "node": "SysReadBuf" if kind == "FileReadBufExpr" else "SysWriteBuf",
+            "layer": "core2",
+            "fd": _lower_expr(expr["fd"], table_layouts),
+            "buf": expr["buf"],
+            "length": _lower_expr(expr["length"], table_layouts),
+            "type": "i64",
             "span": copy_span(expr["span"]),
             "tags": copy_tags(expr["tags"]),
         }
     if kind == "CallExpr":
+        lowered_args: list[dict[str, Any]] = []
+        for a in expr["args"]:
+            if a.get("type") == "[]u8" and a["node"] == "VarRef":
+                lowered_args.append(
+                    {
+                        "node": "VarLoad",
+                        "layer": "core2",
+                        "name": a["name"],
+                        "type": "i64",
+                        "span": copy_span(a["span"]),
+                        "tags": [],
+                    }
+                )
+                lowered_args.append(
+                    {
+                        "node": "VarLoad",
+                        "layer": "core2",
+                        "name": f"{a['name']}__len",
+                        "type": "i64",
+                        "span": copy_span(a["span"]),
+                        "tags": [],
+                    }
+                )
+            else:
+                lowered_args.append(_lower_expr(a, table_layouts))
         return {
             "node": "CallExpr",
             "layer": "core2",
             "callee": expr["callee"],
             "type": expr["type"],
-            "args": [_lower_expr(a, table_layouts) for a in expr["args"]],
+            "args": lowered_args,
             "span": copy_span(expr["span"]),
             "tags": copy_tags(expr["tags"]),
         }
@@ -150,6 +300,20 @@ def _lower_expr(
             "tags": copy_tags(expr["tags"]),
         }
     if kind == "CmpOp":
+        if expr.get("operand_type") == "[]u8":
+            l_ref, r_ref = expr["left"], expr["right"]
+            return {
+                "node": "SliceEq",
+                "layer": "core2",
+                "op": expr["op"],
+                "type": "bool",
+                "ptr1": {"node": "VarLoad", "layer": "core2", "name": l_ref["name"], "type": "i64", "span": copy_span(l_ref["span"]), "tags": []},
+                "len1": {"node": "VarLoad", "layer": "core2", "name": f"{l_ref['name']}__len", "type": "i64", "span": copy_span(l_ref["span"]), "tags": []},
+                "ptr2": {"node": "VarLoad", "layer": "core2", "name": r_ref["name"], "type": "i64", "span": copy_span(r_ref["span"]), "tags": []},
+                "len2": {"node": "VarLoad", "layer": "core2", "name": f"{r_ref['name']}__len", "type": "i64", "span": copy_span(r_ref["span"]), "tags": []},
+                "span": copy_span(expr["span"]),
+                "tags": copy_tags(expr["tags"]),
+            }
         return {
             "node": "CmpOp",
             "layer": "core2",
@@ -177,37 +341,69 @@ def _lower_expr(
 
 def _lower_stmt(
     stmt: dict[str, Any],
-    table_layouts: dict[str, tuple[int, dict[str, int]]],
+    table_layouts: dict[str, tuple[int, str, int, dict[str, int]]],
     allocated_arenas: list[tuple[str, int, dict[str, Any]]],
 ) -> dict[str, Any]:
     kind = stmt["node"]
     if kind == "TableDecl":
         rows = stmt["rows"]
         fields = stmt["fields"]
+        layout = stmt.get("layout", "SoA")
         col_offsets: dict[str, int] = {}
-        for col_idx, f in enumerate(fields):
-            col_offsets[f["name"]] = col_idx * rows * I64_SIZE
+        if layout == "AoS":
+            stride = len(fields) * I64_SIZE
+            for col_idx, f in enumerate(fields):
+                col_offsets[f["name"]] = col_idx * I64_SIZE
+        else:
+            stride = I64_SIZE
+            for col_idx, f in enumerate(fields):
+                col_offsets[f["name"]] = col_idx * rows * I64_SIZE
         total_bytes = rows * len(fields) * I64_SIZE
-        table_layouts[stmt["name"]] = (rows, col_offsets)
+        table_layouts[stmt["name"]] = (rows, layout, stride, col_offsets)
         allocated_arenas.append((stmt["name"], total_bytes, copy_span(stmt["span"])))
         return {
             "node": "ArenaAlloc",
             "layer": "core2",
             "name": stmt["name"],
-            "layout": "SoA",
+            "layout": layout,
             "rows": rows,
             "total_bytes": total_bytes,
             "span": copy_span(stmt["span"]),
             "tags": copy_tags(stmt["tags"]),
         }
+    if kind == "BufDecl":
+        size = stmt["size"]
+        table_layouts[stmt["name"]] = (size, "Buf", 1, {})
+        allocated_arenas.append((stmt["name"], size, copy_span(stmt["span"])))
+        return {
+            "node": "ArenaAlloc",
+            "layer": "core2",
+            "name": stmt["name"],
+            "layout": "Buf",
+            "rows": size,
+            "total_bytes": size,
+            "span": copy_span(stmt["span"]),
+            "tags": copy_tags(stmt["tags"]),
+        }
+    if kind == "BufStore":
+        return {
+            "node": "BufStore",
+            "layer": "core2",
+            "buf": stmt["buf"],
+            "index": _lower_expr(stmt["index"], table_layouts),
+            "value": _lower_expr(stmt["value"], table_layouts),
+            "span": copy_span(stmt["span"]),
+            "tags": copy_tags(stmt["tags"]),
+        }
     if kind == "FieldStore":
-        _, cols = table_layouts[stmt["table"]]
+        _, _, stride, cols = table_layouts[stmt["table"]]
         col_offset = cols[stmt["field"]]
         return {
             "node": "SoAStore",
             "layer": "core2",
             "table": stmt["table"],
             "col_offset": col_offset,
+            "stride": stride,
             "index": _lower_expr(stmt["index"], table_layouts),
             "value": _lower_expr(stmt["value"], table_layouts),
             "span": copy_span(stmt["span"]),
@@ -230,6 +426,28 @@ def _lower_stmt(
             "value": _lower_expr(stmt["value"], table_layouts),
         }
     if kind == "AssignStmt":
+        if stmt["type"] == "[]u8" and stmt["value"]["node"] == "StrLit":
+            text = stmt["value"]["value"]
+            return {
+                "node": "SliceStore",
+                "layer": "core2",
+                "name": stmt["name"],
+                "len_name": f"{stmt['name']}__len",
+                "data": text,
+                "len": len(text.encode("utf-8")),
+                "span": copy_span(stmt["span"]),
+                "tags": copy_tags(stmt["tags"]),
+            }
+        if stmt["type"] == "[]u8" and stmt["value"]["node"] == "OsArgvExpr":
+            return {
+                "node": "ArgvStore",
+                "layer": "core2",
+                "name": stmt["name"],
+                "len_name": f"{stmt['name']}__len",
+                "index": _lower_expr(stmt["value"]["index"], table_layouts),
+                "span": copy_span(stmt["span"]),
+                "tags": copy_tags(stmt["tags"]),
+            }
         return {
             "node": "VarStore",
             "layer": "core2",
@@ -258,6 +476,85 @@ def _lower_stmt(
             "cond": _lower_expr(stmt["cond"], table_layouts),
             "body": [_lower_stmt(s, table_layouts, allocated_arenas) for s in stmt["body"]],
         }
+    if kind in ("BreakStmt", "ContinueStmt"):
+        return {
+            "node": kind,
+            "layer": "core2",
+            "span": copy_span(stmt["span"]),
+            "tags": copy_tags(stmt["tags"]),
+        }
+    if kind == "ExprStmt":
+        return {
+            "node": "ExprStmt",
+            "layer": "core2",
+            "expr": _lower_expr(stmt["expr"], table_layouts),
+            "span": copy_span(stmt["span"]),
+            "tags": copy_tags(stmt["tags"]),
+        }
+    if kind == "OsPathStmt":
+        out_s: dict[str, Any] = {
+            "node": "SysPathOp",
+            "layer": "core2",
+            "op": stmt["op"],
+            "path": stmt["path"],
+            "type": "i64",
+            "span": copy_span(stmt["span"]),
+            "tags": copy_tags(stmt["tags"]),
+        }
+        if "path2" in stmt:
+            out_s["path2"] = stmt["path2"]
+        return out_s
+    if kind == "FileWriteStmt":
+        val_node = stmt["value"]
+        fd_node = _lower_expr(stmt["fd"], table_layouts)
+        if val_node["node"] == "StrLit":
+            text = val_node["value"]
+            byte_len = len(text.encode("utf-8"))
+            tags = copy_tags(stmt["tags"])
+            if "@readonly" not in tags:
+                tags.append("@readonly")
+            return {
+                "node": "SysWrite",
+                "layer": "core2",
+                "fd_expr": fd_node,
+                "span": copy_span(stmt["span"]),
+                "tags": tags,
+                "slice": {
+                    "node": "SliceConst",
+                    "layer": "core2",
+                    "type": "[]u8",
+                    "data": text,
+                    "len": byte_len,
+                    "span": copy_span(val_node["span"]),
+                    "tags": ["@readonly"],
+                },
+            }
+        if val_node["node"] == "VarRef" and val_node.get("type") == "[]u8":
+            return {
+                "node": "SysWriteSlice",
+                "layer": "core2",
+                "fd_expr": fd_node,
+                "ptr": {"node": "VarLoad", "layer": "core2", "name": val_node["name"], "type": "i64", "span": copy_span(val_node["span"]), "tags": []},
+                "length": {"node": "VarLoad", "layer": "core2", "name": f"{val_node['name']}__len", "type": "i64", "span": copy_span(val_node["span"]), "tags": []},
+                "span": copy_span(stmt["span"]),
+                "tags": copy_tags(stmt["tags"]),
+            }
+        return {
+            "node": "SysWriteInt",
+            "layer": "core2",
+            "fd_expr": fd_node,
+            "span": copy_span(stmt["span"]),
+            "tags": copy_tags(stmt["tags"]),
+            "value": _lower_expr(val_node, table_layouts),
+        }
+    if kind == "FileCloseStmt":
+        return {
+            "node": "SysClose",
+            "layer": "core2",
+            "fd": _lower_expr(stmt["fd"], table_layouts),
+            "span": copy_span(stmt["span"]),
+            "tags": copy_tags(stmt["tags"]),
+        }
     if kind == "PrintStmt":
         val_node = stmt["value"]
         if val_node["node"] == "StrLit":
@@ -282,6 +579,16 @@ def _lower_stmt(
                     "tags": ["@readonly"],
                 },
             }
+        if val_node["node"] == "VarRef" and val_node.get("type") == "[]u8":
+            return {
+                "node": "SysWriteSlice",
+                "layer": "core2",
+                "fd": STDOUT_FD,
+                "ptr": {"node": "VarLoad", "layer": "core2", "name": val_node["name"], "type": "i64", "span": copy_span(val_node["span"]), "tags": []},
+                "length": {"node": "VarLoad", "layer": "core2", "name": f"{val_node['name']}__len", "type": "i64", "span": copy_span(val_node["span"]), "tags": []},
+                "span": copy_span(stmt["span"]),
+                "tags": copy_tags(stmt["tags"]),
+            }
         return {
             "node": "SysWriteInt",
             "layer": "core2",
@@ -296,17 +603,43 @@ def _lower_stmt(
 def lower(ir: dict[str, Any]) -> dict[str, Any]:
     """Lower Core 3 IR to portable Core 2 IR (activates scoped arena & SoA layout lowering)."""
     validate_ir(ir, "core3")
+    global_layouts: dict[str, tuple[int, str, int, dict[str, int]]] = {}
+    for stmt in ir["body"]:
+        if stmt["node"] == "TableDecl":
+            rows = stmt["rows"]
+            fields = stmt["fields"]
+            layout = stmt.get("layout", "SoA")
+            col_offsets: dict[str, int] = {}
+            if layout == "AoS":
+                stride = len(fields) * I64_SIZE
+                for col_idx, f in enumerate(fields):
+                    col_offsets[f["name"]] = col_idx * I64_SIZE
+            else:
+                stride = I64_SIZE
+                for col_idx, f in enumerate(fields):
+                    col_offsets[f["name"]] = col_idx * rows * I64_SIZE
+            global_layouts[stmt["name"]] = (rows, layout, stride, col_offsets)
+        elif stmt["node"] == "BufDecl":
+            global_layouts[stmt["name"]] = (stmt["size"], "Buf", 1, {})
+
     lowered_fns: list[dict[str, Any]] = []
     for fn in ir.get("functions", []):
         if fn["node"] == "FnDef":
-            fn_layouts: dict[str, dict[str, int]] = {}
+            fn_layouts: dict[str, tuple[int, str, int, dict[str, int]]] = dict(global_layouts)
             fn_arenas: list[tuple[str, int, dict[str, Any]]] = []
+            lowered_params: list[dict[str, str]] = []
+            for p in fn["params"]:
+                if p["type"] == "[]u8":
+                    lowered_params.append({"name": p["name"], "type": "i64"})
+                    lowered_params.append({"name": f"{p['name']}__len", "type": "i64"})
+                else:
+                    lowered_params.append({"name": p["name"], "type": p["type"]})
             lowered_fns.append(
                 {
                     "node": "FnDef",
                     "layer": "core2",
                     "name": fn["name"],
-                    "params": [{"name": p["name"], "type": p["type"]} for p in fn["params"]],
+                    "params": lowered_params,
                     "return_type": fn["return_type"],
                     "span": copy_span(fn["span"]),
                     "tags": copy_tags(fn["tags"]),
@@ -337,8 +670,8 @@ def lower(ir: dict[str, Any]) -> dict[str, Any]:
 
     if body and body[-1]["node"] == "SysExit":
         exit_stmt = body.pop()
-        if free_stmts and exit_stmt["code"]["node"] in ("SoACount", "SoASum"):
-            # Hoist table pipeline result into a local before freeing the scoped arena
+        if free_stmts and exit_stmt["code"]["node"] not in ("IntConst", "VarLoad"):
+            # Hoist exit expression into a local before freeing scoped arenas
             body.append(
                 {
                     "node": "VarStore",

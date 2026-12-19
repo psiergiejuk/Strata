@@ -7,7 +7,7 @@ endif
 syntax match strataComment "#.*$"
 
 " Keywords across Core 4 -> Core 1
-syntax keyword strataKeyword if else loop for in fn var return clobbers core1 core2 and or not
+syntax keyword strataKeyword if else match case loop for in fn var return import table clobbers core1 core2 and or not true false
 syntax keyword strataBuiltin exit print syscall ret
 
 " Types and explicit memory layouts

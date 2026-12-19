@@ -1,0 +1,156 @@
+# STRATA Standard Library: re (100% pure @no_alloc STRATA regex engine!)
+# Supports: literals, ., ^, $, *, +, ?, \d, \w, \s, and escaped chars (\(, \), \., \\)
+
+@no_alloc
+fn _atom_len(pat: []u8, pi: i64) -> i64 {
+    if pat[pi] == 92 and pi + 1 < pat.len {
+        return 2
+    }
+    return 1
+}
+
+@no_alloc
+fn _match_atom(pat: []u8, pi: i64, ch: u8) -> i64 {
+    p = pat[pi]
+    if p == 46 {
+        return 1
+    }
+    if p == 92 and pi + 1 < pat.len {
+        esc = pat[pi + 1]
+        if esc == 100 {
+            if ch >= 48 and ch <= 57 {
+                return 1
+            }
+            return 0
+        }
+        if esc == 119 {
+            if ch >= 48 and ch <= 57 or ch >= 65 and ch <= 90 or ch >= 97 and ch <= 122 or ch == 95 {
+                return 1
+            }
+            return 0
+        }
+        if esc == 115 {
+            if ch == 32 or ch == 9 or ch == 10 or ch == 13 {
+                return 1
+            }
+            return 0
+        }
+        if ch == esc {
+            return 1
+        }
+        return 0
+    }
+    if ch == p {
+        return 1
+    }
+    return 0
+}
+
+@no_alloc
+fn _match_here(pat: []u8, pi: i64, text: []u8, ti: i64) -> i64 {
+    if pi == pat.len {
+        return 1
+    }
+    if pat[pi] == 36 and pi + 1 == pat.len {
+        if ti == text.len {
+            return 1
+        }
+        return 0
+    }
+
+    alen = _atom_len(pat, pi)
+    next_pi = pi + alen
+
+    if next_pi < pat.len {
+        q = pat[next_pi]
+        if q == 42 {
+            cur = ti
+            loop cur <= text.len {
+                if _match_here(pat, next_pi + 1, text, cur) == 1 {
+                    return 1
+                }
+                if cur < text.len {
+                    if _match_atom(pat, pi, text[cur]) == 1 {
+                        cur = cur + 1
+                    } else {
+                        return 0
+                    }
+                } else {
+                    return 0
+                }
+            }
+            return 0
+        }
+        if q == 43 {
+            if ti >= text.len {
+                return 0
+            }
+            if _match_atom(pat, pi, text[ti]) == 0 {
+                return 0
+            }
+            cur = ti + 1
+            loop cur <= text.len {
+                if _match_here(pat, next_pi + 1, text, cur) == 1 {
+                    return 1
+                }
+                if cur < text.len {
+                    if _match_atom(pat, pi, text[cur]) == 1 {
+                        cur = cur + 1
+                    } else {
+                        return 0
+                    }
+                } else {
+                    return 0
+                }
+            }
+            return 0
+        }
+        if q == 63 {
+            if ti < text.len {
+                if _match_atom(pat, pi, text[ti]) == 1 {
+                    if _match_here(pat, next_pi + 1, text, ti + 1) == 1 {
+                        return 1
+                    }
+                }
+            }
+            return _match_here(pat, next_pi + 1, text, ti)
+        }
+    }
+
+    if ti < text.len {
+        if _match_atom(pat, pi, text[ti]) == 1 {
+            return _match_here(pat, next_pi, text, ti + 1)
+        }
+    }
+    return 0
+}
+
+@no_alloc
+fn match(pat: []u8, text: []u8) -> i64 {
+    if pat.len > 0 {
+        if pat[0] == 94 {
+            return _match_here(pat, 1, text, 0)
+        }
+    }
+    return _match_here(pat, 0, text, 0)
+}
+
+@no_alloc
+fn search(pat: []u8, text: []u8) -> i64 {
+    if pat.len > 0 {
+        if pat[0] == 94 {
+            if _match_here(pat, 1, text, 0) == 1 {
+                return 0
+            }
+            return -1
+        }
+    }
+    pos = 0
+    loop pos <= text.len {
+        if _match_here(pat, 0, text, pos) == 1 {
+            return pos
+        }
+        pos = pos + 1
+    }
+    return -1
+}

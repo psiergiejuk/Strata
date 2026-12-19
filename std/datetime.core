@@ -1,0 +1,116 @@
+# STRATA Standard Library: datetime (100% pure portable Core 4, UTC Gregorian calendar)
+
+@no_alloc
+fn is_leap_year(y: i64) -> i64 {
+    q4 = y / 4
+    if q4 * 4 != y {
+        return 0
+    }
+    q100 = y / 100
+    if q100 * 100 != y {
+        return 1
+    }
+    q400 = y / 400
+    if q400 * 400 == y {
+        return 1
+    }
+    return 0
+}
+
+@no_alloc
+fn days_in_month(y: i64, m: i64) -> i64 {
+    match m {
+        case 2 {
+            if is_leap_year(y) == 1 {
+                return 29
+            }
+            return 28
+        }
+        case 4 { return 30 }
+        case 6 { return 30 }
+        case 9 { return 30 }
+        case 11 { return 30 }
+        else { return 31 }
+    }
+}
+
+@no_alloc
+fn year(ts: i64) -> i64 {
+    z = ts / 86400 + 719468
+    era = z / 146097
+    doe = z - era * 146097
+    yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    y = yoe + era * 400
+    doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    mp = (5 * doy + 2) / 153
+    if mp >= 10 {
+        return y + 1
+    }
+    return y
+}
+
+@no_alloc
+fn month(ts: i64) -> i64 {
+    z = ts / 86400 + 719468
+    era = z / 146097
+    doe = z - era * 146097
+    yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    mp = (5 * doy + 2) / 153
+    if mp < 10 {
+        return mp + 3
+    }
+    return mp - 9
+}
+
+@no_alloc
+fn day(ts: i64) -> i64 {
+    z = ts / 86400 + 719468
+    era = z / 146097
+    doe = z - era * 146097
+    yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    mp = (5 * doy + 2) / 153
+    return doy - (153 * mp + 2) / 5 + 1
+}
+
+@no_alloc
+fn hour(ts: i64) -> i64 {
+    rem = ts - (ts / 86400) * 86400
+    return rem / 3600
+}
+
+@no_alloc
+fn minute(ts: i64) -> i64 {
+    rem = ts - (ts / 3600) * 3600
+    return rem / 60
+}
+
+@no_alloc
+fn second(ts: i64) -> i64 {
+    return ts - (ts / 60) * 60
+}
+
+@no_alloc
+fn weekday(ts: i64) -> i64 {
+    days = ts / 86400 + 3
+    return days - (days / 7) * 7
+}
+
+@no_alloc
+fn to_unix(y: i64, m: i64, d: i64, hh: i64, mm: i64, ss: i64) -> i64 {
+    yy = y
+    if m <= 2 {
+        yy = y - 1
+    }
+    era = yy / 400
+    yoe = yy - era * 400
+    mp = m - 3
+    if m <= 2 {
+        mp = m + 9
+    }
+    doy = (153 * mp + 2) / 5 + d - 1
+    doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    days = era * 146097 + doe - 719468
+    return days * 86400 + hh * 3600 + mm * 60 + ss
+}

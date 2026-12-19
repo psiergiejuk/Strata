@@ -47,6 +47,16 @@ def core1_to_gas(core1_ir: dict[str, Any]) -> str:
             lines.append("  cqto")
         elif kind == "IdivReg":
             lines.append(f"  idivq %{inst['src']}")
+        elif kind == "AndReg":
+            lines.append(f"  andq %{inst['src']}, %{inst['dst']}")
+        elif kind == "OrReg":
+            lines.append(f"  orq %{inst['src']}, %{inst['dst']}")
+        elif kind == "XorReg":
+            lines.append(f"  xorq %{inst['src']}, %{inst['dst']}")
+        elif kind == "ShlCl":
+            lines.append(f"  shlq %cl, %{inst['dst']}")
+        elif kind == "SarCl":
+            lines.append(f"  sarq %cl, %{inst['dst']}")
         elif kind == "CmpReg":
             lines.append(f"  cmpq %{inst['right']}, %{inst['left']}")
         elif kind == "Jcc":
@@ -67,6 +77,8 @@ def core1_to_gas(core1_ir: dict[str, Any]) -> str:
             lines.append(f"  shlq ${inst['imm']}, %{inst['dst']}")
         elif kind == "LoadMem64":
             lines.append(f"  movq (%{inst['addr']}), %{inst['dst']}")
+        elif kind == "LoadMemByte":
+            lines.append(f"  movzbq (%{inst['addr']}), %{inst['dst']}")
         elif kind == "StoreMem64":
             lines.append(f"  movq %{inst['src']}, (%{inst['addr']})")
         elif kind == "StoreByte":
@@ -108,6 +120,10 @@ def core1_to_gas(core1_ir: dict[str, Any]) -> str:
             lines.append(f"  {mnem} %xmm1, %xmm0")
         elif kind == "F64Cmp":
             lines.append("  ucomisd %xmm1, %xmm0")
+        elif kind == "LoadFrame64":
+            lines.append(f"  movq {inst['offset']}(%rbp), %{inst['dst']}")
+        elif kind == "StoreFrame64":
+            lines.append(f"  movq %{inst['src']}, {inst['offset']}(%rbp)")
         elif kind == "Syscall":
             lines.append("  syscall")
         else:

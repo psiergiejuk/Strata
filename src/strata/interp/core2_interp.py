@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+import time as _pytime
 from typing import Any
 
 from strata.ir.validator import validate_ir
@@ -12,6 +14,14 @@ _MAX_LOOP_ITERS = 1_000_000
 class _ReturnSignal(Exception):
     def __init__(self, value: int) -> None:
         self.value = value
+
+
+class _BreakSignal(Exception):
+    pass
+
+
+class _ContinueSignal(Exception):
+    pass
 
 
 def _to_i64(val: int) -> int:
@@ -42,27 +52,105 @@ def _eval_expr(
         return 1 if expr["value"] else 0
     if kind == "VarLoad":
         return env[expr["name"]]
+    if kind == "LoadByte":
+        idx = int(_eval_expr(expr["index"], env, fns, arenas, stdout_chunks))
+        if "buf" in expr:
+            return int(arenas[expr["buf"]][idx]) & 0xFF
+        base_bytes = _eval_expr(expr["base"], env, fns, arenas, stdout_chunks)
+        return int(base_bytes[idx])
     if kind == "SoALoad":
         idx = _eval_expr(expr["index"], env, fns, arenas, stdout_chunks)
-        slot = (expr["col_offset"] // 8) + idx
+        step = expr.get("stride", 8) // 8
+        slot = (expr["col_offset"] // 8) + idx * step
         return arenas[expr["table"]][slot]
     if kind == "SoACount":
         buf = arenas[expr["table"]]
         lbase = expr["left_offset"] // 8
         rbase = expr["right_offset"] // 8
+        step = expr.get("stride", 8) // 8
         op = expr["op"]
         count = 0
         for i in range(expr["rows"]):
-            lv, rv = buf[lbase + i], buf[rbase + i]
+            lv, rv = buf[lbase + i * step], buf[rbase + i * step]
             if (op == ">" and lv > rv) or (op == "<" and lv < rv) or (op == "==" and lv == rv):
                 count += 1
         return _to_i64(count)
     if kind == "SoASum":
         buf = arenas[expr["table"]]
         base = expr["col_offset"] // 8
+        step = expr.get("stride", 8) // 8
         total = 0
         for i in range(expr["rows"]):
-            total = _to_i64(total + buf[base + i])
+            total = _to_i64(total + buf[base + i * step])
+        return total
+    if kind == "SysTime":
+        return int(_pytime.time())
+    if kind == "SysMonotonicNs":
+        return _pytime.monotonic_ns()
+    if kind == "SysSleepMs":
+        ms = int(_eval_expr(expr["ms"], env, fns, arenas, stdout_chunks))
+        _pytime.sleep(max(ms, 0) / 1000.0)
+        return 0
+    if kind == "SysPathOp":
+        op = expr["op"]
+        p1 = expr["path"]
+        try:
+            if op == "mkdir":
+                os.mkdir(p1, 0o755)
+                return 0
+            if op == "rmdir":
+                os.rmdir(p1)
+                return 0
+            if op == "remove":
+                os.unlink(p1)
+                return 0
+            if op == "rename":
+                os.rename(p1, expr["path2"])
+                return 0
+            if op == "exists":
+                return 1 if os.path.exists(p1) else 0
+        except OSError as exc:
+            return -(exc.errno or 1)
+    if kind == "SysOpen":
+        mode_map = {
+            0: os.O_RDONLY,
+            1: os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
+            2: os.O_WRONLY | os.O_CREAT | os.O_APPEND,
+            3: os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
+        }
+        flags = mode_map.get(expr["mode"], os.O_RDONLY)
+        perm = 0o755 if expr["mode"] == 3 else 0o644
+        try:
+            return os.open(expr["path"], flags, perm)
+        except OSError as exc:
+            return -(exc.errno or 1)
+    if kind == "SysReadBuf":
+        fd = int(_eval_expr(expr["fd"], env, fns, arenas, stdout_chunks))
+        length = int(_eval_expr(expr["length"], env, fns, arenas, stdout_chunks))
+        raw = os.read(fd, length)
+        buf = arenas[expr["buf"]]
+        for i, b in enumerate(raw):
+            buf[i] = b
+        return len(raw)
+    if kind == "SysWriteBuf":
+        fd = int(_eval_expr(expr["fd"], env, fns, arenas, stdout_chunks))
+        length = int(_eval_expr(expr["length"], env, fns, arenas, stdout_chunks))
+        buf = arenas[expr["buf"]]
+        raw = bytes(int(buf[i]) & 0xFF for i in range(length))
+        return os.write(fd, raw)
+    if kind == "SysReadTo":
+        in_fd = int(_eval_expr(expr["in_fd"], env, fns, arenas, stdout_chunks))
+        out_fd = int(_eval_expr(expr["out_fd"], env, fns, arenas, stdout_chunks))
+        total = 0
+        while True:
+            chunk = os.read(in_fd, 4096)
+            if not chunk:
+                break
+            total += len(chunk)
+            if out_fd == 1:
+                stdout_chunks.append(chunk.decode("utf-8", errors="replace"))
+            else:
+                os.write(out_fd, chunk)
         return total
     if kind == "CallExpr":
         fn = fns[expr["callee"]]
@@ -102,6 +190,16 @@ def _eval_expr(
             return _to_i64(left * right)
         if op == "/":
             return _trunc_div(left, right)
+        if op == "&":
+            return _to_i64(left & right)
+        if op == "|":
+            return _to_i64(left | right)
+        if op == "^":
+            return _to_i64(left ^ right)
+        if op == "<<":
+            return _to_i64(left << (right & 63))
+        if op == ">>":
+            return _to_i64(left >> (right & 63))
         raise ValueError(f"Unsupported Core 2 binary op: {op}")
     raise ValueError(f"Unsupported Core 2 expression in interpreter: {kind}")
 
@@ -122,6 +220,13 @@ def _eval_cmp(
             return _eval_cmp(cmp_node["left"], env, fns, arenas, stdout_chunks) or _eval_cmp(
                 cmp_node["right"], env, fns, arenas, stdout_chunks
             )
+    if cmp_node["node"] == "SliceEq":
+        b1 = _eval_expr(cmp_node["ptr1"], env, fns, arenas, stdout_chunks)
+        l1 = int(_eval_expr(cmp_node["len1"], env, fns, arenas, stdout_chunks))
+        b2 = _eval_expr(cmp_node["ptr2"], env, fns, arenas, stdout_chunks)
+        l2 = int(_eval_expr(cmp_node["len2"], env, fns, arenas, stdout_chunks))
+        eq = (l1 == l2) and (b1[:l1] == b2[:l2])
+        return eq if cmp_node["op"] == "==" else (not eq)
     if cmp_node["node"] != "CmpOp":
         return bool(_eval_expr(cmp_node, env, fns, arenas, stdout_chunks))
     left = _eval_expr(cmp_node["left"], env, fns, arenas, stdout_chunks)
@@ -152,24 +257,56 @@ def _exec_stmts(
     for stmt in stmts:
         kind = stmt["node"]
         if kind == "ArenaAlloc":
-            arenas[stmt["name"]] = [0] * (stmt["total_bytes"] // 8)
+            if stmt.get("layout") == "Buf":
+                arenas[stmt["name"]] = [0] * stmt["total_bytes"]
+            else:
+                arenas[stmt["name"]] = [0] * (stmt["total_bytes"] // 8)
         elif kind == "ArenaFree":
             arenas.pop(stmt["name"], None)
+        elif kind == "BufStore":
+            idx = int(_eval_expr(stmt["index"], env, fns, arenas, stdout_chunks))
+            val = int(_eval_expr(stmt["value"], env, fns, arenas, stdout_chunks))
+            arenas[stmt["buf"]][idx] = val & 0xFF
         elif kind == "SoAStore":
             idx = _eval_expr(stmt["index"], env, fns, arenas, stdout_chunks)
             val = _eval_expr(stmt["value"], env, fns, arenas, stdout_chunks)
-            slot = (stmt["col_offset"] // 8) + idx
+            step = stmt.get("stride", 8) // 8
+            slot = (stmt["col_offset"] // 8) + idx * step
             arenas[stmt["table"]][slot] = val
+        elif kind == "SliceStore":
+            raw = stmt["data"].encode("utf-8")
+            env[stmt["name"]] = raw
+            env[stmt["len_name"]] = len(raw)
+        elif kind == "SysWriteSlice":
+            raw = _eval_expr(stmt["ptr"], env, fns, arenas, stdout_chunks)
+            length = int(_eval_expr(stmt["length"], env, fns, arenas, stdout_chunks))
+            stdout_chunks.append(raw[:length].decode("utf-8", errors="replace") + "\n")
         elif kind == "VarStore":
             env[stmt["name"]] = _eval_expr(stmt["value"], env, fns, arenas, stdout_chunks)
         elif kind == "ReturnStmt":
             raise _ReturnSignal(_eval_expr(stmt["value"], env, fns, arenas, stdout_chunks))
         elif kind == "SysWrite":
-            if stmt["fd"] == 1:
+            fd = int(_eval_expr(stmt["fd_expr"], env, fns, arenas, stdout_chunks)) if "fd_expr" in stmt else stmt["fd"]
+            if fd == 1:
                 stdout_chunks.append(stmt["slice"]["data"])
+            else:
+                os.write(fd, stmt["slice"]["data"].encode("utf-8"))
         elif kind == "SysWriteInt":
+            fd = int(_eval_expr(stmt["fd_expr"], env, fns, arenas, stdout_chunks)) if "fd_expr" in stmt else stmt.get("fd", 1)
             val = _eval_expr(stmt["value"], env, fns, arenas, stdout_chunks)
-            stdout_chunks.append(f"{val}\n")
+            text = f"{val}\n"
+            if fd == 1:
+                stdout_chunks.append(text)
+            else:
+                os.write(fd, text.encode("utf-8"))
+        elif kind == "ExprStmt":
+            _eval_expr(stmt["expr"], env, fns, arenas, stdout_chunks)
+        elif kind == "SysPathOp":
+            _eval_expr(stmt, env, fns, arenas, stdout_chunks)
+        elif kind == "SysClose":
+            fd = int(_eval_expr(stmt["fd"], env, fns, arenas, stdout_chunks))
+            if fd >= 3:
+                os.close(fd)
         elif kind == "SysExit":
             return _eval_expr(stmt["code"], env, fns, arenas, stdout_chunks) & 0xFF
         elif kind == "IfStmt":
@@ -183,9 +320,18 @@ def _exec_stmts(
                 iters += 1
                 if iters > _MAX_LOOP_ITERS:
                     raise RuntimeError("Core 2 interpreter loop iteration limit exceeded")
-                rc = _exec_stmts(stmt["body"], env, fns, arenas, stdout_chunks)
+                try:
+                    rc = _exec_stmts(stmt["body"], env, fns, arenas, stdout_chunks)
+                except _BreakSignal:
+                    break
+                except _ContinueSignal:
+                    continue
                 if rc is not None:
                     return rc
+        elif kind == "BreakStmt":
+            raise _BreakSignal()
+        elif kind == "ContinueStmt":
+            raise _ContinueSignal()
         else:
             raise ValueError(f"Unsupported Core 2 statement in interpreter: {kind}")
     return None

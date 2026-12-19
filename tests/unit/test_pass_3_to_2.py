@@ -121,8 +121,8 @@ def test_core3_to_core2_activates_scoped_arena_and_soa_offsets():
     validate_ir(c2, "core2")
 
     nodes = [s["node"] for s in c2["body"]]
-    # Scoped arena: ArenaAlloc at start, ArenaFree inserted before SysExit
-    assert nodes == ["ArenaAlloc", "SoAStore", "SoAStore", "ArenaFree", "SysExit"]
+    # Scoped arena: ArenaAlloc at start, exit expr hoisted to VarStore before ArenaFree (no UAF)
+    assert nodes == ["ArenaAlloc", "SoAStore", "SoAStore", "VarStore", "ArenaFree", "SysExit"]
     alloc = c2["body"][0]
     assert alloc["layout"] == "SoA"
     assert alloc["total_bytes"] == 10 * 2 * 8  # 160 bytes
