@@ -339,6 +339,13 @@ def lower(ir: dict[str, Any]) -> dict[str, Any]:
         "tags": copy_tags(ir["tags"]),
         "instructions": encoded,
     }
+    fn_symbols = [
+        {"name": lbl[len(".L_fn_") :], "offset": off}
+        for lbl, off in code_label_offsets.items()
+        if lbl.startswith(".L_fn_") and not lbl.endswith("_epilogue")
+    ]
+    if fn_symbols:
+        out["symbols"] = fn_symbols
     if rodata_out:
         out["rodata"] = rodata_out
     if "simd_diagnostics" in ir:

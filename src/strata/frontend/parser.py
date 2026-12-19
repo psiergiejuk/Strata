@@ -316,6 +316,8 @@ class _Parser:
             return self.parse_assert_stmt()
         if tok.kind == "IDENT" and tok.value == "with":
             return self.parse_mock_scope()
+        if tok.kind == "IDENT" and tok.value == "struct":
+            return self.parse_struct_decl()
         if tok.kind == "IDENT" and tok.value == "table":
             return self.parse_table_decl()
         if tok.kind == "IDENT" and tok.value == "buf":
@@ -337,6 +339,8 @@ class _Parser:
             return self.parse_match_stmt()
         if tok.kind == "IDENT" and tok.value == "loop":
             return self.parse_loop_stmt()
+        if tok.kind == "IDENT" and tok.value == "for":
+            return self.parse_for_stmt()
         if tok.kind == "IDENT" and tok.value == "break":
             t = self.advance()
             return {"node": "BreakStmt", "layer": "core4", "span": dict(t.span), "tags": ["@no_alloc"]}
@@ -433,6 +437,36 @@ class _Parser:
             "value": val_expr,
             "span": dict(kw.span),
             "tags": ["@no_alloc"],
+        }
+
+    def parse_struct_decl(self) -> dict[str, Any]:
+        kw = self.expect_ident("struct")
+        name_tok = self.expect("IDENT")
+        self.expect("LBRACE")
+        self.skip_newlines()
+        fields: list[dict[str, str]] = []
+        while self.peek().kind != "RBRACE":
+            f_name = self.expect("IDENT").value
+            self.expect("COLON")
+            f_type = self._parse_type_name()
+            fields.append({"name": f_name, "type": f_type})
+            if self.peek().kind == "NEWLINE":
+                self.skip_newlines()
+            elif self.peek().kind != "RBRACE":
+                t = self.peek()
+                raise ParseError(
+                    f"Expected newline or '}}' after struct field, got {t.kind}",
+                    span=Span.from_dict(t.span),
+                    layer="core4",
+                )
+        self.expect("RBRACE")
+        return {
+            "node": "StructDecl",
+            "layer": "core4",
+            "name": name_tok.value,
+            "fields": fields,
+            "span": dict(kw.span),
+            "tags": [],
         }
 
     def parse_buf_decl(self) -> dict[str, Any]:
@@ -544,6 +578,34 @@ class _Parser:
         tbl_tok = self.expect("IDENT")
         self.expect("DOT")
         field_tok = self.expect("IDENT")
+        if self.peek().kind != "LBRACKET":
+            # Struct field assignment: p.x = val or p.x += val
+            flat_name = f"{tbl_tok.value}__{field_tok.value}"
+            op_tok = self.peek()
+            if op_tok.kind in ("PLUSEQ", "MINUSEQ", "STAREQ"):
+                self.advance()
+                rhs = self.parse_expr()
+                op_char = {"PLUSEQ": "+", "MINUSEQ": "-", "STAREQ": "*"}[op_tok.kind]
+                val_e: dict[str, Any] = {
+                    "node": "BinOp",
+                    "layer": "core4",
+                    "op": op_char,
+                    "left": {"node": "VarRef", "layer": "core4", "name": flat_name, "span": dict(tbl_tok.span), "tags": []},
+                    "right": rhs,
+                    "span": dict(op_tok.span),
+                    "tags": [],
+                }
+            else:
+                self.expect("EQ")
+                val_e = self.parse_expr()
+            return {
+                "node": "AssignStmt",
+                "layer": "core4",
+                "name": flat_name,
+                "span": dict(tbl_tok.span),
+                "tags": ["@no_alloc"],
+                "value": val_e,
+            }
         self.expect("LBRACKET")
         idx_expr = self.parse_expr()
         self.expect("RBRACKET")
@@ -656,6 +718,21 @@ class _Parser:
         return left
 
     def parse_cmp_expr(self) -> dict[str, Any]:
+        if self.peek().kind == "IDENT" and self.peek().value == "not":
+            not_tok = self.advance()
+            inner = self.parse_cmp_expr()
+            invert = {"==": "!=", "!=": "==", "<": ">=", ">=": "<", "<=": ">", ">": "<="}
+            if inner["node"] == "CmpOp" and inner["op"] in invert:
+                return {**inner, "op": invert[inner["op"]]}
+            return {
+                "node": "CmpOp",
+                "layer": "core4",
+                "op": "==",
+                "left": inner,
+                "right": {"node": "IntLit", "layer": "core4", "type": "i64", "value": 0, "span": dict(not_tok.span), "tags": []},
+                "span": dict(not_tok.span),
+                "tags": [],
+            }
         left = self.parse_expr()
         tok = self.peek()
         if tok.kind in ("EQEQ", "NEQ", "LT", "LTE", "GT", "GTE"):
@@ -670,14 +747,17 @@ class _Parser:
                 "span": dict(op_tok.span),
                 "tags": [],
             }
-        # Allow standalone boolean expressions (`if flag { ... }`, `if true { ... }`)
         if left["node"] in ("BoolLit", "VarRef", "FieldLoad"):
             return left
-        raise ParseError(
-            f"Expected comparison operator, got {tok.kind} ('{tok.value}')",
-            span=Span.from_dict(tok.span),
-            layer="core4",
-        )
+        return {
+            "node": "CmpOp",
+            "layer": "core4",
+            "op": "!=",
+            "left": left,
+            "right": {"node": "IntLit", "layer": "core4", "type": "i64", "value": 0, "span": dict(left["span"]), "tags": []},
+            "span": dict(left["span"]),
+            "tags": [],
+        }
 
     def parse_if_stmt(self) -> dict[str, Any]:
         kw = self.expect("IDENT")
@@ -733,6 +813,25 @@ class _Parser:
             "subject": subject,
             "cases": cases,
             "else_body": else_body,
+        }
+
+    def parse_for_stmt(self) -> dict[str, Any]:
+        kw = self.expect_ident("for")
+        var_tok = self.expect("IDENT")
+        self.expect_ident("in")
+        start_expr = self.parse_expr()
+        self.expect("DOTDOT")
+        end_expr = self.parse_expr()
+        body = self.parse_block()
+        return {
+            "node": "ForStmt",
+            "layer": "core4",
+            "var": var_tok.value,
+            "start": start_expr,
+            "end": end_expr,
+            "body": body,
+            "span": dict(kw.span),
+            "tags": ["@no_alloc"],
         }
 
     def parse_loop_stmt(self) -> dict[str, Any]:
@@ -1097,6 +1196,16 @@ class _Parser:
                 ms_expr = self.parse_expr()
                 self.expect("RPAREN")
                 return {"node": "SysSleepMsExpr", "layer": "core4", "ms": ms_expr, "span": dict(ident_tok.span), "tags": ["@no_alloc"]}
+            if ident_tok.value == "__sys_tcp_listen" and self.peek().kind == "LPAREN":
+                self.advance()
+                port_expr = self.parse_expr()
+                self.expect("RPAREN")
+                return {"node": "SysTcpListenExpr", "layer": "core4", "port": port_expr, "span": dict(ident_tok.span), "tags": ["@no_alloc"]}
+            if ident_tok.value == "__sys_accept" and self.peek().kind == "LPAREN":
+                self.advance()
+                fd_expr = self.parse_expr()
+                self.expect("RPAREN")
+                return {"node": "SysAcceptExpr", "layer": "core4", "fd": fd_expr, "span": dict(ident_tok.span), "tags": ["@no_alloc"]}
             if ident_tok.value == "file_open" and self.peek().kind == "LPAREN":
                 self.advance()
                 path_str: str | None = None
@@ -1264,6 +1373,14 @@ class _Parser:
                         "span": dict(ident_tok.span),
                         "tags": [],
                     }
+                if self.peek().kind != "LBRACKET":
+                    return {
+                        "node": "VarRef",
+                        "layer": "core4",
+                        "name": f"{ident_tok.value}__{member_tok.value}",
+                        "span": dict(ident_tok.span),
+                        "tags": [],
+                    }
                 self.expect("LBRACKET")
                 idx_expr = self.parse_expr()
                 self.expect("RBRACKET")
@@ -1279,6 +1396,19 @@ class _Parser:
             if self.peek().kind == "LBRACKET":
                 self.advance()
                 idx_expr = self.parse_expr()
+                if self.peek().kind == "DOTDOT":
+                    self.advance()
+                    end_expr = self.parse_expr()
+                    self.expect("RBRACKET")
+                    return {
+                        "node": "SliceSub",
+                        "layer": "core4",
+                        "var": ident_tok.value,
+                        "start": idx_expr,
+                        "end": end_expr,
+                        "span": dict(ident_tok.span),
+                        "tags": [],
+                    }
                 self.expect("RBRACKET")
                 return {
                     "node": "SliceIndex",

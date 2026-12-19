@@ -15,6 +15,11 @@ LINUX_X86_64_SYS_MMAP = 9
 LINUX_X86_64_SYS_MUNMAP = 11
 LINUX_X86_64_SYS_ACCESS = 21
 LINUX_X86_64_SYS_NANOSLEEP = 35
+LINUX_X86_64_SYS_SOCKET = 41
+LINUX_X86_64_SYS_ACCEPT = 43
+LINUX_X86_64_SYS_BIND = 49
+LINUX_X86_64_SYS_LISTEN = 50
+LINUX_X86_64_SYS_SETSOCKOPT = 54
 LINUX_X86_64_SYS_EXIT = 60
 LINUX_X86_64_SYS_RENAME = 82
 LINUX_X86_64_SYS_MKDIR = 83
@@ -74,7 +79,7 @@ def _has_div(expr: dict[str, Any]) -> bool:
 
 def _has_call(expr: dict[str, Any]) -> bool:
     kind = expr["node"]
-    if kind in ("CallExpr", "SoACount", "SoASum", "SysOpen", "SysReadTo", "SysReadBuf", "SysWriteBuf", "SysPathOp", "SysTime", "SysMonotonicNs", "SysSleepMs"):
+    if kind in ("CallExpr", "SoACount", "SoASum", "SysOpen", "SysReadTo", "SysReadBuf", "SysWriteBuf", "SysPathOp", "SysTime", "SysMonotonicNs", "SysSleepMs", "SysTcpListen", "SysAccept"):
         return True
     if kind == "LoadByte":
         return _has_call(expr["index"]) or ("base" in expr and _has_call(expr["base"]))
@@ -127,6 +132,10 @@ def _collect_expr_vars(expr: dict[str, Any], out: set[str]) -> None:
         _collect_expr_vars(expr["length"], out)
     elif kind == "SysSleepMs":
         _collect_expr_vars(expr["ms"], out)
+    elif kind == "SysTcpListen":
+        _collect_expr_vars(expr["port"], out)
+    elif kind == "SysAccept":
+        _collect_expr_vars(expr["fd"], out)
 
 
 def _collect_stmt_vars(stmt: dict[str, Any], defs: set[str], uses: set[str]) -> None:
@@ -155,6 +164,19 @@ def _collect_stmt_vars(stmt: dict[str, Any], defs: set[str], uses: set[str]) -> 
     elif kind == "SliceStore":
         defs.add(stmt["name"])
         defs.add(stmt["len_name"])
+    elif kind == "SliceSubStore":
+        defs.add(stmt["name"])
+        defs.add(stmt["len_name"])
+        _collect_expr_vars(stmt["base"], uses)
+        _collect_expr_vars(stmt["start"], uses)
+        _collect_expr_vars(stmt["end"], uses)
+    elif kind == "SliceCallStore":
+        defs.add(stmt["name"])
+        defs.add(stmt["len_name"])
+        _collect_expr_vars(stmt["call"], uses)
+    elif kind == "ReturnSlice":
+        _collect_expr_vars(stmt["ptr"], uses)
+        _collect_expr_vars(stmt["length"], uses)
     elif kind == "ArgvStore":
         defs.add(stmt["name"])
         defs.add(stmt["len_name"])
@@ -272,6 +294,39 @@ def _emit_store_var(
         )
 
 
+def _emit_bounds_check(
+    idx_reg: str,
+    bound: int,
+    span: dict[str, Any],
+    tags: list[str],
+    instructions: list[dict[str, Any]],
+    state: _LowerState,
+) -> None:
+    """Emit unsigned bounds check: panic with file:line on stderr and exit 101 if idx >=u bound."""
+    bid = state.next_id()
+    ok_lbl = f".L_bc_ok_{bid}"
+    msg_lbl = f".rodata.{len(state.rodata)}"
+    msg = f"PANIC: index out of bounds at {span['file']}:{span['line']}\n".encode("utf-8")
+    state.rodata.append({"label": msg_lbl, "bytes": msg.hex(), "span": copy_span(span)})
+    tmp = "r11" if idx_reg != "r11" else "r10"
+    instructions.extend(
+        [
+            {"node": "MovImm", "layer": "core1", "dst": tmp, "value": bound, "span": copy_span(span), "tags": copy_tags(tags)},
+            {"node": "CmpReg", "layer": "core1", "left": idx_reg, "right": tmp, "span": copy_span(span), "tags": copy_tags(tags)},
+            {"node": "Jcc", "layer": "core1", "cond": "jb", "target": ok_lbl, "span": copy_span(span), "tags": copy_tags(tags)},
+            {"node": "MovImm", "layer": "core1", "dst": "rax", "value": LINUX_X86_64_SYS_WRITE, "span": copy_span(span), "tags": copy_tags(tags)},
+            {"node": "MovImm", "layer": "core1", "dst": "rdi", "value": 2, "span": copy_span(span), "tags": copy_tags(tags)},
+            {"node": "MovSym", "layer": "core1", "dst": "rsi", "symbol": msg_lbl, "span": copy_span(span), "tags": copy_tags(tags)},
+            {"node": "MovImm", "layer": "core1", "dst": "rdx", "value": len(msg), "span": copy_span(span), "tags": copy_tags(tags)},
+            {"node": "Syscall", "layer": "core1", "span": copy_span(span), "tags": copy_tags(tags)},
+            {"node": "MovImm", "layer": "core1", "dst": "rax", "value": LINUX_X86_64_SYS_EXIT, "span": copy_span(span), "tags": copy_tags(tags)},
+            {"node": "MovImm", "layer": "core1", "dst": "rdi", "value": 101, "span": copy_span(span), "tags": copy_tags(tags)},
+            {"node": "Syscall", "layer": "core1", "span": copy_span(span), "tags": copy_tags(tags)},
+            {"node": "Label", "layer": "core1", "name": ok_lbl, "span": copy_span(span), "tags": copy_tags(tags)},
+        ]
+    )
+
+
 def _emit_expr(
     expr: dict[str, Any],
     target_reg: str,
@@ -342,12 +397,16 @@ def _emit_expr(
         else:
             _emit_expr(expr["base"], target_reg, var_regs, scratch_idx, instructions, tags, state)
         _emit_expr(expr["index"], idx_reg, var_regs, scratch_idx + 1, instructions, tags, state)
+        if "bound" in expr and state is not None:
+            _emit_bounds_check(idx_reg, int(expr["bound"]), span, tags, instructions, state)
         instructions.append({"node": "AddReg", "layer": "core1", "dst": target_reg, "src": idx_reg, "span": span, "tags": copy_tags(tags)})
         instructions.append({"node": "LoadMemByte", "layer": "core1", "dst": target_reg, "addr": target_reg, "span": copy_span(span), "tags": copy_tags(tags)})
         return
 
     if kind == "SoALoad":
         _emit_expr(expr["index"], target_reg, var_regs, scratch_idx, instructions, tags, state)
+        if "bound" in expr and state is not None:
+            _emit_bounds_check(target_reg, int(expr["bound"]), span, tags, instructions, state)
         stride = expr.get("stride", 8)
         if stride == 8:
             instructions.append(
@@ -644,6 +703,95 @@ def _emit_expr(
     if kind == "SysArgc":
         instructions.append({"node": "MovSym", "layer": "core1", "dst": target_reg, "symbol": ".global.__argc", "span": span, "tags": copy_tags(tags)})
         instructions.append({"node": "LoadMem64", "layer": "core1", "dst": target_reg, "addr": target_reg, "span": copy_span(span), "tags": copy_tags(tags)})
+        return
+
+    if kind == "SysAccept":
+        _emit_expr(expr["fd"], "rdi", var_regs, 0, instructions, tags, state)
+        instructions.extend(
+            [
+                {"node": "MovImm", "layer": "core1", "dst": "rax", "value": LINUX_X86_64_SYS_ACCEPT, "span": span, "tags": copy_tags(tags)},
+                {"node": "MovImm", "layer": "core1", "dst": "rsi", "value": 0, "span": copy_span(span), "tags": copy_tags(tags)},
+                {"node": "MovImm", "layer": "core1", "dst": "rdx", "value": 0, "span": copy_span(span), "tags": copy_tags(tags)},
+                {"node": "Syscall", "layer": "core1", "span": copy_span(span), "tags": copy_tags(tags)},
+            ]
+        )
+        if target_reg != "rax":
+            instructions.append({"node": "MovReg", "layer": "core1", "dst": target_reg, "src": "rax", "span": copy_span(span), "tags": copy_tags(tags)})
+        return
+
+    if kind == "SysTcpListen":
+        _emit_expr(expr["port"], "rax", var_regs, 0, instructions, tags, state)
+        instructions.extend(
+            [
+                {"node": "PushReg", "layer": "core1", "reg": "rax", "span": span, "tags": copy_tags(tags)},
+                {"node": "SubImm", "layer": "core1", "dst": "rsp", "imm": 32, "span": copy_span(span), "tags": copy_tags(tags)},
+                # socket(AF_INET=2, SOCK_STREAM=1, 0)
+                {"node": "MovImm", "layer": "core1", "dst": "rax", "value": LINUX_X86_64_SYS_SOCKET, "span": copy_span(span), "tags": copy_tags(tags)},
+                {"node": "MovImm", "layer": "core1", "dst": "rdi", "value": 2, "span": copy_span(span), "tags": copy_tags(tags)},
+                {"node": "MovImm", "layer": "core1", "dst": "rsi", "value": 1, "span": copy_span(span), "tags": copy_tags(tags)},
+                {"node": "MovImm", "layer": "core1", "dst": "rdx", "value": 0, "span": copy_span(span), "tags": copy_tags(tags)},
+                {"node": "Syscall", "layer": "core1", "span": copy_span(span), "tags": copy_tags(tags)},
+                # [rsp+24] = srv_fd, [rsp+16] = 1 (SO_REUSEADDR)
+                {"node": "MovReg", "layer": "core1", "dst": "r10", "src": "rsp", "span": copy_span(span), "tags": copy_tags(tags)},
+                {"node": "AddImm", "layer": "core1", "dst": "r10", "imm": 24, "span": copy_span(span), "tags": copy_tags(tags)},
+                {"node": "StoreMem64", "layer": "core1", "addr": "r10", "src": "rax", "span": copy_span(span), "tags": copy_tags(tags)},
+                {"node": "MovReg", "layer": "core1", "dst": "r10", "src": "rsp", "span": copy_span(span), "tags": copy_tags(tags)},
+                {"node": "AddImm", "layer": "core1", "dst": "r10", "imm": 16, "span": copy_span(span), "tags": copy_tags(tags)},
+                {"node": "MovImm", "layer": "core1", "dst": "r11", "value": 1, "span": copy_span(span), "tags": copy_tags(tags)},
+                {"node": "StoreMem64", "layer": "core1", "addr": "r10", "src": "r11", "span": copy_span(span), "tags": copy_tags(tags)},
+                # setsockopt(srv_fd, SOL_SOCKET=1, SO_REUSEADDR=2, rsp+16, 4)
+                {"node": "MovReg", "layer": "core1", "dst": "rdi", "src": "rax", "span": copy_span(span), "tags": copy_tags(tags)},
+                {"node": "MovImm", "layer": "core1", "dst": "rax", "value": LINUX_X86_64_SYS_SETSOCKOPT, "span": copy_span(span), "tags": copy_tags(tags)},
+                {"node": "MovImm", "layer": "core1", "dst": "rsi", "value": 1, "span": copy_span(span), "tags": copy_tags(tags)},
+                {"node": "MovImm", "layer": "core1", "dst": "rdx", "value": 2, "span": copy_span(span), "tags": copy_tags(tags)},
+                {"node": "MovImm", "layer": "core1", "dst": "r8", "value": 4, "span": copy_span(span), "tags": copy_tags(tags)},
+                {"node": "Syscall", "layer": "core1", "span": copy_span(span), "tags": copy_tags(tags)},
+                # Zero sockaddr_in [rsp..rsp+15]
+                {"node": "MovImm", "layer": "core1", "dst": "r11", "value": 0, "span": copy_span(span), "tags": copy_tags(tags)},
+                {"node": "StoreMem64", "layer": "core1", "addr": "rsp", "src": "r11", "span": copy_span(span), "tags": copy_tags(tags)},
+                {"node": "MovReg", "layer": "core1", "dst": "r10", "src": "rsp", "span": copy_span(span), "tags": copy_tags(tags)},
+                {"node": "AddImm", "layer": "core1", "dst": "r10", "imm": 8, "span": copy_span(span), "tags": copy_tags(tags)},
+                {"node": "StoreMem64", "layer": "core1", "addr": "r10", "src": "r11", "span": copy_span(span), "tags": copy_tags(tags)},
+                # sockaddr_in.sin_family = AF_INET (2) at [rsp+0]
+                {"node": "MovReg", "layer": "core1", "dst": "r10", "src": "rsp", "span": copy_span(span), "tags": copy_tags(tags)},
+                {"node": "MovImm", "layer": "core1", "dst": "r11", "value": 2, "span": copy_span(span), "tags": copy_tags(tags)},
+                {"node": "StoreByte", "layer": "core1", "addr": "r10", "src": "r11", "span": copy_span(span), "tags": copy_tags(tags)},
+                # Load port from [rsp+32], write htons(port) to [rsp+2] (hi) and [rsp+3] (lo)
+                {"node": "MovReg", "layer": "core1", "dst": "r10", "src": "rsp", "span": copy_span(span), "tags": copy_tags(tags)},
+                {"node": "AddImm", "layer": "core1", "dst": "r10", "imm": 32, "span": copy_span(span), "tags": copy_tags(tags)},
+                {"node": "LoadMem64", "layer": "core1", "dst": "rax", "addr": "r10", "span": copy_span(span), "tags": copy_tags(tags)},
+                {"node": "MovReg", "layer": "core1", "dst": "r10", "src": "rsp", "span": copy_span(span), "tags": copy_tags(tags)},
+                {"node": "AddImm", "layer": "core1", "dst": "r10", "imm": 3, "span": copy_span(span), "tags": copy_tags(tags)},
+                {"node": "StoreByte", "layer": "core1", "addr": "r10", "src": "rax", "span": copy_span(span), "tags": copy_tags(tags)},
+                {"node": "MovImm", "layer": "core1", "dst": "rcx", "value": 8, "span": copy_span(span), "tags": copy_tags(tags)},
+                {"node": "SarCl", "layer": "core1", "dst": "rax", "span": copy_span(span), "tags": copy_tags(tags)},
+                {"node": "MovReg", "layer": "core1", "dst": "r10", "src": "rsp", "span": copy_span(span), "tags": copy_tags(tags)},
+                {"node": "AddImm", "layer": "core1", "dst": "r10", "imm": 2, "span": copy_span(span), "tags": copy_tags(tags)},
+                {"node": "StoreByte", "layer": "core1", "addr": "r10", "src": "rax", "span": copy_span(span), "tags": copy_tags(tags)},
+                # bind(srv_fd, rsp, 16)
+                {"node": "MovReg", "layer": "core1", "dst": "r10", "src": "rsp", "span": copy_span(span), "tags": copy_tags(tags)},
+                {"node": "AddImm", "layer": "core1", "dst": "r10", "imm": 24, "span": copy_span(span), "tags": copy_tags(tags)},
+                {"node": "LoadMem64", "layer": "core1", "dst": "rdi", "addr": "r10", "span": copy_span(span), "tags": copy_tags(tags)},
+                {"node": "MovImm", "layer": "core1", "dst": "rax", "value": LINUX_X86_64_SYS_BIND, "span": copy_span(span), "tags": copy_tags(tags)},
+                {"node": "MovReg", "layer": "core1", "dst": "rsi", "src": "rsp", "span": copy_span(span), "tags": copy_tags(tags)},
+                {"node": "MovImm", "layer": "core1", "dst": "rdx", "value": 16, "span": copy_span(span), "tags": copy_tags(tags)},
+                {"node": "Syscall", "layer": "core1", "span": copy_span(span), "tags": copy_tags(tags)},
+                # listen(srv_fd, 128)
+                {"node": "MovReg", "layer": "core1", "dst": "r10", "src": "rsp", "span": copy_span(span), "tags": copy_tags(tags)},
+                {"node": "AddImm", "layer": "core1", "dst": "r10", "imm": 24, "span": copy_span(span), "tags": copy_tags(tags)},
+                {"node": "LoadMem64", "layer": "core1", "dst": "rdi", "addr": "r10", "span": copy_span(span), "tags": copy_tags(tags)},
+                {"node": "MovImm", "layer": "core1", "dst": "rax", "value": LINUX_X86_64_SYS_LISTEN, "span": copy_span(span), "tags": copy_tags(tags)},
+                {"node": "MovImm", "layer": "core1", "dst": "rsi", "value": 128, "span": copy_span(span), "tags": copy_tags(tags)},
+                {"node": "Syscall", "layer": "core1", "span": copy_span(span), "tags": copy_tags(tags)},
+                # Return srv_fd
+                {"node": "MovReg", "layer": "core1", "dst": "r10", "src": "rsp", "span": copy_span(span), "tags": copy_tags(tags)},
+                {"node": "AddImm", "layer": "core1", "dst": "r10", "imm": 24, "span": copy_span(span), "tags": copy_tags(tags)},
+                {"node": "LoadMem64", "layer": "core1", "dst": "rax", "addr": "r10", "span": copy_span(span), "tags": copy_tags(tags)},
+                {"node": "AddImm", "layer": "core1", "dst": "rsp", "imm": 40, "span": copy_span(span), "tags": copy_tags(tags)},
+            ]
+        )
+        if target_reg != "rax":
+            instructions.append({"node": "MovReg", "layer": "core1", "dst": target_reg, "src": "rax", "span": copy_span(span), "tags": copy_tags(tags)})
         return
 
     if kind == "SysOpen":
@@ -1066,6 +1214,8 @@ class _LowerState:
             addr_reg = SCRATCH_REG_POOL[0]
             val_reg = SCRATCH_REG_POOL[1]
             _emit_expr(stmt["index"], addr_reg, self.var_regs, 1, self.instructions, tags, self)
+            if "bound" in stmt:
+                _emit_bounds_check(addr_reg, int(stmt["bound"]), span, tags, self.instructions, self)
             stride = stmt.get("stride", 8)
             if stride == 8:
                 self.instructions.append(
@@ -1120,6 +1270,8 @@ class _LowerState:
             addr_reg = SCRATCH_REG_POOL[0]
             val_reg = SCRATCH_REG_POOL[1]
             _emit_expr(stmt["index"], addr_reg, self.var_regs, 1, self.instructions, tags, self)
+            if "bound" in stmt:
+                _emit_bounds_check(addr_reg, int(stmt["bound"]), span, tags, self.instructions, self)
             bname = stmt["buf"]
             if bname not in self.var_regs:
                 self.instructions.append({"node": "MovSym", "layer": "core1", "dst": val_reg, "symbol": f".global.arena_{bname}", "span": span, "tags": copy_tags(tags)})
@@ -1148,6 +1300,38 @@ class _LowerState:
             _emit_store_var(self.var_regs[stmt["name"]], "r8", span, tags, self.instructions)
             self.instructions.append({"node": "MovImm", "layer": "core1", "dst": "r8", "value": stmt["len"], "span": copy_span(span), "tags": copy_tags(tags)})
             _emit_store_var(self.var_regs[stmt["len_name"]], "r8", span, tags, self.instructions)
+        elif kind == "SliceSubStore":
+            span = copy_span(stmt["span"])
+            _emit_expr(stmt["start"], "rax", self.var_regs, 0, self.instructions, tags, self)
+            self.instructions.append({"node": "PushReg", "layer": "core1", "reg": "rax", "span": copy_span(span), "tags": copy_tags(tags)})
+            _emit_expr(stmt["end"], "r9", self.var_regs, 1, self.instructions, tags, self)
+            self.instructions.append({"node": "PushReg", "layer": "core1", "reg": "r9", "span": copy_span(span), "tags": copy_tags(tags)})
+            _emit_expr(stmt["base"], "rax", self.var_regs, 0, self.instructions, tags, self)
+            self.instructions.extend(
+                [
+                    {"node": "PopReg", "layer": "core1", "reg": "r9", "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "PopReg", "layer": "core1", "reg": "r8", "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "AddReg", "layer": "core1", "dst": "rax", "src": "r8", "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "SubReg", "layer": "core1", "dst": "r9", "src": "r8", "span": copy_span(span), "tags": copy_tags(tags)},
+                ]
+            )
+            _emit_store_var(self.var_regs[stmt["name"]], "rax", span, tags, self.instructions)
+            _emit_store_var(self.var_regs[stmt["len_name"]], "r9", span, tags, self.instructions)
+        elif kind == "SliceCallStore":
+            span = copy_span(stmt["span"])
+            _emit_expr(stmt["call"], "rax", self.var_regs, 0, self.instructions, tags, self)
+            _emit_store_var(self.var_regs[stmt["name"]], "rax", span, tags, self.instructions)
+            _emit_store_var(self.var_regs[stmt["len_name"]], "rdx", span, tags, self.instructions)
+        elif kind == "ReturnSlice":
+            span = copy_span(stmt["span"])
+            _emit_expr(stmt["length"], "rax", self.var_regs, 0, self.instructions, tags, self)
+            self.instructions.append({"node": "PushReg", "layer": "core1", "reg": "rax", "span": copy_span(span), "tags": copy_tags(tags)})
+            _emit_expr(stmt["ptr"], "rax", self.var_regs, 0, self.instructions, tags, self)
+            self.instructions.append({"node": "PopReg", "layer": "core1", "reg": "rdx", "span": copy_span(span), "tags": copy_tags(tags)})
+            if self.epilogue_label:
+                self.instructions.append(
+                    {"node": "Jmp", "layer": "core1", "target": self.epilogue_label, "span": copy_span(span), "tags": copy_tags(tags)}
+                )
         elif kind == "ArgvStore":
             span = copy_span(stmt["span"])
             aid = self.next_id()

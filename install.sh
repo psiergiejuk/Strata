@@ -1,0 +1,24 @@
+#!/usr/bin/env sh
+# STRATA native compiler (stratac) installer for Linux x86-64
+# Usage: curl -fsSL https://raw.githubusercontent.com/psiergiejuk/Strata/main/install.sh | sh
+set -eu
+
+REPO="psiergiejuk/Strata"
+INSTALL_DIR="${STRATA_INSTALL_DIR:-$HOME/.local/bin}"
+BIN_NAME="stratac"
+
+ARCH="$(uname -m)"
+OS="$(uname -s)"
+if [ "$OS" != "Linux" ] || [ "$ARCH" != "x86_64" ]; then
+    echo "error: STRATA native binaries currently target Linux x86_64 (detected: $OS $ARCH)" >&2
+    exit 1
+fi
+
+mkdir -p "$INSTALL_DIR"
+URL="https://github.com/$REPO/releases/latest/download/stratac-linux-x86_64"
+echo "Downloading STRATA native compiler from $URL ..."
+curl -fsSL "$URL" -o "$INSTALL_DIR/$BIN_NAME"
+chmod +x "$INSTALL_DIR/$BIN_NAME"
+
+echo "Installed $BIN_NAME to $INSTALL_DIR/$BIN_NAME"
+echo "Make sure $INSTALL_DIR is in your PATH, then run: stratac <input.core> <output_bin>"
