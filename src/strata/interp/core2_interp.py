@@ -1,0 +1,208 @@
+from __future__ import annotations
+
+from typing import Any
+
+from strata.ir.validator import validate_ir
+
+_MASK64 = (1 << 64) - 1
+_SIGN64 = 1 << 63
+_MAX_LOOP_ITERS = 1_000_000
+
+
+class _ReturnSignal(Exception):
+    def __init__(self, value: int) -> None:
+        self.value = value
+
+
+def _to_i64(val: int) -> int:
+    v = val & _MASK64
+    return v - (1 << 64) if v >= _SIGN64 else v
+
+
+def _trunc_div(a: int, b: int) -> int:
+    if b == 0:
+        raise ZeroDivisionError("Division by zero in Core 2 interpreter")
+    q = abs(a) // abs(b)
+    return _to_i64(-q if (a < 0) ^ (b < 0) else q)
+
+
+def _eval_expr(
+    expr: dict[str, Any],
+    env: dict[str, Any],
+    fns: dict[str, dict[str, Any]],
+    arenas: dict[str, list[Any]],
+    stdout_chunks: list[str],
+) -> Any:
+    kind = expr["node"]
+    if kind == "IntConst":
+        return _to_i64(int(expr["value"]))
+    if kind == "FloatConst":
+        return float(expr["value"])
+    if kind == "BoolConst":
+        return 1 if expr["value"] else 0
+    if kind == "VarLoad":
+        return env[expr["name"]]
+    if kind == "SoALoad":
+        idx = _eval_expr(expr["index"], env, fns, arenas, stdout_chunks)
+        slot = (expr["col_offset"] // 8) + idx
+        return arenas[expr["table"]][slot]
+    if kind == "SoACount":
+        buf = arenas[expr["table"]]
+        lbase = expr["left_offset"] // 8
+        rbase = expr["right_offset"] // 8
+        op = expr["op"]
+        count = 0
+        for i in range(expr["rows"]):
+            lv, rv = buf[lbase + i], buf[rbase + i]
+            if (op == ">" and lv > rv) or (op == "<" and lv < rv) or (op == "==" and lv == rv):
+                count += 1
+        return _to_i64(count)
+    if kind == "SoASum":
+        buf = arenas[expr["table"]]
+        base = expr["col_offset"] // 8
+        total = 0
+        for i in range(expr["rows"]):
+            total = _to_i64(total + buf[base + i])
+        return total
+    if kind == "CallExpr":
+        fn = fns[expr["callee"]]
+        if fn["node"] != "FnDef":
+            raise ValueError(f"Core 2 interpreter cannot execute target-specific {fn['node']} '{fn['name']}'")
+        arg_vals = [_eval_expr(a, env, fns, arenas, stdout_chunks) for a in expr["args"]]
+        fn_env = {p["name"]: v for p, v in zip(fn["params"], arg_vals)}
+        try:
+            _exec_stmts(fn["body"], fn_env, fns, arenas, stdout_chunks)
+        except _ReturnSignal as ret:
+            return ret.value
+        return 0
+    if kind == "UnaryOp":
+        val = _eval_expr(expr["operand"], env, fns, arenas, stdout_chunks)
+        if expr["op"] == "-":
+            return _to_i64(-val)
+        raise ValueError(f"Unsupported Core 2 unary op: {expr['op']}")
+    if kind == "BinOp":
+        left = _eval_expr(expr["left"], env, fns, arenas, stdout_chunks)
+        right = _eval_expr(expr["right"], env, fns, arenas, stdout_chunks)
+        op = expr["op"]
+        if expr.get("type") == "f64":
+            lf, rf = float(left), float(right)
+            if op == "+":
+                return lf + rf
+            if op == "-":
+                return lf - rf
+            if op == "*":
+                return lf * rf
+            if op == "/":
+                return lf / rf
+        if op == "+":
+            return _to_i64(left + right)
+        if op == "-":
+            return _to_i64(left - right)
+        if op == "*":
+            return _to_i64(left * right)
+        if op == "/":
+            return _trunc_div(left, right)
+        raise ValueError(f"Unsupported Core 2 binary op: {op}")
+    raise ValueError(f"Unsupported Core 2 expression in interpreter: {kind}")
+
+
+def _eval_cmp(
+    cmp_node: dict[str, Any],
+    env: dict[str, int],
+    fns: dict[str, dict[str, Any]],
+    arenas: dict[str, list[int]],
+    stdout_chunks: list[str],
+) -> bool:
+    if cmp_node["node"] == "BoolOp":
+        if cmp_node["op"] == "and":
+            return _eval_cmp(cmp_node["left"], env, fns, arenas, stdout_chunks) and _eval_cmp(
+                cmp_node["right"], env, fns, arenas, stdout_chunks
+            )
+        if cmp_node["op"] == "or":
+            return _eval_cmp(cmp_node["left"], env, fns, arenas, stdout_chunks) or _eval_cmp(
+                cmp_node["right"], env, fns, arenas, stdout_chunks
+            )
+    if cmp_node["node"] != "CmpOp":
+        return bool(_eval_expr(cmp_node, env, fns, arenas, stdout_chunks))
+    left = _eval_expr(cmp_node["left"], env, fns, arenas, stdout_chunks)
+    right = _eval_expr(cmp_node["right"], env, fns, arenas, stdout_chunks)
+    op = cmp_node["op"]
+    if op == "==":
+        return left == right
+    if op == "!=":
+        return left != right
+    if op == "<":
+        return left < right
+    if op == "<=":
+        return left <= right
+    if op == ">":
+        return left > right
+    if op == ">=":
+        return left >= right
+    raise ValueError(f"Unsupported Core 2 comparison op: {op}")
+
+
+def _exec_stmts(
+    stmts: list[dict[str, Any]],
+    env: dict[str, int],
+    fns: dict[str, dict[str, Any]],
+    arenas: dict[str, list[int]],
+    stdout_chunks: list[str],
+) -> int | None:
+    for stmt in stmts:
+        kind = stmt["node"]
+        if kind == "ArenaAlloc":
+            arenas[stmt["name"]] = [0] * (stmt["total_bytes"] // 8)
+        elif kind == "ArenaFree":
+            arenas.pop(stmt["name"], None)
+        elif kind == "SoAStore":
+            idx = _eval_expr(stmt["index"], env, fns, arenas, stdout_chunks)
+            val = _eval_expr(stmt["value"], env, fns, arenas, stdout_chunks)
+            slot = (stmt["col_offset"] // 8) + idx
+            arenas[stmt["table"]][slot] = val
+        elif kind == "VarStore":
+            env[stmt["name"]] = _eval_expr(stmt["value"], env, fns, arenas, stdout_chunks)
+        elif kind == "ReturnStmt":
+            raise _ReturnSignal(_eval_expr(stmt["value"], env, fns, arenas, stdout_chunks))
+        elif kind == "SysWrite":
+            if stmt["fd"] == 1:
+                stdout_chunks.append(stmt["slice"]["data"])
+        elif kind == "SysWriteInt":
+            val = _eval_expr(stmt["value"], env, fns, arenas, stdout_chunks)
+            stdout_chunks.append(f"{val}\n")
+        elif kind == "SysExit":
+            return _eval_expr(stmt["code"], env, fns, arenas, stdout_chunks) & 0xFF
+        elif kind == "IfStmt":
+            branch = stmt["then_body"] if _eval_cmp(stmt["cond"], env, fns, arenas, stdout_chunks) else stmt["else_body"]
+            rc = _exec_stmts(branch, env, fns, arenas, stdout_chunks)
+            if rc is not None:
+                return rc
+        elif kind == "LoopStmt":
+            iters = 0
+            while _eval_cmp(stmt["cond"], env, fns, arenas, stdout_chunks):
+                iters += 1
+                if iters > _MAX_LOOP_ITERS:
+                    raise RuntimeError("Core 2 interpreter loop iteration limit exceeded")
+                rc = _exec_stmts(stmt["body"], env, fns, arenas, stdout_chunks)
+                if rc is not None:
+                    return rc
+        else:
+            raise ValueError(f"Unsupported Core 2 statement in interpreter: {kind}")
+    return None
+
+
+def exec_core2(core2_ir: dict[str, Any]) -> tuple[int, str]:
+    """Execute portable Core 2 IR directly and return (exit_code, stdout)."""
+    validate_ir(core2_ir, "core2")
+    fns = {fn["name"]: fn for fn in core2_ir.get("functions", [])}
+    env: dict[str, int] = {}
+    arenas: dict[str, list[int]] = {}
+    stdout_chunks: list[str] = []
+    rc = _exec_stmts(core2_ir["body"], env, fns, arenas, stdout_chunks)
+    return (0 if rc is None else rc, "".join(stdout_chunks))
+
+
+def run_core2(core2_ir: dict[str, Any]) -> int:
+    """Execute portable Core 2 IR directly and return the process exit code (0..255)."""
+    rc, _ = exec_core2(core2_ir)
+    return rc

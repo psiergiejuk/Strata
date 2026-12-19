@@ -1,0 +1,299 @@
+from __future__ import annotations
+
+from typing import Any
+
+from strata.backend.x86_64 import (
+    CALL_REL32_SIZE,
+    JCC_REL32_SIZE,
+    JMP_REL32_SIZE,
+    LEA_RIP_SIZE,
+    encode_add_imm8,
+    encode_add_reg,
+    encode_avx2_add_ymm0,
+    encode_avx2_cmp_ymm,
+    encode_avx2_hsum_ymm0_to_rax,
+    encode_avx2_load_ymm,
+    encode_avx2_sub_ymm0,
+    encode_avx2_zero_ymm0,
+    encode_avx2_zeroupper,
+    encode_call_rel32,
+    encode_cmp_reg,
+    encode_cqo,
+    encode_f64_binop,
+    encode_f64_cmp,
+    encode_idiv_reg,
+    encode_imul_reg,
+    encode_jcc_rel32,
+    encode_jmp_rel32,
+    encode_lea_rip,
+    encode_load_mem64,
+    encode_mov_from_xmm0,
+    encode_mov_imm,
+    encode_mov_reg,
+    encode_mov_to_xmm,
+    encode_neg_reg,
+    encode_pop_reg,
+    encode_push_reg,
+    encode_ret,
+    encode_shl_imm,
+    encode_store_byte,
+    encode_store_mem64,
+    encode_sub_imm8,
+    encode_sub_reg,
+    encode_syscall,
+    format_lea_rip_mnemonic,
+    format_mov_mnemonic,
+)
+from strata.ir.nodes import copy_span, copy_tags
+from strata.ir.validator import validate_ir
+
+
+def _inst_size(inst: dict[str, Any]) -> int:
+    kind = inst["node"]
+    if kind == "Label":
+        return 0
+    if kind == "MovImm":
+        return len(encode_mov_imm(inst["dst"], inst["value"]))
+    if kind == "MovSym":
+        return LEA_RIP_SIZE
+    if kind == "MovReg":
+        return len(encode_mov_reg(inst["dst"], inst["src"]))
+    if kind == "AddReg":
+        return len(encode_add_reg(inst["dst"], inst["src"]))
+    if kind == "SubReg":
+        return len(encode_sub_reg(inst["dst"], inst["src"]))
+    if kind == "MulReg":
+        return len(encode_imul_reg(inst["dst"], inst["src"]))
+    if kind == "NegReg":
+        return len(encode_neg_reg(inst["dst"]))
+    if kind == "Cqo":
+        return len(encode_cqo())
+    if kind == "IdivReg":
+        return len(encode_idiv_reg(inst["src"]))
+    if kind == "CmpReg":
+        return len(encode_cmp_reg(inst["left"], inst["right"]))
+    if kind == "Jcc":
+        return JCC_REL32_SIZE
+    if kind == "Jmp":
+        return JMP_REL32_SIZE
+    if kind == "PushReg":
+        return len(encode_push_reg(inst["reg"]))
+    if kind == "PopReg":
+        return len(encode_pop_reg(inst["reg"]))
+    if kind == "Call":
+        return CALL_REL32_SIZE
+    if kind == "Ret":
+        return len(encode_ret())
+    if kind == "ShlImm":
+        return len(encode_shl_imm(inst["dst"], inst["imm"]))
+    if kind == "LoadMem64":
+        return len(encode_load_mem64(inst["dst"], inst["addr"]))
+    if kind == "StoreMem64":
+        return len(encode_store_mem64(inst["addr"], inst["src"]))
+    if kind == "StoreByte":
+        return len(encode_store_byte(inst["addr"], inst["src"]))
+    if kind == "AddImm":
+        return len(encode_add_imm8(inst["dst"], inst["imm"]))
+    if kind == "SubImm":
+        return len(encode_sub_imm8(inst["dst"], inst["imm"]))
+    if kind == "Avx2ZeroYmm0":
+        return len(encode_avx2_zero_ymm0())
+    if kind == "Avx2LoadYmm":
+        return len(encode_avx2_load_ymm(inst["ymm"], inst["addr"]))
+    if kind == "Avx2CmpYmm":
+        return len(encode_avx2_cmp_ymm(inst["op"]))
+    if kind == "Avx2SubYmm0":
+        return len(encode_avx2_sub_ymm0())
+    if kind == "Avx2AddYmm0":
+        return len(encode_avx2_add_ymm0())
+    if kind == "Avx2HsumYmm0ToRax":
+        return len(encode_avx2_hsum_ymm0_to_rax())
+    if kind == "Avx2ZeroUpper":
+        return len(encode_avx2_zeroupper())
+    if kind == "MovToXmm":
+        return len(encode_mov_to_xmm(inst["xmm"], inst["src"]))
+    if kind == "MovFromXmm":
+        return len(encode_mov_from_xmm0(inst["dst"]))
+    if kind == "F64BinOp":
+        return len(encode_f64_binop(inst["op"]))
+    if kind == "F64Cmp":
+        return len(encode_f64_cmp())
+    if kind == "Syscall":
+        return len(encode_syscall())
+    raise ValueError(f"Unsupported Core 1 instruction node: {kind}")
+
+
+def lower(ir: dict[str, Any]) -> dict[str, Any]:
+    """Lower Core 1 Structured Assembly IR to Core 0 Machine Code IR."""
+    validate_ir(ir, "core1")
+
+    inst_offsets: list[int] = []
+    code_label_offsets: dict[str, int] = {}
+    offset = 0
+    for inst in ir["instructions"]:
+        inst_offsets.append(offset)
+        if inst["node"] == "Label":
+            code_label_offsets[inst["name"]] = offset
+        else:
+            offset += _inst_size(inst)
+    text_size = offset
+
+    rodata_offsets: dict[str, int] = {}
+    rodata_out: list[dict[str, Any]] = []
+    ro_cursor = text_size
+    for entry in ir.get("rodata", []):
+        rodata_offsets[entry["label"]] = ro_cursor
+        ro_cursor += len(bytes.fromhex(entry["bytes"]))
+        rodata_out.append(
+            {
+                "label": entry["label"],
+                "bytes": entry["bytes"],
+                "span": copy_span(entry["span"]),
+            }
+        )
+
+    encoded: list[dict[str, Any]] = []
+    for inst, inst_off in zip(ir["instructions"], inst_offsets):
+        kind = inst["node"]
+        if kind == "Label":
+            continue
+        if kind == "MovImm":
+            raw = encode_mov_imm(inst["dst"], inst["value"])
+            mnemonic = format_mov_mnemonic(inst["dst"], inst["value"])
+        elif kind == "MovSym":
+            target_off = rodata_offsets[inst["symbol"]]
+            disp32 = target_off - (inst_off + LEA_RIP_SIZE)
+            raw = encode_lea_rip(inst["dst"], disp32)
+            mnemonic = format_lea_rip_mnemonic(inst["dst"], disp32)
+        elif kind == "MovReg":
+            raw = encode_mov_reg(inst["dst"], inst["src"])
+            mnemonic = f"mov {inst['dst']}, {inst['src']}"
+        elif kind == "AddReg":
+            raw = encode_add_reg(inst["dst"], inst["src"])
+            mnemonic = f"add {inst['dst']}, {inst['src']}"
+        elif kind == "SubReg":
+            raw = encode_sub_reg(inst["dst"], inst["src"])
+            mnemonic = f"sub {inst['dst']}, {inst['src']}"
+        elif kind == "MulReg":
+            raw = encode_imul_reg(inst["dst"], inst["src"])
+            mnemonic = f"imul {inst['dst']}, {inst['src']}"
+        elif kind == "NegReg":
+            raw = encode_neg_reg(inst["dst"])
+            mnemonic = f"neg {inst['dst']}"
+        elif kind == "Cqo":
+            raw = encode_cqo()
+            mnemonic = "cqo"
+        elif kind == "IdivReg":
+            raw = encode_idiv_reg(inst["src"])
+            mnemonic = f"idiv {inst['src']}"
+        elif kind == "CmpReg":
+            raw = encode_cmp_reg(inst["left"], inst["right"])
+            mnemonic = f"cmp {inst['left']}, {inst['right']}"
+        elif kind == "Jcc":
+            target_off = code_label_offsets[inst["target"]]
+            rel32 = target_off - (inst_off + JCC_REL32_SIZE)
+            raw = encode_jcc_rel32(inst["cond"], rel32)
+            mnemonic = f"{inst['cond']} {rel32:+d}"
+        elif kind == "Jmp":
+            target_off = code_label_offsets[inst["target"]]
+            rel32 = target_off - (inst_off + JMP_REL32_SIZE)
+            raw = encode_jmp_rel32(rel32)
+            mnemonic = f"jmp {rel32:+d}"
+        elif kind == "PushReg":
+            raw = encode_push_reg(inst["reg"])
+            mnemonic = f"push {inst['reg']}"
+        elif kind == "PopReg":
+            raw = encode_pop_reg(inst["reg"])
+            mnemonic = f"pop {inst['reg']}"
+        elif kind == "Call":
+            target_off = code_label_offsets[inst["target"]]
+            rel32 = target_off - (inst_off + CALL_REL32_SIZE)
+            raw = encode_call_rel32(rel32)
+            mnemonic = f"call {rel32:+d}"
+        elif kind == "Ret":
+            raw = encode_ret()
+            mnemonic = "ret"
+        elif kind == "ShlImm":
+            raw = encode_shl_imm(inst["dst"], inst["imm"])
+            mnemonic = f"shl {inst['dst']}, {inst['imm']}"
+        elif kind == "LoadMem64":
+            raw = encode_load_mem64(inst["dst"], inst["addr"])
+            mnemonic = f"mov {inst['dst']}, [{inst['addr']}]"
+        elif kind == "StoreMem64":
+            raw = encode_store_mem64(inst["addr"], inst["src"])
+            mnemonic = f"mov [{inst['addr']}], {inst['src']}"
+        elif kind == "StoreByte":
+            raw = encode_store_byte(inst["addr"], inst["src"])
+            mnemonic = f"mov byte [{inst['addr']}], {inst['src']}l"
+        elif kind == "AddImm":
+            raw = encode_add_imm8(inst["dst"], inst["imm"])
+            mnemonic = f"add {inst['dst']}, {inst['imm']}"
+        elif kind == "SubImm":
+            raw = encode_sub_imm8(inst["dst"], inst["imm"])
+            mnemonic = f"sub {inst['dst']}, {inst['imm']}"
+        elif kind == "Avx2ZeroYmm0":
+            raw = encode_avx2_zero_ymm0()
+            mnemonic = "vpxor ymm0, ymm0, ymm0"
+        elif kind == "Avx2LoadYmm":
+            raw = encode_avx2_load_ymm(inst["ymm"], inst["addr"])
+            mnemonic = f"vmovdqu ymm{inst['ymm']}, [{inst['addr']}]"
+        elif kind == "Avx2CmpYmm":
+            raw = encode_avx2_cmp_ymm(inst["op"])
+            mnem = "vpcmpgtq" if inst["op"] == ">" else "vpcmpeqq"
+            mnemonic = f"{mnem} ymm1, ymm1, ymm2"
+        elif kind == "Avx2SubYmm0":
+            raw = encode_avx2_sub_ymm0()
+            mnemonic = "vpsubq ymm0, ymm0, ymm1"
+        elif kind == "Avx2AddYmm0":
+            raw = encode_avx2_add_ymm0()
+            mnemonic = "vpaddq ymm0, ymm0, ymm1"
+        elif kind == "Avx2HsumYmm0ToRax":
+            raw = encode_avx2_hsum_ymm0_to_rax()
+            mnemonic = "hsum ymm0 -> rax"
+        elif kind == "Avx2ZeroUpper":
+            raw = encode_avx2_zeroupper()
+            mnemonic = "vzeroupper"
+        elif kind == "MovToXmm":
+            raw = encode_mov_to_xmm(inst["xmm"], inst["src"])
+            mnemonic = f"movq xmm{inst['xmm']}, {inst['src']}"
+        elif kind == "MovFromXmm":
+            raw = encode_mov_from_xmm0(inst["dst"])
+            mnemonic = f"movq {inst['dst']}, xmm0"
+        elif kind == "F64BinOp":
+            raw = encode_f64_binop(inst["op"])
+            mnem = {"+": "addsd", "-": "subsd", "*": "mulsd", "/": "divsd"}[inst["op"]]
+            mnemonic = f"{mnem} xmm0, xmm1"
+        elif kind == "F64Cmp":
+            raw = encode_f64_cmp()
+            mnemonic = "ucomisd xmm0, xmm1"
+        elif kind == "Syscall":
+            raw = encode_syscall()
+            mnemonic = "syscall"
+        else:
+            raise ValueError(f"Unsupported Core 1 instruction node: {kind}")
+
+        encoded.append(
+            {
+                "node": "EncodedInst",
+                "layer": "core0",
+                "bytes": raw.hex(),
+                "mnemonic": mnemonic,
+                "span": copy_span(inst["span"]),
+                "tags": copy_tags(inst["tags"]),
+            }
+        )
+
+    out: dict[str, Any] = {
+        "node": "MachineCode",
+        "layer": "core0",
+        "arch": ir["arch"],
+        "span": copy_span(ir["span"]),
+        "tags": copy_tags(ir["tags"]),
+        "instructions": encoded,
+    }
+    if rodata_out:
+        out["rodata"] = rodata_out
+    if "simd_diagnostics" in ir:
+        out["simd_diagnostics"] = list(ir["simd_diagnostics"])
+    validate_ir(out, "core0")
+    return out
