@@ -211,6 +211,35 @@ def encode_shl_imm(dst: str, imm8: int) -> bytes:
     return bytes([rex, 0xC1, modrm, imm8])
 
 
+def encode_and_reg(dst: str, src: str) -> bytes:
+    """Encode 64-bit `and dst, src` (REX 21 /r)."""
+    return _encode_rm_r(0x21, dst, src)
+
+
+def encode_or_reg(dst: str, src: str) -> bytes:
+    """Encode 64-bit `or dst, src` (REX 09 /r)."""
+    return _encode_rm_r(0x09, dst, src)
+
+
+def encode_xor_reg(dst: str, src: str) -> bytes:
+    """Encode 64-bit `xor dst, src` (REX 31 /r)."""
+    return _encode_rm_r(0x31, dst, src)
+
+
+def encode_shl_cl(dst: str) -> bytes:
+    """Encode 64-bit `shl dst, cl` (REX d3 /4)."""
+    dst_code, dst_ext, _ = _reg_info(dst)
+    rex = _rex(w=True, b=dst_ext)
+    return bytes([rex, 0xD3, 0xE0 | dst_code])
+
+
+def encode_sar_cl(dst: str) -> bytes:
+    """Encode 64-bit `sar dst, cl` (REX d3 /7)."""
+    dst_code, dst_ext, _ = _reg_info(dst)
+    rex = _rex(w=True, b=dst_ext)
+    return bytes([rex, 0xD3, 0xF8 | dst_code])
+
+
 def _encode_mem64(opcode: int, reg: str, addr: str) -> bytes:
     reg_code, reg_ext, _ = _reg_info(reg)
     addr_code, addr_ext, _ = _reg_info(addr)
@@ -228,6 +257,18 @@ def _encode_mem64(opcode: int, reg: str, addr: str) -> bytes:
 def encode_load_mem64(dst: str, addr: str) -> bytes:
     """Encode 64-bit `mov dst, [addr]` (REX 8b /r)."""
     return _encode_mem64(0x8B, dst, addr)
+
+
+def encode_load_mem_byte(dst: str, addr: str) -> bytes:
+    """Encode zero-extending byte load `movzbq [addr], dst` (REX 0f b6 /r)."""
+    dst_code, dst_ext, _ = _reg_info(dst)
+    addr_code, addr_ext, _ = _reg_info(addr)
+    rex = _rex(w=True, r=dst_ext, b=addr_ext)
+    if addr_code == 4:
+        return bytes([rex, 0x0F, 0xB6, (dst_code << 3) | 4, 0x24])
+    if addr_code == 5:
+        return bytes([rex, 0x0F, 0xB6, 0x40 | (dst_code << 3) | 5, 0x00])
+    return bytes([rex, 0x0F, 0xB6, (dst_code << 3) | addr_code])
 
 
 def encode_store_mem64(addr: str, src: str) -> bytes:
@@ -338,3 +379,21 @@ def encode_f64_binop(op: str) -> bytes:
 def encode_f64_cmp() -> bytes:
     """Encode SSE2 `ucomisd xmm0, xmm1` (66 0f 2e c1)."""
     return bytes.fromhex("660f2ec1")
+
+
+def _encode_rbp_disp(opcode: int, reg: str, offset: int) -> bytes:
+    code, is_ext, _ = _reg_info(reg)
+    rex = _rex(w=True, r=is_ext)
+    if -128 <= offset <= 127:
+        return bytes([rex, opcode, 0x45 | (code << 3)]) + struct.pack("<b", offset)
+    return bytes([rex, opcode, 0x85 | (code << 3)]) + struct.pack("<i", offset)
+
+
+def encode_load_frame64(dst: str, offset: int) -> bytes:
+    """Encode `mov dst, [rbp + offset]`."""
+    return _encode_rbp_disp(0x8B, dst, offset)
+
+
+def encode_store_frame64(offset: int, src: str) -> bytes:
+    """Encode `mov [rbp + offset], src`."""
+    return _encode_rbp_disp(0x89, src, offset)

@@ -2,30 +2,45 @@ from __future__ import annotations
 
 from typing import Any
 
-from strata.ir.nodes import FLOAT_TYPES, INT_TYPES, SCALAR_TYPES, SUPPORTED_ARCHS, VALID_LAYERS, X86_64_REGISTERS
+from strata.ir.nodes import FLOAT_TYPES, INT_TYPES, SCALAR_TYPES, SUPPORTED_ARCHS, VALID_LAYERS, VALUE_TYPES, X86_64_REGISTERS
 from strata.ir.span import IRValidationError, LayerBoundaryError
 
 ALLOWED_NODES_BY_LAYER: dict[str, frozenset[str]] = {
     "core4": frozenset(
         {
             "Program",
+            "ImportStmt",
             "FnDef",
             "Core1FnDef",
+            "ConstDecl",
+            "TestDecl",
+            "AssertStmt",
+            "MockScope",
             "TableDecl",
+            "BufDecl",
+            "BufStore",
             "FieldStore",
             "ExitStmt",
             "PrintStmt",
+            "FileWriteStmt",
+            "FileCloseStmt",
+            "OsPathStmt",
+            "ExprStmt",
             "AssignStmt",
             "ReturnStmt",
             "IfStmt",
             "MatchStmt",
             "LoopStmt",
+            "BreakStmt",
+            "ContinueStmt",
             "IntLit",
             "FloatLit",
             "BoolLit",
             "StrLit",
             "VarRef",
             "FieldLoad",
+            "SliceLen",
+            "SliceIndex",
             "TableCount",
             "TableSum",
             "BinOp",
@@ -33,28 +48,53 @@ ALLOWED_NODES_BY_LAYER: dict[str, frozenset[str]] = {
             "CmpOp",
             "BoolOp",
             "CallExpr",
+            "FileOpenExpr",
+            "FileReadToExpr",
+            "FileReadBufExpr",
+            "FileWriteBufExpr",
+            "OsPathExpr",
+            "OsArgcExpr",
+            "OsArgvExpr",
+            "SysTimeExpr",
+            "SysMonotonicNsExpr",
+            "SysSleepMsExpr",
         }
     ),
     "core3": frozenset(
         {
             "Program",
+            "ImportStmt",
             "FnDef",
             "Core1FnDef",
+            "ConstDecl",
+            "TestDecl",
+            "AssertStmt",
+            "MockScope",
             "TableDecl",
+            "BufDecl",
+            "BufStore",
             "FieldStore",
             "ExitStmt",
             "PrintStmt",
+            "FileWriteStmt",
+            "FileCloseStmt",
+            "OsPathStmt",
+            "ExprStmt",
             "AssignStmt",
             "ReturnStmt",
             "IfStmt",
             "MatchStmt",
             "LoopStmt",
+            "BreakStmt",
+            "ContinueStmt",
             "IntLit",
             "FloatLit",
             "BoolLit",
             "StrLit",
             "VarRef",
             "FieldLoad",
+            "SliceLen",
+            "SliceIndex",
             "TableCount",
             "TableSum",
             "BinOp",
@@ -62,23 +102,53 @@ ALLOWED_NODES_BY_LAYER: dict[str, frozenset[str]] = {
             "CmpOp",
             "BoolOp",
             "CallExpr",
+            "FileOpenExpr",
+            "FileReadToExpr",
+            "FileReadBufExpr",
+            "FileWriteBufExpr",
+            "OsPathExpr",
+            "OsArgcExpr",
+            "OsArgvExpr",
+            "SysTimeExpr",
+            "SysMonotonicNsExpr",
+            "SysSleepMsExpr",
         }
     ),
     "core2": frozenset(
         {
             "Program",
+            "ImportStmt",
             "FnDef",
             "Core1FnDef",
             "ArenaAlloc",
             "ArenaFree",
             "SoAStore",
+            "BufStore",
             "SysExit",
             "SysWrite",
             "SysWriteInt",
+            "SysWriteSlice",
+            "SysClose",
+            "SysOpen",
+            "SysReadTo",
+            "SysReadBuf",
+            "SysWriteBuf",
+            "SysPathOp",
+            "SysArgc",
+            "ArgvStore",
+            "SysTime",
+            "SysMonotonicNs",
+            "SysSleepMs",
+            "ExprStmt",
+            "SliceStore",
+            "LoadByte",
+            "SliceEq",
             "VarStore",
             "ReturnStmt",
             "IfStmt",
             "LoopStmt",
+            "BreakStmt",
+            "ContinueStmt",
             "IntConst",
             "FloatConst",
             "BoolConst",
@@ -106,11 +176,19 @@ ALLOWED_NODES_BY_LAYER: dict[str, frozenset[str]] = {
             "NegReg",
             "Cqo",
             "IdivReg",
+            "AndReg",
+            "OrReg",
+            "XorReg",
+            "ShlCl",
+            "SarCl",
             "ShlImm",
             "AddImm",
             "SubImm",
             "LoadMem64",
+            "LoadMemByte",
             "StoreMem64",
+            "LoadFrame64",
+            "StoreFrame64",
             "StoreByte",
             "Avx2ZeroYmm0",
             "Avx2LoadYmm",
@@ -145,7 +223,7 @@ FORBIDDEN_FIELDS_BY_LAYER: dict[str, frozenset[str]] = {
     "core0": frozenset({"body", "dst", "src", "symbol", "target"}),
 }
 
-VALID_BINOPS: frozenset[str] = frozenset({"+", "-", "*", "/"})
+VALID_BINOPS: frozenset[str] = frozenset({"+", "-", "*", "/", "&", "|", "^", "<<", ">>"})
 VALID_UNARYOPS: frozenset[str] = frozenset({"-"})
 VALID_CMPOPS: frozenset[str] = frozenset({"==", "!=", "<", "<=", ">", ">="})
 VALID_JCC_CONDS: frozenset[str] = frozenset({"je", "jne", "jl", "jle", "jg", "jge", "jb", "jbe", "ja", "jae"})
@@ -209,8 +287,8 @@ def _validate_params(params: Any, expected_layer: str) -> None:
     for p in params:
         if not isinstance(p, dict) or not isinstance(p.get("name"), str) or not p["name"]:
             raise IRValidationError("Parameter must be a dict with non-empty 'name'", layer=expected_layer)
-        if expected_layer in ("core3", "core2") and p.get("type") not in SCALAR_TYPES:
-            raise IRValidationError("Materialized parameter must have a valid scalar type", layer=expected_layer)
+        if expected_layer in ("core3", "core2") and p.get("type") not in VALUE_TYPES:
+            raise IRValidationError("Materialized parameter must have a valid type", layer=expected_layer)
 
 
 def validate_clobbers(fn_node: dict[str, Any]) -> None:
@@ -224,7 +302,7 @@ def validate_clobbers(fn_node: dict[str, Any]) -> None:
     for inst in fn_node.get("instructions", []):
         kind = inst.get("node")
         written: list[str] = []
-        if kind in ("MovImm", "MovSym", "MovReg", "AddReg", "SubReg", "MulReg", "NegReg"):
+        if kind in ("MovImm", "MovSym", "MovReg", "AddReg", "SubReg", "MulReg", "NegReg", "AndReg", "OrReg", "XorReg", "ShlCl", "SarCl"):
             written.append(inst["dst"])
         elif kind == "PopReg":
             written.append(inst["reg"])
@@ -315,9 +393,16 @@ def _validate_core1_fn_def(node: dict[str, Any], expected_layer: str) -> None:
 def _validate_high_node(node: dict[str, Any], expected_layer: str) -> None:
     kind = node["node"]
     if kind == "Program":
+        if "imports" in node:
+            _validate_stmt_list(node["imports"], "imports", expected_layer)
         if "functions" in node:
             _validate_stmt_list(node["functions"], "functions", expected_layer)
         _validate_stmt_list(node.get("body"), "body", expected_layer)
+    elif kind == "ImportStmt":
+        if not isinstance(node.get("path"), list) or not node["path"]:
+            raise IRValidationError("ImportStmt 'path' must be a non-empty list[str]", layer=expected_layer)
+        if not isinstance(node.get("alias"), str) or not node["alias"]:
+            raise IRValidationError("ImportStmt 'alias' must be a non-empty str", layer=expected_layer)
     elif kind == "FnDef":
         if not isinstance(node.get("name"), str) or not node["name"]:
             raise IRValidationError("FnDef 'name' must be a non-empty string", layer=expected_layer)
@@ -334,6 +419,27 @@ def _validate_high_node(node: dict[str, Any], expected_layer: str) -> None:
         fields = node.get("fields")
         if not isinstance(fields, list) or not fields:
             raise IRValidationError("TableDecl 'fields' must be a non-empty list", layer=expected_layer)
+    elif kind == "BufDecl":
+        if not isinstance(node.get("name"), str) or not node["name"]:
+            raise IRValidationError("BufDecl 'name' must be a non-empty string", layer=expected_layer)
+        sz = node.get("size")
+        if not isinstance(sz, int) or isinstance(sz, bool) or sz < 1:
+            raise IRValidationError("BufDecl 'size' must be an int >= 1", layer=expected_layer)
+    elif kind == "BufStore":
+        if not isinstance(node.get("buf"), str) or not node["buf"]:
+            raise IRValidationError("BufStore 'buf' must be a non-empty string", layer=expected_layer)
+        _validate_node(node.get("index"), expected_layer)
+        _validate_node(node.get("value"), expected_layer)
+    elif kind == "TestDecl":
+        if not isinstance(node.get("name"), str) or not node["name"]:
+            raise IRValidationError("TestDecl 'name' must be a non-empty string", layer=expected_layer)
+        _validate_stmt_list(node.get("body"), "body", expected_layer)
+    elif kind == "AssertStmt":
+        _validate_node(node.get("cond"), expected_layer)
+    elif kind == "MockScope":
+        if not isinstance(node.get("bindings"), list) or not node["bindings"]:
+            raise IRValidationError("MockScope 'bindings' must be a non-empty list", layer=expected_layer)
+        _validate_stmt_list(node.get("body"), "body", expected_layer)
     elif kind == "FieldStore":
         _validate_node(node.get("index"), expected_layer)
         _validate_node(node.get("value"), expected_layer)
@@ -359,6 +465,18 @@ def _validate_high_node(node: dict[str, Any], expected_layer: str) -> None:
             raise IRValidationError("BoolLit must have type 'bool' and bool value", layer=expected_layer)
     elif kind == "PrintStmt":
         _validate_node(node.get("value"), expected_layer)
+    elif kind == "FileWriteStmt":
+        _validate_node(node.get("fd"), expected_layer)
+        _validate_node(node.get("value"), expected_layer)
+    elif kind == "FileCloseStmt":
+        _validate_node(node.get("fd"), expected_layer)
+    elif kind == "ExprStmt":
+        _validate_node(node.get("expr"), expected_layer)
+    elif kind == "SysSleepMsExpr":
+        _validate_node(node.get("ms"), expected_layer)
+    elif kind == "FileReadToExpr":
+        _validate_node(node.get("in_fd"), expected_layer)
+        _validate_node(node.get("out_fd"), expected_layer)
     elif kind == "StrLit":
         if node.get("type") != "[]u8":
             raise IRValidationError("StrLit 'type' must be '[]u8'", layer=expected_layer)
@@ -367,8 +485,8 @@ def _validate_high_node(node: dict[str, Any], expected_layer: str) -> None:
     elif kind == "AssignStmt":
         if not isinstance(node.get("name"), str) or not node["name"]:
             raise IRValidationError("AssignStmt 'name' must be a non-empty string", layer=expected_layer)
-        if expected_layer == "core3" and node.get("type") not in SCALAR_TYPES:
-            raise IRValidationError("Core 3 AssignStmt must have materialized scalar 'type'", layer=expected_layer)
+        if expected_layer == "core3" and node.get("type") not in VALUE_TYPES:
+            raise IRValidationError("Core 3 AssignStmt must have materialized 'type'", layer=expected_layer)
         _validate_node(node.get("value"), expected_layer)
     elif kind == "IfStmt":
         _validate_node(node.get("cond"), expected_layer)
@@ -386,8 +504,10 @@ def _validate_high_node(node: dict[str, Any], expected_layer: str) -> None:
     elif kind == "VarRef":
         if not isinstance(node.get("name"), str) or not node["name"]:
             raise IRValidationError("VarRef 'name' must be a non-empty string", layer=expected_layer)
-        if expected_layer == "core3" and node.get("type") not in SCALAR_TYPES:
-            raise IRValidationError("Core 3 VarRef must have materialized scalar 'type'", layer=expected_layer)
+        if expected_layer == "core3" and node.get("type") not in VALUE_TYPES:
+            raise IRValidationError("Core 3 VarRef must have materialized 'type'", layer=expected_layer)
+    elif kind == "SliceIndex":
+        _validate_node(node.get("index"), expected_layer)
     elif kind == "CallExpr":
         if not isinstance(node.get("callee"), str) or not node["callee"]:
             raise IRValidationError("CallExpr 'callee' must be a non-empty string", layer=expected_layer)
@@ -437,8 +557,8 @@ def _validate_core2_node(node: dict[str, Any]) -> None:
     elif kind == "Core1FnDef":
         _validate_core1_fn_def(node, "core2")
     elif kind == "ArenaAlloc":
-        if node.get("layout") not in ("SoA", "AoS"):
-            raise IRValidationError("ArenaAlloc 'layout' must be 'SoA' or 'AoS'", layer="core2")
+        if node.get("layout") not in ("SoA", "AoS", "Buf"):
+            raise IRValidationError("ArenaAlloc 'layout' must be 'SoA', 'AoS', or 'Buf'", layer="core2")
         tb = node.get("total_bytes")
         if not isinstance(tb, int) or isinstance(tb, bool) or tb < 1:
             raise IRValidationError("ArenaAlloc 'total_bytes' must be an int >= 1", layer="core2")
@@ -446,7 +566,7 @@ def _validate_core2_node(node: dict[str, Any]) -> None:
         tb = node.get("total_bytes")
         if not isinstance(tb, int) or isinstance(tb, bool) or tb < 1:
             raise IRValidationError("ArenaFree 'total_bytes' must be an int >= 1", layer="core2")
-    elif kind == "SoAStore":
+    elif kind in ("SoAStore", "BufStore"):
         _validate_node(node.get("index"), "core2")
         _validate_node(node.get("value"), "core2")
     elif kind == "SoALoad":
@@ -468,12 +588,26 @@ def _validate_core2_node(node: dict[str, Any]) -> None:
         if node.get("type") != "bool" or not isinstance(node.get("value"), bool):
             raise IRValidationError("BoolConst must have type 'bool' and bool value", layer="core2")
     elif kind == "SysWrite":
-        fd = node.get("fd")
-        if not isinstance(fd, int) or isinstance(fd, bool) or fd < 0:
-            raise IRValidationError("SysWrite 'fd' must be a non-negative int", layer="core2")
+        if "fd_expr" in node:
+            _validate_node(node["fd_expr"], "core2")
+        else:
+            fd = node.get("fd")
+            if not isinstance(fd, int) or isinstance(fd, bool) or fd < 0:
+                raise IRValidationError("SysWrite 'fd' must be a non-negative int", layer="core2")
         _validate_node(node.get("slice"), "core2")
     elif kind == "SysWriteInt":
+        if "fd_expr" in node:
+            _validate_node(node["fd_expr"], "core2")
         _validate_node(node.get("value"), "core2")
+    elif kind == "SysClose":
+        _validate_node(node.get("fd"), "core2")
+    elif kind == "ExprStmt":
+        _validate_node(node.get("expr"), "core2")
+    elif kind == "SysSleepMs":
+        _validate_node(node.get("ms"), "core2")
+    elif kind == "SysReadTo":
+        _validate_node(node.get("in_fd"), "core2")
+        _validate_node(node.get("out_fd"), "core2")
     elif kind == "SliceConst":
         if node.get("type") != "[]u8":
             raise IRValidationError("SliceConst 'type' must be '[]u8'", layer="core2")
@@ -572,10 +706,10 @@ def _validate_core1_node(
             raise IRValidationError("MovSym 'symbol' must be a non-empty string", layer="core1")
         if rodata_labels is not None and sym not in rodata_labels:
             raise LayerBoundaryError(f"Undefined rodata symbol '{sym}' in Core 1", layer="core1")
-    elif kind in ("MovReg", "AddReg", "SubReg", "MulReg"):
+    elif kind in ("MovReg", "AddReg", "SubReg", "MulReg", "AndReg", "OrReg", "XorReg"):
         _validate_reg(node.get("dst"), "dst", "core1")
         _validate_reg(node.get("src"), "src", "core1")
-    elif kind == "NegReg":
+    elif kind in ("NegReg", "ShlCl", "SarCl"):
         _validate_reg(node.get("dst"), "dst", "core1")
     elif kind == "IdivReg":
         _validate_reg(node.get("src"), "src", "core1")
@@ -601,12 +735,23 @@ def _validate_core1_node(
     elif kind == "LoadMem64":
         _validate_reg(node.get("dst"), "dst", "core1")
         _validate_reg(node.get("addr"), "addr", "core1")
+    elif kind == "LoadMemByte":
+        _validate_reg(node.get("dst"), "dst", "core1")
+        _validate_reg(node.get("addr"), "addr", "core1")
     elif kind == "StoreMem64":
         _validate_reg(node.get("addr"), "addr", "core1")
         _validate_reg(node.get("src"), "src", "core1")
     elif kind == "StoreByte":
         _validate_reg(node.get("addr"), "addr", "core1")
         _validate_reg(node.get("src"), "src", "core1")
+    elif kind == "LoadFrame64":
+        _validate_reg(node.get("dst"), "dst", "core1")
+        if not isinstance(node.get("offset"), int) or isinstance(node.get("offset"), bool):
+            raise IRValidationError("LoadFrame64 'offset' must be an int", layer="core1")
+    elif kind == "StoreFrame64":
+        _validate_reg(node.get("src"), "src", "core1")
+        if not isinstance(node.get("offset"), int) or isinstance(node.get("offset"), bool):
+            raise IRValidationError("StoreFrame64 'offset' must be an int", layer="core1")
     elif kind == "CmpReg":
         _validate_reg(node.get("left"), "left", "core1")
         _validate_reg(node.get("right"), "right", "core1")

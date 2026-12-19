@@ -57,11 +57,14 @@ class _Parser:
                 layer="core4",
             )
 
+        imports: list[dict[str, Any]] = []
         functions: list[dict[str, Any]] = []
         body: list[dict[str, Any]] = []
         while self.peek().kind != "EOF":
             tok = self.peek()
-            if tok.kind == "AT":
+            if tok.kind == "IDENT" and tok.value == "import":
+                imports.append(self.parse_import_stmt())
+            elif tok.kind == "AT":
                 functions.append(self.parse_annotated_fn())
             elif tok.kind == "IDENT" and tok.value == "fn":
                 functions.append(self.parse_fn_def())
@@ -77,7 +80,13 @@ class _Parser:
                     layer="core4",
                 )
 
-        first_span = dict(body[0]["span"]) if body else dict(functions[0]["span"])
+        first_span = (
+            dict(body[0]["span"])
+            if body
+            else dict(functions[0]["span"])
+            if functions
+            else dict(imports[0]["span"])
+        )
         program: dict[str, Any] = {
             "node": "Program",
             "layer": "core4",
@@ -85,10 +94,35 @@ class _Parser:
             "tags": ["@no_alloc"],
             "body": body,
         }
+        if imports:
+            program["imports"] = imports
         if functions:
             program["functions"] = functions
         validate_ir(program, "core4")
         return program
+
+    def parse_import_stmt(self) -> dict[str, Any]:
+        kw = self.expect_ident("import")
+        parts = [self.expect("IDENT").value]
+        while self.peek().kind == "DOT":
+            self.advance()
+            parts.append(self.expect("IDENT").value)
+        return {
+            "node": "ImportStmt",
+            "layer": "core4",
+            "path": parts,
+            "alias": parts[-1],
+            "span": dict(kw.span),
+            "tags": [],
+        }
+
+    def _parse_type_name(self) -> str:
+        if self.peek().kind == "LBRACKET":
+            self.advance()
+            self.expect("RBRACKET")
+            elem = self.expect("IDENT").value
+            return f"[]{elem}"
+        return self.expect("IDENT").value
 
     def _parse_params(self) -> list[dict[str, Any]]:
         self.expect("LPAREN")
@@ -99,7 +133,7 @@ class _Parser:
                 p_type = "i64"
                 if self.peek().kind == "COLON":
                     self.advance()
-                    p_type = self.expect("IDENT").value
+                    p_type = self._parse_type_name()
                 params.append({"name": p_tok.value, "type": p_type})
                 if self.peek().kind == "COMMA":
                     self.advance()
@@ -115,7 +149,7 @@ class _Parser:
         ret_type = "i64"
         if self.peek().kind == "ARROW":
             self.advance()
-            ret_type = self.expect("IDENT").value
+            ret_type = self._parse_type_name()
         body = self.parse_block()
         tags = list(extra_tags) if extra_tags else []
         if "@no_alloc" not in tags:
@@ -274,11 +308,28 @@ class _Parser:
 
     def parse_stmt(self) -> dict[str, Any]:
         tok = self.peek()
+        if tok.kind == "IDENT" and tok.value == "const":
+            return self.parse_const_decl()
+        if tok.kind == "IDENT" and tok.value == "test":
+            return self.parse_test_decl()
+        if tok.kind == "IDENT" and tok.value == "assert":
+            return self.parse_assert_stmt()
+        if tok.kind == "IDENT" and tok.value == "with":
+            return self.parse_mock_scope()
         if tok.kind == "IDENT" and tok.value == "table":
             return self.parse_table_decl()
+        if tok.kind == "IDENT" and tok.value == "buf":
+            return self.parse_buf_decl()
+        if tok.kind == "IDENT" and self.peek(1).kind == "LBRACKET":
+            return self.parse_buf_store()
+        if tok.kind == "IDENT" and tok.value == "os" and self.peek(1).kind == "DOT" and self.peek(2).value in ("mkdir", "rmdir", "remove", "rename", "exists"):
+            return self.parse_os_path_op(as_stmt=True)
+        if tok.kind == "IDENT" and self.peek(1).kind == "DOT" and self.peek(2).kind == "IDENT" and self.peek(3).kind == "LPAREN":
+            expr = self.parse_primary()
+            return {"node": "ExprStmt", "layer": "core4", "expr": expr, "span": dict(tok.span), "tags": ["@no_alloc"]}
         if tok.kind == "IDENT" and self.peek(1).kind == "DOT":
             return self.parse_field_store()
-        if tok.kind == "IDENT" and self.peek(1).kind in ("EQ", "COLON"):
+        if tok.kind == "IDENT" and self.peek(1).kind in ("EQ", "COLON", "PLUSEQ", "MINUSEQ", "STAREQ"):
             return self.parse_assign_stmt()
         if tok.kind == "IDENT" and tok.value == "if":
             return self.parse_if_stmt()
@@ -286,17 +337,159 @@ class _Parser:
             return self.parse_match_stmt()
         if tok.kind == "IDENT" and tok.value == "loop":
             return self.parse_loop_stmt()
+        if tok.kind == "IDENT" and tok.value == "break":
+            t = self.advance()
+            return {"node": "BreakStmt", "layer": "core4", "span": dict(t.span), "tags": ["@no_alloc"]}
+        if tok.kind == "IDENT" and tok.value == "continue":
+            t = self.advance()
+            return {"node": "ContinueStmt", "layer": "core4", "span": dict(t.span), "tags": ["@no_alloc"]}
         if tok.kind == "IDENT" and tok.value == "return":
             return self.parse_return_stmt()
         if tok.kind == "IDENT" and tok.value == "exit":
             return self.parse_exit_stmt()
         if tok.kind == "IDENT" and tok.value == "print":
             return self.parse_print_stmt()
+        if tok.kind == "IDENT" and tok.value == "file_write_buf" and self.peek(1).kind == "LPAREN":
+            expr = self.parse_primary()
+            return {"node": "ExprStmt", "layer": "core4", "expr": expr, "span": dict(tok.span), "tags": ["@no_alloc"]}
+        if tok.kind == "IDENT" and tok.value == "file_write":
+            return self.parse_file_write_stmt()
+        if tok.kind == "IDENT" and tok.value == "file_close":
+            return self.parse_file_close_stmt()
+        if tok.kind == "IDENT" and self.peek(1).kind == "LPAREN":
+            expr = self.parse_primary()
+            return {"node": "ExprStmt", "layer": "core4", "expr": expr, "span": dict(tok.span), "tags": ["@no_alloc"]}
         raise ParseError(
             f"Unsupported statement starting with {tok.kind} ('{tok.value}')",
             span=Span.from_dict(tok.span),
             layer="core4",
         )
+
+    def parse_test_decl(self) -> dict[str, Any]:
+        kw = self.expect_ident("test")
+        name_tok = self.expect("STRING")
+        body = self.parse_block()
+        return {
+            "node": "TestDecl",
+            "layer": "core4",
+            "name": name_tok.value,
+            "body": body,
+            "span": dict(kw.span),
+            "tags": [],
+        }
+
+    def parse_assert_stmt(self) -> dict[str, Any]:
+        kw = self.expect_ident("assert")
+        self.expect("LPAREN")
+        cond = self.parse_cond()
+        self.expect("RPAREN")
+        return {
+            "node": "AssertStmt",
+            "layer": "core4",
+            "cond": cond,
+            "span": dict(kw.span),
+            "tags": ["@no_alloc"],
+        }
+
+    def _parse_dotted_fn_name(self) -> str:
+        name = self.expect("IDENT").value
+        while self.peek().kind == "DOT":
+            self.advance()
+            name = f"{name}.{self.expect('IDENT').value}"
+        return name
+
+    def parse_mock_scope(self) -> dict[str, Any]:
+        kw = self.expect_ident("with")
+        self.expect_ident("mock")
+        bindings: list[dict[str, str]] = []
+        while True:
+            orig = self._parse_dotted_fn_name()
+            self.expect("EQ")
+            repl = self._parse_dotted_fn_name()
+            bindings.append({"orig": orig, "mock": repl})
+            if self.peek().kind == "COMMA":
+                self.advance()
+            else:
+                break
+        body = self.parse_block()
+        return {
+            "node": "MockScope",
+            "layer": "core4",
+            "bindings": bindings,
+            "body": body,
+            "span": dict(kw.span),
+            "tags": [],
+        }
+
+    def parse_const_decl(self) -> dict[str, Any]:
+        kw = self.expect_ident("const")
+        name_tok = self.expect("IDENT")
+        self.expect("EQ")
+        val_expr = self.parse_expr()
+        return {
+            "node": "ConstDecl",
+            "layer": "core4",
+            "name": name_tok.value,
+            "value": val_expr,
+            "span": dict(kw.span),
+            "tags": ["@no_alloc"],
+        }
+
+    def parse_buf_decl(self) -> dict[str, Any]:
+        kw = self.expect_ident("buf")
+        name_tok = self.expect("IDENT")
+        self.expect("LBRACKET")
+        size_tok = self.expect("INT")
+        self.expect("RBRACKET")
+        return {
+            "node": "BufDecl",
+            "layer": "core4",
+            "name": name_tok.value,
+            "size": int(size_tok.value, 0),
+            "span": dict(kw.span),
+            "tags": [],
+        }
+
+    def parse_buf_store(self) -> dict[str, Any]:
+        name_tok = self.expect("IDENT")
+        self.expect("LBRACKET")
+        idx_expr = self.parse_expr()
+        self.expect("RBRACKET")
+        op_tok = self.peek()
+        if op_tok.kind in ("PLUSEQ", "MINUSEQ", "STAREQ"):
+            self.advance()
+            rhs = self.parse_expr()
+            op_char = {"PLUSEQ": "+", "MINUSEQ": "-", "STAREQ": "*"}[op_tok.kind]
+            load_node = {
+                "node": "FieldLoad",
+                "layer": "core4",
+                "table": tbl_tok.value,
+                "field": field_tok.value,
+                "index": idx_expr,
+                "span": dict(tbl_tok.span),
+                "tags": [],
+            }
+            val_expr: dict[str, Any] = {
+                "node": "BinOp",
+                "layer": "core4",
+                "op": op_char,
+                "left": load_node,
+                "right": rhs,
+                "span": dict(op_tok.span),
+                "tags": [],
+            }
+        else:
+            self.expect("EQ")
+            val_expr = self.parse_expr()
+        return {
+            "node": "BufStore",
+            "layer": "core4",
+            "buf": name_tok.value,
+            "index": idx_expr,
+            "value": val_expr,
+            "span": dict(name_tok.span),
+            "tags": ["@no_alloc"],
+        }
 
     def parse_table_decl(self) -> dict[str, Any]:
         kw = self.expect_ident("table")
@@ -304,6 +497,20 @@ class _Parser:
         self.expect("LBRACKET")
         rows_tok = self.expect("INT")
         self.expect("RBRACKET")
+        layout = "SoA"
+        if self.peek().kind == "AT":
+            self.advance()
+            self.expect_ident("layout")
+            self.expect("LPAREN")
+            layout_tok = self.expect("IDENT")
+            if layout_tok.value not in ("SoA", "AoS"):
+                raise ParseError(
+                    f"Unsupported table layout '{layout_tok.value}' (expected SoA or AoS)",
+                    span=Span.from_dict(layout_tok.span),
+                    layer="core4",
+                )
+            layout = layout_tok.value
+            self.expect("RPAREN")
         self.expect("LBRACE")
         self.skip_newlines()
         fields: list[dict[str, str]] = []
@@ -327,6 +534,7 @@ class _Parser:
             "layer": "core4",
             "name": name_tok.value,
             "rows": int(rows_tok.value),
+            "layout": layout,
             "fields": fields,
             "span": dict(kw.span),
             "tags": [],
@@ -339,8 +547,32 @@ class _Parser:
         self.expect("LBRACKET")
         idx_expr = self.parse_expr()
         self.expect("RBRACKET")
-        self.expect("EQ")
-        val_expr = self.parse_expr()
+        op_tok = self.peek()
+        if op_tok.kind in ("PLUSEQ", "MINUSEQ", "STAREQ"):
+            self.advance()
+            rhs = self.parse_expr()
+            op_char = {"PLUSEQ": "+", "MINUSEQ": "-", "STAREQ": "*"}[op_tok.kind]
+            load_node = {
+                "node": "FieldLoad",
+                "layer": "core4",
+                "table": tbl_tok.value,
+                "field": field_tok.value,
+                "index": idx_expr,
+                "span": dict(tbl_tok.span),
+                "tags": [],
+            }
+            val_expr: dict[str, Any] = {
+                "node": "BinOp",
+                "layer": "core4",
+                "op": op_char,
+                "left": load_node,
+                "right": rhs,
+                "span": dict(op_tok.span),
+                "tags": [],
+            }
+        else:
+            self.expect("EQ")
+            val_expr = self.parse_expr()
         return {
             "node": "FieldStore",
             "layer": "core4",
@@ -521,9 +753,30 @@ class _Parser:
         explicit_type: str | None = None
         if self.peek().kind == "COLON":
             self.advance()
-            explicit_type = self.expect("IDENT").value
-        self.expect("EQ")
-        value = self.parse_expr()
+            explicit_type = self._parse_type_name()
+        op_tok = self.peek()
+        if explicit_type is None and op_tok.kind in ("PLUSEQ", "MINUSEQ", "STAREQ"):
+            self.advance()
+            rhs = self.parse_expr()
+            op_char = {"PLUSEQ": "+", "MINUSEQ": "-", "STAREQ": "*"}[op_tok.kind]
+            value: dict[str, Any] = {
+                "node": "BinOp",
+                "layer": "core4",
+                "op": op_char,
+                "left": {
+                    "node": "VarRef",
+                    "layer": "core4",
+                    "name": name_tok.value,
+                    "span": dict(name_tok.span),
+                    "tags": [],
+                },
+                "right": rhs,
+                "span": dict(op_tok.span),
+                "tags": [],
+            }
+        else:
+            self.expect("EQ")
+            value = self.parse_expr()
         stmt: dict[str, Any] = {
             "node": "AssignStmt",
             "layer": "core4",
@@ -535,6 +788,69 @@ class _Parser:
         if explicit_type is not None:
             stmt["type"] = explicit_type
         return stmt
+
+    def parse_os_path_op(self, *, as_stmt: bool = False) -> dict[str, Any]:
+        os_tok = self.expect_ident("os")
+        self.expect("DOT")
+        op = self.expect("IDENT").value
+        self.expect("LPAREN")
+        path1 = self.expect("STRING").value
+        path2: str | None = None
+        if op == "rename":
+            self.expect("COMMA")
+            path2 = self.expect("STRING").value
+        self.expect("RPAREN")
+        node: dict[str, Any] = {
+            "node": "OsPathStmt" if as_stmt else "OsPathExpr",
+            "layer": "core4",
+            "op": op,
+            "path": path1,
+            "span": dict(os_tok.span),
+            "tags": ["@readonly"],
+        }
+        if path2 is not None:
+            node["path2"] = path2
+        return node
+
+    def parse_file_write_stmt(self) -> dict[str, Any]:
+        kw = self.expect_ident("file_write")
+        self.expect("LPAREN")
+        fd_expr = self.parse_expr()
+        self.expect("COMMA")
+        if self.peek().kind == "STRING":
+            str_tok = self.advance()
+            val: dict[str, Any] = {
+                "node": "StrLit",
+                "layer": "core4",
+                "type": "[]u8",
+                "value": str_tok.value,
+                "span": dict(str_tok.span),
+                "tags": [],
+            }
+        else:
+            val = self.parse_expr()
+        self.expect("RPAREN")
+        return {
+            "node": "FileWriteStmt",
+            "layer": "core4",
+            "fd": fd_expr,
+            "value": val,
+            "span": dict(kw.span),
+            "tags": ["@no_alloc"],
+        }
+
+    def parse_file_close_stmt(self) -> dict[str, Any]:
+        kw = self.expect_ident("file_close")
+        self.expect("LPAREN")
+        fd_expr = self.parse_expr()
+        self.expect("RPAREN")
+        return {
+            "node": "FileCloseStmt",
+            "layer": "core4",
+            "fd": fd_expr,
+            "span": dict(kw.span),
+            "tags": ["@no_alloc"],
+        }
 
     def parse_print_stmt(self) -> dict[str, Any]:
         kw = self.expect("IDENT")
@@ -574,7 +890,71 @@ class _Parser:
         }
 
     def parse_expr(self) -> dict[str, Any]:
-        return self.parse_additive()
+        return self.parse_bitor()
+
+    def parse_bitor(self) -> dict[str, Any]:
+        left = self.parse_bitxor()
+        while self.peek().kind == "PIPE":
+            op_tok = self.advance()
+            right = self.parse_bitxor()
+            left = {
+                "node": "BinOp",
+                "layer": "core4",
+                "op": op_tok.value,
+                "left": left,
+                "right": right,
+                "span": dict(op_tok.span),
+                "tags": [],
+            }
+        return left
+
+    def parse_bitxor(self) -> dict[str, Any]:
+        left = self.parse_bitand()
+        while self.peek().kind == "CARET":
+            op_tok = self.advance()
+            right = self.parse_bitand()
+            left = {
+                "node": "BinOp",
+                "layer": "core4",
+                "op": op_tok.value,
+                "left": left,
+                "right": right,
+                "span": dict(op_tok.span),
+                "tags": [],
+            }
+        return left
+
+    def parse_bitand(self) -> dict[str, Any]:
+        left = self.parse_shift()
+        while self.peek().kind == "AMP":
+            op_tok = self.advance()
+            right = self.parse_shift()
+            left = {
+                "node": "BinOp",
+                "layer": "core4",
+                "op": op_tok.value,
+                "left": left,
+                "right": right,
+                "span": dict(op_tok.span),
+                "tags": [],
+            }
+        return left
+
+    def parse_shift(self) -> dict[str, Any]:
+        left = self.parse_additive()
+        while self.peek().kind in ("SHL", "SHR"):
+            op_tok = self.advance()
+            right = self.parse_additive()
+            left = {
+                "node": "BinOp",
+                "layer": "core4",
+                "op": op_tok.value,
+                "left": left,
+                "right": right,
+                "span": dict(op_tok.span),
+                "tags": [],
+            }
+        return left
 
     def parse_additive(self) -> dict[str, Any]:
         left = self.parse_multiplicative()
@@ -618,7 +998,7 @@ class _Parser:
                     "node": "IntLit",
                     "layer": "core4",
                     "type": "i64",
-                    "value": -int(int_tok.value),
+                    "value": -int(int_tok.value, 0),
                     "span": dict(minus_tok.span),
                     "tags": [],
                 }
@@ -651,7 +1031,7 @@ class _Parser:
                 "node": "IntLit",
                 "layer": "core4",
                 "type": "i64",
-                "value": int(int_tok.value),
+                "value": int(int_tok.value, 0),
                 "span": dict(int_tok.span),
                 "tags": [],
             }
@@ -665,6 +1045,16 @@ class _Parser:
                 "span": dict(flt_tok.span),
                 "tags": [],
             }
+        if tok.kind == "STRING":
+            str_tok = self.advance()
+            return {
+                "node": "StrLit",
+                "layer": "core4",
+                "type": "[]u8",
+                "value": str_tok.value,
+                "span": dict(str_tok.span),
+                "tags": [],
+            }
         if tok.kind == "IDENT" and tok.value in ("true", "false"):
             b_tok = self.advance()
             return {
@@ -676,7 +1066,119 @@ class _Parser:
                 "tags": [],
             }
         if tok.kind == "IDENT":
+            if tok.value == "os" and self.peek(1).kind == "DOT" and self.peek(2).value in ("mkdir", "rmdir", "remove", "rename", "exists"):
+                return self.parse_os_path_op(as_stmt=False)
+            if tok.value == "os" and self.peek(1).kind == "DOT" and self.peek(2).value == "argc" and self.peek(3).kind == "LPAREN":
+                os_tok = self.advance()
+                self.advance()  # .
+                self.advance()  # argc
+                self.advance()  # (
+                self.expect("RPAREN")
+                return {"node": "OsArgcExpr", "layer": "core4", "span": dict(os_tok.span), "tags": ["@no_alloc"]}
+            if tok.value == "os" and self.peek(1).kind == "DOT" and self.peek(2).value == "argv" and self.peek(3).kind == "LPAREN":
+                os_tok = self.advance()
+                self.advance()  # .
+                self.advance()  # argv
+                self.advance()  # (
+                idx_e = self.parse_expr()
+                self.expect("RPAREN")
+                return {"node": "OsArgvExpr", "layer": "core4", "index": idx_e, "span": dict(os_tok.span), "tags": ["@no_alloc"]}
             ident_tok = self.advance()
+            if ident_tok.value == "__sys_time" and self.peek().kind == "LPAREN":
+                self.advance()
+                self.expect("RPAREN")
+                return {"node": "SysTimeExpr", "layer": "core4", "span": dict(ident_tok.span), "tags": ["@no_alloc"]}
+            if ident_tok.value == "__sys_monotonic_ns" and self.peek().kind == "LPAREN":
+                self.advance()
+                self.expect("RPAREN")
+                return {"node": "SysMonotonicNsExpr", "layer": "core4", "span": dict(ident_tok.span), "tags": ["@no_alloc"]}
+            if ident_tok.value == "__sys_sleep_ms" and self.peek().kind == "LPAREN":
+                self.advance()
+                ms_expr = self.parse_expr()
+                self.expect("RPAREN")
+                return {"node": "SysSleepMsExpr", "layer": "core4", "ms": ms_expr, "span": dict(ident_tok.span), "tags": ["@no_alloc"]}
+            if ident_tok.value == "file_open" and self.peek().kind == "LPAREN":
+                self.advance()
+                path_str: str | None = None
+                path_expr: dict[str, Any] | None = None
+                if self.peek().kind == "STRING":
+                    path_str = self.advance().value
+                else:
+                    path_expr = self.parse_expr()
+                self.expect("COMMA")
+                if self.peek().kind == "STRING":
+                    m_tok = self.advance()
+                    mode_map = {"r": 0, "w": 1, "a": 2, "wx": 3}
+                    if m_tok.value not in mode_map:
+                        raise ParseError(
+                            f"Unknown file_open mode '{m_tok.value}' (expected 'r', 'w', 'a', or 'wx')",
+                            span=Span.from_dict(m_tok.span),
+                            layer="core4",
+                        )
+                    mode_val = mode_map[m_tok.value]
+                else:
+                    mode_val = int(self.expect("INT").value, 0)
+                self.expect("RPAREN")
+                open_node: dict[str, Any] = {
+                    "node": "FileOpenExpr",
+                    "layer": "core4",
+                    "mode": mode_val,
+                    "span": dict(ident_tok.span),
+                    "tags": ["@readonly"],
+                }
+                if path_str is not None:
+                    open_node["path"] = path_str
+                else:
+                    open_node["path_expr"] = path_expr
+                return open_node
+            if ident_tok.value == "file_read" and self.peek().kind == "LPAREN":
+                self.advance()
+                fd_e = self.parse_expr()
+                self.expect("COMMA")
+                buf_tok = self.expect("IDENT")
+                self.expect("COMMA")
+                len_e = self.parse_expr()
+                self.expect("RPAREN")
+                return {
+                    "node": "FileReadBufExpr",
+                    "layer": "core4",
+                    "fd": fd_e,
+                    "buf": buf_tok.value,
+                    "length": len_e,
+                    "span": dict(ident_tok.span),
+                    "tags": ["@no_alloc"],
+                }
+            if ident_tok.value == "file_write_buf" and self.peek().kind == "LPAREN":
+                self.advance()
+                fd_e = self.parse_expr()
+                self.expect("COMMA")
+                buf_tok = self.expect("IDENT")
+                self.expect("COMMA")
+                len_e = self.parse_expr()
+                self.expect("RPAREN")
+                return {
+                    "node": "FileWriteBufExpr",
+                    "layer": "core4",
+                    "fd": fd_e,
+                    "buf": buf_tok.value,
+                    "length": len_e,
+                    "span": dict(ident_tok.span),
+                    "tags": ["@no_alloc"],
+                }
+            if ident_tok.value == "file_read_to" and self.peek().kind == "LPAREN":
+                self.advance()
+                in_fd = self.parse_expr()
+                self.expect("COMMA")
+                out_fd = self.parse_expr()
+                self.expect("RPAREN")
+                return {
+                    "node": "FileReadToExpr",
+                    "layer": "core4",
+                    "in_fd": in_fd,
+                    "out_fd": out_fd,
+                    "span": dict(ident_tok.span),
+                    "tags": ["@no_alloc"],
+                }
             if self.peek().kind == "LPAREN":
                 self.advance()
                 args: list[dict[str, Any]] = []
@@ -734,6 +1236,34 @@ class _Parser:
                         "span": dict(ident_tok.span),
                         "tags": ["@readonly", "@noalias", "@bounds_ok"],
                     }
+                if self.peek().kind == "LPAREN":
+                    self.advance()
+                    args: list[dict[str, Any]] = []
+                    if self.peek().kind != "RPAREN":
+                        while True:
+                            args.append(self.parse_expr())
+                            if self.peek().kind == "COMMA":
+                                self.advance()
+                            else:
+                                break
+                    self.expect("RPAREN")
+                    return {
+                        "node": "CallExpr",
+                        "layer": "core4",
+                        "module": ident_tok.value,
+                        "callee": member_tok.value,
+                        "args": args,
+                        "span": dict(ident_tok.span),
+                        "tags": [],
+                    }
+                if member_tok.value == "len" and self.peek().kind != "LBRACKET":
+                    return {
+                        "node": "SliceLen",
+                        "layer": "core4",
+                        "var": ident_tok.value,
+                        "span": dict(ident_tok.span),
+                        "tags": [],
+                    }
                 self.expect("LBRACKET")
                 idx_expr = self.parse_expr()
                 self.expect("RBRACKET")
@@ -742,6 +1272,18 @@ class _Parser:
                     "layer": "core4",
                     "table": ident_tok.value,
                     "field": member_tok.value,
+                    "index": idx_expr,
+                    "span": dict(ident_tok.span),
+                    "tags": [],
+                }
+            if self.peek().kind == "LBRACKET":
+                self.advance()
+                idx_expr = self.parse_expr()
+                self.expect("RBRACKET")
+                return {
+                    "node": "SliceIndex",
+                    "layer": "core4",
+                    "var": ident_tok.value,
                     "index": idx_expr,
                     "span": dict(ident_tok.span),
                     "tags": [],

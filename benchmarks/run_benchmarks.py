@@ -55,6 +55,7 @@ def build_all() -> None:
     _run_cmd([strata, "build", str(BENCH_DIR / "soa_table.core"), "-o", str(BIN_DIR / "soa_strata")])
     _run_cmd([strata, "build", str(BENCH_DIR / "soa_table_simd.core"), "-o", str(BIN_DIR / "soa_strata_avx2")])
     _run_cmd([strata, "build", str(BENCH_DIR / "fib35.core"), "-o", str(BIN_DIR / "fib_strata")])
+    _run_cmd([strata, "build", str(BENCH_DIR / "file_io.core"), "-o", str(BIN_DIR / "fio_strata")])
 
     # C (gcc -O0 and -O2)
     if shutil.which("gcc"):
@@ -62,16 +63,19 @@ def build_all() -> None:
         _run_cmd(["gcc", "-O2", str(BENCH_DIR / "soa_table.c"), "-o", str(BIN_DIR / "soa_c_O2")])
         _run_cmd(["gcc", "-O0", str(BENCH_DIR / "fib35.c"), "-o", str(BIN_DIR / "fib_c_O0")])
         _run_cmd(["gcc", "-O2", str(BENCH_DIR / "fib35.c"), "-o", str(BIN_DIR / "fib_c_O2")])
+        _run_cmd(["gcc", "-O2", str(BENCH_DIR / "file_io.c"), "-o", str(BIN_DIR / "fio_c_O2")])
 
     # Rust (rustc -O)
     if shutil.which("rustc"):
         _run_cmd(["rustc", "-O", str(BENCH_DIR / "soa_table.rs"), "-o", str(BIN_DIR / "soa_rust")])
         _run_cmd(["rustc", "-O", str(BENCH_DIR / "fib35.rs"), "-o", str(BIN_DIR / "fib_rust")])
+        _run_cmd(["rustc", "-O", str(BENCH_DIR / "file_io.rs"), "-o", str(BIN_DIR / "fio_rust")])
 
     # Java (javac)
     if shutil.which("javac") and shutil.which("java"):
         _run_cmd(["javac", "-d", str(BIN_DIR), str(BENCH_DIR / "SoaTable.java")])
         _run_cmd(["javac", "-d", str(BIN_DIR), str(BENCH_DIR / "Fib35.java")])
+        _run_cmd(["javac", "-d", str(BIN_DIR), str(BENCH_DIR / "FileIo.java")])
 
 
 def run_suite(title: str, expected_rc: int, entries: list[tuple[str, list[str], Path | None]]) -> None:
@@ -119,6 +123,18 @@ def main() -> int:
         ("Python 3.14", [sys.executable, str(BENCH_DIR / "fib35.py")], None),
     ]
     run_suite("Benchmark 2: Recursive fib(35)", 9_227_465 & 0xFF, fib_entries)
+
+    fio_entries: list[tuple[str, list[str], Path | None]] = [
+        ("STRATA (x86-64 ELF64)", [str(BIN_DIR / "fio_strata")], BIN_DIR / "fio_strata"),
+        ("C (gcc -O2)", [str(BIN_DIR / "fio_c_O2")], BIN_DIR / "fio_c_O2"),
+        ("Rust (rustc -O)", [str(BIN_DIR / "fio_rust")], BIN_DIR / "fio_rust"),
+        ("Java (OpenJDK)", ["java", "-cp", str(BIN_DIR), "FileIo"], BIN_DIR / "FileIo.class"),
+        ("Node.js (V8)", ["node", str(BENCH_DIR / "file_io.js")], None),
+        ("Python 3.14", [sys.executable, str(BENCH_DIR / "file_io.py")], None),
+    ]
+    run_suite("Benchmark 3: File I/O (50k writes + 1.6 MB stream copy)", (50_000 * 32) & 0xFF, fio_entries)
+    for tmpf in (Path("/tmp/strata_bench_a.txt"), Path("/tmp/strata_bench_b.txt")):
+        tmpf.unlink(missing_ok=True)
     return 0
 
 

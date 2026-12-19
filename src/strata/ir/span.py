@@ -49,6 +49,10 @@ class ContractError(StrataError):
     pass
 
 
+class ModuleError(StrataError):
+    pass
+
+
 class IRValidationError(StrataError):
     pass
 
