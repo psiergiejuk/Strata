@@ -1,0 +1,340 @@
+from __future__ import annotations
+
+import struct
+
+_REG_ENCODING: dict[str, tuple[int, bool, str]] = {
+    "rax": (0, False, "eax"),
+    "rcx": (1, False, "ecx"),
+    "rdx": (2, False, "edx"),
+    "rbx": (3, False, "ebx"),
+    "rsp": (4, False, "esp"),
+    "rbp": (5, False, "ebp"),
+    "rsi": (6, False, "esi"),
+    "rdi": (7, False, "edi"),
+    "r8": (0, True, "r8d"),
+    "r9": (1, True, "r9d"),
+    "r10": (2, True, "r10d"),
+    "r11": (3, True, "r11d"),
+    "r12": (4, True, "r12d"),
+    "r13": (5, True, "r13d"),
+    "r14": (6, True, "r14d"),
+    "r15": (7, True, "r15d"),
+}
+
+
+def _reg_info(dst: str) -> tuple[int, bool, str]:
+    if dst not in _REG_ENCODING:
+        raise ValueError(f"Unknown x86-64 register: '{dst}'")
+    return _REG_ENCODING[dst]
+
+
+def encode_mov_imm(dst: str, value: int) -> bytes:
+    """Encode `mov dst, value` for x86-64.
+
+    Uses 32-bit zero-extending `mov r32, imm32` for 0 <= value <= 0xFFFFFFFF,
+    and 64-bit `movabs r64, imm64` for negative or >32-bit immediates.
+    """
+    code, is_ext, _ = _reg_info(dst)
+    if 0 <= value <= 0xFFFFFFFF:
+        prefix = bytes([0x41]) if is_ext else b""
+        return prefix + bytes([0xB8 + code]) + struct.pack("<I", value)
+
+    if -(1 << 63) <= value < (1 << 64):
+        rex = 0x49 if is_ext else 0x48
+        return bytes([rex, 0xB8 + code]) + struct.pack("<Q", value & 0xFFFFFFFFFFFFFFFF)
+
+    raise ValueError(f"Immediate {value} out of 64-bit range")
+
+
+def format_mov_mnemonic(dst: str, value: int) -> str:
+    _, _, reg32 = _reg_info(dst)
+    if 0 <= value <= 0xFFFFFFFF:
+        return f"mov {reg32}, {value}"
+    return f"movabs {dst}, {value}"
+
+
+def encode_syscall() -> bytes:
+    """Encode x86-64 `syscall` instruction (0f 05)."""
+    return b"\x0f\x05"
+
+
+LEA_RIP_SIZE = 7
+
+
+def encode_lea_rip(dst: str, disp32: int) -> bytes:
+    """Encode `lea dst, [rip + disp32]` (7 bytes: REX 8D ModRM disp32)."""
+    code, is_ext, _ = _reg_info(dst)
+    if not (-(1 << 31) <= disp32 < (1 << 31)):
+        raise ValueError(f"RIP-relative displacement {disp32} out of 32-bit signed range")
+    rex = 0x4C if is_ext else 0x48
+    modrm = (0b00 << 6) | (code << 3) | 0b101
+    return bytes([rex, 0x8D, modrm]) + struct.pack("<i", disp32)
+
+
+def format_lea_rip_mnemonic(dst: str, disp32: int) -> str:
+    if disp32 >= 0:
+        return f"lea {dst}, [rip + {disp32}]"
+    return f"lea {dst}, [rip - {-disp32}]"
+
+
+def _rex(w: bool = True, r: bool = False, b: bool = False) -> int:
+    return 0x40 | (0x08 if w else 0) | (0x04 if r else 0) | (0x01 if b else 0)
+
+
+def _encode_rm_r(opcode: int, dst: str, src: str) -> bytes:
+    dst_code, dst_ext, _ = _reg_info(dst)
+    src_code, src_ext, _ = _reg_info(src)
+    rex = _rex(w=True, r=src_ext, b=dst_ext)
+    modrm = 0xC0 | (src_code << 3) | dst_code
+    return bytes([rex, opcode, modrm])
+
+
+def encode_mov_reg(dst: str, src: str) -> bytes:
+    """Encode 64-bit `mov dst, src` (48/49/4c/4d 89 /r)."""
+    return _encode_rm_r(0x89, dst, src)
+
+
+def encode_add_reg(dst: str, src: str) -> bytes:
+    """Encode 64-bit `add dst, src` (48/49/4c/4d 01 /r)."""
+    return _encode_rm_r(0x01, dst, src)
+
+
+def encode_sub_reg(dst: str, src: str) -> bytes:
+    """Encode 64-bit `sub dst, src` (48/49/4c/4d 29 /r)."""
+    return _encode_rm_r(0x29, dst, src)
+
+
+def encode_imul_reg(dst: str, src: str) -> bytes:
+    """Encode 64-bit `imul dst, src` (REX 0f af /r, dst in reg, src in r/m)."""
+    dst_code, dst_ext, _ = _reg_info(dst)
+    src_code, src_ext, _ = _reg_info(src)
+    rex = _rex(w=True, r=dst_ext, b=src_ext)
+    modrm = 0xC0 | (dst_code << 3) | src_code
+    return bytes([rex, 0x0F, 0xAF, modrm])
+
+
+def encode_neg_reg(dst: str) -> bytes:
+    """Encode 64-bit `neg dst` (REX f7 /3)."""
+    dst_code, dst_ext, _ = _reg_info(dst)
+    rex = _rex(w=True, b=dst_ext)
+    modrm = 0xC0 | (3 << 3) | dst_code
+    return bytes([rex, 0xF7, modrm])
+
+
+def encode_cqo() -> bytes:
+    """Encode `cqo` sign-extending rax into rdx:rax (48 99)."""
+    return b"\x48\x99"
+
+
+def encode_idiv_reg(src: str) -> bytes:
+    """Encode 64-bit `idiv src` (REX f7 /7)."""
+    src_code, src_ext, _ = _reg_info(src)
+    rex = _rex(w=True, b=src_ext)
+    modrm = 0xC0 | (7 << 3) | src_code
+    return bytes([rex, 0xF7, modrm])
+
+
+JCC_REL32_SIZE = 6
+JMP_REL32_SIZE = 5
+
+_JCC_OPCODES: dict[str, int] = {
+    "je": 0x84,
+    "jne": 0x85,
+    "jl": 0x8C,
+    "jge": 0x8D,
+    "jle": 0x8E,
+    "jg": 0x8F,
+    "jb": 0x82,
+    "jae": 0x83,
+    "jbe": 0x86,
+    "ja": 0x87,
+}
+
+
+def encode_cmp_reg(left: str, right: str) -> bytes:
+    """Encode 64-bit `cmp left, right` (REX 39 /r, sets flags for left - right)."""
+    return _encode_rm_r(0x39, left, right)
+
+
+def encode_jcc_rel32(cond: str, rel32: int) -> bytes:
+    """Encode 32-bit near conditional jump `jcc rel32` (0f 8x rel32, 6 bytes)."""
+    if cond not in _JCC_OPCODES:
+        raise ValueError(f"Unknown x86-64 jcc condition: '{cond}'")
+    if not (-(1 << 31) <= rel32 < (1 << 31)):
+        raise ValueError(f"Jump offset {rel32} out of 32-bit signed range")
+    return bytes([0x0F, _JCC_OPCODES[cond]]) + struct.pack("<i", rel32)
+
+
+def encode_jmp_rel32(rel32: int) -> bytes:
+    """Encode 32-bit near unconditional jump `jmp rel32` (e9 rel32, 5 bytes)."""
+    if not (-(1 << 31) <= rel32 < (1 << 31)):
+        raise ValueError(f"Jump offset {rel32} out of 32-bit signed range")
+    return b"\xe9" + struct.pack("<i", rel32)
+
+
+CALL_REL32_SIZE = 5
+
+
+def encode_push_reg(reg: str) -> bytes:
+    """Encode 64-bit `push reg` (50+rd or 41 50+rd)."""
+    code, is_ext, _ = _reg_info(reg)
+    prefix = bytes([0x41]) if is_ext else b""
+    return prefix + bytes([0x50 + code])
+
+
+def encode_pop_reg(reg: str) -> bytes:
+    """Encode 64-bit `pop reg` (58+rd or 41 58+rd)."""
+    code, is_ext, _ = _reg_info(reg)
+    prefix = bytes([0x41]) if is_ext else b""
+    return prefix + bytes([0x58 + code])
+
+
+def encode_call_rel32(rel32: int) -> bytes:
+    """Encode 32-bit near relative `call rel32` (e8 rel32, 5 bytes)."""
+    if not (-(1 << 31) <= rel32 < (1 << 31)):
+        raise ValueError(f"Call offset {rel32} out of 32-bit signed range")
+    return b"\xe8" + struct.pack("<i", rel32)
+
+
+def encode_ret() -> bytes:
+    """Encode near `ret` (c3, 1 byte)."""
+    return b"\xc3"
+
+
+def encode_shl_imm(dst: str, imm8: int) -> bytes:
+    """Encode 64-bit `shl dst, imm8` (REX c1 /4 ib)."""
+    if not (0 <= imm8 <= 63):
+        raise ValueError(f"Shift count {imm8} out of range 0..63")
+    dst_code, dst_ext, _ = _reg_info(dst)
+    rex = _rex(w=True, b=dst_ext)
+    modrm = 0xE0 | dst_code
+    return bytes([rex, 0xC1, modrm, imm8])
+
+
+def _encode_mem64(opcode: int, reg: str, addr: str) -> bytes:
+    reg_code, reg_ext, _ = _reg_info(reg)
+    addr_code, addr_ext, _ = _reg_info(addr)
+    rex = _rex(w=True, r=reg_ext, b=addr_ext)
+    if addr_code == 4:  # rsp / r12 requires SIB byte
+        modrm = (reg_code << 3) | 4
+        return bytes([rex, opcode, modrm, 0x24])
+    if addr_code == 5:  # rbp / r13 requires mod=01 + disp8=0
+        modrm = 0x40 | (reg_code << 3) | 5
+        return bytes([rex, opcode, modrm, 0x00])
+    modrm = (reg_code << 3) | addr_code
+    return bytes([rex, opcode, modrm])
+
+
+def encode_load_mem64(dst: str, addr: str) -> bytes:
+    """Encode 64-bit `mov dst, [addr]` (REX 8b /r)."""
+    return _encode_mem64(0x8B, dst, addr)
+
+
+def encode_store_mem64(addr: str, src: str) -> bytes:
+    """Encode 64-bit `mov [addr], src` (REX 89 /r)."""
+    return _encode_mem64(0x89, src, addr)
+
+
+def encode_store_byte(addr: str, src: str) -> bytes:
+    """Encode 8-bit `mov byte [addr], src_low8` (88 /r, optional REX)."""
+    src_code, src_ext, _ = _reg_info(src)
+    addr_code, addr_ext, _ = _reg_info(addr)
+    need_rex = src_ext or addr_ext or src in ("rsp", "rbp", "rsi", "rdi")
+    prefix = bytes([_rex(w=False, r=src_ext, b=addr_ext)]) if need_rex else b""
+    modrm = (src_code << 3) | addr_code
+    return prefix + bytes([0x88, modrm])
+
+
+def encode_add_imm8(dst: str, imm8: int) -> bytes:
+    """Encode 64-bit `add dst, imm8` (REX 83 /0 ib)."""
+    if not (-128 <= imm8 <= 127):
+        raise ValueError(f"add imm8 {imm8} out of signed 8-bit range")
+    dst_code, dst_ext, _ = _reg_info(dst)
+    rex = _rex(w=True, b=dst_ext)
+    return bytes([rex, 0x83, 0xC0 | dst_code]) + struct.pack("<b", imm8)
+
+
+def encode_sub_imm8(dst: str, imm8: int) -> bytes:
+    """Encode 64-bit `sub dst, imm8` (REX 83 /5 ib)."""
+    if not (-128 <= imm8 <= 127):
+        raise ValueError(f"sub imm8 {imm8} out of signed 8-bit range")
+    dst_code, dst_ext, _ = _reg_info(dst)
+    rex = _rex(w=True, b=dst_ext)
+    return bytes([rex, 0x83, 0xE8 | dst_code]) + struct.pack("<b", imm8)
+
+
+def encode_avx2_zero_ymm0() -> bytes:
+    """Encode `vpxor ymm0, ymm0, ymm0`."""
+    return bytes.fromhex("c5fdefc0")
+
+
+def encode_avx2_load_ymm(ymm: int, addr: str) -> bytes:
+    """Encode `vmovdqu ymm{1|2}, [addr]`."""
+    addr_code, addr_ext, _ = _reg_info(addr)
+    vex1 = 0xC1 if addr_ext else 0xE1
+    modrm = (ymm << 3) | addr_code
+    return bytes([0xC4, vex1, 0x7E, 0x6F, modrm])
+
+
+def encode_avx2_cmp_ymm(op: str) -> bytes:
+    """Encode `vpcmpgtq ymm1, ymm1, ymm2` ('>') or `vpcmpeqq ymm1, ymm1, ymm2` ('==')."""
+    if op == ">":
+        return bytes.fromhex("c4e27537ca")
+    if op == "==":
+        return bytes.fromhex("c4e27529ca")
+    raise ValueError(f"Unsupported AVX2 compare op: {op}")
+
+
+def encode_avx2_sub_ymm0() -> bytes:
+    """Encode `vpsubq ymm0, ymm0, ymm1` (adds +1 per lane where mask == -1)."""
+    return bytes.fromhex("c5fdfbc1")
+
+
+def encode_avx2_add_ymm0() -> bytes:
+    """Encode `vpaddq ymm0, ymm0, ymm1`."""
+    return bytes.fromhex("c5fdd4c1")
+
+
+def encode_avx2_hsum_ymm0_to_rax() -> bytes:
+    """Encode horizontal sum of 4x i64 lanes in ymm0 into rax."""
+    return bytes.fromhex(
+        "c4e37d39c101"  # vextracti128 xmm1, ymm0, 1
+        "c5f9d4c1"      # vpaddq xmm0, xmm0, xmm1
+        "c5f173d808"    # vpsrldq xmm1, xmm0, 8
+        "c5f9d4c1"      # vpaddq xmm0, xmm0, xmm1
+        "c4e1f97ec0"    # vmovq rax, xmm0
+    )
+
+
+def encode_avx2_zeroupper() -> bytes:
+    """Encode `vzeroupper`."""
+    return bytes.fromhex("c5f877")
+
+
+def encode_mov_to_xmm(xmm: int, src: str) -> bytes:
+    """Encode SSE2 `movq xmm{0|1}, src` (66 [48|49] 0f 6e /r)."""
+    code, is_ext, _ = _reg_info(src)
+    rex = _rex(w=True, b=is_ext)
+    modrm = 0xC0 | (xmm << 3) | code
+    return bytes([0x66, rex, 0x0F, 0x6E, modrm])
+
+
+def encode_mov_from_xmm0(dst: str) -> bytes:
+    """Encode SSE2 `movq dst, xmm0` (66 [48|49] 0f 7e /r)."""
+    code, is_ext, _ = _reg_info(dst)
+    rex = _rex(w=True, b=is_ext)
+    modrm = 0xC0 | code
+    return bytes([0x66, rex, 0x0F, 0x7E, modrm])
+
+
+def encode_f64_binop(op: str) -> bytes:
+    """Encode SSE2 `addsd/subsd/mulsd/divsd xmm0, xmm1`."""
+    opcodes = {"+": 0x58, "-": 0x5C, "*": 0x59, "/": 0x5E}
+    if op not in opcodes:
+        raise ValueError(f"Unsupported f64 op: {op}")
+    return bytes([0xF2, 0x0F, opcodes[op], 0xC1])
+
+
+def encode_f64_cmp() -> bytes:
+    """Encode SSE2 `ucomisd xmm0, xmm1` (66 0f 2e c1)."""
+    return bytes.fromhex("660f2ec1")

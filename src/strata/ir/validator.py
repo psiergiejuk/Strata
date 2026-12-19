@@ -1,0 +1,666 @@
+from __future__ import annotations
+
+from typing import Any
+
+from strata.ir.nodes import FLOAT_TYPES, INT_TYPES, SCALAR_TYPES, SUPPORTED_ARCHS, VALID_LAYERS, X86_64_REGISTERS
+from strata.ir.span import IRValidationError, LayerBoundaryError
+
+ALLOWED_NODES_BY_LAYER: dict[str, frozenset[str]] = {
+    "core4": frozenset(
+        {
+            "Program",
+            "FnDef",
+            "Core1FnDef",
+            "TableDecl",
+            "FieldStore",
+            "ExitStmt",
+            "PrintStmt",
+            "AssignStmt",
+            "ReturnStmt",
+            "IfStmt",
+            "MatchStmt",
+            "LoopStmt",
+            "IntLit",
+            "FloatLit",
+            "BoolLit",
+            "StrLit",
+            "VarRef",
+            "FieldLoad",
+            "TableCount",
+            "TableSum",
+            "BinOp",
+            "UnaryOp",
+            "CmpOp",
+            "BoolOp",
+            "CallExpr",
+        }
+    ),
+    "core3": frozenset(
+        {
+            "Program",
+            "FnDef",
+            "Core1FnDef",
+            "TableDecl",
+            "FieldStore",
+            "ExitStmt",
+            "PrintStmt",
+            "AssignStmt",
+            "ReturnStmt",
+            "IfStmt",
+            "MatchStmt",
+            "LoopStmt",
+            "IntLit",
+            "FloatLit",
+            "BoolLit",
+            "StrLit",
+            "VarRef",
+            "FieldLoad",
+            "TableCount",
+            "TableSum",
+            "BinOp",
+            "UnaryOp",
+            "CmpOp",
+            "BoolOp",
+            "CallExpr",
+        }
+    ),
+    "core2": frozenset(
+        {
+            "Program",
+            "FnDef",
+            "Core1FnDef",
+            "ArenaAlloc",
+            "ArenaFree",
+            "SoAStore",
+            "SysExit",
+            "SysWrite",
+            "SysWriteInt",
+            "VarStore",
+            "ReturnStmt",
+            "IfStmt",
+            "LoopStmt",
+            "IntConst",
+            "FloatConst",
+            "BoolConst",
+            "SliceConst",
+            "VarLoad",
+            "SoALoad",
+            "SoACount",
+            "SoASum",
+            "BinOp",
+            "UnaryOp",
+            "CmpOp",
+            "BoolOp",
+            "CallExpr",
+        }
+    ),
+    "core1": frozenset(
+        {
+            "Module",
+            "MovImm",
+            "MovSym",
+            "MovReg",
+            "AddReg",
+            "SubReg",
+            "MulReg",
+            "NegReg",
+            "Cqo",
+            "IdivReg",
+            "ShlImm",
+            "AddImm",
+            "SubImm",
+            "LoadMem64",
+            "StoreMem64",
+            "StoreByte",
+            "Avx2ZeroYmm0",
+            "Avx2LoadYmm",
+            "Avx2CmpYmm",
+            "Avx2SubYmm0",
+            "Avx2AddYmm0",
+            "Avx2HsumYmm0ToRax",
+            "Avx2ZeroUpper",
+            "MovToXmm",
+            "MovFromXmm",
+            "F64BinOp",
+            "F64Cmp",
+            "CmpReg",
+            "Jcc",
+            "Jmp",
+            "Label",
+            "PushReg",
+            "PopReg",
+            "Call",
+            "Ret",
+            "Syscall",
+        }
+    ),
+    "core0": frozenset({"MachineCode", "EncodedInst"}),
+}
+
+FORBIDDEN_FIELDS_BY_LAYER: dict[str, frozenset[str]] = {
+    "core4": frozenset({"arch", "dst", "src", "bytes", "mnemonic", "rodata", "symbol", "target"}),
+    "core3": frozenset({"arch", "dst", "src", "bytes", "mnemonic", "rodata", "symbol", "target"}),
+    "core2": frozenset({"arch", "dst", "src", "bytes", "mnemonic", "rodata", "symbol", "target"}),
+    "core1": frozenset({"bytes", "mnemonic"}),
+    "core0": frozenset({"body", "dst", "src", "symbol", "target"}),
+}
+
+VALID_BINOPS: frozenset[str] = frozenset({"+", "-", "*", "/"})
+VALID_UNARYOPS: frozenset[str] = frozenset({"-"})
+VALID_CMPOPS: frozenset[str] = frozenset({"==", "!=", "<", "<=", ">", ">="})
+VALID_JCC_CONDS: frozenset[str] = frozenset({"je", "jne", "jl", "jle", "jg", "jge", "jb", "jbe", "ja", "jae"})
+ELF_MAGIC_HEX = "7f454c46"
+
+
+def _validate_span(node: dict[str, Any], expected_layer: str) -> None:
+    span = node.get("span")
+    if not isinstance(span, dict):
+        raise IRValidationError("IR node missing valid 'span' dict", layer=expected_layer)
+    file_val = span.get("file")
+    line_val = span.get("line")
+    col_val = span.get("col")
+    if not isinstance(file_val, str) or not file_val:
+        raise IRValidationError("Span 'file' must be a non-empty string", layer=expected_layer)
+    if not isinstance(line_val, int) or isinstance(line_val, bool) or line_val < 1:
+        raise IRValidationError("Span 'line' must be an int >= 1", layer=expected_layer)
+    if not isinstance(col_val, int) or isinstance(col_val, bool) or col_val < 1:
+        raise IRValidationError("Span 'col' must be an int >= 1", layer=expected_layer)
+
+
+def _validate_tags(node: dict[str, Any], expected_layer: str) -> None:
+    tags = node.get("tags")
+    if not isinstance(tags, list) or not all(isinstance(t, str) for t in tags):
+        raise IRValidationError("IR node must have 'tags' as list[str]", layer=expected_layer)
+
+
+def _validate_rodata(rodata: Any, expected_layer: str) -> set[str]:
+    if not isinstance(rodata, list):
+        raise IRValidationError("'rodata' must be a list", layer=expected_layer)
+    labels: set[str] = set()
+    for entry in rodata:
+        if not isinstance(entry, dict):
+            raise IRValidationError("rodata entry must be a dict", layer=expected_layer)
+        label = entry.get("label")
+        if not isinstance(label, str) or not label:
+            raise IRValidationError("rodata entry 'label' must be a non-empty string", layer=expected_layer)
+        raw_hex = entry.get("bytes")
+        if not isinstance(raw_hex, str):
+            raise IRValidationError("rodata entry 'bytes' must be a hex string", layer=expected_layer)
+        try:
+            bytes.fromhex(raw_hex)
+        except ValueError as exc:
+            raise IRValidationError("rodata entry 'bytes' must be valid hex", layer=expected_layer) from exc
+        _validate_span(entry, expected_layer)
+        labels.add(label)
+    return labels
+
+
+def _validate_reg(reg: Any, field: str, expected_layer: str) -> None:
+    if not isinstance(reg, str) or reg not in X86_64_REGISTERS:
+        raise LayerBoundaryError(
+            f"Invalid x86_64 register '{reg}' in '{field}' for {expected_layer}",
+            layer=expected_layer,
+        )
+
+
+def _validate_params(params: Any, expected_layer: str) -> None:
+    if not isinstance(params, list):
+        raise IRValidationError("'params' must be a list", layer=expected_layer)
+    for p in params:
+        if not isinstance(p, dict) or not isinstance(p.get("name"), str) or not p["name"]:
+            raise IRValidationError("Parameter must be a dict with non-empty 'name'", layer=expected_layer)
+        if expected_layer in ("core3", "core2") and p.get("type") not in SCALAR_TYPES:
+            raise IRValidationError("Materialized parameter must have a valid scalar type", layer=expected_layer)
+
+
+def validate_clobbers(fn_node: dict[str, Any]) -> None:
+    """Verify that every register written in a Core1FnDef is declared in clobbers(...)."""
+    clobbers = fn_node.get("clobbers")
+    if not isinstance(clobbers, list):
+        raise IRValidationError("Core1FnDef 'clobbers' must be a list", layer="core1")
+    for reg in clobbers:
+        _validate_reg(reg, "clobbers", "core1")
+    allowed = set(clobbers)
+    for inst in fn_node.get("instructions", []):
+        kind = inst.get("node")
+        written: list[str] = []
+        if kind in ("MovImm", "MovSym", "MovReg", "AddReg", "SubReg", "MulReg", "NegReg"):
+            written.append(inst["dst"])
+        elif kind == "PopReg":
+            written.append(inst["reg"])
+        elif kind == "Cqo":
+            written.append("rdx")
+        elif kind == "IdivReg":
+            written.extend(["rax", "rdx"])
+        for reg in written:
+            if reg not in allowed:
+                raise LayerBoundaryError(
+                    f"core1 fn '{fn_node.get('name')}' modifies register '{reg}' "
+                    f"which is not declared in clobbers({', '.join(clobbers)})",
+                    layer="core1",
+                )
+
+
+def _validate_node(
+    node: Any,
+    expected_layer: str,
+    *,
+    rodata_labels: set[str] | None = None,
+    code_labels: set[str] | None = None,
+) -> None:
+    if not isinstance(node, dict):
+        raise IRValidationError("IR node must be a dict", layer=expected_layer)
+
+    layer = node.get("layer")
+    if layer != expected_layer:
+        raise LayerBoundaryError(
+            f"Layer mismatch: expected '{expected_layer}', got '{layer}'",
+            layer=expected_layer,
+        )
+
+    node_kind = node.get("node")
+    if not isinstance(node_kind, str) or node_kind not in ALLOWED_NODES_BY_LAYER[expected_layer]:
+        raise LayerBoundaryError(
+            f"Node '{node_kind}' is forbidden in layer '{expected_layer}'",
+            layer=expected_layer,
+        )
+
+    forbidden = FORBIDDEN_FIELDS_BY_LAYER[expected_layer]
+    for field in forbidden:
+        # Single-module descent carrier Core1FnDef explicitly carries target `arch`
+        if node_kind == "Core1FnDef" and field == "arch":
+            continue
+        if field in node:
+            raise LayerBoundaryError(
+                f"Field '{field}' is forbidden in layer '{expected_layer}'",
+                layer=expected_layer,
+            )
+
+    _validate_span(node, expected_layer)
+    _validate_tags(node, expected_layer)
+
+    if expected_layer in ("core4", "core3"):
+        _validate_high_node(node, expected_layer)
+    elif expected_layer == "core2":
+        _validate_core2_node(node)
+    elif expected_layer == "core1":
+        _validate_core1_node(node, rodata_labels=rodata_labels, code_labels=code_labels)
+    elif expected_layer == "core0":
+        _validate_core0_node(node)
+
+
+def _validate_stmt_list(stmts: Any, field: str, expected_layer: str) -> None:
+    if not isinstance(stmts, list):
+        raise IRValidationError(f"'{field}' must be a list", layer=expected_layer)
+    for stmt in stmts:
+        _validate_node(stmt, expected_layer)
+
+
+def _validate_core1_fn_def(node: dict[str, Any], expected_layer: str) -> None:
+    if node.get("arch") not in SUPPORTED_ARCHS:
+        raise LayerBoundaryError(f"Unsupported Core1FnDef arch '{node.get('arch')}'", layer=expected_layer)
+    if not isinstance(node.get("name"), str) or not node["name"]:
+        raise IRValidationError("Core1FnDef 'name' must be a non-empty string", layer=expected_layer)
+    _validate_params(node.get("params"), expected_layer)
+    insts = node.get("instructions")
+    if not isinstance(insts, list):
+        raise IRValidationError("Core1FnDef 'instructions' must be a list", layer=expected_layer)
+    c_labels = {
+        i["name"] for i in insts if isinstance(i, dict) and i.get("node") == "Label" and isinstance(i.get("name"), str)
+    }
+    for inst in insts:
+        _validate_node(inst, "core1", code_labels=c_labels)
+
+
+def _validate_high_node(node: dict[str, Any], expected_layer: str) -> None:
+    kind = node["node"]
+    if kind == "Program":
+        if "functions" in node:
+            _validate_stmt_list(node["functions"], "functions", expected_layer)
+        _validate_stmt_list(node.get("body"), "body", expected_layer)
+    elif kind == "FnDef":
+        if not isinstance(node.get("name"), str) or not node["name"]:
+            raise IRValidationError("FnDef 'name' must be a non-empty string", layer=expected_layer)
+        _validate_params(node.get("params"), expected_layer)
+        _validate_stmt_list(node.get("body"), "body", expected_layer)
+    elif kind == "Core1FnDef":
+        _validate_core1_fn_def(node, expected_layer)
+    elif kind == "TableDecl":
+        if not isinstance(node.get("name"), str) or not node["name"]:
+            raise IRValidationError("TableDecl 'name' must be a non-empty string", layer=expected_layer)
+        rows = node.get("rows")
+        if not isinstance(rows, int) or isinstance(rows, bool) or rows < 1:
+            raise IRValidationError("TableDecl 'rows' must be an int >= 1", layer=expected_layer)
+        fields = node.get("fields")
+        if not isinstance(fields, list) or not fields:
+            raise IRValidationError("TableDecl 'fields' must be a non-empty list", layer=expected_layer)
+    elif kind == "FieldStore":
+        _validate_node(node.get("index"), expected_layer)
+        _validate_node(node.get("value"), expected_layer)
+    elif kind == "FieldLoad":
+        _validate_node(node.get("index"), expected_layer)
+    elif kind == "ExitStmt":
+        _validate_node(node.get("code"), expected_layer)
+    elif kind == "ReturnStmt":
+        _validate_node(node.get("value"), expected_layer)
+    elif kind == "IntLit":
+        if node.get("type") not in INT_TYPES:
+            raise IRValidationError("IntLit 'type' must be an integer type", layer=expected_layer)
+        val = node.get("value")
+        if not isinstance(val, int) or isinstance(val, bool):
+            raise IRValidationError("IntLit 'value' must be an int", layer=expected_layer)
+    elif kind == "FloatLit":
+        if node.get("type") not in FLOAT_TYPES:
+            raise IRValidationError("FloatLit 'type' must be a float type", layer=expected_layer)
+        if not isinstance(node.get("value"), (int, float)) or isinstance(node.get("value"), bool):
+            raise IRValidationError("FloatLit 'value' must be a float", layer=expected_layer)
+    elif kind == "BoolLit":
+        if node.get("type") != "bool" or not isinstance(node.get("value"), bool):
+            raise IRValidationError("BoolLit must have type 'bool' and bool value", layer=expected_layer)
+    elif kind == "PrintStmt":
+        _validate_node(node.get("value"), expected_layer)
+    elif kind == "StrLit":
+        if node.get("type") != "[]u8":
+            raise IRValidationError("StrLit 'type' must be '[]u8'", layer=expected_layer)
+        if not isinstance(node.get("value"), str):
+            raise IRValidationError("StrLit 'value' must be a str", layer=expected_layer)
+    elif kind == "AssignStmt":
+        if not isinstance(node.get("name"), str) or not node["name"]:
+            raise IRValidationError("AssignStmt 'name' must be a non-empty string", layer=expected_layer)
+        if expected_layer == "core3" and node.get("type") not in SCALAR_TYPES:
+            raise IRValidationError("Core 3 AssignStmt must have materialized scalar 'type'", layer=expected_layer)
+        _validate_node(node.get("value"), expected_layer)
+    elif kind == "IfStmt":
+        _validate_node(node.get("cond"), expected_layer)
+        _validate_stmt_list(node.get("then_body"), "then_body", expected_layer)
+        _validate_stmt_list(node.get("else_body"), "else_body", expected_layer)
+    elif kind == "MatchStmt":
+        _validate_node(node.get("subject"), expected_layer)
+        for case in node.get("cases", []):
+            _validate_node(case.get("value"), expected_layer)
+            _validate_stmt_list(case.get("body"), "body", expected_layer)
+        _validate_stmt_list(node.get("else_body"), "else_body", expected_layer)
+    elif kind == "LoopStmt":
+        _validate_node(node.get("cond"), expected_layer)
+        _validate_stmt_list(node.get("body"), "body", expected_layer)
+    elif kind == "VarRef":
+        if not isinstance(node.get("name"), str) or not node["name"]:
+            raise IRValidationError("VarRef 'name' must be a non-empty string", layer=expected_layer)
+        if expected_layer == "core3" and node.get("type") not in SCALAR_TYPES:
+            raise IRValidationError("Core 3 VarRef must have materialized scalar 'type'", layer=expected_layer)
+    elif kind == "CallExpr":
+        if not isinstance(node.get("callee"), str) or not node["callee"]:
+            raise IRValidationError("CallExpr 'callee' must be a non-empty string", layer=expected_layer)
+        if expected_layer == "core3" and node.get("type") not in SCALAR_TYPES:
+            raise IRValidationError("Core 3 CallExpr must have materialized scalar 'type'", layer=expected_layer)
+        _validate_stmt_list(node.get("args"), "args", expected_layer)
+    elif kind == "BinOp":
+        if node.get("op") not in VALID_BINOPS:
+            raise IRValidationError(f"Invalid BinOp operator: {node.get('op')}", layer=expected_layer)
+        if expected_layer == "core3" and node.get("type") not in (INT_TYPES | FLOAT_TYPES):
+            raise IRValidationError("Core 3 BinOp must have materialized numeric 'type'", layer=expected_layer)
+        _validate_node(node.get("left"), expected_layer)
+        _validate_node(node.get("right"), expected_layer)
+    elif kind == "UnaryOp":
+        if node.get("op") not in VALID_UNARYOPS:
+            raise IRValidationError(f"Invalid UnaryOp operator: {node.get('op')}", layer=expected_layer)
+        if expected_layer == "core3" and node.get("type") not in (INT_TYPES | FLOAT_TYPES):
+            raise IRValidationError("Core 3 UnaryOp must have materialized numeric 'type'", layer=expected_layer)
+        _validate_node(node.get("operand"), expected_layer)
+    elif kind == "CmpOp":
+        if node.get("op") not in VALID_CMPOPS:
+            raise IRValidationError(f"Invalid CmpOp operator: {node.get('op')}", layer=expected_layer)
+        if expected_layer == "core3" and node.get("type") != "bool":
+            raise IRValidationError("Core 3 CmpOp must have materialized 'type' == 'bool'", layer=expected_layer)
+        _validate_node(node.get("left"), expected_layer)
+        _validate_node(node.get("right"), expected_layer)
+    elif kind == "BoolOp":
+        if node.get("op") not in ("and", "or"):
+            raise IRValidationError(f"Invalid BoolOp operator: {node.get('op')}", layer=expected_layer)
+        if expected_layer == "core3" and node.get("type") != "bool":
+            raise IRValidationError("Core 3 BoolOp must have materialized 'type' == 'bool'", layer=expected_layer)
+        _validate_node(node.get("left"), expected_layer)
+        _validate_node(node.get("right"), expected_layer)
+
+
+def _validate_core2_node(node: dict[str, Any]) -> None:
+    kind = node["node"]
+    if kind == "Program":
+        if "functions" in node:
+            _validate_stmt_list(node["functions"], "functions", "core2")
+        _validate_stmt_list(node.get("body"), "body", "core2")
+    elif kind == "FnDef":
+        if not isinstance(node.get("name"), str) or not node["name"]:
+            raise IRValidationError("FnDef 'name' must be a non-empty string", layer="core2")
+        _validate_params(node.get("params"), "core2")
+        _validate_stmt_list(node.get("body"), "body", "core2")
+    elif kind == "Core1FnDef":
+        _validate_core1_fn_def(node, "core2")
+    elif kind == "ArenaAlloc":
+        if node.get("layout") not in ("SoA", "AoS"):
+            raise IRValidationError("ArenaAlloc 'layout' must be 'SoA' or 'AoS'", layer="core2")
+        tb = node.get("total_bytes")
+        if not isinstance(tb, int) or isinstance(tb, bool) or tb < 1:
+            raise IRValidationError("ArenaAlloc 'total_bytes' must be an int >= 1", layer="core2")
+    elif kind == "ArenaFree":
+        tb = node.get("total_bytes")
+        if not isinstance(tb, int) or isinstance(tb, bool) or tb < 1:
+            raise IRValidationError("ArenaFree 'total_bytes' must be an int >= 1", layer="core2")
+    elif kind == "SoAStore":
+        _validate_node(node.get("index"), "core2")
+        _validate_node(node.get("value"), "core2")
+    elif kind == "SoALoad":
+        _validate_node(node.get("index"), "core2")
+    elif kind == "SysExit":
+        _validate_node(node.get("code"), "core2")
+    elif kind == "ReturnStmt":
+        _validate_node(node.get("value"), "core2")
+    elif kind == "IntConst":
+        if node.get("type") not in INT_TYPES:
+            raise IRValidationError("IntConst 'type' must be an integer type", layer="core2")
+        val = node.get("value")
+        if not isinstance(val, int) or isinstance(val, bool):
+            raise IRValidationError("IntConst 'value' must be an int", layer="core2")
+    elif kind == "FloatConst":
+        if node.get("type") not in FLOAT_TYPES:
+            raise IRValidationError("FloatConst 'type' must be a float type", layer="core2")
+    elif kind == "BoolConst":
+        if node.get("type") != "bool" or not isinstance(node.get("value"), bool):
+            raise IRValidationError("BoolConst must have type 'bool' and bool value", layer="core2")
+    elif kind == "SysWrite":
+        fd = node.get("fd")
+        if not isinstance(fd, int) or isinstance(fd, bool) or fd < 0:
+            raise IRValidationError("SysWrite 'fd' must be a non-negative int", layer="core2")
+        _validate_node(node.get("slice"), "core2")
+    elif kind == "SysWriteInt":
+        _validate_node(node.get("value"), "core2")
+    elif kind == "SliceConst":
+        if node.get("type") != "[]u8":
+            raise IRValidationError("SliceConst 'type' must be '[]u8'", layer="core2")
+        data = node.get("data")
+        length = node.get("len")
+        if not isinstance(data, str):
+            raise IRValidationError("SliceConst 'data' must be a str", layer="core2")
+        if not isinstance(length, int) or isinstance(length, bool) or length != len(data.encode("utf-8")):
+            raise IRValidationError("SliceConst 'len' must match UTF-8 byte length of 'data'", layer="core2")
+    elif kind == "VarStore":
+        if not isinstance(node.get("name"), str) or not node["name"]:
+            raise IRValidationError("VarStore 'name' must be a non-empty string", layer="core2")
+        if node.get("type") not in SCALAR_TYPES:
+            raise IRValidationError("VarStore 'type' must be a valid scalar type", layer="core2")
+        _validate_node(node.get("value"), "core2")
+    elif kind == "VarLoad":
+        if not isinstance(node.get("name"), str) or not node["name"]:
+            raise IRValidationError("VarLoad 'name' must be a non-empty string", layer="core2")
+        if node.get("type") not in SCALAR_TYPES:
+            raise IRValidationError("VarLoad 'type' must be a valid scalar type", layer="core2")
+    elif kind == "CallExpr":
+        if not isinstance(node.get("callee"), str) or not node["callee"]:
+            raise IRValidationError("CallExpr 'callee' must be a non-empty string", layer="core2")
+        if node.get("type") not in SCALAR_TYPES:
+            raise IRValidationError("Core 2 CallExpr 'type' must be a valid scalar type", layer="core2")
+        _validate_stmt_list(node.get("args"), "args", "core2")
+    elif kind == "IfStmt":
+        _validate_node(node.get("cond"), "core2")
+        _validate_stmt_list(node.get("then_body"), "then_body", "core2")
+        _validate_stmt_list(node.get("else_body"), "else_body", "core2")
+    elif kind == "LoopStmt":
+        _validate_node(node.get("cond"), "core2")
+        _validate_stmt_list(node.get("body"), "body", "core2")
+    elif kind == "BinOp":
+        if node.get("op") not in VALID_BINOPS:
+            raise IRValidationError(f"Invalid BinOp operator: {node.get('op')}", layer="core2")
+        if node.get("type") not in (INT_TYPES | FLOAT_TYPES):
+            raise IRValidationError("Core 2 BinOp 'type' must be numeric", layer="core2")
+        _validate_node(node.get("left"), "core2")
+        _validate_node(node.get("right"), "core2")
+    elif kind == "UnaryOp":
+        if node.get("op") not in VALID_UNARYOPS:
+            raise IRValidationError(f"Invalid UnaryOp operator: {node.get('op')}", layer="core2")
+        if node.get("type") not in (INT_TYPES | FLOAT_TYPES):
+            raise IRValidationError("Core 2 UnaryOp 'type' must be numeric", layer="core2")
+        _validate_node(node.get("operand"), "core2")
+    elif kind == "CmpOp":
+        if node.get("op") not in VALID_CMPOPS:
+            raise IRValidationError(f"Invalid CmpOp operator: {node.get('op')}", layer="core2")
+        if node.get("type") != "bool":
+            raise IRValidationError("Core 2 CmpOp 'type' must be 'bool'", layer="core2")
+        _validate_node(node.get("left"), "core2")
+        _validate_node(node.get("right"), "core2")
+    elif kind == "BoolOp":
+        if node.get("op") not in ("and", "or"):
+            raise IRValidationError(f"Invalid BoolOp operator: {node.get('op')}", layer="core2")
+        if node.get("type") != "bool":
+            raise IRValidationError("Core 2 BoolOp 'type' must be 'bool'", layer="core2")
+        _validate_node(node.get("left"), "core2")
+        _validate_node(node.get("right"), "core2")
+
+
+def _validate_core1_node(
+    node: dict[str, Any],
+    *,
+    rodata_labels: set[str] | None = None,
+    code_labels: set[str] | None = None,
+) -> None:
+    kind = node["node"]
+    if kind == "Module":
+        arch = node.get("arch")
+        if arch not in SUPPORTED_ARCHS:
+            raise LayerBoundaryError(f"Unsupported Core 1 arch '{arch}'", layer="core1")
+        r_labels: set[str] = set()
+        if "rodata" in node:
+            r_labels = _validate_rodata(node["rodata"], "core1")
+        insts = node.get("instructions")
+        if not isinstance(insts, list):
+            raise IRValidationError("Module 'instructions' must be a list", layer="core1")
+        c_labels = {
+            inst["name"]
+            for inst in insts
+            if isinstance(inst, dict) and inst.get("node") == "Label" and isinstance(inst.get("name"), str)
+        }
+        for inst in insts:
+            _validate_node(inst, "core1", rodata_labels=r_labels, code_labels=c_labels)
+    elif kind == "MovImm":
+        _validate_reg(node.get("dst"), "dst", "core1")
+        val = node.get("value")
+        if not isinstance(val, int) or isinstance(val, bool):
+            raise IRValidationError("MovImm 'value' must be an int", layer="core1")
+    elif kind == "MovSym":
+        _validate_reg(node.get("dst"), "dst", "core1")
+        sym = node.get("symbol")
+        if not isinstance(sym, str) or not sym:
+            raise IRValidationError("MovSym 'symbol' must be a non-empty string", layer="core1")
+        if rodata_labels is not None and sym not in rodata_labels:
+            raise LayerBoundaryError(f"Undefined rodata symbol '{sym}' in Core 1", layer="core1")
+    elif kind in ("MovReg", "AddReg", "SubReg", "MulReg"):
+        _validate_reg(node.get("dst"), "dst", "core1")
+        _validate_reg(node.get("src"), "src", "core1")
+    elif kind == "NegReg":
+        _validate_reg(node.get("dst"), "dst", "core1")
+    elif kind == "IdivReg":
+        _validate_reg(node.get("src"), "src", "core1")
+    elif kind in ("PushReg", "PopReg"):
+        _validate_reg(node.get("reg"), "reg", "core1")
+    elif kind == "ShlImm":
+        _validate_reg(node.get("dst"), "dst", "core1")
+        imm = node.get("imm")
+        if not isinstance(imm, int) or isinstance(imm, bool) or not (0 <= imm <= 63):
+            raise IRValidationError("ShlImm 'imm' must be an int in 0..63", layer="core1")
+    elif kind in ("AddImm", "SubImm"):
+        _validate_reg(node.get("dst"), "dst", "core1")
+        imm = node.get("imm")
+        if not isinstance(imm, int) or isinstance(imm, bool) or not (-128 <= imm <= 127):
+            raise IRValidationError(f"{kind} 'imm' must be a signed 8-bit int", layer="core1")
+    elif kind == "Avx2LoadYmm":
+        _validate_reg(node.get("addr"), "addr", "core1")
+        if node.get("ymm") not in (1, 2):
+            raise IRValidationError("Avx2LoadYmm 'ymm' must be 1 or 2", layer="core1")
+    elif kind == "Avx2CmpYmm":
+        if node.get("op") not in (">", "=="):
+            raise IRValidationError("Avx2CmpYmm 'op' must be '>' or '=='", layer="core1")
+    elif kind == "LoadMem64":
+        _validate_reg(node.get("dst"), "dst", "core1")
+        _validate_reg(node.get("addr"), "addr", "core1")
+    elif kind == "StoreMem64":
+        _validate_reg(node.get("addr"), "addr", "core1")
+        _validate_reg(node.get("src"), "src", "core1")
+    elif kind == "StoreByte":
+        _validate_reg(node.get("addr"), "addr", "core1")
+        _validate_reg(node.get("src"), "src", "core1")
+    elif kind == "CmpReg":
+        _validate_reg(node.get("left"), "left", "core1")
+        _validate_reg(node.get("right"), "right", "core1")
+    elif kind == "Label":
+        if not isinstance(node.get("name"), str) or not node["name"]:
+            raise IRValidationError("Label 'name' must be a non-empty string", layer="core1")
+    elif kind == "Jcc":
+        if node.get("cond") not in VALID_JCC_CONDS:
+            raise LayerBoundaryError(f"Invalid Jcc condition '{node.get('cond')}'", layer="core1")
+        target = node.get("target")
+        if not isinstance(target, str) or not target:
+            raise IRValidationError("Jcc 'target' must be a non-empty string", layer="core1")
+        if code_labels is not None and target not in code_labels:
+            raise LayerBoundaryError(f"Undefined jump target label '{target}' in Core 1", layer="core1")
+    elif kind in ("Jmp", "Call"):
+        target = node.get("target")
+        if not isinstance(target, str) or not target:
+            raise IRValidationError(f"{kind} 'target' must be a non-empty string", layer="core1")
+        if code_labels is not None and target not in code_labels:
+            raise LayerBoundaryError(f"Undefined target label '{target}' in Core 1", layer="core1")
+
+
+def _validate_core0_node(node: dict[str, Any]) -> None:
+    kind = node["node"]
+    if kind == "MachineCode":
+        arch = node.get("arch")
+        if arch not in SUPPORTED_ARCHS:
+            raise LayerBoundaryError(f"Unsupported Core 0 arch '{arch}'", layer="core0")
+        if "rodata" in node:
+            _validate_rodata(node["rodata"], "core0")
+        insts = node.get("instructions")
+        if not isinstance(insts, list):
+            raise IRValidationError("MachineCode 'instructions' must be a list", layer="core0")
+        for inst in insts:
+            _validate_node(inst, "core0")
+    elif kind == "EncodedInst":
+        raw_hex = node.get("bytes")
+        if not isinstance(raw_hex, str) or not raw_hex:
+            raise IRValidationError("EncodedInst 'bytes' must be a non-empty hex string", layer="core0")
+        try:
+            bytes.fromhex(raw_hex)
+        except ValueError as exc:
+            raise IRValidationError("EncodedInst 'bytes' must be valid hex", layer="core0") from exc
+        if raw_hex.lower().startswith(ELF_MAGIC_HEX):
+            raise LayerBoundaryError(
+                "ELF binary headers are forbidden in Core 0 (use separate ELF emitter stage)",
+                layer="core0",
+            )
+        mnemonic = node.get("mnemonic")
+        if not isinstance(mnemonic, str) or not mnemonic:
+            raise IRValidationError("EncodedInst 'mnemonic' must be a non-empty string", layer="core0")
+
+
+def validate_ir(ir: dict[str, Any], expected_layer: str) -> None:
+    if expected_layer not in VALID_LAYERS:
+        raise IRValidationError(f"Unknown STRATA layer: '{expected_layer}'")
+    _validate_node(ir, expected_layer)
