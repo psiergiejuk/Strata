@@ -24,6 +24,7 @@ TWO_CHAR_TOKENS: dict[str, str] = {
     "*=": "STAREQ",
     "<<": "SHL",
     ">>": "SHR",
+    "..": "DOTDOT",
 }
 
 SINGLE_CHAR_TOKENS: dict[str, str] = {
@@ -51,7 +52,9 @@ SINGLE_CHAR_TOKENS: dict[str, str] = {
 
 STRING_ESCAPES: dict[str, str] = {
     "n": "\n",
+    "r": "\r",
     "t": "\t",
+    "0": "\0",
     '"': '"',
     "\\": "\\",
 }

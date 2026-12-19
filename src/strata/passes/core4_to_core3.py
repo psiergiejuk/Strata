@@ -98,6 +98,25 @@ def _lower_expr(
             "span": copy_span(expr["span"]),
             "tags": copy_tags(expr["tags"]),
         }
+    if kind == "SliceSub":
+        tname = expr["var"]
+        is_buf = tname in tables and "__buf__" in tables[tname]
+        if not is_buf and (tname not in env or env[tname] != "[]u8"):
+            raise TypeCheckError(
+                f"Slicing requires a []u8 slice or buf, got '{tname}' ({env.get(tname, 'undefined')})",
+                span=Span.from_dict(expr["span"]),
+                layer="core4",
+            )
+        return {
+            "node": "SliceSub",
+            "layer": "core3",
+            "var": tname,
+            "start": _lower_expr(expr["start"], env, fn_sigs, tables),
+            "end": _lower_expr(expr["end"], env, fn_sigs, tables),
+            "type": "[]u8",
+            "span": copy_span(expr["span"]),
+            "tags": copy_tags(expr["tags"]),
+        }
     if kind == "VarRef":
         name = expr["name"]
         if name not in env:
@@ -194,6 +213,10 @@ def _lower_expr(
         return {"node": "SysMonotonicNsExpr", "layer": "core3", "type": "i64", "span": copy_span(expr["span"]), "tags": copy_tags(expr["tags"])}
     if kind == "SysSleepMsExpr":
         return {"node": "SysSleepMsExpr", "layer": "core3", "ms": _lower_expr(expr["ms"], env, fn_sigs, tables), "type": "i64", "span": copy_span(expr["span"]), "tags": copy_tags(expr["tags"])}
+    if kind == "SysTcpListenExpr":
+        return {"node": "SysTcpListenExpr", "layer": "core3", "port": _lower_expr(expr["port"], env, fn_sigs, tables), "type": "i64", "span": copy_span(expr["span"]), "tags": copy_tags(expr["tags"])}
+    if kind == "SysAcceptExpr":
+        return {"node": "SysAcceptExpr", "layer": "core3", "fd": _lower_expr(expr["fd"], env, fn_sigs, tables), "type": "i64", "span": copy_span(expr["span"]), "tags": copy_tags(expr["tags"])}
     if kind == "OsPathExpr":
         out_expr: dict[str, Any] = {
             "node": "OsPathExpr",
@@ -282,14 +305,37 @@ def _lower_expr(
                 span=Span.from_dict(expr["span"]),
                 layer="core4",
             )
-        lowered_args = [_lower_expr(a, env, fn_sigs, tables) for a in expr["args"]]
-        for arg, expected_t in zip(lowered_args, param_types):
-            if arg["type"] != expected_t and not (arg["type"] in INT_TYPES and expected_t in INT_TYPES):
-                raise TypeCheckError(
-                    f"Argument type mismatch for '{callee}': expected {expected_t}, got {arg['type']}",
-                    span=Span.from_dict(arg["span"]),
-                    layer="core4",
-                )
+        structs_map = tables.get("__structs__")
+        lowered_args: list[dict[str, Any]] = []
+        for raw_arg, expected_t in zip(expr["args"], param_types):
+            if isinstance(structs_map, dict) and expected_t in structs_map and raw_arg["node"] == "VarRef":
+                vname = raw_arg["name"]
+                if env.get(vname) != expected_t:
+                    raise TypeCheckError(
+                        f"Argument type mismatch for '{callee}': expected {expected_t}, got {env.get(vname, 'undefined')}",
+                        span=Span.from_dict(raw_arg["span"]),
+                        layer="core4",
+                    )
+                for fname, ftype in structs_map[expected_t]:
+                    lowered_args.append(
+                        {
+                            "node": "VarRef",
+                            "layer": "core3",
+                            "name": f"{vname}__{fname}",
+                            "type": ftype,
+                            "span": copy_span(raw_arg["span"]),
+                            "tags": [],
+                        }
+                    )
+            else:
+                arg = _lower_expr(raw_arg, env, fn_sigs, tables)
+                if arg["type"] != expected_t and not (arg["type"] in INT_TYPES and expected_t in INT_TYPES):
+                    raise TypeCheckError(
+                        f"Argument type mismatch for '{callee}': expected {expected_t}, got {arg['type']}",
+                        span=Span.from_dict(arg["span"]),
+                        layer="core4",
+                    )
+                lowered_args.append(arg)
         return {
             "node": "CallExpr",
             "layer": "core3",
@@ -702,6 +748,20 @@ def _lower_test_stmts(
                     "then_body": [],
                     "else_body": [
                         {
+                            "node": "PrintStmt",
+                            "layer": "core3",
+                            "span": copy_span(span),
+                            "tags": ["@readonly"],
+                            "value": {
+                                "node": "StrLit",
+                                "layer": "core3",
+                                "type": "[]u8",
+                                "value": f"ASSERT FAIL at {span['file']}:{span['line']}",
+                                "span": copy_span(span),
+                                "tags": ["@readonly"],
+                            },
+                        },
+                        {
                             "node": "AssignStmt",
                             "layer": "core3",
                             "name": "__test_failed",
@@ -716,7 +776,7 @@ def _lower_test_stmts(
                                 "span": copy_span(span),
                                 "tags": [],
                             },
-                        }
+                        },
                     ],
                 }
             )
@@ -810,6 +870,7 @@ def lower(ir: dict[str, Any], *, test_mode: bool = False) -> dict[str, Any]:
 
     global_tables: dict[str, dict[str, str]] = {}
     global_consts: dict[str, int] = {}
+    global_structs: dict[str, list[tuple[str, str]]] = {}
     for stmt in ir["body"]:
         if stmt["node"] == "TableDecl":
             global_tables[stmt["name"]] = {f["name"]: f["type"] for f in stmt["fields"]}
@@ -817,12 +878,142 @@ def lower(ir: dict[str, Any], *, test_mode: bool = False) -> dict[str, Any]:
             global_tables[stmt["name"]] = {"__buf__": "u8"}
         elif stmt["node"] == "ConstDecl":
             global_consts[stmt["name"]] = _eval_const_expr(stmt["value"], global_consts)
+        elif stmt["node"] == "StructDecl":
+            global_structs[stmt["name"]] = [(f["name"], f["type"]) for f in stmt["fields"]]
     global_tables["__consts__"] = global_consts  # type: ignore[assignment]
+    global_tables["__structs__"] = global_structs  # type: ignore[assignment]
+
+    def _expand_struct_stmts(stmts: list[dict[str, Any]], cur_env: dict[str, str], cur_tables: dict[str, Any], *, forbid: bool = False) -> list[dict[str, Any]]:
+        res: list[dict[str, Any]] = []
+        for s in stmts:
+            if s["node"] in ("ConstDecl", "StructDecl", "TestDecl"):
+                continue
+            if s["node"] == "ForStmt":
+                vname = s["var"]
+                sp = copy_span(s["span"])
+                # Desugar `for i in start..end { body }` into:
+                #   i = start - 1
+                #   loop i + 1 < end { i = i + 1; body... }
+                # So `continue` inside body still increments `i` safely!
+                init_stmt = {
+                    "node": "AssignStmt",
+                    "layer": "core4",
+                    "name": vname,
+                    "value": {
+                        "node": "BinOp",
+                        "layer": "core4",
+                        "op": "-",
+                        "left": s["start"],
+                        "right": {"node": "IntLit", "layer": "core4", "type": "i64", "value": 1, "span": copy_span(sp), "tags": []},
+                        "span": copy_span(sp),
+                        "tags": [],
+                    },
+                    "span": copy_span(sp),
+                    "tags": ["@no_alloc"],
+                }
+                inc_stmt = {
+                    "node": "AssignStmt",
+                    "layer": "core4",
+                    "name": vname,
+                    "value": {
+                        "node": "BinOp",
+                        "layer": "core4",
+                        "op": "+",
+                        "left": {"node": "VarRef", "layer": "core4", "name": vname, "span": copy_span(sp), "tags": []},
+                        "right": {"node": "IntLit", "layer": "core4", "type": "i64", "value": 1, "span": copy_span(sp), "tags": []},
+                        "span": copy_span(sp),
+                        "tags": [],
+                    },
+                    "span": copy_span(sp),
+                    "tags": ["@no_alloc"],
+                }
+                res.append(_lower_stmt(init_stmt, cur_env, fn_sigs, cur_tables, forbid_alloc=forbid))
+                loop_env = dict(cur_env)
+                lowered_body = [_lower_stmt(inc_stmt, loop_env, fn_sigs, cur_tables, forbid_alloc=forbid)]
+                lowered_body.extend(_expand_struct_stmts(s["body"], loop_env, cur_tables, forbid=forbid))
+                cond = _lower_expr(
+                    {
+                        "node": "CmpOp",
+                        "layer": "core4",
+                        "op": "<",
+                        "left": {
+                            "node": "BinOp",
+                            "layer": "core4",
+                            "op": "+",
+                            "left": {"node": "VarRef", "layer": "core4", "name": vname, "span": copy_span(sp), "tags": []},
+                            "right": {"node": "IntLit", "layer": "core4", "type": "i64", "value": 1, "span": copy_span(sp), "tags": []},
+                            "span": copy_span(sp),
+                            "tags": [],
+                        },
+                        "right": s["end"],
+                        "span": copy_span(sp),
+                        "tags": [],
+                    },
+                    cur_env,
+                    fn_sigs,
+                    cur_tables,
+                )
+                res.append(
+                    {
+                        "node": "LoopStmt",
+                        "layer": "core3",
+                        "cond": cond,
+                        "body": lowered_body,
+                        "span": sp,
+                        "tags": ["@no_alloc"],
+                    }
+                )
+                continue
+            if s["node"] == "AssignStmt" and s["value"]["node"] == "CallExpr" and s["value"]["callee"] in global_structs:
+                sname = s["value"]["callee"]
+                fields = global_structs[sname]
+                args = s["value"]["args"]
+                if len(args) != len(fields):
+                    raise TypeCheckError(
+                        f"Struct '{sname}' expects {len(fields)} field values, got {len(args)}",
+                        span=Span.from_dict(s["span"]),
+                        layer="core4",
+                    )
+                cur_env[s["name"]] = sname
+                for (fname, ftype), fval in zip(fields, args):
+                    flat = f"{s['name']}__{fname}"
+                    cur_env[flat] = ftype
+                    res.append(
+                        _lower_stmt(
+                            {
+                                "node": "AssignStmt",
+                                "layer": "core4",
+                                "name": flat,
+                                "type": ftype,
+                                "value": fval,
+                                "span": copy_span(s["span"]),
+                                "tags": copy_tags(s["tags"]),
+                            },
+                            cur_env,
+                            fn_sigs,
+                            cur_tables,
+                            forbid_alloc=forbid,
+                        )
+                    )
+            else:
+                res.append(_lower_stmt(s, cur_env, fn_sigs, cur_tables, forbid_alloc=forbid))
+        return res
 
     lowered_fns: list[dict[str, Any]] = []
     for fn in ir.get("functions", []):
         if fn["node"] == "FnDef":
-            fn_env = {p["name"]: p["type"] for p in fn["params"]}
+            fn_env: dict[str, str] = {}
+            expanded_params: list[dict[str, str]] = []
+            for p in fn["params"]:
+                if p["type"] in global_structs:
+                    fn_env[p["name"]] = p["type"]
+                    for fname, ftype in global_structs[p["type"]]:
+                        flat = f"{p['name']}__{fname}"
+                        fn_env[flat] = ftype
+                        expanded_params.append({"name": flat, "type": ftype})
+                else:
+                    fn_env[p["name"]] = p["type"]
+                    expanded_params.append({"name": p["name"], "type": p["type"]})
             fn_tables: dict[str, dict[str, str]] = dict(global_tables)
             forbid = bool(fn.get("explicit_no_alloc", False))
             lowered_fns.append(
@@ -830,11 +1021,11 @@ def lower(ir: dict[str, Any], *, test_mode: bool = False) -> dict[str, Any]:
                     "node": "FnDef",
                     "layer": "core3",
                     "name": fn["name"],
-                    "params": [{"name": p["name"], "type": p["type"]} for p in fn["params"]],
+                    "params": expanded_params,
                     "return_type": fn["return_type"],
                     "span": copy_span(fn["span"]),
                     "tags": copy_tags(fn["tags"]),
-                    "body": [_lower_stmt(s, fn_env, fn_sigs, fn_tables, forbid_alloc=forbid) for s in fn["body"]],
+                    "body": _expand_struct_stmts(fn["body"], fn_env, fn_tables, forbid=forbid),
                 }
             )
         elif fn["node"] == "Core1FnDef":
@@ -898,7 +1089,7 @@ def lower(ir: dict[str, Any], *, test_mode: bool = False) -> dict[str, Any]:
             test_fn_entries.append((t_fn_name, td["name"], t_span))
 
     env: dict[str, str] = {}
-    top_tables: dict[str, dict[str, str]] = {"__consts__": global_consts}  # type: ignore[dict-item]
+    top_tables: dict[str, dict[str, str]] = {"__consts__": global_consts, "__structs__": global_structs}  # type: ignore[dict-item]
     if test_mode:
         # Keep top-level TableDecl / BufDecl arenas, then run all native tests
         runner_body: list[dict[str, Any]] = [
@@ -1006,11 +1197,7 @@ def lower(ir: dict[str, Any], *, test_mode: bool = False) -> dict[str, Any]:
         )
         body = runner_body
     else:
-        body = [
-            _lower_stmt(stmt, env, fn_sigs, top_tables)
-            for stmt in ir["body"]
-            if stmt["node"] not in ("ConstDecl", "TestDecl")
-        ]
+        body = _expand_struct_stmts(ir["body"], env, top_tables)
 
     out: dict[str, Any] = {
         "node": "Program",

@@ -220,7 +220,27 @@ core1 fn get_pid() -> i64 clobbers(rax, rcx, r11) {
 
 ---
 
-## 10. Self-Hosting (`compiler/stratac.core`)
+## 10. Debugging (`./strata debug` & ELF64 `-g` Symbols)
+
+STRATA provides two complementary ways to debug `.core` programs:
+
+1. **Interactive source-level debugger (`./strata debug`):**
+   ```bash
+   ./strata debug examples/fib.core
+   ```
+   Supports `b <line>` (breakpoints), `c` (continue), `s`/`n` (step), `p <var>` (print variable), `vars` (all locals), `bt` (backtrace), and `l` (list source).
+
+2. **Native ELF64 symbol tables for `gdb` / `nm` / `readelf` (`-g`):**
+   ```bash
+   ./strata build -g examples/fib.core -o /tmp/fib
+   readelf -s /tmp/fib
+   gdb /tmp/fib
+   ```
+   Normal builds without `-g` emit minimal stripped ELF64 binaries with zero symbol overhead.
+
+---
+
+## 11. Self-Hosting (`compiler/stratac.core`)
 
 STRATA includes a self-hosted Stage 1 compiler written in 100% pure STRATA:
 

@@ -9,6 +9,7 @@ import tempfile
 from pathlib import Path
 
 from strata import __version__
+from strata.interp.debugger import debug_core2
 from strata.ir.span import StrataError
 from strata.pipeline import compile_all_layers, compile_to_elf64
 from strata.xray.printer import render_layer, render_xray_all
@@ -28,12 +29,24 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Output binary path (defaults to source path without .core extension)",
     )
+    p_build.add_argument(
+        "-g",
+        "--debug",
+        action="store_true",
+        help="Emit ELF64 symbol table (.symtab/.strtab) for gdb/nm/readelf",
+    )
 
     p_run = sub.add_parser("run", help="Compile and execute a .core file")
     p_run.add_argument("source", type=Path)
 
     p_test = sub.add_parser("test", help="Compile and run native test blocks in a .core file")
     p_test.add_argument("source", type=Path)
+
+    p_debug = sub.add_parser("debug", help="Launch interactive source-level debugger on a .core file")
+    p_debug.add_argument("source", type=Path)
+
+    p_new = sub.add_parser("new", help="Create a new STRATA project scaffold")
+    p_new.add_argument("name", type=Path, help="Project directory name")
 
     p_xray = sub.add_parser("xray", help="Inspect lowering across STRATA layers")
     p_xray.add_argument("source", type=Path)
@@ -72,6 +85,37 @@ def _format_diagnostic(err: StrataError, source: str) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
+    if args.command == "new":
+        proj_dir: Path = args.name
+        if proj_dir.exists():
+            sys.stderr.write(f"error: directory already exists: {proj_dir}\n")
+            return 1
+        proj_dir.mkdir(parents=True, exist_ok=True)
+        proj_name = proj_dir.name
+        (proj_dir / "main.core").write_text(
+            f"# {proj_name} — STRATA project\n\n"
+            "fn add(a: i64, b: i64) -> i64 {\n"
+            "    return a + b\n"
+            "}\n\n"
+            'test "add works" {\n'
+            "    assert(add(20, 22) == 42)\n"
+            "}\n\n"
+            f'print("Hello from {proj_name}!")\n'
+            "exit(0)\n",
+            encoding="utf-8",
+        )
+        (proj_dir / "README.md").write_text(
+            f"# {proj_name}\n\n"
+            "```bash\n"
+            "strata run main.core\n"
+            "strata test main.core\n"
+            "strata build -g main.core -o app\n"
+            "```\n",
+            encoding="utf-8",
+        )
+        sys.stdout.write(f"Created new STRATA project in {proj_dir}/\n")
+        return 0
+
     src_path: Path = args.source
     if not src_path.exists():
         sys.stderr.write(f"error: source file not found: {src_path}\n")
@@ -81,7 +125,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         src_dir = src_path.resolve().parent
         if args.command == "build":
-            elf = compile_to_elf64(source, filename=src_path.name, base_dir=src_dir)
+            elf = compile_to_elf64(source, filename=src_path.name, base_dir=src_dir, debug=args.debug)
             out_path: Path = args.output if args.output is not None else src_path.with_suffix("")
             out_path.write_bytes(elf)
             out_path.chmod(out_path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
@@ -104,6 +148,10 @@ def main(argv: list[str] | None = None) -> int:
                 exe.chmod(0o755)
                 proc = subprocess.run([str(exe)], check=False)
                 return proc.returncode
+
+        if args.command == "debug":
+            layers = compile_all_layers(source, filename=src_path.name, base_dir=src_dir)
+            return debug_core2(layers["core2"], source, filename=src_path.name)
 
         if args.command == "xray":
             layers = compile_all_layers(source, filename=src_path.name, base_dir=src_dir)

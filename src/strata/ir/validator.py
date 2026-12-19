@@ -16,6 +16,7 @@ ALLOWED_NODES_BY_LAYER: dict[str, frozenset[str]] = {
             "TestDecl",
             "AssertStmt",
             "MockScope",
+            "StructDecl",
             "TableDecl",
             "BufDecl",
             "BufStore",
@@ -31,6 +32,7 @@ ALLOWED_NODES_BY_LAYER: dict[str, frozenset[str]] = {
             "IfStmt",
             "MatchStmt",
             "LoopStmt",
+            "ForStmt",
             "BreakStmt",
             "ContinueStmt",
             "IntLit",
@@ -41,6 +43,7 @@ ALLOWED_NODES_BY_LAYER: dict[str, frozenset[str]] = {
             "FieldLoad",
             "SliceLen",
             "SliceIndex",
+            "SliceSub",
             "TableCount",
             "TableSum",
             "BinOp",
@@ -58,6 +61,8 @@ ALLOWED_NODES_BY_LAYER: dict[str, frozenset[str]] = {
             "SysTimeExpr",
             "SysMonotonicNsExpr",
             "SysSleepMsExpr",
+            "SysTcpListenExpr",
+            "SysAcceptExpr",
         }
     ),
     "core3": frozenset(
@@ -70,6 +75,7 @@ ALLOWED_NODES_BY_LAYER: dict[str, frozenset[str]] = {
             "TestDecl",
             "AssertStmt",
             "MockScope",
+            "StructDecl",
             "TableDecl",
             "BufDecl",
             "BufStore",
@@ -85,6 +91,7 @@ ALLOWED_NODES_BY_LAYER: dict[str, frozenset[str]] = {
             "IfStmt",
             "MatchStmt",
             "LoopStmt",
+            "ForStmt",
             "BreakStmt",
             "ContinueStmt",
             "IntLit",
@@ -95,6 +102,7 @@ ALLOWED_NODES_BY_LAYER: dict[str, frozenset[str]] = {
             "FieldLoad",
             "SliceLen",
             "SliceIndex",
+            "SliceSub",
             "TableCount",
             "TableSum",
             "BinOp",
@@ -112,6 +120,8 @@ ALLOWED_NODES_BY_LAYER: dict[str, frozenset[str]] = {
             "SysTimeExpr",
             "SysMonotonicNsExpr",
             "SysSleepMsExpr",
+            "SysTcpListenExpr",
+            "SysAcceptExpr",
         }
     ),
     "core2": frozenset(
@@ -139,8 +149,13 @@ ALLOWED_NODES_BY_LAYER: dict[str, frozenset[str]] = {
             "SysTime",
             "SysMonotonicNs",
             "SysSleepMs",
+            "SysTcpListen",
+            "SysAccept",
             "ExprStmt",
             "SliceStore",
+            "SliceSubStore",
+            "SliceCallStore",
+            "ReturnSlice",
             "LoadByte",
             "SliceEq",
             "VarStore",
@@ -511,8 +526,8 @@ def _validate_high_node(node: dict[str, Any], expected_layer: str) -> None:
     elif kind == "CallExpr":
         if not isinstance(node.get("callee"), str) or not node["callee"]:
             raise IRValidationError("CallExpr 'callee' must be a non-empty string", layer=expected_layer)
-        if expected_layer == "core3" and node.get("type") not in SCALAR_TYPES:
-            raise IRValidationError("Core 3 CallExpr must have materialized scalar 'type'", layer=expected_layer)
+        if expected_layer == "core3" and node.get("type") not in VALUE_TYPES:
+            raise IRValidationError("Core 3 CallExpr must have materialized value 'type'", layer=expected_layer)
         _validate_stmt_list(node.get("args"), "args", expected_layer)
     elif kind == "BinOp":
         if node.get("op") not in VALID_BINOPS:
@@ -631,8 +646,8 @@ def _validate_core2_node(node: dict[str, Any]) -> None:
     elif kind == "CallExpr":
         if not isinstance(node.get("callee"), str) or not node["callee"]:
             raise IRValidationError("CallExpr 'callee' must be a non-empty string", layer="core2")
-        if node.get("type") not in SCALAR_TYPES:
-            raise IRValidationError("Core 2 CallExpr 'type' must be a valid scalar type", layer="core2")
+        if node.get("type") not in VALUE_TYPES:
+            raise IRValidationError("Core 2 CallExpr 'type' must be a valid value type", layer="core2")
         _validate_stmt_list(node.get("args"), "args", "core2")
     elif kind == "IfStmt":
         _validate_node(node.get("cond"), "core2")
