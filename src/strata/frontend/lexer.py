@@ -92,7 +92,7 @@ def tokenize(source: str, filename: str = "<stdin>") -> list[Token]:
             col = 1
             continue
 
-        if ch == "#":
+        if ch == "#" or (ch == "/" and i + 1 < n and source[i + 1] == "/"):
             while i < n and source[i] != "\n":
                 i += 1
                 col += 1

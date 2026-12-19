@@ -320,7 +320,7 @@ def _exec_stmts(
         elif kind == "SysWriteInt":
             fd = int(_eval_expr(stmt["fd_expr"], env, fns, arenas, stdout_chunks)) if "fd_expr" in stmt else stmt.get("fd", 1)
             val = _eval_expr(stmt["value"], env, fns, arenas, stdout_chunks)
-            text = f"{val}\n"
+            text = f"{val}" if stmt.get("no_newline") else f"{val}\n"
             if fd == 1:
                 stdout_chunks.append(text)
             else:

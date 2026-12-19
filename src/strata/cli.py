@@ -9,6 +9,7 @@ import tempfile
 from pathlib import Path
 
 from strata import __version__
+from strata.frontend.docs import inject_doctests, render_markdown
 from strata.interp.debugger import debug_core2
 from strata.ir.span import StrataError
 from strata.pipeline import compile_all_layers, compile_to_elf64
@@ -44,6 +45,9 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_debug = sub.add_parser("debug", help="Launch interactive source-level debugger on a .core file")
     p_debug.add_argument("source", type=Path)
+
+    p_doc = sub.add_parser("doc", help="Generate Markdown documentation from /// and //! doc-comments")
+    p_doc.add_argument("source", type=Path)
 
     p_new = sub.add_parser("new", help="Create a new STRATA project scaffold")
     p_new.add_argument("name", type=Path, help="Project directory name")
@@ -141,13 +145,18 @@ def main(argv: list[str] | None = None) -> int:
                 return proc.returncode
 
         if args.command == "test":
-            elf = compile_to_elf64(source, filename=src_path.name, base_dir=src_dir, test_mode=True)
+            test_src = inject_doctests(source)
+            elf = compile_to_elf64(test_src, filename=src_path.name, base_dir=src_dir, test_mode=True)
             with tempfile.TemporaryDirectory() as tmp:
                 exe = Path(tmp) / f"{src_path.stem}_test"
                 exe.write_bytes(elf)
                 exe.chmod(0o755)
                 proc = subprocess.run([str(exe)], check=False)
                 return proc.returncode
+
+        if args.command == "doc":
+            sys.stdout.write(render_markdown(source, src_path.name))
+            return 0
 
         if args.command == "debug":
             layers = compile_all_layers(source, filename=src_path.name, base_dir=src_dir)

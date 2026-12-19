@@ -137,3 +137,26 @@ def test_strata_cli_test_subcommand(tmp_path: Path):
     )
     assert res.returncode == 0
     assert "PASS double works" in res.stdout
+
+
+def test_mock_imported_std_module_and_reachable_only_specialization(run_elf):
+    src = (
+        "import std.math\n"
+        "fn unused_helper(x: i64) -> i64 { return x + 999 }\n"
+        "fn calc(x: i64) -> i64 { return math.abs(x) + 1 }\n"
+        "fn fake_abs(x: i64) -> i64 { return 100 }\n"
+        'test "mock imported std.math.abs" {\n'
+        "  with mock math.abs = fake_abs {\n"
+        "    assert(calc(-5) == 101)\n"
+        "  }\n"
+        "}\n"
+    )
+    layers = compile_all_layers(src, filename="mock_mod.core", test_mode=True)
+    # Reachable-only specialization: unused_helper must NOT be cloned
+    fn_names = {f["name"] for f in layers["core3"].get("functions", [])}
+    assert "calc__mock_1" in fn_names
+    assert "unused_helper__mock_1" not in fn_names
+
+    proc = run_elf(emit_from_core0(layers["core0"]), name="mock_mod")
+    assert proc.returncode == 0
+    assert "PASS mock imported std.math.abs" in proc.stdout.decode()

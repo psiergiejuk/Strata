@@ -115,23 +115,39 @@ Use `@layout(AoS)` when you explicitly want row-major layout (`table sensors[100
 
 ---
 
-## 6. Mutable Byte Buffers (`buf`) & File I/O
+## 6. Memory Model, Arenas, `defer` & Error Handling
+
+STRATA has **no `malloc` and no garbage collector**. Instead, memory is explicit and scoped:
+- `table` and `buf` allocate deterministic `mmap` arenas and free them automatically via `munmap` on scope exit.
+- Use `defer` to guarantee cleanup (files, sockets) in LIFO order on every exit path.
+- Always check file/socket descriptors (`fd < 0` indicates a Linux errno failure):
 
 ```strata
 buf data[4096]
 
 rfd = file_open("input.txt", "r")
-n = file_read(rfd, data, 4096)
-file_close(rfd)
+if rfd < 0 {
+    print("Failed to open input.txt")
+    exit(1)
+}
+defer file_close(rfd)
 
+n = file_read(rfd, data, 4096)
 data[0] = 'H'
 
 # "wx" creates an executable file (0o755)
 wfd = file_open("output.bin", "wx")
+if wfd < 0 {
+    exit(2)
+}
+defer file_close(wfd)
+
 file_write_buf(wfd, data, n)
-file_close(wfd)
-exit(n)
+print("Wrote {n} bytes!")
+exit(0)
 ```
+
+For the full frozen ABI, W^X segment layout, and effect contracts (`@no_alloc`, `@no_io`), see [CORE2_CONTRACT.md](CORE2_CONTRACT.md).
 
 ---
 
@@ -240,9 +256,9 @@ STRATA provides two complementary ways to debug `.core` programs:
 
 ---
 
-## 11. Self-Hosting (`compiler/stratac.core`)
+## 11. Self-Hosting Roadmap (Stage 1 Subset → Stage 2)
 
-STRATA includes a self-hosted Stage 1 compiler written in 100% pure STRATA:
+STRATA currently ships with a **Stage 1 self-hosted compiler** ([compiler/stratac.core](../compiler/stratac.core)) written in 100% pure STRATA (`51 KB`, zero `libc`):
 
 ```bash
 ./strata build compiler/stratac.core -o /tmp/stratac0
@@ -250,3 +266,7 @@ STRATA includes a self-hosted Stage 1 compiler written in 100% pure STRATA:
 /tmp/stratac1 compiler/stratac.core /tmp/stratac2
 sha256sum /tmp/stratac1 /tmp/stratac2   # bit-for-bit identical!
 ```
+
+**Important distinction:**
+- **Stage 1 (`stratac.core`)** compiles a self-sufficient language subset (`fn`, recursion, `if`/`else`, `loop`/`break`/`continue`, `buf`, `table`, `const`, char/hex literals, bitwise ops, `+=`/`-=`/`*=`, `os.argc`/`argv`, `file_*`, `print`, `exit`) — enough to compile itself to a bit-identical fixed point.
+- **Stage 2 (Roadmap)** migrates the full layered cascade (`Core 4 → Core 3 → Core 2 → Core 1 → Core 0`, `import`, `test`/`with mock`, `struct`, `defer`, AVX2 SIMD, `xray`) into pure STRATA against the frozen [Core 2 Memory Contract](CORE2_CONTRACT.md), allowing Python to be retired completely.

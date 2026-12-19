@@ -164,6 +164,7 @@ class _Parser:
             "tags": tags,
             "body": body,
             "explicit_no_alloc": bool(extra_tags and "@no_alloc" in extra_tags),
+            "explicit_no_io": bool(extra_tags and "@no_io" in extra_tags),
         }
 
     def parse_annotated_fn(self) -> dict[str, Any]:
@@ -316,6 +317,10 @@ class _Parser:
             return self.parse_assert_stmt()
         if tok.kind == "IDENT" and tok.value == "with":
             return self.parse_mock_scope()
+        if tok.kind == "IDENT" and tok.value == "defer":
+            kw = self.advance()
+            inner = self.parse_stmt()
+            return {"node": "DeferStmt", "layer": "core4", "stmt": inner, "span": dict(kw.span), "tags": ["@no_alloc"]}
         if tok.kind == "IDENT" and tok.value == "struct":
             return self.parse_struct_decl()
         if tok.kind == "IDENT" and tok.value == "table":
