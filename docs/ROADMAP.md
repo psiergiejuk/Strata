@@ -46,6 +46,11 @@ This document defines the architectural boundaries of STRATA so the system stays
   - [x] Arena-backed widget tree (`Window`, `VBox`, `HBox`, `Label`, `Button`, `Input` with mid-text cursor/key-repeat, `Checkbox`, `List`, modal `Dialog`) + pure-STRATA XRGB8888 renderer & 5×7 bitmap font
   - [x] Built-in Headless backend in `strata test` (clicks, typing, visibility, overlap/bounds assertions, pixel snapshots, JSON `ui.dump()` — 0 external libs)
   - [x] Native display bridges: Linux **Wayland** (`std.wayland`, `wl_shm` + `xdg_wm_base` + `wl_pointer` + `wl_keyboard`, zero `libc`) & Windows **Win32** (`USER32.dll`/`GDI32.dll StretchDIBits`)
+- [x] **100% Zero-Python Native Toolchain (`compiler/stratac.core` Stage 2.12 + `tools/`)**:
+  - [x] `tools/strata_exec.core` (15 KB pure-STRATA SUEF v1 loader `memfd_create`+`execveat` & JSON `--inspect`, **50.6× faster** than Python, FIPS 180-4 SHA-256)
+  - [x] `tools/strata_pack.core` (21 KB pure-STRATA streaming SUEF v1 packer byte-identical to Python + RFC 4231 HMAC-SHA256 `sign`/`verify-sig`)
+  - [x] `compiler/stratac.core` Stage 2.12: `core1 fn`, W^X Windows PE32+ (`--target windows-x86_64`), SHM IPC + OS threads + time intrinsics, `enum`, zero-cost `Result<T, E>` + `?`, and `--json` (compiles itself bit-for-bit, `tools/strata_exec.core`, `tools/strata_pack.core`, and `examples/ipc_demo.core` with zero Python)
+- [x] **Unified STRATA JSON Protocol (`schema_version: "1.0"`, `ok`, stable error codes `E1001`–`E4001`)** across all CLI commands (`check`, `build`, `test`, `verify`, `mutate`, `bench`, `xray`, `inspect`, `sign`, `verify-sig`) + `defer` inside `test "..."` blocks
 - [x] **First-Class Language-Level Mutation Testing**:
   - [x] `@mutate` / `@mutate(N)` function contracts enforced automatically during `strata test` + whole-file `strata mutate [--json]` (0 bytes in production)
 - [x] Standard library expansion:
@@ -59,7 +64,7 @@ This document defines the architectural boundaries of STRATA so the system stays
 - [x] OS Threads (`thread_spawn` / `thread_join`: Linux `clone` + `futex`, Windows `CreateThread` + `WaitForSingleObject` — zero libc)
 - [x] `std.atomic` (hardware lock-free `lock xadd`, `lock cmpxchg`, `mfence` on Linux + Windows)
 - [x] Subprocess & Multiprocessing (`process.run` on Linux+Windows, `process.fork` / `process.wait`)
-- [x] `std.ipc` (64 B cache-line-padded Lock-Free Shared Memory Ring Buffer: Linux `MAP_SHARED`, Windows `CreateFileMappingA` + `MapViewOfFile`)
+- [x] `std.ipc` (hardened 64 B cache-line-padded Lock-Free Shared Memory Ring Buffer: Linux `MAP_SHARED`, Windows `CreateFileMappingA` + `MapViewOfFile`, handle/magic validation, hybrid spin+sleep ~0% idle CPU, `pop_timeout`, `close` wakeup)
 - [ ] Arena ownership rules for safe sharing across threads (no data races on mutable `table`/`buf`)
 - [ ] `parallel for i in a..b` over disjoint SoA table chunks
 - [ ] Channels / thread pool built on explicit arenas
