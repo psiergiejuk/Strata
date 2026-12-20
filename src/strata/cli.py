@@ -52,6 +52,7 @@ def _build_parser() -> argparse.ArgumentParser:
         default="linux-x86_64",
         help="Target OS/binary format (default: linux-x86_64)",
     )
+    p_build.add_argument("--json", action="store_true", help="Emit build result and artifacts as JSON")
 
     p_run = sub.add_parser("run", help="Compile and execute a .core file")
     p_run.add_argument("source", type=Path)
@@ -68,6 +69,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_test = sub.add_parser("test", help="Compile and run native test blocks in a .core file")
     p_test.add_argument("source", type=Path)
+    p_test.add_argument("--json", action="store_true", help="Emit test and @mutate results as JSON")
 
     p_mutate = sub.add_parser("mutate", help="Run built-in AST mutation testing against a .core file's native tests")
     p_mutate.add_argument("source", type=Path)
@@ -77,6 +79,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_bench = sub.add_parser("bench", help="Compile and run native benchmark blocks in a .core file")
     p_bench.add_argument("source", type=Path)
+    p_bench.add_argument("--json", action="store_true", help="Emit benchmark results as JSON")
 
     p_debug = sub.add_parser("debug", help="Launch interactive source-level debugger on a .core file")
     p_debug.add_argument("source", type=Path)
@@ -91,6 +94,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_xray.add_argument("source", type=Path)
     p_xray.add_argument("--all", action="store_true", help="Render all layers Core 4 -> Core 0")
     p_xray.add_argument("--layer", choices=["core4", "core3", "core2", "core1", "core0"])
+    p_xray.add_argument("--json", action="store_true", help="Emit X-Ray lowering & SIMD/Result summary as JSON")
 
     p_ir = sub.add_parser("ir", help="Dump JSON IR for a specific layer (or all layers)")
     p_ir.add_argument("source", type=Path)
@@ -99,10 +103,12 @@ def _build_parser() -> argparse.ArgumentParser:
     p_sign = sub.add_parser("sign", help="Sign a compiled STRATA ELF64 binary with HMAC-SHA256 (.sig)")
     p_sign.add_argument("binary", type=Path)
     p_sign.add_argument("--key", default="strata-default-signing-key", help="Signing key")
+    p_sign.add_argument("--json", action="store_true", help="Emit signature manifest as JSON")
 
     p_vsig = sub.add_parser("verify-sig", help="Verify a signed STRATA ELF64 binary against its .sig manifest")
     p_vsig.add_argument("binary", type=Path)
     p_vsig.add_argument("--key", default="strata-default-signing-key", help="Signing key")
+    p_vsig.add_argument("--json", action="store_true", help="Emit signature verification result as JSON")
 
     p_inspect = sub.add_parser("inspect", help="Inspect and SHA-256-verify a SUEF v1 universal executable")
     p_inspect.add_argument("binary", type=Path)
@@ -220,15 +226,33 @@ def _build_features_manifest() -> dict[str, object]:
     }
 
 
+SCHEMA_VERSION = "1.0"
+
+_ERROR_CODES: dict[str, str] = {
+    "LexError": "E1001",
+    "ParseError": "E1002",
+    "TypeCheckError": "E2001",
+    "EffectViolationError": "E2002",
+    "ContractError": "E2002",
+    "ValidationError": "E3001",
+    "CodegenError": "E4001",
+    "BackendError": "E4001",
+}
+
+
 def _format_error_json(err: StrataError) -> str:
     raw_msg = err.args[0] if err.args else str(err)
     if ": " in raw_msg and err.span and err.span.format_short() in raw_msg:
         raw_msg = raw_msg.split(": ", 1)[1]
     elif err.layer and raw_msg.startswith(f"[{err.layer}] "):
         raw_msg = raw_msg[len(f"[{err.layer}] ") :]
+    err_name = type(err).__name__
     payload = {
+        "schema_version": SCHEMA_VERSION,
+        "ok": False,
         "success": False,
-        "error_type": type(err).__name__,
+        "code": _ERROR_CODES.get(err_name, "E9000"),
+        "error_type": err_name,
         "layer": err.layer or "unknown",
         "file": err.span.file if err.span else None,
         "line": err.span.line if err.span else None,
@@ -252,6 +276,17 @@ def main(argv: list[str] | None = None) -> int:
         sha = hashlib.sha256(data).hexdigest()
         mac = hmac.new(args.key.encode("utf-8"), data, hashlib.sha256).hexdigest()
         sig_path = Path(f"{bin_path}.sig")
+        sig_payload = {
+            "schema_version": SCHEMA_VERSION,
+            "ok": True,
+            "command": "sign",
+            "algorithm": "HMAC-SHA256",
+            "file": bin_path.name,
+            "sig_file": sig_path.name,
+            "size": len(data),
+            "sha256": sha,
+            "hmac": mac,
+        }
         sig_path.write_text(
             json.dumps(
                 {
@@ -266,19 +301,54 @@ def main(argv: list[str] | None = None) -> int:
             + "\n",
             encoding="utf-8",
         )
-        sys.stdout.write(f"SIGNED {bin_path.name} -> {sig_path.name} (sha256:{sha[:16]}...)\n")
+        if args.json:
+            sys.stdout.write(json.dumps(sig_payload, indent=2) + "\n")
+        else:
+            sys.stdout.write(f"SIGNED {bin_path.name} -> {sig_path.name} (sha256:{sha[:16]}...)\n")
         return 0
     if args.command == "verify-sig":
         bin_path = args.binary
         sig_path = Path(f"{bin_path}.sig")
         if not bin_path.exists() or not sig_path.exists():
-            sys.stderr.write(f"error: binary or signature file missing for {bin_path}\n")
+            if args.json:
+                sys.stdout.write(
+                    json.dumps(
+                        {
+                            "schema_version": SCHEMA_VERSION,
+                            "ok": False,
+                            "command": "verify-sig",
+                            "file": bin_path.name,
+                            "error": f"binary or signature file missing for {bin_path}",
+                        },
+                        indent=2,
+                    )
+                    + "\n"
+                )
+            else:
+                sys.stderr.write(f"error: binary or signature file missing for {bin_path}\n")
             return 1
         data = bin_path.read_bytes()
         sig = json.loads(sig_path.read_text(encoding="utf-8"))
         sha = hashlib.sha256(data).hexdigest()
         mac = hmac.new(args.key.encode("utf-8"), data, hashlib.sha256).hexdigest()
-        if not hmac.compare_digest(sha, sig.get("sha256", "")) or not hmac.compare_digest(mac, sig.get("hmac", "")):
+        valid = hmac.compare_digest(sha, sig.get("sha256", "")) and hmac.compare_digest(mac, sig.get("hmac", ""))
+        if args.json:
+            sys.stdout.write(
+                json.dumps(
+                    {
+                        "schema_version": SCHEMA_VERSION,
+                        "ok": valid,
+                        "command": "verify-sig",
+                        "file": bin_path.name,
+                        "size": len(data),
+                        "sha256": sha,
+                    },
+                    indent=2,
+                )
+                + "\n"
+            )
+            return 0 if valid else 1
+        if not valid:
             sys.stderr.write(f"TAMPERED / SIGNATURE MISMATCH: {bin_path.name}\n")
             return 1
         sys.stdout.write(f"VERIFIED {bin_path.name} (HMAC-SHA256 OK, {len(data)} bytes)\n")
@@ -298,6 +368,9 @@ def main(argv: list[str] | None = None) -> int:
             sys.stdout.write(
                 json.dumps(
                     {
+                        "schema_version": SCHEMA_VERSION,
+                        "ok": True,
+                        "command": "inspect",
                         "format": "SUEF",
                         "version": 1,
                         "file": bin_path.name,
@@ -392,6 +465,34 @@ def main(argv: list[str] | None = None) -> int:
                 lin_path.chmod(lin_path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
                 win_path.write_bytes(win_bin)
                 win_path.chmod(win_path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+                if args.json:
+                    sys.stdout.write(
+                        json.dumps(
+                            {
+                                "schema_version": SCHEMA_VERSION,
+                                "ok": True,
+                                "command": "build",
+                                "source": src_path.name,
+                                "target": "all",
+                                "artifacts": [
+                                    {
+                                        "path": str(lin_path),
+                                        "target": "linux-x86_64",
+                                        "bytes": len(lin_bin),
+                                        "sha256": hashlib.sha256(lin_bin).hexdigest(),
+                                    },
+                                    {
+                                        "path": str(win_path),
+                                        "target": "windows-x86_64",
+                                        "bytes": len(win_bin),
+                                        "sha256": hashlib.sha256(win_bin).hexdigest(),
+                                    },
+                                ],
+                            },
+                            indent=2,
+                        )
+                        + "\n"
+                    )
                 return 0
 
             elf = compile_to_elf64(
@@ -410,6 +511,28 @@ def main(argv: list[str] | None = None) -> int:
             out_path: Path = args.output if args.output is not None else default_out
             out_path.write_bytes(elf)
             out_path.chmod(out_path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+            if args.json:
+                sys.stdout.write(
+                    json.dumps(
+                        {
+                            "schema_version": SCHEMA_VERSION,
+                            "ok": True,
+                            "command": "build",
+                            "source": src_path.name,
+                            "target": args.target,
+                            "artifacts": [
+                                {
+                                    "path": str(out_path),
+                                    "target": args.target,
+                                    "bytes": len(elf),
+                                    "sha256": hashlib.sha256(elf).hexdigest(),
+                                }
+                            ],
+                        },
+                        indent=2,
+                    )
+                    + "\n"
+                )
             return 0
 
         if args.command == "check":
@@ -425,7 +548,10 @@ def main(argv: list[str] | None = None) -> int:
                 sys.stdout.write(
                     json.dumps(
                         {
+                            "schema_version": SCHEMA_VERSION,
+                            "ok": True,
                             "success": True,
+                            "command": "check",
                             "file": src_path.name,
                             "functions": fns,
                             "result_functions": res_fns,
@@ -479,6 +605,9 @@ def main(argv: list[str] | None = None) -> int:
             all_ok = wx_ok and repro_ok and tests_ok
 
             report = {
+                "schema_version": SCHEMA_VERSION,
+                "ok": all_ok,
+                "command": "verify",
                 "file": src_path.name,
                 "passed": all_ok,
                 "wx_elf64": {"passed": wx_ok, "rwx_segments": rwx_segs, "bytes": len(elf1)},
@@ -516,12 +645,58 @@ def main(argv: list[str] | None = None) -> int:
                 exe = Path(tmp) / f"{src_path.stem}_test"
                 exe.write_bytes(elf)
                 exe.chmod(0o755)
-                proc = subprocess.run([str(exe)], check=False)
+                if args.json:
+                    proc = subprocess.run([str(exe)], capture_output=True, text=True, check=False)
+                else:
+                    proc = subprocess.run([str(exe)], check=False)
                 if proc.returncode != 0:
+                    if args.json:
+                        lines = [ln for ln in (proc.stdout or "").splitlines() if ln.strip()]
+                        sys.stdout.write(
+                            json.dumps(
+                                {
+                                    "schema_version": SCHEMA_VERSION,
+                                    "ok": False,
+                                    "command": "test",
+                                    "file": src_path.name,
+                                    "tests": {
+                                        "passed": sum(1 for ln in lines if ln.startswith("PASS ")),
+                                        "failed": sum(1 for ln in lines if ln.startswith("FAIL ")),
+                                        "exit_code": proc.returncode,
+                                        "output": lines,
+                                    },
+                                    "mutations": [],
+                                },
+                                indent=2,
+                            )
+                            + "\n"
+                        )
                     return proc.returncode
             # Automatically enforce language-level @mutate / @mutate(N) contracts!
             mut_results = run_annotated_mutations(test_src, filename=src_path.name, base_dir=src_dir)
-            mut_ok = True
+            mut_ok = all(mr["passed"] for mr in mut_results)
+            if args.json:
+                lines = [ln for ln in (proc.stdout or "").splitlines() if ln.strip()]
+                sys.stdout.write(
+                    json.dumps(
+                        {
+                            "schema_version": SCHEMA_VERSION,
+                            "ok": mut_ok,
+                            "command": "test",
+                            "file": src_path.name,
+                            "tests": {
+                                "passed": sum(1 for ln in lines if ln.startswith("PASS ")),
+                                "failed": sum(1 for ln in lines if ln.startswith("FAIL ")),
+                                "exit_code": 0,
+                                "output": lines,
+                            },
+                            "mutations": mut_results,
+                        },
+                        indent=2,
+                    )
+                    + "\n"
+                )
+                return 0 if mut_ok else 1
             for mr in mut_results:
                 status = "PASS" if mr["passed"] else "FAIL"
                 sys.stdout.write(
@@ -529,7 +704,6 @@ def main(argv: list[str] | None = None) -> int:
                     f"{mr['mutation_score']}% ({mr['killed']}/{mr['mutants_tested']} killed)\n"
                 )
                 if not mr["passed"]:
-                    mut_ok = False
                     for s in mr["survivors"]:
                         sys.stdout.write(
                             f"  [SURVIVED #{s['id']}] {src_path.name}:{s['line']}:{s['column']}: "
@@ -547,12 +721,30 @@ def main(argv: list[str] | None = None) -> int:
                 )
             except ValueError as err:
                 if args.json:
-                    sys.stdout.write(json.dumps({"success": False, "error": str(err)}, indent=2) + "\n")
+                    sys.stdout.write(
+                        json.dumps(
+                            {
+                                "schema_version": SCHEMA_VERSION,
+                                "ok": False,
+                                "success": False,
+                                "command": "mutate",
+                                "error": str(err),
+                            },
+                            indent=2,
+                        )
+                        + "\n"
+                    )
                 else:
                     sys.stderr.write(f"error: {err}\n")
                 return 1
             if args.json:
-                sys.stdout.write(json.dumps(report, indent=2) + "\n")
+                json_report = {
+                    "schema_version": SCHEMA_VERSION,
+                    "ok": report["mutation_score"] >= args.min_score,
+                    "command": "mutate",
+                    **report,
+                }
+                sys.stdout.write(json.dumps(json_report, indent=2) + "\n")
             else:
                 sys.stdout.write(f"=== STRATA MUTATION REPORT: {report['file']} ===\n")
                 sys.stdout.write(
@@ -574,6 +766,24 @@ def main(argv: list[str] | None = None) -> int:
                 exe = Path(tmp) / f"{src_path.stem}_bench"
                 exe.write_bytes(elf)
                 exe.chmod(0o755)
+                if args.json:
+                    proc = subprocess.run([str(exe)], capture_output=True, text=True, check=False)
+                    lines = [ln for ln in (proc.stdout or "").splitlines() if ln.strip()]
+                    sys.stdout.write(
+                        json.dumps(
+                            {
+                                "schema_version": SCHEMA_VERSION,
+                                "ok": proc.returncode == 0,
+                                "command": "bench",
+                                "file": src_path.name,
+                                "exit_code": proc.returncode,
+                                "output": lines,
+                            },
+                            indent=2,
+                        )
+                        + "\n"
+                    )
+                    return proc.returncode
                 proc = subprocess.run([str(exe)], check=False)
                 return proc.returncode
 
@@ -587,6 +797,32 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.command == "xray":
             layers = compile_all_layers(source, filename=src_path.name, base_dir=src_dir)
+            if args.json:
+                fns = [fn["name"] for fn in layers["core4"].get("functions", []) if fn.get("node") in ("FnDef", "Core1FnDef")]
+                res_fns = [
+                    fn["name"]
+                    for fn in layers["core4"].get("functions", [])
+                    if fn.get("node") == "FnDef" and str(fn.get("return_type", "")).startswith("Result<")
+                ]
+                simd_diags = layers["core1"].get("simd_diagnostics", [])
+                selected = [args.layer] if args.layer else ["core4", "core3", "core2", "core1", "core0"]
+                sys.stdout.write(
+                    json.dumps(
+                        {
+                            "schema_version": SCHEMA_VERSION,
+                            "ok": True,
+                            "command": "xray",
+                            "file": src_path.name,
+                            "functions": fns,
+                            "result_functions": res_fns,
+                            "simd_diagnostics": simd_diags,
+                            "layers": selected,
+                        },
+                        indent=2,
+                    )
+                    + "\n"
+                )
+                return 0
             if args.layer:
                 sys.stdout.write(render_layer(layers[args.layer]) + "\n")
             else:
@@ -599,7 +835,7 @@ def main(argv: list[str] | None = None) -> int:
             sys.stdout.write(json.dumps(payload, indent=2) + "\n")
             return 0
     except StrataError as err:
-        if args.command == "check" and getattr(args, "json", False):
+        if getattr(args, "json", False):
             sys.stdout.write(_format_error_json(err))
         else:
             sys.stderr.write(_format_diagnostic(err, source))
