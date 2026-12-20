@@ -4,12 +4,53 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import shutil
 import subprocess
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+_DEP_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
+_HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_ALLOWED_GIT_SCHEMES = ("https://", "http://", "ssh://", "file://")
+
+
+def _validate_dep_name(dep_name: str) -> None:
+    if not _DEP_NAME_RE.fullmatch(dep_name):
+        raise ValueError(
+            f"Invalid dependency name '{dep_name}' (allowed: ASCII letters, digits, '_', '-'; must not start with '-' or contain path separators)"
+        )
+
+
+def _validate_git_url(url: str, dep_name: str) -> None:
+    if not url or url.startswith("-") or any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in url):
+        raise ValueError(f"Invalid git URL for dependency '{dep_name}': {url!r}")
+    if not url.startswith(_ALLOWED_GIT_SCHEMES):
+        raise ValueError(
+            f"Disallowed git URL scheme for dependency '{dep_name}': expected one of {', '.join(_ALLOWED_GIT_SCHEMES)}"
+        )
+
+
+def _validate_git_rev(rev: str, dep_name: str) -> None:
+    if not rev or rev.startswith("-") or any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in rev):
+        raise ValueError(f"Invalid git rev for dependency '{dep_name}': {rev!r}")
+
+
+def _validate_sha256(digest: str, dep_name: str) -> str:
+    if not _HEX64_RE.fullmatch(digest):
+        raise ValueError(f"Invalid sha256 digest for dependency '{dep_name}': expected 64 hex characters")
+    return digest.lower()
+
+
+def _safe_dep_dest(deps_dir: Path, dep_name: str) -> Path:
+    _validate_dep_name(dep_name)
+    root = deps_dir.resolve()
+    dest = (root / dep_name).resolve()
+    if not dest.is_relative_to(root) or dest == root:
+        raise ValueError(f"Dependency path escapes .strata/deps for '{dep_name}': {dest}")
+    return dest
 
 
 @dataclass(frozen=True)
@@ -63,13 +104,16 @@ class StrataProject:
 
 
 def compute_core_tree_sha256(dep_dir: Path) -> str:
-    """Compute a deterministic SHA-256 digest over all `.core` files in `dep_dir`."""
+    """Compute a deterministic SHA-256 digest over all non-symlink `.core` files in `dep_dir`."""
     h = hashlib.sha256()
+    root = dep_dir.resolve()
     core_files = sorted(
-        p for p in dep_dir.rglob("*.core") if p.is_file() and ".git" not in p.parts
+        p
+        for p in root.rglob("*.core")
+        if not p.is_symlink() and p.is_file() and ".git" not in p.parts and p.resolve().is_relative_to(root)
     )
     for p in core_files:
-        rel = p.relative_to(dep_dir).as_posix()
+        rel = p.relative_to(root).as_posix()
         data = p.read_bytes()
         h.update(rel.encode("utf-8"))
         h.update(b"\x00")
@@ -116,16 +160,22 @@ def load_project(start: Path | None = None) -> StrataProject:
     deps: dict[str, DependencySpec] = {}
     if isinstance(raw_deps, dict):
         for dep_name, spec in raw_deps.items():
+            dep_key = str(dep_name)
+            _validate_dep_name(dep_key)
             if not isinstance(spec, dict):
-                raise ValueError(f"Dependency '{dep_name}' in strata.toml must be a table (path or git)")
+                raise ValueError(f"Dependency '{dep_key}' in strata.toml must be a table (path or git)")
             path_val = str(spec["path"]) if "path" in spec else None
             git_val = str(spec["git"]) if "git" in spec else None
             rev_val = str(spec["rev"]) if "rev" in spec else None
-            sha_val = str(spec["sha256"]) if "sha256" in spec else None
+            sha_val = _validate_sha256(str(spec["sha256"]), dep_key) if "sha256" in spec else None
             if (path_val is None) == (git_val is None):
-                raise ValueError(f"Dependency '{dep_name}' must specify exactly one of 'path' or 'git'")
-            deps[str(dep_name)] = DependencySpec(
-                name=str(dep_name),
+                raise ValueError(f"Dependency '{dep_key}' must specify exactly one of 'path' or 'git'")
+            if git_val is not None:
+                _validate_git_url(git_val, dep_key)
+            if rev_val is not None:
+                _validate_git_rev(rev_val, dep_key)
+            deps[dep_key] = DependencySpec(
+                name=dep_key,
                 path=path_val,
                 git=git_val,
                 rev=rev_val,
@@ -165,26 +215,42 @@ def fetch_dependencies(project: StrataProject) -> dict[str, dict[str, Any]]:
                 "sha256": digest,
             }
         elif spec.git is not None:
+            _validate_git_url(spec.git, dep_name)
+            if spec.rev is not None:
+                _validate_git_rev(spec.rev, dep_name)
             project.deps_dir.mkdir(parents=True, exist_ok=True)
-            dest = project.deps_dir / dep_name
+            dest = _safe_dep_dest(project.deps_dir, dep_name)
             if dest.exists():
                 shutil.rmtree(dest)
             cp_clone = subprocess.run(
-                ["git", "clone", "--quiet", spec.git, str(dest)],
+                [
+                    "git",
+                    "clone",
+                    "-c",
+                    "protocol.ext.allow=never",
+                    "-c",
+                    "core.symlinks=false",
+                    "--quiet",
+                    "--",
+                    spec.git,
+                    str(dest),
+                ],
                 capture_output=True,
                 text=True,
                 check=False,
             )
             if cp_clone.returncode != 0:
+                shutil.rmtree(dest, ignore_errors=True)
                 raise RuntimeError(f"git clone failed for '{dep_name}': {cp_clone.stderr.strip()}")
             if spec.rev is not None:
                 cp_co = subprocess.run(
-                    ["git", "-C", str(dest), "checkout", "--quiet", spec.rev],
+                    ["git", "-C", str(dest), "checkout", "--quiet", "--detach", spec.rev],
                     capture_output=True,
                     text=True,
                     check=False,
                 )
                 if cp_co.returncode != 0:
+                    shutil.rmtree(dest, ignore_errors=True)
                     raise RuntimeError(f"git checkout '{spec.rev}' failed for '{dep_name}': {cp_co.stderr.strip()}")
             rev_out = subprocess.run(
                 ["git", "-C", str(dest), "rev-parse", "HEAD"],
@@ -233,7 +299,7 @@ def resolve_dependency_dirs(project: StrataProject | None) -> dict[str, Path]:
                     )
             dirs[dep_name] = dep_dir
         elif spec.git is not None:
-            dest = (project.deps_dir / dep_name).resolve()
+            dest = _safe_dep_dest(project.deps_dir, dep_name)
             if not dest.is_dir():
                 raise FileNotFoundError(
                     f"Git dependency '{dep_name}' is not fetched yet — run 'strata fetch' first"

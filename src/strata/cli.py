@@ -388,11 +388,17 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         sha = hashlib.sha256(data).hexdigest()
         mac = hmac.new(args.key.encode("utf-8"), data, hashlib.sha256).hexdigest()
+        sha_field = sig.get("sha256")
+        hmac_field = sig.get("hmac")
+        alg_field = sig.get("algorithm")
+        size_field = sig.get("size")
         valid = (
-            hmac.compare_digest(sha, str(sig.get("sha256", "")))
-            and hmac.compare_digest(mac, str(sig.get("hmac", "")))
-            and (sig.get("algorithm") in (None, "HMAC-SHA256"))
-            and (sig.get("size") in (None, len(data)))
+            isinstance(sha_field, str)
+            and isinstance(hmac_field, str)
+            and hmac.compare_digest(sha, sha_field)
+            and hmac.compare_digest(mac, hmac_field)
+            and (alg_field is None or alg_field == "HMAC-SHA256")
+            and (size_field is None or (type(size_field) is int and size_field == len(data)))
         )
         if args.json:
             sys.stdout.write(
