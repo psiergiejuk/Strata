@@ -662,9 +662,11 @@ def optimize_core1(ir: dict[str, Any]) -> dict[str, Any]:
         if (
             kind == "MovReg"
             and cur["dst"] == "r8"
+            and cur["src"] not in ("r8", "r9")
             and i + 3 < n
             and insns[i + 1]["node"] == "MovReg"
             and insns[i + 1]["dst"] == "r9"
+            and insns[i + 1]["src"] not in ("r8", "r9")
             and insns[i + 2]["node"] == "AddReg"
             and insns[i + 2]["dst"] == "r8"
             and insns[i + 2]["src"] == "r9"
