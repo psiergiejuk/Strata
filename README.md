@@ -112,6 +112,20 @@ Measured on Linux `x86_64` via `python3 benchmarks/run_benchmarks.py` (median of
 | Node.js (V8) | 249.1 ms | — | 4.29x |
 | Python 3.14 | 1499.4 ms | — | 25.80x |
 
+### 4. STRATA Performance Suite (`suite/performance/`, Wave 1)
+
+Measured via `python3 suite/run_suite.py` (2 warmups + 7 measured runs, median time, identical checksums verified across all languages; full report in [suite/reports/latest.json](suite/reports/latest.json)):
+
+| Workload | STRATA | C (`gcc -O0`) | C (`gcc -O2`) | Rust (`rustc -O`) | Binary Size (STRATA / C `-O2` / Rust `-O`) |
+|---|---:|---:|---:|---:|---:|
+| **`sorting`** (200K Heapsort) | **68.55 ms** | 95.71 ms | 31.29 ms | 65.81 ms | **1.3 KB** / 12.6 KB / 10.3 MB |
+| **`soa_vs_aos`** (2M rows, AVX2 `SIMD=2`) | **69.55 ms** | 75.90 ms | 48.22 ms | 62.20 ms | **871 B** / 12.7 KB / 10.3 MB |
+| **`memory_bw`** (L1/L2/RAM throughput) | **47.01 ms** | 57.05 ms | 18.73 ms | 10.55 ms | **777 B** / 12.6 KB / 10.3 MB |
+| **`hash_table`** (open addressing + `Option<i64>`) | **27.20 ms** | 19.58 ms | 13.64 ms | 9.13 ms | **1.2 KB** / 12.7 KB / 10.3 MB |
+| **`matmul`** (192×192 tiled 16×16) | **43.35 ms** | 33.37 ms | 12.48 ms | 8.60 ms | **1.6 KB** / 12.7 KB / 10.3 MB |
+
+All 5 workloads pass `@mutate(100)` mutation testing, unconditional W^X, and bit-for-bit reproducible ELF64 verification.
+
 ## Testing, STRATA Suite (15 Projects) & Verification
 
 ```bash
