@@ -170,14 +170,34 @@ def _lower_expr(
             "span": copy_span(expr["span"]),
             "tags": copy_tags(expr["tags"]),
         }
-    if kind == "TableSum":
+    if kind in ("TableSum", "TableMin", "TableMax"):
         rows, layout, stride, cols = table_layouts[expr["table"]]
-        lbl = f"{expr['table']}.sum({expr['field']})"
+        op_lbl = {"TableSum": "sum", "TableMin": "min", "TableMax": "max"}[kind]
+        node_name = {"TableSum": "SoASum", "TableMin": "SoAMin", "TableMax": "SoAMax"}[kind]
+        lbl = f"{expr['table']}.{op_lbl}({expr['field']})"
         return {
-            "node": "SoASum",
+            "node": node_name,
             "layer": "core2",
             "table": expr["table"],
             "col_offset": cols[expr["field"]],
+            "stride": stride,
+            "rows": rows,
+            "type": expr["type"],
+            "simd": _make_simd_info(lbl, rows, layout),
+            "span": copy_span(expr["span"]),
+            "tags": copy_tags(expr["tags"]),
+        }
+    if kind == "TableFilterSum":
+        rows, layout, stride, cols = table_layouts[expr["table"]]
+        lbl = f"{expr['table']}.filter({expr['left_field']} {expr['op']} {expr['right_field']}).sum({expr['sum_field']})"
+        return {
+            "node": "SoAFilterSum",
+            "layer": "core2",
+            "table": expr["table"],
+            "left_offset": cols[expr["left_field"]],
+            "op": expr["op"],
+            "right_offset": cols[expr["right_field"]],
+            "sum_offset": cols[expr["sum_field"]],
             "stride": stride,
             "rows": rows,
             "type": expr["type"],
@@ -221,6 +241,8 @@ def _lower_expr(
         }
         if "path" in expr:
             out_open["path"] = expr["path"]
+        elif "path_buf" in expr:
+            out_open["path_buf"] = expr["path_buf"]
         else:
             pe = expr["path_expr"]
             out_open["path_ptr"] = {
@@ -283,7 +305,7 @@ def _lower_expr(
             "node": "CallExpr",
             "layer": "core2",
             "callee": expr["callee"],
-            "type": expr["type"],
+            "type": "[]u8" if str(expr["type"]).startswith("Result<") else expr["type"],
             "args": lowered_args,
             "span": copy_span(expr["span"]),
             "tags": copy_tags(expr["tags"]),
@@ -435,6 +457,22 @@ def _lower_stmt(
         }
     if kind == "ReturnStmt":
         val = stmt["value"]
+        if val.get("node") == "ResultLit":
+            return {
+                "node": "ReturnSlice",
+                "layer": "core2",
+                "ptr": _lower_expr(val["value"], table_layouts),
+                "length": {
+                    "node": "IntConst",
+                    "layer": "core2",
+                    "type": "i64",
+                    "value": int(val["tag"]),
+                    "span": copy_span(val["span"]),
+                    "tags": [],
+                },
+                "span": copy_span(stmt["span"]),
+                "tags": copy_tags(stmt["tags"]),
+            }
         if val.get("type") == "[]u8":
             if val["node"] == "VarRef":
                 return {
@@ -515,6 +553,16 @@ def _lower_stmt(
                 "layer": "core2",
                 "name": stmt["name"],
                 "len_name": f"{stmt['name']}__len",
+                "call": _lower_expr(stmt["value"], table_layouts),
+                "span": copy_span(stmt["span"]),
+                "tags": copy_tags(stmt["tags"]),
+            }
+        if str(stmt["type"]).startswith("Result<") and stmt["value"]["node"] == "CallExpr":
+            return {
+                "node": "SliceCallStore",
+                "layer": "core2",
+                "name": stmt["name"],
+                "len_name": f"{stmt['name']}__err",
                 "call": _lower_expr(stmt["value"], table_layouts),
                 "span": copy_span(stmt["span"]),
                 "tags": copy_tags(stmt["tags"]),
@@ -730,7 +778,7 @@ def lower(ir: dict[str, Any], *, bounds_check: bool = False) -> dict[str, Any]:
                     "layer": "core2",
                     "name": fn["name"],
                     "params": lowered_params,
-                    "return_type": fn["return_type"],
+                    "return_type": "[]u8" if str(fn["return_type"]).startswith("Result<") else fn["return_type"],
                     "span": copy_span(fn["span"]),
                     "tags": copy_tags(fn["tags"]),
                     "body": [_lower_stmt(s, fn_layouts, fn_arenas) for s in fn["body"]],

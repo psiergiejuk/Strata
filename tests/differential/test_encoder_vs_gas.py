@@ -4,9 +4,13 @@ from __future__ import annotations
 
 import shutil
 
+import sys
+from pathlib import Path
+
 import pytest
 
-from strata.backend.gas_oracle import assemble_text_bytes, core1_to_gas
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from gas_oracle import assemble_text_bytes, core1_to_gas
 from strata.pipeline import compile_all_layers
 
 

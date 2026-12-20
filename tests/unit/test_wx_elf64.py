@@ -1,11 +1,21 @@
 from __future__ import annotations
 
+import inspect
 import shutil
 import subprocess
 from pathlib import Path
 
-from strata.backend.elf64 import emit_from_core0
+from strata.backend.elf64 import emit_elf64, emit_from_core0
 from strata.pipeline import compile_all_layers
+
+
+def test_emit_elf64_has_no_rwx_escape_hatch():
+    sig = inspect.signature(emit_elf64)
+    assert "writable" not in sig.parameters
+    blob = emit_elf64(b"\x90")
+    # p_flags of PT_LOAD #1 is at offset 64 + 4 = 68 (u32 LE): must be PF_R | PF_X (5), never RWX (7)
+    p_flags = int.from_bytes(blob[68:72], "little")
+    assert p_flags == 5
 
 
 def test_elf64_enforces_wx_split_pt_load_for_globals(tmp_path: Path):

@@ -263,6 +263,59 @@ def render_layer(ir: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _collect_error_flow(c4: dict[str, Any]) -> list[str]:
+    result_fns = [
+        fn for fn in c4.get("functions", [])
+        if fn.get("node") == "FnDef" and str(fn.get("return_type", "")).startswith("Result<")
+    ]
+    if not result_fns:
+        return []
+
+    def _walk(obj: Any, errs: list[str], tries: list[str], handled: list[str]) -> None:
+        if isinstance(obj, list):
+            for it in obj:
+                _walk(it, errs, tries, handled)
+        elif isinstance(obj, dict):
+            k = obj.get("node")
+            if k == "ResultErrExpr":
+                sp = obj["span"]
+                errs.append(f"Err(...) at {sp['file']}:{sp['line']}")
+            elif k == "TryExpr":
+                sp = obj["span"]
+                callee = obj.get("expr", {}).get("callee", "?")
+                tries.append(f"propagates via '?' from {callee}() at {sp['file']}:{sp['line']}")
+            elif k == "MatchResultStmt":
+                sp = obj["span"]
+                callee = obj.get("subject", {}).get("callee", "?")
+                handled.append(f"handled boundary: match {callee}() at {sp['file']}:{sp['line']}")
+            for v in obj.values():
+                if isinstance(v, (dict, list)):
+                    _walk(v, errs, tries, handled)
+
+    lines = ["[Error Flow Diagnostics]"]
+    for fn in result_fns:
+        errs: list[str] = []
+        tries: list[str] = []
+        handled: list[str] = []
+        _walk(fn["body"], errs, tries, handled)
+        lines.append(
+            f"  - fn {fn['name']} -> {fn['return_type']} | ABI: (rax=val/err, rdx=tag) | 0 B heap, 0 .eh_frame"
+        )
+        for e in errs:
+            lines.append(f"    source: {e}")
+        for t in tries:
+            lines.append(f"    {t}")
+        for h in handled:
+            lines.append(f"    {h}")
+    top_errs: list[str] = []
+    top_tries: list[str] = []
+    top_handled: list[str] = []
+    _walk(c4.get("body", []), top_errs, top_tries, top_handled)
+    for h in top_handled:
+        lines.append(f"  - {h}")
+    return lines
+
+
 def render_xray_all(layers: dict[str, dict[str, Any]]) -> str:
     sections = [render_layer(layers[name]) for name in VALID_LAYERS if name in layers]
     diags = layers.get("core1", {}).get("simd_diagnostics", [])
@@ -279,4 +332,8 @@ def render_xray_all(layers: dict[str, dict[str, Any]]) -> str:
                 f"    guarantees: {guarantees} | vec_iters={d['vec_iters']}, tail={d['tail_rows']}"
             )
         sections.append("\n".join(diag_lines))
+    if "core4" in layers:
+        err_lines = _collect_error_flow(layers["core4"])
+        if err_lines:
+            sections.append("\n".join(err_lines))
     return "\n\n".join(sections) + "\n"

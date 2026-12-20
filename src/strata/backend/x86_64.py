@@ -397,3 +397,13 @@ def encode_load_frame64(dst: str, offset: int) -> bytes:
 def encode_store_frame64(offset: int, src: str) -> bytes:
     """Encode `mov [rbp + offset], src`."""
     return _encode_rbp_disp(0x89, src, offset)
+
+
+def encode_call_rip_rel32(disp32: int) -> bytes:
+    """Encode `call qword ptr [rip + disp32]` (FF 15 <rel32>) for PE64 IAT calls."""
+    return b"\xff\x15" + struct.pack("<i", disp32)
+
+
+def encode_store_rsp_zero(offset: int) -> bytes:
+    """Encode `mov qword ptr [rsp + offset], 0` (48 C7 44 24 <off8> 00 00 00 00)."""
+    return bytes([0x48, 0xC7, 0x44, 0x24, offset & 0xFF]) + b"\x00\x00\x00\x00"

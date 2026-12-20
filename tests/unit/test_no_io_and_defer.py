@@ -123,3 +123,63 @@ def test_doc_comments_doctests_and_strata_doc_cli(tmp_path):
     )
     assert test_res.returncode == 0, test_res.stderr
     assert "PASS doc:double" in test_res.stdout
+
+
+def test_pure_and_no_syscall_contracts_pass_and_reject_violations(run_elf):
+    ok_src = (
+        "@pure\n"
+        "fn sq(x: i64) -> i64 {\n"
+        "  return x * x\n"
+        "}\n"
+        "@no_syscall\n"
+        "fn add_sq(a: i64, b: i64) -> i64 {\n"
+        "  return sq(a) + b\n"
+        "}\n"
+        "exit(add_sq(6, 6))\n"
+    )
+    layers = compile_all_layers(ok_src, filename="pure_ok.core")
+    proc = run_elf(emit_from_core0(layers["core0"]), name="pure_ok")
+    assert proc.returncode == 42
+
+    # @pure rejects global buffer mutation (even without I/O)
+    mut_src = (
+        "buf g[16]\n"
+        "@pure\n"
+        "fn mutate_global(v: i64) -> i64 {\n"
+        "  g[0] = v\n"
+        "  return v\n"
+        "}\n"
+        "exit(mutate_global(1))\n"
+    )
+    with pytest.raises(ContractError, match="@pure"):
+        compile_all_layers(mut_src, filename="pure_mut.core")
+
+    # @pure rejects transitive I/O
+    trans_pure = (
+        "fn log_it() -> i64 {\n"
+        '  print("side effect")\n'
+        "  return 1\n"
+        "}\n"
+        "@pure\n"
+        "fn calc() -> i64 {\n"
+        "  return log_it()\n"
+        "}\n"
+        "exit(calc())\n"
+    )
+    with pytest.raises(ContractError, match="@pure"):
+        compile_all_layers(trans_pure, filename="pure_trans.core")
+
+    # @no_syscall rejects transitive exit() syscall
+    sys_src = (
+        "fn abort_now() -> i64 {\n"
+        "  exit(99)\n"
+        "  return 0\n"
+        "}\n"
+        "@no_syscall\n"
+        "fn safe_step() -> i64 {\n"
+        "  return abort_now()\n"
+        "}\n"
+        "exit(safe_step())\n"
+    )
+    with pytest.raises(ContractError, match="@no_syscall"):
+        compile_all_layers(sys_src, filename="nosys.core")

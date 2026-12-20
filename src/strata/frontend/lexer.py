@@ -48,6 +48,7 @@ SINGLE_CHAR_TOKENS: dict[str, str] = {
     "&": "AMP",
     "|": "PIPE",
     "^": "CARET",
+    "?": "QUESTION",
 }
 
 STRING_ESCAPES: dict[str, str] = {

@@ -47,6 +47,9 @@ ALLOWED_NODES_BY_LAYER: dict[str, frozenset[str]] = {
             "SliceSub",
             "TableCount",
             "TableSum",
+            "TableMin",
+            "TableMax",
+            "TableFilterSum",
             "BinOp",
             "UnaryOp",
             "CmpOp",
@@ -64,6 +67,12 @@ ALLOWED_NODES_BY_LAYER: dict[str, frozenset[str]] = {
             "SysSleepMsExpr",
             "SysTcpListenExpr",
             "SysAcceptExpr",
+            "EnumDecl",
+            "BenchDecl",
+            "ResultOkExpr",
+            "ResultErrExpr",
+            "TryExpr",
+            "MatchResultStmt",
         }
     ),
     "core3": frozenset(
@@ -100,6 +109,9 @@ ALLOWED_NODES_BY_LAYER: dict[str, frozenset[str]] = {
             "SliceSub",
             "TableCount",
             "TableSum",
+            "TableMin",
+            "TableMax",
+            "TableFilterSum",
             "BinOp",
             "UnaryOp",
             "CmpOp",
@@ -117,6 +129,7 @@ ALLOWED_NODES_BY_LAYER: dict[str, frozenset[str]] = {
             "SysSleepMsExpr",
             "SysTcpListenExpr",
             "SysAcceptExpr",
+            "ResultLit",
         }
     ),
     "core2": frozenset(
@@ -167,6 +180,9 @@ ALLOWED_NODES_BY_LAYER: dict[str, frozenset[str]] = {
             "SoALoad",
             "SoACount",
             "SoASum",
+            "SoAMin",
+            "SoAMax",
+            "SoAFilterSum",
             "BinOp",
             "UnaryOp",
             "CmpOp",
@@ -218,6 +234,8 @@ ALLOWED_NODES_BY_LAYER: dict[str, frozenset[str]] = {
             "PushReg",
             "PopReg",
             "Call",
+            "CallIndirectSym",
+            "StoreRspZero",
             "Ret",
             "Syscall",
         }
@@ -495,7 +513,7 @@ def _validate_high_node(node: dict[str, Any], expected_layer: str) -> None:
     elif kind == "AssignStmt":
         if not isinstance(node.get("name"), str) or not node["name"]:
             raise IRValidationError("AssignStmt 'name' must be a non-empty string", layer=expected_layer)
-        if expected_layer == "core3" and node.get("type") not in VALUE_TYPES:
+        if expected_layer == "core3" and not (node.get("type") in VALUE_TYPES or str(node.get("type", "")).startswith("Result<")):
             raise IRValidationError("Core 3 AssignStmt must have materialized 'type'", layer=expected_layer)
         _validate_node(node.get("value"), expected_layer)
     elif kind == "IfStmt":
@@ -514,14 +532,14 @@ def _validate_high_node(node: dict[str, Any], expected_layer: str) -> None:
     elif kind == "VarRef":
         if not isinstance(node.get("name"), str) or not node["name"]:
             raise IRValidationError("VarRef 'name' must be a non-empty string", layer=expected_layer)
-        if expected_layer == "core3" and node.get("type") not in VALUE_TYPES:
+        if expected_layer == "core3" and not (node.get("type") in VALUE_TYPES or str(node.get("type", "")).startswith("Result<")):
             raise IRValidationError("Core 3 VarRef must have materialized 'type'", layer=expected_layer)
     elif kind == "SliceIndex":
         _validate_node(node.get("index"), expected_layer)
     elif kind == "CallExpr":
         if not isinstance(node.get("callee"), str) or not node["callee"]:
             raise IRValidationError("CallExpr 'callee' must be a non-empty string", layer=expected_layer)
-        if expected_layer == "core3" and node.get("type") not in VALUE_TYPES:
+        if expected_layer == "core3" and not (node.get("type") in VALUE_TYPES or str(node.get("type", "")).startswith("Result<")):
             raise IRValidationError("Core 3 CallExpr must have materialized value 'type'", layer=expected_layer)
         _validate_stmt_list(node.get("args"), "args", expected_layer)
     elif kind == "BinOp":
