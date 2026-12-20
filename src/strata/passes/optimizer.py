@@ -62,7 +62,8 @@ def _fold_binop(op: str, lv: int, rv: int) -> int | None:
     elif op == "/":
         if rv == 0 or (lv == _I64_MIN and rv == -1):
             return None
-        res = int(lv / rv)  # truncate toward zero (matches x86-64 idiv)
+        # Exact integer truncation toward zero (avoids float64 53-bit precision loss on large i64)
+        res = (abs(lv) // abs(rv)) * (-1 if (lv < 0) ^ (rv < 0) else 1)
     elif op == "&":
         res = lv & rv
     elif op == "|":
@@ -601,6 +602,12 @@ def optimize_core1(ir: dict[str, Any]) -> dict[str, Any]:
     while i < n:
         cur = insns[i]
         kind = cur["node"]
+
+        # Never apply compiler-scratch peepholes to user-authored `core1 fn` assembly
+        if "@raw_asm" in cur.get("tags", []):
+            out_insns.append(cur)
+            i += 1
+            continue
 
         # 1. Eliminate self-move: mov r, r
         if kind == "MovReg" and cur["dst"] == cur["src"]:

@@ -32,35 +32,35 @@ fn rd_u8(addr: i64) -> i64 {
 }
 
 @arch(x86_64)
-core1 fn _sys_write(fd: i64, ptr: i64, n: i64) -> i64 clobbers(rax) {
+core1 fn _sys_write(fd: i64, ptr: i64, n: i64) -> i64 clobbers(rax, rcx, r11) {
     rax = 1
     syscall
     ret
 }
 
 @arch(x86_64)
-core1 fn _sys_open(path_ptr: i64, flags: i64, mode: i64) -> i64 clobbers(rax) {
+core1 fn _sys_open(path_ptr: i64, flags: i64, mode: i64) -> i64 clobbers(rax, rcx, r11) {
     rax = 2
     syscall
     ret
 }
 
 @arch(x86_64)
-core1 fn _sys_close(fd: i64) -> i64 clobbers(rax) {
+core1 fn _sys_close(fd: i64) -> i64 clobbers(rax, rcx, r11) {
     rax = 3
     syscall
     ret
 }
 
 @arch(x86_64)
-core1 fn _sys_lseek(fd: i64, off: i64, whence: i64) -> i64 clobbers(rax) {
+core1 fn _sys_lseek(fd: i64, off: i64, whence: i64) -> i64 clobbers(rax, rcx, r11) {
     rax = 8
     syscall
     ret
 }
 
 @arch(x86_64)
-core1 fn _sys_mmap(addr: i64, length: i64, prot: i64, flags: i64, fd: i64, off: i64) -> i64 clobbers(rax, r10) {
+core1 fn _sys_mmap(addr: i64, length: i64, prot: i64, flags: i64, fd: i64, off: i64) -> i64 clobbers(rax, rcx, r10, r11) {
     r10 = rcx
     rax = 9
     syscall
@@ -68,7 +68,7 @@ core1 fn _sys_mmap(addr: i64, length: i64, prot: i64, flags: i64, fd: i64, off: 
 }
 
 @arch(x86_64)
-core1 fn _sys_munmap(addr: i64, length: i64) -> i64 clobbers(rax) {
+core1 fn _sys_munmap(addr: i64, length: i64) -> i64 clobbers(rax, rcx, r11) {
     rax = 11
     syscall
     ret
@@ -806,32 +806,68 @@ fn cmd_sign_real(bin_path: []u8, key: []u8) -> i64 {
     return 0
 }
 
-# Searches mapped .sig JSON for `"<key>": "<64-hex>"` and compares constant-time against expected 64-byte hex buf.
+# Searches mapped .sig JSON for `"sha256": "<64-hex>"` (expected_is_hmac=0) or
+# `"hmac": "<64-hex>"` (expected_is_hmac=1) and compares constant-time against expected 64-byte hex buf.
 @no_alloc
 fn _sig_contains_hex64(base: i64, fsize: i64, expected_is_hmac: i64) -> i64 {
-    # Locate 64 consecutive matching hex bytes preceded by `"` and followed by `"`
-    if fsize < 66 {
+    if fsize < 74 {
         return 0
     }
-    pos = 1
-    limit = fsize - 65
+    key = "\"sha256\""
+    if expected_is_hmac == 1 {
+        key = "\"hmac\""
+    }
+    klen = key.len
+    pos = 0
+    limit = fsize - klen - 66
     found = 0
     loop pos <= limit {
-        if rd_u8(pos - 1 + base) == 34 and rd_u8(pos + 64 + base) == 34 {
-            diff = 0
-            k = 0
-            loop k < 64 {
-                exp = 0
-                if expected_is_hmac == 1 {
-                    exp = _hex_hmac[k]
-                } else {
-                    exp = _hex_sha[k]
-                }
-                diff = diff | (rd_u8(base + pos + k) ^ exp)
-                k = k + 1
+        matched = 1
+        j = 0
+        loop j < klen {
+            if rd_u8(base + pos + j) != key[j] {
+                matched = 0
+                break
             }
-            if diff == 0 {
-                found = 1
+            j = j + 1
+        }
+        if matched == 1 {
+            p = pos + klen
+            loop p < fsize {
+                c = rd_u8(base + p)
+                if c == 32 or c == 9 or c == 10 or c == 13 {
+                    p = p + 1
+                } else {
+                    break
+                }
+            }
+            if p < fsize and rd_u8(base + p) == 58 {
+                p = p + 1
+                loop p < fsize {
+                    c = rd_u8(base + p)
+                    if c == 32 or c == 9 or c == 10 or c == 13 {
+                        p = p + 1
+                    } else {
+                        break
+                    }
+                }
+                if p + 65 < fsize and rd_u8(base + p) == 34 and rd_u8(base + p + 65) == 34 {
+                    diff = 0
+                    k = 0
+                    loop k < 64 {
+                        exp = 0
+                        if expected_is_hmac == 1 {
+                            exp = _hex_hmac[k]
+                        } else {
+                            exp = _hex_sha[k]
+                        }
+                        diff = diff | (rd_u8(base + p + 1 + k) ^ exp)
+                        k = k + 1
+                    }
+                    if diff == 0 {
+                        found = 1
+                    }
+                }
             }
         }
         pos = pos + 1

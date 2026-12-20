@@ -17,8 +17,29 @@ fn is_leap_year(y: i64) -> i64 {
     return 0
 }
 
+@pure
+@no_alloc
+fn _floor_div(a: i64, b: i64) -> i64 {
+    q = a / b
+    r = a - q * b
+    if r < 0 {
+        return q - 1
+    }
+    return q
+}
+
+@pure
+@no_alloc
+fn _floor_mod(a: i64, b: i64) -> i64 {
+    q = _floor_div(a, b)
+    return a - q * b
+}
+
 @no_alloc
 fn days_in_month(y: i64, m: i64) -> i64 {
+    if m < 1 or m > 12 {
+        return 0
+    }
     match m {
         case 2 {
             if is_leap_year(y) == 1 {
@@ -36,8 +57,8 @@ fn days_in_month(y: i64, m: i64) -> i64 {
 
 @no_alloc
 fn year(ts: i64) -> i64 {
-    z = ts / 86400 + 719468
-    era = z / 146097
+    z = _floor_div(ts, 86400) + 719468
+    era = _floor_div(z, 146097)
     doe = z - era * 146097
     yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
     y = yoe + era * 400
@@ -51,8 +72,8 @@ fn year(ts: i64) -> i64 {
 
 @no_alloc
 fn month(ts: i64) -> i64 {
-    z = ts / 86400 + 719468
-    era = z / 146097
+    z = _floor_div(ts, 86400) + 719468
+    era = _floor_div(z, 146097)
     doe = z - era * 146097
     yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
     doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
@@ -65,8 +86,8 @@ fn month(ts: i64) -> i64 {
 
 @no_alloc
 fn day(ts: i64) -> i64 {
-    z = ts / 86400 + 719468
-    era = z / 146097
+    z = _floor_div(ts, 86400) + 719468
+    era = _floor_div(z, 146097)
     doe = z - era * 146097
     yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
     doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
@@ -76,25 +97,25 @@ fn day(ts: i64) -> i64 {
 
 @no_alloc
 fn hour(ts: i64) -> i64 {
-    rem = ts - (ts / 86400) * 86400
+    rem = _floor_mod(ts, 86400)
     return rem / 3600
 }
 
 @no_alloc
 fn minute(ts: i64) -> i64 {
-    rem = ts - (ts / 3600) * 3600
+    rem = _floor_mod(ts, 3600)
     return rem / 60
 }
 
 @no_alloc
 fn second(ts: i64) -> i64 {
-    return ts - (ts / 60) * 60
+    return _floor_mod(ts, 60)
 }
 
 @no_alloc
 fn weekday(ts: i64) -> i64 {
-    days = ts / 86400 + 3
-    return days - (days / 7) * 7
+    days = _floor_div(ts, 86400) + 3
+    return _floor_mod(days, 7)
 }
 
 @no_alloc
@@ -103,7 +124,7 @@ fn to_unix(y: i64, m: i64, d: i64, hh: i64, mm: i64, ss: i64) -> i64 {
     if m <= 2 {
         yy = y - 1
     }
-    era = yy / 400
+    era = _floor_div(yy, 400)
     yoe = yy - era * 400
     mp = m - 3
     if m <= 2 {

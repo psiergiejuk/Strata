@@ -2427,7 +2427,12 @@ def _lower_core1_fn_def(fn: dict[str, Any], state: _LowerState, arch: str) -> No
         {"node": "Label", "layer": "core1", "name": f".L_fn_{fn['name']}", "span": span, "tags": tags}
     )
     for inst in fn["instructions"]:
-        state.instructions.append(copy.deepcopy(inst))
+        inst_copy = copy.deepcopy(inst)
+        inst_tags = list(inst_copy.get("tags", []))
+        if "@raw_asm" not in inst_tags:
+            inst_tags.append("@raw_asm")
+        inst_copy["tags"] = inst_tags
+        state.instructions.append(inst_copy)
 
 
 def _emit_rt_print_i64(state: _LowerState, span: dict[str, Any]) -> None:

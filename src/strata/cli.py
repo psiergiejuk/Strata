@@ -158,6 +158,7 @@ def _build_features_manifest() -> dict[str, object]:
         else []
     )
     return {
+        "schema_version": SCHEMA_VERSION,
         "language": "STRATA",
         "version": __version__,
         "target": "linux-x86_64",
@@ -176,6 +177,7 @@ def _build_features_manifest() -> dict[str, object]:
             "doc",
             "debug",
             "new",
+            "clean",
             "features",
             "sign",
             "verify-sig",
@@ -277,7 +279,21 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "sign":
         bin_path: Path = args.binary
         if not bin_path.exists():
-            sys.stderr.write(f"error: binary not found: {bin_path}\n")
+            if args.json:
+                sys.stdout.write(
+                    json.dumps(
+                        {
+                            "schema_version": SCHEMA_VERSION,
+                            "ok": False,
+                            "command": "sign",
+                            "error": f"binary not found: {bin_path}",
+                        },
+                        indent=2,
+                    )
+                    + "\n"
+                )
+            else:
+                sys.stderr.write(f"error: binary not found: {bin_path}\n")
             return 1
         data = bin_path.read_bytes()
         sha = hashlib.sha256(data).hexdigest()
@@ -335,10 +351,36 @@ def main(argv: list[str] | None = None) -> int:
                 sys.stderr.write(f"error: binary or signature file missing for {bin_path}\n")
             return 1
         data = bin_path.read_bytes()
-        sig = json.loads(sig_path.read_text(encoding="utf-8"))
+        try:
+            sig = json.loads(sig_path.read_text(encoding="utf-8"))
+            if not isinstance(sig, dict):
+                raise ValueError("signature JSON must be an object")
+        except (ValueError, OSError) as err:
+            if args.json:
+                sys.stdout.write(
+                    json.dumps(
+                        {
+                            "schema_version": SCHEMA_VERSION,
+                            "ok": False,
+                            "command": "verify-sig",
+                            "file": bin_path.name,
+                            "error": f"invalid signature JSON: {err}",
+                        },
+                        indent=2,
+                    )
+                    + "\n"
+                )
+            else:
+                sys.stderr.write(f"error: invalid signature JSON: {err}\n")
+            return 1
         sha = hashlib.sha256(data).hexdigest()
         mac = hmac.new(args.key.encode("utf-8"), data, hashlib.sha256).hexdigest()
-        valid = hmac.compare_digest(sha, sig.get("sha256", "")) and hmac.compare_digest(mac, sig.get("hmac", ""))
+        valid = (
+            hmac.compare_digest(sha, str(sig.get("sha256", "")))
+            and hmac.compare_digest(mac, str(sig.get("hmac", "")))
+            and (sig.get("algorithm") in (None, "HMAC-SHA256"))
+            and (sig.get("size") in (None, len(data)))
+        )
         if args.json:
             sys.stdout.write(
                 json.dumps(
@@ -363,13 +405,41 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "inspect":
         bin_path = args.binary
         if not bin_path.exists():
-            sys.stderr.write(f"error: binary not found: {bin_path}\n")
+            if args.json:
+                sys.stdout.write(
+                    json.dumps(
+                        {
+                            "schema_version": SCHEMA_VERSION,
+                            "ok": False,
+                            "command": "inspect",
+                            "error": f"binary not found: {bin_path}",
+                        },
+                        indent=2,
+                    )
+                    + "\n"
+                )
+            else:
+                sys.stderr.write(f"error: binary not found: {bin_path}\n")
             return 1
         try:
             data = bin_path.read_bytes()
             slices = parse_suef(data)
         except ValueError as err:
-            sys.stderr.write(f"error: {err}\n")
+            if args.json:
+                sys.stdout.write(
+                    json.dumps(
+                        {
+                            "schema_version": SCHEMA_VERSION,
+                            "ok": False,
+                            "command": "inspect",
+                            "error": str(err),
+                        },
+                        indent=2,
+                    )
+                    + "\n"
+                )
+            else:
+                sys.stderr.write(f"error: {err}\n")
             return 1
         if args.json:
             sys.stdout.write(
@@ -489,7 +559,21 @@ def main(argv: list[str] | None = None) -> int:
     else:
         src_path = args.source
     if not src_path.exists():
-        sys.stderr.write(f"error: source file not found: {src_path}\n")
+        if getattr(args, "json", False):
+            sys.stdout.write(
+                json.dumps(
+                    {
+                        "schema_version": SCHEMA_VERSION,
+                        "ok": False,
+                        "command": args.command,
+                        "error": f"source file not found: {src_path}",
+                    },
+                    indent=2,
+                )
+                + "\n"
+            )
+        else:
+            sys.stderr.write(f"error: source file not found: {src_path}\n")
         return 1
     source = src_path.read_text(encoding="utf-8")
 

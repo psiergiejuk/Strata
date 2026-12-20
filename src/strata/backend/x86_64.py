@@ -310,11 +310,15 @@ def encode_call_reg(reg: str) -> bytes:
 
 
 def encode_store_byte(addr: str, src: str) -> bytes:
-    """Encode 8-bit `mov byte [addr], src_low8` (88 /r, optional REX)."""
+    """Encode 8-bit `mov byte [addr], src_low8` (88 /r, optional REX, SIB/disp8 for rsp/r12/rbp/r13)."""
     src_code, src_ext, _ = _reg_info(src)
     addr_code, addr_ext, _ = _reg_info(addr)
     need_rex = src_ext or addr_ext or src in ("rsp", "rbp", "rsi", "rdi")
     prefix = bytes([_rex(w=False, r=src_ext, b=addr_ext)]) if need_rex else b""
+    if addr_code == 4:  # rsp or r12 requires SIB 0x24
+        return prefix + bytes([0x88, (src_code << 3) | 4, 0x24])
+    if addr_code == 5:  # rbp or r13 requires mod=01 + disp8=0
+        return prefix + bytes([0x88, 0x40 | (src_code << 3) | 5, 0x00])
     modrm = (src_code << 3) | addr_code
     return prefix + bytes([0x88, modrm])
 
@@ -352,10 +356,19 @@ def encode_avx2_zero_ymm0() -> bytes:
 
 
 def encode_avx2_load_ymm(ymm: int, addr: str) -> bytes:
-    """Encode `vmovdqu ymm{1|2}, [addr]`."""
+    """Encode `vmovdqu ymm{0..15}, [addr]` (handles rsp/r12 SIB and rbp/r13 disp8)."""
+    if not (0 <= ymm <= 15):
+        raise ValueError(f"Invalid YMM register index: {ymm}")
     addr_code, addr_ext, _ = _reg_info(addr)
-    vex1 = 0xC1 if addr_ext else 0xE1
-    modrm = (ymm << 3) | addr_code
+    r_bit = 0 if (ymm & 8) else 0x80
+    b_bit = 0 if addr_ext else 0x20
+    vex1 = r_bit | 0x40 | b_bit | 0x01  # X=1, mmmmm=00001 (0F)
+    ymm_low = ymm & 7
+    if addr_code == 4:
+        return bytes([0xC4, vex1, 0x7E, 0x6F, (ymm_low << 3) | 4, 0x24])
+    if addr_code == 5:
+        return bytes([0xC4, vex1, 0x7E, 0x6F, 0x40 | (ymm_low << 3) | 5, 0x00])
+    modrm = (ymm_low << 3) | addr_code
     return bytes([0xC4, vex1, 0x7E, 0x6F, modrm])
 
 
@@ -443,9 +456,13 @@ def encode_store_frame64(offset: int, src: str) -> bytes:
 
 def encode_call_rip_rel32(disp32: int) -> bytes:
     """Encode `call qword ptr [rip + disp32]` (FF 15 <rel32>) for PE64 IAT calls."""
+    if not (-(1 << 31) <= disp32 <= (1 << 31) - 1):
+        raise ValueError(f"RIP-relative call displacement {disp32} out of signed 32-bit range")
     return b"\xff\x15" + struct.pack("<i", disp32)
 
 
 def encode_store_rsp_zero(offset: int) -> bytes:
     """Encode `mov qword ptr [rsp + offset], 0` (48 C7 44 24 <off8> 00 00 00 00)."""
-    return bytes([0x48, 0xC7, 0x44, 0x24, offset & 0xFF]) + b"\x00\x00\x00\x00"
+    if not (0 <= offset <= 127):
+        raise ValueError(f"RSP zero-store offset {offset} out of signed 8-bit non-negative range [0, 127]")
+    return bytes([0x48, 0xC7, 0x44, 0x24, offset]) + b"\x00\x00\x00\x00"

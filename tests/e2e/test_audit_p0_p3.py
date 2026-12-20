@@ -1,0 +1,272 @@
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from strata.backend import suef, x86_64
+from strata.frontend.lexer import tokenize
+from strata.ir.span import ContractError, LayerBoundaryError, LexError
+from strata.passes.optimizer import _fold_binop
+from strata.pipeline import compile_all_layers, compile_to_elf64
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _run_cli(*args: str) -> subprocess.CompletedProcess[str]:
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(REPO_ROOT / "src")
+    return subprocess.run(
+        [sys.executable, "-m", "strata.cli", *args],
+        cwd=str(REPO_ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+# --- P0: Correctness & Safety ---
+
+
+def test_p0_defer_runs_on_early_return_in_if_loop_match(run_elf):
+    src = (
+        "fn f(flag: i64) -> i64 {\n"
+        '    defer print("DEFER_RAN")\n'
+        "    if flag == 1 {\n"
+        "        return 1\n"
+        "    }\n"
+        "    i = 0\n"
+        "    loop i < 3 {\n"
+        "        if flag == 2 {\n"
+        "            return 2\n"
+        "        }\n"
+        "        i = i + 1\n"
+        "    }\n"
+        "    return 0\n"
+        "}\n"
+        "print(f(1))\n"
+        "print(f(2))\n"
+        "print(f(0))\n"
+        "exit(0)\n"
+    )
+    proc = run_elf(compile_to_elf64(src, filename="p0_defer.core"), name="p0_defer")
+    assert proc.returncode == 0
+    assert proc.stdout.decode("utf-8") == "DEFER_RAN\n1\nDEFER_RAN\n2\nDEFER_RAN\n0\n"
+
+
+def test_p0_optimize_core1_preserves_user_core1_fn_r8(run_elf):
+    src = (
+        "@arch(x86_64)\n"
+        "core1 fn test_r8(x: i64) -> i64 clobbers(rax, r8) {\n"
+        "    r8 = rdi\n"
+        "    rax += r8\n"
+        "    rax = r8\n"
+        "    ret\n"
+        "}\n"
+        "print(test_r8(42))\n"
+        "exit(0)\n"
+    )
+    proc = run_elf(compile_to_elf64(src, filename="p0_core1.core"), name="p0_core1")
+    assert proc.returncode == 0
+    assert proc.stdout.decode("utf-8").strip() == "42"
+
+
+def test_p0_x86_64_encoder_edge_cases():
+    # SIB byte 0x24 for rsp/r12 and mod=01 disp8=0 for rbp/r13
+    assert x86_64.encode_store_byte("rsp", "rax") == bytes([0x88, 0x04, 0x24])
+    assert x86_64.encode_store_byte("r12", "rax") == bytes([0x41, 0x88, 0x04, 0x24])
+    assert x86_64.encode_store_byte("rbp", "rax") == bytes([0x88, 0x45, 0x00])
+    assert x86_64.encode_store_byte("r13", "rax") == bytes([0x41, 0x88, 0x45, 0x00])
+
+    assert x86_64.encode_avx2_load_ymm(1, "rsp") == bytes([0xC4, 0xE1, 0x7E, 0x6F, 0x0C, 0x24])
+    assert x86_64.encode_avx2_load_ymm(1, "rbp") == bytes([0xC4, 0xE1, 0x7E, 0x6F, 0x4D, 0x00])
+
+    with pytest.raises(ValueError):
+        x86_64.encode_store_rsp_zero(128)
+    with pytest.raises(ValueError):
+        x86_64.encode_call_rip_rel32(1 << 32)
+
+
+def test_p0_fold_binop_exact_i64_division():
+    big = (1 << 60) + 1
+    assert _fold_binop("/", big, 1) == big
+    assert _fold_binop("/", -big, 1) == -big
+    assert _fold_binop("/", -7, 2) == -3
+
+
+# --- P1: Contracts & Trust Boundaries ---
+
+
+def test_p1_transitive_no_alloc_and_core1_atomic_effects():
+    src_alloc = (
+        "fn helper() -> i64 {\n"
+        "    buf b[16]\n"
+        "    return 7\n"
+        "}\n"
+        "@no_alloc\n"
+        "fn caller() -> i64 {\n"
+        "    return helper()\n"
+        "}\n"
+        "exit(caller())\n"
+    )
+    with pytest.raises(ContractError, match="@no_alloc"):
+        compile_all_layers(src_alloc, filename="p1_alloc.core")
+
+    src_syscall = (
+        "import std.os\n"
+        "@no_syscall\n"
+        "fn bad() -> i64 {\n"
+        "    return os.getpid()\n"
+        "}\n"
+        "exit(bad())\n"
+    )
+    with pytest.raises(ContractError, match="@no_syscall"):
+        compile_all_layers(src_syscall, filename="p1_sys.core", base_dir=REPO_ROOT)
+
+    src_atomic = (
+        "import std.atomic\n"
+        "buf b[16]\n"
+        "@pure\n"
+        "fn bad_pure(p: i64) -> i64 {\n"
+        "    atomic.store(p, 1)\n"
+        "    return 1\n"
+        "}\n"
+        "exit(0)\n"
+    )
+    with pytest.raises(ContractError, match="@pure"):
+        compile_all_layers(src_atomic, filename="p1_atomic.core", base_dir=REPO_ROOT)
+
+
+def test_p1_must_close_rejects_is_closed_and_conditional_and_overwrite():
+    src_is_closed = (
+        "import std.ipc\n"
+        "fn leak() -> i64 {\n"
+        "    r = ipc.create(16)\n"
+        "    c = ipc.is_closed(r)\n"
+        "    return c\n"
+        "}\n"
+        "exit(0)\n"
+    )
+    with pytest.raises(ContractError, match="@must_close"):
+        compile_all_layers(src_is_closed, filename="p1_mc1.core", base_dir=REPO_ROOT)
+
+    src_cond = (
+        "import std.ipc\n"
+        "fn leak_cond(flag: i64) -> i64 {\n"
+        "    r = ipc.create(16)\n"
+        "    if flag == 1 {\n"
+        "        ipc.destroy(r)\n"
+        "    }\n"
+        "    return 0\n"
+        "}\n"
+        "exit(0)\n"
+    )
+    with pytest.raises(ContractError, match="@must_close"):
+        compile_all_layers(src_cond, filename="p1_mc2.core", base_dir=REPO_ROOT)
+
+    src_overwrite = (
+        "import std.ipc\n"
+        "fn leak_ow() -> i64 {\n"
+        "    r = ipc.create(16)\n"
+        "    r = ipc.create(16)\n"
+        "    ipc.destroy(r)\n"
+        "    return 0\n"
+        "}\n"
+        "exit(0)\n"
+    )
+    with pytest.raises(ContractError, match="overwritten"):
+        compile_all_layers(src_overwrite, filename="p1_mc3.core", base_dir=REPO_ROOT)
+
+
+def test_p1_validate_clobbers_requires_rcx_r11_on_syscall():
+    src = (
+        "@arch(x86_64)\n"
+        "core1 fn bad_sys() -> i64 clobbers(rax) {\n"
+        "    rax = 39\n"
+        "    syscall\n"
+        "    ret\n"
+        "}\n"
+        "exit(bad_sys())\n"
+    )
+    with pytest.raises(LayerBoundaryError, match="clobbers"):
+        compile_all_layers(src, filename="p1_clobber.core")
+
+
+def test_p1_suef_wx_verified_requires_real_headers():
+    fake_pe = b"MZ" + b"\x00" * 0x3E + suef.STRATA_UNIVERSAL_MAGIC + b"NOT_A_REAL_PE"
+    fake_elf = b"NOT_AN_ELF_AT_ALL"
+    packed = suef.pack_suef(fake_pe, {"linux-x86_64": fake_elf})
+    slices = suef.parse_suef(packed)
+    assert all(not sl.to_dict()["wx_verified"] for sl in slices)
+
+
+# --- P2: Stdlib & Native Tools ---
+
+
+def test_p2_std_crypto_datetime_json_fixes(run_elf):
+    src = (
+        "import std.crypto\n"
+        "import std.datetime\n"
+        "import std.json\n"
+        'assert_fnv = crypto.fnv1a_64("foobar")\n'
+        "print(assert_fnv)\n"
+        "print(datetime.year(-1))\n"
+        "print(datetime.month(-1))\n"
+        "print(datetime.day(-1))\n"
+        "print(datetime.hour(-1))\n"
+        "print(datetime.minute(-1))\n"
+        "print(datetime.second(-1))\n"
+        "print(datetime.days_in_month(2026, 0))\n"
+        "print(datetime.days_in_month(2026, 13))\n"
+        'doc = "{\\"meta\\":{\\"id\\":99},\\"id\\":1}"\n'
+        'print(json.get_int(doc, "id"))\n'
+        "exit(0)\n"
+    )
+    proc = run_elf(compile_to_elf64(src, filename="p2_std.core", base_dir=REPO_ROOT), name="p2_std")
+    assert proc.returncode == 0
+    lines = proc.stdout.decode("utf-8").strip().splitlines()
+    assert lines == [
+        "-8821353812377114648",
+        "1969",
+        "12",
+        "31",
+        "23",
+        "59",
+        "59",
+        "0",
+        "0",
+        "1",
+    ]
+
+
+# --- P3: CLI JSON, Features & Lexer ---
+
+
+def test_p3_cli_json_errors_and_features_and_lexer():
+    for cmd_args in (
+        ("check", "--json", "/nonexistent_strata_file.core"),
+        ("inspect", "--json", "/nonexistent_strata_bin.exe"),
+        ("sign", "--json", "/nonexistent_strata_bin"),
+    ):
+        cp = _run_cli(*cmd_args)
+        assert cp.returncode == 1
+        data = json.loads(cp.stdout)
+        assert data["schema_version"] == "1.0"
+        assert data["ok"] is False
+
+    cp_feat = _run_cli("features")
+    assert cp_feat.returncode == 0
+    feat = json.loads(cp_feat.stdout)
+    assert feat["schema_version"] == "1.0"
+    assert "clean" in feat["commands"]
+
+    # Lexer: reject bare 0x, accept decimal underscores
+    with pytest.raises(LexError):
+        tokenize("x = 0x\n", filename="bad_hex.core")
+    toks = tokenize("x = 1_000_000\n", filename="dec_sep.core")
+    assert any(t.kind == "INT" and t.value == "1000000" for t in toks)
