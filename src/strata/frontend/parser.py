@@ -66,6 +66,14 @@ class _Parser:
                 imports.append(self.parse_import_stmt())
             elif tok.kind == "AT":
                 functions.append(self.parse_annotated_fn())
+            elif tok.kind == "IDENT" and tok.value == "pub":
+                self.advance()
+                if self.peek().kind == "AT":
+                    fn_node = self.parse_annotated_fn()
+                else:
+                    fn_node = self.parse_fn_def()
+                fn_node["is_pub"] = True
+                functions.append(fn_node)
             elif tok.kind == "IDENT" and tok.value == "fn":
                 functions.append(self.parse_fn_def())
             else:
@@ -207,7 +215,13 @@ class _Parser:
             else:
                 tags.append(f"@{tag_name}")
             self.skip_newlines()
+        is_pub = False
+        if self.peek().kind == "IDENT" and self.peek().value == "pub":
+            self.advance()
+            is_pub = True
         fn = self.parse_fn_def(extra_tags=tags)
+        if is_pub:
+            fn["is_pub"] = True
         if mutate_min_score is not None:
             fn["mutate_min_score"] = mutate_min_score
         return fn

@@ -2206,6 +2206,64 @@ def lower(ir: dict[str, Any], *, test_mode: bool = False, debug: bool = False, b
             _expand_struct_stmts(bd["body"], {}, dict(global_tables))
         body = _expand_struct_stmts(ir["body"], env, top_tables)
 
+    # Whole-program BFS tree-shaking: drop unreachable functions and unused global TableDecl/BufDecl
+    # (0 bytes emitted and 0 mmap/VirtualAlloc calls for unused imported std.* helpers/buffers).
+    if not debug:
+        fn_by_name = {fn["name"]: fn for fn in lowered_fns}
+        reachable_fns: set[str] = set()
+        reachable_arenas: set[str] = set()
+
+        def _scan_refs(obj: Any, found_fns: list[str]) -> None:
+            if isinstance(obj, list):
+                for it in obj:
+                    _scan_refs(it, found_fns)
+                return
+            if not isinstance(obj, dict):
+                return
+            nd = obj.get("node")
+            if nd in ("CallExpr", "ThreadSpawnExpr"):
+                callee = obj.get("callee")
+                if isinstance(callee, str) and callee in fn_by_name and callee not in reachable_fns:
+                    reachable_fns.add(callee)
+                    found_fns.append(callee)
+            elif nd == "Call":
+                tgt = obj.get("target", "")
+                if isinstance(tgt, str) and tgt.startswith(".L_fn_"):
+                    cname = tgt[len(".L_fn_") :]
+                    if cname in fn_by_name and cname not in reachable_fns:
+                        reachable_fns.add(cname)
+                        found_fns.append(cname)
+            if nd == "VarRef" and isinstance(obj.get("name"), str):
+                reachable_arenas.add(obj["name"])
+            for k in ("table", "buf", "path_buf", "var"):
+                v = obj.get(k)
+                if isinstance(v, str):
+                    reachable_arenas.add(v)
+            for k, v in obj.items():
+                if k in ("span", "tags"):
+                    continue
+                if isinstance(v, (dict, list)):
+                    _scan_refs(v, found_fns)
+
+        queue: list[str] = []
+        for st in body:
+            if st.get("node") in ("TableDecl", "BufDecl"):
+                continue
+            _scan_refs(st, queue)
+        while queue:
+            cur_fn = fn_by_name[queue.pop()]
+            if cur_fn["node"] == "FnDef":
+                _scan_refs(cur_fn["body"], queue)
+            elif cur_fn["node"] == "Core1FnDef":
+                _scan_refs(cur_fn.get("instructions", []), queue)
+
+        lowered_fns = [fn for fn in lowered_fns if fn["name"] in reachable_fns]
+        body = [
+            st
+            for st in body
+            if st.get("node") not in ("TableDecl", "BufDecl") or st["name"] in reachable_arenas
+        ]
+
     out: dict[str, Any] = {
         "node": "Program",
         "layer": "core3",
