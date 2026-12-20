@@ -1,0 +1,41 @@
+//! STRATA Performance Suite P04: Columnar SoA (AVX2 SIMD) vs AoS Data Layout
+//! Processes 2,000,000 sensor records with 4 columns using AVX2-vectorized SoA queries.
+
+table sensors[2000000] @layout(SoA) {
+    temp: i64
+    limit: i64
+    pressure: i64
+    flags: i64
+}
+
+@mutate(100)
+@pure
+@no_alloc
+fn sensor_temp(i: i64) -> i64 {
+    return (i & 127) + 20
+}
+
+@no_alloc
+fn fill_sensors(n: i64) -> i64 {
+    i = 0
+    loop i < n {
+        sensors.temp[i] = sensor_temp(i)
+        sensors.limit[i] = 100
+        sensors.pressure[i] = (i & 255) + 900
+        sensors.flags[i] = i & 3
+        i = i + 1
+    }
+    return 0
+}
+
+test "sensor_temp kills boundary mutants" {
+    assert(sensor_temp(0) == 20)
+    assert(sensor_temp(127) == 147)
+    assert(sensor_temp(128) == 20)
+}
+
+fill_sensors(2000000)
+alarms = sensors.count(temp > limit)
+total = sensors.sum(temp)
+print(alarms + total)
+exit(0)

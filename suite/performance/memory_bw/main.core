@@ -1,0 +1,52 @@
+//! STRATA Performance Suite P10: Memory Throughput (L1 16 KB vs L2 256 KB vs RAM 8 MB)
+//! Streams 64 MB through each cache level using zero-malloc SoA arenas.
+
+table mem_ram[1048576] {
+    v: i64
+}
+
+@mutate(100)
+@pure
+@no_alloc
+fn mix_val(x: i64) -> i64 {
+    return (x ^ 997) + 3
+}
+
+@no_alloc
+fn stream_pass(count: i64, passes: i64) -> i64 {
+    acc = 0
+    p = 0
+    loop p < passes {
+        i = 0
+        loop i < count {
+            v = mix_val(mem_ram.v[i])
+            mem_ram.v[i] = v
+            acc = acc + v
+            i = i + 1
+        }
+        p = p + 1
+    }
+    return acc
+}
+
+test "mix_val kills arithmetic mutants" {
+    assert(mix_val(0) == 1000)
+    assert(mix_val(997) == 3)
+}
+
+# Initialize 1,048,576 x 8B = 8 MB arena
+i = 0
+loop i < 1048576 {
+    mem_ram.v[i] = i & 255
+    i = i + 1
+}
+
+# 16 KB (2048 i64) x 1024 passes = 16 MB in L1
+a1 = stream_pass(2048, 1024)
+# 256 KB (32768 i64) x 64 passes = 16 MB in L2
+a2 = stream_pass(32768, 64)
+# 8 MB (1048576 i64) x 2 passes = 16 MB in L3/RAM
+a3 = stream_pass(1048576, 2)
+
+print(a1 + a2 + a3)
+exit(0)

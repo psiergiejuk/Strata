@@ -1263,6 +1263,28 @@ def lower(ir: dict[str, Any], *, test_mode: bool = False, debug: bool = False, b
                     }
                 )
                 continue
+            if s["node"] == "LoopStmt":
+                sp = copy_span(s["span"])
+                cond_l = _lower_expr(s["cond"], cur_env, fn_sigs, cur_tables)
+                body_l = _expand_struct_stmts(
+                    s["body"],
+                    dict(cur_env),
+                    cur_tables,
+                    forbid=forbid,
+                    cur_ret_type=cur_ret_type,
+                    cur_fn_name=cur_fn_name,
+                )
+                res.append(
+                    {
+                        "node": "LoopStmt",
+                        "layer": "core3",
+                        "span": sp,
+                        "tags": copy_tags(s["tags"]),
+                        "cond": cond_l,
+                        "body": body_l,
+                    }
+                )
+                continue
             if s["node"] == "ReturnStmt" and debug and s["value"].get("node") == "ResultErrExpr":
                 sp = copy_span(s["span"])
                 res.append(_make_stderr_trace(f"[trace] Err(...) at {sp['file']}:{sp['line']} in fn {cur_fn_name}\n", sp))

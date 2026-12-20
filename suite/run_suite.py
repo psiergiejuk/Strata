@@ -1,0 +1,170 @@
+#!/usr/bin/env python3
+"""STRATA Suite Runner — measures Performance (P), Capability (C), and Quality (Q)
+across `suite/performance/*` projects against C (gcc -O0/-O2) and Rust (rustc -O).
+
+Emits:
+  - Markdown summary table on stdout
+  - Structured JSON report in `suite/reports/latest.json`
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import platform
+import shutil
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Any
+
+SUITE_DIR = Path(__file__).resolve().parent
+ROOT_DIR = SUITE_DIR.parent
+REPORTS_DIR = SUITE_DIR / "reports"
+
+
+def _cli_env() -> dict[str, str]:
+    env = dict(os.environ)
+    src = str(ROOT_DIR / "src")
+    env["PYTHONPATH"] = f"{src}:{env['PYTHONPATH']}" if env.get("PYTHONPATH") else src
+    return env
+
+
+def _run_strata(*args: str, cwd: Path) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, "-m", "strata.cli", *args],
+        cwd=cwd,
+        env=_cli_env(),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def _measure(cmd: list[str], warmup: int = 2, runs: int = 7) -> tuple[str, float, float]:
+    out = ""
+    for _ in range(warmup):
+        r = subprocess.run(cmd, capture_output=True, text=True, check=True)
+        out = r.stdout.strip()
+    times: list[float] = []
+    for _ in range(runs):
+        t0 = time.perf_counter()
+        r = subprocess.run(cmd, capture_output=True, text=True, check=True)
+        dt = (time.perf_counter() - t0) * 1000.0
+        assert r.stdout.strip() == out
+        times.append(dt)
+    times.sort()
+    med = statistics.median(times)
+    p95 = times[min(len(times) - 1, int(len(times) * 0.95))]
+    return out, round(med, 2), round(p95, 2)
+
+
+def run_project(proj_dir: Path) -> dict[str, Any]:
+    name = proj_dir.name
+    # 1. Quality: strata test --json (native tests + @mutate) & strata verify --json (W^X, contracts, reproducible SHA-256)
+    t_res = _run_strata("test", "--json", cwd=proj_dir)
+    if t_res.returncode != 0:
+        raise RuntimeError(f"[{name}] strata test failed:\n{t_res.stdout}\n{t_res.stderr}")
+    t_json = json.loads(t_res.stdout)
+
+    v_res = _run_strata("verify", "--json", cwd=proj_dir)
+    if v_res.returncode != 0:
+        raise RuntimeError(f"[{name}] strata verify failed:\n{v_res.stdout}\n{v_res.stderr}")
+    v_json = json.loads(v_res.stdout)
+
+    # 2. Build STRATA + reference C/Rust in temp dir
+    results: dict[str, dict[str, Any]] = {}
+    with tempfile.TemporaryDirectory() as tmp_s:
+        tmp = Path(tmp_s)
+        s_bin = tmp / f"{name}_strata"
+        b_res = _run_strata("build", "--json", "-o", str(s_bin), cwd=proj_dir)
+        assert b_res.returncode == 0, b_res.stdout + b_res.stderr
+        s_out, s_med, s_p95 = _measure([str(s_bin)])
+        results["strata"] = {
+            "median_ms": s_med,
+            "p95_ms": s_p95,
+            "bytes": s_bin.stat().st_size,
+            "checksum": s_out,
+        }
+
+        ref_c = proj_dir / "ref.c"
+        if ref_c.exists() and shutil.which("gcc"):
+            for opt in ("O0", "O2"):
+                c_bin = tmp / f"{name}_c_{opt}"
+                subprocess.run(["gcc", f"-{opt}", str(ref_c), "-o", str(c_bin)], check=True)
+                c_out, c_med, c_p95 = _measure([str(c_bin)])
+                assert c_out == s_out, f"[{name}] C -{opt} checksum mismatch: {c_out} != {s_out}"
+                results[f"c_{opt}"] = {
+                    "median_ms": c_med,
+                    "p95_ms": c_p95,
+                    "bytes": c_bin.stat().st_size,
+                    "checksum": c_out,
+                }
+
+        ref_rs = proj_dir / "ref.rs"
+        if ref_rs.exists() and shutil.which("rustc"):
+            rs_bin = tmp / f"{name}_rs_O2"
+            subprocess.run(["rustc", "-O", str(ref_rs), "-o", str(rs_bin)], check=True)
+            rs_out, rs_med, rs_p95 = _measure([str(rs_bin)])
+            assert rs_out == s_out, f"[{name}] Rust -O checksum mismatch: {rs_out} != {s_out}"
+            results["rust_O"] = {
+                "median_ms": rs_med,
+                "p95_ms": rs_p95,
+                "bytes": rs_bin.stat().st_size,
+                "checksum": rs_out,
+            }
+
+    return {
+        "project": name,
+        "checksum": results["strata"]["checksum"],
+        "quality": {
+            "tests_passed": t_json["tests"]["passed"],
+            "mutations": t_json["mutations"],
+            "wx_ok": v_json["wx_elf64"]["passed"],
+            "reproducible": v_json["reproducible"]["passed"],
+            "simd_vectorized": v_json["simd"]["vectorized"],
+        },
+        "performance": results,
+    }
+
+
+def main() -> int:
+    perf_root = SUITE_DIR / "performance"
+    projects = sorted(p for p in perf_root.iterdir() if p.is_dir() and (p / "strata.toml").exists())
+    report: dict[str, Any] = {
+        "schema_version": "1.0",
+        "host": {
+            "system": platform.system(),
+            "machine": platform.machine(),
+            "python": platform.python_version(),
+        },
+        "projects": [],
+    }
+
+    print("| Project | STRATA (ms / B) | C -O0 (ms) | C -O2 (ms) | Rust -O (ms) | Quality (Tests / @mutate / W^X / SIMD) |")
+    print("|---|---:|---:|---:|---:|---|")
+    for proj in projects:
+        res = run_project(proj)
+        report["projects"].append(res)
+        p = res["performance"]
+        q = res["quality"]
+        s = p["strata"]
+        c0 = f"{p['c_O0']['median_ms']:.2f}" if "c_O0" in p else "—"
+        c2 = f"{p['c_O2']['median_ms']:.2f}" if "c_O2" in p else "—"
+        rs = f"{p['rust_O']['median_ms']:.2f}" if "rust_O" in p else "—"
+        mut_s = f"{q['mutations'][0]['mutation_score']:.0f}%" if q["mutations"] else "—"
+        print(
+            f"| `{res['project']}` | **{s['median_ms']:.2f} ms** ({s['bytes']} B) | {c0} | {c2} | {rs} | "
+            f"{q['tests_passed']} PASS / {mut_s} / W^X={'OK' if q['wx_ok'] else 'FAIL'} / SIMD={q['simd_vectorized']} |"
+        )
+
+    REPORTS_DIR.mkdir(parents=True, exist_ok=True)
+    (REPORTS_DIR / "latest.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

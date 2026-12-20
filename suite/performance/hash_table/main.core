@@ -1,0 +1,89 @@
+//! STRATA Performance Suite P07: Zero-Malloc Arena Open-Addressing Hash Table
+//! 131,072 slots, 60,000 inserts + 300,000 lookups with Option<i64> return API.
+
+table ht[131072] {
+    key: i64
+    val: i64
+    used: i64
+}
+
+@mutate(100)
+@pure
+@no_alloc
+fn hash_slot(k: i64, mask: i64) -> i64 {
+    h = (k * 2654435761) ^ (k >> 7)
+    return h & mask
+}
+
+@no_alloc
+fn ht_insert(k: i64, v: i64) -> i64 {
+    mask = 131071
+    slot = hash_slot(k, mask)
+    loop ht.used[slot] != 0 {
+        if ht.key[slot] == k {
+            ht.val[slot] = v
+            return 1
+        }
+        slot = (slot + 1) & mask
+    }
+    ht.key[slot] = k
+    ht.val[slot] = v
+    ht.used[slot] = 1
+    return 1
+}
+
+@no_alloc
+fn ht_get(k: i64) -> Option<i64> {
+    mask = 131071
+    slot = hash_slot(k, mask)
+    loop ht.used[slot] != 0 {
+        if ht.key[slot] == k {
+            return Some(ht.val[slot])
+        }
+        slot = (slot + 1) & mask
+    }
+    return None
+}
+
+test "hash_slot kills arithmetic mutants" {
+    assert(hash_slot(0, 1023) == 0)
+    assert(hash_slot(1, 1023) == (2654435761 & 1023))
+    assert(hash_slot(256, 1023) == (((256 * 2654435761) ^ 2) & 1023))
+}
+
+test "hash table insert and Option<i64> lookup" {
+    ht_insert(101, 555)
+    found = 0
+    match ht_get(101) {
+        Some(v) { found = v }
+        None { found = -1 }
+    }
+    assert(found == 555)
+    miss = 0
+    match ht_get(999999) {
+        Some(v) { miss = v }
+        None { miss = -1 }
+    }
+    assert(miss == -1)
+}
+
+# Insert 60,000 keys
+i = 1
+loop i <= 60000 {
+    ht_insert(i * 3, i * 7)
+    i = i + 1
+}
+
+# Perform 300,000 lookups (mix of hits and misses)
+acc = 0
+q = 1
+loop q <= 300000 {
+    k = (q & 65535) * 3
+    match ht_get(k) {
+        Some(v) { acc = acc + v }
+        None { acc = acc + 1 }
+    }
+    q = q + 1
+}
+print(acc)
+exit(0)
