@@ -32,6 +32,29 @@ def _resolve_module_file(parts: list[str], base_dir: Path | None, span: dict[str
     )
 
 
+def _collect_local_bindings(stmts: list[dict[str, Any]], out: set[str]) -> None:
+    for st in stmts:
+        nd = st.get("node")
+        if nd == "AssignStmt" and isinstance(st.get("name"), str):
+            out.add(st["name"])
+        elif nd == "ForStmt":
+            if isinstance(st.get("var"), str):
+                out.add(st["var"])
+            _collect_local_bindings(st.get("body", []), out)
+        elif nd == "LoopStmt":
+            _collect_local_bindings(st.get("body", []), out)
+        elif nd == "IfStmt":
+            _collect_local_bindings(st.get("then_body", []), out)
+            _collect_local_bindings(st.get("else_body", []), out)
+        elif nd == "MatchResultStmt":
+            if isinstance(st.get("ok_var"), str):
+                out.add(st["ok_var"])
+            if isinstance(st.get("err_var"), str):
+                out.add(st["err_var"])
+            _collect_local_bindings(st.get("ok_body", []), out)
+            _collect_local_bindings(st.get("err_body", []), out)
+
+
 def _rewrite_calls(
     node: Any,
     *,
@@ -39,6 +62,8 @@ def _rewrite_calls(
     local_fns: set[str],
     local_arenas: set[str],
     imported_aliases: dict[str, str],
+    mod_exports: dict[str, set[str] | None],
+    bound_locals: set[str] | None = None,
 ) -> None:
     if isinstance(node, list):
         for item in node:
@@ -48,15 +73,30 @@ def _rewrite_calls(
                 local_fns=local_fns,
                 local_arenas=local_arenas,
                 imported_aliases=imported_aliases,
+                mod_exports=mod_exports,
+                bound_locals=bound_locals,
             )
         return
     if not isinstance(node, dict):
         return
 
+    # Track function-local variable bindings so local vars shadowing a module arena aren't rewritten
+    if node.get("node") == "FnDef":
+        fn_locals: set[str] = {p["name"] for p in node.get("params", [])}
+        _collect_local_bindings(node.get("body", []), fn_locals)
+        bound_locals = fn_locals
+
     if local_prefix is not None and local_arenas:
-        for key in ("table", "buf", "var"):
+        for key in ("table", "buf"):
             if key in node and isinstance(node[key], str) and node[key] in local_arenas:
                 node[key] = f"{local_prefix}__{node[key]}"
+        if (
+            "var" in node
+            and isinstance(node["var"], str)
+            and node["var"] in local_arenas
+            and (bound_locals is None or node["var"] not in bound_locals)
+        ):
+            node["var"] = f"{local_prefix}__{node['var']}"
 
     if node.get("node") == "MockScope":
         for b in node.get("bindings", []):
@@ -83,7 +123,15 @@ def _rewrite_calls(
                     span=Span.from_dict(node["span"]),
                     layer="core4",
                 )
-            node["callee"] = f"{imported_aliases[mod]}__{node['callee']}"
+            target_prefix = imported_aliases[mod]
+            pub_set = mod_exports.get(target_prefix)
+            if pub_set is not None and node["callee"] not in pub_set:
+                raise ModuleError(
+                    f"Function '{node['callee']}' in module '{mod}' is private (mark it 'pub fn' to export)",
+                    span=Span.from_dict(node["span"]),
+                    layer="core4",
+                )
+            node["callee"] = f"{target_prefix}__{node['callee']}"
         elif local_prefix is not None and node["callee"] in local_fns:
             node["callee"] = f"{local_prefix}__{node['callee']}"
 
@@ -95,18 +143,36 @@ def _rewrite_calls(
                 local_fns=local_fns,
                 local_arenas=local_arenas,
                 imported_aliases=imported_aliases,
+                mod_exports=mod_exports,
+                bound_locals=bound_locals,
             )
 
 
 def resolve_imports(program: dict[str, Any], *, base_dir: Path | None = None) -> dict[str, Any]:
-    """Recursively load imported `.core` modules and merge their functions and arenas into `program`."""
+    """Recursively load imported `.core` modules and merge their functions, arenas, structs, enums, and consts."""
     if not program.get("imports"):
         return program
 
     out = copy.deepcopy(program)
     merged_functions: list[dict[str, Any]] = []
-    merged_arenas: list[dict[str, Any]] = []
+    merged_decls: list[dict[str, Any]] = []
     loaded_cache: dict[Path, str] = {}
+    used_prefixes: set[str] = set()
+    # Maps module prefix -> set of exported pub fn names (or None if module has no pub fn -> all exported)
+    mod_exports: dict[str, set[str] | None] = {}
+
+    def _alloc_prefix(parts: list[str], mod_path: Path) -> str:
+        if mod_path in loaded_cache:
+            return loaded_cache[mod_path]
+        # Use `__` separator so `a_b.core` ("a_b") and `a/b.core` ("a__b") never collide!
+        base = "__".join(parts)
+        cand = base
+        idx = 2
+        while cand in used_prefixes:
+            cand = f"{base}__{idx}"
+            idx += 1
+        used_prefixes.add(cand)
+        return cand
 
     def _load_module(mod_path: Path, prefix: str, stack: list[Path], span: dict[str, Any]) -> None:
         if mod_path in stack:
@@ -125,19 +191,25 @@ def resolve_imports(program: dict[str, Any], *, base_dir: Path | None = None) ->
         sub_aliases: dict[str, str] = {}
         for imp in mod_ir.get("imports", []):
             sub_file = _resolve_module_file(imp["path"], mod_path.parent, imp["span"])
-            sub_prefix = loaded_cache.get(sub_file, "_".join(imp["path"]))
+            sub_prefix = _alloc_prefix(imp["path"], sub_file)
             _load_module(sub_file, sub_prefix, [*stack, mod_path], imp["span"])
             sub_aliases[imp["alias"]] = loaded_cache[sub_file]
 
         local_arenas: set[str] = set()
         for stmt in mod_ir.get("body", []):
-            if stmt.get("node") in ("TableDecl", "BufDecl"):
+            nd = stmt.get("node")
+            if nd in ("TableDecl", "BufDecl"):
                 local_arenas.add(stmt["name"])
                 arena_copy = copy.deepcopy(stmt)
                 arena_copy["name"] = f"{prefix}__{stmt['name']}"
-                merged_arenas.append(arena_copy)
+                merged_decls.append(arena_copy)
+            elif nd in ("ConstDecl", "StructDecl", "EnumDecl"):
+                merged_decls.append(copy.deepcopy(stmt))
 
         mod_fns = mod_ir.get("functions", [])
+        pub_names = {fn["name"] for fn in mod_fns if fn.get("is_pub")}
+        mod_exports[prefix] = pub_names if pub_names else None
+
         local_fn_names = {fn["name"] for fn in mod_fns}
         for fn in mod_fns:
             fn_copy = copy.deepcopy(fn)
@@ -147,6 +219,7 @@ def resolve_imports(program: dict[str, Any], *, base_dir: Path | None = None) ->
                 local_fns=local_fn_names,
                 local_arenas=local_arenas,
                 imported_aliases=sub_aliases,
+                mod_exports=mod_exports,
             )
             fn_copy["name"] = f"{prefix}__{fn['name']}"
             merged_functions.append(fn_copy)
@@ -154,7 +227,7 @@ def resolve_imports(program: dict[str, Any], *, base_dir: Path | None = None) ->
     top_aliases: dict[str, str] = {}
     for imp in out.pop("imports", []):
         mod_file = _resolve_module_file(imp["path"], base_dir, imp["span"])
-        prefix = loaded_cache.get(mod_file, "_".join(imp["path"]))
+        prefix = _alloc_prefix(imp["path"], mod_file)
         _load_module(mod_file, prefix, [], imp["span"])
         top_aliases[imp["alias"]] = loaded_cache[mod_file]
 
@@ -165,10 +238,11 @@ def resolve_imports(program: dict[str, Any], *, base_dir: Path | None = None) ->
         local_fns=set(),
         local_arenas=set(),
         imported_aliases=top_aliases,
+        mod_exports=mod_exports,
     )
 
     existing_fns = out.get("functions", [])
     out["functions"] = merged_functions + existing_fns
-    if merged_arenas:
-        out["body"] = merged_arenas + out.get("body", [])
+    if merged_decls:
+        out["body"] = merged_decls + out.get("body", [])
     return out
