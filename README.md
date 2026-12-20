@@ -10,7 +10,7 @@ Core 4 (Ergonomics & Tests) → Core 3 (Scoped Arenas) → Core 2 (Portable Anch
 
 👉 **New to STRATA?** Read the [Language Tutorial](docs/TUTORIAL.md), the frozen [Core 2 Memory & Execution Contract](docs/CORE2_CONTRACT.md), the [System Design & Roadmap](docs/ROADMAP.md), or [AGENTS.md](AGENTS.md) for AI coding agents.
 
-## Highlights (v0.5.0)
+## Highlights (v0.6.0)
 
 - **Stage 2 Self-Hosting Compiler (`compiler/stratac.core`) + 100% Zero-Python Toolchain (`tools/`):** a standalone compiler written in 100% pure STRATA (zero `libc`, unconditional W^X) that compiles itself to a **bit-for-bit identical fixed point** (`stratac2 == stratac3`), emits **both Linux ELF64 and Windows PE32+ (`--target windows-x86_64`)**, and supports `core1 fn`, `enum`, `Result<T, E>` + `?`, `struct` (SROA), `defer`, `test`/`assert`/`with mock` (`--test`), `import`, `match`/`case`, `[]u8` slices, `-g` bounds checks, AVX2 SIMD `table.count`/`sum`, hardware atomics, OS threads, SHM IPC, `print("x={x}")`, `--xray`, and `--json`. Paired with pure-STRATA [tools/strata_exec.core](tools/strata_exec.core) (`15 KB`, **50.6× faster** SUEF v1 loader/inspector) and [tools/strata_pack.core](tools/strata_pack.core) (`21 KB`, byte-identical SUEF v1 packer + RFC 4231 HMAC-SHA256 signer/verifier), STRATA builds, packs, signs, and executes universal Linux+Windows binaries with **zero Python**.
 - **Native Windows x64 PE32+ & 1-File SUEF v1 Universal Binaries (Linux + Windows):** compile directly from Linux to standalone Windows `.exe` (`--target windows-x86_64`), both targets (`--target all`), or a **single 1-file SUEF v1 Universal Executable** (`--target universal-x86_64`) that runs natively on Windows (outer W^X PE32+) and natively on Linux from RAM via `memfd_create` + `execveat` (zero-Python `/usr/local/bin/strata-exec` installed by `./scripts/install-binfmt.sh`).
@@ -24,7 +24,6 @@ Core 4 (Ergonomics & Tests) → Core 3 (Scoped Arenas) → Core 2 (Portable Anch
 - **Unconditional W^X & Effect Contracts:** zero `RWX` code paths in `elf64.py` and `pe64.py`; transitive `@no_alloc`, `@no_io`, `@no_syscall`, and `@pure` contracts checked at `Core 4 → Core 3`.
 - **Data-Oriented SoA/SIMD + Zero-Alloc Fusion:** `table sensors[N]` (`@layout(SoA)`/`@layout(AoS)`), 256-bit AVX2 `count`/`sum`, `min`/`max`, and single-pass fused `table.filter(c1 > c2).sum(c3)` with zero temporary allocations.
 - **Native Quality Engine, Verification & STRATA Shield:** built-in `test`/`assert`/`with mock`, doctests (`./strata doc`), native `benchmark "..."` (`./strata bench`, 0 B in production), `./strata verify [--json]` (Verification Report), `./strata build --protect` (W^X string obfuscation), and `./strata sign` / `verify-sig` (`HMAC-SHA256`).
-- **Agent-Ready Kit:** [AGENTS.md](AGENTS.md), [skills/strata/SKILL.md](skills/strata/SKILL.md), `./strata features` live JSON manifest, and `./strata check --json` machine-readable diagnostics.
 
 ## Quickstart
 
@@ -73,7 +72,7 @@ sha256sum /tmp/stratac1 /tmp/stratac2
 ./strata check --json examples/telemetry_engine.core
 ```
 
-## Benchmarks (v0.5.0)
+## Benchmarks (v0.6.0)
 
 Measured on Linux `x86_64` via `python3 benchmarks/run_benchmarks.py` (median of 3 runs, identical results verified across all languages):
 

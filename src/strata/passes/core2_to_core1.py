@@ -339,6 +339,21 @@ def _emit_load_var(
         )
 
 
+def _emit_load_table_base(
+    tname: str,
+    dst_reg: str,
+    var_regs: dict[str, str | int],
+    span: dict[str, Any],
+    tags: list[str],
+    instructions: list[dict[str, Any]],
+) -> None:
+    if tname not in var_regs:
+        instructions.append({"node": "MovSym", "layer": "core1", "dst": dst_reg, "symbol": f".global.arena_{tname}", "span": span, "tags": copy_tags(tags)})
+        instructions.append({"node": "LoadMem64", "layer": "core1", "dst": dst_reg, "addr": dst_reg, "span": copy_span(span), "tags": copy_tags(tags)})
+    else:
+        _emit_load_var(var_regs[tname], dst_reg, span, tags, instructions)
+
+
 def _emit_store_var(
     loc: str | int,
     src_reg: str,
@@ -544,16 +559,15 @@ def _emit_expr(
         assert state is not None
         simd = expr["simd"]
         state.simd_diagnostics.append(copy.deepcopy(simd))
-        base_reg = var_regs[expr["table"]]
         l_off, r_off, op = expr["left_offset"], expr["right_offset"], expr["op"]
         if op == "<":
             l_off, r_off, op = r_off, l_off, ">"
 
-        instructions.append({"node": "MovReg", "layer": "core1", "dst": "r8", "src": base_reg, "span": span, "tags": copy_tags(tags)})
+        _emit_load_table_base(expr["table"], "r8", var_regs, span, tags, instructions)
+        instructions.append({"node": "MovReg", "layer": "core1", "dst": "r9", "src": "r8", "span": copy_span(span), "tags": copy_tags(tags)})
         if l_off > 0:
             instructions.append({"node": "MovImm", "layer": "core1", "dst": "r10", "value": l_off, "span": copy_span(span), "tags": copy_tags(tags)})
             instructions.append({"node": "AddReg", "layer": "core1", "dst": "r8", "src": "r10", "span": copy_span(span), "tags": copy_tags(tags)})
-        instructions.append({"node": "MovReg", "layer": "core1", "dst": "r9", "src": base_reg, "span": copy_span(span), "tags": copy_tags(tags)})
         if r_off > 0:
             instructions.append({"node": "MovImm", "layer": "core1", "dst": "r10", "value": r_off, "span": copy_span(span), "tags": copy_tags(tags)})
             instructions.append({"node": "AddReg", "layer": "core1", "dst": "r9", "src": "r10", "span": copy_span(span), "tags": copy_tags(tags)})
@@ -617,9 +631,8 @@ def _emit_expr(
         assert state is not None
         simd = expr["simd"]
         state.simd_diagnostics.append(copy.deepcopy(simd))
-        base_reg = var_regs[expr["table"]]
         c_off = expr["col_offset"]
-        instructions.append({"node": "MovReg", "layer": "core1", "dst": "r8", "src": base_reg, "span": span, "tags": copy_tags(tags)})
+        _emit_load_table_base(expr["table"], "r8", var_regs, span, tags, instructions)
         if c_off > 0:
             instructions.append({"node": "MovImm", "layer": "core1", "dst": "r10", "value": c_off, "span": copy_span(span), "tags": copy_tags(tags)})
             instructions.append({"node": "AddReg", "layer": "core1", "dst": "r8", "src": "r10", "span": copy_span(span), "tags": copy_tags(tags)})
@@ -670,7 +683,6 @@ def _emit_expr(
 
     if kind in ("SoAMin", "SoAMax"):
         assert state is not None
-        base_reg = var_regs[expr["table"]]
         c_off = expr["col_offset"]
         stride = expr.get("stride", 8)
         rows = expr["rows"]
@@ -678,7 +690,7 @@ def _emit_expr(
         l_loop = f".L_ext_{lid}"
         l_skip = f".L_ext_skip_{lid}"
         # r8 = col ptr; rax = [r8] (initial min/max); r8 += stride; r10 = rows - 1
-        instructions.append({"node": "MovReg", "layer": "core1", "dst": "r8", "src": base_reg, "span": span, "tags": copy_tags(tags)})
+        _emit_load_table_base(expr["table"], "r8", var_regs, span, tags, instructions)
         if c_off > 0:
             instructions.append({"node": "MovImm", "layer": "core1", "dst": "r10", "value": c_off, "span": copy_span(span), "tags": copy_tags(tags)})
             instructions.append({"node": "AddReg", "layer": "core1", "dst": "r8", "src": "r10", "span": copy_span(span), "tags": copy_tags(tags)})
@@ -709,7 +721,6 @@ def _emit_expr(
     if kind == "SoAFilterSum":
         assert state is not None
         # Zero-allocation single-pass fused loop: sum(sum_col) where left_col op right_col
-        base_reg = var_regs[expr["table"]]
         l_off = expr["left_offset"]
         r_off = expr["right_offset"]
         s_off = expr["sum_offset"]
@@ -721,11 +732,11 @@ def _emit_expr(
         l_loop = f".L_fsum_{lid}"
         l_skip = f".L_fsum_skip_{lid}"
         # r8 = left ptr, r9 = right ptr, rsi = sum ptr, r10 = rows, rax = 0
+        _emit_load_table_base(expr["table"], "r8", var_regs, span, tags, instructions)
         instructions.extend(
             [
-                {"node": "MovReg", "layer": "core1", "dst": "r8", "src": base_reg, "span": span, "tags": copy_tags(tags)},
-                {"node": "MovReg", "layer": "core1", "dst": "r9", "src": base_reg, "span": copy_span(span), "tags": copy_tags(tags)},
-                {"node": "MovReg", "layer": "core1", "dst": "rsi", "src": base_reg, "span": copy_span(span), "tags": copy_tags(tags)},
+                {"node": "MovReg", "layer": "core1", "dst": "r9", "src": "r8", "span": copy_span(span), "tags": copy_tags(tags)},
+                {"node": "MovReg", "layer": "core1", "dst": "rsi", "src": "r8", "span": copy_span(span), "tags": copy_tags(tags)},
             ]
         )
         for reg_p, off_v in (("r8", l_off), ("r9", r_off), ("rsi", s_off)):

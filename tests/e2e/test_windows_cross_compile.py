@@ -28,7 +28,17 @@ def _run_wine(exe: Path, prefix: Path) -> subprocess.CompletedProcess[str] | Non
     env = dict(os.environ)
     env["WINEPREFIX"] = str(prefix)
     env["WINEDEBUG"] = "-all"
-    return subprocess.run([wine, str(exe)], env=env, capture_output=True, text=True, check=False, timeout=30)
+    env["WINEDLLOVERRIDES"] = "mscoree,mshtml="
+    out_file = exe.with_suffix(".stdout.txt")
+    err_file = exe.with_suffix(".stderr.txt")
+    with out_file.open("w", encoding="utf-8") as fout, err_file.open("w", encoding="utf-8") as ferr:
+        proc = subprocess.run([wine, str(exe)], env=env, stdout=fout, stderr=ferr, check=False, timeout=30)
+    return subprocess.CompletedProcess(
+        args=proc.args,
+        returncode=proc.returncode,
+        stdout=out_file.read_text(encoding="utf-8", errors="replace"),
+        stderr=err_file.read_text(encoding="utf-8", errors="replace"),
+    )
 
 
 def _run_cli(*args: str) -> subprocess.CompletedProcess[str]:
