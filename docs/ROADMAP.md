@@ -78,9 +78,9 @@ Before adding any new feature to STRATA, ask:
 - [ ] Channels / thread pool built on explicit arenas
 
 ### v0.8 — Optimizer, Hardware Awareness, Shield v2 & Ecosystem TODO
-- [x] Optimizer v1.1: Core 2 Constant Folding/Propagation, Algebraic Simplification, Strength Reduction, DCE, Direct & Additive TCO, Core 1 `CmpImm` & peephole (`src/strata/passes/optimizer.py`)
+- [x] Optimizer v1.2: Core 2 Function Inlining, Constant Folding/Propagation, Algebraic Simplification, Strength Reduction, DCE, Direct & Additive TCO, Global Arena Base Hoisting (LICM), leaf caller-saved `rdi`/`rsi` allocation, and Core 1 `CmpImm`/`CmpReg`/`AddReg` peepholes (`src/strata/passes/optimizer.py`, `core2_to_core1.py`)
 - [x] 15-Project STRATA Suite (`suite/`): Performance, Applications, Concurrency, Platform, Quality, GUI, and Toolchain/Agent benchmarks with `suite/run_suite.py`
-- [ ] Inlining + loop-aware register allocation + LICM (close the remaining `matmul`/`hash_table` gap vs `gcc -O2`)
+- [ ] General loop auto-vectorization + loop-aware register allocation (close the remaining `matmul`/`memory_bw` gap vs `gcc -O2` / `rustc -O`)
 - [ ] Runtime `CPUID` auto-dispatch (AVX2 fast path with automatic scalar fallback on older x86-64 CPUs)
 - [ ] Memory Layout Report in `strata xray` (struct/table byte size, stride, 64 B cache-line estimate, padding diagnostics)
 - [ ] Hardware security hardening: Intel CET (`endbr64` landing pads) alongside unconditional W^X / `NX_COMPAT`

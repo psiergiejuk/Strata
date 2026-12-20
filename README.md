@@ -104,11 +104,11 @@ Measured on Linux `x86_64` via `python3 suite/run_suite.py` (2 warmups + 7 measu
 
 | Workload | STRATA | C (`gcc -O0`) | C (`gcc -O2`) | Rust (`rustc -O`) | Binary Size (STRATA / C `-O2` / Rust `-O`) |
 |---|---:|---:|---:|---:|---:|
-| **`sorting`** (200K Heapsort) | **68.55 ms** | 95.71 ms | 31.29 ms | 65.81 ms | **1.3 KB** / 12.6 KB / 10.3 MB |
-| **`soa_vs_aos`** (2M rows, AVX2 `SIMD=2`) | **69.55 ms** | 75.90 ms | 48.22 ms | 62.20 ms | **871 B** / 12.7 KB / 10.3 MB |
-| **`memory_bw`** (L1/L2/RAM throughput) | **47.01 ms** | 57.05 ms | 18.73 ms | 10.55 ms | **777 B** / 12.6 KB / 10.3 MB |
-| **`hash_table`** (open addressing + `Option<i64>`) | **27.20 ms** | 19.58 ms | 13.64 ms | 9.13 ms | **1.2 KB** / 12.7 KB / 10.3 MB |
-| **`matmul`** (192×192 tiled 16×16) | **43.35 ms** | 33.37 ms | 12.48 ms | 8.60 ms | **1.6 KB** / 12.7 KB / 10.3 MB |
+| **`soa_vs_aos`** (2M rows, AVX2 `SIMD=2`) | **29.04 ms** | 36.52 ms | 26.53 ms | 27.40 ms | **844 B** / 12.7 KB / 10.3 MB |
+| **`memory_bw`** (L1/L2/RAM throughput) | **13.36 ms** | 26.46 ms | 7.93 ms | 6.89 ms | **729 B** / 12.6 KB / 10.3 MB |
+| **`sorting`** (200K Heapsort) | **34.76 ms** | 44.22 ms | 19.14 ms | 29.74 ms | **1.2 KB** / 12.6 KB / 10.3 MB |
+| **`hash_table`** (open addressing + `Option<i64>`) | **8.96 ms** | 7.85 ms | 4.66 ms | 4.60 ms | **1.2 KB** / 12.7 KB / 10.3 MB |
+| **`matmul`** (192×192 tiled 16×16) | **22.33 ms** | 18.10 ms | 5.78 ms | 4.66 ms | **1.5 KB** / 12.7 KB / 10.3 MB |
 
 All 5 workloads pass `@mutate(100)` mutation testing, unconditional W^X, and bit-for-bit reproducible ELF64 verification.
 
@@ -163,7 +163,7 @@ Core 4 (Ergonomics & Tests) → Core 3 (Scoped Arenas) → Core 2 (Portable Anch
 
 - **Stage 2 Self-Hosting Compiler (`compiler/stratac.core`) + 100% Zero-Python Toolchain (`tools/`):** a standalone compiler written in 100% pure STRATA (zero `libc`, unconditional W^X) that compiles itself to a **bit-for-bit identical fixed point** (`stratac2 == stratac3`), emits **both Linux ELF64 and Windows PE32+ (`--target windows-x86_64`)**, and supports `core1 fn`, `enum`, `Result<T, E>` + `?`, `struct` (SROA), `defer`, `test`/`assert`/`with mock` (`--test`), `import`, `match`/`case`, `[]u8` slices, `-g` bounds checks, AVX2 SIMD `table.count`/`sum`, hardware atomics, OS threads, SHM IPC, `print("x={x}")`, `--xray`, and `--json`. Paired with pure-STRATA [tools/strata_exec.core](tools/strata_exec.core) (`15 KB`, **50.6× faster** SUEF v1 loader/inspector) and [tools/strata_pack.core](tools/strata_pack.core) (`21 KB`, byte-identical SUEF v1 packer + RFC 4231 HMAC-SHA256 signer/verifier), STRATA builds, packs, signs, and executes universal Linux+Windows binaries with **zero Python**.
 - **1-File SUEF v1 Universal Binaries (Linux + Windows):** `--target universal-x86_64` produces a single file that is a valid W^X PE32+ executable on Windows and runs natively from RAM on Linux via `memfd_create` + `execveat` (`/usr/local/bin/strata-exec` installed by `./scripts/install-binfmt.sh`), with SHA-256 slice integrity (`./strata inspect --json`).
-- **Optimizer v1.1 (`src/strata/passes/optimizer.py`):** Core 2 Constant Folding/Propagation, Algebraic Simplification, Strength Reduction (`* 2^k → << k`), Dead Code Elimination, Direct & Additive Tail Call Optimization (TCO), plus Core 1 peephole (`CmpImm`, `push/pop` folding, frame-pointer omission, base-case shrink-wrapping) — automatically disabled in `-g` debug builds.
+- **Optimizer v1.2 (`src/strata/passes/optimizer.py` + `core2_to_core1.py`):** Core 2 Function Inlining (pure straight-line `i64` helpers), Constant Folding/Propagation, Algebraic Simplification, Strength Reduction (`* 2^k → << k`), Dead Code Elimination, Direct & Additive Tail Call Optimization (TCO), Global Arena Base Hoisting (LICM) + leaf-function caller-saved register allocation (`rdi`/`rsi`), and Core 1 peepholes (`CmpImm`, `CmpReg`/`AddReg` move folding, `push/pop` folding, frame-pointer omission, base-case shrink-wrapping) — automatically disabled in `-g` debug builds and `strata debug`.
 
 ### Native GUI, Concurrency & Lock-Free IPC
 
