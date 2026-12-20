@@ -9,16 +9,37 @@ from typing import Any
 from strata.frontend.parser import parse
 from strata.ir.span import ModuleError, Span
 
-# Built-in search root for `std.*` modules (repo root containing `std/`)
+# Built-in search roots for `std.*` modules (repo checkout + installed package fallback)
 _REPO_ROOT = Path(__file__).resolve().parents[3]
+_PKG_ROOT = Path(__file__).resolve().parents[1]
 
 
-def _resolve_module_file(parts: list[str], base_dir: Path | None, span: dict[str, Any]) -> Path:
-    rel = Path(*parts[:-1]) / f"{parts[-1]}.core" if len(parts) > 1 else Path(f"{parts[0]}.core")
+def _resolve_module_file(
+    parts: list[str],
+    base_dir: Path | None,
+    span: dict[str, Any],
+    dep_dirs: dict[str, Path] | None = None,
+) -> Path:
     candidates: list[Path] = []
+    if dep_dirs and parts[0] in dep_dirs:
+        dep_root = dep_dirs[parts[0]]
+        if len(parts) == 1:
+            candidates.extend(
+                [
+                    dep_root / "lib.core",
+                    dep_root / f"{parts[0]}.core",
+                    dep_root / "main.core",
+                ]
+            )
+        else:
+            sub_rel = Path(*parts[1:-1]) / f"{parts[-1]}.core" if len(parts) > 2 else Path(f"{parts[1]}.core")
+            candidates.append(dep_root / sub_rel)
+
+    rel = Path(*parts[:-1]) / f"{parts[-1]}.core" if len(parts) > 1 else Path(f"{parts[0]}.core")
     if base_dir is not None:
         candidates.append(base_dir / rel)
     candidates.append(_REPO_ROOT / rel)
+    candidates.append(_PKG_ROOT / rel)
 
     for cand in candidates:
         if cand.is_file():
@@ -148,7 +169,12 @@ def _rewrite_calls(
             )
 
 
-def resolve_imports(program: dict[str, Any], *, base_dir: Path | None = None) -> dict[str, Any]:
+def resolve_imports(
+    program: dict[str, Any],
+    *,
+    base_dir: Path | None = None,
+    dep_dirs: dict[str, Path] | None = None,
+) -> dict[str, Any]:
     """Recursively load imported `.core` modules and merge their functions, arenas, structs, enums, and consts."""
     if not program.get("imports"):
         return program
@@ -190,7 +216,7 @@ def resolve_imports(program: dict[str, Any], *, base_dir: Path | None = None) ->
 
         sub_aliases: dict[str, str] = {}
         for imp in mod_ir.get("imports", []):
-            sub_file = _resolve_module_file(imp["path"], mod_path.parent, imp["span"])
+            sub_file = _resolve_module_file(imp["path"], mod_path.parent, imp["span"], dep_dirs=dep_dirs)
             sub_prefix = _alloc_prefix(imp["path"], sub_file)
             _load_module(sub_file, sub_prefix, [*stack, mod_path], imp["span"])
             sub_aliases[imp["alias"]] = loaded_cache[sub_file]
@@ -226,7 +252,7 @@ def resolve_imports(program: dict[str, Any], *, base_dir: Path | None = None) ->
 
     top_aliases: dict[str, str] = {}
     for imp in out.pop("imports", []):
-        mod_file = _resolve_module_file(imp["path"], base_dir, imp["span"])
+        mod_file = _resolve_module_file(imp["path"], base_dir, imp["span"], dep_dirs=dep_dirs)
         prefix = _alloc_prefix(imp["path"], mod_file)
         _load_module(mod_file, prefix, [], imp["span"])
         top_aliases[imp["alias"]] = loaded_cache[mod_file]
