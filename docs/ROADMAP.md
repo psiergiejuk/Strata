@@ -2,6 +2,12 @@
 
 This document defines the architectural boundaries of STRATA so the system stays **small, verifiable, and coherent** — never bloated.
 
+### Design Discipline (3 Mandatory Filter Questions)
+Before adding any new feature to STRATA, ask:
+1. **Must it really be part of the language syntax?**
+2. **Can it be built as a zero-bloat library on existing primitives?**
+3. **Does it complicate the compiler, ABI, or explicit memory model?**
+
 ---
 
 ## Architectural Boundaries
@@ -31,9 +37,11 @@ This document defines the architectural boundaries of STRATA so the system stays
 - [x] Native Windows x64 PE32+ cross-compilation (`build --target windows-x86_64`, zero LLVM/MinGW, `KERNEL32.dll` IAT, W^X)
 
 ### v0.6 — Type System, Modules & Linux+Windows Platform TODO
-- [ ] `Option<T>` (`Some(v)` / `None`) and tuples `(T1, T2)`
-- [ ] Explicit numeric casts (`as i64`, `as f64`, `as u8`)
-- [ ] Project manifest (`strata.toml`), explicit symbol exports (`pub fn`), module privacy
+- [x] `Option<T>` (`Some(v)` / `None` / `match` / `?`, zero-cost dual-register `(rax, rdx)` ABI)
+- [x] Project manifest (`strata.toml`) + project-aware CLI (`strata new` / `build` / `run` / `test` / `verify` / `clean`)
+- [x] Lightweight compile-time resource ownership (`@must_close` handle verification, 0 bytes runtime overhead)
+- [ ] Tuples `(T1, T2)` and explicit numeric casts (`as i64`, `as f64`, `as u8`)
+- [ ] Explicit symbol exports (`pub fn`) and module privacy
 - [x] **Platform Abstraction (Linux + Windows x86-64)**:
   - [x] Multi-DLL PE32+ IAT (`KERNEL32.dll`, `USER32.dll`, `GDI32.dll`, selective per-symbol imports)
   - [x] Full Windows x64 runtime parity (`VirtualFree`, string interpolation, `SysWriteSlice`, `SysSleepMs`, `SysMonotonicNs`, file I/O)

@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import hmac
 import json
+import shutil
 import stat
 import struct
 import subprocess
@@ -17,6 +18,7 @@ from strata.frontend.docs import inject_doctests, render_markdown
 from strata.interp.debugger import debug_core2
 from strata.ir.span import StrataError
 from strata.pipeline import compile_all_layers, compile_to_elf64
+from strata.project import StrataProject, load_project, render_default_manifest
 from strata.quality.mutator import run_annotated_mutations, run_mutation_testing
 from strata.xray.printer import render_layer, render_xray_all
 
@@ -26,14 +28,14 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("-v", "--version", action="version", version=f"strata {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_build = sub.add_parser("build", help="Compile a .core file to a native ELF64 binary")
-    p_build.add_argument("source", type=Path)
+    p_build = sub.add_parser("build", help="Compile a .core file (or strata.toml project) to a native binary")
+    p_build.add_argument("source", type=Path, nargs="?", default=None)
     p_build.add_argument(
         "-o",
         "--output",
         type=Path,
         default=None,
-        help="Output binary path (defaults to source path without .core extension)",
+        help="Output binary path (defaults to strata.toml build/ or source path without .core)",
     )
     p_build.add_argument(
         "-g",
@@ -49,55 +51,58 @@ def _build_parser() -> argparse.ArgumentParser:
     p_build.add_argument(
         "--target",
         choices=["linux-x86_64", "windows-x86_64", "universal-x86_64", "all"],
-        default="linux-x86_64",
-        help="Target OS/binary format (default: linux-x86_64)",
+        default=None,
+        help="Target OS/binary format (defaults to strata.toml or linux-x86_64)",
     )
     p_build.add_argument("--json", action="store_true", help="Emit build result and artifacts as JSON")
 
-    p_run = sub.add_parser("run", help="Compile and execute a .core file")
-    p_run.add_argument("source", type=Path)
+    p_run = sub.add_parser("run", help="Compile and execute a .core file (or strata.toml project)")
+    p_run.add_argument("source", type=Path, nargs="?", default=None)
 
-    p_check = sub.add_parser("check", help="Type-check and validate a .core file without emitting a binary")
-    p_check.add_argument("source", type=Path)
+    p_check = sub.add_parser("check", help="Type-check and validate a .core file (or strata.toml project)")
+    p_check.add_argument("source", type=Path, nargs="?", default=None)
     p_check.add_argument("--json", action="store_true", help="Emit machine-readable JSON diagnostics for AI agents")
 
     p_verify = sub.add_parser("verify", help="Run full STRATA Verification Report (W^X, contracts, SIMD, tests, SHA-256)")
-    p_verify.add_argument("source", type=Path)
+    p_verify.add_argument("source", type=Path, nargs="?", default=None)
     p_verify.add_argument("--json", action="store_true", help="Emit verification report as JSON")
 
     sub.add_parser("features", help="Print machine-readable JSON manifest of supported STRATA features and stdlib")
 
-    p_test = sub.add_parser("test", help="Compile and run native test blocks in a .core file")
-    p_test.add_argument("source", type=Path)
+    p_test = sub.add_parser("test", help="Compile and run native test blocks in a .core file (or strata.toml project)")
+    p_test.add_argument("source", type=Path, nargs="?", default=None)
     p_test.add_argument("--json", action="store_true", help="Emit test and @mutate results as JSON")
 
-    p_mutate = sub.add_parser("mutate", help="Run built-in AST mutation testing against a .core file's native tests")
-    p_mutate.add_argument("source", type=Path)
+    p_mutate = sub.add_parser("mutate", help="Run built-in AST mutation testing against a .core file (or strata.toml project)")
+    p_mutate.add_argument("source", type=Path, nargs="?", default=None)
     p_mutate.add_argument("--json", action="store_true", help="Emit mutation report as JSON")
     p_mutate.add_argument("--max", type=int, default=50, dest="max_mutants", help="Maximum number of mutants to test (default: 50)")
-    p_mutate.add_argument("--min-score", type=float, default=0.0, help="Fail with exit code 1 if mutation score is below this percentage")
+    p_mutate.add_argument("--min-score", type=float, default=None, help="Fail with exit code 1 if mutation score is below this percentage")
 
-    p_bench = sub.add_parser("bench", help="Compile and run native benchmark blocks in a .core file")
-    p_bench.add_argument("source", type=Path)
+    p_bench = sub.add_parser("bench", help="Compile and run native benchmark blocks in a .core file (or strata.toml project)")
+    p_bench.add_argument("source", type=Path, nargs="?", default=None)
     p_bench.add_argument("--json", action="store_true", help="Emit benchmark results as JSON")
 
     p_debug = sub.add_parser("debug", help="Launch interactive source-level debugger on a .core file")
-    p_debug.add_argument("source", type=Path)
+    p_debug.add_argument("source", type=Path, nargs="?", default=None)
 
     p_doc = sub.add_parser("doc", help="Generate Markdown documentation from /// and //! doc-comments")
-    p_doc.add_argument("source", type=Path)
+    p_doc.add_argument("source", type=Path, nargs="?", default=None)
 
-    p_new = sub.add_parser("new", help="Create a new STRATA project scaffold")
+    p_new = sub.add_parser("new", help="Create a new STRATA project scaffold with strata.toml")
     p_new.add_argument("name", type=Path, help="Project directory name")
 
+    p_clean = sub.add_parser("clean", help="Remove compiled build artifacts configured in strata.toml")
+    p_clean.add_argument("--json", action="store_true", help="Emit clean result as JSON")
+
     p_xray = sub.add_parser("xray", help="Inspect lowering across STRATA layers")
-    p_xray.add_argument("source", type=Path)
+    p_xray.add_argument("source", type=Path, nargs="?", default=None)
     p_xray.add_argument("--all", action="store_true", help="Render all layers Core 4 -> Core 0")
     p_xray.add_argument("--layer", choices=["core4", "core3", "core2", "core1", "core0"])
     p_xray.add_argument("--json", action="store_true", help="Emit X-Ray lowering & SIMD/Result summary as JSON")
 
     p_ir = sub.add_parser("ir", help="Dump JSON IR for a specific layer (or all layers)")
-    p_ir.add_argument("source", type=Path)
+    p_ir.add_argument("source", type=Path, nargs="?", default=None)
     p_ir.add_argument("--layer", choices=["core4", "core3", "core2", "core1", "core0"])
 
     p_sign = sub.add_parser("sign", help="Sign a compiled STRATA ELF64 binary with HMAC-SHA256 (.sig)")
@@ -215,7 +220,9 @@ def _build_features_manifest() -> dict[str, object]:
             "doc_comments_and_doctests": True,
             "inline_core1_asm": True,
             "generics": False,
-            "option_type": False,
+            "option_type": True,
+            "project_manifest_toml": True,
+            "resource_must_close": True,
             "tuples": False,
             "closures": False,
             "async_await": False,
@@ -420,19 +427,67 @@ def main(argv: list[str] | None = None) -> int:
             "exit(0)\n",
             encoding="utf-8",
         )
+        (proj_dir / "strata.toml").write_text(render_default_manifest(proj_name), encoding="utf-8")
         (proj_dir / "README.md").write_text(
             f"# {proj_name}\n\n"
             "```bash\n"
-            "strata run main.core\n"
-            "strata test main.core\n"
-            "strata build -g main.core -o app\n"
+            "strata run\n"
+            "strata test\n"
+            "strata build\n"
+            "strata verify\n"
+            "strata clean\n"
             "```\n",
             encoding="utf-8",
         )
-        sys.stdout.write(f"Created new STRATA project in {proj_dir}/\n")
+        sys.stdout.write(f"Created new STRATA project in {proj_dir}/ (with strata.toml)\n")
         return 0
 
-    src_path: Path = args.source
+    if args.command == "clean":
+        try:
+            proj = load_project()
+        except FileNotFoundError as err:
+            if args.json:
+                sys.stdout.write(json.dumps({"schema_version": SCHEMA_VERSION, "ok": False, "command": "clean", "error": str(err)}, indent=2) + "\n")
+            else:
+                sys.stderr.write(f"error: {err}\n")
+            return 1
+        removed = False
+        if proj.output_dir.exists():
+            shutil.rmtree(proj.output_dir)
+            removed = True
+        if args.json:
+            sys.stdout.write(
+                json.dumps(
+                    {
+                        "schema_version": SCHEMA_VERSION,
+                        "ok": True,
+                        "command": "clean",
+                        "output_dir": str(proj.output_dir),
+                        "removed": removed,
+                    },
+                    indent=2,
+                )
+                + "\n"
+            )
+        else:
+            sys.stdout.write(f"Cleaned {proj.output_dir}\n" if removed else f"Nothing to clean ({proj.output_dir} does not exist)\n")
+        return 0
+
+    active_project: StrataProject | None = None
+    if args.source is None:
+        try:
+            active_project = load_project()
+        except FileNotFoundError as err:
+            if getattr(args, "json", False):
+                sys.stdout.write(
+                    json.dumps({"schema_version": SCHEMA_VERSION, "ok": False, "command": args.command, "error": str(err)}, indent=2) + "\n"
+                )
+            else:
+                sys.stderr.write(f"error: {err}\n")
+            return 1
+        src_path = active_project.entry
+    else:
+        src_path = args.source
     if not src_path.exists():
         sys.stderr.write(f"error: source file not found: {src_path}\n")
         return 1
@@ -441,24 +496,33 @@ def main(argv: list[str] | None = None) -> int:
     try:
         src_dir = src_path.resolve().parent
         if args.command == "build":
-            if args.target == "all":
-                base_out: Path = args.output if args.output is not None else src_path.with_suffix("")
+            eff_target = args.target if args.target is not None else (active_project.target if active_project else "linux-x86_64")
+            eff_debug = bool(args.debug or (active_project.debug if active_project else False))
+            eff_protect = bool(args.protect or (active_project.protect if active_project else False))
+            if eff_target == "all":
+                if args.output is not None:
+                    base_out: Path = args.output
+                elif active_project is not None:
+                    active_project.output_dir.mkdir(parents=True, exist_ok=True)
+                    base_out = active_project.output_dir / active_project.name
+                else:
+                    base_out = src_path.with_suffix("")
                 lin_path = base_out.with_suffix("") if base_out.suffix == ".exe" else base_out
                 win_path = lin_path.with_suffix(".exe")
                 lin_bin = compile_to_elf64(
                     source,
                     filename=src_path.name,
                     base_dir=src_dir,
-                    debug=args.debug,
-                    protect=args.protect,
+                    debug=eff_debug,
+                    protect=eff_protect,
                     target="linux-x86_64",
                 )
                 win_bin = compile_to_elf64(
                     source,
                     filename=src_path.name,
                     base_dir=src_dir,
-                    debug=args.debug,
-                    protect=args.protect,
+                    debug=eff_debug,
+                    protect=eff_protect,
                     target="windows-x86_64",
                 )
                 lin_path.write_bytes(lin_bin)
@@ -499,16 +563,22 @@ def main(argv: list[str] | None = None) -> int:
                 source,
                 filename=src_path.name,
                 base_dir=src_dir,
-                debug=args.debug,
-                protect=args.protect,
-                target=args.target,
+                debug=eff_debug,
+                protect=eff_protect,
+                target=eff_target,
             )
-            default_out = (
-                src_path.with_suffix(".exe")
-                if args.target in ("windows-x86_64", "universal-x86_64")
-                else src_path.with_suffix("")
-            )
-            out_path: Path = args.output if args.output is not None else default_out
+            if args.output is not None:
+                out_path: Path = args.output
+            elif active_project is not None:
+                active_project.output_dir.mkdir(parents=True, exist_ok=True)
+                ext = ".exe" if eff_target in ("windows-x86_64", "universal-x86_64") else ""
+                out_path = active_project.output_dir / f"{active_project.name}{ext}"
+            else:
+                out_path = (
+                    src_path.with_suffix(".exe")
+                    if eff_target in ("windows-x86_64", "universal-x86_64")
+                    else src_path.with_suffix("")
+                )
             out_path.write_bytes(elf)
             out_path.chmod(out_path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
             if args.json:
@@ -519,11 +589,11 @@ def main(argv: list[str] | None = None) -> int:
                             "ok": True,
                             "command": "build",
                             "source": src_path.name,
-                            "target": args.target,
+                            "target": eff_target,
                             "artifacts": [
                                 {
                                     "path": str(out_path),
-                                    "target": args.target,
+                                    "target": eff_target,
                                     "bytes": len(elf),
                                     "sha256": hashlib.sha256(elf).hexdigest(),
                                 }
@@ -737,10 +807,15 @@ def main(argv: list[str] | None = None) -> int:
                 else:
                     sys.stderr.write(f"error: {err}\n")
                 return 1
+            eff_min_score = (
+                args.min_score
+                if args.min_score is not None
+                else (active_project.min_mutate_score if active_project else 0.0)
+            )
             if args.json:
                 json_report = {
                     "schema_version": SCHEMA_VERSION,
-                    "ok": report["mutation_score"] >= args.min_score,
+                    "ok": report["mutation_score"] >= eff_min_score,
                     "command": "mutate",
                     **report,
                 }
@@ -758,7 +833,7 @@ def main(argv: list[str] | None = None) -> int:
                         f"  [SURVIVED #{s['id']}] {report['file']}:{s['line']}:{s['column']} "
                         f"in fn {s['function']}: {s['kind']} '{s['original']}' -> '{s['mutated']}'\n"
                     )
-            return 0 if report["mutation_score"] >= args.min_score else 1
+            return 0 if report["mutation_score"] >= eff_min_score else 1
 
         if args.command == "bench":
             elf = compile_to_elf64(source, filename=src_path.name, base_dir=src_dir, bench_mode=True)
