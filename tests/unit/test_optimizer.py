@@ -99,3 +99,51 @@ def test_additive_tco_and_core1_peephole_on_fib(tmp_path: Path):
     res = _run_src(tmp_path, src, "fib20")
     assert res.returncode == 0, res.stderr
     assert res.stdout.strip() == "6765"
+
+
+def test_function_inlining_and_global_arena_hoisting(tmp_path: Path):
+    src = (
+        "table arr[16] {\n"
+        "    v: i64\n"
+        "}\n"
+        "fn mix(x: i64) -> i64 {\n"
+        "    t = x ^ 997\n"
+        "    return t + 3\n"
+        "}\n"
+        "fn run_loop(n: i64) -> i64 {\n"
+        "    acc = 0\n"
+        "    i = 0\n"
+        "    loop i < n {\n"
+        "        v = mix(arr.v[i])\n"
+        "        arr.v[i] = v\n"
+        "        acc = acc + v\n"
+        "        i = i + 1\n"
+        "    }\n"
+        "    return acc\n"
+        "}\n"
+        "i = 0\n"
+        "loop i < 16 {\n"
+        "    arr.v[i] = i\n"
+        "    i = i + 1\n"
+        "}\n"
+        "print(run_loop(16))\n"
+        "exit(0)\n"
+    )
+    layers = compile_all_layers(src, filename="opt_v12.core")
+    insns = layers["core1"]["instructions"]
+    fn_start = next(idx for idx, i in enumerate(insns) if i["node"] == "Label" and i["name"] == ".L_fn_run_loop")
+    fn_end = next(idx for idx, i in enumerate(insns[fn_start + 1 :], fn_start + 1) if i["node"] == "Label" and i["name"] == ".L_fn_run_loop_epilogue")
+    fn_insns = insns[fn_start:fn_end]
+    # 1. mix() was inlined -> zero Call instructions inside run_loop
+    assert not any(i["node"] == "Call" for i in fn_insns)
+    # 2. Global arena base hoisted ONCE before loop -> only 1 MovSym(.global.arena_arr)
+    arena_loads = [i for i in fn_insns if i["node"] == "MovSym" and i.get("symbol") == ".global.arena_arr"]
+    assert len(arena_loads) == 1
+    # 3. Leaf register allocation + frame-pointer omission -> zero PushReg(rbp)
+    assert not any(i["node"] == "PushReg" and i.get("reg") == "rbp" for i in fn_insns)
+
+    res = _run_src(tmp_path, src, "opt_v12")
+    assert res.returncode == 0, res.stderr
+    expected = sum((i ^ 997) + 3 for i in range(16))
+    assert res.stdout.strip() == str(expected)
+

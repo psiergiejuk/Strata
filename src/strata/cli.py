@@ -867,7 +867,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.command == "debug":
-            layers = compile_all_layers(source, filename=src_path.name, base_dir=src_dir)
+            layers = compile_all_layers(source, filename=src_path.name, base_dir=src_dir, debug=True, optimize=False)
             return debug_core2(layers["core2"], source, filename=src_path.name)
 
         if args.command == "xray":

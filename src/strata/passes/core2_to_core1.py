@@ -267,13 +267,54 @@ def _emit_win64_call(
     )
 
 
+_LEAF_SAFE_NODES = frozenset(
+    {
+        "VarStore",
+        "VarLoad",
+        "IntConst",
+        "BinOp",
+        "UnaryOp",
+        "CmpOp",
+        "IfStmt",
+        "LoopStmt",
+        "BreakStmt",
+        "ContinueStmt",
+        "ReturnStmt",
+        "SoALoad",
+        "SoAStore",
+        "LoadByte",
+        "StoreByte",
+    }
+)
+
+
+def _is_pure_leaf_body(obj: Any) -> bool:
+    """Return True if a Core 2 function body makes no calls/syscalls/bounds-checks and never clobbers rdi/rsi."""
+    if isinstance(obj, list):
+        return all(_is_pure_leaf_body(it) for it in obj)
+    if isinstance(obj, dict):
+        if "node" in obj:
+            if obj["node"] not in _LEAF_SAFE_NODES:
+                return False
+            if "bound" in obj:
+                return False
+        for k, v in obj.items():
+            if k in ("span", "tags"):
+                continue
+            if isinstance(v, (dict, list)) and not _is_pure_leaf_body(v):
+                return False
+    return True
+
+
 def _linear_scan_allocate(
     body: list[dict[str, Any]],
     param_names: list[str] | None = None,
+    extra_regs: tuple[str, ...] = (),
 ) -> tuple[dict[str, str | int], int]:
     """Assign Core 2 local variables to x86-64 registers or negative stack spill slots."""
     first_def: dict[str, int] = {}
     last_use: dict[str, int] = {}
+    param_set = set(param_names) if param_names else set()
 
     if param_names:
         for p in param_names:
@@ -293,11 +334,12 @@ def _linear_scan_allocate(
 
     intervals = sorted(
         ((first_def[name], last_use[name], name) for name in first_def),
-        key=lambda item: (item[0], item[1], item[2]),
+        key=lambda item: (item[0], 0 if item[2] in param_set else 1, item[1], item[2]),
     )
 
+    reg_pool = (*VAR_REG_POOL, *extra_regs)
     active: list[tuple[int, str, str]] = []
-    free_regs: list[str] = list(VAR_REG_POOL)
+    free_regs: list[str] = list(reg_pool)
     assigned: dict[str, str | int] = {}
     spill_count = 0
 
@@ -309,7 +351,7 @@ def _linear_scan_allocate(
             else:
                 still_active.append((a_end, a_reg, a_name))
         active = still_active
-        free_regs.sort(key=VAR_REG_POOL.index)
+        free_regs.sort(key=reg_pool.index)
 
         if free_regs:
             reg = free_regs.pop(0)
@@ -2211,11 +2253,44 @@ def _lower_fn_def(fn: dict[str, Any], state: _LowerState) -> None:
     epilogue_label = f".L_fn_{fn['name']}_epilogue"
 
     param_names = [p["name"] for p in fn["params"]]
-    fn_var_regs, spill_count = _linear_scan_allocate(fn["body"], param_names=param_names)
+    leaf_extra_regs: tuple[str, ...] = (
+        ("rdi", "rsi")
+        if len(param_names) <= len(VAR_REG_POOL)
+        and fn.get("return_type") == "i64"
+        and _is_pure_leaf_body(fn["body"])
+        else ()
+    )
+    fn_var_regs, spill_count = _linear_scan_allocate(
+        fn["body"], param_names=param_names, extra_regs=leaf_extra_regs
+    )
+    reg_pool = (*VAR_REG_POOL, *leaf_extra_regs)
+    used_all_regs = {v for v in fn_var_regs.values() if isinstance(v, str)}
     used_callee_saved = sorted(
-        {v for v in fn_var_regs.values() if isinstance(v, str)},
+        {v for v in used_all_regs if v in VAR_REG_POOL},
         key=VAR_REG_POOL.index,
     )
+    # Global Arena Base Hoisting (LICM): cache referenced global arena pointers
+    # in any unused registers once in the function prologue.
+    hoisted_arenas: list[tuple[str, str]] = []
+    if state.global_arenas:
+        fn_defs: set[str] = set()
+        fn_uses: set[str] = set()
+        for s in fn["body"]:
+            _collect_stmt_vars(s, fn_defs, fn_uses)
+        free_regs = [r for r in reg_pool if r not in used_all_regs]
+        for aname in sorted(state.global_arenas):
+            if not free_regs:
+                break
+            if aname in fn_uses and aname not in fn_var_regs:
+                reg = free_regs.pop(0)
+                fn_var_regs[aname] = reg
+                used_all_regs.add(reg)
+                hoisted_arenas.append((aname, reg))
+        if hoisted_arenas:
+            used_callee_saved = sorted(
+                {v for v in used_all_regs if v in VAR_REG_POOL},
+                key=VAR_REG_POOL.index,
+            )
     # Shift spill offsets below saved callee-saved registers
     if spill_count > 0:
         shift = len(used_callee_saved) * 8
@@ -2245,6 +2320,11 @@ def _lower_fn_def(fn: dict[str, Any], state: _LowerState) -> None:
             stack_off = 16 + (i - len(ARG_REGS)) * 8
             state.instructions.append({"node": "LoadFrame64", "layer": "core1", "dst": "rax", "offset": stack_off, "span": copy_span(span), "tags": copy_tags(tags)})
             _emit_store_var(fn_var_regs[pname], "rax", span, tags, state.instructions)
+
+    # Load hoisted global arena base pointers once per function call
+    for aname, reg in hoisted_arenas:
+        state.instructions.append({"node": "MovSym", "layer": "core1", "dst": reg, "symbol": f".global.arena_{aname}", "span": copy_span(span), "tags": copy_tags(tags)})
+        state.instructions.append({"node": "LoadMem64", "layer": "core1", "dst": reg, "addr": reg, "span": copy_span(span), "tags": copy_tags(tags)})
 
     # Lower function body with function-scoped register map & epilogue target
     prev_regs = state.var_regs

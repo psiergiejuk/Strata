@@ -100,7 +100,108 @@ def _fold_cmp(op: str, lv: int, rv: int) -> int | None:
     return None
 
 
-def _opt_expr(expr: dict[str, Any], consts: dict[str, int]) -> dict[str, Any]:
+def _ast_node_count(expr: dict[str, Any]) -> int:
+    kind = expr["node"]
+    if kind in ("IntConst", "FloatConst", "VarLoad"):
+        return 1
+    if kind == "UnaryOp":
+        return 1 + _ast_node_count(expr["operand"])
+    if kind in ("BinOp", "CmpOp"):
+        return 1 + _ast_node_count(expr["left"]) + _ast_node_count(expr["right"])
+    return 999
+
+
+def _is_inline_scalar_expr(expr: dict[str, Any], allowed_vars: set[str]) -> bool:
+    kind = expr["node"]
+    if kind == "IntConst":
+        return True
+    if kind == "VarLoad":
+        return expr.get("type") == "i64" and expr["name"] in allowed_vars
+    if kind == "UnaryOp":
+        return expr.get("type") == "i64" and _is_inline_scalar_expr(expr["operand"], allowed_vars)
+    if kind == "BinOp":
+        if expr.get("type") != "i64" or expr.get("op") in ("/", "%"):
+            return False
+        return _is_inline_scalar_expr(expr["left"], allowed_vars) and _is_inline_scalar_expr(expr["right"], allowed_vars)
+    if kind == "CmpOp":
+        if expr.get("operand_type") != "i64":
+            return False
+        return _is_inline_scalar_expr(expr["left"], allowed_vars) and _is_inline_scalar_expr(expr["right"], allowed_vars)
+    return False
+
+
+def _subst_expr(expr: dict[str, Any], mapping: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    kind = expr["node"]
+    if kind == "VarLoad" and expr["name"] in mapping:
+        return copy.deepcopy(mapping[expr["name"]])
+    if kind == "UnaryOp":
+        return {**expr, "operand": _subst_expr(expr["operand"], mapping)}
+    if kind in ("BinOp", "CmpOp"):
+        return {**expr, "left": _subst_expr(expr["left"], mapping), "right": _subst_expr(expr["right"], mapping)}
+    return copy.deepcopy(expr)
+
+
+def _count_var_uses(expr: dict[str, Any], counts: dict[str, int]) -> None:
+    kind = expr["node"]
+    if kind == "VarLoad":
+        name = expr["name"]
+        if name in counts:
+            counts[name] += 1
+    elif kind == "UnaryOp":
+        _count_var_uses(expr["operand"], counts)
+    elif kind in ("BinOp", "CmpOp"):
+        _count_var_uses(expr["left"], counts)
+        _count_var_uses(expr["right"], counts)
+
+
+def _build_inline_candidates(functions: list[dict[str, Any]]) -> dict[str, tuple[list[str], dict[str, Any], dict[str, int]]]:
+    """Identify small straight-line pure i64 functions safe for expression-level inlining."""
+    candidates: dict[str, tuple[list[str], dict[str, Any], dict[str, int]]] = {}
+    for fn in functions:
+        if fn.get("node") != "FnDef" or fn.get("return_type") != "i64":
+            continue
+        params = fn.get("params", [])
+        if any(p.get("type") != "i64" for p in params):
+            continue
+        body = fn.get("body", [])
+        if not body or len(body) > 5 or body[-1]["node"] != "ReturnStmt":
+            continue
+        param_names = [p["name"] for p in params]
+        param_set = set(param_names)
+        env: dict[str, dict[str, Any]] = {}
+        ok = True
+        for st in body[:-1]:
+            if st["node"] != "VarStore" or st.get("type") != "i64":
+                ok = False
+                break
+            val = st["value"]
+            if not _is_inline_scalar_expr(val, param_set | set(env.keys())):
+                ok = False
+                break
+            subst_val = _subst_expr(val, env)
+            if _ast_node_count(subst_val) > 25:
+                ok = False
+                break
+            env[st["name"]] = subst_val
+        if not ok:
+            continue
+        ret_val = body[-1]["value"]
+        if not _is_inline_scalar_expr(ret_val, param_set | set(env.keys())):
+            continue
+        inlined_ret = _subst_expr(ret_val, env)
+        if _ast_node_count(inlined_ret) > 30:
+            continue
+        uses = {p: 0 for p in param_names}
+        _count_var_uses(inlined_ret, uses)
+        candidates[fn["name"]] = (param_names, inlined_ret, uses)
+    return candidates
+
+
+def _opt_expr(
+    expr: dict[str, Any],
+    consts: dict[str, int],
+    inline_fns: dict[str, tuple[list[str], dict[str, Any], dict[str, int]]] | None = None,
+) -> dict[str, Any]:
     kind = expr["node"]
     if kind == "VarLoad":
         name = expr["name"]
@@ -109,7 +210,7 @@ def _opt_expr(expr: dict[str, Any], consts: dict[str, int]) -> dict[str, Any]:
         return expr
 
     if kind == "UnaryOp":
-        opnd = _opt_expr(expr["operand"], consts)
+        opnd = _opt_expr(expr["operand"], consts, inline_fns)
         expr = {**expr, "operand": opnd}
         if expr.get("op") == "-" and opnd["node"] == "IntConst":
             v = -opnd["value"]
@@ -118,8 +219,8 @@ def _opt_expr(expr: dict[str, Any], consts: dict[str, int]) -> dict[str, Any]:
         return expr
 
     if kind == "BinOp" and expr.get("type") == "i64":
-        left = _opt_expr(expr["left"], consts)
-        right = _opt_expr(expr["right"], consts)
+        left = _opt_expr(expr["left"], consts, inline_fns)
+        right = _opt_expr(expr["right"], consts, inline_fns)
         op = expr["op"]
         # 1. Constant folding
         if left["node"] == "IntConst" and right["node"] == "IntConst":
@@ -162,8 +263,8 @@ def _opt_expr(expr: dict[str, Any], consts: dict[str, int]) -> dict[str, Any]:
         return {**expr, "left": left, "right": right}
 
     if kind == "CmpOp":
-        left = _opt_expr(expr["left"], consts)
-        right = _opt_expr(expr["right"], consts)
+        left = _opt_expr(expr["left"], consts, inline_fns)
+        right = _opt_expr(expr["right"], consts, inline_fns)
         if expr.get("operand_type") == "i64" and left["node"] == "IntConst" and right["node"] == "IntConst":
             folded = _fold_cmp(expr["op"], left["value"], right["value"])
             if folded is not None:
@@ -171,25 +272,47 @@ def _opt_expr(expr: dict[str, Any], consts: dict[str, int]) -> dict[str, Any]:
         return {**expr, "left": left, "right": right}
 
     if kind == "CallExpr":
-        return {**expr, "args": [_opt_expr(a, consts) for a in expr["args"]]}
+        opt_args = [_opt_expr(a, consts, inline_fns) for a in expr["args"]]
+        callee = expr.get("callee")
+        if inline_fns and callee in inline_fns:
+            pnames, body_expr, uses = inline_fns[callee]
+            if len(opt_args) == len(pnames):
+                safe = True
+                for pname, arg in zip(pnames, opt_args):
+                    u = uses[pname]
+                    if u == 0 and not _is_pure_expr(arg):
+                        safe = False
+                        break
+                    if u > 1 and arg["node"] not in ("IntConst", "VarLoad"):
+                        safe = False
+                        break
+                if safe:
+                    mapping = dict(zip(pnames, opt_args))
+                    inlined = _subst_expr(body_expr, mapping)
+                    return _opt_expr(inlined, consts, None)
+        return {**expr, "args": opt_args}
 
     # Generic recursive optimization for remaining expression nodes
     out = dict(expr)
     for k, v in expr.items():
         if isinstance(v, dict) and "node" in v:
-            out[k] = _opt_expr(v, consts)
+            out[k] = _opt_expr(v, consts, inline_fns)
         elif isinstance(v, list):
-            out[k] = [_opt_expr(it, consts) if isinstance(it, dict) and "node" in it else it for it in v]
+            out[k] = [_opt_expr(it, consts, inline_fns) if isinstance(it, dict) and "node" in it else it for it in v]
     return out
 
 
-def _opt_stmts(stmts: list[dict[str, Any]], consts: dict[str, int] | None = None) -> list[dict[str, Any]]:
+def _opt_stmts(
+    stmts: list[dict[str, Any]],
+    consts: dict[str, int] | None = None,
+    inline_fns: dict[str, tuple[list[str], dict[str, Any], dict[str, int]]] | None = None,
+) -> list[dict[str, Any]]:
     env: dict[str, int] = consts if consts is not None else {}
     out: list[dict[str, Any]] = []
     for s in stmts:
         kind = s["node"]
         if kind == "VarStore":
-            val = _opt_expr(s["value"], env)
+            val = _opt_expr(s["value"], env, inline_fns)
             s2 = {**s, "value": val}
             name = s["name"]
             if s.get("type") == "i64" and val["node"] == "IntConst":
@@ -200,13 +323,13 @@ def _opt_stmts(stmts: list[dict[str, Any]], consts: dict[str, int] | None = None
             continue
 
         if kind == "IfStmt":
-            cond = _opt_expr(s["cond"], env)
+            cond = _opt_expr(s["cond"], env, inline_fns)
             if cond["node"] == "IntConst":
                 chosen = s["then_body"] if cond["value"] != 0 else s["else_body"]
-                out.extend(_opt_stmts(chosen, env))
+                out.extend(_opt_stmts(chosen, env, inline_fns))
                 continue
-            then_b = _opt_stmts(s["then_body"], dict(env))
-            else_b = _opt_stmts(s["else_body"], dict(env))
+            then_b = _opt_stmts(s["then_body"], dict(env), inline_fns)
+            else_b = _opt_stmts(s["else_body"], dict(env), inline_fns)
             # Any variable mutated inside either branch is no longer a known constant after the join
             env.clear()
             out.append({**s, "cond": cond, "then_body": then_b, "else_body": else_b})
@@ -215,10 +338,10 @@ def _opt_stmts(stmts: list[dict[str, Any]], consts: dict[str, int] | None = None
         if kind == "LoopStmt":
             # Condition may depend on loop-mutated vars -> clear env before evaluating loop
             env.clear()
-            cond = _opt_expr(s["cond"], {})
+            cond = _opt_expr(s["cond"], {}, inline_fns)
             if cond["node"] == "IntConst" and cond["value"] == 0:
                 continue
-            body = _opt_stmts(s["body"], {})
+            body = _opt_stmts(s["body"], {}, inline_fns)
             out.append({**s, "cond": cond, "body": body})
             continue
 
@@ -226,9 +349,9 @@ def _opt_stmts(stmts: list[dict[str, Any]], consts: dict[str, int] | None = None
         s2 = dict(s)
         for k, v in s.items():
             if isinstance(v, dict) and "node" in v:
-                s2[k] = _opt_expr(v, env)
+                s2[k] = _opt_expr(v, env, inline_fns)
             elif isinstance(v, list) and k not in ("tags",):
-                s2[k] = [_opt_expr(it, env) if isinstance(it, dict) and "node" in it else it for it in v]
+                s2[k] = [_opt_expr(it, env, inline_fns) if isinstance(it, dict) and "node" in it else it for it in v]
         # Calls or syscalls that write to memory/vars conservatively stay safe (scalars aren't aliased)
         if kind in ("SliceVarStore", "ArgvStore", "TableStore", "BufStore", "ResultStore"):
             if "name" in s:
@@ -451,11 +574,14 @@ def optimize_core2(ir: dict[str, Any]) -> dict[str, Any]:
     """Run Core 2 -> Core 2 optimization passes and validate resulting Core 2 IR."""
     validate_ir(ir, "core2")
     out = copy.deepcopy(ir)
-    out["body"] = _opt_stmts(out["body"])
+    inline_fns = _build_inline_candidates(out.get("functions", []))
+    out["body"] = _opt_stmts(out["body"], inline_fns=inline_fns)
     opt_fns: list[dict[str, Any]] = []
     for fn in out.get("functions", []):
         if fn.get("node") == "FnDef":
-            fn = {**fn, "body": _opt_stmts(fn["body"])}
+            # Exclude self from inline_fns to prevent any accidental self-inlining
+            fn_inline = {k: v for k, v in inline_fns.items() if k != fn["name"]}
+            fn = {**fn, "body": _opt_stmts(fn["body"], inline_fns=fn_inline)}
             fn = _tco_transform_fn(fn)
             opt_fns.append(fn)
         else:
@@ -525,7 +651,7 @@ def optimize_core1(ir: dict[str, Any]) -> dict[str, Any]:
             i += 4
             continue
 
-        # 3c. mov r8, X; mov r9, Y; add r8, r9; mov Y, r8 -> add Y, X (1 instruction!)
+        # 3c. mov r8, X; mov r9, Y; add r8, r9; mov X/Y, r8 -> add X, Y (or add Y, X) (4 insns -> 1!)
         if (
             kind == "MovReg"
             and cur["dst"] == "r8"
@@ -537,19 +663,48 @@ def optimize_core1(ir: dict[str, Any]) -> dict[str, Any]:
             and insns[i + 2]["src"] == "r9"
             and insns[i + 3]["node"] == "MovReg"
             and insns[i + 3]["src"] == "r8"
-            and insns[i + 3]["dst"] == insns[i + 1]["src"]
-            and insns[i + 3]["dst"] != cur["src"]
+            and insns[i + 3]["dst"] in (cur["src"], insns[i + 1]["src"])
         ):
+            dst_r = insns[i + 3]["dst"]
+            other_r = insns[i + 1]["src"] if dst_r == cur["src"] else cur["src"]
             out_insns.append(
                 {
                     "node": "AddReg",
                     "layer": "core1",
-                    "dst": insns[i + 3]["dst"],
-                    "src": cur["src"],
+                    "dst": dst_r,
+                    "src": other_r,
                     "span": copy_span(insns[i + 2]["span"]),
                     "tags": copy_tags(insns[i + 2]["tags"]),
                 }
             )
+            i += 4
+            continue
+
+        # 3c2. mov r8, a; mov r9, b; cmp r8, r9; jcc L -> cmp a, b; jcc L (4 insns -> 2!)
+        if (
+            kind == "MovReg"
+            and cur["dst"] == "r8"
+            and cur["src"] not in ("r8", "r9")
+            and i + 3 < n
+            and insns[i + 1]["node"] == "MovReg"
+            and insns[i + 1]["dst"] == "r9"
+            and insns[i + 1]["src"] not in ("r8", "r9")
+            and insns[i + 2]["node"] == "CmpReg"
+            and insns[i + 2]["left"] == "r8"
+            and insns[i + 2]["right"] == "r9"
+            and insns[i + 3]["node"] == "Jcc"
+        ):
+            out_insns.append(
+                {
+                    "node": "CmpReg",
+                    "layer": "core1",
+                    "left": cur["src"],
+                    "right": insns[i + 1]["src"],
+                    "span": copy_span(insns[i + 2]["span"]),
+                    "tags": copy_tags(insns[i + 2]["tags"]),
+                }
+            )
+            out_insns.append(insns[i + 3])
             i += 4
             continue
 
