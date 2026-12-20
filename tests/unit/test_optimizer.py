@@ -1,0 +1,96 @@
+from __future__ import annotations
+
+import subprocess
+from pathlib import Path
+
+from strata.backend.elf64 import emit_from_core0
+from strata.pipeline import compile_all_layers
+
+
+def _run_src(tmp_path: Path, src: str, name: str = "opt_test") -> subprocess.CompletedProcess[str]:
+    layers = compile_all_layers(src, filename=f"{name}.core")
+    exe = tmp_path / name
+    exe.write_bytes(emit_from_core0(layers["core0"]))
+    exe.chmod(0o755)
+    return subprocess.run([str(exe)], capture_output=True, text=True, check=False)
+
+
+def test_constant_folding_propagation_and_strength_reduction():
+    src = (
+        "fn scale(x: i64) -> i64 {\n"
+        "    a = 10 + 20 * 3\n"
+        "    b = x * 8\n"
+        "    return a + b + 0\n"
+        "}\n"
+        "exit(scale(5))\n"
+    )
+    layers = compile_all_layers(src, filename="cf.core")
+    fn = layers["core2"]["functions"][0]
+    # a = 70 (constant folded), b = x << 3 (strength reduced)
+    assert fn["body"][0]["value"]["node"] == "IntConst"
+    assert fn["body"][0]["value"]["value"] == 70
+    assert fn["body"][1]["value"]["node"] == "BinOp"
+    assert fn["body"][1]["value"]["op"] == "<<"
+    assert fn["body"][1]["value"]["right"]["value"] == 3
+
+
+def test_dead_code_elimination_and_debug_mode_bypass():
+    src = (
+        "fn f(x: i64) -> i64 {\n"
+        "    if 0 == 1 {\n"
+        "        return 999\n"
+        "    }\n"
+        "    return x + 1\n"
+        "    return 888\n"
+        "}\n"
+        "exit(f(41))\n"
+    )
+    opt_layers = compile_all_layers(src, filename="dce.core")
+    fn_opt = opt_layers["core2"]["functions"][0]
+    assert len(fn_opt["body"]) == 1
+    assert fn_opt["body"][0]["node"] == "ReturnStmt"
+
+    dbg_layers = compile_all_layers(src, filename="dce.core", debug=True)
+    fn_dbg = dbg_layers["core2"]["functions"][0]
+    assert fn_dbg["body"][0]["node"] == "IfStmt"
+
+
+def test_direct_tco_runs_million_deep_recursion_in_constant_stack(tmp_path: Path):
+    # Without TCO, 500,000 recursive calls would immediately blow the OS stack (SIGSEGV)!
+    src = (
+        "fn sum_tail(n: i64, acc: i64) -> i64 {\n"
+        "    if n <= 0 {\n"
+        "        return acc\n"
+        "    }\n"
+        "    return sum_tail(n - 1, acc + n)\n"
+        "}\n"
+        "print(sum_tail(500000, 0))\n"
+        "exit(0)\n"
+    )
+    res = _run_src(tmp_path, src, "tco_deep")
+    assert res.returncode == 0, res.stderr
+    assert res.stdout.strip() == "125000250000"
+
+
+def test_additive_tco_and_core1_peephole_on_fib(tmp_path: Path):
+    src = (
+        "fn fib(n: i64) -> i64 {\n"
+        "    if n <= 1 {\n"
+        "        return n\n"
+        "    }\n"
+        "    return fib(n - 1) + fib(n - 2)\n"
+        "}\n"
+        "print(fib(20))\n"
+        "exit(0)\n"
+    )
+    layers = compile_all_layers(src, filename="fib20.core")
+    fn_body = layers["core2"]["functions"][0]["body"]
+    assert any(s["node"] == "LoopStmt" for s in fn_body)
+    # Verify Core 1 peephole eliminated push rax; pop rdi pairs
+    insns = layers["core1"]["instructions"]
+    for a, b in zip(insns, insns[1:]):
+        assert not (a["node"] == "PushReg" and b["node"] == "PopReg")
+
+    res = _run_src(tmp_path, src, "fib20")
+    assert res.returncode == 0, res.stderr
+    assert res.stdout.strip() == "6765"
