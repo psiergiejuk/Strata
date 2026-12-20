@@ -27,6 +27,11 @@ DLL_IMPORTS: tuple[tuple[str, tuple[str, ...]], ...] = (
             "VirtualFree",
             "GetTickCount64",
             "Sleep",
+            "CreateThread",
+            "WaitForSingleObject",
+            "GetExitCodeThread",
+            "CreateProcessA",
+            "GetExitCodeProcess",
         ),
     ),
     (

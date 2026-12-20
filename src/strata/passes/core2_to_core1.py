@@ -79,7 +79,7 @@ def _has_div(expr: dict[str, Any]) -> bool:
 
 def _has_call(expr: dict[str, Any]) -> bool:
     kind = expr["node"]
-    if kind in ("CallExpr", "SoACount", "SoASum", "SoAMin", "SoAMax", "SoAFilterSum", "SysOpen", "SysReadTo", "SysReadBuf", "SysWriteBuf", "SysPathOp", "SysTime", "SysMonotonicNs", "SysSleepMs", "SysUiPresent", "SysTcpListen", "SysAccept"):
+    if kind in ("CallExpr", "SoACount", "SoASum", "SoAMin", "SoAMax", "SoAFilterSum", "SysOpen", "SysReadTo", "SysReadBuf", "SysWriteBuf", "SysPathOp", "SysTime", "SysMonotonicNs", "SysSleepMs", "SysUiPresent", "AtomicAdd", "AtomicCas", "AtomicLoad", "AtomicStore", "AtomicFence", "ThreadSpawn", "ThreadJoin", "SysSubprocess", "SysTcpListen", "SysAccept"):
         return True
     if kind == "LoadByte":
         return _has_call(expr["index"]) or ("base" in expr and _has_call(expr["base"]))
@@ -138,6 +138,24 @@ def _collect_expr_vars(expr: dict[str, Any], out: set[str]) -> None:
         _collect_expr_vars(expr["fb_ptr"], out)
         _collect_expr_vars(expr["width"], out)
         _collect_expr_vars(expr["height"], out)
+    elif kind == "AtomicAdd":
+        _collect_expr_vars(expr["ptr"], out)
+        _collect_expr_vars(expr["delta"], out)
+    elif kind == "AtomicCas":
+        _collect_expr_vars(expr["ptr"], out)
+        _collect_expr_vars(expr["expected"], out)
+        _collect_expr_vars(expr["desired"], out)
+    elif kind == "AtomicLoad":
+        _collect_expr_vars(expr["ptr"], out)
+    elif kind == "AtomicStore":
+        _collect_expr_vars(expr["ptr"], out)
+        _collect_expr_vars(expr["value"], out)
+    elif kind == "ThreadSpawn":
+        _collect_expr_vars(expr["arg"], out)
+    elif kind == "ThreadJoin":
+        _collect_expr_vars(expr["handle"], out)
+    elif kind == "SysSubprocess":
+        _collect_expr_vars(expr["cmd_ptr"], out)
     elif kind == "SysTcpListen":
         _collect_expr_vars(expr["port"], out)
     elif kind == "SysAccept":
@@ -822,6 +840,78 @@ def _emit_expr(
         instructions.append({"node": "MovImm", "layer": "core1", "dst": target_reg, "value": -1, "span": span, "tags": copy_tags(tags)})
         return
 
+    if kind == "AtomicAdd":
+        _emit_expr(expr["ptr"], "rax", var_regs, 0, instructions, tags, state)
+        instructions.append({"node": "PushReg", "layer": "core1", "reg": "rax", "span": span, "tags": copy_tags(tags)})
+        _emit_expr(expr["delta"], "rax", var_regs, 0, instructions, tags, state)
+        instructions.append({"node": "PopReg", "layer": "core1", "reg": "rdi", "span": copy_span(span), "tags": copy_tags(tags)})
+        instructions.append({"node": "LockXaddMem64", "layer": "core1", "addr": "rdi", "reg": "rax", "span": copy_span(span), "tags": copy_tags(tags)})
+        if target_reg != "rax":
+            instructions.append({"node": "MovReg", "layer": "core1", "dst": target_reg, "src": "rax", "span": copy_span(span), "tags": copy_tags(tags)})
+        return
+
+    if kind == "AtomicCas":
+        _emit_expr(expr["ptr"], "rax", var_regs, 0, instructions, tags, state)
+        instructions.append({"node": "PushReg", "layer": "core1", "reg": "rax", "span": span, "tags": copy_tags(tags)})
+        _emit_expr(expr["expected"], "rax", var_regs, 0, instructions, tags, state)
+        instructions.append({"node": "PushReg", "layer": "core1", "reg": "rax", "span": copy_span(span), "tags": copy_tags(tags)})
+        _emit_expr(expr["desired"], "rdx", var_regs, 0, instructions, tags, state)
+        instructions.append({"node": "PopReg", "layer": "core1", "reg": "rax", "span": copy_span(span), "tags": copy_tags(tags)})
+        instructions.append({"node": "PopReg", "layer": "core1", "reg": "rdi", "span": copy_span(span), "tags": copy_tags(tags)})
+        instructions.append({"node": "LockCmpxchgMem64", "layer": "core1", "addr": "rdi", "reg": "rdx", "span": copy_span(span), "tags": copy_tags(tags)})
+        if target_reg != "rax":
+            instructions.append({"node": "MovReg", "layer": "core1", "dst": target_reg, "src": "rax", "span": copy_span(span), "tags": copy_tags(tags)})
+        return
+
+    if kind == "AtomicLoad":
+        _emit_expr(expr["ptr"], "rdi", var_regs, 0, instructions, tags, state)
+        instructions.append({"node": "Mfence", "layer": "core1", "span": span, "tags": copy_tags(tags)})
+        instructions.append({"node": "LoadMem64", "layer": "core1", "dst": target_reg, "addr": "rdi", "span": copy_span(span), "tags": copy_tags(tags)})
+        return
+
+    if kind == "AtomicStore":
+        _emit_expr(expr["ptr"], "rax", var_regs, 0, instructions, tags, state)
+        instructions.append({"node": "PushReg", "layer": "core1", "reg": "rax", "span": span, "tags": copy_tags(tags)})
+        _emit_expr(expr["value"], "rsi", var_regs, 0, instructions, tags, state)
+        instructions.append({"node": "PopReg", "layer": "core1", "reg": "rdi", "span": copy_span(span), "tags": copy_tags(tags)})
+        instructions.append({"node": "StoreMem64", "layer": "core1", "addr": "rdi", "src": "rsi", "span": copy_span(span), "tags": copy_tags(tags)})
+        instructions.append({"node": "Mfence", "layer": "core1", "span": copy_span(span), "tags": copy_tags(tags)})
+        instructions.append({"node": "MovImm", "layer": "core1", "dst": target_reg, "value": 0, "span": copy_span(span), "tags": copy_tags(tags)})
+        return
+
+    if kind == "AtomicFence":
+        instructions.append({"node": "Mfence", "layer": "core1", "span": span, "tags": copy_tags(tags)})
+        instructions.append({"node": "MovImm", "layer": "core1", "dst": target_reg, "value": 0, "span": copy_span(span), "tags": copy_tags(tags)})
+        return
+
+    if kind == "ThreadSpawn":
+        assert state is not None
+        state.needs_thread_rt = True
+        _emit_expr(expr["arg"], "rsi", var_regs, 0, instructions, tags, state)
+        instructions.append({"node": "MovSym", "layer": "core1", "dst": "rdi", "symbol": f".L_fn_{expr['callee']}", "span": span, "tags": copy_tags(tags)})
+        instructions.append({"node": "Call", "layer": "core1", "target": ".L_rt_thread_spawn", "span": copy_span(span), "tags": copy_tags(tags)})
+        if target_reg != "rax":
+            instructions.append({"node": "MovReg", "layer": "core1", "dst": target_reg, "src": "rax", "span": copy_span(span), "tags": copy_tags(tags)})
+        return
+
+    if kind == "ThreadJoin":
+        assert state is not None
+        state.needs_thread_rt = True
+        _emit_expr(expr["handle"], "rdi", var_regs, 0, instructions, tags, state)
+        instructions.append({"node": "Call", "layer": "core1", "target": ".L_rt_thread_join", "span": span, "tags": copy_tags(tags)})
+        if target_reg != "rax":
+            instructions.append({"node": "MovReg", "layer": "core1", "dst": target_reg, "src": "rax", "span": copy_span(span), "tags": copy_tags(tags)})
+        return
+
+    if kind == "SysSubprocess":
+        assert state is not None
+        state.needs_subprocess_rt = True
+        _emit_expr(expr["cmd_ptr"], "rdi", var_regs, 0, instructions, tags, state)
+        instructions.append({"node": "Call", "layer": "core1", "target": ".L_rt_subprocess_run", "span": span, "tags": copy_tags(tags)})
+        if target_reg != "rax":
+            instructions.append({"node": "MovReg", "layer": "core1", "dst": target_reg, "src": "rax", "span": copy_span(span), "tags": copy_tags(tags)})
+        return
+
     if kind == "SysPathOp":
         assert state is not None
         op = expr["op"]
@@ -1295,6 +1385,8 @@ class _LowerState:
         self.needs_print_i64_nonl: bool = False
         self.needs_read_to: bool = False
         self.needs_win32_ui: bool = False
+        self.needs_thread_rt: bool = False
+        self.needs_subprocess_rt: bool = False
         self.label_counter = 0
         self.loop_stack: list[tuple[str, str]] = []
         self.global_arenas: set[str] = set()
@@ -2673,6 +2765,419 @@ def _emit_rt_win32_ui_present(state: _LowerState, span: dict[str, Any]) -> None:
     state.instructions.extend(body)
 
 
+def _emit_rt_threads(state: _LowerState, span: dict[str, Any]) -> None:
+    """Emit zero-libc OS thread runtime: Linux clone+futex or Windows CreateThread+WaitForSingleObject."""
+    tags = ["@no_alloc"]
+
+    def ins(node: str, **kw: Any) -> dict[str, Any]:
+        return {"node": node, "layer": "core1", "span": copy_span(span), "tags": list(tags), **kw}
+
+    if state.target == "windows-x86_64":
+        # Control block (32 B in VirtualAlloc page): [0]=fn_ptr, [8]=arg, [16]=result, [24]=hThread
+        state.instructions.extend(
+            [
+                # Trampoline: Win64 LPTHREAD_START_ROUTINE(rcx = ctrl_ptr) -> DWORD
+                ins("Label", name=".L_rt_win32_thread_tramp"),
+                ins("PushReg", reg="rbp"),
+                ins("MovReg", dst="rbp", src="rsp"),
+                ins("PushReg", reg="r12"),
+                ins("PushReg", reg="r13"),
+                ins("MovReg", dst="r12", src="rcx"),
+                ins("LoadMem64", dst="r13", addr="r12"),          # fn_ptr
+                ins("MovReg", dst="r11", src="r12"),
+                ins("AddImm", dst="r11", imm=8),
+                ins("LoadMem64", dst="rdi", addr="r11"),          # arg -> STRATA ABI rdi
+                ins("CallReg", reg="r13"),
+                ins("MovReg", dst="r11", src="r12"),
+                ins("AddImm", dst="r11", imm=16),
+                ins("StoreMem64", addr="r11", src="rax"),         # store result
+                ins("MovImm", dst="rax", value=0),
+                ins("PopReg", reg="r13"),
+                ins("PopReg", reg="r12"),
+                ins("PopReg", reg="rbp"),
+                ins("Ret"),
+
+                # thread_spawn(rdi=fn_ptr, rsi=arg) -> rax=ctrl_ptr
+                ins("Label", name=".L_rt_thread_spawn"),
+                ins("PushReg", reg="rbp"),
+                ins("MovReg", dst="rbp", src="rsp"),
+                ins("PushReg", reg="r12"),
+                ins("PushReg", reg="r13"),
+                ins("PushReg", reg="r14"),
+                ins("MovReg", dst="r12", src="rdi"),
+                ins("MovReg", dst="r13", src="rsi"),
+                ins("MovImm", dst="r11", value=-16),
+                ins("AndReg", dst="rsp", src="r11"),
+                ins("SubImm", dst="rsp", imm=64),
+                # VirtualAlloc(0, 4096, 0x3000, 0x04)
+                ins("MovImm", dst="rcx", value=0),
+                ins("MovImm", dst="rdx", value=4096),
+                ins("MovImm", dst="r8", value=0x3000),
+                ins("MovImm", dst="r9", value=0x04),
+                ins("CallIndirectSym", symbol=".iat.VirtualAlloc"),
+                ins("MovReg", dst="r14", src="rax"),
+                ins("StoreMem64", addr="r14", src="r12"),
+                ins("MovReg", dst="r11", src="r14"),
+                ins("AddImm", dst="r11", imm=8),
+                ins("StoreMem64", addr="r11", src="r13"),
+                # CreateThread(0, 0, .L_rt_win32_thread_tramp, r14, 0, 0)
+                ins("MovImm", dst="rcx", value=0),
+                ins("MovImm", dst="rdx", value=0),
+                ins("MovSym", dst="r8", symbol=".L_rt_win32_thread_tramp"),
+                ins("MovReg", dst="r9", src="r14"),
+                ins("StoreRspZero", offset=32),
+                ins("StoreRspZero", offset=40),
+                ins("CallIndirectSym", symbol=".iat.CreateThread"),
+                ins("MovReg", dst="r11", src="r14"),
+                ins("AddImm", dst="r11", imm=24),
+                ins("StoreMem64", addr="r11", src="rax"),
+                ins("MovReg", dst="rax", src="r14"),
+                ins("MovReg", dst="rsp", src="rbp"),
+                ins("SubImm", dst="rsp", imm=24),
+                ins("PopReg", reg="r14"),
+                ins("PopReg", reg="r13"),
+                ins("PopReg", reg="r12"),
+                ins("PopReg", reg="rbp"),
+                ins("Ret"),
+
+                # thread_join(rdi=ctrl_ptr) -> rax=result
+                ins("Label", name=".L_rt_thread_join"),
+                ins("PushReg", reg="rbp"),
+                ins("MovReg", dst="rbp", src="rsp"),
+                ins("PushReg", reg="r12"),
+                ins("PushReg", reg="r13"),
+                ins("MovReg", dst="r12", src="rdi"),
+                ins("MovImm", dst="r11", value=-16),
+                ins("AndReg", dst="rsp", src="r11"),
+                ins("SubImm", dst="rsp", imm=48),
+                ins("MovReg", dst="r11", src="r12"),
+                ins("AddImm", dst="r11", imm=24),
+                ins("LoadMem64", dst="rcx", addr="r11"),          # hThread
+                ins("MovImm", dst="rdx", value=0xFFFFFFFF),       # INFINITE
+                ins("CallIndirectSym", symbol=".iat.WaitForSingleObject"),
+                ins("MovReg", dst="r11", src="r12"),
+                ins("AddImm", dst="r11", imm=24),
+                ins("LoadMem64", dst="rcx", addr="r11"),
+                ins("CallIndirectSym", symbol=".iat.CloseHandle"),
+                ins("MovReg", dst="r11", src="r12"),
+                ins("AddImm", dst="r11", imm=16),
+                ins("LoadMem64", dst="r13", addr="r11"),          # result
+                ins("MovReg", dst="rcx", src="r12"),
+                ins("MovImm", dst="rdx", value=0),
+                ins("MovImm", dst="r8", value=0x8000),
+                ins("CallIndirectSym", symbol=".iat.VirtualFree"),
+                ins("MovReg", dst="rax", src="r13"),
+                ins("MovReg", dst="rsp", src="rbp"),
+                ins("SubImm", dst="rsp", imm=16),
+                ins("PopReg", reg="r13"),
+                ins("PopReg", reg="r12"),
+                ins("PopReg", reg="rbp"),
+                ins("Ret"),
+            ]
+        )
+        return
+
+    # Linux x86-64: mmap(65536) + clone(CLONE_VM|CLONE_FS|CLONE_FILES|CLONE_SIGHAND|CLONE_THREAD|CLONE_SYSVSEM) + futex
+    state.instructions.extend(
+        [
+            ins("Label", name=".L_rt_thread_spawn"),
+            ins("PushReg", reg="rbp"),
+            ins("MovReg", dst="rbp", src="rsp"),
+            ins("PushReg", reg="r12"),
+            ins("PushReg", reg="r13"),
+            ins("PushReg", reg="r14"),
+            ins("PushReg", reg="r15"),
+            ins("MovReg", dst="r12", src="rdi"),  # fn_ptr
+            ins("MovReg", dst="r13", src="rsi"),  # arg
+            # mmap(0, 65536, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0)
+            ins("MovImm", dst="rax", value=LINUX_X86_64_SYS_MMAP),
+            ins("MovImm", dst="rdi", value=0),
+            ins("MovImm", dst="rsi", value=65536),
+            ins("MovImm", dst="rdx", value=PROT_READ_WRITE),
+            ins("MovImm", dst="r10", value=MAP_PRIVATE_ANONYMOUS),
+            ins("MovImm", dst="r8", value=-1),
+            ins("MovImm", dst="r9", value=0),
+            ins("Syscall"),
+            ins("MovReg", dst="r14", src="rax"),  # stack base
+            ins("MovReg", dst="r15", src="r14"),
+            ins("MovImm", dst="r10", value=65504),  # 65536 - 32
+            ins("AddReg", dst="r15", src="r10"),
+            # Control block at r15: [0]=done(0), [8]=result(0), [16]=fn_ptr, [24]=arg
+            ins("MovImm", dst="r10", value=0),
+            ins("StoreMem64", addr="r15", src="r10"),
+            ins("MovReg", dst="r11", src="r15"),
+            ins("AddImm", dst="r11", imm=8),
+            ins("StoreMem64", addr="r11", src="r10"),
+            ins("AddImm", dst="r11", imm=8),
+            ins("StoreMem64", addr="r11", src="r12"),
+            ins("AddImm", dst="r11", imm=8),
+            ins("StoreMem64", addr="r11", src="r13"),
+            # clone(0x50F00, child_stack=r15, 0, 0, 0) — syscall 56
+            ins("MovImm", dst="rax", value=56),
+            ins("MovImm", dst="rdi", value=0x50F00),
+            ins("MovReg", dst="rsi", src="r15"),
+            ins("MovImm", dst="rdx", value=0),
+            ins("MovImm", dst="r10", value=0),
+            ins("MovImm", dst="r8", value=0),
+            ins("Syscall"),
+            ins("MovImm", dst="r11", value=0),
+            ins("CmpReg", left="rax", right="r11"),
+            ins("Jcc", cond="jne", target=".L_rt_thread_parent"),
+            # --- Child thread execution (rsp == r15 == ctrl_ptr) ---
+            ins("MovReg", dst="rbx", src="rsp"),
+            ins("MovReg", dst="r11", src="rbx"),
+            ins("AddImm", dst="r11", imm=24),
+            ins("LoadMem64", dst="rdi", addr="r11"),  # arg
+            ins("MovReg", dst="r11", src="rbx"),
+            ins("AddImm", dst="r11", imm=16),
+            ins("LoadMem64", dst="r10", addr="r11"),  # fn_ptr
+            ins("CallReg", reg="r10"),
+            ins("MovReg", dst="r11", src="rbx"),
+            ins("AddImm", dst="r11", imm=8),
+            ins("StoreMem64", addr="r11", src="rax"),  # result
+            ins("MovImm", dst="r10", value=1),
+            ins("StoreMem64", addr="rbx", src="r10"),  # done = 1
+            ins("Mfence"),
+            # futex(rbx, FUTEX_WAKE=1, 1, 0, 0, 0) — syscall 202
+            ins("MovImm", dst="rax", value=202),
+            ins("MovReg", dst="rdi", src="rbx"),
+            ins("MovImm", dst="rsi", value=1),
+            ins("MovImm", dst="rdx", value=1),
+            ins("MovImm", dst="r10", value=0),
+            ins("MovImm", dst="r8", value=0),
+            ins("MovImm", dst="r9", value=0),
+            ins("Syscall"),
+            # sys_exit(0) — syscall 60 (exits ONLY this thread!)
+            ins("MovImm", dst="rax", value=60),
+            ins("MovImm", dst="rdi", value=0),
+            ins("Syscall"),
+            # --- Parent returns stack base as thread handle ---
+            ins("Label", name=".L_rt_thread_parent"),
+            ins("MovReg", dst="rax", src="r14"),
+            ins("PopReg", reg="r15"),
+            ins("PopReg", reg="r14"),
+            ins("PopReg", reg="r13"),
+            ins("PopReg", reg="r12"),
+            ins("PopReg", reg="rbp"),
+            ins("Ret"),
+
+            # thread_join(rdi = handle) -> rax = result
+            ins("Label", name=".L_rt_thread_join"),
+            ins("PushReg", reg="rbp"),
+            ins("MovReg", dst="rbp", src="rsp"),
+            ins("PushReg", reg="r12"),
+            ins("PushReg", reg="r13"),
+            ins("PushReg", reg="r14"),
+            ins("MovReg", dst="r12", src="rdi"),
+            ins("MovReg", dst="r13", src="r12"),
+            ins("MovImm", dst="r10", value=65504),
+            ins("AddReg", dst="r13", src="r10"),
+            ins("Label", name=".L_rt_join_wait"),
+            ins("Mfence"),
+            ins("LoadMem64", dst="rax", addr="r13"),
+            ins("MovImm", dst="r11", value=0),
+            ins("CmpReg", left="rax", right="r11"),
+            ins("Jcc", cond="jne", target=".L_rt_join_done"),
+            # futex(r13, FUTEX_WAIT=0, 0, 0, 0, 0) — 0% CPU wait!
+            ins("MovImm", dst="rax", value=202),
+            ins("MovReg", dst="rdi", src="r13"),
+            ins("MovImm", dst="rsi", value=0),
+            ins("MovImm", dst="rdx", value=0),
+            ins("MovImm", dst="r10", value=0),
+            ins("MovImm", dst="r8", value=0),
+            ins("MovImm", dst="r9", value=0),
+            ins("Syscall"),
+            ins("Jmp", target=".L_rt_join_wait"),
+            ins("Label", name=".L_rt_join_done"),
+            ins("MovReg", dst="r11", src="r13"),
+            ins("AddImm", dst="r11", imm=8),
+            ins("LoadMem64", dst="r14", addr="r11"),  # result
+            # munmap(r12, 65536) — zero leak!
+            ins("MovImm", dst="rax", value=LINUX_X86_64_SYS_MUNMAP),
+            ins("MovReg", dst="rdi", src="r12"),
+            ins("MovImm", dst="rsi", value=65536),
+            ins("Syscall"),
+            ins("MovReg", dst="rax", src="r14"),
+            ins("PopReg", reg="r14"),
+            ins("PopReg", reg="r13"),
+            ins("PopReg", reg="r12"),
+            ins("PopReg", reg="rbp"),
+            ins("Ret"),
+        ]
+    )
+
+
+def _emit_rt_subprocess(state: _LowerState, span: dict[str, Any]) -> None:
+    """Emit zero-libc subprocess execution: Linux fork+execve(/bin/sh -c)+wait4 or Windows CreateProcessA."""
+    tags = ["@no_alloc"]
+
+    def ins(node: str, **kw: Any) -> dict[str, Any]:
+        return {"node": node, "layer": "core1", "span": copy_span(span), "tags": list(tags), **kw}
+
+    if state.target == "windows-x86_64":
+        # CreateProcessA(0, cmd_ptr, 0, 0, 0, 0, 0, 0, &si[rsp+96], &pi[rsp+208])
+        state.instructions.extend(
+            [
+                ins("Label", name=".L_rt_subprocess_run"),
+                ins("PushReg", reg="rbp"),
+                ins("MovReg", dst="rbp", src="rsp"),
+                ins("PushReg", reg="r12"),
+                ins("PushReg", reg="r13"),
+                ins("MovReg", dst="r12", src="rdi"),  # cmd_ptr
+                ins("MovImm", dst="r11", value=-16),
+                ins("AndReg", dst="rsp", src="r11"),
+                ins("MovImm", dst="r10", value=256),
+                ins("SubReg", dst="rsp", src="r10"),
+                # Zero STARTUPINFOA (104 B at rsp+96) and PROCESS_INFORMATION (24 B at rsp+208)
+                ins("MovImm", dst="r10", value=96),
+                ins("Label", name=".L_rt_w32_sp_zero"),
+                ins("MovReg", dst="r11", src="rsp"),
+                ins("AddReg", dst="r11", src="r10"),
+                ins("MovImm", dst="r9", value=0),
+                ins("StoreMem64", addr="r11", src="r9"),
+                ins("AddImm", dst="r10", imm=8),
+                ins("MovImm", dst="r9", value=240),
+                ins("CmpReg", left="r10", right="r9"),
+                ins("Jcc", cond="jl", target=".L_rt_w32_sp_zero"),
+                # si.cb = 104 at [rsp+96]
+                ins("MovReg", dst="r11", src="rsp"),
+                ins("AddImm", dst="r11", imm=96),
+                ins("MovImm", dst="r10", value=104),
+                ins("StoreMem64", addr="r11", src="r10"),
+                # CreateProcessA(0, cmd_ptr, 0, 0, 0, 0, 0, 0, &si, &pi)
+                ins("MovImm", dst="rcx", value=0),
+                ins("MovReg", dst="rdx", src="r12"),
+                ins("MovImm", dst="r8", value=0),
+                ins("MovImm", dst="r9", value=0),
+                ins("StoreRspZero", offset=32),
+                ins("StoreRspZero", offset=40),
+                ins("StoreRspZero", offset=48),
+                ins("StoreRspZero", offset=56),
+                ins("MovReg", dst="r10", src="rsp"),
+                ins("AddImm", dst="r10", imm=96),
+                ins("MovReg", dst="r11", src="rsp"),
+                ins("AddImm", dst="r11", imm=64),
+                ins("StoreMem64", addr="r11", src="r10"),
+                ins("MovReg", dst="r10", src="rsp"),
+                ins("MovImm", dst="r11", value=208),
+                ins("AddReg", dst="r10", src="r11"),
+                ins("MovReg", dst="r11", src="rsp"),
+                ins("AddImm", dst="r11", imm=72),
+                ins("StoreMem64", addr="r11", src="r10"),
+                ins("CallIndirectSym", symbol=".iat.CreateProcessA"),
+                ins("MovImm", dst="r11", value=0),
+                ins("CmpReg", left="rax", right="r11"),
+                ins("Jcc", cond="je", target=".L_rt_w32_sp_fail"),
+                # WaitForSingleObject(pi.hProcess [rsp+208], INFINITE)
+                ins("MovReg", dst="r11", src="rsp"),
+                ins("MovImm", dst="r10", value=208),
+                ins("AddReg", dst="r11", src="r10"),
+                ins("LoadMem64", dst="r12", addr="r11"),  # hProcess
+                ins("AddImm", dst="r11", imm=8),
+                ins("LoadMem64", dst="r13", addr="r11"),  # hThread
+                ins("MovReg", dst="rcx", src="r12"),
+                ins("MovImm", dst="rdx", value=0xFFFFFFFF),
+                ins("CallIndirectSym", symbol=".iat.WaitForSingleObject"),
+                # GetExitCodeProcess(hProcess, &[rsp+240])
+                ins("MovReg", dst="rcx", src="r12"),
+                ins("MovReg", dst="rdx", src="rsp"),
+                ins("MovImm", dst="r10", value=240),
+                ins("AddReg", dst="rdx", src="r10"),
+                ins("CallIndirectSym", symbol=".iat.GetExitCodeProcess"),
+                # CloseHandle(hProcess), CloseHandle(hThread)
+                ins("MovReg", dst="rcx", src="r12"),
+                ins("CallIndirectSym", symbol=".iat.CloseHandle"),
+                ins("MovReg", dst="rcx", src="r13"),
+                ins("CallIndirectSym", symbol=".iat.CloseHandle"),
+                ins("MovReg", dst="r11", src="rsp"),
+                ins("MovImm", dst="r10", value=240),
+                ins("AddReg", dst="r11", src="r10"),
+                ins("LoadMem64", dst="rax", addr="r11"),
+                ins("MovImm", dst="r11", value=0xFFFFFFFF),
+                ins("AndReg", dst="rax", src="r11"),
+                ins("Jmp", target=".L_rt_w32_sp_ret"),
+                ins("Label", name=".L_rt_w32_sp_fail"),
+                ins("MovImm", dst="rax", value=-1),
+                ins("Label", name=".L_rt_w32_sp_ret"),
+                ins("MovReg", dst="rsp", src="rbp"),
+                ins("SubImm", dst="rsp", imm=16),
+                ins("PopReg", reg="r13"),
+                ins("PopReg", reg="r12"),
+                ins("PopReg", reg="rbp"),
+                ins("Ret"),
+            ]
+        )
+        return
+
+    # Linux x86-64: fork (57) + execve("/bin/sh", ["/bin/sh", "-c", cmd_ptr, 0], [0]) (59) + wait4 (61)
+    sh_lbl = f".rodata.sh_path_{len(state.rodata)}"
+    state.rodata.append({"label": sh_lbl, "bytes": (b"/bin/sh\x00").hex(), "span": copy_span(span)})
+    dashc_lbl = f".rodata.sh_dashc_{len(state.rodata)}"
+    state.rodata.append({"label": dashc_lbl, "bytes": (b"-c\x00").hex(), "span": copy_span(span)})
+    state.instructions.extend(
+        [
+            ins("Label", name=".L_rt_subprocess_run"),
+            ins("PushReg", reg="rbp"),
+            ins("MovReg", dst="rbp", src="rsp"),
+            ins("PushReg", reg="r12"),
+            ins("MovReg", dst="r12", src="rdi"),  # cmd_ptr
+            ins("SubImm", dst="rsp", imm=48),    # [rsp+0..31]=argv[4], [rsp+32]=envp[1]=0, [rsp+40]=status
+            ins("MovImm", dst="rax", value=57),  # sys_fork
+            ins("Syscall"),
+            ins("MovImm", dst="r11", value=0),
+            ins("CmpReg", left="rax", right="r11"),
+            ins("Jcc", cond="jne", target=".L_rt_sp_parent"),
+            # --- Child: execve("/bin/sh", argv, envp) ---
+            ins("MovSym", dst="rdi", symbol=sh_lbl),
+            ins("StoreMem64", addr="rsp", src="rdi"),
+            ins("MovReg", dst="r11", src="rsp"),
+            ins("AddImm", dst="r11", imm=8),
+            ins("MovSym", dst="r10", symbol=dashc_lbl),
+            ins("StoreMem64", addr="r11", src="r10"),
+            ins("AddImm", dst="r11", imm=8),
+            ins("StoreMem64", addr="r11", src="r12"),
+            ins("AddImm", dst="r11", imm=8),
+            ins("MovImm", dst="r10", value=0),
+            ins("StoreMem64", addr="r11", src="r10"),
+            ins("AddImm", dst="r11", imm=8),
+            ins("StoreMem64", addr="r11", src="r10"),  # envp[0] = NULL
+            ins("MovReg", dst="rsi", src="rsp"),       # argv
+            ins("MovReg", dst="rdx", src="rsp"),
+            ins("AddImm", dst="rdx", imm=32),          # envp
+            ins("MovImm", dst="rax", value=59),        # sys_execve
+            ins("Syscall"),
+            ins("MovImm", dst="rax", value=LINUX_X86_64_SYS_EXIT),
+            ins("MovImm", dst="rdi", value=127),
+            ins("Syscall"),
+            # --- Parent: wait4(child_pid, &[rsp+40], 0, 0) ---
+            ins("Label", name=".L_rt_sp_parent"),
+            ins("MovImm", dst="r11", value=0),
+            ins("CmpReg", left="rax", right="r11"),
+            ins("Jcc", cond="jl", target=".L_rt_sp_done"),
+            ins("MovReg", dst="rdi", src="rax"),
+            ins("MovReg", dst="rsi", src="rsp"),
+            ins("AddImm", dst="rsi", imm=40),
+            ins("MovImm", dst="r10", value=0),
+            ins("StoreMem64", addr="rsi", src="r10"),
+            ins("MovImm", dst="rdx", value=0),
+            ins("MovImm", dst="rax", value=61),  # sys_wait4
+            ins("Syscall"),
+            ins("MovReg", dst="r11", src="rsp"),
+            ins("AddImm", dst="r11", imm=40),
+            ins("LoadMem64", dst="rax", addr="r11"),
+            ins("MovImm", dst="rcx", value=8),
+            ins("SarCl", dst="rax"),
+            ins("MovImm", dst="r11", value=255),
+            ins("AndReg", dst="rax", src="r11"),
+            ins("Label", name=".L_rt_sp_done"),
+            ins("AddImm", dst="rsp", imm=48),
+            ins("PopReg", reg="r12"),
+            ins("PopReg", reg="rbp"),
+            ins("Ret"),
+        ]
+    )
+
+
 def lower(ir: dict[str, Any], arch: str = "x86_64", *, protect: bool = False, target: str = "linux-x86_64") -> dict[str, Any]:
     """Lower portable Core 2 IR to target-specific Core 1 Structured Assembly IR."""
     validate_ir(ir, "core2")
@@ -2752,6 +3257,10 @@ def lower(ir: dict[str, Any], arch: str = "x86_64", *, protect: bool = False, ta
         _emit_rt_read_to(state, copy_span(ir["span"]))
     if state.needs_win32_ui:
         _emit_rt_win32_ui_present(state, copy_span(ir["span"]))
+    if state.needs_thread_rt:
+        _emit_rt_threads(state, copy_span(ir["span"]))
+    if state.needs_subprocess_rt:
+        _emit_rt_subprocess(state, copy_span(ir["span"]))
 
     out: dict[str, Any] = {
         "node": "Module",

@@ -1303,6 +1303,55 @@ class _Parser:
                     "span": dict(ident_tok.span),
                     "tags": ["@no_alloc"],
                 }
+            if ident_tok.value == "__atomic_add" and self.peek().kind == "LPAREN":
+                self.advance()
+                ptr_e = self.parse_expr()
+                self.expect("COMMA")
+                delta_e = self.parse_expr()
+                self.expect("RPAREN")
+                return {"node": "AtomicAddExpr", "layer": "core4", "ptr": ptr_e, "delta": delta_e, "span": dict(ident_tok.span), "tags": ["@no_alloc"]}
+            if ident_tok.value == "__atomic_cas" and self.peek().kind == "LPAREN":
+                self.advance()
+                ptr_e = self.parse_expr()
+                self.expect("COMMA")
+                exp_e = self.parse_expr()
+                self.expect("COMMA")
+                des_e = self.parse_expr()
+                self.expect("RPAREN")
+                return {"node": "AtomicCasExpr", "layer": "core4", "ptr": ptr_e, "expected": exp_e, "desired": des_e, "span": dict(ident_tok.span), "tags": ["@no_alloc"]}
+            if ident_tok.value == "__atomic_load" and self.peek().kind == "LPAREN":
+                self.advance()
+                ptr_e = self.parse_expr()
+                self.expect("RPAREN")
+                return {"node": "AtomicLoadExpr", "layer": "core4", "ptr": ptr_e, "span": dict(ident_tok.span), "tags": ["@no_alloc"]}
+            if ident_tok.value == "__atomic_store" and self.peek().kind == "LPAREN":
+                self.advance()
+                ptr_e = self.parse_expr()
+                self.expect("COMMA")
+                val_e = self.parse_expr()
+                self.expect("RPAREN")
+                return {"node": "AtomicStoreExpr", "layer": "core4", "ptr": ptr_e, "value": val_e, "span": dict(ident_tok.span), "tags": ["@no_alloc"]}
+            if ident_tok.value == "__atomic_fence" and self.peek().kind == "LPAREN":
+                self.advance()
+                self.expect("RPAREN")
+                return {"node": "AtomicFenceExpr", "layer": "core4", "span": dict(ident_tok.span), "tags": ["@no_alloc"]}
+            if ident_tok.value == "thread_spawn" and self.peek().kind == "LPAREN":
+                self.advance()
+                fn_tok = self.expect("IDENT")
+                self.expect("COMMA")
+                arg_e = self.parse_expr()
+                self.expect("RPAREN")
+                return {"node": "ThreadSpawnExpr", "layer": "core4", "callee": fn_tok.value, "arg": arg_e, "span": dict(ident_tok.span), "tags": []}
+            if ident_tok.value == "thread_join" and self.peek().kind == "LPAREN":
+                self.advance()
+                h_e = self.parse_expr()
+                self.expect("RPAREN")
+                return {"node": "ThreadJoinExpr", "layer": "core4", "handle": h_e, "span": dict(ident_tok.span), "tags": ["@no_alloc"]}
+            if ident_tok.value == "__sys_subprocess_run" and self.peek().kind == "LPAREN":
+                self.advance()
+                cmd_e = self.parse_expr()
+                self.expect("RPAREN")
+                return {"node": "SysSubprocessExpr", "layer": "core4", "cmd_ptr": cmd_e, "span": dict(ident_tok.span), "tags": ["@no_alloc"]}
             if ident_tok.value == "__sys_tcp_listen" and self.peek().kind == "LPAREN":
                 self.advance()
                 port_expr = self.parse_expr()

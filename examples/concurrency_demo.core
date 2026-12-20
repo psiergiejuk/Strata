@@ -1,0 +1,95 @@
+# STRATA Concurrency & Process Demo:
+#   - Hardware lock-free atomics (`std.atomic`: lock xadd, lock cmpxchg, mfence)
+#   - True OS threads (`thread_spawn` / `thread_join`: Linux clone+futex, Windows CreateThread)
+#   - Subprocess execution (`process.run`: Linux fork+execve+wait4, Windows CreateProcessA)
+#   - Multiprocessing (`process.fork` / `process.wait`)
+#
+# Run native tests:     ./strata test examples/concurrency_demo.core
+# Run natively:         ./strata run examples/concurrency_demo.core
+# Build universal exe:  ./strata build --target universal-x86_64 examples/concurrency_demo.core -o conc.exe
+
+import std.atomic
+import std.process
+
+buf _shared_counter[8]
+
+fn atomic_worker(iters: i64) -> i64 {
+    sl = _shared_counter[0..8]
+    ptr = atomic.slice_ptr(sl)
+    for i in 0..iters {
+        atomic.add(ptr, 1)
+    }
+    return iters * 2
+}
+
+test "Hardware lock-free atomics: store, load, add, cas, fence" {
+    sl = _shared_counter[0..8]
+    ptr = atomic.slice_ptr(sl)
+    atomic.store(ptr, 100)
+    assert(atomic.load(ptr) == 100)
+
+    old = atomic.add(ptr, 25)
+    assert(old == 100)
+    assert(atomic.load(ptr) == 125)
+
+    # CAS succeeds when expected matches
+    prev1 = atomic.cas(ptr, 125, 200)
+    assert(prev1 == 125)
+    assert(atomic.load(ptr) == 200)
+
+    # CAS fails cleanly when expected does not match
+    prev2 = atomic.cas(ptr, 999, 300)
+    assert(prev2 == 200)
+    assert(atomic.load(ptr) == 200)
+    atomic.fence()
+}
+
+test "4 concurrent OS threads increment shared atomic counter 40,000 times with zero lost updates" {
+    sl = _shared_counter[0..8]
+    ptr = atomic.slice_ptr(sl)
+    atomic.store(ptr, 0)
+
+    t1 = thread_spawn(atomic_worker, 10000)
+    t2 = thread_spawn(atomic_worker, 10000)
+    t3 = thread_spawn(atomic_worker, 10000)
+    t4 = thread_spawn(atomic_worker, 10000)
+
+    r1 = thread_join(t1)
+    r2 = thread_join(t2)
+    r3 = thread_join(t3)
+    r4 = thread_join(t4)
+
+    assert(r1 == 20000)
+    assert(r2 == 20000)
+    assert(r3 == 20000)
+    assert(r4 == 20000)
+    assert(atomic.load(ptr) == 40000)
+}
+
+test "Subprocess execution returns exact child exit codes" {
+    assert(process.run("true") == 0)
+    assert(process.run("false") == 1)
+    assert(process.run("exit 42") == 42)
+}
+
+test "Multiprocessing fork + wait returns child exit code" {
+    pid = process.fork()
+    if pid == 0 {
+        exit(77)
+    }
+    rc = process.wait(pid)
+    assert(rc == 77)
+}
+
+# Entry point: run 4 OS threads + subprocess + print results
+sl = _shared_counter[0..8]
+ptr = atomic.slice_ptr(sl)
+atomic.store(ptr, 0)
+t1 = thread_spawn(atomic_worker, 5000)
+t2 = thread_spawn(atomic_worker, 5000)
+r1 = thread_join(t1)
+r2 = thread_join(t2)
+total = atomic.load(ptr)
+sp_rc = process.run("exit 7")
+print("Threads done: r1={r1} r2={r2} atomic_total={total} subprocess_rc={sp_rc}")
+exit(0)

@@ -21,6 +21,7 @@ from strata.backend.x86_64 import (
     encode_avx2_sub_ymm0,
     encode_avx2_zero_ymm0,
     encode_avx2_zeroupper,
+    encode_call_reg,
     encode_call_rel32,
     encode_call_rip_rel32,
     encode_cmp_reg,
@@ -33,6 +34,9 @@ from strata.backend.x86_64 import (
     encode_jmp_rel32,
     encode_lea_rip,
     encode_load_frame64,
+    encode_lock_cmpxchg_mem64,
+    encode_lock_xadd_mem64,
+    encode_mfence,
     encode_load_mem64,
     encode_load_mem_byte,
     encode_mov_from_xmm0,
@@ -116,6 +120,14 @@ def _inst_size(inst: dict[str, Any]) -> int:
         return len(encode_load_mem_byte(inst["dst"], inst["addr"]))
     if kind == "StoreMem64":
         return len(encode_store_mem64(inst["addr"], inst["src"]))
+    if kind == "LockXaddMem64":
+        return len(encode_lock_xadd_mem64(inst["addr"], inst["reg"]))
+    if kind == "LockCmpxchgMem64":
+        return len(encode_lock_cmpxchg_mem64(inst["addr"], inst["reg"]))
+    if kind == "Mfence":
+        return len(encode_mfence())
+    if kind == "CallReg":
+        return len(encode_call_reg(inst["reg"]))
     if kind == "StoreByte":
         return len(encode_store_byte(inst["addr"], inst["src"]))
     if kind == "AddImm":
@@ -207,7 +219,9 @@ def lower(ir: dict[str, Any], *, target: str = "linux-x86_64") -> dict[str, Any]
             raw = encode_mov_imm(inst["dst"], inst["value"])
             mnemonic = format_mov_mnemonic(inst["dst"], inst["value"])
         elif kind == "MovSym":
-            if target == "windows-x86_64":
+            if inst["symbol"] in code_label_offsets:
+                disp32 = code_label_offsets[inst["symbol"]] - (inst_off + LEA_RIP_SIZE)
+            elif target == "windows-x86_64":
                 disp32 = 0
                 pe_relocs.append({"offset": inst_off + 3, "symbol": inst["symbol"]})
             else:
@@ -297,6 +311,18 @@ def lower(ir: dict[str, Any], *, target: str = "linux-x86_64") -> dict[str, Any]
         elif kind == "StoreMem64":
             raw = encode_store_mem64(inst["addr"], inst["src"])
             mnemonic = f"mov [{inst['addr']}], {inst['src']}"
+        elif kind == "LockXaddMem64":
+            raw = encode_lock_xadd_mem64(inst["addr"], inst["reg"])
+            mnemonic = f"lock xadd [{inst['addr']}], {inst['reg']}"
+        elif kind == "LockCmpxchgMem64":
+            raw = encode_lock_cmpxchg_mem64(inst["addr"], inst["reg"])
+            mnemonic = f"lock cmpxchg [{inst['addr']}], {inst['reg']}"
+        elif kind == "Mfence":
+            raw = encode_mfence()
+            mnemonic = "mfence"
+        elif kind == "CallReg":
+            raw = encode_call_reg(inst["reg"])
+            mnemonic = f"call {inst['reg']}"
         elif kind == "StoreByte":
             raw = encode_store_byte(inst["addr"], inst["src"])
             mnemonic = f"mov byte [{inst['addr']}], {inst['src']}l"

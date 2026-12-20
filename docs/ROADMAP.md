@@ -54,8 +54,9 @@ This document defines the architectural boundaries of STRATA so the system stays
   - [x] `std.crypto` (`const_time_eq`, `fnv1a_64`, `djb2`, `xor_checksum`, kernel CSPRNG `random_i64` via `/dev/urandom`; audited FFI for AEAD/Ed25519 still planned)
 
 ### v0.7 — Concurrency Engine TODO
-- [ ] `std.thread` (Linux `clone` / `futex` OS threads without libc)
-- [ ] `std.atomic` (lock-free atomic `i64` loads, stores, CAS, fences)
+- [x] OS Threads (`thread_spawn` / `thread_join`: Linux `clone` + `futex`, Windows `CreateThread` + `WaitForSingleObject` — zero libc)
+- [x] `std.atomic` (hardware lock-free `lock xadd`, `lock cmpxchg`, `mfence` on Linux + Windows)
+- [x] Subprocess & Multiprocessing (`process.run` on Linux+Windows, `process.fork` / `process.wait`)
 - [ ] Arena ownership rules for safe sharing across threads (no data races on mutable `table`/`buf`)
 - [ ] `parallel for i in a..b` over disjoint SoA table chunks
 - [ ] Channels / thread pool built on explicit arenas

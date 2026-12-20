@@ -222,6 +222,22 @@ def _lower_expr(
             "span": copy_span(expr["span"]),
             "tags": copy_tags(expr["tags"]),
         }
+    if kind == "AtomicAddExpr":
+        return {"node": "AtomicAdd", "layer": "core2", "ptr": _lower_expr(expr["ptr"], table_layouts), "delta": _lower_expr(expr["delta"], table_layouts), "type": "i64", "span": copy_span(expr["span"]), "tags": copy_tags(expr["tags"])}
+    if kind == "AtomicCasExpr":
+        return {"node": "AtomicCas", "layer": "core2", "ptr": _lower_expr(expr["ptr"], table_layouts), "expected": _lower_expr(expr["expected"], table_layouts), "desired": _lower_expr(expr["desired"], table_layouts), "type": "i64", "span": copy_span(expr["span"]), "tags": copy_tags(expr["tags"])}
+    if kind == "AtomicLoadExpr":
+        return {"node": "AtomicLoad", "layer": "core2", "ptr": _lower_expr(expr["ptr"], table_layouts), "type": "i64", "span": copy_span(expr["span"]), "tags": copy_tags(expr["tags"])}
+    if kind == "AtomicStoreExpr":
+        return {"node": "AtomicStore", "layer": "core2", "ptr": _lower_expr(expr["ptr"], table_layouts), "value": _lower_expr(expr["value"], table_layouts), "type": "i64", "span": copy_span(expr["span"]), "tags": copy_tags(expr["tags"])}
+    if kind == "AtomicFenceExpr":
+        return {"node": "AtomicFence", "layer": "core2", "type": "i64", "span": copy_span(expr["span"]), "tags": copy_tags(expr["tags"])}
+    if kind == "ThreadSpawnExpr":
+        return {"node": "ThreadSpawn", "layer": "core2", "callee": expr["callee"], "arg": _lower_expr(expr["arg"], table_layouts), "type": "i64", "span": copy_span(expr["span"]), "tags": copy_tags(expr["tags"])}
+    if kind == "ThreadJoinExpr":
+        return {"node": "ThreadJoin", "layer": "core2", "handle": _lower_expr(expr["handle"], table_layouts), "type": "i64", "span": copy_span(expr["span"]), "tags": copy_tags(expr["tags"])}
+    if kind == "SysSubprocessExpr":
+        return {"node": "SysSubprocess", "layer": "core2", "cmd_ptr": _lower_expr(expr["cmd_ptr"], table_layouts), "type": "i64", "span": copy_span(expr["span"]), "tags": copy_tags(expr["tags"])}
     if kind == "SysTcpListenExpr":
         return {"node": "SysTcpListen", "layer": "core2", "port": _lower_expr(expr["port"], table_layouts), "type": "i64", "span": copy_span(expr["span"]), "tags": copy_tags(expr["tags"])}
     if kind == "SysAcceptExpr":

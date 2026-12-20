@@ -269,6 +269,25 @@ def _lower_expr(
             "span": copy_span(expr["span"]),
             "tags": copy_tags(expr["tags"]),
         }
+    if kind == "AtomicAddExpr":
+        return {"node": "AtomicAddExpr", "layer": "core3", "ptr": _lower_expr(expr["ptr"], env, fn_sigs, tables), "delta": _lower_expr(expr["delta"], env, fn_sigs, tables), "type": "i64", "span": copy_span(expr["span"]), "tags": copy_tags(expr["tags"])}
+    if kind == "AtomicCasExpr":
+        return {"node": "AtomicCasExpr", "layer": "core3", "ptr": _lower_expr(expr["ptr"], env, fn_sigs, tables), "expected": _lower_expr(expr["expected"], env, fn_sigs, tables), "desired": _lower_expr(expr["desired"], env, fn_sigs, tables), "type": "i64", "span": copy_span(expr["span"]), "tags": copy_tags(expr["tags"])}
+    if kind == "AtomicLoadExpr":
+        return {"node": "AtomicLoadExpr", "layer": "core3", "ptr": _lower_expr(expr["ptr"], env, fn_sigs, tables), "type": "i64", "span": copy_span(expr["span"]), "tags": copy_tags(expr["tags"])}
+    if kind == "AtomicStoreExpr":
+        return {"node": "AtomicStoreExpr", "layer": "core3", "ptr": _lower_expr(expr["ptr"], env, fn_sigs, tables), "value": _lower_expr(expr["value"], env, fn_sigs, tables), "type": "i64", "span": copy_span(expr["span"]), "tags": copy_tags(expr["tags"])}
+    if kind == "AtomicFenceExpr":
+        return {"node": "AtomicFenceExpr", "layer": "core3", "type": "i64", "span": copy_span(expr["span"]), "tags": copy_tags(expr["tags"])}
+    if kind == "ThreadSpawnExpr":
+        callee = expr["callee"]
+        if callee not in fn_sigs:
+            raise TypeCheckError(f"Unknown thread worker function '{callee}'", span=Span.from_dict(expr["span"]), layer="core4")
+        return {"node": "ThreadSpawnExpr", "layer": "core3", "callee": callee, "arg": _lower_expr(expr["arg"], env, fn_sigs, tables), "type": "i64", "span": copy_span(expr["span"]), "tags": copy_tags(expr["tags"])}
+    if kind == "ThreadJoinExpr":
+        return {"node": "ThreadJoinExpr", "layer": "core3", "handle": _lower_expr(expr["handle"], env, fn_sigs, tables), "type": "i64", "span": copy_span(expr["span"]), "tags": copy_tags(expr["tags"])}
+    if kind == "SysSubprocessExpr":
+        return {"node": "SysSubprocessExpr", "layer": "core3", "cmd_ptr": _lower_expr(expr["cmd_ptr"], env, fn_sigs, tables), "type": "i64", "span": copy_span(expr["span"]), "tags": copy_tags(expr["tags"])}
     if kind == "SysTcpListenExpr":
         return {"node": "SysTcpListenExpr", "layer": "core3", "port": _lower_expr(expr["port"], env, fn_sigs, tables), "type": "i64", "span": copy_span(expr["span"]), "tags": copy_tags(expr["tags"])}
     if kind == "SysAcceptExpr":
@@ -979,6 +998,9 @@ def lower(ir: dict[str, Any], *, test_mode: bool = False, debug: bool = False, b
             "SysAcceptExpr",
             "SysSleepMsExpr",
             "SysUiPresentExpr",
+            "ThreadSpawnExpr",
+            "ThreadJoinExpr",
+            "SysSubprocessExpr",
         }
     )
 
