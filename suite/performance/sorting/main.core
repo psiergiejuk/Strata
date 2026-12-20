@@ -1,0 +1,102 @@
+//! STRATA Performance Suite P08: In-Place Iterative Heapsort (200,000 i64 elements)
+//! Zero recursion stack, zero heap allocations, deterministic PRNG + sorted invariant check.
+
+table arr[200000] {
+    v: i64
+}
+
+@mutate(100)
+@pure
+@no_alloc
+fn lcg_next(seed: i64) -> i64 {
+    return (seed * 1103515245 + 12345) & 2147483647
+}
+
+@no_alloc
+fn sift_down(start: i64, end_idx: i64) -> i64 {
+    root = start
+    loop root * 2 + 1 <= end_idx {
+        child = root * 2 + 1
+        swap_idx = root
+        if arr.v[swap_idx] < arr.v[child] {
+            swap_idx = child
+        }
+        if child + 1 <= end_idx {
+            if arr.v[swap_idx] < arr.v[child + 1] {
+                swap_idx = child + 1
+            }
+        }
+        if swap_idx == root {
+            return 0
+        }
+        tmp = arr.v[root]
+        arr.v[root] = arr.v[swap_idx]
+        arr.v[swap_idx] = tmp
+        root = swap_idx
+    }
+    return 0
+}
+
+@no_alloc
+fn heapsort(n: i64) -> i64 {
+    # Build max-heap
+    start = (n - 2) / 2
+    loop start >= 0 {
+        sift_down(start, n - 1)
+        start = start - 1
+    }
+    # Extract max elements
+    end_idx = n - 1
+    loop end_idx > 0 {
+        tmp = arr.v[end_idx]
+        arr.v[end_idx] = arr.v[0]
+        arr.v[0] = tmp
+        end_idx = end_idx - 1
+        sift_down(0, end_idx)
+    }
+    return 0
+}
+
+@no_alloc
+fn is_sorted(n: i64) -> i64 {
+    i = 1
+    loop i < n {
+        if arr.v[i - 1] > arr.v[i] {
+            return 0
+        }
+        i = i + 1
+    }
+    return 1
+}
+
+test "lcg_next kills arithmetic mutants" {
+    assert(lcg_next(0) == 12345)
+    assert(lcg_next(1) == 1103527590)
+}
+
+test "heapsort sorts small array and preserves elements" {
+    arr.v[0] = 42
+    arr.v[1] = 7
+    arr.v[2] = 99
+    arr.v[3] = 1
+    arr.v[4] = 15
+    heapsort(5)
+    assert(is_sorted(5) == 1)
+    assert(arr.v[0] == 1)
+    assert(arr.v[4] == 99)
+}
+
+n = 200000
+seed = 42
+i = 0
+loop i < n {
+    seed = lcg_next(seed)
+    arr.v[i] = seed
+    i = i + 1
+}
+
+heapsort(n)
+ok = is_sorted(n)
+chk = ok + arr.v[0] + arr.v[100000] + arr.v[199999]
+print(chk)
+exit(0)
