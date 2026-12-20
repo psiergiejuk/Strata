@@ -18,7 +18,13 @@ from strata.frontend.docs import inject_doctests, render_markdown
 from strata.interp.debugger import debug_core2
 from strata.ir.span import StrataError
 from strata.pipeline import compile_all_layers, compile_to_elf64
-from strata.project import StrataProject, load_project, render_default_manifest
+from strata.project import (
+    StrataProject,
+    fetch_dependencies,
+    load_project,
+    render_default_manifest,
+    resolve_dependency_dirs,
+)
 from strata.quality.mutator import run_annotated_mutations, run_mutation_testing
 from strata.xray.printer import render_layer, render_xray_all
 
@@ -94,6 +100,9 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_clean = sub.add_parser("clean", help="Remove compiled build artifacts configured in strata.toml")
     p_clean.add_argument("--json", action="store_true", help="Emit clean result as JSON")
+
+    p_fetch = sub.add_parser("fetch", help="Fetch and SHA-256-verify [dependencies] from strata.toml and write strata.lock")
+    p_fetch.add_argument("--json", action="store_true", help="Emit fetch result as JSON")
 
     p_xray = sub.add_parser("xray", help="Inspect lowering across STRATA layers")
     p_xray.add_argument("source", type=Path, nargs="?", default=None)
@@ -178,6 +187,7 @@ def _build_features_manifest() -> dict[str, object]:
             "debug",
             "new",
             "clean",
+            "fetch",
             "features",
             "sign",
             "verify-sig",
@@ -224,6 +234,9 @@ def _build_features_manifest() -> dict[str, object]:
             "generics": False,
             "option_type": True,
             "project_manifest_toml": True,
+            "package_dependencies_toml": True,
+            "target_conditional_compilation": True,
+            "extern_dll_imports": True,
             "resource_must_close": True,
             "tuples": False,
             "closures": False,
@@ -543,6 +556,45 @@ def main(argv: list[str] | None = None) -> int:
             sys.stdout.write(f"Cleaned {proj.output_dir}\n" if removed else f"Nothing to clean ({proj.output_dir} does not exist)\n")
         return 0
 
+    if args.command == "fetch":
+        try:
+            proj = load_project()
+            locked = fetch_dependencies(proj)
+        except (FileNotFoundError, ValueError, RuntimeError) as err:
+            if args.json:
+                sys.stdout.write(
+                    json.dumps(
+                        {
+                            "schema_version": SCHEMA_VERSION,
+                            "ok": False,
+                            "command": "fetch",
+                            "error": str(err),
+                        },
+                        indent=2,
+                    )
+                    + "\n"
+                )
+            else:
+                sys.stderr.write(f"error: {err}\n")
+            return 1
+        if args.json:
+            sys.stdout.write(
+                json.dumps(
+                    {
+                        "schema_version": SCHEMA_VERSION,
+                        "ok": True,
+                        "command": "fetch",
+                        "lock_file": str(proj.lock_path),
+                        "dependencies": locked,
+                    },
+                    indent=2,
+                )
+                + "\n"
+            )
+        else:
+            sys.stdout.write(f"Fetched {len(locked)} dependencies -> {proj.lock_path.name}\n")
+        return 0
+
     active_project: StrataProject | None = None
     if args.source is None:
         try:
@@ -579,6 +631,12 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         src_dir = src_path.resolve().parent
+        if active_project is None:
+            try:
+                active_project = load_project(src_dir)
+            except FileNotFoundError:
+                active_project = None
+        dep_dirs = resolve_dependency_dirs(active_project)
         if args.command == "build":
             eff_target = args.target if args.target is not None else (active_project.target if active_project else "linux-x86_64")
             eff_debug = bool(args.debug or (active_project.debug if active_project else False))
@@ -597,6 +655,7 @@ def main(argv: list[str] | None = None) -> int:
                     source,
                     filename=src_path.name,
                     base_dir=src_dir,
+                    dep_dirs=dep_dirs,
                     debug=eff_debug,
                     protect=eff_protect,
                     target="linux-x86_64",
@@ -605,6 +664,7 @@ def main(argv: list[str] | None = None) -> int:
                     source,
                     filename=src_path.name,
                     base_dir=src_dir,
+                    dep_dirs=dep_dirs,
                     debug=eff_debug,
                     protect=eff_protect,
                     target="windows-x86_64",
@@ -647,6 +707,7 @@ def main(argv: list[str] | None = None) -> int:
                 source,
                 filename=src_path.name,
                 base_dir=src_dir,
+                dep_dirs=dep_dirs,
                 debug=eff_debug,
                 protect=eff_protect,
                 target=eff_target,
@@ -690,7 +751,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.command == "check":
-            layers = compile_all_layers(source, filename=src_path.name, base_dir=src_dir)
+            layers = compile_all_layers(source, filename=src_path.name, base_dir=src_dir, dep_dirs=dep_dirs)
             fns = [fn["name"] for fn in layers["core4"].get("functions", []) if fn.get("node") in ("FnDef", "Core1FnDef")]
             res_fns = [
                 fn["name"]
@@ -728,9 +789,9 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.command == "verify":
-            layers1 = compile_all_layers(source, filename=src_path.name, base_dir=src_dir)
-            elf1 = compile_to_elf64(source, filename=src_path.name, base_dir=src_dir)
-            elf2 = compile_to_elf64(source, filename=src_path.name, base_dir=src_dir)
+            layers1 = compile_all_layers(source, filename=src_path.name, base_dir=src_dir, dep_dirs=dep_dirs)
+            elf1 = compile_to_elf64(source, filename=src_path.name, base_dir=src_dir, dep_dirs=dep_dirs)
+            elf2 = compile_to_elf64(source, filename=src_path.name, base_dir=src_dir, dep_dirs=dep_dirs)
             repro_ok = elf1 == elf2
             sha = hashlib.sha256(elf1).hexdigest()
 
@@ -760,7 +821,7 @@ def main(argv: list[str] | None = None) -> int:
 
             # Run built-in tests + doctests
             test_src = inject_doctests(source)
-            test_elf = compile_to_elf64(test_src, filename=src_path.name, base_dir=src_dir, test_mode=True)
+            test_elf = compile_to_elf64(test_src, filename=src_path.name, base_dir=src_dir, dep_dirs=dep_dirs, test_mode=True)
             with tempfile.TemporaryDirectory() as tmp:
                 texe = Path(tmp) / f"{src_path.stem}_verify_test"
                 texe.write_bytes(test_elf)
@@ -796,7 +857,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0 if all_ok else 1
 
         if args.command == "run":
-            elf = compile_to_elf64(source, filename=src_path.name, base_dir=src_dir)
+            elf = compile_to_elf64(source, filename=src_path.name, base_dir=src_dir, dep_dirs=dep_dirs)
             with tempfile.TemporaryDirectory() as tmp:
                 exe = Path(tmp) / src_path.stem
                 exe.write_bytes(elf)
@@ -806,7 +867,7 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.command == "test":
             test_src = inject_doctests(source)
-            elf = compile_to_elf64(test_src, filename=src_path.name, base_dir=src_dir, test_mode=True)
+            elf = compile_to_elf64(test_src, filename=src_path.name, base_dir=src_dir, dep_dirs=dep_dirs, test_mode=True)
             with tempfile.TemporaryDirectory() as tmp:
                 exe = Path(tmp) / f"{src_path.stem}_test"
                 exe.write_bytes(elf)
@@ -932,7 +993,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0 if report["mutation_score"] >= eff_min_score else 1
 
         if args.command == "bench":
-            elf = compile_to_elf64(source, filename=src_path.name, base_dir=src_dir, bench_mode=True)
+            elf = compile_to_elf64(source, filename=src_path.name, base_dir=src_dir, dep_dirs=dep_dirs, bench_mode=True)
             with tempfile.TemporaryDirectory() as tmp:
                 exe = Path(tmp) / f"{src_path.stem}_bench"
                 exe.write_bytes(elf)
@@ -963,11 +1024,11 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.command == "debug":
-            layers = compile_all_layers(source, filename=src_path.name, base_dir=src_dir, debug=True, optimize=False)
+            layers = compile_all_layers(source, filename=src_path.name, base_dir=src_dir, dep_dirs=dep_dirs, debug=True, optimize=False)
             return debug_core2(layers["core2"], source, filename=src_path.name)
 
         if args.command == "xray":
-            layers = compile_all_layers(source, filename=src_path.name, base_dir=src_dir)
+            layers = compile_all_layers(source, filename=src_path.name, base_dir=src_dir, dep_dirs=dep_dirs)
             if args.json:
                 fns = [fn["name"] for fn in layers["core4"].get("functions", []) if fn.get("node") in ("FnDef", "Core1FnDef")]
                 res_fns = [
@@ -1009,7 +1070,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.command == "ir":
-            layers = compile_all_layers(source, filename=src_path.name, base_dir=src_dir)
+            layers = compile_all_layers(source, filename=src_path.name, base_dir=src_dir, dep_dirs=dep_dirs)
             payload = layers[args.layer] if args.layer else layers
             sys.stdout.write(json.dumps(payload, indent=2) + "\n")
             return 0

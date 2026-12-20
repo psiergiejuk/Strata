@@ -17,6 +17,7 @@ def compile_all_layers(
     *,
     arch: str = "x86_64",
     base_dir: Path | None = None,
+    dep_dirs: dict[str, Path] | None = None,
     test_mode: bool = False,
     debug: bool = False,
     bench_mode: bool = False,
@@ -25,7 +26,7 @@ def compile_all_layers(
     optimize: bool = True,
 ) -> dict[str, dict[str, Any]]:
     """Run the full canonical lowering cascade Core 4 -> Core 3 -> Core 2 -> Core 1 -> Core 0."""
-    c4 = resolve_imports(parse(source, filename=filename), base_dir=base_dir)
+    c4 = resolve_imports(parse(source, filename=filename), base_dir=base_dir, dep_dirs=dep_dirs)
     c3 = core4_to_core3.lower(c4, test_mode=test_mode, debug=debug, bench_mode=bench_mode, target=target)
     c2 = core3_to_core2.lower(c3, bounds_check=debug)
     if optimize and not debug:
@@ -49,6 +50,7 @@ def compile_to_elf64(
     *,
     arch: str = "x86_64",
     base_dir: Path | None = None,
+    dep_dirs: dict[str, Path] | None = None,
     test_mode: bool = False,
     debug: bool = False,
     bench_mode: bool = False,
@@ -61,6 +63,7 @@ def compile_to_elf64(
             source,
             filename=filename,
             base_dir=base_dir,
+            dep_dirs=dep_dirs,
             test_mode=test_mode,
             debug=debug,
             bench_mode=bench_mode,
@@ -71,6 +74,7 @@ def compile_to_elf64(
         filename=filename,
         arch=arch,
         base_dir=base_dir,
+        dep_dirs=dep_dirs,
         test_mode=test_mode,
         debug=debug,
         bench_mode=bench_mode,
@@ -87,6 +91,7 @@ def compile_to_universal_x86_64(
     filename: str = "<stdin>",
     *,
     base_dir: Path | None = None,
+    dep_dirs: dict[str, Path] | None = None,
     test_mode: bool = False,
     debug: bool = False,
     bench_mode: bool = False,
@@ -98,6 +103,7 @@ def compile_to_universal_x86_64(
         filename=filename,
         arch="x86_64",
         base_dir=base_dir,
+        dep_dirs=dep_dirs,
         test_mode=test_mode,
         debug=debug,
         bench_mode=bench_mode,
@@ -109,6 +115,7 @@ def compile_to_universal_x86_64(
         filename=filename,
         arch="x86_64",
         base_dir=base_dir,
+        dep_dirs=dep_dirs,
         test_mode=test_mode,
         debug=debug,
         bench_mode=bench_mode,
