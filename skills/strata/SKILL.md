@@ -78,8 +78,10 @@ test "compute works" {
 - **`table name[N] { col: i64 ... }`**: fixed-row columnar SoA arena (`@layout(AoS)` optional). Prefer `table` for numeric batches and aggregations.
 - **`buf name[N]`**: raw byte arena (`u8`). Use for file I/O, parsing, and byte streams.
 - **`[]u8` slice**: borrowed `(ptr, len)` view passed downward into functions; never return a slice to dead local memory.
-- **`defer`**: schedule cleanup (`defer file_close(fd)`) immediately after acquiring a resource. Runs LIFO on `return` and `exit`.
-- **`Result<T, E>`**: must be handled via `match` or `?` (`must_use` is enforced at compile time). Zero heap allocation (`(rax, rdx)` in Core 2).
+- **`defer`**: schedule cleanup (`defer file_close(fd)`, `defer ipc.destroy(ring)`) immediately after acquiring a resource. Works in `fn`, top-level, and `test "..."` blocks; runs LIFO on `return` and `exit`.
+- **`@must_close`**: annotate handle-producing functions (`@must_close fn open_res() -> i64`); the compiler enforces at compile time (`E2002`) that every acquired handle is closed (`defer`/cleanup) or returned.
+- **`Option<T>` & `Result<T, E>`**: zero-cost dual-register `(rax, rdx)` ABI (`Some(v)`/`None` and `Ok(v)`/`Err(e)`), `match`, and `?` propagation (`must_use` enforced at compile time, 0 B heap).
+- **`strata.toml` projects**: run `strata check --json`, `strata test --json`, `strata verify --json`, `strata build --json`, `strata clean --json` with zero file arguments. See the 15 verified reference projects in `suite/` (`performance/`, `applications/`, `concurrency/`, `platform/`, `quality/`, `gui/`, `toolchain/`).
 
 ## 4. Verification Loop (Mandatory)
 

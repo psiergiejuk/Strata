@@ -18,7 +18,9 @@ Core 4 (Ergonomics & Tests) → Core 3 (Scoped Arenas) → Core 2 (Portable Anch
 - **Zero-Libc Concurrency, Hardware Atomics, Subprocess & Hardened Shared Memory IPC (`std.ipc`):** native OS threads (`thread_spawn` / `thread_join`: Linux `clone`+`futex`, Windows `CreateThread`), lock-free x86-64 hardware atomics (`std.atomic`: `lock xadd`, `lock cmpxchg`, `mfence`), subprocess execution (`process.run` on Linux + Windows), multiprocessing (`process.fork` / `process.wait`), and a 64 B cache-line-padded lock-free Shared Memory Ring Buffer (`std.ipc`: Linux `MAP_SHARED`, Windows `CreateFileMappingA`/`MapViewOfFile`, handle/magic validation, hybrid spin+sleep ~0% idle CPU, `pop_timeout`, and `close` wakeup).
 - **Unified STRATA JSON Protocol & Agent-Ready Kit:** [AGENTS.md](AGENTS.md), [skills/strata/SKILL.md](skills/strata/SKILL.md), `./strata features` live JSON manifest, and consistent `--json` output (`schema_version: "1.0"`, `ok`, `command`, stable error codes `E1001`–`E4001`) across `check`, `build`, `test`, `verify`, `mutate`, `bench`, `xray`, `inspect`, `sign`, and `verify-sig`.
 - **First-Class Language-Level Mutation Testing (`@mutate` / `@mutate(N)` & `./strata mutate [--json]`):** annotate critical functions with `@mutate(100)` so `./strata test` automatically mutates them in RAM (`memfd_create`) and fails if any mutant survives — or run whole-file mutation analysis via `./strata mutate --json` (0 bytes in production binaries).
-- **Zero-Cost Error Model + `xray` Error Flow + `-g` Error Return Trace:** first-class `enum`, `Result<T, E>` lowered to `(rax, rdx)` (0 B heap, 0 `.eh_frame`), `Ok`/`Err`, `?` propagation, `must_use` enforcement, static `[Error Flow Diagnostics]` in `xray`, and chronological Error Return Trace on `stderr` in `-g` debug builds.
+- **Zero-Cost `Option<T>`, `Result<T, E>` & `@must_close` Resource Safety:** first-class `enum`, `Option<T>` (`Some`/`None`), `Result<T, E>` lowered to `(rax, rdx)` (0 B heap, 0 `.eh_frame`), `?` propagation, `must_use`, compile-time `@must_close` handle leak prevention (`E2002`), static `[Error Flow Diagnostics]` in `xray`, and chronological Error Return Trace in `-g` debug builds.
+- **Optimizer v1.1 (`src/strata/passes/optimizer.py`):** Core 2 Constant Folding/Propagation, Algebraic Simplification, Strength Reduction (`* 2^k → << k`), Dead Code Elimination, Direct & Additive Tail Call Optimization (TCO), plus Core 1 peephole (`CmpImm`, `push/pop` folding, frame-pointer omission, base-case shrink-wrapping) — automatically disabled in `-g` debug builds.
+- **Project Workflow (`strata.toml`) & Unified STRATA JSON Protocol:** `strata new` scaffolds a `strata.toml` project; `strata check/test/verify/build/run/clean --json` work with zero file arguments and emit a uniform JSON schema (`schema_version: "1.0"`, `ok`, `command`, stable error codes `E1001`–`E4001`).
 - **Unconditional W^X & Effect Contracts:** zero `RWX` code paths in `elf64.py` and `pe64.py`; transitive `@no_alloc`, `@no_io`, `@no_syscall`, and `@pure` contracts checked at `Core 4 → Core 3`.
 - **Data-Oriented SoA/SIMD + Zero-Alloc Fusion:** `table sensors[N]` (`@layout(SoA)`/`@layout(AoS)`), 256-bit AVX2 `count`/`sum`, `min`/`max`, and single-pass fused `table.filter(c1 > c2).sum(c3)` with zero temporary allocations.
 - **Native Quality Engine, Verification & STRATA Shield:** built-in `test`/`assert`/`with mock`, doctests (`./strata doc`), native `benchmark "..."` (`./strata bench`, 0 B in production), `./strata verify [--json]` (Verification Report), `./strata build --protect` (W^X string obfuscation), and `./strata sign` / `verify-sig` (`HMAC-SHA256`).
@@ -111,15 +113,20 @@ Measured on Linux `x86_64` via `python3 benchmarks/run_benchmarks.py` (median of
 | Node.js (V8) | 249.1 ms | — | 4.29x |
 | Python 3.14 | 1499.4 ms | — | 25.80x |
 
-## Testing & Verification
+## Testing, STRATA Suite (15 Projects) & Verification
 
 ```bash
-# Run all 315+ tests (unit, layer boundaries, golden snapshots, E2E ELF64/PE64/SUEF, W^X, differential, Stage 2 zero-Python toolchain)
+# Run all 320+ tests (unit, golden, E2E ELF64/PE64/SUEF, W^X, differential, Stage 2 zero-Python toolchain, 15-project Suite)
 pytest -q
 
-# Run mutation testing on compiler passes
-mutmut run "strata.passes.*"
+# Run the Wave 1 Performance Suite against C (-O0/-O2) and Rust (-O) -> suite/reports/latest.json
+python3 suite/run_suite.py
 ```
+
+The `suite/` directory contains **15 standalone `strata.toml` projects** (all `@mutate(100)`, W^X, reproducible SHA-256, CI-verified):
+- **Performance (`suite/performance/`):** `matmul` (16×16 cache-tiled), `soa_vs_aos` (AVX2 SIMD), `hash_table` (`Option<i64>`), `sorting` (200K Heapsort, within ~4% of `rustc -O`), `memory_bw` (L1/L2/RAM).
+- **Applications & Concurrency (`suite/applications/`, `suite/concurrency/`):** `csv_analytics`, `log_analyzer`, `mini_kv_db` (`@must_close` + `Option<i64>`), `thread_pool` (4 OS threads + `std.atomic`), `ipc_pipeline` (`fork` + `std.ipc`).
+- **Platform, Quality, GUI & Agent (`suite/platform/`, `suite/quality/`, `suite/gui/`, `suite/toolchain/`):** `universal_cli` (SUEF v1), `json_fuzz` (200 fuzz cases), `contract_fortress`, `notes_app` (GUI + Headless + `ui.dump()`), `agent_challenge`.
 
 ## Editor Support (Vim & VS Code)
 
