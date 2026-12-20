@@ -1,0 +1,62 @@
+//! STRATA Platform Suite S10: 1-File Universal Linux+Windows SUEF v1 CLI Utility
+//! Builds with `strata build` directly into a single SUEF v1 .exe (W^X PE32+ + W^X ELF64).
+
+table metrics[64] {
+    val: i64
+    limit: i64
+}
+
+@mutate(100)
+@pure
+@no_alloc
+fn scale_metric(v: i64, cap: i64) -> i64 {
+    if v > cap {
+        return cap * 2
+    }
+    return v + 10
+}
+
+@no_alloc
+fn find_first_over(n: i64) -> Option<i64> {
+    i = 0
+    loop i < n {
+        if metrics.val[i] > metrics.limit[i] {
+            return Some(i)
+        }
+        i = i + 1
+    }
+    return None
+}
+
+test "scale_metric kills all boundary and arithmetic mutants" {
+    assert(scale_metric(0, 100) == 10)
+    assert(scale_metric(100, 100) == 110)
+    assert(scale_metric(101, 100) == 200)
+}
+
+test "find_first_over returns Some or None accurately" {
+    for i in 0..8 {
+        metrics.val[i] = i * 10
+        metrics.limit[i] = 45
+    }
+    idx = -1
+    match find_first_over(8) {
+        Some(v) { idx = v }
+        None { idx = -1 }
+    }
+    assert(idx == 5)
+}
+
+for i in 0..64 {
+    metrics.val[i] = scale_metric(i * 3, 120)
+    metrics.limit[i] = 80
+}
+over = metrics.count(val > limit)
+total = metrics.sum(val)
+first = -1
+match find_first_over(64) {
+    Some(v) { first = v }
+    None { first = -1 }
+}
+print("STRATA_UNIVERSAL_CLI over={over} first={first} total={total}")
+exit(0)
