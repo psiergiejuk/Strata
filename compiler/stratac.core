@@ -19,7 +19,7 @@ buf modbuf[32768]
 # 16: const_count, 17: rw_len,   18: test_mode,  19: tf_slot,
 # 20: total_tf_slot, 21: struct_cnt, 22: sfield_cnt, 23: svar_cnt,
 # 24: defer_cnt, 25: defer_base, 26: mock_cnt
-table st[32] {
+table st[40] {
     v: i64
 }
 
@@ -194,6 +194,85 @@ fn add_rw_reloc(rw_off: i64) -> i64 {
     return 0
 }
 
+fn add_iat_reloc(kind: i64) -> i64 {
+    # kind: 2=ExitProcess, 3=GetStdHandle, 4=WriteFile, 5=VirtualAlloc
+    rc = st.v[6]
+    relocs.code_off[rc] = st.v[3]
+    relocs.ro_off[rc] = 0
+    relocs.is_rw[rc] = kind
+    st.v[6] = rc + 1
+    emit_u32(0)
+    return 0
+}
+
+fn emit_win_exit() -> i64 {
+    # mov rcx, rax; and rsp, -16; sub rsp, 32; call [rip + .iat.ExitProcess]
+    emit_u8(0x48)
+    emit_u8(0x89)
+    emit_u8(0xC1)
+    emit_u8(0x48)
+    emit_u8(0x83)
+    emit_u8(0xE4)
+    emit_u8(0xF0)
+    emit_u8(0x48)
+    emit_u8(0x83)
+    emit_u8(0xEC)
+    emit_u8(0x20)
+    emit_u8(0xFF)
+    emit_u8(0x15)
+    add_iat_reloc(2)
+    return 0
+}
+
+fn emit_win_write_rcx_r8() -> i64 {
+    # Writes (ptr=rcx, len=r8) to Windows stdout via GetStdHandle(-11) + WriteFile
+    emit_u8(0x49)
+    emit_u8(0x89)
+    emit_u8(0xCC)
+    emit_u8(0x4D)
+    emit_u8(0x89)
+    emit_u8(0xC5)
+    emit_u8(0x48)
+    emit_u8(0x83)
+    emit_u8(0xEC)
+    emit_u8(0x40)
+    emit_u8(0x48)
+    emit_u8(0xC7)
+    emit_u8(0xC1)
+    emit_u32(-11)
+    emit_u8(0xFF)
+    emit_u8(0x15)
+    add_iat_reloc(3)
+    emit_u8(0x48)
+    emit_u8(0x89)
+    emit_u8(0xC1)
+    emit_u8(0x4C)
+    emit_u8(0x89)
+    emit_u8(0xE2)
+    emit_u8(0x4D)
+    emit_u8(0x89)
+    emit_u8(0xE8)
+    emit_u8(0x4C)
+    emit_u8(0x8D)
+    emit_u8(0x4C)
+    emit_u8(0x24)
+    emit_u8(0x30)
+    emit_u8(0x48)
+    emit_u8(0xC7)
+    emit_u8(0x44)
+    emit_u8(0x24)
+    emit_u8(0x20)
+    emit_u32(0)
+    emit_u8(0xFF)
+    emit_u8(0x15)
+    add_iat_reloc(4)
+    emit_u8(0x48)
+    emit_u8(0x83)
+    emit_u8(0xC4)
+    emit_u8(0x40)
+    return 0
+}
+
 fn alloc_rw_slot8() -> i64 {
     off = st.v[17]
     k = 0
@@ -206,6 +285,43 @@ fn alloc_rw_slot8() -> i64 {
 }
 
 fn emit_mmap_to_slot(total_bytes: i64, ro_off: i64) -> i64 {
+    if st.v[32] == 1 {
+        # Windows VirtualAlloc(NULL, total_bytes, MEM_COMMIT|MEM_RESERVE=0x3000, PAGE_READWRITE=4)
+        emit_u8(0x48)
+        emit_u8(0x83)
+        emit_u8(0xEC)
+        emit_u8(0x30)
+        emit_u8(0x48)
+        emit_u8(0x31)
+        emit_u8(0xC9)
+        emit_u8(0x48)
+        emit_u8(0xC7)
+        emit_u8(0xC2)
+        emit_u32(total_bytes)
+        emit_u8(0x49)
+        emit_u8(0xC7)
+        emit_u8(0xC0)
+        emit_u32(0x3000)
+        emit_u8(0x49)
+        emit_u8(0xC7)
+        emit_u8(0xC1)
+        emit_u32(4)
+        emit_u8(0xFF)
+        emit_u8(0x15)
+        add_iat_reloc(5)
+        emit_u8(0x48)
+        emit_u8(0x83)
+        emit_u8(0xC4)
+        emit_u8(0x30)
+        emit_u8(0x4C)
+        emit_u8(0x8D)
+        emit_u8(0x1D)
+        add_rw_reloc(ro_off)
+        emit_u8(0x49)
+        emit_u8(0x89)
+        emit_u8(0x03)
+        return 0
+    }
     # rax=9 (mmap), rdi=0, rsi=total_bytes, rdx=3, r10=0x22, r8=-1, r9=0
     emit_u8(0x48)
     emit_u8(0xC7)
@@ -2597,22 +2713,26 @@ fn emit_print_i64_nl(add_nl: i64) -> i64 {
     emit_u8(0xC0)
     emit_u8(0x01)
     patch_rel32(p_wr, st.v[3])
-    emit_u8(0x48)
-    emit_u8(0xC7)
-    emit_u8(0xC0)
-    emit_u32(1)
-    emit_u8(0x48)
-    emit_u8(0xC7)
-    emit_u8(0xC7)
-    emit_u32(1)
-    emit_u8(0x48)
-    emit_u8(0x89)
-    emit_u8(0xCE)
-    emit_u8(0x4C)
-    emit_u8(0x89)
-    emit_u8(0xC2)
-    emit_u8(0x0F)
-    emit_u8(0x05)
+    if st.v[32] == 1 {
+        emit_win_write_rcx_r8()
+    } else {
+        emit_u8(0x48)
+        emit_u8(0xC7)
+        emit_u8(0xC0)
+        emit_u32(1)
+        emit_u8(0x48)
+        emit_u8(0xC7)
+        emit_u8(0xC7)
+        emit_u32(1)
+        emit_u8(0x48)
+        emit_u8(0x89)
+        emit_u8(0xCE)
+        emit_u8(0x4C)
+        emit_u8(0x89)
+        emit_u8(0xC2)
+        emit_u8(0x0F)
+        emit_u8(0x05)
+    }
     emit_u8(0x48)
     emit_u8(0x83)
     emit_u8(0xC4)
@@ -2828,6 +2948,19 @@ fn parse_test_decl() -> i64 {
 }
 
 fn emit_write_ro(ro_start: i64, byte_len: i64) -> i64 {
+    if st.v[32] == 1 {
+        # lea rcx, [rip + ro_start]; mov r8, byte_len; write to Windows stdout
+        emit_u8(0x48)
+        emit_u8(0x8D)
+        emit_u8(0x0D)
+        add_ro_reloc(ro_start)
+        emit_u8(0x49)
+        emit_u8(0xC7)
+        emit_u8(0xC0)
+        emit_u32(byte_len)
+        emit_win_write_rcx_r8()
+        return 0
+    }
     emit_u8(0x48)
     emit_u8(0xC7)
     emit_u8(0xC0)
@@ -3539,6 +3672,10 @@ fn parse_stmt() -> i64 {
         if st.v[18] == 1 {
             return 0
         }
+        if st.v[32] == 1 {
+            emit_win_exit()
+            return 0
+        }
         emit_u8(0x48)
         emit_u8(0x89)
         emit_u8(0xC7)
@@ -4085,33 +4222,35 @@ fn compile_program() -> i64 {
         st.v[20] = alloc_rw_slot8()
     }
 
-    # Save Linux kernel initial [rsp] -> __argc and rsp+8 -> __argv BEFORE push rbp
-    emit_u8(0x48)
-    emit_u8(0x8B)
-    emit_u8(0x04)
-    emit_u8(0x24)
-    emit_u8(0x4C)
-    emit_u8(0x8D)
-    emit_u8(0x1D)
-    add_rw_reloc(0)
-    emit_u8(0x49)
-    emit_u8(0x89)
-    emit_u8(0x03)
+    # Save Linux kernel initial [rsp] -> __argc and rsp+8 -> __argv BEFORE push rbp (Linux ELF64 only)
+    if st.v[32] == 0 {
+        emit_u8(0x48)
+        emit_u8(0x8B)
+        emit_u8(0x04)
+        emit_u8(0x24)
+        emit_u8(0x4C)
+        emit_u8(0x8D)
+        emit_u8(0x1D)
+        add_rw_reloc(0)
+        emit_u8(0x49)
+        emit_u8(0x89)
+        emit_u8(0x03)
 
-    emit_u8(0x48)
-    emit_u8(0x89)
-    emit_u8(0xE0)
-    emit_u8(0x48)
-    emit_u8(0x83)
-    emit_u8(0xC0)
-    emit_u8(0x08)
-    emit_u8(0x4C)
-    emit_u8(0x8D)
-    emit_u8(0x1D)
-    add_rw_reloc(8)
-    emit_u8(0x49)
-    emit_u8(0x89)
-    emit_u8(0x03)
+        emit_u8(0x48)
+        emit_u8(0x89)
+        emit_u8(0xE0)
+        emit_u8(0x48)
+        emit_u8(0x83)
+        emit_u8(0xC0)
+        emit_u8(0x08)
+        emit_u8(0x4C)
+        emit_u8(0x8D)
+        emit_u8(0x1D)
+        add_rw_reloc(8)
+        emit_u8(0x49)
+        emit_u8(0x89)
+        emit_u8(0x03)
+    }
 
     # Top-level prologue: push rbp; mov rbp, rsp; sub rsp, 2048
     emit_u8(0x55)
@@ -4132,39 +4271,48 @@ fn compile_program() -> i64 {
     }
 
     # Default exit (exit([total_tf_slot]) in --test mode, else exit(0))
-    if st.v[18] == 1 {
+    if st.v[32] == 1 {
         emit_u8(0x48)
-        emit_u8(0x8D)
-        emit_u8(0x05)
-        add_rw_reloc(st.v[20])
-        emit_u8(0x48)
-        emit_u8(0x8B)
-        emit_u8(0x38)
+        emit_u8(0x31)
+        emit_u8(0xC0)
+        emit_win_exit()
     } else {
+        if st.v[18] == 1 {
+            emit_u8(0x48)
+            emit_u8(0x8D)
+            emit_u8(0x05)
+            add_rw_reloc(st.v[20])
+            emit_u8(0x48)
+            emit_u8(0x8B)
+            emit_u8(0x38)
+        } else {
+            emit_u8(0x48)
+            emit_u8(0xC7)
+            emit_u8(0xC7)
+            emit_u32(0)
+        }
         emit_u8(0x48)
         emit_u8(0xC7)
-        emit_u8(0xC7)
-        emit_u32(0)
+        emit_u8(0xC0)
+        emit_u32(60)
+        emit_u8(0x0F)
+        emit_u8(0x05)
     }
-    emit_u8(0x48)
-    emit_u8(0xC7)
-    emit_u8(0xC0)
-    emit_u32(60)
-    emit_u8(0x0F)
-    emit_u8(0x05)
 
-    # Patch RIP-relative .rodata and W^X .rwdata relocations
-    code_len = st.v[3]
-    ro_len = st.v[4]
-    rc = st.v[6]
-    r = 0
-    loop r < rc {
-        if relocs.is_rw[r] == 1 {
-            patch_rel32(relocs.code_off[r], code_len + ro_len + 0x1000 + relocs.ro_off[r])
-        } else {
-            patch_rel32(relocs.code_off[r], code_len + relocs.ro_off[r])
+    # Patch RIP-relative .rodata and W^X .rwdata relocations (Linux ELF64; PE64 patches in build_pe64)
+    if st.v[32] == 0 {
+        code_len = st.v[3]
+        ro_len = st.v[4]
+        rc = st.v[6]
+        r = 0
+        loop r < rc {
+            if relocs.is_rw[r] == 1 {
+                patch_rel32(relocs.code_off[r], code_len + ro_len + 0x1000 + relocs.ro_off[r])
+            } else {
+                patch_rel32(relocs.code_off[r], code_len + relocs.ro_off[r])
+            }
+            r = r + 1
         }
-        r = r + 1
     }
 
     # Patch function call relocations
@@ -4259,21 +4407,312 @@ fn build_elf64() -> i64 {
     return total_size
 }
 
+# --- Standalone Windows PE32+ Emitter (Strict W^X + STRATA\x01\x00 Universal Magic) ---
+
+fn align_up(val: i64, al: i64) -> i64 {
+    return (val + al - 1) & (0 - al)
+}
+
+fn elf_zeros(n: i64) -> i64 {
+    k = 0
+    loop k < n {
+        elf_u8(0)
+        k = k + 1
+    }
+    return 0
+}
+
+fn emit_pe_sect_hdr(c0: i64, c1: i64, c2: i64, c3: i64, c4: i64, c5: i64, vsize: i64, rva: i64, raw_sz: i64, foff: i64, chars: i64) -> i64 {
+    elf_u8(c0)
+    elf_u8(c1)
+    elf_u8(c2)
+    elf_u8(c3)
+    elf_u8(c4)
+    elf_u8(c5)
+    elf_u8(0)
+    elf_u8(0)
+    elf_u32(vsize)
+    elf_u32(rva)
+    elf_u32(raw_sz)
+    elf_u32(foff)
+    elf_u32(0)
+    elf_u32(0)
+    elf_u16(0)
+    elf_u16(0)
+    elf_u32(chars)
+    return 0
+}
+
+fn build_pe64() -> i64 {
+    code_len = st.v[3]
+    ro_len = st.v[4]
+    rw_len = st.v[17]
+    if rw_len < 16 {
+        rw_len = 16
+    }
+
+    text_rva = 0x1000
+    text_raw = align_up(code_len, 0x200)
+    text_foff = 0x200
+
+    rdata_rva = text_rva + align_up(code_len, 0x1000)
+    rdata_vsize = 192 + ro_len
+    rdata_raw = align_up(rdata_vsize, 0x200)
+    rdata_foff = text_foff + text_raw
+
+    data_rva = rdata_rva + align_up(rdata_vsize, 0x1000)
+    data_raw = align_up(rw_len, 0x200)
+    data_foff = rdata_foff + rdata_raw
+
+    img_size = data_rva + align_up(rw_len, 0x1000)
+    total_size = data_foff + data_raw
+
+    # Patch all RIP-relative relocations in code[] against PE32+ RVAs
+    rc = st.v[6]
+    r = 0
+    loop r < rc {
+        poff = relocs.code_off[r]
+        kind = relocs.is_rw[r]
+        target_rva = 0
+        if kind == 0 {
+            target_rva = rdata_rva + 192 + relocs.ro_off[r]
+        } else if kind == 1 {
+            target_rva = data_rva + relocs.ro_off[r]
+        } else if kind == 2 {
+            target_rva = rdata_rva
+        } else if kind == 3 {
+            target_rva = rdata_rva + 8
+        } else if kind == 4 {
+            target_rva = rdata_rva + 16
+        } else {
+            target_rva = rdata_rva + 24
+        }
+        disp = target_rva - (text_rva + poff + 4)
+        patch_u32(poff, disp)
+        r = r + 1
+    }
+
+    # 1) DOS Header (0x50 bytes) with STRATA\x01\x00 universal magic at 0x40, e_lfanew = 0x50
+    elf_u8(77)
+    elf_u8(90)
+    elf_zeros(58)
+    elf_u32(0x50)
+    # 0x40..0x47: "STRATA\x01\x00"
+    elf_u8(83)
+    elf_u8(84)
+    elf_u8(82)
+    elf_u8(65)
+    elf_u8(84)
+    elf_u8(65)
+    elf_u8(1)
+    elf_u8(0)
+    elf_zeros(8)
+
+    # 2) PE Signature + COFF File Header (24 bytes)
+    elf_u8(80)
+    elf_u8(69)
+    elf_u8(0)
+    elf_u8(0)
+    elf_u16(0x8664)
+    elf_u16(3)
+    elf_u32(0)
+    elf_u32(0)
+    elf_u32(0)
+    elf_u16(240)
+    elf_u16(0x0022)
+
+    # 3) PE32+ Optional Header (240 bytes)
+    elf_u16(0x020B)
+    elf_u8(1)
+    elf_u8(0)
+    elf_u32(text_raw)
+    elf_u32(rdata_raw + data_raw)
+    elf_u32(0)
+    elf_u32(text_rva)
+    elf_u32(text_rva)
+    elf_u64(0x140000000)
+    elf_u32(0x1000)
+    elf_u32(0x200)
+    elf_u16(6)
+    elf_u16(0)
+    elf_u16(0)
+    elf_u16(0)
+    elf_u16(6)
+    elf_u16(0)
+    elf_u32(0)
+    elf_u32(img_size)
+    elf_u32(0x200)
+    elf_u32(0)
+    elf_u16(3)
+    elf_u16(0x0100)
+    elf_u64(0x100000)
+    elf_u64(0x1000)
+    elf_u64(0x100000)
+    elf_u64(0x1000)
+    elf_u32(0)
+    elf_u32(16)
+    # DataDirectory[0..15] (128 bytes): [1]=IDT (rdata_rva+40, 40), [12]=IAT (rdata_rva, 40)
+    elf_u32(0)
+    elf_u32(0)
+    elf_u32(rdata_rva + 40)
+    elf_u32(40)
+    elf_zeros(80)
+    elf_u32(rdata_rva)
+    elf_u32(40)
+    elf_zeros(24)
+
+    # 4) Section Headers (3 * 40 = 120 bytes; strictly W^X!)
+    emit_pe_sect_hdr(46, 116, 101, 120, 116, 0, code_len, text_rva, text_raw, text_foff, 0x60000020)
+    emit_pe_sect_hdr(46, 114, 100, 97, 116, 97, rdata_vsize, rdata_rva, rdata_raw, rdata_foff, 0x40000040)
+    emit_pe_sect_hdr(46, 100, 97, 116, 97, 0, rw_len, data_rva, data_raw, data_foff, 0xC0000040)
+
+    # Pad headers to 0x200 (0x50 + 24 + 240 + 120 = 464 -> 48 zeros)
+    elf_zeros(0x200 - st.v[7])
+
+    # 5) .text section
+    i = 0
+    loop i < code_len {
+        elf_u8(code[i])
+        i = i + 1
+    }
+    elf_zeros(text_raw - code_len)
+
+    # 6) .rdata section (192-byte KERNEL32.dll IAT/IDT/ILT/HintNames + rodata[])
+    # IAT (40 bytes)
+    elf_u64(rdata_rva + 120)
+    elf_u64(rdata_rva + 134)
+    elf_u64(rdata_rva + 150)
+    elf_u64(rdata_rva + 162)
+    elf_u64(0)
+    # IDT (40 bytes)
+    elf_u32(rdata_rva + 80)
+    elf_u32(0)
+    elf_u32(0)
+    elf_u32(rdata_rva + 178)
+    elf_u32(rdata_rva)
+    elf_zeros(20)
+    # ILT (40 bytes)
+    elf_u64(rdata_rva + 120)
+    elf_u64(rdata_rva + 134)
+    elf_u64(rdata_rva + 150)
+    elf_u64(rdata_rva + 162)
+    elf_u64(0)
+    # Hint/Name 0 (14B @ 120): 0, "ExitProcess\0"
+    elf_u16(0)
+    elf_u8(69)
+    elf_u8(120)
+    elf_u8(105)
+    elf_u8(116)
+    elf_u8(80)
+    elf_u8(114)
+    elf_u8(111)
+    elf_u8(99)
+    elf_u8(101)
+    elf_u8(115)
+    elf_u8(115)
+    elf_u8(0)
+    # Hint/Name 1 (16B @ 134): 0, "GetStdHandle\0\0"
+    elf_u16(0)
+    elf_u8(71)
+    elf_u8(101)
+    elf_u8(116)
+    elf_u8(83)
+    elf_u8(116)
+    elf_u8(100)
+    elf_u8(72)
+    elf_u8(97)
+    elf_u8(110)
+    elf_u8(100)
+    elf_u8(108)
+    elf_u8(101)
+    elf_u8(0)
+    elf_u8(0)
+    # Hint/Name 2 (12B @ 150): 0, "WriteFile\0"
+    elf_u16(0)
+    elf_u8(87)
+    elf_u8(114)
+    elf_u8(105)
+    elf_u8(116)
+    elf_u8(101)
+    elf_u8(70)
+    elf_u8(105)
+    elf_u8(108)
+    elf_u8(101)
+    elf_u8(0)
+    # Hint/Name 3 (16B @ 162): 0, "VirtualAlloc\0\0"
+    elf_u16(0)
+    elf_u8(86)
+    elf_u8(105)
+    elf_u8(114)
+    elf_u8(116)
+    elf_u8(117)
+    elf_u8(97)
+    elf_u8(108)
+    elf_u8(65)
+    elf_u8(108)
+    elf_u8(108)
+    elf_u8(111)
+    elf_u8(99)
+    elf_u8(0)
+    elf_u8(0)
+    # DLL Name (14B @ 178): "KERNEL32.dll\0\0" -> ends at 192
+    elf_u8(75)
+    elf_u8(69)
+    elf_u8(82)
+    elf_u8(78)
+    elf_u8(69)
+    elf_u8(76)
+    elf_u8(51)
+    elf_u8(50)
+    elf_u8(46)
+    elf_u8(100)
+    elf_u8(108)
+    elf_u8(108)
+    elf_u8(0)
+    elf_u8(0)
+
+    j = 0
+    loop j < ro_len {
+        elf_u8(rodata[j])
+        j = j + 1
+    }
+    elf_zeros(rdata_raw - rdata_vsize)
+
+    # 7) .data section
+    k = 0
+    loop k < rw_len {
+        elf_u8(rwdata[k])
+        k = k + 1
+    }
+    elf_zeros(data_raw - rw_len)
+    return total_size
+}
+
 # --- Entry point ---
 
 if os.argc() < 3 {
-    print("Usage: stratac [--test | --xray | -g] <input.core> <output_bin>")
+    print("Usage: stratac [--test | --xray | -g | --win | --target windows-x86_64] <input.core> <output_bin>")
     exit(1)
 }
 
 in_path = os.argv(1)
 out_path = os.argv(2)
-if os.argc() >= 4 {
+if os.argc() >= 5 {
+    flag = os.argv(1)
+    tgt = os.argv(2)
+    if flag[2] == 116 and tgt[0] == 119 {
+        st.v[32] = 1
+    }
+    in_path = os.argv(3)
+    out_path = os.argv(4)
+} else if os.argc() >= 4 {
     flag = os.argv(1)
     if flag[1] == 103 {
         st.v[28] = 1
     } else if flag[2] == 120 {
         st.v[31] = 1
+    } else if flag[2] == 119 {
+        st.v[32] = 1
     } else {
         st.v[18] = 1
     }
@@ -4291,7 +4730,12 @@ file_close(rfd)
 
 lex_all()
 compile_program()
-total = build_elf64()
+total = 0
+if st.v[32] == 1 {
+    total = build_pe64()
+} else {
+    total = build_elf64()
+}
 
 if st.v[31] == 1 {
     print("=== STRATA X-RAY (Stage 2 Native) ===")
