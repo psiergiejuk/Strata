@@ -1099,6 +1099,73 @@ def lower(ir: dict[str, Any], *, test_mode: bool = False, debug: bool = False, b
                 layer="core3",
             )
 
+    # Compile-time @must_close resource handle ownership check (0 bytes runtime overhead)
+    must_close_fns = {fn["name"] for fn in ir["functions"] if fn.get("explicit_must_close")}
+    if must_close_fns:
+        _CLOSE_KEYWORDS = ("close", "destroy", "free", "release", "munmap", "unmap", "shutdown")
+
+        def _collect_var_refs(obj: Any, out_set: set[str]) -> None:
+            if isinstance(obj, dict):
+                if obj.get("node") == "VarRef":
+                    out_set.add(obj["name"])
+                for v in obj.values():
+                    _collect_var_refs(v, out_set)
+            elif isinstance(obj, list):
+                for it in obj:
+                    _collect_var_refs(it, out_set)
+
+        def _check_must_close_block(stmts: list[dict[str, Any]]) -> None:
+            acquired: dict[str, tuple[str, dict[str, Any]]] = {}
+            satisfied: set[str] = set()
+
+            def _scan(block: list[dict[str, Any]]) -> None:
+                for st in block:
+                    nd = st.get("node")
+                    if nd == "ExprStmt" and st["expr"].get("node") == "CallExpr":
+                        callee = st["expr"]["callee"]
+                        if callee in must_close_fns:
+                            raise ContractError(
+                                f"Resource handle returned by @must_close fn '{callee}' is discarded without closing",
+                                span=Span.from_dict(st["span"]),
+                                layer="core3",
+                            )
+                        if any(kw in callee.lower() for kw in _CLOSE_KEYWORDS):
+                            _collect_var_refs(st["expr"]["args"], satisfied)
+                    elif nd == "AssignStmt":
+                        val = st.get("value", {})
+                        if val.get("node") == "CallExpr":
+                            callee = val["callee"]
+                            if callee in must_close_fns:
+                                acquired[st["name"]] = (callee, st["span"])
+                            if any(kw in callee.lower() for kw in _CLOSE_KEYWORDS):
+                                _collect_var_refs(val["args"], satisfied)
+                    elif nd == "DeferStmt":
+                        _collect_var_refs(st["stmt"], satisfied)
+                    elif nd == "ReturnStmt":
+                        _collect_var_refs(st["value"], satisfied)
+                    elif nd == "IfStmt":
+                        _scan(st.get("then_body", []))
+                        _scan(st.get("else_body", []))
+                    elif nd in ("LoopStmt", "ForStmt"):
+                        _scan(st.get("body", []))
+
+            _scan(stmts)
+            for hname, (callee, sp) in acquired.items():
+                if hname not in satisfied:
+                    raise ContractError(
+                        f"Resource handle '{hname}' from @must_close fn '{callee}' is never closed or returned — add 'defer ...' or return it",
+                        span=Span.from_dict(sp),
+                        layer="core3",
+                    )
+
+        for fn in ir["functions"]:
+            if fn["node"] == "FnDef":
+                _check_must_close_block(fn["body"])
+        _check_must_close_block(ir["body"])
+        for st in ir["body"]:
+            if st.get("node") == "TestDecl":
+                _check_must_close_block(st["body"])
+
     global_tables: dict[str, dict[str, str]] = {}
     global_consts: dict[str, int] = {}
     global_structs: dict[str, list[tuple[str, str]]] = {}

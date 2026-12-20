@@ -130,6 +130,11 @@ class _Parser:
             err_t = self._parse_type_name()
             self.expect("GT")
             return f"Result<{ok_t},{err_t}>"
+        if base == "Option" and self.peek().kind == "LT":
+            self.advance()
+            ok_t = self._parse_type_name()
+            self.expect("GT")
+            return f"Result<{ok_t},i64>"
         return base
 
     def _parse_params(self) -> list[dict[str, Any]]:
@@ -175,6 +180,7 @@ class _Parser:
             "explicit_no_io": bool(extra_tags and "@no_io" in extra_tags),
             "explicit_no_syscall": bool(extra_tags and "@no_syscall" in extra_tags),
             "explicit_pure": bool(extra_tags and "@pure" in extra_tags),
+            "explicit_must_close": bool(extra_tags and "@must_close" in extra_tags),
         }
 
     def parse_annotated_fn(self) -> dict[str, Any]:
@@ -853,14 +859,14 @@ class _Parser:
         subject = self.parse_expr()
         self.expect("LBRACE")
         self.skip_newlines()
-        if self.peek().kind == "IDENT" and self.peek().value in ("Ok", "Err"):
+        if self.peek().kind == "IDENT" and self.peek().value in ("Ok", "Err", "Some", "None"):
             ok_var = ""
             ok_body: list[dict[str, Any]] = []
             err_var = ""
             err_body: list[dict[str, Any]] = []
             while self.peek().kind != "RBRACE":
                 arm_tok = self.expect("IDENT")
-                if arm_tok.value == "Ok":
+                if arm_tok.value in ("Ok", "Some"):
                     self.expect("LPAREN")
                     ok_var = self.expect("IDENT").value
                     self.expect("RPAREN")
@@ -870,9 +876,12 @@ class _Parser:
                     err_var = self.expect("IDENT").value
                     self.expect("RPAREN")
                     err_body = self.parse_block()
+                elif arm_tok.value == "None":
+                    err_var = "__opt_none"
+                    err_body = self.parse_block()
                 else:
                     raise ParseError(
-                        f"Expected 'Ok' or 'Err' arm in Result match, got '{arm_tok.value}'",
+                        f"Expected 'Ok'/'Err' or 'Some'/'None' arm in match, got '{arm_tok.value}'",
                         span=Span.from_dict(arm_tok.span),
                         layer="core4",
                     )
@@ -1475,7 +1484,7 @@ class _Parser:
                     "tags": ["@no_alloc"],
                 }
             if self.peek().kind == "LPAREN":
-                if ident_tok.value == "Ok":
+                if ident_tok.value in ("Ok", "Some"):
                     self.advance()
                     inner = self.parse_expr()
                     self.expect("RPAREN")
@@ -1684,6 +1693,21 @@ class _Parser:
                     "layer": "core4",
                     "var": ident_tok.value,
                     "index": idx_expr,
+                    "span": dict(ident_tok.span),
+                    "tags": [],
+                }
+            if ident_tok.value == "None":
+                return {
+                    "node": "ResultErrExpr",
+                    "layer": "core4",
+                    "error": {
+                        "node": "IntLit",
+                        "layer": "core4",
+                        "type": "i64",
+                        "value": 0,
+                        "span": dict(ident_tok.span),
+                        "tags": [],
+                    },
                     "span": dict(ident_tok.span),
                     "tags": [],
                 }
