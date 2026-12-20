@@ -181,12 +181,26 @@ class _Parser:
         if self.peek(1).kind == "IDENT" and self.peek(1).value == "arch":
             return self.parse_annotated_core1_fn()
         tags: list[str] = []
+        mutate_min_score: int | None = None
         while self.peek().kind == "AT":
             self.advance()
             tag_name = self.expect("IDENT").value
-            tags.append(f"@{tag_name}")
+            if tag_name == "mutate":
+                if self.peek().kind == "LPAREN":
+                    self.advance()
+                    score_tok = self.expect("INT")
+                    self.expect("RPAREN")
+                    mutate_min_score = int(score_tok.value)
+                else:
+                    mutate_min_score = 100
+                tags.append(f"@mutate({mutate_min_score})")
+            else:
+                tags.append(f"@{tag_name}")
             self.skip_newlines()
-        return self.parse_fn_def(extra_tags=tags)
+        fn = self.parse_fn_def(extra_tags=tags)
+        if mutate_min_score is not None:
+            fn["mutate_min_score"] = mutate_min_score
+        return fn
 
     def parse_annotated_core1_fn(self) -> dict[str, Any]:
         at_tok = self.expect("AT")
