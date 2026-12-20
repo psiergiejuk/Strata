@@ -14,7 +14,7 @@ Before writing `.core` code, run:
 ```
 
 Only use features marked `true` in that JSON output. Notably:
-- **Supported:** `fn`, `struct` (SROA), `enum`, `Result<T, E>`, `Ok`/`Err`, `?`, `match`, `table` (SoA/AoS), `buf`, `[]u8` slices, `for i in a..b`, `loop`, `defer`, `print("x={x}")`, `@no_alloc`, `@no_io`, `@no_syscall`, `@pure`, native `test`/`assert`/`with mock`, built-in mutation testing (`strata mutate`), `///`/`//!` doc-comments + doctests, `table.count`/`sum`/`min`/`max`/`filter().sum()`, inline `@arch(x86_64) core1 fn`, OS threads (`thread_spawn`/`thread_join`), hardware atomics (`std.atomic`), subprocess/fork (`std.process`), zero-libc GUI + headless UI testing + JSON `ui.dump()` (`std.ui`), and 1-file Linux+Windows SUEF v1 universal binaries (`--target universal-x86_64`).
+- **Supported:** `fn`, `struct` (SROA), `enum`, `Result<T, E>`, `Ok`/`Err`, `?`, `match`, `table` (SoA/AoS), `buf`, `[]u8` slices, `for i in a..b`, `loop`, `defer`, `print("x={x}")`, `@no_alloc`, `@no_io`, `@no_syscall`, `@pure`, native `test`/`assert`/`with mock`, language-level `@mutate` / `@mutate(N)` contracts + `strata mutate`, `///`/`//!` doc-comments + doctests, `table.count`/`sum`/`min`/`max`/`filter().sum()`, inline `@arch(x86_64) core1 fn`, OS threads (`thread_spawn`/`thread_join`), hardware atomics (`std.atomic`), subprocess/fork (`std.process`), zero-libc GUI + headless UI testing + JSON `ui.dump()` (`std.ui`), and 1-file Linux+Windows SUEF v1 universal binaries (`--target universal-x86_64`).
 - **Not yet supported (do NOT generate):** `generics`, `Option<T>`, `tuples`, `closures`, `async`/`await`, semicolons `;`, garbage collection, implicit `malloc`.
 
 ## 2. Syntax Quick Reference
@@ -29,6 +29,7 @@ enum AppErr {
 
 @pure
 @no_alloc
+@mutate(100)
 fn safe_double(x: i64) -> Result<i64, AppErr> {
     if x < 0 {
         return Err(AppErr.BadInput)
