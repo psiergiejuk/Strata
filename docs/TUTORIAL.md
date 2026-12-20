@@ -1,6 +1,15 @@
 # STRATA Language Tutorial
 
-Welcome to **STRATA** — a layered native programming system (`Core 4 → Core 3 → Core 2 → Core 1 → Core 0 → Linux ELF64`) that compiles `.core` files directly to standalone x86-64 binaries with **zero `libc` dependency**.
+Welcome to **STRATA** — a layered native programming system (`Core 4 → Core 3 → Core 2 → Core 1 → Core 0 → Linux ELF64 / Windows PE32+ / SUEF v1`) that compiles `.core` files directly to standalone x86-64 binaries with **zero `libc` dependency**.
+
+### Contents
+
+- **Basics & Control Flow:** [1. Hello World](#1-hello-world--running-programs) · [2. Variables & Types](#2-variables-constants-and-types) · [3. Control Flow](#3-control-flow-if-match-loop) · [4. Functions & `@no_alloc`](#4-functions-recursion--no_alloc-contracts)
+- **Data, Memory & Stdlib:** [5. Tables & AVX2 SIMD](#5-data-oriented-tables-soa--aos--avx2-simd) · [6. Arenas, `defer` & File I/O](#6-memory-model-arenas-defer--error-handling) · [7. Strings & Stdlib](#7-strings-u8-cli-arguments--standard-library)
+- **Errors & Resource Safety:** [12. `enum`, `Result<T, E>`, `?`](#12-zero-cost-error-handling-enum-resultt-e-) · [18. `Option<T>` & `@must_close`](#18-zero-cost-optiont--must_close-resource-ownership)
+- **Testing & Verification:** [8. Tests & Mocking](#8-built-in-testing-static-di--safe-mocking) · [10. Debugging](#10-debugging-strata-debug--elf64--g-symbols) · [16. Mutation Testing & Verify](#16-built-in-mutation-testing-mutate--strata-mutate--verification-strata-verify)
+- **Systems, Platform & GUI:** [9. `core1 fn`](#9-single-module-descent-core1-fn) · [13. SUEF v1 Universal Binaries](#13-universal-native-binaries-suef-v1--1-file-for-linux--windows) · [14. Native GUI (`std.ui`)](#14-zero-libc-native-gui-stdui--headless-ui-tests--json-uidump) · [15. Concurrency & Atomics](#15-concurrency-hardware-atomics--subprocess) · [19. Shared-Memory IPC](#19-hardened-lock-free-shared-memory-ipc-stdipc)
+- **Tooling, Modules & Suite:** [11. Stage 2 `stratac`](#11-self-hosting-compiler-stage-2-strataccore) · [17. `strata.toml` & JSON Protocol](#17-project-workflow-stratatoml--unified-json-protocol) · [20. Zero-Python Toolchain & Optimizer v1.2](#20-zero-python-native-toolchain--optimizer-v12) · [21. 15-Project Suite](#21-the-15-project-strata-suite-suite) · [22. Modularity, `@target` & Packages (v0.7.0)](#22-modularity-target-extern--packages-v070)
 
 ---
 
@@ -258,7 +267,7 @@ STRATA provides two complementary ways to debug `.core` programs:
 
 ## 11. Self-Hosting Compiler (Stage 2 `stratac.core`)
 
-STRATA ships with a **Stage 2 self-hosted compiler** ([compiler/stratac.core](../compiler/stratac.core)) written in 100% pure STRATA (`~107 KB`, zero `libc`, unconditional W^X ELF64):
+STRATA ships with a **Stage 2 self-hosted compiler** ([compiler/stratac.core](../compiler/stratac.core)) written in 100% pure STRATA (`~86 KB` built with v0.7.0, zero `libc`, unconditional W^X ELF64):
 
 ```bash
 ./strata build compiler/stratac.core -o /tmp/stratac0
@@ -514,6 +523,10 @@ fn db_open() -> i64 {
     return 1
 }
 
+fn db_close(handle: i64) -> i64 {
+    return 0
+}
+
 fn use_db() -> i64 {
     db = db_open()
     defer db_close(db)   # Required! Omitting this fails at compile time with E2002.
@@ -556,19 +569,19 @@ See [examples/ipc_demo.core](../examples/ipc_demo.core) and [suite/concurrency/i
 
 ---
 
-## 20. Zero-Python Native Toolchain & Optimizer v1.1
+## 20. Zero-Python Native Toolchain & Optimizer v1.2
 
 STRATA ships a **100% pure-STRATA, zero-Python binary toolchain** compiled by the self-hosting Stage 2 compiler:
 
 | Tool | Source | Size | Capability |
 |---|---|---:|---|
-| `stratac` | [compiler/stratac.core](../compiler/stratac.core) | ~121 KB | Self-hosting Stage 2 compiler (`Stage 2 == Stage 3` bit-for-bit): W^X Linux ELF64 + W^X Windows PE32+ (`--target windows-x86_64`), `core1 fn`, `enum`, `Result`/`?`, AVX2 SIMD, SHM IPC, OS threads, `--xray`, `--json` |
-| `strata-exec` | [tools/strata_exec.core](../tools/strata_exec.core) | 15 KB | Zero-Python SUEF v1 loader (`memfd_create` + `execveat`, **50.6× faster** than Python) + FIPS 180-4 SHA-256 + `--inspect` JSON |
-| `strata-pack` | [tools/strata_pack.core](../tools/strata_pack.core) | 21 KB | Streaming SUEF v1 packer (byte-identical to Python) + RFC 4231 HMAC-SHA256 `sign` / `verify-sig` |
+| `stratac` | [compiler/stratac.core](../compiler/stratac.core) | ~86 KB | Self-hosting Stage 2 compiler (`Stage 2 == Stage 3` bit-for-bit): W^X Linux ELF64 + W^X Windows PE32+ (`--windows`), `core1 fn`, `enum`, `Result`/`?`, AVX2 SIMD, SHM IPC, OS threads, `--xray`, `--json` (subset of Stage 0; pass flags before `<input.core> <output_bin>`) |
+| `strata-exec` | [tools/strata_exec.core](../tools/strata_exec.core) | ~13 KB | Zero-Python SUEF v1 loader (`memfd_create` + `execveat`, **50.6× faster** than Python) + FIPS 180-4 SHA-256 + `--inspect` JSON |
+| `strata-pack` | [tools/strata_pack.core](../tools/strata_pack.core) | ~19 KB | Streaming SUEF v1 packer (byte-identical to Python) + RFC 4231 HMAC-SHA256 `sign` / `verify-sig` |
 
-The compiler also includes **Optimizer v1.1** (`src/strata/passes/optimizer.py`, automatically disabled under `-g` debug):
-- **Core 2 → Core 2:** Constant Folding & Propagation, Algebraic Simplification, Strength Reduction (`* 2^k → << k`), Dead Code Elimination, and Direct + Additive Tail Call Optimization (TCO).
-- **Core 1 → Core 1:** `push/pop` folding, `CmpImm` (`cmp reg, imm8`), frame-pointer omission, and base-case shrink-wrapping.
+The Stage 0 compiler also includes **Optimizer v1.2** (`src/strata/passes/optimizer.py` + `core2_to_core1.py`, automatically disabled under `-g` debug and `strata debug`):
+- **Core 2 → Core 2:** pure `i64` function inlining, Constant Folding & Propagation, Algebraic Simplification, Strength Reduction (`* 2^k → << k`), Dead Code Elimination, and Direct + Additive Tail Call Optimization (TCO).
+- **Register Allocation & Core 1 → Core 1:** loop-depth weighted register allocation, Global Arena Base Hoisting (LICM), leaf caller-saved `rdi`/`rsi` allocation, `push/pop` folding, `CmpImm` (`cmp reg, imm8`), `CmpReg`/`AddReg` move folding (skipping `@raw_asm` user blocks), frame-pointer omission, and base-case shrink-wrapping.
 
 ---
 
@@ -584,7 +597,7 @@ python3 suite/run_suite.py
 1. **[matmul](../suite/performance/matmul/main.core)** — 192×192 cache-tiled (16×16) matrix multiplication.
 2. **[soa_vs_aos](../suite/performance/soa_vs_aos/main.core)** — 2M-row columnar SoA with AVX2 SIMD (`count` + `sum`).
 3. **[hash_table](../suite/performance/hash_table/main.core)** — zero-malloc 131K-slot open-addressing hash table returning `Option<i64>`.
-4. **[sorting](../suite/performance/sorting/main.core)** — iterative in-place Heapsort on 200K `i64` elements (within ~4% of `rustc -O`).
+4. **[sorting](../suite/performance/sorting/main.core)** — iterative in-place Heapsort on 200K `i64` elements (`35.36 ms` vs `gcc -O0` `45.86 ms` / stripped `rustc -O` `27.86 ms` in `suite/reports/latest.json`).
 5. **[memory_bw](../suite/performance/memory_bw/main.core)** — L1 (16 KB) vs L2 (256 KB) vs RAM (8 MB) streaming throughput.
 
 ### Wave 2 — Applications & Concurrency (`suite/applications/`, `suite/concurrency/`)
@@ -600,3 +613,47 @@ python3 suite/run_suite.py
 13. **[contract_fortress](../suite/quality/contract_fortress/main.core)** — `@pure`, `@no_alloc`, `@no_io`, `@no_syscall`, `@must_close`, `defer`, `Result`/`?`, `with mock`, `@mutate(100)`.
 14. **[notes_app](../suite/gui/notes_app/main.core)** — universal GUI project with headless UI layout/input/pixel tests + JSON `ui.dump()`.
 15. **[agent_challenge](../suite/toolchain/agent_challenge/main.core)** — full end-to-end AI agent JSON Protocol verification (`check` → `test` → `verify` → `xray` → `build` SUEF → `inspect` → `exec` → `clean`).
+
+---
+
+## 22. Modularity, `@target`, `extern` & Packages (v0.7.0)
+
+v0.7.0 adds explicit module visibility, zero-bloat dead-code elimination, OS-conditional compilation, direct Win32 DLL imports, and registry-free dependencies:
+
+- **`pub fn` & whole-program BFS tree-shaking:** mark exported module functions with `pub fn`; unreachable functions and unused global `buf`/`table` arenas are stripped before codegen (0 bytes and 0 `mmap` overhead).
+- **`@target(linux)` / `@target(windows)` & `extern "<DLL>" fn ...`:** write cross-platform modules in one file without preprocessor macros (Windows calls emit Win64 ABI thunks and dynamic PE32+ IAT entries):
+
+```strata
+@target(linux)
+@arch(x86_64)
+core1 fn current_pid() -> i64 clobbers(rax, rcx, r11) {
+    rax = 39
+    syscall
+    ret
+}
+
+@target(windows)
+extern "KERNEL32.dll" fn GetCurrentProcessId() -> i64
+
+@target(windows)
+pub fn current_pid() -> i64 {
+    return GetCurrentProcessId()
+}
+
+print(current_pid())
+exit(0)
+```
+
+- **Registry-free packages (`strata.toml` `[dependencies]` + `strata fetch`):** pin local `path` or `git` dependencies with `rev` and deterministic `sha256` digests, locked in `strata.lock`:
+
+```toml
+[dependencies]
+mymath = { path = "../mymath", sha256 = "<hex64>" }
+gitpkg = { git = "https://example.com/repo.git", rev = "<commit>", sha256 = "<hex64>" }
+```
+
+```bash
+./strata fetch --json
+```
+
+> **Quick note on syntax traps:** `match` arms omit `=>` and commas (`Ok(v) { ... }`), there is no `%` modulo operator, `table.count(...)` supports only `>`, `<`, and `==` (with signed `i64` constants), and `?` only wraps calls (`foo()?`) without mixing `Option<T>` and `Result<T, E>`. See [AGENTS.md](../AGENTS.md) and [skills/strata/SKILL.md](../skills/strata/SKILL.md).
