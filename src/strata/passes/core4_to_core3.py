@@ -201,6 +201,13 @@ def _lower_expr(
                     span=Span.from_dict(expr["span"]),
                     layer="core4",
                 )
+            rc = expr["right_const"]
+            if not isinstance(rc, int) or rc < -(1 << 63) or rc > (1 << 63) - 1:
+                raise TypeCheckError(
+                    f"table.count() constant {rc} is out of signed 64-bit integer range",
+                    span=Span.from_dict(expr["span"]),
+                    layer="core4",
+                )
             return {
                 "node": "TableCount",
                 "layer": "core3",
@@ -1298,6 +1305,10 @@ def lower(
             "tags": ["@no_alloc"],
         }
 
+    option_fns: set[str] = {
+        fn["name"] for fn in active_fns if fn.get("node") == "FnDef" and fn.get("is_option_return")
+    }
+
     def _expand_struct_stmts(
         stmts: list[dict[str, Any]],
         cur_env: dict[str, str],
@@ -1305,6 +1316,7 @@ def lower(
         *,
         forbid: bool = False,
         cur_ret_type: str = "",
+        cur_ret_is_option: bool = False,
         cur_fn_name: str = "<top>",
         outer_deferred: list[dict[str, Any]] | None = None,
     ) -> list[dict[str, Any]]:
@@ -1327,6 +1339,7 @@ def lower(
                         cur_tables,
                         forbid=forbid,
                         cur_ret_type=cur_ret_type,
+                        cur_ret_is_option=cur_ret_is_option,
                         cur_fn_name=cur_fn_name,
                     )
                 )
@@ -1343,6 +1356,7 @@ def lower(
                     cur_tables,
                     forbid=forbid,
                     cur_ret_type=cur_ret_type,
+                    cur_ret_is_option=cur_ret_is_option,
                     cur_fn_name=cur_fn_name,
                     outer_deferred=_all_deferred(),
                 )
@@ -1352,6 +1366,7 @@ def lower(
                     cur_tables,
                     forbid=forbid,
                     cur_ret_type=cur_ret_type,
+                    cur_ret_is_option=cur_ret_is_option,
                     cur_fn_name=cur_fn_name,
                     outer_deferred=_all_deferred(),
                 )
@@ -1376,6 +1391,7 @@ def lower(
                     cur_tables,
                     forbid=forbid,
                     cur_ret_type=cur_ret_type,
+                    cur_ret_is_option=cur_ret_is_option,
                     cur_fn_name=cur_fn_name,
                     outer_deferred=_all_deferred(),
                 )
@@ -1448,6 +1464,7 @@ def lower(
                         cur_tables,
                         forbid=forbid,
                         cur_ret_type=cur_ret_type,
+                        cur_ret_is_option=cur_ret_is_option,
                         cur_fn_name=cur_fn_name,
                         outer_deferred=_all_deferred(),
                     )
@@ -1474,6 +1491,7 @@ def lower(
                         cur_tables,
                         forbid=forbid,
                         cur_ret_type=cur_ret_type,
+                        cur_ret_is_option=cur_ret_is_option,
                         cur_fn_name=cur_fn_name,
                         outer_deferred=_all_deferred(),
                     )
@@ -1518,6 +1536,17 @@ def lower(
                         span=Span.from_dict(try_node["span"]),
                         layer="core3",
                     )
+                call_is_option = (
+                    call_l.get("node") == "CallExpr" and call_l.get("callee") in option_fns
+                )
+                if call_is_option != cur_ret_is_option:
+                    got_kind = "Option<T>" if call_is_option else "Result<T, E>"
+                    ret_kind = "Option<T>" if cur_ret_is_option else "Result<T, E>"
+                    raise TypeCheckError(
+                        f"Cannot use '?' on {got_kind} inside a function returning {ret_kind}",
+                        span=Span.from_dict(try_node["span"]),
+                        layer="core3",
+                    )
                 ok_t = _result_ok_type(call_t)
                 rid = res_counter[0]
                 res_counter[0] += 1
@@ -1549,6 +1578,7 @@ def lower(
                             cur_tables,
                             forbid=forbid,
                             cur_ret_type=cur_ret_type,
+                            cur_ret_is_option=cur_ret_is_option,
                             cur_fn_name=cur_fn_name,
                         )
                     )
@@ -1775,6 +1805,7 @@ def lower(
                         cur_tables,
                         forbid=forbid,
                         cur_ret_type=cur_ret_type,
+                        cur_ret_is_option=cur_ret_is_option,
                         cur_fn_name=cur_fn_name,
                         outer_deferred=_all_deferred(),
                     )
@@ -1881,6 +1912,7 @@ def lower(
                         fn_tables,
                         forbid=forbid,
                         cur_ret_type=fn["return_type"],
+                        cur_ret_is_option=bool(fn.get("is_option_return", False)),
                         cur_fn_name=fn["name"],
                     ),
                 }
