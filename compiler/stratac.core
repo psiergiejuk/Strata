@@ -392,6 +392,15 @@ fn lex_range(start_i: i64, end_n: i64) -> i64 {
             }
             continue
         }
+        if c == 47 and i + 1 < n and src[i + 1] == 47 {
+            loop i < n {
+                if src[i] == 10 {
+                    break
+                }
+                i = i + 1
+            }
+            continue
+        }
         if c == 10 {
             push_tok(11, i, 1, 0)
             i = i + 1
@@ -993,6 +1002,18 @@ fn find_col_off(tid: i64, cs: i64, cl: i64) -> i64 {
     return 0
 }
 
+fn alloc_anon_slots(n: i64) -> i64 {
+    k = 0
+    loop k < n {
+        vc = st.v[5]
+        vars.start[vc] = 0
+        vars.length[vc] = 0
+        st.v[5] = vc + 1
+        k = k + 1
+    }
+    return 0
+}
+
 fn find_or_add_var(start: i64, length: i64) -> i64 {
     base = st.v[12]
     cnt = st.v[5]
@@ -1022,6 +1043,39 @@ fn skip_newlines() -> i64 {
     return 0
 }
 
+fn rodata_append_str(ts: i64, tl: i64) -> i64 {
+    ro_p = st.v[4]
+    byte_len = 0
+    si = 0
+    loop si < tl {
+        ch = src[ts + si]
+        if ch == 92 and si + 1 < tl {
+            nx = src[ts + si + 1]
+            if nx == 110 {
+                ch = 10
+            } else {
+                if nx == 116 {
+                    ch = 9
+                } else {
+                    if nx == 114 {
+                        ch = 13
+                    } else {
+                        ch = nx
+                    }
+                }
+            }
+            si = si + 1
+        }
+        rodata[ro_p] = ch
+        ro_p = ro_p + 1
+        byte_len = byte_len + 1
+        si = si + 1
+    }
+    rodata[ro_p] = 0
+    st.v[4] = ro_p + 1
+    return byte_len
+}
+
 fn emit_call(name_start: i64, name_len: i64) -> i64 {
     st.v[2] = st.v[2] + 1
     nargs = 0
@@ -1030,7 +1084,26 @@ fn emit_call(name_start: i64, name_len: i64) -> i64 {
             aidx = st.v[2]
             is_sl = 0
             nxtk = tok.kind[aidx + 1]
-            if tok.kind[aidx] == 1 {
+            if tok.kind[aidx] == 3 {
+                if nxtk == 15 or nxtk == 5 {
+                    is_sl = 1
+                    st.v[2] = aidx + 1
+                    ro_start = st.v[4]
+                    blen = rodata_append_str(tok.start[aidx], tok.length[aidx])
+                    # lea rax, [rip + ro_start]; push rax; mov rax, blen; push rax
+                    emit_u8(0x48)
+                    emit_u8(0x8D)
+                    emit_u8(0x05)
+                    add_ro_reloc(ro_start)
+                    emit_u8(0x50)
+                    emit_u8(0x48)
+                    emit_u8(0xB8)
+                    emit_u64(blen)
+                    emit_u8(0x50)
+                    nargs = nargs + 2
+                }
+            }
+            if is_sl == 0 and tok.kind[aidx] == 1 {
                 if nxtk == 15 or nxtk == 5 {
                     sl_slot = find_slicevar_slot(tok.start[aidx], tok.length[aidx])
                     if sl_slot >= 0 {
@@ -1289,6 +1362,108 @@ fn parse_primary() -> i64 {
         if tok_is_file_write_buf(ns, nl) == 1 and peek_kind() == 4 {
             emit_file_rw_buf(1)
             return 0
+        }
+        # __sys_argv_ptr() / __atomic_*() intrinsics
+        if nl == 14 and src[ns] == 95 and src[ns + 1] == 95 and src[ns + 2] == 115 and src[ns + 6] == 97 and peek_kind() == 4 {
+            st.v[2] = st.v[2] + 2
+            emit_u8(0x48)
+            emit_u8(0x8D)
+            emit_u8(0x05)
+            add_rw_reloc(8)
+            emit_u8(0x48)
+            emit_u8(0x8B)
+            emit_u8(0x00)
+            return 0
+        }
+        if nl >= 12 and src[ns] == 95 and src[ns + 1] == 95 and src[ns + 2] == 97 and src[ns + 3] == 116 and peek_kind() == 4 {
+            st.v[2] = st.v[2] + 1
+            # __atomic_load(ptr): nl == 13, src[ns+9] == 'l' (108)
+            if nl == 13 and src[ns + 9] == 108 {
+                parse_expr()
+                if peek_kind() == 5 { st.v[2] = st.v[2] + 1 }
+                emit_u8(0x0F)
+                emit_u8(0xAE)
+                emit_u8(0xF0)
+                emit_u8(0x48)
+                emit_u8(0x8B)
+                emit_u8(0x00)
+                return 0
+            }
+            # __atomic_store(ptr, val): nl == 14, src[ns+9] == 's' (115)
+            if nl == 14 and src[ns + 9] == 115 {
+                parse_expr()
+                emit_u8(0x50)
+                if peek_kind() == 15 { st.v[2] = st.v[2] + 1 }
+                parse_expr()
+                if peek_kind() == 5 { st.v[2] = st.v[2] + 1 }
+                emit_u8(0x59)
+                emit_u8(0x48)
+                emit_u8(0x89)
+                emit_u8(0x01)
+                emit_u8(0x0F)
+                emit_u8(0xAE)
+                emit_u8(0xF0)
+                emit_u8(0x31)
+                emit_u8(0xC0)
+                return 0
+            }
+            # __atomic_add(ptr, delta): nl == 12, src[ns+9] == 'a' (97)
+            if nl == 12 and src[ns + 9] == 97 {
+                parse_expr()
+                emit_u8(0x50)
+                if peek_kind() == 15 { st.v[2] = st.v[2] + 1 }
+                parse_expr()
+                if peek_kind() == 5 { st.v[2] = st.v[2] + 1 }
+                emit_u8(0x59)
+                emit_u8(0xF0)
+                emit_u8(0x48)
+                emit_u8(0x0F)
+                emit_u8(0xC1)
+                emit_u8(0x01)
+                return 0
+            }
+            # __atomic_cas(ptr, exp, des): nl == 12, src[ns+9] == 'c' (99)
+            if nl == 12 and src[ns + 9] == 99 {
+                parse_expr()
+                emit_u8(0x50)
+                if peek_kind() == 15 { st.v[2] = st.v[2] + 1 }
+                parse_expr()
+                emit_u8(0x50)
+                if peek_kind() == 15 { st.v[2] = st.v[2] + 1 }
+                parse_expr()
+                if peek_kind() == 5 { st.v[2] = st.v[2] + 1 }
+                emit_u8(0x48)
+                emit_u8(0x89)
+                emit_u8(0xC1)
+                emit_u8(0x58)
+                emit_u8(0x41)
+                emit_u8(0x58)
+                emit_u8(0xF0)
+                emit_u8(0x49)
+                emit_u8(0x0F)
+                emit_u8(0xB1)
+                emit_u8(0x08)
+                return 0
+            }
+            # __atomic_fence(): nl == 14, src[ns+9] == 'f' (102)
+            if peek_kind() == 5 { st.v[2] = st.v[2] + 1 }
+            emit_u8(0x0F)
+            emit_u8(0xAE)
+            emit_u8(0xF0)
+            emit_u8(0x31)
+            emit_u8(0xC0)
+            return 0
+        }
+        # Module-qualified function call: mod.fn(...)
+        if peek_kind() == 29 {
+            m_idx = st.v[2] + 1
+            if tok.kind[m_idx] == 1 and tok.kind[m_idx + 1] == 4 {
+                if find_tbl_idx(ns, nl) < 0 and find_svar_idx(ns, nl) < 0 and find_slicevar_slot(ns, nl) < 0 {
+                    st.v[2] = m_idx + 1
+                    emit_call(tok.start[m_idx], tok.length[m_idx])
+                    return 0
+                }
+            }
         }
         # Function call
         if peek_kind() == 4 {
@@ -2924,7 +3099,7 @@ fn parse_fn() -> i64 {
                     slicevars.length[slid] = tok.length[pidx]
                     slicevars.ptr_slot[slid] = pslot
                     st.v[27] = slid + 1
-                    st.v[5] = st.v[5] + 1
+                    alloc_anon_slots(1)
                     nparams = nparams + 1
                     st.v[2] = st.v[2] + 4
                 } else {
@@ -2999,10 +3174,210 @@ fn parse_fn() -> i64 {
     return 0
 }
 
+fn parse_core1_fn() -> i64 {
+    # Current token is 'core1', followed by 'fn' <name> (<params>) [-> Type] [clobbers(...)] { ... }
+    st.v[2] = st.v[2] + 2
+    name_idx = st.v[2]
+    ns = tok.start[name_idx]
+    nl = tok.length[name_idx]
+    st.v[2] = name_idx + 1
+
+    emit_u8(0xE9)
+    p_skip = st.v[3]
+    emit_u32(0)
+
+    fid = st.v[8]
+    fns.start[fid] = ns
+    fns.length[fid] = nl
+    fns.code_off[fid] = st.v[3]
+    st.v[8] = fid + 1
+
+    if peek_kind() == 4 {
+        st.v[2] = st.v[2] + 1
+    }
+    nparams = 0
+    if peek_kind() != 5 {
+        loop 1 == 1 {
+            pidx = st.v[2]
+            nparams = nparams + 1
+            st.v[2] = pidx + 1
+            if peek_kind() == 16 {
+                if tok.kind[st.v[2] + 1] == 30 {
+                    # []u8 slice param takes 2 stack args (ptr, len)
+                    nparams = nparams + 1
+                    st.v[2] = st.v[2] + 4
+                } else {
+                    st.v[2] = st.v[2] + 2
+                }
+            }
+            if peek_kind() == 15 {
+                st.v[2] = st.v[2] + 1
+            } else {
+                break
+            }
+        }
+    }
+    if peek_kind() == 5 {
+        st.v[2] = st.v[2] + 1
+    }
+    # Skip -> Type and optional clobbers(...) until '{' (kind 13)
+    loop peek_kind() != 13 and peek_kind() != 12 {
+        st.v[2] = st.v[2] + 1
+    }
+    if peek_kind() == 13 {
+        st.v[2] = st.v[2] + 1
+    }
+
+    # Prologue: push rbp; mov rbp, rsp; load stack args into System V registers rdi,rsi,rdx,rcx,r8,r9
+    emit_u8(0x55)
+    emit_u8(0x48)
+    emit_u8(0x89)
+    emit_u8(0xE5)
+    pi = 0
+    loop pi < nparams {
+        arg_disp = 16 + (nparams - 1 - pi) * 8
+        if pi == 0 {
+            emit_u8(0x48)
+            emit_u8(0x8B)
+            emit_u8(0xBD)
+            emit_u32(arg_disp)
+        }
+        if pi == 1 {
+            emit_u8(0x48)
+            emit_u8(0x8B)
+            emit_u8(0xB5)
+            emit_u32(arg_disp)
+        }
+        if pi == 2 {
+            emit_u8(0x48)
+            emit_u8(0x8B)
+            emit_u8(0x95)
+            emit_u32(arg_disp)
+        }
+        if pi == 3 {
+            emit_u8(0x48)
+            emit_u8(0x8B)
+            emit_u8(0x8D)
+            emit_u32(arg_disp)
+        }
+        if pi == 4 {
+            emit_u8(0x4C)
+            emit_u8(0x8B)
+            emit_u8(0x85)
+            emit_u32(arg_disp)
+        }
+        if pi == 5 {
+            emit_u8(0x4C)
+            emit_u8(0x8B)
+            emit_u8(0x8D)
+            emit_u32(arg_disp)
+        }
+        pi = pi + 1
+    }
+
+    loop 1 == 1 {
+        skip_newlines()
+        k = peek_kind()
+        if k == 14 or k == 12 {
+            if k == 14 {
+                st.v[2] = st.v[2] + 1
+            }
+            break
+        }
+        tidx = st.v[2]
+        ts = tok.start[tidx]
+        tl = tok.length[tidx]
+        # syscall (7 bytes: 's','y','s','c','a','l','l')
+        if tl == 7 and src[ts] == 115 and src[ts + 1] == 121 and src[ts + 2] == 115 {
+            emit_u8(0x0F)
+            emit_u8(0x05)
+            st.v[2] = tidx + 1
+            continue
+        }
+        # mfence (6 bytes: 'm','f','e','n','c','e')
+        if tl == 6 and src[ts] == 109 and src[ts + 1] == 102 {
+            emit_u8(0x0F)
+            emit_u8(0xAE)
+            emit_u8(0xF0)
+            st.v[2] = tidx + 1
+            continue
+        }
+        # ret (3 bytes: 'r','e','t')
+        if tok_eq3(ts, tl, 114, 101, 116) == 1 {
+            emit_u8(0x48)
+            emit_u8(0x89)
+            emit_u8(0xEC)
+            emit_u8(0x5D)
+            emit_u8(0xC3)
+            st.v[2] = tidx + 1
+            continue
+        }
+        # dst = src
+        if tok.kind[tidx + 1] == 6 {
+            ridx = tidx + 2
+            # rax = ...
+            if tok_eq3(ts, tl, 114, 97, 120) == 1 {
+                if tok.kind[ridx] == 2 {
+                    emit_u8(0x48)
+                    emit_u8(0xB8)
+                    emit_u64(tok.ival[ridx])
+                    st.v[2] = ridx + 1
+                    continue
+                }
+                if tok.kind[ridx] == 1 and tok_eq3(tok.start[ridx], tok.length[ridx], 114, 100, 105) == 1 {
+                    emit_u8(0x48)
+                    emit_u8(0x89)
+                    emit_u8(0xF8)
+                    st.v[2] = ridx + 1
+                    continue
+                }
+            }
+            # rdi = <imm>
+            if tok_eq3(ts, tl, 114, 100, 105) == 1 and tok.kind[ridx] == 2 {
+                emit_u8(0x48)
+                emit_u8(0xBF)
+                emit_u64(tok.ival[ridx])
+                st.v[2] = ridx + 1
+                continue
+            }
+            # r10 = rcx
+            if tok_eq3(ts, tl, 114, 49, 48) == 1 and tok.kind[ridx] == 1 {
+                emit_u8(0x49)
+                emit_u8(0x89)
+                emit_u8(0xCA)
+                st.v[2] = ridx + 1
+                continue
+            }
+        }
+        st.v[2] = tidx + 1
+    }
+
+    emit_u8(0x48)
+    emit_u8(0x89)
+    emit_u8(0xEC)
+    emit_u8(0x5D)
+    emit_u8(0xC3)
+    patch_rel32(p_skip, st.v[3])
+    return 0
+}
+
 fn parse_stmt() -> i64 {
     idx = st.v[2]
     if tok.kind[idx] == 36 {
         st.v[2] = idx + 2
+        if peek_kind() == 4 {
+            st.v[2] = st.v[2] + 1
+            depth = 1
+            loop depth > 0 and peek_kind() != 12 {
+                if peek_kind() == 4 {
+                    depth = depth + 1
+                }
+                if peek_kind() == 5 {
+                    depth = depth - 1
+                }
+                st.v[2] = st.v[2] + 1
+            }
+        }
         return 0
     }
     if tok.kind[idx] != 1 {
@@ -3011,6 +3386,11 @@ fn parse_stmt() -> i64 {
     }
     s = tok.start[idx]
     l = tok.length[idx]
+
+    if l == 5 and src[s] == 99 and src[s + 1] == 111 and src[s + 2] == 114 and src[s + 3] == 101 and src[s + 4] == 49 {
+        parse_core1_fn()
+        return 0
+    }
 
     if tok_is_import(s, l) == 1 {
         parse_import_stmt()
@@ -3384,6 +3764,12 @@ fn parse_stmt() -> i64 {
         emit_call(s, l)
         return 0
     }
+    # Module-qualified call statement: mod.fn(...)
+    if tok.kind[idx + 1] == 29 and tok.kind[idx + 2] == 1 and tok.kind[idx + 3] == 4 {
+        st.v[2] = idx + 3
+        emit_call(tok.start[idx + 2], tok.length[idx + 2])
+        return 0
+    }
     # Compound assignment: ident += / -= / *= expr
     if tok.kind[idx + 1] >= 32 and tok.kind[idx + 1] <= 34 {
         op = tok.kind[idx + 1]
@@ -3457,7 +3843,7 @@ fn parse_stmt() -> i64 {
             dst_slot = find_slicevar_slot(s, l)
             if dst_slot < 0 {
                 dst_slot = (st.v[5] - st.v[12]) + 1
-                st.v[5] = st.v[5] + 2
+                alloc_anon_slots(2)
                 slid = st.v[27]
                 slicevars.start[slid] = s
                 slicevars.length[slid] = l
@@ -3511,7 +3897,7 @@ fn parse_stmt() -> i64 {
                     dst_slot = find_slicevar_slot(s, l)
                     if dst_slot < 0 {
                         dst_slot = (st.v[5] - st.v[12]) + 1
-                        st.v[5] = st.v[5] + 2
+                        alloc_anon_slots(2)
                         slid = st.v[27]
                         slicevars.start[slid] = s
                         slicevars.length[slid] = l
@@ -3541,13 +3927,115 @@ fn parse_stmt() -> i64 {
                     return 0
                 }
             }
+            # Buffer sub-slice: sl = buf[a..b]
+            bro_sl = find_buf_ro_off(tok.start[rhs_idx], tok.length[rhs_idx])
+            if bro_sl >= 0 {
+                scan = rhs_idx + 2
+                has_range = 0
+                loop tok.kind[scan] != 31 and tok.kind[scan] != 11 and tok.kind[scan] != 12 {
+                    if tok.kind[scan] == 35 {
+                        has_range = 1
+                        break
+                    }
+                    scan = scan + 1
+                }
+                if has_range == 1 {
+                    st.v[2] = rhs_idx + 2
+                    parse_expr()
+                    emit_u8(0x50)
+                    if peek_kind() == 35 {
+                        st.v[2] = st.v[2] + 1
+                    }
+                    parse_expr()
+                    if peek_kind() == 31 {
+                        st.v[2] = st.v[2] + 1
+                    }
+                    dst_slot = find_slicevar_slot(s, l)
+                    if dst_slot < 0 {
+                        dst_slot = (st.v[5] - st.v[12]) + 1
+                        alloc_anon_slots(2)
+                        slid = st.v[27]
+                        slicevars.start[slid] = s
+                        slicevars.length[slid] = l
+                        slicevars.ptr_slot[slid] = dst_slot
+                        st.v[27] = slid + 1
+                    }
+                    # pop rcx (a); sub rax, rcx (b - a); store len; lea rax, [rip+bro_sl]; mov rax, [rax]; add rax, rcx; store ptr
+                    emit_u8(0x59)
+                    emit_u8(0x48)
+                    emit_u8(0x29)
+                    emit_u8(0xC8)
+                    emit_u8(0x48)
+                    emit_u8(0x89)
+                    emit_u8(0x85)
+                    emit_u32(0 - (dst_slot + 1) * 8)
+                    emit_u8(0x48)
+                    emit_u8(0x8D)
+                    emit_u8(0x05)
+                    add_rw_reloc(bro_sl)
+                    emit_u8(0x48)
+                    emit_u8(0x8B)
+                    emit_u8(0x00)
+                    emit_u8(0x48)
+                    emit_u8(0x01)
+                    emit_u8(0xC8)
+                    emit_u8(0x48)
+                    emit_u8(0x89)
+                    emit_u8(0x85)
+                    emit_u32(0 - dst_slot * 8)
+                    return 0
+                }
+            }
+        }
+        # Slice assignment from os.argv(idx): stores (ptr, strlen(ptr)) in BOTH vars and slicevars!
+        if tok.kind[rhs_idx] == 1 and tok_eq2(tok.start[rhs_idx], tok.length[rhs_idx], 111, 115) == 1 and tok.kind[rhs_idx + 1] == 29 {
+            if tok.kind[rhs_idx + 2] == 1 and tok_eq4(tok.start[rhs_idx + 2], tok.length[rhs_idx + 2], 97, 114, 103, 118) == 1 {
+                st.v[2] = rhs_idx
+                parse_expr()
+                dst_slot = find_slicevar_slot(s, l)
+                if dst_slot < 0 {
+                    dst_slot = find_or_add_var(s, l)
+                    alloc_anon_slots(1)
+                    slid = st.v[27]
+                    slicevars.start[slid] = s
+                    slicevars.length[slid] = l
+                    slicevars.ptr_slot[slid] = dst_slot
+                    st.v[27] = slid + 1
+                }
+                # Store ptr (rax) -> [rbp - dst_slot*8]
+                emit_u8(0x48)
+                emit_u8(0x89)
+                emit_u8(0x85)
+                emit_u32(0 - dst_slot * 8)
+                # Compute strlen(rax) -> rcx: xor rcx, rcx; L: cmp byte [rax+rcx], 0; je done (+5); inc rcx; jmp L (-11)
+                emit_u8(0x48)
+                emit_u8(0x31)
+                emit_u8(0xC9)
+                emit_u8(0x80)
+                emit_u8(0x3C)
+                emit_u8(0x08)
+                emit_u8(0x00)
+                emit_u8(0x74)
+                emit_u8(0x05)
+                emit_u8(0x48)
+                emit_u8(0xFF)
+                emit_u8(0xC1)
+                emit_u8(0xEB)
+                emit_u8(0xF5)
+                # Store len (rcx) -> [rbp - (dst_slot+1)*8]
+                emit_u8(0x48)
+                emit_u8(0x89)
+                emit_u8(0x8D)
+                emit_u32(0 - (dst_slot + 1) * 8)
+                return 0
+            }
         }
         if tok.kind[rhs_idx] == 1 and tok.kind[rhs_idx + 1] == 4 {
             sid = find_struct_idx(tok.start[rhs_idx], tok.length[rhs_idx])
             if sid >= 0 {
                 fc = structs.f_count[sid]
                 base_slot = (st.v[5] - st.v[12]) + 1
-                st.v[5] = st.v[5] + fc
+                alloc_anon_slots(fc)
                 sv = st.v[23]
                 svars.start[sv] = s
                 svars.length[sv] = l
