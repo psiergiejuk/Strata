@@ -1065,6 +1065,11 @@ def _emit_expr(
         instructions.append({"node": "LoadMem64", "layer": "core1", "dst": target_reg, "addr": target_reg, "span": copy_span(span), "tags": copy_tags(tags)})
         return
 
+    if kind == "SysArgvPtr":
+        instructions.append({"node": "MovSym", "layer": "core1", "dst": target_reg, "symbol": ".global.__argv", "span": span, "tags": copy_tags(tags)})
+        instructions.append({"node": "LoadMem64", "layer": "core1", "dst": target_reg, "addr": target_reg, "span": copy_span(span), "tags": copy_tags(tags)})
+        return
+
     if kind == "SysAccept":
         _emit_expr(expr["fd"], "rdi", var_regs, 0, instructions, tags, state)
         instructions.extend(
@@ -3272,7 +3277,7 @@ def lower(ir: dict[str, Any], arch: str = "x86_64", *, protect: bool = False, ta
 
     def _has_argv_nodes(obj: Any) -> bool:
         if isinstance(obj, dict):
-            if obj.get("node") in ("SysArgc", "ArgvStore"):
+            if obj.get("node") in ("SysArgc", "SysArgvPtr", "ArgvStore"):
                 return True
             return any(_has_argv_nodes(v) for v in obj.values())
         if isinstance(obj, list):

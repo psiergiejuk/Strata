@@ -261,6 +261,8 @@ def _lower_expr(
         return out_e
     if kind == "OsArgcExpr":
         return {"node": "SysArgc", "layer": "core2", "type": "i64", "span": copy_span(expr["span"]), "tags": copy_tags(expr["tags"])}
+    if kind == "SysArgvPtrExpr":
+        return {"node": "SysArgvPtr", "layer": "core2", "type": "i64", "span": copy_span(expr["span"]), "tags": copy_tags(expr["tags"])}
     if kind == "FileOpenExpr":
         out_open: dict[str, Any] = {
             "node": "SysOpen",
