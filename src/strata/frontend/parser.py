@@ -1287,6 +1287,10 @@ class _Parser:
                 self.expect("RPAREN")
                 return {"node": "OsArgvExpr", "layer": "core4", "index": idx_e, "span": dict(os_tok.span), "tags": ["@no_alloc"]}
             ident_tok = self.advance()
+            if ident_tok.value == "__sys_argv_ptr" and self.peek().kind == "LPAREN":
+                self.advance()
+                self.expect("RPAREN")
+                return {"node": "SysArgvPtrExpr", "layer": "core4", "span": dict(ident_tok.span), "tags": ["@no_alloc"]}
             if ident_tok.value == "__sys_time" and self.peek().kind == "LPAREN":
                 self.advance()
                 self.expect("RPAREN")

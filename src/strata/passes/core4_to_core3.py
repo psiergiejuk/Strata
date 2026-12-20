@@ -311,6 +311,8 @@ def _lower_expr(
         return out_expr
     if kind == "OsArgcExpr":
         return {"node": "OsArgcExpr", "layer": "core3", "type": "i64", "span": copy_span(expr["span"]), "tags": copy_tags(expr["tags"])}
+    if kind == "SysArgvPtrExpr":
+        return {"node": "SysArgvPtrExpr", "layer": "core3", "type": "i64", "span": copy_span(expr["span"]), "tags": copy_tags(expr["tags"])}
     if kind == "OsArgvExpr":
         return {
             "node": "OsArgvExpr",
