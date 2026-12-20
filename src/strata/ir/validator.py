@@ -259,6 +259,7 @@ ALLOWED_NODES_BY_LAYER: dict[str, frozenset[str]] = {
             "StoreByte",
             "Avx2ZeroYmm0",
             "Avx2LoadYmm",
+            "Avx2BroadcastYmm2",
             "Avx2CmpYmm",
             "Avx2SubYmm0",
             "Avx2AddYmm0",
@@ -885,8 +886,8 @@ def _validate_core1_node(
         if node.get("ymm") not in (1, 2):
             raise IRValidationError("Avx2LoadYmm 'ymm' must be 1 or 2", layer="core1")
     elif kind == "Avx2CmpYmm":
-        if node.get("op") not in (">", "=="):
-            raise IRValidationError("Avx2CmpYmm 'op' must be '>' or '=='", layer="core1")
+        if node.get("op") not in (">", "<", "=="):
+            raise IRValidationError("Avx2CmpYmm 'op' must be '>', '<', or '=='", layer="core1")
     elif kind == "LoadMem64":
         _validate_reg(node.get("dst"), "dst", "core1")
         _validate_reg(node.get("addr"), "addr", "core1")

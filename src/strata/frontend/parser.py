@@ -1552,18 +1552,24 @@ class _Parser:
                             layer="core4",
                         )
                     self.advance()
-                    right_col = self.expect("IDENT").value
-                    self.expect("RPAREN")
-                    return {
+                    node_tc: dict[str, Any] = {
                         "node": "TableCount",
                         "layer": "core4",
                         "table": ident_tok.value,
                         "left_field": left_col,
                         "op": op_tok.value,
-                        "right_field": right_col,
                         "span": dict(ident_tok.span),
                         "tags": ["@readonly", "@noalias", "@bounds_ok"],
                     }
+                    if self.peek().kind == "MINUS" and self.peek(1).kind == "INT":
+                        self.advance()
+                        node_tc["right_const"] = -int(self.advance().value, 0)
+                    elif self.peek().kind == "INT":
+                        node_tc["right_const"] = int(self.advance().value, 0)
+                    else:
+                        node_tc["right_field"] = self.expect("IDENT").value
+                    self.expect("RPAREN")
+                    return node_tc
                 if member_tok.value == "sum" and self.peek().kind == "LPAREN":
                     self.advance()
                     col = self.expect("IDENT").value

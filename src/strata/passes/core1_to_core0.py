@@ -15,6 +15,7 @@ from strata.backend.x86_64 import (
     encode_shl_cl,
     encode_sar_cl,
     encode_avx2_add_ymm0,
+    encode_avx2_broadcast_ymm2,
     encode_avx2_cmp_ymm,
     encode_avx2_hsum_ymm0_to_rax,
     encode_avx2_load_ymm,
@@ -141,6 +142,8 @@ def _inst_size(inst: dict[str, Any]) -> int:
         return len(encode_avx2_zero_ymm0())
     if kind == "Avx2LoadYmm":
         return len(encode_avx2_load_ymm(inst["ymm"], inst["addr"]))
+    if kind == "Avx2BroadcastYmm2":
+        return len(encode_avx2_broadcast_ymm2())
     if kind == "Avx2CmpYmm":
         return len(encode_avx2_cmp_ymm(inst["op"]))
     if kind == "Avx2SubYmm0":
@@ -344,10 +347,16 @@ def lower(ir: dict[str, Any], *, target: str = "linux-x86_64") -> dict[str, Any]
         elif kind == "Avx2LoadYmm":
             raw = encode_avx2_load_ymm(inst["ymm"], inst["addr"])
             mnemonic = f"vmovdqu ymm{inst['ymm']}, [{inst['addr']}]"
+        elif kind == "Avx2BroadcastYmm2":
+            raw = encode_avx2_broadcast_ymm2()
+            mnemonic = "vpbroadcastq ymm2, qword ptr [r9]"
         elif kind == "Avx2CmpYmm":
             raw = encode_avx2_cmp_ymm(inst["op"])
-            mnem = "vpcmpgtq" if inst["op"] == ">" else "vpcmpeqq"
-            mnemonic = f"{mnem} ymm1, ymm1, ymm2"
+            if inst["op"] == "<":
+                mnemonic = "vpcmpgtq ymm1, ymm2, ymm1"
+            else:
+                mnem = "vpcmpgtq" if inst["op"] == ">" else "vpcmpeqq"
+                mnemonic = f"{mnem} ymm1, ymm1, ymm2"
         elif kind == "Avx2SubYmm0":
             raw = encode_avx2_sub_ymm0()
             mnemonic = "vpsubq ymm0, ymm0, ymm1"

@@ -155,6 +155,23 @@ def _lower_expr(
         return node_f
     if kind == "TableCount":
         rows, layout, stride, cols = table_layouts[expr["table"]]
+        if "right_const" in expr:
+            rc = expr["right_const"]
+            lbl = f"{expr['table']}.count({expr['left_field']} {expr['op']} {rc})"
+            return {
+                "node": "SoACount",
+                "layer": "core2",
+                "table": expr["table"],
+                "left_offset": cols[expr["left_field"]],
+                "right_const": rc,
+                "stride": stride,
+                "op": expr["op"],
+                "rows": rows,
+                "type": expr["type"],
+                "simd": _make_simd_info(lbl, rows, layout),
+                "span": copy_span(expr["span"]),
+                "tags": copy_tags(expr["tags"]),
+            }
         lbl = f"{expr['table']}.count({expr['left_field']} {expr['op']} {expr['right_field']})"
         return {
             "node": "SoACount",
