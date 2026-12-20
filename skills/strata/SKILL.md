@@ -14,7 +14,7 @@ Before writing `.core` code, run:
 ```
 
 Only use features marked `true` in that JSON output. Notably:
-- **Supported:** `fn`, `struct` (SROA), `enum`, `Result<T, E>`, `Ok`/`Err`, `?`, `match`, `table` (SoA/AoS), `buf`, `[]u8` slices, `for i in a..b`, `loop`, `defer`, `print("x={x}")`, `@no_alloc`, `@no_io`, `@no_syscall`, `@pure`, native `test`/`assert`/`with mock`, `///`/`//!` doc-comments + doctests, `table.count`/`sum`/`min`/`max`/`filter().sum()`, inline `@arch(x86_64) core1 fn`.
+- **Supported:** `fn`, `struct` (SROA), `enum`, `Result<T, E>`, `Ok`/`Err`, `?`, `match`, `table` (SoA/AoS), `buf`, `[]u8` slices, `for i in a..b`, `loop`, `defer`, `print("x={x}")`, `@no_alloc`, `@no_io`, `@no_syscall`, `@pure`, native `test`/`assert`/`with mock`, built-in mutation testing (`strata mutate`), `///`/`//!` doc-comments + doctests, `table.count`/`sum`/`min`/`max`/`filter().sum()`, inline `@arch(x86_64) core1 fn`, OS threads (`thread_spawn`/`thread_join`), hardware atomics (`std.atomic`), subprocess/fork (`std.process`), zero-libc GUI + headless UI testing + JSON `ui.dump()` (`std.ui`), and 1-file Linux+Windows SUEF v1 universal binaries (`--target universal-x86_64`).
 - **Not yet supported (do NOT generate):** `generics`, `Option<T>`, `tuples`, `closures`, `async`/`await`, semicolons `;`, garbage collection, implicit `malloc`.
 
 ## 2. Syntax Quick Reference
@@ -91,12 +91,24 @@ test "compute works" {
    ```bash
    ./strata test path/to/file.core
    ```
-3. **Run program (or debug build with bounds checks & Error Return Trace):**
+3. **Run built-in Mutation Testing (verify tests actually catch bugs):**
+   ```bash
+   ./strata mutate --json path/to/file.core
+   ```
+   Fix any reported `survivors` by adding boundary/edge-case `assert(...)` tests.
+4. **Full verification (W^X, contracts, reproducible SHA-256, tests):**
+   ```bash
+   ./strata verify --json path/to/file.core
+   ```
+5. **Run program or build Linux / Windows / Universal SUEF binary:**
    ```bash
    ./strata run path/to/file.core
    ./strata build -g path/to/file.core -o /tmp/app && /tmp/app
+   ./strata build --target universal-x86_64 path/to/file.core -o /tmp/app.exe
+   ./strata inspect --json /tmp/app.exe
+   ./strata exec /tmp/app.exe
    ```
-4. **Inspect compiler guarantees (SIMD vectorization & Error Flow):**
+6. **Inspect compiler guarantees (SIMD vectorization & Error Flow):**
    ```bash
    ./strata xray path/to/file.core
    ```

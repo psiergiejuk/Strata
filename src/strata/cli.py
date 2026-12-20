@@ -17,6 +17,7 @@ from strata.frontend.docs import inject_doctests, render_markdown
 from strata.interp.debugger import debug_core2
 from strata.ir.span import StrataError
 from strata.pipeline import compile_all_layers, compile_to_elf64
+from strata.quality.mutator import run_mutation_testing
 from strata.xray.printer import render_layer, render_xray_all
 
 
@@ -67,6 +68,12 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_test = sub.add_parser("test", help="Compile and run native test blocks in a .core file")
     p_test.add_argument("source", type=Path)
+
+    p_mutate = sub.add_parser("mutate", help="Run built-in AST mutation testing against a .core file's native tests")
+    p_mutate.add_argument("source", type=Path)
+    p_mutate.add_argument("--json", action="store_true", help="Emit mutation report as JSON")
+    p_mutate.add_argument("--max", type=int, default=50, dest="max_mutants", help="Maximum number of mutants to test (default: 50)")
+    p_mutate.add_argument("--min-score", type=float, default=0.0, help="Fail with exit code 1 if mutation score is below this percentage")
 
     p_bench = sub.add_parser("bench", help="Compile and run native benchmark blocks in a .core file")
     p_bench.add_argument("source", type=Path)
@@ -151,6 +158,7 @@ def _build_features_manifest() -> dict[str, object]:
             "build",
             "run",
             "test",
+            "mutate",
             "bench",
             "xray",
             "ir",
@@ -168,6 +176,13 @@ def _build_features_manifest() -> dict[str, object]:
             "zero_libc_elf64": True,
             "windows_pe64_cross_compile": True,
             "universal_suef_v1": True,
+            "ui_toolkit": True,
+            "native_wayland_gui": True,
+            "native_win32_gui": True,
+            "os_threads": True,
+            "hardware_atomics": True,
+            "subprocess_run": True,
+            "mutation_testing": True,
             "wx_elf64": True,
             "self_hosted_stage2": True,
             "struct_sroa": True,
@@ -502,6 +517,37 @@ def main(argv: list[str] | None = None) -> int:
                 exe.chmod(0o755)
                 proc = subprocess.run([str(exe)], check=False)
                 return proc.returncode
+
+        if args.command == "mutate":
+            try:
+                report = run_mutation_testing(
+                    source,
+                    filename=src_path.name,
+                    base_dir=src_dir,
+                    max_mutants=args.max_mutants,
+                )
+            except ValueError as err:
+                if args.json:
+                    sys.stdout.write(json.dumps({"success": False, "error": str(err)}, indent=2) + "\n")
+                else:
+                    sys.stderr.write(f"error: {err}\n")
+                return 1
+            if args.json:
+                sys.stdout.write(json.dumps(report, indent=2) + "\n")
+            else:
+                sys.stdout.write(f"=== STRATA MUTATION REPORT: {report['file']} ===\n")
+                sys.stdout.write(
+                    f"  Mutants tested: {report['mutants_tested']} | "
+                    f"Killed: {report['killed']} (timeouts: {report['timeouts']}) | "
+                    f"Survived: {report['survived']}\n"
+                )
+                sys.stdout.write(f"  Mutation Score: {report['mutation_score']}%\n")
+                for s in report["survivors"]:
+                    sys.stdout.write(
+                        f"  [SURVIVED #{s['id']}] {report['file']}:{s['line']}:{s['column']} "
+                        f"in fn {s['function']}: {s['kind']} '{s['original']}' -> '{s['mutated']}'\n"
+                    )
+            return 0 if report["mutation_score"] >= args.min_score else 1
 
         if args.command == "bench":
             elf = compile_to_elf64(source, filename=src_path.name, base_dir=src_dir, bench_mode=True)

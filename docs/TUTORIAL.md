@@ -256,17 +256,169 @@ STRATA provides two complementary ways to debug `.core` programs:
 
 ---
 
-## 11. Self-Hosting Roadmap (Stage 1 Subset → Stage 2)
+## 11. Self-Hosting Compiler (Stage 2 `stratac.core`)
 
-STRATA currently ships with a **Stage 1 self-hosted compiler** ([compiler/stratac.core](../compiler/stratac.core)) written in 100% pure STRATA (`51 KB`, zero `libc`):
+STRATA ships with a **Stage 2 self-hosted compiler** ([compiler/stratac.core](../compiler/stratac.core)) written in 100% pure STRATA (`~107 KB`, zero `libc`, unconditional W^X ELF64):
 
 ```bash
 ./strata build compiler/stratac.core -o /tmp/stratac0
 /tmp/stratac0 compiler/stratac.core /tmp/stratac1
 /tmp/stratac1 compiler/stratac.core /tmp/stratac2
-sha256sum /tmp/stratac1 /tmp/stratac2   # bit-for-bit identical!
+sha256sum /tmp/stratac1 /tmp/stratac2   # bit-for-bit identical fixed point!
 ```
 
-**Important distinction:**
-- **Stage 1 (`stratac.core`)** compiles a self-sufficient language subset (`fn`, recursion, `if`/`else`, `loop`/`break`/`continue`, `buf`, `table`, `const`, char/hex literals, bitwise ops, `+=`/`-=`/`*=`, `os.argc`/`argv`, `file_*`, `print`, `exit`) — enough to compile itself to a bit-identical fixed point.
-- **Stage 2 (Roadmap)** migrates the full layered cascade (`Core 4 → Core 3 → Core 2 → Core 1 → Core 0`, `import`, `test`/`with mock`, `struct`, `defer`, AVX2 SIMD, `xray`) into pure STRATA against the frozen [Core 2 Memory Contract](CORE2_CONTRACT.md), allowing Python to be retired completely.
+`stratac.core` compiles itself in ~5 ms and supports W^X ELF64, `for`, `not`, `struct` (SROA), `defer`, `test`/`assert`/`with mock` (`--test`), `import`, `match`/`case`, `[]u8` slices, `-g` bounds checks, AVX2 SIMD `table.count`/`sum`, string interpolation, and `--xray`.
+
+---
+
+## 12. Zero-Cost Error Handling (`enum`, `Result<T, E>`, `?`)
+
+`Result<T, E>` lowers directly to the register pair `(rax, rdx)` (`rdx == 0` for `Ok`, `rdx == 1` for `Err`) — zero heap allocation and zero `.eh_frame` unwind tables. Ignoring a `Result` is a compile-time error (`must_use`).
+
+```strata
+enum MathErr {
+    DivByZero
+    Negative
+}
+
+@pure
+@no_alloc
+fn safe_div(a: i64, b: i64) -> Result<i64, MathErr> {
+    if b == 0 {
+        return Err(MathErr.DivByZero)
+    }
+    return Ok(a / b)
+}
+
+fn calc(a: i64, b: i64) -> Result<i64, MathErr> {
+    q = safe_div(a, b)?
+    return Ok(q * 10)
+}
+
+match calc(100, 5) {
+    Ok(v) { print("Result: {v}") }
+    Err(e) { print("Error code: {e}") }
+}
+exit(0)
+```
+
+Use `./strata xray file.core` to inspect static `[Error Flow Diagnostics]`, and `./strata build -g` to enable chronological Error Return Traces on `stderr`.
+
+---
+
+## 13. Universal Native Binaries (SUEF v1 — 1 File for Linux + Windows)
+
+STRATA compiles the same `.core` source to Linux ELF64, Windows PE32+ (zero LLVM/MinGW), or a **single 1-file SUEF v1 Universal Executable** containing both native W^X binaries:
+
+```bash
+# Single targets
+./strata build app.core -o app                                    # Linux x86-64 ELF64
+./strata build --target windows-x86_64 app.core -o app.exe        # Windows x86-64 PE32+
+./strata build --target all app.core -o app                       # Emits both app + app.exe
+
+# 1-file Universal Native Binary (Windows PE32+ + SHA-256 verified Linux ELF64 overlay)
+./strata build --target universal-x86_64 examples/ui_notes_app.core -o strata_notes.exe
+./strata inspect strata_notes.exe
+./strata exec strata_notes.exe
+```
+
+On Windows 10/11, `strata_notes.exe` runs directly with zero installation. On Linux, register the one-time `binfmt_misc` handler (without affecting Wine or regular `.exe` files) to run universal binaries directly with `./`:
+
+```bash
+./scripts/install-binfmt.sh
+./strata_notes.exe
+```
+
+---
+
+## 14. Zero-Libc Native GUI (`std.ui`) + Headless UI Tests + JSON `ui.dump()`
+
+`std.ui` provides an arena-backed, zero-dependency UI toolkit (`Window`, `VBox`, `HBox`, `Label`, `Button`, `Input`, `Checkbox`, `List`, modal `Dialog`) with:
+- **Native Linux Wayland** (`wl_shm` + `xdg_wm_base` + `wl_pointer` + `wl_keyboard` with 40 ms key repeat, zero `libc`/GTK/Qt)
+- **Native Windows Win32** (`USER32.dll` + `GDI32.dll StretchDIBits`)
+- **Built-in Headless UI Testing** (`assert_in_bounds`, `assert_no_overlap`, `click_at`, `type_text`, `render` visual snapshot hashing)
+- **Android-style JSON UI Hierarchy Dump** (`ui.dump()`, schema `strata.ui.dump.v1`)
+
+```strata
+import std.ui
+
+win = ui.window(800, 600)
+box = ui.vbox(win, 24, 48, 420, 12)
+lbl = ui.label(box, "STRATA UI", 420, 28)
+inp = ui.input(box, "TYPE HERE...", 420, 36)
+btn = ui.button(box, "SAVE", 140, 38)
+lst = ui.list(box, 420, 96)
+ui.list_add(lst, "ITEM ONE")
+ui.list_add(lst, "ITEM TWO")
+dlg = ui.dialog("SAVED", "DONE!", 320, 130)
+ui.layout()
+
+if ui.open("My STRATA App") == 0 {
+    loop ui.is_open() == 1 {
+        ev = ui.poll_event()
+        if ev == btn {
+            ui.dialog_open(dlg)
+            ui.redraw()
+        }
+    }
+    ui.close()
+}
+ui.dump()
+exit(0)
+```
+
+See full runnable examples with 10–12 built-in UI tests in [examples/ui_notes_app.core](../examples/ui_notes_app.core) and [examples/ui_dashboard_app.core](../examples/ui_dashboard_app.core).
+
+---
+
+## 15. Concurrency, Hardware Atomics & Subprocess
+
+STRATA provides zero-libc concurrency primitives for both Linux and Windows:
+- **OS Threads**: `thread_spawn(worker_fn, arg)` / `thread_join(handle)` (Linux `clone` + `futex`, Windows `CreateThread` + `WaitForSingleObject`, 0% CPU wait)
+- **Hardware Atomics (`std.atomic`)**: `atomic.add` (`lock xadd`), `atomic.cas` (`lock cmpxchg`), `atomic.load`, `atomic.store`, `atomic.fence` (`mfence`)
+- **Subprocess & Multiprocessing (`std.process`)**: `process.run(cmd)` (Linux `fork`+`execve`+`wait4`, Windows `CreateProcessA`), `process.fork()`, `process.wait(pid)`
+
+```strata
+import std.atomic
+import std.process
+
+buf counter[8]
+
+fn worker(n: i64) -> i64 {
+    sl = counter[0..8]
+    ptr = atomic.slice_ptr(sl)
+    for i in 0..n {
+        atomic.add(ptr, 1)
+    }
+    return n
+}
+
+t1 = thread_spawn(worker, 10000)
+t2 = thread_spawn(worker, 10000)
+r1 = thread_join(t1)
+r2 = thread_join(t2)
+rc = process.run("exit 0")
+print("r1={r1} r2={r2} rc={rc}")
+exit(0)
+```
+
+See [examples/concurrency_demo.core](../examples/concurrency_demo.core) for full tests including 4 concurrent threads performing 40,000 lock-free atomic increments.
+
+---
+
+## 16. Built-in Mutation Testing (`strata mutate`) & Verification (`strata verify`)
+
+STRATA includes a built-in **AST Mutation Testing Engine** (`./strata mutate`) that automatically injects bugs (`<`↔`<=`, `==`↔`!=`, `+`↔`-`, `*`↔`/`, `and`↔`or`) into your functions, compiles each mutant, and runs your native `test "..."` suite directly in RAM (`memfd_create`):
+
+```bash
+# Human-readable mutation report
+./strata mutate examples/testing_demo.core
+
+# Machine-readable JSON report for CI & AI agents (fail if score < 100%)
+./strata mutate --json --min-score 100 my_app.core
+
+# Full Verification Report (W^X, effect contracts, SIMD, reproducible SHA-256, tests)
+./strata verify --json examples/telemetry_engine.core
+```
+
+Any **surviving mutant** pinpoints an exact `file:line:col` boundary condition that your tests did not cover yet — with **0 bytes** added to production binaries.
