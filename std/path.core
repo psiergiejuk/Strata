@@ -1,0 +1,84 @@
+//! STRATA Standard Library: path
+//! Zero-allocation POSIX path inspection and slicing utilities.
+
+/// Returns 1 if `p` is an absolute POSIX path (starts with '/'), else 0.
+@pure
+@no_alloc
+fn is_abs(p: []u8) -> i64 {
+    if p.len > 0 and p[0] == 47 {
+        return 1
+    }
+    return 0
+}
+
+/// Returns the filename component of `p` (zero-copy sub-slice).
+@pure
+@no_alloc
+fn basename(p: []u8) -> []u8 {
+    end = p.len
+    loop end > 1 and p[end - 1] == 47 {
+        end = end - 1
+    }
+    i = end - 1
+    loop i >= 0 {
+        if p[i] == 47 {
+            return p[i + 1..end]
+        }
+        i = i - 1
+    }
+    return p[0..end]
+}
+
+/// Returns the directory component of `p` (zero-copy sub-slice).
+@pure
+@no_alloc
+fn dirname(p: []u8) -> []u8 {
+    end = p.len
+    loop end > 1 and p[end - 1] == 47 {
+        end = end - 1
+    }
+    i = end - 1
+    loop i >= 0 {
+        if p[i] == 47 {
+            if i == 0 {
+                return p[0..1]
+            }
+            return p[0..i]
+        }
+        i = i - 1
+    }
+    return p[0..0]
+}
+
+/// Returns the file extension (including '.', e.g. ".core") or empty slice if none.
+@pure
+@no_alloc
+fn ext(p: []u8) -> []u8 {
+    i = p.len - 1
+    loop i >= 0 {
+        if p[i] == 47 {
+            return p[p.len..p.len]
+        }
+        if p[i] == 46 {
+            return p[i..p.len]
+        }
+        i = i - 1
+    }
+    return p[p.len..p.len]
+}
+
+/// Returns 1 if `p` ends with extension `e` (e.g. ".core"), else 0.
+@pure
+@no_alloc
+fn has_ext(p: []u8, e: []u8) -> i64 {
+    if e.len > p.len {
+        return 0
+    }
+    off = p.len - e.len
+    for i in 0..e.len {
+        if p[off + i] != e[i] {
+            return 0
+        }
+    }
+    return 1
+}

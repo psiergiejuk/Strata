@@ -354,6 +354,23 @@ def _emit_expr(
         )
         return
 
+    if kind == "SliceConst":
+        assert state is not None
+        label = f".rodata.{len(state.rodata)}"
+        raw_bytes = expr["data"].encode("utf-8") + b"\x00"
+        state.rodata.append({"label": label, "bytes": raw_bytes.hex(), "span": copy_span(span)})
+        instructions.append(
+            {
+                "node": "MovSym",
+                "layer": "core1",
+                "dst": target_reg,
+                "symbol": label,
+                "span": span,
+                "tags": copy_tags(tags),
+            }
+        )
+        return
+
     if kind == "BoolConst":
         instructions.append(
             {

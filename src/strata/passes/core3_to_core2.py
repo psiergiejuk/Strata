@@ -278,7 +278,30 @@ def _lower_expr(
     if kind == "CallExpr":
         lowered_args: list[dict[str, Any]] = []
         for a in expr["args"]:
-            if a.get("type") == "[]u8" and a["node"] == "VarRef":
+            if a.get("type") == "[]u8" and a["node"] == "StrLit":
+                raw_len = len(a["value"].encode("utf-8"))
+                lowered_args.append(
+                    {
+                        "node": "SliceConst",
+                        "layer": "core2",
+                        "type": "[]u8",
+                        "data": a["value"],
+                        "len": raw_len,
+                        "span": copy_span(a["span"]),
+                        "tags": ["@readonly"],
+                    }
+                )
+                lowered_args.append(
+                    {
+                        "node": "IntConst",
+                        "layer": "core2",
+                        "type": "i64",
+                        "value": raw_len,
+                        "span": copy_span(a["span"]),
+                        "tags": [],
+                    }
+                )
+            elif a.get("type") == "[]u8" and a["node"] == "VarRef":
                 lowered_args.append(
                     {
                         "node": "VarLoad",

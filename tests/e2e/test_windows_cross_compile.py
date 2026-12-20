@@ -32,9 +32,12 @@ def _run_wine(exe: Path, prefix: Path) -> subprocess.CompletedProcess[str] | Non
 
 
 def _run_cli(*args: str) -> subprocess.CompletedProcess[str]:
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(REPO_ROOT / "src")
     return subprocess.run(
         [sys.executable, "-m", "strata.cli", *args],
         cwd=str(REPO_ROOT),
+        env=env,
         capture_output=True,
         text=True,
         check=False,

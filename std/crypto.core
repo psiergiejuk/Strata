@@ -1,0 +1,73 @@
+//! STRATA Standard Library: crypto
+//! Constant-time comparison, non-cryptographic hashes, and kernel CSPRNG (/dev/urandom).
+//! Note: For AEAD/Ed25519 production cryptography, prefer audited FFI bindings (see ROADMAP.md).
+
+/// Constant-time byte-slice equality comparison (resistant to timing side-channels).
+/// Returns 1 if `a` and `b` have identical length and contents, else 0.
+@pure
+@no_alloc
+fn const_time_eq(a: []u8, b: []u8) -> i64 {
+    if a.len != b.len {
+        return 0
+    }
+    diff = 0
+    for i in 0..a.len {
+        diff = diff | (a[i] ^ b[i])
+    }
+    if diff == 0 {
+        return 1
+    }
+    return 0
+}
+
+/// FNV-1a 64-bit hash over a byte slice.
+@pure
+@no_alloc
+fn fnv1a_64(data: []u8) -> i64 {
+    h = 2166136261
+    for i in 0..data.len {
+        h = (h ^ data[i]) * 16777619
+    }
+    return h
+}
+
+/// DJB2 hash over a byte slice.
+@pure
+@no_alloc
+fn djb2(data: []u8) -> i64 {
+    h = 5381
+    for i in 0..data.len {
+        h = ((h << 5) + h) + data[i]
+    }
+    return h
+}
+
+/// XOR checksum over all bytes in `data`.
+@pure
+@no_alloc
+fn xor_checksum(data: []u8) -> i64 {
+    acc = 0
+    for i in 0..data.len {
+        acc = acc ^ data[i]
+    }
+    return acc
+}
+
+/// Reads 8 cryptographically secure random bytes from the Linux kernel CSPRNG (`/dev/urandom`).
+fn random_i64() -> i64 {
+    fd = file_open("/dev/urandom", "r")
+    if fd < 0 {
+        return 0
+    }
+    defer file_close(fd)
+    buf r[8]
+    n = file_read(fd, r, 8)
+    if n < 8 {
+        return 0
+    }
+    out = 0
+    for i in 0..8 {
+        out = (out << 8) | r[i]
+    }
+    return out
+}
