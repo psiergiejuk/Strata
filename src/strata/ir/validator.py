@@ -74,6 +74,8 @@ ALLOWED_NODES_BY_LAYER: dict[str, frozenset[str]] = {
             "ThreadSpawnExpr",
             "ThreadJoinExpr",
             "SysSubprocessExpr",
+            "SysShmAllocExpr",
+            "SysShmFreeExpr",
             "SysTcpListenExpr",
             "SysAcceptExpr",
             "EnumDecl",
@@ -145,6 +147,8 @@ ALLOWED_NODES_BY_LAYER: dict[str, frozenset[str]] = {
             "ThreadSpawnExpr",
             "ThreadJoinExpr",
             "SysSubprocessExpr",
+            "SysShmAllocExpr",
+            "SysShmFreeExpr",
             "SysTcpListenExpr",
             "SysAcceptExpr",
             "ResultLit",
@@ -184,6 +188,8 @@ ALLOWED_NODES_BY_LAYER: dict[str, frozenset[str]] = {
             "ThreadSpawn",
             "ThreadJoin",
             "SysSubprocess",
+            "SysShmAlloc",
+            "SysShmFree",
             "SysTcpListen",
             "SysAccept",
             "ExprStmt",
@@ -557,6 +563,11 @@ def _validate_high_node(node: dict[str, Any], expected_layer: str) -> None:
         _validate_node(node.get("handle"), expected_layer)
     elif kind == "SysSubprocessExpr":
         _validate_node(node.get("cmd_ptr"), expected_layer)
+    elif kind == "SysShmAllocExpr":
+        _validate_node(node.get("size"), expected_layer)
+    elif kind == "SysShmFreeExpr":
+        _validate_node(node.get("ptr"), expected_layer)
+        _validate_node(node.get("size"), expected_layer)
     elif kind == "FileReadToExpr":
         _validate_node(node.get("in_fd"), expected_layer)
         _validate_node(node.get("out_fd"), expected_layer)
@@ -712,6 +723,11 @@ def _validate_core2_node(node: dict[str, Any]) -> None:
         _validate_node(node.get("handle"), "core2")
     elif kind == "SysSubprocess":
         _validate_node(node.get("cmd_ptr"), "core2")
+    elif kind == "SysShmAlloc":
+        _validate_node(node.get("size"), "core2")
+    elif kind == "SysShmFree":
+        _validate_node(node.get("ptr"), "core2")
+        _validate_node(node.get("size"), "core2")
     elif kind == "SysReadTo":
         _validate_node(node.get("in_fd"), "core2")
         _validate_node(node.get("out_fd"), "core2")

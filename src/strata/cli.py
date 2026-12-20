@@ -181,6 +181,7 @@ def _build_features_manifest() -> dict[str, object]:
             "native_win32_gui": True,
             "os_threads": True,
             "hardware_atomics": True,
+            "shared_memory_ipc": True,
             "subprocess_run": True,
             "mutation_testing": True,
             "wx_elf64": True,

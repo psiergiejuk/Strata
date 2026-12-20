@@ -288,6 +288,10 @@ def _lower_expr(
         return {"node": "ThreadJoinExpr", "layer": "core3", "handle": _lower_expr(expr["handle"], env, fn_sigs, tables), "type": "i64", "span": copy_span(expr["span"]), "tags": copy_tags(expr["tags"])}
     if kind == "SysSubprocessExpr":
         return {"node": "SysSubprocessExpr", "layer": "core3", "cmd_ptr": _lower_expr(expr["cmd_ptr"], env, fn_sigs, tables), "type": "i64", "span": copy_span(expr["span"]), "tags": copy_tags(expr["tags"])}
+    if kind == "SysShmAllocExpr":
+        return {"node": "SysShmAllocExpr", "layer": "core3", "size": _lower_expr(expr["size"], env, fn_sigs, tables), "type": "i64", "span": copy_span(expr["span"]), "tags": copy_tags(expr["tags"])}
+    if kind == "SysShmFreeExpr":
+        return {"node": "SysShmFreeExpr", "layer": "core3", "ptr": _lower_expr(expr["ptr"], env, fn_sigs, tables), "size": _lower_expr(expr["size"], env, fn_sigs, tables), "type": "i64", "span": copy_span(expr["span"]), "tags": copy_tags(expr["tags"])}
     if kind == "SysTcpListenExpr":
         return {"node": "SysTcpListenExpr", "layer": "core3", "port": _lower_expr(expr["port"], env, fn_sigs, tables), "type": "i64", "span": copy_span(expr["span"]), "tags": copy_tags(expr["tags"])}
     if kind == "SysAcceptExpr":
@@ -1001,6 +1005,8 @@ def lower(ir: dict[str, Any], *, test_mode: bool = False, debug: bool = False, b
             "ThreadSpawnExpr",
             "ThreadJoinExpr",
             "SysSubprocessExpr",
+            "SysShmAllocExpr",
+            "SysShmFreeExpr",
         }
     )
 

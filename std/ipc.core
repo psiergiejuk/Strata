@@ -1,0 +1,142 @@
+//! STRATA Standard Library: ipc
+//! Zero-libc, cache-line-aligned (64 B padded) Lock-Free Shared Memory Ring Buffer.
+//! Works identically across OS processes (`MAP_SHARED` on Linux, `CreateFileMappingA` on Windows)
+//! and OS threads using hardware x86-64 atomics (`std.atomic`) with zero kernel copies on the fast path.
+//!
+//! Shared Memory Layout (100% offset-based, zero raw pointers inside shared memory):
+//!   [0..63]    Cache Line 0 (RO Header):  +0=magic, +8=capacity, +16=mask, +24=closed
+//!   [64..127]  Cache Line 1 (Producer):   +64=head (atomic monotonic sequence)
+//!   [128..191] Cache Line 2 (Consumer):   +128=tail (atomic monotonic sequence)
+//!   [192..]    Data Slots:                +192 + (seq & mask) * 8  (i64 payload)
+
+import std.atomic
+
+/// Rounds `n` up to the next power of two (minimum 4).
+@pure
+@no_alloc
+fn _round_pow2(n: i64) -> i64 {
+    p = 4
+    loop p < n {
+        p = p << 1
+    }
+    return p
+}
+
+/// Allocates a new shared-memory lock-free ring buffer with `capacity` slots (rounded up to power of 2).
+/// Returns shared memory handle (`i64` base address), or <= 0 on error.
+@no_alloc
+fn create(capacity: i64) -> i64 {
+    cap = _round_pow2(capacity)
+    total = 192 + cap * 8
+    # Page-align to 4096 bytes
+    aligned = (total + 4095) & -4096
+    ring = __sys_shm_alloc(aligned)
+    if ring <= 0 {
+        return -1
+    }
+    # Cache Line 0: header
+    atomic.store(ring, 53545249504301)
+    atomic.store(ring + 8, cap)
+    atomic.store(ring + 16, cap - 1)
+    atomic.store(ring + 24, 0)
+    # Cache Line 1 (head) & Cache Line 2 (tail) — separate 64 B lines to eliminate false sharing!
+    atomic.store(ring + 64, 0)
+    atomic.store(ring + 128, 0)
+    return ring
+}
+
+/// Releases the shared-memory ring buffer mapping.
+@no_alloc
+fn destroy(ring: i64) -> i64 {
+    if ring <= 0 {
+        return 0
+    }
+    cap = atomic.load(ring + 8)
+    total = 192 + cap * 8
+    aligned = (total + 4095) & -4096
+    return __sys_shm_free(ring, aligned)
+}
+
+/// Returns the capacity (number of slots) of `ring`.
+@no_alloc
+fn capacity(ring: i64) -> i64 {
+    return atomic.load(ring + 8)
+}
+
+/// Returns the current number of unread items in `ring`.
+@no_alloc
+fn len(ring: i64) -> i64 {
+    h = atomic.load(ring + 64)
+    t = atomic.load(ring + 128)
+    return h - t
+}
+
+/// Returns 1 if `ring` is empty, else 0.
+@no_alloc
+fn is_empty(ring: i64) -> i64 {
+    if len(ring) <= 0 {
+        return 1
+    }
+    return 0
+}
+
+/// Returns 1 if `ring` is full, else 0.
+@no_alloc
+fn is_full(ring: i64) -> i64 {
+    if len(ring) >= capacity(ring) {
+        return 1
+    }
+    return 0
+}
+
+/// Non-blocking lock-free push (0 syscalls!). Returns 1 if pushed, 0 if ring is full.
+@no_alloc
+fn try_push(ring: i64, val: i64) -> i64 {
+    h = atomic.load(ring + 64)
+    t = atomic.load(ring + 128)
+    cap = atomic.load(ring + 8)
+    if h - t >= cap {
+        return 0
+    }
+    mask = atomic.load(ring + 16)
+    slot = ring + 192 + ((h & mask) * 8)
+    atomic.store(slot, val)
+    atomic.store(ring + 64, h + 1)
+    return 1
+}
+
+/// Blocking push: waits until a slot is free, then pushes `val`. Returns 1.
+@no_alloc
+fn push(ring: i64, val: i64) -> i64 {
+    loop try_push(ring, val) == 0 {
+        atomic.fence()
+    }
+    return 1
+}
+
+/// Blocking pop: waits until an item is available in `ring`, reads it with zero copies, and returns it.
+@no_alloc
+fn pop(ring: i64) -> i64 {
+    t = atomic.load(ring + 128)
+    loop atomic.load(ring + 64) <= t {
+        atomic.fence()
+    }
+    mask = atomic.load(ring + 16)
+    slot = ring + 192 + ((t & mask) * 8)
+    val = atomic.load(slot)
+    atomic.store(ring + 128, t + 1)
+    return val
+}
+
+/// Marks the ring buffer closed (for cooperative producer/consumer shutdown).
+@no_alloc
+fn close(ring: i64) -> i64 {
+    atomic.store(ring + 24, 1)
+    return 0
+}
+
+/// Returns 1 if `ring` has been closed, else 0.
+@no_alloc
+fn is_closed(ring: i64) -> i64 {
+    return atomic.load(ring + 24)
+}

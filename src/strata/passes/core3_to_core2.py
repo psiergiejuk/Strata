@@ -238,6 +238,10 @@ def _lower_expr(
         return {"node": "ThreadJoin", "layer": "core2", "handle": _lower_expr(expr["handle"], table_layouts), "type": "i64", "span": copy_span(expr["span"]), "tags": copy_tags(expr["tags"])}
     if kind == "SysSubprocessExpr":
         return {"node": "SysSubprocess", "layer": "core2", "cmd_ptr": _lower_expr(expr["cmd_ptr"], table_layouts), "type": "i64", "span": copy_span(expr["span"]), "tags": copy_tags(expr["tags"])}
+    if kind == "SysShmAllocExpr":
+        return {"node": "SysShmAlloc", "layer": "core2", "size": _lower_expr(expr["size"], table_layouts), "type": "i64", "span": copy_span(expr["span"]), "tags": copy_tags(expr["tags"])}
+    if kind == "SysShmFreeExpr":
+        return {"node": "SysShmFree", "layer": "core2", "ptr": _lower_expr(expr["ptr"], table_layouts), "size": _lower_expr(expr["size"], table_layouts), "type": "i64", "span": copy_span(expr["span"]), "tags": copy_tags(expr["tags"])}
     if kind == "SysTcpListenExpr":
         return {"node": "SysTcpListen", "layer": "core2", "port": _lower_expr(expr["port"], table_layouts), "type": "i64", "span": copy_span(expr["span"]), "tags": copy_tags(expr["tags"])}
     if kind == "SysAcceptExpr":
