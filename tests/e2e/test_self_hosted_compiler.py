@@ -610,3 +610,79 @@ def test_stage2_stratac_builds_wx_windows_pe64_and_pure_suef_universal_zero_pyth
     assert ex.stdout.strip().splitlines() == ["ZERO PYTHON UNIVERSAL!", "42"]
 
 
+def test_stage2_stratac_compiles_and_runs_ipc_demo_multiprocess_and_multithread_zero_python(tmp_path: Path):
+    """Stage 2.11 (Krok 2C): pure STRATA Stage 2 compiler compiles `examples/ipc_demo.core`
+    (std.ipc + std.process + std.time + std.atomic + OS threads + fork/wait) with ZERO Python."""
+    root = STRATAC_SRC.parents[1]
+    stratac0 = _build_stratac(tmp_path)
+    stratac1 = tmp_path / "stratac1"
+    assert subprocess.run([str(stratac0), str(STRATAC_SRC), str(stratac1)], cwd=root, check=False).returncode == 0
+
+    ipc_bin = tmp_path / "ipc_pure"
+    c_run = subprocess.run([str(stratac1), str(root / "examples/ipc_demo.core"), str(ipc_bin)], cwd=root, capture_output=True, text=True)
+    assert c_run.returncode == 0, c_run.stderr + c_run.stdout
+    r_run = subprocess.run([str(ipc_bin)], capture_output=True, text=True)
+    assert r_run.returncode == 0, r_run.stderr + r_run.stdout
+    assert "STRATA IPC Ring Buffer OK: sent=2000 sum=2001000" in r_run.stdout
+
+    ipc_test = tmp_path / "ipc_pure_test"
+    c_tst = subprocess.run([str(stratac1), "--test", str(root / "examples/ipc_demo.core"), str(ipc_test)], cwd=root, capture_output=True, text=True)
+    assert c_tst.returncode == 0, c_tst.stderr + c_tst.stdout
+    r_tst = subprocess.run([str(ipc_test)], capture_output=True, text=True)
+    assert r_tst.returncode == 0, r_tst.stderr + r_tst.stdout
+    assert "PASS Two OS processes exchange 5,000 messages" in r_tst.stdout
+    assert "PASS Two OS threads exchange 2,000 messages" in r_tst.stdout
+    assert "PASS IPC safety guards" in r_tst.stdout
+
+
+def test_stage2_stratac_enum_result_try_propagation_and_json_protocol(tmp_path: Path):
+    """Stage 2.12 (Krok 2D): pure STRATA Stage 2 compiler supports enum, zero-cost
+    Result<T, E> dual-register (rax, rdx) ABI with Ok/Err/? propagation, and --json."""
+    import json
+
+    root = STRATAC_SRC.parents[1]
+    stratac0 = _build_stratac(tmp_path)
+    stratac1 = tmp_path / "stratac1"
+    assert subprocess.run([str(stratac0), str(STRATAC_SRC), str(stratac1)], cwd=root, check=False).returncode == 0
+
+    src = tmp_path / "res_enum.core"
+    src.write_text(
+        "enum ErrCode {\n"
+        "    DivZero = 10,\n"
+        "    Neg = 20\n"
+        "}\n"
+        "fn safe_div(a: i64, b: i64) -> Result<i64, i64> {\n"
+        "    if b == 0 {\n"
+        "        return Err(ErrCode.DivZero)\n"
+        "    }\n"
+        "    return Ok(a / b)\n"
+        "}\n"
+        "fn compute(x: i64, y: i64) -> Result<i64, i64> {\n"
+        "    q = safe_div(x, y)?\n"
+        "    return Ok(q * 2)\n"
+        "}\n"
+        "print(unwrap(compute(21, 1)))\n"
+        "print(is_ok(compute(21, 1)))\n"
+        "print(is_err(compute(21, 0)))\n"
+        "print(unwrap(compute(21, 0)))\n"
+        "exit(0)\n",
+        encoding="utf-8",
+    )
+
+    out_bin = tmp_path / "res_enum_bin"
+    cp = subprocess.run([str(stratac1), "--json", str(src), str(out_bin)], capture_output=True, text=True)
+    assert cp.returncode == 0, cp.stderr + cp.stdout
+    meta = json.loads(cp.stdout)
+    assert meta["schema_version"] == "1.0"
+    assert meta["ok"] is True
+    assert meta["command"] == "build"
+    assert meta["compiler"] == "stratac-stage2"
+    assert meta["functions"] == 2
+    assert meta["bytes"] > 0
+
+    rp = subprocess.run([str(out_bin)], capture_output=True, text=True)
+    assert rp.returncode == 0, rp.stderr + rp.stdout
+    assert rp.stdout.strip().splitlines() == ["42", "1", "1", "10"]
+
+
+
