@@ -536,3 +536,77 @@ def test_stage2_stratac_compiles_native_strata_exec_and_strata_pack_zero_python(
     assert vs.returncode == 0, vs.stderr + vs.stdout
     assert json.loads(vs.stdout)["ok"] is True
 
+
+def test_stage2_stratac_builds_wx_windows_pe64_and_pure_suef_universal_zero_python(tmp_path: Path):
+    """Stage 2.10: 100% zero-Python universal Windows+Linux build pipeline:
+    stratac1 (--target windows-x86_64 + linux-x86_64) -> strata_pack_pure -> strata_exec_pure."""
+    import json
+    import struct
+    from strata.backend.pe64 import STRATA_UNIVERSAL_MAGIC
+    from strata.backend.suef import parse_suef
+
+    root = STRATAC_SRC.parents[1]
+    stratac0 = _build_stratac(tmp_path)
+    stratac1 = tmp_path / "stratac1"
+    assert subprocess.run([str(stratac0), str(STRATAC_SRC), str(stratac1)], cwd=root, check=False).returncode == 0
+
+    pure_exec = tmp_path / "strata_exec_pure"
+    pure_pack = tmp_path / "strata_pack_pure"
+    assert subprocess.run([str(stratac1), str(root / "tools/strata_exec.core"), str(pure_exec)], cwd=root, check=False).returncode == 0
+    assert subprocess.run([str(stratac1), str(root / "tools/strata_pack.core"), str(pure_pack)], cwd=root, check=False).returncode == 0
+
+    app_src = tmp_path / "app.core"
+    app_src.write_text(
+        'buf scratch[16]\n'
+        'scratch[0] = 42\n'
+        'print("ZERO PYTHON UNIVERSAL!")\n'
+        'print(scratch[0])\n'
+        'exit(0)\n',
+        encoding="utf-8",
+    )
+
+    win_exe = tmp_path / "app_win.exe"
+    lin_bin = tmp_path / "app_lin"
+    univ_exe = tmp_path / "app_univ.exe"
+
+    # 1. Compile Windows PE32+ and Linux ELF64 with pure STRATA Stage 2 compiler
+    cw = subprocess.run([str(stratac1), "--target", "windows-x86_64", str(app_src), str(win_exe)], capture_output=True, text=True)
+    assert cw.returncode == 0, cw.stderr + cw.stdout
+    cl = subprocess.run([str(stratac1), str(app_src), str(lin_bin)], capture_output=True, text=True)
+    assert cl.returncode == 0, cl.stderr + cl.stdout
+
+    # 2. Strictly validate PE32+ headers & W^X section characteristics
+    pe = win_exe.read_bytes()
+    assert pe[0:2] == b"MZ"
+    assert struct.unpack_from("<I", pe, 0x3C)[0] == 0x50
+    assert pe[0x40:0x48] == STRATA_UNIVERSAL_MAGIC
+    assert pe[0x50:0x54] == b"PE\x00\x00"
+    machine, nsects = struct.unpack_from("<HH", pe, 0x54)
+    assert machine == 0x8664
+    assert nsects == 3
+    opt_magic = struct.unpack_from("<H", pe, 0x68)[0]
+    assert opt_magic == 0x020B
+    # Verify all 3 sections are strictly W^X (no section has both WRITE 0x80000000 and EXECUTE 0x20000000)
+    sec_base = 0x54 + 20 + 240
+    for si in range(nsects):
+        chars = struct.unpack_from("<I", pe, sec_base + si * 40 + 36)[0]
+        assert not ((chars & 0x80000000) and (chars & 0x20000000)), f"Section {si} violates W^X: {hex(chars)}"
+    assert b"KERNEL32.dll\x00" in pe
+    assert b"ExitProcess\x00" in pe
+    assert b"WriteFile\x00" in pe
+    assert b"VirtualAlloc\x00" in pe
+
+    # 3. Pack into 1-file SUEF v1 universal binary via pure STRATA strata-pack
+    pk = subprocess.run([str(pure_pack), "pack", str(win_exe), str(lin_bin), str(univ_exe)], capture_output=True, text=True)
+    assert pk.returncode == 0, pk.stderr + pk.stdout
+    assert json.loads(pk.stdout)["ok"] is True
+
+    # 4. Verify with Python parse_suef AND execute with pure STRATA strata-exec!
+    slices = parse_suef(univ_exe.read_bytes())
+    assert [s.target for s in slices] == ["windows-x86_64", "linux-x86_64"]
+
+    ex = subprocess.run([str(pure_exec), str(univ_exe)], capture_output=True, text=True)
+    assert ex.returncode == 0, ex.stderr + ex.stdout
+    assert ex.stdout.strip().splitlines() == ["ZERO PYTHON UNIVERSAL!", "42"]
+
+
