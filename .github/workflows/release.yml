@@ -29,18 +29,20 @@ jobs:
       - name: Run full test suite (including Stage 1 bootstrap)
         run: pytest -q
 
-      - name: Build Stage 1 self-hosted native binaries
+      - name: Build Stage 2 self-hosted zero-Python native toolchain
         run: |
           mkdir -p dist/release
           ./strata build compiler/stratac.core -o dist/stratac0
           ./dist/stratac0 compiler/stratac.core dist/release/stratac-linux-x86_64
           ./dist/release/stratac-linux-x86_64 compiler/stratac.core dist/stratac2
           cmp dist/release/stratac-linux-x86_64 dist/stratac2
-          echo "Stage 1 bit-for-bit fixed point verified!"
-          chmod +x dist/release/stratac-linux-x86_64
+          echo "Stage 2 bit-for-bit fixed point verified!"
+          ./dist/release/stratac-linux-x86_64 tools/strata_exec.core dist/release/strata-exec-linux-x86_64
+          ./dist/release/stratac-linux-x86_64 tools/strata_pack.core dist/release/strata-pack-linux-x86_64
+          chmod +x dist/release/stratac-linux-x86_64 dist/release/strata-exec-linux-x86_64 dist/release/strata-pack-linux-x86_64
           tar -czf "dist/release/strata-${GITHUB_REF_NAME}-linux-x86_64.tar.gz" \
-            -C dist/release stratac-linux-x86_64
-          (cd dist/release && sha256sum stratac-linux-x86_64 "strata-${GITHUB_REF_NAME}-linux-x86_64.tar.gz" > SHA256SUMS.txt)
+            -C dist/release stratac-linux-x86_64 strata-exec-linux-x86_64 strata-pack-linux-x86_64
+          (cd dist/release && sha256sum stratac-linux-x86_64 strata-exec-linux-x86_64 strata-pack-linux-x86_64 "strata-${GITHUB_REF_NAME}-linux-x86_64.tar.gz" > SHA256SUMS.txt)
           ls -lh dist/release/
 
       - name: Create GitHub Release
@@ -49,5 +51,7 @@ jobs:
           generate_release_notes: true
           files: |
             dist/release/stratac-linux-x86_64
+            dist/release/strata-exec-linux-x86_64
+            dist/release/strata-pack-linux-x86_64
             dist/release/strata-${{ github.ref_name }}-linux-x86_64.tar.gz
             dist/release/SHA256SUMS.txt

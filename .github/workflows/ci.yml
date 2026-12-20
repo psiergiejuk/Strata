@@ -17,20 +17,23 @@ jobs:
           python-version: "3.13"
 
       - name: Install test dependencies
-        run: pip install pytest
+        run: |
+          pip install pytest
+          pip install -e .
 
-      - name: Run full STRATA test suite (unit, boundaries, golden, E2E ELF64, GNU as oracle)
+      - name: Run full STRATA test suite (unit, boundaries, golden, E2E ELF64/PE64/SUEF, Stage 2 zero-Python toolchain)
         run: pytest -v
 
-      - name: Smoke test CLI
+      - name: Smoke test CLI & JSON Protocol
         run: |
           ./strata --version
           ./strata features
           ./strata check --json examples/telemetry_engine.core
-          ./strata verify examples/telemetry_engine.core
+          ./strata verify --json examples/telemetry_engine.core
           ./strata run examples/hello.core
-          ./strata test examples/testing_demo.core
-          ./strata xray examples/table_simd.core
+          ./strata test --json examples/testing_demo.core
+          ./strata test --json examples/ipc_demo.core
+          ./strata xray --json examples/table_simd.core
 
   windows-cross:
     runs-on: windows-latest
@@ -39,9 +42,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
-      - name: Cross-compile and execute native Windows PE32+ .exe
+      - name: Cross-compile and execute native Windows PE32+ and SUEF v1 Universal .exe
         shell: pwsh
         run: |
           $env:PYTHONPATH = "src"
           python -m strata.cli build --target windows-x86_64 examples/hello.core -o hello.exe
           .\hello.exe | Out-String | ForEach-Object { if ($_ -notmatch "Hello, STRATA!") { exit 1 } }
+          python -m strata.cli build --target universal-x86_64 examples/hello.core -o hello_univ.exe
+          .\hello_univ.exe | Out-String | ForEach-Object { if ($_ -notmatch "Hello, STRATA!") { exit 1 } }
