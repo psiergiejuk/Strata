@@ -1,0 +1,91 @@
+//! STRATA Capability Suite F02: Zero-Malloc Structured Log Analyzer
+//! Classifies log lines (INFO/WARN/ERROR/FATAL) and computes alert status.
+
+enum Level {
+    Info
+    Warn
+    Error
+    Fatal
+}
+
+table counts[4] {
+    v: i64
+}
+
+@mutate(100)
+@pure
+@no_alloc
+fn classify_line(line: []u8, start: i64, end_idx: i64) -> i64 {
+    if end_idx - start < 4 {
+        return Level.Info
+    }
+    c0 = line[start]
+    c1 = line[start + 1]
+    # 'F' 'A' -> FATAL
+    if c0 == 70 and c1 == 65 {
+        return Level.Fatal
+    }
+    # 'E' 'R' -> ERROR
+    if c0 == 69 and c1 == 82 {
+        return Level.Error
+    }
+    # 'W' 'A' -> WARN
+    if c0 == 87 and c1 == 65 {
+        return Level.Warn
+    }
+    return Level.Info
+}
+
+@no_alloc
+fn analyze_logs(buf_data: []u8) -> i64 {
+    for k in 0..4 {
+        counts.v[k] = 0
+    }
+    n = buf_data.len
+    pos = 0
+    total = 0
+    loop pos < n {
+        lstart = pos
+        loop pos < n and buf_data[pos] != 10 {
+            pos = pos + 1
+        }
+        if pos > lstart {
+            lvl = classify_line(buf_data, lstart, pos)
+            counts.v[lvl] = counts.v[lvl] + 1
+            total = total + 1
+        }
+        if pos < n {
+            pos = pos + 1
+        }
+    }
+    return total
+}
+
+test "classify_line kills all severity boundary mutants" {
+    assert(classify_line("FATAL disk full", 0, 15) == Level.Fatal)
+    assert(classify_line("ERROR timeout", 0, 13) == Level.Error)
+    assert(classify_line("WARN high load", 0, 14) == Level.Warn)
+    assert(classify_line("WARN", 0, 4) == Level.Warn)
+    assert(classify_line("INFO started", 0, 12) == Level.Info)
+    assert(classify_line("ERR", 0, 3) == Level.Info)
+    assert(classify_line("xxERR", 2, 5) == Level.Info)
+}
+
+test "analyze_logs counts all four log levels accurately" {
+    logs = "INFO boot ok\nWARN slow disk\nERROR conn reset\nFATAL oom\nERROR retry failed\nINFO done\n"
+    n = analyze_logs(logs)
+    assert(n == 6)
+    assert(counts.v[Level.Info] == 2)
+    assert(counts.v[Level.Warn] == 1)
+    assert(counts.v[Level.Error] == 2)
+    assert(counts.v[Level.Fatal] == 1)
+}
+
+logs = "INFO service start\nINFO listening 8080\nWARN cache 85%\nERROR db timeout\nWARN retry 1\nERROR db timeout\nFATAL circuit open\nINFO recovered\n"
+total = analyze_logs(logs)
+n_info = counts.v[Level.Info]
+n_warn = counts.v[Level.Warn]
+n_err = counts.v[Level.Error]
+n_fatal = counts.v[Level.Fatal]
+print("STRATA_LOG_REPORT total={total} info={n_info} warn={n_warn} error={n_err} fatal={n_fatal}")
+exit(0)

@@ -1,0 +1,92 @@
+//! STRATA Concurrency Suite C04: Parallel Worker Fan-Out (4 OS Threads + Atomics)
+//! Partitions 40,000 work items across 4 OS threads (clone+futex / CreateThread)
+//! and accumulates results lock-free via hardware `lock xadd` (`std.atomic`).
+
+import std.atomic
+
+table work[40000] {
+    v: i64
+}
+
+# Cache-line-padded atomic accumulator buffer (64 bytes)
+buf shared_acc[64]
+
+@mutate(100)
+@pure
+@no_alloc
+fn chunk_start(worker_id: i64, chunk_size: i64) -> i64 {
+    return worker_id * chunk_size
+}
+
+@no_alloc
+fn worker_fn(worker_id: i64) -> i64 {
+    chunk = 10000
+    st = chunk_start(worker_id, chunk)
+    en = st + chunk
+    local_sum = 0
+    i = st
+    loop i < en {
+        local_sum = local_sum + work.v[i]
+        i = i + 1
+    }
+    sl = shared_acc[0..64]
+    ptr = atomic.slice_ptr(sl)
+    atomic.add(ptr, local_sum)
+    return local_sum
+}
+
+@no_alloc
+fn init_work() -> i64 {
+    i = 0
+    loop i < 40000 {
+        work.v[i] = (i & 31) + 1
+        i = i + 1
+    }
+    sl = shared_acc[0..64]
+    atomic.store(atomic.slice_ptr(sl), 0)
+    return 0
+}
+
+test "chunk_start kills arithmetic mutants" {
+    assert(chunk_start(0, 10000) == 0)
+    assert(chunk_start(3, 10000) == 30000)
+}
+
+test "4 OS threads compute exact same sum as sequential scan" {
+    init_work()
+    seq = 0
+    i = 0
+    loop i < 40000 {
+        seq = seq + work.v[i]
+        i = i + 1
+    }
+
+    t0 = thread_spawn(worker_fn, 0)
+    t1 = thread_spawn(worker_fn, 1)
+    t2 = thread_spawn(worker_fn, 2)
+    t3 = thread_spawn(worker_fn, 3)
+
+    s0 = thread_join(t0)
+    s1 = thread_join(t1)
+    s2 = thread_join(t2)
+    s3 = thread_join(t3)
+
+    sl = shared_acc[0..64]
+    par_total = atomic.load(atomic.slice_ptr(sl))
+    assert(s0 + s1 + s2 + s3 == seq)
+    assert(par_total == seq)
+}
+
+init_work()
+t0 = thread_spawn(worker_fn, 0)
+t1 = thread_spawn(worker_fn, 1)
+t2 = thread_spawn(worker_fn, 2)
+t3 = thread_spawn(worker_fn, 3)
+thread_join(t0)
+thread_join(t1)
+thread_join(t2)
+thread_join(t3)
+sl = shared_acc[0..64]
+total = atomic.load(atomic.slice_ptr(sl))
+print("STRATA_THREAD_POOL workers=4 items=40000 sum={total}")
+exit(0)

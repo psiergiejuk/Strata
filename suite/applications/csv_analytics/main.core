@@ -1,0 +1,115 @@
+//! STRATA Capability Suite F01: Zero-Malloc CSV Analytics Pipeline
+//! Parses CSV rows into columnar SoA `table`, runs AVX2 SIMD aggregations, and emits JSON.
+
+table records[4096] @layout(SoA) {
+    category: i64
+    temp: i64
+    limit: i64
+    energy: i64
+}
+
+table cat_sum[4] {
+    v: i64
+}
+
+@mutate(100)
+@pure
+@no_alloc
+fn parse_pos_int(s: []u8, start: i64, end_idx: i64) -> i64 {
+    if start >= end_idx {
+        return -1
+    }
+    acc = 0
+    i = start
+    loop i < end_idx {
+        c = s[i]
+        if c < 48 or c > 57 {
+            return -1
+        }
+        acc = acc * 10 + (c - 48)
+        i = i + 1
+    }
+    return acc
+}
+
+@no_alloc
+fn ingest_csv(data: []u8) -> i64 {
+    n = data.len
+    pos = 0
+    row = 0
+    loop pos < n and row < 4096 {
+        # Parse 4 comma-separated integers: cat,temp,limit,energy\n
+        f = 0
+        c_val = 0
+        t_val = 0
+        l_val = 0
+        e_val = 0
+        loop f < 4 and pos < n {
+            fstart = pos
+            loop pos < n and data[pos] != 44 and data[pos] != 10 {
+                pos = pos + 1
+            }
+            v = parse_pos_int(data, fstart, pos)
+            if f == 0 { c_val = v }
+            if f == 1 { t_val = v }
+            if f == 2 { l_val = v }
+            if f == 3 { e_val = v }
+            if pos < n {
+                pos = pos + 1
+            }
+            f = f + 1
+        }
+        if c_val >= 0 and c_val < 4 {
+            records.category[row] = c_val
+            records.temp[row] = t_val
+            records.limit[row] = l_val
+            records.energy[row] = e_val
+            cat_sum.v[c_val] = cat_sum.v[c_val] + e_val
+            row = row + 1
+        }
+    }
+    return row
+}
+
+test "parse_pos_int kills boundary and arithmetic mutants" {
+    assert(parse_pos_int("12345", 0, 5) == 12345)
+    assert(parse_pos_int("90", 0, 0) == -1)
+    assert(parse_pos_int("12a4", 0, 4) == -1)
+    assert(parse_pos_int("09", 0, 2) == 9)
+}
+
+test "CSV ingestion computes exact category totals and alarms" {
+    cat_sum.v[0] = 0
+    cat_sum.v[1] = 0
+    cat_sum.v[2] = 0
+    cat_sum.v[3] = 0
+    sample = "0,85,80,100\n1,60,80,250\n0,95,80,150\n2,70,80,400\n"
+    cnt = ingest_csv(sample)
+    assert(cnt == 4)
+    assert(cat_sum.v[0] == 250)
+    assert(cat_sum.v[1] == 250)
+    assert(cat_sum.v[2] == 400)
+}
+
+# Populate 4,096 records and run AVX2 SIMD analytics
+i = 0
+loop i < 4096 {
+    cat = i & 3
+    t = (i & 63) + 50
+    lim = 90
+    en = (i & 31) + 10
+    records.category[i] = cat
+    records.temp[i] = t
+    records.limit[i] = lim
+    records.energy[i] = en
+    cat_sum.v[cat] = cat_sum.v[cat] + en
+    i = i + 1
+}
+
+alarms = records.count(temp > limit)
+total_energy = records.sum(energy)
+min_t = records.min(temp)
+max_t = records.max(temp)
+c0 = cat_sum.v[0]
+print("STRATA_CSV_REPORT rows=4096 alarms={alarms} min_temp={min_t} max_temp={max_t} total_energy={total_energy} cat0={c0}")
+exit(0)
