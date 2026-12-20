@@ -857,7 +857,7 @@ def lower(ir: dict[str, Any], *, bounds_check: bool = False) -> dict[str, Any]:
                     "body": [_lower_stmt(s, fn_layouts, fn_arenas) for s in fn["body"]],
                 }
             )
-        elif fn["node"] == "Core1FnDef":
+        elif fn["node"] in ("Core1FnDef", "ExternFnDef"):
             fn_copy = copy.deepcopy(fn)
             fn_copy["layer"] = "core2"
             lowered_fns.append(fn_copy)

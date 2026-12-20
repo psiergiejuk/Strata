@@ -70,10 +70,14 @@ class _Parser:
                 self.advance()
                 if self.peek().kind == "AT":
                     fn_node = self.parse_annotated_fn()
+                elif self.peek().kind == "IDENT" and self.peek().value == "extern":
+                    fn_node = self.parse_extern_fn_def()
                 else:
                     fn_node = self.parse_fn_def()
                 fn_node["is_pub"] = True
                 functions.append(fn_node)
+            elif tok.kind == "IDENT" and tok.value == "extern":
+                functions.append(self.parse_extern_fn_def())
             elif tok.kind == "IDENT" and tok.value == "fn":
                 functions.append(self.parse_fn_def())
             else:
@@ -195,15 +199,64 @@ class _Parser:
             "explicit_must_close": bool(extra_tags and "@must_close" in extra_tags),
         }
 
+    def parse_extern_fn_def(
+        self,
+        *,
+        extra_tags: list[str] | None = None,
+        target_os: str | None = None,
+    ) -> dict[str, Any]:
+        kw = self.expect_ident("extern")
+        dll_tok = self.expect("STRING")
+        self.expect_ident("fn")
+        name_tok = self.expect("IDENT")
+        params = self._parse_params()
+        ret_type = "i64"
+        if self.peek().kind == "ARROW":
+            self.advance()
+            ret_type = self._parse_type_name()
+        tags = list(extra_tags) if extra_tags else []
+        if "@no_alloc" not in tags:
+            tags.append("@no_alloc")
+        node: dict[str, Any] = {
+            "node": "ExternFnDef",
+            "layer": "core4",
+            "name": name_tok.value,
+            "dll": dll_tok.value,
+            "extern_name": name_tok.value,
+            "params": params,
+            "return_type": ret_type,
+            "span": dict(kw.span),
+            "tags": tags,
+        }
+        if target_os is not None:
+            node["target_os"] = target_os
+        return node
+
     def parse_annotated_fn(self) -> dict[str, Any]:
-        if self.peek(1).kind == "IDENT" and self.peek(1).value == "arch":
-            return self.parse_annotated_core1_fn()
         tags: list[str] = []
         mutate_min_score: int | None = None
+        target_os: str | None = None
         while self.peek().kind == "AT":
+            if self.peek(1).kind == "IDENT" and self.peek(1).value == "arch":
+                fn = self.parse_annotated_core1_fn()
+                if target_os is not None:
+                    fn["target_os"] = target_os
+                return fn
             self.advance()
             tag_name = self.expect("IDENT").value
-            if tag_name == "mutate":
+            if tag_name == "target":
+                self.expect("LPAREN")
+                os_tok = self.expect("IDENT")
+                self.expect("RPAREN")
+                if os_tok.value not in ("linux", "windows", "macos", "freebsd"):
+                    raise ParseError(
+                        f"Unsupported @target OS '{os_tok.value}' (expected linux, windows, macos, freebsd)",
+                        span=Span.from_dict(os_tok.span),
+                        layer="core4",
+                    )
+                target_os = os_tok.value
+                tags.append(f"@target({target_os})")
+            elif tag_name == "mutate":
                 if self.peek().kind == "LPAREN":
                     self.advance()
                     score_tok = self.expect("INT")
@@ -219,7 +272,12 @@ class _Parser:
         if self.peek().kind == "IDENT" and self.peek().value == "pub":
             self.advance()
             is_pub = True
-        fn = self.parse_fn_def(extra_tags=tags)
+        if self.peek().kind == "IDENT" and self.peek().value == "extern":
+            fn = self.parse_extern_fn_def(extra_tags=tags, target_os=target_os)
+        else:
+            fn = self.parse_fn_def(extra_tags=tags)
+            if target_os is not None:
+                fn["target_os"] = target_os
         if is_pub:
             fn["is_pub"] = True
         if mutate_min_score is not None:

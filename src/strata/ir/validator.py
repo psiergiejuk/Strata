@@ -12,6 +12,7 @@ ALLOWED_NODES_BY_LAYER: dict[str, frozenset[str]] = {
             "ImportStmt",
             "FnDef",
             "Core1FnDef",
+            "ExternFnDef",
             "ConstDecl",
             "TestDecl",
             "AssertStmt",
@@ -93,6 +94,7 @@ ALLOWED_NODES_BY_LAYER: dict[str, frozenset[str]] = {
             "ImportStmt",
             "FnDef",
             "Core1FnDef",
+            "ExternFnDef",
             "TableDecl",
             "BufDecl",
             "BufStore",
@@ -162,6 +164,7 @@ ALLOWED_NODES_BY_LAYER: dict[str, frozenset[str]] = {
             "ImportStmt",
             "FnDef",
             "Core1FnDef",
+            "ExternFnDef",
             "ArenaAlloc",
             "ArenaFree",
             "SoAStore",
@@ -508,6 +511,14 @@ def _validate_high_node(node: dict[str, Any], expected_layer: str) -> None:
         _validate_stmt_list(node.get("body"), "body", expected_layer)
     elif kind == "Core1FnDef":
         _validate_core1_fn_def(node, expected_layer)
+    elif kind == "ExternFnDef":
+        if not isinstance(node.get("name"), str) or not node["name"]:
+            raise IRValidationError("ExternFnDef 'name' must be a non-empty string", layer=expected_layer)
+        if not isinstance(node.get("dll"), str) or not node["dll"]:
+            raise IRValidationError("ExternFnDef 'dll' must be a non-empty string", layer=expected_layer)
+        if not isinstance(node.get("extern_name"), str) or not node["extern_name"]:
+            raise IRValidationError("ExternFnDef 'extern_name' must be a non-empty string", layer=expected_layer)
+        _validate_params(node.get("params"), expected_layer)
     elif kind == "TableDecl":
         if not isinstance(node.get("name"), str) or not node["name"]:
             raise IRValidationError("TableDecl 'name' must be a non-empty string", layer=expected_layer)
@@ -683,6 +694,14 @@ def _validate_core2_node(node: dict[str, Any]) -> None:
         _validate_stmt_list(node.get("body"), "body", "core2")
     elif kind == "Core1FnDef":
         _validate_core1_fn_def(node, "core2")
+    elif kind == "ExternFnDef":
+        if not isinstance(node.get("name"), str) or not node["name"]:
+            raise IRValidationError("ExternFnDef 'name' must be a non-empty string", layer="core2")
+        if not isinstance(node.get("dll"), str) or not node["dll"]:
+            raise IRValidationError("ExternFnDef 'dll' must be a non-empty string", layer="core2")
+        if not isinstance(node.get("extern_name"), str) or not node["extern_name"]:
+            raise IRValidationError("ExternFnDef 'extern_name' must be a non-empty string", layer="core2")
+        _validate_params(node.get("params"), "core2")
     elif kind == "ArenaAlloc":
         if node.get("layout") not in ("SoA", "AoS", "Buf"):
             raise IRValidationError("ArenaAlloc 'layout' must be 'SoA', 'AoS', or 'Buf'", layer="core2")

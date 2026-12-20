@@ -2562,6 +2562,87 @@ def _lower_core1_fn_def(fn: dict[str, Any], state: _LowerState, arch: str) -> No
         state.instructions.append(inst_copy)
 
 
+def _lower_extern_fn_def(fn: dict[str, Any], state: _LowerState) -> None:
+    """Lower `extern "<DLL>" fn <name>(...)` to a 16-byte-aligned Win64 ABI IAT thunk."""
+    if state.target != "windows-x86_64":
+        raise LayerBoundaryError(
+            f"extern \"{fn['dll']}\" fn '{fn['name']}' is only supported on target 'windows-x86_64' (wrap in @target(windows))",
+            layer="core1",
+        )
+    span = copy_span(fn["span"])
+    tags = copy_tags(fn["tags"])
+    argc = len(fn.get("params", []))
+    extra_stack_args = max(0, argc - 4)
+    frame_bytes = ((32 + extra_stack_args * 8 + 15) // 16) * 16
+
+    def ins(node: str, **kw: Any) -> dict[str, Any]:
+        return {"node": node, "layer": "core1", "span": copy_span(span), "tags": list(tags), **kw}
+
+    state.instructions.extend(
+        [
+            ins("Label", name=f".L_fn_{fn['name']}"),
+            ins("PushReg", reg="rbp"),
+            ins("MovReg", dst="rbp", src="rsp"),
+            ins("MovImm", dst="r11", value=-16),
+            ins("AndReg", dst="rsp", src="r11"),
+        ]
+    )
+    if frame_bytes <= 127:
+        state.instructions.append(ins("SubImm", dst="rsp", imm=frame_bytes))
+    else:
+        state.instructions.append(ins("MovImm", dst="r10", value=frame_bytes))
+        state.instructions.append(ins("SubReg", dst="rsp", src="r10"))
+
+    # Marshal stack arguments (5th+) before shuffling r8/r9/rcx/rdx
+    if argc >= 5:
+        state.instructions.extend(
+            [
+                ins("MovReg", dst="r11", src="rsp"),
+                ins("AddImm", dst="r11", imm=32),
+                ins("StoreMem64", addr="r11", src="r8"),
+            ]
+        )
+    if argc >= 6:
+        state.instructions.extend(
+            [
+                ins("MovReg", dst="r11", src="rsp"),
+                ins("AddImm", dst="r11", imm=40),
+                ins("StoreMem64", addr="r11", src="r9"),
+            ]
+        )
+    for k in range(6, argc):
+        in_off = 16 + (k - 6) * 8
+        out_off = 32 + (k - 4) * 8
+        state.instructions.extend(
+            [
+                ins("LoadFrame64", dst="rax", offset=in_off),
+                ins("MovReg", dst="r11", src="rsp"),
+                ins("MovImm", dst="r10", value=out_off),
+                ins("AddReg", dst="r11", src="r10"),
+                ins("StoreMem64", addr="r11", src="rax"),
+            ]
+        )
+
+    # Shuffle register args SysV (rdi, rsi, rdx, rcx) -> Win64 (rcx, rdx, r8, r9) without clobbering
+    if argc >= 4:
+        state.instructions.append(ins("MovReg", dst="r9", src="rcx"))
+    if argc >= 3:
+        state.instructions.append(ins("MovReg", dst="r8", src="rdx"))
+    if argc >= 2:
+        state.instructions.append(ins("MovReg", dst="rdx", src="rsi"))
+    if argc >= 1:
+        state.instructions.append(ins("MovReg", dst="rcx", src="rdi"))
+
+    state.instructions.extend(
+        [
+            ins("CallIndirectSym", symbol=f".iat.{fn['dll']}!{fn['extern_name']}"),
+            ins("MovReg", dst="rsp", src="rbp"),
+            ins("PopReg", reg="rbp"),
+            ins("Ret"),
+        ]
+    )
+
+
 def _emit_rt_print_i64(state: _LowerState, span: dict[str, Any]) -> None:
     """Emit zero-libc x86-64 stack-allocated i64-to-ASCII + SYS_write(fd in rsi, val in rdi)."""
     tags = ["@no_alloc"]
@@ -3718,6 +3799,8 @@ def lower(ir: dict[str, Any], arch: str = "x86_64", *, protect: bool = False, ta
             _lower_fn_def(fn, state)
         elif fn["node"] == "Core1FnDef":
             _lower_core1_fn_def(fn, state, arch)
+        elif fn["node"] == "ExternFnDef":
+            _lower_extern_fn_def(fn, state)
 
     if state.needs_print_i64:
         _emit_rt_print_i64(state, copy_span(ir["span"]))

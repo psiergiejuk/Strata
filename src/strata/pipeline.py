@@ -26,7 +26,7 @@ def compile_all_layers(
 ) -> dict[str, dict[str, Any]]:
     """Run the full canonical lowering cascade Core 4 -> Core 3 -> Core 2 -> Core 1 -> Core 0."""
     c4 = resolve_imports(parse(source, filename=filename), base_dir=base_dir)
-    c3 = core4_to_core3.lower(c4, test_mode=test_mode, debug=debug, bench_mode=bench_mode)
+    c3 = core4_to_core3.lower(c4, test_mode=test_mode, debug=debug, bench_mode=bench_mode, target=target)
     c2 = core3_to_core2.lower(c3, bounds_check=debug)
     if optimize and not debug:
         c2 = optimizer.optimize_core2(c2)
