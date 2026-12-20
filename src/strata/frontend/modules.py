@@ -21,8 +21,9 @@ def _resolve_module_file(
     dep_dirs: dict[str, Path] | None = None,
 ) -> Path:
     candidates: list[Path] = []
+    dep_root: Path | None = None
     if dep_dirs and parts[0] in dep_dirs:
-        dep_root = dep_dirs[parts[0]]
+        dep_root = dep_dirs[parts[0]].resolve()
         if len(parts) == 1:
             candidates.extend(
                 [
@@ -43,7 +44,16 @@ def _resolve_module_file(
 
     for cand in candidates:
         if cand.is_file():
-            return cand.resolve()
+            resolved = cand.resolve()
+            if dep_root is not None and cand.is_relative_to(dep_root) and (
+                cand.is_symlink() or not resolved.is_relative_to(dep_root)
+            ):
+                raise ModuleError(
+                    f"Module '{'.'.join(parts)}' may not be a symlink inside dependency directory '{dep_root}'",
+                    span=Span.from_dict(span),
+                    layer="core4",
+                )
+            return resolved
 
     mod_name = ".".join(parts)
     raise ModuleError(

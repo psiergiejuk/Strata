@@ -1177,8 +1177,12 @@ def lower(
         _CLOSE_PREFIXES = ("close_", "destroy_", "free_", "release_", "munmap_", "unmap_", "shutdown_")
         _CLOSE_SUFFIXES = ("_close", "_destroy", "_free", "_release", "_munmap", "_unmap", "_shutdown")
 
+        _CLOSE_QUERY_PREFIXES = ("is_", "can_", "has_", "should_", "was_", "check_", "test_")
+
         def _is_close_callee(callee: str) -> bool:
             base = callee.split("__")[-1].lower()
+            if base.startswith(_CLOSE_QUERY_PREFIXES):
+                return False
             return base in _CLOSE_EXACT or base.startswith(_CLOSE_PREFIXES) or base.endswith(_CLOSE_SUFFIXES)
 
         def _collect_var_refs(obj: Any, out_set: set[str]) -> None:
