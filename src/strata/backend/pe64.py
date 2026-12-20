@@ -70,17 +70,24 @@ def _align(val: int, align: int) -> int:
 
 
 def _select_active_imports(needed_symbols: set[str] | None) -> list[tuple[str, list[str]]]:
-    """Select only the DLLs and functions referenced by the compiled program."""
+    """Select only the DLLs and functions referenced by the compiled program (built-in + extern DLL)."""
     if needed_symbols is None:
         return [("KERNEL32.dll", list(KERNEL32_IMPORTS))]
-    active: list[tuple[str, list[str]]] = []
+    by_dll: dict[str, list[str]] = {}
     for dll_name, funcs in DLL_IMPORTS:
         used = [fn for fn in funcs if f".iat.{fn}" in needed_symbols]
         if used:
-            active.append((dll_name, used))
-    if not active:
-        active.append(("KERNEL32.dll", ["ExitProcess"]))
-    return active
+            by_dll[dll_name] = used
+    # Dynamic `extern "<DLL>" fn <Symbol>` imports encoded as `.iat.<DLL>!<Symbol>`
+    for sym in sorted(needed_symbols):
+        if sym.startswith(".iat.") and "!" in sym:
+            dll_name, fn_name = sym[5:].split("!", 1)
+            lst = by_dll.setdefault(dll_name, [])
+            if fn_name not in lst:
+                lst.append(fn_name)
+    if not by_dll:
+        by_dll["KERNEL32.dll"] = ["ExitProcess"]
+    return list(by_dll.items())
 
 
 def _build_rdata_section(
@@ -137,7 +144,9 @@ def _build_rdata_section(
         for idx, (fn_name, hrva) in enumerate(zip(funcs, hint_rvas)):
             struct.pack_into("<Q", buf, dll_iat_off + idx * 8, hrva)
             struct.pack_into("<Q", buf, dll_ilt_off + idx * 8, hrva)
-            sym_rvas[f".iat.{fn_name}"] = rdata_rva + dll_iat_off + idx * 8
+            slot_rva = rdata_rva + dll_iat_off + idx * 8
+            sym_rvas[f".iat.{fn_name}"] = slot_rva
+            sym_rvas[f".iat.{dll_name}!{fn_name}"] = slot_rva
 
         struct.pack_into(
             "<IIIII",

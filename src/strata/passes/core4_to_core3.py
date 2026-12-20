@@ -1006,12 +1006,24 @@ def _lower_test_stmts(
     return out
 
 
-def lower(ir: dict[str, Any], *, test_mode: bool = False, debug: bool = False, bench_mode: bool = False) -> dict[str, Any]:
-    """Lower Core 4 IR to Core 3 IR with static type inference, call checking, and test/mock handling."""
+def lower(
+    ir: dict[str, Any],
+    *,
+    test_mode: bool = False,
+    debug: bool = False,
+    bench_mode: bool = False,
+    target: str = "linux-x86_64",
+) -> dict[str, Any]:
+    """Lower Core 4 IR to Core 3 IR with static type inference, call checking, target filtering, and test/mock handling."""
     validate_ir(ir, "core4")
+    active_fns = [
+        fn
+        for fn in ir.get("functions", [])
+        if fn.get("target_os") is None or target.startswith(str(fn["target_os"]))
+    ]
     fn_sigs: dict[str, tuple[list[str], str]] = {}
     raw_fns: dict[str, dict[str, Any]] = {}
-    for fn in ir.get("functions", []):
+    for fn in active_fns:
         fn_sigs[fn["name"]] = ([p["type"] for p in fn["params"]], fn["return_type"])
         if fn["node"] == "FnDef":
             raw_fns[fn["name"]] = fn
@@ -1066,7 +1078,7 @@ def lower(ir: dict[str, Any], *, test_mode: bool = False, debug: bool = False, b
 
     core1_syscall_fns: set[str] = set()
     core1_impure_fns: set[str] = set()
-    for fn in ir.get("functions", []):
+    for fn in active_fns:
         if fn.get("node") == "Core1FnDef":
             insns = fn.get("instructions", [])
             if any(ins.get("node") == "Syscall" for ins in insns):
@@ -1077,6 +1089,9 @@ def lower(ir: dict[str, Any], *, test_mode: bool = False, debug: bool = False, b
                 for ins in insns
             ):
                 core1_impure_fns.add(fn["name"])
+        elif fn.get("node") == "ExternFnDef":
+            core1_syscall_fns.add(fn["name"])
+            core1_impure_fns.add(fn["name"])
 
     def _has_node_in(obj: Any, node_set: frozenset[str]) -> bool:
         if isinstance(obj, list):
@@ -1149,7 +1164,7 @@ def lower(ir: dict[str, Any], *, test_mode: bool = False, debug: bool = False, b
             )
 
     # Compile-time @must_close resource handle ownership check (0 bytes runtime overhead)
-    must_close_fns = {fn["name"] for fn in ir.get("functions", []) if fn.get("explicit_must_close")}
+    must_close_fns = {fn["name"] for fn in active_fns if fn.get("explicit_must_close")}
     if must_close_fns:
         _CLOSE_EXACT = frozenset({"close", "destroy", "free", "release", "munmap", "unmap", "shutdown", "file_close", "shm_free"})
         _CLOSE_PREFIXES = ("close_", "destroy_", "free_", "release_", "munmap_", "unmap_", "shutdown_")
@@ -1240,7 +1255,7 @@ def lower(ir: dict[str, Any], *, test_mode: bool = False, debug: bool = False, b
                         layer="core3",
                     )
 
-        for fn in ir.get("functions", []):
+        for fn in active_fns:
             if fn["node"] == "FnDef":
                 _check_must_close_block(fn["body"])
         _check_must_close_block(ir["body"])
@@ -1835,7 +1850,7 @@ def lower(ir: dict[str, Any], *, test_mode: bool = False, debug: bool = False, b
         return res
 
     lowered_fns: list[dict[str, Any]] = []
-    for fn in ir.get("functions", []):
+    for fn in active_fns:
         if fn["node"] == "FnDef":
             fn_env: dict[str, str] = {}
             expanded_params: list[dict[str, str]] = []
@@ -1870,7 +1885,7 @@ def lower(ir: dict[str, Any], *, test_mode: bool = False, debug: bool = False, b
                     ),
                 }
             )
-        elif fn["node"] == "Core1FnDef":
+        elif fn["node"] in ("Core1FnDef", "ExternFnDef"):
             fn_copy = copy.deepcopy(fn)
             fn_copy["layer"] = "core3"
             lowered_fns.append(fn_copy)
