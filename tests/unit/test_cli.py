@@ -34,8 +34,9 @@ def test_cli_formats_pretty_diagnostics_without_traceback(tmp_path: Path, capsys
 
 def test_cli_version_flag(capsys):
     import pytest
+    from strata import __version__
 
     with pytest.raises(SystemExit) as exc:
         main(["--version"])
     assert exc.value.code == 0
-    assert "0.7.0" in capsys.readouterr().out
+    assert __version__ in capsys.readouterr().out
