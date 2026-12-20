@@ -79,7 +79,7 @@ def _has_div(expr: dict[str, Any]) -> bool:
 
 def _has_call(expr: dict[str, Any]) -> bool:
     kind = expr["node"]
-    if kind in ("CallExpr", "SoACount", "SoASum", "SoAMin", "SoAMax", "SoAFilterSum", "SysOpen", "SysReadTo", "SysReadBuf", "SysWriteBuf", "SysPathOp", "SysTime", "SysMonotonicNs", "SysSleepMs", "SysUiPresent", "AtomicAdd", "AtomicCas", "AtomicLoad", "AtomicStore", "AtomicFence", "ThreadSpawn", "ThreadJoin", "SysSubprocess", "SysTcpListen", "SysAccept"):
+    if kind in ("CallExpr", "SoACount", "SoASum", "SoAMin", "SoAMax", "SoAFilterSum", "SysOpen", "SysReadTo", "SysReadBuf", "SysWriteBuf", "SysPathOp", "SysTime", "SysMonotonicNs", "SysSleepMs", "SysUiPresent", "AtomicAdd", "AtomicCas", "AtomicLoad", "AtomicStore", "AtomicFence", "ThreadSpawn", "ThreadJoin", "SysSubprocess", "SysShmAlloc", "SysShmFree", "SysTcpListen", "SysAccept"):
         return True
     if kind == "LoadByte":
         return _has_call(expr["index"]) or ("base" in expr and _has_call(expr["base"]))
@@ -156,6 +156,11 @@ def _collect_expr_vars(expr: dict[str, Any], out: set[str]) -> None:
         _collect_expr_vars(expr["handle"], out)
     elif kind == "SysSubprocess":
         _collect_expr_vars(expr["cmd_ptr"], out)
+    elif kind == "SysShmAlloc":
+        _collect_expr_vars(expr["size"], out)
+    elif kind == "SysShmFree":
+        _collect_expr_vars(expr["ptr"], out)
+        _collect_expr_vars(expr["size"], out)
     elif kind == "SysTcpListen":
         _collect_expr_vars(expr["port"], out)
     elif kind == "SysAccept":
@@ -908,6 +913,84 @@ def _emit_expr(
         state.needs_subprocess_rt = True
         _emit_expr(expr["cmd_ptr"], "rdi", var_regs, 0, instructions, tags, state)
         instructions.append({"node": "Call", "layer": "core1", "target": ".L_rt_subprocess_run", "span": span, "tags": copy_tags(tags)})
+        if target_reg != "rax":
+            instructions.append({"node": "MovReg", "layer": "core1", "dst": target_reg, "src": "rax", "span": copy_span(span), "tags": copy_tags(tags)})
+        return
+
+    if kind == "SysShmAlloc":
+        _emit_expr(expr["size"], "rsi", var_regs, 0, instructions, tags, state)
+        if state is not None and state.target == "windows-x86_64":
+            # CreateFileMappingA(-1, 0, PAGE_READWRITE=4, 0, size, 0) -> MapViewOfFile(hMap, 0xF001F, 0, 0, size)
+            instructions.extend(
+                [
+                    {"node": "PushReg", "layer": "core1", "reg": "r12", "span": span, "tags": copy_tags(tags)},
+                    {"node": "PushReg", "layer": "core1", "reg": "r13", "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "MovReg", "layer": "core1", "dst": "r12", "src": "rsi", "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "PushReg", "layer": "core1", "reg": "rbp", "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "MovReg", "layer": "core1", "dst": "rbp", "src": "rsp", "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "MovImm", "layer": "core1", "dst": "r11", "value": -16, "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "AndReg", "layer": "core1", "dst": "rsp", "src": "r11", "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "SubImm", "layer": "core1", "dst": "rsp", "imm": 64, "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "MovImm", "layer": "core1", "dst": "rcx", "value": -1, "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "MovImm", "layer": "core1", "dst": "rdx", "value": 0, "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "MovImm", "layer": "core1", "dst": "r8", "value": 4, "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "MovImm", "layer": "core1", "dst": "r9", "value": 0, "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "MovReg", "layer": "core1", "dst": "r11", "src": "rsp", "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "AddImm", "layer": "core1", "dst": "r11", "imm": 32, "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "StoreMem64", "layer": "core1", "addr": "r11", "src": "r12", "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "StoreRspZero", "layer": "core1", "offset": 40, "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "CallIndirectSym", "layer": "core1", "symbol": ".iat.CreateFileMappingA", "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "MovReg", "layer": "core1", "dst": "r13", "src": "rax", "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "MovReg", "layer": "core1", "dst": "rcx", "src": "r13", "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "MovImm", "layer": "core1", "dst": "rdx", "value": 0xF001F, "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "MovImm", "layer": "core1", "dst": "r8", "value": 0, "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "MovImm", "layer": "core1", "dst": "r9", "value": 0, "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "MovReg", "layer": "core1", "dst": "r11", "src": "rsp", "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "AddImm", "layer": "core1", "dst": "r11", "imm": 32, "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "StoreMem64", "layer": "core1", "addr": "r11", "src": "r12", "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "CallIndirectSym", "layer": "core1", "symbol": ".iat.MapViewOfFile", "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "MovReg", "layer": "core1", "dst": "r12", "src": "rax", "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "MovReg", "layer": "core1", "dst": "rcx", "src": "r13", "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "CallIndirectSym", "layer": "core1", "symbol": ".iat.CloseHandle", "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "MovReg", "layer": "core1", "dst": "rax", "src": "r12", "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "MovReg", "layer": "core1", "dst": "rsp", "src": "rbp", "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "PopReg", "layer": "core1", "reg": "rbp", "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "PopReg", "layer": "core1", "reg": "r13", "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "PopReg", "layer": "core1", "reg": "r12", "span": copy_span(span), "tags": copy_tags(tags)},
+                ]
+            )
+        else:
+            # Linux: mmap(0, size, PROT_READ|PROT_WRITE=3, MAP_SHARED|MAP_ANONYMOUS=0x21, -1, 0)
+            instructions.extend(
+                [
+                    {"node": "MovImm", "layer": "core1", "dst": "rax", "value": LINUX_X86_64_SYS_MMAP, "span": span, "tags": copy_tags(tags)},
+                    {"node": "MovImm", "layer": "core1", "dst": "rdi", "value": 0, "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "MovImm", "layer": "core1", "dst": "rdx", "value": PROT_READ_WRITE, "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "MovImm", "layer": "core1", "dst": "r10", "value": 0x21, "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "MovImm", "layer": "core1", "dst": "r8", "value": -1, "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "MovImm", "layer": "core1", "dst": "r9", "value": 0, "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "Syscall", "layer": "core1", "span": copy_span(span), "tags": copy_tags(tags)},
+                ]
+            )
+        if target_reg != "rax":
+            instructions.append({"node": "MovReg", "layer": "core1", "dst": target_reg, "src": "rax", "span": copy_span(span), "tags": copy_tags(tags)})
+        return
+
+    if kind == "SysShmFree":
+        _emit_expr(expr["ptr"], "rax", var_regs, 0, instructions, tags, state)
+        instructions.append({"node": "PushReg", "layer": "core1", "reg": "rax", "span": span, "tags": copy_tags(tags)})
+        _emit_expr(expr["size"], "rsi", var_regs, 0, instructions, tags, state)
+        instructions.append({"node": "PopReg", "layer": "core1", "reg": "rdi", "span": copy_span(span), "tags": copy_tags(tags)})
+        if state is not None and state.target == "windows-x86_64":
+            instructions.append({"node": "MovReg", "layer": "core1", "dst": "rcx", "src": "rdi", "span": copy_span(span), "tags": copy_tags(tags)})
+            _emit_win64_call(instructions, ".iat.UnmapViewOfFile", span, tags)
+        else:
+            instructions.extend(
+                [
+                    {"node": "MovImm", "layer": "core1", "dst": "rax", "value": LINUX_X86_64_SYS_MUNMAP, "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "Syscall", "layer": "core1", "span": copy_span(span), "tags": copy_tags(tags)},
+                ]
+            )
         if target_reg != "rax":
             instructions.append({"node": "MovReg", "layer": "core1", "dst": target_reg, "src": "rax", "span": copy_span(span), "tags": copy_tags(tags)})
         return

@@ -32,6 +32,9 @@ DLL_IMPORTS: tuple[tuple[str, tuple[str, ...]], ...] = (
             "GetExitCodeThread",
             "CreateProcessA",
             "GetExitCodeProcess",
+            "CreateFileMappingA",
+            "MapViewOfFile",
+            "UnmapViewOfFile",
         ),
     ),
     (

@@ -59,6 +59,7 @@ This document defines the architectural boundaries of STRATA so the system stays
 - [x] OS Threads (`thread_spawn` / `thread_join`: Linux `clone` + `futex`, Windows `CreateThread` + `WaitForSingleObject` — zero libc)
 - [x] `std.atomic` (hardware lock-free `lock xadd`, `lock cmpxchg`, `mfence` on Linux + Windows)
 - [x] Subprocess & Multiprocessing (`process.run` on Linux+Windows, `process.fork` / `process.wait`)
+- [x] `std.ipc` (64 B cache-line-padded Lock-Free Shared Memory Ring Buffer: Linux `MAP_SHARED`, Windows `CreateFileMappingA` + `MapViewOfFile`)
 - [ ] Arena ownership rules for safe sharing across threads (no data races on mutable `table`/`buf`)
 - [ ] `parallel for i in a..b` over disjoint SoA table chunks
 - [ ] Channels / thread pool built on explicit arenas

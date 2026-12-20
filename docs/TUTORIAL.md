@@ -377,6 +377,7 @@ STRATA provides zero-libc concurrency primitives for both Linux and Windows:
 - **OS Threads**: `thread_spawn(worker_fn, arg)` / `thread_join(handle)` (Linux `clone` + `futex`, Windows `CreateThread` + `WaitForSingleObject`, 0% CPU wait)
 - **Hardware Atomics (`std.atomic`)**: `atomic.add` (`lock xadd`), `atomic.cas` (`lock cmpxchg`), `atomic.load`, `atomic.store`, `atomic.fence` (`mfence`)
 - **Subprocess & Multiprocessing (`std.process`)**: `process.run(cmd)` (Linux `fork`+`execve`+`wait4`, Windows `CreateProcessA`), `process.fork()`, `process.wait(pid)`
+- **Zero-Copy Shared Memory IPC (`std.ipc`)**: 64 B cache-line-padded lock-free ring buffer (`ipc.create`, `ipc.try_push`, `ipc.push`, `ipc.pop`, `ipc.destroy`) backed by Linux `MAP_SHARED` and Windows `CreateFileMappingA`/`MapViewOfFile` (see [examples/ipc_demo.core](../examples/ipc_demo.core))
 
 ```strata
 import std.atomic

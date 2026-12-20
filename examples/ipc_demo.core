@@ -1,0 +1,121 @@
+# STRATA Shared Memory IPC Demo (`std.ipc`):
+#   - 64 B cache-line-padded Lock-Free Shared Memory Ring Buffer (zero false sharing, zero copies!)
+#   - Cross-process producer/consumer via `process.fork()` (5,000 messages across 256-slot ring)
+#   - Cross-thread producer/consumer via `thread_spawn()`
+#   - First-class `@mutate(100)` contract verified automatically on `./strata test`
+#
+# Run native tests + @mutate:  ./strata test examples/ipc_demo.core
+# Run natively:                ./strata run examples/ipc_demo.core
+# Build 1-file Win+Linux exe:  ./strata build --target universal-x86_64 examples/ipc_demo.core -o ipc.exe
+
+import std.ipc
+import std.process
+
+@mutate(100)
+fn checksum_step(acc: i64, val: i64) -> i64 {
+    if val <= 0 {
+        return -1
+    }
+    return acc + val
+}
+
+fn thread_producer(ring: i64) -> i64 {
+    for i in 1..2001 {
+        ipc.push(ring, i)
+    }
+    return 2000
+}
+
+test "checksum_step kills all boundary mutants" {
+    assert(checksum_step(10, -1) == -1)
+    assert(checksum_step(10, 0) == -1)
+    assert(checksum_step(10, 5) == 15)
+}
+
+test "Shared memory ring buffer FIFO, full/empty boundaries, and wrap-around" {
+    ring = ipc.create(4)
+    assert(ring > 0)
+    assert(ipc.capacity(ring) == 4)
+    assert(ipc.is_empty(ring) == 1)
+    assert(ipc.is_full(ring) == 0)
+
+    assert(ipc.try_push(ring, 10) == 1)
+    assert(ipc.try_push(ring, 20) == 1)
+    assert(ipc.try_push(ring, 30) == 1)
+    assert(ipc.try_push(ring, 40) == 1)
+    assert(ipc.is_full(ring) == 1)
+    assert(ipc.try_push(ring, 50) == 0)
+
+    assert(ipc.pop(ring) == 10)
+    assert(ipc.pop(ring) == 20)
+    assert(ipc.len(ring) == 2)
+
+    # Wrap around indices 4, 5
+    assert(ipc.try_push(ring, 50) == 1)
+    assert(ipc.try_push(ring, 60) == 1)
+    assert(ipc.pop(ring) == 30)
+    assert(ipc.pop(ring) == 40)
+    assert(ipc.pop(ring) == 50)
+    assert(ipc.pop(ring) == 60)
+    assert(ipc.is_empty(ring) == 1)
+
+    ipc.destroy(ring)
+}
+
+test "Two OS processes exchange 5,000 messages over 256-slot shared memory ring with zero loss" {
+    ring = ipc.create(256)
+    pid = process.fork()
+    if pid == 0 {
+        # Child process: producer
+        for i in 1..5001 {
+            ipc.push(ring, i)
+        }
+        exit(0)
+    }
+    # Parent process: consumer
+    total = 0
+    mismatches = 0
+    for expected in 1..5001 {
+        v = ipc.pop(ring)
+        if v != expected {
+            mismatches = mismatches + 1
+        }
+        total = checksum_step(total, v)
+    }
+    rc = process.wait(pid)
+    assert(rc == 0)
+    assert(mismatches == 0)
+    assert(total == 12502500)
+    ipc.destroy(ring)
+}
+
+test "Two OS threads exchange 2,000 messages over shared memory ring with zero loss" {
+    ring = ipc.create(64)
+    th = thread_spawn(thread_producer, ring)
+    total = 0
+    mismatches = 0
+    for expected in 1..2001 {
+        v = ipc.pop(ring)
+        if v != expected {
+            mismatches = mismatches + 1
+        }
+        total = total + v
+    }
+    sent = thread_join(th)
+    assert(sent == 2000)
+    assert(mismatches == 0)
+    assert(total == 2001000)
+    ipc.destroy(ring)
+}
+
+# Entry point: live multi-thread IPC demo (portable across Linux + Windows!)
+ring = ipc.create(64)
+th = thread_spawn(thread_producer, ring)
+total = 0
+for i in 1..2001 {
+    total = checksum_step(total, ipc.pop(ring))
+}
+sent = thread_join(th)
+ipc.destroy(ring)
+print("STRATA IPC Ring Buffer OK: sent={sent} sum={total}")
+exit(0)
