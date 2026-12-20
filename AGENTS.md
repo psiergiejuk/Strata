@@ -32,8 +32,8 @@ You are working with **STRATA**, a layered native programming system (`Core 4 â†
 
 1. Run `./strata features` to check supported features (`Option<T>`, `Result<T, E>`, `@must_close`, `strata.toml`), targets, and `std.*` modules.
 2. Scaffold a project with `./strata new <name>` (creates `strata.toml` + `main.core`) or edit `.core` code using verified patterns from `skills/strata/SKILL.md`, `examples/`, and `suite/`.
-3. Inside a `strata.toml` project, omit file arguments: `./strata check --json`, `./strata test --json`, `./strata verify --json`, `./strata build --json`, `./strata clean --json`.
-4. Use `Option<T>` (`Some(v)` / `None` / `match` / `?`) for optional values, `Result<T, E>` for typed errors, and `@must_close` + `defer` for resource handles (`ipc.create`, custom handles).
+3. Inside a `strata.toml` project, omit file arguments: `./strata fetch --json`, `./strata check --json`, `./strata test --json`, `./strata verify --json`, `./strata build --json`, `./strata clean --json`.
+4. Use `Option<T>` (`Some(v)` / `None` / `match` / `?`) for optional values, `Result<T, E>` (including standalone `foo()?`) for typed errors, `@must_close` + `defer` for resource handles, `pub fn` for module exports, `@target(linux)`/`@target(windows)` for OS-specific code, and `extern "<DLL>" fn ...` for direct Windows DLL calls.
 5. Run whole-file mutation testing with `./strata mutate --json <file.core>` and language-level `@mutate(100)` contracts automatically via `./strata test --json`.
 6. Build single-target or 1-file universal Linux+Windows executables:
    - Linux ELF64: `./strata build <file.core> -o app`

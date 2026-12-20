@@ -96,7 +96,7 @@ test "threshold and SIMD count" {
 
 ---
 
-## Benchmarks (v0.6.2)
+## Benchmarks (v0.7.0)
 
 ### 1. STRATA Performance Suite (`suite/performance/`, Wave 1)
 
@@ -151,7 +151,7 @@ Or run the full toolchain from source (Linux `x86_64`, Python 3.11+):
 
 ---
 
-## Deep Dive: Architecture & Capabilities (v0.6.2)
+## Deep Dive: Architecture & Capabilities (v0.7.0)
 
 Instead of a monolithic compiler making a single leap from abstract syntax to machine code, STRATA lowers `.core` programs through a canonical 5-layer cascade:
 
@@ -175,7 +175,7 @@ Core 4 (Ergonomics & Tests) → Core 3 (Scoped Arenas) → Core 2 (Portable Anch
 - **Zero-Cost `Option<T>`, `Result<T, E>` & `@must_close` Resource Safety:** `Option<T>` (`Some`/`None`) and `Result<T, E>` lowered to `(rax, rdx)` (0 B heap, 0 `.eh_frame`), `?` propagation, `must_use`, compile-time `@must_close` handle leak prevention (`E2002`), static `[Error Flow Diagnostics]` in `xray`, and chronological Error Return Trace in `-g` debug builds.
 - **Unconditional W^X & Transitive Effect Contracts:** zero `RWX` code paths in `elf64.py` and `pe64.py`; transitive `@no_alloc`, `@no_io`, `@no_syscall`, and `@pure` contracts checked at `Core 4 → Core 3`.
 - **Language-Level Mutation Testing (`@mutate(100)`), Verification & STRATA Shield:** annotate functions with `@mutate(100)` to enforce mutation coverage inside `./strata test`, run whole-file analysis via `./strata mutate --json`, generate Verification Reports via `./strata verify --json`, obfuscate strings with W^X-safe `./strata build --protect`, and sign/verify binaries with `HMAC-SHA256` (`./strata sign` / `verify-sig`).
-- **Project Workflow (`strata.toml`) & Unified JSON Protocol:** `strata new` scaffolds a `strata.toml` project; `check`, `build`, `test`, `verify`, `mutate`, `bench`, `xray`, `inspect`, `sign`, `verify-sig`, and `clean` all speak the unified JSON schema (`schema_version: "1.0"`, `ok`, `command`, stable error codes `E1001`–`E4001`). See [AGENTS.md](AGENTS.md) and [skills/strata/SKILL.md](skills/strata/SKILL.md).
+- **Project Workflow (`strata.toml`), Registry-Free Packages & Unified JSON Protocol:** `strata new` scaffolds a `strata.toml` project; `[dependencies]` supports local `path` and pinned `git` (`rev` + deterministic `sha256` verification + `strata.lock` via `./strata fetch --json`), paired with whole-program BFS tree-shaking (0 bytes / 0 `mmap` for unused imported functions and buffers), `pub fn` visibility, `@target(linux|windows)` conditional compilation, and explicit Win32 `extern "<DLL>" fn ...` dynamic IAT imports. All CLI commands speak the unified JSON schema (`schema_version: "1.0"`, `ok`, `command`, stable error codes `E1001`–`E4001`). See [AGENTS.md](AGENTS.md) and [skills/strata/SKILL.md](skills/strata/SKILL.md).
 
 ### 15-Project STRATA Suite (`suite/`)
 
@@ -188,7 +188,7 @@ Every project in `suite/` is a standalone `strata.toml` application verified in 
 ### Self-Hosting Verification & Test Suite
 
 ```bash
-# Run all 331 tests (unit, golden, E2E ELF64/PE64/SUEF, W^X, Stage 2 zero-Python toolchain, 15-project Suite)
+# Run all 350+ tests (unit, golden, E2E ELF64/PE64/SUEF, W^X, Stage 2 zero-Python toolchain, 15-project Suite)
 pytest -q
 
 # Verify Stage 2 self-hosted compiler bit-for-bit fixed point
