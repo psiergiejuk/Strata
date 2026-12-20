@@ -1100,7 +1100,7 @@ def lower(ir: dict[str, Any], *, test_mode: bool = False, debug: bool = False, b
             )
 
     # Compile-time @must_close resource handle ownership check (0 bytes runtime overhead)
-    must_close_fns = {fn["name"] for fn in ir["functions"] if fn.get("explicit_must_close")}
+    must_close_fns = {fn["name"] for fn in ir.get("functions", []) if fn.get("explicit_must_close")}
     if must_close_fns:
         _CLOSE_KEYWORDS = ("close", "destroy", "free", "release", "munmap", "unmap", "shutdown")
 

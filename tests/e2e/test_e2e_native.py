@@ -71,3 +71,71 @@ def test_compile_and_execute_print_programs(
     assert proc.returncode == expected_code
     assert proc.stdout == expected_stdout
     assert proc.stderr == b""
+
+
+def test_global_table_aggregations_inside_fn(run_elf):
+    src = """
+table metrics[8] {
+    val: i64
+    lim: i64
+    weight: i64
+}
+
+fn fill_metrics() -> i64 {
+    i: i64 = 0
+    loop i < 8 {
+        metrics.val[i] = i * 10
+        metrics.lim[i] = 25
+        metrics.weight[i] = i + 1
+        i = i + 1
+    }
+    return 0
+}
+
+fn count_over() -> i64 {
+    return metrics.count(val > lim)
+}
+
+fn total_val() -> i64 {
+    return metrics.sum(val)
+}
+
+fn min_val() -> i64 {
+    return metrics.min(val)
+}
+
+fn max_val() -> i64 {
+    return metrics.max(val)
+}
+
+fn filtered_weight() -> i64 {
+    return metrics.filter(val > lim).sum(weight)
+}
+
+fill_metrics()
+c: i64 = count_over()
+s: i64 = total_val()
+mn: i64 = min_val()
+mx: i64 = max_val()
+fw: i64 = filtered_weight()
+# vals: 0, 10, 20, 30, 40, 50, 60, 70 -> count(>25) = 5, sum = 280, min = 0, max = 70
+# weights where val > 25 (i=3..7): 4+5+6+7+8 = 30
+if c == 5 {
+    if s == 280 {
+        if mn == 0 {
+            if mx == 70 {
+                if fw == 30 {
+                    exit(0)
+                }
+            }
+        }
+    }
+}
+exit(1)
+"""
+    elf_bytes = compile_to_elf64(src, filename="global_table_agg.core")
+    proc = run_elf(elf_bytes, name="global_table_agg")
+    assert proc.returncode == 0
+    assert proc.stdout == b""
+    assert proc.stderr == b""
+

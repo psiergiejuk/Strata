@@ -24,7 +24,7 @@ Before adding any new feature to STRATA, ask:
 
 ## Roadmap & TODO
 
-### v0.5 (Current)
+### v0.5 (Completed)
 - [x] Unconditional W^X ELF64 (zero `RWX` code paths)
 - [x] Stage 2 self-hosted `stratac.core` (W^X, `for`, `not`, `struct`, `defer`, `test`/`mock`, `import`, `match`, `[]u8` slices, `-g` bounds checks, AVX2 SIMD, `print("x={x}")`, `--xray`, bit-for-bit fixed point)
 - [x] Transitive effect contracts: `@no_alloc`, `@no_io`, `@no_syscall`, `@pure`
@@ -36,7 +36,7 @@ Before adding any new feature to STRATA, ask:
 - [x] STRATA Shield v1 (`build --protect` W^X string encryption + `sign` / `verify-sig`)
 - [x] Native Windows x64 PE32+ cross-compilation (`build --target windows-x86_64`, zero LLVM/MinGW, `KERNEL32.dll` IAT, W^X)
 
-### v0.6 — Type System, Modules & Linux+Windows Platform TODO
+### v0.6 (Current) — Type System, Modules, Universal Binary, GUI, IPC & 15-Project Suite
 - [x] `Option<T>` (`Some(v)` / `None` / `match` / `?`, zero-cost dual-register `(rax, rdx)` ABI)
 - [x] Project manifest (`strata.toml`) + project-aware CLI (`strata new` / `build` / `run` / `test` / `verify` / `clean`)
 - [x] Lightweight compile-time resource ownership (`@must_close` handle verification, 0 bytes runtime overhead)
@@ -78,7 +78,9 @@ Before adding any new feature to STRATA, ask:
 - [ ] Channels / thread pool built on explicit arenas
 
 ### v0.8 — Optimizer, Hardware Awareness, Shield v2 & Ecosystem TODO
-- [ ] Register allocator + constant folding + dead code elimination + inlining + tail-call optimization (close the `fib(35)` gap vs `gcc -O2`)
+- [x] Optimizer v1.1: Core 2 Constant Folding/Propagation, Algebraic Simplification, Strength Reduction, DCE, Direct & Additive TCO, Core 1 `CmpImm` & peephole (`src/strata/passes/optimizer.py`)
+- [x] 15-Project STRATA Suite (`suite/`): Performance, Applications, Concurrency, Platform, Quality, GUI, and Toolchain/Agent benchmarks with `suite/run_suite.py`
+- [ ] Inlining + loop-aware register allocation + LICM (close the remaining `matmul`/`hash_table` gap vs `gcc -O2`)
 - [ ] Runtime `CPUID` auto-dispatch (AVX2 fast path with automatic scalar fallback on older x86-64 CPUs)
 - [ ] Memory Layout Report in `strata xray` (struct/table byte size, stride, 64 B cache-line estimate, padding diagnostics)
 - [ ] Hardware security hardening: Intel CET (`endbr64` landing pads) alongside unconditional W^X / `NX_COMPAT`
