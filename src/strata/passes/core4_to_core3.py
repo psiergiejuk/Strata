@@ -827,8 +827,12 @@ def _lower_test_stmts(
     expand_fn: Any = None,
 ) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
+    deferred: list[dict[str, Any]] = []
     for stmt in stmts:
         kind = stmt["node"]
+        if kind == "DeferStmt":
+            deferred.append(stmt["stmt"])
+            continue
         if kind == "AssertStmt":
             cond = _lower_expr(stmt["cond"], env, fn_sigs, tables)
             span = copy_span(stmt["span"])
@@ -975,6 +979,11 @@ def _lower_test_stmts(
             out.extend(expand_fn([stmt], env, tables))
         else:
             out.append(_lower_stmt(stmt, env, fn_sigs, tables))
+    for d_stmt in reversed(deferred):
+        if expand_fn is not None:
+            out.extend(expand_fn([d_stmt], env, tables))
+        else:
+            out.append(_lower_stmt(d_stmt, env, fn_sigs, tables))
     return out
 
 
