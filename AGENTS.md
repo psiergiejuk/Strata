@@ -7,7 +7,7 @@ You are working with **STRATA**, a layered native programming system (`Core 4 �
 1. **Do NOT assume Rust, C, Zig, or Python syntax.** Run `./strata features` first to see the exact JSON manifest of implemented features and available `std.*` modules.
 2. **No semicolons (`;`)** — STRATA uses newline-delimited uniform brace syntax (`{ ... }`).
 3. **100% explicit memory** — no GC, no implicit `malloc`. Use `table` (SoA/AoS), `buf`, and `defer`.
-4. **Never guess whether code compiles** — always verify with `./strata check --json <file.core>`, run tests with `./strata test <file.core>`, check test strength with `./strata mutate --json <file.core>`, and inspect lowering/guarantees with `./strata xray <file.core>`.
+4. **Never guess whether code compiles** — always verify with `./strata check --json <file.core>`, run tests with `./strata test --json <file.core>`, check test strength with `./strata mutate --json <file.core>`, and inspect lowering/guarantees with `./strata xray --json <file.core>`. All CLI commands emit the unified **STRATA JSON Protocol** (`schema_version: "1.0"`, `ok`, `command`, stable error codes `E1001`–`E4001`).
 
 ## Key Documentation & Verified Examples
 
@@ -20,7 +20,9 @@ You are working with **STRATA**, a layered native programming system (`Core 4 �
   - Testing & mocking: `examples/testing_demo.core`
   - Native GUI (Linux Wayland + Windows Win32 + Headless UI tests + JSON `ui.dump()`): `examples/ui_notes_app.core`, `examples/ui_dashboard_app.core`
   - OS Threads, Hardware Atomics & Subprocess: `examples/concurrency_demo.core`
+  - Lock-Free Shared Memory IPC (`std.ipc`, `pop_timeout`, `fork` + threads): `examples/ipc_demo.core`
   - Zero-libc HTTP server: `examples/http_server.core`
+  - Zero-Python Native Toolchain: `compiler/stratac.core` (Stage 2 self-hosted compiler: Linux ELF64 + Windows PE32+), `tools/strata_exec.core` (15 KB SUEF v1 loader/inspector), `tools/strata_pack.core` (21 KB SUEF v1 packer + HMAC-SHA256 signer/verifier)
 
 ## Standard Agent Workflow
 
