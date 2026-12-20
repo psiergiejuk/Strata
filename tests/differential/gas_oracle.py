@@ -88,6 +88,8 @@ def core1_to_gas(core1_ir: dict[str, Any]) -> str:
             lines.append(f"  addq ${inst['imm']}, %{inst['dst']}")
         elif kind == "SubImm":
             lines.append(f"  subq ${inst['imm']}, %{inst['dst']}")
+        elif kind == "CmpImm":
+            lines.append(f"  cmpq ${inst['imm']}, %{inst['dst']}")
         elif kind == "Avx2ZeroYmm0":
             lines.append("  vpxor %ymm0, %ymm0, %ymm0")
         elif kind == "Avx2LoadYmm":

@@ -567,6 +567,31 @@ def optimize_core1(ir: dict[str, Any]) -> dict[str, Any]:
             i += 2
             continue
 
+        # 3e. mov r8, reg; mov r9, imm8; cmp r8, r9 -> cmp reg, imm8 (3 insns -> 1!)
+        if (
+            kind == "MovReg"
+            and cur["dst"] == "r8"
+            and i + 2 < n
+            and insns[i + 1]["node"] == "MovImm"
+            and insns[i + 1]["dst"] == "r9"
+            and -128 <= insns[i + 1]["value"] <= 127
+            and insns[i + 2]["node"] == "CmpReg"
+            and insns[i + 2]["left"] == "r8"
+            and insns[i + 2]["right"] == "r9"
+        ):
+            out_insns.append(
+                {
+                    "node": "CmpImm",
+                    "layer": "core1",
+                    "dst": cur["src"],
+                    "imm": insns[i + 1]["value"],
+                    "span": copy_span(insns[i + 2]["span"]),
+                    "tags": copy_tags(insns[i + 2]["tags"]),
+                }
+            )
+            i += 3
+            continue
+
         # 4. mov r8/r9, imm8; add/sub dst, r8/r9 -> add/sub dst, imm8
         if (
             kind == "MovImm"
@@ -623,6 +648,105 @@ def optimize_core1(ir: dict[str, Any]) -> dict[str, Any]:
         folded.append(c0)
         j += 1
 
-    out = {**ir, "instructions": folded}
+    # Third pass: per-function frame-pointer omission & base-case shrink-wrapping
+    final_insns = _optimize_core1_functions(folded)
+    out = {**ir, "instructions": final_insns}
     validate_ir(out, "core1")
+    return out
+
+
+def _uses_rbp(inst: dict[str, Any]) -> bool:
+    if inst["node"] in ("LoadFrame64", "StoreFrame64"):
+        return True
+    for k in ("dst", "src", "reg", "addr", "left", "right"):
+        if inst.get(k) == "rbp":
+            return True
+    return False
+
+
+def _optimize_core1_functions(insns: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Omit unused frame pointers (`push rbp; mov rbp, rsp; ...; pop rbp`) and hoist
+    zero-push fast-path guards for base-case early returns."""
+    out: list[dict[str, Any]] = []
+    i = 0
+    n = len(insns)
+    sw_id = 0
+    while i < n:
+        cur = insns[i]
+        if cur["node"] == "Label" and cur["name"].startswith(".L_fn_") and not cur["name"].endswith("_epilogue"):
+            fn_label = cur["name"]
+            epilogue_label = f"{fn_label}_epilogue"
+            # Collect function body up to `ret` following its epilogue label
+            end = i + 1
+            found_ret = False
+            while end < n:
+                if insns[end]["node"] == "Label" and insns[end]["name"].startswith(".L_fn_") and insns[end]["name"] != epilogue_label:
+                    break
+                if insns[end]["node"] == "Label" and insns[end]["name"].startswith(".L_rt_"):
+                    break
+                if insns[end]["node"] == "Ret":
+                    found_ret = True
+                    end += 1
+                    break
+                end += 1
+
+            fn_slice = insns[i:end]
+            if found_ret and len(fn_slice) >= 5:
+                # 1) Frame-pointer omission: if rbp is only used in push rbp / mov rbp, rsp / pop rbp
+                has_fp_prologue = (
+                    fn_slice[1]["node"] == "PushReg"
+                    and fn_slice[1]["reg"] == "rbp"
+                    and fn_slice[2]["node"] == "MovReg"
+                    and fn_slice[2]["dst"] == "rbp"
+                    and fn_slice[2]["src"] == "rsp"
+                    and fn_slice[-2]["node"] == "PopReg"
+                    and fn_slice[-2]["reg"] == "rbp"
+                )
+                if has_fp_prologue and not any(inst["node"] == "CallIndirect" for inst in fn_slice):
+                    inner = fn_slice[3:-2]
+                    if not any(_uses_rbp(inst) for inst in inner):
+                        fn_slice = [fn_slice[0], *inner, fn_slice[-1]]
+
+                # 2) Base-case shrink-wrapping for additive TCO functions:
+                # Pattern after fn_label:
+                #   push rbx; push r12; mov r12, rdi; mov rbx, 0;
+                #   .L_loop: cmp r12, imm; jcc .L_body; mov rax, rbx; add rax, r12; jmp .L_epilogue
+                if (
+                    len(fn_slice) >= 12
+                    and fn_slice[1]["node"] == "PushReg"
+                    and fn_slice[2]["node"] == "PushReg"
+                    and fn_slice[3]["node"] == "MovReg"
+                    and fn_slice[3]["src"] == "rdi"
+                    and fn_slice[4]["node"] == "MovImm"
+                    and fn_slice[4]["value"] == 0
+                    and fn_slice[5]["node"] == "Label"
+                    and fn_slice[6]["node"] == "CmpImm"
+                    and fn_slice[6]["dst"] == fn_slice[3]["dst"]
+                    and fn_slice[7]["node"] == "Jcc"
+                    and fn_slice[8]["node"] == "MovReg"
+                    and fn_slice[8]["dst"] == "rax"
+                    and fn_slice[8]["src"] == fn_slice[4]["dst"]
+                    and fn_slice[9]["node"] == "AddReg"
+                    and fn_slice[9]["dst"] == "rax"
+                    and fn_slice[9]["src"] == fn_slice[3]["dst"]
+                    and fn_slice[10]["node"] == "Jmp"
+                    and fn_slice[10]["target"] == epilogue_label
+                ):
+                    slow_lbl = f".L_sw_slow_{sw_id}"
+                    sw_id += 1
+                    sp = copy_span(fn_slice[6]["span"])
+                    fast_path = [
+                        {"node": "CmpImm", "layer": "core1", "dst": "rdi", "imm": fn_slice[6]["imm"], "span": sp, "tags": []},
+                        {"node": "Jcc", "layer": "core1", "cond": fn_slice[7]["cond"], "target": slow_lbl, "span": sp, "tags": []},
+                        {"node": "MovReg", "layer": "core1", "dst": "rax", "src": "rdi", "span": sp, "tags": []},
+                        {"node": "Ret", "layer": "core1", "span": sp, "tags": []},
+                        {"node": "Label", "layer": "core1", "name": slow_lbl, "span": sp, "tags": []},
+                    ]
+                    fn_slice = [fn_slice[0], *fast_path, *fn_slice[1:]]
+
+            out.extend(fn_slice)
+            i = end
+            continue
+        out.append(cur)
+        i += 1
     return out

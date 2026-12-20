@@ -246,6 +246,7 @@ ALLOWED_NODES_BY_LAYER: dict[str, frozenset[str]] = {
             "ShlImm",
             "AddImm",
             "SubImm",
+            "CmpImm",
             "LoadMem64",
             "LoadMemByte",
             "StoreMem64",
@@ -846,7 +847,7 @@ def _validate_core1_node(
         imm = node.get("imm")
         if not isinstance(imm, int) or isinstance(imm, bool) or not (0 <= imm <= 63):
             raise IRValidationError("ShlImm 'imm' must be an int in 0..63", layer="core1")
-    elif kind in ("AddImm", "SubImm"):
+    elif kind in ("AddImm", "SubImm", "CmpImm"):
         _validate_reg(node.get("dst"), "dst", "core1")
         imm = node.get("imm")
         if not isinstance(imm, int) or isinstance(imm, bool) or not (-128 <= imm <= 127):
