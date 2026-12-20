@@ -34,18 +34,20 @@ This document defines the architectural boundaries of STRATA so the system stays
 - [ ] `Option<T>` (`Some(v)` / `None`) and tuples `(T1, T2)`
 - [ ] Explicit numeric casts (`as i64`, `as f64`, `as u8`)
 - [ ] Project manifest (`strata.toml`), explicit symbol exports (`pub fn`), module privacy
-- [ ] **Platform Abstraction (Linux + Windows x86-64)**:
-  - [ ] Multi-DLL PE32+ IAT (`KERNEL32.dll`, plus `USER32.dll`/`GDI32.dll` for `std.ui`)
-  - [ ] Full Windows x64 runtime parity (`VirtualFree`, string interpolation, `SysWriteSlice`, `SysSleepMs`, `SysMonotonicNs`, file I/O)
-  - [ ] Multi-target CLI (`strata build --target linux-x86_64 --target windows-x86_64` / `--target universal-x86_64`)
-- [ ] **SUEF v1 (STRATA Universal Executable Format)**:
-  - [ ] 1-file native Linux + Windows x86-64 binary: valid W^X PE32+ (`STRATA\x01\x00` at offset `0x40`) + indexed ELF64 overlay + SHA-256 slice table
-  - [ ] Extensible slice table (future `linux-arm64`, `freebsd-x86_64`, `macos-arm64`)
-  - [ ] Linux `binfmt_misc` + `memfd_create`/`execveat` zero-temp-file launcher (`strata-exec`)
-- [ ] **`std.ui` v1 (Tkinter-style GUI + Built-in Headless Tests)**:
-  - [ ] Arena-backed widget tree (`Window`, `Label`, `Button`, `TextInput`, `VBox`, `HBox`) + pure-STRATA 2D software renderer (`buf` ARGB framebuffer)
-  - [ ] Built-in Headless backend in `strata test` (clicks, typing, visibility, overlap/bounds assertions, pixel snapshots — 0 external libs)
-  - [ ] Native display bridges: Windows `USER32.dll`/`GDI32.dll` + Linux X11 Unix socket (`/tmp/.X11-unix/X0`, zero `libc`)
+- [x] **Platform Abstraction (Linux + Windows x86-64)**:
+  - [x] Multi-DLL PE32+ IAT (`KERNEL32.dll`, `USER32.dll`, `GDI32.dll`, selective per-symbol imports)
+  - [x] Full Windows x64 runtime parity (`VirtualFree`, string interpolation, `SysWriteSlice`, `SysSleepMs`, `SysMonotonicNs`, file I/O)
+  - [x] Multi-target CLI (`strata build --target linux-x86_64` / `windows-x86_64` / `universal-x86_64` / `all`)
+- [x] **SUEF v1 (STRATA Universal Executable Format)**:
+  - [x] 1-file native Linux + Windows x86-64 binary: valid W^X PE32+ (`STRATA\x01\x00` at offset `0x40`) + indexed ELF64 overlay + SHA-256 slice table (`strata inspect`, `strata exec`)
+  - [x] Extensible slice table (future `linux-arm64`, `freebsd-x86_64`, `macos-arm64`)
+  - [x] Linux `binfmt_misc` + `memfd_create` launcher (`scripts/install-binfmt.sh`, priority over `wine.conf`)
+- [x] **`std.ui` v1 (Zero-Libc Native GUI + Built-in Headless Tests + JSON `ui.dump()`)**:
+  - [x] Arena-backed widget tree (`Window`, `VBox`, `HBox`, `Label`, `Button`, `Input` with mid-text cursor/key-repeat, `Checkbox`, `List`, modal `Dialog`) + pure-STRATA XRGB8888 renderer & 5×7 bitmap font
+  - [x] Built-in Headless backend in `strata test` (clicks, typing, visibility, overlap/bounds assertions, pixel snapshots, JSON `ui.dump()` — 0 external libs)
+  - [x] Native display bridges: Linux **Wayland** (`std.wayland`, `wl_shm` + `xdg_wm_base` + `wl_pointer` + `wl_keyboard`, zero `libc`) & Windows **Win32** (`USER32.dll`/`GDI32.dll StretchDIBits`)
+- [x] **First-Class Language-Level Mutation Testing**:
+  - [x] `@mutate` / `@mutate(N)` function contracts enforced automatically during `strata test` + whole-file `strata mutate [--json]` (0 bytes in production)
 - [x] Standard library expansion:
   - [x] `std.string` (zero-alloc `trim`, `starts_with`, `ends_with`, `contains`, `index_of_byte`, `parse_i64`, ASCII helpers)
   - [x] `std.collections` (zero-alloc primitives for arena-backed hash maps, ring buffers, 64-bit bitsets, `popcount64`)

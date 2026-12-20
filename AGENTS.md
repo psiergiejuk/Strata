@@ -27,8 +27,8 @@ You are working with **STRATA**, a layered native programming system (`Core 4 â†
 1. Run `./strata features` to check supported features, targets, and `std.*` modules.
 2. Write or edit `.core` code using verified patterns from `skills/strata/SKILL.md` and `examples/`.
 3. Validate fast with `./strata check --json <file.core>` and fix any JSON-reported diagnostics.
-4. Run native tests (`test "..." { ... }`) via `./strata test <file.core>`.
-5. Verify test suite strength with built-in mutation testing: `./strata mutate --json <file.core>`.
+4. Run native tests (`test "..." { ... }`) and language-level `@mutate` / `@mutate(N)` contracts via `./strata test <file.core>`.
+5. Run whole-file mutation testing with `./strata mutate --json <file.core>`.
 6. Run `./strata verify --json <file.core>` (W^X, effect contracts, reproducible SHA-256, tests).
 7. Build single-target or 1-file universal Linux+Windows executables:
    - Linux ELF64: `./strata build <file.core> -o app`

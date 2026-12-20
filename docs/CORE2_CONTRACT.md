@@ -60,6 +60,7 @@ Contracts are verified transitively across the call graph at `Core 4 → Core 3`
 | `@no_syscall` | Forbids **all** Linux syscalls (I/O, `exit`, `mmap`, `time`, `getpid`, `getcwd`, `chdir`, `stat`) directly or transitively. |
 | `@pure` | Enforces `@no_syscall` + `@no_alloc` + no mutations to global `buf`/`table` state (directly or transitively). |
 | `@readonly` | String literals and static slices reside in `R+X` `.rodata`. |
+| `@mutate` / `@mutate(N)` | Test-strength contract enforced automatically during `strata test` (mutates function AST in RAM via `memfd_create` and fails if mutation score < `N%`; 0 bytes in production). |
 | `clobbers(...)` | Every register modified by an inline `@arch(x86_64) core1 fn` must be explicitly declared. |
 
 - **Native Tests (`test` / `assert` / `with mock`)**: strictly Core 4 only. Type-checked in all builds, lowered only in `test_mode=True`, and **0 bytes** in production Core 3/2/1/0/ELF64.
