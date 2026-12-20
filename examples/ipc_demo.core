@@ -62,6 +62,27 @@ test "Shared memory ring buffer FIFO, full/empty boundaries, and wrap-around" {
     ipc.destroy(ring)
 }
 
+test "IPC safety guards: invalid handles, pop_timeout on empty ring, and close wakeup" {
+    assert(ipc.is_valid(0) == 0)
+    assert(ipc.try_push(0, 123) == 0)
+    assert(ipc.len(0) == 0)
+    assert(ipc.pop_timeout(0, 5, -999) == -999)
+
+    ring = ipc.create(4)
+    assert(ipc.is_valid(ring) == 1)
+
+    # Empty ring must time out cleanly instead of hanging forever
+    assert(ipc.pop_timeout(ring, 5, -999) == -999)
+
+    # Closing the ring rejects further pushes and returns fallback immediately
+    ipc.close(ring)
+    assert(ipc.is_closed(ring) == 1)
+    assert(ipc.try_push(ring, 42) == 0)
+    assert(ipc.push(ring, 42) == 0)
+    assert(ipc.pop_timeout(ring, 50, -777) == -777)
+    ipc.destroy(ring)
+}
+
 test "Two OS processes exchange 5,000 messages over 256-slot shared memory ring with zero loss" {
     ring = ipc.create(256)
     pid = process.fork()
