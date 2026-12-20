@@ -24,6 +24,7 @@ from strata.backend.x86_64 import (
     encode_call_reg,
     encode_call_rel32,
     encode_call_rip_rel32,
+    encode_cmp_imm8,
     encode_cmp_reg,
     encode_cqo,
     encode_f64_binop,
@@ -134,6 +135,8 @@ def _inst_size(inst: dict[str, Any]) -> int:
         return len(encode_add_imm8(inst["dst"], inst["imm"]))
     if kind == "SubImm":
         return len(encode_sub_imm8(inst["dst"], inst["imm"]))
+    if kind == "CmpImm":
+        return len(encode_cmp_imm8(inst["dst"], inst["imm"]))
     if kind == "Avx2ZeroYmm0":
         return len(encode_avx2_zero_ymm0())
     if kind == "Avx2LoadYmm":
@@ -332,6 +335,9 @@ def lower(ir: dict[str, Any], *, target: str = "linux-x86_64") -> dict[str, Any]
         elif kind == "SubImm":
             raw = encode_sub_imm8(inst["dst"], inst["imm"])
             mnemonic = f"sub {inst['dst']}, {inst['imm']}"
+        elif kind == "CmpImm":
+            raw = encode_cmp_imm8(inst["dst"], inst["imm"])
+            mnemonic = f"cmp {inst['dst']}, {inst['imm']}"
         elif kind == "Avx2ZeroYmm0":
             raw = encode_avx2_zero_ymm0()
             mnemonic = "vpxor ymm0, ymm0, ymm0"

@@ -337,6 +337,15 @@ def encode_sub_imm8(dst: str, imm8: int) -> bytes:
     return bytes([rex, 0x83, 0xE8 | dst_code]) + struct.pack("<b", imm8)
 
 
+def encode_cmp_imm8(dst: str, imm8: int) -> bytes:
+    """Encode 64-bit `cmp dst, imm8` (REX 83 /7 ib)."""
+    if not (-128 <= imm8 <= 127):
+        raise ValueError(f"cmp imm8 {imm8} out of signed 8-bit range")
+    dst_code, dst_ext, _ = _reg_info(dst)
+    rex = _rex(w=True, b=dst_ext)
+    return bytes([rex, 0x83, 0xF8 | dst_code]) + struct.pack("<b", imm8)
+
+
 def encode_avx2_zero_ymm0() -> bytes:
     """Encode `vpxor ymm0, ymm0, ymm0`."""
     return bytes.fromhex("c5fdefc0")

@@ -86,10 +86,15 @@ def test_additive_tco_and_core1_peephole_on_fib(tmp_path: Path):
     layers = compile_all_layers(src, filename="fib20.core")
     fn_body = layers["core2"]["functions"][0]["body"]
     assert any(s["node"] == "LoopStmt" for s in fn_body)
-    # Verify Core 1 peephole eliminated push rax; pop rdi pairs
+    # Verify Core 1 peephole eliminated push rax; pop rdi pairs, emitted CmpImm, and omitted rbp
     insns = layers["core1"]["instructions"]
     for a, b in zip(insns, insns[1:]):
         assert not (a["node"] == "PushReg" and b["node"] == "PopReg")
+    assert any(i["node"] == "CmpImm" for i in insns)
+    # Specifically inside .L_fn_fib (excluding .L_rt_print_i64), rbp frame pointer is omitted!
+    fib_start = next(idx for idx, i in enumerate(insns) if i["node"] == "Label" and i["name"] == ".L_fn_fib")
+    fib_end = next(idx for idx, i in enumerate(insns[fib_start + 1 :], fib_start + 1) if i["node"] == "Label" and i["name"].startswith(".L_rt_"))
+    assert not any(i["node"] == "PushReg" and i["reg"] == "rbp" for i in insns[fib_start:fib_end])
 
     res = _run_src(tmp_path, src, "fib20")
     assert res.returncode == 0, res.stderr

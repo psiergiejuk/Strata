@@ -213,6 +213,8 @@ def render_layer(ir: dict[str, Any]) -> str:
                 text = f"{inst['dst']} += {inst['imm']}"
             elif kind == "SubImm":
                 text = f"{inst['dst']} -= {inst['imm']}"
+            elif kind == "CmpImm":
+                text = f"cmp {inst['dst']}, {inst['imm']}"
             elif kind == "Avx2ZeroYmm0":
                 text = "ymm0 = 0 (vpxor)"
             elif kind == "Avx2LoadYmm":
