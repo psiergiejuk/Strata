@@ -66,6 +66,14 @@ ALLOWED_NODES_BY_LAYER: dict[str, frozenset[str]] = {
             "SysMonotonicNsExpr",
             "SysSleepMsExpr",
             "SysUiPresentExpr",
+            "AtomicAddExpr",
+            "AtomicCasExpr",
+            "AtomicLoadExpr",
+            "AtomicStoreExpr",
+            "AtomicFenceExpr",
+            "ThreadSpawnExpr",
+            "ThreadJoinExpr",
+            "SysSubprocessExpr",
             "SysTcpListenExpr",
             "SysAcceptExpr",
             "EnumDecl",
@@ -129,6 +137,14 @@ ALLOWED_NODES_BY_LAYER: dict[str, frozenset[str]] = {
             "SysMonotonicNsExpr",
             "SysSleepMsExpr",
             "SysUiPresentExpr",
+            "AtomicAddExpr",
+            "AtomicCasExpr",
+            "AtomicLoadExpr",
+            "AtomicStoreExpr",
+            "AtomicFenceExpr",
+            "ThreadSpawnExpr",
+            "ThreadJoinExpr",
+            "SysSubprocessExpr",
             "SysTcpListenExpr",
             "SysAcceptExpr",
             "ResultLit",
@@ -160,6 +176,14 @@ ALLOWED_NODES_BY_LAYER: dict[str, frozenset[str]] = {
             "SysMonotonicNs",
             "SysSleepMs",
             "SysUiPresent",
+            "AtomicAdd",
+            "AtomicCas",
+            "AtomicLoad",
+            "AtomicStore",
+            "AtomicFence",
+            "ThreadSpawn",
+            "ThreadJoin",
+            "SysSubprocess",
             "SysTcpListen",
             "SysAccept",
             "ExprStmt",
@@ -216,6 +240,10 @@ ALLOWED_NODES_BY_LAYER: dict[str, frozenset[str]] = {
             "LoadMem64",
             "LoadMemByte",
             "StoreMem64",
+            "LockXaddMem64",
+            "LockCmpxchgMem64",
+            "Mfence",
+            "CallReg",
             "LoadFrame64",
             "StoreFrame64",
             "StoreByte",
@@ -509,6 +537,26 @@ def _validate_high_node(node: dict[str, Any], expected_layer: str) -> None:
         _validate_node(node.get("fb_ptr"), expected_layer)
         _validate_node(node.get("width"), expected_layer)
         _validate_node(node.get("height"), expected_layer)
+    elif kind == "AtomicAddExpr":
+        _validate_node(node.get("ptr"), expected_layer)
+        _validate_node(node.get("delta"), expected_layer)
+    elif kind == "AtomicCasExpr":
+        _validate_node(node.get("ptr"), expected_layer)
+        _validate_node(node.get("expected"), expected_layer)
+        _validate_node(node.get("desired"), expected_layer)
+    elif kind == "AtomicLoadExpr":
+        _validate_node(node.get("ptr"), expected_layer)
+    elif kind == "AtomicStoreExpr":
+        _validate_node(node.get("ptr"), expected_layer)
+        _validate_node(node.get("value"), expected_layer)
+    elif kind == "AtomicFenceExpr":
+        pass
+    elif kind == "ThreadSpawnExpr":
+        _validate_node(node.get("arg"), expected_layer)
+    elif kind == "ThreadJoinExpr":
+        _validate_node(node.get("handle"), expected_layer)
+    elif kind == "SysSubprocessExpr":
+        _validate_node(node.get("cmd_ptr"), expected_layer)
     elif kind == "FileReadToExpr":
         _validate_node(node.get("in_fd"), expected_layer)
         _validate_node(node.get("out_fd"), expected_layer)
@@ -644,6 +692,26 @@ def _validate_core2_node(node: dict[str, Any]) -> None:
         _validate_node(node.get("fb_ptr"), "core2")
         _validate_node(node.get("width"), "core2")
         _validate_node(node.get("height"), "core2")
+    elif kind == "AtomicAdd":
+        _validate_node(node.get("ptr"), "core2")
+        _validate_node(node.get("delta"), "core2")
+    elif kind == "AtomicCas":
+        _validate_node(node.get("ptr"), "core2")
+        _validate_node(node.get("expected"), "core2")
+        _validate_node(node.get("desired"), "core2")
+    elif kind == "AtomicLoad":
+        _validate_node(node.get("ptr"), "core2")
+    elif kind == "AtomicStore":
+        _validate_node(node.get("ptr"), "core2")
+        _validate_node(node.get("value"), "core2")
+    elif kind == "AtomicFence":
+        pass
+    elif kind == "ThreadSpawn":
+        _validate_node(node.get("arg"), "core2")
+    elif kind == "ThreadJoin":
+        _validate_node(node.get("handle"), "core2")
+    elif kind == "SysSubprocess":
+        _validate_node(node.get("cmd_ptr"), "core2")
     elif kind == "SysReadTo":
         _validate_node(node.get("in_fd"), "core2")
         _validate_node(node.get("out_fd"), "core2")
@@ -743,7 +811,7 @@ def _validate_core1_node(
         sym = node.get("symbol")
         if not isinstance(sym, str) or not sym:
             raise IRValidationError("MovSym 'symbol' must be a non-empty string", layer="core1")
-        if rodata_labels is not None and sym not in rodata_labels:
+        if rodata_labels is not None and sym not in rodata_labels and not sym.startswith((".fn.", ".L_")):
             raise LayerBoundaryError(f"Undefined rodata symbol '{sym}' in Core 1", layer="core1")
     elif kind in ("MovReg", "AddReg", "SubReg", "MulReg", "AndReg", "OrReg", "XorReg"):
         _validate_reg(node.get("dst"), "dst", "core1")

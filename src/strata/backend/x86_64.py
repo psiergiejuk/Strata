@@ -276,6 +276,39 @@ def encode_store_mem64(addr: str, src: str) -> bytes:
     return _encode_mem64(0x89, src, addr)
 
 
+def _encode_lock_0f_mem64(op2: int, reg: str, addr: str) -> bytes:
+    reg_code, reg_ext, _ = _reg_info(reg)
+    addr_code, addr_ext, _ = _reg_info(addr)
+    rex = _rex(w=True, r=reg_ext, b=addr_ext)
+    if addr_code == 4:
+        return bytes([0xF0, rex, 0x0F, op2, (reg_code << 3) | 4, 0x24])
+    if addr_code == 5:
+        return bytes([0xF0, rex, 0x0F, op2, 0x40 | (reg_code << 3) | 5, 0x00])
+    return bytes([0xF0, rex, 0x0F, op2, (reg_code << 3) | addr_code])
+
+
+def encode_lock_xadd_mem64(addr: str, reg: str) -> bytes:
+    """Encode 64-bit `lock xadd [addr], reg` (F0 REX.W 0F C1 /r)."""
+    return _encode_lock_0f_mem64(0xC1, reg, addr)
+
+
+def encode_lock_cmpxchg_mem64(addr: str, reg: str) -> bytes:
+    """Encode 64-bit `lock cmpxchg [addr], reg` (F0 REX.W 0F B1 /r)."""
+    return _encode_lock_0f_mem64(0xB1, reg, addr)
+
+
+def encode_mfence() -> bytes:
+    """Encode x86-64 `mfence` (0F AE F0)."""
+    return b"\x0f\xae\xf0"
+
+
+def encode_call_reg(reg: str) -> bytes:
+    """Encode indirect `call reg` (optional 41 + FF /2)."""
+    code, is_ext, _ = _reg_info(reg)
+    prefix = bytes([0x41]) if is_ext else b""
+    return prefix + bytes([0xFF, 0xD0 | code])
+
+
 def encode_store_byte(addr: str, src: str) -> bytes:
     """Encode 8-bit `mov byte [addr], src_low8` (88 /r, optional REX)."""
     src_code, src_ext, _ = _reg_info(src)

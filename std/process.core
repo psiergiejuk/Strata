@@ -40,3 +40,61 @@ core1 fn gid() -> i64 clobbers(rax) {
     syscall
     ret
 }
+
+buf _proc_cmd[1024]
+buf _proc_status[16]
+
+@arch(x86_64)
+core1 fn _slice_ptr(s: []u8) -> i64 clobbers(rax) {
+    rax = rdi
+    ret
+}
+
+/// Forks the current process on Linux (sys_fork = 57). Returns 0 in child, child PID in parent.
+@arch(x86_64)
+core1 fn fork() -> i64 clobbers(rax) {
+    rax = 57
+    syscall
+    ret
+}
+
+@arch(x86_64)
+core1 fn _sys_wait4(pid: i64, status_ptr: i64, opts: i64, rusage: i64) -> i64 clobbers(rax, r10) {
+    r10 = rcx
+    rax = 61
+    syscall
+    ret
+}
+
+/// Waits for child process `pid` (Linux multiprocessing) and returns its exit code (0..255).
+@no_alloc
+fn wait(pid: i64) -> i64 {
+    for i in 0..8 {
+        _proc_status[i] = 0
+    }
+    sl = _proc_status[0..8]
+    sptr = _slice_ptr(sl)
+    rc = _sys_wait4(pid, sptr, 0, 0)
+    if rc < 0 {
+        return rc
+    }
+    return _proc_status[1]
+}
+
+/// Runs a subprocess command and waits for it to finish, returning its exit code.
+/// - Linux: `fork` + `execve("/bin/sh", ["-c", cmd])` + `wait4`
+/// - Windows: `CreateProcessA` + `WaitForSingleObject` + `GetExitCodeProcess`
+@no_alloc
+fn run(cmd: []u8) -> i64 {
+    n = cmd.len
+    if n > 1023 {
+        n = 1023
+    }
+    for i in 0..n {
+        _proc_cmd[i] = cmd[i]
+    }
+    _proc_cmd[n] = 0
+    sl = _proc_cmd[0..1024]
+    cptr = _slice_ptr(sl)
+    return __sys_subprocess_run(cptr)
+}
