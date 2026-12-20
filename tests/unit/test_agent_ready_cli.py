@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -11,9 +12,12 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 def _run_cli(*args: str) -> subprocess.CompletedProcess[str]:
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(REPO_ROOT / "src")
     return subprocess.run(
         [sys.executable, "-m", "strata.cli", *args],
         cwd=str(REPO_ROOT),
+        env=env,
         capture_output=True,
         text=True,
         check=False,

@@ -34,12 +34,12 @@ This document defines the architectural boundaries of STRATA so the system stays
 - [ ] `Option<T>` (`Some(v)` / `None`) and tuples `(T1, T2)`
 - [ ] Explicit numeric casts (`as i64`, `as f64`, `as u8`)
 - [ ] Project manifest (`strata.toml`), explicit symbol exports (`pub fn`), module privacy
-- [ ] Standard library expansion:
-  - [ ] `std.string` (UTF-8 helpers, split, trim, format)
-  - [ ] `std.collections` (arena-backed `HashMap`, `Vec`, `RingBuf`)
-  - [ ] `std.path` (safe path join/normalize)
-  - [ ] `std.process` (spawn, pipes, signals)
-  - [ ] `std.crypto` (CSPRNG via `getrandom`, SHA-256, HMAC, constant-time compare; audited/FFI for AEAD/Ed25519)
+- [x] Standard library expansion:
+  - [x] `std.string` (zero-alloc `trim`, `starts_with`, `ends_with`, `contains`, `index_of_byte`, `parse_i64`, ASCII helpers)
+  - [x] `std.collections` (zero-alloc primitives for arena-backed hash maps, ring buffers, 64-bit bitsets, `popcount64`)
+  - [x] `std.path` (zero-copy `is_abs`, `basename`, `dirname`, `ext`, `has_ext`)
+  - [x] `std.process` (direct Linux `pid`, `ppid`, `uid`, `euid`, `gid` via inline `core1`)
+  - [x] `std.crypto` (`const_time_eq`, `fnv1a_64`, `djb2`, `xor_checksum`, kernel CSPRNG `random_i64` via `/dev/urandom`; audited FFI for AEAD/Ed25519 still planned)
 
 ### v0.7 — Concurrency Engine TODO
 - [ ] `std.thread` (Linux `clone` / `futex` OS threads without libc)
