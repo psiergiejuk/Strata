@@ -488,3 +488,51 @@ def test_stage2_stratac_print_interp_and_xray(tmp_path: Path):
     # temps 110,120,130,140,150 > 100 -> 5 alarms; sum = 0+10+...+150 = 1200
     assert rp.returncode == 5
     assert rp.stdout == "sys=STRATA alarms=5 total=1200\n"
+
+
+def test_stage2_stratac_compiles_native_strata_exec_and_strata_pack_zero_python(tmp_path: Path):
+    """Stage 2.9: pure STRATA Stage 2 compiler (`stratac1`) compiles `tools/strata_exec.core`
+    and `tools/strata_pack.core` with ZERO Python, and the resulting binaries inspect,
+    execute (via memfd_create+execveat), sign, and verify SUEF v1 universal executables."""
+    import json
+    from strata.pipeline import compile_to_elf64
+
+    root = STRATAC_SRC.parents[1]
+    stratac0 = _build_stratac(tmp_path)
+    stratac1 = tmp_path / "stratac1"
+    c1 = subprocess.run([str(stratac0), str(STRATAC_SRC), str(stratac1)], cwd=root, capture_output=True, text=True)
+    assert c1.returncode == 0, c1.stderr
+
+    pure_exec = tmp_path / "strata_exec_pure"
+    pure_pack = tmp_path / "strata_pack_pure"
+    ce = subprocess.run([str(stratac1), str(root / "tools/strata_exec.core"), str(pure_exec)], cwd=root, capture_output=True, text=True)
+    assert ce.returncode == 0, ce.stderr
+    cp = subprocess.run([str(stratac1), str(root / "tools/strata_pack.core"), str(pure_pack)], cwd=root, capture_output=True, text=True)
+    assert cp.returncode == 0, cp.stderr
+
+    # Build a SUEF v1 universal binary to test end-to-end
+    univ = tmp_path / "hello_univ.exe"
+    univ.write_bytes(compile_to_elf64('print("PURE STRATA TOOLCHAIN OK")\nexit(0)\n', filename="h.core", target="universal-x86_64"))
+
+    # 1. Inspect via pure-STRATA-compiled strata_exec
+    insp = subprocess.run([str(pure_exec), "--inspect", str(univ)], capture_output=True, text=True)
+    assert insp.returncode == 0, insp.stderr + insp.stdout
+    idata = json.loads(insp.stdout)
+    assert idata["ok"] is True
+    assert len(idata["slices"]) == 2
+    assert all(sl["sha256_ok"] for sl in idata["slices"])
+
+    # 2. Execute in RAM via pure-STRATA-compiled strata_exec
+    ex = subprocess.run([str(pure_exec), str(univ)], capture_output=True, text=True)
+    assert ex.returncode == 0, ex.stderr + ex.stdout
+    assert "PURE STRATA TOOLCHAIN OK" in ex.stdout
+
+    # 3. Sign & verify via pure-STRATA-compiled strata_pack
+    sg = subprocess.run([str(pure_pack), "sign", str(univ), "stage2-key"], capture_output=True, text=True)
+    assert sg.returncode == 0, sg.stderr + sg.stdout
+    assert json.loads(sg.stdout)["ok"] is True
+
+    vs = subprocess.run([str(pure_pack), "verify-sig", str(univ), "stage2-key"], capture_output=True, text=True)
+    assert vs.returncode == 0, vs.stderr + vs.stdout
+    assert json.loads(vs.stdout)["ok"] is True
+
