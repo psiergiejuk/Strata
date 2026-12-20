@@ -306,14 +306,80 @@ def _is_pure_leaf_body(obj: Any) -> bool:
     return True
 
 
+def _collect_expr_weights(expr: dict[str, Any], weights: dict[str, int], w: int) -> None:
+    kind = expr["node"]
+    if kind == "VarLoad":
+        name = expr["name"]
+        weights[name] = weights.get(name, 0) + w
+        return
+    if kind in ("SoALoad", "SoACount", "SoASum", "SoAMin", "SoAMax", "SoAFilterSum"):
+        tname = expr["table"]
+        weights[tname] = weights.get(tname, 0) + w
+    elif kind == "LoadByte" and "buf" in expr:
+        bname = expr["buf"]
+        weights[bname] = weights.get(bname, 0) + w
+    for k, v in expr.items():
+        if k in ("span", "tags"):
+            continue
+        if isinstance(v, dict) and "node" in v:
+            _collect_expr_weights(v, weights, w)
+        elif isinstance(v, list):
+            for it in v:
+                if isinstance(it, dict) and "node" in it:
+                    _collect_expr_weights(it, weights, w)
+
+
+def _collect_stmt_weights(stmts: list[dict[str, Any]], weights: dict[str, int], depth: int = 0) -> None:
+    w = 10 ** min(depth, 6)
+    for stmt in stmts:
+        kind = stmt["node"]
+        if kind == "LoopStmt":
+            _collect_expr_weights(stmt["cond"], weights, 10 ** min(depth + 1, 6))
+            _collect_stmt_weights(stmt["body"], weights, depth + 1)
+            continue
+        if kind == "IfStmt":
+            _collect_expr_weights(stmt["cond"], weights, w)
+            _collect_stmt_weights(stmt["then_body"], weights, depth)
+            _collect_stmt_weights(stmt["else_body"], weights, depth)
+            continue
+        if kind == "VarStore":
+            name = stmt["name"]
+            weights[name] = weights.get(name, 0) + w
+            _collect_expr_weights(stmt["value"], weights, w)
+            continue
+        if kind == "SoAStore":
+            tname = stmt["table"]
+            weights[tname] = weights.get(tname, 0) + w
+            _collect_expr_weights(stmt["index"], weights, w)
+            _collect_expr_weights(stmt["value"], weights, w)
+            continue
+        if kind == "BufStore":
+            bname = stmt["buf"]
+            weights[bname] = weights.get(bname, 0) + w
+            _collect_expr_weights(stmt["index"], weights, w)
+            _collect_expr_weights(stmt["value"], weights, w)
+            continue
+        for k, v in stmt.items():
+            if k in ("span", "tags"):
+                continue
+            if isinstance(v, dict) and "node" in v:
+                _collect_expr_weights(v, weights, w)
+            elif isinstance(v, list):
+                for it in v:
+                    if isinstance(it, dict) and "node" in it:
+                        _collect_expr_weights(it, weights, w)
+
+
 def _linear_scan_allocate(
     body: list[dict[str, Any]],
     param_names: list[str] | None = None,
     extra_regs: tuple[str, ...] = (),
+    global_arenas: set[str] | None = None,
 ) -> tuple[dict[str, str | int], int]:
-    """Assign Core 2 local variables to x86-64 registers or negative stack spill slots."""
+    """Assign Core 2 variables (and hot global arenas) to x86-64 registers using loop-depth weighted coloring."""
     first_def: dict[str, int] = {}
     last_use: dict[str, int] = {}
+    all_uses: set[str] = set()
     param_set = set(param_names) if param_names else set()
 
     if param_names:
@@ -325,6 +391,7 @@ def _linear_scan_allocate(
         defs: set[str] = set()
         uses: set[str] = set()
         _collect_stmt_vars(stmt, defs, uses)
+        all_uses |= uses
         for name in sorted(defs):
             if name not in first_def:
                 first_def[name] = idx
@@ -332,32 +399,41 @@ def _linear_scan_allocate(
         for name in uses:
             last_use[name] = max(last_use.get(name, idx), idx)
 
-    intervals = sorted(
-        ((first_def[name], last_use[name], name) for name in first_def),
-        key=lambda item: (item[0], 0 if item[2] in param_set else 1, item[1], item[2]),
+    weights: dict[str, int] = {}
+    _collect_stmt_weights(body, weights, depth=0)
+
+    body_end = max(len(body) - 1, 0)
+    # Candidates: (start, end, name, is_global_arena)
+    candidates: list[tuple[int, int, str, bool]] = [
+        (first_def[name], last_use[name], name, False) for name in first_def
+    ]
+    if global_arenas:
+        for aname in sorted(global_arenas):
+            if aname in all_uses and aname not in first_def:
+                candidates.append((0, body_end, aname, True))
+
+    # Sort by descending loop-depth weight so innermost-loop variables & arenas win registers first!
+    candidates.sort(
+        key=lambda item: (-weights.get(item[2], 1), 0 if item[2] in param_set else 1, item[0], item[2])
     )
 
     reg_pool = (*VAR_REG_POOL, *extra_regs)
-    active: list[tuple[int, str, str]] = []
-    free_regs: list[str] = list(reg_pool)
+    reg_intervals: dict[str, list[tuple[int, int]]] = {r: [] for r in reg_pool}
     assigned: dict[str, str | int] = {}
     spill_count = 0
 
-    for start, end, name in intervals:
-        still_active: list[tuple[int, str, str]] = []
-        for a_end, a_reg, a_name in active:
-            if a_end < start:
-                free_regs.append(a_reg)
-            else:
-                still_active.append((a_end, a_reg, a_name))
-        active = still_active
-        free_regs.sort(key=reg_pool.index)
-
-        if free_regs:
-            reg = free_regs.pop(0)
-            assigned[name] = reg
-            active.append((end, reg, name))
-        else:
+    for start, end, name, is_global in candidates:
+        # Incoming params arrive in ARG_REGS (rdi, rsi, ...), so never assign them caller-saved extra_regs
+        allowed_pool = VAR_REG_POOL if name in param_set else reg_pool
+        chosen: str | None = None
+        for r in allowed_pool:
+            if all(e < start or s > end for s, e in reg_intervals[r]):
+                chosen = r
+                break
+        if chosen is not None:
+            assigned[name] = chosen
+            reg_intervals[chosen].append((start, end))
+        elif not is_global:
             spill_count += 1
             assigned[name] = -(spill_count * 8)
 
@@ -2261,36 +2337,25 @@ def _lower_fn_def(fn: dict[str, Any], state: _LowerState) -> None:
         else ()
     )
     fn_var_regs, spill_count = _linear_scan_allocate(
-        fn["body"], param_names=param_names, extra_regs=leaf_extra_regs
+        fn["body"],
+        param_names=param_names,
+        extra_regs=leaf_extra_regs,
+        global_arenas=state.global_arenas,
     )
-    reg_pool = (*VAR_REG_POOL, *leaf_extra_regs)
     used_all_regs = {v for v in fn_var_regs.values() if isinstance(v, str)}
     used_callee_saved = sorted(
         {v for v in used_all_regs if v in VAR_REG_POOL},
         key=VAR_REG_POOL.index,
     )
-    # Global Arena Base Hoisting (LICM): cache referenced global arena pointers
-    # in any unused registers once in the function prologue.
     hoisted_arenas: list[tuple[str, str]] = []
     if state.global_arenas:
         fn_defs: set[str] = set()
         fn_uses: set[str] = set()
         for s in fn["body"]:
             _collect_stmt_vars(s, fn_defs, fn_uses)
-        free_regs = [r for r in reg_pool if r not in used_all_regs]
         for aname in sorted(state.global_arenas):
-            if not free_regs:
-                break
-            if aname in fn_uses and aname not in fn_var_regs:
-                reg = free_regs.pop(0)
-                fn_var_regs[aname] = reg
-                used_all_regs.add(reg)
-                hoisted_arenas.append((aname, reg))
-        if hoisted_arenas:
-            used_callee_saved = sorted(
-                {v for v in used_all_regs if v in VAR_REG_POOL},
-                key=VAR_REG_POOL.index,
-            )
+            if aname in fn_var_regs and isinstance(fn_var_regs[aname], str) and aname not in fn_defs and aname not in param_names:
+                hoisted_arenas.append((aname, fn_var_regs[aname]))
     # Shift spill offsets below saved callee-saved registers
     if spill_count > 0:
         shift = len(used_callee_saved) * 8
