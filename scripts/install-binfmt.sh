@@ -12,7 +12,8 @@ SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 REPO_ROOT="$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)"
 STRATA_BIN="${STRATA_BIN:-$REPO_ROOT/strata}"
 LAUNCHER="/usr/local/bin/strata-exec"
-BINFMT_CONF="/etc/binfmt.d/strata.conf"
+BINFMT_CONF="/etc/binfmt.d/zz-strata.conf"
+OLD_BINFMT_CONF="/etc/binfmt.d/strata.conf"
 BINFMT_RULE=':strata:M:64:STRATA\x01\x00::/usr/local/bin/strata-exec:'
 
 if [ "$(uname -s)" != "Linux" ]; then
@@ -25,7 +26,7 @@ if [ "${1:-}" = "--uninstall" ]; then
     if [ -e /proc/sys/fs/binfmt_misc/strata ]; then
         printf '%s\n' '-1' | sudo tee /proc/sys/fs/binfmt_misc/strata > /dev/null
     fi
-    sudo rm -f "$BINFMT_CONF" "$LAUNCHER"
+    sudo rm -f "$BINFMT_CONF" "$OLD_BINFMT_CONF" "$LAUNCHER"
     if command -v systemctl >/dev/null 2>&1; then
         sudo systemctl restart systemd-binfmt 2>/dev/null || true
     fi
@@ -45,8 +46,9 @@ exec "$STRATA_BIN" exec "\$@"
 EOF
 sudo chmod 755 "$LAUNCHER"
 
-echo "2/3 Writing persistent binfmt_misc rule -> $BINFMT_CONF"
+echo "2/3 Writing persistent binfmt_misc rule -> $BINFMT_CONF (loads after wine.conf -> higher priority)"
 sudo mkdir -p /etc/binfmt.d
+sudo rm -f "$OLD_BINFMT_CONF"
 printf '%s\n' "$BINFMT_RULE" | sudo tee "$BINFMT_CONF" > /dev/null
 
 echo "3/3 Activating binfmt_misc rule in Linux kernel"
