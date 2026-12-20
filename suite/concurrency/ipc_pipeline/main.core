@@ -1,0 +1,71 @@
+//! STRATA Concurrency Suite C02: Multi-Process Shared-Memory IPC Pipeline
+//! Uses `@must_close` `ipc.create`, `defer ipc.destroy`, `process.fork`/`wait`,
+//! and bounded `ipc.pop_timeout` to stream 2,000 items across OS processes with zero copies.
+
+import std.ipc
+import std.process
+
+@mutate(100)
+@pure
+@no_alloc
+fn transform_item(x: i64) -> i64 {
+    return x * 3 + 1
+}
+
+test "transform_item kills arithmetic mutants" {
+    assert(transform_item(0) == 1)
+    assert(transform_item(10) == 31)
+}
+
+test "2-process shared-memory pipeline transfers 2,000 items with zero loss" {
+    ring = ipc.create(128)
+    defer ipc.destroy(ring)
+    assert(ipc.is_valid(ring) == 1)
+
+    pid = process.fork()
+    if pid == 0 {
+        i = 1
+        loop i <= 2000 {
+            ipc.push(ring, transform_item(i))
+            i = i + 1
+        }
+        exit(0)
+    }
+
+    total = 0
+    count = 0
+    i = 1
+    loop i <= 2000 {
+        v = ipc.pop_timeout(ring, 5000, -1)
+        if v == transform_item(i) {
+            count = count + 1
+            total = total + v
+        }
+        i = i + 1
+    }
+    rc = process.wait(pid)
+    assert(rc == 0)
+    assert(count == 2000)
+    assert(total == 6005000)
+}
+
+ring = ipc.create(128)
+defer ipc.destroy(ring)
+pid = process.fork()
+if pid == 0 {
+    i = 1
+    loop i <= 2000 {
+        ipc.push(ring, transform_item(i))
+        i = i + 1
+    }
+    exit(0)
+}
+total = 0
+i = 1
+loop i <= 2000 {
+    total = total + ipc.pop_timeout(ring, 5000, 0)
+    i = i + 1
+}
+process.wait(pid)
+print("STRATA_IPC_PIPELINE processes=2 items=2000 sum={total}")
+exit(0)
