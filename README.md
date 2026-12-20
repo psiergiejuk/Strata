@@ -96,7 +96,7 @@ test "threshold and SIMD count" {
 
 ---
 
-## Benchmarks (v0.6.1)
+## Benchmarks (v0.6.2)
 
 ### 1. STRATA Performance Suite (`suite/performance/`, Wave 1)
 
@@ -151,7 +151,7 @@ Or run the full toolchain from source (Linux `x86_64`, Python 3.11+):
 
 ---
 
-## Deep Dive: Architecture & Capabilities (v0.6.1)
+## Deep Dive: Architecture & Capabilities (v0.6.2)
 
 Instead of a monolithic compiler making a single leap from abstract syntax to machine code, STRATA lowers `.core` programs through a canonical 5-layer cascade:
 

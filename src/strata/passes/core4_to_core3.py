@@ -1465,20 +1465,23 @@ def lower(ir: dict[str, Any], *, test_mode: bool = False, debug: bool = False, b
                     }
                 )
                 continue
-            if s["node"] == "AssignStmt" and s["value"].get("node") == "TryExpr":
+            if (s["node"] == "AssignStmt" and s["value"].get("node") == "TryExpr") or (
+                s["node"] == "ExprStmt" and s["expr"].get("node") == "TryExpr"
+            ):
                 sp = copy_span(s["span"])
+                try_node = s["value"] if s["node"] == "AssignStmt" else s["expr"]
                 if not cur_ret_type.startswith("Result<"):
                     raise TypeCheckError(
-                        "'?' operator can only be used inside a function returning Result<T, E>",
-                        span=Span.from_dict(s["value"]["span"]),
+                        "'?' operator can only be used inside a function returning Result<T, E> or Option<T>",
+                        span=Span.from_dict(try_node["span"]),
                         layer="core3",
                     )
-                call_l = _lower_expr(s["value"]["expr"], cur_env, fn_sigs, cur_tables)
+                call_l = _lower_expr(try_node["expr"], cur_env, fn_sigs, cur_tables)
                 call_t = call_l.get("type", "")
                 if not call_t.startswith("Result<"):
                     raise TypeCheckError(
-                        f"'?' operator requires a Result<T, E> expression, got '{call_t}'",
-                        span=Span.from_dict(s["value"]["span"]),
+                        f"'?' operator requires a Result<T, E> or Option<T> expression, got '{call_t}'",
+                        span=Span.from_dict(try_node["span"]),
                         layer="core3",
                     )
                 ok_t = _result_ok_type(call_t)
@@ -1504,7 +1507,7 @@ def lower(ir: dict[str, Any], *, test_mode: bool = False, debug: bool = False, b
                     err_then.append(
                         _make_stderr_trace(f"[trace] propagated via '?' at {sp['file']}:{sp['line']} in fn {cur_fn_name}\n", sp)
                     )
-                for d_stmt in reversed(deferred):
+                for d_stmt in reversed(_all_deferred()):
                     err_then.extend(
                         _expand_struct_stmts(
                             [d_stmt],
@@ -1552,18 +1555,19 @@ def lower(ir: dict[str, Any], *, test_mode: bool = False, debug: bool = False, b
                         "else_body": [],
                     }
                 )
-                cur_env[s["name"]] = ok_t
-                res.append(
-                    {
-                        "node": "AssignStmt",
-                        "layer": "core3",
-                        "name": s["name"],
-                        "type": ok_t,
-                        "value": {"node": "VarRef", "layer": "core3", "name": tmp, "type": ok_t, "span": copy_span(sp), "tags": []},
-                        "span": sp,
-                        "tags": copy_tags(s["tags"]),
-                    }
-                )
+                if s["node"] == "AssignStmt":
+                    cur_env[s["name"]] = ok_t
+                    res.append(
+                        {
+                            "node": "AssignStmt",
+                            "layer": "core3",
+                            "name": s["name"],
+                            "type": ok_t,
+                            "value": {"node": "VarRef", "layer": "core3", "name": tmp, "type": ok_t, "span": copy_span(sp), "tags": []},
+                            "span": sp,
+                            "tags": copy_tags(s["tags"]),
+                        }
+                    )
                 continue
             if s["node"] == "DeferStmt":
                 deferred.append(s["stmt"])

@@ -270,3 +270,102 @@ def test_p3_cli_json_errors_and_features_and_lexer():
         tokenize("x = 0x\n", filename="bad_hex.core")
     toks = tokenize("x = 1_000_000\n", filename="dec_sep.core")
     assert any(t.kind == "INT" and t.value == "1000000" for t in toks)
+
+
+# --- v0.6.2: Real-world sdup dogfooding fixes ---
+
+
+def test_v062_standalone_try_expr_and_option_check_json(run_elf, tmp_path: Path):
+    src = (
+        "enum AppErr { Bad }\n"
+        "fn step(x: i64) -> Result<i64, AppErr> {\n"
+        "    if x < 0 { return Err(AppErr.Bad) }\n"
+        "    return Ok(x + 1)\n"
+        "}\n"
+        "fn find_opt(x: i64) -> Option<i64> {\n"
+        "    if x > 0 { return Some(x) }\n"
+        "    return None\n"
+        "}\n"
+        "fn run_flow(x: i64) -> Result<i64, AppErr> {\n"
+        '    defer print("CLEANUP")\n'
+        "    step(x)?\n"
+        "    return Ok(42)\n"
+        "}\n"
+        "out = 0\n"
+        "match run_flow(-1) {\n"
+        "    Ok(v) { out = v }\n"
+        "    Err(e) { out = 99 }\n"
+        "}\n"
+        "print(out)\n"
+        "match run_flow(5) {\n"
+        "    Ok(v) { out = v }\n"
+        "    Err(e) { out = 88 }\n"
+        "}\n"
+        "print(out)\n"
+        "exit(0)\n"
+    )
+    proc = run_elf(compile_to_elf64(src, filename="v062_try.core"), name="v062_try")
+    assert proc.returncode == 0
+    assert proc.stdout.decode("utf-8") == "CLEANUP\n99\nCLEANUP\n42\n"
+
+    src_file = tmp_path / "v062_opt.core"
+    src_file.write_text(src, encoding="utf-8")
+    cp = _run_cli("check", "--json", str(src_file))
+    assert cp.returncode == 0, cp.stdout + cp.stderr
+    data = json.loads(cp.stdout)
+    assert "find_opt" in data["option_functions"]
+    assert "find_opt" not in data["result_functions"]
+    assert "step" in data["result_functions"]
+    assert "run_flow" in data["result_functions"]
+
+
+def test_v062_windows_getcommandlinea_and_syswritebuf_stdout(tmp_path: Path):
+    import shutil
+
+    src = tmp_path / "win_argv_buf.core"
+    src.write_text(
+        "buf msg[16]\n"
+        "msg[0] = 79\n"  # O
+        "msg[1] = 75\n"  # K
+        "msg[2] = 10\n"  # \n
+        "file_write_buf(1, msg, 3)\n"
+        "print(os.argc())\n"
+        "if os.argc() >= 3 {\n"
+        "    a1 = os.argv(1)\n"
+        "    a2 = os.argv(2)\n"
+        "    print(a1)\n"
+        "    print(a2)\n"
+        "}\n"
+        "exit(0)\n",
+        encoding="utf-8",
+    )
+    exe = tmp_path / "win_argv_buf.exe"
+    cp = _run_cli("build", "--target", "windows-x86_64", str(src), "-o", str(exe))
+    assert cp.returncode == 0, cp.stdout + cp.stderr
+    assert exe.exists()
+
+    wine = shutil.which("wine64") or shutil.which("wine")
+    if wine:
+        wine_pfx = tmp_path / "wine_pfx"
+        env = dict(os.environ)
+        env["WINEPREFIX"] = str(wine_pfx)
+        env["WINEDEBUG"] = "-all"
+        env["WINEDLLOVERRIDES"] = "mscoree,mshtml="
+        out_f = tmp_path / "out.txt"
+        err_f = tmp_path / "err.txt"
+        try:
+            with out_f.open("w", encoding="utf-8") as fo, err_f.open("w", encoding="utf-8") as fe:
+                rp = subprocess.run(
+                    [wine, str(exe), "alpha", "hello world"],
+                    env=env,
+                    stdout=fo,
+                    stderr=fe,
+                    check=False,
+                    timeout=30,
+                )
+            assert rp.returncode == 0, err_f.read_text(encoding="utf-8", errors="replace")
+            lines = [ln.strip() for ln in out_f.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+            assert lines == ["OK", "3", "alpha", "hello world"]
+        finally:
+            shutil.rmtree(wine_pfx, ignore_errors=True)
+
