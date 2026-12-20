@@ -36,12 +36,16 @@ Before adding any new feature to STRATA, ask:
 - [x] STRATA Shield v1 (`build --protect` W^X string encryption + `sign` / `verify-sig`)
 - [x] Native Windows x64 PE32+ cross-compilation (`build --target windows-x86_64`, zero LLVM/MinGW, `KERNEL32.dll` IAT, W^X)
 
-### v0.6 (Current) — Type System, Modules, Universal Binary, GUI, IPC & 15-Project Suite
+### v0.6 (Completed) — Type System, Modules, Universal Binary, GUI, IPC & 15-Project Suite
 - [x] `Option<T>` (`Some(v)` / `None` / `match` / `?`, zero-cost dual-register `(rax, rdx)` ABI)
 - [x] Project manifest (`strata.toml`) + project-aware CLI (`strata new` / `build` / `run` / `test` / `verify` / `clean`)
 - [x] Lightweight compile-time resource ownership (`@must_close` handle verification, 0 bytes runtime overhead)
 - [ ] Tuples `(T1, T2)` and explicit numeric casts (`as i64`, `as f64`, `as u8`)
-- [ ] Explicit symbol exports (`pub fn`) and module privacy
+- [x] Explicit symbol exports (`pub fn`), module privacy, collision-free prefixes, and `const`/`enum`/`struct` module exports
+- [x] Whole-program BFS tree-shaking (unreachable functions and unused global `buf`/`table` arenas dropped before codegen)
+- [x] `@target(linux)` / `@target(windows)` conditional compilation + explicit Windows `extern "<DLL>" fn ...` Win64 ABI thunks with dynamic PE32+ IAT
+- [x] Registry-free package manager (`strata.toml [dependencies]` with `path` and `git`+`rev`+`sha256`, `strata fetch`, `strata.lock`)
+- [x] AVX2 `vpbroadcastq` scalar constant RHS in `table.count(col op CONST)` + portable Windows `GetCommandLineA` (`os.argc()`/`os.argv()`)
 - [x] **Platform Abstraction (Linux + Windows x86-64)**:
   - [x] Multi-DLL PE32+ IAT (`KERNEL32.dll`, `USER32.dll`, `GDI32.dll`, selective per-symbol imports)
   - [x] Full Windows x64 runtime parity (`VirtualFree`, string interpolation, `SysWriteSlice`, `SysSleepMs`, `SysMonotonicNs`, file I/O)
@@ -68,7 +72,7 @@ Before adding any new feature to STRATA, ask:
   - [x] `std.process` (direct Linux `pid`, `ppid`, `uid`, `euid`, `gid` via inline `core1`)
   - [x] `std.crypto` (`const_time_eq`, `fnv1a_64`, `djb2`, `xor_checksum`, kernel CSPRNG `random_i64` via `/dev/urandom`; audited FFI for AEAD/Ed25519 still planned)
 
-### v0.7 — Concurrency Engine TODO
+### v0.7 (Current) — Concurrency, Modularity & Registry-Free Packages
 - [x] OS Threads (`thread_spawn` / `thread_join`: Linux `clone` + `futex`, Windows `CreateThread` + `WaitForSingleObject` — zero libc)
 - [x] `std.atomic` (hardware lock-free `lock xadd`, `lock cmpxchg`, `mfence` on Linux + Windows)
 - [x] Subprocess & Multiprocessing (`process.run` on Linux+Windows, `process.fork` / `process.wait`)
