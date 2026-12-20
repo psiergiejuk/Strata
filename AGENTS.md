@@ -22,7 +22,7 @@ You are working with **STRATA**, a layered native programming system (`Core 4 â†
   - OS Threads, Hardware Atomics & Subprocess: `examples/concurrency_demo.core`
   - Lock-Free Shared Memory IPC (`std.ipc`, `@must_close`, `pop_timeout`, `fork` + threads): `examples/ipc_demo.core`
   - Zero-libc HTTP server: `examples/http_server.core`
-  - Zero-Python Native Toolchain: `compiler/stratac.core` (Stage 2 self-hosted compiler: Linux ELF64 + Windows PE32+), `tools/strata_exec.core` (15 KB SUEF v1 loader/inspector), `tools/strata_pack.core` (21 KB SUEF v1 packer + HMAC-SHA256 signer/verifier)
+  - Zero-Python Native Toolchain: `compiler/stratac.core` (Stage 2 self-hosted compiler: Linux ELF64 + Windows PE32+), `tools/strata_exec.core` (~13 KB SUEF v1 loader/inspector), `tools/strata_pack.core` (~19 KB SUEF v1 packer + HMAC-SHA256 signer/verifier)
   - **15-Project STRATA Suite (`suite/`, all with `strata.toml`, `@mutate(100)`, W^X & CI-verified)**:
     - Performance (`python3 suite/run_suite.py`): `suite/performance/{matmul,soa_vs_aos,hash_table,sorting,memory_bw}/`
     - Applications & Concurrency: `suite/applications/{csv_analytics,log_analyzer,mini_kv_db}/`, `suite/concurrency/{thread_pool,ipc_pipeline}/`
@@ -39,4 +39,13 @@ You are working with **STRATA**, a layered native programming system (`Core 4 â†
    - Linux ELF64: `./strata build <file.core> -o app`
    - Windows PE32+: `./strata build --target windows-x86_64 <file.core> -o app.exe`
    - 1-file SUEF v1 Universal Binary: `./strata build --target universal-x86_64 <file.core> -o app.exe` (`./strata inspect --json app.exe`, `./strata exec app.exe`).
-7. Use `./strata xray --json <file.core>` to verify AVX2 SIMD vectorization, Optimizer v1.1 transformations, and zero-cost `Result` Error Flow.
+7. Use `./strata xray --json <file.core>` to verify AVX2 SIMD vectorization, Optimizer v1.2 transformations, and zero-cost `Result` Error Flow.
+
+## Common Syntax Traps (Avoid These)
+
+- **`match` uses braces without `=>` or commas:** write `Ok(v) { ... }`, `Some(v) { ... }`, `case 25 { ... }`, `else { ... }` (never `=>`).
+- **No `%` modulo operator:** compute remainders with `x - (x / d) * d` or bitmasks (`x & (pow2 - 1)`).
+- **`table.count(...)` supports only `>`, `<`, and `==`** (not `>=`, `<=`, or `!=`). Scalar constants must fit signed `i64`.
+- **`?` only wraps function calls** (`foo()?` / `mod.foo()?`), not variables (`m?`), and cannot mix `Option<T>` with `Result<T, E>`.
+- **Avoid passing inline sub-slices (`buf[a..b]`) directly into arbitrary expressions** (use named `sl = buf[a..b]` bindings where supported).
+- **Stage 2 `stratac` is a subset native compiler:** prefer `./strata` for full v0.7 feature parity; when invoking `stratac` directly, pass `--windows` (not `--win`) and put flags before `<input.core> <output_bin>`.

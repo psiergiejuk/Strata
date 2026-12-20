@@ -14,8 +14,16 @@ Before writing `.core` code, run:
 ```
 
 Only use features marked `true` in that JSON output. Notably:
-- **Supported:** `fn`, `struct` (SROA), `enum`, `Result<T, E>`, `Ok`/`Err`, `?`, `match`, `table` (SoA/AoS), `buf`, `[]u8` slices, `for i in a..b`, `loop`, `defer`, `print("x={x}")`, `@no_alloc`, `@no_io`, `@no_syscall`, `@pure`, native `test`/`assert`/`with mock`, language-level `@mutate` / `@mutate(N)` contracts + `strata mutate`, `///`/`//!` doc-comments + doctests, `table.count`/`sum`/`min`/`max`/`filter().sum()`, inline `@arch(x86_64) core1 fn`, OS threads (`thread_spawn`/`thread_join`), hardware atomics (`std.atomic`), subprocess/fork (`std.process`), zero-libc GUI + headless UI testing + JSON `ui.dump()` (`std.ui`), and 1-file Linux+Windows SUEF v1 universal binaries (`--target universal-x86_64`).
-- **Not yet supported (do NOT generate):** `generics`, `Option<T>`, `tuples`, `closures`, `async`/`await`, semicolons `;`, garbage collection, implicit `malloc`.
+- **Supported:** `fn`, `pub fn` (module exports + whole-program BFS tree-shaking), `struct` (SROA), `enum`, `Option<T>` (`Some`/`None`), `Result<T, E>`, `Ok`/`Err`, `?` (including standalone `foo()?`), `match`, `table` (SoA/AoS), `buf`, `[]u8` slices, `for i in a..b`, `loop`, `defer`, `print("x={x}")`, `@no_alloc`, `@no_io`, `@no_syscall`, `@pure`, `@must_close`, `@target(linux|windows)`, `extern "<DLL>" fn ...`, `strata.toml` (`[dependencies]` + `strata fetch` / `strata.lock`), native `test`/`assert`/`with mock`, language-level `@mutate` / `@mutate(N)` contracts + `strata mutate`, `///`/`//!` doc-comments + doctests, `table.count`/`sum`/`min`/`max`/`filter().sum()`, inline `@arch(x86_64) core1 fn`, OS threads (`thread_spawn`/`thread_join`), hardware atomics (`std.atomic`), subprocess/fork (`std.process`), zero-libc GUI + headless UI testing + JSON `ui.dump()` (`std.ui`), and 1-file Linux+Windows SUEF v1 universal binaries (`--target universal-x86_64`).
+- **Not yet supported (do NOT generate):** `generics`, `tuples`, `closures`, `async`/`await`, semicolons `;`, modulo `%`, garbage collection, implicit `malloc`.
+
+### Common Syntax Traps
+
+- `match` arms take **no `=>` and no commas**: write `Ok(v) { ... }`, `Some(v) { ... }`, `case 25 { ... }`, `else { ... }`.
+- No `%` operator: use `x - (x / d) * d` or bitmasks (`x & (pow2 - 1)`).
+- `table.count(col op rhs)` supports only `>`, `<`, and `==` (not `>=`, `<=`, or `!=`), with signed `i64` constant RHS.
+- `?` only wraps calls (`foo()?` / `mod.foo()?`), not variables, and cannot mix `Option<T>` with `Result<T, E>`.
+- `stratac` (Stage 2) accepts `--windows` (not `--win`) before `<input.core> <output_bin>` and does not yet have full Stage 0 parity.
 
 ## 2. Syntax Quick Reference
 
@@ -81,7 +89,7 @@ test "compute works" {
 - **`defer`**: schedule cleanup (`defer file_close(fd)`, `defer ipc.destroy(ring)`) immediately after acquiring a resource. Works in `fn`, top-level, and `test "..."` blocks; runs LIFO on `return` and `exit`.
 - **`@must_close`**: annotate handle-producing functions (`@must_close fn open_res() -> i64`); the compiler enforces at compile time (`E2002`) that every acquired handle is closed (`defer`/cleanup) or returned.
 - **`Option<T>` & `Result<T, E>`**: zero-cost dual-register `(rax, rdx)` ABI (`Some(v)`/`None` and `Ok(v)`/`Err(e)`), `match`, and `?` propagation (`must_use` enforced at compile time, 0 B heap).
-- **`strata.toml` projects**: run `strata check --json`, `strata test --json`, `strata verify --json`, `strata build --json`, `strata clean --json` with zero file arguments. See the 15 verified reference projects in `suite/` (`performance/`, `applications/`, `concurrency/`, `platform/`, `quality/`, `gui/`, `toolchain/`).
+- **`strata.toml` projects**: run `strata fetch --json`, `strata check --json`, `strata test --json`, `strata verify --json`, `strata build --json`, `strata clean --json` with zero file arguments. See the 15 verified reference projects in `suite/` (`performance/`, `applications/`, `concurrency/`, `platform/`, `quality/`, `gui/`, `toolchain/`).
 
 ## 4. Verification Loop (Mandatory)
 
