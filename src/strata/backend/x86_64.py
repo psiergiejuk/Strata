@@ -372,10 +372,17 @@ def encode_avx2_load_ymm(ymm: int, addr: str) -> bytes:
     return bytes([0xC4, vex1, 0x7E, 0x6F, modrm])
 
 
+def encode_avx2_broadcast_ymm2() -> bytes:
+    """Encode `vpbroadcastq ymm2, qword ptr [r9]` (C4 C2 7D 59 11)."""
+    return bytes.fromhex("c4c27d5911")
+
+
 def encode_avx2_cmp_ymm(op: str) -> bytes:
-    """Encode `vpcmpgtq ymm1, ymm1, ymm2` ('>') or `vpcmpeqq ymm1, ymm1, ymm2` ('==')."""
+    """Encode `vpcmpgtq ymm1, ymm1, ymm2` ('>'), `vpcmpgtq ymm1, ymm2, ymm1` ('<'), or `vpcmpeqq ymm1, ymm1, ymm2` ('==')."""
     if op == ">":
         return bytes.fromhex("c4e27537ca")
+    if op == "<":
+        return bytes.fromhex("c4e26d37c9")
     if op == "==":
         return bytes.fromhex("c4e27529ca")
     raise ValueError(f"Unsupported AVX2 compare op: {op}")

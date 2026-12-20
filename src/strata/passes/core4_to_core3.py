@@ -193,7 +193,26 @@ def _lower_expr(
         }
     if kind == "TableCount":
         tname = expr["table"]
-        lf, rf = expr["left_field"], expr["right_field"]
+        lf = expr["left_field"]
+        if "right_const" in expr:
+            if tname not in tables or lf not in tables[tname]:
+                raise TypeCheckError(
+                    f"Invalid table.count() column '{tname}.{lf}'",
+                    span=Span.from_dict(expr["span"]),
+                    layer="core4",
+                )
+            return {
+                "node": "TableCount",
+                "layer": "core3",
+                "table": tname,
+                "left_field": lf,
+                "op": expr["op"],
+                "right_const": expr["right_const"],
+                "type": "i64",
+                "span": copy_span(expr["span"]),
+                "tags": copy_tags(expr["tags"]),
+            }
+        rf = expr["right_field"]
         if tname not in tables or lf not in tables[tname] or rf not in tables[tname]:
             raise TypeCheckError(
                 f"Invalid table.count() columns '{tname}.{lf}', '{tname}.{rf}'",

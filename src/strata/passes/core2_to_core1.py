@@ -679,16 +679,21 @@ def _emit_expr(
         assert state is not None
         simd = expr["simd"]
         state.simd_diagnostics.append(copy.deepcopy(simd))
-        l_off, r_off, op = expr["left_offset"], expr["right_offset"], expr["op"]
-        if op == "<":
+        has_const = "right_const" in expr
+        l_off = expr["left_offset"]
+        op = expr["op"]
+        right_const = int(expr["right_const"]) if has_const else 0
+        r_off = 0 if has_const else expr["right_offset"]
+        if not has_const and op == "<":
             l_off, r_off, op = r_off, l_off, ">"
 
         _emit_load_table_base(expr["table"], "r8", var_regs, span, tags, instructions)
-        instructions.append({"node": "MovReg", "layer": "core1", "dst": "r9", "src": "r8", "span": copy_span(span), "tags": copy_tags(tags)})
+        if not has_const:
+            instructions.append({"node": "MovReg", "layer": "core1", "dst": "r9", "src": "r8", "span": copy_span(span), "tags": copy_tags(tags)})
         if l_off > 0:
             instructions.append({"node": "MovImm", "layer": "core1", "dst": "r10", "value": l_off, "span": copy_span(span), "tags": copy_tags(tags)})
             instructions.append({"node": "AddReg", "layer": "core1", "dst": "r8", "src": "r10", "span": copy_span(span), "tags": copy_tags(tags)})
-        if r_off > 0:
+        if not has_const and r_off > 0:
             instructions.append({"node": "MovImm", "layer": "core1", "dst": "r10", "value": r_off, "span": copy_span(span), "tags": copy_tags(tags)})
             instructions.append({"node": "AddReg", "layer": "core1", "dst": "r9", "src": "r10", "span": copy_span(span), "tags": copy_tags(tags)})
 
@@ -697,6 +702,17 @@ def _emit_expr(
         if vec_iters > 0:
             lid = state.next_id()
             loop_lbl = f".L_simd_cnt_{lid}"
+            if has_const:
+                c_lbl = f".rodata.simd_c_{len(state.rodata)}"
+                state.rodata.append(
+                    {
+                        "label": c_lbl,
+                        "bytes": right_const.to_bytes(8, "little", signed=True).hex(),
+                        "span": copy_span(span),
+                    }
+                )
+                instructions.append({"node": "MovSym", "layer": "core1", "dst": "r9", "symbol": c_lbl, "span": copy_span(span), "tags": copy_tags(tags)})
+                instructions.append({"node": "Avx2BroadcastYmm2", "layer": "core1", "span": copy_span(span), "tags": copy_tags(tags)})
             instructions.extend(
                 [
                     {"node": "Avx2ZeroYmm0", "layer": "core1", "span": copy_span(span), "tags": copy_tags(tags)},
@@ -704,11 +720,21 @@ def _emit_expr(
                     {"node": "MovImm", "layer": "core1", "dst": "r11", "value": 0, "span": copy_span(span), "tags": copy_tags(tags)},
                     {"node": "Label", "layer": "core1", "name": loop_lbl, "span": copy_span(span), "tags": copy_tags(tags)},
                     {"node": "Avx2LoadYmm", "layer": "core1", "ymm": 1, "addr": "r8", "span": copy_span(span), "tags": copy_tags(tags)},
-                    {"node": "Avx2LoadYmm", "layer": "core1", "ymm": 2, "addr": "r9", "span": copy_span(span), "tags": copy_tags(tags)},
+                ]
+            )
+            if not has_const:
+                instructions.append({"node": "Avx2LoadYmm", "layer": "core1", "ymm": 2, "addr": "r9", "span": copy_span(span), "tags": copy_tags(tags)})
+            instructions.extend(
+                [
                     {"node": "Avx2CmpYmm", "layer": "core1", "op": op, "span": copy_span(span), "tags": copy_tags(tags)},
                     {"node": "Avx2SubYmm0", "layer": "core1", "span": copy_span(span), "tags": copy_tags(tags)},
                     {"node": "AddImm", "layer": "core1", "dst": "r8", "imm": 32, "span": copy_span(span), "tags": copy_tags(tags)},
-                    {"node": "AddImm", "layer": "core1", "dst": "r9", "imm": 32, "span": copy_span(span), "tags": copy_tags(tags)},
+                ]
+            )
+            if not has_const:
+                instructions.append({"node": "AddImm", "layer": "core1", "dst": "r9", "imm": 32, "span": copy_span(span), "tags": copy_tags(tags)})
+            instructions.extend(
+                [
                     {"node": "SubImm", "layer": "core1", "dst": "r10", "imm": 1, "span": copy_span(span), "tags": copy_tags(tags)},
                     {"node": "CmpReg", "layer": "core1", "left": "r10", "right": "r11", "span": copy_span(span), "tags": copy_tags(tags)},
                     {"node": "Jcc", "layer": "core1", "cond": "jne", "target": loop_lbl, "span": copy_span(span), "tags": copy_tags(tags)},
@@ -731,13 +757,22 @@ def _emit_expr(
                     {"node": "MovImm", "layer": "core1", "dst": "r11", "value": 0, "span": copy_span(span), "tags": copy_tags(tags)},
                     {"node": "Label", "layer": "core1", "name": t_loop, "span": copy_span(span), "tags": copy_tags(tags)},
                     {"node": "LoadMem64", "layer": "core1", "dst": "rcx", "addr": "r8", "span": copy_span(span), "tags": copy_tags(tags)},
-                    {"node": "LoadMem64", "layer": "core1", "dst": "rdx", "addr": "r9", "span": copy_span(span), "tags": copy_tags(tags)},
+                    (
+                        {"node": "MovImm", "layer": "core1", "dst": "rdx", "value": right_const, "span": copy_span(span), "tags": copy_tags(tags)}
+                        if has_const
+                        else {"node": "LoadMem64", "layer": "core1", "dst": "rdx", "addr": "r9", "span": copy_span(span), "tags": copy_tags(tags)}
+                    ),
                     {"node": "CmpReg", "layer": "core1", "left": "rcx", "right": "rdx", "span": copy_span(span), "tags": copy_tags(tags)},
                     {"node": "Jcc", "layer": "core1", "cond": inv_jcc, "target": t_skip, "span": copy_span(span), "tags": copy_tags(tags)},
                     {"node": "AddImm", "layer": "core1", "dst": "rax", "imm": 1, "span": copy_span(span), "tags": copy_tags(tags)},
                     {"node": "Label", "layer": "core1", "name": t_skip, "span": copy_span(span), "tags": copy_tags(tags)},
                     {"node": "AddImm", "layer": "core1", "dst": "r8", "imm": step, "span": copy_span(span), "tags": copy_tags(tags)},
-                    {"node": "AddImm", "layer": "core1", "dst": "r9", "imm": step, "span": copy_span(span), "tags": copy_tags(tags)},
+                ]
+            )
+            if not has_const:
+                instructions.append({"node": "AddImm", "layer": "core1", "dst": "r9", "imm": step, "span": copy_span(span), "tags": copy_tags(tags)})
+            instructions.extend(
+                [
                     {"node": "SubImm", "layer": "core1", "dst": "r10", "imm": 1, "span": copy_span(span), "tags": copy_tags(tags)},
                     {"node": "CmpReg", "layer": "core1", "left": "r10", "right": "r11", "span": copy_span(span), "tags": copy_tags(tags)},
                     {"node": "Jcc", "layer": "core1", "cond": "jne", "target": t_loop, "span": copy_span(span), "tags": copy_tags(tags)},

@@ -369,3 +369,40 @@ def test_v062_windows_getcommandlinea_and_syswritebuf_stdout(tmp_path: Path):
         finally:
             shutil.rmtree(wine_pfx, ignore_errors=True)
 
+
+def test_table_count_scalar_rhs_avx2_and_tail(run_elf):
+    # 19 rows = 4 AVX2 iterations (16 rows) + 3 scalar tail rows!
+    src = (
+        "table files[19] {\n"
+        "    read_ok: i64\n"
+        "    delta: i64\n"
+        "}\n"
+        "i = 0\n"
+        "loop i < 19 {\n"
+        "    files.read_ok[i] = i & 1\n"
+        "    files.delta[i] = i - 10\n"
+        "    i = i + 1\n"
+        "}\n"
+        "c_eq = files.count(read_ok == 1)\n"
+        "c_gt = files.count(delta > 2)\n"
+        "c_lt = files.count(delta < -5)\n"
+        "print(c_eq)\n"
+        "print(c_gt)\n"
+        "print(c_lt)\n"
+        "exit(0)\n"
+    )
+    layers = compile_all_layers(src, filename="table_count_const.core")
+    simd_diags = layers["core1"].get("simd_diagnostics", [])
+    assert len(simd_diags) == 3
+    assert all(d["vectorized"] for d in simd_diags)
+    assert any(i["node"] == "Avx2BroadcastYmm2" for i in layers["core1"]["instructions"])
+
+    proc = run_elf(compile_to_elf64(src, filename="table_count_const.core"), name="table_count_const")
+    assert proc.returncode == 0
+    # i in 0..18:
+    # read_ok == 1: odd i = 1,3,5,7,9,11,13,15,17 -> 9
+    # delta > 2: i - 10 > 2 => i >= 13 (13..18) -> 6
+    # delta < -5: i - 10 < -5 => i <= 4 (0..4) -> 5
+    assert proc.stdout.decode("utf-8").strip().splitlines() == ["9", "6", "5"]
+
+

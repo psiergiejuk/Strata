@@ -44,11 +44,13 @@ def _fmt_expr(expr: dict[str, Any], *, typed_const: bool = False) -> str:
     if kind == "SoALoad":
         return f"{expr['table']}[+{expr['col_offset']} + {_fmt_expr(expr['index'])}*8]"
     if kind == "TableCount":
-        return f"{expr['table']}.count({expr['left_field']} {expr['op']} {expr['right_field']})"
+        rhs = expr["right_const"] if "right_const" in expr else expr["right_field"]
+        return f"{expr['table']}.count({expr['left_field']} {expr['op']} {rhs})"
     if kind == "TableSum":
         return f"{expr['table']}.sum({expr['field']})"
     if kind == "SoACount":
-        return f"soa_count({expr['table']}, +{expr['left_offset']} {expr['op']} +{expr['right_offset']}, rows={expr['rows']})"
+        rhs = expr["right_const"] if "right_const" in expr else f"+{expr['right_offset']}"
+        return f"soa_count({expr['table']}, +{expr['left_offset']} {expr['op']} {rhs}, rows={expr['rows']})"
     if kind == "SoASum":
         return f"soa_sum({expr['table']}, +{expr['col_offset']}, rows={expr['rows']})"
     return kind
@@ -219,6 +221,8 @@ def render_layer(ir: dict[str, Any]) -> str:
                 text = "ymm0 = 0 (vpxor)"
             elif kind == "Avx2LoadYmm":
                 text = f"ymm{inst['ymm']} = ymmword [{inst['addr']}]"
+            elif kind == "Avx2BroadcastYmm2":
+                text = "ymm2 = broadcast64([r9])"
             elif kind == "Avx2CmpYmm":
                 text = f"ymm1 = (ymm1 {inst['op']} ymm2)"
             elif kind == "Avx2SubYmm0":
