@@ -442,3 +442,161 @@ You can also run mutation testing across an entire file from the CLI:
 ```
 
 Any **surviving mutant** pinpoints an exact `file:line:col` boundary condition that your tests did not cover yet — with **0 bytes** added to production binaries.
+
+
+---
+
+## 17. Project Workflow (`strata.toml`) & Unified JSON Protocol
+
+Instead of passing file paths and target flags on every command, STRATA supports a zero-dependency project manifest (`strata.toml`):
+
+```bash
+./strata new my_app
+cd my_app
+strata test --json
+strata build --json
+strata run
+strata verify --json
+strata clean --json
+```
+
+A generated `strata.toml`:
+
+```toml
+[project]
+name = "my_app"
+version = "0.1.0"
+entry = "main.core"
+
+[build]
+target = "universal-x86_64"   # linux-x86_64 | windows-x86_64 | universal-x86_64 | all
+output_dir = "build"
+protect = false
+debug = false
+
+[quality]
+min_mutate_score = 100
+```
+
+Every CLI command (`check`, `build`, `test`, `verify`, `mutate`, `bench`, `xray`, `inspect`, `sign`, `verify-sig`, `clean`) supports `--json` and emits the unified **STRATA JSON Protocol** (`schema_version: "1.0"`, `ok`, `command`, and stable error codes `E1001`–`E4001`).
+
+---
+
+## 18. Zero-Cost `Option<T>` & `@must_close` Resource Ownership
+
+STRATA distinguishes **absence of a value** (`Option<T>`) from **typed errors** (`Result<T, E>`), both using the same zero-cost dual-register ABI `(rax, rdx)` with 0 bytes of heap allocation:
+
+```strata
+fn find_even(x: i64) -> Option<i64> {
+    if (x & 1) == 0 {
+        return Some(x / 2)
+    }
+    return None
+}
+
+fn double_even(x: i64) -> Option<i64> {
+    half = find_even(x)?
+    return Some(half * 4)
+}
+
+match double_even(10) {
+    Some(v) { print("found={v}") }
+    None { print("missing") }
+}
+```
+
+For OS/memory handles (shared memory rings, database handles, file descriptors), annotate the producer with **`@must_close`**. The compiler verifies at compile time (0 bytes runtime overhead) that every acquired handle is either closed (via `defer` or a cleanup call) or returned to the caller — otherwise compilation fails with `E2002`:
+
+```strata
+@must_close
+@no_alloc
+fn db_open() -> i64 {
+    return 1
+}
+
+fn use_db() -> i64 {
+    db = db_open()
+    defer db_close(db)   # Required! Omitting this fails at compile time with E2002.
+    return 0
+}
+```
+
+See [suite/applications/mini_kv_db/main.core](../suite/applications/mini_kv_db/main.core) and [suite/quality/contract_fortress/main.core](../suite/quality/contract_fortress/main.core) for full verified examples.
+
+---
+
+## 19. Hardened Lock-Free Shared Memory IPC (`std.ipc`)
+
+`std.ipc` provides a 64-byte cache-line-padded lock-free ring buffer (`MAP_SHARED` on Linux, `CreateFileMappingA`/`MapViewOfFile` on Windows) with zero kernel copies on the fast path, `@must_close` leak checking, hybrid spin+sleep (~0% idle CPU), `pop_timeout`, and `close` wakeup:
+
+```strata
+import std.ipc
+import std.process
+
+ring = ipc.create(128)
+defer ipc.destroy(ring)
+
+pid = process.fork()
+if pid == 0 {
+    for i in 1..2001 {
+        ipc.push(ring, i)
+    }
+    exit(0)
+}
+total = 0
+for i in 1..2001 {
+    total = total + ipc.pop_timeout(ring, 5000, 0)
+}
+process.wait(pid)
+print("total={total}")
+exit(0)
+```
+
+See [examples/ipc_demo.core](../examples/ipc_demo.core) and [suite/concurrency/ipc_pipeline/main.core](../suite/concurrency/ipc_pipeline/main.core).
+
+---
+
+## 20. Zero-Python Native Toolchain & Optimizer v1.1
+
+STRATA ships a **100% pure-STRATA, zero-Python binary toolchain** compiled by the self-hosting Stage 2 compiler:
+
+| Tool | Source | Size | Capability |
+|---|---|---:|---|
+| `stratac` | [compiler/stratac.core](../compiler/stratac.core) | ~121 KB | Self-hosting Stage 2 compiler (`Stage 2 == Stage 3` bit-for-bit): W^X Linux ELF64 + W^X Windows PE32+ (`--target windows-x86_64`), `core1 fn`, `enum`, `Result`/`?`, AVX2 SIMD, SHM IPC, OS threads, `--xray`, `--json` |
+| `strata-exec` | [tools/strata_exec.core](../tools/strata_exec.core) | 15 KB | Zero-Python SUEF v1 loader (`memfd_create` + `execveat`, **50.6× faster** than Python) + FIPS 180-4 SHA-256 + `--inspect` JSON |
+| `strata-pack` | [tools/strata_pack.core](../tools/strata_pack.core) | 21 KB | Streaming SUEF v1 packer (byte-identical to Python) + RFC 4231 HMAC-SHA256 `sign` / `verify-sig` |
+
+The compiler also includes **Optimizer v1.1** (`src/strata/passes/optimizer.py`, automatically disabled under `-g` debug):
+- **Core 2 → Core 2:** Constant Folding & Propagation, Algebraic Simplification, Strength Reduction (`* 2^k → << k`), Dead Code Elimination, and Direct + Additive Tail Call Optimization (TCO).
+- **Core 1 → Core 1:** `push/pop` folding, `CmpImm` (`cmp reg, imm8`), frame-pointer omission, and base-case shrink-wrapping.
+
+---
+
+## 21. The 15-Project STRATA Suite (`suite/`)
+
+The repository includes a **15-project verified suite** organized in 3 waves — every single project has a `strata.toml`, `@mutate(100)` contracts, W^X verification, reproducible SHA-256, and CI coverage:
+
+### Wave 1 — Performance & Memory (`suite/performance/`, with C `-O0/-O2` & Rust `-O` references)
+Run all 5 benchmarks and regenerate `suite/reports/latest.json`:
+```bash
+python3 suite/run_suite.py
+```
+1. **[matmul](../suite/performance/matmul/main.core)** — 192×192 cache-tiled (16×16) matrix multiplication.
+2. **[soa_vs_aos](../suite/performance/soa_vs_aos/main.core)** — 2M-row columnar SoA with AVX2 SIMD (`count` + `sum`).
+3. **[hash_table](../suite/performance/hash_table/main.core)** — zero-malloc 131K-slot open-addressing hash table returning `Option<i64>`.
+4. **[sorting](../suite/performance/sorting/main.core)** — iterative in-place Heapsort on 200K `i64` elements (within ~4% of `rustc -O`).
+5. **[memory_bw](../suite/performance/memory_bw/main.core)** — L1 (16 KB) vs L2 (256 KB) vs RAM (8 MB) streaming throughput.
+
+### Wave 2 — Applications & Concurrency (`suite/applications/`, `suite/concurrency/`)
+6. **[csv_analytics](../suite/applications/csv_analytics/main.core)** — zero-malloc CSV parser + SoA AVX2 aggregations + category grouping.
+7. **[log_analyzer](../suite/applications/log_analyzer/main.core)** — structured log severity classifier (`enum Level`).
+8. **[mini_kv_db](../suite/applications/mini_kv_db/main.core)** — arena KV engine with `Option<i64>`, `@must_close`, `defer`, and tombstone deletes.
+9. **[thread_pool](../suite/concurrency/thread_pool/main.core)** — 4 OS threads + lock-free `std.atomic` fan-out over 40,000 items.
+10. **[ipc_pipeline](../suite/concurrency/ipc_pipeline/main.core)** — 2-process `fork`/`wait` + `@must_close` `std.ipc` ring buffer pipeline.
+
+### Wave 3 — Platform, Quality, GUI & Agent (`suite/platform/`, `suite/quality/`, `suite/gui/`, `suite/toolchain/`)
+11. **[universal_cli](../suite/platform/universal_cli/main.core)** — 1-file SUEF v1 Linux+Windows CLI built via `strata.toml`.
+12. **[json_fuzz](../suite/quality/json_fuzz/main.core)** — zero-malloc JSON structural validator + 200 deterministic fuzz inputs.
+13. **[contract_fortress](../suite/quality/contract_fortress/main.core)** — `@pure`, `@no_alloc`, `@no_io`, `@no_syscall`, `@must_close`, `defer`, `Result`/`?`, `with mock`, `@mutate(100)`.
+14. **[notes_app](../suite/gui/notes_app/main.core)** — universal GUI project with headless UI layout/input/pixel tests + JSON `ui.dump()`.
+15. **[agent_challenge](../suite/toolchain/agent_challenge/main.core)** — full end-to-end AI agent JSON Protocol verification (`check` → `test` → `verify` → `xray` → `build` SUEF → `inspect` → `exec` → `clean`).
