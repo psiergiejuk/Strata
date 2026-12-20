@@ -65,11 +65,11 @@ def build_all() -> None:
         _run_cmd(["gcc", "-O2", str(BENCH_DIR / "fib35.c"), "-o", str(BIN_DIR / "fib_c_O2")])
         _run_cmd(["gcc", "-O2", str(BENCH_DIR / "file_io.c"), "-o", str(BIN_DIR / "fio_c_O2")])
 
-    # Rust (rustc -O)
+    # Rust (rustc -O -C strip=symbols)
     if shutil.which("rustc"):
-        _run_cmd(["rustc", "-O", str(BENCH_DIR / "soa_table.rs"), "-o", str(BIN_DIR / "soa_rust")])
-        _run_cmd(["rustc", "-O", str(BENCH_DIR / "fib35.rs"), "-o", str(BIN_DIR / "fib_rust")])
-        _run_cmd(["rustc", "-O", str(BENCH_DIR / "file_io.rs"), "-o", str(BIN_DIR / "fio_rust")])
+        _run_cmd(["rustc", "-O", "-C", "strip=symbols", str(BENCH_DIR / "soa_table.rs"), "-o", str(BIN_DIR / "soa_rust")])
+        _run_cmd(["rustc", "-O", "-C", "strip=symbols", str(BENCH_DIR / "fib35.rs"), "-o", str(BIN_DIR / "fib_rust")])
+        _run_cmd(["rustc", "-O", "-C", "strip=symbols", str(BENCH_DIR / "file_io.rs"), "-o", str(BIN_DIR / "fio_rust")])
 
     # Java (javac)
     if shutil.which("javac") and shutil.which("java"):
