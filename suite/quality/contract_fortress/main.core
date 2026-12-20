@@ -1,0 +1,103 @@
+//! STRATA Quality Suite Q08: Contract Fortress
+//! Verifies @pure, @no_alloc, @no_io, @no_syscall, @must_close, defer, Result/?,
+//! Option<T>, with mock, and @mutate(100) together in one project.
+
+enum RiskErr {
+    NegativeInput
+    LimitExceeded
+}
+
+@pure
+@no_alloc
+@no_io
+@no_syscall
+@mutate(100)
+fn risk_score(load: i64, limit: i64) -> i64 {
+    if load <= 0 {
+        return -1
+    }
+    if load > limit {
+        return 100
+    }
+    return (load * 90) / limit + 5
+}
+
+@must_close
+@no_alloc
+fn acquire_session(id: i64) -> i64 {
+    return id + 1000
+}
+
+@no_alloc
+fn close_session(h: i64) -> i64 {
+    return h - 1000
+}
+
+@no_alloc
+fn evaluate_tx(load: i64, limit: i64) -> Result<i64, i64> {
+    if load < 0 {
+        return Err(RiskErr.NegativeInput)
+    }
+    s = risk_score(load, limit)
+    if s >= 100 {
+        return Err(RiskErr.LimitExceeded)
+    }
+    return Ok(s)
+}
+
+@no_alloc
+fn run_guarded(id: i64, load: i64, limit: i64) -> Result<i64, i64> {
+    sess = acquire_session(id)
+    defer close_session(sess)
+    score = evaluate_tx(load, limit)?
+    return Ok(score + id)
+}
+
+fn mock_limit() -> i64 {
+    return 50
+}
+
+fn real_limit() -> i64 {
+    return 100
+}
+
+fn check_default(load: i64) -> i64 {
+    return risk_score(load, real_limit())
+}
+
+test "risk_score kills all boundary and arithmetic mutants" {
+    assert(risk_score(-1, 100) == -1)
+    assert(risk_score(0, 100) == -1)
+    assert(risk_score(50, 100) == 50)
+    assert(risk_score(100, 100) == 95)
+    assert(risk_score(120, 100) == 100)
+}
+
+test "guarded session propagates Result errors and supports compile-time mocking" {
+    ok_v = 0
+    match run_guarded(7, 40, 100) {
+        Ok(v) { ok_v = v }
+        Err(e) { ok_v = -1 }
+    }
+    assert(ok_v == 48)
+
+    err_v = -1
+    match run_guarded(7, -5, 100) {
+        Ok(v) { err_v = 0 }
+        Err(e) { err_v = e }
+    }
+    assert(err_v == RiskErr.NegativeInput)
+
+    with mock real_limit = mock_limit {
+        assert(check_default(25) == 50)
+    }
+    assert(check_default(25) == 27)
+}
+
+res_val = 0
+match run_guarded(5, 30, 100) {
+    Ok(v) { res_val = v }
+    Err(e) { res_val = -1 }
+}
+print("STRATA_CONTRACT_FORTRESS score={res_val}")
+exit(0)

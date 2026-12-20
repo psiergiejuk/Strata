@@ -1542,7 +1542,7 @@ def lower(ir: dict[str, Any], *, test_mode: bool = False, debug: bool = False, b
             if s["node"] == "ReturnStmt" and deferred:
                 sp = copy_span(s["span"])
                 lowered_val = _lower_expr(s["value"], cur_env, fn_sigs, cur_tables)
-                if lowered_val.get("type") != "[]u8":
+                if lowered_val.get("type") != "[]u8" and not str(lowered_val.get("type", "")).startswith("Result<"):
                     cur_env["__defer_ret"] = lowered_val["type"]
                     res.append(
                         {

@@ -1,0 +1,69 @@
+//! STRATA Toolchain Suite T08: Agent-Assisted Coding Challenge Project
+//! Exercises the complete AI Agent JSON Protocol loop:
+//!   strata features -> check --json -> test --json (@mutate(100)) -> verify --json
+//!   -> xray --json (AVX2 SIMD + Result) -> build --json (SUEF v1) -> inspect --json.
+
+table readings[128] @layout(SoA) {
+    value: i64
+    threshold: i64
+}
+
+enum SensorErr {
+    InvalidCount
+}
+
+@mutate(100)
+@pure
+@no_alloc
+fn normalize_reading(raw: i64, offset: i64) -> i64 {
+    v = raw + offset
+    if v < 0 {
+        return -1
+    }
+    return v + 1
+}
+
+@no_alloc
+fn fill_batch(n: i64) -> Result<i64, i64> {
+    if n <= 0 or n > 128 {
+        return Err(SensorErr.InvalidCount)
+    }
+    i = 0
+    loop i < n {
+        readings.value[i] = normalize_reading(i * 2 - 10, 5)
+        readings.threshold[i] = 50
+        i = i + 1
+    }
+    return Ok(n)
+}
+
+test "normalize_reading kills all mutants" {
+    assert(normalize_reading(-10, 5) == -1)
+    assert(normalize_reading(-5, 5) == 1)
+    assert(normalize_reading(10, 5) == 16)
+}
+
+test "fill_batch validates bounds and populates SoA readings" {
+    bad = -1
+    match fill_batch(0) {
+        Ok(v) { bad = 0 }
+        Err(e) { bad = e }
+    }
+    assert(bad == SensorErr.InvalidCount)
+
+    ok_n = -1
+    match fill_batch(128) {
+        Ok(v) { ok_n = v }
+        Err(e) { ok_n = -1 }
+    }
+    assert(ok_n == 128)
+}
+
+filled = 0
+match fill_batch(128) {
+    Ok(v) { filled = v }
+    Err(e) { filled = -1 }
+}
+ans = readings.count(value > threshold)
+print("STRATA_AGENT_CHALLENGE filled={filled} alarms={ans}")
+exit(0)

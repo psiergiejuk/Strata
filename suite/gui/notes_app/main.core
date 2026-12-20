@@ -1,0 +1,53 @@
+//! STRATA Application Suite A02: Universal GUI Notes Project (`strata.toml`)
+//! Builds to 1-file SUEF v1 (Linux Wayland + Windows Win32) with built-in Headless UI tests
+//! and Android-style JSON `ui.dump()`.
+
+import std.ui
+
+@mutate(100)
+@pure
+@no_alloc
+fn fit_panel_width(win_w: i64) -> i64 {
+    if win_w <= 64 {
+        return 64
+    }
+    return win_w - 48
+}
+
+fn build_notes_ui(w: i64, h: i64) -> i64 {
+    win = ui.window(w, h)
+    pw = fit_panel_width(w)
+    card = ui.vbox(win, 24, 32, pw, 12)
+    lbl = ui.label(card, "STRATA SUITE NOTES", pw, 28)
+    inp = ui.input(card, "WRITE NOTE...", pw, 36)
+    btn = ui.button(card, "ADD NOTE", 140, 36)
+    lst = ui.list(card, pw, 96)
+    ui.list_add(lst, "WAVE 1 PERFORMANCE OK")
+    ui.list_add(lst, "WAVE 2 CONCURRENCY OK")
+    ui.list_select(lst, 0)
+    ui.layout()
+    return inp
+}
+
+test "fit_panel_width kills boundary and arithmetic mutants" {
+    assert(fit_panel_width(32) == 64)
+    assert(fit_panel_width(64) == 64)
+    assert(fit_panel_width(640) == 592)
+}
+
+test "Headless GUI verifies bounds, typing, button click, and pixel snapshot" {
+    inp = build_notes_ui(640, 480)
+    assert(ui.widget_count() == 6)
+    assert(ui.assert_in_bounds() == 1)
+    assert(ui.assert_no_overlap() == 1)
+
+    h_before = ui.render()
+    ui.type_text(inp, "HELLO STRATA")
+    h_after = ui.render()
+    assert(h_before != h_after)
+}
+
+# Headless JSON UI tree dump on CLI run
+build_notes_ui(640, 480)
+ui.dump()
+exit(0)

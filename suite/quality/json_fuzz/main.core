@@ -1,0 +1,144 @@
+//! STRATA Quality Suite Q06: Deterministic JSON Structural Validator & Fuzz Harness
+//! Validates balanced braces/brackets, string quotes/escapes, and max depth with 0 malloc.
+
+enum JsonErr {
+    Empty
+    UnclosedString
+    DepthExceeded
+    MismatchedDelim
+    UnclosedContainer
+}
+
+buf stack_delim[64]
+buf fuzz_buf[64]
+
+@mutate(100)
+@pure
+@no_alloc
+fn matching_close(open_ch: i64) -> i64 {
+    if open_ch == 123 {
+        return 125
+    }
+    if open_ch == 91 {
+        return 93
+    }
+    return 0
+}
+
+@no_alloc
+fn validate_json(s: []u8) -> Result<i64, i64> {
+    n = s.len
+    if n == 0 {
+        return Err(JsonErr.Empty)
+    }
+    depth = 0
+    in_str = 0
+    esc = 0
+    i = 0
+    loop i < n {
+        c = s[i]
+        if in_str == 1 {
+            if esc == 1 {
+                esc = 0
+            } else if c == 92 {
+                esc = 1
+            } else if c == 34 {
+                in_str = 0
+            }
+        } else {
+            if c == 34 {
+                in_str = 1
+            } else if c == 123 or c == 91 {
+                if depth >= 32 {
+                    return Err(JsonErr.DepthExceeded)
+                }
+                stack_delim[depth] = c
+                depth = depth + 1
+            } else if c == 125 or c == 93 {
+                if depth <= 0 {
+                    return Err(JsonErr.MismatchedDelim)
+                }
+                depth = depth - 1
+                expected = matching_close(stack_delim[depth])
+                if c != expected {
+                    return Err(JsonErr.MismatchedDelim)
+                }
+            }
+        }
+        i = i + 1
+    }
+    if in_str == 1 {
+        return Err(JsonErr.UnclosedString)
+    }
+    if depth != 0 {
+        return Err(JsonErr.UnclosedContainer)
+    }
+    return Ok(n)
+}
+
+test "matching_close kills all mutants" {
+    assert(matching_close(123) == 125)
+    assert(matching_close(91) == 93)
+    assert(matching_close(65) == 0)
+}
+
+test "validate_json accepts valid JSON and rejects malformed edge cases" {
+    ok1 = 0
+    match validate_json("{\"a\":[1,2,\"hi\\\"!\"]}") {
+        Ok(v) { ok1 = v }
+        Err(e) { ok1 = -1 }
+    }
+    assert(ok1 == 19)
+
+    e1 = -1
+    match validate_json("{\"unclosed\": [1, 2") {
+        Ok(v) { e1 = 0 }
+        Err(e) { e1 = e }
+    }
+    assert(e1 == JsonErr.UnclosedContainer)
+
+    e2 = -1
+    match validate_json("{\"bad\": \"unterminated") {
+        Ok(v) { e2 = 0 }
+        Err(e) { e2 = e }
+    }
+    assert(e2 == JsonErr.UnclosedString)
+
+    e3 = -1
+    match validate_json("{[}]") {
+        Ok(v) { e3 = 0 }
+        Err(e) { e3 = e }
+    }
+    assert(e3 == JsonErr.MismatchedDelim)
+}
+
+# Run 200 deterministic fuzz inputs (mix of braces, brackets, quotes, escapes)
+seed = 1337
+valid_cnt = 0
+rejected_cnt = 0
+case_i = 0
+loop case_i < 200 {
+    flen = (case_i & 31) + 1
+    k = 0
+    loop k < flen {
+        seed = (seed * 1103515245 + 12345) & 2147483647
+        pick = seed & 7
+        ch = 97
+        if pick == 0 { ch = 123 }
+        if pick == 1 { ch = 125 }
+        if pick == 2 { ch = 91 }
+        if pick == 3 { ch = 93 }
+        if pick == 4 { ch = 34 }
+        if pick == 5 { ch = 92 }
+        fuzz_buf[k] = ch
+        k = k + 1
+    }
+    sl = fuzz_buf[0..flen]
+    match validate_json(sl) {
+        Ok(v) { valid_cnt = valid_cnt + 1 }
+        Err(e) { rejected_cnt = rejected_cnt + 1 }
+    }
+    case_i = case_i + 1
+}
+print("STRATA_JSON_FUZZ cases=200 valid={valid_cnt} rejected={rejected_cnt}")
+exit(0)
