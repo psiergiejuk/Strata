@@ -79,7 +79,7 @@ def _has_div(expr: dict[str, Any]) -> bool:
 
 def _has_call(expr: dict[str, Any]) -> bool:
     kind = expr["node"]
-    if kind in ("CallExpr", "SoACount", "SoASum", "SoAMin", "SoAMax", "SoAFilterSum", "SysOpen", "SysReadTo", "SysReadBuf", "SysWriteBuf", "SysPathOp", "SysTime", "SysMonotonicNs", "SysSleepMs", "SysTcpListen", "SysAccept"):
+    if kind in ("CallExpr", "SoACount", "SoASum", "SoAMin", "SoAMax", "SoAFilterSum", "SysOpen", "SysReadTo", "SysReadBuf", "SysWriteBuf", "SysPathOp", "SysTime", "SysMonotonicNs", "SysSleepMs", "SysUiPresent", "SysTcpListen", "SysAccept"):
         return True
     if kind == "LoadByte":
         return _has_call(expr["index"]) or ("base" in expr and _has_call(expr["base"]))
@@ -134,6 +134,10 @@ def _collect_expr_vars(expr: dict[str, Any], out: set[str]) -> None:
         _collect_expr_vars(expr["length"], out)
     elif kind == "SysSleepMs":
         _collect_expr_vars(expr["ms"], out)
+    elif kind == "SysUiPresent":
+        _collect_expr_vars(expr["fb_ptr"], out)
+        _collect_expr_vars(expr["width"], out)
+        _collect_expr_vars(expr["height"], out)
     elif kind == "SysTcpListen":
         _collect_expr_vars(expr["port"], out)
     elif kind == "SysAccept":
@@ -205,6 +209,39 @@ def _collect_stmt_vars(stmt: dict[str, Any], defs: set[str], uses: set[str]) -> 
         _collect_expr_vars(stmt["cond"], uses)
         for s in stmt["body"]:
             _collect_stmt_vars(s, defs, uses)
+
+
+def _emit_win64_call(
+    instructions: list[dict[str, Any]],
+    symbol: str,
+    span: dict[str, Any],
+    tags: list[str],
+    *,
+    setup: list[dict[str, Any]] | None = None,
+    post: list[dict[str, Any]] | None = None,
+    frame_bytes: int = 32,
+) -> None:
+    """Emit a 16-byte-aligned Win64 ABI indirect IAT call with shadow space."""
+    instructions.extend(
+        [
+            {"node": "PushReg", "layer": "core1", "reg": "rbp", "span": copy_span(span), "tags": copy_tags(tags)},
+            {"node": "MovReg", "layer": "core1", "dst": "rbp", "src": "rsp", "span": copy_span(span), "tags": copy_tags(tags)},
+            {"node": "MovImm", "layer": "core1", "dst": "r11", "value": -16, "span": copy_span(span), "tags": copy_tags(tags)},
+            {"node": "AndReg", "layer": "core1", "dst": "rsp", "src": "r11", "span": copy_span(span), "tags": copy_tags(tags)},
+            {"node": "SubImm", "layer": "core1", "dst": "rsp", "imm": frame_bytes, "span": copy_span(span), "tags": copy_tags(tags)},
+        ]
+    )
+    if setup:
+        instructions.extend(setup)
+    instructions.append({"node": "CallIndirectSym", "layer": "core1", "symbol": symbol, "span": copy_span(span), "tags": copy_tags(tags)})
+    if post:
+        instructions.extend(post)
+    instructions.extend(
+        [
+            {"node": "MovReg", "layer": "core1", "dst": "rsp", "src": "rbp", "span": copy_span(span), "tags": copy_tags(tags)},
+            {"node": "PopReg", "layer": "core1", "reg": "rbp", "span": copy_span(span), "tags": copy_tags(tags)},
+        ]
+    )
 
 
 def _linear_scan_allocate(
@@ -399,7 +436,14 @@ def _emit_expr(
         return
 
     if kind == "VarLoad":
-        _emit_load_var(var_regs[expr["name"]], target_reg, span, tags, instructions)
+        vname = expr["name"]
+        if vname in var_regs:
+            _emit_load_var(var_regs[vname], target_reg, span, tags, instructions)
+        elif state is not None and vname in state.global_arenas:
+            instructions.append({"node": "MovSym", "layer": "core1", "dst": target_reg, "symbol": f".global.arena_{vname}", "span": span, "tags": copy_tags(tags)})
+            instructions.append({"node": "LoadMem64", "layer": "core1", "dst": target_reg, "addr": target_reg, "span": copy_span(span), "tags": copy_tags(tags)})
+        else:
+            raise KeyError(vname)
         return
 
     if kind == "LoadByte":
@@ -703,6 +747,17 @@ def _emit_expr(
         return
 
     if kind == "SysMonotonicNs":
+        if state is not None and state.target == "windows-x86_64":
+            _emit_win64_call(instructions, ".iat.GetTickCount64", span, tags)
+            instructions.extend(
+                [
+                    {"node": "MovImm", "layer": "core1", "dst": "r8", "value": 1000000, "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "MulReg", "layer": "core1", "dst": "rax", "src": "r8", "span": copy_span(span), "tags": copy_tags(tags)},
+                ]
+            )
+            if target_reg != "rax":
+                instructions.append({"node": "MovReg", "layer": "core1", "dst": target_reg, "src": "rax", "span": copy_span(span), "tags": copy_tags(tags)})
+            return
         instructions.extend(
             [
                 {"node": "SubImm", "layer": "core1", "dst": "rsp", "imm": 16, "span": span, "tags": copy_tags(tags)},
@@ -722,6 +777,13 @@ def _emit_expr(
         return
 
     if kind == "SysSleepMs":
+        if state is not None and state.target == "windows-x86_64":
+            _emit_expr(expr["ms"], "rcx", var_regs, 0, instructions, tags, state)
+            _emit_win64_call(instructions, ".iat.Sleep", span, tags)
+            instructions.append({"node": "MovImm", "layer": "core1", "dst": "rax", "value": 0, "span": copy_span(span), "tags": copy_tags(tags)})
+            if target_reg != "rax":
+                instructions.append({"node": "MovReg", "layer": "core1", "dst": target_reg, "src": "rax", "span": copy_span(span), "tags": copy_tags(tags)})
+            return
         _emit_expr(expr["ms"], "rax", var_regs, 0, instructions, tags, state)
         instructions.extend(
             [
@@ -741,6 +803,23 @@ def _emit_expr(
         )
         if target_reg != "rax":
             instructions.append({"node": "MovReg", "layer": "core1", "dst": target_reg, "src": "rax", "span": copy_span(span), "tags": copy_tags(tags)})
+        return
+
+    if kind == "SysUiPresent":
+        if state is not None and state.target == "windows-x86_64":
+            state.needs_win32_ui = True
+            _emit_expr(expr["fb_ptr"], "rax", var_regs, 0, instructions, tags, state)
+            instructions.append({"node": "PushReg", "layer": "core1", "reg": "rax", "span": span, "tags": copy_tags(tags)})
+            _emit_expr(expr["width"], "rax", var_regs, 0, instructions, tags, state)
+            instructions.append({"node": "PushReg", "layer": "core1", "reg": "rax", "span": copy_span(span), "tags": copy_tags(tags)})
+            _emit_expr(expr["height"], "rdx", var_regs, 0, instructions, tags, state)
+            instructions.append({"node": "PopReg", "layer": "core1", "reg": "rsi", "span": copy_span(span), "tags": copy_tags(tags)})
+            instructions.append({"node": "PopReg", "layer": "core1", "reg": "rdi", "span": copy_span(span), "tags": copy_tags(tags)})
+            instructions.append({"node": "Call", "layer": "core1", "target": ".L_rt_win32_ui_present", "span": copy_span(span), "tags": copy_tags(tags)})
+            if target_reg != "rax":
+                instructions.append({"node": "MovReg", "layer": "core1", "dst": target_reg, "src": "rax", "span": copy_span(span), "tags": copy_tags(tags)})
+            return
+        instructions.append({"node": "MovImm", "layer": "core1", "dst": target_reg, "value": -1, "span": span, "tags": copy_tags(tags)})
         return
 
     if kind == "SysPathOp":
@@ -920,6 +999,41 @@ def _emit_expr(
             cstr = expr["path"].encode("utf-8") + b"\x00"
             state.rodata.append({"label": label, "bytes": cstr.hex(), "span": copy_span(span)})
             instructions.append({"node": "MovSym", "layer": "core1", "dst": "rsi", "symbol": label, "span": copy_span(span), "tags": copy_tags(tags)})
+        if state.target == "windows-x86_64":
+            win_mode = expr["mode"]
+            if win_mode == 0:
+                win_access, win_share, win_disp = 0x80000000, 1, 3  # GENERIC_READ, FILE_SHARE_READ, OPEN_EXISTING
+            elif win_mode == 2:
+                win_access, win_share, win_disp = 0x00000004, 0, 4  # FILE_APPEND_DATA, 0, OPEN_ALWAYS
+            else:
+                win_access, win_share, win_disp = 0x40000000, 0, 2  # GENERIC_WRITE, 0, CREATE_ALWAYS
+            instructions.extend(
+                [
+                    {"node": "PushReg", "layer": "core1", "reg": "rbp", "span": span, "tags": copy_tags(tags)},
+                    {"node": "MovReg", "layer": "core1", "dst": "rbp", "src": "rsp", "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "MovImm", "layer": "core1", "dst": "r11", "value": -16, "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "AndReg", "layer": "core1", "dst": "rsp", "src": "r11", "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "SubImm", "layer": "core1", "dst": "rsp", "imm": 64, "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "MovReg", "layer": "core1", "dst": "rcx", "src": "rsi", "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "MovImm", "layer": "core1", "dst": "rdx", "value": win_access, "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "MovImm", "layer": "core1", "dst": "r8", "value": win_share, "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "MovImm", "layer": "core1", "dst": "r9", "value": 0, "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "MovReg", "layer": "core1", "dst": "r11", "src": "rsp", "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "AddImm", "layer": "core1", "dst": "r11", "imm": 32, "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "MovImm", "layer": "core1", "dst": "r10", "value": win_disp, "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "StoreMem64", "layer": "core1", "addr": "r11", "src": "r10", "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "AddImm", "layer": "core1", "dst": "r11", "imm": 8, "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "MovImm", "layer": "core1", "dst": "r10", "value": 0x80, "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "StoreMem64", "layer": "core1", "addr": "r11", "src": "r10", "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "StoreRspZero", "layer": "core1", "offset": 48, "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "CallIndirectSym", "layer": "core1", "symbol": ".iat.CreateFileA", "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "MovReg", "layer": "core1", "dst": "rsp", "src": "rbp", "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "PopReg", "layer": "core1", "reg": "rbp", "span": copy_span(span), "tags": copy_tags(tags)},
+                ]
+            )
+            if target_reg != "rax":
+                instructions.append({"node": "MovReg", "layer": "core1", "dst": target_reg, "src": "rax", "span": copy_span(span), "tags": copy_tags(tags)})
+            return
         instructions.extend(
             [
                 {"node": "MovImm", "layer": "core1", "dst": "rax", "value": LINUX_X86_64_SYS_OPENAT, "span": span, "tags": copy_tags(tags)},
@@ -945,6 +1059,33 @@ def _emit_expr(
         else:
             instructions.append({"node": "MovSym", "layer": "core1", "dst": "rsi", "symbol": f".global.arena_{bname}", "span": span, "tags": copy_tags(tags)})
             instructions.append({"node": "LoadMem64", "layer": "core1", "dst": "rsi", "addr": "rsi", "span": copy_span(span), "tags": copy_tags(tags)})
+        if state is not None and state.target == "windows-x86_64":
+            win_fn = ".iat.ReadFile" if kind == "SysReadBuf" else ".iat.WriteFile"
+            instructions.extend(
+                [
+                    {"node": "PushReg", "layer": "core1", "reg": "rbp", "span": span, "tags": copy_tags(tags)},
+                    {"node": "MovReg", "layer": "core1", "dst": "rbp", "src": "rsp", "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "MovImm", "layer": "core1", "dst": "r11", "value": -16, "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "AndReg", "layer": "core1", "dst": "rsp", "src": "r11", "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "SubImm", "layer": "core1", "dst": "rsp", "imm": 48, "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "MovReg", "layer": "core1", "dst": "rcx", "src": "rdi", "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "MovReg", "layer": "core1", "dst": "r8", "src": "rdx", "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "MovReg", "layer": "core1", "dst": "rdx", "src": "rsi", "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "MovReg", "layer": "core1", "dst": "r9", "src": "rsp", "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "AddImm", "layer": "core1", "dst": "r9", "imm": 40, "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "StoreRspZero", "layer": "core1", "offset": 32, "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "StoreRspZero", "layer": "core1", "offset": 40, "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "CallIndirectSym", "layer": "core1", "symbol": win_fn, "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "MovReg", "layer": "core1", "dst": "r11", "src": "rsp", "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "AddImm", "layer": "core1", "dst": "r11", "imm": 40, "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "LoadMem64", "layer": "core1", "dst": "rax", "addr": "r11", "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "MovReg", "layer": "core1", "dst": "rsp", "src": "rbp", "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "PopReg", "layer": "core1", "reg": "rbp", "span": copy_span(span), "tags": copy_tags(tags)},
+                ]
+            )
+            if target_reg != "rax":
+                instructions.append({"node": "MovReg", "layer": "core1", "dst": target_reg, "src": "rax", "span": copy_span(span), "tags": copy_tags(tags)})
+            return
         instructions.extend(
             [
                 {"node": "MovImm", "layer": "core1", "dst": "rax", "value": sys_nr, "span": copy_span(span), "tags": copy_tags(tags)},
@@ -1153,6 +1294,7 @@ class _LowerState:
         self.needs_print_i64: bool = False
         self.needs_print_i64_nonl: bool = False
         self.needs_read_to: bool = False
+        self.needs_win32_ui: bool = False
         self.label_counter = 0
         self.loop_stack: list[tuple[str, str]] = []
         self.global_arenas: set[str] = set()
@@ -1302,21 +1444,17 @@ class _LowerState:
         if kind == "ArenaAlloc":
             span = copy_span(stmt["span"])
             if self.target == "windows-x86_64":
-                self.instructions.extend(
-                    [
-                        {"node": "PushReg", "layer": "core1", "reg": "rbp", "span": span, "tags": copy_tags(tags)},
-                        {"node": "MovReg", "layer": "core1", "dst": "rbp", "src": "rsp", "span": copy_span(span), "tags": copy_tags(tags)},
-                        {"node": "MovImm", "layer": "core1", "dst": "r11", "value": -16, "span": copy_span(span), "tags": copy_tags(tags)},
-                        {"node": "AndReg", "layer": "core1", "dst": "rsp", "src": "r11", "span": copy_span(span), "tags": copy_tags(tags)},
-                        {"node": "SubImm", "layer": "core1", "dst": "rsp", "imm": 32, "span": copy_span(span), "tags": copy_tags(tags)},
+                _emit_win64_call(
+                    self.instructions,
+                    ".iat.VirtualAlloc",
+                    span,
+                    tags,
+                    setup=[
                         {"node": "MovImm", "layer": "core1", "dst": "rcx", "value": 0, "span": copy_span(span), "tags": copy_tags(tags)},
                         {"node": "MovImm", "layer": "core1", "dst": "rdx", "value": stmt["total_bytes"], "span": copy_span(span), "tags": copy_tags(tags)},
                         {"node": "MovImm", "layer": "core1", "dst": "r8", "value": 0x3000, "span": copy_span(span), "tags": copy_tags(tags)},
                         {"node": "MovImm", "layer": "core1", "dst": "r9", "value": 0x04, "span": copy_span(span), "tags": copy_tags(tags)},
-                        {"node": "CallIndirectSym", "layer": "core1", "symbol": ".iat.VirtualAlloc", "span": copy_span(span), "tags": copy_tags(tags)},
-                        {"node": "MovReg", "layer": "core1", "dst": "rsp", "src": "rbp", "span": copy_span(span), "tags": copy_tags(tags)},
-                        {"node": "PopReg", "layer": "core1", "reg": "rbp", "span": copy_span(span), "tags": copy_tags(tags)},
-                    ]
+                    ],
                 )
             else:
                 self.instructions.extend(
@@ -1341,9 +1479,20 @@ class _LowerState:
                     ]
                 )
         elif kind == "ArenaFree":
-            if self.target == "windows-x86_64":
-                return
             span = copy_span(stmt["span"])
+            if self.target == "windows-x86_64":
+                _emit_load_var(self.var_regs[stmt["name"]], "rcx", span, tags, self.instructions)
+                _emit_win64_call(
+                    self.instructions,
+                    ".iat.VirtualFree",
+                    span,
+                    tags,
+                    setup=[
+                        {"node": "MovImm", "layer": "core1", "dst": "rdx", "value": 0, "span": copy_span(span), "tags": copy_tags(tags)},
+                        {"node": "MovImm", "layer": "core1", "dst": "r8", "value": 0x8000, "span": copy_span(span), "tags": copy_tags(tags)},
+                    ],
+                )
+                return
             self.instructions.append(
                 {"node": "MovImm", "layer": "core1", "dst": "rax", "value": LINUX_X86_64_SYS_MUNMAP, "span": span, "tags": copy_tags(tags)}
             )
@@ -1513,6 +1662,55 @@ class _LowerState:
             span = copy_span(stmt["span"])
             _emit_expr(stmt["ptr"], "rsi", self.var_regs, 0, self.instructions, tags, self)
             _emit_expr(stmt["length"], "rdx", self.var_regs, 1, self.instructions, tags, self)
+            if self.target == "windows-x86_64":
+                std_handle = -12 if stmt["fd"] == 2 else -11
+                self.instructions.extend(
+                    [
+                        {"node": "PushReg", "layer": "core1", "reg": "rdx", "span": span, "tags": copy_tags(tags)},
+                        {"node": "PushReg", "layer": "core1", "reg": "rsi", "span": copy_span(span), "tags": copy_tags(tags)},
+                        {"node": "PushReg", "layer": "core1", "reg": "rbp", "span": copy_span(span), "tags": copy_tags(tags)},
+                        {"node": "MovReg", "layer": "core1", "dst": "rbp", "src": "rsp", "span": copy_span(span), "tags": copy_tags(tags)},
+                        {"node": "MovImm", "layer": "core1", "dst": "r11", "value": -16, "span": copy_span(span), "tags": copy_tags(tags)},
+                        {"node": "AndReg", "layer": "core1", "dst": "rsp", "src": "r11", "span": copy_span(span), "tags": copy_tags(tags)},
+                        {"node": "SubImm", "layer": "core1", "dst": "rsp", "imm": 48, "span": copy_span(span), "tags": copy_tags(tags)},
+                        {"node": "MovImm", "layer": "core1", "dst": "rcx", "value": std_handle, "span": copy_span(span), "tags": copy_tags(tags)},
+                        {"node": "CallIndirectSym", "layer": "core1", "symbol": ".iat.GetStdHandle", "span": copy_span(span), "tags": copy_tags(tags)},
+                        {"node": "MovReg", "layer": "core1", "dst": "rcx", "src": "rax", "span": copy_span(span), "tags": copy_tags(tags)},
+                        {"node": "LoadFrame64", "layer": "core1", "dst": "rdx", "offset": 8, "span": copy_span(span), "tags": copy_tags(tags)},
+                        {"node": "LoadFrame64", "layer": "core1", "dst": "r8", "offset": 16, "span": copy_span(span), "tags": copy_tags(tags)},
+                        {"node": "MovReg", "layer": "core1", "dst": "r9", "src": "rsp", "span": copy_span(span), "tags": copy_tags(tags)},
+                        {"node": "AddImm", "layer": "core1", "dst": "r9", "imm": 40, "span": copy_span(span), "tags": copy_tags(tags)},
+                        {"node": "StoreRspZero", "layer": "core1", "offset": 32, "span": copy_span(span), "tags": copy_tags(tags)},
+                        {"node": "CallIndirectSym", "layer": "core1", "symbol": ".iat.WriteFile", "span": copy_span(span), "tags": copy_tags(tags)},
+                        {"node": "MovReg", "layer": "core1", "dst": "rsp", "src": "rbp", "span": copy_span(span), "tags": copy_tags(tags)},
+                        {"node": "PopReg", "layer": "core1", "reg": "rbp", "span": copy_span(span), "tags": copy_tags(tags)},
+                        {"node": "AddImm", "layer": "core1", "dst": "rsp", "imm": 16, "span": copy_span(span), "tags": copy_tags(tags)},
+                    ]
+                )
+                if not stmt.get("no_newline"):
+                    nl_label = f".rodata.{len(self.rodata)}"
+                    self.rodata.append({"label": nl_label, "bytes": "0a", "span": copy_span(span)})
+                    self.instructions.extend(
+                        [
+                            {"node": "PushReg", "layer": "core1", "reg": "rbp", "span": copy_span(span), "tags": copy_tags(tags)},
+                            {"node": "MovReg", "layer": "core1", "dst": "rbp", "src": "rsp", "span": copy_span(span), "tags": copy_tags(tags)},
+                            {"node": "MovImm", "layer": "core1", "dst": "r11", "value": -16, "span": copy_span(span), "tags": copy_tags(tags)},
+                            {"node": "AndReg", "layer": "core1", "dst": "rsp", "src": "r11", "span": copy_span(span), "tags": copy_tags(tags)},
+                            {"node": "SubImm", "layer": "core1", "dst": "rsp", "imm": 48, "span": copy_span(span), "tags": copy_tags(tags)},
+                            {"node": "MovImm", "layer": "core1", "dst": "rcx", "value": std_handle, "span": copy_span(span), "tags": copy_tags(tags)},
+                            {"node": "CallIndirectSym", "layer": "core1", "symbol": ".iat.GetStdHandle", "span": copy_span(span), "tags": copy_tags(tags)},
+                            {"node": "MovReg", "layer": "core1", "dst": "rcx", "src": "rax", "span": copy_span(span), "tags": copy_tags(tags)},
+                            {"node": "MovSym", "layer": "core1", "dst": "rdx", "symbol": nl_label, "span": copy_span(span), "tags": copy_tags(tags)},
+                            {"node": "MovImm", "layer": "core1", "dst": "r8", "value": 1, "span": copy_span(span), "tags": copy_tags(tags)},
+                            {"node": "MovReg", "layer": "core1", "dst": "r9", "src": "rsp", "span": copy_span(span), "tags": copy_tags(tags)},
+                            {"node": "AddImm", "layer": "core1", "dst": "r9", "imm": 40, "span": copy_span(span), "tags": copy_tags(tags)},
+                            {"node": "StoreRspZero", "layer": "core1", "offset": 32, "span": copy_span(span), "tags": copy_tags(tags)},
+                            {"node": "CallIndirectSym", "layer": "core1", "symbol": ".iat.WriteFile", "span": copy_span(span), "tags": copy_tags(tags)},
+                            {"node": "MovReg", "layer": "core1", "dst": "rsp", "src": "rbp", "span": copy_span(span), "tags": copy_tags(tags)},
+                            {"node": "PopReg", "layer": "core1", "reg": "rbp", "span": copy_span(span), "tags": copy_tags(tags)},
+                        ]
+                    )
+                return
             self.instructions.extend(
                 [
                     {"node": "MovImm", "layer": "core1", "dst": "rax", "value": LINUX_X86_64_SYS_WRITE, "span": span, "tags": copy_tags(tags)},
@@ -1697,6 +1895,11 @@ class _LowerState:
         elif kind == "SysPathOp":
             _emit_expr(stmt, "rax", self.var_regs, 0, self.instructions, tags, self)
         elif kind == "SysClose":
+            if self.target == "windows-x86_64":
+                sp = copy_span(stmt["span"])
+                _emit_expr(stmt["fd"], "rcx", self.var_regs, 0, self.instructions, tags, self)
+                _emit_win64_call(self.instructions, ".iat.CloseHandle", sp, tags)
+                return
             _emit_expr(stmt["fd"], "rdi", self.var_regs, 0, self.instructions, tags, self)
             self.instructions.extend(
                 [
@@ -2018,11 +2221,37 @@ def _emit_rt_print_i64_nonl(state: _LowerState, span: dict[str, Any]) -> None:
             ins("StoreByte", addr="rcx", src="rdx"),
             ins("AddImm", dst="r8", imm=1),
             ins("Label", name=".L_rt_itoan_write"),
-            ins("MovImm", dst="rax", value=LINUX_X86_64_SYS_WRITE),
-            ins("LoadFrame64", dst="rdi", offset=-8),
-            ins("MovReg", dst="rsi", src="rcx"),
-            ins("MovReg", dst="rdx", src="r8"),
-            ins("Syscall"),
+            *(
+                [
+                    ins("PushReg", reg="r8"),
+                    ins("PushReg", reg="rcx"),
+                    ins("PushReg", reg="rbp"),
+                    ins("MovReg", dst="rbp", src="rsp"),
+                    ins("MovImm", dst="r11", value=-16),
+                    ins("AndReg", dst="rsp", src="r11"),
+                    ins("SubImm", dst="rsp", imm=48),
+                    ins("MovImm", dst="rcx", value=-11),
+                    ins("CallIndirectSym", symbol=".iat.GetStdHandle"),
+                    ins("MovReg", dst="rcx", src="rax"),
+                    ins("LoadFrame64", dst="rdx", offset=8),
+                    ins("LoadFrame64", dst="r8", offset=16),
+                    ins("MovReg", dst="r9", src="rsp"),
+                    ins("AddImm", dst="r9", imm=40),
+                    ins("StoreRspZero", offset=32),
+                    ins("CallIndirectSym", symbol=".iat.WriteFile"),
+                    ins("MovReg", dst="rsp", src="rbp"),
+                    ins("PopReg", reg="rbp"),
+                    ins("AddImm", dst="rsp", imm=16),
+                ]
+                if state.target == "windows-x86_64"
+                else [
+                    ins("MovImm", dst="rax", value=LINUX_X86_64_SYS_WRITE),
+                    ins("LoadFrame64", dst="rdi", offset=-8),
+                    ins("MovReg", dst="rsi", src="rcx"),
+                    ins("MovReg", dst="rdx", src="r8"),
+                    ins("Syscall"),
+                ]
+            ),
             ins("AddImm", dst="rsp", imm=32),
             ins("PopReg", reg="rsi"),
             ins("PopReg", reg="rbp"),
@@ -2076,6 +2305,178 @@ def _emit_rt_read_to(state: _LowerState, span: dict[str, Any]) -> None:
             ins("Ret"),
         ]
     )
+
+
+def _emit_rt_win32_ui_present(state: _LowerState, span: dict[str, Any]) -> None:
+    """Emit zero-libc Windows x64 native Win32 window (USER32 + GDI32 StretchDIBits) for XRGB8888 UI."""
+    tags = ["@no_alloc"]
+    cls_lbl = f".rodata.win32_cls_{len(state.rodata)}"
+    state.rodata.append({"label": cls_lbl, "bytes": (b"STATIC\x00").hex(), "span": copy_span(span)})
+    title_lbl = f".rodata.win32_title_{len(state.rodata)}"
+    state.rodata.append({"label": title_lbl, "bytes": (b"STRATA UI\x00").hex(), "span": copy_span(span)})
+
+    def ins(node: str, **kw: Any) -> dict[str, Any]:
+        return {"node": node, "layer": "core1", "span": copy_span(span), "tags": list(tags), **kw}
+
+    def store_rsp(offset: int, reg: str) -> list[dict[str, Any]]:
+        if offset <= 127:
+            return [
+                ins("MovReg", dst="r11", src="rsp"),
+                ins("AddImm", dst="r11", imm=offset),
+                ins("StoreMem64", addr="r11", src=reg),
+            ]
+        return [
+            ins("MovImm", dst="r11", value=offset),
+            ins("AddReg", dst="r11", src="rsp"),
+            ins("StoreMem64", addr="r11", src=reg),
+        ]
+
+    def store_rsp_imm(offset: int, val: int) -> list[dict[str, Any]]:
+        if offset <= 127:
+            return [
+                ins("MovReg", dst="r11", src="rsp"),
+                ins("AddImm", dst="r11", imm=offset),
+                ins("MovImm", dst="r10", value=val),
+                ins("StoreMem64", addr="r11", src="r10"),
+            ]
+        return [
+            ins("MovImm", dst="r11", value=offset),
+            ins("AddReg", dst="r11", src="rsp"),
+            ins("MovImm", dst="r10", value=val),
+            ins("StoreMem64", addr="r11", src="r10"),
+        ]
+
+    # Incoming: rdi = fb_ptr, rsi = width, rdx = height
+    # Callee-saved: r12 = fb_ptr, r13 = w, r14 = h, r15 = hwnd, rbx = hdc
+    # Stack frame (256 B, 16-byte aligned):
+    #   [rsp+0..104]   Win64 call shadow + stack args
+    #   [rsp+112..152] BITMAPINFOHEADER (40 bytes)
+    #   [rsp+160..208] MSG (48 bytes)
+    body: list[dict[str, Any]] = [
+        ins("Label", name=".L_rt_win32_ui_present"),
+        ins("PushReg", reg="rbp"),
+        ins("MovReg", dst="rbp", src="rsp"),
+        ins("PushReg", reg="rbx"),
+        ins("PushReg", reg="r12"),
+        ins("PushReg", reg="r13"),
+        ins("PushReg", reg="r14"),
+        ins("PushReg", reg="r15"),
+        ins("MovReg", dst="r12", src="rdi"),
+        ins("MovReg", dst="r13", src="rsi"),
+        ins("MovReg", dst="r14", src="rdx"),
+        ins("MovImm", dst="r11", value=-16),
+        ins("AndReg", dst="rsp", src="r11"),
+        ins("MovImm", dst="r10", value=256),
+        ins("SubReg", dst="rsp", src="r10"),
+        # Build BITMAPINFOHEADER at [rsp+112]:
+        #   [rsp+112] = (w << 32) | 40  (biSize=40, biWidth=w)
+        ins("MovReg", dst="r10", src="r13"),
+        ins("ShlImm", dst="r10", imm=32),
+        ins("MovImm", dst="r9", value=40),
+        ins("OrReg", dst="r10", src="r9"),
+        *store_rsp(112, "r10"),
+        #   [rsp+120] = (0x00200001 << 32) | ((-h) & 0xFFFFFFFF)  (biHeight=-h top-down, biPlanes=1, biBitCount=32)
+        ins("MovReg", dst="r10", src="r14"),
+        ins("NegReg", dst="r10"),
+        ins("MovImm", dst="r9", value=0xFFFFFFFF),
+        ins("AndReg", dst="r10", src="r9"),
+        ins("MovImm", dst="r9", value=0x00200001),
+        ins("ShlImm", dst="r9", imm=32),
+        ins("OrReg", dst="r10", src="r9"),
+        *store_rsp(120, "r10"),
+        *store_rsp_imm(128, 0),
+        *store_rsp_imm(136, 0),
+        *store_rsp_imm(144, 0),
+        # CreateWindowExA(0, "STATIC", "STRATA UI", WS_OVERLAPPEDWINDOW|WS_VISIBLE, CW_USEDEFAULT, CW_USEDEFAULT, w+16, h+39, 0,0,0,0)
+        ins("MovImm", dst="rcx", value=0),
+        ins("MovSym", dst="rdx", symbol=cls_lbl),
+        ins("MovSym", dst="r8", symbol=title_lbl),
+        ins("MovImm", dst="r9", value=0x10CF0000),
+        *store_rsp_imm(32, 0x80000000),
+        *store_rsp_imm(40, 0x80000000),
+        ins("MovReg", dst="r10", src="r13"),
+        ins("AddImm", dst="r10", imm=16),
+        *store_rsp(48, "r10"),
+        ins("MovReg", dst="r10", src="r14"),
+        ins("AddImm", dst="r10", imm=39),
+        *store_rsp(56, "r10"),
+        *store_rsp_imm(64, 0),
+        *store_rsp_imm(72, 0),
+        *store_rsp_imm(80, 0),
+        *store_rsp_imm(88, 0),
+        ins("CallIndirectSym", symbol=".iat.CreateWindowExA"),
+        ins("MovReg", dst="r15", src="rax"),
+        ins("MovImm", dst="r11", value=0),
+        ins("CmpReg", left="r15", right="r11"),
+        ins("Jcc", cond="je", target=".L_rt_win32_ui_fail"),
+        # Blit loop: present XRGB8888 framebuffer via StretchDIBits, then block in GetMessageA (0% CPU idle)
+        ins("Label", name=".L_rt_win32_ui_loop"),
+        ins("MovReg", dst="rcx", src="r15"),
+        ins("CallIndirectSym", symbol=".iat.GetDC"),
+        ins("MovReg", dst="rbx", src="rax"),
+        # StretchDIBits(hdc, 0, 0, w, h, 0, 0, w, h, fb_ptr, &bmi, 0, SRCCOPY)
+        ins("MovReg", dst="rcx", src="rbx"),
+        ins("MovImm", dst="rdx", value=0),
+        ins("MovImm", dst="r8", value=0),
+        ins("MovReg", dst="r9", src="r13"),
+        *store_rsp(32, "r14"),
+        *store_rsp_imm(40, 0),
+        *store_rsp_imm(48, 0),
+        *store_rsp(56, "r13"),
+        *store_rsp(64, "r14"),
+        *store_rsp(72, "r12"),
+        ins("MovReg", dst="r10", src="rsp"),
+        ins("AddImm", dst="r10", imm=112),
+        *store_rsp(80, "r10"),
+        *store_rsp_imm(88, 0),
+        *store_rsp_imm(96, 0x00CC0020),
+        ins("CallIndirectSym", symbol=".iat.StretchDIBits"),
+        ins("MovReg", dst="rcx", src="r15"),
+        ins("MovReg", dst="rdx", src="rbx"),
+        ins("CallIndirectSym", symbol=".iat.ReleaseDC"),
+        # GetMessageA(&msg, 0, 0, 0)
+        ins("MovReg", dst="rcx", src="rsp"),
+        ins("MovImm", dst="r10", value=160),
+        ins("AddReg", dst="rcx", src="r10"),
+        ins("MovImm", dst="rdx", value=0),
+        ins("MovImm", dst="r8", value=0),
+        ins("MovImm", dst="r9", value=0),
+        ins("CallIndirectSym", symbol=".iat.GetMessageA"),
+        ins("MovImm", dst="r11", value=0),
+        ins("CmpReg", left="rax", right="r11"),
+        ins("Jcc", cond="jle", target=".L_rt_win32_ui_done"),
+        # TranslateMessage(&msg) + DispatchMessageA(&msg)
+        ins("MovReg", dst="rcx", src="rsp"),
+        ins("MovImm", dst="r10", value=160),
+        ins("AddReg", dst="rcx", src="r10"),
+        ins("CallIndirectSym", symbol=".iat.TranslateMessage"),
+        ins("MovReg", dst="rcx", src="rsp"),
+        ins("MovImm", dst="r10", value=160),
+        ins("AddReg", dst="rcx", src="r10"),
+        ins("CallIndirectSym", symbol=".iat.DispatchMessageA"),
+        # Check IsWindow(hwnd) — if user closed [X], exit loop cleanly
+        ins("MovReg", dst="rcx", src="r15"),
+        ins("CallIndirectSym", symbol=".iat.IsWindow"),
+        ins("MovImm", dst="r11", value=0),
+        ins("CmpReg", left="rax", right="r11"),
+        ins("Jcc", cond="jne", target=".L_rt_win32_ui_loop"),
+        ins("Label", name=".L_rt_win32_ui_done"),
+        ins("MovImm", dst="rax", value=0),
+        ins("Jmp", target=".L_rt_win32_ui_ret"),
+        ins("Label", name=".L_rt_win32_ui_fail"),
+        ins("MovImm", dst="rax", value=-1),
+        ins("Label", name=".L_rt_win32_ui_ret"),
+        ins("MovReg", dst="rsp", src="rbp"),
+        ins("SubImm", dst="rsp", imm=40),
+        ins("PopReg", reg="r15"),
+        ins("PopReg", reg="r14"),
+        ins("PopReg", reg="r13"),
+        ins("PopReg", reg="r12"),
+        ins("PopReg", reg="rbx"),
+        ins("PopReg", reg="rbp"),
+        ins("Ret"),
+    ]
+    state.instructions.extend(body)
 
 
 def lower(ir: dict[str, Any], arch: str = "x86_64", *, protect: bool = False, target: str = "linux-x86_64") -> dict[str, Any]:
@@ -2155,6 +2556,8 @@ def lower(ir: dict[str, Any], arch: str = "x86_64", *, protect: bool = False, ta
         _emit_rt_print_i64_nonl(state, copy_span(ir["span"]))
     if state.needs_read_to:
         _emit_rt_read_to(state, copy_span(ir["span"]))
+    if state.needs_win32_ui:
+        _emit_rt_win32_ui_present(state, copy_span(ir["span"]))
 
     out: dict[str, Any] = {
         "node": "Module",

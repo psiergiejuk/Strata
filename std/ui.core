@@ -1,0 +1,1595 @@
+//! STRATA Standard Library: ui
+//! Arena-backed, zero-dependency UI toolkit with automatic VBox/HBox layout,
+//! Android-style JSON UI dump (`ui.dump()`), built-in headless testing,
+//! layout assertions (`assert_in_bounds`, `assert_no_overlap`), software XRGB8888
+//! renderer with built-in bitmap font, and native zero-libc Linux Wayland `ui.show()`.
+
+import std.wayland
+
+# Widget kinds:
+#   1 = Window
+#   2 = VBox
+#   3 = HBox
+#   4 = Label
+#   5 = Button
+#   6 = Input
+#   7 = Checkbox
+#   8 = List
+#   9 = Dialog
+
+table _ui_meta[16] {
+    v: i64
+}
+# _ui_meta.v indices:
+#   0 = widget_count
+#   1 = win_w
+#   2 = win_h
+#   3 = text_cursor
+#   4 = val_cursor
+#   5 = focused_id (-1 = none)
+#   6 = fb_w (capped at 128)
+#   7 = fb_h (capped at 128)
+#   8 = live_wl_fd (-1 = closed)
+#   9 = live_shm_fd (-1 = closed)
+#  10 = live_fb_bytes
+#  11 = live_open (1 = open)
+#  12 = hover_id (-1 = none)
+#  13 = pressed_id (-1 = none)
+#  14 = hover_tb (0=none, 1=min, 2=max, 3=close)
+#  15 = active_dialog_id (-1 = none)
+
+table _ui_list_items[64] {
+    list_id: i64
+    text_off: i64
+    text_len: i64
+}
+
+table _ui_list_meta[2] {
+    v: i64
+}
+# _ui_list_meta.v[0] = total list items count
+
+table _ui_w[64] {
+    kind: i64
+    parent: i64
+    x: i64
+    y: i64
+    w: i64
+    h: i64
+    gap: i64
+    visible: i64
+    enabled: i64
+    clicked: i64
+    checked: i64
+    text_off: i64
+    text_len: i64
+    val_off: i64
+    val_len: i64
+    cursor: i64
+}
+
+buf _ui_text[4096]
+buf _ui_val[4096]
+buf _ui_fb[16384]
+buf _ui_xrgb[1920000]
+
+/// Resets the UI arena (call at the start of each `test "..."` block).
+@no_alloc
+fn reset() -> i64 {
+    _ui_meta.v[0] = 0
+    _ui_meta.v[1] = 0
+    _ui_meta.v[2] = 0
+    _ui_meta.v[3] = 0
+    _ui_meta.v[4] = 0
+    _ui_meta.v[5] = -1
+    _ui_meta.v[6] = 0
+    _ui_meta.v[7] = 0
+    _ui_meta.v[8] = -1
+    _ui_meta.v[9] = -1
+    _ui_meta.v[10] = 0
+    _ui_meta.v[11] = 0
+    _ui_meta.v[12] = -1
+    _ui_meta.v[13] = -1
+    _ui_meta.v[14] = 0
+    _ui_meta.v[15] = -1
+    _ui_list_meta.v[0] = 0
+    return 0
+}
+
+@no_alloc
+fn _store_text(s: []u8) -> i64 {
+    off = _ui_meta.v[3]
+    for i in 0..s.len {
+        if off + i < 4096 {
+            _ui_text[off + i] = s[i]
+        }
+    }
+    _ui_meta.v[3] = off + s.len
+    return off
+}
+
+@no_alloc
+fn _store_val(s: []u8) -> i64 {
+    off = _ui_meta.v[4]
+    for i in 0..s.len {
+        if off + i < 4096 {
+            _ui_val[off + i] = s[i]
+        }
+    }
+    _ui_meta.v[4] = off + s.len
+    return off
+}
+
+@no_alloc
+fn _alloc_widget(kind: i64, parent: i64, x: i64, y: i64, w: i64, h: i64, gap: i64, text: []u8) -> i64 {
+    id = _ui_meta.v[0]
+    if id >= 64 {
+        return -1
+    }
+    _ui_meta.v[0] = id + 1
+    _ui_w.kind[id] = kind
+    _ui_w.parent[id] = parent
+    _ui_w.x[id] = x
+    _ui_w.y[id] = y
+    _ui_w.w[id] = w
+    _ui_w.h[id] = h
+    _ui_w.gap[id] = gap
+    _ui_w.visible[id] = 1
+    _ui_w.enabled[id] = 1
+    _ui_w.clicked[id] = 0
+    _ui_w.checked[id] = 0
+    _ui_w.text_off[id] = _store_text(text)
+    _ui_w.text_len[id] = text.len
+    _ui_w.val_off[id] = 0
+    _ui_w.val_len[id] = 0
+    _ui_w.cursor[id] = 0
+    return id
+}
+
+/// Creates the root window (id = 0) with the given pixel dimensions.
+@no_alloc
+fn window(w: i64, h: i64) -> i64 {
+    reset()
+    _ui_meta.v[1] = w
+    _ui_meta.v[2] = h
+    return _alloc_widget(1, -1, 0, 0, w, h, 0, "Window")
+}
+
+/// Resizes the root window (useful for responsive layout testing across resolutions).
+@no_alloc
+fn set_resolution(w: i64, h: i64) -> i64 {
+    _ui_meta.v[1] = w
+    _ui_meta.v[2] = h
+    if _ui_meta.v[0] > 0 {
+        _ui_w.w[0] = w
+        _ui_w.h[0] = h
+    }
+    return 0
+}
+
+/// Adds a vertical stack layout container (`VBox`).
+@no_alloc
+fn vbox(parent: i64, x: i64, y: i64, w: i64, gap: i64) -> i64 {
+    return _alloc_widget(2, parent, x, y, w, 0, gap, "VBox")
+}
+
+/// Adds a horizontal row layout container (`HBox`).
+@no_alloc
+fn hbox(parent: i64, x: i64, y: i64, h: i64, gap: i64) -> i64 {
+    return _alloc_widget(3, parent, x, y, 0, h, gap, "HBox")
+}
+
+/// Adds a text label widget.
+@no_alloc
+fn label(parent: i64, text: []u8, w: i64, h: i64) -> i64 {
+    return _alloc_widget(4, parent, 0, 0, w, h, 0, text)
+}
+
+/// Adds a clickable button widget.
+@no_alloc
+fn button(parent: i64, text: []u8, w: i64, h: i64) -> i64 {
+    return _alloc_widget(5, parent, 0, 0, w, h, 0, text)
+}
+
+/// Adds a text input widget with a placeholder/name.
+@no_alloc
+fn input(parent: i64, placeholder: []u8, w: i64, h: i64) -> i64 {
+    return _alloc_widget(6, parent, 0, 0, w, h, 0, placeholder)
+}
+
+/// Adds a toggleable checkbox widget.
+@no_alloc
+fn checkbox(parent: i64, text: []u8, w: i64, h: i64) -> i64 {
+    return _alloc_widget(7, parent, 0, 0, w, h, 0, text)
+}
+
+/// Adds an interactive selectable List widget (`kind = 8`, 28px row height).
+@no_alloc
+fn list(parent: i64, w: i64, h: i64) -> i64 {
+    id = _alloc_widget(8, parent, 0, 0, w, h, 28, "List")
+    if id >= 0 {
+        _ui_w.checked[id] = -1
+    }
+    return id
+}
+
+/// Appends a selectable item to `list_id`. Returns its 0-based index inside that list (or -1 if full).
+@no_alloc
+fn list_add(list_id: i64, item_text: []u8) -> i64 {
+    tot = _ui_list_meta.v[0]
+    if tot >= 64 or list_id < 0 or list_id >= _ui_meta.v[0] {
+        return -1
+    }
+    # Count existing items belonging to list_id
+    idx = 0
+    for i in 0..tot {
+        if _ui_list_items.list_id[i] == list_id {
+            idx = idx + 1
+        }
+    }
+    _ui_list_items.list_id[tot] = list_id
+    _ui_list_items.text_off[tot] = _store_text(item_text)
+    _ui_list_items.text_len[tot] = item_text.len
+    _ui_list_meta.v[0] = tot + 1
+    return idx
+}
+
+/// Returns the number of items in `list_id`.
+@no_alloc
+fn list_count(list_id: i64) -> i64 {
+    tot = _ui_list_meta.v[0]
+    cnt = 0
+    for i in 0..tot {
+        if _ui_list_items.list_id[i] == list_id {
+            cnt = cnt + 1
+        }
+    }
+    return cnt
+}
+
+/// Returns the currently selected 0-based item index in `list_id`, or -1 if none.
+@no_alloc
+fn list_selected(list_id: i64) -> i64 {
+    if list_id < 0 or list_id >= _ui_meta.v[0] {
+        return -1
+    }
+    return _ui_w.checked[list_id]
+}
+
+/// Programmatically selects item `idx` in `list_id`.
+@no_alloc
+fn list_select(list_id: i64, idx: i64) -> i64 {
+    if list_id < 0 or list_id >= _ui_meta.v[0] {
+        return 0
+    }
+    cnt = list_count(list_id)
+    if idx >= 0 and idx < cnt {
+        _ui_w.checked[list_id] = idx
+        return 1
+    }
+    return 0
+}
+
+/// Creates a centered modal Dialog widget (`kind = 9`), initially hidden until `ui.dialog_open(id)`.
+@no_alloc
+fn dialog(title: []u8, message: []u8, w: i64, h: i64) -> i64 {
+    ww = _ui_meta.v[1]
+    wh = _ui_meta.v[2]
+    dx = (ww - w) / 2
+    dy = (wh - h) / 2
+    if dx < 0 { dx = 0 }
+    if dy < 0 { dy = 0 }
+    id = _alloc_widget(9, 0, dx, dy, w, h, 0, title)
+    if id >= 0 {
+        _ui_w.visible[id] = 0
+        slot = id * 64
+        mlen = message.len
+        if mlen > 63 { mlen = 63 }
+        for i in 0..mlen {
+            _ui_val[slot + i] = message[i]
+        }
+        _ui_w.val_off[id] = slot
+        _ui_w.val_len[id] = mlen
+    }
+    return id
+}
+
+/// Opens a modal Dialog (blocks background clicks until closed via OK button, Enter, Esc, or `dialog_close`).
+@no_alloc
+fn dialog_open(id: i64) -> i64 {
+    if id < 0 or id >= _ui_meta.v[0] or _ui_w.kind[id] != 9 {
+        return 0
+    }
+    _ui_w.visible[id] = 1
+    _ui_meta.v[15] = id
+    return 1
+}
+
+/// Closes a modal Dialog.
+@no_alloc
+fn dialog_close(id: i64) -> i64 {
+    if id < 0 or id >= _ui_meta.v[0] or _ui_w.kind[id] != 9 {
+        return 0
+    }
+    _ui_w.visible[id] = 0
+    if _ui_meta.v[15] == id {
+        _ui_meta.v[15] = -1
+    }
+    return 1
+}
+
+/// Returns 1 if Dialog `id` is currently open, else 0.
+@no_alloc
+fn dialog_is_open(id: i64) -> i64 {
+    if id < 0 or id >= _ui_meta.v[0] or _ui_w.kind[id] != 9 {
+        return 0
+    }
+    if _ui_w.visible[id] == 1 and _ui_meta.v[15] == id {
+        return 1
+    }
+    return 0
+}
+
+/// Computes automatic positions and container bounds for all VBox and HBox widgets.
+@no_alloc
+fn layout() -> i64 {
+    n = _ui_meta.v[0]
+    for cid in 0..n {
+        ckind = _ui_w.kind[cid]
+        if ckind == 2 and _ui_w.visible[cid] == 1 {
+            # VBox: stack visible children vertically
+            cx = _ui_w.x[cid]
+            cy = _ui_w.y[cid]
+            gap = _ui_w.gap[cid]
+            max_w = _ui_w.w[cid]
+            placed = 0
+            for id in 0..n {
+                if _ui_w.parent[id] == cid and _ui_w.visible[id] == 1 {
+                    if placed > 0 {
+                        cy = cy + gap
+                    }
+                    _ui_w.x[id] = cx
+                    _ui_w.y[id] = cy
+                    cy = cy + _ui_w.h[id]
+                    if _ui_w.w[id] > max_w {
+                        max_w = _ui_w.w[id]
+                    }
+                    placed = placed + 1
+                }
+            }
+            _ui_w.w[cid] = max_w
+            _ui_w.h[cid] = cy - _ui_w.y[cid]
+        }
+        if ckind == 3 and _ui_w.visible[cid] == 1 {
+            # HBox: stack visible children horizontally
+            cx = _ui_w.x[cid]
+            cy = _ui_w.y[cid]
+            gap = _ui_w.gap[cid]
+            max_h = _ui_w.h[cid]
+            placed = 0
+            for id in 0..n {
+                if _ui_w.parent[id] == cid and _ui_w.visible[id] == 1 {
+                    if placed > 0 {
+                        cx = cx + gap
+                    }
+                    _ui_w.x[id] = cx
+                    _ui_w.y[id] = cy
+                    cx = cx + _ui_w.w[id]
+                    if _ui_w.h[id] > max_h {
+                        max_h = _ui_w.h[id]
+                    }
+                    placed = placed + 1
+                }
+            }
+            _ui_w.w[cid] = cx - _ui_w.x[cid]
+            _ui_w.h[cid] = max_h
+        }
+    }
+    return 0
+}
+
+/// Simulates a click on widget `id`. Returns 1 if click was accepted, else 0.
+@no_alloc
+fn click(id: i64) -> i64 {
+    if id < 0 or id >= _ui_meta.v[0] {
+        return 0
+    }
+    if _ui_w.visible[id] == 0 or _ui_w.enabled[id] == 0 {
+        return 0
+    }
+    _ui_w.clicked[id] = _ui_w.clicked[id] + 1
+    _ui_meta.v[5] = id
+    if _ui_w.kind[id] == 7 {
+        if _ui_w.checked[id] == 0 {
+            _ui_w.checked[id] = 1
+        } else {
+            _ui_w.checked[id] = 0
+        }
+    }
+    return 1
+}
+
+/// Pure hit-test: returns the topmost visible, enabled leaf widget ID at `(px, py)`, or -1.
+/// If a modal Dialog is open, only hits inside the modal Dialog are accepted.
+@no_alloc
+fn hit_test(px: i64, py: i64) -> i64 {
+    dlg = _ui_meta.v[15]
+    if dlg >= 0 and _ui_w.visible[dlg] == 1 {
+        dx = _ui_w.x[dlg]
+        dy = _ui_w.y[dlg]
+        dw = _ui_w.w[dlg]
+        dh = _ui_w.h[dlg]
+        if px >= dx and px < dx + dw and py >= dy and py < dy + dh {
+            return dlg
+        }
+        return -1
+    }
+    n = _ui_meta.v[0]
+    hit = -1
+    for id in 0..n {
+        k = _ui_w.kind[id]
+        if k >= 4 and k != 9 and _ui_w.visible[id] == 1 and _ui_w.enabled[id] == 1 {
+            wx = _ui_w.x[id]
+            wy = _ui_w.y[id]
+            ww = _ui_w.w[id]
+            wh = _ui_w.h[id]
+            if px >= wx and px < wx + ww and py >= wy and py < wy + wh {
+                hit = id
+            }
+        }
+    }
+    return hit
+}
+
+/// Hit-tests coordinates `(px, py)` and clicks the topmost visible, enabled leaf widget.
+/// - For Input widgets: places the text cursor at the exact clicked character position.
+/// - For List widgets: selects the clicked item row.
+/// - For an open modal Dialog: clicking its OK button closes the dialog.
+@no_alloc
+fn click_at(px: i64, py: i64) -> i64 {
+    hit = hit_test(px, py)
+    if hit >= 0 {
+        k = _ui_w.kind[hit]
+        if k == 9 {
+            # Modal Dialog: check OK button at [dx + dw - 96, dy + dh - 44, 80, 30]
+            ok_x = _ui_w.x[hit] + _ui_w.w[hit] - 96
+            ok_y = _ui_w.y[hit] + _ui_w.h[hit] - 44
+            if px >= ok_x and px < ok_x + 80 and py >= ok_y and py < ok_y + 30 {
+                dialog_close(hit)
+            }
+            return hit
+        }
+        click(hit)
+        if k == 6 {
+            rel = px - (_ui_w.x[hit] + 10) + 5
+            pos = 0
+            if rel > 0 {
+                pos = rel / 11
+            }
+            if pos > _ui_w.val_len[hit] {
+                pos = _ui_w.val_len[hit]
+            }
+            _ui_w.cursor[hit] = pos
+        }
+        if k == 8 {
+            row = (py - (_ui_w.y[hit] + 4)) / 28
+            cnt = list_count(hit)
+            if row >= 0 and row < cnt {
+                _ui_w.checked[hit] = row
+            }
+        }
+    }
+    return hit
+}
+
+@no_alloc
+fn get_cursor(id: i64) -> i64 {
+    if id < 0 or id >= _ui_meta.v[0] {
+        return 0
+    }
+    return _ui_w.cursor[id]
+}
+
+@no_alloc
+fn set_cursor(id: i64, pos: i64) -> i64 {
+    if id < 0 or id >= _ui_meta.v[0] {
+        return 0
+    }
+    p = pos
+    if p < 0 { p = 0 }
+    if p > _ui_w.val_len[id] { p = _ui_w.val_len[id] }
+    _ui_w.cursor[id] = p
+    return p
+}
+
+@no_alloc
+fn hover_id() -> i64 {
+    return _ui_meta.v[12]
+}
+
+@no_alloc
+fn pressed_id() -> i64 {
+    return _ui_meta.v[13]
+}
+
+/// Types text `s` into input widget `id` (focuses it and updates its value in its 64-byte slot). Returns 1 on success.
+@no_alloc
+fn type_text(id: i64, s: []u8) -> i64 {
+    if id < 0 or id >= _ui_meta.v[0] {
+        return 0
+    }
+    if _ui_w.visible[id] == 0 or _ui_w.enabled[id] == 0 {
+        return 0
+    }
+    slot = id * 64
+    slen = s.len
+    if slen > 63 {
+        slen = 63
+    }
+    for i in 0..slen {
+        _ui_val[slot + i] = s[i]
+    }
+    _ui_w.val_off[id] = slot
+    _ui_w.val_len[id] = slen
+    _ui_w.cursor[id] = slen
+    _ui_meta.v[5] = id
+    return 1
+}
+
+/// Inserts a single ASCII character `ch` at the current cursor position in input widget `id` (max 63 chars).
+@no_alloc
+fn append_char(id: i64, ch: i64) -> i64 {
+    if id < 0 or id >= _ui_meta.v[0] {
+        return 0
+    }
+    if _ui_w.kind[id] != 6 or _ui_w.visible[id] == 0 or _ui_w.enabled[id] == 0 {
+        return 0
+    }
+    cur_len = _ui_w.val_len[id]
+    if cur_len >= 63 {
+        return 0
+    }
+    cur = _ui_w.cursor[id]
+    if cur < 0 { cur = 0 }
+    if cur > cur_len { cur = cur_len }
+    slot = id * 64
+    _ui_w.val_off[id] = slot
+    # Shift bytes [cur..cur_len) right by 1 to insert in the middle of text
+    i = cur_len
+    loop i > cur {
+        _ui_val[slot + i] = _ui_val[slot + i - 1]
+        i = i - 1
+    }
+    _ui_val[slot + cur] = ch
+    _ui_w.val_len[id] = cur_len + 1
+    _ui_w.cursor[id] = cur + 1
+    return 1
+}
+
+/// Deletes the character immediately before the cursor in input widget `id`. Returns 1 if deleted, else 0.
+@no_alloc
+fn backspace(id: i64) -> i64 {
+    if id < 0 or id >= _ui_meta.v[0] {
+        return 0
+    }
+    if _ui_w.kind[id] != 6 or _ui_w.visible[id] == 0 or _ui_w.enabled[id] == 0 {
+        return 0
+    }
+    cur_len = _ui_w.val_len[id]
+    cur = _ui_w.cursor[id]
+    if cur > cur_len { cur = cur_len }
+    if cur <= 0 {
+        return 0
+    }
+    slot = id * 64
+    i = cur - 1
+    loop i + 1 < cur_len {
+        _ui_val[slot + i] = _ui_val[slot + i + 1]
+        i = i + 1
+    }
+    _ui_w.val_len[id] = cur_len - 1
+    _ui_w.cursor[id] = cur - 1
+    return 1
+}
+
+/// Deletes the character AT the cursor position (Delete key). Returns 1 if deleted, else 0.
+@no_alloc
+fn delete_char(id: i64) -> i64 {
+    if id < 0 or id >= _ui_meta.v[0] {
+        return 0
+    }
+    if _ui_w.kind[id] != 6 or _ui_w.visible[id] == 0 or _ui_w.enabled[id] == 0 {
+        return 0
+    }
+    cur_len = _ui_w.val_len[id]
+    cur = _ui_w.cursor[id]
+    if cur < 0 or cur >= cur_len {
+        return 0
+    }
+    slot = id * 64
+    i = cur
+    loop i + 1 < cur_len {
+        _ui_val[slot + i] = _ui_val[slot + i + 1]
+        i = i + 1
+    }
+    _ui_w.val_len[id] = cur_len - 1
+    return 1
+}
+
+/// Clears all text from input widget `id` and resets its cursor to 0. Returns 1 on success.
+@no_alloc
+fn clear_input(id: i64) -> i64 {
+    if id < 0 or id >= _ui_meta.v[0] {
+        return 0
+    }
+    if _ui_w.kind[id] != 6 {
+        return 0
+    }
+    _ui_w.val_len[id] = 0
+    _ui_w.cursor[id] = 0
+    return 1
+}
+
+/// Returns 1 if widget `id`'s current input value equals `expected`, else 0.
+@no_alloc
+fn value_eq(id: i64, expected: []u8) -> i64 {
+    if id < 0 or id >= _ui_meta.v[0] {
+        return 0
+    }
+    if _ui_w.val_len[id] != expected.len {
+        return 0
+    }
+    off = _ui_w.val_off[id]
+    for i in 0..expected.len {
+        if _ui_val[off + i] != expected[i] {
+            return 0
+        }
+    }
+    return 1
+}
+
+/// Returns 1 if widget `id`'s label/text equals `expected`, else 0.
+@no_alloc
+fn text_eq(id: i64, expected: []u8) -> i64 {
+    if id < 0 or id >= _ui_meta.v[0] {
+        return 0
+    }
+    if _ui_w.text_len[id] != expected.len {
+        return 0
+    }
+    off = _ui_w.text_off[id]
+    for i in 0..expected.len {
+        if _ui_text[off + i] != expected[i] {
+            return 0
+        }
+    }
+    return 1
+}
+
+@no_alloc
+fn set_visible(id: i64, v: i64) -> i64 {
+    if id >= 0 and id < _ui_meta.v[0] {
+        _ui_w.visible[id] = v
+    }
+    return 0
+}
+
+@no_alloc
+fn set_enabled(id: i64, v: i64) -> i64 {
+    if id >= 0 and id < _ui_meta.v[0] {
+        _ui_w.enabled[id] = v
+    }
+    return 0
+}
+
+@no_alloc
+fn is_visible(id: i64) -> i64 {
+    if id < 0 or id >= _ui_meta.v[0] {
+        return 0
+    }
+    return _ui_w.visible[id]
+}
+
+@no_alloc
+fn is_enabled(id: i64) -> i64 {
+    if id < 0 or id >= _ui_meta.v[0] {
+        return 0
+    }
+    return _ui_w.enabled[id]
+}
+
+@no_alloc
+fn was_clicked(id: i64) -> i64 {
+    if id < 0 or id >= _ui_meta.v[0] {
+        return 0
+    }
+    if _ui_w.clicked[id] > 0 {
+        return 1
+    }
+    return 0
+}
+
+@no_alloc
+fn click_count(id: i64) -> i64 {
+    if id < 0 or id >= _ui_meta.v[0] {
+        return 0
+    }
+    return _ui_w.clicked[id]
+}
+
+@no_alloc
+fn is_checked(id: i64) -> i64 {
+    if id < 0 or id >= _ui_meta.v[0] {
+        return 0
+    }
+    return _ui_w.checked[id]
+}
+
+@no_alloc
+fn is_focused(id: i64) -> i64 {
+    if _ui_meta.v[5] == id {
+        return 1
+    }
+    return 0
+}
+
+@no_alloc
+fn widget_count() -> i64 {
+    return _ui_meta.v[0]
+}
+
+@no_alloc
+fn get_x(id: i64) -> i64 {
+    return _ui_w.x[id]
+}
+
+@no_alloc
+fn get_y(id: i64) -> i64 {
+    return _ui_w.y[id]
+}
+
+@no_alloc
+fn get_w(id: i64) -> i64 {
+    return _ui_w.w[id]
+}
+
+@no_alloc
+fn get_h(id: i64) -> i64 {
+    return _ui_w.h[id]
+}
+
+/// Layout assertion: returns 1 if every visible widget lies strictly inside the window bounds.
+@no_alloc
+fn assert_in_bounds() -> i64 {
+    n = _ui_meta.v[0]
+    ww = _ui_meta.v[1]
+    wh = _ui_meta.v[2]
+    for id in 1..n {
+        if _ui_w.visible[id] == 1 {
+            x0 = _ui_w.x[id]
+            y0 = _ui_w.y[id]
+            x1 = x0 + _ui_w.w[id]
+            y1 = y0 + _ui_w.h[id]
+            if x0 < 0 or y0 < 0 or x1 > ww or y1 > wh {
+                return 0
+            }
+        }
+    }
+    return 1
+}
+
+/// Layout assertion: returns 1 if no two visible non-modal leaf widgets overlap each other.
+@no_alloc
+fn assert_no_overlap() -> i64 {
+    n = _ui_meta.v[0]
+    for a in 1..n {
+        if _ui_w.kind[a] >= 4 and _ui_w.kind[a] != 9 and _ui_w.visible[a] == 1 {
+            ax0 = _ui_w.x[a]
+            ay0 = _ui_w.y[a]
+            ax1 = ax0 + _ui_w.w[a]
+            ay1 = ay0 + _ui_w.h[a]
+            for b in (a + 1)..n {
+                if _ui_w.kind[b] >= 4 and _ui_w.kind[b] != 9 and _ui_w.visible[b] == 1 {
+                    bx0 = _ui_w.x[b]
+                    by0 = _ui_w.y[b]
+                    bx1 = bx0 + _ui_w.w[b]
+                    by1 = by0 + _ui_w.h[b]
+                    if ax0 < bx1 and ax1 > bx0 and ay0 < by1 and ay1 > by0 {
+                        return 0
+                    }
+                }
+            }
+        }
+    }
+    return 1
+}
+
+/// Renders all visible widgets into the internal software framebuffer (scaled into 128x128)
+/// and returns a deterministic FNV-1a 64-bit visual snapshot hash for visual regression tests.
+@no_alloc
+fn render() -> i64 {
+    ww = _ui_meta.v[1]
+    wh = _ui_meta.v[2]
+    if ww <= 0 or wh <= 0 {
+        return 0
+    }
+    fw = 128
+    fh = 128
+    _ui_meta.v[6] = fw
+    _ui_meta.v[7] = fh
+    # Clear framebuffer with background color 16
+    for idx in 0..16384 {
+        _ui_fb[idx] = 16
+    }
+    n = _ui_meta.v[0]
+    for id in 1..n {
+        if _ui_w.kind[id] >= 4 and _ui_w.visible[id] == 1 {
+            sx0 = (_ui_w.x[id] * fw) / ww
+            sy0 = (_ui_w.y[id] * fh) / wh
+            sx1 = ((_ui_w.x[id] + _ui_w.w[id]) * fw) / ww
+            sy1 = ((_ui_w.y[id] + _ui_w.h[id]) * fh) / wh
+            if sx0 < 0 {
+                sx0 = 0
+            }
+            if sy0 < 0 {
+                sy0 = 0
+            }
+            if sx1 > fw {
+                sx1 = fw
+            }
+            if sy1 > fh {
+                sy1 = fh
+            }
+            color = 32 + _ui_w.kind[id] * 16
+            if _ui_meta.v[5] == id {
+                color = color + 8
+            }
+            if _ui_w.clicked[id] > 0 {
+                color = color + 4
+            }
+            if _ui_w.checked[id] > 0 {
+                color = color + 2
+            }
+            for py in sy0..sy1 {
+                row = py * fw
+                for px in sx0..sx1 {
+                    _ui_fb[row + px] = color
+                }
+            }
+        }
+    }
+    return framebuffer_hash()
+}
+
+/// Computes the deterministic FNV-1a 64-bit hash of the current software framebuffer.
+@no_alloc
+fn framebuffer_hash() -> i64 {
+    h = 2166136261
+    for i in 0..16384 {
+        h = (h ^ _ui_fb[i]) * 16777619
+    }
+    return h
+}
+
+/// Prints an Android `uiautomator dump`-style UI hierarchy in pure JSON (RFC 8259).
+/// Single canonical format for humans, CI logs, and AI agents.
+@no_alloc
+fn dump() -> i64 {
+    n = _ui_meta.v[0]
+    ww = _ui_meta.v[1]
+    wh = _ui_meta.v[2]
+    foc_id = _ui_meta.v[5]
+    snap = framebuffer_hash()
+    print("{")
+    print("  \"schema\": \"strata.ui.dump.v1\",")
+    print("  \"width\": {ww},")
+    print("  \"height\": {wh},")
+    print("  \"widget_count\": {n},")
+    print("  \"focused_id\": {foc_id},")
+    print("  \"framebuffer_hash\": {snap},")
+    print("  \"widgets\": [")
+    for id in 0..n {
+        k = _ui_w.kind[id]
+        par = _ui_w.parent[id]
+        x0 = _ui_w.x[id]
+        y0 = _ui_w.y[id]
+        x1 = x0 + _ui_w.w[id]
+        y1 = y0 + _ui_w.h[id]
+        vis = _ui_w.visible[id]
+        en = _ui_w.enabled[id]
+        clk = _ui_w.clicked[id]
+        chk = _ui_w.checked[id]
+        foc = is_focused(id)
+        vlen = _ui_w.val_len[id]
+        is_last = 0
+        if id == n - 1 {
+            is_last = 1
+        }
+        if k == 1 {
+            if is_last == 1 {
+                print("    {\"id\": {id}, \"kind\": \"Window\", \"parent\": {par}, \"bounds\": [{x0}, {y0}, {x1}, {y1}], \"visible\": {vis}, \"enabled\": {en}}")
+            } else {
+                print("    {\"id\": {id}, \"kind\": \"Window\", \"parent\": {par}, \"bounds\": [{x0}, {y0}, {x1}, {y1}], \"visible\": {vis}, \"enabled\": {en}},")
+            }
+        }
+        if k == 2 {
+            if is_last == 1 {
+                print("    {\"id\": {id}, \"kind\": \"VBox\", \"parent\": {par}, \"bounds\": [{x0}, {y0}, {x1}, {y1}], \"visible\": {vis}, \"enabled\": {en}}")
+            } else {
+                print("    {\"id\": {id}, \"kind\": \"VBox\", \"parent\": {par}, \"bounds\": [{x0}, {y0}, {x1}, {y1}], \"visible\": {vis}, \"enabled\": {en}},")
+            }
+        }
+        if k == 3 {
+            if is_last == 1 {
+                print("    {\"id\": {id}, \"kind\": \"HBox\", \"parent\": {par}, \"bounds\": [{x0}, {y0}, {x1}, {y1}], \"visible\": {vis}, \"enabled\": {en}}")
+            } else {
+                print("    {\"id\": {id}, \"kind\": \"HBox\", \"parent\": {par}, \"bounds\": [{x0}, {y0}, {x1}, {y1}], \"visible\": {vis}, \"enabled\": {en}},")
+            }
+        }
+        if k == 4 {
+            if is_last == 1 {
+                print("    {\"id\": {id}, \"kind\": \"Label\", \"parent\": {par}, \"bounds\": [{x0}, {y0}, {x1}, {y1}], \"visible\": {vis}, \"enabled\": {en}}")
+            } else {
+                print("    {\"id\": {id}, \"kind\": \"Label\", \"parent\": {par}, \"bounds\": [{x0}, {y0}, {x1}, {y1}], \"visible\": {vis}, \"enabled\": {en}},")
+            }
+        }
+        if k == 5 {
+            if is_last == 1 {
+                print("    {\"id\": {id}, \"kind\": \"Button\", \"parent\": {par}, \"bounds\": [{x0}, {y0}, {x1}, {y1}], \"visible\": {vis}, \"enabled\": {en}, \"focused\": {foc}, \"clicked\": {clk}}")
+            } else {
+                print("    {\"id\": {id}, \"kind\": \"Button\", \"parent\": {par}, \"bounds\": [{x0}, {y0}, {x1}, {y1}], \"visible\": {vis}, \"enabled\": {en}, \"focused\": {foc}, \"clicked\": {clk}},")
+            }
+        }
+        if k == 6 {
+            if is_last == 1 {
+                print("    {\"id\": {id}, \"kind\": \"Input\", \"parent\": {par}, \"bounds\": [{x0}, {y0}, {x1}, {y1}], \"visible\": {vis}, \"enabled\": {en}, \"focused\": {foc}, \"value_len\": {vlen}}")
+            } else {
+                print("    {\"id\": {id}, \"kind\": \"Input\", \"parent\": {par}, \"bounds\": [{x0}, {y0}, {x1}, {y1}], \"visible\": {vis}, \"enabled\": {en}, \"focused\": {foc}, \"value_len\": {vlen}},")
+            }
+        }
+        if k == 7 {
+            if is_last == 1 {
+                print("    {\"id\": {id}, \"kind\": \"Checkbox\", \"parent\": {par}, \"bounds\": [{x0}, {y0}, {x1}, {y1}], \"visible\": {vis}, \"enabled\": {en}, \"focused\": {foc}, \"checked\": {chk}}")
+            } else {
+                print("    {\"id\": {id}, \"kind\": \"Checkbox\", \"parent\": {par}, \"bounds\": [{x0}, {y0}, {x1}, {y1}], \"visible\": {vis}, \"enabled\": {en}, \"focused\": {foc}, \"checked\": {chk}},")
+            }
+        }
+        if k == 8 {
+            lcnt = list_count(id)
+            if is_last == 1 {
+                print("    {\"id\": {id}, \"kind\": \"List\", \"parent\": {par}, \"bounds\": [{x0}, {y0}, {x1}, {y1}], \"visible\": {vis}, \"enabled\": {en}, \"selected\": {chk}, \"item_count\": {lcnt}}")
+            } else {
+                print("    {\"id\": {id}, \"kind\": \"List\", \"parent\": {par}, \"bounds\": [{x0}, {y0}, {x1}, {y1}], \"visible\": {vis}, \"enabled\": {en}, \"selected\": {chk}, \"item_count\": {lcnt}},")
+            }
+        }
+        if k == 9 {
+            if is_last == 1 {
+                print("    {\"id\": {id}, \"kind\": \"Dialog\", \"parent\": {par}, \"bounds\": [{x0}, {y0}, {x1}, {y1}], \"visible\": {vis}, \"open\": {vis}}")
+            } else {
+                print("    {\"id\": {id}, \"kind\": \"Dialog\", \"parent\": {par}, \"bounds\": [{x0}, {y0}, {x1}, {y1}], \"visible\": {vis}, \"open\": {vis}},")
+            }
+        }
+    }
+    print("  ]")
+    print("}")
+    return n
+}
+
+# --- Built-in 5x7 ASCII bitmap font (packed 35-bit row-major bitmaps, zero external files) ---
+
+@pure
+@no_alloc
+fn _glyph_bits(ch: i64) -> i64 {
+    c = ch
+    if c >= 97 and c <= 122 {
+        c = c - 32
+    }
+    if c == 65 { return 15621670449 }  # A
+    if c == 66 { return 32801506878 }  # B
+    if c == 67 { return 15620129326 }  # C
+    if c == 68 { return 30687151708 }  # D
+    if c == 69 { return 33840644639 }  # E
+    if c == 70 { return 33840644624 }  # F
+    if c == 71 { return 15620359726 }  # G
+    if c == 72 { return 18842895921 }  # H
+    if c == 73 { return 15170932878 }  # I
+    if c == 74 { return 7585466956 }   # J
+    if c == 75 { return 18879369809 }  # K
+    if c == 76 { return 17734058527 }  # L
+    if c == 77 { return 19182306865 }  # M
+    if c == 78 { return 19115132465 }  # N
+    if c == 79 { return 15621211694 }  # O
+    if c == 80 { return 32801505808 }  # P
+    if c == 81 { return 15621215821 }  # Q
+    if c == 82 { return 32801509969 }  # R
+    if c == 83 { return 16660235326 }  # S
+    if c == 84 { return 33424543876 }  # T
+    if c == 85 { return 18842437166 }  # U
+    if c == 86 { return 18842436932 }  # V
+    if c == 87 { return 18842572657 }  # W
+    if c == 88 { return 18834663985 }  # X
+    if c == 89 { return 18834657412 }  # Y
+    if c == 90 { return 33321787935 }  # Z
+    if c == 48 { return 15623448110 }  # 0
+    if c == 49 { return 4701950094 }   # 1
+    if c == 50 { return 15604064799 }  # 2
+    if c == 51 { return 32247317566 }  # 3
+    if c == 52 { return 2359917634 }   # 4
+    if c == 53 { return 33854359086 }  # 5
+    if c == 54 { return 15601288750 }  # 6
+    if c == 55 { return 33321787656 }  # 7
+    if c == 56 { return 15621113390 }  # 8
+    if c == 57 { return 15621129262 }  # 9
+    if c == 45 { return 1015808 }      # -
+    if c == 46 { return 396 }          # .
+    if c == 58 { return 415248768 }    # :
+    if c == 47 { return 1143087376 }   # /
+    if c == 43 { return 139432064 }    # +
+    if c == 95 { return 31 }           # _
+    if c == 33 { return 4433514500 }   # !
+    if c == 64 { return 15627639310 }  # @
+    if c == 94 { return 4648337408 }   # ^
+    return 0
+}
+
+@no_alloc
+fn _set_px(ww: i64, wh: i64, x: i64, y: i64, r: i64, g: i64, b: i64) -> i64 {
+    if x < 0 or y < 0 or x >= ww or y >= wh {
+        return 0
+    }
+    off = (y * ww + x) * 4
+    if off + 3 >= 1920000 {
+        return 0
+    }
+    _ui_xrgb[off] = b
+    _ui_xrgb[off + 1] = g
+    _ui_xrgb[off + 2] = r
+    _ui_xrgb[off + 3] = 255
+    return 0
+}
+
+@no_alloc
+fn _fill_rect(ww: i64, wh: i64, rx: i64, ry: i64, rw: i64, rh: i64, r: i64, g: i64, b: i64) -> i64 {
+    x0 = rx
+    y0 = ry
+    x1 = rx + rw
+    y1 = ry + rh
+    if x0 < 0 { x0 = 0 }
+    if y0 < 0 { y0 = 0 }
+    if x1 > ww { x1 = ww }
+    if y1 > wh { y1 = wh }
+    py = y0
+    loop py < y1 {
+        row = py * ww
+        px = x0
+        loop px < x1 {
+            off = (row + px) * 4
+            if off + 3 < 1920000 {
+                _ui_xrgb[off] = b
+                _ui_xrgb[off + 1] = g
+                _ui_xrgb[off + 2] = r
+                _ui_xrgb[off + 3] = 255
+            }
+            px = px + 1
+        }
+        py = py + 1
+    }
+    return 0
+}
+
+@no_alloc
+fn _draw_border(ww: i64, wh: i64, rx: i64, ry: i64, rw: i64, rh: i64, r: i64, g: i64, b: i64) -> i64 {
+    _fill_rect(ww, wh, rx, ry, rw, 1, r, g, b)
+    _fill_rect(ww, wh, rx, ry + rh - 1, rw, 1, r, g, b)
+    _fill_rect(ww, wh, rx, ry, 1, rh, r, g, b)
+    _fill_rect(ww, wh, rx + rw - 1, ry, 1, rh, r, g, b)
+    return 0
+}
+
+@no_alloc
+fn _draw_char(ww: i64, wh: i64, cx: i64, cy: i64, ch: i64, r: i64, g: i64, b: i64) -> i64 {
+    bits = _glyph_bits(ch)
+    if bits == 0 {
+        return 0
+    }
+    row = 0
+    loop row < 7 {
+        col = 0
+        loop col < 5 {
+            bit_idx = (6 - row) * 5 + (4 - col)
+            if ((bits >> bit_idx) & 1) == 1 {
+                # 2x scale for crisp readability (10x14 glyph)
+                _fill_rect(ww, wh, cx + col * 2, cy + row * 2, 2, 2, r, g, b)
+            }
+            col = col + 1
+        }
+        row = row + 1
+    }
+    return 0
+}
+
+@no_alloc
+fn _draw_text_from_arena(ww: i64, wh: i64, tx: i64, ty: i64, off: i64, slen: i64, use_val: i64, r: i64, g: i64, b: i64) -> i64 {
+    i = 0
+    loop i < slen {
+        ch = 32
+        if use_val == 1 {
+            ch = _ui_val[off + i]
+        } else {
+            ch = _ui_text[off + i]
+        }
+        _draw_char(ww, wh, tx + i * 11, ty, ch, r, g, b)
+        i = i + 1
+    }
+    return 0
+}
+
+/// Renders the entire UI tree into the native XRGB8888 framebuffer (`_ui_xrgb`, up to 800x600).
+/// Returns total rendered byte count (`w * h * 4`).
+@no_alloc
+fn render_xrgb() -> i64 {
+    ww = _ui_meta.v[1]
+    wh = _ui_meta.v[2]
+    if ww <= 0 or wh <= 0 {
+        return 0
+    }
+    if ww > 800 { ww = 800 }
+    if wh > 600 { wh = 600 }
+    # Deep slate window background (#181C24)
+    _fill_rect(ww, wh, 0, 0, ww, wh, 24, 28, 36)
+
+    n = _ui_meta.v[0]
+    # Pass 1: Container backgrounds (VBox / HBox)
+    for id in 1..n {
+        k = _ui_w.kind[id]
+        if _ui_w.visible[id] == 1 {
+            if k == 2 or k == 3 {
+                _fill_rect(ww, wh, _ui_w.x[id] - 8, _ui_w.y[id] - 8, _ui_w.w[id] + 16, _ui_w.h[id] + 16, 34, 39, 51)
+                _draw_border(ww, wh, _ui_w.x[id] - 8, _ui_w.y[id] - 8, _ui_w.w[id] + 16, _ui_w.h[id] + 16, 52, 60, 78)
+            }
+        }
+    }
+    # Pass 2: Leaf widgets
+    for id in 1..n {
+        if _ui_w.visible[id] == 1 {
+            k = _ui_w.kind[id]
+            wx = _ui_w.x[id]
+            wy = _ui_w.y[id]
+            wd = _ui_w.w[id]
+            ht = _ui_w.h[id]
+            foc = is_focused(id)
+            if k == 4 {
+                # Label
+                _draw_text_from_arena(ww, wh, wx + 4, wy + 7, _ui_w.text_off[id], _ui_w.text_len[id], 0, 243, 244, 246)
+            }
+            if k == 5 {
+                # Button: green ONLY while actively pressed (`pressed_id == id`), bright blue on hover!
+                br = 37
+                bg = 99
+                bb = 235
+                hov = 0
+                if _ui_meta.v[12] == id {
+                    hov = 1
+                }
+                if _ui_w.enabled[id] == 0 {
+                    br = 55
+                    bg = 65
+                    bb = 81
+                } else if _ui_meta.v[13] == id {
+                    br = 22
+                    bg = 163
+                    bb = 74
+                } else if hov == 1 {
+                    br = 59
+                    bg = 130
+                    bb = 246
+                }
+                _fill_rect(ww, wh, wx, wy, wd, ht, br, bg, bb)
+                if hov == 1 {
+                    _draw_border(ww, wh, wx, wy, wd, ht, 255, 255, 255)
+                    _draw_border(ww, wh, wx + 1, wy + 1, wd - 2, ht - 2, 191, 219, 254)
+                } else {
+                    _draw_border(ww, wh, wx, wy, wd, ht, 147, 197, 253)
+                }
+                _draw_text_from_arena(ww, wh, wx + 12, wy + 11, _ui_w.text_off[id], _ui_w.text_len[id], 0, 255, 255, 255)
+            }
+            if k == 6 {
+                # Input box
+                _fill_rect(ww, wh, wx, wy, wd, ht, 17, 21, 28)
+                if foc == 1 {
+                    _draw_border(ww, wh, wx, wy, wd, ht, 96, 165, 250)
+                } else if _ui_meta.v[12] == id {
+                    _draw_border(ww, wh, wx, wy, wd, ht, 147, 197, 253)
+                } else {
+                    _draw_border(ww, wh, wx, wy, wd, ht, 75, 85, 99)
+                }
+                if _ui_w.val_len[id] > 0 {
+                    _draw_text_from_arena(ww, wh, wx + 10, wy + 10, _ui_w.val_off[id], _ui_w.val_len[id], 1, 243, 244, 246)
+                } else {
+                    _draw_text_from_arena(ww, wh, wx + 10, wy + 10, _ui_w.text_off[id], _ui_w.text_len[id], 0, 120, 130, 148)
+                }
+                if foc == 1 {
+                    # Visible typing cursor bar at exact cursor position (mid-text editing!)
+                    cur_x = wx + 10 + _ui_w.cursor[id] * 11
+                    if cur_x < wx + wd - 6 {
+                        _fill_rect(ww, wh, cur_x, wy + 8, 2, 18, 96, 165, 250)
+                    }
+                }
+            }
+            if k == 7 {
+                # Checkbox
+                if _ui_meta.v[12] == id {
+                    _fill_rect(ww, wh, wx, wy, wd, ht, 43, 50, 66)
+                }
+                _fill_rect(ww, wh, wx + 2, wy + 4, 20, 20, 17, 21, 28)
+                if _ui_meta.v[12] == id {
+                    _draw_border(ww, wh, wx + 2, wy + 4, 20, 20, 255, 255, 255)
+                } else {
+                    _draw_border(ww, wh, wx + 2, wy + 4, 20, 20, 96, 165, 250)
+                }
+                if _ui_w.checked[id] == 1 {
+                    _fill_rect(ww, wh, wx + 6, wy + 8, 12, 12, 34, 197, 94)
+                }
+                _draw_text_from_arena(ww, wh, wx + 32, wy + 7, _ui_w.text_off[id], _ui_w.text_len[id], 0, 229, 231, 235)
+            }
+            if k == 8 {
+                # List: dark frame + 28px selectable rows
+                _fill_rect(ww, wh, wx, wy, wd, ht, 17, 21, 28)
+                if _ui_meta.v[12] == id or foc == 1 {
+                    _draw_border(ww, wh, wx, wy, wd, ht, 96, 165, 250)
+                } else {
+                    _draw_border(ww, wh, wx, wy, wd, ht, 75, 85, 99)
+                }
+                tot_items = _ui_list_meta.v[0]
+                sel = _ui_w.checked[id]
+                row_idx = 0
+                for li in 0..tot_items {
+                    if _ui_list_items.list_id[li] == id {
+                        ry = wy + 4 + row_idx * 28
+                        if ry + 26 <= wy + ht {
+                            if row_idx == sel {
+                                _fill_rect(ww, wh, wx + 4, ry, wd - 8, 26, 29, 78, 216)
+                                _draw_text_from_arena(ww, wh, wx + 12, ry + 6, _ui_list_items.text_off[li], _ui_list_items.text_len[li], 0, 255, 255, 255)
+                            } else {
+                                _fill_rect(ww, wh, wx + 4, ry, wd - 8, 26, 26, 31, 42)
+                                _draw_text_from_arena(ww, wh, wx + 12, ry + 6, _ui_list_items.text_off[li], _ui_list_items.text_len[li], 0, 209, 213, 219)
+                            }
+                        }
+                        row_idx = row_idx + 1
+                    }
+                }
+            }
+        }
+    }
+    # Pass 3: Client-side titlebar controls: [_] Minimize, [+] Maximize/Restore, [X] Close (with hover!)
+    htb = _ui_meta.v[14]
+    # Minimize [_] at [ww - 104, 6, 28, 24]
+    if htb == 1 {
+        _fill_rect(ww, wh, ww - 104, 6, 28, 24, 71, 85, 105)
+        _draw_border(ww, wh, ww - 104, 6, 28, 24, 255, 255, 255)
+    } else {
+        _fill_rect(ww, wh, ww - 104, 6, 28, 24, 51, 65, 85)
+        _draw_border(ww, wh, ww - 104, 6, 28, 24, 100, 116, 139)
+    }
+    _draw_char(ww, wh, ww - 95, 11, 95, 241, 245, 249)
+    # Maximize [+] at [ww - 70, 6, 28, 24]
+    if wayland.is_maximized() == 1 {
+        _fill_rect(ww, wh, ww - 70, 6, 28, 24, 37, 99, 235)
+    } else if htb == 2 {
+        _fill_rect(ww, wh, ww - 70, 6, 28, 24, 71, 85, 105)
+    } else {
+        _fill_rect(ww, wh, ww - 70, 6, 28, 24, 51, 65, 85)
+    }
+    if htb == 2 {
+        _draw_border(ww, wh, ww - 70, 6, 28, 24, 255, 255, 255)
+    } else {
+        _draw_border(ww, wh, ww - 70, 6, 28, 24, 100, 116, 139)
+    }
+    _draw_char(ww, wh, ww - 61, 11, 43, 241, 245, 249)
+    # Close [X] at [ww - 36, 6, 30, 24]
+    if htb == 3 {
+        _fill_rect(ww, wh, ww - 36, 6, 30, 24, 239, 68, 68)
+        _draw_border(ww, wh, ww - 36, 6, 30, 24, 255, 255, 255)
+    } else {
+        _fill_rect(ww, wh, ww - 36, 6, 30, 24, 220, 38, 38)
+        _draw_border(ww, wh, ww - 36, 6, 30, 24, 248, 113, 113)
+    }
+    _draw_char(ww, wh, ww - 26, 11, 88, 255, 255, 255)
+    # Pass 4: Active Modal Dialog overlay (topmost layer!)
+    dlg = _ui_meta.v[15]
+    if dlg >= 0 and _ui_w.visible[dlg] == 1 {
+        dx = _ui_w.x[dlg]
+        dy = _ui_w.y[dlg]
+        dw = _ui_w.w[dlg]
+        dh = _ui_w.h[dlg]
+        # Shadow + modal card (#1E293B) + bright blue 2px border
+        _fill_rect(ww, wh, dx + 6, dy + 6, dw, dh, 8, 10, 14)
+        _fill_rect(ww, wh, dx, dy, dw, dh, 30, 41, 59)
+        _fill_rect(ww, wh, dx, dy, dw, 34, 15, 23, 42)
+        _draw_border(ww, wh, dx, dy, dw, dh, 96, 165, 250)
+        _draw_border(ww, wh, dx + 1, dy + 1, dw - 2, dh - 2, 59, 130, 246)
+        # Title & message
+        _draw_text_from_arena(ww, wh, dx + 14, dy + 10, _ui_w.text_off[dlg], _ui_w.text_len[dlg], 0, 248, 250, 252)
+        _draw_text_from_arena(ww, wh, dx + 14, dy + 54, _ui_w.val_off[dlg], _ui_w.val_len[dlg], 1, 203, 213, 225)
+        # OK button at [dx + dw - 96, dy + dh - 44, 80, 30]
+        ok_x = dx + dw - 96
+        ok_y = dy + dh - 44
+        _fill_rect(ww, wh, ok_x, ok_y, 80, 30, 37, 99, 235)
+        _draw_border(ww, wh, ok_x, ok_y, 80, 30, 191, 219, 254)
+        _draw_char(ww, wh, ok_x + 28, ok_y + 8, 79, 255, 255, 255)
+        _draw_char(ww, wh, ok_x + 40, ok_y + 8, 75, 255, 255, 255)
+    }
+    return ww * wh * 4
+}
+
+/// Returns packed `0x00RRGGBB` pixel value at `(x, y)` from the XRGB8888 framebuffer (for tests).
+@no_alloc
+fn xrgb_pixel(x: i64, y: i64) -> i64 {
+    ww = _ui_meta.v[1]
+    if ww > 800 { ww = 800 }
+    off = (y * ww + x) * 4
+    if off < 0 or off + 2 >= 1920000 {
+        return 0
+    }
+    b = _ui_xrgb[off]
+    g = _ui_xrgb[off + 1]
+    r = _ui_xrgb[off + 2]
+    return (r << 16) | (g << 8) | b
+}
+
+@no_alloc
+fn _push_frame_to_shm(shm_fd: i64, fb_bytes: i64) -> i64 {
+    fb_sl = _ui_xrgb[0..fb_bytes]
+    fb_ptr = wayland.slice_ptr(fb_sl)
+    return wayland.sys_pwrite64(shm_fd, fb_ptr, fb_bytes, 0)
+}
+
+/// Opens the native window for an interactive app event loop (`open` -> `loop is_open() { poll_event() }` -> `close`).
+/// Returns: 0 if Linux Wayland window is open and ready for `poll_event()`, 1 if Windows Win32 ran and closed, -1 if headless.
+@no_alloc
+fn open(title: []u8) -> i64 {
+    ww = _ui_meta.v[1]
+    wh = _ui_meta.v[2]
+    if ww <= 0 or wh <= 0 {
+        return -1
+    }
+    if ww > 800 { ww = 800 }
+    if wh > 600 { wh = 600 }
+    fb_bytes = render_xrgb()
+    fb_sl = _ui_xrgb[0..fb_bytes]
+    fb_ptr = wayland.slice_ptr(fb_sl)
+    win_rc = __sys_ui_present(fb_ptr, ww, wh)
+    if win_rc >= 0 {
+        return 1
+    }
+    wl_fd = wayland.connect()
+    if wl_fd < 0 {
+        return -1
+    }
+    wayland.send_get_registry(wl_fd)
+    wayland.send_sync(wl_fd, 3)
+    loop wayland.is_sync_done() == 0 and wayland.is_closed() == 0 {
+        wayland.poll_once(wl_fd)
+    }
+    if wayland.is_closed() == 1 {
+        file_close(wl_fd)
+        return -1
+    }
+    if wayland.bind_globals_sequential(wl_fd) == 0 {
+        file_close(wl_fd)
+        return -1
+    }
+
+    wayland.send_create_surface(wl_fd, 4, 8)
+    wayland.send_get_xdg_surface(wl_fd, 6, 9, 8)
+    wayland.send_get_toplevel(wl_fd, 9, 10)
+    wayland.send_set_title(wl_fd, 10, title)
+    wayland.send_commit(wl_fd, 8)
+
+    shm_fd = wayland.create_shm_fd(fb_bytes)
+    if shm_fd < 0 {
+        file_close(wl_fd)
+        return -1
+    }
+    _push_frame_to_shm(shm_fd, fb_bytes)
+    wayland.send_create_pool(wl_fd, 5, 11, shm_fd, fb_bytes)
+    wayland.send_create_buffer(wl_fd, 11, 12, ww, wh)
+
+    if wayland.has_seat() == 1 {
+        wayland.send_get_pointer(wl_fd, 7, 13)
+        wayland.send_get_keyboard(wl_fd, 7, 14)
+    }
+
+    loop wayland.is_configured() == 0 and wayland.is_closed() == 0 {
+        wayland.poll_once(wl_fd)
+    }
+    if wayland.is_closed() == 1 {
+        file_close(shm_fd)
+        file_close(wl_fd)
+        return -1
+    }
+    wayland.send_attach_damage_commit(wl_fd, 8, 12, ww, wh)
+    _ui_meta.v[8] = wl_fd
+    _ui_meta.v[9] = shm_fd
+    _ui_meta.v[10] = fb_bytes
+    _ui_meta.v[11] = 1
+    return 0
+}
+
+/// Returns 1 while the native window is open, else 0.
+@no_alloc
+fn is_open() -> i64 {
+    if _ui_meta.v[11] == 1 and wayland.is_closed() == 0 {
+        return 1
+    }
+    return 0
+}
+
+/// Re-renders the XRGB8888 framebuffer and presents it to the live window.
+@no_alloc
+fn redraw() -> i64 {
+    if _ui_meta.v[11] == 0 or wayland.is_closed() == 1 {
+        return 0
+    }
+    ww = _ui_meta.v[1]
+    wh = _ui_meta.v[2]
+    if ww > 800 { ww = 800 }
+    if wh > 600 { wh = 600 }
+    fb_bytes = render_xrgb()
+    _push_frame_to_shm(_ui_meta.v[9], fb_bytes)
+    wayland.send_attach_damage_commit(_ui_meta.v[8], 8, 12, ww, wh)
+    return 1
+}
+
+/// Waits for the next OS UI event (0% CPU idle, 40ms key repeat while holding keys).
+/// Automatically handles [_] Minimize, [+] Maximize, [X] Close, Esc, typing, Backspace, and clicks.
+/// Returns the clicked widget ID (>= 0) so your app can run custom button logic, or -1 otherwise.
+@no_alloc
+fn poll_event() -> i64 {
+    if is_open() == 0 {
+        return -1
+    }
+    wl_fd = _ui_meta.v[8]
+    ww = _ui_meta.v[1]
+    wh = _ui_meta.v[2]
+    if ww > 800 { ww = 800 }
+    if wh > 600 { wh = 600 }
+    wayland.poll_wait(wl_fd)
+    dirty = 0
+    clicked_id = -1
+    if wayland.take_motion() == 1 {
+        new_hov = -1
+        new_tb = 0
+        if wayland.pointer_inside() == 1 {
+            mx = wayland.mouse_x()
+            my = wayland.mouse_y()
+            if mx >= ww - 36 and mx < ww - 6 and my >= 6 and my < 30 {
+                new_tb = 3
+            } else if mx >= ww - 70 and mx < ww - 42 and my >= 6 and my < 30 {
+                new_tb = 2
+            } else if mx >= ww - 104 and mx < ww - 76 and my >= 6 and my < 30 {
+                new_tb = 1
+            } else {
+                h = hit_test(mx, my)
+                if h >= 0 and _ui_w.kind[h] >= 5 {
+                    new_hov = h
+                }
+            }
+        }
+        if new_hov != _ui_meta.v[12] or new_tb != _ui_meta.v[14] {
+            _ui_meta.v[12] = new_hov
+            _ui_meta.v[14] = new_tb
+            dirty = 1
+        }
+    }
+    if wayland.take_click() == 1 {
+        cx = wayland.click_x()
+        cy = wayland.click_y()
+        if cx >= ww - 36 and cx < ww - 6 and cy >= 6 and cy < 30 {
+            wayland.request_close()
+        } else if cx >= ww - 70 and cx < ww - 42 and cy >= 6 and cy < 30 {
+            wayland.toggle_maximize(wl_fd, 10)
+            dirty = 1
+        } else if cx >= ww - 104 and cx < ww - 76 and cy >= 6 and cy < 30 {
+            wayland.send_set_minimized(wl_fd, 10)
+        } else {
+            hit = click_at(cx, cy)
+            if hit >= 0 {
+                clicked_id = hit
+                if _ui_w.kind[hit] == 5 {
+                    _ui_meta.v[13] = hit
+                }
+                dirty = 1
+            }
+        }
+    }
+    if wayland.take_release() == 1 {
+        if _ui_meta.v[13] >= 0 {
+            _ui_meta.v[13] = -1
+            dirty = 1
+        }
+    }
+    if wayland.take_key() == 1 {
+        kc = wayland.key_code()
+        ch = wayland.evdev_to_ascii_shifted(kc, wayland.shift_down())
+        dlg = _ui_meta.v[15]
+        if dlg >= 0 and _ui_w.visible[dlg] == 1 {
+            if ch == 27 or ch == 13 {
+                dialog_close(dlg)
+                dirty = 1
+            }
+        } else if ch == 27 {
+            wayland.request_close()
+        } else {
+            foc = _ui_meta.v[5]
+            if foc >= 0 and _ui_w.kind[foc] == 6 {
+                if kc == 105 {
+                    # Left Arrow
+                    set_cursor(foc, _ui_w.cursor[foc] - 1)
+                    dirty = 1
+                } else if kc == 106 {
+                    # Right Arrow
+                    set_cursor(foc, _ui_w.cursor[foc] + 1)
+                    dirty = 1
+                } else if kc == 102 {
+                    # Home
+                    set_cursor(foc, 0)
+                    dirty = 1
+                } else if kc == 107 {
+                    # End
+                    set_cursor(foc, _ui_w.val_len[foc])
+                    dirty = 1
+                } else if kc == 111 {
+                    # Delete key
+                    if delete_char(foc) == 1 {
+                        dirty = 1
+                    }
+                } else if ch == 8 {
+                    if backspace(foc) == 1 {
+                        dirty = 1
+                    }
+                } else if ch >= 32 and ch <= 126 {
+                    if append_char(foc, ch) == 1 {
+                        dirty = 1
+                    }
+                }
+            }
+        }
+    }
+    if dirty == 1 and wayland.is_closed() == 0 {
+        redraw()
+    }
+    return clicked_id
+}
+
+/// Closes the live native window and releases OS file descriptors.
+@no_alloc
+fn close() -> i64 {
+    if _ui_meta.v[9] >= 0 {
+        file_close(_ui_meta.v[9])
+        _ui_meta.v[9] = -1
+    }
+    if _ui_meta.v[8] >= 0 {
+        file_close(_ui_meta.v[8])
+        _ui_meta.v[8] = -1
+    }
+    _ui_meta.v[11] = 0
+    return 0
+}
+
+/// Convenience helper: opens the window, runs the default event loop until closed, and cleans up.
+@no_alloc
+fn show(title: []u8) -> i64 {
+    rc = open(title)
+    if rc == 1 {
+        return 0
+    }
+    if rc < 0 {
+        return -1
+    }
+    loop is_open() == 1 {
+        poll_event()
+    }
+    close()
+    return 0
+}

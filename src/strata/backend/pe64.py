@@ -8,58 +8,138 @@ from strata.ir.validator import validate_ir
 PE_IMAGE_BASE = 0x0000000140000000
 PE_FILE_ALIGN = 0x200
 PE_SECT_ALIGN = 0x1000
+STRATA_UNIVERSAL_MAGIC = b"STRATA\x01\x00"
 
-KERNEL32_IMPORTS = ("ExitProcess", "GetStdHandle", "WriteFile", "VirtualAlloc")
+# Ordered catalog of supported Windows system DLL imports.
+# Only DLLs and symbols actually referenced by relocations are emitted into the PE32+ IAT
+# (keeping console binaries minimal and free of GUI DLLs until std.ui is used).
+DLL_IMPORTS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    (
+        "KERNEL32.dll",
+        (
+            "ExitProcess",
+            "GetStdHandle",
+            "WriteFile",
+            "ReadFile",
+            "CreateFileA",
+            "CloseHandle",
+            "VirtualAlloc",
+            "VirtualFree",
+            "GetTickCount64",
+            "Sleep",
+        ),
+    ),
+    (
+        "USER32.dll",
+        (
+            "RegisterClassExA",
+            "CreateWindowExA",
+            "DefWindowProcA",
+            "GetMessageA",
+            "PeekMessageA",
+            "TranslateMessage",
+            "DispatchMessageA",
+            "GetDC",
+            "ReleaseDC",
+            "DestroyWindow",
+            "IsWindow",
+        ),
+    ),
+    (
+        "GDI32.dll",
+        (
+            "StretchDIBits",
+        ),
+    ),
+)
+
+KERNEL32_IMPORTS = DLL_IMPORTS[0][1]
 
 
 def _align(val: int, align: int) -> int:
     return (val + align - 1) & ~(align - 1)
 
 
+def _select_active_imports(needed_symbols: set[str] | None) -> list[tuple[str, list[str]]]:
+    """Select only the DLLs and functions referenced by the compiled program."""
+    if needed_symbols is None:
+        return [("KERNEL32.dll", list(KERNEL32_IMPORTS))]
+    active: list[tuple[str, list[str]]] = []
+    for dll_name, funcs in DLL_IMPORTS:
+        used = [fn for fn in funcs if f".iat.{fn}" in needed_symbols]
+        if used:
+            active.append((dll_name, used))
+    if not active:
+        active.append(("KERNEL32.dll", ["ExitProcess"]))
+    return active
+
+
 def _build_rdata_section(
     rdata_rva: int,
     ro_entries: list[tuple[str, bytes]],
+    needed_symbols: set[str] | None = None,
 ) -> tuple[bytes, dict[str, int], int, int, int, int]:
-    """Build .rdata containing IAT, Import Directory for KERNEL32.dll, Hint/Names, and program .rodata."""
-    n_imp = len(KERNEL32_IMPORTS)
+    """Build .rdata containing multi-DLL IAT, Import Directory, Hint/Names, and program .rodata."""
+    active_dlls = _select_active_imports(needed_symbols)
+    n_dlls = len(active_dlls)
+
+    # Layout inside .rdata:
+    #   [IAT blocks (each: len(funcs)+1 QWORDs)]
+    #   [IDT: (n_dlls + 1) * 20 bytes]
+    #   [ILT blocks (each: len(funcs)+1 QWORDs)]
+    #   [Hint/Name entries + DLL ASCII names]
+    #   [16-byte aligned program .rodata]
     iat_off = 0
-    iat_size = (n_imp + 1) * 8
-    idt_off = iat_off + iat_size
-    idt_size = 40  # 1 IMAGE_IMPORT_DESCRIPTOR (20 B) + 20 B null terminator
-    ilt_off = idt_off + idt_size
-    ilt_size = (n_imp + 1) * 8
-    names_off = ilt_off + ilt_size
+    iat_offsets: list[int] = []
+    cursor = 0
+    for _, funcs in active_dlls:
+        iat_offsets.append(cursor)
+        cursor += (len(funcs) + 1) * 8
+    iat_total_size = cursor
 
-    buf = bytearray(names_off)
-    hint_rvas: list[int] = []
-    for name in KERNEL32_IMPORTS:
-        if len(buf) & 1:
-            buf.append(0)
-        hint_rvas.append(rdata_rva + len(buf))
-        buf.extend(struct.pack("<H", 0))  # Hint = 0
-        buf.extend(name.encode("ascii") + b"\x00")
+    idt_off = cursor
+    idt_size = (n_dlls + 1) * 20
+    cursor += idt_size
+    # Align ILT to 8 bytes
+    cursor = _align(cursor, 8)
 
-    dll_name_rva = rdata_rva + len(buf)
-    buf.extend(b"KERNEL32.dll\x00")
+    ilt_offsets: list[int] = []
+    for _, funcs in active_dlls:
+        ilt_offsets.append(cursor)
+        cursor += (len(funcs) + 1) * 8
 
-    # Fill IAT and ILT with RVAs to Hint/Name entries
+    buf = bytearray(cursor)
     sym_rvas: dict[str, int] = {}
-    for idx, (name, hrva) in enumerate(zip(KERNEL32_IMPORTS, hint_rvas)):
-        struct.pack_into("<Q", buf, iat_off + idx * 8, hrva)
-        struct.pack_into("<Q", buf, ilt_off + idx * 8, hrva)
-        sym_rvas[f".iat.{name}"] = rdata_rva + iat_off + idx * 8
 
-    # Fill Import Directory Table entry for KERNEL32.dll
-    struct.pack_into(
-        "<IIIII",
-        buf,
-        idt_off,
-        rdata_rva + ilt_off,  # OriginalFirstThunk (ILT)
-        0,  # TimeDateStamp
-        0,  # ForwarderChain
-        dll_name_rva,  # Name
-        rdata_rva + iat_off,  # FirstThunk (IAT)
-    )
+    for dll_idx, (dll_name, funcs) in enumerate(active_dlls):
+        hint_rvas: list[int] = []
+        for fn_name in funcs:
+            if len(buf) & 1:
+                buf.append(0)
+            hint_rvas.append(rdata_rva + len(buf))
+            buf.extend(struct.pack("<H", 0))  # Hint = 0
+            buf.extend(fn_name.encode("ascii") + b"\x00")
+
+        dll_name_rva = rdata_rva + len(buf)
+        buf.extend(dll_name.encode("ascii") + b"\x00")
+
+        dll_iat_off = iat_offsets[dll_idx]
+        dll_ilt_off = ilt_offsets[dll_idx]
+        for idx, (fn_name, hrva) in enumerate(zip(funcs, hint_rvas)):
+            struct.pack_into("<Q", buf, dll_iat_off + idx * 8, hrva)
+            struct.pack_into("<Q", buf, dll_ilt_off + idx * 8, hrva)
+            sym_rvas[f".iat.{fn_name}"] = rdata_rva + dll_iat_off + idx * 8
+
+        struct.pack_into(
+            "<IIIII",
+            buf,
+            idt_off + dll_idx * 20,
+            rdata_rva + dll_ilt_off,  # OriginalFirstThunk (ILT)
+            0,  # TimeDateStamp
+            0,  # ForwarderChain
+            dll_name_rva,  # Name
+            rdata_rva + dll_iat_off,  # FirstThunk (IAT)
+        )
 
     # Align and append program .rodata entries
     pad = (-len(buf)) & 15
@@ -68,7 +148,7 @@ def _build_rdata_section(
         sym_rvas[label] = rdata_rva + len(buf)
         buf.extend(raw)
 
-    return bytes(buf), sym_rvas, rdata_rva + idt_off, idt_size, rdata_rva + iat_off, iat_size
+    return bytes(buf), sym_rvas, rdata_rva + idt_off, idt_size, rdata_rva + iat_off, iat_total_size
 
 
 def emit_pe64(
@@ -76,8 +156,15 @@ def emit_pe64(
     ro_entries: list[tuple[str, bytes]],
     rw_entries: list[tuple[str, bytes]],
     relocs: list[tuple[int, str]],
+    *,
+    universal_magic: bool = False,
 ) -> bytes:
-    """Emit a standalone Windows x64 PE32+ executable (.exe) importing only KERNEL32.dll (W^X)."""
+    """Emit a standalone Windows x64 PE32+ executable (.exe) with strictly W^X sections.
+
+    When ``universal_magic=True``, embeds the 8-byte ``STRATA\\x01\\x00`` signature at file
+    offset 0x40 (inside the unused DOS stub, with ``e_lfanew = 0x50``) so Linux ``binfmt_misc``
+    can identify STRATA Universal Executables without interfering with regular Windows PE files.
+    """
     if not text_bytes:
         raise ValueError("Cannot emit PE32+ executable with empty machine code")
 
@@ -86,8 +173,11 @@ def emit_pe64(
     text_raw_size = _align(text_vsize, PE_FILE_ALIGN)
     text_file_off = PE_FILE_ALIGN  # 0x200
 
+    needed_symbols = {sym for _, sym in relocs}
     rdata_rva = text_rva + _align(text_vsize, PE_SECT_ALIGN)
-    rdata_bytes, sym_rvas, idt_rva, idt_size, iat_rva, iat_size = _build_rdata_section(rdata_rva, ro_entries)
+    rdata_bytes, sym_rvas, idt_rva, idt_size, iat_rva, iat_size = _build_rdata_section(
+        rdata_rva, ro_entries, needed_symbols=needed_symbols
+    )
     rdata_vsize = len(rdata_bytes)
     rdata_raw_size = _align(rdata_vsize, PE_FILE_ALIGN)
     rdata_file_off = text_file_off + text_raw_size
@@ -117,10 +207,16 @@ def emit_pe64(
     num_sections = 3 if has_data else 2
     size_of_image = (data_rva + _align(data_vsize, PE_SECT_ALIGN)) if has_data else (rdata_rva + _align(rdata_vsize, PE_SECT_ALIGN))
 
-    # 1) DOS Header (64 bytes, e_lfanew = 0x40)
-    dos_hdr = bytearray(64)
-    dos_hdr[0:2] = b"MZ"
-    struct.pack_into("<I", dos_hdr, 0x3C, 0x40)
+    # 1) DOS Header (64 bytes, or 80 bytes with STRATA universal magic at offset 0x40)
+    if universal_magic:
+        dos_hdr = bytearray(0x50)
+        dos_hdr[0:2] = b"MZ"
+        struct.pack_into("<I", dos_hdr, 0x3C, 0x50)
+        dos_hdr[0x40:0x48] = STRATA_UNIVERSAL_MAGIC
+    else:
+        dos_hdr = bytearray(64)
+        dos_hdr[0:2] = b"MZ"
+        struct.pack_into("<I", dos_hdr, 0x3C, 0x40)
 
     # 2) PE Signature + COFF File Header (4 + 20 = 24 bytes)
     pe_sig = b"PE\x00\x00"
@@ -195,7 +291,7 @@ def emit_pe64(
     return bytes(out)
 
 
-def emit_pe64_from_core0(core0_ir: dict[str, Any]) -> bytes:
+def emit_pe64_from_core0(core0_ir: dict[str, Any], *, universal_magic: bool = False) -> bytes:
     """Emit a standalone Windows x64 PE32+ executable from validated Core 0 MachineCode IR."""
     validate_ir(core0_ir, "core0")
     text_bytes = b"".join(bytes.fromhex(inst["bytes"]) for inst in core0_ir["instructions"])
@@ -208,4 +304,4 @@ def emit_pe64_from_core0(core0_ir: dict[str, Any]) -> bytes:
         else:
             ro_entries.append((entry["label"], raw))
     relocs = [(int(r["offset"]), str(r["symbol"])) for r in core0_ir.get("pe_relocs", [])]
-    return emit_pe64(text_bytes, ro_entries, rw_entries, relocs)
+    return emit_pe64(text_bytes, ro_entries, rw_entries, relocs, universal_magic=universal_magic)

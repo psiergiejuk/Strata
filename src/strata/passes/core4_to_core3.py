@@ -258,6 +258,17 @@ def _lower_expr(
         return {"node": "SysMonotonicNsExpr", "layer": "core3", "type": "i64", "span": copy_span(expr["span"]), "tags": copy_tags(expr["tags"])}
     if kind == "SysSleepMsExpr":
         return {"node": "SysSleepMsExpr", "layer": "core3", "ms": _lower_expr(expr["ms"], env, fn_sigs, tables), "type": "i64", "span": copy_span(expr["span"]), "tags": copy_tags(expr["tags"])}
+    if kind == "SysUiPresentExpr":
+        return {
+            "node": "SysUiPresentExpr",
+            "layer": "core3",
+            "fb_ptr": _lower_expr(expr["fb_ptr"], env, fn_sigs, tables),
+            "width": _lower_expr(expr["width"], env, fn_sigs, tables),
+            "height": _lower_expr(expr["height"], env, fn_sigs, tables),
+            "type": "i64",
+            "span": copy_span(expr["span"]),
+            "tags": copy_tags(expr["tags"]),
+        }
     if kind == "SysTcpListenExpr":
         return {"node": "SysTcpListenExpr", "layer": "core3", "port": _lower_expr(expr["port"], env, fn_sigs, tables), "type": "i64", "span": copy_span(expr["span"]), "tags": copy_tags(expr["tags"])}
     if kind == "SysAcceptExpr":
@@ -967,6 +978,7 @@ def lower(ir: dict[str, Any], *, test_mode: bool = False, debug: bool = False, b
             "SysTcpListenExpr",
             "SysAcceptExpr",
             "SysSleepMsExpr",
+            "SysUiPresentExpr",
         }
     )
 

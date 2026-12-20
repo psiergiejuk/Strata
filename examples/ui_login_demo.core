@@ -1,0 +1,80 @@
+# STRATA UI Demo — Pleasant Arena UI + Android-style UI Dump + Built-in Headless Tests
+# Run tests:       ./strata test examples/ui_login_demo.core
+# Run app:         ./strata run examples/ui_login_demo.core
+# Universal build: ./strata build --target universal-x86_64 examples/ui_login_demo.core -o login.exe
+
+import std.ui
+
+fn build_login_screen(w: i64, h: i64) -> i64 {
+    win = ui.window(w, h)
+    form = ui.vbox(win, 24, 24, 360, 12)
+    title = ui.label(form, "STRATA Sign In", 360, 32)
+    usr = ui.input(form, "username", 360, 36)
+    pwd = ui.input(form, "password", 360, 36)
+    remember = ui.checkbox(form, "Remember me", 200, 28)
+    actions = ui.hbox(win, 24, 200, 40, 16)
+    btn_login = ui.button(actions, "Sign In", 140, 40)
+    btn_cancel = ui.button(actions, "Cancel", 120, 40)
+    ui.layout()
+    return btn_login
+}
+
+test "UI layout fits 800x600 without overlap and catches 200x150 overflow" {
+    btn_login = build_login_screen(800, 600)
+    assert(ui.widget_count() == 9)
+    assert(ui.is_visible(btn_login) == 1)
+    assert(ui.assert_in_bounds() == 1)
+    assert(ui.assert_no_overlap() == 1)
+
+    # Shrinking viewport to 200x150 must detect layout overflow automatically
+    ui.set_resolution(200, 150)
+    assert(ui.assert_in_bounds() == 0)
+}
+
+test "UI interaction: typing, hit-test click_at, checkbox toggle, disabled guard" {
+    win = ui.window(800, 600)
+    form = ui.vbox(win, 24, 24, 360, 12)
+    usr = ui.input(form, "username", 360, 36)
+    remember = ui.checkbox(form, "Remember me", 200, 28)
+    btn = ui.button(form, "Sign In", 140, 40)
+    ui.layout()
+
+    assert(ui.type_text(usr, "siergiej") == 1)
+    assert(ui.value_eq(usr, "siergiej") == 1)
+    assert(ui.is_focused(usr) == 1)
+
+    # Coordinate hit-testing: click inside the Sign In button bounds
+    bx = ui.get_x(btn) + 10
+    by = ui.get_y(btn) + 10
+    assert(ui.click_at(bx, by) == btn)
+    assert(ui.was_clicked(btn) == 1)
+
+    # Toggle checkbox twice
+    assert(ui.is_checked(remember) == 0)
+    ui.click(remember)
+    assert(ui.is_checked(remember) == 1)
+    ui.click(remember)
+    assert(ui.is_checked(remember) == 0)
+
+    # Disabled button must reject clicks
+    ui.set_enabled(btn, 0)
+    assert(ui.click(btn) == 0)
+    assert(ui.click_count(btn) == 1)
+}
+
+test "UI visual regression snapshot hash changes on interaction" {
+    btn_login = build_login_screen(800, 600)
+    snap_before = ui.render()
+    assert(snap_before != 0)
+    assert(ui.framebuffer_hash() == snap_before)
+
+    ui.click(btn_login)
+    snap_after = ui.render()
+    assert(snap_after != snap_before)
+}
+
+btn = build_login_screen(800, 600)
+ui.click(btn)
+snap = ui.render()
+ui.dump()
+exit(0)

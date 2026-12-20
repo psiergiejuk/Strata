@@ -12,6 +12,7 @@ import tempfile
 from pathlib import Path
 
 from strata import __version__
+from strata.backend.suef import parse_suef, run_suef_in_memory
 from strata.frontend.docs import inject_doctests, render_markdown
 from strata.interp.debugger import debug_core2
 from strata.ir.span import StrataError
@@ -46,7 +47,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_build.add_argument(
         "--target",
-        choices=["linux-x86_64", "windows-x86_64"],
+        choices=["linux-x86_64", "windows-x86_64", "universal-x86_64", "all"],
         default="linux-x86_64",
         help="Target OS/binary format (default: linux-x86_64)",
     )
@@ -96,6 +97,14 @@ def _build_parser() -> argparse.ArgumentParser:
     p_vsig.add_argument("binary", type=Path)
     p_vsig.add_argument("--key", default="strata-default-signing-key", help="Signing key")
 
+    p_inspect = sub.add_parser("inspect", help="Inspect and SHA-256-verify a SUEF v1 universal executable")
+    p_inspect.add_argument("binary", type=Path)
+    p_inspect.add_argument("--json", action="store_true", help="Emit slice table as JSON")
+
+    p_exec = sub.add_parser("exec", help="Execute the matching native slice of a SUEF v1 universal binary from RAM")
+    p_exec.add_argument("binary", type=Path)
+    p_exec.add_argument("exec_args", nargs=argparse.REMAINDER, help="Arguments passed to the executable")
+
     return parser
 
 
@@ -134,13 +143,31 @@ def _build_features_manifest() -> dict[str, object]:
         "language": "STRATA",
         "version": __version__,
         "target": "linux-x86_64",
-        "targets": ["linux-x86_64", "windows-x86_64"],
+        "targets": ["linux-x86_64", "windows-x86_64", "universal-x86_64", "all"],
         "abi": "internal-gpr-with-rax-rdx-fat-return",
-        "commands": ["check", "verify", "build", "run", "test", "bench", "xray", "ir", "doc", "debug", "new", "features", "sign", "verify-sig"],
+        "commands": [
+            "check",
+            "verify",
+            "build",
+            "run",
+            "test",
+            "bench",
+            "xray",
+            "ir",
+            "doc",
+            "debug",
+            "new",
+            "features",
+            "sign",
+            "verify-sig",
+            "inspect",
+            "exec",
+        ],
         "features": {
             "layers_core4_to_core0": True,
             "zero_libc_elf64": True,
             "windows_pe64_cross_compile": True,
+            "universal_suef_v1": True,
             "wx_elf64": True,
             "self_hosted_stage2": True,
             "struct_sroa": True,
@@ -240,6 +267,51 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         sys.stdout.write(f"VERIFIED {bin_path.name} (HMAC-SHA256 OK, {len(data)} bytes)\n")
         return 0
+    if args.command == "inspect":
+        bin_path = args.binary
+        if not bin_path.exists():
+            sys.stderr.write(f"error: binary not found: {bin_path}\n")
+            return 1
+        try:
+            data = bin_path.read_bytes()
+            slices = parse_suef(data)
+        except ValueError as err:
+            sys.stderr.write(f"error: {err}\n")
+            return 1
+        if args.json:
+            sys.stdout.write(
+                json.dumps(
+                    {
+                        "format": "SUEF",
+                        "version": 1,
+                        "file": bin_path.name,
+                        "total_size": len(data),
+                        "slices": [sl.to_dict() for sl in slices],
+                    },
+                    indent=2,
+                )
+                + "\n"
+            )
+        else:
+            sys.stdout.write(f"SUEF v1: {bin_path.name} ({len(data)} bytes, {len(slices)} native slices)\n")
+            for sl in slices:
+                kind = "outer PE32+" if sl.to_dict()["outer_pe"] else "overlay"
+                sys.stdout.write(
+                    f"  - {sl.target:<16} {sl.size:>7} B  @0x{sl.offset:06x}  [{kind}]  sha256:{sl.sha256[:16]}... OK\n"
+                )
+        return 0
+    if args.command == "exec":
+        bin_path = args.binary
+        if not bin_path.exists():
+            sys.stderr.write(f"error: binary not found: {bin_path}\n")
+            return 1
+        try:
+            rc = run_suef_in_memory(bin_path, list(args.exec_args))
+            assert isinstance(rc, int)
+            return rc
+        except (ValueError, OSError, RuntimeError) as err:
+            sys.stderr.write(f"error: {err}\n")
+            return 1
     if args.command == "new":
         proj_dir: Path = args.name
         if proj_dir.exists():
@@ -280,6 +352,32 @@ def main(argv: list[str] | None = None) -> int:
     try:
         src_dir = src_path.resolve().parent
         if args.command == "build":
+            if args.target == "all":
+                base_out: Path = args.output if args.output is not None else src_path.with_suffix("")
+                lin_path = base_out.with_suffix("") if base_out.suffix == ".exe" else base_out
+                win_path = lin_path.with_suffix(".exe")
+                lin_bin = compile_to_elf64(
+                    source,
+                    filename=src_path.name,
+                    base_dir=src_dir,
+                    debug=args.debug,
+                    protect=args.protect,
+                    target="linux-x86_64",
+                )
+                win_bin = compile_to_elf64(
+                    source,
+                    filename=src_path.name,
+                    base_dir=src_dir,
+                    debug=args.debug,
+                    protect=args.protect,
+                    target="windows-x86_64",
+                )
+                lin_path.write_bytes(lin_bin)
+                lin_path.chmod(lin_path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+                win_path.write_bytes(win_bin)
+                win_path.chmod(win_path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+                return 0
+
             elf = compile_to_elf64(
                 source,
                 filename=src_path.name,
@@ -288,7 +386,11 @@ def main(argv: list[str] | None = None) -> int:
                 protect=args.protect,
                 target=args.target,
             )
-            default_out = src_path.with_suffix(".exe") if args.target == "windows-x86_64" else src_path.with_suffix("")
+            default_out = (
+                src_path.with_suffix(".exe")
+                if args.target in ("windows-x86_64", "universal-x86_64")
+                else src_path.with_suffix("")
+            )
             out_path: Path = args.output if args.output is not None else default_out
             out_path.write_bytes(elf)
             out_path.chmod(out_path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)

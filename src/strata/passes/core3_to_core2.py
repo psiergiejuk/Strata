@@ -211,6 +211,17 @@ def _lower_expr(
         return {"node": "SysMonotonicNs", "layer": "core2", "type": "i64", "span": copy_span(expr["span"]), "tags": copy_tags(expr["tags"])}
     if kind == "SysSleepMsExpr":
         return {"node": "SysSleepMs", "layer": "core2", "ms": _lower_expr(expr["ms"], table_layouts), "type": "i64", "span": copy_span(expr["span"]), "tags": copy_tags(expr["tags"])}
+    if kind == "SysUiPresentExpr":
+        return {
+            "node": "SysUiPresent",
+            "layer": "core2",
+            "fb_ptr": _lower_expr(expr["fb_ptr"], table_layouts),
+            "width": _lower_expr(expr["width"], table_layouts),
+            "height": _lower_expr(expr["height"], table_layouts),
+            "type": "i64",
+            "span": copy_span(expr["span"]),
+            "tags": copy_tags(expr["tags"]),
+        }
     if kind == "SysTcpListenExpr":
         return {"node": "SysTcpListen", "layer": "core2", "port": _lower_expr(expr["port"], table_layouts), "type": "i64", "span": copy_span(expr["span"]), "tags": copy_tags(expr["tags"])}
     if kind == "SysAcceptExpr":
