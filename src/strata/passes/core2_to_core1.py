@@ -211,6 +211,8 @@ def _collect_stmt_vars(stmt: dict[str, Any], defs: set[str], uses: set[str]) -> 
         defs.add(stmt["len_name"])
         _collect_expr_vars(stmt["index"], uses)
     elif kind == "SysWriteSlice":
+        if "fd_expr" in stmt:
+            _collect_expr_vars(stmt["fd_expr"], uses)
         _collect_expr_vars(stmt["ptr"], uses)
         _collect_expr_vars(stmt["length"], uses)
     elif kind == "SysWrite":
@@ -1368,16 +1370,48 @@ def _emit_expr(
             instructions.append({"node": "LoadMem64", "layer": "core1", "dst": "rsi", "addr": "rsi", "span": copy_span(span), "tags": copy_tags(tags)})
         if state is not None and state.target == "windows-x86_64":
             win_fn = ".iat.ReadFile" if kind == "SysReadBuf" else ".iat.WriteFile"
+            wid = state.next_id()
+            l_not1 = f".L_wbuf_not1_{wid}"
+            l_not2 = f".L_wbuf_not2_{wid}"
+            l_have_h = f".L_wbuf_haveh_{wid}"
             instructions.extend(
                 [
-                    {"node": "PushReg", "layer": "core1", "reg": "rbp", "span": span, "tags": copy_tags(tags)},
+                    {"node": "PushReg", "layer": "core1", "reg": "rdx", "span": span, "tags": copy_tags(tags)},
+                    {"node": "PushReg", "layer": "core1", "reg": "rsi", "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "PushReg", "layer": "core1", "reg": "rbp", "span": copy_span(span), "tags": copy_tags(tags)},
                     {"node": "MovReg", "layer": "core1", "dst": "rbp", "src": "rsp", "span": copy_span(span), "tags": copy_tags(tags)},
                     {"node": "MovImm", "layer": "core1", "dst": "r11", "value": -16, "span": copy_span(span), "tags": copy_tags(tags)},
                     {"node": "AndReg", "layer": "core1", "dst": "rsp", "src": "r11", "span": copy_span(span), "tags": copy_tags(tags)},
                     {"node": "SubImm", "layer": "core1", "dst": "rsp", "imm": 48, "span": copy_span(span), "tags": copy_tags(tags)},
                     {"node": "MovReg", "layer": "core1", "dst": "rcx", "src": "rdi", "span": copy_span(span), "tags": copy_tags(tags)},
-                    {"node": "MovReg", "layer": "core1", "dst": "r8", "src": "rdx", "span": copy_span(span), "tags": copy_tags(tags)},
-                    {"node": "MovReg", "layer": "core1", "dst": "rdx", "src": "rsi", "span": copy_span(span), "tags": copy_tags(tags)},
+                ]
+            )
+            if kind == "SysWriteBuf":
+                # Map POSIX fd=1 -> STD_OUTPUT_HANDLE (-11), fd=2 -> STD_ERROR_HANDLE (-12)
+                instructions.extend(
+                    [
+                        {"node": "MovImm", "layer": "core1", "dst": "r11", "value": 1, "span": copy_span(span), "tags": copy_tags(tags)},
+                        {"node": "CmpReg", "layer": "core1", "left": "rcx", "right": "r11", "span": copy_span(span), "tags": copy_tags(tags)},
+                        {"node": "Jcc", "layer": "core1", "cond": "jne", "target": l_not1, "span": copy_span(span), "tags": copy_tags(tags)},
+                        {"node": "MovImm", "layer": "core1", "dst": "rcx", "value": -11, "span": copy_span(span), "tags": copy_tags(tags)},
+                        {"node": "CallIndirectSym", "layer": "core1", "symbol": ".iat.GetStdHandle", "span": copy_span(span), "tags": copy_tags(tags)},
+                        {"node": "MovReg", "layer": "core1", "dst": "rcx", "src": "rax", "span": copy_span(span), "tags": copy_tags(tags)},
+                        {"node": "Jmp", "layer": "core1", "target": l_have_h, "span": copy_span(span), "tags": copy_tags(tags)},
+                        {"node": "Label", "layer": "core1", "name": l_not1, "span": copy_span(span), "tags": copy_tags(tags)},
+                        {"node": "MovImm", "layer": "core1", "dst": "r11", "value": 2, "span": copy_span(span), "tags": copy_tags(tags)},
+                        {"node": "CmpReg", "layer": "core1", "left": "rcx", "right": "r11", "span": copy_span(span), "tags": copy_tags(tags)},
+                        {"node": "Jcc", "layer": "core1", "cond": "jne", "target": l_not2, "span": copy_span(span), "tags": copy_tags(tags)},
+                        {"node": "MovImm", "layer": "core1", "dst": "rcx", "value": -12, "span": copy_span(span), "tags": copy_tags(tags)},
+                        {"node": "CallIndirectSym", "layer": "core1", "symbol": ".iat.GetStdHandle", "span": copy_span(span), "tags": copy_tags(tags)},
+                        {"node": "MovReg", "layer": "core1", "dst": "rcx", "src": "rax", "span": copy_span(span), "tags": copy_tags(tags)},
+                        {"node": "Label", "layer": "core1", "name": l_not2, "span": copy_span(span), "tags": copy_tags(tags)},
+                        {"node": "Label", "layer": "core1", "name": l_have_h, "span": copy_span(span), "tags": copy_tags(tags)},
+                    ]
+                )
+            instructions.extend(
+                [
+                    {"node": "LoadFrame64", "layer": "core1", "dst": "rdx", "offset": 8, "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "LoadFrame64", "layer": "core1", "dst": "r8", "offset": 16, "span": copy_span(span), "tags": copy_tags(tags)},
                     {"node": "MovReg", "layer": "core1", "dst": "r9", "src": "rsp", "span": copy_span(span), "tags": copy_tags(tags)},
                     {"node": "AddImm", "layer": "core1", "dst": "r9", "imm": 40, "span": copy_span(span), "tags": copy_tags(tags)},
                     {"node": "StoreRspZero", "layer": "core1", "offset": 32, "span": copy_span(span), "tags": copy_tags(tags)},
@@ -1388,6 +1422,7 @@ def _emit_expr(
                     {"node": "LoadMem64", "layer": "core1", "dst": "rax", "addr": "r11", "span": copy_span(span), "tags": copy_tags(tags)},
                     {"node": "MovReg", "layer": "core1", "dst": "rsp", "src": "rbp", "span": copy_span(span), "tags": copy_tags(tags)},
                     {"node": "PopReg", "layer": "core1", "reg": "rbp", "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "AddImm", "layer": "core1", "dst": "rsp", "imm": 16, "span": copy_span(span), "tags": copy_tags(tags)},
                 ]
             )
             if target_reg != "rax":
@@ -1969,10 +2004,59 @@ class _LowerState:
             _emit_store_var(self.var_regs[stmt["len_name"]], "r10", span, tags, self.instructions)
         elif kind == "SysWriteSlice":
             span = copy_span(stmt["span"])
+            has_fd_expr = "fd_expr" in stmt
+            if has_fd_expr:
+                _emit_expr(stmt["fd_expr"], "rax", self.var_regs, 0, self.instructions, tags, self)
+                self.instructions.append({"node": "PushReg", "layer": "core1", "reg": "rax", "span": span, "tags": copy_tags(tags)})
             _emit_expr(stmt["ptr"], "rsi", self.var_regs, 0, self.instructions, tags, self)
             _emit_expr(stmt["length"], "rdx", self.var_regs, 1, self.instructions, tags, self)
+            if has_fd_expr:
+                self.instructions.append({"node": "PopReg", "layer": "core1", "reg": "rdi", "span": copy_span(span), "tags": copy_tags(tags)})
             if self.target == "windows-x86_64":
-                std_handle = -12 if stmt["fd"] == 2 else -11
+                if has_fd_expr:
+                    wid = self.next_id()
+                    l_not1 = f".L_wsl_not1_{wid}"
+                    l_not2 = f".L_wsl_not2_{wid}"
+                    l_have_h = f".L_wsl_haveh_{wid}"
+                    self.instructions.extend(
+                        [
+                            {"node": "PushReg", "layer": "core1", "reg": "rdx", "span": span, "tags": copy_tags(tags)},
+                            {"node": "PushReg", "layer": "core1", "reg": "rsi", "span": copy_span(span), "tags": copy_tags(tags)},
+                            {"node": "PushReg", "layer": "core1", "reg": "rbp", "span": copy_span(span), "tags": copy_tags(tags)},
+                            {"node": "MovReg", "layer": "core1", "dst": "rbp", "src": "rsp", "span": copy_span(span), "tags": copy_tags(tags)},
+                            {"node": "MovImm", "layer": "core1", "dst": "r11", "value": -16, "span": copy_span(span), "tags": copy_tags(tags)},
+                            {"node": "AndReg", "layer": "core1", "dst": "rsp", "src": "r11", "span": copy_span(span), "tags": copy_tags(tags)},
+                            {"node": "SubImm", "layer": "core1", "dst": "rsp", "imm": 48, "span": copy_span(span), "tags": copy_tags(tags)},
+                            {"node": "MovReg", "layer": "core1", "dst": "rcx", "src": "rdi", "span": copy_span(span), "tags": copy_tags(tags)},
+                            {"node": "MovImm", "layer": "core1", "dst": "r11", "value": 1, "span": copy_span(span), "tags": copy_tags(tags)},
+                            {"node": "CmpReg", "layer": "core1", "left": "rcx", "right": "r11", "span": copy_span(span), "tags": copy_tags(tags)},
+                            {"node": "Jcc", "layer": "core1", "cond": "jne", "target": l_not1, "span": copy_span(span), "tags": copy_tags(tags)},
+                            {"node": "MovImm", "layer": "core1", "dst": "rcx", "value": -11, "span": copy_span(span), "tags": copy_tags(tags)},
+                            {"node": "CallIndirectSym", "layer": "core1", "symbol": ".iat.GetStdHandle", "span": copy_span(span), "tags": copy_tags(tags)},
+                            {"node": "MovReg", "layer": "core1", "dst": "rcx", "src": "rax", "span": copy_span(span), "tags": copy_tags(tags)},
+                            {"node": "Jmp", "layer": "core1", "target": l_have_h, "span": copy_span(span), "tags": copy_tags(tags)},
+                            {"node": "Label", "layer": "core1", "name": l_not1, "span": copy_span(span), "tags": copy_tags(tags)},
+                            {"node": "MovImm", "layer": "core1", "dst": "r11", "value": 2, "span": copy_span(span), "tags": copy_tags(tags)},
+                            {"node": "CmpReg", "layer": "core1", "left": "rcx", "right": "r11", "span": copy_span(span), "tags": copy_tags(tags)},
+                            {"node": "Jcc", "layer": "core1", "cond": "jne", "target": l_not2, "span": copy_span(span), "tags": copy_tags(tags)},
+                            {"node": "MovImm", "layer": "core1", "dst": "rcx", "value": -12, "span": copy_span(span), "tags": copy_tags(tags)},
+                            {"node": "CallIndirectSym", "layer": "core1", "symbol": ".iat.GetStdHandle", "span": copy_span(span), "tags": copy_tags(tags)},
+                            {"node": "MovReg", "layer": "core1", "dst": "rcx", "src": "rax", "span": copy_span(span), "tags": copy_tags(tags)},
+                            {"node": "Label", "layer": "core1", "name": l_not2, "span": copy_span(span), "tags": copy_tags(tags)},
+                            {"node": "Label", "layer": "core1", "name": l_have_h, "span": copy_span(span), "tags": copy_tags(tags)},
+                            {"node": "LoadFrame64", "layer": "core1", "dst": "rdx", "offset": 8, "span": copy_span(span), "tags": copy_tags(tags)},
+                            {"node": "LoadFrame64", "layer": "core1", "dst": "r8", "offset": 16, "span": copy_span(span), "tags": copy_tags(tags)},
+                            {"node": "MovReg", "layer": "core1", "dst": "r9", "src": "rsp", "span": copy_span(span), "tags": copy_tags(tags)},
+                            {"node": "AddImm", "layer": "core1", "dst": "r9", "imm": 40, "span": copy_span(span), "tags": copy_tags(tags)},
+                            {"node": "StoreRspZero", "layer": "core1", "offset": 32, "span": copy_span(span), "tags": copy_tags(tags)},
+                            {"node": "CallIndirectSym", "layer": "core1", "symbol": ".iat.WriteFile", "span": copy_span(span), "tags": copy_tags(tags)},
+                            {"node": "MovReg", "layer": "core1", "dst": "rsp", "src": "rbp", "span": copy_span(span), "tags": copy_tags(tags)},
+                            {"node": "PopReg", "layer": "core1", "reg": "rbp", "span": copy_span(span), "tags": copy_tags(tags)},
+                            {"node": "AddImm", "layer": "core1", "dst": "rsp", "imm": 16, "span": copy_span(span), "tags": copy_tags(tags)},
+                        ]
+                    )
+                    return
+                std_handle = -12 if stmt.get("fd", 1) == 2 else -11
                 self.instructions.extend(
                     [
                         {"node": "PushReg", "layer": "core1", "reg": "rdx", "span": span, "tags": copy_tags(tags)},
@@ -2020,13 +2104,21 @@ class _LowerState:
                         ]
                     )
                 return
-            self.instructions.extend(
-                [
-                    {"node": "MovImm", "layer": "core1", "dst": "rax", "value": LINUX_X86_64_SYS_WRITE, "span": span, "tags": copy_tags(tags)},
-                    {"node": "MovImm", "layer": "core1", "dst": "rdi", "value": stmt["fd"], "span": copy_span(span), "tags": copy_tags(tags)},
-                    {"node": "Syscall", "layer": "core1", "span": copy_span(span), "tags": copy_tags(tags)},
-                ]
-            )
+            if has_fd_expr:
+                self.instructions.extend(
+                    [
+                        {"node": "MovImm", "layer": "core1", "dst": "rax", "value": LINUX_X86_64_SYS_WRITE, "span": span, "tags": copy_tags(tags)},
+                        {"node": "Syscall", "layer": "core1", "span": copy_span(span), "tags": copy_tags(tags)},
+                    ]
+                )
+            else:
+                self.instructions.extend(
+                    [
+                        {"node": "MovImm", "layer": "core1", "dst": "rax", "value": LINUX_X86_64_SYS_WRITE, "span": span, "tags": copy_tags(tags)},
+                        {"node": "MovImm", "layer": "core1", "dst": "rdi", "value": stmt["fd"], "span": copy_span(span), "tags": copy_tags(tags)},
+                        {"node": "Syscall", "layer": "core1", "span": copy_span(span), "tags": copy_tags(tags)},
+                    ]
+                )
             if not stmt.get("no_newline"):
                 nl_label = f".rodata.{len(self.rodata)}"
                 self.rodata.append({"label": nl_label, "bytes": "0a", "span": copy_span(span)})
@@ -3450,17 +3542,111 @@ def lower(ir: dict[str, Any], arch: str = "x86_64", *, protect: bool = False, ta
         top_tags = copy_tags(ir["tags"])
         state.rodata.append({"label": ".global.__argc", "bytes": "00" * 8, "span": copy_span(top_span)})
         state.rodata.append({"label": ".global.__argv", "bytes": "00" * 8, "span": copy_span(top_span)})
-        state.instructions.extend(
-            [
-                {"node": "LoadMem64", "layer": "core1", "dst": "rax", "addr": "rsp", "span": top_span, "tags": copy_tags(top_tags)},
-                {"node": "MovSym", "layer": "core1", "dst": "r11", "symbol": ".global.__argc", "span": copy_span(top_span), "tags": copy_tags(top_tags)},
-                {"node": "StoreMem64", "layer": "core1", "addr": "r11", "src": "rax", "span": copy_span(top_span), "tags": copy_tags(top_tags)},
-                {"node": "MovReg", "layer": "core1", "dst": "rax", "src": "rsp", "span": copy_span(top_span), "tags": copy_tags(top_tags)},
-                {"node": "AddImm", "layer": "core1", "dst": "rax", "imm": 8, "span": copy_span(top_span), "tags": copy_tags(top_tags)},
-                {"node": "MovSym", "layer": "core1", "dst": "r11", "symbol": ".global.__argv", "span": copy_span(top_span), "tags": copy_tags(top_tags)},
-                {"node": "StoreMem64", "layer": "core1", "addr": "r11", "src": "rax", "span": copy_span(top_span), "tags": copy_tags(top_tags)},
-            ]
-        )
+        if target == "windows-x86_64":
+            # Parse GetCommandLineA() into .global.__win_argv_ptrs[64] + .global.__win_argv_buf[4096]
+            state.rodata.append({"label": ".global.__win_argv_ptrs", "bytes": "00" * (64 * 8), "span": copy_span(top_span)})
+            state.rodata.append({"label": ".global.__win_argv_buf", "bytes": "00" * 4096, "span": copy_span(top_span)})
+
+            def _wa(node: str, **kw: Any) -> dict[str, Any]:
+                return {"node": node, "layer": "core1", "span": copy_span(top_span), "tags": copy_tags(top_tags), **kw}
+
+            state.instructions.extend(
+                [
+                    _wa("PushReg", reg="rbp"),
+                    _wa("MovReg", dst="rbp", src="rsp"),
+                    _wa("MovImm", dst="r11", value=-16),
+                    _wa("AndReg", dst="rsp", src="r11"),
+                    _wa("SubImm", dst="rsp", imm=32),
+                    _wa("CallIndirectSym", symbol=".iat.GetCommandLineA"),
+                    _wa("MovReg", dst="rsp", src="rbp"),
+                    _wa("PopReg", reg="rbp"),
+                    # rsi = cmdline ptr, rdi = write ptr in __win_argv_buf, rdx = __win_argv_ptrs, rcx = argc (0)
+                    _wa("MovReg", dst="rsi", src="rax"),
+                    _wa("MovSym", dst="rdi", symbol=".global.__win_argv_buf"),
+                    _wa("MovSym", dst="rdx", symbol=".global.__win_argv_ptrs"),
+                    _wa("MovImm", dst="rcx", value=0),
+                    # Store &__win_argv_ptrs into .global.__argv
+                    _wa("MovSym", dst="r11", symbol=".global.__argv"),
+                    _wa("StoreMem64", addr="r11", src="rdx"),
+                    # Outer loop: skip spaces/tabs
+                    _wa("Label", name=".L_wargv_skip"),
+                    _wa("LoadMemByte", dst="rax", addr="rsi"),
+                    _wa("MovImm", dst="r11", value=0),
+                    _wa("CmpReg", left="rax", right="r11"),
+                    _wa("Jcc", cond="je", target=".L_wargv_done"),
+                    _wa("MovImm", dst="r11", value=32),
+                    _wa("CmpReg", left="rax", right="r11"),
+                    _wa("Jcc", cond="je", target=".L_wargv_skip_next"),
+                    _wa("MovImm", dst="r11", value=9),
+                    _wa("CmpReg", left="rax", right="r11"),
+                    _wa("Jcc", cond="jne", target=".L_wargv_tok"),
+                    _wa("Label", name=".L_wargv_skip_next"),
+                    _wa("AddImm", dst="rsi", imm=1),
+                    _wa("Jmp", target=".L_wargv_skip"),
+                    # Start of token: check argc < 64
+                    _wa("Label", name=".L_wargv_tok"),
+                    _wa("MovImm", dst="r11", value=64),
+                    _wa("CmpReg", left="rcx", right="r11"),
+                    _wa("Jcc", cond="jge", target=".L_wargv_done"),
+                    # argv[argc] = rdi
+                    _wa("MovReg", dst="r10", src="rcx"),
+                    _wa("ShlImm", dst="r10", imm=3),
+                    _wa("AddReg", dst="r10", src="rdx"),
+                    _wa("StoreMem64", addr="r10", src="rdi"),
+                    _wa("AddImm", dst="rcx", imm=1),
+                    # r8 = in_quote (0 or 1)
+                    _wa("MovImm", dst="r8", value=0),
+                    _wa("Label", name=".L_wargv_copy"),
+                    _wa("LoadMemByte", dst="rax", addr="rsi"),
+                    _wa("MovImm", dst="r11", value=0),
+                    _wa("CmpReg", left="rax", right="r11"),
+                    _wa("Jcc", cond="je", target=".L_wargv_end_tok"),
+                    # Check quote '"' (34)
+                    _wa("MovImm", dst="r11", value=34),
+                    _wa("CmpReg", left="rax", right="r11"),
+                    _wa("Jcc", cond="jne", target=".L_wargv_not_q"),
+                    _wa("MovImm", dst="r11", value=1),
+                    _wa("XorReg", dst="r8", src="r11"),
+                    _wa("AddImm", dst="rsi", imm=1),
+                    _wa("Jmp", target=".L_wargv_copy"),
+                    _wa("Label", name=".L_wargv_not_q"),
+                    # If not in_quote and (ch == ' ' or ch == '\t'), end token
+                    _wa("MovImm", dst="r11", value=0),
+                    _wa("CmpReg", left="r8", right="r11"),
+                    _wa("Jcc", cond="jne", target=".L_wargv_emit_ch"),
+                    _wa("MovImm", dst="r11", value=32),
+                    _wa("CmpReg", left="rax", right="r11"),
+                    _wa("Jcc", cond="je", target=".L_wargv_end_tok"),
+                    _wa("MovImm", dst="r11", value=9),
+                    _wa("CmpReg", left="rax", right="r11"),
+                    _wa("Jcc", cond="je", target=".L_wargv_end_tok"),
+                    _wa("Label", name=".L_wargv_emit_ch"),
+                    _wa("StoreByte", addr="rdi", src="rax"),
+                    _wa("AddImm", dst="rdi", imm=1),
+                    _wa("AddImm", dst="rsi", imm=1),
+                    _wa("Jmp", target=".L_wargv_copy"),
+                    _wa("Label", name=".L_wargv_end_tok"),
+                    _wa("MovImm", dst="r11", value=0),
+                    _wa("StoreByte", addr="rdi", src="r11"),
+                    _wa("AddImm", dst="rdi", imm=1),
+                    _wa("Jmp", target=".L_wargv_skip"),
+                    _wa("Label", name=".L_wargv_done"),
+                    _wa("MovSym", dst="r11", symbol=".global.__argc"),
+                    _wa("StoreMem64", addr="r11", src="rcx"),
+                ]
+            )
+        else:
+            state.instructions.extend(
+                [
+                    {"node": "LoadMem64", "layer": "core1", "dst": "rax", "addr": "rsp", "span": top_span, "tags": copy_tags(top_tags)},
+                    {"node": "MovSym", "layer": "core1", "dst": "r11", "symbol": ".global.__argc", "span": copy_span(top_span), "tags": copy_tags(top_tags)},
+                    {"node": "StoreMem64", "layer": "core1", "addr": "r11", "src": "rax", "span": copy_span(top_span), "tags": copy_tags(top_tags)},
+                    {"node": "MovReg", "layer": "core1", "dst": "rax", "src": "rsp", "span": copy_span(top_span), "tags": copy_tags(top_tags)},
+                    {"node": "AddImm", "layer": "core1", "dst": "rax", "imm": 8, "span": copy_span(top_span), "tags": copy_tags(top_tags)},
+                    {"node": "MovSym", "layer": "core1", "dst": "r11", "symbol": ".global.__argv", "span": copy_span(top_span), "tags": copy_tags(top_tags)},
+                    {"node": "StoreMem64", "layer": "core1", "addr": "r11", "src": "rax", "span": copy_span(top_span), "tags": copy_tags(top_tags)},
+                ]
+            )
     top_arenas = {s["name"]: s["span"] for s in ir["body"] if s["node"] == "ArenaAlloc"}
     if top_arenas and ir.get("functions"):
         fn_used: set[str] = set()

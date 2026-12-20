@@ -160,8 +160,11 @@ class _Parser:
         name_tok = self.expect("IDENT")
         params = self._parse_params()
         ret_type = "i64"
+        is_option_return = False
         if self.peek().kind == "ARROW":
             self.advance()
+            if self.peek().kind == "IDENT" and self.peek().value == "Option":
+                is_option_return = True
             ret_type = self._parse_type_name()
         body = self.parse_block()
         tags = list(extra_tags) if extra_tags else []
@@ -173,6 +176,7 @@ class _Parser:
             "name": name_tok.value,
             "params": params,
             "return_type": ret_type,
+            "is_option_return": is_option_return,
             "span": dict(kw.span),
             "tags": tags,
             "body": body,

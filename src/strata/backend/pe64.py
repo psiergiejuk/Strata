@@ -18,6 +18,7 @@ DLL_IMPORTS: tuple[tuple[str, tuple[str, ...]], ...] = (
         "KERNEL32.dll",
         (
             "ExitProcess",
+            "GetCommandLineA",
             "GetStdHandle",
             "WriteFile",
             "ReadFile",

@@ -695,7 +695,14 @@ def main(argv: list[str] | None = None) -> int:
             res_fns = [
                 fn["name"]
                 for fn in layers["core4"].get("functions", [])
-                if fn.get("node") == "FnDef" and str(fn.get("return_type", "")).startswith("Result<")
+                if fn.get("node") == "FnDef"
+                and str(fn.get("return_type", "")).startswith("Result<")
+                and not fn.get("is_option_return")
+            ]
+            opt_fns = [
+                fn["name"]
+                for fn in layers["core4"].get("functions", [])
+                if fn.get("node") == "FnDef" and fn.get("is_option_return")
             ]
             simd_vec = sum(1 for d in layers["core1"].get("simd_diagnostics", []) if d.get("vectorized"))
             if args.json:
@@ -709,6 +716,7 @@ def main(argv: list[str] | None = None) -> int:
                             "file": src_path.name,
                             "functions": fns,
                             "result_functions": res_fns,
+                            "option_functions": opt_fns,
                             "simd_vectorized": simd_vec,
                         },
                         indent=2,
@@ -743,7 +751,11 @@ def main(argv: list[str] | None = None) -> int:
                 for fn in fns
                 if any(fn.get(k) for k in ("explicit_no_alloc", "explicit_no_io", "explicit_no_syscall", "explicit_pure"))
             )
-            res_fns = [fn["name"] for fn in fns if str(fn.get("return_type", "")).startswith("Result<")]
+            res_fns = [
+                fn["name"]
+                for fn in fns
+                if str(fn.get("return_type", "")).startswith("Result<") and not fn.get("is_option_return")
+            ]
             simd_vec = sum(1 for d in layers1["core1"].get("simd_diagnostics", []) if d.get("vectorized"))
 
             # Run built-in tests + doctests
@@ -961,7 +973,14 @@ def main(argv: list[str] | None = None) -> int:
                 res_fns = [
                     fn["name"]
                     for fn in layers["core4"].get("functions", [])
-                    if fn.get("node") == "FnDef" and str(fn.get("return_type", "")).startswith("Result<")
+                    if fn.get("node") == "FnDef"
+                    and str(fn.get("return_type", "")).startswith("Result<")
+                    and not fn.get("is_option_return")
+                ]
+                opt_fns = [
+                    fn["name"]
+                    for fn in layers["core4"].get("functions", [])
+                    if fn.get("node") == "FnDef" and fn.get("is_option_return")
                 ]
                 simd_diags = layers["core1"].get("simd_diagnostics", [])
                 selected = [args.layer] if args.layer else ["core4", "core3", "core2", "core1", "core0"]
@@ -974,6 +993,7 @@ def main(argv: list[str] | None = None) -> int:
                             "file": src_path.name,
                             "functions": fns,
                             "result_functions": res_fns,
+                            "option_functions": opt_fns,
                             "simd_diagnostics": simd_diags,
                             "layers": selected,
                         },
