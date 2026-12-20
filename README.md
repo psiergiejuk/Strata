@@ -96,19 +96,19 @@ test "threshold and SIMD count" {
 
 ---
 
-## Benchmarks (v0.6.0)
+## Benchmarks (v0.6.1)
 
 ### 1. STRATA Performance Suite (`suite/performance/`, Wave 1)
 
-Measured on Linux `x86_64` via `python3 suite/run_suite.py` (2 warmups + 7 measured runs, median time, identical checksums verified across all languages; full report in [suite/reports/latest.json](suite/reports/latest.json)):
+Measured on Linux `x86_64` via `python3 suite/run_suite.py` (2 warmups + 7 measured runs, median time, identical checksums verified across all languages; Rust compiled with `rustc -O -C strip=symbols`; C and Rust dynamically link `libc` while STRATA emits static zero-`libc` ELF64; full report in [suite/reports/latest.json](suite/reports/latest.json)):
 
-| Workload | STRATA | C (`gcc -O0`) | C (`gcc -O2`) | Rust (`rustc -O`) | Binary Size (STRATA / C `-O2` / Rust `-O`) |
+| Workload | STRATA | C (`gcc -O0`) | C (`gcc -O2`) | Rust (`rustc -O`) | Binary Size (STRATA static / C `-O2` / Rust stripped) |
 |---|---:|---:|---:|---:|---:|
-| **`hash_table`** (open addressing + `Option<i64>`) | **6.78 ms** | 8.77 ms | 6.68 ms | 4.36 ms | **1.2 KB** / 12.7 KB / 10.3 MB |
-| **`soa_vs_aos`** (2M rows, AVX2 `SIMD=2`) | **31.67 ms** | 35.02 ms | 29.52 ms | 30.21 ms | **843 B** / 12.7 KB / 10.3 MB |
-| **`memory_bw`** (L1/L2/RAM throughput) | **12.00 ms** | 26.28 ms | 8.03 ms | 6.63 ms | **748 B** / 12.6 KB / 10.3 MB |
-| **`sorting`** (200K Heapsort) | **36.67 ms** | 48.33 ms | 19.29 ms | 29.77 ms | **1.2 KB** / 12.6 KB / 10.3 MB |
-| **`matmul`** (192×192 tiled 16×16) | **16.98 ms** | 18.14 ms | 7.03 ms | 5.08 ms | **1.5 KB** / 12.7 KB / 10.3 MB |
+| **`hash_table`** (open addressing + `Option<i64>`) | **6.00 ms** | 7.69 ms | 5.07 ms | 4.41 ms | **1.2 KB** / 12.7 KB / 346 KB |
+| **`soa_vs_aos`** (2M rows, AVX2 `SIMD=2`) | **28.45 ms** | 32.78 ms | 25.61 ms | 26.26 ms | **843 B** / 12.7 KB / 346 KB |
+| **`memory_bw`** (L1/L2/RAM throughput) | **11.60 ms** | 25.49 ms | 7.71 ms | 6.13 ms | **748 B** / 12.6 KB / 346 KB |
+| **`sorting`** (200K Heapsort) | **35.36 ms** | 45.86 ms | 18.76 ms | 27.86 ms | **1.2 KB** / 12.6 KB / 346 KB |
+| **`matmul`** (192×192 tiled 16×16) | **16.33 ms** | 17.38 ms | 5.70 ms | 4.70 ms | **1.6 KB** / 12.7 KB / 346 KB |
 
 All 5 workloads pass `@mutate(100)` mutation testing, unconditional W^X, and bit-for-bit reproducible ELF64 verification.
 
@@ -151,7 +151,7 @@ Or run the full toolchain from source (Linux `x86_64`, Python 3.11+):
 
 ---
 
-## Deep Dive: Architecture & Capabilities (v0.6.0)
+## Deep Dive: Architecture & Capabilities (v0.6.1)
 
 Instead of a monolithic compiler making a single leap from abstract syntax to machine code, STRATA lowers `.core` programs through a canonical 5-layer cascade:
 

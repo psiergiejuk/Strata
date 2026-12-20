@@ -107,7 +107,7 @@ def run_project(proj_dir: Path) -> dict[str, Any]:
         ref_rs = proj_dir / "ref.rs"
         if ref_rs.exists() and shutil.which("rustc"):
             rs_bin = tmp / f"{name}_rs_O2"
-            subprocess.run(["rustc", "-O", str(ref_rs), "-o", str(rs_bin)], check=True)
+            subprocess.run(["rustc", "-O", "-C", "strip=symbols", str(ref_rs), "-o", str(rs_bin)], check=True)
             rs_out, rs_med, rs_p95 = _measure([str(rs_bin)])
             assert rs_out == s_out, f"[{name}] Rust -O checksum mismatch: {rs_out} != {s_out}"
             results["rust_O"] = {
