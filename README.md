@@ -96,7 +96,7 @@ test "threshold and SIMD count" {
 
 ---
 
-## Benchmarks (v0.7.0)
+## Benchmarks (v0.7.1)
 
 ### 1. STRATA Performance Suite (`suite/performance/`, Wave 1)
 
@@ -104,11 +104,11 @@ Measured on Linux `x86_64` via `python3 suite/run_suite.py` (2 warmups + 7 measu
 
 | Workload | STRATA | C (`gcc -O0`) | C (`gcc -O2`) | Rust (`rustc -O`) | Binary Size (STRATA static / C `-O2` / Rust stripped) |
 |---|---:|---:|---:|---:|---:|
-| **`hash_table`** (open addressing + `Option<i64>`) | **6.00 ms** | 7.69 ms | 5.07 ms | 4.41 ms | **1.2 KB** / 12.7 KB / 346 KB |
-| **`soa_vs_aos`** (2M rows, AVX2 `SIMD=2`) | **28.45 ms** | 32.78 ms | 25.61 ms | 26.26 ms | **843 B** / 12.7 KB / 346 KB |
-| **`memory_bw`** (L1/L2/RAM throughput) | **11.60 ms** | 25.49 ms | 7.71 ms | 6.13 ms | **748 B** / 12.6 KB / 346 KB |
-| **`sorting`** (200K Heapsort) | **35.36 ms** | 45.86 ms | 18.76 ms | 27.86 ms | **1.2 KB** / 12.6 KB / 346 KB |
-| **`matmul`** (192×192 tiled 16×16) | **16.33 ms** | 17.38 ms | 5.70 ms | 4.70 ms | **1.6 KB** / 12.7 KB / 346 KB |
+| **`hash_table`** (open addressing + `Option<i64>`) | **6.65 ms** | 10.98 ms | 4.85 ms | 4.72 ms | **1.2 KB** / 12.7 KB / 346 KB |
+| **`soa_vs_aos`** (2M rows, AVX2 `SIMD=2`) | **28.33 ms** | 32.93 ms | 25.47 ms | 26.52 ms | **843 B** / 12.7 KB / 346 KB |
+| **`memory_bw`** (L1/L2/RAM throughput) | **11.91 ms** | 25.41 ms | 7.65 ms | 5.99 ms | **748 B** / 12.6 KB / 346 KB |
+| **`sorting`** (200K Heapsort) | **34.93 ms** | 44.32 ms | 18.15 ms | 28.07 ms | **1.2 KB** / 12.6 KB / 346 KB |
+| **`matmul`** (192×192 tiled 16×16) | **17.08 ms** | 19.29 ms | 5.75 ms | 4.50 ms | **1.6 KB** / 12.7 KB / 346 KB |
 
 All 5 workloads pass `@mutate(100)` mutation testing, unconditional W^X, and bit-for-bit reproducible ELF64 verification.
 
@@ -116,9 +116,9 @@ All 5 workloads pass `@mutate(100)` mutation testing, unconditional W^X, and bit
 
 | Benchmark | STRATA (ELF64) | C (`gcc -O2`) | Rust (`rustc -O`) | Java (OpenJDK) | Node.js (V8) | Python 3.14 | STRATA Binary |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| **SoA Table** (`10M` rows, AVX2) | **75.5 ms** | 67.3 ms | 69.8 ms | 135.7 ms | 212.9 ms | 2827.5 ms | **391 B** |
-| **File I/O** (`50K` writes + `1.6 MB` copy) | **16.2 ms** | 17.0 ms | 17.5 ms | 59.4 ms | 146.9 ms | 45.1 ms | **557 B** |
-| **Recursive `fib(35)`** | **58.1 ms** | 19.0 ms | 27.6 ms | 70.2 ms | 249.1 ms | 1499.4 ms | **233 B** |
+| **SoA Table** (`10M` rows, AVX2) | **85.9 ms** | 68.8 ms | 69.8 ms | 141.7 ms | 215.8 ms | 3016.5 ms | **383 B** |
+| **File I/O** (`50K` writes + `1.6 MB` copy) | **16.2 ms** | 16.9 ms | 17.8 ms | 61.2 ms | 144.2 ms | 42.3 ms | **545 B** |
+| **Recursive `fib(35)`** | **45.0 ms** | 18.4 ms | 26.3 ms | 72.8 ms | 261.4 ms | 1529.7 ms | **221 B** |
 
 ---
 
