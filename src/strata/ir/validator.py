@@ -65,6 +65,7 @@ ALLOWED_NODES_BY_LAYER: dict[str, frozenset[str]] = {
             "SysTimeExpr",
             "SysMonotonicNsExpr",
             "SysSleepMsExpr",
+            "SysUiPresentExpr",
             "SysTcpListenExpr",
             "SysAcceptExpr",
             "EnumDecl",
@@ -127,6 +128,7 @@ ALLOWED_NODES_BY_LAYER: dict[str, frozenset[str]] = {
             "SysTimeExpr",
             "SysMonotonicNsExpr",
             "SysSleepMsExpr",
+            "SysUiPresentExpr",
             "SysTcpListenExpr",
             "SysAcceptExpr",
             "ResultLit",
@@ -157,6 +159,7 @@ ALLOWED_NODES_BY_LAYER: dict[str, frozenset[str]] = {
             "SysTime",
             "SysMonotonicNs",
             "SysSleepMs",
+            "SysUiPresent",
             "SysTcpListen",
             "SysAccept",
             "ExprStmt",
@@ -502,6 +505,10 @@ def _validate_high_node(node: dict[str, Any], expected_layer: str) -> None:
         _validate_node(node.get("expr"), expected_layer)
     elif kind == "SysSleepMsExpr":
         _validate_node(node.get("ms"), expected_layer)
+    elif kind == "SysUiPresentExpr":
+        _validate_node(node.get("fb_ptr"), expected_layer)
+        _validate_node(node.get("width"), expected_layer)
+        _validate_node(node.get("height"), expected_layer)
     elif kind == "FileReadToExpr":
         _validate_node(node.get("in_fd"), expected_layer)
         _validate_node(node.get("out_fd"), expected_layer)
@@ -633,6 +640,10 @@ def _validate_core2_node(node: dict[str, Any]) -> None:
         _validate_node(node.get("expr"), "core2")
     elif kind == "SysSleepMs":
         _validate_node(node.get("ms"), "core2")
+    elif kind == "SysUiPresent":
+        _validate_node(node.get("fb_ptr"), "core2")
+        _validate_node(node.get("width"), "core2")
+        _validate_node(node.get("height"), "core2")
     elif kind == "SysReadTo":
         _validate_node(node.get("in_fd"), "core2")
         _validate_node(node.get("out_fd"), "core2")

@@ -37,14 +37,26 @@ def _rewrite_calls(
     *,
     local_prefix: str | None,
     local_fns: set[str],
+    local_arenas: set[str],
     imported_aliases: dict[str, str],
 ) -> None:
     if isinstance(node, list):
         for item in node:
-            _rewrite_calls(item, local_prefix=local_prefix, local_fns=local_fns, imported_aliases=imported_aliases)
+            _rewrite_calls(
+                item,
+                local_prefix=local_prefix,
+                local_fns=local_fns,
+                local_arenas=local_arenas,
+                imported_aliases=imported_aliases,
+            )
         return
     if not isinstance(node, dict):
         return
+
+    if local_prefix is not None and local_arenas:
+        for key in ("table", "buf", "var"):
+            if key in node and isinstance(node[key], str) and node[key] in local_arenas:
+                node[key] = f"{local_prefix}__{node[key]}"
 
     if node.get("node") == "MockScope":
         for b in node.get("bindings", []):
@@ -77,16 +89,23 @@ def _rewrite_calls(
 
     for val in node.values():
         if isinstance(val, (dict, list)):
-            _rewrite_calls(val, local_prefix=local_prefix, local_fns=local_fns, imported_aliases=imported_aliases)
+            _rewrite_calls(
+                val,
+                local_prefix=local_prefix,
+                local_fns=local_fns,
+                local_arenas=local_arenas,
+                imported_aliases=imported_aliases,
+            )
 
 
 def resolve_imports(program: dict[str, Any], *, base_dir: Path | None = None) -> dict[str, Any]:
-    """Recursively load imported `.core` modules and merge their functions into `program`."""
+    """Recursively load imported `.core` modules and merge their functions and arenas into `program`."""
     if not program.get("imports"):
         return program
 
     out = copy.deepcopy(program)
     merged_functions: list[dict[str, Any]] = []
+    merged_arenas: list[dict[str, Any]] = []
     loaded_cache: dict[Path, str] = {}
 
     def _load_module(mod_path: Path, prefix: str, stack: list[Path], span: dict[str, Any]) -> None:
@@ -110,6 +129,14 @@ def resolve_imports(program: dict[str, Any], *, base_dir: Path | None = None) ->
             _load_module(sub_file, sub_prefix, [*stack, mod_path], imp["span"])
             sub_aliases[imp["alias"]] = loaded_cache[sub_file]
 
+        local_arenas: set[str] = set()
+        for stmt in mod_ir.get("body", []):
+            if stmt.get("node") in ("TableDecl", "BufDecl"):
+                local_arenas.add(stmt["name"])
+                arena_copy = copy.deepcopy(stmt)
+                arena_copy["name"] = f"{prefix}__{stmt['name']}"
+                merged_arenas.append(arena_copy)
+
         mod_fns = mod_ir.get("functions", [])
         local_fn_names = {fn["name"] for fn in mod_fns}
         for fn in mod_fns:
@@ -118,6 +145,7 @@ def resolve_imports(program: dict[str, Any], *, base_dir: Path | None = None) ->
                 fn_copy,
                 local_prefix=prefix,
                 local_fns=local_fn_names,
+                local_arenas=local_arenas,
                 imported_aliases=sub_aliases,
             )
             fn_copy["name"] = f"{prefix}__{fn['name']}"
@@ -135,9 +163,12 @@ def resolve_imports(program: dict[str, Any], *, base_dir: Path | None = None) ->
         out,
         local_prefix=None,
         local_fns=set(),
+        local_arenas=set(),
         imported_aliases=top_aliases,
     )
 
     existing_fns = out.get("functions", [])
     out["functions"] = merged_functions + existing_fns
+    if merged_arenas:
+        out["body"] = merged_arenas + out.get("body", [])
     return out

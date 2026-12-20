@@ -112,6 +112,8 @@ def _eval_expr(
         ms = int(_eval_expr(expr["ms"], env, fns, arenas, stdout_chunks))
         _pytime.sleep(max(ms, 0) / 1000.0)
         return 0
+    if kind == "SysUiPresent":
+        return -1
     if kind == "SysPathOp":
         op = expr["op"]
         p1 = expr["path"]

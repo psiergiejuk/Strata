@@ -30,10 +30,22 @@ This document defines the architectural boundaries of STRATA so the system stays
 - [x] STRATA Shield v1 (`build --protect` W^X string encryption + `sign` / `verify-sig`)
 - [x] Native Windows x64 PE32+ cross-compilation (`build --target windows-x86_64`, zero LLVM/MinGW, `KERNEL32.dll` IAT, W^X)
 
-### v0.6 — Type System & Modules TODO
+### v0.6 — Type System, Modules & Linux+Windows Platform TODO
 - [ ] `Option<T>` (`Some(v)` / `None`) and tuples `(T1, T2)`
 - [ ] Explicit numeric casts (`as i64`, `as f64`, `as u8`)
 - [ ] Project manifest (`strata.toml`), explicit symbol exports (`pub fn`), module privacy
+- [ ] **Platform Abstraction (Linux + Windows x86-64)**:
+  - [ ] Multi-DLL PE32+ IAT (`KERNEL32.dll`, plus `USER32.dll`/`GDI32.dll` for `std.ui`)
+  - [ ] Full Windows x64 runtime parity (`VirtualFree`, string interpolation, `SysWriteSlice`, `SysSleepMs`, `SysMonotonicNs`, file I/O)
+  - [ ] Multi-target CLI (`strata build --target linux-x86_64 --target windows-x86_64` / `--target universal-x86_64`)
+- [ ] **SUEF v1 (STRATA Universal Executable Format)**:
+  - [ ] 1-file native Linux + Windows x86-64 binary: valid W^X PE32+ (`STRATA\x01\x00` at offset `0x40`) + indexed ELF64 overlay + SHA-256 slice table
+  - [ ] Extensible slice table (future `linux-arm64`, `freebsd-x86_64`, `macos-arm64`)
+  - [ ] Linux `binfmt_misc` + `memfd_create`/`execveat` zero-temp-file launcher (`strata-exec`)
+- [ ] **`std.ui` v1 (Tkinter-style GUI + Built-in Headless Tests)**:
+  - [ ] Arena-backed widget tree (`Window`, `Label`, `Button`, `TextInput`, `VBox`, `HBox`) + pure-STRATA 2D software renderer (`buf` ARGB framebuffer)
+  - [ ] Built-in Headless backend in `strata test` (clicks, typing, visibility, overlap/bounds assertions, pixel snapshots — 0 external libs)
+  - [ ] Native display bridges: Windows `USER32.dll`/`GDI32.dll` + Linux X11 Unix socket (`/tmp/.X11-unix/X0`, zero `libc`)
 - [x] Standard library expansion:
   - [x] `std.string` (zero-alloc `trim`, `starts_with`, `ends_with`, `contains`, `index_of_byte`, `parse_i64`, ASCII helpers)
   - [x] `std.collections` (zero-alloc primitives for arena-backed hash maps, ring buffers, 64-bit bitsets, `popcount64`)

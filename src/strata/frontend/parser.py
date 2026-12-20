@@ -1286,6 +1286,23 @@ class _Parser:
                 ms_expr = self.parse_expr()
                 self.expect("RPAREN")
                 return {"node": "SysSleepMsExpr", "layer": "core4", "ms": ms_expr, "span": dict(ident_tok.span), "tags": ["@no_alloc"]}
+            if ident_tok.value == "__sys_ui_present" and self.peek().kind == "LPAREN":
+                self.advance()
+                fb_expr = self.parse_expr()
+                self.expect("COMMA")
+                w_expr = self.parse_expr()
+                self.expect("COMMA")
+                h_expr = self.parse_expr()
+                self.expect("RPAREN")
+                return {
+                    "node": "SysUiPresentExpr",
+                    "layer": "core4",
+                    "fb_ptr": fb_expr,
+                    "width": w_expr,
+                    "height": h_expr,
+                    "span": dict(ident_tok.span),
+                    "tags": ["@no_alloc"],
+                }
             if ident_tok.value == "__sys_tcp_listen" and self.peek().kind == "LPAREN":
                 self.advance()
                 port_expr = self.parse_expr()

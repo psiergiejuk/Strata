@@ -1,0 +1,269 @@
+# STRATA Sample App: Notes & Editor (Linux Wayland + Windows Win32 + SUEF Universal Binary)
+#
+# Run all 10 built-in tests:   ./strata test examples/ui_notes_app.core
+# Run live native window:      ./strata run examples/ui_notes_app.core
+# Verify W^X + contracts:      ./strata verify examples/ui_notes_app.core
+# Build Windows PE32+ GUI:     ./strata build --target windows-x86_64 examples/ui_notes_app.core -o notes.exe
+# Build 1-file Win+Linux GUI:  ./strata build --target universal-x86_64 examples/ui_notes_app.core -o notes_univ.exe
+
+import std.ui
+import std.wayland
+
+# Widget IDs:
+#   0: Window (800x600)
+#   1: VBox (editor card)
+#   2: Label ("STRATA NOTES EDITOR")
+#   3: Input (title)
+#   4: Input (note body)
+#   5: HBox (action buttons)
+#   6: Button ("SAVE NOTE")
+#   7: Button ("CLEAR")
+#   8: VBox (checklist card)
+#   9: Label ("RELEASE CHECKLIST")
+#  10: Checkbox ("LINUX WAYLAND WINDOW")
+#  11: Checkbox ("WINDOWS WIN32 PE64")
+#  12: Checkbox ("SUEF UNIVERSAL BINARY")
+#  13: VBox (saved notes list card)
+#  14: Label ("SAVED NOTES")
+#  15: List (selectable items)
+#  16: Dialog ("NOTE SAVED")
+fn build_notes_app(w: i64, h: i64) -> i64 {
+    win = ui.window(w, h)
+
+    editor = ui.vbox(win, 24, 48, 520, 12)
+    title_lbl = ui.label(editor, "STRATA NOTES EDITOR", 520, 28)
+    note_title = ui.input(editor, "NOTE TITLE...", 520, 36)
+    note_body = ui.input(editor, "CLICK AND TYPE HERE (HOLD BACKSPACE)...", 520, 36)
+
+    actions = ui.hbox(win, 24, 184, 38, 16)
+    btn_save = ui.button(actions, "SAVE NOTE", 150, 38)
+    btn_clear = ui.button(actions, "CLEAR", 120, 38)
+
+    checks = ui.vbox(win, 24, 248, 520, 10)
+    chk_lbl = ui.label(checks, "RELEASE CHECKLIST", 520, 28)
+    c1 = ui.checkbox(checks, "LINUX WAYLAND WINDOW", 520, 28)
+    c2 = ui.checkbox(checks, "WINDOWS WIN32 PE64", 520, 28)
+    c3 = ui.checkbox(checks, "SUEF UNIVERSAL BINARY", 520, 28)
+
+    list_card = ui.vbox(win, 24, 412, 520, 8)
+    list_lbl = ui.label(list_card, "SAVED NOTES", 520, 24)
+    notes_list = ui.list(list_card, 520, 96)
+    ui.list_add(notes_list, "SUEF UNIVERSAL BINARY")
+    ui.list_add(notes_list, "WAYLAND ZERO-LIBC UI")
+    ui.list_add(notes_list, "WINDOWS WIN32 PE64")
+    ui.list_select(notes_list, 0)
+
+    save_dlg = ui.dialog("NOTE SAVED", "SAVED SUCCESSFULLY!", 360, 140)
+
+    ui.layout()
+    return note_body
+}
+
+test "Notes app responsive bounds across 1280x720, 800x600, 640x480, and 320x240 overflow" {
+    body_id = build_notes_app(1280, 720)
+    assert(ui.widget_count() == 17)
+    assert(ui.assert_in_bounds() == 1)
+    assert(ui.assert_no_overlap() == 1)
+
+    ui.set_resolution(800, 600)
+    assert(ui.assert_in_bounds() == 1)
+
+    # 320x240 must detect overflow for 520px cards
+    ui.set_resolution(320, 240)
+    assert(ui.assert_in_bounds() == 0)
+}
+
+test "Notes app independent 64-byte input slots do not overwrite each other" {
+    body_id = build_notes_app(800, 600)
+    assert(ui.type_text(3, "V0.6 RELEASE") == 1)
+    assert(ui.type_text(body_id, "HELLO STRATA") == 1)
+    assert(ui.value_eq(3, "V0.6 RELEASE") == 1)
+    assert(ui.value_eq(body_id, "HELLO STRATA") == 1)
+
+    # Editing body_id with append_char + backspace never touches title (id 3)
+    assert(ui.append_char(body_id, 33) == 1)
+    assert(ui.value_eq(body_id, "HELLO STRATA!") == 1)
+    assert(ui.value_eq(3, "V0.6 RELEASE") == 1)
+    assert(ui.backspace(body_id) == 1)
+    assert(ui.value_eq(body_id, "HELLO STRATA") == 1)
+}
+
+test "Notes app clear_input resets value cleanly and backspace on empty is safe" {
+    body_id = build_notes_app(800, 600)
+    assert(ui.type_text(body_id, "TEMP") == 1)
+    assert(ui.clear_input(body_id) == 1)
+    assert(ui.value_eq(body_id, "") == 1)
+    assert(ui.backspace(body_id) == 0)
+}
+
+test "Notes app Shift-modified evdev keycodes map to uppercase and symbols" {
+    assert(wayland.evdev_to_ascii_shifted(30, 0) == 97)  # a
+    assert(wayland.evdev_to_ascii_shifted(30, 1) == 65)  # A
+    assert(wayland.evdev_to_ascii_shifted(2, 1) == 33)   # !
+    assert(wayland.evdev_to_ascii_shifted(3, 1) == 64)   # @
+    assert(wayland.evdev_to_ascii_shifted(12, 1) == 95)  # _
+    assert(wayland.evdev_to_ascii_shifted(13, 1) == 43)  # +
+    assert(wayland.evdev_to_ascii_shifted(14, 0) == 8)   # Backspace
+    assert(wayland.evdev_to_ascii_shifted(1, 0) == 27)   # Esc
+}
+
+test "Notes app coordinate hit-testing on buttons, inputs, checkboxes, and empty space" {
+    body_id = build_notes_app(800, 600)
+    # Click Save button (id 6)
+    assert(ui.click_at(ui.get_x(6) + 12, ui.get_y(6) + 12) == 6)
+    assert(ui.was_clicked(6) == 1)
+    # Click Checklist #2 (id 11)
+    assert(ui.click_at(ui.get_x(11) + 12, ui.get_y(11) + 12) == 11)
+    assert(ui.is_checked(11) == 1)
+    assert(ui.is_checked(10) == 0)
+    # Empty corner returns -1
+    assert(ui.click_at(760, 560) == -1)
+}
+
+test "Notes app disabled button rejects clicks" {
+    body_id = build_notes_app(800, 600)
+    ui.set_enabled(7, 0)
+    assert(ui.click(7) == 0)
+    assert(ui.was_clicked(7) == 0)
+}
+
+test "Notes app XRGB8888 renders titlebar [_] [+] [X] buttons and focused cursor" {
+    body_id = build_notes_app(800, 600)
+    ui.type_text(body_id, "HI")
+    nbytes = ui.render_xrgb()
+    assert(nbytes == 1920000)
+
+    # Red close button [X] interior at (766, 10) -> #DC2626 (220, 38, 38)
+    assert(ui.xrgb_pixel(766, 10) == 14427686)
+    # Maximize button [+] interior at (732, 10) -> #334155 (51, 65, 85)
+    assert(ui.xrgb_pixel(732, 10) == 3359061)
+    # Minimize button [_] interior at (698, 10) -> #334155 (51, 65, 85)
+    assert(ui.xrgb_pixel(698, 10) == 3359061)
+    # Focused Input cursor bar at (wx + 10 + 2*11, wy + 10) -> #60A5FA (96, 165, 250)
+    cur_x = ui.get_x(body_id) + 32
+    cur_y = ui.get_y(body_id) + 10
+    assert(ui.xrgb_pixel(cur_x, cur_y) == 6333946)
+}
+
+test "Notes app visual regression snapshot hash is deterministic and sensitive to typing" {
+    body_id = build_notes_app(800, 600)
+    s1 = ui.render()
+    s2 = ui.render()
+    assert(s1 == s2)
+
+    ui.click(10)
+    s3 = ui.render()
+    assert(s3 != s1)
+}
+
+test "Notes app mid-text click cursor placement, insert, backspace, and delete" {
+    body_id = build_notes_app(800, 600)
+    assert(ui.type_text(body_id, "HELLO WORLD") == 1)
+    assert(ui.get_cursor(body_id) == 11)
+
+    # Click directly between 'O' and ' ' (char index 5: wx + 10 + 5*11 = wx + 65)
+    click_x = ui.get_x(body_id) + 65
+    click_y = ui.get_y(body_id) + 18
+    assert(ui.click_at(click_x, click_y) == body_id)
+    assert(ui.get_cursor(body_id) == 5)
+
+    # Insert '!' in the middle -> "HELLO! WORLD"
+    assert(ui.append_char(body_id, 33) == 1)
+    assert(ui.value_eq(body_id, "HELLO! WORLD") == 1)
+    assert(ui.get_cursor(body_id) == 6)
+
+    # Backspace deletes '!' -> "HELLO WORLD"
+    assert(ui.backspace(body_id) == 1)
+    assert(ui.value_eq(body_id, "HELLO WORLD") == 1)
+    assert(ui.get_cursor(body_id) == 5)
+
+    # Delete key removes the space at cursor 5 -> "HELLOWORLD"
+    assert(ui.delete_char(body_id) == 1)
+    assert(ui.value_eq(body_id, "HELLOWORLD") == 1)
+}
+
+test "Notes app List item selection by coordinate click and XRGB8888 blue highlight" {
+    body_id = build_notes_app(800, 600)
+    # List is widget id 15 with 3 items, row 0 selected initially
+    assert(ui.list_count(15) == 3)
+    assert(ui.list_selected(15) == 0)
+
+    # Click row 1 (y = list_y + 4 + 28 + 10)
+    lx = ui.get_x(15) + 20
+    ly = ui.get_y(15) + 42
+    assert(ui.click_at(lx, ly) == 15)
+    assert(ui.list_selected(15) == 1)
+
+    # Render and verify row 1 background pixel is blue #1D4ED8 (29, 78, 216)
+    ui.render_xrgb()
+    assert(ui.xrgb_pixel(ui.get_x(15) + 6, ui.get_y(15) + 34) == 1920728)
+}
+
+test "Notes app modal Dialog opens, blocks background clicks, and closes on OK button click" {
+    body_id = build_notes_app(800, 600)
+    # Dialog is widget id 16 (hidden initially)
+    assert(ui.dialog_is_open(16) == 0)
+    assert(ui.dialog_open(16) == 1)
+    assert(ui.dialog_is_open(16) == 1)
+
+    # Background button (id 7 CLEAR) must be blocked while modal dialog is open!
+    assert(ui.click_at(ui.get_x(7) + 10, ui.get_y(7) + 10) == -1)
+
+    # Render and verify modal card background pixel (#1E293B = 30, 41, 59)
+    ui.render_xrgb()
+    assert(ui.xrgb_pixel(ui.get_x(16) + 10, ui.get_y(16) + 42) == 1976635)
+
+    # Click modal OK button at [dx + dw - 96 + 20, dy + dh - 44 + 15] -> closes dialog!
+    ok_x = ui.get_x(16) + ui.get_w(16) - 76
+    ok_y = ui.get_y(16) + ui.get_h(16) - 29
+    assert(ui.click_at(ok_x, ok_y) == 16)
+    assert(ui.dialog_is_open(16) == 0)
+}
+
+test "Wayland xdg_toplevel wire headers for minimize(13), maximize(9), unmaximize(10)" {
+    wayland.tx_reset()
+    wayland.encode_header(10, 13, 8)
+    assert(wayland.tx_len() == 8)
+    assert(wayland.tx_byte(0) == 10)
+    assert(wayland.tx_byte(4) == 13)
+    assert(wayland.tx_byte(6) == 8)
+
+    wayland.tx_reset()
+    wayland.encode_header(10, 9, 8)
+    assert(wayland.tx_byte(4) == 9)
+
+    wayland.tx_reset()
+    wayland.encode_header(10, 10, 8)
+    assert(wayland.tx_byte(4) == 10)
+}
+
+# Entry point: populate initial state, run interactive event loop (CLEAR & SAVE NOTE actually act!),
+# then emit final JSON UI dump!
+body_id = build_notes_app(800, 600)
+ui.type_text(3, "STRATA V0.6")
+ui.type_text(body_id, "HELLO WORLD")
+ui.click(10)
+ui.click(11)
+ui.click(body_id)
+ui.render()
+if ui.open("STRATA Notes") == 0 {
+    loop ui.is_open() == 1 {
+        ev = ui.poll_event()
+        if ev == 7 {
+            # CLEAR button -> wipe both text fields and focus body!
+            ui.clear_input(3)
+            ui.clear_input(body_id)
+            ui.click(body_id)
+            ui.redraw()
+        }
+        if ev == 6 {
+            # SAVE NOTE button -> toggle checklist item #3 & open modal Dialog!
+            ui.click(12)
+            ui.dialog_open(16)
+            ui.redraw()
+        }
+    }
+    ui.close()
+}
+ui.dump()
+exit(0)

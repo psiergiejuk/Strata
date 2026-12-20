@@ -5,6 +5,7 @@ from typing import Any
 
 from strata.backend.elf64 import emit_from_core0
 from strata.backend.pe64 import emit_pe64_from_core0
+from strata.backend.suef import pack_suef
 from strata.frontend.modules import resolve_imports
 from strata.frontend.parser import parse
 from strata.passes import core1_to_core0, core2_to_core1, core3_to_core2, core4_to_core3
@@ -49,7 +50,17 @@ def compile_to_elf64(
     protect: bool = False,
     target: str = "linux-x86_64",
 ) -> bytes:
-    """Compile STRATA source code to a standalone Linux ELF64 or Windows PE32+ executable."""
+    """Compile STRATA source code to Linux ELF64, Windows PE32+, or SUEF v1 universal x86-64 binary."""
+    if target == "universal-x86_64":
+        return compile_to_universal_x86_64(
+            source,
+            filename=filename,
+            base_dir=base_dir,
+            test_mode=test_mode,
+            debug=debug,
+            bench_mode=bench_mode,
+            protect=protect,
+        )
     layers = compile_all_layers(
         source,
         filename=filename,
@@ -64,3 +75,41 @@ def compile_to_elf64(
     if target == "windows-x86_64":
         return emit_pe64_from_core0(layers["core0"])
     return emit_from_core0(layers["core0"], debug=debug)
+
+
+def compile_to_universal_x86_64(
+    source: str,
+    filename: str = "<stdin>",
+    *,
+    base_dir: Path | None = None,
+    test_mode: bool = False,
+    debug: bool = False,
+    bench_mode: bool = False,
+    protect: bool = False,
+) -> bytes:
+    """Compile STRATA source into a 1-file SUEF v1 Universal Binary (Windows PE32+ + Linux ELF64)."""
+    win_layers = compile_all_layers(
+        source,
+        filename=filename,
+        arch="x86_64",
+        base_dir=base_dir,
+        test_mode=test_mode,
+        debug=debug,
+        bench_mode=bench_mode,
+        protect=protect,
+        target="windows-x86_64",
+    )
+    lin_layers = compile_all_layers(
+        source,
+        filename=filename,
+        arch="x86_64",
+        base_dir=base_dir,
+        test_mode=test_mode,
+        debug=debug,
+        bench_mode=bench_mode,
+        protect=protect,
+        target="linux-x86_64",
+    )
+    pe64_bytes = emit_pe64_from_core0(win_layers["core0"], universal_magic=True)
+    elf64_bytes = emit_from_core0(lin_layers["core0"], debug=debug)
+    return pack_suef(pe64_bytes, {"linux-x86_64": elf64_bytes})

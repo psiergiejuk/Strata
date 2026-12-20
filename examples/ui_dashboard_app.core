@@ -1,0 +1,223 @@
+# STRATA UI Dashboard App — Multi-Tab Task Dashboard with Built-in UI Tests & JSON UI Dump
+#
+# Run all built-in UI tests:  ./strata test examples/ui_dashboard_app.core
+# Run app (JSON UI dump):     ./strata run examples/ui_dashboard_app.core | python3 -m json.tool
+# Verify W^X + contracts:     ./strata verify examples/ui_dashboard_app.core
+# Build 1-file Win+Linux app: ./strata build --target universal-x86_64 examples/ui_dashboard_app.core -o dashboard.exe
+
+import std.ui
+import std.wayland
+
+# Returns ID of the primary "Add Task" button; other widget IDs are deterministic:
+#   0: Window
+#   1: HBox (top nav bar)
+#   2: Button ("Overview")
+#   3: Button ("Tasks")
+#   4: Button ("Settings")
+#   5: VBox (tasks panel)
+#   6: Label ("Active Tasks")
+#   7: Checkbox ("Compile SUEF universal binary")
+#   8: Checkbox ("Verify W^X and @no_alloc")
+#   9: Input ("new task title")
+#  10: Button ("Add Task")
+#  11: VBox (settings panel — hidden by default)
+#  12: Label ("Settings")
+#  13: Checkbox ("Enable AVX2 auto-dispatch")
+fn build_dashboard(w: i64, h: i64) -> i64 {
+    win = ui.window(w, h)
+
+    nav = ui.hbox(win, 20, 16, 36, 12)
+    tab_overview = ui.button(nav, "Overview", 110, 36)
+    tab_tasks = ui.button(nav, "Tasks", 100, 36)
+    tab_settings = ui.button(nav, "Settings", 110, 36)
+
+    tasks_panel = ui.vbox(win, 20, 72, 420, 10)
+    hdr = ui.label(tasks_panel, "Active Tasks", 420, 28)
+    t1 = ui.checkbox(tasks_panel, "Compile SUEF universal binary", 420, 28)
+    t2 = ui.checkbox(tasks_panel, "Verify W^X and @no_alloc", 420, 28)
+    new_task = ui.input(tasks_panel, "new task title", 420, 36)
+    btn_add = ui.button(tasks_panel, "Add Task", 140, 38)
+
+    settings_panel = ui.vbox(win, 20, 72, 420, 10)
+    shdr = ui.label(settings_panel, "Settings", 420, 28)
+    opt_avx2 = ui.checkbox(settings_panel, "Enable AVX2 auto-dispatch", 420, 28)
+
+    # Start on Tasks tab (hide Settings panel widgets)
+    ui.set_visible(settings_panel, 0)
+    ui.set_visible(shdr, 0)
+    ui.set_visible(opt_avx2, 0)
+
+    ui.layout()
+    return btn_add
+}
+
+fn switch_to_settings() -> i64 {
+    # Hide Tasks panel (5..10), show Settings panel (11..13)
+    for id in 5..11 {
+        ui.set_visible(id, 0)
+    }
+    for id in 11..14 {
+        ui.set_visible(id, 1)
+    }
+    ui.layout()
+    return 0
+}
+
+test "Dashboard responsive bounds across 1280x720, 800x600, and 320x240 overflow" {
+    btn_add = build_dashboard(1280, 720)
+    assert(ui.widget_count() == 14)
+    assert(ui.assert_in_bounds() == 1)
+    assert(ui.assert_no_overlap() == 1)
+
+    ui.set_resolution(800, 600)
+    assert(ui.assert_in_bounds() == 1)
+
+    # 320x240 is too narrow for the 420px form — must catch overflow!
+    ui.set_resolution(320, 240)
+    assert(ui.assert_in_bounds() == 0)
+}
+
+test "Dashboard navigation bar HBox lays out buttons side-by-side without overlap" {
+    btn_add = build_dashboard(800, 600)
+    # Button 2 ("Overview"), 3 ("Tasks"), 4 ("Settings") must be strictly ordered left-to-right
+    assert(ui.get_x(2) == 20)
+    assert(ui.get_x(3) == 142)
+    assert(ui.get_x(4) == 254)
+    assert(ui.get_y(2) == ui.get_y(3))
+    assert(ui.get_y(3) == ui.get_y(4))
+    assert(ui.assert_no_overlap() == 1)
+}
+
+test "Dashboard tab switching hides Tasks and reveals Settings cleanly" {
+    btn_add = build_dashboard(800, 600)
+    assert(ui.is_visible(7) == 1)
+    assert(ui.is_visible(13) == 0)
+
+    # Click Settings tab (id 4) and switch view
+    assert(ui.click(4) == 1)
+    switch_to_settings()
+
+    assert(ui.is_visible(7) == 0)
+    assert(ui.is_visible(13) == 1)
+    assert(ui.assert_in_bounds() == 1)
+    assert(ui.assert_no_overlap() == 1)
+
+    # Hidden button (btn_add = 10) must reject clicks
+    assert(ui.click(btn_add) == 0)
+
+    # Visible checkbox in Settings (id 13) accepts click
+    assert(ui.click(13) == 1)
+    assert(ui.is_checked(13) == 1)
+}
+
+test "Dashboard task completion checkboxes and coordinate hit-testing" {
+    btn_add = build_dashboard(800, 600)
+    # Click checkbox #1 (id 7) via screen coordinates
+    cx = ui.get_x(7) + 15
+    cy = ui.get_y(7) + 10
+    assert(ui.click_at(cx, cy) == 7)
+    assert(ui.is_checked(7) == 1)
+    assert(ui.is_checked(8) == 0)
+
+    # Clicking empty space returns -1
+    assert(ui.click_at(750, 550) == -1)
+}
+
+test "Dashboard new task input focus, typing, live append_char/backspace, and submission" {
+    btn_add = build_dashboard(800, 600)
+    assert(ui.type_text(9, "Build native X11") == 1)
+    assert(ui.value_eq(9, "Build native X11") == 1)
+    assert(ui.is_focused(9) == 1)
+
+    # Append char '!' and delete it with backspace
+    assert(ui.append_char(9, 33) == 1)
+    assert(ui.value_eq(9, "Build native X11!") == 1)
+    assert(ui.backspace(9) == 1)
+    assert(ui.value_eq(9, "Build native X11") == 1)
+
+    # Linux evdev keycode mapping
+    assert(wayland.evdev_to_ascii(30) == 97)  # KEY_A -> 'a'
+    assert(wayland.evdev_to_ascii(14) == 8)   # KEY_BACKSPACE -> 8
+    assert(wayland.evdev_to_ascii(1) == 27)   # KEY_ESC -> 27
+
+    assert(ui.click(btn_add) == 1)
+    assert(ui.was_clicked(btn_add) == 1)
+    assert(ui.is_focused(btn_add) == 1)
+}
+
+test "Dashboard visual snapshot hash is deterministic and sensitive to UI state" {
+    btn_add = build_dashboard(800, 600)
+    snap1 = ui.render()
+    snap2 = ui.render()
+    assert(snap1 == snap2)
+
+    # Checking a task changes the rendered framebuffer hash
+    ui.click(7)
+    snap3 = ui.render()
+    assert(snap3 != snap1)
+
+    # Switching tabs changes the rendered framebuffer hash again
+    switch_to_settings()
+    snap4 = ui.render()
+    assert(snap4 != snap3)
+}
+
+test "XRGB8888 renderer draws dark background, blue button -> green on click, and green checkbox" {
+    btn_add = build_dashboard(800, 600)
+    nbytes = ui.render_xrgb()
+    assert(nbytes == 1920000)
+
+    # Background pixel (700, 500) must be #181C24 (24, 28, 36)
+    bg = ui.xrgb_pixel(700, 500)
+    assert(bg == 1580068)
+
+    # Button interior (btn_add = 10) is crisp blue #2563EB (37, 99, 235) and returns to blue after click release
+    bx = ui.get_x(btn_add) + 4
+    by = ui.get_y(btn_add) + 4
+    assert(ui.xrgb_pixel(bx, by) == 2450411)
+
+    ui.click(btn_add)
+    ui.render_xrgb()
+    assert(ui.was_clicked(btn_add) == 1)
+    assert(ui.xrgb_pixel(bx, by) == 2450411)
+
+    # Checking checkbox #1 (id 7) fills its inner box bright green #22C55E (34, 197, 94)
+    ui.click(7)
+    ui.render_xrgb()
+    cx = ui.get_x(7) + 10
+    cy = ui.get_y(7) + 12
+    assert(ui.xrgb_pixel(cx, cy) == 2278750)
+}
+
+test "Wayland wire encoder builds exact little-endian headers and 4-byte padded strings" {
+    wayland.tx_reset()
+    wayland.encode_header(1, 1, 12)
+    wayland.tx_put_u32(2)
+    assert(wayland.tx_len() == 12)
+    assert(wayland.tx_byte(0) == 1)
+    assert(wayland.tx_byte(4) == 1)
+    assert(wayland.tx_byte(6) == 12)
+    assert(wayland.tx_byte(8) == 2)
+
+    # String "abc" (len=3, +NUL=4 -> 4-byte len prefix + 4 bytes = 8 bytes)
+    wayland.tx_reset()
+    wayland.tx_put_str("abc")
+    assert(wayland.tx_len() == 8)
+    assert(wayland.tx_byte(0) == 4)
+    assert(wayland.tx_byte(4) == 97)
+    assert(wayland.tx_byte(7) == 0)
+
+    # Socket path resolver always produces a non-empty path
+    assert(wayland.resolve_socket_path() > 5)
+}
+
+# App entry point: build dashboard, open native Wayland window if available (else headless),
+# then emit final JSON UI dump showing all interactions!
+btn_add = build_dashboard(800, 600)
+ui.click(7)
+ui.type_text(9, "Ship STRATA v0.6")
+ui.click(btn_add)
+ui.render()
+ui.show("STRATA Dashboard")
+ui.dump()
+exit(0)
