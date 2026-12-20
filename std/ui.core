@@ -1261,40 +1261,42 @@ fn render_xrgb() -> i64 {
             }
         }
     }
-    # Pass 3: Client-side titlebar controls: [_] Minimize, [+] Maximize/Restore, [X] Close (with hover!)
-    htb = _ui_meta.v[14]
-    # Minimize [_] at [ww - 104, 6, 28, 24]
-    if htb == 1 {
-        _fill_rect(ww, wh, ww - 104, 6, 28, 24, 71, 85, 105)
-        _draw_border(ww, wh, ww - 104, 6, 28, 24, 255, 255, 255)
-    } else {
-        _fill_rect(ww, wh, ww - 104, 6, 28, 24, 51, 65, 85)
-        _draw_border(ww, wh, ww - 104, 6, 28, 24, 100, 116, 139)
+    # Pass 3: Client-side titlebar controls (Linux Wayland CSD only — Windows draws native titlebar!)
+    if _ui_meta.v[11] != 2 {
+        htb = _ui_meta.v[14]
+        # Minimize [_] at [ww - 104, 6, 28, 24]
+        if htb == 1 {
+            _fill_rect(ww, wh, ww - 104, 6, 28, 24, 71, 85, 105)
+            _draw_border(ww, wh, ww - 104, 6, 28, 24, 255, 255, 255)
+        } else {
+            _fill_rect(ww, wh, ww - 104, 6, 28, 24, 51, 65, 85)
+            _draw_border(ww, wh, ww - 104, 6, 28, 24, 100, 116, 139)
+        }
+        _draw_char(ww, wh, ww - 95, 11, 95, 241, 245, 249)
+        # Maximize [+] at [ww - 70, 6, 28, 24]
+        if wayland.is_maximized() == 1 {
+            _fill_rect(ww, wh, ww - 70, 6, 28, 24, 37, 99, 235)
+        } else if htb == 2 {
+            _fill_rect(ww, wh, ww - 70, 6, 28, 24, 71, 85, 105)
+        } else {
+            _fill_rect(ww, wh, ww - 70, 6, 28, 24, 51, 65, 85)
+        }
+        if htb == 2 {
+            _draw_border(ww, wh, ww - 70, 6, 28, 24, 255, 255, 255)
+        } else {
+            _draw_border(ww, wh, ww - 70, 6, 28, 24, 100, 116, 139)
+        }
+        _draw_char(ww, wh, ww - 61, 11, 43, 241, 245, 249)
+        # Close [X] at [ww - 36, 6, 30, 24]
+        if htb == 3 {
+            _fill_rect(ww, wh, ww - 36, 6, 30, 24, 239, 68, 68)
+            _draw_border(ww, wh, ww - 36, 6, 30, 24, 255, 255, 255)
+        } else {
+            _fill_rect(ww, wh, ww - 36, 6, 30, 24, 220, 38, 38)
+            _draw_border(ww, wh, ww - 36, 6, 30, 24, 248, 113, 113)
+        }
+        _draw_char(ww, wh, ww - 26, 11, 88, 255, 255, 255)
     }
-    _draw_char(ww, wh, ww - 95, 11, 95, 241, 245, 249)
-    # Maximize [+] at [ww - 70, 6, 28, 24]
-    if wayland.is_maximized() == 1 {
-        _fill_rect(ww, wh, ww - 70, 6, 28, 24, 37, 99, 235)
-    } else if htb == 2 {
-        _fill_rect(ww, wh, ww - 70, 6, 28, 24, 71, 85, 105)
-    } else {
-        _fill_rect(ww, wh, ww - 70, 6, 28, 24, 51, 65, 85)
-    }
-    if htb == 2 {
-        _draw_border(ww, wh, ww - 70, 6, 28, 24, 255, 255, 255)
-    } else {
-        _draw_border(ww, wh, ww - 70, 6, 28, 24, 100, 116, 139)
-    }
-    _draw_char(ww, wh, ww - 61, 11, 43, 241, 245, 249)
-    # Close [X] at [ww - 36, 6, 30, 24]
-    if htb == 3 {
-        _fill_rect(ww, wh, ww - 36, 6, 30, 24, 239, 68, 68)
-        _draw_border(ww, wh, ww - 36, 6, 30, 24, 255, 255, 255)
-    } else {
-        _fill_rect(ww, wh, ww - 36, 6, 30, 24, 220, 38, 38)
-        _draw_border(ww, wh, ww - 36, 6, 30, 24, 248, 113, 113)
-    }
-    _draw_char(ww, wh, ww - 26, 11, 88, 255, 255, 255)
     # Pass 4: Active Modal Dialog overlay (topmost layer!)
     dlg = _ui_meta.v[15]
     if dlg >= 0 and _ui_w.visible[dlg] == 1 {
@@ -1345,7 +1347,8 @@ fn _push_frame_to_shm(shm_fd: i64, fb_bytes: i64) -> i64 {
 }
 
 /// Opens the native window for an interactive app event loop (`open` -> `loop is_open() { poll_event() }` -> `close`).
-/// Returns: 0 if Linux Wayland window is open and ready for `poll_event()`, 1 if Windows Win32 ran and closed, -1 if headless.
+/// Works identically on BOTH Windows (`USER32`/`GDI32`) and Linux (`Wayland`).
+/// Returns: 0 when window is open and ready for `poll_event()`, or -1 if headless.
 @no_alloc
 fn open(title: []u8) -> i64 {
     ww = _ui_meta.v[1]
@@ -1355,13 +1358,17 @@ fn open(title: []u8) -> i64 {
     }
     if ww > 800 { ww = 800 }
     if wh > 600 { wh = 600 }
-    fb_bytes = render_xrgb()
-    fb_sl = _ui_xrgb[0..fb_bytes]
-    fb_ptr = wayland.slice_ptr(fb_sl)
-    win_rc = __sys_ui_present(fb_ptr, ww, wh)
-    if win_rc >= 0 {
-        return 1
+    # Try native Windows Win32 window first (cmd 0 = open; returns -1 on Linux)
+    win_rc = __sys_ui_present(0, ww, wh)
+    if win_rc > 0 {
+        _ui_meta.v[11] = 2
+        fb_bytes = render_xrgb()
+        fb_sl = _ui_xrgb[0..fb_bytes]
+        fb_ptr = wayland.slice_ptr(fb_sl)
+        __sys_ui_present(1, fb_ptr, 0)
+        return 0
     }
+    fb_bytes = render_xrgb()
     wl_fd = wayland.connect()
     if wl_fd < 0 {
         return -1
@@ -1416,18 +1423,28 @@ fn open(title: []u8) -> i64 {
     return 0
 }
 
-/// Returns 1 while the native window is open, else 0.
+/// Returns 1 while the native window (Linux Wayland or Windows Win32) is open, else 0.
 @no_alloc
 fn is_open() -> i64 {
+    if _ui_meta.v[11] == 2 {
+        return 1
+    }
     if _ui_meta.v[11] == 1 and wayland.is_closed() == 0 {
         return 1
     }
     return 0
 }
 
-/// Re-renders the XRGB8888 framebuffer and presents it to the live window.
+/// Re-renders the XRGB8888 framebuffer and presents it to the live window (Wayland or Win32).
 @no_alloc
 fn redraw() -> i64 {
+    if _ui_meta.v[11] == 2 {
+        fb_bytes = render_xrgb()
+        fb_sl = _ui_xrgb[0..fb_bytes]
+        fb_ptr = wayland.slice_ptr(fb_sl)
+        __sys_ui_present(1, fb_ptr, 0)
+        return 1
+    }
     if _ui_meta.v[11] == 0 or wayland.is_closed() == 1 {
         return 0
     }
@@ -1441,13 +1458,112 @@ fn redraw() -> i64 {
     return 1
 }
 
-/// Waits for the next OS UI event (0% CPU idle, 40ms key repeat while holding keys).
-/// Automatically handles [_] Minimize, [+] Maximize, [X] Close, Esc, typing, Backspace, and clicks.
+/// Waits for the next OS UI event (0% CPU idle on both Windows and Linux).
+/// Automatically handles hover, clicks, release, typing, Backspace, Delete, arrows, Dialog, and List.
 /// Returns the clicked widget ID (>= 0) so your app can run custom button logic, or -1 otherwise.
 @no_alloc
 fn poll_event() -> i64 {
     if is_open() == 0 {
         return -1
+    }
+    if _ui_meta.v[11] == 2 {
+        # Windows Win32 event loop via __sys_ui_present(2, 0, 0)
+        ev = __sys_ui_present(2, 0, 0)
+        if ev == 1 {
+            _ui_meta.v[11] = 0
+            return -1
+        }
+        kind = (ev >> 48) & 255
+        dirty = 0
+        clicked_id = -1
+        if kind == 2 {
+            # WM_MOUSEMOVE
+            mx = ev & 65535
+            my = (ev >> 16) & 65535
+            new_hov = -1
+            h = hit_test(mx, my)
+            if h >= 0 and _ui_w.kind[h] >= 5 {
+                new_hov = h
+            }
+            if new_hov != _ui_meta.v[12] {
+                _ui_meta.v[12] = new_hov
+                dirty = 1
+            }
+        } else if kind == 3 {
+            # WM_LBUTTONDOWN
+            cx = ev & 65535
+            cy = (ev >> 16) & 65535
+            hit = click_at(cx, cy)
+            if hit >= 0 {
+                clicked_id = hit
+                if _ui_w.kind[hit] == 5 {
+                    _ui_meta.v[13] = hit
+                }
+                dirty = 1
+            }
+        } else if kind == 4 {
+            # WM_LBUTTONUP
+            if _ui_meta.v[13] >= 0 {
+                _ui_meta.v[13] = -1
+                dirty = 1
+            }
+        } else if kind == 5 {
+            # WM_CHAR (ASCII + Shift + Backspace=8 + Enter=13 + Esc=27 + native Win32 key repeat!)
+            ch = ev & 255
+            dlg = _ui_meta.v[15]
+            if dlg >= 0 and _ui_w.visible[dlg] == 1 {
+                if ch == 27 or ch == 13 {
+                    dialog_close(dlg)
+                    dirty = 1
+                }
+            } else if ch == 27 {
+                _ui_meta.v[11] = 0
+                __sys_ui_present(3, 0, 0)
+                return -1
+            } else {
+                foc = _ui_meta.v[5]
+                if foc >= 0 and _ui_w.kind[foc] == 6 {
+                    if ch == 8 {
+                        if backspace(foc) == 1 {
+                            dirty = 1
+                        }
+                    } else if ch >= 32 and ch <= 126 {
+                        if append_char(foc, ch) == 1 {
+                            dirty = 1
+                        }
+                    }
+                }
+            }
+        } else if kind == 6 {
+            # WM_KEYDOWN navigation (Left=105, Right=106, Home=102, End=107, Del=111)
+            kc = ev & 255
+            foc = _ui_meta.v[5]
+            if foc >= 0 and _ui_w.kind[foc] == 6 {
+                if kc == 105 {
+                    set_cursor(foc, _ui_w.cursor[foc] - 1)
+                    dirty = 1
+                } else if kc == 106 {
+                    set_cursor(foc, _ui_w.cursor[foc] + 1)
+                    dirty = 1
+                } else if kc == 102 {
+                    set_cursor(foc, 0)
+                    dirty = 1
+                } else if kc == 107 {
+                    set_cursor(foc, _ui_w.val_len[foc])
+                    dirty = 1
+                } else if kc == 111 {
+                    if delete_char(foc) == 1 {
+                        dirty = 1
+                    }
+                }
+            }
+        } else if kind == 7 {
+            dirty = 1
+        }
+        if dirty == 1 and _ui_meta.v[11] == 2 {
+            redraw()
+        }
+        return clicked_id
     }
     wl_fd = _ui_meta.v[8]
     ww = _ui_meta.v[1]
@@ -1562,9 +1678,14 @@ fn poll_event() -> i64 {
     return clicked_id
 }
 
-/// Closes the live native window and releases OS file descriptors.
+/// Closes the live native window and releases OS handles/file descriptors.
 @no_alloc
 fn close() -> i64 {
+    if _ui_meta.v[11] == 2 {
+        __sys_ui_present(3, 0, 0)
+        _ui_meta.v[11] = 0
+        return 0
+    }
     if _ui_meta.v[9] >= 0 {
         file_close(_ui_meta.v[9])
         _ui_meta.v[9] = -1

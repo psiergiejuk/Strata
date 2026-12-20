@@ -2308,12 +2308,30 @@ def _emit_rt_read_to(state: _LowerState, span: dict[str, Any]) -> None:
 
 
 def _emit_rt_win32_ui_present(state: _LowerState, span: dict[str, Any]) -> None:
-    """Emit zero-libc Windows x64 native Win32 window (USER32 + GDI32 StretchDIBits) for XRGB8888 UI."""
+    """Emit zero-libc Windows x64 interactive Win32 GUI bridge (USER32 + GDI32 StretchDIBits).
+
+    Unified dispatch: `__sys_ui_present(rdi=cmd, rsi=a1, rdx=a2) -> rax`:
+      - cmd == 0: open(w=a1, h=a2) -> returns 1 on success, -1 on failure
+      - cmd == 1: blit(fb_ptr=a1, 0) -> StretchDIBits XRGB8888 to window DC, returns 0
+      - cmd == 2: poll_event(0, 0) -> blocks in GetMessageA (0% CPU idle), returns packed event:
+            0                    = none
+            1                    = window closed
+            (2<<48) | (y<<16)|x  = WM_MOUSEMOVE
+            (3<<48) | (y<<16)|x  = WM_LBUTTONDOWN
+            (4<<48)              = WM_LBUTTONUP
+            (5<<48) | ascii      = WM_CHAR (typing, Shift, Backspace=8, Enter=13, Esc=27)
+            (6<<48) | evdev      = WM_KEYDOWN navigation (Left=105, Right=106, Home=102, End=107, Del=111)
+            (7<<48)              = WM_PAINT / WM_SIZE redraw request
+      - cmd == 3: close(0, 0) -> DestroyWindow(hwnd), returns 0
+    """
     tags = ["@no_alloc"]
     cls_lbl = f".rodata.win32_cls_{len(state.rodata)}"
     state.rodata.append({"label": cls_lbl, "bytes": (b"STATIC\x00").hex(), "span": copy_span(span)})
     title_lbl = f".rodata.win32_title_{len(state.rodata)}"
     state.rodata.append({"label": title_lbl, "bytes": (b"STRATA UI\x00").hex(), "span": copy_span(span)})
+    # 24 bytes in .data: [0]=hwnd, [8]=width, [16]=height
+    state_lbl = ".global.win32_ui_state"
+    state.rodata.append({"label": state_lbl, "bytes": (b"\x00" * 24).hex(), "span": copy_span(span)})
 
     def ins(node: str, **kw: Any) -> dict[str, Any]:
         return {"node": node, "layer": "core1", "span": copy_span(span), "tags": list(tags), **kw}
@@ -2346,12 +2364,19 @@ def _emit_rt_win32_ui_present(state: _LowerState, span: dict[str, Any]) -> None:
             ins("StoreMem64", addr="r11", src="r10"),
         ]
 
-    # Incoming: rdi = fb_ptr, rsi = width, rdx = height
-    # Callee-saved: r12 = fb_ptr, r13 = w, r14 = h, r15 = hwnd, rbx = hdc
-    # Stack frame (256 B, 16-byte aligned):
-    #   [rsp+0..104]   Win64 call shadow + stack args
-    #   [rsp+112..152] BITMAPINFOHEADER (40 bytes)
-    #   [rsp+160..208] MSG (48 bytes)
+    def load_rsp(offset: int, dst: str) -> list[dict[str, Any]]:
+        if offset <= 127:
+            return [
+                ins("MovReg", dst="r11", src="rsp"),
+                ins("AddImm", dst="r11", imm=offset),
+                ins("LoadMem64", dst=dst, addr="r11"),
+            ]
+        return [
+            ins("MovImm", dst="r11", value=offset),
+            ins("AddReg", dst="r11", src="rsp"),
+            ins("LoadMem64", dst=dst, addr="r11"),
+        ]
+
     body: list[dict[str, Any]] = [
         ins("Label", name=".L_rt_win32_ui_present"),
         ins("PushReg", reg="rbp"),
@@ -2361,37 +2386,36 @@ def _emit_rt_win32_ui_present(state: _LowerState, span: dict[str, Any]) -> None:
         ins("PushReg", reg="r13"),
         ins("PushReg", reg="r14"),
         ins("PushReg", reg="r15"),
-        ins("MovReg", dst="r12", src="rdi"),
-        ins("MovReg", dst="r13", src="rsi"),
-        ins("MovReg", dst="r14", src="rdx"),
+        ins("MovReg", dst="r12", src="rdi"),  # cmd
+        ins("MovReg", dst="r13", src="rsi"),  # a1
+        ins("MovReg", dst="r14", src="rdx"),  # a2
         ins("MovImm", dst="r11", value=-16),
         ins("AndReg", dst="rsp", src="r11"),
         ins("MovImm", dst="r10", value=256),
         ins("SubReg", dst="rsp", src="r10"),
-        # Build BITMAPINFOHEADER at [rsp+112]:
-        #   [rsp+112] = (w << 32) | 40  (biSize=40, biWidth=w)
-        ins("MovReg", dst="r10", src="r13"),
-        ins("ShlImm", dst="r10", imm=32),
-        ins("MovImm", dst="r9", value=40),
-        ins("OrReg", dst="r10", src="r9"),
-        *store_rsp(112, "r10"),
-        #   [rsp+120] = (0x00200001 << 32) | ((-h) & 0xFFFFFFFF)  (biHeight=-h top-down, biPlanes=1, biBitCount=32)
-        ins("MovReg", dst="r10", src="r14"),
-        ins("NegReg", dst="r10"),
-        ins("MovImm", dst="r9", value=0xFFFFFFFF),
-        ins("AndReg", dst="r10", src="r9"),
-        ins("MovImm", dst="r9", value=0x00200001),
-        ins("ShlImm", dst="r9", imm=32),
-        ins("OrReg", dst="r10", src="r9"),
-        *store_rsp(120, "r10"),
-        *store_rsp_imm(128, 0),
-        *store_rsp_imm(136, 0),
-        *store_rsp_imm(144, 0),
-        # CreateWindowExA(0, "STATIC", "STRATA UI", WS_OVERLAPPEDWINDOW|WS_VISIBLE, CW_USEDEFAULT, CW_USEDEFAULT, w+16, h+39, 0,0,0,0)
+        # Dispatch on cmd (r12)
+        ins("MovImm", dst="r11", value=0),
+        ins("CmpReg", left="r12", right="r11"),
+        ins("Jcc", cond="je", target=".L_w32_open"),
+        ins("MovImm", dst="r11", value=1),
+        ins("CmpReg", left="r12", right="r11"),
+        ins("Jcc", cond="je", target=".L_w32_blit"),
+        ins("MovImm", dst="r11", value=2),
+        ins("CmpReg", left="r12", right="r11"),
+        ins("Jcc", cond="je", target=".L_w32_poll"),
+        ins("MovImm", dst="r11", value=3),
+        ins("CmpReg", left="r12", right="r11"),
+        ins("Jcc", cond="je", target=".L_w32_close"),
+        ins("MovImm", dst="rax", value=-1),
+        ins("Jmp", target=".L_w32_ret"),
+
+        # --- cmd 0: open(w=r13, h=r14) ---
+        ins("Label", name=".L_w32_open"),
+        # WS_OVERLAPPEDWINDOW | WS_VISIBLE | SS_NOTIFY = 0x10CF0100
         ins("MovImm", dst="rcx", value=0),
         ins("MovSym", dst="rdx", symbol=cls_lbl),
         ins("MovSym", dst="r8", symbol=title_lbl),
-        ins("MovImm", dst="r9", value=0x10CF0000),
+        ins("MovImm", dst="r9", value=0x10CF0100),
         *store_rsp_imm(32, 0x80000000),
         *store_rsp_imm(40, 0x80000000),
         ins("MovReg", dst="r10", src="r13"),
@@ -2408,23 +2432,59 @@ def _emit_rt_win32_ui_present(state: _LowerState, span: dict[str, Any]) -> None:
         ins("MovReg", dst="r15", src="rax"),
         ins("MovImm", dst="r11", value=0),
         ins("CmpReg", left="r15", right="r11"),
-        ins("Jcc", cond="je", target=".L_rt_win32_ui_fail"),
-        # Blit loop: present XRGB8888 framebuffer via StretchDIBits, then block in GetMessageA (0% CPU idle)
-        ins("Label", name=".L_rt_win32_ui_loop"),
+        ins("Jcc", cond="je", target=".L_w32_fail"),
+        # Save hwnd, w, h in .global.win32_ui_state
+        ins("MovSym", dst="r11", symbol=state_lbl),
+        ins("StoreMem64", addr="r11", src="r15"),
+        ins("AddImm", dst="r11", imm=8),
+        ins("StoreMem64", addr="r11", src="r13"),
+        ins("AddImm", dst="r11", imm=8),
+        ins("StoreMem64", addr="r11", src="r14"),
+        ins("MovImm", dst="rax", value=1),
+        ins("Jmp", target=".L_w32_ret"),
+
+        # --- cmd 1: blit(fb_ptr=r13) ---
+        ins("Label", name=".L_w32_blit"),
+        ins("MovSym", dst="r11", symbol=state_lbl),
+        ins("LoadMem64", dst="r15", addr="r11"),  # hwnd
+        ins("AddImm", dst="r11", imm=8),
+        ins("LoadMem64", dst="r12", addr="r11"),  # w
+        ins("AddImm", dst="r11", imm=8),
+        ins("LoadMem64", dst="r14", addr="r11"),  # h
+        ins("MovImm", dst="r11", value=0),
+        ins("CmpReg", left="r15", right="r11"),
+        ins("Jcc", cond="je", target=".L_w32_fail"),
+        # Build BITMAPINFOHEADER at [rsp+112]
+        ins("MovReg", dst="r10", src="r12"),
+        ins("ShlImm", dst="r10", imm=32),
+        ins("MovImm", dst="r9", value=40),
+        ins("OrReg", dst="r10", src="r9"),
+        *store_rsp(112, "r10"),
+        ins("MovReg", dst="r10", src="r14"),
+        ins("NegReg", dst="r10"),
+        ins("MovImm", dst="r9", value=0xFFFFFFFF),
+        ins("AndReg", dst="r10", src="r9"),
+        ins("MovImm", dst="r9", value=0x00200001),
+        ins("ShlImm", dst="r9", imm=32),
+        ins("OrReg", dst="r10", src="r9"),
+        *store_rsp(120, "r10"),
+        *store_rsp_imm(128, 0),
+        *store_rsp_imm(136, 0),
+        *store_rsp_imm(144, 0),
         ins("MovReg", dst="rcx", src="r15"),
         ins("CallIndirectSym", symbol=".iat.GetDC"),
         ins("MovReg", dst="rbx", src="rax"),
-        # StretchDIBits(hdc, 0, 0, w, h, 0, 0, w, h, fb_ptr, &bmi, 0, SRCCOPY)
+        # StretchDIBits(hdc, 0, 0, w, h, 0, 0, w, h, fb_ptr(r13), &bmi, 0, SRCCOPY)
         ins("MovReg", dst="rcx", src="rbx"),
         ins("MovImm", dst="rdx", value=0),
         ins("MovImm", dst="r8", value=0),
-        ins("MovReg", dst="r9", src="r13"),
+        ins("MovReg", dst="r9", src="r12"),
         *store_rsp(32, "r14"),
         *store_rsp_imm(40, 0),
         *store_rsp_imm(48, 0),
-        *store_rsp(56, "r13"),
+        *store_rsp(56, "r12"),
         *store_rsp(64, "r14"),
-        *store_rsp(72, "r12"),
+        *store_rsp(72, "r13"),
         ins("MovReg", dst="r10", src="rsp"),
         ins("AddImm", dst="r10", imm=112),
         *store_rsp(80, "r10"),
@@ -2434,7 +2494,17 @@ def _emit_rt_win32_ui_present(state: _LowerState, span: dict[str, Any]) -> None:
         ins("MovReg", dst="rcx", src="r15"),
         ins("MovReg", dst="rdx", src="rbx"),
         ins("CallIndirectSym", symbol=".iat.ReleaseDC"),
-        # GetMessageA(&msg, 0, 0, 0)
+        ins("MovImm", dst="rax", value=0),
+        ins("Jmp", target=".L_w32_ret"),
+
+        # --- cmd 2: poll_event() ---
+        ins("Label", name=".L_w32_poll"),
+        ins("MovSym", dst="r11", symbol=state_lbl),
+        ins("LoadMem64", dst="r15", addr="r11"),
+        ins("MovImm", dst="r11", value=0),
+        ins("CmpReg", left="r15", right="r11"),
+        ins("Jcc", cond="je", target=".L_w32_ev_close"),
+        # GetMessageA(&msg[rsp+160], 0, 0, 0)
         ins("MovReg", dst="rcx", src="rsp"),
         ins("MovImm", dst="r10", value=160),
         ins("AddReg", dst="rcx", src="r10"),
@@ -2444,8 +2514,8 @@ def _emit_rt_win32_ui_present(state: _LowerState, span: dict[str, Any]) -> None:
         ins("CallIndirectSym", symbol=".iat.GetMessageA"),
         ins("MovImm", dst="r11", value=0),
         ins("CmpReg", left="rax", right="r11"),
-        ins("Jcc", cond="jle", target=".L_rt_win32_ui_done"),
-        # TranslateMessage(&msg) + DispatchMessageA(&msg)
+        ins("Jcc", cond="jle", target=".L_w32_ev_close"),
+        # TranslateMessage + DispatchMessageA
         ins("MovReg", dst="rcx", src="rsp"),
         ins("MovImm", dst="r10", value=160),
         ins("AddReg", dst="rcx", src="r10"),
@@ -2454,18 +2524,142 @@ def _emit_rt_win32_ui_present(state: _LowerState, span: dict[str, Any]) -> None:
         ins("MovImm", dst="r10", value=160),
         ins("AddReg", dst="rcx", src="r10"),
         ins("CallIndirectSym", symbol=".iat.DispatchMessageA"),
-        # Check IsWindow(hwnd) — if user closed [X], exit loop cleanly
+        # Check IsWindow(hwnd)
         ins("MovReg", dst="rcx", src="r15"),
         ins("CallIndirectSym", symbol=".iat.IsWindow"),
         ins("MovImm", dst="r11", value=0),
         ins("CmpReg", left="rax", right="r11"),
-        ins("Jcc", cond="jne", target=".L_rt_win32_ui_loop"),
-        ins("Label", name=".L_rt_win32_ui_done"),
+        ins("Jcc", cond="je", target=".L_w32_ev_close"),
+        # Decode MSG at [rsp+160]: message=[+168] (u32), wParam=[+176], lParam=[+184]
+        *load_rsp(168, "r12"),
+        ins("MovImm", dst="r11", value=0xFFFFFFFF),
+        ins("AndReg", dst="r12", src="r11"),
+        *load_rsp(176, "r13"),  # wParam
+        *load_rsp(184, "r14"),  # lParam
+        # WM_MOUSEMOVE (0x0200)
+        ins("MovImm", dst="r11", value=0x0200),
+        ins("CmpReg", left="r12", right="r11"),
+        ins("Jcc", cond="je", target=".L_w32_ev_motion"),
+        # WM_LBUTTONDOWN (0x0201)
+        ins("MovImm", dst="r11", value=0x0201),
+        ins("CmpReg", left="r12", right="r11"),
+        ins("Jcc", cond="je", target=".L_w32_ev_click"),
+        # WM_LBUTTONUP (0x0202)
+        ins("MovImm", dst="r11", value=0x0202),
+        ins("CmpReg", left="r12", right="r11"),
+        ins("Jcc", cond="je", target=".L_w32_ev_release"),
+        # WM_CHAR (0x0102)
+        ins("MovImm", dst="r11", value=0x0102),
+        ins("CmpReg", left="r12", right="r11"),
+        ins("Jcc", cond="je", target=".L_w32_ev_char"),
+        # WM_KEYDOWN (0x0100)
+        ins("MovImm", dst="r11", value=0x0100),
+        ins("CmpReg", left="r12", right="r11"),
+        ins("Jcc", cond="je", target=".L_w32_ev_keydown"),
+        # WM_PAINT (0x000F) or WM_SIZE (0x0005)
+        ins("MovImm", dst="r11", value=0x000F),
+        ins("CmpReg", left="r12", right="r11"),
+        ins("Jcc", cond="je", target=".L_w32_ev_redraw"),
+        ins("MovImm", dst="r11", value=0x0005),
+        ins("CmpReg", left="r12", right="r11"),
+        ins("Jcc", cond="je", target=".L_w32_ev_redraw"),
         ins("MovImm", dst="rax", value=0),
-        ins("Jmp", target=".L_rt_win32_ui_ret"),
-        ins("Label", name=".L_rt_win32_ui_fail"),
+        ins("Jmp", target=".L_w32_ret"),
+
+        ins("Label", name=".L_w32_ev_motion"),
+        ins("MovImm", dst="rax", value=2),
+        ins("ShlImm", dst="rax", imm=48),
+        ins("MovImm", dst="r11", value=0xFFFFFFFF),
+        ins("AndReg", dst="r14", src="r11"),
+        ins("OrReg", dst="rax", src="r14"),
+        ins("Jmp", target=".L_w32_ret"),
+
+        ins("Label", name=".L_w32_ev_click"),
+        ins("MovImm", dst="rax", value=3),
+        ins("ShlImm", dst="rax", imm=48),
+        ins("MovImm", dst="r11", value=0xFFFFFFFF),
+        ins("AndReg", dst="r14", src="r11"),
+        ins("OrReg", dst="rax", src="r14"),
+        ins("Jmp", target=".L_w32_ret"),
+
+        ins("Label", name=".L_w32_ev_release"),
+        ins("MovImm", dst="rax", value=4),
+        ins("ShlImm", dst="rax", imm=48),
+        ins("Jmp", target=".L_w32_ret"),
+
+        ins("Label", name=".L_w32_ev_char"),
+        ins("MovImm", dst="rax", value=5),
+        ins("ShlImm", dst="rax", imm=48),
+        ins("MovImm", dst="r11", value=0xFF),
+        ins("AndReg", dst="r13", src="r11"),
+        ins("OrReg", dst="rax", src="r13"),
+        ins("Jmp", target=".L_w32_ret"),
+
+        ins("Label", name=".L_w32_ev_keydown"),
+        # Map Win32 VK_* navigation keys to Linux evdev codes for shared std/ui.core handling
+        ins("MovImm", dst="r10", value=0),
+        ins("MovImm", dst="r11", value=0x25),  # VK_LEFT -> 105
+        ins("CmpReg", left="r13", right="r11"),
+        ins("Jcc", cond="jne", target=".L_w32_kd1"),
+        ins("MovImm", dst="r10", value=105),
+        ins("Label", name=".L_w32_kd1"),
+        ins("MovImm", dst="r11", value=0x27),  # VK_RIGHT -> 106
+        ins("CmpReg", left="r13", right="r11"),
+        ins("Jcc", cond="jne", target=".L_w32_kd2"),
+        ins("MovImm", dst="r10", value=106),
+        ins("Label", name=".L_w32_kd2"),
+        ins("MovImm", dst="r11", value=0x24),  # VK_HOME -> 102
+        ins("CmpReg", left="r13", right="r11"),
+        ins("Jcc", cond="jne", target=".L_w32_kd3"),
+        ins("MovImm", dst="r10", value=102),
+        ins("Label", name=".L_w32_kd3"),
+        ins("MovImm", dst="r11", value=0x23),  # VK_END -> 107
+        ins("CmpReg", left="r13", right="r11"),
+        ins("Jcc", cond="jne", target=".L_w32_kd4"),
+        ins("MovImm", dst="r10", value=107),
+        ins("Label", name=".L_w32_kd4"),
+        ins("MovImm", dst="r11", value=0x2E),  # VK_DELETE -> 111
+        ins("CmpReg", left="r13", right="r11"),
+        ins("Jcc", cond="jne", target=".L_w32_kd5"),
+        ins("MovImm", dst="r10", value=111),
+        ins("Label", name=".L_w32_kd5"),
+        ins("MovImm", dst="r11", value=0),
+        ins("CmpReg", left="r10", right="r11"),
+        ins("Jcc", cond="je", target=".L_w32_ev_none"),
+        ins("MovImm", dst="rax", value=6),
+        ins("ShlImm", dst="rax", imm=48),
+        ins("OrReg", dst="rax", src="r10"),
+        ins("Jmp", target=".L_w32_ret"),
+
+        ins("Label", name=".L_w32_ev_redraw"),
+        ins("MovImm", dst="rax", value=7),
+        ins("ShlImm", dst="rax", imm=48),
+        ins("Jmp", target=".L_w32_ret"),
+
+        ins("Label", name=".L_w32_ev_none"),
+        ins("MovImm", dst="rax", value=0),
+        ins("Jmp", target=".L_w32_ret"),
+
+        ins("Label", name=".L_w32_ev_close"),
+        ins("MovImm", dst="rax", value=1),
+        ins("Jmp", target=".L_w32_ret"),
+
+        # --- cmd 3: close() ---
+        ins("Label", name=".L_w32_close"),
+        ins("MovSym", dst="r11", symbol=state_lbl),
+        ins("LoadMem64", dst="r15", addr="r11"),
+        ins("MovImm", dst="r10", value=0),
+        ins("StoreMem64", addr="r11", src="r10"),
+        ins("CmpReg", left="r15", right="r10"),
+        ins("Jcc", cond="je", target=".L_w32_ev_none"),
+        ins("MovReg", dst="rcx", src="r15"),
+        ins("CallIndirectSym", symbol=".iat.DestroyWindow"),
+        ins("MovImm", dst="rax", value=0),
+        ins("Jmp", target=".L_w32_ret"),
+
+        ins("Label", name=".L_w32_fail"),
         ins("MovImm", dst="rax", value=-1),
-        ins("Label", name=".L_rt_win32_ui_ret"),
+        ins("Label", name=".L_w32_ret"),
         ins("MovReg", dst="rsp", src="rbp"),
         ins("SubImm", dst="rsp", imm=40),
         ins("PopReg", reg="r15"),
