@@ -3,7 +3,7 @@ from __future__ import annotations
 import pytest
 
 from strata.backend.elf64 import emit_from_core0
-from strata.backend.gas_oracle import assemble_text_bytes, core1_to_gas
+from gas_oracle import assemble_text_bytes, core1_to_gas
 from strata.interp.core2_interp import exec_core2
 from strata.pipeline import compile_all_layers
 

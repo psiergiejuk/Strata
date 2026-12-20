@@ -22,6 +22,7 @@ from strata.backend.x86_64 import (
     encode_avx2_zero_ymm0,
     encode_avx2_zeroupper,
     encode_call_rel32,
+    encode_call_rip_rel32,
     encode_cmp_reg,
     encode_cqo,
     encode_f64_binop,
@@ -46,6 +47,7 @@ from strata.backend.x86_64 import (
     encode_store_byte,
     encode_store_frame64,
     encode_store_mem64,
+    encode_store_rsp_zero,
     encode_sub_imm8,
     encode_sub_reg,
     encode_syscall,
@@ -100,6 +102,10 @@ def _inst_size(inst: dict[str, Any]) -> int:
         return len(encode_pop_reg(inst["reg"]))
     if kind == "Call":
         return CALL_REL32_SIZE
+    if kind == "CallIndirectSym":
+        return 6
+    if kind == "StoreRspZero":
+        return 9
     if kind == "Ret":
         return len(encode_ret())
     if kind == "ShlImm":
@@ -147,7 +153,7 @@ def _inst_size(inst: dict[str, Any]) -> int:
     raise ValueError(f"Unsupported Core 1 instruction node: {kind}")
 
 
-def lower(ir: dict[str, Any]) -> dict[str, Any]:
+def lower(ir: dict[str, Any], *, target: str = "linux-x86_64") -> dict[str, Any]:
     """Lower Core 1 Structured Assembly IR to Core 0 Machine Code IR."""
     validate_ir(ir, "core1")
 
@@ -192,6 +198,7 @@ def lower(ir: dict[str, Any]) -> dict[str, Any]:
             )
 
     encoded: list[dict[str, Any]] = []
+    pe_relocs: list[dict[str, Any]] = []
     for inst, inst_off in zip(ir["instructions"], inst_offsets):
         kind = inst["node"]
         if kind == "Label":
@@ -200,10 +207,21 @@ def lower(ir: dict[str, Any]) -> dict[str, Any]:
             raw = encode_mov_imm(inst["dst"], inst["value"])
             mnemonic = format_mov_mnemonic(inst["dst"], inst["value"])
         elif kind == "MovSym":
-            target_off = rodata_offsets[inst["symbol"]]
-            disp32 = target_off - (inst_off + LEA_RIP_SIZE)
+            if target == "windows-x86_64":
+                disp32 = 0
+                pe_relocs.append({"offset": inst_off + 3, "symbol": inst["symbol"]})
+            else:
+                target_off = rodata_offsets[inst["symbol"]]
+                disp32 = target_off - (inst_off + LEA_RIP_SIZE)
             raw = encode_lea_rip(inst["dst"], disp32)
             mnemonic = format_lea_rip_mnemonic(inst["dst"], disp32)
+        elif kind == "CallIndirectSym":
+            pe_relocs.append({"offset": inst_off + 2, "symbol": inst["symbol"]})
+            raw = encode_call_rip_rel32(0)
+            mnemonic = f"call qword ptr [rip + {inst['symbol']}]"
+        elif kind == "StoreRspZero":
+            raw = encode_store_rsp_zero(inst["offset"])
+            mnemonic = f"mov qword ptr [rsp + {inst['offset']}], 0"
         elif kind == "MovReg":
             raw = encode_mov_reg(inst["dst"], inst["src"])
             mnemonic = f"mov {inst['dst']}, {inst['src']}"
@@ -363,6 +381,8 @@ def lower(ir: dict[str, Any]) -> dict[str, Any]:
         out["symbols"] = fn_symbols
     if rodata_out:
         out["rodata"] = rodata_out
+    if pe_relocs:
+        out["pe_relocs"] = pe_relocs
     if "simd_diagnostics" in ir:
         out["simd_diagnostics"] = list(ir["simd_diagnostics"])
     validate_ir(out, "core0")

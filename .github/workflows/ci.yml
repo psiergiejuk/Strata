@@ -25,6 +25,23 @@ jobs:
       - name: Smoke test CLI
         run: |
           ./strata --version
+          ./strata features
+          ./strata check --json examples/telemetry_engine.core
+          ./strata verify examples/telemetry_engine.core
           ./strata run examples/hello.core
           ./strata test examples/testing_demo.core
           ./strata xray examples/table_simd.core
+
+  windows-cross:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Cross-compile and execute native Windows PE32+ .exe
+        shell: pwsh
+        run: |
+          $env:PYTHONPATH = "src"
+          python -m strata.cli build --target windows-x86_64 examples/hello.core -o hello.exe
+          .\hello.exe | Out-String | ForEach-Object { if ($_ -notmatch "Hello, STRATA!") { exit 1 } }

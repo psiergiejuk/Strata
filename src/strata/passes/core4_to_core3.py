@@ -53,6 +53,28 @@ def _lower_expr(
     consts: dict[str, int] | None = None,
 ) -> dict[str, Any]:
     kind = expr["node"]
+    if kind == "ResultOkExpr":
+        inner = _lower_expr(expr["value"], env, fn_sigs, tables, consts)
+        return {
+            "node": "ResultLit",
+            "layer": "core3",
+            "type": f"Result<{inner['type']},i64>",
+            "tag": 0,
+            "value": inner,
+            "span": copy_span(expr["span"]),
+            "tags": copy_tags(expr["tags"]),
+        }
+    if kind == "ResultErrExpr":
+        inner = _lower_expr(expr["error"], env, fn_sigs, tables, consts)
+        return {
+            "node": "ResultLit",
+            "layer": "core3",
+            "type": f"Result<i64,{inner['type']}>",
+            "tag": 1,
+            "value": inner,
+            "span": copy_span(expr["span"]),
+            "tags": copy_tags(expr["tags"]),
+        }
     if kind in ("IntLit", "StrLit", "FloatLit", "BoolLit"):
         return {
             "node": kind,
@@ -189,20 +211,43 @@ def _lower_expr(
             "span": copy_span(expr["span"]),
             "tags": copy_tags(expr["tags"]),
         }
-    if kind == "TableSum":
+    if kind in ("TableSum", "TableMin", "TableMax"):
         tname = expr["table"]
         fn = expr["field"]
         if tname not in tables or fn not in tables[tname]:
             raise TypeCheckError(
-                f"Invalid table.sum() column '{tname}.{fn}'",
+                f"Invalid table aggregation column '{tname}.{fn}'",
                 span=Span.from_dict(expr["span"]),
                 layer="core4",
             )
         return {
-            "node": "TableSum",
+            "node": kind,
             "layer": "core3",
             "table": tname,
             "field": fn,
+            "type": "i64",
+            "span": copy_span(expr["span"]),
+            "tags": copy_tags(expr["tags"]),
+        }
+    if kind == "TableFilterSum":
+        tname = expr["table"]
+        lf = expr["left_field"]
+        rf = expr["right_field"]
+        sf = expr["sum_field"]
+        if tname not in tables or lf not in tables[tname] or rf not in tables[tname] or sf not in tables[tname]:
+            raise TypeCheckError(
+                f"Invalid table.filter().sum() columns on '{tname}'",
+                span=Span.from_dict(expr["span"]),
+                layer="core4",
+            )
+        return {
+            "node": "TableFilterSum",
+            "layer": "core3",
+            "table": tname,
+            "left_field": lf,
+            "op": expr["op"],
+            "right_field": rf,
+            "sum_field": sf,
             "type": "i64",
             "span": copy_span(expr["span"]),
             "tags": copy_tags(expr["tags"]),
@@ -253,14 +298,18 @@ def _lower_expr(
         if "path" in expr:
             out_open["path"] = expr["path"]
         else:
-            pe = _lower_expr(expr["path_expr"], env, fn_sigs, tables)
-            if pe["type"] != "[]u8":
-                raise TypeCheckError(
-                    f"file_open path must be []u8 string, got {pe['type']}",
-                    span=Span.from_dict(pe["span"]),
-                    layer="core4",
-                )
-            out_open["path_expr"] = pe
+            raw_pe = expr["path_expr"]
+            if raw_pe["node"] == "VarRef" and raw_pe["name"] in tables and "__buf__" in tables[raw_pe["name"]]:
+                out_open["path_buf"] = raw_pe["name"]
+            else:
+                pe = _lower_expr(raw_pe, env, fn_sigs, tables)
+                if pe["type"] != "[]u8":
+                    raise TypeCheckError(
+                        f"file_open path must be []u8 string or buf, got {pe['type']}",
+                        span=Span.from_dict(pe["span"]),
+                        layer="core4",
+                    )
+                out_open["path_expr"] = pe
         return out_open
     if kind == "FileReadToExpr":
         return {
@@ -541,10 +590,18 @@ def _lower_stmt(
             "value": _lower_expr(stmt["value"], env, fn_sigs, tables),
         }
     if kind == "ExprStmt":
+        lowered_e = _lower_expr(stmt["expr"], env, fn_sigs, tables)
+        if str(lowered_e.get("type", "")).startswith("Result<"):
+            callee_name = lowered_e.get("callee", "expression")
+            raise TypeCheckError(
+                f"Result returned by '{callee_name}' must be handled with 'match' or '?'",
+                span=Span.from_dict(stmt["span"]),
+                layer="core3",
+            )
         return {
             "node": "ExprStmt",
             "layer": "core3",
-            "expr": _lower_expr(stmt["expr"], env, fn_sigs, tables),
+            "expr": lowered_e,
             "span": copy_span(stmt["span"]),
             "tags": copy_tags(stmt["tags"]),
         }
@@ -731,6 +788,7 @@ def _lower_test_stmts(
     mock_counter: list[int],
     *,
     emit_mocks: bool,
+    expand_fn: Any = None,
 ) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     for stmt in stmts:
@@ -874,14 +932,17 @@ def _lower_test_stmts(
                     global_tables,
                     mock_counter,
                     emit_mocks=emit_mocks,
+                    expand_fn=expand_fn,
                 )
             )
+        elif expand_fn is not None:
+            out.extend(expand_fn([stmt], env, tables))
         else:
             out.append(_lower_stmt(stmt, env, fn_sigs, tables))
     return out
 
 
-def lower(ir: dict[str, Any], *, test_mode: bool = False) -> dict[str, Any]:
+def lower(ir: dict[str, Any], *, test_mode: bool = False, debug: bool = False, bench_mode: bool = False) -> dict[str, Any]:
     """Lower Core 4 IR to Core 3 IR with static type inference, call checking, and test/mock handling."""
     validate_ir(ir, "core4")
     fn_sigs: dict[str, tuple[list[str], str]] = {}
@@ -909,13 +970,28 @@ def lower(ir: dict[str, Any], *, test_mode: bool = False) -> dict[str, Any]:
         }
     )
 
-    def _has_direct_io(obj: Any) -> bool:
+    _SYSCALL_NODES = _IO_NODES | frozenset(
+        {
+            "ExitStmt",
+            "BufDecl",
+            "TableDecl",
+            "SysTimeNowExpr",
+            "SysTimeMonoExpr",
+            "SysGetpidExpr",
+            "SysGetcwdExpr",
+            "SysChdirStmt",
+            "SysStatExpr",
+        }
+    )
+    _IMPURE_NODES = _SYSCALL_NODES | frozenset({"BufStore", "FieldStore"})
+
+    def _has_node_in(obj: Any, node_set: frozenset[str]) -> bool:
         if isinstance(obj, list):
-            return any(_has_direct_io(it) for it in obj)
+            return any(_has_node_in(it, node_set) for it in obj)
         if isinstance(obj, dict):
-            if obj.get("node") in _IO_NODES:
+            if obj.get("node") in node_set:
                 return True
-            return any(_has_direct_io(v) for v in obj.values())
+            return any(_has_node_in(v, node_set) for v in obj.values())
         return False
 
     def _direct_callees(obj: Any, out_s: set[str]) -> None:
@@ -929,23 +1005,45 @@ def lower(ir: dict[str, Any], *, test_mode: bool = False) -> dict[str, Any]:
                 if isinstance(v, (dict, list)):
                     _direct_callees(v, out_s)
 
-    io_fns: set[str] = {name for name, fn in raw_fns.items() if _has_direct_io(fn["body"])}
-    changed = True
-    while changed:
-        changed = False
-        for name, fn in raw_fns.items():
-            if name in io_fns:
-                continue
-            callees: set[str] = set()
-            _direct_callees(fn["body"], callees)
-            if callees & io_fns:
-                io_fns.add(name)
-                changed = True
+    def _propagate_effect(seed: set[str]) -> set[str]:
+        eff = set(seed)
+        changed = True
+        while changed:
+            changed = False
+            for name, fn in raw_fns.items():
+                if name in eff:
+                    continue
+                callees: set[str] = set()
+                _direct_callees(fn["body"], callees)
+                if callees & eff:
+                    eff.add(name)
+                    changed = True
+        return eff
+
+    io_fns = _propagate_effect({name for name, fn in raw_fns.items() if _has_node_in(fn["body"], _IO_NODES)})
+    syscall_fns = _propagate_effect(
+        {name for name, fn in raw_fns.items() if _has_node_in(fn["body"], _SYSCALL_NODES)}
+    )
+    impure_fns = _propagate_effect(
+        {name for name, fn in raw_fns.items() if _has_node_in(fn["body"], _IMPURE_NODES)}
+    )
 
     for name, fn in raw_fns.items():
         if fn.get("explicit_no_io") and name in io_fns:
             raise ContractError(
                 f"@no_io function '{name}' performs or calls I/O",
+                span=Span.from_dict(fn["span"]),
+                layer="core3",
+            )
+        if fn.get("explicit_no_syscall") and name in syscall_fns:
+            raise ContractError(
+                f"@no_syscall function '{name}' performs or calls a Linux syscall",
+                span=Span.from_dict(fn["span"]),
+                layer="core3",
+            )
+        if fn.get("explicit_pure") and name in impure_fns:
+            raise ContractError(
+                f"@pure function '{name}' performs side effects (I/O, syscall, allocation, or global mutation)",
                 span=Span.from_dict(fn["span"]),
                 layer="core3",
             )
@@ -962,10 +1060,38 @@ def lower(ir: dict[str, Any], *, test_mode: bool = False) -> dict[str, Any]:
             global_consts[stmt["name"]] = _eval_const_expr(stmt["value"], global_consts)
         elif stmt["node"] == "StructDecl":
             global_structs[stmt["name"]] = [(f["name"], f["type"]) for f in stmt["fields"]]
+        elif stmt["node"] == "EnumDecl":
+            for v_idx, v_name in enumerate(stmt["variants"]):
+                global_consts[f"{stmt['name']}__{v_name}"] = v_idx
     global_tables["__consts__"] = global_consts  # type: ignore[assignment]
     global_tables["__structs__"] = global_structs  # type: ignore[assignment]
 
-    def _expand_struct_stmts(stmts: list[dict[str, Any]], cur_env: dict[str, str], cur_tables: dict[str, Any], *, forbid: bool = False) -> list[dict[str, Any]]:
+    res_counter = [0]
+
+    def _result_ok_type(rtype: str) -> str:
+        if rtype.startswith("Result<") and "," in rtype and rtype.endswith(">"):
+            return rtype[len("Result<") : rtype.index(",")].strip()
+        return "i64"
+
+    def _make_stderr_trace(msg: str, sp: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "node": "FileWriteStmt",
+            "layer": "core3",
+            "fd": {"node": "IntLit", "layer": "core3", "type": "i64", "value": 2, "span": copy_span(sp), "tags": []},
+            "value": {"node": "StrLit", "layer": "core3", "type": "[]u8", "value": msg, "span": copy_span(sp), "tags": ["@readonly"]},
+            "span": copy_span(sp),
+            "tags": ["@no_alloc"],
+        }
+
+    def _expand_struct_stmts(
+        stmts: list[dict[str, Any]],
+        cur_env: dict[str, str],
+        cur_tables: dict[str, Any],
+        *,
+        forbid: bool = False,
+        cur_ret_type: str = "",
+        cur_fn_name: str = "<top>",
+    ) -> list[dict[str, Any]]:
         import re as _pyre
 
         res: list[dict[str, Any]] = []
@@ -974,10 +1100,239 @@ def lower(ir: dict[str, Any], *, test_mode: bool = False) -> dict[str, Any]:
 
         def _flush_deferred() -> None:
             for d_stmt in reversed(deferred):
-                res.extend(_expand_struct_stmts([d_stmt], cur_env, cur_tables, forbid=forbid))
+                res.extend(
+                    _expand_struct_stmts(
+                        [d_stmt],
+                        cur_env,
+                        cur_tables,
+                        forbid=forbid,
+                        cur_ret_type=cur_ret_type,
+                        cur_fn_name=cur_fn_name,
+                    )
+                )
 
         for s in stmts:
-            if s["node"] in ("ConstDecl", "StructDecl", "TestDecl"):
+            if s["node"] in ("ConstDecl", "StructDecl", "EnumDecl", "TestDecl", "BenchDecl"):
+                continue
+            if s["node"] == "IfStmt":
+                sp = copy_span(s["span"])
+                cond_l = _lower_expr(s["cond"], cur_env, fn_sigs, cur_tables)
+                then_l = _expand_struct_stmts(
+                    s["then_body"],
+                    dict(cur_env),
+                    cur_tables,
+                    forbid=forbid,
+                    cur_ret_type=cur_ret_type,
+                    cur_fn_name=cur_fn_name,
+                )
+                else_l = _expand_struct_stmts(
+                    s["else_body"],
+                    dict(cur_env),
+                    cur_tables,
+                    forbid=forbid,
+                    cur_ret_type=cur_ret_type,
+                    cur_fn_name=cur_fn_name,
+                )
+                res.append(
+                    {
+                        "node": "IfStmt",
+                        "layer": "core3",
+                        "span": sp,
+                        "tags": copy_tags(s["tags"]),
+                        "cond": cond_l,
+                        "then_body": then_l,
+                        "else_body": else_l,
+                    }
+                )
+                continue
+            if s["node"] == "ReturnStmt" and debug and s["value"].get("node") == "ResultErrExpr":
+                sp = copy_span(s["span"])
+                res.append(_make_stderr_trace(f"[trace] Err(...) at {sp['file']}:{sp['line']} in fn {cur_fn_name}\n", sp))
+                if deferred:
+                    _flush_deferred()
+                res.append(_lower_stmt(s, cur_env, fn_sigs, cur_tables, forbid_alloc=forbid))
+                terminated = True
+                continue
+            if s["node"] == "MatchResultStmt":
+                sp = copy_span(s["span"])
+                subj = _lower_expr(s["subject"], cur_env, fn_sigs, cur_tables)
+                subj_t = subj.get("type", "")
+                if not subj_t.startswith("Result<"):
+                    raise TypeCheckError(
+                        f"Result match requires Result<T, E> subject, got '{subj_t}'",
+                        span=Span.from_dict(sp),
+                        layer="core3",
+                    )
+                ok_t = _result_ok_type(subj_t)
+                rid = res_counter[0]
+                res_counter[0] += 1
+                tmp = f"__res_{rid}"
+                tmp_err = f"{tmp}__err"
+                cur_env[tmp] = subj_t
+                cur_env[tmp_err] = "i64"
+                res.append(
+                    {
+                        "node": "AssignStmt",
+                        "layer": "core3",
+                        "name": tmp,
+                        "type": subj_t,
+                        "value": subj,
+                        "span": copy_span(sp),
+                        "tags": ["@no_alloc"],
+                    }
+                )
+                ok_env = dict(cur_env)
+                then_stmts: list[dict[str, Any]] = []
+                if s["ok_var"]:
+                    ok_env[s["ok_var"]] = ok_t
+                    then_stmts.append(
+                        {
+                            "node": "AssignStmt",
+                            "layer": "core3",
+                            "name": s["ok_var"],
+                            "type": ok_t,
+                            "value": {"node": "VarRef", "layer": "core3", "name": tmp, "type": ok_t, "span": copy_span(sp), "tags": []},
+                            "span": copy_span(sp),
+                            "tags": ["@no_alloc"],
+                        }
+                    )
+                then_stmts.extend(_expand_struct_stmts(s["ok_body"], ok_env, cur_tables, forbid=forbid, cur_ret_type=cur_ret_type))
+                err_env = dict(cur_env)
+                else_stmts: list[dict[str, Any]] = []
+                if s["err_var"]:
+                    err_env[s["err_var"]] = "i64"
+                    else_stmts.append(
+                        {
+                            "node": "AssignStmt",
+                            "layer": "core3",
+                            "name": s["err_var"],
+                            "type": "i64",
+                            "value": {"node": "VarRef", "layer": "core3", "name": tmp, "type": "i64", "span": copy_span(sp), "tags": []},
+                            "span": copy_span(sp),
+                            "tags": ["@no_alloc"],
+                        }
+                    )
+                else_stmts.extend(_expand_struct_stmts(s["err_body"], err_env, cur_tables, forbid=forbid, cur_ret_type=cur_ret_type))
+                res.append(
+                    {
+                        "node": "IfStmt",
+                        "layer": "core3",
+                        "span": sp,
+                        "tags": ["@no_alloc"],
+                        "cond": {
+                            "node": "CmpOp",
+                            "layer": "core3",
+                            "op": "==",
+                            "type": "bool",
+                            "left": {"node": "VarRef", "layer": "core3", "name": tmp_err, "type": "i64", "span": copy_span(sp), "tags": []},
+                            "right": {"node": "IntLit", "layer": "core3", "type": "i64", "value": 0, "span": copy_span(sp), "tags": []},
+                            "span": copy_span(sp),
+                            "tags": [],
+                        },
+                        "then_body": then_stmts,
+                        "else_body": else_stmts,
+                    }
+                )
+                continue
+            if s["node"] == "AssignStmt" and s["value"].get("node") == "TryExpr":
+                sp = copy_span(s["span"])
+                if not cur_ret_type.startswith("Result<"):
+                    raise TypeCheckError(
+                        "'?' operator can only be used inside a function returning Result<T, E>",
+                        span=Span.from_dict(s["value"]["span"]),
+                        layer="core3",
+                    )
+                call_l = _lower_expr(s["value"]["expr"], cur_env, fn_sigs, cur_tables)
+                call_t = call_l.get("type", "")
+                if not call_t.startswith("Result<"):
+                    raise TypeCheckError(
+                        f"'?' operator requires a Result<T, E> expression, got '{call_t}'",
+                        span=Span.from_dict(s["value"]["span"]),
+                        layer="core3",
+                    )
+                ok_t = _result_ok_type(call_t)
+                rid = res_counter[0]
+                res_counter[0] += 1
+                tmp = f"__try_{rid}"
+                tmp_err = f"{tmp}__err"
+                cur_env[tmp] = call_t
+                cur_env[tmp_err] = "i64"
+                res.append(
+                    {
+                        "node": "AssignStmt",
+                        "layer": "core3",
+                        "name": tmp,
+                        "type": call_t,
+                        "value": call_l,
+                        "span": copy_span(sp),
+                        "tags": ["@no_alloc"],
+                    }
+                )
+                err_then: list[dict[str, Any]] = []
+                if debug:
+                    err_then.append(
+                        _make_stderr_trace(f"[trace] propagated via '?' at {sp['file']}:{sp['line']} in fn {cur_fn_name}\n", sp)
+                    )
+                for d_stmt in reversed(deferred):
+                    err_then.extend(
+                        _expand_struct_stmts(
+                            [d_stmt],
+                            cur_env,
+                            cur_tables,
+                            forbid=forbid,
+                            cur_ret_type=cur_ret_type,
+                            cur_fn_name=cur_fn_name,
+                        )
+                    )
+                err_then.append(
+                    {
+                        "node": "ReturnStmt",
+                        "layer": "core3",
+                        "span": copy_span(sp),
+                        "tags": ["@no_alloc"],
+                        "value": {
+                            "node": "ResultLit",
+                            "layer": "core3",
+                            "type": cur_ret_type,
+                            "tag": 1,
+                            "value": {"node": "VarRef", "layer": "core3", "name": tmp, "type": "i64", "span": copy_span(sp), "tags": []},
+                            "span": copy_span(sp),
+                            "tags": [],
+                        },
+                    }
+                )
+                res.append(
+                    {
+                        "node": "IfStmt",
+                        "layer": "core3",
+                        "span": copy_span(sp),
+                        "tags": ["@no_alloc"],
+                        "cond": {
+                            "node": "CmpOp",
+                            "layer": "core3",
+                            "op": "!=",
+                            "type": "bool",
+                            "left": {"node": "VarRef", "layer": "core3", "name": tmp_err, "type": "i64", "span": copy_span(sp), "tags": []},
+                            "right": {"node": "IntLit", "layer": "core3", "type": "i64", "value": 0, "span": copy_span(sp), "tags": []},
+                            "span": copy_span(sp),
+                            "tags": [],
+                        },
+                        "then_body": err_then,
+                        "else_body": [],
+                    }
+                )
+                cur_env[s["name"]] = ok_t
+                res.append(
+                    {
+                        "node": "AssignStmt",
+                        "layer": "core3",
+                        "name": s["name"],
+                        "type": ok_t,
+                        "value": {"node": "VarRef", "layer": "core3", "name": tmp, "type": ok_t, "span": copy_span(sp), "tags": []},
+                        "span": sp,
+                        "tags": copy_tags(s["tags"]),
+                    }
+                )
                 continue
             if s["node"] == "DeferStmt":
                 deferred.append(s["stmt"])
@@ -1241,7 +1596,14 @@ def lower(ir: dict[str, Any], *, test_mode: bool = False) -> dict[str, Any]:
                     "return_type": fn["return_type"],
                     "span": copy_span(fn["span"]),
                     "tags": copy_tags(fn["tags"]),
-                    "body": _expand_struct_stmts(fn["body"], fn_env, fn_tables, forbid=forbid),
+                    "body": _expand_struct_stmts(
+                        fn["body"],
+                        fn_env,
+                        fn_tables,
+                        forbid=forbid,
+                        cur_ret_type=fn["return_type"],
+                        cur_fn_name=fn["name"],
+                    ),
                 }
             )
         elif fn["node"] == "Core1FnDef":
@@ -1267,6 +1629,7 @@ def lower(ir: dict[str, Any], *, test_mode: bool = False) -> dict[str, Any]:
             global_tables,
             mock_counter,
             emit_mocks=test_mode,
+            expand_fn=_expand_struct_stmts,
         )
         if test_mode:
             t_fn_name = f"__strata_test_{tidx}"
@@ -1412,7 +1775,171 @@ def lower(ir: dict[str, Any], *, test_mode: bool = False) -> dict[str, Any]:
             }
         )
         body = runner_body
+    elif bench_mode:
+        bench_decls = [s for s in ir["body"] if s["node"] == "BenchDecl"]
+        bench_body: list[dict[str, Any]] = [
+            _lower_stmt(stmt, env, fn_sigs, top_tables)
+            for stmt in ir["body"]
+            if stmt["node"] in ("TableDecl", "BufDecl")
+        ]
+        pspan = copy_span(ir["span"])
+        for bidx, bd in enumerate(bench_decls):
+            b_span = copy_span(bd["span"])
+            b_fn_name = f"__bench_{bidx}"
+            b_env: dict[str, str] = {}
+            b_tables = dict(global_tables)
+            lowered_b = _expand_struct_stmts(bd["body"], b_env, b_tables, cur_fn_name=b_fn_name)
+            lowered_b.append(
+                {
+                    "node": "ReturnStmt",
+                    "layer": "core3",
+                    "span": copy_span(b_span),
+                    "tags": ["@no_alloc"],
+                    "value": {"node": "IntLit", "layer": "core3", "type": "i64", "value": 0, "span": copy_span(b_span), "tags": []},
+                }
+            )
+            lowered_fns.append(
+                {
+                    "node": "FnDef",
+                    "layer": "core3",
+                    "name": b_fn_name,
+                    "params": [],
+                    "return_type": "i64",
+                    "span": copy_span(b_span),
+                    "tags": [],
+                    "body": lowered_b,
+                }
+            )
+            # t0 = monotonic_ns(); for i in 0..1000 { __bench_N() }; dt = monotonic_ns() - t0
+            bench_body.extend(
+                [
+                    {
+                        "node": "AssignStmt",
+                        "layer": "core3",
+                        "name": "__bt0",
+                        "type": "i64",
+                        "span": copy_span(b_span),
+                        "tags": ["@no_alloc"],
+                        "value": {"node": "SysMonotonicNsExpr", "layer": "core3", "type": "i64", "span": copy_span(b_span), "tags": []},
+                    },
+                    {
+                        "node": "AssignStmt",
+                        "layer": "core3",
+                        "name": "__bi",
+                        "type": "i64",
+                        "span": copy_span(b_span),
+                        "tags": ["@no_alloc"],
+                        "value": {"node": "IntLit", "layer": "core3", "type": "i64", "value": 0, "span": copy_span(b_span), "tags": []},
+                    },
+                    {
+                        "node": "LoopStmt",
+                        "layer": "core3",
+                        "span": copy_span(b_span),
+                        "tags": ["@no_alloc"],
+                        "cond": {
+                            "node": "CmpOp",
+                            "layer": "core3",
+                            "op": "<",
+                            "type": "bool",
+                            "left": {"node": "VarRef", "layer": "core3", "name": "__bi", "type": "i64", "span": copy_span(b_span), "tags": []},
+                            "right": {"node": "IntLit", "layer": "core3", "type": "i64", "value": 1000, "span": copy_span(b_span), "tags": []},
+                            "span": copy_span(b_span),
+                            "tags": [],
+                        },
+                        "body": [
+                            {
+                                "node": "ExprStmt",
+                                "layer": "core3",
+                                "span": copy_span(b_span),
+                                "tags": ["@no_alloc"],
+                                "expr": {
+                                    "node": "CallExpr",
+                                    "layer": "core3",
+                                    "callee": b_fn_name,
+                                    "type": "i64",
+                                    "args": [],
+                                    "span": copy_span(b_span),
+                                    "tags": [],
+                                },
+                            },
+                            {
+                                "node": "AssignStmt",
+                                "layer": "core3",
+                                "name": "__bi",
+                                "type": "i64",
+                                "span": copy_span(b_span),
+                                "tags": ["@no_alloc"],
+                                "value": {
+                                    "node": "BinOp",
+                                    "layer": "core3",
+                                    "op": "+",
+                                    "type": "i64",
+                                    "left": {"node": "VarRef", "layer": "core3", "name": "__bi", "type": "i64", "span": copy_span(b_span), "tags": []},
+                                    "right": {"node": "IntLit", "layer": "core3", "type": "i64", "value": 1, "span": copy_span(b_span), "tags": []},
+                                    "span": copy_span(b_span),
+                                    "tags": [],
+                                },
+                            },
+                        ],
+                    },
+                    {
+                        "node": "AssignStmt",
+                        "layer": "core3",
+                        "name": "__bdt",
+                        "type": "i64",
+                        "span": copy_span(b_span),
+                        "tags": ["@no_alloc"],
+                        "value": {
+                            "node": "BinOp",
+                            "layer": "core3",
+                            "op": "-",
+                            "type": "i64",
+                            "left": {"node": "SysMonotonicNsExpr", "layer": "core3", "type": "i64", "span": copy_span(b_span), "tags": []},
+                            "right": {"node": "VarRef", "layer": "core3", "name": "__bt0", "type": "i64", "span": copy_span(b_span), "tags": []},
+                            "span": copy_span(b_span),
+                            "tags": [],
+                        },
+                    },
+                    {
+                        "node": "FileWriteStmt",
+                        "layer": "core3",
+                        "fd": {"node": "IntLit", "layer": "core3", "type": "i64", "value": 1, "span": copy_span(b_span), "tags": []},
+                        "value": {"node": "StrLit", "layer": "core3", "type": "[]u8", "value": f"BENCH {bd['name']}: ", "span": copy_span(b_span), "tags": ["@readonly"]},
+                        "span": copy_span(b_span),
+                        "tags": ["@no_alloc"],
+                    },
+                    {
+                        "node": "PrintStmt",
+                        "layer": "core3",
+                        "no_newline": True,
+                        "value": {"node": "VarRef", "layer": "core3", "name": "__bdt", "type": "i64", "span": copy_span(b_span), "tags": []},
+                        "span": copy_span(b_span),
+                        "tags": ["@no_alloc"],
+                    },
+                    {
+                        "node": "FileWriteStmt",
+                        "layer": "core3",
+                        "fd": {"node": "IntLit", "layer": "core3", "type": "i64", "value": 1, "span": copy_span(b_span), "tags": []},
+                        "value": {"node": "StrLit", "layer": "core3", "type": "[]u8", "value": " ns (1000 iters)\n", "span": copy_span(b_span), "tags": ["@readonly"]},
+                        "span": copy_span(b_span),
+                        "tags": ["@no_alloc"],
+                    },
+                ]
+            )
+        bench_body.append(
+            {
+                "node": "ExitStmt",
+                "layer": "core3",
+                "span": copy_span(pspan),
+                "tags": ["@no_alloc"],
+                "code": {"node": "IntLit", "layer": "core3", "type": "i64", "value": 0, "span": copy_span(pspan), "tags": []},
+            }
+        )
+        body = bench_body
     else:
+        # Always type-check BenchDecl blocks even in production builds, then strip them (0 bytes in ELF)
+        for bd in (s for s in ir["body"] if s["node"] == "BenchDecl"):
+            _expand_struct_stmts(bd["body"], {}, dict(global_tables))
         body = _expand_struct_stmts(ir["body"], env, top_tables)
 
     out: dict[str, Any] = {

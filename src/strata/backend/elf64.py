@@ -19,11 +19,10 @@ PF_R = 4
 def emit_elf64(
     code: bytes,
     *,
-    writable: bool = False,
     rw_data: bytes = b"",
     symbols: list[tuple[str, int]] | None = None,
 ) -> bytes:
-    """Package raw x86-64 machine code into a standalone Linux ELF64 executable (W^X)."""
+    """Package raw x86-64 machine code into a standalone Linux ELF64 executable (unconditional W^X)."""
     if not code:
         raise ValueError("Cannot emit ELF64 executable with empty machine code")
 
@@ -136,8 +135,8 @@ def emit_elf64(
         shstrndx,  # e_shstrndx
     )
 
-    # PT_LOAD #1: strictly R+X (code + read-only data)
-    seg1_flags = (PF_R | PF_W | PF_X) if (writable and not has_rw_seg) else (PF_R | PF_X)
+    # PT_LOAD #1: unconditionally R+X (code + read-only data; W^X without exceptions)
+    seg1_flags = PF_R | PF_X
     phdr1 = struct.pack(
         "<IIQQQQQQ",
         PT_LOAD,  # p_type

@@ -1,0 +1,85 @@
+//! STRATA v0.5 Telemetry Processing Engine
+//! Demonstrates: SoA tables, AVX2 count, min/max, zero-alloc filter().sum() fusion,
+//! @pure / @no_alloc contracts, enum + Result<T, E> + ? propagation, and native tests.
+
+enum TelemetryError {
+    InvalidThreshold
+    CriticalOverheat
+}
+
+/// Pure threshold validator (zero syscalls, zero allocations, zero global mutations).
+@pure
+@no_alloc
+fn validate_threshold(limit_c: i64) -> Result<i64, TelemetryError> {
+    if limit_c <= 0 {
+        return Err(TelemetryError.InvalidThreshold)
+    }
+    return Ok(limit_c)
+}
+
+/// Evaluates whether a hot-sensor count triggers a critical alert.
+@pure
+@no_alloc
+fn check_alert_budget(hot_count: i64, max_allowed: i64) -> Result<i64, TelemetryError> {
+    if hot_count > max_allowed {
+        return Err(TelemetryError.CriticalOverheat)
+    }
+    return Ok(hot_count)
+}
+
+/// Composes validation steps using zero-cost `?` propagation.
+@pure
+@no_alloc
+fn analyze_batch(limit_c: i64, hot_count: i64, max_allowed: i64) -> Result<i64, TelemetryError> {
+    safe_limit = validate_threshold(limit_c)?
+    ok_hot = check_alert_budget(hot_count, max_allowed)?
+    return Ok(safe_limit + ok_hot)
+}
+
+table readings[64] {
+    temp: i64
+    limit: i64
+    power_mw: i64
+}
+
+for i in 0..64 {
+    readings.temp[i] = 20 + i
+    readings.limit[i] = 75
+    readings.power_mw[i] = 100 + i * 2
+}
+
+lo = readings.min(temp)
+hi = readings.max(temp)
+hot_cnt = readings.count(temp > limit)
+hot_power = readings.filter(temp > limit).sum(power_mw)
+
+print("Telemetry batch: min={lo}C max={hi}C hot={hot_cnt} hot_power={hot_power}mW")
+
+match analyze_batch(75, hot_cnt, 16) {
+    Ok(score) {
+        print("Status: OK (score={score})")
+        exit(0)
+    }
+    Err(code) {
+        print("Status: ALERT (error_code={code})")
+        exit(code + 1)
+    }
+}
+
+test "analyze_batch succeeds within budget" {
+    ok = 0
+    match analyze_batch(75, 8, 16) {
+        Ok(v) { ok = v }
+        Err(e) { ok = -1 }
+    }
+    assert(ok == 83)
+}
+
+test "analyze_batch propagates InvalidThreshold via ?" {
+    err_code = -1
+    match analyze_batch(0, 2, 16) {
+        Ok(v) { err_code = 99 }
+        Err(e) { err_code = e }
+    }
+    assert(err_code == TelemetryError.InvalidThreshold)
+}

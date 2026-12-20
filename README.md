@@ -8,18 +8,17 @@ Instead of a monolithic compiler making a single leap from abstract syntax to ma
 Core 4 (Ergonomics & Tests) → Core 3 (Scoped Arenas) → Core 2 (Portable Anchor) → Core 1 (Structured Assembly) → Core 0 (x86-64 Machine Code) → ELF64
 ```
 
-👉 **New to STRATA?** Read the [Language Tutorial](docs/TUTORIAL.md) and the frozen [Core 2 Memory & Execution Contract](docs/CORE2_CONTRACT.md).
+👉 **New to STRATA?** Read the [Language Tutorial](docs/TUTORIAL.md), the frozen [Core 2 Memory & Execution Contract](docs/CORE2_CONTRACT.md), the [System Design & Roadmap](docs/ROADMAP.md), or [AGENTS.md](AGENTS.md) for AI coding agents.
 
-## Highlights (v0.4.0)
+## Highlights (v0.5.0)
 
-- **Stage 1 Self-Hosting Subset (`compiler/stratac.core`):** a standalone Linux x86-64 compiler written in 100% pure STRATA (`51 KB`, zero `libc`) that compiles its own language subset (`fn`, `if`/`loop`, `buf`/`table`, `const`, bitwise, CLI/file I/O) to a **bit-for-bit identical fixed point** (`stratac1 == stratac2`). *Stage 2* migrates the full 5-layer cascade into STRATA against `CORE2_CONTRACT.md` to retire the Python bootstrap.
-- **Strict W^X ELF64 Binaries:** zero `libc`, zero `RWE` pages (`PT_LOAD` split into `R+X` code/rodata and `R+W` globals); `hello.core` compiles to **176 bytes**, and a standalone TCP HTTP server compiles to **824 bytes**.
-- **Built-in Testing, Doctests & Safe Static DI:** first-class `test`, `assert` (with `file:line`), `///` doctests (`./strata doc` + `./strata test`), and compile-time `with mock` (including imported `std.*` modules, reachable-only specialization, forbidden outside `test`, **0 bytes** in production builds).
-- **Effect & Safety Contracts:** `@no_alloc`, `@no_io` (checked transitively at `Core 4 → Core 3`), `clobbers(...)` for `core1 fn`, `defer` scope-exit cleanup, and `-g` debug builds with ELF64 `.symtab` + runtime bounds checks (`PANIC: index out of bounds`).
-- **Columnar SoA / AoS Tables + AVX2 SIMD:** `table sensors[N]` with `@layout(SoA)` / `@layout(AoS)`, scoped `mmap`/`munmap` arenas, mutable byte buffers (`buf`), and 256-bit AVX2 `count`/`sum` pipelines.
-- **Standard Library & Systems I/O:** static `import` modules, `std.math`, `std.os` (`argc`/`argv`, `mkdir`/`rmdir`/`remove`/`rename`/`exists`, `getpid`), `std.time`, `std.datetime`, pure `@no_alloc` regex engine `std.re`, pure `@no_alloc` JSON parser `std.json`, native TCP sockets `std.net` (`examples/http_server.core`), and native `file_open`/`file_read`/`file_write`/`file_write_buf`/`file_close`.
-- **Ergonomics, Safety & Debugging:** zero-cost SROA `struct`, first-class `[]u8` string slices, char literals (`'a'`, `'\n'`), hex literals (`0xFF`), `const`, `+=`/`-=`/`*=`, bitwise ops, `break`/`continue`, stack spilling, >6-parameter System V ABI, interactive `./strata debug`, and `-g` ELF64 `.symtab` symbols + runtime bounds checks (`PANIC: index out of bounds`).
-- **Full-Stack Observability (`./strata xray`):** inspect every lowering pass from Core 4 to raw machine bytes with source `Span` propagation and `[SIMD Diagnostics]`.
+- **Stage 2 Self-Hosting Compiler (`compiler/stratac.core`):** a standalone Linux x86-64 compiler written in 100% pure STRATA (`107 KB`, zero `libc`, unconditional W^X) that compiles itself in **4.8 ms** (**147× faster** than the Python bootstrap) to a **bit-for-bit identical fixed point** (`stratac1 == stratac2`). Now supports W^X ELF64, `for`, `not`, `struct` (SROA), `defer`, `test`/`assert`/`with mock` (`--test`), `import`, `match`/`case`, `[]u8` slices, `-g` bounds checks, AVX2 SIMD `table.count`/`sum`, `print("x={x}")`, and `--xray`.
+- **Native Windows x64 PE32+ Cross-Compilation (Zero LLVM/MinGW):** compile directly from Linux to standalone Windows `.exe` binaries (`./strata build --target windows-x86_64 hello.core -o hello.exe` → **1.5 KB**, W^X, imports only `KERNEL32.dll`, verified on Wine & Windows).
+- **Zero-Cost Error Model + `xray` Error Flow + `-g` Error Return Trace:** first-class `enum`, `Result<T, E>` lowered to `(rax, rdx)` (0 B heap, 0 `.eh_frame`), `Ok`/`Err`, `?` propagation, `must_use` enforcement, static `[Error Flow Diagnostics]` in `xray`, and chronological Error Return Trace on `stderr` in `-g` debug builds.
+- **Unconditional W^X & Effect Contracts:** zero `RWX` code paths in `elf64.py` and `pe64.py`; transitive `@no_alloc`, `@no_io`, `@no_syscall`, and `@pure` contracts checked at `Core 4 → Core 3`.
+- **Data-Oriented SoA/SIMD + Zero-Alloc Fusion:** `table sensors[N]` (`@layout(SoA)`/`@layout(AoS)`), 256-bit AVX2 `count`/`sum`, `min`/`max`, and single-pass fused `table.filter(c1 > c2).sum(c3)` with zero temporary allocations.
+- **Native Quality Engine, Verification & STRATA Shield:** built-in `test`/`assert`/`with mock`, doctests (`./strata doc`), native `benchmark "..."` (`./strata bench`, 0 B in production), `./strata verify [--json]` (Verification Report), `./strata build --protect` (W^X string obfuscation), and `./strata sign` / `verify-sig` (`HMAC-SHA256`).
+- **Agent-Ready Kit:** [AGENTS.md](AGENTS.md), [skills/strata/SKILL.md](skills/strata/SKILL.md), `./strata features` live JSON manifest, and `./strata check --json` machine-readable diagnostics.
 
 ## Quickstart
 
@@ -54,11 +53,21 @@ Or run the full toolchain from source (Linux `x86_64`, Python 3.11+):
 /tmp/stratac1 compiler/stratac.core /tmp/stratac2
 sha256sum /tmp/stratac1 /tmp/stratac2
 
-# Inspect all 5 lowering layers + SIMD diagnostics
-./strata xray examples/table_simd.core
+# Inspect all 5 lowering layers + SIMD & Error Flow diagnostics
+./strata xray examples/telemetry_engine.core
+
+# Run full Verification Report (W^X, contracts, SIMD, tests, reproducible SHA-256)
+./strata verify examples/telemetry_engine.core
+
+# Cross-compile from Linux to a standalone 1.5 KB Windows x64 .exe (zero LLVM/MinGW)
+./strata build --target windows-x86_64 examples/hello.core -o /tmp/hello.exe
+
+# Agent-ready JSON manifest & fast checker
+./strata features
+./strata check --json examples/telemetry_engine.core
 ```
 
-## Benchmarks (v0.4.0)
+## Benchmarks (v0.5.0)
 
 Measured on Linux `x86_64` via `python3 benchmarks/run_benchmarks.py` (median of 3 runs, identical results verified across all languages):
 

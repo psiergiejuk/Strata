@@ -85,6 +85,25 @@ def _eval_expr(
         for i in range(expr["rows"]):
             total = _to_i64(total + buf[base + i * step])
         return total
+    if kind in ("SoAMin", "SoAMax"):
+        buf = arenas[expr["table"]]
+        base = expr["col_offset"] // 8
+        step = expr.get("stride", 8) // 8
+        vals = [buf[base + i * step] for i in range(expr["rows"])]
+        return _to_i64(min(vals) if kind == "SoAMin" else max(vals))
+    if kind == "SoAFilterSum":
+        buf = arenas[expr["table"]]
+        lbase = expr["left_offset"] // 8
+        rbase = expr["right_offset"] // 8
+        sbase = expr["sum_offset"] // 8
+        step = expr.get("stride", 8) // 8
+        op = expr["op"]
+        total = 0
+        for i in range(expr["rows"]):
+            lv, rv = buf[lbase + i * step], buf[rbase + i * step]
+            if (op == ">" and lv > rv) or (op == "<" and lv < rv) or (op == "==" and lv == rv):
+                total = _to_i64(total + buf[sbase + i * step])
+        return total
     if kind == "SysTime":
         return int(_pytime.time())
     if kind == "SysMonotonicNs":
