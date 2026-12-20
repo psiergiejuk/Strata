@@ -104,11 +104,11 @@ Measured on Linux `x86_64` via `python3 suite/run_suite.py` (2 warmups + 7 measu
 
 | Workload | STRATA | C (`gcc -O0`) | C (`gcc -O2`) | Rust (`rustc -O`) | Binary Size (STRATA / C `-O2` / Rust `-O`) |
 |---|---:|---:|---:|---:|---:|
-| **`soa_vs_aos`** (2M rows, AVX2 `SIMD=2`) | **29.04 ms** | 36.52 ms | 26.53 ms | 27.40 ms | **844 B** / 12.7 KB / 10.3 MB |
-| **`memory_bw`** (L1/L2/RAM throughput) | **13.36 ms** | 26.46 ms | 7.93 ms | 6.89 ms | **729 B** / 12.6 KB / 10.3 MB |
-| **`sorting`** (200K Heapsort) | **34.76 ms** | 44.22 ms | 19.14 ms | 29.74 ms | **1.2 KB** / 12.6 KB / 10.3 MB |
-| **`hash_table`** (open addressing + `Option<i64>`) | **8.96 ms** | 7.85 ms | 4.66 ms | 4.60 ms | **1.2 KB** / 12.7 KB / 10.3 MB |
-| **`matmul`** (192×192 tiled 16×16) | **22.33 ms** | 18.10 ms | 5.78 ms | 4.66 ms | **1.5 KB** / 12.7 KB / 10.3 MB |
+| **`hash_table`** (open addressing + `Option<i64>`) | **6.78 ms** | 8.77 ms | 6.68 ms | 4.36 ms | **1.2 KB** / 12.7 KB / 10.3 MB |
+| **`soa_vs_aos`** (2M rows, AVX2 `SIMD=2`) | **31.67 ms** | 35.02 ms | 29.52 ms | 30.21 ms | **843 B** / 12.7 KB / 10.3 MB |
+| **`memory_bw`** (L1/L2/RAM throughput) | **12.00 ms** | 26.28 ms | 8.03 ms | 6.63 ms | **748 B** / 12.6 KB / 10.3 MB |
+| **`sorting`** (200K Heapsort) | **36.67 ms** | 48.33 ms | 19.29 ms | 29.77 ms | **1.2 KB** / 12.6 KB / 10.3 MB |
+| **`matmul`** (192×192 tiled 16×16) | **16.98 ms** | 18.14 ms | 7.03 ms | 5.08 ms | **1.5 KB** / 12.7 KB / 10.3 MB |
 
 All 5 workloads pass `@mutate(100)` mutation testing, unconditional W^X, and bit-for-bit reproducible ELF64 verification.
 
