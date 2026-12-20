@@ -196,3 +196,63 @@ def run_mutation_testing(
         "mutation_score": score,
         "survivors": survivors,
     }
+
+
+def run_annotated_mutations(
+    source: str,
+    filename: str,
+    *,
+    base_dir: Path | None = None,
+    timeout_s: float = 2.0,
+) -> list[dict[str, Any]]:
+    """Run language-level `@mutate` / `@mutate(N)` contracts automatically during `strata test`.
+
+    Returns a list of per-function mutation contract results (empty if no function has `@mutate`).
+    """
+    c4 = parse(source, filename=filename)
+    annotated = [
+        (idx, fn)
+        for idx, fn in enumerate(c4.get("functions", []))
+        if fn.get("node") == "FnDef" and fn.get("mutate_min_score") is not None
+    ]
+    if not annotated:
+        return []
+
+    results: list[dict[str, Any]] = []
+    for idx, fn in annotated:
+        fn_name = fn["name"]
+        min_score = int(fn["mutate_min_score"])
+        sites: list[MutantSite] = []
+        _collect_sites(fn.get("body", []), fn_name, ("functions", idx, "body"), sites)
+        killed = 0
+        timeouts = 0
+        compile_errors = 0
+        survivors: list[dict[str, Any]] = []
+        for site in sites:
+            mut_ast = _apply_mutation(c4, site)
+            outcome = _compile_and_run_tests_memfd(mut_ast, base_dir=base_dir, timeout_s=timeout_s)
+            if outcome == "killed":
+                killed += 1
+            elif outcome == "timeout":
+                killed += 1
+                timeouts += 1
+            elif outcome == "compile_error":
+                compile_errors += 1
+            else:
+                survivors.append(site.to_dict())
+        tested = len(sites) - compile_errors
+        score = round((killed / tested) * 100.0, 2) if tested > 0 else 100.0
+        results.append(
+            {
+                "function": fn_name,
+                "min_score": min_score,
+                "mutants_tested": tested,
+                "killed": killed,
+                "timeouts": timeouts,
+                "survived": len(survivors),
+                "mutation_score": score,
+                "passed": score >= min_score,
+                "survivors": survivors,
+            }
+        )
+    return results

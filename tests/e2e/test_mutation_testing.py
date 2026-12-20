@@ -77,3 +77,48 @@ def test_strata_mutate_detects_weak_tests_and_reports_survivor(tmp_path: Path):
     assert rep["survivors"][0]["kind"] == "CmpOp"
     assert rep["survivors"][0]["original"] == ">="
     assert rep["survivors"][0]["mutated"] == ">"
+
+
+def test_language_level_mutate_annotation_enforced_in_strata_test(tmp_path: Path):
+    """@mutate / @mutate(N) is a first-class language contract enforced automatically by `strata test`."""
+    good = tmp_path / "good_contract.core"
+    good.write_text(
+        "@mutate(100)\n"
+        "fn is_adult(age: i64) -> i64 {\n"
+        "  if age >= 18 {\n"
+        "    return 1\n"
+        "  }\n"
+        "  return 0\n"
+        "}\n"
+        'test "kills boundary mutant" {\n'
+        "  assert(is_adult(17) == 0)\n"
+        "  assert(is_adult(18) == 1)\n"
+        "}\n"
+        "exit(0)\n",
+        encoding="utf-8",
+    )
+    cp_ok = _run_cli("test", str(good))
+    assert cp_ok.returncode == 0, f"stdout={cp_ok.stdout}\nstderr={cp_ok.stderr}"
+    assert "PASS @mutate(100) fn is_adult: 100.0% (1/1 killed)" in cp_ok.stdout
+
+    # Weak test missing boundary 18 MUST fail `strata test` automatically!
+    bad = tmp_path / "bad_contract.core"
+    bad.write_text(
+        "@mutate\n"
+        "fn is_adult(age: i64) -> i64 {\n"
+        "  if age >= 18 {\n"
+        "    return 1\n"
+        "  }\n"
+        "  return 0\n"
+        "}\n"
+        'test "misses exact boundary 18" {\n'
+        "  assert(is_adult(10) == 0)\n"
+        "  assert(is_adult(25) == 1)\n"
+        "}\n"
+        "exit(0)\n",
+        encoding="utf-8",
+    )
+    cp_fail = _run_cli("test", str(bad))
+    assert cp_fail.returncode == 1, f"Expected @mutate contract failure, got stdout={cp_fail.stdout}"
+    assert "FAIL @mutate(100) fn is_adult: 0.0% (0/1 killed)" in cp_fail.stdout
+    assert "CmpOp '>=' -> '>'" in cp_fail.stdout

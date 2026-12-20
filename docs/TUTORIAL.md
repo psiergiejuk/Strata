@@ -406,9 +406,28 @@ See [examples/concurrency_demo.core](../examples/concurrency_demo.core) for full
 
 ---
 
-## 16. Built-in Mutation Testing (`strata mutate`) & Verification (`strata verify`)
+## 16. Built-in Mutation Testing (`@mutate` & `strata mutate`) & Verification (`strata verify`)
 
-STRATA includes a built-in **AST Mutation Testing Engine** (`./strata mutate`) that automatically injects bugs (`<`↔`<=`, `==`↔`!=`, `+`↔`-`, `*`↔`/`, `and`↔`or`) into your functions, compiles each mutant, and runs your native `test "..."` suite directly in RAM (`memfd_create`):
+Just like unit tests (`test "..."`) are a first-class part of STRATA, **mutation testing is built directly into the language** via `@mutate` / `@mutate(N)` contracts:
+
+```strata
+@mutate(100)
+fn is_adult(age: i64) -> i64 {
+    if age >= 18 {
+        return 1
+    }
+    return 0
+}
+
+test "exact boundary 18 kills every mutant" {
+    assert(is_adult(17) == 0)
+    assert(is_adult(18) == 1)
+}
+```
+
+When you run `./strata test my_app.core`, STRATA automatically mutates every `@mutate`-annotated function (`<`↔`<=`, `==`↔`!=`, `+`↔`-`, `*`↔`/`, `and`↔`or`), runs your native tests in RAM (`memfd_create`), and fails the test run if any function drops below its required mutation score — while adding **0 bytes** to production binaries!
+
+You can also run mutation testing across an entire file from the CLI:
 
 ```bash
 # Human-readable mutation report

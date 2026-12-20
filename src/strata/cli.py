@@ -17,7 +17,7 @@ from strata.frontend.docs import inject_doctests, render_markdown
 from strata.interp.debugger import debug_core2
 from strata.ir.span import StrataError
 from strata.pipeline import compile_all_layers, compile_to_elf64
-from strata.quality.mutator import run_mutation_testing
+from strata.quality.mutator import run_annotated_mutations, run_mutation_testing
 from strata.xray.printer import render_layer, render_xray_all
 
 
@@ -516,7 +516,25 @@ def main(argv: list[str] | None = None) -> int:
                 exe.write_bytes(elf)
                 exe.chmod(0o755)
                 proc = subprocess.run([str(exe)], check=False)
-                return proc.returncode
+                if proc.returncode != 0:
+                    return proc.returncode
+            # Automatically enforce language-level @mutate / @mutate(N) contracts!
+            mut_results = run_annotated_mutations(test_src, filename=src_path.name, base_dir=src_dir)
+            mut_ok = True
+            for mr in mut_results:
+                status = "PASS" if mr["passed"] else "FAIL"
+                sys.stdout.write(
+                    f"{status} @mutate({mr['min_score']}) fn {mr['function']}: "
+                    f"{mr['mutation_score']}% ({mr['killed']}/{mr['mutants_tested']} killed)\n"
+                )
+                if not mr["passed"]:
+                    mut_ok = False
+                    for s in mr["survivors"]:
+                        sys.stdout.write(
+                            f"  [SURVIVED #{s['id']}] {src_path.name}:{s['line']}:{s['column']}: "
+                            f"{s['kind']} '{s['original']}' -> '{s['mutated']}'\n"
+                        )
+            return 0 if mut_ok else 1
 
         if args.command == "mutate":
             try:
