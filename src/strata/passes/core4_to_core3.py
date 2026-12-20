@@ -1021,6 +1021,7 @@ def lower(ir: dict[str, Any], *, test_mode: bool = False, debug: bool = False, b
         }
     )
 
+    _ALLOC_NODES = frozenset({"BufDecl", "TableDecl", "SysShmAllocExpr"})
     _SYSCALL_NODES = _IO_NODES | frozenset(
         {
             "ExitStmt",
@@ -1034,7 +1035,29 @@ def lower(ir: dict[str, Any], *, test_mode: bool = False, debug: bool = False, b
             "SysStatExpr",
         }
     )
-    _IMPURE_NODES = _SYSCALL_NODES | frozenset({"BufStore", "FieldStore"})
+    _IMPURE_NODES = _SYSCALL_NODES | frozenset(
+        {
+            "BufStore",
+            "FieldStore",
+            "AtomicStoreExpr",
+            "AtomicAddExpr",
+            "AtomicCasExpr",
+        }
+    )
+
+    core1_syscall_fns: set[str] = set()
+    core1_impure_fns: set[str] = set()
+    for fn in ir.get("functions", []):
+        if fn.get("node") == "Core1FnDef":
+            insns = fn.get("instructions", [])
+            if any(ins.get("node") == "Syscall" for ins in insns):
+                core1_syscall_fns.add(fn["name"])
+                core1_impure_fns.add(fn["name"])
+            elif any(
+                ins.get("node") in ("StoreMem64", "StoreMemByte", "LockXaddMem64", "LockCmpxchgMem64", "Call", "CallReg")
+                for ins in insns
+            ):
+                core1_impure_fns.add(fn["name"])
 
     def _has_node_in(obj: Any, node_set: frozenset[str]) -> bool:
         if isinstance(obj, list):
@@ -1071,15 +1094,22 @@ def lower(ir: dict[str, Any], *, test_mode: bool = False, debug: bool = False, b
                     changed = True
         return eff
 
+    alloc_fns = _propagate_effect({name for name, fn in raw_fns.items() if _has_node_in(fn["body"], _ALLOC_NODES)})
     io_fns = _propagate_effect({name for name, fn in raw_fns.items() if _has_node_in(fn["body"], _IO_NODES)})
     syscall_fns = _propagate_effect(
-        {name for name, fn in raw_fns.items() if _has_node_in(fn["body"], _SYSCALL_NODES)}
+        {name for name, fn in raw_fns.items() if _has_node_in(fn["body"], _SYSCALL_NODES)} | core1_syscall_fns
     )
     impure_fns = _propagate_effect(
-        {name for name, fn in raw_fns.items() if _has_node_in(fn["body"], _IMPURE_NODES)}
+        {name for name, fn in raw_fns.items() if _has_node_in(fn["body"], _IMPURE_NODES)} | core1_impure_fns
     )
 
     for name, fn in raw_fns.items():
+        if fn.get("explicit_no_alloc") and name in alloc_fns:
+            raise ContractError(
+                f"@no_alloc function '{name}' allocates or calls an allocating function",
+                span=Span.from_dict(fn["span"]),
+                layer="core3",
+            )
         if fn.get("explicit_no_io") and name in io_fns:
             raise ContractError(
                 f"@no_io function '{name}' performs or calls I/O",
@@ -1102,7 +1132,13 @@ def lower(ir: dict[str, Any], *, test_mode: bool = False, debug: bool = False, b
     # Compile-time @must_close resource handle ownership check (0 bytes runtime overhead)
     must_close_fns = {fn["name"] for fn in ir.get("functions", []) if fn.get("explicit_must_close")}
     if must_close_fns:
-        _CLOSE_KEYWORDS = ("close", "destroy", "free", "release", "munmap", "unmap", "shutdown")
+        _CLOSE_EXACT = frozenset({"close", "destroy", "free", "release", "munmap", "unmap", "shutdown", "file_close", "shm_free"})
+        _CLOSE_PREFIXES = ("close_", "destroy_", "free_", "release_", "munmap_", "unmap_", "shutdown_")
+        _CLOSE_SUFFIXES = ("_close", "_destroy", "_free", "_release", "_munmap", "_unmap", "_shutdown")
+
+        def _is_close_callee(callee: str) -> bool:
+            base = callee.split("__")[-1].lower()
+            return base in _CLOSE_EXACT or base.startswith(_CLOSE_PREFIXES) or base.endswith(_CLOSE_SUFFIXES)
 
         def _collect_var_refs(obj: Any, out_set: set[str]) -> None:
             if isinstance(obj, dict):
@@ -1114,42 +1150,69 @@ def lower(ir: dict[str, Any], *, test_mode: bool = False, debug: bool = False, b
                 for it in obj:
                     _collect_var_refs(it, out_set)
 
+        def _returned_handle_vars(val: dict[str, Any]) -> set[str]:
+            nd = val.get("node")
+            if nd == "VarRef":
+                return {val["name"]}
+            if nd == "ResultOkExpr":
+                return _returned_handle_vars(val.get("value", {}))
+            return set()
+
+        def _scan_close_effects(block: list[dict[str, Any]], acquired: dict[str, tuple[str, dict[str, Any]]]) -> set[str]:
+            """Return set of handle names definitely closed or returned along all paths in `block`."""
+            sat: set[str] = set()
+            for st in block:
+                nd = st.get("node")
+                if nd == "ExprStmt" and st["expr"].get("node") == "CallExpr":
+                    callee = st["expr"]["callee"]
+                    if callee in must_close_fns:
+                        raise ContractError(
+                            f"Resource handle returned by @must_close fn '{callee}' is discarded without closing",
+                            span=Span.from_dict(st["span"]),
+                            layer="core3",
+                        )
+                    if _is_close_callee(callee):
+                        _collect_var_refs(st["expr"]["args"], sat)
+                elif nd == "FileCloseStmt":
+                    _collect_var_refs(st.get("fd", {}), sat)
+                elif nd == "AssignStmt":
+                    val = st.get("value", {})
+                    if val.get("node") == "CallExpr":
+                        callee = val["callee"]
+                        if callee in must_close_fns:
+                            prev = acquired.get(st["name"])
+                            if prev is not None and st["name"] not in sat:
+                                raise ContractError(
+                                    f"Resource handle '{st['name']}' from @must_close fn '{prev[0]}' is overwritten before being closed",
+                                    span=Span.from_dict(st["span"]),
+                                    layer="core3",
+                                )
+                            acquired[st["name"]] = (callee, st["span"])
+                            sat.discard(st["name"])
+                        elif _is_close_callee(callee):
+                            _collect_var_refs(val["args"], sat)
+                elif nd == "DeferStmt":
+                    inner = st["stmt"]
+                    if inner.get("node") == "ExprStmt" and inner["expr"].get("node") == "CallExpr" and _is_close_callee(inner["expr"]["callee"]):
+                        _collect_var_refs(inner["expr"]["args"], sat)
+                    elif inner.get("node") == "FileCloseStmt":
+                        _collect_var_refs(inner.get("fd", {}), sat)
+                elif nd == "ReturnStmt":
+                    sat |= _returned_handle_vars(st.get("value", {}))
+                elif nd == "IfStmt":
+                    then_b = st.get("then_body", [])
+                    else_b = st.get("else_body", [])
+                    then_sat = _scan_close_effects(then_b, acquired)
+                    else_sat = _scan_close_effects(else_b, acquired) if else_b else set()
+                    # Only definitely satisfied if closed/returned on BOTH branches
+                    sat |= then_sat & else_sat
+                elif nd in ("LoopStmt", "ForStmt"):
+                    _scan_close_effects(st.get("body", []), acquired)
+            return sat
+
         def _check_must_close_block(stmts: list[dict[str, Any]]) -> None:
             acquired: dict[str, tuple[str, dict[str, Any]]] = {}
-            satisfied: set[str] = set()
-
-            def _scan(block: list[dict[str, Any]]) -> None:
-                for st in block:
-                    nd = st.get("node")
-                    if nd == "ExprStmt" and st["expr"].get("node") == "CallExpr":
-                        callee = st["expr"]["callee"]
-                        if callee in must_close_fns:
-                            raise ContractError(
-                                f"Resource handle returned by @must_close fn '{callee}' is discarded without closing",
-                                span=Span.from_dict(st["span"]),
-                                layer="core3",
-                            )
-                        if any(kw in callee.lower() for kw in _CLOSE_KEYWORDS):
-                            _collect_var_refs(st["expr"]["args"], satisfied)
-                    elif nd == "AssignStmt":
-                        val = st.get("value", {})
-                        if val.get("node") == "CallExpr":
-                            callee = val["callee"]
-                            if callee in must_close_fns:
-                                acquired[st["name"]] = (callee, st["span"])
-                            if any(kw in callee.lower() for kw in _CLOSE_KEYWORDS):
-                                _collect_var_refs(val["args"], satisfied)
-                    elif nd == "DeferStmt":
-                        _collect_var_refs(st["stmt"], satisfied)
-                    elif nd == "ReturnStmt":
-                        _collect_var_refs(st["value"], satisfied)
-                    elif nd == "IfStmt":
-                        _scan(st.get("then_body", []))
-                        _scan(st.get("else_body", []))
-                    elif nd in ("LoopStmt", "ForStmt"):
-                        _scan(st.get("body", []))
-
-            _scan(stmts)
+            satisfied = _scan_close_effects(stmts, acquired)
             for hname, (callee, sp) in acquired.items():
                 if hname not in satisfied:
                     raise ContractError(
@@ -1158,7 +1221,7 @@ def lower(ir: dict[str, Any], *, test_mode: bool = False, debug: bool = False, b
                         layer="core3",
                     )
 
-        for fn in ir["functions"]:
+        for fn in ir.get("functions", []):
             if fn["node"] == "FnDef":
                 _check_must_close_block(fn["body"])
         _check_must_close_block(ir["body"])
@@ -1209,15 +1272,20 @@ def lower(ir: dict[str, Any], *, test_mode: bool = False, debug: bool = False, b
         forbid: bool = False,
         cur_ret_type: str = "",
         cur_fn_name: str = "<top>",
+        outer_deferred: list[dict[str, Any]] | None = None,
     ) -> list[dict[str, Any]]:
         import re as _pyre
 
         res: list[dict[str, Any]] = []
         deferred: list[dict[str, Any]] = []
+        base_deferred: list[dict[str, Any]] = list(outer_deferred) if outer_deferred else []
         terminated = False
 
-        def _flush_deferred() -> None:
-            for d_stmt in reversed(deferred):
+        def _all_deferred() -> list[dict[str, Any]]:
+            return base_deferred + deferred
+
+        def _flush_deferred(stmts_to_flush: list[dict[str, Any]]) -> None:
+            for d_stmt in reversed(stmts_to_flush):
                 res.extend(
                     _expand_struct_stmts(
                         [d_stmt],
@@ -1242,6 +1310,7 @@ def lower(ir: dict[str, Any], *, test_mode: bool = False, debug: bool = False, b
                     forbid=forbid,
                     cur_ret_type=cur_ret_type,
                     cur_fn_name=cur_fn_name,
+                    outer_deferred=_all_deferred(),
                 )
                 else_l = _expand_struct_stmts(
                     s["else_body"],
@@ -1250,6 +1319,7 @@ def lower(ir: dict[str, Any], *, test_mode: bool = False, debug: bool = False, b
                     forbid=forbid,
                     cur_ret_type=cur_ret_type,
                     cur_fn_name=cur_fn_name,
+                    outer_deferred=_all_deferred(),
                 )
                 res.append(
                     {
@@ -1273,6 +1343,7 @@ def lower(ir: dict[str, Any], *, test_mode: bool = False, debug: bool = False, b
                     forbid=forbid,
                     cur_ret_type=cur_ret_type,
                     cur_fn_name=cur_fn_name,
+                    outer_deferred=_all_deferred(),
                 )
                 res.append(
                     {
@@ -1288,8 +1359,8 @@ def lower(ir: dict[str, Any], *, test_mode: bool = False, debug: bool = False, b
             if s["node"] == "ReturnStmt" and debug and s["value"].get("node") == "ResultErrExpr":
                 sp = copy_span(s["span"])
                 res.append(_make_stderr_trace(f"[trace] Err(...) at {sp['file']}:{sp['line']} in fn {cur_fn_name}\n", sp))
-                if deferred:
-                    _flush_deferred()
+                if _all_deferred():
+                    _flush_deferred(_all_deferred())
                 res.append(_lower_stmt(s, cur_env, fn_sigs, cur_tables, forbid_alloc=forbid))
                 terminated = True
                 continue
@@ -1336,7 +1407,17 @@ def lower(ir: dict[str, Any], *, test_mode: bool = False, debug: bool = False, b
                             "tags": ["@no_alloc"],
                         }
                     )
-                then_stmts.extend(_expand_struct_stmts(s["ok_body"], ok_env, cur_tables, forbid=forbid, cur_ret_type=cur_ret_type))
+                then_stmts.extend(
+                    _expand_struct_stmts(
+                        s["ok_body"],
+                        ok_env,
+                        cur_tables,
+                        forbid=forbid,
+                        cur_ret_type=cur_ret_type,
+                        cur_fn_name=cur_fn_name,
+                        outer_deferred=_all_deferred(),
+                    )
+                )
                 err_env = dict(cur_env)
                 else_stmts: list[dict[str, Any]] = []
                 if s["err_var"]:
@@ -1352,7 +1433,17 @@ def lower(ir: dict[str, Any], *, test_mode: bool = False, debug: bool = False, b
                             "tags": ["@no_alloc"],
                         }
                     )
-                else_stmts.extend(_expand_struct_stmts(s["err_body"], err_env, cur_tables, forbid=forbid, cur_ret_type=cur_ret_type))
+                else_stmts.extend(
+                    _expand_struct_stmts(
+                        s["err_body"],
+                        err_env,
+                        cur_tables,
+                        forbid=forbid,
+                        cur_ret_type=cur_ret_type,
+                        cur_fn_name=cur_fn_name,
+                        outer_deferred=_all_deferred(),
+                    )
+                )
                 res.append(
                     {
                         "node": "IfStmt",
@@ -1539,7 +1630,7 @@ def lower(ir: dict[str, Any], *, test_mode: bool = False, debug: bool = False, b
                         )
                     )
                     continue
-            if s["node"] == "ReturnStmt" and deferred:
+            if s["node"] == "ReturnStmt" and _all_deferred():
                 sp = copy_span(s["span"])
                 lowered_val = _lower_expr(s["value"], cur_env, fn_sigs, cur_tables)
                 if lowered_val.get("type") != "[]u8" and not str(lowered_val.get("type", "")).startswith("Result<"):
@@ -1555,7 +1646,7 @@ def lower(ir: dict[str, Any], *, test_mode: bool = False, debug: bool = False, b
                             "tags": ["@no_alloc"],
                         }
                     )
-                    _flush_deferred()
+                    _flush_deferred(_all_deferred())
                     res.append(
                         {
                             "node": "ReturnStmt",
@@ -1566,11 +1657,11 @@ def lower(ir: dict[str, Any], *, test_mode: bool = False, debug: bool = False, b
                         }
                     )
                 else:
-                    _flush_deferred()
+                    _flush_deferred(_all_deferred())
                     res.append(_lower_stmt(s, cur_env, fn_sigs, cur_tables, forbid_alloc=forbid))
                 terminated = True
                 continue
-            if s["node"] == "ExitStmt" and deferred:
+            if s["node"] == "ExitStmt" and _all_deferred():
                 sp = copy_span(s["span"])
                 lowered_code = _lower_expr(s["code"], cur_env, fn_sigs, cur_tables)
                 cur_env["__defer_exit"] = lowered_code["type"]
@@ -1585,7 +1676,7 @@ def lower(ir: dict[str, Any], *, test_mode: bool = False, debug: bool = False, b
                         "tags": ["@no_alloc"],
                     }
                 )
-                _flush_deferred()
+                _flush_deferred(_all_deferred())
                 res.append(
                     {
                         "node": "ExitStmt",
@@ -1639,7 +1730,17 @@ def lower(ir: dict[str, Any], *, test_mode: bool = False, debug: bool = False, b
                 res.append(_lower_stmt(init_stmt, cur_env, fn_sigs, cur_tables, forbid_alloc=forbid))
                 loop_env = dict(cur_env)
                 lowered_body = [_lower_stmt(inc_stmt, loop_env, fn_sigs, cur_tables, forbid_alloc=forbid)]
-                lowered_body.extend(_expand_struct_stmts(s["body"], loop_env, cur_tables, forbid=forbid))
+                lowered_body.extend(
+                    _expand_struct_stmts(
+                        s["body"],
+                        loop_env,
+                        cur_tables,
+                        forbid=forbid,
+                        cur_ret_type=cur_ret_type,
+                        cur_fn_name=cur_fn_name,
+                        outer_deferred=_all_deferred(),
+                    )
+                )
                 cond = _lower_expr(
                     {
                         "node": "CmpOp",
@@ -1707,7 +1808,7 @@ def lower(ir: dict[str, Any], *, test_mode: bool = False, debug: bool = False, b
             else:
                 res.append(_lower_stmt(s, cur_env, fn_sigs, cur_tables, forbid_alloc=forbid))
         if deferred and not terminated:
-            _flush_deferred()
+            _flush_deferred(deferred)
         return res
 
     lowered_fns: list[dict[str, Any]] = []

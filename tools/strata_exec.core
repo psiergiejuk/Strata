@@ -56,7 +56,7 @@ fn rd_u64(addr: i64) -> i64 {
 
 # Linux sys_write = 1
 @arch(x86_64)
-core1 fn _sys_write(fd: i64, ptr: i64, n: i64) -> i64 clobbers(rax) {
+core1 fn _sys_write(fd: i64, ptr: i64, n: i64) -> i64 clobbers(rax, rcx, r11) {
     rax = 1
     syscall
     ret
@@ -64,7 +64,7 @@ core1 fn _sys_write(fd: i64, ptr: i64, n: i64) -> i64 clobbers(rax) {
 
 # Linux sys_open = 2
 @arch(x86_64)
-core1 fn _sys_open(path_ptr: i64, flags: i64, mode: i64) -> i64 clobbers(rax) {
+core1 fn _sys_open(path_ptr: i64, flags: i64, mode: i64) -> i64 clobbers(rax, rcx, r11) {
     rax = 2
     syscall
     ret
@@ -72,7 +72,7 @@ core1 fn _sys_open(path_ptr: i64, flags: i64, mode: i64) -> i64 clobbers(rax) {
 
 # Linux sys_close = 3
 @arch(x86_64)
-core1 fn _sys_close(fd: i64) -> i64 clobbers(rax) {
+core1 fn _sys_close(fd: i64) -> i64 clobbers(rax, rcx, r11) {
     rax = 3
     syscall
     ret
@@ -80,7 +80,7 @@ core1 fn _sys_close(fd: i64) -> i64 clobbers(rax) {
 
 # Linux sys_lseek = 8 (SEEK_END = 2)
 @arch(x86_64)
-core1 fn _sys_lseek(fd: i64, off: i64, whence: i64) -> i64 clobbers(rax) {
+core1 fn _sys_lseek(fd: i64, off: i64, whence: i64) -> i64 clobbers(rax, rcx, r11) {
     rax = 8
     syscall
     ret
@@ -88,7 +88,7 @@ core1 fn _sys_lseek(fd: i64, off: i64, whence: i64) -> i64 clobbers(rax) {
 
 # Linux sys_mmap = 9 (rdi=addr, rsi=len, rdx=prot, r10=flags, r8=fd, r9=off)
 @arch(x86_64)
-core1 fn _sys_mmap(addr: i64, length: i64, prot: i64, flags: i64, fd: i64, off: i64) -> i64 clobbers(rax, r10) {
+core1 fn _sys_mmap(addr: i64, length: i64, prot: i64, flags: i64, fd: i64, off: i64) -> i64 clobbers(rax, rcx, r10, r11) {
     r10 = rcx
     rax = 9
     syscall
@@ -97,7 +97,7 @@ core1 fn _sys_mmap(addr: i64, length: i64, prot: i64, flags: i64, fd: i64, off: 
 
 # Linux sys_munmap = 11
 @arch(x86_64)
-core1 fn _sys_munmap(addr: i64, length: i64) -> i64 clobbers(rax) {
+core1 fn _sys_munmap(addr: i64, length: i64) -> i64 clobbers(rax, rcx, r11) {
     rax = 11
     syscall
     ret
@@ -105,7 +105,7 @@ core1 fn _sys_munmap(addr: i64, length: i64) -> i64 clobbers(rax) {
 
 # Linux sys_memfd_create = 319 (MFD_CLOEXEC = 1)
 @arch(x86_64)
-core1 fn _sys_memfd_create(name_ptr: i64, flags: i64) -> i64 clobbers(rax) {
+core1 fn _sys_memfd_create(name_ptr: i64, flags: i64) -> i64 clobbers(rax, rcx, r11) {
     rax = 319
     syscall
     ret
@@ -113,7 +113,7 @@ core1 fn _sys_memfd_create(name_ptr: i64, flags: i64) -> i64 clobbers(rax) {
 
 # Linux sys_execveat = 322 (rdi=dirfd, rsi=pathname, rdx=argv, r10=envp, r8=flags)
 @arch(x86_64)
-core1 fn _sys_execveat(dirfd: i64, path_ptr: i64, argv_ptr: i64, envp_ptr: i64, flags: i64) -> i64 clobbers(rax, r10) {
+core1 fn _sys_execveat(dirfd: i64, path_ptr: i64, argv_ptr: i64, envp_ptr: i64, flags: i64) -> i64 clobbers(rax, rcx, r10, r11) {
     r10 = rcx
     rax = 322
     syscall
@@ -510,7 +510,7 @@ fn _suef_bounds_ok(off: i64, sz: i64, toc_off: i64) -> i64 {
     if sz <= 0 {
         return 0
     }
-    if off + sz > toc_off {
+    if sz > toc_off - off {
         return 0
     }
     return 1
@@ -541,9 +541,9 @@ fn _check_suef_footer(base: i64, fsize: i64) -> i64 {
     if total_sz != fsize { return -4 }
     if slice_cnt <= 0 { return -5 }
     if slice_cnt > 64 { return -5 }
-    toc_end = toc_off + slice_cnt * 56
     if toc_off < 0 { return -6 }
-    if toc_end > fsize - 32 { return -6 }
+    if toc_off > fsize - 32 { return -6 }
+    if slice_cnt * 56 > fsize - 32 - toc_off { return -6 }
     return 0
 }
 
@@ -604,7 +604,7 @@ fn run_inspect(path: []u8) -> i64 {
     slice_cnt = rd_u32(f + 16)
 
     _j_reset()
-    _j_str("{\n  \"schema_version\": \"1.0\",\n  \"ok\": true,\n  \"format\": \"SUEF\",\n  \"version\": 1,\n  \"file_size\": ")
+    _j_str("{\n  \"schema_version\": \"1.0\",\n  \"format\": \"SUEF\",\n  \"version\": 1,\n  \"file_size\": ")
     _j_int(fsize)
     _j_str(",\n  \"slices\": [\n")
 
@@ -671,7 +671,11 @@ fn run_inspect(path: []u8) -> i64 {
         i = i + 1
     }
 
-    _j_str("  ]\n}\n")
+    if all_ok == 1 {
+        _j_str("  ],\n  \"ok\": true\n}\n")
+    } else {
+        _j_str("  ],\n  \"ok\": false\n}\n")
+    }
     _sys_munmap(base, fsize)
     if all_ok == 0 {
         _j_flush(2)
@@ -785,9 +789,11 @@ test "SUEF slice bounds guard kills all boundary mutants" {
     assert(_suef_bounds_ok(-1, 10, 100) == 0)
     assert(_suef_bounds_ok(0, 0, 100) == 0)
     assert(_suef_bounds_ok(0, -5, 100) == 0)
+    assert(_suef_bounds_ok(101, 1, 100) == 0)
     assert(_suef_bounds_ok(50, 51, 100) == 0)
     assert(_suef_bounds_ok(50, 50, 100) == 1)
     assert(_suef_bounds_ok(0, 100, 100) == 1)
+    assert(_suef_bounds_ok(9223372036854775800, 100, 1000) == 0)
 }
 
 test "FIPS 180-4 SHA-256 empty string and abc NIST test vectors" {

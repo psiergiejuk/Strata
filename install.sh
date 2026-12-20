@@ -14,11 +14,26 @@ if [ "$OS" != "Linux" ] || [ "$ARCH" != "x86_64" ]; then
     exit 1
 fi
 
+TMP_DIR="$(mktemp -d)"
+trap 'rm -rf "$TMP_DIR"' EXIT
+
+BASE_URL="https://github.com/$REPO/releases/latest/download"
+BIN_ASSET="stratac-linux-x86_64"
+echo "Downloading STRATA native compiler from $BASE_URL/$BIN_ASSET ..."
+curl -fsSL "$BASE_URL/$BIN_ASSET" -o "$TMP_DIR/$BIN_ASSET"
+curl -fsSL "$BASE_URL/SHA256SUMS.txt" -o "$TMP_DIR/SHA256SUMS.txt"
+
+if command -v sha256sum >/dev/null 2>&1; then
+    echo "Verifying SHA-256 checksum ..."
+    (cd "$TMP_DIR" && grep "  $BIN_ASSET$" SHA256SUMS.txt | sha256sum -c -)
+else
+    echo "error: sha256sum is required to verify download integrity" >&2
+    exit 1
+fi
+
 mkdir -p "$INSTALL_DIR"
-URL="https://github.com/$REPO/releases/latest/download/stratac-linux-x86_64"
-echo "Downloading STRATA native compiler from $URL ..."
-curl -fsSL "$URL" -o "$INSTALL_DIR/$BIN_NAME"
+mv "$TMP_DIR/$BIN_ASSET" "$INSTALL_DIR/$BIN_NAME"
 chmod +x "$INSTALL_DIR/$BIN_NAME"
 
-echo "Installed $BIN_NAME to $INSTALL_DIR/$BIN_NAME"
+echo "Installed verified $BIN_NAME to $INSTALL_DIR/$BIN_NAME"
 echo "Make sure $INSTALL_DIR is in your PATH, then run: stratac <input.core> <output_bin>"

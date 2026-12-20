@@ -196,9 +196,14 @@ def tokenize(source: str, filename: str = "<stdin>") -> list[Token]:
             start = i
             i += 2
             col += 2
+            hex_digits = 0
             while i < n and source[i] in "0123456789abcdefABCDEF_":
+                if source[i] != "_":
+                    hex_digits += 1
                 i += 1
                 col += 1
+            if hex_digits == 0:
+                raise LexError("Invalid hex literal: expected at least one hex digit after '0x'", span=Span(filename, line, start_col), layer="core4")
             tokens.append(
                 Token("INT", source[start:i].replace("_", ""), Span(filename, line, start_col).to_dict())
             )
@@ -207,18 +212,18 @@ def tokenize(source: str, filename: str = "<stdin>") -> list[Token]:
         if ch.isdigit():
             start_col = col
             start = i
-            while i < n and source[i].isdigit():
+            while i < n and (source[i].isdigit() or source[i] == "_"):
                 i += 1
                 col += 1
             if i + 1 < n and source[i] == "." and source[i + 1].isdigit():
                 i += 1
                 col += 1
-                while i < n and source[i].isdigit():
+                while i < n and (source[i].isdigit() or source[i] == "_"):
                     i += 1
                     col += 1
-                tokens.append(Token("FLOAT", source[start:i], Span(filename, line, start_col).to_dict()))
+                tokens.append(Token("FLOAT", source[start:i].replace("_", ""), Span(filename, line, start_col).to_dict()))
             else:
-                tokens.append(Token("INT", source[start:i], Span(filename, line, start_col).to_dict()))
+                tokens.append(Token("INT", source[start:i].replace("_", ""), Span(filename, line, start_col).to_dict()))
             continue
 
         if ch.isalpha() or ch == "_":

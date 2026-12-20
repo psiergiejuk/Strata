@@ -371,7 +371,27 @@ def validate_clobbers(fn_node: dict[str, Any]) -> None:
     for inst in fn_node.get("instructions", []):
         kind = inst.get("node")
         written: list[str] = []
-        if kind in ("MovImm", "MovSym", "MovReg", "AddReg", "SubReg", "MulReg", "NegReg", "AndReg", "OrReg", "XorReg", "ShlCl", "SarCl"):
+        if kind in (
+            "MovImm",
+            "MovSym",
+            "MovReg",
+            "AddReg",
+            "SubReg",
+            "MulReg",
+            "NegReg",
+            "AndReg",
+            "OrReg",
+            "XorReg",
+            "ShlCl",
+            "SarCl",
+            "AddImm",
+            "SubImm",
+            "ShlImm",
+            "LoadMem64",
+            "LoadMemByte",
+            "LoadFrame64",
+            "MovFromXmm",
+        ):
             written.append(inst["dst"])
         elif kind == "PopReg":
             written.append(inst["reg"])
@@ -379,6 +399,14 @@ def validate_clobbers(fn_node: dict[str, Any]) -> None:
             written.append("rdx")
         elif kind == "IdivReg":
             written.extend(["rax", "rdx"])
+        elif kind == "Syscall":
+            written.extend(["rax", "rcx", "r11"])
+        elif kind == "LockXaddMem64":
+            written.append(inst["reg"])
+        elif kind in ("LockCmpxchgMem64", "Avx2HsumYmm0ToRax"):
+            written.append("rax")
+        elif kind in ("Call", "CallReg", "CallIndirectSym"):
+            written.extend(["rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11"])
         for reg in written:
             if reg not in allowed:
                 raise LayerBoundaryError(
