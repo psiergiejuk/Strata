@@ -8,7 +8,7 @@ from strata.backend.pe64 import emit_pe64_from_core0
 from strata.backend.suef import pack_suef
 from strata.frontend.modules import resolve_imports
 from strata.frontend.parser import parse
-from strata.passes import core1_to_core0, core2_to_core1, core3_to_core2, core4_to_core3
+from strata.passes import core1_to_core0, core2_to_core1, core3_to_core2, core4_to_core3, optimizer
 
 
 def compile_all_layers(
@@ -22,12 +22,17 @@ def compile_all_layers(
     bench_mode: bool = False,
     protect: bool = False,
     target: str = "linux-x86_64",
+    optimize: bool = True,
 ) -> dict[str, dict[str, Any]]:
     """Run the full canonical lowering cascade Core 4 -> Core 3 -> Core 2 -> Core 1 -> Core 0."""
     c4 = resolve_imports(parse(source, filename=filename), base_dir=base_dir)
     c3 = core4_to_core3.lower(c4, test_mode=test_mode, debug=debug, bench_mode=bench_mode)
     c2 = core3_to_core2.lower(c3, bounds_check=debug)
+    if optimize and not debug:
+        c2 = optimizer.optimize_core2(c2)
     c1 = core2_to_core1.lower(c2, arch=arch, protect=protect, target=target)
+    if optimize and not debug:
+        c1 = optimizer.optimize_core1(c1)
     c0 = core1_to_core0.lower(c1, target=target)
     return {
         "core4": c4,

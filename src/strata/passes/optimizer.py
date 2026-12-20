@@ -1,0 +1,628 @@
+"""STRATA Optimizer v1 — modular Core 2 -> Core 2 and Core 1 -> Core 1 passes.
+
+Zero architectural bloat: strictly preserves STRATA semantics and schema invariants
+(validated by `validate_ir`), automatically disabled in `-g` debug builds.
+
+Core 2 passes:
+  1. Constant Folding, Algebraic Simplification & Strength Reduction (`* 2^k -> << k`)
+  2. Local Constant Propagation (straight-line blocks, invalidated at control-flow joins)
+  3. Dead Code Elimination (constant `if`/`loop` folding + unreachable tail truncation)
+  4. Tail Call Optimization (direct tail recursion & associative additive tail recursion)
+
+Core 1 peephole passes:
+  1. `push r1; pop r2` -> `mov r2, r1` (or removed if `r1 == r2`)
+  2. `mov r, r` -> removed
+  3. `jmp L` immediately before `L:` -> removed
+  4. `mov r8/r9, imm8; add/sub dst, r8/r9` -> `add/sub dst, imm8`
+"""
+
+from __future__ import annotations
+
+import copy
+from typing import Any
+
+from strata.ir.nodes import copy_span, copy_tags
+from strata.ir.validator import validate_ir
+
+_I64_MIN = -(1 << 63)
+_I64_MAX = (1 << 63) - 1
+
+
+def _is_pure_expr(expr: dict[str, Any]) -> bool:
+    kind = expr["node"]
+    if kind in ("IntConst", "FloatConst", "VarLoad"):
+        return True
+    if kind in ("BinOp", "CmpOp"):
+        if expr.get("op") in ("/", "%"):
+            return False
+        return _is_pure_expr(expr["left"]) and _is_pure_expr(expr["right"])
+    if kind == "UnaryOp":
+        return _is_pure_expr(expr["operand"])
+    return False
+
+
+def _int_const(val: int, span: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "node": "IntConst",
+        "layer": "core2",
+        "type": "i64",
+        "value": val,
+        "span": copy_span(span),
+        "tags": [],
+    }
+
+
+def _fold_binop(op: str, lv: int, rv: int) -> int | None:
+    if op == "+":
+        res = lv + rv
+    elif op == "-":
+        res = lv - rv
+    elif op == "*":
+        res = lv * rv
+    elif op == "/":
+        if rv == 0 or (lv == _I64_MIN and rv == -1):
+            return None
+        res = int(lv / rv)  # truncate toward zero (matches x86-64 idiv)
+    elif op == "&":
+        res = lv & rv
+    elif op == "|":
+        res = lv | rv
+    elif op == "^":
+        res = lv ^ rv
+    elif op == "<<":
+        if rv < 0 or rv >= 64:
+            return None
+        res = lv << rv
+    elif op == ">>":
+        if rv < 0 or rv >= 64:
+            return None
+        res = lv >> rv
+    else:
+        return None
+    if _I64_MIN <= res <= _I64_MAX:
+        return res
+    return None
+
+
+def _fold_cmp(op: str, lv: int, rv: int) -> int | None:
+    if op == "==":
+        return 1 if lv == rv else 0
+    if op == "!=":
+        return 1 if lv != rv else 0
+    if op == "<":
+        return 1 if lv < rv else 0
+    if op == "<=":
+        return 1 if lv <= rv else 0
+    if op == ">":
+        return 1 if lv > rv else 0
+    if op == ">=":
+        return 1 if lv >= rv else 0
+    return None
+
+
+def _opt_expr(expr: dict[str, Any], consts: dict[str, int]) -> dict[str, Any]:
+    kind = expr["node"]
+    if kind == "VarLoad":
+        name = expr["name"]
+        if expr.get("type") == "i64" and name in consts:
+            return _int_const(consts[name], expr["span"])
+        return expr
+
+    if kind == "UnaryOp":
+        opnd = _opt_expr(expr["operand"], consts)
+        expr = {**expr, "operand": opnd}
+        if expr.get("op") == "-" and opnd["node"] == "IntConst":
+            v = -opnd["value"]
+            if _I64_MIN <= v <= _I64_MAX:
+                return _int_const(v, expr["span"])
+        return expr
+
+    if kind == "BinOp" and expr.get("type") == "i64":
+        left = _opt_expr(expr["left"], consts)
+        right = _opt_expr(expr["right"], consts)
+        op = expr["op"]
+        # 1. Constant folding
+        if left["node"] == "IntConst" and right["node"] == "IntConst":
+            folded = _fold_binop(op, left["value"], right["value"])
+            if folded is not None:
+                return _int_const(folded, expr["span"])
+        # 2. Algebraic simplification & strength reduction
+        if right["node"] == "IntConst":
+            rv = right["value"]
+            if op in ("+", "-", "|", "^", "<<", ">>") and rv == 0:
+                return left
+            if op in ("*", "/") and rv == 1:
+                return left
+            if op in ("*", "&") and rv == 0 and _is_pure_expr(left):
+                return _int_const(0, expr["span"])
+            if op == "*" and rv > 1 and (rv & (rv - 1)) == 0:
+                shift = rv.bit_length() - 1
+                return {
+                    **expr,
+                    "op": "<<",
+                    "left": left,
+                    "right": _int_const(shift, right["span"]),
+                }
+        if left["node"] == "IntConst":
+            lv = left["value"]
+            if op in ("+", "|", "^") and lv == 0:
+                return right
+            if op == "*" and lv == 1:
+                return right
+            if op in ("*", "&") and lv == 0 and _is_pure_expr(right):
+                return _int_const(0, expr["span"])
+            if op == "*" and lv > 1 and (lv & (lv - 1)) == 0:
+                shift = lv.bit_length() - 1
+                return {
+                    **expr,
+                    "op": "<<",
+                    "left": right,
+                    "right": _int_const(shift, left["span"]),
+                }
+        return {**expr, "left": left, "right": right}
+
+    if kind == "CmpOp":
+        left = _opt_expr(expr["left"], consts)
+        right = _opt_expr(expr["right"], consts)
+        if expr.get("operand_type") == "i64" and left["node"] == "IntConst" and right["node"] == "IntConst":
+            folded = _fold_cmp(expr["op"], left["value"], right["value"])
+            if folded is not None:
+                return _int_const(folded, expr["span"])
+        return {**expr, "left": left, "right": right}
+
+    if kind == "CallExpr":
+        return {**expr, "args": [_opt_expr(a, consts) for a in expr["args"]]}
+
+    # Generic recursive optimization for remaining expression nodes
+    out = dict(expr)
+    for k, v in expr.items():
+        if isinstance(v, dict) and "node" in v:
+            out[k] = _opt_expr(v, consts)
+        elif isinstance(v, list):
+            out[k] = [_opt_expr(it, consts) if isinstance(it, dict) and "node" in it else it for it in v]
+    return out
+
+
+def _opt_stmts(stmts: list[dict[str, Any]], consts: dict[str, int] | None = None) -> list[dict[str, Any]]:
+    env: dict[str, int] = consts if consts is not None else {}
+    out: list[dict[str, Any]] = []
+    for s in stmts:
+        kind = s["node"]
+        if kind == "VarStore":
+            val = _opt_expr(s["value"], env)
+            s2 = {**s, "value": val}
+            name = s["name"]
+            if s.get("type") == "i64" and val["node"] == "IntConst":
+                env[name] = val["value"]
+            else:
+                env.pop(name, None)
+            out.append(s2)
+            continue
+
+        if kind == "IfStmt":
+            cond = _opt_expr(s["cond"], env)
+            if cond["node"] == "IntConst":
+                chosen = s["then_body"] if cond["value"] != 0 else s["else_body"]
+                out.extend(_opt_stmts(chosen, env))
+                continue
+            then_b = _opt_stmts(s["then_body"], dict(env))
+            else_b = _opt_stmts(s["else_body"], dict(env))
+            # Any variable mutated inside either branch is no longer a known constant after the join
+            env.clear()
+            out.append({**s, "cond": cond, "then_body": then_b, "else_body": else_b})
+            continue
+
+        if kind == "LoopStmt":
+            # Condition may depend on loop-mutated vars -> clear env before evaluating loop
+            env.clear()
+            cond = _opt_expr(s["cond"], {})
+            if cond["node"] == "IntConst" and cond["value"] == 0:
+                continue
+            body = _opt_stmts(s["body"], {})
+            out.append({**s, "cond": cond, "body": body})
+            continue
+
+        # Optimize expressions inside all other statements
+        s2 = dict(s)
+        for k, v in s.items():
+            if isinstance(v, dict) and "node" in v:
+                s2[k] = _opt_expr(v, env)
+            elif isinstance(v, list) and k not in ("tags",):
+                s2[k] = [_opt_expr(it, env) if isinstance(it, dict) and "node" in it else it for it in v]
+        # Calls or syscalls that write to memory/vars conservatively stay safe (scalars aren't aliased)
+        if kind in ("SliceVarStore", "ArgvStore", "TableStore", "BufStore", "ResultStore"):
+            if "name" in s:
+                env.pop(s["name"], None)
+        out.append(s2)
+
+        # DCE: unreachable statements after terminator
+        if kind in ("ReturnStmt", "SysExit", "BreakStmt", "ContinueStmt"):
+            break
+    return out
+
+
+def _contains_loop(stmts: list[dict[str, Any]]) -> bool:
+    for s in stmts:
+        if s["node"] == "LoopStmt":
+            return True
+        if s["node"] == "IfStmt":
+            if _contains_loop(s["then_body"]) or _contains_loop(s["else_body"]):
+                return True
+    return False
+
+
+def _tco_transform_fn(fn: dict[str, Any]) -> dict[str, Any]:
+    """Tail Call Optimization for scalar i64 functions (direct TCO and additive accumulator TCO)."""
+    if fn.get("node") != "FnDef":
+        return fn
+    if fn.get("return_type") != "i64":
+        return fn
+    params = fn.get("params", [])
+    if not params or any(p.get("type") != "i64" for p in params):
+        return fn
+    body = fn["body"]
+    if _contains_loop(body):
+        return fn
+
+    fn_name = fn["name"]
+    param_names = [p["name"] for p in params]
+    has_direct = False
+    has_additive = False
+
+    def _scan(stmts: list[dict[str, Any]]) -> None:
+        nonlocal has_direct, has_additive
+        for s in stmts:
+            if s["node"] == "IfStmt":
+                _scan(s["then_body"])
+                _scan(s["else_body"])
+            elif s["node"] == "ReturnStmt":
+                v = s["value"]
+                if v["node"] == "CallExpr" and v["callee"] == fn_name and len(v["args"]) == len(params):
+                    has_direct = True
+                elif (
+                    v["node"] == "BinOp"
+                    and v["op"] == "+"
+                    and v.get("type") == "i64"
+                    and v["right"]["node"] == "CallExpr"
+                    and v["right"]["callee"] == fn_name
+                    and len(v["right"]["args"]) == len(params)
+                ):
+                    has_additive = True
+
+    _scan(body)
+    if not has_direct and not has_additive:
+        return fn
+
+    sp = copy_span(fn["span"])
+    acc_name = "__tco_acc"
+
+    def _emit_param_updates(args: list[dict[str, Any]], rspan: dict[str, Any]) -> list[dict[str, Any]]:
+        updates: list[dict[str, Any]] = []
+        if len(args) == 1:
+            updates.append(
+                {
+                    "node": "VarStore",
+                    "layer": "core2",
+                    "name": param_names[0],
+                    "type": "i64",
+                    "value": args[0],
+                    "span": copy_span(rspan),
+                    "tags": ["@no_alloc"],
+                }
+            )
+        else:
+            for idx, arg in enumerate(args):
+                updates.append(
+                    {
+                        "node": "VarStore",
+                        "layer": "core2",
+                        "name": f"__tco_arg_{idx}",
+                        "type": "i64",
+                        "value": arg,
+                        "span": copy_span(rspan),
+                        "tags": ["@no_alloc"],
+                    }
+                )
+            for idx, pname in enumerate(param_names):
+                updates.append(
+                    {
+                        "node": "VarStore",
+                        "layer": "core2",
+                        "name": pname,
+                        "type": "i64",
+                        "value": {
+                            "node": "VarLoad",
+                            "layer": "core2",
+                            "name": f"__tco_arg_{idx}",
+                            "type": "i64",
+                            "span": copy_span(rspan),
+                            "tags": [],
+                        },
+                        "span": copy_span(rspan),
+                        "tags": ["@no_alloc"],
+                    }
+                )
+        updates.append({"node": "ContinueStmt", "layer": "core2", "span": copy_span(rspan), "tags": ["@no_alloc"]})
+        return updates
+
+    def _rewrite(stmts: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        res: list[dict[str, Any]] = []
+        for s in stmts:
+            if s["node"] == "IfStmt":
+                res.append({**s, "then_body": _rewrite(s["then_body"]), "else_body": _rewrite(s["else_body"])})
+            elif s["node"] == "ReturnStmt":
+                v = s["value"]
+                rspan = s["span"]
+                if v["node"] == "CallExpr" and v["callee"] == fn_name and len(v["args"]) == len(params):
+                    res.extend(_emit_param_updates(v["args"], rspan))
+                elif (
+                    has_additive
+                    and v["node"] == "BinOp"
+                    and v["op"] == "+"
+                    and v.get("type") == "i64"
+                    and v["right"]["node"] == "CallExpr"
+                    and v["right"]["callee"] == fn_name
+                    and len(v["right"]["args"]) == len(params)
+                ):
+                    res.append(
+                        {
+                            "node": "VarStore",
+                            "layer": "core2",
+                            "name": acc_name,
+                            "type": "i64",
+                            "value": {
+                                "node": "BinOp",
+                                "layer": "core2",
+                                "op": "+",
+                                "type": "i64",
+                                "left": v["left"],
+                                "right": {
+                                    "node": "VarLoad",
+                                    "layer": "core2",
+                                    "name": acc_name,
+                                    "type": "i64",
+                                    "span": copy_span(rspan),
+                                    "tags": [],
+                                },
+                                "span": copy_span(rspan),
+                                "tags": [],
+                            },
+                            "span": copy_span(rspan),
+                            "tags": ["@no_alloc"],
+                        }
+                    )
+                    res.extend(_emit_param_updates(v["right"]["args"], rspan))
+                elif has_additive:
+                    res.append(
+                        {
+                            **s,
+                            "value": {
+                                "node": "BinOp",
+                                "layer": "core2",
+                                "op": "+",
+                                "type": "i64",
+                                "left": {
+                                    "node": "VarLoad",
+                                    "layer": "core2",
+                                    "name": acc_name,
+                                    "type": "i64",
+                                    "span": copy_span(rspan),
+                                    "tags": [],
+                                },
+                                "right": v,
+                                "span": copy_span(rspan),
+                                "tags": [],
+                            },
+                        }
+                    )
+                else:
+                    res.append(s)
+            else:
+                res.append(s)
+        return res
+
+    new_body: list[dict[str, Any]] = []
+    if has_additive:
+        new_body.append(
+            {
+                "node": "VarStore",
+                "layer": "core2",
+                "name": acc_name,
+                "type": "i64",
+                "value": _int_const(0, sp),
+                "span": copy_span(sp),
+                "tags": ["@no_alloc"],
+            }
+        )
+    new_body.append(
+        {
+            "node": "LoopStmt",
+            "layer": "core2",
+            "cond": _int_const(1, sp),
+            "body": _rewrite(body),
+            "span": copy_span(sp),
+            "tags": ["@no_alloc"],
+        }
+    )
+    return {**fn, "body": new_body}
+
+
+def optimize_core2(ir: dict[str, Any]) -> dict[str, Any]:
+    """Run Core 2 -> Core 2 optimization passes and validate resulting Core 2 IR."""
+    validate_ir(ir, "core2")
+    out = copy.deepcopy(ir)
+    out["body"] = _opt_stmts(out["body"])
+    opt_fns: list[dict[str, Any]] = []
+    for fn in out.get("functions", []):
+        if fn.get("node") == "FnDef":
+            fn = {**fn, "body": _opt_stmts(fn["body"])}
+            fn = _tco_transform_fn(fn)
+            opt_fns.append(fn)
+        else:
+            opt_fns.append(fn)
+    out["functions"] = opt_fns
+    validate_ir(out, "core2")
+    return out
+
+
+def optimize_core1(ir: dict[str, Any]) -> dict[str, Any]:
+    """Run Core 1 -> Core 1 peephole optimization passes and validate resulting Core 1 IR."""
+    validate_ir(ir, "core1")
+    insns = ir["instructions"]
+    out_insns: list[dict[str, Any]] = []
+    i = 0
+    n = len(insns)
+    while i < n:
+        cur = insns[i]
+        kind = cur["node"]
+
+        # 1. Eliminate self-move: mov r, r
+        if kind == "MovReg" and cur["dst"] == cur["src"]:
+            i += 1
+            continue
+
+        # 2. push r1; pop r2 -> mov r2, r1 (or drop if r1 == r2)
+        if kind == "PushReg" and i + 1 < n and insns[i + 1]["node"] == "PopReg":
+            nxt = insns[i + 1]
+            if cur["reg"] != nxt["reg"]:
+                out_insns.append(
+                    {
+                        "node": "MovReg",
+                        "layer": "core1",
+                        "dst": nxt["reg"],
+                        "src": cur["reg"],
+                        "span": copy_span(cur["span"]),
+                        "tags": copy_tags(cur["tags"]),
+                    }
+                )
+            i += 2
+            continue
+
+        # 3. jmp L immediately followed by L: (or unreachable duplicate jmp) -> drop redundant jump
+        if kind == "Jmp" and i + 1 < n and insns[i + 1]["node"] == "Label" and insns[i + 1]["name"] == cur.get("target"):
+            i += 1
+            continue
+        if kind == "Jmp" and i + 1 < n and insns[i + 1]["node"] == "Jmp":
+            out_insns.append(cur)
+            i += 2
+            continue
+
+        # 3b. Constant always-true loop header: mov r8, 1; mov r9, 0; cmp r8, r9; je L -> drop!
+        if (
+            kind == "MovImm"
+            and cur["dst"] == "r8"
+            and cur["value"] != 0
+            and i + 3 < n
+            and insns[i + 1]["node"] == "MovImm"
+            and insns[i + 1]["dst"] == "r9"
+            and insns[i + 1]["value"] == 0
+            and insns[i + 2]["node"] == "CmpReg"
+            and insns[i + 2]["left"] == "r8"
+            and insns[i + 2]["right"] == "r9"
+            and insns[i + 3]["node"] == "Jcc"
+            and insns[i + 3].get("cond") == "je"
+        ):
+            i += 4
+            continue
+
+        # 3c. mov r8, X; mov r9, Y; add r8, r9; mov Y, r8 -> add Y, X (1 instruction!)
+        if (
+            kind == "MovReg"
+            and cur["dst"] == "r8"
+            and i + 3 < n
+            and insns[i + 1]["node"] == "MovReg"
+            and insns[i + 1]["dst"] == "r9"
+            and insns[i + 2]["node"] == "AddReg"
+            and insns[i + 2]["dst"] == "r8"
+            and insns[i + 2]["src"] == "r9"
+            and insns[i + 3]["node"] == "MovReg"
+            and insns[i + 3]["src"] == "r8"
+            and insns[i + 3]["dst"] == insns[i + 1]["src"]
+            and insns[i + 3]["dst"] != cur["src"]
+        ):
+            out_insns.append(
+                {
+                    "node": "AddReg",
+                    "layer": "core1",
+                    "dst": insns[i + 3]["dst"],
+                    "src": cur["src"],
+                    "span": copy_span(insns[i + 2]["span"]),
+                    "tags": copy_tags(insns[i + 2]["tags"]),
+                }
+            )
+            i += 4
+            continue
+
+        # 3d. mov r8/r9, X; add/sub dst, r8/r9 -> add/sub dst, X
+        if (
+            kind == "MovReg"
+            and cur["dst"] in ("r8", "r9")
+            and i + 1 < n
+            and insns[i + 1]["node"] in ("AddReg", "SubReg")
+            and insns[i + 1]["src"] == cur["dst"]
+            and insns[i + 1]["dst"] != cur["dst"]
+        ):
+            nxt = insns[i + 1]
+            out_insns.append({**nxt, "src": cur["src"]})
+            i += 2
+            continue
+
+        # 4. mov r8/r9, imm8; add/sub dst, r8/r9 -> add/sub dst, imm8
+        if (
+            kind == "MovImm"
+            and cur["dst"] in ("r8", "r9")
+            and -128 <= cur["value"] <= 127
+            and i + 1 < n
+            and insns[i + 1]["node"] in ("AddReg", "SubReg")
+            and insns[i + 1]["src"] == cur["dst"]
+            and insns[i + 1]["dst"] != cur["dst"]
+        ):
+            nxt = insns[i + 1]
+            imm_node = "AddImm" if nxt["node"] == "AddReg" else "SubImm"
+            out_insns.append(
+                {
+                    "node": imm_node,
+                    "layer": "core1",
+                    "dst": nxt["dst"],
+                    "imm": cur["value"],
+                    "span": copy_span(nxt["span"]),
+                    "tags": copy_tags(nxt["tags"]),
+                }
+            )
+            i += 2
+            continue
+
+        out_insns.append(cur)
+        i += 1
+
+    # Second peephole sweep: fold `mov tmp, r; add/sub tmp, imm; mov dst, tmp` -> `mov dst, r; add/sub dst, imm`
+    # (and `dst == r` -> single in-place `add/sub r, imm`!)
+    folded: list[dict[str, Any]] = []
+    j = 0
+    m = len(out_insns)
+    while j < m:
+        c0 = out_insns[j]
+        if (
+            c0["node"] == "MovReg"
+            and c0["dst"] in ("rax", "r8", "r9")
+            and j + 2 < m
+            and out_insns[j + 1]["node"] in ("AddImm", "SubImm")
+            and out_insns[j + 1]["dst"] == c0["dst"]
+            and out_insns[j + 2]["node"] == "MovReg"
+            and out_insns[j + 2]["src"] == c0["dst"]
+            and out_insns[j + 2]["dst"] != c0["dst"]
+        ):
+            c1 = out_insns[j + 1]
+            c2 = out_insns[j + 2]
+            final_dst = c2["dst"]
+            if final_dst != c0["src"]:
+                folded.append({**c0, "dst": final_dst})
+            folded.append({**c1, "dst": final_dst})
+            j += 3
+            continue
+        folded.append(c0)
+        j += 1
+
+    out = {**ir, "instructions": folded}
+    validate_ir(out, "core1")
+    return out
