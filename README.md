@@ -96,29 +96,29 @@ test "threshold and SIMD count" {
 
 ---
 
-## Benchmarks (v0.7.1)
+## Benchmarks (v0.8.0)
 
 ### 1. STRATA Performance Suite (`suite/performance/`, Wave 1)
 
-Measured on Linux `x86_64` via `python3 suite/run_suite.py` (2 warmups + 7 measured runs, median time, identical checksums verified across all languages; Rust compiled with `rustc -O -C strip=symbols`; C and Rust dynamically link `libc` while STRATA emits static zero-`libc` ELF64; full report in [suite/reports/latest.json](suite/reports/latest.json)):
+Measured on Linux `x86_64` via `python3 suite/run_suite.py` (2 warmups + 7 measured runs, median time, identical checksums verified across all languages; C with `gcc 14.2.0`, Rust with `rustc 1.85.1 -O -C strip=symbols`; C and Rust dynamically link `libc` while STRATA emits static zero-`libc` ELF64; full report in [suite/reports/latest.json](suite/reports/latest.json)):
 
 | Workload | STRATA | C (`gcc -O0`) | C (`gcc -O2`) | Rust (`rustc -O`) | Binary Size (STRATA static / C `-O2` / Rust stripped) |
 |---|---:|---:|---:|---:|---:|
-| **`hash_table`** (open addressing + `Option<i64>`) | **6.65 ms** | 10.98 ms | 4.85 ms | 4.72 ms | **1.2 KB** / 12.7 KB / 346 KB |
-| **`soa_vs_aos`** (2M rows, AVX2 `SIMD=2`) | **28.33 ms** | 32.93 ms | 25.47 ms | 26.52 ms | **843 B** / 12.7 KB / 346 KB |
-| **`memory_bw`** (L1/L2/RAM throughput) | **11.91 ms** | 25.41 ms | 7.65 ms | 5.99 ms | **748 B** / 12.6 KB / 346 KB |
-| **`sorting`** (200K Heapsort) | **34.93 ms** | 44.32 ms | 18.15 ms | 28.07 ms | **1.2 KB** / 12.6 KB / 346 KB |
-| **`matmul`** (192×192 tiled 16×16) | **17.08 ms** | 19.29 ms | 5.75 ms | 4.50 ms | **1.6 KB** / 12.7 KB / 346 KB |
+| **`hash_table`** (open addressing + `Option<i64>`) | **5.12 ms** | 7.81 ms | 4.78 ms | 4.20 ms | **957 B** / 15.7 KB / 382.5 KB |
+| **`soa_vs_aos`** (2M rows, AVX2 `SIMD=2`) | **31.88 ms** | 40.01 ms | 33.97 ms | 34.93 ms | **752 B** / 15.7 KB / 386.5 KB |
+| **`memory_bw`** (L1/L2/RAM throughput) | **7.05 ms** | 24.86 ms | 7.12 ms | 7.61 ms | **679 B** / 15.6 KB / 382.5 KB |
+| **`sorting`** (200K Heapsort) | **24.85 ms** | 49.06 ms | 14.93 ms | 25.89 ms | **1019 B** / 15.6 KB / 386.5 KB |
+| **`matmul`** (192×192 tiled 16×16) | **10.03 ms** | 19.67 ms | 5.82 ms | 3.76 ms | **1370 B** / 15.7 KB / 386.5 KB |
 
 All 5 workloads pass `@mutate(100)` mutation testing, unconditional W^X, and bit-for-bit reproducible ELF64 verification.
 
 ### 2. Core Micro-Benchmarks (`benchmarks/run_benchmarks.py`)
 
-| Benchmark | STRATA (ELF64) | C (`gcc -O2`) | Rust (`rustc -O`) | Java (OpenJDK) | Node.js (V8) | Python 3.14 | STRATA Binary |
+| Benchmark | STRATA (ELF64) | C (`gcc -O2`) | Rust (`rustc -O`) | Java (OpenJDK 21) | Node.js (V8 20) | Python 3.13 | STRATA Binary |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| **SoA Table** (`10M` rows, AVX2) | **85.9 ms** | 68.8 ms | 69.8 ms | 141.7 ms | 215.8 ms | 3016.5 ms | **383 B** |
-| **File I/O** (`50K` writes + `1.6 MB` copy) | **16.2 ms** | 16.9 ms | 17.8 ms | 61.2 ms | 144.2 ms | 42.3 ms | **545 B** |
-| **Recursive `fib(35)`** | **45.0 ms** | 18.4 ms | 26.3 ms | 72.8 ms | 261.4 ms | 1529.7 ms | **221 B** |
+| **SoA Table** (`10M` rows, AVX2) | **79.3 ms** | 88.9 ms | 75.5 ms | 193.4 ms | 149.0 ms | 2896.1 ms | **344 B** |
+| **File I/O** (`50K` writes + `1.6 MB` copy) | **17.0 ms** | 18.1 ms | 19.9 ms | 74.9 ms | 66.6 ms | 44.7 ms | **540 B** |
+| **Recursive `fib(35)`** | **19.3 ms** | 19.0 ms | 26.5 ms | 91.2 ms | 121.1 ms | 1313.9 ms | **535 B** |
 
 ---
 

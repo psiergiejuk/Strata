@@ -252,8 +252,6 @@ def render_layer(ir: dict[str, Any]) -> str:
                 text = "rax = hsum(ymm0)"
             elif kind == "Avx2ZeroUpper":
                 text = "vzeroupper"
-            elif kind == "Avx2AxpyI64":
-                text = "avx2_axpy_i64 [r8], [r9], r10, r11"
             elif kind == "MovToXmm":
                 text = f"xmm{inst['xmm']} = {inst['src']}"
             elif kind == "MovFromXmm":

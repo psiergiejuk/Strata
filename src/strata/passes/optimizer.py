@@ -624,8 +624,6 @@ def _inst_reads_writes(inst: dict[str, Any]) -> tuple[set[str], set[str]]:
         reads.add(inst["reg"])
     elif kind == "PopReg":
         writes.add(inst["reg"])
-    elif kind == "Avx2AxpyI64":
-        return {"r8", "r9", "r10", "r11"}, {"rax", "r8", "r9", "r10", "r11"}
     elif kind == "Call":
         # System V AMD64 ABI: caller-saved regs written; rax/r10/r11 are NOT argument inputs.
         return {"rdi", "rsi", "rdx", "rcx", "r8", "r9", "rsp"}, {
@@ -1460,7 +1458,6 @@ def _cse_core1_local(insns: list[dict[str, Any]]) -> list[dict[str, Any]]:
             "AtomicAddMem64",
             "AtomicCasMem64",
             "AtomicStoreMem64",
-            "Avx2AxpyI64",
         }
     )
     out: list[dict[str, Any]] = []
