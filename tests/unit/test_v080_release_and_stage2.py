@@ -215,15 +215,18 @@ def test_strict_sig_json_and_native_cli_verify_and_build(tmp_path: Path) -> None
         run_nb = subprocess.run([str(out_bin)], capture_output=True, text=True, check=True)
         assert run_nb.stdout == "built-native-42\n"
 
-        rej = subprocess.run(
-            [sys.executable, "-m", "strata.cli", "build", "--native", "--protect", str(src), "-o", str(out_bin)],
+        # strata build --native --protect now works via Stage 2 STRATA Shield v1
+        prot_bin = tmp_path / "nat_prot"
+        pr = subprocess.run(
+            [sys.executable, "-m", "strata.cli", "build", "--native", "--protect", str(src), "-o", str(prot_bin)],
             cwd=str(REPO_ROOT),
             env=env,
             capture_output=True,
             text=True,
             check=False,
         )
-        assert rej.returncode == 2
+        assert pr.returncode == 0, pr.stderr + pr.stdout
+        assert subprocess.run([str(prot_bin)], capture_output=True, text=True, check=True).stdout == "built-native-42\n"
     finally:
         if not existed_pack and (bdir / "strata-pack").exists():
             (bdir / "strata-pack").unlink()

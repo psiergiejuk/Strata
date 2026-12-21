@@ -1,0 +1,372 @@
+//! STRATA Native Doc-Comment Extractor (`strata-doc`)
+//! 100% pure STRATA, zero libc, zero Python.
+//! Extracts module-level `//!`, item-level `///`, `@contracts`, and `fn`/`struct`/`table`/`const` signatures
+//! and emits clean Markdown documentation matching `src/strata/frontend/docs.py`.
+//!
+//! Usage:
+//!   strata-doc <file.core>
+
+import std.atomic
+
+@arch(x86_64)
+core1 fn _slice_ptr(s: []u8) -> i64 clobbers(rax) {
+    rax = rdi
+    ret
+}
+
+@arch(x86_64)
+core1 fn _sys_read(fd: i64, ptr: i64, n: i64) -> i64 clobbers(rax, rcx, r11) {
+    rax = 0
+    syscall
+    ret
+}
+
+@arch(x86_64)
+core1 fn _sys_write(fd: i64, ptr: i64, n: i64) -> i64 clobbers(rax, rcx, r11) {
+    rax = 1
+    syscall
+    ret
+}
+
+@arch(x86_64)
+core1 fn _sys_open(path_ptr: i64, flags: i64, mode: i64) -> i64 clobbers(rax, rcx, r11) {
+    rax = 2
+    syscall
+    ret
+}
+
+@arch(x86_64)
+core1 fn _sys_close(fd: i64) -> i64 clobbers(rax, rcx, r11) {
+    rax = 3
+    syscall
+    ret
+}
+
+buf _path_z[4096]
+buf _src[262144]
+buf _mod[65536]
+buf _items[196608]
+buf _pdoc[65536]
+buf _pcon[16384]
+table _st[16] {
+    v: i64
+}
+
+# _st indices: 0=mod_len, 1=items_len, 2=pdoc_len, 3=pcon_len, 4=pdoc_lines
+
+@no_alloc
+fn _is_ws(c: i64) -> i64 {
+    if c == 32 or c == 9 or c == 13 {
+        return 1
+    }
+    return 0
+}
+
+@no_alloc
+fn _mod_ch(c: i64) -> i64 {
+    p = _st.v[0]
+    if p < 65536 {
+        _mod[p] = c
+        _st.v[0] = p + 1
+    }
+    return 0
+}
+
+@no_alloc
+fn _mod_str(s: []u8) -> i64 {
+    i = 0
+    loop i < s.len {
+        _mod_ch(s[i])
+        i = i + 1
+    }
+    return 0
+}
+
+@no_alloc
+fn _it_ch(c: i64) -> i64 {
+    p = _st.v[1]
+    if p < 196608 {
+        _items[p] = c
+        _st.v[1] = p + 1
+    }
+    return 0
+}
+
+@no_alloc
+fn _it_str(s: []u8) -> i64 {
+    i = 0
+    loop i < s.len {
+        _it_ch(s[i])
+        i = i + 1
+    }
+    return 0
+}
+
+@no_alloc
+fn _it_src_range(a: i64, b: i64) -> i64 {
+    i = a
+    loop i < b {
+        _it_ch(_src[i])
+        i = i + 1
+    }
+    return 0
+}
+
+@no_alloc
+fn _pdoc_ch(c: i64) -> i64 {
+    p = _st.v[2]
+    if p < 65536 {
+        _pdoc[p] = c
+        _st.v[2] = p + 1
+    }
+    return 0
+}
+
+@no_alloc
+fn _pcon_ch(c: i64) -> i64 {
+    p = _st.v[3]
+    if p < 16384 {
+        _pcon[p] = c
+        _st.v[3] = p + 1
+    }
+    return 0
+}
+
+@no_alloc
+fn _clear_pending() -> i64 {
+    _st.v[2] = 0
+    _st.v[3] = 0
+    _st.v[4] = 0
+    return 0
+}
+
+@no_alloc
+fn _match_kw(a: i64, b: i64, kw: []u8) -> i64 {
+    if b - a < kw.len {
+        return 0
+    }
+    i = 0
+    loop i < kw.len {
+        if _src[a + i] != kw[i] {
+            return 0
+        }
+        i = i + 1
+    }
+    return 1
+}
+
+@no_alloc
+fn _is_item_start(a: i64, b: i64) -> i64 {
+    if _match_kw(a, b, "fn ") == 1 { return 1 }
+    if _match_kw(a, b, "struct ") == 1 { return 1 }
+    if _match_kw(a, b, "table ") == 1 { return 1 }
+    if _match_kw(a, b, "const ") == 1 { return 1 }
+    return 0
+}
+
+@no_alloc
+fn _emit_item(a: i64, b: i64) -> i64 {
+    # sig = stripped line up to '{', trimmed right
+    sig_end = a
+    loop sig_end < b and _src[sig_end] != 123 {
+        sig_end = sig_end + 1
+    }
+    loop sig_end > a and _is_ws(_src[sig_end - 1]) == 1 {
+        sig_end = sig_end - 1
+    }
+    # sym = second whitespace-separated token up to '(' or '['
+    sym_s = a
+    loop sym_s < sig_end and _is_ws(_src[sym_s]) == 0 {
+        sym_s = sym_s + 1
+    }
+    loop sym_s < sig_end and _is_ws(_src[sym_s]) == 1 {
+        sym_s = sym_s + 1
+    }
+    sym_e = sym_s
+    loop sym_e < sig_end {
+        c = _src[sym_e]
+        if c == 40 or c == 91 or _is_ws(c) == 1 {
+            break
+        }
+        sym_e = sym_e + 1
+    }
+    if sym_e <= sym_s {
+        sym_s = a
+        sym_e = sig_end
+    }
+    _it_str("## `")
+    _it_src_range(sym_s, sym_e)
+    _it_str("`\n\n```strata\n")
+    i = 0
+    loop i < _st.v[3] {
+        _it_ch(_pcon[i])
+        i = i + 1
+    }
+    _it_src_range(a, sig_end)
+    _it_str("\n```\n\n")
+    i = 0
+    loop i < _st.v[2] {
+        _it_ch(_pdoc[i])
+        i = i + 1
+    }
+    _it_str("\n")
+    _clear_pending()
+    return 0
+}
+
+@no_alloc
+fn _write_all(fd: i64, ptr: i64, n: i64) -> i64 {
+    off = 0
+    loop off < n {
+        w = _sys_write(fd, ptr + off, n - off)
+        if w <= 0 {
+            return -1
+        }
+        off = off + w
+    }
+    return 0
+}
+
+argc = os.argc()
+if argc < 2 {
+    msg = "usage: strata-doc <file.core>\n"
+    _write_all(2, _slice_ptr(msg), msg.len)
+    exit(1)
+}
+
+path = os.argv(1)
+if path.len >= 4096 {
+    msg = "error: path too long\n"
+    _write_all(2, _slice_ptr(msg), msg.len)
+    exit(1)
+}
+i = 0
+loop i < path.len {
+    _path_z[i] = path[i]
+    i = i + 1
+}
+_path_z[path.len] = 0
+psl = _path_z[0..4096]
+fd = _sys_open(_slice_ptr(psl), 0, 0)
+if fd < 0 {
+    msg = "error: cannot open source file\n"
+    _write_all(2, _slice_ptr(msg), msg.len)
+    exit(1)
+}
+
+src_len = 0
+ss = _src[0..262144]
+sp = _slice_ptr(ss)
+loop src_len < 262144 {
+    r = _sys_read(fd, sp + src_len, 262144 - src_len)
+    if r <= 0 {
+        break
+    }
+    src_len = src_len + r
+}
+_sys_close(fd)
+
+# Basename for `# \`filename\``
+base_s = 0
+i = 0
+loop i < path.len {
+    if path[i] == 47 {
+        base_s = i + 1
+    }
+    i = i + 1
+}
+
+_mod_str("# `")
+i = base_s
+loop i < path.len {
+    _mod_ch(path[i])
+    i = i + 1
+}
+_mod_str("`\n\n")
+mod_hdr_len = _st.v[0]
+
+# Parse lines
+pos = 0
+loop pos < src_len {
+    le = pos
+    loop le < src_len and _src[le] != 10 {
+        le = le + 1
+    }
+    a = pos
+    b = le
+    loop a < b and _is_ws(_src[a]) == 1 {
+        a = a + 1
+    }
+    loop b > a and _is_ws(_src[b - 1]) == 1 {
+        b = b - 1
+    }
+    if b - a >= 3 and _src[a] == 47 and _src[a + 1] == 47 and _src[a + 2] == 33 {
+        ma = a + 3
+        loop ma < b and _is_ws(_src[ma]) == 1 {
+            ma = ma + 1
+        }
+        j = ma
+        loop j < b {
+            _mod_ch(_src[j])
+            j = j + 1
+        }
+        _mod_ch(10)
+    } else if b - a >= 3 and _src[a] == 47 and _src[a + 1] == 47 and _src[a + 2] == 47 {
+        da = a + 3
+        loop da < b and _src[da] == 32 {
+            da = da + 1
+        }
+        j = da
+        loop j < b {
+            _pdoc_ch(_src[j])
+            j = j + 1
+        }
+        _pdoc_ch(10)
+        _st.v[4] = _st.v[4] + 1
+    } else if a < b and _src[a] == 64 and _st.v[4] > 0 {
+        j = a
+        loop j < b {
+            _pcon_ch(_src[j])
+            j = j + 1
+        }
+        _pcon_ch(10)
+    } else if _st.v[4] > 0 and _is_item_start(a, b) == 1 {
+        _emit_item(a, b)
+    } else if a < b and _src[a] != 35 {
+        _clear_pending()
+    }
+    pos = le + 1
+}
+
+if _st.v[0] > mod_hdr_len {
+    _mod_ch(10)
+}
+
+# Assemble final output trimming trailing blank lines and adding a single '\n'
+msl = _mod[0..65536]
+isl = _items[0..196608]
+mod_n = _st.v[0]
+it_n = _st.v[1]
+if it_n == 0 {
+    loop mod_n > 0 {
+        c = _mod[mod_n - 1]
+        if c != 10 and c != 32 {
+            break
+        }
+        mod_n = mod_n - 1
+    }
+    _write_all(1, _slice_ptr(msl), mod_n)
+} else {
+    _write_all(1, _slice_ptr(msl), mod_n)
+    loop it_n > 0 {
+        c = _items[it_n - 1]
+        if c != 10 and c != 32 {
+            break
+        }
+        it_n = it_n - 1
+    }
+    _write_all(1, _slice_ptr(isl), it_n)
+}
+nl = "\n"
+_write_all(1, _slice_ptr(nl), 1)
+exit(0)

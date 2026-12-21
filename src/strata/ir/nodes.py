@@ -25,6 +25,10 @@ X86_64_REGISTERS: frozenset[str] = frozenset(
     }
 )
 
+SIMD_REGISTERS: frozenset[str] = frozenset(
+    {f"xmm{i}" for i in range(16)} | {f"ymm{i}" for i in range(16)}
+)
+
 SUPPORTED_ARCHS: frozenset[str] = frozenset({"x86_64"})
 
 INT_TYPES: frozenset[str] = frozenset({"i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64"})
