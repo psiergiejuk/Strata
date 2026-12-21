@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import re
+from pathlib import Path
 from typing import Any
 
 from strata.frontend.lexer import Token, tokenize
@@ -60,6 +62,9 @@ class _Parser:
         imports: list[dict[str, Any]] = []
         functions: list[dict[str, Any]] = []
         body: list[dict[str, Any]] = []
+        gvars: dict[str, int] = {}
+        gvar_inits: list[tuple[int, int, dict[str, Any]]] = []
+        gvar_first_span: dict[str, Any] | None = None
         while self.peek().kind != "EOF":
             tok = self.peek()
             if tok.kind == "IDENT" and tok.value == "import":
@@ -80,6 +85,20 @@ class _Parser:
                 functions.append(self.parse_extern_fn_def())
             elif tok.kind == "IDENT" and tok.value == "fn":
                 functions.append(self.parse_fn_def())
+            elif tok.kind == "IDENT" and tok.value == "var":
+                gv_name, gv_init, gv_span = self.parse_global_var_decl()
+                if gv_name in gvars:
+                    raise ParseError(
+                        f"Duplicate global var '{gv_name}'",
+                        span=Span.from_dict(gv_span),
+                        layer="core4",
+                    )
+                slot = len(gvars)
+                gvars[gv_name] = slot
+                if gvar_first_span is None:
+                    gvar_first_span = dict(gv_span)
+                if gv_init != 0:
+                    gvar_inits.append((slot, gv_init, dict(gv_span)))
             else:
                 body.append(self.parse_stmt())
             if self.peek().kind == "NEWLINE":
@@ -91,6 +110,43 @@ class _Parser:
                     span=Span.from_dict(t.span),
                     layer="core4",
                 )
+
+        if gvars:
+            safe_stem = re.sub(r"[^a-zA-Z0-9_]", "_", Path(self.filename).stem) or "main"
+            gv_tbl = f"__gv_{safe_stem}"
+            gv_span = gvar_first_span or Span(self.filename, 1, 1).to_dict()
+            init_nodes: list[dict[str, Any]] = [
+                {
+                    "node": "TableDecl",
+                    "layer": "core4",
+                    "name": gv_tbl,
+                    "rows": len(gvars),
+                    "layout": "SoA",
+                    "fields": [{"name": "v", "type": "i64"}],
+                    "span": dict(gv_span),
+                    "tags": [],
+                }
+            ]
+            for slot, iv, sp in gvar_inits:
+                init_nodes.append(
+                    {
+                        "node": "FieldStore",
+                        "layer": "core4",
+                        "table": gv_tbl,
+                        "field": "v",
+                        "index": {"node": "IntLit", "layer": "core4", "type": "i64", "value": slot, "span": dict(sp), "tags": []},
+                        "value": {"node": "IntLit", "layer": "core4", "type": "i64", "value": iv, "span": dict(sp), "tags": []},
+                        "span": dict(sp),
+                        "tags": ["@no_alloc"],
+                    }
+                )
+            body = init_nodes + [self._rewrite_globals(s, gv_tbl, gvars, set()) for s in body]
+            new_fns: list[dict[str, Any]] = []
+            for fn in functions:
+                shadowed = {p["name"] for p in fn.get("params", [])}
+                fn["body"] = [self._rewrite_globals(s, gv_tbl, gvars, shadowed) for s in fn.get("body", [])]
+                new_fns.append(fn)
+            functions = new_fns
 
         first_span = (
             dict(body[0]["span"])
@@ -112,6 +168,73 @@ class _Parser:
             program["functions"] = functions
         validate_ir(program, "core4")
         return program
+
+    def parse_global_var_decl(self) -> tuple[str, int, dict[str, Any]]:
+        kw = self.expect_ident("var")
+        name_tok = self.expect("IDENT")
+        self.expect("COLON")
+        self._parse_type_name()
+        init_val = 0
+        if self.peek().kind == "EQ":
+            self.advance()
+            neg = False
+            if self.peek().kind == "MINUS":
+                self.advance()
+                neg = True
+            num_tok = self.expect("INT")
+            init_val = -int(num_tok.value) if neg else int(num_tok.value)
+        return name_tok.value, init_val, dict(kw.span)
+
+    def _rewrite_globals(self, node: Any, gv_tbl: str, gvars: dict[str, int], shadowed: set[str]) -> Any:
+        if isinstance(node, list):
+            return [self._rewrite_globals(x, gv_tbl, gvars, shadowed) for x in node]
+        if not isinstance(node, dict):
+            return node
+        kind = node.get("node")
+        if kind == "VarRef" and node.get("name") in gvars and node["name"] not in shadowed:
+            sp = dict(node["span"])
+            return {
+                "node": "FieldLoad",
+                "layer": "core4",
+                "table": gv_tbl,
+                "field": "v",
+                "index": {"node": "IntLit", "layer": "core4", "type": "i64", "value": gvars[node["name"]], "span": sp, "tags": []},
+                "span": dict(sp),
+                "tags": [],
+            }
+        if kind == "AssignStmt" and node.get("name") in gvars and node["name"] not in shadowed and "type" not in node:
+            sp = dict(node["span"])
+            return {
+                "node": "FieldStore",
+                "layer": "core4",
+                "table": gv_tbl,
+                "field": "v",
+                "index": {"node": "IntLit", "layer": "core4", "type": "i64", "value": gvars[node["name"]], "span": sp, "tags": []},
+                "value": self._rewrite_globals(node["value"], gv_tbl, gvars, shadowed),
+                "span": dict(sp),
+                "tags": ["@no_alloc"],
+            }
+        if kind == "PrintStmt" and node.get("value", {}).get("node") == "StrLit" and "{" in node["value"]["value"]:
+            out = {k: (v if k in ("span", "tags") else self._rewrite_globals(v, gv_tbl, gvars, shadowed)) for k, v in node.items()}
+            txt = node["value"]["value"]
+            ie = dict(out.get("interp_exprs") or {})
+            sp = dict(node["span"])
+            for m in re.finditer(r"\{([A-Za-z_][A-Za-z0-9_]*)\}", txt):
+                gname = m.group(1)
+                if gname in gvars and gname not in shadowed and gname not in ie:
+                    ie[gname] = {
+                        "node": "FieldLoad",
+                        "layer": "core4",
+                        "table": gv_tbl,
+                        "field": "v",
+                        "index": {"node": "IntLit", "layer": "core4", "type": "i64", "value": gvars[gname], "span": dict(sp), "tags": []},
+                        "span": dict(sp),
+                        "tags": [],
+                    }
+            if ie:
+                out["interp_exprs"] = ie
+            return out
+        return {k: (v if k in ("span", "tags") else self._rewrite_globals(v, gv_tbl, gvars, shadowed)) for k, v in node.items()}
 
     def parse_import_stmt(self) -> dict[str, Any]:
         kw = self.expect_ident("import")
@@ -776,7 +899,17 @@ class _Parser:
 
     def parse_return_stmt(self) -> dict[str, Any]:
         kw = self.expect_ident("return")
-        val = self.parse_expr()
+        if self.peek().kind in ("NEWLINE", "RBRACE", "EOF"):
+            val: dict[str, Any] = {
+                "node": "IntLit",
+                "layer": "core4",
+                "type": "i64",
+                "value": 0,
+                "span": dict(kw.span),
+                "tags": [],
+            }
+        else:
+            val = self.parse_expr()
         return {
             "node": "ReturnStmt",
             "layer": "core4",
@@ -861,6 +994,22 @@ class _Parser:
                 "span": dict(not_tok.span),
                 "tags": [],
             }
+        if self.peek().kind == "LPAREN":
+            saved = self.pos
+            try:
+                self.advance()
+                inner_cond = self.parse_cond()
+                if self.peek().kind == "RPAREN" and inner_cond["node"] == "BoolOp":
+                    self.advance()
+                    if self.peek().kind not in (
+                        "EQEQ", "NEQ", "LT", "LTE", "GT", "GTE",
+                        "PLUS", "MINUS", "STAR", "SLASH", "PERCENT",
+                        "AMP", "PIPE", "CARET", "LSHIFT", "RSHIFT",
+                    ):
+                        return inner_cond
+            except ParseError:
+                pass
+            self.pos = saved
         left = self.parse_expr()
         tok = self.peek()
         if tok.kind in ("EQEQ", "NEQ", "LT", "LTE", "GT", "GTE"):

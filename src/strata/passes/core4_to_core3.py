@@ -1392,7 +1392,7 @@ def lower(
             is_valid = False
             if stripped and not has_quote and not has_colon_top:
                 if _re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", stripped):
-                    is_valid = stripped in env_now or stripped in global_consts
+                    is_valid = stripped in env_now or stripped in global_consts or stripped in interp_exprs
                 else:
                     is_valid = stripped in interp_exprs
             if is_valid:

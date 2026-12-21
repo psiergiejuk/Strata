@@ -268,3 +268,62 @@ def test_native_launcher_version_matches_package() -> None:
         assert proc.stdout == f"strata {__version__}\n"
         assert proc.stderr == ""
 
+
+def test_syntax_s1_parity_stage0_and_stage2(tmp_path: Path) -> None:
+    _need_bootstrapped()
+    src = tmp_path / "syntax_s1.core"
+    src.write_text(
+        "var counter: i64 = 10\n"
+        "var total: i64\n"
+        "\n"
+        "fn add_pos(d: i64) {\n"
+        "    if d < 0 { return }\n"
+        "    counter += d\n"
+        "}\n"
+        "\n"
+        "fn shadow_param(counter: i64) -> i64 {\n"
+        "    return counter + 1\n"
+        "}\n"
+        "\n"
+        "fn check_cond(a: i64, b: i64, c: i64) -> i64 {\n"
+        "    if (a == 1 and b == 2) or c == 9 { return 1 }\n"
+        "    return 0\n"
+        "}\n"
+        "\n"
+        "fn check_nested(a: i64, b: i64, c: i64) -> i64 {\n"
+        "    if ((a == 1 or b == 2) and c == 9) { return 1 }\n"
+        "    return 0\n"
+        "}\n"
+        "\n"
+        "add_pos(5)\n"
+        "add_pos(-3)\n"
+        "for i in 0..4 {\n"
+        "    if i == 2 { continue }\n"
+        "    total += i\n"
+        "}\n"
+        'print("{counter}")\n'
+        'print("{total}")\n'
+        "print(shadow_param(100))\n"
+        'print("{counter}")\n'
+        "print(check_cond(1, 2, 0))\n"
+        "print(check_cond(0, 0, 9))\n"
+        "print(check_cond(1, 0, 0))\n"
+        "print(check_nested(0, 2, 9))\n"
+        "print(check_nested(0, 2, 0))\n",
+        encoding="utf-8",
+    )
+    r0 = subprocess.run(
+        [sys.executable, "-m", "strata.cli", "run", str(src)],
+        cwd=str(REPO_ROOT),
+        env={**os.environ, "PYTHONPATH": str(REPO_ROOT / "src")},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    bin2 = tmp_path / "syntax_s1_s2"
+    subprocess.run([str(REPO_ROOT / "build" / "stratac"), str(src), str(bin2)], check=True)
+    r2 = subprocess.run([str(bin2)], capture_output=True, text=True, check=True)
+    expected = "15\n4\n101\n15\n1\n1\n0\n1\n0\n"
+    assert r0.stdout == expected
+    assert r2.stdout == expected
+

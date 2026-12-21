@@ -48,109 +48,89 @@ buf _mod[65536]
 buf _items[196608]
 buf _pdoc[65536]
 buf _pcon[16384]
-table _st[16] {
-    v: i64
-}
-
-# _st indices: 0=mod_len, 1=items_len, 2=pdoc_len, 3=pcon_len, 4=pdoc_lines
+var mod_len: i64
+var items_len: i64
+var pdoc_len: i64
+var pcon_len: i64
+var pdoc_lines: i64
 
 @no_alloc
 fn _is_ws(c: i64) -> i64 {
-    if c == 32 or c == 9 or c == 13 {
-        return 1
-    }
+    if c == 32 or c == 9 or c == 13 { return 1 }
     return 0
 }
 
 @no_alloc
-fn _mod_ch(c: i64) -> i64 {
-    p = _st.v[0]
+fn _mod_ch(c: i64) {
+    p = mod_len
     if p < 65536 {
         _mod[p] = c
-        _st.v[0] = p + 1
+        mod_len = p + 1
     }
-    return 0
 }
 
 @no_alloc
-fn _mod_str(s: []u8) -> i64 {
-    i = 0
-    loop i < s.len {
+fn _mod_str(s: []u8) {
+    for i in 0..s.len {
         _mod_ch(s[i])
-        i = i + 1
     }
-    return 0
 }
 
 @no_alloc
-fn _it_ch(c: i64) -> i64 {
-    p = _st.v[1]
+fn _it_ch(c: i64) {
+    p = items_len
     if p < 196608 {
         _items[p] = c
-        _st.v[1] = p + 1
+        items_len = p + 1
     }
-    return 0
 }
 
 @no_alloc
-fn _it_str(s: []u8) -> i64 {
-    i = 0
-    loop i < s.len {
+fn _it_str(s: []u8) {
+    for i in 0..s.len {
         _it_ch(s[i])
-        i = i + 1
     }
-    return 0
 }
 
 @no_alloc
-fn _it_src_range(a: i64, b: i64) -> i64 {
+fn _it_src_range(a: i64, b: i64) {
     i = a
     loop i < b {
         _it_ch(_src[i])
         i = i + 1
     }
-    return 0
 }
 
 @no_alloc
-fn _pdoc_ch(c: i64) -> i64 {
-    p = _st.v[2]
+fn _pdoc_ch(c: i64) {
+    p = pdoc_len
     if p < 65536 {
         _pdoc[p] = c
-        _st.v[2] = p + 1
+        pdoc_len = p + 1
     }
-    return 0
 }
 
 @no_alloc
-fn _pcon_ch(c: i64) -> i64 {
-    p = _st.v[3]
+fn _pcon_ch(c: i64) {
+    p = pcon_len
     if p < 16384 {
         _pcon[p] = c
-        _st.v[3] = p + 1
+        pcon_len = p + 1
     }
-    return 0
 }
 
 @no_alloc
-fn _clear_pending() -> i64 {
-    _st.v[2] = 0
-    _st.v[3] = 0
-    _st.v[4] = 0
-    return 0
+fn _clear_pending() {
+    pdoc_len = 0
+    pcon_len = 0
+    pdoc_lines = 0
 }
 
 @no_alloc
 fn _match_kw(a: i64, b: i64, kw: []u8) -> i64 {
-    if b - a < kw.len {
-        return 0
-    }
-    i = 0
-    loop i < kw.len {
-        if _src[a + i] != kw[i] {
-            return 0
-        }
-        i = i + 1
+    if b - a < kw.len { return 0 }
+    for i in 0..kw.len {
+        if _src[a + i] != kw[i] { return 0 }
     }
     return 1
 }
@@ -165,7 +145,7 @@ fn _is_item_start(a: i64, b: i64) -> i64 {
 }
 
 @no_alloc
-fn _emit_item(a: i64, b: i64) -> i64 {
+fn _emit_item(a: i64, b: i64) {
     # sig = stripped line up to '{', trimmed right
     sig_end = a
     loop sig_end < b and _src[sig_end] != 123 {
@@ -185,9 +165,7 @@ fn _emit_item(a: i64, b: i64) -> i64 {
     sym_e = sym_s
     loop sym_e < sig_end {
         c = _src[sym_e]
-        if c == 40 or c == 91 or _is_ws(c) == 1 {
-            break
-        }
+        if c == 40 or c == 91 or _is_ws(c) == 1 { break }
         sym_e = sym_e + 1
     }
     if sym_e <= sym_s {
@@ -197,21 +175,16 @@ fn _emit_item(a: i64, b: i64) -> i64 {
     _it_str("## `")
     _it_src_range(sym_s, sym_e)
     _it_str("`\n\n```strata\n")
-    i = 0
-    loop i < _st.v[3] {
+    for i in 0..pcon_len {
         _it_ch(_pcon[i])
-        i = i + 1
     }
     _it_src_range(a, sig_end)
     _it_str("\n```\n\n")
-    i = 0
-    loop i < _st.v[2] {
+    for i in 0..pdoc_len {
         _it_ch(_pdoc[i])
-        i = i + 1
     }
     _it_str("\n")
     _clear_pending()
-    return 0
 }
 
 @no_alloc
@@ -219,9 +192,7 @@ fn _write_all(fd: i64, ptr: i64, n: i64) -> i64 {
     off = 0
     loop off < n {
         w = _sys_write(fd, ptr + off, n - off)
-        if w <= 0 {
-            return -1
-        }
+        if w <= 0 { return -1 }
         off = off + w
     }
     return 0
@@ -240,10 +211,8 @@ if path.len >= 4096 {
     _write_all(2, _slice_ptr(msg), msg.len)
     exit(1)
 }
-i = 0
-loop i < path.len {
+for i in 0..path.len {
     _path_z[i] = path[i]
-    i = i + 1
 }
 _path_z[path.len] = 0
 psl = _path_z[0..4096]
@@ -259,21 +228,17 @@ ss = _src[0..262144]
 sp = _slice_ptr(ss)
 loop src_len < 262144 {
     r = _sys_read(fd, sp + src_len, 262144 - src_len)
-    if r <= 0 {
-        break
-    }
+    if r <= 0 { break }
     src_len = src_len + r
 }
 _sys_close(fd)
 
 # Basename for `# \`filename\``
 base_s = 0
-i = 0
-loop i < path.len {
+for i in 0..path.len {
     if path[i] == 47 {
         base_s = i + 1
     }
-    i = i + 1
 }
 
 _mod_str("# `")
@@ -283,7 +248,7 @@ loop i < path.len {
     i = i + 1
 }
 _mod_str("`\n\n")
-mod_hdr_len = _st.v[0]
+mod_hdr_len = mod_len
 
 # Parse lines
 pos = 0
@@ -322,15 +287,15 @@ loop pos < src_len {
             j = j + 1
         }
         _pdoc_ch(10)
-        _st.v[4] = _st.v[4] + 1
-    } else if a < b and _src[a] == 64 and _st.v[4] > 0 {
+        pdoc_lines = pdoc_lines + 1
+    } else if a < b and _src[a] == 64 and pdoc_lines > 0 {
         j = a
         loop j < b {
             _pcon_ch(_src[j])
             j = j + 1
         }
         _pcon_ch(10)
-    } else if _st.v[4] > 0 and _is_item_start(a, b) == 1 {
+    } else if pdoc_lines > 0 and _is_item_start(a, b) == 1 {
         _emit_item(a, b)
     } else if a < b and _src[a] != 35 {
         _clear_pending()
@@ -338,21 +303,19 @@ loop pos < src_len {
     pos = le + 1
 }
 
-if _st.v[0] > mod_hdr_len {
+if mod_len > mod_hdr_len {
     _mod_ch(10)
 }
 
 # Assemble final output trimming trailing blank lines and adding a single '\n'
 msl = _mod[0..65536]
 isl = _items[0..196608]
-mod_n = _st.v[0]
-it_n = _st.v[1]
+mod_n = mod_len
+it_n = items_len
 if it_n == 0 {
     loop mod_n > 0 {
         c = _mod[mod_n - 1]
-        if c != 10 and c != 32 {
-            break
-        }
+        if c != 10 and c != 32 { break }
         mod_n = mod_n - 1
     }
     _write_all(1, _slice_ptr(msl), mod_n)
@@ -360,9 +323,7 @@ if it_n == 0 {
     _write_all(1, _slice_ptr(msl), mod_n)
     loop it_n > 0 {
         c = _items[it_n - 1]
-        if c != 10 and c != 32 {
-            break
-        }
+        if c != 10 and c != 32 { break }
         it_n = it_n - 1
     }
     _write_all(1, _slice_ptr(isl), it_n)
