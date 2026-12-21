@@ -806,73 +806,196 @@ fn cmd_sign_real(bin_path: []u8, key: []u8) -> i64 {
     return 0
 }
 
-# Searches mapped .sig JSON for `"sha256": "<64-hex>"` (expected_is_hmac=0) or
-# `"hmac": "<64-hex>"` (expected_is_hmac=1) and compares constant-time against expected 64-byte hex buf.
+# Strict JSON validator for `.sig` files (no substring smuggling, rejects duplicate/malformed fields,
+# validates algorithm == "HMAC-SHA256", size == expected_fsize, and constant-time sha256/hmac compare).
 @no_alloc
-fn _sig_contains_hex64(base: i64, fsize: i64, expected_is_hmac: i64) -> i64 {
-    if fsize < 74 {
+fn _jp_skip_ws(base: i64, fsize: i64, p: i64) -> i64 {
+    loop p < fsize {
+        c = rd_u8(base + p)
+        if c == 32 or c == 9 or c == 10 or c == 13 {
+            p = p + 1
+        } else {
+            return p
+        }
+    }
+    return p
+}
+
+@no_alloc
+fn _jp_skip_str(base: i64, fsize: i64, p: i64) -> i64 {
+    if p >= fsize or rd_u8(base + p) != 34 {
+        return -1
+    }
+    p = p + 1
+    loop p < fsize {
+        c = rd_u8(base + p)
+        if c == 34 {
+            return p + 1
+        }
+        if c == 92 {
+            if p + 1 >= fsize {
+                return -1
+            }
+            p = p + 2
+        } else if c < 32 {
+            return -1
+        } else {
+            p = p + 1
+        }
+    }
+    return -1
+}
+
+@no_alloc
+fn _jp_str_eq(base: i64, s_start: i64, s_len: i64, lit: []u8) -> i64 {
+    if s_len != lit.len {
         return 0
     }
-    key = "\"sha256\""
-    if expected_is_hmac == 1 {
-        key = "\"hmac\""
-    }
-    klen = key.len
-    pos = 0
-    limit = fsize - klen - 66
-    found = 0
-    loop pos <= limit {
-        matched = 1
-        j = 0
-        loop j < klen {
-            if rd_u8(base + pos + j) != key[j] {
-                matched = 0
-                break
-            }
-            j = j + 1
+    i = 0
+    loop i < s_len {
+        if rd_u8(base + s_start + i) != lit[i] {
+            return 0
         }
-        if matched == 1 {
-            p = pos + klen
+        i = i + 1
+    }
+    return 1
+}
+
+@no_alloc
+fn _jp_hex64_eq(base: i64, s_start: i64, s_len: i64, expected_is_hmac: i64) -> i64 {
+    if s_len != 64 {
+        return 0
+    }
+    diff = 0
+    k = 0
+    loop k < 64 {
+        exp = 0
+        if expected_is_hmac == 1 {
+            exp = _hex_hmac[k]
+        } else {
+            exp = _hex_sha[k]
+        }
+        diff = diff | (rd_u8(base + s_start + k) ^ exp)
+        k = k + 1
+    }
+    if diff == 0 {
+        return 1
+    }
+    return 0
+}
+
+@no_alloc
+fn _verify_sig_json(base: i64, fsize: i64, expected_fsize: i64) -> i64 {
+    if fsize < 10 or fsize > 16384 {
+        return 0
+    }
+    p = _jp_skip_ws(base, fsize, 0)
+    if p >= fsize or rd_u8(base + p) != 123 {
+        return 0
+    }
+    p = _jp_skip_ws(base, fsize, p + 1)
+    seen_sha = 0
+    seen_hmac = 0
+    seen_alg = 0
+    seen_size = 0
+    seen_file = 0
+    alg_ok = 1
+    size_ok = 1
+    sha_ok = 0
+    hmac_ok = 0
+    first = 1
+    loop 1 == 1 {
+        if p >= fsize {
+            return 0
+        }
+        if rd_u8(base + p) == 125 {
+            if first == 1 {
+                return 0
+            }
+            p = _jp_skip_ws(base, fsize, p + 1)
+            if p != fsize {
+                return 0
+            }
+            break
+        }
+        if first == 0 {
+            if rd_u8(base + p) != 44 {
+                return 0
+            }
+            p = _jp_skip_ws(base, fsize, p + 1)
+        }
+        first = 0
+        k_start = p + 1
+        k_end = _jp_skip_str(base, fsize, p)
+        if k_end < 0 {
+            return 0
+        }
+        k_len = (k_end - 1) - k_start
+        p = _jp_skip_ws(base, fsize, k_end)
+        if p >= fsize or rd_u8(base + p) != 58 {
+            return 0
+        }
+        p = _jp_skip_ws(base, fsize, p + 1)
+        if _jp_str_eq(base, k_start, k_len, "algorithm") == 1 {
+            if seen_alg == 1 { return 0 }
+            seen_alg = 1
+            vs = p + 1
+            ve = _jp_skip_str(base, fsize, p)
+            if ve < 0 { return 0 }
+            alg_ok = _jp_str_eq(base, vs, (ve - 1) - vs, "HMAC-SHA256")
+            p = _jp_skip_ws(base, fsize, ve)
+        } else if _jp_str_eq(base, k_start, k_len, "file") == 1 {
+            if seen_file == 1 { return 0 }
+            seen_file = 1
+            ve = _jp_skip_str(base, fsize, p)
+            if ve < 0 { return 0 }
+            p = _jp_skip_ws(base, fsize, ve)
+        } else if _jp_str_eq(base, k_start, k_len, "size") == 1 {
+            if seen_size == 1 { return 0 }
+            seen_size = 1
+            if p >= fsize { return 0 }
+            d0 = rd_u8(base + p)
+            if d0 < 48 or d0 > 57 { return 0 }
+            val = 0
             loop p < fsize {
-                c = rd_u8(base + p)
-                if c == 32 or c == 9 or c == 10 or c == 13 {
-                    p = p + 1
-                } else {
+                ch = rd_u8(base + p)
+                if ch < 48 or ch > 57 {
                     break
                 }
-            }
-            if p < fsize and rd_u8(base + p) == 58 {
+                if val > 900000000000000000 {
+                    return 0
+                }
+                val = val * 10 + (ch - 48)
                 p = p + 1
-                loop p < fsize {
-                    c = rd_u8(base + p)
-                    if c == 32 or c == 9 or c == 10 or c == 13 {
-                        p = p + 1
-                    } else {
-                        break
-                    }
-                }
-                if p + 65 < fsize and rd_u8(base + p) == 34 and rd_u8(base + p + 65) == 34 {
-                    diff = 0
-                    k = 0
-                    loop k < 64 {
-                        exp = 0
-                        if expected_is_hmac == 1 {
-                            exp = _hex_hmac[k]
-                        } else {
-                            exp = _hex_sha[k]
-                        }
-                        diff = diff | (rd_u8(base + p + 1 + k) ^ exp)
-                        k = k + 1
-                    }
-                    if diff == 0 {
-                        found = 1
-                    }
-                }
             }
+            if val != expected_fsize {
+                size_ok = 0
+            }
+            p = _jp_skip_ws(base, fsize, p)
+        } else if _jp_str_eq(base, k_start, k_len, "sha256") == 1 {
+            if seen_sha == 1 { return 0 }
+            seen_sha = 1
+            vs = p + 1
+            ve = _jp_skip_str(base, fsize, p)
+            if ve < 0 { return 0 }
+            sha_ok = _jp_hex64_eq(base, vs, (ve - 1) - vs, 0)
+            p = _jp_skip_ws(base, fsize, ve)
+        } else if _jp_str_eq(base, k_start, k_len, "hmac") == 1 {
+            if seen_hmac == 1 { return 0 }
+            seen_hmac = 1
+            vs = p + 1
+            ve = _jp_skip_str(base, fsize, p)
+            if ve < 0 { return 0 }
+            hmac_ok = _jp_hex64_eq(base, vs, (ve - 1) - vs, 1)
+            p = _jp_skip_ws(base, fsize, ve)
+        } else {
+            return 0
         }
-        pos = pos + 1
     }
-    return found
+    if seen_sha == 1 and seen_hmac == 1 and sha_ok == 1 and hmac_ok == 1 and alg_ok == 1 and size_ok == 1 {
+        return 1
+    }
+    return 0
 }
 
 @no_alloc
@@ -928,15 +1051,14 @@ fn cmd_verify_sig(bin_path: []u8, key: []u8) -> i64 {
         return _emit_json_error("verify-sig", "mmap signature failed")
     }
 
-    sha_ok = _sig_contains_hex64(sig_base, sig_sz, 0)
-    hmac_ok = _sig_contains_hex64(sig_base, sig_sz, 1)
+    sig_ok = _verify_sig_json(sig_base, sig_sz, fsize)
     _sys_munmap(sig_base, sig_sz)
 
     for i in 0..32 {
         _sha_out[i] = _pe_sha[i]
     }
 
-    if sha_ok == 1 and hmac_ok == 1 {
+    if sig_ok == 1 {
         _j_reset()
         _j_str("{\n  \"schema_version\": \"1.0\",\n  \"ok\": true,\n  \"command\": \"verify-sig\",\n  \"file\": \"")
         _j_basename(bin_path)

@@ -25,8 +25,16 @@ buf rnames[8192]
 # 24: defer_cnt, 25: defer_base, 26: mock_cnt
 # 40: pending_target_skip, 41: repl_err, 42: rv_cnt, 43: rn_len,
 # 44: repl_code_ptr, 45: repl_vars_ptr, 46: repl_assign_var, 47: repl_assign_op
-table st[48] {
+# 48: cur_mod_id, 49: mod_cnt, 50: pending_req_mod, 51: cur_fn_ret_slice
+table st[56] {
     v: i64
+}
+
+# Imported module alias -> unique mod_id (eliminates flat fns namespace collisions)
+table mods[64] {
+    alias_s: i64
+    alias_l: i64
+    mod_id: i64
 }
 
 # REPL named variables (offset/length inside rnames[], index == slot in vars_page)
@@ -70,6 +78,8 @@ table fns[256] {
     tok_start: i64
     tok_end: i64
     tainted: i64
+    mod_id: i64
+    ret_slice: i64
 }
 
 # Call relocations (patched after all functions are emitted)
@@ -78,6 +88,8 @@ table call_relocs[8192] {
     name_start: i64
     name_len: i64
     fixed_off_plus1: i64
+    mod_id: i64
+    req_mod: i64
 }
 
 # Loop stack & break patch list
@@ -1311,6 +1323,48 @@ fn rodata_append_str(ts: i64, tl: i64) -> i64 {
     return byte_len
 }
 
+fn find_mod_id(s: i64, l: i64) -> i64 {
+    i = st.v[49] - 1
+    loop i >= 0 {
+        if spans_eq(mods.alias_s[i], mods.alias_l[i], s, l) == 1 {
+            return mods.mod_id[i]
+        }
+        i = i - 1
+    }
+    return -1
+}
+
+fn find_fn_ret_slice(req_mod: i64, ns: i64, nl: i64) -> i64 {
+    fc = st.v[8]
+    if req_mod > 0 {
+        target_m = req_mod - 1
+        f = 0
+        loop f < fc {
+            if fns.mod_id[f] == target_m and spans_eq(fns.start[f], fns.length[f], ns, nl) == 1 {
+                return fns.ret_slice[f]
+            }
+            f = f + 1
+        }
+    } else {
+        cur_m = st.v[48]
+        f = 0
+        loop f < fc {
+            if fns.mod_id[f] == cur_m and spans_eq(fns.start[f], fns.length[f], ns, nl) == 1 {
+                return fns.ret_slice[f]
+            }
+            f = f + 1
+        }
+    }
+    f = 0
+    loop f < fc {
+        if spans_eq(fns.start[f], fns.length[f], ns, nl) == 1 {
+            return fns.ret_slice[f]
+        }
+        f = f + 1
+    }
+    return 0
+}
+
 fn emit_call(name_start: i64, name_len: i64) -> i64 {
     st.v[2] = st.v[2] + 1
     nargs = 0
@@ -1407,6 +1461,9 @@ fn emit_call(name_start: i64, name_len: i64) -> i64 {
     call_relocs.name_start[cr] = eff_s
     call_relocs.name_len[cr] = eff_l
     call_relocs.fixed_off_plus1[cr] = fixed_p1
+    call_relocs.mod_id[cr] = st.v[48]
+    call_relocs.req_mod[cr] = st.v[50]
+    st.v[50] = 0
     st.v[9] = cr + 1
     emit_u32(0)
     if nargs > 0 {
@@ -2070,6 +2127,8 @@ fn parse_primary() -> i64 {
             call_relocs.patch_pos[cr] = st.v[3]
             call_relocs.name_start[cr] = fn_s
             call_relocs.name_len[cr] = fn_l
+            call_relocs.mod_id[cr] = st.v[48]
+            call_relocs.req_mod[cr] = 0
             st.v[9] = cr + 1
             emit_u32(0)
             emit_u8(0x48)
@@ -2409,6 +2468,7 @@ fn parse_primary() -> i64 {
             if tok.kind[m_idx] == 1 and tok.kind[m_idx + 1] == 4 {
                 if find_tbl_idx(ns, nl) < 0 and find_svar_idx(ns, nl) < 0 and find_slicevar_slot(ns, nl) < 0 {
                     st.v[2] = m_idx + 1
+                    st.v[50] = find_mod_id(ns, nl) + 1
                     emit_call(tok.start[m_idx], tok.length[m_idx])
                     if peek_kind() == 37 {
                         st.v[2] = st.v[2] + 1
@@ -2527,6 +2587,7 @@ fn parse_primary() -> i64 {
                 st.v[2] = fidx + 1
                 # Module-qualified function call: mod.fn(...)
                 if peek_kind() == 4 {
+                    st.v[50] = find_mod_id(ns, nl) + 1
                     emit_call(fs, fl)
                     return 0
                 }
@@ -3356,10 +3417,14 @@ fn try_open_import(use_dir: i64, up_levels: i64, rel_len: i64) -> i64 {
 fn parse_import_stmt() -> i64 {
     st.v[2] = st.v[2] + 1
     pp = 0
+    last_s = 0
+    last_l = 0
     loop 1 == 1 {
         tidx = st.v[2]
         ts = tok.start[tidx]
         tl = tok.length[tidx]
+        last_s = ts
+        last_l = tl
         k = 0
         loop k < tl {
             modrel[pp] = src[ts + k]
@@ -3408,7 +3473,17 @@ fn parse_import_stmt() -> i64 {
 
     saved_tidx = st.v[2]
     saved_tskip = st.v[40]
+    saved_mod_id = st.v[48]
     st.v[40] = 0
+    mc = st.v[49]
+    new_mid = mc + 1
+    if mc < 64 {
+        mods.alias_s[mc] = last_s
+        mods.alias_l[mc] = last_l
+        mods.mod_id[mc] = new_mid
+        st.v[49] = mc + 1
+    }
+    st.v[48] = new_mid
     m_tok_start = st.v[1]
     lex_range(m_start, st.v[0])
     st.v[2] = m_tok_start
@@ -3423,6 +3498,7 @@ fn parse_import_stmt() -> i64 {
             parse_stmt()
         }
     }
+    st.v[48] = saved_mod_id
     st.v[40] = saved_tskip
     st.v[2] = saved_tidx
     return 0
@@ -4597,6 +4673,8 @@ fn parse_fn() -> i64 {
         fns.code_off[fid] = st.v[3]
         fns.tok_start[fid] = fn_tok_s
         fns.tok_end[fid] = fn_tok_s
+        fns.mod_id[fid] = st.v[48]
+        fns.ret_slice[fid] = 0
         st.v[8] = fid + 1
     } else {
         st.v[39] = st.v[3]
@@ -4608,6 +4686,8 @@ fn parse_fn() -> i64 {
     saved_dcnt = st.v[24]
     saved_sv = st.v[23]
     saved_slv = st.v[27]
+    saved_ret_sl = st.v[51]
+    st.v[51] = 0
     st.v[12] = saved_cnt
     st.v[25] = saved_dcnt
 
@@ -4647,6 +4727,16 @@ fn parse_fn() -> i64 {
         st.v[2] = st.v[2] + 1
     }
     if peek_kind() == 17 {
+        st.v[2] = st.v[2] + 1
+        if peek_kind() == 30 and tok.kind[st.v[2] + 1] == 31 and tok.kind[st.v[2] + 2] == 1 {
+            ut = st.v[2] + 2
+            if tok_eq2(tok.start[ut], tok.length[ut], 117, 56) == 1 {
+                st.v[51] = 1
+                if is_clone == 0 {
+                    fns.ret_slice[fid] = 1
+                }
+            }
+        }
         loop peek_kind() != 13 and peek_kind() != 12 {
             st.v[2] = st.v[2] + 1
         }
@@ -4702,6 +4792,7 @@ fn parse_fn() -> i64 {
     st.v[25] = saved_dbase
     st.v[23] = saved_sv
     st.v[27] = saved_slv
+    st.v[51] = saved_ret_sl
     st.v[38] = is_clone
     if is_clone == 0 {
         fns.tok_end[fid] = st.v[2]
@@ -4726,6 +4817,8 @@ fn parse_core1_fn() -> i64 {
     fns.start[fid] = ns
     fns.length[fid] = nl
     fns.code_off[fid] = st.v[3]
+    fns.mod_id[fid] = st.v[48]
+    fns.ret_slice[fid] = 0
     st.v[8] = fid + 1
 
     if peek_kind() == 4 {
@@ -5113,7 +5206,100 @@ fn parse_stmt() -> i64 {
     }
     if tok_is_return(s, l) == 1 {
         st.v[2] = idx + 1
-        parse_expr()
+        handled_sl = 0
+        if st.v[51] == 1 {
+            ridx = st.v[2]
+            if tok.kind[ridx] == 3 {
+                ro_start = st.v[4]
+                rblen = rodata_append_str(tok.start[ridx], tok.length[ridx])
+                st.v[2] = ridx + 1
+                # lea rax, [rip+ro_start]; mov rdx, rblen
+                emit_u8(0x48)
+                emit_u8(0x8D)
+                emit_u8(0x05)
+                add_ro_reloc(ro_start)
+                emit_u8(0x48)
+                emit_u8(0xC7)
+                emit_u8(0xC2)
+                emit_u32(rblen)
+                handled_sl = 1
+            } else if tok.kind[ridx] == 1 and tok.kind[ridx + 1] == 30 {
+                src_sl = find_slicevar_slot(tok.start[ridx], tok.length[ridx])
+                bro_r = -1
+                if src_sl < 0 {
+                    bro_r = find_buf_ro_off(tok.start[ridx], tok.length[ridx])
+                }
+                if src_sl >= 0 or bro_r >= 0 {
+                    scan = ridx + 2
+                    has_rng = 0
+                    loop tok.kind[scan] != 31 and tok.kind[scan] != 11 and tok.kind[scan] != 12 {
+                        if tok.kind[scan] == 35 {
+                            has_rng = 1
+                            break
+                        }
+                        scan = scan + 1
+                    }
+                    if has_rng == 1 {
+                        st.v[2] = ridx + 2
+                        parse_expr()
+                        emit_u8(0x50)
+                        if peek_kind() == 35 {
+                            st.v[2] = st.v[2] + 1
+                        }
+                        parse_expr()
+                        if peek_kind() == 31 {
+                            st.v[2] = st.v[2] + 1
+                        }
+                        # pop rcx (a); sub rax, rcx; mov rdx, rax (len = b - a)
+                        emit_u8(0x59)
+                        emit_u8(0x48)
+                        emit_u8(0x29)
+                        emit_u8(0xC8)
+                        emit_u8(0x48)
+                        emit_u8(0x89)
+                        emit_u8(0xC2)
+                        if src_sl >= 0 {
+                            emit_u8(0x48)
+                            emit_u8(0x8B)
+                            emit_u8(0x85)
+                            emit_u32(0 - src_sl * 8)
+                        } else {
+                            emit_u8(0x48)
+                            emit_u8(0x8D)
+                            emit_u8(0x05)
+                            add_rw_reloc(bro_r)
+                            emit_u8(0x48)
+                            emit_u8(0x8B)
+                            emit_u8(0x00)
+                        }
+                        emit_u8(0x48)
+                        emit_u8(0x01)
+                        emit_u8(0xC8)
+                        handled_sl = 1
+                    }
+                }
+            } else if tok.kind[ridx] == 1 {
+                rk_next = tok.kind[ridx + 1]
+                if rk_next == 11 or rk_next == 14 or rk_next == 12 {
+                    src_sl2 = find_slicevar_slot(tok.start[ridx], tok.length[ridx])
+                    if src_sl2 >= 0 {
+                        st.v[2] = ridx + 1
+                        emit_u8(0x48)
+                        emit_u8(0x8B)
+                        emit_u8(0x85)
+                        emit_u32(0 - src_sl2 * 8)
+                        emit_u8(0x48)
+                        emit_u8(0x8B)
+                        emit_u8(0x95)
+                        emit_u32(0 - (src_sl2 + 1) * 8)
+                        handled_sl = 1
+                    }
+                }
+            }
+        }
+        if handled_sl == 0 {
+            parse_expr()
+        }
         if st.v[24] > st.v[25] {
             emit_u8(0x50)
             emit_u8(0x52)
@@ -5287,6 +5473,7 @@ fn parse_stmt() -> i64 {
     # Module-qualified call statement: mod.fn(...) or mod.fn(...)?
     if tok.kind[idx + 1] == 29 and tok.kind[idx + 2] == 1 and tok.kind[idx + 3] == 4 {
         st.v[2] = idx + 3
+        st.v[50] = find_mod_id(s, l) + 1
         emit_call(tok.start[idx + 2], tok.length[idx + 2])
         if peek_kind() == 37 {
             st.v[2] = st.v[2] + 1
@@ -5733,6 +5920,37 @@ fn parse_stmt() -> i64 {
                 return 0
             }
         }
+        # Slice assignment from function call returning []u8: x = fn(...) or x = mod.fn(...)
+        is_sl_call = 0
+        if tok.kind[rhs_idx] == 1 and tok.kind[rhs_idx + 1] == 4 {
+            is_sl_call = find_fn_ret_slice(0, tok.start[rhs_idx], tok.length[rhs_idx])
+        } else if tok.kind[rhs_idx] == 1 and tok.kind[rhs_idx + 1] == 29 and tok.kind[rhs_idx + 2] == 1 and tok.kind[rhs_idx + 3] == 4 {
+            m_req = find_mod_id(tok.start[rhs_idx], tok.length[rhs_idx]) + 1
+            is_sl_call = find_fn_ret_slice(m_req, tok.start[rhs_idx + 2], tok.length[rhs_idx + 2])
+        }
+        if is_sl_call == 1 {
+            st.v[2] = idx + 2
+            parse_expr()
+            dst_slot = find_slicevar_slot(s, l)
+            if dst_slot < 0 {
+                dst_slot = (st.v[5] - st.v[12]) + 1
+                alloc_anon_slots(2)
+                slid = st.v[27]
+                slicevars.start[slid] = s
+                slicevars.length[slid] = l
+                slicevars.ptr_slot[slid] = dst_slot
+                st.v[27] = slid + 1
+            }
+            emit_u8(0x48)
+            emit_u8(0x89)
+            emit_u8(0x85)
+            emit_u32(0 - dst_slot * 8)
+            emit_u8(0x48)
+            emit_u8(0x89)
+            emit_u8(0x95)
+            emit_u32(0 - (dst_slot + 1) * 8)
+            return 0
+        }
         slot = find_or_add_var(s, l)
         st.v[2] = idx + 2
         parse_expr()
@@ -5915,13 +6133,40 @@ fn compile_program() -> i64 {
         }
         ns = call_relocs.name_start[c]
         nl = call_relocs.name_len[c]
-        f = 0
-        loop f < fc {
-            if spans_eq(fns.start[f], fns.length[f], ns, nl) == 1 {
-                patch_rel32(call_relocs.patch_pos[c], fns.code_off[f])
-                break
+        c_mod = call_relocs.mod_id[c]
+        r_mod = call_relocs.req_mod[c]
+        matched_f = 0
+        if r_mod > 0 {
+            t_mod = r_mod - 1
+            f = 0
+            loop f < fc {
+                if fns.mod_id[f] == t_mod and spans_eq(fns.start[f], fns.length[f], ns, nl) == 1 {
+                    patch_rel32(call_relocs.patch_pos[c], fns.code_off[f])
+                    matched_f = 1
+                    break
+                }
+                f = f + 1
             }
-            f = f + 1
+        } else {
+            f = 0
+            loop f < fc {
+                if fns.mod_id[f] == c_mod and spans_eq(fns.start[f], fns.length[f], ns, nl) == 1 {
+                    patch_rel32(call_relocs.patch_pos[c], fns.code_off[f])
+                    matched_f = 1
+                    break
+                }
+                f = f + 1
+            }
+        }
+        if matched_f == 0 {
+            f = 0
+            loop f < fc {
+                if spans_eq(fns.start[f], fns.length[f], ns, nl) == 1 {
+                    patch_rel32(call_relocs.patch_pos[c], fns.code_off[f])
+                    break
+                }
+                f = f + 1
+            }
         }
         c = c + 1
     }
