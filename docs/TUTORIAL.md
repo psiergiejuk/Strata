@@ -712,7 +712,7 @@ STRATA keeps zero GC, zero hidden allocations, and an unchanged Core 0–2 ancho
 - **Single-expression functions:** `fn add3(a: i64, b: i64, c: i64) -> i64 = a + b + c` and `fn abs_v(v: i64) -> i64 = if v < 0 { 0 - v } else { v }`.
 - **Static table initializers:** `table k[4] = [0x428a2f98, -7, 0, 123456]` creates a 1-column `v: i64` SoA table (accessed as `k.v[i]`); supports multi-line lists, optional trailing comma, hex/negative integers, and preserves values in imported modules and `strata test`.
 - **Shared Linux x86-64 syscall module (`std.sys`):** zero-libc `@arch(x86_64) core1` wrappers (`sys.slice_ptr`, `sys.read`, `sys.write`, `sys.open`, `sys.close`, `sys.lseek`, `sys.mmap`, `sys.munmap`, `sys.access`, `sys.pipe`, `sys.dup2`, `sys.getpid`, `sys.fork`, `sys.execve`, `sys.wait4`, `sys.mkdir`, `sys.unlink`, `sys.chmod`, `sys.memfd_create`, `sys.execveat`).
-- **5-binary zero-Python native toolchain (`make bootstrap`):** `build/strata` (`./strata` launcher), `build/stratac` (self-hosted compiler with diamond-import deduplication and W^X `--protect`), `build/strata-exec`, `build/strata-pack`, and `build/strata-doc` (shared `tools/strata_common.core` & `tools/strata_sha256.core`). Set `STRATA_PYTHON=1` to force Stage 0.
+- **5-binary zero-Python native toolchain (`make bootstrap`):** `build/strata` (`./strata` launcher), `build/stratac` (self-hosted compiler with diamond-import deduplication and W^X `--protect`), `build/strata-exec`, `build/strata-pack`, and `build/strata-doc` (shared `tools/strata_common.core` & `std/sha256.core`). Set `STRATA_PYTHON=1` to force Stage 0.
 
 ```strata
 import std.sys

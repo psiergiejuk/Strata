@@ -115,7 +115,9 @@ def test_std_sha256_crypto_json_file_helpers(tmp_path: Path) -> None:
 def test_strata_common_int64_min_and_json_escape(tmp_path: Path) -> None:
     stratac = ROOT / "build" / "stratac"
     if not stratac.exists():
-        return
+        import pytest
+
+        pytest.skip("requires 'make bootstrap'")
     (tmp_path / "strata_common.core").write_text((ROOT / "tools" / "strata_common.core").read_text())
     prog = tmp_path / "jtest.core"
     prog.write_text(
@@ -142,3 +144,61 @@ def test_xray_soa_loop_avx2_hint() -> None:
     layers = compile_all_layers(soa_src, filename="table_soa.core")
     text = render_layer(layers["core2"])
     assert "table.count/sum/min/max for AVX2" in text
+
+
+def test_native_features_check_xray_zero_python_and_windows_net_guard(tmp_path: Path) -> None:
+    import json
+    import os
+    import pytest
+
+    launcher = ROOT / "build" / "strata"
+    stratac = ROOT / "build" / "stratac"
+    if not launcher.exists() or not stratac.exists():
+        pytest.skip("requires 'make bootstrap'")
+
+    no_py_env = {**os.environ, "PATH": "/nonexistent"}
+
+    # 1) Native `features` is byte-identical to Python CLI and works without python3 on PATH.
+    r_py = subprocess.run(
+        [sys.executable, "-m", "strata.cli", "features"],
+        cwd=ROOT,
+        env={**os.environ, "PYTHONPATH": str(ROOT / "src")},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    r_nat = subprocess.run([str(launcher), "features"], cwd=ROOT, env=no_py_env, capture_output=True, text=True, check=True)
+    assert r_nat.stdout == r_py.stdout
+
+    # 2) Native `check --native [--json]` and `xray --native` work with zero Python and emit no output file.
+    sample = ROOT / "examples" / "telemetry_engine.core"
+    rc = subprocess.run([str(launcher), "check", "--native", str(sample)], cwd=ROOT, env=no_py_env, capture_output=True, text=True, check=True)
+    assert rc.stdout.startswith("OK (")
+    rcj = subprocess.run([str(launcher), "check", "--native", "--json", str(sample)], cwd=ROOT, env=no_py_env, capture_output=True, text=True, check=True)
+    parsed = json.loads(rcj.stdout)
+    assert parsed["ok"] is True and parsed["command"] == "check" and parsed["simd_vectorized"] == 1
+
+    rx = subprocess.run([str(launcher), "xray", "--native", str(sample)], cwd=ROOT, env=no_py_env, capture_output=True, text=True, check=True)
+    assert "STRATA X-RAY (Stage 2 Native)" in rx.stdout
+
+    # 3) Bad `import "..."` fails cleanly with exit code 1 and writes no output file.
+    bad = tmp_path / "bad_imp.core"
+    bad_out = tmp_path / "bad_out"
+    bad.write_text('import "bad.core"\nexit(0)\n')
+    rbj = subprocess.run([str(launcher), "check", "--native", "--json", str(bad)], cwd=ROOT, env=no_py_env, capture_output=True, text=True)
+    assert rbj.returncode == 1
+    assert json.loads(rbj.stdout)["ok"] is False
+    rbb = subprocess.run([str(stratac), str(bad), str(bad_out)], cwd=ROOT, env=no_py_env, capture_output=True, text=True)
+    assert rbb.returncode == 1
+    assert not bad_out.exists()
+
+    # 4) Linux-only std.net / std.sys functions fail loudly on windows-x86_64.
+    win_res = subprocess.run(
+        [sys.executable, "-m", "strata.cli", "build", "--target", "windows-x86_64", str(ROOT / "examples" / "http_server.core"), "-o", str(tmp_path / "http.exe")],
+        cwd=ROOT,
+        env={**os.environ, "PYTHONPATH": str(ROOT / "src")},
+        capture_output=True,
+        text=True,
+    )
+    assert win_res.returncode == 1
+    assert "std__net__tcp_listen" in win_res.stderr

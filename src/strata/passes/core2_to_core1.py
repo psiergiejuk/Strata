@@ -718,7 +718,7 @@ def _emit_expr(
 
         vec_iters = simd["vec_iters"]
         tail_rows = simd["tail_rows"]
-        total_rows = vec_iters * 4 + tail_rows
+        total_rows = expr["rows"]
         if vec_iters > 0:
             lid = state.next_id()
             loop_lbl = f".L_simd_cnt_{lid}"
@@ -842,7 +842,7 @@ def _emit_expr(
 
         vec_iters = simd["vec_iters"]
         tail_rows = simd["tail_rows"]
-        total_rows = vec_iters * 4 + tail_rows
+        total_rows = expr["rows"]
         if vec_iters > 0:
             lid = state.next_id()
             loop_lbl = f".L_simd_sum_{lid}"
