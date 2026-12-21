@@ -1,0 +1,182 @@
+//! STRATA Standard Library: arena
+//! Deterministic, zero-libc, O(1) bump-pointer arena backed by OS virtual memory
+//! (`__sys_shm_alloc` / `__sys_shm_free` + `std.atomic`).
+//!
+//! Layout (all offsets 8-byte aligned):
+//!   +0   magic (53545241524501)
+//!   +8   capacity (usable payload bytes)
+//!   +16  cursor (current bump offset, 0..capacity)
+//!   +24  total_bytes (page-aligned mapping size including 32-byte header)
+//!   +32  payload[0..capacity)
+
+import std.atomic
+
+/// Allocates a new bump arena with at least `capacity` usable bytes (page-aligned).
+/// Returns arena handle (`i64` base address), or 0 on invalid size / allocation failure.
+@must_close
+fn new(capacity: i64) -> i64 {
+    if capacity <= 0 or capacity > 1073741824 {
+        return 0
+    }
+    raw_total = 32 + capacity
+    aligned = (raw_total + 4095) & -4096
+    ptr = __sys_shm_alloc(aligned)
+    if ptr <= 0 {
+        return 0
+    }
+    atomic.store(ptr, 53545241524501)
+    atomic.store(ptr + 8, aligned - 32)
+    atomic.store(ptr + 16, 0)
+    atomic.store(ptr + 24, aligned)
+    return ptr
+}
+
+/// Returns 1 if `a` points to a valid live STRATA arena, else 0.
+@no_alloc
+fn is_valid(a: i64) -> i64 {
+    if a <= 0 {
+        return 0
+    }
+    if atomic.load(a) == 53545241524501 {
+        return 1
+    }
+    return 0
+}
+
+/// Releases the arena virtual memory mapping in O(1) (clears magic first).
+@no_alloc
+fn destroy(a: i64) -> i64 {
+    if is_valid(a) == 0 {
+        return 0
+    }
+    total = atomic.load(a + 24)
+    atomic.store(a, 0)
+    return __sys_shm_free(a, total)
+}
+
+/// Returns usable payload capacity of `a` in bytes, or 0 if invalid.
+@no_alloc
+fn cap(a: i64) -> i64 {
+    if is_valid(a) == 0 {
+        return 0
+    }
+    return atomic.load(a + 8)
+}
+
+/// Returns number of bytes currently allocated in `a`.
+@no_alloc
+fn used(a: i64) -> i64 {
+    if is_valid(a) == 0 {
+        return 0
+    }
+    return atomic.load(a + 16)
+}
+
+/// Returns number of bytes still available in `a`.
+@no_alloc
+fn remaining(a: i64) -> i64 {
+    if is_valid(a) == 0 {
+        return 0
+    }
+    return atomic.load(a + 8) - atomic.load(a + 16)
+}
+
+/// Saves the current arena bump cursor for scoped rollback via `reset_to`.
+@no_alloc
+fn mark(a: i64) -> i64 {
+    if is_valid(a) == 0 {
+        return -1
+    }
+    return atomic.load(a + 16)
+}
+
+/// Rolls the arena cursor back to `saved_mark` in O(1). Returns 1 on success, else 0.
+@no_alloc
+fn reset_to(a: i64, saved_mark: i64) -> i64 {
+    if is_valid(a) == 0 {
+        return 0
+    }
+    cur = atomic.load(a + 16)
+    if saved_mark < 0 or saved_mark > cur {
+        return 0
+    }
+    atomic.store(a + 16, saved_mark)
+    return 1
+}
+
+/// Resets the entire arena in O(1) without unmapping memory.
+@no_alloc
+fn reset(a: i64) -> i64 {
+    if is_valid(a) == 0 {
+        return 0
+    }
+    atomic.store(a + 16, 0)
+    return 1
+}
+
+/// Bump-allocates `size` bytes (rounded up to 8-byte alignment).
+/// Returns raw pointer, or 0 if out of capacity / invalid input (no hidden malloc).
+@no_alloc
+fn alloc(a: i64, size: i64) -> i64 {
+    if is_valid(a) == 0 or size <= 0 or size > 1073741824 {
+        return 0
+    }
+    aligned = (size + 7) & -8
+    c = atomic.load(a + 8)
+    cur = atomic.load(a + 16)
+    if aligned > c - cur {
+        return 0
+    }
+    atomic.store(a + 16, cur + aligned)
+    return a + 32 + cur
+}
+
+/// Bump-allocates `size` bytes (8-byte aligned) and zeroes all words.
+@no_alloc
+fn alloc_zeroed(a: i64, size: i64) -> i64 {
+    ptr = alloc(a, size)
+    if ptr == 0 {
+        return 0
+    }
+    words = ((size + 7) & -8) >> 3
+    i = 0
+    loop i < words {
+        atomic.store(ptr + i * 8, 0)
+        i = i + 1
+    }
+    return ptr
+}
+
+/// Writes an `i64` element at 8-byte index `idx` relative to `ptr`.
+@no_alloc
+fn wr64(ptr: i64, idx: i64, val: i64) -> i64 {
+    atomic.store(ptr + idx * 8, val)
+    return 0
+}
+
+/// Reads an `i64` element at 8-byte index `idx` relative to `ptr`.
+@no_alloc
+fn rd64(ptr: i64, idx: i64) -> i64 {
+    return atomic.load(ptr + idx * 8)
+}
+
+/// Page-safe byte load at raw address `addr` (reads aligned 8-byte word).
+@no_alloc
+fn rd8(addr: i64) -> i64 {
+    aligned = addr & -8
+    shift = (addr & 7) * 8
+    w = atomic.load(aligned)
+    return (w >> shift) & 255
+}
+
+/// Page-safe byte store at raw address `addr` (RMW on aligned 8-byte word).
+@no_alloc
+fn wr8(addr: i64, val: i64) -> i64 {
+    aligned = addr & -8
+    shift = (addr & 7) * 8
+    mask = 255 << shift
+    cur = atomic.load(aligned)
+    nxt = (cur & (-1 ^ mask)) | ((val & 255) << shift)
+    atomic.store(aligned, nxt)
+    return 0
+}
