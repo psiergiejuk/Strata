@@ -78,6 +78,7 @@ ALLOWED_NODES_BY_LAYER: dict[str, frozenset[str]] = {
             "SysSubprocessExpr",
             "SysShmAllocExpr",
             "SysShmFreeExpr",
+            "SysWxExecExpr",
             "SysTcpListenExpr",
             "SysAcceptExpr",
             "EnumDecl",
@@ -154,6 +155,7 @@ ALLOWED_NODES_BY_LAYER: dict[str, frozenset[str]] = {
             "SysSubprocessExpr",
             "SysShmAllocExpr",
             "SysShmFreeExpr",
+            "SysWxExecExpr",
             "SysTcpListenExpr",
             "SysAcceptExpr",
             "ResultLit",
@@ -197,6 +199,7 @@ ALLOWED_NODES_BY_LAYER: dict[str, frozenset[str]] = {
             "SysSubprocess",
             "SysShmAlloc",
             "SysShmFree",
+            "SysWxExec",
             "SysTcpListen",
             "SysAccept",
             "ExprStmt",
@@ -613,6 +616,10 @@ def _validate_high_node(node: dict[str, Any], expected_layer: str) -> None:
     elif kind == "SysShmFreeExpr":
         _validate_node(node.get("ptr"), expected_layer)
         _validate_node(node.get("size"), expected_layer)
+    elif kind == "SysWxExecExpr":
+        _validate_node(node.get("ptr"), expected_layer)
+        _validate_node(node.get("size"), expected_layer)
+        _validate_node(node.get("arg"), expected_layer)
     elif kind == "FileReadToExpr":
         _validate_node(node.get("in_fd"), expected_layer)
         _validate_node(node.get("out_fd"), expected_layer)
@@ -781,6 +788,10 @@ def _validate_core2_node(node: dict[str, Any]) -> None:
     elif kind == "SysShmFree":
         _validate_node(node.get("ptr"), "core2")
         _validate_node(node.get("size"), "core2")
+    elif kind == "SysWxExec":
+        _validate_node(node.get("ptr"), "core2")
+        _validate_node(node.get("size"), "core2")
+        _validate_node(node.get("arg"), "core2")
     elif kind == "SysReadTo":
         _validate_node(node.get("in_fd"), "core2")
         _validate_node(node.get("out_fd"), "core2")

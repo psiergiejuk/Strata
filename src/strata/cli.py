@@ -74,6 +74,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_verify.add_argument("--json", action="store_true", help="Emit verification report as JSON")
 
     sub.add_parser("features", help="Print machine-readable JSON manifest of supported STRATA features and stdlib")
+    sub.add_parser("repl", help="Launch native W^X in-memory x86-64 REPL (stratac --repl; Linux x86-64)")
 
     p_test = sub.add_parser("test", help="Compile and run native test blocks in a .core file (or strata.toml project)")
     p_test.add_argument("source", type=Path, nargs="?", default=None)
@@ -289,6 +290,25 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "features":
         sys.stdout.write(json.dumps(_build_features_manifest(), indent=2) + "\n")
         return 0
+    if args.command == "repl":
+        if sys.platform != "linux":
+            sys.stderr.write("error: 'strata repl' requires linux-x86_64 (use 'strata run' on this platform)\n")
+            return 2
+        stratac_src = Path(__file__).resolve().parents[2] / "compiler" / "stratac.core"
+        if not stratac_src.exists():
+            sys.stderr.write(f"error: compiler/stratac.core not found at {stratac_src}\n")
+            return 2
+        elf = compile_to_elf64(
+            stratac_src.read_text(encoding="utf-8"),
+            filename=stratac_src.name,
+            base_dir=stratac_src.parent,
+            target="linux-x86_64",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "stratac"
+            exe.write_bytes(elf)
+            exe.chmod(0o755)
+            return subprocess.run([str(exe), "--repl"], check=False).returncode
     if args.command == "sign":
         bin_path: Path = args.binary
         if not bin_path.exists():
