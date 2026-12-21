@@ -3,9 +3,9 @@
 //!
 //! Dispatches daily commands natively via execve/fork+wait4:
 //!   --version, features, repl, exec, inspect --json, sign --json, verify-sig --json, doc, new, clean,
-//!   and (with --native or STRATA_NATIVE=1) build (incl. all/universal-x86_64/-g/--protect), run, test,
-//!   check [--json], xray (text), verify [--json], bench [--json].
-//! All other commands / flags fall back seamlessly via execve to `python3 -m strata.cli`.
+//!   mutate (via build/strata-mutate), build/run/test (native-first; auto-fallback for -g/--json/[dependencies]/doctests/@mutate),
+//!   and (with --native or STRATA_NATIVE=1) check [--json], xray (text), verify [--json], bench [--json].
+//! Set STRATA_PYTHON=1 to force Stage 0 Python CLI on any command.
 
 import std.atomic
 import std.sha256
@@ -34,7 +34,7 @@ buf _vbuf1[16384]
 buf _vbuf2[16384]
 buf _vsha_tail[64]
 
-var g_cap_len, g_v_bytes, g_v_repro, g_v_rwx, g_v_wx_ok: i64
+var g_cap_len, g_v_bytes, g_v_repro, g_v_rwx, g_v_wx_ok, t_has_deps: i64
 buf _t_outdir[512]
 buf _st_digits[24]
 var pool_pos, repo_len, t_name_len, t_entry_len, t_target_len: i64
@@ -565,6 +565,7 @@ fn _toml_match_key(a: i64, b: i64, key: []u8) -> i64 {
 @no_alloc
 fn _load_toml() -> i64 {
     has_toml = 0
+    t_has_deps = 0
     p = _intern_str("strata.toml")
     fd = sys.open(p, 0, 0)
     if fd < 0 { return 0 }
@@ -598,7 +599,10 @@ fn _load_toml() -> i64 {
             b -= 1
         }
         if a < b and _toml[a] == 91 {
-            if b - a >= 9 and _toml_match_key(a, b, "[project]") == 1 {
+            if b - a >= 14 and _toml_match_key(a, b, "[dependencies]") == 1 {
+                t_has_deps = 1
+                in_proj = 0
+            } else if b - a >= 9 and _toml_match_key(a, b, "[project]") == 1 {
                 in_proj = 1
             } else {
                 in_proj = 0
@@ -728,6 +732,7 @@ stratac_bin = _intern_repo_rel("build/stratac")
 exec_bin = _intern_repo_rel("build/strata-exec")
 pack_bin = _intern_repo_rel("build/strata-pack")
 doc_bin = _intern_repo_rel("build/strata-doc")
+mutate_bin = _intern_repo_rel("build/strata-mutate")
 fl_repl = _intern_str("--repl")
 fl_insp = _intern_str("--inspect")
 fl_test = _intern_str("--test")
@@ -1048,6 +1053,47 @@ if (strata_common.str_eq(cmd, "verify") == 1 or strata_common.str_eq(cmd, "bench
     }
 }
 
+# 0d) mutate -> native build/strata-mutate (zero Python, default when built)
+if strata_common.str_eq(cmd, "mutate") == 1 and sys.access(mutate_bin, 1) == 0 and sys.access(stratac_bin, 1) == 0 {
+    m_has_src = 0
+    m_i = 2
+    loop m_i < argc {
+        mp = rd_u64(argv_ptr + m_i * 8)
+        if _cstr_eq(mp, "--max-mutants") == 1 or _cstr_eq(mp, "--min-score") == 1 {
+            m_i += 1
+        } else if _cstr_eq(mp, "--native") == 1 or _cstr_eq(mp, "--json") == 1 {
+            # handled by strata-mutate
+        } else if strata_common.rd_u8(mp) != 45 {
+            m_has_src = 1
+        }
+        m_i += 1
+    }
+    _align8_pool()
+    avm = _pool_cur()
+    _wr_u64_pool(mutate_bin)
+    _wr_u64_pool(stratac_bin)
+    m_i = 2
+    loop m_i < argc {
+        mp = rd_u64(argv_ptr + m_i * 8)
+        if _cstr_eq(mp, "--native") == 0 {
+            _wr_u64_pool(mp)
+        }
+        m_i += 1
+    }
+    if m_has_src == 0 and _load_toml() == 1 and t_entry_len > 0 {
+        me = _pool_cur()
+        for j in 0..t_entry_len {
+            _pb_ch(_t_entry[j])
+        }
+        _pb_ch(0)
+        _align8_pool()
+        _wr_u64_pool(me)
+    }
+    _wr_u64_pool(0)
+    sys.execve(mutate_bin, avm, envp_ptr)
+    exit(127)
+}
+
 # 1) repl -> native build/stratac --repl
 if strata_common.str_eq(cmd, "repl") == 1 and argc == 2 and sys.access(stratac_bin, 1) == 0 {
     _align8_pool()
@@ -1274,13 +1320,43 @@ if strata_common.str_eq(cmd, "clean") == 1 and argc == 2 {
     exit(0)
 }
 
-# 8) build / run / test when --native or STRATA_NATIVE=1
+@no_alloc
+fn _src_needs_stage0_test(path_ptr: i64) -> i64 {
+    fd = sys.open(path_ptr, 0, 0)
+    if fd < 0 { return 0 }
+    vb_sl = _vbuf1[0..16384]
+    vb_ptr = sys.slice_ptr(vb_sl)
+    need = 0
+    loop 1 == 1 {
+        n = sys.read(fd, vb_ptr, 16384)
+        if n <= 0 { break }
+        i = 0
+        loop i < n {
+            if i + 2 < n and _vbuf1[i] == 47 and _vbuf1[i + 1] == 47 and _vbuf1[i + 2] == 47 {
+                need = 1
+                break
+            }
+            if i + 6 < n and _vbuf1[i] == 64 and _vbuf1[i + 1] == 109 and _vbuf1[i + 2] == 117 and _vbuf1[i + 3] == 116 and _vbuf1[i + 4] == 97 and _vbuf1[i + 5] == 116 and _vbuf1[i + 6] == 101 {
+                need = 1
+                break
+            }
+            i += 1
+        }
+        if need == 1 { break }
+    }
+    sys.close(fd)
+    return need
+}
+
+# 8) build / run / test: native-first by default (zero Python);
+# falls back to Stage 0 when -g/--debug, --json, [dependencies], or test doctests/@mutate (unless --native is explicit).
 is_brt = 0
 if strata_common.str_eq(cmd, "build") == 1 or strata_common.str_eq(cmd, "run") == 1 or strata_common.str_eq(cmd, "test") == 1 {
     is_brt = 1
 }
 if is_brt == 1 and sys.access(stratac_bin, 1) == 0 {
-    want_native = use_native_env
+    want_native = 1
+    explicit_native = use_native_env
     want_debug = 0
     want_protect = 0
     want_json = 0
@@ -1293,6 +1369,7 @@ if is_brt == 1 and sys.access(stratac_bin, 1) == 0 {
         is_o_flag = 0
         if _cstr_eq(ap, "-o") == 1 or _cstr_eq(ap, "--output") == 1 { is_o_flag = 1 }
         if _cstr_eq(ap, "--native") == 1 {
+            explicit_native = 1
             want_native = 1
         } else if _cstr_eq(ap, "-g") == 1 or _cstr_eq(ap, "--debug") == 1 {
             want_debug = 1
@@ -1311,15 +1388,20 @@ if is_brt == 1 and sys.access(stratac_bin, 1) == 0 {
         }
         i += 1
     }
+    if want_debug == 1 and explicit_native == 0 { want_native = 0 }
     if want_native == 1 and want_json == 0 {
         if src_p == 0 {
             if _load_toml() == 1 and t_entry_len > 0 {
+                if t_has_deps == 1 and explicit_native == 0 { want_native = 0 }
                 src_p = _pool_cur()
                 for j in 0..t_entry_len {
                     _pb_ch(_t_entry[j])
                 }
                 _pb_ch(0)
-                if t_debug == 1 { want_debug = 1 }
+                if t_debug == 1 {
+                    want_debug = 1
+                    if explicit_native == 0 { want_native = 0 }
+                }
                 if t_protect == 1 { want_protect = 1 }
                 if tgt_p == 0 and t_target_len > 0 {
                     tgt_p = _pool_cur()
@@ -1330,7 +1412,10 @@ if is_brt == 1 and sys.access(stratac_bin, 1) == 0 {
                 }
             }
         }
-        if src_p != 0 and sys.access(src_p, 0) == 0 {
+        if want_native == 1 and explicit_native == 0 and strata_common.str_eq(cmd, "test") == 1 and src_p != 0 {
+            if _src_needs_stage0_test(src_p) == 1 { want_native = 0 }
+        }
+        if want_native == 1 and src_p != 0 and sys.access(src_p, 0) == 0 {
             if strata_common.str_eq(cmd, "run") == 1 or strata_common.str_eq(cmd, "test") == 1 {
                 tmp_exe = _pool_cur()
                 _pb_str("/tmp/strata_nat_")

@@ -450,6 +450,8 @@ You can also run mutation testing across an entire file from the CLI:
 ./strata verify --json examples/telemetry_engine.core
 
 # Zero-Python native toolchain equivalents (requires `make bootstrap`)
+# Note: `build`, `run`, `test`, and `mutate` now run natively by default (`STRATA_PYTHON=1` forces Stage 0).
+./strata mutate --json --min-score 100 my_app.core
 ./strata verify --native --json examples/telemetry_engine.core
 ./strata bench --native --json my_app.core
 ./strata check --native --json examples/telemetry_engine.core

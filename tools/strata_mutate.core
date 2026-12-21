@@ -1,0 +1,840 @@
+//! STRATA Native Zero-Python Mutation Tester (`build/strata-mutate`)
+//! 100% pure STRATA, zero libc, zero heap allocations.
+//!
+//! Usage:
+//!   strata-mutate <stratac_bin> [--json] [--max-mutants N] [--min-score N] <file.core>
+//!
+//! Flips one operator per mutant inside `fn` bodies (`==`<->`!=`, `<`<->`<=`, `>`<->`>=`,
+//! `+`<->`-`, `*`<->`/`, `and`<->`or`), compiles via `<stratac_bin> --test`, and executes
+//! each mutant with a 2 s timeout (SIGKILL via wait4 WNOHANG + nanosleep).
+
+import std.atomic
+import std.sys
+import strata_common
+
+@target(linux)
+@arch(x86_64)
+core1 fn _kill(pid: i64, sig: i64) -> i64 clobbers(rax, rcx, r11) {
+    rax = 62
+    syscall
+    ret
+}
+
+@target(linux)
+@arch(x86_64)
+core1 fn _nanosleep(req_ptr: i64, rem_ptr: i64) -> i64 clobbers(rax, rcx, r11) {
+    rax = 35
+    syscall
+    ret
+}
+
+@no_alloc
+fn rd_u64(addr: i64) -> i64 = atomic.load(addr)
+
+# Static buffers (mmap'd by runtime, 0 B on disk)
+buf _src[262144]
+buf _pool[65536]
+buf _wait_st[16]
+buf _ts[16]
+
+# Mutation sites (max 256 per file)
+# mut_code: 0:"=="->"!= ", 1:"!="->"==", 2:"<"->"<=", 3:"<="->"<",
+#           4:">"->">=", 5:">="->">", 6:"+"->"-", 7:"-"->"+",
+#           8:"*"->"/", 9:"/"->"*", 10:"and"->"or", 11:"or"->"and"
+# kind: 0=CmpOp, 1=BinOp, 2=LogicOp
+table sites[256] {
+    pos: i64
+    orig_len: i64
+    mut_code: i64
+    kind: i64
+    line: i64
+    col: i64
+    fn_s: i64
+    fn_l: i64
+    survived: i64
+}
+
+var pool_pos, g_src_len, g_site_cnt, g_has_test: i64
+
+@no_alloc
+fn _pool_cur() -> i64 {
+    sl = _pool[0..65536]
+    return sys.slice_ptr(sl) + pool_pos
+}
+
+@no_alloc
+fn _pb_ch(c: i64) {
+    if pool_pos < 65520 {
+        _pool[pool_pos] = c & 255
+        pool_pos += 1
+    }
+}
+
+@no_alloc
+fn _pb_str(s: []u8) {
+    for i in 0..s.len { _pb_ch(s[i]) }
+}
+
+@no_alloc
+fn _pb_int(v: i64) {
+    if v == 0 {
+        _pb_ch(48)
+        return
+    }
+    n = v
+    if n < 0 {
+        _pb_ch(45)
+        n = 0 - n
+    }
+    d0 = pool_pos
+    loop n > 0 {
+        _pb_ch(48 + (n % 10))
+        n = n / 10
+    }
+    lo = d0
+    hi = pool_pos - 1
+    loop lo < hi {
+        t = _pool[lo]
+        _pool[lo] = _pool[hi]
+        _pool[hi] = t
+        lo += 1
+        hi -= 1
+    }
+}
+
+@no_alloc
+fn _align8_pool() {
+    loop (pool_pos & 7) != 0 { _pb_ch(0) }
+}
+
+@no_alloc
+fn _wr_u64_pool(v: i64) {
+    for k in 0..8 {
+        _pb_ch((v >> (k * 8)) & 255)
+    }
+}
+
+@no_alloc
+fn _intern_str(s: []u8) -> i64 {
+    p = _pool_cur()
+    _pb_str(s)
+    _pb_ch(0)
+    return p
+}
+
+@no_alloc
+fn _cstr_eq(ptr: i64, lit: []u8) -> i64 {
+    for i in 0..lit.len {
+        if strata_common.rd_u8(ptr + i) != lit[i] { return 0 }
+    }
+    if strata_common.rd_u8(ptr + lit.len) == 0 { return 1 }
+    return 0
+}
+
+@no_alloc
+fn _parse_cstr_int(ptr: i64) -> i64 {
+    i = 0
+    val = 0
+    loop strata_common.rd_u8(ptr + i) >= 48 and strata_common.rd_u8(ptr + i) <= 57 {
+        val = val * 10 + (strata_common.rd_u8(ptr + i) - 48)
+        i += 1
+    }
+    return val
+}
+
+@no_alloc
+fn _rd_u32_ws(off: i64) -> i64 = _wait_st[off] | (_wait_st[off + 1] << 8) | (_wait_st[off + 2] << 16) | (_wait_st[off + 3] << 24)
+
+@no_alloc
+fn _wait_rc(st: i64) -> i64 {
+    if (st & 127) == 0 { return (st >> 8) & 255 }
+    return 128 + (st & 127)
+}
+
+@no_alloc
+fn _wr_ts_5ms() {
+    for i in 0..16 { _ts[i] = 0 }
+    # tv_nsec = 5,000,000 = 0x004C4B40
+    _ts[8] = 64
+    _ts[9] = 75
+    _ts[10] = 76
+    _ts[11] = 0
+}
+
+@no_alloc
+fn _spawn_quiet(exe_ptr: i64, argv_mem: i64, envp_ptr: i64, devnull_ptr: i64) -> i64 {
+    pid = sys.fork()
+    if pid < 0 { return 1 }
+    if pid == 0 {
+        dn = sys.open(devnull_ptr, 2, 0)
+        if dn >= 0 {
+            sys.dup2(dn, 1)
+            sys.dup2(dn, 2)
+            sys.close(dn)
+        }
+        sys.execve(exe_ptr, argv_mem, envp_ptr)
+        exit(127)
+    }
+    ws_sl = _wait_st[0..16]
+    sys.wait4(pid, sys.slice_ptr(ws_sl), 0, 0)
+    return _wait_rc(_rd_u32_ws(0))
+}
+
+# Returns: 0=passed, 1=killed, 2=timeout
+@no_alloc
+fn _run_with_timeout(exe_ptr: i64, argv_mem: i64, envp_ptr: i64, devnull_ptr: i64, timeout_ms: i64) -> i64 {
+    pid = sys.fork()
+    if pid < 0 { return 1 }
+    if pid == 0 {
+        dn = sys.open(devnull_ptr, 2, 0)
+        if dn >= 0 {
+            sys.dup2(dn, 1)
+            sys.dup2(dn, 2)
+            sys.close(dn)
+        }
+        sys.execve(exe_ptr, argv_mem, envp_ptr)
+        exit(127)
+    }
+    _wr_ts_5ms()
+    ws_sl = _wait_st[0..16]
+    ws_ptr = sys.slice_ptr(ws_sl)
+    ts_sl = _ts[0..16]
+    ts_ptr = sys.slice_ptr(ts_sl)
+    elapsed = 0
+    loop elapsed < timeout_ms {
+        r = sys.wait4(pid, ws_ptr, 1, 0)
+        if r == pid {
+            if _wait_rc(_rd_u32_ws(0)) == 0 { return 0 }
+            return 1
+        }
+        if r < 0 { return 1 }
+        _nanosleep(ts_ptr, 0)
+        elapsed += 5
+    }
+    _kill(pid, 9)
+    sys.wait4(pid, ws_ptr, 0, 0)
+    return 2
+}
+
+@no_alloc
+fn _is_ident_ch(c: i64) -> i64 {
+    if c >= 97 and c <= 122 { return 1 }
+    if c >= 65 and c <= 90 { return 1 }
+    if c >= 48 and c <= 57 { return 1 }
+    if c == 95 { return 1 }
+    return 0
+}
+
+@no_alloc
+fn _src_eq(pos: i64, lit: []u8) -> i64 {
+    if pos + lit.len > g_src_len { return 0 }
+    for i in 0..lit.len {
+        if _src[pos + i] != lit[i] { return 0 }
+    }
+    return 1
+}
+
+@no_alloc
+fn _add_site(pos: i64, orig_len: i64, mut_code: i64, kind: i64, line: i64, col: i64, fn_s: i64, fn_l: i64) {
+    if g_site_cnt >= 256 { return }
+    idx = g_site_cnt
+    sites.pos[idx] = pos
+    sites.orig_len[idx] = orig_len
+    sites.mut_code[idx] = mut_code
+    sites.kind[idx] = kind
+    sites.line[idx] = line
+    sites.col[idx] = col
+    sites.fn_s[idx] = fn_s
+    sites.fn_l[idx] = fn_l
+    sites.survived[idx] = 0
+    g_site_cnt = idx + 1
+}
+
+@no_alloc
+fn _puts(fd: i64, s: []u8) -> i64 = strata_common.write_all(fd, sys.slice_ptr(s), s.len)
+
+@no_alloc
+fn _j_orig(mc: i64) {
+    if mc == 0 { strata_common.j_str("==") return }
+    if mc == 1 { strata_common.j_str("!=") return }
+    if mc == 2 { strata_common.j_str("<") return }
+    if mc == 3 { strata_common.j_str("<=") return }
+    if mc == 4 { strata_common.j_str(">") return }
+    if mc == 5 { strata_common.j_str(">=") return }
+    if mc == 6 { strata_common.j_str("+") return }
+    if mc == 7 { strata_common.j_str("-") return }
+    if mc == 8 { strata_common.j_str("*") return }
+    if mc == 9 { strata_common.j_str("/") return }
+    if mc == 10 { strata_common.j_str("and") return }
+    strata_common.j_str("or")
+}
+
+@no_alloc
+fn _j_mut(mc: i64) {
+    if mc == 0 { strata_common.j_str("!=") return }
+    if mc == 1 { strata_common.j_str("==") return }
+    if mc == 2 { strata_common.j_str("<=") return }
+    if mc == 3 { strata_common.j_str("<") return }
+    if mc == 4 { strata_common.j_str(">=") return }
+    if mc == 5 { strata_common.j_str(">") return }
+    if mc == 6 { strata_common.j_str("-") return }
+    if mc == 7 { strata_common.j_str("+") return }
+    if mc == 8 { strata_common.j_str("/") return }
+    if mc == 9 { strata_common.j_str("*") return }
+    if mc == 10 { strata_common.j_str("or") return }
+    strata_common.j_str("and")
+}
+
+@no_alloc
+fn _j_kind(k: i64) {
+    if k == 0 { strata_common.j_str("CmpOp") return }
+    if k == 1 { strata_common.j_str("BinOp") return }
+    strata_common.j_str("LogicOp")
+}
+
+@no_alloc
+fn _write_mut_bytes(fd: i64, mc: i64) {
+    if mc == 0 { _puts(fd, "!=") return }
+    if mc == 1 { _puts(fd, "==") return }
+    if mc == 2 { _puts(fd, "<=") return }
+    if mc == 3 { _puts(fd, "<") return }
+    if mc == 4 { _puts(fd, ">=") return }
+    if mc == 5 { _puts(fd, ">") return }
+    if mc == 6 { _puts(fd, "-") return }
+    if mc == 7 { _puts(fd, "+") return }
+    if mc == 8 { _puts(fd, "/") return }
+    if mc == 9 { _puts(fd, "*") return }
+    if mc == 10 { _puts(fd, "or") return }
+    _puts(fd, "and")
+}
+
+@no_alloc
+fn _scan_sites() {
+    g_site_cnt = 0
+    g_has_test = 0
+    i = 0
+    line = 1
+    col = 1
+    bdepth = 0
+    in_fn = 0
+    fn_open_d = 0
+    pending_fn = 0
+    cur_fn_s = 0
+    cur_fn_l = 0
+    prev_val = 0
+    loop i < g_src_len {
+        c = _src[i]
+        if c == 10 {
+            line += 1
+            col = 1
+            i += 1
+            prev_val = 0
+            continue
+        }
+        if c == 32 or c == 9 or c == 13 {
+            col += 1
+            i += 1
+            continue
+        }
+        # Skip # or // line comments
+        is_cmt = 0
+        if c == 35 { is_cmt = 1 }
+        if c == 47 and i + 1 < g_src_len and _src[i + 1] == 47 { is_cmt = 1 }
+        if is_cmt == 1 {
+            loop i < g_src_len and _src[i] != 10 {
+                i += 1
+            }
+            continue
+        }
+        # Skip annotation lines (@...)
+        if c == 64 {
+            loop i < g_src_len and _src[i] != 10 {
+                i += 1
+            }
+            continue
+        }
+        # Skip string literals "..."
+        if c == 34 {
+            i += 1
+            col += 1
+            loop i < g_src_len {
+                ch = _src[i]
+                if ch == 92 and i + 1 < g_src_len {
+                    i += 2
+                    col += 2
+                    continue
+                }
+                if ch == 10 {
+                    line += 1
+                    col = 1
+                } else {
+                    col += 1
+                }
+                i += 1
+                if ch == 34 { break }
+            }
+            prev_val = 1
+            continue
+        }
+        if c == 123 {
+            bdepth += 1
+            if pending_fn == 1 {
+                pending_fn = 0
+                in_fn = 1
+                fn_open_d = bdepth
+            }
+            prev_val = 0
+            col += 1
+            i += 1
+            continue
+        }
+        if c == 125 {
+            if in_fn == 1 and bdepth == fn_open_d {
+                in_fn = 0
+            }
+            if bdepth > 0 { bdepth -= 1 }
+            prev_val = 0
+            col += 1
+            i += 1
+            continue
+        }
+        if c == 41 or c == 93 {
+            prev_val = 1
+            col += 1
+            i += 1
+            continue
+        }
+        # Identifiers & keywords
+        if _is_ident_ch(c) == 1 and (c < 48 or c > 57) {
+            id_s = i
+            id_col = col
+            loop i < g_src_len and _is_ident_ch(_src[i]) == 1 {
+                i += 1
+                col += 1
+            }
+            id_l = i - id_s
+            if bdepth == 0 and id_l == 2 and _src_eq(id_s, "fn") == 1 {
+                # Capture function name
+                j = i
+                loop j < g_src_len and (_src[j] == 32 or _src[j] == 9) { j += 1 }
+                ns = j
+                loop j < g_src_len and _is_ident_ch(_src[j]) == 1 { j += 1 }
+                cur_fn_s = ns
+                cur_fn_l = j - ns
+                pending_fn = 1
+                prev_val = 0
+                continue
+            }
+            if bdepth == 0 and id_l == 4 and _src_eq(id_s, "test") == 1 {
+                g_has_test = 1
+                prev_val = 0
+                continue
+            }
+            if in_fn == 1 {
+                if id_l == 3 and _src_eq(id_s, "and") == 1 {
+                    _add_site(id_s, 3, 10, 2, line, id_col, cur_fn_s, cur_fn_l)
+                    prev_val = 0
+                    continue
+                }
+                if id_l == 2 and _src_eq(id_s, "or") == 1 {
+                    _add_site(id_s, 2, 11, 2, line, id_col, cur_fn_s, cur_fn_l)
+                    prev_val = 0
+                    continue
+                }
+                if (id_l == 6 and _src_eq(id_s, "return") == 1) or (id_l == 2 and _src_eq(id_s, "if") == 1) or (id_l == 4 and _src_eq(id_s, "loop") == 1) or (id_l == 2 and _src_eq(id_s, "in") == 1) {
+                    prev_val = 0
+                    continue
+                }
+            }
+            prev_val = 1
+            continue
+        }
+        # Numbers
+        if c >= 48 and c <= 57 {
+            loop i < g_src_len and _is_ident_ch(_src[i]) == 1 {
+                i += 1
+                col += 1
+            }
+            prev_val = 1
+            continue
+        }
+        # 2-char operators
+        if i + 1 < g_src_len {
+            c2 = _src[i + 1]
+            # Skip ->, .., +=, -=, *=, /=, <<, >>
+            if (c == 45 and c2 == 62) or (c == 46 and c2 == 46) or (c == 60 and c2 == 60) or (c == 62 and c2 == 62) or ((c == 43 or c == 45 or c == 42 or c == 47) and c2 == 61) {
+                prev_val = 0
+                i += 2
+                col += 2
+                continue
+            }
+            if c == 61 and c2 == 61 {
+                if in_fn == 1 { _add_site(i, 2, 0, 0, line, col, cur_fn_s, cur_fn_l) }
+                prev_val = 0
+                i += 2
+                col += 2
+                continue
+            }
+            if c == 33 and c2 == 61 {
+                if in_fn == 1 { _add_site(i, 2, 1, 0, line, col, cur_fn_s, cur_fn_l) }
+                prev_val = 0
+                i += 2
+                col += 2
+                continue
+            }
+            if c == 60 and c2 == 61 {
+                if in_fn == 1 { _add_site(i, 2, 3, 0, line, col, cur_fn_s, cur_fn_l) }
+                prev_val = 0
+                i += 2
+                col += 2
+                continue
+            }
+            if c == 62 and c2 == 61 {
+                if in_fn == 1 { _add_site(i, 2, 5, 0, line, col, cur_fn_s, cur_fn_l) }
+                prev_val = 0
+                i += 2
+                col += 2
+                continue
+            }
+        }
+        # 1-char operators
+        if in_fn == 1 {
+            if c == 60 { _add_site(i, 1, 2, 0, line, col, cur_fn_s, cur_fn_l) }
+            if c == 62 { _add_site(i, 1, 4, 0, line, col, cur_fn_s, cur_fn_l) }
+            if c == 43 { _add_site(i, 1, 6, 1, line, col, cur_fn_s, cur_fn_l) }
+            if c == 45 and prev_val == 1 { _add_site(i, 1, 7, 1, line, col, cur_fn_s, cur_fn_l) }
+            if c == 42 { _add_site(i, 1, 8, 1, line, col, cur_fn_s, cur_fn_l) }
+            if c == 47 { _add_site(i, 1, 9, 1, line, col, cur_fn_s, cur_fn_l) }
+        }
+        prev_val = 0
+        i += 1
+        col += 1
+    }
+}
+
+@no_alloc
+fn _j_cstr_basename(ptr: i64) {
+    last_sl = -1
+    n = 0
+    loop strata_common.rd_u8(ptr + n) != 0 {
+        if strata_common.rd_u8(ptr + n) == 47 { last_sl = n }
+        n += 1
+    }
+    i = last_sl + 1
+    loop i < n {
+        strata_common.j_ch_escaped(strata_common.rd_u8(ptr + i))
+        i += 1
+    }
+}
+
+@no_alloc
+fn _j_score(killed: i64, tested: i64) {
+    if tested <= 0 {
+        strata_common.j_str("100.0")
+        return
+    }
+    scaled = (killed * 10000 + (tested / 2)) / tested
+    whole = scaled / 100
+    frac = scaled % 100
+    strata_common.j_int(whole)
+    strata_common.j_ch(46)
+    if frac == 0 {
+        strata_common.j_ch(48)
+    } else if (frac % 10) == 0 {
+        strata_common.j_int(frac / 10)
+    } else {
+        if frac < 10 { strata_common.j_ch(48) }
+        strata_common.j_int(frac)
+    }
+}
+
+# ---------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------
+argc = os.argc()
+argv_ptr = __sys_argv_ptr()
+envp_ptr = argv_ptr + (argc + 1) * 8
+
+if argc < 3 {
+    _puts(2, "Usage: strata-mutate <stratac_bin> [--json] [--max-mutants N] [--min-score N] <file.core>\n")
+    exit(1)
+}
+
+stratac_ptr = rd_u64(argv_ptr + 8)
+want_json = 0
+max_mutants = 50
+min_score_100 = 0
+src_ptr = 0
+
+ai = 2
+loop ai < argc {
+    ap = rd_u64(argv_ptr + ai * 8)
+    if _cstr_eq(ap, "--json") == 1 {
+        want_json = 1
+    } else if _cstr_eq(ap, "--max-mutants") == 1 and ai + 1 < argc {
+        ai += 1
+        max_mutants = _parse_cstr_int(rd_u64(argv_ptr + ai * 8))
+    } else if _cstr_eq(ap, "--min-score") == 1 and ai + 1 < argc {
+        ai += 1
+        min_score_100 = _parse_cstr_int(rd_u64(argv_ptr + ai * 8)) * 100
+    } else if strata_common.rd_u8(ap) != 45 {
+        src_ptr = ap
+    }
+    ai += 1
+}
+
+if src_ptr == 0 {
+    _puts(2, "error: missing source file\n")
+    exit(1)
+}
+
+rfd = sys.open(src_ptr, 0, 0)
+if rfd < 0 {
+    _puts(2, "error: source file not found\n")
+    exit(1)
+}
+src_sl = _src[0..262144]
+src_base = sys.slice_ptr(src_sl)
+g_src_len = 0
+loop g_src_len < 262144 {
+    r = sys.read(rfd, src_base + g_src_len, 262144 - g_src_len)
+    if r <= 0 { break }
+    g_src_len += r
+}
+sys.close(rfd)
+
+_scan_sites()
+
+if g_has_test == 0 {
+    if want_json == 1 {
+        strata_common.j_reset()
+        strata_common.j_str("{\n  \"schema_version\": \"1.0\",\n  \"ok\": false,\n  \"success\": false,\n  \"command\": \"mutate\",\n  \"error\": \"No native test blocks found\"\n}\n")
+        strata_common.j_flush(1)
+    } else {
+        _puts(2, "error: No native `test \"...\"` blocks found\n")
+    }
+    exit(1)
+}
+
+fl_test = _intern_str("--test")
+devnull = _intern_str("/dev/null")
+pid = sys.getpid()
+
+# Temp binary + temp mutated source in src_dir (preserves relative imports!)
+last_sl = -1
+nlen = 0
+loop strata_common.rd_u8(src_ptr + nlen) != 0 {
+    if strata_common.rd_u8(src_ptr + nlen) == 47 { last_sl = nlen }
+    nlen += 1
+}
+mut_src_ptr = _pool_cur()
+if last_sl >= 0 {
+    for k in 0..(last_sl + 1) {
+        _pb_ch(strata_common.rd_u8(src_ptr + k))
+    }
+}
+_pb_str(".strata_mut_")
+_pb_int(pid)
+_pb_str(".core")
+_pb_ch(0)
+
+mut_bin_ptr = _pool_cur()
+_pb_str("/tmp/strata_mut_")
+_pb_int(pid)
+_pb_ch(0)
+
+# Baseline test run
+_align8_pool()
+av_bc = _pool_cur()
+_wr_u64_pool(stratac_ptr)
+_wr_u64_pool(fl_test)
+_wr_u64_pool(src_ptr)
+_wr_u64_pool(mut_bin_ptr)
+_wr_u64_pool(0)
+brc = _spawn_quiet(stratac_ptr, av_bc, envp_ptr, devnull)
+if brc != 0 {
+    sys.unlink(mut_bin_ptr)
+    if want_json == 1 {
+        strata_common.j_reset()
+        strata_common.j_str("{\n  \"schema_version\": \"1.0\",\n  \"ok\": false,\n  \"success\": false,\n  \"command\": \"mutate\",\n  \"error\": \"Baseline tests failed to compile\"\n}\n")
+        strata_common.j_flush(1)
+    } else {
+        _puts(2, "error: Baseline tests failed to compile\n")
+    }
+    exit(1)
+}
+_align8_pool()
+av_br = _pool_cur()
+_wr_u64_pool(mut_bin_ptr)
+_wr_u64_pool(0)
+base_out = _run_with_timeout(mut_bin_ptr, av_br, envp_ptr, devnull, 5000)
+sys.unlink(mut_bin_ptr)
+if base_out != 0 {
+    if want_json == 1 {
+        strata_common.j_reset()
+        strata_common.j_str("{\n  \"schema_version\": \"1.0\",\n  \"ok\": false,\n  \"success\": false,\n  \"command\": \"mutate\",\n  \"error\": \"Baseline tests failed before mutation testing\"\n}\n")
+        strata_common.j_flush(1)
+    } else {
+        _puts(2, "error: Baseline tests failed before mutation testing\n")
+    }
+    exit(1)
+}
+
+# Prebuild reusable argv vectors for mutated compile & run
+_align8_pool()
+av_mc = _pool_cur()
+_wr_u64_pool(stratac_ptr)
+_wr_u64_pool(fl_test)
+_wr_u64_pool(mut_src_ptr)
+_wr_u64_pool(mut_bin_ptr)
+_wr_u64_pool(0)
+
+_align8_pool()
+av_mr = _pool_cur()
+_wr_u64_pool(mut_bin_ptr)
+_wr_u64_pool(0)
+
+selected = g_site_cnt
+if max_mutants < selected { selected = max_mutants }
+
+killed = 0
+timeouts = 0
+compile_errs = 0
+survived_cnt = 0
+
+si = 0
+loop si < selected {
+    mfd = sys.open(mut_src_ptr, 577, 420)
+    if mfd >= 0 {
+        p = sites.pos[si]
+        ol = sites.orig_len[si]
+        mc = sites.mut_code[si]
+        if p > 0 { strata_common.write_all(mfd, src_base, p) }
+        _write_mut_bytes(mfd, mc)
+        tail_off = p + ol
+        if tail_off < g_src_len {
+            strata_common.write_all(mfd, src_base + tail_off, g_src_len - tail_off)
+        }
+        sys.close(mfd)
+        crc = _spawn_quiet(stratac_ptr, av_mc, envp_ptr, devnull)
+        if crc != 0 {
+            compile_errs += 1
+        } else {
+            rres = _run_with_timeout(mut_bin_ptr, av_mr, envp_ptr, devnull, 2000)
+            if rres == 1 {
+                killed += 1
+            } else if rres == 2 {
+                killed += 1
+                timeouts += 1
+            } else {
+                sites.survived[si] = 1
+                survived_cnt += 1
+            }
+        }
+        sys.unlink(mut_bin_ptr)
+        sys.unlink(mut_src_ptr)
+    }
+    si += 1
+}
+
+tested = selected - compile_errs
+score_100 = 10000
+if tested > 0 {
+    score_100 = (killed * 10000 + (tested / 2)) / tested
+}
+ok = 0
+if score_100 >= min_score_100 { ok = 1 }
+
+strata_common.j_reset()
+if want_json == 1 {
+    strata_common.j_str("{\n  \"schema_version\": \"1.0\",\n  \"ok\": ")
+    if ok == 1 { strata_common.j_str("true") } else { strata_common.j_str("false") }
+    strata_common.j_str(",\n  \"command\": \"mutate\",\n  \"compiler\": \"stratac-stage2\",\n  \"file\": \"")
+    _j_cstr_basename(src_ptr)
+    strata_common.j_str("\",\n  \"total_sites_found\": ")
+    strata_common.j_int(g_site_cnt)
+    strata_common.j_str(",\n  \"mutants_tested\": ")
+    strata_common.j_int(tested)
+    strata_common.j_str(",\n  \"killed\": ")
+    strata_common.j_int(killed)
+    strata_common.j_str(",\n  \"survived\": ")
+    strata_common.j_int(survived_cnt)
+    strata_common.j_str(",\n  \"timeouts\": ")
+    strata_common.j_int(timeouts)
+    strata_common.j_str(",\n  \"compile_errors\": ")
+    strata_common.j_int(compile_errs)
+    strata_common.j_str(",\n  \"mutation_score\": ")
+    _j_score(killed, tested)
+    strata_common.j_str(",\n  \"survivors\": [")
+    first_s = 1
+    si = 0
+    loop si < selected {
+        if sites.survived[si] == 1 {
+            if first_s == 0 { strata_common.j_str(", ") }
+            first_s = 0
+            strata_common.j_str("{\"id\": ")
+            strata_common.j_int(si + 1)
+            strata_common.j_str(", \"function\": \"")
+            fs = sites.fn_s[si]
+            fl = sites.fn_l[si]
+            for k in 0..fl { strata_common.j_ch_escaped(_src[fs + k]) }
+            strata_common.j_str("\", \"line\": ")
+            strata_common.j_int(sites.line[si])
+            strata_common.j_str(", \"column\": ")
+            strata_common.j_int(sites.col[si])
+            strata_common.j_str(", \"kind\": \"")
+            _j_kind(sites.kind[si])
+            strata_common.j_str("\", \"original\": \"")
+            _j_orig(sites.mut_code[si])
+            strata_common.j_str("\", \"mutated\": \"")
+            _j_mut(sites.mut_code[si])
+            strata_common.j_str("\"}")
+        }
+        si += 1
+    }
+    strata_common.j_str("]\n}\n")
+    strata_common.j_flush(1)
+} else {
+    strata_common.j_str("=== STRATA MUTATION REPORT (Stage 2 Native): ")
+    _j_cstr_basename(src_ptr)
+    strata_common.j_str(" ===\n  Mutants tested: ")
+    strata_common.j_int(tested)
+    strata_common.j_str(" | Killed: ")
+    strata_common.j_int(killed)
+    strata_common.j_str(" (timeouts: ")
+    strata_common.j_int(timeouts)
+    strata_common.j_str(") | Survived: ")
+    strata_common.j_int(survived_cnt)
+    strata_common.j_str("\n  Mutation Score: ")
+    _j_score(killed, tested)
+    strata_common.j_str("%\n")
+    si = 0
+    loop si < selected {
+        if sites.survived[si] == 1 {
+            strata_common.j_str("  [SURVIVED #")
+            strata_common.j_int(si + 1)
+            strata_common.j_str("] ")
+            _j_cstr_basename(src_ptr)
+            strata_common.j_ch(58)
+            strata_common.j_int(sites.line[si])
+            strata_common.j_ch(58)
+            strata_common.j_int(sites.col[si])
+            strata_common.j_str(" in fn ")
+            fs = sites.fn_s[si]
+            fl = sites.fn_l[si]
+            for k in 0..fl { strata_common.j_ch(_src[fs + k]) }
+            strata_common.j_str(": ")
+            _j_kind(sites.kind[si])
+            strata_common.j_str(" '")
+            _j_orig(sites.mut_code[si])
+            strata_common.j_str("' -> '")
+            _j_mut(sites.mut_code[si])
+            strata_common.j_str("'\n")
+        }
+        si += 1
+    }
+    strata_common.j_flush(1)
+}
+
+if ok == 1 { exit(0) }
+exit(1)

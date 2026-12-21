@@ -303,3 +303,80 @@ def test_native_verify_bench_and_file_read_to_fixes(tmp_path: Path) -> None:
     )
     cr = subprocess.run([str(common_bin)], capture_output=True, text=True, check=True)
     assert cr.stdout == 'a\\"b\\nc|-9223372036854775808|z.core\n'
+
+
+def test_native_mutate_default_brt_and_wait4_r10_abi(tmp_path: Path) -> None:
+    import json
+    import os
+    import pytest
+
+    launcher = ROOT / "build" / "strata"
+    stratac = ROOT / "build" / "stratac"
+    mutator = ROOT / "build" / "strata-mutate"
+    if not launcher.exists() or not stratac.exists() or not mutator.exists():
+        pytest.skip("requires 'make bootstrap'")
+
+    no_py_env = {**os.environ, "PATH": "/nonexistent"}
+
+    # 1) Default build/run/test run natively with zero Python (no --native flag required).
+    app = tmp_path / "def_app.core"
+    app_bin = tmp_path / "def_app"
+    app.write_text(
+        "fn double(x: i64) -> i64 = x * 2\n"
+        "print(double(21))\n"
+        'test "double works" { assert(double(21) == 42) }\n'
+    )
+    subprocess.run([str(launcher), "build", str(app), "-o", str(app_bin)], cwd=ROOT, env=no_py_env, check=True)
+    assert subprocess.run([str(app_bin)], capture_output=True, text=True, check=True).stdout == "42\n"
+    assert subprocess.run([str(launcher), "run", str(app)], cwd=ROOT, env=no_py_env, capture_output=True, text=True, check=True).stdout == "42\n"
+    tr = subprocess.run([str(launcher), "test", str(app)], cwd=ROOT, env=no_py_env, capture_output=True, text=True, check=True)
+    assert "PASS double works" in tr.stdout
+
+    # 2) Native `mutate` (strong 100%, weak survivor, infinite-loop timeout) with zero Python.
+    strong = tmp_path / "strong.core"
+    strong.write_text(
+        "fn clamp_positive(x: i64, limit: i64) -> i64 {\n"
+        "  if x <= 0 { return 0 }\n"
+        "  if x >= limit { return limit }\n"
+        "  return x + 1\n"
+        "}\n"
+        'test "kills all" {\n'
+        "  assert(clamp_positive(-5, 10) == 0)\n"
+        "  assert(clamp_positive(0, 10) == 0)\n"
+        "  assert(clamp_positive(1, 10) == 2)\n"
+        "  assert(clamp_positive(10, 10) == 10)\n"
+        "  assert(clamp_positive(15, 10) == 10)\n"
+        "}\n"
+    )
+    rs = subprocess.run([str(launcher), "mutate", "--json", "--min-score", "100", str(strong)], cwd=ROOT, env=no_py_env, capture_output=True, text=True, check=True)
+    rsj = json.loads(rs.stdout)
+    assert rsj["ok"] is True and rsj["mutants_tested"] == 3 and rsj["survived"] == 0 and rsj["mutation_score"] == 100.0
+
+    weak = tmp_path / "weak.core"
+    weak.write_text(
+        "fn is_adult(age: i64) -> i64 {\n"
+        "  if age >= 18 { return 1 }\n"
+        "  return 0\n"
+        "}\n"
+        'test "misses 18" {\n'
+        "  assert(is_adult(10) == 0)\n"
+        "  assert(is_adult(25) == 1)\n"
+        "}\n"
+    )
+    rw = subprocess.run([str(launcher), "mutate", "--json", "--min-score", "100", str(weak)], cwd=ROOT, env=no_py_env, capture_output=True, text=True)
+    assert rw.returncode == 1
+    rwj = json.loads(rw.stdout)
+    assert rwj["survived"] == 1 and rwj["survivors"][0]["original"] == ">=" and rwj["survivors"][0]["mutated"] == ">"
+
+    spin = tmp_path / "spin.core"
+    spin.write_text(
+        "fn loop_n(n: i64) -> i64 {\n"
+        "  i = 0\n"
+        "  loop i < n { i = i + 1 }\n"
+        "  return i\n"
+        "}\n"
+        'test "terminates" { assert(loop_n(3) == 3) }\n'
+    )
+    rt = subprocess.run([str(launcher), "mutate", "--json", str(spin)], cwd=ROOT, env=no_py_env, capture_output=True, text=True, check=True)
+    rtj = json.loads(rt.stdout)
+    assert rtj["killed"] == 2 and rtj["timeouts"] >= 1 and rtj["mutation_score"] == 100.0
