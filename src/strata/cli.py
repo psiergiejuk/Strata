@@ -62,6 +62,11 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Target OS/binary format (defaults to strata.toml or linux-x86_64)",
     )
     p_build.add_argument("--json", action="store_true", help="Emit build result and artifacts as JSON")
+    p_build.add_argument(
+        "--native",
+        action="store_true",
+        help="Compile using pure-STRATA self-hosted Stage 2 stratac (zero Python backend)",
+    )
 
     p_run = sub.add_parser("run", help="Compile and execute a .core file (or strata.toml project)")
     p_run.add_argument("source", type=Path, nargs="?", default=None)
@@ -420,6 +425,17 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "verify-sig":
         bin_path = args.binary
         sig_path = Path(f"{bin_path}.sig")
+        if args.json and sys.platform == "linux":
+            native_pack = _find_native_tool("strata-pack", "tools/strata_pack.core")
+            if native_pack is not None:
+                res = subprocess.run(
+                    [str(native_pack), "verify-sig", str(bin_path), args.key],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                sys.stdout.write(res.stdout if res.returncode == 0 else (res.stdout or res.stderr))
+                return res.returncode
         if not bin_path.exists() or not sig_path.exists():
             if args.json:
                 sys.stdout.write(
@@ -727,6 +743,36 @@ def main(argv: list[str] | None = None) -> int:
             eff_target = args.target if args.target is not None else (active_project.target if active_project else "linux-x86_64")
             eff_debug = bool(args.debug or (active_project.debug if active_project else False))
             eff_protect = bool(args.protect or (active_project.protect if active_project else False))
+            if args.native:
+                if sys.platform != "linux":
+                    sys.stderr.write("error: '--native' requires linux-x86_64\n")
+                    return 2
+                if eff_protect or eff_target in ("universal-x86_64", "all"):
+                    sys.stderr.write("error: '--native' supports linux-x86_64 and windows-x86_64 without --protect\n")
+                    return 2
+                repo_root = Path(__file__).resolve().parents[2]
+                native_stratac = _resolve_native_stratac(repo_root, repo_root / "compiler" / "stratac.core")
+                if args.output is not None:
+                    out_n: Path = args.output
+                elif active_project is not None:
+                    active_project.output_dir.mkdir(parents=True, exist_ok=True)
+                    out_n = active_project.output_dir / (
+                        f"{active_project.name}.exe" if eff_target == "windows-x86_64" else active_project.name
+                    )
+                else:
+                    out_n = src_path.with_suffix(".exe" if eff_target == "windows-x86_64" else "")
+                out_n.parent.mkdir(parents=True, exist_ok=True)
+                sflags: list[str] = []
+                if eff_target == "windows-x86_64":
+                    sflags.append("--windows")
+                if eff_debug:
+                    sflags.append("-g")
+                if args.json:
+                    sflags.append("--json")
+                return subprocess.run(
+                    [str(native_stratac), *sflags, str(src_path), str(out_n)],
+                    check=False,
+                ).returncode
             if eff_target == "all":
                 if args.output is not None:
                     base_out: Path = args.output

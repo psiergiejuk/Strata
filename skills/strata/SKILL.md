@@ -23,7 +23,7 @@ Only use features marked `true` in that JSON output. Notably:
 - `%` modulo is integer-only (`i64`, C/x86 `idiv` truncation toward zero); `f64 % ...` and constant `% 0` are compile-time errors.
 - `table.count(col op rhs)` supports only `>`, `<`, and `==` (not `>=`, `<=`, or `!=`), with signed `i64` constant RHS.
 - `?` only wraps calls (`foo()?` / `mod.foo()?`), not variables, and cannot mix `Option<T>` with `Result<T, E>`.
-- `stratac` (Stage 2) passes `15/15` `suite/` parity (`run` + `--test`) and provides `--repl` (Linux x86-64). Remaining Stage 2 gaps: returning `[]u8` slices from functions (`std.string.trim_left`/`trim_right`/`split_nth` are Stage 0 only), flat function namespace across imported modules, and standalone `__atomic_store(...)` (assign `ign = __atomic_store(...)`). Pass `--windows` (not `--win`) before `<input.core> <output_bin>`.
+- `stratac` (Stage 2) passes `15/15` `suite/` parity (`run` + `--test`), includes `--repl` (Linux x86-64), supports `[]u8` fat returns from functions (`std.string.trim`/`trim_left`/`trim_right`/`split_nth`), module-scoped `mod_id` function dispatch, standalone `__atomic_*`/`__sys_*` call statements, and accurate `INT64_MIN` printing. Pass `--windows` (not `--win`) before `<input.core> <output_bin>`, or invoke `./strata build --native`.
 
 ## 2. Syntax Quick Reference
 

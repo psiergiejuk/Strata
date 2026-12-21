@@ -151,7 +151,7 @@ Or run the full toolchain from source (Linux `x86_64`, Python 3.11+):
 
 ---
 
-## Deep Dive: Architecture & Capabilities (v0.7.1 + M1–M4)
+## Deep Dive: Architecture & Capabilities (v0.8.0)
 
 Instead of a monolithic compiler making a single leap from abstract syntax to machine code, STRATA lowers `.core` programs through a canonical 5-layer cascade:
 
@@ -161,9 +161,9 @@ Core 4 (Ergonomics & Tests) → Core 3 (Scoped Arenas) → Core 2 (Portable Anch
 
 ### Compiler, Toolchain & Targets
 
-- **Stage 2 Self-Hosting Compiler (`compiler/stratac.core`) + 100% Zero-Python Toolchain (`tools/`):** a standalone compiler written in 100% pure STRATA (zero `libc`, unconditional W^X) that compiles itself to a **bit-for-bit identical fixed point** (`stratac1 == stratac2`, `212,304 B`), reaches **`15/15` `suite/` parity** (`run` + `--test`), emits **both Linux ELF64 and Windows PE32+ (`--target windows-x86_64`)**, and includes a built-in native W^X REPL (`--repl`). Supports `core1 fn`, `enum`, `Option<T>`, `Result<T, E>` + `?`, `struct` (SROA), `%` modulo, `if ... else ...` expressions, `print("{expr}")`, `defer`, `test`/`assert`/`with mock` (`--test`), `import`, `@target(linux|windows)`, `pub fn`, `match`/`case`, `[]u8` slices, `-g` bounds checks, AVX2 SIMD `table.count`/`sum`/`min`/`max`, hardware atomics, OS threads, SHM IPC, `--xray`, and `--json`. Paired with pure-STRATA [tools/strata_exec.core](tools/strata_exec.core) (`15 KB`, **50.6× faster** SUEF v1 loader/inspector) and [tools/strata_pack.core](tools/strata_pack.core) (`21 KB`, byte-identical SUEF v1 packer + RFC 4231 HMAC-SHA256 signer/verifier), STRATA builds, packs, signs, and executes universal Linux+Windows binaries with **zero Python**.
+- **Stage 2 Self-Hosting Compiler (`compiler/stratac.core`) + Zero-Python Native Toolchain (`tools/`, `make bootstrap`):** a standalone compiler written in 100% pure STRATA (zero `libc`, unconditional W^X) that compiles itself to a **bit-for-bit identical fixed point** (`stratac1 == stratac2`, `222,935 B`), reaches **`15/15` `suite/` parity** (`run` + `--test`), emits **both Linux ELF64 and Windows PE32+ (`--target windows-x86_64` / `./strata build --native`)**, and includes a built-in native W^X REPL (`--repl`). Supports `core1 fn`, `enum`, `Option<T>`, `Result<T, E>` + `?`, `struct` (SROA), `%` modulo, `if ... else ...` expressions, `print("{expr}")`, `defer`, `test`/`assert`/`with mock` (`--test`), `import` with **module-scoped `mod_id` dispatch** (collision-free across modules), **`[]u8` fat returns from functions** (full `std.string.trim`/`trim_left`/`trim_right`/`split_nth` parity), standalone `__atomic_*`/`__sys_*` statements, accurate `INT64_MIN` printing, `@target(linux|windows)`, `pub fn`, `match`/`case`, `[]u8` slices, `-g` bounds checks, AVX2 SIMD `table.count`/`sum`/`min`/`max`, hardware atomics, OS threads, SHM IPC, `--xray`, and `--json`. Paired with pure-STRATA [tools/strata_exec.core](tools/strata_exec.core) (`22.3 KB` built, **50.6× faster** SUEF v1 loader/inspector) and [tools/strata_pack.core](tools/strata_pack.core) (`34.6 KB` built, byte-identical SUEF v1 packer + RFC 4231 HMAC-SHA256 signer/strict-JSON verifier), `strata exec`, `strata repl`, `strata sign --json`, `strata verify-sig --json`, and `strata build --native` all execute natively with **zero Python** once bootstrapped (`make bootstrap`, `make repl`).
 - **Native W^X In-Memory REPL (`./strata repl` / `stratac --repl`, Linux x86-64):** compiles each line directly into an anonymous x86-64 code page and executes it via the atomic **`__sys_wx_exec(code_ptr, size, arg0)`** primitive (strict `mprotect(RX) → call → mprotect(RW)`, page-aligned validation, **never `RWX`**, zero VM, zero `libc`). Supports up to 511 named variables (`=`, `+=`, `-=`, `*=`), `+ - * / %` (with div/mod-by-zero guard), shifts/bitwise ops, comparisons, short-circuit `and`/`or`, `not`, `if ... { ... } else { ... }`, and `:help` / `:vars` / `:reset` / `exit` (`./strata run` remains the fallback off Linux). See [examples/wx_exec_demo.core](examples/wx_exec_demo.core).
-- **M2–M3 Ergonomics & Opt-In Arena Stdlib (0 B Overhead When Unused):** Core 4 adds integer `%` modulo (C/x86 `idiv` semantics), `if ... { ... } else { ... }` expressions (including `else if`), arbitrary `{expr}` interpolation inside `print(...)`, and implicit `exit(0)`. Optional stdlib modules provide explicit bump-arena memory (`std.arena`), contiguous `i64` lists (`std.list`), open-addressing hash maps (`std.dict`), file helpers (`std.file`: `can_read`, `write_text`, `append_text`, `write_exec`), and zero-copy string helpers (`std.string`: `eq`, `index_of`, `trim_left`, `trim_right`, `count_parts`, `split_nth`; `[]u8`-returning helpers are currently Stage 0 only). See [examples/ergonomics_demo.core](examples/ergonomics_demo.core).
+- **M2–M3 Ergonomics & Opt-In Arena Stdlib (0 B Overhead When Unused):** Core 4 adds integer `%` modulo (C/x86 `idiv` semantics), `if ... { ... } else { ... }` expressions (including `else if`), arbitrary `{expr}` interpolation inside `print(...)`, and implicit `exit(0)`. Optional stdlib modules provide explicit bump-arena memory (`std.arena`), contiguous `i64` lists (`std.list`), open-addressing hash maps (`std.dict`), file helpers (`std.file`: `can_read`, `write_text`, `append_text`, `write_exec`), and zero-copy string helpers (`std.string`: `eq`, `index_of`, `trim_left`, `trim_right`, `count_parts`, `split_nth` — full Stage 0 and Stage 2 parity). See [examples/ergonomics_demo.core](examples/ergonomics_demo.core).
 - **1-File SUEF v1 Universal Binaries (Linux + Windows):** `--target universal-x86_64` produces a single file that is a valid W^X PE32+ executable on Windows and runs natively from RAM on Linux via `memfd_create` + `execveat` (`/usr/local/bin/strata-exec` installed by `./scripts/install-binfmt.sh`), with SHA-256 slice integrity (`./strata inspect --json`).
 - **Optimizer v1.2 (`src/strata/passes/optimizer.py` + `core2_to_core1.py`):** Core 2 Function Inlining (pure straight-line `i64` helpers), Constant Folding/Propagation, Algebraic Simplification, Strength Reduction (`* 2^k → << k`), Dead Code Elimination, Direct & Additive Tail Call Optimization (TCO), Global Arena Base Hoisting (LICM) + leaf-function caller-saved register allocation (`rdi`/`rsi`), and Core 1 peepholes (`CmpImm`, `CmpReg`/`AddReg` move folding, `push/pop` folding, frame-pointer omission, base-case shrink-wrapping) — automatically disabled in `-g` debug builds and `strata debug`.
 
@@ -190,11 +190,14 @@ Every project in `suite/` is a standalone `strata.toml` application verified in 
 ### Self-Hosting Verification & Test Suite
 
 ```bash
-# Run all 450+ tests (unit, golden, E2E ELF64/PE64/SUEF, W^X, M1-M4, Stage 2 zero-Python toolchain, 15-project Suite)
+# Run all 460+ tests (unit, golden, E2E ELF64/PE64/SUEF, W^X, M1-M4, v0.8.0 Stage 2 & native tools, 15-project Suite)
 pytest -q
 
-# Launch the native W^X in-memory x86-64 REPL (Linux x86-64, zero VM, zero libc)
-./strata repl
+# Bootstrap the zero-Python native toolchain (build/stratac, build/strata-exec, build/strata-pack)
+make bootstrap
+
+# Launch the native W^X in-memory x86-64 REPL (zero Python, zero VM, zero libc)
+make repl
 
 # Verify Stage 2 self-hosted compiler bit-for-bit fixed point
 ./strata build compiler/stratac.core -o /tmp/stratac0
