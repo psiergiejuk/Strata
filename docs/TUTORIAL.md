@@ -656,4 +656,46 @@ gitpkg = { git = "https://example.com/repo.git", rev = "<commit>", sha256 = "<he
 ./strata fetch --json
 ```
 
-> **Quick note on syntax traps:** `match` arms omit `=>` and commas (`Ok(v) { ... }`), there is no `%` modulo operator, `table.count(...)` supports only `>`, `<`, and `==` (with signed `i64` constants), and `?` only wraps calls (`foo()?`) without mixing `Option<T>` and `Result<T, E>`. See [AGENTS.md](../AGENTS.md) and [skills/strata/SKILL.md](../skills/strata/SKILL.md).
+---
+
+## Ergonomics, Opt-In Arena Stdlib & Native W^X REPL (M1–M4)
+
+Without adding a GC, hidden `malloc`, or VM, M1–M4 deliver everyday ergonomics in Core 4 and opt-in `std/*` modules (**0 bytes** emitted when unused):
+
+- **`%` modulo** (integer-only C/x86 `idiv` truncation toward zero; constant `% 0` and `f64 % ...` are compile-time errors).
+- **`if ... { ... } else { ... }` expressions** (including `else if` chains and nested expressions, short-circuiting).
+- **Expression interpolation `{expr}` inside `print(...)`** (JSON braces and unknown identifiers stay literal).
+- **Implicit `exit(0)`** at program end when omitted (works with `./strata run <file.core>`).
+- **Opt-in arena stdlib:** `std.arena` (bump arena with `mark`/`reset_to`/`destroy`), `std.list` (contiguous `i64` list), `std.dict` (open-addressing hash map), `std.file` (`can_read`, `write_text`, `append_text`, `write_exec`), and `std.string` (`eq`, `index_of`, `trim_left`, `trim_right`, `count_parts`, `split_nth`).
+
+```strata
+import std.arena
+import std.list
+import std.dict
+
+a = arena.new(65536)
+defer arena.destroy(a)
+
+xs = list.make(a, 16)
+list.push(xs, 10)
+list.push(xs, 32)
+
+m = dict.init(a, 8)
+dict.put(m, 1, list.total(xs))
+
+v = dict.fetch(m, 1, 0)
+label = if v > 40 { 1 } else { 0 }
+print("sum={v} mod={v % 10} flag={label} next={if v == 42 { v + 1 } else { 0 }}")
+```
+
+Run the native W^X in-memory x86-64 REPL on Linux (zero `libc`, zero VM, backed by atomic `__sys_wx_exec(code_ptr, size, arg0)` — strict `RW → RX → call → RW`, never `RWX`):
+
+```bash
+./strata repl
+# or directly with the self-hosted Stage 2 compiler:
+# stratac --repl
+```
+
+Inside the REPL, evaluate expressions (`+ - * / %`, `<< >> & ^ |`, comparisons, short-circuit `and`/`or`, `not`, `if ... { ... } else { ... }`), assign named variables (`=`, `+=`, `-=`, `*=`), and run `:vars`, `:reset`, `:help`, or `exit`. See runnable examples: [examples/ergonomics_demo.core](../examples/ergonomics_demo.core) and [examples/wx_exec_demo.core](../examples/wx_exec_demo.core).
+
+> **Quick note on syntax traps:** `match` arms omit `=>` and commas (`Ok(v) { ... }`), `%` modulo is integer-only (C/x86 `idiv` semantics; constant `% 0` rejected), `table.count(...)` supports only `>`, `<`, and `==` (with signed `i64` constants), and `?` only wraps calls (`foo()?`) without mixing `Option<T>` and `Result<T, E>`. On Stage 2 `stratac`, `std.string` helpers returning `[]u8` (`trim_left`, `trim_right`, `split_nth`) are currently Stage 0 only. See [AGENTS.md](../AGENTS.md) and [skills/strata/SKILL.md](../skills/strata/SKILL.md).

@@ -1,0 +1,72 @@
+# M1-M3 Ergonomics & Opt-In Arena Stdlib Demo
+# Showcases: % modulo, if/else expressions, print("{expr}"), implicit exit(0),
+# std.arena, std.list, std.dict, std.file, and std.string (Stage 0 + Stage 2 parity).
+
+import std.arena
+import std.list
+import std.dict
+import std.file
+import std.string
+
+fn classify(x: i64) -> i64 {
+    return if x < 0 { -1 } else if x == 0 { 0 } else { 1 }
+}
+
+a = arena.new(65536)
+defer arena.destroy(a)
+
+xs = list.make(a, 16)
+list.push(xs, 10)
+list.push(xs, 20)
+list.push(xs, 12)
+sum = list.total(xs)
+
+saved = arena.mark(a)
+tmp = arena.alloc_zeroed(a, 64)
+arena.wr64(tmp, 0, 99)
+peek = arena.rd64(tmp, 0)
+arena.reset_to(a, saved)
+
+d = dict.init(a, 8)
+dict.put(d, 7, sum)
+dict.put(d, 8, peek)
+got = dict.fetch(d, 7, -1)
+
+path = "/tmp/strata_ergonomics_demo.txt"
+file.write_text(path, "hello,strata")
+file.append_text(path, ",v08")
+
+ok_read = file.can_read(path)
+parts = string.count_parts("a,b,c", 44)
+pos = string.index_of("hello strata", "strata")
+same = string.eq("ok", "ok")
+
+print("sum={got} mod={got % 10} neg_mod={-7 % 3} cls={classify(got)} if={if got == 42 { got + 1 } else { 0 }}")
+print("read={ok_read} parts={parts} pos={pos} eq={same}")
+
+test "M1-M3 ergonomics and stdlib" {
+    ta = arena.new(65536)
+    defer arena.destroy(ta)
+
+    tx = list.make(ta, 8)
+    list.push(tx, 15)
+    list.push(tx, 27)
+    assert(list.total(tx) == 42)
+    assert(list.has_val(tx, 27) == 1)
+
+    td = dict.init(ta, 8)
+    dict.put(td, 4, 42)
+    assert(dict.fetch(td, 4, 0) == 42)
+    assert(dict.contains_key(td, 4) == 1)
+    dict.remove(td, 4)
+    assert(dict.contains_key(td, 4) == 0)
+
+    assert(42 % 10 == 2)
+    assert(-7 % 3 == -1)
+    assert(classify(-5) == -1)
+    assert(classify(0) == 0)
+    assert(classify(9) == 1)
+    assert(string.eq("strata", "strata") == 1)
+    assert(string.index_of("hello world", "world") == 6)
+    assert(string.count_parts("x,y,z", 44) == 3)
+}

@@ -1,0 +1,34 @@
+# M4 Atomic W^X Native Code Execution Demo (`__sys_wx_exec`, Linux x86-64)
+# Allocates a 4096-byte page (RW), writes x86-64 machine code:
+#   mov rax, rdi; shl rax, 1; add rax, 5; ret
+# Executes it via strict RW -> RX -> call -> RW (never RWX).
+# On Windows x86-64 or on invalid/unaligned arguments, `__sys_wx_exec` returns -1.
+
+@target(linux)
+fn run_wx_demo(arg: i64) -> i64 {
+    p = __sys_shm_alloc(4096)
+    # 48 89 f8 48 d1 e0 48 83  c0 05 c3 00 00 00 00 00
+    d0 = __atomic_store(p, -8986685866940790456)
+    d1 = __atomic_store(p + 8, 12780992)
+    res = __sys_wx_exec(p, 4096, arg)
+    bad = __sys_wx_exec(p + 1, 4096, 0)
+    f0 = __sys_shm_free(p, 4096)
+    if bad != -1 {
+        return -2
+    }
+    return res
+}
+
+@target(windows)
+fn run_wx_demo(arg: i64) -> i64 {
+    return __sys_wx_exec(4096, 4096, arg)
+}
+
+print("wx_exec(18)={run_wx_demo(18)}")
+
+test "atomic W^X executes and rejects unaligned ptr" {
+    assert(run_wx_demo(18) == 41)
+    assert(__sys_wx_exec(0, 4096, 0) == -1)
+    assert(__sys_wx_exec(4097, 4096, 0) == -1)
+    assert(__sys_wx_exec(4096, 100, 0) == -1)
+}
