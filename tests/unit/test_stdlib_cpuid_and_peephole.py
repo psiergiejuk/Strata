@@ -380,3 +380,90 @@ def test_native_mutate_default_brt_and_wait4_r10_abi(tmp_path: Path) -> None:
     rt = subprocess.run([str(launcher), "mutate", "--json", str(spin)], cwd=ROOT, env=no_py_env, capture_output=True, text=True, check=True)
     rtj = json.loads(rt.stdout)
     assert rtj["killed"] == 2 and rtj["timeouts"] >= 1 and rtj["mutation_score"] == 100.0
+
+
+def test_native_fetch_and_git_fallback(tmp_path: Path):
+    """Pure-STRATA build/strata-fetch matches Python strata.lock/JSON byte-for-byte with PATH=/nonexistent."""
+    import json
+    import os
+    from strata.project import compute_core_tree_sha256
+
+    launcher = ROOT / "build" / "strata"
+    fetch_bin = ROOT / "build" / "strata-fetch"
+    if not launcher.exists() or not fetch_bin.exists():
+        pytest.skip("bootstrap binaries not built")
+
+    no_py_env = {"PATH": "/nonexistent"}
+    py_env = {"STRATA_PYTHON": "1", "PYTHONPATH": str(ROOT / "src"), "PATH": os.environ.get("PATH", "")}
+
+    pkg = tmp_path / "mymath"
+    (pkg / "sub").mkdir(parents=True)
+    (pkg / ".git").mkdir()
+    (pkg / ".git" / "ignored.core").write_text("pub fn bad() -> i64 { return 999 }\n", encoding="utf-8")
+    (pkg / "lib.core").write_text(
+        "@pure\npub fn double(x: i64) -> i64 { return x * 2 }\n" + ("# pad line\n" * 24),
+        encoding="utf-8",
+    )
+    (pkg / "sub" / "extra.core").write_text("@pure\npub fn inc(x: i64) -> i64 { return x + 1 }\n", encoding="utf-8")
+    (pkg / "README.txt").write_text("ignored\n", encoding="utf-8")
+    os.symlink(pkg / "lib.core", pkg / "sym.core")
+    os.symlink(pkg / "sub", pkg / "sym_dir")
+    sha_mymath = compute_core_tree_sha256(pkg)
+
+    alpha = tmp_path / "alpha"
+    alpha.mkdir()
+    (alpha / "empty.core").write_text("", encoding="utf-8")
+    sha_alpha = compute_core_tree_sha256(alpha)
+
+    app = tmp_path / "app"
+    app.mkdir()
+    (app / "strata.toml").write_text(
+        '[project]\nname = "demo"\nversion = "0.1.0"\nentry = "main.core"\n\n'
+        "[dependencies]\n"
+        f'mymath = {{ path = "../mymath", sha256 = "{sha_mymath}" }}\n'
+        f'alpha = {{ path = "../alpha", sha256 = "{sha_alpha}" }}\n',
+        encoding="utf-8",
+    )
+
+    p_res = subprocess.run([str(launcher), "fetch", "--json"], cwd=app, env=py_env, capture_output=True, text=True, check=True)
+    py_lock = (app / "strata.lock").read_text(encoding="utf-8")
+    (app / "strata.lock").unlink()
+
+    n_res = subprocess.run([str(launcher), "fetch", "--json"], cwd=app, env=no_py_env, capture_output=True, text=True, check=True)
+    nat_lock = (app / "strata.lock").read_text(encoding="utf-8")
+    assert nat_lock == py_lock
+    assert json.loads(n_res.stdout) == json.loads(p_res.stdout)
+
+    # Plain-text output
+    t_res = subprocess.run([str(launcher), "fetch"], cwd=app, env=no_py_env, capture_output=True, text=True, check=True)
+    assert t_res.stdout == "Fetched 2 dependencies -> strata.lock\n"
+
+    # Tamper detection
+    (pkg / "sub" / "extra.core").write_text("@pure\npub fn inc(x: i64) -> i64 { return x + 2 }\n", encoding="utf-8")
+    bad = subprocess.run([str(launcher), "fetch", "--json"], cwd=app, env=no_py_env, capture_output=True, text=True)
+    assert bad.returncode == 1
+    bj = json.loads(bad.stdout)
+    assert bj["ok"] is False and "SHA-256 mismatch" in bj["error"]
+
+    # Missing dependency
+    (app / "strata.toml").write_text('[project]\nname = "m"\n[dependencies]\nghost = { path = "../nope" }\n', encoding="utf-8")
+    miss = subprocess.run([str(launcher), "fetch", "--json"], cwd=app, env=no_py_env, capture_output=True, text=True)
+    assert miss.returncode == 1 and "not found" in json.loads(miss.stdout)["error"]
+
+    # Empty dependencies match Python byte-for-byte
+    (app / "strata.toml").write_text('[project]\nname = "empty"\nversion = "0.1.0"\nentry = "main.core"\n', encoding="utf-8")
+    subprocess.run([str(launcher), "fetch", "--json"], cwd=app, env=py_env, capture_output=True, text=True, check=True)
+    py_elock = (app / "strata.lock").read_text(encoding="utf-8")
+    (app / "strata.lock").unlink()
+    subprocess.run([str(launcher), "fetch", "--json"], cwd=app, env=no_py_env, capture_output=True, text=True, check=True)
+    assert (app / "strata.lock").read_text(encoding="utf-8") == py_elock
+
+    # git= dependency returns sentinel 75 from strata-fetch so build/strata falls back to Stage 0
+    git_dir = tmp_path / "gitproj"
+    git_dir.mkdir()
+    (git_dir / "strata.toml").write_text(
+        '[project]\nname = "g"\n[dependencies]\nfoo = { git = "https://example.invalid/foo.git", rev = "abc123" }\n',
+        encoding="utf-8",
+    )
+    gr = subprocess.run([str(fetch_bin), "--json"], cwd=git_dir, env=no_py_env, capture_output=True, text=True)
+    assert gr.returncode == 75

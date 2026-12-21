@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Benchmark runner: STRATA vs C (gcc -O0/-O2), Rust, Java, Node.js, Python 3."""
+"""Benchmark runner: STRATA vs C (gcc -O0/-O2/-O3 -march=native), Rust (rustc -O / opt-level=3 target-cpu=native), Java, Node.js, Python 3."""
 
 from __future__ import annotations
 
@@ -57,19 +57,25 @@ def build_all() -> None:
     _run_cmd([strata, "build", str(BENCH_DIR / "fib35.core"), "-o", str(BIN_DIR / "fib_strata")])
     _run_cmd([strata, "build", str(BENCH_DIR / "file_io.core"), "-o", str(BIN_DIR / "fio_strata")])
 
-    # C (gcc -O0 and -O2)
+    # C (gcc -O0, -O2, and -O3 -march=native for apples-to-apples AVX2)
     if shutil.which("gcc"):
         _run_cmd(["gcc", "-O0", str(BENCH_DIR / "soa_table.c"), "-o", str(BIN_DIR / "soa_c_O0")])
         _run_cmd(["gcc", "-O2", str(BENCH_DIR / "soa_table.c"), "-o", str(BIN_DIR / "soa_c_O2")])
+        _run_cmd(["gcc", "-O3", "-march=native", str(BENCH_DIR / "soa_table.c"), "-o", str(BIN_DIR / "soa_c_O3_native")])
         _run_cmd(["gcc", "-O0", str(BENCH_DIR / "fib35.c"), "-o", str(BIN_DIR / "fib_c_O0")])
         _run_cmd(["gcc", "-O2", str(BENCH_DIR / "fib35.c"), "-o", str(BIN_DIR / "fib_c_O2")])
+        _run_cmd(["gcc", "-O3", "-march=native", str(BENCH_DIR / "fib35.c"), "-o", str(BIN_DIR / "fib_c_O3_native")])
         _run_cmd(["gcc", "-O2", str(BENCH_DIR / "file_io.c"), "-o", str(BIN_DIR / "fio_c_O2")])
+        _run_cmd(["gcc", "-O3", "-march=native", str(BENCH_DIR / "file_io.c"), "-o", str(BIN_DIR / "fio_c_O3_native")])
 
-    # Rust (rustc -O -C strip=symbols)
+    # Rust (rustc -O and -C opt-level=3 -C target-cpu=native)
     if shutil.which("rustc"):
         _run_cmd(["rustc", "-O", "-C", "strip=symbols", str(BENCH_DIR / "soa_table.rs"), "-o", str(BIN_DIR / "soa_rust")])
+        _run_cmd(["rustc", "-C", "opt-level=3", "-C", "target-cpu=native", "-C", "strip=symbols", str(BENCH_DIR / "soa_table.rs"), "-o", str(BIN_DIR / "soa_rust_native")])
         _run_cmd(["rustc", "-O", "-C", "strip=symbols", str(BENCH_DIR / "fib35.rs"), "-o", str(BIN_DIR / "fib_rust")])
+        _run_cmd(["rustc", "-C", "opt-level=3", "-C", "target-cpu=native", "-C", "strip=symbols", str(BENCH_DIR / "fib35.rs"), "-o", str(BIN_DIR / "fib_rust_native")])
         _run_cmd(["rustc", "-O", "-C", "strip=symbols", str(BENCH_DIR / "file_io.rs"), "-o", str(BIN_DIR / "fio_rust")])
+        _run_cmd(["rustc", "-C", "opt-level=3", "-C", "target-cpu=native", "-C", "strip=symbols", str(BENCH_DIR / "file_io.rs"), "-o", str(BIN_DIR / "fio_rust_native")])
 
     # Java (javac)
     if shutil.which("javac") and shutil.which("java"):
@@ -105,8 +111,10 @@ def main() -> int:
     soa_entries: list[tuple[str, list[str], Path | None]] = [
         ("STRATA (AVX2 SIMD)", [str(BIN_DIR / "soa_strata_avx2")], BIN_DIR / "soa_strata_avx2"),
         ("STRATA (scalar loop)", [str(BIN_DIR / "soa_strata")], BIN_DIR / "soa_strata"),
+        ("C (gcc -O3 -march=native)", [str(BIN_DIR / "soa_c_O3_native")], BIN_DIR / "soa_c_O3_native"),
         ("C (gcc -O2)", [str(BIN_DIR / "soa_c_O2")], BIN_DIR / "soa_c_O2"),
         ("C (gcc -O0)", [str(BIN_DIR / "soa_c_O0")], BIN_DIR / "soa_c_O0"),
+        ("Rust (opt=3 native)", [str(BIN_DIR / "soa_rust_native")], BIN_DIR / "soa_rust_native"),
         ("Rust (rustc -O)", [str(BIN_DIR / "soa_rust")], BIN_DIR / "soa_rust"),
         ("Java (OpenJDK)", ["java", "-cp", str(BIN_DIR), "SoaTable"], BIN_DIR / "SoaTable.class"),
         ("Node.js (V8)", ["node", str(BENCH_DIR / "soa_table.js")], None),
@@ -116,8 +124,10 @@ def main() -> int:
 
     fib_entries: list[tuple[str, list[str], Path | None]] = [
         ("STRATA (x86-64 ELF64)", [str(BIN_DIR / "fib_strata")], BIN_DIR / "fib_strata"),
+        ("C (gcc -O3 -march=native)", [str(BIN_DIR / "fib_c_O3_native")], BIN_DIR / "fib_c_O3_native"),
         ("C (gcc -O2)", [str(BIN_DIR / "fib_c_O2")], BIN_DIR / "fib_c_O2"),
         ("C (gcc -O0)", [str(BIN_DIR / "fib_c_O0")], BIN_DIR / "fib_c_O0"),
+        ("Rust (opt=3 native)", [str(BIN_DIR / "fib_rust_native")], BIN_DIR / "fib_rust_native"),
         ("Rust (rustc -O)", [str(BIN_DIR / "fib_rust")], BIN_DIR / "fib_rust"),
         ("Java (OpenJDK)", ["java", "-cp", str(BIN_DIR), "Fib35"], BIN_DIR / "Fib35.class"),
         ("Node.js (V8)", ["node", str(BENCH_DIR / "fib35.js")], None),
@@ -127,7 +137,9 @@ def main() -> int:
 
     fio_entries: list[tuple[str, list[str], Path | None]] = [
         ("STRATA (x86-64 ELF64)", [str(BIN_DIR / "fio_strata")], BIN_DIR / "fio_strata"),
+        ("C (gcc -O3 -march=native)", [str(BIN_DIR / "fio_c_O3_native")], BIN_DIR / "fio_c_O3_native"),
         ("C (gcc -O2)", [str(BIN_DIR / "fio_c_O2")], BIN_DIR / "fio_c_O2"),
+        ("Rust (opt=3 native)", [str(BIN_DIR / "fio_rust_native")], BIN_DIR / "fio_rust_native"),
         ("Rust (rustc -O)", [str(BIN_DIR / "fio_rust")], BIN_DIR / "fio_rust"),
         ("Java (OpenJDK)", ["java", "-cp", str(BIN_DIR), "FileIo"], BIN_DIR / "FileIo.class"),
         ("Node.js (V8)", ["node", str(BENCH_DIR / "file_io.js")], None),
