@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """STRATA Suite Runner — measures Performance (P), Capability (C), and Quality (Q)
-across `suite/performance/*` projects against C (gcc -O0/-O2) and Rust (rustc -O).
+across `suite/performance/*` projects against C (gcc -O0/-O2/-O3 -march=native) and Rust (rustc -O / opt-level=3 target-cpu=native).
 
 Emits:
   - Markdown summary table on stdout
@@ -92,9 +92,9 @@ def run_project(proj_dir: Path) -> dict[str, Any]:
 
         ref_c = proj_dir / "ref.c"
         if ref_c.exists() and shutil.which("gcc"):
-            for opt in ("O0", "O2"):
+            for opt, flags in (("O0", ["-O0"]), ("O2", ["-O2"]), ("O3_native", ["-O3", "-march=native"])):
                 c_bin = tmp / f"{name}_c_{opt}"
-                subprocess.run(["gcc", f"-{opt}", str(ref_c), "-o", str(c_bin)], check=True)
+                subprocess.run(["gcc", *flags, str(ref_c), "-o", str(c_bin)], check=True)
                 c_out, c_med, c_p95 = _measure([str(c_bin)])
                 assert c_out == s_out, f"[{name}] C -{opt} checksum mismatch: {c_out} != {s_out}"
                 results[f"c_{opt}"] = {
@@ -106,16 +106,20 @@ def run_project(proj_dir: Path) -> dict[str, Any]:
 
         ref_rs = proj_dir / "ref.rs"
         if ref_rs.exists() and shutil.which("rustc"):
-            rs_bin = tmp / f"{name}_rs_O2"
-            subprocess.run(["rustc", "-O", "-C", "strip=symbols", str(ref_rs), "-o", str(rs_bin)], check=True)
-            rs_out, rs_med, rs_p95 = _measure([str(rs_bin)])
-            assert rs_out == s_out, f"[{name}] Rust -O checksum mismatch: {rs_out} != {s_out}"
-            results["rust_O"] = {
-                "median_ms": rs_med,
-                "p95_ms": rs_p95,
-                "bytes": rs_bin.stat().st_size,
-                "checksum": rs_out,
-            }
+            for rkey, rflags in (
+                ("rust_O", ["-O"]),
+                ("rust_O3_native", ["-C", "opt-level=3", "-C", "target-cpu=native"]),
+            ):
+                rs_bin = tmp / f"{name}_{rkey}"
+                subprocess.run(["rustc", *rflags, "-C", "strip=symbols", str(ref_rs), "-o", str(rs_bin)], check=True)
+                rs_out, rs_med, rs_p95 = _measure([str(rs_bin)])
+                assert rs_out == s_out, f"[{name}] Rust {rkey} checksum mismatch: {rs_out} != {s_out}"
+                results[rkey] = {
+                    "median_ms": rs_med,
+                    "p95_ms": rs_p95,
+                    "bytes": rs_bin.stat().st_size,
+                    "checksum": rs_out,
+                }
 
     return {
         "project": name,
@@ -144,8 +148,8 @@ def main() -> int:
         "projects": [],
     }
 
-    print("| Project | STRATA (ms / B) | C -O0 (ms) | C -O2 (ms) | Rust -O (ms) | Quality (Tests / @mutate / W^X / SIMD) |")
-    print("|---|---:|---:|---:|---:|---|")
+    print("| Project | STRATA (ms / B) | C `-O0` | C `-O2` | C `-O3 -march=native` | Rust `-O` | Rust `opt=3 native` | Quality (Tests / @mutate / W^X / SIMD) |")
+    print("|---|---:|---:|---:|---:|---:|---:|---|")
     for proj in projects:
         res = run_project(proj)
         report["projects"].append(res)
@@ -154,10 +158,12 @@ def main() -> int:
         s = p["strata"]
         c0 = f"{p['c_O0']['median_ms']:.2f}" if "c_O0" in p else "—"
         c2 = f"{p['c_O2']['median_ms']:.2f}" if "c_O2" in p else "—"
+        c3 = f"{p['c_O3_native']['median_ms']:.2f}" if "c_O3_native" in p else "—"
         rs = f"{p['rust_O']['median_ms']:.2f}" if "rust_O" in p else "—"
+        rs3 = f"{p['rust_O3_native']['median_ms']:.2f}" if "rust_O3_native" in p else "—"
         mut_s = f"{q['mutations'][0]['mutation_score']:.0f}%" if q["mutations"] else "—"
         print(
-            f"| `{res['project']}` | **{s['median_ms']:.2f} ms** ({s['bytes']} B) | {c0} | {c2} | {rs} | "
+            f"| `{res['project']}` | **{s['median_ms']:.2f} ms** ({s['bytes']} B) | {c0} | {c2} | {c3} | {rs} | {rs3} | "
             f"{q['tests_passed']} PASS / {mut_s} / W^X={'OK' if q['wx_ok'] else 'FAIL'} / SIMD={q['simd_vectorized']} |"
         )
 

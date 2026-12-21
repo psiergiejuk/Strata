@@ -1,0 +1,723 @@
+//! STRATA Native Zero-Python Dependency Fetcher & Lockfile Verifier (`build/strata-fetch`)
+//! 100% pure STRATA, zero libc, zero heap allocations.
+//!
+//! Handles local `path = "..."` `[dependencies]` in `strata.toml` (incl. optional `sha256`
+//! verification over deterministic sorted `*.core` trees, skipping `.git` and symlinks),
+//! writing byte-identical `strata.lock`. Projects with `git = "..."` deps fall back to Python.
+
+import std.atomic
+import std.sha256
+import std.sys
+import strata_common
+
+@target(linux)
+@arch(x86_64)
+core1 fn _lstat(path_ptr: i64, stat_ptr: i64) -> i64 clobbers(rax, rcx, r11) {
+    rax = 6
+    syscall
+    ret
+}
+
+@target(linux)
+@arch(x86_64)
+core1 fn _getdents64(fd: i64, buf_ptr: i64, count: i64) -> i64 clobbers(rax, rcx, r11) {
+    rax = 217
+    syscall
+    ret
+}
+
+@target(linux)
+@arch(x86_64)
+core1 fn _getcwd(buf_ptr: i64, size: i64) -> i64 clobbers(rax, rcx, r11) {
+    rax = 79
+    syscall
+    ret
+}
+
+@no_alloc
+fn _puts(fd: i64, s: []u8) -> i64 = strata_common.write_all(fd, sys.slice_ptr(s), s.len)
+
+@no_alloc
+fn rd_u64(addr: i64) -> i64 = atomic.load(addr)
+
+# Static buffers (mmap'd, 0 B on disk)
+buf _toml[16384]
+buf _cwd[4096]
+buf _stat[144]
+buf _fbuf[16384]
+buf _tail[64]
+buf _dents[16384]
+buf _strpool[65536]
+buf _pathbuf[4096]
+buf _relbuf[4096]
+buf _hexbuf[64]
+buf _numbuf[32]
+
+# Dependencies (max 64)
+table deps[64] {
+    name_s: i64
+    name_l: i64
+    path_s: i64
+    path_l: i64
+    sha_s: i64
+    sha_l: i64
+    dig_off: i64
+}
+buf _digests[4096]
+
+# Collected *.core relative paths during recursive walk (max 512)
+table files[512] {
+    rel_off: i64
+    rel_len: i64
+}
+buf _relpool[65536]
+
+# Recursive dir walk stack (max depth 32, stores rel_off + rel_len in _dirpool)
+table dstack[32] {
+    rel_off: i64
+    rel_len: i64
+}
+buf _dirpool[16384]
+
+var g_toml_len, g_proj_s, g_proj_l, g_dep_cnt, g_has_git: i64
+var g_rel_pos, g_file_cnt, g_dir_pos, g_sha_prefix, g_sha_tpos: i64
+
+@no_alloc
+fn _cstr_eq(ptr: i64, lit: []u8) -> i64 {
+    for i in 0..lit.len {
+        if strata_common.rd_u8(ptr + i) != lit[i] { return 0 }
+    }
+    if strata_common.rd_u8(ptr + lit.len) == 0 { return 1 }
+    return 0
+}
+
+@no_alloc
+fn _toml_eq(pos: i64, lit: []u8) -> i64 {
+    if pos + lit.len > g_toml_len { return 0 }
+    for i in 0..lit.len {
+        if _toml[pos + i] != lit[i] { return 0 }
+    }
+    return 1
+}
+
+@no_alloc
+fn _trim_l(a: i64, b: i64) -> i64 {
+    p = a
+    loop p < b {
+        c = _toml[p]
+        if c != 32 and c != 9 and c != 13 { break }
+        p += 1
+    }
+    return p
+}
+
+@no_alloc
+fn _trim_r(a: i64, b: i64) -> i64 {
+    p = b
+    loop p > a {
+        c = _toml[p - 1]
+        if c != 32 and c != 9 and c != 13 { break }
+        p -= 1
+    }
+    return p
+}
+
+@no_alloc
+fn _find_quoted_val(a: i64, b: i64, key: []u8) -> i64 {
+    p = a
+    loop p + key.len < b {
+        matched = 1
+        for k in 0..key.len {
+            if _toml[p + k] != key[k] {
+                matched = 0
+                break
+            }
+        }
+        if matched == 1 {
+            q = _trim_l(p + key.len, b)
+            if q < b and _toml[q] == 61 {
+                q = _trim_l(q + 1, b)
+                if q < b and _toml[q] == 34 {
+                    return q + 1
+                }
+            }
+        }
+        p += 1
+    }
+    return -1
+}
+
+@no_alloc
+fn _quoted_end(start: i64, limit: i64) -> i64 {
+    p = start
+    loop p < limit and _toml[p] != 34 { p += 1 }
+    return p
+}
+
+@no_alloc
+fn _parse_toml() -> i64 {
+    g_proj_s = 0
+    g_proj_l = 0
+    g_dep_cnt = 0
+    g_has_git = 0
+    pos = 0
+    sec = 0
+    loop pos < g_toml_len {
+        le = pos
+        loop le < g_toml_len and _toml[le] != 10 { le += 1 }
+        a = _trim_l(pos, le)
+        b = _trim_r(a, le)
+        if a < b and _toml[a] == 91 {
+            if b - a >= 9 and _toml_eq(a, "[project]") == 1 {
+                sec = 1
+            } else if b - a >= 14 and _toml_eq(a, "[dependencies]") == 1 {
+                sec = 2
+            } else {
+                sec = 0
+            }
+        } else if a < b and _toml[a] != 35 {
+            if sec == 1 {
+                if _toml_eq(a, "name") == 1 {
+                    q = _find_quoted_val(a, b, "name")
+                    if q >= 0 {
+                        g_proj_s = q
+                        g_proj_l = _quoted_end(q, b) - q
+                    }
+                }
+            } else if sec == 2 {
+                eqp = a
+                loop eqp < b and _toml[eqp] != 61 { eqp += 1 }
+                if eqp < b and g_dep_cnt < 64 {
+                    nb = _trim_r(a, eqp)
+                    # Check for git = "..." inside inline table
+                    if _find_quoted_val(eqp + 1, b, "git") >= 0 {
+                        g_has_git = 1
+                    }
+                    ps = _find_quoted_val(eqp + 1, b, "path")
+                    if ps >= 0 {
+                        pe = _quoted_end(ps, b)
+                        shs = _find_quoted_val(eqp + 1, b, "sha256")
+                        shl = 0
+                        if shs >= 0 { shl = _quoted_end(shs, b) - shs } else { shs = 0 }
+                        di = g_dep_cnt
+                        deps.name_s[di] = a
+                        deps.name_l[di] = nb - a
+                        deps.path_s[di] = ps
+                        deps.path_l[di] = pe - ps
+                        deps.sha_s[di] = shs
+                        deps.sha_l[di] = shl
+                        deps.dig_off[di] = di * 64
+                        g_dep_cnt = di + 1
+                    }
+                }
+            }
+        }
+        pos = le + 1
+    }
+    return 1
+}
+
+@no_alloc
+fn _dep_name_gt(i: i64, j: i64) -> i64 {
+    si = deps.name_s[i]
+    li = deps.name_l[i]
+    sj = deps.name_s[j]
+    lj = deps.name_l[j]
+    mn = li
+    if lj < mn { mn = lj }
+    k = 0
+    loop k < mn {
+        if _toml[si + k] != _toml[sj + k] {
+            if _toml[si + k] > _toml[sj + k] { return 1 }
+            return 0
+        }
+        k += 1
+    }
+    if li > lj { return 1 }
+    return 0
+}
+
+@no_alloc
+fn _sort_deps() {
+    i = 1
+    loop i < g_dep_cnt {
+        ns = deps.name_s[i]
+        nl = deps.name_l[i]
+        ps = deps.path_s[i]
+        pl = deps.path_l[i]
+        ss = deps.sha_s[i]
+        sl = deps.sha_l[i]
+        doff = deps.dig_off[i]
+        j = i - 1
+        loop j >= 0 {
+            if _dep_name_gt_raw(deps.name_s[j], deps.name_l[j], ns, nl) == 0 { break }
+            deps.name_s[j + 1] = deps.name_s[j]
+            deps.name_l[j + 1] = deps.name_l[j]
+            deps.path_s[j + 1] = deps.path_s[j]
+            deps.path_l[j + 1] = deps.path_l[j]
+            deps.sha_s[j + 1] = deps.sha_s[j]
+            deps.sha_l[j + 1] = deps.sha_l[j]
+            deps.dig_off[j + 1] = deps.dig_off[j]
+            j -= 1
+        }
+        deps.name_s[j + 1] = ns
+        deps.name_l[j + 1] = nl
+        deps.path_s[j + 1] = ps
+        deps.path_l[j + 1] = pl
+        deps.sha_s[j + 1] = ss
+        deps.sha_l[j + 1] = sl
+        deps.dig_off[j + 1] = doff
+        i += 1
+    }
+}
+
+@no_alloc
+fn _dep_name_gt_raw(sa: i64, la: i64, sb: i64, lb: i64) -> i64 {
+    mn = la
+    if lb < mn { mn = lb }
+    k = 0
+    loop k < mn {
+        if _toml[sa + k] != _toml[sb + k] {
+            if _toml[sa + k] > _toml[sb + k] { return 1 }
+            return 0
+        }
+        k += 1
+    }
+    if la > lb { return 1 }
+    return 0
+}
+
+@no_alloc
+fn _rel_gt(oa: i64, la: i64, ob: i64, lb: i64) -> i64 {
+    mn = la
+    if lb < mn { mn = lb }
+    k = 0
+    loop k < mn {
+        if _relpool[oa + k] != _relpool[ob + k] {
+            if _relpool[oa + k] > _relpool[ob + k] { return 1 }
+            return 0
+        }
+        k += 1
+    }
+    if la > lb { return 1 }
+    return 0
+}
+
+@no_alloc
+fn _sort_files() {
+    i = 1
+    loop i < g_file_cnt {
+        ro = files.rel_off[i]
+        rl = files.rel_len[i]
+        j = i - 1
+        loop j >= 0 {
+            if _rel_gt(files.rel_off[j], files.rel_len[j], ro, rl) == 0 { break }
+            files.rel_off[j + 1] = files.rel_off[j]
+            files.rel_len[j + 1] = files.rel_len[j]
+            j -= 1
+        }
+        files.rel_off[j + 1] = ro
+        files.rel_len[j + 1] = rl
+        i += 1
+    }
+}
+
+@no_alloc
+fn _rd_u16_dents(off: i64) -> i64 = _dents[off] | (_dents[off + 1] << 8)
+
+@no_alloc
+fn _rd_u32_stat(off: i64) -> i64 = _stat[off] | (_stat[off + 1] << 8) | (_stat[off + 2] << 16) | (_stat[off + 3] << 24)
+
+@no_alloc
+fn _sha_feed_byte(b: i64) {
+    _tail[g_sha_tpos] = b & 255
+    g_sha_tpos += 1
+    if g_sha_tpos == 64 {
+        for k in 0..64 {
+            sha256.set_blk(k, _tail[k])
+        }
+        sha256.compress()
+        g_sha_prefix += 64
+        g_sha_tpos = 0
+    }
+}
+
+@no_alloc
+fn _ends_with_core(name_ptr: i64, nlen: i64) -> i64 {
+    if nlen < 5 { return 0 }
+    if strata_common.rd_u8(name_ptr + nlen - 5) != 46 { return 0 }
+    if strata_common.rd_u8(name_ptr + nlen - 4) != 99 { return 0 }
+    if strata_common.rd_u8(name_ptr + nlen - 3) != 111 { return 0 }
+    if strata_common.rd_u8(name_ptr + nlen - 2) != 114 { return 0 }
+    if strata_common.rd_u8(name_ptr + nlen - 1) != 101 { return 0 }
+    return 1
+}
+
+@no_alloc
+fn _build_full_path(dep_ps: i64, dep_pl: i64, rel_off: i64, rel_len: i64, rel_is_pool: i64) -> i64 {
+    pp = 0
+    for k in 0..dep_pl {
+        if pp < 4090 {
+            _pathbuf[pp] = _toml[dep_ps + k]
+            pp += 1
+        }
+    }
+    if rel_len > 0 {
+        if pp > 0 and _pathbuf[pp - 1] != 47 {
+            _pathbuf[pp] = 47
+            pp += 1
+        }
+        for k in 0..rel_len {
+            if pp < 4090 {
+                if rel_is_pool == 1 {
+                    _pathbuf[pp] = _relpool[rel_off + k]
+                } else {
+                    _pathbuf[pp] = _dirpool[rel_off + k]
+                }
+                pp += 1
+            }
+        }
+    }
+    _pathbuf[pp] = 0
+    psl = _pathbuf[0..4096]
+    return sys.slice_ptr(psl)
+}
+
+@no_alloc
+fn _hash_dep_tree(dep_idx: i64) -> i64 {
+    dep_ps = deps.path_s[dep_idx]
+    dep_pl = deps.path_l[dep_idx]
+    root_p = _build_full_path(dep_ps, dep_pl, 0, 0, 0)
+    st_sl = _stat[0..144]
+    st_ptr = sys.slice_ptr(st_sl)
+    if _lstat(root_p, st_ptr) < 0 { return 0 }
+    if (_rd_u32_stat(24) & 61440) != 16384 { return 0 }
+
+    g_rel_pos = 0
+    g_file_cnt = 0
+    g_dir_pos = 0
+    sp = 0
+    dstack.rel_off[0] = 0
+    dstack.rel_len[0] = 0
+    sp = 1
+
+    dent_sl = _dents[0..16384]
+    dent_ptr = sys.slice_ptr(dent_sl)
+
+    loop sp > 0 {
+        sp -= 1
+        cur_off = dstack.rel_off[sp]
+        cur_len = dstack.rel_len[sp]
+        dir_p = _build_full_path(dep_ps, dep_pl, cur_off, cur_len, 0)
+        dfd = sys.open(dir_p, 0, 0)
+        if dfd < 0 { continue }
+        loop 1 == 1 {
+            nr = _getdents64(dfd, dent_ptr, 16384)
+            if nr <= 0 { break }
+            dp = 0
+            loop dp < nr {
+                reclen = _rd_u16_dents(dp + 16)
+                if reclen <= 0 { break }
+                name_ptr = dent_ptr + dp + 19
+                nlen = 0
+                loop strata_common.rd_u8(name_ptr + nlen) != 0 { nlen += 1 }
+                skip = 0
+                if nlen == 1 and strata_common.rd_u8(name_ptr) == 46 { skip = 1 }
+                if nlen == 2 and strata_common.rd_u8(name_ptr) == 46 and strata_common.rd_u8(name_ptr + 1) == 46 { skip = 1 }
+                if nlen == 4 and strata_common.rd_u8(name_ptr) == 46 and strata_common.rd_u8(name_ptr + 1) == 103 and strata_common.rd_u8(name_ptr + 2) == 105 and strata_common.rd_u8(name_ptr + 3) == 116 { skip = 1 }
+                if skip == 0 {
+                    # Compose child relative path in _relbuf
+                    rlen = 0
+                    for k in 0..cur_len {
+                        _relbuf[rlen] = _dirpool[cur_off + k]
+                        rlen += 1
+                    }
+                    if rlen > 0 {
+                        _relbuf[rlen] = 47
+                        rlen += 1
+                    }
+                    for k in 0..nlen {
+                        if rlen < 4090 {
+                            _relbuf[rlen] = strata_common.rd_u8(name_ptr + k)
+                            rlen += 1
+                        }
+                    }
+                    # Build full path for lstat
+                    pp = 0
+                    for k in 0..dep_pl {
+                        _pathbuf[pp] = _toml[dep_ps + k]
+                        pp += 1
+                    }
+                    if pp > 0 and _pathbuf[pp - 1] != 47 {
+                        _pathbuf[pp] = 47
+                        pp += 1
+                    }
+                    for k in 0..rlen {
+                        _pathbuf[pp] = _relbuf[k]
+                        pp += 1
+                    }
+                    _pathbuf[pp] = 0
+                    fp_sl = _pathbuf[0..4096]
+                    if _lstat(sys.slice_ptr(fp_sl), st_ptr) == 0 {
+                        ftype = _rd_u32_stat(24) & 61440
+                        if ftype == 16384 and sp < 32 and g_dir_pos + rlen < 16380 {
+                            no = g_dir_pos
+                            for k in 0..rlen { _dirpool[no + k] = _relbuf[k] }
+                            g_dir_pos = no + rlen
+                            dstack.rel_off[sp] = no
+                            dstack.rel_len[sp] = rlen
+                            sp += 1
+                        } else if ftype == 32768 and _ends_with_core(name_ptr, nlen) == 1 and g_file_cnt < 512 and g_rel_pos + rlen < 65530 {
+                            fo = g_rel_pos
+                            for k in 0..rlen { _relpool[fo + k] = _relbuf[k] }
+                            g_rel_pos = fo + rlen
+                            fi = g_file_cnt
+                            files.rel_off[fi] = fo
+                            files.rel_len[fi] = rlen
+                            g_file_cnt = fi + 1
+                        }
+                    }
+                }
+                dp += reclen
+            }
+        }
+        sys.close(dfd)
+    }
+
+    _sort_files()
+
+    sha256.reset()
+    g_sha_prefix = 0
+    g_sha_tpos = 0
+    fb_sl = _fbuf[0..16384]
+    fb_ptr = sys.slice_ptr(fb_sl)
+
+    fi = 0
+    loop fi < g_file_cnt {
+        ro = files.rel_off[fi]
+        rl = files.rel_len[fi]
+        for k in 0..rl {
+            _sha_feed_byte(_relpool[ro + k])
+        }
+        _sha_feed_byte(0)
+        fp = _build_full_path(dep_ps, dep_pl, ro, rl, 1)
+        if _lstat(fp, st_ptr) < 0 { return 0 }
+        fsize = rd_u64(st_ptr + 48)
+        # Feed ASCII decimal byte length
+        if fsize == 0 {
+            _sha_feed_byte(48)
+        } else {
+            nv = fsize
+            nd = 0
+            loop nv > 0 {
+                _numbuf[nd] = 48 + (nv % 10)
+                nd += 1
+                nv = nv / 10
+            }
+            di = nd - 1
+            loop di >= 0 {
+                _sha_feed_byte(_numbuf[di])
+                di -= 1
+            }
+        }
+        _sha_feed_byte(0)
+        ffd = sys.open(fp, 0, 0)
+        if ffd < 0 { return 0 }
+        loop 1 == 1 {
+            r = sys.read(ffd, fb_ptr, 16384)
+            if r <= 0 { break }
+            for k in 0..r {
+                _sha_feed_byte(_fbuf[k])
+            }
+        }
+        sys.close(ffd)
+        fi += 1
+    }
+
+    t_sl = _tail[0..64]
+    sha256.finish_mem(sys.slice_ptr(t_sl), g_sha_tpos, g_sha_prefix)
+    doff = deps.dig_off[dep_idx]
+    for bi in 0..32 {
+        b = sha256.out_byte(bi)
+        _digests[doff + bi * 2] = strata_common.hex_nibble((b >> 4) & 15)
+        _digests[doff + bi * 2 + 1] = strata_common.hex_nibble(b & 15)
+    }
+    return 1
+}
+
+@no_alloc
+fn _j_toml_slice(s: i64, l: i64) {
+    for k in 0..l { strata_common.j_ch_escaped(_toml[s + k]) }
+}
+
+@no_alloc
+fn _j_digest(dep_idx: i64) {
+    doff = deps.dig_off[dep_idx]
+    for k in 0..64 { strata_common.j_ch(_digests[doff + k]) }
+}
+
+@no_alloc
+fn _emit_err(want_json: i64, msg: []u8) {
+    if want_json == 1 {
+        strata_common.j_reset()
+        strata_common.j_str("{\n  \"schema_version\": \"1.0\",\n  \"ok\": false,\n  \"command\": \"fetch\",\n  \"error\": \"")
+        strata_common.j_str_escaped(msg)
+        strata_common.j_str("\"\n}\n")
+        strata_common.j_flush(1)
+        return
+    }
+    _puts(2, "error: ")
+    _puts(2, msg)
+    _puts(2, "\n")
+}
+
+# ---------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------
+argc = os.argc()
+argv_ptr = __sys_argv_ptr()
+want_json = 0
+ai = 1
+loop ai < argc {
+    ap = rd_u64(argv_ptr + ai * 8)
+    if _cstr_eq(ap, "--json") == 1 { want_json = 1 }
+    ai += 1
+}
+
+t_path = "strata.toml"
+tfd = file_open(t_path, "r")
+if tfd < 0 {
+    _emit_err(want_json, "No strata.toml found in current directory")
+    exit(1)
+}
+t_sl = _toml[0..16384]
+t_ptr = sys.slice_ptr(t_sl)
+g_toml_len = 0
+loop g_toml_len < 16384 {
+    r = sys.read(tfd, t_ptr + g_toml_len, 16384 - g_toml_len)
+    if r <= 0 { break }
+    g_toml_len += r
+}
+sys.close(tfd)
+
+_parse_toml()
+if g_has_git == 1 {
+    # Sentinel 75 tells strata launcher to fall back to Python for git clone.
+    exit(75)
+}
+
+_sort_deps()
+
+di = 0
+loop di < g_dep_cnt {
+    if _hash_dep_tree(di) == 0 {
+        if want_json == 1 {
+            strata_common.j_reset()
+            strata_common.j_str("{\n  \"schema_version\": \"1.0\",\n  \"ok\": false,\n  \"command\": \"fetch\",\n  \"error\": \"Path dependency '")
+            _j_toml_slice(deps.name_s[di], deps.name_l[di])
+            strata_common.j_str("' not found\"\n}\n")
+            strata_common.j_flush(1)
+        } else {
+            _puts(2, "error: Path dependency not found\n")
+        }
+        exit(1)
+    }
+    sl = deps.sha_l[di]
+    if sl > 0 {
+        ss = deps.sha_s[di]
+        doff = deps.dig_off[di]
+        match_ok = 1
+        if sl != 64 { match_ok = 0 }
+        if match_ok == 1 {
+            for k in 0..64 {
+                if _toml[ss + k] != _digests[doff + k] {
+                    match_ok = 0
+                    break
+                }
+            }
+        }
+        if match_ok == 0 {
+            if want_json == 1 {
+                strata_common.j_reset()
+                strata_common.j_str("{\n  \"schema_version\": \"1.0\",\n  \"ok\": false,\n  \"command\": \"fetch\",\n  \"error\": \"SHA-256 mismatch for dependency '")
+                _j_toml_slice(deps.name_s[di], deps.name_l[di])
+                strata_common.j_str("': expected ")
+                _j_toml_slice(ss, sl)
+                strata_common.j_str(", got ")
+                _j_digest(di)
+                strata_common.j_str("\"\n}\n")
+                strata_common.j_flush(1)
+            } else {
+                _puts(2, "error: SHA-256 mismatch for dependency\n")
+            }
+            exit(1)
+        }
+    }
+    di += 1
+}
+
+# Build strata.lock JSON matching Python json.dumps(indent=2) + "\n"
+strata_common.j_reset()
+strata_common.j_str("{\n  \"schema_version\": \"1.0\",\n  \"project\": \"")
+_j_toml_slice(g_proj_s, g_proj_l)
+strata_common.j_str("\",\n  \"dependencies\": {")
+if g_dep_cnt > 0 {
+    strata_common.j_ch(10)
+    di = 0
+    loop di < g_dep_cnt {
+        strata_common.j_str("    \"")
+        _j_toml_slice(deps.name_s[di], deps.name_l[di])
+        strata_common.j_str("\": {\n      \"source\": \"path\",\n      \"path\": \"")
+        _j_toml_slice(deps.path_s[di], deps.path_l[di])
+        strata_common.j_str("\",\n      \"sha256\": \"")
+        _j_digest(di)
+        strata_common.j_str("\"\n    }")
+        if di + 1 < g_dep_cnt { strata_common.j_ch(44) }
+        strata_common.j_ch(10)
+        di += 1
+    }
+    strata_common.j_str("  }\n}\n")
+} else {
+    strata_common.j_str("}\n}\n")
+}
+lfd = file_open("strata.lock", "w")
+if lfd < 0 {
+    _emit_err(want_json, "Failed to write strata.lock")
+    exit(1)
+}
+strata_common.j_flush(lfd)
+file_close(lfd)
+
+if want_json == 1 {
+    cwd_sl = _cwd[0..4096]
+    cwd_n = _getcwd(sys.slice_ptr(cwd_sl), 4096)
+    clen = 0
+    if cwd_n > 0 {
+        loop clen < 4096 and _cwd[clen] != 0 { clen += 1 }
+    }
+    strata_common.j_reset()
+    strata_common.j_str("{\n  \"schema_version\": \"1.0\",\n  \"ok\": true,\n  \"command\": \"fetch\",\n  \"lock_file\": \"")
+    for k in 0..clen { strata_common.j_ch_escaped(_cwd[k]) }
+    strata_common.j_str("/strata.lock\",\n  \"dependencies\": {")
+    di = 0
+    loop di < g_dep_cnt {
+        if di > 0 { strata_common.j_str(", ") }
+        strata_common.j_ch(34)
+        _j_toml_slice(deps.name_s[di], deps.name_l[di])
+        strata_common.j_str("\": {\"source\": \"path\", \"path\": \"")
+        _j_toml_slice(deps.path_s[di], deps.path_l[di])
+        strata_common.j_str("\", \"sha256\": \"")
+        _j_digest(di)
+        strata_common.j_str("\"}")
+        di += 1
+    }
+    strata_common.j_str("}\n}\n")
+    strata_common.j_flush(1)
+} else {
+    strata_common.j_reset()
+    strata_common.j_str("Fetched ")
+    strata_common.j_int(g_dep_cnt)
+    strata_common.j_str(" dependencies -> strata.lock\n")
+    strata_common.j_flush(1)
+}
+exit(0)

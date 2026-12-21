@@ -733,6 +733,7 @@ exec_bin = _intern_repo_rel("build/strata-exec")
 pack_bin = _intern_repo_rel("build/strata-pack")
 doc_bin = _intern_repo_rel("build/strata-doc")
 mutate_bin = _intern_repo_rel("build/strata-mutate")
+fetch_bin = _intern_repo_rel("build/strata-fetch")
 fl_repl = _intern_str("--repl")
 fl_insp = _intern_str("--inspect")
 fl_test = _intern_str("--test")
@@ -1092,6 +1093,22 @@ if strata_common.str_eq(cmd, "mutate") == 1 and sys.access(mutate_bin, 1) == 0 a
     _wr_u64_pool(0)
     sys.execve(mutate_bin, avm, envp_ptr)
     exit(127)
+}
+
+# 0e) fetch -> native build/strata-fetch for path deps (rc=75 falls back to Python for git deps)
+if strata_common.str_eq(cmd, "fetch") == 1 and sys.access(fetch_bin, 1) == 0 {
+    _align8_pool()
+    avf = _pool_cur()
+    _wr_u64_pool(fetch_bin)
+    f_i = 2
+    loop f_i < argc {
+        fp = rd_u64(argv_ptr + f_i * 8)
+        if _cstr_eq(fp, "--native") == 0 { _wr_u64_pool(fp) }
+        f_i += 1
+    }
+    _wr_u64_pool(0)
+    frc = _spawn_argv(fetch_bin, avf, envp_ptr)
+    if frc != 75 { exit(frc) }
 }
 
 # 1) repl -> native build/stratac --repl
