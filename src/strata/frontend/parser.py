@@ -1262,7 +1262,7 @@ class _Parser:
 
     def parse_multiplicative(self) -> dict[str, Any]:
         left = self.parse_unary()
-        while self.peek().kind in ("STAR", "SLASH"):
+        while self.peek().kind in ("STAR", "SLASH", "PERCENT"):
             op_tok = self.advance()
             right = self.parse_unary()
             left = {

@@ -28,6 +28,17 @@ def _eval_const_expr(expr: dict[str, Any], consts: dict[str, int]) -> int:
             return l * r
         if op == "/":
             return int(l / r)
+        if op == "%":
+            if r == 0:
+                raise TypeCheckError(
+                    "Modulo by zero in const initializer",
+                    span=Span.from_dict(expr["span"]),
+                    layer="core4",
+                )
+            q = abs(l) // abs(r)
+            if (l < 0) ^ (r < 0):
+                q = -q
+            return l - q * r
         if op == "&":
             return l & r
         if op == "|":

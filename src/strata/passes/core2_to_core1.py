@@ -69,7 +69,7 @@ _INVERT_F64_CMP: dict[str, str] = {
 def _has_div(expr: dict[str, Any]) -> bool:
     kind = expr["node"]
     if kind == "BinOp":
-        return expr["op"] == "/" or _has_div(expr["left"]) or _has_div(expr["right"])
+        return expr["op"] in ("/", "%") or _has_div(expr["left"]) or _has_div(expr["right"])
     if kind == "UnaryOp":
         return _has_div(expr["operand"])
     if kind == "CmpOp":
@@ -1579,6 +1579,8 @@ def _emit_expr(
 
         op = expr["op"]
         if expr.get("type") == "f64":
+            if op == "%":
+                raise LayerBoundaryError("Modulo '%' is only supported for integer types", layer="core1")
             instructions.extend(
                 [
                     {"node": "MovToXmm", "layer": "core1", "xmm": 0, "src": target_reg, "span": span, "tags": copy_tags(tags)},
@@ -1607,6 +1609,15 @@ def _emit_expr(
                     {"node": "Cqo", "layer": "core1", "span": copy_span(span), "tags": copy_tags(tags)},
                     {"node": "IdivReg", "layer": "core1", "src": rhs_reg, "span": copy_span(span), "tags": copy_tags(tags)},
                     {"node": "MovReg", "layer": "core1", "dst": target_reg, "src": "rax", "span": copy_span(span), "tags": copy_tags(tags)},
+                ]
+            )
+        elif op == "%":
+            instructions.extend(
+                [
+                    {"node": "MovReg", "layer": "core1", "dst": "rax", "src": target_reg, "span": span, "tags": copy_tags(tags)},
+                    {"node": "Cqo", "layer": "core1", "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "IdivReg", "layer": "core1", "src": rhs_reg, "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "MovReg", "layer": "core1", "dst": target_reg, "src": "rdx", "span": copy_span(span), "tags": copy_tags(tags)},
                 ]
             )
         elif op == "&":
