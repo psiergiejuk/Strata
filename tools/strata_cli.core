@@ -363,6 +363,26 @@ fn _dev_fnv_hex_u64(v: i64) {
     }
 }
 
+buf _dev_pipe[16]
+buf _dev_st[16]
+buf _dev_err_buf[1024]
+
+fn _dev_rd32(addr: i64) -> i64 {
+    return strata_common.rd_u8(addr) | (strata_common.rd_u8(addr + 1) << 8) | (strata_common.rd_u8(addr + 2) << 16) | (strata_common.rd_u8(addr + 3) << 24)
+}
+
+fn _dev_is_id_ch(c: i64) -> i64 {
+    if c >= 97 and c <= 122 { return 1 }
+    if c >= 65 and c <= 90 { return 1 }
+    if c >= 48 and c <= 57 { return 1 }
+    if c == 95 or c == 46 { return 1 }
+    return 0
+}
+
+fn _dev_emit_span_esc(ptr: i64, n: i64) {
+    for i in 0..n { strata_common.j_ch_escaped(strata_common.rd_u8(ptr + i)) }
+}
+
 fn _dev_open_ring(path_ptr: i64) -> i64 {
     fd = sys.open(path_ptr, 0, 0)
     if fd < 0 { return 0 }
@@ -1146,6 +1166,286 @@ if strata_common.str_eq(cmd, "dev") == 1 {
     if dsub != 0 and _cstr_eq(dsub, "replay") == 1 { d_is_replay = 1 }
     d_is_agent = 0
     if dsub != 0 and _cstr_eq(dsub, "agent") == 1 { d_is_agent = 1 }
+    d_is_api = 0
+    if dsub != 0 and _cstr_eq(dsub, "api") == 1 { d_is_api = 1 }
+    d_is_project = 0
+    if dsub != 0 and _cstr_eq(dsub, "project") == 1 { d_is_project = 1 }
+    d_is_check = 0
+    if dsub != 0 and _cstr_eq(dsub, "check") == 1 { d_is_check = 1 }
+    if d_is_api == 1 {
+        _puts(1, "{\"schema_version\":\"1.0\",\"engine\":\"native\",\"api\":\"strata.dev\",\"endpoints\":[{\"cmd\":\"dev status\",\"kind\":\"project\",\"zero_python\":true},{\"cmd\":\"dev project\",\"kind\":\"symbol_index\",\"zero_python\":true},{\"cmd\":\"dev check\",\"kind\":\"diagnostics\",\"zero_python\":true},{\"cmd\":\"dev events\",\"kind\":\"telemetry_ring\",\"zero_python\":true},{\"cmd\":\"dev replay\",\"kind\":\"checkpoints\",\"zero_python\":true},{\"cmd\":\"dev agent\",\"kind\":\"agent_protocol\",\"zero_python\":true}]}\n")
+        exit(0)
+    }
+    if d_is_project == 1 {
+        d_json = 0
+        d_target = 0
+        di = 3
+        loop di < argc {
+            dap = rd_u64(argv_ptr + di * 8)
+            if _cstr_eq(dap, "--json") == 1 {
+                d_json = 1
+            } else if strata_common.rd_u8(dap) != 45 {
+                d_target = dap
+            }
+            di += 1
+        }
+        if d_target == 0 {
+            d_toml = _load_toml()
+            if d_toml == 1 and t_entry_len > 0 {
+                d_target = _pool_cur()
+                for j in 0..t_entry_len { _pb_ch(_t_entry[j]) }
+                _pb_ch(0)
+            }
+        }
+        if d_target == 0 {
+            _puts(2, "error: strata dev project requires a .core file or strata.toml entry\n")
+            exit(1)
+        }
+        dfd = sys.open(d_target, 0, 0)
+        if dfd < 0 {
+            _puts(2, "error: cannot open source file\n")
+            exit(1)
+        }
+        dfsz = sys.lseek(dfd, 0, 2)
+        dbase = 0
+        if dfsz > 0 { dbase = sys.mmap(0, dfsz, 1, 1, dfd, 0) }
+        sys.close(dfd)
+        dh = -3750763034362895579
+        dprime = 1099511628211
+        n_fn = 0
+        n_tbl = 0
+        n_buf = 0
+        n_str = 0
+        n_imp = 0
+        n_tst = 0
+        n_lines = 1
+        first_sym = 1
+        if d_json == 1 {
+            strata_common.j_reset()
+            strata_common.j_str("{\"schema_version\":\"1.0\",\"ok\":true,\"command\":\"dev\",\"action\":\"project\",\"engine\":\"native\",\"entry\":\"")
+            _dev_emit_span_esc(d_target, _cstr_len(d_target))
+            strata_common.j_str("\",\"bytes\":")
+            strata_common.j_int(dfsz)
+            strata_common.j_str(",\"symbols\":[")
+            strata_common.j_flush(1)
+        }
+        if dbase != 0 and not (dbase < 0 and dbase > -4096) {
+            dpos = 0
+            loop dpos < dfsz {
+                ls = dpos
+                cur_line = n_lines
+                loop dpos < dfsz and strata_common.rd_u8(dbase + dpos) != 10 {
+                    dh = (dh ^ strata_common.rd_u8(dbase + dpos)) * dprime
+                    dpos += 1
+                }
+                le = dpos
+                if dpos < dfsz {
+                    dh = (dh ^ 10) * dprime
+                    dpos += 1
+                    n_lines += 1
+                }
+                ts = ls
+                loop ts < le and (strata_common.rd_u8(dbase + ts) == 32 or strata_common.rd_u8(dbase + ts) == 9) { ts += 1 }
+                # Skip @no_alloc prefix on single-line declarations
+                if _dev_match_import(dbase + ts, le - ts, "@no_alloc") == 1 {
+                    ts += 9
+                    loop ts < le and (strata_common.rd_u8(dbase + ts) == 32 or strata_common.rd_u8(dbase + ts) == 9) { ts += 1 }
+                }
+                skind = 0
+                noff = 0
+                if _dev_match_import(dbase + ts, le - ts, "fn") == 1 {
+                    skind = 1
+                    noff = 2
+                    n_fn += 1
+                } else if _dev_match_import(dbase + ts, le - ts, "table") == 1 {
+                    skind = 2
+                    noff = 5
+                    n_tbl += 1
+                } else if _dev_match_import(dbase + ts, le - ts, "buf") == 1 {
+                    skind = 3
+                    noff = 3
+                    n_buf += 1
+                } else if _dev_match_import(dbase + ts, le - ts, "struct") == 1 {
+                    skind = 4
+                    noff = 6
+                    n_str += 1
+                } else if _dev_match_import(dbase + ts, le - ts, "import") == 1 {
+                    skind = 5
+                    noff = 6
+                    n_imp += 1
+                } else if _dev_match_import(dbase + ts, le - ts, "test") == 1 {
+                    skind = 6
+                    noff = 4
+                    n_tst += 1
+                }
+                if skind > 0 {
+                    ns = ts + noff
+                    loop ns < le and (strata_common.rd_u8(dbase + ns) == 32 or strata_common.rd_u8(dbase + ns) == 9) { ns += 1 }
+                    ne = ns
+                    if skind == 6 and ns < le and strata_common.rd_u8(dbase + ns) == 34 {
+                        ns += 1
+                        ne = ns
+                        loop ne < le and strata_common.rd_u8(dbase + ne) != 34 { ne += 1 }
+                    } else {
+                        loop ne < le and _dev_is_id_ch(strata_common.rd_u8(dbase + ne)) == 1 { ne += 1 }
+                    }
+                    if ne > ns {
+                        strata_common.j_reset()
+                        if d_json == 1 {
+                            if first_sym == 0 { strata_common.j_ch(44) }
+                            first_sym = 0
+                            strata_common.j_str("{\"kind\":\"")
+                            if skind == 1 { strata_common.j_str("fn") }
+                            if skind == 2 { strata_common.j_str("table") }
+                            if skind == 3 { strata_common.j_str("buf") }
+                            if skind == 4 { strata_common.j_str("struct") }
+                            if skind == 5 { strata_common.j_str("import") }
+                            if skind == 6 { strata_common.j_str("test") }
+                            strata_common.j_str("\",\"name\":\"")
+                            _dev_emit_span_esc(dbase + ns, ne - ns)
+                            strata_common.j_str("\",\"line\":")
+                            strata_common.j_int(cur_line)
+                            strata_common.j_ch(125)
+                        } else {
+                            if skind == 1 { strata_common.j_str("fn     ") }
+                            if skind == 2 { strata_common.j_str("table  ") }
+                            if skind == 3 { strata_common.j_str("buf    ") }
+                            if skind == 4 { strata_common.j_str("struct ") }
+                            if skind == 5 { strata_common.j_str("import ") }
+                            if skind == 6 { strata_common.j_str("test   ") }
+                            strata_common.j_ch(76)
+                            strata_common.j_int(cur_line)
+                            strata_common.j_ch(32)
+                            _dev_emit_span_esc(dbase + ns, ne - ns)
+                            strata_common.j_ch(10)
+                        }
+                        strata_common.j_flush(1)
+                    }
+                }
+            }
+            sys.munmap(dbase, dfsz)
+        }
+        strata_common.j_reset()
+        if d_json == 1 {
+            strata_common.j_str("],\"build_id\":\"")
+            _dev_fnv_hex_u64(dh)
+            strata_common.j_str("\",\"counts\":{\"functions\":")
+            strata_common.j_int(n_fn)
+            strata_common.j_str(",\"tables\":")
+            strata_common.j_int(n_tbl)
+            strata_common.j_str(",\"buffers\":")
+            strata_common.j_int(n_buf)
+            strata_common.j_str(",\"structs\":")
+            strata_common.j_int(n_str)
+            strata_common.j_str(",\"imports\":")
+            strata_common.j_int(n_imp)
+            strata_common.j_str(",\"tests\":")
+            strata_common.j_int(n_tst)
+            strata_common.j_str("}}\n")
+        } else {
+            strata_common.j_str("Build ID: ")
+            _dev_fnv_hex_u64(dh)
+            strata_common.j_str(" | fn=")
+            strata_common.j_int(n_fn)
+            strata_common.j_str(" table=")
+            strata_common.j_int(n_tbl)
+            strata_common.j_str(" buf=")
+            strata_common.j_int(n_buf)
+            strata_common.j_str(" import=")
+            strata_common.j_int(n_imp)
+            strata_common.j_str(" test=")
+            strata_common.j_int(n_tst)
+            strata_common.j_ch(10)
+        }
+        strata_common.j_flush(1)
+        exit(0)
+    }
+    if d_is_check == 1 {
+        d_json = 0
+        d_target = 0
+        di = 3
+        loop di < argc {
+            dap = rd_u64(argv_ptr + di * 8)
+            if _cstr_eq(dap, "--json") == 1 {
+                d_json = 1
+            } else if strata_common.rd_u8(dap) != 45 {
+                d_target = dap
+            }
+            di += 1
+        }
+        if d_target == 0 {
+            d_toml = _load_toml()
+            if d_toml == 1 and t_entry_len > 0 {
+                d_target = _pool_cur()
+                for j in 0..t_entry_len { _pb_ch(_t_entry[j]) }
+                _pb_ch(0)
+            }
+        }
+        if d_target == 0 {
+            _puts(2, "error: strata dev check requires a .core file or strata.toml entry\n")
+            exit(1)
+        }
+        psl = _dev_pipe[0..16]
+        pp = sys.slice_ptr(psl)
+        if sys.pipe(pp) != 0 {
+            _puts(2, "error: pipe failed\n")
+            exit(1)
+        }
+        rd_fd = _dev_rd32(pp)
+        wr_fd = _dev_rd32(pp + 4)
+        cpid = sys.fork()
+        if cpid == 0 {
+            sys.close(rd_fd)
+            sys.dup2(wr_fd, 1)
+            sys.dup2(wr_fd, 2)
+            sys.close(wr_fd)
+            _align8_pool()
+            av = _pool_cur()
+            _wr_u64_pool(stratac_bin)
+            _wr_u64_pool(fl_check)
+            _wr_u64_pool(d_target)
+            _wr_u64_pool(0)
+            sys.execve(stratac_bin, av, envp_ptr)
+            exit(127)
+        }
+        sys.close(wr_fd)
+        esl = _dev_err_buf[0..1024]
+        ep = sys.slice_ptr(esl)
+        tot = 0
+        loop tot < 1020 {
+            nr = sys.read(rd_fd, ep + tot, 1020 - tot)
+            if nr <= 0 { break }
+            tot += nr
+        }
+        sys.close(rd_fd)
+        mlen = 0
+        loop mlen < tot and strata_common.rd_u8(ep + mlen) != 10 { mlen += 1 }
+        ssl = _dev_st[0..16]
+        sp = sys.slice_ptr(ssl)
+        sys.wait4(cpid, sp, 0, 0)
+        rc = (_dev_rd32(sp) >> 8) & 255
+        strata_common.j_reset()
+        if d_json == 1 {
+            if rc == 0 {
+                strata_common.j_str("{\"schema_version\":\"1.0\",\"ok\":true,\"command\":\"dev\",\"action\":\"check\",\"engine\":\"native\",\"compiler\":\"stratac-stage2\",\"file\":\"")
+                _dev_emit_span_esc(d_target, _cstr_len(d_target))
+                strata_common.j_str("\",\"summary\":\"")
+                _dev_emit_span_esc(ep, mlen)
+                strata_common.j_str("\",\"diagnostics\":[]}\n")
+            } else {
+                strata_common.j_str("{\"schema_version\":\"1.0\",\"ok\":false,\"command\":\"dev\",\"action\":\"check\",\"engine\":\"native\",\"compiler\":\"stratac-stage2\",\"diagnostics\":[{\"severity\":\"error\",\"code\":\"E2001\",\"message\":\"")
+                _dev_emit_span_esc(ep, mlen)
+                strata_common.j_str("\",\"location\":{\"file\":\"")
+                _dev_emit_span_esc(d_target, _cstr_len(d_target))
+                strata_common.j_str("\",\"line\":0,\"column\":0},\"layer\":\"stage2\",\"related\":[],\"suggestions\":[\"Inspect imports, member access, or run 'strata check' via Stage 0 for source span\"]}]}\n")
+            }
+        } else {
+            for k in 0..tot { strata_common.j_ch(strata_common.rd_u8(ep + k)) }
+            if tot == 0 or strata_common.rd_u8(ep + tot - 1) != 10 { strata_common.j_ch(10) }
+        }
+        strata_common.j_flush(1)
+        exit(rc)
+    }
     if d_is_status == 1 {
         d_json = 0
         d_target = 0

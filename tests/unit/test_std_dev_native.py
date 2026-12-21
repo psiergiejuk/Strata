@@ -140,3 +140,47 @@ def test_std_dev_ring_wrap_reports_dropped(tmp_path: Path) -> None:
     assert ag_sum["retained"] == 8
     assert ag_sum["dropped"] == 12
     assert ag_sum["total_emitted"] == 20
+
+
+def test_dev_api_project_and_unified_check(tmp_path: Path) -> None:
+    good = tmp_path / "good.core"
+    good.write_text(
+        "import std.dev\n"
+        "buf _b[64]\n"
+        "table t[8] { x: i64, y: i64 }\n"
+        "@no_alloc fn add(a: i64, b: i64) -> i64 { return a + b }\n"
+        "print(add(2, 3))\n"
+        'test "add works" {\n'
+        "    assert(add(1, 2) == 3)\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    api = json.loads(subprocess.check_output([str(STRATA_BIN), "dev", "api"], text=True))
+    assert api["engine"] == "native"
+    cmds = {e["cmd"] for e in api["endpoints"]}
+    assert {"dev status", "dev project", "dev check", "dev events", "dev replay", "dev agent"}.issubset(cmds)
+
+    proj = json.loads(subprocess.check_output([str(STRATA_BIN), "dev", "project", str(good), "--json"], text=True))
+    assert proj["ok"] is True and proj["engine"] == "native"
+    assert proj["counts"]["functions"] == 1
+    assert proj["counts"]["tables"] == 1
+    assert proj["counts"]["buffers"] == 1
+    assert proj["counts"]["imports"] == 1
+    assert proj["counts"]["tests"] == 1
+    assert any(s["kind"] == "fn" and s["name"] == "add" and s["line"] == 4 for s in proj["symbols"])
+
+    chk_ok = subprocess.run([str(STRATA_BIN), "dev", "check", str(good), "--json"], capture_output=True, text=True)
+    assert chk_ok.returncode == 0, chk_ok.stderr
+    ok_j = json.loads(chk_ok.stdout)
+    assert ok_j["ok"] is True and ok_j["diagnostics"] == []
+
+    bad = tmp_path / "bad.core"
+    bad.write_text("import does.not.exist\n", encoding="utf-8")
+    chk_bad = subprocess.run([str(STRATA_BIN), "dev", "check", str(bad), "--json"], capture_output=True, text=True)
+    assert chk_bad.returncode == 1
+    bad_j = json.loads(chk_bad.stdout)
+    assert bad_j["ok"] is False
+    d0 = bad_j["diagnostics"][0]
+    assert d0["severity"] == "error" and d0["code"] == "E2001" and d0["layer"] == "stage2"
+    assert d0["location"]["file"] == str(bad)
+
