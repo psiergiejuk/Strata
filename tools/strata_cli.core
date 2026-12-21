@@ -383,6 +383,519 @@ fn _dev_emit_span_esc(ptr: i64, n: i64) {
     for i in 0..n { strata_common.j_ch_escaped(strata_common.rd_u8(ptr + i)) }
 }
 
+# ---------------------------------------------------------------------------
+# Native zero-Python Process Control Center (`strata dev proc ...`)
+# Uses setsid() process groups, /proc/<pid>/{stat,status,environ}, and
+# session descriptors in /tmp/strata-dev-sessions (0700 / files 0600).
+# ---------------------------------------------------------------------------
+
+buf _dp_buf[4096]
+buf _dp_stat[2048]
+buf _dp_status[4096]
+buf _dp_dents[8192]
+buf _dp_path[256]
+buf _dp_logp[256]
+buf _dp_proc[64]
+buf _dp_sid[64]
+buf _dp_bin[512]
+buf _dp_prev[512]
+buf _dp_prof[32]
+buf _dp_out[2048]
+buf _dp_tail[512]
+var g_dp_pid, g_dp_pgid, g_dp_ticks, g_dp_started, g_dp_bin_len, g_dp_prev_len, g_dp_prof_len, g_dp_log_len, g_dp_sid_len: i64
+var g_dp_st_ch, g_dp_cur_ticks, g_dp_rss_kb, g_dp_threads, g_dp_utime, g_dp_stime: i64
+
+fn _dp_bptr(b_id: i64) -> i64 {
+    if b_id == 0 {
+        s = _dp_buf[0..4096]
+        return sys.slice_ptr(s)
+    }
+    if b_id == 1 {
+        s = _dp_stat[0..2048]
+        return sys.slice_ptr(s)
+    }
+    if b_id == 2 {
+        s = _dp_status[0..4096]
+        return sys.slice_ptr(s)
+    }
+    if b_id == 3 {
+        s = _dp_path[0..256]
+        return sys.slice_ptr(s)
+    }
+    if b_id == 4 {
+        s = _dp_logp[0..256]
+        return sys.slice_ptr(s)
+    }
+    if b_id == 5 {
+        s = _dp_proc[0..64]
+        return sys.slice_ptr(s)
+    }
+    if b_id == 6 {
+        s = _dp_sid[0..64]
+        return sys.slice_ptr(s)
+    }
+    if b_id == 7 {
+        s = _dp_bin[0..512]
+        return sys.slice_ptr(s)
+    }
+    if b_id == 8 {
+        s = _dp_prev[0..512]
+        return sys.slice_ptr(s)
+    }
+    if b_id == 9 {
+        s = _dp_prof[0..32]
+        return sys.slice_ptr(s)
+    }
+    if b_id == 10 {
+        s = _dp_out[0..2048]
+        return sys.slice_ptr(s)
+    }
+    if b_id == 11 {
+        s = _dp_tail[0..512]
+        return sys.slice_ptr(s)
+    }
+    s = _dp_dents[0..8192]
+    return sys.slice_ptr(s)
+}
+
+fn _dp_valid_sid(ptr: i64) -> i64 {
+    if ptr == 0 { return 0 }
+    n = 0
+    loop strata_common.rd_u8(ptr + n) != 0 {
+        c = strata_common.rd_u8(ptr + n)
+        ok = 0
+        if c >= 97 and c <= 122 { ok = 1 }
+        if c >= 65 and c <= 90 { ok = 1 }
+        if c >= 48 and c <= 57 { ok = 1 }
+        if c == 95 or c == 45 { ok = 1 }
+        if ok == 0 { return 0 }
+        n += 1
+        if n > 48 { return 0 }
+    }
+    if n == 0 { return 0 }
+    return 1
+}
+
+fn _dp_parse_i64_mem(ptr: i64, maxn: i64) -> i64 {
+    v = 0
+    i = 0
+    loop i < maxn {
+        c = strata_common.rd_u8(ptr + i)
+        if c < 48 or c > 57 { break }
+        v = v * 10 + (c - 48)
+        i += 1
+    }
+    return v
+}
+
+fn _dp_put_dec_out(pos: i64, val: i64) -> i64 {
+    if val == 0 {
+        _dp_out[pos] = 48
+        return pos + 1
+    }
+    n = val
+    if n < 0 {
+        _dp_out[pos] = 45
+        pos += 1
+        n = 0 - n
+    }
+    t0 = 0
+    loop n > 0 and t0 < 22 {
+        _st_digits[t0] = 48 + (n % 10)
+        n = n / 10
+        t0 += 1
+    }
+    loop t0 > 0 {
+        t0 -= 1
+        _dp_out[pos] = _st_digits[t0]
+        pos += 1
+    }
+    return pos
+}
+
+fn _dp_put_lit_out(pos: i64, s: []u8) -> i64 {
+    for i in 0..s.len {
+        _dp_out[pos + i] = s[i]
+    }
+    return pos + s.len
+}
+
+fn _dp_put_mem_out(pos: i64, src_p: i64, n: i64) -> i64 {
+    for i in 0..n {
+        _dp_out[pos + i] = strata_common.rd_u8(src_p + i)
+    }
+    return pos + n
+}
+
+fn _dp_put_lit_path(pos: i64, s: []u8) -> i64 {
+    for i in 0..s.len { _dp_path[pos + i] = s[i] }
+    return pos + s.len
+}
+
+fn _dp_put_lit_logp(pos: i64, s: []u8) -> i64 {
+    for i in 0..s.len { _dp_logp[pos + i] = s[i] }
+    return pos + s.len
+}
+
+fn _dp_put_lit_proc(pos: i64, s: []u8) -> i64 {
+    for i in 0..s.len { _dp_proc[pos + i] = s[i] }
+    return pos + s.len
+}
+
+fn _dp_put_dec_proc(pos: i64, val: i64) -> i64 {
+    if val == 0 {
+        _dp_proc[pos] = 48
+        return pos + 1
+    }
+    n = val
+    t0 = 0
+    loop n > 0 and t0 < 20 {
+        _st_digits[t0] = 48 + (n % 10)
+        n = n / 10
+        t0 += 1
+    }
+    loop t0 > 0 {
+        t0 -= 1
+        _dp_proc[pos] = _st_digits[t0]
+        pos += 1
+    }
+    return pos
+}
+
+fn _dp_ensure_dir() -> i64 {
+    dp = _intern_str("/tmp/strata-dev-sessions")
+    sys.mkdir(dp, 448)
+    sys.chmod(dp, 448)
+    return 0
+}
+
+fn _dp_make_ses_path(sid_ptr: i64, sid_len: i64) -> i64 {
+    p = _dp_put_lit_path(0, "/tmp/strata-dev-sessions/")
+    for i in 0..sid_len { _dp_path[p + i] = strata_common.rd_u8(sid_ptr + i) }
+    p += sid_len
+    p = _dp_put_lit_path(p, ".ses")
+    _dp_path[p] = 0
+    return _dp_bptr(3)
+}
+
+fn _dp_make_log_path(sid_ptr: i64, sid_len: i64) -> i64 {
+    p = _dp_put_lit_logp(0, "/tmp/strata-dev-sessions/")
+    for i in 0..sid_len { _dp_logp[p + i] = strata_common.rd_u8(sid_ptr + i) }
+    p += sid_len
+    p = _dp_put_lit_logp(p, ".log")
+    _dp_logp[p] = 0
+    g_dp_log_len = p
+    return _dp_bptr(4)
+}
+
+fn _dp_make_proc_file(pid: i64, suffix: []u8) -> i64 {
+    p = _dp_put_lit_proc(0, "/proc/")
+    p = _dp_put_dec_proc(p, pid)
+    p = _dp_put_lit_proc(p, suffix)
+    _dp_proc[p] = 0
+    return _dp_bptr(5)
+}
+
+# Hard kernel boundary check for --protect binaries (PR_SET_DUMPABLE=0):
+# Same-UID open("/proc/<pid>/environ", O_RDONLY) fails with EACCES.
+fn _dp_is_dumpable(pid: i64) -> i64 {
+    ep = _dp_make_proc_file(pid, "/environ")
+    fd = sys.open(ep, 0, 0)
+    if fd < 0 { return 0 }
+    sys.close(fd)
+    return 1
+}
+
+# Reads /proc/<pid>/stat and /proc/<pid>/status.
+# Returns 1 if alive/readable, 0 if missing/exited.
+fn _dp_read_proc(pid: i64) -> i64 {
+    g_dp_st_ch = 0
+    g_dp_cur_ticks = 0
+    g_dp_rss_kb = 0
+    g_dp_threads = 0
+    g_dp_utime = 0
+    g_dp_stime = 0
+    if pid <= 1 { return 0 }
+    sp = _dp_make_proc_file(pid, "/stat")
+    fd = sys.open(sp, 0, 0)
+    if fd < 0 { return 0 }
+    bp = _dp_bptr(1)
+    n = sys.read(fd, bp, 2000)
+    sys.close(fd)
+    if n <= 0 { return 0 }
+    # Find last ')' so process names containing spaces or ')' parse cleanly
+    rp = -1
+    for i in 0..n {
+        if strata_common.rd_u8(bp + i) == 41 { rp = i }
+    }
+    if rp < 0 or rp + 2 >= n { return 0 }
+    g_dp_st_ch = strata_common.rd_u8(bp + rp + 2)
+    # After ") ", field #3 is state (idx 0); utime=#14 (11), stime=#15 (12), starttime=#22 (19)
+    pos = rp + 2
+    fld = 0
+    loop pos < n {
+        fs = pos
+        loop pos < n and strata_common.rd_u8(bp + pos) != 32 and strata_common.rd_u8(bp + pos) != 10 { pos += 1 }
+        if fld == 11 { g_dp_utime = _dp_parse_i64_mem(bp + fs, pos - fs) }
+        if fld == 12 { g_dp_stime = _dp_parse_i64_mem(bp + fs, pos - fs) }
+        if fld == 19 {
+            g_dp_cur_ticks = _dp_parse_i64_mem(bp + fs, pos - fs)
+            break
+        }
+        fld += 1
+        loop pos < n and strata_common.rd_u8(bp + pos) == 32 { pos += 1 }
+    }
+    # Read VmRSS (kB) and Threads from /proc/<pid>/status
+    stp = _dp_make_proc_file(pid, "/status")
+    sfd = sys.open(stp, 0, 0)
+    if sfd >= 0 {
+        sbp = _dp_bptr(2)
+        sn = sys.read(sfd, sbp, 4000)
+        sys.close(sfd)
+        spos = 0
+        loop spos < sn {
+            ls = spos
+            loop spos < sn and strata_common.rd_u8(sbp + spos) != 10 { spos += 1 }
+            le = spos
+            if spos < sn { spos += 1 }
+            if _dev_match_import(sbp + ls, le - ls, "VmRSS:") == 1 {
+                q = ls + 6
+                loop q < le and (strata_common.rd_u8(sbp + q) == 32 or strata_common.rd_u8(sbp + q) == 9) { q += 1 }
+                g_dp_rss_kb = _dp_parse_i64_mem(sbp + q, le - q)
+            }
+            if _dev_match_import(sbp + ls, le - ls, "Threads:") == 1 {
+                q = ls + 8
+                loop q < le and (strata_common.rd_u8(sbp + q) == 32 or strata_common.rd_u8(sbp + q) == 9) { q += 1 }
+                g_dp_threads = _dp_parse_i64_mem(sbp + q, le - q)
+            }
+        }
+    }
+    return 1
+}
+
+fn _dp_emit_state_name(is_alive: i64, st_ch: i64, ticks_ok: i64) {
+    if is_alive == 0 or ticks_ok == 0 {
+        strata_common.j_str("EXITED")
+    } else if st_ch == 84 or st_ch == 116 {
+        strata_common.j_str("PAUSED")
+    } else if st_ch == 90 or st_ch == 88 {
+        strata_common.j_str("EXITED")
+    } else {
+        strata_common.j_str("RUNNING")
+    }
+}
+
+fn _dp_save_session(sid_ptr: i64, sid_len: i64, pid: i64, pgid: i64, ticks: i64, started_s: i64, bin_p: i64, bin_l: i64, prev_p: i64, prev_l: i64, prof_p: i64, prof_l: i64) -> i64 {
+    _dp_ensure_dir()
+    sp = _dp_make_ses_path(sid_ptr, sid_len)
+    pos = _dp_put_lit_out(0, "pid=")
+    pos = _dp_put_dec_out(pos, pid)
+    _dp_out[pos] = 10
+    pos += 1
+    pos = _dp_put_lit_out(pos, "pgid=")
+    pos = _dp_put_dec_out(pos, pgid)
+    _dp_out[pos] = 10
+    pos += 1
+    pos = _dp_put_lit_out(pos, "ticks=")
+    pos = _dp_put_dec_out(pos, ticks)
+    _dp_out[pos] = 10
+    pos += 1
+    pos = _dp_put_lit_out(pos, "started=")
+    pos = _dp_put_dec_out(pos, started_s)
+    _dp_out[pos] = 10
+    pos += 1
+    pos = _dp_put_lit_out(pos, "bin=")
+    pos = _dp_put_mem_out(pos, bin_p, bin_l)
+    _dp_out[pos] = 10
+    pos += 1
+    pos = _dp_put_lit_out(pos, "prev=")
+    pos = _dp_put_mem_out(pos, prev_p, prev_l)
+    _dp_out[pos] = 10
+    pos += 1
+    pos = _dp_put_lit_out(pos, "profile=")
+    pos = _dp_put_mem_out(pos, prof_p, prof_l)
+    _dp_out[pos] = 10
+    pos += 1
+    fd = sys.open(sp, 577, 384)
+    if fd < 0 { return -1 }
+    sys.write(fd, _dp_bptr(10), pos)
+    sys.close(fd)
+    return 0
+}
+
+fn _dp_load_session(sid_ptr: i64, sid_len: i64) -> i64 {
+    g_dp_pid = 0
+    g_dp_pgid = 0
+    g_dp_ticks = 0
+    g_dp_started = 0
+    g_dp_bin_len = 0
+    g_dp_prev_len = 0
+    g_dp_prof_len = 0
+    g_dp_sid_len = sid_len
+    for i in 0..sid_len { _dp_sid[i] = strata_common.rd_u8(sid_ptr + i) }
+    _dp_sid[sid_len] = 0
+    sp = _dp_make_ses_path(sid_ptr, sid_len)
+    fd = sys.open(sp, 0, 0)
+    if fd < 0 { return 0 }
+    bp = _dp_bptr(0)
+    n = sys.read(fd, bp, 4000)
+    sys.close(fd)
+    if n <= 0 { return 0 }
+    pos = 0
+    loop pos < n {
+        ls = pos
+        loop pos < n and strata_common.rd_u8(bp + pos) != 10 { pos += 1 }
+        le = pos
+        if pos < n { pos += 1 }
+        if le - ls >= 4 and strata_common.rd_u8(bp + ls) == 112 and strata_common.rd_u8(bp + ls + 1) == 105 and strata_common.rd_u8(bp + ls + 2) == 100 and strata_common.rd_u8(bp + ls + 3) == 61 {
+            g_dp_pid = _dp_parse_i64_mem(bp + ls + 4, le - ls - 4)
+        } else if le - ls >= 5 and strata_common.rd_u8(bp + ls) == 112 and strata_common.rd_u8(bp + ls + 1) == 103 and strata_common.rd_u8(bp + ls + 2) == 105 and strata_common.rd_u8(bp + ls + 3) == 100 and strata_common.rd_u8(bp + ls + 4) == 61 {
+            g_dp_pgid = _dp_parse_i64_mem(bp + ls + 5, le - ls - 5)
+        } else if le - ls >= 6 and strata_common.rd_u8(bp + ls) == 116 and strata_common.rd_u8(bp + ls + 1) == 105 and strata_common.rd_u8(bp + ls + 2) == 99 and strata_common.rd_u8(bp + ls + 5) == 61 {
+            g_dp_ticks = _dp_parse_i64_mem(bp + ls + 6, le - ls - 6)
+        } else if le - ls >= 8 and strata_common.rd_u8(bp + ls) == 115 and strata_common.rd_u8(bp + ls + 1) == 116 and strata_common.rd_u8(bp + ls + 7) == 61 {
+            g_dp_started = _dp_parse_i64_mem(bp + ls + 8, le - ls - 8)
+        } else if le - ls >= 4 and strata_common.rd_u8(bp + ls) == 98 and strata_common.rd_u8(bp + ls + 1) == 105 and strata_common.rd_u8(bp + ls + 2) == 110 and strata_common.rd_u8(bp + ls + 3) == 61 {
+            bl = le - ls - 4
+            if bl > 500 { bl = 500 }
+            for k in 0..bl { _dp_bin[k] = strata_common.rd_u8(bp + ls + 4 + k) }
+            _dp_bin[bl] = 0
+            g_dp_bin_len = bl
+        } else if le - ls >= 5 and strata_common.rd_u8(bp + ls) == 112 and strata_common.rd_u8(bp + ls + 1) == 114 and strata_common.rd_u8(bp + ls + 2) == 101 and strata_common.rd_u8(bp + ls + 4) == 61 {
+            pl = le - ls - 5
+            if pl > 500 { pl = 500 }
+            for k in 0..pl { _dp_prev[k] = strata_common.rd_u8(bp + ls + 5 + k) }
+            _dp_prev[pl] = 0
+            g_dp_prev_len = pl
+        } else if le - ls >= 8 and strata_common.rd_u8(bp + ls) == 112 and strata_common.rd_u8(bp + ls + 1) == 114 and strata_common.rd_u8(bp + ls + 2) == 111 and strata_common.rd_u8(bp + ls + 7) == 61 {
+            ql = le - ls - 8
+            if ql > 30 { ql = 30 }
+            for k in 0..ql { _dp_prof[k] = strata_common.rd_u8(bp + ls + 8 + k) }
+            _dp_prof[ql] = 0
+            g_dp_prof_len = ql
+        }
+    }
+    return 1
+}
+
+fn _dp_is_control_profile() -> i64 {
+    return _cstr_eq(_dp_bptr(9), "control")
+}
+
+fn _dp_emit_err(action: []u8, code: []u8, msg: []u8) {
+    strata_common.j_reset()
+    strata_common.j_str("{\"schema_version\":\"1.0\",\"ok\":false,\"command\":\"dev\",\"action\":\"")
+    strata_common.j_str(action)
+    strata_common.j_str("\",\"code\":\"")
+    strata_common.j_str(code)
+    strata_common.j_str("\",\"error\":\"")
+    strata_common.j_str(msg)
+    strata_common.j_str("\"}\n")
+    strata_common.j_flush(1)
+}
+
+fn _dp_emit_status_json(action: []u8, alive: i64, ticks_ok: i64, with_tail: i64) {
+    now_s = time.unix()
+    up = now_s - g_dp_started
+    if up < 0 { up = 0 }
+    if alive == 0 or ticks_ok == 0 or g_dp_st_ch == 90 or g_dp_st_ch == 88 { up = 0 }
+    strata_common.j_reset()
+    strata_common.j_str("{\"schema_version\":\"1.0\",\"ok\":true,\"command\":\"dev\",\"action\":\"")
+    strata_common.j_str(action)
+    strata_common.j_str("\",\"session\":\"")
+    _dev_emit_span_esc(_dp_bptr(6), g_dp_sid_len)
+    strata_common.j_str("\",\"pid\":")
+    strata_common.j_int(g_dp_pid)
+    strata_common.j_str(",\"pgid\":")
+    strata_common.j_int(g_dp_pgid)
+    strata_common.j_str(",\"state\":\"")
+    _dp_emit_state_name(alive, g_dp_st_ch, ticks_ok)
+    strata_common.j_str("\",\"profile\":\"")
+    _dev_emit_span_esc(_dp_bptr(9), g_dp_prof_len)
+    strata_common.j_str("\",\"uptime_s\":")
+    strata_common.j_int(up)
+    strata_common.j_str(",\"rss_kb\":")
+    strata_common.j_int(g_dp_rss_kb)
+    strata_common.j_str(",\"threads\":")
+    strata_common.j_int(g_dp_threads)
+    strata_common.j_str(",\"cpu_ticks\":")
+    strata_common.j_int(g_dp_utime + g_dp_stime)
+    strata_common.j_str(",\"bin\":\"")
+    _dev_emit_span_esc(_dp_bptr(7), g_dp_bin_len)
+    strata_common.j_str("\",\"prev_bin\":\"")
+    _dev_emit_span_esc(_dp_bptr(8), g_dp_prev_len)
+    if with_tail == 1 {
+        strata_common.j_str("\",\"log_tail\":\"")
+        lp = _dp_make_log_path(_dp_bptr(6), g_dp_sid_len)
+        lfd = sys.open(lp, 0, 0)
+        if lfd >= 0 {
+            lsz = sys.lseek(lfd, 0, 2)
+            off = 0
+            if lsz > 480 { off = lsz - 480 }
+            sys.lseek(lfd, off, 0)
+            tp = _dp_bptr(11)
+            tn = sys.read(lfd, tp, 480)
+            sys.close(lfd)
+            if tn > 0 { _dev_emit_span_esc(tp, tn) }
+        }
+    }
+    strata_common.j_str("\"}\n")
+    strata_common.j_flush(1)
+}
+
+fn _dp_spawn_new(sid_ptr: i64, sid_len: i64, bin_p: i64, bin_l: i64, prev_p: i64, prev_l: i64, prof_p: i64, prof_l: i64, env_p: i64) -> i64 {
+    if sys.access(bin_p, 1) != 0 {
+        _dp_emit_err("proc.start", "E_NOT_EXECUTABLE", "target binary is missing or not executable")
+        return 1
+    }
+    _dp_ensure_dir()
+    # Auto-name session s<rand> only after fork? For clean log path use sid if given else caller passes temp.
+    lp = _dp_make_log_path(sid_ptr, sid_len)
+    dn = _intern_str("/dev/null")
+    cpid = sys.fork()
+    if cpid < 0 {
+        _dp_emit_err("proc.start", "E_FORK", "fork failed")
+        return 1
+    }
+    if cpid == 0 {
+        sys.setsid()
+        nfd = sys.open(dn, 0, 0)
+        if nfd >= 0 {
+            sys.dup2(nfd, 0)
+            if nfd > 2 { sys.close(nfd) }
+        }
+        lfd = sys.open(lp, 577, 384)
+        if lfd >= 0 {
+            sys.dup2(lfd, 1)
+            sys.dup2(lfd, 2)
+            if lfd > 2 { sys.close(lfd) }
+        }
+        _align8_pool()
+        av = _pool_cur()
+        _wr_u64_pool(bin_p)
+        _wr_u64_pool(0)
+        sys.execve(bin_p, av, env_p)
+        exit(127)
+    }
+    # Give child 25ms to enter _start prologue (and run prctl(PR_SET_DUMPABLE,0) if --protect).
+    time.sleep_ms(25)
+    alive = _dp_read_proc(cpid)
+    if alive == 1 and g_dp_st_ch != 90 and g_dp_st_ch != 88 {
+        if _dp_is_dumpable(cpid) == 0 {
+            sys.kill(0 - cpid, 9)
+            sys.wait4(cpid, _dp_bptr(11), 0, 0)
+            sys.unlink(lp)
+            _dp_emit_err("proc.start", "E_PROD_BINARY", "target is non-dumpable (--protect / PR_SET_DUMPABLE=0); attach denied")
+            return 1
+        }
+    }
+    now_s = time.unix()
+    _dp_save_session(sid_ptr, sid_len, cpid, cpid, g_dp_cur_ticks, now_s, bin_p, bin_l, prev_p, prev_l, prof_p, prof_l)
+    _dp_load_session(sid_ptr, sid_len)
+    _dp_emit_status_json("proc.start", alive, 1, 0)
+    return 0
+}
+
 fn _dev_open_ring(path_ptr: i64) -> i64 {
     fd = sys.open(path_ptr, 0, 0)
     if fd < 0 { return 0 }
@@ -1172,8 +1685,300 @@ if strata_common.str_eq(cmd, "dev") == 1 {
     if dsub != 0 and _cstr_eq(dsub, "project") == 1 { d_is_project = 1 }
     d_is_check = 0
     if dsub != 0 and _cstr_eq(dsub, "check") == 1 { d_is_check = 1 }
+    d_is_proc = 0
+    if dsub != 0 and _cstr_eq(dsub, "proc") == 1 { d_is_proc = 1 }
     if d_is_api == 1 {
-        _puts(1, "{\"schema_version\":\"1.0\",\"engine\":\"native\",\"api\":\"strata.dev\",\"endpoints\":[{\"cmd\":\"dev status\",\"kind\":\"project\",\"zero_python\":true},{\"cmd\":\"dev project\",\"kind\":\"symbol_index\",\"zero_python\":true},{\"cmd\":\"dev check\",\"kind\":\"diagnostics\",\"zero_python\":true},{\"cmd\":\"dev events\",\"kind\":\"telemetry_ring\",\"zero_python\":true},{\"cmd\":\"dev replay\",\"kind\":\"checkpoints\",\"zero_python\":true},{\"cmd\":\"dev agent\",\"kind\":\"agent_protocol\",\"zero_python\":true}]}\n")
+        _puts(1, "{\"schema_version\":\"1.0\",\"engine\":\"native\",\"api\":\"strata.dev\",\"endpoints\":[{\"cmd\":\"dev status\",\"kind\":\"project\",\"zero_python\":true},{\"cmd\":\"dev project\",\"kind\":\"symbol_index\",\"zero_python\":true},{\"cmd\":\"dev check\",\"kind\":\"diagnostics\",\"zero_python\":true},{\"cmd\":\"dev proc\",\"kind\":\"process_control\",\"zero_python\":true,\"ops\":[\"start\",\"attach\",\"status\",\"pause\",\"resume\",\"restart\",\"stop\",\"kill\",\"detach\",\"dump\",\"list\"]},{\"cmd\":\"dev events\",\"kind\":\"telemetry_ring\",\"zero_python\":true},{\"cmd\":\"dev replay\",\"kind\":\"checkpoints\",\"zero_python\":true},{\"cmd\":\"dev agent\",\"kind\":\"agent_protocol\",\"zero_python\":true}]}\n")
+        exit(0)
+    }
+    if d_is_proc == 1 {
+        pop = 0
+        if argc >= 4 { pop = rd_u64(argv_ptr + 3 * 8) }
+        if pop == 0 or _cstr_eq(pop, "list") == 1 {
+            _dp_ensure_dir()
+            dpath = _intern_str("/tmp/strata-dev-sessions")
+            dfd = sys.open(dpath, 65536, 0)
+            strata_common.j_reset()
+            strata_common.j_str("{\"schema_version\":\"1.0\",\"ok\":true,\"command\":\"dev\",\"action\":\"proc.list\",\"sessions\":[")
+            first_s = 1
+            if dfd >= 0 {
+                dbuf = _dp_bptr(12)
+                dn = sys.getdents64(dfd, dbuf, 8000)
+                sys.close(dfd)
+                off = 0
+                loop off < dn {
+                    reclen = strata_common.rd_u8(dbuf + off + 16) | (strata_common.rd_u8(dbuf + off + 17) << 8)
+                    if reclen <= 0 { break }
+                    np = dbuf + off + 19
+                    nl = _cstr_len(np)
+                    if nl > 4 and strata_common.rd_u8(np + nl - 4) == 46 and strata_common.rd_u8(np + nl - 3) == 115 and strata_common.rd_u8(np + nl - 2) == 101 and strata_common.rd_u8(np + nl - 1) == 115 {
+                        sl = nl - 4
+                        if _dp_load_session(np, sl) == 1 {
+                            alive = _dp_read_proc(g_dp_pid)
+                            tok = 0
+                            if alive == 1 and g_dp_cur_ticks == g_dp_ticks { tok = 1 }
+                            if first_s == 0 { strata_common.j_ch(44) }
+                            first_s = 0
+                            strata_common.j_str("{\"session\":\"")
+                            _dev_emit_span_esc(_dp_bptr(6), g_dp_sid_len)
+                            strata_common.j_str("\",\"pid\":")
+                            strata_common.j_int(g_dp_pid)
+                            strata_common.j_str(",\"state\":\"")
+                            _dp_emit_state_name(alive, g_dp_st_ch, tok)
+                            strata_common.j_str("\",\"profile\":\"")
+                            _dev_emit_span_esc(_dp_bptr(9), g_dp_prof_len)
+                            strata_common.j_str("\",\"rss_kb\":")
+                            strata_common.j_int(g_dp_rss_kb)
+                            strata_common.j_str("}")
+                        }
+                    }
+                    off += reclen
+                }
+            }
+            strata_common.j_str("]}\n")
+            strata_common.j_flush(1)
+            exit(0)
+        }
+        if _cstr_eq(pop, "start") == 1 {
+            bin_arg = 0
+            prev_arg = 0
+            sid_arg = 0
+            prof_arg = _intern_str("control")
+            di = 4
+            loop di < argc {
+                dap = rd_u64(argv_ptr + di * 8)
+                if _cstr_eq(dap, "--json") == 1 {
+                    di += 1
+                } else if _cstr_eq(dap, "--prev") == 1 and di + 1 < argc {
+                    prev_arg = rd_u64(argv_ptr + (di + 1) * 8)
+                    di += 2
+                } else if _cstr_eq(dap, "--session") == 1 and di + 1 < argc {
+                    sid_arg = rd_u64(argv_ptr + (di + 1) * 8)
+                    di += 2
+                } else if _cstr_eq(dap, "--profile") == 1 and di + 1 < argc {
+                    prof_arg = rd_u64(argv_ptr + (di + 1) * 8)
+                    di += 2
+                } else if strata_common.rd_u8(dap) != 45 {
+                    bin_arg = dap
+                    di += 1
+                } else {
+                    di += 1
+                }
+            }
+            if bin_arg == 0 {
+                _dp_emit_err("proc.start", "E_BAD_ARGS", "strata dev proc start requires a binary path")
+                exit(1)
+            }
+            if sid_arg == 0 {
+                sid_arg = _intern_str("default")
+            }
+            if _dp_valid_sid(sid_arg) == 0 {
+                _dp_emit_err("proc.start", "E_BAD_SESSION", "invalid session id")
+                exit(1)
+            }
+            if _cstr_eq(prof_arg, "control") != 1 and _cstr_eq(prof_arg, "observe") != 1 {
+                _dp_emit_err("proc.start", "E_BAD_PROFILE", "profile must be control or observe")
+                exit(1)
+            }
+            prev_len = 0
+            if prev_arg != 0 { prev_len = _cstr_len(prev_arg) }
+            if prev_arg == 0 { prev_arg = _intern_str("") }
+            rc_p = _dp_spawn_new(sid_arg, _cstr_len(sid_arg), bin_arg, _cstr_len(bin_arg), prev_arg, prev_len, prof_arg, _cstr_len(prof_arg), envp_ptr)
+            exit(rc_p)
+        }
+        if _cstr_eq(pop, "attach") == 1 {
+            pid_arg = 0
+            sid_arg = 0
+            prof_arg = _intern_str("observe")
+            di = 4
+            loop di < argc {
+                dap = rd_u64(argv_ptr + di * 8)
+                if _cstr_eq(dap, "--json") == 1 {
+                    di += 1
+                } else if _cstr_eq(dap, "--session") == 1 and di + 1 < argc {
+                    sid_arg = rd_u64(argv_ptr + (di + 1) * 8)
+                    di += 2
+                } else if _cstr_eq(dap, "--profile") == 1 and di + 1 < argc {
+                    prof_arg = rd_u64(argv_ptr + (di + 1) * 8)
+                    di += 2
+                } else if strata_common.rd_u8(dap) != 45 {
+                    pid_arg = dap
+                    di += 1
+                } else {
+                    di += 1
+                }
+            }
+            if pid_arg == 0 {
+                _dp_emit_err("proc.attach", "E_BAD_ARGS", "strata dev proc attach requires a pid")
+                exit(1)
+            }
+            tpid = _dp_parse_i64_mem(pid_arg, _cstr_len(pid_arg))
+            if tpid <= 1 {
+                _dp_emit_err("proc.attach", "E_BAD_PID", "invalid pid")
+                exit(1)
+            }
+            alive = _dp_read_proc(tpid)
+            if alive == 0 or g_dp_st_ch == 90 or g_dp_st_ch == 88 {
+                _dp_emit_err("proc.attach", "E_NO_PROCESS", "process does not exist")
+                exit(1)
+            }
+            if _dp_is_dumpable(tpid) == 0 {
+                _dp_emit_err("proc.attach", "E_PROD_BINARY", "target is non-dumpable (--protect / PR_SET_DUMPABLE=0); attach denied")
+                exit(1)
+            }
+            if sid_arg == 0 {
+                p0 = _pool_cur()
+                _pb_ch(97)
+                tval = tpid
+                tcnt = 0
+                loop tval > 0 and tcnt < 16 {
+                    _st_digits[tcnt] = 48 + (tval % 10)
+                    tval = tval / 10
+                    tcnt += 1
+                }
+                loop tcnt > 0 {
+                    tcnt -= 1
+                    _pb_ch(_st_digits[tcnt])
+                }
+                _pb_ch(0)
+                sid_arg = p0
+            }
+            if _dp_valid_sid(sid_arg) == 0 {
+                _dp_emit_err("proc.attach", "E_BAD_SESSION", "invalid session id")
+                exit(1)
+            }
+            emp = _intern_str("")
+            _dp_save_session(sid_arg, _cstr_len(sid_arg), tpid, tpid, g_dp_cur_ticks, time.unix(), emp, 0, emp, 0, prof_arg, _cstr_len(prof_arg))
+            _dp_load_session(sid_arg, _cstr_len(sid_arg))
+            _dp_emit_status_json("proc.attach", alive, 1, 0)
+            exit(0)
+        }
+        # Remaining ops require session_id (never raw PID!)
+        sid_arg = 0
+        want_last = 0
+        di = 4
+        loop di < argc {
+            dap = rd_u64(argv_ptr + di * 8)
+            if _cstr_eq(dap, "--json") == 1 {
+                di += 1
+            } else if _cstr_eq(dap, "--last-build") == 1 {
+                want_last = 1
+                di += 1
+            } else if strata_common.rd_u8(dap) != 45 {
+                sid_arg = dap
+                di += 1
+            } else {
+                di += 1
+            }
+        }
+        if sid_arg == 0 or _dp_valid_sid(sid_arg) == 0 {
+            _dp_emit_err("proc", "E_BAD_SESSION", "session id required (alnum, _, -)")
+            exit(1)
+        }
+        if _dp_load_session(sid_arg, _cstr_len(sid_arg)) == 0 {
+            _dp_emit_err("proc", "E_NO_SESSION", "unknown session id")
+            exit(1)
+        }
+        alive = _dp_read_proc(g_dp_pid)
+        ticks_ok = 0
+        if alive == 1 and g_dp_cur_ticks == g_dp_ticks { ticks_ok = 1 }
+        if _cstr_eq(pop, "status") == 1 {
+            _dp_emit_status_json("proc.status", alive, ticks_ok, 0)
+            exit(0)
+        }
+        if _cstr_eq(pop, "dump") == 1 {
+            _dp_emit_status_json("proc.dump", alive, ticks_ok, 1)
+            exit(0)
+        }
+        if _cstr_eq(pop, "detach") == 1 {
+            sp_rm = _dp_make_ses_path(_dp_bptr(6), g_dp_sid_len)
+            sys.unlink(sp_rm)
+            _dp_emit_status_json("proc.detach", alive, ticks_ok, 0)
+            exit(0)
+        }
+        # Mutating lifecycle ops require profile=control
+        if _dp_is_control_profile() == 0 {
+            _dp_emit_err("proc", "E_FORBIDDEN_PROFILE", "session profile is observe-only")
+            exit(1)
+        }
+        if _cstr_eq(pop, "restart") == 1 {
+            if alive == 1 and ticks_ok == 1 and g_dp_st_ch != 90 and g_dp_st_ch != 88 {
+                if g_dp_st_ch == 84 or g_dp_st_ch == 116 { sys.kill(0 - g_dp_pgid, 18) }
+                sys.kill(0 - g_dp_pgid, 15)
+                for wi in 0..10 {
+                    time.sleep_ms(20)
+                    sys.wait4(g_dp_pid, _dp_bptr(11), 1, 0)
+                    if _dp_read_proc(g_dp_pid) == 0 or g_dp_st_ch == 90 or g_dp_st_ch == 88 { break }
+                }
+                if _dp_read_proc(g_dp_pid) == 1 and g_dp_st_ch != 90 and g_dp_st_ch != 88 {
+                    sys.kill(0 - g_dp_pgid, 9)
+                    sys.wait4(g_dp_pid, _dp_bptr(11), 1, 0)
+                }
+            }
+            # Copy strings into _pool before _dp_spawn_new overwrites _dp_bin/_dp_prev/_dp_sid
+            sid_c = _pool_cur()
+            for k in 0..g_dp_sid_len { _pb_ch(_dp_sid[k]) }
+            _pb_ch(0)
+            bin_c = _pool_cur()
+            for k in 0..g_dp_bin_len { _pb_ch(_dp_bin[k]) }
+            _pb_ch(0)
+            prev_c = _pool_cur()
+            for k in 0..g_dp_prev_len { _pb_ch(_dp_prev[k]) }
+            _pb_ch(0)
+            prof_c = _pool_cur()
+            for k in 0..g_dp_prof_len { _pb_ch(_dp_prof[k]) }
+            _pb_ch(0)
+            if want_last == 1 {
+                if g_dp_prev_len == 0 or sys.access(prev_c, 1) != 0 {
+                    _dp_emit_err("proc.restart", "E_NO_PREV_BUILD", "no executable previous build saved for session")
+                    exit(1)
+                }
+                rc_r = _dp_spawn_new(sid_c, g_dp_sid_len, prev_c, g_dp_prev_len, bin_c, g_dp_bin_len, prof_c, g_dp_prof_len, envp_ptr)
+                exit(rc_r)
+            }
+            if g_dp_bin_len == 0 {
+                _dp_emit_err("proc.restart", "E_NO_BINARY", "session has no recorded binary (attached process)")
+                exit(1)
+            }
+            rc_r = _dp_spawn_new(sid_c, g_dp_sid_len, bin_c, g_dp_bin_len, prev_c, g_dp_prev_len, prof_c, g_dp_prof_len, envp_ptr)
+            exit(rc_r)
+        }
+        # Remaining signals require matching live process (PID reuse guard!)
+        if alive == 0 or ticks_ok == 0 or g_dp_st_ch == 90 or g_dp_st_ch == 88 {
+            _dp_emit_err("proc", "E_EXITED", "process already exited or pid changed")
+            exit(1)
+        }
+        sig = 0
+        if _cstr_eq(pop, "pause") == 1 { sig = 19 }
+        if _cstr_eq(pop, "resume") == 1 { sig = 18 }
+        if _cstr_eq(pop, "stop") == 1 { sig = 15 }
+        if _cstr_eq(pop, "kill") == 1 { sig = 9 }
+        if sig == 0 {
+            _dp_emit_err("proc", "E_BAD_OP", "unknown proc op (start|attach|status|pause|resume|restart|stop|kill|detach|dump|list)")
+            exit(1)
+        }
+        if sig == 15 and (g_dp_st_ch == 84 or g_dp_st_ch == 116) {
+            # Wake SIGSTOPped process group so it can handle SIGTERM cleanly
+            sys.kill(0 - g_dp_pgid, 18)
+        }
+        if sys.kill(0 - g_dp_pgid, sig) != 0 {
+            _dp_emit_err("proc", "E_KILL_FAILED", "signal failed (permission denied or exited)")
+            exit(1)
+        }
+        if sig == 15 or sig == 9 {
+            for wi in 0..15 {
+                time.sleep_ms(20)
+                sys.wait4(g_dp_pid, _dp_bptr(11), 1, 0)
+                alive = _dp_read_proc(g_dp_pid)
+                if alive == 0 or g_dp_st_ch == 90 or g_dp_st_ch == 88 { break }
+            }
+        } else {
+            time.sleep_ms(20)
+            alive = _dp_read_proc(g_dp_pid)
+        }
+        ticks_ok = 0
+        if alive == 1 and g_dp_cur_ticks == g_dp_ticks { ticks_ok = 1 }
+        _dp_emit_status_json("proc.signal", alive, ticks_ok, 0)
         exit(0)
     }
     if d_is_project == 1 {
