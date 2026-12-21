@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import struct
 from typing import Any
 
@@ -2469,8 +2470,9 @@ class _LowerState:
                     ]
                 )
             elif self.protect and raw_bytes:
-                # STRATA Shield (100% W^X): XOR-obfuscate literal in .rodata, decode on stack, syscall, restore stack
-                xor_key = 0x5A
+                # STRATA Shield (100% W^X): deterministic per-string XOR obfuscation in .rodata, decode on stack, syscall, restore stack
+                digest = hashlib.sha256(label.encode("ascii") + b"\x00" + raw_bytes).digest()
+                xor_key = digest[0] if digest[0] != 0 else (digest[1] or 0xA5)
                 enc_bytes = bytes(b ^ xor_key for b in raw_bytes)
                 self.rodata.append(
                     {

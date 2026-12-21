@@ -1,10 +1,27 @@
-.PHONY: test build run xray ir mutate clean
+.PHONY: test build run xray ir mutate bootstrap repl clean
 
 FILE ?= examples/exit42.core
 OUT  ?= build/$(basename $(notdir $(FILE)))
 
 test:
 	pytest -v
+
+bootstrap:
+	@mkdir -p build
+	./strata build compiler/stratac.core -o build/stratac0
+	./build/stratac0 compiler/stratac.core build/stratac1
+	./build/stratac1 compiler/stratac.core build/stratac
+	cmp build/stratac1 build/stratac
+	rm -f build/stratac0 build/stratac1
+	./build/stratac tools/strata_exec.core build/strata-exec
+	./build/stratac tools/strata_pack.core build/strata-pack
+	@echo "Bootstrapped zero-Python native toolchain: build/stratac, build/strata-exec, build/strata-pack"
+
+repl: build/stratac
+	./build/stratac --repl
+
+build/stratac: compiler/stratac.core
+	$(MAKE) bootstrap
 
 build:
 	@mkdir -p $(dir $(OUT))

@@ -3885,11 +3885,12 @@ fn emit_print_i64_nl(add_nl: i64) -> i64 {
     emit_u8(0xC7)
     emit_u8(0xC2)
     emit_u32(10)
-    emit_u8(0x48)
-    emit_u8(0x99)
+    # xor edx, edx; div r10 (unsigned so neg(INT64_MIN) = 2^63 prints accurately)
+    emit_u8(0x31)
+    emit_u8(0xD2)
     emit_u8(0x49)
     emit_u8(0xF7)
-    emit_u8(0xFA)
+    emit_u8(0xF2)
     emit_u8(0x48)
     emit_u8(0x83)
     emit_u8(0xC2)
@@ -5241,6 +5242,17 @@ fn parse_stmt() -> i64 {
         emit_file_rw_buf(1)
         return 0
     }
+    # Standalone __atomic_* / __sys_* call statements (e.g. __atomic_store, __sys_shm_free)
+    if tok.kind[idx + 1] == 4 {
+        if l >= 12 and src[s] == 95 and src[s + 1] == 95 and src[s + 2] == 97 and src[s + 3] == 116 {
+            parse_expr()
+            return 0
+        }
+        if l >= 10 and src[s] == 95 and src[s + 1] == 95 and src[s + 2] == 115 and src[s + 3] == 121 {
+            parse_expr()
+            return 0
+        }
+    }
     # Buffer store: buf_name[idx] = val
     if tok.kind[idx + 1] == 30 {
         bid = find_buf_idx(s, l)
@@ -6320,12 +6332,47 @@ fn rvar_get_or_add(s: i64, l: i64) -> i64 {
 }
 
 fn rp_emit_div_guard() -> i64 {
-    # test rcx, rcx; jnz +14; mov qword [rdi + 4088], 1; xor eax, eax; ret
+    # Guard both rcx == 0 (err=1) and INT64_MIN / -1 (err=2) before idiv
+    # test rcx, rcx; je p_dz
     emit_u8(0x48)
     emit_u8(0x85)
     emit_u8(0xC9)
-    emit_u8(0x75)
-    emit_u8(0x0E)
+    emit_u8(0x0F)
+    emit_u8(0x84)
+    p_dz = st.v[3]
+    emit_u32(0)
+    # cmp rcx, -1; jne p_ok1
+    emit_u8(0x48)
+    emit_u8(0x83)
+    emit_u8(0xF9)
+    emit_u8(0xFF)
+    emit_u8(0x0F)
+    emit_u8(0x85)
+    p_ok1 = st.v[3]
+    emit_u32(0)
+    # mov r10, 0x8000000000000000; cmp rax, r10; jne p_ok2
+    emit_u8(0x49)
+    emit_u8(0xBA)
+    emit_u32(0)
+    emit_u32(0x80000000)
+    emit_u8(0x4C)
+    emit_u8(0x39)
+    emit_u8(0xD0)
+    emit_u8(0x0F)
+    emit_u8(0x85)
+    p_ok2 = st.v[3]
+    emit_u32(0)
+    # Overflow trap: mov qword [rdi + 4088], 2; xor eax, eax; ret
+    emit_u8(0x48)
+    emit_u8(0xC7)
+    emit_u8(0x87)
+    emit_u32(4088)
+    emit_u32(2)
+    emit_u8(0x31)
+    emit_u8(0xC0)
+    emit_u8(0xC3)
+    # Divide-by-zero trap: mov qword [rdi + 4088], 1; xor eax, eax; ret
+    patch_rel32(p_dz, st.v[3])
     emit_u8(0x48)
     emit_u8(0xC7)
     emit_u8(0x87)
@@ -6334,6 +6381,8 @@ fn rp_emit_div_guard() -> i64 {
     emit_u8(0x31)
     emit_u8(0xC0)
     emit_u8(0xC3)
+    patch_rel32(p_ok1, st.v[3])
+    patch_rel32(p_ok2, st.v[3])
     return 0
 }
 
@@ -6716,7 +6765,7 @@ fn rp_copy_code_to_page(code_page: i64, rlen: i64) -> i64 {
             }
             bi = bi + 1
         }
-        ign = __atomic_store(code_page + off, w)
+        __atomic_store(code_page + off, w)
         off = off + 8
     }
     return 0
@@ -6807,7 +6856,7 @@ fn run_repl() -> i64 {
                 st.v[43] = 0
                 zi = 0
                 loop zi < 512 {
-                    ign = __atomic_store(vars_page + zi * 8, 0)
+                    __atomic_store(vars_page + zi * 8, 0)
                     zi = zi + 1
                 }
                 print("repl: variables reset")
@@ -6885,16 +6934,21 @@ fn run_repl() -> i64 {
             continue
         }
         rp_copy_code_to_page(code_page, rlen)
-        ign = __atomic_store(vars_page + 4088, 0)
+        __atomic_store(vars_page + 4088, 0)
         res = __sys_wx_exec(code_page, 65536, vars_page)
-        if __atomic_load(vars_page + 4088) != 0 {
+        trap = __atomic_load(vars_page + 4088)
+        if trap == 1 {
             print("repl: division by zero")
+            continue
+        }
+        if trap == 2 {
+            print("repl: integer overflow (INT64_MIN / -1)")
             continue
         }
         print("=> {res}  ({rlen} B x86-64)")
     }
-    ign = __sys_shm_free(code_page, 65536)
-    ign = __sys_shm_free(vars_page, 4096)
+    __sys_shm_free(code_page, 65536)
+    __sys_shm_free(vars_page, 4096)
     return 0
 }
 

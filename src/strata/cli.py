@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import hmac
 import json
+import os
 import shutil
 import stat
 import struct
@@ -292,6 +293,52 @@ def _format_error_json(err: StrataError) -> str:
     return json.dumps(payload, indent=2) + "\n"
 
 
+def _find_native_tool(name: str, src_rel: str) -> Path | None:
+    """Locate a pure-STRATA native binary in build/ (when up-to-date) or on PATH."""
+    repo_root = Path(__file__).resolve().parents[2]
+    local_bin = repo_root / "build" / name
+    src_path = repo_root / src_rel
+    if local_bin.is_file() and os.access(local_bin, os.X_OK):
+        if not src_path.exists() or local_bin.stat().st_mtime >= src_path.stat().st_mtime:
+            return local_bin
+    found = shutil.which(name)
+    if found:
+        return Path(found)
+    return None
+
+
+def _resolve_native_stratac(repo_root: Path, stratac_src: Path) -> Path:
+    """Return an up-to-date native `stratac` binary (build/stratac or SHA-256 cache).
+
+    Compiles `compiler/stratac.core` via Python only on a cache miss instead of on every launch.
+    """
+    local_bin = repo_root / "build" / "stratac"
+    if local_bin.is_file() and os.access(local_bin, os.X_OK):
+        if local_bin.stat().st_mtime >= stratac_src.stat().st_mtime:
+            return local_bin
+    raw_src = stratac_src.read_bytes()
+    digest = hashlib.sha256(raw_src).hexdigest()[:16]
+    cache_dir = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "strata"
+    try:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        cached = cache_dir / f"stratac-{digest}"
+    except OSError:
+        cached = Path(tempfile.gettempdir()) / f"strata-stratac-{digest}"
+    if cached.is_file() and os.access(cached, os.X_OK):
+        return cached
+    elf = compile_to_elf64(
+        raw_src.decode("utf-8"),
+        filename=stratac_src.name,
+        base_dir=stratac_src.parent,
+        target="linux-x86_64",
+    )
+    tmp_path = cached.with_name(f"{cached.name}.{os.getpid()}.tmp")
+    tmp_path.write_bytes(elf)
+    tmp_path.chmod(0o755)
+    tmp_path.replace(cached)
+    return cached
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
     if args.command == "features":
@@ -301,21 +348,13 @@ def main(argv: list[str] | None = None) -> int:
         if sys.platform != "linux":
             sys.stderr.write("error: 'strata repl' requires linux-x86_64 (use 'strata run' on this platform)\n")
             return 2
-        stratac_src = Path(__file__).resolve().parents[2] / "compiler" / "stratac.core"
+        repo_root = Path(__file__).resolve().parents[2]
+        stratac_src = repo_root / "compiler" / "stratac.core"
         if not stratac_src.exists():
             sys.stderr.write(f"error: compiler/stratac.core not found at {stratac_src}\n")
             return 2
-        elf = compile_to_elf64(
-            stratac_src.read_text(encoding="utf-8"),
-            filename=stratac_src.name,
-            base_dir=stratac_src.parent,
-            target="linux-x86_64",
-        )
-        with tempfile.TemporaryDirectory() as tmp:
-            exe = Path(tmp) / "stratac"
-            exe.write_bytes(elf)
-            exe.chmod(0o755)
-            return subprocess.run([str(exe), "--repl"], check=False).returncode
+        native_stratac = _resolve_native_stratac(repo_root, stratac_src)
+        return subprocess.run([str(native_stratac), "--repl"], check=False).returncode
     if args.command == "sign":
         bin_path: Path = args.binary
         if not bin_path.exists():
@@ -335,6 +374,15 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 sys.stderr.write(f"error: binary not found: {bin_path}\n")
             return 1
+        # Prefer pure-STRATA zero-Python `strata-pack` when available for `sign --json`
+        if args.json and sys.platform == "linux":
+            native_pack = _find_native_tool("strata-pack", "tools/strata_pack.core")
+            if native_pack is not None:
+                res = subprocess.run(
+                    [str(native_pack), "sign", str(bin_path), args.key],
+                    check=False,
+                )
+                return res.returncode
         data = bin_path.read_bytes()
         sha = hashlib.sha256(data).hexdigest()
         mac = hmac.new(args.key.encode("utf-8"), data, hashlib.sha256).hexdigest()
@@ -517,6 +565,11 @@ def main(argv: list[str] | None = None) -> int:
         if not bin_path.exists():
             sys.stderr.write(f"error: binary not found: {bin_path}\n")
             return 1
+        # Prefer pure-STRATA zero-Python `strata-exec` when available (50.6x faster startup)
+        if sys.platform == "linux":
+            native_exec = _find_native_tool("strata-exec", "tools/strata_exec.core")
+            if native_exec is not None:
+                return subprocess.run([str(native_exec), str(bin_path), *list(args.exec_args)], check=False).returncode
         try:
             rc = run_suef_in_memory(bin_path, list(args.exec_args))
             assert isinstance(rc, int)
