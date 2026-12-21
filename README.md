@@ -169,10 +169,10 @@ Core 4 (Ergonomics & Tests) → Core 3 (Scoped Arenas) → Core 2 (Portable Anch
 
 | Mode | Commands | Notes |
 |---|---|---|
-| **Always Native (Zero Python)** | `--version` / `-v`, `features`, `repl`, `exec`, `inspect`, `doc`, `new`, `clean`, `sign`, `verify-sig`, `mutate [--json]` | `0.15 ms` `--version`, `0.21 ms` `features` (`398.5×` faster) |
-| **Native-First (Auto-Fallback)** | `build`, `run`, `test`, `fetch [--json]` | Falls back to Stage 0 for `-g`/`--debug`, `--json` on `build`/`run`/`test`, `[dependencies]`, `///` doctests, `@mutate`, or `git =` deps |
-| **Opt-In Native (`--native`)** | `check [--json]`, `xray` (text), `verify [--json]`, `bench [--json]` | `verify --native --json`: `1.74 ms` (`88.7×` faster); supports `--protect` |
-| **Stage 0 Python Only** | Default (non-`--native`) `check`/`xray`/`verify`/`bench`, `xray --native --json`, `ir`, `debug` | `STRATA_PYTHON=1` forces Stage 0 for any command |
+| **Always Native (Zero Python)** | `--version` / `-v`, `features`, `repl`, `exec`, `inspect [--json]`, `doc`, `new`, `clean [--json]`, `sign [--json]`, `verify-sig [--json]`, `mutate [--json]` | `0.15 ms` `--version`, `0.21 ms` `features` (`398.5×` faster) |
+| **Native-First (Auto-Fallback)** | `build`, `run`, `test`, `fetch [--json]`, `bench [--json]`, `check` (text), `xray` (text), `verify` (text) | Falls back to Stage 0 for `-g`/`--debug`, `--json` on `build`/`run`/`test`, `[dependencies]`, `///` doctests, `@mutate`, or `git =` deps |
+| **Opt-In Native (`--native`)** | `check --json`, `verify --json` | `verify --native --json`: `1.74 ms` (`88.7×` faster); supports `--protect` |
+| **Stage 0 Python Only** | Default `check --json`/`verify --json`/`xray --json`/`xray --layer`, `ir`, `debug` | `STRATA_PYTHON=1` forces Stage 0 for any command |
 
 - **Native W^X In-Memory REPL (`./strata repl` / `stratac --repl`, Linux `x86_64`):** compiles each line into an anonymous page executed via `__sys_wx_exec(code_ptr, size, arg0)` (`mprotect(RX) → call → mprotect(RW)`, **never `RWX`**, zero VM, zero `libc`). Supports up to 511 named variables, arithmetic/bitwise/short-circuit ops, `if/else`, and `:help` / `:vars` / `:reset` / `exit`. See [examples/wx_exec_demo.core](examples/wx_exec_demo.core).
 - **1-File SUEF v1 Binary (`Linux + Windows x86_64`):** `--target universal-x86_64` produces a single file containing a valid W^X **PE32+** executable for Windows `x86_64` and an embedded Linux `x86_64` ELF64 slice launched from RAM via `memfd_create` + `execveat` using the **`binfmt_misc` loader `strata-exec`** (`/usr/local/bin/strata-exec`, installed by `./scripts/install-binfmt.sh`), with SHA-256 slice integrity (`./strata inspect --json`).

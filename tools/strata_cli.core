@@ -23,7 +23,16 @@ fn rd_u64(addr: i64) -> i64 = atomic.load(addr)
 # Static buffers & string pool (zero heap)
 # ---------------------------------------------------------------------------
 
+@target(linux)
+@arch(x86_64)
+core1 fn _getcwd(buf_ptr: i64, size: i64) -> i64 clobbers(rax, rcx, r11) {
+    rax = 79
+    syscall
+    ret
+}
+
 buf _pool[65536]
+buf _cwd[4096]
 buf _repo[4096]
 buf _toml[16384]
 buf _pipe_buf[16384]
@@ -291,6 +300,43 @@ fn _spawn_json_merge_err(exe_ptr: i64, argv_mem: i64, envp_ptr: i64) -> i64 {
 }
 
 @no_alloc
+fn _spawn_capture_all(exe_ptr: i64, argv_mem: i64, envp_ptr: i64) -> i64 {
+    g_cap_len = 0
+    pf_sl = _pfd[0..16]
+    if sys.pipe(sys.slice_ptr(pf_sl)) < 0 { return 127 }
+    rfd = _rd_u32_buf_pfd(0)
+    wfd = _rd_u32_buf_pfd(4)
+    pid = sys.fork()
+    if pid < 0 {
+        sys.close(rfd)
+        sys.close(wfd)
+        return 127
+    }
+    if pid == 0 {
+        sys.close(rfd)
+        sys.dup2(wfd, 1)
+        sys.dup2(wfd, 2)
+        sys.close(wfd)
+        sys.execve(exe_ptr, argv_mem, envp_ptr)
+        exit(127)
+    }
+    sys.close(wfd)
+    pb_sl = _pipe_buf[0..16384]
+    pb_ptr = sys.slice_ptr(pb_sl)
+    nread = 0
+    loop nread < 16384 {
+        r = sys.read(rfd, pb_ptr + nread, 16384 - nread)
+        if r <= 0 { break }
+        nread += r
+    }
+    sys.close(rfd)
+    ws_sl = _wait_st[0..16]
+    sys.wait4(pid, sys.slice_ptr(ws_sl), 0, 0)
+    g_cap_len = nread
+    return _wait_rc(_rd_u32_buf_ws(0))
+}
+
+@no_alloc
 fn _spawn_capture_stdout(exe_ptr: i64, argv_mem: i64, envp_ptr: i64) -> i64 {
     g_cap_len = 0
     pfd_sl = _pfd[0..16]
@@ -486,6 +532,136 @@ fn _count_pass_lines() -> i64 {
         i += 1
     }
     return cnt
+}
+
+@no_alloc
+fn _j_cap_str_field(key: []u8, start_pos: i64, max_chars: i64) -> i64 {
+    klen = key.len
+    i = start_pos
+    loop i + klen + 4 < g_cap_len {
+        if _pipe_buf[i] == 34 {
+            matched = 1
+            for k in 0..klen {
+                if _pipe_buf[i + 1 + k] != key[k] {
+                    matched = 0
+                    break
+                }
+            }
+            if matched == 1 and _pipe_buf[i + 1 + klen] == 34 {
+                j = i + 2 + klen
+                loop j < g_cap_len and (_pipe_buf[j] == 32 or _pipe_buf[j] == 9 or _pipe_buf[j] == 58) {
+                    j += 1
+                }
+                if j < g_cap_len and _pipe_buf[j] == 34 {
+                    j += 1
+                    vs = j
+                    cnt = 0
+                    loop j < g_cap_len and _pipe_buf[j] != 34 {
+                        if max_chars <= 0 or cnt < max_chars {
+                            strata_common.j_ch(_pipe_buf[j])
+                            cnt += 1
+                        }
+                        j += 1
+                    }
+                    return j + 1
+                }
+            }
+        }
+        i += 1
+    }
+    return -1
+}
+
+@no_alloc
+fn _cap_int_after(key: []u8, start_pos: i64) -> i64 {
+    klen = key.len
+    i = start_pos
+    loop i + klen + 4 < g_cap_len {
+        if _pipe_buf[i] == 34 {
+            matched = 1
+            for k in 0..klen {
+                if _pipe_buf[i + 1 + k] != key[k] {
+                    matched = 0
+                    break
+                }
+            }
+            if matched == 1 and _pipe_buf[i + 1 + klen] == 34 {
+                j = i + 2 + klen
+                loop j < g_cap_len and (_pipe_buf[j] == 32 or _pipe_buf[j] == 9 or _pipe_buf[j] == 58) {
+                    j += 1
+                }
+                val = 0
+                digits = 0
+                loop j < g_cap_len and _pipe_buf[j] >= 48 and _pipe_buf[j] <= 57 {
+                    val = val * 10 + (_pipe_buf[j] - 48)
+                    digits += 1
+                    j += 1
+                }
+                if digits > 0 { return val }
+                return -1
+            }
+        }
+        i += 1
+    }
+    return -1
+}
+
+@no_alloc
+fn _cap_find_key(key: []u8, start_pos: i64) -> i64 {
+    klen = key.len
+    i = start_pos
+    loop i + klen + 2 < g_cap_len {
+        if _pipe_buf[i] == 34 {
+            matched = 1
+            for k in 0..klen {
+                if _pipe_buf[i + 1 + k] != key[k] {
+                    matched = 0
+                    break
+                }
+            }
+            if matched == 1 and _pipe_buf[i + 1 + klen] == 34 {
+                return i
+            }
+        }
+        i += 1
+    }
+    return -1
+}
+
+@no_alloc
+fn _cap_bool_after(key: []u8, start_pos: i64) -> i64 {
+    kp = _cap_find_key(key, start_pos)
+    if kp < 0 { return 0 }
+    j = kp + key.len + 2
+    loop j < g_cap_len and (_pipe_buf[j] == 32 or _pipe_buf[j] == 9 or _pipe_buf[j] == 58) { j += 1 }
+    if j < g_cap_len and _pipe_buf[j] == 116 { return 1 }
+    return 0
+}
+
+@no_alloc
+fn _j_hex_u64(v: i64, min_width: i64) {
+    tmp = v
+    nd = 0
+    if tmp == 0 {
+        _st_digits[0] = 48
+        nd = 1
+    }
+    loop tmp > 0 {
+        d = tmp & 15
+        if d < 10 { _st_digits[nd] = 48 + d }
+        if d >= 10 { _st_digits[nd] = 87 + d }
+        nd += 1
+        tmp = tmp >> 4
+    }
+    loop nd < min_width {
+        strata_common.j_ch(48)
+        min_width -= 1
+    }
+    k = nd - 1
+    loop k >= 0 {
+        strata_common.j_ch(_st_digits[k])
+        k -= 1
+    }
 }
 
 @no_alloc
@@ -768,41 +944,54 @@ if argc == 2 {
     }
 }
 
-# 0b) check / xray when --native or STRATA_NATIVE=1 -> native build/stratac (zero Python)
+# 0b) check (text default, --json with --native) & xray (text default) -> native build/stratac (zero Python)
 if (strata_common.str_eq(cmd, "check") == 1 or strata_common.str_eq(cmd, "xray") == 1) and sys.access(stratac_bin, 1) == 0 {
     cx_native = use_native_env
     cx_json = 0
+    cx_layer = 0
     cx_src = 0
     cx_i = 2
     loop cx_i < argc {
         ap = rd_u64(argv_ptr + cx_i * 8)
         if _cstr_eq(ap, "--native") == 1 {
             cx_native = 1
-        } else if _cstr_eq(ap, "--json") == 1 {
+        }
+        if _cstr_eq(ap, "--json") == 1 {
             cx_json = 1
-        } else if strata_common.rd_u8(ap) != 45 {
+        }
+        if _cstr_eq(ap, "--layer") == 1 {
+            cx_layer = 1
+            cx_i += 1
+        }
+        if _cstr_eq(ap, "--native") == 0 and _cstr_eq(ap, "--json") == 0 and _cstr_eq(ap, "--layer") == 0 and strata_common.rd_u8(ap) != 45 {
             cx_src = ap
         }
         cx_i += 1
     }
-    if cx_native == 1 and (strata_common.str_eq(cmd, "check") == 1 or cx_json == 0) {
-        if cx_src == 0 {
-            if _load_toml() == 1 and t_entry_len > 0 {
-                cx_src = _pool_cur()
-                for j in 0..t_entry_len {
-                    _pb_ch(_t_entry[j])
-                }
-                _pb_ch(0)
+    cx_is_check = strata_common.str_eq(cmd, "check")
+    cx_allow = 0
+    if cx_is_check == 1 and (cx_json == 0 or cx_native == 1) { cx_allow = 1 }
+    if cx_is_check == 0 and cx_json == 0 and cx_layer == 0 { cx_allow = 1 }
+    if cx_allow == 1 {
+        cx_toml = _load_toml()
+        if cx_src == 0 and cx_toml == 1 and t_entry_len > 0 {
+            cx_src = _pool_cur()
+            for j in 0..t_entry_len {
+                _pb_ch(_t_entry[j])
             }
+            _pb_ch(0)
         }
-        if cx_src != 0 and sys.access(cx_src, 0) == 0 {
+        cx_deps = 0
+        if cx_toml == 1 and t_has_deps == 1 and cx_native == 0 { cx_deps = 1 }
+        if cx_deps == 0 and cx_src != 0 and sys.access(cx_src, 0) == 0 {
             _align8_pool()
             av = _pool_cur()
             _wr_u64_pool(stratac_bin)
-            if strata_common.str_eq(cmd, "check") == 1 {
+            if cx_is_check == 1 {
                 _wr_u64_pool(fl_check)
                 if cx_json == 1 { _wr_u64_pool(fl_json) }
-            } else {
+            }
+            if cx_is_check == 0 {
                 _wr_u64_pool(fl_xray)
             }
             _wr_u64_pool(cx_src)
@@ -813,7 +1002,7 @@ if (strata_common.str_eq(cmd, "check") == 1 or strata_common.str_eq(cmd, "xray")
     }
 }
 
-# 0c) verify / bench when --native or STRATA_NATIVE=1 -> native build/stratac + std.sha256 (zero Python)
+# 0c) bench [--json] (default native) & verify (text default, --json with --native) -> native build/stratac + std.sha256
 if (strata_common.str_eq(cmd, "verify") == 1 or strata_common.str_eq(cmd, "bench") == 1) and sys.access(stratac_bin, 1) == 0 {
     vb_native = use_native_env
     vb_json = 0
@@ -823,24 +1012,32 @@ if (strata_common.str_eq(cmd, "verify") == 1 or strata_common.str_eq(cmd, "bench
         ap = rd_u64(argv_ptr + vb_i * 8)
         if _cstr_eq(ap, "--native") == 1 {
             vb_native = 1
-        } else if _cstr_eq(ap, "--json") == 1 {
+        }
+        if _cstr_eq(ap, "--json") == 1 {
             vb_json = 1
-        } else if strata_common.rd_u8(ap) != 45 {
+        }
+        if strata_common.rd_u8(ap) != 45 {
             vb_src = ap
         }
         vb_i += 1
     }
-    if vb_native == 1 {
-        if vb_src == 0 {
-            if _load_toml() == 1 and t_entry_len > 0 {
-                vb_src = _pool_cur()
-                for j in 0..t_entry_len {
-                    _pb_ch(_t_entry[j])
-                }
-                _pb_ch(0)
+    vb_is_bench = strata_common.str_eq(cmd, "bench")
+    vb_allow = 0
+    if vb_is_bench == 1 { vb_allow = 1 }
+    if vb_is_bench == 0 and (vb_json == 0 or vb_native == 1) { vb_allow = 1 }
+    if vb_allow == 1 {
+        vb_toml = _load_toml()
+        if vb_src == 0 and vb_toml == 1 and t_entry_len > 0 {
+            vb_src = _pool_cur()
+            for j in 0..t_entry_len {
+                _pb_ch(_t_entry[j])
             }
+            _pb_ch(0)
         }
-        if vb_src != 0 and sys.access(vb_src, 0) == 0 {
+        vb_skip = 0
+        if vb_toml == 1 and t_has_deps == 1 and vb_native == 0 { vb_skip = 1 }
+        if vb_is_bench == 0 and vb_native == 0 and vb_src != 0 and _src_needs_stage0_test(vb_src) == 1 { vb_skip = 1 }
+        if vb_skip == 0 and vb_src != 0 and sys.access(vb_src, 0) == 0 {
             if strata_common.str_eq(cmd, "bench") == 1 {
                 b_tmp = _pool_cur()
                 _pb_str("/tmp/strata_bench_")
@@ -1137,7 +1334,7 @@ if strata_common.str_eq(cmd, "exec") == 1 and argc >= 3 and sys.access(exec_bin,
     exit(127)
 }
 
-# 3) inspect --json <bin> -> native build/strata-exec --inspect
+# 3) inspect [--json] <bin> -> native build/strata-exec --inspect (zero Python)
 if strata_common.str_eq(cmd, "inspect") == 1 and sys.access(exec_bin, 1) == 0 {
     is_json = 0
     bin_p = 0
@@ -1146,24 +1343,65 @@ if strata_common.str_eq(cmd, "inspect") == 1 and sys.access(exec_bin, 1) == 0 {
         ap = rd_u64(argv_ptr + i * 8)
         if _cstr_eq(ap, "--json") == 1 {
             is_json = 1
-        } else {
+        }
+        if _cstr_eq(ap, "--json") == 0 and strata_common.rd_u8(ap) != 45 {
             bin_p = ap
         }
         i += 1
     }
-    if is_json == 1 and bin_p != 0 {
+    if bin_p != 0 {
         _align8_pool()
         av = _pool_cur()
         _wr_u64_pool(exec_bin)
         _wr_u64_pool(fl_insp)
         _wr_u64_pool(bin_p)
         _wr_u64_pool(0)
-        rc = _spawn_json_merge_err(exec_bin, av, envp_ptr)
-        exit(rc)
+        if is_json == 1 {
+            rc = _spawn_json_merge_err(exec_bin, av, envp_ptr)
+            exit(rc)
+        }
+        rc = _spawn_capture_stdout(exec_bin, av, envp_ptr)
+        if rc != 0 {
+            strata_common.write_all(2, sys.slice_ptr(_pipe_buf[0..16384]), g_cap_len)
+            exit(rc)
+        }
+        total_sz = _cap_int_after("total_size", 0)
+        # Count slice entries
+        ncnt = 0
+        scan = _cap_find_key("target", 0)
+        loop scan >= 0 {
+            ncnt += 1
+            scan = _cap_find_key("target", scan + 8)
+        }
+        strata_common.j_reset()
+        strata_common.j_str("SUEF v1: ")
+        _j_cstr_basename(bin_p)
+        strata_common.j_str(" (")
+        strata_common.j_int(total_sz)
+        strata_common.j_str(" bytes, ")
+        strata_common.j_int(ncnt)
+        strata_common.j_str(" native slices)\n")
+        scan = _cap_find_key("target", 0)
+        loop scan >= 0 {
+            strata_common.j_str("  - ")
+            _j_cap_str_field("target", scan, 0)
+            strata_common.j_str("  ")
+            strata_common.j_int(_cap_int_after("size", scan))
+            strata_common.j_str(" B  @0x")
+            _j_hex_u64(_cap_int_after("offset", scan), 6)
+            outer = _cap_bool_after("outer_pe", scan)
+            if outer == 1 { strata_common.j_str("  [outer PE32+]  sha256:") }
+            if outer == 0 { strata_common.j_str("  [overlay]  sha256:") }
+            _j_cap_str_field("sha256", scan, 16)
+            strata_common.j_str("... OK\n")
+            scan = _cap_find_key("target", scan + 8)
+        }
+        strata_common.j_flush(1)
+        exit(0)
     }
 }
 
-# 4) sign --json / verify-sig --json -> native build/strata-pack
+# 4) sign [--json] / verify-sig [--json] -> native build/strata-pack (zero Python)
 is_sign_cmd = 0
 if strata_common.str_eq(cmd, "sign") == 1 or strata_common.str_eq(cmd, "verify-sig") == 1 {
     is_sign_cmd = 1
@@ -1177,15 +1415,17 @@ if is_sign_cmd == 1 and sys.access(pack_bin, 1) == 0 {
         ap = rd_u64(argv_ptr + i * 8)
         if _cstr_eq(ap, "--json") == 1 {
             is_json = 1
-        } else if _cstr_eq(ap, "--key") == 1 and i + 1 < argc {
+        }
+        if _cstr_eq(ap, "--key") == 1 and i + 1 < argc {
             i += 1
             key_p = rd_u64(argv_ptr + i * 8)
-        } else if strata_common.rd_u8(ap) != 45 {
+        }
+        if _cstr_eq(ap, "--json") == 0 and _cstr_eq(ap, "--key") == 0 and strata_common.rd_u8(ap) != 45 {
             bin_p = ap
         }
         i += 1
     }
-    if is_json == 1 and bin_p != 0 {
+    if bin_p != 0 {
         _align8_pool()
         av = _pool_cur()
         _wr_u64_pool(pack_bin)
@@ -1193,12 +1433,49 @@ if is_sign_cmd == 1 and sys.access(pack_bin, 1) == 0 {
         _wr_u64_pool(bin_p)
         _wr_u64_pool(key_p)
         _wr_u64_pool(0)
-        if strata_common.str_eq(cmd, "verify-sig") == 1 {
-            rc = _spawn_json_merge_err(pack_bin, av, envp_ptr)
+        is_verify_sig = strata_common.str_eq(cmd, "verify-sig")
+        if is_json == 1 {
+            if is_verify_sig == 1 {
+                rc = _spawn_json_merge_err(pack_bin, av, envp_ptr)
+                exit(rc)
+            }
+            rc = _spawn_argv(pack_bin, av, envp_ptr)
             exit(rc)
         }
-        rc = _spawn_argv(pack_bin, av, envp_ptr)
-        exit(rc)
+        rc = _spawn_capture_all(pack_bin, av, envp_ptr)
+        if is_verify_sig == 0 {
+            if rc != 0 {
+                strata_common.write_all(2, sys.slice_ptr(_pipe_buf[0..16384]), g_cap_len)
+                exit(rc)
+            }
+            strata_common.j_reset()
+            strata_common.j_str("SIGNED ")
+            _j_cstr_basename(bin_p)
+            strata_common.j_str(" -> ")
+            _j_cstr_basename(bin_p)
+            strata_common.j_str(".sig (sha256:")
+            _j_cap_str_field("sha256", 0, 16)
+            strata_common.j_str("...)\n")
+            strata_common.j_flush(1)
+            exit(0)
+        }
+        if rc != 0 {
+            strata_common.j_reset()
+            strata_common.j_str("TAMPERED / SIGNATURE MISMATCH: ")
+            _j_cstr_basename(bin_p)
+            strata_common.j_ch(10)
+            strata_common.j_flush(2)
+            exit(1)
+        }
+        sz = _cap_int_after("size", 0)
+        strata_common.j_reset()
+        strata_common.j_str("VERIFIED ")
+        _j_cstr_basename(bin_p)
+        strata_common.j_str(" (HMAC-SHA256 OK, ")
+        strata_common.j_int(sz)
+        strata_common.j_str(" bytes)\n")
+        strata_common.j_flush(1)
+        exit(0)
     }
 }
 
@@ -1300,41 +1577,93 @@ if strata_common.str_eq(cmd, "new") == 1 and argc == 3 {
     }
 }
 
-# 7) clean (non-JSON) -> remove strata.toml output_dir safely
-if strata_common.str_eq(cmd, "clean") == 1 and argc == 2 {
-    if _load_toml() == 0 {
-        _puts(2, "error: strata.toml not found\n")
-        exit(1)
-    }
-    s0 = pool_pos
-    od_ptr = _pool_cur()
-    if t_outdir_len > 0 {
-        for j in 0..t_outdir_len {
-            _pb_ch(_t_outdir[j])
+# 7) clean [--json] -> remove strata.toml output_dir safely (zero Python)
+if strata_common.str_eq(cmd, "clean") == 1 {
+    cl_json = 0
+    cl_ok = 1
+    ci = 2
+    loop ci < argc {
+        ap = rd_u64(argv_ptr + ci * 8)
+        if _cstr_eq(ap, "--json") == 1 {
+            cl_json = 1
         }
-    } else {
-        _pb_str("build")
+        if _cstr_eq(ap, "--json") == 0 {
+            cl_ok = 0
+        }
+        ci += 1
     }
-    od_len = pool_pos - s0
-    _pb_ch(0)
-    if _is_safe_outdir(od_ptr, od_len) == 0 {
-        _puts(2, "error: refusing to clean unsafe output_dir\n")
-        exit(1)
+    if cl_ok == 1 {
+        if _load_toml() == 0 {
+            if cl_json == 1 {
+                strata_common.j_reset()
+                strata_common.j_str("{\n  \"schema_version\": \"1.0\",\n  \"ok\": false,\n  \"command\": \"clean\",\n  \"error\": \"No strata.toml found in current directory\"\n}\n")
+                strata_common.j_flush(1)
+                exit(1)
+            }
+            _puts(2, "error: strata.toml not found\n")
+            exit(1)
+        }
+        s0 = pool_pos
+        od_ptr = _pool_cur()
+        if t_outdir_len > 0 {
+            for j in 0..t_outdir_len {
+                _pb_ch(_t_outdir[j])
+            }
+        }
+        if t_outdir_len == 0 {
+            _pb_str("build")
+        }
+        od_len = pool_pos - s0
+        _pb_ch(0)
+        if _is_safe_outdir(od_ptr, od_len) == 0 {
+            if cl_json == 1 {
+                strata_common.j_reset()
+                strata_common.j_str("{\n  \"schema_version\": \"1.0\",\n  \"ok\": false,\n  \"command\": \"clean\",\n  \"error\": \"refusing to clean unsafe output_dir\"\n}\n")
+                strata_common.j_flush(1)
+                exit(1)
+            }
+            _puts(2, "error: refusing to clean unsafe output_dir\n")
+            exit(1)
+        }
+        removed = 0
+        if sys.access(od_ptr, 0) == 0 {
+            _align8_pool()
+            av = _pool_cur()
+            _wr_u64_pool(fl_rm)
+            _wr_u64_pool(fl_rf)
+            _wr_u64_pool(od_ptr)
+            _wr_u64_pool(0)
+            rc = _spawn_argv(fl_rm, av, envp_ptr)
+            if rc != 0 { exit(rc) }
+            removed = 1
+        }
+        cwd_sl = _cwd[0..4096]
+        cwd_n = _getcwd(sys.slice_ptr(cwd_sl), 4096)
+        clen = 0
+        if cwd_n > 0 {
+            loop clen < 4096 and _cwd[clen] != 0 { clen += 1 }
+        }
+        if cl_json == 1 {
+            strata_common.j_reset()
+            strata_common.j_str("{\n  \"schema_version\": \"1.0\",\n  \"ok\": true,\n  \"command\": \"clean\",\n  \"output_dir\": \"")
+            for k in 0..clen { strata_common.j_ch_escaped(_cwd[k]) }
+            strata_common.j_ch(47)
+            for k in 0..od_len { strata_common.j_ch_escaped(strata_common.rd_u8(od_ptr + k)) }
+            strata_common.j_str("\",\n  \"removed\": ")
+            if removed == 1 { strata_common.j_str("true") }
+            if removed == 0 { strata_common.j_str("false") }
+            strata_common.j_str("\n}\n")
+            strata_common.j_flush(1)
+            exit(0)
+        }
+        if removed == 1 {
+            _puts(1, "Cleaned output directory\n")
+        }
+        if removed == 0 {
+            _puts(1, "Nothing to clean\n")
+        }
+        exit(0)
     }
-    if sys.access(od_ptr, 0) == 0 {
-        _align8_pool()
-        av = _pool_cur()
-        _wr_u64_pool(fl_rm)
-        _wr_u64_pool(fl_rf)
-        _wr_u64_pool(od_ptr)
-        _wr_u64_pool(0)
-        rc = _spawn_argv(fl_rm, av, envp_ptr)
-        if rc != 0 { exit(rc) }
-        _puts(1, "Cleaned output directory\n")
-    } else {
-        _puts(1, "Nothing to clean\n")
-    }
-    exit(0)
 }
 
 @no_alloc
