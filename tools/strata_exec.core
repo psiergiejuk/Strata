@@ -11,6 +11,7 @@
 //!   ./strata test tools/strata_exec.core
 
 import std.atomic
+import strata_sha256
 
 # ---------------------------------------------------------------------------
 # Direct Linux x86-64 syscalls & page-safe raw memory helpers (inline core1)
@@ -124,252 +125,30 @@ core1 fn _sys_execveat(dirfd: i64, path_ptr: i64, argv_ptr: i64, envp_ptr: i64, 
 # FIPS 180-4 SHA-256 (100% pure STRATA, zero heap allocations)
 # ---------------------------------------------------------------------------
 
-table _sha_k[64] {
-    v: i64
-}
-
-table _sha_w[64] {
-    v: i64
-}
-
-table _sha_h[8] {
-    v: i64
-}
-
-buf _sha_blk[64]
-buf _sha_out[32]
 buf _sha_hex[64]
-
-@no_alloc
-fn _sha_init_k() -> i64 {
-    _sha_k.v[0] = 1116352408
-    _sha_k.v[1] = 1899447441
-    _sha_k.v[2] = 3049323471
-    _sha_k.v[3] = 3921009573
-    _sha_k.v[4] = 961987163
-    _sha_k.v[5] = 1508970993
-    _sha_k.v[6] = 2453635748
-    _sha_k.v[7] = 2870763221
-    _sha_k.v[8] = 3624381080
-    _sha_k.v[9] = 310598401
-    _sha_k.v[10] = 607225278
-    _sha_k.v[11] = 1426881987
-    _sha_k.v[12] = 1925078388
-    _sha_k.v[13] = 2162078206
-    _sha_k.v[14] = 2614888103
-    _sha_k.v[15] = 3248222580
-    _sha_k.v[16] = 3835390401
-    _sha_k.v[17] = 4022224774
-    _sha_k.v[18] = 264347078
-    _sha_k.v[19] = 604807628
-    _sha_k.v[20] = 770255983
-    _sha_k.v[21] = 1249150122
-    _sha_k.v[22] = 1555081692
-    _sha_k.v[23] = 1996064986
-    _sha_k.v[24] = 2554220882
-    _sha_k.v[25] = 2821834349
-    _sha_k.v[26] = 2952996808
-    _sha_k.v[27] = 3210313671
-    _sha_k.v[28] = 3336571891
-    _sha_k.v[29] = 3584528711
-    _sha_k.v[30] = 113926993
-    _sha_k.v[31] = 338241895
-    _sha_k.v[32] = 666307205
-    _sha_k.v[33] = 773529912
-    _sha_k.v[34] = 1294757372
-    _sha_k.v[35] = 1396182291
-    _sha_k.v[36] = 1695183700
-    _sha_k.v[37] = 1986661051
-    _sha_k.v[38] = 2177026350
-    _sha_k.v[39] = 2456956037
-    _sha_k.v[40] = 2730485921
-    _sha_k.v[41] = 2820302411
-    _sha_k.v[42] = 3259730800
-    _sha_k.v[43] = 3345764771
-    _sha_k.v[44] = 3516065817
-    _sha_k.v[45] = 3600352804
-    _sha_k.v[46] = 4094571909
-    _sha_k.v[47] = 275423344
-    _sha_k.v[48] = 430227734
-    _sha_k.v[49] = 506948616
-    _sha_k.v[50] = 659060556
-    _sha_k.v[51] = 883997877
-    _sha_k.v[52] = 958139571
-    _sha_k.v[53] = 1322822218
-    _sha_k.v[54] = 1537002063
-    _sha_k.v[55] = 1747873779
-    _sha_k.v[56] = 1955562222
-    _sha_k.v[57] = 2024104815
-    _sha_k.v[58] = 2227730452
-    _sha_k.v[59] = 2361852424
-    _sha_k.v[60] = 2428436474
-    _sha_k.v[61] = 2756734187
-    _sha_k.v[62] = 3204031479
-    _sha_k.v[63] = 3329325298
-    return 0
-}
-
-@pure
-@no_alloc
-fn _rotr32(x: i64, n: i64) -> i64 {
-    v = x & 4294967295
-    return ((v >> n) | (v << (32 - n))) & 4294967295
-}
-
-@no_alloc
-fn _sha_compress() -> i64 {
-    for i in 0..16 {
-        j = i * 4
-        b0 = _sha_blk[j]
-        b1 = _sha_blk[j + 1]
-        b2 = _sha_blk[j + 2]
-        b3 = _sha_blk[j + 3]
-        _sha_w.v[i] = (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
-    }
-    for i in 16..64 {
-        w15 = _sha_w.v[i - 15]
-        w2 = _sha_w.v[i - 2]
-        s0 = _rotr32(w15, 7) ^ _rotr32(w15, 18) ^ (w15 >> 3)
-        s1 = _rotr32(w2, 17) ^ _rotr32(w2, 19) ^ (w2 >> 10)
-        _sha_w.v[i] = (_sha_w.v[i - 16] + s0 + _sha_w.v[i - 7] + s1) & 4294967295
-    }
-
-    a = _sha_h.v[0]
-    b = _sha_h.v[1]
-    c = _sha_h.v[2]
-    d = _sha_h.v[3]
-    e = _sha_h.v[4]
-    f = _sha_h.v[5]
-    g = _sha_h.v[6]
-    h = _sha_h.v[7]
-
-    for i in 0..64 {
-        S1 = _rotr32(e, 6) ^ _rotr32(e, 11) ^ _rotr32(e, 25)
-        not_e = e ^ 4294967295
-        ch = (e & f) ^ (not_e & g)
-        temp1 = (h + S1 + ch + _sha_k.v[i] + _sha_w.v[i]) & 4294967295
-        S0 = _rotr32(a, 2) ^ _rotr32(a, 13) ^ _rotr32(a, 22)
-        maj = (a & b) ^ (a & c) ^ (b & c)
-        temp2 = (S0 + maj) & 4294967295
-
-        h = g
-        g = f
-        f = e
-        e = (d + temp1) & 4294967295
-        d = c
-        c = b
-        b = a
-        a = (temp1 + temp2) & 4294967295
-    }
-
-    _sha_h.v[0] = (_sha_h.v[0] + a) & 4294967295
-    _sha_h.v[1] = (_sha_h.v[1] + b) & 4294967295
-    _sha_h.v[2] = (_sha_h.v[2] + c) & 4294967295
-    _sha_h.v[3] = (_sha_h.v[3] + d) & 4294967295
-    _sha_h.v[4] = (_sha_h.v[4] + e) & 4294967295
-    _sha_h.v[5] = (_sha_h.v[5] + f) & 4294967295
-    _sha_h.v[6] = (_sha_h.v[6] + g) & 4294967295
-    _sha_h.v[7] = (_sha_h.v[7] + h) & 4294967295
-    return 0
-}
-
-/// Computes SHA-256 of raw memory region `[base, base + length)` into `_sha_out[0..32]`.
-@no_alloc
-fn sha256_mem(base: i64, length: i64) -> i64 {
-    _sha_init_k()
-    _sha_h.v[0] = 1779033703
-    _sha_h.v[1] = 3144134277
-    _sha_h.v[2] = 1013904242
-    _sha_h.v[3] = 2773480762
-    _sha_h.v[4] = 1359893119
-    _sha_h.v[5] = 2600822924
-    _sha_h.v[6] = 528734635
-    _sha_h.v[7] = 1541459225
-
-    pos = 0
-    loop pos + 64 <= length {
-        i = 0
-        loop i < 64 {
-            _sha_blk[i] = rd_u8(base + pos + i)
-            i = i + 1
-        }
-        _sha_compress()
-        pos = pos + 64
-    }
-
-    rem = length - pos
-    i = 0
-    loop i < 64 {
-        _sha_blk[i] = 0
-        i = i + 1
-    }
-    i = 0
-    loop i < rem {
-        _sha_blk[i] = rd_u8(base + pos + i)
-        i = i + 1
-    }
-    _sha_blk[rem] = 128
-
-    if rem >= 56 {
-        _sha_compress()
-        i = 0
-        loop i < 64 {
-            _sha_blk[i] = 0
-            i = i + 1
-        }
-    }
-
-    bit_len = length * 8
-    _sha_blk[56] = (bit_len >> 56) & 255
-    _sha_blk[57] = (bit_len >> 48) & 255
-    _sha_blk[58] = (bit_len >> 40) & 255
-    _sha_blk[59] = (bit_len >> 32) & 255
-    _sha_blk[60] = (bit_len >> 24) & 255
-    _sha_blk[61] = (bit_len >> 16) & 255
-    _sha_blk[62] = (bit_len >> 8) & 255
-    _sha_blk[63] = bit_len & 255
-    _sha_compress()
-
-    for w in 0..8 {
-        hv = _sha_h.v[w]
-        o = w * 4
-        _sha_out[o] = (hv >> 24) & 255
-        _sha_out[o + 1] = (hv >> 16) & 255
-        _sha_out[o + 2] = (hv >> 8) & 255
-        _sha_out[o + 3] = hv & 255
-    }
-    return 0
-}
-
-@no_alloc
 fn sha256_matches_mem(expected_ptr: i64) -> i64 {
     diff = 0
     for i in 0..32 {
-        diff = diff | (_sha_out[i] ^ rd_u8(expected_ptr + i))
+        diff = diff | (strata_sha256.out_byte(i) ^ rd_u8(expected_ptr + i))
     }
-    if diff == 0 {
-        return 1
-    }
+    if diff == 0 { return 1 }
     return 0
 }
 
 @pure
 @no_alloc
 fn _hex_nibble(n: i64) -> i64 {
-    if n < 10 {
-        return 48 + n
-    }
+    if n < 10 { return 48 + n }
     return 87 + n
 }
 
 @no_alloc
-fn sha256_format_hex() -> i64 {
+fn sha256_format_hex() {
     for i in 0..32 {
-        b = _sha_out[i]
+        b = strata_sha256.out_byte(i)
         _sha_hex[i * 2] = _hex_nibble((b >> 4) & 15)
         _sha_hex[i * 2 + 1] = _hex_nibble(b & 15)
     }
-    return 0
 }
 
 # ---------------------------------------------------------------------------
@@ -387,34 +166,31 @@ table _jstate[4] {
 }
 
 @no_alloc
-fn _j_reset() -> i64 {
+fn _j_reset() {
     _jstate.pos[0] = 0
-    return 0
 }
 
 @no_alloc
-fn _j_ch(c: i64) -> i64 {
+fn _j_ch(c: i64) {
     p = _jstate.pos[0]
     if p < 16380 {
         _jout[p] = c
         _jstate.pos[0] = p + 1
     }
-    return 0
 }
 
 @no_alloc
-fn _j_str(s: []u8) -> i64 {
+fn _j_str(s: []u8) {
     for i in 0..s.len {
         _j_ch(s[i])
     }
-    return 0
 }
 
 @no_alloc
-fn _j_int(n: i64) -> i64 {
+fn _j_int(n: i64) {
     if n == 0 {
         _j_ch(48)
-        return 0
+        return
     }
     v = n
     if v < 0 {
@@ -433,7 +209,6 @@ fn _j_int(n: i64) -> i64 {
         cnt = cnt - 1
         _j_ch(_jnum[cnt])
     }
-    return 0
 }
 
 @no_alloc
@@ -445,56 +220,52 @@ fn _j_flush(fd: i64) -> i64 {
 }
 
 @no_alloc
-fn _j_os_name(os_id: i64) -> i64 {
+fn _j_os_name(os_id: i64) {
     if os_id == 1 {
         _j_str("linux")
-        return 0
+        return
     }
     if os_id == 2 {
         _j_str("windows")
-        return 0
+        return
     }
     if os_id == 3 {
         _j_str("macos")
-        return 0
+        return
     }
     if os_id == 4 {
         _j_str("freebsd")
-        return 0
+        return
     }
     _j_str("os_")
     _j_int(os_id)
-    return 0
 }
 
 @no_alloc
-fn _j_arch_name(arch_id: i64) -> i64 {
+fn _j_arch_name(arch_id: i64) {
     if arch_id == 1 {
         _j_str("x86_64")
-        return 0
+        return
     }
     if arch_id == 2 {
         _j_str("arm64")
-        return 0
+        return
     }
     if arch_id == 3 {
         _j_str("riscv64")
-        return 0
+        return
     }
     _j_str("arch_")
     _j_int(arch_id)
-    return 0
 }
 
 @no_alloc
-fn _j_basename(path: []u8) -> i64 {
+fn _j_basename(path: []u8) {
     start = 0
-    i = 0
-    loop i < path.len {
+    for i in 0..path.len {
         if path[i] == 47 {
             start = i + 1
         }
-        i = i + 1
     }
     i = start
     loop i < path.len {
@@ -505,7 +276,6 @@ fn _j_basename(path: []u8) -> i64 {
         _j_ch(c)
         i = i + 1
     }
-    return 0
 }
 
 @no_alloc
@@ -526,23 +296,15 @@ fn _emit_json_error(msg: []u8) -> i64 {
 @pure
 @no_alloc
 fn _suef_bounds_ok(off: i64, sz: i64, toc_off: i64) -> i64 {
-    if off < 0 {
-        return 0
-    }
-    if sz <= 0 {
-        return 0
-    }
-    if sz > toc_off - off {
-        return 0
-    }
+    if off < 0 { return 0 }
+    if sz <= 0 { return 0 }
+    if sz > toc_off - off { return 0 }
     return 1
 }
 
 @no_alloc
 fn _check_suef_footer(base: i64, fsize: i64) -> i64 {
-    if fsize < 32 {
-        return -1
-    }
+    if fsize < 32 { return -1 }
     f = base + fsize - 32
     # Magic: "SUEF\x01\x00\x00\x00"
     if rd_u8(f) != 83 { return -2 }
@@ -572,9 +334,7 @@ fn _check_suef_footer(base: i64, fsize: i64) -> i64 {
 @no_alloc
 fn _open_and_mmap_path(path: []u8) -> i64 {
     n = path.len
-    if n <= 0 or n >= 4095 {
-        return -1
-    }
+    if n <= 0 or n >= 4095 { return -1 }
     for i in 0..n {
         _path_cstr[i] = path[i]
     }
@@ -587,13 +347,9 @@ fn _open_and_mmap_path(path: []u8) -> i64 {
 
 @no_alloc
 fn _str_eq(a: []u8, b: []u8) -> i64 {
-    if a.len != b.len {
-        return 0
-    }
+    if a.len != b.len { return 0 }
     for i in 0..a.len {
-        if a[i] != b[i] {
-            return 0
-        }
+        if a[i] != b[i] { return 0 }
     }
     return 1
 }
@@ -601,9 +357,7 @@ fn _str_eq(a: []u8, b: []u8) -> i64 {
 @no_alloc
 fn run_inspect(path: []u8) -> i64 {
     fd = _open_and_mmap_path(path)
-    if fd < 0 {
-        return _emit_json_error("cannot open SUEF binary")
-    }
+    if fd < 0 { return _emit_json_error("cannot open SUEF binary") }
     fsize = _sys_lseek(fd, 0, 2)
     if fsize < 32 {
         _sys_close(fd)
@@ -611,9 +365,7 @@ fn run_inspect(path: []u8) -> i64 {
     }
     base = _sys_mmap(0, fsize, 1, 2, fd, 0)
     _sys_close(fd)
-    if base <= 0 {
-        return _emit_json_error("mmap failed")
-    }
+    if base <= 0 { return _emit_json_error("mmap failed") }
 
     chk = _check_suef_footer(base, fsize)
     if chk != 0 {
@@ -633,8 +385,7 @@ fn run_inspect(path: []u8) -> i64 {
     _j_str(",\n  \"slices\": [\n")
 
     all_ok = 1
-    i = 0
-    loop i < slice_cnt {
+    for i in 0..slice_cnt {
         e = base + toc_off + i * 56
         os_id = rd_u16(e)
         arch_id = rd_u16(e + 2)
@@ -647,7 +398,7 @@ fn run_inspect(path: []u8) -> i64 {
             return _emit_json_error("corrupt SUEF slice bounds")
         }
 
-        sha256_mem(base + off, sz)
+        strata_sha256.sha256_mem(base + off, sz)
         ok = sha256_matches_mem(e + 24)
         if ok == 0 {
             all_ok = 0
@@ -681,10 +432,8 @@ fn run_inspect(path: []u8) -> i64 {
             _j_str("false")
         }
         _j_str(", \"sha256\": \"")
-        k = 0
-        loop k < 64 {
+        for k in 0..64 {
             _j_ch(_sha_hex[k])
-            k = k + 1
         }
         _j_str("\"}")
         if i + 1 < slice_cnt {
@@ -692,7 +441,6 @@ fn run_inspect(path: []u8) -> i64 {
         } else {
             _j_str("\n")
         }
-        i = i + 1
     }
 
     if all_ok == 1 {
@@ -712,9 +460,7 @@ fn run_inspect(path: []u8) -> i64 {
 @no_alloc
 fn run_exec(path: []u8, child_argv: i64, envp: i64) -> i64 {
     fd = _open_and_mmap_path(path)
-    if fd < 0 {
-        return _emit_json_error("cannot open SUEF binary")
-    }
+    if fd < 0 { return _emit_json_error("cannot open SUEF binary") }
     fsize = _sys_lseek(fd, 0, 2)
     if fsize < 32 {
         _sys_close(fd)
@@ -722,9 +468,7 @@ fn run_exec(path: []u8, child_argv: i64, envp: i64) -> i64 {
     }
     base = _sys_mmap(0, fsize, 1, 2, fd, 0)
     _sys_close(fd)
-    if base <= 0 {
-        return _emit_json_error("mmap failed")
-    }
+    if base <= 0 { return _emit_json_error("mmap failed") }
 
     chk = _check_suef_footer(base, fsize)
     if chk != 0 {
@@ -739,8 +483,7 @@ fn run_exec(path: []u8, child_argv: i64, envp: i64) -> i64 {
     found_off = -1
     found_sz = 0
     found_hash = 0
-    i = 0
-    loop i < slice_cnt {
+    for i in 0..slice_cnt {
         e = base + toc_off + i * 56
         os_id = rd_u16(e)
         arch_id = rd_u16(e + 2)
@@ -749,7 +492,6 @@ fn run_exec(path: []u8, child_argv: i64, envp: i64) -> i64 {
             found_sz = rd_u64(e + 16)
             found_hash = e + 24
         }
-        i = i + 1
     }
 
     if found_off < 0 {
@@ -761,7 +503,7 @@ fn run_exec(path: []u8, child_argv: i64, envp: i64) -> i64 {
         return _emit_json_error("corrupt linux-x86_64 slice bounds")
     }
 
-    sha256_mem(base + found_off, found_sz)
+    strata_sha256.sha256_mem(base + found_off, found_sz)
     if sha256_matches_mem(found_hash) == 0 {
         _sys_munmap(base, fsize)
         return _emit_json_error("SHA-256 verification failed for linux-x86_64 slice")
@@ -824,13 +566,13 @@ test "FIPS 180-4 SHA-256 empty string and abc NIST test vectors" {
     # SHA-256("") = e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
     buf empty_msg[8]
     esl = empty_msg[0..8]
-    sha256_mem(_slice_ptr(esl), 0)
-    assert(_sha_out[0] == 227)
-    assert(_sha_out[1] == 176)
-    assert(_sha_out[2] == 196)
-    assert(_sha_out[3] == 66)
-    assert(_sha_out[30] == 184)
-    assert(_sha_out[31] == 85)
+    strata_sha256.sha256_mem(_slice_ptr(esl), 0)
+    assert(strata_sha256.out_byte(0) == 227)
+    assert(strata_sha256.out_byte(1) == 176)
+    assert(strata_sha256.out_byte(2) == 196)
+    assert(strata_sha256.out_byte(3) == 66)
+    assert(strata_sha256.out_byte(30) == 184)
+    assert(strata_sha256.out_byte(31) == 85)
 
     # SHA-256("abc") = ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
     buf abc_msg[8]
@@ -838,13 +580,13 @@ test "FIPS 180-4 SHA-256 empty string and abc NIST test vectors" {
     abc_msg[1] = 98
     abc_msg[2] = 99
     asl = abc_msg[0..8]
-    sha256_mem(_slice_ptr(asl), 3)
-    assert(_sha_out[0] == 186)
-    assert(_sha_out[1] == 120)
-    assert(_sha_out[2] == 22)
-    assert(_sha_out[3] == 191)
-    assert(_sha_out[30] == 21)
-    assert(_sha_out[31] == 173)
+    strata_sha256.sha256_mem(_slice_ptr(asl), 3)
+    assert(strata_sha256.out_byte(0) == 186)
+    assert(strata_sha256.out_byte(1) == 120)
+    assert(strata_sha256.out_byte(2) == 22)
+    assert(strata_sha256.out_byte(3) == 191)
+    assert(strata_sha256.out_byte(30) == 21)
+    assert(strata_sha256.out_byte(31) == 173)
 }
 
 # ---------------------------------------------------------------------------

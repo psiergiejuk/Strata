@@ -12,6 +12,7 @@
 //!   ./strata test tools/strata_pack.core
 
 import std.atomic
+import strata_sha256
 
 # ---------------------------------------------------------------------------
 # Direct Linux x86-64 syscalls & page-safe memory access (inline core1)
@@ -78,239 +79,22 @@ core1 fn _sys_munmap(addr: i64, length: i64) -> i64 clobbers(rax, rcx, r11) {
 # FIPS 180-4 SHA-256 & RFC 2104 / 4231 HMAC-SHA256 (100% pure STRATA)
 # ---------------------------------------------------------------------------
 
-table _sha_k[64] {
-    v: i64
-}
-
-table _sha_w[64] {
-    v: i64
-}
-
-table _sha_h[8] {
-    v: i64
-}
-
-buf _sha_blk[64]
-buf _sha_out[32]
 buf _hmac_kpad[64]
 buf _hmac_inner[32]
 buf _hmac_outer_in[96]
 buf _hmac_out[32]
 
-@no_alloc
-fn _sha_init_k() -> i64 {
-    _sha_k.v[0] = 1116352408
-    _sha_k.v[1] = 1899447441
-    _sha_k.v[2] = 3049323471
-    _sha_k.v[3] = 3921009573
-    _sha_k.v[4] = 961987163
-    _sha_k.v[5] = 1508970993
-    _sha_k.v[6] = 2453635748
-    _sha_k.v[7] = 2870763221
-    _sha_k.v[8] = 3624381080
-    _sha_k.v[9] = 310598401
-    _sha_k.v[10] = 607225278
-    _sha_k.v[11] = 1426881987
-    _sha_k.v[12] = 1925078388
-    _sha_k.v[13] = 2162078206
-    _sha_k.v[14] = 2614888103
-    _sha_k.v[15] = 3248222580
-    _sha_k.v[16] = 3835390401
-    _sha_k.v[17] = 4022224774
-    _sha_k.v[18] = 264347078
-    _sha_k.v[19] = 604807628
-    _sha_k.v[20] = 770255983
-    _sha_k.v[21] = 1249150122
-    _sha_k.v[22] = 1555081692
-    _sha_k.v[23] = 1996064986
-    _sha_k.v[24] = 2554220882
-    _sha_k.v[25] = 2821834349
-    _sha_k.v[26] = 2952996808
-    _sha_k.v[27] = 3210313671
-    _sha_k.v[28] = 3336571891
-    _sha_k.v[29] = 3584528711
-    _sha_k.v[30] = 113926993
-    _sha_k.v[31] = 338241895
-    _sha_k.v[32] = 666307205
-    _sha_k.v[33] = 773529912
-    _sha_k.v[34] = 1294757372
-    _sha_k.v[35] = 1396182291
-    _sha_k.v[36] = 1695183700
-    _sha_k.v[37] = 1986661051
-    _sha_k.v[38] = 2177026350
-    _sha_k.v[39] = 2456956037
-    _sha_k.v[40] = 2730485921
-    _sha_k.v[41] = 2820302411
-    _sha_k.v[42] = 3259730800
-    _sha_k.v[43] = 3345764771
-    _sha_k.v[44] = 3516065817
-    _sha_k.v[45] = 3600352804
-    _sha_k.v[46] = 4094571909
-    _sha_k.v[47] = 275423344
-    _sha_k.v[48] = 430227734
-    _sha_k.v[49] = 506948616
-    _sha_k.v[50] = 659060556
-    _sha_k.v[51] = 883997877
-    _sha_k.v[52] = 958139571
-    _sha_k.v[53] = 1322822218
-    _sha_k.v[54] = 1537002063
-    _sha_k.v[55] = 1747873779
-    _sha_k.v[56] = 1955562222
-    _sha_k.v[57] = 2024104815
-    _sha_k.v[58] = 2227730452
-    _sha_k.v[59] = 2361852424
-    _sha_k.v[60] = 2428436474
-    _sha_k.v[61] = 2756734187
-    _sha_k.v[62] = 3204031479
-    _sha_k.v[63] = 3329325298
-    return 0
-}
-
-@no_alloc
-fn _sha_reset() -> i64 {
-    _sha_init_k()
-    _sha_h.v[0] = 1779033703
-    _sha_h.v[1] = 3144134277
-    _sha_h.v[2] = 1013904242
-    _sha_h.v[3] = 2773480762
-    _sha_h.v[4] = 1359893119
-    _sha_h.v[5] = 2600822924
-    _sha_h.v[6] = 528734635
-    _sha_h.v[7] = 1541459225
-    return 0
-}
-
-@pure
-@no_alloc
-fn _rotr32(x: i64, n: i64) -> i64 {
-    v = x & 4294967295
-    return ((v >> n) | (v << (32 - n))) & 4294967295
-}
-
-@no_alloc
-fn _sha_compress() -> i64 {
-    for i in 0..16 {
-        j = i * 4
-        b0 = _sha_blk[j]
-        b1 = _sha_blk[j + 1]
-        b2 = _sha_blk[j + 2]
-        b3 = _sha_blk[j + 3]
-        _sha_w.v[i] = (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
-    }
-    for i in 16..64 {
-        w15 = _sha_w.v[i - 15]
-        w2 = _sha_w.v[i - 2]
-        s0 = _rotr32(w15, 7) ^ _rotr32(w15, 18) ^ (w15 >> 3)
-        s1 = _rotr32(w2, 17) ^ _rotr32(w2, 19) ^ (w2 >> 10)
-        _sha_w.v[i] = (_sha_w.v[i - 16] + s0 + _sha_w.v[i - 7] + s1) & 4294967295
-    }
-    a = _sha_h.v[0]
-    b = _sha_h.v[1]
-    c = _sha_h.v[2]
-    d = _sha_h.v[3]
-    e = _sha_h.v[4]
-    f = _sha_h.v[5]
-    g = _sha_h.v[6]
-    h = _sha_h.v[7]
-    for i in 0..64 {
-        S1 = _rotr32(e, 6) ^ _rotr32(e, 11) ^ _rotr32(e, 25)
-        not_e = e ^ 4294967295
-        ch = (e & f) ^ (not_e & g)
-        temp1 = (h + S1 + ch + _sha_k.v[i] + _sha_w.v[i]) & 4294967295
-        S0 = _rotr32(a, 2) ^ _rotr32(a, 13) ^ _rotr32(a, 22)
-        maj = (a & b) ^ (a & c) ^ (b & c)
-        temp2 = (S0 + maj) & 4294967295
-        h = g
-        g = f
-        f = e
-        e = (d + temp1) & 4294967295
-        d = c
-        c = b
-        b = a
-        a = (temp1 + temp2) & 4294967295
-    }
-    _sha_h.v[0] = (_sha_h.v[0] + a) & 4294967295
-    _sha_h.v[1] = (_sha_h.v[1] + b) & 4294967295
-    _sha_h.v[2] = (_sha_h.v[2] + c) & 4294967295
-    _sha_h.v[3] = (_sha_h.v[3] + d) & 4294967295
-    _sha_h.v[4] = (_sha_h.v[4] + e) & 4294967295
-    _sha_h.v[5] = (_sha_h.v[5] + f) & 4294967295
-    _sha_h.v[6] = (_sha_h.v[6] + g) & 4294967295
-    _sha_h.v[7] = (_sha_h.v[7] + h) & 4294967295
-    return 0
-}
-
-@no_alloc
-fn _sha_finish_mem(base: i64, length: i64, prefix_bytes: i64) -> i64 {
-    pos = 0
-    loop pos + 64 <= length {
-        i = 0
-        loop i < 64 {
-            _sha_blk[i] = rd_u8(base + pos + i)
-            i = i + 1
-        }
-        _sha_compress()
-        pos = pos + 64
-    }
-    rem = length - pos
-    i = 0
-    loop i < 64 {
-        _sha_blk[i] = 0
-        i = i + 1
-    }
-    i = 0
-    loop i < rem {
-        _sha_blk[i] = rd_u8(base + pos + i)
-        i = i + 1
-    }
-    _sha_blk[rem] = 128
-    if rem >= 56 {
-        _sha_compress()
-        i = 0
-        loop i < 64 {
-            _sha_blk[i] = 0
-            i = i + 1
-        }
-    }
-    bit_len = (prefix_bytes + length) * 8
-    _sha_blk[56] = (bit_len >> 56) & 255
-    _sha_blk[57] = (bit_len >> 48) & 255
-    _sha_blk[58] = (bit_len >> 40) & 255
-    _sha_blk[59] = (bit_len >> 32) & 255
-    _sha_blk[60] = (bit_len >> 24) & 255
-    _sha_blk[61] = (bit_len >> 16) & 255
-    _sha_blk[62] = (bit_len >> 8) & 255
-    _sha_blk[63] = bit_len & 255
-    _sha_compress()
-
-    for w in 0..8 {
-        hv = _sha_h.v[w]
-        o = w * 4
-        _sha_out[o] = (hv >> 24) & 255
-        _sha_out[o + 1] = (hv >> 16) & 255
-        _sha_out[o + 2] = (hv >> 8) & 255
-        _sha_out[o + 3] = hv & 255
-    }
-    return 0
-}
-
-@no_alloc
-fn sha256_mem(base: i64, length: i64) -> i64 {
-    _sha_reset()
-    return _sha_finish_mem(base, length, 0)
-}
-
 /// Computes RFC 2104 HMAC-SHA256(key, [msg_base, msg_base + msg_len)) into `_hmac_out[0..32]`.
 @no_alloc
-fn hmac_sha256_mem(key: []u8, msg_base: i64, msg_len: i64) -> i64 {
+fn hmac_sha256_mem(key: []u8, msg_base: i64, msg_len: i64) {
     for i in 0..64 {
         _hmac_kpad[i] = 0
     }
     if key.len > 64 {
         kptr = _slice_ptr(key)
-        sha256_mem(kptr, key.len)
+        strata_sha256.sha256_mem(kptr, key.len)
         for i in 0..32 {
-            _hmac_kpad[i] = _sha_out[i]
+            _hmac_kpad[i] = strata_sha256.out_byte(i)
         }
     } else {
         for i in 0..key.len {
@@ -319,14 +103,14 @@ fn hmac_sha256_mem(key: []u8, msg_base: i64, msg_len: i64) -> i64 {
     }
 
     # Inner hash: SHA256((key ^ 0x36) || msg)
-    _sha_reset()
+    strata_sha256.reset()
     for i in 0..64 {
-        _sha_blk[i] = _hmac_kpad[i] ^ 54
+        strata_sha256.set_blk(i, _hmac_kpad[i] ^ 54)
     }
-    _sha_compress()
-    _sha_finish_mem(msg_base, msg_len, 64)
+    strata_sha256.compress()
+    strata_sha256.finish_mem(msg_base, msg_len, 64)
     for i in 0..32 {
-        _hmac_inner[i] = _sha_out[i]
+        _hmac_inner[i] = strata_sha256.out_byte(i)
     }
 
     # Outer hash: SHA256((key ^ 0x5c) || inner_digest)
@@ -337,11 +121,10 @@ fn hmac_sha256_mem(key: []u8, msg_base: i64, msg_len: i64) -> i64 {
         _hmac_outer_in[64 + i] = _hmac_inner[i]
     }
     osl = _hmac_outer_in[0..96]
-    sha256_mem(_slice_ptr(osl), 96)
+    strata_sha256.sha256_mem(_slice_ptr(osl), 96)
     for i in 0..32 {
-        _hmac_out[i] = _sha_out[i]
+        _hmac_out[i] = strata_sha256.out_byte(i)
     }
-    return 0
 }
 
 # ---------------------------------------------------------------------------
@@ -364,34 +147,31 @@ table _jstate[4] {
 }
 
 @no_alloc
-fn _j_reset() -> i64 {
+fn _j_reset() {
     _jstate.pos[0] = 0
-    return 0
 }
 
 @no_alloc
-fn _j_ch(c: i64) -> i64 {
+fn _j_ch(c: i64) {
     p = _jstate.pos[0]
     if p < 16380 {
         _jout[p] = c
         _jstate.pos[0] = p + 1
     }
-    return 0
 }
 
 @no_alloc
-fn _j_str(s: []u8) -> i64 {
+fn _j_str(s: []u8) {
     for i in 0..s.len {
         _j_ch(s[i])
     }
-    return 0
 }
 
 @no_alloc
-fn _j_int(n: i64) -> i64 {
+fn _j_int(n: i64) {
     if n == 0 {
         _j_ch(48)
-        return 0
+        return
     }
     v = n
     if v < 0 {
@@ -410,7 +190,6 @@ fn _j_int(n: i64) -> i64 {
         cnt = cnt - 1
         _j_ch(_jnum[cnt])
     }
-    return 0
 }
 
 @no_alloc
@@ -423,30 +202,26 @@ fn _j_flush(fd: i64) -> i64 {
 @pure
 @no_alloc
 fn _hex_nibble(n: i64) -> i64 {
-    if n < 10 {
-        return 48 + n
-    }
+    if n < 10 { return 48 + n }
     return 87 + n
 }
 
 @no_alloc
-fn _j_hex32_from_sha_out() -> i64 {
+fn _j_hex32_from_sha_out() {
     for i in 0..32 {
-        b = _sha_out[i]
+        b = strata_sha256.out_byte(i)
         _j_ch(_hex_nibble((b >> 4) & 15))
         _j_ch(_hex_nibble(b & 15))
     }
-    return 0
 }
 
 @no_alloc
-fn _j_hex32_from_hmac_out() -> i64 {
+fn _j_hex32_from_hmac_out() {
     for i in 0..32 {
         b = _hmac_out[i]
         _j_ch(_hex_nibble((b >> 4) & 15))
         _j_ch(_hex_nibble(b & 15))
     }
-    return 0
 }
 
 @no_alloc
@@ -463,13 +238,9 @@ fn _emit_json_error(cmd: []u8, msg: []u8) -> i64 {
 
 @no_alloc
 fn _str_eq(a: []u8, b: []u8) -> i64 {
-    if a.len != b.len {
-        return 0
-    }
+    if a.len != b.len { return 0 }
     for i in 0..a.len {
-        if a[i] != b[i] {
-            return 0
-        }
+        if a[i] != b[i] { return 0 }
     }
     return 1
 }
@@ -477,9 +248,7 @@ fn _str_eq(a: []u8, b: []u8) -> i64 {
 @no_alloc
 fn _open_ro(path: []u8) -> i64 {
     n = path.len
-    if n <= 0 or n >= 4095 {
-        return -1
-    }
+    if n <= 0 or n >= 4095 { return -1 }
     for i in 0..n {
         _path_cstr[i] = path[i]
     }
@@ -491,9 +260,7 @@ fn _open_ro(path: []u8) -> i64 {
 @no_alloc
 fn _open_wo(path: []u8, mode: i64) -> i64 {
     n = path.len
-    if n <= 0 or n >= 4095 {
-        return -1
-    }
+    if n <= 0 or n >= 4095 { return -1 }
     for i in 0..n {
         _path_cstr[i] = path[i]
     }
@@ -508,9 +275,7 @@ fn _write_all(fd: i64, ptr: i64, n: i64) -> i64 {
     written = 0
     loop written < n {
         w = _sys_write(fd, ptr + written, n - written)
-        if w <= 0 {
-            return -1
-        }
+        if w <= 0 { return -1 }
         written = written + w
     }
     return 0
@@ -525,41 +290,34 @@ fn _write_all(fd: i64, ptr: i64, n: i64) -> i64 {
 @no_alloc
 fn _align16_pad(n: i64) -> i64 {
     r = n & 15
-    if r == 0 {
-        return 0
-    }
+    if r == 0 { return 0 }
     return 16 - r
 }
 
 @no_alloc
-fn _put_u16(pos: i64, v: i64) -> i64 {
+fn _put_u16(pos: i64, v: i64) {
     _tail[pos] = v & 255
     _tail[pos + 1] = (v >> 8) & 255
-    return 0
 }
 
 @no_alloc
-fn _put_u32(pos: i64, v: i64) -> i64 {
+fn _put_u32(pos: i64, v: i64) {
     _tail[pos] = v & 255
     _tail[pos + 1] = (v >> 8) & 255
     _tail[pos + 2] = (v >> 16) & 255
     _tail[pos + 3] = (v >> 24) & 255
-    return 0
 }
 
 @no_alloc
-fn _put_u64(pos: i64, v: i64) -> i64 {
+fn _put_u64(pos: i64, v: i64) {
     _put_u32(pos, v & 4294967295)
     _put_u32(pos + 4, (v >> 32) & 4294967295)
-    return 0
 }
 
 @no_alloc
 fn cmd_pack(pe_path: []u8, elf_path: []u8, out_path: []u8) -> i64 {
     fd_pe = _open_ro(pe_path)
-    if fd_pe < 0 {
-        return _emit_json_error("pack", "cannot open PE32+ input")
-    }
+    if fd_pe < 0 { return _emit_json_error("pack", "cannot open PE32+ input") }
     pe_sz = _sys_lseek(fd_pe, 0, 2)
     if pe_sz < 80 {
         _sys_close(fd_pe)
@@ -567,9 +325,7 @@ fn cmd_pack(pe_path: []u8, elf_path: []u8, out_path: []u8) -> i64 {
     }
     pe_base = _sys_mmap(0, pe_sz, 1, 2, fd_pe, 0)
     _sys_close(fd_pe)
-    if pe_base <= 0 {
-        return _emit_json_error("pack", "mmap PE32+ failed")
-    }
+    if pe_base <= 0 { return _emit_json_error("pack", "mmap PE32+ failed") }
 
     # Verify MZ header and STRATA\x01\x00 universal magic at 0x40
     if rd_u8(pe_base) != 77 or rd_u8(pe_base + 1) != 90 {
@@ -600,13 +356,13 @@ fn cmd_pack(pe_path: []u8, elf_path: []u8, out_path: []u8) -> i64 {
     }
 
     # Compute SHA-256 of both slices
-    sha256_mem(pe_base, pe_sz)
+    strata_sha256.sha256_mem(pe_base, pe_sz)
     for i in 0..32 {
-        _pe_sha[i] = _sha_out[i]
+        _pe_sha[i] = strata_sha256.out_byte(i)
     }
-    sha256_mem(elf_base, elf_sz)
+    strata_sha256.sha256_mem(elf_base, elf_sz)
     for i in 0..32 {
-        _elf_sha[i] = _sha_out[i]
+        _elf_sha[i] = strata_sha256.out_byte(i)
     }
 
     pad1 = _align16_pad(pe_sz)
@@ -680,9 +436,7 @@ fn cmd_pack(pe_path: []u8, elf_path: []u8, out_path: []u8) -> i64 {
     _sys_munmap(elf_base, elf_sz)
     _sys_munmap(pe_base, pe_sz)
 
-    if err != 0 {
-        return _emit_json_error("pack", "write failed")
-    }
+    if err != 0 { return _emit_json_error("pack", "write failed") }
 
     _j_reset()
     _j_str("{\n  \"schema_version\": \"1.0\",\n  \"ok\": true,\n  \"command\": \"pack\",\n  \"format\": \"SUEF\",\n  \"version\": 1,\n  \"total_size\": ")
@@ -708,22 +462,19 @@ fn _basename_start(path: []u8) -> i64 {
 }
 
 @no_alloc
-fn _j_basename(path: []u8) -> i64 {
+fn _j_basename(path: []u8) {
     st = _basename_start(path)
     i = st
     loop i < path.len {
         _j_ch(path[i])
         i = i + 1
     }
-    return 0
 }
 
 @no_alloc
 fn _make_sig_path(path: []u8) -> i64 {
     n = path.len
-    if n <= 0 or n >= 4090 {
-        return -1
-    }
+    if n <= 0 or n >= 4090 { return -1 }
     for i in 0..n {
         _sig_path[i] = path[i]
     }
@@ -738,9 +489,7 @@ fn _make_sig_path(path: []u8) -> i64 {
 @no_alloc
 fn cmd_sign_real(bin_path: []u8, key: []u8) -> i64 {
     fd = _open_ro(bin_path)
-    if fd < 0 {
-        return _emit_json_error("sign", "cannot open binary")
-    }
+    if fd < 0 { return _emit_json_error("sign", "cannot open binary") }
     fsize = _sys_lseek(fd, 0, 2)
     if fsize <= 0 {
         _sys_close(fd)
@@ -748,20 +497,18 @@ fn cmd_sign_real(bin_path: []u8, key: []u8) -> i64 {
     }
     base = _sys_mmap(0, fsize, 1, 2, fd, 0)
     _sys_close(fd)
-    if base <= 0 {
-        return _emit_json_error("sign", "mmap failed")
-    }
+    if base <= 0 { return _emit_json_error("sign", "mmap failed") }
 
-    sha256_mem(base, fsize)
+    strata_sha256.sha256_mem(base, fsize)
     for i in 0..32 {
-        _pe_sha[i] = _sha_out[i]
+        _pe_sha[i] = strata_sha256.out_byte(i)
     }
     hmac_sha256_mem(key, base, fsize)
     _sys_munmap(base, fsize)
 
     # Restore _sha_out from _pe_sha for hex emission
     for i in 0..32 {
-        _sha_out[i] = _pe_sha[i]
+        strata_sha256.set_out(i, _pe_sha[i])
     }
 
     # Build .sig JSON file (100% compatible with strata verify-sig)
@@ -777,19 +524,13 @@ fn cmd_sign_real(bin_path: []u8, key: []u8) -> i64 {
     _j_str("\"\n}\n")
 
     slen = _make_sig_path(bin_path)
-    if slen < 0 {
-        return _emit_json_error("sign", "path too long")
-    }
+    if slen < 0 { return _emit_json_error("sign", "path too long") }
     spsl = _sig_path[0..4112]
     fd_sig = _sys_open(_slice_ptr(spsl), 577, 420)
-    if fd_sig < 0 {
-        return _emit_json_error("sign", "cannot write .sig file")
-    }
+    if fd_sig < 0 { return _emit_json_error("sign", "cannot write .sig file") }
     wrc = _j_flush(fd_sig)
     _sys_close(fd_sig)
-    if wrc < 0 {
-        return _emit_json_error("sign", "failed writing .sig file")
-    }
+    if wrc < 0 { return _emit_json_error("sign", "failed writing .sig file") }
 
     # Emit unified STRATA JSON Protocol response to stdout
     _j_reset()
@@ -823,19 +564,13 @@ fn _jp_skip_ws(base: i64, fsize: i64, p: i64) -> i64 {
 
 @no_alloc
 fn _jp_skip_str(base: i64, fsize: i64, p: i64) -> i64 {
-    if p >= fsize or rd_u8(base + p) != 34 {
-        return -1
-    }
+    if p >= fsize or rd_u8(base + p) != 34 { return -1 }
     p = p + 1
     loop p < fsize {
         c = rd_u8(base + p)
-        if c == 34 {
-            return p + 1
-        }
+        if c == 34 { return p + 1 }
         if c == 92 {
-            if p + 1 >= fsize {
-                return -1
-            }
+            if p + 1 >= fsize { return -1 }
             p = p + 2
         } else if c < 32 {
             return -1
@@ -848,27 +583,18 @@ fn _jp_skip_str(base: i64, fsize: i64, p: i64) -> i64 {
 
 @no_alloc
 fn _jp_str_eq(base: i64, s_start: i64, s_len: i64, lit: []u8) -> i64 {
-    if s_len != lit.len {
-        return 0
-    }
-    i = 0
-    loop i < s_len {
-        if rd_u8(base + s_start + i) != lit[i] {
-            return 0
-        }
-        i = i + 1
+    if s_len != lit.len { return 0 }
+    for i in 0..s_len {
+        if rd_u8(base + s_start + i) != lit[i] { return 0 }
     }
     return 1
 }
 
 @no_alloc
 fn _jp_hex64_eq(base: i64, s_start: i64, s_len: i64, expected_is_hmac: i64) -> i64 {
-    if s_len != 64 {
-        return 0
-    }
+    if s_len != 64 { return 0 }
     diff = 0
-    k = 0
-    loop k < 64 {
+    for k in 0..64 {
         exp = 0
         if expected_is_hmac == 1 {
             exp = _hex_hmac[k]
@@ -876,23 +602,16 @@ fn _jp_hex64_eq(base: i64, s_start: i64, s_len: i64, expected_is_hmac: i64) -> i
             exp = _hex_sha[k]
         }
         diff = diff | (rd_u8(base + s_start + k) ^ exp)
-        k = k + 1
     }
-    if diff == 0 {
-        return 1
-    }
+    if diff == 0 { return 1 }
     return 0
 }
 
 @no_alloc
 fn _verify_sig_json(base: i64, fsize: i64, expected_fsize: i64) -> i64 {
-    if fsize < 10 or fsize > 16384 {
-        return 0
-    }
+    if fsize < 10 or fsize > 16384 { return 0 }
     p = _jp_skip_ws(base, fsize, 0)
-    if p >= fsize or rd_u8(base + p) != 123 {
-        return 0
-    }
+    if p >= fsize or rd_u8(base + p) != 123 { return 0 }
     p = _jp_skip_ws(base, fsize, p + 1)
     seen_sha = 0
     seen_hmac = 0
@@ -905,36 +624,24 @@ fn _verify_sig_json(base: i64, fsize: i64, expected_fsize: i64) -> i64 {
     hmac_ok = 0
     first = 1
     loop 1 == 1 {
-        if p >= fsize {
-            return 0
-        }
+        if p >= fsize { return 0 }
         if rd_u8(base + p) == 125 {
-            if first == 1 {
-                return 0
-            }
+            if first == 1 { return 0 }
             p = _jp_skip_ws(base, fsize, p + 1)
-            if p != fsize {
-                return 0
-            }
+            if p != fsize { return 0 }
             break
         }
         if first == 0 {
-            if rd_u8(base + p) != 44 {
-                return 0
-            }
+            if rd_u8(base + p) != 44 { return 0 }
             p = _jp_skip_ws(base, fsize, p + 1)
         }
         first = 0
         k_start = p + 1
         k_end = _jp_skip_str(base, fsize, p)
-        if k_end < 0 {
-            return 0
-        }
+        if k_end < 0 { return 0 }
         k_len = (k_end - 1) - k_start
         p = _jp_skip_ws(base, fsize, k_end)
-        if p >= fsize or rd_u8(base + p) != 58 {
-            return 0
-        }
+        if p >= fsize or rd_u8(base + p) != 58 { return 0 }
         p = _jp_skip_ws(base, fsize, p + 1)
         if _jp_str_eq(base, k_start, k_len, "algorithm") == 1 {
             if seen_alg == 1 { return 0 }
@@ -959,12 +666,8 @@ fn _verify_sig_json(base: i64, fsize: i64, expected_fsize: i64) -> i64 {
             val = 0
             loop p < fsize {
                 ch = rd_u8(base + p)
-                if ch < 48 or ch > 57 {
-                    break
-                }
-                if val > 900000000000000000 {
-                    return 0
-                }
+                if ch < 48 or ch > 57 { break }
+                if val > 900000000000000000 { return 0 }
                 val = val * 10 + (ch - 48)
                 p = p + 1
             }
@@ -992,18 +695,14 @@ fn _verify_sig_json(base: i64, fsize: i64, expected_fsize: i64) -> i64 {
             return 0
         }
     }
-    if seen_sha == 1 and seen_hmac == 1 and sha_ok == 1 and hmac_ok == 1 and alg_ok == 1 and size_ok == 1 {
-        return 1
-    }
+    if seen_sha == 1 and seen_hmac == 1 and sha_ok == 1 and hmac_ok == 1 and alg_ok == 1 and size_ok == 1 { return 1 }
     return 0
 }
 
 @no_alloc
 fn cmd_verify_sig(bin_path: []u8, key: []u8) -> i64 {
     fd = _open_ro(bin_path)
-    if fd < 0 {
-        return _emit_json_error("verify-sig", "cannot open binary")
-    }
+    if fd < 0 { return _emit_json_error("verify-sig", "cannot open binary") }
     fsize = _sys_lseek(fd, 0, 2)
     if fsize <= 0 {
         _sys_close(fd)
@@ -1011,13 +710,11 @@ fn cmd_verify_sig(bin_path: []u8, key: []u8) -> i64 {
     }
     base = _sys_mmap(0, fsize, 1, 2, fd, 0)
     _sys_close(fd)
-    if base <= 0 {
-        return _emit_json_error("verify-sig", "mmap binary failed")
-    }
+    if base <= 0 { return _emit_json_error("verify-sig", "mmap binary failed") }
 
-    sha256_mem(base, fsize)
+    strata_sha256.sha256_mem(base, fsize)
     for i in 0..32 {
-        _pe_sha[i] = _sha_out[i]
+        _pe_sha[i] = strata_sha256.out_byte(i)
     }
     hmac_sha256_mem(key, base, fsize)
     _sys_munmap(base, fsize)
@@ -1032,14 +729,10 @@ fn cmd_verify_sig(bin_path: []u8, key: []u8) -> i64 {
     }
 
     slen = _make_sig_path(bin_path)
-    if slen < 0 {
-        return _emit_json_error("verify-sig", "path too long")
-    }
+    if slen < 0 { return _emit_json_error("verify-sig", "path too long") }
     spsl = _sig_path[0..4112]
     fd_sig = _sys_open(_slice_ptr(spsl), 0, 0)
-    if fd_sig < 0 {
-        return _emit_json_error("verify-sig", "signature file missing")
-    }
+    if fd_sig < 0 { return _emit_json_error("verify-sig", "signature file missing") }
     sig_sz = _sys_lseek(fd_sig, 0, 2)
     if sig_sz < 66 {
         _sys_close(fd_sig)
@@ -1047,15 +740,13 @@ fn cmd_verify_sig(bin_path: []u8, key: []u8) -> i64 {
     }
     sig_base = _sys_mmap(0, sig_sz, 1, 2, fd_sig, 0)
     _sys_close(fd_sig)
-    if sig_base <= 0 {
-        return _emit_json_error("verify-sig", "mmap signature failed")
-    }
+    if sig_base <= 0 { return _emit_json_error("verify-sig", "mmap signature failed") }
 
     sig_ok = _verify_sig_json(sig_base, sig_sz, fsize)
     _sys_munmap(sig_base, sig_sz)
 
     for i in 0..32 {
-        _sha_out[i] = _pe_sha[i]
+        strata_sha256.set_out(i, _pe_sha[i])
     }
 
     if sig_ok == 1 {
