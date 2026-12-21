@@ -13,6 +13,7 @@
 
 import std.atomic
 import strata_sha256
+import strata_common
 
 # ---------------------------------------------------------------------------
 # Direct Linux x86-64 syscalls & page-safe memory access (inline core1)
@@ -22,14 +23,6 @@ import strata_sha256
 core1 fn _slice_ptr(s: []u8) -> i64 clobbers(rax) {
     rax = rdi
     ret
-}
-
-@no_alloc
-fn rd_u8(addr: i64) -> i64 {
-    aligned = addr & -8
-    shift = (addr & 7) * 8
-    w = atomic.load(aligned)
-    return (w >> shift) & 255
 }
 
 @arch(x86_64)
@@ -131,8 +124,6 @@ fn hmac_sha256_mem(key: []u8, msg_base: i64, msg_len: i64) {
 # JSON Output & Hex Helpers (zero-alloc)
 # ---------------------------------------------------------------------------
 
-buf _jout[16384]
-buf _jnum[32]
 buf _path_cstr[4096]
 buf _sig_path[4112]
 buf _pe_sha[32]
@@ -142,76 +133,12 @@ buf _zeros[16]
 buf _hex_sha[64]
 buf _hex_hmac[64]
 
-table _jstate[4] {
-    pos: i64
-}
-
-@no_alloc
-fn _j_reset() {
-    _jstate.pos[0] = 0
-}
-
-@no_alloc
-fn _j_ch(c: i64) {
-    p = _jstate.pos[0]
-    if p < 16380 {
-        _jout[p] = c
-        _jstate.pos[0] = p + 1
-    }
-}
-
-@no_alloc
-fn _j_str(s: []u8) {
-    for i in 0..s.len {
-        _j_ch(s[i])
-    }
-}
-
-@no_alloc
-fn _j_int(n: i64) {
-    if n == 0 {
-        _j_ch(48)
-        return
-    }
-    v = n
-    if v < 0 {
-        _j_ch(45)
-        v = 0 - v
-    }
-    cnt = 0
-    loop v > 0 {
-        q = v / 10
-        d = v - q * 10
-        _jnum[cnt] = 48 + d
-        cnt = cnt + 1
-        v = q
-    }
-    loop cnt > 0 {
-        cnt = cnt - 1
-        _j_ch(_jnum[cnt])
-    }
-}
-
-@no_alloc
-fn _j_flush(fd: i64) -> i64 {
-    n = _jstate.pos[0]
-    sl = _jout[0..16384]
-    return _sys_write(fd, _slice_ptr(sl), n)
-}
-
-@pure
-@no_alloc
-fn _hex_nibble(n: i64) -> i64 {
-    if n < 10 { return 48 + n }
-    return 87 + n
-}
-
 @no_alloc
 fn _j_hex32_from_sha_out() {
     for i in 0..32 {
         b = strata_sha256.out_byte(i)
-        _j_ch(_hex_nibble((b >> 4) & 15))
-        _j_ch(_hex_nibble(b & 15))
+        strata_common.j_ch(strata_common.hex_nibble((b >> 4) & 15))
+        strata_common.j_ch(strata_common.hex_nibble(b & 15))
     }
 }
 
@@ -219,29 +146,20 @@ fn _j_hex32_from_sha_out() {
 fn _j_hex32_from_hmac_out() {
     for i in 0..32 {
         b = _hmac_out[i]
-        _j_ch(_hex_nibble((b >> 4) & 15))
-        _j_ch(_hex_nibble(b & 15))
+        strata_common.j_ch(strata_common.hex_nibble((b >> 4) & 15))
+        strata_common.j_ch(strata_common.hex_nibble(b & 15))
     }
 }
 
 @no_alloc
 fn _emit_json_error(cmd: []u8, msg: []u8) -> i64 {
-    _j_reset()
-    _j_str("{\"schema_version\":\"1.0\",\"ok\":false,\"command\":\"")
-    _j_str(cmd)
-    _j_str("\",\"error\":\"")
-    _j_str(msg)
-    _j_str("\"}\n")
-    _j_flush(2)
-    return 1
-}
-
-@no_alloc
-fn _str_eq(a: []u8, b: []u8) -> i64 {
-    if a.len != b.len { return 0 }
-    for i in 0..a.len {
-        if a[i] != b[i] { return 0 }
-    }
+    strata_common.j_reset()
+    strata_common.j_str("{\"schema_version\":\"1.0\",\"ok\":false,\"command\":\"")
+    strata_common.j_str(cmd)
+    strata_common.j_str("\",\"error\":\"")
+    strata_common.j_str(msg)
+    strata_common.j_str("\"}\n")
+    strata_common.j_flush(2)
     return 1
 }
 
@@ -268,17 +186,6 @@ fn _open_wo(path: []u8, mode: i64) -> i64 {
     psl = _path_cstr[0..4096]
     # O_WRONLY | O_CREAT | O_TRUNC = 1 | 64 | 512 = 577
     return _sys_open(_slice_ptr(psl), 577, mode)
-}
-
-@no_alloc
-fn _write_all(fd: i64, ptr: i64, n: i64) -> i64 {
-    written = 0
-    loop written < n {
-        w = _sys_write(fd, ptr + written, n - written)
-        if w <= 0 { return -1 }
-        written = written + w
-    }
-    return 0
 }
 
 # ---------------------------------------------------------------------------
@@ -328,11 +235,11 @@ fn cmd_pack(pe_path: []u8, elf_path: []u8, out_path: []u8) -> i64 {
     if pe_base <= 0 { return _emit_json_error("pack", "mmap PE32+ failed") }
 
     # Verify MZ header and STRATA\x01\x00 universal magic at 0x40
-    if rd_u8(pe_base) != 77 or rd_u8(pe_base + 1) != 90 {
+    if strata_common.rd_u8(pe_base) != 77 or strata_common.rd_u8(pe_base + 1) != 90 {
         _sys_munmap(pe_base, pe_sz)
         return _emit_json_error("pack", "outer binary is not a valid PE32+ (missing MZ)")
     }
-    if rd_u8(pe_base + 64) != 83 or rd_u8(pe_base + 65) != 84 or rd_u8(pe_base + 66) != 82 or rd_u8(pe_base + 67) != 65 or rd_u8(pe_base + 68) != 84 or rd_u8(pe_base + 69) != 65 or rd_u8(pe_base + 70) != 1 or rd_u8(pe_base + 71) != 0 {
+    if strata_common.rd_u8(pe_base + 64) != 83 or strata_common.rd_u8(pe_base + 65) != 84 or strata_common.rd_u8(pe_base + 66) != 82 or strata_common.rd_u8(pe_base + 67) != 65 or strata_common.rd_u8(pe_base + 68) != 84 or strata_common.rd_u8(pe_base + 69) != 65 or strata_common.rd_u8(pe_base + 70) != 1 or strata_common.rd_u8(pe_base + 71) != 0 {
         _sys_munmap(pe_base, pe_sz)
         return _emit_json_error("pack", "PE32+ missing STRATA\\x01\\x00 universal magic at 0x40")
     }
@@ -419,30 +326,22 @@ fn cmd_pack(pe_path: []u8, elf_path: []u8, out_path: []u8) -> i64 {
         return _emit_json_error("pack", "cannot create output file")
     }
 
-    err = _write_all(fd_out, pe_base, pe_sz)
-    if err == 0 and pad1 > 0 {
-        err = _write_all(fd_out, zptr, pad1)
-    }
-    if err == 0 {
-        err = _write_all(fd_out, elf_base, elf_sz)
-    }
-    if err == 0 and pad2 > 0 {
-        err = _write_all(fd_out, zptr, pad2)
-    }
-    if err == 0 {
-        err = _write_all(fd_out, tptr, 144)
-    }
+    err = strata_common.write_all(fd_out, pe_base, pe_sz)
+    if err == 0 and pad1 > 0 { err = strata_common.write_all(fd_out, zptr, pad1) }
+    if err == 0 { err = strata_common.write_all(fd_out, elf_base, elf_sz) }
+    if err == 0 and pad2 > 0 { err = strata_common.write_all(fd_out, zptr, pad2) }
+    if err == 0 { err = strata_common.write_all(fd_out, tptr, 144) }
     _sys_close(fd_out)
     _sys_munmap(elf_base, elf_sz)
     _sys_munmap(pe_base, pe_sz)
 
     if err != 0 { return _emit_json_error("pack", "write failed") }
 
-    _j_reset()
-    _j_str("{\n  \"schema_version\": \"1.0\",\n  \"ok\": true,\n  \"command\": \"pack\",\n  \"format\": \"SUEF\",\n  \"version\": 1,\n  \"total_size\": ")
-    _j_int(total_sz)
-    _j_str(",\n  \"slices\": 2\n}\n")
-    _j_flush(1)
+    strata_common.j_reset()
+    strata_common.j_str("{\n  \"schema_version\": \"1.0\",\n  \"ok\": true,\n  \"command\": \"pack\",\n  \"format\": \"SUEF\",\n  \"version\": 1,\n  \"total_size\": ")
+    strata_common.j_int(total_sz)
+    strata_common.j_str(",\n  \"slices\": 2\n}\n")
+    strata_common.j_flush(1)
     return 0
 }
 
@@ -454,21 +353,9 @@ fn cmd_pack(pe_path: []u8, elf_path: []u8, out_path: []u8) -> i64 {
 fn _basename_start(path: []u8) -> i64 {
     last = 0
     for i in 0..path.len {
-        if path[i] == 47 {
-            last = i + 1
-        }
+        if path[i] == 47 { last = i + 1 }
     }
     return last
-}
-
-@no_alloc
-fn _j_basename(path: []u8) {
-    st = _basename_start(path)
-    i = st
-    loop i < path.len {
-        _j_ch(path[i])
-        i = i + 1
-    }
 }
 
 @no_alloc
@@ -512,38 +399,38 @@ fn cmd_sign_real(bin_path: []u8, key: []u8) -> i64 {
     }
 
     # Build .sig JSON file (100% compatible with strata verify-sig)
-    _j_reset()
-    _j_str("{\n  \"algorithm\": \"HMAC-SHA256\",\n  \"file\": \"")
-    _j_basename(bin_path)
-    _j_str("\",\n  \"size\": ")
-    _j_int(fsize)
-    _j_str(",\n  \"sha256\": \"")
+    strata_common.j_reset()
+    strata_common.j_str("{\n  \"algorithm\": \"HMAC-SHA256\",\n  \"file\": \"")
+    strata_common.j_basename(bin_path)
+    strata_common.j_str("\",\n  \"size\": ")
+    strata_common.j_int(fsize)
+    strata_common.j_str(",\n  \"sha256\": \"")
     _j_hex32_from_sha_out()
-    _j_str("\",\n  \"hmac\": \"")
+    strata_common.j_str("\",\n  \"hmac\": \"")
     _j_hex32_from_hmac_out()
-    _j_str("\"\n}\n")
+    strata_common.j_str("\"\n}\n")
 
     slen = _make_sig_path(bin_path)
     if slen < 0 { return _emit_json_error("sign", "path too long") }
     spsl = _sig_path[0..4112]
     fd_sig = _sys_open(_slice_ptr(spsl), 577, 420)
     if fd_sig < 0 { return _emit_json_error("sign", "cannot write .sig file") }
-    wrc = _j_flush(fd_sig)
+    wrc = strata_common.j_flush(fd_sig)
     _sys_close(fd_sig)
     if wrc < 0 { return _emit_json_error("sign", "failed writing .sig file") }
 
     # Emit unified STRATA JSON Protocol response to stdout
-    _j_reset()
-    _j_str("{\n  \"schema_version\": \"1.0\",\n  \"ok\": true,\n  \"command\": \"sign\",\n  \"algorithm\": \"HMAC-SHA256\",\n  \"file\": \"")
-    _j_basename(bin_path)
-    _j_str("\",\n  \"size\": ")
-    _j_int(fsize)
-    _j_str(",\n  \"sha256\": \"")
+    strata_common.j_reset()
+    strata_common.j_str("{\n  \"schema_version\": \"1.0\",\n  \"ok\": true,\n  \"command\": \"sign\",\n  \"algorithm\": \"HMAC-SHA256\",\n  \"file\": \"")
+    strata_common.j_basename(bin_path)
+    strata_common.j_str("\",\n  \"size\": ")
+    strata_common.j_int(fsize)
+    strata_common.j_str(",\n  \"sha256\": \"")
     _j_hex32_from_sha_out()
-    _j_str("\",\n  \"hmac\": \"")
+    strata_common.j_str("\",\n  \"hmac\": \"")
     _j_hex32_from_hmac_out()
-    _j_str("\"\n}\n")
-    _j_flush(1)
+    strata_common.j_str("\"\n}\n")
+    strata_common.j_flush(1)
     return 0
 }
 
@@ -552,9 +439,9 @@ fn cmd_sign_real(bin_path: []u8, key: []u8) -> i64 {
 @no_alloc
 fn _jp_skip_ws(base: i64, fsize: i64, p: i64) -> i64 {
     loop p < fsize {
-        c = rd_u8(base + p)
+        c = strata_common.rd_u8(base + p)
         if c == 32 or c == 9 or c == 10 or c == 13 {
-            p = p + 1
+            p += 1
         } else {
             return p
         }
@@ -564,18 +451,18 @@ fn _jp_skip_ws(base: i64, fsize: i64, p: i64) -> i64 {
 
 @no_alloc
 fn _jp_skip_str(base: i64, fsize: i64, p: i64) -> i64 {
-    if p >= fsize or rd_u8(base + p) != 34 { return -1 }
-    p = p + 1
+    if p >= fsize or strata_common.rd_u8(base + p) != 34 { return -1 }
+    p += 1
     loop p < fsize {
-        c = rd_u8(base + p)
+        c = strata_common.rd_u8(base + p)
         if c == 34 { return p + 1 }
         if c == 92 {
             if p + 1 >= fsize { return -1 }
-            p = p + 2
+            p += 2
         } else if c < 32 {
             return -1
         } else {
-            p = p + 1
+            p += 1
         }
     }
     return -1
@@ -585,7 +472,7 @@ fn _jp_skip_str(base: i64, fsize: i64, p: i64) -> i64 {
 fn _jp_str_eq(base: i64, s_start: i64, s_len: i64, lit: []u8) -> i64 {
     if s_len != lit.len { return 0 }
     for i in 0..s_len {
-        if rd_u8(base + s_start + i) != lit[i] { return 0 }
+        if strata_common.rd_u8(base + s_start + i) != lit[i] { return 0 }
     }
     return 1
 }
@@ -601,7 +488,7 @@ fn _jp_hex64_eq(base: i64, s_start: i64, s_len: i64, expected_is_hmac: i64) -> i
         } else {
             exp = _hex_sha[k]
         }
-        diff = diff | (rd_u8(base + s_start + k) ^ exp)
+        diff = diff | (strata_common.rd_u8(base + s_start + k) ^ exp)
     }
     if diff == 0 { return 1 }
     return 0
@@ -611,7 +498,7 @@ fn _jp_hex64_eq(base: i64, s_start: i64, s_len: i64, expected_is_hmac: i64) -> i
 fn _verify_sig_json(base: i64, fsize: i64, expected_fsize: i64) -> i64 {
     if fsize < 10 or fsize > 16384 { return 0 }
     p = _jp_skip_ws(base, fsize, 0)
-    if p >= fsize or rd_u8(base + p) != 123 { return 0 }
+    if p >= fsize or strata_common.rd_u8(base + p) != 123 { return 0 }
     p = _jp_skip_ws(base, fsize, p + 1)
     seen_sha = 0
     seen_hmac = 0
@@ -625,14 +512,14 @@ fn _verify_sig_json(base: i64, fsize: i64, expected_fsize: i64) -> i64 {
     first = 1
     loop 1 == 1 {
         if p >= fsize { return 0 }
-        if rd_u8(base + p) == 125 {
+        if strata_common.rd_u8(base + p) == 125 {
             if first == 1 { return 0 }
             p = _jp_skip_ws(base, fsize, p + 1)
             if p != fsize { return 0 }
             break
         }
         if first == 0 {
-            if rd_u8(base + p) != 44 { return 0 }
+            if strata_common.rd_u8(base + p) != 44 { return 0 }
             p = _jp_skip_ws(base, fsize, p + 1)
         }
         first = 0
@@ -641,7 +528,7 @@ fn _verify_sig_json(base: i64, fsize: i64, expected_fsize: i64) -> i64 {
         if k_end < 0 { return 0 }
         k_len = (k_end - 1) - k_start
         p = _jp_skip_ws(base, fsize, k_end)
-        if p >= fsize or rd_u8(base + p) != 58 { return 0 }
+        if p >= fsize or strata_common.rd_u8(base + p) != 58 { return 0 }
         p = _jp_skip_ws(base, fsize, p + 1)
         if _jp_str_eq(base, k_start, k_len, "algorithm") == 1 {
             if seen_alg == 1 { return 0 }
@@ -661,19 +548,17 @@ fn _verify_sig_json(base: i64, fsize: i64, expected_fsize: i64) -> i64 {
             if seen_size == 1 { return 0 }
             seen_size = 1
             if p >= fsize { return 0 }
-            d0 = rd_u8(base + p)
+            d0 = strata_common.rd_u8(base + p)
             if d0 < 48 or d0 > 57 { return 0 }
             val = 0
             loop p < fsize {
-                ch = rd_u8(base + p)
+                ch = strata_common.rd_u8(base + p)
                 if ch < 48 or ch > 57 { break }
                 if val > 900000000000000000 { return 0 }
                 val = val * 10 + (ch - 48)
-                p = p + 1
+                p += 1
             }
-            if val != expected_fsize {
-                size_ok = 0
-            }
+            if val != expected_fsize { size_ok = 0 }
             p = _jp_skip_ws(base, fsize, p)
         } else if _jp_str_eq(base, k_start, k_len, "sha256") == 1 {
             if seen_sha == 1 { return 0 }
@@ -721,11 +606,11 @@ fn cmd_verify_sig(bin_path: []u8, key: []u8) -> i64 {
 
     for i in 0..32 {
         b1 = _pe_sha[i]
-        _hex_sha[i * 2] = _hex_nibble((b1 >> 4) & 15)
-        _hex_sha[i * 2 + 1] = _hex_nibble(b1 & 15)
+        _hex_sha[i * 2] = strata_common.hex_nibble((b1 >> 4) & 15)
+        _hex_sha[i * 2 + 1] = strata_common.hex_nibble(b1 & 15)
         b2 = _hmac_out[i]
-        _hex_hmac[i * 2] = _hex_nibble((b2 >> 4) & 15)
-        _hex_hmac[i * 2 + 1] = _hex_nibble(b2 & 15)
+        _hex_hmac[i * 2] = strata_common.hex_nibble((b2 >> 4) & 15)
+        _hex_hmac[i * 2 + 1] = strata_common.hex_nibble(b2 & 15)
     }
 
     slen = _make_sig_path(bin_path)
@@ -750,15 +635,15 @@ fn cmd_verify_sig(bin_path: []u8, key: []u8) -> i64 {
     }
 
     if sig_ok == 1 {
-        _j_reset()
-        _j_str("{\n  \"schema_version\": \"1.0\",\n  \"ok\": true,\n  \"command\": \"verify-sig\",\n  \"file\": \"")
-        _j_basename(bin_path)
-        _j_str("\",\n  \"size\": ")
-        _j_int(fsize)
-        _j_str(",\n  \"sha256\": \"")
+        strata_common.j_reset()
+        strata_common.j_str("{\n  \"schema_version\": \"1.0\",\n  \"ok\": true,\n  \"command\": \"verify-sig\",\n  \"file\": \"")
+        strata_common.j_basename(bin_path)
+        strata_common.j_str("\",\n  \"size\": ")
+        strata_common.j_int(fsize)
+        strata_common.j_str(",\n  \"sha256\": \"")
         _j_hex32_from_sha_out()
-        _j_str("\"\n}\n")
-        _j_flush(1)
+        strata_common.j_str("\"\n}\n")
+        strata_common.j_flush(1)
         return 0
     }
     return _emit_json_error("verify-sig", "signature mismatch or tampered binary")
@@ -800,7 +685,7 @@ if argc < 3 {
 }
 
 sub = os.argv(1)
-if _str_eq(sub, "pack") == 1 {
+if strata_common.str_eq(sub, "pack") == 1 {
     if argc < 5 {
         rc = _emit_json_error("pack", "usage: strata-pack pack <win_pe64.exe> <linux_elf64> <out.exe>")
         exit(rc)
@@ -812,7 +697,7 @@ if _str_eq(sub, "pack") == 1 {
     exit(rc)
 }
 
-if _str_eq(sub, "sign") == 1 {
+if strata_common.str_eq(sub, "sign") == 1 {
     a2 = os.argv(2)
     if argc >= 4 {
         k = os.argv(3)
@@ -823,7 +708,7 @@ if _str_eq(sub, "sign") == 1 {
     exit(rc)
 }
 
-if _str_eq(sub, "verify-sig") == 1 {
+if strata_common.str_eq(sub, "verify-sig") == 1 {
     a2 = os.argv(2)
     if argc >= 4 {
         k = os.argv(3)

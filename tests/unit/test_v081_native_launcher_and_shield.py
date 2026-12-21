@@ -327,3 +327,48 @@ def test_syntax_s1_parity_stage0_and_stage2(tmp_path: Path) -> None:
     assert r0.stdout == expected
     assert r2.stdout == expected
 
+
+def test_syntax_s2_expr_fn_and_multi_var_parity(tmp_path: Path) -> None:
+    """S2 syntax: single-expression `fn = expr` and multi-var `var a, b, c: i64 [= init]`."""
+    _need_bootstrapped()
+    stratac = REPO_ROOT / "build" / "stratac"
+    assert stratac.exists()
+    src = tmp_path / "syntax_s2.core"
+    src.write_text(
+        "var a, b, c: i64\n"
+        "var x, y: i64 = 7\n"
+        "\n"
+        "fn add3(p: i64, q: i64, r: i64) -> i64 = p + q + r\n"
+        "fn abs_v(v: i64) -> i64 = if v < 0 { 0 - v } else { v }\n"
+        "fn bump() { a += 10 }\n"
+        "fn inc_all(d: i64) {\n"
+        "    a += d\n"
+        "    b += d * 2\n"
+        "    c += d * 3\n"
+        "}\n"
+        "\n"
+        "bump()\n"
+        "inc_all(5)\n"
+        'print("{a}")\n'
+        'print("{b}")\n'
+        'print("{c}")\n'
+        'print("{x}")\n'
+        'print("{y}")\n'
+        "print(add3(a, b, c))\n"
+        "print(abs_v(-42))\n",
+        encoding="utf-8",
+    )
+    r0 = subprocess.run(
+        [sys.executable, "-m", "strata.cli", "run", str(src)],
+        cwd=str(REPO_ROOT),
+        env={**os.environ, "PYTHONPATH": str(REPO_ROOT / "src")},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    bin2 = tmp_path / "syntax_s2_s2"
+    subprocess.run([str(stratac), str(src), str(bin2)], check=True)
+    r2 = subprocess.run([str(bin2)], capture_output=True, text=True, check=True)
+    expected = "15\n10\n15\n7\n7\n40\n42\n"
+    assert r0.stdout == expected
+    assert r2.stdout == expected

@@ -1,0 +1,116 @@
+//! Shared low-level I/O, hex, string, and streaming JSON helpers for native STRATA tools.
+//! Pure STRATA, zero libc, zero heap allocations (`@no_alloc`).
+
+import std.atomic
+
+buf _jout[16384]
+buf _jnum[32]
+var _jpos: i64
+
+@arch(x86_64)
+core1 fn _sc_slice_ptr(s: []u8) -> i64 clobbers(rax) {
+    rax = rdi
+    ret
+}
+
+@arch(x86_64)
+core1 fn _sc_sys_write(fd: i64, ptr: i64, n: i64) -> i64 clobbers(rax, rcx, r11) {
+    rax = 1
+    syscall
+    ret
+}
+
+@no_alloc
+pub fn rd_u8(addr: i64) -> i64 {
+    aligned = addr & -8
+    shift = (addr & 7) * 8
+    w = atomic.load(aligned)
+    return (w >> shift) & 255
+}
+
+@no_alloc
+pub fn write_all(fd: i64, ptr: i64, n: i64) -> i64 {
+    off = 0
+    loop off < n {
+        w = _sc_sys_write(fd, ptr + off, n - off)
+        if w <= 0 { return -1 }
+        off += w
+    }
+    return 0
+}
+
+@no_alloc
+pub fn str_eq(a: []u8, b: []u8) -> i64 {
+    if a.len != b.len { return 0 }
+    for i in 0..a.len {
+        if a[i] != b[i] { return 0 }
+    }
+    return 1
+}
+
+@no_alloc
+pub fn hex_nibble(n: i64) -> i64 = if n < 10 { 48 + n } else { 87 + n }
+
+@no_alloc
+pub fn j_reset() { _jpos = 0 }
+
+@no_alloc
+pub fn j_ch(c: i64) {
+    p = _jpos
+    if p < 16380 {
+        _jout[p] = c
+        _jpos = p + 1
+    }
+}
+
+@no_alloc
+pub fn j_str(s: []u8) {
+    for i in 0..s.len { j_ch(s[i]) }
+}
+
+@no_alloc
+pub fn j_int(n: i64) {
+    if n == 0 {
+        j_ch(48)
+        return
+    }
+    v = n
+    if v < 0 {
+        j_ch(45)
+        v = 0 - v
+    }
+    cnt = 0
+    loop v > 0 {
+        q = v / 10
+        d = v - q * 10
+        _jnum[cnt] = 48 + d
+        cnt += 1
+        v = q
+    }
+    loop cnt > 0 {
+        cnt -= 1
+        j_ch(_jnum[cnt])
+    }
+}
+
+@no_alloc
+pub fn j_flush(fd: i64) -> i64 {
+    n = _jpos
+    sl = _jout[0..16384]
+    return _sc_sys_write(fd, _sc_slice_ptr(sl), n)
+}
+
+@no_alloc
+pub fn j_basename(path: []u8) {
+    start = 0
+    for i in 0..path.len {
+        if path[i] == 47 { start = i + 1 }
+    }
+    i = start
+    loop i < path.len {
+        c = path[i]
+        if c == 34 or c == 92 { j_ch(92) }
+        j_ch(c)
+        i += 1
+    }
+}
