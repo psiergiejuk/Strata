@@ -719,6 +719,7 @@ def _lower_stmt(
                 "node": "SysWrite",
                 "layer": "core2",
                 "fd_expr": fd_node,
+                "no_newline": True,
                 "span": copy_span(stmt["span"]),
                 "tags": tags,
                 "slice": {

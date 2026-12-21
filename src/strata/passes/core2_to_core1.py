@@ -2165,7 +2165,7 @@ class _LowerState:
                         {"node": "Syscall", "layer": "core1", "span": copy_span(span), "tags": copy_tags(tags)},
                     ]
                 )
-            if not stmt.get("no_newline"):
+            if not stmt.get("no_newline") and not has_fd_expr:
                 nl_label = f".rodata.{len(self.rodata)}"
                 self.rodata.append({"label": nl_label, "bytes": "0a", "span": copy_span(span)})
                 self.instructions.extend(

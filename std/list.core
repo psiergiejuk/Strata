@@ -1,0 +1,172 @@
+//! STRATA Standard Library: list
+//! Flat, contiguous, L1-friendly i64 dynamic list allocated inside a `std.arena`.
+//! Zero `PyObject**` boxing, zero pointer chasing, zero hidden `realloc`.
+//!
+//! Layout inside arena:
+//!   header (24 B): +0=data_ptr, +8=len, +16=cap
+//!   data (cap*8 B): contiguous i64 slots
+
+import std.arena
+
+/// Creates a new flat `i64` list inside arena `a` with fixed capacity `max_items`.
+/// Returns list handle (`i64`), or 0 if allocation failed.
+@no_alloc
+fn make(a: i64, max_items: i64) -> i64 {
+    if max_items <= 0 or max_items > 134217728 {
+        return 0
+    }
+    hdr = arena.alloc_zeroed(a, 24)
+    if hdr == 0 {
+        return 0
+    }
+    data = arena.alloc(a, max_items * 8)
+    if data == 0 {
+        return 0
+    }
+    arena.wr64(hdr, 0, data)
+    arena.wr64(hdr, 1, 0)
+    arena.wr64(hdr, 2, max_items)
+    return hdr
+}
+
+/// Returns current number of elements in `l`.
+@no_alloc
+fn count(l: i64) -> i64 {
+    if l <= 0 {
+        return 0
+    }
+    return arena.rd64(l, 1)
+}
+
+/// Returns maximum capacity of `l`.
+@no_alloc
+fn max_len(l: i64) -> i64 {
+    if l <= 0 {
+        return 0
+    }
+    return arena.rd64(l, 2)
+}
+
+/// Returns 1 if `l` has zero elements, else 0.
+@no_alloc
+fn empty(l: i64) -> i64 {
+    if count(l) == 0 {
+        return 1
+    }
+    return 0
+}
+
+/// Appends `val` to `l`. Returns 1 on success, or 0 if `l` is full/invalid.
+@no_alloc
+fn push(l: i64, val: i64) -> i64 {
+    if l <= 0 {
+        return 0
+    }
+    n = arena.rd64(l, 1)
+    c = arena.rd64(l, 2)
+    if n >= c {
+        return 0
+    }
+    data = arena.rd64(l, 0)
+    arena.wr64(data, n, val)
+    arena.wr64(l, 1, n + 1)
+    return 1
+}
+
+/// Removes and returns the last element, or `fallback` if `l` is empty.
+@no_alloc
+fn pop(l: i64, fallback: i64) -> i64 {
+    if l <= 0 {
+        return fallback
+    }
+    n = arena.rd64(l, 1)
+    if n <= 0 {
+        return fallback
+    }
+    data = arena.rd64(l, 0)
+    n1 = n - 1
+    val = arena.rd64(data, n1)
+    arena.wr64(l, 1, n1)
+    return val
+}
+
+/// Returns element at `idx`, or `fallback` if out of bounds.
+@no_alloc
+fn get(l: i64, idx: i64, fallback: i64) -> i64 {
+    if l <= 0 or idx < 0 {
+        return fallback
+    }
+    n = arena.rd64(l, 1)
+    if idx >= n {
+        return fallback
+    }
+    return arena.rd64(arena.rd64(l, 0), idx)
+}
+
+/// Sets element at `idx` to `val`. Returns 1 on success, or 0 if out of bounds.
+@no_alloc
+fn set(l: i64, idx: i64, val: i64) -> i64 {
+    if l <= 0 or idx < 0 {
+        return 0
+    }
+    n = arena.rd64(l, 1)
+    if idx >= n {
+        return 0
+    }
+    arena.wr64(arena.rd64(l, 0), idx, val)
+    return 1
+}
+
+/// Resets length to 0 in O(1) without freeing backing storage.
+@no_alloc
+fn clear(l: i64) -> i64 {
+    if l <= 0 {
+        return 0
+    }
+    arena.wr64(l, 1, 0)
+    return 1
+}
+
+/// Returns first index of `val` in `l`, or -1 if not found.
+@no_alloc
+fn find(l: i64, val: i64) -> i64 {
+    if l <= 0 {
+        return -1
+    }
+    data = arena.rd64(l, 0)
+    n = arena.rd64(l, 1)
+    i = 0
+    loop i < n {
+        if arena.rd64(data, i) == val {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+/// Returns 1 if `val` is present in `l`, else 0.
+@no_alloc
+fn has_val(l: i64, val: i64) -> i64 {
+    if find(l, val) >= 0 {
+        return 1
+    }
+    return 0
+}
+
+/// Returns the sum of all elements in `l`.
+@no_alloc
+fn total(l: i64) -> i64 {
+    if l <= 0 {
+        return 0
+    }
+    data = arena.rd64(l, 0)
+    n = arena.rd64(l, 1)
+    acc = 0
+    i = 0
+    loop i < n {
+        acc = acc + arena.rd64(data, i)
+        i = i + 1
+    }
+    return acc
+}
