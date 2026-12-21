@@ -85,6 +85,7 @@ ALLOWED_NODES_BY_LAYER: dict[str, frozenset[str]] = {
             "ResultOkExpr",
             "ResultErrExpr",
             "TryExpr",
+            "IfExpr",
             "MatchResultStmt",
         }
     ),

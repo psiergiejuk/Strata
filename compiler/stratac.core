@@ -1227,6 +1227,19 @@ fn alloc_anon_slots(n: i64) -> i64 {
     return 0
 }
 
+fn find_var_slot(start: i64, length: i64) -> i64 {
+    base = st.v[12]
+    cnt = st.v[5]
+    i = base
+    loop i < cnt {
+        if spans_eq(vars.start[i], vars.length[i], start, length) == 1 {
+            return (i - base) + 1
+        }
+        i = i + 1
+    }
+    return -1
+}
+
 fn find_or_add_var(start: i64, length: i64) -> i64 {
     base = st.v[12]
     cnt = st.v[5]
@@ -2739,6 +2752,10 @@ fn parse_primary() -> i64 {
             return 0
         }
         # Compile-time constant
+        if tok_eq2(ns, nl, 105, 102) == 1 {
+            parse_if_expr()
+            return 0
+        }
         cid = find_const_idx(ns, nl)
         if cid >= 0 {
             emit_u8(0x48)
@@ -4034,18 +4051,78 @@ fn is_ident_cont_ch(ch: i64) -> i64 {
     return 0
 }
 
+fn is_simple_ident_span(s_start: i64, s_len: i64) -> i64 {
+    if s_len <= 0 {
+        return 0
+    }
+    if is_ident_start_ch(src[s_start]) == 0 {
+        return 0
+    }
+    k = 1
+    loop k < s_len {
+        if is_ident_cont_ch(src[s_start + k]) == 0 {
+            return 0
+        }
+        k = k + 1
+    }
+    return 1
+}
+
 fn find_interp_end(s_start: i64, s_len: i64, pos: i64) -> i64 {
     if pos + 2 >= s_len {
         return -1
     }
-    if is_ident_start_ch(src[s_start + pos + 1]) == 0 {
-        return -1
+    # Fast path: strict {ident} interpolation (only when var/const/slice exists)
+    if is_ident_start_ch(src[s_start + pos + 1]) == 1 {
+        j = pos + 2
+        loop j < s_len and is_ident_cont_ch(src[s_start + j]) == 1 {
+            j = j + 1
+        }
+        if j < s_len and src[s_start + j] == 125 {
+            id_s = s_start + pos + 1
+            id_l = j - (pos + 1)
+            if find_slicevar_slot(id_s, id_l) >= 0 or find_const_idx(id_s, id_l) >= 0 or find_var_slot(id_s, id_l) >= 0 {
+                return j
+            }
+            return -1
+        }
     }
-    j = pos + 2
-    loop j < s_len and is_ident_cont_ch(src[s_start + j]) == 1 {
+    # Extended path: {expr} interpolation (skip JSON/quoted/colon strings)
+    j = pos + 1
+    depth = 1
+    has_expr_tok = 0
+    bad = 0
+    # Check if starts with "if " (allow nested braces for if-expr)
+    p1 = pos + 1
+    loop p1 < s_len and src[s_start + p1] == 32 {
+        p1 = p1 + 1
+    }
+    if p1 + 2 < s_len and src[s_start + p1] == 105 and src[s_start + p1 + 1] == 102 and src[s_start + p1 + 2] == 32 {
+        has_expr_tok = 1
+    }
+    loop j < s_len and depth > 0 {
+        ch = src[s_start + j]
+        if ch == 34 or ch == 39 {
+            bad = 1
+            break
+        }
+        if ch == 58 and depth == 1 {
+            bad = 1
+            break
+        }
+        if ch == 123 {
+            depth = depth + 1
+        } else if ch == 125 {
+            depth = depth - 1
+            if depth == 0 {
+                break
+            }
+        } else if ch == 43 or ch == 45 or ch == 42 or ch == 47 or ch == 37 or ch == 40 or ch == 91 or ch == 46 {
+            has_expr_tok = 1
+        }
         j = j + 1
     }
-    if j < s_len and src[s_start + j] == 125 {
+    if depth == 0 and bad == 0 and has_expr_tok == 1 and j > pos + 2 {
         return j
     }
     return -1
@@ -4104,40 +4181,52 @@ fn emit_print_str(s_start: i64, s_len: i64) -> i64 {
                 vs = s_start + i + 1
                 vl = j - (i + 1)
                 i = j + 1
-                sl_slot = find_slicevar_slot(vs, vl)
-                if sl_slot >= 0 {
-                    emit_u8(0x48)
-                    emit_u8(0x8B)
-                    emit_u8(0xB5)
-                    emit_u32(0 - sl_slot * 8)
-                    emit_u8(0x48)
-                    emit_u8(0x8B)
-                    emit_u8(0x95)
-                    emit_u32(0 - (sl_slot + 1) * 8)
-                    emit_u8(0x48)
-                    emit_u8(0xC7)
-                    emit_u8(0xC7)
-                    emit_u32(1)
-                    emit_u8(0x48)
-                    emit_u8(0xC7)
-                    emit_u8(0xC0)
-                    emit_u32(1)
-                    emit_u8(0x0F)
-                    emit_u8(0x05)
-                } else {
-                    cid = find_const_idx(vs, vl)
-                    if cid >= 0 {
-                        emit_u8(0x48)
-                        emit_u8(0xB8)
-                        emit_u64(consts.val[cid])
-                    } else {
-                        vslot = find_or_add_var(vs, vl)
+                if is_simple_ident_span(vs, vl) == 1 {
+                    sl_slot = find_slicevar_slot(vs, vl)
+                    if sl_slot >= 0 {
                         emit_u8(0x48)
                         emit_u8(0x8B)
-                        emit_u8(0x85)
-                        emit_u32(0 - vslot * 8)
+                        emit_u8(0xB5)
+                        emit_u32(0 - sl_slot * 8)
+                        emit_u8(0x48)
+                        emit_u8(0x8B)
+                        emit_u8(0x95)
+                        emit_u32(0 - (sl_slot + 1) * 8)
+                        emit_u8(0x48)
+                        emit_u8(0xC7)
+                        emit_u8(0xC7)
+                        emit_u32(1)
+                        emit_u8(0x48)
+                        emit_u8(0xC7)
+                        emit_u8(0xC0)
+                        emit_u32(1)
+                        emit_u8(0x0F)
+                        emit_u8(0x05)
+                    } else {
+                        cid = find_const_idx(vs, vl)
+                        if cid >= 0 {
+                            emit_u8(0x48)
+                            emit_u8(0xB8)
+                            emit_u64(consts.val[cid])
+                        } else {
+                            vslot = find_or_add_var(vs, vl)
+                            emit_u8(0x48)
+                            emit_u8(0x8B)
+                            emit_u8(0x85)
+                            emit_u32(0 - vslot * 8)
+                        }
+                        emit_print_i64_nl(0)
                     }
+                } else {
+                    old_tc = st.v[1]
+                    old_ti = st.v[2]
+                    lex_range(vs, vs + vl)
+                    push_tok(12, vs + vl, 0, 0)
+                    st.v[2] = old_tc
+                    parse_expr()
                     emit_print_i64_nl(0)
+                    st.v[1] = old_tc
+                    st.v[2] = old_ti
                 }
             }
         }
@@ -4193,6 +4282,59 @@ fn parse_block() -> i64 {
     if peek_kind() == 14 {
         st.v[2] = st.v[2] + 1
     }
+    return 0
+}
+
+fn parse_if_expr() -> i64 {
+    parse_cond()
+    # cmp rax, 0; je p_else
+    emit_u8(0x48)
+    emit_u8(0x83)
+    emit_u8(0xF8)
+    emit_u8(0x00)
+    emit_u8(0x0F)
+    emit_u8(0x84)
+    p_else = st.v[3]
+    emit_u32(0)
+    skip_newlines()
+    if peek_kind() == 13 {
+        st.v[2] = st.v[2] + 1
+    }
+    skip_newlines()
+    parse_expr()
+    skip_newlines()
+    if peek_kind() == 14 {
+        st.v[2] = st.v[2] + 1
+    }
+    # jmp p_end
+    emit_u8(0xE9)
+    p_end = st.v[3]
+    emit_u32(0)
+    patch_rel32(p_else, st.v[3])
+    skip_newlines()
+    if peek_kind() == 1 {
+        eidx = st.v[2]
+        if tok_eq4(tok.start[eidx], tok.length[eidx], 101, 108, 115, 101) == 1 {
+            st.v[2] = eidx + 1
+        }
+    }
+    skip_newlines()
+    nidx = st.v[2]
+    if tok.kind[nidx] == 1 and tok_eq2(tok.start[nidx], tok.length[nidx], 105, 102) == 1 {
+        st.v[2] = nidx + 1
+        parse_if_expr()
+    } else {
+        if peek_kind() == 13 {
+            st.v[2] = st.v[2] + 1
+        }
+        skip_newlines()
+        parse_expr()
+        skip_newlines()
+        if peek_kind() == 14 {
+            st.v[2] = st.v[2] + 1
+        }
+    }
+    patch_rel32(p_end, st.v[3])
     return 0
 }
 
