@@ -571,6 +571,513 @@ def _tco_transform_fn(fn: dict[str, Any]) -> dict[str, Any]:
     return {**fn, "body": new_body}
 
 
+def _inst_reads_writes(inst: dict[str, Any]) -> tuple[set[str], set[str]]:
+    """Conservative read/write register sets for a single Core 1 instruction."""
+    kind = inst["node"]
+    reads: set[str] = set()
+    writes: set[str] = set()
+    if kind == "Label":
+        return reads, writes
+    if kind in ("MovImm", "MovSym"):
+        writes.add(inst["dst"])
+    elif kind == "MovReg":
+        reads.add(inst["src"])
+        writes.add(inst["dst"])
+    elif kind in ("AddReg", "SubReg", "MulReg", "AndReg", "OrReg", "XorReg"):
+        reads.add(inst["dst"])
+        reads.add(inst["src"])
+        writes.add(inst["dst"])
+    elif kind in ("NegReg", "ShlImm", "SarImm", "AddImm", "SubImm", "AndImm", "OrImm", "XorImm"):
+        reads.add(inst["dst"])
+        writes.add(inst["dst"])
+    elif kind in ("ShlCl", "SarCl"):
+        reads.add(inst["dst"])
+        reads.add("rcx")
+        writes.add(inst["dst"])
+    elif kind == "CmpImm":
+        reads.add(inst["dst"])
+    elif kind == "CmpReg":
+        reads.add(inst["left"])
+        reads.add(inst["right"])
+    elif kind == "Lea2xImm":
+        reads.add(inst["src"])
+        writes.add(inst["dst"])
+    elif kind == "LoadMem64" or kind == "LoadMemByte":
+        reads.add(inst["addr"])
+        writes.add(inst["dst"])
+    elif kind == "LoadMem64Idx":
+        reads.add(inst["base"])
+        reads.add(inst["index"])
+        writes.add(inst["dst"])
+    elif kind == "StoreMem64" or kind == "StoreByte":
+        reads.add(inst["addr"])
+        reads.add(inst["src"])
+    elif kind == "StoreMem64Idx" or kind == "AddMem64Idx":
+        reads.add(inst["base"])
+        reads.add(inst["index"])
+        reads.add(inst["src"])
+    elif kind == "LoadFrame64":
+        writes.add(inst["dst"])
+    elif kind == "StoreFrame64":
+        reads.add(inst["src"])
+    elif kind == "PushReg":
+        reads.add(inst["reg"])
+    elif kind == "PopReg":
+        writes.add(inst["reg"])
+    elif kind == "Call":
+        # System V AMD64 ABI: caller-saved regs written; rax/r10/r11 are NOT argument inputs.
+        return {"rdi", "rsi", "rdx", "rcx", "r8", "r9", "rsp"}, {
+            "rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11",
+        }
+    else:
+        # Unknown/control/syscall — mark all GPRs as read & written conservatively
+        all_gprs = {"rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "rsp", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"}
+        return all_gprs, all_gprs
+    return reads, writes
+
+
+def _is_reg_dead_after(insns: list[dict[str, Any]], start: int, reg: str) -> bool:
+    """Return True if `reg` is guaranteed overwritten before any read along all forward paths (bounded)."""
+    label_map: dict[str, int] = {}
+    for idx, inst in enumerate(insns):
+        if inst["node"] == "Label":
+            label_map[inst["name"]] = idx
+
+    stack: list[int] = [start]
+    visited: set[int] = set()
+    budget = 256
+    while stack:
+        pos = stack.pop()
+        while pos < len(insns):
+            if pos in visited:
+                break
+            visited.add(pos)
+            budget -= 1
+            if budget <= 0:
+                return False
+            inst = insns[pos]
+            kind = inst["node"]
+            if kind == "Label":
+                pos += 1
+                continue
+            if kind == "Jmp":
+                tgt = label_map.get(inst.get("target", ""))
+                if tgt is None:
+                    return False
+                if tgt not in visited:
+                    stack.append(tgt)
+                break
+            if kind == "Jcc":
+                tgt = label_map.get(inst.get("target", ""))
+                if tgt is None:
+                    return False
+                if tgt not in visited:
+                    stack.append(tgt)
+                pos += 1
+                continue
+            if kind in ("CallReg", "CallIndirectSym", "Syscall"):
+                return False
+            if kind == "Ret":
+                if reg in ("r8", "r9", "r10", "r11", "rcx", "rdx", "rsi", "rdi"):
+                    break
+                return False
+            if kind == "Call":
+                reads, writes = _inst_reads_writes(inst)
+                if reg in reads:
+                    return False
+                if reg in writes:
+                    break
+                pos += 1
+                continue
+            reads, writes = _inst_reads_writes(inst)
+            if reg in reads:
+                return False
+            if reg in writes:
+                break
+            pos += 1
+        else:
+            return False
+    return True
+
+
+_SAFE_SIB_SKIP = frozenset(
+    {"MovImm", "MovSym", "MovReg", "AddReg", "SubReg", "MulReg", "AndReg", "OrReg", "XorReg",
+     "NegReg", "ShlImm", "SarImm", "AddImm", "SubImm", "AndImm", "OrImm", "XorImm",
+     "LoadMem64", "LoadMem64Idx", "LoadMemByte", "LoadFrame64", "Lea2xImm"}
+)
+
+
+def _fold_sib_and_rmw(insns: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Collapse `idx << 3 [+ disp] + base` loads/stores into SIB instructions and `load; add; store` into `add [mem], reg`."""
+    # Pass A0: fold immediate `LoadMem64` / `StoreMem64` and `Lea2xImm` FIRST so they don't hide inside deferred store windows.
+    def _fold_sib_pass(seq: list[dict[str, Any]], *, allow_deferred_store: bool) -> list[dict[str, Any]]:
+        res: list[dict[str, Any]] = []
+        i = 0
+        n = len(seq)
+        while i < n:
+            c0 = seq[i]
+            if (
+                "@raw_asm" not in c0.get("tags", [])
+                and c0["node"] == "MovReg"
+                and c0["src"] != "rsp"
+                and c0["dst"] != c0["src"]
+                and i + 3 < n
+                and seq[i + 1]["node"] == "ShlImm"
+                and seq[i + 1]["dst"] == c0["dst"]
+                and seq[i + 1]["imm"] == 3
+            ):
+                r = c0["dst"]
+                idx_r = c0["src"]
+                disp = 0
+                pos = i + 2
+                if pos < n and seq[pos]["node"] == "AddImm" and seq[pos]["dst"] == r:
+                    disp = seq[pos]["imm"]
+                    pos += 1
+                if (
+                    pos + 1 < n
+                    and seq[pos]["node"] == "AddReg"
+                    and seq[pos]["dst"] == r
+                    and seq[pos]["src"] != r
+                    and seq[pos]["src"] != idx_r
+                ):
+                    base_r = seq[pos]["src"]
+                    nxt = seq[pos + 1]
+                    if nxt["node"] == "LoadMem64" and nxt["addr"] == r and (nxt["dst"] == r or _is_reg_dead_after(seq, pos + 2, r)):
+                        res.append(
+                            {
+                                "node": "LoadMem64Idx",
+                                "layer": "core1",
+                                "dst": nxt["dst"],
+                                "base": base_r,
+                                "index": idx_r,
+                                "disp": disp,
+                                "span": copy_span(nxt["span"]),
+                                "tags": copy_tags(nxt["tags"]),
+                            }
+                        )
+                        i = pos + 2
+                        continue
+                    if nxt["node"] == "StoreMem64" and nxt["addr"] == r and nxt["src"] != r and _is_reg_dead_after(seq, pos + 2, r):
+                        res.append(
+                            {
+                                "node": "StoreMem64Idx",
+                                "layer": "core1",
+                                "base": base_r,
+                                "index": idx_r,
+                                "src": nxt["src"],
+                                "disp": disp,
+                                "span": copy_span(nxt["span"]),
+                                "tags": copy_tags(nxt["tags"]),
+                            }
+                        )
+                        i = pos + 2
+                        continue
+                    if allow_deferred_store and r in ("r8", "r9", "r10", "r11"):
+                        ok = True
+                        store_k = -1
+                        for k in range(pos + 1, min(n, pos + 14)):
+                            ik = seq[k]
+                            if "@raw_asm" in ik.get("tags", []):
+                                ok = False
+                                break
+                            if ik["node"] == "StoreMem64" and ik["addr"] == r and ik["src"] != r:
+                                if _is_reg_dead_after(seq, k + 1, r):
+                                    store_k = k
+                                break
+                            if ik["node"] not in _SAFE_SIB_SKIP:
+                                ok = False
+                                break
+                            rds, wrs = _inst_reads_writes(ik)
+                            if r in rds or r in wrs or base_r in wrs or idx_r in wrs:
+                                ok = False
+                                break
+                        if ok and store_k != -1:
+                            res.extend(seq[pos + 1 : store_k])
+                            sk = seq[store_k]
+                            res.append(
+                                {
+                                    "node": "StoreMem64Idx",
+                                    "layer": "core1",
+                                    "base": base_r,
+                                    "index": idx_r,
+                                    "src": sk["src"],
+                                    "disp": disp,
+                                    "span": copy_span(sk["span"]),
+                                    "tags": copy_tags(sk["tags"]),
+                                }
+                            )
+                            i = store_k + 1
+                            continue
+            if (
+                "@raw_asm" not in c0.get("tags", [])
+                and c0["node"] == "ShlImm"
+                and c0["imm"] == 3
+                and c0["dst"] != "rsp"
+                and i + 2 < n
+            ):
+                r = c0["dst"]
+                disp = 0
+                pos = i + 1
+                if pos < n and seq[pos]["node"] == "AddImm" and seq[pos]["dst"] == r:
+                    disp = seq[pos]["imm"]
+                    pos += 1
+                if (
+                    pos + 1 < n
+                    and seq[pos]["node"] == "AddReg"
+                    and seq[pos]["dst"] == r
+                    and seq[pos]["src"] != r
+                    and seq[pos + 1]["node"] == "LoadMem64"
+                    and seq[pos + 1]["addr"] == r
+                    and (seq[pos + 1]["dst"] == r or _is_reg_dead_after(seq, pos + 2, r))
+                ):
+                    nxt = seq[pos + 1]
+                    res.append(
+                        {
+                            "node": "LoadMem64Idx",
+                            "layer": "core1",
+                            "dst": nxt["dst"],
+                            "base": seq[pos]["src"],
+                            "index": r,
+                            "disp": disp,
+                            "span": copy_span(nxt["span"]),
+                            "tags": copy_tags(nxt["tags"]),
+                        }
+                    )
+                    i = pos + 2
+                    continue
+            if (
+                not allow_deferred_store
+                and "@raw_asm" not in c0.get("tags", [])
+                and c0["node"] == "MovReg"
+                and c0["src"] != "rsp"
+                and i + 2 < n
+                and seq[i + 1]["node"] == "ShlImm"
+                and seq[i + 1]["dst"] == c0["dst"]
+                and seq[i + 1]["imm"] == 1
+                and seq[i + 2]["node"] == "AddImm"
+                and seq[i + 2]["dst"] == c0["dst"]
+            ):
+                res.append(
+                    {
+                        "node": "Lea2xImm",
+                        "layer": "core1",
+                        "dst": c0["dst"],
+                        "src": c0["src"],
+                        "disp": seq[i + 2]["imm"],
+                        "span": copy_span(seq[i + 2]["span"]),
+                        "tags": copy_tags(seq[i + 2]["tags"]),
+                    }
+                )
+                i += 3
+                continue
+            res.append(c0)
+            i += 1
+        return res
+
+    out = _fold_sib_pass(insns, allow_deferred_store=False)
+    out = _fold_sib_pass(out, allow_deferred_store=True)
+
+    # Pass B: fold `MovReg r, src; StoreMem64Idx`, `LoadMem64Idx; AddReg; StoreMem64Idx -> AddMem64Idx`,
+    # `MovReg r, src; LoadMem64Idx (index==r)`, and `MovReg tmp, src; MovReg dst, tmp` (dead tmp).
+    out2: list[dict[str, Any]] = []
+    j = 0
+    m = len(out)
+    while j < m:
+        a = out[j]
+        if (
+            "@raw_asm" not in a.get("tags", [])
+            and a["node"] == "MovReg"
+            and a["dst"] in ("rax", "r8", "r9", "r10", "r11")
+            and j + 1 < m
+            and out[j + 1]["node"] == "MovReg"
+            and out[j + 1]["src"] == a["dst"]
+            and out[j + 1]["dst"] != a["dst"]
+            and _is_reg_dead_after(out, j + 2, a["dst"])
+        ):
+            if out[j + 1]["dst"] != a["src"]:
+                out2.append({"node": "MovReg", "layer": "core1", "dst": out[j + 1]["dst"], "src": a["src"], "span": copy_span(out[j + 1]["span"]), "tags": copy_tags(out[j + 1]["tags"])})
+            j += 2
+            continue
+        if (
+            "@raw_asm" not in a.get("tags", [])
+            and a["node"] == "MovReg"
+            and j + 1 < m
+            and out[j + 1]["node"] == "StoreMem64Idx"
+            and out[j + 1]["src"] == a["dst"]
+            and a["src"] != a["dst"]
+            and _is_reg_dead_after(out, j + 2, a["dst"])
+        ):
+            out2.append({**out[j + 1], "src": a["src"]})
+            j += 2
+            continue
+        if (
+            "@raw_asm" not in a.get("tags", [])
+            and a["node"] == "LoadMem64Idx"
+            and j + 2 < m
+            and out[j + 1]["node"] == "AddReg"
+            and out[j + 1]["dst"] == a["dst"]
+            and out[j + 1]["src"] != a["dst"]
+            and out[j + 2]["node"] == "StoreMem64Idx"
+            and out[j + 2]["base"] == a["base"]
+            and out[j + 2]["index"] == a["index"]
+            and out[j + 2].get("disp", 0) == a.get("disp", 0)
+            and out[j + 2]["src"] == a["dst"]
+            and _is_reg_dead_after(out, j + 3, a["dst"])
+        ):
+            out2.append(
+                {
+                    "node": "AddMem64Idx",
+                    "layer": "core1",
+                    "base": a["base"],
+                    "index": a["index"],
+                    "src": out[j + 1]["src"],
+                    "disp": a.get("disp", 0),
+                    "span": copy_span(out[j + 2]["span"]),
+                    "tags": copy_tags(out[j + 2]["tags"]),
+                }
+            )
+            j += 3
+            continue
+        if (
+            "@raw_asm" not in a.get("tags", [])
+            and a["node"] == "MovReg"
+            and a["dst"] in ("r8", "r9", "r10", "r11")
+            and j + 1 < m
+            and out[j + 1]["node"] == "LoadMem64Idx"
+            and out[j + 1]["index"] == a["dst"]
+            and out[j + 1]["base"] != a["dst"]
+            and a["src"] != "rsp"
+            and (out[j + 1]["dst"] == a["dst"] or _is_reg_dead_after(out, j + 2, a["dst"]))
+        ):
+            out2.append({**out[j + 1], "index": a["src"]})
+            j += 2
+            continue
+        out2.append(a)
+        j += 1
+    return out2
+
+
+def _inline_binary_self_call_in_tco(fn: dict[str, Any], orig_fn: dict[str, Any]) -> dict[str, Any]:
+    """Guarded 2-level self-inlining for simple pure single-param binary recurrences (GCC -O2 parity)."""
+    params = orig_fn.get("params", [])
+    if len(params) != 1 or params[0].get("type") != "i64" or orig_fn.get("return_type") != "i64":
+        return fn
+    pname = params[0]["name"]
+    fn_name = orig_fn["name"]
+    obody = orig_fn.get("body", [])
+    if len(obody) != 2:
+        return fn
+    g, ret_s = obody
+    if g["node"] != "IfStmt" or g.get("else_body") or len(g["then_body"]) != 1:
+        return fn
+    if g["cond"]["node"] != "CmpOp" or g["cond"]["op"] != "<=":
+        return fn
+    if g["cond"]["left"].get("node") != "VarLoad" or g["cond"]["left"]["name"] != pname:
+        return fn
+    if g["cond"]["right"].get("node") != "IntConst":
+        return fn
+    if g["then_body"][0]["node"] != "ReturnStmt" or ret_s["node"] != "ReturnStmt":
+        return fn
+    k_base = int(g["cond"]["right"]["value"])
+    base_ret = g["then_body"][0]["value"]
+    if not _is_inline_scalar_expr(base_ret, {pname}):
+        return fn
+    rv = ret_s["value"]
+    if rv["node"] != "BinOp" or rv["op"] != "+":
+        return fn
+    lc, rc = rv["left"], rv["right"]
+    if not (lc["node"] == "CallExpr" and lc["callee"] == fn_name and len(lc["args"]) == 1):
+        return fn
+    if not (rc["node"] == "CallExpr" and rc["callee"] == fn_name and len(rc["args"]) == 1):
+        return fn
+    la, ra = lc["args"][0], rc["args"][0]
+    if la["node"] != "BinOp" or la["op"] != "-" or la["left"].get("node") != "VarLoad" or la["left"]["name"] != pname or la["right"].get("node") != "IntConst":
+        return fn
+    if ra["node"] != "BinOp" or ra["op"] != "-" or ra["left"].get("node") != "VarLoad" or ra["left"]["name"] != pname or ra["right"].get("node") != "IntConst":
+        return fn
+    d1, d2 = int(la["right"]["value"]), int(ra["right"]["value"])
+    if d1 <= 0 or d2 <= 0 or d1 > 16 or d2 > 16:
+        return fn
+
+    def _mk_var(name: str, sp: dict[str, Any]) -> dict[str, Any]:
+        return {"node": "VarLoad", "layer": "core2", "name": name, "type": "i64", "span": copy_span(sp), "tags": []}
+
+    def _mk_int(val: int, sp: dict[str, Any]) -> dict[str, Any]:
+        return {"node": "IntConst", "layer": "core2", "value": val, "type": "i64", "span": copy_span(sp), "tags": []}
+
+    def _mk_sub(name: str, d: int, sp: dict[str, Any]) -> dict[str, Any]:
+        return {"node": "BinOp", "layer": "core2", "op": "-", "type": "i64", "left": _mk_var(name, sp), "right": _mk_int(d, sp), "span": copy_span(sp), "tags": []}
+
+    def _mk_call(arg: dict[str, Any], sp: dict[str, Any]) -> dict[str, Any]:
+        return {"node": "CallExpr", "layer": "core2", "callee": fn_name, "type": "i64", "args": [arg], "span": copy_span(sp), "tags": []}
+
+    def _mk_add_acc(val_expr: dict[str, Any], sp: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "node": "VarStore",
+            "layer": "core2",
+            "name": "__tco_acc",
+            "type": "i64",
+            "value": {"node": "BinOp", "layer": "core2", "op": "+", "type": "i64", "left": _mk_var("__tco_acc", sp), "right": val_expr, "span": copy_span(sp), "tags": []},
+            "span": copy_span(sp),
+            "tags": ["@no_alloc"],
+        }
+
+    def _expand_acc(arg_var: str, depth: int, sp: dict[str, Any]) -> list[dict[str, Any]]:
+        if depth <= 0:
+            return [_mk_add_acc(_mk_call(_mk_var(arg_var, sp), sp), sp)]
+        # Reuse a single sequential temp per depth so peak live vars stay <= 5 (zero stack spills!)
+        t_sub = f"__inl_t_{depth}"
+        return [
+            {
+                "node": "IfStmt",
+                "layer": "core2",
+                "cond": {"node": "CmpOp", "layer": "core2", "op": "<=", "type": "bool", "left": _mk_var(arg_var, sp), "right": _mk_int(k_base, sp), "span": copy_span(sp), "tags": []},
+                "then_body": [_mk_add_acc(_subst_expr(base_ret, {pname: _mk_var(arg_var, sp)}), sp)],
+                "else_body": [
+                    {"node": "VarStore", "layer": "core2", "name": t_sub, "type": "i64", "value": _mk_sub(arg_var, d1, sp), "span": copy_span(sp), "tags": ["@no_alloc"]},
+                    *_expand_acc(t_sub, depth - 1, sp),
+                    {"node": "VarStore", "layer": "core2", "name": t_sub, "type": "i64", "value": _mk_sub(arg_var, d2, sp), "span": copy_span(sp), "tags": ["@no_alloc"]},
+                    *_expand_acc(t_sub, depth - 1, sp),
+                ],
+                "span": copy_span(sp),
+                "tags": ["@no_alloc"],
+            }
+        ]
+
+    # Rewrite `__tco_acc = f(p - d1) + __tco_acc` inside the TCO loop body (2 levels of general inlining)
+    changed = False
+
+    def _rewrite_loop(stmts: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        nonlocal changed
+        out_s: list[dict[str, Any]] = []
+        for s in stmts:
+            if s["node"] == "LoopStmt":
+                out_s.append({**s, "body": _rewrite_loop(s["body"])})
+            elif s["node"] == "IfStmt":
+                out_s.append({**s, "then_body": _rewrite_loop(s["then_body"]), "else_body": _rewrite_loop(s["else_body"])})
+            elif (
+                s["node"] == "VarStore"
+                and s["name"] == "__tco_acc"
+                and s["value"]["node"] == "BinOp"
+                and s["value"]["op"] == "+"
+                and s["value"]["left"]["node"] == "CallExpr"
+                and s["value"]["left"]["callee"] == fn_name
+                and s["value"]["right"].get("node") == "VarLoad"
+                and s["value"]["right"]["name"] == "__tco_acc"
+            ):
+                sp = s["span"]
+                t0 = "__inl_arg_0"
+                changed = True
+                out_s.append({"node": "VarStore", "layer": "core2", "name": t0, "type": "i64", "value": s["value"]["left"]["args"][0], "span": copy_span(sp), "tags": ["@no_alloc"]})
+                out_s.extend(_expand_acc(t0, 2, sp))
+            else:
+                out_s.append(s)
+        return out_s
+
+    new_body = _rewrite_loop(fn["body"])
+    return {**fn, "body": new_body} if changed else fn
+
+
 def optimize_core2(ir: dict[str, Any]) -> dict[str, Any]:
     """Run Core 2 -> Core 2 optimization passes and validate resulting Core 2 IR."""
     validate_ir(ir, "core2")
@@ -583,7 +1090,9 @@ def optimize_core2(ir: dict[str, Any]) -> dict[str, Any]:
             # Exclude self from inline_fns to prevent any accidental self-inlining
             fn_inline = {k: v for k, v in inline_fns.items() if k != fn["name"]}
             fn = {**fn, "body": _opt_stmts(fn["body"], inline_fns=fn_inline)}
+            orig_fn = copy.deepcopy(fn)
             fn = _tco_transform_fn(fn)
+            fn = _inline_binary_self_call_in_tco(fn, orig_fn)
             opt_fns.append(fn)
         else:
             opt_fns.append(fn)
@@ -717,28 +1226,29 @@ def optimize_core1(ir: dict[str, Any]) -> dict[str, Any]:
             i += 4
             continue
 
-        # 3d. mov r8/r9, X; add/sub dst, r8/r9 -> add/sub dst, X
+        # 3d. mov r8..r11, X; op dst, r8..r11 -> op dst, X (when r8..r11 dead after)
         if (
             kind == "MovReg"
-            and cur["dst"] in ("r8", "r9")
+            and cur["dst"] in ("r8", "r9", "r10", "r11")
             and i + 1 < n
-            and insns[i + 1]["node"] in ("AddReg", "SubReg")
+            and insns[i + 1]["node"] in ("AddReg", "SubReg", "MulReg", "AndReg", "OrReg", "XorReg")
             and insns[i + 1]["src"] == cur["dst"]
             and insns[i + 1]["dst"] != cur["dst"]
+            and _is_reg_dead_after(insns, i + 2, cur["dst"])
         ):
             nxt = insns[i + 1]
             out_insns.append({**nxt, "src": cur["src"]})
             i += 2
             continue
 
-        # 3e. mov r8, reg; mov r9, imm8; cmp r8, r9 -> cmp reg, imm8 (3 insns -> 1!)
+        # 3e. mov r8, reg; mov r9, imm32; cmp r8, r9 -> cmp reg, imm32 (3 insns -> 1!)
         if (
             kind == "MovReg"
             and cur["dst"] == "r8"
             and i + 2 < n
             and insns[i + 1]["node"] == "MovImm"
             and insns[i + 1]["dst"] == "r9"
-            and -128 <= insns[i + 1]["value"] <= 127
+            and -(1 << 31) <= insns[i + 1]["value"] < (1 << 31)
             and insns[i + 2]["node"] == "CmpReg"
             and insns[i + 2]["left"] == "r8"
             and insns[i + 2]["right"] == "r9"
@@ -756,18 +1266,55 @@ def optimize_core1(ir: dict[str, Any]) -> dict[str, Any]:
             i += 3
             continue
 
-        # 4. mov r8/r9, imm8; add/sub dst, r8/r9 -> add/sub dst, imm8
+        # 3f. mov r, k; push rcx; mov rcx, r; shl/sar dst, cl; pop rcx -> shl/sar dst, k (5 -> 1!)
+        if (
+            kind == "MovImm"
+            and cur["dst"] in ("r8", "r9", "r10", "r11")
+            and 0 <= cur["value"] <= 63
+            and i + 4 < n
+            and insns[i + 1]["node"] == "PushReg"
+            and insns[i + 1]["reg"] == "rcx"
+            and insns[i + 2]["node"] == "MovReg"
+            and insns[i + 2]["dst"] == "rcx"
+            and insns[i + 2]["src"] == cur["dst"]
+            and insns[i + 3]["node"] in ("ShlCl", "SarCl")
+            and insns[i + 3]["dst"] != "rcx"
+            and insns[i + 3]["dst"] != cur["dst"]
+            and insns[i + 4]["node"] == "PopReg"
+            and insns[i + 4]["reg"] == "rcx"
+        ):
+            out_insns.append(
+                {
+                    "node": "ShlImm" if insns[i + 3]["node"] == "ShlCl" else "SarImm",
+                    "layer": "core1",
+                    "dst": insns[i + 3]["dst"],
+                    "imm": cur["value"],
+                    "span": copy_span(insns[i + 3]["span"]),
+                    "tags": copy_tags(insns[i + 3]["tags"]),
+                }
+            )
+            i += 5
+            continue
+
+        # 4. mov r8/r9, imm32; add/sub/and/or/xor dst, r8/r9 -> imm form
         if (
             kind == "MovImm"
             and cur["dst"] in ("r8", "r9")
-            and -128 <= cur["value"] <= 127
+            and -(1 << 31) <= cur["value"] < (1 << 31)
             and i + 1 < n
-            and insns[i + 1]["node"] in ("AddReg", "SubReg")
+            and insns[i + 1]["node"] in ("AddReg", "SubReg", "AndReg", "OrReg", "XorReg")
             and insns[i + 1]["src"] == cur["dst"]
             and insns[i + 1]["dst"] != cur["dst"]
+            and _is_reg_dead_after(insns, i + 2, cur["dst"])
         ):
             nxt = insns[i + 1]
-            imm_node = "AddImm" if nxt["node"] == "AddReg" else "SubImm"
+            imm_node = {
+                "AddReg": "AddImm",
+                "SubReg": "SubImm",
+                "AndReg": "AndImm",
+                "OrReg": "OrImm",
+                "XorReg": "XorImm",
+            }[nxt["node"]]
             out_insns.append(
                 {
                     "node": imm_node,
@@ -795,7 +1342,7 @@ def optimize_core1(ir: dict[str, Any]) -> dict[str, Any]:
             c0["node"] == "MovReg"
             and c0["dst"] in ("rax", "r8", "r9")
             and j + 2 < m
-            and out_insns[j + 1]["node"] in ("AddImm", "SubImm")
+            and out_insns[j + 1]["node"] in ("AddImm", "SubImm", "AndImm", "OrImm", "XorImm", "ShlImm", "SarImm")
             and out_insns[j + 1]["dst"] == c0["dst"]
             and out_insns[j + 2]["node"] == "MovReg"
             and out_insns[j + 2]["src"] == c0["dst"]
@@ -812,8 +1359,11 @@ def optimize_core1(ir: dict[str, Any]) -> dict[str, Any]:
         folded.append(c0)
         j += 1
 
-    # Third pass: per-function frame-pointer omission & base-case shrink-wrapping
-    final_insns = _optimize_core1_functions(folded)
+    # Third pass: SIB scaled-index loads/stores, `lea [r+r+d]`, and RMW `add [mem], reg`
+    sib_insns = _fold_sib_and_rmw(folded)
+
+    # Fourth pass: per-function frame-pointer omission & base-case shrink-wrapping
+    final_insns = _optimize_core1_functions(sib_insns)
     out = {**ir, "instructions": final_insns}
     validate_ir(out, "core1")
     return out
@@ -871,37 +1421,36 @@ def _optimize_core1_functions(insns: list[dict[str, Any]]) -> list[dict[str, Any
                     if not any(_uses_rbp(inst) for inst in inner):
                         fn_slice = [fn_slice[0], *inner, fn_slice[-1]]
 
-                # 2) Base-case shrink-wrapping for additive TCO functions:
-                # Pattern after fn_label:
-                #   push rbx; push r12; mov r12, rdi; mov rbx, 0;
-                #   .L_loop: cmp r12, imm; jcc .L_body; mov rax, rbx; add rax, r12; jmp .L_epilogue
+                # 2) Base-case shrink-wrapping for additive TCO functions (any count of leading callee-saved pushes):
+                p_end = 1
+                while p_end < len(fn_slice) and fn_slice[p_end]["node"] == "PushReg" and fn_slice[p_end]["reg"] in ("rbx", "r12", "r13", "r14", "r15"):
+                    p_end += 1
                 if (
-                    len(fn_slice) >= 12
-                    and fn_slice[1]["node"] == "PushReg"
-                    and fn_slice[2]["node"] == "PushReg"
-                    and fn_slice[3]["node"] == "MovReg"
-                    and fn_slice[3]["src"] == "rdi"
-                    and fn_slice[4]["node"] == "MovImm"
-                    and fn_slice[4]["value"] == 0
-                    and fn_slice[5]["node"] == "Label"
-                    and fn_slice[6]["node"] == "CmpImm"
-                    and fn_slice[6]["dst"] == fn_slice[3]["dst"]
-                    and fn_slice[7]["node"] == "Jcc"
-                    and fn_slice[8]["node"] == "MovReg"
-                    and fn_slice[8]["dst"] == "rax"
-                    and fn_slice[8]["src"] == fn_slice[4]["dst"]
-                    and fn_slice[9]["node"] == "AddReg"
-                    and fn_slice[9]["dst"] == "rax"
-                    and fn_slice[9]["src"] == fn_slice[3]["dst"]
-                    and fn_slice[10]["node"] == "Jmp"
-                    and fn_slice[10]["target"] == epilogue_label
+                    p_end >= 3
+                    and p_end + 8 < len(fn_slice)
+                    and fn_slice[p_end]["node"] == "MovReg"
+                    and fn_slice[p_end]["src"] == "rdi"
+                    and fn_slice[p_end + 1]["node"] == "MovImm"
+                    and fn_slice[p_end + 1]["value"] == 0
+                    and fn_slice[p_end + 2]["node"] == "Label"
+                    and fn_slice[p_end + 3]["node"] == "CmpImm"
+                    and fn_slice[p_end + 3]["dst"] == fn_slice[p_end]["dst"]
+                    and fn_slice[p_end + 4]["node"] == "Jcc"
+                    and fn_slice[p_end + 5]["node"] == "MovReg"
+                    and fn_slice[p_end + 5]["dst"] == "rax"
+                    and fn_slice[p_end + 5]["src"] == fn_slice[p_end + 1]["dst"]
+                    and fn_slice[p_end + 6]["node"] == "AddReg"
+                    and fn_slice[p_end + 6]["dst"] == "rax"
+                    and fn_slice[p_end + 6]["src"] == fn_slice[p_end]["dst"]
+                    and fn_slice[p_end + 7]["node"] == "Jmp"
+                    and fn_slice[p_end + 7]["target"] == epilogue_label
                 ):
                     slow_lbl = f".L_sw_slow_{sw_id}"
                     sw_id += 1
-                    sp = copy_span(fn_slice[6]["span"])
+                    sp = copy_span(fn_slice[p_end + 3]["span"])
                     fast_path = [
-                        {"node": "CmpImm", "layer": "core1", "dst": "rdi", "imm": fn_slice[6]["imm"], "span": sp, "tags": []},
-                        {"node": "Jcc", "layer": "core1", "cond": fn_slice[7]["cond"], "target": slow_lbl, "span": sp, "tags": []},
+                        {"node": "CmpImm", "layer": "core1", "dst": "rdi", "imm": fn_slice[p_end + 3]["imm"], "span": sp, "tags": []},
+                        {"node": "Jcc", "layer": "core1", "cond": fn_slice[p_end + 4]["cond"], "target": slow_lbl, "span": sp, "tags": []},
                         {"node": "MovReg", "layer": "core1", "dst": "rax", "src": "rdi", "span": sp, "tags": []},
                         {"node": "Ret", "layer": "core1", "span": sp, "tags": []},
                         {"node": "Label", "layer": "core1", "name": slow_lbl, "span": sp, "tags": []},

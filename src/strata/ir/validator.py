@@ -251,12 +251,20 @@ ALLOWED_NODES_BY_LAYER: dict[str, frozenset[str]] = {
             "ShlCl",
             "SarCl",
             "ShlImm",
+            "SarImm",
             "AddImm",
             "SubImm",
             "CmpImm",
+            "AndImm",
+            "OrImm",
+            "XorImm",
             "LoadMem64",
+            "LoadMem64Idx",
             "LoadMemByte",
             "StoreMem64",
+            "StoreMem64Idx",
+            "AddMem64Idx",
+            "Lea2xImm",
             "LockXaddMem64",
             "LockCmpxchgMem64",
             "Mfence",
@@ -402,10 +410,16 @@ def validate_clobbers(fn_node: dict[str, Any]) -> None:
             "SarCl",
             "AddImm",
             "SubImm",
+            "AndImm",
+            "OrImm",
+            "XorImm",
             "ShlImm",
+            "SarImm",
             "LoadMem64",
+            "LoadMem64Idx",
             "LoadMemByte",
             "LoadFrame64",
+            "Lea2xImm",
             "MovFromXmm",
         ):
             written.append(inst["dst"])
@@ -920,16 +934,42 @@ def _validate_core1_node(
         _validate_reg(node.get("src"), "src", "core1")
     elif kind in ("PushReg", "PopReg"):
         _validate_reg(node.get("reg"), "reg", "core1")
-    elif kind == "ShlImm":
+    elif kind in ("ShlImm", "SarImm"):
         _validate_reg(node.get("dst"), "dst", "core1")
         imm = node.get("imm")
         if not isinstance(imm, int) or isinstance(imm, bool) or not (0 <= imm <= 63):
-            raise IRValidationError("ShlImm 'imm' must be an int in 0..63", layer="core1")
-    elif kind in ("AddImm", "SubImm", "CmpImm"):
+            raise IRValidationError(f"{kind} 'imm' must be an int in 0..63", layer="core1")
+    elif kind in ("AddImm", "SubImm", "CmpImm", "AndImm", "OrImm", "XorImm"):
         _validate_reg(node.get("dst"), "dst", "core1")
         imm = node.get("imm")
-        if not isinstance(imm, int) or isinstance(imm, bool) or not (-128 <= imm <= 127):
-            raise IRValidationError(f"{kind} 'imm' must be a signed 8-bit int", layer="core1")
+        if not isinstance(imm, int) or isinstance(imm, bool) or not (-(1 << 31) <= imm < (1 << 31)):
+            raise IRValidationError(f"{kind} 'imm' must be a signed 32-bit int", layer="core1")
+    elif kind == "LoadMem64Idx":
+        _validate_reg(node.get("dst"), "dst", "core1")
+        _validate_reg(node.get("base"), "base", "core1")
+        _validate_reg(node.get("index"), "index", "core1")
+        if node.get("index") == "rsp":
+            raise IRValidationError("LoadMem64Idx 'index' cannot be rsp", layer="core1")
+        disp = node.get("disp", 0)
+        if not isinstance(disp, int) or isinstance(disp, bool) or not (-(1 << 31) <= disp < (1 << 31)):
+            raise IRValidationError("LoadMem64Idx 'disp' must be a signed 32-bit int", layer="core1")
+    elif kind in ("StoreMem64Idx", "AddMem64Idx"):
+        _validate_reg(node.get("base"), "base", "core1")
+        _validate_reg(node.get("index"), "index", "core1")
+        _validate_reg(node.get("src"), "src", "core1")
+        if node.get("index") == "rsp":
+            raise IRValidationError(f"{kind} 'index' cannot be rsp", layer="core1")
+        disp = node.get("disp", 0)
+        if not isinstance(disp, int) or isinstance(disp, bool) or not (-(1 << 31) <= disp < (1 << 31)):
+            raise IRValidationError(f"{kind} 'disp' must be a signed 32-bit int", layer="core1")
+    elif kind == "Lea2xImm":
+        _validate_reg(node.get("dst"), "dst", "core1")
+        _validate_reg(node.get("src"), "src", "core1")
+        if node.get("src") == "rsp":
+            raise IRValidationError("Lea2xImm 'src' cannot be rsp", layer="core1")
+        disp = node.get("disp", 0)
+        if not isinstance(disp, int) or isinstance(disp, bool) or not (-(1 << 31) <= disp < (1 << 31)):
+            raise IRValidationError("Lea2xImm 'disp' must be a signed 32-bit int", layer="core1")
     elif kind == "Avx2LoadYmm":
         _validate_reg(node.get("addr"), "addr", "core1")
         if node.get("ymm") not in (1, 2):

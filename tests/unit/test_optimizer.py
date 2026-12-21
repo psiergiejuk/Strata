@@ -147,3 +147,50 @@ def test_function_inlining_and_global_arena_hoisting(tmp_path: Path):
     expected = sum((i ^ 997) + 3 for i in range(16))
     assert res.stdout.strip() == str(expected)
 
+
+def test_sib_rmw_shift1_and_varstore_nested_rhs_regression(tmp_path: Path):
+    """Covers SIB/AddMem64Idx/Lea2xImm folds, D1 /4 shift-by-1 encoding, and VarStore scratch_idx=1 safety."""
+    from strata.backend.x86_64 import encode_sar_imm, encode_shl_imm
+
+    assert encode_shl_imm("rax", 1) == b"\x48\xd1\xe0"
+    assert encode_sar_imm("r8", 1) == b"\x49\xd1\xf8"
+
+    src = (
+        "table a[8] {\n  v: i64\n}\n"
+        "table b[8] {\n  v: i64\n}\n"
+        "fn dot_acc(n: i64, x: i64) -> i64 {\n"
+        "  i = 0\n"
+        "  loop i < n {\n"
+        "    a.v[i] = a.v[i] + x\n"
+        "    i = i + 1\n"
+        "  }\n"
+        "  return a.v[n - 1] + (x * 2 + 1)\n"
+        "}\n"
+        "fn xor_str(s: []u8) -> i64 {\n"
+        "  acc = 0\n"
+        "  i = 0\n"
+        "  loop i < s.len {\n"
+        "    acc = acc ^ s[i]\n"
+        "    i = i + 1\n"
+        "  }\n"
+        "  return acc\n"
+        "}\n"
+        "i = 0\n"
+        "loop i < 8 {\n"
+        "  a.v[i] = i\n"
+        "  i = i + 1\n"
+        "}\n"
+        "print(dot_acc(8, 5))\n"
+        'print(xor_str("AB"))\n'
+        "exit(0)\n"
+    )
+    layers = compile_all_layers(src, filename="opt_r6.core")
+    kinds = {inst["node"] for inst in layers["core1"]["instructions"]}
+    assert "AddMem64Idx" in kinds or "LoadMem64Idx" in kinds
+    assert "Lea2xImm" in kinds
+
+    res = _run_src(tmp_path, src, "opt_r6")
+    assert res.returncode == 0, res.stderr
+    assert res.stdout.strip().splitlines() == ["23", str(ord("A") ^ ord("B"))]
+
+

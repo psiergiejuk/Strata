@@ -201,10 +201,23 @@ def render_layer(ir: dict[str, Any]) -> str:
                 text = "ret"
             elif kind == "ShlImm":
                 text = f"{inst['dst']} <<= {inst['imm']}"
+            elif kind == "SarImm":
+                text = f"{inst['dst']} >>= {inst['imm']}"
             elif kind == "LoadMem64":
                 text = f"{inst['dst']} = qword [{inst['addr']}]"
+            elif kind == "LoadMem64Idx":
+                disp = inst.get("disp", 0)
+                text = f"{inst['dst']} = qword [{inst['base']} + {inst['index']}*8 + {disp}]"
             elif kind == "StoreMem64":
                 text = f"qword [{inst['addr']}] = {inst['src']}"
+            elif kind == "StoreMem64Idx":
+                disp = inst.get("disp", 0)
+                text = f"qword [{inst['base']} + {inst['index']}*8 + {disp}] = {inst['src']}"
+            elif kind == "AddMem64Idx":
+                disp = inst.get("disp", 0)
+                text = f"qword [{inst['base']} + {inst['index']}*8 + {disp}] += {inst['src']}"
+            elif kind == "Lea2xImm":
+                text = f"{inst['dst']} = {inst['src']}*2 + {inst.get('disp', 0)}"
             elif kind == "StoreByte":
                 text = f"byte [{inst['addr']}] = {inst['src']}"
             elif kind == "LoadFrame64":
@@ -217,6 +230,12 @@ def render_layer(ir: dict[str, Any]) -> str:
                 text = f"{inst['dst']} -= {inst['imm']}"
             elif kind == "CmpImm":
                 text = f"cmp {inst['dst']}, {inst['imm']}"
+            elif kind == "AndImm":
+                text = f"{inst['dst']} &= {inst['imm']}"
+            elif kind == "OrImm":
+                text = f"{inst['dst']} |= {inst['imm']}"
+            elif kind == "XorImm":
+                text = f"{inst['dst']} ^= {inst['imm']}"
             elif kind == "Avx2ZeroYmm0":
                 text = "ymm0 = 0 (vpxor)"
             elif kind == "Avx2LoadYmm":

@@ -135,8 +135,8 @@ def test_core2_to_core1_linear_scan_reuses_dead_variable_registers():
     core2 = {"node": "Program", "layer": "core2", "span": span, "tags": ["@no_alloc"], "body": body}
     out = lower(core2, arch="x86_64")
     validate_ir(out, "core1")
-    # Must contain AddReg instructions and end with syscall
-    assert any(inst["node"] == "AddReg" for inst in out["instructions"])
+    # Must contain AddReg/AddImm instructions and end with syscall
+    assert any(inst["node"] in ("AddReg", "AddImm") for inst in out["instructions"])
     assert out["instructions"][-1]["node"] == "Syscall"
 
 

@@ -1649,6 +1649,47 @@ def _emit_expr(
         raise ValueError(f"Unsupported Core 2 unary op: {expr['op']}")
 
     if kind == "BinOp":
+        op = expr["op"]
+        rhs_node = expr["right"]
+        if (
+            expr.get("type") != "f64"
+            and rhs_node.get("node") == "IntConst"
+        ):
+            rval = int(rhs_node["value"])
+            imm_op_map = {
+                "+": "AddImm",
+                "-": "SubImm",
+                "&": "AndImm",
+                "|": "OrImm",
+                "^": "XorImm",
+            }
+            if op in ("<<", ">>") and 0 <= rval <= 63:
+                _emit_expr(expr["left"], target_reg, var_regs, scratch_idx, instructions, tags, state)
+                instructions.append(
+                    {
+                        "node": "ShlImm" if op == "<<" else "SarImm",
+                        "layer": "core1",
+                        "dst": target_reg,
+                        "imm": rval,
+                        "span": copy_span(span),
+                        "tags": copy_tags(tags),
+                    }
+                )
+                return
+            if op in imm_op_map and -(1 << 31) <= rval < (1 << 31):
+                _emit_expr(expr["left"], target_reg, var_regs, scratch_idx, instructions, tags, state)
+                if rval != 0 or op == "&":
+                    instructions.append(
+                        {
+                            "node": imm_op_map[op],
+                            "layer": "core1",
+                            "dst": target_reg,
+                            "imm": rval,
+                            "span": copy_span(span),
+                            "tags": copy_tags(tags),
+                        }
+                    )
+                return
         if scratch_idx >= len(SCRATCH_REG_POOL):
             raise LayerBoundaryError("Expression nesting exceeded scratch register pool", layer="core1")
         rhs_reg = SCRATCH_REG_POOL[scratch_idx]
@@ -1664,7 +1705,6 @@ def _emit_expr(
                 {"node": "PopReg", "layer": "core1", "reg": target_reg, "span": copy_span(span), "tags": copy_tags(tags)}
             )
 
-        op = expr["op"]
         if expr.get("type") == "f64":
             if op == "%":
                 raise LayerBoundaryError("Modulo '%' is only supported for integer types", layer="core1")
@@ -2273,7 +2313,46 @@ class _LowerState:
             else:
                 used_in_rhs: set[str] = set()
                 _collect_expr_vars(stmt["value"], used_in_rhs)
-                if stmt["name"] in used_in_rhs and stmt["value"]["node"] == "BinOp":
+                if (
+                    dst_loc in VAR_REG_POOL
+                    and stmt["value"]["node"] == "BinOp"
+                    and stmt["value"].get("type") != "f64"
+                    and stmt["value"]["op"] in ("+", "-", "^", "|", "&")
+                    and stmt["value"]["left"].get("node") == "VarLoad"
+                    and stmt["value"]["left"]["name"] == stmt["name"]
+                ):
+                    rhs = stmt["value"]["right"]
+                    rhs_vars: set[str] = set()
+                    _collect_expr_vars(rhs, rhs_vars)
+                    if stmt["name"] not in rhs_vars:
+                        has_call = _has_call(rhs)
+                        tmp = "rax" if has_call else SCRATCH_REG_POOL[0]
+                        _emit_expr(rhs, tmp, self.var_regs, 0 if has_call else 1, self.instructions, tags, self)
+                        op_node = {"+": "AddReg", "-": "SubReg", "^": "XorReg", "|": "OrReg", "&": "AndReg"}[stmt["value"]["op"]]
+                        self.instructions.append(
+                            {
+                                "node": op_node,
+                                "layer": "core1",
+                                "dst": dst_loc,
+                                "src": tmp,
+                                "span": copy_span(stmt["span"]),
+                                "tags": copy_tags(tags),
+                            }
+                        )
+                    else:
+                        tmp = SCRATCH_REG_POOL[0]
+                        _emit_expr(stmt["value"], tmp, self.var_regs, 1, self.instructions, tags, self)
+                        self.instructions.append(
+                            {
+                                "node": "MovReg",
+                                "layer": "core1",
+                                "dst": dst_loc,
+                                "src": tmp,
+                                "span": copy_span(stmt["span"]),
+                                "tags": copy_tags(tags),
+                            }
+                        )
+                elif stmt["name"] in used_in_rhs and stmt["value"]["node"] == "BinOp":
                     tmp = SCRATCH_REG_POOL[0]
                     _emit_expr(stmt["value"], tmp, self.var_regs, 1, self.instructions, tags, self)
                     self.instructions.append(
@@ -2597,6 +2676,39 @@ class _LowerState:
             raise ValueError(f"Unsupported Core 2 statement node: {kind}")
 
 
+def _leaf_clobbers(obj: Any) -> tuple[bool, bool]:
+    """Return (uses_rcx, uses_rdx) for a pure leaf Core 2 subtree."""
+    use_rcx = False
+    use_rdx = False
+    if isinstance(obj, list):
+        for it in obj:
+            c, d = _leaf_clobbers(it)
+            use_rcx = use_rcx or c
+            use_rdx = use_rdx or d
+        return use_rcx, use_rdx
+    if isinstance(obj, dict):
+        nd = obj.get("node")
+        if nd == "BinOp":
+            op = obj.get("op")
+            rhs = obj.get("right", {})
+            if op in ("/", "%"):
+                use_rdx = True
+            elif op in ("<<", ">>"):
+                if not (rhs.get("node") == "IntConst" and 0 <= int(rhs.get("value", -1)) <= 63):
+                    use_rcx = True
+        elif nd == "CmpOp" and "ptr1" in obj:
+            use_rcx = True
+            use_rdx = True
+        for k, v in obj.items():
+            if k in ("span", "tags"):
+                continue
+            if isinstance(v, (dict, list)):
+                c, d = _leaf_clobbers(v)
+                use_rcx = use_rcx or c
+                use_rdx = use_rdx or d
+    return use_rcx, use_rdx
+
+
 def _lower_fn_def(fn: dict[str, Any], state: _LowerState) -> None:
     span = copy_span(fn["span"])
     tags = copy_tags(fn["tags"])
@@ -2604,13 +2716,19 @@ def _lower_fn_def(fn: dict[str, Any], state: _LowerState) -> None:
     epilogue_label = f".L_fn_{fn['name']}_epilogue"
 
     param_names = [p["name"] for p in fn["params"]]
-    leaf_extra_regs: tuple[str, ...] = (
-        ("rdi", "rsi")
-        if len(param_names) <= len(VAR_REG_POOL)
+    leaf_extra_regs: tuple[str, ...] = ()
+    if (
+        len(param_names) <= len(VAR_REG_POOL)
         and fn.get("return_type") == "i64"
         and _is_pure_leaf_body(fn["body"])
-        else ()
-    )
+    ):
+        uses_rcx, uses_rdx = _leaf_clobbers(fn["body"])
+        extras: list[str] = ["rdi", "rsi"]
+        if not uses_rcx:
+            extras.append("rcx")
+        if not uses_rdx:
+            extras.append("rdx")
+        leaf_extra_regs = tuple(extras)
     fn_var_regs, spill_count = _linear_scan_allocate(
         fn["body"],
         param_names=param_names,
