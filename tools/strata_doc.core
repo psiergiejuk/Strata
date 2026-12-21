@@ -7,6 +7,7 @@
 //!   strata-doc <file.core>
 
 import std.atomic
+import strata_common
 
 @arch(x86_64)
 core1 fn _slice_ptr(s: []u8) -> i64 clobbers(rax) {
@@ -48,11 +49,7 @@ buf _mod[65536]
 buf _items[196608]
 buf _pdoc[65536]
 buf _pcon[16384]
-var mod_len: i64
-var items_len: i64
-var pdoc_len: i64
-var pcon_len: i64
-var pdoc_lines: i64
+var mod_len, items_len, pdoc_len, pcon_len, pdoc_lines: i64
 
 @no_alloc
 fn _is_ws(c: i64) -> i64 {
@@ -97,7 +94,7 @@ fn _it_src_range(a: i64, b: i64) {
     i = a
     loop i < b {
         _it_ch(_src[i])
-        i = i + 1
+        i += 1
     }
 }
 
@@ -149,24 +146,24 @@ fn _emit_item(a: i64, b: i64) {
     # sig = stripped line up to '{', trimmed right
     sig_end = a
     loop sig_end < b and _src[sig_end] != 123 {
-        sig_end = sig_end + 1
+        sig_end += 1
     }
     loop sig_end > a and _is_ws(_src[sig_end - 1]) == 1 {
-        sig_end = sig_end - 1
+        sig_end -= 1
     }
     # sym = second whitespace-separated token up to '(' or '['
     sym_s = a
     loop sym_s < sig_end and _is_ws(_src[sym_s]) == 0 {
-        sym_s = sym_s + 1
+        sym_s += 1
     }
     loop sym_s < sig_end and _is_ws(_src[sym_s]) == 1 {
-        sym_s = sym_s + 1
+        sym_s += 1
     }
     sym_e = sym_s
     loop sym_e < sig_end {
         c = _src[sym_e]
         if c == 40 or c == 91 or _is_ws(c) == 1 { break }
-        sym_e = sym_e + 1
+        sym_e += 1
     }
     if sym_e <= sym_s {
         sym_s = a
@@ -187,28 +184,17 @@ fn _emit_item(a: i64, b: i64) {
     _clear_pending()
 }
 
-@no_alloc
-fn _write_all(fd: i64, ptr: i64, n: i64) -> i64 {
-    off = 0
-    loop off < n {
-        w = _sys_write(fd, ptr + off, n - off)
-        if w <= 0 { return -1 }
-        off = off + w
-    }
-    return 0
-}
-
 argc = os.argc()
 if argc < 2 {
     msg = "usage: strata-doc <file.core>\n"
-    _write_all(2, _slice_ptr(msg), msg.len)
+    strata_common.write_all(2, _slice_ptr(msg), msg.len)
     exit(1)
 }
 
 path = os.argv(1)
 if path.len >= 4096 {
     msg = "error: path too long\n"
-    _write_all(2, _slice_ptr(msg), msg.len)
+    strata_common.write_all(2, _slice_ptr(msg), msg.len)
     exit(1)
 }
 for i in 0..path.len {
@@ -219,7 +205,7 @@ psl = _path_z[0..4096]
 fd = _sys_open(_slice_ptr(psl), 0, 0)
 if fd < 0 {
     msg = "error: cannot open source file\n"
-    _write_all(2, _slice_ptr(msg), msg.len)
+    strata_common.write_all(2, _slice_ptr(msg), msg.len)
     exit(1)
 }
 
@@ -229,23 +215,21 @@ sp = _slice_ptr(ss)
 loop src_len < 262144 {
     r = _sys_read(fd, sp + src_len, 262144 - src_len)
     if r <= 0 { break }
-    src_len = src_len + r
+    src_len += r
 }
 _sys_close(fd)
 
 # Basename for `# \`filename\``
 base_s = 0
 for i in 0..path.len {
-    if path[i] == 47 {
-        base_s = i + 1
-    }
+    if path[i] == 47 { base_s = i + 1 }
 }
 
 _mod_str("# `")
 i = base_s
 loop i < path.len {
     _mod_ch(path[i])
-    i = i + 1
+    i += 1
 }
 _mod_str("`\n\n")
 mod_hdr_len = mod_len
@@ -255,44 +239,44 @@ pos = 0
 loop pos < src_len {
     le = pos
     loop le < src_len and _src[le] != 10 {
-        le = le + 1
+        le += 1
     }
     a = pos
     b = le
     loop a < b and _is_ws(_src[a]) == 1 {
-        a = a + 1
+        a += 1
     }
     loop b > a and _is_ws(_src[b - 1]) == 1 {
-        b = b - 1
+        b -= 1
     }
     if b - a >= 3 and _src[a] == 47 and _src[a + 1] == 47 and _src[a + 2] == 33 {
         ma = a + 3
         loop ma < b and _is_ws(_src[ma]) == 1 {
-            ma = ma + 1
+            ma += 1
         }
         j = ma
         loop j < b {
             _mod_ch(_src[j])
-            j = j + 1
+            j += 1
         }
         _mod_ch(10)
     } else if b - a >= 3 and _src[a] == 47 and _src[a + 1] == 47 and _src[a + 2] == 47 {
         da = a + 3
         loop da < b and _src[da] == 32 {
-            da = da + 1
+            da += 1
         }
         j = da
         loop j < b {
             _pdoc_ch(_src[j])
-            j = j + 1
+            j += 1
         }
         _pdoc_ch(10)
-        pdoc_lines = pdoc_lines + 1
+        pdoc_lines += 1
     } else if a < b and _src[a] == 64 and pdoc_lines > 0 {
         j = a
         loop j < b {
             _pcon_ch(_src[j])
-            j = j + 1
+            j += 1
         }
         _pcon_ch(10)
     } else if pdoc_lines > 0 and _is_item_start(a, b) == 1 {
@@ -303,9 +287,7 @@ loop pos < src_len {
     pos = le + 1
 }
 
-if mod_len > mod_hdr_len {
-    _mod_ch(10)
-}
+if mod_len > mod_hdr_len { _mod_ch(10) }
 
 # Assemble final output trimming trailing blank lines and adding a single '\n'
 msl = _mod[0..65536]
@@ -316,18 +298,18 @@ if it_n == 0 {
     loop mod_n > 0 {
         c = _mod[mod_n - 1]
         if c != 10 and c != 32 { break }
-        mod_n = mod_n - 1
+        mod_n -= 1
     }
-    _write_all(1, _slice_ptr(msl), mod_n)
+    strata_common.write_all(1, _slice_ptr(msl), mod_n)
 } else {
-    _write_all(1, _slice_ptr(msl), mod_n)
+    strata_common.write_all(1, _slice_ptr(msl), mod_n)
     loop it_n > 0 {
         c = _items[it_n - 1]
         if c != 10 and c != 32 { break }
-        it_n = it_n - 1
+        it_n -= 1
     }
-    _write_all(1, _slice_ptr(isl), it_n)
+    strata_common.write_all(1, _slice_ptr(isl), it_n)
 }
 nl = "\n"
-_write_all(1, _slice_ptr(nl), 1)
+strata_common.write_all(1, _slice_ptr(nl), 1)
 exit(0)

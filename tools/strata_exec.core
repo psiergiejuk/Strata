@@ -12,6 +12,7 @@
 
 import std.atomic
 import strata_sha256
+import strata_common
 
 # ---------------------------------------------------------------------------
 # Direct Linux x86-64 syscalls & page-safe raw memory helpers (inline core1)
@@ -25,26 +26,18 @@ core1 fn _slice_ptr(s: []u8) -> i64 clobbers(rax) {
 
 # Page-safe byte load: always loads aligned 8-byte word at (addr & -8), never crosses a page boundary.
 @no_alloc
-fn rd_u8(addr: i64) -> i64 {
-    aligned = addr & -8
-    shift = (addr & 7) * 8
-    w = atomic.load(aligned)
-    return (w >> shift) & 255
-}
-
-@no_alloc
 fn rd_u16(addr: i64) -> i64 {
-    b0 = rd_u8(addr)
-    b1 = rd_u8(addr + 1)
+    b0 = strata_common.rd_u8(addr)
+    b1 = strata_common.rd_u8(addr + 1)
     return b0 | (b1 << 8)
 }
 
 @no_alloc
 fn rd_u32(addr: i64) -> i64 {
-    b0 = rd_u8(addr)
-    b1 = rd_u8(addr + 1)
-    b2 = rd_u8(addr + 2)
-    b3 = rd_u8(addr + 3)
+    b0 = strata_common.rd_u8(addr)
+    b1 = strata_common.rd_u8(addr + 1)
+    b2 = strata_common.rd_u8(addr + 2)
+    b3 = strata_common.rd_u8(addr + 3)
     return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
 }
 
@@ -129,25 +122,18 @@ buf _sha_hex[64]
 fn sha256_matches_mem(expected_ptr: i64) -> i64 {
     diff = 0
     for i in 0..32 {
-        diff = diff | (strata_sha256.out_byte(i) ^ rd_u8(expected_ptr + i))
+        diff = diff | (strata_sha256.out_byte(i) ^ strata_common.rd_u8(expected_ptr + i))
     }
     if diff == 0 { return 1 }
     return 0
-}
-
-@pure
-@no_alloc
-fn _hex_nibble(n: i64) -> i64 {
-    if n < 10 { return 48 + n }
-    return 87 + n
 }
 
 @no_alloc
 fn sha256_format_hex() {
     for i in 0..32 {
         b = strata_sha256.out_byte(i)
-        _sha_hex[i * 2] = _hex_nibble((b >> 4) & 15)
-        _sha_hex[i * 2 + 1] = _hex_nibble(b & 15)
+        _sha_hex[i * 2] = strata_common.hex_nibble((b >> 4) & 15)
+        _sha_hex[i * 2 + 1] = strata_common.hex_nibble(b & 15)
     }
 }
 
@@ -155,136 +141,57 @@ fn sha256_format_hex() {
 # JSON Output Buffer (zero-alloc JSON builder for inspect & error reporting)
 # ---------------------------------------------------------------------------
 
-buf _jout[16384]
-buf _jnum[32]
 buf _path_cstr[4096]
 buf _memfd_name[16]
 buf _empty_cstr[4]
 
-table _jstate[4] {
-    pos: i64
-}
-
-@no_alloc
-fn _j_reset() {
-    _jstate.pos[0] = 0
-}
-
-@no_alloc
-fn _j_ch(c: i64) {
-    p = _jstate.pos[0]
-    if p < 16380 {
-        _jout[p] = c
-        _jstate.pos[0] = p + 1
-    }
-}
-
-@no_alloc
-fn _j_str(s: []u8) {
-    for i in 0..s.len {
-        _j_ch(s[i])
-    }
-}
-
-@no_alloc
-fn _j_int(n: i64) {
-    if n == 0 {
-        _j_ch(48)
-        return
-    }
-    v = n
-    if v < 0 {
-        _j_ch(45)
-        v = 0 - v
-    }
-    cnt = 0
-    loop v > 0 {
-        q = v / 10
-        d = v - q * 10
-        _jnum[cnt] = 48 + d
-        cnt = cnt + 1
-        v = q
-    }
-    loop cnt > 0 {
-        cnt = cnt - 1
-        _j_ch(_jnum[cnt])
-    }
-}
-
-@no_alloc
-fn _j_flush(fd: i64) -> i64 {
-    n = _jstate.pos[0]
-    sl = _jout[0..16384]
-    ptr = _slice_ptr(sl)
-    return _sys_write(fd, ptr, n)
-}
-
 @no_alloc
 fn _j_os_name(os_id: i64) {
     if os_id == 1 {
-        _j_str("linux")
+        strata_common.j_str("linux")
         return
     }
     if os_id == 2 {
-        _j_str("windows")
+        strata_common.j_str("windows")
         return
     }
     if os_id == 3 {
-        _j_str("macos")
+        strata_common.j_str("macos")
         return
     }
     if os_id == 4 {
-        _j_str("freebsd")
+        strata_common.j_str("freebsd")
         return
     }
-    _j_str("os_")
-    _j_int(os_id)
+    strata_common.j_str("os_")
+    strata_common.j_int(os_id)
 }
 
 @no_alloc
 fn _j_arch_name(arch_id: i64) {
     if arch_id == 1 {
-        _j_str("x86_64")
+        strata_common.j_str("x86_64")
         return
     }
     if arch_id == 2 {
-        _j_str("arm64")
+        strata_common.j_str("arm64")
         return
     }
     if arch_id == 3 {
-        _j_str("riscv64")
+        strata_common.j_str("riscv64")
         return
     }
-    _j_str("arch_")
-    _j_int(arch_id)
-}
-
-@no_alloc
-fn _j_basename(path: []u8) {
-    start = 0
-    for i in 0..path.len {
-        if path[i] == 47 {
-            start = i + 1
-        }
-    }
-    i = start
-    loop i < path.len {
-        c = path[i]
-        if c == 34 or c == 92 {
-            _j_ch(92)
-        }
-        _j_ch(c)
-        i = i + 1
-    }
+    strata_common.j_str("arch_")
+    strata_common.j_int(arch_id)
 }
 
 @no_alloc
 fn _emit_json_error(msg: []u8) -> i64 {
-    _j_reset()
-    _j_str("{\"schema_version\":\"1.0\",\"ok\":false,\"error\":\"")
-    _j_str(msg)
-    _j_str("\"}\n")
-    _j_flush(2)
+    strata_common.j_reset()
+    strata_common.j_str("{\"schema_version\":\"1.0\",\"ok\":false,\"error\":\"")
+    strata_common.j_str(msg)
+    strata_common.j_str("\"}\n")
+    strata_common.j_flush(2)
     return 1
 }
 
@@ -307,14 +214,14 @@ fn _check_suef_footer(base: i64, fsize: i64) -> i64 {
     if fsize < 32 { return -1 }
     f = base + fsize - 32
     # Magic: "SUEF\x01\x00\x00\x00"
-    if rd_u8(f) != 83 { return -2 }
-    if rd_u8(f + 1) != 85 { return -2 }
-    if rd_u8(f + 2) != 69 { return -2 }
-    if rd_u8(f + 3) != 70 { return -2 }
-    if rd_u8(f + 4) != 1 { return -2 }
-    if rd_u8(f + 5) != 0 { return -2 }
-    if rd_u8(f + 6) != 0 { return -2 }
-    if rd_u8(f + 7) != 0 { return -2 }
+    if strata_common.rd_u8(f) != 83 { return -2 }
+    if strata_common.rd_u8(f + 1) != 85 { return -2 }
+    if strata_common.rd_u8(f + 2) != 69 { return -2 }
+    if strata_common.rd_u8(f + 3) != 70 { return -2 }
+    if strata_common.rd_u8(f + 4) != 1 { return -2 }
+    if strata_common.rd_u8(f + 5) != 0 { return -2 }
+    if strata_common.rd_u8(f + 6) != 0 { return -2 }
+    if strata_common.rd_u8(f + 7) != 0 { return -2 }
 
     toc_off = rd_u64(f + 8)
     slice_cnt = rd_u32(f + 16)
@@ -346,15 +253,6 @@ fn _open_and_mmap_path(path: []u8) -> i64 {
 }
 
 @no_alloc
-fn _str_eq(a: []u8, b: []u8) -> i64 {
-    if a.len != b.len { return 0 }
-    for i in 0..a.len {
-        if a[i] != b[i] { return 0 }
-    }
-    return 1
-}
-
-@no_alloc
 fn run_inspect(path: []u8) -> i64 {
     fd = _open_and_mmap_path(path)
     if fd < 0 { return _emit_json_error("cannot open SUEF binary") }
@@ -377,12 +275,12 @@ fn run_inspect(path: []u8) -> i64 {
     toc_off = rd_u64(f + 8)
     slice_cnt = rd_u32(f + 16)
 
-    _j_reset()
-    _j_str("{\n  \"schema_version\": \"1.0\",\n  \"command\": \"inspect\",\n  \"format\": \"SUEF\",\n  \"version\": 1,\n  \"file\": \"")
-    _j_basename(path)
-    _j_str("\",\n  \"total_size\": ")
-    _j_int(fsize)
-    _j_str(",\n  \"slices\": [\n")
+    strata_common.j_reset()
+    strata_common.j_str("{\n  \"schema_version\": \"1.0\",\n  \"command\": \"inspect\",\n  \"format\": \"SUEF\",\n  \"version\": 1,\n  \"file\": \"")
+    strata_common.j_basename(path)
+    strata_common.j_str("\",\n  \"total_size\": ")
+    strata_common.j_int(fsize)
+    strata_common.j_str(",\n  \"slices\": [\n")
 
     all_ok = 1
     for i in 0..slice_cnt {
@@ -400,60 +298,58 @@ fn run_inspect(path: []u8) -> i64 {
 
         strata_sha256.sha256_mem(base + off, sz)
         ok = sha256_matches_mem(e + 24)
-        if ok == 0 {
-            all_ok = 0
-        }
+        if ok == 0 { all_ok = 0 }
         sha256_format_hex()
 
-        _j_str("    {\"target\": \"")
+        strata_common.j_str("    {\"target\": \"")
         _j_os_name(os_id)
-        _j_str("-")
+        strata_common.j_str("-")
         _j_arch_name(arch_id)
-        _j_str("\", \"offset\": ")
-        _j_int(off)
-        _j_str(", \"size\": ")
-        _j_int(sz)
-        _j_str(", \"outer_pe\": ")
+        strata_common.j_str("\", \"offset\": ")
+        strata_common.j_int(off)
+        strata_common.j_str(", \"size\": ")
+        strata_common.j_int(sz)
+        strata_common.j_str(", \"outer_pe\": ")
         if (flags & 1) != 0 {
-            _j_str("true")
+            strata_common.j_str("true")
         } else {
-            _j_str("false")
+            strata_common.j_str("false")
         }
-        _j_str(", \"wx_verified\": ")
+        strata_common.j_str(", \"wx_verified\": ")
         if (flags & 2) != 0 {
-            _j_str("true")
+            strata_common.j_str("true")
         } else {
-            _j_str("false")
+            strata_common.j_str("false")
         }
-        _j_str(", \"sha256_ok\": ")
+        strata_common.j_str(", \"sha256_ok\": ")
         if ok == 1 {
-            _j_str("true")
+            strata_common.j_str("true")
         } else {
-            _j_str("false")
+            strata_common.j_str("false")
         }
-        _j_str(", \"sha256\": \"")
+        strata_common.j_str(", \"sha256\": \"")
         for k in 0..64 {
-            _j_ch(_sha_hex[k])
+            strata_common.j_ch(_sha_hex[k])
         }
-        _j_str("\"}")
+        strata_common.j_str("\"}")
         if i + 1 < slice_cnt {
-            _j_str(",\n")
+            strata_common.j_str(",\n")
         } else {
-            _j_str("\n")
+            strata_common.j_str("\n")
         }
     }
 
     if all_ok == 1 {
-        _j_str("  ],\n  \"ok\": true\n}\n")
+        strata_common.j_str("  ],\n  \"ok\": true\n}\n")
     } else {
-        _j_str("  ],\n  \"ok\": false\n}\n")
+        strata_common.j_str("  ],\n  \"ok\": false\n}\n")
     }
     _sys_munmap(base, fsize)
     if all_ok == 0 {
-        _j_flush(2)
+        strata_common.j_flush(2)
         return 1
     }
-    _j_flush(1)
+    strata_common.j_flush(1)
     return 0
 }
 
@@ -533,7 +429,7 @@ fn run_exec(path: []u8, child_argv: i64, envp: i64) -> i64 {
             _sys_munmap(base, fsize)
             return _emit_json_error("write to memfd failed")
         }
-        written = written + w
+        written += w
     }
     _sys_munmap(base, fsize)
 
@@ -600,7 +496,7 @@ if argc < 2 {
 }
 
 arg1 = os.argv(1)
-if _str_eq(arg1, "--inspect") == 1 or _str_eq(arg1, "-i") == 1 {
+if strata_common.str_eq(arg1, "--inspect") == 1 or strata_common.str_eq(arg1, "-i") == 1 {
     if argc < 3 {
         rc = _emit_json_error("usage: strata-exec --inspect <suef_binary>")
         exit(rc)

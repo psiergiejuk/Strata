@@ -86,19 +86,19 @@ class _Parser:
             elif tok.kind == "IDENT" and tok.value == "fn":
                 functions.append(self.parse_fn_def())
             elif tok.kind == "IDENT" and tok.value == "var":
-                gv_name, gv_init, gv_span = self.parse_global_var_decl()
-                if gv_name in gvars:
-                    raise ParseError(
-                        f"Duplicate global var '{gv_name}'",
-                        span=Span.from_dict(gv_span),
-                        layer="core4",
-                    )
-                slot = len(gvars)
-                gvars[gv_name] = slot
-                if gvar_first_span is None:
-                    gvar_first_span = dict(gv_span)
-                if gv_init != 0:
-                    gvar_inits.append((slot, gv_init, dict(gv_span)))
+                for gv_name, gv_init, gv_span in self.parse_global_var_decl():
+                    if gv_name in gvars:
+                        raise ParseError(
+                            f"Duplicate global var '{gv_name}'",
+                            span=Span.from_dict(gv_span),
+                            layer="core4",
+                        )
+                    slot = len(gvars)
+                    gvars[gv_name] = slot
+                    if gvar_first_span is None:
+                        gvar_first_span = dict(gv_span)
+                    if gv_init != 0:
+                        gvar_inits.append((slot, gv_init, dict(gv_span)))
             else:
                 body.append(self.parse_stmt())
             if self.peek().kind == "NEWLINE":
@@ -169,9 +169,12 @@ class _Parser:
         validate_ir(program, "core4")
         return program
 
-    def parse_global_var_decl(self) -> tuple[str, int, dict[str, Any]]:
+    def parse_global_var_decl(self) -> list[tuple[str, int, dict[str, Any]]]:
         kw = self.expect_ident("var")
-        name_tok = self.expect("IDENT")
+        names = [self.expect("IDENT").value]
+        while self.peek().kind == "COMMA":
+            self.advance()
+            names.append(self.expect("IDENT").value)
         self.expect("COLON")
         self._parse_type_name()
         init_val = 0
@@ -183,7 +186,7 @@ class _Parser:
                 neg = True
             num_tok = self.expect("INT")
             init_val = -int(num_tok.value) if neg else int(num_tok.value)
-        return name_tok.value, init_val, dict(kw.span)
+        return [(n, init_val, dict(kw.span)) for n in names]
 
     def _rewrite_globals(self, node: Any, gv_tbl: str, gvars: dict[str, int], shadowed: set[str]) -> Any:
         if isinstance(node, list):
@@ -301,7 +304,18 @@ class _Parser:
             if self.peek().kind == "IDENT" and self.peek().value == "Option":
                 is_option_return = True
             ret_type = self._parse_type_name()
-        body = self.parse_block()
+        if self.peek().kind == "EQ":
+            eq_tok = self.advance()
+            expr = self.parse_expr()
+            body = [{
+                "node": "ReturnStmt",
+                "layer": "core4",
+                "span": dict(eq_tok.span),
+                "tags": ["@no_alloc"],
+                "value": expr,
+            }]
+        else:
+            body = self.parse_block()
         tags = list(extra_tags) if extra_tags else []
         if "@no_alloc" not in tags:
             tags.append("@no_alloc")

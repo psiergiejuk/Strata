@@ -15,20 +15,16 @@ buf modbuf[131072]
 buf repl_ch[8]
 buf rnames[8192]
 
-# Global compiler state slots:
-#  0: src_len,    1: tok_count,   2: tok_idx,    3: code_len,
-#  4: ro_len,     5: var_count,   6: reloc_count, 7: elf_len,
-#  8: fn_count,   9: call_relocs, 10: loop_depth, 11: brk_count,
-# 12: var_base,  13: buf_count,  14: tbl_count,  15: tcol_count,
-# 16: const_count, 17: rw_len,   18: test_mode,  19: tf_slot,
-# 20: total_tf_slot, 21: struct_cnt, 22: sfield_cnt, 23: svar_cnt,
-# 24: defer_cnt, 25: defer_base, 26: mock_cnt
-# 40: pending_target_skip, 41: repl_err, 42: rv_cnt, 43: rn_len,
-# 44: repl_code_ptr, 45: repl_vars_ptr, 46: repl_assign_var, 47: repl_assign_op
-# 48: cur_mod_id, 49: mod_cnt, 50: pending_req_mod, 51: cur_fn_ret_slice, 52: protect_mode, 53: gvar_cnt
-table st[56] {
-    v: i64
-}
+# Named global compiler state (zero-initialized in rwdata)
+var g_src_len, g_tok_cnt, g_tok_i, g_code_len, g_ro_len, g_var_cnt: i64
+var g_reloc_cnt, g_elf_len, g_fn_cnt, g_creloc_cnt, g_loop_dep, g_brk_cnt: i64
+var g_var_base, g_buf_cnt, g_tbl_cnt, g_tcol_cnt, g_const_cnt, g_rw_len: i64
+var g_test_mode, g_tf_slot, g_tot_tf_slot, g_struct_cnt, g_sfield_cnt, g_svar_cnt: i64
+var g_defer_cnt, g_defer_base, g_mock_cnt, g_slvar_cnt, g_bounds_chk, g_oob_msg_p1: i64
+var g_assert_cnt, g_run_tests, g_win64, g_in_test, g_enum_cnt, g_emit_suef: i64
+var g_defer_last_sl, g_mclone_cnt, g_is_clone, g_clone_off, g_tgt_skip, g_repl_err: i64
+var g_rv_cnt, g_rn_len, g_repl_code_p, g_repl_vars_p, g_repl_avar, g_repl_aop: i64
+var g_cur_mod, g_mod_cnt, g_req_mod, g_fn_ret_sl, g_protect, g_gvar_cnt: i64
 
 # Named global i64 scalars (`var name: i64 [= init]`)
 table gvars[256] {
@@ -202,9 +198,9 @@ table enums[256] {
 # --- Byte / integer emission & patching helpers ---
 
 fn emit_u8(b: i64) {
-    p = st.v[3]
+    p = g_code_len
     code[p] = b & 0xFF
-    st.v[3] = p + 1
+    g_code_len = p + 1
 }
 
 fn _hex_val(c: i64) -> i64 {
@@ -218,17 +214,22 @@ fn emit_hex(s: []u8) {
     i = 0
     loop i + 1 < s.len {
         emit_u8((_hex_val(s[i]) << 4) | _hex_val(s[i + 1]))
-        i = i + 2
+        i += 2
     }
 }
 
+fn emit_hu32(s: []u8, v: i64) {
+    emit_hex(s)
+    emit_u32(v)
+}
+
 fn emit_u32(v: i64) {
-    p = st.v[3]
+    p = g_code_len
     code[p] = v & 0xFF
     code[p + 1] = (v >> 8) & 0xFF
     code[p + 2] = (v >> 16) & 0xFF
     code[p + 3] = (v >> 24) & 0xFF
-    st.v[3] = p + 4
+    g_code_len = p + 4
 }
 
 fn emit_u64(v: i64) {
@@ -237,30 +238,30 @@ fn emit_u64(v: i64) {
 }
 
 fn add_ro_reloc(ro_off: i64) {
-    rc = st.v[6]
-    relocs.code_off[rc] = st.v[3]
+    rc = g_reloc_cnt
+    relocs.code_off[rc] = g_code_len
     relocs.ro_off[rc] = ro_off
     relocs.is_rw[rc] = 0
-    st.v[6] = rc + 1
+    g_reloc_cnt = rc + 1
     emit_u32(0)
 }
 
 fn add_rw_reloc(rw_off: i64) {
-    rc = st.v[6]
-    relocs.code_off[rc] = st.v[3]
+    rc = g_reloc_cnt
+    relocs.code_off[rc] = g_code_len
     relocs.ro_off[rc] = rw_off
     relocs.is_rw[rc] = 1
-    st.v[6] = rc + 1
+    g_reloc_cnt = rc + 1
     emit_u32(0)
 }
 
 fn add_iat_reloc(kind: i64) {
     # kind: 2=ExitProcess, 3=GetStdHandle, 4=WriteFile, 5=VirtualAlloc
-    rc = st.v[6]
-    relocs.code_off[rc] = st.v[3]
+    rc = g_reloc_cnt
+    relocs.code_off[rc] = g_code_len
     relocs.ro_off[rc] = 0
     relocs.is_rw[rc] = kind
-    st.v[6] = rc + 1
+    g_reloc_cnt = rc + 1
     emit_u32(0)
 }
 
@@ -272,12 +273,10 @@ fn emit_win_exit() {
 
 fn emit_win_write_rcx_r8() -> i64 {
     # Writes (ptr=rcx, len=r8) to Windows stdout via GetStdHandle(-11) + WriteFile
-    emit_hex("4989CC4D89C54883EC4048C7C1")
-    emit_u32(-11)
+    emit_hu32("4989CC4D89C54883EC4048C7C1", -11)
     emit_hex("FF15")
     add_iat_reloc(3)
-    emit_hex("4889C14C89E24D89E84C8D4C243048C7442420")
-    emit_u32(0)
+    emit_hu32("4889C14C89E24D89E84C8D4C243048C7442420", 0)
     emit_hex("FF15")
     add_iat_reloc(4)
     emit_hex("4883C440")
@@ -285,23 +284,20 @@ fn emit_win_write_rcx_r8() -> i64 {
 }
 
 fn alloc_rw_slot8() -> i64 {
-    off = st.v[17]
+    off = g_rw_len
     for k in 0..8 {
         rwdata[off + k] = 0
     }
-    st.v[17] = off + 8
+    g_rw_len = off + 8
     return off
 }
 
 fn emit_mmap_to_slot(total_bytes: i64, ro_off: i64) {
-    if st.v[32] == 1 {
+    if g_win64 == 1 {
         # Windows VirtualAlloc(NULL, total_bytes, MEM_COMMIT|MEM_RESERVE=0x3000, PAGE_READWRITE=4)
-        emit_hex("4883EC304831C948C7C2")
-        emit_u32(total_bytes)
-        emit_hex("49C7C0")
-        emit_u32(0x3000)
-        emit_hex("49C7C1")
-        emit_u32(4)
+        emit_hu32("4883EC304831C948C7C2", total_bytes)
+        emit_hu32("49C7C0", 0x3000)
+        emit_hu32("49C7C1", 4)
         emit_hex("FF15")
         add_iat_reloc(5)
         emit_hex("4883C4304C8D1D")
@@ -310,20 +306,13 @@ fn emit_mmap_to_slot(total_bytes: i64, ro_off: i64) {
         return
     }
     # rax=9 (mmap), rdi=0, rsi=total_bytes, rdx=3, r10=0x22, r8=-1, r9=0
-    emit_hex("48C7C0")
-    emit_u32(9)
-    emit_hex("48C7C7")
-    emit_u32(0)
-    emit_hex("48C7C6")
-    emit_u32(total_bytes)
-    emit_hex("48C7C2")
-    emit_u32(3)
-    emit_hex("49C7C2")
-    emit_u32(0x22)
-    emit_hex("49C7C0")
-    emit_u32(-1)
-    emit_hex("49C7C1")
-    emit_u32(0)
+    emit_hu32("48C7C0", 9)
+    emit_hu32("48C7C7", 0)
+    emit_hu32("48C7C6", total_bytes)
+    emit_hu32("48C7C2", 3)
+    emit_hu32("49C7C2", 0x22)
+    emit_hu32("49C7C0", -1)
+    emit_hu32("49C7C1", 0)
     emit_hex("0F05")
     # lea r11, [rip + disp32]; mov [r11], rax
     emit_hex("4C8D1D")
@@ -362,9 +351,9 @@ fn emit_avx2_hsum_ymm0() {
 }
 
 fn elf_u8(b: i64) {
-    p = st.v[7]
+    p = g_elf_len
     elf[p] = b & 0xFF
-    st.v[7] = p + 1
+    g_elf_len = p + 1
 }
 
 fn elf_u16(v: i64) {
@@ -406,12 +395,12 @@ fn hex_val(c: i64) -> i64 {
 }
 
 fn push_tok(kind: i64, start: i64, length: i64, ival: i64) {
-    n = st.v[1]
+    n = g_tok_cnt
     tok.kind[n] = kind
     tok.start[n] = start
     tok.length[n] = length
     tok.ival[n] = ival
-    st.v[1] = n + 1
+    g_tok_cnt = n + 1
 }
 
 fn lex_range(start_i: i64, end_n: i64) -> i64 {
@@ -420,199 +409,199 @@ fn lex_range(start_i: i64, end_n: i64) -> i64 {
     loop i < n {
         c = src[i]
         if c == 32 or c == 9 or c == 13 {
-            i = i + 1
+            i += 1
             continue
         }
         if c == 35 {
             loop i < n {
                 if src[i] == 10 { break }
-                i = i + 1
+                i += 1
             }
             continue
         }
         if c == 47 and i + 1 < n and src[i + 1] == 47 {
             loop i < n {
                 if src[i] == 10 { break }
-                i = i + 1
+                i += 1
             }
             continue
         }
         if c == 10 {
             push_tok(11, i, 1, 0)
-            i = i + 1
+            i += 1
             continue
         }
         if i + 1 < n {
             c2 = src[i + 1]
             if c == 61 and c2 == 61 {
                 push_tok(18, i, 2, 0)
-                i = i + 2
+                i += 2
                 continue
             }
             if c == 33 and c2 == 61 {
                 push_tok(19, i, 2, 0)
-                i = i + 2
+                i += 2
                 continue
             }
             if c == 60 and c2 == 61 {
                 push_tok(21, i, 2, 0)
-                i = i + 2
+                i += 2
                 continue
             }
             if c == 62 and c2 == 61 {
                 push_tok(23, i, 2, 0)
-                i = i + 2
+                i += 2
                 continue
             }
             if c == 45 and c2 == 62 {
                 push_tok(17, i, 2, 0)
-                i = i + 2
+                i += 2
                 continue
             }
             if c == 60 and c2 == 60 {
                 push_tok(27, i, 2, 0)
-                i = i + 2
+                i += 2
                 continue
             }
             if c == 62 and c2 == 62 {
                 push_tok(28, i, 2, 0)
-                i = i + 2
+                i += 2
                 continue
             }
             if c == 43 and c2 == 61 {
                 push_tok(32, i, 2, 0)
-                i = i + 2
+                i += 2
                 continue
             }
             if c == 45 and c2 == 61 {
                 push_tok(33, i, 2, 0)
-                i = i + 2
+                i += 2
                 continue
             }
             if c == 42 and c2 == 61 {
                 push_tok(34, i, 2, 0)
-                i = i + 2
+                i += 2
                 continue
             }
             if c == 46 and c2 == 46 {
                 push_tok(35, i, 2, 0)
-                i = i + 2
+                i += 2
                 continue
             }
         }
         if c == 40 {
             push_tok(4, i, 1, 0)
-            i = i + 1
+            i += 1
             continue
         }
         if c == 63 {
             push_tok(37, i, 1, 0)
-            i = i + 1
+            i += 1
             continue
         }
         if c == 41 {
             push_tok(5, i, 1, 0)
-            i = i + 1
+            i += 1
             continue
         }
         if c == 123 {
             push_tok(13, i, 1, 0)
-            i = i + 1
+            i += 1
             continue
         }
         if c == 125 {
             push_tok(14, i, 1, 0)
-            i = i + 1
+            i += 1
             continue
         }
         if c == 44 {
             push_tok(15, i, 1, 0)
-            i = i + 1
+            i += 1
             continue
         }
         if c == 58 {
             push_tok(16, i, 1, 0)
-            i = i + 1
+            i += 1
             continue
         }
         if c == 61 {
             push_tok(6, i, 1, 0)
-            i = i + 1
+            i += 1
             continue
         }
         if c == 43 {
             push_tok(7, i, 1, 0)
-            i = i + 1
+            i += 1
             continue
         }
         if c == 45 {
             push_tok(8, i, 1, 0)
-            i = i + 1
+            i += 1
             continue
         }
         if c == 42 {
             push_tok(9, i, 1, 0)
-            i = i + 1
+            i += 1
             continue
         }
         if c == 47 {
             push_tok(10, i, 1, 0)
-            i = i + 1
+            i += 1
             continue
         }
         if c == 60 {
             push_tok(20, i, 1, 0)
-            i = i + 1
+            i += 1
             continue
         }
         if c == 62 {
             push_tok(22, i, 1, 0)
-            i = i + 1
+            i += 1
             continue
         }
         if c == 38 {
             push_tok(24, i, 1, 0)
-            i = i + 1
+            i += 1
             continue
         }
         if c == 37 {
             push_tok(38, i, 1, 0)
-            i = i + 1
+            i += 1
             continue
         }
         if c == 124 {
             push_tok(25, i, 1, 0)
-            i = i + 1
+            i += 1
             continue
         }
         if c == 94 {
             push_tok(26, i, 1, 0)
-            i = i + 1
+            i += 1
             continue
         }
         if c == 46 {
             push_tok(29, i, 1, 0)
-            i = i + 1
+            i += 1
             continue
         }
         if c == 91 {
             push_tok(30, i, 1, 0)
-            i = i + 1
+            i += 1
             continue
         }
         if c == 93 {
             push_tok(31, i, 1, 0)
-            i = i + 1
+            i += 1
             continue
         }
         if c == 64 {
             push_tok(36, i, 1, 0)
-            i = i + 1
+            i += 1
             continue
         }
         if c == 39 {
             start = i
-            i = i + 1
+            i += 1
             ch = src[i]
             bval = ch
             if ch == 92 and i + 1 < n {
@@ -628,45 +617,41 @@ fn lex_range(start_i: i64, end_n: i64) -> i64 {
                 } else {
                     bval = esc
                 }
-                i = i + 2
+                i += 2
             } else {
-                i = i + 1
+                i += 1
             }
-            if i < n and src[i] == 39 {
-                i = i + 1
-            }
+            if i < n and src[i] == 39 { i = i + 1 }
             push_tok(2, start, i - start, bval)
             continue
         }
         if c == 34 {
-            i = i + 1
+            i += 1
             start = i
             loop i < n {
                 ch = src[i]
                 if ch == 92 and i + 1 < n {
-                    i = i + 2
+                    i += 2
                     continue
                 }
                 if ch == 34 { break }
-                i = i + 1
+                i += 1
             }
             push_tok(3, start, i - start, 0)
-            if i < n {
-                i = i + 1
-            }
+            if i < n { i = i + 1 }
             continue
         }
         if c == 48 and i + 1 < n {
             nx = src[i + 1]
             if nx == 120 or nx == 88 {
                 start = i
-                i = i + 2
+                i += 2
                 val = 0
                 loop i < n {
                     hv = hex_val(src[i])
                     if hv < 0 { break }
                     val = (val << 4) | hv
-                    i = i + 1
+                    i += 1
                 }
                 push_tok(2, start, i - start, val)
                 continue
@@ -679,7 +664,7 @@ fn lex_range(start_i: i64, end_n: i64) -> i64 {
                 d = src[i]
                 if is_digit(d) == 0 { break }
                 val = val * 10 + (d - 48)
-                i = i + 1
+                i += 1
             }
             push_tok(2, start, i - start, val)
             continue
@@ -689,20 +674,18 @@ fn lex_range(start_i: i64, end_n: i64) -> i64 {
             loop i < n {
                 ch = src[i]
                 if is_alpha(ch) == 0 and is_digit(ch) == 0 { break }
-                i = i + 1
+                i += 1
             }
             push_tok(1, start, i - start, 0)
             continue
         }
-        i = i + 1
+        i += 1
     }
     push_tok(12, n, 0, 0)
     return 0
 }
 
-fn lex_all() -> i64 {
-    return lex_range(0, st.v[0])
-}
+fn lex_all() -> i64 = lex_range(0, g_src_len)
 
 # --- Keyword & symbol matching ---
 
@@ -714,102 +697,21 @@ fn spans_eq(s1: i64, l1: i64, s2: i64, l2: i64) -> i64 {
     return 1
 }
 
-fn tok_eq2(s: i64, l: i64, a: i64, b: i64) -> i64 {
-    if l == 2 and src[s] == a and src[s + 1] == b { return 1 }
-    return 0
+fn tok_is(s: i64, l: i64, w: []u8) -> i64 {
+    if l != w.len { return 0 }
+    for i in 0..w.len { if src[s + i] != w[i] { return 0 } }
+    return 1
 }
-
-fn tok_eq3(s: i64, l: i64, a: i64, b: i64, c: i64) -> i64 {
-    if l == 3 and src[s] == a and src[s + 1] == b and src[s + 2] == c { return 1 }
-    return 0
-}
-
-fn tok_eq4(s: i64, l: i64, a: i64, b: i64, c: i64, d: i64) -> i64 {
-    if l == 4 and src[s] == a and src[s + 1] == b and src[s + 2] == c and src[s + 3] == d { return 1 }
-    return 0
-}
-
-fn tok_is_break(s: i64, l: i64) -> i64 {
-    if l == 5 and src[s] == 98 and src[s + 1] == 114 and src[s + 2] == 101 and src[s + 3] == 97 and src[s + 4] == 107 { return 1 }
-    return 0
-}
-
-fn tok_is_print(s: i64, l: i64) -> i64 {
-    if l == 5 and src[s] == 112 and src[s + 1] == 114 and src[s + 2] == 105 and src[s + 3] == 110 and src[s + 4] == 116 {
-        return 1
-    }
-    return 0
-}
-
-fn tok_is_table(s: i64, l: i64) -> i64 {
-    if l == 5 and src[s] == 116 and src[s + 1] == 97 and src[s + 2] == 98 and src[s + 3] == 108 and src[s + 4] == 101 { return 1 }
-    return 0
-}
-
-fn tok_is_const(s: i64, l: i64) -> i64 {
-    if l == 5 and src[s] == 99 and src[s + 1] == 111 and src[s + 2] == 110 and src[s + 3] == 115 and src[s + 4] == 116 {
-        return 1
-    }
-    return 0
-}
-
 fn find_const_idx(s: i64, l: i64) -> i64 {
-    cnt = st.v[16]
+    cnt = g_const_cnt
     for i in 0..cnt {
         if spans_eq(consts.start[i], consts.length[i], s, l) == 1 { return i }
     }
     return -1
 }
 
-fn tok_is_return(s: i64, l: i64) -> i64 {
-    if l == 6 and src[s] == 114 and src[s + 1] == 101 and src[s + 2] == 116 and src[s + 3] == 117 and src[s + 4] == 114 and src[s + 5] == 110 {
-        return 1
-    }
-    return 0
-}
-
-fn tok_is_assert(s: i64, l: i64) -> i64 {
-    if l == 6 and src[s] == 97 and src[s + 1] == 115 and src[s + 2] == 115 and src[s + 3] == 101 and src[s + 4] == 114 and src[s + 5] == 116 {
-        return 1
-    }
-    return 0
-}
-
-fn tok_is_struct(s: i64, l: i64) -> i64 {
-    if l == 6 and src[s] == 115 and src[s + 1] == 116 and src[s + 2] == 114 and src[s + 3] == 117 and src[s + 4] == 99 and src[s + 5] == 116 {
-        return 1
-    }
-    return 0
-}
-
-fn tok_is_defer(s: i64, l: i64) -> i64 {
-    if l == 5 and src[s] == 100 and src[s + 1] == 101 and src[s + 2] == 102 and src[s + 3] == 101 and src[s + 4] == 114 {
-        return 1
-    }
-    return 0
-}
-
-fn tok_is_import(s: i64, l: i64) -> i64 {
-    if l == 6 and src[s] == 105 and src[s + 1] == 109 and src[s + 2] == 112 and src[s + 3] == 111 and src[s + 4] == 114 and src[s + 5] == 116 {
-        return 1
-    }
-    return 0
-}
-
-fn tok_is_match(s: i64, l: i64) -> i64 {
-    if l == 5 and src[s] == 109 and src[s + 1] == 97 and src[s + 2] == 116 and src[s + 3] == 99 and src[s + 4] == 104 { return 1 }
-    return 0
-}
-
-fn tok_is_count(s: i64, l: i64) -> i64 {
-    if l == 5 and src[s] == 99 and src[s + 1] == 111 and src[s + 2] == 117 and src[s + 3] == 110 and src[s + 4] == 116 {
-        return 1
-    }
-    return 0
-}
-
 fn find_struct_idx(s: i64, l: i64) -> i64 {
-    cnt = st.v[21]
+    cnt = g_struct_cnt
     for i in 0..cnt {
         if spans_eq(structs.start[i], structs.length[i], s, l) == 1 { return i }
     }
@@ -817,7 +719,7 @@ fn find_struct_idx(s: i64, l: i64) -> i64 {
 }
 
 fn find_enum_idx(es: i64, el: i64, vs: i64, vl: i64) -> i64 {
-    cnt = st.v[34]
+    cnt = g_enum_cnt
     for i in 0..cnt {
         if spans_eq(enums.ename_s[i], enums.ename_l[i], es, el) == 1 and spans_eq(enums.vname_s[i], enums.vname_l[i], vs, vl) == 1 {
             return i
@@ -828,70 +730,64 @@ fn find_enum_idx(es: i64, el: i64, vs: i64, vl: i64) -> i64 {
 
 fn parse_enum_decl() {
     # enum Name { A, B = 10, C }
-    st.v[2] = st.v[2] + 1
-    eidx = st.v[2]
+    adv()
+    eidx = g_tok_i
     es = tok.start[eidx]
     el = tok.length[eidx]
-    st.v[2] = eidx + 1
-    if peek_kind() == 13 {
-        st.v[2] = st.v[2] + 1
-    }
+    g_tok_i = eidx + 1
+    eat(13)
     next_val = 0
     loop 1 == 1 {
         skip_newlines()
         k = peek_kind()
         if k == 14 or k == 12 {
-            if k == 14 {
-                st.v[2] = st.v[2] + 1
-            }
+            if k == 14 { g_tok_i = g_tok_i + 1 }
             break
         }
         if k == 15 {
-            st.v[2] = st.v[2] + 1
+            adv()
             continue
         }
-        vidx = st.v[2]
+        vidx = g_tok_i
         vs = tok.start[vidx]
         vl = tok.length[vidx]
-        st.v[2] = vidx + 1
+        g_tok_i = vidx + 1
         if peek_kind() == 6 {
-            st.v[2] = st.v[2] + 1
+            adv()
             if peek_kind() == 8 {
-                st.v[2] = st.v[2] + 1
-                next_val = 0 - tok.ival[st.v[2]]
+                adv()
+                next_val = 0 - tok.ival[g_tok_i]
             } else {
-                next_val = tok.ival[st.v[2]]
+                next_val = tok.ival[g_tok_i]
             }
-            st.v[2] = st.v[2] + 1
+            adv()
         }
-        eid = st.v[34]
+        eid = g_enum_cnt
         enums.ename_s[eid] = es
         enums.ename_l[eid] = el
         enums.vname_s[eid] = vs
         enums.vname_l[eid] = vl
         enums.val[eid] = next_val
-        st.v[34] = eid + 1
-        next_val = next_val + 1
-        if peek_kind() == 15 {
-            st.v[2] = st.v[2] + 1
-        }
+        g_enum_cnt = eid + 1
+        next_val += 1
+        eat(15)
     }
 }
 
 fn find_svar_idx(s: i64, l: i64) -> i64 {
-    i = st.v[23] - 1
+    i = g_svar_cnt - 1
     loop i >= 0 {
         if spans_eq(svars.start[i], svars.length[i], s, l) == 1 { return i }
-        i = i - 1
+        i -= 1
     }
     return -1
 }
 
 fn find_slicevar_slot(s: i64, l: i64) -> i64 {
-    i = st.v[27] - 1
+    i = g_slvar_cnt - 1
     loop i >= 0 {
         if spans_eq(slicevars.start[i], slicevars.length[i], s, l) == 1 { return slicevars.ptr_slot[i] }
-        i = i - 1
+        i -= 1
     }
     return -1
 }
@@ -905,35 +801,8 @@ fn find_sfield_offset(sid: i64, fs: i64, fl: i64) -> i64 {
     return 0
 }
 
-fn tok_is_continue(s: i64, l: i64) -> i64 {
-    if l == 8 and src[s] == 99 and src[s + 1] == 111 and src[s + 2] == 110 and src[s + 3] == 116 and src[s + 4] == 105 and src[s + 5] == 110 and src[s + 6] == 117 and src[s + 7] == 101 {
-        return 1
-    }
-    return 0
-}
-
-fn tok_is_file_open(s: i64, l: i64) -> i64 {
-    if l == 9 and src[s] == 102 and src[s + 5] == 111 and src[s + 8] == 110 { return 1 }
-    return 0
-}
-
-fn tok_is_file_read(s: i64, l: i64) -> i64 {
-    if l == 9 and src[s] == 102 and src[s + 5] == 114 and src[s + 8] == 100 { return 1 }
-    return 0
-}
-
-fn tok_is_file_close(s: i64, l: i64) -> i64 {
-    if l == 10 and src[s] == 102 and src[s + 5] == 99 and src[s + 9] == 101 { return 1 }
-    return 0
-}
-
-fn tok_is_file_write_buf(s: i64, l: i64) -> i64 {
-    if l == 14 and src[s] == 102 and src[s + 5] == 119 and src[s + 13] == 102 { return 1 }
-    return 0
-}
-
 fn find_buf_idx(s: i64, l: i64) -> i64 {
-    cnt = st.v[13]
+    cnt = g_buf_cnt
     for i in 0..cnt {
         if spans_eq(bufs.start[i], bufs.length[i], s, l) == 1 { return i }
     }
@@ -947,17 +816,17 @@ fn find_buf_ro_off(s: i64, l: i64) -> i64 {
 }
 
 fn emit_bounds_check(limit: i64) {
-    if st.v[28] == 0 { return }
+    if g_bounds_chk == 0 { return }
     # Index is in rax. Unsigned compare: if rax < limit, jump to ok.
     emit_hex("48B9")
     emit_u64(limit)
     emit_hex("4839C80F82")
-    p_ok = st.v[3]
+    p_ok = g_code_len
     emit_u32(0)
     # Allocate "PANIC: index out of bounds\n" (27 bytes) once in .rodata
-    msg_off = st.v[29] - 1
-    if st.v[29] == 0 {
-        msg_off = st.v[4]
+    msg_off = g_oob_msg_p1 - 1
+    if g_oob_msg_p1 == 0 {
+        msg_off = g_ro_len
         rodata[msg_off + 0] = 80
         rodata[msg_off + 1] = 65
         rodata[msg_off + 2] = 78
@@ -985,30 +854,25 @@ fn emit_bounds_check(limit: i64) {
         rodata[msg_off + 24] = 100
         rodata[msg_off + 25] = 115
         rodata[msg_off + 26] = 10
-        st.v[4] = msg_off + 27
-        st.v[29] = msg_off + 1
+        g_ro_len = msg_off + 27
+        g_oob_msg_p1 = msg_off + 1
     }
     # write(2, msg, 27)
-    emit_hex("48C7C0")
-    emit_u32(1)
-    emit_hex("48C7C7")
-    emit_u32(2)
+    emit_hu32("48C7C0", 1)
+    emit_hu32("48C7C7", 2)
     emit_hex("488D35")
     add_ro_reloc(msg_off)
-    emit_hex("48C7C2")
-    emit_u32(27)
+    emit_hu32("48C7C2", 27)
     emit_hex("0F05")
     # exit(101)
-    emit_hex("48C7C0")
-    emit_u32(60)
-    emit_hex("48C7C7")
-    emit_u32(101)
+    emit_hu32("48C7C0", 60)
+    emit_hu32("48C7C7", 101)
     emit_hex("0F05")
-    patch_rel32(p_ok, st.v[3])
+    patch_rel32(p_ok, g_code_len)
 }
 
 fn find_tbl_idx(s: i64, l: i64) -> i64 {
-    cnt = st.v[14]
+    cnt = g_tbl_cnt
     for i in 0..cnt {
         if spans_eq(tbls.start[i], tbls.length[i], s, l) == 1 { return i }
     }
@@ -1026,26 +890,26 @@ fn find_col_off(tid: i64, cs: i64, cl: i64) -> i64 {
 
 fn alloc_anon_slots(n: i64) {
     for k in 0..n {
-        vc = st.v[5]
+        vc = g_var_cnt
         vars.start[vc] = 0
         vars.length[vc] = 0
-        st.v[5] = vc + 1
+        g_var_cnt = vc + 1
     }
 }
 
 fn find_var_slot(start: i64, length: i64) -> i64 {
-    base = st.v[12]
-    cnt = st.v[5]
+    base = g_var_base
+    cnt = g_var_cnt
     i = base
     loop i < cnt {
         if spans_eq(vars.start[i], vars.length[i], start, length) == 1 { return (i - base) + 1 }
-        i = i + 1
+        i += 1
     }
     return -1
 }
 
 fn find_gvar_rw(s: i64, l: i64) -> i64 {
-    cnt = st.v[53]
+    cnt = g_gvar_cnt
     for i in 0..cnt {
         if spans_eq(gvars.start[i], gvars.length[i], s, l) == 1 { return gvars.rw_off[i] }
     }
@@ -1053,69 +917,73 @@ fn find_gvar_rw(s: i64, l: i64) -> i64 {
 }
 
 fn parse_var_decl() {
-    st.v[2] = st.v[2] + 1
-    nidx = st.v[2]
-    ns = tok.start[nidx]
-    nl = tok.length[nidx]
-    st.v[2] = nidx + 1
-    if peek_kind() == 16 {
-        st.v[2] = st.v[2] + 2
+    adv()
+    start_gid = g_gvar_cnt
+    loop 1 == 1 {
+        nidx = g_tok_i
+        ns = tok.start[nidx]
+        nl = tok.length[nidx]
+        g_tok_i = nidx + 1
+        ro_off = alloc_rw_slot8()
+        gid = g_gvar_cnt
+        gvars.start[gid] = ns
+        gvars.length[gid] = nl
+        gvars.rw_off[gid] = ro_off
+        g_gvar_cnt = gid + 1
+        if peek_kind() == 15 { adv() } else { break }
     }
+    if peek_kind() == 16 { g_tok_i = g_tok_i + 2 }
     init_val = 0
     if peek_kind() == 6 {
-        st.v[2] = st.v[2] + 1
+        adv()
         if peek_kind() == 8 {
-            st.v[2] = st.v[2] + 1
-            init_val = 0 - tok.ival[st.v[2]]
-            st.v[2] = st.v[2] + 1
+            adv()
+            init_val = 0 - tok.ival[g_tok_i]
+            adv()
         } else {
-            init_val = tok.ival[st.v[2]]
-            st.v[2] = st.v[2] + 1
+            init_val = tok.ival[g_tok_i]
+            adv()
         }
     }
-    ro_off = alloc_rw_slot8()
-    gid = st.v[53]
-    gvars.start[gid] = ns
-    gvars.length[gid] = nl
-    gvars.rw_off[gid] = ro_off
-    st.v[53] = gid + 1
     if init_val != 0 {
-        emit_hex("48B8")
-        emit_u64(init_val)
-        emit_hex("488D0D")
-        add_rw_reloc(ro_off)
-        emit_hex("488901")
+        for gi in start_gid..g_gvar_cnt {
+            emit_hex("48B8")
+            emit_u64(init_val)
+            emit_hex("488D0D")
+            add_rw_reloc(gvars.rw_off[gi])
+            emit_hex("488901")
+        }
     }
 }
 
 fn find_or_add_var(start: i64, length: i64) -> i64 {
-    base = st.v[12]
-    cnt = st.v[5]
+    base = g_var_base
+    cnt = g_var_cnt
     i = base
     loop i < cnt {
         if spans_eq(vars.start[i], vars.length[i], start, length) == 1 { return (i - base) + 1 }
-        i = i + 1
+        i += 1
     }
     vars.start[cnt] = start
     vars.length[cnt] = length
-    st.v[5] = cnt + 1
+    g_var_cnt = cnt + 1
     return (cnt - base) + 1
 }
 
 # --- Expressions & Conditions ---
 
-fn peek_kind() -> i64 {
-    return tok.kind[st.v[2]]
-}
+fn peek_kind() -> i64 = tok.kind[g_tok_i]
+fn adv() { g_tok_i += 1 }
+fn eat(k: i64) { if peek_kind() == k { adv() } }
 
 fn skip_newlines() {
     loop peek_kind() == 11 {
-        st.v[2] = st.v[2] + 1
+        adv()
     }
 }
 
 fn rodata_append_str(ts: i64, tl: i64) -> i64 {
-    ro_p = st.v[4]
+    ro_p = g_ro_len
     byte_len = 0
     si = 0
     loop si < tl {
@@ -1135,36 +1003,36 @@ fn rodata_append_str(ts: i64, tl: i64) -> i64 {
                     }
                 }
             }
-            si = si + 1
+            si += 1
         }
         rodata[ro_p] = ch
-        ro_p = ro_p + 1
-        byte_len = byte_len + 1
-        si = si + 1
+        ro_p += 1
+        byte_len += 1
+        si += 1
     }
     rodata[ro_p] = 0
-    st.v[4] = ro_p + 1
+    g_ro_len = ro_p + 1
     return byte_len
 }
 
 fn find_mod_id(s: i64, l: i64) -> i64 {
-    i = st.v[49] - 1
+    i = g_mod_cnt - 1
     loop i >= 0 {
         if spans_eq(mods.alias_s[i], mods.alias_l[i], s, l) == 1 { return mods.mod_id[i] }
-        i = i - 1
+        i -= 1
     }
     return -1
 }
 
 fn find_fn_ret_slice(req_mod: i64, ns: i64, nl: i64) -> i64 {
-    fc = st.v[8]
+    fc = g_fn_cnt
     if req_mod > 0 {
         target_m = req_mod - 1
         for f in 0..fc {
             if fns.mod_id[f] == target_m and spans_eq(fns.start[f], fns.length[f], ns, nl) == 1 { return fns.ret_slice[f] }
         }
     } else {
-        cur_m = st.v[48]
+        cur_m = g_cur_mod
         for f in 0..fc {
             if fns.mod_id[f] == cur_m and spans_eq(fns.start[f], fns.length[f], ns, nl) == 1 { return fns.ret_slice[f] }
         }
@@ -1176,18 +1044,18 @@ fn find_fn_ret_slice(req_mod: i64, ns: i64, nl: i64) -> i64 {
 }
 
 fn emit_call(name_start: i64, name_len: i64) {
-    st.v[2] = st.v[2] + 1
+    adv()
     nargs = 0
     if peek_kind() != 5 {
         loop 1 == 1 {
-            aidx = st.v[2]
+            aidx = g_tok_i
             is_sl = 0
             nxtk = tok.kind[aidx + 1]
             if tok.kind[aidx] == 3 {
                 if nxtk == 15 or nxtk == 5 {
                     is_sl = 1
-                    st.v[2] = aidx + 1
-                    ro_start = st.v[4]
+                    g_tok_i = aidx + 1
+                    ro_start = g_ro_len
                     blen = rodata_append_str(tok.start[aidx], tok.length[aidx])
                     # lea rax, [rip + ro_start]; push rax; mov rax, blen; push rax
                     emit_hex("488D05")
@@ -1195,7 +1063,7 @@ fn emit_call(name_start: i64, name_len: i64) {
                     emit_hex("5048B8")
                     emit_u64(blen)
                     emit_u8(0x50)
-                    nargs = nargs + 2
+                    nargs += 2
                 }
             }
             if is_sl == 0 and tok.kind[aidx] == 1 {
@@ -1203,39 +1071,35 @@ fn emit_call(name_start: i64, name_len: i64) {
                     sl_slot = find_slicevar_slot(tok.start[aidx], tok.length[aidx])
                     if sl_slot >= 0 {
                         is_sl = 1
-                        st.v[2] = aidx + 1
+                        g_tok_i = aidx + 1
                         # push ptr, then push len
                         disp_p = 0 - sl_slot * 8
                         disp_l = 0 - (sl_slot + 1) * 8
-                        emit_hex("488B85")
-                        emit_u32(disp_p)
-                        emit_hex("50488B85")
-                        emit_u32(disp_l)
+                        emit_hu32("488B85", disp_p)
+                        emit_hu32("50488B85", disp_l)
                         emit_u8(0x50)
-                        nargs = nargs + 2
+                        nargs += 2
                     }
                 }
             }
             if is_sl == 0 {
                 parse_expr()
                 emit_u8(0x50)
-                nargs = nargs + 1
+                nargs += 1
             }
             if peek_kind() == 15 {
-                st.v[2] = st.v[2] + 1
+                adv()
             } else {
                 break
             }
         }
     }
-    if peek_kind() == 5 {
-        st.v[2] = st.v[2] + 1
-    }
+    eat(5)
     # Apply active `with mock` redirections (innermost wins)
     eff_s = name_start
     eff_l = name_len
     was_mocked = 0
-    mi = st.v[26] - 1
+    mi = g_mock_cnt - 1
     loop mi >= 0 {
         if spans_eq(mocks.orig_s[mi], mocks.orig_l[mi], eff_s, eff_l) == 1 {
             eff_s = mocks.fake_s[mi]
@@ -1243,150 +1107,125 @@ fn emit_call(name_start: i64, name_len: i64) {
             was_mocked = 1
             break
         }
-        mi = mi - 1
+        mi -= 1
     }
     fixed_p1 = 0
-    if was_mocked == 0 and st.v[37] > 0 {
-        ci = st.v[37] - 1
+    if was_mocked == 0 and g_mclone_cnt > 0 {
+        ci = g_mclone_cnt - 1
         loop ci >= 0 {
             if spans_eq(mclones.orig_s[ci], mclones.orig_l[ci], eff_s, eff_l) == 1 {
                 fixed_p1 = mclones.code_off[ci] + 1
                 break
             }
-            ci = ci - 1
+            ci -= 1
         }
     }
     emit_u8(0xE8)
-    cr = st.v[9]
-    call_relocs.patch_pos[cr] = st.v[3]
+    cr = g_creloc_cnt
+    call_relocs.patch_pos[cr] = g_code_len
     call_relocs.name_start[cr] = eff_s
     call_relocs.name_len[cr] = eff_l
     call_relocs.fixed_off_plus1[cr] = fixed_p1
-    call_relocs.mod_id[cr] = st.v[48]
-    call_relocs.req_mod[cr] = st.v[50]
-    st.v[50] = 0
-    st.v[9] = cr + 1
+    call_relocs.mod_id[cr] = g_cur_mod
+    call_relocs.req_mod[cr] = g_req_mod
+    g_req_mod = 0
+    g_creloc_cnt = cr + 1
     emit_u32(0)
-    if nargs > 0 {
-        emit_hex("4881C4")
-        emit_u32(nargs * 8)
-    }
+    if nargs > 0 { emit_hu32("4881C4", nargs * 8) }
 }
 
 fn emit_file_open() {
     # Skip '('
-    st.v[2] = st.v[2] + 1
-    pidx = st.v[2]
+    adv()
+    pidx = g_tok_i
     bro = -1
-    if tok.kind[pidx] == 1 {
-        bro = find_buf_ro_off(tok.start[pidx], tok.length[pidx])
-    }
+    if tok.kind[pidx] == 1 { bro = find_buf_ro_off(tok.start[pidx], tok.length[pidx]) }
     if bro >= 0 {
         # Load buffer arena pointer and push onto stack
         emit_hex("488D05")
         add_rw_reloc(bro)
         emit_hex("488B0050")
-        st.v[2] = pidx + 1
+        g_tok_i = pidx + 1
     } else if tok.kind[pidx] == 3 {
-        ro_start = st.v[4]
+        ro_start = g_ro_len
         rodata_append_str(tok.start[pidx], tok.length[pidx])
         emit_hex("488D05")
         add_ro_reloc(ro_start)
         emit_u8(0x50)
-        st.v[2] = pidx + 1
+        g_tok_i = pidx + 1
     } else {
         sl_slot = -1
         if tok.kind[pidx] == 1 {
             sl_slot = find_slicevar_slot(tok.start[pidx], tok.length[pidx])
         }
         if sl_slot >= 0 {
-            emit_hex("488B85")
-            emit_u32(0 - sl_slot * 8)
+            emit_hu32("488B85", 0 - sl_slot * 8)
             emit_u8(0x50)
-            st.v[2] = pidx + 1
+            g_tok_i = pidx + 1
         } else {
             parse_expr()
             emit_u8(0x50)
         }
     }
-    if peek_kind() == 15 {
-        st.v[2] = st.v[2] + 1
-    }
+    eat(15)
     # Mode string: "r", "w", "wx"
-    midx = st.v[2]
+    midx = g_tok_i
     ms = tok.start[midx]
     ml = tok.length[midx]
-    st.v[2] = midx + 1
-    if peek_kind() == 5 {
-        st.v[2] = st.v[2] + 1
-    }
+    g_tok_i = midx + 1
+    eat(5)
     flags = 0
     perm = 0x1A4
-    if ml == 1 and src[ms] == 119 {
-        flags = 0x241
-    }
+    if ml == 1 and src[ms] == 119 { flags = 0x241 }
     if ml == 2 and src[ms] == 119 and src[ms + 1] == 120 {
         flags = 0x241
         perm = 0x1ED
     }
     # pop rsi (5E); rdi = -100; rdx = flags; r10 = perm; rax = 257; syscall
-    emit_hex("5E48C7C7")
-    emit_u32(-100)
-    emit_hex("48C7C2")
-    emit_u32(flags)
-    emit_hex("49C7C2")
-    emit_u32(perm)
-    emit_hex("48C7C0")
-    emit_u32(257)
+    emit_hu32("5E48C7C7", -100)
+    emit_hu32("48C7C2", flags)
+    emit_hu32("49C7C2", perm)
+    emit_hu32("48C7C0", 257)
     emit_hex("0F05")
 }
 
 fn emit_file_rw_buf(sys_nr: i64) {
     # (fd, buf_name, len)
-    st.v[2] = st.v[2] + 1
+    adv()
     parse_expr()
     emit_u8(0x50)
-    if peek_kind() == 15 {
-        st.v[2] = st.v[2] + 1
-    }
-    bidx = st.v[2]
+    eat(15)
+    bidx = g_tok_i
     bro = find_buf_ro_off(tok.start[bidx], tok.length[bidx])
-    st.v[2] = bidx + 1
-    if peek_kind() == 15 {
-        st.v[2] = st.v[2] + 1
-    }
+    g_tok_i = bidx + 1
+    eat(15)
     parse_expr()
-    if peek_kind() == 5 {
-        st.v[2] = st.v[2] + 1
-    }
+    eat(5)
     # mov rdx, rax; pop rdi; lea rsi, [rip + bro]; mov rsi, [rsi]; mov rax, sys_nr; syscall
     emit_hex("4889C25F488D35")
     add_rw_reloc(bro)
-    emit_hex("488B3648C7C0")
-    emit_u32(sys_nr)
+    emit_hu32("488B3648C7C0", sys_nr)
     emit_hex("0F05")
 }
 
 fn parse_primary() -> i64 {
-    idx = st.v[2]
+    idx = g_tok_i
     k = tok.kind[idx]
     if k == 4 {
-        st.v[2] = idx + 1
+        g_tok_i = idx + 1
         parse_expr()
-        if peek_kind() == 5 {
-            st.v[2] = st.v[2] + 1
-        }
+        eat(5)
         return 0
     }
     if k == 8 {
-        st.v[2] = idx + 1
+        g_tok_i = idx + 1
         parse_primary()
         emit_hex("48F7D8")
         return 0
     }
     if k == 2 {
         val = tok.ival[idx]
-        st.v[2] = idx + 1
+        g_tok_i = idx + 1
         emit_hex("48B8")
         emit_u64(val)
         return 0
@@ -1394,26 +1233,24 @@ fn parse_primary() -> i64 {
     if k == 1 {
         ns = tok.start[idx]
         nl = tok.length[idx]
-        st.v[2] = idx + 1
+        g_tok_i = idx + 1
         # os.argc() / os.argv(idx) (leave other std.os functions like os.getpid()/os.time() for mod.fn call dispatch)
-        if tok_eq2(ns, nl, 111, 115) == 1 and peek_kind() == 29 {
-            midx = st.v[2] + 1
+        if tok_is(ns, nl, "os") == 1 and peek_kind() == 29 {
+            midx = g_tok_i + 1
             ms = tok.start[midx]
             ml = tok.length[midx]
-            if tok_eq4(ms, ml, 97, 114, 103, 99) == 1 {
-                st.v[2] = midx + 3
+            if tok_is(ms, ml, "argc") == 1 {
+                g_tok_i = midx + 3
                 # lea rax, [rip + 0]; mov rax, [rax]
                 emit_hex("488D05")
                 add_rw_reloc(0)
                 emit_hex("488B00")
                 return 0
             }
-            if tok_eq4(ms, ml, 97, 114, 103, 118) == 1 {
-                st.v[2] = midx + 2
+            if tok_is(ms, ml, "argv") == 1 {
+                g_tok_i = midx + 2
                 parse_expr()
-                if peek_kind() == 5 {
-                    st.v[2] = st.v[2] + 1
-                }
+                eat(5)
                 # shl rax, 3; lea rcx, [rip + 8]; mov rcx, [rcx]; add rcx, rax; mov rax, [rcx]
                 emit_hex("48C1E003488D0D")
                 add_rw_reloc(8)
@@ -1422,21 +1259,21 @@ fn parse_primary() -> i64 {
             }
         }
         # Built-in file_open / file_read / file_write_buf
-        if tok_is_file_open(ns, nl) == 1 and peek_kind() == 4 {
+        if tok_is(ns, nl, "file_open") == 1 and peek_kind() == 4 {
             emit_file_open()
             return 0
         }
-        if tok_is_file_read(ns, nl) == 1 and peek_kind() == 4 {
+        if tok_is(ns, nl, "file_read") == 1 and peek_kind() == 4 {
             emit_file_rw_buf(0)
             return 0
         }
-        if tok_is_file_write_buf(ns, nl) == 1 and peek_kind() == 4 {
+        if tok_is(ns, nl, "file_write_buf") == 1 and peek_kind() == 4 {
             emit_file_rw_buf(1)
             return 0
         }
         # __sys_argv_ptr() / __sys_shm_* / __sys_time / __sys_monotonic_ns / __sys_sleep_ms / thread_spawn / thread_join
         if nl == 14 and src[ns] == 95 and src[ns + 1] == 95 and src[ns + 2] == 115 and src[ns + 6] == 97 and peek_kind() == 4 {
-            st.v[2] = st.v[2] + 2
+            g_tok_i += 2
             emit_hex("488D05")
             add_rw_reloc(8)
             emit_hex("488B00")
@@ -1444,247 +1281,209 @@ fn parse_primary() -> i64 {
         }
         # __sys_shm_alloc(size): nl == 15, src[ns+6] == 's', src[ns+10] == 'a'
         if nl == 15 and src[ns] == 95 and src[ns + 6] == 115 and src[ns + 10] == 97 and peek_kind() == 4 {
-            st.v[2] = st.v[2] + 1
+            adv()
             parse_expr()
-            if peek_kind() == 5 { st.v[2] = st.v[2] + 1 }
+            eat(5)
             # mov rsi, rax; mmap(0, size, 3, MAP_SHARED|MAP_ANON=0x21, -1, 0)
-            emit_hex("4889C64831FF48C7C2")
-            emit_u32(3)
-            emit_hex("49C7C2")
-            emit_u32(0x21)
-            emit_hex("49C7C0")
-            emit_u32(-1)
-            emit_hex("4D31C948C7C0")
-            emit_u32(9)
+            emit_hu32("4889C64831FF48C7C2", 3)
+            emit_hu32("49C7C2", 0x21)
+            emit_hu32("49C7C0", -1)
+            emit_hu32("4D31C948C7C0", 9)
             emit_hex("0F05")
             return 0
         }
         # __sys_shm_free(addr, size): nl == 14, src[ns+6] == 's', src[ns+10] == 'f'
         if nl == 14 and src[ns] == 95 and src[ns + 6] == 115 and src[ns + 10] == 102 and peek_kind() == 4 {
-            st.v[2] = st.v[2] + 1
+            adv()
             parse_expr()
             emit_u8(0x50)
-            if peek_kind() == 15 { st.v[2] = st.v[2] + 1 }
+            eat(15)
             parse_expr()
-            if peek_kind() == 5 { st.v[2] = st.v[2] + 1 }
-            emit_hex("4889C65F48C7C0")
-            emit_u32(11)
+            eat(5)
+            emit_hu32("4889C65F48C7C0", 11)
             emit_hex("0F05")
             return 0
         }
         # __sys_wx_exec(code_ptr, size, arg0): strict atomic W^X (RW -> RX -> call -> RW)
         if nl == 13 and src[ns] == 95 and src[ns + 1] == 95 and src[ns + 2] == 115 and src[ns + 6] == 119 and src[ns + 7] == 120 and peek_kind() == 4 {
-            st.v[2] = st.v[2] + 1
+            adv()
             parse_expr()
             emit_u8(0x50)
-            if peek_kind() == 15 { st.v[2] = st.v[2] + 1 }
+            eat(15)
             parse_expr()
             emit_u8(0x50)
-            if peek_kind() == 15 { st.v[2] = st.v[2] + 1 }
+            eat(15)
             parse_expr()
             emit_u8(0x50)
-            if peek_kind() == 5 { st.v[2] = st.v[2] + 1 }
+            eat(5)
             # pop rdx; pop rsi; pop rdi
             emit_hex("5A5E5F")
-            if st.v[32] == 1 {
-                emit_hex("48C7C0")
-                emit_u32(-1)
+            if g_win64 == 1 {
+                emit_hu32("48C7C0", -1)
                 return 0
             }
             # push r12..r15; mov r12, rdi; mov r13, rsi; mov r14, rdx
             emit_hex("41544155415641574989FC4989F54989D6")
             # Validate r12 > 0, r13 > 0, both 4096-byte aligned
             emit_hex("4D85E40F8E")
-            p_wf1 = st.v[3]
+            p_wf1 = g_code_len
             emit_u32(0)
             emit_hex("4D85ED0F8E")
-            p_wf2 = st.v[3]
+            p_wf2 = g_code_len
             emit_u32(0)
-            emit_hex("4D89E24981E2")
-            emit_u32(4095)
+            emit_hu32("4D89E24981E2", 4095)
             emit_hex("0F85")
-            p_wf3 = st.v[3]
+            p_wf3 = g_code_len
             emit_u32(0)
-            emit_hex("4D89EA4981E2")
-            emit_u32(4095)
+            emit_hu32("4D89EA4981E2", 4095)
             emit_hex("0F85")
-            p_wf4 = st.v[3]
+            p_wf4 = g_code_len
             emit_u32(0)
             # mprotect(r12, r13, PROT_READ|PROT_EXEC=5)
-            emit_hex("4C89E74C89EE48C7C2")
-            emit_u32(5)
-            emit_hex("48C7C0")
-            emit_u32(10)
+            emit_hu32("4C89E74C89EE48C7C2", 5)
+            emit_hu32("48C7C0", 10)
             emit_hex("0F054885C00F85")
-            p_wf5 = st.v[3]
+            p_wf5 = g_code_len
             emit_u32(0)
             # mov rdi, r14; call r12; mov r15, rax
             emit_hex("4C89F741FFD44989C7")
             # mprotect(r12, r13, PROT_READ|PROT_WRITE=3)
-            emit_hex("4C89E74C89EE48C7C2")
-            emit_u32(3)
-            emit_hex("48C7C0")
-            emit_u32(10)
+            emit_hu32("4C89E74C89EE48C7C2", 3)
+            emit_hu32("48C7C0", 10)
             emit_hex("0F054C89F8E9")
-            p_wd = st.v[3]
+            p_wd = g_code_len
             emit_u32(0)
-            l_wf = st.v[3]
+            l_wf = g_code_len
             patch_rel32(p_wf1, l_wf)
             patch_rel32(p_wf2, l_wf)
             patch_rel32(p_wf3, l_wf)
             patch_rel32(p_wf4, l_wf)
             patch_rel32(p_wf5, l_wf)
-            emit_hex("48C7C0")
-            emit_u32(-1)
-            patch_rel32(p_wd, st.v[3])
+            emit_hu32("48C7C0", -1)
+            patch_rel32(p_wd, g_code_len)
             # pop r15..r12
             emit_hex("415F415E415D415C")
             return 0
         }
         # __sys_time(): nl == 10, src[ns+6] == 't'
         if nl == 10 and src[ns] == 95 and src[ns + 6] == 116 and peek_kind() == 4 {
-            st.v[2] = st.v[2] + 2
-            emit_hex("4831FF48C7C0")
-            emit_u32(201)
+            g_tok_i += 2
+            emit_hu32("4831FF48C7C0", 201)
             emit_hex("0F05")
             return 0
         }
         # __sys_monotonic_ns(): nl == 18, src[ns+6] == 'm'
         if nl == 18 and src[ns] == 95 and src[ns + 6] == 109 and peek_kind() == 4 {
-            st.v[2] = st.v[2] + 2
-            emit_hex("4883EC1048C7C7")
-            emit_u32(1)
-            emit_hex("4889E648C7C0")
-            emit_u32(228)
-            emit_hex("0F05488B04244869C0")
-            emit_u32(1000000000)
+            g_tok_i += 2
+            emit_hu32("4883EC1048C7C7", 1)
+            emit_hu32("4889E648C7C0", 228)
+            emit_hu32("0F05488B04244869C0", 1000000000)
             emit_hex("48034424084883C410")
             return 0
         }
         # __sys_sleep_ms(ms): nl == 14, src[ns+6] == 's', src[ns+7] == 'l'
         if nl == 14 and src[ns] == 95 and src[ns + 6] == 115 and src[ns + 7] == 108 and peek_kind() == 4 {
-            st.v[2] = st.v[2] + 1
+            adv()
             parse_expr()
-            if peek_kind() == 5 { st.v[2] = st.v[2] + 1 }
-            emit_hex("4883EC1048C7C1")
-            emit_u32(1000)
-            emit_hex("489948F7F9488904244869D2")
-            emit_u32(1000000)
-            emit_hex("48895424084889E74831F648C7C0")
-            emit_u32(35)
+            eat(5)
+            emit_hu32("4883EC1048C7C1", 1000)
+            emit_hu32("489948F7F9488904244869D2", 1000000)
+            emit_hu32("48895424084889E74831F648C7C0", 35)
             emit_hex("0F054883C410")
             return 0
         }
         # __sys_subprocess_run(cptr): nl == 20, src[ns+6] == 's', src[ns+7] == 'u'
         if nl == 20 and src[ns] == 95 and src[ns + 6] == 115 and src[ns + 7] == 117 and peek_kind() == 4 {
-            st.v[2] = st.v[2] + 1
+            adv()
             parse_expr()
-            if peek_kind() == 5 { st.v[2] = st.v[2] + 1 }
+            eat(5)
             emit_hex("31C0")
             return 0
         }
         # thread_spawn(fn_name, arg): nl == 12, 't','h','r','e' ... 's'
         if nl == 12 and src[ns] == 116 and src[ns + 1] == 104 and src[ns + 7] == 115 and peek_kind() == 4 {
-            st.v[2] = st.v[2] + 1
-            fidx = st.v[2]
+            adv()
+            fidx = g_tok_i
             fn_s = tok.start[fidx]
             fn_l = tok.length[fidx]
-            st.v[2] = fidx + 1
-            if peek_kind() == 15 { st.v[2] = st.v[2] + 1 }
+            g_tok_i = fidx + 1
+            eat(15)
             parse_expr()
-            if peek_kind() == 5 { st.v[2] = st.v[2] + 1 }
+            eat(5)
             # push arg; mmap(0, 65536, 3, 0x22, -1, 0)
-            emit_hex("504831FF48C7C6")
-            emit_u32(65536)
-            emit_hex("48C7C2")
-            emit_u32(3)
-            emit_hex("49C7C2")
-            emit_u32(0x22)
-            emit_hex("49C7C0")
-            emit_u32(-1)
-            emit_hex("4D31C948C7C0")
-            emit_u32(9)
+            emit_hu32("504831FF48C7C6", 65536)
+            emit_hu32("48C7C2", 3)
+            emit_hu32("49C7C2", 0x22)
+            emit_hu32("49C7C0", -1)
+            emit_hu32("4D31C948C7C0", 9)
             emit_hex("0F05")
             # pop rcx (arg); lea rsi, [rax + 65504]; store [arg, 0, 0, base]
-            emit_hex("59488DB0")
-            emit_u32(65504)
-            emit_hex("48890E48C74608")
-            emit_u32(0)
-            emit_hex("48C74610")
-            emit_u32(0)
+            emit_hu32("59488DB0", 65504)
+            emit_hu32("48890E48C74608", 0)
+            emit_hu32("48C74610", 0)
             emit_hex("48894618")
             # clone(0x50F00, rsi, 0, 0, 0)
-            emit_hex("48C7C7")
-            emit_u32(0x50F00)
-            emit_hex("4831D24D31D24D31C048C7C0")
-            emit_u32(56)
+            emit_hu32("48C7C7", 0x50F00)
+            emit_hu32("4831D24D31D24D31C048C7C0", 56)
             emit_hex("0F05")
             # test rax, rax; jnz .parent
             emit_hex("4885C00F85")
-            p_par = st.v[3]
+            p_par = g_code_len
             emit_u32(0)
             # Child: mov rbx, rsp; push qword [rbx]; call fn_name; add rsp, 8; mov [rbx+8], rax
             emit_hex("4889E3FF33E8")
-            cr = st.v[9]
-            call_relocs.patch_pos[cr] = st.v[3]
+            cr = g_creloc_cnt
+            call_relocs.patch_pos[cr] = g_code_len
             call_relocs.name_start[cr] = fn_s
             call_relocs.name_len[cr] = fn_l
-            call_relocs.mod_id[cr] = st.v[48]
+            call_relocs.mod_id[cr] = g_cur_mod
             call_relocs.req_mod[cr] = 0
-            st.v[9] = cr + 1
+            g_creloc_cnt = cr + 1
             emit_u32(0)
             emit_hex("4883C40848894308")
             # mfence; mov dword [rbx+16], 1; futex(rbx+16, FUTEX_WAKE=1, 1); exit(0)
-            emit_hex("0FAEF0C74310")
-            emit_u32(1)
-            emit_hex("488D7B1048C7C6")
-            emit_u32(1)
-            emit_hex("48C7C2")
-            emit_u32(1)
-            emit_hex("48C7C0")
-            emit_u32(202)
-            emit_hex("0F054831FF48C7C0")
-            emit_u32(60)
+            emit_hu32("0FAEF0C74310", 1)
+            emit_hu32("488D7B1048C7C6", 1)
+            emit_hu32("48C7C2", 1)
+            emit_hu32("48C7C0", 202)
+            emit_hu32("0F054831FF48C7C0", 60)
             emit_hex("0F05")
             # Parent: return handle (rsi) in rax
-            patch_rel32(p_par, st.v[3])
+            patch_rel32(p_par, g_code_len)
             emit_hex("4889F0")
             return 0
         }
         # thread_join(handle): nl == 11, 't','h','r','e' ... 'j'
         if nl == 11 and src[ns] == 116 and src[ns + 1] == 104 and src[ns + 7] == 106 and peek_kind() == 4 {
-            st.v[2] = st.v[2] + 1
+            adv()
             parse_expr()
-            if peek_kind() == 5 { st.v[2] = st.v[2] + 1 }
+            eat(5)
             # push rbx; mov rbx, rax
             emit_hex("534889C3")
             # .wait_loop: mov eax, [rbx+16]; cmp eax, 0; jne .done
-            p_wloop = st.v[3]
+            p_wloop = g_code_len
             emit_hex("8B431083F8000F85")
-            p_wdone = st.v[3]
+            p_wdone = g_code_len
             emit_u32(0)
             # futex(rbx+16, FUTEX_WAIT=0, 0, NULL)
-            emit_hex("488D7B104831F64831D24D31D248C7C0")
-            emit_u32(202)
+            emit_hu32("488D7B104831F64831D24D31D248C7C0", 202)
             emit_hex("0F05E9")
-            p_wback = st.v[3]
+            p_wback = g_code_len
             emit_u32(0)
             patch_rel32(p_wback, p_wloop)
             # .done: mfence; mov rax, [rbx+8]; push rax; munmap([rbx+24], 65536); pop rax; pop rbx
-            patch_rel32(p_wdone, st.v[3])
-            emit_hex("0FAEF0488B430850488B7B1848C7C6")
-            emit_u32(65536)
-            emit_hex("48C7C0")
-            emit_u32(11)
+            patch_rel32(p_wdone, g_code_len)
+            emit_hu32("0FAEF0488B430850488B7B1848C7C6", 65536)
+            emit_hu32("48C7C0", 11)
             emit_hex("0F05585B")
             return 0
         }
         if nl >= 12 and src[ns] == 95 and src[ns + 1] == 95 and src[ns + 2] == 97 and src[ns + 3] == 116 and peek_kind() == 4 {
-            st.v[2] = st.v[2] + 1
+            adv()
             # __atomic_load(ptr): nl == 13, src[ns+9] == 'l' (108)
             if nl == 13 and src[ns + 9] == 108 {
                 parse_expr()
-                if peek_kind() == 5 { st.v[2] = st.v[2] + 1 }
+                eat(5)
                 emit_hex("0FAEF0488B00")
                 return 0
             }
@@ -1692,9 +1491,9 @@ fn parse_primary() -> i64 {
             if nl == 14 and src[ns + 9] == 115 {
                 parse_expr()
                 emit_u8(0x50)
-                if peek_kind() == 15 { st.v[2] = st.v[2] + 1 }
+                eat(15)
                 parse_expr()
-                if peek_kind() == 5 { st.v[2] = st.v[2] + 1 }
+                eat(5)
                 emit_hex("594889010FAEF031C0")
                 return 0
             }
@@ -1702,9 +1501,9 @@ fn parse_primary() -> i64 {
             if nl == 12 and src[ns + 9] == 97 {
                 parse_expr()
                 emit_u8(0x50)
-                if peek_kind() == 15 { st.v[2] = st.v[2] + 1 }
+                eat(15)
                 parse_expr()
-                if peek_kind() == 5 { st.v[2] = st.v[2] + 1 }
+                eat(5)
                 emit_hex("59F0480FC101")
                 return 0
             }
@@ -1712,98 +1511,96 @@ fn parse_primary() -> i64 {
             if nl == 12 and src[ns + 9] == 99 {
                 parse_expr()
                 emit_u8(0x50)
-                if peek_kind() == 15 { st.v[2] = st.v[2] + 1 }
+                eat(15)
                 parse_expr()
                 emit_u8(0x50)
-                if peek_kind() == 15 { st.v[2] = st.v[2] + 1 }
+                eat(15)
                 parse_expr()
-                if peek_kind() == 5 { st.v[2] = st.v[2] + 1 }
+                eat(5)
                 emit_hex("4889C1584158F0490FB108")
                 return 0
             }
             # __atomic_fence(): nl == 14, src[ns+9] == 'f' (102)
-            if peek_kind() == 5 { st.v[2] = st.v[2] + 1 }
+            eat(5)
             emit_hex("0FAEF031C0")
             return 0
         }
         # Zero-cost Result<T, E> & Option<T> constructors & helpers:
         # Ok(x)/Some(x) (tag=0), Err(e)/None (tag=1), is_ok/is_some, is_err/is_none, unwrap
-        if tok_eq2(ns, nl, 79, 107) == 1 and peek_kind() == 4 {
-            st.v[2] = st.v[2] + 1
+        if tok_is(ns, nl, "Ok") == 1 and peek_kind() == 4 {
+            adv()
             parse_expr()
-            if peek_kind() == 5 { st.v[2] = st.v[2] + 1 }
+            eat(5)
             # xor rdx, rdx (tag = 0 = Ok)
             emit_hex("4831D2")
             return 0
         }
-        if tok_eq4(ns, nl, 83, 111, 109, 101) == 1 and peek_kind() == 4 {
-            st.v[2] = st.v[2] + 1
+        if tok_is(ns, nl, "Some") == 1 and peek_kind() == 4 {
+            adv()
             parse_expr()
-            if peek_kind() == 5 { st.v[2] = st.v[2] + 1 }
+            eat(5)
             # xor rdx, rdx (tag = 0 = Some)
             emit_hex("4831D2")
             return 0
         }
-        if tok_eq3(ns, nl, 69, 114, 114) == 1 and peek_kind() == 4 {
-            st.v[2] = st.v[2] + 1
+        if tok_is(ns, nl, "Err") == 1 and peek_kind() == 4 {
+            adv()
             parse_expr()
-            if peek_kind() == 5 { st.v[2] = st.v[2] + 1 }
+            eat(5)
             # mov rdx, 1 (tag = 1 = Err)
-            emit_hex("48C7C2")
-            emit_u32(1)
+            emit_hu32("48C7C2", 1)
             return 0
         }
-        if tok_eq4(ns, nl, 78, 111, 110, 101) == 1 and peek_kind() != 4 and peek_kind() != 29 and peek_kind() != 30 {
+        if tok_is(ns, nl, "None") == 1 and peek_kind() != 4 and peek_kind() != 29 and peek_kind() != 30 {
             # xor rax, rax; mov rdx, 1 (tag = 1 = None)
-            emit_hex("4831C048C7C2")
-            emit_u32(1)
+            emit_hu32("4831C048C7C2", 1)
             return 0
         }
         if nl == 5 and src[ns] == 105 and src[ns + 1] == 115 and src[ns + 2] == 95 and src[ns + 3] == 111 and src[ns + 4] == 107 and peek_kind() == 4 {
-            st.v[2] = st.v[2] + 1
+            adv()
             parse_expr()
-            if peek_kind() == 5 { st.v[2] = st.v[2] + 1 }
+            eat(5)
             # xor rax, rax; test rdx, rdx; sete al
             emit_hex("4831C04885D20F94C0")
             return 0
         }
         if nl == 7 and src[ns] == 105 and src[ns + 1] == 115 and src[ns + 2] == 95 and src[ns + 3] == 115 and src[ns + 4] == 111 and src[ns + 5] == 109 and src[ns + 6] == 101 and peek_kind() == 4 {
-            st.v[2] = st.v[2] + 1
+            adv()
             parse_expr()
-            if peek_kind() == 5 { st.v[2] = st.v[2] + 1 }
+            eat(5)
             # xor rax, rax; test rdx, rdx; sete al
             emit_hex("4831C04885D20F94C0")
             return 0
         }
         if nl == 6 and src[ns] == 105 and src[ns + 1] == 115 and src[ns + 2] == 95 and src[ns + 3] == 101 and src[ns + 4] == 114 and peek_kind() == 4 {
-            st.v[2] = st.v[2] + 1
+            adv()
             parse_expr()
-            if peek_kind() == 5 { st.v[2] = st.v[2] + 1 }
+            eat(5)
             # xor rax, rax; test rdx, rdx; setne al
             emit_hex("4831C04885D20F95C0")
             return 0
         }
         if nl == 7 and src[ns] == 105 and src[ns + 1] == 115 and src[ns + 2] == 95 and src[ns + 3] == 110 and src[ns + 4] == 111 and src[ns + 5] == 110 and src[ns + 6] == 101 and peek_kind() == 4 {
-            st.v[2] = st.v[2] + 1
+            adv()
             parse_expr()
-            if peek_kind() == 5 { st.v[2] = st.v[2] + 1 }
+            eat(5)
             # xor rax, rax; test rdx, rdx; setne al
             emit_hex("4831C04885D20F95C0")
             return 0
         }
         if nl == 6 and src[ns] == 117 and src[ns + 1] == 110 and src[ns + 2] == 119 and src[ns + 3] == 114 and peek_kind() == 4 {
-            st.v[2] = st.v[2] + 1
+            adv()
             parse_expr()
-            if peek_kind() == 5 { st.v[2] = st.v[2] + 1 }
+            eat(5)
             return 0
         }
         # Enum variant access: EnumName.Variant
         if peek_kind() == 29 {
-            v_idx = st.v[2] + 1
+            v_idx = g_tok_i + 1
             if tok.kind[v_idx] == 1 {
                 e_found = find_enum_idx(ns, nl, tok.start[v_idx], tok.length[v_idx])
                 if e_found >= 0 {
-                    st.v[2] = v_idx + 1
+                    g_tok_i = v_idx + 1
                     emit_hex("48B8")
                     emit_u64(enums.val[e_found])
                     return 0
@@ -1812,19 +1609,19 @@ fn parse_primary() -> i64 {
         }
         # Module-qualified function call: mod.fn(...)
         if peek_kind() == 29 {
-            m_idx = st.v[2] + 1
+            m_idx = g_tok_i + 1
             if tok.kind[m_idx] == 1 and tok.kind[m_idx + 1] == 4 {
                 if find_tbl_idx(ns, nl) < 0 and find_svar_idx(ns, nl) < 0 and find_slicevar_slot(ns, nl) < 0 {
-                    st.v[2] = m_idx + 1
-                    st.v[50] = find_mod_id(ns, nl) + 1
+                    g_tok_i = m_idx + 1
+                    g_req_mod = find_mod_id(ns, nl) + 1
                     emit_call(tok.start[m_idx], tok.length[m_idx])
                     if peek_kind() == 37 {
-                        st.v[2] = st.v[2] + 1
+                        adv()
                         emit_hex("4885D20F84")
-                        p_try_ok = st.v[3]
+                        p_try_ok = g_code_len
                         emit_u32(0)
                         emit_hex("4889EC5DC3")
-                        patch_rel32(p_try_ok, st.v[3])
+                        patch_rel32(p_try_ok, g_code_len)
                     }
                     return 0
                 }
@@ -1834,13 +1631,13 @@ fn parse_primary() -> i64 {
         if peek_kind() == 4 {
             emit_call(ns, nl)
             if peek_kind() == 37 {
-                st.v[2] = st.v[2] + 1
+                adv()
                 # test rdx, rdx; jz .ok; mov rsp, rbp; pop rbp; ret (zero-cost ? propagation!)
                 emit_hex("4885D20F84")
-                p_try_ok = st.v[3]
+                p_try_ok = g_code_len
                 emit_u32(0)
                 emit_hex("4889EC5DC3")
-                patch_rel32(p_try_ok, st.v[3])
+                patch_rel32(p_try_ok, g_code_len)
             }
             return 0
         }
@@ -1848,24 +1645,19 @@ fn parse_primary() -> i64 {
         if peek_kind() == 30 {
             sl_slot = find_slicevar_slot(ns, nl)
             if sl_slot >= 0 {
-                st.v[2] = st.v[2] + 1
+                adv()
                 parse_expr()
-                if peek_kind() == 31 {
-                    st.v[2] = st.v[2] + 1
-                }
+                eat(31)
                 # mov rcx, [rbp - sl_slot*8]; add rcx, rax; movzx rax, byte [rcx]
                 disp_p = 0 - sl_slot * 8
-                emit_hex("488B8D")
-                emit_u32(disp_p)
+                emit_hu32("488B8D", disp_p)
                 emit_hex("4801C1480FB601")
                 return 0
             }
             bid = find_buf_idx(ns, nl)
-            st.v[2] = st.v[2] + 1
+            adv()
             parse_expr()
-            if peek_kind() == 31 {
-                st.v[2] = st.v[2] + 1
-            }
+            eat(31)
             if bid >= 0 {
                 emit_bounds_check(bufs.size[bid])
                 # lea rcx, [rip + bro]; mov rcx, [rcx]; add rcx, rax; movzx rax, byte [rcx]
@@ -1876,8 +1668,7 @@ fn parse_primary() -> i64 {
             }
             # Raw byte pointer indexing (e.g. argv[1]): mov rcx, [rbp - slot*8]; add rcx, rax; movzx rax, byte [rcx]
             pslot = find_or_add_var(ns, nl)
-            emit_hex("488B8D")
-            emit_u32(0 - pslot * 8)
+            emit_hu32("488B8D", 0 - pslot * 8)
             emit_hex("4801C1480FB601")
             return 0
         }
@@ -1885,14 +1676,14 @@ fn parse_primary() -> i64 {
         if peek_kind() == 29 {
             tid = find_tbl_idx(ns, nl)
             if tid < 0 {
-                st.v[2] = st.v[2] + 1
-                fidx = st.v[2]
+                adv()
+                fidx = g_tok_i
                 fs = tok.start[fidx]
                 fl = tok.length[fidx]
-                st.v[2] = fidx + 1
+                g_tok_i = fidx + 1
                 # Module-qualified function call: mod.fn(...)
                 if peek_kind() == 4 {
-                    st.v[50] = find_mod_id(ns, nl) + 1
+                    g_req_mod = find_mod_id(ns, nl) + 1
                     emit_call(fs, fl)
                     return 0
                 }
@@ -1900,8 +1691,7 @@ fn parse_primary() -> i64 {
                 sl_slot = find_slicevar_slot(ns, nl)
                 if sl_slot >= 0 {
                     disp_l = 0 - (sl_slot + 1) * 8
-                    emit_hex("488B85")
-                    emit_u32(disp_l)
+                    emit_hu32("488B85", disp_l)
                     return 0
                 }
                 # Struct field load: p.x
@@ -1909,23 +1699,20 @@ fn parse_primary() -> i64 {
                 foff = find_sfield_offset(svars.sid[sv], fs, fl)
                 slot = svars.base_slot[sv] + foff
                 disp = 0 - slot * 8
-                emit_hex("488B85")
-                emit_u32(disp)
+                emit_hu32("488B85", disp)
                 return 0
             }
-            st.v[2] = st.v[2] + 1
-            cidx = st.v[2]
+            adv()
+            cidx = g_tok_i
             cs = tok.start[cidx]
             cl = tok.length[cidx]
             # tbl.sum(field)
-            if tok_eq3(cs, cl, 115, 117, 109) == 1 and tok.kind[cidx + 1] == 4 {
-                st.v[2] = cidx + 2
-                f_i = st.v[2]
+            if tok_is(cs, cl, "sum") == 1 and tok.kind[cidx + 1] == 4 {
+                g_tok_i = cidx + 2
+                f_i = g_tok_i
                 coff = find_col_off(tid, tok.start[f_i], tok.length[f_i])
-                st.v[2] = f_i + 1
-                if peek_kind() == 5 {
-                    st.v[2] = st.v[2] + 1
-                }
+                g_tok_i = f_i + 1
+                eat(5)
                 rows = tbls.rows[tid]
                 emit_hex("4C8D05")
                 add_rw_reloc(tbls.ro_off[tid])
@@ -1938,46 +1725,43 @@ fn parse_primary() -> i64 {
                 vec_iters = rows / 4
                 rem = rows - vec_iters * 4
                 if vec_iters > 0 {
-                    st.v[30] = st.v[30] + 1
+                    g_assert_cnt += 1
                     # vpxor ymm0, ymm0, ymm0
                     emit_hex("C5FDEFC0")
                     # movabs r10, vec_iters
                     emit_hex("49BA")
                     emit_u64(vec_iters)
-                    l_vsum = st.v[3]
+                    l_vsum = g_code_len
                     # vmovdqu ymm1, [r8]; vpaddq ymm0, ymm0, ymm1; add r8, 32; sub r10, 1; jnz l_vsum
                     emit_hex("C4C17E6F08C5FDD4C14983C0204983EA010F85")
-                    p_vsb = st.v[3]
+                    p_vsb = g_code_len
                     emit_u32(0)
                     patch_rel32(p_vsb, l_vsum)
                     emit_avx2_hsum_ymm0()
                 } else {
-                    emit_hex("48C7C0")
-                    emit_u32(0)
+                    emit_hu32("48C7C0", 0)
                 }
                 if rem > 0 {
                     emit_hex("49BA")
                     emit_u64(rem)
-                    l_sum = st.v[3]
+                    l_sum = g_code_len
                     emit_hex("4903004983C0084983EA010F85")
-                    p_sb = st.v[3]
+                    p_sb = g_code_len
                     emit_u32(0)
                     patch_rel32(p_sb, l_sum)
                 }
                 return 0
             }
             # tbl.min(field) / tbl.max(field)
-            is_min = tok_eq3(cs, cl, 109, 105, 110)
-            is_max = tok_eq3(cs, cl, 109, 97, 120)
+            is_min = tok_is(cs, cl, "min")
+            is_max = tok_is(cs, cl, "max")
             is_mm = is_min + is_max
             if is_mm > 0 and tok.kind[cidx + 1] == 4 {
-                st.v[2] = cidx + 2
-                f_i = st.v[2]
+                g_tok_i = cidx + 2
+                f_i = g_tok_i
                 coff = find_col_off(tid, tok.start[f_i], tok.length[f_i])
-                st.v[2] = f_i + 1
-                if peek_kind() == 5 {
-                    st.v[2] = st.v[2] + 1
-                }
+                g_tok_i = f_i + 1
+                eat(5)
                 rows = tbls.rows[tid]
                 if rows <= 0 {
                     emit_hex("4831C0")
@@ -1997,7 +1781,7 @@ fn parse_primary() -> i64 {
                     # movabs r10, rows - 1
                     emit_hex("49BA")
                     emit_u64(rows - 1)
-                    l_mm = st.v[3]
+                    l_mm = g_code_len
                     # add r8, 8; mov rcx, [r8]; cmp rcx, rax; cmovl/cmovg rax, rcx; sub r10, 1; jnz l_mm
                     emit_hex("4983C008498B084839C1480F")
                     if is_min == 1 {
@@ -2006,24 +1790,22 @@ fn parse_primary() -> i64 {
                         emit_u8(0x4F)
                     }
                     emit_hex("C14983EA010F85")
-                    p_mmb = st.v[3]
+                    p_mmb = g_code_len
                     emit_u32(0)
                     patch_rel32(p_mmb, l_mm)
                 }
                 return 0
             }
             # tbl.count(col1 op col2) — AVX2 4x i64 SIMD loop + scalar tail
-            if tok_is_count(cs, cl) == 1 and tok.kind[cidx + 1] == 4 {
-                st.v[2] = cidx + 2
-                f1 = st.v[2]
+            if tok_is(cs, cl, "count") == 1 and tok.kind[cidx + 1] == 4 {
+                g_tok_i = cidx + 2
+                f1 = g_tok_i
                 c1_off = find_col_off(tid, tok.start[f1], tok.length[f1])
                 opk = tok.kind[f1 + 1]
                 f2 = f1 + 2
                 c2_off = find_col_off(tid, tok.start[f2], tok.length[f2])
-                st.v[2] = f2 + 1
-                if peek_kind() == 5 {
-                    st.v[2] = st.v[2] + 1
-                }
+                g_tok_i = f2 + 1
+                eat(5)
                 if opk == 20 {
                     # a < b  <=>  b > a
                     tmp_off = c1_off
@@ -2048,11 +1830,11 @@ fn parse_primary() -> i64 {
                 vec_iters = rows / 4
                 rem = rows - vec_iters * 4
                 if vec_iters > 0 {
-                    st.v[30] = st.v[30] + 1
+                    g_assert_cnt += 1
                     # vpxor ymm0, ymm0, ymm0
                     emit_hex("C5FDEFC049BA")
                     emit_u64(vec_iters)
-                    l_vcnt = st.v[3]
+                    l_vcnt = g_code_len
                     # vmovdqu ymm1, [r8]; vmovdqu ymm2, [r9]
                     emit_hex("C4C17E6F08C4C17E6F11")
                     # vpcmpgtq (opk==22) or vpcmpeqq (opk==18) ymm1, ymm1, ymm2
@@ -2067,41 +1849,38 @@ fn parse_primary() -> i64 {
                     emit_hex("C5FDFBC1")
                     # add r8, 32; add r9, 32; sub r10, 1; jnz l_vcnt
                     emit_hex("4983C0204983C1204983EA010F85")
-                    p_vcb = st.v[3]
+                    p_vcb = g_code_len
                     emit_u32(0)
                     patch_rel32(p_vcb, l_vcnt)
                     emit_avx2_hsum_ymm0()
                 } else {
-                    emit_hex("48C7C0")
-                    emit_u32(0)
+                    emit_hu32("48C7C0", 0)
                 }
                 if rem > 0 {
                     emit_hex("49BA")
                     emit_u64(rem)
-                    l_cnt = st.v[3]
+                    l_cnt = g_code_len
                     emit_hex("498B08498B114839D10F")
                     if opk == 22 {
                         emit_u8(0x8E)
                     } else {
                         emit_u8(0x85)
                     }
-                    p_skip_c = st.v[3]
+                    p_skip_c = g_code_len
                     emit_u32(0)
                     emit_hex("4883C001")
-                    patch_rel32(p_skip_c, st.v[3])
+                    patch_rel32(p_skip_c, g_code_len)
                     emit_hex("4983C0084983C1084983EA010F85")
-                    p_cb = st.v[3]
+                    p_cb = g_code_len
                     emit_u32(0)
                     patch_rel32(p_cb, l_cnt)
                 }
                 return 0
             }
             coff = find_col_off(tid, cs, cl)
-            st.v[2] = cidx + 2
+            g_tok_i = cidx + 2
             parse_expr()
-            if peek_kind() == 31 {
-                st.v[2] = st.v[2] + 1
-            }
+            eat(31)
             emit_bounds_check(tbls.rows[tid])
             # shl rax, 3
             emit_hex("48C1E003")
@@ -2118,7 +1897,7 @@ fn parse_primary() -> i64 {
             return 0
         }
         # Compile-time constant
-        if tok_eq2(ns, nl, 105, 102) == 1 {
+        if tok_is(ns, nl, "if") == 1 {
             parse_if_expr()
             return 0
         }
@@ -2140,8 +1919,7 @@ fn parse_primary() -> i64 {
         # Local variable load
         slot = find_or_add_var(ns, nl)
         disp = 0 - slot * 8
-        emit_hex("488B85")
-        emit_u32(disp)
+        emit_hu32("488B85", disp)
         return 0
     }
     return 0
@@ -2151,7 +1929,7 @@ fn parse_mul() {
     parse_primary()
     loop peek_kind() == 9 or peek_kind() == 10 or peek_kind() == 38 {
         op = peek_kind()
-        st.v[2] = st.v[2] + 1
+        adv()
         emit_u8(0x50)
         parse_primary()
         emit_hex("4889C158")
@@ -2170,8 +1948,8 @@ fn parse_add() {
     parse_mul()
     loop peek_kind() == 7 or peek_kind() == 8 {
         op = peek_kind()
-        st.v[2] = st.v[2] + 1
-        ridx = st.v[2]
+        adv()
+        ridx = g_tok_i
         fast = 0
         if tok.kind[ridx] == 2 {
             rk = tok.kind[ridx + 1]
@@ -2179,7 +1957,7 @@ fn parse_add() {
                 rv = tok.ival[ridx]
                 if rv >= 0 and rv <= 127 {
                     fast = 1
-                    st.v[2] = ridx + 1
+                    g_tok_i = ridx + 1
                     emit_hex("4883")
                     if op == 7 {
                         emit_u8(0xC0)
@@ -2207,7 +1985,7 @@ fn parse_shift() {
     parse_add()
     loop peek_kind() == 27 or peek_kind() == 28 {
         op = peek_kind()
-        st.v[2] = st.v[2] + 1
+        adv()
         emit_u8(0x50)
         parse_add()
         emit_hex("4889C158")
@@ -2222,7 +2000,7 @@ fn parse_shift() {
 fn parse_bitand() {
     parse_shift()
     loop peek_kind() == 24 {
-        st.v[2] = st.v[2] + 1
+        adv()
         emit_u8(0x50)
         parse_shift()
         emit_hex("4889C1584821C8")
@@ -2232,7 +2010,7 @@ fn parse_bitand() {
 fn parse_bitxor() {
     parse_bitand()
     loop peek_kind() == 26 {
-        st.v[2] = st.v[2] + 1
+        adv()
         emit_u8(0x50)
         parse_bitand()
         emit_hex("4889C1584831C8")
@@ -2242,7 +2020,7 @@ fn parse_bitxor() {
 fn parse_expr() {
     parse_bitxor()
     loop peek_kind() == 25 {
-        st.v[2] = st.v[2] + 1
+        adv()
         emit_u8(0x50)
         parse_bitxor()
         emit_hex("4889C1584809C8")
@@ -2250,7 +2028,7 @@ fn parse_expr() {
 }
 
 fn parse_cmp() {
-    idx = st.v[2]
+    idx = g_tok_i
     if tok.kind[idx] == 4 {
         sc = idx + 1
         pdep = 1
@@ -2260,32 +2038,28 @@ fn parse_cmp() {
             if tk == 4 { pdep = pdep + 1 }
             if tk == 5 { pdep = pdep - 1 }
             if pdep == 1 and tk == 1 {
-                if tok_eq2(tok.start[sc], tok.length[sc], 111, 114) == 1 or tok_eq3(tok.start[sc], tok.length[sc], 97, 110, 100) == 1 {
+                if tok_is(tok.start[sc], tok.length[sc], "or") == 1 or tok_is(tok.start[sc], tok.length[sc], "and") == 1 {
                     has_bool = 1
                 }
             }
-            sc = sc + 1
+            sc += 1
         }
         if has_bool == 1 and pdep == 0 {
             nk = tok.kind[sc]
             if nk != 7 and nk != 8 and nk != 9 and nk != 10 and nk != 18 and nk != 19 and nk != 20 and nk != 21 and nk != 22 and nk != 23 and nk != 24 and nk != 25 and nk != 26 and nk != 27 and nk != 28 and nk != 38 {
-                st.v[2] = idx + 1
+                g_tok_i = idx + 1
                 parse_cond()
-                if peek_kind() == 5 {
-                    st.v[2] = st.v[2] + 1
-                }
+                eat(5)
                 return
             }
         }
     }
-    if tok.kind[idx] == 1 and tok_eq3(tok.start[idx], tok.length[idx], 110, 111, 116) == 1 {
-        st.v[2] = idx + 1
+    if tok.kind[idx] == 1 and tok_is(tok.start[idx], tok.length[idx], "not") == 1 {
+        g_tok_i = idx + 1
         if peek_kind() == 4 {
-            st.v[2] = st.v[2] + 1
+            adv()
             parse_cond()
-            if peek_kind() == 5 {
-                st.v[2] = st.v[2] + 1
-            }
+            eat(5)
         } else {
             parse_cmp()
         }
@@ -2300,35 +2074,31 @@ fn parse_cmp() {
             sl1 = find_slicevar_slot(tok.start[idx], tok.length[idx])
             sl2 = find_slicevar_slot(tok.start[idx + 2], tok.length[idx + 2])
             if sl1 >= 0 and sl2 >= 0 {
-                st.v[2] = idx + 3
+                g_tok_i = idx + 3
             # mov rcx, [rbp - (sl1+1)*8]; mov rdx, [rbp - (sl2+1)*8]; cmp rcx, rdx; jne L_neq
-            emit_hex("488B8D")
-            emit_u32(0 - (sl1 + 1) * 8)
-            emit_hex("488B95")
-            emit_u32(0 - (sl2 + 1) * 8)
+            emit_hu32("488B8D", 0 - (sl1 + 1) * 8)
+            emit_hu32("488B95", 0 - (sl2 + 1) * 8)
             emit_hex("4839D10F85")
-            p_neq1 = st.v[3]
+            p_neq1 = g_code_len
             emit_u32(0)
             # mov rsi, [rbp - sl1*8]; mov rdi, [rbp - sl2*8]
-            emit_hex("488BB5")
-            emit_u32(0 - sl1 * 8)
-            emit_hex("488BBD")
-            emit_u32(0 - sl2 * 8)
+            emit_hu32("488BB5", 0 - sl1 * 8)
+            emit_hu32("488BBD", 0 - sl2 * 8)
             # L_loop: test rcx, rcx; jz L_eq; mov al, [rsi]; cmp al, [rdi]; jne L_neq
-            sl_loop = st.v[3]
+            sl_loop = g_code_len
             emit_hex("4885C90F84")
-            p_eq = st.v[3]
+            p_eq = g_code_len
             emit_u32(0)
             emit_hex("8A063A070F85")
-            p_neq2 = st.v[3]
+            p_neq2 = g_code_len
             emit_u32(0)
             # inc rsi; inc rdi; dec rcx; jmp L_loop
             emit_hex("48FFC648FFC748FFC9E9")
-            p_back = st.v[3]
+            p_back = g_code_len
             emit_u32(0)
             patch_rel32(p_back, sl_loop)
             # L_eq:
-            patch_rel32(p_eq, st.v[3])
+            patch_rel32(p_eq, g_code_len)
             emit_hex("48C7C0")
             if sop == 18 {
                 emit_u32(1)
@@ -2336,18 +2106,18 @@ fn parse_cmp() {
                 emit_u32(0)
             }
             emit_u8(0xE9)
-            p_done = st.v[3]
+            p_done = g_code_len
             emit_u32(0)
             # L_neq:
-            patch_rel32(p_neq1, st.v[3])
-            patch_rel32(p_neq2, st.v[3])
+            patch_rel32(p_neq1, g_code_len)
+            patch_rel32(p_neq2, g_code_len)
             emit_hex("48C7C0")
             if sop == 18 {
                 emit_u32(0)
             } else {
                 emit_u32(1)
             }
-                patch_rel32(p_done, st.v[3])
+                patch_rel32(p_done, g_code_len)
                 return
             }
         }
@@ -2355,7 +2125,7 @@ fn parse_cmp() {
     parse_expr()
     op = peek_kind()
     if op >= 18 and op <= 23 {
-        st.v[2] = st.v[2] + 1
+        adv()
         emit_u8(0x50)
         parse_expr()
         emit_hex("4889C1584839C80F")
@@ -2379,54 +2149,54 @@ fn parse_cmp() {
 fn parse_and() {
     parse_cmp()
     loop peek_kind() == 1 {
-        idx = st.v[2]
-        if tok_eq3(tok.start[idx], tok.length[idx], 97, 110, 100) == 0 { break }
-        st.v[2] = idx + 1
+        idx = g_tok_i
+        if tok_is(tok.start[idx], tok.length[idx], "and") == 0 { break }
+        g_tok_i = idx + 1
         emit_hex("4883F8000F84")
-        p_false = st.v[3]
+        p_false = g_code_len
         emit_u32(0)
         parse_cmp()
-        patch_rel32(p_false, st.v[3])
+        patch_rel32(p_false, g_code_len)
     }
 }
 
 fn parse_cond() {
     parse_and()
     loop peek_kind() == 1 {
-        idx = st.v[2]
-        if tok_eq2(tok.start[idx], tok.length[idx], 111, 114) == 0 { break }
-        st.v[2] = idx + 1
+        idx = g_tok_i
+        if tok_is(tok.start[idx], tok.length[idx], "or") == 0 { break }
+        g_tok_i = idx + 1
         emit_hex("4883F8000F85")
-        p_true = st.v[3]
+        p_true = g_code_len
         emit_u32(0)
         parse_and()
-        patch_rel32(p_true, st.v[3])
+        patch_rel32(p_true, g_code_len)
     }
 }
 
 # --- Declarations, Statements & Functions ---
 
 fn emit_defers() {
-    saved_tok = st.v[2]
-    base = st.v[25]
-    d = st.v[24] - 1
+    saved_tok = g_tok_i
+    base = g_defer_base
+    d = g_defer_cnt - 1
     loop d >= base {
-        st.v[2] = defers.tok_pos[d]
+        g_tok_i = defers.tok_pos[d]
         parse_stmt()
-        d = d - 1
+        d -= 1
     }
-    st.v[2] = saved_tok
+    g_tok_i = saved_tok
 }
 
 fn try_open_import(use_dir: i64, up_levels: i64, rel_len: i64) -> i64 {
     pp = 0
     if use_dir == 1 {
-        dl = st.v[36]
+        dl = g_defer_last_sl
         if dl == 0 { return -1 }
         if dl + up_levels * 3 + rel_len + 1 >= 512 { return -1 }
         for di in 0..dl {
             pathbuf[pp] = in_dir[di]
-            pp = pp + 1
+            pp += 1
         }
     } else {
         if up_levels * 3 + rel_len + 1 >= 512 { return -1 }
@@ -2435,36 +2205,36 @@ fn try_open_import(use_dir: i64, up_levels: i64, rel_len: i64) -> i64 {
         pathbuf[pp] = 46
         pathbuf[pp + 1] = 46
         pathbuf[pp + 2] = 47
-        pp = pp + 3
+        pp += 3
     }
     for ri in 0..rel_len {
         pathbuf[pp] = modrel[ri]
-        pp = pp + 1
+        pp += 1
     }
     pathbuf[pp] = 0
     return file_open(pathbuf, "r")
 }
 
 fn parse_import_stmt() {
-    st.v[2] = st.v[2] + 1
+    adv()
     pp = 0
     last_s = 0
     last_l = 0
     loop 1 == 1 {
-        tidx = st.v[2]
+        tidx = g_tok_i
         ts = tok.start[tidx]
         tl = tok.length[tidx]
         last_s = ts
         last_l = tl
         for k in 0..tl {
             modrel[pp] = src[ts + k]
-            pp = pp + 1
+            pp += 1
         }
-        st.v[2] = tidx + 1
+        g_tok_i = tidx + 1
         if peek_kind() == 29 {
             modrel[pp] = 47
-            pp = pp + 1
-            st.v[2] = st.v[2] + 1
+            pp += 1
+            adv()
         } else {
             break
         }
@@ -2488,67 +2258,63 @@ fn parse_import_stmt() {
     mlen = file_read(mfd, modbuf, 131072)
     file_close(mfd)
     if mlen <= 0 { return }
-    m_start = st.v[0]
+    m_start = g_src_len
     for mi in 0..mlen {
         src[m_start + mi] = modbuf[mi]
     }
-    st.v[0] = m_start + mlen
+    g_src_len = m_start + mlen
 
-    saved_tidx = st.v[2]
-    saved_tskip = st.v[40]
-    saved_mod_id = st.v[48]
-    st.v[40] = 0
-    mc = st.v[49]
+    saved_tidx = g_tok_i
+    saved_tskip = g_tgt_skip
+    saved_mod_id = g_cur_mod
+    g_tgt_skip = 0
+    mc = g_mod_cnt
     new_mid = mc + 1
     if mc < 64 {
         mods.alias_s[mc] = last_s
         mods.alias_l[mc] = last_l
         mods.mod_id[mc] = new_mid
-        st.v[49] = mc + 1
+        g_mod_cnt = mc + 1
     }
-    st.v[48] = new_mid
-    m_tok_start = st.v[1]
-    lex_range(m_start, st.v[0])
-    st.v[2] = m_tok_start
+    g_cur_mod = new_mid
+    m_tok_start = g_tok_cnt
+    lex_range(m_start, g_src_len)
+    g_tok_i = m_tok_start
     loop peek_kind() != 12 {
         skip_newlines()
         if peek_kind() == 12 { break }
-        if st.v[18] == 1 and is_top_decl() == 0 {
+        if g_test_mode == 1 and is_top_decl() == 0 {
             skip_top_stmt()
         } else {
             parse_stmt()
         }
     }
-    st.v[48] = saved_mod_id
-    st.v[40] = saved_tskip
-    st.v[2] = saved_tidx
+    g_cur_mod = saved_mod_id
+    g_tgt_skip = saved_tskip
+    g_tok_i = saved_tidx
 }
 
 fn parse_match_stmt() {
-    st.v[2] = st.v[2] + 1
+    adv()
     parse_expr()
-    val_slot = (st.v[5] - st.v[12]) + 1
+    val_slot = (g_var_cnt - g_var_base) + 1
     alloc_anon_slots(2)
     tag_slot = val_slot + 1
     disp = 0 - val_slot * 8
     tag_disp = 0 - tag_slot * 8
     # mov [rbp + disp], rax; mov [rbp + tag_disp], rdx
-    emit_hex("488985")
-    emit_u32(disp)
-    emit_hex("488995")
-    emit_u32(tag_disp)
+    emit_hu32("488985", disp)
+    emit_hu32("488995", tag_disp)
 
     skip_newlines()
-    if peek_kind() == 13 {
-        st.v[2] = st.v[2] + 1
-    }
+    eat(13)
     skip_newlines()
-    first_idx = st.v[2]
+    first_idx = g_tok_i
     fs = tok.start[first_idx]
     fl = tok.length[first_idx]
     is_res_match = 0
     if tok.kind[first_idx] == 1 {
-        if tok_eq2(fs, fl, 79, 107) == 1 or tok_eq3(fs, fl, 69, 114, 114) == 1 or tok_eq4(fs, fl, 83, 111, 109, 101) == 1 or tok_eq4(fs, fl, 78, 111, 110, 101) == 1 {
+        if tok_is(fs, fl, "Ok") == 1 or tok_is(fs, fl, "Err") == 1 or tok_is(fs, fl, "Some") == 1 or tok_is(fs, fl, "None") == 1 {
             is_res_match = 1
         }
     }
@@ -2559,184 +2325,161 @@ fn parse_match_stmt() {
         loop peek_kind() != 14 and peek_kind() != 12 {
             skip_newlines()
             if peek_kind() == 14 or peek_kind() == 12 { break }
-            cidx = st.v[2]
+            cidx = g_tok_i
             cs = tok.start[cidx]
             cl = tok.length[cidx]
             is_ok_arm = 0
-            if tok_eq2(cs, cl, 79, 107) == 1 or tok_eq4(cs, cl, 83, 111, 109, 101) == 1 {
-                is_ok_arm = 1
-            }
-            is_err_arm = tok_eq3(cs, cl, 69, 114, 114)
-            is_none_arm = tok_eq4(cs, cl, 78, 111, 110, 101)
+            if tok_is(cs, cl, "Ok") == 1 or tok_is(cs, cl, "Some") == 1 { is_ok_arm = 1 }
+            is_err_arm = tok_is(cs, cl, "Err")
+            is_none_arm = tok_is(cs, cl, "None")
             if is_ok_arm == 1 or is_err_arm == 1 {
-                st.v[2] = cidx + 1
-                if peek_kind() == 4 {
-                    st.v[2] = st.v[2] + 1
-                }
-                vidx = st.v[2]
+                g_tok_i = cidx + 1
+                eat(4)
+                vidx = g_tok_i
                 vs = tok.start[vidx]
                 vl = tok.length[vidx]
-                st.v[2] = vidx + 1
-                if peek_kind() == 5 {
-                    st.v[2] = st.v[2] + 1
-                }
+                g_tok_i = vidx + 1
+                eat(5)
                 # mov rax, [rbp + tag_disp]; cmp rax, 0; jne/je p_next
-                emit_hex("488B85")
-                emit_u32(tag_disp)
+                emit_hu32("488B85", tag_disp)
                 emit_hex("4883F8000F")
                 if is_ok_arm == 1 {
                     emit_u8(0x85)
                 } else {
                     emit_u8(0x84)
                 }
-                p_next = st.v[3]
+                p_next = g_code_len
                 emit_u32(0)
                 # Bind arm variable: mov rax, [rbp + disp]; mov [rbp + vdisp], rax
                 vslot = find_or_add_var(vs, vl)
                 vdisp = 0 - vslot * 8
-                emit_hex("488B85")
-                emit_u32(disp)
-                emit_hex("488985")
-                emit_u32(vdisp)
+                emit_hu32("488B85", disp)
+                emit_hu32("488985", vdisp)
                 parse_block()
                 emit_u8(0xE9)
                 if end_n == 0 {
-                    p_end0 = st.v[3]
+                    p_end0 = g_code_len
                 } else {
-                    p_end1 = st.v[3]
+                    p_end1 = g_code_len
                 }
-                end_n = end_n + 1
+                end_n += 1
                 emit_u32(0)
-                patch_rel32(p_next, st.v[3])
+                patch_rel32(p_next, g_code_len)
                 continue
             }
             if is_none_arm == 1 {
-                st.v[2] = cidx + 1
+                g_tok_i = cidx + 1
                 # mov rax, [rbp + tag_disp]; cmp rax, 0; je p_next
-                emit_hex("488B85")
-                emit_u32(tag_disp)
+                emit_hu32("488B85", tag_disp)
                 emit_hex("4883F8000F84")
-                p_next = st.v[3]
+                p_next = g_code_len
                 emit_u32(0)
                 parse_block()
                 emit_u8(0xE9)
                 if end_n == 0 {
-                    p_end0 = st.v[3]
+                    p_end0 = g_code_len
                 } else {
-                    p_end1 = st.v[3]
+                    p_end1 = g_code_len
                 }
-                end_n = end_n + 1
+                end_n += 1
                 emit_u32(0)
-                patch_rel32(p_next, st.v[3])
+                patch_rel32(p_next, g_code_len)
                 continue
             }
-            st.v[2] = cidx + 1
+            g_tok_i = cidx + 1
         }
-        if peek_kind() == 14 {
-            st.v[2] = st.v[2] + 1
-        }
-        if p_end0 >= 0 {
-            patch_rel32(p_end0, st.v[3])
-        }
-        if p_end1 >= 0 {
-            patch_rel32(p_end1, st.v[3])
-        }
+        eat(14)
+        if p_end0 >= 0 { patch_rel32(p_end0, g_code_len) }
+        if p_end1 >= 0 { patch_rel32(p_end1, g_code_len) }
         return
     }
     mcnt = 0
     loop peek_kind() != 14 and peek_kind() != 12 {
         skip_newlines()
         if peek_kind() == 14 or peek_kind() == 12 { break }
-        cidx = st.v[2]
+        cidx = g_tok_i
         cs = tok.start[cidx]
         cl = tok.length[cidx]
-        if tok_eq4(cs, cl, 99, 97, 115, 101) == 1 {
-            st.v[2] = cidx + 1
+        if tok_is(cs, cl, "case") == 1 {
+            g_tok_i = cidx + 1
             parse_expr()
-            emit_hex("4889C1488B85")
-            emit_u32(disp)
+            emit_hu32("4889C1488B85", disp)
             emit_hex("4839C80F85")
-            p_next = st.v[3]
+            p_next = g_code_len
             emit_u32(0)
             parse_block()
             emit_u8(0xE9)
-            mends.patch_pos[mcnt] = st.v[3]
-            mcnt = mcnt + 1
+            mends.patch_pos[mcnt] = g_code_len
+            mcnt += 1
             emit_u32(0)
-            patch_rel32(p_next, st.v[3])
+            patch_rel32(p_next, g_code_len)
             continue
         }
-        if tok_eq4(cs, cl, 101, 108, 115, 101) == 1 {
-            st.v[2] = cidx + 1
+        if tok_is(cs, cl, "else") == 1 {
+            g_tok_i = cidx + 1
             parse_block()
             continue
         }
-        st.v[2] = cidx + 1
+        g_tok_i = cidx + 1
     }
-    if peek_kind() == 14 {
-        st.v[2] = st.v[2] + 1
-    }
+    eat(14)
     for k in 0..mcnt {
-        patch_rel32(mends.patch_pos[k], st.v[3])
+        patch_rel32(mends.patch_pos[k], g_code_len)
     }
 }
 
 fn parse_struct_decl() {
-    st.v[2] = st.v[2] + 1
-    nidx = st.v[2]
+    adv()
+    nidx = g_tok_i
     ns = tok.start[nidx]
     nl = tok.length[nidx]
-    st.v[2] = nidx + 1
+    g_tok_i = nidx + 1
     skip_newlines()
-    if peek_kind() == 13 {
-        st.v[2] = st.v[2] + 1
-    }
-    f_base = st.v[22]
+    eat(13)
+    f_base = g_sfield_cnt
     f_cnt = 0
     loop peek_kind() != 14 and peek_kind() != 12 {
         skip_newlines()
         if peek_kind() == 14 or peek_kind() == 12 { break }
-        fidx = st.v[2]
+        fidx = g_tok_i
         sfields.start[f_base + f_cnt] = tok.start[fidx]
         sfields.length[f_base + f_cnt] = tok.length[fidx]
-        f_cnt = f_cnt + 1
-        st.v[2] = fidx + 3
+        f_cnt += 1
+        g_tok_i = fidx + 3
     }
-    if peek_kind() == 14 {
-        st.v[2] = st.v[2] + 1
-    }
-    st.v[22] = f_base + f_cnt
-    sid = st.v[21]
+    eat(14)
+    g_sfield_cnt = f_base + f_cnt
+    sid = g_struct_cnt
     structs.start[sid] = ns
     structs.length[sid] = nl
     structs.f_base[sid] = f_base
     structs.f_count[sid] = f_cnt
-    st.v[21] = sid + 1
+    g_struct_cnt = sid + 1
 }
 
 fn parse_with_mock() {
     # with mock orig = fake [, ...] { body }
-    st.v[2] = st.v[2] + 2
-    saved_mc = st.v[26]
-    saved_cc = st.v[37]
+    g_tok_i += 2
+    saved_mc = g_mock_cnt
+    saved_cc = g_mclone_cnt
     loop 1 == 1 {
-        oidx = st.v[2]
+        oidx = g_tok_i
         fidx = oidx + 2
-        mc = st.v[26]
+        mc = g_mock_cnt
         mocks.orig_s[mc] = tok.start[oidx]
         mocks.orig_l[mc] = tok.length[oidx]
         mocks.fake_s[mc] = tok.start[fidx]
         mocks.fake_l[mc] = tok.length[fidx]
-        st.v[26] = mc + 1
-        st.v[2] = fidx + 1
+        g_mock_cnt = mc + 1
+        g_tok_i = fidx + 1
         if peek_kind() == 15 {
-            st.v[2] = st.v[2] + 1
+            adv()
         } else {
             break
         }
     }
-    saved_tok = st.v[2]
-    fc = st.v[8]
+    saved_tok = g_tok_i
+    fc = g_fn_cnt
     for fi in 0..fc {
         fns.tainted[fi] = 0
     }
@@ -2756,12 +2499,12 @@ fn parse_with_mock() {
                         cl = tok.length[ti]
                         if pass_num == 1 {
                             mi = 0
-                            loop mi < st.v[26] {
+                            loop mi < g_mock_cnt {
                                 if spans_eq(mocks.orig_s[mi], mocks.orig_l[mi], cs, cl) == 1 {
                                     hit = 1
                                     break
                                 }
-                                mi = mi + 1
+                                mi += 1
                             }
                         } else {
                             gi = 0
@@ -2772,12 +2515,12 @@ fn parse_with_mock() {
                                         break
                                     }
                                 }
-                                gi = gi + 1
+                                gi += 1
                             }
                         }
                         if hit == 1 { break }
                     }
-                    ti = ti + 1
+                    ti += 1
                 }
                 if hit == 1 {
                     fns.tainted[fi] = pass_num
@@ -2785,91 +2528,87 @@ fn parse_with_mock() {
                     changed = 1
                 }
             }
-            fi = fi + 1
+            fi += 1
         }
         if changed == 0 { break }
-        pass_num = pass_num + 1
+        pass_num += 1
     }
     p_cur = 1
     loop p_cur <= max_pass {
         for fi in 0..fc {
             if fns.tainted[fi] == p_cur {
-                st.v[2] = fns.tok_start[fi]
-                st.v[38] = 1
+                g_tok_i = fns.tok_start[fi]
+                g_is_clone = 1
                 parse_fn()
-                st.v[38] = 0
-                cid = st.v[37]
+                g_is_clone = 0
+                cid = g_mclone_cnt
                 if cid < 128 {
                     mclones.orig_s[cid] = fns.start[fi]
                     mclones.orig_l[cid] = fns.length[fi]
-                    mclones.code_off[cid] = st.v[39]
-                    st.v[37] = cid + 1
+                    mclones.code_off[cid] = g_clone_off
+                    g_mclone_cnt = cid + 1
                 }
             }
         }
-        p_cur = p_cur + 1
+        p_cur += 1
     }
-    st.v[2] = saved_tok
+    g_tok_i = saved_tok
     parse_block()
-    st.v[26] = saved_mc
-    st.v[37] = saved_cc
+    g_mock_cnt = saved_mc
+    g_mclone_cnt = saved_cc
 }
 
 fn parse_buf_decl() {
-    st.v[2] = st.v[2] + 1
-    nidx = st.v[2]
+    adv()
+    nidx = g_tok_i
     ns = tok.start[nidx]
     nl = tok.length[nidx]
     # name '[' size ']'
     sz = tok.ival[nidx + 2]
-    st.v[2] = nidx + 4
+    g_tok_i = nidx + 4
     ro_off = alloc_rw_slot8()
-    bid = st.v[13]
+    bid = g_buf_cnt
     bufs.start[bid] = ns
     bufs.length[bid] = nl
     bufs.ro_off[bid] = ro_off
     bufs.size[bid] = sz
-    st.v[13] = bid + 1
+    g_buf_cnt = bid + 1
     emit_mmap_to_slot(sz, ro_off)
 }
 
 fn parse_table_decl() {
-    st.v[2] = st.v[2] + 1
-    nidx = st.v[2]
+    adv()
+    nidx = g_tok_i
     ns = tok.start[nidx]
     nl = tok.length[nidx]
     rows = tok.ival[nidx + 2]
-    st.v[2] = nidx + 4
+    g_tok_i = nidx + 4
     skip_newlines()
-    if peek_kind() == 13 {
-        st.v[2] = st.v[2] + 1
-    }
-    col_base = st.v[15]
+    eat(13)
+    col_base = g_tcol_cnt
     col_cnt = 0
     loop peek_kind() != 14 and peek_kind() != 12 {
         skip_newlines()
         if peek_kind() == 14 or peek_kind() == 12 { break }
-        cidx = st.v[2]
+        cidx = g_tok_i
         tcols.start[col_base + col_cnt] = tok.start[cidx]
         tcols.length[col_base + col_cnt] = tok.length[cidx]
         tcols.col_off[col_base + col_cnt] = col_cnt * rows * 8
-        col_cnt = col_cnt + 1
+        col_cnt += 1
         # field ':' type
-        st.v[2] = cidx + 3
+        g_tok_i = cidx + 3
     }
-    if peek_kind() == 14 {
-        st.v[2] = st.v[2] + 1
-    }
-    st.v[15] = col_base + col_cnt
+    eat(14)
+    g_tcol_cnt = col_base + col_cnt
     ro_off = alloc_rw_slot8()
-    tid = st.v[14]
+    tid = g_tbl_cnt
     tbls.start[tid] = ns
     tbls.length[tid] = nl
     tbls.rows[tid] = rows
     tbls.ro_off[tid] = ro_off
     tbls.col_base[tid] = col_base
     tbls.col_count[tid] = col_cnt
-    st.v[14] = tid + 1
+    g_tbl_cnt = tid + 1
     emit_mmap_to_slot(rows * col_cnt * 8, ro_off)
 }
 
@@ -2877,52 +2616,43 @@ fn emit_print_i64_nl(add_nl: i64) {
     # Convert signed rax to decimal ASCII (+ optional '\n') on stack and sys_write(1, ptr, len)
     emit_hex("4883EC20")
     if add_nl == 1 {
-        emit_hex("488D4C241FC6010A49C7C0")
-        emit_u32(1)
+        emit_hu32("488D4C241FC6010A49C7C0", 1)
     } else {
-        emit_hex("488D4C242049C7C0")
-        emit_u32(0)
+        emit_hu32("488D4C242049C7C0", 0)
     }
-    emit_hex("49C7C1")
-    emit_u32(0)
+    emit_hu32("49C7C1", 0)
     emit_hex("4883F8000F8D")
-    p_ge = st.v[3]
+    p_ge = g_code_len
     emit_u32(0)
-    emit_hex("49C7C1")
-    emit_u32(1)
+    emit_hu32("49C7C1", 1)
     emit_hex("48F7D8")
-    l_loop = st.v[3]
+    l_loop = g_code_len
     patch_rel32(p_ge, l_loop)
-    emit_hex("49C7C2")
-    emit_u32(10)
+    emit_hu32("49C7C2", 10)
     # xor edx, edx; div r10 (unsigned so neg(INT64_MIN) = 2^63 prints accurately)
     emit_hex("31D249F7F24883C2304883E90188114983C0014883F8000F85")
-    p_back = st.v[3]
+    p_back = g_code_len
     emit_u32(0)
     patch_rel32(p_back, l_loop)
     emit_hex("4983F9000F84")
-    p_wr = st.v[3]
+    p_wr = g_code_len
     emit_u32(0)
     emit_hex("4883E901C6012D4983C001")
-    patch_rel32(p_wr, st.v[3])
-    if st.v[32] == 1 {
+    patch_rel32(p_wr, g_code_len)
+    if g_win64 == 1 {
         emit_win_write_rcx_r8()
     } else {
-        emit_hex("48C7C0")
-        emit_u32(1)
-        emit_hex("48C7C7")
-        emit_u32(1)
+        emit_hu32("48C7C0", 1)
+        emit_hu32("48C7C7", 1)
         emit_hex("4889CE4C89C20F05")
     }
     emit_hex("4883C420")
 }
 
-fn emit_print_i64() {
-    emit_print_i64_nl(1)
-}
+fn emit_print_i64() { emit_print_i64_nl(1) }
 
 fn emit_print_prefixed(p0: i64, p1: i64, p2: i64, p3: i64, s_start: i64, s_len: i64) {
-    ro_start = st.v[4]
+    ro_start = g_ro_len
     rodata[ro_start] = p0
     rodata[ro_start + 1] = p1
     rodata[ro_start + 2] = p2
@@ -2931,66 +2661,58 @@ fn emit_print_prefixed(p0: i64, p1: i64, p2: i64, p3: i64, s_start: i64, s_len: 
     ro_p = ro_start + 5
     for i in 0..s_len {
         rodata[ro_p] = src[s_start + i]
-        ro_p = ro_p + 1
+        ro_p += 1
     }
     rodata[ro_p] = 10
-    ro_p = ro_p + 1
-    st.v[4] = ro_p
+    ro_p += 1
+    g_ro_len = ro_p
     byte_len = ro_p - ro_start
-    emit_hex("48C7C0")
-    emit_u32(1)
-    emit_hex("48C7C7")
-    emit_u32(1)
+    emit_hu32("48C7C0", 1)
+    emit_hu32("48C7C7", 1)
     emit_hex("488D35")
     add_ro_reloc(ro_start)
-    emit_hex("48C7C2")
-    emit_u32(byte_len)
+    emit_hu32("48C7C2", byte_len)
     emit_hex("0F05")
 }
 
 fn parse_for() {
     # for var in start..end { body }
-    st.v[2] = st.v[2] + 1
-    vidx = st.v[2]
+    adv()
+    vidx = g_tok_i
     slot = find_or_add_var(tok.start[vidx], tok.length[vidx])
     disp = 0 - slot * 8
     # Skip var and 'in'
-    st.v[2] = vidx + 2
+    g_tok_i = vidx + 2
     parse_expr()
     # var = start - 1
-    emit_hex("4883E801488985")
-    emit_u32(disp)
-    if peek_kind() == 35 {
-        st.v[2] = st.v[2] + 1
-    }
-    loop_start = st.v[3]
+    emit_hu32("4883E801488985", disp)
+    eat(35)
+    loop_start = g_code_len
     # rax = var + 1; push rax; parse end; cmp rax, rcx; jge end
-    emit_hex("488B85")
-    emit_u32(disp)
+    emit_hu32("488B85", disp)
     emit_hex("4883C00150")
     parse_expr()
     emit_hex("4889C1584839C80F8D")
-    p_end = st.v[3]
+    p_end = g_code_len
     emit_u32(0)
     # Store updated var = i + 1
-    emit_hex("488985")
-    emit_u32(disp)
+    emit_hu32("488985", disp)
 
-    depth = st.v[10]
+    depth = g_loop_dep
     lstack.start_off[depth] = loop_start
-    st.v[10] = depth + 1
+    g_loop_dep = depth + 1
     parse_block()
-    st.v[10] = depth
+    g_loop_dep = depth
 
     emit_u8(0xE9)
-    p_back = st.v[3]
+    p_back = g_code_len
     emit_u32(0)
     patch_rel32(p_back, loop_start)
 
-    loop_end = st.v[3]
+    loop_end = g_code_len
     patch_rel32(p_end, loop_end)
 
-    bc = st.v[11]
+    bc = g_brk_cnt
     for b in 0..bc {
         if breaks.depth[b] == depth {
             patch_rel32(breaks.patch_pos[b], loop_end)
@@ -3001,130 +2723,114 @@ fn parse_for() {
 
 fn skip_braced_block() {
     skip_newlines()
-    if peek_kind() == 13 {
-        st.v[2] = st.v[2] + 1
-    }
+    eat(13)
     d = 1
     loop d > 0 and peek_kind() != 12 {
         k = peek_kind()
         if k == 13 {
-            d = d + 1
+            d += 1
         } else if k == 14 {
-            d = d - 1
+            d -= 1
         }
-        st.v[2] = st.v[2] + 1
+        adv()
     }
 }
 
 fn parse_test_decl() {
-    st.v[2] = st.v[2] + 1
-    nidx = st.v[2]
+    adv()
+    nidx = g_tok_i
     ns = tok.start[nidx]
     nl = tok.length[nidx]
-    st.v[2] = nidx + 1
-    if st.v[18] == 0 {
+    g_tok_i = nidx + 1
+    if g_test_mode == 0 {
         # Production mode: zero bytes emitted for test blocks!
         skip_braced_block()
         return
     }
     # Test mode: zero [tf_slot], run block, print PASS/FAIL
-    tf_off = st.v[19]
-    tot_off = st.v[20]
-    emit_hex("48C7C0")
-    emit_u32(0)
+    tf_off = g_tf_slot
+    tot_off = g_tot_tf_slot
+    emit_hu32("48C7C0", 0)
     emit_hex("4C8D1D")
     add_rw_reloc(tf_off)
     emit_hex("498903")
 
-    st.v[33] = 1
+    g_in_test = 1
     parse_block()
-    st.v[33] = 0
+    g_in_test = 0
 
     # Load [tf_slot], cmp rax, 0; jne fail
     emit_hex("488D05")
     add_rw_reloc(tf_off)
     emit_hex("488B004883F8000F85")
-    p_fail = st.v[3]
+    p_fail = g_code_len
     emit_u32(0)
     emit_print_prefixed(80, 65, 83, 83, ns, nl)
     emit_u8(0xE9)
-    p_done = st.v[3]
+    p_done = g_code_len
     emit_u32(0)
-    patch_rel32(p_fail, st.v[3])
+    patch_rel32(p_fail, g_code_len)
     emit_print_prefixed(70, 65, 73, 76, ns, nl)
     # [tot_off] += 1
     emit_hex("488D0D")
     add_rw_reloc(tot_off)
     emit_hex("488B014883C001488901")
-    patch_rel32(p_done, st.v[3])
+    patch_rel32(p_done, g_code_len)
 }
 
 fn emit_write_ro(ro_start: i64, byte_len: i64) {
     # STRATA Shield v1 (--protect, 100% W^X): deterministic per-string XOR key in .rodata, decode on stack
-    if st.v[52] == 1 and byte_len > 1 {
+    if g_protect == 1 and byte_len > 1 {
         h = -3750763034362895579 ^ (ro_start * 1315423911)
         for si in 0..byte_len {
             h = (h ^ rodata[ro_start + si]) * 1099511628211
         }
         xkey = h & 255
-        if xkey == 0 {
-            xkey = ((h >> 8) & 255) | 1
-        }
+        if xkey == 0 { xkey = ((h >> 8) & 255) | 1 }
         for si in 0..byte_len {
             rodata[ro_start + si] = rodata[ro_start + si] ^ xkey
         }
         aligned = (byte_len + 15) & -16
         # mov r11, aligned; sub rsp, r11
-        emit_hex("49C7C3")
-        emit_u32(aligned)
+        emit_hu32("49C7C3", aligned)
         emit_hex("4C29DC")
         # lea r8, [rip+ro_start]; mov r9, rsp; mov r10, byte_len; mov edx, xkey
         emit_hex("4C8D05")
         add_ro_reloc(ro_start)
-        emit_hex("4989E149C7C2")
-        emit_u32(byte_len)
+        emit_hu32("4989E149C7C2", byte_len)
         emit_u8(0xBA)
         emit_u32(xkey)
         # .L_dec: movzx eax, byte [r8]; xor eax, edx; mov byte [r9], al; inc r8; inc r9; dec r10; jne -20
         emit_hex("410FB60031D041880149FFC049FFC149FFCA75EC")
-        if st.v[32] == 1 {
+        if g_win64 == 1 {
             # mov rcx, rsp; mov r8, byte_len; emit_win_write_rcx_r8()
-            emit_hex("4889E149C7C0")
-            emit_u32(byte_len)
+            emit_hu32("4889E149C7C0", byte_len)
             emit_win_write_rcx_r8()
         } else {
             # mov rax, 1; mov rdi, 1; mov rsi, rsp; mov rdx, byte_len; syscall
-            emit_hex("48C7C0")
-            emit_u32(1)
-            emit_hex("48C7C7")
-            emit_u32(1)
-            emit_hex("4889E648C7C2")
-            emit_u32(byte_len)
+            emit_hu32("48C7C0", 1)
+            emit_hu32("48C7C7", 1)
+            emit_hu32("4889E648C7C2", byte_len)
             emit_hex("0F05")
         }
         # mov r11, aligned; add rsp, r11
-        emit_hex("49C7C3")
-        emit_u32(aligned)
+        emit_hu32("49C7C3", aligned)
         emit_hex("4C01DC")
         return
     }
-    if st.v[32] == 1 {
+    if g_win64 == 1 {
         # lea rcx, [rip + ro_start]; mov r8, byte_len; write to Windows stdout
         emit_hex("488D0D")
         add_ro_reloc(ro_start)
-        emit_hex("49C7C0")
-        emit_u32(byte_len)
+        emit_hu32("49C7C0", byte_len)
         emit_win_write_rcx_r8()
         return
     }
-    emit_hex("48C7C0")
-    emit_u32(1)
-    emit_hex("48C7C7")
-    emit_u32(1)
+    emit_hu32("48C7C0", 1)
+    emit_hu32("48C7C7", 1)
     emit_hex("488D35")
     add_ro_reloc(ro_start)
-    emit_hex("48C7C2")
-    emit_u32(byte_len)
+    emit_hu32("48C7C2", byte_len)
     emit_hex("0F05")
 }
 
@@ -3147,7 +2853,7 @@ fn is_simple_ident_span(s_start: i64, s_len: i64) -> i64 {
     k = 1
     loop k < s_len {
         if is_ident_cont_ch(src[s_start + k]) == 0 { return 0 }
-        k = k + 1
+        k += 1
     }
     return 1
 }
@@ -3158,7 +2864,7 @@ fn find_interp_end(s_start: i64, s_len: i64, pos: i64) -> i64 {
     if is_ident_start_ch(src[s_start + pos + 1]) == 1 {
         j = pos + 2
         loop j < s_len and is_ident_cont_ch(src[s_start + j]) == 1 {
-            j = j + 1
+            j += 1
         }
         if j < s_len and src[s_start + j] == 125 {
             id_s = s_start + pos + 1
@@ -3177,7 +2883,7 @@ fn find_interp_end(s_start: i64, s_len: i64, pos: i64) -> i64 {
     # Check if starts with "if " (allow nested braces for if-expr)
     p1 = pos + 1
     loop p1 < s_len and src[s_start + p1] == 32 {
-        p1 = p1 + 1
+        p1 += 1
     }
     if p1 + 2 < s_len and src[s_start + p1] == 105 and src[s_start + p1 + 1] == 102 and src[s_start + p1 + 2] == 32 {
         has_expr_tok = 1
@@ -3193,14 +2899,14 @@ fn find_interp_end(s_start: i64, s_len: i64, pos: i64) -> i64 {
             break
         }
         if ch == 123 {
-            depth = depth + 1
+            depth += 1
         } else if ch == 125 {
-            depth = depth - 1
+            depth -= 1
             if depth == 0 { break }
         } else if ch == 43 or ch == 45 or ch == 42 or ch == 47 or ch == 37 or ch == 40 or ch == 91 or ch == 46 {
             has_expr_tok = 1
         }
-        j = j + 1
+        j += 1
     }
     if depth == 0 and bad == 0 and has_expr_tok == 1 and j > pos + 2 { return j }
     return -1
@@ -3217,12 +2923,12 @@ fn emit_print_str(s_start: i64, s_len: i64) {
                 break
             }
         }
-        k = k + 1
+        k += 1
     }
     if has_interp == 1 {
         i = 0
         loop i < s_len {
-            ro_start = st.v[4]
+            ro_start = g_ro_len
             ro_p = ro_start
             loop i < s_len {
                 ch = src[s_start + i]
@@ -3240,16 +2946,16 @@ fn emit_print_str(s_start: i64, s_len: i64) {
                     } else {
                         rodata[ro_p] = nxt
                     }
-                    ro_p = ro_p + 1
-                    i = i + 2
+                    ro_p += 1
+                    i += 2
                     continue
                 }
                 rodata[ro_p] = ch
-                ro_p = ro_p + 1
-                i = i + 1
+                ro_p += 1
+                i += 1
             }
             if ro_p > ro_start {
-                st.v[4] = ro_p
+                g_ro_len = ro_p
                 emit_write_ro(ro_start, ro_p - ro_start)
             }
             if i < s_len and src[s_start + i] == 123 {
@@ -3260,14 +2966,10 @@ fn emit_print_str(s_start: i64, s_len: i64) {
                 if is_simple_ident_span(vs, vl) == 1 {
                     sl_slot = find_slicevar_slot(vs, vl)
                     if sl_slot >= 0 {
-                        emit_hex("488BB5")
-                        emit_u32(0 - sl_slot * 8)
-                        emit_hex("488B95")
-                        emit_u32(0 - (sl_slot + 1) * 8)
-                        emit_hex("48C7C7")
-                        emit_u32(1)
-                        emit_hex("48C7C0")
-                        emit_u32(1)
+                        emit_hu32("488BB5", 0 - sl_slot * 8)
+                        emit_hu32("488B95", 0 - (sl_slot + 1) * 8)
+                        emit_hu32("48C7C7", 1)
+                        emit_hu32("48C7C0", 1)
                         emit_hex("0F05")
                     } else {
                         cid = find_const_idx(vs, vl)
@@ -3281,31 +2983,30 @@ fn emit_print_str(s_start: i64, s_len: i64) {
                             emit_hex("488B00")
                         } else {
                             vslot = find_or_add_var(vs, vl)
-                            emit_hex("488B85")
-                            emit_u32(0 - vslot * 8)
+                            emit_hu32("488B85", 0 - vslot * 8)
                         }
                         emit_print_i64_nl(0)
                     }
                 } else {
-                    old_tc = st.v[1]
-                    old_ti = st.v[2]
+                    old_tc = g_tok_cnt
+                    old_ti = g_tok_i
                     lex_range(vs, vs + vl)
                     push_tok(12, vs + vl, 0, 0)
-                    st.v[2] = old_tc
+                    g_tok_i = old_tc
                     parse_expr()
                     emit_print_i64_nl(0)
-                    st.v[1] = old_tc
-                    st.v[2] = old_ti
+                    g_tok_cnt = old_tc
+                    g_tok_i = old_ti
                 }
             }
         }
-        nl_off = st.v[4]
+        nl_off = g_ro_len
         rodata[nl_off] = 10
-        st.v[4] = nl_off + 1
+        g_ro_len = nl_off + 1
         emit_write_ro(nl_off, 1)
         return
     }
-    ro_start = st.v[4]
+    ro_start = g_ro_len
     ro_p = ro_start
     i = 0
     loop i < s_len {
@@ -3321,132 +3022,118 @@ fn emit_print_str(s_start: i64, s_len: i64) {
             } else {
                 rodata[ro_p] = nxt
             }
-            ro_p = ro_p + 1
-            i = i + 2
+            ro_p += 1
+            i += 2
             continue
         }
         rodata[ro_p] = ch
-        ro_p = ro_p + 1
-        i = i + 1
+        ro_p += 1
+        i += 1
     }
     rodata[ro_p] = 10
-    ro_p = ro_p + 1
-    st.v[4] = ro_p
+    ro_p += 1
+    g_ro_len = ro_p
     emit_write_ro(ro_start, ro_p - ro_start)
 }
 
 fn parse_block() {
     skip_newlines()
-    if peek_kind() == 13 {
-        st.v[2] = st.v[2] + 1
-    }
+    eat(13)
     loop peek_kind() != 14 and peek_kind() != 12 {
         skip_newlines()
         if peek_kind() == 14 or peek_kind() == 12 { break }
         parse_stmt()
     }
-    if peek_kind() == 14 {
-        st.v[2] = st.v[2] + 1
-    }
+    eat(14)
 }
 
 fn parse_if_expr() {
     parse_cond()
     # cmp rax, 0; je p_else
     emit_hex("4883F8000F84")
-    p_else = st.v[3]
+    p_else = g_code_len
     emit_u32(0)
     skip_newlines()
-    if peek_kind() == 13 {
-        st.v[2] = st.v[2] + 1
-    }
+    eat(13)
     skip_newlines()
     parse_expr()
     skip_newlines()
-    if peek_kind() == 14 {
-        st.v[2] = st.v[2] + 1
-    }
+    eat(14)
     # jmp p_end
     emit_u8(0xE9)
-    p_end = st.v[3]
+    p_end = g_code_len
     emit_u32(0)
-    patch_rel32(p_else, st.v[3])
+    patch_rel32(p_else, g_code_len)
     skip_newlines()
     if peek_kind() == 1 {
-        eidx = st.v[2]
-        if tok_eq4(tok.start[eidx], tok.length[eidx], 101, 108, 115, 101) == 1 {
-            st.v[2] = eidx + 1
-        }
+        eidx = g_tok_i
+        if tok_is(tok.start[eidx], tok.length[eidx], "else") == 1 { g_tok_i = eidx + 1 }
     }
     skip_newlines()
-    nidx = st.v[2]
-    if tok.kind[nidx] == 1 and tok_eq2(tok.start[nidx], tok.length[nidx], 105, 102) == 1 {
-        st.v[2] = nidx + 1
+    nidx = g_tok_i
+    if tok.kind[nidx] == 1 and tok_is(tok.start[nidx], tok.length[nidx], "if") == 1 {
+        g_tok_i = nidx + 1
         parse_if_expr()
     } else {
-        if peek_kind() == 13 {
-            st.v[2] = st.v[2] + 1
-        }
+        eat(13)
         skip_newlines()
         parse_expr()
         skip_newlines()
-        if peek_kind() == 14 {
-            st.v[2] = st.v[2] + 1
-        }
+        eat(14)
     }
-    patch_rel32(p_end, st.v[3])
+    patch_rel32(p_end, g_code_len)
 }
 
 fn parse_if() {
-    st.v[2] = st.v[2] + 1
+    adv()
     parse_cond()
     emit_hex("4883F8000F84")
-    p_else = st.v[3]
+    p_else = g_code_len
     emit_u32(0)
     parse_block()
 
-    idx = st.v[2]
-    if tok.kind[idx] == 1 and tok_eq4(tok.start[idx], tok.length[idx], 101, 108, 115, 101) == 1 {
+    idx = g_tok_i
+    if tok.kind[idx] == 1 and tok_is(tok.start[idx], tok.length[idx], "else") == 1 {
         emit_u8(0xE9)
-        p_end = st.v[3]
+        p_end = g_code_len
         emit_u32(0)
-        patch_rel32(p_else, st.v[3])
-        st.v[2] = idx + 1
-        nxt = st.v[2]
-        if tok.kind[nxt] == 1 and tok_eq2(tok.start[nxt], tok.length[nxt], 105, 102) == 1 {
+        patch_rel32(p_else, g_code_len)
+        g_tok_i = idx + 1
+        nxt = g_tok_i
+        if tok.kind[nxt] == 1 and tok_is(tok.start[nxt], tok.length[nxt], "if") == 1 {
             parse_if()
         } else {
             parse_block()
         }
-        patch_rel32(p_end, st.v[3])
+        patch_rel32(p_end, g_code_len)
     } else {
-        patch_rel32(p_else, st.v[3])
+        patch_rel32(p_else, g_code_len)
     }
 }
 
 fn parse_loop() {
-    st.v[2] = st.v[2] + 1
-    loop_start = st.v[3]
+    adv()
+    loop_start = g_code_len
     parse_cond()
     emit_hex("4883F8000F84")
-    p_end = st.v[3]
+    p_end = g_code_len
     emit_u32(0)
 
-    depth = st.v[10]
+    depth = g_loop_dep
     lstack.start_off[depth] = loop_start
-    st.v[10] = depth + 1
+    g_loop_dep = depth + 1
     parse_block()
-    st.v[10] = depth
+    g_loop_dep = depth
 
     emit_u8(0xE9)
-    p_back = st.v[3]
+    p_back = g_code_len
     emit_u32(0)
     patch_rel32(p_back, loop_start)
 
-    loop_end = st.v[3]
+    loop_end = g_code_len
     patch_rel32(p_end, loop_end)
 
-    bc = st.v[11]
+    bc = g_brk_cnt
     for b in 0..bc {
         if breaks.depth[b] == depth {
             patch_rel32(breaks.patch_pos[b], loop_end)
@@ -3456,290 +3143,258 @@ fn parse_loop() {
 }
 
 fn parse_fn() {
-    fn_tok_s = st.v[2]
-    is_clone = st.v[38]
-    st.v[2] = st.v[2] + 1
-    name_idx = st.v[2]
+    fn_tok_s = g_tok_i
+    is_clone = g_is_clone
+    adv()
+    name_idx = g_tok_i
     ns = tok.start[name_idx]
     nl = tok.length[name_idx]
-    st.v[2] = name_idx + 1
+    g_tok_i = name_idx + 1
 
     emit_u8(0xE9)
-    p_skip = st.v[3]
+    p_skip = g_code_len
     emit_u32(0)
 
-    fid = st.v[8]
+    fid = g_fn_cnt
     if is_clone == 0 {
         fns.start[fid] = ns
         fns.length[fid] = nl
-        fns.code_off[fid] = st.v[3]
+        fns.code_off[fid] = g_code_len
         fns.tok_start[fid] = fn_tok_s
         fns.tok_end[fid] = fn_tok_s
-        fns.mod_id[fid] = st.v[48]
+        fns.mod_id[fid] = g_cur_mod
         fns.ret_slice[fid] = 0
-        st.v[8] = fid + 1
+        g_fn_cnt = fid + 1
     } else {
-        st.v[39] = st.v[3]
+        g_clone_off = g_code_len
     }
 
-    saved_base = st.v[12]
-    saved_cnt = st.v[5]
-    saved_dbase = st.v[25]
-    saved_dcnt = st.v[24]
-    saved_sv = st.v[23]
-    saved_slv = st.v[27]
-    saved_ret_sl = st.v[51]
-    st.v[51] = 0
-    st.v[12] = saved_cnt
-    st.v[25] = saved_dcnt
+    saved_base = g_var_base
+    saved_cnt = g_var_cnt
+    saved_dbase = g_defer_base
+    saved_dcnt = g_defer_cnt
+    saved_sv = g_svar_cnt
+    saved_slv = g_slvar_cnt
+    saved_ret_sl = g_fn_ret_sl
+    g_fn_ret_sl = 0
+    g_var_base = saved_cnt
+    g_defer_base = saved_dcnt
 
-    if peek_kind() == 4 {
-        st.v[2] = st.v[2] + 1
-    }
+    eat(4)
     nparams = 0
     if peek_kind() != 5 {
         loop 1 == 1 {
-            pidx = st.v[2]
+            pidx = g_tok_i
             pslot = find_or_add_var(tok.start[pidx], tok.length[pidx])
-            nparams = nparams + 1
-            st.v[2] = pidx + 1
+            nparams += 1
+            g_tok_i = pidx + 1
             if peek_kind() == 16 {
-                if tok.kind[st.v[2] + 1] == 30 {
+                if tok.kind[g_tok_i + 1] == 30 {
                     # Slice parameter: s: []u8 (2 stack slots: ptr, len)
-                    slid = st.v[27]
+                    slid = g_slvar_cnt
                     slicevars.start[slid] = tok.start[pidx]
                     slicevars.length[slid] = tok.length[pidx]
                     slicevars.ptr_slot[slid] = pslot
-                    st.v[27] = slid + 1
+                    g_slvar_cnt = slid + 1
                     alloc_anon_slots(1)
-                    nparams = nparams + 1
-                    st.v[2] = st.v[2] + 4
+                    nparams += 1
+                    g_tok_i += 4
                 } else {
-                    st.v[2] = st.v[2] + 2
+                    g_tok_i += 2
                 }
             }
             if peek_kind() == 15 {
-                st.v[2] = st.v[2] + 1
+                adv()
             } else {
                 break
             }
         }
     }
-    if peek_kind() == 5 {
-        st.v[2] = st.v[2] + 1
-    }
+    eat(5)
     if peek_kind() == 17 {
-        st.v[2] = st.v[2] + 1
-        if peek_kind() == 30 and tok.kind[st.v[2] + 1] == 31 and tok.kind[st.v[2] + 2] == 1 {
-            ut = st.v[2] + 2
-            if tok_eq2(tok.start[ut], tok.length[ut], 117, 56) == 1 {
-                st.v[51] = 1
-                if is_clone == 0 {
-                    fns.ret_slice[fid] = 1
-                }
+        adv()
+        if peek_kind() == 30 and tok.kind[g_tok_i + 1] == 31 and tok.kind[g_tok_i + 2] == 1 {
+            ut = g_tok_i + 2
+            if tok_is(tok.start[ut], tok.length[ut], "u8") == 1 {
+                g_fn_ret_sl = 1
+                if is_clone == 0 { fns.ret_slice[fid] = 1 }
             }
         }
-        loop peek_kind() != 13 and peek_kind() != 12 {
-            st.v[2] = st.v[2] + 1
+        loop peek_kind() != 13 and peek_kind() != 6 and peek_kind() != 12 {
+            adv()
         }
     }
 
     emit_hex("554889E54881EC")
-    p_frame = st.v[3]
+    p_frame = g_code_len
     emit_u32(512)
 
     for pi in 0..nparams {
         arg_disp = 16 + (nparams - 1 - pi) * 8
         loc_disp = 0 - (pi + 1) * 8
-        emit_hex("488B85")
-        emit_u32(arg_disp)
-        emit_hex("488985")
-        emit_u32(loc_disp)
+        emit_hu32("488B85", arg_disp)
+        emit_hu32("488985", loc_disp)
     }
 
-    parse_block()
+    is_expr_fn = 0
+    if peek_kind() == 6 {
+        adv()
+        is_expr_fn = 1
+        parse_expr()
+    } else {
+        parse_block()
+    }
 
-    nloc = st.v[5] - st.v[12]
+    nloc = g_var_cnt - g_var_base
     fbytes = ((nloc * 8) + 15) & 0xFFF0
-    if fbytes < 16 {
-        fbytes = 16
-    }
+    if fbytes < 16 { fbytes = 16 }
     patch_u32(p_frame, fbytes)
 
-    emit_hex("48C7C0")
-    emit_u32(0)
+    if is_expr_fn == 0 { emit_hu32("48C7C0", 0) }
     emit_hex("4889EC5DC3")
 
-    st.v[5] = saved_cnt
-    st.v[12] = saved_base
-    st.v[24] = saved_dcnt
-    st.v[25] = saved_dbase
-    st.v[23] = saved_sv
-    st.v[27] = saved_slv
-    st.v[51] = saved_ret_sl
-    st.v[38] = is_clone
-    if is_clone == 0 {
-        fns.tok_end[fid] = st.v[2]
-    }
-    patch_rel32(p_skip, st.v[3])
+    g_var_cnt = saved_cnt
+    g_var_base = saved_base
+    g_defer_cnt = saved_dcnt
+    g_defer_base = saved_dbase
+    g_svar_cnt = saved_sv
+    g_slvar_cnt = saved_slv
+    g_fn_ret_sl = saved_ret_sl
+    g_is_clone = is_clone
+    if is_clone == 0 { fns.tok_end[fid] = g_tok_i }
+    patch_rel32(p_skip, g_code_len)
 }
 
 fn parse_core1_fn() {
     # Current token is 'core1', followed by 'fn' <name> (<params>) [-> Type] [clobbers(...)] { ... }
-    st.v[2] = st.v[2] + 2
-    name_idx = st.v[2]
+    g_tok_i += 2
+    name_idx = g_tok_i
     ns = tok.start[name_idx]
     nl = tok.length[name_idx]
-    st.v[2] = name_idx + 1
+    g_tok_i = name_idx + 1
 
     emit_u8(0xE9)
-    p_skip = st.v[3]
+    p_skip = g_code_len
     emit_u32(0)
 
-    fid = st.v[8]
+    fid = g_fn_cnt
     fns.start[fid] = ns
     fns.length[fid] = nl
-    fns.code_off[fid] = st.v[3]
-    fns.mod_id[fid] = st.v[48]
+    fns.code_off[fid] = g_code_len
+    fns.mod_id[fid] = g_cur_mod
     fns.ret_slice[fid] = 0
-    st.v[8] = fid + 1
+    g_fn_cnt = fid + 1
 
-    if peek_kind() == 4 {
-        st.v[2] = st.v[2] + 1
-    }
+    eat(4)
     nparams = 0
     if peek_kind() != 5 {
         loop 1 == 1 {
-            pidx = st.v[2]
-            nparams = nparams + 1
-            st.v[2] = pidx + 1
+            pidx = g_tok_i
+            nparams += 1
+            g_tok_i = pidx + 1
             if peek_kind() == 16 {
-                if tok.kind[st.v[2] + 1] == 30 {
+                if tok.kind[g_tok_i + 1] == 30 {
                     # []u8 slice param takes 2 stack args (ptr, len)
-                    nparams = nparams + 1
-                    st.v[2] = st.v[2] + 4
+                    nparams += 1
+                    g_tok_i += 4
                 } else {
-                    st.v[2] = st.v[2] + 2
+                    g_tok_i += 2
                 }
             }
             if peek_kind() == 15 {
-                st.v[2] = st.v[2] + 1
+                adv()
             } else {
                 break
             }
         }
     }
-    if peek_kind() == 5 {
-        st.v[2] = st.v[2] + 1
-    }
+    eat(5)
     # Skip -> Type and optional clobbers(...) until '{' (kind 13)
     loop peek_kind() != 13 and peek_kind() != 12 {
-        st.v[2] = st.v[2] + 1
+        adv()
     }
-    if peek_kind() == 13 {
-        st.v[2] = st.v[2] + 1
-    }
+    eat(13)
 
     # Prologue: push rbp; mov rbp, rsp; load stack args into System V registers rdi,rsi,rdx,rcx,r8,r9
     emit_hex("554889E5")
     for pi in 0..nparams {
         arg_disp = 16 + (nparams - 1 - pi) * 8
-        if pi == 0 {
-            emit_hex("488BBD")
-            emit_u32(arg_disp)
-        }
-        if pi == 1 {
-            emit_hex("488BB5")
-            emit_u32(arg_disp)
-        }
-        if pi == 2 {
-            emit_hex("488B95")
-            emit_u32(arg_disp)
-        }
-        if pi == 3 {
-            emit_hex("488B8D")
-            emit_u32(arg_disp)
-        }
-        if pi == 4 {
-            emit_hex("4C8B85")
-            emit_u32(arg_disp)
-        }
-        if pi == 5 {
-            emit_hex("4C8B8D")
-            emit_u32(arg_disp)
-        }
+        if pi == 0 { emit_hu32("488BBD", arg_disp) }
+        if pi == 1 { emit_hu32("488BB5", arg_disp) }
+        if pi == 2 { emit_hu32("488B95", arg_disp) }
+        if pi == 3 { emit_hu32("488B8D", arg_disp) }
+        if pi == 4 { emit_hu32("4C8B85", arg_disp) }
+        if pi == 5 { emit_hu32("4C8B8D", arg_disp) }
     }
 
     loop 1 == 1 {
         skip_newlines()
         k = peek_kind()
         if k == 14 or k == 12 {
-            if k == 14 {
-                st.v[2] = st.v[2] + 1
-            }
+            if k == 14 { g_tok_i = g_tok_i + 1 }
             break
         }
-        tidx = st.v[2]
+        tidx = g_tok_i
         ts = tok.start[tidx]
         tl = tok.length[tidx]
         # syscall (7 bytes: 's','y','s','c','a','l','l')
         if tl == 7 and src[ts] == 115 and src[ts + 1] == 121 and src[ts + 2] == 115 {
             emit_hex("0F05")
-            st.v[2] = tidx + 1
+            g_tok_i = tidx + 1
             continue
         }
         # mfence (6 bytes: 'm','f','e','n','c','e')
         if tl == 6 and src[ts] == 109 and src[ts + 1] == 102 {
             emit_hex("0FAEF0")
-            st.v[2] = tidx + 1
+            g_tok_i = tidx + 1
             continue
         }
         # ret (3 bytes: 'r','e','t')
-        if tok_eq3(ts, tl, 114, 101, 116) == 1 {
+        if tok_is(ts, tl, "ret") == 1 {
             emit_hex("4889EC5DC3")
-            st.v[2] = tidx + 1
+            g_tok_i = tidx + 1
             continue
         }
         # dst = src
         if tok.kind[tidx + 1] == 6 {
             ridx = tidx + 2
             # rax = ...
-            if tok_eq3(ts, tl, 114, 97, 120) == 1 {
+            if tok_is(ts, tl, "rax") == 1 {
                 if tok.kind[ridx] == 2 {
                     emit_hex("48B8")
                     emit_u64(tok.ival[ridx])
-                    st.v[2] = ridx + 1
+                    g_tok_i = ridx + 1
                     continue
                 }
-                if tok.kind[ridx] == 1 and tok_eq3(tok.start[ridx], tok.length[ridx], 114, 100, 105) == 1 {
+                if tok.kind[ridx] == 1 and tok_is(tok.start[ridx], tok.length[ridx], "rdi") == 1 {
                     emit_hex("4889F8")
-                    st.v[2] = ridx + 1
+                    g_tok_i = ridx + 1
                     continue
                 }
             }
             # rdi = <imm>
-            if tok_eq3(ts, tl, 114, 100, 105) == 1 and tok.kind[ridx] == 2 {
+            if tok_is(ts, tl, "rdi") == 1 and tok.kind[ridx] == 2 {
                 emit_hex("48BF")
                 emit_u64(tok.ival[ridx])
-                st.v[2] = ridx + 1
+                g_tok_i = ridx + 1
                 continue
             }
             # r10 = rcx
-            if tok_eq3(ts, tl, 114, 49, 48) == 1 and tok.kind[ridx] == 1 {
+            if tok_is(ts, tl, "r10") == 1 and tok.kind[ridx] == 1 {
                 emit_hex("4989CA")
-                st.v[2] = ridx + 1
+                g_tok_i = ridx + 1
                 continue
             }
         }
-        st.v[2] = tidx + 1
+        g_tok_i = tidx + 1
     }
 
     emit_hex("4889EC5DC3")
-    patch_rel32(p_skip, st.v[3])
+    patch_rel32(p_skip, g_code_len)
 }
 
 fn parse_stmt() -> i64 {
-    idx = st.v[2]
+    idx = g_tok_i
     if tok.kind[idx] == 36 {
         # Handle @target(linux|windows) conditional compilation; skip other annotations
         an_s = tok.start[idx + 1]
@@ -3749,43 +3404,39 @@ fn parse_stmt() -> i64 {
                 ts = tok.start[idx + 3]
                 tl = tok.length[idx + 3]
                 if tl == 5 and src[ts] == 108 and src[ts + 1] == 105 and src[ts + 2] == 110 and src[ts + 3] == 117 and src[ts + 4] == 120 {
-                    if st.v[32] == 1 {
-                        st.v[40] = 1
+                    if g_win64 == 1 {
+                        g_tgt_skip = 1
                     } else {
-                        st.v[40] = 0
+                        g_tgt_skip = 0
                     }
                 }
                 if tl == 7 and src[ts] == 119 and src[ts + 1] == 105 and src[ts + 2] == 110 and src[ts + 3] == 100 and src[ts + 4] == 111 and src[ts + 5] == 119 and src[ts + 6] == 115 {
-                    if st.v[32] == 0 {
-                        st.v[40] = 1
+                    if g_win64 == 0 {
+                        g_tgt_skip = 1
                     } else {
-                        st.v[40] = 0
+                        g_tgt_skip = 0
                     }
                 }
             }
         }
-        st.v[2] = idx + 2
+        g_tok_i = idx + 2
         if peek_kind() == 4 {
-            st.v[2] = st.v[2] + 1
+            adv()
             depth = 1
             loop depth > 0 and peek_kind() != 12 {
-                if peek_kind() == 4 {
-                    depth = depth + 1
-                }
-                if peek_kind() == 5 {
-                    depth = depth - 1
-                }
-                st.v[2] = st.v[2] + 1
+                if peek_kind() == 4 { depth = depth + 1 }
+                if peek_kind() == 5 { depth = depth - 1 }
+                adv()
             }
         }
         return 0
     }
     if tok.kind[idx] != 1 {
-        st.v[2] = idx + 1
+        g_tok_i = idx + 1
         return 0
     }
-    if st.v[40] == 1 {
-        st.v[40] = 0
+    if g_tgt_skip == 1 {
+        g_tgt_skip = 0
         skip_top_stmt()
         return 0
     }
@@ -3793,8 +3444,8 @@ fn parse_stmt() -> i64 {
     l = tok.length[idx]
 
     # Visibility prefix `pub` (v0.7.0 module visibility)
-    if tok_eq3(s, l, 112, 117, 98) == 1 {
-        st.v[2] = idx + 1
+    if tok_is(s, l, "pub") == 1 {
+        g_tok_i = idx + 1
         return parse_stmt()
     }
     # Foreign import declaration `extern "DLL" fn ...` (Windows-only in PE64; skip on Linux)
@@ -3808,17 +3459,17 @@ fn parse_stmt() -> i64 {
         return 0
     }
 
-    if tok_is_import(s, l) == 1 {
+    if tok_is(s, l, "import") == 1 {
         parse_import_stmt()
         return 0
     }
-    if tok_is_match(s, l) == 1 {
+    if tok_is(s, l, "match") == 1 {
         parse_match_stmt()
         return 0
     }
-    if tok_is_const(s, l) == 1 {
-        st.v[2] = idx + 1
-        nidx = st.v[2]
+    if tok_is(s, l, "const") == 1 {
+        g_tok_i = idx + 1
+        nidx = g_tok_i
         ns = tok.start[nidx]
         nl = tok.length[nidx]
         # name '=' val [op val] (supports unary '-' and +, -, *, /, %)
@@ -3826,21 +3477,21 @@ fn parse_stmt() -> i64 {
         cval = 0
         if tok.kind[vidx] == 8 {
             cval = 0 - tok.ival[vidx + 1]
-            st.v[2] = vidx + 2
+            g_tok_i = vidx + 2
         } else {
             cval = tok.ival[vidx]
-            st.v[2] = vidx + 1
+            g_tok_i = vidx + 1
         }
         cop = peek_kind()
         if cop == 7 or cop == 8 or cop == 9 or cop == 10 or cop == 38 {
-            rpos = st.v[2] + 1
+            rpos = g_tok_i + 1
             rval = 0
             if tok.kind[rpos] == 8 and tok.kind[rpos + 1] == 2 {
                 rval = 0 - tok.ival[rpos + 2]
-                st.v[2] = rpos + 3
+                g_tok_i = rpos + 3
             } else if tok.kind[rpos] == 2 {
                 rval = tok.ival[rpos]
-                st.v[2] = rpos + 1
+                g_tok_i = rpos + 1
             }
             if cop == 7 { cval = cval + rval }
             if cop == 8 { cval = cval - rval }
@@ -3848,124 +3499,118 @@ fn parse_stmt() -> i64 {
             if cop == 10 and rval != 0 { cval = cval / rval }
             if cop == 38 and rval != 0 { cval = cval - (cval / rval) * rval }
         }
-        cid = st.v[16]
+        cid = g_const_cnt
         consts.start[cid] = ns
         consts.length[cid] = nl
         consts.val[cid] = cval
-        st.v[16] = cid + 1
+        g_const_cnt = cid + 1
         return 0
     }
-    if tok_is_struct(s, l) == 1 {
+    if tok_is(s, l, "struct") == 1 {
         parse_struct_decl()
         return 0
     }
-    if tok_eq4(s, l, 101, 110, 117, 109) == 1 {
+    if tok_is(s, l, "enum") == 1 {
         parse_enum_decl()
         return 0
     }
-    if tok_is_defer(s, l) == 1 {
-        dc = st.v[24]
+    if tok_is(s, l, "defer") == 1 {
+        dc = g_defer_cnt
         defers.tok_pos[dc] = idx + 1
-        st.v[24] = dc + 1
-        st.v[2] = idx + 1
+        g_defer_cnt = dc + 1
+        g_tok_i = idx + 1
         loop peek_kind() != 11 and peek_kind() != 14 and peek_kind() != 12 {
-            st.v[2] = st.v[2] + 1
+            adv()
         }
         return 0
     }
-    if tok_eq4(s, l, 119, 105, 116, 104) == 1 {
+    if tok_is(s, l, "with") == 1 {
         parse_with_mock()
         return 0
     }
-    if tok_eq3(s, l, 98, 117, 102) == 1 {
+    if tok_is(s, l, "buf") == 1 {
         parse_buf_decl()
         return 0
     }
-    if tok_is_table(s, l) == 1 {
+    if tok_is(s, l, "table") == 1 {
         parse_table_decl()
         return 0
     }
-    if tok_eq3(s, l, 118, 97, 114) == 1 {
+    if tok_is(s, l, "var") == 1 {
         parse_var_decl()
         return 0
     }
-    if tok_eq2(s, l, 102, 110) == 1 {
+    if tok_is(s, l, "fn") == 1 {
         parse_fn()
         return 0
     }
-    if tok_eq2(s, l, 105, 102) == 1 {
+    if tok_is(s, l, "if") == 1 {
         parse_if()
         return 0
     }
-    if tok_eq4(s, l, 108, 111, 111, 112) == 1 {
+    if tok_is(s, l, "loop") == 1 {
         parse_loop()
         return 0
     }
-    if tok_eq3(s, l, 102, 111, 114) == 1 {
+    if tok_is(s, l, "for") == 1 {
         parse_for()
         return 0
     }
-    if tok_eq4(s, l, 116, 101, 115, 116) == 1 {
+    if tok_is(s, l, "test") == 1 {
         parse_test_decl()
         return 0
     }
-    if tok_is_assert(s, l) == 1 {
-        st.v[2] = idx + 2
+    if tok_is(s, l, "assert") == 1 {
+        g_tok_i = idx + 2
         parse_cond()
-        if peek_kind() == 5 {
-            st.v[2] = st.v[2] + 1
-        }
+        eat(5)
         emit_hex("4883F8000F85")
-        p_ok = st.v[3]
+        p_ok = g_code_len
         emit_u32(0)
-        emit_hex("48C7C0")
-        emit_u32(1)
+        emit_hu32("48C7C0", 1)
         emit_hex("4C8D1D")
-        add_rw_reloc(st.v[19])
+        add_rw_reloc(g_tf_slot)
         emit_hex("498903")
-        patch_rel32(p_ok, st.v[3])
+        patch_rel32(p_ok, g_code_len)
         return 0
     }
-    if tok_is_break(s, l) == 1 {
-        st.v[2] = idx + 1
+    if tok_is(s, l, "break") == 1 {
+        g_tok_i = idx + 1
         emit_u8(0xE9)
-        bc = st.v[11]
-        breaks.depth[bc] = st.v[10] - 1
-        breaks.patch_pos[bc] = st.v[3]
-        st.v[11] = bc + 1
+        bc = g_brk_cnt
+        breaks.depth[bc] = g_loop_dep - 1
+        breaks.patch_pos[bc] = g_code_len
+        g_brk_cnt = bc + 1
         emit_u32(0)
         return 0
     }
-    if tok_is_continue(s, l) == 1 {
-        st.v[2] = idx + 1
-        target = lstack.start_off[st.v[10] - 1]
+    if tok_is(s, l, "continue") == 1 {
+        g_tok_i = idx + 1
+        target = lstack.start_off[g_loop_dep - 1]
         emit_u8(0xE9)
-        p_c = st.v[3]
+        p_c = g_code_len
         emit_u32(0)
         patch_rel32(p_c, target)
         return 0
     }
-    if tok_is_return(s, l) == 1 {
-        st.v[2] = idx + 1
+    if tok_is(s, l, "return") == 1 {
+        g_tok_i = idx + 1
         handled_sl = 0
-        if st.v[51] == 1 {
-            ridx = st.v[2]
+        if g_fn_ret_sl == 1 {
+            ridx = g_tok_i
             if tok.kind[ridx] == 3 {
-                ro_start = st.v[4]
+                ro_start = g_ro_len
                 rblen = rodata_append_str(tok.start[ridx], tok.length[ridx])
-                st.v[2] = ridx + 1
+                g_tok_i = ridx + 1
                 # lea rax, [rip+ro_start]; mov rdx, rblen
                 emit_hex("488D05")
                 add_ro_reloc(ro_start)
-                emit_hex("48C7C2")
-                emit_u32(rblen)
+                emit_hu32("48C7C2", rblen)
                 handled_sl = 1
             } else if tok.kind[ridx] == 1 and tok.kind[ridx + 1] == 30 {
                 src_sl = find_slicevar_slot(tok.start[ridx], tok.length[ridx])
                 bro_r = -1
-                if src_sl < 0 {
-                    bro_r = find_buf_ro_off(tok.start[ridx], tok.length[ridx])
-                }
+                if src_sl < 0 { bro_r = find_buf_ro_off(tok.start[ridx], tok.length[ridx]) }
                 if src_sl >= 0 or bro_r >= 0 {
                     scan = ridx + 2
                     has_rng = 0
@@ -3974,24 +3619,19 @@ fn parse_stmt() -> i64 {
                             has_rng = 1
                             break
                         }
-                        scan = scan + 1
+                        scan += 1
                     }
                     if has_rng == 1 {
-                        st.v[2] = ridx + 2
+                        g_tok_i = ridx + 2
                         parse_expr()
                         emit_u8(0x50)
-                        if peek_kind() == 35 {
-                            st.v[2] = st.v[2] + 1
-                        }
+                        eat(35)
                         parse_expr()
-                        if peek_kind() == 31 {
-                            st.v[2] = st.v[2] + 1
-                        }
+                        eat(31)
                         # pop rcx (a); sub rax, rcx; mov rdx, rax (len = b - a)
                         emit_hex("594829C84889C2")
                         if src_sl >= 0 {
-                            emit_hex("488B85")
-                            emit_u32(0 - src_sl * 8)
+                            emit_hu32("488B85", 0 - src_sl * 8)
                         } else {
                             emit_hex("488D05")
                             add_rw_reloc(bro_r)
@@ -4006,11 +3646,9 @@ fn parse_stmt() -> i64 {
                 if rk_next == 11 or rk_next == 14 or rk_next == 12 {
                     src_sl2 = find_slicevar_slot(tok.start[ridx], tok.length[ridx])
                     if src_sl2 >= 0 {
-                        st.v[2] = ridx + 1
-                        emit_hex("488B85")
-                        emit_u32(0 - src_sl2 * 8)
-                        emit_hex("488B95")
-                        emit_u32(0 - (src_sl2 + 1) * 8)
+                        g_tok_i = ridx + 1
+                        emit_hu32("488B85", 0 - src_sl2 * 8)
+                        emit_hu32("488B95", 0 - (src_sl2 + 1) * 8)
                         handled_sl = 1
                     }
                 }
@@ -4018,13 +3656,12 @@ fn parse_stmt() -> i64 {
         }
         if handled_sl == 0 {
             if peek_kind() == 11 or peek_kind() == 14 or peek_kind() == 12 {
-                emit_hex("48C7C0")
-                emit_u32(0)
+                emit_hu32("48C7C0", 0)
             } else {
                 parse_expr()
             }
         }
-        if st.v[24] > st.v[25] {
+        if g_defer_cnt > g_defer_base {
             emit_hex("5052")
             emit_defers()
             emit_hex("5A58")
@@ -4032,58 +3669,48 @@ fn parse_stmt() -> i64 {
         emit_hex("4889EC5DC3")
         return 0
     }
-    if tok_eq4(s, l, 101, 120, 105, 116) == 1 {
-        st.v[2] = idx + 2
+    if tok_is(s, l, "exit") == 1 {
+        g_tok_i = idx + 2
         parse_expr()
-        if peek_kind() == 5 {
-            st.v[2] = st.v[2] + 1
-        }
-        if st.v[18] == 1 and st.v[33] == 0 { return 0 }
-        if st.v[32] == 1 {
+        eat(5)
+        if g_test_mode == 1 and g_in_test == 0 { return 0 }
+        if g_win64 == 1 {
             emit_win_exit()
             return 0
         }
-        emit_hex("4889C748C7C0")
-        emit_u32(60)
+        emit_hu32("4889C748C7C0", 60)
         emit_hex("0F05")
         return 0
     }
-    if tok_is_print(s, l) == 1 {
-        st.v[2] = idx + 2
+    if tok_is(s, l, "print") == 1 {
+        g_tok_i = idx + 2
         if peek_kind() == 3 {
-            str_idx = st.v[2]
+            str_idx = g_tok_i
             emit_print_str(tok.start[str_idx], tok.length[str_idx])
-            st.v[2] = str_idx + 1
+            g_tok_i = str_idx + 1
         } else {
-            pidx = st.v[2]
+            pidx = g_tok_i
             printed_sl = 0
             if tok.kind[pidx] == 1 and tok.kind[pidx + 1] == 5 {
                 sl_slot = find_slicevar_slot(tok.start[pidx], tok.length[pidx])
                 if sl_slot >= 0 {
                     printed_sl = 1
-                    st.v[2] = pidx + 1
+                    g_tok_i = pidx + 1
                     # write(1, ptr, len)
-                    emit_hex("488BB5")
-                    emit_u32(0 - sl_slot * 8)
-                    emit_hex("488B95")
-                    emit_u32(0 - (sl_slot + 1) * 8)
-                    emit_hex("48C7C7")
-                    emit_u32(1)
-                    emit_hex("48C7C0")
-                    emit_u32(1)
+                    emit_hu32("488BB5", 0 - sl_slot * 8)
+                    emit_hu32("488B95", 0 - (sl_slot + 1) * 8)
+                    emit_hu32("48C7C7", 1)
+                    emit_hu32("48C7C0", 1)
                     emit_hex("0F05")
                     # write(1, "\n", 1)
-                    nl_off = st.v[4]
+                    nl_off = g_ro_len
                     rodata[nl_off] = 10
-                    st.v[4] = nl_off + 1
+                    g_ro_len = nl_off + 1
                     emit_hex("488D35")
                     add_ro_reloc(nl_off)
-                    emit_hex("48C7C2")
-                    emit_u32(1)
-                    emit_hex("48C7C7")
-                    emit_u32(1)
-                    emit_hex("48C7C0")
-                    emit_u32(1)
+                    emit_hu32("48C7C2", 1)
+                    emit_hu32("48C7C7", 1)
+                    emit_hu32("48C7C0", 1)
                     emit_hex("0F05")
                 }
             }
@@ -4092,25 +3719,20 @@ fn parse_stmt() -> i64 {
                 emit_print_i64()
             }
         }
-        if peek_kind() == 5 {
-            st.v[2] = st.v[2] + 1
-        }
+        eat(5)
         return 0
     }
-    if tok_is_file_close(s, l) == 1 {
-        st.v[2] = idx + 2
+    if tok_is(s, l, "file_close") == 1 {
+        g_tok_i = idx + 2
         parse_expr()
-        if peek_kind() == 5 {
-            st.v[2] = st.v[2] + 1
-        }
+        eat(5)
         # mov rdi, rax; mov rax, 3; syscall
-        emit_hex("4889C748C7C0")
-        emit_u32(3)
+        emit_hu32("4889C748C7C0", 3)
         emit_hex("0F05")
         return 0
     }
-    if tok_is_file_write_buf(s, l) == 1 and tok.kind[idx + 1] == 4 {
-        st.v[2] = idx + 1
+    if tok_is(s, l, "file_write_buf") == 1 and tok.kind[idx + 1] == 4 {
+        g_tok_i = idx + 1
         emit_file_rw_buf(1)
         return 0
     }
@@ -4129,16 +3751,12 @@ fn parse_stmt() -> i64 {
     if tok.kind[idx + 1] == 30 {
         bid = find_buf_idx(s, l)
         bro = bufs.ro_off[bid]
-        st.v[2] = idx + 2
+        g_tok_i = idx + 2
         parse_expr()
         emit_bounds_check(bufs.size[bid])
         emit_u8(0x50)
-        if peek_kind() == 31 {
-            st.v[2] = st.v[2] + 1
-        }
-        if peek_kind() == 6 {
-            st.v[2] = st.v[2] + 1
-        }
+        eat(31)
+        eat(6)
         parse_expr()
         # pop rdx (idx); lea rcx, [rip + bro]; mov rcx, [rcx]; add rcx, rdx; mov byte [rcx], al
         emit_hex("5A488D0D")
@@ -4148,21 +3766,21 @@ fn parse_stmt() -> i64 {
     }
     # Module-qualified call statement: mod.fn(...) or mod.fn(...)?
     if tok.kind[idx + 1] == 29 and tok.kind[idx + 2] == 1 and tok.kind[idx + 3] == 4 {
-        st.v[2] = idx + 3
-        st.v[50] = find_mod_id(s, l) + 1
+        g_tok_i = idx + 3
+        g_req_mod = find_mod_id(s, l) + 1
         emit_call(tok.start[idx + 2], tok.length[idx + 2])
         if peek_kind() == 37 {
-            st.v[2] = st.v[2] + 1
+            adv()
             emit_hex("4885D20F84")
-            p_try_ok = st.v[3]
+            p_try_ok = g_code_len
             emit_u32(0)
-            if st.v[24] > st.v[25] {
+            if g_defer_cnt > g_defer_base {
                 emit_hex("5052")
                 emit_defers()
                 emit_hex("5A58")
             }
             emit_hex("4889EC5DC3")
-            patch_rel32(p_try_ok, st.v[3])
+            patch_rel32(p_try_ok, g_code_len)
         }
         return 0
     }
@@ -4176,10 +3794,9 @@ fn parse_stmt() -> i64 {
             slot = svars.base_slot[sv] + foff
             disp = 0 - slot * 8
             opk = tok.kind[fidx + 1]
-            st.v[2] = fidx + 2
+            g_tok_i = fidx + 2
             if opk >= 32 and opk <= 34 {
-                emit_hex("488B85")
-                emit_u32(disp)
+                emit_hu32("488B85", disp)
                 emit_u8(0x50)
                 parse_expr()
                 emit_hex("4889C158")
@@ -4193,13 +3810,12 @@ fn parse_stmt() -> i64 {
             } else {
                 parse_expr()
             }
-            emit_hex("488985")
-            emit_u32(disp)
+            emit_hu32("488985", disp)
             return 0
         }
         cidx = idx + 2
         coff = find_col_off(tid, tok.start[cidx], tok.length[cidx])
-        st.v[2] = cidx + 2
+        g_tok_i = cidx + 2
         parse_expr()
         emit_bounds_check(tbls.rows[tid])
         emit_hex("48C1E003")
@@ -4209,12 +3825,8 @@ fn parse_stmt() -> i64 {
             emit_hex("4801C8")
         }
         emit_u8(0x50)
-        if peek_kind() == 31 {
-            st.v[2] = st.v[2] + 1
-        }
-        if peek_kind() == 6 {
-            st.v[2] = st.v[2] + 1
-        }
+        eat(31)
+        eat(6)
         parse_expr()
         # pop rdx (off); lea rcx, [rip + tbl.ro_off]; mov rcx, [rcx]; add rcx, rdx; mov [rcx], rax
         emit_hex("5A488D0D")
@@ -4225,29 +3837,29 @@ fn parse_stmt() -> i64 {
     # Call statement: builtin thread_join/thread_spawn(...) or ident(...)[?]
     if tok.kind[idx + 1] == 4 {
         if l == 11 and src[s] == 116 and src[s + 1] == 104 and src[s + 7] == 106 {
-            st.v[2] = idx
+            g_tok_i = idx
             parse_primary()
             return 0
         }
         if l == 12 and src[s] == 116 and src[s + 1] == 104 and src[s + 7] == 115 {
-            st.v[2] = idx
+            g_tok_i = idx
             parse_primary()
             return 0
         }
-        st.v[2] = idx + 1
+        g_tok_i = idx + 1
         emit_call(s, l)
         if peek_kind() == 37 {
-            st.v[2] = st.v[2] + 1
+            adv()
             emit_hex("4885D20F84")
-            p_try_ok = st.v[3]
+            p_try_ok = g_code_len
             emit_u32(0)
-            if st.v[24] > st.v[25] {
+            if g_defer_cnt > g_defer_base {
                 emit_hex("5052")
                 emit_defers()
                 emit_hex("5A58")
             }
             emit_hex("4889EC5DC3")
-            patch_rel32(p_try_ok, st.v[3])
+            patch_rel32(p_try_ok, g_code_len)
         }
         return 0
     }
@@ -4256,7 +3868,7 @@ fn parse_stmt() -> i64 {
         op = tok.kind[idx + 1]
         if find_var_slot(s, l) < 0 and find_gvar_rw(s, l) >= 0 {
             grw_c = find_gvar_rw(s, l)
-            st.v[2] = idx + 2
+            g_tok_i = idx + 2
             emit_hex("488D05")
             add_rw_reloc(grw_c)
             emit_hex("488B0050")
@@ -4270,10 +3882,9 @@ fn parse_stmt() -> i64 {
         }
         slot = find_or_add_var(s, l)
         disp = 0 - slot * 8
-        st.v[2] = idx + 2
+        g_tok_i = idx + 2
         # mov rax, [rbp + disp]; push rax
-        emit_hex("488B85")
-        emit_u32(disp)
+        emit_hu32("488B85", disp)
         emit_u8(0x50)
         parse_expr()
         # mov rcx, rax; pop rax
@@ -4285,8 +3896,7 @@ fn parse_stmt() -> i64 {
         } else {
             emit_hex("480FAFC1")
         }
-        emit_hex("488985")
-        emit_u32(disp)
+        emit_hu32("488985", disp)
         return 0
     }
     # Assignment: ident = "str" / ident = s[a..b] / ident = StructName(args...) / ident = expr
@@ -4296,7 +3906,7 @@ fn parse_stmt() -> i64 {
         if tok.kind[rhs_idx] == 3 {
             ss = tok.start[rhs_idx]
             sl = tok.length[rhs_idx]
-            ro_start = st.v[4]
+            ro_start = g_ro_len
             ro_p = ro_start
             si = 0
             loop si < sl {
@@ -4312,38 +3922,36 @@ fn parse_stmt() -> i64 {
                     } else {
                         rodata[ro_p] = nxt
                     }
-                    ro_p = ro_p + 1
-                    si = si + 2
+                    ro_p += 1
+                    si += 2
                     continue
                 }
                 rodata[ro_p] = ch
-                ro_p = ro_p + 1
-                si = si + 1
+                ro_p += 1
+                si += 1
             }
             byte_len = ro_p - ro_start
             rodata[ro_p] = 0
-            st.v[4] = ro_p + 1
+            g_ro_len = ro_p + 1
             dst_slot = find_slicevar_slot(s, l)
             if dst_slot < 0 {
-                dst_slot = (st.v[5] - st.v[12]) + 1
+                dst_slot = (g_var_cnt - g_var_base) + 1
                 alloc_anon_slots(2)
-                slid = st.v[27]
+                slid = g_slvar_cnt
                 slicevars.start[slid] = s
                 slicevars.length[slid] = l
                 slicevars.ptr_slot[slid] = dst_slot
-                st.v[27] = slid + 1
+                g_slvar_cnt = slid + 1
             }
             # lea rax, [rip + ro_start]; mov [rbp - dst_slot*8], rax
             emit_hex("488D05")
             add_ro_reloc(ro_start)
-            emit_hex("488985")
-            emit_u32(0 - dst_slot * 8)
+            emit_hu32("488985", 0 - dst_slot * 8)
             # mov rax, byte_len; mov [rbp - (dst_slot+1)*8], rax
             emit_hex("48B8")
             emit_u64(byte_len)
-            emit_hex("488985")
-            emit_u32(0 - (dst_slot + 1) * 8)
-            st.v[2] = rhs_idx + 1
+            emit_hu32("488985", 0 - (dst_slot + 1) * 8)
+            g_tok_i = rhs_idx + 1
             return 0
         }
         # Sub-slice: sub = s[a..b]
@@ -4357,36 +3965,29 @@ fn parse_stmt() -> i64 {
                         has_range = 1
                         break
                     }
-                    scan = scan + 1
+                    scan += 1
                 }
                 if has_range == 1 {
-                    st.v[2] = rhs_idx + 2
+                    g_tok_i = rhs_idx + 2
                     parse_expr()
                     emit_u8(0x50)
-                    if peek_kind() == 35 {
-                        st.v[2] = st.v[2] + 1
-                    }
+                    eat(35)
                     parse_expr()
-                    if peek_kind() == 31 {
-                        st.v[2] = st.v[2] + 1
-                    }
+                    eat(31)
                     dst_slot = find_slicevar_slot(s, l)
                     if dst_slot < 0 {
-                        dst_slot = (st.v[5] - st.v[12]) + 1
+                        dst_slot = (g_var_cnt - g_var_base) + 1
                         alloc_anon_slots(2)
-                        slid = st.v[27]
+                        slid = g_slvar_cnt
                         slicevars.start[slid] = s
                         slicevars.length[slid] = l
                         slicevars.ptr_slot[slid] = dst_slot
-                        st.v[27] = slid + 1
+                        g_slvar_cnt = slid + 1
                     }
                     # pop rcx (a); sub rax, rcx (b - a); store len; load src_ptr; add rax, rcx; store ptr
-                    emit_hex("594829C8488985")
-                    emit_u32(0 - (dst_slot + 1) * 8)
-                    emit_hex("488B85")
-                    emit_u32(0 - src_sl * 8)
-                    emit_hex("4801C8488985")
-                    emit_u32(0 - dst_slot * 8)
+                    emit_hu32("594829C8488985", 0 - (dst_slot + 1) * 8)
+                    emit_hu32("488B85", 0 - src_sl * 8)
+                    emit_hu32("4801C8488985", 0 - dst_slot * 8)
                     return 0
                 }
             }
@@ -4400,63 +4001,55 @@ fn parse_stmt() -> i64 {
                         has_range = 1
                         break
                     }
-                    scan = scan + 1
+                    scan += 1
                 }
                 if has_range == 1 {
-                    st.v[2] = rhs_idx + 2
+                    g_tok_i = rhs_idx + 2
                     parse_expr()
                     emit_u8(0x50)
-                    if peek_kind() == 35 {
-                        st.v[2] = st.v[2] + 1
-                    }
+                    eat(35)
                     parse_expr()
-                    if peek_kind() == 31 {
-                        st.v[2] = st.v[2] + 1
-                    }
+                    eat(31)
                     dst_slot = find_slicevar_slot(s, l)
                     if dst_slot < 0 {
-                        dst_slot = (st.v[5] - st.v[12]) + 1
+                        dst_slot = (g_var_cnt - g_var_base) + 1
                         alloc_anon_slots(2)
-                        slid = st.v[27]
+                        slid = g_slvar_cnt
                         slicevars.start[slid] = s
                         slicevars.length[slid] = l
                         slicevars.ptr_slot[slid] = dst_slot
-                        st.v[27] = slid + 1
+                        g_slvar_cnt = slid + 1
                     }
                     # pop rcx (a); sub rax, rcx (b - a); store len; lea rax, [rip+bro_sl]; mov rax, [rax]; add rax, rcx; store ptr
-                    emit_hex("594829C8488985")
-                    emit_u32(0 - (dst_slot + 1) * 8)
+                    emit_hu32("594829C8488985", 0 - (dst_slot + 1) * 8)
                     emit_hex("488D05")
                     add_rw_reloc(bro_sl)
-                    emit_hex("488B004801C8488985")
-                    emit_u32(0 - dst_slot * 8)
+                    emit_hu32("488B004801C8488985", 0 - dst_slot * 8)
                     return 0
                 }
             }
         }
         # Slice assignment from os.argv(idx): stores (ptr, strlen(ptr)) in BOTH vars and slicevars!
-        if tok.kind[rhs_idx] == 1 and tok_eq2(tok.start[rhs_idx], tok.length[rhs_idx], 111, 115) == 1 and tok.kind[rhs_idx + 1] == 29 {
-            if tok.kind[rhs_idx + 2] == 1 and tok_eq4(tok.start[rhs_idx + 2], tok.length[rhs_idx + 2], 97, 114, 103, 118) == 1 {
-                st.v[2] = rhs_idx
+        if tok.kind[rhs_idx] == 1 and tok_is(tok.start[rhs_idx], tok.length[rhs_idx], "os") == 1 and tok.kind[rhs_idx + 1] == 29 {
+            if tok.kind[rhs_idx + 2] == 1 and tok_is(tok.start[rhs_idx + 2], tok.length[rhs_idx + 2], "argv") == 1 {
+                g_tok_i = rhs_idx
                 parse_expr()
                 dst_slot = find_slicevar_slot(s, l)
                 if dst_slot < 0 {
                     dst_slot = find_or_add_var(s, l)
                     alloc_anon_slots(1)
-                    slid = st.v[27]
+                    slid = g_slvar_cnt
                     slicevars.start[slid] = s
                     slicevars.length[slid] = l
                     slicevars.ptr_slot[slid] = dst_slot
-                    st.v[27] = slid + 1
+                    g_slvar_cnt = slid + 1
                 }
                 # Store ptr (rax) -> [rbp - dst_slot*8]
-                emit_hex("488985")
-                emit_u32(0 - dst_slot * 8)
+                emit_hu32("488985", 0 - dst_slot * 8)
                 # Compute strlen(rax) -> rcx: xor rcx, rcx; L: cmp byte [rax+rcx], 0; je done (+5); inc rcx; jmp L (-11)
                 emit_hex("4831C9803C0800740548FFC1EBF5")
                 # Store len (rcx) -> [rbp - (dst_slot+1)*8]
-                emit_hex("48898D")
-                emit_u32(0 - (dst_slot + 1) * 8)
+                emit_hu32("48898D", 0 - (dst_slot + 1) * 8)
                 return 0
             }
         }
@@ -4464,27 +4057,22 @@ fn parse_stmt() -> i64 {
             sid = find_struct_idx(tok.start[rhs_idx], tok.length[rhs_idx])
             if sid >= 0 {
                 fc = structs.f_count[sid]
-                base_slot = (st.v[5] - st.v[12]) + 1
+                base_slot = (g_var_cnt - g_var_base) + 1
                 alloc_anon_slots(fc)
-                sv = st.v[23]
+                sv = g_svar_cnt
                 svars.start[sv] = s
                 svars.length[sv] = l
                 svars.sid[sv] = sid
                 svars.base_slot[sv] = base_slot
-                st.v[23] = sv + 1
-                st.v[2] = rhs_idx + 2
+                g_svar_cnt = sv + 1
+                g_tok_i = rhs_idx + 2
                 for fi in 0..fc {
                     parse_expr()
                     disp = 0 - (base_slot + fi) * 8
-                    emit_hex("488985")
-                    emit_u32(disp)
-                    if peek_kind() == 15 {
-                        st.v[2] = st.v[2] + 1
-                    }
+                    emit_hu32("488985", disp)
+                    eat(15)
                 }
-                if peek_kind() == 5 {
-                    st.v[2] = st.v[2] + 1
-                }
+                eat(5)
                 return 0
             }
         }
@@ -4497,27 +4085,25 @@ fn parse_stmt() -> i64 {
             is_sl_call = find_fn_ret_slice(m_req, tok.start[rhs_idx + 2], tok.length[rhs_idx + 2])
         }
         if is_sl_call == 1 {
-            st.v[2] = idx + 2
+            g_tok_i = idx + 2
             parse_expr()
             dst_slot = find_slicevar_slot(s, l)
             if dst_slot < 0 {
-                dst_slot = (st.v[5] - st.v[12]) + 1
+                dst_slot = (g_var_cnt - g_var_base) + 1
                 alloc_anon_slots(2)
-                slid = st.v[27]
+                slid = g_slvar_cnt
                 slicevars.start[slid] = s
                 slicevars.length[slid] = l
                 slicevars.ptr_slot[slid] = dst_slot
-                st.v[27] = slid + 1
+                g_slvar_cnt = slid + 1
             }
-            emit_hex("488985")
-            emit_u32(0 - dst_slot * 8)
-            emit_hex("488995")
-            emit_u32(0 - (dst_slot + 1) * 8)
+            emit_hu32("488985", 0 - dst_slot * 8)
+            emit_hu32("488995", 0 - (dst_slot + 1) * 8)
             return 0
         }
         if find_var_slot(s, l) < 0 and find_gvar_rw(s, l) >= 0 {
             grw_s = find_gvar_rw(s, l)
-            st.v[2] = idx + 2
+            g_tok_i = idx + 2
             parse_expr()
             emit_hex("488D0D")
             add_rw_reloc(grw_s)
@@ -4525,35 +4111,34 @@ fn parse_stmt() -> i64 {
             return 0
         }
         slot = find_or_add_var(s, l)
-        st.v[2] = idx + 2
+        g_tok_i = idx + 2
         parse_expr()
         disp = 0 - slot * 8
-        emit_hex("488985")
-        emit_u32(disp)
+        emit_hu32("488985", disp)
         return 0
     }
-    st.v[2] = idx + 1
+    g_tok_i = idx + 1
     return 0
 }
 
 fn is_top_decl() -> i64 {
-    idx = st.v[2]
+    idx = g_tok_i
     if tok.kind[idx] == 36 { return 1 }
     if tok.kind[idx] != 1 { return 0 }
     s = tok.start[idx]
     l = tok.length[idx]
     if l == 5 and src[s] == 99 and src[s + 1] == 111 and src[s + 2] == 114 and src[s + 3] == 101 and src[s + 4] == 49 { return 1 }
-    if tok_is_import(s, l) == 1 { return 1 }
-    if tok_eq3(s, l, 112, 117, 98) == 1 { return 1 }
+    if tok_is(s, l, "import") == 1 { return 1 }
+    if tok_is(s, l, "pub") == 1 { return 1 }
     if l == 6 and src[s] == 101 and src[s + 1] == 120 and src[s + 2] == 116 and src[s + 3] == 101 and src[s + 4] == 114 and src[s + 5] == 110 { return 1 }
-    if tok_is_const(s, l) == 1 { return 1 }
-    if tok_is_struct(s, l) == 1 { return 1 }
-    if tok_eq4(s, l, 101, 110, 117, 109) == 1 { return 1 }
-    if tok_eq3(s, l, 98, 117, 102) == 1 { return 1 }
-    if tok_is_table(s, l) == 1 { return 1 }
-    if tok_eq3(s, l, 118, 97, 114) == 1 { return 1 }
-    if tok_eq2(s, l, 102, 110) == 1 { return 1 }
-    if tok_eq4(s, l, 116, 101, 115, 116) == 1 { return 1 }
+    if tok_is(s, l, "const") == 1 { return 1 }
+    if tok_is(s, l, "struct") == 1 { return 1 }
+    if tok_is(s, l, "enum") == 1 { return 1 }
+    if tok_is(s, l, "buf") == 1 { return 1 }
+    if tok_is(s, l, "table") == 1 { return 1 }
+    if tok_is(s, l, "var") == 1 { return 1 }
+    if tok_is(s, l, "fn") == 1 { return 1 }
+    if tok_is(s, l, "test") == 1 { return 1 }
     return 0
 }
 
@@ -4562,17 +4147,17 @@ fn skip_top_stmt() {
     loop peek_kind() != 12 {
         k = peek_kind()
         if k == 13 {
-            depth = depth + 1
-            st.v[2] = st.v[2] + 1
+            depth += 1
+            adv()
         } else if k == 14 {
-            depth = depth - 1
-            st.v[2] = st.v[2] + 1
+            depth -= 1
+            adv()
             if depth <= 0 { return }
         } else if k == 11 and depth == 0 {
-            st.v[2] = st.v[2] + 1
+            adv()
             return
         } else {
-            st.v[2] = st.v[2] + 1
+            adv()
         }
     }
 }
@@ -4581,13 +4166,13 @@ fn compile_program() {
     # Reserve rwdata[0..7] = __argc, rwdata[8..15] = __argv
     alloc_rw_slot8()
     alloc_rw_slot8()
-    if st.v[18] == 1 {
-        st.v[19] = alloc_rw_slot8()
-        st.v[20] = alloc_rw_slot8()
+    if g_test_mode == 1 {
+        g_tf_slot = alloc_rw_slot8()
+        g_tot_tf_slot = alloc_rw_slot8()
     }
 
     # Save Linux kernel initial [rsp] -> __argc and rsp+8 -> __argv BEFORE push rbp (Linux ELF64 only)
-    if st.v[32] == 0 {
+    if g_win64 == 0 {
         emit_hex("488B04244C8D1D")
         add_rw_reloc(0)
         emit_hex("498903")
@@ -4598,13 +4183,12 @@ fn compile_program() {
     }
 
     # Top-level prologue: push rbp; mov rbp, rsp; sub rsp, 2048
-    emit_hex("554889E54881EC")
-    emit_u32(2048)
+    emit_hu32("554889E54881EC", 2048)
 
     loop peek_kind() != 12 {
         skip_newlines()
         if peek_kind() == 12 { break }
-        if st.v[18] == 1 and is_top_decl() == 0 {
+        if g_test_mode == 1 and is_top_decl() == 0 {
             skip_top_stmt()
         } else {
             parse_stmt()
@@ -4612,28 +4196,26 @@ fn compile_program() {
     }
 
     # Default exit (exit([total_tf_slot]) in --test mode, else exit(0))
-    if st.v[32] == 1 {
+    if g_win64 == 1 {
         emit_hex("4831C0")
         emit_win_exit()
     } else {
-        if st.v[18] == 1 {
+        if g_test_mode == 1 {
             emit_hex("488D05")
-            add_rw_reloc(st.v[20])
+            add_rw_reloc(g_tot_tf_slot)
             emit_hex("488B38")
         } else {
-            emit_hex("48C7C7")
-            emit_u32(0)
+            emit_hu32("48C7C7", 0)
         }
-        emit_hex("48C7C0")
-        emit_u32(60)
+        emit_hu32("48C7C0", 60)
         emit_hex("0F05")
     }
 
     # Patch RIP-relative .rodata and W^X .rwdata relocations (Linux ELF64; PE64 patches in build_pe64)
-    if st.v[32] == 0 {
-        code_len = st.v[3]
-        ro_len = st.v[4]
-        rc = st.v[6]
+    if g_win64 == 0 {
+        code_len = g_code_len
+        ro_len = g_ro_len
+        rc = g_reloc_cnt
         for r in 0..rc {
             if relocs.is_rw[r] == 1 {
                 patch_rel32(relocs.code_off[r], code_len + ro_len + 0x1000 + relocs.ro_off[r])
@@ -4644,14 +4226,14 @@ fn compile_program() {
     }
 
     # Patch function call relocations
-    cc = st.v[9]
-    fc = st.v[8]
+    cc = g_creloc_cnt
+    fc = g_fn_cnt
     c = 0
     loop c < cc {
         fo_p1 = call_relocs.fixed_off_plus1[c]
         if fo_p1 > 0 {
             patch_rel32(call_relocs.patch_pos[c], fo_p1 - 1)
-            c = c + 1
+            c += 1
             continue
         }
         ns = call_relocs.name_start[c]
@@ -4668,7 +4250,7 @@ fn compile_program() {
                     matched_f = 1
                     break
                 }
-                f = f + 1
+                f += 1
             }
         } else {
             f = 0
@@ -4678,7 +4260,7 @@ fn compile_program() {
                     matched_f = 1
                     break
                 }
-                f = f + 1
+                f += 1
             }
         }
         if matched_f == 0 {
@@ -4688,19 +4270,19 @@ fn compile_program() {
                     patch_rel32(call_relocs.patch_pos[c], fns.code_off[f])
                     break
                 }
-                f = f + 1
+                f += 1
             }
         }
-        c = c + 1
+        c += 1
     }
 }
 
 # --- Standalone Linux ELF64 Emitter (Strict W^X: R+X code + R+W globals) ---
 
 fn build_elf64() -> i64 {
-    code_len = st.v[3]
-    ro_len = st.v[4]
-    rw_len = st.v[17]
+    code_len = g_code_len
+    ro_len = g_ro_len
+    rw_len = g_rw_len
     seg1_size = 176 + code_len + ro_len
     total_size = seg1_size + rw_len
 
@@ -4763,9 +4345,7 @@ fn build_elf64() -> i64 {
 
 # --- Standalone Windows PE32+ Emitter (Strict W^X + STRATA\x01\x00 Universal Magic) ---
 
-fn align_up(val: i64, al: i64) -> i64 {
-    return (val + al - 1) & (0 - al)
-}
+fn align_up(val: i64, al: i64) -> i64 = (val + al - 1) & (0 - al)
 
 fn elf_zeros(n: i64) {
     for k in 0..n {
@@ -4794,12 +4374,10 @@ fn emit_pe_sect_hdr(c0: i64, c1: i64, c2: i64, c3: i64, c4: i64, c5: i64, vsize:
 }
 
 fn build_pe64() -> i64 {
-    code_len = st.v[3]
-    ro_len = st.v[4]
-    rw_len = st.v[17]
-    if rw_len < 16 {
-        rw_len = 16
-    }
+    code_len = g_code_len
+    ro_len = g_ro_len
+    rw_len = g_rw_len
+    if rw_len < 16 { rw_len = 16 }
 
     text_rva = 0x1000
     text_raw = align_up(code_len, 0x200)
@@ -4818,7 +4396,7 @@ fn build_pe64() -> i64 {
     total_size = data_foff + data_raw
 
     # Patch all RIP-relative relocations in code[] against PE32+ RVAs
-    rc = st.v[6]
+    rc = g_reloc_cnt
     for r in 0..rc {
         poff = relocs.code_off[r]
         kind = relocs.is_rw[r]
@@ -4915,7 +4493,7 @@ fn build_pe64() -> i64 {
     emit_pe_sect_hdr(46, 100, 97, 116, 97, 0, rw_len, data_rva, data_raw, data_foff, 0xC0000040)
 
     # Pad headers to 0x200 (0x50 + 24 + 240 + 120 = 464 -> 48 zeros)
-    elf_zeros(0x200 - st.v[7])
+    elf_zeros(0x200 - g_elf_len)
 
     # 5) .text section
     for i in 0..code_len {
@@ -5033,7 +4611,7 @@ fn build_pe64() -> i64 {
 # --- Native W^X In-Memory REPL (`stratac --repl`, Linux x86-64, zero VM) ---
 
 fn rvar_find(s: i64, l: i64) -> i64 {
-    cnt = st.v[42]
+    cnt = g_rv_cnt
     i = 0
     loop i < cnt {
         no = rvars.n_off[i]
@@ -5046,11 +4624,11 @@ fn rvar_find(s: i64, l: i64) -> i64 {
                     ok = 0
                     break
                 }
-                j = j + 1
+                j += 1
             }
             if ok == 1 { return i }
         }
-        i = i + 1
+        i += 1
     }
     return -1
 }
@@ -5058,10 +4636,10 @@ fn rvar_find(s: i64, l: i64) -> i64 {
 fn rvar_get_or_add(s: i64, l: i64) -> i64 {
     idx = rvar_find(s, l)
     if idx >= 0 { return idx }
-    cnt = st.v[42]
-    off = st.v[43]
+    cnt = g_rv_cnt
+    off = g_rn_len
     if cnt >= 511 or off + l >= 8192 or l >= 250 {
-        st.v[41] = 1
+        g_repl_err = 1
         return 0
     }
     for j in 0..l {
@@ -5069,8 +4647,8 @@ fn rvar_get_or_add(s: i64, l: i64) -> i64 {
     }
     rvars.n_off[cnt] = off
     rvars.n_len[cnt] = l
-    st.v[42] = cnt + 1
-    st.v[43] = off + l
+    g_rv_cnt = cnt + 1
+    g_rn_len = off + l
     return cnt
 }
 
@@ -5078,56 +4656,53 @@ fn rp_emit_div_guard() {
     # Guard both rcx == 0 (err=1) and INT64_MIN / -1 (err=2) before idiv
     # test rcx, rcx; je p_dz
     emit_hex("4885C90F84")
-    p_dz = st.v[3]
+    p_dz = g_code_len
     emit_u32(0)
     # cmp rcx, -1; jne p_ok1
     emit_hex("4883F9FF0F85")
-    p_ok1 = st.v[3]
+    p_ok1 = g_code_len
     emit_u32(0)
     # mov r10, 0x8000000000000000; cmp rax, r10; jne p_ok2
-    emit_hex("49BA")
-    emit_u32(0)
+    emit_hu32("49BA", 0)
     emit_u32(0x80000000)
     emit_hex("4C39D00F85")
-    p_ok2 = st.v[3]
+    p_ok2 = g_code_len
     emit_u32(0)
     # Overflow trap: mov qword [rdi + 4088], 2; xor eax, eax; ret
-    emit_hex("48C787")
-    emit_u32(4088)
+    emit_hu32("48C787", 4088)
     emit_u32(2)
     emit_hex("31C0C3")
     # Divide-by-zero trap: mov qword [rdi + 4088], 1; xor eax, eax; ret
-    patch_rel32(p_dz, st.v[3])
-    emit_hex("48C787")
-    emit_u32(4088)
+    patch_rel32(p_dz, g_code_len)
+    emit_hu32("48C787", 4088)
     emit_u32(1)
     emit_hex("31C0C3")
-    patch_rel32(p_ok1, st.v[3])
-    patch_rel32(p_ok2, st.v[3])
+    patch_rel32(p_ok1, g_code_len)
+    patch_rel32(p_ok2, g_code_len)
 }
 
 fn rp_parse_primary() {
-    idx = st.v[2]
+    idx = g_tok_i
     k = tok.kind[idx]
     if k == 4 {
-        st.v[2] = idx + 1
+        g_tok_i = idx + 1
         rp_parse_or()
         if peek_kind() == 5 {
-            st.v[2] = st.v[2] + 1
+            adv()
         } else {
-            st.v[41] = 1
+            g_repl_err = 1
         }
         return
     }
     if k == 8 {
-        st.v[2] = idx + 1
+        g_tok_i = idx + 1
         rp_parse_primary()
         emit_hex("48F7D8")
         return
     }
     if k == 2 {
         val = tok.ival[idx]
-        st.v[2] = idx + 1
+        g_tok_i = idx + 1
         emit_hex("48B8")
         emit_u64(val)
         return
@@ -5135,50 +4710,47 @@ fn rp_parse_primary() {
     if k == 1 {
         ns = tok.start[idx]
         nl = tok.length[idx]
-        if tok_eq2(ns, nl, 105, 102) == 1 {
-            st.v[2] = idx + 1
+        if tok_is(ns, nl, "if") == 1 {
+            g_tok_i = idx + 1
             rp_parse_if_expr()
             return
         }
-        if tok_eq4(ns, nl, 116, 114, 117, 101) == 1 {
-            st.v[2] = idx + 1
-            emit_hex("48C7C0")
-            emit_u32(1)
+        if tok_is(ns, nl, "true") == 1 {
+            g_tok_i = idx + 1
+            emit_hu32("48C7C0", 1)
             return
         }
         if nl == 5 and src[ns] == 102 and src[ns + 1] == 97 and src[ns + 2] == 108 and src[ns + 3] == 115 and src[ns + 4] == 101 {
-            st.v[2] = idx + 1
+            g_tok_i = idx + 1
             emit_hex("31C0")
             return
         }
-        if tok_eq3(ns, nl, 110, 111, 116) == 1 {
-            st.v[2] = idx + 1
+        if tok_is(ns, nl, "not") == 1 {
+            g_tok_i = idx + 1
             rp_parse_primary()
             # test rax, rax; mov eax, 0 (preserves EFLAGS!); sete al
-            emit_hex("4885C0B8")
-            emit_u32(0)
+            emit_hu32("4885C0B8", 0)
             emit_hex("0F94C0")
             return
         }
         slot = rvar_find(ns, nl)
         if slot < 0 {
-            st.v[41] = 2
+            g_repl_err = 2
             return
         }
-        st.v[2] = idx + 1
+        g_tok_i = idx + 1
         # mov rax, [rdi + slot*8]
-        emit_hex("488B87")
-        emit_u32(slot * 8)
+        emit_hu32("488B87", slot * 8)
         return
     }
-    st.v[41] = 1
+    g_repl_err = 1
 }
 
 fn rp_parse_mul() {
     rp_parse_primary()
     loop peek_kind() == 9 or peek_kind() == 10 or peek_kind() == 38 {
         op = peek_kind()
-        st.v[2] = st.v[2] + 1
+        adv()
         emit_u8(0x50)
         rp_parse_primary()
         emit_hex("4889C158")
@@ -5187,9 +4759,7 @@ fn rp_parse_mul() {
         } else {
             rp_emit_div_guard()
             emit_hex("489948F7F9")
-            if op == 38 {
-                emit_hex("4889D0")
-            }
+            if op == 38 { emit_hex("4889D0") }
         }
     }
 }
@@ -5198,7 +4768,7 @@ fn rp_parse_add() {
     rp_parse_mul()
     loop peek_kind() == 7 or peek_kind() == 8 {
         op = peek_kind()
-        st.v[2] = st.v[2] + 1
+        adv()
         emit_u8(0x50)
         rp_parse_mul()
         emit_hex("4889C158")
@@ -5214,7 +4784,7 @@ fn rp_parse_shift() {
     rp_parse_add()
     loop peek_kind() == 27 or peek_kind() == 28 {
         op = peek_kind()
-        st.v[2] = st.v[2] + 1
+        adv()
         emit_u8(0x50)
         rp_parse_add()
         emit_hex("4889C158")
@@ -5229,7 +4799,7 @@ fn rp_parse_shift() {
 fn rp_parse_bitand() {
     rp_parse_shift()
     loop peek_kind() == 24 {
-        st.v[2] = st.v[2] + 1
+        adv()
         emit_u8(0x50)
         rp_parse_shift()
         emit_hex("4889C1584821C8")
@@ -5239,7 +4809,7 @@ fn rp_parse_bitand() {
 fn rp_parse_bitxor() {
     rp_parse_bitand()
     loop peek_kind() == 26 {
-        st.v[2] = st.v[2] + 1
+        adv()
         emit_u8(0x50)
         rp_parse_bitand()
         emit_hex("4889C1584831C8")
@@ -5249,7 +4819,7 @@ fn rp_parse_bitxor() {
 fn rp_parse_bitor() {
     rp_parse_bitxor()
     loop peek_kind() == 25 {
-        st.v[2] = st.v[2] + 1
+        adv()
         emit_u8(0x50)
         rp_parse_bitxor()
         emit_hex("4889C1584809C8")
@@ -5260,7 +4830,7 @@ fn rp_parse_cmp() {
     rp_parse_bitor()
     k = peek_kind()
     if k >= 18 and k <= 23 {
-        st.v[2] = st.v[2] + 1
+        adv()
         emit_u8(0x50)
         rp_parse_bitor()
         emit_hex("4889C1584839C8")
@@ -5281,82 +4851,82 @@ fn rp_parse_cmp() {
 fn rp_parse_and() {
     rp_parse_cmp()
     loop peek_kind() == 1 {
-        idx = st.v[2]
-        if tok_eq3(tok.start[idx], tok.length[idx], 97, 110, 100) == 0 { break }
-        st.v[2] = idx + 1
+        idx = g_tok_i
+        if tok_is(tok.start[idx], tok.length[idx], "and") == 0 { break }
+        g_tok_i = idx + 1
         # Short-circuit: cmp rax, 0; je p_false
         emit_hex("4883F8000F84")
-        p_f = st.v[3]
+        p_f = g_code_len
         emit_u32(0)
         rp_parse_cmp()
-        patch_rel32(p_f, st.v[3])
+        patch_rel32(p_f, g_code_len)
     }
 }
 
 fn rp_parse_or() {
     rp_parse_and()
     loop peek_kind() == 1 {
-        idx = st.v[2]
-        if tok_eq2(tok.start[idx], tok.length[idx], 111, 114) == 0 { break }
-        st.v[2] = idx + 1
+        idx = g_tok_i
+        if tok_is(tok.start[idx], tok.length[idx], "or") == 0 { break }
+        g_tok_i = idx + 1
         # Short-circuit: cmp rax, 0; jne p_true
         emit_hex("4883F8000F85")
-        p_t = st.v[3]
+        p_t = g_code_len
         emit_u32(0)
         rp_parse_and()
-        patch_rel32(p_t, st.v[3])
+        patch_rel32(p_t, g_code_len)
     }
 }
 
 fn rp_parse_if_expr() {
     rp_parse_or()
     emit_hex("4883F8000F84")
-    p_else = st.v[3]
+    p_else = g_code_len
     emit_u32(0)
     if peek_kind() == 13 {
-        st.v[2] = st.v[2] + 1
+        adv()
     } else {
-        st.v[41] = 1
+        g_repl_err = 1
         return
     }
     rp_parse_or()
     if peek_kind() == 14 {
-        st.v[2] = st.v[2] + 1
+        adv()
     } else {
-        st.v[41] = 1
+        g_repl_err = 1
         return
     }
     emit_u8(0xE9)
-    p_end = st.v[3]
+    p_end = g_code_len
     emit_u32(0)
-    patch_rel32(p_else, st.v[3])
-    eidx = st.v[2]
-    if tok.kind[eidx] == 1 and tok_eq4(tok.start[eidx], tok.length[eidx], 101, 108, 115, 101) == 1 {
-        st.v[2] = eidx + 1
+    patch_rel32(p_else, g_code_len)
+    eidx = g_tok_i
+    if tok.kind[eidx] == 1 and tok_is(tok.start[eidx], tok.length[eidx], "else") == 1 {
+        g_tok_i = eidx + 1
     } else {
-        st.v[41] = 1
+        g_repl_err = 1
         return
     }
-    nidx = st.v[2]
-    if tok.kind[nidx] == 1 and tok_eq2(tok.start[nidx], tok.length[nidx], 105, 102) == 1 {
-        st.v[2] = nidx + 1
+    nidx = g_tok_i
+    if tok.kind[nidx] == 1 and tok_is(tok.start[nidx], tok.length[nidx], "if") == 1 {
+        g_tok_i = nidx + 1
         rp_parse_if_expr()
     } else {
         if peek_kind() == 13 {
-            st.v[2] = st.v[2] + 1
+            adv()
         } else {
-            st.v[41] = 1
+            g_repl_err = 1
             return
         }
         rp_parse_or()
         if peek_kind() == 14 {
-            st.v[2] = st.v[2] + 1
+            adv()
         } else {
-            st.v[41] = 1
+            g_repl_err = 1
             return
         }
     }
-    patch_rel32(p_end, st.v[3])
+    patch_rel32(p_end, g_code_len)
 }
 
 fn rp_read_line() -> i64 {
@@ -5371,7 +4941,7 @@ fn rp_read_line() -> i64 {
         if b == 10 { return n }
         if b != 13 {
             src[n] = b
-            n = n + 1
+            n += 1
         }
     }
     return n
@@ -5382,17 +4952,15 @@ fn rp_copy_code_to_page(code_page: i64, rlen: i64) {
     loop off < rlen {
         w = 0
         for bi in 0..8 {
-            if off + bi < rlen {
-                w = w | ((code[off + bi] & 255) << (bi * 8))
-            }
+            if off + bi < rlen { w = w | ((code[off + bi] & 255) << (bi * 8)) }
         }
         __atomic_store(code_page + off, w)
-        off = off + 8
+        off += 8
     }
 }
 
 fn rp_print_vars(vars_page: i64) {
-    cnt = st.v[42]
+    cnt = g_rv_cnt
     if cnt == 0 {
         print("(no variables)")
         return
@@ -5413,7 +4981,7 @@ fn rp_print_vars(vars_page: i64) {
 }
 
 fn run_repl() -> i64 {
-    if st.v[32] == 1 {
+    if g_win64 == 1 {
         print("stratac: --repl requires linux-x86_64 (use 'strata run' on Windows)")
         return 2
     }
@@ -5423,46 +4991,46 @@ fn run_repl() -> i64 {
         print("stratac: repl mmap failed")
         return 1
     }
-    st.v[42] = 0
-    st.v[43] = 0
-    st.v[44] = code_page
-    st.v[45] = vars_page
+    g_rv_cnt = 0
+    g_rn_len = 0
+    g_repl_code_p = code_page
+    g_repl_vars_p = vars_page
 
     print("STRATA W^X Native REPL (x86-64, zero libc, zero VM; type :help or exit)")
     loop 1 == 1 {
         ll = rp_read_line()
         if ll < 0 { break }
-        st.v[0] = ll
-        st.v[1] = 0
-        st.v[2] = 0
-        st.v[3] = 0
-        st.v[41] = 0
+        g_src_len = ll
+        g_tok_cnt = 0
+        g_tok_i = 0
+        g_code_len = 0
+        g_repl_err = 0
         lex_range(0, ll)
         push_tok(12, ll, 0, 0)
         skip_newlines()
         if peek_kind() == 12 { continue }
         # Commands: exit, quit, :help, :vars, :reset
         if peek_kind() == 1 {
-            c0 = tok.start[st.v[2]]
-            cl = tok.length[st.v[2]]
-            if tok_eq4(c0, cl, 101, 120, 105, 116) == 1 or tok_eq4(c0, cl, 113, 117, 105, 116) == 1 {
-                if tok.kind[st.v[2] + 1] == 12 { break }
+            c0 = tok.start[g_tok_i]
+            cl = tok.length[g_tok_i]
+            if tok_is(c0, cl, "exit") == 1 or tok_is(c0, cl, "quit") == 1 {
+                if tok.kind[g_tok_i + 1] == 12 { break }
             }
         }
-        if peek_kind() == 16 and tok.kind[st.v[2] + 1] == 1 {
-            cs = tok.start[st.v[2] + 1]
-            cl = tok.length[st.v[2] + 1]
-            if tok_eq4(cs, cl, 104, 101, 108, 112) == 1 {
+        if peek_kind() == 16 and tok.kind[g_tok_i + 1] == 1 {
+            cs = tok.start[g_tok_i + 1]
+            cl = tok.length[g_tok_i + 1]
+            if tok_is(cs, cl, "help") == 1 {
                 print("Commands: :vars, :reset, :help, exit | Expr: + - * / % << >> & ^ | < <= > >= == != and or not if..else | Assign: x =, +=, -=, *=")
                 continue
             }
-            if tok_eq4(cs, cl, 118, 97, 114, 115) == 1 {
+            if tok_is(cs, cl, "vars") == 1 {
                 rp_print_vars(vars_page)
                 continue
             }
             if cl == 5 and src[cs] == 114 and src[cs + 1] == 101 and src[cs + 2] == 115 and src[cs + 3] == 101 and src[cs + 4] == 116 {
-                st.v[42] = 0
-                st.v[43] = 0
+                g_rv_cnt = 0
+                g_rn_len = 0
                 for zi in 0..512 {
                     __atomic_store(vars_page + zi * 8, 0)
                 }
@@ -5473,55 +5041,51 @@ fn run_repl() -> i64 {
             continue
         }
         # Assignment: name (= | += | -= | *=) expr
-        st.v[46] = -1
-        st.v[47] = 0
+        g_repl_avar = -1
+        g_repl_aop = 0
         if peek_kind() == 1 {
-            aop = tok.kind[st.v[2] + 1]
+            aop = tok.kind[g_tok_i + 1]
             if aop == 6 or aop == 32 or aop == 33 or aop == 34 {
-                as_s = tok.start[st.v[2]]
-                as_l = tok.length[st.v[2]]
+                as_s = tok.start[g_tok_i]
+                as_l = tok.length[g_tok_i]
                 if aop != 6 and rvar_find(as_s, as_l) < 0 {
                     print("repl: undefined variable")
                     continue
                 }
-                st.v[46] = rvar_get_or_add(as_s, as_l)
-                st.v[47] = aop
-                st.v[2] = st.v[2] + 2
+                g_repl_avar = rvar_get_or_add(as_s, as_l)
+                g_repl_aop = aop
+                g_tok_i += 2
             }
         }
         rp_parse_or()
         skip_newlines()
-        if st.v[41] == 2 {
+        if g_repl_err == 2 {
             print("repl: undefined variable")
             continue
         }
-        if st.v[41] != 0 or peek_kind() != 12 {
+        if g_repl_err != 0 or peek_kind() != 12 {
             print("repl: syntax error")
             continue
         }
-        aslot = st.v[46]
+        aslot = g_repl_avar
         if aslot >= 0 {
-            aop2 = st.v[47]
+            aop2 = g_repl_aop
             if aop2 == 32 {
                 # add rax, [rdi + aslot*8]
-                emit_hex("480387")
-                emit_u32(aslot * 8)
+                emit_hu32("480387", aslot * 8)
             } else if aop2 == 33 {
                 # mov rcx, rax; mov rax, [rdi + aslot*8]; sub rax, rcx
-                emit_hex("4889C1488B87")
-                emit_u32(aslot * 8)
+                emit_hu32("4889C1488B87", aslot * 8)
                 emit_hex("4829C8")
             } else if aop2 == 34 {
                 # imul rax, [rdi + aslot*8]
-                emit_hex("480FAF87")
-                emit_u32(aslot * 8)
+                emit_hu32("480FAF87", aslot * 8)
             }
             # mov [rdi + aslot*8], rax
-            emit_hex("488987")
-            emit_u32(aslot * 8)
+            emit_hu32("488987", aslot * 8)
         }
         emit_u8(0xC3)
-        rlen = st.v[3]
+        rlen = g_code_len
         if rlen >= 65500 {
             print("repl: code page full")
             continue
@@ -5565,28 +5129,28 @@ loop ai < argc_n {
     fl = os.argv(ai)
     if fl.len == 0 or fl[0] != 45 { break }
     if fl.len == 2 and fl[1] == 103 {
-        st.v[28] = 1
+        g_bounds_chk = 1
     } else if fl.len == 6 and fl[1] == 45 and fl[2] == 120 and fl[3] == 114 and fl[4] == 97 and fl[5] == 121 {
-        st.v[31] = 1
+        g_run_tests = 1
     } else if fl.len == 9 and fl[1] == 45 and fl[2] == 119 and fl[3] == 105 and fl[4] == 110 and fl[5] == 100 and fl[6] == 111 and fl[7] == 119 and fl[8] == 115 {
-        st.v[32] = 1
+        g_win64 = 1
     } else if fl.len == 6 and fl[1] == 45 and fl[2] == 106 and fl[3] == 115 and fl[4] == 111 and fl[5] == 110 {
-        st.v[35] = 1
+        g_emit_suef = 1
     } else if fl.len == 6 and fl[1] == 45 and fl[2] == 116 and fl[3] == 101 and fl[4] == 115 and fl[5] == 116 {
-        st.v[18] = 1
+        g_test_mode = 1
     } else if fl.len == 9 and fl[1] == 45 and fl[2] == 112 and fl[3] == 114 and fl[4] == 111 and fl[5] == 116 and fl[6] == 101 and fl[7] == 99 and fl[8] == 116 {
-        st.v[52] = 1
+        g_protect = 1
     } else if fl.len == 8 and fl[1] == 45 and fl[2] == 116 and fl[3] == 97 and fl[4] == 114 and fl[5] == 103 and fl[6] == 101 and fl[7] == 116 {
-        ai = ai + 1
+        ai += 1
         if ai >= argc_n {
             print("stratac: missing value for --target")
             exit(2)
         }
         tgt = os.argv(ai)
         if tgt.len == 14 and tgt[0] == 119 and tgt[1] == 105 and tgt[2] == 110 and tgt[3] == 100 and tgt[4] == 111 and tgt[5] == 119 and tgt[6] == 115 and tgt[7] == 45 and tgt[8] == 120 and tgt[9] == 56 and tgt[10] == 54 and tgt[11] == 95 and tgt[12] == 54 and tgt[13] == 52 {
-            st.v[32] = 1
+            g_win64 = 1
         } else if tgt.len == 12 and tgt[0] == 108 and tgt[1] == 105 and tgt[2] == 110 and tgt[3] == 117 and tgt[4] == 120 and tgt[5] == 45 and tgt[6] == 120 and tgt[7] == 56 and tgt[8] == 54 and tgt[9] == 95 and tgt[10] == 54 and tgt[11] == 52 {
-            st.v[32] = 0
+            g_win64 = 0
         } else {
             print("stratac: unknown target (expected linux-x86_64|windows-x86_64)")
             exit(2)
@@ -5595,7 +5159,7 @@ loop ai < argc_n {
         print("stratac: unknown flag/target (expected -g, --test, --xray, --windows, --json, --protect, --target)")
         exit(2)
     }
-    ai = ai + 1
+    ai += 1
 }
 if ai + 2 > argc_n {
     print("Usage: stratac [flags] <input.core> <output_bin>")
@@ -5607,19 +5171,17 @@ out_path = os.argv(ai + 1)
 # Save input file directory prefix for resolving relative `import` paths
 last_sl = -1
 for di in 0..in_path.len {
-    if in_path[di] == 47 {
-        last_sl = di
-    }
+    if in_path[di] == 47 { last_sl = di }
 }
 if last_sl >= 0 and last_sl + 1 < 512 {
     di = 0
     loop di <= last_sl {
         in_dir[di] = in_path[di]
-        di = di + 1
+        di += 1
     }
-    st.v[36] = last_sl + 1
+    g_defer_last_sl = last_sl + 1
 } else {
-    st.v[36] = 0
+    g_defer_last_sl = 0
 }
 
 rfd = file_open(in_path, "r")
@@ -5627,45 +5189,45 @@ if rfd < 0 {
     print("stratac: failed to open input file")
     exit(2)
 }
-st.v[0] = file_read(rfd, src, 262144)
+g_src_len = file_read(rfd, src, 262144)
 file_close(rfd)
 
 lex_all()
 compile_program()
 total = 0
-if st.v[32] == 1 {
+if g_win64 == 1 {
     total = build_pe64()
 } else {
     total = build_elf64()
 }
 
-if st.v[31] == 1 {
+if g_run_tests == 1 {
     print("=== STRATA X-RAY (Stage 2 Native) ===")
     print("Functions:")
-    print(st.v[8])
+    print(g_fn_cnt)
     print("SoA Tables:")
-    print(st.v[14])
+    print(g_tbl_cnt)
     print("AVX2 SIMD loops:")
-    print(st.v[30])
+    print(g_assert_cnt)
     print("Buffers:")
-    print(st.v[13])
+    print(g_buf_cnt)
     print("Structs (SROA):")
-    print(st.v[21])
+    print(g_struct_cnt)
     print("Code bytes (.text R-X):")
-    print(st.v[3])
+    print(g_code_len)
     print("Rodata bytes (R--):")
-    print(st.v[4])
+    print(g_ro_len)
     print("Rwdata bytes (RW-):")
-    print(st.v[17])
+    print(g_rw_len)
     print("Total W^X ELF64 bytes:")
     print(total)
 }
 
-if st.v[35] == 1 {
-    nf = st.v[8]
-    nt = st.v[14]
-    ns = st.v[30]
-    nb = st.v[13]
+if g_emit_suef == 1 {
+    nf = g_fn_cnt
+    nt = g_tbl_cnt
+    ns = g_assert_cnt
+    nb = g_buf_cnt
     modbuf[0] = 123
     modbuf[1] = 10
     file_write_buf(1, modbuf, 2)
