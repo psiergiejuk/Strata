@@ -887,6 +887,35 @@ class _Parser:
             "tags": [],
         }
 
+    def _parse_if_expr(self, kw: Token) -> dict[str, Any]:
+        cond = self.parse_cond()
+        self.skip_newlines()
+        self.expect("LBRACE")
+        self.skip_newlines()
+        then_expr = self.parse_expr()
+        self.skip_newlines()
+        self.expect("RBRACE")
+        self.expect_ident("else")
+        self.skip_newlines()
+        if self.peek().kind == "IDENT" and self.peek().value == "if":
+            else_kw = self.advance()
+            else_expr = self._parse_if_expr(else_kw)
+        else:
+            self.expect("LBRACE")
+            self.skip_newlines()
+            else_expr = self.parse_expr()
+            self.skip_newlines()
+            self.expect("RBRACE")
+        return {
+            "node": "IfExpr",
+            "layer": "core4",
+            "cond": cond,
+            "then_expr": then_expr,
+            "else_expr": else_expr,
+            "span": dict(kw.span),
+            "tags": ["@no_alloc"],
+        }
+
     def parse_if_stmt(self) -> dict[str, Any]:
         kw = self.expect("IDENT")
         cond = self.parse_cond()
@@ -1140,6 +1169,60 @@ class _Parser:
             "tags": ["@no_alloc"],
         }
 
+    def _scan_interp_exprs(self, raw_txt: str) -> dict[str, dict[str, Any]]:
+        import re as _re
+        from strata.frontend.lexer import tokenize as _tok
+
+        exprs: dict[str, dict[str, Any]] = {}
+        n = len(raw_txt)
+        i = 0
+        while i < n:
+            if raw_txt[i] != "{":
+                i += 1
+                continue
+            j = i + 1
+            depth = 1
+            in_q = ""
+            has_colon_top = False
+            has_quote = False
+            while j < n and depth > 0:
+                ch = raw_txt[j]
+                if in_q:
+                    if ch == "\\" and j + 1 < n:
+                        j += 2
+                        continue
+                    if ch == in_q:
+                        in_q = ""
+                else:
+                    if ch in ('"', "'"):
+                        has_quote = True
+                        in_q = ch
+                    elif ch == "{":
+                        depth += 1
+                    elif ch == "}":
+                        depth -= 1
+                        if depth == 0:
+                            break
+                    elif ch == ":" and depth == 1:
+                        has_colon_top = True
+                j += 1
+            if depth != 0:
+                i += 1
+                continue
+            stripped = raw_txt[i + 1 : j].strip()
+            if stripped and not has_quote and not has_colon_top and not _re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", stripped):
+                try:
+                    sub = _Parser(_tok(stripped, self.filename), self.filename)
+                    ast_node = sub.parse_expr()
+                    if sub.peek().kind == "EOF":
+                        exprs[stripped] = ast_node
+                        i = j + 1
+                        continue
+                except Exception:
+                    pass
+            i += 1
+        return exprs
+
     def parse_print_stmt(self) -> dict[str, Any]:
         kw = self.expect("IDENT")
         self.expect("LPAREN")
@@ -1156,13 +1239,18 @@ class _Parser:
         else:
             val = self.parse_expr()
         self.expect("RPAREN")
-        return {
+        stmt: dict[str, Any] = {
             "node": "PrintStmt",
             "layer": "core4",
             "span": dict(kw.span),
             "tags": ["@no_alloc"],
             "value": val,
         }
+        if val["node"] == "StrLit" and "{" in val["value"]:
+            interp_exprs = self._scan_interp_exprs(val["value"])
+            if interp_exprs:
+                stmt["interp_exprs"] = interp_exprs
+        return stmt
 
     def parse_exit_stmt(self) -> dict[str, Any]:
         kw = self.expect("IDENT")
@@ -1372,6 +1460,8 @@ class _Parser:
                 self.expect("RPAREN")
                 return {"node": "OsArgvExpr", "layer": "core4", "index": idx_e, "span": dict(os_tok.span), "tags": ["@no_alloc"]}
             ident_tok = self.advance()
+            if ident_tok.value == "if":
+                return self._parse_if_expr(ident_tok)
             if ident_tok.value == "__sys_argv_ptr" and self.peek().kind == "LPAREN":
                 self.advance()
                 self.expect("RPAREN")

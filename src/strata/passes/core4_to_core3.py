@@ -1324,6 +1324,181 @@ def lower(
         fn["name"] for fn in active_fns if fn.get("node") == "FnDef" and fn.get("is_option_return")
     }
 
+    _if_tmp_id = [0]
+
+    def _split_print_interp(
+        raw_txt: str,
+        env_now: dict[str, str],
+        interp_exprs: dict[str, dict[str, Any]],
+    ) -> list[tuple[bool, str]]:
+        """Split a print string into (is_expr, text) parts for {ident} and {expr} interpolation.
+
+        Complex expressions are pre-parsed by the frontend (respecting layer import boundaries).
+        JSON objects like '{"ok": true}' or unknown '{foo}' stay literal text.
+        """
+        import re as _re
+
+        out: list[tuple[bool, str]] = []
+        n = len(raw_txt)
+        i = 0
+        lit_start = 0
+        while i < n:
+            if raw_txt[i] != "{":
+                i += 1
+                continue
+            j = i + 1
+            depth = 1
+            in_q = ""
+            has_colon_top = False
+            has_quote = False
+            while j < n and depth > 0:
+                ch = raw_txt[j]
+                if in_q:
+                    if ch == "\\" and j + 1 < n:
+                        j += 2
+                        continue
+                    if ch == in_q:
+                        in_q = ""
+                else:
+                    if ch in ('"', "'"):
+                        has_quote = True
+                        in_q = ch
+                    elif ch == "{":
+                        depth += 1
+                    elif ch == "}":
+                        depth -= 1
+                        if depth == 0:
+                            break
+                    elif ch == ":" and depth == 1:
+                        has_colon_top = True
+                j += 1
+            if depth != 0:
+                i += 1
+                continue
+            inner = raw_txt[i + 1 : j]
+            stripped = inner.strip()
+            is_valid = False
+            if stripped and not has_quote and not has_colon_top:
+                if _re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", stripped):
+                    is_valid = stripped in env_now or stripped in global_consts
+                else:
+                    is_valid = stripped in interp_exprs
+            if is_valid:
+                if i > lit_start:
+                    out.append((False, raw_txt[lit_start:i]))
+                out.append((True, stripped))
+                i = j + 1
+                lit_start = i
+            else:
+                i += 1
+        if lit_start < n:
+            out.append((False, raw_txt[lit_start:]))
+        return out
+
+    def _has_if_expr(node: Any) -> bool:
+        if isinstance(node, dict):
+            if node.get("node") == "IfExpr":
+                return True
+            return any(_has_if_expr(v) for k, v in node.items() if k not in ("then_body", "else_body", "body"))
+        if isinstance(node, list):
+            return any(_has_if_expr(x) for x in node)
+        return False
+
+    def _lower_if_expr_to_tmp(
+        if_node: dict[str, Any],
+        pre_out: list[dict[str, Any]],
+        env_now: dict[str, str],
+        tables_now: dict[str, dict[str, str]],
+        forbid_now: bool,
+    ) -> dict[str, Any]:
+        sp = copy_span(if_node["span"])
+        cond_node = _rewrite_if_exprs_in_val(if_node["cond"], pre_out, env_now, tables_now, forbid_now)
+        cond_l = _lower_expr(cond_node, env_now, fn_sigs, tables_now)
+
+        then_pre: list[dict[str, Any]] = []
+        then_env = dict(env_now)
+        then_val_node = _rewrite_if_exprs_in_val(if_node["then_expr"], then_pre, then_env, tables_now, forbid_now)
+        then_val_l = _lower_expr(then_val_node, then_env, fn_sigs, tables_now)
+
+        else_pre: list[dict[str, Any]] = []
+        else_env = dict(env_now)
+        else_val_node = _rewrite_if_exprs_in_val(if_node["else_expr"], else_pre, else_env, tables_now, forbid_now)
+        else_val_l = _lower_expr(else_val_node, else_env, fn_sigs, tables_now)
+
+        tt = then_val_l.get("type", "i64")
+        et = else_val_l.get("type", "i64")
+        if tt in INT_TYPES and et in INT_TYPES:
+            res_t = "i64" if (tt == "i64" or et == "i64") else tt
+        elif tt == et and tt in SCALAR_TYPES:
+            res_t = tt
+        elif tt == et:
+            raise TypeCheckError(
+                f"if-expression currently supports scalar types (i64, f64, bool), got '{tt}'",
+                span=Span.from_dict(if_node["span"]),
+                layer="core4",
+            )
+        else:
+            raise TypeCheckError(
+                f"if-expression branches must have compatible types, got '{tt}' and '{et}'",
+                span=Span.from_dict(if_node["span"]),
+                layer="core4",
+            )
+
+        tname = f"__if_tmp_{_if_tmp_id[0]}"
+        _if_tmp_id[0] += 1
+        env_now[tname] = res_t
+        then_assign = {
+            "node": "AssignStmt",
+            "layer": "core3",
+            "name": tname,
+            "type": res_t,
+            "value": then_val_l,
+            "span": copy_span(sp),
+            "tags": ["@no_alloc"],
+        }
+        else_assign = {
+            "node": "AssignStmt",
+            "layer": "core3",
+            "name": tname,
+            "type": res_t,
+            "value": else_val_l,
+            "span": copy_span(sp),
+            "tags": ["@no_alloc"],
+        }
+        pre_out.append(
+            {
+                "node": "IfStmt",
+                "layer": "core3",
+                "cond": cond_l,
+                "then_body": [*then_pre, then_assign],
+                "else_body": [*else_pre, else_assign],
+                "span": sp,
+                "tags": ["@no_alloc"],
+            }
+        )
+        return {"node": "VarRef", "layer": "core4", "name": tname, "span": copy_span(sp), "tags": []}
+
+    def _rewrite_if_exprs_in_val(
+        node: Any,
+        pre_out: list[dict[str, Any]],
+        env_now: dict[str, str],
+        tables_now: dict[str, dict[str, str]],
+        forbid_now: bool,
+    ) -> Any:
+        if isinstance(node, dict):
+            if node.get("node") == "IfExpr":
+                return _lower_if_expr_to_tmp(node, pre_out, env_now, tables_now, forbid_now)
+            out: dict[str, Any] = {}
+            for k, v in node.items():
+                if k in ("then_body", "else_body", "body"):
+                    out[k] = v
+                else:
+                    out[k] = _rewrite_if_exprs_in_val(v, pre_out, env_now, tables_now, forbid_now)
+            return out
+        if isinstance(node, list):
+            return [_rewrite_if_exprs_in_val(x, pre_out, env_now, tables_now, forbid_now) for x in node]
+        return node
+
     def _expand_struct_stmts(
         stmts: list[dict[str, Any]],
         cur_env: dict[str, str],
@@ -1362,6 +1537,14 @@ def lower(
         for s in stmts:
             if s["node"] in ("ConstDecl", "StructDecl", "EnumDecl", "TestDecl", "BenchDecl"):
                 continue
+            if s["node"] not in ("LoopStmt", "PrintStmt") and _has_if_expr(s):
+                pre_if: list[dict[str, Any]] = []
+                if s["node"] == "IfStmt":
+                    new_cond = _rewrite_if_exprs_in_val(s["cond"], pre_if, cur_env, cur_tables, forbid)
+                    s = {**s, "cond": new_cond}
+                else:
+                    s = _rewrite_if_exprs_in_val(s, pre_if, cur_env, cur_tables, forbid)
+                res.extend(pre_if)
             if s["node"] == "IfStmt":
                 sp = copy_span(s["span"])
                 cond_l = _lower_expr(s["cond"], cur_env, fn_sigs, cur_tables)
@@ -1653,23 +1836,29 @@ def lower(
                 continue
             if s["node"] == "PrintStmt" and s["value"]["node"] == "StrLit" and "{" in s["value"]["value"]:
                 raw_txt = s["value"]["value"]
-                parts = _pyre.split(r"(\{[A-Za-z_][A-Za-z0-9_]*\})", raw_txt)
-                has_var = any(
-                    len(p) > 2 and p.startswith("{") and p.endswith("}") and (p[1:-1] in cur_env or p[1:-1] in global_consts)
-                    for p in parts
-                )
-                if has_var:
+                interp_exprs = s.get("interp_exprs") or {}
+                parts = _split_print_interp(raw_txt, cur_env, interp_exprs)
+                if any(is_expr for is_expr, _ in parts):
+                    import copy as _copy
+
                     sp = copy_span(s["span"])
-                    for part in parts:
+                    for is_expr, part in parts:
                         if not part:
                             continue
-                        if part.startswith("{") and part.endswith("}") and (part[1:-1] in cur_env or part[1:-1] in global_consts):
-                            vname = part[1:-1]
+                        if is_expr:
+                            if part in interp_exprs:
+                                val_ast = _copy.deepcopy(interp_exprs[part])
+                            else:
+                                val_ast = {"node": "VarRef", "layer": "core4", "name": part, "span": copy_span(sp), "tags": []}
+                            if _has_if_expr(val_ast):
+                                pre_if = []
+                                val_ast = _rewrite_if_exprs_in_val(val_ast, pre_if, cur_env, cur_tables, forbid)
+                                res.extend(pre_if)
                             p_stmt = _lower_stmt(
                                 {
                                     "node": "PrintStmt",
                                     "layer": "core4",
-                                    "value": {"node": "VarRef", "layer": "core4", "name": vname, "span": copy_span(sp), "tags": []},
+                                    "value": val_ast,
                                     "span": copy_span(sp),
                                     "tags": copy_tags(s["tags"]),
                                 },
@@ -1713,6 +1902,10 @@ def lower(
                         )
                     )
                     continue
+            if s["node"] == "PrintStmt" and _has_if_expr(s["value"]):
+                pre_if = []
+                s = {**s, "value": _rewrite_if_exprs_in_val(s["value"], pre_if, cur_env, cur_tables, forbid)}
+                res.extend(pre_if)
             if s["node"] == "ReturnStmt" and _all_deferred():
                 sp = copy_span(s["span"])
                 lowered_val = _lower_expr(s["value"], cur_env, fn_sigs, cur_tables)
