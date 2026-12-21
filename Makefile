@@ -15,7 +15,9 @@ bootstrap:
 	rm -f build/stratac0 build/stratac1
 	./build/stratac tools/strata_exec.core build/strata-exec
 	./build/stratac tools/strata_pack.core build/strata-pack
-	@echo "Bootstrapped zero-Python native toolchain: build/stratac, build/strata-exec, build/strata-pack"
+	./build/stratac tools/strata_doc.core build/strata-doc
+	./build/stratac tools/strata_cli.core build/strata
+	@echo "Bootstrapped zero-Python native toolchain: build/strata, build/stratac, build/strata-exec, build/strata-pack, build/strata-doc"
 
 repl: build/stratac
 	./build/stratac --repl

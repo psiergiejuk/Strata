@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import Any
 
 from strata.frontend.lexer import Token, tokenize
-from strata.ir.nodes import X86_64_REGISTERS
+from strata.ir.nodes import SIMD_REGISTERS, X86_64_REGISTERS
 from strata.ir.span import ParseError, Span
 from strata.ir.validator import validate_ir
 
@@ -358,7 +358,7 @@ class _Parser:
         if tok.kind == "IDENT" and tok.value == "syscall":
             t = self.advance()
             return {"node": "Syscall", "layer": "core1", "span": dict(t.span), "tags": ["@no_alloc"]}
-        if tok.kind == "IDENT" and tok.value in X86_64_REGISTERS:
+        if tok.kind == "IDENT" and tok.value in (X86_64_REGISTERS | SIMD_REGISTERS):
             dst_tok = self.advance()
             op_tok = self.peek()
             if op_tok.kind == "EQ":

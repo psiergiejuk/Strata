@@ -408,9 +408,6 @@ def _build_native(
     if sys.platform != "linux":
         sys.stderr.write("error: '--native' requires linux-x86_64\n")
         return 2
-    if eff_protect:
-        sys.stderr.write("error: '--native' does not yet support --protect\n")
-        return 2
     repo_root = Path(__file__).resolve().parents[2]
     native_stratac = _resolve_native_stratac(repo_root, repo_root / "compiler" / "stratac.core")
 
@@ -420,6 +417,8 @@ def _build_native(
             flags.append("--windows")
         if eff_debug:
             flags.append("-g")
+        if eff_protect:
+            flags.append("--protect")
         if emit_json_flag:
             flags.append("--json")
         return subprocess.run([str(native_stratac), *flags, str(src_path), str(out_file)], check=False).returncode
@@ -710,11 +709,8 @@ def main(argv: list[str] | None = None) -> int:
             eff_target = args.target if args.target is not None else (active_project.target if active_project else "linux-x86_64")
             eff_debug = bool(args.debug or (active_project.debug if active_project else False))
             eff_protect = bool(args.protect or (active_project.protect if active_project else False))
-            if _use_native(args) and not eff_protect:
+            if _use_native(args):
                 return _build_native(args, src_path, active_project, eff_target, eff_debug, eff_protect)
-            if args.native and eff_protect:
-                sys.stderr.write("error: '--native' does not yet support --protect\n")
-                return 2
             if eff_target == "all":
                 if args.output is not None:
                     base_out: Path = args.output
@@ -989,6 +985,10 @@ def main(argv: list[str] | None = None) -> int:
                 return proc.returncode
 
         if args.command == "doc":
+            if sys.platform == "linux":
+                native_doc = _find_native_tool("strata-doc", "tools/strata_doc.core")
+                if native_doc is not None:
+                    return subprocess.run([str(native_doc), str(src_path)], check=False).returncode
             sys.stdout.write(render_markdown(source, src_path.name))
             return 0
 

@@ -150,8 +150,8 @@ print("k1-ok-{double(21)}")
         assert tdata["tests"]["passed"] == 1
         assert tdata["tests"]["failed"] == 0
 
-        # 7) --native --protect explicitly rejected
-        rej = _cli("build", "--native", "--protect", str(src), "-o", str(tmp_path / "nope"))
-        assert rej.returncode == 2
+        # 7) --native --protect now succeeds via Stage 2 STRATA Shield v1
+        rej = _cli("build", "--native", "--protect", str(src), "-o", str(tmp_path / "shield_ok"))
+        assert rej.returncode == 0, rej.stderr + rej.stdout
     finally:
         _cleanup_native_build(existed, created_dir)

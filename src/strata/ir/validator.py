@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from strata.ir.nodes import FLOAT_TYPES, INT_TYPES, SCALAR_TYPES, SUPPORTED_ARCHS, VALID_LAYERS, VALUE_TYPES, X86_64_REGISTERS
+from strata.ir.nodes import FLOAT_TYPES, INT_TYPES, SCALAR_TYPES, SIMD_REGISTERS, SUPPORTED_ARCHS, VALID_LAYERS, VALUE_TYPES, X86_64_REGISTERS
 from strata.ir.span import IRValidationError, LayerBoundaryError
 
 ALLOWED_NODES_BY_LAYER: dict[str, frozenset[str]] = {
@@ -358,6 +358,14 @@ def _validate_reg(reg: Any, field: str, expected_layer: str) -> None:
         )
 
 
+def _validate_clobber_reg(reg: Any, field: str, expected_layer: str) -> None:
+    if not isinstance(reg, str) or reg not in (X86_64_REGISTERS | SIMD_REGISTERS):
+        raise LayerBoundaryError(
+            f"Invalid x86_64/SIMD register '{reg}' in '{field}' for {expected_layer}",
+            layer=expected_layer,
+        )
+
+
 def _validate_params(params: Any, expected_layer: str) -> None:
     if not isinstance(params, list):
         raise IRValidationError("'params' must be a list", layer=expected_layer)
@@ -374,7 +382,7 @@ def validate_clobbers(fn_node: dict[str, Any]) -> None:
     if not isinstance(clobbers, list):
         raise IRValidationError("Core1FnDef 'clobbers' must be a list", layer="core1")
     for reg in clobbers:
-        _validate_reg(reg, "clobbers", "core1")
+        _validate_clobber_reg(reg, "clobbers", "core1")
     allowed = set(clobbers)
     for inst in fn_node.get("instructions", []):
         kind = inst.get("node")
@@ -413,6 +421,16 @@ def validate_clobbers(fn_node: dict[str, Any]) -> None:
             written.append(inst["reg"])
         elif kind in ("LockCmpxchgMem64", "Avx2HsumYmm0ToRax"):
             written.append("rax")
+        elif kind == "MovToXmm":
+            written.append(f"xmm{inst['xmm']}")
+        elif kind in ("Avx2ZeroYmm0", "Avx2AddYmm0", "Avx2SubYmm0"):
+            written.append("ymm0")
+        elif kind == "Avx2LoadYmm":
+            written.append(f"ymm{inst['ymm']}")
+        elif kind == "Avx2BroadcastYmm2":
+            written.append("ymm2")
+        elif kind == "Avx2CmpYmm":
+            written.append("ymm1")
         elif kind in ("Call", "CallReg", "CallIndirectSym"):
             written.extend(["rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11"])
         for reg in written:
@@ -919,6 +937,11 @@ def _validate_core1_node(
     elif kind == "Avx2CmpYmm":
         if node.get("op") not in (">", "<", "=="):
             raise IRValidationError("Avx2CmpYmm 'op' must be '>', '<', or '=='", layer="core1")
+    elif kind == "MovToXmm":
+        _validate_reg(node.get("src"), "src", "core1")
+        xmm = node.get("xmm")
+        if not isinstance(xmm, int) or isinstance(xmm, bool) or not (0 <= xmm <= 15):
+            raise IRValidationError("MovToXmm 'xmm' must be an int in 0..15", layer="core1")
     elif kind == "LoadMem64":
         _validate_reg(node.get("dst"), "dst", "core1")
         _validate_reg(node.get("addr"), "addr", "core1")
