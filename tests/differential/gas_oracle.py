@@ -137,46 +137,6 @@ def core1_to_gas(core1_ir: dict[str, Any]) -> str:
             )
         elif kind == "Avx2ZeroUpper":
             lines.append("  vzeroupper")
-        elif kind == "Avx2AxpyI64":
-            uid = len(lines)
-            lines.extend(
-                [
-                    "  cmpq $4, %r11",
-                    f"  jl .L_axpy_tail_{uid}",
-                    "  vmovq %r10, %xmm1",
-                    "  vpbroadcastq %xmm1, %ymm1",
-                    "  vpsrlq $32, %ymm1, %ymm2",
-                    f".L_axpy_vec_{uid}:",
-                    "  vmovdqu (%r9), %ymm0",
-                    "  vpmuludq %ymm1, %ymm0, %ymm3",
-                    "  vpmuludq %ymm2, %ymm0, %ymm4",
-                    "  vpsrlq $32, %ymm0, %ymm5",
-                    "  vpmuludq %ymm1, %ymm5, %ymm5",
-                    "  vpaddq %ymm5, %ymm4, %ymm4",
-                    "  vpsllq $32, %ymm4, %ymm4",
-                    "  vpaddq %ymm4, %ymm3, %ymm3",
-                    "  vpaddq (%r8), %ymm3, %ymm3",
-                    "  vmovdqu %ymm3, (%r8)",
-                    "  addq $32, %r8",
-                    "  addq $32, %r9",
-                    "  subq $4, %r11",
-                    "  cmpq $4, %r11",
-                    f"  jge .L_axpy_vec_{uid}",
-                    "  vzeroupper",
-                    f".L_axpy_tail_{uid}:",
-                    "  testq %r11, %r11",
-                    f"  jle .L_axpy_done_{uid}",
-                    f".L_axpy_ts_{uid}:",
-                    "  movq (%r9), %rax",
-                    "  imulq %r10, %rax",
-                    "  addq %rax, (%r8)",
-                    "  addq $8, %r8",
-                    "  addq $8, %r9",
-                    "  subq $1, %r11",
-                    f"  jnz .L_axpy_ts_{uid}",
-                    f".L_axpy_done_{uid}:",
-                ]
-            )
         elif kind == "MovToXmm":
             lines.append(f"  movq %{inst['src']}, %xmm{inst['xmm']}")
         elif kind == "MovFromXmm":

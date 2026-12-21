@@ -280,7 +280,6 @@ ALLOWED_NODES_BY_LAYER: dict[str, frozenset[str]] = {
             "Avx2AddYmm0",
             "Avx2HsumYmm0ToRax",
             "Avx2ZeroUpper",
-            "Avx2AxpyI64",
             "MovToXmm",
             "MovFromXmm",
             "F64BinOp",
