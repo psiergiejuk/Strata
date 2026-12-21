@@ -467,3 +467,60 @@ def test_native_fetch_and_git_fallback(tmp_path: Path):
     )
     gr = subprocess.run([str(fetch_bin), "--json"], cwd=git_dir, env=no_py_env, capture_output=True, text=True)
     assert gr.returncode == 75
+
+
+def test_patch7_zero_python_default_commands(tmp_path: Path):
+    """Default check/xray/verify (text), bench [--json], clean [--json], sign/verify-sig (text), inspect (text) run with zero Python."""
+    import json
+
+    launcher = ROOT / "build" / "strata"
+    if not launcher.exists():
+        pytest.skip("bootstrap binaries not built")
+
+    no_py_env = {"PATH": "/nonexistent"}
+    ex = ROOT / "examples" / "telemetry_engine.core"
+    hello = ROOT / "examples" / "hello.core"
+
+    # check (text default)
+    rc = subprocess.run([str(launcher), "check", str(ex)], cwd=ROOT, env=no_py_env, capture_output=True, text=True, check=True)
+    assert "AVX2 SIMD loops" in rc.stdout
+
+    # xray (text default)
+    rx = subprocess.run([str(launcher), "xray", str(ex)], cwd=ROOT, env=no_py_env, capture_output=True, text=True, check=True)
+    assert "STRATA X-RAY (Stage 2 Native)" in rx.stdout
+
+    # verify (text default)
+    rv = subprocess.run([str(launcher), "verify", str(hello)], cwd=ROOT, env=no_py_env, capture_output=True, text=True, check=True)
+    assert "W^X ELF64: PASS" in rv.stdout and "Reproducible build: PASS" in rv.stdout
+
+    # bench [--json] (default)
+    rb = subprocess.run([str(launcher), "bench", "--json", str(hello)], cwd=ROOT, env=no_py_env, capture_output=True, text=True, check=True)
+    rbj = json.loads(rb.stdout)
+    assert rbj["ok"] is True and rbj["command"] == "bench" and rbj["compiler"] == "stratac-stage2"
+
+    # sign / verify-sig (text mode, clean stderr on mismatch)
+    sig_bin = tmp_path / "app.bin"
+    sig_bin.write_bytes(b"hello-strata-binary-payload")
+    rs = subprocess.run([str(launcher), "sign", str(sig_bin), "--key", "k7"], cwd=ROOT, env=no_py_env, capture_output=True, text=True, check=True)
+    assert rs.stdout.startswith("SIGNED app.bin -> app.bin.sig (sha256:")
+    rv_ok = subprocess.run([str(launcher), "verify-sig", str(sig_bin), "--key", "k7"], cwd=ROOT, env=no_py_env, capture_output=True, text=True, check=True)
+    assert "VERIFIED app.bin (HMAC-SHA256 OK," in rv_ok.stdout
+    rv_bad = subprocess.run([str(launcher), "verify-sig", str(sig_bin), "--key", "wrong"], cwd=ROOT, env=no_py_env, capture_output=True, text=True)
+    assert rv_bad.returncode == 1 and rv_bad.stderr.strip() == "TAMPERED / SIGNATURE MISMATCH: app.bin"
+
+    # inspect (text mode on SUEF v1)
+    univ = tmp_path / "u.bin"
+    subprocess.run([str(launcher), "build", "--target", "universal-x86_64", str(hello), "-o", str(univ)], cwd=ROOT, env=no_py_env, capture_output=True, text=True, check=True)
+    ri = subprocess.run([str(launcher), "inspect", str(univ)], cwd=ROOT, env=no_py_env, capture_output=True, text=True, check=True)
+    assert "SUEF v1: u.bin" in ri.stdout and "windows-x86_64" in ri.stdout and "linux-x86_64" in ri.stdout
+
+    # clean --json (removed=true with /bin/rm, removed=false with PATH=/nonexistent)
+    proj = tmp_path / "proj"
+    (proj / "build").mkdir(parents=True)
+    (proj / "strata.toml").write_text('[project]\nname = "p"\nversion = "0.1.0"\nentry = "main.core"\n', encoding="utf-8")
+    cl1 = subprocess.run([str(launcher), "clean", "--json"], cwd=proj, env={"PATH": "/bin:/usr/bin"}, capture_output=True, text=True, check=True)
+    cj1 = json.loads(cl1.stdout)
+    assert cj1["ok"] is True and cj1["command"] == "clean" and cj1["removed"] is True and cj1["output_dir"] == str(proj / "build")
+    cl2 = subprocess.run([str(launcher), "clean", "--json"], cwd=proj, env=no_py_env, capture_output=True, text=True, check=True)
+    cj2 = json.loads(cl2.stdout)
+    assert cj2["ok"] is True and cj2["removed"] is False
