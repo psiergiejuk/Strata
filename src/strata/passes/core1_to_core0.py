@@ -21,6 +21,7 @@ from strata.backend.x86_64 import (
     encode_sar_cl,
     encode_sar_imm,
     encode_avx2_add_ymm0,
+    encode_avx2_axpy_i64,
     encode_avx2_broadcast_ymm2,
     encode_avx2_cmp_ymm,
     encode_avx2_hsum_ymm0_to_rax,
@@ -179,6 +180,8 @@ def _inst_size(inst: dict[str, Any]) -> int:
         return len(encode_avx2_hsum_ymm0_to_rax())
     if kind == "Avx2ZeroUpper":
         return len(encode_avx2_zeroupper())
+    if kind == "Avx2AxpyI64":
+        return len(encode_avx2_axpy_i64())
     if kind == "MovToXmm":
         return len(encode_mov_to_xmm(inst["xmm"], inst["src"]))
     if kind == "MovFromXmm":
@@ -422,6 +425,9 @@ def lower(ir: dict[str, Any], *, target: str = "linux-x86_64") -> dict[str, Any]
         elif kind == "Avx2ZeroUpper":
             raw = encode_avx2_zeroupper()
             mnemonic = "vzeroupper"
+        elif kind == "Avx2AxpyI64":
+            raw = encode_avx2_axpy_i64()
+            mnemonic = "avx2_axpy_i64 [r8], [r9], r10, r11"
         elif kind == "MovToXmm":
             raw = encode_mov_to_xmm(inst["xmm"], inst["src"])
             mnemonic = f"movq xmm{inst['xmm']}, {inst['src']}"

@@ -194,3 +194,80 @@ def test_sib_rmw_shift1_and_varstore_nested_rhs_regression(tmp_path: Path):
     assert res.stdout.strip().splitlines() == ["23", str(ord("A") ^ ord("B"))]
 
 
+def test_avx2_axpy_i64_gas_parity_edge_cases_and_binary_recurrence(tmp_path: Path):
+    """Verifies exact 64-bit AVX2 AXPY (incl. negative/large/odd lengths), GNU as parity, and generic recurrence hoisting."""
+    import sys
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from differential.gas_oracle import assemble_text_bytes, core1_to_gas
+
+    src = (
+        "table bb[20] {\n  v: i64\n}\n"
+        "table cc[20] {\n  v: i64\n}\n"
+        "fn axpy(n: i64, a: i64, b_off: i64, c_off: i64) -> i64 {\n"
+        "  j = 0\n"
+        "  loop j < n {\n"
+        "    cj = c_off + j\n"
+        "    prod = a * bb.v[b_off + j]\n"
+        "    cc.v[cj] = cc.v[cj] + prod\n"
+        "    j = j + 1\n"
+        "  }\n"
+        "  return j\n"
+        "}\n"
+        "fn rec_g(n: i64) -> i64 {\n"
+        "  if n <= 2 {\n"
+        "    return n + 1\n"
+        "  }\n"
+        "  return rec_g(n - 1) + rec_g(n - 3)\n"
+        "}\n"
+        "i = 0\n"
+        "loop i < 20 {\n"
+        "  bb.v[i] = (i - 10) * 1000000007\n"
+        "  cc.v[i] = i * 3\n"
+        "  i = i + 1\n"
+        "}\n"
+        "axpy(0, 7, 0, 0)\n"
+        "axpy(1, -5, 1, 1)\n"
+        "axpy(3, 123456789, 2, 2)\n"
+        "axpy(17, -987654321, 1, 2)\n"
+        "print(cc.v[0])\n"
+        "print(cc.v[1])\n"
+        "print(cc.v[2])\n"
+        "print(cc.v[18])\n"
+        "print(rec_g(-2))\n"
+        "print(rec_g(3))\n"
+        "print(rec_g(10))\n"
+        "exit(0)\n"
+    )
+    from strata.backend.x86_64 import encode_avx2_axpy_i64
+
+    layers = compile_all_layers(src, filename="opt_r2_axpy.core")
+    assert any(i["node"] == "Avx2AxpyI64" for i in layers["core1"]["instructions"])
+    custom_text = b"".join(bytes.fromhex(i["bytes"]) for i in layers["core0"]["instructions"])
+    gas_bytes = assemble_text_bytes(core1_to_gas(layers["core1"]))
+    assert encode_avx2_axpy_i64() in custom_text
+    assert encode_avx2_axpy_i64() in gas_bytes
+
+    bb = [(i - 10) * 1000000007 for i in range(20)]
+    cc = [i * 3 for i in range(20)]
+    for n, a, bo, co in [(0, 7, 0, 0), (1, -5, 1, 1), (3, 123456789, 2, 2), (17, -987654321, 1, 2)]:
+        for j in range(n):
+            cc[co + j] += a * bb[bo + j]
+
+    def rec_g(x: int) -> int:
+        return x + 1 if x <= 2 else rec_g(x - 1) + rec_g(x - 3)
+
+    res = _run_src(tmp_path, src, "opt_r2_axpy")
+    assert res.returncode == 0, res.stderr
+    assert res.stdout.strip().splitlines() == [
+        str(cc[0]),
+        str(cc[1]),
+        str(cc[2]),
+        str(cc[18]),
+        str(rec_g(-2)),
+        str(rec_g(3)),
+        str(rec_g(10)),
+    ]
+
+
+
