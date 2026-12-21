@@ -1557,6 +1557,15 @@ class _Parser:
                 sz_e = self.parse_expr()
                 self.expect("RPAREN")
                 return {"node": "SysShmFreeExpr", "layer": "core4", "ptr": ptr_e, "size": sz_e, "span": dict(ident_tok.span), "tags": ["@no_alloc"]}
+            if ident_tok.value == "__sys_wx_exec" and self.peek().kind == "LPAREN":
+                self.advance()
+                ptr_e = self.parse_expr()
+                self.expect("COMMA")
+                sz_e = self.parse_expr()
+                self.expect("COMMA")
+                arg_e = self.parse_expr()
+                self.expect("RPAREN")
+                return {"node": "SysWxExecExpr", "layer": "core4", "ptr": ptr_e, "size": sz_e, "arg": arg_e, "span": dict(ident_tok.span), "tags": ["@no_alloc"]}
             if ident_tok.value == "__sys_tcp_listen" and self.peek().kind == "LPAREN":
                 self.advance()
                 port_expr = self.parse_expr()

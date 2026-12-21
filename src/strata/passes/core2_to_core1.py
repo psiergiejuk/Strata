@@ -12,6 +12,7 @@ LINUX_X86_64_SYS_READ = 0
 LINUX_X86_64_SYS_WRITE = 1
 LINUX_X86_64_SYS_CLOSE = 3
 LINUX_X86_64_SYS_MMAP = 9
+LINUX_X86_64_SYS_MPROTECT = 10
 LINUX_X86_64_SYS_MUNMAP = 11
 LINUX_X86_64_SYS_ACCESS = 21
 LINUX_X86_64_SYS_NANOSLEEP = 35
@@ -38,6 +39,7 @@ OPEN_MODE_FLAGS: dict[int, int] = {
 OPEN_DEFAULT_PERM = 0o644
 OPEN_EXEC_PERM = 0o755
 PROT_READ_WRITE = 3
+PROT_READ_EXEC = 5
 MAP_PRIVATE_ANONYMOUS = 0x22
 
 # System V AMD64 calling convention argument registers
@@ -79,7 +81,7 @@ def _has_div(expr: dict[str, Any]) -> bool:
 
 def _has_call(expr: dict[str, Any]) -> bool:
     kind = expr["node"]
-    if kind in ("CallExpr", "SoACount", "SoASum", "SoAMin", "SoAMax", "SoAFilterSum", "SysOpen", "SysReadTo", "SysReadBuf", "SysWriteBuf", "SysPathOp", "SysTime", "SysMonotonicNs", "SysSleepMs", "SysUiPresent", "AtomicAdd", "AtomicCas", "AtomicLoad", "AtomicStore", "AtomicFence", "ThreadSpawn", "ThreadJoin", "SysSubprocess", "SysShmAlloc", "SysShmFree", "SysTcpListen", "SysAccept"):
+    if kind in ("CallExpr", "SoACount", "SoASum", "SoAMin", "SoAMax", "SoAFilterSum", "SysOpen", "SysReadTo", "SysReadBuf", "SysWriteBuf", "SysPathOp", "SysTime", "SysMonotonicNs", "SysSleepMs", "SysUiPresent", "AtomicAdd", "AtomicCas", "AtomicLoad", "AtomicStore", "AtomicFence", "ThreadSpawn", "ThreadJoin", "SysSubprocess", "SysShmAlloc", "SysShmFree", "SysWxExec", "SysTcpListen", "SysAccept"):
         return True
     if kind == "LoadByte":
         return _has_call(expr["index"]) or ("base" in expr and _has_call(expr["base"]))
@@ -161,6 +163,10 @@ def _collect_expr_vars(expr: dict[str, Any], out: set[str]) -> None:
     elif kind == "SysShmFree":
         _collect_expr_vars(expr["ptr"], out)
         _collect_expr_vars(expr["size"], out)
+    elif kind == "SysWxExec":
+        _collect_expr_vars(expr["ptr"], out)
+        _collect_expr_vars(expr["size"], out)
+        _collect_expr_vars(expr["arg"], out)
     elif kind == "SysTcpListen":
         _collect_expr_vars(expr["port"], out)
     elif kind == "SysAccept":
@@ -1155,6 +1161,86 @@ def _emit_expr(
                 [
                     {"node": "MovImm", "layer": "core1", "dst": "rax", "value": LINUX_X86_64_SYS_MUNMAP, "span": copy_span(span), "tags": copy_tags(tags)},
                     {"node": "Syscall", "layer": "core1", "span": copy_span(span), "tags": copy_tags(tags)},
+                ]
+            )
+        if target_reg != "rax":
+            instructions.append({"node": "MovReg", "layer": "core1", "dst": target_reg, "src": "rax", "span": copy_span(span), "tags": copy_tags(tags)})
+        return
+
+    if kind == "SysWxExec":
+        # Atomic strict W^X execution: validate page alignment, RW -> RX -> call -> RW (never RWX).
+        _emit_expr(expr["ptr"], "rax", var_regs, 0, instructions, tags, state)
+        instructions.append({"node": "PushReg", "layer": "core1", "reg": "rax", "span": span, "tags": copy_tags(tags)})
+        _emit_expr(expr["size"], "rax", var_regs, 0, instructions, tags, state)
+        instructions.append({"node": "PushReg", "layer": "core1", "reg": "rax", "span": copy_span(span), "tags": copy_tags(tags)})
+        _emit_expr(expr["arg"], "rax", var_regs, 0, instructions, tags, state)
+        instructions.append({"node": "PushReg", "layer": "core1", "reg": "rax", "span": copy_span(span), "tags": copy_tags(tags)})
+        instructions.extend(
+            [
+                {"node": "PopReg", "layer": "core1", "reg": "rdx", "span": copy_span(span), "tags": copy_tags(tags)},
+                {"node": "PopReg", "layer": "core1", "reg": "rsi", "span": copy_span(span), "tags": copy_tags(tags)},
+                {"node": "PopReg", "layer": "core1", "reg": "rdi", "span": copy_span(span), "tags": copy_tags(tags)},
+            ]
+        )
+        if state is not None and state.target == "windows-x86_64":
+            instructions.append({"node": "MovImm", "layer": "core1", "dst": "rax", "value": -1, "span": copy_span(span), "tags": copy_tags(tags)})
+        else:
+            assert state is not None
+            wid = state.next_id()
+            l_fail = f".L_wx_fail_{wid}"
+            l_done = f".L_wx_done_{wid}"
+            instructions.extend(
+                [
+                    {"node": "PushReg", "layer": "core1", "reg": "r12", "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "PushReg", "layer": "core1", "reg": "r13", "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "PushReg", "layer": "core1", "reg": "r14", "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "PushReg", "layer": "core1", "reg": "r15", "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "MovReg", "layer": "core1", "dst": "r12", "src": "rdi", "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "MovReg", "layer": "core1", "dst": "r13", "src": "rsi", "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "MovReg", "layer": "core1", "dst": "r14", "src": "rdx", "span": copy_span(span), "tags": copy_tags(tags)},
+                    # Require ptr > 0, size > 0, page-aligned ptr and size
+                    {"node": "MovImm", "layer": "core1", "dst": "r11", "value": 0, "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "CmpReg", "layer": "core1", "left": "r12", "right": "r11", "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "Jcc", "layer": "core1", "cond": "jle", "target": l_fail, "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "CmpReg", "layer": "core1", "left": "r13", "right": "r11", "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "Jcc", "layer": "core1", "cond": "jle", "target": l_fail, "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "MovReg", "layer": "core1", "dst": "r10", "src": "r12", "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "MovImm", "layer": "core1", "dst": "rax", "value": 4095, "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "AndReg", "layer": "core1", "dst": "r10", "src": "rax", "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "CmpReg", "layer": "core1", "left": "r10", "right": "r11", "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "Jcc", "layer": "core1", "cond": "jne", "target": l_fail, "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "MovReg", "layer": "core1", "dst": "r10", "src": "r13", "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "AndReg", "layer": "core1", "dst": "r10", "src": "rax", "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "CmpReg", "layer": "core1", "left": "r10", "right": "r11", "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "Jcc", "layer": "core1", "cond": "jne", "target": l_fail, "span": copy_span(span), "tags": copy_tags(tags)},
+                    # mprotect(code_ptr, size, PROT_READ | PROT_EXEC)
+                    {"node": "MovReg", "layer": "core1", "dst": "rdi", "src": "r12", "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "MovReg", "layer": "core1", "dst": "rsi", "src": "r13", "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "MovImm", "layer": "core1", "dst": "rdx", "value": PROT_READ_EXEC, "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "MovImm", "layer": "core1", "dst": "rax", "value": LINUX_X86_64_SYS_MPROTECT, "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "Syscall", "layer": "core1", "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "MovImm", "layer": "core1", "dst": "r11", "value": 0, "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "CmpReg", "layer": "core1", "left": "rax", "right": "r11", "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "Jcc", "layer": "core1", "cond": "jne", "target": l_fail, "span": copy_span(span), "tags": copy_tags(tags)},
+                    # Execute native code with arg0 in rdi
+                    {"node": "MovReg", "layer": "core1", "dst": "rdi", "src": "r14", "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "CallReg", "layer": "core1", "reg": "r12", "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "MovReg", "layer": "core1", "dst": "r15", "src": "rax", "span": copy_span(span), "tags": copy_tags(tags)},
+                    # Immediately restore RW (strict W^X)
+                    {"node": "MovReg", "layer": "core1", "dst": "rdi", "src": "r12", "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "MovReg", "layer": "core1", "dst": "rsi", "src": "r13", "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "MovImm", "layer": "core1", "dst": "rdx", "value": PROT_READ_WRITE, "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "MovImm", "layer": "core1", "dst": "rax", "value": LINUX_X86_64_SYS_MPROTECT, "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "Syscall", "layer": "core1", "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "MovReg", "layer": "core1", "dst": "rax", "src": "r15", "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "Jmp", "layer": "core1", "target": l_done, "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "Label", "layer": "core1", "name": l_fail, "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "MovImm", "layer": "core1", "dst": "rax", "value": -1, "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "Label", "layer": "core1", "name": l_done, "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "PopReg", "layer": "core1", "reg": "r15", "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "PopReg", "layer": "core1", "reg": "r14", "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "PopReg", "layer": "core1", "reg": "r13", "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "PopReg", "layer": "core1", "reg": "r12", "span": copy_span(span), "tags": copy_tags(tags)},
                 ]
             )
         if target_reg != "rax":
