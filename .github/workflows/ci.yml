@@ -24,6 +24,20 @@ jobs:
           pip install pytest
           pip install -e .
 
+      - name: Bootstrap 7-binary zero-Python native toolchain & smoke test
+        run: |
+          make bootstrap
+          ./build/strata --version
+          ./build/strata -v
+          ./build/strata doc examples/telemetry_engine.core > /dev/null
+          ./build/strata test --native examples/testing_demo.core
+          mkdir -p dist/ci
+          ./build/strata build --native --protect examples/hello.core -o dist/ci/hello_prot
+          ./dist/ci/hello_prot | grep -qx "Hello, STRATA!"
+          ! grep -aFq "Hello, STRATA!" dist/ci/hello_prot
+          ./build/strata build --native --protect --target windows-x86_64 examples/hello.core -o dist/ci/hello_s2_prot.exe
+          ! grep -aFq "Hello, STRATA!" dist/ci/hello_s2_prot.exe
+
       - name: Run full STRATA test suite (unit, boundaries, golden, E2E ELF64/PE64/SUEF, Stage 2 zero-Python toolchain)
         run: pytest -v
 
@@ -37,20 +51,6 @@ jobs:
           ./strata test --json examples/testing_demo.core
           ./strata test --json examples/ipc_demo.core
           ./strata xray --json examples/table_simd.core
-
-      - name: Bootstrap 5-binary zero-Python native toolchain & smoke test
-        run: |
-          make bootstrap
-          ./build/strata --version
-          ./build/strata -v
-          ./build/strata doc examples/telemetry_engine.core > /dev/null
-          ./build/strata test --native examples/testing_demo.core
-          mkdir -p dist/ci
-          ./build/strata build --native --protect examples/hello.core -o dist/ci/hello_prot
-          ./dist/ci/hello_prot | grep -qx "Hello, STRATA!"
-          ! grep -aFq "Hello, STRATA!" dist/ci/hello_prot
-          ./build/strata build --native --protect --target windows-x86_64 examples/hello.core -o dist/ci/hello_s2_prot.exe
-          ! grep -aFq "Hello, STRATA!" dist/ci/hello_s2_prot.exe
 
       - name: Upload Stage 2 protected PE32+ for Windows verification
         uses: actions/upload-artifact@v4
