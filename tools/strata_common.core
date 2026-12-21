@@ -126,3 +126,92 @@ pub fn j_basename(path: []u8) {
         i += 1
     }
 }
+
+@no_alloc
+pub fn puts(fd: i64, s: []u8) -> i64 = write_all(fd, sys.slice_ptr(s), s.len)
+
+@no_alloc
+pub fn cstr_len(ptr: i64) -> i64 {
+    n = 0
+    loop rd_u8(ptr + n) != 0 { n += 1 }
+    return n
+}
+
+@no_alloc
+pub fn cstr_eq(ptr: i64, lit: []u8) -> i64 {
+    for i in 0..lit.len {
+        if rd_u8(ptr + i) != lit[i] { return 0 }
+    }
+    if rd_u8(ptr + lit.len) == 0 { return 1 }
+    return 0
+}
+
+@no_alloc
+pub fn cstr_ends_with(ptr: i64, suf: []u8) -> i64 {
+    n = cstr_len(ptr)
+    if n < suf.len { return 0 }
+    off = n - suf.len
+    for i in 0..suf.len {
+        if rd_u8(ptr + off + i) != suf[i] { return 0 }
+    }
+    return 1
+}
+
+@no_alloc
+pub fn wait_rc(raw_status: i64) -> i64 {
+    sig = raw_status & 127
+    if sig != 0 { return 128 + sig }
+    return (raw_status >> 8) & 255
+}
+
+buf _ch_hex[24]
+
+@no_alloc
+pub fn j_hex_u64(v: i64, min_width: i64) {
+    tmp = v
+    nd = 0
+    if tmp == 0 {
+        _ch_hex[0] = 48
+        nd = 1
+    }
+    loop tmp > 0 {
+        d = tmp & 15
+        _ch_hex[nd] = hex_nibble(d)
+        nd += 1
+        tmp = tmp >> 4
+    }
+    w = min_width
+    loop nd < w {
+        j_ch(48)
+        w -= 1
+    }
+    k = nd - 1
+    loop k >= 0 {
+        j_ch(_ch_hex[k])
+        k -= 1
+    }
+}
+
+@no_alloc
+pub fn j_cstr_basename(ptr: i64) {
+    n = cstr_len(ptr)
+    last = 0
+    for i in 0..n {
+        if rd_u8(ptr + i) == 47 { last = i + 1 }
+    }
+    for i in last..n {
+        j_ch_escaped(rd_u8(ptr + i))
+    }
+}
+
+@no_alloc
+pub fn j_buf_span(base: i64, start_pos: i64, end_pos: i64, max_chars: i64) {
+    cnt = 0
+    i = start_pos
+    loop i < end_pos {
+        if max_chars > 0 and cnt >= max_chars { break }
+        j_ch(rd_u8(base + i))
+        cnt += 1
+        i += 1
+    }
+}

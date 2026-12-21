@@ -12,22 +12,6 @@ import std.atomic
 import std.sys
 import strata_common
 
-@target(linux)
-@arch(x86_64)
-core1 fn _kill(pid: i64, sig: i64) -> i64 clobbers(rax, rcx, r11) {
-    rax = 62
-    syscall
-    ret
-}
-
-@target(linux)
-@arch(x86_64)
-core1 fn _nanosleep(req_ptr: i64, rem_ptr: i64) -> i64 clobbers(rax, rcx, r11) {
-    rax = 35
-    syscall
-    ret
-}
-
 @no_alloc
 fn rd_u64(addr: i64) -> i64 = atomic.load(addr)
 
@@ -123,13 +107,7 @@ fn _intern_str(s: []u8) -> i64 {
 }
 
 @no_alloc
-fn _cstr_eq(ptr: i64, lit: []u8) -> i64 {
-    for i in 0..lit.len {
-        if strata_common.rd_u8(ptr + i) != lit[i] { return 0 }
-    }
-    if strata_common.rd_u8(ptr + lit.len) == 0 { return 1 }
-    return 0
-}
+fn _cstr_eq(ptr: i64, lit: []u8) -> i64 = strata_common.cstr_eq(ptr, lit)
 
 @no_alloc
 fn _parse_cstr_int(ptr: i64) -> i64 {
@@ -146,10 +124,7 @@ fn _parse_cstr_int(ptr: i64) -> i64 {
 fn _rd_u32_ws(off: i64) -> i64 = _wait_st[off] | (_wait_st[off + 1] << 8) | (_wait_st[off + 2] << 16) | (_wait_st[off + 3] << 24)
 
 @no_alloc
-fn _wait_rc(st: i64) -> i64 {
-    if (st & 127) == 0 { return (st >> 8) & 255 }
-    return 128 + (st & 127)
-}
+fn _wait_rc(st: i64) -> i64 = strata_common.wait_rc(st)
 
 @no_alloc
 fn _wr_ts_5ms() {
@@ -208,10 +183,10 @@ fn _run_with_timeout(exe_ptr: i64, argv_mem: i64, envp_ptr: i64, devnull_ptr: i6
             return 1
         }
         if r < 0 { return 1 }
-        _nanosleep(ts_ptr, 0)
+        sys.nanosleep(ts_ptr, 0)
         elapsed += 5
     }
-    _kill(pid, 9)
+    sys.kill(pid, 9)
     sys.wait4(pid, ws_ptr, 0, 0)
     return 2
 }
@@ -251,7 +226,7 @@ fn _add_site(pos: i64, orig_len: i64, mut_code: i64, kind: i64, line: i64, col: 
 }
 
 @no_alloc
-fn _puts(fd: i64, s: []u8) -> i64 = strata_common.write_all(fd, sys.slice_ptr(s), s.len)
+fn _puts(fd: i64, s: []u8) -> i64 = strata_common.puts(fd, s)
 
 @no_alloc
 fn _j_orig(mc: i64) {

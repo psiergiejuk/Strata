@@ -1,0 +1,89 @@
+//! STRATA Standard Library: json_scan
+//! Zero-libc, zero-heap JSON field scanner complementing `std.json` writer.
+//! Scans flat or nested JSON buffers for keys, integers, booleans, and string spans.
+
+import std.atomic
+
+@no_alloc
+fn _b(base: i64, idx: i64) -> i64 {
+    addr = base + idx
+    aligned = addr & -8
+    shift = (addr & 7) * 8
+    return (atomic.load(aligned) >> shift) & 255
+}
+
+@no_alloc
+fn find_key(base: i64, blen: i64, key: []u8, start_pos: i64) -> i64 {
+    klen = key.len
+    i = start_pos
+    loop i + klen + 2 < blen {
+        if _b(base, i) == 34 {
+            matched = 1
+            for k in 0..klen {
+                if _b(base, i + 1 + k) != key[k] {
+                    matched = 0
+                    break
+                }
+            }
+            if matched == 1 and _b(base, i + 1 + klen) == 34 {
+                return i
+            }
+        }
+        i += 1
+    }
+    return -1
+}
+
+@no_alloc
+fn _after_colon(base: i64, blen: i64, pos: i64) -> i64 {
+    j = pos
+    loop j < blen {
+        c = _b(base, j)
+        if c != 32 and c != 9 and c != 58 { break }
+        j += 1
+    }
+    return j
+}
+
+@no_alloc
+fn extract_int(base: i64, blen: i64, key: []u8, start_pos: i64) -> i64 {
+    kp = find_key(base, blen, key, start_pos)
+    if kp < 0 { return -1 }
+    j = _after_colon(base, blen, kp + key.len + 2)
+    val = 0
+    digits = 0
+    loop j < blen {
+        c = _b(base, j)
+        if c < 48 or c > 57 { break }
+        val = val * 10 + (c - 48)
+        digits += 1
+        j += 1
+    }
+    if digits > 0 { return val }
+    return -1
+}
+
+@no_alloc
+fn extract_bool(base: i64, blen: i64, key: []u8, start_pos: i64) -> i64 {
+    kp = find_key(base, blen, key, start_pos)
+    if kp < 0 { return 0 }
+    j = _after_colon(base, blen, kp + key.len + 2)
+    if j < blen and _b(base, j) == 116 { return 1 }
+    return 0
+}
+
+@no_alloc
+fn str_val_start(base: i64, blen: i64, key: []u8, start_pos: i64) -> i64 {
+    kp = find_key(base, blen, key, start_pos)
+    if kp < 0 { return -1 }
+    j = _after_colon(base, blen, kp + key.len + 2)
+    if j < blen and _b(base, j) == 34 { return j + 1 }
+    return -1
+}
+
+@no_alloc
+fn str_val_end(base: i64, blen: i64, val_start: i64) -> i64 {
+    j = val_start
+    loop j < blen and _b(base, j) != 34 { j += 1 }
+    return j
+}

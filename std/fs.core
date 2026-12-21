@@ -1,0 +1,199 @@
+//! STRATA Standard Library: fs
+//! Zero-libc, zero-heap filesystem inspection and recursive operations (Linux x86-64).
+//! Uses `lstat(2)` so directory traversal and `rm_rf` never follow symlinks.
+
+import std.atomic
+import std.sys
+
+buf _fs_stat[144]
+buf _fs_dents[8192]
+buf _fs_path[4096]
+buf _fs_dirs[32768]
+table _fs_stk[64] {
+    off: i64
+    len: i64
+    visited: i64
+}
+
+@no_alloc
+fn rd_u8(addr: i64) -> i64 {
+    aligned = addr & -8
+    shift = (addr & 7) * 8
+    w = atomic.load(aligned)
+    return (w >> shift) & 255
+}
+
+@no_alloc
+fn rd_u16(addr: i64) -> i64 = rd_u8(addr) | (rd_u8(addr + 1) << 8)
+
+@no_alloc
+fn rd_u32(addr: i64) -> i64 = rd_u8(addr) | (rd_u8(addr + 1) << 8) | (rd_u8(addr + 2) << 16) | (rd_u8(addr + 3) << 24)
+
+@no_alloc
+fn stat_mode(path_ptr: i64) -> i64 {
+    sl = _fs_stat[0..144]
+    if sys.lstat(path_ptr, sys.slice_ptr(sl)) < 0 { return -1 }
+    return rd_u32(sys.slice_ptr(sl) + 24)
+}
+
+@no_alloc
+fn exists(path_ptr: i64) -> i64 {
+    if stat_mode(path_ptr) >= 0 { return 1 }
+    return 0
+}
+
+@no_alloc
+fn is_dir(path_ptr: i64) -> i64 {
+    m = stat_mode(path_ptr)
+    if m < 0 { return 0 }
+    if (m & 61440) == 16384 { return 1 }
+    return 0
+}
+
+@no_alloc
+fn is_reg(path_ptr: i64) -> i64 {
+    m = stat_mode(path_ptr)
+    if m < 0 { return 0 }
+    if (m & 61440) == 32768 { return 1 }
+    return 0
+}
+
+@no_alloc
+fn is_symlink(path_ptr: i64) -> i64 {
+    m = stat_mode(path_ptr)
+    if m < 0 { return 0 }
+    if (m & 61440) == 40960 { return 1 }
+    return 0
+}
+
+@no_alloc
+fn file_size(path_ptr: i64) -> i64 {
+    sl = _fs_stat[0..144]
+    st_ptr = sys.slice_ptr(sl)
+    if sys.lstat(path_ptr, st_ptr) < 0 { return -1 }
+    return atomic.load(st_ptr + 48)
+}
+
+@no_alloc
+fn mkdir_p(path_ptr: i64, mode: i64) -> i64 {
+    p = 0
+    loop p < 4090 {
+        c = rd_u8(path_ptr + p)
+        if c == 0 { break }
+        if c == 47 and p > 0 {
+            _fs_path[p] = 0
+            psl = _fs_path[0..4096]
+            sys.mkdir(sys.slice_ptr(psl), mode)
+        }
+        _fs_path[p] = c
+        p += 1
+    }
+    if p == 0 { return -1 }
+    _fs_path[p] = 0
+    psl = _fs_path[0..4096]
+    r = sys.mkdir(sys.slice_ptr(psl), mode)
+    if r == 0 { return 0 }
+    if is_dir(sys.slice_ptr(psl)) == 1 { return 0 }
+    return r
+}
+
+/// Recursively removes a file, symlink, or directory tree without invoking `/bin/rm`.
+/// Uses `lstat(2)` so symlinks are unlinked directly without descending into their targets.
+@no_alloc
+fn rm_rf(path_ptr: i64) -> i64 {
+    m = stat_mode(path_ptr)
+    if m < 0 { return 0 }
+    if (m & 61440) != 16384 {
+        return sys.unlink(path_ptr)
+    }
+
+    plen = 0
+    loop plen < 4090 and rd_u8(path_ptr + plen) != 0 {
+        _fs_dirs[plen] = rd_u8(path_ptr + plen)
+        plen += 1
+    }
+    if plen == 0 { return -1 }
+
+    dpos = plen
+    sp = 1
+    _fs_stk.off[0] = 0
+    _fs_stk.len[0] = plen
+    _fs_stk.visited[0] = 0
+
+    dent_sl = _fs_dents[0..8192]
+    dent_ptr = sys.slice_ptr(dent_sl)
+
+    loop sp > 0 {
+        top = sp - 1
+        coff = _fs_stk.off[top]
+        clen = _fs_stk.len[top]
+        vis = _fs_stk.visited[top]
+
+        for k in 0..clen {
+            _fs_path[k] = _fs_dirs[coff + k]
+        }
+        _fs_path[clen] = 0
+        psl = _fs_path[0..4096]
+        cur_p = sys.slice_ptr(psl)
+
+        if vis == 1 {
+            if sys.rmdir(cur_p) < 0 { return -1 }
+            sp -= 1
+            continue
+        }
+
+        _fs_stk.visited[top] = 1
+        dfd = sys.open(cur_p, 0, 0)
+        if dfd < 0 { return -1 }
+        loop 1 == 1 {
+            nr = sys.getdents64(dfd, dent_ptr, 8192)
+            if nr <= 0 { break }
+            dp = 0
+            loop dp < nr {
+                reclen = rd_u16(dent_ptr + dp + 16)
+                if reclen <= 0 { break }
+                nptr = dent_ptr + dp + 19
+                nlen = 0
+                loop rd_u8(nptr + nlen) != 0 { nlen += 1 }
+                skip = 0
+                if nlen == 1 and rd_u8(nptr) == 46 { skip = 1 }
+                if nlen == 2 and rd_u8(nptr) == 46 and rd_u8(nptr + 1) == 46 { skip = 1 }
+                if skip == 0 {
+                    cp = clen
+                    for k in 0..clen { _fs_path[k] = _fs_dirs[coff + k] }
+                    if cp > 0 and _fs_path[cp - 1] != 47 {
+                        _fs_path[cp] = 47
+                        cp += 1
+                    }
+                    for k in 0..nlen {
+                        if cp < 4090 {
+                            _fs_path[cp] = rd_u8(nptr + k)
+                            cp += 1
+                        }
+                    }
+                    _fs_path[cp] = 0
+                    cm = stat_mode(cur_p)
+                    if cm >= 0 and (cm & 61440) == 16384 {
+                        if sp >= 64 or dpos + cp >= 32760 {
+                            sys.close(dfd)
+                            return -1
+                        }
+                        no = dpos
+                        for k in 0..cp { _fs_dirs[no + k] = _fs_path[k] }
+                        dpos = no + cp
+                        _fs_stk.off[sp] = no
+                        _fs_stk.len[sp] = cp
+                        _fs_stk.visited[sp] = 0
+                        sp += 1
+                    }
+                    if cm >= 0 and (cm & 61440) != 16384 {
+                        sys.unlink(cur_p)
+                    }
+                }
+                dp += reclen
+            }
+        }
+        sys.close(dfd)
+    }
+    return 0
+}

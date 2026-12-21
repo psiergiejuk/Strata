@@ -8,8 +8,11 @@
 //! Set STRATA_PYTHON=1 to force Stage 0 Python CLI on any command.
 
 import std.atomic
+import std.fs
+import std.json_scan
 import std.sha256
 import std.sys
+import std.toml
 import strata_common
 
 # ---------------------------------------------------------------------------
@@ -22,14 +25,6 @@ fn rd_u64(addr: i64) -> i64 = atomic.load(addr)
 # ---------------------------------------------------------------------------
 # Static buffers & string pool (zero heap)
 # ---------------------------------------------------------------------------
-
-@target(linux)
-@arch(x86_64)
-core1 fn _getcwd(buf_ptr: i64, size: i64) -> i64 clobbers(rax, rcx, r11) {
-    rax = 79
-    syscall
-    ret
-}
 
 buf _pool[65536]
 buf _cwd[4096]
@@ -154,36 +149,16 @@ fn _intern_join(dir_ptr: i64, name: []u8) -> i64 {
 }
 
 @no_alloc
-fn _puts(fd: i64, s: []u8) -> i64 = strata_common.write_all(fd, sys.slice_ptr(s), s.len)
+fn _puts(fd: i64, s: []u8) -> i64 = strata_common.puts(fd, s)
 
 @no_alloc
-fn _cstr_len(ptr: i64) -> i64 {
-    i = 0
-    loop i < 8192 {
-        if strata_common.rd_u8(ptr + i) == 0 { return i }
-        i += 1
-    }
-    return i
-}
+fn _cstr_len(ptr: i64) -> i64 = strata_common.cstr_len(ptr)
 
 @no_alloc
-fn _cstr_eq(ptr: i64, lit: []u8) -> i64 {
-    for i in 0..lit.len {
-        if strata_common.rd_u8(ptr + i) != lit[i] { return 0 }
-    }
-    if strata_common.rd_u8(ptr + lit.len) == 0 { return 1 }
-    return 0
-}
+fn _cstr_eq(ptr: i64, lit: []u8) -> i64 = strata_common.cstr_eq(ptr, lit)
 
 @no_alloc
-fn _cstr_ends_with(ptr: i64, suf: []u8) -> i64 {
-    n = _cstr_len(ptr)
-    if n < suf.len { return 0 }
-    for i in 0..suf.len {
-        if strata_common.rd_u8(ptr + n - suf.len + i) != suf[i] { return 0 }
-    }
-    return 1
-}
+fn _cstr_ends_with(ptr: i64, suf: []u8) -> i64 = strata_common.cstr_ends_with(ptr, suf)
 
 @no_alloc
 fn _env_is_one(envp_ptr: i64, name: []u8) -> i64 {
@@ -218,11 +193,7 @@ fn _write_file_simple(path_ptr: i64, content: []u8) -> i64 {
 }
 
 @no_alloc
-fn _wait_rc(raw_status: i64) -> i64 {
-    sig = raw_status & 127
-    if sig == 0 { return (raw_status >> 8) & 255 }
-    return 128 + sig
-}
+fn _wait_rc(raw_status: i64) -> i64 = strata_common.wait_rc(raw_status)
 
 @no_alloc
 fn _align8_pool() {
@@ -535,148 +506,38 @@ fn _count_pass_lines() -> i64 {
 }
 
 @no_alloc
+fn _cap_ptr() -> i64 {
+    sl = _pipe_buf[0..16384]
+    return sys.slice_ptr(sl)
+}
+
+@no_alloc
 fn _j_cap_str_field(key: []u8, start_pos: i64, max_chars: i64) -> i64 {
-    klen = key.len
-    i = start_pos
-    loop i + klen + 4 < g_cap_len {
-        if _pipe_buf[i] == 34 {
-            matched = 1
-            for k in 0..klen {
-                if _pipe_buf[i + 1 + k] != key[k] {
-                    matched = 0
-                    break
-                }
-            }
-            if matched == 1 and _pipe_buf[i + 1 + klen] == 34 {
-                j = i + 2 + klen
-                loop j < g_cap_len and (_pipe_buf[j] == 32 or _pipe_buf[j] == 9 or _pipe_buf[j] == 58) {
-                    j += 1
-                }
-                if j < g_cap_len and _pipe_buf[j] == 34 {
-                    j += 1
-                    vs = j
-                    cnt = 0
-                    loop j < g_cap_len and _pipe_buf[j] != 34 {
-                        if max_chars <= 0 or cnt < max_chars {
-                            strata_common.j_ch(_pipe_buf[j])
-                            cnt += 1
-                        }
-                        j += 1
-                    }
-                    return j + 1
-                }
-            }
-        }
-        i += 1
-    }
-    return -1
+    base = _cap_ptr()
+    vs = json_scan.str_val_start(base, g_cap_len, key, start_pos)
+    if vs < 0 { return -1 }
+    ve = json_scan.str_val_end(base, g_cap_len, vs)
+    strata_common.j_buf_span(base, vs, ve, max_chars)
+    return ve + 1
 }
 
 @no_alloc
-fn _cap_int_after(key: []u8, start_pos: i64) -> i64 {
-    klen = key.len
-    i = start_pos
-    loop i + klen + 4 < g_cap_len {
-        if _pipe_buf[i] == 34 {
-            matched = 1
-            for k in 0..klen {
-                if _pipe_buf[i + 1 + k] != key[k] {
-                    matched = 0
-                    break
-                }
-            }
-            if matched == 1 and _pipe_buf[i + 1 + klen] == 34 {
-                j = i + 2 + klen
-                loop j < g_cap_len and (_pipe_buf[j] == 32 or _pipe_buf[j] == 9 or _pipe_buf[j] == 58) {
-                    j += 1
-                }
-                val = 0
-                digits = 0
-                loop j < g_cap_len and _pipe_buf[j] >= 48 and _pipe_buf[j] <= 57 {
-                    val = val * 10 + (_pipe_buf[j] - 48)
-                    digits += 1
-                    j += 1
-                }
-                if digits > 0 { return val }
-                return -1
-            }
-        }
-        i += 1
-    }
-    return -1
-}
+fn _cap_int_after(key: []u8, start_pos: i64) -> i64 = json_scan.extract_int(_cap_ptr(), g_cap_len, key, start_pos)
 
 @no_alloc
-fn _cap_find_key(key: []u8, start_pos: i64) -> i64 {
-    klen = key.len
-    i = start_pos
-    loop i + klen + 2 < g_cap_len {
-        if _pipe_buf[i] == 34 {
-            matched = 1
-            for k in 0..klen {
-                if _pipe_buf[i + 1 + k] != key[k] {
-                    matched = 0
-                    break
-                }
-            }
-            if matched == 1 and _pipe_buf[i + 1 + klen] == 34 {
-                return i
-            }
-        }
-        i += 1
-    }
-    return -1
-}
+fn _cap_find_key(key: []u8, start_pos: i64) -> i64 = json_scan.find_key(_cap_ptr(), g_cap_len, key, start_pos)
 
 @no_alloc
-fn _cap_bool_after(key: []u8, start_pos: i64) -> i64 {
-    kp = _cap_find_key(key, start_pos)
-    if kp < 0 { return 0 }
-    j = kp + key.len + 2
-    loop j < g_cap_len and (_pipe_buf[j] == 32 or _pipe_buf[j] == 9 or _pipe_buf[j] == 58) { j += 1 }
-    if j < g_cap_len and _pipe_buf[j] == 116 { return 1 }
-    return 0
-}
+fn _cap_bool_after(key: []u8, start_pos: i64) -> i64 = json_scan.extract_bool(_cap_ptr(), g_cap_len, key, start_pos)
 
 @no_alloc
 fn _j_hex_u64(v: i64, min_width: i64) {
-    tmp = v
-    nd = 0
-    if tmp == 0 {
-        _st_digits[0] = 48
-        nd = 1
-    }
-    loop tmp > 0 {
-        d = tmp & 15
-        if d < 10 { _st_digits[nd] = 48 + d }
-        if d >= 10 { _st_digits[nd] = 87 + d }
-        nd += 1
-        tmp = tmp >> 4
-    }
-    loop nd < min_width {
-        strata_common.j_ch(48)
-        min_width -= 1
-    }
-    k = nd - 1
-    loop k >= 0 {
-        strata_common.j_ch(_st_digits[k])
-        k -= 1
-    }
+    strata_common.j_hex_u64(v, min_width)
 }
 
 @no_alloc
 fn _j_cstr_basename(ptr: i64) {
-    last_sl = -1
-    n = 0
-    loop strata_common.rd_u8(ptr + n) != 0 {
-        if strata_common.rd_u8(ptr + n) == 47 { last_sl = n }
-        n += 1
-    }
-    i = last_sl + 1
-    loop i < n {
-        strata_common.j_ch_escaped(strata_common.rd_u8(ptr + i))
-        i += 1
-    }
+    strata_common.j_cstr_basename(ptr)
 }
 
 @no_alloc
@@ -731,11 +592,8 @@ fn _exec_python(argc: i64, argv_ptr: i64, envp_ptr: i64) -> i64 {
 
 @no_alloc
 fn _toml_match_key(a: i64, b: i64, key: []u8) -> i64 {
-    if b - a != key.len { return 0 }
-    for i in 0..key.len {
-        if _toml[a + i] != key[i] { return 0 }
-    }
-    return 1
+    sl = _toml[0..16384]
+    return toml.match_key(sys.slice_ptr(sl), a, b, key)
 }
 
 @no_alloc
@@ -921,8 +779,6 @@ fl_dbg = _intern_str("-g")
 fl_prot = _intern_str("--protect")
 fl_win = _intern_str("--windows")
 fl_pack = _intern_str("pack")
-fl_rm = _intern_str("/bin/rm")
-fl_rf = _intern_str("-rf")
 fl_cmd = _intern_str(cmd)
 use_native_env = _env_is_one(envp_ptr, "STRATA_NATIVE")
 
@@ -939,7 +795,7 @@ if argc == 2 {
         _puts(1, "    \"struct_sroa\": true,\n    \"enums\": true,\n    \"result_type\": true,\n    \"try_operator\": true,\n    \"must_use_result\": true,\n    \"debug_error_return_trace\": true,\n    \"xray_error_flow\": true,\n    \"table_soa\": true,\n    \"table_aos\": true,\n    \"simd_avx2\": true,\n    \"soa_min_max\": true,\n    \"soa_fusion\": true,\n    \"slices_u8\": true,\n    \"defer\": true,\n    \"string_interpolation\": true,\n")
         _puts(1, "    \"effect_no_alloc\": true,\n    \"effect_no_io\": true,\n    \"effect_no_syscall\": true,\n    \"effect_pure\": true,\n    \"compile_time_tests_and_mocks\": true,\n    \"doc_comments_and_doctests\": true,\n    \"inline_core1_asm\": true,\n    \"generics\": false,\n    \"option_type\": true,\n    \"project_manifest_toml\": true,\n    \"package_dependencies_toml\": true,\n    \"target_conditional_compilation\": true,\n    \"extern_dll_imports\": true,\n")
         _puts(1, "    \"resource_must_close\": true,\n    \"modulo_operator\": true,\n    \"if_expressions\": true,\n    \"print_expr_interpolation\": true,\n    \"implicit_exit_zero\": true,\n    \"native_wx_repl\": true,\n    \"sys_wx_exec\": true,\n    \"tuples\": false,\n    \"closures\": false,\n    \"async_await\": false,\n    \"garbage_collector\": false,\n    \"implicit_malloc\": false\n  },\n")
-        _puts(1, "  \"stdlib\": [\n    \"std.arena\",\n    \"std.atomic\",\n    \"std.collections\",\n    \"std.crypto\",\n    \"std.datetime\",\n    \"std.dict\",\n    \"std.file\",\n    \"std.ipc\",\n    \"std.json\",\n    \"std.list\",\n    \"std.math\",\n    \"std.net\",\n    \"std.os\",\n    \"std.path\",\n    \"std.process\",\n    \"std.re\",\n    \"std.sha256\",\n    \"std.string\",\n    \"std.sys\",\n    \"std.time\",\n    \"std.ui\",\n    \"std.wayland\"\n  ]\n}\n")
+        _puts(1, "  \"stdlib\": [\n    \"std.arena\",\n    \"std.atomic\",\n    \"std.collections\",\n    \"std.crypto\",\n    \"std.datetime\",\n    \"std.dict\",\n    \"std.file\",\n    \"std.fs\",\n    \"std.ipc\",\n    \"std.json\",\n    \"std.json_scan\",\n    \"std.list\",\n    \"std.math\",\n    \"std.net\",\n    \"std.os\",\n    \"std.path\",\n    \"std.process\",\n    \"std.re\",\n    \"std.sha256\",\n    \"std.string\",\n    \"std.sync\",\n    \"std.sys\",\n    \"std.time\",\n    \"std.toml\",\n    \"std.ui\",\n    \"std.wayland\"\n  ]\n}\n")
         exit(0)
     }
 }
@@ -1362,7 +1218,7 @@ if strata_common.str_eq(cmd, "inspect") == 1 and sys.access(exec_bin, 1) == 0 {
         }
         rc = _spawn_capture_stdout(exec_bin, av, envp_ptr)
         if rc != 0 {
-            strata_common.write_all(2, sys.slice_ptr(_pipe_buf[0..16384]), g_cap_len)
+            strata_common.write_all(2, _cap_ptr(), g_cap_len)
             exit(rc)
         }
         total_sz = _cap_int_after("total_size", 0)
@@ -1445,7 +1301,7 @@ if is_sign_cmd == 1 and sys.access(pack_bin, 1) == 0 {
         rc = _spawn_capture_all(pack_bin, av, envp_ptr)
         if is_verify_sig == 0 {
             if rc != 0 {
-                strata_common.write_all(2, sys.slice_ptr(_pipe_buf[0..16384]), g_cap_len)
+                strata_common.write_all(2, _cap_ptr(), g_cap_len)
                 exit(rc)
             }
             strata_common.j_reset()
@@ -1626,19 +1482,22 @@ if strata_common.str_eq(cmd, "clean") == 1 {
             exit(1)
         }
         removed = 0
-        if sys.access(od_ptr, 0) == 0 {
-            _align8_pool()
-            av = _pool_cur()
-            _wr_u64_pool(fl_rm)
-            _wr_u64_pool(fl_rf)
-            _wr_u64_pool(od_ptr)
-            _wr_u64_pool(0)
-            rc = _spawn_argv(fl_rm, av, envp_ptr)
-            if rc != 0 { exit(rc) }
+        if fs.exists(od_ptr) == 1 {
+            if fs.rm_rf(od_ptr) < 0 {
+                if cl_json == 1 {
+                    strata_common.j_reset()
+                    strata_common.j_str("{\n  \"schema_version\": \"1.0\",\n  \"ok\": false,\n  \"command\": \"clean\",\n  \"error\": \"failed to remove output_dir\"\n}\n")
+                    strata_common.j_flush(1)
+                }
+                if cl_json == 0 {
+                    _puts(2, "error: failed to remove output_dir\n")
+                }
+                exit(1)
+            }
             removed = 1
         }
         cwd_sl = _cwd[0..4096]
-        cwd_n = _getcwd(sys.slice_ptr(cwd_sl), 4096)
+        cwd_n = sys.getcwd(sys.slice_ptr(cwd_sl), 4096)
         clen = 0
         if cwd_n > 0 {
             loop clen < 4096 and _cwd[clen] != 0 { clen += 1 }
