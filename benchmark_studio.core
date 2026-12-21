@@ -1,0 +1,142 @@
+# STRATA Benchmark Studio
+# Native UI for running small CPU benchmarks and viewing measured results.
+# Run:  ./strata run examples/benchmark_studio.core
+# Test: ./strata test examples/benchmark_studio.core
+
+import std.ui
+import std.wayland
+import std.time
+
+fn fib(n: i64) -> i64 {
+    if n <= 1 {
+        return n
+    }
+    return fib(n - 1) + fib(n - 2)
+}
+
+fn arithmetic_work(n: i64) -> i64 {
+    acc = 0
+    for i in 0..n {
+        acc = acc + i * 17 + 13
+    }
+    return acc
+}
+
+fn branch_work(n: i64) -> i64 {
+    acc = 0
+    half = n / 2
+    for i in 0..n {
+        if i < half {
+            acc = acc + i + 3
+        } else {
+            acc = acc + i + 7
+        }
+    }
+    return acc
+}
+
+fn run_fib() -> i64 {
+    start = time.monotonic_ns()
+    result = fib(35)
+    elapsed = time.monotonic_ns() - start
+    micros = elapsed / 1000
+    ui.list_add(12, "FIB(35)  {micros} us   result={result}")
+    return micros
+}
+
+fn run_arithmetic() -> i64 {
+    start = time.monotonic_ns()
+    result = arithmetic_work(5000000)
+    elapsed = time.monotonic_ns() - start
+    micros = elapsed / 1000
+    ui.list_add(12, "INTEGER LOOP  {micros} us   checksum={result}")
+    return micros
+}
+
+fn run_branch() -> i64 {
+    start = time.monotonic_ns()
+    result = branch_work(5000000)
+    elapsed = time.monotonic_ns() - start
+    micros = elapsed / 1000
+    ui.list_add(12, "BRANCH LOOP  {micros} us   checksum={result}")
+    return micros
+}
+
+fn run_all() -> i64 {
+    ui.list_add(12, "----- RUN ALL -----")
+    a = run_fib()
+    b = run_arithmetic()
+    c = run_branch()
+    ui.list_add(12, "-------------------")
+    return a + b + c
+}
+
+fn build_app() -> i64 {
+    win = ui.window(900, 650)
+
+    header = ui.vbox(win, 24, 42, 820, 8)
+    ui.label(header, "STRATA / BENCHMARK STUDIO", 820, 34)
+    ui.label(header, "Native benchmark runner  |  monotonic clock  |  checksums prevent dead-code results", 820, 24)
+
+    controls = ui.hbox(win, 24, 142, 42, 12)
+    ui.button(controls, "RUN ALL", 130, 40)
+    ui.button(controls, "FIB 35", 120, 40)
+    ui.button(controls, "INTEGER", 130, 40)
+    ui.button(controls, "BRANCH", 120, 40)
+
+    info = ui.vbox(win, 24, 205, 820, 8)
+    ui.label(info, "BENCHMARK RESULTS", 820, 28)
+    ui.label(info, "Single-run microseconds. Close other heavy applications for cleaner comparisons.", 820, 24)
+    results = ui.list(info, 820, 300)
+    ui.list_add(results, "Ready. Choose a benchmark above.")
+    ui.list_add(results, "FIB(35): recursive calls + stack overhead")
+    ui.list_add(results, "INTEGER LOOP: arithmetic + loop overhead")
+    ui.list_add(results, "BRANCH LOOP: conditional execution + loop overhead")
+
+    footer = ui.vbox(win, 24, 585, 820, 6)
+    ui.label(footer, "STRATA benchmark demo  |  native STRATA workloads", 820, 22)
+
+    ui.layout()
+    return results
+}
+
+test "Benchmark Studio UI creates expected controls and stays inside window" {
+    results = build_app()
+    assert(ui.widget_count() == 15)
+    assert(ui.assert_in_bounds() == 1)
+    assert(ui.assert_no_overlap() == 1)
+    assert(ui.list_count(results) == 4)
+}
+
+test "Benchmark workloads return correct reference values" {
+    assert(fib(10) == 55)
+    assert(arithmetic_work(100) == 85450)
+    assert(branch_work(10) == 95)
+}
+
+results = build_app()
+ui.render()
+if ui.open("STRATA Benchmark Studio") == 0 {
+    loop ui.is_open() == 1 {
+        ev = ui.poll_event()
+        if ev == 5 {
+            run_all()
+            ui.redraw()
+        }
+        if ev == 6 {
+            run_fib()
+            ui.redraw()
+        }
+        if ev == 7 {
+            run_arithmetic()
+            ui.redraw()
+        }
+        if ev == 8 {
+            run_branch()
+            ui.redraw()
+        }
+    }
+    ui.close()
+}
+ui.dump()
+exit(0)

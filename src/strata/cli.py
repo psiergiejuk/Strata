@@ -203,6 +203,7 @@ def _build_features_manifest() -> dict[str, object]:
             "inspect",
             "exec",
             "repl",
+            "log",
         ],
         "features": {
             "layers_core4_to_core0": True,

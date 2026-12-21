@@ -12,6 +12,7 @@ import std.fs
 import std.json_scan
 import std.sha256
 import std.sys
+import std.time
 import std.toml
 import strata_common
 
@@ -159,6 +160,62 @@ fn _cstr_eq(ptr: i64, lit: []u8) -> i64 = strata_common.cstr_eq(ptr, lit)
 
 @no_alloc
 fn _cstr_ends_with(ptr: i64, suf: []u8) -> i64 = strata_common.cstr_ends_with(ptr, suf)
+
+fn _cstr_starts_with(ptr: i64, pref: []u8) -> i64 {
+    for i in 0..pref.len {
+        if strata_common.rd_u8(ptr + i) != pref[i] { return 0 }
+    }
+    return 1
+}
+
+buf _log_fl_ptrs[64]
+
+fn _log_fl_ptr() -> i64 {
+    sl = _log_fl_ptrs[0..64]
+    return sys.slice_ptr(sl)
+}
+
+fn _emit_ring_slot_cli(base: i64, slot: i64, text_mode: i64) {
+    rp = base + 64 + slot * 128
+    ts = atomic.load(rp)
+    lvl = atomic.load(rp + 8)
+    hv = atomic.load(rp + 16)
+    val = atomic.load(rp + 24)
+    ml = atomic.load(rp + 32)
+    if ml < 0 { ml = 0 }
+    if ml > 88 { ml = 88 }
+    strata_common.j_reset()
+    if text_mode == 1 {
+        if lvl == 0 { strata_common.j_str("[DEBUG] ") }
+        if lvl == 1 { strata_common.j_str("[INFO]  ") }
+        if lvl == 2 { strata_common.j_str("[WARN]  ") }
+        if lvl >= 3 { strata_common.j_str("[ERROR] ") }
+        for i in 0..ml { strata_common.j_ch(strata_common.rd_u8(rp + 40 + i)) }
+        if hv == 1 {
+            strata_common.j_ch(61)
+            strata_common.j_int(val)
+        }
+        strata_common.j_ch(10)
+    }
+    if text_mode == 0 {
+        strata_common.j_str("{\"ts_ms\":")
+        strata_common.j_int(ts)
+        strata_common.j_str(",\"level\":\"")
+        if lvl == 0 { strata_common.j_str("debug") }
+        if lvl == 1 { strata_common.j_str("info") }
+        if lvl == 2 { strata_common.j_str("warn") }
+        if lvl >= 3 { strata_common.j_str("error") }
+        strata_common.j_str("\",\"msg\":\"")
+        for i in 0..ml { strata_common.j_ch_escaped(strata_common.rd_u8(rp + 40 + i)) }
+        strata_common.j_ch(34)
+        if hv == 1 {
+            strata_common.j_str(",\"val\":")
+            strata_common.j_int(val)
+        }
+        strata_common.j_str("}\n")
+    }
+    strata_common.j_flush(1)
+}
 
 @no_alloc
 fn _env_is_one(envp_ptr: i64, name: []u8) -> i64 {
@@ -790,13 +847,119 @@ if argc == 2 {
     }
     if strata_common.str_eq(cmd, "features") == 1 {
         _puts(1, "{\n  \"schema_version\": \"1.0\",\n  \"language\": \"STRATA\",\n  \"version\": \"0.8.0\",\n  \"target\": \"linux-x86_64\",\n  \"targets\": [\n    \"linux-x86_64\",\n    \"windows-x86_64\",\n    \"universal-x86_64\",\n    \"all\"\n  ],\n  \"abi\": \"internal-gpr-with-rax-rdx-fat-return\",\n")
-        _puts(1, "  \"commands\": [\n    \"check\",\n    \"verify\",\n    \"build\",\n    \"run\",\n    \"test\",\n    \"mutate\",\n    \"bench\",\n    \"xray\",\n    \"ir\",\n    \"doc\",\n    \"debug\",\n    \"new\",\n    \"clean\",\n    \"fetch\",\n    \"features\",\n    \"sign\",\n    \"verify-sig\",\n    \"inspect\",\n    \"exec\",\n    \"repl\"\n  ],\n")
+        _puts(1, "  \"commands\": [\n    \"check\",\n    \"verify\",\n    \"build\",\n    \"run\",\n    \"test\",\n    \"mutate\",\n    \"bench\",\n    \"xray\",\n    \"ir\",\n    \"doc\",\n    \"debug\",\n    \"new\",\n    \"clean\",\n    \"fetch\",\n    \"features\",\n    \"sign\",\n    \"verify-sig\",\n    \"inspect\",\n    \"exec\",\n    \"repl\",\n    \"log\"\n  ],\n")
         _puts(1, "  \"features\": {\n    \"layers_core4_to_core0\": true,\n    \"zero_libc_elf64\": true,\n    \"windows_pe64_cross_compile\": true,\n    \"universal_suef_v1\": true,\n    \"ui_toolkit\": true,\n    \"native_wayland_gui\": true,\n    \"native_win32_gui\": true,\n    \"os_threads\": true,\n    \"hardware_atomics\": true,\n    \"shared_memory_ipc\": true,\n    \"subprocess_run\": true,\n    \"mutation_testing\": true,\n    \"wx_elf64\": true,\n    \"self_hosted_stage2\": true,\n")
         _puts(1, "    \"struct_sroa\": true,\n    \"enums\": true,\n    \"result_type\": true,\n    \"try_operator\": true,\n    \"must_use_result\": true,\n    \"debug_error_return_trace\": true,\n    \"xray_error_flow\": true,\n    \"table_soa\": true,\n    \"table_aos\": true,\n    \"simd_avx2\": true,\n    \"soa_min_max\": true,\n    \"soa_fusion\": true,\n    \"slices_u8\": true,\n    \"defer\": true,\n    \"string_interpolation\": true,\n")
         _puts(1, "    \"effect_no_alloc\": true,\n    \"effect_no_io\": true,\n    \"effect_no_syscall\": true,\n    \"effect_pure\": true,\n    \"compile_time_tests_and_mocks\": true,\n    \"doc_comments_and_doctests\": true,\n    \"inline_core1_asm\": true,\n    \"generics\": false,\n    \"option_type\": true,\n    \"project_manifest_toml\": true,\n    \"package_dependencies_toml\": true,\n    \"target_conditional_compilation\": true,\n    \"extern_dll_imports\": true,\n")
         _puts(1, "    \"resource_must_close\": true,\n    \"modulo_operator\": true,\n    \"if_expressions\": true,\n    \"print_expr_interpolation\": true,\n    \"implicit_exit_zero\": true,\n    \"native_wx_repl\": true,\n    \"sys_wx_exec\": true,\n    \"tuples\": false,\n    \"closures\": false,\n    \"async_await\": false,\n    \"garbage_collector\": false,\n    \"implicit_malloc\": false\n  },\n")
         _puts(1, "  \"stdlib\": [\n    \"std.arena\",\n    \"std.atomic\",\n    \"std.channel\",\n    \"std.codec\",\n    \"std.collections\",\n    \"std.crypto\",\n    \"std.datetime\",\n    \"std.dict\",\n    \"std.file\",\n    \"std.fs\",\n    \"std.io\",\n    \"std.ipc\",\n    \"std.json\",\n    \"std.json_scan\",\n    \"std.list\",\n    \"std.log\",\n    \"std.math\",\n    \"std.net\",\n    \"std.os\",\n    \"std.path\",\n    \"std.process\",\n    \"std.re\",\n    \"std.sha256\",\n    \"std.string\",\n    \"std.sync\",\n    \"std.sys\",\n    \"std.time\",\n    \"std.toml\",\n    \"std.ui\",\n    \"std.wayland\"\n  ]\n}\n")
         exit(0)
+    }
+}
+if strata_common.str_eq(cmd, "log") == 1 {
+    if argc < 4 {
+        _puts(2, "Usage: strata log tail [--text] [--last=N] [--once] <file.ring>\n")
+        exit(2)
+    }
+    sub = rd_u64(argv_ptr + 2 * 8)
+    if _cstr_eq(sub, "tail") == 0 {
+        _puts(2, "Usage: strata log tail [--text] [--last=N] [--once] <file.ring>\n")
+        exit(2)
+    }
+    lt_text = 0
+    lt_once = 0
+    lt_last = -1
+    lt_path = 0
+    li = 3
+    loop li < argc {
+        ap = rd_u64(argv_ptr + li * 8)
+        if _cstr_eq(ap, "--text") == 1 {
+            lt_text = 1
+        } else if _cstr_eq(ap, "--once") == 1 {
+            lt_once = 1
+        } else if _cstr_starts_with(ap, "--last=") == 1 {
+            lv = 0
+            ln = _cstr_len(ap)
+            for lj in 7..ln {
+                c = strata_common.rd_u8(ap + lj)
+                if c >= 48 and c <= 57 { lv = lv * 10 + (c - 48) }
+            }
+            lt_last = lv
+        } else if strata_common.rd_u8(ap) != 45 {
+            lt_path = ap
+        }
+        li += 1
+    }
+    if lt_path == 0 {
+        _puts(2, "error: strata log tail requires a .ring file path\n")
+        exit(2)
+    }
+    lfd = sys.open(lt_path, 0, 0)
+    if lfd < 0 {
+        _puts(2, "error: failed to open ring file\n")
+        exit(1)
+    }
+    fsz = sys.lseek(lfd, 0, 2)
+    if fsz < 192 {
+        sys.close(lfd)
+        _puts(2, "error: invalid ring file (too small)\n")
+        exit(1)
+    }
+    # PROT_READ = 1, MAP_SHARED = 1
+    rbase = sys.mmap(0, fsz, 1, 1, lfd, 0)
+    sys.close(lfd)
+    if rbase < 0 and rbase > -4096 {
+        _puts(2, "error: mmap failed on ring file\n")
+        exit(1)
+    }
+    magic = 3550894020640265299
+    if atomic.load(rbase) != magic or atomic.load(rbase + 8) != 1 or atomic.load(rbase + 24) != 128 {
+        sys.munmap(rbase, fsz)
+        _puts(2, "error: invalid STR_LOG1 ring header\n")
+        exit(1)
+    }
+    rslots = atomic.load(rbase + 16)
+    if rslots < 1 or (64 + rslots * 128) > fsz {
+        sys.munmap(rbase, fsz)
+        _puts(2, "error: corrupt ring slot count\n")
+        exit(1)
+    }
+    rmask = rslots - 1
+    wseq = atomic.load(rbase + 32)
+    rseq = 0
+    if wseq > rslots { rseq = wseq - rslots }
+    if lt_last >= 0 {
+        want_r = wseq - lt_last
+        if want_r > rseq { rseq = want_r }
+        if rseq < 0 { rseq = 0 }
+    }
+    loop 1 == 1 {
+        wseq = atomic.load(rbase + 32)
+        if wseq - rseq > rslots {
+            dropped = (wseq - rseq) - rslots
+            strata_common.j_reset()
+            if lt_text == 1 {
+                strata_common.j_str("[WARN]  ring_dropped=")
+                strata_common.j_int(dropped)
+                strata_common.j_ch(10)
+            }
+            if lt_text == 0 {
+                strata_common.j_str("{\"level\":\"warn\",\"msg\":\"ring_dropped\",\"val\":")
+                strata_common.j_int(dropped)
+                strata_common.j_str("}\n")
+            }
+            strata_common.j_flush(1)
+            rseq = wseq - rslots
+        }
+        loop rseq < wseq {
+            _emit_ring_slot_cli(rbase, rseq & rmask, lt_text)
+            rseq += 1
+        }
+        if lt_once == 1 {
+            sys.munmap(rbase, fsz)
+            exit(0)
+        }
+        time.sleep_ms(5)
     }
 }
 
@@ -1565,6 +1728,7 @@ if is_brt == 1 and sys.access(stratac_bin, 1) == 0 {
     want_debug = 0
     want_protect = 0
     want_json = 0
+    log_fc = 0
     src_p = 0
     out_p = 0
     tgt_p = 0
@@ -1582,6 +1746,11 @@ if is_brt == 1 and sys.access(stratac_bin, 1) == 0 {
             want_protect = 1
         } else if _cstr_eq(ap, "--json") == 1 {
             want_json = 1
+        } else if _cstr_starts_with(ap, "--log-") == 1 {
+            if log_fc < 8 {
+                atomic.store(_log_fl_ptr() + log_fc * 8, ap)
+                log_fc += 1
+            }
         } else if is_o_flag == 1 and i + 1 < argc {
             i += 1
             out_p = rd_u64(argv_ptr + i * 8)
@@ -1632,6 +1801,7 @@ if is_brt == 1 and sys.access(stratac_bin, 1) == 0 {
                 if strata_common.str_eq(cmd, "test") == 1 { _wr_u64_pool(fl_test) }
                 if want_debug == 1 { _wr_u64_pool(fl_dbg) }
                 if want_protect == 1 { _wr_u64_pool(fl_prot) }
+                for lfi in 0..log_fc { _wr_u64_pool(atomic.load(_log_fl_ptr() + lfi * 8)) }
                 _wr_u64_pool(src_p)
                 _wr_u64_pool(tmp_exe)
                 _wr_u64_pool(0)
@@ -1763,6 +1933,7 @@ if is_brt == 1 and sys.access(stratac_bin, 1) == 0 {
             if _cstr_eq(tgt_p, "windows-x86_64") == 1 { _wr_u64_pool(fl_win) }
             if want_debug == 1 { _wr_u64_pool(fl_dbg) }
             if want_protect == 1 { _wr_u64_pool(fl_prot) }
+            for lfi in 0..log_fc { _wr_u64_pool(atomic.load(_log_fl_ptr() + lfi * 8)) }
             _wr_u64_pool(src_p)
             _wr_u64_pool(out_p)
             _wr_u64_pool(0)

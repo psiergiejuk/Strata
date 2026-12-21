@@ -1,0 +1,1146 @@
+//! sdup — STRATA Duplicate File Finder (1-file Universal Linux ELF64 + Windows PE32+ SUEF v1)
+//! Zero libc · Zero GC · Zero heap · Streaming 64 KB I/O · Two-stage FNV-1a-64 + FIPS 180-4 SHA-256
+//!
+//! Input: `sdup.list` in the working directory (one file path per line, `#` comments allowed,
+//!        CRLF/LF safe, optional `@json` directive to also write `sdup_report.json`).
+//!
+//! Note: Uses `sdup.list` instead of `os.argc()/os.argv()` because STRATA v0.6.0 does not yet
+//!       implement Windows `GetCommandLineA` parsing in PE32+ targets.
+
+import std.string
+
+const MAX_FILES = 256
+const IO_BUF_SIZE = 65536
+const LIST_BUF_SIZE = 65536
+const PATH_POOL_SIZE = 65536
+const MAX_PATH_LEN = 4095
+const LINE_BUF_SIZE = 4224
+const JSON_BUF_SIZE = 65536
+
+const FNV_OFFSET_BASIS = -3750763034362895579
+const FNV_PRIME = 1099511628211
+
+enum ScanErr {
+    ListMissing,
+    ListReadErr,
+    ListTooLarge,
+    TooManyFiles,
+    PathPoolFull,
+    PathTooLong,
+    JsonWriteErr,
+}
+
+# ---------------------------------------------------------------------------
+# Explicit Zero-Heap Arenas (SoA Table + Fixed Byte Buffers)
+# ---------------------------------------------------------------------------
+
+table files[256] {
+    path_off: i64
+    path_len: i64
+    size: i64
+    fnv: i64
+    read_ok: i64
+    is_err: i64
+    sha_done: i64
+    group_id: i64
+    is_dup: i64
+    wasted: i64
+    h0: i64
+    h1: i64
+    h2: i64
+    h3: i64
+    h4: i64
+    h5: i64
+    h6: i64
+    h7: i64
+    zero: i64
+}
+
+# Runtime counters / flags stored in a tiny SoA state table:
+#  0: n_files       1: path_pool_pos   2: emit_json      3: json_pos
+#  4: json_trunc    5: line_pos        6: sha_files_cnt  7: n_groups
+#  8: total_bytes   9: sha_blk_pos    10: sha_total_len 11: fnv_acc
+# 12: scan_bytes   13: err_code       14: cur_group_cnt 15: j_need_comma
+table st[16] {
+    v: i64
+}
+
+table sha_k[64] {
+    v: i64
+}
+
+table sha_w[64] {
+    v: i64
+}
+
+table sha_h[8] {
+    v: i64
+}
+
+buf list_buf[65536]
+buf path_pool[65536]
+buf path_cstr[4096]
+buf io_buf[65536]
+buf sha_blk[64]
+buf sha_hex[64]
+buf line_buf[4224]
+buf json_buf[65536]
+buf num_buf[32]
+
+# ---------------------------------------------------------------------------
+# Pure, Mutation-Tested Core Helpers (@mutate(100))
+# ---------------------------------------------------------------------------
+
+@mutate(100)
+@pure
+@no_alloc
+fn is_candidate_pair(ok_a: i64, ok_b: i64, size_a: i64, size_b: i64, hash_a: i64, hash_b: i64) -> i64 {
+    if ok_a == 1 and ok_b == 1 and size_a == size_b and hash_a == hash_b {
+        return 1
+    }
+    return 0
+}
+
+@mutate(100)
+@pure
+@no_alloc
+fn is_dup_entry(group_id: i64, first_in_group: i64) -> i64 {
+    if group_id >= 0 and first_in_group == 0 {
+        return 1
+    }
+    return 0
+}
+
+@mutate(100)
+@pure
+@no_alloc
+fn hex_nibble(n: i64) -> i64 {
+    if n < 10 {
+        return 48 + n
+    }
+    return 87 + n
+}
+
+@mutate(100)
+@pure
+@no_alloc
+fn json_needs_escape(ch: i64) -> i64 {
+    if ch == 34 or ch == 92 or ch < 32 {
+        return 1
+    }
+    return 0
+}
+
+@mutate(100)
+@pure
+@no_alloc
+fn fnv1a_step(h: i64, byte_val: i64) -> i64 {
+    return (h ^ byte_val) * FNV_PRIME
+}
+
+@mutate(100)
+@pure
+@no_alloc
+fn parse_directive_code(b0: i64, b1: i64, b2: i64, b3: i64, b4: i64, length: i64) -> i64 {
+    # "@json" == [64, 106, 115, 111, 110], length == 5
+    if length == 5 and b0 == 64 and b1 == 106 and b2 == 115 and b3 == 111 and b4 == 110 {
+        return 1
+    }
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# Streaming FIPS 180-4 SHA-256 (supports files of arbitrary size via 64 KB chunks)
+# ---------------------------------------------------------------------------
+
+@no_alloc
+fn sha_init_k() -> i64 {
+    sha_k.v[0] = 1116352408
+    sha_k.v[1] = 1899447441
+    sha_k.v[2] = 3049323471
+    sha_k.v[3] = 3921009573
+    sha_k.v[4] = 961987163
+    sha_k.v[5] = 1508970993
+    sha_k.v[6] = 2453635748
+    sha_k.v[7] = 2870763221
+    sha_k.v[8] = 3624381080
+    sha_k.v[9] = 310598401
+    sha_k.v[10] = 607225278
+    sha_k.v[11] = 1426881987
+    sha_k.v[12] = 1925078388
+    sha_k.v[13] = 2162078206
+    sha_k.v[14] = 2614888103
+    sha_k.v[15] = 3248222580
+    sha_k.v[16] = 3835390401
+    sha_k.v[17] = 4022224774
+    sha_k.v[18] = 264347078
+    sha_k.v[19] = 604807628
+    sha_k.v[20] = 770255983
+    sha_k.v[21] = 1249150122
+    sha_k.v[22] = 1555081692
+    sha_k.v[23] = 1996064986
+    sha_k.v[24] = 2554220882
+    sha_k.v[25] = 2821834349
+    sha_k.v[26] = 2952996808
+    sha_k.v[27] = 3210313671
+    sha_k.v[28] = 3336571891
+    sha_k.v[29] = 3584528711
+    sha_k.v[30] = 113926993
+    sha_k.v[31] = 338241895
+    sha_k.v[32] = 666307205
+    sha_k.v[33] = 773529912
+    sha_k.v[34] = 1294757372
+    sha_k.v[35] = 1396182291
+    sha_k.v[36] = 1695183700
+    sha_k.v[37] = 1986661051
+    sha_k.v[38] = 2177026350
+    sha_k.v[39] = 2456956037
+    sha_k.v[40] = 2730485921
+    sha_k.v[41] = 2820302411
+    sha_k.v[42] = 3259730800
+    sha_k.v[43] = 3345764771
+    sha_k.v[44] = 3516065817
+    sha_k.v[45] = 3600352804
+    sha_k.v[46] = 4094571909
+    sha_k.v[47] = 275423344
+    sha_k.v[48] = 430227734
+    sha_k.v[49] = 506948616
+    sha_k.v[50] = 659060556
+    sha_k.v[51] = 883997877
+    sha_k.v[52] = 958139571
+    sha_k.v[53] = 1322822218
+    sha_k.v[54] = 1537002063
+    sha_k.v[55] = 1747873779
+    sha_k.v[56] = 1955562222
+    sha_k.v[57] = 2024104815
+    sha_k.v[58] = 2227730452
+    sha_k.v[59] = 2361852424
+    sha_k.v[60] = 2428436474
+    sha_k.v[61] = 2756734187
+    sha_k.v[62] = 3204031479
+    sha_k.v[63] = 3329325298
+    return 0
+}
+
+@pure
+@no_alloc
+fn rotr32(x: i64, n: i64) -> i64 {
+    v = x & 4294967295
+    return ((v >> n) | (v << (32 - n))) & 4294967295
+}
+
+@no_alloc
+fn sha_reset() -> i64 {
+    sha_init_k()
+    sha_h.v[0] = 1779033703
+    sha_h.v[1] = 3144134277
+    sha_h.v[2] = 1013904242
+    sha_h.v[3] = 2773480762
+    sha_h.v[4] = 1359893119
+    sha_h.v[5] = 2600822924
+    sha_h.v[6] = 528734635
+    sha_h.v[7] = 1541459225
+    st.v[9] = 0
+    st.v[10] = 0
+    return 0
+}
+
+@no_alloc
+fn sha_compress() -> i64 {
+    for i in 0..16 {
+        j = i * 4
+        b0 = sha_blk[j]
+        b1 = sha_blk[j + 1]
+        b2 = sha_blk[j + 2]
+        b3 = sha_blk[j + 3]
+        sha_w.v[i] = (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+    }
+    for i in 16..64 {
+        w15 = sha_w.v[i - 15]
+        w2 = sha_w.v[i - 2]
+        s0 = rotr32(w15, 7) ^ rotr32(w15, 18) ^ (w15 >> 3)
+        s1 = rotr32(w2, 17) ^ rotr32(w2, 19) ^ (w2 >> 10)
+        sha_w.v[i] = (sha_w.v[i - 16] + s0 + sha_w.v[i - 7] + s1) & 4294967295
+    }
+
+    a = sha_h.v[0]
+    b = sha_h.v[1]
+    c = sha_h.v[2]
+    d = sha_h.v[3]
+    e = sha_h.v[4]
+    f = sha_h.v[5]
+    g = sha_h.v[6]
+    h = sha_h.v[7]
+
+    for i in 0..64 {
+        S1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25)
+        not_e = e ^ 4294967295
+        ch = (e & f) ^ (not_e & g)
+        temp1 = (h + S1 + ch + sha_k.v[i] + sha_w.v[i]) & 4294967295
+        S0 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22)
+        maj = (a & b) ^ (a & c) ^ (b & c)
+        temp2 = (S0 + maj) & 4294967295
+
+        h = g
+        g = f
+        f = e
+        e = (d + temp1) & 4294967295
+        d = c
+        c = b
+        b = a
+        a = (temp1 + temp2) & 4294967295
+    }
+
+    sha_h.v[0] = (sha_h.v[0] + a) & 4294967295
+    sha_h.v[1] = (sha_h.v[1] + b) & 4294967295
+    sha_h.v[2] = (sha_h.v[2] + c) & 4294967295
+    sha_h.v[3] = (sha_h.v[3] + d) & 4294967295
+    sha_h.v[4] = (sha_h.v[4] + e) & 4294967295
+    sha_h.v[5] = (sha_h.v[5] + f) & 4294967295
+    sha_h.v[6] = (sha_h.v[6] + g) & 4294967295
+    sha_h.v[7] = (sha_h.v[7] + h) & 4294967295
+    return 0
+}
+
+@no_alloc
+fn sha_update_io(length: i64) -> i64 {
+    bpos = st.v[9]
+    pos = 0
+    loop pos < length {
+        sha_blk[bpos] = io_buf[pos]
+        bpos = bpos + 1
+        if bpos == 64 {
+            sha_compress()
+            bpos = 0
+        }
+        pos = pos + 1
+    }
+    st.v[9] = bpos
+    st.v[10] = st.v[10] + length
+    return 0
+}
+
+@no_alloc
+fn sha_update_slice(data: []u8) -> i64 {
+    bpos = st.v[9]
+    pos = 0
+    loop pos < data.len {
+        sha_blk[bpos] = data[pos]
+        bpos = bpos + 1
+        if bpos == 64 {
+            sha_compress()
+            bpos = 0
+        }
+        pos = pos + 1
+    }
+    st.v[9] = bpos
+    st.v[10] = st.v[10] + data.len
+    return 0
+}
+
+@no_alloc
+fn sha_final() -> i64 {
+    rem = st.v[9]
+    total_len = st.v[10]
+    sha_blk[rem] = 128
+    rem = rem + 1
+    if rem > 56 {
+        loop rem < 64 {
+            sha_blk[rem] = 0
+            rem = rem + 1
+        }
+        sha_compress()
+        rem = 0
+    }
+    loop rem < 56 {
+        sha_blk[rem] = 0
+        rem = rem + 1
+    }
+    bit_len = total_len * 8
+    sha_blk[56] = (bit_len >> 56) & 255
+    sha_blk[57] = (bit_len >> 48) & 255
+    sha_blk[58] = (bit_len >> 40) & 255
+    sha_blk[59] = (bit_len >> 32) & 255
+    sha_blk[60] = (bit_len >> 24) & 255
+    sha_blk[61] = (bit_len >> 16) & 255
+    sha_blk[62] = (bit_len >> 8) & 255
+    sha_blk[63] = bit_len & 255
+    sha_compress()
+    return 0
+}
+
+@no_alloc
+fn format_digest_hex(idx: i64) -> i64 {
+    for w in 0..8 {
+        hv = 0
+        match w {
+            case 0 { hv = files.h0[idx] }
+            case 1 { hv = files.h1[idx] }
+            case 2 { hv = files.h2[idx] }
+            case 3 { hv = files.h3[idx] }
+            case 4 { hv = files.h4[idx] }
+            case 5 { hv = files.h5[idx] }
+            case 6 { hv = files.h6[idx] }
+            case 7 { hv = files.h7[idx] }
+            else { hv = 0 }
+        }
+        o = w * 8
+        sha_hex[o] = hex_nibble((hv >> 28) & 15)
+        sha_hex[o + 1] = hex_nibble((hv >> 24) & 15)
+        sha_hex[o + 2] = hex_nibble((hv >> 20) & 15)
+        sha_hex[o + 3] = hex_nibble((hv >> 16) & 15)
+        sha_hex[o + 4] = hex_nibble((hv >> 12) & 15)
+        sha_hex[o + 5] = hex_nibble((hv >> 8) & 15)
+        sha_hex[o + 6] = hex_nibble((hv >> 4) & 15)
+        sha_hex[o + 7] = hex_nibble(hv & 15)
+    }
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# Output Builders (Cross-Platform stdout via SysWriteSlice + JSON Report)
+# ---------------------------------------------------------------------------
+
+@no_alloc
+fn line_reset() -> i64 {
+    st.v[5] = 0
+    return 0
+}
+
+@no_alloc
+fn line_ch(c: i64) -> i64 {
+    p = st.v[5]
+    if p < LINE_BUF_SIZE {
+        line_buf[p] = c
+        st.v[5] = p + 1
+    }
+    return 0
+}
+
+@no_alloc
+fn line_str(s: []u8) -> i64 {
+    for i in 0..s.len {
+        line_ch(s[i])
+    }
+    return 0
+}
+
+@no_alloc
+fn line_path(idx: i64) -> i64 {
+    off = files.path_off[idx]
+    plen = files.path_len[idx]
+    for i in 0..plen {
+        line_ch(path_pool[off + i])
+    }
+    return 0
+}
+
+@no_alloc
+fn line_hex() -> i64 {
+    for i in 0..64 {
+        line_ch(sha_hex[i])
+    }
+    return 0
+}
+
+@no_alloc
+fn line_int(n: i64) -> i64 {
+    if n == 0 {
+        line_ch(48)
+        return 0
+    }
+    v = n
+    if v < 0 {
+        line_ch(45)
+        v = 0 - v
+    }
+    cnt = 0
+    loop v > 0 {
+        q = v / 10
+        d = v - q * 10
+        num_buf[cnt] = 48 + d
+        cnt = cnt + 1
+        v = q
+    }
+    loop cnt > 0 {
+        cnt = cnt - 1
+        line_ch(num_buf[cnt])
+    }
+    return 0
+}
+
+@no_alloc
+fn line_flush() -> i64 {
+    n = st.v[5]
+    sl = line_buf[0..n]
+    print(sl)
+    return 0
+}
+
+@no_alloc
+fn j_ch(c: i64) -> i64 {
+    p = st.v[3]
+    if p < JSON_BUF_SIZE {
+        json_buf[p] = c
+        st.v[3] = p + 1
+    } else {
+        st.v[4] = 1
+    }
+    return 0
+}
+
+@no_alloc
+fn j_str(s: []u8) -> i64 {
+    for i in 0..s.len {
+        j_ch(s[i])
+    }
+    return 0
+}
+
+@no_alloc
+fn j_int(n: i64) -> i64 {
+    if n == 0 {
+        j_ch(48)
+        return 0
+    }
+    v = n
+    if v < 0 {
+        j_ch(45)
+        v = 0 - v
+    }
+    cnt = 0
+    loop v > 0 {
+        q = v / 10
+        d = v - q * 10
+        num_buf[cnt] = 48 + d
+        cnt = cnt + 1
+        v = q
+    }
+    loop cnt > 0 {
+        cnt = cnt - 1
+        j_ch(num_buf[cnt])
+    }
+    return 0
+}
+
+@no_alloc
+fn j_escaped_byte(b: i64) -> i64 {
+    if json_needs_escape(b) == 0 {
+        j_ch(b)
+        return 0
+    }
+    j_ch(92)
+    if b == 34 {
+        j_ch(34)
+        return 0
+    }
+    if b == 92 {
+        j_ch(92)
+        return 0
+    }
+    if b == 10 {
+        j_ch(110)
+        return 0
+    }
+    if b == 13 {
+        j_ch(114)
+        return 0
+    }
+    if b == 9 {
+        j_ch(116)
+        return 0
+    }
+    # \u00XX for remaining control chars
+    j_ch(117)
+    j_ch(48)
+    j_ch(48)
+    j_ch(hex_nibble((b >> 4) & 15))
+    j_ch(hex_nibble(b & 15))
+    return 0
+}
+
+@no_alloc
+fn j_path(idx: i64) -> i64 {
+    off = files.path_off[idx]
+    plen = files.path_len[idx]
+    for i in 0..plen {
+        j_escaped_byte(path_pool[off + i])
+    }
+    return 0
+}
+
+@no_alloc
+fn j_hex() -> i64 {
+    for i in 0..64 {
+        j_ch(sha_hex[i])
+    }
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# Manifest Parser (`sdup.list`)
+# ---------------------------------------------------------------------------
+
+@no_alloc
+fn add_manifest_line(start: i64, end_pos: i64) -> Result<i64, ScanErr> {
+    s = start
+    e = end_pos
+    loop s < e and string.is_space(list_buf[s]) == 1 {
+        s = s + 1
+    }
+    loop e > s and string.is_space(list_buf[e - 1]) == 1 {
+        e = e - 1
+    }
+    if s >= e {
+        return Ok(0)
+    }
+    if list_buf[s] == '#' {
+        return Ok(0)
+    }
+    plen = e - s
+    if plen == 5 {
+        dcode = parse_directive_code(list_buf[s], list_buf[s + 1], list_buf[s + 2], list_buf[s + 3], list_buf[s + 4], plen)
+        if dcode == 1 {
+            st.v[2] = 1
+            return Ok(0)
+        }
+    }
+    if plen > MAX_PATH_LEN {
+        return Err(ScanErr.PathTooLong)
+    }
+    idx = st.v[0]
+    if idx >= MAX_FILES {
+        return Err(ScanErr.TooManyFiles)
+    }
+    poff = st.v[1]
+    if poff + plen > PATH_POOL_SIZE {
+        return Err(ScanErr.PathPoolFull)
+    }
+    for i in 0..plen {
+        path_pool[poff + i] = list_buf[s + i]
+    }
+    files.path_off[idx] = poff
+    files.path_len[idx] = plen
+    files.size[idx] = 0
+    files.fnv[idx] = 0
+    files.read_ok[idx] = 0
+    files.is_err[idx] = 0
+    files.sha_done[idx] = 0
+    files.group_id[idx] = -1
+    files.is_dup[idx] = 0
+    files.wasted[idx] = 0
+    files.zero[idx] = 0
+    st.v[0] = idx + 1
+    st.v[1] = poff + plen
+    return Ok(1)
+}
+
+@no_alloc
+fn parse_list_bytes(total_len: i64) -> Result<i64, ScanErr> {
+    st.v[0] = 0
+    st.v[1] = 0
+    st.v[2] = 0
+    line_start = 0
+    pos = 0
+    loop pos < total_len {
+        if list_buf[pos] == '\n' {
+            rc1 = add_manifest_line(line_start, pos)?
+            line_start = pos + 1
+        }
+        pos = pos + 1
+    }
+    if line_start < total_len {
+        rc2 = add_manifest_line(line_start, total_len)?
+    }
+    return Ok(st.v[0])
+}
+
+fn load_manifest() -> Result<i64, ScanErr> {
+    fd = file_open("sdup.list", "r")
+    if fd < 0 {
+        return Err(ScanErr.ListMissing)
+    }
+    n = file_read(fd, list_buf, LIST_BUF_SIZE)
+    file_close(fd)
+    if n < 0 {
+        return Err(ScanErr.ListReadErr)
+    }
+    if n >= LIST_BUF_SIZE {
+        return Err(ScanErr.ListTooLarge)
+    }
+    return parse_list_bytes(n)
+}
+
+# ---------------------------------------------------------------------------
+# Streaming File Hashing (Stage 1: Size + FNV-1a-64, Stage 2: SHA-256)
+# ---------------------------------------------------------------------------
+
+@no_alloc
+fn prepare_path_cstr(idx: i64) -> i64 {
+    off = files.path_off[idx]
+    plen = files.path_len[idx]
+    for i in 0..plen {
+        path_cstr[i] = path_pool[off + i]
+    }
+    path_cstr[plen] = 0
+    return plen
+}
+
+fn scan_stage1(idx: i64) -> i64 {
+    plen = prepare_path_cstr(idx)
+    psl = path_cstr[0..plen + 1]
+    fd = file_open(psl, "r")
+    if fd < 0 {
+        files.read_ok[idx] = 0
+        files.is_err[idx] = 1
+        return 0
+    }
+    h = FNV_OFFSET_BASIS
+    total = 0
+    n = file_read(fd, io_buf, IO_BUF_SIZE)
+    loop n > 0 {
+        i = 0
+        loop i < n {
+            h = fnv1a_step(h, io_buf[i])
+            i = i + 1
+        }
+        total = total + n
+        n = file_read(fd, io_buf, IO_BUF_SIZE)
+    }
+    file_close(fd)
+    if n < 0 {
+        files.read_ok[idx] = 0
+        files.is_err[idx] = 1
+        return 0
+    }
+    files.size[idx] = total
+    files.fnv[idx] = h
+    files.read_ok[idx] = 1
+    files.is_err[idx] = 0
+    return 1
+}
+
+fn compute_sha256_file(idx: i64) -> i64 {
+    if files.sha_done[idx] == 1 {
+        return 1
+    }
+    plen = prepare_path_cstr(idx)
+    psl = path_cstr[0..plen + 1]
+    fd = file_open(psl, "r")
+    if fd < 0 {
+        files.read_ok[idx] = 0
+        files.is_err[idx] = 1
+        return 0
+    }
+    sha_reset()
+    n = file_read(fd, io_buf, IO_BUF_SIZE)
+    loop n > 0 {
+        sha_update_io(n)
+        n = file_read(fd, io_buf, IO_BUF_SIZE)
+    }
+    file_close(fd)
+    if n < 0 {
+        files.read_ok[idx] = 0
+        files.is_err[idx] = 1
+        return 0
+    }
+    sha_final()
+    files.h0[idx] = sha_h.v[0]
+    files.h1[idx] = sha_h.v[1]
+    files.h2[idx] = sha_h.v[2]
+    files.h3[idx] = sha_h.v[3]
+    files.h4[idx] = sha_h.v[4]
+    files.h5[idx] = sha_h.v[5]
+    files.h6[idx] = sha_h.v[6]
+    files.h7[idx] = sha_h.v[7]
+    files.sha_done[idx] = 1
+    return 1
+}
+
+@no_alloc
+fn digests_equal(a: i64, b: i64) -> i64 {
+    if files.h0[a] != files.h0[b] { return 0 }
+    if files.h1[a] != files.h1[b] { return 0 }
+    if files.h2[a] != files.h2[b] { return 0 }
+    if files.h3[a] != files.h3[b] { return 0 }
+    if files.h4[a] != files.h4[b] { return 0 }
+    if files.h5[a] != files.h5[b] { return 0 }
+    if files.h6[a] != files.h6[b] { return 0 }
+    if files.h7[a] != files.h7[b] { return 0 }
+    return 1
+}
+
+@no_alloc
+fn find_existing_group(idx: i64, limit: i64) -> Option<i64> {
+    j = 0
+    loop j < limit {
+        if files.group_id[j] >= 0 and files.size[j] == files.size[idx] and files.fnv[j] == files.fnv[idx] {
+            if files.sha_done[j] == 1 and files.sha_done[idx] == 1 and digests_equal(j, idx) == 1 {
+                return Some(files.group_id[j])
+            }
+        }
+        j = j + 1
+    }
+    return None
+}
+
+fn find_duplicates(n_files: i64) -> i64 {
+    next_gid = 0
+    i = 0
+    loop i < n_files {
+        if files.read_ok[i] == 1 {
+            j = i + 1
+            loop j < n_files {
+                if is_candidate_pair(files.read_ok[i], files.read_ok[j], files.size[i], files.size[j], files.fnv[i], files.fnv[j]) == 1 {
+                    if compute_sha256_file(i) == 1 and compute_sha256_file(j) == 1 {
+                        if digests_equal(i, j) == 1 {
+                            if files.group_id[i] < 0 {
+                                files.group_id[i] = next_gid
+                                next_gid = next_gid + 1
+                            }
+                            if files.group_id[j] < 0 {
+                                files.group_id[j] = files.group_id[i]
+                                files.is_dup[j] = is_dup_entry(files.group_id[j], 0)
+                                files.wasted[j] = files.size[j]
+                            }
+                        }
+                    }
+                }
+                j = j + 1
+            }
+        }
+        i = i + 1
+    }
+    st.v[7] = next_gid
+    return next_gid
+}
+
+# ---------------------------------------------------------------------------
+# Reporting (Human-Readable stdout + Optional JSON File)
+# ---------------------------------------------------------------------------
+
+fn emit_reports(n_files: i64) -> Result<i64, ScanErr> {
+    n_groups = st.v[7]
+    # Auto-vectorized 256-bit AVX2 SoA reductions (column > column; zero == 0)
+    ok_cnt = files.count(read_ok > zero)
+    err_cnt = files.count(is_err > zero)
+    sha_cnt = files.count(sha_done > zero)
+    dup_cnt = files.count(is_dup > zero)
+    wasted_total = files.sum(wasted)
+    scanned_bytes = files.sum(size)
+
+    print("=== sdup: STRATA Duplicate File Finder ===")
+    print("Files listed: {n_files} | Scanned: {ok_cnt} | Errors: {err_cnt}")
+    print("Total bytes: {scanned_bytes} | SHA-256 computed: {sha_cnt} | Duplicate groups: {n_groups}")
+    print("Duplicate files: {dup_cnt} | Reclaimable bytes: {wasted_total}")
+
+    if err_cnt > 0 {
+        print("")
+        print("Errors (unreadable/missing):")
+        for i in 0..n_files {
+            if files.is_err[i] == 1 {
+                line_reset()
+                line_str("  ! ")
+                line_path(i)
+                line_flush()
+            }
+        }
+    }
+
+    if n_groups == 0 {
+        print("")
+        print("No duplicate files found.")
+    } else {
+        g = 0
+        loop g < n_groups {
+            rep = -1
+            g_cnt = 0
+            for i in 0..n_files {
+                if files.group_id[i] == g {
+                    if rep < 0 {
+                        rep = i
+                    }
+                    g_cnt = g_cnt + 1
+                }
+            }
+            if rep >= 0 {
+                format_digest_hex(rep)
+                print("")
+                line_reset()
+                line_str("Group ")
+                line_int(g + 1)
+                line_str(" (")
+                line_int(g_cnt)
+                line_str(" files, ")
+                line_int(files.size[rep])
+                line_str(" B each, sha256:")
+                line_hex()
+                line_str("):")
+                line_flush()
+                for i in 0..n_files {
+                    if files.group_id[i] == g {
+                        line_reset()
+                        if i == rep {
+                            line_str("  [KEEP] ")
+                        } else {
+                            line_str("  [DUP]  ")
+                        }
+                        line_path(i)
+                        line_flush()
+                    }
+                }
+            }
+            g = g + 1
+        }
+    }
+
+    if st.v[2] == 1 {
+        st.v[3] = 0
+        st.v[4] = 0
+        j_str("{\n  \"tool\": \"sdup\",\n  \"files_listed\": ")
+        j_int(n_files)
+        j_str(",\n  \"files_scanned\": ")
+        j_int(ok_cnt)
+        j_str(",\n  \"errors\": ")
+        j_int(err_cnt)
+        j_str(",\n  \"total_bytes\": ")
+        j_int(scanned_bytes)
+        j_str(",\n  \"sha256_computed\": ")
+        j_int(sha_cnt)
+        j_str(",\n  \"duplicate_files\": ")
+        j_int(dup_cnt)
+        j_str(",\n  \"reclaimable_bytes\": ")
+        j_int(wasted_total)
+        j_str(",\n  \"groups\": [\n")
+        g = 0
+        loop g < n_groups {
+            rep = -1
+            g_cnt = 0
+            for i in 0..n_files {
+                if files.group_id[i] == g {
+                    if rep < 0 {
+                        rep = i
+                    }
+                    g_cnt = g_cnt + 1
+                }
+            }
+            if rep >= 0 {
+                format_digest_hex(rep)
+                if g > 0 {
+                    j_str(",\n")
+                }
+                j_str("    {\"id\": ")
+                j_int(g + 1)
+                j_str(", \"size\": ")
+                j_int(files.size[rep])
+                j_str(", \"count\": ")
+                j_int(g_cnt)
+                j_str(", \"sha256\": \"")
+                j_hex()
+                j_str("\", \"files\": [")
+                first_f = 1
+                for i in 0..n_files {
+                    if files.group_id[i] == g {
+                        if first_f == 0 {
+                            j_str(", ")
+                        }
+                        j_ch(34)
+                        j_path(i)
+                        j_ch(34)
+                        first_f = 0
+                    }
+                }
+                j_str("]}")
+            }
+            g = g + 1
+        }
+        j_str("\n  ],\n  \"error_files\": [")
+        first_e = 1
+        for i in 0..n_files {
+            if files.is_err[i] == 1 {
+                if first_e == 0 {
+                    j_str(", ")
+                }
+                j_ch(34)
+                j_path(i)
+                j_ch(34)
+                first_e = 0
+            }
+        }
+        j_str("]\n}\n")
+        if st.v[4] == 1 {
+            return Err(ScanErr.JsonWriteErr)
+        }
+        jfd = file_open("sdup_report.json", "w")
+        if jfd < 0 {
+            return Err(ScanErr.JsonWriteErr)
+        }
+        written = file_write_buf(jfd, json_buf, st.v[3])
+        file_close(jfd)
+        if written != st.v[3] {
+            return Err(ScanErr.JsonWriteErr)
+        }
+        print("")
+        print("Wrote JSON report: sdup_report.json")
+    }
+    return Ok(0)
+}
+
+fn run_scanner() -> Result<i64, ScanErr> {
+    n_files = load_manifest()?
+    for i in 0..n_files {
+        scan_stage1(i)
+    }
+    find_duplicates(n_files)
+    er = emit_reports(n_files)?
+    return Ok(0)
+}
+
+# ---------------------------------------------------------------------------
+# Built-in Native Unit Tests & @mutate(100) Contracts (0 B in production binary)
+# ---------------------------------------------------------------------------
+
+test "candidate pair filter kills all boundary and logic mutants" {
+    assert(is_candidate_pair(1, 1, 100, 100, 777, 777) == 1)
+    assert(is_candidate_pair(0, 1, 100, 100, 777, 777) == 0)
+    assert(is_candidate_pair(1, 0, 100, 100, 777, 777) == 0)
+    assert(is_candidate_pair(1, 1, 100, 101, 777, 777) == 0)
+    assert(is_candidate_pair(1, 1, 100, 100, 777, 778) == 0)
+    assert(is_dup_entry(0, 0) == 1)
+    assert(is_dup_entry(0, 1) == 0)
+    assert(is_dup_entry(-1, 0) == 0)
+}
+
+test "hex nibble, json escape, and directive parser kill all mutants" {
+    assert(hex_nibble(0) == 48)
+    assert(hex_nibble(9) == 57)
+    assert(hex_nibble(10) == 97)
+    assert(hex_nibble(15) == 102)
+    assert(json_needs_escape(34) == 1)
+    assert(json_needs_escape(92) == 1)
+    assert(json_needs_escape(31) == 1)
+    assert(json_needs_escape(32) == 0)
+    assert(json_needs_escape(65) == 0)
+    assert(parse_directive_code(64, 106, 115, 111, 110, 5) == 1)
+    assert(parse_directive_code(64, 106, 115, 111, 110, 4) == 0)
+    assert(parse_directive_code(65, 106, 115, 111, 110, 5) == 0)
+    assert(parse_directive_code(64, 107, 115, 111, 110, 5) == 0)
+    assert(parse_directive_code(64, 106, 116, 111, 110, 5) == 0)
+    assert(parse_directive_code(64, 106, 115, 112, 110, 5) == 0)
+    assert(parse_directive_code(64, 106, 115, 111, 111, 5) == 0)
+}
+
+test "true 64-bit FNV-1a matches standard foobar vector" {
+    s = "foobar"
+    h = FNV_OFFSET_BASIS
+    for i in 0..s.len {
+        h = fnv1a_step(h, s[i])
+    }
+    # 0x85944171f73967e8 as signed i64 = -8821353812377114648
+    assert(h == -8821353812377114648)
+    assert(fnv1a_step(0, 1) == FNV_PRIME)
+}
+
+test "streaming FIPS 180-4 SHA-256 matches NIST vectors (0 B, abc, 56 B, multi-chunk)" {
+    # "" -> e3b0c442 98fc1c14 9afbf4c8 996fb924 27ae41e4 649b934c a495991b 7852b855
+    sha_reset()
+    sha_final()
+    assert(sha_h.v[0] == 3820012610)
+    assert(sha_h.v[7] == 2018687061)
+
+    # "abc" -> ba7816bf 8f01cfea 414140de 5dae2223 b00361a3 96177a9c b410ff61 f20015ad
+    sha_reset()
+    sha_update_slice("abc")
+    sha_final()
+    assert(sha_h.v[0] == 3128432319)
+    assert(sha_h.v[1] == 2399260650)
+    assert(sha_h.v[7] == 4060091821)
+
+    # 56-byte exact padding-spill boundary ("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")
+    sha_reset()
+    sha_update_slice("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")
+    sha_final()
+    assert(sha_h.v[0] == 613247585)
+    assert(sha_h.v[7] == 433784513)
+
+    # Multi-update streaming ("a" + "b" + "c") must equal single-shot "abc"
+    sha_reset()
+    sha_update_slice("a")
+    sha_update_slice("b")
+    sha_update_slice("c")
+    sha_final()
+    assert(sha_h.v[0] == 3128432319)
+    assert(sha_h.v[7] == 4060091821)
+}
+
+test "manifest parser handles comments, CRLF, whitespace, and @json directive" {
+    sample = "# comment line\r\n  @json  \r\n\r\n  foo.txt  \r\nbar.txt\n"
+    for i in 0..sample.len {
+        list_buf[i] = sample[i]
+    }
+    cnt = -1
+    match parse_list_bytes(sample.len) {
+        Ok(v) { cnt = v }
+        Err(e) { cnt = -1 }
+    }
+    assert(cnt == 2)
+    assert(st.v[2] == 1)
+    assert(files.path_len[0] == 7)
+    assert(files.path_len[1] == 7)
+}
+
+test "find_existing_group returns Option Some or None cleanly" {
+    files.group_id[0] = 3
+    files.size[0] = 10
+    files.fnv[0] = 555
+    files.sha_done[0] = 1
+    files.h0[0] = 11
+    files.h1[0] = 22
+    files.h2[0] = 33
+    files.h3[0] = 44
+    files.h4[0] = 55
+    files.h5[0] = 66
+    files.h6[0] = 77
+    files.h7[0] = 88
+
+    files.size[1] = 10
+    files.fnv[1] = 555
+    files.sha_done[1] = 1
+    files.h0[1] = 11
+    files.h1[1] = 22
+    files.h2[1] = 33
+    files.h3[1] = 44
+    files.h4[1] = 55
+    files.h5[1] = 66
+    files.h6[1] = 77
+    files.h7[1] = 88
+
+    found = -1
+    match find_existing_group(1, 1) {
+        Some(g) { found = g }
+        None { found = -1 }
+    }
+    assert(found == 3)
+
+    files.h7[1] = 99
+    miss = -1
+    match find_existing_group(1, 1) {
+        Some(g) { miss = g }
+        None { miss = -1 }
+    }
+    assert(miss == -1)
+}
+
+# ---------------------------------------------------------------------------
+# Entry Point
+# ---------------------------------------------------------------------------
+
+exit_code = 0
+match run_scanner() {
+    Ok(v) { exit_code = 0 }
+    Err(e) {
+        print("sdup error: failed to run scan (check sdup.list exists, <64KB, <=256 files, paths <=4095 B)")
+        exit_code = 1
+    }
+}
+exit(exit_code)
