@@ -372,3 +372,57 @@ def test_syntax_s2_expr_fn_and_multi_var_parity(tmp_path: Path) -> None:
     expected = "15\n10\n15\n7\n7\n40\n42\n"
     assert r0.stdout == expected
     assert r2.stdout == expected
+
+
+def test_syntax_s3_table_init_and_diamond_import_parity(tmp_path: Path) -> None:
+    """S3: static `table T[N] = [...]` (incl. hex/neg/multiline/imported) & diamond-import dedup."""
+    _need_bootstrapped()
+    stratac = REPO_ROOT / "build" / "stratac"
+
+    leaf = tmp_path / "leaf.core"
+    leaf.write_text(
+        "table lut[4] = [\n"
+        "    0x428a2f98, -7,\n"
+        "    0, 123456,\n"
+        "]\n"
+        "fn get_lut(i: i64) -> i64 = lut.v[i]\n",
+        encoding="utf-8",
+    )
+    mid = tmp_path / "mid.core"
+    mid.write_text(
+        "import leaf\n"
+        "fn mid_sum() -> i64 = leaf.get_lut(1) + leaf.get_lut(3)\n",
+        encoding="utf-8",
+    )
+    main = tmp_path / "main.core"
+    main.write_text(
+        "import mid\n"
+        "import leaf\n"
+        "print(leaf.get_lut(0))\n"
+        "print(leaf.get_lut(1))\n"
+        "print(leaf.get_lut(2))\n"
+        "print(mid.mid_sum())\n"
+        'test "imported table init preserved in test mode" {\n'
+        "    assert(leaf.get_lut(0) == 0x428a2f98)\n"
+        "    assert(mid.mid_sum() == 123449)\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    expected = "1116352408\n-7\n0\n123449\n"
+
+    env = {**os.environ, "PYTHONPATH": str(REPO_ROOT / "src")}
+    r0 = subprocess.run([sys.executable, "-m", "strata.cli", "run", str(main)], cwd=str(REPO_ROOT), env=env, capture_output=True, text=True, check=True)
+    assert r0.stdout == expected
+
+    t0 = subprocess.run([sys.executable, "-m", "strata.cli", "test", str(main)], cwd=str(REPO_ROOT), env=env, capture_output=True, text=True, check=True)
+    assert "PASS" in t0.stdout
+
+    bin2 = tmp_path / "s3_run"
+    subprocess.run([str(stratac), str(main), str(bin2)], check=True)
+    r2 = subprocess.run([str(bin2)], capture_output=True, text=True, check=True)
+    assert r2.stdout == expected
+
+    tbin2 = tmp_path / "s3_test"
+    subprocess.run([str(stratac), "--test", str(main), str(tbin2)], check=True)
+    t2 = subprocess.run([str(tbin2)], capture_output=True, text=True, check=True)
+    assert "PASS" in t2.stdout

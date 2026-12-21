@@ -11,18 +11,13 @@
 //!   ./strata test tools/strata_exec.core
 
 import std.atomic
+import std.sys
 import strata_sha256
 import strata_common
 
 # ---------------------------------------------------------------------------
 # Direct Linux x86-64 syscalls & page-safe raw memory helpers (inline core1)
 # ---------------------------------------------------------------------------
-
-@arch(x86_64)
-core1 fn _slice_ptr(s: []u8) -> i64 clobbers(rax) {
-    rax = rdi
-    ret
-}
 
 # Page-safe byte load: always loads aligned 8-byte word at (addr & -8), never crosses a page boundary.
 @no_alloc
@@ -46,72 +41,6 @@ fn rd_u64(addr: i64) -> i64 {
     lo = rd_u32(addr)
     hi = rd_u32(addr + 4)
     return lo | (hi << 32)
-}
-
-# Linux sys_write = 1
-@arch(x86_64)
-core1 fn _sys_write(fd: i64, ptr: i64, n: i64) -> i64 clobbers(rax, rcx, r11) {
-    rax = 1
-    syscall
-    ret
-}
-
-# Linux sys_open = 2
-@arch(x86_64)
-core1 fn _sys_open(path_ptr: i64, flags: i64, mode: i64) -> i64 clobbers(rax, rcx, r11) {
-    rax = 2
-    syscall
-    ret
-}
-
-# Linux sys_close = 3
-@arch(x86_64)
-core1 fn _sys_close(fd: i64) -> i64 clobbers(rax, rcx, r11) {
-    rax = 3
-    syscall
-    ret
-}
-
-# Linux sys_lseek = 8 (SEEK_END = 2)
-@arch(x86_64)
-core1 fn _sys_lseek(fd: i64, off: i64, whence: i64) -> i64 clobbers(rax, rcx, r11) {
-    rax = 8
-    syscall
-    ret
-}
-
-# Linux sys_mmap = 9 (rdi=addr, rsi=len, rdx=prot, r10=flags, r8=fd, r9=off)
-@arch(x86_64)
-core1 fn _sys_mmap(addr: i64, length: i64, prot: i64, flags: i64, fd: i64, off: i64) -> i64 clobbers(rax, rcx, r10, r11) {
-    r10 = rcx
-    rax = 9
-    syscall
-    ret
-}
-
-# Linux sys_munmap = 11
-@arch(x86_64)
-core1 fn _sys_munmap(addr: i64, length: i64) -> i64 clobbers(rax, rcx, r11) {
-    rax = 11
-    syscall
-    ret
-}
-
-# Linux sys_memfd_create = 319 (MFD_CLOEXEC = 1)
-@arch(x86_64)
-core1 fn _sys_memfd_create(name_ptr: i64, flags: i64) -> i64 clobbers(rax, rcx, r11) {
-    rax = 319
-    syscall
-    ret
-}
-
-# Linux sys_execveat = 322 (rdi=dirfd, rsi=pathname, rdx=argv, r10=envp, r8=flags)
-@arch(x86_64)
-core1 fn _sys_execveat(dirfd: i64, path_ptr: i64, argv_ptr: i64, envp_ptr: i64, flags: i64) -> i64 clobbers(rax, rcx, r10, r11) {
-    r10 = rcx
-    rax = 322
-    syscall
-    ret
 }
 
 # ---------------------------------------------------------------------------
@@ -247,8 +176,8 @@ fn _open_and_mmap_path(path: []u8) -> i64 {
     }
     _path_cstr[n] = 0
     psl = _path_cstr[0..4096]
-    pptr = _slice_ptr(psl)
-    fd = _sys_open(pptr, 0, 0)
+    pptr = sys.slice_ptr(psl)
+    fd = sys.open(pptr, 0, 0)
     return fd
 }
 
@@ -256,18 +185,18 @@ fn _open_and_mmap_path(path: []u8) -> i64 {
 fn run_inspect(path: []u8) -> i64 {
     fd = _open_and_mmap_path(path)
     if fd < 0 { return _emit_json_error("cannot open SUEF binary") }
-    fsize = _sys_lseek(fd, 0, 2)
+    fsize = sys.lseek(fd, 0, 2)
     if fsize < 32 {
-        _sys_close(fd)
+        sys.close(fd)
         return _emit_json_error("file too small to be SUEF v1")
     }
-    base = _sys_mmap(0, fsize, 1, 2, fd, 0)
-    _sys_close(fd)
+    base = sys.mmap(0, fsize, 1, 2, fd, 0)
+    sys.close(fd)
     if base <= 0 { return _emit_json_error("mmap failed") }
 
     chk = _check_suef_footer(base, fsize)
     if chk != 0 {
-        _sys_munmap(base, fsize)
+        sys.munmap(base, fsize)
         return _emit_json_error("invalid or corrupt SUEF v1 footer")
     }
 
@@ -292,7 +221,7 @@ fn run_inspect(path: []u8) -> i64 {
         sz = rd_u64(e + 16)
 
         if _suef_bounds_ok(off, sz, toc_off) == 0 {
-            _sys_munmap(base, fsize)
+            sys.munmap(base, fsize)
             return _emit_json_error("corrupt SUEF slice bounds")
         }
 
@@ -344,7 +273,7 @@ fn run_inspect(path: []u8) -> i64 {
     } else {
         strata_common.j_str("  ],\n  \"ok\": false\n}\n")
     }
-    _sys_munmap(base, fsize)
+    sys.munmap(base, fsize)
     if all_ok == 0 {
         strata_common.j_flush(2)
         return 1
@@ -357,18 +286,18 @@ fn run_inspect(path: []u8) -> i64 {
 fn run_exec(path: []u8, child_argv: i64, envp: i64) -> i64 {
     fd = _open_and_mmap_path(path)
     if fd < 0 { return _emit_json_error("cannot open SUEF binary") }
-    fsize = _sys_lseek(fd, 0, 2)
+    fsize = sys.lseek(fd, 0, 2)
     if fsize < 32 {
-        _sys_close(fd)
+        sys.close(fd)
         return _emit_json_error("file too small to be SUEF v1")
     }
-    base = _sys_mmap(0, fsize, 1, 2, fd, 0)
-    _sys_close(fd)
+    base = sys.mmap(0, fsize, 1, 2, fd, 0)
+    sys.close(fd)
     if base <= 0 { return _emit_json_error("mmap failed") }
 
     chk = _check_suef_footer(base, fsize)
     if chk != 0 {
-        _sys_munmap(base, fsize)
+        sys.munmap(base, fsize)
         return _emit_json_error("invalid or corrupt SUEF v1 footer")
     }
 
@@ -391,17 +320,17 @@ fn run_exec(path: []u8, child_argv: i64, envp: i64) -> i64 {
     }
 
     if found_off < 0 {
-        _sys_munmap(base, fsize)
+        sys.munmap(base, fsize)
         return _emit_json_error("no linux-x86_64 slice found in SUEF binary")
     }
     if _suef_bounds_ok(found_off, found_sz, toc_off) == 0 {
-        _sys_munmap(base, fsize)
+        sys.munmap(base, fsize)
         return _emit_json_error("corrupt linux-x86_64 slice bounds")
     }
 
     strata_sha256.sha256_mem(base + found_off, found_sz)
     if sha256_matches_mem(found_hash) == 0 {
-        _sys_munmap(base, fsize)
+        sys.munmap(base, fsize)
         return _emit_json_error("SHA-256 verification failed for linux-x86_64 slice")
     }
 
@@ -414,32 +343,32 @@ fn run_exec(path: []u8, child_argv: i64, envp: i64) -> i64 {
     _memfd_name[5] = 97
     _memfd_name[6] = 0
     nsl = _memfd_name[0..16]
-    nptr = _slice_ptr(nsl)
-    mfd = _sys_memfd_create(nptr, 1)
+    nptr = sys.slice_ptr(nsl)
+    mfd = sys.memfd_create(nptr, 1)
     if mfd < 0 {
-        _sys_munmap(base, fsize)
+        sys.munmap(base, fsize)
         return _emit_json_error("memfd_create failed")
     }
 
     written = 0
     loop written < found_sz {
-        w = _sys_write(mfd, base + found_off + written, found_sz - written)
+        w = sys.write(mfd, base + found_off + written, found_sz - written)
         if w <= 0 {
-            _sys_close(mfd)
-            _sys_munmap(base, fsize)
+            sys.close(mfd)
+            sys.munmap(base, fsize)
             return _emit_json_error("write to memfd failed")
         }
         written += w
     }
-    _sys_munmap(base, fsize)
+    sys.munmap(base, fsize)
 
     # Replace current process image directly from RAM (AT_EMPTY_PATH = 4096)
     _empty_cstr[0] = 0
     esl = _empty_cstr[0..4]
-    eptr = _slice_ptr(esl)
-    _sys_execveat(mfd, eptr, child_argv, envp, 4096)
+    eptr = sys.slice_ptr(esl)
+    sys.execveat(mfd, eptr, child_argv, envp, 4096)
 
-    _sys_close(mfd)
+    sys.close(mfd)
     return _emit_json_error("execveat failed")
 }
 
@@ -462,7 +391,7 @@ test "FIPS 180-4 SHA-256 empty string and abc NIST test vectors" {
     # SHA-256("") = e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
     buf empty_msg[8]
     esl = empty_msg[0..8]
-    strata_sha256.sha256_mem(_slice_ptr(esl), 0)
+    strata_sha256.sha256_mem(sys.slice_ptr(esl), 0)
     assert(strata_sha256.out_byte(0) == 227)
     assert(strata_sha256.out_byte(1) == 176)
     assert(strata_sha256.out_byte(2) == 196)
@@ -476,7 +405,7 @@ test "FIPS 180-4 SHA-256 empty string and abc NIST test vectors" {
     abc_msg[1] = 98
     abc_msg[2] = 99
     asl = abc_msg[0..8]
-    strata_sha256.sha256_mem(_slice_ptr(asl), 3)
+    strata_sha256.sha256_mem(sys.slice_ptr(asl), 3)
     assert(strata_sha256.out_byte(0) == 186)
     assert(strata_sha256.out_byte(1) == 120)
     assert(strata_sha256.out_byte(2) == 22)

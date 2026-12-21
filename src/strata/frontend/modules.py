@@ -241,6 +241,10 @@ def resolve_imports(
                 merged_decls.append(arena_copy)
             elif nd in ("ConstDecl", "StructDecl", "EnumDecl"):
                 merged_decls.append(copy.deepcopy(stmt))
+            elif nd == "FieldStore" and stmt.get("is_static_init") and stmt.get("table") in local_arenas:
+                store_copy = copy.deepcopy(stmt)
+                store_copy["table"] = f"{prefix}__{stmt['table']}"
+                merged_decls.append(store_copy)
 
         mod_fns = mod_ir.get("functions", [])
         pub_names = {fn["name"] for fn in mod_fns if fn.get("is_pub")}

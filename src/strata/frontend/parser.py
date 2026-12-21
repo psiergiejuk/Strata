@@ -99,6 +99,8 @@ class _Parser:
                         gvar_first_span = dict(gv_span)
                     if gv_init != 0:
                         gvar_inits.append((slot, gv_init, dict(gv_span)))
+            elif tok.kind == "IDENT" and tok.value == "table":
+                body.extend(self.parse_table_decl_stmts())
             else:
                 body.append(self.parse_stmt())
             if self.peek().kind == "NEWLINE":
@@ -138,6 +140,7 @@ class _Parser:
                         "value": {"node": "IntLit", "layer": "core4", "type": "i64", "value": iv, "span": dict(sp), "tags": []},
                         "span": dict(sp),
                         "tags": ["@no_alloc"],
+                        "is_static_init": True,
                     }
                 )
             body = init_nodes + [self._rewrite_globals(s, gv_tbl, gvars, set()) for s in body]
@@ -185,7 +188,7 @@ class _Parser:
                 self.advance()
                 neg = True
             num_tok = self.expect("INT")
-            init_val = -int(num_tok.value) if neg else int(num_tok.value)
+            init_val = -int(num_tok.value, 0) if neg else int(num_tok.value, 0)
         return [(n, init_val, dict(kw.span)) for n in names]
 
     def _rewrite_globals(self, node: Any, gv_tbl: str, gvars: dict[str, int], shadowed: set[str]) -> Any:
@@ -790,12 +793,73 @@ class _Parser:
             "tags": ["@no_alloc"],
         }
 
-    def parse_table_decl(self) -> dict[str, Any]:
+    def parse_table_decl_stmts(self) -> list[dict[str, Any]]:
         kw = self.expect_ident("table")
         name_tok = self.expect("IDENT")
         self.expect("LBRACKET")
         rows_tok = self.expect("INT")
+        rows = int(rows_tok.value)
         self.expect("RBRACKET")
+        if self.peek().kind == "EQ":
+            self.advance()
+            self.expect("LBRACKET")
+            values: list[tuple[int, dict[str, Any]]] = []
+            self.skip_newlines()
+            while self.peek().kind != "RBRACKET":
+                neg = False
+                sp = dict(self.peek().span)
+                if self.peek().kind == "MINUS":
+                    self.advance()
+                    neg = True
+                num_tok = self.expect("INT")
+                iv = -int(num_tok.value, 0) if neg else int(num_tok.value, 0)
+                values.append((iv, sp))
+                self.skip_newlines()
+                if self.peek().kind == "COMMA":
+                    self.advance()
+                    self.skip_newlines()
+                elif self.peek().kind != "RBRACKET":
+                    t = self.peek()
+                    raise ParseError(
+                        f"Expected ',' or ']' in table initializer, got {t.kind}",
+                        span=Span.from_dict(t.span),
+                        layer="core4",
+                    )
+            self.expect("RBRACKET")
+            if len(values) > rows:
+                raise ParseError(
+                    f"Table '{name_tok.value}' initializer has {len(values)} elements (capacity {rows})",
+                    span=Span.from_dict(kw.span),
+                    layer="core4",
+                )
+            stmts: list[dict[str, Any]] = [
+                {
+                    "node": "TableDecl",
+                    "layer": "core4",
+                    "name": name_tok.value,
+                    "rows": rows,
+                    "layout": "SoA",
+                    "fields": [{"name": "v", "type": "i64"}],
+                    "span": dict(kw.span),
+                    "tags": [],
+                }
+            ]
+            for idx, (iv, sp) in enumerate(values):
+                if iv != 0:
+                    stmts.append(
+                        {
+                            "node": "FieldStore",
+                            "layer": "core4",
+                            "table": name_tok.value,
+                            "field": "v",
+                            "index": {"node": "IntLit", "layer": "core4", "type": "i64", "value": idx, "span": dict(sp), "tags": []},
+                            "value": {"node": "IntLit", "layer": "core4", "type": "i64", "value": iv, "span": dict(sp), "tags": []},
+                            "span": dict(sp),
+                            "tags": ["@no_alloc"],
+                            "is_static_init": True,
+                        }
+                    )
+            return stmts
         layout = "SoA"
         if self.peek().kind == "AT":
             self.advance()
@@ -828,16 +892,21 @@ class _Parser:
                     layer="core4",
                 )
         self.expect("RBRACE")
-        return {
-            "node": "TableDecl",
-            "layer": "core4",
-            "name": name_tok.value,
-            "rows": int(rows_tok.value),
-            "layout": layout,
-            "fields": fields,
-            "span": dict(kw.span),
-            "tags": [],
-        }
+        return [
+            {
+                "node": "TableDecl",
+                "layer": "core4",
+                "name": name_tok.value,
+                "rows": rows,
+                "layout": layout,
+                "fields": fields,
+                "span": dict(kw.span),
+                "tags": [],
+            }
+        ]
+
+    def parse_table_decl(self) -> dict[str, Any]:
+        return self.parse_table_decl_stmts()[0]
 
     def parse_field_store(self) -> dict[str, Any]:
         tbl_tok = self.expect("IDENT")
@@ -944,7 +1013,10 @@ class _Parser:
                     span=Span.from_dict(tok.span),
                     layer="core4",
                 )
-            stmts.append(self.parse_stmt())
+            if self.peek().kind == "IDENT" and self.peek().value == "table":
+                stmts.extend(self.parse_table_decl_stmts())
+            else:
+                stmts.append(self.parse_stmt())
             if self.peek().kind == "NEWLINE":
                 self.skip_newlines()
             elif self.peek().kind != "RBRACE":
