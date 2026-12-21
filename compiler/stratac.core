@@ -28,6 +28,7 @@ var g_rv_cnt, g_rn_len, g_repl_code_p, g_repl_vars_p, g_repl_avar, g_repl_aop: i
 var g_cur_mod, g_mod_cnt, g_req_mod, g_fn_ret_sl, g_protect, g_gvar_cnt, g_check_mode, g_err_cnt: i64
 var g_bench_mode, g_bt0_slot, g_bcnt_slot: i64
 var g_opt_log_any, g_opt_log_plen, g_opt_log_lvl, g_opt_log_cmd, g_opt_log_fmt, g_opt_log_size, g_log_cfg_p1: i64
+var g_tco_active, g_tco_ns, g_tco_nl, g_tco_acc_disp, g_tco_loop_off: i64
 
 # Named global i64 scalars (`var name: i64 [= init]`)
 table gvars[256] {
@@ -2209,10 +2210,27 @@ fn parse_cmp() {
     op = peek_kind()
     if op >= 18 and op <= 23 {
         adv()
-        emit_push_rax_mark()
-        parse_expr()
-        emit_rcx_pop_rax()
-        emit_hex("4839C80F")
+        ridx = g_tok_i
+        cfast = 0
+        if tok.kind[ridx] == 2 {
+            rk = tok.kind[ridx + 1]
+            if rk != 7 and rk != 8 and rk != 9 and rk != 10 and rk != 24 and rk != 25 and rk != 26 and rk != 27 and rk != 28 and rk != 38 {
+                rv = tok.ival[ridx]
+                if rv >= 0 and rv <= 127 {
+                    cfast = 1
+                    g_tok_i = ridx + 1
+                    emit_hex("4883F8")
+                    emit_u8(rv)
+                    emit_u8(0x0F)
+                }
+            }
+        }
+        if cfast == 0 {
+            emit_push_rax_mark()
+            parse_expr()
+            emit_rcx_pop_rax()
+            emit_hex("4839C80F")
+        }
         if op == 18 {
             emit_u8(0x94)
         } else if op == 19 {
@@ -2911,6 +2929,24 @@ fn skip_braced_block() {
     }
 }
 
+fn find_log_fn_off(kw: []u8) -> i64 {
+    log_mod = -1
+    fc = g_fn_cnt
+    for i in 0..fc {
+        if tok_is(fns.start[i], fns.length[i], "_log_cfg_apply") == 1 {
+            log_mod = fns.mod_id[i]
+            break
+        }
+    }
+    if log_mod < 0 { return -1 }
+    for i in 0..fc {
+        if fns.mod_id[i] == log_mod and tok_is(fns.start[i], fns.length[i], kw) == 1 {
+            return fns.code_off[i]
+        }
+    }
+    return -1
+}
+
 fn parse_test_decl() {
     adv()
     nidx = g_tok_i
@@ -2922,13 +2958,21 @@ fn parse_test_decl() {
         skip_braced_block()
         return
     }
-    # Test mode: zero [tf_slot], run block, print PASS/FAIL
+    # Test mode: zero [tf_slot], auto-enable std.log flight recorder if imported, run block, print PASS/FAIL
+    log_beg = find_log_fn_off("test_begin")
+    log_end = find_log_fn_off("test_end")
     tf_off = g_tf_slot
     tot_off = g_tot_tf_slot
     emit_hu32("48C7C0", 0)
     emit_hex("4C8D1D")
     add_rw_reloc(tf_off)
     emit_hex("498903")
+    if log_beg >= 0 {
+        emit_u8(0xE8)
+        p_lb = g_code_len
+        emit_u32(0)
+        patch_rel32(p_lb, log_beg)
+    }
 
     g_in_test = 1
     parse_block()
@@ -2940,11 +2984,29 @@ fn parse_test_decl() {
     emit_hex("488B004883F8000F85")
     p_fail = g_code_len
     emit_u32(0)
+    if log_end >= 0 {
+        emit_hu32("48C7C0", 1)
+        emit_u8(0x50)
+        emit_u8(0xE8)
+        p_le1 = g_code_len
+        emit_u32(0)
+        patch_rel32(p_le1, log_end)
+        emit_hex("4883C408")
+    }
     emit_print_prefixed(80, 65, 83, 83, ns, nl)
     emit_u8(0xE9)
     p_done = g_code_len
     emit_u32(0)
     patch_rel32(p_fail, g_code_len)
+    if log_end >= 0 {
+        emit_hu32("48C7C0", 0)
+        emit_u8(0x50)
+        emit_u8(0xE8)
+        p_le0 = g_code_len
+        emit_u32(0)
+        patch_rel32(p_le0, log_end)
+        emit_hex("4883C408")
+    }
     emit_print_prefixed(70, 65, 73, 76, ns, nl)
     # [tot_off] += 1
     emit_hex("488D0D")
@@ -3475,6 +3537,54 @@ fn parse_loop() {
     }
 }
 
+fn scan_fn_has_add_tco(ns: i64, nl: i64) -> i64 {
+    i = g_tok_i
+    if tok.kind[i] != 13 { return 0 }
+    i += 1
+    d = 1
+    found = 0
+    loop d > 0 and tok.kind[i] != 12 {
+        tk = tok.kind[i]
+        if tk == 13 { d += 1 }
+        if tk == 14 { d -= 1 }
+        if tk == 1 {
+            ts = tok.start[i]
+            tl = tok.length[i]
+            if tok_is(ts, tl, "defer") == 1 or tok_is(ts, tl, "Ok") == 1 or tok_is(ts, tl, "Err") == 1 or tok_is(ts, tl, "Some") == 1 or tok_is(ts, tl, "None") == 1 or tok_is(ts, tl, "loop") == 1 or tok_is(ts, tl, "for") == 1 {
+                return 0
+            }
+            if tok_is(ts, tl, "return") == 1 {
+                rk = tok.kind[i + 1]
+                if rk == 11 or rk == 14 or rk == 12 { return 0 }
+                sc = i + 1
+                pd = 0
+                lp = -1
+                loop tok.kind[sc] != 12 {
+                    sk = tok.kind[sc]
+                    if pd == 0 and (sk == 11 or sk == 14) { break }
+                    if sk == 4 { pd += 1 }
+                    if sk == 5 { pd -= 1 }
+                    if pd == 0 and sk == 7 { lp = sc }
+                    sc += 1
+                }
+                if lp > i + 1 and tok.kind[lp + 1] == 1 and spans_eq(tok.start[lp + 1], tok.length[lp + 1], ns, nl) == 1 and tok.kind[lp + 2] == 4 {
+                    # Verify matching ')' is at sc - 1
+                    cp = lp + 3
+                    cpd = 1
+                    loop cpd > 0 and cp < sc {
+                        if tok.kind[cp] == 4 { cpd += 1 }
+                        if tok.kind[cp] == 5 { cpd -= 1 }
+                        cp += 1
+                    }
+                    if cpd == 0 and cp == sc { found = 1 }
+                }
+            }
+        }
+        i += 1
+    }
+    return found
+}
+
 fn parse_fn() {
     fn_tok_s = g_tok_i
     is_clone = g_is_clone
@@ -3569,6 +3679,26 @@ fn parse_fn() {
         emit_hu32("488985", loc_disp)
     }
 
+    saved_tco_act = g_tco_active
+    saved_tco_ns = g_tco_ns
+    saved_tco_nl = g_tco_nl
+    saved_tco_acc = g_tco_acc_disp
+    saved_tco_lp = g_tco_loop_off
+    g_tco_active = 0
+    if is_clone == 0 and nparams == 1 and g_fn_ret_sl == 0 and g_slvar_cnt == saved_slv and peek_kind() == 13 {
+        if scan_fn_has_add_tco(ns, nl) == 1 {
+            alloc_anon_slots(1)
+            acc_slot = g_var_cnt - g_var_base
+            g_tco_acc_disp = 0 - acc_slot * 8
+            g_tco_ns = ns
+            g_tco_nl = nl
+            g_tco_active = 1
+            emit_hu32("48C785", g_tco_acc_disp)
+            emit_u32(0)
+            g_tco_loop_off = g_code_len
+        }
+    }
+
     is_expr_fn = 0
     if peek_kind() == 6 {
         adv()
@@ -3583,9 +3713,18 @@ fn parse_fn() {
     if fbytes < 16 { fbytes = 16 }
     patch_u32(p_frame, fbytes)
 
-    if is_expr_fn == 0 { emit_hu32("48C7C0", 0) }
+    if g_tco_active == 1 {
+        emit_hu32("488B85", g_tco_acc_disp)
+    } else if is_expr_fn == 0 {
+        emit_hu32("48C7C0", 0)
+    }
     emit_hex("4889EC5DC3")
 
+    g_tco_active = saved_tco_act
+    g_tco_ns = saved_tco_ns
+    g_tco_nl = saved_tco_nl
+    g_tco_acc_disp = saved_tco_acc
+    g_tco_loop_off = saved_tco_lp
     g_var_cnt = saved_cnt
     g_var_base = saved_base
     g_defer_cnt = saved_dcnt
@@ -3994,6 +4133,48 @@ fn parse_stmt() -> i64 {
                     }
                 }
             }
+        }
+        if handled_sl == 0 and g_tco_active == 1 and g_defer_cnt == g_defer_base {
+            rstart = g_tok_i
+            sc = rstart
+            pd = 0
+            lp = -1
+            loop tok.kind[sc] != 12 {
+                sk = tok.kind[sc]
+                if pd == 0 and (sk == 11 or sk == 14) { break }
+                if sk == 4 { pd += 1 }
+                if sk == 5 { pd -= 1 }
+                if pd == 0 and sk == 7 { lp = sc }
+                sc += 1
+            }
+            if lp > rstart and tok.kind[lp + 1] == 1 and spans_eq(tok.start[lp + 1], tok.length[lp + 1], g_tco_ns, g_tco_nl) == 1 and tok.kind[lp + 2] == 4 {
+                cp = lp + 3
+                cpd = 1
+                loop cpd > 0 and cp < sc {
+                    if tok.kind[cp] == 4 { cpd += 1 }
+                    if tok.kind[cp] == 5 { cpd -= 1 }
+                    cp += 1
+                }
+                if cpd == 0 and cp == sc {
+                    tok.kind[lp] = 11
+                    parse_expr()
+                    tok.kind[lp] = 7
+                    emit_hu32("480185", g_tco_acc_disp)
+                    g_tok_i = lp + 3
+                    parse_expr()
+                    eat(5)
+                    emit_hu32("488985", 0 - 8)
+                    emit_u8(0xE9)
+                    p_tco = g_code_len
+                    emit_u32(0)
+                    patch_rel32(p_tco, g_tco_loop_off)
+                    return 0
+                }
+            }
+            parse_expr()
+            emit_hu32("480385", g_tco_acc_disp)
+            emit_hex("4889EC5DC3")
+            return 0
         }
         if handled_sl == 0 {
             if peek_kind() == 11 or peek_kind() == 14 or peek_kind() == 12 {

@@ -2220,7 +2220,116 @@ def lower(
                 "value": {"node": "IntLit", "layer": "core3", "type": "i64", "value": 0, "span": copy_span(pspan), "tags": []},
             }
         )
+        has_auto_log = "std__log__test_begin" in fn_sigs and "std__log__test_end" in fn_sigs
         for t_fn_name, t_label, t_span in test_fn_entries:
+            if has_auto_log:
+                runner_body.append(
+                    {
+                        "node": "ExprStmt",
+                        "layer": "core3",
+                        "span": copy_span(t_span),
+                        "tags": [],
+                        "expr": {
+                            "node": "CallExpr",
+                            "layer": "core3",
+                            "callee": "std__log__test_begin",
+                            "type": "i64",
+                            "args": [],
+                            "span": copy_span(t_span),
+                            "tags": [],
+                        },
+                    }
+                )
+            pass_body: list[dict[str, Any]] = []
+            if has_auto_log:
+                pass_body.append(
+                    {
+                        "node": "ExprStmt",
+                        "layer": "core3",
+                        "span": copy_span(t_span),
+                        "tags": [],
+                        "expr": {
+                            "node": "CallExpr",
+                            "layer": "core3",
+                            "callee": "std__log__test_end",
+                            "type": "i64",
+                            "args": [{"node": "IntLit", "layer": "core3", "type": "i64", "value": 1, "span": copy_span(t_span), "tags": []}],
+                            "span": copy_span(t_span),
+                            "tags": [],
+                        },
+                    }
+                )
+            pass_body.append(
+                {
+                    "node": "PrintStmt",
+                    "layer": "core3",
+                    "span": copy_span(t_span),
+                    "tags": ["@readonly"],
+                    "value": {
+                        "node": "StrLit",
+                        "layer": "core3",
+                        "type": "[]u8",
+                        "value": f"PASS {t_label}",
+                        "span": copy_span(t_span),
+                        "tags": ["@readonly"],
+                    },
+                }
+            )
+            fail_body: list[dict[str, Any]] = []
+            if has_auto_log:
+                fail_body.append(
+                    {
+                        "node": "ExprStmt",
+                        "layer": "core3",
+                        "span": copy_span(t_span),
+                        "tags": [],
+                        "expr": {
+                            "node": "CallExpr",
+                            "layer": "core3",
+                            "callee": "std__log__test_end",
+                            "type": "i64",
+                            "args": [{"node": "IntLit", "layer": "core3", "type": "i64", "value": 0, "span": copy_span(t_span), "tags": []}],
+                            "span": copy_span(t_span),
+                            "tags": [],
+                        },
+                    }
+                )
+            fail_body.extend(
+                [
+                    {
+                        "node": "PrintStmt",
+                        "layer": "core3",
+                        "span": copy_span(t_span),
+                        "tags": ["@readonly"],
+                        "value": {
+                            "node": "StrLit",
+                            "layer": "core3",
+                            "type": "[]u8",
+                            "value": f"FAIL {t_label}",
+                            "span": copy_span(t_span),
+                            "tags": ["@readonly"],
+                        },
+                    },
+                    {
+                        "node": "AssignStmt",
+                        "layer": "core3",
+                        "name": "__total_failed",
+                        "type": "i64",
+                        "span": copy_span(t_span),
+                        "tags": ["@no_alloc"],
+                        "value": {
+                            "node": "BinOp",
+                            "layer": "core3",
+                            "op": "+",
+                            "type": "i64",
+                            "left": {"node": "VarRef", "layer": "core3", "name": "__total_failed", "type": "i64", "span": copy_span(t_span), "tags": []},
+                            "right": {"node": "IntLit", "layer": "core3", "type": "i64", "value": 1, "span": copy_span(t_span), "tags": []},
+                            "span": copy_span(t_span),
+                            "tags": [],
+                        },
+                    },
+                ]
+            )
             runner_body.append(
                 {
                     "node": "IfStmt",
@@ -2245,56 +2354,8 @@ def lower(
                         "span": copy_span(t_span),
                         "tags": [],
                     },
-                    "then_body": [
-                        {
-                            "node": "PrintStmt",
-                            "layer": "core3",
-                            "span": copy_span(t_span),
-                            "tags": ["@readonly"],
-                            "value": {
-                                "node": "StrLit",
-                                "layer": "core3",
-                                "type": "[]u8",
-                                "value": f"PASS {t_label}",
-                                "span": copy_span(t_span),
-                                "tags": ["@readonly"],
-                            },
-                        }
-                    ],
-                    "else_body": [
-                        {
-                            "node": "PrintStmt",
-                            "layer": "core3",
-                            "span": copy_span(t_span),
-                            "tags": ["@readonly"],
-                            "value": {
-                                "node": "StrLit",
-                                "layer": "core3",
-                                "type": "[]u8",
-                                "value": f"FAIL {t_label}",
-                                "span": copy_span(t_span),
-                                "tags": ["@readonly"],
-                            },
-                        },
-                        {
-                            "node": "AssignStmt",
-                            "layer": "core3",
-                            "name": "__total_failed",
-                            "type": "i64",
-                            "span": copy_span(t_span),
-                            "tags": ["@no_alloc"],
-                            "value": {
-                                "node": "BinOp",
-                                "layer": "core3",
-                                "op": "+",
-                                "type": "i64",
-                                "left": {"node": "VarRef", "layer": "core3", "name": "__total_failed", "type": "i64", "span": copy_span(t_span), "tags": []},
-                                "right": {"node": "IntLit", "layer": "core3", "type": "i64", "value": 1, "span": copy_span(t_span), "tags": []},
-                                "span": copy_span(t_span),
-                                "tags": [],
-                            },
-                        },
-                    ],
+                    "then_body": pass_body,
+                    "else_body": fail_body,
                 }
             )
         runner_body.append(

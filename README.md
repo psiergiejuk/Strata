@@ -156,15 +156,15 @@ Core 4 (Ergonomics & Tests) → Core 3 (Scoped Arenas) → Core 2 (Portable Anch
 
 ### Compiler, Toolchain & Targets
 
-- **Stage 2 Self-Hosting Compiler (`compiler/stratac.core`):** pure STRATA, zero `libc`, unconditional W^X. Compiles itself to a **bit-for-bit identical fixed point** (`stratac1 == stratac2`, `173,230 B`), reaches **`15/15` `suite/` parity** (`run` + `--test`), emits **Linux ELF64 and Windows PE32+** (`--target windows-x86_64`), supports W^X-safe `--protect`, diamond-import deduplication, module-scoped `mod_id` dispatch, `[]u8` fat returns, and runtime CPUID AVX2 dispatch. Detailed syntax and bugfix history lives in [CHANGELOG.md](CHANGELOG.md).
+- **Stage 2 Self-Hosting Compiler (`compiler/stratac.core`):** pure STRATA, zero `libc`, unconditional W^X. Compiles itself to a **bit-for-bit identical fixed point** (`stratac1 == stratac2`, `180,844 B`), reaches **`15/15` `suite/` parity** (`run` + `--test`), emits **Linux ELF64 and Windows PE32+** (`--target windows-x86_64`), supports W^X-safe `--protect`, diamond-import deduplication, module-scoped `mod_id` dispatch, `[]u8` fat returns, and runtime CPUID AVX2 dispatch. Detailed syntax and bugfix history lives in [CHANGELOG.md](CHANGELOG.md).
 - **7-Binary Zero-Python Native Toolchain (`tools/`, `make bootstrap`):**
-  - `build/stratac` (`170K`) — self-hosted compiler + native W^X REPL (`--repl`).
-  - `build/strata` (`75K`) — native-first CLI launcher (`tools/strata_cli.core`, behind POSIX `./strata`; set `STRATA_PYTHON=1` to force Stage 0).
-  - `build/strata-mutate` (`43K`) — zero-Python mutation tester (`WNOHANG` + `SIGKILL` timeout, **5.1× faster** than Python).
-  - `build/strata-fetch` (`47K`) — zero-Python `path` dependency fetcher & deterministic SHA-256 `strata.lock` verifier (**171.2× faster** than Python; skips `.git` and symlinks).
-  - `build/strata-pack` (`45K`) — byte-identical SUEF v1 packer + RFC 4231 `HMAC-SHA256` signer/verifier.
-  - `build/strata-exec` (`34K`) — SUEF v1 Linux `binfmt_misc` loader & inspector (**50.6× faster** than Python).
-  - `build/strata-doc` (`25K`) — byte-identical Markdown doc generator.
+  - `build/stratac` (`177K`) — self-hosted compiler + native W^X REPL (`--repl`).
+  - `build/strata` (`103K`) — native-first CLI launcher (`tools/strata_cli.core`, behind POSIX `./strata`; set `STRATA_PYTHON=1` to force Stage 0).
+  - `build/strata-mutate` (`46K`) — zero-Python mutation tester (`WNOHANG` + `SIGKILL` timeout, **5.1× faster** than Python).
+  - `build/strata-fetch` (`57K`) — zero-Python `path` dependency fetcher & deterministic SHA-256 `strata.lock` verifier (**171.2× faster** than Python; skips `.git` and symlinks).
+  - `build/strata-pack` (`48K`) — byte-identical SUEF v1 packer + RFC 4231 `HMAC-SHA256` signer/verifier.
+  - `build/strata-exec` (`37K`) — SUEF v1 Linux `binfmt_misc` loader & inspector (**50.6× faster** than Python).
+  - `build/strata-doc` (`28K`) — byte-identical Markdown doc generator.
 - **Stage 0 (Python) vs Stage 2 (Native) CLI Parity:**
 
 | Mode | Commands | Notes |
@@ -176,7 +176,7 @@ Core 4 (Ergonomics & Tests) → Core 3 (Scoped Arenas) → Core 2 (Portable Anch
 
 - **Native W^X In-Memory REPL (`./strata repl` / `stratac --repl`, Linux `x86_64`):** compiles each line into an anonymous page executed via `__sys_wx_exec(code_ptr, size, arg0)` (`mprotect(RX) → call → mprotect(RW)`, **never `RWX`**, zero VM, zero `libc`). Supports up to 511 named variables, arithmetic/bitwise/short-circuit ops, `if/else`, and `:help` / `:vars` / `:reset` / `exit`. See [examples/wx_exec_demo.core](examples/wx_exec_demo.core).
 - **1-File SUEF v1 Binary (`Linux + Windows x86_64`):** `--target universal-x86_64` produces a single file containing a valid W^X **PE32+** executable for Windows `x86_64` and an embedded Linux `x86_64` ELF64 slice launched from RAM via `memfd_create` + `execveat` using the **`binfmt_misc` loader `strata-exec`** (`/usr/local/bin/strata-exec`, installed by `./scripts/install-binfmt.sh`), with SHA-256 slice integrity (`./strata inspect --json`).
-- **Opt-In Arena Stdlib & Optimizer v1.2:** zero-cost modules (`std.arena`, `std.list`, `std.dict`, `std.file`, `std.fs`, `std.io`, `std.codec`, `std.log` with JSONL default + `--log-path`/`--log-level`/`--log-cmd`/`--log-size`/`--log-format` + `strata log tail` for `/dev/shm/*.ring` and `unix:/dev/log`, `std.string`, `std.sys`, `std.sync`, `std.channel`, `std.toml`, `std.json_scan`, `std.sha256` — 0 B overhead when unused) paired with Core 4 ergonomics (`guard cond else { ... }`, `when { cond => expr, else => expr }` — 0 B overhead in Core 0–2), Core 2 inlining, constant folding, strength reduction, TCO, LICM, caller-saved leaf regalloc, and Core 1 peepholes (disabled automatically in `-g` and `strata debug`). See [examples/ergonomics_demo.core](examples/ergonomics_demo.core).
+- **Opt-In Arena Stdlib & Optimizer v1.2:** zero-cost modules (`std.arena`, `std.list`, `std.dict`, `std.file`, `std.fs`, `std.io`, `std.codec`, `std.log` with JSONL default + `--log-path`/`--log-level`/`--log-cmd`/`--log-size`/`--log-format` + `strata log tail` + automatic `strata test` / `--json` failure capture & `strata debug` `logs` command, `std.string`, `std.sys`, `std.sync`, `std.channel`, `std.toml`, `std.json_scan`, `std.sha256` — 0 B overhead when unused) paired with Core 4 ergonomics (`guard cond else { ... }`, `when { cond => expr, else => expr }` — 0 B overhead in Core 0–2), Core 2 inlining, constant folding, strength reduction, TCO (Stage 0 + Stage 2 Additive TCO), LICM, caller-saved leaf regalloc, and Core 1 peepholes (disabled automatically in `-g` and `strata debug`). See [examples/ergonomics_demo.core](examples/ergonomics_demo.core).
 
 ### Native GUI, Concurrency & Lock-Free IPC
 

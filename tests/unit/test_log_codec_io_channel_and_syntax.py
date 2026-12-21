@@ -45,6 +45,11 @@ def test_guard_and_when_syntax_stage0_and_stage2(tmp_path: Path):
         "    return s\n"
         "}\n\n"
         "fn compact_when(x: i64) -> i64 = when { x < 0 => -x, x == 0 => 100, else => x * 2 }\n\n"
+        "fn guard_compound(a: i64, b: i64) -> i64 {\n"
+        "    guard a > 0 and b > 0 else { return -1 }\n"
+        "    guard a == 10 or b == 10 else { return -2 }\n"
+        "    return a + b\n"
+        "}\n\n"
         'test "guard and when semantics" {\n'
         "    assert(classify(-100) == -1)\n"
         "    assert(classify(250) == -2)\n"
@@ -55,6 +60,11 @@ def test_guard_and_when_syntax_stage0_and_stage2(tmp_path: Path):
         "    assert(compact_when(-7) == 7)\n"
         "    assert(compact_when(0) == 100)\n"
         "    assert(compact_when(9) == 18)\n"
+        "    assert(guard_compound(-1, 10) == -1)\n"
+        "    assert(guard_compound(10, 0) == -1)\n"
+        "    assert(guard_compound(3, 4) == -2)\n"
+        "    assert(guard_compound(10, 4) == 14)\n"
+        "    assert(guard_compound(4, 10) == 14)\n"
         "}\n"
     )
     _run_both(tmp_path, "guard_when", code, 1)
@@ -486,3 +496,81 @@ def test_std_sync_barrier_and_std_channel_stage0_and_stage2(tmp_path: Path):
         "}\n"
     )
     _run_both(tmp_path, "barrier_chan", code, 2)
+
+
+def test_auto_flight_recorder_in_strata_test_and_json(tmp_path: Path):
+    """Importing std.log automatically captures logs per test block and dumps JSONL only on failure."""
+    stratac = ROOT / "build" / "stratac"
+    if not stratac.exists():
+        pytest.skip("bootstrap binaries not built")
+
+    src = tmp_path / "auto_log_test.core"
+    src.write_text(
+        "import std.log\n\n"
+        'test "passing test stays silent" {\n'
+        '    log.info("silent_ok")\n'
+        "    assert(1 == 1)\n"
+        "}\n\n"
+        'test "failing test auto dumps flight recorder" {\n'
+        '    log.info("step_1")\n'
+        '    log.warn_i64("bad_val", 99)\n'
+        "    assert(1 == 2)\n"
+        "}\n",
+        encoding="utf-8",
+    )
+
+    # Stage 2 native --test
+    out2 = tmp_path / "auto_log_s2"
+    subprocess.run([str(stratac), "--test", str(src), str(out2)], cwd=ROOT, check=True)
+    r2 = subprocess.run([str(out2)], capture_output=True, text=True)
+    assert r2.returncode != 0
+    assert "PASS passing test stays silent" in r2.stdout
+    assert "FAIL failing test auto dumps flight recorder" in r2.stdout
+    assert "silent_ok" not in r2.stderr
+    assert "step_1" in r2.stderr
+    assert '"msg":"bad_val","val":99' in r2.stderr
+
+    # Stage 0 Python strata test --json includes parsed "logs" array on failure
+    env0 = {"STRATA_PYTHON": "1", "PYTHONPATH": str(ROOT / "src"), "PATH": os.environ.get("PATH", "")}
+    r0 = subprocess.run(
+        [str(ROOT / "strata"), "test", "--json", str(src)],
+        cwd=ROOT,
+        env=env0,
+        capture_output=True,
+        text=True,
+    )
+    assert r0.returncode != 0
+    data = json.loads(r0.stdout)
+    assert data["ok"] is False
+    assert data["tests"]["passed"] == 1
+    assert data["tests"]["failed"] == 1
+    logs = data["tests"].get("logs", [])
+    assert len(logs) == 2
+    assert logs[0]["level"] == "info" and logs[0]["msg"] == "step_1"
+    assert logs[1]["level"] == "warn" and logs[1]["msg"] == "bad_val" and logs[1]["val"] == 99
+
+
+def test_debugger_logs_command_captures_std_log(tmp_path: Path):
+    """strata debug executes std.log calls without crashing and exposes them via 'logs'."""
+    import io
+    from strata.interp.debugger import debug_core2
+    from strata.pipeline import compile_all_layers
+
+    code = (
+        "import std.log\n"
+        "fn work(x: i64) -> i64 {\n"
+        '    log.info("enter_work")\n'
+        '    log.warn_i64("temp", x)\n'
+        "    return x + 1\n"
+        "}\n"
+        "r = work(95)\n"
+        "exit(r)\n"
+    )
+    res = compile_all_layers(code, filename="dbg_log.core", base_dir=ROOT, debug=True)
+    stdin = io.StringIO("b 8\nc\nlogs\nc\n")
+    stdout = io.StringIO()
+    rc = debug_core2(res["core2"], code, "dbg_log.core", stdin=stdin, stdout=stdout)
+    out = stdout.getvalue()
+    assert rc == 96
+    assert "[INFO]" in out and "enter_work" in out
+    assert "[WARN]" in out and "temp" in out and "val=95" in out

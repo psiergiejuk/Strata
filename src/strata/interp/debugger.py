@@ -26,6 +26,7 @@ def debug_core2(
     bp_count = 0
     step_mode = True
     started = False
+    log_events: list[dict[str, Any]] = []
 
     stdout.write(f"STRATA Debugger — {filename} (type 'h' for help)\n")
 
@@ -86,6 +87,14 @@ def debug_core2(
                 for depth, frame in enumerate(reversed(call_stack)):
                     stdout.write(f"  #{depth} {frame}\n")
                 continue
+            if cmd in ("log", "logs"):
+                if not log_events:
+                    stdout.write("(no log events)\n")
+                else:
+                    for idx, ev in enumerate(log_events):
+                        val_s = f" val={ev['val']}" if ev["val"] is not None else ""
+                        stdout.write(f"  #{idx} [{ev['level']}] line {ev['line']} ({ev['fn']}): {ev['msg']}{val_s}\n")
+                continue
             if cmd in ("l", "list"):
                 if line > 0:
                     _show_source(line)
@@ -99,6 +108,7 @@ def debug_core2(
                     "  p <var>   print variable value\n"
                     "  vars      list all local variables\n"
                     "  bt        show call backtrace\n"
+                    "  logs      show captured std.log flight-recorder events\n"
                     "  l         list source around current line\n"
                     "  q         quit debugger\n"
                 )
@@ -123,7 +133,7 @@ def debug_core2(
             _prompt(stmt, env, call_stack)
 
     try:
-        rc, prog_out = exec_core2(core2_ir, on_stmt=_on_stmt)
+        rc, prog_out = exec_core2(core2_ir, on_stmt=_on_stmt, log_events=log_events)
     except _QuitDebug:
         stdout.write("Debugger terminated.\n")
         return 0

@@ -36,6 +36,24 @@ def _trunc_div(a: int, b: int) -> int:
     return _to_i64(-q if (a < 0) ^ (b < 0) else q)
 
 
+_LOG_LEVEL_FUNCS: dict[str, tuple[str, bool]] = {
+    "std__log__debug": ("DEBUG", False),
+    "std__log__info": ("INFO", False),
+    "std__log__warn": ("WARN", False),
+    "std__log__error": ("ERROR", False),
+    "std__log__debug_i64": ("DEBUG", True),
+    "std__log__info_i64": ("INFO", True),
+    "std__log__warn_i64": ("WARN", True),
+    "std__log__error_i64": ("ERROR", True),
+}
+
+
+def _decode_log_msg(raw: Any) -> str:
+    if isinstance(raw, bytes):
+        return raw.decode("utf-8", errors="replace")
+    return str(raw)
+
+
 def _eval_expr(
     expr: dict[str, Any],
     env: dict[str, Any],
@@ -44,6 +62,7 @@ def _eval_expr(
     stdout_chunks: list[str],
     on_stmt: Any = None,
     call_stack: list[str] | None = None,
+    log_events: list[dict[str, Any]] | None = None,
 ) -> Any:
     kind = expr["node"]
     if kind == "IntConst":
@@ -52,6 +71,8 @@ def _eval_expr(
         return float(expr["value"])
     if kind == "BoolConst":
         return 1 if expr["value"] else 0
+    if kind == "SliceConst":
+        return expr["data"].encode("utf-8")
     if kind == "VarLoad":
         return env[expr["name"]]
     if kind == "LoadByte":
@@ -176,15 +197,40 @@ def _eval_expr(
                 os.write(out_fd, chunk)
         return total
     if kind == "CallExpr":
-        fn = fns[expr["callee"]]
+        callee = expr["callee"]
+        if callee.startswith("std__log__"):
+            arg_vals = [_eval_expr(a, env, fns, arenas, stdout_chunks, on_stmt, call_stack, log_events) for a in expr["args"]]
+            if callee in _LOG_LEVEL_FUNCS:
+                lvl_name, has_val = _LOG_LEVEL_FUNCS[callee]
+                msg_text = _decode_log_msg(arg_vals[0]) if arg_vals else ""
+                val_item = int(arg_vals[-1]) if has_val and len(arg_vals) >= 2 else None
+                if log_events is not None:
+                    if len(log_events) >= 128:
+                        log_events.pop(0)
+                    log_events.append({
+                        "level": lvl_name,
+                        "msg": msg_text,
+                        "val": val_item,
+                        "line": int(expr.get("span", {}).get("line", 0)),
+                        "fn": call_stack[-1] if call_stack else "<main>",
+                    })
+                return 1
+            if callee == "std__log__clear":
+                if log_events is not None:
+                    log_events.clear()
+                return 0
+            if callee == "std__log__count":
+                return len(log_events) if log_events is not None else 0
+            return 0
+        fn = fns[callee]
         if fn["node"] != "FnDef":
             raise ValueError(f"Core 2 interpreter cannot execute target-specific {fn['node']} '{fn['name']}'")
-        arg_vals = [_eval_expr(a, env, fns, arenas, stdout_chunks, on_stmt, call_stack) for a in expr["args"]]
+        arg_vals = [_eval_expr(a, env, fns, arenas, stdout_chunks, on_stmt, call_stack, log_events) for a in expr["args"]]
         fn_env = {p["name"]: v for p, v in zip(fn["params"], arg_vals)}
         if call_stack is not None:
-            call_stack.append(expr["callee"])
+            call_stack.append(callee)
         try:
-            _exec_stmts(fn["body"], fn_env, fns, arenas, stdout_chunks, on_stmt, call_stack)
+            _exec_stmts(fn["body"], fn_env, fns, arenas, stdout_chunks, on_stmt, call_stack, log_events)
         except _ReturnSignal as ret:
             return ret.value
         finally:
@@ -285,6 +331,7 @@ def _exec_stmts(
     stdout_chunks: list[str],
     on_stmt: Any = None,
     call_stack: list[str] | None = None,
+    log_events: list[dict[str, Any]] | None = None,
 ) -> int | None:
     for stmt in stmts:
         if on_stmt is not None:
@@ -331,9 +378,9 @@ def _exec_stmts(
             length = int(_eval_expr(stmt["length"], env, fns, arenas, stdout_chunks))
             stdout_chunks.append(raw[:length].decode("utf-8", errors="replace") + "\n")
         elif kind == "VarStore":
-            env[stmt["name"]] = _eval_expr(stmt["value"], env, fns, arenas, stdout_chunks, on_stmt, call_stack)
+            env[stmt["name"]] = _eval_expr(stmt["value"], env, fns, arenas, stdout_chunks, on_stmt, call_stack, log_events)
         elif kind == "ReturnStmt":
-            raise _ReturnSignal(_eval_expr(stmt["value"], env, fns, arenas, stdout_chunks, on_stmt, call_stack))
+            raise _ReturnSignal(_eval_expr(stmt["value"], env, fns, arenas, stdout_chunks, on_stmt, call_stack, log_events))
         elif kind == "SysWrite":
             fd = int(_eval_expr(stmt["fd_expr"], env, fns, arenas, stdout_chunks)) if "fd_expr" in stmt else stmt["fd"]
             if fd == 1:
@@ -349,7 +396,7 @@ def _exec_stmts(
             else:
                 os.write(fd, text.encode("utf-8"))
         elif kind == "ExprStmt":
-            _eval_expr(stmt["expr"], env, fns, arenas, stdout_chunks)
+            _eval_expr(stmt["expr"], env, fns, arenas, stdout_chunks, on_stmt, call_stack, log_events)
         elif kind == "SysPathOp":
             _eval_expr(stmt, env, fns, arenas, stdout_chunks)
         elif kind == "SysClose":
@@ -360,7 +407,7 @@ def _exec_stmts(
             return _eval_expr(stmt["code"], env, fns, arenas, stdout_chunks) & 0xFF
         elif kind == "IfStmt":
             branch = stmt["then_body"] if _eval_cmp(stmt["cond"], env, fns, arenas, stdout_chunks) else stmt["else_body"]
-            rc = _exec_stmts(branch, env, fns, arenas, stdout_chunks, on_stmt, call_stack)
+            rc = _exec_stmts(branch, env, fns, arenas, stdout_chunks, on_stmt, call_stack, log_events)
             if rc is not None:
                 return rc
         elif kind == "LoopStmt":
@@ -370,7 +417,7 @@ def _exec_stmts(
                 if iters > _MAX_LOOP_ITERS:
                     raise RuntimeError("Core 2 interpreter loop iteration limit exceeded")
                 try:
-                    rc = _exec_stmts(stmt["body"], env, fns, arenas, stdout_chunks, on_stmt, call_stack)
+                    rc = _exec_stmts(stmt["body"], env, fns, arenas, stdout_chunks, on_stmt, call_stack, log_events)
                 except _BreakSignal:
                     break
                 except _ContinueSignal:
@@ -390,6 +437,7 @@ def exec_core2(
     core2_ir: dict[str, Any],
     *,
     on_stmt: Any = None,
+    log_events: list[dict[str, Any]] | None = None,
 ) -> tuple[int, str]:
     """Execute portable Core 2 IR directly and return (exit_code, stdout)."""
     validate_ir(core2_ir, "core2")
@@ -398,7 +446,7 @@ def exec_core2(
     arenas: dict[str, list[int]] = {}
     stdout_chunks: list[str] = []
     call_stack = ["<main>"]
-    rc = _exec_stmts(core2_ir["body"], env, fns, arenas, stdout_chunks, on_stmt, call_stack)
+    rc = _exec_stmts(core2_ir["body"], env, fns, arenas, stdout_chunks, on_stmt, call_stack, log_events)
     return (0 if rc is None else rc, "".join(stdout_chunks))
 
 
