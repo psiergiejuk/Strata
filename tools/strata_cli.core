@@ -7,118 +7,15 @@
 //! All other commands / flags fall back seamlessly via execve to `python3 -m strata.cli`.
 
 import std.atomic
+import std.sys
 import strata_common
 
 # ---------------------------------------------------------------------------
 # Linux x86-64 direct syscall layer
 # ---------------------------------------------------------------------------
 
-@arch(x86_64)
-core1 fn _slice_ptr(s: []u8) -> i64 clobbers(rax) {
-    rax = rdi
-    ret
-}
-
 @no_alloc
 fn rd_u64(addr: i64) -> i64 = atomic.load(addr)
-
-@arch(x86_64)
-core1 fn _sys_read(fd: i64, ptr: i64, n: i64) -> i64 clobbers(rax, rcx, r11) {
-    rax = 0
-    syscall
-    ret
-}
-
-@arch(x86_64)
-core1 fn _sys_write(fd: i64, ptr: i64, n: i64) -> i64 clobbers(rax, rcx, r11) {
-    rax = 1
-    syscall
-    ret
-}
-
-@arch(x86_64)
-core1 fn _sys_open(path_ptr: i64, flags: i64, mode: i64) -> i64 clobbers(rax, rcx, r11) {
-    rax = 2
-    syscall
-    ret
-}
-
-@arch(x86_64)
-core1 fn _sys_close(fd: i64) -> i64 clobbers(rax, rcx, r11) {
-    rax = 3
-    syscall
-    ret
-}
-
-@arch(x86_64)
-core1 fn _sys_access(path_ptr: i64, mode: i64) -> i64 clobbers(rax, rcx, r11) {
-    rax = 21
-    syscall
-    ret
-}
-
-@arch(x86_64)
-core1 fn _sys_pipe(fds_ptr: i64) -> i64 clobbers(rax, rcx, r11) {
-    rax = 22
-    syscall
-    ret
-}
-
-@arch(x86_64)
-core1 fn _sys_dup2(oldfd: i64, newfd: i64) -> i64 clobbers(rax, rcx, r11) {
-    rax = 33
-    syscall
-    ret
-}
-
-@arch(x86_64)
-core1 fn _sys_getpid() -> i64 clobbers(rax, rcx, r11) {
-    rax = 39
-    syscall
-    ret
-}
-
-@arch(x86_64)
-core1 fn _sys_fork() -> i64 clobbers(rax, rcx, r11) {
-    rax = 57
-    syscall
-    ret
-}
-
-@arch(x86_64)
-core1 fn _sys_execve(path_ptr: i64, argv_ptr: i64, envp_ptr: i64) -> i64 clobbers(rax, rcx, r11) {
-    rax = 59
-    syscall
-    ret
-}
-
-@arch(x86_64)
-core1 fn _sys_wait4(pid: i64, status_ptr: i64, options: i64, rusage: i64) -> i64 clobbers(rax, rcx, r11) {
-    rax = 61
-    syscall
-    ret
-}
-
-@arch(x86_64)
-core1 fn _sys_mkdir(path_ptr: i64, mode: i64) -> i64 clobbers(rax, rcx, r11) {
-    rax = 83
-    syscall
-    ret
-}
-
-@arch(x86_64)
-core1 fn _sys_unlink(path_ptr: i64) -> i64 clobbers(rax, rcx, r11) {
-    rax = 87
-    syscall
-    ret
-}
-
-@arch(x86_64)
-core1 fn _sys_chmod(path_ptr: i64, mode: i64) -> i64 clobbers(rax, rcx, r11) {
-    rax = 90
-    syscall
-    ret
-}
 
 # ---------------------------------------------------------------------------
 # Static buffers & string pool (zero heap)
@@ -145,7 +42,7 @@ buf _pfd[16]
 @no_alloc
 fn _pool_cur() -> i64 {
     ps = _pool[0..65536]
-    return _slice_ptr(ps) + pool_pos
+    return sys.slice_ptr(ps) + pool_pos
 }
 
 @no_alloc
@@ -241,7 +138,7 @@ fn _intern_join(dir_ptr: i64, name: []u8) -> i64 {
 }
 
 @no_alloc
-fn _puts(fd: i64, s: []u8) -> i64 = strata_common.write_all(fd, _slice_ptr(s), s.len)
+fn _puts(fd: i64, s: []u8) -> i64 = strata_common.write_all(fd, sys.slice_ptr(s), s.len)
 
 @no_alloc
 fn _cstr_len(ptr: i64) -> i64 {
@@ -297,10 +194,10 @@ fn _env_is_one(envp_ptr: i64, name: []u8) -> i64 {
 
 @no_alloc
 fn _write_file_simple(path_ptr: i64, content: []u8) -> i64 {
-    fd = _sys_open(path_ptr, 577, 420)
+    fd = sys.open(path_ptr, 577, 420)
     if fd < 0 { return -1 }
-    rc = strata_common.write_all(fd, _slice_ptr(content), content.len)
-    _sys_close(fd)
+    rc = strata_common.write_all(fd, sys.slice_ptr(content), content.len)
+    sys.close(fd)
     return rc
 }
 
@@ -337,50 +234,50 @@ fn _rd_u32_buf_ws(off: i64) -> i64 {
 
 @no_alloc
 fn _spawn_argv(exe_ptr: i64, argv_mem: i64, envp_ptr: i64) -> i64 {
-    pid = _sys_fork()
+    pid = sys.fork()
     if pid < 0 { return 1 }
     if pid == 0 {
-        _sys_execve(exe_ptr, argv_mem, envp_ptr)
+        sys.execve(exe_ptr, argv_mem, envp_ptr)
         exit(127)
     }
     ws_sl = _wait_st[0..16]
-    ws_ptr = _slice_ptr(ws_sl)
-    _sys_wait4(pid, ws_ptr, 0, 0)
+    ws_ptr = sys.slice_ptr(ws_sl)
+    sys.wait4(pid, ws_ptr, 0, 0)
     return _wait_rc(_rd_u32_buf_ws(0))
 }
 
 @no_alloc
 fn _spawn_json_merge_err(exe_ptr: i64, argv_mem: i64, envp_ptr: i64) -> i64 {
     pfd_sl = _pfd[0..16]
-    pfd_ptr = _slice_ptr(pfd_sl)
-    if _sys_pipe(pfd_ptr) < 0 { return _spawn_argv(exe_ptr, argv_mem, envp_ptr) }
+    pfd_ptr = sys.slice_ptr(pfd_sl)
+    if sys.pipe(pfd_ptr) < 0 { return _spawn_argv(exe_ptr, argv_mem, envp_ptr) }
     rfd = _rd_u32_buf_pfd(0)
     wfd = _rd_u32_buf_pfd(4)
-    pid = _sys_fork()
+    pid = sys.fork()
     if pid < 0 {
-        _sys_close(rfd)
-        _sys_close(wfd)
+        sys.close(rfd)
+        sys.close(wfd)
         return 1
     }
     if pid == 0 {
-        _sys_close(rfd)
-        _sys_dup2(wfd, 2)
-        _sys_close(wfd)
-        _sys_execve(exe_ptr, argv_mem, envp_ptr)
+        sys.close(rfd)
+        sys.dup2(wfd, 2)
+        sys.close(wfd)
+        sys.execve(exe_ptr, argv_mem, envp_ptr)
         exit(127)
     }
-    _sys_close(wfd)
+    sys.close(wfd)
     pb_sl = _pipe_buf[0..16384]
-    pb_ptr = _slice_ptr(pb_sl)
+    pb_ptr = sys.slice_ptr(pb_sl)
     nread = 0
     loop nread < 16384 {
-        r = _sys_read(rfd, pb_ptr + nread, 16384 - nread)
+        r = sys.read(rfd, pb_ptr + nread, 16384 - nread)
         if r <= 0 { break }
         nread += r
     }
-    _sys_close(rfd)
+    sys.close(rfd)
     ws_sl = _wait_st[0..16]
-    _sys_wait4(pid, _slice_ptr(ws_sl), 0, 0)
+    sys.wait4(pid, sys.slice_ptr(ws_sl), 0, 0)
     rc = _wait_rc(_rd_u32_buf_ws(0))
     if rc != 0 and nread > 0 { strata_common.write_all(1, pb_ptr, nread) }
     return rc
@@ -411,7 +308,7 @@ fn _exec_python(argc: i64, argv_ptr: i64, envp_ptr: i64) -> i64 {
         i += 1
     }
     _wr_u64_pool(0)
-    _sys_execve(env_bin, av_mem, envp_ptr)
+    sys.execve(env_bin, av_mem, envp_ptr)
     _puts(2, "error: failed to exec python3 fallback\n")
     return 127
 }
@@ -433,17 +330,17 @@ fn _toml_match_key(a: i64, b: i64, key: []u8) -> i64 {
 fn _load_toml() -> i64 {
     has_toml = 0
     p = _intern_str("strata.toml")
-    fd = _sys_open(p, 0, 0)
+    fd = sys.open(p, 0, 0)
     if fd < 0 { return 0 }
     tsl = _toml[0..16384]
-    tp = _slice_ptr(tsl)
+    tp = sys.slice_ptr(tsl)
     n = 0
     loop n < 16384 {
-        r = _sys_read(fd, tp + n, 16384 - n)
+        r = sys.read(fd, tp + n, 16384 - n)
         if r <= 0 { break }
         n += r
     }
-    _sys_close(fd)
+    sys.close(fd)
     has_toml = 1
     pos = 0
     in_proj = 0
@@ -616,18 +513,18 @@ if argc == 2 {
 }
 
 # 1) repl -> native build/stratac --repl
-if strata_common.str_eq(cmd, "repl") == 1 and argc == 2 and _sys_access(stratac_bin, 1) == 0 {
+if strata_common.str_eq(cmd, "repl") == 1 and argc == 2 and sys.access(stratac_bin, 1) == 0 {
     _align8_pool()
     av = _pool_cur()
     _wr_u64_pool(stratac_bin)
     _wr_u64_pool(fl_repl)
     _wr_u64_pool(0)
-    _sys_execve(stratac_bin, av, envp_ptr)
+    sys.execve(stratac_bin, av, envp_ptr)
     exit(127)
 }
 
 # 2) exec <bin> [args...] -> native build/strata-exec
-if strata_common.str_eq(cmd, "exec") == 1 and argc >= 3 and _sys_access(exec_bin, 1) == 0 {
+if strata_common.str_eq(cmd, "exec") == 1 and argc >= 3 and sys.access(exec_bin, 1) == 0 {
     _align8_pool()
     av = _pool_cur()
     _wr_u64_pool(exec_bin)
@@ -637,12 +534,12 @@ if strata_common.str_eq(cmd, "exec") == 1 and argc >= 3 and _sys_access(exec_bin
         i += 1
     }
     _wr_u64_pool(0)
-    _sys_execve(exec_bin, av, envp_ptr)
+    sys.execve(exec_bin, av, envp_ptr)
     exit(127)
 }
 
 # 3) inspect --json <bin> -> native build/strata-exec --inspect
-if strata_common.str_eq(cmd, "inspect") == 1 and _sys_access(exec_bin, 1) == 0 {
+if strata_common.str_eq(cmd, "inspect") == 1 and sys.access(exec_bin, 1) == 0 {
     is_json = 0
     bin_p = 0
     i = 2
@@ -672,7 +569,7 @@ is_sign_cmd = 0
 if strata_common.str_eq(cmd, "sign") == 1 or strata_common.str_eq(cmd, "verify-sig") == 1 {
     is_sign_cmd = 1
 }
-if is_sign_cmd == 1 and _sys_access(pack_bin, 1) == 0 {
+if is_sign_cmd == 1 and sys.access(pack_bin, 1) == 0 {
     is_json = 0
     bin_p = 0
     key_p = _intern_str("strata-default-signing-key")
@@ -707,15 +604,15 @@ if is_sign_cmd == 1 and _sys_access(pack_bin, 1) == 0 {
 }
 
 # 5) doc <file.core> -> native build/strata-doc
-if strata_common.str_eq(cmd, "doc") == 1 and argc == 3 and _sys_access(doc_bin, 1) == 0 {
+if strata_common.str_eq(cmd, "doc") == 1 and argc == 3 and sys.access(doc_bin, 1) == 0 {
     ap = rd_u64(argv_ptr + 16)
-    if strata_common.rd_u8(ap) != 45 and _sys_access(ap, 0) == 0 {
+    if strata_common.rd_u8(ap) != 45 and sys.access(ap, 0) == 0 {
         _align8_pool()
         av = _pool_cur()
         _wr_u64_pool(doc_bin)
         _wr_u64_pool(ap)
         _wr_u64_pool(0)
-        _sys_execve(doc_bin, av, envp_ptr)
+        sys.execve(doc_bin, av, envp_ptr)
         exit(127)
     }
 }
@@ -724,11 +621,11 @@ if strata_common.str_eq(cmd, "doc") == 1 and argc == 3 and _sys_access(doc_bin, 
 if strata_common.str_eq(cmd, "new") == 1 and argc == 3 {
     dir_p = rd_u64(argv_ptr + 16)
     if strata_common.rd_u8(dir_p) != 45 {
-        if _sys_access(dir_p, 0) == 0 {
+        if sys.access(dir_p, 0) == 0 {
             _puts(2, "error: directory already exists\n")
             exit(1)
         }
-        if _sys_mkdir(dir_p, 493) < 0 {
+        if sys.mkdir(dir_p, 493) < 0 {
             _puts(2, "error: failed to create project directory\n")
             exit(1)
         }
@@ -763,10 +660,10 @@ if strata_common.str_eq(cmd, "new") == 1 and argc == 3 {
         _pb_str("!\")\nexit(0)\n")
         mc_len = pool_pos - s0
         mc_path = _intern_join(dir_p, "main.core")
-        fd = _sys_open(mc_path, 577, 420)
+        fd = sys.open(mc_path, 577, 420)
         if fd >= 0 {
             strata_common.write_all(fd, mc_ptr, mc_len)
-            _sys_close(fd)
+            sys.close(fd)
         }
 
         s0 = pool_pos
@@ -778,10 +675,10 @@ if strata_common.str_eq(cmd, "new") == 1 and argc == 3 {
         _pb_str("\"\nversion = \"0.1.0\"\nentry = \"main.core\"\ntarget = \"linux-x86_64\"\noutput_dir = \"build\"\n")
         tm_len = pool_pos - s0
         tm_path = _intern_join(dir_p, "strata.toml")
-        fd = _sys_open(tm_path, 577, 420)
+        fd = sys.open(tm_path, 577, 420)
         if fd >= 0 {
             strata_common.write_all(fd, tm_ptr, tm_len)
-            _sys_close(fd)
+            sys.close(fd)
         }
 
         s0 = pool_pos
@@ -793,10 +690,10 @@ if strata_common.str_eq(cmd, "new") == 1 and argc == 3 {
         _pb_str("\n\n```bash\nstrata run\nstrata test\nstrata build\nstrata verify\nstrata clean\n```\n")
         rm_len = pool_pos - s0
         rm_path = _intern_join(dir_p, "README.md")
-        fd = _sys_open(rm_path, 577, 420)
+        fd = sys.open(rm_path, 577, 420)
         if fd >= 0 {
             strata_common.write_all(fd, rm_ptr, rm_len)
-            _sys_close(fd)
+            sys.close(fd)
         }
 
         _puts(1, "Created new STRATA project (with strata.toml)\n")
@@ -825,7 +722,7 @@ if strata_common.str_eq(cmd, "clean") == 1 and argc == 2 {
         _puts(2, "error: refusing to clean unsafe output_dir\n")
         exit(1)
     }
-    if _sys_access(od_ptr, 0) == 0 {
+    if sys.access(od_ptr, 0) == 0 {
         _align8_pool()
         av = _pool_cur()
         _wr_u64_pool(fl_rm)
@@ -846,7 +743,7 @@ is_brt = 0
 if strata_common.str_eq(cmd, "build") == 1 or strata_common.str_eq(cmd, "run") == 1 or strata_common.str_eq(cmd, "test") == 1 {
     is_brt = 1
 }
-if is_brt == 1 and _sys_access(stratac_bin, 1) == 0 {
+if is_brt == 1 and sys.access(stratac_bin, 1) == 0 {
     want_native = use_native_env
     want_debug = 0
     want_protect = 0
@@ -897,11 +794,11 @@ if is_brt == 1 and _sys_access(stratac_bin, 1) == 0 {
                 }
             }
         }
-        if src_p != 0 and _sys_access(src_p, 0) == 0 {
+        if src_p != 0 and sys.access(src_p, 0) == 0 {
             if strata_common.str_eq(cmd, "run") == 1 or strata_common.str_eq(cmd, "test") == 1 {
                 tmp_exe = _pool_cur()
                 _pb_str("/tmp/strata_nat_")
-                _pb_int(_sys_getpid())
+                _pb_int(sys.getpid())
                 _pb_ch(0)
                 _align8_pool()
                 av = _pool_cur()
@@ -914,7 +811,7 @@ if is_brt == 1 and _sys_access(stratac_bin, 1) == 0 {
                 _wr_u64_pool(0)
                 rc = _spawn_argv(stratac_bin, av, envp_ptr)
                 if rc != 0 {
-                    _sys_unlink(tmp_exe)
+                    sys.unlink(tmp_exe)
                     exit(rc)
                 }
                 _align8_pool()
@@ -922,7 +819,7 @@ if is_brt == 1 and _sys_access(stratac_bin, 1) == 0 {
                 _wr_u64_pool(tmp_exe)
                 _wr_u64_pool(0)
                 rc = _spawn_argv(tmp_exe, av2, envp_ptr)
-                _sys_unlink(tmp_exe)
+                sys.unlink(tmp_exe)
                 exit(rc)
             }
             if tgt_p == 0 { tgt_p = _intern_str("linux-x86_64") }
@@ -940,17 +837,17 @@ if is_brt == 1 and _sys_access(stratac_bin, 1) == 0 {
                 _pb_ch(0)
             }
             if _cstr_eq(tgt_p, "universal-x86_64") == 1 {
-                if _sys_access(pack_bin, 1) != 0 {
+                if sys.access(pack_bin, 1) != 0 {
                     _puts(2, "error: '--native --target universal-x86_64' requires build/strata-pack (run 'make bootstrap')\n")
                     exit(2)
                 }
                 lin_tmp = _pool_cur()
                 _pb_str("/tmp/strata_lin_")
-                _pb_int(_sys_getpid())
+                _pb_int(sys.getpid())
                 _pb_ch(0)
                 win_tmp = _pool_cur()
                 _pb_str("/tmp/strata_win_")
-                _pb_int(_sys_getpid())
+                _pb_int(sys.getpid())
                 _pb_ch(0)
                 _align8_pool()
                 av1 = _pool_cur()
@@ -962,7 +859,7 @@ if is_brt == 1 and _sys_access(stratac_bin, 1) == 0 {
                 _wr_u64_pool(0)
                 rc = _spawn_argv(stratac_bin, av1, envp_ptr)
                 if rc != 0 {
-                    _sys_unlink(lin_tmp)
+                    sys.unlink(lin_tmp)
                     exit(rc)
                 }
 
@@ -977,8 +874,8 @@ if is_brt == 1 and _sys_access(stratac_bin, 1) == 0 {
                 _wr_u64_pool(0)
                 rc = _spawn_argv(stratac_bin, av2, envp_ptr)
                 if rc != 0 {
-                    _sys_unlink(lin_tmp)
-                    _sys_unlink(win_tmp)
+                    sys.unlink(lin_tmp)
+                    sys.unlink(win_tmp)
                     exit(rc)
                 }
 
@@ -991,9 +888,9 @@ if is_brt == 1 and _sys_access(stratac_bin, 1) == 0 {
                 _wr_u64_pool(out_p)
                 _wr_u64_pool(0)
                 rc = _spawn_argv(pack_bin, av3, envp_ptr)
-                _sys_unlink(lin_tmp)
-                _sys_unlink(win_tmp)
-                if rc == 0 { _sys_chmod(out_p, 493) }
+                sys.unlink(lin_tmp)
+                sys.unlink(win_tmp)
+                if rc == 0 { sys.chmod(out_p, 493) }
                 exit(rc)
             }
             if _cstr_eq(tgt_p, "all") == 1 {

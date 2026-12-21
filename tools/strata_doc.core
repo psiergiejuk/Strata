@@ -7,41 +7,8 @@
 //!   strata-doc <file.core>
 
 import std.atomic
+import std.sys
 import strata_common
-
-@arch(x86_64)
-core1 fn _slice_ptr(s: []u8) -> i64 clobbers(rax) {
-    rax = rdi
-    ret
-}
-
-@arch(x86_64)
-core1 fn _sys_read(fd: i64, ptr: i64, n: i64) -> i64 clobbers(rax, rcx, r11) {
-    rax = 0
-    syscall
-    ret
-}
-
-@arch(x86_64)
-core1 fn _sys_write(fd: i64, ptr: i64, n: i64) -> i64 clobbers(rax, rcx, r11) {
-    rax = 1
-    syscall
-    ret
-}
-
-@arch(x86_64)
-core1 fn _sys_open(path_ptr: i64, flags: i64, mode: i64) -> i64 clobbers(rax, rcx, r11) {
-    rax = 2
-    syscall
-    ret
-}
-
-@arch(x86_64)
-core1 fn _sys_close(fd: i64) -> i64 clobbers(rax, rcx, r11) {
-    rax = 3
-    syscall
-    ret
-}
 
 buf _path_z[4096]
 buf _src[262144]
@@ -187,14 +154,14 @@ fn _emit_item(a: i64, b: i64) {
 argc = os.argc()
 if argc < 2 {
     msg = "usage: strata-doc <file.core>\n"
-    strata_common.write_all(2, _slice_ptr(msg), msg.len)
+    strata_common.write_all(2, sys.slice_ptr(msg), msg.len)
     exit(1)
 }
 
 path = os.argv(1)
 if path.len >= 4096 {
     msg = "error: path too long\n"
-    strata_common.write_all(2, _slice_ptr(msg), msg.len)
+    strata_common.write_all(2, sys.slice_ptr(msg), msg.len)
     exit(1)
 }
 for i in 0..path.len {
@@ -202,22 +169,22 @@ for i in 0..path.len {
 }
 _path_z[path.len] = 0
 psl = _path_z[0..4096]
-fd = _sys_open(_slice_ptr(psl), 0, 0)
+fd = sys.open(sys.slice_ptr(psl), 0, 0)
 if fd < 0 {
     msg = "error: cannot open source file\n"
-    strata_common.write_all(2, _slice_ptr(msg), msg.len)
+    strata_common.write_all(2, sys.slice_ptr(msg), msg.len)
     exit(1)
 }
 
 src_len = 0
 ss = _src[0..262144]
-sp = _slice_ptr(ss)
+sp = sys.slice_ptr(ss)
 loop src_len < 262144 {
-    r = _sys_read(fd, sp + src_len, 262144 - src_len)
+    r = sys.read(fd, sp + src_len, 262144 - src_len)
     if r <= 0 { break }
     src_len += r
 }
-_sys_close(fd)
+sys.close(fd)
 
 # Basename for `# \`filename\``
 base_s = 0
@@ -300,16 +267,16 @@ if it_n == 0 {
         if c != 10 and c != 32 { break }
         mod_n -= 1
     }
-    strata_common.write_all(1, _slice_ptr(msl), mod_n)
+    strata_common.write_all(1, sys.slice_ptr(msl), mod_n)
 } else {
-    strata_common.write_all(1, _slice_ptr(msl), mod_n)
+    strata_common.write_all(1, sys.slice_ptr(msl), mod_n)
     loop it_n > 0 {
         c = _items[it_n - 1]
         if c != 10 and c != 32 { break }
         it_n -= 1
     }
-    strata_common.write_all(1, _slice_ptr(isl), it_n)
+    strata_common.write_all(1, sys.slice_ptr(isl), it_n)
 }
 nl = "\n"
-strata_common.write_all(1, _slice_ptr(nl), 1)
+strata_common.write_all(1, sys.slice_ptr(nl), 1)
 exit(0)

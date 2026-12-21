@@ -2206,6 +2206,7 @@ def lower(
             _lower_stmt(stmt, env, fn_sigs, top_tables)
             for stmt in ir["body"]
             if stmt["node"] in ("TableDecl", "BufDecl")
+            or (stmt["node"] == "FieldStore" and stmt.get("is_static_init"))
         ]
         pspan = copy_span(ir["span"])
         runner_body.append(

@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased (Post-v0.8.0: S0–S3 Syntax, Deduplication & Docs Sync)
+
+- **Core 4 syntax parity (Stage 0 + Stage 2, 0 B Core 0–2 overhead):**
+  - Named global scalars `var name: i64 [= init]` and grouped `var a, b, c: i64 [= init]` (hex/negative initializers, `+=`/`-=`/`*=`, `{name}` print interpolation); fixed Stage 0 multi-`var` initializer loop indentation so every variable in `var x, y: i64 = 7` is initialized.
+  - Bare `return`, parenthesized boolean conditions `(a and b) or c` in `if`/`loop`, single-expression functions `fn f(...) [-> T] = expr`, and static 1-column table initializers `table T[N] = [c0, c1, ...]` (preserved across imported modules and `strata test`).
+- **Compiler & stdlib cleanup:**
+  - `compiler/stratac.core`: `emit_hex`/`emit_hu32`, `eat`/`adv`, `tok_is(s, l, "kw")` (replacing 19 ASCII-byte helpers), removed `table st[56]` (`999 → 0` magic `st.v[idx]` refs), and **diamond-import deduplication** in `parse_import_stmt()`.
+  - Added `std/sys.core` (Linux x86-64 zero-libc `core1` syscall wrappers), `tools/strata_common.core`, and `tools/strata_sha256.core` (using `table _sha_k[64] = [...]`). Removed 38 duplicated `core1 fn _sys_*`/`_slice_ptr` definitions across `tools/*.core`.
+- **Docs & tutorial sync:** updated `README.md`, `docs/TUTORIAL.md` (added Section 23 and removed stale `std.string` Stage 2 limitation note), `skills/strata/SKILL.md`, and `CHANGELOG.md`.
+
 ## v0.8.0 — 2026-12-21
 
 ### Highlights (M1–M4 + Hardening + Zero-Python Native Paths)

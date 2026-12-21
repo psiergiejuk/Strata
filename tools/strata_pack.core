@@ -12,61 +12,13 @@
 //!   ./strata test tools/strata_pack.core
 
 import std.atomic
+import std.sys
 import strata_sha256
 import strata_common
 
 # ---------------------------------------------------------------------------
 # Direct Linux x86-64 syscalls & page-safe memory access (inline core1)
 # ---------------------------------------------------------------------------
-
-@arch(x86_64)
-core1 fn _slice_ptr(s: []u8) -> i64 clobbers(rax) {
-    rax = rdi
-    ret
-}
-
-@arch(x86_64)
-core1 fn _sys_write(fd: i64, ptr: i64, n: i64) -> i64 clobbers(rax, rcx, r11) {
-    rax = 1
-    syscall
-    ret
-}
-
-@arch(x86_64)
-core1 fn _sys_open(path_ptr: i64, flags: i64, mode: i64) -> i64 clobbers(rax, rcx, r11) {
-    rax = 2
-    syscall
-    ret
-}
-
-@arch(x86_64)
-core1 fn _sys_close(fd: i64) -> i64 clobbers(rax, rcx, r11) {
-    rax = 3
-    syscall
-    ret
-}
-
-@arch(x86_64)
-core1 fn _sys_lseek(fd: i64, off: i64, whence: i64) -> i64 clobbers(rax, rcx, r11) {
-    rax = 8
-    syscall
-    ret
-}
-
-@arch(x86_64)
-core1 fn _sys_mmap(addr: i64, length: i64, prot: i64, flags: i64, fd: i64, off: i64) -> i64 clobbers(rax, rcx, r10, r11) {
-    r10 = rcx
-    rax = 9
-    syscall
-    ret
-}
-
-@arch(x86_64)
-core1 fn _sys_munmap(addr: i64, length: i64) -> i64 clobbers(rax, rcx, r11) {
-    rax = 11
-    syscall
-    ret
-}
 
 # ---------------------------------------------------------------------------
 # FIPS 180-4 SHA-256 & RFC 2104 / 4231 HMAC-SHA256 (100% pure STRATA)
@@ -84,7 +36,7 @@ fn hmac_sha256_mem(key: []u8, msg_base: i64, msg_len: i64) {
         _hmac_kpad[i] = 0
     }
     if key.len > 64 {
-        kptr = _slice_ptr(key)
+        kptr = sys.slice_ptr(key)
         strata_sha256.sha256_mem(kptr, key.len)
         for i in 0..32 {
             _hmac_kpad[i] = strata_sha256.out_byte(i)
@@ -114,7 +66,7 @@ fn hmac_sha256_mem(key: []u8, msg_base: i64, msg_len: i64) {
         _hmac_outer_in[64 + i] = _hmac_inner[i]
     }
     osl = _hmac_outer_in[0..96]
-    strata_sha256.sha256_mem(_slice_ptr(osl), 96)
+    strata_sha256.sha256_mem(sys.slice_ptr(osl), 96)
     for i in 0..32 {
         _hmac_out[i] = strata_sha256.out_byte(i)
     }
@@ -172,7 +124,7 @@ fn _open_ro(path: []u8) -> i64 {
     }
     _path_cstr[n] = 0
     psl = _path_cstr[0..4096]
-    return _sys_open(_slice_ptr(psl), 0, 0)
+    return sys.open(sys.slice_ptr(psl), 0, 0)
 }
 
 @no_alloc
@@ -185,7 +137,7 @@ fn _open_wo(path: []u8, mode: i64) -> i64 {
     _path_cstr[n] = 0
     psl = _path_cstr[0..4096]
     # O_WRONLY | O_CREAT | O_TRUNC = 1 | 64 | 512 = 577
-    return _sys_open(_slice_ptr(psl), 577, mode)
+    return sys.open(sys.slice_ptr(psl), 577, mode)
 }
 
 # ---------------------------------------------------------------------------
@@ -225,40 +177,40 @@ fn _put_u64(pos: i64, v: i64) {
 fn cmd_pack(pe_path: []u8, elf_path: []u8, out_path: []u8) -> i64 {
     fd_pe = _open_ro(pe_path)
     if fd_pe < 0 { return _emit_json_error("pack", "cannot open PE32+ input") }
-    pe_sz = _sys_lseek(fd_pe, 0, 2)
+    pe_sz = sys.lseek(fd_pe, 0, 2)
     if pe_sz < 80 {
-        _sys_close(fd_pe)
+        sys.close(fd_pe)
         return _emit_json_error("pack", "PE32+ input too small")
     }
-    pe_base = _sys_mmap(0, pe_sz, 1, 2, fd_pe, 0)
-    _sys_close(fd_pe)
+    pe_base = sys.mmap(0, pe_sz, 1, 2, fd_pe, 0)
+    sys.close(fd_pe)
     if pe_base <= 0 { return _emit_json_error("pack", "mmap PE32+ failed") }
 
     # Verify MZ header and STRATA\x01\x00 universal magic at 0x40
     if strata_common.rd_u8(pe_base) != 77 or strata_common.rd_u8(pe_base + 1) != 90 {
-        _sys_munmap(pe_base, pe_sz)
+        sys.munmap(pe_base, pe_sz)
         return _emit_json_error("pack", "outer binary is not a valid PE32+ (missing MZ)")
     }
     if strata_common.rd_u8(pe_base + 64) != 83 or strata_common.rd_u8(pe_base + 65) != 84 or strata_common.rd_u8(pe_base + 66) != 82 or strata_common.rd_u8(pe_base + 67) != 65 or strata_common.rd_u8(pe_base + 68) != 84 or strata_common.rd_u8(pe_base + 69) != 65 or strata_common.rd_u8(pe_base + 70) != 1 or strata_common.rd_u8(pe_base + 71) != 0 {
-        _sys_munmap(pe_base, pe_sz)
+        sys.munmap(pe_base, pe_sz)
         return _emit_json_error("pack", "PE32+ missing STRATA\\x01\\x00 universal magic at 0x40")
     }
 
     fd_elf = _open_ro(elf_path)
     if fd_elf < 0 {
-        _sys_munmap(pe_base, pe_sz)
+        sys.munmap(pe_base, pe_sz)
         return _emit_json_error("pack", "cannot open ELF64 input")
     }
-    elf_sz = _sys_lseek(fd_elf, 0, 2)
+    elf_sz = sys.lseek(fd_elf, 0, 2)
     if elf_sz < 64 {
-        _sys_close(fd_elf)
-        _sys_munmap(pe_base, pe_sz)
+        sys.close(fd_elf)
+        sys.munmap(pe_base, pe_sz)
         return _emit_json_error("pack", "ELF64 input too small")
     }
-    elf_base = _sys_mmap(0, elf_sz, 1, 2, fd_elf, 0)
-    _sys_close(fd_elf)
+    elf_base = sys.mmap(0, elf_sz, 1, 2, fd_elf, 0)
+    sys.close(fd_elf)
     if elf_base <= 0 {
-        _sys_munmap(pe_base, pe_sz)
+        sys.munmap(pe_base, pe_sz)
         return _emit_json_error("pack", "mmap ELF64 failed")
     }
 
@@ -315,14 +267,14 @@ fn cmd_pack(pe_path: []u8, elf_path: []u8, out_path: []u8) -> i64 {
         _zeros[i] = 0
     }
     zsl = _zeros[0..16]
-    zptr = _slice_ptr(zsl)
+    zptr = sys.slice_ptr(zsl)
     tsl = _tail[0..160]
-    tptr = _slice_ptr(tsl)
+    tptr = sys.slice_ptr(tsl)
 
     fd_out = _open_wo(out_path, 493)
     if fd_out < 0 {
-        _sys_munmap(elf_base, elf_sz)
-        _sys_munmap(pe_base, pe_sz)
+        sys.munmap(elf_base, elf_sz)
+        sys.munmap(pe_base, pe_sz)
         return _emit_json_error("pack", "cannot create output file")
     }
 
@@ -331,9 +283,9 @@ fn cmd_pack(pe_path: []u8, elf_path: []u8, out_path: []u8) -> i64 {
     if err == 0 { err = strata_common.write_all(fd_out, elf_base, elf_sz) }
     if err == 0 and pad2 > 0 { err = strata_common.write_all(fd_out, zptr, pad2) }
     if err == 0 { err = strata_common.write_all(fd_out, tptr, 144) }
-    _sys_close(fd_out)
-    _sys_munmap(elf_base, elf_sz)
-    _sys_munmap(pe_base, pe_sz)
+    sys.close(fd_out)
+    sys.munmap(elf_base, elf_sz)
+    sys.munmap(pe_base, pe_sz)
 
     if err != 0 { return _emit_json_error("pack", "write failed") }
 
@@ -377,13 +329,13 @@ fn _make_sig_path(path: []u8) -> i64 {
 fn cmd_sign_real(bin_path: []u8, key: []u8) -> i64 {
     fd = _open_ro(bin_path)
     if fd < 0 { return _emit_json_error("sign", "cannot open binary") }
-    fsize = _sys_lseek(fd, 0, 2)
+    fsize = sys.lseek(fd, 0, 2)
     if fsize <= 0 {
-        _sys_close(fd)
+        sys.close(fd)
         return _emit_json_error("sign", "empty binary")
     }
-    base = _sys_mmap(0, fsize, 1, 2, fd, 0)
-    _sys_close(fd)
+    base = sys.mmap(0, fsize, 1, 2, fd, 0)
+    sys.close(fd)
     if base <= 0 { return _emit_json_error("sign", "mmap failed") }
 
     strata_sha256.sha256_mem(base, fsize)
@@ -391,7 +343,7 @@ fn cmd_sign_real(bin_path: []u8, key: []u8) -> i64 {
         _pe_sha[i] = strata_sha256.out_byte(i)
     }
     hmac_sha256_mem(key, base, fsize)
-    _sys_munmap(base, fsize)
+    sys.munmap(base, fsize)
 
     # Restore _sha_out from _pe_sha for hex emission
     for i in 0..32 {
@@ -413,10 +365,10 @@ fn cmd_sign_real(bin_path: []u8, key: []u8) -> i64 {
     slen = _make_sig_path(bin_path)
     if slen < 0 { return _emit_json_error("sign", "path too long") }
     spsl = _sig_path[0..4112]
-    fd_sig = _sys_open(_slice_ptr(spsl), 577, 420)
+    fd_sig = sys.open(sys.slice_ptr(spsl), 577, 420)
     if fd_sig < 0 { return _emit_json_error("sign", "cannot write .sig file") }
     wrc = strata_common.j_flush(fd_sig)
-    _sys_close(fd_sig)
+    sys.close(fd_sig)
     if wrc < 0 { return _emit_json_error("sign", "failed writing .sig file") }
 
     # Emit unified STRATA JSON Protocol response to stdout
@@ -588,13 +540,13 @@ fn _verify_sig_json(base: i64, fsize: i64, expected_fsize: i64) -> i64 {
 fn cmd_verify_sig(bin_path: []u8, key: []u8) -> i64 {
     fd = _open_ro(bin_path)
     if fd < 0 { return _emit_json_error("verify-sig", "cannot open binary") }
-    fsize = _sys_lseek(fd, 0, 2)
+    fsize = sys.lseek(fd, 0, 2)
     if fsize <= 0 {
-        _sys_close(fd)
+        sys.close(fd)
         return _emit_json_error("verify-sig", "empty binary")
     }
-    base = _sys_mmap(0, fsize, 1, 2, fd, 0)
-    _sys_close(fd)
+    base = sys.mmap(0, fsize, 1, 2, fd, 0)
+    sys.close(fd)
     if base <= 0 { return _emit_json_error("verify-sig", "mmap binary failed") }
 
     strata_sha256.sha256_mem(base, fsize)
@@ -602,7 +554,7 @@ fn cmd_verify_sig(bin_path: []u8, key: []u8) -> i64 {
         _pe_sha[i] = strata_sha256.out_byte(i)
     }
     hmac_sha256_mem(key, base, fsize)
-    _sys_munmap(base, fsize)
+    sys.munmap(base, fsize)
 
     for i in 0..32 {
         b1 = _pe_sha[i]
@@ -616,19 +568,19 @@ fn cmd_verify_sig(bin_path: []u8, key: []u8) -> i64 {
     slen = _make_sig_path(bin_path)
     if slen < 0 { return _emit_json_error("verify-sig", "path too long") }
     spsl = _sig_path[0..4112]
-    fd_sig = _sys_open(_slice_ptr(spsl), 0, 0)
+    fd_sig = sys.open(sys.slice_ptr(spsl), 0, 0)
     if fd_sig < 0 { return _emit_json_error("verify-sig", "signature file missing") }
-    sig_sz = _sys_lseek(fd_sig, 0, 2)
+    sig_sz = sys.lseek(fd_sig, 0, 2)
     if sig_sz < 66 {
-        _sys_close(fd_sig)
+        sys.close(fd_sig)
         return _emit_json_error("verify-sig", "corrupt signature file")
     }
-    sig_base = _sys_mmap(0, sig_sz, 1, 2, fd_sig, 0)
-    _sys_close(fd_sig)
+    sig_base = sys.mmap(0, sig_sz, 1, 2, fd_sig, 0)
+    sys.close(fd_sig)
     if sig_base <= 0 { return _emit_json_error("verify-sig", "mmap signature failed") }
 
     sig_ok = _verify_sig_json(sig_base, sig_sz, fsize)
-    _sys_munmap(sig_base, sig_sz)
+    sys.munmap(sig_base, sig_sz)
 
     for i in 0..32 {
         strata_sha256.set_out(i, _pe_sha[i])
@@ -665,7 +617,7 @@ test "RFC 4231 HMAC-SHA256 test vector #2 (Jefe)" {
     # Key: "Jefe", Data: "what do ya want for nothing?"
     # Expected: 5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843
     msg = "what do ya want for nothing?"
-    hmac_sha256_mem("Jefe", _slice_ptr(msg), msg.len)
+    hmac_sha256_mem("Jefe", sys.slice_ptr(msg), msg.len)
     assert(_hmac_out[0] == 91)
     assert(_hmac_out[1] == 220)
     assert(_hmac_out[2] == 193)

@@ -2,23 +2,11 @@
 //! Pure STRATA, zero libc, zero heap allocations (`@no_alloc`).
 
 import std.atomic
+import std.sys
 
 buf _jout[16384]
 buf _jnum[32]
 var _jpos: i64
-
-@arch(x86_64)
-core1 fn _sc_slice_ptr(s: []u8) -> i64 clobbers(rax) {
-    rax = rdi
-    ret
-}
-
-@arch(x86_64)
-core1 fn _sc_sys_write(fd: i64, ptr: i64, n: i64) -> i64 clobbers(rax, rcx, r11) {
-    rax = 1
-    syscall
-    ret
-}
 
 @no_alloc
 pub fn rd_u8(addr: i64) -> i64 {
@@ -32,7 +20,7 @@ pub fn rd_u8(addr: i64) -> i64 {
 pub fn write_all(fd: i64, ptr: i64, n: i64) -> i64 {
     off = 0
     loop off < n {
-        w = _sc_sys_write(fd, ptr + off, n - off)
+        w = sys.write(fd, ptr + off, n - off)
         if w <= 0 { return -1 }
         off += w
     }
@@ -97,7 +85,7 @@ pub fn j_int(n: i64) {
 pub fn j_flush(fd: i64) -> i64 {
     n = _jpos
     sl = _jout[0..16384]
-    return _sc_sys_write(fd, _sc_slice_ptr(sl), n)
+    return sys.write(fd, sys.slice_ptr(sl), n)
 }
 
 @no_alloc

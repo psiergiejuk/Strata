@@ -698,4 +698,37 @@ Run the native W^X in-memory x86-64 REPL on Linux (zero `libc`, zero VM, backed 
 
 Inside the REPL, evaluate expressions (`+ - * / %`, `<< >> & ^ |`, comparisons, short-circuit `and`/`or`, `not`, `if ... { ... } else { ... }`), assign named variables (`=`, `+=`, `-=`, `*=`), and run `:vars`, `:reset`, `:help`, or `exit`. See runnable examples: [examples/ergonomics_demo.core](../examples/ergonomics_demo.core) and [examples/wx_exec_demo.core](../examples/wx_exec_demo.core).
 
-> **Quick note on syntax traps:** `match` arms omit `=>` and commas (`Ok(v) { ... }`), `%` modulo is integer-only (C/x86 `idiv` semantics; constant `% 0` rejected), `table.count(...)` supports only `>`, `<`, and `==` (with signed `i64` constants), and `?` only wraps calls (`foo()?`) without mixing `Option<T>` and `Result<T, E>`. On Stage 2 `stratac`, `std.string` helpers returning `[]u8` (`trim_left`, `trim_right`, `split_nth`) are currently Stage 0 only. See [AGENTS.md](../AGENTS.md) and [skills/strata/SKILL.md](../skills/strata/SKILL.md).
+> **Quick note on syntax traps:** `match` arms omit `=>` and commas (`Ok(v) { ... }`), `%` modulo is integer-only (C/x86 `idiv` semantics; constant `% 0` rejected), `table.count(...)` supports only `>`, `<`, and `==` (with signed `i64` constants), and `?` only wraps calls (`foo()?`) without mixing `Option<T>` and `Result<T, E>`. Stage 2 `stratac` now supports `[]u8` fat returns from functions (full parity for `std.string.trim`, `trim_left`, `trim_right`, `split_nth`) and module-scoped `mod_id` dispatch. See [AGENTS.md](../AGENTS.md) and [skills/strata/SKILL.md](../skills/strata/SKILL.md).
+
+---
+
+## 23. Ergonomic Core 4 Syntax, `std.sys` & Zero-Python Native Toolchain (S0–S3)
+
+STRATA keeps zero GC, zero hidden allocations, and an unchanged Core 0–2 anchor while trimming boilerplate across both Stage 0 and Stage 2 (`compiler/stratac.core`):
+
+- **Named global scalars & grouped declarations:** `var counter: i64 = 10` and `var a, b, c: i64` / `var x, y: i64 = 7` (supports `+=`, `-=`, `*=`, hex/negative initializers, and `{name}` interpolation in `print(...)`; lowered to static `rwdata` slots in Stage 2 and `__gv_<stem>` SoA table in Stage 0).
+- **Bare `return`:** omit `0` inside void helpers (`return`).
+- **Parenthesized boolean conditions:** `(a and b) or c` and `((a or b) and c)` in `if` and `loop`.
+- **Single-expression functions:** `fn add3(a: i64, b: i64, c: i64) -> i64 = a + b + c` and `fn abs_v(v: i64) -> i64 = if v < 0 { 0 - v } else { v }`.
+- **Static table initializers:** `table k[4] = [0x428a2f98, -7, 0, 123456]` creates a 1-column `v: i64` SoA table (accessed as `k.v[i]`); supports multi-line lists, optional trailing comma, hex/negative integers, and preserves values in imported modules and `strata test`.
+- **Shared Linux x86-64 syscall module (`std.sys`):** zero-libc `@arch(x86_64) core1` wrappers (`sys.slice_ptr`, `sys.read`, `sys.write`, `sys.open`, `sys.close`, `sys.lseek`, `sys.mmap`, `sys.munmap`, `sys.access`, `sys.pipe`, `sys.dup2`, `sys.getpid`, `sys.fork`, `sys.execve`, `sys.wait4`, `sys.mkdir`, `sys.unlink`, `sys.chmod`, `sys.memfd_create`, `sys.execveat`).
+- **5-binary zero-Python native toolchain (`make bootstrap`):** `build/strata` (`./strata` launcher), `build/stratac` (self-hosted compiler with diamond-import deduplication and W^X `--protect`), `build/strata-exec`, `build/strata-pack`, and `build/strata-doc` (shared `tools/strata_common.core` & `tools/strata_sha256.core`). Set `STRATA_PYTHON=1` to force Stage 0.
+
+```strata
+import std.sys
+
+var calls: i64
+var x, y: i64 = 7
+table lut[4] = [0x428a2f98, -7, 0, 123456]
+
+fn abs_v(v: i64) -> i64 = if v < 0 { 0 - v } else { v }
+fn bump() {
+    calls += 1
+    if calls < 0 { return }
+}
+
+bump()
+if (calls == 1 and x == 7) or y == 0 {
+    print("{calls} {abs_v(lut.v[1])} {lut.v[3]}")
+}
+```

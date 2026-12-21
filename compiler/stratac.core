@@ -2246,6 +2246,8 @@ fn parse_import_stmt() {
     modrel[pp + 4] = 101
     rel_len = pp + 5
 
+    if find_mod_id(last_s, last_l) > 0 { return }
+
     mfd = try_open_import(0, 0, rel_len)
     if mfd < 0 { mfd = try_open_import(1, 0, rel_len) }
     if mfd < 0 { mfd = try_open_import(0, 1, rel_len) }
@@ -2583,6 +2585,51 @@ fn parse_table_decl() {
     nl = tok.length[nidx]
     rows = tok.ival[nidx + 2]
     g_tok_i = nidx + 4
+    if peek_kind() == 6 {
+        adv()
+        eat(30)
+        col_base = g_tcol_cnt
+        if g_src_len < 262143 { src[262143] = 118 }
+        tcols.start[col_base] = 262143
+        tcols.length[col_base] = 1
+        tcols.col_off[col_base] = 0
+        g_tcol_cnt = col_base + 1
+        ro_off = alloc_rw_slot8()
+        tid = g_tbl_cnt
+        tbls.start[tid] = ns
+        tbls.length[tid] = nl
+        tbls.rows[tid] = rows
+        tbls.ro_off[tid] = ro_off
+        tbls.col_base[tid] = col_base
+        tbls.col_count[tid] = 1
+        g_tbl_cnt = tid + 1
+        emit_mmap_to_slot(rows * 8, ro_off)
+        emit_hex("488D0D")
+        add_rw_reloc(ro_off)
+        emit_hex("488B09")
+        idx = 0
+        loop peek_kind() != 31 and peek_kind() != 12 {
+            skip_newlines()
+            if peek_kind() == 31 or peek_kind() == 12 { break }
+            neg = 0
+            if peek_kind() == 8 {
+                neg = 1
+                adv()
+            }
+            iv = tok.ival[g_tok_i]
+            if neg == 1 { iv = 0 - iv }
+            adv()
+            if iv != 0 and idx < rows {
+                emit_hex("48B8")
+                emit_u64(iv)
+                emit_hu32("488981", idx * 8)
+            }
+            idx += 1
+            eat(15)
+        }
+        eat(31)
+        return
+    }
     skip_newlines()
     eat(13)
     col_base = g_tcol_cnt
