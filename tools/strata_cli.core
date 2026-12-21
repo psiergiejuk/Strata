@@ -2,11 +2,13 @@
 //! 100% pure STRATA, zero libc, < 1 ms startup.
 //!
 //! Dispatches daily commands natively via execve/fork+wait4:
-//!   repl, exec, inspect --json, sign --json, verify-sig --json, doc, new, clean,
-//!   and (with --native or STRATA_NATIVE=1) build (incl. all/universal-x86_64/-g/--protect), run, test.
+//!   --version, features, repl, exec, inspect --json, sign --json, verify-sig --json, doc, new, clean,
+//!   and (with --native or STRATA_NATIVE=1) build (incl. all/universal-x86_64/-g/--protect), run, test,
+//!   check [--json], xray (text), verify [--json], bench [--json].
 //! All other commands / flags fall back seamlessly via execve to `python3 -m strata.cli`.
 
 import std.atomic
+import std.sha256
 import std.sys
 import strata_common
 
@@ -28,6 +30,11 @@ buf _pipe_buf[16384]
 buf _t_name[256]
 buf _t_entry[512]
 buf _t_target[64]
+buf _vbuf1[16384]
+buf _vbuf2[16384]
+buf _vsha_tail[64]
+
+var g_cap_len, g_v_bytes, g_v_repro, g_v_rwx, g_v_wx_ok: i64
 buf _t_outdir[512]
 buf _st_digits[24]
 var pool_pos, repo_len, t_name_len, t_entry_len, t_target_len: i64
@@ -284,6 +291,235 @@ fn _spawn_json_merge_err(exe_ptr: i64, argv_mem: i64, envp_ptr: i64) -> i64 {
 }
 
 @no_alloc
+fn _spawn_capture_stdout(exe_ptr: i64, argv_mem: i64, envp_ptr: i64) -> i64 {
+    g_cap_len = 0
+    pfd_sl = _pfd[0..16]
+    pfd_ptr = sys.slice_ptr(pfd_sl)
+    if sys.pipe(pfd_ptr) < 0 { return 1 }
+    rfd = _rd_u32_buf_pfd(0)
+    wfd = _rd_u32_buf_pfd(4)
+    pid = sys.fork()
+    if pid < 0 {
+        sys.close(rfd)
+        sys.close(wfd)
+        return 1
+    }
+    if pid == 0 {
+        sys.close(rfd)
+        sys.dup2(wfd, 1)
+        sys.close(wfd)
+        sys.execve(exe_ptr, argv_mem, envp_ptr)
+        exit(127)
+    }
+    sys.close(wfd)
+    pb_sl = _pipe_buf[0..16384]
+    pb_ptr = sys.slice_ptr(pb_sl)
+    nread = 0
+    loop nread < 16384 {
+        r = sys.read(rfd, pb_ptr + nread, 16384 - nread)
+        if r <= 0 { break }
+        nread += r
+    }
+    sys.close(rfd)
+    ws_sl = _wait_st[0..16]
+    sys.wait4(pid, sys.slice_ptr(ws_sl), 0, 0)
+    g_cap_len = nread
+    return _wait_rc(_rd_u32_buf_ws(0))
+}
+
+@no_alloc
+fn _rd_u16_vbuf1(off: i64) -> i64 = _vbuf1[off] | (_vbuf1[off + 1] << 8)
+
+@no_alloc
+fn _rd_u32_vbuf1(off: i64) -> i64 = _vbuf1[off] | (_vbuf1[off + 1] << 8) | (_vbuf1[off + 2] << 16) | (_vbuf1[off + 3] << 24)
+
+@no_alloc
+fn _rd_u64_vbuf1(off: i64) -> i64 {
+    lo = _rd_u32_vbuf1(off)
+    hi = _rd_u32_vbuf1(off + 4)
+    return lo | (hi << 32)
+}
+
+@no_alloc
+fn _verify_read_all_eq(fd: i64, ptr: i64, max_n: i64) -> i64 {
+    got = 0
+    loop got < max_n {
+        r = sys.read(fd, ptr + got, max_n - got)
+        if r <= 0 { break }
+        got += r
+    }
+    return got
+}
+
+@no_alloc
+fn _verify_sha256_and_wx(p1: i64, p2: i64) -> i64 {
+    g_v_bytes = 0
+    g_v_repro = 0
+    g_v_rwx = 0
+    g_v_wx_ok = 0
+    fd1 = sys.open(p1, 0, 0)
+    if fd1 < 0 { return 0 }
+    fd2 = sys.open(p2, 0, 0)
+    if fd2 < 0 {
+        sys.close(fd1)
+        return 0
+    }
+    vb1_sl = _vbuf1[0..16384]
+    vb2_sl = _vbuf2[0..16384]
+    vt_sl = _vsha_tail[0..64]
+    vb1_ptr = sys.slice_ptr(vb1_sl)
+    vb2_ptr = sys.slice_ptr(vb2_sl)
+    vt_ptr = sys.slice_ptr(vt_sl)
+    sha256.reset()
+    prefix = 0
+    tpos = 0
+    total = 0
+    eq_ok = 1
+    first = 1
+    loop 1 == 1 {
+        n1 = _verify_read_all_eq(fd1, vb1_ptr, 16384)
+        n2 = _verify_read_all_eq(fd2, vb2_ptr, 16384)
+        if n1 != n2 { eq_ok = 0 }
+        if n1 == 0 and n2 == 0 { break }
+        if first == 1 {
+            first = 0
+            if n1 >= 64 and _vbuf1[0] == 127 and _vbuf1[1] == 69 and _vbuf1[2] == 76 and _vbuf1[3] == 70 {
+                e_phoff = _rd_u64_vbuf1(32)
+                e_phentsize = _rd_u16_vbuf1(54)
+                e_phnum = _rd_u16_vbuf1(56)
+                rwx = 0
+                pi = 0
+                loop pi < e_phnum {
+                    poff = e_phoff + pi * e_phentsize
+                    if poff >= 0 and poff + 8 <= n1 {
+                        p_type = _rd_u32_vbuf1(poff)
+                        p_flags = _rd_u32_vbuf1(poff + 4)
+                        if p_type == 1 and (p_flags & 3) == 3 { rwx += 1 }
+                    }
+                    pi += 1
+                }
+                g_v_rwx = rwx
+                if rwx == 0 { g_v_wx_ok = 1 }
+            }
+        }
+        cmp_n = n1
+        if n2 < cmp_n { cmp_n = n2 }
+        if eq_ok == 1 {
+            for i in 0..cmp_n {
+                if _vbuf1[i] != _vbuf2[i] {
+                    eq_ok = 0
+                    break
+                }
+            }
+        }
+        for i in 0..n1 {
+            _vsha_tail[tpos] = _vbuf1[i]
+            tpos += 1
+            if tpos == 64 {
+                for k in 0..64 {
+                    sha256.set_blk(k, _vsha_tail[k])
+                }
+                sha256.compress()
+                prefix += 64
+                tpos = 0
+            }
+        }
+        total += n1
+    }
+    sys.close(fd1)
+    sys.close(fd2)
+    sha256.finish_mem(vt_ptr, tpos, prefix)
+    g_v_bytes = total
+    g_v_repro = eq_ok
+    return 1
+}
+
+@no_alloc
+fn _json_extract_int(key: []u8) -> i64 {
+    klen = key.len
+    i = 0
+    loop i + klen + 2 < g_cap_len {
+        if _pipe_buf[i] == 34 {
+            matched = 1
+            for k in 0..klen {
+                if _pipe_buf[i + 1 + k] != key[k] {
+                    matched = 0
+                    break
+                }
+            }
+            if matched == 1 and _pipe_buf[i + 1 + klen] == 34 {
+                p = i + 2 + klen
+                loop p < g_cap_len and (_pipe_buf[p] == 58 or _pipe_buf[p] == 32 or _pipe_buf[p] == 9) {
+                    p += 1
+                }
+                if p < g_cap_len and _pipe_buf[p] >= 48 and _pipe_buf[p] <= 57 {
+                    val = 0
+                    loop p < g_cap_len and _pipe_buf[p] >= 48 and _pipe_buf[p] <= 57 {
+                        val = val * 10 + (_pipe_buf[p] - 48)
+                        p += 1
+                    }
+                    return val
+                }
+            }
+        }
+        i += 1
+    }
+    return 0
+}
+
+@no_alloc
+fn _count_pass_lines() -> i64 {
+    cnt = 0
+    at_bol = 1
+    i = 0
+    loop i < g_cap_len {
+        if at_bol == 1 and i + 5 <= g_cap_len {
+            if _pipe_buf[i] == 80 and _pipe_buf[i + 1] == 65 and _pipe_buf[i + 2] == 83 and _pipe_buf[i + 3] == 83 and _pipe_buf[i + 4] == 32 {
+                cnt += 1
+            }
+        }
+        if _pipe_buf[i] == 10 {
+            at_bol = 1
+        } else {
+            at_bol = 0
+        }
+        i += 1
+    }
+    return cnt
+}
+
+@no_alloc
+fn _j_cstr_basename(ptr: i64) {
+    last_sl = -1
+    n = 0
+    loop strata_common.rd_u8(ptr + n) != 0 {
+        if strata_common.rd_u8(ptr + n) == 47 { last_sl = n }
+        n += 1
+    }
+    i = last_sl + 1
+    loop i < n {
+        strata_common.j_ch_escaped(strata_common.rd_u8(ptr + i))
+        i += 1
+    }
+}
+
+@no_alloc
+fn _j_sha256_hex(nibbles: i64) {
+    bi = 0
+    out_n = 0
+    loop bi < 32 and out_n < nibbles {
+        b = sha256.out_byte(bi)
+        strata_common.j_ch(strata_common.hex_nibble((b >> 4) & 15))
+        out_n += 1
+        if out_n < nibbles {
+            strata_common.j_ch(strata_common.hex_nibble(b & 15))
+            out_n += 1
+        }
+        bi += 1
+    }
+}
+
+@no_alloc
 fn _exec_python(argc: i64, argv_ptr: i64, envp_ptr: i64) -> i64 {
     env_bin = _intern_str("/usr/bin/env")
     py_path_arg = _pool_cur()
@@ -495,6 +731,7 @@ doc_bin = _intern_repo_rel("build/strata-doc")
 fl_repl = _intern_str("--repl")
 fl_insp = _intern_str("--inspect")
 fl_test = _intern_str("--test")
+fl_bench = _intern_str("--bench")
 fl_check = _intern_str("--check")
 fl_xray = _intern_str("--xray")
 fl_json = _intern_str("--json")
@@ -566,6 +803,247 @@ if (strata_common.str_eq(cmd, "check") == 1 or strata_common.str_eq(cmd, "xray")
             _wr_u64_pool(0)
             sys.execve(stratac_bin, av, envp_ptr)
             exit(127)
+        }
+    }
+}
+
+# 0c) verify / bench when --native or STRATA_NATIVE=1 -> native build/stratac + std.sha256 (zero Python)
+if (strata_common.str_eq(cmd, "verify") == 1 or strata_common.str_eq(cmd, "bench") == 1) and sys.access(stratac_bin, 1) == 0 {
+    vb_native = use_native_env
+    vb_json = 0
+    vb_src = 0
+    vb_i = 2
+    loop vb_i < argc {
+        ap = rd_u64(argv_ptr + vb_i * 8)
+        if _cstr_eq(ap, "--native") == 1 {
+            vb_native = 1
+        } else if _cstr_eq(ap, "--json") == 1 {
+            vb_json = 1
+        } else if strata_common.rd_u8(ap) != 45 {
+            vb_src = ap
+        }
+        vb_i += 1
+    }
+    if vb_native == 1 {
+        if vb_src == 0 {
+            if _load_toml() == 1 and t_entry_len > 0 {
+                vb_src = _pool_cur()
+                for j in 0..t_entry_len {
+                    _pb_ch(_t_entry[j])
+                }
+                _pb_ch(0)
+            }
+        }
+        if vb_src != 0 and sys.access(vb_src, 0) == 0 {
+            if strata_common.str_eq(cmd, "bench") == 1 {
+                b_tmp = _pool_cur()
+                _pb_str("/tmp/strata_bench_")
+                _pb_int(sys.getpid())
+                _pb_ch(0)
+                _align8_pool()
+                avb = _pool_cur()
+                _wr_u64_pool(stratac_bin)
+                _wr_u64_pool(fl_bench)
+                _wr_u64_pool(vb_src)
+                _wr_u64_pool(b_tmp)
+                _wr_u64_pool(0)
+                brc = _spawn_argv(stratac_bin, avb, envp_ptr)
+                if brc != 0 {
+                    sys.unlink(b_tmp)
+                    if vb_json == 1 {
+                        strata_common.j_reset()
+                        strata_common.j_str("{\n  \"schema_version\": \"1.0\",\n  \"ok\": false,\n  \"command\": \"bench\",\n  \"compiler\": \"stratac-stage2\",\n  \"file\": \"")
+                        _j_cstr_basename(vb_src)
+                        strata_common.j_str("\",\n  \"error\": \"compile error\"\n}\n")
+                        strata_common.j_flush(1)
+                    }
+                    exit(brc)
+                }
+                _align8_pool()
+                avr = _pool_cur()
+                _wr_u64_pool(b_tmp)
+                _wr_u64_pool(0)
+                if vb_json == 1 {
+                    rrc = _spawn_capture_stdout(b_tmp, avr, envp_ptr)
+                    sys.unlink(b_tmp)
+                    strata_common.j_reset()
+                    strata_common.j_str("{\n  \"schema_version\": \"1.0\",\n  \"ok\": ")
+                    if rrc == 0 { strata_common.j_str("true") } else { strata_common.j_str("false") }
+                    strata_common.j_str(",\n  \"command\": \"bench\",\n  \"compiler\": \"stratac-stage2\",\n  \"file\": \"")
+                    _j_cstr_basename(vb_src)
+                    strata_common.j_str("\",\n  \"exit_code\": ")
+                    strata_common.j_int(rrc)
+                    strata_common.j_str(",\n  \"output\": [")
+                    first_ln = 1
+                    lstart = 0
+                    li = 0
+                    loop li <= g_cap_len {
+                        is_end = 0
+                        if li == g_cap_len {
+                            is_end = 1
+                        } else if _pipe_buf[li] == 10 {
+                            is_end = 1
+                        }
+                        if is_end == 1 {
+                            if li > lstart {
+                                if first_ln == 0 { strata_common.j_str(", ") }
+                                first_ln = 0
+                                strata_common.j_ch(34)
+                                lj = lstart
+                                loop lj < li {
+                                    strata_common.j_ch_escaped(_pipe_buf[lj])
+                                    lj += 1
+                                }
+                                strata_common.j_ch(34)
+                            }
+                            lstart = li + 1
+                        }
+                        li += 1
+                    }
+                    strata_common.j_str("]\n}\n")
+                    strata_common.j_flush(1)
+                    exit(rrc)
+                }
+                rrc = _spawn_argv(b_tmp, avr, envp_ptr)
+                sys.unlink(b_tmp)
+                exit(rrc)
+            }
+
+            # verify --native [--json]: 2x reproducible compile + W^X PT_LOAD + SHA-256 + check --json + --test
+            v1_tmp = _pool_cur()
+            _pb_str("/tmp/strata_ver1_")
+            _pb_int(sys.getpid())
+            _pb_ch(0)
+            v2_tmp = _pool_cur()
+            _pb_str("/tmp/strata_ver2_")
+            _pb_int(sys.getpid())
+            _pb_ch(0)
+            vt_tmp = _pool_cur()
+            _pb_str("/tmp/strata_vtst_")
+            _pb_int(sys.getpid())
+            _pb_ch(0)
+
+            _align8_pool()
+            av1 = _pool_cur()
+            _wr_u64_pool(stratac_bin)
+            _wr_u64_pool(vb_src)
+            _wr_u64_pool(v1_tmp)
+            _wr_u64_pool(0)
+            rc1 = _spawn_argv(stratac_bin, av1, envp_ptr)
+            if rc1 != 0 {
+                sys.unlink(v1_tmp)
+                if vb_json == 1 {
+                    strata_common.j_reset()
+                    strata_common.j_str("{\n  \"schema_version\": \"1.0\",\n  \"ok\": false,\n  \"command\": \"verify\",\n  \"compiler\": \"stratac-stage2\",\n  \"passed\": false,\n  \"error\": \"compile error\"\n}\n")
+                    strata_common.j_flush(1)
+                }
+                exit(rc1)
+            }
+
+            _align8_pool()
+            av2 = _pool_cur()
+            _wr_u64_pool(stratac_bin)
+            _wr_u64_pool(vb_src)
+            _wr_u64_pool(v2_tmp)
+            _wr_u64_pool(0)
+            rc2 = _spawn_argv(stratac_bin, av2, envp_ptr)
+            if rc2 != 0 {
+                sys.unlink(v1_tmp)
+                sys.unlink(v2_tmp)
+                exit(rc2)
+            }
+
+            ok_read = _verify_sha256_and_wx(v1_tmp, v2_tmp)
+            sys.unlink(v1_tmp)
+            sys.unlink(v2_tmp)
+            if ok_read == 0 {
+                _puts(2, "error: failed to read compiled binaries for verification\n")
+                exit(1)
+            }
+
+            # Check SIMD count via stratac --check --json
+            _align8_pool()
+            avc = _pool_cur()
+            _wr_u64_pool(stratac_bin)
+            _wr_u64_pool(fl_check)
+            _wr_u64_pool(fl_json)
+            _wr_u64_pool(vb_src)
+            _wr_u64_pool(0)
+            _spawn_capture_stdout(stratac_bin, avc, envp_ptr)
+            simd_vec = _json_extract_int("simd_vectorized")
+
+            # Compile and execute built-in tests
+            _align8_pool()
+            avt = _pool_cur()
+            _wr_u64_pool(stratac_bin)
+            _wr_u64_pool(fl_test)
+            _wr_u64_pool(vb_src)
+            _wr_u64_pool(vt_tmp)
+            _wr_u64_pool(0)
+            trc = _spawn_argv(stratac_bin, avt, envp_ptr)
+            tests_ok = 0
+            pass_cnt = 0
+            if trc == 0 {
+                _align8_pool()
+                avtr = _pool_cur()
+                _wr_u64_pool(vt_tmp)
+                _wr_u64_pool(0)
+                er = _spawn_capture_stdout(vt_tmp, avtr, envp_ptr)
+                pass_cnt = _count_pass_lines()
+                if er == 0 { tests_ok = 1 }
+            }
+            sys.unlink(vt_tmp)
+
+            all_ok = 0
+            if g_v_wx_ok == 1 and g_v_repro == 1 and tests_ok == 1 { all_ok = 1 }
+
+            strata_common.j_reset()
+            if vb_json == 1 {
+                strata_common.j_str("{\n  \"schema_version\": \"1.0\",\n  \"ok\": ")
+                if all_ok == 1 { strata_common.j_str("true") } else { strata_common.j_str("false") }
+                strata_common.j_str(",\n  \"command\": \"verify\",\n  \"compiler\": \"stratac-stage2\",\n  \"file\": \"")
+                _j_cstr_basename(vb_src)
+                strata_common.j_str("\",\n  \"passed\": ")
+                if all_ok == 1 { strata_common.j_str("true") } else { strata_common.j_str("false") }
+                strata_common.j_str(",\n  \"wx_elf64\": {\"passed\": ")
+                if g_v_wx_ok == 1 { strata_common.j_str("true") } else { strata_common.j_str("false") }
+                strata_common.j_str(", \"rwx_segments\": ")
+                strata_common.j_int(g_v_rwx)
+                strata_common.j_str(", \"bytes\": ")
+                strata_common.j_int(g_v_bytes)
+                strata_common.j_str("},\n  \"simd\": {\"vectorized\": ")
+                strata_common.j_int(simd_vec)
+                strata_common.j_str("},\n  \"tests\": {\"passed\": ")
+                if tests_ok == 1 { strata_common.j_str("true") } else { strata_common.j_str("false") }
+                strata_common.j_str(", \"count\": ")
+                strata_common.j_int(pass_cnt)
+                strata_common.j_str("},\n  \"reproducible\": {\"passed\": ")
+                if g_v_repro == 1 { strata_common.j_str("true") } else { strata_common.j_str("false") }
+                strata_common.j_str(", \"sha256\": \"")
+                _j_sha256_hex(64)
+                strata_common.j_str("\"}\n}\n")
+                strata_common.j_flush(1)
+            } else {
+                strata_common.j_str("=== STRATA VERIFICATION REPORT (Stage 2 Native): ")
+                _j_cstr_basename(vb_src)
+                strata_common.j_str(" ===\n  [STATIC PROOF] W^X ELF64: ")
+                if g_v_wx_ok == 1 { strata_common.j_str("PASS (") } else { strata_common.j_str("FAIL (") }
+                strata_common.j_int(g_v_rwx)
+                strata_common.j_str(" RWE segments, ")
+                strata_common.j_int(g_v_bytes)
+                strata_common.j_str(" bytes)\n  [STATIC PROOF] AVX2 SIMD: ")
+                strata_common.j_int(simd_vec)
+                strata_common.j_str(" vectorized loop(s)\n  [STATIC PROOF] Reproducible build: ")
+                if g_v_repro == 1 { strata_common.j_str("PASS (sha256:") } else { strata_common.j_str("FAIL (sha256:") }
+                _j_sha256_hex(16)
+                strata_common.j_str("...)\n  [TESTED] Built-in tests: ")
+                if tests_ok == 1 { strata_common.j_str("PASS (") } else { strata_common.j_str("FAIL (") }
+                strata_common.j_int(pass_cnt)
+                strata_common.j_str(" passed)\n")
+                strata_common.j_flush(1)
+            }
+            if all_ok == 1 { exit(0) }
+            exit(1)
         }
     }
 }
