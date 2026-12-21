@@ -1168,18 +1168,29 @@ fn emit_file_open() {
         }
     }
     eat(15)
-    # Mode string: "r", "w", "wx"
+    # Mode: string "r", "w", "wx" or integer 0 (rdonly), 1 (wronly|creat|trunc), 2 (append), 3 (exec)
     midx = g_tok_i
     ms = tok.start[midx]
     ml = tok.length[midx]
+    mk = tok.kind[midx]
     g_tok_i = midx + 1
     eat(5)
     flags = 0
     perm = 0x1A4
-    if ml == 1 and src[ms] == 119 { flags = 0x241 }
-    if ml == 2 and src[ms] == 119 and src[ms + 1] == 120 {
-        flags = 0x241
-        perm = 0x1ED
+    if mk == 2 and ml == 1 {
+        md = src[ms] - 48
+        if md == 1 { flags = 0x241 }
+        if md == 2 { flags = 0x441 }
+        if md == 3 {
+            flags = 0x241
+            perm = 0x1ED
+        }
+    } else {
+        if ml == 1 and src[ms] == 119 { flags = 0x241 }
+        if ml == 2 and src[ms] == 119 and src[ms + 1] == 120 {
+            flags = 0x241
+            perm = 0x1ED
+        }
     }
     # pop rsi (5E); rdi = -100; rdx = flags; r10 = perm; rax = 257; syscall
     emit_hu32("5E48C7C7", -100)
@@ -1269,6 +1280,17 @@ fn parse_primary() -> i64 {
         }
         if tok_is(ns, nl, "file_write_buf") == 1 and peek_kind() == 4 {
             emit_file_rw_buf(1)
+            return 0
+        }
+        if tok_is(ns, nl, "file_read_to") == 1 and peek_kind() == 4 {
+            adv()
+            parse_expr()
+            emit_u8(0x50)
+            eat(15)
+            parse_expr()
+            emit_u8(0x50)
+            eat(5)
+            emit_hex("4881EC0010000041544D31E4488BBC2410100000488D74240848C7C2001000004831C00F054885C07E1E4901C44889C2488BBC2408100000488D74240848C7C0010000000F05EBC44C89E0415C4881C410100000")
             return 0
         }
         # __sys_argv_ptr() / __sys_shm_* / __sys_time / __sys_monotonic_ns / __sys_sleep_ms / thread_spawn / thread_join
@@ -3781,6 +3803,24 @@ fn parse_stmt() -> i64 {
     if tok_is(s, l, "file_write_buf") == 1 and tok.kind[idx + 1] == 4 {
         g_tok_i = idx + 1
         emit_file_rw_buf(1)
+        return 0
+    }
+    if tok_is(s, l, "file_write") == 1 and tok.kind[idx + 1] == 4 {
+        g_tok_i = idx + 2
+        parse_expr()
+        emit_u8(0x50)
+        eat(15)
+        sidx = g_tok_i
+        ro_start = g_ro_len
+        slen = rodata_append_str(tok.start[sidx], tok.length[sidx])
+        g_tok_i = sidx + 1
+        eat(5)
+        # pop rdi; lea rsi, [rip + ro_start]; mov rdx, slen; mov rax, 1; syscall
+        emit_hex("5F488D35")
+        add_ro_reloc(ro_start)
+        emit_hu32("48C7C2", slen)
+        emit_hu32("48C7C0", 1)
+        emit_hex("0F05")
         return 0
     }
     # Standalone __atomic_* / __sys_* call statements (e.g. __atomic_store, __sys_shm_free)

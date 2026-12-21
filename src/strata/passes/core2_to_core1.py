@@ -384,6 +384,7 @@ def _linear_scan_allocate(
     param_names: list[str] | None = None,
     extra_regs: tuple[str, ...] = (),
     global_arenas: set[str] | None = None,
+    prefer_caller_saved: bool = False,
 ) -> tuple[dict[str, str | int], int]:
     """Assign Core 2 variables (and hot global arenas) to x86-64 registers using loop-depth weighted coloring."""
     first_def: dict[str, int] = {}
@@ -426,12 +427,23 @@ def _linear_scan_allocate(
         key=lambda item: (-weights.get(item[2], 1), 0 if item[2] in param_set else 1, item[0], item[2])
     )
 
-    reg_pool = (*VAR_REG_POOL, *extra_regs)
+    reg_pool = (*extra_regs, *VAR_REG_POOL) if (prefer_caller_saved and extra_regs) else (*VAR_REG_POOL, *extra_regs)
     reg_intervals: dict[str, list[tuple[int, int]]] = {r: [] for r in reg_pool}
     assigned: dict[str, str | int] = {}
     spill_count = 0
 
+    # For pure leaf functions, pin incoming parameters directly to their System V ABI arg regs
+    # whenever those registers are safe in `extra_regs`, saving prologue moves and callee-saved pushes.
+    if prefer_caller_saved and param_names and extra_regs:
+        for idx, pname in enumerate(param_names):
+            if idx < len(ARG_REGS) and ARG_REGS[idx] in extra_regs:
+                areg = ARG_REGS[idx]
+                assigned[pname] = areg
+                reg_intervals[areg].append((0, last_use[pname]))
+
     for start, end, name, is_global in candidates:
+        if name in assigned:
+            continue
         # Incoming params arrive in ARG_REGS (rdi, rsi, ...), so never assign them caller-saved extra_regs
         allowed_pool = VAR_REG_POOL if name in param_set else reg_pool
         chosen: str | None = None
@@ -1951,9 +1963,225 @@ class _LowerState:
             }
         )
 
+    def _try_emit_table_axpy_avx2(self, stmt: dict[str, Any], tags: list[str]) -> bool:
+        """Detect `loop j < end { [temps;] c.col[row+j] = c.col[row+j] + a * b.col[boff+j]; j = j + 1 }`
+        and lower directly to exact 64-bit AVX2 `vpmuludq` AXPY (`Avx2AxpyI64`) with scalar tail."""
+        if not self.target.endswith("x86_64"):
+            return False
+        cond = stmt.get("cond", {})
+        if cond.get("node") != "CmpOp" or cond.get("op") != "<":
+            return False
+        if cond["left"].get("node") != "VarLoad":
+            return False
+        jvar = cond["left"]["name"]
+        end_expr = cond["right"]
+        end_vars: set[str] = set()
+        _collect_expr_vars(end_expr, end_vars)
+        if jvar in end_vars or _has_call(end_expr):
+            return False
+        body = stmt.get("body", [])
+        if len(body) < 2:
+            return False
+        inc = body[-1]
+        if (
+            inc.get("node") != "VarStore"
+            or inc.get("name") != jvar
+            or inc["value"].get("node") != "BinOp"
+            or inc["value"].get("op") != "+"
+        ):
+            return False
+        il, ir = inc["value"]["left"], inc["value"]["right"]
+        if not (
+            (il.get("node") == "VarLoad" and il["name"] == jvar and ir.get("node") == "IntConst" and ir["value"] == 1)
+            or (ir.get("node") == "VarLoad" and ir["name"] == jvar and il.get("node") == "IntConst" and il["value"] == 1)
+        ):
+            return False
+
+        # Resolve optional single-assignment local temporaries before the SoAStore.
+        local_temps: dict[str, dict[str, Any]] = {}
+        store = body[-2]
+        if store.get("node") != "SoAStore":
+            return False
+        for prev_s in body[:-2]:
+            if prev_s.get("node") != "VarStore" or prev_s["name"] == jvar:
+                return False
+            if prev_s["name"] in local_temps or _has_call(prev_s["value"]):
+                return False
+            # Refuse if temp self-references or is read after the loop (check conservatively via var_regs presence?
+            # We only match temps that are pure expressions of loop vars / other tables.)
+            pv: set[str] = set()
+            _collect_expr_vars(prev_s["value"], pv)
+            if prev_s["name"] in pv:
+                return False
+            local_temps[prev_s["name"]] = prev_s["value"]
+        # Ensure temps are not read in later statements in the enclosing scope (checked if tracked).
+        after_uses = getattr(self, "_after_loop_uses", None)
+        if after_uses is not None and any(t in after_uses for t in local_temps):
+            return False
+
+        def _subst_local(e: dict[str, Any], depth: int = 0) -> dict[str, Any]:
+            if depth > 4:
+                return e
+            if e.get("node") == "VarLoad" and e["name"] in local_temps:
+                return _subst_local(local_temps[e["name"]], depth + 1)
+            if e.get("node") == "BinOp":
+                return {**e, "left": _subst_local(e["left"], depth + 1), "right": _subst_local(e["right"], depth + 1)}
+            if e.get("node") == "SoALoad":
+                return {**e, "index": _subst_local(e["index"], depth + 1)}
+            return e
+
+        if "bound" in store or store.get("type", "i64") != "i64" or store.get("stride", 8) != 8:
+            return False
+        c_tbl, c_col_off = store["table"], store.get("col_offset", 0)
+        val = store["value"]
+        if val.get("node") != "BinOp" or val.get("op") != "+" or val.get("type") == "f64":
+            return False
+        vl, vr = _subst_local(val["left"]), _subst_local(val["right"])
+        if vr.get("node") == "SoALoad" and vr.get("table") == c_tbl and vr.get("col_offset", 0) == c_col_off:
+            c_load, prod = vr, vl
+        elif vl.get("node") == "SoALoad" and vl.get("table") == c_tbl and vl.get("col_offset", 0) == c_col_off:
+            c_load, prod = vl, vr
+        else:
+            return False
+        if "bound" in c_load or c_load.get("type", "i64") != "i64" or c_load.get("stride", 8) != 8:
+            return False
+
+        def _match_base_plus_j(e: dict[str, Any]) -> tuple[bool, dict[str, Any] | None]:
+            if e.get("node") == "VarLoad" and e["name"] == jvar:
+                return True, None
+            if e.get("node") == "BinOp" and e.get("op") == "+":
+                l, r = e["left"], e["right"]
+                if r.get("node") == "VarLoad" and r["name"] == jvar:
+                    vs: set[str] = set()
+                    _collect_expr_vars(l, vs)
+                    if jvar not in vs and not _has_call(l):
+                        return True, l
+                if l.get("node") == "VarLoad" and l["name"] == jvar:
+                    vs = set()
+                    _collect_expr_vars(r, vs)
+                    if jvar not in vs and not _has_call(r):
+                        return True, r
+            return False, None
+
+        def _same_expr(a: dict[str, Any] | None, b: dict[str, Any] | None) -> bool:
+            if a is None or b is None:
+                return a is b
+            if a.get("node") != b.get("node"):
+                return False
+            ka = a["node"]
+            if ka == "VarLoad":
+                return a.get("name") == b.get("name")
+            if ka == "IntConst":
+                return a.get("value") == b.get("value")
+            if ka == "BinOp":
+                return a.get("op") == b.get("op") and _same_expr(a.get("left"), b.get("left")) and _same_expr(a.get("right"), b.get("right"))
+            return False
+
+        c_idx_s = _subst_local(store["index"])
+        c_idx_l = _subst_local(c_load["index"])
+        ok_c, c_base = _match_base_plus_j(c_idx_s)
+        ok_cl, c_base_l = _match_base_plus_j(c_idx_l)
+        if not ok_c or not ok_cl or not _same_expr(c_base, c_base_l):
+            return False
+
+        if prod.get("node") != "BinOp" or prod.get("op") != "*" or prod.get("type") == "f64":
+            return False
+        pl, pr = prod["left"], prod["right"]
+        if pl.get("node") == "SoALoad":
+            b_load, scalar = pl, pr
+        elif pr.get("node") == "SoALoad":
+            b_load, scalar = pr, pl
+        else:
+            return False
+        if "bound" in b_load or b_load.get("type", "i64") != "i64" or b_load.get("stride", 8) != 8:
+            return False
+        b_tbl, b_col_off = b_load["table"], b_load.get("col_offset", 0)
+        if b_tbl == c_tbl:
+            return False
+        ok_b, b_base = _match_base_plus_j(b_load["index"])
+        if not ok_b:
+            return False
+        sv: set[str] = set()
+        _collect_expr_vars(scalar, sv)
+        if jvar in sv or _has_call(scalar):
+            return False
+
+        # Ensure scalar/base expressions don't reference local temps assigned inside the loop.
+        def _expr_has_soa_or_temp(e: dict[str, Any] | None) -> bool:
+            if e is None:
+                return False
+            vs: set[str] = set()
+            _collect_expr_vars(e, vs)
+            if any(t in local_temps for t in vs):
+                return True
+            if e.get("node") == "SoALoad" and e.get("table") == c_tbl:
+                return True
+            return any(
+                isinstance(v, dict) and "node" in v and _expr_has_soa_or_temp(v)
+                for k, v in e.items()
+                if k not in ("span", "tags")
+            )
+
+        if _expr_has_soa_or_temp(scalar) or _expr_has_soa_or_temp(c_base) or _expr_has_soa_or_temp(b_base) or _expr_has_soa_or_temp(end_expr):
+            return False
+
+        # Emit exact AVX2 AXPY with scalar tail and preserve j = end_expr when entered.
+        sp = copy_span(stmt["span"])
+        ct = copy_tags(tags)
+        lid = self.next_id()
+        done_lbl = f".L_axpy_skip_{lid}"
+        self.emit_cmp_and_branch_if_false(cond, done_lbl, tags)
+
+        def _emit_tbl_ptr(tname: str, col_off: int, base_expr: dict[str, Any] | None) -> None:
+            if base_expr is None:
+                _emit_load_var(self.var_regs[jvar], "rax", sp, ct, self.instructions)
+            else:
+                _emit_expr(base_expr, "rax", self.var_regs, 0, self.instructions, ct, self)
+                self.instructions.append({"node": "PushReg", "layer": "core1", "reg": "rax", "span": sp, "tags": ct})
+                _emit_load_var(self.var_regs[jvar], "rax", sp, ct, self.instructions)
+                self.instructions.append({"node": "PopReg", "layer": "core1", "reg": "r8", "span": sp, "tags": ct})
+                self.instructions.append({"node": "AddReg", "layer": "core1", "dst": "rax", "src": "r8", "span": sp, "tags": ct})
+            self.instructions.append({"node": "ShlImm", "layer": "core1", "dst": "rax", "imm": 3, "span": sp, "tags": ct})
+            if col_off:
+                self.instructions.append({"node": "AddImm", "layer": "core1", "dst": "rax", "imm": col_off, "span": sp, "tags": ct})
+            _emit_load_table_base(tname, "r8", self.var_regs, sp, ct, self.instructions)
+            self.instructions.append({"node": "AddReg", "layer": "core1", "dst": "rax", "src": "r8", "span": sp, "tags": ct})
+
+        _emit_tbl_ptr(c_tbl, c_col_off, c_base)
+        self.instructions.append({"node": "PushReg", "layer": "core1", "reg": "rax", "span": sp, "tags": ct})
+        _emit_tbl_ptr(b_tbl, b_col_off, b_base)
+        self.instructions.append({"node": "PushReg", "layer": "core1", "reg": "rax", "span": sp, "tags": ct})
+        _emit_expr(scalar, "rax", self.var_regs, 0, self.instructions, ct, self)
+        self.instructions.append({"node": "PushReg", "layer": "core1", "reg": "rax", "span": sp, "tags": ct})
+        _emit_expr(end_expr, "rax", self.var_regs, 0, self.instructions, ct, self)
+        _emit_load_var(self.var_regs[jvar], "r8", sp, ct, self.instructions)
+        self.instructions.append({"node": "SubReg", "layer": "core1", "dst": "rax", "src": "r8", "span": sp, "tags": ct})
+        self.instructions.extend(
+            [
+                {"node": "MovReg", "layer": "core1", "dst": "r11", "src": "rax", "span": sp, "tags": ct},
+                {"node": "PopReg", "layer": "core1", "reg": "r10", "span": sp, "tags": ct},
+                {"node": "PopReg", "layer": "core1", "reg": "r9", "span": sp, "tags": ct},
+                {"node": "PopReg", "layer": "core1", "reg": "r8", "span": sp, "tags": ct},
+                {"node": "Avx2AxpyI64", "layer": "core1", "span": sp, "tags": ct},
+            ]
+        )
+        # Advance j to end_expr (exact post-loop value since step is +1).
+        _emit_expr(end_expr, "rax", self.var_regs, 0, self.instructions, ct, self)
+        _emit_store_var(self.var_regs[jvar], "rax", sp, ct, self.instructions)
+        self.instructions.append({"node": "Label", "layer": "core1", "name": done_lbl, "span": sp, "tags": ct})
+        return True
+
     def emit_stmts(self, stmts: list[dict[str, Any]]) -> None:
-        for stmt in stmts:
+        prev_after = getattr(self, "_after_loop_uses", None)
+        for idx, stmt in enumerate(stmts):
+            if stmt["node"] == "LoopStmt":
+                defs_a: set[str] = set()
+                uses_a: set[str] = set()
+                for rem in stmts[idx + 1 :]:
+                    _collect_stmt_vars(rem, defs_a, uses_a)
+                self._after_loop_uses = (prev_after or set()) | uses_a
             self.emit_stmt(stmt)
+        self._after_loop_uses = prev_after
 
     def emit_stmt(self, stmt: dict[str, Any]) -> None:
         kind = stmt["node"]
@@ -2400,6 +2628,8 @@ class _LowerState:
                 {"node": "Label", "layer": "core1", "name": end_label, "span": copy_span(stmt["span"]), "tags": copy_tags(tags)}
             )
         elif kind == "LoopStmt":
+            if self._try_emit_table_axpy_avx2(stmt, tags):
+                return
             lid = self.next_id()
             start_label = f".L_loop_start_{lid}"
             end_label = f".L_loop_end_{lid}"
@@ -2734,6 +2964,7 @@ def _lower_fn_def(fn: dict[str, Any], state: _LowerState) -> None:
         param_names=param_names,
         extra_regs=leaf_extra_regs,
         global_arenas=state.global_arenas,
+        prefer_caller_saved=bool(leaf_extra_regs),
     )
     used_all_regs = {v for v in fn_var_regs.values() if isinstance(v, str)}
     used_callee_saved = sorted(

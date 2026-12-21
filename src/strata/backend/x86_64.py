@@ -508,6 +508,16 @@ def encode_avx2_zeroupper() -> bytes:
     return bytes.fromhex("c5f877")
 
 
+def encode_avx2_axpy_i64() -> bytes:
+    """Encode exact 64-bit AXPY loop: for i in 0..r11: [r8+8*i] += r10 * [r9+8*i] (AVX2 vpmuludq + scalar tail)."""
+    return bytes.fromhex(
+        "4983fb047c51c4c1f96ecac4e27d59c9c5ed73d120c4c17e6f01c5fdf4d9c5fdf4e2c5d5"
+        "73d020c5d5f4e9c5ddd4e5c5dd73f420c5e5d4dcc4c165d418c4c17e7f184983c0204983"
+        "c1204983eb044983fb047dc1c5f8774d85db7e18498b01490fafc24901004983c0084983"
+        "c1084983eb0175e8"
+    )
+
+
 def encode_mov_to_xmm(xmm: int, src: str) -> bytes:
     """Encode SSE2 `movq xmm{0|1}, src` (66 [48|49] 0f 6e /r)."""
     code, is_ext, _ = _reg_info(src)

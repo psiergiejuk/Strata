@@ -624,6 +624,8 @@ def _inst_reads_writes(inst: dict[str, Any]) -> tuple[set[str], set[str]]:
         reads.add(inst["reg"])
     elif kind == "PopReg":
         writes.add(inst["reg"])
+    elif kind == "Avx2AxpyI64":
+        return {"r8", "r9", "r10", "r11"}, {"rax", "r8", "r9", "r10", "r11"}
     elif kind == "Call":
         # System V AMD64 ABI: caller-saved regs written; rax/r10/r11 are NOT argument inputs.
         return {"rdi", "rsi", "rdx", "rcx", "r8", "r9", "rsp"}, {
@@ -1022,6 +1024,83 @@ def _inline_binary_self_call_in_tco(fn: dict[str, Any], orig_fn: dict[str, Any])
             "tags": ["@no_alloc"],
         }
 
+    def _eval_pure_i64(expr: dict[str, Any], val: int) -> int | None:
+        ek = expr["node"]
+        if ek == "IntConst":
+            return int(expr["value"])
+        if ek == "VarLoad":
+            return val if expr["name"] == pname else None
+        if ek == "BinOp":
+            lv = _eval_pure_i64(expr["left"], val)
+            rv2 = _eval_pure_i64(expr["right"], val)
+            if lv is None or rv2 is None:
+                return None
+            op = expr["op"]
+            if op == "+":
+                return lv + rv2
+            if op == "-":
+                return lv - rv2
+            if op == "*":
+                return lv * rv2
+        return None
+
+    # Precompute exact base-case values up to k_base + 3 so leaves short-circuit without pushing callee-saved regs.
+    extra_vals: dict[int, int] = {}
+    if 0 <= k_base <= 60:
+        for kk in range(k_base + 1, k_base + 4):
+            vals_part: list[int] = []
+            ok_kk = True
+            for step in (d1, d2):
+                pk = kk - step
+                if pk <= k_base:
+                    pv = _eval_pure_i64(base_ret, pk)
+                else:
+                    pv = extra_vals.get(pk)
+                if pv is None or not (-(1 << 62) <= pv <= (1 << 62)):
+                    ok_kk = False
+                    break
+                vals_part.append(pv)
+            if not ok_kk:
+                break
+            tot = vals_part[0] + vals_part[1]
+            if not (-(1 << 62) <= tot <= (1 << 62)):
+                break
+            extra_vals[kk] = tot
+    max_fast_k = max(extra_vals.keys(), default=k_base)
+
+    def _mk_base_stmt(arg_var: str, sp: dict[str, Any], *, is_return: bool) -> dict[str, Any]:
+        def _leaf(v_expr: dict[str, Any]) -> list[dict[str, Any]]:
+            if is_return:
+                return [{"node": "ReturnStmt", "layer": "core2", "value": v_expr, "span": copy_span(sp), "tags": []}]
+            return [_mk_add_acc(v_expr, sp)]
+
+        else_body = _leaf(_subst_expr(base_ret, {pname: _mk_var(arg_var, sp)}))
+        if extra_vals:
+            # Build nested checks from largest k down: if arg <= k_base: base else if arg == k1: v1 ...
+            chain: list[dict[str, Any]] = _leaf(_mk_int(extra_vals[max_fast_k], sp))
+            for kk in range(max_fast_k - 1, k_base, -1):
+                chain = [
+                    {
+                        "node": "IfStmt",
+                        "layer": "core2",
+                        "cond": {"node": "CmpOp", "layer": "core2", "op": "==", "type": "bool", "left": _mk_var(arg_var, sp), "right": _mk_int(kk, sp), "span": copy_span(sp), "tags": []},
+                        "then_body": _leaf(_mk_int(extra_vals[kk], sp)),
+                        "else_body": chain,
+                        "span": copy_span(sp),
+                        "tags": ["@no_alloc"],
+                    }
+                ]
+            return {
+                "node": "IfStmt",
+                "layer": "core2",
+                "cond": {"node": "CmpOp", "layer": "core2", "op": "<=", "type": "bool", "left": _mk_var(arg_var, sp), "right": _mk_int(k_base, sp), "span": copy_span(sp), "tags": []},
+                "then_body": else_body,
+                "else_body": chain,
+                "span": copy_span(sp),
+                "tags": ["@no_alloc"],
+            }
+        return else_body[0]
+
     def _expand_acc(arg_var: str, depth: int, sp: dict[str, Any]) -> list[dict[str, Any]]:
         if depth <= 0:
             return [_mk_add_acc(_mk_call(_mk_var(arg_var, sp), sp), sp)]
@@ -1031,8 +1110,8 @@ def _inline_binary_self_call_in_tco(fn: dict[str, Any], orig_fn: dict[str, Any])
             {
                 "node": "IfStmt",
                 "layer": "core2",
-                "cond": {"node": "CmpOp", "layer": "core2", "op": "<=", "type": "bool", "left": _mk_var(arg_var, sp), "right": _mk_int(k_base, sp), "span": copy_span(sp), "tags": []},
-                "then_body": [_mk_add_acc(_subst_expr(base_ret, {pname: _mk_var(arg_var, sp)}), sp)],
+                "cond": {"node": "CmpOp", "layer": "core2", "op": "<=", "type": "bool", "left": _mk_var(arg_var, sp), "right": _mk_int(max_fast_k, sp), "span": copy_span(sp), "tags": []},
+                "then_body": [_mk_base_stmt(arg_var, sp, is_return=False)],
                 "else_body": [
                     {"node": "VarStore", "layer": "core2", "name": t_sub, "type": "i64", "value": _mk_sub(arg_var, d1, sp), "span": copy_span(sp), "tags": ["@no_alloc"]},
                     *_expand_acc(t_sub, depth - 1, sp),
@@ -1359,13 +1438,80 @@ def optimize_core1(ir: dict[str, Any]) -> dict[str, Any]:
         folded.append(c0)
         j += 1
 
-    # Third pass: SIB scaled-index loads/stores, `lea [r+r+d]`, and RMW `add [mem], reg`
-    sib_insns = _fold_sib_and_rmw(folded)
+    # Third pass: SIB scaled-index loads/stores, `lea [r+r+d]`, RMW `add [mem], reg`, and local CSE
+    sib_insns = _cse_core1_local(_fold_sib_and_rmw(folded))
 
     # Fourth pass: per-function frame-pointer omission & base-case shrink-wrapping
     final_insns = _optimize_core1_functions(sib_insns)
     out = {**ir, "instructions": final_insns}
     validate_ir(out, "core1")
+    return out
+
+
+def _cse_core1_local(insns: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Eliminate redundant `Lea2xImm` and `LoadMem64Idx` within a single basic block."""
+    mem_clobbers = frozenset(
+        {
+            "StoreMem64",
+            "StoreMem64Idx",
+            "AddMem64Idx",
+            "StoreMemByte",
+            "StoreFrame64",
+            "AtomicAddMem64",
+            "AtomicCasMem64",
+            "AtomicStoreMem64",
+            "Avx2AxpyI64",
+        }
+    )
+    out: list[dict[str, Any]] = []
+    lea_cache: dict[tuple[str, int], str] = {}
+    load_cache: dict[tuple[str, str, int], str] = {}
+
+    def _invalidate_reg(r: str) -> None:
+        for k in [k for k, v in lea_cache.items() if v == r or k[0] == r]:
+            del lea_cache[k]
+        for k in [k for k, v in load_cache.items() if v == r or k[0] == r or k[1] == r]:
+            del load_cache[k]
+
+    for inst in insns:
+        kind = inst["node"]
+        if "@raw_asm" in inst.get("tags", []) or kind in ("Label", "Jmp", "Jcc", "Call", "CallReg", "CallIndirectSym", "Syscall", "Ret"):
+            lea_cache.clear()
+            load_cache.clear()
+            out.append(inst)
+            continue
+        if kind == "Lea2xImm":
+            key = (inst["src"], inst.get("disp", 0))
+            cached = lea_cache.get(key)
+            if cached is not None:
+                if cached != inst["dst"]:
+                    _invalidate_reg(inst["dst"])
+                    out.append({"node": "MovReg", "layer": "core1", "dst": inst["dst"], "src": cached, "span": copy_span(inst["span"]), "tags": copy_tags(inst["tags"])})
+                continue
+            _invalidate_reg(inst["dst"])
+            if inst["dst"] != inst["src"]:
+                lea_cache[key] = inst["dst"]
+            out.append(inst)
+            continue
+        if kind == "LoadMem64Idx":
+            key3 = (inst["base"], inst["index"], inst.get("disp", 0))
+            cached = load_cache.get(key3)
+            if cached is not None:
+                if cached != inst["dst"]:
+                    _invalidate_reg(inst["dst"])
+                    out.append({"node": "MovReg", "layer": "core1", "dst": inst["dst"], "src": cached, "span": copy_span(inst["span"]), "tags": copy_tags(inst["tags"])})
+                continue
+            _invalidate_reg(inst["dst"])
+            if inst["dst"] != inst["base"] and inst["dst"] != inst["index"]:
+                load_cache[key3] = inst["dst"]
+            out.append(inst)
+            continue
+        if kind in mem_clobbers:
+            load_cache.clear()
+        _, wrs = _inst_reads_writes(inst)
+        for wr in wrs:
+            _invalidate_reg(wr)
+        out.append(inst)
     return out
 
 
