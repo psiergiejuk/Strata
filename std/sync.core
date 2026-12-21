@@ -227,3 +227,67 @@ fn sem_release(addr: i64) -> i64 {
     sys.futex(addr, 129, 1, 0)
     return 0
 }
+
+# ---------------------------------------------------------------------------
+# Condvar (1-word generation counter, paired with a `Mutex`)
+# ---------------------------------------------------------------------------
+
+@no_alloc
+fn cond_init(addr: i64) -> i64 {
+    atomic.store(addr, 0)
+    return 0
+}
+
+@no_alloc
+fn cond_wait(cond_addr: i64, mtx_addr: i64) -> i64 {
+    seq = atomic.load(cond_addr)
+    mutex_unlock(mtx_addr)
+    sys.futex(cond_addr, 128, seq & 4294967295, 0)
+    mutex_lock(mtx_addr)
+    return 0
+}
+
+@no_alloc
+fn cond_signal(cond_addr: i64) -> i64 {
+    atomic.add(cond_addr, 1)
+    sys.futex(cond_addr, 129, 1, 0)
+    return 0
+}
+
+@no_alloc
+fn cond_broadcast(cond_addr: i64) -> i64 {
+    atomic.add(cond_addr, 1)
+    sys.futex(cond_addr, 129, 2147483647, 0)
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# Barrier (3 words = 24 B at `addr`: +0 parties, +8 generation, +16 arrived)
+# Reusable cyclic barrier backed by generation futex.
+# ---------------------------------------------------------------------------
+
+@no_alloc
+fn barrier_init(addr: i64, parties: i64) -> i64 {
+    atomic.store(addr, parties)
+    atomic.store(addr + 8, 0)
+    atomic.store(addr + 16, 0)
+    return 0
+}
+
+/// Returns 1 for the last arriving thread of the generation, 0 for all others.
+@no_alloc
+fn barrier_wait(addr: i64) -> i64 {
+    parties = atomic.load(addr)
+    gen = atomic.load(addr + 8)
+    arr = atomic.add(addr + 16, 1) + 1
+    if arr == parties {
+        atomic.store(addr + 16, 0)
+        atomic.add(addr + 8, 1)
+        sys.futex(addr + 8, 129, 2147483647, 0)
+        return 1
+    }
+    loop atomic.load(addr + 8) == gen {
+        sys.futex(addr + 8, 128, gen & 4294967295, 0)
+    }
+    return 0
+}

@@ -590,6 +590,8 @@ class _Parser:
             return self.parse_assign_stmt()
         if tok.kind == "IDENT" and tok.value == "if":
             return self.parse_if_stmt()
+        if tok.kind == "IDENT" and tok.value == "guard":
+            return self.parse_guard_stmt()
         if tok.kind == "IDENT" and tok.value == "match":
             return self.parse_match_stmt()
         if tok.kind == "IDENT" and tok.value == "loop":
@@ -1151,6 +1153,78 @@ class _Parser:
             "tags": ["@no_alloc"],
         }
 
+    def _parse_when_expr(self, kw: Token) -> dict[str, Any]:
+        self.skip_newlines()
+        self.expect("LBRACE")
+        arms: list[tuple[dict[str, Any], dict[str, Any]]] = []
+        else_expr: dict[str, Any] | None = None
+        while True:
+            self.skip_newlines()
+            if self.peek().kind == "RBRACE":
+                break
+            if self.peek().kind == "IDENT" and self.peek().value == "else":
+                self.advance()
+                self.expect("FAT_ARROW")
+                self.skip_newlines()
+                else_expr = self.parse_expr()
+                self.skip_newlines()
+                if self.peek().kind == "COMMA":
+                    self.advance()
+                self.skip_newlines()
+                break
+            cond = self.parse_cond()
+            self.expect("FAT_ARROW")
+            self.skip_newlines()
+            val = self.parse_expr()
+            arms.append((cond, val))
+            self.skip_newlines()
+            if self.peek().kind == "COMMA":
+                self.advance()
+        self.expect("RBRACE")
+        if else_expr is None:
+            raise StrataError("'when' expression requires an 'else => <expr>' branch", span=kw.span, layer="core4")
+        result = else_expr
+        for cond, val in reversed(arms):
+            result = {
+                "node": "IfExpr",
+                "layer": "core4",
+                "cond": cond,
+                "then_expr": val,
+                "else_expr": result,
+                "span": dict(kw.span),
+                "tags": ["@no_alloc"],
+            }
+        return result
+
+    def parse_guard_stmt(self) -> dict[str, Any]:
+        kw = self.expect("IDENT")
+        cond = self.parse_cond()
+        self.skip_newlines()
+        self.expect_ident("else")
+        fail_body = self.parse_block()
+        invert = {"==": "!=", "!=": "==", "<": ">=", ">=": "<", "<=": ">", ">": "<="}
+        if cond["node"] == "CmpOp" and cond["op"] in invert:
+            neg_cond = {**cond, "op": invert[cond["op"]]}
+        else:
+            neg_cond = {
+                "node": "CmpOp",
+                "layer": "core4",
+                "op": "==",
+                "left": cond,
+                "right": {"node": "IntLit", "layer": "core4", "type": "i64", "value": 0, "span": dict(kw.span), "tags": []},
+                "span": dict(kw.span),
+                "tags": ["@no_alloc"],
+            }
+        return {
+            "node": "IfStmt",
+            "layer": "core4",
+            "span": dict(kw.span),
+            "tags": ["@no_alloc"],
+            "cond": neg_cond,
+            "then_body": fail_body,
+            "else_body": [],
+        }
+
     def parse_if_stmt(self) -> dict[str, Any]:
         kw = self.expect("IDENT")
         cond = self.parse_cond()
@@ -1697,6 +1771,8 @@ class _Parser:
             ident_tok = self.advance()
             if ident_tok.value == "if":
                 return self._parse_if_expr(ident_tok)
+            if ident_tok.value == "when":
+                return self._parse_when_expr(ident_tok)
             if ident_tok.value == "__sys_argv_ptr" and self.peek().kind == "LPAREN":
                 self.advance()
                 self.expect("RPAREN")
@@ -1947,7 +2023,7 @@ class _Parser:
             if self.peek().kind == "DOT":
                 self.advance()
                 member_tok = self.expect("IDENT")
-                if member_tok.value == "count" and self.peek().kind == "LPAREN":
+                if member_tok.value == "count" and self.peek().kind == "LPAREN" and self.peek(1).kind != "RPAREN":
                     self.advance()
                     left_col = self.expect("IDENT").value
                     op_tok = self.peek()

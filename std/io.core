@@ -1,0 +1,169 @@
+//! STRATA Standard Library: io
+//! Zero-libc, zero-heap buffered reader/writer over caller-owned buffers (Linux x86-64).
+//!
+//! Writer context (32 B = 4 words): +0 fd, +8 buf_ptr, +16 cap, +24 pos
+//! Reader context (40 B = 5 words): +0 fd, +8 buf_ptr, +16 cap, +24 pos, +32 len
+
+import std.arena
+import std.atomic
+import std.sys
+
+buf _io_num[32]
+
+@no_alloc
+fn _write_all(fd: i64, ptr: i64, n: i64) -> i64 {
+    off = 0
+    loop off < n {
+        r = sys.write(fd, ptr + off, n - off)
+        if r <= 0 { return -1 }
+        off += r
+    }
+    return n
+}
+
+# ---------------------------------------------------------------------------
+# BufWriter
+# ---------------------------------------------------------------------------
+
+@no_alloc
+fn writer_init(ctx_ptr: i64, fd: i64, buf_ptr: i64, cap: i64) -> i64 {
+    atomic.store(ctx_ptr, fd)
+    atomic.store(ctx_ptr + 8, buf_ptr)
+    atomic.store(ctx_ptr + 16, cap)
+    atomic.store(ctx_ptr + 24, 0)
+    return 0
+}
+
+@no_alloc
+fn writer_flush(ctx_ptr: i64) -> i64 {
+    pos = atomic.load(ctx_ptr + 24)
+    if pos == 0 { return 0 }
+    fd = atomic.load(ctx_ptr)
+    bp = atomic.load(ctx_ptr + 8)
+    rc = _write_all(fd, bp, pos)
+    atomic.store(ctx_ptr + 24, 0)
+    return rc
+}
+
+@no_alloc
+fn write_byte(ctx_ptr: i64, b: i64) -> i64 {
+    pos = atomic.load(ctx_ptr + 24)
+    cap = atomic.load(ctx_ptr + 16)
+    if pos >= cap {
+        if writer_flush(ctx_ptr) < 0 { return -1 }
+        pos = 0
+    }
+    bp = atomic.load(ctx_ptr + 8)
+    arena.wr8(bp + pos, b)
+    atomic.store(ctx_ptr + 24, pos + 1)
+    return 1
+}
+
+@no_alloc
+fn write_mem(ctx_ptr: i64, src_ptr: i64, n: i64) -> i64 {
+    if n <= 0 { return 0 }
+    cap = atomic.load(ctx_ptr + 16)
+    pos = atomic.load(ctx_ptr + 24)
+    bp = atomic.load(ctx_ptr + 8)
+    if n >= cap {
+        if writer_flush(ctx_ptr) < 0 { return -1 }
+        return _write_all(atomic.load(ctx_ptr), src_ptr, n)
+    }
+    if pos + n > cap {
+        if writer_flush(ctx_ptr) < 0 { return -1 }
+        pos = 0
+    }
+    for i in 0..n {
+        arena.wr8(bp + pos + i, arena.rd8(src_ptr + i))
+    }
+    atomic.store(ctx_ptr + 24, pos + n)
+    return n
+}
+
+@no_alloc
+fn write_str(ctx_ptr: i64, s: []u8) -> i64 = write_mem(ctx_ptr, sys.slice_ptr(s), s.len)
+
+@no_alloc
+fn write_i64(ctx_ptr: i64, val: i64) -> i64 {
+    if val == 0 { return write_byte(ctx_ptr, 48) }
+    neg = 0
+    v = val
+    if val < 0 {
+        neg = 1
+        if val == -9223372036854775808 {
+            return write_str(ctx_ptr, "-9223372036854775808")
+        }
+        v = 0 - val
+    }
+    nd = 0
+    loop v > 0 {
+        _io_num[nd] = 48 + (v % 10)
+        nd += 1
+        v = v / 10
+    }
+    if neg == 1 {
+        if write_byte(ctx_ptr, 45) < 0 { return -1 }
+    }
+    k = nd - 1
+    loop k >= 0 {
+        if write_byte(ctx_ptr, _io_num[k]) < 0 { return -1 }
+        k -= 1
+    }
+    return nd + neg
+}
+
+# ---------------------------------------------------------------------------
+# BufReader
+# ---------------------------------------------------------------------------
+
+@no_alloc
+fn reader_init(ctx_ptr: i64, fd: i64, buf_ptr: i64, cap: i64) -> i64 {
+    atomic.store(ctx_ptr, fd)
+    atomic.store(ctx_ptr + 8, buf_ptr)
+    atomic.store(ctx_ptr + 16, cap)
+    atomic.store(ctx_ptr + 24, 0)
+    atomic.store(ctx_ptr + 32, 0)
+    return 0
+}
+
+/// Returns byte `0..255`, or `-1` on EOF / error.
+@no_alloc
+fn read_byte(ctx_ptr: i64) -> i64 {
+    pos = atomic.load(ctx_ptr + 24)
+    n = atomic.load(ctx_ptr + 32)
+    bp = atomic.load(ctx_ptr + 8)
+    if pos >= n {
+        fd = atomic.load(ctx_ptr)
+        cap = atomic.load(ctx_ptr + 16)
+        r = sys.read(fd, bp, cap)
+        if r <= 0 {
+            atomic.store(ctx_ptr + 24, 0)
+            atomic.store(ctx_ptr + 32, 0)
+            return -1
+        }
+        atomic.store(ctx_ptr + 32, r)
+        pos = 0
+    }
+    b = arena.rd8(bp + pos)
+    atomic.store(ctx_ptr + 24, pos + 1)
+    return b
+}
+
+/// Reads up to `dst_cap` bytes until `\n` (excluded) or EOF. Returns line length, or -1 at EOF.
+@no_alloc
+fn read_line(ctx_ptr: i64, dst_ptr: i64, dst_cap: i64) -> i64 {
+    got = 0
+    loop 1 == 1 {
+        b = read_byte(ctx_ptr)
+        if b < 0 {
+            if got == 0 { return -1 }
+            return got
+        }
+        if b == 10 { return got }
+        if got < dst_cap {
+            arena.wr8(dst_ptr + got, b)
+            got += 1
+        }
+    }
+    return got
+}
