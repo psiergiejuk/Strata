@@ -5,6 +5,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 from strata.backend.elf64 import emit_from_core0
 from strata.backend.x86_64 import encode_cpuid_has_avx2
 from strata.pipeline import compile_all_layers
