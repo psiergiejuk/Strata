@@ -6,7 +6,7 @@ You are working with **STRATA**, a layered native programming system (`Core 4 �
 
 1. **Do NOT assume Rust, C, Zig, or Python syntax.** Run `./strata features` first to see the exact JSON manifest of implemented features and available `std.*` modules.
 2. **No semicolons (`;`)** — STRATA uses newline-delimited uniform brace syntax (`{ ... }`).
-3. **100% explicit memory** — no GC, no implicit `malloc`. Use `table` (SoA/AoS), `buf`, and `defer`.
+3. **100% explicit memory** — no GC, no implicit `malloc`. Use `table` (SoA/AoS), `buf`, opt-in `std.arena`, and `defer`.
 4. **Never guess whether code compiles** — always verify with `./strata check --json <file.core>`, run tests with `./strata test --json <file.core>`, check test strength with `./strata mutate --json <file.core>`, and inspect lowering/guarantees with `./strata xray --json <file.core>`. All CLI commands emit the unified **STRATA JSON Protocol** (`schema_version: "1.0"`, `ok`, `command`, stable error codes `E1001`–`E4001`).
 
 ## Key Documentation & Verified Examples
@@ -22,7 +22,9 @@ You are working with **STRATA**, a layered native programming system (`Core 4 �
   - OS Threads, Hardware Atomics & Subprocess: `examples/concurrency_demo.core`
   - Lock-Free Shared Memory IPC (`std.ipc`, `@must_close`, `pop_timeout`, `fork` + threads): `examples/ipc_demo.core`
   - Zero-libc HTTP server: `examples/http_server.core`
-  - Zero-Python Native Toolchain: `compiler/stratac.core` (Stage 2 self-hosted compiler: Linux ELF64 + Windows PE32+), `tools/strata_exec.core` (~13 KB SUEF v1 loader/inspector), `tools/strata_pack.core` (~19 KB SUEF v1 packer + HMAC-SHA256 signer/verifier)
+  - M1–M3 Ergonomics & opt-in arena stdlib (`%`, `if/else` expressions, `print("{expr}")`, `std.arena`, `std.list`, `std.dict`, `std.file`, `std.string`): `examples/ergonomics_demo.core`
+  - M4 Atomic W^X native code execution (`__sys_wx_exec`, strict `RW → RX → call → RW`): `examples/wx_exec_demo.core`
+  - Zero-Python Native Toolchain: `compiler/stratac.core` (Stage 2 self-hosted compiler: Linux ELF64 + Windows PE32+ + `--repl` native W^X REPL), `tools/strata_exec.core` (~13 KB SUEF v1 loader/inspector), `tools/strata_pack.core` (~19 KB SUEF v1 packer + HMAC-SHA256 signer/verifier)
   - **15-Project STRATA Suite (`suite/`, all with `strata.toml`, `@mutate(100)`, W^X & CI-verified)**:
     - Performance (`python3 suite/run_suite.py`): `suite/performance/{matmul,soa_vs_aos,hash_table,sorting,memory_bw}/`
     - Applications & Concurrency: `suite/applications/{csv_analytics,log_analyzer,mini_kv_db}/`, `suite/concurrency/{thread_pool,ipc_pipeline}/`
@@ -33,19 +35,20 @@ You are working with **STRATA**, a layered native programming system (`Core 4 �
 1. Run `./strata features` to check supported features (`Option<T>`, `Result<T, E>`, `@must_close`, `strata.toml`), targets, and `std.*` modules.
 2. Scaffold a project with `./strata new <name>` (creates `strata.toml` + `main.core`) or edit `.core` code using verified patterns from `skills/strata/SKILL.md`, `examples/`, and `suite/`.
 3. Inside a `strata.toml` project, omit file arguments: `./strata fetch --json`, `./strata check --json`, `./strata test --json`, `./strata verify --json`, `./strata build --json`, `./strata clean --json`.
-4. Use `Option<T>` (`Some(v)` / `None` / `match` / `?`) for optional values, `Result<T, E>` (including standalone `foo()?`) for typed errors, `@must_close` + `defer` for resource handles, `pub fn` for module exports, `@target(linux)`/`@target(windows)` for OS-specific code, and `extern "<DLL>" fn ...` for direct Windows DLL calls.
-5. Run whole-file mutation testing with `./strata mutate --json <file.core>` and language-level `@mutate(100)` contracts automatically via `./strata test --json`.
-6. Build single-target or 1-file universal Linux+Windows executables:
+4. Use `Option<T>` (`Some(v)` / `None` / `match` / `?`) for optional values, `Result<T, E>` (including standalone `foo()?`) for typed errors, `@must_close` + `defer` for resource handles, `pub fn` for module exports, `@target(linux)`/`@target(windows)` for OS-specific code, `extern "<DLL>" fn ...` for direct Windows DLL calls, `if ... { ... } else { ... }` expressions, `{expr}` inside `print(...)`, implicit `exit(0)`, and opt-in `std.arena`/`std.list`/`std.dict`/`std.file`/`std.string` (0 B overhead when unused).
+5. Launch the native W^X in-memory x86-64 REPL on Linux with `./strata repl` (or `stratac --repl`; zero `libc`, zero VM, strict `RW → RX → call → RW`; falls back to `./strata run` off Linux).
+6. Run whole-file mutation testing with `./strata mutate --json <file.core>` and language-level `@mutate(100)` contracts automatically via `./strata test --json`.
+7. Build single-target or 1-file universal Linux+Windows executables:
    - Linux ELF64: `./strata build <file.core> -o app`
    - Windows PE32+: `./strata build --target windows-x86_64 <file.core> -o app.exe`
    - 1-file SUEF v1 Universal Binary: `./strata build --target universal-x86_64 <file.core> -o app.exe` (`./strata inspect --json app.exe`, `./strata exec app.exe`).
-7. Use `./strata xray --json <file.core>` to verify AVX2 SIMD vectorization, Optimizer v1.2 transformations, and zero-cost `Result` Error Flow.
+8. Use `./strata xray --json <file.core>` to verify AVX2 SIMD vectorization, Optimizer v1.2 transformations, and zero-cost `Result` Error Flow.
 
 ## Common Syntax Traps (Avoid These)
 
 - **`match` uses braces without `=>` or commas:** write `Ok(v) { ... }`, `Some(v) { ... }`, `case 25 { ... }`, `else { ... }` (never `=>`).
-- **No `%` modulo operator:** compute remainders with `x - (x / d) * d` or bitmasks (`x & (pow2 - 1)`).
+- **`%` modulo follows C/x86 `idiv` truncation-toward-zero semantics:** integer-only (`f64` disallowed), and constant `% 0` is rejected at compile time.
 - **`table.count(...)` supports only `>`, `<`, and `==`** (not `>=`, `<=`, or `!=`). Scalar constants must fit signed `i64`.
 - **`?` only wraps function calls** (`foo()?` / `mod.foo()?`), not variables (`m?`), and cannot mix `Option<T>` with `Result<T, E>`.
 - **Avoid passing inline sub-slices (`buf[a..b]`) directly into arbitrary expressions** (use named `sl = buf[a..b]` bindings where supported).
-- **Stage 2 `stratac` is a subset native compiler:** prefer `./strata` for full v0.7 feature parity; when invoking `stratac` directly, pass `--windows` (not `--win`) and put flags before `<input.core> <output_bin>`.
+- **Stage 2 `stratac` reaches `15/15` `suite/` parity (`--test` & run) and includes `--repl`:** remaining Stage 2 gaps are `[]u8` fat returns from functions (so `std.string.trim_left`/`trim_right`/`split_nth` are Stage 0 only), flat module function namespace, and standalone `__atomic_store(...)` (assign `ign = __atomic_store(...)` in Stage 2). When invoking `stratac` directly, pass `--windows` (not `--win`) and put flags before `<input.core> <output_bin>`.

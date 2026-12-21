@@ -14,16 +14,16 @@ Before writing `.core` code, run:
 ```
 
 Only use features marked `true` in that JSON output. Notably:
-- **Supported:** `fn`, `pub fn` (module exports + whole-program BFS tree-shaking), `struct` (SROA), `enum`, `Option<T>` (`Some`/`None`), `Result<T, E>`, `Ok`/`Err`, `?` (including standalone `foo()?`), `match`, `table` (SoA/AoS), `buf`, `[]u8` slices, `for i in a..b`, `loop`, `defer`, `print("x={x}")`, `@no_alloc`, `@no_io`, `@no_syscall`, `@pure`, `@must_close`, `@target(linux|windows)`, `extern "<DLL>" fn ...`, `strata.toml` (`[dependencies]` + `strata fetch` / `strata.lock`), native `test`/`assert`/`with mock`, language-level `@mutate` / `@mutate(N)` contracts + `strata mutate`, `///`/`//!` doc-comments + doctests, `table.count`/`sum`/`min`/`max`/`filter().sum()`, inline `@arch(x86_64) core1 fn`, OS threads (`thread_spawn`/`thread_join`), hardware atomics (`std.atomic`), subprocess/fork (`std.process`), zero-libc GUI + headless UI testing + JSON `ui.dump()` (`std.ui`), and 1-file Linux+Windows SUEF v1 universal binaries (`--target universal-x86_64`).
-- **Not yet supported (do NOT generate):** `generics`, `tuples`, `closures`, `async`/`await`, semicolons `;`, modulo `%`, garbage collection, implicit `malloc`.
+- **Supported:** `fn`, `pub fn` (module exports + whole-program BFS tree-shaking), `struct` (SROA), `enum`, `Option<T>` (`Some`/`None`), `Result<T, E>`, `Ok`/`Err`, `?` (including standalone `foo()?`), `match`, `%` modulo (integer C/x86 `idiv` semantics), `if ... { ... } else { ... }` expressions (including `else if`), `table` (SoA/AoS), `buf`, opt-in `std.arena` / `std.list` / `std.dict` / `std.file` / `std.string` (0 B when unused), `[]u8` slices, `for i in a..b`, `loop`, `defer`, implicit `exit(0)`, `print("{expr}")` expression interpolation, `@no_alloc`, `@no_io`, `@no_syscall`, `@pure`, `@must_close`, `@target(linux|windows)`, `extern "<DLL>" fn ...`, `strata.toml` (`[dependencies]` + `strata fetch` / `strata.lock`), native `test`/`assert`/`with mock`, language-level `@mutate` / `@mutate(N)` contracts + `strata mutate`, `///`/`//!` doc-comments + doctests, `table.count`/`sum`/`min`/`max`/`filter().sum()`, inline `@arch(x86_64) core1 fn`, OS threads (`thread_spawn`/`thread_join`), hardware atomics (`std.atomic`), subprocess/fork (`std.process`), zero-libc GUI + headless UI testing + JSON `ui.dump()` (`std.ui`), atomic W^X `__sys_wx_exec` + native `strata repl` / `stratac --repl` (Linux x86-64, zero VM), and 1-file Linux+Windows SUEF v1 universal binaries (`--target universal-x86_64`).
+- **Not yet supported (do NOT generate):** `generics`, `tuples`, `closures`, `async`/`await`, semicolons `;`, `for x in collection`, `with arena { ... }`, garbage collection, implicit `malloc`.
 
 ### Common Syntax Traps
 
 - `match` arms take **no `=>` and no commas**: write `Ok(v) { ... }`, `Some(v) { ... }`, `case 25 { ... }`, `else { ... }`.
-- No `%` operator: use `x - (x / d) * d` or bitmasks (`x & (pow2 - 1)`).
+- `%` modulo is integer-only (`i64`, C/x86 `idiv` truncation toward zero); `f64 % ...` and constant `% 0` are compile-time errors.
 - `table.count(col op rhs)` supports only `>`, `<`, and `==` (not `>=`, `<=`, or `!=`), with signed `i64` constant RHS.
 - `?` only wraps calls (`foo()?` / `mod.foo()?`), not variables, and cannot mix `Option<T>` with `Result<T, E>`.
-- `stratac` (Stage 2) accepts `--windows` (not `--win`) before `<input.core> <output_bin>` and does not yet have full Stage 0 parity.
+- `stratac` (Stage 2) passes `15/15` `suite/` parity (`run` + `--test`) and provides `--repl` (Linux x86-64). Remaining Stage 2 gaps: returning `[]u8` slices from functions (`std.string.trim_left`/`trim_right`/`split_nth` are Stage 0 only), flat function namespace across imported modules, and standalone `__atomic_store(...)` (assign `ign = __atomic_store(...)`). Pass `--windows` (not `--win`) before `<input.core> <output_bin>`.
 
 ## 2. Syntax Quick Reference
 
@@ -85,6 +85,7 @@ test "compute works" {
 
 - **`table name[N] { col: i64 ... }`**: fixed-row columnar SoA arena (`@layout(AoS)` optional). Prefer `table` for numeric batches and aggregations.
 - **`buf name[N]`**: raw byte arena (`u8`). Use for file I/O, parsing, and byte streams.
+- **Opt-in `std.arena` + `std.list` + `std.dict`**: explicit bump arena (`arena.new`/`mark`/`reset_to`/`destroy`) backing contiguous `i64` lists and open-addressing hash maps — 0 B overhead when not imported.
 - **`[]u8` slice**: borrowed `(ptr, len)` view passed downward into functions; never return a slice to dead local memory.
 - **`defer`**: schedule cleanup (`defer file_close(fd)`, `defer ipc.destroy(ring)`) immediately after acquiring a resource. Works in `fn`, top-level, and `test "..."` blocks; runs LIFO on `return` and `exit`.
 - **`@must_close`**: annotate handle-producing functions (`@must_close fn open_res() -> i64`); the compiler enforces at compile time (`E2002`) that every acquired handle is closed (`defer`/cleanup) or returned.

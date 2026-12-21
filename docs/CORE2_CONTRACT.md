@@ -16,9 +16,9 @@
 | `struct S { ... }` | Scalar Replacement of Aggregates (SROA) | Expanded to individual scalar fields in Core 3 (0 heap cost) |
 
 ### Numeric & Overflow Semantics
-- **Machine width:** All integer arithmetic (`+`, `-`, `*`, `/`, `&`, `|`, `^`, `<<`, `>>`) executes in 64-bit two's-complement arithmetic (modulo $2^{64}$ wrapping on `+`, `-`, `*`). Narrow types (`i8`, `i16`, `i32`, `u8`, `u16`, `u32`) are widened to 64-bit registers during evaluation and truncated on narrow stores (`buf[i] = v` stores `v & 0xFF`).
+- **Machine width:** All integer arithmetic (`+`, `-`, `*`, `/`, `%`, `&`, `|`, `^`, `<<`, `>>`) executes in 64-bit two's-complement arithmetic (modulo $2^{64}$ wrapping on `+`, `-`, `*`). Narrow types (`i8`, `i16`, `i32`, `u8`, `u16`, `u32`) are widened to 64-bit registers during evaluation and truncated on narrow stores (`buf[i] = v` stores `v & 0xFF`).
 - **Bitwise shifts:** Shift counts are masked by the hardware (`count & 63` on x86-64). Right shift `>>` is arithmetic (`sar`).
-- **Division:** Signed 64-bit division (`idiv`), truncating toward zero. Division by zero raises hardware `#DE` (`SIGFPE`) unless guarded by user code or `Result`.
+- **Division & modulo (`/` and `%`):** Signed 64-bit `idiv`, truncating toward zero (so `-7 % 3 == -1`). `%` is integer-only (`f64` disallowed); constant `% 0` is rejected at compile time. Runtime division/modulo by zero raises hardware `#DE` (`SIGFPE`) unless guarded by user code or `Result` (the native `stratac --repl` guards both `/` and `%` by zero).
 - **Floating-point (`f64`):** IEEE-754 round-to-nearest-even via SSE2 scalar instructions (`addsd`, `subsd`, `mulsd`, `divsd`, `ucomisd`).
 
 ### Calling Convention (Internal STRATA ABI vs System V AMD64)
@@ -46,6 +46,7 @@ STRATA has **no implicit `malloc` and no garbage collector**. All bulk memory is
    - `@layout(AoS)`: column `c` starts at `c * 8`, stride `num_fields * 8` bytes. SIMD pipelines explicitly report `vectorized: false` in `strata xray`.
    - `Buf`: contiguous byte arena (`stride = 1`), zero-initialized by kernel `mmap`.
    - **Unconditional W^X:** `emit_elf64` has **no** `RWX` code path. `PT_LOAD #1` is always `PF_R | PF_X` (`.text` + `.rodata`); mutable globals (`.global.*`) always live in a separate `PT_LOAD #2` (`PF_R | PF_W`, mapped `+0x1000` higher in virtual memory).
+   - **Atomic W^X Dynamic Execution (`__sys_wx_exec`):** `__sys_wx_exec(code_ptr, size, arg0) -> i64` validates `code_ptr > 0`, `size > 0`, and 4096-byte page alignment on both; on Linux x86-64 it performs `mprotect(PROT_READ | PROT_EXEC) → call code_ptr(arg0) → mprotect(PROT_READ | PROT_WRITE)` while preserving `r12..r15` (never `RWX`), returning `-1` on validation/`mprotect` failure. On Windows x86-64 it returns `-1`.
 
 ---
 

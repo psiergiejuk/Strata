@@ -72,11 +72,16 @@ Before adding any new feature to STRATA, ask:
   - [x] `std.process` (direct Linux `pid`, `ppid`, `uid`, `euid`, `gid` via inline `core1`)
   - [x] `std.crypto` (`const_time_eq`, `fnv1a_64`, `djb2`, `xor_checksum`, kernel CSPRNG `random_i64` via `/dev/urandom`; audited FFI for AEAD/Ed25519 still planned)
 
-### v0.7 (Current) — Concurrency, Modularity & Registry-Free Packages
+### v0.7 (Current) — Concurrency, Modularity, M1–M4 Ergonomics & Native W^X REPL
 - [x] OS Threads (`thread_spawn` / `thread_join`: Linux `clone` + `futex`, Windows `CreateThread` + `WaitForSingleObject` — zero libc)
 - [x] `std.atomic` (hardware lock-free `lock xadd`, `lock cmpxchg`, `mfence` on Linux + Windows)
 - [x] Subprocess & Multiprocessing (`process.run` on Linux+Windows, `process.fork` / `process.wait`)
 - [x] `std.ipc` (hardened 64 B cache-line-padded Lock-Free Shared Memory Ring Buffer: Linux `MAP_SHARED`, Windows `CreateFileMappingA` + `MapViewOfFile`, handle/magic validation, hybrid spin+sleep ~0% idle CPU, `pop_timeout`, `close` wakeup)
+- [x] **M1 — Stage 2 Parity (`stratac.core`) & `%` Modulo:** `15/15` `suite/` `run` + `--test` parity, `@target(linux|windows)`, `pub fn`, Linux `extern` skipping, integer `%` modulo (C/x86 `idiv` semantics)
+- [x] **M2 — Core 4 Ergonomics (0 B Core 0–2 cost):** `{expr}` interpolation inside `print(...)`, `if ... { ... } else { ... }` expressions (including `else if`), implicit `exit(0)`, `strata run`
+- [x] **M3 — Opt-In Arena & Stdlib Batteries (0 B when unused):** `std.arena`, `std.list`, `std.dict`, `std.file` (`can_read`, `write_text`, `append_text`, `write_exec`), `std.string` (`eq`, `index_of`, `trim_left`, `trim_right`, `count_parts`, `split_nth`)
+- [x] **M4 — Native W^X In-Memory REPL (zero VM, zero `libc`):** atomic `__sys_wx_exec(code_ptr, size, arg0)` (`RW → RX → call → RW`, never `RWX`, `-1` on Windows/invalid args), `stratac --repl`, `strata repl`
+- [ ] Sugar `with arena { ... }`, `std.os.args()` slice list, `for x in collection`, Stage 2 `[]u8` fat returns from functions & module name-mangling
 - [ ] Arena ownership rules for safe sharing across threads (no data races on mutable `table`/`buf`)
 - [ ] `parallel for i in a..b` over disjoint SoA table chunks
 - [ ] Channels / thread pool built on explicit arenas
