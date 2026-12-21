@@ -2,6 +2,9 @@
 //! Pure STRATA, zero libc, zero heap allocations (`@no_alloc`).
 
 import std.atomic
+import std.crypto
+import std.json
+import std.string
 import std.sys
 
 buf _jout[16384]
@@ -28,16 +31,10 @@ pub fn write_all(fd: i64, ptr: i64, n: i64) -> i64 {
 }
 
 @no_alloc
-pub fn str_eq(a: []u8, b: []u8) -> i64 {
-    if a.len != b.len { return 0 }
-    for i in 0..a.len {
-        if a[i] != b[i] { return 0 }
-    }
-    return 1
-}
+pub fn str_eq(a: []u8, b: []u8) -> i64 = string.eq(a, b)
 
 @no_alloc
-pub fn hex_nibble(n: i64) -> i64 = if n < 10 { 48 + n } else { 87 + n }
+pub fn hex_nibble(n: i64) -> i64 = crypto.hex_nibble(n)
 
 @no_alloc
 pub fn j_reset() { _jpos = 0 }
@@ -57,9 +54,36 @@ pub fn j_str(s: []u8) {
 }
 
 @no_alloc
+pub fn j_ch_escaped(c: i64) {
+    esc = json.escape_code(c)
+    if esc == 0 {
+        j_ch(c)
+    } else if esc > 0 {
+        j_ch(92)
+        j_ch(esc)
+    } else {
+        j_ch(92)
+        j_ch(117)
+        j_ch(48)
+        j_ch(48)
+        j_ch(crypto.hex_nibble((c >> 4) & 15))
+        j_ch(crypto.hex_nibble(c & 15))
+    }
+}
+
+@no_alloc
+pub fn j_str_escaped(s: []u8) {
+    for i in 0..s.len { j_ch_escaped(s[i]) }
+}
+
+@no_alloc
 pub fn j_int(n: i64) {
     if n == 0 {
         j_ch(48)
+        return
+    }
+    if n == -9223372036854775807 - 1 {
+        j_str("-9223372036854775808")
         return
     }
     v = n
@@ -96,9 +120,7 @@ pub fn j_basename(path: []u8) {
     }
     i = start
     loop i < path.len {
-        c = path[i]
-        if c == 34 or c == 92 { j_ch(92) }
-        j_ch(c)
+        j_ch_escaped(path[i])
         i += 1
     }
 }

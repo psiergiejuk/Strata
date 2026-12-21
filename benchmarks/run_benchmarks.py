@@ -100,6 +100,7 @@ def run_suite(title: str, expected_rc: int, entries: list[tuple[str, list[str], 
 def main() -> int:
     print("Building benchmarks...")
     build_all()
+    py_label = f"Python {sys.version_info.major}.{sys.version_info.minor}"
 
     soa_entries: list[tuple[str, list[str], Path | None]] = [
         ("STRATA (AVX2 SIMD)", [str(BIN_DIR / "soa_strata_avx2")], BIN_DIR / "soa_strata_avx2"),
@@ -109,7 +110,7 @@ def main() -> int:
         ("Rust (rustc -O)", [str(BIN_DIR / "soa_rust")], BIN_DIR / "soa_rust"),
         ("Java (OpenJDK)", ["java", "-cp", str(BIN_DIR), "SoaTable"], BIN_DIR / "SoaTable.class"),
         ("Node.js (V8)", ["node", str(BENCH_DIR / "soa_table.js")], None),
-        ("Python 3.14", [sys.executable, str(BENCH_DIR / "soa_table.py")], None),
+        (py_label, [sys.executable, str(BENCH_DIR / "soa_table.py")], None),
     ]
     run_suite("Benchmark 1: Columnar SoA Table (10,000,000 rows, 160 MB)", 2_499_999 & 0xFF, soa_entries)
 
@@ -120,7 +121,7 @@ def main() -> int:
         ("Rust (rustc -O)", [str(BIN_DIR / "fib_rust")], BIN_DIR / "fib_rust"),
         ("Java (OpenJDK)", ["java", "-cp", str(BIN_DIR), "Fib35"], BIN_DIR / "Fib35.class"),
         ("Node.js (V8)", ["node", str(BENCH_DIR / "fib35.js")], None),
-        ("Python 3.14", [sys.executable, str(BENCH_DIR / "fib35.py")], None),
+        (py_label, [sys.executable, str(BENCH_DIR / "fib35.py")], None),
     ]
     run_suite("Benchmark 2: Recursive fib(35)", 9_227_465 & 0xFF, fib_entries)
 
@@ -130,7 +131,7 @@ def main() -> int:
         ("Rust (rustc -O)", [str(BIN_DIR / "fio_rust")], BIN_DIR / "fio_rust"),
         ("Java (OpenJDK)", ["java", "-cp", str(BIN_DIR), "FileIo"], BIN_DIR / "FileIo.class"),
         ("Node.js (V8)", ["node", str(BENCH_DIR / "file_io.js")], None),
-        ("Python 3.14", [sys.executable, str(BENCH_DIR / "file_io.py")], None),
+        (py_label, [sys.executable, str(BENCH_DIR / "file_io.py")], None),
     ]
     run_suite("Benchmark 3: File I/O (50k writes + 1.6 MB stream copy)", (50_000 * 32) & 0xFF, fio_entries)
     for tmpf in (Path("/tmp/strata_bench_a.txt"), Path("/tmp/strata_bench_b.txt")):

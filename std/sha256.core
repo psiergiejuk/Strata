@@ -1,7 +1,7 @@
-//! Shared FIPS 180-4 SHA-256 kernel for native STRATA tools (`strata-exec`, `strata-pack`).
+//! STRATA Standard Library: sha256 (FIPS 180-4 SHA-256 kernel)
 //! Pure STRATA, zero libc, zero heap allocations (`@no_alloc`).
 
-import strata_common
+import std.atomic
 
 table _sha_k[64] = [
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
@@ -30,33 +30,35 @@ buf _sha_blk[64]
 buf _sha_out[32]
 
 @no_alloc
+fn _rd_u8(addr: i64) -> i64 {
+    aligned = addr & -8
+    shift = (addr & 7) * 8
+    w = atomic.load(aligned)
+    return (w >> shift) & 255
+}
+
+@no_alloc
 pub fn reset() {
     for i in 0..8 { _sha_h.v[i] = _sha_h_init.v[i] }
 }
 
-@pure
-@no_alloc
-fn _rotr32(x: i64, n: i64) -> i64 {
-    v = x & 4294967295
-    return ((v >> n) | (v << (32 - n))) & 4294967295
-}
-
 @no_alloc
 pub fn compress() {
-    for i in 0..16 {
-        j = i * 4
-        b0 = _sha_blk[j]
-        b1 = _sha_blk[j + 1]
-        b2 = _sha_blk[j + 2]
-        b3 = _sha_blk[j + 3]
-        _sha_w.v[i] = (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+    m32 = 4294967295
+    i = 0
+    loop i < 16 {
+        o = i * 4
+        _sha_w.v[i] = (_sha_blk[o] << 24) | (_sha_blk[o + 1] << 16) | (_sha_blk[o + 2] << 8) | _sha_blk[o + 3]
+        i += 1
     }
-    for i in 16..64 {
-        w15 = _sha_w.v[i - 15]
-        w2 = _sha_w.v[i - 2]
-        s0 = _rotr32(w15, 7) ^ _rotr32(w15, 18) ^ (w15 >> 3)
-        s1 = _rotr32(w2, 17) ^ _rotr32(w2, 19) ^ (w2 >> 10)
-        _sha_w.v[i] = (_sha_w.v[i - 16] + s0 + _sha_w.v[i - 7] + s1) & 4294967295
+    i = 16
+    loop i < 64 {
+        w15 = _sha_w.v[i - 15] & m32
+        s0 = (((w15 >> 7) | (w15 << 25)) ^ ((w15 >> 18) | (w15 << 14)) ^ (w15 >> 3)) & m32
+        w2 = _sha_w.v[i - 2] & m32
+        s1 = (((w2 >> 17) | (w2 << 15)) ^ ((w2 >> 19) | (w2 << 13)) ^ (w2 >> 10)) & m32
+        _sha_w.v[i] = (_sha_w.v[i - 16] + s0 + _sha_w.v[i - 7] + s1) & m32
+        i += 1
     }
     a = _sha_h.v[0]
     b = _sha_h.v[1]
@@ -66,31 +68,32 @@ pub fn compress() {
     f = _sha_h.v[5]
     g = _sha_h.v[6]
     h = _sha_h.v[7]
-    for i in 0..64 {
-        S1 = _rotr32(e, 6) ^ _rotr32(e, 11) ^ _rotr32(e, 25)
-        not_e = e ^ 4294967295
-        ch = (e & f) ^ (not_e & g)
-        temp1 = (h + S1 + ch + _sha_k.v[i] + _sha_w.v[i]) & 4294967295
-        S0 = _rotr32(a, 2) ^ _rotr32(a, 13) ^ _rotr32(a, 22)
-        maj = (a & b) ^ (a & c) ^ (b & c)
-        temp2 = (S0 + maj) & 4294967295
+    i = 0
+    loop i < 64 {
+        S1 = (((e >> 6) | (e << 26)) ^ ((e >> 11) | (e << 21)) ^ ((e >> 25) | (e << 7))) & m32
+        ch = ((e & f) ^ ((e ^ m32) & g)) & m32
+        t1 = (h + S1 + ch + _sha_k.v[i] + _sha_w.v[i]) & m32
+        S0 = (((a >> 2) | (a << 30)) ^ ((a >> 13) | (a << 19)) ^ ((a >> 22) | (a << 10))) & m32
+        maj = ((a & b) ^ (a & c) ^ (b & c)) & m32
+        t2 = (S0 + maj) & m32
         h = g
         g = f
         f = e
-        e = (d + temp1) & 4294967295
+        e = (d + t1) & m32
         d = c
         c = b
         b = a
-        a = (temp1 + temp2) & 4294967295
+        a = (t1 + t2) & m32
+        i += 1
     }
-    _sha_h.v[0] = (_sha_h.v[0] + a) & 4294967295
-    _sha_h.v[1] = (_sha_h.v[1] + b) & 4294967295
-    _sha_h.v[2] = (_sha_h.v[2] + c) & 4294967295
-    _sha_h.v[3] = (_sha_h.v[3] + d) & 4294967295
-    _sha_h.v[4] = (_sha_h.v[4] + e) & 4294967295
-    _sha_h.v[5] = (_sha_h.v[5] + f) & 4294967295
-    _sha_h.v[6] = (_sha_h.v[6] + g) & 4294967295
-    _sha_h.v[7] = (_sha_h.v[7] + h) & 4294967295
+    _sha_h.v[0] = (_sha_h.v[0] + a) & m32
+    _sha_h.v[1] = (_sha_h.v[1] + b) & m32
+    _sha_h.v[2] = (_sha_h.v[2] + c) & m32
+    _sha_h.v[3] = (_sha_h.v[3] + d) & m32
+    _sha_h.v[4] = (_sha_h.v[4] + e) & m32
+    _sha_h.v[5] = (_sha_h.v[5] + f) & m32
+    _sha_h.v[6] = (_sha_h.v[6] + g) & m32
+    _sha_h.v[7] = (_sha_h.v[7] + h) & m32
 }
 
 @no_alloc
@@ -98,7 +101,7 @@ pub fn finish_mem(base: i64, length: i64, prefix_bytes: i64) -> i64 {
     pos = 0
     loop pos + 64 <= length {
         for i in 0..64 {
-            _sha_blk[i] = strata_common.rd_u8(base + pos + i)
+            _sha_blk[i] = _rd_u8(base + pos + i)
         }
         compress()
         pos += 64
@@ -108,7 +111,7 @@ pub fn finish_mem(base: i64, length: i64, prefix_bytes: i64) -> i64 {
         _sha_blk[i] = 0
     }
     for i in 0..rem {
-        _sha_blk[i] = strata_common.rd_u8(base + pos + i)
+        _sha_blk[i] = _rd_u8(base + pos + i)
     }
     _sha_blk[rem] = 128
     if rem >= 56 {
@@ -127,7 +130,6 @@ pub fn finish_mem(base: i64, length: i64, prefix_bytes: i64) -> i64 {
     _sha_blk[62] = (bit_len >> 8) & 255
     _sha_blk[63] = bit_len & 255
     compress()
-
     for w in 0..8 {
         hv = _sha_h.v[w]
         o = w * 4

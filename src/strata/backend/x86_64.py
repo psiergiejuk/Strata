@@ -508,6 +508,16 @@ def encode_avx2_zeroupper() -> bytes:
     return bytes.fromhex("c5f877")
 
 
+def encode_cpuid_has_avx2() -> bytes:
+    """Encode runtime x86-64 AVX2 check (CPUID max>=7, OSXSAVE+AVX, XGETBV XMM/YMM, AVX2).
+    Preserves callee-saved rbx; clobbers rax, rcx, rdx; returns 1 in rax if usable else 0."""
+    return bytes.fromhex(
+        "5331c00fa283f807723cb80100000031c90fa281e10000001881f9000000187525"
+        "31c90f01d083e00683f8067518b80700000031c90fa2f7c3200000007407b80100"
+        "0000eb0231c05b"
+    )
+
+
 def encode_mov_to_xmm(xmm: int, src: str) -> bytes:
     """Encode SSE2 `movq xmm{0|1}, src` (66 [48|49] 0f 6e /r)."""
     code, is_ext, _ = _reg_info(src)

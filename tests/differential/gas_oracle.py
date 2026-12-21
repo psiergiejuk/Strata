@@ -116,6 +116,8 @@ def core1_to_gas(core1_ir: dict[str, Any]) -> str:
             lines.append(f"  xorq ${inst['imm']}, %{inst['dst']}")
         elif kind == "Avx2ZeroYmm0":
             lines.append("  vpxor %ymm0, %ymm0, %ymm0")
+        elif kind == "Avx2BroadcastYmm2":
+            lines.append("  vpbroadcastq (%r9), %ymm2")
         elif kind == "Avx2LoadYmm":
             lines.append(f"  vmovdqu (%{inst['addr']}), %ymm{inst['ymm']}")
         elif kind == "Avx2CmpYmm":
@@ -137,6 +139,39 @@ def core1_to_gas(core1_ir: dict[str, Any]) -> str:
             )
         elif kind == "Avx2ZeroUpper":
             lines.append("  vzeroupper")
+        elif kind == "CpuidHasAvx2":
+            uid = len(lines)
+            lines.extend(
+                [
+                    "  pushq %rbx",
+                    "  xorl %eax, %eax",
+                    "  cpuid",
+                    "  cmpl $7, %eax",
+                    f"  jb .L_cpuid_no_{uid}",
+                    "  movl $1, %eax",
+                    "  xorl %ecx, %ecx",
+                    "  cpuid",
+                    "  andl $0x18000000, %ecx",
+                    "  cmpl $0x18000000, %ecx",
+                    f"  jne .L_cpuid_no_{uid}",
+                    "  xorl %ecx, %ecx",
+                    "  xgetbv",
+                    "  andl $6, %eax",
+                    "  cmpl $6, %eax",
+                    f"  jne .L_cpuid_no_{uid}",
+                    "  movl $7, %eax",
+                    "  xorl %ecx, %ecx",
+                    "  cpuid",
+                    "  testl $0x20, %ebx",
+                    f"  jz .L_cpuid_no_{uid}",
+                    "  movl $1, %eax",
+                    f"  jmp .L_cpuid_done_{uid}",
+                    f".L_cpuid_no_{uid}:",
+                    "  xorl %eax, %eax",
+                    f".L_cpuid_done_{uid}:",
+                    "  popq %rbx",
+                ]
+            )
         elif kind == "MovToXmm":
             lines.append(f"  movq %{inst['src']}, %xmm{inst['xmm']}")
         elif kind == "MovFromXmm":

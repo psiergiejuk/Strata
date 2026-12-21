@@ -624,6 +624,8 @@ def _inst_reads_writes(inst: dict[str, Any]) -> tuple[set[str], set[str]]:
         reads.add(inst["reg"])
     elif kind == "PopReg":
         writes.add(inst["reg"])
+    elif kind == "CpuidHasAvx2":
+        return set(), {"rax", "rcx", "rdx"}
     elif kind == "Call":
         # System V AMD64 ABI: caller-saved regs written; rax/r10/r11 are NOT argument inputs.
         return {"rdi", "rsi", "rdx", "rcx", "r8", "r9", "rsp"}, {

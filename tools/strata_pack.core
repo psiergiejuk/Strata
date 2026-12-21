@@ -13,7 +13,7 @@
 
 import std.atomic
 import std.sys
-import strata_sha256
+import std.sha256
 import strata_common
 
 # ---------------------------------------------------------------------------
@@ -37,9 +37,9 @@ fn hmac_sha256_mem(key: []u8, msg_base: i64, msg_len: i64) {
     }
     if key.len > 64 {
         kptr = sys.slice_ptr(key)
-        strata_sha256.sha256_mem(kptr, key.len)
+        sha256.sha256_mem(kptr, key.len)
         for i in 0..32 {
-            _hmac_kpad[i] = strata_sha256.out_byte(i)
+            _hmac_kpad[i] = sha256.out_byte(i)
         }
     } else {
         for i in 0..key.len {
@@ -48,14 +48,14 @@ fn hmac_sha256_mem(key: []u8, msg_base: i64, msg_len: i64) {
     }
 
     # Inner hash: SHA256((key ^ 0x36) || msg)
-    strata_sha256.reset()
+    sha256.reset()
     for i in 0..64 {
-        strata_sha256.set_blk(i, _hmac_kpad[i] ^ 54)
+        sha256.set_blk(i, _hmac_kpad[i] ^ 54)
     }
-    strata_sha256.compress()
-    strata_sha256.finish_mem(msg_base, msg_len, 64)
+    sha256.compress()
+    sha256.finish_mem(msg_base, msg_len, 64)
     for i in 0..32 {
-        _hmac_inner[i] = strata_sha256.out_byte(i)
+        _hmac_inner[i] = sha256.out_byte(i)
     }
 
     # Outer hash: SHA256((key ^ 0x5c) || inner_digest)
@@ -66,9 +66,9 @@ fn hmac_sha256_mem(key: []u8, msg_base: i64, msg_len: i64) {
         _hmac_outer_in[64 + i] = _hmac_inner[i]
     }
     osl = _hmac_outer_in[0..96]
-    strata_sha256.sha256_mem(sys.slice_ptr(osl), 96)
+    sha256.sha256_mem(sys.slice_ptr(osl), 96)
     for i in 0..32 {
-        _hmac_out[i] = strata_sha256.out_byte(i)
+        _hmac_out[i] = sha256.out_byte(i)
     }
 }
 
@@ -88,7 +88,7 @@ buf _hex_hmac[64]
 @no_alloc
 fn _j_hex32_from_sha_out() {
     for i in 0..32 {
-        b = strata_sha256.out_byte(i)
+        b = sha256.out_byte(i)
         strata_common.j_ch(strata_common.hex_nibble((b >> 4) & 15))
         strata_common.j_ch(strata_common.hex_nibble(b & 15))
     }
@@ -107,9 +107,9 @@ fn _j_hex32_from_hmac_out() {
 fn _emit_json_error(cmd: []u8, msg: []u8) -> i64 {
     strata_common.j_reset()
     strata_common.j_str("{\"schema_version\":\"1.0\",\"ok\":false,\"command\":\"")
-    strata_common.j_str(cmd)
+    strata_common.j_str_escaped(cmd)
     strata_common.j_str("\",\"error\":\"")
-    strata_common.j_str(msg)
+    strata_common.j_str_escaped(msg)
     strata_common.j_str("\"}\n")
     strata_common.j_flush(2)
     return 1
@@ -215,13 +215,13 @@ fn cmd_pack(pe_path: []u8, elf_path: []u8, out_path: []u8) -> i64 {
     }
 
     # Compute SHA-256 of both slices
-    strata_sha256.sha256_mem(pe_base, pe_sz)
+    sha256.sha256_mem(pe_base, pe_sz)
     for i in 0..32 {
-        _pe_sha[i] = strata_sha256.out_byte(i)
+        _pe_sha[i] = sha256.out_byte(i)
     }
-    strata_sha256.sha256_mem(elf_base, elf_sz)
+    sha256.sha256_mem(elf_base, elf_sz)
     for i in 0..32 {
-        _elf_sha[i] = strata_sha256.out_byte(i)
+        _elf_sha[i] = sha256.out_byte(i)
     }
 
     pad1 = _align16_pad(pe_sz)
@@ -338,16 +338,16 @@ fn cmd_sign_real(bin_path: []u8, key: []u8) -> i64 {
     sys.close(fd)
     if base <= 0 { return _emit_json_error("sign", "mmap failed") }
 
-    strata_sha256.sha256_mem(base, fsize)
+    sha256.sha256_mem(base, fsize)
     for i in 0..32 {
-        _pe_sha[i] = strata_sha256.out_byte(i)
+        _pe_sha[i] = sha256.out_byte(i)
     }
     hmac_sha256_mem(key, base, fsize)
     sys.munmap(base, fsize)
 
     # Restore _sha_out from _pe_sha for hex emission
     for i in 0..32 {
-        strata_sha256.set_out(i, _pe_sha[i])
+        sha256.set_out(i, _pe_sha[i])
     }
 
     # Build .sig JSON file (100% compatible with strata verify-sig)
@@ -549,9 +549,9 @@ fn cmd_verify_sig(bin_path: []u8, key: []u8) -> i64 {
     sys.close(fd)
     if base <= 0 { return _emit_json_error("verify-sig", "mmap binary failed") }
 
-    strata_sha256.sha256_mem(base, fsize)
+    sha256.sha256_mem(base, fsize)
     for i in 0..32 {
-        _pe_sha[i] = strata_sha256.out_byte(i)
+        _pe_sha[i] = sha256.out_byte(i)
     }
     hmac_sha256_mem(key, base, fsize)
     sys.munmap(base, fsize)
@@ -583,7 +583,7 @@ fn cmd_verify_sig(bin_path: []u8, key: []u8) -> i64 {
     sys.munmap(sig_base, sig_sz)
 
     for i in 0..32 {
-        strata_sha256.set_out(i, _pe_sha[i])
+        sha256.set_out(i, _pe_sha[i])
     }
 
     if sig_ok == 1 {

@@ -16,7 +16,7 @@ buf repl_ch[8]
 buf rnames[8192]
 
 # Named global compiler state (zero-initialized in rwdata)
-var g_src_len, g_tok_cnt, g_tok_i, g_code_len, g_ro_len, g_var_cnt: i64
+var g_src_len, g_tok_cnt, g_tok_i, g_code_len, g_ro_len, g_var_cnt, g_push_pos: i64
 var g_reloc_cnt, g_elf_len, g_fn_cnt, g_creloc_cnt, g_loop_dep, g_brk_cnt: i64
 var g_var_base, g_buf_cnt, g_tbl_cnt, g_tcol_cnt, g_const_cnt, g_rw_len: i64
 var g_test_mode, g_tf_slot, g_tot_tf_slot, g_struct_cnt, g_sfield_cnt, g_svar_cnt: i64
@@ -203,6 +203,47 @@ fn emit_u8(b: i64) {
     g_code_len = p + 1
 }
 
+fn emit_push_rax_mark() {
+    g_push_pos = g_code_len
+    emit_u8(0x50)
+}
+
+fn emit_rcx_pop_rax() {
+    pp = g_push_pos
+    cl = g_code_len
+    if pp > 0 {
+        # push rax; movabs rax, imm64; mov rcx, rax; pop rax -> movabs rcx, imm64
+        if cl == pp + 11 and code[pp] == 0x50 and code[pp + 1] == 0x48 and code[pp + 2] == 0xB8 {
+            code[pp] = 0x48
+            code[pp + 1] = 0xB9
+            k = 0
+            loop k < 8 {
+                code[pp + 2 + k] = code[pp + 3 + k]
+                k += 1
+            }
+            g_code_len = pp + 10
+            g_push_pos = -1
+            return
+        }
+        # push rax; mov rax, [rbp+disp32]; mov rcx, rax; pop rax -> mov rcx, [rbp+disp32]
+        if cl == pp + 8 and code[pp] == 0x50 and code[pp + 1] == 0x48 and code[pp + 2] == 0x8B and code[pp + 3] == 0x85 {
+            code[pp] = 0x48
+            code[pp + 1] = 0x8B
+            code[pp + 2] = 0x8D
+            k = 0
+            loop k < 4 {
+                code[pp + 3 + k] = code[pp + 4 + k]
+                k += 1
+            }
+            g_code_len = pp + 7
+            g_push_pos = -1
+            return
+        }
+    }
+    g_push_pos = -1
+    emit_hex("4889C158")
+}
+
 fn _hex_val(c: i64) -> i64 {
     if c >= 48 and c <= 57 { return c - 48 }
     if c >= 65 and c <= 70 { return c - 55 }
@@ -238,6 +279,7 @@ fn emit_u64(v: i64) {
 }
 
 fn add_ro_reloc(ro_off: i64) {
+    g_push_pos = -1
     rc = g_reloc_cnt
     relocs.code_off[rc] = g_code_len
     relocs.ro_off[rc] = ro_off
@@ -247,6 +289,7 @@ fn add_ro_reloc(ro_off: i64) {
 }
 
 fn add_rw_reloc(rw_off: i64) {
+    g_push_pos = -1
     rc = g_reloc_cnt
     relocs.code_off[rc] = g_code_len
     relocs.ro_off[rc] = rw_off
@@ -257,6 +300,7 @@ fn add_rw_reloc(rw_off: i64) {
 
 fn add_iat_reloc(kind: i64) {
     # kind: 2=ExitProcess, 3=GetStdHandle, 4=WriteFile, 5=VirtualAlloc
+    g_push_pos = -1
     rc = g_reloc_cnt
     relocs.code_off[rc] = g_code_len
     relocs.ro_off[rc] = 0
@@ -321,6 +365,7 @@ fn emit_mmap_to_slot(total_bytes: i64, ro_off: i64) {
 }
 
 fn patch_rel32(patch_pos: i64, target_off: i64) {
+    g_push_pos = -1
     disp = target_off - (patch_pos + 4)
     code[patch_pos] = disp & 0xFF
     code[patch_pos + 1] = (disp >> 8) & 0xFF
@@ -1952,9 +1997,9 @@ fn parse_mul() {
     loop peek_kind() == 9 or peek_kind() == 10 or peek_kind() == 38 {
         op = peek_kind()
         adv()
-        emit_u8(0x50)
+        emit_push_rax_mark()
         parse_primary()
-        emit_hex("4889C158")
+        emit_rcx_pop_rax()
         if op == 9 {
             emit_hex("480FAFC1")
         } else if op == 10 {
@@ -1991,9 +2036,9 @@ fn parse_add() {
             }
         }
         if fast == 0 {
-            emit_u8(0x50)
+            emit_push_rax_mark()
             parse_mul()
-            emit_hex("4889C158")
+            emit_rcx_pop_rax()
             if op == 7 {
                 emit_hex("4801C8")
             } else {
@@ -2008,9 +2053,9 @@ fn parse_shift() {
     loop peek_kind() == 27 or peek_kind() == 28 {
         op = peek_kind()
         adv()
-        emit_u8(0x50)
+        emit_push_rax_mark()
         parse_add()
-        emit_hex("4889C158")
+        emit_rcx_pop_rax()
         if op == 27 {
             emit_hex("48D3E0")
         } else {
@@ -2023,9 +2068,10 @@ fn parse_bitand() {
     parse_shift()
     loop peek_kind() == 24 {
         adv()
-        emit_u8(0x50)
+        emit_push_rax_mark()
         parse_shift()
-        emit_hex("4889C1584821C8")
+        emit_rcx_pop_rax()
+        emit_hex("4821C8")
     }
 }
 
@@ -2033,9 +2079,10 @@ fn parse_bitxor() {
     parse_bitand()
     loop peek_kind() == 26 {
         adv()
-        emit_u8(0x50)
+        emit_push_rax_mark()
         parse_bitand()
-        emit_hex("4889C1584831C8")
+        emit_rcx_pop_rax()
+        emit_hex("4831C8")
     }
 }
 
@@ -2043,9 +2090,10 @@ fn parse_expr() {
     parse_bitxor()
     loop peek_kind() == 25 {
         adv()
-        emit_u8(0x50)
+        emit_push_rax_mark()
         parse_bitxor()
-        emit_hex("4889C1584809C8")
+        emit_rcx_pop_rax()
+        emit_hex("4809C8")
     }
 }
 
@@ -2148,9 +2196,10 @@ fn parse_cmp() {
     op = peek_kind()
     if op >= 18 and op <= 23 {
         adv()
-        emit_u8(0x50)
+        emit_push_rax_mark()
         parse_expr()
-        emit_hex("4889C1584839C80F")
+        emit_rcx_pop_rax()
+        emit_hex("4839C80F")
         if op == 18 {
             emit_u8(0x94)
         } else if op == 19 {
@@ -3884,9 +3933,9 @@ fn parse_stmt() -> i64 {
             g_tok_i = fidx + 2
             if opk >= 32 and opk <= 34 {
                 emit_hu32("488B85", disp)
-                emit_u8(0x50)
+                emit_push_rax_mark()
                 parse_expr()
-                emit_hex("4889C158")
+                emit_rcx_pop_rax()
                 if opk == 32 {
                     emit_hex("4801C8")
                 } else if opk == 33 {
@@ -3958,9 +4007,10 @@ fn parse_stmt() -> i64 {
             g_tok_i = idx + 2
             emit_hex("488D05")
             add_rw_reloc(grw_c)
-            emit_hex("488B0050")
+            emit_hex("488B00")
+            emit_push_rax_mark()
             parse_expr()
-            emit_hex("4889C158")
+            emit_rcx_pop_rax()
             if op == 32 { emit_hex("4801C8") } else if op == 33 { emit_hex("4829C8") } else { emit_hex("480FAFC1") }
             emit_hex("488D0D")
             add_rw_reloc(grw_c)
@@ -3972,10 +4022,10 @@ fn parse_stmt() -> i64 {
         g_tok_i = idx + 2
         # mov rax, [rbp + disp]; push rax
         emit_hu32("488B85", disp)
-        emit_u8(0x50)
+        emit_push_rax_mark()
         parse_expr()
-        # mov rcx, rax; pop rax
-        emit_hex("4889C158")
+        # mov rcx, rax; pop rax (peepholed when RHS is imm64 or local load)
+        emit_rcx_pop_rax()
         if op == 32 {
             emit_hex("4801C8")
         } else if op == 33 {
@@ -4838,9 +4888,9 @@ fn rp_parse_mul() {
     loop peek_kind() == 9 or peek_kind() == 10 or peek_kind() == 38 {
         op = peek_kind()
         adv()
-        emit_u8(0x50)
+        emit_push_rax_mark()
         rp_parse_primary()
-        emit_hex("4889C158")
+        emit_rcx_pop_rax()
         if op == 9 {
             emit_hex("480FAFC1")
         } else {
@@ -4856,9 +4906,9 @@ fn rp_parse_add() {
     loop peek_kind() == 7 or peek_kind() == 8 {
         op = peek_kind()
         adv()
-        emit_u8(0x50)
+        emit_push_rax_mark()
         rp_parse_mul()
-        emit_hex("4889C158")
+        emit_rcx_pop_rax()
         if op == 7 {
             emit_hex("4801C8")
         } else {
@@ -4872,9 +4922,9 @@ fn rp_parse_shift() {
     loop peek_kind() == 27 or peek_kind() == 28 {
         op = peek_kind()
         adv()
-        emit_u8(0x50)
+        emit_push_rax_mark()
         rp_parse_add()
-        emit_hex("4889C158")
+        emit_rcx_pop_rax()
         if op == 27 {
             emit_hex("48D3E0")
         } else {
@@ -4887,9 +4937,10 @@ fn rp_parse_bitand() {
     rp_parse_shift()
     loop peek_kind() == 24 {
         adv()
-        emit_u8(0x50)
+        emit_push_rax_mark()
         rp_parse_shift()
-        emit_hex("4889C1584821C8")
+        emit_rcx_pop_rax()
+        emit_hex("4821C8")
     }
 }
 
@@ -4897,9 +4948,10 @@ fn rp_parse_bitxor() {
     rp_parse_bitand()
     loop peek_kind() == 26 {
         adv()
-        emit_u8(0x50)
+        emit_push_rax_mark()
         rp_parse_bitand()
-        emit_hex("4889C1584831C8")
+        emit_rcx_pop_rax()
+        emit_hex("4831C8")
     }
 }
 
@@ -4907,9 +4959,10 @@ fn rp_parse_bitor() {
     rp_parse_bitxor()
     loop peek_kind() == 25 {
         adv()
-        emit_u8(0x50)
+        emit_push_rax_mark()
         rp_parse_bitxor()
-        emit_hex("4889C1584809C8")
+        emit_rcx_pop_rax()
+        emit_hex("4809C8")
     }
 }
 
@@ -4918,9 +4971,10 @@ fn rp_parse_cmp() {
     k = peek_kind()
     if k >= 18 and k <= 23 {
         adv()
-        emit_u8(0x50)
+        emit_push_rax_mark()
         rp_parse_bitor()
-        emit_hex("4889C1584839C8")
+        emit_rcx_pop_rax()
+        emit_hex("4839C8")
         # mov eax, 0 (does NOT clobber EFLAGS before setcc!)
         emit_u8(0xB8)
         emit_u32(0)
@@ -5091,6 +5145,7 @@ fn run_repl() -> i64 {
         g_tok_cnt = 0
         g_tok_i = 0
         g_code_len = 0
+        g_push_pos = -1
         g_repl_err = 0
         lex_range(0, ll)
         push_tok(12, ll, 0, 0)

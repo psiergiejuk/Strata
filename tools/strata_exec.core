@@ -12,7 +12,7 @@
 
 import std.atomic
 import std.sys
-import strata_sha256
+import std.sha256
 import strata_common
 
 # ---------------------------------------------------------------------------
@@ -51,7 +51,7 @@ buf _sha_hex[64]
 fn sha256_matches_mem(expected_ptr: i64) -> i64 {
     diff = 0
     for i in 0..32 {
-        diff = diff | (strata_sha256.out_byte(i) ^ strata_common.rd_u8(expected_ptr + i))
+        diff = diff | (sha256.out_byte(i) ^ strata_common.rd_u8(expected_ptr + i))
     }
     if diff == 0 { return 1 }
     return 0
@@ -60,7 +60,7 @@ fn sha256_matches_mem(expected_ptr: i64) -> i64 {
 @no_alloc
 fn sha256_format_hex() {
     for i in 0..32 {
-        b = strata_sha256.out_byte(i)
+        b = sha256.out_byte(i)
         _sha_hex[i * 2] = strata_common.hex_nibble((b >> 4) & 15)
         _sha_hex[i * 2 + 1] = strata_common.hex_nibble(b & 15)
     }
@@ -118,7 +118,7 @@ fn _j_arch_name(arch_id: i64) {
 fn _emit_json_error(msg: []u8) -> i64 {
     strata_common.j_reset()
     strata_common.j_str("{\"schema_version\":\"1.0\",\"ok\":false,\"error\":\"")
-    strata_common.j_str(msg)
+    strata_common.j_str_escaped(msg)
     strata_common.j_str("\"}\n")
     strata_common.j_flush(2)
     return 1
@@ -225,7 +225,7 @@ fn run_inspect(path: []u8) -> i64 {
             return _emit_json_error("corrupt SUEF slice bounds")
         }
 
-        strata_sha256.sha256_mem(base + off, sz)
+        sha256.sha256_mem(base + off, sz)
         ok = sha256_matches_mem(e + 24)
         if ok == 0 { all_ok = 0 }
         sha256_format_hex()
@@ -328,7 +328,7 @@ fn run_exec(path: []u8, child_argv: i64, envp: i64) -> i64 {
         return _emit_json_error("corrupt linux-x86_64 slice bounds")
     }
 
-    strata_sha256.sha256_mem(base + found_off, found_sz)
+    sha256.sha256_mem(base + found_off, found_sz)
     if sha256_matches_mem(found_hash) == 0 {
         sys.munmap(base, fsize)
         return _emit_json_error("SHA-256 verification failed for linux-x86_64 slice")
@@ -391,13 +391,13 @@ test "FIPS 180-4 SHA-256 empty string and abc NIST test vectors" {
     # SHA-256("") = e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
     buf empty_msg[8]
     esl = empty_msg[0..8]
-    strata_sha256.sha256_mem(sys.slice_ptr(esl), 0)
-    assert(strata_sha256.out_byte(0) == 227)
-    assert(strata_sha256.out_byte(1) == 176)
-    assert(strata_sha256.out_byte(2) == 196)
-    assert(strata_sha256.out_byte(3) == 66)
-    assert(strata_sha256.out_byte(30) == 184)
-    assert(strata_sha256.out_byte(31) == 85)
+    sha256.sha256_mem(sys.slice_ptr(esl), 0)
+    assert(sha256.out_byte(0) == 227)
+    assert(sha256.out_byte(1) == 176)
+    assert(sha256.out_byte(2) == 196)
+    assert(sha256.out_byte(3) == 66)
+    assert(sha256.out_byte(30) == 184)
+    assert(sha256.out_byte(31) == 85)
 
     # SHA-256("abc") = ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
     buf abc_msg[8]
@@ -405,13 +405,13 @@ test "FIPS 180-4 SHA-256 empty string and abc NIST test vectors" {
     abc_msg[1] = 98
     abc_msg[2] = 99
     asl = abc_msg[0..8]
-    strata_sha256.sha256_mem(sys.slice_ptr(asl), 3)
-    assert(strata_sha256.out_byte(0) == 186)
-    assert(strata_sha256.out_byte(1) == 120)
-    assert(strata_sha256.out_byte(2) == 22)
-    assert(strata_sha256.out_byte(3) == 191)
-    assert(strata_sha256.out_byte(30) == 21)
-    assert(strata_sha256.out_byte(31) == 173)
+    sha256.sha256_mem(sys.slice_ptr(asl), 3)
+    assert(sha256.out_byte(0) == 186)
+    assert(sha256.out_byte(1) == 120)
+    assert(sha256.out_byte(2) == 22)
+    assert(sha256.out_byte(3) == 191)
+    assert(sha256.out_byte(30) == 21)
+    assert(sha256.out_byte(31) == 173)
 }
 
 # ---------------------------------------------------------------------------
