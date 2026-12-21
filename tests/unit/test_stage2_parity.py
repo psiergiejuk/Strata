@@ -257,6 +257,9 @@ exit(0)
         "suite/applications/csv_analytics",
         "suite/applications/log_analyzer",
         "suite/applications/mini_kv_db",
+        "suite/concurrency/ipc_pipeline",
+        "suite/concurrency/thread_pool",
+        "suite/gui/notes_app",
         "suite/performance/hash_table",
         "suite/performance/matmul",
         "suite/performance/memory_bw",
@@ -274,22 +277,107 @@ def test_suite_runtime_parity_stage0_vs_stage2(stratac_bin: Path, tmp_path: Path
     tag = rel_dir.replace("/", "__")
     b0 = tmp_path / f"{tag}_s0"
     b2 = tmp_path / f"{tag}_s2"
+    t2 = tmp_path / f"{tag}_t2"
 
     c0 = _strata("build", "--target", "linux-x86_64", str(src), "-o", str(b0))
     assert c0.returncode == 0, c0.stderr
     c2 = subprocess.run([str(stratac_bin), str(src), str(b2)], cwd=str(pdir), capture_output=True, text=True)
     assert c2.returncode == 0, c2.stdout + c2.stderr
+    c2t = subprocess.run([str(stratac_bin), "--test", str(src), str(t2)], cwd=str(pdir), capture_output=True, text=True)
+    assert c2t.returncode == 0, c2t.stdout + c2t.stderr
 
     d0 = tmp_path / f"{tag}_d0"
     d2 = tmp_path / f"{tag}_d2"
+    dt2 = tmp_path / f"{tag}_dt2"
     d0.mkdir()
     d2.mkdir()
+    dt2.mkdir()
     for item in pdir.iterdir():
         if item.is_file():
             shutil.copy2(item, d0 / item.name)
             shutil.copy2(item, d2 / item.name)
+            shutil.copy2(item, dt2 / item.name)
 
     r0 = subprocess.run([str(b0)], cwd=str(d0), capture_output=True, text=True, timeout=5)
     r2 = subprocess.run([str(b2)], cwd=str(d2), capture_output=True, text=True, timeout=5)
+    rt2 = subprocess.run([str(t2)], cwd=str(dt2), capture_output=True, text=True, timeout=5)
     assert r0.returncode == r2.returncode
     assert r0.stdout == r2.stdout
+    assert rt2.returncode == 0, rt2.stdout + rt2.stderr
+
+
+def test_transitive_with_mock_isolation(stratac_bin: Path, tmp_path: Path) -> None:
+    res = _compile_and_run(
+        stratac_bin,
+        tmp_path,
+        "transitive_mock",
+        """fn real_base() -> i64 { return 100 }
+fn fake_base() -> i64 { return 7 }
+fn layer1(x: i64) -> i64 { return x + real_base() }
+fn layer2(x: i64) -> i64 { return layer1(x) * 2 }
+before = layer2(3)
+inside = 0
+with mock real_base = fake_base {
+    inside = layer2(3)
+}
+after = layer2(3)
+print("{before},{inside},{after}")
+exit(0)
+""",
+    )
+    assert res.returncode == 0
+    assert res.stdout == "206,20,206\n"
+
+
+def test_print_brace_vs_ident_interpolation(stratac_bin: Path, tmp_path: Path) -> None:
+    res = _compile_and_run(
+        stratac_bin,
+        tmp_path,
+        "brace_interp",
+        """fn helper() -> i64 { return 592 }
+tmp = helper()
+id = 42
+print("{")
+print("  {\\"id\\": {id}, \\"empty\\": {}, \\"num\\": {1}}")
+print("}")
+exit(0)
+""",
+    )
+    assert res.returncode == 0
+    assert res.stdout == '{\n  {"id": 42, "empty": {}, "num": {1}}\n}\n'
+
+
+def test_standalone_thread_join_waits_for_worker(stratac_bin: Path, tmp_path: Path) -> None:
+    res = _compile_and_run(
+        stratac_bin,
+        tmp_path,
+        "standalone_join",
+        """buf slot[8]
+fn compute(v: i64) -> i64 {
+    acc = 0
+    i = 0
+    loop i < 200000 {
+        acc = acc + 1
+        i = i + 1
+    }
+    slot[0] = v
+    return acc
+}
+t = thread_spawn(compute, 99)
+thread_join(t)
+print(slot[0])
+exit(0)
+""",
+    )
+    assert res.returncode == 0
+    assert res.stdout == "99\n"
+
+
+def test_import_resolves_from_unrelated_cwd(stratac_bin: Path, tmp_path: Path) -> None:
+    src = REPO_ROOT / "suite" / "concurrency" / "ipc_pipeline" / "main.core"
+    out = tmp_path / "ipc_from_tmp"
+    c = subprocess.run([str(stratac_bin), str(src), str(out)], cwd=str(tmp_path), capture_output=True, text=True)
+    assert c.returncode == 0, c.stdout + c.stderr
+    r = subprocess.run([str(out)], cwd=str(tmp_path), capture_output=True, text=True, timeout=5)
+    assert r.returncode == 0
+    assert r.stdout == "STRATA_IPC_PIPELINE processes=2 items=2000 sum=6005000\n"
