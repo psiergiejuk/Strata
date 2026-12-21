@@ -81,16 +81,17 @@ Before adding any new feature to STRATA, ask:
 - [x] **M2 — Core 4 Ergonomics (0 B Core 0–2 cost):** `{expr}` interpolation inside `print(...)`, `if ... { ... } else { ... }` expressions (including `else if`), implicit `exit(0)`, `strata run`
 - [x] **M3 — Opt-In Arena & Stdlib Batteries (0 B when unused):** `std.arena`, `std.list`, `std.dict`, `std.file` (`can_read`, `write_text`, `append_text`, `write_exec`), `std.string` (`eq`, `index_of`, `trim_left`, `trim_right`, `count_parts`, `split_nth`)
 - [x] **M4 — Native W^X In-Memory REPL (zero VM, zero `libc`):** atomic `__sys_wx_exec(code_ptr, size, arg0)` (`RW → RX → call → RW`, never `RWX`, `-1` on Windows/invalid args), `stratac --repl`, `strata repl`
-- [ ] Sugar `with arena { ... }`, `std.os.args()` slice list, `for x in collection`, Stage 2 `[]u8` fat returns from functions & module name-mangling
+- [x] Stage 2 `[]u8` fat returns from functions & module-scoped `mod_id` dispatch
+- [x] Channels (`std.channel`) & synchronization primitives (`std.sync`: `Mutex`, `RwLock`, `Semaphore`, `WaitGroup`, `Once`, `Condvar`, `Barrier`) built on explicit arenas
+- [ ] Sugar `with arena { ... }`, `std.os.args()` slice list, `for x in collection`
 - [ ] Arena ownership rules for safe sharing across threads (no data races on mutable `table`/`buf`)
 - [ ] `parallel for i in a..b` over disjoint SoA table chunks
-- [ ] Channels / thread pool built on explicit arenas
 
 ### v0.8 — Optimizer, Hardware Awareness, Shield v2 & Ecosystem TODO
 - [x] Optimizer v1.2: Core 2 Function Inlining, Constant Folding/Propagation, Algebraic Simplification, Strength Reduction, DCE, Direct & Additive TCO, Global Arena Base Hoisting (LICM), leaf caller-saved `rdi`/`rsi` allocation, and Core 1 `CmpImm`/`CmpReg`/`AddReg` peepholes (`src/strata/passes/optimizer.py`, `core2_to_core1.py`)
 - [x] 15-Project STRATA Suite (`suite/`): Performance, Applications, Concurrency, Platform, Quality, GUI, and Toolchain/Agent benchmarks with `suite/run_suite.py`
+- [x] Runtime `CPUID` auto-dispatch (AVX2 fast path with automatic scalar fallback on older x86-64 CPUs)
 - [ ] General loop auto-vectorization + loop-aware register allocation (close the remaining `matmul`/`memory_bw` gap vs `gcc -O2` / `rustc -O`)
-- [ ] Runtime `CPUID` auto-dispatch (AVX2 fast path with automatic scalar fallback on older x86-64 CPUs)
 - [ ] Memory Layout Report in `strata xray` (struct/table byte size, stride, 64 B cache-line estimate, padding diagnostics)
 - [ ] Hardware security hardening: Intel CET (`endbr64` landing pads) alongside unconditional W^X / `NX_COMPAT`
 - [ ] STRATA Shield v2: `@protect("vm")` Core 2 bytecode micro-VM for selected commercial functions (100% W^X)

@@ -875,16 +875,27 @@ def main(argv: list[str] | None = None) -> int:
                     proc = subprocess.run([str(exe)], capture_output=bool(args.json), text=bool(args.json), check=False)
                     if args.json:
                         lines = [ln for ln in (proc.stdout or "").splitlines() if ln.strip()]
+                        log_events: list[Any] = []
+                        for sln in (proc.stderr or "").splitlines():
+                            s = sln.strip()
+                            if s.startswith("{") and s.endswith("}"):
+                                try:
+                                    log_events.append(json.loads(s))
+                                except json.JSONDecodeError:
+                                    pass
+                        payload_tests: dict[str, Any] = {
+                            "passed": sum(1 for ln in lines if ln.startswith("PASS ")),
+                            "failed": sum(1 for ln in lines if ln.startswith("FAIL ")),
+                            "exit_code": proc.returncode,
+                            "output": lines,
+                        }
+                        if log_events:
+                            payload_tests["logs"] = log_events
                         _emit_json({
                             "ok": proc.returncode == 0,
                             "command": "test",
                             "file": src_path.name,
-                            "tests": {
-                                "passed": sum(1 for ln in lines if ln.startswith("PASS ")),
-                                "failed": sum(1 for ln in lines if ln.startswith("FAIL ")),
-                                "exit_code": proc.returncode,
-                                "output": lines,
-                            },
+                            "tests": payload_tests,
                             "mutations": [],
                         })
                     return proc.returncode
@@ -898,16 +909,27 @@ def main(argv: list[str] | None = None) -> int:
                 if proc.returncode != 0:
                     if args.json:
                         lines = [ln for ln in (proc.stdout or "").splitlines() if ln.strip()]
+                        log_events = []
+                        for sln in (proc.stderr or "").splitlines():
+                            s = sln.strip()
+                            if s.startswith("{") and s.endswith("}"):
+                                try:
+                                    log_events.append(json.loads(s))
+                                except json.JSONDecodeError:
+                                    pass
+                        payload_tests = {
+                            "passed": sum(1 for ln in lines if ln.startswith("PASS ")),
+                            "failed": sum(1 for ln in lines if ln.startswith("FAIL ")),
+                            "exit_code": proc.returncode,
+                            "output": lines,
+                        }
+                        if log_events:
+                            payload_tests["logs"] = log_events
                         _emit_json({
                             "ok": False,
                             "command": "test",
                             "file": src_path.name,
-                            "tests": {
-                                "passed": sum(1 for ln in lines if ln.startswith("PASS ")),
-                                "failed": sum(1 for ln in lines if ln.startswith("FAIL ")),
-                                "exit_code": proc.returncode,
-                                "output": lines,
-                            },
+                            "tests": payload_tests,
                             "mutations": [],
                         })
                     return proc.returncode

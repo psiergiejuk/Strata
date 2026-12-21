@@ -2,6 +2,10 @@
 
 ## Unreleased (Post-v0.8.0: Native Toolchain Batches 1–7, S0–S3 Syntax & Docs Sync)
 
+- **Stage 2 optimizations & unified Log + Test + Debug:**
+  - `compiler/stratac.core` (`180,844 B` fixed point, `-4.5 KB`): added **Additive Tail-Call Optimization** (`return <lhs> + <self>(<arg>)` loop rewrite) and **`parse_cmp` `imm8` fast-path** (`cmp rax, imm8`), cutting Stage 2 `fib(35)` wall time by ~29%.
+  - Connected **`std.log`** automatically into **`strata test`** (Stage 0 + Stage 2: auto `log.test_begin()` / `log.test_end(passed)` per `test "..."` block with silent pass and JSONL auto-dump on failure, plus parsed `"logs"` array in `strata test --json`) and **`strata debug`** (`core2_interp` intercepts `std__log__*` + supports `SliceConst`, new `(strata-dbg)` `logs`/`log` command).
+  - Fixed Stage 0 `guard` compound boolean negation (`and`/`or` via De Morgan's law in `parser.py`), reordered `.github/workflows/release.yml` to run `make bootstrap` before `pytest -q`, and moved `examples/benchmark_studio.core` & `examples/sdup.core` into `examples/`.
 - **Zero-Python native toolchain (`7` binaries via `make bootstrap`):**
   - Added pure-STRATA `tools/strata_fetch.core` (`build/strata-fetch`, `47K`): `getdents64` + `lstat` recursive `*.core` hashing (skips `.git` and symlinks), byte-identical `compute_core_tree_sha256` & `strata.lock` JSON, `sha256` tamper verification, `git =` fallback sentinel (`rc=75`), **171.2× faster** (`105.77 ms -> 0.62 ms`).
   - Added pure-STRATA `tools/strata_mutate.core` (`build/strata-mutate`, `43K`): zero-libc mutation tester with `WNOHANG` + 5 ms `nanosleep` + `SIGKILL` 2 s timeout (**5.1× faster**, `114.23 ms -> 22.48 ms`).

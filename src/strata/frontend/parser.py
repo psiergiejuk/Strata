@@ -1196,25 +1196,34 @@ class _Parser:
             }
         return result
 
+    def _negate_cond(self, cond: dict[str, Any], span: dict[str, Any]) -> dict[str, Any]:
+        invert = {"==": "!=", "!=": "==", "<": ">=", ">=": "<", "<=": ">", ">": "<="}
+        if cond["node"] == "CmpOp" and cond["op"] in invert:
+            return {**cond, "op": invert[cond["op"]]}
+        if cond["node"] == "BoolOp" and cond["op"] in ("and", "or"):
+            return {
+                **cond,
+                "op": "or" if cond["op"] == "and" else "and",
+                "left": self._negate_cond(cond["left"], span),
+                "right": self._negate_cond(cond["right"], span),
+            }
+        return {
+            "node": "CmpOp",
+            "layer": "core4",
+            "op": "==",
+            "left": cond,
+            "right": {"node": "IntLit", "layer": "core4", "type": "i64", "value": 0, "span": dict(span), "tags": []},
+            "span": dict(span),
+            "tags": ["@no_alloc"],
+        }
+
     def parse_guard_stmt(self) -> dict[str, Any]:
         kw = self.expect("IDENT")
         cond = self.parse_cond()
         self.skip_newlines()
         self.expect_ident("else")
         fail_body = self.parse_block()
-        invert = {"==": "!=", "!=": "==", "<": ">=", ">=": "<", "<=": ">", ">": "<="}
-        if cond["node"] == "CmpOp" and cond["op"] in invert:
-            neg_cond = {**cond, "op": invert[cond["op"]]}
-        else:
-            neg_cond = {
-                "node": "CmpOp",
-                "layer": "core4",
-                "op": "==",
-                "left": cond,
-                "right": {"node": "IntLit", "layer": "core4", "type": "i64", "value": 0, "span": dict(kw.span), "tags": []},
-                "span": dict(kw.span),
-                "tags": ["@no_alloc"],
-            }
+        neg_cond = self._negate_cond(cond, kw.span)
         return {
             "node": "IfStmt",
             "layer": "core4",
