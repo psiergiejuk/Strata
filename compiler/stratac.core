@@ -484,6 +484,11 @@ fn lex_range(start_i: i64, end_n: i64) -> i64 {
                 i += 2
                 continue
             }
+            if c == 61 and c2 == 62 {
+                push_tok(39, i, 2, 0)
+                i += 2
+                continue
+            }
             if c == 33 and c2 == 61 {
                 push_tok(19, i, 2, 0)
                 i += 2
@@ -1970,6 +1975,10 @@ fn parse_primary() -> i64 {
             parse_if_expr()
             return 0
         }
+        if tok_is(ns, nl, "when") == 1 {
+            parse_when_expr()
+            return 0
+        }
         cid = find_const_idx(ns, nl)
         if cid >= 0 {
             emit_hex("48B8")
@@ -3311,6 +3320,64 @@ fn parse_if_expr() {
     patch_rel32(p_end, g_code_len)
 }
 
+fn parse_when_arm() {
+    skip_newlines()
+    if peek_kind() == 1 and tok_is(tok.start[g_tok_i], tok.length[g_tok_i], "else") == 1 {
+        adv()
+        eat(39)
+        skip_newlines()
+        parse_expr()
+        skip_newlines()
+        if peek_kind() == 15 { adv() }
+        skip_newlines()
+        return
+    }
+    if peek_kind() == 14 {
+        g_err_cnt += 1
+        return
+    }
+    parse_cond()
+    eat(39)
+    emit_hex("4883F8000F84")
+    p_next = g_code_len
+    emit_u32(0)
+    skip_newlines()
+    parse_expr()
+    emit_u8(0xE9)
+    p_end = g_code_len
+    emit_u32(0)
+    skip_newlines()
+    if peek_kind() == 15 { adv() }
+    patch_rel32(p_next, g_code_len)
+    parse_when_arm()
+    patch_rel32(p_end, g_code_len)
+}
+
+fn parse_when_expr() {
+    skip_newlines()
+    eat(13)
+    parse_when_arm()
+    skip_newlines()
+    eat(14)
+}
+
+fn parse_guard() {
+    adv()
+    parse_cond()
+    emit_hex("4883F8000F85")
+    p_ok = g_code_len
+    emit_u32(0)
+    skip_newlines()
+    eidx = g_tok_i
+    if peek_kind() == 1 and tok_is(tok.start[eidx], tok.length[eidx], "else") == 1 {
+        g_tok_i = eidx + 1
+    } else {
+        g_err_cnt += 1
+    }
+    parse_block()
+    patch_rel32(p_ok, g_code_len)
+}
+
 fn parse_if() {
     adv()
     parse_cond()
@@ -3773,6 +3840,10 @@ fn parse_stmt() -> i64 {
     }
     if tok_is(s, l, "if") == 1 {
         parse_if()
+        return 0
+    }
+    if tok_is(s, l, "guard") == 1 {
+        parse_guard()
         return 0
     }
     if tok_is(s, l, "loop") == 1 {

@@ -19,6 +19,7 @@ TWO_CHAR_TOKENS: dict[str, str] = {
     "<=": "LTE",
     ">=": "GTE",
     "->": "ARROW",
+    "=>": "FAT_ARROW",
     "+=": "PLUSEQ",
     "-=": "MINUSEQ",
     "*=": "STAREQ",

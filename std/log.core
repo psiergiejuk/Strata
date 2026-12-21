@@ -1,0 +1,289 @@
+//! STRATA Standard Library: log
+//! Zero-libc, zero-heap structured logger + Flight Recorder ring buffer (`128 × 128 B = 16 KiB`).
+//!
+//! Designed for hardware-first observability and automatic test failure diagnostics:
+//! - In capture mode (`set_capture(1)` or `test_begin()`), logs stay in RAM with zero syscalls,
+//!   overwriting oldest entries on wrap-around.
+//! - `test_end(0)` automatically dumps the captured chronological log to stderr (`fd=2`);
+//!   `test_end(1)` discards it silently.
+//! - Protected by `std.sync.Mutex` so concurrent OS threads log without tearing.
+//!
+//! Record layout (128 bytes):
+//!   +0   ts_ms (i64)
+//!   +8   level (0=DEBUG, 1=INFO, 2=WARN, 3=ERROR, 4=OFF)
+//!   +16  has_val (0 or 1)
+//!   +24  val (i64)
+//!   +32  msg_len (0..95)
+//!   +40  msg bytes (88 bytes max payload)
+
+import std.arena
+import std.atomic
+import std.sync
+import std.sys
+import std.time
+
+buf _log_mtx[64]
+buf _log_ring[16384]
+buf _log_out[256]
+buf _log_num[24]
+var g_log_level, g_log_capture, g_log_json, g_log_head, g_log_cnt, g_log_drop, g_log_opos: i64
+
+@no_alloc
+fn _log_mtx_ptr() -> i64 {
+    sl = _log_mtx[0..64]
+    return sys.slice_ptr(sl)
+}
+
+@no_alloc
+fn _log_ring_ptr() -> i64 {
+    sl = _log_ring[0..16384]
+    return sys.slice_ptr(sl)
+}
+
+@no_alloc
+fn _log_out_ptr() -> i64 {
+    sl = _log_out[0..256]
+    return sys.slice_ptr(sl)
+}
+
+@no_alloc
+fn set_level(lvl: i64) -> i64 {
+    g_log_level = lvl
+    return 0
+}
+
+@no_alloc
+fn set_capture(enabled: i64) -> i64 {
+    g_log_capture = enabled
+    return 0
+}
+
+@no_alloc
+fn set_json(enabled: i64) -> i64 {
+    g_log_json = enabled
+    return 0
+}
+
+@no_alloc
+fn clear() -> i64 {
+    mp = _log_mtx_ptr()
+    sync.mutex_lock(mp)
+    g_log_head = 0
+    g_log_cnt = 0
+    g_log_drop = 0
+    sync.mutex_unlock(mp)
+    return 0
+}
+
+@no_alloc
+fn count() -> i64 = g_log_cnt
+
+@no_alloc
+fn dropped() -> i64 = g_log_drop
+
+@no_alloc
+fn _och(c: i64) {
+    if g_log_opos < 254 {
+        _log_out[g_log_opos] = c & 255
+        g_log_opos += 1
+    }
+}
+
+@no_alloc
+fn _ostr(s: []u8) {
+    for i in 0..s.len { _och(s[i]) }
+}
+
+@no_alloc
+fn _ostr_esc(ptr: i64, n: i64) {
+    for i in 0..n {
+        c = arena.rd8(ptr + i)
+        if c == 34 or c == 92 {
+            _och(92)
+            _och(c)
+        }
+        if c == 10 {
+            _och(92)
+            _och(110)
+        }
+        if c != 34 and c != 92 and c != 10 and c != 13 {
+            _och(c)
+        }
+    }
+}
+
+@no_alloc
+fn _oint(val: i64) {
+    if val == 0 {
+        _och(48)
+        return
+    }
+    v = val
+    if val < 0 {
+        if val == -9223372036854775808 {
+            _ostr("-9223372036854775808")
+            return
+        }
+        _och(45)
+        v = 0 - val
+    }
+    nd = 0
+    loop v > 0 {
+        _log_num[nd] = 48 + (v % 10)
+        nd += 1
+        v = v / 10
+    }
+    k = nd - 1
+    loop k >= 0 {
+        _och(_log_num[k])
+        k -= 1
+    }
+}
+
+@no_alloc
+fn _fmt_rec(fd: i64, ts: i64, lvl: i64, has_val: i64, val: i64, msg_ptr: i64, msg_len: i64) {
+    g_log_opos = 0
+    if g_log_json == 1 {
+        _ostr("{\"ts_ms\":")
+        _oint(ts)
+        _ostr(",\"level\":\"")
+        if lvl == 0 { _ostr("debug") }
+        if lvl == 1 { _ostr("info") }
+        if lvl == 2 { _ostr("warn") }
+        if lvl >= 3 { _ostr("error") }
+        _ostr("\",\"msg\":\"")
+        _ostr_esc(msg_ptr, msg_len)
+        _och(34)
+        if has_val == 1 {
+            _ostr(",\"val\":")
+            _oint(val)
+        }
+        _ostr("}\n")
+    }
+    if g_log_json == 0 {
+        if lvl == 0 { _ostr("[DEBUG] ") }
+        if lvl == 1 { _ostr("[INFO]  ") }
+        if lvl == 2 { _ostr("[WARN]  ") }
+        if lvl >= 3 { _ostr("[ERROR] ") }
+        for i in 0..msg_len { _och(arena.rd8(msg_ptr + i)) }
+        if has_val == 1 {
+            _och(61)
+            _oint(val)
+        }
+        _och(10)
+    }
+    sys.write(fd, _log_out_ptr(), g_log_opos)
+}
+
+@no_alloc
+fn _emit(lvl: i64, msg: []u8, has_val: i64, val: i64) -> i64 {
+    if lvl < g_log_level or g_log_level >= 4 { return 0 }
+    ts = time.monotonic_ms()
+    mp = _log_mtx_ptr()
+    sync.mutex_lock(mp)
+    if g_log_capture == 1 {
+        idx = g_log_head
+        rp = _log_ring_ptr() + idx * 128
+        ml = msg.len
+        if ml > 88 { ml = 88 }
+        atomic.store(rp, ts)
+        atomic.store(rp + 8, lvl)
+        atomic.store(rp + 16, has_val)
+        atomic.store(rp + 24, val)
+        atomic.store(rp + 32, ml)
+        msl = sys.slice_ptr(msg)
+        for i in 0..ml {
+            arena.wr8(rp + 40 + i, arena.rd8(msl + i))
+        }
+        g_log_head = (idx + 1) & 127
+        if g_log_cnt == 128 {
+            g_log_drop += 1
+        }
+        if g_log_cnt < 128 {
+            g_log_cnt += 1
+        }
+        sync.mutex_unlock(mp)
+        return 1
+    }
+    _fmt_rec(2, ts, lvl, has_val, val, sys.slice_ptr(msg), msg.len)
+    sync.mutex_unlock(mp)
+    return 1
+}
+
+@no_alloc
+fn _emit_ring_slot(fd: i64, slot: i64) {
+    rp = _log_ring_ptr() + slot * 128
+    ts = atomic.load(rp)
+    lvl = atomic.load(rp + 8)
+    hv = atomic.load(rp + 16)
+    val = atomic.load(rp + 24)
+    ml = atomic.load(rp + 32)
+    _fmt_rec(fd, ts, lvl, hv, val, rp + 40, ml)
+}
+
+@no_alloc
+fn dump(fd: i64) -> i64 {
+    mp = _log_mtx_ptr()
+    sync.mutex_lock(mp)
+    cnt = g_log_cnt
+    if cnt > 0 {
+        start = 0
+        if cnt == 128 { start = g_log_head }
+        i = 0
+        loop i < cnt {
+            _emit_ring_slot(fd, (start + i) & 127)
+            i += 1
+        }
+    }
+    sync.mutex_unlock(mp)
+    return cnt
+}
+
+@no_alloc
+fn debug(msg: []u8) -> i64 = _emit(0, msg, 0, 0)
+
+@no_alloc
+fn info(msg: []u8) -> i64 = _emit(1, msg, 0, 0)
+
+@no_alloc
+fn warn(msg: []u8) -> i64 = _emit(2, msg, 0, 0)
+
+@no_alloc
+fn error(msg: []u8) -> i64 = _emit(3, msg, 0, 0)
+
+@no_alloc
+fn debug_i64(label: []u8, val: i64) -> i64 = _emit(0, label, 1, val)
+
+@no_alloc
+fn info_i64(label: []u8, val: i64) -> i64 = _emit(1, label, 1, val)
+
+@no_alloc
+fn warn_i64(label: []u8, val: i64) -> i64 = _emit(2, label, 1, val)
+
+@no_alloc
+fn error_i64(label: []u8, val: i64) -> i64 = _emit(3, label, 1, val)
+
+/// Begins silent flight-recorder capture for a test block.
+@no_alloc
+fn test_begin() -> i64 {
+    clear()
+    set_level(0)
+    set_capture(1)
+    return 0
+}
+
+/// Ends test capture; dumps buffered chronological logs to stderr only when `passed == 0`.
+@no_alloc
+fn test_end(passed: i64) -> i64 {
+    if passed == 0 and g_log_cnt > 0 {
+        g_log_opos = 0
+        _ostr("  --- captured log (")
+        _oint(g_log_cnt)
+        _ostr(" events) ---\n")
+        sys.write(2, _log_out_ptr(), g_log_opos)
+        dump(2)
+    }
+    set_capture(0)
+    clear()
+    return 0
+}
