@@ -70,19 +70,26 @@ def _align(val: int, align: int) -> int:
 
 
 def _select_active_imports(needed_symbols: set[str] | None) -> list[tuple[str, list[str]]]:
-    """Select only the DLLs and functions referenced by the compiled program (built-in + extern DLL)."""
+    """Select only the DLLs and functions referenced by the compiled program (built-in + extern DLL).
+
+    DLL names are merged case-insensitively (Windows loader treats DLL names case-insensitively),
+    preserving canonical built-in casing.
+    """
     if needed_symbols is None:
         return [("KERNEL32.dll", list(KERNEL32_IMPORTS))]
     by_dll: dict[str, list[str]] = {}
+    canonical_name: dict[str, str] = {}
     for dll_name, funcs in DLL_IMPORTS:
         used = [fn for fn in funcs if f".iat.{fn}" in needed_symbols]
         if used:
             by_dll[dll_name] = used
+            canonical_name[dll_name.lower()] = dll_name
     # Dynamic `extern "<DLL>" fn <Symbol>` imports encoded as `.iat.<DLL>!<Symbol>`
     for sym in sorted(needed_symbols):
         if sym.startswith(".iat.") and "!" in sym:
             dll_name, fn_name = sym[5:].split("!", 1)
-            lst = by_dll.setdefault(dll_name, [])
+            key = canonical_name.setdefault(dll_name.lower(), dll_name)
+            lst = by_dll.setdefault(key, [])
             if fn_name not in lst:
                 lst.append(fn_name)
     if not by_dll:
@@ -145,8 +152,10 @@ def _build_rdata_section(
             struct.pack_into("<Q", buf, dll_iat_off + idx * 8, hrva)
             struct.pack_into("<Q", buf, dll_ilt_off + idx * 8, hrva)
             slot_rva = rdata_rva + dll_iat_off + idx * 8
-            sym_rvas[f".iat.{fn_name}"] = slot_rva
+            # Preserve first (built-in canonical) binding so dynamic DLLs cannot clobber `.iat.<fn>`
+            sym_rvas.setdefault(f".iat.{fn_name}", slot_rva)
             sym_rvas[f".iat.{dll_name}!{fn_name}"] = slot_rva
+            sym_rvas[f".iat.{dll_name.lower()}!{fn_name}"] = slot_rva
 
         struct.pack_into(
             "<IIIII",
@@ -215,9 +224,13 @@ def emit_pe64(
     # Patch all RIP-relative relocations in .text
     patched_text = bytearray(text_bytes)
     for patch_off, sym_name in relocs:
-        if sym_name not in sym_rvas:
+        resolved_sym = sym_name
+        if resolved_sym not in sym_rvas and resolved_sym.startswith(".iat.") and "!" in resolved_sym:
+            dll_part, fn_part = resolved_sym[5:].split("!", 1)
+            resolved_sym = f".iat.{dll_part.lower()}!{fn_part}"
+        if resolved_sym not in sym_rvas:
             raise ValueError(f"Unresolved PE64 symbol: '{sym_name}'")
-        target_rva = sym_rvas[sym_name]
+        target_rva = sym_rvas[resolved_sym]
         rip_rva = text_rva + patch_off + 4
         disp = target_rva - rip_rva
         struct.pack_into("<i", patched_text, patch_off, disp)
@@ -277,7 +290,7 @@ def emit_pe64(
         PE_FILE_ALIGN,  # SizeOfHeaders (0x200)
         0,  # CheckSum
         3,  # Subsystem: IMAGE_SUBSYSTEM_WINDOWS_CUI (console)
-        0x0100,  # DllCharacteristics: NX_COMPAT (DEP/W^X)
+        0x0160,  # DllCharacteristics: NX_COMPAT | DYNAMIC_BASE | HIGH_ENTROPY_VA (all relocs are RIP-relative)
         0x100000,  # SizeOfStackReserve (1 MB)
         0x1000,  # SizeOfStackCommit
         0x100000,  # SizeOfHeapReserve
