@@ -25,6 +25,7 @@ var g_assert_cnt, g_run_tests, g_win64, g_in_test, g_enum_cnt, g_emit_suef: i64
 var g_defer_last_sl, g_mclone_cnt, g_is_clone, g_clone_off, g_tgt_skip, g_repl_err: i64
 var g_rv_cnt, g_rn_len, g_repl_code_p, g_repl_vars_p, g_repl_avar, g_repl_aop: i64
 var g_cur_mod, g_mod_cnt, g_req_mod, g_fn_ret_sl, g_protect, g_gvar_cnt, g_check_mode, g_err_cnt: i64
+var g_bench_mode, g_bt0_slot, g_bcnt_slot: i64
 
 # Named global i64 scalars (`var name: i64 [= init]`)
 table gvars[256] {
@@ -1335,7 +1336,8 @@ fn parse_primary() -> i64 {
             parse_expr()
             emit_u8(0x50)
             eat(5)
-            emit_hex("4881EC0010000041544D31E4488BBC2410100000488D74240848C7C2001000004831C00F054885C07E1E4901C44889C2488BBC2408100000488D74240848C7C0010000000F05EBC44C89E0415C4881C410100000")
+            # Loop SYS_read/SYS_write with error checks (read < 0 or write <= 0 -> -1) and short-write loop.
+            emit_hex("4154415541564881EC001000004D31E4488BBC24201000004889E6BA0010000031C00F054885C0782F74364901C44989E54989C6488BBC24181000004C89EE4C89F2B8010000000F054885C07E0A4901C54929C675DEEBB848C7C0FFFFFFFFEB034C89E04881C400100000415E415D415C4883C410")
             return 0
         }
         # __sys_argv_ptr() / __sys_shm_* / __sys_time / __sys_monotonic_ns / __sys_sleep_ms / thread_spawn / thread_join
@@ -2363,7 +2365,7 @@ fn parse_import_stmt() {
     loop peek_kind() != 12 {
         skip_newlines()
         if peek_kind() == 12 { break }
-        if g_test_mode == 1 and is_top_decl() == 0 {
+        if (g_test_mode == 1 or g_bench_mode == 1) and is_top_decl() == 0 {
             skip_top_stmt()
         } else {
             parse_stmt()
@@ -2901,6 +2903,106 @@ fn parse_test_decl() {
     add_rw_reloc(tot_off)
     emit_hex("488B014883C001488901")
     patch_rel32(p_done, g_code_len)
+}
+
+fn emit_bench_ro_write(ro_start: i64, byte_len: i64) {
+    emit_hu32("48C7C0", 1)
+    emit_hu32("48C7C7", 1)
+    emit_hex("488D35")
+    add_ro_reloc(ro_start)
+    emit_hu32("48C7C2", byte_len)
+    emit_hex("0F05")
+}
+
+fn parse_bench_decl() {
+    adv()
+    nidx = g_tok_i
+    ns = tok.start[nidx]
+    nl = tok.length[nidx]
+    g_tok_i = nidx + 1
+    if g_bench_mode == 0 or g_win64 == 1 {
+        # Production mode (or Windows): zero bytes emitted for benchmark blocks.
+        skip_braced_block()
+        return
+    }
+    # t0 = clock_gettime(CLOCK_MONOTONIC) in ns -> [g_bt0_slot]
+    emit_hu32("4883EC1048C7C7", 1)
+    emit_hu32("4889E648C7C0", 228)
+    emit_hu32("0F05488B04244869C0", 1000000000)
+    emit_hex("48034424084883C410")
+    emit_hex("4C8D1D")
+    add_rw_reloc(g_bt0_slot)
+    emit_hex("498903")
+
+    # [g_bcnt_slot] = 1000
+    emit_hu32("48C7C0", 1000)
+    emit_hex("4C8D1D")
+    add_rw_reloc(g_bcnt_slot)
+    emit_hex("498903")
+
+    # Jump target: invalidate push peephole before loop body
+    g_push_pos = -1
+    b_loop = g_code_len
+    parse_block()
+    emit_hex("4C8D1D")
+    add_rw_reloc(g_bcnt_slot)
+    emit_hex("49832B010F85")
+    p_back = g_code_len
+    emit_u32(0)
+    patch_rel32(p_back, b_loop)
+
+    # dt = clock_gettime(CLOCK_MONOTONIC) - [g_bt0_slot]
+    emit_hu32("4883EC1048C7C7", 1)
+    emit_hu32("4889E648C7C0", 228)
+    emit_hu32("0F05488B04244869C0", 1000000000)
+    emit_hex("48034424084883C410")
+    emit_hex("4C8D1D")
+    add_rw_reloc(g_bt0_slot)
+    emit_hex("492B03")
+    emit_u8(0x50)
+
+    # Print "BENCH <name>: " + dt + " ns (1000 iters)\n"
+    rp0 = g_ro_len
+    rodata[rp0] = 66
+    rodata[rp0 + 1] = 69
+    rodata[rp0 + 2] = 78
+    rodata[rp0 + 3] = 67
+    rodata[rp0 + 4] = 72
+    rodata[rp0 + 5] = 32
+    rp = rp0 + 6
+    for bi in 0..nl {
+        rodata[rp] = src[ns + bi]
+        rp += 1
+    }
+    rodata[rp] = 58
+    rodata[rp + 1] = 32
+    rp += 2
+    g_ro_len = rp
+    emit_bench_ro_write(rp0, rp - rp0)
+
+    emit_u8(0x58)
+    emit_print_i64_nl(0)
+
+    rs0 = g_ro_len
+    rodata[rs0] = 32
+    rodata[rs0 + 1] = 110
+    rodata[rs0 + 2] = 115
+    rodata[rs0 + 3] = 32
+    rodata[rs0 + 4] = 40
+    rodata[rs0 + 5] = 49
+    rodata[rs0 + 6] = 48
+    rodata[rs0 + 7] = 48
+    rodata[rs0 + 8] = 48
+    rodata[rs0 + 9] = 32
+    rodata[rs0 + 10] = 105
+    rodata[rs0 + 11] = 116
+    rodata[rs0 + 12] = 101
+    rodata[rs0 + 13] = 114
+    rodata[rs0 + 14] = 115
+    rodata[rs0 + 15] = 41
+    rodata[rs0 + 16] = 10
+    g_ro_len = rs0 + 17
+    emit_bench_ro_write(rs0, 17)
 }
 
 fn emit_write_ro(ro_start: i64, byte_len: i64) {
@@ -3685,6 +3787,10 @@ fn parse_stmt() -> i64 {
         parse_test_decl()
         return 0
     }
+    if tok_is(s, l, "benchmark") == 1 {
+        parse_bench_decl()
+        return 0
+    }
     if tok_is(s, l, "assert") == 1 {
         g_tok_i = idx + 2
         parse_cond()
@@ -3867,16 +3973,35 @@ fn parse_stmt() -> i64 {
         emit_u8(0x50)
         eat(15)
         sidx = g_tok_i
-        ro_start = g_ro_len
-        slen = rodata_append_str(tok.start[sidx], tok.length[sidx])
+        if tok.kind[sidx] == 3 {
+            ro_start = g_ro_len
+            slen = rodata_append_str(tok.start[sidx], tok.length[sidx])
+            g_tok_i = sidx + 1
+            eat(5)
+            # pop rdi; lea rsi, [rip + ro_start]; mov rdx, slen; mov rax, 1; syscall
+            emit_hex("5F488D35")
+            add_ro_reloc(ro_start)
+            emit_hu32("48C7C2", slen)
+            emit_hu32("48C7C0", 1)
+            emit_hex("0F05")
+            return 0
+        }
+        sl_slot = find_slicevar_slot(tok.start[sidx], tok.length[sidx])
+        if sl_slot >= 0 {
+            g_tok_i = sidx + 1
+            eat(5)
+            # pop rdi; mov rsi, [rbp - sl_slot*8]; mov rdx, [rbp - (sl_slot+1)*8]; mov rax, 1; syscall
+            emit_u8(0x5F)
+            emit_hu32("488BB5", 0 - sl_slot * 8)
+            emit_hu32("488B95", 0 - (sl_slot + 1) * 8)
+            emit_hu32("48C7C0", 1)
+            emit_hex("0F05")
+            return 0
+        }
+        file_write(2, "stratac: file_write expects string literal or []u8 variable\n")
+        g_err_cnt += 1
         g_tok_i = sidx + 1
         eat(5)
-        # pop rdi; lea rsi, [rip + ro_start]; mov rdx, slen; mov rax, 1; syscall
-        emit_hex("5F488D35")
-        add_ro_reloc(ro_start)
-        emit_hu32("48C7C2", slen)
-        emit_hu32("48C7C0", 1)
-        emit_hex("0F05")
         return 0
     }
     # Standalone __atomic_* / __sys_* call statements (e.g. __atomic_store, __sys_shm_free)
@@ -4283,6 +4408,7 @@ fn is_top_decl() -> i64 {
     if tok_is(s, l, "var") == 1 { return 1 }
     if tok_is(s, l, "fn") == 1 { return 1 }
     if tok_is(s, l, "test") == 1 { return 1 }
+    if tok_is(s, l, "benchmark") == 1 { return 1 }
     return 0
 }
 
@@ -4314,6 +4440,10 @@ fn compile_program() {
         g_tf_slot = alloc_rw_slot8()
         g_tot_tf_slot = alloc_rw_slot8()
     }
+    if g_bench_mode == 1 {
+        g_bt0_slot = alloc_rw_slot8()
+        g_bcnt_slot = alloc_rw_slot8()
+    }
 
     # Save Linux kernel initial [rsp] -> __argc and rsp+8 -> __argv BEFORE push rbp (Linux ELF64 only)
     if g_win64 == 0 {
@@ -4332,7 +4462,7 @@ fn compile_program() {
     loop peek_kind() != 12 {
         skip_newlines()
         if peek_kind() == 12 { break }
-        if g_test_mode == 1 and is_top_decl() == 0 {
+        if (g_test_mode == 1 or g_bench_mode == 1) and is_top_decl() == 0 {
             skip_top_stmt()
         } else {
             parse_stmt()
@@ -5268,7 +5398,7 @@ if os.argc() >= 2 {
 }
 
 if os.argc() < 2 {
-    print("Usage: stratac [--repl | --check | --test | --xray | -g | --windows | --json | --protect | --target linux-x86_64|windows-x86_64] <input.core> [output_bin]")
+    print("Usage: stratac [--repl | --check | --test | --bench | --xray | -g | --windows | --json | --protect | --target linux-x86_64|windows-x86_64] <input.core> [output_bin]")
     exit(1)
 }
 
@@ -5289,6 +5419,8 @@ loop ai < argc_n {
         g_emit_suef = 1
     } else if fl.len == 6 and fl[1] == 45 and fl[2] == 116 and fl[3] == 101 and fl[4] == 115 and fl[5] == 116 {
         g_test_mode = 1
+    } else if fl.len == 7 and fl[1] == 45 and fl[2] == 98 and fl[3] == 101 and fl[4] == 110 and fl[5] == 99 and fl[6] == 104 {
+        g_bench_mode = 1
     } else if fl.len == 9 and fl[1] == 45 and fl[2] == 112 and fl[3] == 114 and fl[4] == 111 and fl[5] == 116 and fl[6] == 101 and fl[7] == 99 and fl[8] == 116 {
         g_protect = 1
     } else if fl.len == 8 and fl[1] == 45 and fl[2] == 116 and fl[3] == 97 and fl[4] == 114 and fl[5] == 103 and fl[6] == 101 and fl[7] == 116 {
@@ -5307,7 +5439,7 @@ loop ai < argc_n {
             exit(2)
         }
     } else {
-        print("stratac: unknown flag/target (expected -g, --check, --test, --xray, --windows, --json, --protect, --target)")
+        print("stratac: unknown flag/target (expected -g, --check, --test, --bench, --xray, --windows, --json, --protect, --target)")
         exit(2)
     }
     ai += 1

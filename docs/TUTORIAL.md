@@ -448,6 +448,12 @@ You can also run mutation testing across an entire file from the CLI:
 
 # Full Verification Report (W^X, effect contracts, SIMD, reproducible SHA-256, tests)
 ./strata verify --json examples/telemetry_engine.core
+
+# Zero-Python native toolchain equivalents (requires `make bootstrap`)
+./strata verify --native --json examples/telemetry_engine.core
+./strata bench --native --json my_app.core
+./strata check --native --json examples/telemetry_engine.core
+./strata xray --native examples/telemetry_engine.core
 ```
 
 Any **surviving mutant** pinpoints an exact `file:line:col` boundary condition that your tests did not cover yet — with **0 bytes** added to production binaries.

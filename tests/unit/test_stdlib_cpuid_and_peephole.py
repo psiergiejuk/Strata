@@ -202,3 +202,104 @@ def test_native_features_check_xray_zero_python_and_windows_net_guard(tmp_path: 
     )
     assert win_res.returncode == 1
     assert "std__net__tcp_listen" in win_res.stderr
+
+
+def test_native_verify_bench_and_file_read_to_fixes(tmp_path: Path) -> None:
+    import hashlib
+    import json
+    import os
+    import pytest
+
+    launcher = ROOT / "build" / "strata"
+    stratac = ROOT / "build" / "stratac"
+    if not launcher.exists() or not stratac.exists():
+        pytest.skip("requires 'make bootstrap'")
+
+    no_py_env = {**os.environ, "PATH": "/nonexistent"}
+    sample = ROOT / "examples" / "telemetry_engine.core"
+
+    # 1) Native `verify --native [--json]` with zero Python + exact SHA-256 parity
+    ref_bin = tmp_path / "tel_ref"
+    subprocess.run([str(stratac), str(sample), str(ref_bin)], cwd=ROOT, env=no_py_env, check=True)
+    expected_sha = hashlib.sha256(ref_bin.read_bytes()).hexdigest()
+
+    rv_txt = subprocess.run([str(launcher), "verify", "--native", str(sample)], cwd=ROOT, env=no_py_env, capture_output=True, text=True, check=True)
+    assert "STRATA VERIFICATION REPORT (Stage 2 Native)" in rv_txt.stdout
+    assert "[STATIC PROOF] W^X ELF64: PASS" in rv_txt.stdout
+    assert "[TESTED] Built-in tests: PASS" in rv_txt.stdout
+
+    rv_json = subprocess.run([str(launcher), "verify", "--native", "--json", str(sample)], cwd=ROOT, env=no_py_env, capture_output=True, text=True, check=True)
+    rep = json.loads(rv_json.stdout)
+    assert rep["ok"] is True and rep["passed"] is True and rep["command"] == "verify"
+    assert rep["wx_elf64"]["passed"] is True and rep["wx_elf64"]["rwx_segments"] == 0
+    assert rep["reproducible"]["passed"] is True and rep["reproducible"]["sha256"] == expected_sha
+    assert rep["simd"]["vectorized"] == 1
+    assert rep["tests"]["passed"] is True and rep["tests"]["count"] == 2
+
+    # 2) Native `bench --native [--json]` with zero Python + 0-byte production stripping
+    bsrc = tmp_path / "bench_demo.core"
+    bsrc.write_text(
+        "fn work(n: i64) -> i64 {\n"
+        "  s = 0\n"
+        "  for i in 0..n { s += i }\n"
+        "  return s\n"
+        "}\n"
+        'benchmark "secret_bench_marker" { r = work(100) }\n'
+        "exit(0)\n"
+    )
+    bprod = tmp_path / "bprod"
+    subprocess.run([str(stratac), str(bsrc), str(bprod)], cwd=ROOT, env=no_py_env, check=True)
+    assert b"secret_bench_marker" not in bprod.read_bytes()
+
+    rb_txt = subprocess.run([str(launcher), "bench", "--native", str(bsrc)], cwd=ROOT, env=no_py_env, capture_output=True, text=True, check=True)
+    assert "BENCH secret_bench_marker:" in rb_txt.stdout and "ns (1000 iters)" in rb_txt.stdout
+    rb_json = subprocess.run([str(launcher), "bench", "--native", "--json", str(bsrc)], cwd=ROOT, env=no_py_env, capture_output=True, text=True, check=True)
+    bp = json.loads(rb_json.stdout)
+    assert bp["ok"] is True and bp["command"] == "bench" and len(bp["output"]) == 1
+
+    # 3) `std.file.write_text` (Stage 2 slice-var bug fix), `copy_file(p, p)` guard, and `file_read_to` error return (-1)
+    fsrc = tmp_path / "file_fix.core"
+    target = tmp_path / "keep.txt"
+    fsrc.write_text(
+        "import std.file\n"
+        f'p = "{target}"\n'
+        'file.write_text(p, "KEEP_ME_SAFE")\n'
+        "print(file.copy_file(p, p))\n"
+        "print(file_read_to(99, 1))\n"
+        "exit(0)\n"
+    )
+    for label, cmd in [
+        ("stage2", [str(stratac), str(fsrc), str(tmp_path / "ff_s2")]),
+        ("stage0", [sys.executable, "-m", "strata.cli", "build", str(fsrc), "-o", str(tmp_path / "ff_s0")]),
+    ]:
+        env = no_py_env if label == "stage2" else {**os.environ, "PYTHONPATH": str(ROOT / "src")}
+        subprocess.run(cmd, cwd=ROOT, env=env, check=True)
+        out_bin = tmp_path / ("ff_s2" if label == "stage2" else "ff_s0")
+        rr = subprocess.run([str(out_bin)], capture_output=True, text=True, check=True)
+        assert rr.stdout.splitlines() == ["-1", "-1"], (label, rr.stdout)
+        assert target.read_text() == "KEEP_ME_SAFE", label
+
+    # 4) Stage 0 smoke test for `tools/strata_common.core` JSON escaping + INT64_MIN + basename
+    csrc = tmp_path / "common_chk.core"
+    csrc.write_text(
+        "import strata_common\n"
+        "strata_common.j_reset()\n"
+        'strata_common.j_str_escaped("a\\"b\\nc")\n'
+        "strata_common.j_ch(124)\n"
+        "strata_common.j_int(-9223372036854775807 - 1)\n"
+        "strata_common.j_ch(124)\n"
+        'strata_common.j_basename("/x/y/z.core")\n'
+        "strata_common.j_ch(10)\n"
+        "strata_common.j_flush(1)\n"
+        "exit(0)\n"
+    )
+    common_bin = tmp_path / "common_s0"
+    (tmp_path / "strata_common.core").write_text((ROOT / "tools" / "strata_common.core").read_text())
+    subprocess.run(
+        [sys.executable, "-m", "strata.cli", "build", str(csrc), "-o", str(common_bin)],
+        cwd=ROOT,
+        env={**os.environ, "PYTHONPATH": str(ROOT / "src")},
+        check=True,
+    )
+    cr = subprocess.run([str(common_bin)], capture_output=True, text=True, check=True)
+    assert cr.stdout == 'a\\"b\\nc|-9223372036854775808|z.core\n'

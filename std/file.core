@@ -2,6 +2,8 @@
 //! Ergonomic high-level file helpers built directly over STRATA's zero-libc
 //! `file_open` / `file_write` / `file_close` syscalls (no hidden global buffers).
 
+import std.string
+
 /// Returns 1 if `p` can be opened for reading, else 0.
 @no_alloc
 fn can_read(p: []u8) -> i64 {
@@ -51,9 +53,12 @@ fn write_exec(p: []u8, data: []u8) -> i64 {
 }
 
 /// Copies `src_path` to `dst_path` using the native buffered `file_read_to` stream copy.
-/// Returns copied byte count (>= 0) on success, or `-1` if either file fails to open.
+/// Returns copied byte count (>= 0) on success, or `-1` if paths match, open fails, or read/write errors.
 @no_alloc
 fn copy_file(src_path: []u8, dst_path: []u8) -> i64 {
+    if string.eq(src_path, dst_path) == 1 {
+        return -1
+    }
     in_fd = file_open(src_path, "r")
     if in_fd < 0 {
         return -1
