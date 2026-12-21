@@ -70,6 +70,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_run = sub.add_parser("run", help="Compile and execute a .core file (or strata.toml project)")
     p_run.add_argument("source", type=Path, nargs="?", default=None)
+    p_run.add_argument("--native", action="store_true", help="Compile using pure-STRATA Stage 2 stratac (zero Python backend)")
 
     p_check = sub.add_parser("check", help="Type-check and validate a .core file (or strata.toml project)")
     p_check.add_argument("source", type=Path, nargs="?", default=None)
@@ -85,6 +86,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_test = sub.add_parser("test", help="Compile and run native test blocks in a .core file (or strata.toml project)")
     p_test.add_argument("source", type=Path, nargs="?", default=None)
     p_test.add_argument("--json", action="store_true", help="Emit test and @mutate results as JSON")
+    p_test.add_argument("--native", action="store_true", help="Compile and test using pure-STRATA Stage 2 stratac (zero Python backend)")
 
     p_mutate = sub.add_parser("mutate", help="Run built-in AST mutation testing against a .core file (or strata.toml project)")
     p_mutate.add_argument("source", type=Path, nargs="?", default=None)
@@ -344,6 +346,163 @@ def _resolve_native_stratac(repo_root: Path, stratac_src: Path) -> Path:
     return cached
 
 
+def _emit_json(payload: dict[str, object]) -> None:
+    sys.stdout.write(json.dumps({"schema_version": SCHEMA_VERSION, **payload}, indent=2) + "\n")
+
+
+def _emit_err(args: argparse.Namespace, command: str, msg: str, *, extra: dict[str, object] | None = None, code: int = 1) -> int:
+    if getattr(args, "json", False):
+        _emit_json({"ok": False, "command": command, "error": msg, **(extra or {})})
+    else:
+        sys.stderr.write(f"error: {msg}\n")
+    return code
+
+
+def _use_native(args: argparse.Namespace) -> bool:
+    return bool(getattr(args, "native", False) or os.environ.get("STRATA_NATIVE") == "1")
+
+
+def _run_native_json(cmd: list[str]) -> int:
+    res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    sys.stdout.write(res.stdout if res.returncode == 0 else (res.stdout or res.stderr))
+    return res.returncode
+
+
+def _artifact_entry(path: Path, target: str) -> dict[str, object]:
+    data = path.read_bytes()
+    return {
+        "path": str(path),
+        "target": target,
+        "bytes": len(data),
+        "sha256": hashlib.sha256(data).hexdigest(),
+    }
+
+
+def _summarize_fn_layers(layers: dict[str, object]) -> tuple[list[str], list[str], list[str]]:
+    core4 = layers["core4"]
+    raw_fns = core4.get("functions", []) if isinstance(core4, dict) else []
+    fns = [fn["name"] for fn in raw_fns if fn.get("node") in ("FnDef", "Core1FnDef")]
+    res_fns = [
+        fn["name"]
+        for fn in raw_fns
+        if fn.get("node") == "FnDef"
+        and str(fn.get("return_type", "")).startswith("Result<")
+        and not fn.get("is_option_return")
+    ]
+    opt_fns = [
+        fn["name"]
+        for fn in raw_fns
+        if fn.get("node") == "FnDef" and fn.get("is_option_return")
+    ]
+    return fns, res_fns, opt_fns
+
+
+def _build_native(
+    args: argparse.Namespace,
+    src_path: Path,
+    active_project: StrataProject | None,
+    eff_target: str,
+    eff_debug: bool,
+    eff_protect: bool,
+) -> int:
+    if sys.platform != "linux":
+        sys.stderr.write("error: '--native' requires linux-x86_64\n")
+        return 2
+    if eff_protect:
+        sys.stderr.write("error: '--native' does not yet support --protect\n")
+        return 2
+    repo_root = Path(__file__).resolve().parents[2]
+    native_stratac = _resolve_native_stratac(repo_root, repo_root / "compiler" / "stratac.core")
+
+    def _compile_one(tgt: str, out_file: Path, *, emit_json_flag: bool = False) -> int:
+        flags: list[str] = []
+        if tgt == "windows-x86_64":
+            flags.append("--windows")
+        if eff_debug:
+            flags.append("-g")
+        if emit_json_flag:
+            flags.append("--json")
+        return subprocess.run([str(native_stratac), *flags, str(src_path), str(out_file)], check=False).returncode
+
+    if eff_target in ("all", "universal-x86_64"):
+        if args.output is not None:
+            base_out: Path = args.output
+        elif active_project is not None:
+            active_project.output_dir.mkdir(parents=True, exist_ok=True)
+            base_out = active_project.output_dir / active_project.name
+        else:
+            base_out = src_path.with_suffix("")
+        if eff_target == "all":
+            lin_path = base_out.with_suffix("") if base_out.suffix == ".exe" else base_out
+            win_path = lin_path.with_suffix(".exe")
+            lin_path.parent.mkdir(parents=True, exist_ok=True)
+            rc = _compile_one("linux-x86_64", lin_path)
+            if rc != 0:
+                return rc
+            rc = _compile_one("windows-x86_64", win_path)
+            if rc != 0:
+                return rc
+            if args.json:
+                _emit_json({
+                    "ok": True,
+                    "command": "build",
+                    "source": src_path.name,
+                    "target": "all",
+                    "artifacts": [
+                        _artifact_entry(lin_path, "linux-x86_64"),
+                        _artifact_entry(win_path, "windows-x86_64"),
+                    ],
+                })
+            return 0
+        # universal-x86_64: compile both slices natively and pack SUEF v1 via pure-STRATA strata-pack
+        native_pack = _find_native_tool("strata-pack", "tools/strata_pack.core")
+        if native_pack is None:
+            sys.stderr.write("error: '--native --target universal-x86_64' requires strata-pack (run 'make bootstrap')\n")
+            return 2
+        out_univ = base_out if base_out.suffix == ".exe" or args.output is not None else base_out.with_suffix(".exe")
+        out_univ.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            lin_tmp = Path(tmp) / "slice.elf"
+            win_tmp = Path(tmp) / "slice.exe"
+            rc = _compile_one("linux-x86_64", lin_tmp)
+            if rc != 0:
+                return rc
+            rc = _compile_one("windows-x86_64", win_tmp)
+            if rc != 0:
+                return rc
+            pack_res = subprocess.run(
+                [str(native_pack), "pack", str(win_tmp), str(lin_tmp), str(out_univ)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if pack_res.returncode != 0:
+                sys.stderr.write(pack_res.stderr or pack_res.stdout)
+                return pack_res.returncode
+        out_univ.chmod(out_univ.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        if args.json:
+            _emit_json({
+                "ok": True,
+                "command": "build",
+                "source": src_path.name,
+                "target": "universal-x86_64",
+                "artifacts": [_artifact_entry(out_univ, "universal-x86_64")],
+            })
+        return 0
+
+    if args.output is not None:
+        out_n: Path = args.output
+    elif active_project is not None:
+        active_project.output_dir.mkdir(parents=True, exist_ok=True)
+        out_n = active_project.output_dir / (
+            f"{active_project.name}.exe" if eff_target == "windows-x86_64" else active_project.name
+        )
+    else:
+        out_n = src_path.with_suffix(".exe" if eff_target == "windows-x86_64" else "")
+    out_n.parent.mkdir(parents=True, exist_ok=True)
+    return _compile_one(eff_target, out_n, emit_json_flag=bool(args.json))
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
     if args.command == "features":
@@ -363,62 +522,19 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "sign":
         bin_path: Path = args.binary
         if not bin_path.exists():
-            if args.json:
-                sys.stdout.write(
-                    json.dumps(
-                        {
-                            "schema_version": SCHEMA_VERSION,
-                            "ok": False,
-                            "command": "sign",
-                            "error": f"binary not found: {bin_path}",
-                        },
-                        indent=2,
-                    )
-                    + "\n"
-                )
-            else:
-                sys.stderr.write(f"error: binary not found: {bin_path}\n")
-            return 1
-        # Prefer pure-STRATA zero-Python `strata-pack` when available for `sign --json`
+            return _emit_err(args, "sign", f"binary not found: {bin_path}")
         if args.json and sys.platform == "linux":
             native_pack = _find_native_tool("strata-pack", "tools/strata_pack.core")
             if native_pack is not None:
-                res = subprocess.run(
-                    [str(native_pack), "sign", str(bin_path), args.key],
-                    check=False,
-                )
-                return res.returncode
+                return _run_native_json([str(native_pack), "sign", str(bin_path), args.key])
         data = bin_path.read_bytes()
         sha = hashlib.sha256(data).hexdigest()
         mac = hmac.new(args.key.encode("utf-8"), data, hashlib.sha256).hexdigest()
         sig_path = Path(f"{bin_path}.sig")
-        sig_payload = {
-            "schema_version": SCHEMA_VERSION,
-            "ok": True,
-            "command": "sign",
-            "algorithm": "HMAC-SHA256",
-            "file": bin_path.name,
-            "sig_file": sig_path.name,
-            "size": len(data),
-            "sha256": sha,
-            "hmac": mac,
-        }
-        sig_path.write_text(
-            json.dumps(
-                {
-                    "algorithm": "HMAC-SHA256",
-                    "file": bin_path.name,
-                    "size": len(data),
-                    "sha256": sha,
-                    "hmac": mac,
-                },
-                indent=2,
-            )
-            + "\n",
-            encoding="utf-8",
-        )
+        manifest = {"algorithm": "HMAC-SHA256", "file": bin_path.name, "size": len(data), "sha256": sha, "hmac": mac}
+        sig_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
         if args.json:
-            sys.stdout.write(json.dumps(sig_payload, indent=2) + "\n")
+            _emit_json({"ok": True, "command": "sign", "sig_file": sig_path.name, **manifest})
         else:
             sys.stdout.write(f"SIGNED {bin_path.name} -> {sig_path.name} (sha256:{sha[:16]}...)\n")
         return 0
@@ -428,55 +544,16 @@ def main(argv: list[str] | None = None) -> int:
         if args.json and sys.platform == "linux":
             native_pack = _find_native_tool("strata-pack", "tools/strata_pack.core")
             if native_pack is not None:
-                res = subprocess.run(
-                    [str(native_pack), "verify-sig", str(bin_path), args.key],
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-                sys.stdout.write(res.stdout if res.returncode == 0 else (res.stdout or res.stderr))
-                return res.returncode
+                return _run_native_json([str(native_pack), "verify-sig", str(bin_path), args.key])
         if not bin_path.exists() or not sig_path.exists():
-            if args.json:
-                sys.stdout.write(
-                    json.dumps(
-                        {
-                            "schema_version": SCHEMA_VERSION,
-                            "ok": False,
-                            "command": "verify-sig",
-                            "file": bin_path.name,
-                            "error": f"binary or signature file missing for {bin_path}",
-                        },
-                        indent=2,
-                    )
-                    + "\n"
-                )
-            else:
-                sys.stderr.write(f"error: binary or signature file missing for {bin_path}\n")
-            return 1
+            return _emit_err(args, "verify-sig", f"binary or signature file missing for {bin_path}", extra={"file": bin_path.name})
         data = bin_path.read_bytes()
         try:
             sig = json.loads(sig_path.read_text(encoding="utf-8"))
             if not isinstance(sig, dict):
                 raise ValueError("signature JSON must be an object")
         except (ValueError, OSError) as err:
-            if args.json:
-                sys.stdout.write(
-                    json.dumps(
-                        {
-                            "schema_version": SCHEMA_VERSION,
-                            "ok": False,
-                            "command": "verify-sig",
-                            "file": bin_path.name,
-                            "error": f"invalid signature JSON: {err}",
-                        },
-                        indent=2,
-                    )
-                    + "\n"
-                )
-            else:
-                sys.stderr.write(f"error: invalid signature JSON: {err}\n")
-            return 1
+            return _emit_err(args, "verify-sig", f"invalid signature JSON: {err}", extra={"file": bin_path.name})
         sha = hashlib.sha256(data).hexdigest()
         mac = hmac.new(args.key.encode("utf-8"), data, hashlib.sha256).hexdigest()
         sha_field = sig.get("sha256")
@@ -492,20 +569,7 @@ def main(argv: list[str] | None = None) -> int:
             and (size_field is None or (type(size_field) is int and size_field == len(data)))
         )
         if args.json:
-            sys.stdout.write(
-                json.dumps(
-                    {
-                        "schema_version": SCHEMA_VERSION,
-                        "ok": valid,
-                        "command": "verify-sig",
-                        "file": bin_path.name,
-                        "size": len(data),
-                        "sha256": sha,
-                    },
-                    indent=2,
-                )
-                + "\n"
-            )
+            _emit_json({"ok": valid, "command": "verify-sig", "file": bin_path.name, "size": len(data), "sha256": sha})
             return 0 if valid else 1
         if not valid:
             sys.stderr.write(f"TAMPERED / SIGNATURE MISMATCH: {bin_path.name}\n")
@@ -514,60 +578,27 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.command == "inspect":
         bin_path = args.binary
+        if args.json and sys.platform == "linux":
+            native_exec = _find_native_tool("strata-exec", "tools/strata_exec.core")
+            if native_exec is not None:
+                return _run_native_json([str(native_exec), "--inspect", str(bin_path)])
         if not bin_path.exists():
-            if args.json:
-                sys.stdout.write(
-                    json.dumps(
-                        {
-                            "schema_version": SCHEMA_VERSION,
-                            "ok": False,
-                            "command": "inspect",
-                            "error": f"binary not found: {bin_path}",
-                        },
-                        indent=2,
-                    )
-                    + "\n"
-                )
-            else:
-                sys.stderr.write(f"error: binary not found: {bin_path}\n")
-            return 1
+            return _emit_err(args, "inspect", f"binary not found: {bin_path}")
         try:
             data = bin_path.read_bytes()
             slices = parse_suef(data)
         except ValueError as err:
-            if args.json:
-                sys.stdout.write(
-                    json.dumps(
-                        {
-                            "schema_version": SCHEMA_VERSION,
-                            "ok": False,
-                            "command": "inspect",
-                            "error": str(err),
-                        },
-                        indent=2,
-                    )
-                    + "\n"
-                )
-            else:
-                sys.stderr.write(f"error: {err}\n")
-            return 1
+            return _emit_err(args, "inspect", str(err))
         if args.json:
-            sys.stdout.write(
-                json.dumps(
-                    {
-                        "schema_version": SCHEMA_VERSION,
-                        "ok": True,
-                        "command": "inspect",
-                        "format": "SUEF",
-                        "version": 1,
-                        "file": bin_path.name,
-                        "total_size": len(data),
-                        "slices": [sl.to_dict() for sl in slices],
-                    },
-                    indent=2,
-                )
-                + "\n"
-            )
+            _emit_json({
+                "ok": True,
+                "command": "inspect",
+                "format": "SUEF",
+                "version": 1,
+                "file": bin_path.name,
+                "total_size": len(data),
+                "slices": [sl.to_dict() for sl in slices],
+            })
         else:
             sys.stdout.write(f"SUEF v1: {bin_path.name} ({len(data)} bytes, {len(slices)} native slices)\n")
             for sl in slices:
@@ -631,29 +662,13 @@ def main(argv: list[str] | None = None) -> int:
         try:
             proj = load_project()
         except FileNotFoundError as err:
-            if args.json:
-                sys.stdout.write(json.dumps({"schema_version": SCHEMA_VERSION, "ok": False, "command": "clean", "error": str(err)}, indent=2) + "\n")
-            else:
-                sys.stderr.write(f"error: {err}\n")
-            return 1
+            return _emit_err(args, "clean", str(err))
         removed = False
         if proj.output_dir.exists():
             shutil.rmtree(proj.output_dir)
             removed = True
         if args.json:
-            sys.stdout.write(
-                json.dumps(
-                    {
-                        "schema_version": SCHEMA_VERSION,
-                        "ok": True,
-                        "command": "clean",
-                        "output_dir": str(proj.output_dir),
-                        "removed": removed,
-                    },
-                    indent=2,
-                )
-                + "\n"
-            )
+            _emit_json({"ok": True, "command": "clean", "output_dir": str(proj.output_dir), "removed": removed})
         else:
             sys.stdout.write(f"Cleaned {proj.output_dir}\n" if removed else f"Nothing to clean ({proj.output_dir} does not exist)\n")
         return 0
@@ -663,36 +678,9 @@ def main(argv: list[str] | None = None) -> int:
             proj = load_project()
             locked = fetch_dependencies(proj)
         except (FileNotFoundError, ValueError, RuntimeError) as err:
-            if args.json:
-                sys.stdout.write(
-                    json.dumps(
-                        {
-                            "schema_version": SCHEMA_VERSION,
-                            "ok": False,
-                            "command": "fetch",
-                            "error": str(err),
-                        },
-                        indent=2,
-                    )
-                    + "\n"
-                )
-            else:
-                sys.stderr.write(f"error: {err}\n")
-            return 1
+            return _emit_err(args, "fetch", str(err))
         if args.json:
-            sys.stdout.write(
-                json.dumps(
-                    {
-                        "schema_version": SCHEMA_VERSION,
-                        "ok": True,
-                        "command": "fetch",
-                        "lock_file": str(proj.lock_path),
-                        "dependencies": locked,
-                    },
-                    indent=2,
-                )
-                + "\n"
-            )
+            _emit_json({"ok": True, "command": "fetch", "lock_file": str(proj.lock_path), "dependencies": locked})
         else:
             sys.stdout.write(f"Fetched {len(locked)} dependencies -> {proj.lock_path.name}\n")
         return 0
@@ -702,33 +690,12 @@ def main(argv: list[str] | None = None) -> int:
         try:
             active_project = load_project()
         except FileNotFoundError as err:
-            if getattr(args, "json", False):
-                sys.stdout.write(
-                    json.dumps({"schema_version": SCHEMA_VERSION, "ok": False, "command": args.command, "error": str(err)}, indent=2) + "\n"
-                )
-            else:
-                sys.stderr.write(f"error: {err}\n")
-            return 1
+            return _emit_err(args, args.command, str(err))
         src_path = active_project.entry
     else:
         src_path = args.source
     if not src_path.exists():
-        if getattr(args, "json", False):
-            sys.stdout.write(
-                json.dumps(
-                    {
-                        "schema_version": SCHEMA_VERSION,
-                        "ok": False,
-                        "command": args.command,
-                        "error": f"source file not found: {src_path}",
-                    },
-                    indent=2,
-                )
-                + "\n"
-            )
-        else:
-            sys.stderr.write(f"error: source file not found: {src_path}\n")
-        return 1
+        return _emit_err(args, args.command, f"source file not found: {src_path}")
     source = src_path.read_text(encoding="utf-8")
 
     try:
@@ -743,36 +710,11 @@ def main(argv: list[str] | None = None) -> int:
             eff_target = args.target if args.target is not None else (active_project.target if active_project else "linux-x86_64")
             eff_debug = bool(args.debug or (active_project.debug if active_project else False))
             eff_protect = bool(args.protect or (active_project.protect if active_project else False))
-            if args.native:
-                if sys.platform != "linux":
-                    sys.stderr.write("error: '--native' requires linux-x86_64\n")
-                    return 2
-                if eff_protect or eff_target in ("universal-x86_64", "all"):
-                    sys.stderr.write("error: '--native' supports linux-x86_64 and windows-x86_64 without --protect\n")
-                    return 2
-                repo_root = Path(__file__).resolve().parents[2]
-                native_stratac = _resolve_native_stratac(repo_root, repo_root / "compiler" / "stratac.core")
-                if args.output is not None:
-                    out_n: Path = args.output
-                elif active_project is not None:
-                    active_project.output_dir.mkdir(parents=True, exist_ok=True)
-                    out_n = active_project.output_dir / (
-                        f"{active_project.name}.exe" if eff_target == "windows-x86_64" else active_project.name
-                    )
-                else:
-                    out_n = src_path.with_suffix(".exe" if eff_target == "windows-x86_64" else "")
-                out_n.parent.mkdir(parents=True, exist_ok=True)
-                sflags: list[str] = []
-                if eff_target == "windows-x86_64":
-                    sflags.append("--windows")
-                if eff_debug:
-                    sflags.append("-g")
-                if args.json:
-                    sflags.append("--json")
-                return subprocess.run(
-                    [str(native_stratac), *sflags, str(src_path), str(out_n)],
-                    check=False,
-                ).returncode
+            if _use_native(args) and not eff_protect:
+                return _build_native(args, src_path, active_project, eff_target, eff_debug, eff_protect)
+            if args.native and eff_protect:
+                sys.stderr.write("error: '--native' does not yet support --protect\n")
+                return 2
             if eff_target == "all":
                 if args.output is not None:
                     base_out: Path = args.output
@@ -783,66 +725,26 @@ def main(argv: list[str] | None = None) -> int:
                     base_out = src_path.with_suffix("")
                 lin_path = base_out.with_suffix("") if base_out.suffix == ".exe" else base_out
                 win_path = lin_path.with_suffix(".exe")
-                lin_bin = compile_to_elf64(
-                    source,
-                    filename=src_path.name,
-                    base_dir=src_dir,
-                    dep_dirs=dep_dirs,
-                    debug=eff_debug,
-                    protect=eff_protect,
-                    target="linux-x86_64",
-                )
-                win_bin = compile_to_elf64(
-                    source,
-                    filename=src_path.name,
-                    base_dir=src_dir,
-                    dep_dirs=dep_dirs,
-                    debug=eff_debug,
-                    protect=eff_protect,
-                    target="windows-x86_64",
-                )
-                lin_path.write_bytes(lin_bin)
-                lin_path.chmod(lin_path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-                win_path.write_bytes(win_bin)
-                win_path.chmod(win_path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-                if args.json:
-                    sys.stdout.write(
-                        json.dumps(
-                            {
-                                "schema_version": SCHEMA_VERSION,
-                                "ok": True,
-                                "command": "build",
-                                "source": src_path.name,
-                                "target": "all",
-                                "artifacts": [
-                                    {
-                                        "path": str(lin_path),
-                                        "target": "linux-x86_64",
-                                        "bytes": len(lin_bin),
-                                        "sha256": hashlib.sha256(lin_bin).hexdigest(),
-                                    },
-                                    {
-                                        "path": str(win_path),
-                                        "target": "windows-x86_64",
-                                        "bytes": len(win_bin),
-                                        "sha256": hashlib.sha256(win_bin).hexdigest(),
-                                    },
-                                ],
-                            },
-                            indent=2,
-                        )
-                        + "\n"
+                for tgt, dest in (("linux-x86_64", lin_path), ("windows-x86_64", win_path)):
+                    blob = compile_to_elf64(
+                        source, filename=src_path.name, base_dir=src_dir, dep_dirs=dep_dirs,
+                        debug=eff_debug, protect=eff_protect, target=tgt,
                     )
+                    dest.write_bytes(blob)
+                    dest.chmod(dest.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+                if args.json:
+                    _emit_json({
+                        "ok": True,
+                        "command": "build",
+                        "source": src_path.name,
+                        "target": "all",
+                        "artifacts": [_artifact_entry(lin_path, "linux-x86_64"), _artifact_entry(win_path, "windows-x86_64")],
+                    })
                 return 0
 
             elf = compile_to_elf64(
-                source,
-                filename=src_path.name,
-                base_dir=src_dir,
-                dep_dirs=dep_dirs,
-                debug=eff_debug,
-                protect=eff_protect,
-                target=eff_target,
+                source, filename=src_path.name, base_dir=src_dir, dep_dirs=dep_dirs,
+                debug=eff_debug, protect=eff_protect, target=eff_target,
             )
             if args.output is not None:
                 out_path: Path = args.output
@@ -859,63 +761,24 @@ def main(argv: list[str] | None = None) -> int:
             out_path.write_bytes(elf)
             out_path.chmod(out_path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
             if args.json:
-                sys.stdout.write(
-                    json.dumps(
-                        {
-                            "schema_version": SCHEMA_VERSION,
-                            "ok": True,
-                            "command": "build",
-                            "source": src_path.name,
-                            "target": eff_target,
-                            "artifacts": [
-                                {
-                                    "path": str(out_path),
-                                    "target": eff_target,
-                                    "bytes": len(elf),
-                                    "sha256": hashlib.sha256(elf).hexdigest(),
-                                }
-                            ],
-                        },
-                        indent=2,
-                    )
-                    + "\n"
-                )
+                _emit_json({
+                    "ok": True,
+                    "command": "build",
+                    "source": src_path.name,
+                    "target": eff_target,
+                    "artifacts": [_artifact_entry(out_path, eff_target)],
+                })
             return 0
 
         if args.command == "check":
             layers = compile_all_layers(source, filename=src_path.name, base_dir=src_dir, dep_dirs=dep_dirs)
-            fns = [fn["name"] for fn in layers["core4"].get("functions", []) if fn.get("node") in ("FnDef", "Core1FnDef")]
-            res_fns = [
-                fn["name"]
-                for fn in layers["core4"].get("functions", [])
-                if fn.get("node") == "FnDef"
-                and str(fn.get("return_type", "")).startswith("Result<")
-                and not fn.get("is_option_return")
-            ]
-            opt_fns = [
-                fn["name"]
-                for fn in layers["core4"].get("functions", [])
-                if fn.get("node") == "FnDef" and fn.get("is_option_return")
-            ]
+            fns, res_fns, opt_fns = _summarize_fn_layers(layers)
             simd_vec = sum(1 for d in layers["core1"].get("simd_diagnostics", []) if d.get("vectorized"))
             if args.json:
-                sys.stdout.write(
-                    json.dumps(
-                        {
-                            "schema_version": SCHEMA_VERSION,
-                            "ok": True,
-                            "success": True,
-                            "command": "check",
-                            "file": src_path.name,
-                            "functions": fns,
-                            "result_functions": res_fns,
-                            "option_functions": opt_fns,
-                            "simd_vectorized": simd_vec,
-                        },
-                        indent=2,
-                    )
-                    + "\n"
-                )
+                _emit_json({
+                    "ok": True, "success": True, "command": "check", "file": src_path.name,
+                    "functions": fns, "result_functions": res_fns, "option_functions": opt_fns, "simd_vectorized": simd_vec,
+                })
             else:
                 sys.stdout.write(f"OK {src_path.name} ({len(fns)} functions, {simd_vec} AVX2 SIMD loops)\n")
             return 0
@@ -989,72 +852,85 @@ def main(argv: list[str] | None = None) -> int:
             return 0 if all_ok else 1
 
         if args.command == "run":
+            if _use_native(args) and sys.platform == "linux":
+                repo_root = Path(__file__).resolve().parents[2]
+                native_stratac = _resolve_native_stratac(repo_root, repo_root / "compiler" / "stratac.core")
+                with tempfile.TemporaryDirectory() as tmp:
+                    exe = Path(tmp) / src_path.stem
+                    rc = subprocess.run([str(native_stratac), str(src_path), str(exe)], check=False).returncode
+                    return rc if rc != 0 else subprocess.run([str(exe)], check=False).returncode
             elf = compile_to_elf64(source, filename=src_path.name, base_dir=src_dir, dep_dirs=dep_dirs)
             with tempfile.TemporaryDirectory() as tmp:
                 exe = Path(tmp) / src_path.stem
                 exe.write_bytes(elf)
                 exe.chmod(0o755)
-                proc = subprocess.run([str(exe)], check=False)
-                return proc.returncode
+                return subprocess.run([str(exe)], check=False).returncode
 
         if args.command == "test":
+            if _use_native(args) and sys.platform == "linux":
+                repo_root = Path(__file__).resolve().parents[2]
+                native_stratac = _resolve_native_stratac(repo_root, repo_root / "compiler" / "stratac.core")
+                with tempfile.TemporaryDirectory() as tmp:
+                    exe = Path(tmp) / f"{src_path.stem}_test"
+                    rc = subprocess.run([str(native_stratac), "--test", str(src_path), str(exe)], check=False).returncode
+                    if rc != 0:
+                        return rc
+                    proc = subprocess.run([str(exe)], capture_output=bool(args.json), text=bool(args.json), check=False)
+                    if args.json:
+                        lines = [ln for ln in (proc.stdout or "").splitlines() if ln.strip()]
+                        _emit_json({
+                            "ok": proc.returncode == 0,
+                            "command": "test",
+                            "file": src_path.name,
+                            "tests": {
+                                "passed": sum(1 for ln in lines if ln.startswith("PASS ")),
+                                "failed": sum(1 for ln in lines if ln.startswith("FAIL ")),
+                                "exit_code": proc.returncode,
+                                "output": lines,
+                            },
+                            "mutations": [],
+                        })
+                    return proc.returncode
             test_src = inject_doctests(source)
             elf = compile_to_elf64(test_src, filename=src_path.name, base_dir=src_dir, dep_dirs=dep_dirs, test_mode=True)
             with tempfile.TemporaryDirectory() as tmp:
                 exe = Path(tmp) / f"{src_path.stem}_test"
                 exe.write_bytes(elf)
                 exe.chmod(0o755)
-                if args.json:
-                    proc = subprocess.run([str(exe)], capture_output=True, text=True, check=False)
-                else:
-                    proc = subprocess.run([str(exe)], check=False)
+                proc = subprocess.run([str(exe)], capture_output=bool(args.json), text=bool(args.json), check=False)
                 if proc.returncode != 0:
                     if args.json:
                         lines = [ln for ln in (proc.stdout or "").splitlines() if ln.strip()]
-                        sys.stdout.write(
-                            json.dumps(
-                                {
-                                    "schema_version": SCHEMA_VERSION,
-                                    "ok": False,
-                                    "command": "test",
-                                    "file": src_path.name,
-                                    "tests": {
-                                        "passed": sum(1 for ln in lines if ln.startswith("PASS ")),
-                                        "failed": sum(1 for ln in lines if ln.startswith("FAIL ")),
-                                        "exit_code": proc.returncode,
-                                        "output": lines,
-                                    },
-                                    "mutations": [],
-                                },
-                                indent=2,
-                            )
-                            + "\n"
-                        )
+                        _emit_json({
+                            "ok": False,
+                            "command": "test",
+                            "file": src_path.name,
+                            "tests": {
+                                "passed": sum(1 for ln in lines if ln.startswith("PASS ")),
+                                "failed": sum(1 for ln in lines if ln.startswith("FAIL ")),
+                                "exit_code": proc.returncode,
+                                "output": lines,
+                            },
+                            "mutations": [],
+                        })
                     return proc.returncode
             # Automatically enforce language-level @mutate / @mutate(N) contracts!
             mut_results = run_annotated_mutations(test_src, filename=src_path.name, base_dir=src_dir)
             mut_ok = all(mr["passed"] for mr in mut_results)
             if args.json:
                 lines = [ln for ln in (proc.stdout or "").splitlines() if ln.strip()]
-                sys.stdout.write(
-                    json.dumps(
-                        {
-                            "schema_version": SCHEMA_VERSION,
-                            "ok": mut_ok,
-                            "command": "test",
-                            "file": src_path.name,
-                            "tests": {
-                                "passed": sum(1 for ln in lines if ln.startswith("PASS ")),
-                                "failed": sum(1 for ln in lines if ln.startswith("FAIL ")),
-                                "exit_code": 0,
-                                "output": lines,
-                            },
-                            "mutations": mut_results,
-                        },
-                        indent=2,
-                    )
-                    + "\n"
-                )
+                _emit_json({
+                    "ok": mut_ok,
+                    "command": "test",
+                    "file": src_path.name,
+                    "tests": {
+                        "passed": sum(1 for ln in lines if ln.startswith("PASS ")),
+                        "failed": sum(1 for ln in lines if ln.startswith("FAIL ")),
+                        "exit_code": 0,
+                        "output": lines,
+                    },
+                    "mutations": mut_results,
+                })
                 return 0 if mut_ok else 1
             for mr in mut_results:
                 status = "PASS" if mr["passed"] else "FAIL"
@@ -1072,43 +948,16 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.command == "mutate":
             try:
-                report = run_mutation_testing(
-                    source,
-                    filename=src_path.name,
-                    base_dir=src_dir,
-                    max_mutants=args.max_mutants,
-                )
+                report = run_mutation_testing(source, filename=src_path.name, base_dir=src_dir, max_mutants=args.max_mutants)
             except ValueError as err:
-                if args.json:
-                    sys.stdout.write(
-                        json.dumps(
-                            {
-                                "schema_version": SCHEMA_VERSION,
-                                "ok": False,
-                                "success": False,
-                                "command": "mutate",
-                                "error": str(err),
-                            },
-                            indent=2,
-                        )
-                        + "\n"
-                    )
-                else:
-                    sys.stderr.write(f"error: {err}\n")
-                return 1
+                return _emit_err(args, "mutate", str(err), extra={"success": False})
             eff_min_score = (
                 args.min_score
                 if args.min_score is not None
                 else (active_project.min_mutate_score if active_project else 0.0)
             )
             if args.json:
-                json_report = {
-                    "schema_version": SCHEMA_VERSION,
-                    "ok": report["mutation_score"] >= eff_min_score,
-                    "command": "mutate",
-                    **report,
-                }
-                sys.stdout.write(json.dumps(json_report, indent=2) + "\n")
+                _emit_json({"ok": report["mutation_score"] >= eff_min_score, "command": "mutate", **report})
             else:
                 sys.stdout.write(f"=== STRATA MUTATION REPORT: {report['file']} ===\n")
                 sys.stdout.write(
@@ -1130,25 +979,13 @@ def main(argv: list[str] | None = None) -> int:
                 exe = Path(tmp) / f"{src_path.stem}_bench"
                 exe.write_bytes(elf)
                 exe.chmod(0o755)
+                proc = subprocess.run([str(exe)], capture_output=bool(args.json), text=bool(args.json), check=False)
                 if args.json:
-                    proc = subprocess.run([str(exe)], capture_output=True, text=True, check=False)
                     lines = [ln for ln in (proc.stdout or "").splitlines() if ln.strip()]
-                    sys.stdout.write(
-                        json.dumps(
-                            {
-                                "schema_version": SCHEMA_VERSION,
-                                "ok": proc.returncode == 0,
-                                "command": "bench",
-                                "file": src_path.name,
-                                "exit_code": proc.returncode,
-                                "output": lines,
-                            },
-                            indent=2,
-                        )
-                        + "\n"
-                    )
-                    return proc.returncode
-                proc = subprocess.run([str(exe)], check=False)
+                    _emit_json({
+                        "ok": proc.returncode == 0, "command": "bench", "file": src_path.name,
+                        "exit_code": proc.returncode, "output": lines,
+                    })
                 return proc.returncode
 
         if args.command == "doc":
@@ -1162,43 +999,15 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "xray":
             layers = compile_all_layers(source, filename=src_path.name, base_dir=src_dir, dep_dirs=dep_dirs)
             if args.json:
-                fns = [fn["name"] for fn in layers["core4"].get("functions", []) if fn.get("node") in ("FnDef", "Core1FnDef")]
-                res_fns = [
-                    fn["name"]
-                    for fn in layers["core4"].get("functions", [])
-                    if fn.get("node") == "FnDef"
-                    and str(fn.get("return_type", "")).startswith("Result<")
-                    and not fn.get("is_option_return")
-                ]
-                opt_fns = [
-                    fn["name"]
-                    for fn in layers["core4"].get("functions", [])
-                    if fn.get("node") == "FnDef" and fn.get("is_option_return")
-                ]
-                simd_diags = layers["core1"].get("simd_diagnostics", [])
+                fns, res_fns, opt_fns = _summarize_fn_layers(layers)
                 selected = [args.layer] if args.layer else ["core4", "core3", "core2", "core1", "core0"]
-                sys.stdout.write(
-                    json.dumps(
-                        {
-                            "schema_version": SCHEMA_VERSION,
-                            "ok": True,
-                            "command": "xray",
-                            "file": src_path.name,
-                            "functions": fns,
-                            "result_functions": res_fns,
-                            "option_functions": opt_fns,
-                            "simd_diagnostics": simd_diags,
-                            "layers": selected,
-                        },
-                        indent=2,
-                    )
-                    + "\n"
-                )
+                _emit_json({
+                    "ok": True, "command": "xray", "file": src_path.name,
+                    "functions": fns, "result_functions": res_fns, "option_functions": opt_fns,
+                    "simd_diagnostics": layers["core1"].get("simd_diagnostics", []), "layers": selected,
+                })
                 return 0
-            if args.layer:
-                sys.stdout.write(render_layer(layers[args.layer]) + "\n")
-            else:
-                sys.stdout.write(render_xray_all(layers))
+            sys.stdout.write((render_layer(layers[args.layer]) + "\n") if args.layer else render_xray_all(layers))
             return 0
 
         if args.command == "ir":
