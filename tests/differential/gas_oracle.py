@@ -75,12 +75,30 @@ def core1_to_gas(core1_ir: dict[str, Any]) -> str:
             lines.append("  ret")
         elif kind == "ShlImm":
             lines.append(f"  shlq ${inst['imm']}, %{inst['dst']}")
+        elif kind == "SarImm":
+            lines.append(f"  sarq ${inst['imm']}, %{inst['dst']}")
         elif kind == "LoadMem64":
             lines.append(f"  movq (%{inst['addr']}), %{inst['dst']}")
+        elif kind == "LoadMem64Idx":
+            disp = inst.get("disp", 0)
+            off = f"{disp}" if disp else ""
+            lines.append(f"  movq {off}(%{inst['base']}, %{inst['index']}, 8), %{inst['dst']}")
         elif kind == "LoadMemByte":
             lines.append(f"  movzbq (%{inst['addr']}), %{inst['dst']}")
         elif kind == "StoreMem64":
             lines.append(f"  movq %{inst['src']}, (%{inst['addr']})")
+        elif kind == "StoreMem64Idx":
+            disp = inst.get("disp", 0)
+            off = f"{disp}" if disp else ""
+            lines.append(f"  movq %{inst['src']}, {off}(%{inst['base']}, %{inst['index']}, 8)")
+        elif kind == "AddMem64Idx":
+            disp = inst.get("disp", 0)
+            off = f"{disp}" if disp else ""
+            lines.append(f"  addq %{inst['src']}, {off}(%{inst['base']}, %{inst['index']}, 8)")
+        elif kind == "Lea2xImm":
+            disp = inst.get("disp", 0)
+            off = f"{disp}" if disp else ""
+            lines.append(f"  leaq {off}(%{inst['src']}, %{inst['src']}, 1), %{inst['dst']}")
         elif kind == "StoreByte":
             low8 = {"rax": "al", "rcx": "cl", "rdx": "dl", "rbx": "bl"}.get(inst["src"], f"{inst['src']}b")
             lines.append(f"  movb %{low8}, (%{inst['addr']})")
@@ -90,6 +108,12 @@ def core1_to_gas(core1_ir: dict[str, Any]) -> str:
             lines.append(f"  subq ${inst['imm']}, %{inst['dst']}")
         elif kind == "CmpImm":
             lines.append(f"  cmpq ${inst['imm']}, %{inst['dst']}")
+        elif kind == "AndImm":
+            lines.append(f"  andq ${inst['imm']}, %{inst['dst']}")
+        elif kind == "OrImm":
+            lines.append(f"  orq ${inst['imm']}, %{inst['dst']}")
+        elif kind == "XorImm":
+            lines.append(f"  xorq ${inst['imm']}, %{inst['dst']}")
         elif kind == "Avx2ZeroYmm0":
             lines.append("  vpxor %ymm0, %ymm0, %ymm0")
         elif kind == "Avx2LoadYmm":

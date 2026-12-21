@@ -8,12 +8,18 @@ from strata.backend.x86_64 import (
     JMP_REL32_SIZE,
     LEA_RIP_SIZE,
     encode_add_imm8,
+    encode_add_mem64_idx,
     encode_add_reg,
+    encode_alu_imm,
+    encode_and_imm,
     encode_and_reg,
+    encode_or_imm,
     encode_or_reg,
+    encode_xor_imm,
     encode_xor_reg,
     encode_shl_cl,
     encode_sar_cl,
+    encode_sar_imm,
     encode_avx2_add_ymm0,
     encode_avx2_broadcast_ymm2,
     encode_avx2_cmp_ymm,
@@ -35,7 +41,9 @@ from strata.backend.x86_64 import (
     encode_jcc_rel32,
     encode_jmp_rel32,
     encode_lea_rip,
+    encode_lea_scale2_disp,
     encode_load_frame64,
+    encode_load_mem64_idx,
     encode_lock_cmpxchg_mem64,
     encode_lock_xadd_mem64,
     encode_mfence,
@@ -53,6 +61,7 @@ from strata.backend.x86_64 import (
     encode_store_byte,
     encode_store_frame64,
     encode_store_mem64,
+    encode_store_mem64_idx,
     encode_store_rsp_zero,
     encode_sub_imm8,
     encode_sub_reg,
@@ -116,12 +125,22 @@ def _inst_size(inst: dict[str, Any]) -> int:
         return len(encode_ret())
     if kind == "ShlImm":
         return len(encode_shl_imm(inst["dst"], inst["imm"]))
+    if kind == "SarImm":
+        return len(encode_sar_imm(inst["dst"], inst["imm"]))
     if kind == "LoadMem64":
         return len(encode_load_mem64(inst["dst"], inst["addr"]))
+    if kind == "LoadMem64Idx":
+        return len(encode_load_mem64_idx(inst["dst"], inst["base"], inst["index"], inst.get("disp", 0)))
     if kind == "LoadMemByte":
         return len(encode_load_mem_byte(inst["dst"], inst["addr"]))
     if kind == "StoreMem64":
         return len(encode_store_mem64(inst["addr"], inst["src"]))
+    if kind == "StoreMem64Idx":
+        return len(encode_store_mem64_idx(inst["base"], inst["index"], inst["src"], inst.get("disp", 0)))
+    if kind == "AddMem64Idx":
+        return len(encode_add_mem64_idx(inst["base"], inst["index"], inst["src"], inst.get("disp", 0)))
+    if kind == "Lea2xImm":
+        return len(encode_lea_scale2_disp(inst["dst"], inst["src"], inst.get("disp", 0)))
     if kind == "LockXaddMem64":
         return len(encode_lock_xadd_mem64(inst["addr"], inst["reg"]))
     if kind == "LockCmpxchgMem64":
@@ -133,11 +152,17 @@ def _inst_size(inst: dict[str, Any]) -> int:
     if kind == "StoreByte":
         return len(encode_store_byte(inst["addr"], inst["src"]))
     if kind == "AddImm":
-        return len(encode_add_imm8(inst["dst"], inst["imm"]))
+        return len(encode_alu_imm(0, inst["dst"], inst["imm"]))
     if kind == "SubImm":
-        return len(encode_sub_imm8(inst["dst"], inst["imm"]))
+        return len(encode_alu_imm(5, inst["dst"], inst["imm"]))
     if kind == "CmpImm":
-        return len(encode_cmp_imm8(inst["dst"], inst["imm"]))
+        return len(encode_alu_imm(7, inst["dst"], inst["imm"]))
+    if kind == "AndImm":
+        return len(encode_and_imm(inst["dst"], inst["imm"]))
+    if kind == "OrImm":
+        return len(encode_or_imm(inst["dst"], inst["imm"]))
+    if kind == "XorImm":
+        return len(encode_xor_imm(inst["dst"], inst["imm"]))
     if kind == "Avx2ZeroYmm0":
         return len(encode_avx2_zero_ymm0())
     if kind == "Avx2LoadYmm":
@@ -308,15 +333,34 @@ def lower(ir: dict[str, Any], *, target: str = "linux-x86_64") -> dict[str, Any]
         elif kind == "ShlImm":
             raw = encode_shl_imm(inst["dst"], inst["imm"])
             mnemonic = f"shl {inst['dst']}, {inst['imm']}"
+        elif kind == "SarImm":
+            raw = encode_sar_imm(inst["dst"], inst["imm"])
+            mnemonic = f"sar {inst['dst']}, {inst['imm']}"
         elif kind == "LoadMem64":
             raw = encode_load_mem64(inst["dst"], inst["addr"])
             mnemonic = f"mov {inst['dst']}, [{inst['addr']}]"
+        elif kind == "LoadMem64Idx":
+            disp = inst.get("disp", 0)
+            raw = encode_load_mem64_idx(inst["dst"], inst["base"], inst["index"], disp)
+            mnemonic = f"mov {inst['dst']}, [{inst['base']} + {inst['index']}*8 + {disp}]"
         elif kind == "LoadMemByte":
             raw = encode_load_mem_byte(inst["dst"], inst["addr"])
             mnemonic = f"movzbq {inst['dst']}, byte [{inst['addr']}]"
         elif kind == "StoreMem64":
             raw = encode_store_mem64(inst["addr"], inst["src"])
             mnemonic = f"mov [{inst['addr']}], {inst['src']}"
+        elif kind == "StoreMem64Idx":
+            disp = inst.get("disp", 0)
+            raw = encode_store_mem64_idx(inst["base"], inst["index"], inst["src"], disp)
+            mnemonic = f"mov [{inst['base']} + {inst['index']}*8 + {disp}], {inst['src']}"
+        elif kind == "AddMem64Idx":
+            disp = inst.get("disp", 0)
+            raw = encode_add_mem64_idx(inst["base"], inst["index"], inst["src"], disp)
+            mnemonic = f"add [{inst['base']} + {inst['index']}*8 + {disp}], {inst['src']}"
+        elif kind == "Lea2xImm":
+            disp = inst.get("disp", 0)
+            raw = encode_lea_scale2_disp(inst["dst"], inst["src"], disp)
+            mnemonic = f"lea {inst['dst']}, [{inst['src']} + {inst['src']} + {disp}]"
         elif kind == "LockXaddMem64":
             raw = encode_lock_xadd_mem64(inst["addr"], inst["reg"])
             mnemonic = f"lock xadd [{inst['addr']}], {inst['reg']}"
@@ -333,14 +377,23 @@ def lower(ir: dict[str, Any], *, target: str = "linux-x86_64") -> dict[str, Any]
             raw = encode_store_byte(inst["addr"], inst["src"])
             mnemonic = f"mov byte [{inst['addr']}], {inst['src']}l"
         elif kind == "AddImm":
-            raw = encode_add_imm8(inst["dst"], inst["imm"])
+            raw = encode_alu_imm(0, inst["dst"], inst["imm"])
             mnemonic = f"add {inst['dst']}, {inst['imm']}"
         elif kind == "SubImm":
-            raw = encode_sub_imm8(inst["dst"], inst["imm"])
+            raw = encode_alu_imm(5, inst["dst"], inst["imm"])
             mnemonic = f"sub {inst['dst']}, {inst['imm']}"
         elif kind == "CmpImm":
-            raw = encode_cmp_imm8(inst["dst"], inst["imm"])
+            raw = encode_alu_imm(7, inst["dst"], inst["imm"])
             mnemonic = f"cmp {inst['dst']}, {inst['imm']}"
+        elif kind == "AndImm":
+            raw = encode_and_imm(inst["dst"], inst["imm"])
+            mnemonic = f"and {inst['dst']}, {inst['imm']}"
+        elif kind == "OrImm":
+            raw = encode_or_imm(inst["dst"], inst["imm"])
+            mnemonic = f"or {inst['dst']}, {inst['imm']}"
+        elif kind == "XorImm":
+            raw = encode_xor_imm(inst["dst"], inst["imm"])
+            mnemonic = f"xor {inst['dst']}, {inst['imm']}"
         elif kind == "Avx2ZeroYmm0":
             raw = encode_avx2_zero_ymm0()
             mnemonic = "vpxor ymm0, ymm0, ymm0"

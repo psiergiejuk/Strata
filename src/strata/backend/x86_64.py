@@ -77,8 +77,8 @@ def format_lea_rip_mnemonic(dst: str, disp32: int) -> str:
     return f"lea {dst}, [rip - {-disp32}]"
 
 
-def _rex(w: bool = True, r: bool = False, b: bool = False) -> int:
-    return 0x40 | (0x08 if w else 0) | (0x04 if r else 0) | (0x01 if b else 0)
+def _rex(w: bool = True, r: bool = False, x: bool = False, b: bool = False) -> int:
+    return 0x40 | (0x08 if w else 0) | (0x04 if r else 0) | (0x02 if x else 0) | (0x01 if b else 0)
 
 
 def _encode_rm_r(opcode: int, dst: str, src: str) -> bytes:
@@ -202,13 +202,107 @@ def encode_ret() -> bytes:
 
 
 def encode_shl_imm(dst: str, imm8: int) -> bytes:
-    """Encode 64-bit `shl dst, imm8` (REX c1 /4 ib)."""
+    """Encode 64-bit `shl dst, imm8` (REX d1 /4 for 1, REX c1 /4 ib otherwise)."""
     if not (0 <= imm8 <= 63):
         raise ValueError(f"Shift count {imm8} out of range 0..63")
     dst_code, dst_ext, _ = _reg_info(dst)
     rex = _rex(w=True, b=dst_ext)
     modrm = 0xE0 | dst_code
+    if imm8 == 1:
+        return bytes([rex, 0xD1, modrm])
     return bytes([rex, 0xC1, modrm, imm8])
+
+
+def encode_sar_imm(dst: str, imm8: int) -> bytes:
+    """Encode 64-bit `sar dst, imm8` (REX d1 /7 for 1, REX c1 /7 ib otherwise)."""
+    if not (0 <= imm8 <= 63):
+        raise ValueError(f"Shift count {imm8} out of range 0..63")
+    dst_code, dst_ext, _ = _reg_info(dst)
+    rex = _rex(w=True, b=dst_ext)
+    modrm = 0xF8 | dst_code
+    if imm8 == 1:
+        return bytes([rex, 0xD1, modrm])
+    return bytes([rex, 0xC1, modrm, imm8])
+
+
+def encode_alu_imm(ext: int, dst: str, imm: int) -> bytes:
+    """Encode 64-bit ALU reg, imm (REX 83 /ext ib for imm8, REX 81 /ext id for imm32)."""
+    dst_code, dst_ext, _ = _reg_info(dst)
+    rex = _rex(w=True, b=dst_ext)
+    modrm = 0xC0 | ((ext & 7) << 3) | dst_code
+    if -128 <= imm <= 127:
+        return bytes([rex, 0x83, modrm]) + struct.pack("<b", imm)
+    if -(1 << 31) <= imm < (1 << 31):
+        return bytes([rex, 0x81, modrm]) + struct.pack("<i", imm)
+    raise ValueError(f"ALU immediate {imm} out of signed 32-bit range")
+
+
+def encode_and_imm(dst: str, imm: int) -> bytes:
+    return encode_alu_imm(4, dst, imm)
+
+
+def encode_or_imm(dst: str, imm: int) -> bytes:
+    return encode_alu_imm(1, dst, imm)
+
+
+def encode_xor_imm(dst: str, imm: int) -> bytes:
+    return encode_alu_imm(6, dst, imm)
+
+
+def _encode_mem64_sib(opcode: int, reg: str, base: str, index: str, disp: int = 0) -> bytes:
+    """Encode 64-bit mem op with `[base + index*8 + disp]` SIB addressing."""
+    if index == "rsp":
+        raise ValueError("rsp cannot be used as an x86-64 SIB index register")
+    if not (-(1 << 31) <= disp < (1 << 31)):
+        raise ValueError(f"SIB displacement {disp} out of signed 32-bit range")
+    reg_code, reg_ext, _ = _reg_info(reg)
+    base_code, base_ext, _ = _reg_info(base)
+    idx_code, idx_ext, _ = _reg_info(index)
+    rex = _rex(w=True, r=reg_ext, x=idx_ext, b=base_ext)
+    sib = (0b11 << 6) | (idx_code << 3) | base_code
+    if disp == 0 and base_code != 5:
+        modrm = (reg_code << 3) | 4
+        return bytes([rex, opcode, modrm, sib])
+    if -128 <= disp <= 127:
+        modrm = 0x40 | (reg_code << 3) | 4
+        return bytes([rex, opcode, modrm, sib]) + struct.pack("<b", disp)
+    modrm = 0x80 | (reg_code << 3) | 4
+    return bytes([rex, opcode, modrm, sib]) + struct.pack("<i", disp)
+
+
+def encode_load_mem64_idx(dst: str, base: str, index: str, disp: int = 0) -> bytes:
+    """Encode `mov dst, [base + index*8 + disp]`."""
+    return _encode_mem64_sib(0x8B, dst, base, index, disp)
+
+
+def encode_store_mem64_idx(base: str, index: str, src: str, disp: int = 0) -> bytes:
+    """Encode `mov [base + index*8 + disp], src`."""
+    return _encode_mem64_sib(0x89, src, base, index, disp)
+
+
+def encode_add_mem64_idx(base: str, index: str, src: str, disp: int = 0) -> bytes:
+    """Encode `add [base + index*8 + disp], src`."""
+    return _encode_mem64_sib(0x01, src, base, index, disp)
+
+
+def encode_lea_scale2_disp(dst: str, src: str, disp: int = 0) -> bytes:
+    """Encode `lea dst, [src + src*1 + disp]` (computes src*2 + disp in 1 instruction)."""
+    if src == "rsp":
+        raise ValueError("rsp cannot be used as an x86-64 SIB index register")
+    if not (-(1 << 31) <= disp < (1 << 31)):
+        raise ValueError(f"LEA displacement {disp} out of signed 32-bit range")
+    dst_code, dst_ext, _ = _reg_info(dst)
+    src_code, src_ext, _ = _reg_info(src)
+    rex = _rex(w=True, r=dst_ext, x=src_ext, b=src_ext)
+    sib = (src_code << 3) | src_code
+    if disp == 0 and src_code != 5:
+        modrm = (dst_code << 3) | 4
+        return bytes([rex, 0x8D, modrm, sib])
+    if -128 <= disp <= 127:
+        modrm = 0x40 | (dst_code << 3) | 4
+        return bytes([rex, 0x8D, modrm, sib]) + struct.pack("<b", disp)
+    modrm = 0x80 | (dst_code << 3) | 4
+    return bytes([rex, 0x8D, modrm, sib]) + struct.pack("<i", disp)
 
 
 def encode_and_reg(dst: str, src: str) -> bytes:
