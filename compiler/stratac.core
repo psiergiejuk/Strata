@@ -14,6 +14,7 @@ buf in_dir[512]
 buf modbuf[131072]
 buf repl_ch[8]
 buf rnames[8192]
+buf g_opt_log_path[256]
 
 # Named global compiler state (zero-initialized in rwdata)
 var g_src_len, g_tok_cnt, g_tok_i, g_code_len, g_ro_len, g_var_cnt, g_push_pos: i64
@@ -26,6 +27,7 @@ var g_defer_last_sl, g_mclone_cnt, g_is_clone, g_clone_off, g_tgt_skip, g_repl_e
 var g_rv_cnt, g_rn_len, g_repl_code_p, g_repl_vars_p, g_repl_avar, g_repl_aop: i64
 var g_cur_mod, g_mod_cnt, g_req_mod, g_fn_ret_sl, g_protect, g_gvar_cnt, g_check_mode, g_err_cnt: i64
 var g_bench_mode, g_bt0_slot, g_bcnt_slot: i64
+var g_opt_log_any, g_opt_log_plen, g_opt_log_lvl, g_opt_log_cmd, g_opt_log_fmt, g_opt_log_size, g_log_cfg_p1: i64
 
 # Named global i64 scalars (`var name: i64 [= init]`)
 table gvars[256] {
@@ -2383,6 +2385,43 @@ fn parse_import_stmt() {
     g_cur_mod = saved_mod_id
     g_tgt_skip = saved_tskip
     g_tok_i = saved_tidx
+
+    # Optional compile-time std.log config call: emit ONCE right after std.log buffers are mapped.
+    if g_opt_log_any == 1 and g_log_cfg_p1 == 0 {
+        f_lc = 0
+        fc_lc = g_fn_cnt
+        loop f_lc < fc_lc {
+            fs0 = fns.start[f_lc]
+            fl0 = fns.length[f_lc]
+            if fl0 == 14 and src[fs0] == 95 and src[fs0 + 1] == 108 and src[fs0 + 2] == 111 and src[fs0 + 3] == 103 and src[fs0 + 4] == 95 and src[fs0 + 5] == 99 and src[fs0 + 6] == 102 and src[fs0 + 7] == 103 and src[fs0 + 8] == 95 and src[fs0 + 9] == 97 and src[fs0 + 10] == 112 and src[fs0 + 11] == 112 and src[fs0 + 12] == 108 and src[fs0 + 13] == 121 {
+                ro_lp = g_ro_len
+                for lpi in 0..g_opt_log_plen {
+                    rodata[ro_lp + lpi] = g_opt_log_path[lpi]
+                }
+                rodata[ro_lp + g_opt_log_plen] = 0
+                g_ro_len = ro_lp + g_opt_log_plen + 1
+                emit_hex("488D05")
+                add_ro_reloc(ro_lp)
+                emit_u8(0x50)
+                emit_hu32("48C7C0", g_opt_log_plen)
+                emit_u8(0x50)
+                emit_hu32("48C7C0", g_opt_log_lvl)
+                emit_u8(0x50)
+                emit_hu32("48C7C0", g_opt_log_cmd)
+                emit_u8(0x50)
+                emit_hu32("48C7C0", g_opt_log_fmt)
+                emit_u8(0x50)
+                emit_hu32("48C7C0", g_opt_log_size)
+                emit_u8(0x50)
+                emit_u8(0xE8)
+                g_log_cfg_p1 = g_code_len + 1
+                emit_u32(0)
+                emit_hu32("4881C4", 48)
+                break
+            }
+            f_lc += 1
+        }
+    }
 }
 
 fn parse_match_stmt() {
@@ -4620,6 +4659,21 @@ fn compile_program() {
         }
         c += 1
     }
+
+    # Patch optional compile-time std.log config call (emitted only when std.log was imported).
+    if g_log_cfg_p1 > 0 {
+        lp_pos = g_log_cfg_p1 - 1
+        f = 0
+        loop f < fc {
+            fs0 = fns.start[f]
+            fl0 = fns.length[f]
+            if fl0 == 14 and src[fs0] == 95 and src[fs0 + 1] == 108 and src[fs0 + 2] == 111 and src[fs0 + 3] == 103 and src[fs0 + 4] == 95 and src[fs0 + 5] == 99 and src[fs0 + 6] == 102 and src[fs0 + 7] == 103 and src[fs0 + 8] == 95 and src[fs0 + 9] == 97 and src[fs0 + 10] == 112 and src[fs0 + 11] == 112 and src[fs0 + 12] == 108 and src[fs0 + 13] == 121 {
+                patch_rel32(lp_pos, fns.code_off[f])
+                break
+            }
+            f += 1
+        }
+    }
 }
 
 # --- Standalone Linux ELF64 Emitter (Strict W^X: R+X code + R+W globals) ---
@@ -5468,8 +5522,46 @@ if os.argc() >= 2 {
     }
 }
 
+fn parse_log_lvl_arg(s: []u8, off: i64) -> i64 {
+    n = s.len - off
+    if n == 5 and s[off] == 100 and s[off + 1] == 101 and s[off + 2] == 98 and s[off + 3] == 117 and s[off + 4] == 103 { return 0 }
+    if n == 4 and s[off] == 105 and s[off + 1] == 110 and s[off + 2] == 102 and s[off + 3] == 111 { return 1 }
+    if n == 4 and s[off] == 119 and s[off + 1] == 97 and s[off + 2] == 114 and s[off + 3] == 110 { return 2 }
+    if n == 5 and s[off] == 101 and s[off + 1] == 114 and s[off + 2] == 114 and s[off + 3] == 111 and s[off + 4] == 114 { return 3 }
+    if n == 3 and s[off] == 111 and s[off + 1] == 102 and s[off + 2] == 102 { return 4 }
+    return -1
+}
+
+fn parse_log_fmt_arg(s: []u8, off: i64) -> i64 {
+    n = s.len - off
+    if n == 4 and s[off] == 106 and s[off + 1] == 115 and s[off + 2] == 111 and s[off + 3] == 110 { return 0 }
+    if n == 4 and s[off] == 116 and s[off + 1] == 101 and s[off + 2] == 120 and s[off + 3] == 116 { return 1 }
+    if n == 6 and s[off] == 115 and s[off + 1] == 121 and s[off + 2] == 115 and s[off + 3] == 108 and s[off + 4] == 111 and s[off + 5] == 103 { return 2 }
+    return -1
+}
+
+fn parse_log_size_arg(s: []u8, off: i64) -> i64 {
+    val = 0
+    i = off
+    loop i < s.len {
+        c = s[i]
+        if c >= 48 and c <= 57 {
+            val = val * 10 + (c - 48)
+        } else {
+            if c == 107 or c == 75 { return val * 1024 }
+            if c == 109 or c == 77 { return val * 1048576 }
+            return -1
+        }
+        i += 1
+    }
+    return val
+}
+
+g_opt_log_cmd = -1
+g_opt_log_size = 65536
+
 if os.argc() < 2 {
-    print("Usage: stratac [--repl | --check | --test | --bench | --xray | -g | --windows | --json | --protect | --target linux-x86_64|windows-x86_64] <input.core> [output_bin]")
+    print("Usage: stratac [--repl | --check | --test | --bench | --xray | -g | --windows | --json | --protect | --target linux-x86_64|windows-x86_64 | --log-path=... | --log-level=... | --log-cmd=... | --log-size=... | --log-format=...] <input.core> [output_bin]")
     exit(1)
 }
 
@@ -5478,7 +5570,45 @@ argc_n = os.argc()
 loop ai < argc_n {
     fl = os.argv(ai)
     if fl.len == 0 or fl[0] != 45 { break }
-    if fl.len == 2 and fl[1] == 103 {
+    if fl.len >= 11 and fl[1] == 45 and fl[2] == 108 and fl[3] == 111 and fl[4] == 103 and fl[5] == 45 and fl[6] == 112 and fl[7] == 97 and fl[8] == 116 and fl[9] == 104 and fl[10] == 61 {
+        pn = fl.len - 11
+        if pn > 255 { pn = 255 }
+        for lpi in 0..pn { g_opt_log_path[lpi] = fl[11 + lpi] }
+        g_opt_log_plen = pn
+        g_opt_log_any = 1
+    } else if fl.len >= 12 and fl[1] == 45 and fl[2] == 108 and fl[3] == 111 and fl[4] == 103 and fl[5] == 45 and fl[6] == 108 and fl[7] == 101 and fl[8] == 118 and fl[9] == 101 and fl[10] == 108 and fl[11] == 61 {
+        lv = parse_log_lvl_arg(fl, 12)
+        if lv < 0 {
+            print("stratac: invalid --log-level (expected debug|info|warn|error|off)")
+            exit(2)
+        }
+        g_opt_log_lvl = lv
+        g_opt_log_any = 1
+    } else if fl.len >= 10 and fl[1] == 45 and fl[2] == 108 and fl[3] == 111 and fl[4] == 103 and fl[5] == 45 and fl[6] == 99 and fl[7] == 109 and fl[8] == 100 and fl[9] == 61 {
+        cv = parse_log_lvl_arg(fl, 10)
+        if cv < 0 {
+            print("stratac: invalid --log-cmd (expected debug|info|warn|error|off)")
+            exit(2)
+        }
+        g_opt_log_cmd = cv
+        g_opt_log_any = 1
+    } else if fl.len >= 11 and fl[1] == 45 and fl[2] == 108 and fl[3] == 111 and fl[4] == 103 and fl[5] == 45 and fl[6] == 115 and fl[7] == 105 and fl[8] == 122 and fl[9] == 101 and fl[10] == 61 {
+        sv = parse_log_size_arg(fl, 11)
+        if sv <= 0 {
+            print("stratac: invalid --log-size (expected e.g. 16k|64k|256k|1m)")
+            exit(2)
+        }
+        g_opt_log_size = sv
+        g_opt_log_any = 1
+    } else if fl.len >= 13 and fl[1] == 45 and fl[2] == 108 and fl[3] == 111 and fl[4] == 103 and fl[5] == 45 and fl[6] == 102 and fl[7] == 111 and fl[8] == 114 and fl[9] == 109 and fl[10] == 97 and fl[11] == 116 and fl[12] == 61 {
+        fv = parse_log_fmt_arg(fl, 13)
+        if fv < 0 {
+            print("stratac: invalid --log-format (expected json|text|syslog)")
+            exit(2)
+        }
+        g_opt_log_fmt = fv
+        g_opt_log_any = 1
+    } else if fl.len == 2 and fl[1] == 103 {
         g_bounds_chk = 1
     } else if fl.len == 7 and fl[1] == 45 and fl[2] == 99 and fl[3] == 104 and fl[4] == 101 and fl[5] == 99 and fl[6] == 107 {
         g_check_mode = 1

@@ -83,15 +83,15 @@ def test_std_log_flight_recorder_and_json_dump(tmp_path: Path):
         "log.test_end(1)\n"  # PASS: silent!
         "assert_cnt = log.count()\n"
         "log.test_begin()\n"
-        'log.info("step 1")\n'
+        'log.info("step \\"1\\"\\tline")\n'
         'log.error_i64("got", 522)\n'
-        "log.test_end(0)\n"  # FAIL: auto-dump to stderr!
-        "log.set_json(1)\n"
+        "log.test_end(0)\n"  # FAIL: auto-dump JSONL by default to stderr!
+        "log.set_format(1)\n"
         "log.test_begin()\n"
-        'log.info_i64("json_val", -42)\n'
+        'log.error_i64("txt_val", -42)\n'
         "log.test_end(0)\n"
         "# Wrap-around ring buffer test (135 events -> count=128, dropped=7)\n"
-        "log.set_json(0)\n"
+        "log.set_format(0)\n"
         "log.test_begin()\n"
         "i = 0\n"
         'loop i < 135 { log.info_i64("ev", i)\n i += 1 }\n'
@@ -107,19 +107,223 @@ def test_std_log_flight_recorder_and_json_dump(tmp_path: Path):
     assert r2.stdout.splitlines() == ["0", "128", "7"]
     assert "boot" not in r2.stderr  # silent on PASS
     assert "--- captured log (2 events) ---" in r2.stderr
-    assert "[INFO]  step 1" in r2.stderr
-    assert "[ERROR] got=522" in r2.stderr
-    # Verify JSON log line parses cleanly
     json_lines = [ln for ln in r2.stderr.splitlines() if ln.startswith("{")]
-    assert len(json_lines) == 1
-    obj = json.loads(json_lines[0])
-    assert obj["level"] == "info" and obj["msg"] == "json_val" and obj["val"] == -42
+    assert len(json_lines) == 2
+    obj0 = json.loads(json_lines[0])
+    obj1 = json.loads(json_lines[1])
+    assert obj0["level"] == "info" and obj0["msg"] == 'step "1"\tline' and "val" not in obj0
+    assert obj1["level"] == "error" and obj1["msg"] == "got" and obj1["val"] == 522
+    assert "[ERROR] txt_val=-42" in r2.stderr
 
-    # Also verify Stage 0 produces identical output & diagnostics
+    # Also verify Stage 0 produces identical output & default JSONL diagnostics
     env0 = {"STRATA_PYTHON": "1", "PYTHONPATH": str(ROOT / "src"), "PATH": os.environ.get("PATH", "")}
     r0 = subprocess.run([str(ROOT / "strata"), "run", str(src)], cwd=ROOT, env=env0, capture_output=True, text=True, check=True)
     assert r0.stdout.splitlines() == ["0", "128", "7"]
     assert "boot" not in r0.stderr and "--- captured log (2 events) ---" in r0.stderr
+    j0 = [ln for ln in r0.stderr.splitlines() if ln.startswith("{")]
+    assert len(j0) == 2 and json.loads(j0[1])["val"] == 522
+    assert "[ERROR] txt_val=-42" in r0.stderr
+
+
+def test_std_log_v2_build_flags_ring_tail_file_unix_and_noop(tmp_path: Path):
+    import socket
+
+    strata_bin = ROOT / "build" / "strata"
+    if not strata_bin.exists():
+        pytest.skip("bootstrap binaries not built")
+
+    # 1. features lists `log` command
+    feat = json.loads(subprocess.check_output([str(strata_bin), "features"], cwd=ROOT, text=True))
+    assert "log" in feat["commands"]
+
+    # 2. Shared mmap *.ring + split thresholds (--log-level=debug --log-cmd=error) + strata log tail
+    ring_path = tmp_path / "app.ring"
+    app_src = tmp_path / "app_ring.core"
+    app_src.write_text(
+        "import std.log\n"
+        'log.debug("debug_only_msg_longer_than_16_bytes")\n'
+        'log.info_i64("info_n", 11)\n'
+        'log.warn("odd_len_w")\n'
+        'log.error_i64("err_boom", -99)\n'
+        "exit(0)\n",
+        encoding="utf-8",
+    )
+    app_bin = tmp_path / "app_ring"
+    env_clean = {"PATH": "/nonexistent"}
+    subprocess.run(
+        [
+            str(strata_bin),
+            "build",
+            str(app_src),
+            "-o",
+            str(app_bin),
+            f"--log-path={ring_path}",
+            "--log-level=debug",
+            "--log-cmd=error",
+            "--log-size=32k",
+        ],
+        cwd=ROOT,
+        env=env_clean,
+        check=True,
+    )
+    rr = subprocess.run([str(app_bin)], capture_output=True, text=True, check=True)
+    # CMD stderr gets ONLY error (JSONL)
+    err_lines = [ln for ln in rr.stderr.splitlines() if ln.strip()]
+    assert len(err_lines) == 1
+    assert json.loads(err_lines[0])["msg"] == "err_boom"
+    assert json.loads(err_lines[0])["val"] == -99
+
+    # strata log tail --once dumps all 4 events in JSONL
+    tl = subprocess.run(
+        [str(strata_bin), "log", "tail", "--once", str(ring_path)],
+        cwd=ROOT,
+        env=env_clean,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    evs = [json.loads(ln) for ln in tl.stdout.splitlines() if ln.strip()]
+    assert [e["level"] for e in evs] == ["debug", "info", "warn", "error"]
+    assert evs[0]["msg"] == "debug_only_msg_longer_than_16_bytes"
+    assert evs[1]["val"] == 11 and evs[2]["msg"] == "odd_len_w" and evs[3]["val"] == -99
+
+    # --text --last=2 returns only warn + error in text format
+    tl2 = subprocess.run(
+        [str(strata_bin), "log", "tail", "--text", "--last=2", "--once", str(ring_path)],
+        cwd=ROOT,
+        env=env_clean,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert tl2.stdout.splitlines() == ["[WARN]  odd_len_w", "[ERROR] err_boom=-99"]
+
+    # 3. Ring wrap-around persistence (300 writes into 16k = 128 slots)
+    wrap_ring = tmp_path / "wrap.ring"
+    wrap_src = tmp_path / "wrap.core"
+    wrap_src.write_text(
+        "import std.log\n"
+        "i = 0\n"
+        'loop i < 300 { log.info_i64("seq", i)\n i += 1 }\n'
+        "exit(0)\n",
+        encoding="utf-8",
+    )
+    wrap_bin = tmp_path / "wrap"
+    subprocess.run(
+        [str(strata_bin), "build", str(wrap_src), "-o", str(wrap_bin), f"--log-path={wrap_ring}", "--log-size=16k"],
+        cwd=ROOT,
+        env=env_clean,
+        check=True,
+    )
+    subprocess.run([str(wrap_bin)], capture_output=True, text=True, check=True)
+    wt = subprocess.run(
+        [str(strata_bin), "log", "tail", "--once", str(wrap_ring)],
+        cwd=ROOT,
+        env=env_clean,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    wevs = [json.loads(ln) for ln in wt.stdout.splitlines() if ln.strip()]
+    assert len(wevs) == 128 and wevs[0]["val"] == 172 and wevs[-1]["val"] == 299
+
+    # 4. File sink + syslog <PRI> prefix + split cmd threshold
+    log_file = tmp_path / "prod.log"
+    file_bin = tmp_path / "app_file"
+    subprocess.run(
+        [
+            str(strata_bin),
+            "build",
+            str(app_src),
+            "-o",
+            str(file_bin),
+            f"--log-path={log_file}",
+            "--log-level=info",
+            "--log-cmd=error",
+            "--log-format=syslog",
+        ],
+        cwd=ROOT,
+        env=env_clean,
+        check=True,
+    )
+    rf = subprocess.run([str(file_bin)], capture_output=True, text=True, check=True)
+    f_lines = log_file.read_text(encoding="utf-8").splitlines()
+    assert len(f_lines) == 3
+    assert f_lines[0].startswith("<6>{") and f_lines[1].startswith("<4>{") and f_lines[2].startswith("<3>{")
+    assert rf.stderr.strip().startswith("<3>{") and "info_n" not in rf.stderr
+
+    # 5. AF_UNIX SOCK_DGRAM sink (non-blocking MSG_DONTWAIT) + dead socket drop count
+    sock_path = tmp_path / "log.sock"
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+    srv.bind(str(sock_path))
+    srv.settimeout(2.0)
+    try:
+        unix_src = tmp_path / "app_unix.core"
+        unix_src.write_text(
+            "import std.log\n"
+            'log.info("below_thresh")\n'
+            'log.warn_i64("sock_hit", 77)\n'
+            "exit(0)\n",
+            encoding="utf-8",
+        )
+        unix_bin = tmp_path / "app_unix"
+        subprocess.run(
+            [
+                str(strata_bin),
+                "build",
+                str(unix_src),
+                "-o",
+                str(unix_bin),
+                f"--log-path=unix:{sock_path}",
+                "--log-level=warn",
+                "--log-format=syslog",
+            ],
+            cwd=ROOT,
+            env=env_clean,
+            check=True,
+        )
+        subprocess.run([str(unix_bin)], capture_output=True, text=True, check=True)
+        raw, _ = srv.recvfrom(1024)
+        msg = raw.decode("utf-8")
+        assert msg.startswith("<4>{")
+        obj = json.loads(msg[3:])
+        assert obj["level"] == "warn" and obj["msg"] == "sock_hit" and obj["val"] == 77
+    finally:
+        srv.close()
+
+    # Dead socket must never crash or block; dropped() increments
+    dead_src = tmp_path / "app_dead.core"
+    dead_src.write_text(
+        "import std.log\n"
+        'log.error("no_daemon")\n'
+        "print(log.dropped())\n"
+        "exit(0)\n",
+        encoding="utf-8",
+    )
+    dead_bin = tmp_path / "app_dead"
+    subprocess.run(
+        [str(strata_bin), "build", str(dead_src), "-o", str(dead_bin), f"--log-path=unix:{sock_path}", "--log-level=error"],
+        cwd=ROOT,
+        env=env_clean,
+        check=True,
+    )
+    rd = subprocess.run([str(dead_bin)], capture_output=True, text=True, check=True)
+    assert int(rd.stdout.strip()) >= 1
+
+    # 6. Program WITHOUT `import std.log` ignores --log-* safely (0 bytes emitted, file not created)
+    no_log_ring = tmp_path / "never.ring"
+    no_log_src = tmp_path / "nolog.core"
+    no_log_src.write_text("print(123)\nexit(0)\n", encoding="utf-8")
+    no_log_bin = tmp_path / "nolog"
+    subprocess.run(
+        [str(strata_bin), "build", str(no_log_src), "-o", str(no_log_bin), f"--log-path={no_log_ring}", "--log-level=error"],
+        cwd=ROOT,
+        env=env_clean,
+        check=True,
+    )
+    rn = subprocess.run([str(no_log_bin)], capture_output=True, text=True, check=True)
+    assert rn.stdout.strip() == "123"
+    assert not no_log_ring.exists()
 
 
 def test_std_codec_and_std_io_stage0_and_stage2(tmp_path: Path):
