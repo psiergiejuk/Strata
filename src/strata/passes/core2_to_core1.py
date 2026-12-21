@@ -2446,29 +2446,78 @@ class _LowerState:
             label = f".rodata.{len(self.rodata)}"
             raw_bytes = sl["data"].encode("utf-8")
             if self.target == "windows-x86_64":
-                self.rodata.append({"label": label, "bytes": raw_bytes.hex(), "span": copy_span(sl["span"])})
                 sp = copy_span(stmt["span"])
                 std_handle = -12 if stmt.get("fd", 1) == 2 else -11
-                self.instructions.extend(
-                    [
-                        {"node": "PushReg", "layer": "core1", "reg": "rbp", "span": sp, "tags": copy_tags(tags)},
-                        {"node": "MovReg", "layer": "core1", "dst": "rbp", "src": "rsp", "span": copy_span(sp), "tags": copy_tags(tags)},
-                        {"node": "MovImm", "layer": "core1", "dst": "r11", "value": -16, "span": copy_span(sp), "tags": copy_tags(tags)},
-                        {"node": "AndReg", "layer": "core1", "dst": "rsp", "src": "r11", "span": copy_span(sp), "tags": copy_tags(tags)},
-                        {"node": "SubImm", "layer": "core1", "dst": "rsp", "imm": 48, "span": copy_span(sp), "tags": copy_tags(tags)},
-                        {"node": "MovImm", "layer": "core1", "dst": "rcx", "value": std_handle, "span": copy_span(sp), "tags": copy_tags(tags)},
-                        {"node": "CallIndirectSym", "layer": "core1", "symbol": ".iat.GetStdHandle", "span": copy_span(sp), "tags": copy_tags(tags)},
-                        {"node": "MovReg", "layer": "core1", "dst": "rcx", "src": "rax", "span": copy_span(sp), "tags": copy_tags(tags)},
-                        {"node": "MovSym", "layer": "core1", "dst": "rdx", "symbol": label, "span": copy_span(sl["span"]), "tags": copy_tags(tags)},
-                        {"node": "MovImm", "layer": "core1", "dst": "r8", "value": sl["len"], "span": copy_span(sl["span"]), "tags": copy_tags(tags)},
-                        {"node": "MovReg", "layer": "core1", "dst": "r9", "src": "rsp", "span": copy_span(sp), "tags": copy_tags(tags)},
-                        {"node": "AddImm", "layer": "core1", "dst": "r9", "imm": 40, "span": copy_span(sp), "tags": copy_tags(tags)},
-                        {"node": "StoreRspZero", "layer": "core1", "offset": 32, "span": copy_span(sp), "tags": copy_tags(tags)},
-                        {"node": "CallIndirectSym", "layer": "core1", "symbol": ".iat.WriteFile", "span": copy_span(sp), "tags": copy_tags(tags)},
-                        {"node": "MovReg", "layer": "core1", "dst": "rsp", "src": "rbp", "span": copy_span(sp), "tags": copy_tags(tags)},
-                        {"node": "PopReg", "layer": "core1", "reg": "rbp", "span": copy_span(sp), "tags": copy_tags(tags)},
-                    ]
-                )
+                if self.protect and raw_bytes:
+                    # STRATA Shield (100% W^X) on Win64: per-string SHA-256 XOR in .rodata, decode on stack before Win32 calls
+                    digest = hashlib.sha256(label.encode("ascii") + b"\x00" + raw_bytes).digest()
+                    xor_key = digest[0] if digest[0] != 0 else (digest[1] or 0xA5)
+                    enc_bytes = bytes(b ^ xor_key for b in raw_bytes)
+                    self.rodata.append({"label": label, "bytes": enc_bytes.hex(), "span": copy_span(sl["span"])})
+                    nbytes = len(raw_bytes)
+                    aligned = (nbytes + 15) & ~15
+                    frame_size = 48 + aligned
+                    did = self.next_id()
+                    l_dec = f".L_shield_dec_{did}"
+                    self.instructions.extend(
+                        [
+                            {"node": "PushReg", "layer": "core1", "reg": "rbp", "span": sp, "tags": copy_tags(tags)},
+                            {"node": "MovReg", "layer": "core1", "dst": "rbp", "src": "rsp", "span": copy_span(sp), "tags": copy_tags(tags)},
+                            {"node": "MovImm", "layer": "core1", "dst": "r11", "value": -16, "span": copy_span(sp), "tags": copy_tags(tags)},
+                            {"node": "AndReg", "layer": "core1", "dst": "rsp", "src": "r11", "span": copy_span(sp), "tags": copy_tags(tags)},
+                            {"node": "MovImm", "layer": "core1", "dst": "r11", "value": frame_size, "span": copy_span(sp), "tags": copy_tags(tags)},
+                            {"node": "SubReg", "layer": "core1", "dst": "rsp", "src": "r11", "span": copy_span(sp), "tags": copy_tags(tags)},
+                            {"node": "MovSym", "layer": "core1", "dst": "r8", "symbol": label, "span": copy_span(sl["span"]), "tags": copy_tags(tags)},
+                            {"node": "MovReg", "layer": "core1", "dst": "r9", "src": "rsp", "span": copy_span(sp), "tags": copy_tags(tags)},
+                            {"node": "AddImm", "layer": "core1", "dst": "r9", "imm": 48, "span": copy_span(sp), "tags": copy_tags(tags)},
+                            {"node": "MovImm", "layer": "core1", "dst": "r10", "value": nbytes, "span": copy_span(sp), "tags": copy_tags(tags)},
+                            {"node": "MovImm", "layer": "core1", "dst": "rdx", "value": xor_key, "span": copy_span(sp), "tags": copy_tags(tags)},
+                            {"node": "MovImm", "layer": "core1", "dst": "rcx", "value": 0, "span": copy_span(sp), "tags": copy_tags(tags)},
+                            {"node": "Label", "layer": "core1", "name": l_dec, "span": copy_span(sp), "tags": copy_tags(tags)},
+                            {"node": "LoadMemByte", "layer": "core1", "dst": "rax", "addr": "r8", "span": copy_span(sp), "tags": copy_tags(tags)},
+                            {"node": "XorReg", "layer": "core1", "dst": "rax", "src": "rdx", "span": copy_span(sp), "tags": copy_tags(tags)},
+                            {"node": "StoreByte", "layer": "core1", "addr": "r9", "src": "rax", "span": copy_span(sp), "tags": copy_tags(tags)},
+                            {"node": "AddImm", "layer": "core1", "dst": "r8", "imm": 1, "span": copy_span(sp), "tags": copy_tags(tags)},
+                            {"node": "AddImm", "layer": "core1", "dst": "r9", "imm": 1, "span": copy_span(sp), "tags": copy_tags(tags)},
+                            {"node": "SubImm", "layer": "core1", "dst": "r10", "imm": 1, "span": copy_span(sp), "tags": copy_tags(tags)},
+                            {"node": "CmpReg", "layer": "core1", "left": "r10", "right": "rcx", "span": copy_span(sp), "tags": copy_tags(tags)},
+                            {"node": "Jcc", "layer": "core1", "cond": "jne", "target": l_dec, "span": copy_span(sp), "tags": copy_tags(tags)},
+                            {"node": "MovImm", "layer": "core1", "dst": "rcx", "value": std_handle, "span": copy_span(sp), "tags": copy_tags(tags)},
+                            {"node": "CallIndirectSym", "layer": "core1", "symbol": ".iat.GetStdHandle", "span": copy_span(sp), "tags": copy_tags(tags)},
+                            {"node": "MovReg", "layer": "core1", "dst": "rcx", "src": "rax", "span": copy_span(sp), "tags": copy_tags(tags)},
+                            {"node": "MovReg", "layer": "core1", "dst": "rdx", "src": "rsp", "span": copy_span(sp), "tags": copy_tags(tags)},
+                            {"node": "AddImm", "layer": "core1", "dst": "rdx", "imm": 48, "span": copy_span(sp), "tags": copy_tags(tags)},
+                            {"node": "MovImm", "layer": "core1", "dst": "r8", "value": nbytes, "span": copy_span(sl["span"]), "tags": copy_tags(tags)},
+                            {"node": "MovReg", "layer": "core1", "dst": "r9", "src": "rsp", "span": copy_span(sp), "tags": copy_tags(tags)},
+                            {"node": "AddImm", "layer": "core1", "dst": "r9", "imm": 40, "span": copy_span(sp), "tags": copy_tags(tags)},
+                            {"node": "StoreRspZero", "layer": "core1", "offset": 32, "span": copy_span(sp), "tags": copy_tags(tags)},
+                            {"node": "CallIndirectSym", "layer": "core1", "symbol": ".iat.WriteFile", "span": copy_span(sp), "tags": copy_tags(tags)},
+                            {"node": "MovReg", "layer": "core1", "dst": "rsp", "src": "rbp", "span": copy_span(sp), "tags": copy_tags(tags)},
+                            {"node": "PopReg", "layer": "core1", "reg": "rbp", "span": copy_span(sp), "tags": copy_tags(tags)},
+                        ]
+                    )
+                else:
+                    self.rodata.append({"label": label, "bytes": raw_bytes.hex(), "span": copy_span(sl["span"])})
+                    self.instructions.extend(
+                        [
+                            {"node": "PushReg", "layer": "core1", "reg": "rbp", "span": sp, "tags": copy_tags(tags)},
+                            {"node": "MovReg", "layer": "core1", "dst": "rbp", "src": "rsp", "span": copy_span(sp), "tags": copy_tags(tags)},
+                            {"node": "MovImm", "layer": "core1", "dst": "r11", "value": -16, "span": copy_span(sp), "tags": copy_tags(tags)},
+                            {"node": "AndReg", "layer": "core1", "dst": "rsp", "src": "r11", "span": copy_span(sp), "tags": copy_tags(tags)},
+                            {"node": "SubImm", "layer": "core1", "dst": "rsp", "imm": 48, "span": copy_span(sp), "tags": copy_tags(tags)},
+                            {"node": "MovImm", "layer": "core1", "dst": "rcx", "value": std_handle, "span": copy_span(sp), "tags": copy_tags(tags)},
+                            {"node": "CallIndirectSym", "layer": "core1", "symbol": ".iat.GetStdHandle", "span": copy_span(sp), "tags": copy_tags(tags)},
+                            {"node": "MovReg", "layer": "core1", "dst": "rcx", "src": "rax", "span": copy_span(sp), "tags": copy_tags(tags)},
+                            {"node": "MovSym", "layer": "core1", "dst": "rdx", "symbol": label, "span": copy_span(sl["span"]), "tags": copy_tags(tags)},
+                            {"node": "MovImm", "layer": "core1", "dst": "r8", "value": sl["len"], "span": copy_span(sl["span"]), "tags": copy_tags(tags)},
+                            {"node": "MovReg", "layer": "core1", "dst": "r9", "src": "rsp", "span": copy_span(sp), "tags": copy_tags(tags)},
+                            {"node": "AddImm", "layer": "core1", "dst": "r9", "imm": 40, "span": copy_span(sp), "tags": copy_tags(tags)},
+                            {"node": "StoreRspZero", "layer": "core1", "offset": 32, "span": copy_span(sp), "tags": copy_tags(tags)},
+                            {"node": "CallIndirectSym", "layer": "core1", "symbol": ".iat.WriteFile", "span": copy_span(sp), "tags": copy_tags(tags)},
+                            {"node": "MovReg", "layer": "core1", "dst": "rsp", "src": "rbp", "span": copy_span(sp), "tags": copy_tags(tags)},
+                            {"node": "PopReg", "layer": "core1", "reg": "rbp", "span": copy_span(sp), "tags": copy_tags(tags)},
+                        ]
+                    )
             elif self.protect and raw_bytes:
                 # STRATA Shield (100% W^X): deterministic per-string XOR obfuscation in .rodata, decode on stack, syscall, restore stack
                 digest = hashlib.sha256(label.encode("ascii") + b"\x00" + raw_bytes).digest()
