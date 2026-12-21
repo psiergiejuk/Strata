@@ -45,6 +45,7 @@ SINGLE_CHAR_TOKENS: dict[str, str] = {
     "-": "MINUS",
     "*": "STAR",
     "/": "SLASH",
+    "%": "PERCENT",
     "&": "AMP",
     "|": "PIPE",
     "^": "CARET",

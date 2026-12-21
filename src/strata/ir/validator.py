@@ -296,7 +296,7 @@ FORBIDDEN_FIELDS_BY_LAYER: dict[str, frozenset[str]] = {
     "core0": frozenset({"body", "dst", "src", "symbol", "target"}),
 }
 
-VALID_BINOPS: frozenset[str] = frozenset({"+", "-", "*", "/", "&", "|", "^", "<<", ">>"})
+VALID_BINOPS: frozenset[str] = frozenset({"+", "-", "*", "/", "%", "&", "|", "^", "<<", ">>"})
 VALID_UNARYOPS: frozenset[str] = frozenset({"-"})
 VALID_CMPOPS: frozenset[str] = frozenset({"==", "!=", "<", "<=", ">", ">="})
 VALID_JCC_CONDS: frozenset[str] = frozenset({"je", "jne", "jl", "jle", "jg", "jge", "jb", "jbe", "ja", "jae"})

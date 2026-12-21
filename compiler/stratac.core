@@ -19,7 +19,8 @@ buf modbuf[32768]
 # 16: const_count, 17: rw_len,   18: test_mode,  19: tf_slot,
 # 20: total_tf_slot, 21: struct_cnt, 22: sfield_cnt, 23: svar_cnt,
 # 24: defer_cnt, 25: defer_base, 26: mock_cnt
-table st[40] {
+# 40: pending_target_skip
+table st[48] {
     v: i64
 }
 
@@ -661,6 +662,11 @@ fn lex_range(start_i: i64, end_n: i64) -> i64 {
         }
         if c == 38 {
             push_tok(24, i, 1, 0)
+            i = i + 1
+            continue
+        }
+        if c == 37 {
+            push_tok(38, i, 1, 0)
             i = i + 1
             continue
         }
@@ -1522,15 +1528,13 @@ fn parse_primary() -> i64 {
         ns = tok.start[idx]
         nl = tok.length[idx]
         st.v[2] = idx + 1
-        # os.argc() / os.argv(idx)
+        # os.argc() / os.argv(idx) (leave other std.os functions like os.getpid()/os.time() for mod.fn call dispatch)
         if tok_eq2(ns, nl, 111, 115) == 1 and peek_kind() == 29 {
-            st.v[2] = st.v[2] + 1
-            midx = st.v[2]
+            midx = st.v[2] + 1
             ms = tok.start[midx]
             ml = tok.length[midx]
-            st.v[2] = midx + 1
             if tok_eq4(ms, ml, 97, 114, 103, 99) == 1 {
-                st.v[2] = st.v[2] + 2
+                st.v[2] = midx + 3
                 # lea rax, [rip + 0]; mov rax, [rax]
                 emit_u8(0x48)
                 emit_u8(0x8D)
@@ -1541,31 +1545,32 @@ fn parse_primary() -> i64 {
                 emit_u8(0x00)
                 return 0
             }
-            # os.argv(idx)
-            st.v[2] = st.v[2] + 1
-            parse_expr()
-            if peek_kind() == 5 {
-                st.v[2] = st.v[2] + 1
+            if tok_eq4(ms, ml, 97, 114, 103, 118) == 1 {
+                st.v[2] = midx + 2
+                parse_expr()
+                if peek_kind() == 5 {
+                    st.v[2] = st.v[2] + 1
+                }
+                # shl rax, 3; lea rcx, [rip + 8]; mov rcx, [rcx]; add rcx, rax; mov rax, [rcx]
+                emit_u8(0x48)
+                emit_u8(0xC1)
+                emit_u8(0xE0)
+                emit_u8(0x03)
+                emit_u8(0x48)
+                emit_u8(0x8D)
+                emit_u8(0x0D)
+                add_rw_reloc(8)
+                emit_u8(0x48)
+                emit_u8(0x8B)
+                emit_u8(0x09)
+                emit_u8(0x48)
+                emit_u8(0x01)
+                emit_u8(0xC1)
+                emit_u8(0x48)
+                emit_u8(0x8B)
+                emit_u8(0x01)
+                return 0
             }
-            # shl rax, 3; lea rcx, [rip + 8]; mov rcx, [rcx]; add rcx, rax; mov rax, [rcx]
-            emit_u8(0x48)
-            emit_u8(0xC1)
-            emit_u8(0xE0)
-            emit_u8(0x03)
-            emit_u8(0x48)
-            emit_u8(0x8D)
-            emit_u8(0x0D)
-            add_rw_reloc(8)
-            emit_u8(0x48)
-            emit_u8(0x8B)
-            emit_u8(0x09)
-            emit_u8(0x48)
-            emit_u8(0x01)
-            emit_u8(0xC1)
-            emit_u8(0x48)
-            emit_u8(0x8B)
-            emit_u8(0x01)
-            return 0
         }
         # Built-in file_open / file_read / file_write_buf
         if tok_is_file_open(ns, nl) == 1 and peek_kind() == 4 {
@@ -2729,7 +2734,7 @@ fn parse_primary() -> i64 {
 
 fn parse_mul() -> i64 {
     parse_primary()
-    loop peek_kind() == 9 or peek_kind() == 10 {
+    loop peek_kind() == 9 or peek_kind() == 10 or peek_kind() == 38 {
         op = peek_kind()
         st.v[2] = st.v[2] + 1
         emit_u8(0x50)
@@ -2743,12 +2748,22 @@ fn parse_mul() -> i64 {
             emit_u8(0x0F)
             emit_u8(0xAF)
             emit_u8(0xC1)
-        } else {
+        } else if op == 10 {
             emit_u8(0x48)
             emit_u8(0x99)
             emit_u8(0x48)
             emit_u8(0xF7)
             emit_u8(0xF9)
+        } else {
+            # cqo; idiv rcx; mov rax, rdx
+            emit_u8(0x48)
+            emit_u8(0x99)
+            emit_u8(0x48)
+            emit_u8(0xF7)
+            emit_u8(0xF9)
+            emit_u8(0x48)
+            emit_u8(0x89)
+            emit_u8(0xD0)
         }
     }
     return 0
@@ -2763,7 +2778,7 @@ fn parse_add() -> i64 {
         fast = 0
         if tok.kind[ridx] == 2 {
             rk = tok.kind[ridx + 1]
-            if rk != 9 and rk != 10 {
+            if rk != 9 and rk != 10 and rk != 38 {
                 rv = tok.ival[ridx]
                 if rv >= 0 and rv <= 127 {
                     fast = 1
@@ -3137,6 +3152,8 @@ fn parse_import_stmt() -> i64 {
     st.v[0] = m_start + mlen
 
     saved_tidx = st.v[2]
+    saved_tskip = st.v[40]
+    st.v[40] = 0
     m_tok_start = st.v[1]
     lex_range(m_start, st.v[0])
     st.v[2] = m_tok_start
@@ -3151,6 +3168,7 @@ fn parse_import_stmt() -> i64 {
             parse_stmt()
         }
     }
+    st.v[40] = saved_tskip
     st.v[2] = saved_tidx
     return 0
 }
@@ -3920,11 +3938,18 @@ fn emit_print_str(s_start: i64, s_len: i64) -> i64 {
                     emit_u8(0x0F)
                     emit_u8(0x05)
                 } else {
-                    vslot = find_or_add_var(vs, vl)
-                    emit_u8(0x48)
-                    emit_u8(0x8B)
-                    emit_u8(0x85)
-                    emit_u32(0 - vslot * 8)
+                    cid = find_const_idx(vs, vl)
+                    if cid >= 0 {
+                        emit_u8(0x48)
+                        emit_u8(0xB8)
+                        emit_u64(consts.val[cid])
+                    } else {
+                        vslot = find_or_add_var(vs, vl)
+                        emit_u8(0x48)
+                        emit_u8(0x8B)
+                        emit_u8(0x85)
+                        emit_u32(0 - vslot * 8)
+                    }
                     emit_print_i64_nl(0)
                 }
             }
@@ -4367,6 +4392,29 @@ fn parse_core1_fn() -> i64 {
 fn parse_stmt() -> i64 {
     idx = st.v[2]
     if tok.kind[idx] == 36 {
+        # Handle @target(linux|windows) conditional compilation; skip other annotations
+        an_s = tok.start[idx + 1]
+        an_l = tok.length[idx + 1]
+        if an_l == 6 and src[an_s] == 116 and src[an_s + 1] == 97 and src[an_s + 2] == 114 and src[an_s + 3] == 103 and src[an_s + 4] == 101 and src[an_s + 5] == 116 {
+            if tok.kind[idx + 2] == 4 and tok.kind[idx + 3] == 1 {
+                ts = tok.start[idx + 3]
+                tl = tok.length[idx + 3]
+                if tl == 5 and src[ts] == 108 and src[ts + 1] == 105 and src[ts + 2] == 110 and src[ts + 3] == 117 and src[ts + 4] == 120 {
+                    if st.v[32] == 1 {
+                        st.v[40] = 1
+                    } else {
+                        st.v[40] = 0
+                    }
+                }
+                if tl == 7 and src[ts] == 119 and src[ts + 1] == 105 and src[ts + 2] == 110 and src[ts + 3] == 100 and src[ts + 4] == 111 and src[ts + 5] == 119 and src[ts + 6] == 115 {
+                    if st.v[32] == 0 {
+                        st.v[40] = 1
+                    } else {
+                        st.v[40] = 0
+                    }
+                }
+            }
+        }
         st.v[2] = idx + 2
         if peek_kind() == 4 {
             st.v[2] = st.v[2] + 1
@@ -4387,8 +4435,24 @@ fn parse_stmt() -> i64 {
         st.v[2] = idx + 1
         return 0
     }
+    if st.v[40] == 1 {
+        st.v[40] = 0
+        skip_top_stmt()
+        return 0
+    }
     s = tok.start[idx]
     l = tok.length[idx]
+
+    # Visibility prefix `pub` (v0.7.0 module visibility)
+    if tok_eq3(s, l, 112, 117, 98) == 1 {
+        st.v[2] = idx + 1
+        return parse_stmt()
+    }
+    # Foreign import declaration `extern "DLL" fn ...` (Windows-only in PE64; skip on Linux)
+    if l == 6 and src[s] == 101 and src[s + 1] == 120 and src[s + 2] == 116 and src[s + 3] == 101 and src[s + 4] == 114 and src[s + 5] == 110 {
+        skip_top_stmt()
+        return 0
+    }
 
     if l == 5 and src[s] == 99 and src[s + 1] == 111 and src[s + 2] == 114 and src[s + 3] == 101 and src[s + 4] == 49 {
         parse_core1_fn()
@@ -4408,7 +4472,7 @@ fn parse_stmt() -> i64 {
         nidx = st.v[2]
         ns = tok.start[nidx]
         nl = tok.length[nidx]
-        # name '=' val (or -val)
+        # name '=' val [op val] (supports unary '-' and +, -, *, /, %)
         vidx = nidx + 2
         cval = 0
         if tok.kind[vidx] == 8 {
@@ -4417,6 +4481,23 @@ fn parse_stmt() -> i64 {
         } else {
             cval = tok.ival[vidx]
             st.v[2] = vidx + 1
+        }
+        cop = peek_kind()
+        if cop == 7 or cop == 8 or cop == 9 or cop == 10 or cop == 38 {
+            rpos = st.v[2] + 1
+            rval = 0
+            if tok.kind[rpos] == 8 and tok.kind[rpos + 1] == 2 {
+                rval = 0 - tok.ival[rpos + 2]
+                st.v[2] = rpos + 3
+            } else if tok.kind[rpos] == 2 {
+                rval = tok.ival[rpos]
+                st.v[2] = rpos + 1
+            }
+            if cop == 7 { cval = cval + rval }
+            if cop == 8 { cval = cval - rval }
+            if cop == 9 { cval = cval * rval }
+            if cop == 10 and rval != 0 { cval = cval / rval }
+            if cop == 38 and rval != 0 { cval = cval - (cval / rval) * rval }
         }
         cid = st.v[16]
         consts.start[cid] = ns
@@ -5151,6 +5232,8 @@ fn is_top_decl() -> i64 {
         return 1
     }
     if tok_is_import(s, l) == 1 { return 1 }
+    if tok_eq3(s, l, 112, 117, 98) == 1 { return 1 }
+    if l == 6 and src[s] == 101 and src[s + 1] == 120 and src[s + 2] == 116 and src[s + 3] == 101 and src[s + 4] == 114 and src[s + 5] == 110 { return 1 }
     if tok_is_const(s, l) == 1 { return 1 }
     if tok_is_struct(s, l) == 1 { return 1 }
     if tok_eq4(s, l, 101, 110, 117, 109) == 1 { return 1 }

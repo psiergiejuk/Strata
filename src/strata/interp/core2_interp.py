@@ -218,6 +218,8 @@ def _eval_expr(
             return _to_i64(left * right)
         if op == "/":
             return _trunc_div(left, right)
+        if op == "%":
+            return _to_i64(left - _trunc_div(left, right) * right)
         if op == "&":
             return _to_i64(left & right)
         if op == "|":
