@@ -228,6 +228,36 @@ def test_validator_checks_xmm_and_ymm_clobbers() -> None:
         )
 
 
+def test_stage0_windows_protect_hides_plaintext(tmp_path: Path) -> None:
+    out_exe = tmp_path / "hello_prot.exe"
+    subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "strata.cli",
+            "build",
+            "--target",
+            "windows-x86_64",
+            "--protect",
+            str(REPO_ROOT / "examples" / "hello.core"),
+            "-o",
+            str(out_exe),
+        ],
+        cwd=str(REPO_ROOT),
+        env={**os.environ, "PYTHONPATH": str(REPO_ROOT / "src")},
+        check=True,
+    )
+    data = out_exe.read_bytes()
+    assert data[:2] == b"MZ"
+    assert b"Hello, STRATA!" not in data
+    # Verify XOR key recovers plaintext from .rodata
+    import hashlib
+    expected_digest = hashlib.sha256(b".rodata.0\x00Hello, STRATA!\n").digest()
+    xkey = expected_digest[0] if expected_digest[0] != 0 else (expected_digest[1] or 0xA5)
+    enc = bytes(b ^ xkey for b in b"Hello, STRATA!\n")
+    assert enc in data
+
+
 def test_native_launcher_version_matches_package() -> None:
     from strata import __version__
 
