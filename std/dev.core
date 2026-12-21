@@ -1,0 +1,491 @@
+//! STRATA Standard Library: dev
+//! Zero-libc, zero-heap native DevSystem diagnostic event ring (STR_DEV1).
+//!
+//! Shared `*.dev` layout (64 B cache-line-aligned header + `slot_count × 128 B` records):
+//!   +0   magic = 0x315645445F525453 ("STR_DEV1" LE = 3555105115814909011)
+//!   +8   version = 1
+//!   +16  slot_count (power of 2; private default = 256 -> 32 KiB)
+//!   +24  slot_size (128)
+//!   +32  write_seq (monotonic atomic i64; dropped = max(0, write_seq - slot_count))
+//!   +40  build_id (64-bit FNV-1a hash)
+//!   +48  flags (bit 0 = enabled, bit 1 = coverage enabled)
+//!   +56  checkpoint_count (monotonic count of checkpoint events emitted)
+//!
+//! Record layout (128 bytes):
+//!   +0   seq (i64)
+//!   +8   ts_ms (i64)
+//!   +16  kind (1=program.start, 2=program.exit, 3=function.enter, 4=function.exit,
+//!              5=variable.write, 6=branch.taken, 7=log.emit, 8=checkpoint,
+//!              9=error.raise, 10=memory.alloc, 11=memory.free)
+//!   +24  line (i64)
+//!   +32  val_a (i64)
+//!   +40  val_b (i64)
+//!   +48  msg_len (0..72)
+//!   +56  payload bytes (72 bytes max)
+
+import std.arena
+import std.atomic
+import std.sync
+import std.sys
+import std.time
+
+buf _dev_mtx[64]
+buf _dev_ring[32768]
+buf _dev_path[256]
+buf _dev_out[512]
+buf _dev_num[24]
+buf _dev_hex[16]
+buf _dev_branch_cov[2048]
+
+var g_dev_enabled: i64
+var g_dev_cov_enabled: i64
+var g_dev_ring_base: i64
+var g_dev_ring_slots: i64
+var g_dev_ring_mask: i64
+var g_dev_ring_mmap: i64
+var g_dev_seq: i64
+var g_dev_cp_cnt: i64
+var g_dev_build_id: i64
+var g_dev_out_len: i64
+var g_dev_inited: i64
+var g_dev_hex_ready: i64
+var g_dev_fd: i64
+
+@no_alloc
+fn _dev_magic() -> i64 = 3555105115814909011
+
+@no_alloc
+fn _mtx_ptr() -> i64 {
+    s = _dev_mtx[0..1]
+    return sys.slice_ptr(s)
+}
+
+@no_alloc
+fn _priv_ring_ptr() -> i64 {
+    s = _dev_ring[0..1]
+    return sys.slice_ptr(s)
+}
+
+@no_alloc
+fn _path_ptr() -> i64 {
+    s = _dev_path[0..1]
+    return sys.slice_ptr(s)
+}
+
+@no_alloc
+fn _out_ptr() -> i64 {
+    s = _dev_out[0..1]
+    return sys.slice_ptr(s)
+}
+
+@no_alloc
+fn _cov_ptr() -> i64 {
+    s = _dev_branch_cov[0..1]
+    return sys.slice_ptr(s)
+}
+
+@no_alloc
+fn _round_slots(bytes: i64) -> i64 {
+    slots = 256
+    if bytes >= 65536 { slots = 512 }
+    if bytes >= 131072 { slots = 1024 }
+    if bytes >= 262144 { slots = 2048 }
+    if bytes >= 524288 { slots = 4096 }
+    if bytes >= 1048576 { slots = 8192 }
+    if bytes < 16384 and bytes > 0 { slots = 64 }
+    if bytes <= 8192 and bytes > 0 { slots = 32 }
+    if bytes <= 1024 and bytes > 0 { slots = 8 }
+    return slots
+}
+
+@no_alloc
+fn _ensure_init() -> i64 {
+    if g_dev_inited == 1 { return 0 }
+    g_dev_inited = 1
+    g_dev_enabled = 1
+    g_dev_cov_enabled = 1
+    g_dev_ring_base = _priv_ring_ptr()
+    g_dev_ring_slots = 256
+    g_dev_ring_mask = 255
+    g_dev_ring_mmap = 0
+    g_dev_seq = 0
+    g_dev_cp_cnt = 0
+    g_dev_fd = -1
+    atomic.store(g_dev_ring_base, _dev_magic())
+    atomic.store(g_dev_ring_base + 8, 1)
+    atomic.store(g_dev_ring_base + 16, 256)
+    atomic.store(g_dev_ring_base + 24, 128)
+    atomic.store(g_dev_ring_base + 32, 0)
+    atomic.store(g_dev_ring_base + 40, g_dev_build_id)
+    atomic.store(g_dev_ring_base + 48, 3)
+    atomic.store(g_dev_ring_base + 56, 0)
+    return 0
+}
+
+fn init(build_id: i64) -> i64 {
+    g_dev_build_id = build_id
+    g_dev_inited = 0
+    return _ensure_init()
+}
+
+fn set_enabled(on: i64) -> i64 {
+    _ensure_init()
+    if on != 0 { g_dev_enabled = 1 } else { g_dev_enabled = 0 }
+    fl = 0
+    if g_dev_enabled == 1 { fl = fl | 1 }
+    if g_dev_cov_enabled == 1 { fl = fl | 2 }
+    atomic.store(g_dev_ring_base + 48, fl)
+    return g_dev_enabled
+}
+
+fn set_coverage(on: i64) -> i64 {
+    _ensure_init()
+    if on != 0 { g_dev_cov_enabled = 1 } else { g_dev_cov_enabled = 0 }
+    fl = 0
+    if g_dev_enabled == 1 { fl = fl | 1 }
+    if g_dev_cov_enabled == 1 { fl = fl | 2 }
+    atomic.store(g_dev_ring_base + 48, fl)
+    return g_dev_cov_enabled
+}
+
+@no_alloc
+fn _copy_path_cstr(ptr: i64, n: i64) -> i64 {
+    dst = _path_ptr()
+    lim = n
+    if lim > 255 { lim = 255 }
+    for i in 0..lim {
+        arena.wr8(dst + i, arena.rd8(ptr + i))
+    }
+    arena.wr8(dst + lim, 0)
+    return dst
+}
+
+@no_alloc
+fn attach_ring(path: []u8, ring_bytes: i64) -> i64 {
+    _ensure_init()
+    pp_raw = sys.slice_ptr(path)
+    p = _copy_path_cstr(pp_raw, path.len)
+    slots = _round_slots(ring_bytes)
+    total = 64 + slots * 128
+    # O_RDWR | O_CREAT | O_TRUNC = 2 | 64 | 512 = 578, mode 0644 = 420
+    fd = sys.open(p, 578, 420)
+    if fd < 0 { return -1 }
+    tr = sys.ftruncate(fd, total)
+    if tr < 0 {
+        sys.close(fd)
+        return -1
+    }
+    # PROT_READ|PROT_WRITE = 3, MAP_SHARED = 1
+    base = sys.mmap(0, total, 3, 1, fd, 0)
+    sys.close(fd)
+    if base < 0 and base > -4096 { return -1 }
+    if g_dev_ring_mmap == 1 and g_dev_ring_base != 0 {
+        sys.munmap(g_dev_ring_base, 64 + g_dev_ring_slots * 128)
+    }
+    g_dev_ring_base = base
+    g_dev_ring_slots = slots
+    g_dev_ring_mask = slots - 1
+    g_dev_ring_mmap = 1
+    g_dev_seq = 0
+    g_dev_cp_cnt = 0
+    atomic.store(base, _dev_magic())
+    atomic.store(base + 8, 1)
+    atomic.store(base + 16, slots)
+    atomic.store(base + 24, 128)
+    atomic.store(base + 32, 0)
+    atomic.store(base + 40, g_dev_build_id)
+    fl = 0
+    if g_dev_enabled == 1 { fl = fl | 1 }
+    if g_dev_cov_enabled == 1 { fl = fl | 2 }
+    atomic.store(base + 48, fl)
+    atomic.store(base + 56, 0)
+    return base
+}
+
+@no_alloc
+fn _copy_payload_8b(dst: i64, src: i64, n: i64) {
+    i = 0
+    if (src & 7) == 0 {
+        loop i + 8 <= n {
+            atomic.store(dst + i, atomic.load(src + i))
+            i += 8
+        }
+    }
+    loop i < n {
+        w = 0
+        rem = n - i
+        if rem > 8 { rem = 8 }
+        for j in 0..rem {
+            w = w | (arena.rd8(src + i + j) << (j * 8))
+        }
+        atomic.store(dst + i, w)
+        i += 8
+    }
+}
+
+@no_alloc
+fn emit(kind: i64, line: i64, val_a: i64, val_b: i64, label: []u8) -> i64 {
+    _ensure_init()
+    if g_dev_enabled == 0 { return 0 }
+    ts = time.monotonic_ms()
+    lptr = sys.slice_ptr(label)
+    ml = label.len
+    if ml > 72 { ml = 72 }
+    mp = _mtx_ptr()
+    sync.mutex_lock(mp)
+    seq = atomic.load(g_dev_ring_base + 32)
+    slot = seq & g_dev_ring_mask
+    rp = g_dev_ring_base + 64 + slot * 128
+    atomic.store(rp, seq + 1)
+    atomic.store(rp + 8, ts)
+    atomic.store(rp + 16, kind)
+    atomic.store(rp + 24, line)
+    atomic.store(rp + 32, val_a)
+    atomic.store(rp + 40, val_b)
+    atomic.store(rp + 48, ml)
+    _copy_payload_8b(rp + 56, lptr, ml)
+    atomic.store(g_dev_ring_base + 32, seq + 1)
+    g_dev_seq = seq + 1
+    if kind == 8 {
+        g_dev_cp_cnt += 1
+        atomic.store(g_dev_ring_base + 56, g_dev_cp_cnt)
+    }
+    sync.mutex_unlock(mp)
+    return seq + 1
+}
+
+@no_alloc fn prog_start(name: []u8) -> i64 = emit(1, 0, g_dev_build_id, 0, name)
+@no_alloc fn prog_exit(code: i64) -> i64 = emit(2, 0, code, 0, "exit")
+@no_alloc fn fn_enter(name: []u8, line: i64) -> i64 = emit(3, line, 0, 0, name)
+@no_alloc fn fn_exit(name: []u8, ret: i64) -> i64 = emit(4, 0, ret, 0, name)
+@no_alloc fn var_write(name: []u8, old_v: i64, new_v: i64, line: i64) -> i64 = emit(5, line, old_v, new_v, name)
+@no_alloc fn log_event(lvl: i64, label: []u8, val: i64, line: i64) -> i64 = emit(7, line, lvl, val, label)
+@no_alloc fn checkpoint(tag: []u8, line: i64, v0: i64, v1: i64) -> i64 = emit(8, line, v0, v1, tag)
+@no_alloc fn error_event(code: i64, label: []u8, line: i64) -> i64 = emit(9, line, code, 0, label)
+@no_alloc fn mem_alloc(size: i64, addr: i64, line: i64) -> i64 = emit(10, line, size, addr, "alloc")
+@no_alloc fn mem_free(size: i64, addr: i64, line: i64) -> i64 = emit(11, line, size, addr, "free")
+
+@no_alloc
+fn branch(site_id: i64, taken: i64, line: i64) -> i64 {
+    _ensure_init()
+    t = 0
+    if taken != 0 { t = 1 }
+    if g_dev_cov_enabled == 1 {
+        cp = _cov_ptr()
+        idx = site_id & 2047
+        cur = arena.rd8(cp + idx)
+        bit = 1
+        if t == 1 { bit = 2 }
+        arena.wr8(cp + idx, cur | bit)
+    }
+    return emit(6, line, site_id, t, "branch")
+}
+
+@no_alloc
+fn count() -> i64 {
+    _ensure_init()
+    w = atomic.load(g_dev_ring_base + 32)
+    if w > g_dev_ring_slots { return g_dev_ring_slots }
+    return w
+}
+
+@no_alloc
+fn total_emitted() -> i64 {
+    _ensure_init()
+    return atomic.load(g_dev_ring_base + 32)
+}
+
+@no_alloc
+fn dropped() -> i64 {
+    _ensure_init()
+    w = atomic.load(g_dev_ring_base + 32)
+    if w > g_dev_ring_slots { return w - g_dev_ring_slots }
+    return 0
+}
+
+@no_alloc
+fn checkpoints() -> i64 {
+    _ensure_init()
+    return atomic.load(g_dev_ring_base + 56)
+}
+
+@no_alloc
+fn build_id() -> i64 = g_dev_build_id
+
+@no_alloc
+fn branches_seen() -> i64 {
+    _ensure_init()
+    cp = _cov_ptr()
+    c = 0
+    for i in 0..2048 {
+        if arena.rd8(cp + i) != 0 { c += 1 }
+    }
+    return c
+}
+
+@no_alloc
+fn branches_both() -> i64 {
+    _ensure_init()
+    cp = _cov_ptr()
+    c = 0
+    for i in 0..2048 {
+        if arena.rd8(cp + i) == 3 { c += 1 }
+    }
+    return c
+}
+
+fn reset() -> i64 {
+    _ensure_init()
+    mp = _mtx_ptr()
+    sync.mutex_lock(mp)
+    atomic.store(g_dev_ring_base + 32, 0)
+    atomic.store(g_dev_ring_base + 56, 0)
+    g_dev_seq = 0
+    g_dev_cp_cnt = 0
+    cp = _cov_ptr()
+    for i in 0..2048 { arena.wr8(cp + i, 0) }
+    sync.mutex_unlock(mp)
+    return 0
+}
+
+fn _init_hex() {
+    if g_dev_hex_ready == 1 { return }
+    g_dev_hex_ready = 1
+    hs = "0123456789abcdef"
+    for i in 0..16 { _dev_hex[i] = hs[i] }
+}
+
+@no_alloc
+fn _och(c: i64) {
+    if g_dev_out_len < 512 {
+        _dev_out[g_dev_out_len] = c
+        g_dev_out_len += 1
+    }
+}
+
+@no_alloc
+fn _ostr(s: []u8) {
+    for i in 0..s.len { _och(s[i]) }
+}
+
+@no_alloc
+fn _ostr_esc(ptr: i64, n: i64) {
+    _init_hex()
+    for i in 0..n {
+        c = arena.rd8(ptr + i)
+        if c == 34 {
+            _och(92)
+            _och(34)
+        } else if c == 92 {
+            _och(92)
+            _och(92)
+        } else if c == 10 {
+            _och(92)
+            _och(110)
+        } else if c == 13 {
+            _och(92)
+            _och(114)
+        } else if c == 9 {
+            _och(92)
+            _och(116)
+        } else if c < 32 {
+            _och(92)
+            _och(117)
+            _och(48)
+            _och(48)
+            _och(_dev_hex[(c >> 4) & 15])
+            _och(_dev_hex[c & 15])
+        } else {
+            _och(c)
+        }
+    }
+}
+
+@no_alloc
+fn _oint(val: i64) {
+    v = val
+    if v == 0 {
+        _och(48)
+        return
+    }
+    if v < 0 {
+        _och(45)
+        if v == -9223372036854775808 {
+            _ostr("9223372036854775808")
+            return
+        }
+        v = 0 - v
+    }
+    d = 0
+    loop v > 0 {
+        _dev_num[d] = 48 + (v % 10)
+        v = v / 10
+        d += 1
+    }
+    loop d > 0 {
+        d -= 1
+        _och(_dev_num[d])
+    }
+}
+
+@no_alloc
+fn _emit_kind_name(k: i64) {
+    if k == 1 { _ostr("program.start") }
+    if k == 2 { _ostr("program.exit") }
+    if k == 3 { _ostr("function.enter") }
+    if k == 4 { _ostr("function.exit") }
+    if k == 5 { _ostr("variable.write") }
+    if k == 6 { _ostr("branch.taken") }
+    if k == 7 { _ostr("log.emit") }
+    if k == 8 { _ostr("checkpoint") }
+    if k == 9 { _ostr("error.raise") }
+    if k == 10 { _ostr("memory.alloc") }
+    if k == 11 { _ostr("memory.free") }
+    if k < 1 or k > 11 { _ostr("unknown") }
+}
+
+fn dump_jsonl(fd: i64) -> i64 {
+    _ensure_init()
+    w = atomic.load(g_dev_ring_base + 32)
+    start = 0
+    if w > g_dev_ring_slots { start = w - g_dev_ring_slots }
+    emitted = 0
+    op = _out_ptr()
+    idx = start
+    loop idx < w {
+        slot = idx & g_dev_ring_mask
+        rp = g_dev_ring_base + 64 + slot * 128
+        g_dev_out_len = 0
+        _ostr("{\"seq\":")
+        _oint(atomic.load(rp))
+        _ostr(",\"ts_ms\":")
+        _oint(atomic.load(rp + 8))
+        _ostr(",\"type\":\"")
+        _emit_kind_name(atomic.load(rp + 16))
+        _ostr("\",\"line\":")
+        _oint(atomic.load(rp + 24))
+        _ostr(",\"a\":")
+        _oint(atomic.load(rp + 32))
+        _ostr(",\"b\":")
+        _oint(atomic.load(rp + 40))
+        _ostr(",\"label\":\"")
+        ml = atomic.load(rp + 48)
+        if ml > 72 { ml = 72 }
+        _ostr_esc(rp + 56, ml)
+        _ostr("\"}\n")
+        sys.write(fd, op, g_dev_out_len)
+        idx += 1
+        emitted += 1
+    }
+    return emitted
+}
+
+fn fnv1a_bytes(ptr: i64, n: i64) -> i64 {
+    h = -3750763034362895579
+    prime = 1099511628211
+    for i in 0..n {
+        b = arena.rd8(ptr + i)
+        h = (h ^ b) * prime
+    }
+    return h
+}

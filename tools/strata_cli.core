@@ -218,6 +218,175 @@ fn _emit_ring_slot_cli(base: i64, slot: i64, text_mode: i64) {
 }
 
 @no_alloc
+fn _dev_match_import(ptr: i64, avail: i64, lit: []u8) -> i64 {
+    if avail < lit.len { return 0 }
+    for i in 0..lit.len {
+        if strata_common.rd_u8(ptr + i) != lit[i] { return 0 }
+    }
+    if avail == lit.len { return 1 }
+    nx = strata_common.rd_u8(ptr + lit.len)
+    if nx == 10 or nx == 13 or nx == 32 or nx == 9 or nx == 35 { return 1 }
+    return 0
+}
+
+fn _dev_kind_eq(k: i64, ptr: i64) -> i64 {
+    if ptr == 0 { return 1 }
+    if k == 1 and _cstr_eq(ptr, "program.start") == 1 { return 1 }
+    if k == 2 and _cstr_eq(ptr, "program.exit") == 1 { return 1 }
+    if k == 3 and _cstr_eq(ptr, "function.enter") == 1 { return 1 }
+    if k == 4 and _cstr_eq(ptr, "function.exit") == 1 { return 1 }
+    if k == 5 and _cstr_eq(ptr, "variable.write") == 1 { return 1 }
+    if k == 6 and _cstr_eq(ptr, "branch.taken") == 1 { return 1 }
+    if k == 7 and _cstr_eq(ptr, "log.emit") == 1 { return 1 }
+    if k == 8 and _cstr_eq(ptr, "checkpoint") == 1 { return 1 }
+    if k == 9 and _cstr_eq(ptr, "error.raise") == 1 { return 1 }
+    if k == 10 and _cstr_eq(ptr, "memory.alloc") == 1 { return 1 }
+    if k == 11 and _cstr_eq(ptr, "memory.free") == 1 { return 1 }
+    return 0
+}
+
+fn _dev_j_kind(k: i64) {
+    if k == 1 { strata_common.j_str("program.start") }
+    if k == 2 { strata_common.j_str("program.exit") }
+    if k == 3 { strata_common.j_str("function.enter") }
+    if k == 4 { strata_common.j_str("function.exit") }
+    if k == 5 { strata_common.j_str("variable.write") }
+    if k == 6 { strata_common.j_str("branch.taken") }
+    if k == 7 { strata_common.j_str("log.emit") }
+    if k == 8 { strata_common.j_str("checkpoint") }
+    if k == 9 { strata_common.j_str("error.raise") }
+    if k == 10 { strata_common.j_str("memory.alloc") }
+    if k == 11 { strata_common.j_str("memory.free") }
+    if k < 1 or k > 11 { strata_common.j_str("unknown") }
+}
+
+fn _dev_is_secret(ptr: i64, n: i64) -> i64 {
+    if n < 3 { return 0 }
+    for i in 0..n {
+        if i + 5 <= n {
+            c0 = strata_common.rd_u8(ptr + i) | 32
+            c1 = strata_common.rd_u8(ptr + i + 1) | 32
+            c2 = strata_common.rd_u8(ptr + i + 2) | 32
+            c3 = strata_common.rd_u8(ptr + i + 3) | 32
+            c4 = strata_common.rd_u8(ptr + i + 4) | 32
+            if c0 == 116 and c1 == 111 and c2 == 107 and c3 == 101 and c4 == 110 { return 1 }
+        }
+        if i + 4 <= n {
+            c0 = strata_common.rd_u8(ptr + i) | 32
+            c1 = strata_common.rd_u8(ptr + i + 1) | 32
+            c2 = strata_common.rd_u8(ptr + i + 2) | 32
+            c3 = strata_common.rd_u8(ptr + i + 3) | 32
+            if c0 == 112 and c1 == 97 and c2 == 115 and c3 == 115 { return 1 }
+        }
+        if i + 6 <= n {
+            c0 = strata_common.rd_u8(ptr + i) | 32
+            c1 = strata_common.rd_u8(ptr + i + 1) | 32
+            c2 = strata_common.rd_u8(ptr + i + 2) | 32
+            c3 = strata_common.rd_u8(ptr + i + 3) | 32
+            c4 = strata_common.rd_u8(ptr + i + 4) | 32
+            c5 = strata_common.rd_u8(ptr + i + 5) | 32
+            if c0 == 115 and c1 == 101 and c2 == 99 and c3 == 114 and c4 == 101 and c5 == 116 { return 1 }
+        }
+        if i + 3 <= n {
+            c0 = strata_common.rd_u8(ptr + i) | 32
+            c1 = strata_common.rd_u8(ptr + i + 1) | 32
+            c2 = strata_common.rd_u8(ptr + i + 2) | 32
+            if c0 == 107 and c1 == 101 and c2 == 121 { return 1 }
+        }
+    }
+    return 0
+}
+
+fn _dev_emit_slot(rbase: i64, slot: i64, json_mode: i64, redact: i64) {
+    rp = rbase + 64 + slot * 128
+    seq = atomic.load(rp)
+    ts = atomic.load(rp + 8)
+    k = atomic.load(rp + 16)
+    ln = atomic.load(rp + 24)
+    va = atomic.load(rp + 32)
+    vb = atomic.load(rp + 40)
+    ml = atomic.load(rp + 48)
+    if ml < 0 { ml = 0 }
+    if ml > 72 { ml = 72 }
+    is_sec = 0
+    if redact == 1 and k == 5 and _dev_is_secret(rp + 56, ml) == 1 { is_sec = 1 }
+    strata_common.j_reset()
+    if json_mode == 1 {
+        strata_common.j_str("{\"seq\":")
+        strata_common.j_int(seq)
+        strata_common.j_str(",\"ts_ms\":")
+        strata_common.j_int(ts)
+        strata_common.j_str(",\"type\":\"")
+        _dev_j_kind(k)
+        strata_common.j_str("\",\"line\":")
+        strata_common.j_int(ln)
+        if is_sec == 1 {
+            strata_common.j_str(",\"a\":\"<REDACTED>\",\"b\":\"<REDACTED>\"")
+        } else {
+            strata_common.j_str(",\"a\":")
+            strata_common.j_int(va)
+            strata_common.j_str(",\"b\":")
+            strata_common.j_int(vb)
+        }
+        strata_common.j_str(",\"label\":\"")
+        for i in 0..ml { strata_common.j_ch_escaped(strata_common.rd_u8(rp + 56 + i)) }
+        strata_common.j_str("\"}\n")
+    } else {
+        strata_common.j_ch(35)
+        strata_common.j_int(seq)
+        strata_common.j_ch(32)
+        _dev_j_kind(k)
+        strata_common.j_str(" L")
+        strata_common.j_int(ln)
+        strata_common.j_ch(32)
+        for i in 0..ml { strata_common.j_ch(strata_common.rd_u8(rp + 56 + i)) }
+        if is_sec == 1 {
+            strata_common.j_str(" <REDACTED>\n")
+        } else {
+            strata_common.j_str(" a=")
+            strata_common.j_int(va)
+            strata_common.j_str(" b=")
+            strata_common.j_int(vb)
+            strata_common.j_ch(10)
+        }
+    }
+    strata_common.j_flush(1)
+}
+
+fn _dev_fnv_hex_u64(v: i64) {
+    hx = "0123456789abcdef"
+    sh = 60
+    loop sh >= 0 {
+        nib = (v >> sh) & 15
+        strata_common.j_ch(hx[nib])
+        sh -= 4
+    }
+}
+
+fn _dev_open_ring(path_ptr: i64) -> i64 {
+    fd = sys.open(path_ptr, 0, 0)
+    if fd < 0 { return 0 }
+    fsz = sys.lseek(fd, 0, 2)
+    if fsz < 64 {
+        sys.close(fd)
+        return 0
+    }
+    base = sys.mmap(0, fsz, 1, 1, fd, 0)
+    sys.close(fd)
+    if base < 0 and base > -4096 { return 0 }
+    magic = 3555105115814909011
+    if atomic.load(base) != magic or atomic.load(base + 8) != 1 or atomic.load(base + 24) != 128 {
+        sys.munmap(base, fsz)
+        return 0
+    }
+    rslots = atomic.load(base + 16)
+    if rslots < 1 or (64 + rslots * 128) > fsz {
+        sys.munmap(base, fsz)
+        return 0
+    }
+    return base
+}
+
 fn _env_is_one(envp_ptr: i64, name: []u8) -> i64 {
     i = 0
     loop i < 512 {
@@ -847,12 +1016,12 @@ if argc == 2 {
     }
     if strata_common.str_eq(cmd, "features") == 1 {
         _puts(1, "{\n  \"schema_version\": \"1.0\",\n  \"language\": \"STRATA\",\n  \"version\": \"0.8.0\",\n  \"target\": \"linux-x86_64\",\n  \"targets\": [\n    \"linux-x86_64\",\n    \"windows-x86_64\",\n    \"universal-x86_64\",\n    \"all\"\n  ],\n  \"abi\": \"internal-gpr-with-rax-rdx-fat-return\",\n")
-        _puts(1, "  \"commands\": [\n    \"check\",\n    \"verify\",\n    \"build\",\n    \"run\",\n    \"test\",\n    \"mutate\",\n    \"bench\",\n    \"xray\",\n    \"ir\",\n    \"doc\",\n    \"debug\",\n    \"new\",\n    \"clean\",\n    \"fetch\",\n    \"features\",\n    \"sign\",\n    \"verify-sig\",\n    \"inspect\",\n    \"exec\",\n    \"repl\",\n    \"log\"\n  ],\n")
+        _puts(1, "  \"commands\": [\n    \"check\",\n    \"verify\",\n    \"build\",\n    \"run\",\n    \"test\",\n    \"mutate\",\n    \"bench\",\n    \"xray\",\n    \"ir\",\n    \"doc\",\n    \"debug\",\n    \"new\",\n    \"clean\",\n    \"fetch\",\n    \"features\",\n    \"sign\",\n    \"verify-sig\",\n    \"inspect\",\n    \"exec\",\n    \"repl\",\n    \"log\",\n    \"dev\"\n  ],\n")
         _puts(1, "  \"features\": {\n    \"layers_core4_to_core0\": true,\n    \"zero_libc_elf64\": true,\n    \"windows_pe64_cross_compile\": true,\n    \"universal_suef_v1\": true,\n    \"ui_toolkit\": true,\n    \"native_wayland_gui\": true,\n    \"native_win32_gui\": true,\n    \"os_threads\": true,\n    \"hardware_atomics\": true,\n    \"shared_memory_ipc\": true,\n    \"subprocess_run\": true,\n    \"mutation_testing\": true,\n    \"wx_elf64\": true,\n    \"self_hosted_stage2\": true,\n")
         _puts(1, "    \"struct_sroa\": true,\n    \"enums\": true,\n    \"result_type\": true,\n    \"try_operator\": true,\n    \"must_use_result\": true,\n    \"debug_error_return_trace\": true,\n    \"xray_error_flow\": true,\n    \"table_soa\": true,\n    \"table_aos\": true,\n    \"simd_avx2\": true,\n    \"soa_min_max\": true,\n    \"soa_fusion\": true,\n    \"slices_u8\": true,\n    \"defer\": true,\n    \"string_interpolation\": true,\n")
         _puts(1, "    \"effect_no_alloc\": true,\n    \"effect_no_io\": true,\n    \"effect_no_syscall\": true,\n    \"effect_pure\": true,\n    \"compile_time_tests_and_mocks\": true,\n    \"doc_comments_and_doctests\": true,\n    \"inline_core1_asm\": true,\n    \"generics\": false,\n    \"option_type\": true,\n    \"project_manifest_toml\": true,\n    \"package_dependencies_toml\": true,\n    \"target_conditional_compilation\": true,\n    \"extern_dll_imports\": true,\n")
         _puts(1, "    \"resource_must_close\": true,\n    \"modulo_operator\": true,\n    \"if_expressions\": true,\n    \"print_expr_interpolation\": true,\n    \"implicit_exit_zero\": true,\n    \"native_wx_repl\": true,\n    \"sys_wx_exec\": true,\n    \"tuples\": false,\n    \"closures\": false,\n    \"async_await\": false,\n    \"garbage_collector\": false,\n    \"implicit_malloc\": false\n  },\n")
-        _puts(1, "  \"stdlib\": [\n    \"std.arena\",\n    \"std.atomic\",\n    \"std.channel\",\n    \"std.codec\",\n    \"std.collections\",\n    \"std.crypto\",\n    \"std.datetime\",\n    \"std.dict\",\n    \"std.file\",\n    \"std.fs\",\n    \"std.io\",\n    \"std.ipc\",\n    \"std.json\",\n    \"std.json_scan\",\n    \"std.list\",\n    \"std.log\",\n    \"std.math\",\n    \"std.net\",\n    \"std.os\",\n    \"std.path\",\n    \"std.process\",\n    \"std.re\",\n    \"std.sha256\",\n    \"std.string\",\n    \"std.sync\",\n    \"std.sys\",\n    \"std.time\",\n    \"std.toml\",\n    \"std.ui\",\n    \"std.wayland\"\n  ]\n}\n")
+        _puts(1, "  \"stdlib\": [\n    \"std.arena\",\n    \"std.atomic\",\n    \"std.channel\",\n    \"std.codec\",\n    \"std.collections\",\n    \"std.crypto\",\n    \"std.datetime\",\n    \"std.dev\",\n    \"std.dict\",\n    \"std.file\",\n    \"std.fs\",\n    \"std.io\",\n    \"std.ipc\",\n    \"std.json\",\n    \"std.json_scan\",\n    \"std.list\",\n    \"std.log\",\n    \"std.math\",\n    \"std.net\",\n    \"std.os\",\n    \"std.path\",\n    \"std.process\",\n    \"std.re\",\n    \"std.sha256\",\n    \"std.string\",\n    \"std.sync\",\n    \"std.sys\",\n    \"std.time\",\n    \"std.toml\",\n    \"std.ui\",\n    \"std.wayland\"\n  ]\n}\n")
         exit(0)
     }
 }
@@ -960,6 +1129,277 @@ if strata_common.str_eq(cmd, "log") == 1 {
             exit(0)
         }
         time.sleep_ms(5)
+    }
+}
+
+# 0a) dev (status | events | replay | agent) -> native zero-Python STR_DEV1 inspector
+#     ('dev debug' / 'dev run' fall through to Python Core 2 interpreter below)
+if strata_common.str_eq(cmd, "dev") == 1 {
+    dsub = 0
+    if argc >= 3 { dsub = rd_u64(argv_ptr + 2 * 8) }
+    d_is_status = 0
+    if dsub == 0 { d_is_status = 1 }
+    if dsub != 0 and _cstr_eq(dsub, "status") == 1 { d_is_status = 1 }
+    d_is_events = 0
+    if dsub != 0 and _cstr_eq(dsub, "events") == 1 { d_is_events = 1 }
+    d_is_replay = 0
+    if dsub != 0 and _cstr_eq(dsub, "replay") == 1 { d_is_replay = 1 }
+    d_is_agent = 0
+    if dsub != 0 and _cstr_eq(dsub, "agent") == 1 { d_is_agent = 1 }
+    if d_is_status == 1 {
+        d_json = 0
+        d_target = 0
+        di = 3
+        if dsub == 0 { di = 2 }
+        loop di < argc {
+            dap = rd_u64(argv_ptr + di * 8)
+            if _cstr_eq(dap, "--json") == 1 {
+                d_json = 1
+            } else if strata_common.rd_u8(dap) != 45 {
+                d_target = dap
+            }
+            di += 1
+        }
+        if d_target == 0 {
+            d_toml = _load_toml()
+            if d_toml == 1 and t_entry_len > 0 {
+                d_target = _pool_cur()
+                for j in 0..t_entry_len {
+                    _pb_ch(_t_entry[j])
+                }
+                _pb_ch(0)
+            }
+        }
+        if d_target == 0 {
+            _puts(2, "error: strata dev status requires a .core file or strata.toml entry\n")
+            exit(1)
+        }
+        dfd = sys.open(d_target, 0, 0)
+        if dfd < 0 {
+            _puts(2, "error: cannot open source file\n")
+            exit(1)
+        }
+        dfsz = sys.lseek(dfd, 0, 2)
+        dbase = 0
+        if dfsz > 0 {
+            dbase = sys.mmap(0, dfsz, 1, 1, dfd, 0)
+        }
+        sys.close(dfd)
+        dh = -3750763034362895579
+        dprime = 1099511628211
+        dtests = 0
+        dhas_dev = 0
+        dhas_log = 0
+        if dbase != 0 and not (dbase < 0 and dbase > -4096) {
+            dpos = 0
+            dat_ls = 1
+            loop dpos < dfsz {
+                ch = strata_common.rd_u8(dbase + dpos)
+                dh = (dh ^ ch) * dprime
+                if dat_ls == 1 and ch != 32 and ch != 9 {
+                    dat_ls = 0
+                    if dpos + 5 <= dfsz and strata_common.rd_u8(dbase + dpos) == 116 and strata_common.rd_u8(dbase + dpos + 1) == 101 and strata_common.rd_u8(dbase + dpos + 2) == 115 and strata_common.rd_u8(dbase + dpos + 3) == 116 and strata_common.rd_u8(dbase + dpos + 4) == 32 {
+                        dtests += 1
+                    }
+                    if _dev_match_import(dbase + dpos, dfsz - dpos, "import std.dev") == 1 {
+                        dhas_dev = 1
+                    }
+                    if _dev_match_import(dbase + dpos, dfsz - dpos, "import std.log") == 1 {
+                        dhas_log = 1
+                    }
+                }
+                if ch == 10 { dat_ls = 1 }
+                dpos += 1
+            }
+            sys.munmap(dbase, dfsz)
+        }
+        dh_ok = sys.access(stratac_bin, 1)
+        strata_common.j_reset()
+        if d_json == 1 {
+            strata_common.j_str("{\"ok\":true,\"command\":\"dev\",\"action\":\"status\",\"engine\":\"native\",\"entry\":\"")
+            dtlen = _cstr_len(d_target)
+            for k in 0..dtlen { strata_common.j_ch_escaped(strata_common.rd_u8(d_target + k)) }
+            strata_common.j_str("\",\"bytes\":")
+            strata_common.j_int(dfsz)
+            strata_common.j_str(",\"build_id\":\"")
+            _dev_fnv_hex_u64(dh)
+            strata_common.j_str("\",\"embedded_tests\":")
+            strata_common.j_int(dtests)
+            strata_common.j_str(",\"imports_std_dev\":")
+            if dhas_dev == 1 { strata_common.j_str("true") } else { strata_common.j_str("false") }
+            strata_common.j_str(",\"imports_std_log\":")
+            if dhas_log == 1 { strata_common.j_str("true") } else { strata_common.j_str("false") }
+            strata_common.j_str(",\"engines\":{\"native_stratac\":")
+            if dh_ok == 0 { strata_common.j_str("true") } else { strata_common.j_str("false") }
+            strata_common.j_str(",\"std_dev_ring\":true}}\n")
+        } else {
+            strata_common.j_str("STRATA Native DevSystem v0.2 (zero-Python)\n  Entry:    ")
+            dtlen = _cstr_len(d_target)
+            for k in 0..dtlen { strata_common.j_ch(strata_common.rd_u8(d_target + k)) }
+            strata_common.j_str("\n  Build ID: ")
+            _dev_fnv_hex_u64(dh)
+            strata_common.j_str("\n  Bytes:    ")
+            strata_common.j_int(dfsz)
+            strata_common.j_str("\n  Tests:    ")
+            strata_common.j_int(dtests)
+            strata_common.j_str(" embedded block(s)\n  std.dev:  ")
+            if dhas_dev == 1 { strata_common.j_str("imported") } else { strata_common.j_str("not imported (0 B overhead)") }
+            strata_common.j_str("\n  std.log:  ")
+            if dhas_log == 1 { strata_common.j_str("imported") } else { strata_common.j_str("not imported (0 B overhead)") }
+            strata_common.j_str("\n  Engines:  stage2-stratac=")
+            if dh_ok == 0 { strata_common.j_str("OK") } else { strata_common.j_str("MISSING") }
+            strata_common.j_str(", ring=STR_DEV1\n")
+        }
+        strata_common.j_flush(1)
+        exit(0)
+    }
+    if d_is_events == 1 or d_is_replay == 1 or d_is_agent == 1 {
+        d_json = 0
+        d_last = -1
+        d_limit = 50
+        d_seek = -1
+        d_type = 0
+        d_tool = 0
+        d_path = 0
+        di = 3
+        loop di < argc {
+            dap = rd_u64(argv_ptr + di * 8)
+            if _cstr_eq(dap, "--json") == 1 {
+                d_json = 1
+            } else if _cstr_starts_with(dap, "--last=") == 1 {
+                lv = 0
+                ln = _cstr_len(dap)
+                for lj in 7..ln {
+                    c = strata_common.rd_u8(dap + lj)
+                    if c >= 48 and c <= 57 { lv = lv * 10 + (c - 48) }
+                }
+                d_last = lv
+            } else if _cstr_starts_with(dap, "--limit=") == 1 {
+                lv = 0
+                ln = _cstr_len(dap)
+                for lj in 8..ln {
+                    c = strata_common.rd_u8(dap + lj)
+                    if c >= 48 and c <= 57 { lv = lv * 10 + (c - 48) }
+                }
+                if lv > 500 { lv = 500 }
+                d_limit = lv
+            } else if _cstr_starts_with(dap, "--seek=") == 1 {
+                lv = 0
+                ln = _cstr_len(dap)
+                for lj in 7..ln {
+                    c = strata_common.rd_u8(dap + lj)
+                    if c >= 48 and c <= 57 { lv = lv * 10 + (c - 48) }
+                }
+                d_seek = lv
+            } else if _cstr_starts_with(dap, "--type=") == 1 {
+                d_type = dap + 7
+            } else if _cstr_starts_with(dap, "--tool=") == 1 {
+                d_tool = dap + 7
+            } else if strata_common.rd_u8(dap) != 45 {
+                d_path = dap
+            }
+            di += 1
+        }
+        if d_is_agent == 1 and (d_tool == 0 or _cstr_eq(d_tool, "list") == 1) {
+            _puts(1, "{\"ok\":true,\"command\":\"dev\",\"action\":\"agent\",\"engine\":\"native\",\"tools\":[{\"name\":\"summary\",\"permission\":\"observe\"},{\"name\":\"events\",\"permission\":\"observe\"},{\"name\":\"checkpoints\",\"permission\":\"observe\"},{\"name\":\"seek\",\"permission\":\"diagnose\"}]}\n")
+            exit(0)
+        }
+        if d_path == 0 {
+            _puts(2, "error: requires a STR_DEV1 .dev ring file path\n")
+            exit(2)
+        }
+        rbase = _dev_open_ring(d_path)
+        if rbase == 0 {
+            _puts(2, "error: invalid or unreadable STR_DEV1 ring file\n")
+            exit(1)
+        }
+        rslots = atomic.load(rbase + 16)
+        rmask = rslots - 1
+        wseq = atomic.load(rbase + 32)
+        b_id = atomic.load(rbase + 40)
+        cp_tot = atomic.load(rbase + 56)
+        dropped = 0
+        start_s = 0
+        if wseq > rslots {
+            dropped = wseq - rslots
+            start_s = wseq - rslots
+        }
+        if d_is_agent == 1 and _cstr_eq(d_tool, "summary") == 1 {
+            strata_common.j_reset()
+            strata_common.j_str("{\"status\":\"ok\",\"engine\":\"native\",\"build_id\":\"")
+            _dev_fnv_hex_u64(b_id)
+            strata_common.j_str("\",\"slots\":")
+            strata_common.j_int(rslots)
+            strata_common.j_str(",\"total_emitted\":")
+            strata_common.j_int(wseq)
+            strata_common.j_str(",\"retained\":")
+            strata_common.j_int(wseq - start_s)
+            strata_common.j_str(",\"dropped\":")
+            strata_common.j_int(dropped)
+            strata_common.j_str(",\"checkpoints\":")
+            strata_common.j_int(cp_tot)
+            strata_common.j_str("}\n")
+            strata_common.j_flush(1)
+            sys.munmap(rbase, 64 + rslots * 128)
+            exit(0)
+        }
+        if d_is_replay == 1 or (d_is_agent == 1 and (_cstr_eq(d_tool, "checkpoints") == 1 or _cstr_eq(d_tool, "seek") == 1)) {
+            want_cp = d_seek
+            if d_is_agent == 1 and _cstr_eq(d_tool, "seek") == 1 and want_cp < 0 { want_cp = 0 }
+            cp_idx = 0
+            found_cp = 0
+            rs = start_s
+            loop rs < wseq {
+                slot = rs & rmask
+                rp = rbase + 64 + slot * 128
+                if atomic.load(rp + 16) == 8 {
+                    if want_cp < 0 or cp_idx == want_cp {
+                        _dev_emit_slot(rbase, slot, 1, 1)
+                        found_cp = 1
+                        if want_cp >= 0 { break }
+                    }
+                    cp_idx += 1
+                }
+                rs += 1
+            }
+            sys.munmap(rbase, 64 + rslots * 128)
+            if want_cp >= 0 and found_cp == 0 {
+                _puts(2, "error: checkpoint index not found\n")
+                exit(1)
+            }
+            exit(0)
+        }
+        if d_last >= 0 {
+            want_s = wseq - d_last
+            if want_s > start_s { start_s = want_s }
+        }
+        redact_mode = 0
+        out_json = d_json
+        if d_is_agent == 1 {
+            redact_mode = 1
+            out_json = 1
+        }
+        rs = start_s
+        emitted = 0
+        loop rs < wseq and emitted < d_limit {
+            slot = rs & rmask
+            rp = rbase + 64 + slot * 128
+            rk = atomic.load(rp + 16)
+            if _dev_kind_eq(rk, d_type) == 1 {
+                _dev_emit_slot(rbase, slot, out_json, redact_mode)
+                emitted += 1
+            }
+            rs += 1
+        }
+        if d_json == 1 and dropped > 0 and d_is_agent == 0 {
+            strata_common.j_reset()
+            strata_common.j_str("{\"meta\":true,\"dropped\":")
+            strata_common.j_int(dropped)
+            strata_common.j_str("}\n")
+            strata_common.j_flush(1)
+        }
+        sys.munmap(rbase, 64 + rslots * 128)
+        exit(0)
     }
 }
 
