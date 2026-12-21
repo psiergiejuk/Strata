@@ -10,6 +10,24 @@ def _fmt_span(span: dict[str, Any]) -> str:
     return f"{span['file']}:{span['line']}:{span['col']}"
 
 
+def _loop_has_soa_load(stmts: list[dict[str, Any]]) -> bool:
+    """Return True if a loop body reads a SoA column scalarly without nested loops."""
+    for st in stmts:
+        k = st.get("node")
+        if k == "LoopStmt":
+            return False
+        stack: list[Any] = [st]
+        while stack:
+            cur = stack.pop()
+            if isinstance(cur, dict):
+                if cur.get("node") == "SoALoad":
+                    return True
+                stack.extend(cur.values())
+            elif isinstance(cur, list):
+                stack.extend(cur)
+    return False
+
+
 def _fmt_hex_spaced(raw_hex: str) -> str:
     return " ".join(raw_hex[i : i + 2] for i in range(0, len(raw_hex), 2))
 
@@ -105,7 +123,10 @@ def _render_high_stmts(stmts: list[dict[str, Any]], layer: str, indent: str, lin
                 _render_high_stmts(stmt["else_body"], layer, indent + "  ", lines)
             lines.append(f"{indent}}}")
         elif kind == "LoopStmt":
-            lines.append(f"{indent}loop {_fmt_expr(stmt['cond'])} {{  # {_fmt_span(stmt['span'])}")
+            hint = ""
+            if layer == "core2" and _loop_has_soa_load(stmt.get("body", [])):
+                hint = "  [hint: consider table.count/sum/min/max for AVX2]"
+            lines.append(f"{indent}loop {_fmt_expr(stmt['cond'])} {{  # {_fmt_span(stmt['span'])}{hint}")
             _render_high_stmts(stmt["body"], layer, indent + "  ", lines)
             lines.append(f"{indent}}}")
         elif kind == "ReturnStmt":
@@ -252,6 +273,8 @@ def render_layer(ir: dict[str, Any]) -> str:
                 text = "rax = hsum(ymm0)"
             elif kind == "Avx2ZeroUpper":
                 text = "vzeroupper"
+            elif kind == "CpuidHasAvx2":
+                text = "rax = cpuid_has_avx2()"
             elif kind == "MovToXmm":
                 text = f"xmm{inst['xmm']} = {inst['src']}"
             elif kind == "MovFromXmm":

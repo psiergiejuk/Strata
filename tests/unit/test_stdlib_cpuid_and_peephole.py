@@ -1,0 +1,144 @@
+from __future__ import annotations
+
+import hashlib
+import subprocess
+import sys
+from pathlib import Path
+
+from strata.backend.elf64 import emit_from_core0
+from strata.backend.x86_64 import encode_cpuid_has_avx2
+from strata.pipeline import compile_all_layers
+from strata.xray.printer import render_layer
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def _build_and_run(tmp_path: Path, src: str, name: str, *, force_no_avx2: bool = False) -> subprocess.CompletedProcess[str]:
+    layers = compile_all_layers(src, filename=f"{name}.core")
+    raw = emit_from_core0(layers["core0"])
+    if force_no_avx2:
+        cpuid_bytes = encode_cpuid_has_avx2()
+        assert cpuid_bytes in raw, "expected CpuidHasAvx2 sequence in emitted ELF64"
+        # Patch probe in place to return rax = 0 (nop-padded to identical length) to exercise scalar fallback.
+        fake_no_avx2 = b"\x31\xc0" + b"\x90" * (len(cpuid_bytes) - 2)
+        raw = raw.replace(cpuid_bytes, fake_no_avx2)
+    exe = tmp_path / name
+    exe.write_bytes(raw)
+    exe.chmod(0o755)
+    return subprocess.run([str(exe)], capture_output=True, text=True, check=False)
+
+
+def test_cpuid_avx2_gas_parity_and_scalar_fallback(tmp_path: Path) -> None:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from differential.gas_oracle import assemble_text_bytes, core1_to_gas
+
+    # Exercise both SoACount (const and column-vs-column, exact multiple of 4 and odd tail) and SoASum.
+    src = (
+        "table s1[16] {\n  a: i64\n  b: i64\n}\n"
+        "table s2[19] {\n  v: i64\n}\n"
+        "i = 0\n"
+        "loop i < 16 {\n  s1.a[i] = i * 3\n  s1.b[i] = 20\n  i = i + 1\n}\n"
+        "j = 0\n"
+        "loop j < 19 {\n  s2.v[j] = j + 1\n  j = j + 1\n}\n"
+        "print(s1.count(a > b))\n"
+        "print(s1.count(a > 15))\n"
+        "print(s1.sum(a))\n"
+        "print(s2.count(v > 10))\n"
+        "print(s2.sum(v))\n"
+        "exit(0)\n"
+    )
+    layers = compile_all_layers(src, filename="cpuid_fb.core")
+    c1_insns = layers["core1"]["instructions"]
+    assert any(i["node"] == "CpuidHasAvx2" for i in c1_insns)
+    assert encode_cpuid_has_avx2() in assemble_text_bytes(core1_to_gas(layers["core1"]))
+
+    expected = [
+        str(sum(1 for i in range(16) if i * 3 > 20)),
+        str(sum(1 for i in range(16) if i * 3 > 15)),
+        str(sum(i * 3 for i in range(16))),
+        str(sum(1 for j in range(19) if j + 1 > 10)),
+        str(sum(j + 1 for j in range(19))),
+    ]
+
+    r_avx = _build_and_run(tmp_path, src, "cpuid_avx2", force_no_avx2=False)
+    assert r_avx.returncode == 0, r_avx.stderr
+    assert r_avx.stdout.strip().splitlines() == expected
+
+    r_fb = _build_and_run(tmp_path, src, "cpuid_scalar_fb", force_no_avx2=True)
+    assert r_fb.returncode == 0, r_fb.stderr
+    assert r_fb.stdout.strip().splitlines() == expected
+
+
+def test_std_sha256_crypto_json_file_helpers(tmp_path: Path) -> None:
+    s_in = tmp_path / "src.txt"
+    s_out = tmp_path / "dst.txt"
+    s_in.write_text("hello-strata-copy\n")
+
+    src = (
+        "import std.crypto\n"
+        "import std.file\n"
+        "import std.json\n"
+        "import std.sha256\n"
+        "import std.sys\n"
+        'msg = "abc"\n'
+        "sha256.sha256_mem(sys.slice_ptr(msg), msg.len)\n"
+        "print(sha256.out_byte(0))\n"
+        "print(sha256.out_byte(31))\n"
+        "print(crypto.hex_nibble(10))\n"
+        "print(crypto.hex_val(70))\n"
+        "print(crypto.hex_val(122))\n"
+        "print(json.needs_escape(34))\n"
+        "print(json.needs_escape(65))\n"
+        "print(json.escape_code(10))\n"
+        "print(json.escape_code(1))\n"
+        f'print(file.copy_file("{s_in}", "{s_out}"))\n'
+        "exit(0)\n"
+    )
+    res = _build_and_run(tmp_path, src, "std_helpers")
+    assert res.returncode == 0, res.stderr
+    dig = hashlib.sha256(b"abc").digest()
+    assert res.stdout.strip().splitlines() == [
+        str(dig[0]),
+        str(dig[31]),
+        str(ord("a")),
+        "15",
+        "-1",
+        "1",
+        "0",
+        str(ord("n")),
+        "-1",
+        str(len("hello-strata-copy\n")),
+    ]
+    assert s_out.read_text() == "hello-strata-copy\n"
+
+
+def test_strata_common_int64_min_and_json_escape(tmp_path: Path) -> None:
+    stratac = ROOT / "build" / "stratac"
+    if not stratac.exists():
+        return
+    (tmp_path / "strata_common.core").write_text((ROOT / "tools" / "strata_common.core").read_text())
+    prog = tmp_path / "jtest.core"
+    prog.write_text(
+        "import strata_common\n"
+        "strata_common.j_reset()\n"
+        "strata_common.j_int(-9223372036854775807 - 1)\n"
+        "strata_common.j_ch(10)\n"
+        'strata_common.j_str_escaped("a\\"b\\\\c\\n\\t")\n'
+        "strata_common.j_ch(10)\n"
+        "strata_common.j_ch_escaped(1)\n"
+        "strata_common.j_flush(1)\n"
+        "exit(0)\n"
+    )
+    exe = tmp_path / "jtest"
+    comp = subprocess.run([str(stratac), str(prog), str(exe)], cwd=ROOT, capture_output=True, text=True)
+    assert comp.returncode == 0, comp.stderr
+    run = subprocess.run([str(exe)], capture_output=True, text=True)
+    assert run.returncode == 0, run.stderr
+    assert run.stdout == '-9223372036854775808\na\\"b\\\\c\\n\\t\n\\u0001'
+
+
+def test_xray_soa_loop_avx2_hint() -> None:
+    soa_src = (ROOT / "examples" / "table_soa.core").read_text()
+    layers = compile_all_layers(soa_src, filename="table_soa.core")
+    text = render_layer(layers["core2"])
+    assert "table.count/sum/min/max for AVX2" in text

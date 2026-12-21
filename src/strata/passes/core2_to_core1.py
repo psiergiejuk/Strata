@@ -718,9 +718,21 @@ def _emit_expr(
 
         vec_iters = simd["vec_iters"]
         tail_rows = simd["tail_rows"]
+        total_rows = vec_iters * 4 + tail_rows
         if vec_iters > 0:
             lid = state.next_id()
             loop_lbl = f".L_simd_cnt_{lid}"
+            fallback_lbl = f".L_simd_fb_{lid}"
+            tail_chk_lbl = f".L_simd_tchk_{lid}"
+            done_lbl = f".L_simd_done_{lid}"
+            instructions.extend(
+                [
+                    {"node": "CpuidHasAvx2", "layer": "core1", "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "MovImm", "layer": "core1", "dst": "r11", "value": 0, "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "CmpReg", "layer": "core1", "left": "rax", "right": "r11", "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "Jcc", "layer": "core1", "cond": "je", "target": fallback_lbl, "span": copy_span(span), "tags": copy_tags(tags)},
+                ]
+            )
             if has_const:
                 c_lbl = f".rodata.simd_c_{len(state.rodata)}"
                 state.rodata.append(
@@ -759,21 +771,36 @@ def _emit_expr(
                     {"node": "Jcc", "layer": "core1", "cond": "jne", "target": loop_lbl, "span": copy_span(span), "tags": copy_tags(tags)},
                     {"node": "Avx2HsumYmm0ToRax", "layer": "core1", "span": copy_span(span), "tags": copy_tags(tags)},
                     {"node": "Avx2ZeroUpper", "layer": "core1", "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "MovImm", "layer": "core1", "dst": "r10", "value": tail_rows, "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "Jmp", "layer": "core1", "target": tail_chk_lbl, "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "Label", "layer": "core1", "name": fallback_lbl, "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "MovImm", "layer": "core1", "dst": "rax", "value": 0, "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "MovImm", "layer": "core1", "dst": "r10", "value": total_rows, "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "Label", "layer": "core1", "name": tail_chk_lbl, "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "MovImm", "layer": "core1", "dst": "r11", "value": 0, "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "CmpReg", "layer": "core1", "left": "r10", "right": "r11", "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "Jcc", "layer": "core1", "cond": "je", "target": done_lbl, "span": copy_span(span), "tags": copy_tags(tags)},
                 ]
             )
         else:
+            done_lbl = None
             instructions.append({"node": "MovImm", "layer": "core1", "dst": "rax", "value": 0, "span": copy_span(span), "tags": copy_tags(tags)})
 
-        if tail_rows > 0:
+        if vec_iters > 0 or tail_rows > 0:
             tid = state.next_id()
             t_loop = f".L_simd_tail_{tid}"
             t_skip = f".L_simd_skip_{tid}"
             inv_jcc = _INVERT_CMP[op]
             step = expr.get("stride", 8)
+            if vec_iters == 0:
+                instructions.extend(
+                    [
+                        {"node": "MovImm", "layer": "core1", "dst": "r10", "value": tail_rows, "span": copy_span(span), "tags": copy_tags(tags)},
+                        {"node": "MovImm", "layer": "core1", "dst": "r11", "value": 0, "span": copy_span(span), "tags": copy_tags(tags)},
+                    ]
+                )
             instructions.extend(
                 [
-                    {"node": "MovImm", "layer": "core1", "dst": "r10", "value": tail_rows, "span": copy_span(span), "tags": copy_tags(tags)},
-                    {"node": "MovImm", "layer": "core1", "dst": "r11", "value": 0, "span": copy_span(span), "tags": copy_tags(tags)},
                     {"node": "Label", "layer": "core1", "name": t_loop, "span": copy_span(span), "tags": copy_tags(tags)},
                     {"node": "LoadMem64", "layer": "core1", "dst": "rcx", "addr": "r8", "span": copy_span(span), "tags": copy_tags(tags)},
                     (
@@ -797,6 +824,8 @@ def _emit_expr(
                     {"node": "Jcc", "layer": "core1", "cond": "jne", "target": t_loop, "span": copy_span(span), "tags": copy_tags(tags)},
                 ]
             )
+        if done_lbl is not None:
+            instructions.append({"node": "Label", "layer": "core1", "name": done_lbl, "span": copy_span(span), "tags": copy_tags(tags)})
         if target_reg != "rax":
             instructions.append({"node": "MovReg", "layer": "core1", "dst": target_reg, "src": "rax", "span": copy_span(span), "tags": copy_tags(tags)})
         return
@@ -813,11 +842,19 @@ def _emit_expr(
 
         vec_iters = simd["vec_iters"]
         tail_rows = simd["tail_rows"]
+        total_rows = vec_iters * 4 + tail_rows
         if vec_iters > 0:
             lid = state.next_id()
             loop_lbl = f".L_simd_sum_{lid}"
+            fallback_lbl = f".L_simd_sum_fb_{lid}"
+            tail_chk_lbl = f".L_simd_sum_tchk_{lid}"
+            done_lbl = f".L_simd_sum_done_{lid}"
             instructions.extend(
                 [
+                    {"node": "CpuidHasAvx2", "layer": "core1", "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "MovImm", "layer": "core1", "dst": "r11", "value": 0, "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "CmpReg", "layer": "core1", "left": "rax", "right": "r11", "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "Jcc", "layer": "core1", "cond": "je", "target": fallback_lbl, "span": copy_span(span), "tags": copy_tags(tags)},
                     {"node": "Avx2ZeroYmm0", "layer": "core1", "span": copy_span(span), "tags": copy_tags(tags)},
                     {"node": "MovImm", "layer": "core1", "dst": "r10", "value": vec_iters, "span": copy_span(span), "tags": copy_tags(tags)},
                     {"node": "MovImm", "layer": "core1", "dst": "r11", "value": 0, "span": copy_span(span), "tags": copy_tags(tags)},
@@ -830,18 +867,33 @@ def _emit_expr(
                     {"node": "Jcc", "layer": "core1", "cond": "jne", "target": loop_lbl, "span": copy_span(span), "tags": copy_tags(tags)},
                     {"node": "Avx2HsumYmm0ToRax", "layer": "core1", "span": copy_span(span), "tags": copy_tags(tags)},
                     {"node": "Avx2ZeroUpper", "layer": "core1", "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "MovImm", "layer": "core1", "dst": "r10", "value": tail_rows, "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "Jmp", "layer": "core1", "target": tail_chk_lbl, "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "Label", "layer": "core1", "name": fallback_lbl, "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "MovImm", "layer": "core1", "dst": "rax", "value": 0, "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "MovImm", "layer": "core1", "dst": "r10", "value": total_rows, "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "Label", "layer": "core1", "name": tail_chk_lbl, "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "MovImm", "layer": "core1", "dst": "r11", "value": 0, "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "CmpReg", "layer": "core1", "left": "r10", "right": "r11", "span": copy_span(span), "tags": copy_tags(tags)},
+                    {"node": "Jcc", "layer": "core1", "cond": "je", "target": done_lbl, "span": copy_span(span), "tags": copy_tags(tags)},
                 ]
             )
         else:
+            done_lbl = None
             instructions.append({"node": "MovImm", "layer": "core1", "dst": "rax", "value": 0, "span": copy_span(span), "tags": copy_tags(tags)})
 
-        if tail_rows > 0:
+        if vec_iters > 0 or tail_rows > 0:
             tid = state.next_id()
             t_loop = f".L_simd_sum_tail_{tid}"
+            if vec_iters == 0:
+                instructions.extend(
+                    [
+                        {"node": "MovImm", "layer": "core1", "dst": "r10", "value": tail_rows, "span": copy_span(span), "tags": copy_tags(tags)},
+                        {"node": "MovImm", "layer": "core1", "dst": "r11", "value": 0, "span": copy_span(span), "tags": copy_tags(tags)},
+                    ]
+                )
             instructions.extend(
                 [
-                    {"node": "MovImm", "layer": "core1", "dst": "r10", "value": tail_rows, "span": copy_span(span), "tags": copy_tags(tags)},
-                    {"node": "MovImm", "layer": "core1", "dst": "r11", "value": 0, "span": copy_span(span), "tags": copy_tags(tags)},
                     {"node": "Label", "layer": "core1", "name": t_loop, "span": copy_span(span), "tags": copy_tags(tags)},
                     {"node": "LoadMem64", "layer": "core1", "dst": "rcx", "addr": "r8", "span": copy_span(span), "tags": copy_tags(tags)},
                     {"node": "AddReg", "layer": "core1", "dst": "rax", "src": "rcx", "span": copy_span(span), "tags": copy_tags(tags)},
@@ -851,6 +903,8 @@ def _emit_expr(
                     {"node": "Jcc", "layer": "core1", "cond": "jne", "target": t_loop, "span": copy_span(span), "tags": copy_tags(tags)},
                 ]
             )
+        if done_lbl is not None:
+            instructions.append({"node": "Label", "layer": "core1", "name": done_lbl, "span": copy_span(span), "tags": copy_tags(tags)})
         if target_reg != "rax":
             instructions.append({"node": "MovReg", "layer": "core1", "dst": target_reg, "src": "rax", "span": copy_span(span), "tags": copy_tags(tags)})
         return
