@@ -226,3 +226,15 @@ def test_validator_checks_xmm_and_ymm_clobbers() -> None:
             {"node": "MovToXmm", "layer": "core1", "xmm": 16, "src": "rax", "span": {"file": "t.core", "line": 1, "col": 1}, "tags": []},
             "core1",
         )
+
+
+def test_native_launcher_version_matches_package() -> None:
+    from strata import __version__
+
+    _need_bootstrapped()
+    cli_bin = REPO_ROOT / "build" / "strata"
+    for flag in ("--version", "-v"):
+        proc = subprocess.run([str(cli_bin), flag], capture_output=True, text=True, check=True, env={})
+        assert proc.stdout == f"strata {__version__}\n"
+        assert proc.stderr == ""
+
