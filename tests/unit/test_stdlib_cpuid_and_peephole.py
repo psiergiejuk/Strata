@@ -518,7 +518,7 @@ def test_patch7_zero_python_default_commands(tmp_path: Path):
     proj = tmp_path / "proj"
     (proj / "build").mkdir(parents=True)
     (proj / "strata.toml").write_text('[project]\nname = "p"\nversion = "0.1.0"\nentry = "main.core"\n', encoding="utf-8")
-    cl1 = subprocess.run([str(launcher), "clean", "--json"], cwd=proj, env={"PATH": "/bin:/usr/bin"}, capture_output=True, text=True, check=True)
+    cl1 = subprocess.run([str(launcher), "clean", "--json"], cwd=proj, env=no_py_env, capture_output=True, text=True, check=True)
     cj1 = json.loads(cl1.stdout)
     assert cj1["ok"] is True and cj1["command"] == "clean" and cj1["removed"] is True and cj1["output_dir"] == str(proj / "build")
     cl2 = subprocess.run([str(launcher), "clean", "--json"], cwd=proj, env=no_py_env, capture_output=True, text=True, check=True)

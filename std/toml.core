@@ -1,0 +1,94 @@
+//! STRATA Standard Library: toml
+//! Zero-libc, zero-heap TOML line/inline-table scanning helpers shared by CLI & fetcher.
+
+import std.atomic
+import std.sys
+
+@no_alloc
+fn _b(base: i64, idx: i64) -> i64 {
+    addr = base + idx
+    aligned = addr & -8
+    shift = (addr & 7) * 8
+    return (atomic.load(aligned) >> shift) & 255
+}
+
+@no_alloc
+fn trim_left(base: i64, a: i64, b: i64) -> i64 {
+    p = a
+    loop p < b {
+        c = _b(base, p)
+        if c != 32 and c != 9 and c != 13 { break }
+        p += 1
+    }
+    return p
+}
+
+@no_alloc
+fn trim_right(base: i64, a: i64, b: i64) -> i64 {
+    p = b
+    loop p > a {
+        c = _b(base, p - 1)
+        if c != 32 and c != 9 and c != 13 { break }
+        p -= 1
+    }
+    return p
+}
+
+@no_alloc
+fn match_lit(base: i64, pos: i64, limit: i64, lit: []u8) -> i64 {
+    if pos + lit.len > limit { return 0 }
+    for i in 0..lit.len {
+        if _b(base, pos + i) != lit[i] { return 0 }
+    }
+    return 1
+}
+
+@no_alloc
+fn match_key(base: i64, a: i64, b: i64, key: []u8) -> i64 {
+    if b - a != key.len { return 0 }
+    for i in 0..key.len {
+        if _b(base, a + i) != key[i] { return 0 }
+    }
+    return 1
+}
+
+@no_alloc
+fn quoted_end(base: i64, start: i64, limit: i64) -> i64 {
+    p = start
+    loop p < limit and _b(base, p) != 34 { p += 1 }
+    return p
+}
+
+/// Finds `key = "..."` inside `[a, b)` and returns offset of first char after opening quote, or -1.
+@no_alloc
+fn find_quoted_val(base: i64, a: i64, b: i64, key: []u8) -> i64 {
+    p = a
+    loop p + key.len < b {
+        if match_lit(base, p, b, key) == 1 {
+            q = trim_left(base, p + key.len, b)
+            if q < b and _b(base, q) == 61 {
+                q = trim_left(base, q + 1, b)
+                if q < b and _b(base, q) == 34 {
+                    return q + 1
+                }
+            }
+        }
+        p += 1
+    }
+    return -1
+}
+
+/// Reads up to `max_len` bytes from `path_ptr` into `dst_ptr`. Returns byte count or -1 if missing.
+@no_alloc
+fn read_file_ptr(path_ptr: i64, dst_ptr: i64, max_len: i64) -> i64 {
+    fd = sys.open(path_ptr, 0, 0)
+    if fd < 0 { return -1 }
+    got = 0
+    loop got < max_len {
+        r = sys.read(fd, dst_ptr + got, max_len - got)
+        if r <= 0 { break }
+        got += r
+    }
+    sys.close(fd)
+    return got
+}

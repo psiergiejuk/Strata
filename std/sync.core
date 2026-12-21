@@ -1,0 +1,229 @@
+//! STRATA Standard Library: sync
+//! Zero-libc, zero-heap thread synchronization primitives built on `std.atomic`
+//! and Linux `futex(2)` (`FUTEX_WAIT_PRIVATE = 128`, `FUTEX_WAKE_PRIVATE = 129`).
+//!
+//! Each primitive occupies a single 8-byte aligned `i64` word in caller-owned memory
+//! (`buf` or arena). Safe across OS threads spawned via `thread_spawn`.
+//! Note: `RwLock` uses a simple 1-word reader-biased design (readers do not queue behind writers).
+
+import std.atomic
+import std.sys
+
+# ---------------------------------------------------------------------------
+# Mutex (3-state Ulrich Drepper futex mutex: 0=unlocked, 1=locked, 2=contended)
+# ---------------------------------------------------------------------------
+
+@no_alloc
+fn mutex_init(addr: i64) -> i64 {
+    atomic.store(addr, 0)
+    return 0
+}
+
+@no_alloc
+fn mutex_try_lock(addr: i64) -> i64 {
+    if atomic.cas(addr, 0, 1) == 0 { return 1 }
+    return 0
+}
+
+@no_alloc
+fn mutex_lock(addr: i64) -> i64 {
+    c = atomic.cas(addr, 0, 1)
+    if c == 0 { return 0 }
+    loop 1 == 1 {
+        if c == 2 or atomic.cas(addr, 1, 2) != 0 {
+            sys.futex(addr, 128, 2, 0)
+        }
+        c = atomic.cas(addr, 0, 2)
+        if c == 0 { return 0 }
+    }
+    return 0
+}
+
+@no_alloc
+fn mutex_unlock(addr: i64) -> i64 {
+    if atomic.add(addr, -1) != 1 {
+        atomic.store(addr, 0)
+        sys.futex(addr, 129, 1, 0)
+    }
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# Once (lazy one-shot init: 0=uninitialized, 1=running, 2=done)
+# ---------------------------------------------------------------------------
+
+@no_alloc
+fn once_init(addr: i64) -> i64 {
+    atomic.store(addr, 0)
+    return 0
+}
+
+@no_alloc
+fn once_is_done(addr: i64) -> i64 {
+    if atomic.load(addr) == 2 { return 1 }
+    return 0
+}
+
+/// Returns 1 for the single caller elected to run initialization; others block until `once_done` and get 0.
+@no_alloc
+fn once_begin(addr: i64) -> i64 {
+    loop 1 == 1 {
+        st = atomic.load(addr)
+        if st == 2 { return 0 }
+        if st == 0 {
+            if atomic.cas(addr, 0, 1) == 0 { return 1 }
+        }
+        if st == 1 {
+            sys.futex(addr, 128, 1, 0)
+        }
+    }
+    return 0
+}
+
+@no_alloc
+fn once_done(addr: i64) -> i64 {
+    atomic.store(addr, 2)
+    sys.futex(addr, 129, 2147483647, 0)
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# WaitGroup (counter reaches 0 -> wake all waiters)
+# ---------------------------------------------------------------------------
+
+@no_alloc
+fn wg_init(addr: i64) -> i64 {
+    atomic.store(addr, 0)
+    return 0
+}
+
+@no_alloc
+fn wg_add(addr: i64, delta: i64) -> i64 {
+    return atomic.add(addr, delta) + delta
+}
+
+@no_alloc
+fn wg_done(addr: i64) -> i64 {
+    prev = atomic.add(addr, -1)
+    if prev == 1 {
+        sys.futex(addr, 129, 2147483647, 0)
+    }
+    return prev - 1
+}
+
+@no_alloc
+fn wg_wait(addr: i64) -> i64 {
+    loop 1 == 1 {
+        v = atomic.load(addr)
+        if v <= 0 { return 0 }
+        sys.futex(addr, 128, v & 4294967295, 0)
+    }
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# RwLock (state: >=0 reader count, -1 exclusive writer)
+# ---------------------------------------------------------------------------
+
+@no_alloc
+fn rw_init(addr: i64) -> i64 {
+    atomic.store(addr, 0)
+    return 0
+}
+
+@no_alloc
+fn rw_try_read_lock(addr: i64) -> i64 {
+    v = atomic.load(addr)
+    if v < 0 { return 0 }
+    if atomic.cas(addr, v, v + 1) == v { return 1 }
+    return 0
+}
+
+@no_alloc
+fn rw_read_lock(addr: i64) -> i64 {
+    loop 1 == 1 {
+        v = atomic.load(addr)
+        if v >= 0 {
+            if atomic.cas(addr, v, v + 1) == v { return 0 }
+        }
+        if v < 0 {
+            sys.futex(addr, 128, v & 4294967295, 0)
+        }
+    }
+    return 0
+}
+
+@no_alloc
+fn rw_read_unlock(addr: i64) -> i64 {
+    prev = atomic.add(addr, -1)
+    if prev == 1 {
+        sys.futex(addr, 129, 2147483647, 0)
+    }
+    return 0
+}
+
+@no_alloc
+fn rw_try_write_lock(addr: i64) -> i64 {
+    if atomic.cas(addr, 0, -1) == 0 { return 1 }
+    return 0
+}
+
+@no_alloc
+fn rw_write_lock(addr: i64) -> i64 {
+    loop 1 == 1 {
+        v = atomic.load(addr)
+        if v == 0 {
+            if atomic.cas(addr, 0, -1) == 0 { return 0 }
+        }
+        if v != 0 {
+            sys.futex(addr, 128, v & 4294967295, 0)
+        }
+    }
+    return 0
+}
+
+@no_alloc
+fn rw_write_unlock(addr: i64) -> i64 {
+    atomic.store(addr, 0)
+    sys.futex(addr, 129, 2147483647, 0)
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# Semaphore (token counter >= 0)
+# ---------------------------------------------------------------------------
+
+@no_alloc
+fn sem_init(addr: i64, count: i64) -> i64 {
+    atomic.store(addr, count)
+    return 0
+}
+
+@no_alloc
+fn sem_try_acquire(addr: i64) -> i64 {
+    v = atomic.load(addr)
+    if v <= 0 { return 0 }
+    if atomic.cas(addr, v, v - 1) == v { return 1 }
+    return 0
+}
+
+@no_alloc
+fn sem_acquire(addr: i64) -> i64 {
+    loop 1 == 1 {
+        v = atomic.load(addr)
+        if v > 0 {
+            if atomic.cas(addr, v, v - 1) == v { return 0 }
+        }
+        if v <= 0 {
+            sys.futex(addr, 128, 0, 0)
+        }
+    }
+    return 0
+}
+
+@no_alloc
+fn sem_release(addr: i64) -> i64 {
+    atomic.add(addr, 1)
+    sys.futex(addr, 129, 1, 0)
+    return 0
+}

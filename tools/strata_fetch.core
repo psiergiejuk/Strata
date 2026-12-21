@@ -6,36 +6,14 @@
 //! writing byte-identical `strata.lock`. Projects with `git = "..."` deps fall back to Python.
 
 import std.atomic
+import std.fs
 import std.sha256
 import std.sys
+import std.toml
 import strata_common
 
-@target(linux)
-@arch(x86_64)
-core1 fn _lstat(path_ptr: i64, stat_ptr: i64) -> i64 clobbers(rax, rcx, r11) {
-    rax = 6
-    syscall
-    ret
-}
-
-@target(linux)
-@arch(x86_64)
-core1 fn _getdents64(fd: i64, buf_ptr: i64, count: i64) -> i64 clobbers(rax, rcx, r11) {
-    rax = 217
-    syscall
-    ret
-}
-
-@target(linux)
-@arch(x86_64)
-core1 fn _getcwd(buf_ptr: i64, size: i64) -> i64 clobbers(rax, rcx, r11) {
-    rax = 79
-    syscall
-    ret
-}
-
 @no_alloc
-fn _puts(fd: i64, s: []u8) -> i64 = strata_common.write_all(fd, sys.slice_ptr(s), s.len)
+fn _puts(fd: i64, s: []u8) -> i64 = strata_common.puts(fd, s)
 
 @no_alloc
 fn rd_u64(addr: i64) -> i64 = atomic.load(addr)
@@ -83,76 +61,28 @@ var g_toml_len, g_proj_s, g_proj_l, g_dep_cnt, g_has_git: i64
 var g_rel_pos, g_file_cnt, g_dir_pos, g_sha_prefix, g_sha_tpos: i64
 
 @no_alloc
-fn _cstr_eq(ptr: i64, lit: []u8) -> i64 {
-    for i in 0..lit.len {
-        if strata_common.rd_u8(ptr + i) != lit[i] { return 0 }
-    }
-    if strata_common.rd_u8(ptr + lit.len) == 0 { return 1 }
-    return 0
+fn _cstr_eq(ptr: i64, lit: []u8) -> i64 = strata_common.cstr_eq(ptr, lit)
+
+@no_alloc
+fn _toml_ptr() -> i64 {
+    sl = _toml[0..16384]
+    return sys.slice_ptr(sl)
 }
 
 @no_alloc
-fn _toml_eq(pos: i64, lit: []u8) -> i64 {
-    if pos + lit.len > g_toml_len { return 0 }
-    for i in 0..lit.len {
-        if _toml[pos + i] != lit[i] { return 0 }
-    }
-    return 1
-}
+fn _toml_eq(pos: i64, lit: []u8) -> i64 = toml.match_lit(_toml_ptr(), pos, g_toml_len, lit)
 
 @no_alloc
-fn _trim_l(a: i64, b: i64) -> i64 {
-    p = a
-    loop p < b {
-        c = _toml[p]
-        if c != 32 and c != 9 and c != 13 { break }
-        p += 1
-    }
-    return p
-}
+fn _trim_l(a: i64, b: i64) -> i64 = toml.trim_left(_toml_ptr(), a, b)
 
 @no_alloc
-fn _trim_r(a: i64, b: i64) -> i64 {
-    p = b
-    loop p > a {
-        c = _toml[p - 1]
-        if c != 32 and c != 9 and c != 13 { break }
-        p -= 1
-    }
-    return p
-}
+fn _trim_r(a: i64, b: i64) -> i64 = toml.trim_right(_toml_ptr(), a, b)
 
 @no_alloc
-fn _find_quoted_val(a: i64, b: i64, key: []u8) -> i64 {
-    p = a
-    loop p + key.len < b {
-        matched = 1
-        for k in 0..key.len {
-            if _toml[p + k] != key[k] {
-                matched = 0
-                break
-            }
-        }
-        if matched == 1 {
-            q = _trim_l(p + key.len, b)
-            if q < b and _toml[q] == 61 {
-                q = _trim_l(q + 1, b)
-                if q < b and _toml[q] == 34 {
-                    return q + 1
-                }
-            }
-        }
-        p += 1
-    }
-    return -1
-}
+fn _find_quoted_val(a: i64, b: i64, key: []u8) -> i64 = toml.find_quoted_val(_toml_ptr(), a, b, key)
 
 @no_alloc
-fn _quoted_end(start: i64, limit: i64) -> i64 {
-    p = start
-    loop p < limit and _toml[p] != 34 { p += 1 }
-    return p
-}
+fn _quoted_end(start: i64, limit: i64) -> i64 = toml.quoted_end(_toml_ptr(), start, limit)
 
 @no_alloc
 fn _parse_toml() -> i64 {
@@ -326,7 +256,10 @@ fn _sort_files() {
 fn _rd_u16_dents(off: i64) -> i64 = _dents[off] | (_dents[off + 1] << 8)
 
 @no_alloc
-fn _rd_u32_stat(off: i64) -> i64 = _stat[off] | (_stat[off + 1] << 8) | (_stat[off + 2] << 16) | (_stat[off + 3] << 24)
+fn _rd_u32_stat(off: i64) -> i64 {
+    sl = _stat[0..144]
+    return fs.rd_u32(sys.slice_ptr(sl) + off)
+}
 
 @no_alloc
 fn _sha_feed_byte(b: i64) {
@@ -390,7 +323,7 @@ fn _hash_dep_tree(dep_idx: i64) -> i64 {
     root_p = _build_full_path(dep_ps, dep_pl, 0, 0, 0)
     st_sl = _stat[0..144]
     st_ptr = sys.slice_ptr(st_sl)
-    if _lstat(root_p, st_ptr) < 0 { return 0 }
+    if sys.lstat(root_p, st_ptr) < 0 { return 0 }
     if (_rd_u32_stat(24) & 61440) != 16384 { return 0 }
 
     g_rel_pos = 0
@@ -412,7 +345,7 @@ fn _hash_dep_tree(dep_idx: i64) -> i64 {
         dfd = sys.open(dir_p, 0, 0)
         if dfd < 0 { continue }
         loop 1 == 1 {
-            nr = _getdents64(dfd, dent_ptr, 16384)
+            nr = sys.getdents64(dfd, dent_ptr, 16384)
             if nr <= 0 { break }
             dp = 0
             loop dp < nr {
@@ -458,7 +391,7 @@ fn _hash_dep_tree(dep_idx: i64) -> i64 {
                     }
                     _pathbuf[pp] = 0
                     fp_sl = _pathbuf[0..4096]
-                    if _lstat(sys.slice_ptr(fp_sl), st_ptr) == 0 {
+                    if sys.lstat(sys.slice_ptr(fp_sl), st_ptr) == 0 {
                         ftype = _rd_u32_stat(24) & 61440
                         if ftype == 16384 and sp < 32 and g_dir_pos + rlen < 16380 {
                             no = g_dir_pos
@@ -501,7 +434,7 @@ fn _hash_dep_tree(dep_idx: i64) -> i64 {
         }
         _sha_feed_byte(0)
         fp = _build_full_path(dep_ps, dep_pl, ro, rl, 1)
-        if _lstat(fp, st_ptr) < 0 { return 0 }
+        if sys.lstat(fp, st_ptr) < 0 { return 0 }
         fsize = rd_u64(st_ptr + 48)
         # Feed ASCII decimal byte length
         if fsize == 0 {
@@ -690,7 +623,7 @@ file_close(lfd)
 
 if want_json == 1 {
     cwd_sl = _cwd[0..4096]
-    cwd_n = _getcwd(sys.slice_ptr(cwd_sl), 4096)
+    cwd_n = sys.getcwd(sys.slice_ptr(cwd_sl), 4096)
     clen = 0
     if cwd_n > 0 {
         loop clen < 4096 and _cwd[clen] != 0 { clen += 1 }
