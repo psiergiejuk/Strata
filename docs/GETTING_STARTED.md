@@ -180,7 +180,7 @@ Enforce static stack budgets, syscall allowlists, seccomp emission, and fuzzing:
 ```bash
 ./strata build --stack-budget 16384 --emit-seccomp app.core -o app
 ./strata verify app --max-stack 16384 --allow-caps io,mem --require-seccomp --json
-./strata fuzz my_app.core
+./strata fuzz my_app.core --fn parse_input --iters 1000
 ```
 
 ---
@@ -270,5 +270,6 @@ Enable optional GPU compute (links `libvulkan.so.1`; default builds stay 100% st
 - Walk through hands-on examples in [TUTORIAL.md](TUTORIAL.md)
 - Look up exact syntax, types, and limits in [LANGUAGE_REFERENCE.md](LANGUAGE_REFERENCE.md)
 - Browse all 40 modules in [STDLIB_REFERENCE.md](STDLIB_REFERENCE.md)
+- Look up every CLI tool (`test`, `log`, `dev`, `xray`, `ir`, `verify`, `fuzz`, `mutate`, `debug`) in [TOOLS_REFERENCE.md](TOOLS_REFERENCE.md)
 - Check target & feature support in [COMPATIBILITY.md](COMPATIBILITY.md)
 - Read compiler internals in [ARCHITECTURE.md](ARCHITECTURE.md)

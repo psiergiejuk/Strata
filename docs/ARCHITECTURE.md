@@ -129,7 +129,7 @@ Every `./scripts/test.sh` run enforces 8 zero-Python architectural invariants:
 7. **G7:** binary & asset size budgets (`stratac <= 520K`, `strata <= 320K`, `strata-pkg <= 300K`, `logo.png <= 150K`).
 8. **G8:** all `docs/*.md` links in `README.md` and `AGENTS.md` resolve.
 
-See also [GETTING_STARTED.md](GETTING_STARTED.md), [LANGUAGE_REFERENCE.md](LANGUAGE_REFERENCE.md), [STDLIB_REFERENCE.md](STDLIB_REFERENCE.md), and [COMPATIBILITY.md](COMPATIBILITY.md).
+See also [GETTING_STARTED.md](GETTING_STARTED.md), [LANGUAGE_REFERENCE.md](LANGUAGE_REFERENCE.md), [STDLIB_REFERENCE.md](STDLIB_REFERENCE.md), [TOOLS_REFERENCE.md](TOOLS_REFERENCE.md), and [COMPATIBILITY.md](COMPATIBILITY.md).
 
 ---
 

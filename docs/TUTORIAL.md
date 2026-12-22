@@ -870,8 +870,10 @@ Enforce budgets, emit BPF seccomp policies, verify compiled artifacts, and run b
 ```bash
 ./strata build --stack-budget 16384 --emit-seccomp app.core -o app
 ./strata verify app --max-stack 16384 --allow-caps io,mem --require-seccomp --json
-./strata fuzz app.core
+./strata fuzz app.core --fn parse_input --iters 1000
 ```
+
+See [TOOLS_REFERENCE.md](TOOLS_REFERENCE.md) for the complete reference covering `strata test`, `strata log tail` + `--log-*` Flight Recorder, `strata dev` (all 7 endpoints & 11 `dev proc` ops), `strata xray`/`ir`, `strata verify`, `strata fuzz`, `strata mutate`, and `strata debug`.
 
 ---
 
