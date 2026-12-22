@@ -266,17 +266,17 @@ check_e2e vars_complex.core  7
 
 echo "[14/22] strata test --all (73 files, X/Y tests passed, deduplicated union cov, 0 untested std, gui_test) + --full + @tag/@skip/--filter"
 COV_ALL_OUT="$(cd "$ROOT" && $CLEAN_ENV "$STRATA" test --coverage --all)"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "Summary: 73 passed, 0 failed (73 files, 177/177 tests passed, 3 skipped)"
+printf '%s\n' "$COV_ALL_OUT" | grep -q "Summary: 73 passed, 0 failed (73 files, 180/180 tests passed, 3 skipped)"
 printf '%s\n' "$COV_ALL_OUT" | grep -Eq "Coverage: [78]"
 printf '%s\n' "$COV_ALL_OUT" | grep -q "Branches: 3"
 printf '%s\n' "$COV_ALL_OUT" | grep -q "Untested std modules (0)"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "test_dev.core (305/958 lines 31.8%"
+printf '%s\n' "$COV_ALL_OUT" | grep -q "test_dev.core (305/963 lines 31.6%"
 printf '%s\n' "$COV_ALL_OUT" | grep -q "test_math.core (16/16 lines 100.0%, 8/8 br 100.0%)"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "test_strata_common.core (154/765 lines"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "test_string.core (278/556 lines 50.0%"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "test_process.core (91/164 lines 55.4%"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "test_gfx.core (234/689 lines 33.9%"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "test_net.core (312/648 lines 48.1%"
+printf '%s\n' "$COV_ALL_OUT" | grep -q "test_strata_common.core (154/770 lines"
+printf '%s\n' "$COV_ALL_OUT" | grep -q "test_string.core (278/561 lines 49.5%"
+printf '%s\n' "$COV_ALL_OUT" | grep -q "test_process.core (91/169 lines 53.8%"
+printf '%s\n' "$COV_ALL_OUT" | grep -q "test_gfx.core (234/694 lines 33.7%"
+printf '%s\n' "$COV_ALL_OUT" | grep -q "test_net.core (464/788 lines 58.8%"
 printf '%s\n' "$COV_ALL_OUT" | grep -q "test_dict.core (211/283 lines 74.5%"
 printf '%s\n' "$COV_ALL_OUT" | grep -q "memory_bw/main.core (12/12 lines 100.0%"
 printf '%s\n' "$COV_ALL_OUT" | grep -q "soa_vs_aos/main.core (9/9 lines 100.0%"
@@ -285,7 +285,7 @@ printf 'test "only" {\n  assert(1 == 1)\n}\n' > "$TMP/no_fn.core"
 $CLEAN_ENV "$STRATA" test --coverage --json "$TMP/no_fn.core" | grep -q '"percent":null'
 $CLEAN_ENV "$STRATA" test --coverage "$TMP/no_fn.core" | grep -q '0/0 lines (n/a)'
 FULL_ALL_J="$(cd "$ROOT" && $CLEAN_ENV "$STRATA" test --full --all --json)"
-printf '%s\n' "$FULL_ALL_J" | grep -q '"passed":73,"failed":0,"tests":{"total":180,"passed":177,"failed":0,"skipped":3}'
+printf '%s\n' "$FULL_ALL_J" | grep -q '"passed":73,"failed":0,"tests":{"total":183,"passed":180,"failed":0,"skipped":3}'
 printf '%s\n' "$FULL_ALL_J" | grep -q '"untested_std":{"count":0,"files":\[\]}'
 printf '%s\n' "$FULL_ALL_J" | grep -q '"mutations":{"tested":217,"killed":210,"survived":7,"timeouts":0,"percent":96.7,"configured_files":30,"unconfigured_files":43}'
 mkdir -p "$TMP/proj2/src" "$TMP/proj2/tests"

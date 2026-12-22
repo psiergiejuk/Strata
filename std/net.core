@@ -1,35 +1,87 @@
-//! STRATA Standard Library: net
-//! Zero-libc native Linux x86-64 networking: IPv4, TCP, UDP, poll timeouts,
-//! RFC 1035 DNS wire codec + resolver, and HTTP/1.1 client/parser helpers.
+//! STRATA Standard Library: net (v2)
+//! Zero-libc native Linux x86-64 networking: thread-safe IPv4 TCP/UDP, AF_UNIX,
+//! socket options, MSG_NOSIGNAL writes, shutdown, peer address lookup, multi-fd poll,
+//! epoll, RFC 1035 DNS wire codec + resolver, and HTTP/1.1 client/parser helpers.
 //! IPv4 addresses use network byte order packed in low 32 bits (`127.0.0.1` == `0x0100007F`).
 
 import std.sys
 import std.atomic
 
+const AF_UNIX = 1
 const AF_INET = 2
+const AF_INET6 = 10
 const SOCK_STREAM = 1
 const SOCK_DGRAM = 2
+const SOCK_NONBLOCK = 2048
+const SOCK_CLOEXEC = 524288
 const SOL_SOCKET = 1
+const IPPROTO_TCP = 6
+const TCP_NODELAY = 1
 const SO_REUSEADDR = 2
 const SO_ERROR = 4
+const SO_SNDBUF = 7
+const SO_RCVBUF = 8
+const SO_KEEPALIVE = 9
+const SO_REUSEPORT = 15
+const SHUT_RD = 0
+const SHUT_WR = 1
+const SHUT_RDWR = 2
+const MSG_DONTWAIT = 64
+const MSG_NOSIGNAL = 16384
 const POLLIN = 1
 const POLLOUT = 4
+const POLLERR = 8
+const POLLHUP = 16
+const POLLNVAL = 32
+const EPOLLIN = 1
+const EPOLLOUT = 4
+const EPOLLERR = 8
+const EPOLLHUP = 16
+const EPOLLET = 2147483648
+const EPOLL_CLOEXEC = 524288
+const EPOLL_CTL_ADD = 1
+const EPOLL_CTL_DEL = 2
+const EPOLL_CTL_MOD = 3
 const F_GETFL = 3
 const F_SETFL = 4
 const O_NONBLOCK = 2048
 const EAGAIN = -11
+const EPIPE = -32
+const ENOTSOCK = -88
+const ECONNRESET = -104
 const ETIMEDOUT = -110
 const EINPROGRESS = -115
 
-buf _net_sa[16]
-buf _net_pf[8]
-buf _net_opt[8]
-buf _net_olen[8]
+# Lock-free 32-slot scratch pool (zero mmap, zero lock held across blocking syscalls).
+buf _net_busy[256]
+buf _net_sa_pool[512]
+buf _net_un_pool[4096]
+buf _net_pf_pool[256]
+buf _net_opt_pool[256]
+buf _net_olen_pool[256]
 buf _net_dns_tx[512]
 buf _net_dns_rx[512]
 buf _net_http_tx[1024]
 buf _net_rc_buf[2048]
 buf _net_rc_path[32]
+
+@no_alloc
+fn _acquire_slot() -> i64 {
+    tries = 0
+    bp = _net_busy.ptr
+    loop tries < 1000000 {
+        for i in 0..32 {
+            if atomic.cas(bp + i * 8, 0, 1) == 0 { return i }
+        }
+        tries += 1
+    }
+    return -1
+}
+
+@no_alloc
+fn _release_slot(slot: i64) {
+    if slot >= 0 { atomic.store(_net_busy.ptr + slot * 8, 0) }
+}
 
 @no_alloc
 fn _rd_u8(addr: i64) -> i64 {
@@ -60,6 +112,12 @@ fn _rd_u16_be(addr: i64) -> i64 {
 }
 
 @no_alloc
+fn _wr_u16_le(addr: i64, val: i64) {
+    _wr_u8(addr, val & 255)
+    _wr_u8(addr + 1, (val >> 8) & 255)
+}
+
+@no_alloc
 fn _wr_i32_le(addr: i64, val: i64) {
     _wr_u8(addr, val & 255)
     _wr_u8(addr + 1, (val >> 8) & 255)
@@ -70,6 +128,24 @@ fn _wr_i32_le(addr: i64, val: i64) {
 @no_alloc
 fn _rd_i32_le(addr: i64) -> i64 {
     return _rd_u8(addr) | (_rd_u8(addr + 1) << 8) | (_rd_u8(addr + 2) << 16) | (_rd_u8(addr + 3) << 24)
+}
+
+@no_alloc
+fn _wr_u64_le(addr: i64, val: i64) {
+    for i in 0..8 { _wr_u8(addr + i, (val >> (i * 8)) & 255) }
+}
+
+@no_alloc
+fn _rd_u64_le(addr: i64) -> i64 {
+    v = 0
+    for i in 0..8 { v = v | (_rd_u8(addr + i) << (i * 8)) }
+    return v
+}
+
+@no_alloc
+fn _store_peer_out(sa_p: i64, out_ip_ptr: i64, out_port_ptr: i64) {
+    if out_ip_ptr != 0 { _wr_i32_le(out_ip_ptr, _rd_i32_le(sa_p + 4)) }
+    if out_port_ptr != 0 { _wr_i32_le(out_port_ptr, _rd_u16_be(sa_p + 2)) }
 }
 
 /// Packs 4 octets `a.b.c.d` into network-byte-order IPv4 `u32` (low 32 bits).
@@ -125,56 +201,224 @@ fn make_sockaddr_in(dst_ptr: i64, ipv4_nbo: i64, port: i64) -> i64 {
     return 16
 }
 
-/// Returns the local bound TCP/UDP port number of `fd`, or `< 0` on error.
+/// Writes a Linux `struct sockaddr_un` at `dst_ptr` (max 107 path bytes). Returns addrlen or `-1`.
+@no_alloc
+fn make_sockaddr_un(dst_ptr: i64, path: []u8) -> i64 {
+    if path.len <= 0 or path.len >= 108 { return -1 }
+    for i in 0..110 { _wr_u8(dst_ptr + i, 0) }
+    _wr_u16_le(dst_ptr, AF_UNIX)
+    for i in 0..path.len { _wr_u8(dst_ptr + 2 + i, path[i]) }
+    return 2 + path.len + 1
+}
+
+# --- Socket options & status helpers ---
+
 @target(linux)
 @no_alloc
-fn sock_port(fd: i64) -> i64 {
-    sa_sl = _net_sa[0..16]
-    sa_p = sys.slice_ptr(sa_sl)
-    ol_sl = _net_olen[0..8]
-    ol_p = sys.slice_ptr(ol_sl)
-    for i in 0..16 { _net_sa[i] = 0 }
-    _wr_i32_le(ol_p, 16)
-    rc = sys.getsockname(fd, sa_p, ol_p)
-    if rc < 0 { return rc }
-    return _rd_u16_be(sa_p + 2)
+fn set_sockopt_i32(fd: i64, level: i64, optname: i64, val: i64) -> i64 {
+    sl = _acquire_slot()
+    if sl < 0 { return EAGAIN }
+    op_p = _net_opt_pool.ptr + sl * 8
+    _wr_i32_le(op_p, val)
+    rc = sys.setsockopt(fd, level, optname, op_p, 4)
+    _release_slot(sl)
+    return rc
 }
+
+@target(linux)
+@no_alloc
+fn get_sockopt_i32(fd: i64, level: i64, optname: i64) -> i64 {
+    sl = _acquire_slot()
+    if sl < 0 { return EAGAIN }
+    op_p = _net_opt_pool.ptr + sl * 8
+    ol_p = _net_olen_pool.ptr + sl * 8
+    _wr_i32_le(op_p, 0)
+    _wr_i32_le(ol_p, 4)
+    rc = sys.getsockopt(fd, level, optname, op_p, ol_p)
+    val = _rd_i32_le(op_p)
+    _release_slot(sl)
+    if rc < 0 { return rc }
+    return val
+}
+
+@target(linux)
+@no_alloc
+fn set_nonblock(fd: i64, enable: i64) -> i64 {
+    fl = sys.fcntl(fd, F_GETFL, 0)
+    if fl < 0 { return fl }
+    if enable != 0 { return sys.fcntl(fd, F_SETFL, fl | O_NONBLOCK) }
+    return sys.fcntl(fd, F_SETFL, fl & (0 - 1 - O_NONBLOCK))
+}
+
+@target(linux)
+@no_alloc
+fn set_nodelay(fd: i64, enable: i64) -> i64 = set_sockopt_i32(fd, IPPROTO_TCP, TCP_NODELAY, enable)
+
+@target(linux)
+@no_alloc
+fn set_reuseport(fd: i64, enable: i64) -> i64 = set_sockopt_i32(fd, SOL_SOCKET, SO_REUSEPORT, enable)
+
+@target(linux)
+@no_alloc
+fn set_keepalive(fd: i64, enable: i64) -> i64 = set_sockopt_i32(fd, SOL_SOCKET, SO_KEEPALIVE, enable)
 
 @target(linux)
 @no_alloc
 fn _set_reuseaddr(fd: i64) {
-    op_sl = _net_opt[0..8]
-    op_p = sys.slice_ptr(op_sl)
-    _wr_i32_le(op_p, 1)
-    sys.setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, op_p, 4)
+    set_sockopt_i32(fd, SOL_SOCKET, SO_REUSEADDR, 1)
 }
 
-/// Polls `fd` for `events` (`POLLIN`/`POLLOUT`) up to `timeout_ms` (`< 0` blocks).
-/// Returns `> 0` if ready, `0` on timeout, or `< 0` on syscall error.
+@target(linux)
+@no_alloc
+fn shutdown(fd: i64, how: i64) -> i64 = sys.shutdown(fd, how)
+
+/// Returns the local bound TCP/UDP port number of `fd`, or `< 0` on error.
+@target(linux)
+@no_alloc
+fn sock_port(fd: i64) -> i64 {
+    sl = _acquire_slot()
+    if sl < 0 { return EAGAIN }
+    sa_p = _net_sa_pool.ptr + sl * 16
+    ol_p = _net_olen_pool.ptr + sl * 8
+    for i in 0..16 { _wr_u8(sa_p + i, 0) }
+    _wr_i32_le(ol_p, 16)
+    rc = sys.getsockname(fd, sa_p, ol_p)
+    port = _rd_u16_be(sa_p + 2)
+    _release_slot(sl)
+    if rc < 0 { return rc }
+    return port
+}
+
+/// Queries remote IPv4 address (NBO) and port of a connected TCP/UDP socket.
+@target(linux)
+@no_alloc
+fn get_peer(fd: i64, out_ip_ptr: i64, out_port_ptr: i64) -> i64 {
+    sl = _acquire_slot()
+    if sl < 0 { return EAGAIN }
+    sa_p = _net_sa_pool.ptr + sl * 16
+    ol_p = _net_olen_pool.ptr + sl * 8
+    for i in 0..16 { _wr_u8(sa_p + i, 0) }
+    _wr_i32_le(ol_p, 16)
+    rc = sys.getpeername(fd, sa_p, ol_p)
+    if rc >= 0 { _store_peer_out(sa_p, out_ip_ptr, out_port_ptr) }
+    _release_slot(sl)
+    return rc
+}
+
+@target(linux)
+@no_alloc
+fn peer_ip(fd: i64) -> i64 {
+    sl = _acquire_slot()
+    if sl < 0 { return EAGAIN }
+    sa_p = _net_sa_pool.ptr + sl * 16
+    ol_p = _net_olen_pool.ptr + sl * 8
+    for i in 0..16 { _wr_u8(sa_p + i, 0) }
+    _wr_i32_le(ol_p, 16)
+    rc = sys.getpeername(fd, sa_p, ol_p)
+    ip = _rd_i32_le(sa_p + 4)
+    _release_slot(sl)
+    if rc < 0 { return rc }
+    return ip
+}
+
+@target(linux)
+@no_alloc
+fn peer_port(fd: i64) -> i64 {
+    sl = _acquire_slot()
+    if sl < 0 { return EAGAIN }
+    sa_p = _net_sa_pool.ptr + sl * 16
+    ol_p = _net_olen_pool.ptr + sl * 8
+    for i in 0..16 { _wr_u8(sa_p + i, 0) }
+    _wr_i32_le(ol_p, 16)
+    rc = sys.getpeername(fd, sa_p, ol_p)
+    port = _rd_u16_be(sa_p + 2)
+    _release_slot(sl)
+    if rc < 0 { return rc }
+    return port
+}
+
+# --- Multi-fd poll & epoll ---
+
+@no_alloc
+fn pack_pollfd(base_ptr: i64, idx: i64, fd: i64, events: i64) {
+    pf_p = base_ptr + idx * 8
+    _wr_i32_le(pf_p, fd)
+    _wr_u16_le(pf_p + 4, events)
+    _wr_u16_le(pf_p + 6, 0)
+}
+
+@no_alloc
+fn pollfd_revents(base_ptr: i64, idx: i64) -> i64 {
+    pf_p = base_ptr + idx * 8
+    return _rd_u8(pf_p + 6) | (_rd_u8(pf_p + 7) << 8)
+}
+
+@target(linux)
+@no_alloc
+fn poll_many(fds_ptr: i64, nfds: i64, timeout_ms: i64) -> i64 = sys.poll(fds_ptr, nfds, timeout_ms)
+
+/// Polls a single `fd` for `events` (`POLLIN`/`POLLOUT`) up to `timeout_ms` (`< 0` blocks).
 @target(linux)
 @no_alloc
 fn poll_fd(fd: i64, events: i64, timeout_ms: i64) -> i64 {
-    pf_sl = _net_pf[0..8]
-    pf_p = sys.slice_ptr(pf_sl)
-    _wr_i32_le(pf_p, fd)
-    _wr_u8(pf_p + 4, events & 255)
-    _wr_u8(pf_p + 5, (events >> 8) & 255)
-    _wr_u8(pf_p + 6, 0)
-    _wr_u8(pf_p + 7, 0)
-    return sys.poll(pf_p, 1, timeout_ms)
+    sl = _acquire_slot()
+    if sl < 0 { return EAGAIN }
+    pf_p = _net_pf_pool.ptr + sl * 8
+    pack_pollfd(pf_p, 0, fd, events)
+    rc = sys.poll(pf_p, 1, timeout_ms)
+    _release_slot(sl)
+    return rc
 }
 
 @target(linux)
 @no_alloc
-fn poll_read(fd: i64, timeout_ms: i64) -> i64 {
-    return poll_fd(fd, POLLIN, timeout_ms)
+fn poll_read(fd: i64, timeout_ms: i64) -> i64 = poll_fd(fd, POLLIN, timeout_ms)
+
+@target(linux)
+@no_alloc
+fn poll_write(fd: i64, timeout_ms: i64) -> i64 = poll_fd(fd, POLLOUT, timeout_ms)
+
+@target(linux)
+@no_alloc
+fn epoll_create() -> i64 = sys.epoll_create1(EPOLL_CLOEXEC)
+
+@target(linux)
+@no_alloc
+fn _epoll_ctl_tag(epfd: i64, op: i64, fd: i64, events: i64, tag: i64) -> i64 {
+    sl = _acquire_slot()
+    if sl < 0 { return EAGAIN }
+    ev_p = _net_sa_pool.ptr + sl * 16
+    _wr_i32_le(ev_p, events)
+    _wr_u64_le(ev_p + 4, tag)
+    rc = sys.epoll_ctl(epfd, op, fd, ev_p)
+    _release_slot(sl)
+    return rc
 }
 
 @target(linux)
 @no_alloc
-fn poll_write(fd: i64, timeout_ms: i64) -> i64 {
-    return poll_fd(fd, POLLOUT, timeout_ms)
-}
+fn epoll_add(epfd: i64, fd: i64, events: i64, tag: i64) -> i64 = _epoll_ctl_tag(epfd, EPOLL_CTL_ADD, fd, events, tag)
+
+@target(linux)
+@no_alloc
+fn epoll_mod(epfd: i64, fd: i64, events: i64, tag: i64) -> i64 = _epoll_ctl_tag(epfd, EPOLL_CTL_MOD, fd, events, tag)
+
+@target(linux)
+@no_alloc
+fn epoll_del(epfd: i64, fd: i64) -> i64 = sys.epoll_ctl(epfd, EPOLL_CTL_DEL, fd, 0)
+
+/// Waits for up to `maxevents` events (each 12-byte packed `struct epoll_event`).
+@target(linux)
+@no_alloc
+fn epoll_wait(epfd: i64, ev_buf_ptr: i64, maxevents: i64, timeout_ms: i64) -> i64 = sys.epoll_wait(epfd, ev_buf_ptr, maxevents, timeout_ms)
+
+@no_alloc
+fn epoll_ev_flags(ev_buf_ptr: i64, idx: i64) -> i64 = _rd_i32_le(ev_buf_ptr + idx * 12)
+
+@no_alloc
+fn epoll_ev_data(ev_buf_ptr: i64, idx: i64) -> i64 = _rd_u64_le(ev_buf_ptr + idx * 12 + 4)
+
+# --- TCP IPv4 ---
 
 /// Opens a listening IPv4 TCP socket bound to `ipv4_nbo:port` (pass `port = 0` for ephemeral).
 @target(linux)
@@ -183,30 +427,38 @@ fn tcp_listen_ex(ipv4_nbo: i64, port: i64, backlog: i64) -> i64 {
     fd = sys.socket(AF_INET, SOCK_STREAM, 0)
     if fd < 0 { return fd }
     _set_reuseaddr(fd)
-    sa_sl = _net_sa[0..16]
-    sa_p = sys.slice_ptr(sa_sl)
+    sl = _acquire_slot()
+    if sl < 0 { sys.close(fd); return EAGAIN }
+    sa_p = _net_sa_pool.ptr + sl * 16
     make_sockaddr_in(sa_p, ipv4_nbo, port)
     rc = sys.bind(fd, sa_p, 16)
-    if rc < 0 {
-        sys.close(fd)
-        return rc
-    }
+    _release_slot(sl)
+    if rc < 0 { sys.close(fd); return rc }
     rc = sys.listen(fd, backlog)
-    if rc < 0 {
-        sys.close(fd)
-        return rc
-    }
+    if rc < 0 { sys.close(fd); return rc }
     return fd
 }
 
 @target(linux)
-fn tcp_listen(port: i64) -> i64 {
-    return tcp_listen_ex(0, port, 16)
-}
+fn tcp_listen(port: i64) -> i64 = tcp_listen_ex(0, port, 16)
 
 @target(linux)
-fn accept(server_fd: i64) -> i64 {
-    return sys.accept(server_fd, 0, 0)
+fn accept(server_fd: i64) -> i64 = sys.accept(server_fd, 0, 0)
+
+/// Accepts a TCP connection and optionally writes peer IPv4 (NBO) and port.
+@target(linux)
+@no_alloc
+fn accept_peer(server_fd: i64, out_ip_ptr: i64, out_port_ptr: i64) -> i64 {
+    sl = _acquire_slot()
+    if sl < 0 { return EAGAIN }
+    sa_p = _net_sa_pool.ptr + sl * 16
+    ol_p = _net_olen_pool.ptr + sl * 8
+    for i in 0..16 { _wr_u8(sa_p + i, 0) }
+    _wr_i32_le(ol_p, 16)
+    cfd = sys.accept(server_fd, sa_p, ol_p)
+    if cfd >= 0 { _store_peer_out(sa_p, out_ip_ptr, out_port_ptr) }
+    _release_slot(sl)
+    return cfd
 }
 
 /// Accepts a TCP connection waiting up to `timeout_ms`. Returns `-110` (`ETIMEDOUT`) on timeout.
@@ -219,20 +471,28 @@ fn accept_timeout(server_fd: i64, timeout_ms: i64) -> i64 {
     return sys.accept(server_fd, 0, 0)
 }
 
+@target(linux)
+@no_alloc
+fn accept_timeout_peer(server_fd: i64, timeout_ms: i64, out_ip_ptr: i64, out_port_ptr: i64) -> i64 {
+    pr = poll_read(server_fd, timeout_ms)
+    if pr == 0 { return ETIMEDOUT }
+    if pr < 0 { return pr }
+    return accept_peer(server_fd, out_ip_ptr, out_port_ptr)
+}
+
 /// Opens a blocking TCP connection to `ipv4_nbo:port`.
 @target(linux)
 @no_alloc
 fn tcp_connect(ipv4_nbo: i64, port: i64) -> i64 {
     fd = sys.socket(AF_INET, SOCK_STREAM, 0)
     if fd < 0 { return fd }
-    sa_sl = _net_sa[0..16]
-    sa_p = sys.slice_ptr(sa_sl)
+    sl = _acquire_slot()
+    if sl < 0 { sys.close(fd); return EAGAIN }
+    sa_p = _net_sa_pool.ptr + sl * 16
     make_sockaddr_in(sa_p, ipv4_nbo, port)
     rc = sys.connect(fd, sa_p, 16)
-    if rc < 0 {
-        sys.close(fd)
-        return rc
-    }
+    _release_slot(sl)
+    if rc < 0 { sys.close(fd); return rc }
     return fd
 }
 
@@ -244,54 +504,44 @@ fn tcp_connect_timeout(ipv4_nbo: i64, port: i64, timeout_ms: i64) -> i64 {
     fd = sys.socket(AF_INET, SOCK_STREAM, 0)
     if fd < 0 { return fd }
     old_fl = sys.fcntl(fd, F_GETFL, 0)
-    if old_fl < 0 {
-        sys.close(fd)
-        return old_fl
-    }
+    if old_fl < 0 { sys.close(fd); return old_fl }
     sys.fcntl(fd, F_SETFL, old_fl | O_NONBLOCK)
-    sa_sl = _net_sa[0..16]
-    sa_p = sys.slice_ptr(sa_sl)
+    sl = _acquire_slot()
+    if sl < 0 { sys.close(fd); return EAGAIN }
+    sa_p = _net_sa_pool.ptr + sl * 16
     make_sockaddr_in(sa_p, ipv4_nbo, port)
     rc = sys.connect(fd, sa_p, 16)
+    _release_slot(sl)
     if rc == 0 {
         sys.fcntl(fd, F_SETFL, old_fl)
         return fd
     }
-    if rc != EINPROGRESS {
-        sys.close(fd)
-        return rc
-    }
+    if rc != EINPROGRESS { sys.close(fd); return rc }
     pr = poll_write(fd, timeout_ms)
-    if pr == 0 {
-        sys.close(fd)
-        return ETIMEDOUT
-    }
-    if pr < 0 {
-        sys.close(fd)
-        return pr
-    }
-    op_sl = _net_opt[0..8]
-    op_p = sys.slice_ptr(op_sl)
-    ol_sl = _net_olen[0..8]
-    ol_p = sys.slice_ptr(ol_sl)
-    _wr_i32_le(op_p, 0)
-    _wr_i32_le(ol_p, 4)
-    grc = sys.getsockopt(fd, SOL_SOCKET, SO_ERROR, op_p, ol_p)
-    if grc < 0 {
-        sys.close(fd)
-        return grc
-    }
-    so_err = _rd_i32_le(op_p)
-    if so_err != 0 {
-        sys.close(fd)
-        return 0 - so_err
-    }
+    if pr == 0 { sys.close(fd); return ETIMEDOUT }
+    if pr < 0 { sys.close(fd); return pr }
+    so_err = get_sockopt_i32(fd, SOL_SOCKET, SO_ERROR)
+    if so_err < 0 { sys.close(fd); return so_err }
+    if so_err != 0 { sys.close(fd); return 0 - so_err }
     sys.fcntl(fd, F_SETFL, old_fl)
     return fd
 }
 
+# --- Stream I/O (SIGPIPE-safe) ---
+
+@target(linux)
+@no_alloc
+fn send_nosig(fd: i64, ptr: i64, n: i64, flags: i64) -> i64 {
+    w = sys.sendto(fd, ptr, n, MSG_NOSIGNAL | flags, 0, 0)
+    if w == ENOTSOCK { return sys.write(fd, ptr, n) }
+    return w
+}
+
+@target(linux)
+@no_alloc
+fn recv(fd: i64, ptr: i64, max_len: i64, flags: i64) -> i64 = sys.recvfrom(fd, ptr, max_len, flags, 0, 0)
+
 /// Reads up to `max_len` bytes from `fd` waiting up to `timeout_ms`.
-/// Returns bytes read (`0` on EOF), `-110` (`ETIMEDOUT`) on timeout, or negative errno.
 @target(linux)
 @no_alloc
 fn read_timeout(fd: i64, buf_ptr: i64, max_len: i64, timeout_ms: i64) -> i64 {
@@ -301,13 +551,30 @@ fn read_timeout(fd: i64, buf_ptr: i64, max_len: i64, timeout_ms: i64) -> i64 {
     return sys.read(fd, buf_ptr, max_len)
 }
 
-/// Writes all `n` bytes to `fd`, retrying partial writes.
+/// Writes all `n` bytes to `fd` with `MSG_NOSIGNAL` (returns `-32`/`EPIPE` instead of SIGPIPE).
 @target(linux)
 @no_alloc
 fn write_all(fd: i64, ptr: i64, n: i64) -> i64 {
     sent = 0
     loop sent < n {
-        w = sys.write(fd, ptr + sent, n - sent)
+        w = send_nosig(fd, ptr + sent, n - sent, 0)
+        if w <= 0 { return w }
+        sent += w
+    }
+    return sent
+}
+
+/// Writes all `n` bytes using `poll_write` timeouts and `MSG_NOSIGNAL`.
+@target(linux)
+@no_alloc
+fn write_all_timeout(fd: i64, ptr: i64, n: i64, timeout_ms: i64) -> i64 {
+    sent = 0
+    loop sent < n {
+        pr = poll_write(fd, timeout_ms)
+        if pr == 0 { return ETIMEDOUT }
+        if pr < 0 { return pr }
+        w = send_nosig(fd, ptr + sent, n - sent, MSG_DONTWAIT)
+        if w == EAGAIN { continue }
         if w <= 0 { return w }
         sent += w
     }
@@ -315,22 +582,52 @@ fn write_all(fd: i64, ptr: i64, n: i64) -> i64 {
 }
 
 @target(linux)
-fn write_str(fd: i64, data: []u8) -> i64 {
-    return write_all(fd, sys.slice_ptr(data), data.len)
+fn write_str(fd: i64, data: []u8) -> i64 = write_all(fd, sys.slice_ptr(data), data.len)
+
+@target(linux)
+fn close(fd: i64) -> i64 = sys.close(fd)
+
+# --- AF_UNIX stream sockets ---
+
+@target(linux)
+@no_alloc
+fn unix_listen(path: []u8, backlog: i64) -> i64 {
+    if path.len <= 0 or path.len >= 108 { return -1 }
+    fd = sys.socket(AF_UNIX, SOCK_STREAM, 0)
+    if fd < 0 { return fd }
+    sl = _acquire_slot()
+    if sl < 0 { sys.close(fd); return EAGAIN }
+    un_p = _net_un_pool.ptr + sl * 128
+    alen = make_sockaddr_un(un_p, path)
+    rc = sys.bind(fd, un_p, alen)
+    _release_slot(sl)
+    if rc < 0 { sys.close(fd); return rc }
+    rc = sys.listen(fd, backlog)
+    if rc < 0 { sys.close(fd); return rc }
+    return fd
 }
 
 @target(linux)
-fn close(fd: i64) -> i64 {
-    return sys.close(fd)
+@no_alloc
+fn unix_connect(path: []u8) -> i64 {
+    if path.len <= 0 or path.len >= 108 { return -1 }
+    fd = sys.socket(AF_UNIX, SOCK_STREAM, 0)
+    if fd < 0 { return fd }
+    sl = _acquire_slot()
+    if sl < 0 { sys.close(fd); return EAGAIN }
+    un_p = _net_un_pool.ptr + sl * 128
+    alen = make_sockaddr_un(un_p, path)
+    rc = sys.connect(fd, un_p, alen)
+    _release_slot(sl)
+    if rc < 0 { sys.close(fd); return rc }
+    return fd
 }
 
 # --- UDP ---
 
 @target(linux)
 @no_alloc
-fn udp_socket() -> i64 {
-    return sys.socket(AF_INET, SOCK_DGRAM, 0)
-}
+fn udp_socket() -> i64 = sys.socket(AF_INET, SOCK_DGRAM, 0)
 
 @target(linux)
 @no_alloc
@@ -338,24 +635,26 @@ fn udp_bind(ipv4_nbo: i64, port: i64) -> i64 {
     fd = sys.socket(AF_INET, SOCK_DGRAM, 0)
     if fd < 0 { return fd }
     _set_reuseaddr(fd)
-    sa_sl = _net_sa[0..16]
-    sa_p = sys.slice_ptr(sa_sl)
+    sl = _acquire_slot()
+    if sl < 0 { sys.close(fd); return EAGAIN }
+    sa_p = _net_sa_pool.ptr + sl * 16
     make_sockaddr_in(sa_p, ipv4_nbo, port)
     rc = sys.bind(fd, sa_p, 16)
-    if rc < 0 {
-        sys.close(fd)
-        return rc
-    }
+    _release_slot(sl)
+    if rc < 0 { sys.close(fd); return rc }
     return fd
 }
 
 @target(linux)
 @no_alloc
 fn udp_sendto(fd: i64, buf_ptr: i64, n: i64, ipv4_nbo: i64, port: i64) -> i64 {
-    sa_sl = _net_sa[0..16]
-    sa_p = sys.slice_ptr(sa_sl)
+    sl = _acquire_slot()
+    if sl < 0 { return EAGAIN }
+    sa_p = _net_sa_pool.ptr + sl * 16
     make_sockaddr_in(sa_p, ipv4_nbo, port)
-    return sys.sendto(fd, buf_ptr, n, 0, sa_p, 16)
+    rc = sys.sendto(fd, buf_ptr, n, MSG_NOSIGNAL, sa_p, 16)
+    _release_slot(sl)
+    return rc
 }
 
 @target(linux)
@@ -367,16 +666,32 @@ fn udp_recvfrom_timeout(fd: i64, buf_ptr: i64, max_len: i64, timeout_ms: i64) ->
     return sys.recvfrom(fd, buf_ptr, max_len, 0, 0, 0)
 }
 
+@target(linux)
+@no_alloc
+fn udp_recvfrom_peer(fd: i64, buf_ptr: i64, max_len: i64, timeout_ms: i64, out_ip_ptr: i64, out_port_ptr: i64) -> i64 {
+    pr = poll_read(fd, timeout_ms)
+    if pr == 0 { return ETIMEDOUT }
+    if pr < 0 { return pr }
+    sl = _acquire_slot()
+    if sl < 0 { return EAGAIN }
+    sa_p = _net_sa_pool.ptr + sl * 16
+    ol_p = _net_olen_pool.ptr + sl * 8
+    for i in 0..16 { _wr_u8(sa_p + i, 0) }
+    _wr_i32_le(ol_p, 16)
+    rn = sys.recvfrom(fd, buf_ptr, max_len, 0, sa_p, ol_p)
+    if rn >= 0 { _store_peer_out(sa_p, out_ip_ptr, out_port_ptr) }
+    _release_slot(sl)
+    return rn
+}
+
 # --- RFC 1035 DNS wire codec & UDP resolver ---
 
 /// Encodes an RFC 1035 A-record query packet for `host` into `buf_ptr[0..max_len]`.
-/// Returns packet length in bytes, or `-1` on invalid hostname / short buffer.
 @no_alloc
 fn dns_encode_query(buf_ptr: i64, max_len: i64, txid: i64, host: []u8) -> i64 {
     if host.len <= 0 or host.len > 253 or max_len < 18 { return -1 }
     for i in 0..12 { _wr_u8(buf_ptr + i, 0) }
     _wr_u16_be(buf_ptr + 0, txid)
-    # Flags: RD=1 (0x0100), QDCOUNT=1
     _wr_u16_be(buf_ptr + 2, 0x0100)
     _wr_u16_be(buf_ptr + 4, 1)
     pos = 12
@@ -402,7 +717,6 @@ fn dns_encode_query(buf_ptr: i64, max_len: i64, txid: i64, host: []u8) -> i64 {
     }
     _wr_u8(buf_ptr + pos, 0)
     pos += 1
-    # QTYPE=A (1), QCLASS=IN (1)
     _wr_u16_be(buf_ptr + pos, 1)
     _wr_u16_be(buf_ptr + pos + 2, 1)
     return pos + 4
@@ -427,14 +741,12 @@ fn _dns_skip_name(pkt_ptr: i64, pkt_len: i64, start: i64) -> i64 {
 }
 
 /// Decodes the first IPv4 A record from an RFC 1035 DNS response packet.
-/// Handles compression pointers (`0xC0`). Returns NBO IPv4 `u32`, or `-1` on error/miss.
 @no_alloc
 fn dns_decode_a(pkt_ptr: i64, pkt_len: i64, expect_txid: i64) -> i64 {
     if pkt_len < 12 { return -1 }
     tx = _rd_u16_be(pkt_ptr + 0)
     if expect_txid >= 0 and tx != (expect_txid & 0xFFFF) { return -1 }
     flags = _rd_u16_be(pkt_ptr + 2)
-    # Must be response (QR=1) and NOERROR (RCODE=0)
     if (flags & 0x8000) == 0 { return -1 }
     if (flags & 15) != 0 { return -1 }
     qd = _rd_u16_be(pkt_ptr + 4)
@@ -469,9 +781,7 @@ fn dns_parse_resolv_conf(data: []u8) -> i64 {
     i = 0
     n = data.len
     loop i < n {
-        # Skip leading spaces/tabs
         loop i < n and (data[i] == 32 or data[i] == 9) { i += 1 }
-        # Skip comment/empty lines
         if i >= n { break }
         if data[i] == 35 or data[i] == 10 {
             loop i < n and data[i] != 10 { i += 1 }
@@ -501,7 +811,6 @@ fn dns_parse_resolv_conf(data: []u8) -> i64 {
 }
 
 /// Resolves `host` via UDP DNS query to `server_ip_nbo:server_port` with `poll` timeout.
-/// Literal IPv4 strings bypass the network. Returns NBO IPv4 `u32` or negative error.
 @target(linux)
 @no_alloc
 fn dns_resolve_server(host: []u8, server_ip_nbo: i64, server_port: i64, timeout_ms: i64) -> i64 {
@@ -517,10 +826,7 @@ fn dns_resolve_server(host: []u8, server_ip_nbo: i64, server_port: i64, timeout_
     fd = udp_socket()
     if fd < 0 { return fd }
     s = udp_sendto(fd, tx_p, qlen, server_ip_nbo, server_port)
-    if s < 0 {
-        sys.close(fd)
-        return s
-    }
+    if s < 0 { sys.close(fd); return s }
     rn = udp_recvfrom_timeout(fd, rx_p, 512, timeout_ms)
     sys.close(fd)
     if rn < 0 { return rn }
@@ -605,7 +911,6 @@ fn http_header_end(resp: []u8) -> i64 {
 }
 
 /// Performs an HTTP/1.1 GET to `ipv4_nbo:port` using `poll` timeouts.
-/// Writes raw response into `dst_ptr[0..max_len]`. Returns total bytes read or negative error.
 @target(linux)
 @no_alloc
 fn http_get_ip(ipv4_nbo: i64, port: i64, host: []u8, path: []u8, dst_ptr: i64, max_len: i64, timeout_ms: i64) -> i64 {
@@ -615,11 +920,8 @@ fn http_get_ip(ipv4_nbo: i64, port: i64, host: []u8, path: []u8, dst_ptr: i64, m
     if qlen < 0 { return -1 }
     fd = tcp_connect_timeout(ipv4_nbo, port, timeout_ms)
     if fd < 0 { return fd }
-    wr = write_all(fd, tx_p, qlen)
-    if wr != qlen {
-        sys.close(fd)
-        return -1
-    }
+    wr = write_all_timeout(fd, tx_p, qlen, timeout_ms)
+    if wr != qlen { sys.close(fd); return -1 }
     total = 0
     loop total < max_len {
         nr = read_timeout(fd, dst_ptr + total, max_len - total, timeout_ms)
