@@ -209,8 +209,11 @@ fn _src_eq(pos: i64, lit: []u8) -> i64 {
     return 1
 }
 
+var g_only_annotated, g_cur_fn_mut, g_has_annotated: i64
+
 @no_alloc
 fn _add_site(pos: i64, orig_len: i64, mut_code: i64, kind: i64, line: i64, col: i64, fn_s: i64, fn_l: i64) {
+    if g_only_annotated == 1 and g_cur_fn_mut == 0 { return }
     if g_site_cnt >= 256 { return }
     idx = g_site_cnt
     sites.pos[idx] = pos
@@ -287,6 +290,9 @@ fn _write_mut_bytes(fd: i64, mc: i64) {
 fn _scan_sites() {
     g_site_cnt = 0
     g_has_test = 0
+    g_has_annotated = 0
+    g_cur_fn_mut = 0
+    pending_mut = 0
     i = 0
     line = 1
     col = 1
@@ -321,8 +327,14 @@ fn _scan_sites() {
             }
             continue
         }
-        # Skip annotation lines (@...)
+        # Skip annotation lines (@...), tracking @mutate / @mutate(N)
         if c == 64 {
+            if _src_eq(i, "@mutate") == 1 {
+                nx = i + 7
+                if nx >= g_src_len or _is_ident_ch(_src[nx]) == 0 {
+                    pending_mut = 1
+                }
+            }
             loop i < g_src_len and _src[i] != 10 {
                 i += 1
             }
@@ -397,13 +409,22 @@ fn _scan_sites() {
                 cur_fn_s = ns
                 cur_fn_l = j - ns
                 pending_fn = 1
+                g_cur_fn_mut = pending_mut
+                if pending_mut == 1 { g_has_annotated = 1 }
+                pending_mut = 0
                 prev_val = 0
                 continue
             }
             if bdepth == 0 and id_l == 4 and _src_eq(id_s, "test") == 1 {
                 g_has_test = 1
+                pending_mut = 0
                 prev_val = 0
                 continue
+            }
+            if bdepth == 0 {
+                if (id_l == 6 and _src_eq(id_s, "struct") == 1) or (id_l == 4 and _src_eq(id_s, "enum") == 1) or (id_l == 5 and _src_eq(id_s, "table") == 1) or (id_l == 3 and _src_eq(id_s, "buf") == 1) or (id_l == 3 and _src_eq(id_s, "var") == 1) {
+                    pending_mut = 0
+                }
             }
             if in_fn == 1 {
                 if id_l == 3 and _src_eq(id_s, "and") == 1 {
@@ -546,6 +567,8 @@ loop ai < argc {
     ap = rd_u64(argv_ptr + ai * 8)
     if _cstr_eq(ap, "--json") == 1 {
         want_json = 1
+    } else if _cstr_eq(ap, "--only-annotated") == 1 {
+        g_only_annotated = 1
     } else if _cstr_eq(ap, "--max-mutants") == 1 and ai + 1 < argc {
         ai += 1
         max_mutants = _parse_cstr_int(rd_u64(argv_ptr + ai * 8))
@@ -579,6 +602,19 @@ loop g_src_len < 262144 {
 sys.close(rfd)
 
 _scan_sites()
+
+if g_only_annotated == 1 and g_has_annotated == 0 {
+    strata_common.j_reset()
+    if want_json == 1 {
+        strata_common.j_str("{\"schema_version\":\"1.0\",\"ok\":true,\"command\":\"mutate\",\"compiler\":\"stratac-stage2\",\"file\":\"")
+        _j_cstr_basename(src_ptr)
+        strata_common.j_str("\",\"configured\":false,\"status\":\"none_configured\",\"total_sites_found\":0,\"mutants_tested\":0,\"killed\":0,\"survived\":0,\"timeouts\":0,\"compile_errors\":0,\"mutation_score\":null,\"survivors\":[]}\n")
+    } else {
+        strata_common.j_str("Mutations: none configured (add @mutate(100) above fn)\n")
+    }
+    strata_common.j_flush(1)
+    exit(0)
+}
 
 if g_has_test == 0 {
     if want_json == 1 {
@@ -726,7 +762,7 @@ if want_json == 1 {
     if ok == 1 { strata_common.j_str("true") } else { strata_common.j_str("false") }
     strata_common.j_str(",\n  \"command\": \"mutate\",\n  \"compiler\": \"stratac-stage2\",\n  \"file\": \"")
     _j_cstr_basename(src_ptr)
-    strata_common.j_str("\",\n  \"total_sites_found\": ")
+    strata_common.j_str("\",\n  \"configured\": true,\n  \"total_sites_found\": ")
     strata_common.j_int(g_site_cnt)
     strata_common.j_str(",\n  \"mutants_tested\": ")
     strata_common.j_int(tested)

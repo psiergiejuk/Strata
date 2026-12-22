@@ -1,0 +1,81 @@
+//! Comprehensive unit tests for tools/strata_common.core
+
+import std.sys
+import std.file
+import tools.strata_common
+
+buf _tc_mem[128]
+buf _tc_rb[512]
+buf _tc_p[64]
+
+@tag("tools")
+test "strata_common memory, cstr, hex, and wait_rc helpers" {
+    p = _tc_mem.ptr
+    strata_common.wr_u8(p, 104)
+    strata_common.wr_u8(p + 1, 105)
+    strata_common.wr_u8(p + 2, 46)
+    strata_common.wr_u8(p + 3, 99)
+    strata_common.wr_u8(p + 4, 0)
+    assert(strata_common.rd_u8(p) == 104)
+    assert(strata_common.cstr_len(p) == 4)
+    assert(strata_common.cstr_eq(p, "hi.c") == 1)
+    assert(strata_common.cstr_eq(p, "hi.d") == 0)
+    assert(strata_common.cstr_eq(p, "hi.cc") == 0)
+    assert(strata_common.cstr_ends_with(p, ".c") == 1)
+    assert(strata_common.cstr_ends_with(p, ".h") == 0)
+    assert(strata_common.cstr_ends_with(p, "longsuffix") == 0)
+    assert(strata_common.str_eq("ok", "ok") == 1)
+    assert(strata_common.str_eq("ok", "no") == 0)
+    assert(strata_common.hex_nibble(0) == 48)
+    assert(strata_common.hex_nibble(10) == 97)
+    assert(strata_common.hex_nibble(15) == 102)
+    assert(strata_common.wait_rc(42 << 8) == 42)
+    assert(strata_common.wait_rc(0) == 0)
+    # Signal termination status (low 7 bits non-zero)
+    assert(strata_common.wait_rc(9) > 0)
+}
+
+@tag("tools")
+test "strata_common JSON builder escapes, ints, hex, basenames, and flush" {
+    path = "/tmp/strata_ut_common.json"
+    fd = file_open(path, "w")
+    assert(fd >= 0)
+    strata_common.j_reset()
+    strata_common.j_ch(123)
+    strata_common.j_kv_str(0, "s", "a\"b\\c\nd\te\rf")
+    strata_common.j_kv_int(1, "z", 0)
+    strata_common.j_kv_int(1, "n", -12345)
+    strata_common.j_kv_int(1, "p", 67890)
+    strata_common.j_kv_bool(1, "t", 1)
+    strata_common.j_kv_bool(1, "f", 0)
+    strata_common.j_str(",\"b\":\"")
+    strata_common.j_basename("/x/y/foo.core")
+    strata_common.j_str("\",\"cb\":\"")
+    ps = "/dir/sub/bar.core"
+    for k in 0..ps.len { _tc_p[k] = ps[k] }
+    _tc_p[ps.len] = 0
+    strata_common.j_cstr_basename(_tc_p.ptr)
+    strata_common.j_str("\",\"h\":\"")
+    strata_common.j_hex_u64(0x1a2b, 8)
+    strata_common.j_str("\",\"h0\":\"")
+    strata_common.j_hex_u64(0, 4)
+    strata_common.j_str("\",\"sp\":\"")
+    strata_common.j_buf_span(_tc_p.ptr, 1, 4, 10)
+    strata_common.j_str("\"}\n")
+    written = strata_common.j_flush(fd)
+    assert(written > 50)
+    file_close(fd)
+
+    n = file.read_all(path, _tc_rb.ptr, 512)
+    assert(n == written)
+    # Also test escaped control byte (0x01) and puts helper
+    strata_common.j_reset()
+    strata_common.j_ch_escaped(1)
+    strata_common.j_ch_escaped(8)
+    strata_common.j_ch_escaped(12)
+    strata_common.j_ch_escaped(65)
+    strata_common.j_str_escaped("hi\n\"\\")
+    sys.unlink(sys.slice_ptr(path))
+}
+
+exit(0)

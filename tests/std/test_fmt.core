@@ -1,0 +1,79 @@
+//! Comprehensive unit tests for std.fmt
+
+import std.fmt
+import std.sys
+
+buf _f_out[256]
+buf _f_tiny[8]
+buf _f_env[256]
+
+@tag("std")
+test "fmt put_str, put_cstr, put_i64, put_hex, put_size, join_path, and cstr helpers" {
+    p = _f_out.ptr
+    pos = 0
+    pos = fmt.put_str(p, 256, pos, "n=")
+    pos = fmt.put_i64(p, 256, pos, -42)
+    pos = fmt.put_str(p, 256, pos, " z=")
+    pos = fmt.put_i64(p, 256, pos, 0)
+    pos = fmt.put_str(p, 256, pos, " hex=")
+    pos = fmt.put_hex(p, 256, pos, 0x2A)
+    pos = fmt.put_str(p, 256, pos, " h0=")
+    pos = fmt.put_hex(p, 256, pos, 0)
+    fmt.finish_cstr(p, 256, pos)
+    assert(fmt.cstr_len(p, 256) == pos)
+    assert(fmt.cstr_eq_str(p, "n=-42 z=0 hex=2a h0=0") == 1)
+    assert(fmt.cstr_eq_str(p, "other") == 0)
+
+    # put_size covers B, KB, MB, GB
+    ps = fmt.put_size(p, 256, 0, 512)
+    fmt.finish_cstr(p, 256, ps)
+    assert(fmt.cstr_eq_str(p, "512 B") == 1)
+    ps = fmt.put_size(p, 256, 0, 20480)
+    fmt.finish_cstr(p, 256, ps)
+    assert(fmt.cstr_eq_str(p, "20 KB") == 1)
+    ps = fmt.put_size(p, 256, 0, 5 * 1048576)
+    fmt.finish_cstr(p, 256, ps)
+    assert(fmt.cstr_eq_str(p, "5 MB") == 1)
+    ps = fmt.put_size(p, 256, 0, 2 * 1073741824)
+    fmt.finish_cstr(p, 256, ps)
+    assert(fmt.cstr_eq_str(p, "2 GB") == 1)
+
+    # put_cstr + cstr_eq
+    lit = "abc"
+    for i in 0..3 { _f_tiny[i] = lit[i] }
+    _f_tiny[3] = 0
+    cp = fmt.put_cstr(p, 256, 0, _f_tiny.ptr)
+    fmt.finish_cstr(p, 256, cp)
+    assert(fmt.cstr_eq(p, _f_tiny.ptr, 256) == 1)
+    assert(fmt.cstr_eq(p, p + 1, 256) == 0)
+
+    # parse_i64_cstr (positive, negative, invalid/empty)
+    num_s = "-12345"
+    assert(fmt.parse_i64_cstr(sys.slice_ptr(num_s), num_s.len) == -12345)
+    num_p = "987"
+    assert(fmt.parse_i64_cstr(sys.slice_ptr(num_p), num_p.len) == 987)
+
+    # join_path with and without trailing slash
+    dir_s = "/tmp/foo"
+    name_s = "bar.core"
+    jl = fmt.join_path(p, 256, sys.slice_ptr(dir_s), dir_s.len, sys.slice_ptr(name_s), name_s.len)
+    fmt.finish_cstr(p, 256, jl)
+    assert(fmt.cstr_eq_str(p, "/tmp/foo/bar.core") == 1)
+    dir_sl = "/tmp/foo/"
+    jl2 = fmt.join_path(p, 256, sys.slice_ptr(dir_sl), dir_sl.len, sys.slice_ptr(name_s), name_s.len)
+    fmt.finish_cstr(p, 256, jl2)
+    assert(fmt.cstr_eq_str(p, "/tmp/foo/bar.core") == 1)
+
+    # Truncation boundary on small cap
+    tp = fmt.put_str(_f_tiny.ptr, 8, 0, "abcdefghijkl")
+    assert(tp == 7)
+    fmt.finish_cstr(_f_tiny.ptr, 8, tp)
+    assert(fmt.cstr_len(_f_tiny.ptr, 8) == 7)
+
+    # read_env
+    en = fmt.read_env("PATH", _f_env.ptr, 256)
+    assert(en >= 0)
+    assert(fmt.read_env("STRATA_NONEXISTENT_ENV_XYZ", _f_env.ptr, 256) < 0)
+}
+
+exit(0)

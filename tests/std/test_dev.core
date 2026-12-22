@@ -1,0 +1,63 @@
+//! Comprehensive unit tests for std.dev (binary ring buffer, checkpoints, branch tracking, JSONL dump, FNV-1a)
+
+import std.dev
+import std.file
+import std.sys
+import std.string
+
+buf _tdv_buf[4096]
+buf _tdv_path[64]
+
+@tag("std")
+test "dev init, emit, branch, ring attach, dump_jsonl, fnv1a, and reset" {
+    assert(dev.init(4242) == 0)
+    assert(dev.build_id() == 4242)
+    assert(dev.set_enabled(1) == 1)
+    assert(dev.set_coverage(1) == 1)
+
+    ring_p = "/tmp/strata_ut_dev.ring"
+    base = dev.attach_ring(ring_p, 8192)
+    assert(base != 0)
+    assert(base != -1)
+
+    assert(dev.emit(1, 10, 100, 200, "boot") >= 0)
+    assert(dev.emit(2, 20, 7, 9, "cp1") >= 0)
+    assert(dev.branch(1, 1, 15) >= 0)
+    assert(dev.branch(1, 0, 15) >= 0)
+    assert(dev.branch(2, 1, 25) >= 0)
+    assert(dev.count() >= 2)
+    assert(dev.total_emitted() >= 2)
+    assert(dev.dropped() == 0)
+    assert(dev.checkpoints() >= 0)
+    assert(dev.branches_seen() >= 2)
+    assert(dev.branches_both() >= 1)
+
+    jl_p = "/tmp/strata_ut_dev.jsonl"
+    for pi in 0..jl_p.len { _tdv_path[pi] = jl_p[pi] }
+    _tdv_path[jl_p.len] = 0
+    psl = _tdv_path[0..64]
+    fd = sys.open(sys.slice_ptr(psl), 577, 420)
+    assert(fd >= 0)
+    written = dev.dump_jsonl(fd)
+    sys.close(fd)
+    assert(written > 0)
+    n = file.read_all(jl_p, _tdv_buf.ptr, 4096)
+    assert(n > 10)
+    assert(string.contains(_tdv_buf[0..n], "boot") == 1)
+    assert(string.contains(_tdv_buf[0..n], "cp1") == 1)
+
+    s = "hello"
+    h1 = dev.fnv1a_bytes(sys.slice_ptr(s), s.len)
+    h2 = dev.fnv1a_bytes(sys.slice_ptr(s), s.len)
+    assert(h1 != 0)
+    assert(h1 == h2)
+
+    assert(dev.set_enabled(0) == 0)
+    assert(dev.set_coverage(0) == 0)
+    dev.reset()
+    assert(dev.count() == 0)
+    assert(file.unlink(jl_p) == 0)
+    assert(file.unlink(ring_p) == 0)
+}
+
+exit(0)

@@ -1,0 +1,41 @@
+//! Unit tests for std.io buffered writer and reader
+
+import std.io
+import std.sys
+
+buf _io_wctx[64]
+buf _io_wbuf[128]
+buf _io_rctx[64]
+buf _io_rbuf[128]
+buf _io_line[128]
+
+@tag("std")
+test "io buffered writer and reader roundtrip through temp file" {
+    path = "/tmp/strata_ut_io.txt"
+    wfd = file_open(path, "w")
+    assert(wfd >= 0)
+    io.writer_init(_io_wctx.ptr, wfd, _io_wbuf.ptr, 128)
+    io.write_str(_io_wctx.ptr, "val=")
+    io.write_i64(_io_wctx.ptr, -42)
+    io.write_byte(_io_wctx.ptr, 10)
+    io.write_str(_io_wctx.ptr, "ok")
+    io.write_byte(_io_wctx.ptr, 10)
+    io.writer_flush(_io_wctx.ptr)
+    file_close(wfd)
+
+    rfd = file_open(path, "r")
+    assert(rfd >= 0)
+    io.reader_init(_io_rctx.ptr, rfd, _io_rbuf.ptr, 128)
+    n1 = io.read_line(_io_rctx.ptr, _io_line.ptr, 128)
+    assert(n1 == 7)
+    exp1 = "val=-42"
+    for i in 0..7 { assert(_io_line[i] == exp1[i]) }
+    assert(io.read_byte(_io_rctx.ptr) == 111)
+    assert(io.read_byte(_io_rctx.ptr) == 107)
+    assert(io.read_byte(_io_rctx.ptr) == 10)
+    assert(io.read_byte(_io_rctx.ptr) < 0)
+    file_close(rfd)
+    sys.unlink(sys.slice_ptr(path))
+}
+
+exit(0)

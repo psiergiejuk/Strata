@@ -3,7 +3,7 @@
 //! allocated inside a `std.arena`. Zero boxing, zero hidden `malloc`.
 //!
 //! Layout inside arena:
-//!   header (48 B): +0=keys_ptr, +8=vals_ptr, +16=states_ptr, +24=cap, +32=mask, +40=count
+//!   header (56 B): +0=keys_ptr, +8=vals_ptr, +16=states_ptr, +24=cap, +32=mask, +40=count, +48=arena_ptr
 //!   states[i]: 0 = EMPTY, 1 = OCCUPIED, 2 = TOMBSTONE
 
 import std.arena
@@ -37,7 +37,7 @@ fn init(a: i64, min_cap: i64) -> i64 {
         return 0
     }
     c = _dict_pow2(min_cap)
-    hdr = arena.alloc_zeroed(a, 48)
+    hdr = arena.alloc_zeroed(a, 56)
     if hdr == 0 {
         return 0
     }
@@ -59,7 +59,64 @@ fn init(a: i64, min_cap: i64) -> i64 {
     arena.wr64(hdr, 3, c)
     arena.wr64(hdr, 4, c - 1)
     arena.wr64(hdr, 5, 0)
+    arena.wr64(hdr, 6, a)
     return hdr
+}
+
+/// Doubles bucket capacity, clears tombstones, and re-inserts all live entries inside the owning arena.
+/// Returns 1 on success, or 0 if allocation fails or handle is invalid.
+@no_alloc
+fn rehash(d: i64) -> i64 {
+    if d <= 0 {
+        return 0
+    }
+    a = arena.rd64(d, 6)
+    if a <= 0 {
+        return 0
+    }
+    old_keys = arena.rd64(d, 0)
+    old_vals = arena.rd64(d, 1)
+    old_states = arena.rd64(d, 2)
+    old_c = arena.rd64(d, 3)
+    new_c = old_c * 2
+    if new_c <= old_c or new_c > 67108864 {
+        return 0
+    }
+    new_keys = arena.alloc_zeroed(a, new_c * 8)
+    if new_keys == 0 {
+        return 0
+    }
+    new_vals = arena.alloc_zeroed(a, new_c * 8)
+    if new_vals == 0 {
+        return 0
+    }
+    new_states = arena.alloc_zeroed(a, new_c * 8)
+    if new_states == 0 {
+        return 0
+    }
+    new_mask = new_c - 1
+    live = 0
+    for i in 0..old_c {
+        if arena.rd64(old_states, i) == 1 {
+            k = arena.rd64(old_keys, i)
+            v = arena.rd64(old_vals, i)
+            idx = _dict_hash(k) & new_mask
+            loop arena.rd64(new_states, idx) == 1 {
+                idx = (idx + 1) & new_mask
+            }
+            arena.wr64(new_keys, idx, k)
+            arena.wr64(new_vals, idx, v)
+            arena.wr64(new_states, idx, 1)
+            live += 1
+        }
+    }
+    arena.wr64(d, 0, new_keys)
+    arena.wr64(d, 1, new_vals)
+    arena.wr64(d, 2, new_states)
+    arena.wr64(d, 3, new_c)
+    arena.wr64(d, 4, new_mask)
+    arena.wr64(d, 5, live)
+    return 1
 }
 
 /// Returns number of live key-value pairs stored in `d`.
@@ -80,11 +137,18 @@ fn buckets(d: i64) -> i64 {
     return arena.rd64(d, 3)
 }
 
-/// Inserts or overwrites `key -> val`. Returns 1 on success, or 0 if full/invalid.
+/// Inserts or overwrites `key -> val`, auto-rehashing at >=70% load or when full.
+/// Returns 1 on success, or 0 if invalid or arena exhausted during rehash.
 @no_alloc
 fn put(d: i64, key: i64, val: i64) -> i64 {
     if d <= 0 {
         return 0
+    }
+    cur_cnt = arena.rd64(d, 5)
+    cur_cap = arena.rd64(d, 3)
+    if (cur_cnt + 1) * 10 >= cur_cap * 7 {
+        # Best-effort auto-grow; if arena is exhausted we still try overwriting/inserting into free slots.
+        rehash(d)
     }
     keys = arena.rd64(d, 0)
     vals = arena.rd64(d, 1)
@@ -123,6 +187,9 @@ fn put(d: i64, key: i64, val: i64) -> i64 {
         arena.wr64(states, first_tomb, 1)
         arena.wr64(d, 5, arena.rd64(d, 5) + 1)
         return 1
+    }
+    if rehash(d) == 1 {
+        return put(d, key, val)
     }
     return 0
 }
@@ -223,4 +290,33 @@ fn wipe(d: i64) -> i64 {
     }
     arena.wr64(d, 5, 0)
     return 1
+}
+
+/// Returns the next occupied slot index strictly after `prev` (pass -1 to start), or -1 when done.
+@no_alloc
+fn next_slot(d: i64, prev: i64) -> i64 {
+    if d <= 0 { return -1 }
+    states = arena.rd64(d, 2)
+    c = arena.rd64(d, 3)
+    i = prev + 1
+    if i < 0 { i = 0 }
+    loop i < c {
+        if arena.rd64(states, i) == 1 { return i }
+        i = i + 1
+    }
+    return -1
+}
+
+/// Returns the key stored at occupied slot `slot` (0 if out of range).
+@no_alloc
+fn slot_key(d: i64, slot: i64) -> i64 {
+    if d <= 0 or slot < 0 or slot >= arena.rd64(d, 3) { return 0 }
+    return arena.rd64(arena.rd64(d, 0), slot)
+}
+
+/// Returns the value stored at occupied slot `slot` (0 if out of range).
+@no_alloc
+fn slot_val(d: i64, slot: i64) -> i64 {
+    if d <= 0 or slot < 0 or slot >= arena.rd64(d, 3) { return 0 }
+    return arena.rd64(arena.rd64(d, 1), slot)
 }

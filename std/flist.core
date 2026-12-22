@@ -1,0 +1,120 @@
+//! STRATA Standard Library: flist
+//! Flat, contiguous, homogeneous `f64` list allocated inside a `std.arena`.
+//! Stores IEEE-754 binary64 bit patterns via `f64_bits`/`f64_from_bits` (zero boxing, zero heap).
+//!
+//! Layout inside arena:
+//!   header (24 B): +0=data_ptr, +8=len, +16=cap
+//!   data (cap*8 B): contiguous binary64 slots
+
+import std.arena
+
+/// Creates a new `f64` list inside arena `a` with fixed capacity `max_items`. Returns 0 on failure.
+@no_alloc
+fn make(a: i64, max_items: i64) -> i64 {
+    if max_items <= 0 or max_items > 134217728 { return 0 }
+    hdr = arena.alloc_zeroed(a, 24)
+    if hdr == 0 { return 0 }
+    data = arena.alloc(a, max_items * 8)
+    if data == 0 { return 0 }
+    arena.wr64(hdr, 0, data)
+    arena.wr64(hdr, 1, 0)
+    arena.wr64(hdr, 2, max_items)
+    return hdr
+}
+
+@no_alloc
+fn count(l: i64) -> i64 {
+    if l <= 0 { return 0 }
+    return arena.rd64(l, 1)
+}
+
+@no_alloc
+fn max_len(l: i64) -> i64 {
+    if l <= 0 { return 0 }
+    return arena.rd64(l, 2)
+}
+
+@no_alloc
+fn empty(l: i64) -> i64 {
+    if l <= 0 or arena.rd64(l, 1) == 0 { return 1 }
+    return 0
+}
+
+/// Appends `val` (`f64`). Returns 1 on success, 0 if full or invalid.
+@no_alloc
+fn push(l: i64, val: f64) -> i64 {
+    if l <= 0 { return 0 }
+    n = arena.rd64(l, 1)
+    c = arena.rd64(l, 2)
+    if n >= c { return 0 }
+    arena.wr64(arena.rd64(l, 0), n, f64_bits(val))
+    arena.wr64(l, 1, n + 1)
+    return 1
+}
+
+/// Pops and returns the last `f64`, or `fallback` when empty.
+@no_alloc
+fn pop(l: i64, fallback: f64) -> f64 {
+    if l <= 0 { return fallback }
+    n = arena.rd64(l, 1)
+    if n <= 0 { return fallback }
+    arena.wr64(l, 1, n - 1)
+    return f64_from_bits(arena.rd64(arena.rd64(l, 0), n - 1))
+}
+
+/// Returns element at `idx`, or `fallback` when out of bounds.
+@no_alloc
+fn get(l: i64, idx: i64, fallback: f64) -> f64 {
+    if l <= 0 { return fallback }
+    n = arena.rd64(l, 1)
+    if idx < 0 or idx >= n { return fallback }
+    return f64_from_bits(arena.rd64(arena.rd64(l, 0), idx))
+}
+
+/// Sets element at `idx`. Returns 1 on success, 0 if out of bounds.
+@no_alloc
+fn set(l: i64, idx: i64, val: f64) -> i64 {
+    if l <= 0 { return 0 }
+    n = arena.rd64(l, 1)
+    if idx < 0 or idx >= n { return 0 }
+    arena.wr64(arena.rd64(l, 0), idx, f64_bits(val))
+    return 1
+}
+
+@no_alloc
+fn clear(l: i64) -> i64 {
+    if l <= 0 { return 0 }
+    arena.wr64(l, 1, 0)
+    return 1
+}
+
+@no_alloc
+fn reverse(l: i64) -> i64 {
+    if l <= 0 { return 0 }
+    data = arena.rd64(l, 0)
+    lo = 0
+    hi = arena.rd64(l, 1) - 1
+    loop lo < hi {
+        tmp = arena.rd64(data, lo)
+        arena.wr64(data, lo, arena.rd64(data, hi))
+        arena.wr64(data, hi, tmp)
+        lo = lo + 1
+        hi = hi - 1
+    }
+    return 1
+}
+
+/// Returns the sum of all elements in `l` (`0.0` if empty).
+@no_alloc
+fn sum(l: i64) -> f64 {
+    if l <= 0 { return 0.0 }
+    data = arena.rd64(l, 0)
+    n = arena.rd64(l, 1)
+    acc = 0.0
+    i = 0
+    loop i < n {
+        acc = acc + f64_from_bits(arena.rd64(data, i))
+        i = i + 1
+    }
+    return acc
+}

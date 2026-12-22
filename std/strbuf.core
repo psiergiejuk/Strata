@@ -1,0 +1,161 @@
+//! STRATA Standard Library: strbuf
+//! Explicit, bounded, zero-heap string builder backed by either a `std.arena` or a caller `buf`.
+//! Tracks overflow explicitly (never silently corrupts memory, always safe to call `cstr()`).
+//!
+//! Layout (32 B header):
+//!   +0=data_ptr, +8=len, +16=cap, +24=overflow (0/1)
+
+import std.arena
+import std.fmt
+import std.sys
+
+/// Allocates header + backing buffer (`cap` bytes) inside arena `a`. Returns 0 on failure.
+@no_alloc
+fn from_arena(a: i64, cap: i64) -> i64 {
+    if cap <= 0 or cap > 268435456 { return 0 }
+    hdr = arena.alloc_zeroed(a, 32)
+    if hdr == 0 { return 0 }
+    data = arena.alloc(a, cap)
+    if data == 0 { return 0 }
+    arena.wr64(hdr, 0, data)
+    arena.wr64(hdr, 1, 0)
+    arena.wr64(hdr, 2, cap)
+    arena.wr64(hdr, 3, 0)
+    return hdr
+}
+
+/// Initializes a caller-owned 32-byte header pointing to caller buffer `dst_ptr[0..cap]`.
+@no_alloc
+fn from_buf(hdr: i64, dst_ptr: i64, cap: i64) -> i64 {
+    if hdr == 0 or dst_ptr == 0 or cap <= 0 { return 0 }
+    arena.wr64(hdr, 0, dst_ptr)
+    arena.wr64(hdr, 1, 0)
+    arena.wr64(hdr, 2, cap)
+    arena.wr64(hdr, 3, 0)
+    return hdr
+}
+
+@no_alloc
+fn ptr(sb: i64) -> i64 {
+    if sb <= 0 { return 0 }
+    return arena.rd64(sb, 0)
+}
+
+@no_alloc
+fn len(sb: i64) -> i64 {
+    if sb <= 0 { return 0 }
+    return arena.rd64(sb, 1)
+}
+
+@no_alloc
+fn cap(sb: i64) -> i64 {
+    if sb <= 0 { return 0 }
+    return arena.rd64(sb, 2)
+}
+
+@no_alloc
+fn overflow(sb: i64) -> i64 {
+    if sb <= 0 { return 1 }
+    return arena.rd64(sb, 3)
+}
+
+@no_alloc
+fn clear(sb: i64) -> i64 {
+    if sb <= 0 { return 0 }
+    arena.wr64(sb, 1, 0)
+    arena.wr64(sb, 3, 0)
+    return 1
+}
+
+@no_alloc
+fn push_byte(sb: i64, b: i64) -> i64 {
+    if sb <= 0 { return 0 }
+    p = arena.rd64(sb, 1)
+    c = arena.rd64(sb, 2)
+    if p + 1 >= c {
+        arena.wr64(sb, 3, 1)
+        return 0
+    }
+    arena.wr8(arena.rd64(sb, 0) + p, b)
+    arena.wr64(sb, 1, p + 1)
+    return 1
+}
+
+@no_alloc
+fn push_str(sb: i64, s: []u8) -> i64 {
+    if sb <= 0 { return 0 }
+    p = arena.rd64(sb, 1)
+    c = arena.rd64(sb, 2)
+    if p + s.len >= c { arena.wr64(sb, 3, 1) }
+    np = fmt.put_str(arena.rd64(sb, 0), c, p, s)
+    arena.wr64(sb, 1, np)
+    return np
+}
+
+@no_alloc
+fn push_cstr(sb: i64, src_ptr: i64) -> i64 {
+    if sb <= 0 or src_ptr == 0 { return 0 }
+    p = arena.rd64(sb, 1)
+    c = arena.rd64(sb, 2)
+    np = fmt.put_cstr(arena.rd64(sb, 0), c, p, src_ptr)
+    if np + 1 >= c { arena.wr64(sb, 3, 1) }
+    arena.wr64(sb, 1, np)
+    return np
+}
+
+@no_alloc
+fn push_i64(sb: i64, val: i64) -> i64 {
+    if sb <= 0 { return 0 }
+    p = arena.rd64(sb, 1)
+    c = arena.rd64(sb, 2)
+    np = fmt.put_i64(arena.rd64(sb, 0), c, p, val)
+    if np + 1 >= c and p + 24 >= c { arena.wr64(sb, 3, 1) }
+    arena.wr64(sb, 1, np)
+    return np
+}
+
+@no_alloc
+fn push_hex(sb: i64, val: i64) -> i64 {
+    if sb <= 0 { return 0 }
+    p = arena.rd64(sb, 1)
+    c = arena.rd64(sb, 2)
+    np = fmt.put_hex(arena.rd64(sb, 0), c, p, val)
+    arena.wr64(sb, 1, np)
+    return np
+}
+
+@no_alloc
+fn push_line(sb: i64, s: []u8) -> i64 {
+    push_str(sb, s)
+    return push_byte(sb, 10)
+}
+
+/// Null-terminates in place (reserving 1 byte inside `cap`) and returns the C-string pointer.
+@no_alloc
+fn cstr(sb: i64) -> i64 {
+    if sb <= 0 { return 0 }
+    d = arena.rd64(sb, 0)
+    c = arena.rd64(sb, 2)
+    p = arena.rd64(sb, 1)
+    if p >= c { p = c - 1 }
+    arena.wr8(d + p, 0)
+    return d
+}
+
+@no_alloc
+fn eq_str(sb: i64, s: []u8) -> i64 {
+    if sb <= 0 { return 0 }
+    n = arena.rd64(sb, 1)
+    if n != s.len { return 0 }
+    d = arena.rd64(sb, 0)
+    for i in 0..n {
+        if arena.rd8(d + i) != s[i] { return 0 }
+    }
+    return 1
+}
+
+@no_alloc
+fn write_fd(sb: i64, fd: i64) -> i64 {
+    if sb <= 0 { return -1 }
+    return sys.write(fd, arena.rd64(sb, 0), arena.rd64(sb, 1))
+}

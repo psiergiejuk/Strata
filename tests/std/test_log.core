@@ -1,0 +1,70 @@
+//! Comprehensive unit tests for std.log (config, text/json emit, escaping, ring, dump)
+
+import std.log
+import std.file
+import std.sys
+
+@tag("std")
+test "log config setters, text/json emission, int values, escaping, and dump" {
+    log.clear()
+    assert(log.count() == 0)
+    assert(log.dropped() == 0)
+    assert(log.set_level(0) == 0)
+    assert(log.set_cmd_level(4) == 0)
+    assert(log.set_capture(1) == 0)
+
+    # JSON format emission across all levels & value helpers
+    assert(log.set_json(1) == 0)
+    log.debug("dbg msg")
+    log.info("info \"quoted\" \\path\nline\tend")
+    log.warn("warn msg")
+    log.error("err msg")
+    log.debug_i64("dval", 0)
+    log.info_i64("ival", 42)
+    log.warn_i64("wval", -999)
+    log.error_i64("eval", 123456)
+    assert(log.count() >= 8)
+
+    # Plain text format emission
+    assert(log.set_format(1) == 0)
+    log.info("plain info")
+    log.warn_i64("plain warn", 7)
+    log.error("plain err")
+
+    # Dump captured ring into temp file and verify
+    path = "/tmp/strata_ut_log_dump.txt"
+    fd = file_open(path, "w")
+    assert(fd >= 0)
+    log.dump(fd)
+    file_close(fd)
+    assert(file.can_read(path) == 1)
+    sys.unlink(sys.slice_ptr(path))
+
+    # Sink fd redirect (silent on stderr while cmd_level is OFF)
+    sink_path = "/tmp/strata_ut_log_sink.txt"
+    sink_fd = file_open(sink_path, "w")
+    assert(sink_fd >= 0)
+    assert(log.set_fd(-1) == -1)
+    assert(log.set_fd(sink_fd) == 0)
+    log.info("sink line")
+    log.warn_i64("sink val", 99)
+    file_close(sink_fd)
+    assert(file.can_read(sink_path) == 1)
+    sys.unlink(sys.slice_ptr(sink_path))
+
+    # Attach temp ring buffer file and emit
+    log.attach_ring("/tmp/strata_ut_log.ring", 65536)
+    log.info("ring write")
+    log.test_begin()
+    log.test_end(1)
+    log.test_begin()
+    log.test_end(0)
+    sys.unlink(sys.slice_ptr("/tmp/strata_ut_log.ring"))
+
+    log.set_capture(0)
+    log.set_json(0)
+    log.clear()
+    assert(log.count() == 0)
+}
+
+exit(0)

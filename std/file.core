@@ -2,7 +2,49 @@
 //! Ergonomic high-level file helpers built directly over STRATA's zero-libc
 //! `file_open` / `file_write` / `file_close` syscalls (no hidden global buffers).
 
+import std.fs
 import std.string
+import std.sys
+
+buf _file_pbuf[512]
+
+@no_alloc
+fn _file_cstr(p: []u8) -> i64 {
+    n = p.len
+    if n > 511 { n = 511 }
+    for i in 0..n { _file_pbuf[i] = p[i] }
+    _file_pbuf[n] = 0
+    sl = _file_pbuf[0..512]
+    return sys.slice_ptr(sl)
+}
+
+/// Returns 1 if `p` exists (any file type), else 0.
+@no_alloc
+fn exists(p: []u8) -> i64 = fs.exists(_file_cstr(p))
+
+/// Returns 1 if `p` is a directory, else 0.
+@no_alloc
+fn is_dir(p: []u8) -> i64 = fs.is_dir(_file_cstr(p))
+
+/// Returns 1 if `p` is a regular file, else 0.
+@no_alloc
+fn is_reg(p: []u8) -> i64 = fs.is_reg(_file_cstr(p))
+
+/// Returns file size in bytes, or -1 on error.
+@no_alloc
+fn file_size(p: []u8) -> i64 = fs.file_size(_file_cstr(p))
+
+/// Returns modification time (Unix seconds), or -1 on error.
+@no_alloc
+fn stat_mtime(p: []u8) -> i64 = fs.stat_mtime(_file_cstr(p))
+
+/// Creates directory `p` and parents with `mode` (e.g. 493 = 0o755).
+@no_alloc
+fn mkdir_p(p: []u8, mode: i64) -> i64 = fs.mkdir_p(_file_cstr(p), mode)
+
+/// Removes file `p`. Returns 0 on success, negative errno on error.
+@no_alloc
+fn unlink(p: []u8) -> i64 = sys.unlink(_file_cstr(p))
 
 /// Returns 1 if `p` can be opened for reading, else 0.
 @no_alloc
