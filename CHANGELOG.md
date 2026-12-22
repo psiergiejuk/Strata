@@ -1,8 +1,37 @@
 # Changelog
 
-## Unreleased — Rounds 23–37 (Post-v0.8.0 Native Toolchain, REPL v2, ARM64 Backend, Zero-Heap Ergonomics & Core 4)
+## Unreleased — Rounds 23–43 (Post-v0.8.0 Native Toolchain, REPL v2, ARM64 Backend, Zero-Heap Ergonomics, Core 4/5, Refactor & Docs)
 
-- **Round 37 — Core 4 ergonomics & homogeneous specialized lists:**
+- **Round 43 — Docs & agent skill sync:**
+  - Synced `skills/strata/SKILL.md` with live `0.8.0` capabilities (`22` commands, `36` `std.*` modules, Core 4/5 collections/`for ... in`/`scope`/UFCS/top-level `?`, `fmt`, multi-pattern `match`, experimental `linux-arm64`, syntax traps; removed obsolete `for x in collection` prohibition).
+  - Fixed both broken `../compiler/stratac.core` links, `~86 KB` size, and `build/stratac_all.core` instructions in `docs/TUTORIAL.md`, and added Section 24 linking `docs/CORE4_CORE5.md`.
+  - Updated `docs/ROADMAP.md` (`v0.7` completed, `v0.8` current, `for x in collection` checked, `compiler/src/*.core`), `README.md` (`bin/` sizes `890K`, `22` commands, R42 `2216a0a`, `compiler/src/*.core`), `AGENTS.md`, and `docs/CORE4_CORE5.md`.
+- **Round 42 — Compiler monolith split & deduplication cleanup (`2216a0a`):**
+  - Split `compiler/stratac.core` (`10,536` lines) losslessly into 9 cohesive files under `compiler/src/` (`00_state`, `10_emit_helpers`, `20_lexer`, `30_symbols_expr`, `40_stmt_fn`, `50_emitters`, `60_repl`, `70_main`, `80_arm64`), deterministically assembled by `Makefile` into `build/stratac_all.core` with **bit-for-bit identical** `stratac` binary.
+  - Removed duplicate `slice_ptr` from `std/wayland.core` (now imports `std.sys` and calls `sys.slice_ptr`); kept `std/atomic.core`'s public cross-platform `atomic.slice_ptr` (used by `suite/concurrency/thread_pool`, `examples/concurrency_demo.core`, and `tests/std/test_atomic.core`).
+  - Added `j_begin_pretty(cmd, ok)` and `align8_val(p)` in `tools/strata_common.core`; adopted across `tools/strata_{fetch,mutate,pack,cli}.core` (byte-identical JSON output).
+- **Round 41 — Core 4/5 hardening & zero-import `std.string` (`9ee563a`):**
+  - `compiler/stratac.core`: added `scopes.loop_dep` + `emit_scopes_for_loop(g_loop_dep)` so `break`/`continue` unwind scopes opened inside the loop without touching outer scopes; added explicit compile error on `scope` nesting `>= 32`; clamped negative `len` to `0` in `slice_from_raw`; registered `slicevar` on UFCS/static struct methods returning `[]u8` (`lbl = p.label()`); rejected unknown or forward-declared struct methods in both expressions and statements instead of falling through.
+  - `std/string.core`: replaced `import std.arena` with local zero-import `_wr8` (`__atomic_load`/`__atomic_store`), shrinking all 7 tools by `3 KB` each (`build/` `908K -> 890K` net).
+  - `std/strbuf.core`: exact digit-count overflow check in `push_i64` (no false positive on exact fit).
+  - `std/dict.core`: `slot_key`/`slot_val` now verify `state == 1` (return `0` on empty/tombstone slots).
+  - `tools/strata_cli.core`: synced `strata features` JSON to include `std.flist`, `std.strlist`, and `std.strbuf` (`36` modules).
+  - Added `scripts/test.sh` group **`[21/21]`** and updated `[14/21]` coverage baselines.
+- **Round 40 — Core 4 & Core 5 documentation & verified runnable demos (`3f3e382`):**
+  - Added `docs/CORE4_CORE5.md` (API tables, syntax notes, and side-by-side comparisons vs Python, Java, and Rust).
+  - Added and verified `examples/core4_demo.core` and `examples/core5_demo.core` (`0` warnings under `--warn-unused`).
+- **Round 39 — Core 5b: static UFCS Level A (`struct` + `fn Type.method`) & top-level `?` (`282aab0`):**
+  - `compiler/stratac.core`: added `owner_sid_p1` / `ret_sid_p1` on `fns` (`0` = none, zero init bugs; free fn resolution and `ret_slice`/`ret_f64` ignore methods so `Point.free_val` never shadows `free_val`).
+  - Supports `fn Type.method(self: Type, ...) [-> RetType]`, struct parameters (`p: Point`), struct returns of any field count (`1..N`) via hidden caller stack `out_ptr` (`[out_ptr - fi*8]`), `p.sum()` / `Point.sum(p)`, non-mutating `q = p.move(...)` / `r = Point.shifted(p, ...)`, and value-lowering statement `p.move(...)` → `p = Point.move(p, ...)` (aliasing-safe, zero `class`/`vtable`/RAII/heap).
+  - Unified all 4 `?` sites into `emit_try_prop()` (tracks `g_in_fn`), running `emit_scopes()`/`emit_defers()` on unwind and exiting cleanly at top level (`Err(e)` → exit code `e`, `None` → exit code `1`).
+  - Added `scripts/test.sh` group **`[20/20]`**.
+- **Round 38 — Core 5a: friendly lists, `slice_from_raw`, `for ... in` iterators & `scope arena` (`1721605`):**
+  - `compiler/stratac.core`: added `slice_from_raw(ptr, len) -> []u8` (works in expressions, call args, `return`, and slice assignments).
+  - `std/strlist.core`: added `get(l, idx) -> []u8`; `std/strbuf.core`: added `slice(sb) -> []u8` (zero-copy views directly usable with `s == "lit"`, `print`, `string.*`, and `for ... in`).
+  - `compiler/stratac.core`: extended `parse_for()` (0 new keywords, inline x86-64, `break`/`continue`/null-handle safe) with `for x in list(l)`, `for x in flist(l)` (`mark_fvar`), `for s in strlist(l)`, `for k, v in dict(d)` (tombstone-safe), `for ln in lines(doc)` (CRLF-safe), and `for part in split(s, delim)`.
+  - `compiler/stratac.core`: added deterministic `scope a { ... }` block (`arena.mark` / `reset_to` on fall-through, nested scopes, and early `return`, TCO-guarded).
+  - Extended `tests/std/test_{strlist,strbuf}.core` to assert `strlist.get` / `strbuf.slice`, added `scripts/test.sh` group **`[19/19]`**.
+- **Round 37 — Core 4 ergonomics & homogeneous specialized lists (`c7a7f73`):**
   - `std/dict.core`: added tombstone-safe iteration (`next_slot(d, prev)`, `slot_key(d, slot)`, `slot_val(d, slot)`).
   - `std/list.core`: added `remove_at`, `swap_remove`, `insert_at`, `reverse`, and in-place iterative Shell `sort` (zero recursion, zero heap).
   - New arena-backed specialized modules: `std/flist.core` (flat IEEE-754 `f64` list via `f64_bits`/`f64_from_bits`), `std/strlist.core` (contiguous flat byte buffer + `(off, len)` slots for `[]u8`), and `std/strbuf.core` (bounded explicit string builder with overflow flag, `cstr`, `eq_str`, `write_fd`).

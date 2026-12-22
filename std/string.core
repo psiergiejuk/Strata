@@ -1,7 +1,15 @@
 //! STRATA Standard Library: string
-//! Pure, zero-allocation UTF-8 / byte-slice helpers (`[]u8`).
+//! Pure, zero-import, zero-allocation UTF-8 / byte-slice helpers (`[]u8`).
 
-import std.arena
+@no_alloc
+fn _wr8(addr: i64, val: i64) {
+    aligned = addr & -8
+    shift = (addr & 7) * 8
+    mask = 255 << shift
+    cur = __atomic_load(aligned)
+    nxt = (cur & (-1 ^ mask)) | ((val & 255) << shift)
+    __atomic_store(aligned, nxt)
+}
 
 /// Returns 1 if byte `c` is an ASCII digit ('0'..'9'), else 0.
 @pure
@@ -446,9 +454,9 @@ fn to_lower_into(dst: i64, cap: i64, s: []u8) -> i64 {
     n = s.len
     if n >= cap { n = cap - 1 }
     for i in 0..n {
-        arena.wr8(dst + i, to_lower_byte(s[i]))
+        _wr8(dst + i, to_lower_byte(s[i]))
     }
-    arena.wr8(dst + n, 0)
+    _wr8(dst + n, 0)
     return n
 }
 
@@ -459,9 +467,9 @@ fn to_upper_into(dst: i64, cap: i64, s: []u8) -> i64 {
     n = s.len
     if n >= cap { n = cap - 1 }
     for i in 0..n {
-        arena.wr8(dst + i, to_upper_byte(s[i]))
+        _wr8(dst + i, to_upper_byte(s[i]))
     }
-    arena.wr8(dst + n, 0)
+    _wr8(dst + n, 0)
     return n
 }
 
@@ -474,11 +482,11 @@ fn replace_into(dst: i64, cap: i64, s: []u8, from: []u8, to: []u8) -> i64 {
     i = 0
     if from.len == 0 {
         loop i < s.len and out < lim {
-            arena.wr8(dst + out, s[i])
+            _wr8(dst + out, s[i])
             out += 1
             i += 1
         }
-        arena.wr8(dst + out, 0)
+        _wr8(dst + out, 0)
         return out
     }
     loop i < s.len and out < lim {
@@ -492,16 +500,16 @@ fn replace_into(dst: i64, cap: i64, s: []u8, from: []u8, to: []u8) -> i64 {
         if matched == 1 {
             for k in 0..to.len {
                 if out >= lim { break }
-                arena.wr8(dst + out, to[k])
+                _wr8(dst + out, to[k])
                 out += 1
             }
             i += from.len
         } else {
-            arena.wr8(dst + out, s[i])
+            _wr8(dst + out, s[i])
             out += 1
             i += 1
         }
     }
-    arena.wr8(dst + out, 0)
+    _wr8(dst + out, 0)
     return out
 }

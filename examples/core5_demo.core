@@ -1,0 +1,101 @@
+//! Core 5 Demo (Rounds 38-39): slice_from_raw, zero-copy strlist/strbuf,
+//! for-in collections/text, scoped arena, static UFCS Level A, top-level ?.
+//! Zero GC, zero class/vtable/RAII, zero hidden heap.
+
+import std.arena
+import std.list
+import std.flist
+import std.strlist
+import std.strbuf
+import std.dict
+import std.string
+
+struct Point {
+    x: i64
+    y: i64
+}
+
+fn Point.sum(self: Point) -> i64 {
+    return self.x + self.y
+}
+
+fn Point.move(self: Point, dx: i64, dy: i64) -> Point {
+    self.x += dx
+    self.y += dy
+    return self
+}
+
+fn load_port(raw: []u8) -> Result[i64, i64] {
+    if raw == "" { return Err(1) }
+    p = string.parse_i64(raw)
+    if p <= 0 or p > 65535 { return Err(2) }
+    return Ok(p)
+}
+
+# 1. Top-level ?: propagates Err(e) -> exit(e), None -> exit(1)
+port = load_port("8080")?
+print("port={port}")
+
+a = arena.new(16384)
+used_before = arena.used(a)
+
+# 2. Deterministic scoped arena: resets automatically on block exit & early return
+scope a {
+    # Friendly string list + CRLF-safe lines() + zero-copy strlist.get() / strbuf.slice()
+    names = strlist.make(a, 16, 256)
+    for ln in lines("alpha\r\nbeta\ngamma\n") {
+        if ln == "beta" { continue }
+        strlist.push(names, ln)
+    }
+    first = strlist.get(names, 0)
+    sb = strbuf.from_arena(a, 128)
+    for s in strlist(names) {
+        strbuf.push_str(sb, s)
+        strbuf.push_byte(sb, 32)
+    }
+    joined = strbuf.slice(sb)
+    print("first={first} joined={joined}")
+
+    # Split CSV without heap allocation
+    csv_total = 0
+    for part in split("10,20,30", 44) {
+        csv_total = csv_total + string.parse_i64(part)
+    }
+    print("csv_total={csv_total}")
+
+    # Integer & float lists + dict (tombstone-safe)
+    nums = list.make(a, 8)
+    list.push(nums, 3)
+    list.push(nums, 1)
+    list.push(nums, 2)
+    list.sort(nums)
+    nsum = 0
+    for x in list(nums) { nsum = nsum + x }
+
+    weights = flist.make(a, 4)
+    flist.push(weights, 1.5)
+    flist.push(weights, 2.5)
+    wsum = 0.0
+    for w in flist(weights) { wsum = wsum + w }
+
+    scores = dict.init(a, 8)
+    dict.put(scores, 1, 100)
+    dict.put(scores, 2, 200)
+    dict.remove(scores, 1)
+    dsum = 0
+    for k, v in dict(scores) { dsum = dsum + k * 1000 + v }
+    print("nums={nsum} weights={wsum} dict={dsum}")
+}
+restored = 0
+if arena.used(a) == used_before { restored = 1 }
+print("arena_restored={restored}")
+
+# 3. Static UFCS Level A (value-lowering, zero vtable/inheritance/heap)
+p = Point(3, 4)
+q = p.move(10, 20)            # copy: p stays (3, 4)
+print("before: p=({p.x},{p.y}) q=({q.x},{q.y}) sum={p.sum()}")
+p.move(10, 20)                # lowers to: p = Point.move(p, 10, 20)
+print("after:  p=({p.x},{p.y}) static_sum={Point.sum(p)}")
+
+arena.destroy(a)
+exit(0)

@@ -13,27 +13,42 @@ Before writing `.core` code, run:
 ./strata features
 ```
 
-Only use features marked `true` in that JSON output. Notably:
-- **Supported:** `fn`, `fn f(...) -> T = expr` (single-expression functions), `pub fn` (module exports + whole-program BFS tree-shaking), `var name: i64 [= init]` & `var a, b, c: i64 [= init]` (named global scalars), bare `return`, parenthesized boolean conditions `(a and b) or c` in `if`/`loop`, `guard cond else { ... }`, `when { cond => expr, else => expr }`, `struct` (SROA), `enum`, `Option<T>` (`Some`/`None`), `Result<T, E>`, `Ok`/`Err`, `?` (including standalone `foo()?`), `match`, `%` modulo (integer C/x86 `idiv` semantics), `if ... { ... } else { ... }` expressions (including `else if`), `table` (SoA/AoS) + static `table T[N] = [c0, c1, ...]` initializers (1-column `v: i64`), `buf`, opt-in `std.arena` / `std.list` / `std.dict` / `std.file` / `std.fs` / `std.io` / `std.codec` / `std.log` (JSONL/text/syslog Flight Recorder + `strata log tail`) / `std.string` / `std.sys` / `std.sync` / `std.channel` / `std.toml` / `std.json_scan` / `std.sha256` (0 B when unused), `[]u8` slices, `for i in a..b`, `loop`, `defer`, implicit `exit(0)`, `print("{expr}")` expression interpolation, `@no_alloc`, `@no_io`, `@no_syscall`, `@pure`, `@must_close`, `@target(linux|windows)`, `extern "<DLL>" fn ...`, `strata.toml` (`[dependencies]` + `strata fetch` / `strata.lock`), native `test`/`assert`/`with mock`, language-level `@mutate` / `@mutate(N)` contracts + `strata mutate`, `///`/`//!` doc-comments + doctests, `table.count`/`sum`/`min`/`max`/`filter().sum()`, inline `@arch(x86_64) core1 fn`, OS threads (`thread_spawn`/`thread_join`), hardware atomics (`std.atomic`), subprocess/fork (`std.process`), zero-libc GUI + headless UI testing + JSON `ui.dump()` (`std.ui`), atomic W^X `__sys_wx_exec` + native `strata repl` / `stratac --repl` (Linux x86-64, zero VM), 8-binary zero-Python native toolchain (`bin/` & `build/`: `strata`, `stratac`, `strata-exec`, `strata-pack`, `strata-doc`, `strata-mutate`, `strata-fetch`, `strata-debug`, W^X `--protect`), and 1-file Linux+Windows SUEF v1 universal binaries (`--target universal-x86_64`).
-- **Not yet supported (do NOT generate):** `generics`, `tuples`, `closures`, `async`/`await`, semicolons `;`, `for x in collection`, `with arena { ... }`, garbage collection, implicit `malloc`.
+Only use features marked `true` in that JSON output (`0.8.0`, **22** CLI commands, **36** `std.*` modules). Notably:
+- **Supported:** `fn`, `fn f(...) -> T = expr` (single-expression functions), `pub fn` (module exports + whole-program BFS tree-shaking), `var name: i64 [= init]` & `var a, b, c: i64 [= init]`, bare `return`, parenthesized boolean conditions `(a and b) or c` in `if`/`loop`, `guard cond else { ... }`, `when { cond => expr, else => expr }`, `struct` (SROA) + **static UFCS Level A** (`fn Type.method(self: Type, ...) [-> Type]`, value-lowering `p.move(...)` and `Type.sum(p)`), `enum`, `Option<T>` (`Some`/`None`), `Result<T, E>`, `Ok`/`Err`, `?` (standalone `foo()?` **and top-level `?`** with `scope`/`defer` unwind), lazy `unwrap_or(r, fb)`, `unwrap_err(r)`, `expect(r, "msg")` (stderr + exit `101`), `match` (including **multi-pattern** `case 1 | 2 | 3` and `case "a" | "b"`), `%` modulo (integer C/x86 `idiv` semantics), `if ... { ... } else { ... }` expressions (including `else if`), `table` (SoA/AoS) + static `table T[N] = [c0, c1, ...]` initializers (1-column `v: i64`), `buf` (with built-in `buf.ptr`), `[]u8` slices (`s == "lit"`, `s != "lit"`, `"lit" == s`, `slice_from_raw(ptr, len)` clamping negative `len` to `0`), **`for i in a..b` and Core 5a collection/text loops** (`for x in list(l)`, `for fx in flist(l)`, `for s in strlist(l)`, `for k, v in dict(d)`, `for ln in lines(doc)`, `for part in split(s, delim)`), **`scope a { ... }`** deterministic arena rewind (fall-through, nested scopes, early `return`, `break`/`continue`, `?`; max nesting `< 32`), `loop`, `defer`, implicit `exit(0)`, `print("{expr}")`, zero-heap `fmt(dst, cap, "...{expr}...")`, `@no_alloc`, `@no_io`, `@no_syscall`, `@pure`, `@must_close`, `@target(linux|windows)`, `extern "<DLL>" fn ...`, `strata.toml` (`[dependencies]` + `strata fetch` / `strata.lock`), native `test`/`assert`/`with mock`/`gui_test`, `@mutate` / `@mutate(N)` + `strata mutate`, `///`/`//!` doc-comments + doctests, `table.count`/`sum`/`min`/`max`/`filter().sum()`, inline `@arch(x86_64) core1 fn`, OS threads (`thread_spawn`/`thread_join`), hardware atomics (`std.atomic`), subprocess/fork (`std.process`), zero-libc GUI + headless UI tests + JSON `ui.dump()` (`std.ui` + `std.wayland`), atomic W^X `__sys_wx_exec` + native `strata repl` / `stratac --repl` (Linux x86-64 REPL v2), 8-binary zero-Python native toolchain (`bin/` & `build/`, compiler source split under `compiler/src/*.core` → `build/stratac_all.core`), 1-file Linux+Windows SUEF v1 (`--target universal-x86_64`), **experimental** `linux-arm64` AAPCS64 ELF64 subset (`--target linux-arm64`), and `strata log` / `strata dev`.
+- **All 36 `std.*` modules:** `arena`, `atomic`, `channel`, `codec`, `collections`, `crypto`, `datetime`, `dev`, `dict`, `file`, `flist`, `fmt`, `fs`, `gfx`, `io`, `ipc`, `json`, `json_scan`, `list`, `log`, `math`, `net`, `os`, `path`, `process`, `re`, `sha256`, `strbuf`, `string`, `strlist`, `sync`, `sys`, `time`, `toml`, `ui`, `wayland` (0 B overhead when unused; `std.string` has zero imports).
+- **Not yet supported (do NOT generate):** `generics`, `tuples`, `closures`, `async`/`await`, semicolons `;`, `scope arena(N) as a { ... }` / `with arena { ... }` (use explicit `a = arena.new(N)` + `scope a { ... }` + `arena.destroy(a)`), single-line `struct`, garbage collection, implicit `malloc`.
+
+See [docs/CORE4_CORE5.md](../../docs/CORE4_CORE5.md) for Core 4/5 API tables and side-by-side comparisons vs Python, Java, and Rust.
 
 ### Common Syntax Traps
 
-- `match` arms take **no `=>` and no commas**: write `Ok(v) { ... }`, `Some(v) { ... }`, `case 25 { ... }`, `else { ... }`.
+- `match` arms take **no `=>` and no commas**: write `Ok(v) { ... }`, `Some(v) { ... }`, `case 1 | 2 { ... }`, `case "build" | "b" { ... }`, `else { ... }`.
+- `struct` declarations must be **multi-line** (single-line `struct` fails to parse).
+- Inside `print("...{expr}...")` interpolation, bind complex expressions to a local variable first for `f64` returns, `[]u8` slice returns, calls containing string literals, or boolean comparisons; `print(...)` already appends `\n`.
 - `%` modulo is integer-only (`i64`, C/x86 `idiv` truncation toward zero); `f64 % ...` and constant `% 0` are compile-time errors.
 - `table.count(col op rhs)` supports only `>`, `<`, and `==` (not `>=`, `<=`, or `!=`), with signed `i64` constant RHS.
 - `?` only wraps calls (`foo()?` / `mod.foo()?`), not variables, and cannot mix `Option<T>` with `Result<T, E>`.
-- `stratac` (Stage 2) passes `15/15` `suite/` parity (`run` + `--test`), includes `--repl` (Linux x86-64), supports `[]u8` fat returns from functions (`std.string.trim`/`trim_left`/`trim_right`/`split_nth`), module-scoped `mod_id` function dispatch, standalone `__atomic_*`/`__sys_*` call statements, and accurate `INT64_MIN` printing. Pass `--windows` (not `--win`) before `<input.core> <output_bin>`, or invoke `./strata build --native`.
+- `for ... in list(l)` / `flist(l)` / `strlist(l)` / `dict(d)` requires the explicit collection wrapper because handles share `i64` (no hidden RTTI or boxing).
+- `break`/`continue` unwinds `scope` arenas opened inside the loop, **not** `defer` blocks.
+- When invoking `stratac` directly, pass `--windows` (not `--win`) or `--arm64` before `<input.core> <output_bin>`, or use `./strata build`.
 
 ## 2. Syntax Quick Reference
 
 ```strata
-import std.math
+import std.arena
+import std.list
 
 enum AppErr {
     BadInput
     NotFound
 }
+
+struct Point {
+    x: i64
+    y: i64
+}
+
+fn Point.sum(self: Point) -> i64 { return self.x + self.y }
 
 @pure
 @no_alloc
@@ -62,35 +77,43 @@ for i in 0..16 {
     sensors.weight[i] = i + 1
 }
 
-hot = sensors.count(temp > limit)          # AVX2 4x i64 SIMD
+hot = sensors.count(temp > limit)                 # AVX2 4x i64 SIMD
 hot_w = sensors.filter(temp > limit).sum(weight)  # zero-alloc fused pass
 hi = sensors.max(temp)
+p = Point(3, 4)
+ps = p.sum()
 
-match compute(20) {
-    Ok(v) { print("ok={v} hot={hot} hot_w={hot_w} max={hi}") }
-    Err(e) { exit(e + 1) }
+a = arena.new(4096)
+total = 0
+scope a {
+    nums = list.make(a, 8)
+    list.push(nums, 10)
+    list.push(nums, 20)
+    for x in list(nums) {
+        total += x
+    }
 }
+arena.destroy(a)
+
+v = expect(compute(20), "compute failed")
+print("ok={v} hot={hot} hot_w={hot_w} max={hi} p={ps} total={total}")
 
 test "compute works" {
-    got = 0
-    match compute(20) {
-        Ok(v) { got = v }
-        Err(e) { got = -1 }
-    }
-    assert(got == 41)
+    assert(unwrap_or(compute(20), -1) == 41)
+    assert(unwrap_err(compute(-1)) == AppErr.BadInput)
 }
 ```
 
 ## 3. Memory & Resource Rules
 
 - **`table name[N] { col: i64 ... }`**: fixed-row columnar SoA arena (`@layout(AoS)` optional). Prefer `table` for numeric batches and aggregations.
-- **`buf name[N]`**: raw byte arena (`u8`). Use for file I/O, parsing, and byte streams.
-- **Opt-in `std.arena` + `std.list` + `std.dict`**: explicit bump arena (`arena.new`/`mark`/`reset_to`/`destroy`) backing contiguous `i64` lists and open-addressing hash maps — 0 B overhead when not imported.
+- **`buf name[N]`**: raw byte arena (`u8`). Use for file I/O, parsing, and byte streams (`buf.ptr` gives raw address).
+- **Opt-in `std.arena` + collections**: explicit bump arena (`a = arena.new(N)` / `scope a { ... }` / `arena.mark` / `reset_to` / `arena.destroy(a)`) backing `std.list` (`i64`), `std.flist` (`f64`), `std.strlist` (`[]u8`), `std.strbuf`, and `std.dict` (`i64 -> i64`) — 0 B overhead when not imported.
 - **`[]u8` slice**: borrowed `(ptr, len)` view passed downward into functions; never return a slice to dead local memory.
 - **`defer`**: schedule cleanup (`defer file_close(fd)`, `defer ipc.destroy(ring)`) immediately after acquiring a resource. Works in `fn`, top-level, and `test "..."` blocks; runs LIFO on `return` and `exit`.
 - **`@must_close`**: annotate handle-producing functions (`@must_close fn open_res() -> i64`); the compiler enforces at compile time (`E2002`) that every acquired handle is closed (`defer`/cleanup) or returned.
-- **`Option<T>` & `Result<T, E>`**: zero-cost dual-register `(rax, rdx)` ABI (`Some(v)`/`None` and `Ok(v)`/`Err(e)`), `match`, and `?` propagation (`must_use` enforced at compile time, 0 B heap).
-- **`strata.toml` projects**: run `strata fetch --json`, `strata check --json`, `strata test --json`, `strata verify --json`, `strata build --json`, `strata clean --json` with zero file arguments. See the 15 verified reference projects in `suite/` (`performance/`, `applications/`, `concurrency/`, `platform/`, `quality/`, `gui/`, `toolchain/`).
+- **`Option<T>` & `Result<T, E>`**: zero-cost dual-register `(rax, rdx)` ABI (`Some(v)`/`None` and `Ok(v)`/`Err(e)`), `match`, `?`, `unwrap_or`, `unwrap_err`, `expect` (`must_use` enforced at compile time, 0 B heap).
+- **`strata.toml` projects**: run `strata fetch --json`, `strata check --json`, `strata test --json`, `strata verify --json`, `strata build --json`, `strata clean --json` with zero file arguments. See the 15 verified reference projects in `suite/`.
 
 ## 4. Verification Loop (Mandatory)
 
@@ -102,6 +125,7 @@ test "compute works" {
 2. **Run built-in tests and doctests:**
    ```bash
    ./strata test path/to/file.core
+   ./strata test --coverage --all
    ```
 3. **Run built-in Mutation Testing (verify tests actually catch bugs):**
    ```bash
@@ -112,7 +136,7 @@ test "compute works" {
    ```bash
    ./strata verify --json path/to/file.core
    ```
-5. **Run program or build Linux / Windows / Universal SUEF binary:**
+5. **Run program or build Linux / Windows / Universal SUEF / experimental ARM64 binary:**
    ```bash
    ./strata run path/to/file.core
    ./strata build -g path/to/file.core -o /tmp/app && /tmp/app

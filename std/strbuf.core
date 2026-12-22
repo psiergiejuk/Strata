@@ -108,8 +108,21 @@ fn push_i64(sb: i64, val: i64) -> i64 {
     if sb <= 0 { return 0 }
     p = arena.rd64(sb, 1)
     c = arena.rd64(sb, 2)
+    need = 1
+    if val < 0 {
+        need = 2
+        if val <= -1000000000000000000 {
+            need = 20
+        } else {
+            tmp = 0 - val
+            loop tmp >= 10 { need += 1; tmp = tmp / 10 }
+        }
+    } else {
+        tmp = val
+        loop tmp >= 10 { need += 1; tmp = tmp / 10 }
+    }
+    if p + need >= c { arena.wr64(sb, 3, 1) }
     np = fmt.put_i64(arena.rd64(sb, 0), c, p, val)
-    if np + 1 >= c and p + 24 >= c { arena.wr64(sb, 3, 1) }
     arena.wr64(sb, 1, np)
     return np
 }
@@ -128,6 +141,12 @@ fn push_hex(sb: i64, val: i64) -> i64 {
 fn push_line(sb: i64, s: []u8) -> i64 {
     push_str(sb, s)
     return push_byte(sb, 10)
+}
+
+/// Returns the built contents as a zero-copy `[]u8` slice.
+@no_alloc
+fn slice(sb: i64) -> []u8 {
+    return slice_from_raw(ptr(sb), len(sb))
 }
 
 /// Null-terminates in place (reserving 1 byte inside `cap`) and returns the C-string pointer.
