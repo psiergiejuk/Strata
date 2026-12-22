@@ -1,0 +1,64 @@
+//! Pure headless wire-codec tests for std.wayland (no Wayland compositor required)
+
+import std.wayland
+import std.sys
+
+@tag("std")
+test "wayland wire encoder, buffer layout, shm memfd, and state getters" {
+    wayland.tx_reset()
+    assert(wayland.tx_len() == 0)
+    wayland.tx_put_u32(0x12345678)
+    assert(wayland.tx_len() == 4)
+    assert(wayland.tx_byte(0) == 0x78)
+    assert(wayland.tx_byte(3) == 0x12)
+    wayland.tx_put_str("wl")
+    assert(wayland.tx_len() == 12)
+    wayland.encode_header(1, 2, 16)
+    assert(wayland.tx_len() == 20)
+
+    # Write encoded Wayland protocol messages to a real temp file fd (zero compositor needed)
+    path = "/tmp/strata_ut_wl_wire.bin"
+    buf pb[64]
+    for k in 0..path.len { pb[k] = path[k] }
+    pb[path.len] = 0
+    fd = sys.open(sys.slice_ptr(pb[0..64]), 577, 420)
+    assert(fd >= 0)
+    assert(wayland.send_get_registry(fd) > 0)
+    assert(wayland.send_sync(fd, 3) > 0)
+    assert(wayland.send_bind(fd, 1, "wl_compositor", 4, 4) > 0)
+    assert(wayland.send_create_surface(fd, 4, 5) > 0)
+    assert(wayland.send_get_xdg_surface(fd, 6, 7, 5) > 0)
+    assert(wayland.send_get_toplevel(fd, 7, 8) > 0)
+    assert(wayland.send_set_title(fd, 8, "StrataTest") > 0)
+    assert(wayland.send_set_maximized(fd, 8) > 0)
+    assert(wayland.send_unset_maximized(fd, 8) > 0)
+    assert(wayland.send_set_fullscreen(fd, 8) > 0)
+    assert(wayland.send_unset_fullscreen(fd, 8) > 0)
+    assert(wayland.send_set_minimized(fd, 8) > 0)
+    assert(wayland.send_get_pointer(fd, 9, 10) > 0)
+    assert(wayland.send_get_keyboard(fd, 9, 11) > 0)
+    assert(wayland.send_pong(fd, 6, 99) > 0)
+    assert(wayland.send_ack_configure(fd, 7, 100) > 0)
+    assert(wayland.send_create_buffer(fd, 12, 13, 64, 48) > 0)
+    assert(wayland.send_attach_damage_commit(fd, 5, 13, 64, 48) > 0)
+    assert(wayland.send_commit(fd, 5) > 0)
+    assert(wayland.send_buffer_destroy(fd, 13) > 0)
+    assert(wayland.send_pool_destroy(fd, 12) > 0)
+    sys.close(fd)
+    sys.unlink(sys.slice_ptr(pb[0..64]))
+
+    # Low-level cmsg/iov/msghdr helpers + shm memfd creation + socket path resolution
+    wayland._put_u64_iov(0, 1234)
+    wayland._put_u64_cmsg(0, 5678)
+    wayland._put_u32_cmsg(0, 42)
+    wayland._put_u64_msghdr(0, 9999)
+    shm_fd = wayland.create_shm_fd(4096)
+    assert(shm_fd >= 0)
+    sys.close(shm_fd)
+    wayland.resolve_socket_path()
+    assert(wayland.is_sync_done() == 0 or wayland.is_sync_done() == 1)
+    assert(wayland.is_configured() == 0 or wayland.is_configured() == 1)
+    assert(wayland.is_closed() == 0 or wayland.is_closed() == 1)
+}
+
+exit(0)

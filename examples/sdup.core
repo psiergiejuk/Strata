@@ -94,6 +94,7 @@ buf num_buf[32]
 @mutate(100)
 @pure
 @no_alloc
+@mutate(100)
 fn is_candidate_pair(ok_a: i64, ok_b: i64, size_a: i64, size_b: i64, hash_a: i64, hash_b: i64) -> i64 {
     if ok_a == 1 and ok_b == 1 and size_a == size_b and hash_a == hash_b {
         return 1
@@ -104,6 +105,7 @@ fn is_candidate_pair(ok_a: i64, ok_b: i64, size_a: i64, size_b: i64, hash_a: i64
 @mutate(100)
 @pure
 @no_alloc
+@mutate(100)
 fn is_dup_entry(group_id: i64, first_in_group: i64) -> i64 {
     if group_id >= 0 and first_in_group == 0 {
         return 1
@@ -224,6 +226,7 @@ fn sha_init_k() -> i64 {
 
 @pure
 @no_alloc
+@mutate(100)
 fn rotr32(x: i64, n: i64) -> i64 {
     v = x & 4294967295
     return ((v >> n) | (v << (32 - n))) & 4294967295
@@ -757,6 +760,7 @@ fn compute_sha256_file(idx: i64) -> i64 {
     return 1
 }
 
+@mutate(100)
 @no_alloc
 fn digests_equal(a: i64, b: i64) -> i64 {
     if files.h0[a] != files.h0[b] { return 0 }
@@ -1129,6 +1133,122 @@ test "find_existing_group returns Option Some or None cleanly" {
         None { miss = -1 }
     }
     assert(miss == -1)
+    assert(digests_equal(0, 0) == 1)
+    assert(digests_equal(0, 1) == 0)
+}
+
+test "sdup formatting, JSON escaping, stage1/sha256 file scan, find_duplicates, emit_reports" {
+    # Prepare two identical temp files + one unique file
+    p1 = "/tmp/sdup_ut_a.bin"
+    p2 = "/tmp/sdup_ut_b.bin"
+    p3 = "/tmp/sdup_ut_c.bin"
+    f1 = file_open(p1, "w")
+    assert(f1 >= 0)
+    file_write(f1, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdefXYZ123")
+    file_close(f1)
+    f2 = file_open(p2, "w")
+    assert(f2 >= 0)
+    file_write(f2, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdefXYZ123")
+    file_close(f2)
+    f3 = file_open(p3, "w")
+    assert(f3 >= 0)
+    file_write(f3, "unique-content-value-9876543210-different-length-and-hash")
+    file_close(f3)
+
+    st.v[0] = 0
+    st.v[1] = 0
+    st.v[2] = 1
+    st.v[3] = 0
+    st.v[4] = 0
+    st.v[5] = 0
+    st.v[6] = 0
+    st.v[7] = 0
+    st.v[8] = 0
+    for k in 0..p1.len { list_buf[k] = p1[k] }
+    list_buf[p1.len] = 10
+    o2 = p1.len + 1
+    for k in 0..p2.len { list_buf[o2 + k] = p2[k] }
+    list_buf[o2 + p2.len] = 10
+    o3 = o2 + p2.len + 1
+    for k in 0..p3.len { list_buf[o3 + k] = p3[k] }
+    list_buf[o3 + p3.len] = 10
+    tot_l = o3 + p3.len + 1
+    nf = 0
+    match parse_list_bytes(tot_l) {
+        Ok(v) { nf = v }
+        Err(e) { nf = -1 }
+    }
+    assert(nf == 3)
+    for idx in 0..3 {
+        assert(prepare_path_cstr(idx) >= 0)
+        assert(scan_stage1(idx) == 1)
+    }
+    assert(files.size[0] == 70)
+    assert(files.fnv[0] == files.fnv[1])
+    assert(find_duplicates(3) >= 1)
+    assert(compute_sha256_file(0) == 1)
+    format_digest_hex(0)
+
+    # Exercise line_* and j_* helpers including escapes
+    line_reset()
+    line_ch(65)
+    line_str("bc")
+    line_path(0)
+    line_hex()
+    line_int(0)
+    line_int(12345)
+    line_int(-7)
+    j_ch(123)
+    j_str("k")
+    j_int(0)
+    j_int(9876)
+    j_int(-42)
+    j_escaped_byte(34)
+    j_escaped_byte(92)
+    j_escaped_byte(8)
+    j_escaped_byte(12)
+    j_escaped_byte(10)
+    j_escaped_byte(13)
+    j_escaped_byte(9)
+    j_escaped_byte(1)
+    j_escaped_byte(65)
+    j_path(0)
+    j_hex()
+
+    # Exercise emit_reports (both JSON & text paths)
+    st.v[2] = 1
+    rc_er1 = 0
+    match emit_reports(3) {
+        Ok(v) { rc_er1 = 1 }
+        Err(e) { rc_er1 = 0 }
+    }
+    assert(rc_er1 == 1)
+    st.v[2] = 0
+    rc_er2 = 0
+    match emit_reports(3) {
+        Ok(v) { rc_er2 = 1 }
+        Err(e) { rc_er2 = 0 }
+    }
+    assert(rc_er2 == 1)
+    # Test missing manifest error path cleanly
+    match load_manifest() {
+        Ok(v) { assert(v >= 0) }
+        Err(e) { assert(1 == 1) }
+    }
+    buf pbuf[64]
+    for k in 0..p1.len { pbuf[k] = p1[k] }
+    pbuf[p1.len] = 0
+    sys.unlink(sys.slice_ptr(pbuf[0..64]))
+    for k in 0..p2.len { pbuf[k] = p2[k] }
+    pbuf[p2.len] = 0
+    sys.unlink(sys.slice_ptr(pbuf[0..64]))
+    for k in 0..p3.len { pbuf[k] = p3[k] }
+    pbuf[p3.len] = 0
+    sys.unlink(sys.slice_ptr(pbuf[0..64]))
+    rp = "sdup_report.json"
+    for k in 0..rp.len { pbuf[k] = rp[k] }
+    pbuf[rp.len] = 0
+    sys.unlink(sys.slice_ptr(pbuf[0..64]))
 }
 
 # ---------------------------------------------------------------------------

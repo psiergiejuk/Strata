@@ -9,6 +9,7 @@ enum TelemetryError {
 
 /// Pure threshold validator (zero syscalls, zero allocations, zero global mutations).
 @pure
+@mutate(100)
 @no_alloc
 fn validate_threshold(limit_c: i64) -> Result<i64, TelemetryError> {
     if limit_c <= 0 {
@@ -18,6 +19,7 @@ fn validate_threshold(limit_c: i64) -> Result<i64, TelemetryError> {
 }
 
 /// Evaluates whether a hot-sensor count triggers a critical alert.
+@mutate(100)
 @pure
 @no_alloc
 fn check_alert_budget(hot_count: i64, max_allowed: i64) -> Result<i64, TelemetryError> {
@@ -28,6 +30,7 @@ fn check_alert_budget(hot_count: i64, max_allowed: i64) -> Result<i64, Telemetry
 }
 
 /// Composes validation steps using zero-cost `?` propagation.
+@mutate(100)
 @pure
 @no_alloc
 fn analyze_batch(limit_c: i64, hot_count: i64, max_allowed: i64) -> Result<i64, TelemetryError> {
@@ -82,4 +85,19 @@ test "analyze_batch propagates InvalidThreshold via ?" {
         Err(e) { err_code = e }
     }
     assert(err_code == TelemetryError.InvalidThreshold)
+}
+
+test "analyze_batch exact alert budget boundary and overheat error" {
+    eq_ok = 0
+    match analyze_batch(75, 16, 16) {
+        Ok(v) { eq_ok = v }
+        Err(e) { eq_ok = -1 }
+    }
+    assert(eq_ok == 91)
+    hot_err = -1
+    match analyze_batch(75, 17, 16) {
+        Ok(v) { hot_err = 99 }
+        Err(e) { hot_err = e }
+    }
+    assert(hot_err == TelemetryError.CriticalOverheat)
 }

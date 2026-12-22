@@ -264,10 +264,10 @@ check_e2e table_simd.core   24
 check_e2e table_soa.core    24
 check_e2e vars_complex.core  7
 
-echo "[14/22] strata test --all (66 files, X/Y tests passed, deduplicated union cov, 0 untested std, gui_test) + --full + @tag/@skip/--filter"
+echo "[14/22] strata test --all (68 files, X/Y tests passed, deduplicated union cov, 0 untested std, gui_test) + --full + @tag/@skip/--filter"
 COV_ALL_OUT="$(cd "$ROOT" && $CLEAN_ENV "$STRATA" test --coverage --all)"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "Summary: 66 passed, 0 failed (66 files, 156/156 tests passed, 2 skipped)"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "Coverage: 4"
+printf '%s\n' "$COV_ALL_OUT" | grep -q "Summary: 68 passed, 0 failed (68 files, 162/162 tests passed, 2 skipped)"
+printf '%s\n' "$COV_ALL_OUT" | grep -q "Coverage: 5"
 printf '%s\n' "$COV_ALL_OUT" | grep -q "Branches: 2"
 printf '%s\n' "$COV_ALL_OUT" | grep -q "Untested std modules (0)"
 printf '%s\n' "$COV_ALL_OUT" | grep -q "test_dev.core (305/958 lines 31.8%"
@@ -285,9 +285,9 @@ printf 'test "only" {\n  assert(1 == 1)\n}\n' > "$TMP/no_fn.core"
 $CLEAN_ENV "$STRATA" test --coverage --json "$TMP/no_fn.core" | grep -q '"percent":null'
 $CLEAN_ENV "$STRATA" test --coverage "$TMP/no_fn.core" | grep -q '0/0 lines (n/a)'
 FULL_ALL_J="$(cd "$ROOT" && $CLEAN_ENV "$STRATA" test --full --all --json)"
-printf '%s\n' "$FULL_ALL_J" | grep -q '"passed":66,"failed":0,"tests":{"total":158,"passed":156,"failed":0,"skipped":2}'
+printf '%s\n' "$FULL_ALL_J" | grep -q '"passed":68,"failed":0,"tests":{"total":164,"passed":162,"failed":0,"skipped":2}'
 printf '%s\n' "$FULL_ALL_J" | grep -q '"untested_std":{"count":0,"files":\[\]}'
-printf '%s\n' "$FULL_ALL_J" | grep -q '"mutations":{"tested":109,"killed":109,"survived":0,"timeouts":0,"percent":100.0,"configured_files":22,"unconfigured_files":44}'
+printf '%s\n' "$FULL_ALL_J" | grep -q '"mutations":{"tested":215,"killed":208,"survived":7,"timeouts":0,"percent":96.7,"configured_files":29,"unconfigured_files":39}'
 mkdir -p "$TMP/proj2/src" "$TMP/proj2/tests"
 printf 'test "u" {\n  assert(1 == 1)\n}\n' > "$TMP/proj2/src/a.core"
 printf 'test "i" {\n  assert(2 == 2)\n}\n' > "$TMP/proj2/tests/b.core"
@@ -1045,4 +1045,74 @@ test "$R46_FZ_RC" -eq 1
 test -s "$TMP/r46_crash.bin"
 grep -q '"crash":true' "$TMP/r46_fz_bug.json"
 
-echo "PASS: all 23 zero-Python native test groups succeeded!"
+echo "[24/24] Round 47: slice -g bounds check, bare loop, fmt sub-slice, equals-form stack budget, examples --check, strata verify policy engine"
+"$STRATAC" --check examples/file_io.core
+"$STRATAC" --check examples/types_f64.core
+
+cat > "$TMP/r47_sl_oob.core" << 'R47SL'
+fn get_b(d: []u8, i: i64) -> i64 { return d[i] }
+s = "abc"
+exit(get_b(s, 99))
+R47SL
+"$STRATAC" -g "$TMP/r47_sl_oob.core" "$TMP/r47_sl_oob"
+set +e
+"$TMP/r47_sl_oob" > "$TMP/r47_sl.out" 2>&1
+R47_SL_RC=$?
+set -e
+test "$R47_SL_RC" -eq 101
+grep -q "PANIC: index out of bounds" "$TMP/r47_sl.out"
+
+cat > "$TMP/r47_loop_fmt.core" << 'R47LF'
+import std.sys
+buf dst[16]
+n = 0
+loop {
+    n = n + 1
+    if n == 5 { break }
+}
+s = "Hi!"
+dp = sys.slice_ptr(dst[0..16])
+m = fmt(dp, 16, "[{s[0..2]}]")
+if n != 5 or m != 4 or dst[0] != 91 or dst[1] != 72 or dst[2] != 105 or dst[3] != 93 {
+    exit(1)
+}
+exit(0)
+R47LF
+"$STRATAC" "$TMP/r47_loop_fmt.core" "$TMP/r47_loop_fmt"
+"$TMP/r47_loop_fmt"
+
+cat > "$TMP/r47_pol.core" << 'R47POL'
+@no_recurse
+fn add1(x: i64) -> i64 { return x + 1 }
+print("{add1(41)}")
+R47POL
+"$STRATA" build "$TMP/r47_pol.core" -o "$TMP/r47_pol_sec" --emit-seccomp --stack-budget=4K --json > "$TMP/r47_pol_sec.json"
+grep -q '"seccomp_enabled":true' "$TMP/r47_pol_sec.json"
+grep -q '"stack_max_bytes":' "$TMP/r47_pol_sec.json"
+"$STRATA" verify "$TMP/r47_pol_sec" --max-stack 4K --allow-caps io --require-seccomp --json > "$TMP/r47_ver_ok.json"
+grep -q '"ok": true' "$TMP/r47_ver_ok.json"
+grep -q '"policy_ok": true' "$TMP/r47_ver_ok.json"
+set +e
+"$STRATA" verify "$TMP/r47_pol_sec" --max-stack=1K --json > "$TMP/r47_ver_stk.json" 2>/dev/null
+R47_VS=$?
+"$STRATA" verify "$TMP/r47_pol_sec" --allow-caps=none --json > "$TMP/r47_ver_cap.json" 2>/dev/null
+R47_VC=$?
+"$STRATA" build "$TMP/r47_pol.core" -o "$TMP/r47_pol_nosec" --stack-budget=4K > /dev/null
+"$STRATA" verify "$TMP/r47_pol_nosec" --require-seccomp --json > "$TMP/r47_ver_ns.json" 2>/dev/null
+R47_VN=$?
+set -e
+test "$R47_VS" -eq 1
+test "$R47_VC" -eq 1
+test "$R47_VN" -eq 1
+grep -q '"policy_ok": false' "$TMP/r47_ver_stk.json"
+grep -q '"policy_ok": false' "$TMP/r47_ver_cap.json"
+grep -q '"policy_ok": false' "$TMP/r47_ver_ns.json"
+
+# Pack a tiny SUEF and verify policy checks work on SUEF bundles too
+"$STRATAC" --target windows-x86_64 "$TMP/r47_pol.core" "$TMP/r47_pol.exe"
+"$ROOT/build/strata-pack" pack "$TMP/r47_pol.exe" "$TMP/r47_pol_sec" "$TMP/r47_pol.suef" > /dev/null
+"$STRATA" verify "$TMP/r47_pol.suef" --max-stack=4K --allow-caps=io --require-seccomp --json > "$TMP/r47_ver_suef.json"
+grep -q '"ok": true' "$TMP/r47_ver_suef.json"
+grep -q '"policy_ok": true' "$TMP/r47_ver_suef.json"
+
+echo "PASS: all 24 zero-Python native test groups succeeded!"

@@ -20,6 +20,7 @@ import strata_common
 # ---------------------------------------------------------------------------
 
 # Page-safe byte load: always loads aligned 8-byte word at (addr & -8), never crosses a page boundary.
+@mutate(100)
 @no_alloc
 fn rd_u16(addr: i64) -> i64 {
     b0 = strata_common.rd_u8(addr)
@@ -27,6 +28,7 @@ fn rd_u16(addr: i64) -> i64 {
     return b0 | (b1 << 8)
 }
 
+@mutate(100)
 @no_alloc
 fn rd_u32(addr: i64) -> i64 {
     b0 = strata_common.rd_u8(addr)
@@ -134,6 +136,7 @@ fn _suef_bounds_ok(off: i64, sz: i64, toc_off: i64) -> i64 {
     return 1
 }
 
+@mutate(100)
 @no_alloc
 fn _check_suef_footer(base: i64, fsize: i64) -> i64 {
     if fsize < 32 { return -1 }
@@ -158,7 +161,6 @@ fn _check_suef_footer(base: i64, fsize: i64) -> i64 {
     if slice_cnt <= 0 { return -5 }
     if slice_cnt > 64 { return -5 }
     if toc_off < 0 { return -6 }
-    if toc_off > fsize - 32 { return -6 }
     if slice_cnt * 56 > fsize - 32 - toc_off { return -6 }
     return 0
 }
@@ -478,6 +480,219 @@ test "FIPS 180-4 SHA-256 empty string and abc NIST test vectors" {
     assert(sha256.out_byte(3) == 191)
     assert(sha256.out_byte(30) == 21)
     assert(sha256.out_byte(31) == 173)
+    sha256_format_hex()
+    assert(_sha_hex[0] == 98)
+    assert(_sha_hex[1] == 97)
+    assert(_sha_hex[62] == 97)
+    assert(_sha_hex[63] == 100)
+    buf exp_h[32]
+    for i in 0..32 { exp_h[i] = sha256.out_byte(i) }
+    assert(sha256_matches_mem(sys.slice_ptr(exp_h[0..32])) == 1)
+    exp_h[15] = exp_h[15] ^ 1
+    assert(sha256_matches_mem(sys.slice_ptr(exp_h[0..32])) == 0)
+}
+
+test "rd_u16/32/64, OS/arch names, SUEF footer validation, and inspect paths" {
+    buf b[128]
+    for i in 0..128 { b[i] = 0 }
+    b[0] = 0x34
+    b[1] = 0x12
+    b[2] = 0x78
+    b[3] = 0x56
+    assert(rd_u16(sys.slice_ptr(b[0..128])) == 0x1234)
+    assert(rd_u32(sys.slice_ptr(b[0..128])) == 0x56781234)
+    assert(rd_u64(sys.slice_ptr(b[0..128])) == 0x56781234)
+
+    # _check_suef_footer: short file, bad magic, valid, bad version, bad total, bad slice_cnt, bad toc_off
+    assert(_check_suef_footer(sys.slice_ptr(b[0..128]), 31) == -1)
+    assert(_check_suef_footer(sys.slice_ptr(b[0..128]), 128) == -2)
+
+    # Build valid 128-byte synthetic SUEF v1 (slice 32B, TOC 56B @ 40, footer 32B @ 96)
+    for i in 0..128 { b[i] = 0 }
+    b[0] = 77
+    b[1] = 90
+    b[40] = 1
+    b[42] = 1
+    b[48] = 0
+    b[56] = 32
+    # footer at 96: "SUEF\x01\x00\x00\x00"
+    b[96] = 83
+    b[97] = 85
+    b[98] = 69
+    b[99] = 70
+    b[100] = 1
+    # toc_off = 40
+    b[104] = 40
+    # slice_cnt = 1
+    b[112] = 1
+    # ver = 1
+    b[116] = 1
+    # total_sz = 128
+    b[120] = 128
+    assert(_check_suef_footer(sys.slice_ptr(b[0..128]), 128) == 0)
+    b[116] = 2
+    assert(_check_suef_footer(sys.slice_ptr(b[0..128]), 128) == -3)
+    b[116] = 1
+    b[120] = 127
+    assert(_check_suef_footer(sys.slice_ptr(b[0..128]), 128) == -4)
+    b[120] = 128
+    b[112] = 0
+    assert(_check_suef_footer(sys.slice_ptr(b[0..128]), 128) == -5)
+    b[112] = 65
+    assert(_check_suef_footer(sys.slice_ptr(b[0..128]), 128) == -5)
+    b[112] = 1
+    b[104] = 97
+    assert(_check_suef_footer(sys.slice_ptr(b[0..128]), 128) == -6)
+    b[104] = 50
+    assert(_check_suef_footer(sys.slice_ptr(b[0..128]), 128) == -6)
+    b[104] = 40
+
+    # Build valid 192-byte synthetic SUEF v1 (slice 72B w/ STRACAP\x01, TOC 56B @ 80, footer 32B @ 160)
+    buf b2[256]
+    for i in 0..256 { b2[i] = 0 }
+    b2[0] = 127
+    b2[1] = 69
+    b2[2] = 76
+    b2[3] = 70
+    # STRACAP\x01 at offset 0..71 (slice size = 72)
+    b2[0] = 83
+    b2[1] = 84
+    b2[2] = 82
+    b2[3] = 65
+    b2[4] = 67
+    b2[5] = 65
+    b2[6] = 80
+    b2[7] = 1
+    b2[8] = 0x40
+    b2[9] = 0x08
+    b2[12] = 3
+    b2[16] = 63
+    b2[24] = 3
+    b2[25] = 128
+    # TOC at 80: os_id=1, arch_id=1, flags=3, off=0, sz=72
+    b2[80] = 1
+    b2[82] = 1
+    b2[84] = 3
+    b2[88] = 0
+    b2[96] = 72
+    # footer at 160: "SUEF\x01\x00\x00\x00", toc_off=80, slice_cnt=1, ver=1, total_sz=192
+    b2[160] = 83
+    b2[161] = 85
+    b2[162] = 69
+    b2[163] = 70
+    b2[164] = 1
+    b2[168] = 80
+    b2[176] = 1
+    b2[180] = 1
+    b2[184] = 192
+    assert(_check_suef_footer(sys.slice_ptr(b2[0..256]), 192) == 0)
+    # Boundary checks killing remaining _check_suef_footer mutants
+    buf b32[32]
+    for i in 0..32 { b32[i] = 0 }
+    assert(_check_suef_footer(sys.slice_ptr(b32[0..32]), 32) == -2)
+    # Valid 88-byte SUEF with toc_off == 0, slice_cnt == 1, total_sz == 88
+    buf b88[88]
+    for i in 0..88 { b88[i] = 0 }
+    b88[56] = 83
+    b88[57] = 85
+    b88[58] = 69
+    b88[59] = 70
+    b88[60] = 1
+    b88[64] = 0
+    b88[72] = 1
+    b88[76] = 1
+    b88[80] = 88
+    assert(_check_suef_footer(sys.slice_ptr(b88[0..88]), 88) == 0)
+    b2[176] = 64
+    assert(_check_suef_footer(sys.slice_ptr(b2[0..256]), 192) == -6)
+    b2[176] = 1
+    b2[168] = 160
+    assert(_check_suef_footer(sys.slice_ptr(b2[0..256]), 192) == -6)
+    b2[168] = 161
+    assert(_check_suef_footer(sys.slice_ptr(b2[0..256]), 192) == -6)
+    b2[168] = 104
+    assert(_check_suef_footer(sys.slice_ptr(b2[0..256]), 192) == 0)
+    b2[168] = 105
+    assert(_check_suef_footer(sys.slice_ptr(b2[0..256]), 192) == -6)
+    b2[168] = 80
+    b2[175] = 255
+    assert(_check_suef_footer(sys.slice_ptr(b2[0..256]), 192) == -6)
+    b2[175] = 0
+    for k in 1..8 {
+        orig_m = b2[160 + k]
+        b2[160 + k] = orig_m ^ 1
+        assert(_check_suef_footer(sys.slice_ptr(b2[0..256]), 192) == -2)
+        b2[160 + k] = orig_m
+    }
+    # Patch real SHA-256 of slice b2[0..72] into TOC + test OS/arch names + run_inspect
+    sha256.sha256_mem(sys.slice_ptr(b2[0..72]), 72)
+    for k in 0..32 { b2[104 + k] = sha256.out_byte(k) }
+    strata_common.j_reset()
+    _j_os_name(1)
+    assert(strata_common.j_len() == 5)
+    strata_common.j_reset()
+    _j_os_name(2)
+    assert(strata_common.j_len() == 7)
+    strata_common.j_reset()
+    _j_os_name(3)
+    assert(strata_common.j_len() == 5)
+    strata_common.j_reset()
+    _j_os_name(4)
+    assert(strata_common.j_len() == 7)
+    strata_common.j_reset()
+    _j_os_name(9)
+    assert(strata_common.j_len() == 4)
+    strata_common.j_reset()
+    _j_arch_name(1)
+    assert(strata_common.j_len() == 6)
+    strata_common.j_reset()
+    _j_arch_name(2)
+    assert(strata_common.j_len() == 5)
+    strata_common.j_reset()
+    _j_arch_name(3)
+    assert(strata_common.j_len() == 7)
+    strata_common.j_reset()
+    _j_arch_name(9)
+    assert(strata_common.j_len() == 6)
+
+    p_bad = "/tmp/strata_exec_ut_missing.suef"
+    assert(_open_and_mmap_path(p_bad) < 0)
+    assert(run_inspect(p_bad) == 1)
+    p_ok = "/tmp/strata_exec_ut_ok.suef"
+    buf pbuf[64]
+    for k in 0..p_ok.len { pbuf[k] = p_ok[k] }
+    pbuf[p_ok.len] = 0
+    wfd = sys.open(sys.slice_ptr(pbuf[0..64]), 577, 420)
+    assert(wfd >= 0)
+    sys.write(wfd, sys.slice_ptr(b2[0..256]), 192)
+    sys.close(wfd)
+    assert(run_inspect(p_ok) == 0)
+    # Test stack_unbounded=false & seccomp=false branch
+    b2[12] = 0
+    sha256.sha256_mem(sys.slice_ptr(b2[0..72]), 72)
+    for k in 0..32 { b2[104 + k] = sha256.out_byte(k) }
+    wfd_u = sys.open(sys.slice_ptr(pbuf[0..64]), 577, 420)
+    sys.write(wfd_u, sys.slice_ptr(b2[0..256]), 192)
+    sys.close(wfd_u)
+    assert(run_inspect(p_ok) == 0)
+    # Corrupt slice SHA-256 -> exit 1
+    b2[104] = b2[104] ^ 1
+    wfd_h = sys.open(sys.slice_ptr(pbuf[0..64]), 577, 420)
+    sys.write(wfd_h, sys.slice_ptr(b2[0..256]), 192)
+    sys.close(wfd_h)
+    assert(run_inspect(p_ok) == 1)
+    # Corrupt footer -> exit 1
+    b2[160] = 88
+    wfd2 = sys.open(sys.slice_ptr(pbuf[0..64]), 577, 420)
+    sys.write(wfd2, sys.slice_ptr(b2[0..256]), 192)
+    sys.close(wfd2)
+    assert(run_inspect(p_ok) == 1)
+    # Tiny file -> exit 1
+    wfd3 = sys.open(sys.slice_ptr(pbuf[0..64]), 577, 420)
+    sys.write(wfd3, sys.slice_ptr(b2[0..256]), 12)
+    sys.close(wfd3)
+    assert(run_inspect(p_ok) == 1)
+    sys.unlink(sys.slice_ptr(pbuf[0..64]))
 }
 
 # ---------------------------------------------------------------------------

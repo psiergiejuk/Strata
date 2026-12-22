@@ -1947,7 +1947,44 @@ fn emit_fmt_to_buf() {
                 g_expr_is_f64 = 0
                 g_expr_is_slice = 0
                 g_expr_nt_p1 = 0
-                parse_cond()
+                if tok.kind[g_tok_i] == 1 and tok.kind[g_tok_i + 1] == 30 {
+                    ps_src = find_slicevar_slot(tok.start[g_tok_i], tok.length[g_tok_i])
+                    ps_bro = -1
+                    if ps_src < 0 { ps_bro = find_buf_ro_off(tok.start[g_tok_i], tok.length[g_tok_i]) }
+                    if ps_src >= 0 or ps_bro >= 0 {
+                        sc_p = g_tok_i + 2
+                        hr_p = 0
+                        loop tok.kind[sc_p] != 31 and tok.kind[sc_p] != 12 {
+                            if tok.kind[sc_p] == 35 {
+                                hr_p = 1
+                                break
+                            }
+                            sc_p += 1
+                        }
+                        if hr_p == 1 {
+                            g_tok_i = g_tok_i + 2
+                            parse_expr()
+                            emit_u8(0x50)
+                            eat(35)
+                            parse_expr()
+                            eat(31)
+                            # pop rcx (a); sub rax, rcx; mov rdx, rax (len)
+                            emit_hex("594829C84889C2")
+                            if ps_src >= 0 {
+                                emit_hu32("488B85", 0 - ps_src * 8)
+                            } else {
+                                emit_hex("488D05")
+                                add_rw_reloc(ps_bro)
+                                emit_hex("488B00")
+                            }
+                            emit_hex("4801C8")
+                            g_expr_is_slice = 1
+                        }
+                    }
+                }
+                if g_expr_is_slice == 0 {
+                    parse_cond()
+                }
                 if g_expr_is_slice == 1 {
                     emit_hex("4889C64889D1")
                     emit_fmt_copy_rsi_rcx(d_dst, d_pos, d_cap)
@@ -2289,9 +2326,15 @@ fn parse_loop() {
     lp_ln = cov_tok_line(tok.start[g_tok_i])
     adv()
     loop_start = g_code_len
-    parse_cond()
-    emit_hex("4883F800")
-    p_end = emit_jcc(0x84)
+    has_cond = 1
+    p_end = 0
+    if peek_kind() == 13 {
+        has_cond = 0
+    } else {
+        parse_cond()
+        emit_hex("4883F800")
+        p_end = emit_jcc(0x84)
+    }
 
     depth = g_loop_dep
     lstack.start_off[depth] = loop_start
@@ -2304,7 +2347,9 @@ fn parse_loop() {
     patch_rel32(p_back, loop_start)
 
     loop_end = g_code_len
-    patch_rel32(p_end, loop_end)
+    if has_cond == 1 {
+        patch_rel32(p_end, loop_end)
+    }
     cov_emit_branch(lp_ln, 6)
 
     bc = g_brk_cnt
