@@ -1,0 +1,302 @@
+# STRATA Language Reference (`0.8.0`)
+
+Authoritative specification for the `.core` language as implemented by the Stage 2 self-hosted compiler (`compiler/src/*.core`, zero `libc`, zero GC, zero VM). For the frozen Core 2 ABI and W^X invariants, see [CORE2_CONTRACT.md](CORE2_CONTRACT.md).
+
+---
+
+## 1. Execution Model & Program Structure
+
+STRATA lowers source code through five layers in a single compiler:
+
+```text
+Core 4 (Ergonomics, UFCS, Tests, Contracts)
+  → Core 3 (Scoped Arenas, Struct SROA, Nominal Handles)
+  → Core 2 (Frozen Portable Anchor: i64/f64, SoA/AoS, Result/Option)
+  → Core 1 (Structured x86-64 / AAPCS64 Assembly, AVX2/AVX-512 SIMD)
+  → Core 0 (Machine Code → ELF64 / PE32+ / SUEF v1)
+```
+
+A `.core` file contains top-level declarations (`import`, `const`, `type`, `enum`, `struct`, `table`, `buf`, `var`, `fn`, `pub fn`, `core1 fn`, `extern`, `test`, `gui_test`) and optional executable top-level statements. There is no mandatory `main()` wrapper. If execution falls off the end of top-level code without calling `exit(code)`, the compiler emits an implicit `exit(0)`.
+
+---
+
+## 2. Lexical Structure
+
+### Comments & Doc-Comments
+- `# ...` — line comment (to end of line)
+- `// ...` — line comment
+- `/// ...` — item doc-comment (consumed by `strata-doc` and doctests)
+- `//! ...` — module doc-comment
+
+### Identifiers & Literals
+- **Identifiers:** `[A-Za-z_][A-Za-z0-9_]*`
+- **Integer literals:** decimal (`42`, `-7`), hexadecimal (`0xFF`, `0x140000000`), signed `i64` range
+- **Floating-point literals (`f64`):** IEEE-754 binary64 (e.g. `3.14159`, `0.5`, parsed with 0-ULP accuracy)
+- **Character literals:** single byte `'a'`, `'\n'`, `'\r'`, `'\t'`, `'\\'`, `'\''`, `'\0'`
+- **String literals:** double-quoted UTF-8 byte slices `"hello\n"` (type `[]u8`), placed in `.rodata` (`R+X` on ELF64, `R--` `.rdata` on PE32+); with `--protect`, XOR-obfuscated and decoded on the stack
+- **Boolean literals:** `true` (`1`), `false` (`0`)
+- **Statement separators:** newlines terminate statements; `;` is accepted between short statements in some compiler/stdlib contexts, though newline-per-statement is canonical and recommended for user code.
+
+### Operators & Punctuation
+
+| Category | Tokens |
+| --- | --- |
+| Arithmetic | `+`, `-`, `*`, `/`, `%` (integer-only `i64` `idiv`, truncating toward zero) |
+| Bitwise & shifts | `&`, `|`, `^`, `<<`, `>>` (arithmetic shift right, count masked `& 63`) |
+| Comparisons | `==`, `!=`, `<`, `<=`, `>`, `>=` |
+| Logical | `and`, `or` (short-circuit), `not` |
+| Assignment | `=`, `+=`, `-=`, `*=`, `/=`, `%=` |
+| Arrows & delimiters | `->`, `=>`, `..`, `(`, `)`, `{`, `}`, `[`, `]`, `,`, `:`, `.`, `?` |
+
+---
+
+## 3. Types & Memory Representations
+
+| Type | Representation | Notes |
+| --- | --- | --- |
+| `i8`, `i16`, `i32`, `i64` | 64-bit register/slot (two's complement) | Narrow stores truncate; wrapping modulo $2^{64}$ on `+`, `-`, `*` |
+| `u8`, `u16`, `u32`, `u64` | 64-bit register/slot (`u8` loads zero-extended) | `buf[i]` stores `v & 0xFF` |
+| `bool` | `i64` (`0` or `1`) | Interoperable with integer conditions |
+| `f64` | IEEE-754 binary64 (64-bit bit-pattern in GPR; SSE2 `xmm0`–`xmm1` ops) | `%` modulo is rejected for `f64` at compile time |
+| `[]u8` | Fat slice `(ptr: i64, len: i64)` | Non-owning view into `.rodata`, `argv`, or caller arena/buf; returned in `(rax, rdx)`. Negative `len` clamps to `0` |
+| `enum E { A, B }` | `i64` discriminant (`0, 1, ...`) | Referenced as `E.A`, `E.B` |
+| `struct S { ... }` | Scalar Replacement of Aggregates (SROA) | **Must be declared multi-line** (single-line `struct` fails to parse). Zero heap overhead |
+| `type Name = i64` | Nominal handle type (zero runtime cost) | Module-scoped and distinct at calls, returns, assignments, `scope`, and `for ... in` (`0` literal allowed) |
+| `Option<T>` | Tagged pair `(val, tag)` in `(rax, rdx)` | `Some(v)` (`tag = 0`), `None` (`tag = 1`) |
+| `Result<T, E>` | Tagged pair `(val_or_err, tag)` in `(rax, rdx)` | `Ok(v)` (`tag = 0`), `Err(e)` (`tag = 1`). Must-use enforced |
+| `table name[N] { ... }` | Deterministic `mmap`/`munmap` arena | `@layout(SoA)` default (column stride 8 B, AVX2-eligible) or `@layout(AoS)` |
+| `table name[N] = [...]` | Static 1-column `v: i64` SoA table | Accessed via `name.v[i]`; supports hex, negative ints, multiline, trailing comma |
+| `buf name[N]` | Contiguous zero-initialized byte arena | `name.ptr` gives raw `i64` pointer; `name[i]` reads/writes `u8` |
+
+### Constants & Globals
+- **Integer constant:** `const LIMIT = 1024` (must fit signed `i64`).
+- **`.rodata` byte array constant:** `const LUT = [0x01, 0x02, 0x03]` (immutable, stored in `.rodata`).
+- **Global scalars:** `var counter: i64 = 10` or grouped `var a, b, c: i64` / `var x, y: i64 = 7` (stored in `.rwdata`, `PT_LOAD #2` `R+W`).
+
+> **Cross-module constant caveat:** Reading `const` values across module boundaries (e.g. `net.POLLIN`) currently fails in `stratac` with `unsupported member access`. Pass integer literals (or call getter functions) from callers.
+
+---
+
+## 4. Expressions & String Interpolation
+
+- **`if` expression:** `label = if x > 0 { 1 } else { 0 }` (supports `else if` chains and nesting).
+- **`when` expression:** multi-branch conditional expression:
+  ```strata
+  tier = when {
+      score >= 90 => 3,
+      score >= 70 => 2,
+      else => 1
+  }
+  ```
+- **Slice equality:** `s == "lit"`, `s != "lit"`, `"lit" == s` work directly on `[]u8` slice variables and parameters.
+- **Raw slice construction:** `slice_from_raw(ptr, len) -> []u8`.
+- **`print(...)` interpolation:** automatically appends `\n` (omit trailing `\n`). `{expr}` interpolates integers, `f64`, `[]u8`, calls, comparisons, and bitwise ops while preserving JSON braces (`{"k":1}`).
+- **Zero-heap `fmt(dst, cap, "...{expr}...") -> i64`:** writes formatted bytes into caller buffer `dst` (up to `cap`) and returns bytes written (supports sub-slices).
+
+---
+
+## 5. Statements & Control Flow
+
+- **Conditionals:** `if cond { ... } else if cond2 { ... } else { ... }` (supports parenthesized `(a and b) or c`).
+- **Early-exit guard:** `guard cond else { return -1 }`.
+- **Loops:**
+  - `loop cond { ... }` or bare infinite `loop { ... }`
+  - `for i in start..end { ... }` (half-open `[start, end)`)
+  - Collection & zero-copy text loops (Core 5a):
+    - `for x in list(l) { ... }` (`std.list.List`)
+    - `for fx in flist(l) { ... }` (`std.flist.FList`)
+    - `for s in strlist(l) { ... }` (`std.strlist.StrList`)
+    - `for k, v in dict(d) { ... }` (`std.dict.Dict`, tombstone-safe)
+    - `for ln in lines(doc) { ... }` (strips trailing `\r`)
+    - `for part in split(s, delim) { ... }`
+  - `break` and `continue` (unwind `scope` arenas opened inside the loop, **not** `defer`).
+- **Pattern matching (`match`):** **no `=>` and no commas** between arms:
+  ```strata
+  match cmd {
+      case "build" | "b" { print("building") }
+      case "test" | "t" { print("testing") }
+      else { print("unknown") }
+  }
+  match res {
+      Ok(v) { print("ok={v}") }
+      Err(e) { print("err={e}") }
+  }
+  match opt {
+      Some(v) { print("some={v}") }
+      None { print("none") }
+  }
+  ```
+- **Cleanup (`defer`):** executes in LIFO order on every exit path from the enclosing function or scope (files, sockets, handles).
+- **Scoped arena rewind (`scope a { ... }`):** saves arena cursor `[a + 16]` on entry and resets LIFO on fall-through, nested scopes, early `return`, `break`/`continue`, and `?` (max nesting `< 32`). Under `-g`, freed bytes are poisoned with `0xDD` (0 B overhead in release) and escaping `[]u8` slices emit a compile-time warning.
+- **Return:** `return expr`, or bare `return` in void functions.
+
+---
+
+## 6. Functions, Static UFCS & Calling Convention
+
+```strata
+pub fn add(a: i64, b: i64) -> i64 {
+    return a + b
+}
+
+# Single-expression shorthand
+fn abs_v(v: i64) -> i64 = if v < 0 { 0 - v } else { v }
+```
+
+- **Visibility:** `pub fn` exports a function from a module; unreachable functions and unused global buffers/tables are removed by whole-program BFS tree-shaking.
+- **Static UFCS Level A (value-lowering):**
+  ```strata
+  struct Point {
+      x: i64
+      y: i64
+  }
+  fn Point.sum(self: Point) -> i64 = self.x + self.y
+  fn Point.move(self: Point, dx: i64, dy: i64) -> Point {
+      self.x += dx
+      self.y += dy
+      return self
+  }
+p = Point(1, 2)
+p.move(3, 4)          # lowers to p = Point.move(p, 3, 4)
+s = p.sum()           # or Point.sum(p)
+  ```
+- **Internal ABI:** args 1..6 in `rdi`, `rsi`, `rdx`, `rcx`, `r8`, `r9`; args 7+ on stack right-to-left. Scalar return in `rax`; fat return (`[]u8`, `Option<T>`, `Result<T, E>`) in `(rax, rdx)`. `f64` values travel as 64-bit IEEE-754 bit-patterns in GPRs for internal calls.
+
+---
+
+## 7. Error Handling & Resource Safety
+
+- **`Result<T, E>` & `Option<T>`:** zero heap, zero `.eh_frame`, `(rax, rdx)` representation.
+- **`must_use`:** discarding a `Result<T, E>` return value is a compile-time error.
+- **`?` try operator:** propagates `Err`/`None` after running `scope`/`defer` cleanup; works inside `fn` and at **top level** (exits with `Err` code or `1` when `rax == 0`). `?` wraps **function calls only** (`foo()?`, `mod.foo()?`), never bare variables (`m?`), and cannot mix `Option<T>` with `Result<T, E>`.
+- **Lazy/explicit helpers:** `unwrap_or(r, fallback)`, `unwrap_err(r)`, `expect(r, "msg")`.
+- **`@must_close`:** handle returned by an `@must_close` function must be passed to its closing/destroy function before leaving scope (otherwise compile-time error `E2002`).
+
+---
+
+## 8. Contracts, Attributes & Low-Level Descent
+
+| Attribute / Construct | Effect |
+| --- | --- |
+| `@no_alloc` | Forbids `table`/`buf` arena allocations directly or transitively |
+| `@no_io` | Forbids `print`, `file_*`, path syscalls, sockets, `sleep_ms` (transitive) |
+| `@no_syscall` | Forbids all OS syscalls (transitive) |
+| `@pure` | Enforces `@no_syscall` + `@no_alloc` + no global state mutation (transitive) |
+| `@no_recurse` | Forbids direct/indirect recursion so `--stack-budget` proves a static upper bound |
+| `@must_close` | Enforces deterministic resource handle disposal |
+| `@layout(SoA)` / `@layout(AoS)` | Explicit memory layout on `table` declarations (`SoA` is default) |
+| `@target(linux)` / `@target(windows)` | OS-conditional compilation (dead branch omitted completely) |
+| `@arch(x86_64)` | Gates inline `core1 fn` assembly blocks |
+| `@mutate` / `@mutate(N)` | Minimum mutation score contract enforced by `strata test` (0 B in prod) |
+| `@tag("name")` / `@skip("reason")` | Test filtering metadata (`--tag`, `--exclude-tag`, `--filter`) |
+| `extern "<DLL>" fn ...` | Direct Windows Win64 ABI DLL import (emits PE32+ IAT entry) |
+| `core1 fn ... clobbers(...) { ... }` | Inline x86-64 assembly + `syscall` inside the same `.core` file |
+| `__sys_wx_exec(ptr, size, arg0)` | Atomic Linux `mprotect(RX) → call → mprotect(RW)` execution (returns `-1` off Linux or if unaligned) |
+| `__atomic_*` | Hardware lock-free atomics (`std.atomic`) |
+
+---
+
+## 9. Tables & AVX2 SIMD Queries
+
+On `@layout(SoA)` tables, the compiler automatically lowers vectorized queries to 256-bit AVX2 (with scalar fallback via runtime CPUID dispatch):
+
+- `tbl.count(col op rhs)` — **only `>`, `<`, and `==`** are supported (not `>=`, `<=`, or `!=`), with signed `i64` constant RHS.
+- `tbl.sum(col)`
+- `tbl.min(col)` / `tbl.max(col)`
+- `tbl.filter(col op rhs).sum(col2)` — fused single-pass pipeline
+
+---
+
+## 10. Built-In Testing & Mocking
+
+Strictly Core 4 only — type-checked in all builds, lowered only under `--test`, **0 bytes** in production binaries:
+
+- `test "description" { ... }`
+- `gui_test "description" { ... }` (executed with `--tag gui`)
+- `assert(cond)`
+- `with mock orig_fn = fake_fn { ... }` (static compile-time DI override scoped to block)
+- `@tag("std")` / `@skip("reason")` / `@mutate(100)`
+
+---
+
+## 11. Modules & Imports
+
+```strata
+import std.net
+import std.arena
+import mylib               # resolved relative to file dir, exe dir, -I, or --dep name=dir
+```
+
+- Accessed via module alias: `arena.new(...)`, `net.tcp_listen(...)`, `mod.table`, `mod.gvar`.
+- Diamond imports are deduplicated by FNV-1a path hash; `mod_id` prevents flat-namespace collisions.
+- Whole-program BFS tree-shaking removes unused functions and arenas (0 B / 0 `mmap`).
+
+---
+
+## 12. Built-In Functions
+
+| Built-in | Purpose |
+| --- | --- |
+| `print(x)` / `print("...{expr}...")` | Writes value/interpolated text + `\n` to stdout |
+| `fmt(dst, cap, "...{expr}...") -> i64` | Zero-heap formatted write into buffer |
+| `exit(code)` | Terminates process (`exit_group` on Linux, `ExitProcess` on Windows) |
+| `file_open(path, mode) -> i64` | Modes: `"r"`, `"w"`, `"a"`, `"wx"` (`0o755`); returns fd `< 0` on error |
+| `file_read(fd, buf, max) -> i64` | Reads up to `max` bytes into `buf` |
+| `file_write(fd, str)` / `file_write_buf(fd, buf, n)` | Writes slice or buffer bytes |
+| `file_close(fd)` | Closes descriptor |
+| `slice_from_raw(ptr, len) -> []u8` | Builds non-owning fat slice view |
+| `buf.ptr` | Raw `i64` base address of a `buf` |
+| `unwrap_or(r, fb)` / `unwrap_err(r)` / `expect(r, msg)` | `Result`/`Option` extraction helpers |
+| `assert(cond)` | Assertion inside `test` / `gui_test` |
+
+---
+
+## 13. Static Compiler Limits (`compiler/src/00_state.core`)
+
+| Resource | Limit |
+| --- | --- |
+| Source buffer (`src`) | 512 KiB (`524,288` B) |
+| Emitted machine code (`code`) | 1 MiB (`1,048,576` B) |
+| `.rodata` buffer | 128 KiB (`131,072` B) |
+| `.rwdata` buffer | 16 KiB (`16,384` B) |
+| Output binary buffer (`elf`) | 2 MiB (`2,097,152` B) |
+| Tokens (`tok`) | 131,072 |
+| Local variables (`vars`) / global scalars (`gvars`) | 2,048 / 1,024 |
+| Functions (`fns`) / call relocs | 1,024 / 16,384 |
+| Structs / fields / struct vars | 256 / 1,024 / 1,024 |
+| Tables / columns / buffers | 256 / 1,024 / 256 |
+| Constants / `.rodata` arrays / enums | 512 / 64 / 512 |
+| Nominal handle types (`ntypes`) | 128 |
+| Modules (`mods`) / file imports | 256 / 256 |
+| `defer` stack / `scope` nesting | 512 / 32 |
+| `match` ends / multi-pattern hits | 128 / 64 |
+| REPL functions / REPL variables | 64 / 511 |
+| ARM64 experimental functions / locals | 64 / 32 |
+| `--icon` `.ico` file / image entries | 512 KiB / 1–32 images |
+| `--dep` / `-I` include entries | 32 in `stratac` (`64` in `strata_cli` / `strata.toml`) |
+
+---
+
+## 14. Not Yet Supported
+
+Do **not** expect or generate:
+- `generics` (user-defined generic functions/structs)
+- `tuples`
+- `closures` / lambdas / function pointers as first-class values
+- `async` / `await`
+- Garbage collection or implicit `malloc`
+- Single-line `struct` declarations
+- Cross-module `const` access (`net.CONST`)
+- `table.count` with `>=`, `<=`, or `!=`
+- `scope arena(N) as a { ... }` or `with arena { ... }` (use explicit `a = arena.new(N)`, `scope a { ... }`, `arena.destroy(a)`)
+- Variable try syntax (`m?`) or mixing `Option<T>` and `Result<T, E>` in one function
+
+---
+
+## 15. `stratac` & `strata` CLI Flags Quick Reference
+
+**`stratac` direct flags (before `<input.core> [output_bin]`):**
+`--repl`, `--check`, `--test`, `--bench`, `--xray`, `--ir`, `--layer <L>`, `-g`, `--windows`, `--arm64`, `--target linux-x86_64|windows-x86_64|linux-arm64`, `--icon <file.ico>` / `--icon=<file.ico>`, `--json`, `--protect`, `--emit-seccomp`, `--stack-budget <N|Nk|Nm>`, `--vulkan` / `--link-dl`, `--coverage`, `--cov-out <p>`, `--tag <T>`, `--exclude-tag <T>`, `--filter <S>`, `--warn-unused`, `-I <dir>`, `--dep name=dir`, `--log-path=`, `--log-level=`, `--log-cmd=`, `--log-size=`, `--log-format=`.
+
+**`strata` subcommands (31 commands + `project` alias):**
+`check`, `verify`, `build`, `run`, `test`, `mutate`, `bench`, `xray`, `ir`, `doc`, `debug`, `new`, `clean`, `fetch`, `sync`, `update`, `add`, `remove`, `list`, `tree`, `cache`, `search`, `pkg`, `features`, `sign`, `verify-sig`, `inspect`, `exec`, `repl`, `log`, `dev`.
