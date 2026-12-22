@@ -1197,7 +1197,7 @@ fi
 ! readelf -l "$STRATAC" | grep -q "INTERP"
 
 
-echo "[27/27] Round 53: native .spkg package manager + static registry + strata sync/add/remove/search"
+echo "[27/28] Round 53-54: native .spkg package manager + static registry + strata sync/update/add/remove/list/tree/cache/search"
 "$STRATA" test --coverage "$ROOT/tests/std/test_spkg.core" | grep -q "PASS spkg pack is deterministic"
 mkdir -p "$TMP/reg/packages" "$TMP/pkg_v1" "$TMP/pkg_v2" "$TMP/pkg_app"
 printf '[project]\nname = "mathx"\nversion = "1.0.0"\n' > "$TMP/pkg_v1/strata.toml"
@@ -1344,4 +1344,7 @@ printf 'pub fn g() -> i64 { return 2 }\n' > "$TMP/r54_c2/c2.core"
 printf '[project]\nname = "cyc_root"\nentry = "main.core"\n\n[dependencies]\nc1 = { path = "%s/r54_c1" }\n' "$TMP" > "$TMP/r54_cyc/strata.toml"
 (cd "$TMP/r54_cyc" && "$STRATA" sync --json 2>&1 || true) | grep -qi "cycle"
 
-echo "PASS: all 27 zero-Python native test groups succeeded!"
+echo "[28/28] Golden Rules gate (scripts/check_golden.sh)"
+"$ROOT/scripts/check_golden.sh"
+
+echo "PASS: all 28 zero-Python native test groups succeeded!"

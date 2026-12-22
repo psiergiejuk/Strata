@@ -158,22 +158,6 @@ var g_rel_pos, g_file_cnt, g_dir_pos, g_sha_prefix, g_sha_tpos: i64
 var g_has_reg_dep: i64
 
 @no_alloc
-fn _rd8(addr: i64) -> i64 {
-    al = addr & -8
-    sh = (addr & 7) * 8
-    return (atomic.load(al) >> sh) & 255
-}
-
-@no_alloc
-fn _wr8(addr: i64, val: i64) {
-    al = addr & -8
-    sh = (addr & 7) * 8
-    mask = 255 << sh
-    cur = atomic.load(al)
-    atomic.store(al, (cur & (-1 - mask)) | ((val & 255) << sh))
-}
-
-@no_alloc
 fn _cstr_len(p: i64) -> i64 = fmt.cstr_len(p, 4096)
 
 @no_alloc
@@ -183,7 +167,7 @@ fn _cstr_eq(p: i64, lit: []u8) -> i64 = strata_common.cstr_eq(p, lit)
 fn _bytes_eq(a: i64, al: i64, b: i64, bl: i64) -> i64 {
     if al != bl { return 0 }
     for i in 0..al {
-        if _rd8(a + i) != _rd8(b + i) { return 0 }
+        if strata_common.rd_u8(a + i) != strata_common.rd_u8(b + i) { return 0 }
     }
     return 1
 }
@@ -198,7 +182,7 @@ fn _lower(c: i64) -> i64 {
 fn _bytes_eq_ci(a: i64, al: i64, b: i64, bl: i64) -> i64 {
     if al != bl { return 0 }
     for i in 0..al {
-        if _lower(_rd8(a + i)) != _lower(_rd8(b + i)) { return 0 }
+        if _lower(strata_common.rd_u8(a + i)) != _lower(strata_common.rd_u8(b + i)) { return 0 }
     }
     return 1
 }
@@ -211,7 +195,7 @@ fn _contains_ci(hay: i64, hl: i64, ned: i64, nl: i64) -> i64 {
     for i in 0..lim {
         ok = 1
         for j in 0..nl {
-            if _lower(_rd8(hay + i + j)) != _lower(_rd8(ned + j)) {
+            if _lower(strata_common.rd_u8(hay + i + j)) != _lower(strata_common.rd_u8(ned + j)) {
                 ok = 0
                 break
             }
@@ -225,7 +209,7 @@ fn _contains_ci(hay: i64, hl: i64, ned: i64, nl: i64) -> i64 {
 fn _starts_lit(p: i64, l: i64, lit: []u8) -> i64 {
     if l < lit.len { return 0 }
     for i in 0..lit.len {
-        if _rd8(p + i) != lit[i] { return 0 }
+        if strata_common.rd_u8(p + i) != lit[i] { return 0 }
     }
     return 1
 }
@@ -234,19 +218,19 @@ fn _starts_lit(p: i64, l: i64, lit: []u8) -> i64 {
 fn _copy_cstr(dst: i64, src: i64, src_len: i64, cap: i64) -> i64 {
     n = src_len
     if n >= cap { n = cap - 1 }
-    for i in 0..n { _wr8(dst + i, _rd8(src + i)) }
-    _wr8(dst + n, 0)
+    for i in 0..n { strata_common.wr_u8(dst + i, strata_common.rd_u8(src + i)) }
+    strata_common.wr_u8(dst + n, 0)
     return n
 }
 
 @no_alloc
 fn _j_bytes(ptr: i64, len: i64) {
-    for i in 0..len { strata_common.j_ch_escaped(_rd8(ptr + i)) }
+    for i in 0..len { strata_common.j_ch_escaped(strata_common.rd_u8(ptr + i)) }
 }
 
 @no_alloc
 fn _j_raw_bytes(ptr: i64, len: i64) {
-    for i in 0..len { strata_common.j_ch(_rd8(ptr + i)) }
+    for i in 0..len { strata_common.j_ch(strata_common.rd_u8(ptr + i)) }
 }
 
 @no_alloc
@@ -272,8 +256,8 @@ fn _sp_cstr(s: []u8) -> i64 {
     sl = _exec_pool[0..16384]; base = sys.slice_ptr(sl)
     if g_epool_pos + s.len + 2 >= 16384 { return base }
     out = base + g_epool_pos
-    for i in 0..s.len { _wr8(out + i, s[i]) }
-    _wr8(out + s.len, 0)
+    for i in 0..s.len { strata_common.wr_u8(out + i, s[i]) }
+    strata_common.wr_u8(out + s.len, 0)
     g_epool_pos += s.len + 1
     return out
 }
@@ -283,8 +267,8 @@ fn _sp_bytes(p: i64, l: i64) -> i64 {
     sl = _exec_pool[0..16384]; base = sys.slice_ptr(sl)
     if g_epool_pos + l + 2 >= 16384 { return base }
     out = base + g_epool_pos
-    for i in 0..l { _wr8(out + i, _rd8(p + i)) }
-    _wr8(out + l, 0)
+    for i in 0..l { strata_common.wr_u8(out + i, strata_common.rd_u8(p + i)) }
+    strata_common.wr_u8(out + l, 0)
     g_epool_pos += l + 1
     return out
 }
@@ -312,14 +296,14 @@ fn _read_file_into(path_p: i64, dst_p: i64, cap: i64) -> i64 {
 
 @no_alloc
 fn _append_u64_dec(dst: i64, val: i64) -> i64 {
-    if val == 0 { _wr8(dst, 48); return 1 }
+    if val == 0 { strata_common.wr_u8(dst, 48); return 1 }
     v = val
     n = 0
     loop v > 0 { v = v / 10; n += 1 }
     v = val
     i = n - 1
     loop i >= 0 {
-        _wr8(dst + i, 48 + (v % 10))
+        strata_common.wr_u8(dst + i, 48 + (v % 10))
         v = v / 10
         i -= 1
     }
@@ -331,16 +315,16 @@ fn _make_pid_tmp(dst: i64, dir_p: i64, dir_l: i64, pfx: []u8, suf: []u8) -> i64 
     pos = 0
     if dir_l > 0 {
         pos = _copy_cstr(dst, dir_p, dir_l, 800)
-        if pos > 0 and _rd8(dst + pos - 1) != 47 { _wr8(dst + pos, 47); pos += 1 }
+        if pos > 0 and strata_common.rd_u8(dst + pos - 1) != 47 { strata_common.wr_u8(dst + pos, 47); pos += 1 }
     }
-    for i in 0..pfx.len { _wr8(dst + pos + i, pfx[i]) }
+    for i in 0..pfx.len { strata_common.wr_u8(dst + pos + i, pfx[i]) }
     pos += pfx.len
     pid = sys.getpid()
     if pid < 0 { pid = -pid }
     pos += _append_u64_dec(dst + pos, pid)
-    for i in 0..suf.len { _wr8(dst + pos + i, suf[i]) }
+    for i in 0..suf.len { strata_common.wr_u8(dst + pos + i, suf[i]) }
     pos += suf.len
-    _wr8(dst + pos, 0)
+    strata_common.wr_u8(dst + pos, 0)
     return pos
 }
 
@@ -357,7 +341,7 @@ fn _dp_store(src: i64, slen: i64) -> i64 {
     if g_dep_ppos + slen >= 32768 { return 0 }
     off = g_dep_ppos
     dpp = sys.slice_ptr(_dep_pool[0..32768])
-    for i in 0..slen { _wr8(dpp + off + i, _rd8(src + i)) }
+    for i in 0..slen { strata_common.wr_u8(dpp + off + i, strata_common.rd_u8(src + i)) }
     g_dep_ppos += slen
     return off
 }
@@ -376,7 +360,7 @@ fn _load_hmac_key(cli_key_p: i64) -> i64 {
     kb = sys.slice_ptr(_hmac_key[0..4096])
     n = _read_file_into(kp, kb, 4096)
     if n < 0 { return -1 }
-    loop n > 0 and (_rd8(kb + n - 1) == 10 or _rd8(kb + n - 1) == 13) { n -= 1 }
+    loop n > 0 and (strata_common.rd_u8(kb + n - 1) == 10 or strata_common.rd_u8(kb + n - 1) == 13) { n -= 1 }
     if n <= 0 or n >= 4096 { return -1 }
     return n
 }
@@ -385,29 +369,29 @@ fn _load_hmac_key(cli_key_p: i64) -> i64 {
 @no_alloc
 fn _hmac_sha256_hex(msg_p: i64, msg_l: i64, key_p: i64, key_l: i64, out_hex: i64) {
     kb = sys.slice_ptr(_hmac_k[0..64])
-    for i in 0..64 { _wr8(kb + i, 0) }
+    for i in 0..64 { strata_common.wr_u8(kb + i, 0) }
     if key_l > 64 {
         sha256.sha256_mem(key_p, key_l)
-        for i in 0..32 { _wr8(kb + i, sha256.out_byte(i)) }
+        for i in 0..32 { strata_common.wr_u8(kb + i, sha256.out_byte(i)) }
     } else {
-        for i in 0..key_l { _wr8(kb + i, _rd8(key_p + i)) }
+        for i in 0..key_l { strata_common.wr_u8(kb + i, strata_common.rd_u8(key_p + i)) }
     }
     # Inner hash: SHA256((K xor 0x36) || msg)
     sha256.reset()
-    for i in 0..64 { sha256.set_blk(i, _rd8(kb + i) ^ 54) }
+    for i in 0..64 { sha256.set_blk(i, strata_common.rd_u8(kb + i) ^ 54) }
     sha256.compress()
     sha256.finish_mem(msg_p, msg_l, 64)
     ih = sys.slice_ptr(_hmac_in[0..32])
-    for i in 0..32 { _wr8(ih + i, sha256.out_byte(i)) }
+    for i in 0..32 { strata_common.wr_u8(ih + i, sha256.out_byte(i)) }
     # Outer hash: SHA256((K xor 0x5c) || inner_hash)
     sha256.reset()
-    for i in 0..64 { sha256.set_blk(i, _rd8(kb + i) ^ 92) }
+    for i in 0..64 { sha256.set_blk(i, strata_common.rd_u8(kb + i) ^ 92) }
     sha256.compress()
     sha256.finish_mem(ih, 32, 64)
     for i in 0..32 {
         b = sha256.out_byte(i)
-        _wr8(out_hex + i * 2, _hex_digit_lo(b >> 4))
-        _wr8(out_hex + i * 2 + 1, _hex_digit_lo(b))
+        strata_common.wr_u8(out_hex + i * 2, _hex_digit_lo(b >> 4))
+        strata_common.wr_u8(out_hex + i * 2 + 1, _hex_digit_lo(b))
     }
 }
 
@@ -415,8 +399,8 @@ fn _hmac_sha256_hex(msg_p: i64, msg_l: i64, key_p: i64, key_l: i64, out_hex: i64
 fn _const_eq_ci_64(a: i64, b: i64) -> i64 {
     diff = 0
     for i in 0..64 {
-        ca = _rd8(a + i)
-        cb = _rd8(b + i)
+        ca = strata_common.rd_u8(a + i)
+        cb = strata_common.rd_u8(b + i)
         if ca >= 65 and ca <= 90 { ca += 32 }
         if cb >= 65 and cb <= 90 { cb += 32 }
         diff = diff | (ca ^ cb)
@@ -430,7 +414,7 @@ fn _write_file_atomic(path_p: i64, data_p: i64, data_l: i64) -> i64 {
     pl = _cstr_len(path_p)
     if pl + 32 >= 4096 { return -1 }
     tsl = _path_c[0..4096]; tp = sys.slice_ptr(tsl)
-    for i in 0..pl { _wr8(tp + i, _rd8(path_p + i)) }
+    for i in 0..pl { strata_common.wr_u8(tp + i, strata_common.rd_u8(path_p + i)) }
     _make_pid_tmp(tp + pl, 0, 0, ".tmp.", "")
     fd = sys.open(tp, 577, 420)
     if fd < 0 { return -1 }
@@ -474,14 +458,14 @@ fn _copy_file(src_p: i64, dst_p: i64) -> i64 {
 @no_alloc
 fn _valid_url(p: i64, l: i64) -> i64 {
     if l <= 7 or l > 1024 { return 0 }
-    if _rd8(p) == 45 { return 0 } # reject leading '-'
+    if strata_common.rd_u8(p) == 45 { return 0 } # reject leading '-'
     ok_scheme = 0
     if _starts_lit(p, l, "https://") == 1 { ok_scheme = 1 }
     if _starts_lit(p, l, "http://") == 1 { ok_scheme = 1 }
     if _starts_lit(p, l, "file://") == 1 { ok_scheme = 1 }
     if ok_scheme == 0 { return 0 }
     for i in 0..l {
-        c = _rd8(p + i)
+        c = strata_common.rd_u8(p + i)
         if c <= 32 or c >= 127 { return 0 }
     }
     return 1
@@ -490,7 +474,7 @@ fn _valid_url(p: i64, l: i64) -> i64 {
 @no_alloc
 fn _valid_git_url(p: i64, l: i64) -> i64 {
     if l <= 4 or l > 1024 { return 0 }
-    if _rd8(p) == 45 { return 0 }
+    if strata_common.rd_u8(p) == 45 { return 0 }
     ok = 0
     if _starts_lit(p, l, "https://") == 1 { ok = 1 }
     if _starts_lit(p, l, "http://") == 1 { ok = 1 }
@@ -498,7 +482,7 @@ fn _valid_git_url(p: i64, l: i64) -> i64 {
     if _starts_lit(p, l, "ssh://") == 1 { ok = 1 }
     if ok == 0 { return 0 }
     for i in 0..l {
-        c = _rd8(p + i)
+        c = strata_common.rd_u8(p + i)
         if c <= 32 or c >= 127 { return 0 }
     }
     return 1
@@ -567,8 +551,8 @@ fn _set_bin_path(s: []u8) -> i64 {
     bsl = _bin_p[0..64]; bp = sys.slice_ptr(bsl)
     n = s.len
     if n >= 63 { n = 63 }
-    for i in 0..n { _wr8(bp + i, s[i]) }
-    _wr8(bp + n, 0)
+    for i in 0..n { strata_common.wr_u8(bp + i, s[i]) }
+    strata_common.wr_u8(bp + n, 0)
     return bp
 }
 
@@ -591,7 +575,7 @@ fn _http_ip_fetch_to_file(url_p: i64, url_l: i64, dst_file_p: i64) -> i64 {
     slash = hl
     colon = -1
     for i in 0..hl {
-        c = _rd8(hp + i)
+        c = strata_common.rd_u8(hp + i)
         if c == 47 { slash = i; break }
         if c == 58 and colon < 0 { colon = i }
     }
@@ -601,7 +585,7 @@ fn _http_ip_fetch_to_file(url_p: i64, url_l: i64, dst_file_p: i64) -> i64 {
         host_end = colon
         port = 0
         for i in (colon + 1)..slash {
-            dc = _rd8(hp + i)
+            dc = strata_common.rd_u8(hp + i)
             if dc < 48 or dc > 57 { return -1 }
             port = port * 10 + (dc - 48)
         }
@@ -613,7 +597,7 @@ fn _http_ip_fetch_to_file(url_p: i64, url_l: i64, dst_file_p: i64) -> i64 {
     octs = 0; cur = 0; digs = 0; valid = 1
     parts0 = 0; parts1 = 0; parts2 = 0; parts3 = 0
     for i in 0..host_l {
-        c = _rd8(hp + i)
+        c = strata_common.rd_u8(hp + i)
         if c == 46 {
             if digs == 0 or cur > 255 or octs >= 3 { valid = 0; break }
             if octs == 0 { parts0 = cur }
@@ -692,16 +676,16 @@ fn _join_url(dst_p: i64, base_p: i64, base_l: i64, suffix_p: i64, suffix_l: i64)
     pos = 0
     for i in 0..base_l {
         if pos >= 2040 { return -1 }
-        _wr8(dst_p + pos, _rd8(base_p + i)); pos += 1
+        strata_common.wr_u8(dst_p + pos, strata_common.rd_u8(base_p + i)); pos += 1
     }
-    if pos > 0 and _rd8(dst_p + pos - 1) != 47 and suffix_l > 0 and _rd8(suffix_p) != 47 {
-        _wr8(dst_p + pos, 47); pos += 1
+    if pos > 0 and strata_common.rd_u8(dst_p + pos - 1) != 47 and suffix_l > 0 and strata_common.rd_u8(suffix_p) != 47 {
+        strata_common.wr_u8(dst_p + pos, 47); pos += 1
     }
     for i in 0..suffix_l {
         if pos >= 2040 { return -1 }
-        _wr8(dst_p + pos, _rd8(suffix_p + i)); pos += 1
+        strata_common.wr_u8(dst_p + pos, strata_common.rd_u8(suffix_p + i)); pos += 1
     }
-    _wr8(dst_p + pos, 0)
+    strata_common.wr_u8(dst_p + pos, 0)
     return pos
 }
 
@@ -713,8 +697,8 @@ fn _resolve_cache_dir() -> i64 {
     if n > 0 {
         suf = "/cache/spkg"
         pos = _copy_cstr(cp, ep, n, 900)
-        for i in 0..suf.len { _wr8(cp + pos + i, suf[i]) }
-        _wr8(cp + pos + suf.len, 0)
+        for i in 0..suf.len { strata_common.wr_u8(cp + pos + i, suf[i]) }
+        strata_common.wr_u8(cp + pos + suf.len, 0)
         fs.mkdir_p(cp, 493)
         return pos + suf.len
     }
@@ -722,14 +706,14 @@ fn _resolve_cache_dir() -> i64 {
     if n > 0 {
         suf = "/.strata/cache/spkg"
         pos = _copy_cstr(cp, ep, n, 900)
-        for i in 0..suf.len { _wr8(cp + pos + i, suf[i]) }
-        _wr8(cp + pos + suf.len, 0)
+        for i in 0..suf.len { strata_common.wr_u8(cp + pos + i, suf[i]) }
+        strata_common.wr_u8(cp + pos + suf.len, 0)
         fs.mkdir_p(cp, 493)
         return pos + suf.len
     }
     loc = ".strata/cache/spkg"
-    for i in 0..loc.len { _wr8(cp + i, loc[i]) }
-    _wr8(cp + loc.len, 0)
+    for i in 0..loc.len { strata_common.wr_u8(cp + i, loc[i]) }
+    strata_common.wr_u8(cp + loc.len, 0)
     fs.mkdir_p(cp, 493)
     return loc.len
 }
@@ -741,8 +725,8 @@ fn _idx_store_str(src: i64, len: i64) -> i64 {
     if g_idx_ppos + len + 1 >= 131072 { return 0 }
     psl = _idx_pool[0..131072]; pp = sys.slice_ptr(psl)
     off = g_idx_ppos
-    for i in 0..len { _wr8(pp + off + i, _rd8(src + i)) }
-    _wr8(pp + off + len, 0)
+    for i in 0..len { strata_common.wr_u8(pp + off + i, strata_common.rd_u8(src + i)) }
+    strata_common.wr_u8(pp + off + len, 0)
     g_idx_ppos += len + 1
     return off
 }
@@ -754,20 +738,20 @@ fn _parse_index_json(base: i64, blen: i64) -> i64 {
     pk = json_scan.find_key(base, blen, "packages", 0)
     if pk < 0 { return -1 }
     p = pk
-    loop p < blen and _rd8(base + p) != 91 { p += 1 } # '['
+    loop p < blen and strata_common.rd_u8(base + p) != 91 { p += 1 } # '['
     if p >= blen { return -1 }
     p += 1
     loop p < blen and g_idx_cnt < 256 {
         loop p < blen {
-            c = _rd8(base + p)
+            c = strata_common.rd_u8(base + p)
             if c == 123 or c == 93 { break } # '{' or ']'
             p += 1
         }
-        if p >= blen or _rd8(base + p) == 93 { break }
+        if p >= blen or strata_common.rd_u8(base + p) == 93 { break }
         obj_s = p
         depth = 0; in_str = 0; esc = 0
         loop p < blen {
-            c = _rd8(base + p)
+            c = strata_common.rd_u8(base + p)
             if in_str == 1 {
                 if esc == 1 { esc = 0 }
                 else if c == 92 { esc = 1 }
@@ -841,10 +825,10 @@ fn _verify_index_sig(idx_url_p: i64, idx_url_l: i64, idx_data_p: i64, idx_len: i
     if key_len <= 0 { return 0 }
     if idx_url_l + 5 >= 2200 { return -1 }
     sup = sys.slice_ptr(_sig_url[0..2200])
-    for i in 0..idx_url_l { _wr8(sup + i, _rd8(idx_url_p + i)) }
+    for i in 0..idx_url_l { strata_common.wr_u8(sup + i, strata_common.rd_u8(idx_url_p + i)) }
     ext = ".sig"
-    for i in 0..ext.len { _wr8(sup + idx_url_l + i, ext[i]) }
-    _wr8(sup + idx_url_l + ext.len, 0)
+    for i in 0..ext.len { strata_common.wr_u8(sup + idx_url_l + i, ext[i]) }
+    strata_common.wr_u8(sup + idx_url_l + ext.len, 0)
     tmp_s = sys.slice_ptr(_tmp_fn[0..1024])
     _make_pid_tmp(tmp_s, _sp_cstr("/tmp"), 4, "strata_idx_", ".sig")
     if _fetch_url_to_file(sup, idx_url_l + 4, tmp_s) != 0 {
@@ -855,7 +839,7 @@ fn _verify_index_sig(idx_url_p: i64, idx_url_l: i64, idx_data_p: i64, idx_len: i
     sn = _read_file_into(tmp_s, sb, 255)
     sys.unlink(tmp_s)
     if sn <= 0 { return -1 }
-    loop sn > 0 and (_rd8(sb + sn - 1) == 10 or _rd8(sb + sn - 1) == 13 or _rd8(sb + sn - 1) == 32 or _rd8(sb + sn - 1) == 9) { sn -= 1 }
+    loop sn > 0 and (strata_common.rd_u8(sb + sn - 1) == 10 or strata_common.rd_u8(sb + sn - 1) == 13 or strata_common.rd_u8(sb + sn - 1) == 32 or strata_common.rd_u8(sb + sn - 1) == 9) { sn -= 1 }
     hex_p = sb
     hex_l = sn
     if _starts_lit(sb, sn, "hmac-sha256:") == 1 { hex_p = sb + 12; hex_l = sn - 12 }
@@ -993,8 +977,8 @@ fn _dep_gt(sa: i64, la: i64, sb: i64, lb: i64) -> i64 {
     mn = la
     if lb < mn { mn = lb }
     for i in 0..mn {
-        ca = _rd8(dpp + sa + i)
-        cb = _rd8(dpp + sb + i)
+        ca = strata_common.rd_u8(dpp + sa + i)
+        cb = strata_common.rd_u8(dpp + sb + i)
         if ca != cb {
             if ca > cb { return 1 }
             return 0
@@ -1059,25 +1043,25 @@ fn _parse_lockfile() -> i64 {
     dk = json_scan.find_key(lp, g_lock_len, "dependencies", 0)
     if dk < 0 { return 0 }
     p = dk
-    loop p < g_lock_len and _rd8(lp + p) != 123 { p += 1 }
+    loop p < g_lock_len and strata_common.rd_u8(lp + p) != 123 { p += 1 }
     if p >= g_lock_len { return 0 }
     p += 1
     loop p < g_lock_len and g_ldep_cnt < 64 {
         loop p < g_lock_len {
-            c = _rd8(lp + p)
+            c = strata_common.rd_u8(lp + p)
             if c == 34 or c == 125 { break }
             p += 1
         }
-        if p >= g_lock_len or _rd8(lp + p) == 125 { break }
+        if p >= g_lock_len or strata_common.rd_u8(lp + p) == 125 { break }
         ns = p + 1
         ne = ns
-        loop ne < g_lock_len and _rd8(lp + ne) != 34 { ne += 1 }
+        loop ne < g_lock_len and strata_common.rd_u8(lp + ne) != 34 { ne += 1 }
         p = ne + 1
-        loop p < g_lock_len and _rd8(lp + p) != 123 { p += 1 }
+        loop p < g_lock_len and strata_common.rd_u8(lp + p) != 123 { p += 1 }
         if p >= g_lock_len { break }
         os = p; depth = 0; in_s = 0; esc = 0
         loop p < g_lock_len {
-            c = _rd8(lp + p)
+            c = strata_common.rd_u8(lp + p)
             if in_s == 1 {
                 if esc == 1 { esc = 0 }
                 else if c == 92 { esc = 1 }
@@ -1164,10 +1148,10 @@ fn _hash_tree(dir_p: i64, out_hex64: i64) -> i64 {
         co = dstack.rel_off[sp]; cl = dstack.rel_len[sp]
         pos = _copy_cstr(pp, dir_p, _cstr_len(dir_p), 2000)
         if cl > 0 {
-            if pos > 0 and _rd8(pp + pos - 1) != 47 { _wr8(pp + pos, 47); pos += 1 }
-            for k in 0..cl { _wr8(pp + pos + k, _rd8(dpp + co + k)) }
+            if pos > 0 and strata_common.rd_u8(pp + pos - 1) != 47 { strata_common.wr_u8(pp + pos, 47); pos += 1 }
+            for k in 0..cl { strata_common.wr_u8(pp + pos + k, strata_common.rd_u8(dpp + co + k)) }
             pos += cl
-            _wr8(pp + pos, 0)
+            strata_common.wr_u8(pp + pos, 0)
         }
         dfd = sys.open(pp, 65536, 0)
         if dfd < 0 { return -1 }
@@ -1176,32 +1160,32 @@ fn _hash_tree(dir_p: i64, out_hex64: i64) -> i64 {
             if nr <= 0 { break }
             off = 0
             loop off < nr {
-                reclen = _rd8(dp + off + 16) | (_rd8(dp + off + 17) << 8)
+                reclen = strata_common.rd_u8(dp + off + 16) | (strata_common.rd_u8(dp + off + 17) << 8)
                 if reclen <= 0 { break }
                 np = dp + off + 19; nl = 0
-                loop np + nl < dp + off + reclen and _rd8(np + nl) != 0 { nl += 1 }
+                loop np + nl < dp + off + reclen and strata_common.rd_u8(np + nl) != 0 { nl += 1 }
                 skip = 0
-                if nl == 1 and _rd8(np) == 46 { skip = 1 }
-                if nl == 2 and _rd8(np) == 46 and _rd8(np + 1) == 46 { skip = 1 }
-                if nl == 4 and _rd8(np) == 46 and _rd8(np + 1) == 103 and _rd8(np + 2) == 105 and _rd8(np + 3) == 116 { skip = 1 }
+                if nl == 1 and strata_common.rd_u8(np) == 46 { skip = 1 }
+                if nl == 2 and strata_common.rd_u8(np) == 46 and strata_common.rd_u8(np + 1) == 46 { skip = 1 }
+                if nl == 4 and strata_common.rd_u8(np) == 46 and strata_common.rd_u8(np + 1) == 103 and strata_common.rd_u8(np + 2) == 105 and strata_common.rd_u8(np + 3) == 116 { skip = 1 }
                 if skip == 0 {
                     rl = 0
-                    for k in 0..cl { _wr8(rp + rl, _rd8(dpp + co + k)); rl += 1 }
-                    if cl > 0 { _wr8(rp + rl, 47); rl += 1 }
-                    for k in 0..nl { _wr8(rp + rl, _rd8(np + k)); rl += 1 }
+                    for k in 0..cl { strata_common.wr_u8(rp + rl, strata_common.rd_u8(dpp + co + k)); rl += 1 }
+                    if cl > 0 { strata_common.wr_u8(rp + rl, 47); rl += 1 }
+                    for k in 0..nl { strata_common.wr_u8(rp + rl, strata_common.rd_u8(np + k)); rl += 1 }
                     fp_pos = _copy_cstr(pp, dir_p, _cstr_len(dir_p), 2000)
-                    if fp_pos > 0 and _rd8(pp + fp_pos - 1) != 47 { _wr8(pp + fp_pos, 47); fp_pos += 1 }
-                    for k in 0..rl { _wr8(pp + fp_pos + k, _rd8(rp + k)) }
-                    _wr8(pp + fp_pos + rl, 0)
+                    if fp_pos > 0 and strata_common.rd_u8(pp + fp_pos - 1) != 47 { strata_common.wr_u8(pp + fp_pos, 47); fp_pos += 1 }
+                    for k in 0..rl { strata_common.wr_u8(pp + fp_pos + k, strata_common.rd_u8(rp + k)) }
+                    strata_common.wr_u8(pp + fp_pos + rl, 0)
                     if fs.is_symlink(pp) == 0 {
                         if fs.is_dir(pp) == 1 and sp < 32 and g_dir_pos + rl <= 16384 {
                             dstack.rel_off[sp] = g_dir_pos; dstack.rel_len[sp] = rl
-                            for k in 0..rl { _wr8(dpp + g_dir_pos + k, _rd8(rp + k)) }
+                            for k in 0..rl { strata_common.wr_u8(dpp + g_dir_pos + k, strata_common.rd_u8(rp + k)) }
                             g_dir_pos += rl; sp += 1
-                        } else if fs.is_reg(pp) == 1 and nl > 5 and _rd8(np + nl - 5) == 46 and _rd8(np + nl - 4) == 99 and _rd8(np + nl - 3) == 111 and _rd8(np + nl - 2) == 114 and _rd8(np + nl - 1) == 101 {
+                        } else if fs.is_reg(pp) == 1 and nl > 5 and strata_common.rd_u8(np + nl - 5) == 46 and strata_common.rd_u8(np + nl - 4) == 99 and strata_common.rd_u8(np + nl - 3) == 111 and strata_common.rd_u8(np + nl - 2) == 114 and strata_common.rd_u8(np + nl - 1) == 101 {
                             if g_file_cnt < 512 and g_rel_pos + rl <= 65536 {
                                 dfiles.rel_off[g_file_cnt] = g_rel_pos; dfiles.rel_len[g_file_cnt] = rl
-                                for k in 0..rl { _relpool_d[g_rel_pos + k] = _rd8(rp + k) }
+                                for k in 0..rl { _relpool_d[g_rel_pos + k] = strata_common.rd_u8(rp + k) }
                                 g_rel_pos += rl; g_file_cnt += 1
                             }
                         }
@@ -1241,15 +1225,15 @@ fn _hash_tree(dir_p: i64, out_hex64: i64) -> i64 {
         for k in 0..rl { _d_sha_byte(_relpool_d[ro + k]) }
         _d_sha_byte(0)
         fp_pos = _copy_cstr(pp, dir_p, _cstr_len(dir_p), 2000)
-        if fp_pos > 0 and _rd8(pp + fp_pos - 1) != 47 { _wr8(pp + fp_pos, 47); fp_pos += 1 }
-        for k in 0..rl { _wr8(pp + fp_pos + k, _relpool_d[ro + k]) }
-        _wr8(pp + fp_pos + rl, 0)
+        if fp_pos > 0 and strata_common.rd_u8(pp + fp_pos - 1) != 47 { strata_common.wr_u8(pp + fp_pos, 47); fp_pos += 1 }
+        for k in 0..rl { strata_common.wr_u8(pp + fp_pos + k, _relpool_d[ro + k]) }
+        strata_common.wr_u8(pp + fp_pos + rl, 0)
         fd = sys.open(pp, 0, 0)
         if fd < 0 { return -1 }
         loop 1 == 1 {
             nr = sys.read(fd, fp, 16384)
             if nr <= 0 { break }
-            for k in 0..nr { _d_sha_byte(_rd8(fp + k)) }
+            for k in 0..nr { _d_sha_byte(strata_common.rd_u8(fp + k)) }
         }
         sys.close(fd)
         _d_sha_byte(0)
@@ -1259,8 +1243,8 @@ fn _hash_tree(dir_p: i64, out_hex64: i64) -> i64 {
     for i in 0..32 {
         bv = sha256.out_byte(i)
         hi = (bv >> 4) & 15; lo = bv & 15
-        if hi < 10 { _wr8(out_hex64 + i * 2, 48 + hi) } else { _wr8(out_hex64 + i * 2, 87 + hi) }
-        if lo < 10 { _wr8(out_hex64 + i * 2 + 1, 48 + lo) } else { _wr8(out_hex64 + i * 2 + 1, 87 + lo) }
+        if hi < 10 { strata_common.wr_u8(out_hex64 + i * 2, 48 + hi) } else { strata_common.wr_u8(out_hex64 + i * 2, 87 + hi) }
+        if lo < 10 { strata_common.wr_u8(out_hex64 + i * 2 + 1, 48 + lo) } else { strata_common.wr_u8(out_hex64 + i * 2 + 1, 87 + lo) }
     }
     return 0
 }
@@ -1270,8 +1254,8 @@ fn _read_proj_meta_from_dir(dir_p: i64, out_name: i64, out_ver: i64) -> i64 {
     psl = _path_a[0..4096]; pp = sys.slice_ptr(psl)
     pos = _copy_cstr(pp, dir_p, _cstr_len(dir_p), 3900)
     suf = "/strata.toml"
-    for i in 0..suf.len { _wr8(pp + pos + i, suf[i]) }
-    _wr8(pp + pos + suf.len, 0)
+    for i in 0..suf.len { strata_common.wr_u8(pp + pos + i, suf[i]) }
+    strata_common.wr_u8(pp + pos + suf.len, 0)
     tsl = _toml[0..32768]; tp = sys.slice_ptr(tsl)
     n = _read_file_into(pp, tp, 32768)
     if n <= 0 { return 0 }
@@ -1344,8 +1328,8 @@ fn _cmd_pkg(argv_ptr: i64, argc: i64) -> i64 {
         name_p = _parse_opt_flag(argv_ptr, argc, 4, "--name")
         ver_p = _parse_opt_flag(argv_ptr, argc, 4, "--version")
         desc_p = _parse_opt_flag(argv_ptr, argc, 4, "--desc")
-        nsl = _url_buf[0..128]; np = sys.slice_ptr(nsl); _wr8(np, 0)
-        vsl = _url_buf[128..256]; vp = sys.slice_ptr(vsl); _wr8(vp, 0)
+        nsl = _url_buf[0..128]; np = sys.slice_ptr(nsl); strata_common.wr_u8(np, 0)
+        vsl = _url_buf[128..256]; vp = sys.slice_ptr(vsl); strata_common.wr_u8(vp, 0)
         _read_proj_meta_from_dir(dir_p, np, vp)
         if name_p != 0 { _copy_cstr(np, name_p, _cstr_len(name_p), 128) }
         if ver_p != 0 { _copy_cstr(vp, ver_p, _cstr_len(ver_p), 128) }
@@ -1356,11 +1340,11 @@ fn _cmd_pkg(argv_ptr: i64, argc: i64) -> i64 {
         if out_p == 0 {
             psl = _path_b[0..4096]; op = sys.slice_ptr(psl)
             pos = _copy_cstr(op, np, nl, 128)
-            _wr8(op + pos, 45); pos += 1
+            strata_common.wr_u8(op + pos, 45); pos += 1
             pos += _copy_cstr(op + pos, vp, vl, 128)
             ext = ".spkg"
-            for i in 0..ext.len { _wr8(op + pos + i, ext[i]) }
-            _wr8(op + pos + ext.len, 0)
+            for i in 0..ext.len { strata_common.wr_u8(op + pos + i, ext[i]) }
+            strata_common.wr_u8(op + pos + ext.len, 0)
             out_p = op
         }
         dl = 0
@@ -1468,15 +1452,15 @@ fn _cmd_pkg(argv_ptr: i64, argc: i64) -> i64 {
             if nr <= 0 { break }
             off = 0
             loop off < nr {
-                reclen = _rd8(dp + off + 16) | (_rd8(dp + off + 17) << 8)
+                reclen = strata_common.rd_u8(dp + off + 16) | (strata_common.rd_u8(dp + off + 17) << 8)
                 if reclen <= 0 { break }
                 np = dp + off + 19; nl = 0
-                loop np + nl < dp + off + reclen and _rd8(np + nl) != 0 { nl += 1 }
-                if nl > 5 and _rd8(np + nl - 5) == 46 and _rd8(np + nl - 4) == 115 and _rd8(np + nl - 3) == 112 and _rd8(np + nl - 2) == 107 and _rd8(np + nl - 1) == 103 and g_idx_cnt < 256 {
+                loop np + nl < dp + off + reclen and strata_common.rd_u8(np + nl) != 0 { nl += 1 }
+                if nl > 5 and strata_common.rd_u8(np + nl - 5) == 46 and strata_common.rd_u8(np + nl - 4) == 115 and strata_common.rd_u8(np + nl - 3) == 112 and strata_common.rd_u8(np + nl - 2) == 107 and strata_common.rd_u8(np + nl - 1) == 103 and g_idx_cnt < 256 {
                     pos = _copy_cstr(pp, dir_p, _cstr_len(dir_p), 3900)
-                    if pos > 0 and _rd8(pp + pos - 1) != 47 { _wr8(pp + pos, 47); pos += 1 }
-                    for k in 0..nl { _wr8(pp + pos + k, _rd8(np + k)) }
-                    _wr8(pp + pos + nl, 0)
+                    if pos > 0 and strata_common.rd_u8(pp + pos - 1) != 47 { strata_common.wr_u8(pp + pos, 47); pos += 1 }
+                    for k in 0..nl { strata_common.wr_u8(pp + pos + k, strata_common.rd_u8(np + k)) }
+                    strata_common.wr_u8(pp + pos + nl, 0)
                     if spkg.inspect_file(pp, mp, 4096, hp, fcp, szp) == 0 {
                         ml = _cstr_len(mp)
                         ns = json_scan.str_val_start(mp, ml, "name", 0); ne = 0
@@ -1536,8 +1520,8 @@ fn _cmd_pkg(argv_ptr: i64, argc: i64) -> i64 {
                 if nl_ < mn { mn = nl_ }
                 gt = 0; dec = 0
                 for k in 0..mn {
-                    ca = _rd8(ipbase + idx_pkgs.name_o[j] + k)
-                    cb = _rd8(ipbase + no_ + k)
+                    ca = strata_common.rd_u8(ipbase + idx_pkgs.name_o[j] + k)
+                    cb = strata_common.rd_u8(ipbase + no_ + k)
                     if ca != cb {
                         if ca > cb { gt = 1 }
                         dec = 1; break
@@ -1572,7 +1556,7 @@ fn _cmd_pkg(argv_ptr: i64, argc: i64) -> i64 {
         out_l = _cstr_len(out_p)
         tsl = _tmp_fn[0..1024]; tmp_out = sys.slice_ptr(tsl)
         if out_l + 32 >= 1024 { _emit_err(want_json, "pkg index", "Output path too long"); return 1 }
-        for k in 0..out_l { _wr8(tmp_out + k, _rd8(out_p + k)) }
+        for k in 0..out_l { strata_common.wr_u8(tmp_out + k, strata_common.rd_u8(out_p + k)) }
         _make_pid_tmp(tmp_out + out_l, 0, 0, ".tmp.", "")
         ofd = sys.open(tmp_out, 577, 420)
         if ofd < 0 { _emit_err(want_json, "pkg index", "Cannot write index.json"); return 1 }
@@ -1619,15 +1603,15 @@ fn _cmd_pkg(argv_ptr: i64, argc: i64) -> i64 {
             ksl = _hmac_key[0..4096]; kp_s = sys.slice_ptr(ksl)
             _hmac_sha256_hex(ip_rd, in_n, kp_s, key_len, hp_s)
             sig_p = sys.slice_ptr(_sig_url[0..2200])
-            for k in 0..out_l { _wr8(sig_p + k, _rd8(out_p + k)) }
+            for k in 0..out_l { strata_common.wr_u8(sig_p + k, strata_common.rd_u8(out_p + k)) }
             sext = ".sig"
-            for k in 0..sext.len { _wr8(sig_p + out_l + k, sext[k]) }
-            _wr8(sig_p + out_l + sext.len, 0)
+            for k in 0..sext.len { strata_common.wr_u8(sig_p + out_l + k, sext[k]) }
+            strata_common.wr_u8(sig_p + out_l + sext.len, 0)
             sbuf = sys.slice_ptr(_hmac_sig[0..256])
             spfx = "hmac-sha256:"
-            for k in 0..spfx.len { _wr8(sbuf + k, spfx[k]) }
-            for k in 0..64 { _wr8(sbuf + spfx.len + k, _rd8(hp_s + k)) }
-            _wr8(sbuf + spfx.len + 64, 10)
+            for k in 0..spfx.len { strata_common.wr_u8(sbuf + k, spfx[k]) }
+            for k in 0..64 { strata_common.wr_u8(sbuf + spfx.len + k, strata_common.rd_u8(hp_s + k)) }
+            strata_common.wr_u8(sbuf + spfx.len + 64, 10)
             if _write_file_atomic(sig_p, sbuf, spfx.len + 65) != 0 {
                 _emit_err(want_json, "pkg index", "Failed to write index.json.sig")
                 return 1
@@ -1682,7 +1666,7 @@ fn _cmd_search(argv_ptr: i64, argc: i64) -> i64 {
     loop i < argc {
         ap = atomic.load(argv_ptr + i * 8)
         if _cstr_eq(ap, "--registry") == 1 or _cstr_eq(ap, "--key-file") == 1 { i += 1 }
-        else if _rd8(ap) != 45 and query_p == 0 { query_p = ap }
+        else if strata_common.rd_u8(ap) != 45 and query_p == 0 { query_p = ap }
         i += 1
     }
     tsl = _toml[0..32768]; tp = sys.slice_ptr(tsl)
@@ -1744,7 +1728,7 @@ fn _cmd_add(argv_ptr: i64, argc: i64) -> i64 {
     spec_p = atomic.load(argv_ptr + 16)
     sl = _cstr_len(spec_p)
     at_pos = -1
-    for i in 0..sl { if _rd8(spec_p + i) == 64 { at_pos = i; break } }
+    for i in 0..sl { if strata_common.rd_u8(spec_p + i) == 64 { at_pos = i; break } }
     name_l = sl
     ver_p = 0; ver_l = 0
     if at_pos >= 0 {
@@ -1799,61 +1783,61 @@ fn _cmd_add(argv_ptr: i64, argc: i64) -> i64 {
     # Build new dependency line in _meta_buf
     lbuf = _meta_buf[0..4096]; lp = sys.slice_ptr(lbuf)
     ll = 0
-    for i in 0..name_l { _wr8(lp + ll, _rd8(spec_p + i)); ll += 1 }
+    for i in 0..name_l { strata_common.wr_u8(lp + ll, strata_common.rd_u8(spec_p + i)); ll += 1 }
     sep = " = { "
-    for i in 0..sep.len { _wr8(lp + ll, sep[i]); ll += 1 }
+    for i in 0..sep.len { strata_common.wr_u8(lp + ll, sep[i]); ll += 1 }
     if path_opt != 0 {
         k1 = "path = \""
-        for i in 0..k1.len { _wr8(lp + ll, k1[i]); ll += 1 }
+        for i in 0..k1.len { strata_common.wr_u8(lp + ll, k1[i]); ll += 1 }
         pl_ = _cstr_len(path_opt)
-        for i in 0..pl_ { _wr8(lp + ll, _rd8(path_opt + i)); ll += 1 }
-        _wr8(lp + ll, 34); ll += 1
+        for i in 0..pl_ { strata_common.wr_u8(lp + ll, strata_common.rd_u8(path_opt + i)); ll += 1 }
+        strata_common.wr_u8(lp + ll, 34); ll += 1
     } else if git_opt != 0 {
         k2 = "git = \""
-        for i in 0..k2.len { _wr8(lp + ll, k2[i]); ll += 1 }
+        for i in 0..k2.len { strata_common.wr_u8(lp + ll, k2[i]); ll += 1 }
         gl_ = _cstr_len(git_opt)
-        for i in 0..gl_ { _wr8(lp + ll, _rd8(git_opt + i)); ll += 1 }
-        _wr8(lp + ll, 34); ll += 1
+        for i in 0..gl_ { strata_common.wr_u8(lp + ll, strata_common.rd_u8(git_opt + i)); ll += 1 }
+        strata_common.wr_u8(lp + ll, 34); ll += 1
         if rev_opt != 0 {
             k3 = ", rev = \""
-            for i in 0..k3.len { _wr8(lp + ll, k3[i]); ll += 1 }
+            for i in 0..k3.len { strata_common.wr_u8(lp + ll, k3[i]); ll += 1 }
             rl_ = _cstr_len(rev_opt)
-            for i in 0..rl_ { _wr8(lp + ll, _rd8(rev_opt + i)); ll += 1 }
-            _wr8(lp + ll, 34); ll += 1
+            for i in 0..rl_ { strata_common.wr_u8(lp + ll, strata_common.rd_u8(rev_opt + i)); ll += 1 }
+            strata_common.wr_u8(lp + ll, 34); ll += 1
         }
     } else {
         k4 = "version = \""
-        for i in 0..k4.len { _wr8(lp + ll, k4[i]); ll += 1 }
+        for i in 0..k4.len { strata_common.wr_u8(lp + ll, k4[i]); ll += 1 }
         if ver_l > 0 {
-            for i in 0..ver_l { _wr8(lp + ll, _rd8(ver_p + i)); ll += 1 }
+            for i in 0..ver_l { strata_common.wr_u8(lp + ll, strata_common.rd_u8(ver_p + i)); ll += 1 }
         } else {
-            _wr8(lp + ll, 42); ll += 1 # "*"
+            strata_common.wr_u8(lp + ll, 42); ll += 1 # "*"
         }
-        _wr8(lp + ll, 34); ll += 1
+        strata_common.wr_u8(lp + ll, 34); ll += 1
         if reg_opt != 0 {
             k5 = ", registry = \""
-            for i in 0..k5.len { _wr8(lp + ll, k5[i]); ll += 1 }
+            for i in 0..k5.len { strata_common.wr_u8(lp + ll, k5[i]); ll += 1 }
             rgl_ = _cstr_len(reg_opt)
-            for i in 0..rgl_ { _wr8(lp + ll, _rd8(reg_opt + i)); ll += 1 }
-            _wr8(lp + ll, 34); ll += 1
+            for i in 0..rgl_ { strata_common.wr_u8(lp + ll, strata_common.rd_u8(reg_opt + i)); ll += 1 }
+            strata_common.wr_u8(lp + ll, 34); ll += 1
         }
     }
     end_s = " }\n"
-    for i in 0..end_s.len { _wr8(lp + ll, end_s[i]); ll += 1 }
+    for i in 0..end_s.len { strata_common.wr_u8(lp + ll, end_s[i]); ll += 1 }
 
     # Rebuild strata.toml replacing existing entry or inserting into [dependencies]
     osl = _toml_out[0..65536]; op = sys.slice_ptr(osl)
     opos = 0; p = 0; in_deps = 0; saw_deps = 0; replaced = 0
     loop p < tn {
         le = p
-        loop le < tn and _rd8(tp + le) != 10 { le += 1 }
+        loop le < tn and strata_common.rd_u8(tp + le) != 10 { le += 1 }
         ln_end = le
         if le < tn { ln_end = le + 1 }
         a = toml.trim_left(tp, p, le)
         b = toml.trim_right(tp, a, le)
-        if a < b and _rd8(tp + a) == 91 {
+        if a < b and strata_common.rd_u8(tp + a) == 91 {
             if in_deps == 1 and replaced == 0 {
-                for k in 0..ll { _wr8(op + opos, _rd8(lp + k)); opos += 1 }
+                for k in 0..ll { strata_common.wr_u8(op + opos, strata_common.rd_u8(lp + k)); opos += 1 }
                 replaced = 1
             }
             if b - a >= 14 and toml.match_lit(tp, a, tn, "[dependencies]") == 1 {
@@ -1861,30 +1845,30 @@ fn _cmd_add(argv_ptr: i64, argc: i64) -> i64 {
             } else {
                 in_deps = 0
             }
-            for k in p..ln_end { _wr8(op + opos, _rd8(tp + k)); opos += 1 }
-        } else if in_deps == 1 and a < b and _rd8(tp + a) != 35 {
+            for k in p..ln_end { strata_common.wr_u8(op + opos, strata_common.rd_u8(tp + k)); opos += 1 }
+        } else if in_deps == 1 and a < b and strata_common.rd_u8(tp + a) != 35 {
             eqp = a
-            loop eqp < b and _rd8(tp + eqp) != 61 { eqp += 1 }
+            loop eqp < b and strata_common.rd_u8(tp + eqp) != 61 { eqp += 1 }
             nb = toml.trim_right(tp, a, eqp)
             if eqp < b and _bytes_eq(tp + a, nb - a, spec_p, name_l) == 1 {
-                for k in 0..ll { _wr8(op + opos, _rd8(lp + k)); opos += 1 }
+                for k in 0..ll { strata_common.wr_u8(op + opos, strata_common.rd_u8(lp + k)); opos += 1 }
                 replaced = 1
             } else {
-                for k in p..ln_end { _wr8(op + opos, _rd8(tp + k)); opos += 1 }
+                for k in p..ln_end { strata_common.wr_u8(op + opos, strata_common.rd_u8(tp + k)); opos += 1 }
             }
         } else {
-            for k in p..ln_end { _wr8(op + opos, _rd8(tp + k)); opos += 1 }
+            for k in p..ln_end { strata_common.wr_u8(op + opos, strata_common.rd_u8(tp + k)); opos += 1 }
         }
         p = ln_end
     }
     if saw_deps == 0 {
-        if opos > 0 and _rd8(op + opos - 1) != 10 { _wr8(op + opos, 10); opos += 1 }
+        if opos > 0 and strata_common.rd_u8(op + opos - 1) != 10 { strata_common.wr_u8(op + opos, 10); opos += 1 }
         hdr = "\n[dependencies]\n"
-        for k in 0..hdr.len { _wr8(op + opos, hdr[k]); opos += 1 }
-        for k in 0..ll { _wr8(op + opos, _rd8(lp + k)); opos += 1 }
+        for k in 0..hdr.len { strata_common.wr_u8(op + opos, hdr[k]); opos += 1 }
+        for k in 0..ll { strata_common.wr_u8(op + opos, strata_common.rd_u8(lp + k)); opos += 1 }
     } else if replaced == 0 {
-        if opos > 0 and _rd8(op + opos - 1) != 10 { _wr8(op + opos, 10); opos += 1 }
-        for k in 0..ll { _wr8(op + opos, _rd8(lp + k)); opos += 1 }
+        if opos > 0 and strata_common.rd_u8(op + opos - 1) != 10 { strata_common.wr_u8(op + opos, 10); opos += 1 }
+        for k in 0..ll { strata_common.wr_u8(op + opos, strata_common.rd_u8(lp + k)); opos += 1 }
     }
     if _write_file_atomic(_sp_cstr("strata.toml"), op, opos) != 0 { _emit_err(want_json, "add", "Failed to write strata.toml"); return 1 }
     if want_json == 1 {
@@ -1915,25 +1899,25 @@ fn _cmd_remove(argv_ptr: i64, argc: i64) -> i64 {
     opos = 0; p = 0; in_deps = 0; removed = 0
     loop p < tn {
         le = p
-        loop le < tn and _rd8(tp + le) != 10 { le += 1 }
+        loop le < tn and strata_common.rd_u8(tp + le) != 10 { le += 1 }
         ln_end = le
         if le < tn { ln_end = le + 1 }
         a = toml.trim_left(tp, p, le)
         b = toml.trim_right(tp, a, le)
-        if a < b and _rd8(tp + a) == 91 {
+        if a < b and strata_common.rd_u8(tp + a) == 91 {
             if b - a >= 14 and toml.match_lit(tp, a, tn, "[dependencies]") == 1 { in_deps = 1 } else { in_deps = 0 }
-            for k in p..ln_end { _wr8(op + opos, _rd8(tp + k)); opos += 1 }
-        } else if in_deps == 1 and a < b and _rd8(tp + a) != 35 {
+            for k in p..ln_end { strata_common.wr_u8(op + opos, strata_common.rd_u8(tp + k)); opos += 1 }
+        } else if in_deps == 1 and a < b and strata_common.rd_u8(tp + a) != 35 {
             eqp = a
-            loop eqp < b and _rd8(tp + eqp) != 61 { eqp += 1 }
+            loop eqp < b and strata_common.rd_u8(tp + eqp) != 61 { eqp += 1 }
             nb = toml.trim_right(tp, a, eqp)
             if eqp < b and _bytes_eq(tp + a, nb - a, name_p, nl) == 1 {
                 removed = 1
             } else {
-                for k in p..ln_end { _wr8(op + opos, _rd8(tp + k)); opos += 1 }
+                for k in p..ln_end { strata_common.wr_u8(op + opos, strata_common.rd_u8(tp + k)); opos += 1 }
             }
         } else {
-            for k in p..ln_end { _wr8(op + opos, _rd8(tp + k)); opos += 1 }
+            for k in p..ln_end { strata_common.wr_u8(op + opos, strata_common.rd_u8(tp + k)); opos += 1 }
         }
         p = ln_end
     }
@@ -1942,13 +1926,13 @@ fn _cmd_remove(argv_ptr: i64, argc: i64) -> i64 {
     # Remove unpacked folder if present
     dsl = _path_a[0..4096]; dp = sys.slice_ptr(dsl)
     pfx = ".strata/deps/"
-    for i in 0..pfx.len { _wr8(dp + i, pfx[i]) }
+    for i in 0..pfx.len { strata_common.wr_u8(dp + i, pfx[i]) }
     _copy_cstr(dp + pfx.len, name_p, nl, 128)
     if fs.is_dir(dp) == 1 { fs.rm_rf(dp) }
     # Prune matching entry from strata.lock if present (streaming atomic rewrite)
     if _parse_lockfile() > 0 {
         g_toml_len = opos
-        for k in 0..opos { _wr8(tp + k, _rd8(op + k)) }
+        for k in 0..opos { strata_common.wr_u8(tp + k, strata_common.rd_u8(op + k)) }
         _parse_toml()
         lsl = _lock_in[0..65536]; lp = sys.slice_ptr(lsl)
         kept = 0; has_reg = 0
@@ -2035,7 +2019,7 @@ fn _sync_git_dep(di: i64, dpp: i64) -> i64 {
     fs.mkdir_p(_sp_cstr(".strata/deps"), 493)
     dsl = _path_b[0..4096]; dp = sys.slice_ptr(dsl)
     pfx = ".strata/deps/"
-    for i in 0..pfx.len { _wr8(dp + i, pfx[i]) }
+    for i in 0..pfx.len { strata_common.wr_u8(dp + i, pfx[i]) }
     _copy_cstr(dp + pfx.len, ns, nl, 128)
     if fs.is_dir(dp) == 0 {
         g_epool_pos = 0
@@ -2059,7 +2043,7 @@ fn _sync_git_dep(di: i64, dpp: i64) -> i64 {
     rsl = _rrevs[0..4096]; rvp = sys.slice_ptr(rsl) + deps.rrev_off[di]
     gn = _run_cmd_capture(git_p, rvp, 64)
     if gn <= 0 { return -1 }
-    loop gn > 0 and (_rd8(rvp + gn - 1) == 10 or _rd8(rvp + gn - 1) == 13) { gn -= 1 }
+    loop gn > 0 and (strata_common.rd_u8(rvp + gn - 1) == 10 or strata_common.rd_u8(rvp + gn - 1) == 13) { gn -= 1 }
     deps.rrev_len[di] = gn
     hsl = _digests[0..4096]; hp = sys.slice_ptr(hsl) + deps.dig_off[di]
     return _hash_tree(dp, hp)
@@ -2096,10 +2080,10 @@ fn _enqueue_sub_deps(dep_dir_p: i64, parent_di: i64, parent_reg_p: i64, parent_r
     dlen = _cstr_len(dep_dir_p)
     if dlen + 16 >= 4096 { return 0 }
     mp = sys.slice_ptr(_path_a[0..4096])
-    for i in 0..dlen { _wr8(mp + i, _rd8(dep_dir_p + i)) }
+    for i in 0..dlen { strata_common.wr_u8(mp + i, strata_common.rd_u8(dep_dir_p + i)) }
     suf = "/strata.toml"
-    for i in 0..suf.len { _wr8(mp + dlen + i, suf[i]) }
-    _wr8(mp + dlen + suf.len, 0)
+    for i in 0..suf.len { strata_common.wr_u8(mp + dlen + i, suf[i]) }
+    strata_common.wr_u8(mp + dlen + suf.len, 0)
     if fs.is_reg(mp) == 0 { return 0 }
     st_sl = _sub_toml[0..16384]; sp = sys.slice_ptr(st_sl)
     sn = _read_file_into(mp, sp, 16384)
@@ -2108,15 +2092,15 @@ fn _enqueue_sub_deps(dep_dir_p: i64, parent_di: i64, parent_reg_p: i64, parent_r
     pos = 0; sec = 0
     loop pos < sn {
         le = pos
-        loop le < sn and _rd8(sp + le) != 10 { le += 1 }
+        loop le < sn and strata_common.rd_u8(sp + le) != 10 { le += 1 }
         a = toml.trim_left(sp, pos, le)
         b = toml.trim_right(sp, a, le)
-        if a < b and _rd8(sp + a) == 91 {
+        if a < b and strata_common.rd_u8(sp + a) == 91 {
             if b - a >= 14 and toml.match_lit(sp, a, sn, "[dependencies]") == 1 { sec = 2 }
             else { sec = 0 }
-        } else if sec == 2 and a < b and _rd8(sp + a) != 35 {
+        } else if sec == 2 and a < b and strata_common.rd_u8(sp + a) != 35 {
             eqp = a
-            loop eqp < b and _rd8(sp + eqp) != 61 { eqp += 1 }
+            loop eqp < b and strata_common.rd_u8(sp + eqp) != 61 { eqp += 1 }
             if eqp < b {
                 nb = toml.trim_right(sp, a, eqp)
                 sub_np = sp + a; sub_nl = nb - a
@@ -2137,15 +2121,15 @@ fn _enqueue_sub_deps(dep_dir_p: i64, parent_di: i64, parent_reg_p: i64, parent_r
                 if rgs >= 0 { rgl = toml.quoted_end(sp, rgs, b) - rgs } else { rgs = 0 }
                 if ps < 0 and gs < 0 and vs < 0 {
                     qa = toml.trim_left(sp, eqp + 1, b)
-                    if qa < b and _rd8(sp + qa) == 34 { vs = qa + 1 }
+                    if qa < b and strata_common.rd_u8(sp + qa) == 34 { vs = qa + 1 }
                 }
                 sub_kind = -1; val_p = 0; val_l = 0
                 if ps >= 0 {
                     sub_kind = 0; vl0 = toml.quoted_end(sp, ps, b) - ps
-                    if vl0 > 0 and _rd8(sp + ps) != 47 {
+                    if vl0 > 0 and strata_common.rd_u8(sp + ps) != 47 {
                         jp = sys.slice_ptr(_path_c[0..4096])
-                        for k in 0..dlen { _wr8(jp + k, _rd8(dep_dir_p + k)) }
-                        _wr8(jp + dlen, 47)
+                        for k in 0..dlen { strata_common.wr_u8(jp + k, strata_common.rd_u8(dep_dir_p + k)) }
+                        strata_common.wr_u8(jp + dlen, 47)
                         _copy_cstr(jp + dlen + 1, sp + ps, vl0, 3900 - dlen)
                         val_p = jp; val_l = _cstr_len(jp)
                     } else {
@@ -2222,7 +2206,7 @@ fn _sync_or_update(argv_ptr: i64, argc: i64, is_update: i64) -> i64 {
         loop ui < argc {
             uap = atomic.load(argv_ptr + ui * 8)
             if _cstr_eq(uap, "--registry") == 1 or _cstr_eq(uap, "--key-file") == 1 { ui += 1 }
-            else if _rd8(uap) != 45 and upd_target_p == 0 { upd_target_p = uap; upd_target_l = _cstr_len(uap) }
+            else if strata_common.rd_u8(uap) != 45 and upd_target_p == 0 { upd_target_p = uap; upd_target_l = _cstr_len(uap) }
             ui += 1
         }
     }
@@ -2353,12 +2337,12 @@ fn _sync_or_update(argv_ptr: i64, argc: i64, is_update: i64) -> i64 {
 
             cpl = _path_c[0..4096]; cp = sys.slice_ptr(cpl)
             cpos = _copy_cstr(cp, cache_p, cache_len, 900)
-            _wr8(cp + cpos, 47); cpos += 1
-            for k in 0..64 { _wr8(cp + cpos + k, _rd8(res_sha_p + k)) }
+            strata_common.wr_u8(cp + cpos, 47); cpos += 1
+            for k in 0..64 { strata_common.wr_u8(cp + cpos + k, strata_common.rd_u8(res_sha_p + k)) }
             cpos += 64
             ext = ".spkg"
-            for k in 0..ext.len { _wr8(cp + cpos + k, ext[k]) }
-            _wr8(cp + cpos + ext.len, 0)
+            for k in 0..ext.len { strata_common.wr_u8(cp + cpos + k, ext[k]) }
+            strata_common.wr_u8(cp + cpos + ext.len, 0)
 
             need_dl = 1
             if fs.is_reg(cp) == 1 {
@@ -2395,7 +2379,7 @@ fn _sync_or_update(argv_ptr: i64, argc: i64, is_update: i64) -> i64 {
             fs.mkdir_p(_sp_cstr(".strata/deps"), 493)
             dsl = _path_b[0..4096]; dp = sys.slice_ptr(dsl)
             pfx = ".strata/deps/"
-            for k in 0..pfx.len { _wr8(dp + k, pfx[k]) }
+            for k in 0..pfx.len { strata_common.wr_u8(dp + k, pfx[k]) }
             _copy_cstr(dp + pfx.len, ns, nl, 128)
             if fs.is_dir(dp) == 1 { fs.rm_rf(dp) }
             hsl = _digests[0..4096]; hp = sys.slice_ptr(hsl) + deps.dig_off[di]
@@ -2527,7 +2511,7 @@ fn _cmd_list(argv_ptr: i64, argc: i64) -> i64 {
                     if fs.is_dir(dp) == 1 { installed = 1 }
                 } else {
                     pfx = ".strata/deps/"
-                    for k in 0..pfx.len { _wr8(dp + k, pfx[k]) }
+                    for k in 0..pfx.len { strata_common.wr_u8(dp + k, pfx[k]) }
                     _copy_cstr(dp + pfx.len, nm_p, nm_l, 128)
                     if fs.is_dir(dp) == 1 { installed = 1 }
                 }
@@ -2597,7 +2581,7 @@ fn _cmd_cache(argv_ptr: i64, argc: i64) -> i64 {
     sub = _sp_cstr("list")
     if argc >= 3 {
         a2 = atomic.load(argv_ptr + 16)
-        if _rd8(a2) != 45 { sub = a2 }
+        if strata_common.rd_u8(a2) != 45 { sub = a2 }
     }
     clen = _resolve_cache_dir()
     cp = sys.slice_ptr(_cache_dir[0..1024])
@@ -2628,19 +2612,19 @@ fn _cmd_cache(argv_ptr: i64, argc: i64) -> i64 {
             if nr <= 0 { break }
             off = 0
             loop off < nr {
-                reclen = _rd8(dp + off + 16) | (_rd8(dp + off + 17) << 8)
+                reclen = strata_common.rd_u8(dp + off + 16) | (strata_common.rd_u8(dp + off + 17) << 8)
                 if reclen <= 0 { break }
                 np = dp + off + 19; nl = 0
-                loop np + nl < dp + off + reclen and _rd8(np + nl) != 0 { nl += 1 }
+                loop np + nl < dp + off + reclen and strata_common.rd_u8(np + nl) != 0 { nl += 1 }
                 is_spkg = 0
-                if nl > 5 and _rd8(np + nl - 5) == 46 and _rd8(np + nl - 4) == 115 and _rd8(np + nl - 3) == 112 and _rd8(np + nl - 2) == 107 and _rd8(np + nl - 1) == 103 { is_spkg = 1 }
+                if nl > 5 and strata_common.rd_u8(np + nl - 5) == 46 and strata_common.rd_u8(np + nl - 4) == 115 and strata_common.rd_u8(np + nl - 3) == 112 and strata_common.rd_u8(np + nl - 2) == 107 and strata_common.rd_u8(np + nl - 1) == 103 { is_spkg = 1 }
                 is_tmp = 0
                 if is_clean == 1 and _starts_lit(np, nl, ".tmp.") == 1 { is_tmp = 1 }
                 if is_spkg == 1 or is_tmp == 1 {
                     pos = _copy_cstr(fp, cp, clen, 3900)
-                    _wr8(fp + pos, 47); pos += 1
-                    for k in 0..nl { _wr8(fp + pos + k, _rd8(np + k)) }
-                    _wr8(fp + pos + nl, 0)
+                    strata_common.wr_u8(fp + pos, 47); pos += 1
+                    for k in 0..nl { strata_common.wr_u8(fp + pos + k, strata_common.rd_u8(np + k)) }
+                    strata_common.wr_u8(fp + pos + nl, 0)
                     if fs.is_reg(fp) == 1 {
                         sz = fs.file_size(fp)
                         if sz < 0 { sz = 0 }
