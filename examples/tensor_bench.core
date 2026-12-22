@@ -153,6 +153,93 @@ fn bench_mlp_f32(steps: i64) -> i64 {
     return us
 }
 
+fn bench_r50_layers() -> i64 {
+    am = tensor.ctx_mark()
+    v = tensor.from_f64_to_f32(tensor.rand_uniform_2d(1024, 1024, 7, 1.0))
+    b = tensor.to_bf16(v)
+    r = tensor.bf16_to_f32(b)
+    t0 = time.monotonic_ns()
+    for i in 0..10 { b = tensor.to_bf16(v); r = tensor.bf16_to_f32(b) }
+    t1 = time.monotonic_ns()
+    print("BF16_RT 1Mx10: {(t1 - t0) / 1000} us")
+    f = tensor.to_fp16(v)
+    r = tensor.fp16_to_f32(f)
+    t0 = time.monotonic_ns()
+    for i in 0..10 { f = tensor.to_fp16(v); r = tensor.fp16_to_f32(f) }
+    t1 = time.monotonic_ns()
+    print("FP16_RT 1Mx10: {(t1 - t0) / 1000} us")
+    tensor.ctx_reset(am)
+
+    am = tensor.ctx_mark()
+    lx = tensor.from_f64_to_f32(tensor.rand_uniform_2d(512, 768, 13, 1.0))
+    lg = tensor.full_f32_2d(1, 768, 1.0)
+    lb = tensor.zeros_f32_2d(1, 768)
+    ly = tensor.layernorm_f32(lx, lg, lb, 1.0e-5)
+    t0 = time.monotonic_ns()
+    for i in 0..50 { mk = tensor.ctx_mark(); ly = tensor.layernorm_f32(lx, lg, lb, 1.0e-5); tensor.ctx_reset(mk) }
+    t1 = time.monotonic_ns()
+    print("LN 512x768 x50: {(t1 - t0) / 1000} us")
+    tensor.ctx_reset(am)
+
+    am = tensor.ctx_mark()
+    sx = tensor.from_f64_to_f32(tensor.rand_uniform_2d(512, 512, 17, 1.0))
+    sy = tensor.softmax_causal_f32(sx)
+    t0 = time.monotonic_ns()
+    for i in 0..50 { mk = tensor.ctx_mark(); sy = tensor.softmax_causal_f32(sx); tensor.ctx_reset(mk) }
+    t1 = time.monotonic_ns()
+    print("SOFTMAX_CAUSAL 512x512 x50: {(t1 - t0) / 1000} us")
+    tensor.ctx_reset(am)
+
+    am = tensor.ctx_mark()
+    gx = tensor.from_f64_to_f32(tensor.rand_uniform_2d(1024, 1024, 19, 1.0))
+    gy = tensor.gelu_f32(gx)
+    t0 = time.monotonic_ns()
+    for i in 0..20 { mk = tensor.ctx_mark(); gy = tensor.gelu_f32(gx); tensor.ctx_reset(mk) }
+    t1 = time.monotonic_ns()
+    print("GELU 1Mx20: {(t1 - t0) / 1000} us")
+    tensor.ctx_reset(am)
+
+    am = tensor.ctx_mark()
+    cx = tensor.zeros_f32_4d(4, 16, 32, 32)
+    cw = tensor.zeros_f32_4d(32, 16, 3, 3)
+    cb = tensor.full_f32_2d(1, 32, 0.1)
+    for i in 0..(4*16*32*32) { tensor.set_f32(cx, i, f64(i % 13 - 6) * 0.1) }
+    for i in 0..(32*16*9) { tensor.set_f32(cw, i, f64(i % 7 - 3) * 0.05) }
+    cy = tensor.conv2d_f32(cx, cw, cb, 1, 1)
+    t0 = time.monotonic_ns()
+    for i in 0..5 { mk = tensor.ctx_mark(); cy = tensor.conv2d_f32(cx, cw, cb, 1, 1); tensor.ctx_reset(mk) }
+    t1 = time.monotonic_ns()
+    print("CONV2D 4x16x32x32->32 k3 x5: {(t1 - t0) / 1000} us")
+    tensor.ctx_reset(am)
+
+    am = tensor.ctx_mark()
+    seq = 128
+    dim = 256
+    ff = 1024
+    tx = tensor.from_f64_to_f32(tensor.rand_uniform_2d(seq, dim, 101, 0.5))
+    w_arr = tensor.zeros_2d(1, 12)
+    wp = tensor.data_ptr(w_arr)
+    _z = __mem_st64(wp + 0,  tensor.full_f32_2d(1, dim, 1.0))
+    _z = __mem_st64(wp + 8,  tensor.zeros_f32_2d(1, dim))
+    _z = __mem_st64(wp + 16, tensor.from_f64_to_f32(tensor.rand_uniform_2d(dim, dim, 201, 0.1)))
+    _z = __mem_st64(wp + 24, tensor.from_f64_to_f32(tensor.rand_uniform_2d(dim, dim, 202, 0.1)))
+    _z = __mem_st64(wp + 32, tensor.from_f64_to_f32(tensor.rand_uniform_2d(dim, dim, 203, 0.1)))
+    _z = __mem_st64(wp + 40, tensor.from_f64_to_f32(tensor.rand_uniform_2d(dim, dim, 204, 0.1)))
+    _z = __mem_st64(wp + 48, tensor.full_f32_2d(1, dim, 1.0))
+    _z = __mem_st64(wp + 56, tensor.zeros_f32_2d(1, dim))
+    _z = __mem_st64(wp + 64, tensor.from_f64_to_f32(tensor.rand_uniform_2d(dim, ff, 205, 0.1)))
+    _z = __mem_st64(wp + 72, tensor.zeros_f32_2d(1, ff))
+    _z = __mem_st64(wp + 80, tensor.from_f64_to_f32(tensor.rand_uniform_2d(ff, dim, 206, 0.1)))
+    _z = __mem_st64(wp + 88, tensor.zeros_f32_2d(1, dim))
+    ty = tensor.transformer_block_f32(tx, wp, 8, 1)
+    t0 = time.monotonic_ns()
+    for i in 0..10 { mk = tensor.ctx_mark(); ty = tensor.transformer_block_f32(tx, wp, 8, 1); tensor.ctx_reset(mk) }
+    t1 = time.monotonic_ns()
+    print("XFORMER S128_D256_H8 x10: {(t1 - t0) / 1000} us")
+    tensor.ctx_reset(am)
+    return 0
+}
+
 test "tensor bench smoke (small sizes)" {
     ctx = tensor.ctx_new(4 * 1024 * 1024)
     assert(ctx != 0)
@@ -161,7 +248,7 @@ test "tensor bench smoke (small sizes)" {
     tensor.ctx_destroy()
 }
 
-ctx = tensor.ctx_new(64 * 1024 * 1024)
+ctx = tensor.ctx_new(256 * 1024 * 1024)
 print("CPU features: avx2_fma={tensor.has_avx2_fma()} avx512={tensor.has_avx512()}")
 bench_dot(1000000, 20)
 bench_dot_f32(1000000, 20)
@@ -173,6 +260,7 @@ bench_gemm(256, 256, 256, 10, 1)
 bench_gemm(256, 256, 256, 10, 2)
 bench_gemm(512, 512, 512, 3, 1)
 bench_gemm(512, 512, 512, 3, 2)
+bench_gemm(1024, 1024, 1024, 3, 2)
 bench_gemm_f32(64, 64, 64, 100, 1)
 bench_gemm_f32(64, 64, 64, 100, 2)
 bench_gemm_f32(128, 128, 128, 30, 1)
@@ -181,7 +269,10 @@ bench_gemm_f32(256, 256, 256, 10, 1)
 bench_gemm_f32(256, 256, 256, 10, 2)
 bench_gemm_f32(512, 512, 512, 3, 1)
 bench_gemm_f32(512, 512, 512, 3, 2)
+bench_gemm_f32(1024, 1024, 1024, 5, 2)
+bench_gemm_f32(2048, 2048, 2048, 2, 2)
 bench_mlp(500)
 bench_mlp_f32(500)
+bench_r50_layers()
 tensor.ctx_destroy()
 exit(0)

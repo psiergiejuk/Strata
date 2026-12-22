@@ -1,6 +1,7 @@
 //! Comprehensive unit tests, gradient checks, edge-tile GEMM parity, and MLP XOR training for std.tensor
 
 import std.tensor
+import std.sys
 
 @mutate(100)
 fn approx_eq(a: f64, b: f64, tol: f64) -> i64 {
@@ -349,6 +350,197 @@ test "tensor AVX-512 f64 exp + packed f32 kernels & autograd MLP" {
         tensor.ctx_reset(am)
     }
     assert(lossN < loss0 * 0.2)
+    tensor.ctx_destroy()
+}
+
+@tag("std")
+test "tensor R50 bf16/fp16, checkpoint I/O, Conv2D, LayerNorm, Dropout, GELU, Transformer" {
+    ctx = tensor.ctx_new(32 * 1024 * 1024)
+    assert(ctx != 0)
+
+    # 1. bf16 & fp16 packed storage (odd tail n=37)
+    src = tensor.zeros_f32_2d(1, 37)
+    for i in 0..37 { tensor.set_f32(src, i, -3.0 + f64(i) * 0.23) }
+    assert(tensor.storage_bytes(src) == 37 * 4)
+    b16 = tensor.to_bf16(src)
+    assert(tensor.is_bf16(b16) == 1)
+    assert(tensor.storage_bytes(b16) == 37 * 2)
+    back_b = tensor.bf16_to_f32(b16)
+    for i in 0..37 {
+        v = tensor.get_f32(src, i)
+        assert(approx_eq(tensor.get_f32(back_b, i), v, 0.02 * (f64_abs(v) + 0.001)) == 1)
+    }
+    f16 = tensor.to_fp16(src)
+    assert(tensor.is_fp16(f16) == 1)
+    assert(tensor.storage_bytes(f16) == 37 * 2)
+    back_h = tensor.fp16_to_f32(f16)
+    for i in 0..37 {
+        v = tensor.get_f32(src, i)
+        assert(approx_eq(tensor.get_f32(back_h, i), v, 0.002 * (f64_abs(v) + 0.001)) == 1)
+    }
+
+    # 2. Binary weight / checkpoint save & load + corruption check
+    ckpt = "/tmp/strata_r50_test_ckpt.stw"
+    t_f64 = tensor.rand_uniform_2d(4, 5, 77, 1.0)
+    list_buf = tensor.zeros_2d(1, 4)
+    _z = __mem_st64(tensor.data_ptr(list_buf) + 0, t_f64)
+    _z = __mem_st64(tensor.data_ptr(list_buf) + 8, src)
+    _z = __mem_st64(tensor.data_ptr(list_buf) + 16, b16)
+    _z = __mem_st64(tensor.data_ptr(list_buf) + 24, f16)
+    assert(tensor.save_checkpoint(ckpt, tensor.data_ptr(list_buf), 4) == 0)
+    out_buf = tensor.zeros_2d(1, 4)
+    assert(tensor.load_checkpoint(ckpt, tensor.data_ptr(out_buf), 4) == 4)
+    lt0 = __mem_ld64(tensor.data_ptr(out_buf) + 0)
+    lt1 = __mem_ld64(tensor.data_ptr(out_buf) + 8)
+    lt2 = __mem_ld64(tensor.data_ptr(out_buf) + 16)
+    lt3 = __mem_ld64(tensor.data_ptr(out_buf) + 24)
+    assert(approx_eq(tensor.get2(lt0, 3, 4), tensor.get2(t_f64, 3, 4), 1.0e-15) == 1)
+    assert(approx_eq(tensor.get_f32(lt1, 36), tensor.get_f32(src, 36), 1.0e-7) == 1)
+    assert(tensor.is_bf16(lt2) == 1)
+    assert(tensor.is_fp16(lt3) == 1)
+    assert(approx_eq(tensor.get_f32(tensor.bf16_to_f32(lt2), 10), tensor.get_f32(back_b, 10), 1.0e-7) == 1)
+    assert(approx_eq(tensor.get_f32(tensor.fp16_to_f32(lt3), 10), tensor.get_f32(back_h, 10), 1.0e-7) == 1)
+    assert(tensor.save_tensor(src, ckpt) == 0)
+    lt_one = tensor.load_tensor(ckpt)
+    assert(lt_one != 0 and approx_eq(tensor.get_f32(lt_one, 12), tensor.get_f32(src, 12), 1.0e-7) == 1)
+    # Tamper 1 byte -> checksum must reject (-2)!
+    tfd = sys.open(tensor._t_cstr(ckpt), 2, 0)
+    if tfd >= 0 {
+        tb = tensor.zeros_2d(1, 1)
+        sys.lseek(tfd, 32, 0)
+        sys.write(tfd, tensor.data_ptr(tb), 1)
+        sys.close(tfd)
+        assert(tensor.load_tensor(ckpt) == 0)
+    }
+    sys.unlink(tensor._t_cstr(ckpt))
+
+    # 3. Conv2D NCHW im2col + AVX-512 GEMM vs naive 6-loop reference (N=2, Cin=3, H=5, W=6, Co=4, K=3x3, s=1, p=1)
+    cx = tensor.zeros_f32_4d(2, 3, 5, 6)
+    cw = tensor.zeros_f32_4d(4, 3, 3, 3)
+    cb = tensor.full_f32_2d(1, 4, 0.25)
+    for n in 0..2 {
+        for ic in 0..3 {
+            for iy in 0..5 {
+                for ix in 0..6 {
+                    tensor.set4_f32(cx, n, ic, iy, ix, f64((n*7 + ic*5 + iy*3 + ix) % 11 - 5) * 0.2)
+                }
+            }
+        }
+    }
+    for oc in 0..4 {
+        for ic in 0..3 {
+            for ky in 0..3 {
+                for kx in 0..3 {
+                    tensor.set4_f32(cw, oc, ic, ky, kx, f64((oc*11 + ic*7 + ky*3 + kx) % 7 - 3) * 0.1)
+                }
+            }
+        }
+    }
+    cy = tensor.conv2d_f32(cx, cw, cb, 1, 1)
+    for n in 0..2 {
+        for oc in 0..4 {
+            for oy in 0..5 {
+                for ox in 0..6 {
+                    acc = 0.25
+                    for ic in 0..3 {
+                        for ky in 0..3 {
+                            for kx in 0..3 {
+                                iy = oy - 1 + ky
+                                ix = ox - 1 + kx
+                                if iy >= 0 and iy < 5 and ix >= 0 and ix < 6 {
+                                    acc = acc + tensor.get4_f32(cx, n, ic, iy, ix) * tensor.get4_f32(cw, oc, ic, ky, kx)
+                                }
+                            }
+                        }
+                    }
+                    assert(approx_eq(tensor.get4_f32(cy, n, oc, oy, ox), acc, 1.0e-4) == 1)
+                }
+            }
+        }
+    }
+
+    # 4. LayerNorm (rows=2, cols=37 w/ affine), Dropout (eval identity + train mask), GELU, Causal Softmax
+    lx = tensor.from_f64_to_f32(tensor.rand_uniform_2d(2, 37, 91, 2.0))
+    lg = tensor.full_f32_2d(1, 37, 1.0)
+    lb = tensor.zeros_f32_2d(1, 37)
+    ly = tensor.layernorm_f32(lx, lg, lb, 1.0e-5)
+    for r in 0..2 {
+        mu = 0.0
+        for c in 0..37 { mu = mu + tensor.get2_f32(ly, r, c) }
+        mu = mu / 37.0
+        vv = 0.0
+        for c in 0..37 {
+            d = tensor.get2_f32(ly, r, c)
+            vv = vv + d * d
+        }
+        assert(approx_eq(mu, 0.0, 1.0e-4) == 1)
+        assert(approx_eq(vv / 37.0, 1.0, 1.0e-2) == 1)
+    }
+    de = tensor.dropout_f32(lx, 0.5, 0, 42)
+    assert(approx_eq(tensor.get2_f32(de, 1, 20), tensor.get2_f32(lx, 1, 20), 1.0e-6) == 1)
+    dt = tensor.dropout_f32(lx, 0.5, 1, 42)
+    zeros_cnt = 0
+    for i in 0..74 {
+        if tensor.get_f32(dt, i) == 0.0 { zeros_cnt = zeros_cnt + 1 }
+    }
+    assert(zeros_cnt > 10 and zeros_cnt < 64)
+
+    gx = tensor.zeros_f32_2d(1, 5)
+    tensor.set_f32(gx, 0, -2.0)
+    tensor.set_f32(gx, 1, 0.0)
+    tensor.set_f32(gx, 2, 1.0)
+    tensor.set_f32(gx, 3, 2.0)
+    tensor.set_f32(gx, 4, 3.0)
+    gy = tensor.gelu_f32(gx)
+    assert(approx_eq(tensor.get_f32(gy, 0), -0.045402, 1.0e-4) == 1)
+    assert(approx_eq(tensor.get_f32(gy, 1), 0.0, 1.0e-5) == 1)
+    assert(approx_eq(tensor.get_f32(gy, 2), 0.841192, 1.0e-4) == 1)
+    assert(approx_eq(tensor.get_f32(gy, 4), 2.996362, 1.0e-4) == 1)
+
+    smx = tensor.from_f64_to_f32(tensor.rand_uniform_2d(6, 6, 33, 1.0))
+    smc = tensor.softmax_causal_f32(smx)
+    for r in 0..6 {
+        ss = 0.0
+        for c in 0..6 {
+            v = tensor.get2_f32(smc, r, c)
+            if c > r { assert(v == 0.0) }
+            ss = ss + v
+        }
+        assert(approx_eq(ss, 1.0, 1.0e-5) == 1)
+    }
+
+    # 5. Pre-LN Transformer Block (S=16, D=32, H=4, causal=1) — finite outputs & causal invariance!
+    seq = 16
+    dim = 32
+    ff = 128
+    tx = tensor.from_f64_to_f32(tensor.rand_uniform_2d(seq, dim, 101, 0.5))
+    w_arr = tensor.zeros_2d(1, 12)
+    wp = tensor.data_ptr(w_arr)
+    _z = __mem_st64(wp + 0,  tensor.full_f32_2d(1, dim, 1.0))
+    _z = __mem_st64(wp + 8,  tensor.zeros_f32_2d(1, dim))
+    _z = __mem_st64(wp + 16, tensor.from_f64_to_f32(tensor.rand_uniform_2d(dim, dim, 201, 0.2)))
+    _z = __mem_st64(wp + 24, tensor.from_f64_to_f32(tensor.rand_uniform_2d(dim, dim, 202, 0.2)))
+    _z = __mem_st64(wp + 32, tensor.from_f64_to_f32(tensor.rand_uniform_2d(dim, dim, 203, 0.2)))
+    _z = __mem_st64(wp + 40, tensor.from_f64_to_f32(tensor.rand_uniform_2d(dim, dim, 204, 0.2)))
+    _z = __mem_st64(wp + 48, tensor.full_f32_2d(1, dim, 1.0))
+    _z = __mem_st64(wp + 56, tensor.zeros_f32_2d(1, dim))
+    _z = __mem_st64(wp + 64, tensor.from_f64_to_f32(tensor.rand_uniform_2d(dim, ff, 205, 0.2)))
+    _z = __mem_st64(wp + 72, tensor.zeros_f32_2d(1, ff))
+    _z = __mem_st64(wp + 80, tensor.from_f64_to_f32(tensor.rand_uniform_2d(ff, dim, 206, 0.2)))
+    _z = __mem_st64(wp + 88, tensor.zeros_f32_2d(1, dim))
+    ty1 = tensor.transformer_block_f32(tx, wp, 4, 1)
+    # Modify future token (row 10) -> causal property guarantees rows 0..9 stay bit-identical!
+    tx2 = tensor.from_f64_to_f32(tensor.rand_uniform_2d(seq, dim, 101, 0.5))
+    tensor.set2_f32(tx2, 10, 0, tensor.get2_f32(tx2, 10, 0) + 5.0)
+    ty2 = tensor.transformer_block_f32(tx2, wp, 4, 1)
+    for r in 0..10 {
+        for c in 0..dim {
+            assert(approx_eq(tensor.get2_f32(ty1, r, c), tensor.get2_f32(ty2, r, c), 1.0e-5) == 1)
+        }
+    }
+    # Row 10 itself MUST change!
+    diff10 = f64_abs(tensor.get2_f32(ty1, 10, 0) - tensor.get2_f32(ty2, 10, 0))
+    assert(diff10 > 0.1)
     tensor.ctx_destroy()
 }
 
