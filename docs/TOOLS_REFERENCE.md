@@ -1,0 +1,228 @@
+# STRATA Tools & Observability Reference (`0.8.0`)
+
+Complete reference for all **31** native zero-Python CLI commands (plus `project` alias), the **Flight Recorder (`std.log` + `strata log`)**, **DevSystem & Process Control Center (`strata dev`)**, **`strata test`**, **`strata xray` / `ir`**, **`strata verify`**, **`strata fuzz`**, **`strata mutate`**, and **`strata debug`**.
+
+Every command runs natively via `build/strata` (behind `./strata`) and its 8 companion binaries with **zero Python**. Run `./strata features` for machine-readable capabilities.
+
+---
+
+## 1. Quick Command Index
+
+| Category | Commands |
+| --- | --- |
+| **Build, Run & Project** | `build`, `run`, `check`, `new`, `project` (alias), `clean`, `features`, `--version` (`-v`), `--help` (`-h`) |
+| **Testing & Quality** | `test`, `mutate`, `bench`, `fuzz`, `doc` |
+| **Introspection & Debugging** | `xray`, `ir`, `debug`, `repl` |
+| **Logs & DevSystem** | `log` (`tail`), `dev` (`api`, `status`, `project`, `check`, `proc`, `events`, `replay`, `agent`) |
+| **Security & Universal SUEF v1** | `verify`, `sign`, `verify-sig`, `inspect`, `exec` |
+| **Packages** | `fetch`, `sync`, `update`, `add`, `remove`, `list`, `tree`, `cache`, `search`, `pkg` (see [PACKAGES.md](PACKAGES.md)) |
+
+---
+
+## 2. Testing & Mutation (`strata test`, `strata mutate`)
+
+### `strata test`
+```bash
+strata test [file|dir|--all] [--coverage|--cov] [--mutate] [--full] \
+    [--tag T] [--exclude-tag T] [--filter S] [--vulkan] [--json]
+```
+
+| Flag | Behavior |
+| --- | --- |
+| `file` / `dir` / `--all` | Run one `.core` file, a directory tree, or the entire workspace (`73` files / `180` tests passed, `3` skipped in CI baseline) |
+| `--coverage` / `--cov` | Line & branch coverage with deduplicated union across `--all` (reports `0/0 lines (n/a)` / `null` for files with no functions) |
+| `--mutate` | Runs mutation testing via `build/strata-mutate` (honoring `@mutate(N)` annotations) |
+| `--full` | Shorthand for `--coverage --mutate` |
+| `--tag T` | Run only tests annotated with `@tag("T")` (e.g. `--tag gui` for `gui_test` blocks, `--tag std`) |
+| `--exclude-tag T` | Exclude tests matching `@tag("T")` |
+| `--filter S` | Run only tests whose name contains substring `S` |
+| `--vulkan` | Opt into dynamic `libvulkan.so.1` for GPU tests (e.g. `tests/std/test_vulkan.core`) |
+| `--json` | Emit unified `schema_version: "1.0"` JSON report (`tests`, `coverage`, `branches`, `untested_std`, `mutations`) |
+
+- Built-in constructs: `test "name" { ... }`, `gui_test "name" { ... }`, `assert(cond)`, `with mock orig = fake { ... }`, `@skip("reason")`, `@tag("name")`, `@mutate` / `@mutate(N)`. All compile to **0 bytes** in production builds.
+
+### `strata mutate` / `build/strata-mutate`
+```bash
+strata mutate [file] [--json]
+build/strata-mutate <stratac_bin> [--json] [--only-annotated] [--max-mutants N] [--min-score N] <file.core>
+```
+Mutates arithmetic/comparison/logical operators (`+↔-`, `*↔/`, `and↔or`, comparisons), recompiles with `<stratac_bin> --test`, and executes each mutant with `WNOHANG` + `SIGKILL` timeout protection. `--only-annotated` restricts mutation to `@mutate` functions (used internally by `strata test --mutate`).
+
+---
+
+## 3. Flight Recorder & Logs (`std.log` + `--log-*` + `strata log`)
+
+`std.log` is a zero-`libc`, zero-heap, thread-safe structured logger with an optional shared `mmap(MAP_SHARED)` Flight Recorder ring buffer (**0 bytes** when `std.log` is not imported).
+
+### Compile-Time Log Flags (`strata build` / `strata run` / `stratac`)
+| Flag | Values / Default |
+| --- | --- |
+| `--log-path=<sink>` | `stderr`, `fd:N`, `unix:/dev/log`, `/dev/shm/app.ring` (shared `mmap` ring), or `/path/app.log` |
+| `--log-level=<lvl>` | `debug` \| `info` \| `warn` \| `error` \| `off` |
+| `--log-cmd=<lvl>` | Minimum level for command logs (`debug` \| `info` \| `warn` \| `error` \| `off`) |
+| `--log-size=<sz>` | Ring size, e.g. `16k` \| `64k` (default `65536`) \| `256k` \| `1m` |
+| `--log-format=<fmt>` | `json` (default JSONL) \| `text` \| `syslog` (`<PRI>` + JSONL for `systemd-journald`) |
+
+### `strata log tail`
+```bash
+strata log tail [--text] [--last=N] [--once] <file.ring>
+```
+| Flag | Behavior |
+| --- | --- |
+| `--text` | Human-readable `[INFO]  ...` lines instead of JSONL |
+| `--last=N` | Start reading from the last `N` retained records |
+| `--once` | Dump currently retained records and exit (acts as ring dump) |
+
+*(If the producer wraps around before the reader catches up, `strata log tail` emits a `ring_dropped` warning record.)*
+
+### `STR_LOG1` Ring Binary Layout
+- **64-byte cache-line-aligned header:** `+0` magic `0x31474F4C5F525453` (`"STR_LOG1"`), `+8` version (`1`), `+16` `slot_count` (power of 2), `+24` `slot_size` (`128`), `+32` monotonic atomic `write_seq`, `+40..63` reserved (`0`).
+- **128-byte record:** `+0` `ts_ms`, `+8` `level` (`0=DEBUG, 1=INFO, 2=WARN, 3=ERROR, 4=OFF`), `+16` `has_val` (`0|1`), `+24` `val` (`i64`), `+32` `msg_len` (`0..88`), `+40` UTF-8 message payload (`88` B max).
+
+### Example
+```bash
+./strata build --log-path=/tmp/app.ring --log-level=debug --log-size=64k --log-format=json app.core -o app
+./app &
+./strata log tail --last=20 /tmp/app.ring
+./strata log tail --text --once /tmp/app.ring
+```
+
+---
+
+## 4. DevSystem & Process Control Center (`strata dev`)
+
+`strata dev` is the native zero-Python inspection, diagnostics, telemetry (`STR_DEV1` ring), replay, agent-tool, and supervised process-control interface.
+
+### Endpoints (`strata dev api`)
+| Command | Purpose |
+| --- | --- |
+| `strata dev api` | Emit JSON catalog of all 7 `strata.dev` endpoints and `dev proc` operations |
+| `strata dev status [file] [--json]` | Project status (`engine: "native"`, `imports_std_log`, `std_dev_ring: true`) |
+| `strata dev project [file] [--json]` | Symbol index for project / entry `.core` file |
+| `strata dev check [file] [--json]` | Structured diagnostics JSON with layer, line/column, and suggestions |
+| `strata dev proc <op> ...` | Process Control Center (11 ops below; sessions stored in `/tmp/strata-dev-sessions/*.ses`) |
+| `strata dev events [--last=N] [--limit=N] [--type=T] [--json] <file.dev>` | Read `STR_DEV1` telemetry ring events (default `--limit=50`, max `500`) |
+| `strata dev replay [--seek=N] [--limit=N] [--json] <file.dev>` | Inspect/seek checkpoint events (kind `8`) in a `STR_DEV1` ring |
+| `strata dev agent [--tool=T] [--seek=N] [--last=N] [--limit=N] [--type=T] <file.dev>` | Agent-scoped read/diagnose tools (`list` [default], `summary`, `events`, `checkpoints`, `seek`) |
+
+### `strata dev proc` — All 11 Operations
+```bash
+strata dev proc list
+strata dev proc start <bin> [--session ID] [--prev BIN] [--profile control|observe] [--json]
+strata dev proc attach <pid> [--session ID] [--profile observe|control] [--json]
+strata dev proc status <session> [--json]
+strata dev proc pause <session> [--json]      # SIGSTOP (19)
+strata dev proc resume <session> [--json]     # SIGCONT (18)
+strata dev proc stop <session> [--json]       # SIGTERM (15)
+strata dev proc kill <session> [--json]       # SIGKILL (9)
+strata dev proc restart <session> [--last-build] [--json]
+strata dev proc detach <session> [--json]
+strata dev proc dump <session> [--json]
+```
+- **Safety:** `attach` verifies PID start ticks and refuses non-dumpable targets (`--protect` / `PR_SET_DUMPABLE=0` → `E_PROD_BINARY`). Sessions attached with `--profile observe` block mutating signals (`E_FORBIDDEN_PROFILE`). Subsequent ops always take `<session>`, never a raw PID.
+- **Error codes:** `E_BAD_ARGS`, `E_BAD_PID`, `E_BAD_SESSION`, `E_NO_SESSION`, `E_NO_PROCESS`, `E_PROD_BINARY`, `E_FORBIDDEN_PROFILE`, `E_EXITED`, `E_BAD_OP`, `E_KILL_FAILED`.
+
+### `STR_DEV1` Event Types (`--type=T`)
+`program.start` (1), `program.exit` (2), `function.enter` (3), `function.exit` (4), `variable.write` (5), `branch.taken` (6), `log.emit` (7), `checkpoint` (8), `error.raise` (9), `memory.alloc` (10), `memory.free` (11).
+
+---
+
+## 5. Compiler Introspection (`strata xray`, `strata ir`, `strata check`)
+
+### `strata xray` & `strata ir`
+```bash
+strata xray [file] [--layer core4|core3|core2|core1|core0] [--json]
+strata ir   [file] [--layer core4|core3|core2|core1|core0]
+```
+- `strata xray` outputs human-readable layer metrics (or JSON with `--json`): function/table/buffer/struct counts, AVX2 `simd_vectorized` & `simd_diagnostics`, `.text`/`.rodata`/`.rwdata` byte sizes, total W^X ELF64 size, **`stack_max_bytes`**, `stack_unbounded`, `seccomp_enabled`, `recursive_functions`, **`capabilities`**, and **reachable syscall numbers** (plus static error-flow diagnostics).
+- `strata ir` emits the structured JSON IR/layer report directly.
+
+### `strata check`
+```bash
+strata check [file] [--warn-unused] [--stack-budget N] [--json]
+```
+Type-checks, validates effects/contracts, checks unused imports (`--warn-unused`), and enforces static stack budget (`--stack-budget N`) without writing a binary.
+
+---
+
+## 6. Security Policy, Fuzzing & Integrity (`strata verify`, `fuzz`, `sign`, `inspect`, `exec`)
+
+### `strata verify`
+```bash
+strata verify [file|bin|suef] [--max-stack N] [--allow-caps C] [--require-seccomp] [--json]
+```
+Verifies W^X (zero `RWX` segments), reproducible SHA-256 (for `.core` sources), and `STRACAP\x01` policy on compiled ELF64 or SUEF v1 bundles:
+- **`--max-stack N`** — fails if `stack_max_bytes > N` (`stack_max_bytes exceeds --max-stack`).
+- **`--allow-caps C`** — comma-separated allowlist; valid capability names: **`io`, `mem`, `fs`, `net`, `proc`, `time`, `none`** (`capabilities exceed --allow-caps`).
+- **`--require-seccomp`** — requires seccomp flag in `STRACAP` (`seccomp filter required (--require-seccomp)`).
+
+### `strata fuzz`
+```bash
+strata fuzz <file> --fn <name> [--iters N] [--seed S] [--max-len L] [--out-crash P] [--json]
+```
+Generates and runs a coverage-guided fuzz harness calling `<name>` (`--fn` is **required**). Default crash artifact path: `/tmp/strata_fuzz_crash.bin`. JSON output reports `crash`, `execs`, `corpus`, `cov_probes` (plus `len`, `sig`, `exit_code` on crash).
+
+### `strata sign` / `strata verify-sig`
+```bash
+strata sign <binary> [key]
+strata verify-sig <binary> [key]
+```
+Computes/verifies symmetric **HMAC-SHA256** (RFC 4231) detached signatures for trusted CI pipelines sharing a secret key (not asymmetric Ed25519 signing).
+
+### `strata inspect` / `strata exec`
+```bash
+strata inspect <suef_binary> [--json]
+strata exec <suef_binary> [args...]
+```
+Inspects SUEF v1 outer PE32+ / slice SHA-256 / W^X / `STRACAP` metadata, or executes the embedded Linux ELF64 slice in RAM via `memfd_create` + `execveat`.
+
+---
+
+## 7. Interactive Debugger, Docs, Benchmarks & REPL
+
+### `strata debug` (`build/strata-debug`)
+```bash
+strata debug [file.core]
+```
+Zero-`libc` interactive source-level debugger supporting functions with recursion, `if/else`, `loop`, `return`, `print`, `exit`, and `i64` expressions:
+
+| Command | Alias | Action |
+| --- | --- | --- |
+| `b <line>` | `break <line>` | Set breakpoint at source line |
+| `c` | `continue` | Continue until next breakpoint or exit |
+| `s` / `n` | `step` / `next` | Execute one step / line |
+| `bt` | `backtrace` | Print call stack |
+| `vars` | `locals` | Show variables in current frame |
+| `p <var>` | `print <var>` | Inspect variable value |
+| `q` | `quit` | Exit debugger |
+
+*(For compiled ELF64 machine-level debugging, build with `-g` to emit `.symtab`/`.strtab`/`.shstrtab` for `gdb`/`nm`/`readelf`, bounds checks, `0xDD` scope-arena poisoning, and Error Return Trace.)*
+
+### `strata doc`, `strata bench`, `strata repl`
+- **`strata doc [file] [-o out.md]`** — extracts `///` and `//!` doc-comments into Markdown.
+- **`strata bench [file] [--json]`** — compiles with `--bench` and runs built-in benchmark blocks.
+- **`strata repl [file]`** — native Linux `x86_64` in-memory W^X JIT **REPL v3** (`:help`, `:vars`, `:fns`, `:disasm`, `:load <file>`, `:reset`, `exit`; trampoline redefinition, `1024`-frame recursion guard, `div`/`mod`-by-zero recovery, rollback on error).
+
+---
+
+## 8. Build, Run & Project Flags Summary
+
+```bash
+strata build [file] [-o out] [--target T] [--profile P] [--icon app.ico] \
+    [--protect] [--emit-seccomp] [--stack-budget N] [--vulkan] [-g] [--log-*] [--json]
+strata run [file] [--protect] [--emit-seccomp] [--stack-budget N] [--vulkan] [-g] [--log-*] [--json]
+strata new <dir> [--json]
+strata project [--json]
+strata clean [--json]
+strata features
+```
+Targets (`--target`): `linux-x86_64` | `windows-x86_64` | `universal-x86_64` | `linux-arm64` (experimental) | `all`. Optional suffix `-debug`/`-release`/`-hardened`.
+
+---
+
+## 9. Known Minor CLI Help Discrepancies (`0.8.0`)
+
+- `strata --help` prints `repl (JIT v2: ...)` even though the compiler ships **REPL v3**.
+- `strata dev --help` exits with `error: unknown command or missing source file` instead of usage; run **`strata dev api`** to list endpoints.
+- `strata log` provides `tail` only (there is no `strata log dump` subcommand — use `strata log tail --once <file.ring>`).
+- `build/strata-mutate --help` omits `--only-annotated` from its usage line, though the flag is implemented.
