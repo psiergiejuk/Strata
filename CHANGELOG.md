@@ -1,7 +1,12 @@
 # Changelog
 
-## Unreleased — Rounds 23–43 (Post-v0.8.0 Native Toolchain, REPL v2, ARM64 Backend, Zero-Heap Ergonomics, Core 4/5, Refactor & Docs)
+## Unreleased — Rounds 23–45 (Post-v0.8.0 Native Toolchain, REPL v2, ARM64 Backend, Zero-Heap Ergonomics, Core 4/5, Nominal Handles, Refactor & Docs)
 
+- **Round 45 — Ergonomics & zero-cost safety (`f3f57d0`):**
+  - Added zero-cost module-scoped nominal handle types (`type Name = i64`) in `compiler/src/` and adopted them across `std/{arena,list,flist,strlist,strbuf,dict}.core` (`Arena`, `List`, `FList`, `StrList`, `StrBuf`, `Dict`); statically checked at calls, returns, assignments, `scope`, and `for ... in` (`0` literal remains valid).
+  - Added debug-mode (`-g`) `0xDD` arena payload poisoning on `scope` exit (including `break`, 0 B overhead under `--release`) and compile-time warnings when a scope-backed `[]u8` slice escapes via `return` or outer variable assignment.
+  - Upgraded `print("{expr}")` and `fmt(...)` interpolation to support `f64`, `[]u8` returns, calls with string literals, comparisons, and bitwise operators (preserving JSON braces `{"k":1}`), and added single-line `struct` parsing.
+  - Added `scripts/test.sh` group **`[22/22]`** and synced `strata features`, `AGENTS.md`, `skills/strata/SKILL.md`, and `docs/CORE4_CORE5.md`.
 - **Round 43 — Docs & agent skill sync:**
   - Synced `skills/strata/SKILL.md` with live `0.8.0` capabilities (`22` commands, `36` `std.*` modules, Core 4/5 collections/`for ... in`/`scope`/UFCS/top-level `?`, `fmt`, multi-pattern `match`, experimental `linux-arm64`, syntax traps; removed obsolete `for x in collection` prohibition).
   - Fixed both broken `../compiler/stratac.core` links, `~86 KB` size, and `build/stratac_all.core` instructions in `docs/TUTORIAL.md`, and added Section 24 linking `docs/CORE4_CORE5.md`.
