@@ -1,0 +1,264 @@
+#!/bin/sh
+# STRATA Golden Rules Gate (zero-Python pure POSIX sh + awk + grep + readelf).
+# Enforces non-negotiable architectural, security, hygiene, and anti-monster invariants.
+set -eu
+
+ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+cd "$ROOT"
+
+FAIL=0
+fail() {
+    printf 'GOLDEN FAIL: %s\n' "$1" >&2
+    FAIL=1
+}
+pass() {
+    printf '  [OK] %s\n' "$1"
+}
+
+echo "=== STRATA Golden Rules Gate ==="
+
+# ---------------------------------------------------------------------------
+# G1) Zero Python runtime/fallback in toolchain, Makefile, CI, scripts, std
+# ---------------------------------------------------------------------------
+PY_HITS="$(
+    grep -rnE '(^|[;&|[:space:]])python3?([[:space:]]|$)' \
+        Makefile strata scripts/*.sh .github/workflows/*.yml \
+        compiler/src/*.core tools/*.core std/*.core 2>/dev/null \
+    | grep -vE ':[0-9]+:[[:space:]]*(#|//)' \
+    | grep -vE 'scripts/check_golden\.sh:' \
+    || true
+)"
+if [ -n "$PY_HITS" ]; then
+    printf '%s\n' "$PY_HITS" >&2
+    fail "G1: Python invocation found in runtime/CI/scripts/toolchain"
+else
+    pass "G1: zero Python invocations in runtime, Makefile, CI, scripts, compiler, tools, std"
+fi
+
+# ---------------------------------------------------------------------------
+# G2) Zero libc (no PT_INTERP, no PT_DYNAMIC) & Unconditional W^X (no RWE/RWX)
+#     on all 9 built toolchain binaries + a fresh default user binary
+# ---------------------------------------------------------------------------
+BINS="strata stratac strata-exec strata-pack strata-doc strata-mutate strata-fetch strata-pkg strata-debug"
+BIN_COUNT=0
+for b in $BINS; do
+    BIN_PATH="$ROOT/build/$b"
+    if [ ! -x "$BIN_PATH" ]; then
+        fail "G2: missing built binary build/$b (run 'make bootstrap')"
+        continue
+    fi
+    BIN_COUNT=$((BIN_COUNT + 1))
+    PH="$(readelf -lW "$BIN_PATH" 2>/dev/null || true)"
+    if [ -z "$PH" ]; then
+        fail "G2: readelf failed on build/$b"
+        continue
+    fi
+    if printf '%s\n' "$PH" | grep -qE '^[[:space:]]*(INTERP|DYNAMIC)[[:space:]]'; then
+        fail "G2: build/$b is dynamically linked (PT_INTERP/PT_DYNAMIC forbidden)"
+    fi
+    if printf '%s\n' "$PH" | grep -qE '^[[:space:]]*LOAD[[:space:]].*[[:space:]]RWE[[:space:]]'; then
+        fail "G2: build/$b violates W^X (RWE/RWX PT_LOAD segment found)"
+    fi
+done
+TMPG="$(mktemp -d)"
+trap 'rm -rf "$TMPG"' EXIT
+"$ROOT/build/strata" build "$ROOT/examples/exit42.core" -o "$TMPG/exit42" >/dev/null 2>&1 || fail "G2: failed to build examples/exit42.core"
+if [ -x "$TMPG/exit42" ]; then
+    UPH="$(readelf -lW "$TMPG/exit42" 2>/dev/null || true)"
+    if printf '%s\n' "$UPH" | grep -qE '^[[:space:]]*(INTERP|DYNAMIC)[[:space:]]'; then
+        fail "G2: default user binary exit42 is not static zero-libc"
+    fi
+    if printf '%s\n' "$UPH" | grep -qE '^[[:space:]]*LOAD[[:space:]].*[[:space:]]RWE[[:space:]]'; then
+        fail "G2: default user binary exit42 violates W^X"
+    fi
+fi
+if [ "$FAIL" -eq 0 ]; then
+    pass "G2: all $BIN_COUNT toolchain binaries + user ELF64 are static zero-libc and strictly W^X"
+fi
+
+# ---------------------------------------------------------------------------
+# G3) `strata features` JSON matches std/*.core on disk (no drift/dupes)
+# ---------------------------------------------------------------------------
+FEAT="$("$ROOT/build/strata" features)"
+STD_DISK="$(ls -1 "$ROOT"/std/*.core | wc -l | tr -d ' ')"
+STD_JSON="$(printf '%s\n' "$FEAT" | grep -cE '"std\.[a-z0-9_]+"' | tr -d ' ')"
+if [ "$STD_DISK" != "$STD_JSON" ]; then
+    fail "G3: std/*.core count ($STD_DISK) != features stdlib count ($STD_JSON)"
+else
+    DUP_STD="$(printf '%s\n' "$FEAT" | grep -oE '"std\.[a-z0-9_]+"' | sort | uniq -d || true)"
+    if [ -n "$DUP_STD" ]; then
+        fail "G3: duplicate stdlib entries in features: $DUP_STD"
+    else
+        for f in "$ROOT"/std/*.core; do
+            m="$(basename "$f" .core)"
+            if ! printf '%s\n' "$FEAT" | grep -q "\"std\.$m\""; then
+                fail "G3: std/$m.core missing from './strata features'"
+            fi
+        done
+        pass "G3: features JSON matches all $STD_DISK std/*.core modules with 0 duplicates"
+    fi
+fi
+DUP_CMD="$(printf '%s\n' "$FEAT" | awk '/"commands": \[/{flag=1; next} /\]/{flag=0} flag{print}' | grep -oE '"[a-z0-9_-]+"' | sort | uniq -d || true)"
+if [ -n "$DUP_CMD" ]; then
+    fail "G3: duplicate commands in features JSON: $DUP_CMD"
+fi
+
+# ---------------------------------------------------------------------------
+# G4) No forbidden implicit heap / C FFI calls in std/*.core
+# ---------------------------------------------------------------------------
+STD_BAD="$(
+    grep -rnE 'extern[[:space:]]+"C"|\bmalloc[[:space:]]*\(|\bfree[[:space:]]*\(' std/*.core 2>/dev/null \
+    | grep -vE ':[0-9]+:[[:space:]]*(#|//)' \
+    || true
+)"
+if [ -n "$STD_BAD" ]; then
+    printf '%s\n' "$STD_BAD" >&2
+    fail "G4: forbidden extern \"C\" / malloc / free found in std/"
+else
+    pass "G4: std/ is free of extern \"C\", malloc(), and free()"
+fi
+
+# ---------------------------------------------------------------------------
+# G5) Anti-Monster Ratchet (files & functions cannot silently bloat)
+#     New files <= 1500 lines; new functions <= 320 lines.
+#     Legacy exceptions are strictly ratcheted (lower them when refactoring).
+# ---------------------------------------------------------------------------
+awk '
+function file_limit(p) {
+    if (p == "tools/strata_cli.core") return 4800
+    if (p == "compiler/src/40_stmt_fn.core") return 4620
+    if (p == "compiler/src/30_symbols_expr.core") return 2850
+    if (p == "tools/strata_pkg.core") return 2700
+    if (p == "std/tensor.core") return 2700
+    if (p == "std/ui.core") return 1730
+    if (p == "compiler/src/60_repl.core") return 1520
+    return 1500
+}
+function fn_limit(name) {
+    if (name == "try_emit_simd_intrinsic") return 1465
+    if (name == "parse_primary") return 1270
+    if (name == "parse_stmt") return 1190
+    return 320
+}
+function count_braces(s,   t, o, c) {
+    sub(/#.*/, "", s)
+    t = s; o = gsub(/\{/, "{", t)
+    t = s; c = gsub(/\}/, "}", t)
+    return o - c
+}
+BEGIN { bad = 0 }
+FNR == 1 {
+    if (prev_file != "") {
+        lim = file_limit(prev_file)
+        if (prev_lines > lim) {
+            printf "GOLDEN FAIL: G5 file bloat: %s has %d lines (ratchet limit %d)\n", prev_file, prev_lines, lim > "/dev/stderr"
+            bad = 1
+        }
+    }
+    prev_file = FILENAME
+    prev_lines = 0
+    in_fn = 0
+    depth = 0
+    started = 0
+}
+{
+    prev_lines = FNR
+    line = $0
+    stripped = line
+    sub(/^[[:space:]]+/, "", stripped)
+    code = line
+    sub(/#.*/, "", code)
+    if (!in_fn) {
+        if (stripped ~ /^(pub[[:space:]]+|core1[[:space:]]+)?fn[[:space:]]+[A-Za-z0-9_.]+\(/ && code !~ /\)[[:space:]]*(->[[:space:]]*[^={]+)?=/) {
+            nm = stripped
+            sub(/^(pub[[:space:]]+|core1[[:space:]]+)?fn[[:space:]]+/, "", nm)
+            sub(/\(.*/, "", nm)
+            in_fn = 1
+            fn_name = nm
+            fn_start = FNR
+            depth = count_braces(line)
+            started = (code ~ /\{/)
+            if (started && depth <= 0) in_fn = 0
+        }
+    } else {
+        if (code ~ /\{/) started = 1
+        depth += count_braces(line)
+        if (started && depth <= 0) {
+            flen = FNR - fn_start + 1
+            flim = fn_limit(fn_name)
+            if (flen > flim) {
+                printf "GOLDEN FAIL: G5 function bloat: %s:%d %s() has %d lines (ratchet limit %d)\n", FILENAME, fn_start, fn_name, flen, flim > "/dev/stderr"
+                bad = 1
+            }
+            in_fn = 0
+        }
+    }
+}
+END {
+    if (prev_file != "") {
+        lim = file_limit(prev_file)
+        if (prev_lines > lim) {
+            printf "GOLDEN FAIL: G5 file bloat: %s has %d lines (ratchet limit %d)\n", prev_file, prev_lines, lim > "/dev/stderr"
+            bad = 1
+        }
+    }
+    exit bad
+}
+' compiler/src/*.core tools/*.core std/*.core || FAIL=1
+if [ "$FAIL" -eq 0 ]; then
+    pass "G5: all files and functions respect anti-monster ratchet limits"
+fi
+
+# ---------------------------------------------------------------------------
+# G6) No re-implemented raw byte helpers in tools/ & no stray sdup_report.json
+# ---------------------------------------------------------------------------
+RAW_DUP="$(grep -rnE '^(pub[[:space:]]+)?fn[[:space:]]+_?(rd8|wr8)[[:space:]]*\(' tools/*.core 2>/dev/null || true)"
+if [ -n "$RAW_DUP" ]; then
+    printf '%s\n' "$RAW_DUP" >&2
+    fail "G6: duplicated _rd8/_wr8 helper in tools/ (use strata_common.rd_u8/wr_u8)"
+else
+    pass "G6: tools/ reuses strata_common.rd_u8/wr_u8 (no raw _rd8/_wr8 clones)"
+fi
+if [ -e "$ROOT/sdup_report.json" ]; then
+    fail "G6: stray sdup_report.json left in repo root"
+fi
+
+# ---------------------------------------------------------------------------
+# G7) Binary & asset size budgets
+# ---------------------------------------------------------------------------
+check_max_kb() {
+    f="$1"
+    max_kb="$2"
+    sz_b="$(wc -c < "$f" | tr -d ' ')"
+    sz_kb=$(( (sz_b + 1023) / 1024 ))
+    if [ "$sz_kb" -gt "$max_kb" ]; then
+        fail "G7: $f is ${sz_kb} KB (budget <= ${max_kb} KB)"
+    fi
+}
+check_max_kb "$ROOT/build/stratac" 520
+check_max_kb "$ROOT/build/strata" 320
+check_max_kb "$ROOT/build/strata-pkg" 300
+if [ -f "$ROOT/docs/assets/logo.png" ]; then
+    check_max_kb "$ROOT/docs/assets/logo.png" 150
+fi
+if [ "$FAIL" -eq 0 ]; then
+    pass "G7: binary and asset size budgets respected (stratac<=520K, strata<=320K, strata-pkg<=300K, logo<=150K)"
+fi
+
+# ---------------------------------------------------------------------------
+# G8) Doc internal link check (docs/*.md referenced from README.md & AGENTS.md)
+# ---------------------------------------------------------------------------
+for doc in $(grep -ohE 'docs/[A-Za-z0-9_/-]+\.md' README.md AGENTS.md 2>/dev/null | sort -u); do
+    if [ ! -f "$ROOT/$doc" ]; then
+        fail "G8: broken doc link '$doc' in README.md/AGENTS.md"
+    fi
+done
+if [ "$FAIL" -eq 0 ]; then
+    pass "G8: all docs/*.md links in README.md and AGENTS.md resolve"
+fi
+
+if [ "$FAIL" -ne 0 ]; then
+    echo "=== GOLDEN RULES FAILED ===" >&2
+    exit 1
+fi
+echo "=== GOLDEN RULES PASSED (8/8) ==="
