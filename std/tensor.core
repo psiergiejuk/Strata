@@ -16,6 +16,7 @@ import std.sys
 # Tensor header: 14 x i64 = 112 bytes
 const T_HDR_BYTES = 112
 const T_MAGIC = 6072245709357191217
+const T_MAGIC_F32 = 6072245709357191218
 
 const T_OFF_MAGIC = 0
 const T_OFF_NDIM = 8
@@ -51,8 +52,12 @@ const OP_LOG = 11
 const OP_TANH = 12
 const OP_MSE = 13
 const OP_LINEAR_RELU = 14
+const OP_F32_MATMUL = 20
+const OP_F32_ADD_BIAS = 21
+const OP_F32_LINEAR_RELU = 22
+const OP_F32_SOFTMAX_CE = 23
 
-# Elementwise kernel opcodes (__f64_ewise)
+# Elementwise kernel opcodes (__f64_ewise / __f64_ewise_avx512 / __f32_ewise_avx512)
 const EW_ADD = 0
 const EW_SUB = 1
 const EW_MUL = 2
@@ -61,16 +66,22 @@ const EW_RELU = 4
 const EW_RELU_BWD = 5
 const EW_SCALE = 6
 const EW_AXPY = 7
+const EW_ZERO = 8
+const EW_EXP = 9
 
-# Thread job descriptor buffers (80 bytes each: c, a, b, r0, r1, n, k, a_rs, a_ks, mode)
-buf _tjob0[80]
-buf _tjob1[80]
-buf _tjob_aux[80]
+# Thread job descriptor buffers (96 bytes: c, a, b, r0, r1, n, k, a_rs, a_ks, mode, pack_b_ptr)
+buf _tjob0[96]
+buf _tjob1[96]
+buf _tjob_aux[96]
+
+# Packed B scratch buffers in .bss (256 KiB per thread, zero disk bloat, race-free!)
+buf _pack_b0[262144]
+buf _pack_b1[262144]
 
 # Module-level state (single active context, zero-malloc)
-buf _tctx[72]
-# _tctx[0] = arena handle
-# _tctx[8] = tape buffer ptr
+buf _tctx[80]
+# _tctx[0]  = arena handle
+# _tctx[8]  = tape buffer ptr
 # _tctx[16] = tape_len
 # _tctx[24] = num_threads (1 or 2)
 # _tctx[32] = no_grad flag (0 or 1)
@@ -78,13 +89,14 @@ buf _tctx[72]
 # _tctx[48] = param_cnt
 # _tctx[56] = prng state
 # _tctx[64] = has_avx2_fma (cached once at ctx_new!)
+# _tctx[72] = has_avx512   (cached once at ctx_new!)
 
 fn _ctx_get(off: i64) -> i64 {
-    return __mem_ld64(sys.slice_ptr(_tctx[0..72]) + off)
+    return __mem_ld64(sys.slice_ptr(_tctx[0..80]) + off)
 }
 
 fn _ctx_set(off: i64, val: i64) -> i64 {
-    return __mem_st64(sys.slice_ptr(_tctx[0..72]) + off, val)
+    return __mem_st64(sys.slice_ptr(_tctx[0..80]) + off, val)
 }
 
 fn _rd(base: i64, off: i64) -> i64 {
@@ -95,16 +107,52 @@ fn _wr(base: i64, off: i64, val: i64) -> i64 {
     return __mem_st64(base + off, val)
 }
 
-# Fast non-atomic zero fill (zero mfence overhead!)
+fn _ld32(ptr: i64, idx: i64) -> f64 {
+    return __f32_get_at(ptr, idx)
+}
+
+fn _st32(ptr: i64, idx: i64, bits: i64) -> i64 {
+    return __f32_set_at(ptr, idx, bits)
+}
+
+fn _to32(dst: i64, src: i64, n: i64) -> i64 {
+    if _ctx_get(72) != 0 {
+        return __f64_to_f32(dst, src, n)
+    }
+    for i in 0..n {
+        _z = _st32(dst, i, _rd(src, i * 8))
+    }
+    return 0
+}
+
+fn _to64(dst: i64, src: i64, n: i64) -> i64 {
+    if _ctx_get(72) != 0 {
+        return __f32_to_f64(dst, src, n)
+    }
+    for i in 0..n {
+        _z = _wr(dst, i * 8, f64_bits(_ld32(src, i)))
+    }
+    return 0
+}
+
+# Fast non-atomic zero fill (AVX-512 64B/iter when available, zero mfence!)
 fn _zero_words(ptr: i64, count: i64) -> i64 {
+    if count <= 0 { return 0 }
+    if _ctx_get(72) != 0 {
+        _z = _ewise(EW_ZERO, ptr, 0, 0, count)
+        return 0
+    }
     for i in 0..count {
         _z = __mem_st64(ptr + i * 8, 0)
     }
     return 0
 }
 
-# Single wrapper emits __f64_gemm_tile machine code ONCE in .text (with scalar fallback when no AVX2+FMA)
+# Single wrapper emits __f64_gemm_avx512 / __f64_gemm_tile ONCE in .text (with scalar fallback)
 fn _gemm_tile_exec(job: i64) -> i64 {
+    if _ctx_get(72) != 0 {
+        return __f64_gemm_avx512(job)
+    }
     if _ctx_get(64) != 0 {
         return __f64_gemm_tile(job)
     }
@@ -139,10 +187,59 @@ fn _gemm_tile_exec(job: i64) -> i64 {
     return 0
 }
 
-# Single wrapper emits __f64_ewise machine code ONCE in .text (with scalar fallback when no AVX2+FMA)
+# Single wrapper emits __f32_gemm_avx512 ONCE in .text (with scalar fallback)
+fn _gemm_f32_exec(job: i64) -> i64 {
+    if _ctx_get(72) != 0 {
+        return __f32_gemm_avx512(job)
+    }
+    cp = _rd(job, 0)
+    ap = _rd(job, 8)
+    bp = _rd(job, 16)
+    r0 = _rd(job, 24)
+    r1 = _rd(job, 32)
+    n = _rd(job, 40)
+    k = _rd(job, 48)
+    ars = _rd(job, 56)
+    aks = _rd(job, 64)
+    mode = _rd(job, 72)
+    r = r0
+    loop r < r1 {
+        c = 0
+        loop c < n {
+            acc = 0.0
+            if mode != 0 { acc = _ld32(cp, r * n + c) }
+            p = 0
+            loop p < k {
+                av = _ld32(ap + r * ars + p * aks, 0)
+                bv = _ld32(bp, p * n + c)
+                acc = acc + av * bv
+                p = p + 1
+            }
+            _z = _st32(cp, r * n + c, f64_bits(acc))
+            c = c + 1
+        }
+        r = r + 1
+    }
+    return 0
+}
+
+# Single wrapper emits __f64_ewise_avx512 / __f64_ewise ONCE in .text (with scalar fallback)
 fn _ewise(op: i64, dst: i64, a: i64, b: i64, n: i64) -> i64 {
-    if _ctx_get(64) != 0 {
+    if _ctx_get(72) != 0 {
+        return __f64_ewise_avx512(op, dst, a, b, n)
+    }
+    if _ctx_get(64) != 0 and op < 8 {
         return __f64_ewise(op, dst, a, b, n)
+    }
+    if op == 8 {
+        for i in 0..n { _z = __mem_st64(dst + i * 8, 0) }
+        return 0
+    }
+    if op == 9 {
+        for i in 0..n {
+            _z = _wr(dst, i * 8, f64_bits(m_exp(f64_from_bits(_rd(a, i * 8)))))
+        }
+        return 0
     }
     for i in 0..n {
         va = f64_from_bits(_rd(a, i * 8))
@@ -163,6 +260,40 @@ fn _ewise(op: i64, dst: i64, a: i64, b: i64, n: i64) -> i64 {
         } else {
             cur = f64_from_bits(_rd(dst, i * 8))
             _wr(dst, i * 8, f64_bits(cur + va * f64_from_bits(b)))
+        }
+    }
+    return 0
+}
+
+# Single wrapper emits __f32_ewise_avx512 ONCE in .text (with scalar fallback)
+fn _ewise_f32(op: i64, dst: i64, a: i64, b: i64, n: i64) -> i64 {
+    if _ctx_get(72) != 0 {
+        return __f32_ewise_avx512(op, dst, a, b, n)
+    }
+    for i in 0..n {
+        if op == 8 {
+            _z = _st32(dst, i, 0)
+        } else if op == 9 {
+            _z = _st32(dst, i, f64_bits(m_exp(_ld32(a, i))))
+        } else {
+            va = _ld32(a, i)
+            if op == 0 {
+                _z = _st32(dst, i, f64_bits(va + _ld32(b, i)))
+            } else if op == 1 {
+                _z = _st32(dst, i, f64_bits(va - _ld32(b, i)))
+            } else if op == 2 {
+                _z = _st32(dst, i, f64_bits(va * _ld32(b, i)))
+            } else if op == 3 {
+                _z = _st32(dst, i, f64_bits(va / _ld32(b, i)))
+            } else if op == 4 {
+                if va > 0.0 { _z = _st32(dst, i, f64_bits(va)) } else { _z = _st32(dst, i, 0) }
+            } else if op == 5 {
+                if va > 0.0 { _z = _st32(dst, i, f64_bits(_ld32(b, i))) } else { _z = _st32(dst, i, 0) }
+            } else if op == 6 {
+                _z = _st32(dst, i, f64_bits(va * f64_from_bits(b)))
+            } else {
+                _z = _st32(dst, i, f64_bits(_ld32(dst, i) + va * f64_from_bits(b)))
+            }
         }
     }
     return 0
@@ -293,8 +424,12 @@ fn ctx_new(cap_bytes: i64) -> i64 {
     _ctx_set(48, 0)
     _ctx_set(56, 0x9E3779B97F4A7C15)
     _ctx_set(64, __cpu_has_avx2_fma())
+    _ctx_set(72, __cpu_has_avx512())
     return a
 }
+
+fn has_avx2_fma() -> i64 { return _ctx_get(64) }
+fn has_avx512() -> i64 { return _ctx_get(72) }
 
 fn ctx_destroy() -> i64 {
     a = _ctx_get(0)
@@ -518,7 +653,11 @@ fn zero_grad(t: i64) -> i64 {
     gp = _rd(t, T_OFF_GRAD)
     if gp == 0 { return 0 }
     n = _rd(t, T_OFF_NUMEL)
-    for i in 0..n { _wr(gp, i * 8, 0) }
+    if _rd(t, T_OFF_MAGIC) == T_MAGIC_F32 {
+        _z = _ewise_f32(EW_ZERO, gp, 0, 0, n)
+        return 0
+    }
+    _zero_words(gp, n)
     return 0
 }
 
@@ -633,13 +772,16 @@ fn transpose_2d(t: i64) -> i64 {
     return out
 }
 
-# ---- Core Compute Kernels (AVX2+FMA + 2-thread GEMM) ----
+# ---- Core Compute Kernels (AVX-512 / AVX2+FMA + 2-thread GEMM) ----
 
 fn dot(a: i64, b: i64) -> f64 {
     n = _rd(a, T_OFF_NUMEL)
     if n != _rd(b, T_OFF_NUMEL) { return 0.0 }
     ap = _rd(a, T_OFF_DATA)
     bp = _rd(b, T_OFF_DATA)
+    if _ctx_get(72) != 0 {
+        return __f64_dot_avx512(ap, bp, n)
+    }
     if _ctx_get(64) != 0 {
         return __f64_dot(ap, bp, n)
     }
@@ -650,7 +792,7 @@ fn dot(a: i64, b: i64) -> f64 {
     return acc
 }
 
-fn _fill_job(jptr: i64, c: i64, a: i64, b: i64, r0: i64, r1: i64, n: i64, k: i64, a_rs: i64, a_ks: i64, mode: i64) -> i64 {
+fn _fill_job(jptr: i64, c: i64, a: i64, b: i64, r0: i64, r1: i64, n: i64, k: i64, a_rs: i64, a_ks: i64, mode: i64, pack_ptr: i64) -> i64 {
     _wr(jptr, 0, c)
     _wr(jptr, 8, a)
     _wr(jptr, 16, b)
@@ -661,6 +803,7 @@ fn _fill_job(jptr: i64, c: i64, a: i64, b: i64, r0: i64, r1: i64, n: i64, k: i64
     _wr(jptr, 56, a_rs)
     _wr(jptr, 64, a_ks)
     _wr(jptr, 72, mode)
+    _wr(jptr, 80, pack_ptr)
     return 0
 }
 
@@ -673,22 +816,24 @@ fn gemm_raw(c_ptr: i64, a_ptr: i64, b_ptr: i64, m: i64, n: i64, k: i64, mode: i6
         a_rs = 8
         a_ks = m * 8
     }
+    pk0 = sys.slice_ptr(_pack_b0[0..262144])
+    pk1 = sys.slice_ptr(_pack_b1[0..262144])
     nth = _ctx_get(24)
     work = m * n * k
-    if nth >= 2 and m >= 8 and work >= 8000000 {
-        mid = ((m / 2) + 3) & -4
+    if nth >= 2 and m >= 16 and work >= 8000000 {
+        mid = ((m / 2) + 7) & -8
         if mid >= m { mid = m / 2 }
-        j0 = sys.slice_ptr(_tjob0[0..80])
-        j1 = sys.slice_ptr(_tjob1[0..80])
-        _fill_job(j0, c_ptr, a_ptr, b_ptr, 0, mid, n, k, a_rs, a_ks, mode)
-        _fill_job(j1, c_ptr, a_ptr, b_ptr, mid, m, n, k, a_rs, a_ks, mode)
+        j0 = sys.slice_ptr(_tjob0[0..96])
+        j1 = sys.slice_ptr(_tjob1[0..96])
+        _fill_job(j0, c_ptr, a_ptr, b_ptr, 0, mid, n, k, a_rs, a_ks, mode, pk0)
+        _fill_job(j1, c_ptr, a_ptr, b_ptr, mid, m, n, k, a_rs, a_ks, mode, pk1)
         th = thread_spawn(_gemm_tile_exec, j1)
         _gemm_tile_exec(j0)
         thread_join(th)
         return 0
     }
-    ja = sys.slice_ptr(_tjob_aux[0..80])
-    _fill_job(ja, c_ptr, a_ptr, b_ptr, 0, m, n, k, a_rs, a_ks, mode)
+    ja = sys.slice_ptr(_tjob_aux[0..96])
+    _fill_job(ja, c_ptr, a_ptr, b_ptr, 0, m, n, k, a_rs, a_ks, mode, pk0)
     _gemm_tile_exec(ja)
     return 0
 }
@@ -776,12 +921,7 @@ fn relu(a: i64) -> i64 {
 fn exp(a: i64) -> i64 {
     n = _rd(a, T_OFF_NUMEL)
     out = empty_2d(_rd(a, T_OFF_S0), _rd(a, T_OFF_S1))
-    ap = _rd(a, T_OFF_DATA)
-    op = _rd(out, T_OFF_DATA)
-    for i in 0..n {
-        v = f64_from_bits(_rd(ap, i * 8))
-        _wr(op, i * 8, f64_bits(m_exp(v)))
-    }
+    _ewise(EW_EXP, _rd(out, T_OFF_DATA), _rd(a, T_OFF_DATA), 0, n)
     if _rd(a, T_OFF_REQ) != 0 {
         _wr(out, T_OFF_REQ, 1)
         _tape_push(OP_EXP, out, a, 0, 0, 0)
@@ -933,7 +1073,7 @@ fn argmax(a: i64) -> i64 {
     return best_i
 }
 
-# Row-wise numerically stable softmax
+# Row-wise numerically stable softmax (bulk AVX-512 exp!)
 fn softmax(a: i64) -> i64 {
     m = _rd(a, T_OFF_S0)
     n = _rd(a, T_OFF_S1)
@@ -948,14 +1088,16 @@ fn softmax(a: i64) -> i64 {
             v = f64_from_bits(_rd(row_a, c * 8))
             if v > mx { mx = v }
         }
-        ss = 0.0
         for c in 0..n {
-            e = m_exp(f64_from_bits(_rd(row_a, c * 8)) - mx)
-            _wr(row_o, c * 8, f64_bits(e))
-            ss = ss + e
+            _wr(row_o, c * 8, f64_bits(f64_from_bits(_rd(row_a, c * 8)) - mx))
         }
-        inv_s = 1.0 / ss
-        _ewise(EW_SCALE, row_o, row_o, f64_bits(inv_s), n)
+    }
+    _ewise(EW_EXP, op, op, 0, m * n)
+    for r in 0..m {
+        row_o = op + r * n * 8
+        ss = 0.0
+        for c in 0..n { ss = ss + f64_from_bits(_rd(row_o, c * 8)) }
+        _ewise(EW_SCALE, row_o, row_o, f64_bits(1.0 / ss), n)
     }
     return out
 }
@@ -978,7 +1120,7 @@ fn mse_loss(pred: i64, target: i64) -> i64 {
     return out
 }
 
-# Fused Softmax + Cross-Entropy loss (one-hot target [M, C])
+# Fused Softmax + Cross-Entropy loss (one-hot/soft target [M, C], fused AVX-512 kernel!)
 fn softmax_ce_loss(logits: i64, target: i64) -> i64 {
     m = _rd(logits, T_OFF_S0)
     c = _rd(logits, T_OFF_S1)
@@ -986,35 +1128,44 @@ fn softmax_ce_loss(logits: i64, target: i64) -> i64 {
     lp = _rd(logits, T_OFF_DATA)
     tp = _rd(target, T_OFF_DATA)
     pp = _rd(probs, T_OFF_DATA)
-    total_loss = 0.0
-    for r in 0..m {
-        rl = lp + r * c * 8
-        rp = pp + r * c * 8
-        rt = tp + r * c * 8
-        mx = f64_from_bits(_rd(rl, 0))
-        for j in 1..c {
-            v = f64_from_bits(_rd(rl, j * 8))
-            if v > mx { mx = v }
-        }
-        ss = 0.0
-        for j in 0..c {
-            e = m_exp(f64_from_bits(_rd(rl, j * 8)) - mx)
-            _wr(rp, j * 8, f64_bits(e))
-            ss = ss + e
-        }
-        inv_s = 1.0 / ss
-        _ewise(EW_SCALE, rp, rp, f64_bits(inv_s), c)
-        for j in 0..c {
-            y = f64_from_bits(_rd(rt, j * 8))
-            if y > 0.0 {
-                pj = f64_from_bits(_rd(rp, j * 8))
-                if pj < 1.0e-15 { pj = 1.0e-15 }
-                total_loss = total_loss - y * m_log(pj)
+    mean_loss = 0.0
+    if _ctx_get(72) != 0 {
+        mean_loss = __f64_softmax_ce(lp, tp, pp, m, c)
+    } else {
+        for r in 0..m {
+            rl = lp + r * c * 8
+            rp = pp + r * c * 8
+            mx = f64_from_bits(_rd(rl, 0))
+            for j in 1..c {
+                v = f64_from_bits(_rd(rl, j * 8))
+                if v > mx { mx = v }
+            }
+            for j in 0..c {
+                _wr(rp, j * 8, f64_bits(f64_from_bits(_rd(rl, j * 8)) - mx))
             }
         }
+        _ewise(EW_EXP, pp, pp, 0, m * c)
+        total_loss = 0.0
+        for r in 0..m {
+            rp = pp + r * c * 8
+            rt = tp + r * c * 8
+            ss = 0.0
+            for j in 0..c { ss = ss + f64_from_bits(_rd(rp, j * 8)) }
+            inv_s = 1.0 / ss
+            for j in 0..c {
+                pj = f64_from_bits(_rd(rp, j * 8)) * inv_s
+                _wr(rp, j * 8, f64_bits(pj))
+                y = f64_from_bits(_rd(rt, j * 8))
+                if y > 0.0 {
+                    if pj < 1.0e-15 { pj = 1.0e-15 }
+                    total_loss = total_loss - y * m_log(pj)
+                }
+            }
+        }
+        mean_loss = total_loss / f64(m)
     }
     out = zeros_2d(1, 1)
-    set(out, 0, total_loss / f64(m))
+    set(out, 0, mean_loss)
     if _rd(logits, T_OFF_REQ) != 0 {
         _wr(out, T_OFF_REQ, 1)
         _tape_push(OP_SOFTMAX_CE, out, logits, target, probs, 0)
@@ -1230,6 +1381,74 @@ fn backward(loss: i64) -> i64 {
                 _ewise(EW_AXPY, ga, diff, f64_bits(sc), tot)
                 ctx_reset(mk)
             }
+        } else if op == OP_F32_MATMUL {
+            m = _rd(a, T_OFF_S0)
+            k = _rd(a, T_OFF_S1)
+            n = _rd(b, T_OFF_S1)
+            if _rd(a, T_OFF_REQ) != 0 {
+                ga = _ensure_grad_f32(a)
+                mk = ctx_mark()
+                bt = _alloc_aligned_f32_uninit(n * k)
+                transpose_copy_f32_raw(bt, _rd(b, T_OFF_DATA), k, n)
+                gemm_f32_raw(ga, go, bt, m, k, n, 1, 0)
+                ctx_reset(mk)
+            }
+            if _rd(b, T_OFF_REQ) != 0 {
+                gb = _ensure_grad_f32(b)
+                gemm_f32_raw(gb, _rd(a, T_OFF_DATA), go, k, n, m, 1, 1)
+            }
+        } else if op == OP_F32_ADD_BIAS {
+            m = _rd(a, T_OFF_S0)
+            n = _rd(a, T_OFF_S1)
+            if _rd(a, T_OFF_REQ) != 0 {
+                ga = _ensure_grad_f32(a)
+                _ewise_f32(EW_ADD, ga, ga, go, m * n)
+            }
+            if _rd(b, T_OFF_REQ) != 0 {
+                gb = _ensure_grad_f32(b)
+                for r in 0..m {
+                    _ewise_f32(EW_ADD, gb, gb, go + r * n * 4, n)
+                }
+            }
+        } else if op == OP_F32_LINEAR_RELU {
+            m = _rd(a, T_OFF_S0)
+            k = _rd(a, T_OFF_S1)
+            n = _rd(b, T_OFF_S1)
+            mk = ctx_mark()
+            dz = _alloc_aligned_f32_uninit(m * n)
+            _ewise_f32(EW_RELU_BWD, dz, _rd(out, T_OFF_DATA), go, m * n)
+            if c != 0 and _rd(c, T_OFF_REQ) != 0 {
+                gc = _ensure_grad_f32(c)
+                for r in 0..m {
+                    _ewise_f32(EW_ADD, gc, gc, dz + r * n * 4, n)
+                }
+            }
+            if _rd(a, T_OFF_REQ) != 0 {
+                ga = _ensure_grad_f32(a)
+                bt = _alloc_aligned_f32_uninit(n * k)
+                transpose_copy_f32_raw(bt, _rd(b, T_OFF_DATA), k, n)
+                gemm_f32_raw(ga, dz, bt, m, k, n, 1, 0)
+            }
+            if _rd(b, T_OFF_REQ) != 0 {
+                gb = _ensure_grad_f32(b)
+                gemm_f32_raw(gb, _rd(a, T_OFF_DATA), dz, k, n, m, 1, 1)
+            }
+            ctx_reset(mk)
+        } else if op == OP_F32_SOFTMAX_CE {
+            m = _rd(a, T_OFF_S0)
+            nc = _rd(a, T_OFF_S1)
+            tot = m * nc
+            sc = f64_from_bits(_rd(go, 0)) / f64(m)
+            if _rd(a, T_OFF_REQ) != 0 {
+                ga = _ensure_grad_f32(a)
+                pp = _rd(c, T_OFF_DATA)
+                tp = _rd(b, T_OFF_DATA)
+                mk = ctx_mark()
+                diff = _alloc_aligned_f32_uninit(tot)
+                _ewise_f32(EW_SUB, diff, pp, tp, tot)
+                _ewise_f32(EW_AXPY, ga, diff, f64_bits(sc), tot)
+                ctx_reset(mk)
+            }
         }
         idx = idx - 1
     }
@@ -1286,5 +1505,344 @@ fn adam_step(param: i64, state: i64, lr: f64, beta1: f64, beta2: f64, eps: f64, 
         p_val = p_val - lr * m_hat / (f64_sqrt(v_hat) + eps)
         _wr(dp, i * 8, f64_bits(p_val))
     }
+    return 0
+}
+
+# ---- Packed f32 Tensor Engine (AVX-512 16-lane, 8x48 GEMM, 2x bandwidth vs f64) ----
+
+fn _alloc_aligned_f32_uninit(count: i64) -> i64 {
+    if count <= 0 { return 0 }
+    bytes = count * 4 + 64
+    raw = _arena_alloc_fast(bytes)
+    if raw == 0 { return 0 }
+    rem = raw & 63
+    p = raw
+    if rem != 0 { p = raw + (64 - rem) }
+    return p
+}
+
+fn _alloc_aligned_f32(count: i64) -> i64 {
+    p = _alloc_aligned_f32_uninit(count)
+    if p == 0 { return 0 }
+    _z = _ewise_f32(EW_ZERO, p, 0, 0, count)
+    return p
+}
+
+fn _make_f32_tensor(r: i64, c: i64, zero_init: i64) -> i64 {
+    num = r * c
+    hdr = _arena_alloc_fast(T_HDR_BYTES)
+    if hdr == 0 { return 0 }
+    dp = 0
+    if zero_init != 0 { dp = _alloc_aligned_f32(num) } else { dp = _alloc_aligned_f32_uninit(num) }
+    _wr(hdr, T_OFF_MAGIC, T_MAGIC_F32)
+    _wr(hdr, T_OFF_NDIM, 2)
+    _wr(hdr, T_OFF_NUMEL, num)
+    _wr(hdr, T_OFF_DATA, dp)
+    _wr(hdr, T_OFF_GRAD, 0)
+    _wr(hdr, T_OFF_REQ, 0)
+    _wr(hdr, T_OFF_S0, r)
+    _wr(hdr, T_OFF_S1, c)
+    _wr(hdr, T_OFF_S2, 1)
+    _wr(hdr, T_OFF_S3, 1)
+    _wr(hdr, T_OFF_ST0, c)
+    _wr(hdr, T_OFF_ST1, 1)
+    _wr(hdr, T_OFF_ST2, 1)
+    _wr(hdr, T_OFF_ST3, 1)
+    return hdr
+}
+
+fn is_f32(t: i64) -> i64 {
+    if _rd(t, T_OFF_MAGIC) == T_MAGIC_F32 { return 1 }
+    return 0
+}
+
+fn zeros_f32_2d(r: i64, c: i64) -> i64 { return _make_f32_tensor(r, c, 1) }
+fn empty_f32_2d(r: i64, c: i64) -> i64 { return _make_f32_tensor(r, c, 0) }
+
+fn full_f32_2d(r: i64, c: i64, val: f64) -> i64 {
+    t = empty_f32_2d(r, c)
+    dp = _rd(t, T_OFF_DATA)
+    n = r * c
+    vb = f64_bits(val)
+    for i in 0..n { _z = _st32(dp, i, vb) }
+    return t
+}
+
+fn from_f64_to_f32(t: i64) -> i64 {
+    out = empty_f32_2d(_rd(t, T_OFF_S0), _rd(t, T_OFF_S1))
+    _to32(_rd(out, T_OFF_DATA), _rd(t, T_OFF_DATA), _rd(t, T_OFF_NUMEL))
+    return out
+}
+
+fn to_f64(t_f32: i64) -> i64 {
+    out = empty_2d(_rd(t_f32, T_OFF_S0), _rd(t_f32, T_OFF_S1))
+    _to64(_rd(out, T_OFF_DATA), _rd(t_f32, T_OFF_DATA), _rd(t_f32, T_OFF_NUMEL))
+    return out
+}
+
+fn get_f32(t: i64, idx: i64) -> f64 {
+    return _ld32(_rd(t, T_OFF_DATA), idx)
+}
+
+fn set_f32(t: i64, idx: i64, val: f64) -> i64 {
+    return _st32(_rd(t, T_OFF_DATA), idx, f64_bits(val))
+}
+
+fn get2_f32(t: i64, r: i64, c: i64) -> f64 {
+    return _ld32(_rd(t, T_OFF_DATA), r * _rd(t, T_OFF_ST0) + c * _rd(t, T_OFF_ST1))
+}
+
+fn set2_f32(t: i64, r: i64, c: i64, val: f64) -> i64 {
+    return _st32(_rd(t, T_OFF_DATA), r * _rd(t, T_OFF_ST0) + c * _rd(t, T_OFF_ST1), f64_bits(val))
+}
+
+fn _ensure_grad_f32(t: i64) -> i64 {
+    gp = _rd(t, T_OFF_GRAD)
+    if gp != 0 { return gp }
+    gp = _alloc_aligned_f32(_rd(t, T_OFF_NUMEL))
+    _wr(t, T_OFF_GRAD, gp)
+    return gp
+}
+
+fn set_requires_grad_f32(t: i64, flag: i64) -> i64 {
+    if flag != 0 {
+        _wr(t, T_OFF_REQ, 1)
+        _ensure_grad_f32(t)
+        _register_param(t)
+    } else {
+        _wr(t, T_OFF_REQ, 0)
+    }
+    return t
+}
+
+fn get_grad_f32(t: i64, idx: i64) -> f64 {
+    gp = _rd(t, T_OFF_GRAD)
+    if gp == 0 { return 0.0 }
+    return _ld32(gp, idx)
+}
+
+fn get_grad2_f32(t: i64, r: i64, c: i64) -> f64 {
+    gp = _rd(t, T_OFF_GRAD)
+    if gp == 0 { return 0.0 }
+    return _ld32(gp, r * _rd(t, T_OFF_S1) + c)
+}
+
+fn transpose_copy_f32_raw(dst: i64, src: i64, rows: i64, cols: i64) -> i64 {
+    for r in 0..rows {
+        for c in 0..cols {
+            v = _ld32(src, r * cols + c)
+            _z = _st32(dst, c * rows + r, f64_bits(v))
+        }
+    }
+    return 0
+}
+
+fn transpose_f32_2d(t: i64) -> i64 {
+    r = _rd(t, T_OFF_S0)
+    c = _rd(t, T_OFF_S1)
+    out = empty_f32_2d(c, r)
+    transpose_copy_f32_raw(_rd(out, T_OFF_DATA), _rd(t, T_OFF_DATA), r, c)
+    return out
+}
+
+fn dot_f32(a: i64, b: i64) -> f64 {
+    n = _rd(a, T_OFF_NUMEL)
+    if n != _rd(b, T_OFF_NUMEL) { return 0.0 }
+    ap = _rd(a, T_OFF_DATA)
+    bp = _rd(b, T_OFF_DATA)
+    if _ctx_get(72) != 0 {
+        return __f32_dot_avx512(ap, bp, n)
+    }
+    acc = 0.0
+    for i in 0..n {
+        acc = acc + _ld32(ap, i) * _ld32(bp, i)
+    }
+    return acc
+}
+
+fn gemm_f32_raw(c_ptr: i64, a_ptr: i64, b_ptr: i64, m: i64, n: i64, k: i64, mode: i64, trans_a: i64) -> i64 {
+    a_rs = k * 4
+    a_ks = 4
+    if trans_a != 0 {
+        a_rs = 4
+        a_ks = m * 4
+    }
+    pk0 = sys.slice_ptr(_pack_b0[0..262144])
+    pk1 = sys.slice_ptr(_pack_b1[0..262144])
+    nth = _ctx_get(24)
+    work = m * n * k
+    if nth >= 2 and m >= 16 and work >= 8000000 {
+        mid = ((m / 2) + 7) & -8
+        if mid >= m { mid = m / 2 }
+        j0 = sys.slice_ptr(_tjob0[0..96])
+        j1 = sys.slice_ptr(_tjob1[0..96])
+        _fill_job(j0, c_ptr, a_ptr, b_ptr, 0, mid, n, k, a_rs, a_ks, mode, pk0)
+        _fill_job(j1, c_ptr, a_ptr, b_ptr, mid, m, n, k, a_rs, a_ks, mode, pk1)
+        th = thread_spawn(_gemm_f32_exec, j1)
+        _gemm_f32_exec(j0)
+        thread_join(th)
+        return 0
+    }
+    ja = sys.slice_ptr(_tjob_aux[0..96])
+    _fill_job(ja, c_ptr, a_ptr, b_ptr, 0, m, n, k, a_rs, a_ks, mode, pk0)
+    _gemm_f32_exec(ja)
+    return 0
+}
+
+fn matmul_f32_into(out: i64, a: i64, b: i64) -> i64 {
+    m = _rd(a, T_OFF_S0)
+    k = _rd(a, T_OFF_S1)
+    n = _rd(b, T_OFF_S1)
+    gemm_f32_raw(_rd(out, T_OFF_DATA), _rd(a, T_OFF_DATA), _rd(b, T_OFF_DATA), m, n, k, 0, 0)
+    return out
+}
+
+fn matmul_f32(a: i64, b: i64) -> i64 {
+    m = _rd(a, T_OFF_S0)
+    k = _rd(a, T_OFF_S1)
+    n = _rd(b, T_OFF_S1)
+    if k != _rd(b, T_OFF_S0) { return 0 }
+    out = empty_f32_2d(m, n)
+    gemm_f32_raw(_rd(out, T_OFF_DATA), _rd(a, T_OFF_DATA), _rd(b, T_OFF_DATA), m, n, k, 0, 0)
+    if _rd(a, T_OFF_REQ) != 0 or _rd(b, T_OFF_REQ) != 0 {
+        _wr(out, T_OFF_REQ, 1)
+        _tape_push(OP_F32_MATMUL, out, a, b, 0, 0)
+    }
+    return out
+}
+
+fn add_f32(a: i64, b: i64) -> i64 {
+    out = empty_f32_2d(_rd(a, T_OFF_S0), _rd(a, T_OFF_S1))
+    _z = _ewise_f32(EW_ADD, _rd(out, T_OFF_DATA), _rd(a, T_OFF_DATA), _rd(b, T_OFF_DATA), _rd(a, T_OFF_NUMEL))
+    return out
+}
+
+fn sub_f32(a: i64, b: i64) -> i64 {
+    out = empty_f32_2d(_rd(a, T_OFF_S0), _rd(a, T_OFF_S1))
+    _z = _ewise_f32(EW_SUB, _rd(out, T_OFF_DATA), _rd(a, T_OFF_DATA), _rd(b, T_OFF_DATA), _rd(a, T_OFF_NUMEL))
+    return out
+}
+
+fn mul_f32(a: i64, b: i64) -> i64 {
+    out = empty_f32_2d(_rd(a, T_OFF_S0), _rd(a, T_OFF_S1))
+    _z = _ewise_f32(EW_MUL, _rd(out, T_OFF_DATA), _rd(a, T_OFF_DATA), _rd(b, T_OFF_DATA), _rd(a, T_OFF_NUMEL))
+    return out
+}
+
+fn relu_f32(a: i64) -> i64 {
+    out = empty_f32_2d(_rd(a, T_OFF_S0), _rd(a, T_OFF_S1))
+    _z = _ewise_f32(EW_RELU, _rd(out, T_OFF_DATA), _rd(a, T_OFF_DATA), 0, _rd(a, T_OFF_NUMEL))
+    return out
+}
+
+fn exp_f32(a: i64) -> i64 {
+    out = empty_f32_2d(_rd(a, T_OFF_S0), _rd(a, T_OFF_S1))
+    _z = _ewise_f32(EW_EXP, _rd(out, T_OFF_DATA), _rd(a, T_OFF_DATA), 0, _rd(a, T_OFF_NUMEL))
+    return out
+}
+
+fn scale_f32(a: i64, s: f64) -> i64 {
+    out = empty_f32_2d(_rd(a, T_OFF_S0), _rd(a, T_OFF_S1))
+    _z = _ewise_f32(EW_SCALE, _rd(out, T_OFF_DATA), _rd(a, T_OFF_DATA), f64_bits(s), _rd(a, T_OFF_NUMEL))
+    return out
+}
+
+fn add_bias_f32(x: i64, b: i64) -> i64 {
+    m = _rd(x, T_OFF_S0)
+    n = _rd(x, T_OFF_S1)
+    out = empty_f32_2d(m, n)
+    xp = _rd(x, T_OFF_DATA)
+    bp = _rd(b, T_OFF_DATA)
+    op = _rd(out, T_OFF_DATA)
+    for r in 0..m {
+        _z = _ewise_f32(EW_ADD, op + r * n * 4, xp + r * n * 4, bp, n)
+    }
+    if _rd(x, T_OFF_REQ) != 0 or _rd(b, T_OFF_REQ) != 0 {
+        _wr(out, T_OFF_REQ, 1)
+        _tape_push(OP_F32_ADD_BIAS, out, x, b, 0, 0)
+    }
+    return out
+}
+
+fn linear_relu_f32(x: i64, w: i64, b: i64) -> i64 {
+    m = _rd(x, T_OFF_S0)
+    k = _rd(x, T_OFF_S1)
+    n = _rd(w, T_OFF_S1)
+    out = empty_f32_2d(m, n)
+    op = _rd(out, T_OFF_DATA)
+    gemm_f32_raw(op, _rd(x, T_OFF_DATA), _rd(w, T_OFF_DATA), m, n, k, 0, 0)
+    if b != 0 {
+        bp = _rd(b, T_OFF_DATA)
+        for r in 0..m {
+            _z = _ewise_f32(EW_ADD, op + r * n * 4, op + r * n * 4, bp, n)
+        }
+    }
+    _z = _ewise_f32(EW_RELU, op, op, 0, m * n)
+    if _rd(x, T_OFF_REQ) != 0 or _rd(w, T_OFF_REQ) != 0 or (b != 0 and _rd(b, T_OFF_REQ) != 0) {
+        _wr(out, T_OFF_REQ, 1)
+        _tape_push(OP_F32_LINEAR_RELU, out, x, w, b, 0)
+    }
+    return out
+}
+
+fn softmax_ce_loss_f32(logits: i64, target: i64) -> i64 {
+    m = _rd(logits, T_OFF_S0)
+    c = _rd(logits, T_OFF_S1)
+    probs = empty_f32_2d(m, c)
+    lp = _rd(logits, T_OFF_DATA)
+    tp = _rd(target, T_OFF_DATA)
+    pp = _rd(probs, T_OFF_DATA)
+    mean_loss = 0.0
+    if _ctx_get(72) != 0 {
+        mean_loss = __f32_softmax_ce(lp, tp, pp, m, c)
+    } else {
+        for r in 0..m {
+            rl = lp + r * c * 4
+            rp = pp + r * c * 4
+            mx = _ld32(rl, 0)
+            for j in 1..c {
+                v = _ld32(rl, j)
+                if v > mx { mx = v }
+            }
+            for j in 0..c {
+                _z = _st32(rp, j, f64_bits(_ld32(rl, j) - mx))
+            }
+        }
+        _z = _ewise_f32(EW_EXP, pp, pp, 0, m * c)
+        total_loss = 0.0
+        for r in 0..m {
+            rp = pp + r * c * 4
+            rt = tp + r * c * 4
+            ss = 0.0
+            for j in 0..c { ss = ss + _ld32(rp, j) }
+            inv_s = 1.0 / ss
+            for j in 0..c {
+                pj = _ld32(rp, j) * inv_s
+                _z = _st32(rp, j, f64_bits(pj))
+                y = _ld32(rt, j)
+                if y > 0.0 {
+                    if pj < 1.0e-7 { pj = 1.0e-7 }
+                    total_loss = total_loss - y * m_log(pj)
+                }
+            }
+        }
+        mean_loss = total_loss / f64(m)
+    }
+    out = zeros_2d(1, 1)
+    set(out, 0, mean_loss)
+    if _rd(logits, T_OFF_REQ) != 0 {
+        _wr(out, T_OFF_REQ, 1)
+        _tape_push(OP_F32_SOFTMAX_CE, out, logits, target, probs, 0)
+    }
+    return out
+}
+
+fn sgd_step_f32(param: i64, lr: f64) -> i64 {
+    gp = _rd(param, T_OFF_GRAD)
+    if gp == 0 { return 0 }
+    dp = _rd(param, T_OFF_DATA)
+    n = _rd(param, T_OFF_NUMEL)
+    neg_lr = _f64_neg(lr)
+    _z = _ewise_f32(EW_AXPY, dp, gp, f64_bits(neg_lr), n)
     return 0
 }
