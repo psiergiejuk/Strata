@@ -37,14 +37,15 @@ Run them with:
 | Raw slice | `slice_from_raw(ptr, len)` | Builds a fat `[]u8` `(ptr, len)` view; enables `strlist.get(l, i)` & `strbuf.slice(sb)` |
 | Collection loops | `for x in list(l)`, `for fx in flist(l)`, `for s in strlist(l)`, `for k, v in dict(d)` | Inline x86-64, `break`/`continue`-safe, null-handle (`0`) safe, tombstone-safe for `dict` |
 | Text loops | `for ln in lines(doc)`, `for part in split(s, delim)` | `O(n)` zero-copy cursors; `lines` strips trailing `\r` |
-| Scoped arena | `scope a { ... }` | Saves `[a + 16]` cursor on entry; LIFO reset on fall-through, nested scopes, early `return`, and `?` |
+| Scoped arena | `scope a { ... }` | Saves `[a + 16]` cursor on entry; LIFO reset on fall-through, nested scopes, early `return`, `break`/`continue`, and `?`; under `-g` poisons freed payload with `0xDD` (0 B in `--release`) and warns on escaping `[]u8` slices |
+| Nominal handles | `type Name = i64` | Zero-cost module-scoped handle types (`arena.Arena`, `list.List`, `flist.FList`, `strlist.StrList`, `strbuf.StrBuf`, `dict.Dict`); type-checked at calls, returns, assignments, `scope`, and `for ... in` (`0` literal remains valid) |
 | Static UFCS Level A | `fn Type.method(self: Type, ...) [-> Type]` | `p.sum()`, `Point.sum(p)`, `q = p.move(...)` (copy), `p.move(...)` (lowers to `p = Point.move(p, ...)`); any field count `1..N` via stack `out_ptr` |
 | Top-level `?` | `port = load_port("8080")?` | Unified `emit_try_prop()`: runs `scope`/`defer` cleanup; inside `fn` returns `Err`/`None`; at top level exits with `Err` code (or `1` when `rax == 0`) |
 
 ### Known Syntax Notes (Verified on `examples/core4_demo.core` & `core5_demo.core`)
 - `print("...")` automatically appends a newline — omit trailing `\n`.
-- Inside `print("...{expr}...")` interpolation, bind complex expressions to a local variable first when printing `f64` returns (`tsum = flist.sum(temps)`), `[]u8` slice returns (`joined = strbuf.slice(sb)`), calls containing string literals (`has_beta = strlist.contains(names, "beta")`), or boolean comparisons (`if a == b { restored = 1 }`).
-- `for ... in list(l)` / `flist(l)` / `strlist(l)` / `dict(d)` takes the explicit collection wrapper because handles share the `i64` type (no hidden RTTI or boxing).
+- `print("...{expr}...")` and `fmt(...)` support `f64` returns, `[]u8` slice returns, calls with string literals, comparisons, and bitwise operators directly while preserving JSON braces (`{"k":1}`).
+- `for ... in list(l)` / `flist(l)` / `strlist(l)` / `dict(d)` takes the explicit collection wrapper (no hidden RTTI or boxing) and statically verifies the nominal handle type.
 
 ---
 
