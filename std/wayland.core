@@ -13,7 +13,7 @@ buf _wl_msghdr[64]
 buf _wl_name[16]
 buf _wl_pollfd[16]
 
-table _wl_st[28] {
+table _wl_st[32] {
     v: i64
 }
 # _wl_st.v indices:
@@ -279,6 +279,39 @@ fn send_unset_maximized(fd: i64, toplevel_id: i64) -> i64 {
     tx_reset()
     encode_header(toplevel_id, 10, 8)
     _wl_st.v[21] = 0
+    return _tx_flush(fd)
+}
+
+/// xdg_toplevel.set_fullscreen(NULL) — opcode 11, size 12.
+@no_alloc
+fn send_set_fullscreen(fd: i64, toplevel_id: i64) -> i64 {
+    tx_reset()
+    encode_header(toplevel_id, 11, 12)
+    tx_put_u32(0)
+    return _tx_flush(fd)
+}
+
+/// xdg_toplevel.unset_fullscreen() — opcode 12, size 8.
+@no_alloc
+fn send_unset_fullscreen(fd: i64, toplevel_id: i64) -> i64 {
+    tx_reset()
+    encode_header(toplevel_id, 12, 8)
+    return _tx_flush(fd)
+}
+
+/// wl_buffer.destroy() — opcode 0, size 8.
+@no_alloc
+fn send_buffer_destroy(fd: i64, buf_id: i64) -> i64 {
+    tx_reset()
+    encode_header(buf_id, 0, 8)
+    return _tx_flush(fd)
+}
+
+/// wl_shm_pool.destroy() — opcode 1, size 8.
+@no_alloc
+fn send_pool_destroy(fd: i64, pool_id: i64) -> i64 {
+    tx_reset()
+    encode_header(pool_id, 1, 8)
     return _tx_flush(fd)
 }
 
@@ -659,6 +692,15 @@ fn process_events(fd: i64, nbytes: i64) -> i64 {
             send_ack_configure(fd, 9, serial)
             _wl_st.v[7] = 1
         }
+        # xdg_toplevel(10).configure(width, height, states) — opcode 0
+        if obj_id == 10 and opcode == 0 and msize >= 16 {
+            cw = rx_get_u32(off + 8)
+            ch = rx_get_u32(off + 12)
+            if cw > 0 and ch > 0 {
+                _wl_st.v[26] = cw
+                _wl_st.v[27] = ch
+            }
+        }
         # xdg_toplevel(10).close() — opcode 1
         if obj_id == 10 and opcode == 1 {
             _wl_st.v[8] = 1
@@ -705,6 +747,7 @@ fn process_events(fd: i64, nbytes: i64) -> i64 {
                 _wl_st.v[17] = kcode
                 _wl_st.v[19] = kcode
                 _wl_st.v[20] = 0
+                _wl_st.v[28] = _wl_st.v[18]
             } else if kstate == 0 {
                 if _wl_st.v[19] == kcode {
                     _wl_st.v[19] = 0
@@ -943,6 +986,7 @@ fn toggle_maximize(fd: i64, toplevel_id: i64) -> i64 {
 
 /// Shift-aware evdev keycode to ASCII conversion (supports Shift+a..z -> A..Z, Shift+1 -> '!', Shift+2 -> '@', Shift+- -> '_', etc.).
 @pure
+@pure
 @no_alloc
 fn evdev_to_ascii_shifted(k: i64, shift: i64) -> i64 {
     if shift == 1 {
@@ -952,13 +996,37 @@ fn evdev_to_ascii_shifted(k: i64, shift: i64) -> i64 {
         if k == 12 { return 95 }  # Shift+- -> _
         if k == 13 { return 43 }  # Shift+= -> +
         if k == 39 { return 58 }  # Shift+; -> :
+        if k == 41 { return 126 } # Shift+` -> ~
         base = evdev_to_ascii(k)
         if base >= 97 and base <= 122 {
             return base - 32
         }
         return base
     }
+    if k == 41 { return 96 }      # `
     return evdev_to_ascii(k)
+}
+
+@no_alloc
+fn cfg_w() -> i64 {
+    return _wl_st.v[26]
+}
+
+@no_alloc
+fn cfg_h() -> i64 {
+    return _wl_st.v[27]
+}
+
+@no_alloc
+fn clear_cfg() -> i64 {
+    _wl_st.v[26] = 0
+    _wl_st.v[27] = 0
+    return 0
+}
+
+@no_alloc
+fn last_key_shift() -> i64 {
+    return _wl_st.v[28]
 }
 
 @no_alloc
