@@ -9,6 +9,27 @@ buf _tn_buf[1024]
 buf _tn_tx[512]
 buf _tn_rx[512]
 buf _tn_st[8]
+buf _tn_ip[8]
+buf _tn_pt[8]
+buf _tn_pf[32]
+buf _tn_ev[64]
+buf _tn_upath[64]
+buf _tn_thr_res[16]
+
+fn _tn_thr_worker(arg: i64) -> i64 {
+    lo = net.ipv4(127, 0, 0, 1)
+    ok = 1
+    for i in 0..8 {
+        sfd = net.tcp_listen_ex(lo, 0, 2)
+        if sfd < 0 { ok = 0; break }
+        p = net.sock_port(sfd)
+        if p <= 0 { ok = 0 }
+        net.poll_read(sfd, 1)
+        net.close(sfd)
+    }
+    atomic.store(_tn_thr_res.ptr + arg * 8, ok)
+    return ok
+}
 
 @tag("std")
 test "net parse_ipv4 and dns_parse_resolv_conf" {
@@ -169,6 +190,159 @@ test "net HTTP/1.1 parser and loopback GET client" {
     he = net.http_header_end(resp)
     assert(he > 0)
     assert(string.eq(resp[he..rn], "OK") == 1)
+}
+
+@tag("std")
+test "net v2 sockopts, shutdown half-close, MSG_NOSIGNAL EPIPE, and peer address" {
+    lo = net.ipv4(127, 0, 0, 1)
+    sfd = net.tcp_listen_ex(lo, 0, 4)
+    assert(sfd >= 0)
+    assert(net.set_reuseport(sfd, 1) == 0)
+    assert(net.set_nonblock(sfd, 1) == 0)
+    assert(net.set_nonblock(sfd, 0) == 0)
+    port = net.sock_port(sfd)
+    assert(port > 0)
+
+    pid = sys.fork()
+    assert(pid >= 0)
+    if pid == 0 {
+        cfd = net.accept_timeout_peer(sfd, 2000, _tn_ip.ptr, _tn_pt.ptr)
+        if cfd >= 0 {
+            bsl = _tn_buf[0..1024]
+            nr = net.read_timeout(cfd, sys.slice_ptr(bsl), 64, 2000)
+            if nr == 3 {
+                # Wait for client shutdown(SHUT_WR) EOF
+                eof_n = net.read_timeout(cfd, sys.slice_ptr(bsl), 64, 2000)
+                if eof_n == 0 {
+                    net.write_str(cfd, "EOF")
+                }
+            }
+            net.close(cfd)
+        }
+        net.close(sfd)
+        exit(0)
+    }
+    cfd = net.tcp_connect_timeout(lo, port, 2000)
+    assert(cfd >= 0)
+    assert(net.set_nodelay(cfd, 1) == 0)
+    assert(net.get_sockopt_i32(cfd, 6, 1) == 1)
+    assert(net.set_keepalive(cfd, 1) == 0)
+    assert(net.get_sockopt_i32(cfd, 1, 9) == 1)
+    assert(net.peer_ip(cfd) == lo)
+    assert(net.peer_port(cfd) == port)
+    assert(net.get_peer(cfd, _tn_ip.ptr, _tn_pt.ptr) == 0)
+    assert(net.write_all_timeout(cfd, sys.slice_ptr("abc"), 3, 2000) == 3)
+    assert(net.shutdown(cfd, 1) == 0)
+    bsl = _tn_buf[0..1024]
+    rn = net.read_timeout(cfd, sys.slice_ptr(bsl), 64, 2000)
+    assert(rn == 3)
+    assert(string.eq(_tn_buf[0..3], "EOF") == 1)
+    net.close(cfd)
+    net.close(sfd)
+    sys.wait4(pid, _tn_st.ptr, 0, 0)
+
+    # Verify MSG_NOSIGNAL prevents SIGPIPE on closed peer
+    s2 = net.tcp_listen_ex(lo, 0, 2)
+    p2 = net.sock_port(s2)
+    c2 = net.tcp_connect_timeout(lo, p2, 2000)
+    a2 = net.accept_timeout(s2, 2000)
+    assert(c2 >= 0 and a2 >= 0)
+    net.close(a2)
+    net.close(s2)
+    # First write may trigger RST/EPIPE; repeat briefly until negative errno (never SIGPIPE)
+    msg = "hello-closed-peer"
+    got_err = 0
+    for i in 0..8 {
+        wrc = net.write_all_timeout(c2, sys.slice_ptr(msg), msg.len, 200)
+        if wrc < 0 { got_err = 1; break }
+    }
+    net.close(c2)
+    assert(got_err == 1)
+}
+
+@tag("std")
+test "net v2 udp_recvfrom_peer, poll_many, and epoll" {
+    lo = net.ipv4(127, 0, 0, 1)
+    u1 = net.udp_bind(lo, 0)
+    u2 = net.udp_bind(lo, 0)
+    assert(u1 >= 0 and u2 >= 0)
+    p1 = net.sock_port(u1)
+    p2 = net.sock_port(u2)
+    msg = "pkt"
+    assert(net.udp_sendto(u1, sys.slice_ptr(msg), 3, lo, p2) == 3)
+
+    # poll_many across [u1, u2] -> only u2 readable (POLLIN=1, EPOLLIN=1, EPOLLOUT=4)
+    net.pack_pollfd(_tn_pf.ptr, 0, u1, 1)
+    net.pack_pollfd(_tn_pf.ptr, 1, u2, 1)
+    assert(net.poll_many(_tn_pf.ptr, 2, 500) == 1)
+    assert(net.pollfd_revents(_tn_pf.ptr, 0) == 0)
+    assert((net.pollfd_revents(_tn_pf.ptr, 1) & 1) != 0)
+
+    # epoll_create / add / wait / ev_flags / ev_data / mod / del
+    ep = net.epoll_create()
+    assert(ep >= 0)
+    assert(net.epoll_add(ep, u2, 1, 0x123456789) == 0)
+    en = net.epoll_wait(ep, _tn_ev.ptr, 4, 500)
+    assert(en == 1)
+    assert((net.epoll_ev_flags(_tn_ev.ptr, 0) & 1) != 0)
+    assert(net.epoll_ev_data(_tn_ev.ptr, 0) == 0x123456789)
+    assert(net.epoll_mod(ep, u2, 4, 42) == 0)
+    assert(net.epoll_del(ep, u2) == 0)
+    net.close(ep)
+
+    # udp_recvfrom_peer captures sender IP & port
+    rn = net.udp_recvfrom_peer(u2, _tn_buf.ptr, 64, 500, _tn_ip.ptr, _tn_pt.ptr)
+    assert(rn == 3)
+    assert(string.eq(_tn_buf[0..3], "pkt") == 1)
+    sip = (atomic.load(_tn_ip.ptr) & 0xFFFFFFFF)
+    spt = (atomic.load(_tn_pt.ptr) & 0xFFFFFFFF)
+    assert(sip == lo)
+    assert(spt == p1)
+    net.close(u1)
+    net.close(u2)
+}
+
+@tag("std")
+test "net v2 AF_UNIX loopback and concurrent slot pool" {
+    up = "/tmp/strata_net_v2_ut.sock"
+    for i in 0..up.len { _tn_upath[i] = up[i] }
+    _tn_upath[up.len] = 0
+    sys.unlink(_tn_upath.ptr)
+
+    srv = net.unix_listen(up, 4)
+    assert(srv >= 0)
+    pid = sys.fork()
+    assert(pid >= 0)
+    if pid == 0 {
+        cfd = net.accept_timeout(srv, 2000)
+        if cfd >= 0 {
+            nr = net.read_timeout(cfd, _tn_buf.ptr, 64, 2000)
+            if nr > 0 { net.write_all(cfd, _tn_buf.ptr, nr) }
+            net.close(cfd)
+        }
+        net.close(srv)
+        exit(0)
+    }
+    cli = net.unix_connect(up)
+    assert(cli >= 0)
+    assert(net.write_str(cli, "unix!") == 5)
+    nr = net.read_timeout(cli, _tn_buf.ptr, 64, 2000)
+    assert(nr == 5)
+    assert(string.eq(_tn_buf[0..5], "unix!") == 1)
+    net.close(cli)
+    net.close(srv)
+    sys.wait4(pid, _tn_st.ptr, 0, 0)
+    sys.unlink(_tn_upath.ptr)
+
+    # Concurrent 2-thread loopback exercising lock-free scratch pool
+    atomic.store(_tn_thr_res.ptr, 0)
+    atomic.store(_tn_thr_res.ptr + 8, 0)
+    t0 = thread_spawn(_tn_thr_worker, 0)
+    t1 = thread_spawn(_tn_thr_worker, 1)
+    thread_join(t0)
+    thread_join(t1)
+    assert(atomic.load(_tn_thr_res.ptr) == 1)
+    assert(atomic.load(_tn_thr_res.ptr + 8) == 1)
 }
 
 exit(0)
