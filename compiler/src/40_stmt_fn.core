@@ -981,6 +981,7 @@ fn emit_print_i64_nl(add_nl: i64) {
     if g_win64 == 1 {
         emit_win_write_rcx_r8()
     } else {
+        record_sc(1)
         emit_hu32("48C7C0", 1)
         emit_hu32("48C7C7", 1)
         emit_hex("4889CE4C89C20F05")
@@ -1006,6 +1007,7 @@ fn emit_print_prefixed(p0: i64, p1: i64, p2: i64, p3: i64, s_start: i64, s_len: 
     ro_p += 1
     g_ro_len = ro_p
     byte_len = ro_p - ro_start
+    record_sc(1)
     emit_hu32("48C7C0", 1)
     emit_hu32("48C7C7", 1)
     emit_hex("488D35")
@@ -1476,6 +1478,7 @@ fn parse_test_decl() {
         }
         rodata[g_ro_len] = 10; g_ro_len += 1
         sk_bytes = g_ro_len - ro_sk
+        record_sc(1)
         emit_hu32("48C7C0", 1)
         emit_hu32("48C7C7", 1)
         emit_hex("488D35")
@@ -1539,6 +1542,7 @@ fn parse_test_decl() {
 }
 
 fn emit_bench_ro_write(ro_start: i64, byte_len: i64) {
+    record_sc(1)
     emit_hu32("48C7C0", 1)
     emit_hu32("48C7C7", 1)
     emit_hex("488D35")
@@ -1560,6 +1564,7 @@ fn parse_bench_decl() {
     }
     # t0 = clock_gettime(CLOCK_MONOTONIC) in ns -> [g_bt0_slot]
     emit_hu32("4883EC1048C7C7", 1)
+    record_sc(228)
     emit_hu32("4889E648C7C0", 228)
     emit_hu32("0F05488B04244869C0", 1000000000)
     emit_hex("48034424084883C410")
@@ -1585,6 +1590,7 @@ fn parse_bench_decl() {
 
     # dt = clock_gettime(CLOCK_MONOTONIC) - [g_bt0_slot]
     emit_hu32("4883EC1048C7C7", 1)
+    record_sc(228)
     emit_hu32("4889E648C7C0", 228)
     emit_hu32("0F05488B04244869C0", 1000000000)
     emit_hex("48034424084883C410")
@@ -1643,6 +1649,7 @@ fn emit_write_ro(ro_start: i64, byte_len: i64) {
             emit_win_write_rcx_r8()
         } else {
             # mov rax, 1; mov rdi, 1; mov rsi, rsp; mov rdx, byte_len; syscall
+            record_sc(1)
             emit_hu32("48C7C0", 1)
             emit_hu32("48C7C7", 1)
             emit_hu32("4889E648C7C2", byte_len)
@@ -1661,6 +1668,7 @@ fn emit_write_ro(ro_start: i64, byte_len: i64) {
         emit_win_write_rcx_r8()
         return
     }
+    record_sc(1)
     emit_hu32("48C7C0", 1)
     emit_hu32("48C7C7", 1)
     emit_hex("488D35")
@@ -2018,6 +2026,7 @@ fn emit_print_str(s_start: i64, s_len: i64) {
                         emit_hu32("488BB5", 0 - sl_slot * 8)
                         emit_hu32("488B95", 0 - (sl_slot + 1) * 8)
                         emit_hu32("48C7C7", 1)
+                        record_sc(1)
                         emit_hu32("48C7C0", 1)
                         emit_hex("0F05")
                     } else {
@@ -2092,6 +2101,7 @@ fn emit_print_str(s_start: i64, s_len: i64) {
                     if g_expr_is_slice == 1 {
                         emit_hex("4889C6")
                         emit_hu32("48C7C7", 1)
+                        record_sc(1)
                         emit_hu32("48C7C0", 1)
                         emit_hex("0F05")
                     } else if g_expr_is_f64 == 1 {
@@ -2370,6 +2380,7 @@ fn emit_try_prop() {
         emit_win_exit()
     } else {
         # Top-level ?: exit(rax != 0 ? rax : 1)
+        record_sc(231)
         emit_hex("4885C048C7C701000000480F45F848C7C0E70000000F05")
     }
     patch_rel32(p_try_ok, g_code_len)
@@ -2436,6 +2447,8 @@ fn emit_struct_method_call(sv: i64, fid: i64, out_base_slot: i64, already_in_par
     call_relocs.fixed_off_plus1[cr] = fns.code_off[fid] + 1
     call_relocs.mod_id[cr] = g_cur_mod
     call_relocs.req_mod[cr] = 0
+    call_relocs.caller_fid_p1[cr] = g_cur_fid_p1
+    call_relocs.target_fid_p1[cr] = fid + 1
     g_creloc_cnt = cr + 1
     emit_u32(0)
     if nargs > 0 { emit_hu32("4881C4", nargs * 8) }
@@ -2477,6 +2490,10 @@ fn parse_fn() {
         fns.owner_sid_p1[fid] = owner_sid_p1
         fns.ret_sid_p1[fid] = 0
         fns.ret_nt_p1[fid] = 0
+        fns.frame_bytes[fid] = 16
+        fns.no_recurse[fid] = g_next_no_recurse
+        fns.max_stack[fid] = 0
+        g_next_no_recurse = 0
         g_fn_cnt = fid + 1
     } else {
         g_clone_off = g_code_len
@@ -2496,6 +2513,8 @@ fn parse_fn() {
     saved_ret_sid = g_fn_ret_sid_p1
     saved_ret_nt = g_fn_ret_nt_p1
     saved_out_slot = g_fn_out_slot
+    saved_cfid = g_cur_fid_p1
+    if is_clone == 0 { g_cur_fid_p1 = fid + 1 }
     g_fn_ret_sl = 0
     g_fn_ret_sid_p1 = 0
     g_fn_ret_nt_p1 = 0
@@ -2698,6 +2717,7 @@ fn parse_fn() {
     fbytes = ((nloc * 8) + 15) & 0xFFFF0
     if fbytes < 16 { fbytes = 16 }
     patch_u32(p_frame, fbytes)
+    if is_clone == 0 { fns.frame_bytes[fid] = fbytes + 16 }
 
     if g_tco_active == 1 {
         emit_hu32("488B85", g_tco_acc_disp)
@@ -2725,6 +2745,7 @@ fn parse_fn() {
     g_fn_ret_sid_p1 = saved_ret_sid
     g_fn_ret_nt_p1 = saved_ret_nt
     g_fn_out_slot = saved_out_slot
+    g_cur_fid_p1 = saved_cfid
     g_is_clone = is_clone
     if is_clone == 0 { fns.tok_end[fid] = g_tok_i }
     patch_rel32(p_skip, g_code_len)
@@ -2747,7 +2768,14 @@ fn parse_core1_fn() {
     fns.mod_id[fid] = g_cur_mod
     fns.ret_slice[fid] = 0
     fns.ret_f64[fid] = 0
+    fns.frame_bytes[fid] = 16
+    fns.no_recurse[fid] = g_next_no_recurse
+    fns.max_stack[fid] = 16
+    g_next_no_recurse = 0
     g_fn_cnt = fid + 1
+    saved_c1_fid = g_cur_fid_p1
+    g_cur_fid_p1 = fid + 1
+    last_rax_lit = -1
 
     eat(4)
     nparams = 0
@@ -2810,6 +2838,7 @@ fn parse_core1_fn() {
         tl = tok.length[tidx]
         # syscall (7 bytes: 's','y','s','c','a','l','l')
         if tl == 7 and src[ts] == 115 and src[ts + 1] == 121 and src[ts + 2] == 115 {
+            record_sc(last_rax_lit)
             emit_hex("0F05")
             g_tok_i = tidx + 1
             continue
@@ -2832,12 +2861,14 @@ fn parse_core1_fn() {
             # rax = ...
             if tok_is(ts, tl, "rax") == 1 {
                 if tok.kind[ridx] == 2 {
+                    last_rax_lit = tok.ival[ridx]
                     emit_hex("48B8")
                     emit_u64(tok.ival[ridx])
                     g_tok_i = ridx + 1
                     continue
                 }
                 if tok.kind[ridx] == 1 and tok_is(tok.start[ridx], tok.length[ridx], "rdi") == 1 {
+                    last_rax_lit = -1
                     emit_hex("4889F8")
                     g_tok_i = ridx + 1
                     continue
@@ -2861,15 +2892,19 @@ fn parse_core1_fn() {
     }
 
     emit_hex("4889EC5DC3")
+    g_cur_fid_p1 = saved_c1_fid
     patch_rel32(p_skip, g_code_len)
 }
 
 fn parse_stmt() -> i64 {
     idx = g_tok_i
     if tok.kind[idx] == 36 {
-        # Handle @target(linux|windows) conditional compilation; skip other annotations
+        # Handle @target(linux|windows), @no_recurse; skip other annotations
         an_s = tok.start[idx + 1]
         an_l = tok.length[idx + 1]
+        if tok_is(an_s, an_l, "no_recurse") == 1 {
+            g_next_no_recurse = 1
+        }
         if an_l == 6 and src[an_s] == 116 and src[an_s + 1] == 97 and src[an_s + 2] == 114 and src[an_s + 3] == 103 and src[an_s + 4] == 101 and src[an_s + 5] == 116 {
             if tok.kind[idx + 2] == 4 and tok.kind[idx + 3] == 1 {
                 ts = tok.start[idx + 3]
@@ -3327,6 +3362,7 @@ fn parse_stmt() -> i64 {
             emit_win_exit()
             return 0
         }
+        record_sc(231)
         emit_hu32("4889C748C7C0", 231)
         emit_hex("0F05")
         return 0
@@ -3354,6 +3390,7 @@ fn parse_stmt() -> i64 {
                     emit_hu32("488BB5", 0 - sl_slot * 8)
                     emit_hu32("488B95", 0 - (sl_slot + 1) * 8)
                     emit_hu32("48C7C7", 1)
+                    record_sc(1)
                     emit_hu32("48C7C0", 1)
                     emit_hex("0F05")
                     # write(1, "\n", 1)
@@ -3364,6 +3401,7 @@ fn parse_stmt() -> i64 {
                     add_ro_reloc(nl_off)
                     emit_hu32("48C7C2", 1)
                     emit_hu32("48C7C7", 1)
+                    record_sc(1)
                     emit_hu32("48C7C0", 1)
                     emit_hex("0F05")
                 }
@@ -3381,6 +3419,7 @@ fn parse_stmt() -> i64 {
         parse_expr()
         eat(5)
         # mov rdi, rax; mov rax, 3; syscall
+        record_sc(3)
         emit_hu32("4889C748C7C0", 3)
         emit_hex("0F05")
         return 0
@@ -3405,6 +3444,7 @@ fn parse_stmt() -> i64 {
             emit_hex("5F488D35")
             add_ro_reloc(ro_start)
             emit_hu32("48C7C2", slen)
+            record_sc(1)
             emit_hu32("48C7C0", 1)
             emit_hex("0F05")
             return 0
@@ -3417,6 +3457,7 @@ fn parse_stmt() -> i64 {
             emit_u8(0x5F)
             emit_hu32("488BB5", 0 - sl_slot * 8)
             emit_hu32("488B95", 0 - (sl_slot + 1) * 8)
+            record_sc(1)
             emit_hu32("48C7C0", 1)
             emit_hex("0F05")
             return 0
@@ -3442,6 +3483,10 @@ fn parse_stmt() -> i64 {
             return 0
         }
         if l >= 10 and src[s] == 95 and src[s + 1] == 95 and src[s + 2] == 115 and src[s + 3] == 121 {
+            parse_expr()
+            return 0
+        }
+        if tok_is(s, l, "__cov_copy") == 1 {
             parse_expr()
             return 0
         }
@@ -4078,6 +4123,238 @@ fn skip_top_stmt() {
     }
 }
 
+fn cw_cap_bit_for(nr: i64) -> i64 {
+    if nr == 0 or nr == 1 or nr == 3 or nr == 7 or nr == 22 or nr == 33 or nr == 72 or nr == 202 { return 1 }
+    if nr == 9 or nr == 10 or nr == 11 { return 2 }
+    if nr == 2 or nr == 6 or nr == 8 or nr == 21 or nr == 77 or nr == 79 or nr == 82 or nr == 83 or nr == 84 or nr == 87 or nr == 89 or nr == 90 or nr == 137 or nr == 217 or nr == 257 { return 4 }
+    if nr == 41 or nr == 42 or nr == 43 or nr == 44 or nr == 45 or nr == 49 or nr == 50 or nr == 51 or nr == 54 or nr == 55 { return 8 }
+    if nr == 56 or nr == 57 or nr == 59 or nr == 61 or nr == 62 or nr == 109 or nr == 112 or nr == 157 or nr == 319 or nr == 322 { return 16 }
+    if nr == 35 or nr == 201 or nr == 228 { return 32 }
+    return 0
+}
+
+fn cw_mark_reach(fid: i64) {
+    if fid < 0 or fid >= g_fn_cnt { return }
+    if g_fn_reach[fid] == 1 { return }
+    g_fn_reach[fid] = 1
+    fp1 = fid + 1
+    for si in 0..g_fn_sc_cnt {
+        if fn_sc.fid_p1[si] == fp1 {
+            nr = fn_sc.nr[si]
+            if nr < 0 {
+                g_has_dyn_sc = 1
+            } else if nr < 384 {
+                g_sc_reach[nr] = 1
+            }
+        }
+    }
+    for c in 0..g_creloc_cnt {
+        if call_relocs.caller_fid_p1[c] == fp1 {
+            tfp1 = call_relocs.target_fid_p1[c]
+            if tfp1 > 0 {
+                cw_mark_reach(tfp1 - 1)
+            }
+        }
+    }
+}
+
+fn cw_stack_dfs(fid: i64) -> i64 {
+    if fid < 0 or fid >= g_fn_cnt { return 0 }
+    st = g_fn_visit[fid]
+    if st == 1 {
+        g_fn_rec[fid] = 1
+        return -1
+    }
+    if st == 2 {
+        if g_fn_rec[fid] == 1 { return -1 }
+        return fns.max_stack[fid]
+    }
+    g_fn_visit[fid] = 1
+    max_child = 0
+    saw_rec = 0
+    fp1 = fid + 1
+    for c in 0..g_creloc_cnt {
+        if call_relocs.caller_fid_p1[c] == fp1 {
+            tfp1 = call_relocs.target_fid_p1[c]
+            if tfp1 > 0 {
+                cv = cw_stack_dfs(tfp1 - 1)
+                if cv < 0 {
+                    saw_rec = 1
+                } else if cv > max_child {
+                    max_child = cv
+                }
+            }
+        }
+    }
+    g_fn_visit[fid] = 2
+    if saw_rec == 1 {
+        g_fn_rec[fid] = 1
+        return -1
+    }
+    tot = fns.frame_bytes[fid] + max_child
+    fns.max_stack[fid] = tot
+    return tot
+}
+
+fn analyze_closed_world() {
+    if g_win64 == 1 { return }
+    # Mark top-level direct syscalls (fid_p1 == 0)
+    for si in 0..g_fn_sc_cnt {
+        if fn_sc.fid_p1[si] == 0 {
+            nr = fn_sc.nr[si]
+            if nr < 0 {
+                g_has_dyn_sc = 1
+            } else if nr < 384 {
+                g_sc_reach[nr] = 1
+            }
+        }
+    }
+    # Always allow clean process exit & signal return
+    g_sc_reach[15] = 1
+    g_sc_reach[60] = 1
+    g_sc_reach[231] = 1
+
+    # Propagate reachability & syscalls from top-level calls
+    for c in 0..g_creloc_cnt {
+        if call_relocs.caller_fid_p1[c] == 0 {
+            tfp1 = call_relocs.target_fid_p1[c]
+            if tfp1 > 0 {
+                cw_mark_reach(tfp1 - 1)
+            }
+        }
+    }
+
+    # Compute worst-case static stack depth & detect recursion cycles
+    max_child = 0
+    saw_rec = 0
+    for c in 0..g_creloc_cnt {
+        if call_relocs.caller_fid_p1[c] == 0 {
+            tfp1 = call_relocs.target_fid_p1[c]
+            if tfp1 > 0 {
+                cv = cw_stack_dfs(tfp1 - 1)
+                if cv < 0 {
+                    saw_rec = 1
+                } else if cv > max_child {
+                    max_child = cv
+                }
+            }
+        }
+    }
+    g_stack_unbounded = saw_rec
+    g_stack_max_bytes = g_main_frame_bytes + max_child
+
+    # Check @no_recurse on all reachable (and declared) functions
+    for f in 0..g_fn_cnt {
+        if fns.no_recurse[f] == 1 {
+            if g_fn_visit[f] == 0 {
+                cw_stack_dfs(f)
+            }
+            if g_fn_rec[f] == 1 {
+                file_write(2, "error: @no_recurse function '")
+                diag_span(fns.start[f], fns.length[f])
+                file_write(2, "' participates in or reaches recursion cycle\n")
+                g_err_cnt += 1
+            }
+        }
+    }
+
+    # Enforce --stack-budget N
+    if g_stack_budget > 0 {
+        if g_stack_unbounded == 1 {
+            file_write(2, "error: stack budget exceeded (unbounded recursion detected)\n")
+            g_err_cnt += 1
+        } else if g_stack_max_bytes > g_stack_budget {
+            file_write(2, "error: stack budget exceeded: ")
+            diag_write_u64(g_stack_max_bytes)
+            file_write(2, " bytes > limit ")
+            diag_write_u64(g_stack_budget)
+            file_write(2, " bytes\n")
+            g_err_cnt += 1
+        }
+    }
+
+    # Collect sorted reachable syscall list & capability bits
+    g_cap_bits = 0
+    g_sc_rec_cnt = 0
+    for nr in 0..384 {
+        if g_sc_reach[nr] == 1 {
+            g_cap_bits = g_cap_bits | cw_cap_bit_for(nr)
+            if g_sc_rec_cnt < 128 {
+                sc_list.nr[g_sc_rec_cnt] = nr
+                g_sc_rec_cnt += 1
+            }
+        }
+    }
+}
+
+fn ro_emit_bpf(op: i64, jt: i64, jf: i64, k: i64) {
+    p = g_ro_len
+    rodata[p] = op & 255
+    rodata[p + 1] = (op >> 8) & 255
+    rodata[p + 2] = jt & 255
+    rodata[p + 3] = jf & 255
+    rodata[p + 4] = k & 255
+    rodata[p + 5] = (k >> 8) & 255
+    rodata[p + 6] = (k >> 16) & 255
+    rodata[p + 7] = (k >> 24) & 255
+    g_ro_len = p + 8
+}
+
+fn emit_seccomp_trampoline() {
+    if g_has_dyn_sc == 1 {
+        file_write(2, "error: --emit-seccomp cannot guarantee soundness with dynamic syscall in core1\n")
+        g_err_cnt += 1
+        return
+    }
+    if g_sc_rec_cnt > 120 {
+        file_write(2, "error: --emit-seccomp syscall list exceeds compact BPF limit\n")
+        g_err_cnt += 1
+        return
+    }
+    # 8-byte align rodata before BPF program
+    loop (g_ro_len & 7) != 0 {
+        rodata[g_ro_len] = 0
+        g_ro_len += 1
+    }
+    ro_bpf = g_ro_len
+    m = g_sc_rec_cnt
+    # 0: LD_W_ABS k=4 (seccomp_data.arch)
+    ro_emit_bpf(0x0020, 0, 0, 4)
+    # 1: JEQ_K jt=1, jf=0, AUDIT_ARCH_X86_64 (0xC000003E)
+    ro_emit_bpf(0x0015, 1, 0, 0xC000003E)
+    # 2: RET_K SECCOMP_RET_KILL_PROCESS (0x80000000)
+    ro_emit_bpf(0x0006, 0, 0, 0x80000000)
+    # 3: LD_W_ABS k=0 (seccomp_data.nr)
+    ro_emit_bpf(0x0020, 0, 0, 0)
+    for i in 0..m {
+        ro_emit_bpf(0x0015, m - i, 0, sc_list.nr[i])
+    }
+    # 4+m: KILL_PROCESS, 5+m: ALLOW
+    ro_emit_bpf(0x0006, 0, 0, 0x80000000)
+    ro_emit_bpf(0x0006, 0, 0, 0x7FFF0000)
+
+    total_insns = 6 + m
+    tramp_off = g_code_len
+    if g_sc_tramp_jmp_p1 > 0 {
+        patch_rel32(g_sc_tramp_jmp_p1 - 1, tramp_off)
+    }
+    # prctl(PR_SET_NO_NEW_PRIVS=38, 1, 0, 0, 0)
+    emit_hex("B89D000000BF26000000BE0100000031D24531D24531C00F05")
+    # Build struct sock_fprog { u16 len; u64 filter } on stack
+    emit_hex("488D05")
+    add_ro_reloc(ro_bpf)
+    emit_hex("50B8")
+    emit_u32(total_insns)
+    # syscall(SYS_seccomp=317, SECCOMP_SET_MODE_FILTER=1, 0, rsp)
+    emit_hex("504889E2BF0100000031F6B83D0100000F054883C4104885C0")
+    p_sc_ok = emit_jcc(0x84)
+    # Failed to install seccomp filter -> exit_group(126)
+    emit_hex("BF7E000000B8E70000000F05")
+    patch_rel32(p_sc_ok, g_code_len)
+    p_ret = emit_jmp()
+    patch_rel32(p_ret, g_sc_ret_off)
+}
+
 fn compile_program() {
     # Reserve rwdata[0..7] = __argc, rwdata[8..15] = __argv
     alloc_rw_slot8()
@@ -4114,7 +4391,14 @@ fn compile_program() {
     # Linux --protect hardening: prctl(PR_SET_DUMPABLE=4, 0, 0, 0, 0)
     # Kernel enforces EPERM on ptrace(ATTACH) and EACCES on /proc/<pid>/{mem,environ} (same UID).
     if g_win64 == 0 and g_protect == 1 {
+        record_sc(157)
         emit_hex("B89D000000BF0400000031F631D24531D24531C00F05")
+    }
+    if g_win64 == 0 and g_emit_seccomp == 1 {
+        emit_u8(0xE9)
+        g_sc_tramp_jmp_p1 = g_code_len + 1
+        emit_u32(0)
+        g_sc_ret_off = g_code_len
     }
 
     loop peek_kind() != 12 {
@@ -4159,6 +4443,9 @@ fn compile_program() {
             add_ro_reloc(ro_cov)
             emit_hu32("48C7C2", 0x241)
             emit_hu32("49C7C2", 0x1A4)
+            record_sc(257)
+            record_sc(1)
+            record_sc(3)
             emit_hu32("48C7C0", 257)
             emit_hex("0F054885C0")
             p_cov_skip = emit_jcc(0x88)
@@ -4172,6 +4459,7 @@ fn compile_program() {
             patch_rel32(p_cov_skip, g_code_len)
             emit_u8(0x5F)
         }
+        record_sc(231)
         emit_hu32("48C7C0", 231)
         emit_hex("0F05")
     }
@@ -4180,22 +4468,9 @@ fn compile_program() {
     main_fbytes = ((main_nloc * 8) + 63) & 0xFFFF0
     if main_fbytes < 2048 { main_fbytes = 2048 }
     patch_u32(p_main_frame, main_fbytes)
+    g_main_frame_bytes = main_fbytes + 16
 
-    # Patch RIP-relative .rodata and W^X .rwdata relocations (Linux ELF64; PE64 patches in build_pe64)
-    if g_win64 == 0 {
-        code_len = g_code_len
-        ro_len = g_ro_len
-        rc = g_reloc_cnt
-        for r in 0..rc {
-            if relocs.is_rw[r] == 1 {
-                patch_rel32(relocs.code_off[r], code_len + ro_len + 0x1000 + relocs.ro_off[r])
-            } else {
-                patch_rel32(relocs.code_off[r], code_len + relocs.ro_off[r])
-            }
-        }
-    }
-
-    # Patch function call relocations
+    # Patch function call relocations & record target_fid_p1 for closed-world analysis
     cc = g_creloc_cnt
     fc = g_fn_cnt
     c = 0
@@ -4217,6 +4492,7 @@ fn compile_program() {
             loop f < fc {
                 if fns.owner_sid_p1[f] == 0 and fns.mod_id[f] == t_mod and spans_eq(fns.start[f], fns.length[f], ns, nl) == 1 {
                     patch_rel32(call_relocs.patch_pos[c], fns.code_off[f])
+                    call_relocs.target_fid_p1[c] = f + 1
                     matched_f = 1
                     break
                 }
@@ -4227,6 +4503,7 @@ fn compile_program() {
             loop f < fc {
                 if fns.owner_sid_p1[f] == 0 and fns.mod_id[f] == c_mod and spans_eq(fns.start[f], fns.length[f], ns, nl) == 1 {
                     patch_rel32(call_relocs.patch_pos[c], fns.code_off[f])
+                    call_relocs.target_fid_p1[c] = f + 1
                     matched_f = 1
                     break
                 }
@@ -4238,12 +4515,33 @@ fn compile_program() {
             loop f < fc {
                 if fns.owner_sid_p1[f] == 0 and spans_eq(fns.start[f], fns.length[f], ns, nl) == 1 {
                     patch_rel32(call_relocs.patch_pos[c], fns.code_off[f])
+                    call_relocs.target_fid_p1[c] = f + 1
                     break
                 }
                 f += 1
             }
         }
         c += 1
+    }
+
+    # Closed-world stack budget, @no_recurse, syscall/capability analysis, and optional --emit-seccomp
+    analyze_closed_world()
+    if g_win64 == 0 and g_emit_seccomp == 1 and g_err_cnt == 0 {
+        emit_seccomp_trampoline()
+    }
+
+    # Patch RIP-relative .rodata and W^X .rwdata relocations (AFTER seccomp trampoline emission!)
+    if g_win64 == 0 {
+        code_len = g_code_len
+        ro_len = g_ro_len
+        rc = g_reloc_cnt
+        for r in 0..rc {
+            if relocs.is_rw[r] == 1 {
+                patch_rel32(relocs.code_off[r], code_len + ro_len + 0x1000 + relocs.ro_off[r])
+            } else {
+                patch_rel32(relocs.code_off[r], code_len + relocs.ro_off[r])
+            }
+        }
     }
 
     # Patch optional compile-time std.log config call (emitted only when std.log was imported).

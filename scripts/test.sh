@@ -923,4 +923,126 @@ R45_ESC_ERR="$($CLEAN_ENV "$ROOT/build/stratac" "$TMP/r45_esc.core" "$TMP/r45_es
 printf '%s' "$R45_ESC_ERR" | grep -q "warning: slice 's' backed by scope arena may dangle after return"
 printf '%s' "$R45_ESC_ERR" | grep -q "warning: slice 'saved' backed by scope arena escapes into outer variable"
 
-echo "PASS: all 22 zero-Python native test groups succeeded!"
+echo "[23/23] Round 46: static stack budget + @no_recurse + syscall/cap map + STRACAP trailer + --emit-seccomp + strata fuzz"
+cat > "$TMP/r46_simple.core" << 'R46SEOF'
+fn leaf(x: i64) -> i64 { return x + 1 }
+fn mid(x: i64) -> i64 { return leaf(x) * 2 }
+print(mid(20))
+R46SEOF
+"$STRATA" xray "$TMP/r46_simple.core" --json > "$TMP/r46_xray.json"
+grep -q '"stack_max_bytes":' "$TMP/r46_xray.json"
+grep -q '"stack_unbounded": false' "$TMP/r46_xray.json"
+grep -q '"recursive_functions": \[\]' "$TMP/r46_xray.json"
+grep -q '"capabilities": \["io"\]' "$TMP/r46_xray.json"
+grep -q '"syscalls": \[1, 15, 60, 231\]' "$TMP/r46_xray.json"
+
+"$STRATA" build "$TMP/r46_simple.core" -o "$TMP/r46_simple_ok" --stack-budget 4K
+$CLEAN_ENV "$TMP/r46_simple_ok" > "$TMP/r46_simple.out"
+printf '42\n' | diff -u - "$TMP/r46_simple.out"
+if "$STRATA" build "$TMP/r46_simple.core" -o "$TMP/r46_simple_fail" --stack-budget 1K >/dev/null 2>&1; then
+    echo "FAIL: --stack-budget 1K should have failed" >&2
+    exit 1
+fi
+
+cat > "$TMP/r46_rec_ok.core" << 'R46ROEOF'
+fn fact(n: i64) -> i64 {
+    if n <= 1 { return 1 }
+    return n * fact(n - 1)
+}
+print(fact(5))
+R46ROEOF
+"$STRATA" xray "$TMP/r46_rec_ok.core" --json > "$TMP/r46_rec.json"
+grep -q '"stack_unbounded": true' "$TMP/r46_rec.json"
+grep -q '"recursive_functions": \["fact"\]' "$TMP/r46_rec.json"
+if "$STRATA" build "$TMP/r46_rec_ok.core" -o "$TMP/r46_rec_fail" --stack-budget 64K >/dev/null 2>&1; then
+    echo "FAIL: unbounded recursion should fail --stack-budget" >&2
+    exit 1
+fi
+
+cat > "$TMP/r46_rec_bad.core" << 'R46RBEOF'
+@no_recurse
+fn ping(n: i64) -> i64 {
+    if n <= 0 { return 0 }
+    return pong(n - 1)
+}
+fn pong(n: i64) -> i64 { return ping(n) }
+print(ping(2))
+R46RBEOF
+if "$STRATA" build "$TMP/r46_rec_bad.core" -o "$TMP/r46_rec_bad" >/dev/null 2>&1; then
+    echo "FAIL: @no_recurse mutual recursion should fail" >&2
+    exit 1
+fi
+
+cat > "$TMP/r46_seccomp.core" << 'R46SCEOF'
+import std.sys
+buf p[32]
+buf b[4096]
+s = "/proc/self/status"
+for i in 0..s.len { p[i] = s[i] }
+p[s.len] = 0
+fd = sys.open(sys.slice_ptr(p[0..32]), 0, 0)
+n = sys.read(fd, sys.slice_ptr(b[0..4096]), 4096)
+sys.close(fd)
+sys.write(1, sys.slice_ptr(b[0..4096]), n)
+R46SCEOF
+"$STRATA" build "$TMP/r46_seccomp.core" -o "$TMP/r46_seccomp" --protect --emit-seccomp
+$CLEAN_ENV "$TMP/r46_seccomp" > "$TMP/r46_sc.out"
+grep -q '^NoNewPrivs:[[:space:]]*1$' "$TMP/r46_sc.out"
+grep -q '^Seccomp:[[:space:]]*2$' "$TMP/r46_sc.out"
+grep -q '^Seccomp_filters:[[:space:]]*1$' "$TMP/r46_sc.out"
+
+"$STRATA" build "$TMP/r46_simple.core" -o "$TMP/r46_simple_sc" --emit-seccomp
+"$STRATA" build "$TMP/r46_simple.core" --target windows-x86_64 -o "$TMP/r46_simple_w.exe"
+"$ROOT/build/strata-pack" pack "$TMP/r46_simple_w.exe" "$TMP/r46_simple_sc" "$TMP/r46_simple.suef" >/dev/null
+"$STRATA" inspect "$TMP/r46_simple.suef" --json > "$TMP/r46_ins.json"
+grep -q '"seccomp": true' "$TMP/r46_ins.json"
+grep -q '"stack_max_bytes":' "$TMP/r46_ins.json"
+grep -q '"capabilities": \["io"\]' "$TMP/r46_ins.json"
+grep -q '"syscalls": \[1, 15, 60, 231\]' "$TMP/r46_ins.json"
+
+cat > "$TMP/r46_dyn.core" << 'R46DEOF'
+core1 fn raw_sc(nr: i64) -> i64 clobbers(rax, rcx, r11) {
+    rax = nr
+    syscall
+    return rax
+}
+print(raw_sc(39))
+R46DEOF
+if "$STRATA" build "$TMP/r46_dyn.core" -o "$TMP/r46_dyn" --emit-seccomp >/dev/null 2>&1; then
+    echo "FAIL: dynamic core1 syscall should be rejected under --emit-seccomp" >&2
+    exit 1
+fi
+
+cat > "$TMP/r46_fz_clean.core" << 'R46FCEOF'
+fn check_buf(d: []u8) -> i64 {
+    if d.len == 0 { return 0 }
+    if d[0] == 123 {
+        if d.len > 1 and d[1] == 125 { return 2 }
+        return 1
+    }
+    return 0
+}
+R46FCEOF
+"$STRATA" fuzz "$TMP/r46_fz_clean.core" --fn check_buf --iters 40 --seed 42 --json > "$TMP/r46_fz_clean.json"
+grep -q '"ok":true' "$TMP/r46_fz_clean.json"
+grep -q '"crash":false' "$TMP/r46_fz_clean.json"
+grep -q '"execs":40' "$TMP/r46_fz_clean.json"
+
+cat > "$TMP/r46_fz_bug.core" << 'R46FBEOF'
+buf _lut[4]
+fn parse_oob(d: []u8) -> i64 {
+    if d.len >= 2 and d[0] == 123 and d[1] == 125 {
+        return _lut[d[0]]
+    }
+    return 0
+}
+R46FBEOF
+set +e
+"$STRATA" fuzz "$TMP/r46_fz_bug.core" --fn parse_oob --iters 100 --seed 7 --out-crash "$TMP/r46_crash.bin" --json > "$TMP/r46_fz_bug.json" 2>/dev/null
+R46_FZ_RC=$?
+set -e
+test "$R46_FZ_RC" -eq 1
+test -s "$TMP/r46_crash.bin"
+grep -q '"crash":true' "$TMP/r46_fz_bug.json"
+
+echo "PASS: all 23 zero-Python native test groups succeeded!"

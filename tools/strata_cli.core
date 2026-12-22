@@ -715,11 +715,12 @@ fn _print_help(fd: i64) {
     _puts(fd, "STRATA 0.8.0 — zero-Python native toolchain\n")
     _puts(fd, "Usage: strata <command> [options]\n\n")
     _puts(fd, "Commands:\n")
-    _puts(fd, "  build [file] [-o out] [--target T] [--profile P] [--protect] [-g] [--json]\n")
+    _puts(fd, "  build [file] [-o out] [--target T] [--profile P] [--protect] [--emit-seccomp] [--stack-budget N] [-g] [--json]\n")
     _puts(fd, "    targets: linux-x86_64 | windows-x86_64 | universal-x86_64 | linux-arm64 (experimental) | all\n")
-    _puts(fd, "  run [file] [--protect] [-g] [--json]\n")
+    _puts(fd, "  run [file] [--protect] [--emit-seccomp] [--stack-budget N] [-g] [--json]\n")
     _puts(fd, "  test [file|dir|--all] [--coverage] [--mutate] [--full] [--tag T] [--exclude-tag T] [--filter S] [--json]\n")
-    _puts(fd, "  check [file] [--warn-unused] [--json]\n")
+    _puts(fd, "  fuzz <file> --fn <name> [--iters N] [--seed S] [--max-len L] [--out-crash P] [--json]\n")
+    _puts(fd, "  check [file] [--warn-unused] [--stack-budget N] [--json]\n")
     _puts(fd, "  verify [file] [--json]\n")
     _puts(fd, "  xray [file] [--layer L] [--json]\n")
     _puts(fd, "  ir [file] [--layer L]\n")
@@ -2110,6 +2111,7 @@ if (strata_common.str_eq(cmd, "check") == 1 or strata_common.str_eq(cmd, "xray")
     cx_json = 0
     cx_warn_unused = 0
     cx_layer_p = 0
+    cx_sb_p = 0
     cx_src = 0
     cx_i = 2
     loop cx_i < argc {
@@ -2118,6 +2120,9 @@ if (strata_common.str_eq(cmd, "check") == 1 or strata_common.str_eq(cmd, "xray")
             cx_json = 1
         } else if _cstr_eq(ap, "--warn-unused") == 1 {
             cx_warn_unused = 1
+        } else if _cstr_eq(ap, "--stack-budget") == 1 and cx_i + 1 < argc {
+            cx_i += 1
+            cx_sb_p = rd_u64(argv_ptr + cx_i * 8)
         } else if _cstr_eq(ap, "--layer") == 1 and cx_i + 1 < argc {
             cx_i += 1
             cx_layer_p = rd_u64(argv_ptr + cx_i * 8)
@@ -2138,6 +2143,7 @@ if (strata_common.str_eq(cmd, "check") == 1 or strata_common.str_eq(cmd, "xray")
     }
     if cx_src != 0 and sys.access(cx_src, 0) == 0 {
         fl_wun = _intern_str("--warn-unused")
+        fl_sb = _intern_str("--stack-budget")
         _align8_pool()
         av = _pool_cur()
         _wr_u64_pool(stratac_bin)
@@ -2145,6 +2151,10 @@ if (strata_common.str_eq(cmd, "check") == 1 or strata_common.str_eq(cmd, "xray")
             _wr_u64_pool(fl_check)
             if cx_json == 1 { _wr_u64_pool(fl_json) }
             if cx_warn_unused == 1 { _wr_u64_pool(fl_wun) }
+            if cx_sb_p != 0 {
+                _wr_u64_pool(fl_sb)
+                _wr_u64_pool(cx_sb_p)
+            }
         } else if cx_is_ir == 1 {
             _wr_u64_pool(fl_ir)
             if cx_layer_p != 0 {
@@ -2157,6 +2167,10 @@ if (strata_common.str_eq(cmd, "check") == 1 or strata_common.str_eq(cmd, "xray")
                 _wr_u64_pool(fl_layer)
                 _wr_u64_pool(cx_layer_p)
             }
+            if cx_sb_p != 0 {
+                _wr_u64_pool(fl_sb)
+                _wr_u64_pool(cx_sb_p)
+            }
             if cx_json == 1 { _wr_u64_pool(fl_json) }
         }
         _emit_dep_flags(fl_dep)
@@ -2165,6 +2179,253 @@ if (strata_common.str_eq(cmd, "check") == 1 or strata_common.str_eq(cmd, "xray")
         sys.execve(stratac_bin, av, envp_ptr)
         exit(127)
     }
+}
+
+# 0c) fuzz <file.core> --fn <name> [--iters N] [--seed S] [--max-len L] [--out-crash P] [--json]
+fn _puts_cstr_fd(fd: i64, ptr: i64) {
+    n = 0
+    loop strata_common.rd_u8(ptr + n) != 0 { n += 1 }
+    if n > 0 { sys.write(fd, ptr, n) }
+}
+
+fn _p_int_fd(fd: i64, v: i64) {
+    if v == 0 {
+        sys.write(fd, sys.slice_ptr("0"), 1)
+        return
+    }
+    buf_pos = 31
+    q = v
+    neg = 0
+    if q < 0 {
+        neg = 1
+        q = 0 - q
+    }
+    loop q > 0 and buf_pos >= 1 {
+        d = q - (q / 10) * 10
+        _toml[16350 + buf_pos - 31] = 48 + d
+        buf_pos -= 1
+        q = q / 10
+    }
+    if neg == 1 and buf_pos >= 0 {
+        _toml[16350 + buf_pos - 31] = 45
+        buf_pos -= 1
+    }
+    st_i = 16350 + buf_pos + 1 - 31
+    ln_i = 16351 - st_i
+    sys.write(fd, sys.slice_ptr(_toml[st_i..st_i + ln_i]), ln_i)
+}
+
+fn _parse_u64_cstr(ptr: i64) -> i64 {
+    v = 0
+    i = 0
+    loop i < 20 {
+        c = strata_common.rd_u8(ptr + i)
+        if c < 48 or c > 57 { break }
+        v = v * 10 + (c - 48)
+        i += 1
+    }
+    return v
+}
+
+if strata_common.str_eq(cmd, "fuzz") == 1 and sys.access(stratac_bin, 1) == 0 {
+    fz_src = 0
+    fz_fn = 0
+    fz_iters = 500
+    fz_seed = 828910080564
+    fz_max = 64
+    fz_crash = _intern_str("/tmp/strata_fuzz_crash.bin")
+    fz_json = 0
+    fi = 2
+    loop fi < argc {
+        ap = rd_u64(argv_ptr + fi * 8)
+        if _cstr_eq(ap, "--fn") == 1 and fi + 1 < argc {
+            fi += 1
+            fz_fn = rd_u64(argv_ptr + fi * 8)
+        } else if _cstr_eq(ap, "--iters") == 1 and fi + 1 < argc {
+            fi += 1
+            fz_iters = _parse_u64_cstr(rd_u64(argv_ptr + fi * 8))
+        } else if _cstr_eq(ap, "--seed") == 1 and fi + 1 < argc {
+            fi += 1
+            fz_seed = _parse_u64_cstr(rd_u64(argv_ptr + fi * 8))
+        } else if _cstr_eq(ap, "--max-len") == 1 and fi + 1 < argc {
+            fi += 1
+            fz_max = _parse_u64_cstr(rd_u64(argv_ptr + fi * 8))
+        } else if _cstr_eq(ap, "--out-crash") == 1 and fi + 1 < argc {
+            fi += 1
+            fz_crash = rd_u64(argv_ptr + fi * 8)
+        } else if _cstr_eq(ap, "--json") == 1 {
+            fz_json = 1
+        } else if strata_common.rd_u8(ap) != 45 {
+            fz_src = ap
+        }
+        fi += 1
+    }
+    if fz_src == 0 or fz_fn == 0 {
+        _puts(2, "Usage: strata fuzz <file.core> --fn <name> [--iters N] [--seed S] [--max-len L] [--out-crash P] [--json]\n")
+        exit(2)
+    }
+    if fz_iters < 1 { fz_iters = 1 }
+    if fz_max < 1 { fz_max = 1 }
+    if fz_max > 256 { fz_max = 256 }
+    if fz_seed == 0 { fz_seed = 1 }
+
+    rfd_fz = sys.open(fz_src, 0, 0)
+    if rfd_fz < 0 {
+        _puts(2, "strata fuzz: cannot open input file\n")
+        exit(2)
+    }
+    fz_sz = sys.read(rfd_fz, sys.slice_ptr(_toml[0..16000]), 16000)
+    sys.close(rfd_fz)
+    if fz_sz < 0 { fz_sz = 0 }
+    has_sys_imp = 0
+    has_ar_imp = 0
+    si_f = 0
+    loop si_f + 8 < fz_sz {
+        if _toml[si_f] == 115 and _toml[si_f + 1] == 116 and _toml[si_f + 2] == 100 and _toml[si_f + 3] == 46 and _toml[si_f + 4] == 115 and _toml[si_f + 5] == 121 and _toml[si_f + 6] == 115 {
+            has_sys_imp = 1
+        }
+        if _toml[si_f] == 115 and _toml[si_f + 1] == 116 and _toml[si_f + 2] == 100 and _toml[si_f + 3] == 46 and _toml[si_f + 4] == 97 and _toml[si_f + 5] == 114 and _toml[si_f + 6] == 101 and _toml[si_f + 7] == 110 and _toml[si_f + 8] == 97 {
+            has_ar_imp = 1
+        }
+        si_f += 1
+    }
+    fz_core = _pool_cur()
+    _pb_str("/tmp/strata_fz_")
+    _pb_int(sys.getpid())
+    _pb_str(".core")
+    _pb_ch(0)
+    fz_bin = _pool_cur()
+    _pb_str("/tmp/strata_fz_")
+    _pb_int(sys.getpid())
+    _pb_ch(0)
+    wfd_fz = sys.open(fz_core, 577, 420)
+    if wfd_fz < 0 {
+        _puts(2, "strata fuzz: cannot create temp harness\n")
+        exit(2)
+    }
+    if has_sys_imp == 0 {
+        _puts(wfd_fz, "import std.sys\n")
+    }
+    if has_ar_imp == 0 {
+        _puts(wfd_fz, "import std.arena\n")
+    }
+    if fz_sz > 0 {
+        sys.write(wfd_fz, sys.slice_ptr(_toml[0..16000]), fz_sz)
+    }
+    _puts(wfd_fz, "\n# --- STRATA coverage-guided fuzz harness ---\n")
+    _puts(wfd_fz, "buf _fz_corp[8192]\nbuf _fz_clen[256]\nbuf _fz_inp[256]\nbuf _fz_st[16]\nbuf _fz_seen[512]\nbuf _fz_cp[256]\n")
+    _puts(wfd_fz, "fn _fz_run_all() {\n")
+    _puts(wfd_fz, "    shm = __sys_shm_alloc(4096)\n")
+    _puts(wfd_fz, "    _fz_clen[0] = 0\n")
+    _puts(wfd_fz, "    _fz_corp[256] = 97\n    _fz_clen[1] = 1\n")
+    _puts(wfd_fz, "    _fz_corp[512] = 123\n    _fz_corp[513] = 125\n    _fz_clen[2] = 2\n")
+    _puts(wfd_fz, "    _fz_corp[768] = 91\n    _fz_corp[769] = 93\n    _fz_clen[3] = 2\n")
+    _puts(wfd_fz, "    _fz_corp[1024] = 48\n    _fz_clen[4] = 1\n")
+    _puts(wfd_fz, "    _fz_corp[1280] = 34\n    _fz_corp[1281] = 120\n    _fz_corp[1282] = 34\n    _fz_clen[5] = 3\n")
+    _puts(wfd_fz, "    ccnt = 6\n")
+    _puts(wfd_fz, "    rng = ")
+    _p_int_fd(wfd_fz, fz_seed)
+    _puts(wfd_fz, "\n    iters = ")
+    _p_int_fd(wfd_fz, fz_iters)
+    _puts(wfd_fz, "\n    maxl = ")
+    _p_int_fd(wfd_fz, fz_max)
+    _puts(wfd_fz, "\n    cov_hits = 0\n    execs = 0\n    for it in 0..iters {\n")
+    _puts(wfd_fz, "        rng = rng ^ (rng << 13)\n        rng = rng ^ (rng >> 7)\n        rng = rng ^ (rng << 17)\n        ci = (rng & 2147483647) % ccnt\n")
+    _puts(wfd_fz, "        cl = _fz_clen[ci]\n")
+    _puts(wfd_fz, "        for k in 0..cl { _fz_inp[k] = _fz_corp[ci * 256 + k] }\n")
+    _puts(wfd_fz, "        if it >= ccnt {\n")
+    _puts(wfd_fz, "            rng = rng ^ (rng << 13)\n            rng = rng ^ (rng >> 7)\n            rng = rng ^ (rng << 17)\n")
+    _puts(wfd_fz, "            mop = (rng & 2147483647) % 4\n")
+    _puts(wfd_fz, "            if mop == 0 and cl < maxl {\n")
+    _puts(wfd_fz, "                _fz_inp[cl] = (rng >> 8) & 127\n                cl += 1\n")
+    _puts(wfd_fz, "            } else if mop == 1 and cl > 0 {\n")
+    _puts(wfd_fz, "                pos = ((rng >> 8) & 2147483647) % cl\n")
+    _puts(wfd_fz, "                _fz_inp[pos] = _fz_inp[pos] ^ (1 << ((rng >> 16) & 7))\n")
+    _puts(wfd_fz, "            } else if mop == 2 and cl > 0 {\n")
+    _puts(wfd_fz, "                cl -= 1\n")
+    _puts(wfd_fz, "            } else if cl > 0 {\n")
+    _puts(wfd_fz, "                pos2 = ((rng >> 8) & 2147483647) % cl\n")
+    _puts(wfd_fz, "                _fz_inp[pos2] = (rng >> 16) & 255\n")
+    _puts(wfd_fz, "            }\n")
+    _puts(wfd_fz, "        }\n")
+    _puts(wfd_fz, "        for zi in 0..64 { arena.wr64(shm, zi, 0) }\n")
+    _puts(wfd_fz, "        pid = sys.fork()\n")
+    _puts(wfd_fz, "        if pid == 0 {\n")
+    _puts(wfd_fz, "            ")
+    _puts_cstr_fd(wfd_fz, fz_fn)
+    _puts(wfd_fz, "(_fz_inp[0..cl])\n")
+    _puts(wfd_fz, "            __cov_copy(shm)\n")
+    _puts(wfd_fz, "            exit(0)\n")
+    _puts(wfd_fz, "        }\n")
+    _puts(wfd_fz, "        execs += 1\n")
+        _puts(wfd_fz, "        sys.wait4(pid, sys.slice_ptr(_fz_st[0..16]), 0, 0)\n")
+    _puts(wfd_fz, "        st = _fz_st[0] | (_fz_st[1] << 8)\n")
+    _puts(wfd_fz, "        sig = st & 127\n")
+    _puts(wfd_fz, "        rc = (st >> 8) & 255\n")
+    _puts(wfd_fz, "        if sig != 0 or rc != 0 {\n")
+    _puts(wfd_fz, "            _fz_cs = \"")
+    _puts_cstr_fd(wfd_fz, fz_crash)
+    _puts(wfd_fz, "\"\n")
+    _puts(wfd_fz, "            for _fci in 0.._fz_cs.len { _fz_cp[_fci] = _fz_cs[_fci] }\n")
+    _puts(wfd_fz, "            _fz_cp[_fz_cs.len] = 0\n")
+    _puts(wfd_fz, "            cfd = sys.open(sys.slice_ptr(_fz_cp[0..256]), 577, 420)\n")
+    _puts(wfd_fz, "            if cfd >= 0 {\n                sys.write(cfd, sys.slice_ptr(_fz_inp[0..cl]), cl)\n                sys.close(cfd)\n            }\n")
+    if fz_json == 1 {
+        _puts(wfd_fz, "            print(\"{\\\"schema_version\\\":\\\"1.0\\\",\\\"ok\\\":false,\\\"command\\\":\\\"fuzz\\\",\\\"crash\\\":true,\\\"execs\\\":{execs},\\\"corpus\\\":{ccnt},\\\"cov_probes\\\":{cov_hits},\\\"len\\\":{cl},\\\"sig\\\":{sig},\\\"exit_code\\\":{rc}}\")\n")
+    } else {
+        _puts(wfd_fz, "            print(\"CRASH iter={execs} len={cl} sig={sig} exit={rc} cov={cov_hits} saved=")
+        _puts_cstr_fd(wfd_fz, fz_crash)
+        _puts(wfd_fz, "\")\n")
+    }
+    _puts(wfd_fz, "            __sys_shm_free(shm, 4096)\n            exit(1)\n")
+    _puts(wfd_fz, "        }\n")
+    _puts(wfd_fz, "        gained = 0\n")
+    _puts(wfd_fz, "        for bi in 0..512 {\n")
+    _puts(wfd_fz, "            cb = arena.rd8(shm + bi)\n")
+    _puts(wfd_fz, "            if cb != 0 and _fz_seen[bi] == 0 {\n")
+    _puts(wfd_fz, "                _fz_seen[bi] = 1\n")
+    _puts(wfd_fz, "                cov_hits += 1\n")
+    _puts(wfd_fz, "                gained = 1\n")
+    _puts(wfd_fz, "            }\n")
+    _puts(wfd_fz, "        }\n")
+    _puts(wfd_fz, "        if gained == 1 and ccnt < 32 {\n")
+    _puts(wfd_fz, "            for ck in 0..cl { _fz_corp[ccnt * 256 + ck] = _fz_inp[ck] }\n")
+    _puts(wfd_fz, "            _fz_clen[ccnt] = cl\n")
+    _puts(wfd_fz, "            ccnt += 1\n")
+    _puts(wfd_fz, "        }\n")
+    _puts(wfd_fz, "    }\n")
+    _puts(wfd_fz, "    __sys_shm_free(shm, 4096)\n")
+    if fz_json == 1 {
+        _puts(wfd_fz, "    print(\"{\\\"schema_version\\\":\\\"1.0\\\",\\\"ok\\\":true,\\\"command\\\":\\\"fuzz\\\",\\\"crash\\\":false,\\\"execs\\\":{execs},\\\"corpus\\\":{ccnt},\\\"cov_probes\\\":{cov_hits}}\")\n")
+    } else {
+        _puts(wfd_fz, "    print(\"OK fuzz execs={execs} corpus={ccnt} cov_probes={cov_hits} crashes=0\")\n")
+    }
+    _puts(wfd_fz, "}\n_fz_run_all()\n")
+    sys.close(wfd_fz)
+
+    _align8_pool()
+    avf = _pool_cur()
+    _wr_u64_pool(stratac_bin)
+    _wr_u64_pool(fl_dbg)
+    _wr_u64_pool(fl_cov)
+    _emit_dep_flags(fl_dep)
+    _wr_u64_pool(fz_core)
+    _wr_u64_pool(fz_bin)
+    _wr_u64_pool(0)
+    rc_fc = _spawn_argv(stratac_bin, avf, envp_ptr)
+    if rc_fc != 0 {
+        sys.unlink(fz_core)
+        sys.unlink(fz_bin)
+        exit(rc_fc)
+    }
+    _align8_pool()
+    avfe = _pool_cur()
+    _wr_u64_pool(fz_bin)
+    _wr_u64_pool(0)
+    rc_fe = _spawn_argv(fz_bin, avfe, envp_ptr)
+    sys.unlink(fz_core)
+    sys.unlink(fz_bin)
+    exit(rc_fe)
 }
 
 # 0b2) debug <file.core> -> native build/strata-debug (zero Python)
@@ -3529,6 +3790,8 @@ if strata_common.str_eq(cmd, "build") == 1 or strata_common.str_eq(cmd, "run") =
 if is_brt == 1 and sys.access(stratac_bin, 1) == 0 {
     want_debug = 0
     want_protect = 0
+    want_seccomp = 0
+    sb_p = 0
     want_json = 0
     want_all = 0
     want_cov = 0
@@ -3561,6 +3824,11 @@ if is_brt == 1 and sys.access(stratac_bin, 1) == 0 {
             want_debug = 1
         } else if _cstr_eq(ap, "--protect") == 1 {
             want_protect = 1
+        } else if _cstr_eq(ap, "--emit-seccomp") == 1 {
+            want_seccomp = 1
+        } else if _cstr_eq(ap, "--stack-budget") == 1 and i + 1 < argc {
+            i += 1
+            sb_p = rd_u64(argv_ptr + i * 8)
         } else if _cstr_eq(ap, "--json") == 1 {
             want_json = 1
         } else if _cstr_starts_with(ap, "--log-") == 1 {
@@ -3633,6 +3901,8 @@ if is_brt == 1 and sys.access(stratac_bin, 1) == 0 {
                     _pb_int(sys.getpid())
                     _pb_ch(0)
                 }
+                fl_sec = _intern_str("--emit-seccomp")
+                fl_sb_b = _intern_str("--stack-budget")
                 _align8_pool()
                 av = _pool_cur()
                 _wr_u64_pool(stratac_bin)
@@ -3647,6 +3917,8 @@ if is_brt == 1 and sys.access(stratac_bin, 1) == 0 {
                 if flt_p != 0 { _wr_u64_pool(fl_flt_s); _wr_u64_pool(flt_p) }
                 if want_debug == 1 { _wr_u64_pool(fl_dbg) }
                 if want_protect == 1 { _wr_u64_pool(fl_prot) }
+                if want_seccomp == 1 { _wr_u64_pool(fl_sec) }
+                if sb_p != 0 { _wr_u64_pool(fl_sb_b); _wr_u64_pool(sb_p) }
                 for lfi in 0..log_fc { _wr_u64_pool(atomic.load(_log_fl_ptr() + lfi * 8)) }
                 _emit_dep_flags(fl_dep)
                 _wr_u64_pool(src_p)
@@ -3820,11 +4092,15 @@ if is_brt == 1 and sys.access(stratac_bin, 1) == 0 {
                 _pb_str("/tmp/strata_win_")
                 _pb_int(sys.getpid())
                 _pb_ch(0)
+                fl_sec_u = _intern_str("--emit-seccomp")
+                fl_sb_u = _intern_str("--stack-budget")
                 _align8_pool()
                 av1 = _pool_cur()
                 _wr_u64_pool(stratac_bin)
                 if want_debug == 1 { _wr_u64_pool(fl_dbg) }
                 if want_protect == 1 { _wr_u64_pool(fl_prot) }
+                if want_seccomp == 1 { _wr_u64_pool(fl_sec_u) }
+                if sb_p != 0 { _wr_u64_pool(fl_sb_u); _wr_u64_pool(sb_p) }
                 _wr_u64_pool(src_p)
                 _wr_u64_pool(lin_tmp)
                 _wr_u64_pool(0)
@@ -3914,11 +4190,15 @@ if is_brt == 1 and sys.access(stratac_bin, 1) == 0 {
                 _pb_str(".exe")
                 _pb_ch(0)
 
+                fl_sec_a = _intern_str("--emit-seccomp")
+                fl_sb_a = _intern_str("--stack-budget")
                 _align8_pool()
                 av1 = _pool_cur()
                 _wr_u64_pool(stratac_bin)
                 if want_debug == 1 { _wr_u64_pool(fl_dbg) }
                 if want_protect == 1 { _wr_u64_pool(fl_prot) }
+                if want_seccomp == 1 { _wr_u64_pool(fl_sec_a) }
+                if sb_p != 0 { _wr_u64_pool(fl_sb_a); _wr_u64_pool(sb_p) }
                 _emit_dep_flags(fl_dep)
                 _wr_u64_pool(src_p)
                 _wr_u64_pool(lin_out)
@@ -3939,6 +4219,8 @@ if is_brt == 1 and sys.access(stratac_bin, 1) == 0 {
                 rc = _spawn_argv(stratac_bin, av2, envp_ptr)
                 exit(rc)
             }
+            fl_sec_s = _intern_str("--emit-seccomp")
+            fl_sb_s = _intern_str("--stack-budget")
             _align8_pool()
             av = _pool_cur()
             _wr_u64_pool(stratac_bin)
@@ -3946,6 +4228,8 @@ if is_brt == 1 and sys.access(stratac_bin, 1) == 0 {
             if _cstr_eq(tgt_p, "linux-arm64") == 1 { _wr_u64_pool(fl_arm64) }
             if want_debug == 1 { _wr_u64_pool(fl_dbg) }
             if want_protect == 1 { _wr_u64_pool(fl_prot) }
+            if want_seccomp == 1 { _wr_u64_pool(fl_sec_s) }
+            if sb_p != 0 { _wr_u64_pool(fl_sb_s); _wr_u64_pool(sb_p) }
             for lfi in 0..log_fc { _wr_u64_pool(atomic.load(_log_fl_ptr() + lfi * 8)) }
             _emit_dep_flags(fl_dep)
             _wr_u64_pool(src_p)

@@ -130,6 +130,24 @@ fn emit_win_write_rcx_r8() -> i64 {
     return 0
 }
 
+fn record_sc(nr: i64) {
+    if g_win64 == 1 { return }
+    fp1 = g_cur_fid_p1
+    cnt = g_fn_sc_cnt
+    # Deduplicate per (fid_p1, nr)
+    i = cnt - 1
+    loop i >= 0 {
+        if fn_sc.fid_p1[i] == fp1 and fn_sc.nr[i] == nr { return }
+        if fn_sc.fid_p1[i] != fp1 { break }
+        i -= 1
+    }
+    if cnt < 4096 {
+        fn_sc.fid_p1[cnt] = fp1
+        fn_sc.nr[cnt] = nr
+        g_fn_sc_cnt = cnt + 1
+    }
+}
+
 fn alloc_rw_slot8() -> i64 {
     off = g_rw_len
     for k in 0..8 {
@@ -234,6 +252,7 @@ fn emit_mmap_to_slot(total_bytes: i64, ro_off: i64) {
         return
     }
     # rax=9 (mmap), rdi=0, rsi=total_bytes, rdx=3, r10=0x22, r8=-1, r9=0
+    record_sc(9)
     emit_hu32("48C7C0", 9)
     emit_hu32("48C7C7", 0)
     emit_hu32("48C7C6", total_bytes)
