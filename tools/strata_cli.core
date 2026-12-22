@@ -45,8 +45,11 @@ buf _vsha_tail[64]
 var g_cap_len, g_v_bytes, g_v_repro, g_v_rwx, g_v_wx_ok, t_has_deps: i64
 buf _t_outdir[512]
 buf _st_digits[24]
-buf _t_dep_buf[8192]
-table t_deps[16] {
+buf _t_dep_buf[32768]
+buf _t_lock[32768]
+buf _t_dents[8192]
+buf _t_path[1024]
+table t_deps[64] {
     off: i64
     len: i64
 }
@@ -731,10 +734,13 @@ fn _print_help(fd: i64) {
     _puts(fd, "  new <dir> [--json]\n")
     _puts(fd, "  project [--json]\n")
     _puts(fd, "  fetch [--json]\n")
-    _puts(fd, "  sync [--frozen] [--offline] [--registry URL] [--json]\n")
-    _puts(fd, "  add <name>[@<ver>] [--path P | --git URL [--rev R] | --registry URL] [--json]\n")
+    _puts(fd, "  sync [--frozen] [--offline] [--registry URL] [--key-file F] [--json]\n")
+    _puts(fd, "  update [pkg] [--registry URL] [--key-file F] [--json]\n")
+    _puts(fd, "  add <name>[@<req>] [--path P | --git URL [--rev R] | --registry URL] [--key-file F] [--no-verify] [--json]\n")
     _puts(fd, "  remove <name> [--json]\n")
-    _puts(fd, "  search [query] [--registry URL] [--json]\n")
+    _puts(fd, "  list | tree [--json]\n")
+    _puts(fd, "  cache [path|list|clean] [--json]\n")
+    _puts(fd, "  search [query] [--registry URL] [--key-file F] [--json]\n")
     _puts(fd, "  pkg <pack|unpack|inspect|index> ...\n")
     _puts(fd, "  clean [--json]\n")
     _puts(fd, "  sign / verify-sig / inspect / exec / repl (JIT v2: fn, loops, :fns, :load, :disasm) / log / dev / features\n")
@@ -811,7 +817,7 @@ fn _toml_find_qval(a: i64, b: i64, key: []u8) -> i64 {
 
 @no_alloc
 fn _tdep_ch(c: i64) {
-    if t_dep_pos < 8190 {
+    if t_dep_pos < 32766 {
         _t_dep_buf[t_dep_pos] = c
         t_dep_pos += 1
     }
@@ -819,11 +825,157 @@ fn _tdep_ch(c: i64) {
 
 @no_alloc
 fn _emit_dep_flags(fl_dep: i64) {
-    dsl = _t_dep_buf[0..8192]
+    dsl = _t_dep_buf[0..32768]
     dbase = sys.slice_ptr(dsl)
     for di in 0..t_dep_cnt {
         _wr_u64_pool(fl_dep)
         _wr_u64_pool(dbase + t_deps.off[di])
+    }
+}
+
+@no_alloc
+fn _tdep_has_name(np: i64, nl: i64) -> i64 {
+    dsl = _t_dep_buf[0..32768]
+    dbase = sys.slice_ptr(dsl)
+    for di in 0..t_dep_cnt {
+        op = dbase + t_deps.off[di]
+        ol = t_deps.len[di]
+        eqp = 0
+        loop eqp < ol and strata_common.rd_u8(op + eqp) != 61 { eqp += 1 }
+        if eqp == nl {
+            ok = 1
+            for k in 0..nl {
+                if strata_common.rd_u8(op + k) != strata_common.rd_u8(np + k) { ok = 0; break }
+            }
+            if ok == 1 { return 1 }
+        }
+    }
+    return 0
+}
+
+@no_alloc
+fn _load_transitive_deps() {
+    # 1) Read <t_root>strata.lock for transitive path/git/registry dependencies
+    lpsl = _t_path[0..1024]
+    lpath = sys.slice_ptr(lpsl)
+    lpos = 0
+    for k in 0..t_root_len {
+        if lpos < 1000 { strata_common.wr_u8(lpath + lpos, _t_root[k]); lpos += 1 }
+    }
+    lkname = "strata.lock"
+    for k in 0..lkname.len { strata_common.wr_u8(lpath + lpos + k, lkname[k]) }
+    strata_common.wr_u8(lpath + lpos + lkname.len, 0)
+    lfd = sys.open(lpath, 0, 0)
+    if lfd >= 0 {
+        lbsl = _t_lock[0..32768]
+        lbuf = sys.slice_ptr(lbsl)
+        ln = 0
+        loop ln < 32767 {
+            nr = sys.read(lfd, lbuf + ln, 32767 - ln)
+            if nr <= 0 { break }
+            ln += nr
+        }
+        sys.close(lfd)
+        strata_common.wr_u8(lbuf + ln, 0)
+        dk = json_scan.find_key(lbuf, ln, "dependencies", 0)
+        if dk >= 0 {
+            bp = dk
+            loop bp < ln and strata_common.rd_u8(lbuf + bp) != 123 { bp += 1 }
+            if bp < ln {
+                p = bp + 1
+                loop p < ln and t_dep_cnt < 64 {
+                    loop p < ln and (strata_common.rd_u8(lbuf + p) == 32 or strata_common.rd_u8(lbuf + p) == 9 or strata_common.rd_u8(lbuf + p) == 10 or strata_common.rd_u8(lbuf + p) == 13 or strata_common.rd_u8(lbuf + p) == 44) { p += 1 }
+                    if p >= ln or strata_common.rd_u8(lbuf + p) == 125 { break }
+                    if strata_common.rd_u8(lbuf + p) != 34 { break }
+                    ns = p + 1
+                    ne = ns
+                    loop ne < ln and strata_common.rd_u8(lbuf + ne) != 34 { ne += 1 }
+                    nl = ne - ns
+                    ob = ne + 1
+                    loop ob < ln and strata_common.rd_u8(lbuf + ob) != 123 { ob += 1 }
+                    if ob >= ln { break }
+                    depth = 1; oe = ob + 1
+                    loop oe < ln and depth > 0 {
+                        ch = strata_common.rd_u8(lbuf + oe)
+                        if ch == 123 { depth += 1 }
+                        else if ch == 125 { depth -= 1 }
+                        oe += 1
+                    }
+                    if nl > 0 and _tdep_has_name(lbuf + ns, nl) == 0 {
+                        op = lbuf + ob; ol = oe - ob
+                        ps = json_scan.str_val_start(op, ol, "path", 0)
+                        if ps >= 0 {
+                            pe = json_scan.str_val_end(op, ol, ps)
+                            off = t_dep_pos
+                            for k in 0..nl { _tdep_ch(strata_common.rd_u8(lbuf + ns + k)) }
+                            _tdep_ch(61)
+                            if pe > ps and strata_common.rd_u8(op + ps) != 47 {
+                                for k in 0..t_root_len { _tdep_ch(_t_root[k]) }
+                            }
+                            for k in ps..pe { _tdep_ch(strata_common.rd_u8(op + k)) }
+                            t_deps.off[t_dep_cnt] = off
+                            t_deps.len[t_dep_cnt] = t_dep_pos - off
+                            _tdep_ch(0)
+                            t_dep_cnt += 1
+                        } else {
+                            off = t_dep_pos
+                            for k in 0..nl { _tdep_ch(strata_common.rd_u8(lbuf + ns + k)) }
+                            _tdep_ch(61)
+                            for k in 0..t_root_len { _tdep_ch(_t_root[k]) }
+                            sd = ".strata/deps/"
+                            for k in 0..sd.len { _tdep_ch(sd[k]) }
+                            for k in 0..nl { _tdep_ch(strata_common.rd_u8(lbuf + ns + k)) }
+                            t_deps.off[t_dep_cnt] = off
+                            t_deps.len[t_dep_cnt] = t_dep_pos - off
+                            _tdep_ch(0)
+                            t_dep_cnt += 1
+                        }
+                    }
+                    p = oe
+                }
+            }
+        }
+    }
+    # 2) Also pick up any unpacked dirs in <t_root>.strata/deps/ if not already registered
+    dpsl = _t_path[0..1024]
+    dp = sys.slice_ptr(dpsl)
+    dpos = 0
+    for k in 0..t_root_len {
+        if dpos < 980 { strata_common.wr_u8(dp + dpos, _t_root[k]); dpos += 1 }
+    }
+    dname = ".strata/deps"
+    for k in 0..dname.len { strata_common.wr_u8(dp + dpos + k, dname[k]) }
+    strata_common.wr_u8(dp + dpos + dname.len, 0)
+    dfd = sys.open(dp, 65536, 0)
+    if dfd >= 0 {
+        dbsl = _t_dents[0..8192]
+        db = sys.slice_ptr(dbsl)
+        loop t_dep_cnt < 64 {
+            nr = sys.getdents64(dfd, db, 8192)
+            if nr <= 0 { break }
+            off_d = 0
+            loop off_d < nr and t_dep_cnt < 64 {
+                reclen = strata_common.rd_u8(db + off_d + 16) | (strata_common.rd_u8(db + off_d + 17) << 8)
+                if reclen <= 0 { break }
+                np = db + off_d + 19; nl = 0
+                loop np + nl < db + off_d + reclen and strata_common.rd_u8(np + nl) != 0 { nl += 1 }
+                if nl > 0 and strata_common.rd_u8(np) != 46 and _tdep_has_name(np, nl) == 0 {
+                    off = t_dep_pos
+                    for k in 0..nl { _tdep_ch(strata_common.rd_u8(np + k)) }
+                    _tdep_ch(61)
+                    for k in 0..t_root_len { _tdep_ch(_t_root[k]) }
+                    sd2 = ".strata/deps/"
+                    for k in 0..sd2.len { _tdep_ch(sd2[k]) }
+                    for k in 0..nl { _tdep_ch(strata_common.rd_u8(np + k)) }
+                    t_deps.off[t_dep_cnt] = off
+                    t_deps.len[t_dep_cnt] = t_dep_pos - off
+                    _tdep_ch(0)
+                    t_dep_cnt += 1
+                }
+                off_d += reclen
+            }
+        }
+        sys.close(dfd)
     }
 }
 
@@ -980,7 +1132,7 @@ fn _load_toml() -> i64 {
                         t_protect = 1
                     }
                 } else if sec == 4 {
-                    if t_dep_cnt < 16 {
+                    if t_dep_cnt < 64 {
                         qs = _toml_find_qval(eq + 1, b, "path")
                         gs = _toml_find_qval(eq + 1, b, "git")
                         vs = _toml_find_qval(eq + 1, b, "version")
@@ -1051,6 +1203,7 @@ fn _load_toml() -> i64 {
     t_entry_len = _toml_prefix_root(sys.slice_ptr(esl), t_entry_len, 512)
     osl = _t_outdir[0..512]
     t_outdir_len = _toml_prefix_root(sys.slice_ptr(osl), t_outdir_len, 512)
+    if t_has_deps == 1 or t_dep_cnt > 0 { _load_transitive_deps() }
     return 1
 }
 
@@ -1166,7 +1319,7 @@ if argc == 2 {
     }
     if strata_common.str_eq(cmd, "features") == 1 {
         _puts(1, "{\n  \"schema_version\": \"1.0\",\n  \"language\": \"STRATA\",\n  \"version\": \"0.8.0\",\n  \"target\": \"linux-x86_64\",\n  \"targets\": [\n    \"linux-x86_64\",\n    \"windows-x86_64\",\n    \"universal-x86_64\",\n    \"linux-arm64\",\n    \"all\"\n  ],\n  \"profiles\": [\n    \"debug\",\n    \"release\",\n    \"hardened\"\n  ],\n  \"abi\": \"internal-gpr-with-rax-rdx-fat-return\",\n")
-        _puts(1, "  \"commands\": [\n    \"check\",\n    \"verify\",\n    \"build\",\n    \"run\",\n    \"test\",\n    \"mutate\",\n    \"bench\",\n    \"xray\",\n    \"ir\",\n    \"doc\",\n    \"debug\",\n    \"new\",\n    \"clean\",\n    \"fetch\",\n    \"sync\",\n    \"add\",\n    \"remove\",\n    \"search\",\n    \"pkg\",\n    \"features\",\n    \"sign\",\n    \"verify-sig\",\n    \"inspect\",\n    \"exec\",\n    \"repl\",\n    \"log\",\n    \"dev\"\n  ],\n")
+        _puts(1, "  \"commands\": [\n    \"check\",\n    \"verify\",\n    \"build\",\n    \"run\",\n    \"test\",\n    \"mutate\",\n    \"bench\",\n    \"xray\",\n    \"ir\",\n    \"doc\",\n    \"debug\",\n    \"new\",\n    \"clean\",\n    \"fetch\",\n    \"sync\",\n    \"update\",\n    \"add\",\n    \"remove\",\n    \"list\",\n    \"tree\",\n    \"cache\",\n    \"search\",\n    \"pkg\",\n    \"features\",\n    \"sign\",\n    \"verify-sig\",\n    \"inspect\",\n    \"exec\",\n    \"repl\",\n    \"log\",\n    \"dev\"\n  ],\n")
         _puts(1, "  \"features\": {\n    \"layers_core4_to_core0\": true,\n    \"zero_libc_elf64\": true,\n    \"windows_pe64_cross_compile\": true,\n    \"universal_suef_v1\": true,\n    \"ui_toolkit\": true,\n    \"native_wayland_gui\": true,\n    \"native_win32_gui\": true,\n    \"os_threads\": true,\n    \"hardware_atomics\": true,\n    \"shared_memory_ipc\": true,\n    \"subprocess_run\": true,\n    \"mutation_testing\": true,\n    \"wx_elf64\": true,\n    \"self_hosted_stage2\": true,\n")
         _puts(1, "    \"struct_sroa\": true,\n    \"enums\": true,\n    \"result_type\": true,\n    \"try_operator\": true,\n    \"must_use_result\": true,\n    \"debug_error_return_trace\": true,\n    \"xray_error_flow\": true,\n    \"table_soa\": true,\n    \"table_aos\": true,\n    \"simd_avx2\": true,\n    \"soa_min_max\": true,\n    \"soa_fusion\": true,\n    \"slices_u8\": true,\n    \"defer\": true,\n    \"string_interpolation\": true,\n")
         _puts(1, "    \"effect_no_alloc\": true,\n    \"effect_no_io\": true,\n    \"effect_no_syscall\": true,\n    \"effect_pure\": true,\n    \"compile_time_tests_and_mocks\": true,\n    \"doc_comments_and_doctests\": true,\n    \"inline_core1_asm\": true,\n    \"generics\": false,\n    \"option_type\": true,\n    \"project_manifest_toml\": true,\n    \"package_dependencies_toml\": true,\n    \"target_conditional_compilation\": true,\n    \"extern_dll_imports\": true,\n")
@@ -3064,9 +3217,9 @@ if strata_common.str_eq(cmd, "fetch") == 1 and sys.access(fetch_bin, 1) == 0 {
     exit(frc)
 }
 
-# 0f) sync / add / remove / search / pkg -> native build/strata-pkg (.spkg + static registry)
+# 0f) sync / update / add / remove / list / tree / cache / search / pkg -> native build/strata-pkg
 is_pkg_cmd = 0
-if strata_common.str_eq(cmd, "sync") == 1 or strata_common.str_eq(cmd, "add") == 1 or strata_common.str_eq(cmd, "remove") == 1 or strata_common.str_eq(cmd, "search") == 1 or strata_common.str_eq(cmd, "pkg") == 1 {
+if strata_common.str_eq(cmd, "sync") == 1 or strata_common.str_eq(cmd, "update") == 1 or strata_common.str_eq(cmd, "add") == 1 or strata_common.str_eq(cmd, "remove") == 1 or strata_common.str_eq(cmd, "list") == 1 or strata_common.str_eq(cmd, "tree") == 1 or strata_common.str_eq(cmd, "cache") == 1 or strata_common.str_eq(cmd, "search") == 1 or strata_common.str_eq(cmd, "pkg") == 1 {
     is_pkg_cmd = 1
 }
 if is_pkg_cmd == 1 and sys.access(pkg_bin, 1) == 0 {
@@ -3083,9 +3236,13 @@ if is_pkg_cmd == 1 and sys.access(pkg_bin, 1) == 0 {
     exit(prc)
 }
 
-# 1) repl -> native build/stratac --repl
-if strata_common.str_eq(cmd, "repl") == 1 and argc == 2 and sys.access(stratac_bin, 1) == 0 {
-    av = _argv2(stratac_bin, fl_repl)
+# 1) repl [file.core] -> native build/stratac --repl [file.core]
+if strata_common.str_eq(cmd, "repl") == 1 and (argc == 2 or argc == 3) and sys.access(stratac_bin, 1) == 0 {
+    if argc == 3 {
+        av = _argv3(stratac_bin, fl_repl, rd_u64(argv_ptr + 16))
+    } else {
+        av = _argv2(stratac_bin, fl_repl)
+    }
     sys.execve(stratac_bin, av, envp_ptr)
     exit(127)
 }

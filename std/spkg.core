@@ -232,14 +232,96 @@ fn _parse_semver(ptr: i64, len: i64, out_maj_min_pat: i64) -> i64 {
     return 1
 }
 
-buf _sv_a[24]
-buf _sv_b[24]
+buf _sv_a[32]
+buf _sv_b[32]
+buf _sv_bound[64]
+buf _sv_tok[64]
 
-# Compare two semver strings: returns 1 if a > b, -1 if a < b, 0 if equal.
+# Extract prerelease slice (after '-', before '+'). Writes (off, len) into out_pre (16B).
+@no_alloc
+fn _find_prerelease(ptr: i64, len: i64, out_pre: i64) -> i64 {
+    dash = -1
+    plus = len
+    for i in 0..len {
+        c = _rd8(ptr + i)
+        if c == 43 { plus = i; break } # '+'
+        if c == 45 and dash < 0 { dash = i } # '-'
+    }
+    if dash < 0 or dash + 1 >= plus {
+        atomic.store(out_pre, 0)
+        atomic.store(out_pre + 8, 0)
+        return 0
+    }
+    atomic.store(out_pre, dash + 1)
+    atomic.store(out_pre + 8, plus - dash - 1)
+    return 1
+}
+
+@no_alloc
+fn _is_all_digits(ptr: i64, len: i64) -> i64 {
+    if len <= 0 { return 0 }
+    for i in 0..len {
+        c = _rd8(ptr + i)
+        if c < 48 or c > 57 { return 0 }
+    }
+    return 1
+}
+
+@no_alloc
+fn _cmp_prerelease(ap: i64, al: i64, bp: i64, bl: i64) -> i64 {
+    if al == 0 and bl == 0 { return 0 }
+    if al == 0 { return 1 } # release > prerelease
+    if bl == 0 { return -1 } # prerelease < release
+    ia = 0; ib = 0
+    loop ia < al and ib < bl {
+        ea = ia
+        loop ea < al and _rd8(ap + ea) != 46 { ea += 1 }
+        eb = ib
+        loop eb < bl and _rd8(bp + eb) != 46 { eb += 1 }
+        la = ea - ia; lb = eb - ib
+        na = _is_all_digits(ap + ia, la)
+        nb = _is_all_digits(bp + ib, lb)
+        if na == 1 and nb == 1 {
+            # Skip leading zeroes, compare length then digits (handles arbitrarily big numbers)
+            sa = ia; sb = ib
+            loop sa < ea and _rd8(ap + sa) == 48 { sa += 1 }
+            loop sb < eb and _rd8(bp + sb) == 48 { sb += 1 }
+            dla = ea - sa; dlb = eb - sb
+            if dla > dlb { return 1 }
+            if dla < dlb { return -1 }
+            for k in 0..dla {
+                ca = _rd8(ap + sa + k); cb = _rd8(bp + sb + k)
+                if ca > cb { return 1 }
+                if ca < cb { return -1 }
+            }
+        } else if na == 1 {
+            return -1 # SemVer 2.0: numeric < non-numeric
+        } else if nb == 1 {
+            return 1
+        } else {
+            mn = la
+            if lb < mn { mn = lb }
+            for k in 0..mn {
+                ca = _rd8(ap + ia + k); cb = _rd8(bp + ib + k)
+                if ca > cb { return 1 }
+                if ca < cb { return -1 }
+            }
+            if la > lb { return 1 }
+            if la < lb { return -1 }
+        }
+        ia = ea + 1
+        ib = eb + 1
+    }
+    if ia < al { return 1 }
+    if ib < bl { return -1 }
+    return 0
+}
+
+# Compare two semver strings per SemVer 2.0.0: returns 1 if a > b, -1 if a < b, 0 if equal.
 @no_alloc
 pub fn cmp_semver(ap: i64, al: i64, bp: i64, bl: i64) -> i64 {
-    asl = _sv_a[0..24]; pa = sys.slice_ptr(asl)
-    bsl = _sv_b[0..24]; pb = sys.slice_ptr(bsl)
+    asl = _sv_a[0..32]; pa = sys.slice_ptr(asl)
+    bsl = _sv_b[0..32]; pb = sys.slice_ptr(bsl)
     atomic.store(pa, 0); atomic.store(pa + 8, 0); atomic.store(pa + 16, 0)
     atomic.store(pb, 0); atomic.store(pb + 8, 0); atomic.store(pb + 16, 0)
     oka = _parse_semver(ap, al, pa)
@@ -251,7 +333,9 @@ pub fn cmp_semver(ap: i64, al: i64, bp: i64, bl: i64) -> i64 {
             if va > vb { return 1 }
             if va < vb { return -1 }
         }
-        return 0
+        _has_a = _find_prerelease(ap, al, pa)
+        _has_b = _find_prerelease(bp, bl, pb)
+        return _cmp_prerelease(ap + atomic.load(pa), atomic.load(pa + 8), bp + atomic.load(pb), atomic.load(pb + 8))
     }
     mn = al
     if bl < mn { mn = bl }
@@ -263,6 +347,242 @@ pub fn cmp_semver(ap: i64, al: i64, bp: i64, bl: i64) -> i64 {
     if al > bl { return 1 }
     if al < bl { return -1 }
     return 0
+}
+
+@no_alloc
+fn _has_byte(ptr: i64, len: i64, ch: i64) -> i64 {
+    for i in 0..len {
+        if _rd8(ptr + i) == ch { return 1 }
+    }
+    return 0
+}
+
+@no_alloc
+fn _lit_eq_mem(ptr: i64, len: i64, lit: []u8) -> i64 {
+    if len != lit.len { return 0 }
+    for i in 0..len {
+        if _rd8(ptr + i) != lit[i] { return 0 }
+    }
+    return 1
+}
+
+@no_alloc
+fn _parse_semver_parts(ptr: i64, len: i64, out_mmp: i64) -> i64 {
+    v0 = 0; v1 = 0; v2 = 0
+    part = 0; digits = 0; i = 0
+    loop i < len {
+        c = _rd8(ptr + i)
+        if c == 45 or c == 43 { break }
+        if c == 46 {
+            if digits == 0 or part >= 2 { return -1 }
+            part += 1; digits = 0
+        } else if c >= 48 and c <= 57 {
+            d = c - 48
+            if part == 0 { v0 = v0 * 10 + d }
+            else if part == 1 { v1 = v1 * 10 + d }
+            else { v2 = v2 * 10 + d }
+            digits += 1
+        } else {
+            return -1
+        }
+        i += 1
+    }
+    if digits == 0 { return -1 }
+    atomic.store(out_mmp + 0, v0)
+    atomic.store(out_mmp + 8, v1)
+    atomic.store(out_mmp + 16, v2)
+    return part + 1
+}
+
+@no_alloc
+fn _put_u64_dec(dst: i64, pos: i64, v: i64) -> i64 {
+    if v == 0 { _wr8(dst + pos, 48); return pos + 1 }
+    tbuf = _sv_tok[0..64]; tp = sys.slice_ptr(tbuf)
+    cnt = 0; x = v
+    loop x > 0 and cnt < 24 {
+        _wr8(tp + cnt, 48 + (x % 10))
+        x = x / 10
+        cnt += 1
+    }
+    p = pos
+    loop cnt > 0 {
+        cnt -= 1
+        _wr8(dst + p, _rd8(tp + cnt))
+        p += 1
+    }
+    return p
+}
+
+@no_alloc
+fn _fmt_triplet(dst: i64, maj: i64, min: i64, pat: i64) -> i64 {
+    p = _put_u64_dec(dst, 0, maj)
+    _wr8(dst + p, 46); p += 1
+    p = _put_u64_dec(dst, p, min)
+    _wr8(dst + p, 46); p += 1
+    p = _put_u64_dec(dst, p, pat)
+    return p
+}
+
+@no_alloc
+fn _match_single_clause(cp: i64, cl: i64, ver_p: i64, ver_l: i64) -> i64 {
+    if cl <= 0 { return 0 }
+    if (cl == 1 and _rd8(cp) == 42) or _lit_eq_mem(cp, cl, "latest") == 1 {
+        if _has_byte(ver_p, ver_l, 45) == 1 { return 0 }
+        return 1
+    }
+    c0 = _rd8(cp)
+    op = 0 # 0=exact, 1=>=, 2=<=, 3=>, 4=<, 5=^, 6=~
+    vp = cp; vl = cl
+    if c0 == 62 { # '>'
+        if cl > 1 and _rd8(cp + 1) == 61 { op = 1; vp = cp + 2; vl = cl - 2 }
+        else { op = 3; vp = cp + 1; vl = cl - 1 }
+    } else if c0 == 60 { # '<'
+        if cl > 1 and _rd8(cp + 1) == 61 { op = 2; vp = cp + 2; vl = cl - 2 }
+        else { op = 4; vp = cp + 1; vl = cl - 1 }
+    } else if c0 == 61 { # '='
+        op = 0; vp = cp + 1; vl = cl - 1
+    } else if c0 == 94 { # '^'
+        op = 5; vp = cp + 1; vl = cl - 1
+    } else if c0 == 126 { # '~'
+        op = 6; vp = cp + 1; vl = cl - 1
+    }
+    if vl <= 0 or valid_version(vp, vl) == 0 { return 0 }
+    # Prerelease opt-in: candidate with '-' matches only if constraint mentions '-'
+    cand_pre = _has_byte(ver_p, ver_l, 45)
+    req_pre = _has_byte(vp, vl, 45)
+    if cand_pre == 1 and req_pre == 0 { return 0 }
+
+    cmp = cmp_semver(ver_p, ver_l, vp, vl)
+    if op == 0 {
+        if cmp == 0 { return 1 }
+        return 0
+    }
+    if op == 1 {
+        if cmp >= 0 { return 1 }
+        return 0
+    }
+    if op == 2 {
+        if cmp <= 0 { return 1 }
+        return 0
+    }
+    if op == 3 {
+        if cmp > 0 { return 1 }
+        return 0
+    }
+    if op == 4 {
+        if cmp < 0 { return 1 }
+        return 0
+    }
+    if cmp < 0 { return 0 }
+    msl = _sv_a[0..32]; mp = sys.slice_ptr(msl)
+    nparts = _parse_semver_parts(vp, vl, mp)
+    if nparts <= 0 { return 0 }
+    maj = atomic.load(mp + 0); mn = atomic.load(mp + 8); pat = atomic.load(mp + 16)
+    umaj = maj; umin = mn; upat = pat
+    if op == 5 { # caret
+        if maj > 0 { umaj = maj + 1; umin = 0; upat = 0 }
+        else if nparts >= 2 and mn > 0 { umin = mn + 1; upat = 0 }
+        else if nparts >= 3 { upat = pat + 1 }
+        else if nparts == 2 { umin = 1; upat = 0 }
+        else { umaj = 1; umin = 0; upat = 0 }
+    } else { # tilde
+        if nparts >= 2 { umin = mn + 1; upat = 0 }
+        else { umaj = maj + 1; umin = 0; upat = 0 }
+    }
+    bsl = _sv_bound[0..64]; bp = sys.slice_ptr(bsl)
+    bl = _fmt_triplet(bp, umaj, umin, upat)
+    # Upper bound is exclusive and excludes prereleases of the next release too
+    if cmp_semver(ver_p, ver_l, bp, bl) < 0 {
+        # Reject e.g. 2.0.0-alpha.1 against ^1.2.0 (core >= upper bound)
+        csl = _sv_b[0..32]; cp2 = sys.slice_ptr(csl)
+        if _parse_semver_parts(ver_p, ver_l, cp2) > 0 {
+            vm = atomic.load(cp2 + 0); vn = atomic.load(cp2 + 8); vp2 = atomic.load(cp2 + 16)
+            if vm > umaj { return 0 }
+            if vm == umaj and vn > umin { return 0 }
+            if vm == umaj and vn == umin and vp2 >= upat { return 0 }
+        }
+        return 1
+    }
+    return 0
+}
+
+@no_alloc
+fn _valid_single_clause(cp: i64, cl: i64) -> i64 {
+    if cl <= 0 { return 0 }
+    if (cl == 1 and _rd8(cp) == 42) or _lit_eq_mem(cp, cl, "latest") == 1 { return 1 }
+    c0 = _rd8(cp)
+    vp = cp; vl = cl
+    if c0 == 62 or c0 == 60 {
+        if cl > 1 and _rd8(cp + 1) == 61 { vp = cp + 2; vl = cl - 2 }
+        else { vp = cp + 1; vl = cl - 1 }
+    } else if c0 == 61 or c0 == 94 or c0 == 126 {
+        vp = cp + 1; vl = cl - 1
+    }
+    if vl <= 0 { return 0 }
+    return valid_version(vp, vl)
+}
+
+# Validate a dependency version requirement (exact, *, latest, ^, ~, >=, <=, >, <, =, AND-list).
+@no_alloc
+pub fn valid_ver_req(ptr: i64, len: i64) -> i64 {
+    if len <= 0 or len > 128 { return 0 }
+    i = 0; seen = 0; saw_comma = 0
+    loop i < len {
+        loop i < len {
+            c = _rd8(ptr + i)
+            if c == 44 {
+                if seen == 0 or saw_comma == 1 { return 0 }
+                saw_comma = 1
+            } else if c != 32 and c != 9 {
+                break
+            }
+            i += 1
+        }
+        if i >= len { break }
+        saw_comma = 0
+        s = i
+        loop i < len {
+            c = _rd8(ptr + i)
+            if c == 32 or c == 9 or c == 44 { break }
+            i += 1
+        }
+        if _valid_single_clause(ptr + s, i - s) == 0 { return 0 }
+        seen += 1
+    }
+    if seen == 0 or saw_comma == 1 { return 0 }
+    return 1
+}
+
+# Check whether candidate version satisfies requirement req (empty/*/"latest" matches stable).
+@no_alloc
+pub fn match_semver(req_p: i64, req_l: i64, ver_p: i64, ver_l: i64) -> i64 {
+    if valid_version(ver_p, ver_l) == 0 { return 0 }
+    if req_l <= 0 {
+        if _has_byte(ver_p, ver_l, 45) == 1 { return 0 }
+        return 1
+    }
+    i = 0; seen = 0
+    loop i < req_l {
+        loop i < req_l {
+            c = _rd8(req_p + i)
+            if c != 32 and c != 9 and c != 44 { break }
+            i += 1
+        }
+        if i >= req_l { break }
+        s = i
+        loop i < req_l {
+            c = _rd8(req_p + i)
+            if c == 32 or c == 9 or c == 44 { break }
+            i += 1
+        }
+        if _match_single_clause(req_p + s, i - s, ver_p, ver_l) == 0 { return 0 }
+        seen += 1
+    }
+    if seen == 0 {
+        if _has_byte(ver_p, ver_l, 45) == 1 { return 0 }
+        return 1
+    }
+    return 1
 }
 
 # Streaming SHA-256 helpers
@@ -365,6 +685,8 @@ fn _should_pack_file(name_ptr: i64, nlen: i64) -> i64 {
     if _name_eq_lit(name_ptr, nlen, "strata.toml") == 1 { return 1 }
     if _name_eq_lit(name_ptr, nlen, "README.md") == 1 { return 1 }
     if _name_eq_lit(name_ptr, nlen, "LICENSE") == 1 { return 1 }
+    if _name_eq_lit(name_ptr, nlen, "LICENSE.md") == 1 { return 1 }
+    if _name_eq_lit(name_ptr, nlen, "CHANGELOG.md") == 1 { return 1 }
     return 0
 }
 

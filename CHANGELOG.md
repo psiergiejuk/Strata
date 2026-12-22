@@ -1,7 +1,16 @@
 # Changelog
 
-## Unreleased — Rounds 23–52 (Post-v0.8.0 Native Toolchain, REPL v2, ARM64 Backend, Core 4/5, Nominal Handles, Security Policy/Fuzz, Tensor/Autograd & Vulkan SPIR-V Compute)
+## Unreleased — Rounds 23–54 (Post-v0.8.0 Native Toolchain, REPL v2, ARM64 Backend, Core 4/5, Nominal Handles, Security Policy/Fuzz, Tensor/Autograd, Vulkan SPIR-V & `.spkg` Package Manager)
 
+- **Round 54 — `.spkg` package manager hardening, core features & docs:**
+  - `std/spkg.core`: full **SemVer 2.0.0** prerelease/`+build` ordering in `cmp_semver`, `valid_ver_req` (rejecting leading/duplicate/trailing commas), `match_semver` (`""`/`*`/`"latest"`, `=`, `^`, `~`, `>=`, `<=`, `>`, `<`, space/comma AND conjunctions, prerelease opt-in, upper-bound prerelease rejection), and packing of `LICENSE.md` / `CHANGELOG.md`.
+  - `std/json_scan.core`: fixed `find_key` to require `:` after optional ASCII whitespace so string values matching a key name (e.g. `"source": "path"`) never shadow subsequent keys.
+  - `tools/strata_pkg.core`: PID-scoped `.tmp.<pid>` temp files for downloads, index fetches, and atomic rewrites; streaming `index.json` and `strata.lock` writes (bypassing the 16 KB shared JSON buffer); RFC 2104 **HMAC-SHA256** detached `<out>.sig` signing/verification (`--key-file` / `STRATA_INDEX_KEY_FILE`, constant-time compare); BFS **transitive dependency resolution** (depth `<= 8`, max `64` deps) with cycle & version/source conflict checks; `strata update [pkg]`, `strata list` / `tree`, `strata cache [path|list|clean]`; `strata add` SemVer range + optional registry verification (`--no-verify`); and `strata remove` streaming atomic `strata.lock` pruning.
+  - `tools/strata_cli.core`: raised `t_deps` `16 -> 64` and `_t_dep_buf` `8 KB -> 32 KB`, forwarded transitive dependencies from `strata.lock` and `.strata/deps/` as `--dep` flags, and dispatched `update`/`list`/`tree`/`cache` (`31` CLI commands, `40` `std.*` modules).
+  - Docs & CI: added `docs/PACKAGES.md` (`.spkg` format, `index.json`, Alwaysdata deployment guide, SemVer ranges, HMAC signing, cache/transport/security, static limits & roadmap) and synced `README.md`, `AGENTS.md`, `skills/strata/SKILL.md`, `docs/ROADMAP.md`, and `.github/workflows/ci.yml` (`9-binary` toolchain).
+  - Tests: expanded `tests/std/test_spkg.core` (`+2` unit tests for SemVer 2.0.0 ranges and `LICENSE.md`/`CHANGELOG.md` packing) and `scripts/test.sh` (`[14/22]` `73/177/180/43`, `[27/27]` R54 E2E checks).
+- **Round 53 — Native `.spkg` package manager & Alwaysdata-ready static registry (`6031962`, `ca3d717`):**
+  - Added `std/spkg.core` (streaming `@no_alloc` `"STRSPKG\x01"` archives, SHA-256 trailer, traversal protection) and `tools/strata_pkg.core` (`pkg pack|unpack|inspect|index`, `search`, `add`, `remove`, `sync` with `--frozen`/`--offline`, `file://`/`http://`/`https://` transport, deterministic `strata.lock` v2.0); added 9th binary `strata-pkg`.
 - **Round 52 — Pure-STRATA SPIR-V 1.3 & Opt-In Vulkan Compute:**
   - Added `std/spirv.core` (pure-STRATA SPIR-V 1.3 binary emitter for 7 `f32` elementwise kernels + 16×16 shared-memory tiled GEMM) and `std/vulkan.core` (in-process Vulkan compute runtime with graceful static fallback).
   - Added opt-in `--vulkan` / `--link-dl` ELF64 dynamic linking in `compiler/src/50_emitters.core` & `tools/strata_cli.core` while keeping default builds 100% static and `PT_INTERP`-free.

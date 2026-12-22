@@ -104,4 +104,6 @@ Before adding any new feature to STRATA, ask:
 - [ ] STRATA Shield v2: `@protect("vm")` Core 2 bytecode micro-VM for selected commercial functions (100% W^X)
 - [ ] Quality Engine v2: `property "..."` (deterministic PRNG + shrinking) and `fuzz "..."`
 - [ ] Thin MCP Server & LSP wrapping `strata check --json`, `strata features`, and `strata xray`
-- [x] Full self-hosted bootstrap: Stage 0 Python archived to git tag `legacy-python-stage0`, official 8-binary toolchain checked into `bin/` (`make bootstrap` / `make promote`)
+- [x] Full self-hosted bootstrap: Stage 0 Python archived to git tag `legacy-python-stage0`, official 9-binary toolchain (`make bootstrap` / `make promote`)
+- [x] Pure-STRATA `.spkg` package manager & Alwaysdata-ready static registry (`docs/PACKAGES.md`): `std.spkg`, `strata-pkg`, SemVer 2.0.0 ranges, BFS transitive deps with cycle/conflict checks, HMAC-SHA256 `index.json.sig`, `sync`/`update`/`add`/`remove`/`list`/`tree`/`cache`/`search`/`pkg`
+- [ ] Package Manager v2: Ed25519 asymmetric registry signing, `.spkg` payload compression, Windows backend, `strata pkg publish` (`scp`/`rsync`), consolidation of `tools/strata_fetch.core` into `tools/strata_pkg.core`

@@ -1,9 +1,14 @@
-# --- Native W^X In-Memory REPL v2 (`stratac --repl`, Linux x86-64, zero VM) ---
+# --- Native W^X In-Memory REPL v3 (`stratac --repl [file.core]`, Linux x86-64, zero VM) ---
 # Memory map in single 64 KB W^X page (`__sys_wx_exec` toggles RW -> RX -> call -> RW):
-#   0x0000..0x0004: JMP rel32 -> 0x8000 (transient eval entry)
-#   0x0010..0x00BF: built-in rp_print_i64 helper (RAX=signed i64, preserves RDI/RBX/R12..R15)
-#   0x00C0..g_rfn_end (<= 0x7FFF): persistent user-defined REPL functions (recursion + globals)
-#   0x8000..0xFFEF: transient eval snippet
+#   0x0000..0x0007: JMP rel32 -> 0x8000 (transient eval entry)
+#   0x0010..0x00BF: built-in rp_print_i64 helper (RAX=signed i64, preserves RDI/RBX/RBP)
+#   0x00C0..0x02BF: 64 fixed 8-byte function trampoline slots (E9 rel32 -> body, enables live redef)
+#   0x02C0..0x7FFF: persistent user-defined REPL functions (~31.3 KB, recursion + globals)
+#   0x8000..0xFFEF: transient eval snippet (wrapped in push rbp/mov rbp,rsp .. mov rsp,rbp/pop rbp/ret)
+# vars_page (4096 B):
+#   0x0000..0x0FDF: up to 508 named global i64 slots (0..507; '_' auto-tracks last result)
+#   0x0FF0 (4080):  call-depth guard counter (max 1024 -> trap=3)
+#   0x0FF8 (4088):  trap flag (1=div0, 2=INT64_MIN/-1, 3=stack overflow)
 
 fn rvar_find(s: i64, l: i64) -> i64 {
     cnt = g_rv_cnt
@@ -33,7 +38,7 @@ fn rvar_get_or_add(s: i64, l: i64) -> i64 {
     if idx >= 0 { return idx }
     cnt = g_rv_cnt
     off = g_rn_len
-    if cnt >= 510 or off + l >= 8192 or l >= 250 {
+    if cnt >= 508 or off + l >= 8192 or l >= 250 {
         g_repl_err = 1
         return 0
     }
@@ -76,12 +81,12 @@ fn rloc_add(s: i64, l: i64) -> i64 {
     cnt = g_rp_lcnt
     if cnt >= 16 {
         g_repl_err = 1
-        return 0
+        return -1
     }
     off = cnt * 128
     if l > 127 {
         g_repl_err = 1
-        return 0
+        return -1
     }
     for j in 0..l { rloc_names[off + j] = src[s + j] }
     rlocs.n_off[cnt] = off
@@ -113,14 +118,31 @@ fn rfn_find(s: i64, l: i64) -> i64 {
     return -1
 }
 
+fn rp_tramp_off(fi: i64) -> i64 = 0x00C0 + fi * 8
+
 fn rp_emit_call_abs(target_off: i64) {
     emit_u8(0xE8)
+    if g_rp_in_fn == 1 {
+        if g_rp_call_cnt >= 128 {
+            g_repl_err = 1
+            emit_u32(0)
+            return
+        }
+        rp_call_fix.pos[g_rp_call_cnt] = g_code_len
+        g_rp_call_cnt += 1
+    }
     rel = target_off - (g_rp_base + g_code_len + 4)
     emit_u32(rel)
 }
 
+fn rp_emit_trap_check() {
+    # cmp qword [rdi + 4088], 0; je +7; xor eax, eax; mov rsp, rbp; pop rbp; ret
+    emit_hex("4883BFF80F000000740731C04889EC5DC3")
+}
+
 fn rp_emit_div_guard() {
-    # Guard rcx == 0 (err=1) and INT64_MIN / -1 (err=2)
+    # Guard rcx == 0 (err=1) and INT64_MIN / -1 (err=2).
+    # Both top-level (0x8000) and fn bodies establish push rbp; mov rbp, rsp.
     emit_hex("4885C9")
     p_dz = emit_jcc(0x84)
     emit_hex("4883F9FF")
@@ -131,19 +153,11 @@ fn rp_emit_div_guard() {
     p_ok2 = emit_jcc(0x85)
     emit_hu32("48C787", 4088)
     emit_u32(2)
-    if g_rp_in_fn == 1 {
-        emit_hex("31C04889EC5DC3")
-    } else {
-        emit_hex("31C0C3")
-    }
+    emit_hex("31C04889EC5DC3")
     patch_rel32(p_dz, g_code_len)
     emit_hu32("48C787", 4088)
     emit_u32(1)
-    if g_rp_in_fn == 1 {
-        emit_hex("31C04889EC5DC3")
-    } else {
-        emit_hex("31C0C3")
-    }
+    emit_hex("31C04889EC5DC3")
     patch_rel32(p_ok1, g_code_len)
     patch_rel32(p_ok2, g_code_len)
 }
@@ -152,7 +166,6 @@ fn rp_emit_load_var(ns: i64, nl: i64) {
     if g_rp_in_fn == 1 {
         lidx = rloc_find(ns, nl)
         if lidx >= 0 {
-            # mov rax, [rbp - (lidx+1)*8]
             emit_hu32("488B85", 0 - (lidx + 1) * 8)
             return
         }
@@ -163,6 +176,43 @@ fn rp_emit_load_var(ns: i64, nl: i64) {
         return
     }
     emit_hu32("488B87", slot * 8)
+}
+
+fn rp_emit_print_str(ss: i64, sl: i64) {
+    ol = 0
+    i = 0
+    loop i < sl and ol < 4094 {
+        c = src[ss + i]
+        if c == 92 and i + 1 < sl {
+            ec = src[ss + i + 1]
+            if ec == 110 { rp_linebuf[ol] = 10 }
+            else if ec == 116 { rp_linebuf[ol] = 9 }
+            else if ec == 114 { rp_linebuf[ol] = 13 }
+            else if ec == 48 { rp_linebuf[ol] = 0 }
+            else { rp_linebuf[ol] = ec }
+            ol += 1
+            i += 2
+            continue
+        }
+        rp_linebuf[ol] = c
+        ol += 1
+        i += 1
+    }
+    rp_linebuf[ol] = 10
+    ol += 1
+    # push rdi; jmp +ol; <bytes>; lea rsi, [rip - (ol+7)]; mov edi,1; mov edx,ol; mov eax,1; syscall; pop rdi; xor eax,eax
+    emit_u8(0x57)
+    emit_u8(0xE9)
+    emit_u32(ol)
+    for j in 0..ol {
+        emit_u8(rp_linebuf[j] & 255)
+    }
+    emit_hex("488D35")
+    emit_u32(0 - (ol + 7))
+    emit_hu32("BF", 1)
+    emit_hu32("BA", ol)
+    emit_hu32("B8", 1)
+    emit_hex("0F055F31C0")
 }
 
 fn rp_parse_primary() {
@@ -216,7 +266,7 @@ fn rp_parse_primary() {
             emit_hex("0F94C0")
             return
         }
-        # Function call: name(arg0, arg1, ...)
+        # Function call: name(arg0, arg1, ...) -> calls fixed trampoline slot
         if tok.kind[idx + 1] == 4 {
             fi = rfn_find(ns, nl)
             if fi < 0 {
@@ -224,7 +274,7 @@ fn rp_parse_primary() {
                 return
             }
             need_n = rfns.nparams[fi]
-            tgt_off = rfns.code_off[fi]
+            tgt_off = rp_tramp_off(fi)
             g_tok_i = idx + 2
             argc_call = 0
             if peek_kind() != 5 {
@@ -247,10 +297,10 @@ fn rp_parse_primary() {
             adv()
             rp_emit_call_abs(tgt_off)
             if argc_call > 0 {
-                # add rsp, argc_call*8
                 emit_hex("4881C4")
                 emit_u32(argc_call * 8)
             }
+            rp_emit_trap_check()
             return
         }
         g_tok_i = idx + 1
@@ -460,6 +510,73 @@ fn rp_parse_block() {
     }
 }
 
+fn rp_emit_assign_target(ns: i64, nl: i64, aop: i64) {
+    # aop: 6='=', 32='+=', 33='-=', 34='*=', 10='/=', 38='%='
+    is_divmod = 0
+    if aop == 10 or aop == 38 { is_divmod = 1 }
+    if g_rp_in_fn == 1 {
+        lidx = rloc_find(ns, nl)
+        if lidx < 0 and rvar_find(ns, nl) < 0 {
+            if aop != 6 {
+                g_repl_err = 2
+                return
+            }
+            lidx = rloc_add(ns, nl)
+            if lidx < 0 or g_repl_err != 0 { return }
+        }
+        if lidx >= 0 {
+            disp = 0 - (lidx + 1) * 8
+            if aop == 32 {
+                emit_hu32("480385", disp)
+            } else if aop == 33 {
+                emit_hu32("4889C1488B85", disp)
+                emit_hex("4829C8")
+            } else if aop == 34 {
+                emit_hu32("480FAF85", disp)
+            } else if is_divmod == 1 {
+                emit_hu32("4889C1488B85", disp)
+                rp_emit_div_guard()
+                emit_hex("489948F7F9")
+                if aop == 38 { emit_hex("4889D0") }
+            }
+            emit_hu32("488985", disp)
+            return
+        }
+    }
+    if aop != 6 and rvar_find(ns, nl) < 0 {
+        g_repl_err = 2
+        return
+    }
+    slot = rvar_get_or_add(ns, nl)
+    if g_repl_err != 0 { return }
+    if aop == 32 {
+        emit_hu32("480387", slot * 8)
+    } else if aop == 33 {
+        emit_hu32("4889C1488B87", slot * 8)
+        emit_hex("4829C8")
+    } else if aop == 34 {
+        emit_hu32("480FAF87", slot * 8)
+    } else if is_divmod == 1 {
+        emit_hu32("4889C1488B87", slot * 8)
+        rp_emit_div_guard()
+        emit_hex("489948F7F9")
+        if aop == 38 { emit_hex("4889D0") }
+    }
+    emit_hu32("488987", slot * 8)
+}
+
+fn rp_expect_i64_type() -> i64 {
+    if peek_kind() != 1 { return 0 }
+    ts = tok.start[g_tok_i]
+    tl = tok.length[g_tok_i]
+    if tok_is(ts, tl, "i64") == 0 {
+        print("repl: only i64 type is supported")
+        return 0
+    }
+    adv()
+    return 1
+}
+
 fn rp_parse_stmt() {
     skip_newlines()
     idx = g_tok_i
@@ -515,6 +632,32 @@ fn rp_parse_stmt() {
             emit_u32(0)
             return
         }
+        if tok_is(ns, nl, "var") == 1 {
+            adv()
+            if peek_kind() != 1 {
+                g_repl_err = 1
+                return
+            }
+            vns = tok.start[g_tok_i]
+            vnl = tok.length[g_tok_i]
+            adv()
+            if peek_kind() == 16 {
+                adv()
+                if rp_expect_i64_type() == 0 {
+                    g_repl_err = 5
+                    return
+                }
+            }
+            if peek_kind() == 6 {
+                adv()
+                rp_parse_or()
+                if g_repl_err != 0 { return }
+            } else {
+                emit_hex("31C0")
+            }
+            rp_emit_assign_target(vns, vnl, 6)
+            return
+        }
         if tok_is(ns, nl, "if") == 1 {
             adv()
             rp_parse_or()
@@ -549,7 +692,6 @@ fn rp_parse_stmt() {
                 p_exit = emit_jcc(0x84)
             }
             rp_parse_block()
-            # Patch continue -> loop start
             ci = 0
             loop ci < g_rp_cnt_cnt {
                 if rp_cnt.dep[ci] == my_dep {
@@ -573,8 +715,106 @@ fn rp_parse_stmt() {
             g_rp_loop_dep -= 1
             return
         }
+        if tok_is(ns, nl, "for") == 1 {
+            adv()
+            if peek_kind() != 1 {
+                g_repl_err = 1
+                return
+            }
+            vns = tok.start[g_tok_i]
+            vnl = tok.length[g_tok_i]
+            adv()
+            if peek_kind() != 1 or tok_is(tok.start[g_tok_i], tok.length[g_tok_i], "in") == 0 {
+                g_repl_err = 1
+                return
+            }
+            adv()
+            rp_parse_or()
+            if g_repl_err != 0 { return }
+            is_loc = 0
+            v_disp = 0
+            if g_rp_in_fn == 1 {
+                li = rloc_find(vns, vnl)
+                if li < 0 and rvar_find(vns, vnl) < 0 {
+                    li = rloc_add(vns, vnl)
+                    if li < 0 or g_repl_err != 0 { return }
+                }
+                if li >= 0 {
+                    is_loc = 1
+                    v_disp = 0 - (li + 1) * 8
+                    emit_hu32("488985", v_disp)
+                }
+            }
+            if is_loc == 0 {
+                vs = rvar_get_or_add(vns, vnl)
+                if g_repl_err != 0 { return }
+                v_disp = vs * 8
+                emit_hu32("488987", v_disp)
+            }
+            if peek_kind() != 35 {
+                g_repl_err = 1
+                return
+            }
+            adv()
+            rp_parse_or()
+            if g_repl_err != 0 { return }
+            emit_u8(0x50)
+            g_rp_loop_dep += 1
+            my_dep = g_rp_loop_dep
+            l_start = g_code_len
+            if is_loc == 1 {
+                emit_hu32("488B85", v_disp)
+            } else {
+                emit_hu32("488B87", v_disp)
+            }
+            emit_hex("488B0C244839C8")
+            p_exit = emit_jcc(0x8D)
+            rp_parse_block()
+            inc_off = g_code_len
+            ci = 0
+            loop ci < g_rp_cnt_cnt {
+                if rp_cnt.dep[ci] == my_dep {
+                    patch_rel32(rp_cnt.pos[ci], inc_off)
+                    rp_cnt.dep[ci] = -1
+                }
+                ci += 1
+            }
+            if is_loc == 1 {
+                emit_hu32("488385", v_disp)
+            } else {
+                emit_hu32("488387", v_disp)
+            }
+            emit_u8(1)
+            p_back = emit_jmp()
+            patch_rel32(p_back, l_start)
+            l_end = g_code_len
+            patch_rel32(p_exit, l_end)
+            bi = 0
+            loop bi < g_rp_brk_cnt {
+                if rp_brk.dep[bi] == my_dep {
+                    patch_rel32(rp_brk.pos[bi], l_end)
+                    rp_brk.dep[bi] = -1
+                }
+                bi += 1
+            }
+            emit_hex("4883C408")
+            g_rp_loop_dep -= 1
+            return
+        }
         if tok_is(ns, nl, "print") == 1 and tok.kind[idx + 1] == 4 {
             g_tok_i = idx + 2
+            if peek_kind() == 3 {
+                ss = tok.start[g_tok_i]
+                sl = tok.length[g_tok_i]
+                adv()
+                if peek_kind() != 5 {
+                    g_repl_err = 1
+                    return
+                }
+                adv()
+                rp_emit_print_str(ss, sl)
+                return
+            }
             rp_parse_or()
             if peek_kind() != 5 {
                 g_repl_err = 1
@@ -589,45 +829,14 @@ fn rp_parse_stmt() {
             g_tok_i = idx + 2
             rp_parse_or()
             if g_repl_err != 0 { return }
-            if g_rp_in_fn == 1 {
-                lidx = rloc_find(ns, nl)
-                if lidx < 0 and rvar_find(ns, nl) < 0 {
-                    if aop != 6 {
-                        g_repl_err = 2
-                        return
-                    }
-                    lidx = rloc_add(ns, nl)
-                    if g_repl_err != 0 { return }
-                }
-                if lidx >= 0 {
-                    disp = 0 - (lidx + 1) * 8
-                    if aop == 32 {
-                        emit_hu32("480385", disp)
-                    } else if aop == 33 {
-                        emit_hu32("4889C1488B85", disp)
-                        emit_hex("4829C8")
-                    } else if aop == 34 {
-                        emit_hu32("480FAF85", disp)
-                    }
-                    emit_hu32("488985", disp)
-                    return
-                }
-            }
-            if aop != 6 and rvar_find(ns, nl) < 0 {
-                g_repl_err = 2
-                return
-            }
-            slot = rvar_get_or_add(ns, nl)
+            rp_emit_assign_target(ns, nl, aop)
+            return
+        }
+        if (aop == 10 or aop == 38) and tok.kind[idx + 2] == 6 and tok.start[idx + 2] == tok.start[idx + 1] + 1 {
+            g_tok_i = idx + 3
+            rp_parse_or()
             if g_repl_err != 0 { return }
-            if aop == 32 {
-                emit_hu32("480387", slot * 8)
-            } else if aop == 33 {
-                emit_hu32("4889C1488B87", slot * 8)
-                emit_hex("4829C8")
-            } else if aop == 34 {
-                emit_hu32("480FAF87", slot * 8)
-            }
-            emit_hu32("488987", slot * 8)
+            rp_emit_assign_target(ns, nl, aop)
             return
         }
     }
@@ -646,33 +855,37 @@ fn rp_copy_code_to_page_at(code_page: i64, dst_off: i64, rlen: i64) {
     }
 }
 
+fn rp_write_trampoline(code_page: i64, fi: i64, dst_off: i64) {
+    saved_cl = g_code_len
+    toff = rp_tramp_off(fi)
+    g_code_len = 0
+    emit_u8(0xE9)
+    emit_u32(dst_off - (toff + 5))
+    emit_u8(0x90)
+    emit_u8(0x90)
+    emit_u8(0x90)
+    rp_copy_code_to_page_at(code_page, toff, 8)
+    g_code_len = saved_cl
+}
+
 fn rp_emit_print_helper(code_page: i64) {
     # Built-in helper at code_page + 0x0010: prints signed i64 in RAX + '\n', preserves RDI/RBX/RBP
     g_code_len = 0
-    # push rbp; mov rbp, rsp; push rdi; push rbx; sub rsp, 32
     emit_hex("554889E557534883EC20")
-    # lea rsi, [rsp+31]; mov byte [rsi], 10; xor r8d, r8d; mov r9, rax
     emit_hex("488D74241FC6060A4531C04989C1")
-    # test r9, r9; jns +9 (skip neg r9; mov r8d, 1)
     emit_hex("4D85C9790949F7D941B801000000")
-    # mov rbx, 10
     emit_hex("48C7C30A000000")
     p_dl = g_code_len
-    # xor edx, edx; mov rax, r9; div rbx; mov r9, rax; add dl, 48; dec rsi; mov [rsi], dl; test r9, r9; jnz p_dl
     emit_hex("31D24C89C848F7F34989C180C23048FFCE88164D85C9")
     p_jn = emit_jcc(0x85)
     patch_rel32(p_jn, p_dl)
-    # test r8d, r8d; je +6 (skip dec rsi; mov byte [rsi], '-')
     emit_hex("4585C0740648FFCEC6062D")
-    # lea rdx, [rsp+32]; sub rdx, rsi; mov edi, 1; mov eax, 1; syscall
     emit_hex("488D5424204829F2BF01000000B8010000000F05")
-    # add rsp, 32; pop rbx; pop rdi; pop rbp; ret
     emit_hex("4883C4205B5F5DC3")
     rp_copy_code_to_page_at(code_page, 0x0010, g_code_len)
 }
 
 fn rp_emit_entry_jmp(code_page: i64) {
-    # Offset 0x0000: JMP rel32 to 0x8000 (0x8000 - 5 = 0x7FFB)
     g_code_len = 0
     emit_u8(0xE9)
     emit_u32(0x8000 - 5)
@@ -680,6 +893,28 @@ fn rp_emit_entry_jmp(code_page: i64) {
     emit_u8(0x90)
     emit_u8(0x90)
     rp_copy_code_to_page_at(code_page, 0, g_code_len)
+}
+
+fn rp_detect_tty(code_page: i64, vars_page: i64) -> i64 {
+    # SYS_ioctl(0, TCGETS=0x5401, rsp) == 0 iff stdin is a TTY
+    g_code_len = 0
+    emit_hex("4883EC4031FFBE015400004889E2B8100000000F054883C440C3")
+    rp_copy_code_to_page_at(code_page, 0x8000, g_code_len)
+    rc = __sys_wx_exec(code_page, 65536, vars_page)
+    if rc == 0 { return 1 }
+    return 0
+}
+
+fn rp_emit_prompt(is_cont: i64) {
+    if g_rp_tty == 0 { return }
+    if is_cont == 0 {
+        modrel[0] = 115; modrel[1] = 116; modrel[2] = 114; modrel[3] = 97
+        modrel[4] = 116; modrel[5] = 97; modrel[6] = 62; modrel[7] = 32
+        file_write_buf(1, modrel, 8)
+    } else {
+        modrel[0] = 46; modrel[1] = 46; modrel[2] = 46; modrel[3] = 32
+        file_write_buf(1, modrel, 4)
+    }
 }
 
 fn rp_read_line_into(dst_off: i64) -> i64 {
@@ -703,17 +938,22 @@ fn rp_read_line_into(dst_off: i64) -> i64 {
 fn rp_brace_delta(off: i64, n: i64) -> i64 {
     d = 0
     in_q = 0
+    in_sq = 0
     i = 0
     loop i < n {
         c = src[off + i]
         if in_q == 1 {
             if c == 92 { i += 2; continue }
             if c == 34 { in_q = 0 }
+        } else if in_sq == 1 {
+            if c == 92 { i += 2; continue }
+            if c == 39 { in_sq = 0 }
         } else {
             if c == 35 { break }
             if c == 34 { in_q = 1 }
-            if c == 123 { d += 1 }
-            if c == 125 { d -= 1 }
+            else if c == 39 { in_sq = 1 }
+            else if c == 123 { d += 1 }
+            else if c == 125 { d -= 1 }
         }
         i += 1
     }
@@ -782,9 +1022,24 @@ fn rp_print_disasm(n: i64) {
     print("({n} bytes x86-64)")
 }
 
+fn rp_patch_call_rel(pos: i64, delta: i64) {
+    b0 = code[pos] & 255
+    b1 = code[pos + 1] & 255
+    b2 = code[pos + 2] & 255
+    b3 = code[pos + 3] & 255
+    v = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+    if v >= 2147483648 { v = v - 4294967296 }
+    nv = v - delta
+    code[pos] = nv & 255
+    code[pos + 1] = (nv >> 8) & 255
+    code[pos + 2] = (nv >> 16) & 255
+    code[pos + 3] = (nv >> 24) & 255
+}
+
 fn rp_define_fn(code_page: i64) -> i64 {
     adv()
     if peek_kind() != 1 {
+        g_repl_err = 1
         print("repl: expected function name")
         return 1
     }
@@ -792,11 +1047,14 @@ fn rp_define_fn(code_page: i64) -> i64 {
     fnl = tok.length[g_tok_i]
     adv()
     if peek_kind() != 4 {
+        g_repl_err = 1
         print("repl: expected '(' after function name")
         return 1
     }
     adv()
-    if g_rfn_cnt >= 64 or g_rfn_nlen + fnl >= 4096 {
+    existing_fi = rfn_find(fns, fnl)
+    if existing_fi < 0 and (g_rfn_cnt >= 64 or g_rfn_nlen + fnl >= 4096) {
+        g_repl_err = 1
         print("repl: function table full")
         return 1
     }
@@ -806,16 +1064,29 @@ fn rp_define_fn(code_page: i64) -> i64 {
     if peek_kind() != 5 {
         loop 1 == 1 {
             if peek_kind() != 1 {
+                g_repl_err = 1
                 print("repl: expected parameter name")
                 return 1
             }
-            rloc_add(tok.start[g_tok_i], tok.length[g_tok_i])
+            if rloc_find(tok.start[g_tok_i], tok.length[g_tok_i]) >= 0 {
+                g_repl_err = 1
+                print("repl: duplicate parameter name")
+                return 1
+            }
+            li = rloc_add(tok.start[g_tok_i], tok.length[g_tok_i])
+            if li < 0 or g_repl_err != 0 {
+                g_repl_err = 1
+                print("repl: too many parameters (max 16)")
+                return 1
+            }
             nparams += 1
             adv()
-            # Optional type annotation ': i64'
             if peek_kind() == 16 {
                 adv()
-                if peek_kind() == 1 { adv() }
+                if rp_expect_i64_type() == 0 {
+                    g_repl_err = 1
+                    return 1
+                }
             }
             if peek_kind() == 15 {
                 adv()
@@ -825,21 +1096,36 @@ fn rp_define_fn(code_page: i64) -> i64 {
         }
     }
     if peek_kind() != 5 {
+        g_repl_err = 1
         print("repl: expected ')'")
         return 1
     }
     adv()
-    # Optional return annotation '-> i64'
     if peek_kind() == 17 {
         adv()
-        if peek_kind() == 1 { adv() }
+        if rp_expect_i64_type() == 0 {
+            g_repl_err = 1
+            return 1
+        }
     }
     skip_newlines()
-    if peek_kind() != 13 {
-        print("repl: expected '{'")
+    is_expr_fn = 0
+    if peek_kind() == 6 {
+        is_expr_fn = 1
+        adv()
+    } else if peek_kind() != 13 {
+        g_repl_err = 1
+        print("repl: expected '{' or '='")
         return 1
     }
-    fi = rfn_find(fns, fnl)
+
+    # Transactional registration: reserve slot for self-recursion, roll back on any failure
+    old_cnt = g_rfn_cnt
+    old_nlen = g_rfn_nlen
+    old_off = 0
+    old_sz = 0
+    old_np = 0
+    fi = existing_fi
     if fi < 0 {
         fi = g_rfn_cnt
         no = g_rfn_nlen
@@ -848,34 +1134,62 @@ fn rp_define_fn(code_page: i64) -> i64 {
         rfns.n_len[fi] = fnl
         g_rfn_nlen = no + fnl
         g_rfn_cnt = fi + 1
+    } else {
+        old_off = rfns.code_off[fi]
+        old_sz = rfns.code_sz[fi]
+        old_np = rfns.nparams[fi]
     }
     base = g_rfn_end
     if (base & 15) != 0 { base = (base + 15) & -16 }
     rfns.code_off[fi] = base
     rfns.nparams[fi] = nparams
+
     g_rp_base = base
     g_rp_in_fn = 1
     g_rp_loop_dep = 0
     g_rp_ret_cnt = 0
     g_rp_brk_cnt = 0
     g_rp_cnt_cnt = 0
+    g_rp_call_cnt = 0
     g_code_len = 0
     g_push_pos = -1
+
     # Prologue: push rbp; mov rbp, rsp; sub rsp, 128
     emit_hex("554889E54881EC80000000")
-    # Copy pushed caller args from [rbp + 16 + (nparams-1-pi)*8] to [rbp - (pi+1)*8]
+    # Call-depth guard at [rdi + 4080] (max 1024 -> trap=3)
+    emit_hex("48FF87F00F00004881BFF00F0000000400007E12")
+    emit_hu32("48C787", 4088)
+    emit_u32(3)
+    emit_hex("31C04889EC5DC3")
+    # Copy caller args from [rbp + 16 + (nparams-1-pi)*8] to [rbp - (pi+1)*8]
     for pi in 0..nparams {
         s_off = 16 + (nparams - 1 - pi) * 8
         emit_hu32("488B85", s_off)
         emit_hu32("488985", 0 - (pi + 1) * 8)
     }
-    rp_parse_block()
+    if is_expr_fn == 1 {
+        rp_parse_or()
+        if g_repl_err == 0 {
+            emit_u8(0xE9)
+            rp_ret.pos[g_rp_ret_cnt] = g_code_len
+            g_rp_ret_cnt += 1
+            emit_u32(0)
+        }
+    } else {
+        rp_parse_block()
+    }
     if g_repl_err != 0 {
         g_rp_in_fn = 0
+        g_rfn_cnt = old_cnt
+        g_rfn_nlen = old_nlen
+        if existing_fi >= 0 {
+            rfns.code_off[fi] = old_off
+            rfns.code_sz[fi] = old_sz
+            rfns.nparams[fi] = old_np
+        }
         print("repl: function compile error")
         return 1
     }
-    # Default return 0 if falling off end
     emit_hex("31C0")
     epi = g_code_len
     ri = 0
@@ -883,21 +1197,111 @@ fn rp_define_fn(code_page: i64) -> i64 {
         patch_rel32(rp_ret.pos[ri], epi)
         ri += 1
     }
-    # Epilogue: mov rsp, rbp; pop rbp; ret
-    emit_hex("4889EC5DC3")
+    # Epilogue: dec qword [rdi + 4080]; mov rsp, rbp; pop rbp; ret
+    emit_hex("48FF8FF00F00004889EC5DC3")
     g_rp_in_fn = 0
     sz = g_code_len
-    if base + sz >= 0x7FF0 {
-        print("repl: function region full (32 KB)")
+
+    # Reuse old slot in-place when redefining with <= size (zero code leak)
+    dst_off = base
+    reused = 0
+    if existing_fi >= 0 and sz <= old_sz and old_off >= 0x02C0 {
+        dst_off = old_off
+        reused = 1
+    }
+    if reused == 0 and dst_off + sz >= 0x7FF0 {
+        g_rfn_cnt = old_cnt
+        g_rfn_nlen = old_nlen
+        if existing_fi >= 0 {
+            rfns.code_off[fi] = old_off
+            rfns.code_sz[fi] = old_sz
+            rfns.nparams[fi] = old_np
+        }
+        g_repl_err = 1
+        print("repl: function region full (31 KB)")
         return 1
     }
-    rp_copy_code_to_page_at(code_page, base, sz)
+    if dst_off != base {
+        delta = dst_off - base
+        ci = 0
+        loop ci < g_rp_call_cnt {
+            rp_patch_call_rel(rp_call_fix.pos[ci], delta)
+            ci += 1
+        }
+    }
+    rp_copy_code_to_page_at(code_page, dst_off, sz)
+    rfns.code_off[fi] = dst_off
     rfns.code_sz[fi] = sz
-    g_rfn_end = base + sz
+    if reused == 0 { g_rfn_end = dst_off + sz }
+    rp_write_trampoline(code_page, fi, dst_off)
     g_rp_last_len = sz
     for j in 0..fnl { modrel[j] = src[fns + j] }
     file_write_buf(1, modrel, fnl)
     print(" defined ({nparams} args, {sz} B x86-64)")
+    return 0
+}
+
+fn rp_exec_chunk(code_page: i64, vars_page: i64) -> i64 {
+    # Finalize transient snippet at 0x8000 (epilogue: mov rsp, rbp; pop rbp; ret)
+    emit_hex("4889EC5DC3")
+    rlen = g_code_len
+    if rlen >= 32700 {
+        print("repl: code page full")
+        return 1
+    }
+    g_rp_last_len = rlen
+    rp_copy_code_to_page_at(code_page, 0x8000, rlen)
+    __atomic_store(vars_page + 4080, 0)
+    __atomic_store(vars_page + 4088, 0)
+    res = __sys_wx_exec(code_page, 65536, vars_page)
+    trap = __atomic_load(vars_page + 4088)
+    if trap == 1 {
+        print("repl: division by zero")
+        return 1
+    }
+    if trap == 2 {
+        print("repl: integer overflow (INT64_MIN / -1)")
+        return 1
+    }
+    if trap == 3 {
+        print("repl: stack overflow (max call depth 1024)")
+        return 1
+    }
+    saved0 = src[0]
+    src[0] = 95
+    uslot = rvar_get_or_add(0, 1)
+    src[0] = saved0
+    if g_repl_err == 0 {
+        __atomic_store(vars_page + uslot * 8, res)
+    }
+    print("=> {res}  ({rlen} B x86-64)")
+    return 0
+}
+
+fn rp_load_path(path_len: i64, code_page: i64, vars_page: i64) -> i64 {
+    if g_rp_load_dep >= 8 {
+        print("repl: :load nesting limit reached (max 8)")
+        return 1
+    }
+    modrel[path_len] = 0
+    fd = file_open(modrel[0..path_len], "r")
+    if fd < 0 {
+        print("repl: cannot open file")
+        return 1
+    }
+    flen = file_read(fd, src, 65001)
+    file_close(fd)
+    if flen <= 0 {
+        print("repl: empty file")
+        return 1
+    }
+    if flen >= 65001 {
+        print("repl: file too large (max 65000 B)")
+        return 1
+    }
+    g_rp_load_dep += 1
+    rp_eval_buffer(code_page, vars_page, flen)
+    g_rp_load_dep -= 1
     return 0
 }
 
@@ -922,16 +1326,12 @@ fn rp_eval_buffer(code_page: i64, vars_page: i64, ll: i64) -> i64 {
         if (tok_is(c0, cl, "exit") == 1 or tok_is(c0, cl, "quit") == 1) and tok.kind[g_tok_i + 1] == 12 {
             return 99
         }
-        if tok_is(c0, cl, "fn") == 1 {
-            rp_define_fn(code_page)
-            return 0
-        }
     }
     if peek_kind() == 16 and tok.kind[g_tok_i + 1] == 1 {
         cs = tok.start[g_tok_i + 1]
         cl = tok.length[g_tok_i + 1]
         if tok_is(cs, cl, "help") == 1 {
-            print("Commands: :vars, :fns, :disasm, :load <file>, :reset, :help, exit | Def: fn name(a, b) { ... return x } | Stmt: if/else, loop/break/continue, print(x), x =/+=/-=/*= expr | _ holds last result")
+            print("Commands: :vars, :fns, :disasm, :load <file>, :reset, :help, exit | Def: fn name(a, b) { ... return x } or fn f(x) = x*x | Stmt: var, if/else, loop, for i in a..b, break/continue, print(x|\"str\"), x =/+=/-=/*=/ /= / %= expr | _ holds last result")
             return 0
         }
         if tok_is(cs, cl, "vars") == 1 {
@@ -956,19 +1356,7 @@ fn rp_eval_buffer(code_page: i64, vars_page: i64, ll: i64) -> i64 {
                 return 0
             }
             for j in 0..(le - lp) { modrel[j] = src[lp + j] }
-            modrel[le - lp] = 0
-            fd = file_open(modrel[0..(le - lp)], "r")
-            if fd < 0 {
-                print("repl: cannot open file")
-                return 0
-            }
-            flen = file_read(fd, src, 65000)
-            file_close(fd)
-            if flen <= 0 {
-                print("repl: empty file")
-                return 0
-            }
-            rp_eval_buffer(code_page, vars_page, flen)
+            rp_load_path(le - lp, code_page, vars_page)
             return 0
         }
         if cl == 5 and src[cs] == 114 and src[cs + 1] == 101 and src[cs + 2] == 115 and src[cs + 3] == 101 and src[cs + 4] == 116 {
@@ -976,7 +1364,7 @@ fn rp_eval_buffer(code_page: i64, vars_page: i64, ll: i64) -> i64 {
             g_rn_len = 0
             g_rfn_cnt = 0
             g_rfn_nlen = 0
-            g_rfn_end = 0x00C0
+            g_rfn_end = 0x02C0
             g_rp_last_len = 0
             for zi in 0..512 {
                 __atomic_store(vars_page + zi * 8, 0)
@@ -987,22 +1375,32 @@ fn rp_eval_buffer(code_page: i64, vars_page: i64, ll: i64) -> i64 {
         print("repl: unknown command (try :help)")
         return 0
     }
-    # Transient statements execute at 0x8000 (reached via JMP at 0x0000)
+
+    # Transient statements execute in chunks at 0x8000 (wrapped in push rbp; mov rbp, rsp).
+    # Whenever a `fn` definition follows statements (e.g. in :load), flush & run the
+    # preceding chunk first so rp_define_fn never clobbers buffered top-level code.
     g_rp_base = 0x8000
     g_code_len = 0
+    emit_hex("554889E5")
+    has_stmt = 0
     loop 1 == 1 {
         skip_newlines()
         if peek_kind() == 12 { break }
         if peek_kind() == 1 and tok_is(tok.start[g_tok_i], tok.length[g_tok_i], "fn") == 1 {
-            # Allow multi-fn files via :load
-            saved_cl = g_code_len
-            rp_define_fn(code_page)
-            if g_repl_err != 0 { return 0 }
+            if has_stmt == 1 {
+                if rp_exec_chunk(code_page, vars_page) != 0 { return 0 }
+                has_stmt = 0
+            }
+            if rp_define_fn(code_page) != 0 { return 0 }
             g_rp_base = 0x8000
-            g_code_len = saved_cl
+            g_code_len = 0
+            emit_hex("554889E5")
+            g_push_pos = -1
+            g_repl_err = 0
             continue
         }
         rp_parse_stmt()
+        has_stmt = 1
         if g_repl_err != 0 { break }
     }
     if g_repl_err == 2 {
@@ -1017,37 +1415,16 @@ fn rp_eval_buffer(code_page: i64, vars_page: i64, ll: i64) -> i64 {
         print("repl: wrong number of arguments")
         return 0
     }
+    if g_repl_err == 5 {
+        return 0
+    }
     if g_repl_err != 0 or peek_kind() != 12 {
         print("repl: syntax error")
         return 0
     }
-    # Save last result into '_' (unless empty)
-    emit_u8(0xC3)
-    rlen = g_code_len
-    if rlen >= 32700 {
-        print("repl: code page full")
-        return 0
+    if has_stmt == 1 {
+        rp_exec_chunk(code_page, vars_page)
     }
-    g_rp_last_len = rlen
-    rp_copy_code_to_page_at(code_page, 0x8000, rlen)
-    __atomic_store(vars_page + 4088, 0)
-    res = __sys_wx_exec(code_page, 65536, vars_page)
-    trap = __atomic_load(vars_page + 4088)
-    if trap == 1 {
-        print("repl: division by zero")
-        return 0
-    }
-    if trap == 2 {
-        print("repl: integer overflow (INT64_MIN / -1)")
-        return 0
-    }
-    # Update '_' global slot
-    src[0] = 95
-    uslot = rvar_get_or_add(0, 1)
-    if g_repl_err == 0 {
-        __atomic_store(vars_page + uslot * 8, res)
-    }
-    print("=> {res}  ({rlen} B x86-64)")
     return 0
 }
 
@@ -1066,26 +1443,55 @@ fn run_repl() -> i64 {
     g_rn_len = 0
     g_rfn_cnt = 0
     g_rfn_nlen = 0
-    g_rfn_end = 0x00C0
+    g_rfn_end = 0x02C0
     g_rp_last_len = 0
+    g_rp_load_dep = 0
+    g_rp_call_cnt = 0
     g_repl_code_p = code_page
     g_repl_vars_p = vars_page
     rp_emit_entry_jmp(code_page)
     rp_emit_print_helper(code_page)
+    g_rp_tty = rp_detect_tty(code_page, vars_page)
 
-    print("STRATA W^X Native REPL v2 (x86-64, zero libc, zero VM; type :help or exit)")
+    if os.argc() >= 3 {
+        farg = os.argv(2)
+        if farg.len <= 0 or farg.len >= 250 {
+            print("repl: invalid script path")
+            __sys_shm_free(code_page, 65536)
+            __sys_shm_free(vars_page, 4096)
+            return 1
+        }
+        for j in 0..farg.len { modrel[j] = farg[j] }
+        if rp_load_path(farg.len, code_page, vars_page) != 0 {
+            __sys_shm_free(code_page, 65536)
+            __sys_shm_free(vars_page, 4096)
+            return 1
+        }
+    }
+
+    print("STRATA W^X Native REPL v3 (x86-64, zero libc, zero VM; type :help or exit)")
     loop 1 == 1 {
+        rp_emit_prompt(0)
         ll = rp_read_line_into(0)
         if ll < 0 { break }
         bdepth = rp_brace_delta(0, ll)
         tot = ll
+        hit_eof = 0
         loop bdepth > 0 and tot < 64000 {
             src[tot] = 10
             tot += 1
+            rp_emit_prompt(1)
             ml = rp_read_line_into(tot)
-            if ml < 0 { break }
+            if ml < 0 {
+                hit_eof = 1
+                break
+            }
             bdepth += rp_brace_delta(tot, ml)
             tot += ml
+        }
+        if hit_eof == 1 and bdepth > 0 {
+            print("repl: unclosed '{'")
+            break
         }
         rc_r = rp_eval_buffer(code_page, vars_page, tot)
         if rc_r == 99 { break }
@@ -1094,4 +1500,3 @@ fn run_repl() -> i64 {
     __sys_shm_free(vars_page, 4096)
     return 0
 }
-

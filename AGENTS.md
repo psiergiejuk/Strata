@@ -11,6 +11,7 @@ You are working with **STRATA**, a layered native programming system (`Core 4 â†
 
 ## Key Documentation & Verified Examples
 
+- Package Manager & Alwaysdata-ready static registry (`.spkg`, SemVer 2.0.0, transitive deps, HMAC-SHA256 signing): [docs/PACKAGES.md](docs/PACKAGES.md)
 - Architectural & memory contract: [docs/CORE2_CONTRACT.md](docs/CORE2_CONTRACT.md)
 - Core 4 & Core 5 guide (vs Python, Java & Rust): [docs/CORE4_CORE5.md](docs/CORE4_CORE5.md)
 - Language tutorial (full guide): [docs/TUTORIAL.md](docs/TUTORIAL.md)
@@ -34,9 +35,9 @@ You are working with **STRATA**, a layered native programming system (`Core 4 â†
 
 ## Standard Agent Workflow
 
-1. Run `./strata features` to check supported features (`0.8.0`, **22** CLI commands, **39** `std.*` modules, targets incl. experimental `linux-arm64`, opt-in `--vulkan` compute).
-2. Scaffold a project with `./strata new <name>` (creates `strata.toml` + `main.core`) or edit `.core` code using verified patterns from `skills/strata/SKILL.md`, `docs/CORE4_CORE5.md`, `examples/`, and `suite/`.
-3. Inside a `strata.toml` project, omit file arguments: `./strata fetch --json`, `./strata check --json`, `./strata test --json`, `./strata verify --json`, `./strata build --json`, `./strata clean --json`. Run the full workspace suite with `./strata test --coverage --all` (`66` files / `156` tests) and inspect logs/project status via `./strata log` and `./strata dev`.
+1. Run `./strata features` to check supported features (`0.8.0`, **31** CLI commands, **40** `std.*` modules, targets incl. experimental `linux-arm64`, opt-in `--vulkan` compute).
+2. Scaffold a project with `./strata new <name>` (creates `strata.toml` + `main.core`) or edit `.core` code using verified patterns from `skills/strata/SKILL.md`, `docs/CORE4_CORE5.md`, `docs/PACKAGES.md`, `examples/`, and `suite/`.
+3. Inside a `strata.toml` project, omit file arguments: `./strata sync --json`, `./strata update [pkg] --json`, `./strata list`/`tree`, `./strata cache [path|list|clean]`, `./strata fetch --json`, `./strata check --json`, `./strata test --json`, `./strata verify --json`, `./strata build --json`, `./strata clean --json`. Run the full workspace suite with `./strata test --coverage --all` (`73` files / `177` tests passed, `3` skipped) and inspect logs/project status via `./strata log` and `./strata dev`.
 4. Use `Option<T>` (`Some(v)` / `None` / `match` / `?`) for optional values, `Result<T, E>` (including standalone `foo()?`, top-level `?`, lazy `unwrap_or(r, fb)`, `unwrap_err(r)`, `expect(r, "msg")`) for typed errors, `s == "lit"` / `s != "lit"` / `"lit" == s` for `[]u8` slicevars/params, `slice_from_raw(ptr, len)` (plus zero-copy `strlist.get` / `strbuf.slice`), `for x in list(l)` / `flist(l)` / `strlist(l)` / `lines(s)` / `split(s, d)` and `for k, v in dict(d)`, `scope a { ... }` for scoped arena reset, static UFCS Level A (`fn Point.move(self: Point, ...) -> Point`, `p.move(...)` value-lowering, `q = p.move(...)`, `Point.sum(p)`), `@must_close` + `defer` for resource handles, `pub fn` for module exports, `@target(linux)`/`@target(windows)` for OS-specific code, `extern "<DLL>" fn ...` for direct Windows DLL calls, `if ... { ... } else { ... }` expressions, `{expr}` inside `print(...)`, zero-heap `fmt(dst, cap, "...{expr}...")`, multi-pattern `match` (`case 1 | 2`, `case "a" | "b"`), built-in `buf.ptr` (no `slice_ptr` wrapper needed), implicit `exit(0)`, and opt-in `std.arena`/`std.list`/`std.flist`/`std.strlist`/`std.strbuf`/`std.dict`/`std.file`/`std.string` (0 B overhead when unused).
 5. Launch the native W^X in-memory x86-64 REPL v2 on Linux with `./strata repl` (or `stratac --repl`; zero `libc`, zero VM, strict `RW â†’ RX â†’ call â†’ RW`; supports persistent `fn` + recursion, `if/else`, `loop/break/continue`, `print(expr)`, `_`, `:fns`, `:disasm`, `:load <file>`, `:reset`; falls back to `./strata run` off Linux).
 6. Run whole-file mutation testing with `./strata mutate --json <file.core>`, check unused imports with `./strata check --warn-unused <file.core>`, and enforce `@mutate(100)` contracts automatically via `./strata test --json` (`gui_test` runs under `--tag gui`).
