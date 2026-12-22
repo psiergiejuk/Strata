@@ -14,43 +14,19 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.13"
-
-      - name: Install test dependencies
+      - name: Bootstrap 8-binary zero-Python toolchain from official bin/ seed
         run: |
-          pip install pytest
-          pip install -e .
-
-      - name: Bootstrap 7-binary zero-Python native toolchain & smoke test
-        run: |
+          chmod +x scripts/test.sh strata bin/*
           make bootstrap
-          ./build/strata --version
-          ./build/strata -v
-          ./build/strata doc examples/telemetry_engine.core > /dev/null
-          ./build/strata test --native examples/testing_demo.core
-          mkdir -p dist/ci
-          ./build/strata build --native --protect examples/hello.core -o dist/ci/hello_prot
-          ./dist/ci/hello_prot | grep -qx "Hello, STRATA!"
-          ! grep -aFq "Hello, STRATA!" dist/ci/hello_prot
-          ./build/strata build --native --protect --target windows-x86_64 examples/hello.core -o dist/ci/hello_s2_prot.exe
-          ! grep -aFq "Hello, STRATA!" dist/ci/hello_s2_prot.exe
 
-      - name: Run full STRATA test suite (unit, boundaries, golden, E2E ELF64/PE64/SUEF, Stage 2 zero-Python toolchain)
-        run: pytest -v
+      - name: Run zero-Python native test suite (scripts/test.sh)
+        run: ./scripts/test.sh
 
-      - name: Smoke test CLI & JSON Protocol
+      - name: Build protected Windows PE32+ via native Stage 2
         run: |
-          ./strata --version
-          ./strata features
-          ./strata check --json examples/telemetry_engine.core
-          ./strata verify --json examples/telemetry_engine.core
-          ./strata run examples/hello.core
-          ./strata test --json examples/testing_demo.core
-          ./strata test --json examples/ipc_demo.core
-          ./strata xray --json examples/table_simd.core
+          mkdir -p dist/ci
+          ./build/strata build --protect --target windows-x86_64 examples/hello.core -o dist/ci/hello_s2_prot.exe
+          ! grep -aFq "Hello, STRATA!" dist/ci/hello_s2_prot.exe
 
       - name: Upload Stage 2 protected PE32+ for Windows verification
         uses: actions/upload-artifact@v4
@@ -59,25 +35,6 @@ jobs:
           path: dist/ci/hello_s2_prot.exe
           if-no-files-found: error
           retention-days: 1
-
-  windows-cross:
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.13"
-      - name: Cross-compile and execute native Windows PE32+, --protect, and SUEF v1 Universal .exe
-        shell: pwsh
-        run: |
-          $env:PYTHONPATH = "src"
-          python -m strata.cli build --target windows-x86_64 examples/hello.core -o hello.exe
-          .\hello.exe | Out-String | ForEach-Object { if ($_ -notmatch "Hello, STRATA!") { exit 1 } }
-          python -m strata.cli build --target windows-x86_64 --protect examples/hello.core -o hello_prot.exe
-          if ([System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes("hello_prot.exe")).Contains("Hello, STRATA!")) { exit 1 }
-          .\hello_prot.exe | Out-String | ForEach-Object { if ($_ -notmatch "Hello, STRATA!") { exit 1 } }
-          python -m strata.cli build --target universal-x86_64 examples/hello.core -o hello_univ.exe
-          .\hello_univ.exe | Out-String | ForEach-Object { if ($_ -notmatch "Hello, STRATA!") { exit 1 } }
 
   windows-stage2-verify:
     needs: test

@@ -1,6 +1,8 @@
 //! STRATA Standard Library: process
 //! Cross-platform process identity & execution (`Linux` syscalls via inline `core1`, `Windows` `KERNEL32.dll`; zero `libc`).
 
+import std.atomic
+
 /// Returns current process ID (Linux sys_getpid = 39 / Windows KERNEL32!GetCurrentProcessId).
 @target(linux)
 @arch(x86_64)
@@ -52,6 +54,17 @@ core1 fn gid() -> i64 clobbers(rax, rcx, r11) {
 
 buf _proc_cmd[1024]
 buf _proc_status[16]
+buf _proc_sh[16]
+buf _proc_dashc[8]
+buf _proc_argv[32]
+buf _proc_env[16]
+
+@arch(x86_64)
+core1 fn _sys_execve(path_ptr: i64, argv_ptr: i64, envp_ptr: i64) -> i64 clobbers(rax, rcx, r11) {
+    rax = 59
+    syscall
+    ret
+}
 
 @arch(x86_64)
 core1 fn _slice_ptr(s: []u8) -> i64 clobbers(rax) {
@@ -93,7 +106,7 @@ fn wait(pid: i64) -> i64 {
 /// Runs a subprocess command and waits for it to finish, returning its exit code.
 /// - Linux: `fork` + `execve("/bin/sh", ["-c", cmd])` + `wait4`
 /// - Windows: `CreateProcessA` + `WaitForSingleObject` + `GetExitCodeProcess`
-@no_alloc
+@target(windows)
 fn run(cmd: []u8) -> i64 {
     n = cmd.len
     if n > 1023 {
@@ -106,4 +119,45 @@ fn run(cmd: []u8) -> i64 {
     sl = _proc_cmd[0..1024]
     cptr = _slice_ptr(sl)
     return __sys_subprocess_run(cptr)
+}
+
+@target(linux)
+@no_alloc
+fn run(cmd: []u8) -> i64 {
+    n = cmd.len
+    if n > 1023 {
+        n = 1023
+    }
+    for i in 0..n {
+        _proc_cmd[i] = cmd[i]
+    }
+    _proc_cmd[n] = 0
+    sh = "/bin/sh"
+    for j in 0..sh.len { _proc_sh[j] = sh[j] }
+    _proc_sh[sh.len] = 0
+    _proc_dashc[0] = 45
+    _proc_dashc[1] = 99
+    _proc_dashc[2] = 0
+    sh_sl = _proc_sh[0..16]
+    dc_sl = _proc_dashc[0..8]
+    c_sl = _proc_cmd[0..1024]
+    av_sl = _proc_argv[0..32]
+    ev_sl = _proc_env[0..16]
+    sh_p = _slice_ptr(sh_sl)
+    dc_p = _slice_ptr(dc_sl)
+    c_p = _slice_ptr(c_sl)
+    av_p = _slice_ptr(av_sl)
+    ev_p = _slice_ptr(ev_sl)
+    atomic.store(av_p, sh_p)
+    atomic.store(av_p + 8, dc_p)
+    atomic.store(av_p + 16, c_p)
+    atomic.store(av_p + 24, 0)
+    atomic.store(ev_p, 0)
+    cpid = fork()
+    if cpid < 0 { return -1 }
+    if cpid == 0 {
+        _sys_execve(sh_p, av_p, ev_p)
+        exit(127)
+    }
+    return wait(cpid)
 }

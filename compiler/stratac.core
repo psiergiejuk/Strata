@@ -16,6 +16,22 @@ buf modbuf[262144]
 buf repl_ch[8]
 buf rnames[8192]
 buf g_opt_log_path[256]
+buf g_dep_buf[8192]
+buf g_layer_buf[32]
+buf g_cov_out[256]
+
+# Line coverage table (`--coverage`)
+table cov_lines[2048] {
+    line: i64
+}
+
+# Dependency / include search dirs (`--dep name=dir`, `-I dir`)
+table deps_inc[32] {
+    name_off: i64
+    name_len: i64
+    dir_off: i64
+    dir_len: i64
+}
 
 # Named global compiler state (zero-initialized in rwdata)
 var g_src_len, g_tok_cnt, g_tok_i, g_code_len, g_ro_len, g_var_cnt, g_push_pos: i64
@@ -30,6 +46,8 @@ var g_cur_mod, g_mod_cnt, g_req_mod, g_fn_ret_sl, g_protect, g_gvar_cnt, g_check
 var g_bench_mode, g_bt0_slot, g_bcnt_slot: i64
 var g_opt_log_any, g_opt_log_plen, g_opt_log_lvl, g_opt_log_cmd, g_opt_log_fmt, g_opt_log_size, g_log_cfg_p1: i64
 var g_tco_active, g_tco_ns, g_tco_nl, g_tco_acc_disp, g_tco_loop_off, g_exe_dir_len: i64
+var g_dep_inc_cnt, g_dep_buf_pos, g_layer_len, g_ir_mode: i64
+var g_cov_mode, g_cov_cnt, g_cov_rw_off, g_cov_last_line, g_cov_in_body, g_cov_out_len: i64
 
 # Named global i64 scalars (`var name: i64 [= init]`)
 table gvars[1024] {
@@ -339,6 +357,59 @@ fn alloc_rw_slot8() -> i64 {
     }
     g_rw_len = off + 8
     return off
+}
+
+fn alloc_rw_bytes(nb: i64) -> i64 {
+    off = g_rw_len
+    n8 = (nb + 7) & 0xFFFF8
+    for k in 0..n8 {
+        rwdata[off + k] = 0
+    }
+    g_rw_len = off + n8
+    return off
+}
+
+fn cov_tok_line(pos: i64) -> i64 {
+    ln = 1
+    i = 0
+    loop i < pos and i < g_src_len {
+        if src[i] == 10 { ln += 1 }
+        i += 1
+    }
+    return ln
+}
+
+fn cov_emit_hit(idx: i64) {
+    if g_cov_mode == 0 or g_win64 == 1 or g_cur_mod != 0 or g_cov_in_body == 0 {
+        return
+    }
+    ln = cov_tok_line(tok.start[idx])
+    if ln <= 0 or ln == g_cov_last_line {
+        return
+    }
+    sid = -1
+    for i in 0..g_cov_cnt {
+        if cov_lines.line[i] == ln {
+            sid = i
+            break
+        }
+    }
+    if sid < 0 {
+        if g_cov_cnt >= 2048 { return }
+        sid = g_cov_cnt
+        cov_lines.line[sid] = ln
+        g_cov_cnt = sid + 1
+    }
+    byte_off = sid >> 3
+    bit_mask = 1 << (sid & 7)
+    # Atomic `lock or byte [r11 + byte_off], bit_mask` (scratch r11 only, no flags/rax clobbered across stmts)
+    emit_hex("4C8D1D")
+    add_rw_reloc(g_cov_rw_off)
+    emit_hex("F041808B")
+    emit_u32(byte_off)
+    emit_u8(bit_mask)
+    g_push_pos = -1
+    g_cov_last_line = ln
 }
 
 fn emit_mmap_to_slot(total_bytes: i64, ro_off: i64) {
@@ -1030,6 +1101,16 @@ fn find_or_add_var(start: i64, length: i64) -> i64 {
 fn peek_kind() -> i64 = tok.kind[g_tok_i]
 fn adv() { g_tok_i += 1 }
 fn eat(k: i64) { if peek_kind() == k { adv() } }
+fn eat_req(k: i64) {
+    if peek_kind() == k {
+        adv()
+    } else {
+        if g_emit_suef == 0 {
+            file_write(2, "stratac: unexpected token (syntax error)\n")
+        }
+        g_err_cnt += 1
+    }
+}
 
 fn skip_newlines() {
     loop peek_kind() == 11 {
@@ -1277,6 +1358,7 @@ fn emit_file_open() {
             perm = 0x1ED
         }
     } else {
+        if ml == 1 and src[ms] == 97 { flags = 0x441 }
         if ml == 1 and src[ms] == 119 { flags = 0x241 }
         if ml == 2 and src[ms] == 119 and src[ms + 1] == 120 {
             flags = 0x241
@@ -1707,6 +1789,17 @@ fn parse_primary() -> i64 {
             parse_expr()
             eat(5)
             return 0
+        }
+        # Buffer base pointer: buf_name.ptr -> lea rax, [rip + bro]; mov rax, [rax]
+        if peek_kind() == 29 {
+            b_idx = find_buf_idx(ns, nl)
+            if b_idx >= 0 and tok.kind[g_tok_i + 1] == 1 and tok_is(tok.start[g_tok_i + 1], tok.length[g_tok_i + 1], "ptr") == 1 {
+                g_tok_i += 2
+                emit_hex("488D05")
+                add_rw_reloc(bufs.ro_off[b_idx])
+                emit_hex("488B00")
+                return 0
+            }
         }
         # Enum variant access: EnumName.Variant
         if peek_kind() == 29 {
@@ -2378,6 +2471,88 @@ fn try_open_import(use_dir: i64, up_levels: i64, rel_len: i64) -> i64 {
     return file_open(pathbuf, "r")
 }
 
+fn _open_dep_candidate(dir_off: i64, dir_len: i64, rel_ptr_mode: i64, rel_s: i64, rel_l: i64) -> i64 {
+    pp = 0
+    if dir_len + rel_l + 2 >= 512 { return -1 }
+    for di in 0..dir_len {
+        pathbuf[pp] = g_dep_buf[dir_off + di]
+        pp += 1
+    }
+    if pp > 0 and pathbuf[pp - 1] != 47 {
+        pathbuf[pp] = 47
+        pp += 1
+    }
+    if rel_ptr_mode == 0 {
+        for ri in 0..rel_l {
+            pathbuf[pp] = modrel[rel_s + ri]
+            pp += 1
+        }
+    } else if rel_ptr_mode == 1 {
+        nm = "lib.core"
+        for ri in 0..nm.len {
+            pathbuf[pp] = nm[ri]
+            pp += 1
+        }
+    } else {
+        nm = "main.core"
+        for ri in 0..nm.len {
+            pathbuf[pp] = nm[ri]
+            pp += 1
+        }
+    }
+    pathbuf[pp] = 0
+    return file_open(pathbuf, "r")
+}
+
+fn try_open_dep_import(rel_len: i64) -> i64 {
+    if g_dep_inc_cnt == 0 { return -1 }
+    # Split first component before '/' or '.core'
+    sep = -1
+    for i in 0..rel_len {
+        if modrel[i] == 47 {
+            sep = i
+            break
+        }
+    }
+    first_l = rel_len - 5
+    if sep >= 0 { first_l = sep }
+    for di in 0..g_dep_inc_cnt {
+        nl = deps_inc.name_len[di]
+        no = deps_inc.name_off[di]
+        doff = deps_inc.dir_off[di]
+        dlen = deps_inc.dir_len[di]
+        if nl == 0 {
+            # Unnamed `-I <dir>`
+            fd = _open_dep_candidate(doff, dlen, 0, 0, rel_len)
+            if fd >= 0 { return fd }
+        } else if nl == first_l {
+            eq = 1
+            for k in 0..nl {
+                if g_dep_buf[no + k] != modrel[k] {
+                    eq = 0
+                    break
+                }
+            }
+            if eq == 1 {
+                if sep >= 0 {
+                    sub_s = sep + 1
+                    sub_l = rel_len - sub_s
+                    fd = _open_dep_candidate(doff, dlen, 0, sub_s, sub_l)
+                    if fd >= 0 { return fd }
+                } else {
+                    fd = _open_dep_candidate(doff, dlen, 1, 0, 8)
+                    if fd >= 0 { return fd }
+                    fd = _open_dep_candidate(doff, dlen, 0, 0, rel_len)
+                    if fd >= 0 { return fd }
+                    fd = _open_dep_candidate(doff, dlen, 2, 0, 9)
+                    if fd >= 0 { return fd }
+                }
+            }
+        }
+    }
+    return -1
+}
+
 fn parse_import_stmt() {
     adv()
     pp = 0
@@ -2429,6 +2604,7 @@ fn parse_import_stmt() {
     if mfd < 0 { mfd = try_open_import(2, 0, rel_len) }
     if mfd < 0 { mfd = try_open_import(2, 1, rel_len) }
     if mfd < 0 { mfd = try_open_import(2, 2, rel_len) }
+    if mfd < 0 { mfd = try_open_dep_import(rel_len) }
     if mfd < 0 {
         if g_emit_suef == 0 {
             file_write(2, "stratac: cannot find imported module '")
@@ -3449,11 +3625,13 @@ fn emit_print_str(s_start: i64, s_len: i64) {
 fn parse_block() {
     skip_newlines()
     eat(13)
+    g_cov_in_body += 1
     loop peek_kind() != 14 and peek_kind() != 12 {
         skip_newlines()
         if peek_kind() == 14 or peek_kind() == 12 { break }
         parse_stmt()
     }
+    g_cov_in_body -= 1
     eat(14)
 }
 
@@ -3699,11 +3877,18 @@ fn parse_fn() {
     g_var_base = saved_cnt
     g_defer_base = saved_dcnt
 
-    eat(4)
+    eat_req(4)
     nparams = 0
     if peek_kind() != 5 {
         loop 1 == 1 {
             pidx = g_tok_i
+            if tok.kind[pidx] != 1 {
+                if g_emit_suef == 0 {
+                    file_write(2, "stratac: expected parameter name in fn declaration\n")
+                }
+                g_err_cnt += 1
+                break
+            }
             pslot = find_or_add_var(tok.start[pidx], tok.length[pidx])
             nparams += 1
             g_tok_i = pidx + 1
@@ -3729,7 +3914,7 @@ fn parse_fn() {
             }
         }
     }
-    eat(5)
+    eat_req(5)
     if peek_kind() == 17 {
         adv()
         if peek_kind() == 30 and tok.kind[g_tok_i + 1] == 31 and tok.kind[g_tok_i + 2] == 1 {
@@ -4012,6 +4197,7 @@ fn parse_stmt() -> i64 {
         return 0
     }
     if tok_is(s, l, "match") == 1 {
+        cov_emit_hit(idx)
         parse_match_stmt()
         return 0
     }
@@ -4091,6 +4277,9 @@ fn parse_stmt() -> i64 {
     if tok_is(s, l, "fn") == 1 {
         parse_fn()
         return 0
+    }
+    if tok_is(s, l, "test") == 0 and tok_is(s, l, "benchmark") == 0 {
+        cov_emit_hit(idx)
     }
     if tok_is(s, l, "if") == 1 {
         parse_if()
@@ -4819,6 +5008,9 @@ fn compile_program() {
         g_bt0_slot = alloc_rw_slot8()
         g_bcnt_slot = alloc_rw_slot8()
     }
+    if g_cov_mode == 1 and g_win64 == 0 {
+        g_cov_rw_off = alloc_rw_bytes(256)
+    }
 
     # Save Linux kernel initial [rsp] -> __argc and rsp+8 -> __argv BEFORE push rbp (Linux ELF64 only)
     if g_win64 == 0 {
@@ -4863,6 +5055,40 @@ fn compile_program() {
             emit_hex("488B38")
         } else {
             emit_hu32("48C7C7", 0)
+        }
+        if g_cov_mode == 1 and g_cov_out_len > 0 {
+            ro_cov = g_ro_len
+            for ci in 0..g_cov_out_len {
+                rodata[g_ro_len] = g_cov_out[ci]
+                g_ro_len += 1
+            }
+            # ".hits\0"
+            rodata[g_ro_len] = 46; g_ro_len += 1
+            rodata[g_ro_len] = 104; g_ro_len += 1
+            rodata[g_ro_len] = 105; g_ro_len += 1
+            rodata[g_ro_len] = 116; g_ro_len += 1
+            rodata[g_ro_len] = 115; g_ro_len += 1
+            rodata[g_ro_len] = 0; g_ro_len += 1
+            # Save exit code rdi; open(path, 0x241, 0x1A4); write(fd, rw_cov, 256); close(fd); restore rdi
+            emit_u8(0x57)
+            emit_hu32("48C7C7", -100)
+            emit_hex("488D35")
+            add_ro_reloc(ro_cov)
+            emit_hu32("48C7C2", 0x241)
+            emit_hu32("49C7C2", 0x1A4)
+            emit_hu32("48C7C0", 257)
+            emit_hex("0F054885C00F88")
+            p_cov_skip = g_code_len
+            emit_u32(0)
+            emit_hex("504889C7488D35")
+            add_rw_reloc(g_cov_rw_off)
+            emit_hu32("48C7C2", 256)
+            emit_hu32("48C7C0", 1)
+            emit_hex("0F055F")
+            emit_hu32("48C7C0", 3)
+            emit_hex("0F05")
+            patch_rel32(p_cov_skip, g_code_len)
+            emit_u8(0x5F)
         }
         emit_hu32("48C7C0", 60)
         emit_hex("0F05")
@@ -5900,8 +6126,86 @@ loop ai < argc_n {
         g_test_mode = 1
     } else if fl.len == 7 and fl[1] == 45 and fl[2] == 98 and fl[3] == 101 and fl[4] == 110 and fl[5] == 99 and fl[6] == 104 {
         g_bench_mode = 1
+    } else if fl.len == 10 and fl[1] == 45 and fl[2] == 99 and fl[3] == 111 and fl[4] == 118 and fl[5] == 101 and fl[6] == 114 and fl[7] == 97 and fl[8] == 103 and fl[9] == 101 {
+        g_cov_mode = 1
+    } else if fl.len == 9 and fl[1] == 45 and fl[2] == 99 and fl[3] == 111 and fl[4] == 118 and fl[5] == 45 and fl[6] == 111 and fl[7] == 117 and fl[8] == 116 {
+        ai += 1
+        if ai >= argc_n {
+            print("stratac: missing value for --cov-out")
+            exit(2)
+        }
+        cp = os.argv(ai)
+        cl = cp.len
+        if cl > 240 { cl = 240 }
+        for k in 0..cl { g_cov_out[k] = cp[k] }
+        g_cov_out_len = cl
     } else if fl.len == 9 and fl[1] == 45 and fl[2] == 112 and fl[3] == 114 and fl[4] == 111 and fl[5] == 116 and fl[6] == 101 and fl[7] == 99 and fl[8] == 116 {
         g_protect = 1
+    } else if fl.len == 2 and fl[0] == 45 and fl[1] == 73 {
+        ai += 1
+        if ai >= argc_n {
+            print("stratac: missing value for -I")
+            exit(2)
+        }
+        inc = os.argv(ai)
+        if g_dep_inc_cnt < 32 and g_dep_buf_pos + inc.len + 1 < 8192 {
+            id = g_dep_inc_cnt
+            deps_inc.name_off[id] = g_dep_buf_pos
+            deps_inc.name_len[id] = 0
+            deps_inc.dir_off[id] = g_dep_buf_pos
+            for k in 0..inc.len {
+                g_dep_buf[g_dep_buf_pos + k] = inc[k]
+            }
+            g_dep_buf_pos += inc.len
+            deps_inc.dir_len[id] = inc.len
+            g_dep_inc_cnt = id + 1
+        }
+    } else if fl.len == 5 and fl[1] == 45 and fl[2] == 100 and fl[3] == 101 and fl[4] == 112 {
+        ai += 1
+        if ai >= argc_n {
+            print("stratac: missing value for --dep")
+            exit(2)
+        }
+        dv = os.argv(ai)
+        eqi = -1
+        for k in 0..dv.len {
+            if dv[k] == 61 {
+                eqi = k
+                break
+            }
+        }
+        if eqi > 0 and eqi + 1 < dv.len and g_dep_inc_cnt < 32 and g_dep_buf_pos + dv.len + 1 < 8192 {
+            id = g_dep_inc_cnt
+            deps_inc.name_off[id] = g_dep_buf_pos
+            deps_inc.name_len[id] = eqi
+            for k in 0..eqi {
+                g_dep_buf[g_dep_buf_pos + k] = dv[k]
+            }
+            g_dep_buf_pos += eqi
+            deps_inc.dir_off[id] = g_dep_buf_pos
+            dlen = dv.len - eqi - 1
+            for k in 0..dlen {
+                g_dep_buf[g_dep_buf_pos + k] = dv[eqi + 1 + k]
+            }
+            g_dep_buf_pos += dlen
+            deps_inc.dir_len[id] = dlen
+            g_dep_inc_cnt = id + 1
+        }
+    } else if fl.len == 4 and fl[1] == 45 and fl[2] == 105 and fl[3] == 114 {
+        g_ir_mode = 1
+        g_run_tests = 1
+        g_emit_suef = 1
+    } else if fl.len == 7 and fl[1] == 45 and fl[2] == 108 and fl[3] == 97 and fl[4] == 121 and fl[5] == 101 and fl[6] == 114 {
+        ai += 1
+        if ai >= argc_n {
+            print("stratac: missing value for --layer")
+            exit(2)
+        }
+        lv = os.argv(ai)
+        ll = lv.len
+        if ll > 31 { ll = 31 }
+        for k in 0..ll { g_layer_buf[k] = lv[k] }
+        g_layer_len = ll
     } else if fl.len == 8 and fl[1] == 45 and fl[2] == 116 and fl[3] == 97 and fl[4] == 114 and fl[5] == 103 and fl[6] == 101 and fl[7] == 116 {
         ai += 1
         if ai >= argc_n {
@@ -6033,25 +6337,73 @@ if g_check_mode == 1 {
 }
 
 if g_run_tests == 1 {
-    print("=== STRATA X-RAY (Stage 2 Native) ===")
-    print("Functions:")
-    print(g_fn_cnt)
-    print("SoA Tables:")
-    print(g_tbl_cnt)
-    print("AVX2 SIMD loops:")
-    print(g_assert_cnt)
-    print("Buffers:")
-    print(g_buf_cnt)
-    print("Structs (SROA):")
-    print(g_struct_cnt)
-    print("Code bytes (.text R-X):")
-    print(g_code_len)
-    print("Rodata bytes (R--):")
-    print(g_ro_len)
-    print("Rwdata bytes (RW-):")
-    print(g_rw_len)
-    print("Total W^X ELF64 bytes:")
-    print(total)
+    if g_emit_suef == 1 {
+        nf = g_fn_cnt
+        nt = g_tbl_cnt
+        ns = g_assert_cnt
+        nb = g_buf_cnt
+        nst = g_struct_cnt
+        nc = g_code_len
+        nr = g_ro_len
+        nw = g_rw_len
+        modbuf[0] = 123
+        modbuf[1] = 10
+        file_write_buf(1, modbuf, 2)
+        print("  \"schema_version\": \"1.0\",")
+        print("  \"ok\": true,")
+        if g_ir_mode == 1 {
+            print("  \"command\": \"ir\",")
+        } else {
+            print("  \"command\": \"xray\",")
+        }
+        print("  \"compiler\": \"stratac-stage2\",")
+        if g_layer_len > 0 {
+            file_write(1, "  \"layers\": [\"")
+            file_write_buf(1, g_layer_buf, g_layer_len)
+            file_write(1, "\"],\n")
+        } else {
+            print("  \"layers\": [\"core4\", \"core3\", \"core2\", \"core1\", \"core0\"],")
+        }
+        print("  \"functions\": {nf},")
+        print("  \"tables\": {nt},")
+        print("  \"simd_vectorized\": {ns},")
+        print("  \"simd_diagnostics\": [],")
+        print("  \"buffers\": {nb},")
+        print("  \"structs\": {nst},")
+        print("  \"code_bytes\": {nc},")
+        print("  \"rodata_bytes\": {nr},")
+        print("  \"rwdata_bytes\": {nw},")
+        print("  \"bytes\": {total}")
+        modbuf[0] = 125
+        modbuf[1] = 10
+        file_write_buf(1, modbuf, 2)
+    } else {
+        if g_layer_len > 0 {
+            file_write(1, "=== STRATA LAYER (")
+            file_write_buf(1, g_layer_buf, g_layer_len)
+            file_write(1, ", Stage 2 Native) ===\n")
+        } else {
+            print("=== STRATA X-RAY (Stage 2 Native) ===")
+        }
+        print("Functions:")
+        print(g_fn_cnt)
+        print("SoA Tables:")
+        print(g_tbl_cnt)
+        print("AVX2 SIMD loops:")
+        print(g_assert_cnt)
+        print("Buffers:")
+        print(g_buf_cnt)
+        print("Structs (SROA):")
+        print(g_struct_cnt)
+        print("Code bytes (.text R-X):")
+        print(g_code_len)
+        print("Rodata bytes (R--):")
+        print(g_ro_len)
+        print("Rwdata bytes (RW-):")
+        print(g_rw_len)
+        print("Total W^X ELF64 bytes:")
+        print(total)
+    }
     if has_out == 0 {
         exit(0)
     }
@@ -6089,4 +6441,40 @@ if wfd < 0 {
 }
 file_write_buf(wfd, elf, total)
 file_close(wfd)
+if g_cov_mode == 1 and g_win64 == 0 and g_cov_out_len > 0 {
+    for ci in 0..g_cov_out_len { modrel[ci] = g_cov_out[ci] }
+    mp = g_cov_out_len
+    modrel[mp] = 46; modrel[mp + 1] = 108; modrel[mp + 2] = 105; modrel[mp + 3] = 110; modrel[mp + 4] = 101; modrel[mp + 5] = 115; modrel[mp + 6] = 0
+    lfd = file_open(modrel, "w")
+    if lfd >= 0 {
+        ml = 0
+        for ci in 0..g_cov_cnt {
+            lv = cov_lines.line[ci]
+            if lv == 0 {
+                modbuf[ml] = 48
+                ml += 1
+            } else {
+                dstart = ml
+                loop lv > 0 {
+                    modbuf[ml] = 48 + (lv % 10)
+                    lv = lv / 10
+                    ml += 1
+                }
+                dl = dstart
+                dr = ml - 1
+                loop dl < dr {
+                    dt = modbuf[dl]
+                    modbuf[dl] = modbuf[dr]
+                    modbuf[dr] = dt
+                    dl += 1
+                    dr -= 1
+                }
+            }
+            modbuf[ml] = 10
+            ml += 1
+        }
+        file_write_buf(lfd, modbuf, ml)
+        file_close(lfd)
+    }
+}
 exit(0)

@@ -14,7 +14,7 @@ Before adding any new feature to STRATA, ask:
 
 | Layer / Component | Responsibility | Lives In |
 |---|---|---|
-| **Core Language (`Core 4 → Core 0`)** | Types, arenas (`table`/`buf`), `struct` (SROA), `enum`, `Result<T, E>`, `?`, effects (`@pure`, `@no_alloc`, `@no_io`, `@no_syscall`), W^X ELF64 | Compiler core (`src/strata`, `compiler/stratac.core`) |
+| **Core Language (`Core 4 → Core 0`)** | Types, arenas (`table`/`buf`), `struct` (SROA), `enum`, `Result<T, E>`, `?`, effects (`@pure`, `@no_alloc`, `@no_io`, `@no_syscall`), W^X ELF64 | Self-hosted compiler (`compiler/stratac.core`) |
 | **Quality Engine** | Native `test`, `assert`, `with mock`, doctests, `benchmark "..."` — **0 bytes** in production ELF64 | Core 4 → stripped before Core 3 |
 | **Verification & X-Ray** | `strata xray` (layer lowering, SIMD proofs, Error Flow), `strata verify` (static proofs + tests + reproducible SHA-256) | Compiler CLI |
 | **STRATA Shield** | Optional `--protect` pass (W^X-safe string obfuscation, symbol stripping), `strata sign` / `strata verify-sig` | Backend / Toolchain |
@@ -88,7 +88,7 @@ Before adding any new feature to STRATA, ask:
 - [ ] `parallel for i in a..b` over disjoint SoA table chunks
 
 ### v0.8 — Optimizer, Hardware Awareness, Shield v2 & Ecosystem TODO
-- [x] Optimizer v1.2: Core 2 Function Inlining, Constant Folding/Propagation, Algebraic Simplification, Strength Reduction, DCE, Direct & Additive TCO, Global Arena Base Hoisting (LICM), leaf caller-saved `rdi`/`rsi` allocation, and Core 1 `CmpImm`/`CmpReg`/`AddReg` peepholes (`src/strata/passes/optimizer.py`, `core2_to_core1.py`)
+- [x] Optimizer v1.2: Core 2 Function Inlining, Constant Folding/Propagation, Algebraic Simplification, Strength Reduction, DCE, Direct & Additive TCO, Global Arena Base Hoisting (LICM), leaf caller-saved `rdi`/`rsi` allocation, and Core 1 `CmpImm`/`CmpReg`/`AddReg` peepholes (Stage 0 baseline in git tag `legacy-python-stage0`)
 - [x] 15-Project STRATA Suite (`suite/`): Performance, Applications, Concurrency, Platform, Quality, GUI, and Toolchain/Agent benchmarks with `suite/run_suite.py`
 - [x] Runtime `CPUID` auto-dispatch (AVX2 fast path with automatic scalar fallback on older x86-64 CPUs)
 - [ ] General loop auto-vectorization + loop-aware register allocation (close the remaining `matmul`/`memory_bw` gap vs `gcc -O2` / `rustc -O`)
@@ -97,4 +97,4 @@ Before adding any new feature to STRATA, ask:
 - [ ] STRATA Shield v2: `@protect("vm")` Core 2 bytecode micro-VM for selected commercial functions (100% W^X)
 - [ ] Quality Engine v2: `property "..."` (deterministic PRNG + shrinking) and `fuzz "..."`
 - [ ] Thin MCP Server & LSP wrapping `strata check --json`, `strata features`, and `strata xray`
-- [ ] Full Stage 2 migration (retire Python bootstrap once `stratac.core` covers 100% of Core 4)
+- [x] Full self-hosted bootstrap: Stage 0 Python archived to git tag `legacy-python-stage0`, official 8-binary toolchain checked into `bin/` (`make bootstrap` / `make promote`)
