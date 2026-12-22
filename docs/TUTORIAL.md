@@ -449,12 +449,11 @@ You can also run mutation testing across an entire file from the CLI:
 # Full Verification Report (W^X, effect contracts, SIMD, reproducible SHA-256, tests)
 ./strata verify --json examples/telemetry_engine.core
 
-# Zero-Python native toolchain equivalents (requires `make bootstrap`)
-# Note: `build`, `run`, `test`, and `mutate` now run natively by default (`STRATA_PYTHON=1` forces Stage 0).
+# Zero-Python native toolchain equivalents (uses build/ or official bin/)
 ./strata mutate --json --min-score 100 my_app.core
-./strata verify --native --json examples/telemetry_engine.core
-./strata bench --native --json my_app.core
-./strata check --native --json examples/telemetry_engine.core
+./strata verify --json examples/telemetry_engine.core
+./strata bench --json my_app.core
+./strata check --json examples/telemetry_engine.core
 ./strata xray --native examples/telemetry_engine.core
 ```
 
@@ -587,7 +586,7 @@ STRATA ships a **100% pure-STRATA, zero-Python binary toolchain** compiled by th
 | `strata-exec` | [tools/strata_exec.core](../tools/strata_exec.core) | ~13 KB | Zero-Python SUEF v1 loader (`memfd_create` + `execveat`, **50.6× faster** than Python) + FIPS 180-4 SHA-256 + `--inspect` JSON |
 | `strata-pack` | [tools/strata_pack.core](../tools/strata_pack.core) | ~19 KB | Streaming SUEF v1 packer (byte-identical to Python) + RFC 4231 HMAC-SHA256 `sign` / `verify-sig` |
 
-The Stage 0 compiler also includes **Optimizer v1.2** (`src/strata/passes/optimizer.py` + `core2_to_core1.py`, automatically disabled under `-g` debug and `strata debug`):
+The historical Stage 0 compiler (preserved in git tag `legacy-python-stage0`) also introduced **Optimizer v1.2** (automatically disabled under `-g` debug and `strata debug`):
 - **Core 2 → Core 2:** pure `i64` function inlining, Constant Folding & Propagation, Algebraic Simplification, Strength Reduction (`* 2^k → << k`), Dead Code Elimination, and Direct + Additive Tail Call Optimization (TCO).
 - **Register Allocation & Core 1 → Core 1:** loop-depth weighted register allocation, Global Arena Base Hoisting (LICM), leaf caller-saved `rdi`/`rsi` allocation, `push/pop` folding, `CmpImm` (`cmp reg, imm8`), `CmpReg`/`AddReg` move folding (skipping `@raw_asm` user blocks), frame-pointer omission, and base-case shrink-wrapping.
 
@@ -721,7 +720,7 @@ STRATA keeps zero GC, zero hidden allocations, and an unchanged Core 0–2 ancho
 - **Static table initializers:** `table k[4] = [0x428a2f98, -7, 0, 123456]` creates a 1-column `v: i64` SoA table (accessed as `k.v[i]`); supports multi-line lists, optional trailing comma, hex/negative integers, and preserves values in imported modules and `strata test`.
 - **Hardware-friendly control flow (`guard` / `when`):** `guard cond else { return -1 }` (early-exit desugar) and `when { cond => expr, ..., else => expr }` (multi-branch expression, 0 B overhead in Core 0–2).
 - **Zero-libc stdlib batteries:** `std.sys` (Linux x86-64 `core1` syscalls), `std.sync` (`Mutex`, `Once`, `WaitGroup`, `RwLock`, `Semaphore`, `Condvar`, `Barrier`), `std.channel` (bounded MPMC ring buffer), `std.fs`, `std.io` (`BufReader`/`BufWriter`), `std.codec` (endian/hex/Base64/UTF-8), `std.log` (thread-safe JSONL/text/syslog Flight Recorder + shared `*.ring` + `strata log tail`), `std.toml`, `std.json_scan`, and `std.sha256` — 0 B overhead when unused.
-- **7-binary zero-Python native toolchain (`make bootstrap`):** `build/strata` (`./strata` launcher), `build/stratac` (self-hosted compiler with diamond-import deduplication, W^X `--protect`, and `--log-*` build flags), `build/strata-exec`, `build/strata-pack`, `build/strata-doc`, `build/strata-mutate`, and `build/strata-fetch` (shared `tools/strata_common.core` & `std/sha256.core`). Set `STRATA_PYTHON=1` to force Stage 0.
+- **8-binary zero-Python native toolchain (`bin/` + `make bootstrap`):** `strata` (`./strata` launcher), `stratac` (self-hosted compiler with diamond-import deduplication, W^X `--protect`, and `--log-*` build flags), `strata-exec`, `strata-pack`, `strata-doc`, `strata-mutate`, `strata-fetch`, and `strata-debug` (shared `tools/strata_common.core` & `std/sha256.core`). Official binaries live in `bin/` (no Python runtime required).
 
 ```strata
 import std.sys

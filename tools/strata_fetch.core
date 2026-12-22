@@ -1,9 +1,9 @@
 //! STRATA Native Zero-Python Dependency Fetcher & Lockfile Verifier (`build/strata-fetch`)
 //! 100% pure STRATA, zero libc, zero heap allocations.
 //!
-//! Handles local `path = "..."` `[dependencies]` in `strata.toml` (incl. optional `sha256`
-//! verification over deterministic sorted `*.core` trees, skipping `.git` and symlinks),
-//! writing byte-identical `strata.lock`. Projects with `git = "..."` deps fall back to Python.
+//! Handles both local `path = "..."` and remote `git = "..."` `[dependencies]` in `strata.toml`
+//! (incl. optional `rev` and `sha256` verification over deterministic sorted `*.core` trees,
+//! skipping `.git` and symlinks), writing byte-identical `strata.lock`. Zero Python fallback.
 
 import std.atomic
 import std.fs
@@ -40,8 +40,26 @@ table deps[64] {
     sha_s: i64
     sha_l: i64
     dig_off: i64
+    is_git: i64
+    git_s: i64
+    git_l: i64
+    rev_s: i64
+    rev_l: i64
+    rrev_off: i64
+    rrev_len: i64
 }
 buf _digests[4096]
+buf _rrevs[4096]
+buf _git_pool[16384]
+buf _git_argv[256]
+buf _git_env[64]
+buf _git_pipe[16]
+buf _git_wstat[16]
+buf _git_dest[1024]
+buf _git_revbuf[128]
+var g_git_ppos: i64
+var g_use_git_dest: i64
+var g_git_dest_len: i64
 
 # Collected *.core relative paths during recursive walk (max 512)
 table files[512] {
@@ -57,7 +75,7 @@ table dstack[32] {
 }
 buf _dirpool[16384]
 
-var g_toml_len, g_proj_s, g_proj_l, g_dep_cnt, g_has_git: i64
+var g_toml_len, g_proj_s, g_proj_l, g_dep_cnt: i64
 var g_rel_pos, g_file_cnt, g_dir_pos, g_sha_prefix, g_sha_tpos: i64
 
 @no_alloc
@@ -89,9 +107,10 @@ fn _parse_toml() -> i64 {
     g_proj_s = 0
     g_proj_l = 0
     g_dep_cnt = 0
-    g_has_git = 0
     pos = 0
     sec = 0
+    has_proj = 0
+    has_pkg = 0
     loop pos < g_toml_len {
         le = pos
         loop le < g_toml_len and _toml[le] != 10 { le += 1 }
@@ -99,7 +118,11 @@ fn _parse_toml() -> i64 {
         b = _trim_r(a, le)
         if a < b and _toml[a] == 91 {
             if b - a >= 9 and _toml_eq(a, "[project]") == 1 {
+                has_proj = 1
                 sec = 1
+            } else if b - a >= 9 and _toml_eq(a, "[package]") == 1 {
+                has_pkg = 1
+                sec = 0
             } else if b - a >= 14 and _toml_eq(a, "[dependencies]") == 1 {
                 sec = 2
             } else {
@@ -119,16 +142,13 @@ fn _parse_toml() -> i64 {
                 loop eqp < b and _toml[eqp] != 61 { eqp += 1 }
                 if eqp < b and g_dep_cnt < 64 {
                     nb = _trim_r(a, eqp)
-                    # Check for git = "..." inside inline table
-                    if _find_quoted_val(eqp + 1, b, "git") >= 0 {
-                        g_has_git = 1
-                    }
+                    gs = _find_quoted_val(eqp + 1, b, "git")
                     ps = _find_quoted_val(eqp + 1, b, "path")
+                    shs = _find_quoted_val(eqp + 1, b, "sha256")
+                    shl = 0
+                    if shs >= 0 { shl = _quoted_end(shs, b) - shs } else { shs = 0 }
                     if ps >= 0 {
                         pe = _quoted_end(ps, b)
-                        shs = _find_quoted_val(eqp + 1, b, "sha256")
-                        shl = 0
-                        if shs >= 0 { shl = _quoted_end(shs, b) - shs } else { shs = 0 }
                         di = g_dep_cnt
                         deps.name_s[di] = a
                         deps.name_l[di] = nb - a
@@ -137,12 +157,43 @@ fn _parse_toml() -> i64 {
                         deps.sha_s[di] = shs
                         deps.sha_l[di] = shl
                         deps.dig_off[di] = di * 64
+                        deps.is_git[di] = 0
+                        deps.git_s[di] = 0
+                        deps.git_l[di] = 0
+                        deps.rev_s[di] = 0
+                        deps.rev_l[di] = 0
+                        deps.rrev_off[di] = di * 64
+                        deps.rrev_len[di] = 0
+                        g_dep_cnt = di + 1
+                    } else if gs >= 0 {
+                        ge = _quoted_end(gs, b)
+                        rs = _find_quoted_val(eqp + 1, b, "rev")
+                        rl = 0
+                        if rs >= 0 { rl = _quoted_end(rs, b) - rs } else { rs = 0 }
+                        di = g_dep_cnt
+                        deps.name_s[di] = a
+                        deps.name_l[di] = nb - a
+                        deps.path_s[di] = 0
+                        deps.path_l[di] = 0
+                        deps.sha_s[di] = shs
+                        deps.sha_l[di] = shl
+                        deps.dig_off[di] = di * 64
+                        deps.is_git[di] = 1
+                        deps.git_s[di] = gs
+                        deps.git_l[di] = ge - gs
+                        deps.rev_s[di] = rs
+                        deps.rev_l[di] = rl
+                        deps.rrev_off[di] = di * 64
+                        deps.rrev_len[di] = 0
                         g_dep_cnt = di + 1
                     }
                 }
             }
         }
         pos = le + 1
+    }
+    if has_pkg == 1 and has_proj == 0 {
+        return -2
     }
     return 1
 }
@@ -178,6 +229,13 @@ fn _sort_deps() {
         ss = deps.sha_s[i]
         sl = deps.sha_l[i]
         doff = deps.dig_off[i]
+        ig = deps.is_git[i]
+        gs = deps.git_s[i]
+        gl = deps.git_l[i]
+        rs = deps.rev_s[i]
+        rl = deps.rev_l[i]
+        rro = deps.rrev_off[i]
+        rrl = deps.rrev_len[i]
         j = i - 1
         loop j >= 0 {
             if _dep_name_gt_raw(deps.name_s[j], deps.name_l[j], ns, nl) == 0 { break }
@@ -188,6 +246,13 @@ fn _sort_deps() {
             deps.sha_s[j + 1] = deps.sha_s[j]
             deps.sha_l[j + 1] = deps.sha_l[j]
             deps.dig_off[j + 1] = deps.dig_off[j]
+            deps.is_git[j + 1] = deps.is_git[j]
+            deps.git_s[j + 1] = deps.git_s[j]
+            deps.git_l[j + 1] = deps.git_l[j]
+            deps.rev_s[j + 1] = deps.rev_s[j]
+            deps.rev_l[j + 1] = deps.rev_l[j]
+            deps.rrev_off[j + 1] = deps.rrev_off[j]
+            deps.rrev_len[j + 1] = deps.rrev_len[j]
             j -= 1
         }
         deps.name_s[j + 1] = ns
@@ -197,6 +262,13 @@ fn _sort_deps() {
         deps.sha_s[j + 1] = ss
         deps.sha_l[j + 1] = sl
         deps.dig_off[j + 1] = doff
+        deps.is_git[j + 1] = ig
+        deps.git_s[j + 1] = gs
+        deps.git_l[j + 1] = gl
+        deps.rev_s[j + 1] = rs
+        deps.rev_l[j + 1] = rl
+        deps.rrev_off[j + 1] = rro
+        deps.rrev_len[j + 1] = rrl
         i += 1
     }
 }
@@ -289,10 +361,19 @@ fn _ends_with_core(name_ptr: i64, nlen: i64) -> i64 {
 @no_alloc
 fn _build_full_path(dep_ps: i64, dep_pl: i64, rel_off: i64, rel_len: i64, rel_is_pool: i64) -> i64 {
     pp = 0
-    for k in 0..dep_pl {
-        if pp < 4090 {
-            _pathbuf[pp] = _toml[dep_ps + k]
-            pp += 1
+    if g_use_git_dest == 1 {
+        for k in 0..g_git_dest_len {
+            if pp < 4090 {
+                _pathbuf[pp] = _git_dest[k]
+                pp += 1
+            }
+        }
+    } else {
+        for k in 0..dep_pl {
+            if pp < 4090 {
+                _pathbuf[pp] = _toml[dep_ps + k]
+                pp += 1
+            }
         }
     }
     if rel_len > 0 {
@@ -377,9 +458,16 @@ fn _hash_dep_tree(dep_idx: i64) -> i64 {
                     }
                     # Build full path for lstat
                     pp = 0
-                    for k in 0..dep_pl {
-                        _pathbuf[pp] = _toml[dep_ps + k]
-                        pp += 1
+                    if g_use_git_dest == 1 {
+                        for k in 0..g_git_dest_len {
+                            _pathbuf[pp] = _git_dest[k]
+                            pp += 1
+                        }
+                    } else {
+                        for k in 0..dep_pl {
+                            _pathbuf[pp] = _toml[dep_ps + k]
+                            pp += 1
+                        }
                     }
                     if pp > 0 and _pathbuf[pp - 1] != 47 {
                         _pathbuf[pp] = 47
@@ -484,6 +572,346 @@ fn _j_toml_slice(s: i64, l: i64) {
 }
 
 @no_alloc
+fn _is_alnum(c: i64) -> i64 {
+    if (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) { return 1 }
+    return 0
+}
+
+@no_alloc
+fn _valid_dep_name(ns: i64, nl: i64) -> i64 {
+    if nl <= 0 or nl > 128 { return 0 }
+    if _is_alnum(_toml[ns]) == 0 { return 0 }
+    for k in 1..nl {
+        c = _toml[ns + k]
+        if _is_alnum(c) == 0 and c != 95 and c != 45 { return 0 }
+    }
+    return 1
+}
+
+@no_alloc
+fn _toml_starts(pos: i64, end: i64, pfx: []u8) -> i64 {
+    if end - pos < pfx.len { return 0 }
+    for k in 0..pfx.len {
+        if _toml[pos + k] != pfx[k] { return 0 }
+    }
+    return 1
+}
+
+@no_alloc
+fn _valid_git_url(gs: i64, gl: i64) -> i64 {
+    if gl <= 0 or _toml[gs] == 45 { return 0 }
+    ge = gs + gl
+    ok = 0
+    if _toml_starts(gs, ge, "https://") == 1 { ok = 1 }
+    if _toml_starts(gs, ge, "http://") == 1 { ok = 1 }
+    if _toml_starts(gs, ge, "ssh://") == 1 { ok = 1 }
+    if _toml_starts(gs, ge, "file://") == 1 { ok = 1 }
+    if ok == 0 { return 0 }
+    for k in 0..gl {
+        c = _toml[gs + k]
+        if c <= 32 or c == 127 { return 0 }
+    }
+    return 1
+}
+
+@no_alloc
+fn _valid_git_rev(rs: i64, rl: i64) -> i64 {
+    if rl == 0 { return 1 }
+    if _toml[rs] == 45 { return 0 }
+    for k in 0..rl {
+        c = _toml[rs + k]
+        if c <= 32 or c == 127 { return 0 }
+    }
+    return 1
+}
+
+@no_alloc
+fn _valid_sha256_hex(ss: i64, sl: i64) -> i64 {
+    if sl == 0 { return 1 }
+    if sl != 64 { return 0 }
+    for k in 0..64 {
+        c = _toml[ss + k]
+        is_h = 0
+        if c >= 48 and c <= 57 { is_h = 1 }
+        if c >= 65 and c <= 70 { is_h = 1 }
+        if c >= 97 and c <= 102 { is_h = 1 }
+        if is_h == 0 { return 0 }
+    }
+    return 1
+}
+
+@no_alloc
+fn _gp_reset() { g_git_ppos = 0 }
+
+@no_alloc
+fn _gp_cstr(s: []u8) -> i64 {
+    base_sl = _git_pool[0..16384]
+    base_p = sys.slice_ptr(base_sl)
+    off = g_git_ppos
+    for k in 0..s.len {
+        if g_git_ppos < 16380 {
+            _git_pool[g_git_ppos] = s[k]
+            g_git_ppos += 1
+        }
+    }
+    _git_pool[g_git_ppos] = 0
+    g_git_ppos += 1
+    return base_p + off
+}
+
+@no_alloc
+fn _gp_toml(ts: i64, tl: i64) -> i64 {
+    base_sl = _git_pool[0..16384]
+    base_p = sys.slice_ptr(base_sl)
+    off = g_git_ppos
+    for k in 0..tl {
+        if g_git_ppos < 16380 {
+            _git_pool[g_git_ppos] = _toml[ts + k]
+            g_git_ppos += 1
+        }
+    }
+    _git_pool[g_git_ppos] = 0
+    g_git_ppos += 1
+    return base_p + off
+}
+
+@no_alloc
+fn _gp_dest() -> i64 {
+    base_sl = _git_pool[0..16384]
+    base_p = sys.slice_ptr(base_sl)
+    off = g_git_ppos
+    for k in 0..g_git_dest_len {
+        if g_git_ppos < 16380 {
+            _git_pool[g_git_ppos] = _git_dest[k]
+            g_git_ppos += 1
+        }
+    }
+    _git_pool[g_git_ppos] = 0
+    g_git_ppos += 1
+    return base_p + off
+}
+
+@no_alloc
+fn _set_git_dest(ns: i64, nl: i64) {
+    pfx = ".strata/deps/"
+    p = 0
+    for k in 0..pfx.len {
+        _git_dest[p] = pfx[k]
+        p += 1
+    }
+    for k in 0..nl {
+        if p < 1020 {
+            _git_dest[p] = _toml[ns + k]
+            p += 1
+        }
+    }
+    _git_dest[p] = 0
+    g_git_dest_len = p
+}
+
+@no_alloc
+fn _argv_set(idx: i64, val: i64) {
+    asl = _git_argv[0..256]
+    atomic.store(sys.slice_ptr(asl) + idx * 8, val)
+}
+
+@no_alloc
+fn _env_set(idx: i64, val: i64) {
+    esl = _git_env[0..64]
+    atomic.store(sys.slice_ptr(esl) + idx * 8, val)
+}
+
+@no_alloc
+fn _run_exec_capture(bin_p: i64, out_buf_p: i64, out_cap: i64) -> i64 {
+    # When out_cap > 0, captures stdout into out_buf_p; returns exit code (0=ok, else <0 or >0).
+    # When out_cap == 0, redirects stdout/stderr to /dev/null.
+    asl = _git_argv[0..256]
+    esl = _git_env[0..64]
+    _env_set(0, _gp_cstr("PATH=/usr/bin:/bin"))
+    _env_set(1, _gp_cstr("GIT_TERMINAL_PROMPT=0"))
+    _env_set(2, 0)
+    psl = _git_pipe[0..16]
+    pptr = sys.slice_ptr(psl)
+    rfd = -1
+    wfd = -1
+    if out_cap > 0 {
+        if sys.pipe(pptr) < 0 { return -1 }
+        rfd = fs.rd_u32(pptr)
+        wfd = fs.rd_u32(pptr + 4)
+    }
+    pid = sys.fork()
+    if pid < 0 {
+        if rfd >= 0 { sys.close(rfd) }
+        if wfd >= 0 { sys.close(wfd) }
+        return -1
+    }
+    if pid == 0 {
+        if out_cap > 0 {
+            sys.close(rfd)
+            sys.dup2(wfd, 1)
+            sys.close(wfd)
+        } else {
+            nfd = sys.open(_gp_cstr("/dev/null"), 2, 0)
+            if nfd >= 0 {
+                sys.dup2(nfd, 1)
+                sys.close(nfd)
+            }
+        }
+        efd = sys.open(_gp_cstr("/dev/null"), 2, 0)
+        if efd >= 0 {
+            sys.dup2(efd, 2)
+            sys.close(efd)
+        }
+        sys.execve(bin_p, sys.slice_ptr(asl), sys.slice_ptr(esl))
+        exit(127)
+    }
+    got = 0
+    if out_cap > 0 {
+        sys.close(wfd)
+        loop got < out_cap {
+            n = sys.read(rfd, out_buf_p + got, out_cap - got)
+            if n <= 0 { break }
+            got += n
+        }
+        sys.close(rfd)
+    }
+    wsl = _git_wstat[0..16]
+    wptr = sys.slice_ptr(wsl)
+    atomic.store(wptr, 0)
+    wr = sys.wait4(pid, wptr, 0, 0)
+    if wr < 0 { return -1 }
+    st = fs.rd_u32(wptr)
+    if (st & 127) != 0 { return -1 }
+    code = (st >> 8) & 255
+    if code != 0 { return code }
+    if out_cap > 0 { return 10000 + got }
+    return 0
+}
+
+@no_alloc
+fn _fetch_git_dep(di: i64, want_json: i64) -> i64 {
+    ns = deps.name_s[di]
+    nl = deps.name_l[di]
+    gs = deps.git_s[di]
+    gl = deps.git_l[di]
+    rs = deps.rev_s[di]
+    rl = deps.rev_l[di]
+    ss = deps.sha_s[di]
+    sl = deps.sha_l[di]
+    if _valid_dep_name(ns, nl) == 0 {
+        _emit_err(want_json, "Invalid dependency name")
+        return 0
+    }
+    if _valid_git_url(gs, gl) == 0 {
+        _emit_err(want_json, "Disallowed or invalid git dependency URL (allowed: https, http, ssh, file)")
+        return 0
+    }
+    if _valid_git_rev(rs, rl) == 0 {
+        _emit_err(want_json, "Invalid git dependency rev")
+        return 0
+    }
+    if _valid_sha256_hex(ss, sl) == 0 {
+        _emit_err(want_json, "Invalid sha256 digest in strata.toml")
+        return 0
+    }
+
+    _gp_reset()
+    sd1 = _gp_cstr(".strata")
+    sd2 = _gp_cstr(".strata/deps")
+    sys.mkdir(sd1, 493)
+    sys.mkdir(sd2, 493)
+    _set_git_dest(ns, nl)
+
+    # Remove existing checkout directory safely via std.fs (dest already validated, zero /bin/rm)
+    dst_sl = _git_dest[0..1024]
+    dst_p = sys.slice_ptr(dst_sl)
+    if sys.access(dst_p, 0) == 0 {
+        fs.rm_rf(dst_p)
+    }
+
+    # git clone -c protocol.ext.allow=never -c core.symlinks=false --quiet -- <url> <dest>
+    _gp_reset()
+    git_bin = _gp_cstr("/usr/bin/git")
+    _argv_set(0, git_bin)
+    _argv_set(1, _gp_cstr("clone"))
+    _argv_set(2, _gp_cstr("-c"))
+    _argv_set(3, _gp_cstr("protocol.ext.allow=never"))
+    _argv_set(4, _gp_cstr("-c"))
+    _argv_set(5, _gp_cstr("core.symlinks=false"))
+    _argv_set(6, _gp_cstr("--quiet"))
+    _argv_set(7, _gp_cstr("--"))
+    _argv_set(8, _gp_toml(gs, gl))
+    _argv_set(9, _gp_dest())
+    _argv_set(10, 0)
+    if _run_exec_capture(git_bin, 0, 0) != 0 {
+        _emit_err(want_json, "git clone failed")
+        return 0
+    }
+
+    # Optional checkout --detach <rev>
+    if rl > 0 {
+        _gp_reset()
+        git_bin = _gp_cstr("/usr/bin/git")
+        _argv_set(0, git_bin)
+        _argv_set(1, _gp_cstr("-C"))
+        _argv_set(2, _gp_dest())
+        _argv_set(3, _gp_cstr("checkout"))
+        _argv_set(4, _gp_cstr("--quiet"))
+        _argv_set(5, _gp_cstr("--detach"))
+        _argv_set(6, _gp_toml(rs, rl))
+        _argv_set(7, 0)
+        if _run_exec_capture(git_bin, 0, 0) != 0 {
+            _emit_err(want_json, "git checkout failed")
+            return 0
+        }
+    }
+
+    # git -C <dest> rev-parse HEAD
+    _gp_reset()
+    git_bin = _gp_cstr("/usr/bin/git")
+    _argv_set(0, git_bin)
+    _argv_set(1, _gp_cstr("-C"))
+    _argv_set(2, _gp_dest())
+    _argv_set(3, _gp_cstr("rev-parse"))
+    _argv_set(4, _gp_cstr("HEAD"))
+    _argv_set(5, 0)
+    rsl = _git_revbuf[0..128]
+    rc = _run_exec_capture(git_bin, sys.slice_ptr(rsl), 120)
+    if rc < 10000 {
+        _emit_err(want_json, "git rev-parse HEAD failed")
+        return 0
+    }
+    rn = rc - 10000
+    loop rn > 0 and (_git_revbuf[rn - 1] == 10 or _git_revbuf[rn - 1] == 13 or _git_revbuf[rn - 1] == 32) {
+        rn -= 1
+    }
+    if rn > 64 { rn = 64 }
+    ro = deps.rrev_off[di]
+    for k in 0..rn {
+        _rrevs[ro + k] = _git_revbuf[k]
+    }
+    deps.rrev_len[di] = rn
+    return 1
+}
+
+@no_alloc
+fn _j_rrev(dep_idx: i64) {
+    ro = deps.rrev_off[dep_idx]
+    rl = deps.rrev_len[dep_idx]
+    for k in 0..rl { strata_common.j_ch(_rrevs[ro + k]) }
+}
+
+@no_alloc
+fn _hex_eq_ci(a: i64, b: i64) -> i64 {
+    ca = a
+    cb = b
+    if ca >= 65 and ca <= 70 { ca += 32 }
+    if cb >= 65 and cb <= 70 { cb += 32 }
+    if ca == cb { return 1 }
+    return 0
+}
+
+@no_alloc
 fn _j_digest(dep_idx: i64) {
     doff = deps.dig_off[dep_idx]
     for k in 0..64 { strata_common.j_ch(_digests[doff + k]) }
@@ -533,27 +961,43 @@ loop g_toml_len < 16384 {
 }
 sys.close(tfd)
 
-_parse_toml()
-if g_has_git == 1 {
-    # Sentinel 75 tells strata launcher to fall back to Python for git clone.
-    exit(75)
+prc = _parse_toml()
+if prc == -2 {
+    _emit_err(want_json, "Use [project] in strata.toml, not [package]")
+    exit(1)
 }
 
 _sort_deps()
 
 di = 0
 loop di < g_dep_cnt {
-    if _hash_dep_tree(di) == 0 {
-        if want_json == 1 {
-            strata_common.j_reset()
-            strata_common.j_str("{\n  \"schema_version\": \"1.0\",\n  \"ok\": false,\n  \"command\": \"fetch\",\n  \"error\": \"Path dependency '")
-            _j_toml_slice(deps.name_s[di], deps.name_l[di])
-            strata_common.j_str("' not found\"\n}\n")
-            strata_common.j_flush(1)
-        } else {
-            _puts(2, "error: Path dependency not found\n")
+    if deps.is_git[di] == 1 {
+        if _fetch_git_dep(di, want_json) == 0 { exit(1) }
+        g_use_git_dest = 1
+        hres = _hash_dep_tree(di)
+        g_use_git_dest = 0
+        if hres == 0 {
+            _emit_err(want_json, "Fetched git dependency directory missing")
+            exit(1)
         }
-        exit(1)
+    } else {
+        if _valid_dep_name(deps.name_s[di], deps.name_l[di]) == 0 {
+            _emit_err(want_json, "Invalid dependency name")
+            exit(1)
+        }
+        g_use_git_dest = 0
+        if _hash_dep_tree(di) == 0 {
+            if want_json == 1 {
+                strata_common.j_reset()
+                strata_common.j_str("{\n  \"schema_version\": \"1.0\",\n  \"ok\": false,\n  \"command\": \"fetch\",\n  \"error\": \"Path dependency '")
+                _j_toml_slice(deps.name_s[di], deps.name_l[di])
+                strata_common.j_str("' not found\"\n}\n")
+                strata_common.j_flush(1)
+            } else {
+                _puts(2, "error: Path dependency not found\n")
+            }
+            exit(1)
+        }
     }
     sl = deps.sha_l[di]
     if sl > 0 {
@@ -563,7 +1007,7 @@ loop di < g_dep_cnt {
         if sl != 64 { match_ok = 0 }
         if match_ok == 1 {
             for k in 0..64 {
-                if _toml[ss + k] != _digests[doff + k] {
+                if _hex_eq_ci(_toml[ss + k], _digests[doff + k]) == 0 {
                     match_ok = 0
                     break
                 }
@@ -589,7 +1033,7 @@ loop di < g_dep_cnt {
     di += 1
 }
 
-# Build strata.lock JSON matching Python json.dumps(indent=2) + "\n"
+# Build deterministic strata.lock JSON (indent=2 + trailing newline)
 strata_common.j_reset()
 strata_common.j_str("{\n  \"schema_version\": \"1.0\",\n  \"project\": \"")
 _j_toml_slice(g_proj_s, g_proj_l)
@@ -600,11 +1044,21 @@ if g_dep_cnt > 0 {
     loop di < g_dep_cnt {
         strata_common.j_str("    \"")
         _j_toml_slice(deps.name_s[di], deps.name_l[di])
-        strata_common.j_str("\": {\n      \"source\": \"path\",\n      \"path\": \"")
-        _j_toml_slice(deps.path_s[di], deps.path_l[di])
-        strata_common.j_str("\",\n      \"sha256\": \"")
-        _j_digest(di)
-        strata_common.j_str("\"\n    }")
+        if deps.is_git[di] == 1 {
+            strata_common.j_str("\": {\n      \"source\": \"git\",\n      \"git\": \"")
+            _j_toml_slice(deps.git_s[di], deps.git_l[di])
+            strata_common.j_str("\",\n      \"rev\": \"")
+            _j_rrev(di)
+            strata_common.j_str("\",\n      \"sha256\": \"")
+            _j_digest(di)
+            strata_common.j_str("\"\n    }")
+        } else {
+            strata_common.j_str("\": {\n      \"source\": \"path\",\n      \"path\": \"")
+            _j_toml_slice(deps.path_s[di], deps.path_l[di])
+            strata_common.j_str("\",\n      \"sha256\": \"")
+            _j_digest(di)
+            strata_common.j_str("\"\n    }")
+        }
         if di + 1 < g_dep_cnt { strata_common.j_ch(44) }
         strata_common.j_ch(10)
         di += 1
@@ -637,11 +1091,21 @@ if want_json == 1 {
         if di > 0 { strata_common.j_str(", ") }
         strata_common.j_ch(34)
         _j_toml_slice(deps.name_s[di], deps.name_l[di])
-        strata_common.j_str("\": {\"source\": \"path\", \"path\": \"")
-        _j_toml_slice(deps.path_s[di], deps.path_l[di])
-        strata_common.j_str("\", \"sha256\": \"")
-        _j_digest(di)
-        strata_common.j_str("\"}")
+        if deps.is_git[di] == 1 {
+            strata_common.j_str("\": {\"source\": \"git\", \"git\": \"")
+            _j_toml_slice(deps.git_s[di], deps.git_l[di])
+            strata_common.j_str("\", \"rev\": \"")
+            _j_rrev(di)
+            strata_common.j_str("\", \"sha256\": \"")
+            _j_digest(di)
+            strata_common.j_str("\"}")
+        } else {
+            strata_common.j_str("\": {\"source\": \"path\", \"path\": \"")
+            _j_toml_slice(deps.path_s[di], deps.path_l[di])
+            strata_common.j_str("\", \"sha256\": \"")
+            _j_digest(di)
+            strata_common.j_str("\"}")
+        }
         di += 1
     }
     strata_common.j_str("}\n}\n")

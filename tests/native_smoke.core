@@ -1,0 +1,100 @@
+//! Zero-Python native smoke test suite covering stdlib, Round 6/7 fixes, and Core 4 ergonomics.
+import std.file
+import std.fs
+import std.process
+import std.string
+import std.toml
+import std.ipc
+
+buf _io_buf[256]
+buf _path_buf[128]
+buf _dir_buf[128]
+
+fn _copy_cstr_dir(s: []u8) -> i64 {
+    for i in 0..s.len {
+        _dir_buf[i] = s[i]
+    }
+    _dir_buf[s.len] = 0
+    return _dir_buf.ptr
+}
+
+fn _copy_cstr_path(s: []u8) -> i64 {
+    for i in 0..s.len {
+        _path_buf[i] = s[i]
+    }
+    _path_buf[s.len] = 0
+    return _path_buf.ptr
+}
+
+fn _guard_when_helper(x: i64) -> i64 {
+    guard x > 0 else {
+        return -1
+    }
+    return when {
+        x > 10 => x * 2,
+        else => x + 1,
+    }
+}
+
+test "file write_text, append_text, read_all, buf.ptr" {
+    p = "/tmp/strata_native_smoke.txt"
+    assert(file.write_text(p, "hello ") == 1)
+    assert(file.append_text(p, "world") == 1)
+    assert(file.can_read(p) == 1)
+    n = file.read_all(p, _io_buf.ptr, 256)
+    assert(n == 11)
+    assert(_io_buf[0] == 104)
+    assert(_io_buf[6] == 119)
+    assert(_io_buf[10] == 100)
+    sys.unlink(_copy_cstr_path(p))
+}
+
+test "fs mkdir_p, is_dir, rm_rf" {
+    d = "/tmp/strata_native_smoke_dir"
+    dp = _copy_cstr_dir(d)
+    fs.rm_rf(dp)
+    assert(fs.mkdir_p(dp, 493) == 0)
+    assert(fs.is_dir(dp) == 1)
+    assert(file.write_text("/tmp/strata_native_smoke_dir/a.txt", "ok") == 1)
+    assert(fs.rm_rf(dp) == 0)
+    assert(fs.exists(dp) == 0)
+}
+
+test "process.run returns exact child exit codes" {
+    assert(process.run("true") == 0)
+    assert(process.run("false") == 1)
+    assert(process.run("exit 42") == 42)
+}
+
+test "std.string and std.toml helpers" {
+    assert(string.eq("strata", "strata") == 1)
+    assert(string.eq("strata", "STRATA") == 0)
+    assert(string.starts_with("hello.core", "hello") == 1)
+    assert(string.ends_with("hello.core", ".core") == 1)
+    assert(string.is_space(32) == 1)
+    assert(string.is_digit(57) == 1)
+    assert(string.is_alpha(65) == 1)
+    assert(string.index_of("abcXYZdef", "XYZ") == 3)
+    raw = "  hi  "
+    for i in 0..raw.len { _io_buf[i] = raw[i] }
+    assert(toml.trim_left(_io_buf.ptr, 0, raw.len) == 2)
+    assert(toml.trim_right(_io_buf.ptr, 0, raw.len) == 4)
+}
+
+test "std.ipc ring buffer with defer destroy" {
+    ring = ipc.create(4)
+    defer ipc.destroy(ring)
+    assert(ipc.is_valid(ring) == 1)
+    assert(ipc.try_push(ring, 77) == 1)
+    assert(ipc.try_push(ring, 99) == 1)
+    assert(ipc.pop(ring) == 77)
+    assert(ipc.pop(ring) == 99)
+}
+
+test "Core 4 guard and when expressions" {
+    assert(_guard_when_helper(0) == -1)
+    assert(_guard_when_helper(5) == 6)
+    assert(_guard_when_helper(12) == 24)
+}
+
+exit(0)

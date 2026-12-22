@@ -15,41 +15,21 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.13"
-
-      - name: Install package and test dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install pytest
-          pip install -e .
-
-      - name: Build Stage 2 self-hosted zero-Python native toolchain (7 binaries)
+      - name: Bootstrap zero-Python self-hosted native toolchain (8 binaries)
         run: |
           make bootstrap
 
-      - name: Run full test suite (including Stage 1/2 bootstrap & native tools)
-        run: pytest -q
+      - name: Run zero-Python native test suite (14 groups incl. 25 *.core suites)
+        run: |
+          ./scripts/test.sh
 
       - name: Package release artifacts
         run: |
           mkdir -p dist/release
-          cp build/strata dist/release/strata-linux-x86_64
-          cp build/stratac dist/release/stratac-linux-x86_64
-          cp build/strata-exec dist/release/strata-exec-linux-x86_64
-          cp build/strata-pack dist/release/strata-pack-linux-x86_64
-          cp build/strata-doc dist/release/strata-doc-linux-x86_64
-          cp build/strata-mutate dist/release/strata-mutate-linux-x86_64
-          cp build/strata-fetch dist/release/strata-fetch-linux-x86_64
-          chmod +x dist/release/strata-linux-x86_64 \
-            dist/release/stratac-linux-x86_64 \
-            dist/release/strata-exec-linux-x86_64 \
-            dist/release/strata-pack-linux-x86_64 \
-            dist/release/strata-doc-linux-x86_64 \
-            dist/release/strata-mutate-linux-x86_64 \
-            dist/release/strata-fetch-linux-x86_64
+          for b in strata stratac strata-exec strata-pack strata-doc strata-mutate strata-fetch strata-debug; do
+            cp "build/$b" "dist/release/${b}-linux-x86_64"
+            chmod +x "dist/release/${b}-linux-x86_64"
+          done
           ./dist/release/strata-linux-x86_64 --version
           tar -czf "dist/release/strata-${GITHUB_REF_NAME}-linux-x86_64.tar.gz" \
             -C dist/release \
@@ -59,7 +39,8 @@ jobs:
             strata-pack-linux-x86_64 \
             strata-doc-linux-x86_64 \
             strata-mutate-linux-x86_64 \
-            strata-fetch-linux-x86_64
+            strata-fetch-linux-x86_64 \
+            strata-debug-linux-x86_64
           (cd dist/release && sha256sum \
             strata-linux-x86_64 \
             stratac-linux-x86_64 \
@@ -68,6 +49,7 @@ jobs:
             strata-doc-linux-x86_64 \
             strata-mutate-linux-x86_64 \
             strata-fetch-linux-x86_64 \
+            strata-debug-linux-x86_64 \
             "strata-${GITHUB_REF_NAME}-linux-x86_64.tar.gz" > SHA256SUMS.txt)
           ls -lh dist/release/
 
@@ -83,5 +65,6 @@ jobs:
             dist/release/strata-doc-linux-x86_64
             dist/release/strata-mutate-linux-x86_64
             dist/release/strata-fetch-linux-x86_64
+            dist/release/strata-debug-linux-x86_64
             dist/release/strata-${{ github.ref_name }}-linux-x86_64.tar.gz
             dist/release/SHA256SUMS.txt

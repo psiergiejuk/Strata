@@ -1,6 +1,6 @@
 # STRATA Core 2 Memory & Execution Contract (v1.1 — Frozen)
 
-**Core 2** is the portable architectural anchor of STRATA. Every high-level feature in Core 4 lowers into Core 2, and every backend (Python bootstrap or self-hosted Stage 2 `stratac`) must honor this exact contract.
+**Core 2** is the portable architectural anchor of STRATA. Every high-level feature in Core 4 lowers into Core 2, and the self-hosted Stage 2 compiler `stratac` must honor this exact contract.
 
 ---
 
