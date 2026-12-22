@@ -10,6 +10,9 @@ Welcome to **STRATA** — a layered native programming system (`Core 4 → Core 
 - **Testing & Verification:** [8. Tests & Mocking](#8-built-in-testing-static-di--safe-mocking) · [10. Debugging](#10-debugging-strata-debug--elf64--g-symbols) · [16. Mutation Testing & Verify](#16-built-in-mutation-testing-mutate--strata-mutate--verification-strata-verify)
 - **Systems, Platform & GUI:** [9. `core1 fn`](#9-single-module-descent-core1-fn) · [13. SUEF v1 Universal Binaries](#13-universal-native-binaries-suef-v1--1-file-for-linux--windows) · [14. Native GUI (`std.ui`)](#14-zero-libc-native-gui-stdui--headless-ui-tests--json-uidump) · [15. Concurrency & Atomics](#15-concurrency-hardware-atomics--subprocess) · [19. Shared-Memory IPC](#19-hardened-lock-free-shared-memory-ipc-stdipc)
 - **Tooling, Modules & Suite:** [11. Stage 2 `stratac`](#11-self-hosting-compiler-stage-2-stratac) · [17. `strata.toml` & JSON Protocol](#17-project-workflow-stratatoml--unified-json-protocol) · [20. Zero-Python Toolchain & Optimizer v1.2](#20-zero-python-native-toolchain--optimizer-v12) · [21. 15-Project Suite](#21-the-15-project-strata-suite-suite) · [22. Modularity, `@target` & Packages (v0.7.0)](#22-modularity-target-extern--packages-v070) · [24. Core 4 & Core 5 Ergonomics](#24-core-4--core-5-ergonomics-080)
+- **Production Features (R46–R58):** [25. Networking (`std.net` v2)](#25-networking-with-stdnet-v2-tcp-af_unix-epoll) · [26. `.spkg` Packages & Registries](#26-packages--static-registries-spkg-strata-pkg) · [27. Windows `.exe` Icons & SUEF v1](#27-windows-pe32-icons---icon--universal-suef-v1) · [28. Stack Budgets, Seccomp & Fuzzing](#28-static-stack-budgets-stracap-seccomp--fuzzing) · [29. Tensors & Opt-In Vulkan](#29-zero-gc-tensors-autograd--opt-in-vulkan-compute) · [30. REPL v3 & Golden Rules](#30-native-wx-repl-v3--golden-rules-gate)
+
+> New to STRATA? Start with [GETTING_STARTED.md](GETTING_STARTED.md). Need exact grammar or API lookup? See [LANGUAGE_REFERENCE.md](LANGUAGE_REFERENCE.md), [STDLIB_REFERENCE.md](STDLIB_REFERENCE.md), and [COMPATIBILITY.md](COMPATIBILITY.md).
 
 ---
 
@@ -720,7 +723,7 @@ STRATA keeps zero GC, zero hidden allocations, and an unchanged Core 0–2 ancho
 - **Static table initializers:** `table k[4] = [0x428a2f98, -7, 0, 123456]` creates a 1-column `v: i64` SoA table (accessed as `k.v[i]`); supports multi-line lists, optional trailing comma, hex/negative integers, and preserves values in imported modules and `strata test`.
 - **Hardware-friendly control flow (`guard` / `when`):** `guard cond else { return -1 }` (early-exit desugar) and `when { cond => expr, ..., else => expr }` (multi-branch expression, 0 B overhead in Core 0–2).
 - **Zero-libc stdlib batteries:** `std.sys` (Linux x86-64 `core1` syscalls), `std.sync` (`Mutex`, `Once`, `WaitGroup`, `RwLock`, `Semaphore`, `Condvar`, `Barrier`), `std.channel` (bounded MPMC ring buffer), `std.fs`, `std.io` (`BufReader`/`BufWriter`), `std.codec` (endian/hex/Base64/UTF-8), `std.log` (thread-safe JSONL/text/syslog Flight Recorder + shared `*.ring` + `strata log tail`), `std.toml`, `std.json_scan`, and `std.sha256` — 0 B overhead when unused.
-- **8-binary zero-Python native toolchain (`bin/` + `make bootstrap`):** `strata` (`./strata` launcher), `stratac` (self-hosted compiler with diamond-import deduplication, W^X `--protect`, and `--log-*` build flags), `strata-exec`, `strata-pack`, `strata-doc`, `strata-mutate`, `strata-fetch`, and `strata-debug` (shared `tools/strata_common.core` & `std/sha256.core`). Official binaries live in `bin/` (no Python runtime required).
+- **9-binary zero-Python native toolchain (`build/` + `make bootstrap`):** `strata` (`./strata` launcher), `stratac` (self-hosted compiler with diamond-import deduplication, W^X `--protect`, `--icon`, and `--log-*` build flags), `strata-pkg` (`.spkg` package manager), `strata-exec`, `strata-pack`, `strata-doc`, `strata-mutate`, `strata-fetch`, and `strata-debug` (shared `tools/strata_common.core` & `std/sha256.core`). Official frozen seed binaries live in `bin/` (no Python runtime required).
 
 ```strata
 import std.sys
@@ -753,4 +756,176 @@ Rounds 37–41 add everyday collections, zero-copy iteration, scoped arena rewin
 ```bash
 ./build/strata run examples/core4_demo.core
 ./build/strata run examples/core5_demo.core
+```
+
+---
+
+## 25. Networking with `std.net` v2 (TCP, `AF_UNIX`, `epoll`)
+
+`std.net` v2 (`@target(linux)`, zero `libc`) uses a **32-slot lock-free `atomic.cas` scratch pool** for socket operations (no lock held across blocking syscalls), `MSG_NOSIGNAL` writes (no `SIGPIPE`), half-close `shutdown`, socket options, peer address lookup, `poll_many`, `epoll`, and `AF_UNIX` helpers.
+
+*(Remember: `stratac` does not yet read `const` values across modules, so pass integer literals such as `IPPROTO_TCP=6`, `TCP_NODELAY=1`, `SHUT_WR=1`, `EPOLLIN=1`.)*
+
+```strata
+import std.net
+import std.sys
+
+buf rx[128]
+buf ev[24]
+
+sfd = net.tcp_listen(0)           # port 0 = OS-assigned ephemeral port
+defer net.close(sfd)
+port = net.sock_port(sfd)
+
+cfd = net.tcp_connect_timeout(net.ipv4(127, 0, 0, 1), port, 2000)
+defer net.close(cfd)
+net.set_nodelay(cfd, 1)           # IPPROTO_TCP=6, TCP_NODELAY=1
+
+afd = net.accept_timeout(sfd, 2000)
+defer net.close(afd)
+
+ep = net.epoll_create()
+defer net.close(ep)
+net.epoll_add(ep, afd, 1, 42)     # EPOLLIN=1, arbitrary u64 tag=42
+
+net.write_str(cfd, "ping")
+net.shutdown(cfd, 1)              # SHUT_WR=1 half-close
+
+ready = net.epoll_wait(ep, ev.ptr, 2, 1000)
+if ready == 1 and net.epoll_ev_data(ev.ptr, 0) == 42 {
+    n = net.read_timeout(afd, rx.ptr, 128, 1000)
+    print("received {n} bytes from peer port {net.peer_port(afd)}")
+}
+```
+
+For full HTTP/TCP server usage, see [examples/http_server.core](../examples/http_server.core) and [tests/std/test_net.core](../tests/std/test_net.core).
+
+---
+
+## 26. Packages & Static Registries (`.spkg`, `strata-pkg`)
+
+STRATA ships a pure-STRATA package manager (`build/strata-pkg`) with **SemVer 2.0.0** ranges (`^`, `~`, `>=`, `<=`, conjunctions), transitive BFS dependency resolution (depth `<= 8`, max `64` deps), cycle/conflict checks, deterministic `strata.lock` (`2.0`), caching, and optional **HMAC-SHA256** index signing:
+
+```bash
+# Consume packages from a static HTTP(S) or file:// registry
+./strata search mathx --registry https://packages.example.com
+./strata add mathx@^1.2.0 --registry https://packages.example.com
+./strata sync --frozen --offline   # offline reproducible restore from cache + strata.lock
+./strata update mathx
+./strata list
+./strata tree
+./strata cache list
+./strata remove mathx
+
+# Publish your own package & signed index
+./strata pkg pack ./my_lib -o ./reg/packages/my_lib-1.0.0.spkg --desc "helper lib"
+./strata pkg index ./reg/packages -o ./reg/index.json \
+    --base-url "https://packages.example.com/packages/" \
+    --key-file ./index.key
+```
+
+See [PACKAGES.md](PACKAGES.md) for deployment (including Alwaysdata static hosting), security notes, and archive format details.
+
+---
+
+## 27. Windows PE32+ Icons (`--icon`) & Universal SUEF v1
+
+Embed a real Windows **`.rsrc`** icon section (`RT_ICON = 3`, `RT_GROUP_ICON = 14`, strictly read-only `0x40000040`, W^X) directly from any valid **`.ico`** file (`1..32` images, `<= 512 KB`, BMP/DIB or PNG 256×256):
+
+```bash
+# Standalone Windows x86-64 .exe with icon
+./strata build --target windows-x86_64 --icon app.ico examples/hello.core -o app.exe
+
+# 1-file Universal Linux + Windows SUEF v1 binary (icon embedded in outer PE32+)
+./strata build --target universal-x86_64 --icon app.ico examples/hello.core -o app_uni.exe
+./strata inspect app_uni.exe --json
+
+# Build both Linux ELF64 and Windows PE32+ (icon applied to .exe only)
+./strata build --target all --icon app.ico examples/hello.core -o app
+```
+
+Or configure it declaratively in `strata.toml` (path resolved relative to `strata.toml`):
+
+```toml
+[build]
+target = "windows-x86_64"
+icon = "assets/app.ico"
+```
+
+On Linux `x86_64`, `--icon` still validates the `.ico` and prints a note to `stderr` explaining that ELF64 requires a `.desktop` file for desktop icons (`--json` stdout stays pure JSON).
+
+---
+
+## 28. Static Stack Budgets, `STRACAP`, Seccomp & Fuzzing
+
+Every default Linux ELF64 binary appends a non-loaded 72-byte **`STRACAP\x01`** trailer encoding its static stack upper bound, capability bitmask, and 384-bit syscall reachability bitmap:
+
+```strata
+@no_recurse
+fn safe_add(a: i64, b: i64) -> i64 = a + b
+```
+
+Enforce budgets, emit BPF seccomp policies, verify compiled artifacts, and run built-in fuzzing:
+
+```bash
+./strata build --stack-budget 16384 --emit-seccomp app.core -o app
+./strata verify app --max-stack 16384 --allow-caps io,mem --require-seccomp --json
+./strata fuzz app.core
+```
+
+---
+
+## 29. Zero-GC Tensors, Autograd & Opt-In Vulkan Compute
+
+`std.tensor` provides nominal handle types (`Tensor` for `f64`, `TensorF32` for `f32`, `TensorBF16`, `TensorFP16`), 3-tier runtime-dispatched SIMD (**AVX-512 → AVX2+FMA → SSE2 scalar**), reverse-mode autograd, `.stw` checkpoints, `Conv2D`, `LayerNorm`, `Multi-Head Attention`, and a Pre-LN `Transformer` block:
+
+```strata
+import std.tensor
+
+tensor.ctx_new(16 * 1024 * 1024)
+defer tensor.ctx_destroy()
+
+a = tensor.full_f32_2d(64, 64, 1.0)
+b = tensor.full_f32_2d(64, 64, 2.0)
+c = tensor.matmul_f32(a, b)
+print("c[0,0]={tensor.get2_f32(c, 0, 0)} avx2_fma={tensor.has_avx2_fma()}")
+```
+
+Run the CPU and opt-in GPU benchmarks (default builds stay strictly static; `--vulkan` opts into dynamic `libvulkan.so.1` + pure-STRATA SPIR-V 1.3 shaders):
+
+```bash
+./strata run examples/tensor_bench.core
+./strata run --vulkan examples/vulkan_bench.core
+./strata test --vulkan tests/std/test_vulkan.core
+```
+
+---
+
+## 30. Native W^X REPL v3 & Golden Rules Gate
+
+REPL v3 (`./strata repl` / `stratac --repl`) adds trampoline-based function redefinition (existing callers see the new definition immediately!), `1024`-frame recursion stack guard, `div`/`mod`-by-zero recovery, rollback on failed definitions, `for`/`var`/`print`/expression-function shorthand, chunked `:load <file>`, TTY prompt, and script preload:
+
+```bash
+./strata repl
+# Inside REPL:
+# fn a() { return 1 }
+# fn b() { return a() }
+# b()           => 1
+# fn a() { return 2 }
+# b()           => 2
+# :fns
+# :disasm
+# :load examples/fib.core
+# :reset
+# exit
+
+# Or preload a file directly:
+./strata repl examples/fib.core
+```
+
+Before submitting changes, run the zero-Python Golden Rules gate (enforces zero Python runtime/scripts, static zero-`libc`/W^X binaries, `features` JSON synced with all 40 `std/*.core` modules, no `malloc`/`free`/`extern "C"` in `std/`, file/function size ratchets, shared helpers, size budgets, and valid doc links):
+
+```bash
+./scripts/check_golden.sh
+./scripts/test.sh          # all 28 groups including Golden Rules (8/8)
 ```

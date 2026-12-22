@@ -10,15 +10,15 @@
 </p>
 
 <p align="center">
+  <a href="docs/GETTING_STARTED.md">Getting Started</a> ·
   <a href="docs/TUTORIAL.md">Tutorial</a> ·
+  <a href="docs/LANGUAGE_REFERENCE.md">Language Reference</a> ·
+  <a href="docs/STDLIB_REFERENCE.md">Stdlib (40)</a> ·
+  <a href="docs/COMPATIBILITY.md">Compatibility</a> ·
   <a href="docs/ARCHITECTURE.md">Architecture</a> ·
-  <a href="docs/CORE4_CORE5.md">Core 4 &amp; 5</a> ·
   <a href="docs/PACKAGES.md">Packages</a> ·
-  <a href="docs/CORE2_CONTRACT.md">Core 2 Contract</a> ·
   <a href="docs/ROADMAP.md">Roadmap</a> ·
-  <a href="CHANGELOG.md">Changelog</a> ·
-  <a href="AGENTS.md">AI Agents</a> ·
-  <a href="suite/">15-Project Suite</a>
+  <a href="AGENTS.md">AI Agents</a>
 </p>
 
 ---
@@ -99,11 +99,15 @@ make repl
 
 | Topic | Hint | Link |
 | --- | --- | --- |
-| **Architecture & Toolchain** | 5-layer lowering (`Core 4 → Core 0`), 9-binary zero-Python toolchain, W^X REPL v2, SUEF v1, ARM64, Tensor/Vulkan, GUI/IPC, security & editor setup | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) |
+| **Getting Started** | Prerequisites, `make bootstrap`, first program, `strata.toml`, REPL v3, cross-compile `--icon`, troubleshooting | [docs/GETTING_STARTED.md](docs/GETTING_STARTED.md) |
+| **Language Reference** | Grammar, types, nominal handles, `match`, `Result`/`Option`/`?`, `scope`/`defer`, UFCS, effects, static compiler limits & CLI flags | [docs/LANGUAGE_REFERENCE.md](docs/LANGUAGE_REFERENCE.md) |
+| **Standard Library Reference** | Complete API index for all **40** `std.*` modules (`sys`, `net` v2, `tensor`, `ui`, `wayland`, `vulkan`, `spkg`, `sync`, ...) | [docs/STDLIB_REFERENCE.md](docs/STDLIB_REFERENCE.md) |
+| **Compatibility Matrix** | Targets (`linux-x86_64`, `windows-x86_64`, `universal-x86_64`, `linux-arm64`), features, stdlib support, verification honesty & stability | [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md) |
+| **Architecture & Toolchain** | 5-layer lowering (`Core 4 → Core 0`), 10-file compiler map, 9-binary toolchain, PE32+ `.rsrc`, `STRACAP`, REPL v3, Golden Rules G1–G8 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) |
+| **Language Tutorial** | 30-chapter step-by-step guide from `hello.core` to `std.net` v2, `.spkg`, `--icon`, seccomp, `std.tensor`, `--vulkan` & REPL v3 | [docs/TUTORIAL.md](docs/TUTORIAL.md) |
 | **Packages & Registry** | Pure-STRATA `.spkg` package manager (`strata-pkg`), SemVer 2.0.0 ranges, transitive resolution, HMAC-SHA256 index signing & cache | [docs/PACKAGES.md](docs/PACKAGES.md) |
-| **Language Tutorial** | Full step-by-step guide from `hello.core` to `table` SoA, `Result<T, E>`, `defer`, `core1` asm, and native GUI | [docs/TUTORIAL.md](docs/TUTORIAL.md) |
 | **Core 4 & Core 5 Ergonomics** | Explicit arenas, `scope a { ... }`, nominal handles (`type Name = i64`), `for ... in`, static UFCS, top-level `?` vs Python/Java/Rust | [docs/CORE4_CORE5.md](docs/CORE4_CORE5.md) |
 | **Memory & Layer Contract** | Formal `Core 2` portable anchor, W^X invariants, and effect system (`@pure`, `@no_alloc`, `@no_io`, `@no_syscall`) | [docs/CORE2_CONTRACT.md](docs/CORE2_CONTRACT.md) |
 | **AI Agents & JSON Protocol** | `./strata features`, `--json` schema, verified syntax rules, and procedural agent skill | [AGENTS.md](AGENTS.md) · [SKILL.md](skills/strata/SKILL.md) |
 | **Runnable Examples & Suite** | Verified `.core` demos (`core4/5_demo`, `tensor_bench`, `vulkan_bench`, `ui_notes_app`, `ipc_demo`) and 15-project benchmark/quality suite | [examples/](examples/) · [suite/](suite/) |
-| **Roadmap & History** | Completed milestones, open items, and round-by-round changelog (Rounds 23–52) | [docs/ROADMAP.md](docs/ROADMAP.md) · [CHANGELOG.md](CHANGELOG.md) |
+| **Roadmap & History** | Completed milestones, open items, and round-by-round changelog | [docs/ROADMAP.md](docs/ROADMAP.md) · [CHANGELOG.md](CHANGELOG.md) |

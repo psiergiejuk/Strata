@@ -1,0 +1,232 @@
+# STRATA Standard Library Reference (40 Modules)
+
+Complete reference for all **40** `std.*` modules (`15,999` total lines). Every module is opt-in and **tree-shaken to 0 bytes** when unused. Zero `extern "C"`, zero `malloc()`, zero `free()` (enforced by Golden Rule G4).
+
+Import syntax: `import std.<name>` — called via `<name>.<fn>(...)`.
+
+---
+
+## Quick Index
+
+| Category | Modules |
+| --- | --- |
+| **Memory & Containers** | `arena`, `list`, `flist`, `strlist`, `strbuf`, `dict`, `collections` |
+| **Text, Parsing & Codecs** | `string`, `fmt`, `re`, `codec`, `json`, `json_scan`, `toml` |
+| **System, Files, Process & Time** | `sys`, `os`, `file`, `fs`, `io`, `path`, `process`, `time`, `datetime` |
+| **Concurrency & IPC** | `atomic`, `sync`, `channel`, `ipc` |
+| **Networking** | `net` (v2) |
+| **Crypto, Integrity & Packages** | `crypto`, `sha256`, `spkg` |
+| **Graphics, GUI & Compute** | `gfx`, `wayland`, `ui`, `tensor`, `spirv`, `vulkan` |
+| **Observability & Math** | `log`, `dev`, `math` |
+
+*(Note: `stratac` does not yet support reading `const` values across module boundaries such as `net.POLLIN`; pass integer literals in caller code where constants are listed below.)*
+
+---
+
+## 1. Memory & Containers
+
+### `std.arena` (`184` L) — Deterministic Bump Arena
+- **Type:** `type Arena = i64`
+- **Functions:**
+  - `[@must_close] new(capacity: i64) -> Arena`
+  - `is_valid(a: Arena) -> i64`
+  - `destroy(a: Arena) -> i64`
+  - `cap(a: Arena) -> i64`, `used(a: Arena) -> i64`, `remaining(a: Arena) -> i64`
+  - `mark(a: Arena) -> i64`, `reset_to(a: Arena, saved_mark: i64) -> i64`, `reset(a: Arena) -> i64`
+  - `alloc(a: Arena, size: i64) -> i64`, `alloc_zeroed(a: Arena, size: i64) -> i64`
+  - `wr64(ptr: i64, idx: i64, val: i64) -> i64`, `rd64(ptr: i64, idx: i64) -> i64`
+  - `rd8(addr: i64) -> i64`, `wr8(addr: i64, val: i64) -> i64`
+
+### `std.list` (`265` L) — Contiguous `i64` List
+- **Type:** `type List = i64` (iterable via `for x in list(l)`)
+- **Functions:** `make(a: arena.Arena, max_items: i64) -> List`, `count(l: List) -> i64`, `max_len(l: List) -> i64`, `empty(l: List) -> i64`, `push(l: List, val: i64) -> i64`, `pop(l: List, fallback: i64) -> i64`, `get(l: List, idx: i64, fallback: i64) -> i64`, `set(l: List, idx: i64, val: i64) -> i64`, `clear(l: List) -> i64`, `find(l: List, val: i64) -> i64`, `has_val(l: List, val: i64) -> i64`, `total(l: List) -> i64`, `remove_at(l: List, idx: i64) -> i64`, `swap_remove(l: List, idx: i64) -> i64`, `insert_at(l: List, idx: i64, val: i64) -> i64`, `reverse(l: List) -> i64`, `sort(l: List) -> i64`.
+
+### `std.flist` (`122` L) — Contiguous `f64` List
+- **Type:** `type FList = i64` (iterable via `for fx in flist(l)`)
+- **Functions:** `make(a: arena.Arena, max_items: i64) -> FList`, `count(l: FList) -> i64`, `max_len(l: FList) -> i64`, `empty(l: FList) -> i64`, `push(l: FList, val: f64) -> i64`, `pop(l: FList, fallback: f64) -> f64`, `get(l: FList, idx: i64, fallback: f64) -> f64`, `set(l: FList, idx: i64, val: f64) -> i64`, `clear(l: FList) -> i64`, `reverse(l: FList) -> i64`, `sum(l: FList) -> f64`.
+
+### `std.strlist` (`163` L) — Arena-Backed String List
+- **Type:** `type StrList = i64` (iterable via `for s in strlist(l)`)
+- **Functions:** `make(a: arena.Arena, max_items: i64, data_cap: i64) -> StrList`, `count(l: StrList) -> i64`, `max_len(l: StrList) -> i64`, `empty(l: StrList) -> i64`, `used_bytes(l: StrList) -> i64`, `push(l: StrList, s: []u8) -> i64`, `get_ptr(l: StrList, idx: i64) -> i64`, `get_len(l: StrList, idx: i64) -> i64`, `get(l: StrList, idx: i64) -> []u8`, `get_eq(l: StrList, idx: i64, s: []u8) -> i64`, `copy_out(l: StrList, idx: i64, dst: i64, cap: i64) -> i64`, `write_fd(l: StrList, idx: i64, fd: i64) -> i64`, `find(l: StrList, s: []u8) -> i64`, `contains(l: StrList, s: []u8) -> i64`, `clear(l: StrList) -> i64`.
+
+### `std.strbuf` (`188` L) — Grow-Checked String Builder
+- **Type:** `type StrBuf = i64`
+- **Functions:** `from_arena(a: arena.Arena, cap: i64) -> StrBuf`, `from_buf(hdr: i64, dst_ptr: i64, cap: i64) -> StrBuf`, `ptr(sb: StrBuf) -> i64`, `len(sb: StrBuf) -> i64`, `cap(sb: StrBuf) -> i64`, `overflow(sb: StrBuf) -> i64`, `clear(sb: StrBuf) -> i64`, `push_byte(sb: StrBuf, b: i64) -> i64`, `push_str(sb: StrBuf, s: []u8) -> i64`, `push_cstr(sb: StrBuf, src_ptr: i64) -> i64`, `push_i64(sb: StrBuf, val: i64) -> i64`, `push_hex(sb: StrBuf, val: i64) -> i64`, `push_line(sb: StrBuf, s: []u8) -> i64`, `slice(sb: StrBuf) -> []u8`, `cstr(sb: StrBuf) -> i64`, `eq_str(sb: StrBuf, s: []u8) -> i64`, `write_fd(sb: StrBuf, fd: i64) -> i64`.
+
+### `std.dict` (`326` L) — Open-Addressing `i64 -> i64` Hash Map
+- **Type:** `type Dict = i64` (auto-rehash; iterable via `for k, v in dict(d)`)
+- **Functions:** `init(a: arena.Arena, min_cap: i64) -> Dict`, `rehash(d: Dict) -> i64`, `entries(d: Dict) -> i64`, `buckets(d: Dict) -> i64`, `put(d: Dict, key: i64, val: i64) -> i64`, `fetch(d: Dict, key: i64, fallback: i64) -> i64`, `contains_key(d: Dict, key: i64) -> i64`, `remove(d: Dict, key: i64) -> i64`, `wipe(d: Dict) -> i64`, `next_slot(d: Dict, prev: i64) -> i64`, `slot_key(d: Dict, slot: i64) -> i64`, `slot_val(d: Dict, slot: i64) -> i64`.
+
+### `std.collections` (`82` L) — Pure Hashing, Ring & Bitset Helpers
+- All `@pure @no_alloc`: `hash_bytes(data: []u8) -> i64`, `next_pow2(n: i64) -> i64`, `ring_next(idx: i64, cap: i64) -> i64`, `ring_prev(idx: i64, cap: i64) -> i64`, `bitset_test(bits: i64, pos: i64) -> i64`, `bitset_set(bits: i64, pos: i64) -> i64`, `bitset_clear(bits: i64, pos: i64) -> i64`, `popcount64(x: i64) -> i64`.
+
+---
+
+## 2. Text, Formatting, Parsing & Codecs
+
+### `std.string` (`515` L) — Zero-Import String & Cursor Operations
+- Character checks/case: `is_digit(c: i64) -> i64`, `is_alpha(c: i64) -> i64`, `is_space(c: i64) -> i64`, `to_upper_byte(c: i64) -> i64`, `to_lower_byte(c: i64) -> i64`.
+- Comparison/search: `eq(a: []u8, b: []u8) -> i64`, `eq_ignore_case(a: []u8, b: []u8) -> i64`, `starts_with(s: []u8, prefix: []u8) -> i64`, `ends_with(s: []u8, suffix: []u8) -> i64`, `contains(haystack: []u8, needle: []u8) -> i64`, `index_of_byte(s: []u8, target: i64) -> i64`, `last_index_of_byte(s: []u8, target: i64) -> i64`, `index_of(haystack: []u8, needle: []u8) -> i64`, `last_index_of(haystack: []u8, needle: []u8) -> i64`, `count_byte(s: []u8, target: i64) -> i64`.
+- Slicing/splitting/parsing: `parse_i64(s: []u8) -> i64`, `trim(s: []u8) -> []u8`, `trim_left(s: []u8) -> []u8`, `trim_right(s: []u8) -> []u8`, `strip_prefix(s: []u8, prefix: []u8) -> []u8`, `strip_suffix(s: []u8, suffix: []u8) -> []u8`, `count_parts(s: []u8, delim: i64) -> i64`, `split_nth(s: []u8, delim: i64, n: i64) -> []u8`, `path_basename(p: []u8) -> []u8`, `path_dirname(p: []u8) -> []u8`.
+- `O(n)` zero-copy cursors: `next_line_end(s: []u8, start: i64) -> i64`, `next_line(s: []u8, start: i64) -> []u8`, `next_split_end(s: []u8, delim: i64, start: i64) -> i64`, `next_split(s: []u8, delim: i64, start: i64) -> []u8`.
+- Buffer transforms: `to_lower_into(dst: i64, cap: i64, s: []u8) -> i64`, `to_upper_into(dst: i64, cap: i64, s: []u8) -> i64`, `replace_into(dst: i64, cap: i64, s: []u8, from: []u8, to: []u8) -> i64`.
+
+### `std.fmt` (`294` L) — Low-Level Formatting & C-String Helpers
+- `put_byte(dst, cap, pos, b) -> i64`, `put_str(dst, cap, pos, s: []u8) -> i64`, `put_cstr(dst, cap, pos, src_ptr) -> i64`, `put_i64(dst, cap, pos, val) -> i64`, `put_hex(dst, cap, pos, val) -> i64`, `put_size(dst, cap, pos, bytes) -> i64`, `join_path(dst, cap, dir_ptr, dir_len, name_ptr, name_len) -> i64`, `parse_i64_cstr(ptr, max_len) -> i64`, `finish_cstr(dst, cap, pos) -> i64`, `cstr_len(ptr, max_len) -> i64`, `cstr_eq(a, b, max_len) -> i64`, `cstr_eq_str(ptr, s: []u8) -> i64`, `read_env(name: []u8, dst, cap) -> i64`.
+
+### `std.re` (`156` L) — `@no_alloc` Regex Engine
+- Supports literals, `.`, `^`, `$`, `*`, `+`, `?`, `\d`, `\w`, `\s`, escapes (`\(`, `\)`, `\.`, `\\`).
+- `match(pat: []u8, text: []u8) -> i64`, `search(pat: []u8, text: []u8) -> i64`.
+
+### `std.codec` (`262` L) — Endianness, Hex, Base64 & UTF-8
+- Endian reads/writes: `rd_u16_le`, `rd_u16_be`, `rd_u32_le`, `rd_u32_be`, `rd_u64_le`, `rd_u64_be`, `wr_u16_le`, `wr_u16_be`, `wr_u32_le`, `wr_u32_be`, `wr_u64_le`, `wr_u64_be`.
+- Encoders/validators: `hex_encode(src_ptr, src_len, dst_ptr) -> i64`, `hex_decode(src_ptr, src_len, dst_ptr) -> i64`, `b64_encode(src_ptr, src_len, dst_ptr) -> i64`, `b64_decode(src_ptr, src_len, dst_ptr) -> i64`, `utf8_is_valid(ptr, n) -> i64`.
+
+### `std.json` (`162` L) — Lightweight Slice JSON Reader
+- `has_key(doc: []u8, key: []u8) -> i64`, `get_int(doc: []u8, key: []u8) -> i64`, `get_str(doc: []u8, key: []u8) -> []u8`, `needs_escape(ch: i64) -> i64`, `escape_code(ch: i64) -> i64`.
+
+### `std.json_scan` (`97` L) — Pointer-Based JSON Scanner
+- `find_key(base, blen, key: []u8, start_pos) -> i64`, `extract_int(base, blen, key: []u8, start_pos) -> i64`, `extract_bool(base, blen, key: []u8, start_pos) -> i64`, `str_val_start(base, blen, key: []u8, start_pos) -> i64`, `str_val_end(base, blen, val_start) -> i64`. (`find_key` strictly requires `:` after optional whitespace.)
+
+### `std.toml` (`94` L) — Minimal TOML Line Scanner
+- `trim_left(base, a, b) -> i64`, `trim_right(base, a, b) -> i64`, `match_lit(base, pos, limit, lit: []u8) -> i64`, `match_key(base, a, b, key: []u8) -> i64`, `quoted_end(base, start, limit) -> i64`, `find_quoted_val(base, a, b, key: []u8) -> i64`, `read_file_ptr(path_ptr, dst_ptr, max_len) -> i64`.
+
+---
+
+## 3. System, Files, Process & Time
+
+### `std.sys` (`419` L, `@target(linux)`) — 51 Raw Linux `x86_64` Syscalls (`core1 fn`)
+- Helper: `slice_ptr(s: []u8) -> i64`.
+- I/O & files: `read` (0), `write` (1), `open` (2), `close` (3), `lseek` (8), `access` (21), `pipe` (22), `dup2` (33), `mkdir` (83), `unlink` (87), `chmod` (90), `lstat` (6), `getcwd` (79), `rename` (82), `rmdir` (84), `getdents64` (217), `ftruncate` (77), `readlink` (89), `statfs` (137), `fcntl` (72).
+- Memory & exec: `mmap` (9), `munmap` (11), `memfd_create` (319), `execveat` (322), `execve` (59), `fork` (57), `wait4` (61), `getpid` (39), `kill` (62), `setpgid` (109), `setsid` (112), `prctl` (157), `nanosleep` (35), `futex` (202).
+- Sockets & multiplexing: `socket` (41), `connect` (42), `accept` (43), `sendto` (44), `recvfrom` (45), `shutdown` (48), `bind` (49), `listen` (50), `getsockname` (51), `getpeername` (52), `setsockopt` (54), `getsockopt` (55), `poll` (7), `epoll_wait` (232), `epoll_ctl` (233), `epoll_create1` (291).
+
+### `std.os` (`31` L, `@target(linux|windows)`)
+- `getpid() -> i64`, `time() -> i64` (Windows uses `extern "KERNEL32.dll" fn GetCurrentProcessId()`).
+
+### `std.file` (`149` L) — Slice-Path File Utilities
+- `exists(p: []u8) -> i64`, `is_dir(p: []u8) -> i64`, `is_reg(p: []u8) -> i64`, `file_size(p: []u8) -> i64`, `stat_mtime(p: []u8) -> i64`, `mkdir_p(p: []u8, mode: i64) -> i64`, `unlink(p: []u8) -> i64`, `can_read(p: []u8) -> i64`, `write_text(p: []u8, data: []u8) -> i64`, `append_text(p: []u8, data: []u8) -> i64`, `write_exec(p: []u8, data: []u8) -> i64`, `copy_file(src_path: []u8, dst_path: []u8) -> i64`, `read_cstr(path_ptr: i64, dst: i64, cap: i64) -> i64`, `read_all(path: []u8, dst: i64, cap: i64) -> i64`.
+
+### `std.fs` (`208` L) — Pointer-Path Filesystem & Stat Helpers
+- `rd_u8(addr)`, `rd_u16(addr)`, `rd_u32(addr)`, `stat_mode(path_ptr)`, `exists(path_ptr)`, `is_dir(path_ptr)`, `is_reg(path_ptr)`, `is_symlink(path_ptr)`, `file_size(path_ptr)`, `stat_mtime(path_ptr)`, `mkdir_p(path_ptr, mode)`, `rm_rf(path_ptr)`.
+
+### `std.io` (`169` L) — Buffered Reader & Writer
+- `writer_init(ctx_ptr, fd, buf_ptr, cap) -> i64`, `writer_flush(ctx_ptr) -> i64`, `write_byte(ctx_ptr, b) -> i64`, `write_mem(ctx_ptr, src_ptr, n) -> i64`, `write_str(ctx_ptr, s: []u8) -> i64`, `write_i64(ctx_ptr, val) -> i64`.
+- `reader_init(ctx_ptr, fd, buf_ptr, cap) -> i64`, `read_byte(ctx_ptr) -> i64`, `read_line(ctx_ptr, dst_ptr, dst_cap) -> i64`.
+
+### `std.path` (`84` L) — Pure Path Helpers
+- `is_abs(p: []u8) -> i64`, `basename(p: []u8) -> []u8`, `dirname(p: []u8) -> []u8`, `ext(p: []u8) -> []u8`, `has_ext(p: []u8, e: []u8) -> i64`.
+
+### `std.process` (`255` L, `@target(linux|windows)`)
+- Cross-target: `pid() -> i64`, `run(cmd: []u8) -> i64`.
+- Linux: `ppid()`, `uid()`, `euid()`, `gid()`, `fork()`, `wait(pid: i64) -> i64`, `spawn_detached(cmd: []u8) -> i64`, `run_capture(cmd: []u8, dst: i64, cap: i64) -> i64`.
+
+### `std.time` (`21` L)
+- `unix() -> i64`, `monotonic_ns() -> i64`, `monotonic_ms() -> i64`, `sleep_ms(ms: i64) -> i64`.
+
+### `std.datetime` (`137` L) — Pure UTC Calendar Conversion
+- `is_leap_year(y)`, `days_in_month(y, m)`, `year(ts)`, `month(ts)`, `day(ts)`, `hour(ts)`, `minute(ts)`, `second(ts)`, `weekday(ts)`, `to_unix(y, m, d, hh, mm, ss)`.
+
+---
+
+## 4. Concurrency & IPC
+
+### `std.atomic` (`39` L) — Hardware Atomics (`x86_64`)
+- `core1 slice_ptr(s: []u8) -> i64`, `add(ptr, delta) -> i64`, `cas(ptr, expected, desired) -> i64`, `load(ptr) -> i64`, `store(ptr, value) -> i64`, `fence() -> i64`.
+
+### `std.sync` (`293` L) — Futex-Backed Sync Primitives
+- **Mutex:** `mutex_init(addr)`, `mutex_try_lock(addr)`, `mutex_lock(addr)`, `mutex_unlock(addr)`.
+- **Once:** `once_init(addr)`, `once_is_done(addr)`, `once_begin(addr)`, `once_done(addr)`.
+- **WaitGroup:** `wg_init(addr)`, `wg_add(addr, delta)`, `wg_done(addr)`, `wg_wait(addr)`.
+- **RwLock:** `rw_init(addr)`, `rw_try_read_lock(addr)`, `rw_read_lock(addr)`, `rw_read_unlock(addr)`, `rw_try_write_lock(addr)`, `rw_write_lock(addr)`, `rw_write_unlock(addr)`.
+- **Semaphore:** `sem_init(addr, count)`, `sem_try_acquire(addr)`, `sem_acquire(addr)`, `sem_release(addr)`.
+- **Condvar:** `cond_init(addr)`, `cond_wait(cond_addr, mtx_addr)`, `cond_signal(cond_addr)`, `cond_broadcast(cond_addr)`.
+- **Barrier:** `barrier_init(addr, parties)`, `barrier_wait(addr)`.
+
+### `std.channel` (`138` L) — Bounded MPMC Ring Channel
+- `chan_init(hdr_ptr, slots_ptr, cap_pow2)`, `chan_try_send(hdr_ptr, val)`, `chan_send(hdr_ptr, val)`, `chan_try_recv(hdr_ptr, out_ptr)`, `chan_recv(hdr_ptr, out_ptr)`, `chan_close(hdr_ptr)`, `chan_is_closed(hdr_ptr)`, `chan_len(hdr_ptr)`.
+
+### `std.ipc` (`231` L) — Shared-Memory Lock-Free Ring Buffer
+- 64 B cache-line padded (`MAP_SHARED` / `CreateFileMappingA`).
+- `create(capacity) -> i64`, `destroy(ring)`, `is_valid(ring)`, `capacity(ring)`, `len(ring)`, `is_empty(ring)`, `is_full(ring)`, `try_push(ring, val)`, `push(ring, val)`, `pop_timeout(ring, max_ms, fallback)`, `pop(ring)`, `close(ring)`, `is_closed(ring)`.
+
+---
+
+## 5. Networking
+
+### `std.net` v2 (`938` L, `@target(linux)`)
+Zero-libc networking with a **32-slot lock-free `atomic.cas` scratch pool** for socket ops (no lock held across blocking syscalls).
+
+- **Constants (44 defined internally — pass integer literals from external modules until cross-module `const` access lands):**
+  - Families/types: `AF_UNIX=1`, `AF_INET=2`, `AF_INET6=10`, `SOCK_STREAM=1`, `SOCK_DGRAM=2`, `SOCK_NONBLOCK=2048`, `SOCK_CLOEXEC=524288`.
+  - Options/shutdown/msg: `SOL_SOCKET=1`, `IPPROTO_TCP=6`, `TCP_NODELAY=1`, `SO_REUSEADDR=2`, `SO_ERROR=4`, `SO_SNDBUF=7`, `SO_RCVBUF=8`, `SO_KEEPALIVE=9`, `SO_REUSEPORT=15`, `SHUT_RD=0`, `SHUT_WR=1`, `SHUT_RDWR=2`, `MSG_DONTWAIT=64`, `MSG_NOSIGNAL=16384`.
+  - Poll/epoll/fcntl/errno: `POLLIN=1`, `POLLOUT=4`, `POLLERR=8`, `POLLHUP=16`, `POLLNVAL=32`, `EPOLLIN=1`, `EPOLLOUT=4`, `EPOLLERR=8`, `EPOLLHUP=16`, `EPOLLET=2147483648`, `EPOLL_CLOEXEC=524288`, `EPOLL_CTL_ADD=1`, `EPOLL_CTL_DEL=2`, `EPOLL_CTL_MOD=3`, `F_GETFL=3`, `F_SETFL=4`, `O_NONBLOCK=2048`, `EAGAIN=-11`, `EPIPE=-32`, `ENOTSOCK=-88`, `ECONNRESET=-104`, `ETIMEDOUT=-110`, `EINPROGRESS=-115`.
+- **Addressing:** `ipv4(a, b, c, d) -> i64`, `parse_ipv4(ip: []u8) -> i64`, `make_sockaddr_in(dst_ptr, ipv4_nbo, port) -> i64`, `make_sockaddr_un(dst_ptr, path: []u8) -> i64`.
+- **Options, shutdown & peer address:** `set_sockopt_i32(fd, level, optname, val)`, `get_sockopt_i32(fd, level, optname)`, `set_nonblock(fd, enable)`, `set_nodelay(fd, enable)`, `set_reuseport(fd, enable)`, `set_keepalive(fd, enable)`, `shutdown(fd, how)`, `sock_port(fd)`, `get_peer(fd, out_ip_ptr, out_port_ptr)`, `peer_ip(fd)`, `peer_port(fd)`.
+- **Multiplexing (`poll` & `epoll`):** `pack_pollfd(base_ptr, idx, fd, events)`, `pollfd_revents(base_ptr, idx)`, `poll_many(fds_ptr, nfds, timeout_ms)`, `poll_fd(fd, events, timeout_ms)`, `poll_read(fd, timeout_ms)`, `poll_write(fd, timeout_ms)`, `epoll_create()`, `epoll_add(epfd, fd, events, tag)`, `epoll_mod(epfd, fd, events, tag)`, `epoll_del(epfd, fd)`, `epoll_wait(epfd, ev_buf_ptr, maxevents, timeout_ms)`, `epoll_ev_flags(ev_buf_ptr, idx)`, `epoll_ev_data(ev_buf_ptr, idx)`.
+- **TCP & safe I/O:** `tcp_listen_ex(ipv4_nbo, port, backlog)`, `tcp_listen(port)`, `accept(server_fd)`, `accept_peer(server_fd, out_ip_ptr, out_port_ptr)`, `accept_timeout(server_fd, timeout_ms)`, `accept_timeout_peer(server_fd, timeout_ms, out_ip_ptr, out_port_ptr)`, `tcp_connect(ipv4_nbo, port)`, `tcp_connect_timeout(ipv4_nbo, port, timeout_ms)`, `send_nosig(fd, ptr, n, flags)` (falls back to `sys.write` on `ENOTSOCK`), `recv(fd, ptr, max_len, flags)`, `read_timeout(fd, buf_ptr, max_len, timeout_ms)`, `write_all(fd, ptr, n)`, `write_all_timeout(fd, ptr, n, timeout_ms)`, `write_str(fd, data: []u8)`, `close(fd)`.
+- **`AF_UNIX`:** `unix_listen(path: []u8, backlog)`, `unix_connect(path: []u8)`.
+- **UDP:** `udp_socket()`, `udp_bind(ipv4_nbo, port)`, `udp_sendto(fd, buf_ptr, n, ipv4_nbo, port)`, `udp_recvfrom_timeout(fd, buf_ptr, max_len, timeout_ms)`, `udp_recvfrom_peer(fd, buf_ptr, max_len, timeout_ms, out_ip_ptr, out_port_ptr)`.
+- **DNS `A` & HTTP GET (global scratch buffers, not yet pooled):** `dns_encode_query(buf_ptr, max_len, txid, host: []u8)`, `dns_decode_a(pkt_ptr, pkt_len, expect_txid)`, `dns_parse_resolv_conf(data: []u8)`, `dns_resolve_server(host, server_ip_nbo, server_port, timeout_ms)`, `dns_resolve(host, timeout_ms)`, `http_format_get(dst_ptr, max_len, host, path)`, `http_status_code(resp: []u8)`, `http_header_end(resp: []u8)`, `http_get_ip(ipv4_nbo, port, host, path, dst_ptr, max_len, timeout_ms)`.
+
+---
+
+## 6. Crypto, Integrity & Packages
+
+### `std.crypto` (`101` L)
+- `const_time_eq(a: []u8, b: []u8)`, `fnv1a_64(data: []u8)`, `djb2(data: []u8)`, `xor_checksum(data: []u8)`, `random_i64()`, `hex_nibble(n)`, `hex_val(c)`.
+
+### `std.sha256` (`157` L) — FIPS 180-4 SHA-256
+- `reset()`, `compress()`, `finish_mem(base, length, prefix_bytes) -> i64`, `sha256_mem(base, length) -> i64`, `set_blk(i, v)`, `out_byte(i) -> i64`, `set_out(i, v)`.
+
+### `std.spkg` (`1,101` L) — `.spkg` Archives & SemVer 2.0.0
+- Status constants (12): `SPKG_OK`, `SPKG_ERR_IO`, `SPKG_ERR_BAD_NAME`, `SPKG_ERR_BAD_VER`, `SPKG_ERR_BAD_PATH`, `SPKG_ERR_MAGIC`, `SPKG_ERR_VERSION`, `SPKG_ERR_TRUNCATED`, `SPKG_ERR_INTEGRITY`, `SPKG_ERR_SHA_MISMATCH`, `SPKG_ERR_TOO_MANY`, `SPKG_ERR_SYMLINK`.
+- Functions: `valid_sha256_hex`, `valid_pkg_name`, `valid_version`, `valid_rel_path`, `cmp_semver`, `valid_ver_req`, `match_semver`, `sha256_file_hex`, `pack_dir`, `inspect_file`, `unpack_file`. See [PACKAGES.md](PACKAGES.md).
+
+---
+
+## 7. Graphics, GUI & Compute
+
+### `std.gfx` (`432` L) — Headless XRGB8888 Framebuffer + 8×16 Font
+- `init(w, h, scale)`, `resize(w, h, scale)`, `ptr()`, `width()`, `height()`, `scale()`, `bytes()`, `clip_set(x, y, w, h)`, `clip_reset()`, `clear(col)`, `hline(x, y, w, col)`, `vline(x, y, h, col)`, `fill_rect(x, y, w, h, col)`, `stroke_rect(x, y, w, h, col)`, `font_row(ch, y)`, `draw_char(x, y, ch, col, sc)`, `draw_str(x, y, s: []u8, col, sc)`, `save_ppm(path: []u8)`, `read_px(x, y)`, `count_color(col)`, `fnv1a_hash()`, `assert_px(x, y, want_col)`, `assert_rect(x, y, w, h, want_col)`, `assert_hash(want_hash)`.
+
+### `std.wayland` (`1,364` L) — Zero-`libwayland` `wl_shm` Client
+- Wire helpers: `tx_reset`, `tx_put_u32`, `tx_put_str`, `tx_len`, `tx_byte`, `rx_get_u32`, `encode_header`.
+- Protocol senders: `send_get_registry`, `send_sync`, `send_bind`, `send_create_surface`, `send_get_xdg_surface`, `send_get_toplevel`, `send_set_title`, `send_set_maximized`/`unset_maximized`, `send_set_fullscreen`/`unset_fullscreen`, `send_set_minimized`, `send_buffer_destroy`, `send_pool_destroy`, `send_get_pointer`, `send_get_keyboard`, `send_pong`, `send_ack_configure`, `send_create_buffer`, `send_attach_damage_commit`, `send_commit`, `send_create_pool`.
+- Connection & events: `resolve_socket_path`, `connect`, `create_shm_fd`, `process_events`, `poll_once`, `poll_wait`, `bind_globals_sequential`, `is_sync_done`, `is_configured`, `is_closed`, `has_seat`, `is_maximized`, `toggle_maximize`, `cfg_w`, `cfg_h`, `clear_cfg`, `take_click`, `click_x`, `click_y`, `take_key`, `key_code`, `last_key_shift`, `shift_down`, `ctrl_down`, `alt_down`, `super_down`, `evdev_to_ascii`, `evdev_to_ascii_shifted`, `take_motion`, `take_release`, `mouse_x`, `mouse_y`, `pointer_inside`, `take_axis`, `axis_val`, `last_button`, `request_close`.
+- Clipboard: `has_data_manager`, `bind_data_manager`, `send_create_data_source`, `send_get_data_device`, `send_offer_mime`, `send_set_selection`, `send_offer_receive`, `data_offer_id`, `set_data_offer_id`.
+- High-level window helpers: `win_open(title, w, h, byte_size)`, `win_resize(new_w, new_h, byte_size)`, `win_present(fb_ptr, byte_size)`, `win_close()`.
+
+### `std.ui` (`1,716` L) — Cross-Platform Widget Toolkit + Headless Testing
+- Tree & widgets: `reset`, `window(w, h)`, `set_resolution(w, h)`, `vbox`, `hbox`, `label`, `button`, `input`, `checkbox`, `list`, `list_add`, `list_count`, `list_selected`, `list_select`, `dialog`, `dialog_open`, `dialog_close`, `dialog_is_open`, `layout`.
+- Input & state: `click`, `hit_test`, `click_at`, `get_cursor`, `set_cursor`, `hover_id`, `pressed_id`, `type_text`, `append_char`, `backspace`, `delete_char`, `clear_input`, `value_eq`, `text_eq`, `set_visible`, `set_enabled`, `is_visible`, `is_enabled`, `was_clicked`, `click_count`, `is_checked`, `is_focused`, `widget_count`, `get_x`, `get_y`, `get_w`, `get_h`.
+- Verification & rendering: `assert_in_bounds`, `assert_no_overlap`, `render`, `framebuffer_hash`, `dump`, `render_xrgb`, `xrgb_pixel`, `open(title)`, `is_open`, `redraw`, `poll_event`, `close`, `show(title)`.
+
+### `std.tensor` (`2,691` L) — Zero-GC Tensors, Autograd & Transformer
+- **Nominal handle types:** `Tensor = i64`, `TensorF32 = i64`, `TensorBF16 = i64`, `TensorFP16 = i64`, `AdamState = i64`.
+- **Context & dispatch:** `ctx_new(cap_bytes)`, `ctx_destroy()`, `ctx_mark()`, `ctx_reset(saved)`, `ctx_tape_mark()`, `ctx_tape_reset(mark)`, `has_avx2_fma()`, `has_avx512()`, `set_simd_mode(mode)`, `set_threads(n)`, `get_threads()`, `set_no_grad(flag)`, `tape_len()`.
+- **Math scalars:** `m_exp`, `m_log`, `m_tanh`, `m_sigmoid`.
+- **`f64` (`Tensor`) creation/access:** `zeros_1d`, `zeros_2d`, `zeros_3d`, `zeros_4d`, `empty_2d`, `ones_2d`, `full_2d`, `rand_uniform_2d`, `ndim`, `numel`, `data_ptr`, `grad_ptr`, `requires_grad`, `shape`, `stride`, `set_requires_grad`, `zero_grad`, `zero_all_grads`, `get`, `set`, `get2`, `set2`, `get_grad`, `get_grad2`, `reshape_2d`, `transpose_view_2d`, `transpose_copy_raw`, `transpose_2d`.
+- **`f64` ops, losses & optimizers:** `dot`, `gemm_raw`, `matmul_into`, `matmul`, `add`, `sub`, `mul`, `div`, `scale`, `relu`, `exp`, `log`, `tanh`, `add_bias`, `linear_relu_into`, `linear_relu`, `sum`, `mean`, `max_val`, `argmax`, `softmax`, `mse_loss`, `softmax_ce_loss`, `backward(loss)`, `sgd_step(param, lr)`, `adam_state_new(param)`, `adam_step(param, state, lr, beta1, beta2, eps, step)`.
+- **`f32` (`TensorF32`), `bf16` & `fp16`:** `is_f32`, `zeros_f32_2d`, `empty_f32_2d`, `full_f32_2d`, `zeros_f32_4d`, `empty_f32_4d`, `from_f64_to_f32`, `to_f64`, `get_f32`, `set_f32`, `get2_f32`, `set2_f32`, `get4_f32`, `set4_f32`, `set_requires_grad_f32`, `get_grad_f32`, `get_grad2_f32`, `transpose_copy_f32_raw`, `transpose_f32_2d`, `dot_f32`, `gemm_f32_raw`, `matmul_f32_into`, `matmul_f32`, `add_f32`, `sub_f32`, `mul_f32`, `relu_f32`, `exp_f32`, `scale_f32`, `add_bias_f32`, `linear_relu_f32`, `softmax_ce_loss_f32`, `sgd_step_f32`, `is_bf16`, `is_fp16`, `elem_bytes`, `storage_bytes`, `to_bf16`, `bf16_to_f32`, `to_fp16`, `fp16_to_f32`.
+- **NN layers & checkpoints (`.stw` w/ FNV-1a):** `save_checkpoint`, `load_checkpoint`, `save_tensor`, `load_tensor`, `conv2d_f32`, `layernorm_f32`, `dropout_f32`, `softmax_f32`, `softmax_causal_f32`, `gelu_f32`, `linear_f32`, `multi_head_attention_f32`, `transformer_block_f32`.
+
+### `std.spirv` (`492` L) — Pure-STRATA SPIR-V 1.3 Shader Emitter
+- Ops: `SPV_OP_ADD`, `SPV_OP_SUB`, `SPV_OP_MUL`, `SPV_OP_DIV`, `SPV_OP_RELU`, `SPV_OP_SCALE`, `SPV_OP_GELU`.
+- Functions: `emit_ewise_f32(dst_ptr: i64, op: i64) -> i64`, `emit_matmul_f32(dst_ptr: i64) -> i64`.
+
+### `std.vulkan` (`743` L) — Opt-In Vulkan Compute Runtime (`--vulkan`)
+- `available()`, `device_type()`, `device_name(dst_ptr, max_len)`, `init()`, `ewise_f32(op, a_ptr, b_ptr, out_ptr, n, alpha)`, `add_f32`, `sub_f32`, `mul_f32`, `div_f32`, `relu_f32`, `scale_f32`, `gelu_f32`, `matmul_f32(a_ptr, b_ptr, out_ptr, m, n, k)`, `shutdown()`.
+
+---
+
+## 8. Observability & Math
+
+### `std.log` (`648` L) — Thread-Safe Flight Recorder (`*.ring`)
+- `set_level(lvl)`, `set_cmd_level(lvl)`, `set_format(fmt)`, `set_json(enabled)`, `set_capture(enabled)`, `set_fd(fd)`, `attach_ring(path: []u8, ring_bytes)`, `clear()`, `count()`, `dropped()`, `dump(fd)`, `debug`/`info`/`warn`/`error(msg: []u8)`, `debug_i64`/`info_i64`/`warn_i64`/`error_i64(label: []u8, val)`, `test_begin()`, `test_end(passed)`.
+
+### `std.dev` (`491` L) — Structured Execution Ring (`STR_DEV1`)
+- `init(build_id)`, `set_enabled(on)`, `set_coverage(on)`, `attach_ring(path: []u8, ring_bytes)`, `emit(kind, line, val_a, val_b, label)`, `prog_start`, `prog_exit`, `fn_enter`, `fn_exit`, `var_write`, `log_event`, `checkpoint`, `error_event`, `mem_alloc`, `mem_free`, `branch`, `count()`, `total_emitted()`, `dropped()`, `checkpoints()`, `build_id()`, `branches_seen()`, `branches_both()`, `reset()`, `dump_jsonl(fd)`, `fnv1a_bytes(ptr, n)`.
+
+### `std.math` (`41` L)
+- `abs(x: i64) -> i64`, `min(a: i64, b: i64) -> i64`, `max(a: i64, b: i64) -> i64`, `clamp(x: i64, lo: i64, hi: i64) -> i64`, `pow(base: i64, exp: i64) -> i64`.
