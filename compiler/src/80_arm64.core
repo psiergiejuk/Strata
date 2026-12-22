@@ -968,6 +968,88 @@ if g_run_tests == 1 {
         print("  \"code_bytes\": {nc},")
         print("  \"rodata_bytes\": {nr},")
         print("  \"rwdata_bytes\": {nw},")
+        print("  \"stack_max_bytes\": {g_stack_max_bytes},")
+        if g_stack_unbounded == 1 {
+            print("  \"stack_unbounded\": true,")
+        } else {
+            print("  \"stack_unbounded\": false,")
+        }
+        if g_emit_seccomp == 1 {
+            print("  \"seccomp_enabled\": true,")
+        } else {
+            print("  \"seccomp_enabled\": false,")
+        }
+        file_write(1, "  \"recursive_functions\": [")
+        rf_first = 1
+        for rfi in 0..g_fn_cnt {
+            if g_fn_rec[rfi] == 1 {
+                if rf_first == 0 { file_write(1, ", ") }
+                rf_first = 0
+                file_write(1, "\"")
+                rfn_s = fns.start[rfi]
+                rfn_l = fns.length[rfi]
+                if rfn_l > 64 { rfn_l = 64 }
+                for rfk in 0..rfn_l { modbuf[rfk] = src[rfn_s + rfk] }
+                file_write_buf(1, modbuf, rfn_l)
+                file_write(1, "\"")
+            }
+        }
+        file_write(1, "],\n")
+        file_write(1, "  \"capabilities\": [")
+        cb_first = 1
+        if (g_cap_bits & 1) != 0 {
+            if cb_first == 0 { file_write(1, ", ") }
+            cb_first = 0
+            file_write(1, "\"io\"")
+        }
+        if (g_cap_bits & 2) != 0 {
+            if cb_first == 0 { file_write(1, ", ") }
+            cb_first = 0
+            file_write(1, "\"mem\"")
+        }
+        if (g_cap_bits & 4) != 0 {
+            if cb_first == 0 { file_write(1, ", ") }
+            cb_first = 0
+            file_write(1, "\"fs\"")
+        }
+        if (g_cap_bits & 8) != 0 {
+            if cb_first == 0 { file_write(1, ", ") }
+            cb_first = 0
+            file_write(1, "\"net\"")
+        }
+        if (g_cap_bits & 16) != 0 {
+            if cb_first == 0 { file_write(1, ", ") }
+            cb_first = 0
+            file_write(1, "\"proc\"")
+        }
+        if (g_cap_bits & 32) != 0 {
+            if cb_first == 0 { file_write(1, ", ") }
+            cb_first = 0
+            file_write(1, "\"time\"")
+        }
+        file_write(1, "],\n")
+        file_write(1, "  \"syscalls\": [")
+        for sci in 0..g_sc_rec_cnt {
+            if sci > 0 { file_write(1, ", ") }
+            scv = sc_list.nr[sci]
+            # Write decimal via diag_write_u64 to stdout? Use small buf
+            if scv == 0 {
+                modbuf[0] = 48
+                file_write_buf(1, modbuf, 1)
+            } else {
+                sclen = 0
+                scq = scv
+                loop scq > 0 {
+                    sd = scq - (scq / 10) * 10
+                    modbuf[15 - sclen] = 48 + sd
+                    sclen += 1
+                    scq = scq / 10
+                }
+                for sk in 0..sclen { modbuf[sk] = modbuf[16 - sclen + sk] }
+                file_write_buf(1, modbuf, sclen)
+            }
+        }
+        file_write(1, "],\n")
         print("  \"bytes\": {total}")
         modbuf[0] = 125
         modbuf[1] = 10
@@ -998,6 +1080,40 @@ if g_run_tests == 1 {
         print(g_rw_len)
         print("Total W^X ELF64 bytes:")
         print(total)
+        print("Static stack max bytes:")
+        if g_stack_unbounded == 1 {
+            print("unbounded (recursion)")
+        } else {
+            print(g_stack_max_bytes)
+        }
+        file_write(1, "Capabilities:")
+        if (g_cap_bits & 1) != 0 { file_write(1, " io") }
+        if (g_cap_bits & 2) != 0 { file_write(1, " mem") }
+        if (g_cap_bits & 4) != 0 { file_write(1, " fs") }
+        if (g_cap_bits & 8) != 0 { file_write(1, " net") }
+        if (g_cap_bits & 16) != 0 { file_write(1, " proc") }
+        if (g_cap_bits & 32) != 0 { file_write(1, " time") }
+        file_write(1, "\nReachable syscalls:")
+        for sci in 0..g_sc_rec_cnt {
+            file_write(1, " ")
+            scv = sc_list.nr[sci]
+            if scv == 0 {
+                modbuf[0] = 48
+                file_write_buf(1, modbuf, 1)
+            } else {
+                sclen = 0
+                scq = scv
+                loop scq > 0 {
+                    sd = scq - (scq / 10) * 10
+                    modbuf[15 - sclen] = 48 + sd
+                    sclen += 1
+                    scq = scq / 10
+                }
+                for sk in 0..sclen { modbuf[sk] = modbuf[16 - sclen + sk] }
+                file_write_buf(1, modbuf, sclen)
+            }
+        }
+        file_write(1, "\n")
     }
     if has_out == 0 {
         exit(0)
@@ -1020,6 +1136,12 @@ if g_emit_suef == 1 {
     print("  \"tables\": {nt},")
     print("  \"simd_loops\": {ns},")
     print("  \"buffers\": {nb},")
+    print("  \"stack_max_bytes\": {g_stack_max_bytes},")
+    if g_emit_seccomp == 1 {
+        print("  \"seccomp_enabled\": true,")
+    } else {
+        print("  \"seccomp_enabled\": false,")
+    }
     print("  \"bytes\": {total}")
     modbuf[0] = 125
     modbuf[1] = 10

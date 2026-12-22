@@ -61,7 +61,33 @@ fn build_elf64() -> i64 {
     for k in 0..rw_len {
         elf_u8(rwdata[k])
     }
-    return total_size
+    # Append non-loaded 72-byte STRACAP\x01 capability/stack manifest trailer (zero RAM overhead, W^X clean)
+    elf_u8(83)
+    elf_u8(84)
+    elf_u8(82)
+    elf_u8(65)
+    elf_u8(67)
+    elf_u8(65)
+    elf_u8(80)
+    elf_u8(1)
+    elf_u32(g_stack_max_bytes)
+    cap_flags = 0
+    if g_emit_seccomp == 1 { cap_flags = cap_flags | 1 }
+    if g_stack_unbounded == 1 { cap_flags = cap_flags | 2 }
+    if g_has_dyn_sc == 1 { cap_flags = cap_flags | 4 }
+    elf_u32(cap_flags)
+    elf_u64(g_cap_bits)
+    for bi in 0..48 {
+        bval = 0
+        for bit in 0..8 {
+            snr = bi * 8 + bit
+            if snr < 384 and g_sc_reach[snr] == 1 {
+                bval = bval | (1 << bit)
+            }
+        }
+        elf_u8(bval)
+    }
+    return total_size + 72
 }
 
 # --- Standalone Windows PE32+ Emitter (Strict W^X + STRATA\x01\x00 Universal Magic) ---

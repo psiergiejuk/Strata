@@ -182,6 +182,7 @@ fn emit_bounds_check(limit: i64) {
         g_oob_msg_p1 = msg_off + 1
     }
     # write(2, msg, 27)
+    record_sc(1)
     emit_hu32("48C7C0", 1)
     emit_hu32("48C7C7", 2)
     emit_hex("488D35")
@@ -189,6 +190,7 @@ fn emit_bounds_check(limit: i64) {
     emit_hu32("48C7C2", 27)
     emit_hex("0F05")
     # exit(101)
+    record_sc(60)
     emit_hu32("48C7C0", 60)
     emit_hu32("48C7C7", 101)
     emit_hex("0F05")
@@ -748,6 +750,7 @@ fn emit_print_f64() {
     emit_hex("4821C14885C9")
     p_is_inf = emit_jcc(0x84)
     # "nan"
+    record_sc(1)
     emit_hex("4883EC08C604246EC644240161C64424026E48C7C7")
     emit_u32(1)
     emit_hex("4889E648C7C2")
@@ -1020,6 +1023,8 @@ fn emit_call(name_start: i64, name_len: i64) {
     call_relocs.fixed_off_plus1[cr] = fixed_p1
     call_relocs.mod_id[cr] = g_cur_mod
     call_relocs.req_mod[cr] = saved_req_mod
+    call_relocs.caller_fid_p1[cr] = g_cur_fid_p1
+    call_relocs.target_fid_p1[cr] = 0
     g_creloc_cnt = cr + 1
     emit_u32(0)
     if nargs > 0 { emit_hu32("4881C4", nargs * 8) }
@@ -1099,6 +1104,7 @@ fn emit_file_open() {
         }
     }
     # pop rsi (5E); rdi = -100; rdx = flags; r10 = perm; rax = 257; syscall
+    record_sc(257)
     emit_hu32("5E48C7C7", -100)
     emit_hu32("48C7C2", flags)
     emit_hu32("49C7C2", perm)
@@ -1119,6 +1125,7 @@ fn emit_file_rw_buf(sys_nr: i64) {
     parse_expr()
     eat(5)
     # mov rdx, rax; pop rdi; lea rsi, [rip + bro]; mov rsi, [rsi]; mov rax, sys_nr; syscall
+    record_sc(sys_nr)
     emit_hex("4889C25F488D35")
     add_rw_reloc(bro)
     emit_hu32("488B3648C7C0", sys_nr)
@@ -1305,7 +1312,23 @@ fn parse_primary() -> i64 {
             emit_u8(0x50)
             eat(5)
             # Loop SYS_read/SYS_write with error checks (read < 0 or write <= 0 -> -1) and short-write loop.
+            record_sc(0)
+            record_sc(1)
             emit_hex("4154415541564881EC001000004D31E4488BBC24201000004889E6BA0010000031C00F054885C0782F74364901C44989E54989C6488BBC24181000004C89EE4C89F2B8010000000F054885C07E0A4901C54929C675DEEBB848C7C0FFFFFFFFEB034C89E04881C400100000415E415D415C4883C410")
+            return 0
+        }
+        # __cov_copy(dst_ptr): copies 512-byte live coverage bitmap (256 line + 256 branch) if --coverage active
+        if tok_is(ns, nl, "__cov_copy") == 1 and peek_kind() == 4 {
+            adv()
+            parse_expr()
+            eat(5)
+            if g_cov_mode == 1 and g_win64 == 0 {
+                emit_hex("4889C7488D35")
+                add_rw_reloc(g_cov_rw_off)
+                emit_hex("B940000000FCF348A5B801000000")
+            } else {
+                emit_hex("31C0")
+            }
             return 0
         }
         # __sys_argv_ptr() / __sys_shm_* / __sys_time / __sys_monotonic_ns / __sys_sleep_ms / thread_spawn / thread_join
@@ -1322,6 +1345,7 @@ fn parse_primary() -> i64 {
             parse_expr()
             eat(5)
             # mov rsi, rax; mmap(0, size, 3, MAP_SHARED|MAP_ANON=0x21, -1, 0)
+            record_sc(9)
             emit_hu32("4889C64831FF48C7C2", 3)
             emit_hu32("49C7C2", 0x21)
             emit_hu32("49C7C0", -1)
@@ -1337,6 +1361,7 @@ fn parse_primary() -> i64 {
             eat(15)
             parse_expr()
             eat(5)
+            record_sc(11)
             emit_hu32("4889C65F48C7C0", 11)
             emit_hex("0F05")
             return 0
@@ -1371,6 +1396,7 @@ fn parse_primary() -> i64 {
             emit_hu32("4D89EA4981E2", 4095)
             p_wf4 = emit_jcc(0x85)
             # mprotect(r12, r13, PROT_READ|PROT_EXEC=5)
+            record_sc(10)
             emit_hu32("4C89E74C89EE48C7C2", 5)
             emit_hu32("48C7C0", 10)
             emit_hex("0F054885C0")
@@ -1398,6 +1424,7 @@ fn parse_primary() -> i64 {
         # __sys_time()
         if tok_is(ns, nl, "__sys_time") == 1 and peek_kind() == 4 {
             g_tok_i += 2
+            record_sc(201)
             emit_hu32("4831FF48C7C0", 201)
             emit_hex("0F05")
             return 0
@@ -1405,6 +1432,7 @@ fn parse_primary() -> i64 {
         # __sys_monotonic_ns()
         if tok_is(ns, nl, "__sys_monotonic_ns") == 1 and peek_kind() == 4 {
             g_tok_i += 2
+            record_sc(228)
             emit_hu32("4883EC1048C7C7", 1)
             emit_hu32("4889E648C7C0", 228)
             emit_hu32("0F05488B04244869C0", 1000000000)
@@ -1416,6 +1444,7 @@ fn parse_primary() -> i64 {
             adv()
             parse_expr()
             eat(5)
+            record_sc(35)
             emit_hu32("4883EC1048C7C1", 1000)
             emit_hu32("489948F7F9488904244869D2", 1000000)
             emit_hu32("48895424084889E74831F648C7C0", 35)
@@ -1453,6 +1482,10 @@ fn parse_primary() -> i64 {
             emit_hu32("48C74610", 0)
             emit_hex("48894618")
             # clone(0x50F00, rsi, 0, 0, 0)
+            record_sc(9)
+            record_sc(56)
+            record_sc(202)
+            record_sc(60)
             emit_hu32("48C7C7", 0x50F00)
             emit_hu32("4831D24D31D24D31C048C7C0", 56)
             emit_hex("0F05")
@@ -1467,6 +1500,8 @@ fn parse_primary() -> i64 {
             call_relocs.name_len[cr] = fn_l
             call_relocs.mod_id[cr] = g_cur_mod
             call_relocs.req_mod[cr] = 0
+            call_relocs.caller_fid_p1[cr] = g_cur_fid_p1
+            call_relocs.target_fid_p1[cr] = 0
             g_creloc_cnt = cr + 1
             emit_u32(0)
             emit_hex("4883C40848894308")
@@ -1494,6 +1529,8 @@ fn parse_primary() -> i64 {
             emit_hex("8B431083F800")
             p_wdone = emit_jcc(0x85)
             # futex(rbx+16, FUTEX_WAIT=0, 0, NULL)
+            record_sc(202)
+            record_sc(11)
             emit_hu32("488D7B104831F64831D24D31D248C7C0", 202)
             emit_hex("0F05E9")
             p_wback = g_code_len
@@ -1671,6 +1708,8 @@ fn parse_primary() -> i64 {
             emit_hex("4885D2")
             p_ok = emit_jcc(0x84)
             # write(2, msg_off, msg_len)
+            record_sc(1)
+            record_sc(60)
             emit_hu32("48C7C0", 1)
             emit_hu32("48C7C7", 2)
             emit_hex("488D35")

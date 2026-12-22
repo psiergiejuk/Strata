@@ -256,7 +256,77 @@ fn run_inspect(path: []u8) -> i64 {
         for k in 0..64 {
             strata_common.j_ch(_sha_hex[k])
         }
-        strata_common.j_str("\"}")
+        strata_common.j_str("\"")
+        if os_id == 1 and sz >= 72 {
+            cp = base + off + sz - 72
+            if strata_common.rd_u8(cp) == 83 and strata_common.rd_u8(cp + 1) == 84 and strata_common.rd_u8(cp + 2) == 82 and strata_common.rd_u8(cp + 3) == 65 and strata_common.rd_u8(cp + 4) == 67 and strata_common.rd_u8(cp + 5) == 65 and strata_common.rd_u8(cp + 6) == 80 and strata_common.rd_u8(cp + 7) == 1 {
+                st_max = rd_u32(cp + 8)
+                st_fl = rd_u32(cp + 12)
+                cbits = rd_u64(cp + 16)
+                strata_common.j_str(", \"stack_max_bytes\": ")
+                strata_common.j_int(st_max)
+                strata_common.j_str(", \"stack_unbounded\": ")
+                if (st_fl & 2) != 0 {
+                    strata_common.j_str("true")
+                } else {
+                    strata_common.j_str("false")
+                }
+                strata_common.j_str(", \"seccomp\": ")
+                if (st_fl & 1) != 0 {
+                    strata_common.j_str("true")
+                } else {
+                    strata_common.j_str("false")
+                }
+                strata_common.j_str(", \"capabilities\": [")
+                cf = 1
+                if (cbits & 1) != 0 {
+                    if cf == 0 { strata_common.j_str(", ") }
+                    cf = 0
+                    strata_common.j_str("\"io\"")
+                }
+                if (cbits & 2) != 0 {
+                    if cf == 0 { strata_common.j_str(", ") }
+                    cf = 0
+                    strata_common.j_str("\"mem\"")
+                }
+                if (cbits & 4) != 0 {
+                    if cf == 0 { strata_common.j_str(", ") }
+                    cf = 0
+                    strata_common.j_str("\"fs\"")
+                }
+                if (cbits & 8) != 0 {
+                    if cf == 0 { strata_common.j_str(", ") }
+                    cf = 0
+                    strata_common.j_str("\"net\"")
+                }
+                if (cbits & 16) != 0 {
+                    if cf == 0 { strata_common.j_str(", ") }
+                    cf = 0
+                    strata_common.j_str("\"proc\"")
+                }
+                if (cbits & 32) != 0 {
+                    if cf == 0 { strata_common.j_str(", ") }
+                    cf = 0
+                    strata_common.j_str("\"time\"")
+                }
+                strata_common.j_str("], \"syscalls\": [")
+                sf = 1
+                for bi in 0..48 {
+                    bv = strata_common.rd_u8(cp + 24 + bi)
+                    if bv != 0 {
+                        for bit in 0..8 {
+                            if (bv & (1 << bit)) != 0 {
+                                if sf == 0 { strata_common.j_str(", ") }
+                                sf = 0
+                                strata_common.j_int(bi * 8 + bit)
+                            }
+                        }
+                    }
+                }
+                strata_common.j_str("]")
+            }
+        }
+        strata_common.j_str("}")
         if i + 1 < slice_cnt {
             strata_common.j_str(",\n")
         } else {
