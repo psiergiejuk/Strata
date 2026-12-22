@@ -15,12 +15,12 @@ fi
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
-echo "[1/21] --version, --help, features"
+echo "[1/22] --version, --help, features"
 $CLEAN_ENV "$STRATA" --version | grep -q "strata 0.8.0"
 $CLEAN_ENV "$STRATA" --help | grep -q "zero-Python native toolchain"
 $CLEAN_ENV "$STRATA" features | grep -q '"language": "STRATA"'
 
-echo "[2/21] check [--json], xray [--layer] [--json], ir [--layer]"
+echo "[2/22] check [--json], xray [--layer] [--json], ir [--layer]"
 $CLEAN_ENV "$STRATA" check --json "$ROOT/examples/telemetry_engine.core" | grep -q '"ok": true'
 $CLEAN_ENV "$STRATA" xray --json "$ROOT/examples/telemetry_engine.core" | grep -q '"command": "xray"'
 $CLEAN_ENV "$STRATA" xray --layer core1 "$ROOT/examples/telemetry_engine.core" | grep -q 'STRATA LAYER (core1'
@@ -150,7 +150,7 @@ print("R26_PCMP_OK")
 EOF
 $CLEAN_ENV "$STRATA" run "$TMP/r26_pcmp.core" | grep -q 'R26_PCMP_OK'
 
-echo "[3/21] build [--json] [--protect], run [--json], test [--json], bench [--json]"
+echo "[3/22] build [--json] [--protect], run [--json], test [--json], bench [--json]"
 $CLEAN_ENV "$STRATA" build --json "$ROOT/examples/hello.core" -o "$TMP/hello" | grep -q '"ok":true'
 [ "$("$TMP/hello")" = "Hello, STRATA!" ]
 $CLEAN_ENV "$STRATA" build --protect "$ROOT/examples/hello.core" -o "$TMP/hello_prot"
@@ -162,19 +162,19 @@ printf '%s\n' "$TST_JSON" | grep -q '"ok":true'
 printf '%s\n' "$TST_JSON" | grep -q '"failed":0'
 $CLEAN_ENV "$STRATA" bench --json "$ROOT/examples/telemetry_engine.core" | grep -q '"ok": true'
 
-echo "[4/21] verify [--json] (W^X zero RWX + reproducible SHA-256)"
+echo "[4/22] verify [--json] (W^X zero RWX + reproducible SHA-256)"
 VER_JSON="$($CLEAN_ENV "$STRATA" verify --json "$ROOT/examples/hello.core")"
 printf '%s\n' "$VER_JSON" | grep -q '"passed": true'
 printf '%s\n' "$VER_JSON" | grep -q '"rwx_segments": 0'
 printf '%s\n' "$VER_JSON" | grep -q '"reproducible": {"passed": true'
 
-echo "[5/21] new [--json], project [--json], clean"
+echo "[5/22] new [--json], project [--json], clean"
 $CLEAN_ENV "$STRATA" new "$TMP/proj" --json | grep -q '"engine":"native"'
 (cd "$TMP/proj" && $CLEAN_ENV "$STRATA" project --json | grep -q '"name":"proj"')
 (cd "$TMP/proj" && $CLEAN_ENV "$STRATA" build && [ -x build/proj ])
 (cd "$TMP/proj" && $CLEAN_ENV "$STRATA" clean)
 
-echo "[6/21] path + git fetch [--json] + --dep build/run"
+echo "[6/22] path + git fetch [--json] + --dep build/run"
 mkdir -p "$TMP/mylib" "$TMP/depapp"
 printf 'pub fn triple(x: i64) -> i64 { return x * 3 }\n' > "$TMP/mylib/lib.core"
 printf '[project]\nname = "depapp"\nentry = "main.core"\n\n[dependencies]\nmylib = { path = "../mylib" }\n' > "$TMP/depapp/strata.toml"
@@ -192,11 +192,11 @@ printf 'import glib\nprint(glib.seven() * 6)\n' > "$TMP/gapp/main.core"
 (cd "$TMP/gapp" && $CLEAN_ENV "$STRATA" fetch --json | grep -q '"source": "git"')
 [ "$(cd "$TMP/gapp" && $CLEAN_ENV "$STRATA" run)" = "42" ]
 
-echo "[7/21] doc [-o]"
+echo "[7/22] doc [-o]"
 $CLEAN_ENV "$STRATA" doc "$ROOT/examples/hello.core" -o "$TMP/doc.md"
 grep -q "hello.core" "$TMP/doc.md"
 
-echo "[8/21] debug"
+echo "[8/22] debug"
 printf 'fn add(a: i64, b: i64) -> i64 {\n  sum = a + b\n  return sum\n}\nx = 10\ny = add(x, 32)\nexit(y)\n' > "$TMP/dbg.core"
 set +e
 DBG_OUT="$(printf 'b 3\nc\nbt\np sum\nc\n' | $CLEAN_ENV "$STRATA" debug "$TMP/dbg.core")"
@@ -205,15 +205,15 @@ set -e
 [ "$DBG_RC" -eq 42 ]
 printf '%s\n' "$DBG_OUT" | grep -q "sum = 42"
 
-echo "[9/21] dev status --json"
+echo "[9/22] dev status --json"
 (cd "$TMP/proj" && $CLEAN_ENV "$STRATA" dev status --json | grep -q '"engine":"native"')
 
-echo "[10/21] Windows PE32+ cross-compile (--protect + MZ header)"
+echo "[10/22] Windows PE32+ cross-compile (--protect + MZ header)"
 $CLEAN_ENV "$STRATA" build --target windows-x86_64 --protect "$ROOT/examples/hello.core" -o "$TMP/hello_prot.exe"
 [ "$(dd if="$TMP/hello_prot.exe" bs=1 count=2 2>/dev/null)" = "MZ" ]
 ! grep -aFq "Hello, STRATA!" "$TMP/hello_prot.exe"
 
-echo "[11/21] SUEF v1 universal-x86_64: build --json, inspect, sign, verify-sig (incl. tamper check), exec"
+echo "[11/22] SUEF v1 universal-x86_64: build --json, inspect, sign, verify-sig (incl. tamper check), exec"
 UNIV_JSON="$($CLEAN_ENV "$STRATA" build --json --target universal-x86_64 "$ROOT/examples/hello.core" -o "$TMP/hello_univ.exe")"
 printf '%s\n' "$UNIV_JSON" | grep -q '"command":"build"'
 printf '%s\n' "$UNIV_JSON" | grep -q '"artifacts":'
@@ -229,12 +229,12 @@ TAMP_RC=$?
 set -e
 [ "$TAMP_RC" -ne 0 ]
 
-echo "[12/21] mutate --json (native build/strata-mutate)"
+echo "[12/22] mutate --json (native build/strata-mutate)"
 MUT_JSON="$($CLEAN_ENV "$STRATA" mutate --json "$ROOT/examples/ipc_demo.core")"
 printf '%s\n' "$MUT_JSON" | grep -q '"ok": true'
 printf '%s\n' "$MUT_JSON" | grep -q '"mutation_score": 100.0'
 
-echo "[13/21] tests/native_smoke.core + 14 E2E programs (tests/e2e/programs/*.core)"
+echo "[13/22] tests/native_smoke.core + 14 E2E programs (tests/e2e/programs/*.core)"
 $CLEAN_ENV "$STRATA" test "$ROOT/tests/native_smoke.core" | grep -q "PASS Core 4 guard and when expressions"
 check_e2e() {
     f="$1"; want_rc="$2"; want_out="${3:-}"
@@ -264,7 +264,7 @@ check_e2e table_simd.core   24
 check_e2e table_soa.core    24
 check_e2e vars_complex.core  7
 
-echo "[14/21] strata test --all (66 files, X/Y tests passed, deduplicated union cov, 0 untested std, gui_test) + --full + @tag/@skip/--filter"
+echo "[14/22] strata test --all (66 files, X/Y tests passed, deduplicated union cov, 0 untested std, gui_test) + --full + @tag/@skip/--filter"
 COV_ALL_OUT="$(cd "$ROOT" && $CLEAN_ENV "$STRATA" test --coverage --all)"
 printf '%s\n' "$COV_ALL_OUT" | grep -q "Summary: 66 passed, 0 failed (66 files, 156/156 tests passed, 2 skipped)"
 printf '%s\n' "$COV_ALL_OUT" | grep -q "Coverage: 4"
@@ -309,7 +309,7 @@ printf '%s\n' "$FULL_J" | grep -q '"missed":\["L3:else"\]'
 printf '%s\n' "$FULL_J" | grep -q '"survived": 1'
 printf '%s\n' "$FULL_J" | grep -q '"mutants_tested": 1'
 
-echo "[15/21] Experimental linux-arm64 (EM_AARCH64=183) W^X ELF64 + AAPCS64 fib + honest reject"
+echo "[15/22] Experimental linux-arm64 (EM_AARCH64=183) W^X ELF64 + AAPCS64 fib + honest reject"
 # 15) Experimental minimal linux-arm64 (EM_AARCH64=183) W^X ELF64 cross-emitter check
 # (Header, W^X segment flags, and A64 SVC/MOVZ/MOVK encodings only; no qemu-aarch64 in sandbox.)
 $CLEAN_ENV "$STRATA" build --target linux-arm64 "$ROOT/examples/hello.core" -o "$TMP/hello_arm64.elf" --json | grep -q '"target":"linux-arm64"'
@@ -331,7 +331,7 @@ od -An -tx1 -j68 -N1 "$TMP/arm64_fib.elf" | tr -d ' \n' | grep -qx '05'
 $CLEAN_ENV "$STRATA" features | grep -q '"linux_arm64_aapcs64_experimental": true'
 $CLEAN_ENV "$STRATA" features | grep -q '"repl_v2_jit_functions": true'
 
-echo "[16/21] Native W^X REPL v2 (JIT fns, recursion, multi-arg, div0 unwind, _)"
+echo "[16/22] Native W^X REPL v2 (JIT fns, recursion, multi-arg, div0 unwind, _)"
 # 16) Native W^X REPL v2 (persistent JIT functions, recursion, multi-arg order, loop/break/continue, print, div0 trap in fn)
 REPL_OUT="$(printf 'fn sub2(a, b) { return a - b }\nsub2(10, 3)\nfn fact(n) { if n <= 1 { return 1 }\n return n * fact(n - 1) }\nfact(6)\nfn bad(x) { return 10 / x }\nbad(0)\n_ + 1\n:fns\nexit\n' | $CLEAN_ENV "$ROOT/build/stratac" --repl)"
 printf '%s\n' "$REPL_OUT" | grep -q '=> 7 '
@@ -340,7 +340,7 @@ printf '%s\n' "$REPL_OUT" | grep -q 'repl: division by zero'
 printf '%s\n' "$REPL_OUT" | grep -q '=> 721 '
 printf '%s\n' "$REPL_OUT" | grep -q 'fact (1 args'
 
-echo "[17/21] Zero-heap fmt(...) + multi-pattern int/str match + std.wayland window helpers"
+echo "[17/22] Zero-heap fmt(...) + multi-pattern int/str match + std.wayland window helpers"
 # 17) Round 32-34: zero-heap fmt(dst, cap, "...{expr}...") + multi-pattern int/string match + std.wayland win_* helpers
 cat > "$TMP/r33_test.core" << 'R33EOF'
 import std.sys
@@ -398,7 +398,7 @@ exit(0)
 R34EOF
 $CLEAN_ENV "$STRATA" check "$TMP/r34_wl.core" >/dev/null
 
-echo "[18/21] Core 4 ergonomics: unwrap_or/unwrap_err/expect + slice == \"lit\" + flist/strlist/strbuf"
+echo "[18/22] Core 4 ergonomics: unwrap_or/unwrap_err/expect + slice == \"lit\" + flist/strlist/strbuf"
 cat > "$TMP/r37_erg.core" << 'R37EOF'
 fn maybe_val(ok: i64, v: i64) -> Result[i64, i64] {
     if ok == 1 { return Ok(v) }
@@ -442,7 +442,7 @@ set -e
 test "$R37_PRC" -eq 101
 test "$R37_PERR" = "PANIC: boom test"
 
-echo "[19/21] Core 5a ergonomics: slice_from_raw, strlist.get/strbuf.slice, for-in collections/text, scope arena"
+echo "[19/22] Core 5a ergonomics: slice_from_raw, strlist.get/strbuf.slice, for-in collections/text, scope arena"
 cat > "$TMP/r38_core5a.core" << 'R38EOF'
 import std.arena
 import std.list
@@ -549,7 +549,7 @@ R38EOF
 $CLEAN_ENV "$ROOT/build/stratac" "$TMP/r38_core5a.core" "$TMP/r38_core5a"
 $CLEAN_ENV "$TMP/r38_core5a"
 
-echo "[20/21] Core 5b ergonomics: static UFCS Level A (Point/Vec3 value-lowering) + top-level ? + scope/defer ?"
+echo "[20/22] Core 5b ergonomics: static UFCS Level A (Point/Vec3 value-lowering) + top-level ? + scope/defer ?"
 cat > "$TMP/r39_core5b.core" << 'R39EOF'
 import std.arena
 
@@ -639,7 +639,7 @@ $CLEAN_ENV "$TMP/r39_none"; R39_NONE_RC=$?
 set -e
 test "$R39_NONE_RC" -eq 1
 
-echo "[21/21] Round 41 hardening: break/continue scope unwind, UFCS []u8 ret, negative len clamp, strict method errors, features JSON"
+echo "[21/22] Round 41 hardening: break/continue scope unwind, UFCS []u8 ret, negative len clamp, strict method errors, features JSON"
 cat > "$TMP/r41_hard.core" << 'R41EOF'
 import std.arena
 import std.strbuf
@@ -737,4 +737,190 @@ printf '%s' "$FEAT_OUT" | grep -q '"std.flist"'
 printf '%s' "$FEAT_OUT" | grep -q '"std.strlist"'
 printf '%s' "$FEAT_OUT" | grep -q '"std.strbuf"'
 
-echo "PASS: all 21 zero-Python native test groups succeeded!"
+echo "[22/22] Round 45 ergonomics & safety: single-line struct, print/fmt interp, nominal handles, -g scope poison, slice-escape warnings"
+cat > "$TMP/r45_pos.core" << 'R45EOF'
+import std.arena
+import std.list
+import std.flist
+import std.strlist
+import std.strbuf
+import std.dict
+
+type UserId = i64
+type OrderId = i64
+
+struct Point { x: i64, y: i64 }
+struct Pair { a: i64, b: i64, }
+fn Point.sum(self: Point) -> i64 { return self.x + self.y }
+fn make_user(v: i64) -> UserId { return v }
+fn make_order(v: i64) -> OrderId { return v }
+fn take_mix(u: UserId, s: []u8, o: OrderId) -> i64 { return u + o + s.len }
+
+buf fbuf[128]
+var g_uid: UserId = 0
+
+fn main() {
+    p = Point(10, 25)
+    pr = Pair(3, 4)
+    print("pt={p.sum()} pair={pr.a + pr.b}")
+    a = arena.new(16384)
+    l = list.make(a, 16)
+    list.push(l, 7)
+    list.push(l, 11)
+    fl = flist.make(a, 16)
+    flist.push(fl, 1.5)
+    flist.push(fl, 2.25)
+    sl = strlist.make(a, 8, 256)
+    strlist.push(sl, "alpha")
+    strlist.push(sl, "beta")
+    strlist.push(sl, "a:b")
+    sb = strbuf.from_arena(a, 128)
+    strbuf.push_str(sb, "hello-sb")
+    d = dict.init(a, 16)
+    dict.put(d, list.count(l), 99)
+    print("fsum={flist.sum(fl)} item0={strlist.get(sl, 0)} sb={strbuf.slice(sb)}")
+    print("beta={strlist.contains(sl, \"beta\")} zzz={strlist.contains(sl, \"zzz\")} colon={strlist.contains(sl, \"a:b\")}")
+    print("json={\"k\":1}")
+    x = 5
+    print("cmp={x == 5}{x != 5}{x > 3}{x < 3}{x >= 5}{x <= 5}{x > 1 and x < 10}{x < 0 or x == 5}")
+    print("bit={12 & 10},{12 | 3},{12 ^ 5}")
+    n = fmt(fbuf.ptr, 128, "fmt:{strlist.get(sl, 1)}:{flist.count(fl)}")
+    print("flen={n} fstr={fbuf[0..n]}")
+    u = make_user(40)
+    o = make_order(2)
+    g_uid = u
+    print("mix={take_mix(g_uid, \"hi\", o)} zero={arena.is_valid(0)}")
+    arena.destroy(a)
+}
+main()
+R45EOF
+$CLEAN_ENV "$ROOT/build/stratac" "$TMP/r45_pos.core" "$TMP/r45_pos"
+$CLEAN_ENV "$TMP/r45_pos" > "$TMP/r45_pos.out"
+cat > "$TMP/r45_pos.exp" << 'R45EXPEOF'
+pt=35 pair=7
+fsum=3.750000 item0=alpha sb=hello-sb
+beta=1 zzz=0 colon=1
+json={"k":1}
+cmp=10101111
+bit=8,15,9
+flen=10 fstr=fmt:beta:2
+mix=44 zero=0
+R45EXPEOF
+diff -u "$TMP/r45_pos.exp" "$TMP/r45_pos.out"
+
+cat > "$TMP/r45_xm_a.core" << 'R45XAEOF'
+type Id = i64
+fn mk(v: i64) -> Id { return v }
+fn use_id(x: Id) -> i64 { return x }
+R45XAEOF
+cat > "$TMP/r45_xm_b.core" << 'R45XBEOF'
+type Id = i64
+fn mk(v: i64) -> Id { return v }
+R45XBEOF
+cat > "$TMP/r45_xm.core" << 'R45XMEOF'
+import r45_xm_a
+import r45_xm_b
+b = r45_xm_b.mk(2)
+r45_xm_a.use_id(b)
+R45XMEOF
+set +e
+R45_XM_ERR="$($CLEAN_ENV "$ROOT/build/stratac" "$TMP/r45_xm.core" "$TMP/r45_xm" 2>&1)"
+R45_XM_RC=$?
+set -e
+test "$R45_XM_RC" -ne 0
+printf '%s' "$R45_XM_ERR" | grep -q "expected r45_xm_a.Id, got r45_xm_b.Id"
+
+r45_reject() {
+    local code="$1"
+    local pat="$2"
+    printf '%s\n' "$code" > "$TMP/r45_neg.core"
+    set +e
+    local err
+    err="$($CLEAN_ENV "$ROOT/build/stratac" "$TMP/r45_neg.core" "$TMP/r45_neg" 2>&1)"
+    local rc=$?
+    set -e
+    test "$rc" -ne 0
+    printf '%s' "$err" | grep -q "$pat"
+}
+r45_reject 'import std.arena
+import std.list
+import std.dict
+a = arena.new(4096)
+d = dict.init(a, 8)
+list.push(d, 1)' "expected list.List, got dict.Dict"
+r45_reject 'import std.arena
+import std.list
+a = arena.new(4096)
+l = list.make(a, 8)
+scope l { x = 1 }' "scope requires an Arena handle, got list.List"
+r45_reject 'import std.arena
+import std.dict
+a = arena.new(4096)
+d = dict.init(a, 8)
+for x in list(d) { print(x) }' "for list(...) requires List handle, got dict.Dict"
+r45_reject 'type A = i64
+type B = i64
+fn mk_b() -> B { return 1 }
+fn bad() -> A { return mk_b() }' "expected A, got B"
+
+cat > "$TMP/r45_poison.core" << 'R45PEOF'
+import std.arena
+a = arena.new(4096)
+outer_p = arena.alloc(a, 16)
+for i in 0..16 { arena.wr8(outer_p + i, 0x42) }
+inner_p = 0
+scope a {
+    inner_p = arena.alloc(a, 16)
+    for i in 0..16 { arena.wr8(inner_p + i, 0x41) }
+}
+print("{arena.rd8(inner_p)},{arena.rd8(inner_p + 15)},{arena.rd8(outer_p)}")
+brk_p = 0
+for k in 0..3 {
+    scope a {
+        brk_p = arena.alloc(a, 8)
+        for j in 0..8 { arena.wr8(brk_p + j, 0x55) }
+        if k == 1 { break }
+    }
+}
+print("{arena.rd8(brk_p)},{arena.rd8(brk_p + 7)}")
+arena.destroy(a)
+R45PEOF
+$CLEAN_ENV "$STRATA" build -g "$TMP/r45_poison.core" -o "$TMP/r45_pdbg"
+$CLEAN_ENV "$TMP/r45_pdbg" > "$TMP/r45_pdbg.out"
+printf '221,221,66\n221,221\n' | diff -u - "$TMP/r45_pdbg.out"
+$CLEAN_ENV "$STRATA" build --release "$TMP/r45_poison.core" -o "$TMP/r45_prel"
+$CLEAN_ENV "$TMP/r45_prel" > "$TMP/r45_prel.out"
+printf '65,65,66\n85,85\n' | diff -u - "$TMP/r45_prel.out"
+
+cat > "$TMP/r45_esc.core" << 'R45EEOF'
+import std.arena
+import std.strlist
+fn bad_ret(a: arena.Arena) -> []u8 {
+    scope a {
+        sl = strlist.make(a, 4, 64)
+        strlist.push(sl, "temp")
+        s = strlist.get(sl, 0)
+        return s
+    }
+    return ""
+}
+fn bad_out(a: arena.Arena) -> i64 {
+    saved = "init"
+    scope a {
+        p = arena.alloc(a, 8)
+        arena.wr8(p, 65)
+        tmp = slice_from_raw(p, 1)
+        saved = tmp[0..1]
+    }
+    return saved.len
+}
+a = arena.new(4096)
+bad_out(a)
+bad_ret(a)
+arena.destroy(a)
+R45EEOF
+R45_ESC_ERR="$($CLEAN_ENV "$ROOT/build/stratac" "$TMP/r45_esc.core" "$TMP/r45_esc" 2>&1)"
+printf '%s' "$R45_ESC_ERR" | grep -q "warning: slice 's' backed by scope arena may dangle after return"
+printf '%s' "$R45_ESC_ERR" | grep -q "warning: slice 'saved' backed by scope arena escapes into outer variable"
+
+echo "PASS: all 22 zero-Python native test groups succeeded!"

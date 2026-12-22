@@ -6,12 +6,14 @@
 //!   +0=data_ptr, +8=len, +16=cap, +24=overflow (0/1)
 
 import std.arena
+
+type StrBuf = i64
 import std.fmt
 import std.sys
 
 /// Allocates header + backing buffer (`cap` bytes) inside arena `a`. Returns 0 on failure.
 @no_alloc
-fn from_arena(a: i64, cap: i64) -> i64 {
+fn from_arena(a: arena.Arena, cap: i64) -> StrBuf {
     if cap <= 0 or cap > 268435456 { return 0 }
     hdr = arena.alloc_zeroed(a, 32)
     if hdr == 0 { return 0 }
@@ -26,7 +28,7 @@ fn from_arena(a: i64, cap: i64) -> i64 {
 
 /// Initializes a caller-owned 32-byte header pointing to caller buffer `dst_ptr[0..cap]`.
 @no_alloc
-fn from_buf(hdr: i64, dst_ptr: i64, cap: i64) -> i64 {
+fn from_buf(hdr: i64, dst_ptr: i64, cap: i64) -> StrBuf {
     if hdr == 0 or dst_ptr == 0 or cap <= 0 { return 0 }
     arena.wr64(hdr, 0, dst_ptr)
     arena.wr64(hdr, 1, 0)
@@ -36,31 +38,31 @@ fn from_buf(hdr: i64, dst_ptr: i64, cap: i64) -> i64 {
 }
 
 @no_alloc
-fn ptr(sb: i64) -> i64 {
+fn ptr(sb: StrBuf) -> i64 {
     if sb <= 0 { return 0 }
     return arena.rd64(sb, 0)
 }
 
 @no_alloc
-fn len(sb: i64) -> i64 {
+fn len(sb: StrBuf) -> i64 {
     if sb <= 0 { return 0 }
     return arena.rd64(sb, 1)
 }
 
 @no_alloc
-fn cap(sb: i64) -> i64 {
+fn cap(sb: StrBuf) -> i64 {
     if sb <= 0 { return 0 }
     return arena.rd64(sb, 2)
 }
 
 @no_alloc
-fn overflow(sb: i64) -> i64 {
+fn overflow(sb: StrBuf) -> i64 {
     if sb <= 0 { return 1 }
     return arena.rd64(sb, 3)
 }
 
 @no_alloc
-fn clear(sb: i64) -> i64 {
+fn clear(sb: StrBuf) -> i64 {
     if sb <= 0 { return 0 }
     arena.wr64(sb, 1, 0)
     arena.wr64(sb, 3, 0)
@@ -68,7 +70,7 @@ fn clear(sb: i64) -> i64 {
 }
 
 @no_alloc
-fn push_byte(sb: i64, b: i64) -> i64 {
+fn push_byte(sb: StrBuf, b: i64) -> i64 {
     if sb <= 0 { return 0 }
     p = arena.rd64(sb, 1)
     c = arena.rd64(sb, 2)
@@ -82,7 +84,7 @@ fn push_byte(sb: i64, b: i64) -> i64 {
 }
 
 @no_alloc
-fn push_str(sb: i64, s: []u8) -> i64 {
+fn push_str(sb: StrBuf, s: []u8) -> i64 {
     if sb <= 0 { return 0 }
     p = arena.rd64(sb, 1)
     c = arena.rd64(sb, 2)
@@ -93,7 +95,7 @@ fn push_str(sb: i64, s: []u8) -> i64 {
 }
 
 @no_alloc
-fn push_cstr(sb: i64, src_ptr: i64) -> i64 {
+fn push_cstr(sb: StrBuf, src_ptr: i64) -> i64 {
     if sb <= 0 or src_ptr == 0 { return 0 }
     p = arena.rd64(sb, 1)
     c = arena.rd64(sb, 2)
@@ -104,7 +106,7 @@ fn push_cstr(sb: i64, src_ptr: i64) -> i64 {
 }
 
 @no_alloc
-fn push_i64(sb: i64, val: i64) -> i64 {
+fn push_i64(sb: StrBuf, val: i64) -> i64 {
     if sb <= 0 { return 0 }
     p = arena.rd64(sb, 1)
     c = arena.rd64(sb, 2)
@@ -115,11 +117,17 @@ fn push_i64(sb: i64, val: i64) -> i64 {
             need = 20
         } else {
             tmp = 0 - val
-            loop tmp >= 10 { need += 1; tmp = tmp / 10 }
+            loop tmp >= 10 {
+                need += 1
+                tmp = tmp / 10
+            }
         }
     } else {
         tmp = val
-        loop tmp >= 10 { need += 1; tmp = tmp / 10 }
+        loop tmp >= 10 {
+            need += 1
+            tmp = tmp / 10
+        }
     }
     if p + need >= c { arena.wr64(sb, 3, 1) }
     np = fmt.put_i64(arena.rd64(sb, 0), c, p, val)
@@ -128,7 +136,7 @@ fn push_i64(sb: i64, val: i64) -> i64 {
 }
 
 @no_alloc
-fn push_hex(sb: i64, val: i64) -> i64 {
+fn push_hex(sb: StrBuf, val: i64) -> i64 {
     if sb <= 0 { return 0 }
     p = arena.rd64(sb, 1)
     c = arena.rd64(sb, 2)
@@ -138,20 +146,20 @@ fn push_hex(sb: i64, val: i64) -> i64 {
 }
 
 @no_alloc
-fn push_line(sb: i64, s: []u8) -> i64 {
+fn push_line(sb: StrBuf, s: []u8) -> i64 {
     push_str(sb, s)
     return push_byte(sb, 10)
 }
 
 /// Returns the built contents as a zero-copy `[]u8` slice.
 @no_alloc
-fn slice(sb: i64) -> []u8 {
+fn slice(sb: StrBuf) -> []u8 {
     return slice_from_raw(ptr(sb), len(sb))
 }
 
 /// Null-terminates in place (reserving 1 byte inside `cap`) and returns the C-string pointer.
 @no_alloc
-fn cstr(sb: i64) -> i64 {
+fn cstr(sb: StrBuf) -> i64 {
     if sb <= 0 { return 0 }
     d = arena.rd64(sb, 0)
     c = arena.rd64(sb, 2)
@@ -162,7 +170,7 @@ fn cstr(sb: i64) -> i64 {
 }
 
 @no_alloc
-fn eq_str(sb: i64, s: []u8) -> i64 {
+fn eq_str(sb: StrBuf, s: []u8) -> i64 {
     if sb <= 0 { return 0 }
     n = arena.rd64(sb, 1)
     if n != s.len { return 0 }
@@ -174,7 +182,7 @@ fn eq_str(sb: i64, s: []u8) -> i64 {
 }
 
 @no_alloc
-fn write_fd(sb: i64, fd: i64) -> i64 {
+fn write_fd(sb: StrBuf, fd: i64) -> i64 {
     if sb <= 0 { return -1 }
     return sys.write(fd, arena.rd64(sb, 0), arena.rd64(sb, 1))
 }
