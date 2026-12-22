@@ -126,7 +126,9 @@ println!("{}", names.join(" "));
 **STRATA Core 4:**
 ```core
 nums = list.make(a, 8)
-list.push(nums, 30); list.push(nums, 10); list.push(nums, 20)
+list.push(nums, 30)
+list.push(nums, 10)
+list.push(nums, 20)
 list.sort(nums)
 slot = dict.next_slot(scores, -1)
 dsum = 0
@@ -139,7 +141,9 @@ loop slot >= 0 {
 **STRATA Core 5:**
 ```core
 nums = list.make(a, 8)
-list.push(nums, 30); list.push(nums, 10); list.push(nums, 20)
+list.push(nums, 30)
+list.push(nums, 10)
+list.push(nums, 20)
 list.sort(nums)
 nsum = 0
 for x in list(nums) { nsum = nsum + x }

@@ -8,6 +8,8 @@
 
 import std.arena
 
+type Dict = i64
+
 @pure
 @no_alloc
 fn _dict_pow2(n: i64) -> i64 {
@@ -32,7 +34,7 @@ fn _dict_hash(k: i64) -> i64 {
 /// Creates a new open-addressing `i64 -> i64` dictionary inside arena `a`.
 /// `min_cap` is rounded up to a power of two (minimum 8). Returns 0 on failure.
 @no_alloc
-fn init(a: i64, min_cap: i64) -> i64 {
+fn init(a: arena.Arena, min_cap: i64) -> Dict {
     if min_cap <= 0 or min_cap > 33554432 {
         return 0
     }
@@ -66,7 +68,7 @@ fn init(a: i64, min_cap: i64) -> i64 {
 /// Doubles bucket capacity, clears tombstones, and re-inserts all live entries inside the owning arena.
 /// Returns 1 on success, or 0 if allocation fails or handle is invalid.
 @no_alloc
-fn rehash(d: i64) -> i64 {
+fn rehash(d: Dict) -> i64 {
     if d <= 0 {
         return 0
     }
@@ -121,7 +123,7 @@ fn rehash(d: i64) -> i64 {
 
 /// Returns number of live key-value pairs stored in `d`.
 @no_alloc
-fn entries(d: i64) -> i64 {
+fn entries(d: Dict) -> i64 {
     if d <= 0 {
         return 0
     }
@@ -130,7 +132,7 @@ fn entries(d: i64) -> i64 {
 
 /// Returns total bucket capacity of `d`.
 @no_alloc
-fn buckets(d: i64) -> i64 {
+fn buckets(d: Dict) -> i64 {
     if d <= 0 {
         return 0
     }
@@ -140,7 +142,7 @@ fn buckets(d: i64) -> i64 {
 /// Inserts or overwrites `key -> val`, auto-rehashing at >=70% load or when full.
 /// Returns 1 on success, or 0 if invalid or arena exhausted during rehash.
 @no_alloc
-fn put(d: i64, key: i64, val: i64) -> i64 {
+fn put(d: Dict, key: i64, val: i64) -> i64 {
     if d <= 0 {
         return 0
     }
@@ -196,7 +198,7 @@ fn put(d: i64, key: i64, val: i64) -> i64 {
 
 /// Looks up `key` in `d`. Returns its value, or `fallback` if absent.
 @no_alloc
-fn fetch(d: i64, key: i64, fallback: i64) -> i64 {
+fn fetch(d: Dict, key: i64, fallback: i64) -> i64 {
     if d <= 0 {
         return fallback
     }
@@ -223,7 +225,7 @@ fn fetch(d: i64, key: i64, fallback: i64) -> i64 {
 
 /// Returns 1 if `key` is present in `d`, else 0.
 @no_alloc
-fn contains_key(d: i64, key: i64) -> i64 {
+fn contains_key(d: Dict, key: i64) -> i64 {
     if d <= 0 {
         return 0
     }
@@ -249,7 +251,7 @@ fn contains_key(d: i64, key: i64) -> i64 {
 
 /// Deletes `key` (tombstone). Returns 1 if removed, else 0.
 @no_alloc
-fn remove(d: i64, key: i64) -> i64 {
+fn remove(d: Dict, key: i64) -> i64 {
     if d <= 0 {
         return 0
     }
@@ -277,7 +279,7 @@ fn remove(d: i64, key: i64) -> i64 {
 
 /// Clears all entries and tombstones in O(cap) without freeing backing storage.
 @no_alloc
-fn wipe(d: i64) -> i64 {
+fn wipe(d: Dict) -> i64 {
     if d <= 0 {
         return 0
     }
@@ -294,7 +296,7 @@ fn wipe(d: i64) -> i64 {
 
 /// Returns the next occupied slot index strictly after `prev` (pass -1 to start), or -1 when done.
 @no_alloc
-fn next_slot(d: i64, prev: i64) -> i64 {
+fn next_slot(d: Dict, prev: i64) -> i64 {
     if d <= 0 { return -1 }
     states = arena.rd64(d, 2)
     c = arena.rd64(d, 3)
@@ -309,7 +311,7 @@ fn next_slot(d: i64, prev: i64) -> i64 {
 
 /// Returns the key stored at occupied slot `slot` (0 if out of range or not occupied).
 @no_alloc
-fn slot_key(d: i64, slot: i64) -> i64 {
+fn slot_key(d: Dict, slot: i64) -> i64 {
     if d <= 0 or slot < 0 or slot >= arena.rd64(d, 3) { return 0 }
     if arena.rd64(arena.rd64(d, 2), slot) != 1 { return 0 }
     return arena.rd64(arena.rd64(d, 0), slot)
@@ -317,7 +319,7 @@ fn slot_key(d: i64, slot: i64) -> i64 {
 
 /// Returns the value stored at occupied slot `slot` (0 if out of range or not occupied).
 @no_alloc
-fn slot_val(d: i64, slot: i64) -> i64 {
+fn slot_val(d: Dict, slot: i64) -> i64 {
     if d <= 0 or slot < 0 or slot >= arena.rd64(d, 3) { return 0 }
     if arena.rd64(arena.rd64(d, 2), slot) != 1 { return 0 }
     return arena.rd64(arena.rd64(d, 1), slot)

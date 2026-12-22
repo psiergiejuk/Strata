@@ -7,12 +7,14 @@
 //!   meta (cap*16 B): pairs of i64 (byte_off, byte_len)
 
 import std.arena
+
+type StrList = i64
 import std.sys
 
 /// Creates a string list with room for `max_items` entries and `data_cap` total bytes.
 /// Returns handle (`i64`) or 0 on allocation failure.
 @no_alloc
-fn make(a: i64, max_items: i64, data_cap: i64) -> i64 {
+fn make(a: arena.Arena, max_items: i64, data_cap: i64) -> StrList {
     if max_items <= 0 or data_cap <= 0 or max_items > 16777216 or data_cap > 268435456 {
         return 0
     }
@@ -32,32 +34,32 @@ fn make(a: i64, max_items: i64, data_cap: i64) -> i64 {
 }
 
 @no_alloc
-fn count(l: i64) -> i64 {
+fn count(l: StrList) -> i64 {
     if l <= 0 { return 0 }
     return arena.rd64(l, 2)
 }
 
 @no_alloc
-fn max_len(l: i64) -> i64 {
+fn max_len(l: StrList) -> i64 {
     if l <= 0 { return 0 }
     return arena.rd64(l, 3)
 }
 
 @no_alloc
-fn empty(l: i64) -> i64 {
+fn empty(l: StrList) -> i64 {
     if l <= 0 or arena.rd64(l, 2) == 0 { return 1 }
     return 0
 }
 
 @no_alloc
-fn used_bytes(l: i64) -> i64 {
+fn used_bytes(l: StrList) -> i64 {
     if l <= 0 { return 0 }
     return arena.rd64(l, 4)
 }
 
 /// Appends string slice `s`. Returns 1 on success, 0 if item/byte capacity exceeded.
 @no_alloc
-fn push(l: i64, s: []u8) -> i64 {
+fn push(l: StrList, s: []u8) -> i64 {
     if l <= 0 { return 0 }
     n = arena.rd64(l, 2)
     cap = arena.rd64(l, 3)
@@ -78,7 +80,7 @@ fn push(l: i64, s: []u8) -> i64 {
 
 /// Returns raw byte pointer of item `idx` (0 if out of bounds).
 @no_alloc
-fn get_ptr(l: i64, idx: i64) -> i64 {
+fn get_ptr(l: StrList, idx: i64) -> i64 {
     if l <= 0 { return 0 }
     if idx < 0 or idx >= arena.rd64(l, 2) { return 0 }
     off = arena.rd64(arena.rd64(l, 0), idx * 2)
@@ -87,7 +89,7 @@ fn get_ptr(l: i64, idx: i64) -> i64 {
 
 /// Returns byte length of item `idx` (0 if out of bounds).
 @no_alloc
-fn get_len(l: i64, idx: i64) -> i64 {
+fn get_len(l: StrList, idx: i64) -> i64 {
     if l <= 0 { return 0 }
     if idx < 0 or idx >= arena.rd64(l, 2) { return 0 }
     return arena.rd64(arena.rd64(l, 0), idx * 2 + 1)
@@ -95,13 +97,13 @@ fn get_len(l: i64, idx: i64) -> i64 {
 
 /// Returns item `idx` as a zero-copy `[]u8` slice (empty slice if out of bounds).
 @no_alloc
-fn get(l: i64, idx: i64) -> []u8 {
+fn get(l: StrList, idx: i64) -> []u8 {
     return slice_from_raw(get_ptr(l, idx), get_len(l, idx))
 }
 
 /// Returns 1 if item `idx` equals `s`, else 0.
 @no_alloc
-fn get_eq(l: i64, idx: i64, s: []u8) -> i64 {
+fn get_eq(l: StrList, idx: i64, s: []u8) -> i64 {
     if l <= 0 or idx < 0 or idx >= arena.rd64(l, 2) { return 0 }
     blen = get_len(l, idx)
     if blen != s.len { return 0 }
@@ -114,7 +116,7 @@ fn get_eq(l: i64, idx: i64, s: []u8) -> i64 {
 
 /// Copies item `idx` into caller buffer `dst[0..cap]`, null-terminating when `cap > 0`.
 @no_alloc
-fn copy_out(l: i64, idx: i64, dst: i64, cap: i64) -> i64 {
+fn copy_out(l: StrList, idx: i64, dst: i64, cap: i64) -> i64 {
     if l <= 0 or dst == 0 or cap <= 0 or idx < 0 or idx >= arena.rd64(l, 2) { return 0 }
     ptr = get_ptr(l, idx)
     n = get_len(l, idx)
@@ -128,14 +130,14 @@ fn copy_out(l: i64, idx: i64, dst: i64, cap: i64) -> i64 {
 
 /// Writes item `idx` directly to file descriptor `fd` without copying.
 @no_alloc
-fn write_fd(l: i64, idx: i64, fd: i64) -> i64 {
+fn write_fd(l: StrList, idx: i64, fd: i64) -> i64 {
     if l <= 0 or idx < 0 or idx >= arena.rd64(l, 2) { return -1 }
     return sys.write(fd, get_ptr(l, idx), get_len(l, idx))
 }
 
 /// Returns the first index matching `s`, or -1 if not found.
 @no_alloc
-fn find(l: i64, s: []u8) -> i64 {
+fn find(l: StrList, s: []u8) -> i64 {
     if l <= 0 { return -1 }
     n = arena.rd64(l, 2)
     i = 0
@@ -147,13 +149,13 @@ fn find(l: i64, s: []u8) -> i64 {
 }
 
 @no_alloc
-fn contains(l: i64, s: []u8) -> i64 {
+fn contains(l: StrList, s: []u8) -> i64 {
     if find(l, s) >= 0 { return 1 }
     return 0
 }
 
 @no_alloc
-fn clear(l: i64) -> i64 {
+fn clear(l: StrList) -> i64 {
     if l <= 0 { return 0 }
     arena.wr64(l, 2, 0)
     arena.wr64(l, 4, 0)

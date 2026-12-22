@@ -11,10 +11,12 @@
 
 import std.atomic
 
+type Arena = i64
+
 /// Allocates a new bump arena with at least `capacity` usable bytes (page-aligned).
 /// Returns arena handle (`i64` base address), or 0 on invalid size / allocation failure.
 @must_close
-fn new(capacity: i64) -> i64 {
+fn new(capacity: i64) -> Arena {
     if capacity <= 0 or capacity > 1073741824 {
         return 0
     }
@@ -33,7 +35,7 @@ fn new(capacity: i64) -> i64 {
 
 /// Returns 1 if `a` points to a valid live STRATA arena, else 0.
 @no_alloc
-fn is_valid(a: i64) -> i64 {
+fn is_valid(a: Arena) -> i64 {
     if a <= 0 {
         return 0
     }
@@ -45,7 +47,7 @@ fn is_valid(a: i64) -> i64 {
 
 /// Releases the arena virtual memory mapping in O(1) (clears magic first).
 @no_alloc
-fn destroy(a: i64) -> i64 {
+fn destroy(a: Arena) -> i64 {
     if is_valid(a) == 0 {
         return 0
     }
@@ -56,7 +58,7 @@ fn destroy(a: i64) -> i64 {
 
 /// Returns usable payload capacity of `a` in bytes, or 0 if invalid.
 @no_alloc
-fn cap(a: i64) -> i64 {
+fn cap(a: Arena) -> i64 {
     if is_valid(a) == 0 {
         return 0
     }
@@ -65,7 +67,7 @@ fn cap(a: i64) -> i64 {
 
 /// Returns number of bytes currently allocated in `a`.
 @no_alloc
-fn used(a: i64) -> i64 {
+fn used(a: Arena) -> i64 {
     if is_valid(a) == 0 {
         return 0
     }
@@ -74,7 +76,7 @@ fn used(a: i64) -> i64 {
 
 /// Returns number of bytes still available in `a`.
 @no_alloc
-fn remaining(a: i64) -> i64 {
+fn remaining(a: Arena) -> i64 {
     if is_valid(a) == 0 {
         return 0
     }
@@ -83,7 +85,7 @@ fn remaining(a: i64) -> i64 {
 
 /// Saves the current arena bump cursor for scoped rollback via `reset_to`.
 @no_alloc
-fn mark(a: i64) -> i64 {
+fn mark(a: Arena) -> i64 {
     if is_valid(a) == 0 {
         return -1
     }
@@ -92,7 +94,7 @@ fn mark(a: i64) -> i64 {
 
 /// Rolls the arena cursor back to `saved_mark` in O(1). Returns 1 on success, else 0.
 @no_alloc
-fn reset_to(a: i64, saved_mark: i64) -> i64 {
+fn reset_to(a: Arena, saved_mark: i64) -> i64 {
     if is_valid(a) == 0 {
         return 0
     }
@@ -106,7 +108,7 @@ fn reset_to(a: i64, saved_mark: i64) -> i64 {
 
 /// Resets the entire arena in O(1) without unmapping memory.
 @no_alloc
-fn reset(a: i64) -> i64 {
+fn reset(a: Arena) -> i64 {
     if is_valid(a) == 0 {
         return 0
     }
@@ -117,7 +119,7 @@ fn reset(a: i64) -> i64 {
 /// Bump-allocates `size` bytes (rounded up to 8-byte alignment).
 /// Returns raw pointer, or 0 if out of capacity / invalid input (no hidden malloc).
 @no_alloc
-fn alloc(a: i64, size: i64) -> i64 {
+fn alloc(a: Arena, size: i64) -> i64 {
     if is_valid(a) == 0 or size <= 0 or size > 1073741824 {
         return 0
     }
@@ -133,7 +135,7 @@ fn alloc(a: i64, size: i64) -> i64 {
 
 /// Bump-allocates `size` bytes (8-byte aligned) and zeroes all words.
 @no_alloc
-fn alloc_zeroed(a: i64, size: i64) -> i64 {
+fn alloc_zeroed(a: Arena, size: i64) -> i64 {
     ptr = alloc(a, size)
     if ptr == 0 {
         return 0

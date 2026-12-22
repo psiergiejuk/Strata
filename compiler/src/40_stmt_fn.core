@@ -21,9 +21,28 @@ fn emit_scope_restore(a_slot: i64, m_slot: i64) {
     emit_hu32("488B8D", 0 - m_slot * 8)
     emit_hex("4883F900")
     p_bad2 = emit_jcc(0x8C)
-    # cmp rcx, [rax + 16]; jg L_done; mov [rax + 16], rcx
+    # cmp rcx, [rax + 16]; jg L_done
     emit_hex("483B4810")
     p_bad3 = emit_jcc(0x8F)
+    if g_bounds_chk == 1 {
+        # Poison freed arena payload bytes [rax + 32 + saved_mark .. rax + 32 + cur) with 0xDD
+        # mov r8, [rax + 16]; sub r8, rcx; jle L_no_poison
+        emit_hex("4C8B40104929C8")
+        p_np1 = emit_jcc(0x8E)
+        # mov r9, [rax + 8]; sub r9, rcx; jle L_no_poison
+        emit_hex("4C8B48084929C9")
+        p_np2 = emit_jcc(0x8E)
+        # cmp r8, r9; jle L_ok_len; mov r8, r9
+        emit_hex("4D39C8")
+        p_okl = emit_jcc(0x8E)
+        emit_hex("4D89C8")
+        patch_rel32(p_okl, g_code_len)
+        # push rax; push rcx; lea rdi, [rax + rcx + 32]; mov rcx, r8; mov al, 0xDD; cld; rep stosb; pop rcx; pop rax
+        emit_hex("5051488D7C08204C89C1B0DDFCF3AA5958")
+        patch_rel32(p_np1, g_code_len)
+        patch_rel32(p_np2, g_code_len)
+    }
+    # mov [rax + 16], rcx
     emit_hex("48894810")
     patch_rel32(p_bad1, g_code_len)
     patch_rel32(p_bad2, g_code_len)
@@ -54,7 +73,22 @@ fn parse_scope() {
     # scope arena_expr { body }
     s_idx = g_tok_i
     adv()
+    sc_aidx = g_tok_i
     parse_expr()
+    if g_expr_nt_p1 > 0 and ntype_is_name(g_expr_nt_p1, "Arena") == 0 {
+        if g_emit_suef == 0 {
+            diag_begin(sc_aidx)
+            file_write(2, "scope requires an Arena handle, got ")
+            ntype_write_name(g_expr_nt_p1)
+            file_write(2, "\n")
+            diag_end()
+        } else if g_err_cnt == 0 {
+            diag_compute_loc(tok.start[sc_aidx])
+            g_diag_first_line = g_dl_line
+            g_diag_first_col = g_dl_col
+        }
+        g_err_cnt += 1
+    }
     a_slot = (g_var_cnt - g_var_base) + 1
     alloc_anon_slots(2)
     m_slot = a_slot + 1
@@ -611,6 +645,82 @@ fn parse_match_stmt() {
     }
 }
 
+fn parse_type_decl() {
+    # type Name = i64  (zero-cost nominal handle type)
+    adv()
+    nidx = g_tok_i
+    if tok.kind[nidx] != 1 {
+        if g_emit_suef == 0 {
+            diag_begin(nidx)
+            file_write(2, "expected type name in type declaration\n")
+            diag_end()
+        }
+        g_err_cnt += 1
+        return
+    }
+    ns = tok.start[nidx]
+    nl = tok.length[nidx]
+    g_tok_i = nidx + 1
+    eat_req(6)
+    if peek_kind() == 1 {
+        if tok_is(tok.start[g_tok_i], tok.length[g_tok_i], "i64") == 0 {
+            if g_emit_suef == 0 {
+                diag_begin(g_tok_i)
+                file_write(2, "type alias currently supports only '= i64' nominal handles\n")
+                diag_end()
+            }
+            g_err_cnt += 1
+        }
+        adv()
+    } else {
+        if g_emit_suef == 0 {
+            diag_begin(g_tok_i)
+            file_write(2, "expected 'i64' after '='\n")
+            diag_end()
+        }
+        g_err_cnt += 1
+    }
+    if find_ntype_local(ns, nl) == 0 and g_ntype_cnt < 128 {
+        id = g_ntype_cnt
+        ntypes.name_s[id] = ns
+        ntypes.name_l[id] = nl
+        ntypes.mod_id[id] = g_cur_mod
+        g_ntype_cnt = id + 1
+    }
+}
+
+fn check_for_handle_nt(aidx: i64, want: []u8, ctx: []u8) {
+    if g_expr_nt_p1 > 0 and ntype_is_name(g_expr_nt_p1, want) == 0 {
+        if g_emit_suef == 0 {
+            diag_begin(aidx)
+            file_write(2, "for ")
+            file_write(2, ctx)
+            file_write(2, " requires ")
+            file_write(2, want)
+            file_write(2, " handle, got ")
+            ntype_write_name(g_expr_nt_p1)
+            file_write(2, "\n")
+            diag_end()
+        } else if g_err_cnt == 0 {
+            diag_compute_loc(tok.start[aidx])
+            g_diag_first_line = g_dl_line
+            g_diag_first_col = g_dl_col
+        }
+        g_err_cnt += 1
+    }
+}
+
+fn emit_slice_escape_warn(tok_idx: i64, name_s: i64, name_l: i64, msg: []u8) {
+    if g_emit_suef == 0 {
+        diag_compute_loc(tok.start[tok_idx])
+        file_write(2, "warning: slice '")
+        diag_span(name_s, name_l)
+        file_write(2, "' ")
+        file_write(2, msg)
+        file_write(2, "\n")
+    }
+}
+
 fn parse_struct_decl() {
     adv()
     nidx = g_tok_i
@@ -629,6 +739,7 @@ fn parse_struct_decl() {
         sfields.length[f_base + f_cnt] = tok.length[fidx]
         f_cnt += 1
         g_tok_i = fidx + 3
+        if peek_kind() == 15 { adv() }
     }
     eat(14)
     g_sfield_cnt = f_base + f_cnt
@@ -912,6 +1023,8 @@ fn emit_bind_slicevar(vs: i64, vl: i64) -> i64 {
         slicevars.start[slid] = vs
         slicevars.length[slid] = vl
         slicevars.ptr_slot[slid] = sl
+        slicevars.scope_dep[slid] = 0
+        slicevars.from_scope[slid] = 0
         g_slvar_cnt = slid + 1
     }
     return sl
@@ -977,7 +1090,9 @@ fn parse_for() {
         kind_idx = vidx + 4
         if tok_is(tok.start[in_idx], tok.length[in_idx], "in") == 1 and tok_is(tok.start[kind_idx], tok.length[kind_idx], "dict") == 1 and tok.kind[kind_idx + 1] == 4 {
             g_tok_i = kind_idx + 2
+            d_aidx = g_tok_i
             parse_expr()
+            check_for_handle_nt(d_aidx, "Dict", "dict(...)")
             eat(5)
             k_slot = find_or_add_var(vs, vl)
             v_slot = find_or_add_var(v2s, v2l)
@@ -1046,7 +1161,13 @@ fn parse_for() {
         if tok_is(ks, kl, "split") == 1 { is_list_it = 5 }
         if is_list_it == 1 or is_list_it == 2 {
             g_tok_i = k_idx + 2
+            l_aidx = g_tok_i
             parse_expr()
+            if is_list_it == 1 {
+                check_for_handle_nt(l_aidx, "List", "list(...)")
+            } else {
+                check_for_handle_nt(l_aidx, "FList", "flist(...)")
+            }
             eat(5)
             x_slot = find_or_add_var(vs, vl)
             if is_list_it == 2 { mark_fvar(vs, vl) }
@@ -1087,7 +1208,9 @@ fn parse_for() {
         }
         if is_list_it == 3 {
             g_tok_i = k_idx + 2
+            sl_aidx = g_tok_i
             parse_expr()
+            check_for_handle_nt(sl_aidx, "StrList", "strlist(...)")
             eat(5)
             sl_slot = emit_bind_slicevar(vs, vl)
             meta_s = (g_var_cnt - g_var_base) + 1
@@ -1590,6 +1713,7 @@ fn find_interp_end(s_start: i64, s_len: i64, pos: i64) -> i64 {
     # Extended path: {expr} interpolation (skip JSON/quoted/colon strings)
     j = pos + 1
     depth = 1
+    in_q = 0
     has_expr_tok = 0
     bad = 0
     # Check if starts with "if " (allow nested braces for if-expr)
@@ -1602,6 +1726,27 @@ fn find_interp_end(s_start: i64, s_len: i64, pos: i64) -> i64 {
     }
     loop j < s_len and depth > 0 {
         ch = src[s_start + j]
+        if ch == 92 and j + 1 < s_len {
+            nxt = src[s_start + j + 1]
+            if nxt == 34 or nxt == 39 {
+                if in_q == 0 {
+                    in_q = nxt
+                    has_expr_tok = 1
+                } else if in_q == nxt {
+                    in_q = 0
+                }
+                j += 2
+                continue
+            }
+            if in_q != 0 {
+                j += 2
+                continue
+            }
+        }
+        if in_q != 0 {
+            j += 1
+            continue
+        }
         if ch == 34 or ch == 39 {
             bad = 1
             break
@@ -1615,13 +1760,49 @@ fn find_interp_end(s_start: i64, s_len: i64, pos: i64) -> i64 {
         } else if ch == 125 {
             depth -= 1
             if depth == 0 { break }
-        } else if ch == 43 or ch == 45 or ch == 42 or ch == 47 or ch == 37 or ch == 40 or ch == 91 or ch == 46 {
+        } else if ch == 43 or ch == 45 or ch == 42 or ch == 47 or ch == 37 or ch == 40 or ch == 91 or ch == 46 or ch == 61 or ch == 33 or ch == 60 or ch == 62 or ch == 38 or ch == 124 or ch == 94 {
             has_expr_tok = 1
         }
         j += 1
     }
-    if depth == 0 and bad == 0 and has_expr_tok == 1 and j > pos + 2 { return j }
+    if depth == 0 and bad == 0 and in_q == 0 and has_expr_tok == 1 and j > pos + 2 { return j }
     return -1
+}
+
+fn lex_interp_expr(vs: i64, vl: i64) -> i64 {
+    saved_src_len = g_src_len
+    has_esc_q = 0
+    k = 0
+    loop k + 1 < vl {
+        if src[vs + k] == 92 and (src[vs + k + 1] == 34 or src[vs + k + 1] == 39) {
+            has_esc_q = 1
+            break
+        }
+        k += 1
+    }
+    if has_esc_q == 0 or saved_src_len + vl + 2 >= 524280 {
+        lex_range(vs, vs + vl)
+        push_tok(12, vs + vl, 0, 0)
+        return saved_src_len
+    }
+    out_p = saved_src_len
+    k = 0
+    loop k < vl {
+        c = src[vs + k]
+        if c == 92 and k + 1 < vl and (src[vs + k + 1] == 34 or src[vs + k + 1] == 39) {
+            src[out_p] = src[vs + k + 1]
+            out_p += 1
+            k += 2
+            continue
+        }
+        src[out_p] = c
+        out_p += 1
+        k += 1
+    }
+    g_src_len = out_p
+    lex_range(saved_src_len, out_p)
+    push_tok(12, out_p, 0, 0)
+    return saved_src_len
 }
 
 fn emit_fmt_copy_rsi_rcx(d_dst: i64, d_pos: i64, d_cap: i64) {
@@ -1753,11 +1934,18 @@ fn emit_fmt_to_buf() {
             } else {
                 old_tc = g_tok_cnt
                 old_ti = g_tok_i
-                lex_range(vs, vs + vl)
-                push_tok(12, vs + vl, 0, 0)
+                lex_interp_expr(vs, vl)
                 g_tok_i = old_tc
-                parse_expr()
-                emit_fmt_i64_to_buf(d_dst, d_pos, d_cap)
+                g_expr_is_f64 = 0
+                g_expr_is_slice = 0
+                g_expr_nt_p1 = 0
+                parse_cond()
+                if g_expr_is_slice == 1 {
+                    emit_hex("4889C64889D1")
+                    emit_fmt_copy_rsi_rcx(d_dst, d_pos, d_cap)
+                } else {
+                    emit_fmt_i64_to_buf(d_dst, d_pos, d_cap)
+                }
                 g_tok_cnt = old_tc
                 g_tok_i = old_ti
             }
@@ -1858,11 +2046,59 @@ fn emit_print_str(s_start: i64, s_len: i64) {
                 } else {
                     old_tc = g_tok_cnt
                     old_ti = g_tok_i
-                    lex_range(vs, vs + vl)
-                    push_tok(12, vs + vl, 0, 0)
+                    lex_interp_expr(vs, vl)
                     g_tok_i = old_tc
-                    parse_expr()
-                    emit_print_i64_nl(0)
+                    g_expr_is_f64 = 0
+                    g_expr_is_slice = 0
+                    g_expr_nt_p1 = 0
+                    if tok.kind[g_tok_i] == 1 and tok.kind[g_tok_i + 1] == 30 {
+                        ps_src = find_slicevar_slot(tok.start[g_tok_i], tok.length[g_tok_i])
+                        ps_bro = -1
+                        if ps_src < 0 { ps_bro = find_buf_ro_off(tok.start[g_tok_i], tok.length[g_tok_i]) }
+                        if ps_src >= 0 or ps_bro >= 0 {
+                            sc_p = g_tok_i + 2
+                            hr_p = 0
+                            loop tok.kind[sc_p] != 31 and tok.kind[sc_p] != 12 {
+                                if tok.kind[sc_p] == 35 {
+                                    hr_p = 1
+                                    break
+                                }
+                                sc_p += 1
+                            }
+                            if hr_p == 1 {
+                                g_tok_i = g_tok_i + 2
+                                parse_expr()
+                                emit_u8(0x50)
+                                eat(35)
+                                parse_expr()
+                                eat(31)
+                                # pop rcx (a); sub rax, rcx; mov rdx, rax (len)
+                                emit_hex("594829C84889C2")
+                                if ps_src >= 0 {
+                                    emit_hu32("488B85", 0 - ps_src * 8)
+                                } else {
+                                    emit_hex("488D05")
+                                    add_rw_reloc(ps_bro)
+                                    emit_hex("488B00")
+                                }
+                                emit_hex("4801C8")
+                                g_expr_is_slice = 1
+                            }
+                        }
+                    }
+                    if g_expr_is_slice == 0 {
+                        parse_cond()
+                    }
+                    if g_expr_is_slice == 1 {
+                        emit_hex("4889C6")
+                        emit_hu32("48C7C7", 1)
+                        emit_hu32("48C7C0", 1)
+                        emit_hex("0F05")
+                    } else if g_expr_is_f64 == 1 {
+                        emit_print_f64()
+                    } else {
+                        emit_print_i64_nl(0)
+                    }
                     g_tok_cnt = old_tc
                     g_tok_i = old_ti
                 }
@@ -2240,6 +2476,7 @@ fn parse_fn() {
         fns.ret_f64[fid] = 0
         fns.owner_sid_p1[fid] = owner_sid_p1
         fns.ret_sid_p1[fid] = 0
+        fns.ret_nt_p1[fid] = 0
         g_fn_cnt = fid + 1
     } else {
         g_clone_off = g_code_len
@@ -2257,9 +2494,11 @@ fn parse_fn() {
     saved_ret_sl = g_fn_ret_sl
     saved_in_fn = g_in_fn
     saved_ret_sid = g_fn_ret_sid_p1
+    saved_ret_nt = g_fn_ret_nt_p1
     saved_out_slot = g_fn_out_slot
     g_fn_ret_sl = 0
     g_fn_ret_sid_p1 = 0
+    g_fn_ret_nt_p1 = 0
     g_fn_out_slot = 0
     g_in_fn = 1
     g_var_base = saved_cnt
@@ -2268,6 +2507,7 @@ fn parse_fn() {
 
     eat_req(4)
     nparams = 0
+    l_idx = 0
     if peek_kind() != 5 {
         loop 1 == 1 {
             pidx = g_tok_i
@@ -2294,9 +2534,29 @@ fn parse_fn() {
                     slicevars.start[slid] = tok.start[pidx]
                     slicevars.length[slid] = tok.length[pidx]
                     slicevars.ptr_slot[slid] = pslot
+                    slicevars.scope_dep[slid] = 0
+                    slicevars.from_scope[slid] = 0
                     g_slvar_cnt = slid + 1
                     alloc_anon_slots(1)
                     nparams += 1
+                    g_tok_i += 4
+                } else if tok.kind[g_tok_i + 1] == 1 and tok.kind[g_tok_i + 2] == 29 and tok.kind[g_tok_i + 3] == 1 {
+                    # Qualified nominal handle parameter: a: arena.Arena
+                    pm_id = find_mod_id(tok.start[g_tok_i + 1], tok.length[g_tok_i + 1])
+                    p_nt = 0
+                    if pm_id >= 0 {
+                        p_nt = find_ntype_id(pm_id, tok.start[g_tok_i + 3], tok.length[g_tok_i + 3])
+                    }
+                    if p_nt > 0 {
+                        vars.nt_p1[g_var_base + pslot - 1] = p_nt
+                        if is_clone == 0 and g_fn_pt_cnt < 4096 {
+                            pti = g_fn_pt_cnt
+                            fn_pts.fid[pti] = fid
+                            fn_pts.p_idx[pti] = l_idx
+                            fn_pts.nt_p1[pti] = p_nt
+                            g_fn_pt_cnt = pti + 1
+                        }
+                    }
                     g_tok_i += 4
                 } else {
                     if tok.kind[g_tok_i + 1] == 1 {
@@ -2318,12 +2578,25 @@ fn parse_fn() {
                                     alloc_anon_slots(p_nf - 1)
                                     nparams += p_nf - 1
                                 }
+                            } else {
+                                p_nt2 = find_ntype_local(pt_s, pt_l)
+                                if p_nt2 > 0 {
+                                    vars.nt_p1[g_var_base + pslot - 1] = p_nt2
+                                    if is_clone == 0 and g_fn_pt_cnt < 4096 {
+                                        pti2 = g_fn_pt_cnt
+                                        fn_pts.fid[pti2] = fid
+                                        fn_pts.p_idx[pti2] = l_idx
+                                        fn_pts.nt_p1[pti2] = p_nt2
+                                        g_fn_pt_cnt = pti2 + 1
+                                    }
+                                }
                             }
                         }
                     }
                     g_tok_i += 2
                 }
             }
+            l_idx += 1
             if peek_kind() == 15 {
                 adv()
             } else {
@@ -2340,6 +2613,15 @@ fn parse_fn() {
                 g_fn_ret_sl = 1
                 if is_clone == 0 { fns.ret_slice[fid] = 1 }
             }
+        } else if peek_kind() == 1 and tok.kind[g_tok_i + 1] == 29 and tok.kind[g_tok_i + 2] == 1 {
+            rm_id = find_mod_id(tok.start[g_tok_i], tok.length[g_tok_i])
+            if rm_id >= 0 {
+                r_nt = find_ntype_id(rm_id, tok.start[g_tok_i + 2], tok.length[g_tok_i + 2])
+                if r_nt > 0 {
+                    g_fn_ret_nt_p1 = r_nt
+                    if is_clone == 0 { fns.ret_nt_p1[fid] = r_nt }
+                }
+            }
         } else if peek_kind() == 1 {
             rt_s = tok.start[g_tok_i]
             rt_l = tok.length[g_tok_i]
@@ -2352,6 +2634,12 @@ fn parse_fn() {
                     if is_clone == 0 { fns.ret_sid_p1[fid] = r_sid + 1 }
                     g_fn_out_slot = (g_var_cnt - g_var_base) + 1
                     alloc_anon_slots(1)
+                } else {
+                    r_nt2 = find_ntype_local(rt_s, rt_l)
+                    if r_nt2 > 0 {
+                        g_fn_ret_nt_p1 = r_nt2
+                        if is_clone == 0 { fns.ret_nt_p1[fid] = r_nt2 }
+                    }
                 }
             }
         }
@@ -2435,6 +2723,7 @@ fn parse_fn() {
     g_fn_ret_sl = saved_ret_sl
     g_in_fn = saved_in_fn
     g_fn_ret_sid_p1 = saved_ret_sid
+    g_fn_ret_nt_p1 = saved_ret_nt
     g_fn_out_slot = saved_out_slot
     g_is_clone = is_clone
     if is_clone == 0 { fns.tok_end[fid] = g_tok_i }
@@ -2750,6 +3039,10 @@ fn parse_stmt() -> i64 {
         g_const_cnt = cid + 1
         return 0
     }
+    if tok_is(s, l, "type") == 1 {
+        parse_type_decl()
+        return 0
+    }
     if tok_is(s, l, "struct") == 1 {
         parse_struct_decl()
         return 0
@@ -2948,8 +3241,12 @@ fn parse_stmt() -> i64 {
             } else if tok.kind[ridx] == 1 {
                 rk_next = tok.kind[ridx + 1]
                 if rk_next == 11 or rk_next == 14 or rk_next == 12 {
-                    src_sl2 = find_slicevar_slot(tok.start[ridx], tok.length[ridx])
-                    if src_sl2 >= 0 {
+                    src_sl2_i = find_slicevar_idx(tok.start[ridx], tok.length[ridx])
+                    if src_sl2_i >= 0 {
+                        if slicevars.from_scope[src_sl2_i] == 1 and slicevars.scope_dep[src_sl2_i] > g_scope_base {
+                            emit_slice_escape_warn(ridx, tok.start[ridx], tok.length[ridx], "backed by scope arena may dangle after return")
+                        }
+                        src_sl2 = slicevars.ptr_slot[src_sl2_i]
                         g_tok_i = ridx + 1
                         emit_hu32("488B85", 0 - src_sl2 * 8)
                         emit_hu32("488B95", 0 - (src_sl2 + 1) * 8)
@@ -3002,7 +3299,14 @@ fn parse_stmt() -> i64 {
             if peek_kind() == 11 or peek_kind() == 14 or peek_kind() == 12 {
                 emit_hu32("48C7C0", 0)
             } else {
+                ret_e_idx = g_tok_i
                 parse_expr()
+                if g_fn_ret_sl == 1 and g_expr_from_scope == 1 and g_scope_cnt > g_scope_base {
+                    emit_slice_escape_warn(ret_e_idx, tok.start[ret_e_idx], tok.length[ret_e_idx], "backed by scope arena may dangle after return")
+                }
+                if g_fn_ret_nt_p1 > 0 and g_expr_nt_p1 > 0 and g_expr_nt_p1 != g_fn_ret_nt_p1 {
+                    emit_nt_mismatch(ret_e_idx, g_fn_ret_nt_p1, g_expr_nt_p1, 0, 0)
+                }
             }
         }
         if g_defer_cnt > g_defer_base or g_scope_cnt > g_scope_base {
@@ -3433,6 +3737,8 @@ fn parse_stmt() -> i64 {
                 slicevars.start[slid] = s
                 slicevars.length[slid] = l
                 slicevars.ptr_slot[slid] = dst_slot
+                slicevars.scope_dep[slid] = 0
+                slicevars.from_scope[slid] = 0
                 g_slvar_cnt = slid + 1
             }
             # lea rax, [rip + ro_start]; mov [rbp - dst_slot*8], rax
@@ -3448,8 +3754,11 @@ fn parse_stmt() -> i64 {
         }
         # Sub-slice: sub = s[a..b]
         if tok.kind[rhs_idx] == 1 and tok.kind[rhs_idx + 1] == 30 {
-            src_sl = find_slicevar_slot(tok.start[rhs_idx], tok.length[rhs_idx])
-            if src_sl >= 0 {
+            src_sl_i = find_slicevar_idx(tok.start[rhs_idx], tok.length[rhs_idx])
+            if src_sl_i >= 0 {
+                src_sl = slicevars.ptr_slot[src_sl_i]
+                src_from = slicevars.from_scope[src_sl_i]
+                src_dep = slicevars.scope_dep[src_sl_i]
                 scan = rhs_idx + 2
                 has_range = 0
                 loop tok.kind[scan] != 31 and tok.kind[scan] != 11 and tok.kind[scan] != 12 {
@@ -3466,15 +3775,26 @@ fn parse_stmt() -> i64 {
                     eat(35)
                     parse_expr()
                     eat(31)
-                    dst_slot = find_slicevar_slot(s, l)
-                    if dst_slot < 0 {
+                    dst_sl_i = find_slicevar_idx(s, l)
+                    if dst_sl_i < 0 {
                         dst_slot = (g_var_cnt - g_var_base) + 1
                         alloc_anon_slots(2)
                         slid = g_slvar_cnt
                         slicevars.start[slid] = s
                         slicevars.length[slid] = l
                         slicevars.ptr_slot[slid] = dst_slot
+                        slicevars.scope_dep[slid] = src_dep
+                        slicevars.from_scope[slid] = src_from
                         g_slvar_cnt = slid + 1
+                    } else {
+                        dst_slot = slicevars.ptr_slot[dst_sl_i]
+                        if src_from == 1 and src_dep > slicevars.scope_dep[dst_sl_i] {
+                            emit_slice_escape_warn(idx, s, l, "backed by scope arena escapes into outer variable")
+                        }
+                        slicevars.from_scope[dst_sl_i] = src_from
+                        if src_from == 1 {
+                            slicevars.scope_dep[dst_sl_i] = src_dep
+                        }
                     }
                     # pop rcx (a); sub rax, rcx (b - a); store len; load src_ptr; add rax, rcx; store ptr
                     emit_hu32("594829C8488985", 0 - (dst_slot + 1) * 8)
@@ -3510,6 +3830,8 @@ fn parse_stmt() -> i64 {
                         slicevars.start[slid] = s
                         slicevars.length[slid] = l
                         slicevars.ptr_slot[slid] = dst_slot
+                        slicevars.scope_dep[slid] = 0
+                        slicevars.from_scope[slid] = 0
                         g_slvar_cnt = slid + 1
                     }
                     # pop rcx (a); sub rax, rcx (b - a); store len; lea rax, [rip+bro_sl]; mov rax, [rax]; add rax, rcx; store ptr
@@ -3534,6 +3856,8 @@ fn parse_stmt() -> i64 {
                     slicevars.start[slid] = s
                     slicevars.length[slid] = l
                     slicevars.ptr_slot[slid] = dst_slot
+                    slicevars.scope_dep[slid] = 0
+                    slicevars.from_scope[slid] = 0
                     g_slvar_cnt = slid + 1
                 }
                 # Store ptr (rax) -> [rbp - dst_slot*8]
@@ -3651,26 +3975,40 @@ fn parse_stmt() -> i64 {
         if is_sl_call == 1 {
             g_tok_i = idx + 2
             parse_expr()
-            dst_slot = find_slicevar_slot(s, l)
-            if dst_slot < 0 {
+            dst_sl_i = find_slicevar_idx(s, l)
+            if dst_sl_i < 0 {
                 dst_slot = (g_var_cnt - g_var_base) + 1
                 alloc_anon_slots(2)
                 slid = g_slvar_cnt
                 slicevars.start[slid] = s
                 slicevars.length[slid] = l
                 slicevars.ptr_slot[slid] = dst_slot
+                slicevars.scope_dep[slid] = g_scope_cnt
+                slicevars.from_scope[slid] = g_expr_from_scope
                 g_slvar_cnt = slid + 1
+            } else {
+                dst_slot = slicevars.ptr_slot[dst_sl_i]
+                if g_expr_from_scope == 1 and g_scope_cnt > slicevars.scope_dep[dst_sl_i] {
+                    emit_slice_escape_warn(idx, s, l, "backed by scope arena escapes into outer variable")
+                }
+                slicevars.from_scope[dst_sl_i] = g_expr_from_scope
+                if g_expr_from_scope == 1 {
+                    slicevars.scope_dep[dst_sl_i] = g_scope_cnt
+                }
             }
             emit_hu32("488985", 0 - dst_slot * 8)
             emit_hu32("488995", 0 - (dst_slot + 1) * 8)
             return 0
         }
         if find_var_slot(s, l) < 0 and find_gvar_rw(s, l) >= 0 {
-            grw_s = find_gvar_rw(s, l)
+            gi_a = find_gvar_idx(s, l)
             g_tok_i = idx + 2
             parse_expr()
+            if gvars.nt_p1[gi_a] > 0 and g_expr_nt_p1 > 0 and g_expr_nt_p1 != gvars.nt_p1[gi_a] {
+                emit_nt_mismatch(idx, gvars.nt_p1[gi_a], g_expr_nt_p1, 0, 0)
+            }
             emit_hex("488D0D")
-            add_rw_reloc(grw_s)
+            add_rw_reloc(gvars.rw_off[gi_a])
             emit_hex("488901")
             return 0
         }
@@ -3681,6 +4019,12 @@ fn parse_stmt() -> i64 {
             mark_fvar(s, l)
         } else if find_fvar_idx(s, l) >= 0 {
             emit_hex("F2480F2AC066480F7EC0")
+        }
+        v_idx = g_var_base + slot - 1
+        if vars.nt_p1[v_idx] > 0 and g_expr_nt_p1 > 0 and g_expr_nt_p1 != vars.nt_p1[v_idx] {
+            emit_nt_mismatch(idx, vars.nt_p1[v_idx], g_expr_nt_p1, 0, 0)
+        } else if g_expr_nt_p1 > 0 {
+            vars.nt_p1[v_idx] = g_expr_nt_p1
         }
         disp = 0 - slot * 8
         emit_hu32("488985", disp)
@@ -3701,6 +4045,7 @@ fn is_top_decl() -> i64 {
     if tok_is(s, l, "pub") == 1 { return 1 }
     if l == 6 and src[s] == 101 and src[s + 1] == 120 and src[s + 2] == 116 and src[s + 3] == 101 and src[s + 4] == 114 and src[s + 5] == 110 { return 1 }
     if tok_is(s, l, "const") == 1 { return 1 }
+    if tok_is(s, l, "type") == 1 { return 1 }
     if tok_is(s, l, "struct") == 1 { return 1 }
     if tok_is(s, l, "enum") == 1 { return 1 }
     if tok_is(s, l, "buf") == 1 { return 1 }
