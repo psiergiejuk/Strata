@@ -264,9 +264,9 @@ check_e2e table_simd.core   24
 check_e2e table_soa.core    24
 check_e2e vars_complex.core  7
 
-echo "[14/22] strata test --all (72 files, X/Y tests passed, deduplicated union cov, 0 untested std, gui_test) + --full + @tag/@skip/--filter"
+echo "[14/22] strata test --all (73 files, X/Y tests passed, deduplicated union cov, 0 untested std, gui_test) + --full + @tag/@skip/--filter"
 COV_ALL_OUT="$(cd "$ROOT" && $CLEAN_ENV "$STRATA" test --coverage --all)"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "Summary: 72 passed, 0 failed (72 files, 174/174 tests passed, 3 skipped)"
+printf '%s\n' "$COV_ALL_OUT" | grep -q "Summary: 73 passed, 0 failed (73 files, 175/175 tests passed, 3 skipped)"
 printf '%s\n' "$COV_ALL_OUT" | grep -q "Coverage: 7"
 printf '%s\n' "$COV_ALL_OUT" | grep -q "Branches: 3"
 printf '%s\n' "$COV_ALL_OUT" | grep -q "Untested std modules (0)"
@@ -285,9 +285,9 @@ printf 'test "only" {\n  assert(1 == 1)\n}\n' > "$TMP/no_fn.core"
 $CLEAN_ENV "$STRATA" test --coverage --json "$TMP/no_fn.core" | grep -q '"percent":null'
 $CLEAN_ENV "$STRATA" test --coverage "$TMP/no_fn.core" | grep -q '0/0 lines (n/a)'
 FULL_ALL_J="$(cd "$ROOT" && $CLEAN_ENV "$STRATA" test --full --all --json)"
-printf '%s\n' "$FULL_ALL_J" | grep -q '"passed":72,"failed":0,"tests":{"total":177,"passed":174,"failed":0,"skipped":3}'
+printf '%s\n' "$FULL_ALL_J" | grep -q '"passed":73,"failed":0,"tests":{"total":178,"passed":175,"failed":0,"skipped":3}'
 printf '%s\n' "$FULL_ALL_J" | grep -q '"untested_std":{"count":0,"files":\[\]}'
-printf '%s\n' "$FULL_ALL_J" | grep -q '"mutations":{"tested":217,"killed":210,"survived":7,"timeouts":0,"percent":96.7,"configured_files":30,"unconfigured_files":42}'
+printf '%s\n' "$FULL_ALL_J" | grep -q '"mutations":{"tested":217,"killed":210,"survived":7,"timeouts":0,"percent":96.7,"configured_files":30,"unconfigured_files":43}'
 mkdir -p "$TMP/proj2/src" "$TMP/proj2/tests"
 printf 'test "u" {\n  assert(1 == 1)\n}\n' > "$TMP/proj2/src/a.core"
 printf 'test "i" {\n  assert(2 == 2)\n}\n' > "$TMP/proj2/tests/b.core"
@@ -1160,7 +1160,7 @@ R48W
 "$STRATAC" --target windows-x86_64 "$TMP/r48_win_t.core" "$TMP/r48_win_t.exe"
 test -s "$TMP/r48_win_t.exe"
 
-echo "[26/26] Round 52: pure-Strata SPIR-V 1.3 + opt-in --vulkan compute + static zero-libc invariant"
+echo "[26/27] Round 52: pure-Strata SPIR-V 1.3 + opt-in --vulkan compute + static zero-libc invariant"
 "$STRATA" test "$ROOT/tests/std/test_vulkan.core" | grep -q "PASS spirv 1.3 emitter"
 if [ -e /usr/lib/x86_64-linux-gnu/libvulkan.so.1 ] || [ -e /lib/x86_64-linux-gnu/libvulkan.so.1 ] || [ -e /lib64/libvulkan.so.1 ] || [ -e /usr/lib64/libvulkan.so.1 ]; then
     R52_OUT="$("$STRATA" test --vulkan "$ROOT/tests/std/test_vulkan.core")"
