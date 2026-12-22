@@ -14,7 +14,7 @@ Before adding any new feature to STRATA, ask:
 
 | Layer / Component | Responsibility | Lives In |
 |---|---|---|
-| **Core Language (`Core 4 → Core 0`)** | Types, arenas (`table`/`buf`), `struct` (SROA), `enum`, `Result<T, E>`, `?`, effects (`@pure`, `@no_alloc`, `@no_io`, `@no_syscall`), W^X ELF64 | Self-hosted compiler (`compiler/stratac.core`) |
+| **Core Language (`Core 4 → Core 0`)** | Types, arenas (`table`/`buf`), `struct` (SROA), `enum`, `Result<T, E>`, `?`, effects (`@pure`, `@no_alloc`, `@no_io`, `@no_syscall`), W^X ELF64 | Self-hosted compiler (`compiler/src/*.core` → `build/stratac_all.core`) |
 | **Quality Engine** | Native `test`, `assert`, `with mock`, doctests, `benchmark "..."` — **0 bytes** in production ELF64 | Core 4 → stripped before Core 3 |
 | **Verification & X-Ray** | `strata xray` (layer lowering, SIMD proofs, Error Flow), `strata verify` (static proofs + tests + reproducible SHA-256) | Compiler CLI |
 | **STRATA Shield** | Optional `--protect` pass (W^X-safe string obfuscation, symbol stripping), `strata sign` / `strata verify-sig` | Backend / Toolchain |
@@ -26,7 +26,7 @@ Before adding any new feature to STRATA, ask:
 
 ### v0.5 (Completed)
 - [x] Unconditional W^X ELF64 (zero `RWX` code paths)
-- [x] Stage 2 self-hosted `stratac.core` (W^X, `for`, `not`, `struct`, `defer`, `test`/`mock`, `import`, `match`, `[]u8` slices, `-g` bounds checks, AVX2 SIMD, `print("x={x}")`, `--xray`, bit-for-bit fixed point)
+- [x] Stage 2 self-hosted `stratac` (`compiler/src/*.core` — W^X, `for`, `not`, `struct`, `defer`, `test`/`mock`, `import`, `match`, `[]u8` slices, `-g` bounds checks, AVX2 SIMD, `print("x={x}")`, `--xray`, bit-for-bit fixed point)
 - [x] Transitive effect contracts: `@no_alloc`, `@no_io`, `@no_syscall`, `@pure`
 - [x] Zero-cost error model: `enum`, `Result<T, E>` in `(rax, rdx)`, `?`, `must_use`, `xray` Error Flow, `-g` Error Return Trace
 - [x] Data-Oriented SoA: `table.min()`, `table.max()`, zero-alloc `table.filter(...).sum(...)` fusion
@@ -58,10 +58,10 @@ Before adding any new feature to STRATA, ask:
   - [x] Arena-backed widget tree (`Window`, `VBox`, `HBox`, `Label`, `Button`, `Input` with mid-text cursor/key-repeat, `Checkbox`, `List`, modal `Dialog`) + pure-STRATA XRGB8888 renderer & 5×7 bitmap font
   - [x] Built-in Headless backend in `strata test` (clicks, typing, visibility, overlap/bounds assertions, pixel snapshots, JSON `ui.dump()` — 0 external libs)
   - [x] Native display bridges: Linux **Wayland** (`std.wayland`, `wl_shm` + `xdg_wm_base` + `wl_pointer` + `wl_keyboard`, zero `libc`) & Windows **Win32** (`USER32.dll`/`GDI32.dll StretchDIBits`)
-- [x] **100% Zero-Python Native Toolchain (`compiler/stratac.core` Stage 2.12 + `tools/`)**:
-  - [x] `tools/strata_exec.core` (15 KB pure-STRATA SUEF v1 loader `memfd_create`+`execveat` & JSON `--inspect`, **50.6× faster** than Python, FIPS 180-4 SHA-256)
-  - [x] `tools/strata_pack.core` (21 KB pure-STRATA streaming SUEF v1 packer byte-identical to Python + RFC 4231 HMAC-SHA256 `sign`/`verify-sig`)
-  - [x] `compiler/stratac.core` Stage 2.12: `core1 fn`, W^X Windows PE32+ (`--target windows-x86_64`), SHM IPC + OS threads + time intrinsics, `enum`, zero-cost `Result<T, E>` + `?`, and `--json` (compiles itself bit-for-bit, `tools/strata_exec.core`, `tools/strata_pack.core`, and `examples/ipc_demo.core` with zero Python)
+- [x] **100% Zero-Python Native Toolchain (`compiler/src/*.core` + `tools/`):**
+  - [x] `tools/strata_exec.core` (pure-STRATA SUEF v1 loader `memfd_create`+`execveat` & JSON `--inspect`, **50.6× faster** than Python, FIPS 180-4 SHA-256)
+  - [x] `tools/strata_pack.core` (pure-STRATA streaming SUEF v1 packer byte-identical to Python + RFC 4231 HMAC-SHA256 `sign`/`verify-sig`)
+  - [x] `compiler/src/*.core` (`build/stratac_all.core`): `core1 fn`, W^X Windows PE32+ (`--target windows-x86_64`), SHM IPC + OS threads + time intrinsics, `enum`, zero-cost `Result<T, E>` + `?`, and `--json` (compiles itself bit-for-bit, all `tools/*.core`, and `examples/ipc_demo.core` with zero Python)
 - [x] **Unified STRATA JSON Protocol (`schema_version: "1.0"`, `ok`, stable error codes `E1001`–`E4001`)** across all CLI commands (`check`, `build`, `test`, `verify`, `mutate`, `bench`, `xray`, `inspect`, `sign`, `verify-sig`) + `defer` inside `test "..."` blocks
 - [x] **First-Class Language-Level Mutation Testing**:
   - [x] `@mutate` / `@mutate(N)` function contracts enforced automatically during `strata test` + whole-file `strata mutate [--json]` (0 bytes in production)
@@ -72,25 +72,30 @@ Before adding any new feature to STRATA, ask:
   - [x] `std.process` (direct Linux `pid`, `ppid`, `uid`, `euid`, `gid` via inline `core1`)
   - [x] `std.crypto` (`const_time_eq`, `fnv1a_64`, `djb2`, `xor_checksum`, kernel CSPRNG `random_i64` via `/dev/urandom`; audited FFI for AEAD/Ed25519 still planned)
 
-### v0.7 (Current) — Concurrency, Modularity, M1–M4 Ergonomics & Native W^X REPL
+### v0.7 (Completed) — Concurrency, Modularity, M1–M4 Ergonomics & Native W^X REPL
 - [x] OS Threads (`thread_spawn` / `thread_join`: Linux `clone` + `futex`, Windows `CreateThread` + `WaitForSingleObject` — zero libc)
 - [x] `std.atomic` (hardware lock-free `lock xadd`, `lock cmpxchg`, `mfence` on Linux + Windows)
 - [x] Subprocess & Multiprocessing (`process.run` on Linux+Windows, `process.fork` / `process.wait`)
 - [x] `std.ipc` (hardened 64 B cache-line-padded Lock-Free Shared Memory Ring Buffer: Linux `MAP_SHARED`, Windows `CreateFileMappingA` + `MapViewOfFile`, handle/magic validation, hybrid spin+sleep ~0% idle CPU, `pop_timeout`, `close` wakeup)
-- [x] **M1 — Stage 2 Parity (`stratac.core`) & `%` Modulo:** `15/15` `suite/` `run` + `--test` parity, `@target(linux|windows)`, `pub fn`, Linux `extern` skipping, integer `%` modulo (C/x86 `idiv` semantics)
+- [x] **M1 — Stage 2 Parity (`stratac`) & `%` Modulo:** `15/15` `suite/` `run` + `--test` parity, `@target(linux|windows)`, `pub fn`, Linux `extern` skipping, integer `%` modulo (C/x86 `idiv` semantics)
 - [x] **M2 — Core 4 Ergonomics (0 B Core 0–2 cost):** `{expr}` interpolation inside `print(...)`, `if ... { ... } else { ... }` expressions (including `else if`), implicit `exit(0)`, `strata run`
 - [x] **M3 — Opt-In Arena & Stdlib Batteries (0 B when unused):** `std.arena`, `std.list`, `std.dict`, `std.file` (`can_read`, `write_text`, `append_text`, `write_exec`), `std.string` (`eq`, `index_of`, `trim_left`, `trim_right`, `count_parts`, `split_nth`)
 - [x] **M4 — Native W^X In-Memory REPL (zero VM, zero `libc`):** atomic `__sys_wx_exec(code_ptr, size, arg0)` (`RW → RX → call → RW`, never `RWX`, `-1` on Windows/invalid args), `stratac --repl`, `strata repl`
 - [x] Stage 2 `[]u8` fat returns from functions & module-scoped `mod_id` dispatch
 - [x] Channels (`std.channel`) & synchronization primitives (`std.sync`: `Mutex`, `RwLock`, `Semaphore`, `WaitGroup`, `Once`, `Condvar`, `Barrier`) built on explicit arenas
-- [ ] Sugar `with arena { ... }`, `std.os.args()` slice list, `for x in collection`
+- [x] Core 5a collection/text loops: `for x in list(l) / flist(l) / strlist(l) / lines(doc) / split(s, d)` and `for k, v in dict(d)` (plus `scope a { ... }` deterministic arena rewind)
+- [ ] Sugar `with arena { ... }` / `scope arena(N) as a { ... }` (intentionally deferred; keep explicit `a = arena.new(N)` + `scope a { ... }` + `arena.destroy(a)`), `std.os.args()` slice list
 - [ ] Arena ownership rules for safe sharing across threads (no data races on mutable `table`/`buf`)
 - [ ] `parallel for i in a..b` over disjoint SoA table chunks
 
-### v0.8 — Optimizer, Hardware Awareness, Shield v2 & Ecosystem TODO
+### v0.8 (Current — `0.8.0`) — Optimizer, Core 4/5 Ergonomics, REPL v2, ARM64 & Refactor
 - [x] Optimizer v1.2: Core 2 Function Inlining, Constant Folding/Propagation, Algebraic Simplification, Strength Reduction, DCE, Direct & Additive TCO, Global Arena Base Hoisting (LICM), leaf caller-saved `rdi`/`rsi` allocation, and Core 1 `CmpImm`/`CmpReg`/`AddReg` peepholes (Stage 0 baseline in git tag `legacy-python-stage0`)
 - [x] 15-Project STRATA Suite (`suite/`): Performance, Applications, Concurrency, Platform, Quality, GUI, and Toolchain/Agent benchmarks with `suite/run_suite.py`
 - [x] Runtime `CPUID` auto-dispatch (AVX2 fast path with automatic scalar fallback on older x86-64 CPUs)
+- [x] Native W^X REPL v2 (persistent JIT functions, recursion, loops, `:fns`, `:load`, `:disasm`, div-by-zero frame unwind)
+- [x] Experimental `linux-arm64` AAPCS64 ELF64 subset (`--target linux-arm64` / `--arm64`, W^X `EM_AARCH64=183`; verified via simulator — hardware/`qemu-aarch64` test still pending)
+- [x] Core 4 & Core 5 (`docs/CORE4_CORE5.md`): `std.flist`/`strlist`/`strbuf`, `dict` iteration, zero-import `std.string`, `unwrap_or`/`unwrap_err`/`expect`, `s == "lit"`, `slice_from_raw`, `for ... in` collections/text, `scope a { ... }` (incl. `break`/`continue` unwind), static UFCS Level A, top-level `?`
+- [x] Modularized compiler source (`compiler/stratac.core` split into 9 cohesive files under `compiler/src/*.core`, bit-identical `stratac`) & `tools/strata_common.core` JSON/alignment helpers
 - [ ] General loop auto-vectorization + loop-aware register allocation (close the remaining `matmul`/`memory_bw` gap vs `gcc -O2` / `rustc -O`)
 - [ ] Memory Layout Report in `strata xray` (struct/table byte size, stride, 64 B cache-line estimate, padding diagnostics)
 - [ ] Hardware security hardening: Intel CET (`endbr64` landing pads) alongside unconditional W^X / `NX_COMPAT`

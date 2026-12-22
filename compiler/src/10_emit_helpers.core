@@ -1,0 +1,349 @@
+# --- Byte / integer emission & patching helpers ---
+
+fn emit_u8(b: i64) {
+    p = g_code_len
+    code[p] = b & 0xFF
+    g_code_len = p + 1
+}
+
+fn emit_push_rax_mark() {
+    g_push_pos = g_code_len
+    emit_u8(0x50)
+}
+
+fn emit_rcx_pop_rax() {
+    pp = g_push_pos
+    cl = g_code_len
+    if pp > 0 {
+        # push rax; movabs rax, imm64; mov rcx, rax; pop rax -> movabs rcx, imm64
+        if cl == pp + 11 and code[pp] == 0x50 and code[pp + 1] == 0x48 and code[pp + 2] == 0xB8 {
+            code[pp] = 0x48
+            code[pp + 1] = 0xB9
+            k = 0
+            loop k < 8 {
+                code[pp + 2 + k] = code[pp + 3 + k]
+                k += 1
+            }
+            g_code_len = pp + 10
+            g_push_pos = -1
+            return
+        }
+        # push rax; mov rax, [rbp+disp32]; mov rcx, rax; pop rax -> mov rcx, [rbp+disp32]
+        if cl == pp + 8 and code[pp] == 0x50 and code[pp + 1] == 0x48 and code[pp + 2] == 0x8B and code[pp + 3] == 0x85 {
+            code[pp] = 0x48
+            code[pp + 1] = 0x8B
+            code[pp + 2] = 0x8D
+            k = 0
+            loop k < 4 {
+                code[pp + 3 + k] = code[pp + 4 + k]
+                k += 1
+            }
+            g_code_len = pp + 7
+            g_push_pos = -1
+            return
+        }
+    }
+    g_push_pos = -1
+    emit_hex("4889C158")
+}
+
+fn _hex_val(c: i64) -> i64 {
+    if c >= 48 and c <= 57 { return c - 48 }
+    if c >= 65 and c <= 70 { return c - 55 }
+    if c >= 97 and c <= 102 { return c - 87 }
+    return 0
+}
+
+fn emit_hex(s: []u8) {
+    i = 0
+    loop i + 1 < s.len {
+        emit_u8((_hex_val(s[i]) << 4) | _hex_val(s[i + 1]))
+        i += 2
+    }
+}
+
+fn emit_hu32(s: []u8, v: i64) {
+    emit_hex(s)
+    emit_u32(v)
+}
+
+fn emit_u32(v: i64) {
+    p = g_code_len
+    code[p] = v & 0xFF
+    code[p + 1] = (v >> 8) & 0xFF
+    code[p + 2] = (v >> 16) & 0xFF
+    code[p + 3] = (v >> 24) & 0xFF
+    g_code_len = p + 4
+}
+
+fn emit_u64(v: i64) {
+    emit_u32(v & 0xFFFFFFFF)
+    emit_u32((v >> 32) & 0xFFFFFFFF)
+}
+
+fn add_ro_reloc(ro_off: i64) {
+    g_push_pos = -1
+    rc = g_reloc_cnt
+    relocs.code_off[rc] = g_code_len
+    relocs.ro_off[rc] = ro_off
+    relocs.is_rw[rc] = 0
+    g_reloc_cnt = rc + 1
+    emit_u32(0)
+}
+
+fn add_rw_reloc(rw_off: i64) {
+    g_push_pos = -1
+    rc = g_reloc_cnt
+    relocs.code_off[rc] = g_code_len
+    relocs.ro_off[rc] = rw_off
+    relocs.is_rw[rc] = 1
+    g_reloc_cnt = rc + 1
+    emit_u32(0)
+}
+
+fn add_iat_reloc(kind: i64) {
+    # kind: 2=ExitProcess, 3=GetStdHandle, 4=WriteFile, 5=VirtualAlloc
+    g_push_pos = -1
+    rc = g_reloc_cnt
+    relocs.code_off[rc] = g_code_len
+    relocs.ro_off[rc] = 0
+    relocs.is_rw[rc] = kind
+    g_reloc_cnt = rc + 1
+    emit_u32(0)
+}
+
+fn emit_win_exit() {
+    # mov rcx, rax; and rsp, -16; sub rsp, 32; call [rip + .iat.ExitProcess]
+    emit_hex("4889C14883E4F04883EC20FF15")
+    add_iat_reloc(2)
+}
+
+fn emit_win_write_rcx_r8() -> i64 {
+    # Writes (ptr=rcx, len=r8) to Windows stdout via GetStdHandle(-11) + WriteFile
+    emit_hu32("4989CC4D89C54883EC4048C7C1", -11)
+    emit_hex("FF15")
+    add_iat_reloc(3)
+    emit_hu32("4889C14C89E24D89E84C8D4C243048C7442420", 0)
+    emit_hex("FF15")
+    add_iat_reloc(4)
+    emit_hex("4883C440")
+    return 0
+}
+
+fn alloc_rw_slot8() -> i64 {
+    off = g_rw_len
+    for k in 0..8 {
+        rwdata[off + k] = 0
+    }
+    g_rw_len = off + 8
+    return off
+}
+
+fn alloc_rw_bytes(nb: i64) -> i64 {
+    off = g_rw_len
+    n8 = (nb + 7) & 0xFFFF8
+    for k in 0..n8 {
+        rwdata[off + k] = 0
+    }
+    g_rw_len = off + n8
+    return off
+}
+
+fn cov_tok_line(pos: i64) -> i64 {
+    ln = 1
+    i = 0
+    if g_cur_mod > 0 and g_cur_mod <= g_mod_cnt {
+        i = mods.src_start[g_cur_mod - 1]
+    }
+    loop i < pos and i < g_src_len {
+        if src[i] == 10 { ln += 1 }
+        i += 1
+    }
+    return ln
+}
+
+fn cov_emit_hit(idx: i64) {
+    if g_cov_mode == 0 or g_win64 == 1 or g_cov_in_body == 0 or g_in_test == 1 {
+        return
+    }
+    ln = cov_tok_line(tok.start[idx])
+    if ln <= 0 or (ln == g_cov_last_line and g_cur_mod == g_cov_last_mod) {
+        return
+    }
+    sid = -1
+    for i in 0..g_cov_cnt {
+        if cov_lines.line[i] == ln and cov_lines.mod_id[i] == g_cur_mod {
+            sid = i
+            break
+        }
+    }
+    if sid < 0 {
+        if g_cov_cnt >= 2048 { return }
+        sid = g_cov_cnt
+        cov_lines.line[sid] = ln
+        cov_lines.mod_id[sid] = g_cur_mod
+        g_cov_cnt = sid + 1
+    }
+    byte_off = sid >> 3
+    bit_mask = 1 << (sid & 7)
+    # Atomic `lock or byte [r11 + byte_off], bit_mask` (scratch r11 only, no flags/rax clobbered across stmts)
+    emit_hex("4C8D1D")
+    add_rw_reloc(g_cov_rw_off)
+    emit_hex("F041808B")
+    emit_u32(byte_off)
+    emit_u8(bit_mask)
+    g_push_pos = -1
+    g_cov_last_line = ln
+    g_cov_last_mod = g_cur_mod
+}
+
+fn cov_emit_branch(ln: i64, kind: i64) {
+    if g_cov_mode == 0 or g_win64 == 1 or g_cov_in_body == 0 or g_in_test == 1 {
+        return
+    }
+    if ln <= 0 or g_br_cnt >= 2048 {
+        return
+    }
+    bid = g_br_cnt
+    cov_br.line[bid] = ln
+    cov_br.kind[bid] = kind
+    cov_br.mod_id[bid] = g_cur_mod
+    g_br_cnt = bid + 1
+    byte_off = bid >> 3
+    bit_mask = 1 << (bid & 7)
+    # Atomic `lock or byte [r11 + byte_off], bit_mask` into branch bitmap (g_br_rw_off)
+    emit_hex("4C8D1D")
+    add_rw_reloc(g_br_rw_off)
+    emit_hex("F041808B")
+    emit_u32(byte_off)
+    emit_u8(bit_mask)
+    g_push_pos = -1
+}
+
+fn emit_mmap_to_slot(total_bytes: i64, ro_off: i64) {
+    if g_win64 == 1 {
+        # Windows VirtualAlloc(NULL, total_bytes, MEM_COMMIT|MEM_RESERVE=0x3000, PAGE_READWRITE=4)
+        emit_hu32("4883EC304831C948C7C2", total_bytes)
+        emit_hu32("49C7C0", 0x3000)
+        emit_hu32("49C7C1", 4)
+        emit_hex("FF15")
+        add_iat_reloc(5)
+        emit_hex("4883C4304C8D1D")
+        add_rw_reloc(ro_off)
+        emit_hex("498903")
+        return
+    }
+    # rax=9 (mmap), rdi=0, rsi=total_bytes, rdx=3, r10=0x22, r8=-1, r9=0
+    emit_hu32("48C7C0", 9)
+    emit_hu32("48C7C7", 0)
+    emit_hu32("48C7C6", total_bytes)
+    emit_hu32("48C7C2", 3)
+    emit_hu32("49C7C2", 0x22)
+    emit_hu32("49C7C0", -1)
+    emit_hu32("49C7C1", 0)
+    emit_hex("0F05")
+    # lea r11, [rip + disp32]; mov [r11], rax
+    emit_hex("4C8D1D")
+    add_rw_reloc(ro_off)
+    emit_hex("498903")
+}
+
+fn patch_rel32(patch_pos: i64, target_off: i64) {
+    g_push_pos = -1
+    disp = target_off - (patch_pos + 4)
+    code[patch_pos] = disp & 0xFF
+    code[patch_pos + 1] = (disp >> 8) & 0xFF
+    code[patch_pos + 2] = (disp >> 16) & 0xFF
+    code[patch_pos + 3] = (disp >> 24) & 0xFF
+}
+
+fn emit_jmp() -> i64 {
+    emit_u8(0xE9)
+    p = g_code_len
+    emit_u32(0)
+    return p
+}
+
+fn emit_jcc(cc: i64) -> i64 {
+    emit_u8(0x0F)
+    emit_u8(cc)
+    p = g_code_len
+    emit_u32(0)
+    return p
+}
+
+fn ro_put_str(s: []u8) -> i64 {
+    off = g_ro_len
+    for i in 0..s.len {
+        rodata[off + i] = s[i]
+    }
+    g_ro_len = off + s.len
+    return off
+}
+
+fn patch_u32(patch_pos: i64, val: i64) {
+    code[patch_pos] = val & 0xFF
+    code[patch_pos + 1] = (val >> 8) & 0xFF
+    code[patch_pos + 2] = (val >> 16) & 0xFF
+    code[patch_pos + 3] = (val >> 24) & 0xFF
+}
+
+fn emit_avx2_cpuid_check() {
+    # Check OSXSAVE+AVX (CPUID.1:ECX[27:28]), XGETBV(0)&6 (YMM state), AVX2 (CPUID.7.0:EBX[5]).
+    # Preserves rbx and leaves r8..r11 untouched. Sets ZF=1 if AVX2 is unavailable.
+    emit_hex("53B80100000031C90FA281E10000001881F900000018")
+    p_no1 = emit_jcc(0x85)
+    emit_hex("31C90F01D083E00683F806")
+    p_no2 = emit_jcc(0x85)
+    emit_hex("B80700000031C90FA283E32083FB20")
+    p_no3 = emit_jcc(0x85)
+    emit_hex("B801000000E9")
+    p_ok = g_code_len
+    emit_u32(0)
+    l_no = g_code_len
+    patch_rel32(p_no1, l_no)
+    patch_rel32(p_no2, l_no)
+    patch_rel32(p_no3, l_no)
+    emit_hex("31C0")
+    patch_rel32(p_ok, g_code_len)
+    emit_hex("5B85C0")
+}
+
+fn emit_avx2_hsum_ymm0() {
+    # vextracti128 xmm1, ymm0, 1
+    emit_hex("C4E37D39C101")
+    # vpaddq xmm0, xmm0, xmm1
+    emit_hex("C5F9D4C1")
+    # vpsrldq xmm1, xmm0, 8
+    emit_hex("C5F173D808")
+    # vpaddq xmm0, xmm0, xmm1
+    emit_hex("C5F9D4C1")
+    # vmovq rax, xmm0
+    emit_hex("C4E1F97EC0")
+    # vzeroupper
+    emit_hex("C5F877")
+}
+
+fn elf_u8(b: i64) {
+    p = g_elf_len
+    elf[p] = b & 0xFF
+    g_elf_len = p + 1
+}
+
+fn elf_u16(v: i64) {
+    elf_u8(v & 0xFF)
+    elf_u8((v >> 8) & 0xFF)
+}
+
+fn elf_u32(v: i64) {
+    elf_u8(v & 0xFF)
+    elf_u8((v >> 8) & 0xFF)
+    elf_u8((v >> 16) & 0xFF)
+    elf_u8((v >> 24) & 0xFF)
+}
+
+fn elf_u64(v: i64) {
+    elf_u32(v & 0xFFFFFFFF)
+    elf_u32((v >> 32) & 0xFFFFFFFF)
+}
+

@@ -1,0 +1,88 @@
+//! Core 4 Demo (Round 37): explicit arena + specialized lists + O(n) text + Result ergonomics
+//! Zero GC, zero hidden heap, zero new keywords.
+
+import std.arena
+import std.list
+import std.flist
+import std.strlist
+import std.strbuf
+import std.dict
+import std.string
+
+fn parse_port(raw: []u8) -> Result[i64, i64] {
+    if raw == "" { return Err(1) }
+    p = string.parse_i64(raw)
+    if p <= 0 or p > 65535 { return Err(2) }
+    return Ok(p)
+}
+
+a = arena.new(16384)
+
+# 1. Integer list: insert, sort, reverse, remove
+nums = list.make(a, 8)
+list.push(nums, 30)
+list.push(nums, 10)
+list.push(nums, 40)
+list.insert_at(nums, 1, 20)
+list.sort(nums)
+print("nums sorted: first={list.get(nums, 0, -1)} last={list.get(nums, 3, -1)} sum={list.total(nums)}")
+list.reverse(nums)
+removed = list.swap_remove(nums, 0)
+print("nums after reverse+swap_remove: removed={removed} count={list.count(nums)}")
+
+# 2. Float list: contiguous IEEE-754 f64 (zero boxing)
+temps = flist.make(a, 4)
+flist.push(temps, 18.5)
+flist.push(temps, 21.0)
+flist.push(temps, 20.5)
+tsum = flist.sum(temps)
+print("temps sum={tsum} count={flist.count(temps)}")
+
+# 3. String list + O(n) line cursor (CRLF-safe)
+doc = "alpha\r\nbeta\ngamma\n"
+names = strlist.make(a, 8, 128)
+pos = 0
+loop pos < doc.len {
+    ln = string.next_line(doc, pos)
+    if ln != "" { strlist.push(names, ln) }
+    pos = string.next_line_end(doc, pos) + 1
+}
+has_beta = strlist.contains(names, "beta")
+print("names count={strlist.count(names)} bytes={strlist.used_bytes(names)} has_beta={has_beta}")
+
+# 4. Bounded explicit StrBuf + case/replace transforms
+tmp = arena.alloc(a, 64)
+n = string.replace_into(tmp, 64, "Hello_World", "_", "-")
+tmp2 = arena.alloc(a, 64)
+string.to_lower_into(tmp2, 64, "OK")
+sb = strbuf.from_arena(a, 128)
+strbuf.push_str(sb, "status=")
+strbuf.push_cstr(sb, tmp2)
+strbuf.push_str(sb, " count=")
+strbuf.push_i64(sb, strlist.count(names))
+print("strbuf len={strbuf.len(sb)} overflow={strbuf.overflow(sb)} replaced_len={n}")
+strbuf.write_fd(sb, 1)
+print("")
+
+# 5. Dict iteration (tombstone-safe)
+scores = dict.init(a, 8)
+dict.put(scores, 1, 10)
+dict.put(scores, 2, 20)
+dict.put(scores, 3, 30)
+dict.remove(scores, 2)
+slot = dict.next_slot(scores, -1)
+dsum = 0
+loop slot >= 0 {
+    dsum = dsum + dict.slot_val(scores, slot)
+    slot = dict.next_slot(scores, slot)
+}
+print("dict live={dict.entries(scores)} sum={dsum}")
+
+# 6. Error ergonomics: unwrap_or (lazy), unwrap_err, expect, s == "lit"
+p_ok = expect(parse_port("8080"), "invalid port")
+p_fb = unwrap_or(parse_port("99999"), 3000)
+p_err = unwrap_err(parse_port(""))
+print("ports: ok={p_ok} fallback={p_fb} err={p_err}")
+
+arena.destroy(a)
+exit(0)

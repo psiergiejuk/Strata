@@ -12,6 +12,7 @@ You are working with **STRATA**, a layered native programming system (`Core 4 �
 ## Key Documentation & Verified Examples
 
 - Architectural & memory contract: [docs/CORE2_CONTRACT.md](docs/CORE2_CONTRACT.md)
+- Core 4 & Core 5 guide (vs Python, Java & Rust): [docs/CORE4_CORE5.md](docs/CORE4_CORE5.md)
 - Language tutorial (full guide): [docs/TUTORIAL.md](docs/TUTORIAL.md)
 - Procedural agent skill: [skills/strata/SKILL.md](skills/strata/SKILL.md)
 - System roadmap & boundaries: [docs/ROADMAP.md](docs/ROADMAP.md)
@@ -24,7 +25,7 @@ You are working with **STRATA**, a layered native programming system (`Core 4 �
   - Zero-libc HTTP server: `examples/http_server.core`
   - M1–M3 Ergonomics & opt-in arena stdlib (`%`, `if/else` expressions, `print("{expr}")`, `std.arena`, `std.list`, `std.dict`, `std.file`, `std.string`): `examples/ergonomics_demo.core`
   - M4 Atomic W^X native code execution (`__sys_wx_exec`, strict `RW → RX → call → RW`): `examples/wx_exec_demo.core`
-  - Zero-Python Native Toolchain: `compiler/stratac.core` (Stage 2 self-hosted compiler: Linux ELF64 + Windows PE32+ + `--repl` native W^X REPL), `tools/strata_exec.core` (~13 KB SUEF v1 loader/inspector), `tools/strata_pack.core` (~19 KB SUEF v1 packer + HMAC-SHA256 signer/verifier)
+  - Zero-Python Native Toolchain: `compiler/src/*.core` → `build/stratac_all.core` (Stage 2 self-hosted compiler: Linux ELF64 + Windows PE32+ + `--repl` native W^X REPL), `tools/strata_exec.core` (~13 KB SUEF v1 loader/inspector), `tools/strata_pack.core` (~19 KB SUEF v1 packer + HMAC-SHA256 signer/verifier)
   - **15-Project STRATA Suite (`suite/`, all with `strata.toml`, `@mutate(100)`, W^X & CI-verified)**:
     - Performance (`python3 suite/run_suite.py`): `suite/performance/{matmul,soa_vs_aos,hash_table,sorting,memory_bw}/`
     - Applications & Concurrency: `suite/applications/{csv_analytics,log_analyzer,mini_kv_db}/`, `suite/concurrency/{thread_pool,ipc_pipeline}/`
@@ -32,10 +33,10 @@ You are working with **STRATA**, a layered native programming system (`Core 4 �
 
 ## Standard Agent Workflow
 
-1. Run `./strata features` to check supported features (`Option<T>`, `Result<T, E>`, `@must_close`, `strata.toml`), targets, and `std.*` modules.
-2. Scaffold a project with `./strata new <name>` (creates `strata.toml` + `main.core`) or edit `.core` code using verified patterns from `skills/strata/SKILL.md`, `examples/`, and `suite/`.
-3. Inside a `strata.toml` project, omit file arguments: `./strata fetch --json`, `./strata check --json`, `./strata test --json`, `./strata verify --json`, `./strata build --json`, `./strata clean --json`.
-4. Use `Option<T>` (`Some(v)` / `None` / `match` / `?`) for optional values, `Result<T, E>` (including standalone `foo()?`, lazy `unwrap_or(r, fb)`, `unwrap_err(r)`, `expect(r, "msg")`) for typed errors, `s == "lit"` / `s != "lit"` / `"lit" == s` for `[]u8` slicevars/params, `@must_close` + `defer` for resource handles, `pub fn` for module exports, `@target(linux)`/`@target(windows)` for OS-specific code, `extern "<DLL>" fn ...` for direct Windows DLL calls, `if ... { ... } else { ... }` expressions, `{expr}` inside `print(...)`, zero-heap `fmt(dst, cap, "...{expr}...")`, multi-pattern `match` (`case 1 | 2`, `case "a" | "b"`), built-in `buf.ptr` (no `slice_ptr` wrapper needed), implicit `exit(0)`, and opt-in `std.arena`/`std.list`/`std.flist`/`std.strlist`/`std.strbuf`/`std.dict`/`std.file`/`std.string` (0 B overhead when unused).
+1. Run `./strata features` to check supported features (`0.8.0`, **22** CLI commands, **36** `std.*` modules, targets incl. experimental `linux-arm64`).
+2. Scaffold a project with `./strata new <name>` (creates `strata.toml` + `main.core`) or edit `.core` code using verified patterns from `skills/strata/SKILL.md`, `docs/CORE4_CORE5.md`, `examples/`, and `suite/`.
+3. Inside a `strata.toml` project, omit file arguments: `./strata fetch --json`, `./strata check --json`, `./strata test --json`, `./strata verify --json`, `./strata build --json`, `./strata clean --json`. Run the full workspace suite with `./strata test --coverage --all` (`66` files / `156` tests) and inspect logs/project status via `./strata log` and `./strata dev`.
+4. Use `Option<T>` (`Some(v)` / `None` / `match` / `?`) for optional values, `Result<T, E>` (including standalone `foo()?`, top-level `?`, lazy `unwrap_or(r, fb)`, `unwrap_err(r)`, `expect(r, "msg")`) for typed errors, `s == "lit"` / `s != "lit"` / `"lit" == s` for `[]u8` slicevars/params, `slice_from_raw(ptr, len)` (plus zero-copy `strlist.get` / `strbuf.slice`), `for x in list(l)` / `flist(l)` / `strlist(l)` / `lines(s)` / `split(s, d)` and `for k, v in dict(d)`, `scope a { ... }` for scoped arena reset, static UFCS Level A (`fn Point.move(self: Point, ...) -> Point`, `p.move(...)` value-lowering, `q = p.move(...)`, `Point.sum(p)`), `@must_close` + `defer` for resource handles, `pub fn` for module exports, `@target(linux)`/`@target(windows)` for OS-specific code, `extern "<DLL>" fn ...` for direct Windows DLL calls, `if ... { ... } else { ... }` expressions, `{expr}` inside `print(...)`, zero-heap `fmt(dst, cap, "...{expr}...")`, multi-pattern `match` (`case 1 | 2`, `case "a" | "b"`), built-in `buf.ptr` (no `slice_ptr` wrapper needed), implicit `exit(0)`, and opt-in `std.arena`/`std.list`/`std.flist`/`std.strlist`/`std.strbuf`/`std.dict`/`std.file`/`std.string` (0 B overhead when unused).
 5. Launch the native W^X in-memory x86-64 REPL v2 on Linux with `./strata repl` (or `stratac --repl`; zero `libc`, zero VM, strict `RW → RX → call → RW`; supports persistent `fn` + recursion, `if/else`, `loop/break/continue`, `print(expr)`, `_`, `:fns`, `:disasm`, `:load <file>`, `:reset`; falls back to `./strata run` off Linux).
 6. Run whole-file mutation testing with `./strata mutate --json <file.core>`, check unused imports with `./strata check --warn-unused <file.core>`, and enforce `@mutate(100)` contracts automatically via `./strata test --json` (`gui_test` runs under `--tag gui`).
 7. Build single-target or 1-file universal executables:
@@ -52,4 +53,6 @@ You are working with **STRATA**, a layered native programming system (`Core 4 �
 - **`table.count(...)` supports only `>`, `<`, and `==`** (not `>=`, `<=`, or `!=`). Scalar constants must fit signed `i64`.
 - **`?` only wraps function calls** (`foo()?` / `mod.foo()?`), not variables (`m?`), and cannot mix `Option<T>` with `Result<T, E>`.
 - **Avoid passing inline sub-slices (`buf[a..b]`) directly into arbitrary expressions** (use named `sl = buf[a..b]` bindings where supported).
-- **Stage 2 `stratac` reaches `15/15` `suite/` parity (`--test` & run), supports `--repl`, `[]u8` fat returns (`std.string.trim`/`trim_left`/`trim_right`/`split_nth`), module-scoped `mod_id` dispatch, standalone `__atomic_*`/`__sys_*` statements, and accurate `INT64_MIN` printing:** when invoking `stratac` directly, pass `--windows` (not `--win`) and put flags before `<input.core> <output_bin>` (or use `./strata build --native`).
+- **Single-line `struct` declarations fail to parse** — always write multi-line `struct` blocks.
+- **Complex `print("...{expr}...")` interpolations** (`f64` returns, `[]u8` slice returns, calls with string literals, boolean comparisons) should be bound to a local variable first; `break`/`continue` unwinds `scope` arenas opened inside the loop, not `defer`.
+- **Stage 2 `stratac` (`compiler/src/*.core` → `build/stratac_all.core`) reaches `15/15` `suite/` parity (`--test` & run), supports `--repl`, `[]u8` fat returns (`std.string.trim`/`trim_left`/`trim_right`/`split_nth`), module-scoped `mod_id` dispatch, standalone `__atomic_*`/`__sys_*` statements, and accurate `INT64_MIN` printing:** when invoking `stratac` directly, pass `--windows` (not `--win`) and put flags before `<input.core> <output_bin>` (or use `./strata build --native`).

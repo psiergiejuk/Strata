@@ -1,0 +1,331 @@
+# --- Standalone Linux ELF64 Emitter (Strict W^X: R+X code + R+W globals) ---
+
+fn build_elf64() -> i64 {
+    code_len = g_code_len
+    ro_len = g_ro_len
+    rw_len = g_rw_len
+    seg1_size = 176 + code_len + ro_len
+    total_size = seg1_size + rw_len
+
+    # ELF64 File Header (64 bytes), e_phnum = 2, e_entry = 0x4000B0 (64 + 2*56 = 176)
+    elf_u8(0x7F)
+    elf_u8(0x45)
+    elf_u8(0x4C)
+    elf_u8(0x46)
+    elf_u8(2)
+    elf_u8(1)
+    elf_u8(1)
+    elf_u8(0)
+    elf_u64(0)
+    elf_u16(2)
+    elf_u16(62)
+    elf_u32(1)
+    elf_u64(0x4000B0)
+    elf_u64(64)
+    elf_u64(0)
+    elf_u32(0)
+    elf_u16(64)
+    elf_u16(56)
+    elf_u16(2)
+    elf_u16(0)
+    elf_u16(0)
+    elf_u16(0)
+
+    # PT_LOAD #1: strictly R+X (PF_R | PF_X = 5) for .text + .rodata
+    elf_u32(1)
+    elf_u32(5)
+    elf_u64(0)
+    elf_u64(0x400000)
+    elf_u64(0x400000)
+    elf_u64(seg1_size)
+    elf_u64(seg1_size)
+    elf_u64(0x1000)
+
+    # PT_LOAD #2: strictly R+W (PF_R | PF_W = 6) for .rwdata, mapped +0x1000 higher in vaddr
+    rw_vaddr = 0x400000 + seg1_size + 0x1000
+    elf_u32(1)
+    elf_u32(6)
+    elf_u64(seg1_size)
+    elf_u64(rw_vaddr)
+    elf_u64(rw_vaddr)
+    elf_u64(rw_len)
+    elf_u64(rw_len)
+    elf_u64(0x1000)
+
+    for i in 0..code_len {
+        elf_u8(code[i])
+    }
+    for j in 0..ro_len {
+        elf_u8(rodata[j])
+    }
+    for k in 0..rw_len {
+        elf_u8(rwdata[k])
+    }
+    return total_size
+}
+
+# --- Standalone Windows PE32+ Emitter (Strict W^X + STRATA\x01\x00 Universal Magic) ---
+
+fn align_up(val: i64, al: i64) -> i64 = (val + al - 1) & (0 - al)
+
+fn elf_zeros(n: i64) {
+    for k in 0..n {
+        elf_u8(0)
+    }
+}
+
+fn emit_pe_sect_hdr(c0: i64, c1: i64, c2: i64, c3: i64, c4: i64, c5: i64, vsize: i64, rva: i64, raw_sz: i64, foff: i64, chars: i64) {
+    elf_u8(c0)
+    elf_u8(c1)
+    elf_u8(c2)
+    elf_u8(c3)
+    elf_u8(c4)
+    elf_u8(c5)
+    elf_u8(0)
+    elf_u8(0)
+    elf_u32(vsize)
+    elf_u32(rva)
+    elf_u32(raw_sz)
+    elf_u32(foff)
+    elf_u32(0)
+    elf_u32(0)
+    elf_u16(0)
+    elf_u16(0)
+    elf_u32(chars)
+}
+
+fn build_pe64() -> i64 {
+    code_len = g_code_len
+    ro_len = g_ro_len
+    rw_len = g_rw_len
+    if rw_len < 16 { rw_len = 16 }
+
+    text_rva = 0x1000
+    text_raw = align_up(code_len, 0x200)
+    text_foff = 0x200
+
+    rdata_rva = text_rva + align_up(code_len, 0x1000)
+    rdata_vsize = 192 + ro_len
+    rdata_raw = align_up(rdata_vsize, 0x200)
+    rdata_foff = text_foff + text_raw
+
+    data_rva = rdata_rva + align_up(rdata_vsize, 0x1000)
+    data_raw = align_up(rw_len, 0x200)
+    data_foff = rdata_foff + rdata_raw
+
+    img_size = data_rva + align_up(rw_len, 0x1000)
+    total_size = data_foff + data_raw
+
+    # Patch all RIP-relative relocations in code[] against PE32+ RVAs
+    rc = g_reloc_cnt
+    for r in 0..rc {
+        poff = relocs.code_off[r]
+        kind = relocs.is_rw[r]
+        target_rva = 0
+        if kind == 0 {
+            target_rva = rdata_rva + 192 + relocs.ro_off[r]
+        } else if kind == 1 {
+            target_rva = data_rva + relocs.ro_off[r]
+        } else if kind == 2 {
+            target_rva = rdata_rva
+        } else if kind == 3 {
+            target_rva = rdata_rva + 8
+        } else if kind == 4 {
+            target_rva = rdata_rva + 16
+        } else {
+            target_rva = rdata_rva + 24
+        }
+        disp = target_rva - (text_rva + poff + 4)
+        patch_u32(poff, disp)
+    }
+
+    # 1) DOS Header (0x50 bytes) with STRATA\x01\x00 universal magic at 0x40, e_lfanew = 0x50
+    elf_u8(77)
+    elf_u8(90)
+    elf_zeros(58)
+    elf_u32(0x50)
+    # 0x40..0x47: "STRATA\x01\x00"
+    elf_u8(83)
+    elf_u8(84)
+    elf_u8(82)
+    elf_u8(65)
+    elf_u8(84)
+    elf_u8(65)
+    elf_u8(1)
+    elf_u8(0)
+    elf_zeros(8)
+
+    # 2) PE Signature + COFF File Header (24 bytes)
+    elf_u8(80)
+    elf_u8(69)
+    elf_u8(0)
+    elf_u8(0)
+    elf_u16(0x8664)
+    elf_u16(3)
+    elf_u32(0)
+    elf_u32(0)
+    elf_u32(0)
+    elf_u16(240)
+    elf_u16(0x0022)
+
+    # 3) PE32+ Optional Header (240 bytes)
+    elf_u16(0x020B)
+    elf_u8(1)
+    elf_u8(0)
+    elf_u32(text_raw)
+    elf_u32(rdata_raw + data_raw)
+    elf_u32(0)
+    elf_u32(text_rva)
+    elf_u32(text_rva)
+    elf_u64(0x140000000)
+    elf_u32(0x1000)
+    elf_u32(0x200)
+    elf_u16(6)
+    elf_u16(0)
+    elf_u16(0)
+    elf_u16(0)
+    elf_u16(6)
+    elf_u16(0)
+    elf_u32(0)
+    elf_u32(img_size)
+    elf_u32(0x200)
+    elf_u32(0)
+    elf_u16(3)
+    elf_u16(0x0100)
+    elf_u64(0x100000)
+    elf_u64(0x1000)
+    elf_u64(0x100000)
+    elf_u64(0x1000)
+    elf_u32(0)
+    elf_u32(16)
+    # DataDirectory[0..15] (128 bytes): [1]=IDT (rdata_rva+40, 40), [12]=IAT (rdata_rva, 40)
+    elf_u32(0)
+    elf_u32(0)
+    elf_u32(rdata_rva + 40)
+    elf_u32(40)
+    elf_zeros(80)
+    elf_u32(rdata_rva)
+    elf_u32(40)
+    elf_zeros(24)
+
+    # 4) Section Headers (3 * 40 = 120 bytes; strictly W^X!)
+    emit_pe_sect_hdr(46, 116, 101, 120, 116, 0, code_len, text_rva, text_raw, text_foff, 0x60000020)
+    emit_pe_sect_hdr(46, 114, 100, 97, 116, 97, rdata_vsize, rdata_rva, rdata_raw, rdata_foff, 0x40000040)
+    emit_pe_sect_hdr(46, 100, 97, 116, 97, 0, rw_len, data_rva, data_raw, data_foff, 0xC0000040)
+
+    # Pad headers to 0x200 (0x50 + 24 + 240 + 120 = 464 -> 48 zeros)
+    elf_zeros(0x200 - g_elf_len)
+
+    # 5) .text section
+    for i in 0..code_len {
+        elf_u8(code[i])
+    }
+    elf_zeros(text_raw - code_len)
+
+    # 6) .rdata section (192-byte KERNEL32.dll IAT/IDT/ILT/HintNames + rodata[])
+    # IAT (40 bytes)
+    elf_u64(rdata_rva + 120)
+    elf_u64(rdata_rva + 134)
+    elf_u64(rdata_rva + 150)
+    elf_u64(rdata_rva + 162)
+    elf_u64(0)
+    # IDT (40 bytes)
+    elf_u32(rdata_rva + 80)
+    elf_u32(0)
+    elf_u32(0)
+    elf_u32(rdata_rva + 178)
+    elf_u32(rdata_rva)
+    elf_zeros(20)
+    # ILT (40 bytes)
+    elf_u64(rdata_rva + 120)
+    elf_u64(rdata_rva + 134)
+    elf_u64(rdata_rva + 150)
+    elf_u64(rdata_rva + 162)
+    elf_u64(0)
+    # Hint/Name 0 (14B @ 120): 0, "ExitProcess\0"
+    elf_u16(0)
+    elf_u8(69)
+    elf_u8(120)
+    elf_u8(105)
+    elf_u8(116)
+    elf_u8(80)
+    elf_u8(114)
+    elf_u8(111)
+    elf_u8(99)
+    elf_u8(101)
+    elf_u8(115)
+    elf_u8(115)
+    elf_u8(0)
+    # Hint/Name 1 (16B @ 134): 0, "GetStdHandle\0\0"
+    elf_u16(0)
+    elf_u8(71)
+    elf_u8(101)
+    elf_u8(116)
+    elf_u8(83)
+    elf_u8(116)
+    elf_u8(100)
+    elf_u8(72)
+    elf_u8(97)
+    elf_u8(110)
+    elf_u8(100)
+    elf_u8(108)
+    elf_u8(101)
+    elf_u8(0)
+    elf_u8(0)
+    # Hint/Name 2 (12B @ 150): 0, "WriteFile\0"
+    elf_u16(0)
+    elf_u8(87)
+    elf_u8(114)
+    elf_u8(105)
+    elf_u8(116)
+    elf_u8(101)
+    elf_u8(70)
+    elf_u8(105)
+    elf_u8(108)
+    elf_u8(101)
+    elf_u8(0)
+    # Hint/Name 3 (16B @ 162): 0, "VirtualAlloc\0\0"
+    elf_u16(0)
+    elf_u8(86)
+    elf_u8(105)
+    elf_u8(114)
+    elf_u8(116)
+    elf_u8(117)
+    elf_u8(97)
+    elf_u8(108)
+    elf_u8(65)
+    elf_u8(108)
+    elf_u8(108)
+    elf_u8(111)
+    elf_u8(99)
+    elf_u8(0)
+    elf_u8(0)
+    # DLL Name (14B @ 178): "KERNEL32.dll\0\0" -> ends at 192
+    elf_u8(75)
+    elf_u8(69)
+    elf_u8(82)
+    elf_u8(78)
+    elf_u8(69)
+    elf_u8(76)
+    elf_u8(51)
+    elf_u8(50)
+    elf_u8(46)
+    elf_u8(100)
+    elf_u8(108)
+    elf_u8(108)
+    elf_u8(0)
+    elf_u8(0)
+
+    for j in 0..ro_len {
+        elf_u8(rodata[j])
+    }
+    elf_zeros(rdata_raw - rdata_vsize)
+
+    # 7) .data section
+    for k in 0..rw_len {
+        elf_u8(rwdata[k])
+    }
+    elf_zeros(data_raw - rw_len)
+    return total_size
+}
+

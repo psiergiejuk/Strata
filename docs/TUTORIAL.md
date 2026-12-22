@@ -9,7 +9,7 @@ Welcome to **STRATA** — a layered native programming system (`Core 4 → Core 
 - **Errors & Resource Safety:** [12. `enum`, `Result<T, E>`, `?`](#12-zero-cost-error-handling-enum-resultt-e-) · [18. `Option<T>` & `@must_close`](#18-zero-cost-optiont--must_close-resource-ownership)
 - **Testing & Verification:** [8. Tests & Mocking](#8-built-in-testing-static-di--safe-mocking) · [10. Debugging](#10-debugging-strata-debug--elf64--g-symbols) · [16. Mutation Testing & Verify](#16-built-in-mutation-testing-mutate--strata-mutate--verification-strata-verify)
 - **Systems, Platform & GUI:** [9. `core1 fn`](#9-single-module-descent-core1-fn) · [13. SUEF v1 Universal Binaries](#13-universal-native-binaries-suef-v1--1-file-for-linux--windows) · [14. Native GUI (`std.ui`)](#14-zero-libc-native-gui-stdui--headless-ui-tests--json-uidump) · [15. Concurrency & Atomics](#15-concurrency-hardware-atomics--subprocess) · [19. Shared-Memory IPC](#19-hardened-lock-free-shared-memory-ipc-stdipc)
-- **Tooling, Modules & Suite:** [11. Stage 2 `stratac`](#11-self-hosting-compiler-stage-2-strataccore) · [17. `strata.toml` & JSON Protocol](#17-project-workflow-stratatoml--unified-json-protocol) · [20. Zero-Python Toolchain & Optimizer v1.2](#20-zero-python-native-toolchain--optimizer-v12) · [21. 15-Project Suite](#21-the-15-project-strata-suite-suite) · [22. Modularity, `@target` & Packages (v0.7.0)](#22-modularity-target-extern--packages-v070)
+- **Tooling, Modules & Suite:** [11. Stage 2 `stratac`](#11-self-hosting-compiler-stage-2-stratac) · [17. `strata.toml` & JSON Protocol](#17-project-workflow-stratatoml--unified-json-protocol) · [20. Zero-Python Toolchain & Optimizer v1.2](#20-zero-python-native-toolchain--optimizer-v12) · [21. 15-Project Suite](#21-the-15-project-strata-suite-suite) · [22. Modularity, `@target` & Packages (v0.7.0)](#22-modularity-target-extern--packages-v070) · [24. Core 4 & Core 5 Ergonomics](#24-core-4--core-5-ergonomics-080)
 
 ---
 
@@ -265,18 +265,18 @@ STRATA provides two complementary ways to debug `.core` programs:
 
 ---
 
-## 11. Self-Hosting Compiler (Stage 2 `stratac.core`)
+## 11. Self-Hosting Compiler (Stage 2 `stratac`)
 
-STRATA ships with a **Stage 2 self-hosted compiler** ([compiler/stratac.core](../compiler/stratac.core)) written in 100% pure STRATA (`~86 KB` built with v0.7.0, zero `libc`, unconditional W^X ELF64):
+STRATA ships with a **Stage 2 self-hosted compiler** split into 9 cohesive files under [`compiler/src/`](../compiler/src/) (deterministically assembled by `Makefile` into `build/stratac_all.core`, `324K` binary, zero `libc`, unconditional W^X ELF64):
 
 ```bash
-./strata build compiler/stratac.core -o /tmp/stratac0
-/tmp/stratac0 compiler/stratac.core /tmp/stratac1
-/tmp/stratac1 compiler/stratac.core /tmp/stratac2
+make bootstrap
+./build/stratac build/stratac_all.core /tmp/stratac1
+/tmp/stratac1 build/stratac_all.core /tmp/stratac2
 sha256sum /tmp/stratac1 /tmp/stratac2   # bit-for-bit identical fixed point!
 ```
 
-`stratac.core` compiles itself in ~5 ms and supports W^X ELF64, `for`, `not`, `struct` (SROA), `defer`, `test`/`assert`/`with mock` (`--test`), `import`, `match`/`case`, `[]u8` slices, `-g` bounds checks, AVX2 SIMD `table.count`/`sum`, string interpolation, and `--xray`.
+`stratac` compiles itself in milliseconds and supports W^X ELF64, Windows PE32+, experimental `linux-arm64` AAPCS64 ELF64, native W^X REPL v2 (`--repl`), `for`, `not`, `struct` (SROA) + static UFCS Level A, `scope a { ... }`, `defer`, `test`/`assert`/`with mock`/`gui_test` (`--test`), `import`, `match`/`case` (incl. multi-pattern), `[]u8` slices, `-g` bounds checks, AVX2 SIMD `table.count`/`sum`/`min`/`max`, string interpolation, zero-heap `fmt(...)`, and `--xray`.
 
 ---
 
@@ -582,9 +582,9 @@ STRATA ships a **100% pure-STRATA, zero-Python binary toolchain** compiled by th
 
 | Tool | Source | Size | Capability |
 |---|---|---:|---|
-| `stratac` | [compiler/stratac.core](../compiler/stratac.core) | ~86 KB | Self-hosting Stage 2 compiler (`Stage 2 == Stage 3` bit-for-bit): W^X Linux ELF64 + W^X Windows PE32+ (`--windows`), `core1 fn`, `enum`, `Result`/`?`, AVX2 SIMD, SHM IPC, OS threads, `--xray`, `--json` (subset of Stage 0; pass flags before `<input.core> <output_bin>`) |
-| `strata-exec` | [tools/strata_exec.core](../tools/strata_exec.core) | ~13 KB | Zero-Python SUEF v1 loader (`memfd_create` + `execveat`, **50.6× faster** than Python) + FIPS 180-4 SHA-256 + `--inspect` JSON |
-| `strata-pack` | [tools/strata_pack.core](../tools/strata_pack.core) | ~19 KB | Streaming SUEF v1 packer (byte-identical to Python) + RFC 4231 HMAC-SHA256 `sign` / `verify-sig` |
+| `stratac` | [`compiler/src/`](../compiler/src/) → `build/stratac_all.core` | 324K | Self-hosting Stage 2 compiler (`Stage 2 == Stage 3` bit-for-bit): W^X Linux ELF64 + W^X Windows PE32+ (`--windows`) + experimental `--arm64` + native W^X REPL v2 (`--repl`), `core1 fn`, `enum`, `Option`/`Result`/`?`, AVX2 SIMD, SHM IPC, OS threads, `scope`, `for ... in`, static UFCS Level A, `--xray`, `--json` (pass flags before `<input.core> <output_bin>`) |
+| `strata-exec` | [tools/strata_exec.core](../tools/strata_exec.core) | 44K | Zero-Python SUEF v1 loader (`memfd_create` + `execveat`, **50.6× faster** than Python) + FIPS 180-4 SHA-256 + `--inspect` JSON |
+| `strata-pack` | [tools/strata_pack.core](../tools/strata_pack.core) | 55K | Streaming SUEF v1 packer (byte-identical to Python) + RFC 4231 HMAC-SHA256 `sign` / `verify-sig` |
 
 The historical Stage 0 compiler (preserved in git tag `legacy-python-stage0`) also introduced **Optimizer v1.2** (automatically disabled under `-g` debug and `strata debug`):
 - **Core 2 → Core 2:** pure `i64` function inlining, Constant Folding & Propagation, Algebraic Simplification, Strength Reduction (`* 2^k → << k`), Dead Code Elimination, and Direct + Additive Tail Call Optimization (TCO).
@@ -711,7 +711,7 @@ Inside the REPL, evaluate expressions (`+ - * / %`, `<< >> & ^ |`, comparisons, 
 
 ## 23. Ergonomic Core 4 Syntax, `std.sys` & Zero-Python Native Toolchain (S0–S3)
 
-STRATA keeps zero GC, zero hidden allocations, and an unchanged Core 0–2 anchor while trimming boilerplate across both Stage 0 and Stage 2 (`compiler/stratac.core`):
+STRATA keeps zero GC, zero hidden allocations, and an unchanged Core 0–2 anchor while trimming boilerplate across the compiler (`compiler/src/*.core`):
 
 - **Named global scalars & grouped declarations:** `var counter: i64 = 10` and `var a, b, c: i64` / `var x, y: i64 = 7` (supports `+=`, `-=`, `*=`, hex/negative initializers, and `{name}` interpolation in `print(...)`; lowered to static `rwdata` slots in Stage 2 and `__gv_<stem>` SoA table in Stage 0).
 - **Bare `return`:** omit `0` inside void helpers (`return`).
@@ -739,4 +739,18 @@ bump()
 if (calls == 1 and x == 7) or y == 0 {
     print("{calls} {abs_v(lut.v[1])} {lut.v[3]}")
 }
+```
+
+---
+
+## 24. Core 4 & Core 5 Ergonomics (`0.8.0`)
+
+Rounds 37–41 add everyday collections, zero-copy iteration, scoped arena rewind, static value methods, and ergonomic error helpers with **zero GC and zero hidden heap allocation**. See the full guide with API tables and side-by-side comparisons vs Python, Java, and Rust in [docs/CORE4_CORE5.md](CORE4_CORE5.md).
+
+- **Core 4 (`examples/core4_demo.core`):** `std.list` (`i64`), `std.flist` (`f64`), `std.strlist` (`[]u8`), `std.strbuf`, `std.dict` iteration (`next_slot`/`slot_key`/`slot_val`), `O(n)` `std.string` cursors (zero imports), `unwrap_or(r, fallback)`, `unwrap_err(r)`, `expect(r, "msg")`, and `s == "lit"` / `s != "lit"`.
+- **Core 5 (`examples/core5_demo.core`):** `slice_from_raw(ptr, len)`, zero-copy `strlist.get` / `strbuf.slice`, `for ... in list(l) / flist(l) / strlist(l) / dict(d) / lines(doc) / split(s, delim)`, deterministic `scope a { ... }` rewind (incl. `break`/`continue` unwind, max nesting `< 32`), static UFCS Level A (`fn Type.method(self: Type, ...) [-> Type]`), and top-level `?`.
+
+```bash
+./build/strata run examples/core4_demo.core
+./build/strata run examples/core5_demo.core
 ```

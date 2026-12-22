@@ -3,22 +3,29 @@
 FILE ?= examples/exit42.core
 OUT  ?= build/$(basename $(notdir $(FILE)))
 BINS := strata stratac strata-exec strata-pack strata-doc strata-mutate strata-fetch strata-debug
+STRATAC_PARTS := $(sort $(wildcard compiler/src/*.core))
+STRATAC_SRC   := build/stratac_all.core
 
 test:
 	./scripts/test.sh
 
-# Self-hosted zero-Python bootstrap: uses build/stratac if present, else official seed bin/stratac.
+# Self-hosted zero-Python bootstrap: assembles compiler/src/*.core -> build/stratac_all.core,
+# then seeds from build/stratac if present, else official seed bin/stratac.
 # (Historical Stage 0 Python compiler is preserved in git tag `legacy-python-stage0`.)
-bootstrap:
+$(STRATAC_SRC): $(STRATAC_PARTS)
+	@mkdir -p build
+	@LC_ALL=C cat $(STRATAC_PARTS) > $(STRATAC_SRC).tmp && mv -f $(STRATAC_SRC).tmp $(STRATAC_SRC)
+
+bootstrap: $(STRATAC_SRC)
 	@mkdir -p build
 	@SEED=""; \
 	if [ -s build/stratac ] && [ -x build/stratac ]; then SEED="./build/stratac"; \
 	elif [ -s bin/stratac ] && [ -x bin/stratac ]; then SEED="./bin/stratac"; \
 	else echo "error: neither build/stratac nor bin/stratac found" >&2; exit 1; fi; \
 	echo "Seeding from $$SEED"; \
-	"$$SEED" compiler/stratac.core build/stratac0
-	./build/stratac0 compiler/stratac.core build/stratac1
-	./build/stratac1 compiler/stratac.core build/stratac.tmp
+	"$$SEED" $(STRATAC_SRC) build/stratac0
+	./build/stratac0 $(STRATAC_SRC) build/stratac1
+	./build/stratac1 $(STRATAC_SRC) build/stratac.tmp
 	cmp build/stratac1 build/stratac.tmp
 	mv -f build/stratac.tmp build/stratac
 	rm -f build/stratac0 build/stratac1
@@ -45,7 +52,7 @@ promote: bootstrap test
 repl: build/stratac
 	./build/stratac --repl
 
-build/stratac: compiler/stratac.core
+build/stratac: $(STRATAC_PARTS)
 	$(MAKE) bootstrap
 
 build:

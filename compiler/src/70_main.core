@@ -1,0 +1,306 @@
+# --- Entry point ---
+
+if os.argc() >= 2 {
+    rflag = os.argv(1)
+    if rflag.len == 6 and rflag[0] == 45 and rflag[1] == 45 and rflag[2] == 114 and rflag[3] == 101 and rflag[4] == 112 and rflag[5] == 108 {
+        exit(run_repl())
+    }
+}
+
+fn parse_log_lvl_arg(s: []u8, off: i64) -> i64 {
+    n = s.len - off
+    if n == 5 and s[off] == 100 and s[off + 1] == 101 and s[off + 2] == 98 and s[off + 3] == 117 and s[off + 4] == 103 { return 0 }
+    if n == 4 and s[off] == 105 and s[off + 1] == 110 and s[off + 2] == 102 and s[off + 3] == 111 { return 1 }
+    if n == 4 and s[off] == 119 and s[off + 1] == 97 and s[off + 2] == 114 and s[off + 3] == 110 { return 2 }
+    if n == 5 and s[off] == 101 and s[off + 1] == 114 and s[off + 2] == 114 and s[off + 3] == 111 and s[off + 4] == 114 { return 3 }
+    if n == 3 and s[off] == 111 and s[off + 1] == 102 and s[off + 2] == 102 { return 4 }
+    return -1
+}
+
+fn parse_log_fmt_arg(s: []u8, off: i64) -> i64 {
+    n = s.len - off
+    if n == 4 and s[off] == 106 and s[off + 1] == 115 and s[off + 2] == 111 and s[off + 3] == 110 { return 0 }
+    if n == 4 and s[off] == 116 and s[off + 1] == 101 and s[off + 2] == 120 and s[off + 3] == 116 { return 1 }
+    if n == 6 and s[off] == 115 and s[off + 1] == 121 and s[off + 2] == 115 and s[off + 3] == 108 and s[off + 4] == 111 and s[off + 5] == 103 { return 2 }
+    return -1
+}
+
+fn parse_log_size_arg(s: []u8, off: i64) -> i64 {
+    val = 0
+    i = off
+    loop i < s.len {
+        c = s[i]
+        if c >= 48 and c <= 57 {
+            val = val * 10 + (c - 48)
+        } else {
+            if c == 107 or c == 75 { return val * 1024 }
+            if c == 109 or c == 77 { return val * 1048576 }
+            return -1
+        }
+        i += 1
+    }
+    return val
+}
+
+g_opt_log_cmd = -1
+g_opt_log_size = 65536
+
+if os.argc() < 2 {
+    print("Usage: stratac [--repl | --check | --test | --bench | --xray | -g | --windows | --arm64 | --json | --protect | --target linux-x86_64|windows-x86_64|linux-arm64 | --log-path=... | --log-level=... | --log-cmd=... | --log-size=... | --log-format=...] <input.core> [output_bin]")
+    exit(1)
+}
+
+ai = 1
+argc_n = os.argc()
+loop ai < argc_n {
+    fl = os.argv(ai)
+    if fl.len == 0 or fl[0] != 45 { break }
+    if fl.len >= 11 and fl[1] == 45 and fl[2] == 108 and fl[3] == 111 and fl[4] == 103 and fl[5] == 45 and fl[6] == 112 and fl[7] == 97 and fl[8] == 116 and fl[9] == 104 and fl[10] == 61 {
+        pn = fl.len - 11
+        if pn > 255 { pn = 255 }
+        for lpi in 0..pn { g_opt_log_path[lpi] = fl[11 + lpi] }
+        g_opt_log_plen = pn
+        g_opt_log_any = 1
+    } else if fl.len >= 12 and fl[1] == 45 and fl[2] == 108 and fl[3] == 111 and fl[4] == 103 and fl[5] == 45 and fl[6] == 108 and fl[7] == 101 and fl[8] == 118 and fl[9] == 101 and fl[10] == 108 and fl[11] == 61 {
+        lv = parse_log_lvl_arg(fl, 12)
+        if lv < 0 {
+            print("stratac: invalid --log-level (expected debug|info|warn|error|off)")
+            exit(2)
+        }
+        g_opt_log_lvl = lv
+        g_opt_log_any = 1
+    } else if fl.len >= 10 and fl[1] == 45 and fl[2] == 108 and fl[3] == 111 and fl[4] == 103 and fl[5] == 45 and fl[6] == 99 and fl[7] == 109 and fl[8] == 100 and fl[9] == 61 {
+        cv = parse_log_lvl_arg(fl, 10)
+        if cv < 0 {
+            print("stratac: invalid --log-cmd (expected debug|info|warn|error|off)")
+            exit(2)
+        }
+        g_opt_log_cmd = cv
+        g_opt_log_any = 1
+    } else if fl.len >= 11 and fl[1] == 45 and fl[2] == 108 and fl[3] == 111 and fl[4] == 103 and fl[5] == 45 and fl[6] == 115 and fl[7] == 105 and fl[8] == 122 and fl[9] == 101 and fl[10] == 61 {
+        sv = parse_log_size_arg(fl, 11)
+        if sv <= 0 {
+            print("stratac: invalid --log-size (expected e.g. 16k|64k|256k|1m)")
+            exit(2)
+        }
+        g_opt_log_size = sv
+        g_opt_log_any = 1
+    } else if fl.len >= 13 and fl[1] == 45 and fl[2] == 108 and fl[3] == 111 and fl[4] == 103 and fl[5] == 45 and fl[6] == 102 and fl[7] == 111 and fl[8] == 114 and fl[9] == 109 and fl[10] == 97 and fl[11] == 116 and fl[12] == 61 {
+        fv = parse_log_fmt_arg(fl, 13)
+        if fv < 0 {
+            print("stratac: invalid --log-format (expected json|text|syslog)")
+            exit(2)
+        }
+        g_opt_log_fmt = fv
+        g_opt_log_any = 1
+    } else if fl.len == 2 and fl[1] == 103 {
+        g_bounds_chk = 1
+    } else if fl.len == 7 and fl[1] == 45 and fl[2] == 99 and fl[3] == 104 and fl[4] == 101 and fl[5] == 99 and fl[6] == 107 {
+        g_check_mode = 1
+    } else if fl.len == 6 and fl[1] == 45 and fl[2] == 120 and fl[3] == 114 and fl[4] == 97 and fl[5] == 121 {
+        g_run_tests = 1
+    } else if fl.len == 9 and fl[1] == 45 and fl[2] == 119 and fl[3] == 105 and fl[4] == 110 and fl[5] == 100 and fl[6] == 111 and fl[7] == 119 and fl[8] == 115 {
+        g_win64 = 1
+    } else if fl.len == 7 and fl[1] == 45 and fl[2] == 97 and fl[3] == 114 and fl[4] == 109 and fl[5] == 54 and fl[6] == 52 {
+        g_arm64 = 1
+    } else if fl.len == 6 and fl[1] == 45 and fl[2] == 106 and fl[3] == 115 and fl[4] == 111 and fl[5] == 110 {
+        g_emit_suef = 1
+    } else if fl.len == 6 and fl[1] == 45 and fl[2] == 116 and fl[3] == 101 and fl[4] == 115 and fl[5] == 116 {
+        g_test_mode = 1
+    } else if fl.len == 7 and fl[1] == 45 and fl[2] == 98 and fl[3] == 101 and fl[4] == 110 and fl[5] == 99 and fl[6] == 104 {
+        g_bench_mode = 1
+    } else if fl.len == 10 and fl[1] == 45 and fl[2] == 99 and fl[3] == 111 and fl[4] == 118 and fl[5] == 101 and fl[6] == 114 and fl[7] == 97 and fl[8] == 103 and fl[9] == 101 {
+        g_cov_mode = 1
+    } else if fl.len == 5 and fl[1] == 45 and fl[2] == 116 and fl[3] == 97 and fl[4] == 103 {
+        ai += 1
+        if ai >= argc_n { print("stratac: missing value for --tag"); exit(2) }
+        tv = os.argv(ai)
+        tl = tv.len
+        if tl > 63 { tl = 63 }
+        for k in 0..tl { g_fl_tag[k] = tv[k] }
+        g_fl_tag_len = tl
+    } else if fl.len == 13 and fl[1] == 45 and fl[2] == 101 and fl[3] == 120 and fl[4] == 99 and fl[5] == 108 and fl[6] == 117 and fl[7] == 100 and fl[8] == 101 and fl[9] == 45 and fl[10] == 116 and fl[11] == 97 and fl[12] == 103 {
+        ai += 1
+        if ai >= argc_n { print("stratac: missing value for --exclude-tag"); exit(2) }
+        xv = os.argv(ai)
+        xl = xv.len
+        if xl > 63 { xl = 63 }
+        for k in 0..xl { g_fl_xtag[k] = xv[k] }
+        g_fl_xtag_len = xl
+    } else if fl.len == 8 and fl[1] == 45 and fl[2] == 102 and fl[3] == 105 and fl[4] == 108 and fl[5] == 116 and fl[6] == 101 and fl[7] == 114 {
+        ai += 1
+        if ai >= argc_n { print("stratac: missing value for --filter"); exit(2) }
+        fv = os.argv(ai)
+        fvl = fv.len
+        if fvl > 127 { fvl = 127 }
+        for k in 0..fvl { g_fl_flt[k] = fv[k] }
+        g_fl_flt_len = fvl
+    } else if fl.len == 9 and fl[1] == 45 and fl[2] == 99 and fl[3] == 111 and fl[4] == 118 and fl[5] == 45 and fl[6] == 111 and fl[7] == 117 and fl[8] == 116 {
+        ai += 1
+        if ai >= argc_n {
+            print("stratac: missing value for --cov-out")
+            exit(2)
+        }
+        cp = os.argv(ai)
+        cl = cp.len
+        if cl > 240 { cl = 240 }
+        for k in 0..cl { g_cov_out[k] = cp[k] }
+        g_cov_out_len = cl
+    } else if fl.len == 9 and fl[1] == 45 and fl[2] == 112 and fl[3] == 114 and fl[4] == 111 and fl[5] == 116 and fl[6] == 101 and fl[7] == 99 and fl[8] == 116 {
+        g_protect = 1
+    } else if fl.len == 13 and fl[1] == 45 and fl[2] == 119 and fl[3] == 97 and fl[4] == 114 and fl[5] == 110 and fl[6] == 45 and fl[7] == 117 and fl[8] == 110 and fl[9] == 117 and fl[10] == 115 and fl[11] == 101 and fl[12] == 100 {
+        g_warn_unused = 1
+    } else if fl.len == 2 and fl[0] == 45 and fl[1] == 73 {
+        ai += 1
+        if ai >= argc_n {
+            print("stratac: missing value for -I")
+            exit(2)
+        }
+        inc = os.argv(ai)
+        if g_dep_inc_cnt < 32 and g_dep_buf_pos + inc.len + 1 < 8192 {
+            id = g_dep_inc_cnt
+            deps_inc.name_off[id] = g_dep_buf_pos
+            deps_inc.name_len[id] = 0
+            deps_inc.dir_off[id] = g_dep_buf_pos
+            for k in 0..inc.len {
+                g_dep_buf[g_dep_buf_pos + k] = inc[k]
+            }
+            g_dep_buf_pos += inc.len
+            deps_inc.dir_len[id] = inc.len
+            g_dep_inc_cnt = id + 1
+        }
+    } else if fl.len == 5 and fl[1] == 45 and fl[2] == 100 and fl[3] == 101 and fl[4] == 112 {
+        ai += 1
+        if ai >= argc_n {
+            print("stratac: missing value for --dep")
+            exit(2)
+        }
+        dv = os.argv(ai)
+        eqi = -1
+        for k in 0..dv.len {
+            if dv[k] == 61 {
+                eqi = k
+                break
+            }
+        }
+        if eqi > 0 and eqi + 1 < dv.len and g_dep_inc_cnt < 32 and g_dep_buf_pos + dv.len + 1 < 8192 {
+            id = g_dep_inc_cnt
+            deps_inc.name_off[id] = g_dep_buf_pos
+            deps_inc.name_len[id] = eqi
+            for k in 0..eqi {
+                g_dep_buf[g_dep_buf_pos + k] = dv[k]
+            }
+            g_dep_buf_pos += eqi
+            deps_inc.dir_off[id] = g_dep_buf_pos
+            dlen = dv.len - eqi - 1
+            for k in 0..dlen {
+                g_dep_buf[g_dep_buf_pos + k] = dv[eqi + 1 + k]
+            }
+            g_dep_buf_pos += dlen
+            deps_inc.dir_len[id] = dlen
+            g_dep_inc_cnt = id + 1
+        }
+    } else if fl.len == 4 and fl[1] == 45 and fl[2] == 105 and fl[3] == 114 {
+        g_ir_mode = 1
+        g_run_tests = 1
+        g_emit_suef = 1
+    } else if fl.len == 7 and fl[1] == 45 and fl[2] == 108 and fl[3] == 97 and fl[4] == 121 and fl[5] == 101 and fl[6] == 114 {
+        ai += 1
+        if ai >= argc_n {
+            print("stratac: missing value for --layer")
+            exit(2)
+        }
+        lv = os.argv(ai)
+        ll = lv.len
+        if ll > 31 { ll = 31 }
+        for k in 0..ll { g_layer_buf[k] = lv[k] }
+        g_layer_len = ll
+    } else if fl.len == 8 and fl[1] == 45 and fl[2] == 116 and fl[3] == 97 and fl[4] == 114 and fl[5] == 103 and fl[6] == 101 and fl[7] == 116 {
+        ai += 1
+        if ai >= argc_n {
+            print("stratac: missing value for --target")
+            exit(2)
+        }
+        tgt = os.argv(ai)
+        if tgt.len == 14 and tgt[0] == 119 and tgt[1] == 105 and tgt[2] == 110 and tgt[3] == 100 and tgt[4] == 111 and tgt[5] == 119 and tgt[6] == 115 and tgt[7] == 45 and tgt[8] == 120 and tgt[9] == 56 and tgt[10] == 54 and tgt[11] == 95 and tgt[12] == 54 and tgt[13] == 52 {
+            g_win64 = 1
+        } else if tgt.len == 12 and tgt[0] == 108 and tgt[1] == 105 and tgt[2] == 110 and tgt[3] == 117 and tgt[4] == 120 and tgt[5] == 45 and tgt[6] == 120 and tgt[7] == 56 and tgt[8] == 54 and tgt[9] == 95 and tgt[10] == 54 and tgt[11] == 52 {
+            g_win64 = 0
+        } else {
+            print("stratac: unknown target (expected linux-x86_64|windows-x86_64)")
+            exit(2)
+        }
+    } else {
+        print("stratac: unknown flag/target (expected -g, --check, --test, --bench, --xray, --windows, --json, --protect, --target)")
+        exit(2)
+    }
+    ai += 1
+}
+no_out_ok = 0
+if g_check_mode == 1 or g_run_tests == 1 {
+    no_out_ok = 1
+}
+has_out = 1
+if no_out_ok == 1 and ai + 1 == argc_n {
+    has_out = 0
+} else if ai + 2 > argc_n {
+    print("Usage: stratac [flags] <input.core> <output_bin>")
+    exit(1)
+}
+in_path = os.argv(ai)
+out_arg_i = ai
+if has_out == 1 {
+    out_arg_i = ai + 1
+}
+out_path = os.argv(out_arg_i)
+
+# Save compiler executable directory prefix for resolving `import std.*` from any cwd
+exe_arg0 = os.argv(0)
+exe_sl = -1
+for ei in 0..exe_arg0.len {
+    if exe_arg0[ei] == 47 { exe_sl = ei }
+}
+if exe_sl >= 0 and exe_sl + 1 < 512 {
+    ei = 0
+    loop ei <= exe_sl {
+        exe_dir[ei] = exe_arg0[ei]
+        ei += 1
+    }
+    g_exe_dir_len = exe_sl + 1
+} else {
+    g_exe_dir_len = 0
+}
+
+# Save full input file path for file:line:col diagnostics
+ip_n = in_path.len
+if ip_n > 511 { ip_n = 511 }
+for ipi in 0..ip_n {
+    g_in_path[ipi] = in_path[ipi]
+}
+g_in_path_len = ip_n
+
+# Save input file directory prefix for resolving relative `import` paths
+last_sl = -1
+for di in 0..in_path.len {
+    if in_path[di] == 47 { last_sl = di }
+}
+if last_sl >= 0 and last_sl + 1 < 512 {
+    di = 0
+    loop di <= last_sl {
+        in_dir[di] = in_path[di]
+        di += 1
+    }
+    g_defer_last_sl = last_sl + 1
+} else {
+    g_defer_last_sl = 0
+}
+
+rfd = file_open(in_path, "r")
+if rfd < 0 {
+    print("stratac: failed to open input file")
+    exit(2)
+}
+g_src_len = file_read(rfd, src, 524288)
+g_main_src_len = g_src_len
+file_close(rfd)
+
