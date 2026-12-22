@@ -139,6 +139,10 @@ def load_project(start: Path | None = None) -> StrataProject:
             "No strata.toml found in current or parent directories (pass a .core file or run 'strata new <name>')"
         )
     raw = tomllib.loads(manifest.read_text(encoding="utf-8"))
+    if "package" in raw and "project" not in raw:
+        raise ValueError(
+            f"{manifest}: found [package] section without [project]; rename [package] to [project]"
+        )
     root = manifest.parent
     proj = raw.get("project", {})
     bld = raw.get("build", {})

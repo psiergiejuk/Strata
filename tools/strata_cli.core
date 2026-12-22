@@ -33,8 +33,10 @@ buf _repo[4096]
 buf _toml[16384]
 buf _pipe_buf[16384]
 buf _t_name[256]
+buf _t_version[64]
 buf _t_entry[512]
 buf _t_target[64]
+buf _t_root[64]
 buf _vbuf1[16384]
 buf _vbuf2[16384]
 buf _vsha_tail[64]
@@ -42,8 +44,8 @@ buf _vsha_tail[64]
 var g_cap_len, g_v_bytes, g_v_repro, g_v_rwx, g_v_wx_ok, t_has_deps: i64
 buf _t_outdir[512]
 buf _st_digits[24]
-var pool_pos, repo_len, t_name_len, t_entry_len, t_target_len: i64
-var t_outdir_len, t_debug, t_protect, has_toml: i64
+var pool_pos, repo_len, t_name_len, t_version_len, t_entry_len, t_target_len, t_root_len: i64
+var t_outdir_len, t_debug, t_protect, t_min_mutate, has_toml: i64
 
 table _argv[256] {
     p: i64
@@ -1356,11 +1358,67 @@ fn _toml_match_key(a: i64, b: i64, key: []u8) -> i64 {
 }
 
 @no_alloc
+fn _toml_parse_int(vs: i64, ve: i64) -> i64 {
+    val = 0
+    for k in vs..ve {
+        c = _toml[k]
+        if c >= 48 and c <= 57 { val = val * 10 + (c - 48) }
+    }
+    return val
+}
+
+@no_alloc
+fn _toml_prefix_root(buf_ptr: i64, cur_len: i64, cap: i64) -> i64 {
+    if t_root_len == 0 or cur_len == 0 { return cur_len }
+    if strata_common.rd_u8(buf_ptr) == 47 { return cur_len }
+    if t_root_len + cur_len >= cap { return cur_len }
+    # Shift right by t_root_len
+    k = cur_len - 1
+    loop k >= 0 {
+        strata_common.wr_u8(buf_ptr + k + t_root_len, strata_common.rd_u8(buf_ptr + k))
+        k -= 1
+    }
+    for j in 0..t_root_len {
+        strata_common.wr_u8(buf_ptr + j, _t_root[j])
+    }
+    return cur_len + t_root_len
+}
+
+@no_alloc
 fn _load_toml() -> i64 {
     has_toml = 0
     t_has_deps = 0
-    p = _intern_str("strata.toml")
-    fd = sys.open(p, 0, 0)
+    t_name_len = 0
+    t_version_len = 0
+    t_entry_len = 0
+    t_target_len = 0
+    t_outdir_len = 0
+    t_root_len = 0
+    t_debug = 0
+    t_protect = 0
+    t_min_mutate = 0
+    # Search cwd and up to 8 parent directories (native find_manifest)
+    fd = -1
+    depth = 0
+    loop depth <= 8 {
+        p = _pool_cur()
+        rl = 0
+        for d in 0..depth {
+            _pb_str("../")
+            _t_root[rl] = 46
+            _t_root[rl + 1] = 46
+            _t_root[rl + 2] = 47
+            rl += 3
+        }
+        _pb_str("strata.toml")
+        _pb_ch(0)
+        fd = sys.open(p, 0, 0)
+        if fd >= 0 {
+            t_root_len = rl
+            break
+        }
+        depth += 1
+    }
     if fd < 0 { return 0 }
     tsl = _toml[0..16384]
     tp = sys.slice_ptr(tsl)
@@ -1373,7 +1431,10 @@ fn _load_toml() -> i64 {
     sys.close(fd)
     has_toml = 1
     pos = 0
-    in_proj = 0
+    # sec: 0=other, 1=[project], 2=[build], 3=[quality]
+    sec = 0
+    has_proj = 0
+    has_pkg = 0
     loop pos < n {
         le = pos
         loop le < n and _toml[le] != 10 {
@@ -1394,13 +1455,21 @@ fn _load_toml() -> i64 {
         if a < b and _toml[a] == 91 {
             if b - a >= 14 and _toml_match_key(a, b, "[dependencies]") == 1 {
                 t_has_deps = 1
-                in_proj = 0
+                sec = 0
             } else if b - a >= 9 and _toml_match_key(a, b, "[project]") == 1 {
-                in_proj = 1
+                has_proj = 1
+                sec = 1
+            } else if b - a >= 7 and _toml_match_key(a, b, "[build]") == 1 {
+                sec = 2
+            } else if b - a >= 9 and _toml_match_key(a, b, "[quality]") == 1 {
+                sec = 3
+            } else if b - a >= 9 and _toml_match_key(a, b, "[package]") == 1 {
+                has_pkg = 1
+                sec = 0
             } else {
-                in_proj = 0
+                sec = 0
             }
-        } else if in_proj == 1 and a < b and _toml[a] != 35 {
+        } else if sec > 0 and a < b and _toml[a] != 35 {
             eq = a
             loop eq < b and _toml[eq] != 61 { eq = eq + 1 }
             if eq < b {
@@ -1416,49 +1485,89 @@ fn _load_toml() -> i64 {
                     if c != 32 and c != 9 { break }
                     vs += 1
                 }
-                ve = b
-                # strip quotes if present
+                # Strip inline # comments outside quotes
+                ve = vs
+                if ve < b and _toml[ve] == 34 {
+                    ve += 1
+                    loop ve < b and _toml[ve] != 34 { ve += 1 }
+                    if ve < b { ve += 1 }
+                } else {
+                    loop ve < b and _toml[ve] != 35 { ve += 1 }
+                    loop ve > vs {
+                        c = _toml[ve - 1]
+                        if c != 32 and c != 9 and c != 13 { break }
+                        ve -= 1
+                    }
+                }
                 if ve - vs >= 2 and _toml[vs] == 34 and _toml[ve - 1] == 34 {
                     vs += 1
                     ve -= 1
                 }
-                if _toml_match_key(a, ke, "name") == 1 {
-                    len = ve - vs
-                    if len > 250 { len = 250 }
-                    for j in 0..len {
-                        _t_name[j] = _toml[vs + j]
+                if sec == 1 {
+                    if _toml_match_key(a, ke, "name") == 1 {
+                        len = ve - vs
+                        if len > 250 { len = 250 }
+                        for j in 0..len { _t_name[j] = _toml[vs + j] }
+                        t_name_len = len
+                    } else if _toml_match_key(a, ke, "version") == 1 {
+                        len = ve - vs
+                        if len > 60 { len = 60 }
+                        for j in 0..len { _t_version[j] = _toml[vs + j] }
+                        t_version_len = len
+                    } else if _toml_match_key(a, ke, "entry") == 1 {
+                        len = ve - vs
+                        if len > 440 { len = 440 }
+                        for j in 0..len { _t_entry[j] = _toml[vs + j] }
+                        t_entry_len = len
+                    } else if _toml_match_key(a, ke, "target") == 1 {
+                        len = ve - vs
+                        if len > 60 { len = 60 }
+                        for j in 0..len { _t_target[j] = _toml[vs + j] }
+                        t_target_len = len
+                    } else if _toml_match_key(a, ke, "output_dir") == 1 {
+                        len = ve - vs
+                        if len > 440 { len = 440 }
+                        for j in 0..len { _t_outdir[j] = _toml[vs + j] }
+                        t_outdir_len = len
+                    } else if _toml_match_key(a, ke, "debug") == 1 and _toml_match_key(vs, ve, "true") == 1 {
+                        t_debug = 1
+                    } else if _toml_match_key(a, ke, "protect") == 1 and _toml_match_key(vs, ve, "true") == 1 {
+                        t_protect = 1
                     }
-                    t_name_len = len
-                } else if _toml_match_key(a, ke, "entry") == 1 {
-                    len = ve - vs
-                    if len > 500 { len = 500 }
-                    for j in 0..len {
-                        _t_entry[j] = _toml[vs + j]
+                } else if sec == 2 {
+                    if _toml_match_key(a, ke, "target") == 1 {
+                        len = ve - vs
+                        if len > 60 { len = 60 }
+                        for j in 0..len { _t_target[j] = _toml[vs + j] }
+                        t_target_len = len
+                    } else if _toml_match_key(a, ke, "output_dir") == 1 {
+                        len = ve - vs
+                        if len > 440 { len = 440 }
+                        for j in 0..len { _t_outdir[j] = _toml[vs + j] }
+                        t_outdir_len = len
+                    } else if _toml_match_key(a, ke, "debug") == 1 and _toml_match_key(vs, ve, "true") == 1 {
+                        t_debug = 1
+                    } else if _toml_match_key(a, ke, "protect") == 1 and _toml_match_key(vs, ve, "true") == 1 {
+                        t_protect = 1
                     }
-                    t_entry_len = len
-                } else if _toml_match_key(a, ke, "target") == 1 {
-                    len = ve - vs
-                    if len > 60 { len = 60 }
-                    for j in 0..len {
-                        _t_target[j] = _toml[vs + j]
+                } else if sec == 3 {
+                    if _toml_match_key(a, ke, "min_mutate_score") == 1 {
+                        t_min_mutate = _toml_parse_int(vs, ve)
                     }
-                    t_target_len = len
-                } else if _toml_match_key(a, ke, "output_dir") == 1 {
-                    len = ve - vs
-                    if len > 500 { len = 500 }
-                    for j in 0..len {
-                        _t_outdir[j] = _toml[vs + j]
-                    }
-                    t_outdir_len = len
-                } else if _toml_match_key(a, ke, "debug") == 1 and _toml_match_key(vs, ve, "true") == 1 {
-                    t_debug = 1
-                } else if _toml_match_key(a, ke, "protect") == 1 and _toml_match_key(vs, ve, "true") == 1 {
-                    t_protect = 1
                 }
             }
         }
         pos = le + 1
     }
+    if has_pkg == 1 and has_proj == 0 {
+        _puts(2, "error: strata.toml uses [package], expected [project] (rename [package] -> [project])\n")
+        exit(1)
+    }
+    # Resolve entry & output_dir relative to the directory holding strata.toml
+    esl = _t_entry[0..512]
+    t_entry_len = _toml_prefix_root(sys.slice_ptr(esl), t_entry_len, 512)
+    osl = _t_outdir[0..512]
+    t_outdir_len = _toml_prefix_root(sys.slice_ptr(osl), t_outdir_len, 512)
     return 1
 }
 
@@ -1554,7 +1663,7 @@ if argc == 2 {
         _puts(1, "    \"struct_sroa\": true,\n    \"enums\": true,\n    \"result_type\": true,\n    \"try_operator\": true,\n    \"must_use_result\": true,\n    \"debug_error_return_trace\": true,\n    \"xray_error_flow\": true,\n    \"table_soa\": true,\n    \"table_aos\": true,\n    \"simd_avx2\": true,\n    \"soa_min_max\": true,\n    \"soa_fusion\": true,\n    \"slices_u8\": true,\n    \"defer\": true,\n    \"string_interpolation\": true,\n")
         _puts(1, "    \"effect_no_alloc\": true,\n    \"effect_no_io\": true,\n    \"effect_no_syscall\": true,\n    \"effect_pure\": true,\n    \"compile_time_tests_and_mocks\": true,\n    \"doc_comments_and_doctests\": true,\n    \"inline_core1_asm\": true,\n    \"generics\": false,\n    \"option_type\": true,\n    \"project_manifest_toml\": true,\n    \"package_dependencies_toml\": true,\n    \"target_conditional_compilation\": true,\n    \"extern_dll_imports\": true,\n")
         _puts(1, "    \"resource_must_close\": true,\n    \"modulo_operator\": true,\n    \"if_expressions\": true,\n    \"print_expr_interpolation\": true,\n    \"implicit_exit_zero\": true,\n    \"native_wx_repl\": true,\n    \"sys_wx_exec\": true,\n    \"tuples\": false,\n    \"closures\": false,\n    \"async_await\": false,\n    \"garbage_collector\": false,\n    \"implicit_malloc\": false\n  },\n")
-        _puts(1, "  \"stdlib\": [\n    \"std.arena\",\n    \"std.atomic\",\n    \"std.channel\",\n    \"std.codec\",\n    \"std.collections\",\n    \"std.crypto\",\n    \"std.datetime\",\n    \"std.dev\",\n    \"std.dict\",\n    \"std.file\",\n    \"std.fs\",\n    \"std.io\",\n    \"std.ipc\",\n    \"std.json\",\n    \"std.json_scan\",\n    \"std.list\",\n    \"std.log\",\n    \"std.math\",\n    \"std.net\",\n    \"std.os\",\n    \"std.path\",\n    \"std.process\",\n    \"std.re\",\n    \"std.sha256\",\n    \"std.string\",\n    \"std.sync\",\n    \"std.sys\",\n    \"std.time\",\n    \"std.toml\",\n    \"std.ui\",\n    \"std.wayland\"\n  ]\n}\n")
+        _puts(1, "  \"stdlib\": [\n    \"std.arena\",\n    \"std.atomic\",\n    \"std.channel\",\n    \"std.codec\",\n    \"std.collections\",\n    \"std.crypto\",\n    \"std.datetime\",\n    \"std.dev\",\n    \"std.dict\",\n    \"std.file\",\n    \"std.fmt\",\n    \"std.fs\",\n    \"std.io\",\n    \"std.ipc\",\n    \"std.json\",\n    \"std.json_scan\",\n    \"std.list\",\n    \"std.log\",\n    \"std.math\",\n    \"std.net\",\n    \"std.os\",\n    \"std.path\",\n    \"std.process\",\n    \"std.re\",\n    \"std.sha256\",\n    \"std.string\",\n    \"std.sync\",\n    \"std.sys\",\n    \"std.time\",\n    \"std.toml\",\n    \"std.ui\",\n    \"std.wayland\"\n  ]\n}\n")
         exit(0)
     }
 }
@@ -3141,6 +3250,90 @@ if strata_common.str_eq(cmd, "new") == 1 and argc == 3 {
     }
 }
 
+# 6b) project [--json] -> inspect strata.toml manifest (native replacement for project.py load_project)
+if strata_common.str_eq(cmd, "project") == 1 {
+    pr_json = 0
+    pi = 2
+    loop pi < argc {
+        if _cstr_eq(rd_u64(argv_ptr + pi * 8), "--json") == 1 { pr_json = 1 }
+        pi += 1
+    }
+    if _load_toml() == 0 {
+        if pr_json == 1 {
+            strata_common.j_reset()
+            strata_common.j_str("{\"schema_version\":\"1.0\",\"ok\":false,\"command\":\"project\",\"error\":\"No strata.toml found in current or parent directories\"}\n")
+            strata_common.j_flush(1)
+        } else {
+            _puts(2, "error: no strata.toml found in current or parent directories\n")
+        }
+        exit(1)
+    }
+    if pr_json == 1 {
+        strata_common.j_reset()
+        strata_common.j_str("{\"schema_version\":\"1.0\",\"ok\":true,\"command\":\"project\",\"engine\":\"native\",\"manifest\":\"")
+        for j in 0..t_root_len { strata_common.j_ch_escaped(_t_root[j]) }
+        strata_common.j_str("strata.toml\",\"name\":\"")
+        for j in 0..t_name_len { strata_common.j_ch_escaped(_t_name[j]) }
+        strata_common.j_str("\",\"version\":\"")
+        if t_version_len > 0 {
+            for j in 0..t_version_len { strata_common.j_ch_escaped(_t_version[j]) }
+        } else {
+            strata_common.j_str("0.1.0")
+        }
+        strata_common.j_str("\",\"entry\":\"")
+        for j in 0..t_entry_len { strata_common.j_ch_escaped(_t_entry[j]) }
+        strata_common.j_str("\",\"target\":\"")
+        if t_target_len > 0 {
+            for j in 0..t_target_len { strata_common.j_ch_escaped(_t_target[j]) }
+        } else {
+            strata_common.j_str("linux-x86_64")
+        }
+        strata_common.j_str("\",\"output_dir\":\"")
+        if t_outdir_len > 0 {
+            for j in 0..t_outdir_len { strata_common.j_ch_escaped(_t_outdir[j]) }
+        } else {
+            for j in 0..t_root_len { strata_common.j_ch_escaped(_t_root[j]) }
+            strata_common.j_str("build")
+        }
+        strata_common.j_str("\",\"debug\":")
+        if t_debug == 1 { strata_common.j_str("true") } else { strata_common.j_str("false") }
+        strata_common.j_str(",\"protect\":")
+        if t_protect == 1 { strata_common.j_str("true") } else { strata_common.j_str("false") }
+        strata_common.j_str(",\"min_mutate_score\":")
+        strata_common.j_int(t_min_mutate)
+        strata_common.j_str(",\"has_dependencies\":")
+        if t_has_deps == 1 { strata_common.j_str("true") } else { strata_common.j_str("false") }
+        strata_common.j_str("}\n")
+        strata_common.j_flush(1)
+        exit(0)
+    }
+    strata_common.j_reset()
+    strata_common.j_str("Project: ")
+    for j in 0..t_name_len { strata_common.j_ch(_t_name[j]) }
+    strata_common.j_str("\n  Manifest:   ")
+    for j in 0..t_root_len { strata_common.j_ch(_t_root[j]) }
+    strata_common.j_str("strata.toml\n  Entry:      ")
+    for j in 0..t_entry_len { strata_common.j_ch(_t_entry[j]) }
+    strata_common.j_str("\n  Target:     ")
+    if t_target_len > 0 {
+        for j in 0..t_target_len { strata_common.j_ch(_t_target[j]) }
+    } else {
+        strata_common.j_str("linux-x86_64")
+    }
+    strata_common.j_str("\n  Output dir: ")
+    if t_outdir_len > 0 {
+        for j in 0..t_outdir_len { strata_common.j_ch(_t_outdir[j]) }
+    } else {
+        for j in 0..t_root_len { strata_common.j_ch(_t_root[j]) }
+        strata_common.j_str("build")
+    }
+    strata_common.j_str("\n  Min mutate: ")
+    strata_common.j_int(t_min_mutate)
+    strata_common.j_str("\n")
+    strata_common.j_flush(1)
+    exit(0)
+}
+
 # 7) clean [--json] -> remove strata.toml output_dir safely (zero Python)
 if strata_common.str_eq(cmd, "clean") == 1 {
     cl_json = 0
@@ -3365,17 +3558,42 @@ if is_brt == 1 and sys.access(stratac_bin, 1) == 0 {
             }
             if tgt_p == 0 { tgt_p = _intern_str("linux-x86_64") }
             if out_p == 0 {
-                sn = _cstr_len(src_p)
-                base_n = sn
-                if _cstr_ends_with(src_p, ".core") == 1 { base_n = sn - 5 }
-                out_p = _pool_cur()
-                for j in 0..base_n {
-                    _pb_ch(strata_common.rd_u8(src_p + j))
+                if has_toml == 1 and t_name_len > 0 {
+                    od_dir = _pool_cur()
+                    if t_outdir_len > 0 {
+                        for j in 0..t_outdir_len { _pb_ch(_t_outdir[j]) }
+                    } else {
+                        for j in 0..t_root_len { _pb_ch(_t_root[j]) }
+                        _pb_str("build")
+                    }
+                    _pb_ch(0)
+                    sys.mkdir(od_dir, 493)
+                    out_p = _pool_cur()
+                    if t_outdir_len > 0 {
+                        for j in 0..t_outdir_len { _pb_ch(_t_outdir[j]) }
+                    } else {
+                        for j in 0..t_root_len { _pb_ch(_t_root[j]) }
+                        _pb_str("build")
+                    }
+                    _pb_ch(47)
+                    for j in 0..t_name_len { _pb_ch(_t_name[j]) }
+                    if _cstr_eq(tgt_p, "windows-x86_64") == 1 or _cstr_eq(tgt_p, "universal-x86_64") == 1 {
+                        _pb_str(".exe")
+                    }
+                    _pb_ch(0)
+                } else {
+                    sn = _cstr_len(src_p)
+                    base_n = sn
+                    if _cstr_ends_with(src_p, ".core") == 1 { base_n = sn - 5 }
+                    out_p = _pool_cur()
+                    for j in 0..base_n {
+                        _pb_ch(strata_common.rd_u8(src_p + j))
+                    }
+                    if _cstr_eq(tgt_p, "windows-x86_64") == 1 or _cstr_eq(tgt_p, "universal-x86_64") == 1 {
+                        _pb_str(".exe")
+                    }
+                    _pb_ch(0)
                 }
-                if _cstr_eq(tgt_p, "windows-x86_64") == 1 or _cstr_eq(tgt_p, "universal-x86_64") == 1 {
-                    _pb_str(".exe")
-                }
-                _pb_ch(0)
             }
             if _cstr_eq(tgt_p, "universal-x86_64") == 1 {
                 if sys.access(pack_bin, 1) != 0 {

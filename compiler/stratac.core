@@ -66,7 +66,7 @@ table tok[131072] {
 }
 
 # Local variable table (slots at [rbp - slot*8])
-table vars[1024] {
+table vars[2048] {
     start: i64
     length: i64
 }
@@ -1135,6 +1135,42 @@ fn emit_call(name_start: i64, name_len: i64) {
                         emit_u8(0x50)
                         nargs += 2
                     }
+                } else if nxtk == 30 {
+                    # Sub-slice argument: fn(buf[a..b]) or fn(slice[a..b])
+                    sl_src = find_slicevar_slot(tok.start[aidx], tok.length[aidx])
+                    bro_arg = -1
+                    if sl_src < 0 { bro_arg = find_buf_ro_off(tok.start[aidx], tok.length[aidx]) }
+                    if sl_src >= 0 or bro_arg >= 0 {
+                        scan = aidx + 2
+                        has_range = 0
+                        loop tok.kind[scan] != 31 and tok.kind[scan] != 11 and tok.kind[scan] != 12 {
+                            if tok.kind[scan] == 35 {
+                                has_range = 1
+                                break
+                            }
+                            scan += 1
+                        }
+                        if has_range == 1 {
+                            is_sl = 1
+                            g_tok_i = aidx + 2
+                            parse_expr()
+                            emit_u8(0x50)
+                            eat(35)
+                            parse_expr()
+                            eat(31)
+                            # pop rcx (start); rdx = end - start (len); push len; rax = base + start; push ptr, push len
+                            emit_hex("594889C24829CA52")
+                            if sl_src >= 0 {
+                                emit_hu32("488B85", 0 - sl_src * 8)
+                            } else {
+                                emit_hex("488D05")
+                                add_rw_reloc(bro_arg)
+                                emit_hex("488B00")
+                            }
+                            emit_hex("4801C8595051")
+                            nargs += 2
+                        }
+                    }
                 }
             }
             if is_sl == 0 {
@@ -1350,15 +1386,15 @@ fn parse_primary() -> i64 {
             return 0
         }
         # __sys_argv_ptr() / __sys_shm_* / __sys_time / __sys_monotonic_ns / __sys_sleep_ms / thread_spawn / thread_join
-        if nl == 14 and src[ns] == 95 and src[ns + 1] == 95 and src[ns + 2] == 115 and src[ns + 6] == 97 and peek_kind() == 4 {
+        if tok_is(ns, nl, "__sys_argv_ptr") == 1 and peek_kind() == 4 {
             g_tok_i += 2
             emit_hex("488D05")
             add_rw_reloc(8)
             emit_hex("488B00")
             return 0
         }
-        # __sys_shm_alloc(size): nl == 15, src[ns+6] == 's', src[ns+10] == 'a'
-        if nl == 15 and src[ns] == 95 and src[ns + 6] == 115 and src[ns + 10] == 97 and peek_kind() == 4 {
+        # __sys_shm_alloc(size)
+        if tok_is(ns, nl, "__sys_shm_alloc") == 1 and peek_kind() == 4 {
             adv()
             parse_expr()
             eat(5)
@@ -1370,8 +1406,8 @@ fn parse_primary() -> i64 {
             emit_hex("0F05")
             return 0
         }
-        # __sys_shm_free(addr, size): nl == 14, src[ns+6] == 's', src[ns+10] == 'f'
-        if nl == 14 and src[ns] == 95 and src[ns + 6] == 115 and src[ns + 10] == 102 and peek_kind() == 4 {
+        # __sys_shm_free(addr, size)
+        if tok_is(ns, nl, "__sys_shm_free") == 1 and peek_kind() == 4 {
             adv()
             parse_expr()
             emit_u8(0x50)
@@ -1383,7 +1419,7 @@ fn parse_primary() -> i64 {
             return 0
         }
         # __sys_wx_exec(code_ptr, size, arg0): strict atomic W^X (RW -> RX -> call -> RW)
-        if nl == 13 and src[ns] == 95 and src[ns + 1] == 95 and src[ns + 2] == 115 and src[ns + 6] == 119 and src[ns + 7] == 120 and peek_kind() == 4 {
+        if tok_is(ns, nl, "__sys_wx_exec") == 1 and peek_kind() == 4 {
             adv()
             parse_expr()
             emit_u8(0x50)
@@ -1443,15 +1479,15 @@ fn parse_primary() -> i64 {
             emit_hex("415F415E415D415C")
             return 0
         }
-        # __sys_time(): nl == 10, src[ns+6] == 't'
-        if nl == 10 and src[ns] == 95 and src[ns + 6] == 116 and peek_kind() == 4 {
+        # __sys_time()
+        if tok_is(ns, nl, "__sys_time") == 1 and peek_kind() == 4 {
             g_tok_i += 2
             emit_hu32("4831FF48C7C0", 201)
             emit_hex("0F05")
             return 0
         }
-        # __sys_monotonic_ns(): nl == 18, src[ns+6] == 'm'
-        if nl == 18 and src[ns] == 95 and src[ns + 6] == 109 and peek_kind() == 4 {
+        # __sys_monotonic_ns()
+        if tok_is(ns, nl, "__sys_monotonic_ns") == 1 and peek_kind() == 4 {
             g_tok_i += 2
             emit_hu32("4883EC1048C7C7", 1)
             emit_hu32("4889E648C7C0", 228)
@@ -1459,8 +1495,8 @@ fn parse_primary() -> i64 {
             emit_hex("48034424084883C410")
             return 0
         }
-        # __sys_sleep_ms(ms): nl == 14, src[ns+6] == 's', src[ns+7] == 'l'
-        if nl == 14 and src[ns] == 95 and src[ns + 6] == 115 and src[ns + 7] == 108 and peek_kind() == 4 {
+        # __sys_sleep_ms(ms)
+        if tok_is(ns, nl, "__sys_sleep_ms") == 1 and peek_kind() == 4 {
             adv()
             parse_expr()
             eat(5)
@@ -1470,16 +1506,16 @@ fn parse_primary() -> i64 {
             emit_hex("0F054883C410")
             return 0
         }
-        # __sys_subprocess_run(cptr): nl == 20, src[ns+6] == 's', src[ns+7] == 'u'
-        if nl == 20 and src[ns] == 95 and src[ns + 6] == 115 and src[ns + 7] == 117 and peek_kind() == 4 {
+        # __sys_subprocess_run(cptr)
+        if tok_is(ns, nl, "__sys_subprocess_run") == 1 and peek_kind() == 4 {
             adv()
             parse_expr()
             eat(5)
             emit_hex("31C0")
             return 0
         }
-        # thread_spawn(fn_name, arg): nl == 12, 't','h','r','e' ... 's'
-        if nl == 12 and src[ns] == 116 and src[ns + 1] == 104 and src[ns + 7] == 115 and peek_kind() == 4 {
+        # thread_spawn(fn_name, arg)
+        if tok_is(ns, nl, "thread_spawn") == 1 and peek_kind() == 4 {
             adv()
             fidx = g_tok_i
             fn_s = tok.start[fidx]
@@ -1531,8 +1567,8 @@ fn parse_primary() -> i64 {
             emit_hex("4889F0")
             return 0
         }
-        # thread_join(handle): nl == 11, 't','h','r','e' ... 'j'
-        if nl == 11 and src[ns] == 116 and src[ns + 1] == 104 and src[ns + 7] == 106 and peek_kind() == 4 {
+        # thread_join(handle)
+        if tok_is(ns, nl, "thread_join") == 1 and peek_kind() == 4 {
             adv()
             parse_expr()
             eat(5)
@@ -1556,17 +1592,17 @@ fn parse_primary() -> i64 {
             emit_hex("0F05585B")
             return 0
         }
-        if nl >= 12 and src[ns] == 95 and src[ns + 1] == 95 and src[ns + 2] == 97 and src[ns + 3] == 116 and peek_kind() == 4 {
+        if (tok_is(ns, nl, "__atomic_load") == 1 or tok_is(ns, nl, "__atomic_store") == 1 or tok_is(ns, nl, "__atomic_add") == 1 or tok_is(ns, nl, "__atomic_cas") == 1 or tok_is(ns, nl, "__atomic_fence") == 1) and peek_kind() == 4 {
             adv()
-            # __atomic_load(ptr): nl == 13, src[ns+9] == 'l' (108)
-            if nl == 13 and src[ns + 9] == 108 {
+            # __atomic_load(ptr)
+            if tok_is(ns, nl, "__atomic_load") == 1 {
                 parse_expr()
                 eat(5)
                 emit_hex("0FAEF0488B00")
                 return 0
             }
-            # __atomic_store(ptr, val): nl == 14, src[ns+9] == 's' (115)
-            if nl == 14 and src[ns + 9] == 115 {
+            # __atomic_store(ptr, val)
+            if tok_is(ns, nl, "__atomic_store") == 1 {
                 parse_expr()
                 emit_u8(0x50)
                 eat(15)
@@ -1575,8 +1611,8 @@ fn parse_primary() -> i64 {
                 emit_hex("594889010FAEF031C0")
                 return 0
             }
-            # __atomic_add(ptr, delta): nl == 12, src[ns+9] == 'a' (97)
-            if nl == 12 and src[ns + 9] == 97 {
+            # __atomic_add(ptr, delta)
+            if tok_is(ns, nl, "__atomic_add") == 1 {
                 parse_expr()
                 emit_u8(0x50)
                 eat(15)
@@ -1585,8 +1621,8 @@ fn parse_primary() -> i64 {
                 emit_hex("59F0480FC101")
                 return 0
             }
-            # __atomic_cas(ptr, exp, des): nl == 12, src[ns+9] == 'c' (99)
-            if nl == 12 and src[ns + 9] == 99 {
+            # __atomic_cas(ptr, exp, des)
+            if tok_is(ns, nl, "__atomic_cas") == 1 {
                 parse_expr()
                 emit_u8(0x50)
                 eat(15)
@@ -1634,7 +1670,7 @@ fn parse_primary() -> i64 {
             emit_hu32("4831C048C7C2", 1)
             return 0
         }
-        if nl == 5 and src[ns] == 105 and src[ns + 1] == 115 and src[ns + 2] == 95 and src[ns + 3] == 111 and src[ns + 4] == 107 and peek_kind() == 4 {
+        if tok_is(ns, nl, "is_ok") == 1 and peek_kind() == 4 {
             adv()
             parse_expr()
             eat(5)
@@ -1642,7 +1678,7 @@ fn parse_primary() -> i64 {
             emit_hex("4831C04885D20F94C0")
             return 0
         }
-        if nl == 7 and src[ns] == 105 and src[ns + 1] == 115 and src[ns + 2] == 95 and src[ns + 3] == 115 and src[ns + 4] == 111 and src[ns + 5] == 109 and src[ns + 6] == 101 and peek_kind() == 4 {
+        if tok_is(ns, nl, "is_some") == 1 and peek_kind() == 4 {
             adv()
             parse_expr()
             eat(5)
@@ -1650,7 +1686,7 @@ fn parse_primary() -> i64 {
             emit_hex("4831C04885D20F94C0")
             return 0
         }
-        if nl == 6 and src[ns] == 105 and src[ns + 1] == 115 and src[ns + 2] == 95 and src[ns + 3] == 101 and src[ns + 4] == 114 and peek_kind() == 4 {
+        if tok_is(ns, nl, "is_err") == 1 and peek_kind() == 4 {
             adv()
             parse_expr()
             eat(5)
@@ -1658,7 +1694,7 @@ fn parse_primary() -> i64 {
             emit_hex("4831C04885D20F95C0")
             return 0
         }
-        if nl == 7 and src[ns] == 105 and src[ns + 1] == 115 and src[ns + 2] == 95 and src[ns + 3] == 110 and src[ns + 4] == 111 and src[ns + 5] == 110 and src[ns + 6] == 101 and peek_kind() == 4 {
+        if tok_is(ns, nl, "is_none") == 1 and peek_kind() == 4 {
             adv()
             parse_expr()
             eat(5)
@@ -1666,7 +1702,7 @@ fn parse_primary() -> i64 {
             emit_hex("4831C04885D20F95C0")
             return 0
         }
-        if nl == 6 and src[ns] == 117 and src[ns + 1] == 110 and src[ns + 2] == 119 and src[ns + 3] == 114 and peek_kind() == 4 {
+        if tok_is(ns, nl, "unwrap") == 1 and peek_kind() == 4 {
             adv()
             parse_expr()
             eat(5)
@@ -3749,7 +3785,7 @@ fn parse_fn() {
     }
 
     nloc = g_var_cnt - g_var_base
-    fbytes = ((nloc * 8) + 15) & 0xFFF0
+    fbytes = ((nloc * 8) + 15) & 0xFFFF0
     if fbytes < 16 { fbytes = 16 }
     patch_u32(p_frame, fbytes)
 
@@ -4795,8 +4831,10 @@ fn compile_program() {
         emit_hex("498903")
     }
 
-    # Top-level prologue: push rbp; mov rbp, rsp; sub rsp, 2048
-    emit_hu32("554889E54881EC", 2048)
+    # Top-level prologue: push rbp; mov rbp, rsp; sub rsp, <patched frame>
+    emit_hex("554889E54881EC")
+    p_main_frame = g_code_len
+    emit_u32(2048)
 
     # Linux --protect hardening: prctl(PR_SET_DUMPABLE=4, 0, 0, 0, 0)
     # Kernel enforces EPERM on ptrace(ATTACH) and EACCES on /proc/<pid>/{mem,environ} (same UID).
@@ -4829,6 +4867,11 @@ fn compile_program() {
         emit_hu32("48C7C0", 60)
         emit_hex("0F05")
     }
+
+    main_nloc = g_var_cnt - g_var_base
+    main_fbytes = ((main_nloc * 8) + 63) & 0xFFFF0
+    if main_fbytes < 2048 { main_fbytes = 2048 }
+    patch_u32(p_main_frame, main_fbytes)
 
     # Patch RIP-relative .rodata and W^X .rwdata relocations (Linux ELF64; PE64 patches in build_pe64)
     if g_win64 == 0 {
