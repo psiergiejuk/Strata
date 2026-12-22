@@ -46,7 +46,7 @@ g_opt_log_cmd = -1
 g_opt_log_size = 65536
 
 if os.argc() < 2 {
-    print("Usage: stratac [--repl | --check | --test | --bench | --xray | -g | --windows | --arm64 | --json | --protect | --target linux-x86_64|windows-x86_64|linux-arm64 | --log-path=... | --log-level=... | --log-cmd=... | --log-size=... | --log-format=...] <input.core> [output_bin]")
+    print("Usage: stratac [--repl | --check | --test | --bench | --xray | -g | --windows | --arm64 | --json | --protect | --icon <file.ico> | --target linux-x86_64|windows-x86_64|linux-arm64 | --log-path=... | --log-level=... | --log-cmd=... | --log-size=... | --log-format=...] <input.core> [output_bin]")
     exit(1)
 }
 
@@ -152,6 +152,19 @@ loop ai < argc_n {
         g_emit_seccomp = 1
     } else if fl == "--link-dl" or fl == "--vulkan" {
         g_link_dl = 1
+    } else if fl == "--icon" or (fl.len > 7 and fl[1] == 45 and fl[2] == 105 and fl[3] == 99 and fl[4] == 111 and fl[5] == 110 and fl[6] == 61) {
+        if fl.len == 6 {
+            ai += 1
+            if ai >= argc_n {
+                file_write(2, "stratac: missing value for --icon\n")
+                exit(2)
+            }
+            icv = os.argv(ai)
+            load_and_validate_icon(icv)
+        } else {
+            icv = fl[7..fl.len]
+            load_and_validate_icon(icv)
+        }
     } else if fl == "--stack-budget" or (fl.len > 15 and fl[0] == 45 and fl[1] == 45 and fl[2] == 115 and fl[3] == 116 and fl[4] == 97 and fl[5] == 99 and fl[6] == 107 and fl[7] == 45 and fl[8] == 98 and fl[9] == 117 and fl[10] == 100 and fl[11] == 103 and fl[12] == 101 and fl[13] == 116 and fl[14] == 61) {
         sb_off = 0
         if fl.len == 14 {
@@ -263,10 +276,13 @@ loop ai < argc_n {
             exit(2)
         }
     } else {
-        print("stratac: unknown flag/target (expected -g, --check, --test, --bench, --xray, --windows, --json, --protect, --emit-seccomp, --stack-budget, --target)")
+        print("stratac: unknown flag/target (expected -g, --check, --test, --bench, --xray, --windows, --icon, --json, --protect, --emit-seccomp, --stack-budget, --target)")
         exit(2)
     }
     ai += 1
+}
+if g_icon_len > 0 and g_win64 == 0 {
+    file_write(2, "stratac: note: --icon embeds Windows PE32+ .rsrc (ignored for ELF64; use a .desktop file on Linux)\n")
 }
 no_out_ok = 0
 if g_check_mode == 1 or g_run_tests == 1 {

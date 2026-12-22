@@ -37,6 +37,7 @@ buf _t_name[256]
 buf _t_version[64]
 buf _t_entry[512]
 buf _t_target[64]
+buf _t_icon[512]
 buf _t_root[64]
 buf _vbuf1[16384]
 buf _vbuf2[16384]
@@ -53,7 +54,7 @@ table t_deps[64] {
     off: i64
     len: i64
 }
-var pool_pos, repo_len, t_name_len, t_version_len, t_entry_len, t_target_len, t_root_len: i64
+var pool_pos, repo_len, t_name_len, t_version_len, t_entry_len, t_target_len, t_root_len, t_icon_len: i64
 var t_outdir_len, t_debug, t_protect, t_min_mutate, has_toml, t_dep_cnt, t_dep_pos: i64
 
 table _argv[256] {
@@ -718,7 +719,7 @@ fn _print_help(fd: i64) {
     _puts(fd, "STRATA 0.8.0 — zero-Python native toolchain\n")
     _puts(fd, "Usage: strata <command> [options]\n\n")
     _puts(fd, "Commands:\n")
-    _puts(fd, "  build [file] [-o out] [--target T] [--profile P] [--protect] [--emit-seccomp] [--stack-budget N] [-g] [--json]\n")
+    _puts(fd, "  build [file] [-o out] [--target T] [--profile P] [--icon app.ico] [--protect] [--emit-seccomp] [--stack-budget N] [-g] [--json]\n")
     _puts(fd, "    targets: linux-x86_64 | windows-x86_64 | universal-x86_64 | linux-arm64 (experimental) | all\n")
     _puts(fd, "  run [file] [--protect] [--emit-seccomp] [--stack-budget N] [-g] [--json]\n")
     _puts(fd, "  test [file|dir|--all] [--coverage] [--mutate] [--full] [--tag T] [--exclude-tag T] [--filter S] [--json]\n")
@@ -989,6 +990,7 @@ fn _load_toml() -> i64 {
     t_version_len = 0
     t_entry_len = 0
     t_target_len = 0
+    t_icon_len = 0
     t_outdir_len = 0
     t_root_len = 0
     t_debug = 0
@@ -1117,15 +1119,14 @@ fn _load_toml() -> i64 {
                         for j in 0..len { _t_entry[j] = _toml[vs + j] }
                         t_entry_len = len
                     } else if _toml_match_key(a, ke, "target") == 1 {
-                        len = ve - vs
-                        if len > 60 { len = 60 }
-                        for j in 0..len { _t_target[j] = _toml[vs + j] }
-                        t_target_len = len
+                        len = ve - vs; if len > 60 { len = 60 }
+                        for j in 0..len { _t_target[j] = _toml[vs + j] }; t_target_len = len
+                    } else if _toml_match_key(a, ke, "icon") == 1 {
+                        len = ve - vs; if len > 440 { len = 440 }
+                        for j in 0..len { _t_icon[j] = _toml[vs + j] }; t_icon_len = len
                     } else if _toml_match_key(a, ke, "output_dir") == 1 {
-                        len = ve - vs
-                        if len > 440 { len = 440 }
-                        for j in 0..len { _t_outdir[j] = _toml[vs + j] }
-                        t_outdir_len = len
+                        len = ve - vs; if len > 440 { len = 440 }
+                        for j in 0..len { _t_outdir[j] = _toml[vs + j] }; t_outdir_len = len
                     } else if _toml_match_key(a, ke, "debug") == 1 and _toml_match_key(vs, ve, "true") == 1 {
                         t_debug = 1
                     } else if _toml_match_key(a, ke, "protect") == 1 and _toml_match_key(vs, ve, "true") == 1 {
@@ -1171,15 +1172,14 @@ fn _load_toml() -> i64 {
                     }
                 } else if sec == 2 {
                     if _toml_match_key(a, ke, "target") == 1 {
-                        len = ve - vs
-                        if len > 60 { len = 60 }
-                        for j in 0..len { _t_target[j] = _toml[vs + j] }
-                        t_target_len = len
+                        len = ve - vs; if len > 60 { len = 60 }
+                        for j in 0..len { _t_target[j] = _toml[vs + j] }; t_target_len = len
+                    } else if _toml_match_key(a, ke, "icon") == 1 {
+                        len = ve - vs; if len > 440 { len = 440 }
+                        for j in 0..len { _t_icon[j] = _toml[vs + j] }; t_icon_len = len
                     } else if _toml_match_key(a, ke, "output_dir") == 1 {
-                        len = ve - vs
-                        if len > 440 { len = 440 }
-                        for j in 0..len { _t_outdir[j] = _toml[vs + j] }
-                        t_outdir_len = len
+                        len = ve - vs; if len > 440 { len = 440 }
+                        for j in 0..len { _t_outdir[j] = _toml[vs + j] }; t_outdir_len = len
                     } else if _toml_match_key(a, ke, "debug") == 1 and _toml_match_key(vs, ve, "true") == 1 {
                         t_debug = 1
                     } else if _toml_match_key(a, ke, "protect") == 1 and _toml_match_key(vs, ve, "true") == 1 {
@@ -1203,6 +1203,8 @@ fn _load_toml() -> i64 {
     t_entry_len = _toml_prefix_root(sys.slice_ptr(esl), t_entry_len, 512)
     osl = _t_outdir[0..512]
     t_outdir_len = _toml_prefix_root(sys.slice_ptr(osl), t_outdir_len, 512)
+    isl = _t_icon[0..512]
+    t_icon_len = _toml_prefix_root(sys.slice_ptr(isl), t_icon_len, 512)
     if t_has_deps == 1 or t_dep_cnt > 0 { _load_transitive_deps() }
     return 1
 }
@@ -4283,6 +4285,7 @@ if is_brt == 1 and sys.access(stratac_bin, 1) == 0 {
     want_seccomp = 0
     want_vulkan = 0
     sb_p = 0
+    icon_p = 0
     want_json = 0
     want_all = 0
     want_cov = 0
@@ -4324,6 +4327,10 @@ if is_brt == 1 and sys.access(stratac_bin, 1) == 0 {
             sb_p = rd_u64(argv_ptr + i * 8)
         } else if _cstr_starts_with(ap, "--stack-budget=") == 1 {
             sb_p = ap + 15
+        } else if _cstr_eq(ap, "--icon") == 1 and i + 1 < argc {
+            i += 1; icon_p = rd_u64(argv_ptr + i * 8)
+        } else if _cstr_starts_with(ap, "--icon=") == 1 {
+            icon_p = ap + 7
         } else if _cstr_eq(ap, "--json") == 1 {
             want_json = 1
         } else if _cstr_starts_with(ap, "--log-") == 1 {
@@ -4382,6 +4389,9 @@ if is_brt == 1 and sys.access(stratac_bin, 1) == 0 {
         }
     } else {
         _load_toml()
+    }
+    if icon_p == 0 and t_icon_len > 0 {
+        icon_p = _pool_cur(); for j in 0..t_icon_len { _pb_ch(_t_icon[j]) }; _pb_ch(0)
     }
     if src_p != 0 and sys.access(src_p, 0) == 0 {
             if strata_common.str_eq(cmd, "run") == 1 or strata_common.str_eq(cmd, "test") == 1 {
@@ -4591,6 +4601,7 @@ if is_brt == 1 and sys.access(stratac_bin, 1) == 0 {
                 _pb_ch(0)
                 fl_sec_u = _intern_str("--emit-seccomp")
                 fl_sb_u = _intern_str("--stack-budget")
+                fl_ic_u = _intern_str("--icon")
                 _align8_pool()
                 av1 = _pool_cur()
                 _wr_u64_pool(stratac_bin)
@@ -4613,6 +4624,7 @@ if is_brt == 1 and sys.access(stratac_bin, 1) == 0 {
                 _wr_u64_pool(fl_win)
                 if want_debug == 1 { _wr_u64_pool(fl_dbg) }
                 if want_protect == 1 { _wr_u64_pool(fl_prot) }
+                if icon_p != 0 { _wr_u64_pool(fl_ic_u); _wr_u64_pool(icon_p) }
                 _wr_u64_pool(src_p)
                 _wr_u64_pool(win_tmp)
                 _wr_u64_pool(0)
@@ -4689,6 +4701,7 @@ if is_brt == 1 and sys.access(stratac_bin, 1) == 0 {
 
                 fl_sec_a = _intern_str("--emit-seccomp")
                 fl_sb_a = _intern_str("--stack-budget")
+                fl_ic_a = _intern_str("--icon")
                 _align8_pool()
                 av1 = _pool_cur()
                 _wr_u64_pool(stratac_bin)
@@ -4709,6 +4722,7 @@ if is_brt == 1 and sys.access(stratac_bin, 1) == 0 {
                 _wr_u64_pool(fl_win)
                 if want_debug == 1 { _wr_u64_pool(fl_dbg) }
                 if want_protect == 1 { _wr_u64_pool(fl_prot) }
+                if icon_p != 0 { _wr_u64_pool(fl_ic_a); _wr_u64_pool(icon_p) }
                 _emit_dep_flags(fl_dep)
                 _wr_u64_pool(src_p)
                 _wr_u64_pool(win_out)
@@ -4719,6 +4733,7 @@ if is_brt == 1 and sys.access(stratac_bin, 1) == 0 {
             fl_sec_s = _intern_str("--emit-seccomp")
             fl_vk_s = _intern_str("--vulkan")
             fl_sb_s = _intern_str("--stack-budget")
+            fl_ic_s = _intern_str("--icon")
             _align8_pool()
             av = _pool_cur()
             _wr_u64_pool(stratac_bin)
@@ -4729,6 +4744,7 @@ if is_brt == 1 and sys.access(stratac_bin, 1) == 0 {
             if want_seccomp == 1 { _wr_u64_pool(fl_sec_s) }
             if want_vulkan == 1 { _wr_u64_pool(fl_vk_s) }
             if sb_p != 0 { _wr_u64_pool(fl_sb_s); _wr_u64_pool(sb_p) }
+            if icon_p != 0 { _wr_u64_pool(fl_ic_s); _wr_u64_pool(icon_p) }
             for lfi in 0..log_fc { _wr_u64_pool(atomic.load(_log_fl_ptr() + lfi * 8)) }
             _emit_dep_flags(fl_dep)
             _wr_u64_pool(src_p)

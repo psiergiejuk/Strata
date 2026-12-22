@@ -278,6 +278,144 @@ fn elf_zeros(n: i64) {
     }
 }
 
+fn _ico_u16(off: i64) -> i64 = g_icon_buf[off] | (g_icon_buf[off + 1] << 8)
+
+fn _ico_u32(off: i64) -> i64 = g_icon_buf[off] | (g_icon_buf[off + 1] << 8) | (g_icon_buf[off + 2] << 16) | (g_icon_buf[off + 3] << 24)
+
+fn load_and_validate_icon(path: []u8) {
+    if path.len == 0 or path.len > 510 {
+        file_write(2, "stratac: invalid --icon path\n")
+        exit(2)
+    }
+    for k in 0..path.len { g_icon_path[k] = path[k] }
+    g_icon_path[path.len] = 0
+    g_icon_path_len = path.len
+    psl = g_icon_path[0..path.len]
+    ifd = file_open(psl, "r")
+    if ifd < 0 {
+        file_write(2, "stratac: failed to open --icon file\n")
+        exit(2)
+    }
+    n = file_read(ifd, g_icon_buf, 524288)
+    extra = file_read(ifd, g_icon_chk, 1)
+    file_close(ifd)
+    if extra > 0 {
+        file_write(2, "stratac: --icon file exceeds 524288 byte limit\n")
+        exit(2)
+    }
+    if n < 22 {
+        file_write(2, "stratac: invalid .ico file (too small)\n")
+        exit(2)
+    }
+    reserved = _ico_u16(0)
+    itype = _ico_u16(2)
+    cnt = _ico_u16(4)
+    if reserved != 0 or itype != 1 or cnt < 1 or cnt > 32 {
+        file_write(2, "stratac: invalid .ico header (expected ICO type=1, 1..32 images)\n")
+        exit(2)
+    }
+    hdr_end = 6 + cnt * 16
+    if hdr_end > n {
+        file_write(2, "stratac: truncated .ico directory\n")
+        exit(2)
+    }
+    for i in 0..cnt {
+        eo = 6 + i * 16
+        sz = _ico_u32(eo + 8)
+        off = _ico_u32(eo + 12)
+        if sz <= 0 or off < hdr_end or off + sz > n {
+            file_write(2, "stratac: invalid .ico image entry bounds\n")
+            exit(2)
+        }
+    }
+    g_icon_len = n
+    g_icon_cnt = cnt
+}
+
+fn _pe_rsrc_size(cnt: i64) -> i64 {
+    cur = 112 + cnt * 48 + align_up(6 + cnt * 14, 8)
+    for i in 0..cnt {
+        cur = cur + align_up(_ico_u32(6 + i * 16 + 8), 8)
+    }
+    return cur
+}
+
+fn emit_pe_rsrc(rsrc_rva: i64, rsrc_raw: i64, rsrc_vsize: i64) {
+    cnt = g_icon_cnt
+    type_icon_dir_off = 32
+    type_grp_dir_off = 48 + cnt * 8
+    icon_lang_dirs_off = 72 + cnt * 8
+    grp_lang_dir_off = 72 + cnt * 32
+    icon_data_entries_off = 96 + cnt * 32
+    grp_data_entry_off = 96 + cnt * 48
+    grp_payload_off = 112 + cnt * 48
+    grp_payload_sz = 6 + cnt * 14
+    grp_payload_al = align_up(grp_payload_sz, 8)
+    payloads_start = grp_payload_off + grp_payload_al
+
+    # 1) Root resource directory (RT_ICON=3, RT_GROUP_ICON=14, sorted ascending)
+    elf_u32(0); elf_u32(0); elf_u16(0); elf_u16(0); elf_u16(0); elf_u16(2)
+    elf_u32(3); elf_u32(0x80000000 | type_icon_dir_off)
+    elf_u32(14); elf_u32(0x80000000 | type_grp_dir_off)
+
+    # 2) RT_ICON type directory (IDs 1..cnt)
+    elf_u32(0); elf_u32(0); elf_u16(0); elf_u16(0); elf_u16(0); elf_u16(cnt)
+    for i in 0..cnt {
+        elf_u32(i + 1)
+        elf_u32(0x80000000 | (icon_lang_dirs_off + i * 24))
+    }
+
+    # 3) RT_GROUP_ICON type directory (ID 1)
+    elf_u32(0); elf_u32(0); elf_u16(0); elf_u16(0); elf_u16(0); elf_u16(1)
+    elf_u32(1); elf_u32(0x80000000 | grp_lang_dir_off)
+
+    # 4) RT_ICON language directories (0x0409 EN-US)
+    for i in 0..cnt {
+        elf_u32(0); elf_u32(0); elf_u16(0); elf_u16(0); elf_u16(0); elf_u16(1)
+        elf_u32(0x0409); elf_u32(icon_data_entries_off + i * 16)
+    }
+
+    # 5) RT_GROUP_ICON language directory (0x0409 EN-US)
+    elf_u32(0); elf_u32(0); elf_u16(0); elf_u16(0); elf_u16(0); elf_u16(1)
+    elf_u32(0x0409); elf_u32(grp_data_entry_off)
+
+    # 6) RT_ICON IMAGE_RESOURCE_DATA_ENTRY array
+    cur = payloads_start
+    for i in 0..cnt {
+        sz = _ico_u32(6 + i * 16 + 8)
+        elf_u32(rsrc_rva + cur)
+        elf_u32(sz)
+        elf_u32(0)
+        elf_u32(0)
+        cur = cur + align_up(sz, 8)
+    }
+
+    # 7) RT_GROUP_ICON IMAGE_RESOURCE_DATA_ENTRY
+    elf_u32(rsrc_rva + grp_payload_off)
+    elf_u32(grp_payload_sz)
+    elf_u32(0)
+    elf_u32(0)
+
+    # 8) GRPICONDIR payload (header + cnt * 14-byte entries referencing IDs 1..cnt)
+    elf_u16(0); elf_u16(1); elf_u16(cnt)
+    for i in 0..cnt {
+        eo = 6 + i * 16
+        for b in 0..12 { elf_u8(g_icon_buf[eo + b]) }
+        elf_u16(i + 1)
+    }
+    elf_zeros(grp_payload_al - grp_payload_sz)
+
+    # 9) Raw icon image payloads (each 8-byte aligned)
+    for i in 0..cnt {
+        eo = 6 + i * 16
+        sz = _ico_u32(eo + 8)
+        off = _ico_u32(eo + 12)
+        for b in 0..sz { elf_u8(g_icon_buf[off + b]) }
+        elf_zeros(align_up(sz, 8) - sz)
+    }
+    elf_zeros(rsrc_raw - rsrc_vsize)
+}
+
 fn emit_pe_sect_hdr(c0: i64, c1: i64, c2: i64, c3: i64, c4: i64, c5: i64, vsize: i64, rva: i64, raw_sz: i64, foff: i64, chars: i64) {
     elf_u8(c0)
     elf_u8(c1)
@@ -317,8 +455,27 @@ fn build_pe64() -> i64 {
     data_raw = align_up(rw_len, 0x200)
     data_foff = rdata_foff + rdata_raw
 
+    has_icon = 0
+    n_sects = 3
+    rsrc_rva = 0
+    rsrc_vsize = 0
+    rsrc_raw = 0
+    rsrc_foff = data_foff + data_raw
     img_size = data_rva + align_up(rw_len, 0x1000)
     total_size = data_foff + data_raw
+    if g_icon_len > 0 and g_icon_cnt > 0 {
+        has_icon = 1
+        n_sects = 4
+        rsrc_rva = data_rva + align_up(rw_len, 0x1000)
+        rsrc_vsize = _pe_rsrc_size(g_icon_cnt)
+        rsrc_raw = align_up(rsrc_vsize, 0x200)
+        img_size = rsrc_rva + align_up(rsrc_vsize, 0x1000)
+        total_size = rsrc_foff + rsrc_raw
+    }
+    if total_size > 2097152 {
+        file_write(2, "stratac: PE32+ output exceeds 2 MB buffer\n")
+        exit(2)
+    }
 
     # Patch all RIP-relative relocations in code[] against PE32+ RVAs
     rc = g_reloc_cnt
@@ -365,7 +522,7 @@ fn build_pe64() -> i64 {
     elf_u8(0)
     elf_u8(0)
     elf_u16(0x8664)
-    elf_u16(3)
+    elf_u16(n_sects)
     elf_u32(0)
     elf_u32(0)
     elf_u32(0)
@@ -377,7 +534,7 @@ fn build_pe64() -> i64 {
     elf_u8(1)
     elf_u8(0)
     elf_u32(text_raw)
-    elf_u32(rdata_raw + data_raw)
+    elf_u32(rdata_raw + data_raw + rsrc_raw)
     elf_u32(0)
     elf_u32(text_rva)
     elf_u32(text_rva)
@@ -402,20 +559,25 @@ fn build_pe64() -> i64 {
     elf_u64(0x1000)
     elf_u32(0)
     elf_u32(16)
-    # DataDirectory[0..15] (128 bytes): [1]=IDT (rdata_rva+40, 40), [12]=IAT (rdata_rva, 40)
+    # DataDirectory[0..15] (128 bytes): [1]=IDT (rdata_rva+40, 40), [2]=Resource, [12]=IAT (rdata_rva, 40)
     elf_u32(0)
     elf_u32(0)
     elf_u32(rdata_rva + 40)
     elf_u32(40)
-    elf_zeros(80)
+    elf_u32(rsrc_rva)
+    elf_u32(rsrc_vsize)
+    elf_zeros(72)
     elf_u32(rdata_rva)
     elf_u32(40)
     elf_zeros(24)
 
-    # 4) Section Headers (3 * 40 = 120 bytes; strictly W^X!)
+    # 4) Section Headers (3 or 4 * 40 bytes; strictly W^X!)
     emit_pe_sect_hdr(46, 116, 101, 120, 116, 0, code_len, text_rva, text_raw, text_foff, 0x60000020)
     emit_pe_sect_hdr(46, 114, 100, 97, 116, 97, rdata_vsize, rdata_rva, rdata_raw, rdata_foff, 0x40000040)
     emit_pe_sect_hdr(46, 100, 97, 116, 97, 0, rw_len, data_rva, data_raw, data_foff, 0xC0000040)
+    if has_icon == 1 {
+        emit_pe_sect_hdr(46, 114, 115, 114, 99, 0, rsrc_vsize, rsrc_rva, rsrc_raw, rsrc_foff, 0x40000040)
+    }
 
     # Pad headers to 0x200 (0x50 + 24 + 240 + 120 = 464 -> 48 zeros)
     elf_zeros(0x200 - g_elf_len)
@@ -530,6 +692,11 @@ fn build_pe64() -> i64 {
         elf_u8(rwdata[k])
     }
     elf_zeros(data_raw - rw_len)
+
+    # 8) Optional .rsrc section (Windows executable icon: RT_ICON + RT_GROUP_ICON, read-only W^X)
+    if has_icon == 1 {
+        emit_pe_rsrc(rsrc_rva, rsrc_raw, rsrc_vsize)
+    }
     return total_size
 }
 
