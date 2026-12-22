@@ -208,10 +208,32 @@ printf '%s\n' "$DBG_OUT" | grep -q "sum = 42"
 echo "[9/22] dev status --json"
 (cd "$TMP/proj" && $CLEAN_ENV "$STRATA" dev status --json | grep -q '"engine":"native"')
 
-echo "[10/22] Windows PE32+ cross-compile (--protect + MZ header)"
+echo "[10/22] Windows PE32+ cross-compile (--protect + --icon .rsrc + MZ header)"
 $CLEAN_ENV "$STRATA" build --target windows-x86_64 --protect "$ROOT/examples/hello.core" -o "$TMP/hello_prot.exe"
 [ "$(dd if="$TMP/hello_prot.exe" bs=1 count=2 2>/dev/null)" = "MZ" ]
 ! grep -aFq "Hello, STRATA!" "$TMP/hello_prot.exe"
+# Minimal valid 1-image 16x16 ICO (26 bytes: 6B header + 16B entry + 4B payload)
+printf '\000\000\001\000\001\000\020\020\000\000\001\000\040\000\004\000\000\000\026\000\000\000\211PNG' > "$TMP/test.ico"
+$CLEAN_ENV "$STRATA" build --target windows-x86_64 --icon "$TMP/test.ico" "$ROOT/examples/hello.core" -o "$TMP/hello_ico.exe"
+[ "$(od -An -tx1 -j86 -N2 "$TMP/hello_ico.exe" | tr -d ' \n')" = "0400" ]
+[ "$(od -An -tx1 -j464 -N5 "$TMP/hello_ico.exe" | tr -d ' \n')" = "2e72737263" ]
+[ "$(od -An -tx1 -j232 -N4 "$TMP/hello_ico.exe" | tr -d ' \n')" != "00000000" ]
+$CLEAN_ENV "$STRATA" build --target universal-x86_64 --icon "$TMP/test.ico" "$ROOT/examples/hello.core" -o "$TMP/hello_ico_uni.exe"
+[ "$(od -An -tx1 -j86 -N2 "$TMP/hello_ico_uni.exe" | tr -d ' \n')" = "0400" ]
+$CLEAN_ENV "$STRATA" inspect "$TMP/hello_ico_uni.exe" --json | grep -q '"outer_pe": true'
+mkdir -p "$TMP/ico_proj"
+cp "$TMP/test.ico" "$TMP/ico_proj/app.ico"
+printf 'print("ico")\n' > "$TMP/ico_proj/main.core"
+printf '[project]\nname = "icop"\nentry = "main.core"\n[build]\ntarget = "windows-x86_64"\nicon = "app.ico"\n' > "$TMP/ico_proj/strata.toml"
+(cd "$TMP/ico_proj" && $CLEAN_ENV "$STRATA" build >/dev/null)
+[ "$(od -An -tx1 -j86 -N2 "$TMP/ico_proj/build/icop.exe" | tr -d ' \n')" = "0400" ]
+LIN_ICO_ERR="$($CLEAN_ENV "$STRATA" build --target linux-x86_64 --icon "$TMP/test.ico" "$ROOT/examples/hello.core" -o "$TMP/hello_ico_lin" 2>&1)"
+printf '%s\n' "$LIN_ICO_ERR" | grep -q "ignored for ELF64"
+printf 'bad' > "$TMP/bad.ico"
+if $CLEAN_ENV "$STRATA" build --target windows-x86_64 --icon "$TMP/bad.ico" "$ROOT/examples/hello.core" -o "$TMP/hello_bad.exe" >/dev/null 2>&1; then
+  echo "FAIL: invalid .ico accepted" >&2
+  exit 1
+fi
 
 echo "[11/22] SUEF v1 universal-x86_64: build --json, inspect, sign, verify-sig (incl. tamper check), exec"
 UNIV_JSON="$($CLEAN_ENV "$STRATA" build --json --target universal-x86_64 "$ROOT/examples/hello.core" -o "$TMP/hello_univ.exe")"
