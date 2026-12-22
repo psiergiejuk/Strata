@@ -721,7 +721,7 @@ fn _print_help(fd: i64) {
     _puts(fd, "  test [file|dir|--all] [--coverage] [--mutate] [--full] [--tag T] [--exclude-tag T] [--filter S] [--json]\n")
     _puts(fd, "  fuzz <file> --fn <name> [--iters N] [--seed S] [--max-len L] [--out-crash P] [--json]\n")
     _puts(fd, "  check [file] [--warn-unused] [--stack-budget N] [--json]\n")
-    _puts(fd, "  verify [file] [--json]\n")
+    _puts(fd, "  verify [file|bin|suef] [--max-stack N] [--allow-caps C] [--require-seccomp] [--json]\n")
     _puts(fd, "  xray [file] [--layer L] [--json]\n")
     _puts(fd, "  ir [file] [--layer L]\n")
     _puts(fd, "  bench [file] [--json]\n")
@@ -2123,6 +2123,8 @@ if (strata_common.str_eq(cmd, "check") == 1 or strata_common.str_eq(cmd, "xray")
         } else if _cstr_eq(ap, "--stack-budget") == 1 and cx_i + 1 < argc {
             cx_i += 1
             cx_sb_p = rd_u64(argv_ptr + cx_i * 8)
+        } else if _cstr_starts_with(ap, "--stack-budget=") == 1 {
+            cx_sb_p = ap + 15
         } else if _cstr_eq(ap, "--layer") == 1 and cx_i + 1 < argc {
             cx_i += 1
             cx_layer_p = rd_u64(argv_ptr + cx_i * 8)
@@ -2453,19 +2455,219 @@ if strata_common.str_eq(cmd, "debug") == 1 and sys.access(debug_bin, 1) == 0 {
     }
 }
 
-# 0c) bench [--json] & verify [--json] -> native build/stratac + std.sha256
+# 0c) bench [--json] & verify [--max-stack N] [--allow-caps C] [--require-seccomp] [--json]
+buf _scap_buf[80]
+var g_sc_ok, g_sc_stack, g_sc_flags, g_sc_caps: i64
+
+fn _cstr_ends_core(p: i64) -> i64 {
+    n = 0
+    loop strata_common.rd_u8(p + n) != 0 and n < 512 { n += 1 }
+    if n < 5 { return 0 }
+    if strata_common.rd_u8(p + n - 5) == 46 and strata_common.rd_u8(p + n - 4) == 99 and strata_common.rd_u8(p + n - 3) == 111 and strata_common.rd_u8(p + n - 2) == 114 and strata_common.rd_u8(p + n - 1) == 101 {
+        return 1
+    }
+    return 0
+}
+
+fn _parse_size_cstr(ptr: i64) -> i64 {
+    v = 0
+    i = 0
+    loop i < 24 {
+        c = strata_common.rd_u8(ptr + i)
+        if c >= 48 and c <= 57 {
+            v = v * 10 + (c - 48)
+        } else if c == 107 or c == 75 {
+            v = v * 1024
+            break
+        } else if c == 109 or c == 77 {
+            v = v * 1048576
+            break
+        } else {
+            break
+        }
+        i += 1
+    }
+    return v
+}
+
+fn _parse_caps_mask_cstr(ptr: i64) -> i64 {
+    mask = 0
+    i = 0
+    loop i < 256 {
+        c0 = strata_common.rd_u8(ptr + i)
+        if c0 == 0 { break }
+        if c0 == 44 {
+            i += 1
+            continue
+        }
+        s = i
+        loop i < 256 {
+            ck = strata_common.rd_u8(ptr + i)
+            if ck == 0 or ck == 44 { break }
+            i += 1
+        }
+        ln = i - s
+        if ln == 2 and strata_common.rd_u8(ptr + s) == 105 and strata_common.rd_u8(ptr + s + 1) == 111 {
+            mask = mask | 1
+        } else if ln == 3 and strata_common.rd_u8(ptr + s) == 109 and strata_common.rd_u8(ptr + s + 1) == 101 and strata_common.rd_u8(ptr + s + 2) == 109 {
+            mask = mask | 2
+        } else if ln == 2 and strata_common.rd_u8(ptr + s) == 102 and strata_common.rd_u8(ptr + s + 1) == 115 {
+            mask = mask | 4
+        } else if ln == 3 and strata_common.rd_u8(ptr + s) == 110 and strata_common.rd_u8(ptr + s + 1) == 101 and strata_common.rd_u8(ptr + s + 2) == 116 {
+            mask = mask | 8
+        } else if ln == 4 and strata_common.rd_u8(ptr + s) == 112 and strata_common.rd_u8(ptr + s + 1) == 114 and strata_common.rd_u8(ptr + s + 2) == 111 and strata_common.rd_u8(ptr + s + 3) == 99 {
+            mask = mask | 16
+        } else if ln == 4 and strata_common.rd_u8(ptr + s) == 116 and strata_common.rd_u8(ptr + s + 1) == 105 and strata_common.rd_u8(ptr + s + 2) == 109 and strata_common.rd_u8(ptr + s + 3) == 101 {
+            mask = mask | 32
+        } else if ln == 4 and strata_common.rd_u8(ptr + s) == 110 and strata_common.rd_u8(ptr + s + 1) == 111 and strata_common.rd_u8(ptr + s + 2) == 110 and strata_common.rd_u8(ptr + s + 3) == 101 {
+            # explicitly allow zero capabilities
+        } else {
+            return -1
+        }
+    }
+    return mask
+}
+
+fn _sc_rd_u16(off: i64) -> i64 {
+    return _scap_buf[off] | (_scap_buf[off + 1] << 8)
+}
+
+fn _sc_rd_u32(off: i64) -> i64 {
+    return _scap_buf[off] | (_scap_buf[off + 1] << 8) | (_scap_buf[off + 2] << 16) | (_scap_buf[off + 3] << 24)
+}
+
+fn _sc_rd_u64(off: i64) -> i64 {
+    lo = _sc_rd_u32(off)
+    hi = _sc_rd_u32(off + 4)
+    return lo | (hi << 32)
+}
+
+fn _read_stracap_file(path: i64) -> i64 {
+    g_sc_ok = 0
+    g_sc_stack = 0
+    g_sc_flags = 0
+    g_sc_caps = 0
+    fd = sys.open(path, 0, 0)
+    if fd < 0 { return 0 }
+    fsz = sys.lseek(fd, 0, 2)
+    if fsz < 72 {
+        sys.close(fd)
+        return 0
+    }
+    cap_off = fsz - 72
+    # Check if SUEF v1 footer is present; if so, locate linux-x86_64 slice (os_id == 1)
+    if fsz >= 88 {
+        sys.lseek(fd, fsz - 32, 0)
+        sys.read(fd, sys.slice_ptr(_scap_buf[0..80]), 32)
+        if _scap_buf[0] == 83 and _scap_buf[1] == 85 and _scap_buf[2] == 69 and _scap_buf[3] == 70 and _scap_buf[4] == 1 and _scap_buf[5] == 0 and _scap_buf[6] == 0 and _scap_buf[7] == 0 {
+            toc_off = _sc_rd_u64(8)
+            scnt = _sc_rd_u32(16)
+            found_lin = 0
+            for si in 0..scnt {
+                if toc_off + si * 56 + 56 > fsz - 32 { break }
+                sys.lseek(fd, toc_off + si * 56, 0)
+                sys.read(fd, sys.slice_ptr(_scap_buf[0..80]), 56)
+                os_id = _sc_rd_u16(0)
+                if os_id == 1 {
+                    sl_off = _sc_rd_u64(8)
+                    sl_sz = _sc_rd_u64(16)
+                    if sl_sz >= 72 and sl_off + sl_sz <= toc_off {
+                        cap_off = sl_off + sl_sz - 72
+                        found_lin = 1
+                    }
+                    break
+                }
+            }
+            if found_lin == 0 {
+                sys.close(fd)
+                return 0
+            }
+        }
+    }
+    sys.lseek(fd, cap_off, 0)
+    nr = sys.read(fd, sys.slice_ptr(_scap_buf[0..80]), 72)
+    sys.close(fd)
+    if nr != 72 { return 0 }
+    if _scap_buf[0] == 83 and _scap_buf[1] == 84 and _scap_buf[2] == 82 and _scap_buf[3] == 65 and _scap_buf[4] == 67 and _scap_buf[5] == 65 and _scap_buf[6] == 80 and _scap_buf[7] == 1 {
+        g_sc_ok = 1
+        g_sc_stack = _sc_rd_u32(8)
+        g_sc_flags = _sc_rd_u32(12)
+        g_sc_caps = _sc_rd_u64(16)
+        return 1
+    }
+    return 0
+}
+
+fn _j_emit_sc_caps_arr() {
+    strata_common.j_str("[")
+    cf = 1
+    if (g_sc_caps & 1) != 0 { if cf == 0 { strata_common.j_str(", ") }; cf = 0; strata_common.j_str("\"io\"") }
+    if (g_sc_caps & 2) != 0 { if cf == 0 { strata_common.j_str(", ") }; cf = 0; strata_common.j_str("\"mem\"") }
+    if (g_sc_caps & 4) != 0 { if cf == 0 { strata_common.j_str(", ") }; cf = 0; strata_common.j_str("\"fs\"") }
+    if (g_sc_caps & 8) != 0 { if cf == 0 { strata_common.j_str(", ") }; cf = 0; strata_common.j_str("\"net\"") }
+    if (g_sc_caps & 16) != 0 { if cf == 0 { strata_common.j_str(", ") }; cf = 0; strata_common.j_str("\"proc\"") }
+    if (g_sc_caps & 32) != 0 { if cf == 0 { strata_common.j_str(", ") }; cf = 0; strata_common.j_str("\"time\"") }
+    strata_common.j_str("]")
+}
+
+fn _j_emit_sc_syscalls_arr() {
+    strata_common.j_str("[")
+    sf = 1
+    for bi in 0..48 {
+        bv = _scap_buf[24 + bi]
+        if bv != 0 {
+            for bit in 0..8 {
+                if (bv & (1 << bit)) != 0 {
+                    if sf == 0 { strata_common.j_str(", ") }
+                    sf = 0
+                    strata_common.j_int(bi * 8 + bit)
+                }
+            }
+        }
+    }
+    strata_common.j_str("]")
+}
+
 if (strata_common.str_eq(cmd, "verify") == 1 or strata_common.str_eq(cmd, "bench") == 1) and sys.access(stratac_bin, 1) == 0 {
     vb_json = 0
     vb_src = 0
+    vb_max_stack = -1
+    vb_allow_caps = -1
+    vb_bad_caps = 0
+    vb_req_seccomp = 0
+    vb_has_pol = 0
     vb_i = 2
     loop vb_i < argc {
         ap = rd_u64(argv_ptr + vb_i * 8)
         if _cstr_eq(ap, "--json") == 1 {
             vb_json = 1
+        } else if _cstr_eq(ap, "--require-seccomp") == 1 {
+            vb_req_seccomp = 1
+            vb_has_pol = 1
+        } else if _cstr_eq(ap, "--max-stack") == 1 and vb_i + 1 < argc {
+            vb_i += 1
+            vb_max_stack = _parse_size_cstr(rd_u64(argv_ptr + vb_i * 8))
+            vb_has_pol = 1
+        } else if _cstr_starts_with(ap, "--max-stack=") == 1 {
+            vb_max_stack = _parse_size_cstr(ap + 12)
+            vb_has_pol = 1
+        } else if _cstr_eq(ap, "--allow-caps") == 1 and vb_i + 1 < argc {
+            vb_i += 1
+            vb_allow_caps = _parse_caps_mask_cstr(rd_u64(argv_ptr + vb_i * 8))
+            if vb_allow_caps < 0 { vb_bad_caps = 1 }
+            vb_has_pol = 1
+        } else if _cstr_starts_with(ap, "--allow-caps=") == 1 {
+            vb_allow_caps = _parse_caps_mask_cstr(ap + 13)
+            if vb_allow_caps < 0 { vb_bad_caps = 1 }
+            vb_has_pol = 1
         } else if _cstr_eq(ap, "--native") == 0 and strata_common.rd_u8(ap) != 45 {
             vb_src = ap
         }
         vb_i += 1
+    }
+    if vb_bad_caps == 1 {
+        _puts(2, "error: invalid capability name in --allow-caps (expected io,mem,fs,net,proc,time,none)\n")
+        exit(2)
     }
     vb_toml = _load_toml()
     if vb_src == 0 and vb_toml == 1 and t_entry_len > 0 {
@@ -2551,6 +2753,90 @@ if (strata_common.str_eq(cmd, "verify") == 1 or strata_common.str_eq(cmd, "bench
                 exit(rrc)
             }
 
+            # Direct STRACAP policy verification for compiled ELF64 or SUEF artifacts
+            if strata_common.str_eq(cmd, "verify") == 1 and _cstr_ends_core(vb_src) == 0 {
+                sc_found = _read_stracap_file(vb_src)
+                pol_ok = 1
+                pol_err = 0
+                if sc_found == 0 {
+                    pol_ok = 0
+                    pol_err = 1
+                } else {
+                    if vb_max_stack >= 0 {
+                        if (g_sc_flags & 2) != 0 {
+                            pol_ok = 0
+                            pol_err = 2
+                        } else if g_sc_stack > vb_max_stack {
+                            pol_ok = 0
+                            pol_err = 3
+                        }
+                    }
+                    if pol_ok == 1 and vb_allow_caps >= 0 {
+                        if (g_sc_caps & (vb_allow_caps ^ -1)) != 0 {
+                            pol_ok = 0
+                            pol_err = 4
+                        }
+                    }
+                    if pol_ok == 1 and vb_req_seccomp == 1 {
+                        if (g_sc_flags & 1) == 0 {
+                            pol_ok = 0
+                            pol_err = 5
+                        }
+                    }
+                }
+                strata_common.j_reset()
+                if vb_json == 1 {
+                    strata_common.j_str("{\n  \"schema_version\": \"1.0\",\n  \"ok\": ")
+                    if pol_ok == 1 { strata_common.j_str("true") } else { strata_common.j_str("false") }
+                    strata_common.j_str(",\n  \"command\": \"verify\",\n  \"file\": \"")
+                    _j_cstr_basename(vb_src)
+                    strata_common.j_str("\",\n  \"policy_ok\": ")
+                    if pol_ok == 1 { strata_common.j_str("true") } else { strata_common.j_str("false") }
+                    if sc_found == 1 {
+                        strata_common.j_str(",\n  \"stack_max_bytes\": ")
+                        strata_common.j_int(g_sc_stack)
+                        strata_common.j_str(",\n  \"stack_unbounded\": ")
+                        if (g_sc_flags & 2) != 0 { strata_common.j_str("true") } else { strata_common.j_str("false") }
+                        strata_common.j_str(",\n  \"seccomp\": ")
+                        if (g_sc_flags & 1) != 0 { strata_common.j_str("true") } else { strata_common.j_str("false") }
+                        strata_common.j_str(",\n  \"capabilities\": ")
+                        _j_emit_sc_caps_arr()
+                        strata_common.j_str(",\n  \"syscalls\": ")
+                        _j_emit_sc_syscalls_arr()
+                    }
+                    if pol_err == 1 { strata_common.j_str(",\n  \"error\": \"missing STRACAP trailer\"") }
+                    if pol_err == 2 { strata_common.j_str(",\n  \"error\": \"stack is unbounded (recursion detected)\"") }
+                    if pol_err == 3 { strata_common.j_str(",\n  \"error\": \"stack_max_bytes exceeds --max-stack\"") }
+                    if pol_err == 4 { strata_common.j_str(",\n  \"error\": \"capabilities exceed --allow-caps\"") }
+                    if pol_err == 5 { strata_common.j_str(",\n  \"error\": \"seccomp filter required (--require-seccomp)\"") }
+                    strata_common.j_str("\n}\n")
+                    strata_common.j_flush(1)
+                } else {
+                    if pol_ok == 1 {
+                        strata_common.j_str("PASS policy verify: ")
+                        _j_cstr_basename(vb_src)
+                        strata_common.j_str(" (stack=")
+                        strata_common.j_int(g_sc_stack)
+                        strata_common.j_str(", seccomp=")
+                        if (g_sc_flags & 1) != 0 { strata_common.j_str("true") } else { strata_common.j_str("false") }
+                        strata_common.j_str(", caps=")
+                        _j_emit_sc_caps_arr()
+                        strata_common.j_str(")\n")
+                        strata_common.j_flush(1)
+                    } else {
+                        strata_common.j_str("FAIL policy verify: ")
+                        if pol_err == 1 { strata_common.j_str("missing STRACAP trailer\n") }
+                        if pol_err == 2 { strata_common.j_str("stack is unbounded (recursion detected)\n") }
+                        if pol_err == 3 { strata_common.j_str("stack_max_bytes exceeds --max-stack\n") }
+                        if pol_err == 4 { strata_common.j_str("capabilities exceed --allow-caps\n") }
+                        if pol_err == 5 { strata_common.j_str("seccomp filter required (--require-seccomp)\n") }
+                        strata_common.j_flush(2)
+                    }
+                }
+                if pol_ok == 1 { exit(0) }
+                exit(1)
+            }
+
             # verify [--json]: 2x reproducible compile + W^X PT_LOAD + SHA-256 + check --json + --test
             v1_tmp = _pool_cur()
             _pb_str("/tmp/strata_ver1_")
@@ -2598,6 +2884,7 @@ if (strata_common.str_eq(cmd, "verify") == 1 or strata_common.str_eq(cmd, "bench
             }
 
             ok_read = _verify_sha256_and_wx(v1_tmp, v2_tmp)
+            sc_src_found = _read_stracap_file(v1_tmp)
             sys.unlink(v1_tmp)
             sys.unlink(v2_tmp)
             if ok_read == 0 {
@@ -2640,8 +2927,23 @@ if (strata_common.str_eq(cmd, "verify") == 1 or strata_common.str_eq(cmd, "bench
             }
             sys.unlink(vt_tmp)
 
+            pol_src_ok = 1
+            if vb_has_pol == 1 {
+                if sc_src_found == 0 {
+                    pol_src_ok = 0
+                } else {
+                    if vb_max_stack >= 0 {
+                        if (g_sc_flags & 2) != 0 { pol_src_ok = 0 }
+                        if g_sc_stack > vb_max_stack { pol_src_ok = 0 }
+                    }
+                    if vb_allow_caps >= 0 {
+                        if (g_sc_caps & (vb_allow_caps ^ -1)) != 0 { pol_src_ok = 0 }
+                    }
+                    if vb_req_seccomp == 1 and (g_sc_flags & 1) == 0 { pol_src_ok = 0 }
+                }
+            }
             all_ok = 0
-            if g_v_wx_ok == 1 and g_v_repro == 1 and tests_ok == 1 { all_ok = 1 }
+            if g_v_wx_ok == 1 and g_v_repro == 1 and tests_ok == 1 and pol_src_ok == 1 { all_ok = 1 }
 
             strata_common.j_reset()
             if vb_json == 1 {
@@ -3829,6 +4131,8 @@ if is_brt == 1 and sys.access(stratac_bin, 1) == 0 {
         } else if _cstr_eq(ap, "--stack-budget") == 1 and i + 1 < argc {
             i += 1
             sb_p = rd_u64(argv_ptr + i * 8)
+        } else if _cstr_starts_with(ap, "--stack-budget=") == 1 {
+            sb_p = ap + 15
         } else if _cstr_eq(ap, "--json") == 1 {
             want_json = 1
         } else if _cstr_starts_with(ap, "--log-") == 1 {
@@ -4259,7 +4563,14 @@ if is_brt == 1 and sys.access(stratac_bin, 1) == 0 {
                         strata_common.j_ch_escaped(strata_common.rd_u8(out_p + oi))
                         oi += 1
                     }
-                    strata_common.j_str("\"}\n")
+                    strata_common.j_str("\"")
+                    if _cstr_eq(tgt_p, "linux-x86_64") == 1 and _read_stracap_file(out_p) == 1 {
+                        strata_common.j_str(",\"stack_max_bytes\":")
+                        strata_common.j_int(g_sc_stack)
+                        strata_common.j_str(",\"seccomp_enabled\":")
+                        if (g_sc_flags & 1) != 0 { strata_common.j_str("true") } else { strata_common.j_str("false") }
+                    }
+                    strata_common.j_str("}\n")
                 } else {
                     strata_common.j_str("{\"schema_version\":\"1.0\",\"ok\":false,\"command\":\"build\",\"compiler\":\"stratac-stage2\",\"code\":\"E100\",\"error\":\"compile error\"}\n")
                 }

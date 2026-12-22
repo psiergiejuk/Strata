@@ -151,12 +151,14 @@ fn _align16_pad(n: i64) -> i64 {
     return 16 - r
 }
 
+@mutate(100)
 @no_alloc
 fn _put_u16(pos: i64, v: i64) {
     _tail[pos] = v & 255
     _tail[pos + 1] = (v >> 8) & 255
 }
 
+@mutate(100)
 @no_alloc
 fn _put_u32(pos: i64, v: i64) {
     _tail[pos] = v & 255
@@ -299,6 +301,7 @@ fn cmd_pack(pe_path: []u8, elf_path: []u8, out_path: []u8) -> i64 {
 # Native HMAC-SHA256 Signing & Verification (100% compatible with strata .sig)
 # ---------------------------------------------------------------------------
 
+@mutate(100)
 @no_alloc
 fn _basename_start(path: []u8) -> i64 {
     last = 0
@@ -308,6 +311,7 @@ fn _basename_start(path: []u8) -> i64 {
     return last
 }
 
+@mutate(100)
 @no_alloc
 fn _make_sig_path(path: []u8) -> i64 {
     n = path.len
@@ -387,6 +391,7 @@ fn cmd_sign_real(bin_path: []u8, key: []u8) -> i64 {
 # Strict JSON validator for `.sig` files (no substring smuggling, rejects duplicate/malformed fields,
 # validates algorithm == "HMAC-SHA256", size == expected_fsize, and constant-time sha256/hmac compare).
 @no_alloc
+@mutate(100)
 fn _jp_skip_ws(base: i64, fsize: i64, p: i64) -> i64 {
     loop p < fsize {
         c = strata_common.rd_u8(base + p)
@@ -418,6 +423,7 @@ fn _jp_skip_str(base: i64, fsize: i64, p: i64) -> i64 {
     return -1
 }
 
+@mutate(100)
 @no_alloc
 fn _jp_str_eq(base: i64, s_start: i64, s_len: i64, lit: []u8) -> i64 {
     if s_len != lit.len { return 0 }
@@ -622,6 +628,155 @@ test "RFC 4231 HMAC-SHA256 test vector #2 (Jefe)" {
     assert(_hmac_out[3] == 70)
     assert(_hmac_out[30] == 56)
     assert(_hmac_out[31] == 67)
+    strata_common.j_reset()
+    _j_hex32_from_sha_out()
+    _j_hex32_from_hmac_out()
+}
+
+test "pack helpers, JSON sig parser, and end-to-end pack/sign/verify-sig" {
+    assert(_basename_start("a/b/c.exe") == 4)
+    assert(_basename_start("plain.exe") == 0)
+    assert(_make_sig_path("foo.exe") == 11)
+    assert(_make_sig_path("") == -1)
+
+    _put_u16(0, 0x1234)
+    assert(_tail[0] == 0x34 and _tail[1] == 0x12)
+    _put_u32(4, 0x56789ABC)
+    assert(_tail[4] == 0xBC and _tail[5] == 0x9A and _tail[6] == 0x78 and _tail[7] == 0x56)
+    _put_u64(8, 0x0102030405060708)
+    assert(_tail[8] == 0x08 and _tail[15] == 0x01)
+    assert(_open_ro("") == -1)
+    assert(_open_wo("", 420) == -1)
+
+    js = " \t\n\r\"hi\\n\"  \"x"
+    base = sys.slice_ptr(js)
+    p = _jp_skip_ws(base, js.len, 0)
+    assert(p == 4)
+    p2 = _jp_skip_str(base, js.len, p)
+    assert(p2 == 10)
+    assert(_jp_str_eq(base, p + 1, 2, "hi") == 1)
+    assert(_jp_str_eq(base, p + 1, 2, "ho") == 0)
+    assert(_jp_str_eq(base, p + 1, 2, "h") == 0)
+    assert(_jp_skip_str(base, js.len, 0) == -1)
+    assert(_jp_skip_str(base, js.len, 12) == -1)
+
+    # Full pack -> sign -> verify-sig -> tamper cycle on temp files
+    pe_p = "/tmp/strata_pack_ut_pe.exe"
+    elf_p = "/tmp/strata_pack_ut_elf"
+    out_p = "/tmp/strata_pack_ut_out.suef"
+    buf pe_b[256]
+    buf elf_b[128]
+    for i in 0..256 { pe_b[i] = 0 }
+    pe_b[0] = 77
+    pe_b[1] = 90
+    pe_b[64] = 83
+    pe_b[65] = 84
+    pe_b[66] = 82
+    pe_b[67] = 65
+    pe_b[68] = 84
+    pe_b[69] = 65
+    pe_b[70] = 1
+    pe_b[71] = 0
+    for i in 0..128 { elf_b[i] = 0 }
+    elf_b[0] = 127
+    elf_b[1] = 69
+    elf_b[2] = 76
+    elf_b[3] = 70
+    w1 = _open_wo(pe_p, 420)
+    assert(w1 >= 0)
+    sys.write(w1, sys.slice_ptr(pe_b[0..256]), 256)
+    sys.close(w1)
+    w2 = _open_wo(elf_p, 420)
+    assert(w2 >= 0)
+    sys.write(w2, sys.slice_ptr(elf_b[0..128]), 128)
+    sys.close(w2)
+
+    # Also cover key.len == 64 (exact RFC boundary) and key.len > 64 branches in HMAC-SHA256
+    k64 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    hmac_sha256_mem(k64, sys.slice_ptr(pe_b[0..256]), 16)
+    b64_0 = _hmac_out[0]
+    b64_1 = _hmac_out[1]
+    long_k = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdefXYZ"
+    hmac_sha256_mem(long_k, sys.slice_ptr(pe_b[0..256]), 16)
+    assert(_hmac_out[0] != b64_0 or _hmac_out[1] != b64_1)
+    # Test missing M only (pe_b[1] still Z)
+    pe_b[0] = 0
+    w_nom = _open_wo(pe_p, 420)
+    sys.write(w_nom, sys.slice_ptr(pe_b[0..256]), 256)
+    sys.close(w_nom)
+    assert(cmd_pack(pe_p, elf_p, out_p) == 1)
+    pe_b[0] = 77
+
+    # Reject corrupted universal magic bytes 64..71 and short PE/ELF inputs
+    for mb in 64..72 {
+        saved_m = pe_b[mb]
+        pe_b[mb] = saved_m ^ 1
+        wm = _open_wo(pe_p, 420)
+        sys.write(wm, sys.slice_ptr(pe_b[0..256]), 256)
+        sys.close(wm)
+        assert(cmd_pack(pe_p, elf_p, out_p) == 1)
+        pe_b[mb] = saved_m
+    }
+    w_sm_pe = _open_wo(pe_p, 420)
+    sys.write(w_sm_pe, sys.slice_ptr(pe_b[0..256]), 32)
+    sys.close(w_sm_pe)
+    assert(cmd_pack(pe_p, elf_p, out_p) == 1)
+    w_rpe = _open_wo(pe_p, 420)
+    sys.write(w_rpe, sys.slice_ptr(pe_b[0..256]), 80)
+    sys.close(w_rpe)
+    w_sm_elf = _open_wo(elf_p, 420)
+    sys.write(w_sm_elf, sys.slice_ptr(elf_b[0..128]), 63)
+    sys.close(w_sm_elf)
+    assert(cmd_pack(pe_p, elf_p, out_p) == 1)
+    w_min_elf = _open_wo(elf_p, 420)
+    sys.write(w_min_elf, sys.slice_ptr(elf_b[0..128]), 64)
+    sys.close(w_min_elf)
+    assert(cmd_pack(pe_p, elf_p, out_p) == 0)
+    w_rpe2 = _open_wo(pe_p, 420)
+    sys.write(w_rpe2, sys.slice_ptr(pe_b[0..256]), 256)
+    sys.close(w_rpe2)
+    w_relf = _open_wo(elf_p, 420)
+    sys.write(w_relf, sys.slice_ptr(elf_b[0..128]), 128)
+    sys.close(w_relf)
+
+    assert(cmd_pack(elf_p, elf_p, out_p) == 1)
+    assert(cmd_pack(pe_p, pe_p, out_p) == 0)
+    assert(cmd_pack("/tmp/strata_pack_ut_no.exe", elf_p, out_p) == 1)
+    assert(cmd_pack(pe_p, "/tmp/strata_pack_ut_no.elf", out_p) == 1)
+    assert(cmd_pack(pe_p, elf_p, out_p) == 0)
+    r_chk = _open_ro(out_p)
+    assert(sys.lseek(r_chk, 0, 2) == 528)
+    sys.close(r_chk)
+    assert(cmd_sign_real(out_p, "ut-key") == 0)
+    assert(cmd_verify_sig(out_p, "ut-key") == 0)
+    assert(cmd_verify_sig(out_p, "wrong-key") == 1)
+    assert(_jp_hex64_eq(sys.slice_ptr("abc"), 0, 3, 0) == 0)
+    # Odd-sized PE/ELF to cover alignment padding branches
+    w1o = _open_wo(pe_p, 420)
+    sys.write(w1o, sys.slice_ptr(pe_b[0..256]), 251)
+    sys.close(w1o)
+    w2o = _open_wo(elf_p, 420)
+    sys.write(w2o, sys.slice_ptr(elf_b[0..128]), 123)
+    sys.close(w2o)
+    assert(cmd_pack(pe_p, elf_p, out_p) == 0)
+    r_chk2 = _open_ro(out_p)
+    assert(sys.lseek(r_chk2, 0, 2) == 528)
+    sys.close(r_chk2)
+
+    buf pb1[64]
+    for k in 0..pe_p.len { pb1[k] = pe_p[k] }
+    pb1[pe_p.len] = 0
+    sys.unlink(sys.slice_ptr(pb1[0..64]))
+    for k in 0..elf_p.len { pb1[k] = elf_p[k] }
+    pb1[elf_p.len] = 0
+    sys.unlink(sys.slice_ptr(pb1[0..64]))
+    for k in 0..out_p.len { pb1[k] = out_p[k] }
+    pb1[out_p.len] = 0
+    sys.unlink(sys.slice_ptr(pb1[0..64]))
+    sig_p = "/tmp/strata_pack_ut_out.suef.sig"
+    for k in 0..sig_p.len { pb1[k] = sig_p[k] }
+    pb1[sig_p.len] = 0
+    sys.unlink(sys.slice_ptr(pb1[0..64]))
 }
 
 # ---------------------------------------------------------------------------

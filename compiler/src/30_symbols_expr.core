@@ -197,6 +197,31 @@ fn emit_bounds_check(limit: i64) {
     patch_rel32(p_ok, g_code_len)
 }
 
+fn emit_bounds_check_slot(len_slot: i64) {
+    if g_bounds_chk == 0 { return }
+    # Index is in rax; slice len is at [rbp - len_slot * 8]. Unsigned compare catches negative & >= len.
+    emit_hu32("488B8D", 0 - len_slot * 8)
+    emit_hex("4839C8")
+    p_ok = emit_jcc(0x82)
+    msg_off = g_oob_msg_p1 - 1
+    if g_oob_msg_p1 == 0 {
+        msg_off = ro_put_str("PANIC: index out of bounds\n")
+        g_oob_msg_p1 = msg_off + 1
+    }
+    record_sc(1)
+    emit_hu32("48C7C0", 1)
+    emit_hu32("48C7C7", 2)
+    emit_hex("488D35")
+    add_ro_reloc(msg_off)
+    emit_hu32("48C7C2", 27)
+    emit_hex("0F05")
+    record_sc(60)
+    emit_hu32("48C7C0", 60)
+    emit_hu32("48C7C7", 101)
+    emit_hex("0F05")
+    patch_rel32(p_ok, g_code_len)
+}
+
 fn find_tbl_idx(s: i64, l: i64) -> i64 {
     cnt = g_tbl_cnt
     for i in 0..cnt {
@@ -1841,6 +1866,7 @@ fn parse_primary() -> i64 {
                 adv()
                 parse_expr()
                 eat(31)
+                emit_bounds_check_slot(sl_slot + 1)
                 # mov rcx, [rbp - sl_slot*8]; add rcx, rax; movzx rax, byte [rcx]
                 disp_p = 0 - sl_slot * 8
                 emit_hu32("488B8D", disp_p)
