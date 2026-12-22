@@ -1,0 +1,784 @@
+//! STRATA Dev & Process Session Subsystem (extracted from tools/strata_cli.core in Round 28).
+//! Pure zero-Python, zero-libc native module for `strata dev` telemetry, secret redaction,
+//! /proc introspection, session state persistence, and detached process control.
+
+import std.atomic
+import std.sys
+import std.time
+import strata_common
+
+buf _st_digits[24]
+buf _dp_argv[16]
+buf _dp_dir_lit[32]
+buf _dp_dn_lit[16]
+
+@no_alloc
+fn _dp_ses_dir_ptr() -> i64 {
+    s = _dp_dir_lit[0..32]
+    lit = "/tmp/strata-dev-sessions"
+    for i in 0..lit.len { s[i] = lit[i] }
+    s[lit.len] = 0
+    return sys.slice_ptr(s)
+}
+
+@no_alloc
+fn _dp_devnull_ptr() -> i64 {
+    s = _dp_dn_lit[0..16]
+    lit = "/dev/null"
+    for i in 0..lit.len { s[i] = lit[i] }
+    s[lit.len] = 0
+    return sys.slice_ptr(s)
+}
+
+@no_alloc
+fn _dp_argv_ptr() -> i64 = _dp_argv.ptr
+
+fn _dev_match_import(ptr: i64, avail: i64, lit: []u8) -> i64 {
+    if avail < lit.len { return 0 }
+    for i in 0..lit.len {
+        if strata_common.rd_u8(ptr + i) != lit[i] { return 0 }
+    }
+    if avail == lit.len { return 1 }
+    nx = strata_common.rd_u8(ptr + lit.len)
+    if nx == 10 or nx == 13 or nx == 32 or nx == 9 or nx == 35 { return 1 }
+    return 0
+}
+
+fn _dev_kind_eq(k: i64, ptr: i64) -> i64 {
+    if ptr == 0 { return 1 }
+    if k == 1 and strata_common.cstr_eq(ptr, "program.start") == 1 { return 1 }
+    if k == 2 and strata_common.cstr_eq(ptr, "program.exit") == 1 { return 1 }
+    if k == 3 and strata_common.cstr_eq(ptr, "function.enter") == 1 { return 1 }
+    if k == 4 and strata_common.cstr_eq(ptr, "function.exit") == 1 { return 1 }
+    if k == 5 and strata_common.cstr_eq(ptr, "variable.write") == 1 { return 1 }
+    if k == 6 and strata_common.cstr_eq(ptr, "branch.taken") == 1 { return 1 }
+    if k == 7 and strata_common.cstr_eq(ptr, "log.emit") == 1 { return 1 }
+    if k == 8 and strata_common.cstr_eq(ptr, "checkpoint") == 1 { return 1 }
+    if k == 9 and strata_common.cstr_eq(ptr, "error.raise") == 1 { return 1 }
+    if k == 10 and strata_common.cstr_eq(ptr, "memory.alloc") == 1 { return 1 }
+    if k == 11 and strata_common.cstr_eq(ptr, "memory.free") == 1 { return 1 }
+    return 0
+}
+
+fn _dev_j_kind(k: i64) {
+    if k == 1 { strata_common.j_str("program.start") }
+    if k == 2 { strata_common.j_str("program.exit") }
+    if k == 3 { strata_common.j_str("function.enter") }
+    if k == 4 { strata_common.j_str("function.exit") }
+    if k == 5 { strata_common.j_str("variable.write") }
+    if k == 6 { strata_common.j_str("branch.taken") }
+    if k == 7 { strata_common.j_str("log.emit") }
+    if k == 8 { strata_common.j_str("checkpoint") }
+    if k == 9 { strata_common.j_str("error.raise") }
+    if k == 10 { strata_common.j_str("memory.alloc") }
+    if k == 11 { strata_common.j_str("memory.free") }
+    if k < 1 or k > 11 { strata_common.j_str("unknown") }
+}
+
+fn _dev_is_secret(ptr: i64, n: i64) -> i64 {
+    if n < 3 { return 0 }
+    for i in 0..n {
+        if i + 5 <= n {
+            c0 = strata_common.rd_u8(ptr + i) | 32
+            c1 = strata_common.rd_u8(ptr + i + 1) | 32
+            c2 = strata_common.rd_u8(ptr + i + 2) | 32
+            c3 = strata_common.rd_u8(ptr + i + 3) | 32
+            c4 = strata_common.rd_u8(ptr + i + 4) | 32
+            if c0 == 116 and c1 == 111 and c2 == 107 and c3 == 101 and c4 == 110 { return 1 }
+        }
+        if i + 4 <= n {
+            c0 = strata_common.rd_u8(ptr + i) | 32
+            c1 = strata_common.rd_u8(ptr + i + 1) | 32
+            c2 = strata_common.rd_u8(ptr + i + 2) | 32
+            c3 = strata_common.rd_u8(ptr + i + 3) | 32
+            if c0 == 112 and c1 == 97 and c2 == 115 and c3 == 115 { return 1 }
+        }
+        if i + 6 <= n {
+            c0 = strata_common.rd_u8(ptr + i) | 32
+            c1 = strata_common.rd_u8(ptr + i + 1) | 32
+            c2 = strata_common.rd_u8(ptr + i + 2) | 32
+            c3 = strata_common.rd_u8(ptr + i + 3) | 32
+            c4 = strata_common.rd_u8(ptr + i + 4) | 32
+            c5 = strata_common.rd_u8(ptr + i + 5) | 32
+            if c0 == 115 and c1 == 101 and c2 == 99 and c3 == 114 and c4 == 101 and c5 == 116 { return 1 }
+        }
+        if i + 3 <= n {
+            c0 = strata_common.rd_u8(ptr + i) | 32
+            c1 = strata_common.rd_u8(ptr + i + 1) | 32
+            c2 = strata_common.rd_u8(ptr + i + 2) | 32
+            if c0 == 107 and c1 == 101 and c2 == 121 { return 1 }
+        }
+    }
+    return 0
+}
+
+fn _dev_emit_slot(rbase: i64, slot: i64, json_mode: i64, redact: i64) {
+    rp = rbase + 64 + slot * 128
+    seq = atomic.load(rp)
+    ts = atomic.load(rp + 8)
+    k = atomic.load(rp + 16)
+    ln = atomic.load(rp + 24)
+    va = atomic.load(rp + 32)
+    vb = atomic.load(rp + 40)
+    ml = atomic.load(rp + 48)
+    if ml < 0 { ml = 0 }
+    if ml > 72 { ml = 72 }
+    is_sec = 0
+    if redact == 1 and k == 5 and _dev_is_secret(rp + 56, ml) == 1 { is_sec = 1 }
+    strata_common.j_reset()
+    if json_mode == 1 {
+        strata_common.j_str("{\"seq\":")
+        strata_common.j_int(seq)
+        strata_common.j_str(",\"ts_ms\":")
+        strata_common.j_int(ts)
+        strata_common.j_str(",\"type\":\"")
+        _dev_j_kind(k)
+        strata_common.j_str("\",\"line\":")
+        strata_common.j_int(ln)
+        if is_sec == 1 {
+            strata_common.j_str(",\"a\":\"<REDACTED>\",\"b\":\"<REDACTED>\"")
+        } else {
+            strata_common.j_str(",\"a\":")
+            strata_common.j_int(va)
+            strata_common.j_str(",\"b\":")
+            strata_common.j_int(vb)
+        }
+        strata_common.j_str(",\"label\":\"")
+        for i in 0..ml { strata_common.j_ch_escaped(strata_common.rd_u8(rp + 56 + i)) }
+        strata_common.j_str("\"}\n")
+    } else {
+        strata_common.j_ch(35)
+        strata_common.j_int(seq)
+        strata_common.j_ch(32)
+        _dev_j_kind(k)
+        strata_common.j_str(" L")
+        strata_common.j_int(ln)
+        strata_common.j_ch(32)
+        for i in 0..ml { strata_common.j_ch(strata_common.rd_u8(rp + 56 + i)) }
+        if is_sec == 1 {
+            strata_common.j_str(" <REDACTED>\n")
+        } else {
+            strata_common.j_str(" a=")
+            strata_common.j_int(va)
+            strata_common.j_str(" b=")
+            strata_common.j_int(vb)
+            strata_common.j_ch(10)
+        }
+    }
+    strata_common.j_flush(1)
+}
+
+fn _dev_fnv_hex_u64(v: i64) {
+    hx = "0123456789abcdef"
+    sh = 60
+    loop sh >= 0 {
+        nib = (v >> sh) & 15
+        strata_common.j_ch(hx[nib])
+        sh -= 4
+    }
+}
+
+
+fn _dev_rd32(addr: i64) -> i64 {
+    return strata_common.rd_u8(addr) | (strata_common.rd_u8(addr + 1) << 8) | (strata_common.rd_u8(addr + 2) << 16) | (strata_common.rd_u8(addr + 3) << 24)
+}
+
+fn _dev_is_id_ch(c: i64) -> i64 {
+    if c >= 97 and c <= 122 { return 1 }
+    if c >= 65 and c <= 90 { return 1 }
+    if c >= 48 and c <= 57 { return 1 }
+    if c == 95 or c == 46 { return 1 }
+    return 0
+}
+
+fn _dev_emit_span_esc(ptr: i64, n: i64) {
+    for i in 0..n { strata_common.j_ch_escaped(strata_common.rd_u8(ptr + i)) }
+}
+
+# ---------------------------------------------------------------------------
+# Native zero-Python Process Control Center (`strata dev proc ...`)
+# Uses setsid() process groups, /proc/<pid>/{stat,status,environ}, and
+# session descriptors in /tmp/strata-dev-sessions (0700 / files 0600).
+# ---------------------------------------------------------------------------
+
+buf _dp_buf[4096]
+buf _dp_stat[2048]
+buf _dp_status[4096]
+buf _dp_dents[8192]
+buf _dp_path[256]
+buf _dp_logp[256]
+buf _dp_proc[64]
+buf _dp_sid[64]
+buf _dp_bin[512]
+buf _dp_prev[512]
+buf _dp_prof[32]
+buf _dp_out[2048]
+buf _dp_tail[512]
+var g_dp_pid, g_dp_pgid, g_dp_ticks, g_dp_started, g_dp_bin_len, g_dp_prev_len, g_dp_prof_len, g_dp_log_len, g_dp_sid_len: i64
+var g_dp_st_ch, g_dp_cur_ticks, g_dp_rss_kb, g_dp_threads, g_dp_utime, g_dp_stime: i64
+
+fn _dp_bptr(b_id: i64) -> i64 {
+    if b_id == 0 {
+        s = _dp_buf[0..4096]
+        return sys.slice_ptr(s)
+    }
+    if b_id == 1 {
+        s = _dp_stat[0..2048]
+        return sys.slice_ptr(s)
+    }
+    if b_id == 2 {
+        s = _dp_status[0..4096]
+        return sys.slice_ptr(s)
+    }
+    if b_id == 3 {
+        s = _dp_path[0..256]
+        return sys.slice_ptr(s)
+    }
+    if b_id == 4 {
+        s = _dp_logp[0..256]
+        return sys.slice_ptr(s)
+    }
+    if b_id == 5 {
+        s = _dp_proc[0..64]
+        return sys.slice_ptr(s)
+    }
+    if b_id == 6 {
+        s = _dp_sid[0..64]
+        return sys.slice_ptr(s)
+    }
+    if b_id == 7 {
+        s = _dp_bin[0..512]
+        return sys.slice_ptr(s)
+    }
+    if b_id == 8 {
+        s = _dp_prev[0..512]
+        return sys.slice_ptr(s)
+    }
+    if b_id == 9 {
+        s = _dp_prof[0..32]
+        return sys.slice_ptr(s)
+    }
+    if b_id == 10 {
+        s = _dp_out[0..2048]
+        return sys.slice_ptr(s)
+    }
+    if b_id == 11 {
+        s = _dp_tail[0..512]
+        return sys.slice_ptr(s)
+    }
+    s = _dp_dents[0..8192]
+    return sys.slice_ptr(s)
+}
+
+fn _dp_valid_sid(ptr: i64) -> i64 {
+    if ptr == 0 { return 0 }
+    n = 0
+    loop strata_common.rd_u8(ptr + n) != 0 {
+        c = strata_common.rd_u8(ptr + n)
+        ok = 0
+        if c >= 97 and c <= 122 { ok = 1 }
+        if c >= 65 and c <= 90 { ok = 1 }
+        if c >= 48 and c <= 57 { ok = 1 }
+        if c == 95 or c == 45 { ok = 1 }
+        if ok == 0 { return 0 }
+        n += 1
+        if n > 48 { return 0 }
+    }
+    if n == 0 { return 0 }
+    return 1
+}
+
+fn _dp_parse_i64_mem(ptr: i64, maxn: i64) -> i64 {
+    v = 0
+    i = 0
+    loop i < maxn {
+        c = strata_common.rd_u8(ptr + i)
+        if c < 48 or c > 57 { break }
+        v = v * 10 + (c - 48)
+        i += 1
+    }
+    return v
+}
+
+fn _dp_put_dec_out(pos: i64, val: i64) -> i64 {
+    if val == 0 {
+        _dp_out[pos] = 48
+        return pos + 1
+    }
+    n = val
+    if n < 0 {
+        _dp_out[pos] = 45
+        pos += 1
+        n = 0 - n
+    }
+    t0 = 0
+    loop n > 0 and t0 < 22 {
+        _st_digits[t0] = 48 + (n % 10)
+        n = n / 10
+        t0 += 1
+    }
+    loop t0 > 0 {
+        t0 -= 1
+        _dp_out[pos] = _st_digits[t0]
+        pos += 1
+    }
+    return pos
+}
+
+fn _dp_put_lit_out(pos: i64, s: []u8) -> i64 {
+    for i in 0..s.len {
+        _dp_out[pos + i] = s[i]
+    }
+    return pos + s.len
+}
+
+fn _dp_put_mem_out(pos: i64, src_p: i64, n: i64) -> i64 {
+    for i in 0..n {
+        _dp_out[pos + i] = strata_common.rd_u8(src_p + i)
+    }
+    return pos + n
+}
+
+fn _dp_put_lit_path(pos: i64, s: []u8) -> i64 {
+    for i in 0..s.len { _dp_path[pos + i] = s[i] }
+    return pos + s.len
+}
+
+fn _dp_put_lit_logp(pos: i64, s: []u8) -> i64 {
+    for i in 0..s.len { _dp_logp[pos + i] = s[i] }
+    return pos + s.len
+}
+
+fn _dp_put_lit_proc(pos: i64, s: []u8) -> i64 {
+    for i in 0..s.len { _dp_proc[pos + i] = s[i] }
+    return pos + s.len
+}
+
+fn _dp_put_dec_proc(pos: i64, val: i64) -> i64 {
+    if val == 0 {
+        _dp_proc[pos] = 48
+        return pos + 1
+    }
+    n = val
+    t0 = 0
+    loop n > 0 and t0 < 20 {
+        _st_digits[t0] = 48 + (n % 10)
+        n = n / 10
+        t0 += 1
+    }
+    loop t0 > 0 {
+        t0 -= 1
+        _dp_proc[pos] = _st_digits[t0]
+        pos += 1
+    }
+    return pos
+}
+
+fn _dp_ensure_dir() -> i64 {
+    dp = _dp_ses_dir_ptr()
+    sys.mkdir(dp, 448)
+    sys.chmod(dp, 448)
+    return 0
+}
+
+fn _dp_make_ses_path(sid_ptr: i64, sid_len: i64) -> i64 {
+    p = _dp_put_lit_path(0, "/tmp/strata-dev-sessions/")
+    for i in 0..sid_len { _dp_path[p + i] = strata_common.rd_u8(sid_ptr + i) }
+    p += sid_len
+    p = _dp_put_lit_path(p, ".ses")
+    _dp_path[p] = 0
+    return _dp_bptr(3)
+}
+
+fn _dp_make_log_path(sid_ptr: i64, sid_len: i64) -> i64 {
+    p = _dp_put_lit_logp(0, "/tmp/strata-dev-sessions/")
+    for i in 0..sid_len { _dp_logp[p + i] = strata_common.rd_u8(sid_ptr + i) }
+    p += sid_len
+    p = _dp_put_lit_logp(p, ".log")
+    _dp_logp[p] = 0
+    g_dp_log_len = p
+    return _dp_bptr(4)
+}
+
+fn _dp_make_proc_file(pid: i64, suffix: []u8) -> i64 {
+    p = _dp_put_lit_proc(0, "/proc/")
+    p = _dp_put_dec_proc(p, pid)
+    p = _dp_put_lit_proc(p, suffix)
+    _dp_proc[p] = 0
+    return _dp_bptr(5)
+}
+
+# Hard kernel boundary check for --protect binaries (PR_SET_DUMPABLE=0):
+# Same-UID open("/proc/<pid>/environ", O_RDONLY) fails with EACCES.
+fn _dp_is_dumpable(pid: i64) -> i64 {
+    ep = _dp_make_proc_file(pid, "/environ")
+    fd = sys.open(ep, 0, 0)
+    if fd < 0 { return 0 }
+    sys.close(fd)
+    return 1
+}
+
+# Reads /proc/<pid>/stat and /proc/<pid>/status.
+# Returns 1 if alive/readable, 0 if missing/exited.
+fn _dp_read_proc(pid: i64) -> i64 {
+    g_dp_st_ch = 0
+    g_dp_cur_ticks = 0
+    g_dp_rss_kb = 0
+    g_dp_threads = 0
+    g_dp_utime = 0
+    g_dp_stime = 0
+    if pid <= 1 { return 0 }
+    sp = _dp_make_proc_file(pid, "/stat")
+    fd = sys.open(sp, 0, 0)
+    if fd < 0 { return 0 }
+    bp = _dp_bptr(1)
+    n = sys.read(fd, bp, 2000)
+    sys.close(fd)
+    if n <= 0 { return 0 }
+    # Find last ')' so process names containing spaces or ')' parse cleanly
+    rp = -1
+    for i in 0..n {
+        if strata_common.rd_u8(bp + i) == 41 { rp = i }
+    }
+    if rp < 0 or rp + 2 >= n { return 0 }
+    g_dp_st_ch = strata_common.rd_u8(bp + rp + 2)
+    # After ") ", field #3 is state (idx 0); utime=#14 (11), stime=#15 (12), starttime=#22 (19)
+    pos = rp + 2
+    fld = 0
+    loop pos < n {
+        fs = pos
+        loop pos < n and strata_common.rd_u8(bp + pos) != 32 and strata_common.rd_u8(bp + pos) != 10 { pos += 1 }
+        if fld == 11 { g_dp_utime = _dp_parse_i64_mem(bp + fs, pos - fs) }
+        if fld == 12 { g_dp_stime = _dp_parse_i64_mem(bp + fs, pos - fs) }
+        if fld == 19 {
+            g_dp_cur_ticks = _dp_parse_i64_mem(bp + fs, pos - fs)
+            break
+        }
+        fld += 1
+        loop pos < n and strata_common.rd_u8(bp + pos) == 32 { pos += 1 }
+    }
+    # Read VmRSS (kB) and Threads from /proc/<pid>/status
+    stp = _dp_make_proc_file(pid, "/status")
+    sfd = sys.open(stp, 0, 0)
+    if sfd >= 0 {
+        sbp = _dp_bptr(2)
+        sn = sys.read(sfd, sbp, 4000)
+        sys.close(sfd)
+        spos = 0
+        loop spos < sn {
+            ls = spos
+            loop spos < sn and strata_common.rd_u8(sbp + spos) != 10 { spos += 1 }
+            le = spos
+            if spos < sn { spos += 1 }
+            if _dev_match_import(sbp + ls, le - ls, "VmRSS:") == 1 {
+                q = ls + 6
+                loop q < le and (strata_common.rd_u8(sbp + q) == 32 or strata_common.rd_u8(sbp + q) == 9) { q += 1 }
+                g_dp_rss_kb = _dp_parse_i64_mem(sbp + q, le - q)
+            }
+            if _dev_match_import(sbp + ls, le - ls, "Threads:") == 1 {
+                q = ls + 8
+                loop q < le and (strata_common.rd_u8(sbp + q) == 32 or strata_common.rd_u8(sbp + q) == 9) { q += 1 }
+                g_dp_threads = _dp_parse_i64_mem(sbp + q, le - q)
+            }
+        }
+    }
+    return 1
+}
+
+fn _dp_emit_state_name(is_alive: i64, st_ch: i64, ticks_ok: i64) {
+    if is_alive == 0 or ticks_ok == 0 {
+        strata_common.j_str("EXITED")
+    } else if st_ch == 84 or st_ch == 116 {
+        strata_common.j_str("PAUSED")
+    } else if st_ch == 90 or st_ch == 88 {
+        strata_common.j_str("EXITED")
+    } else {
+        strata_common.j_str("RUNNING")
+    }
+}
+
+fn _dp_save_session(sid_ptr: i64, sid_len: i64, pid: i64, pgid: i64, ticks: i64, started_s: i64, bin_p: i64, bin_l: i64, prev_p: i64, prev_l: i64, prof_p: i64, prof_l: i64) -> i64 {
+    _dp_ensure_dir()
+    sp = _dp_make_ses_path(sid_ptr, sid_len)
+    pos = _dp_put_lit_out(0, "pid=")
+    pos = _dp_put_dec_out(pos, pid)
+    _dp_out[pos] = 10
+    pos += 1
+    pos = _dp_put_lit_out(pos, "pgid=")
+    pos = _dp_put_dec_out(pos, pgid)
+    _dp_out[pos] = 10
+    pos += 1
+    pos = _dp_put_lit_out(pos, "ticks=")
+    pos = _dp_put_dec_out(pos, ticks)
+    _dp_out[pos] = 10
+    pos += 1
+    pos = _dp_put_lit_out(pos, "started=")
+    pos = _dp_put_dec_out(pos, started_s)
+    _dp_out[pos] = 10
+    pos += 1
+    pos = _dp_put_lit_out(pos, "bin=")
+    pos = _dp_put_mem_out(pos, bin_p, bin_l)
+    _dp_out[pos] = 10
+    pos += 1
+    pos = _dp_put_lit_out(pos, "prev=")
+    pos = _dp_put_mem_out(pos, prev_p, prev_l)
+    _dp_out[pos] = 10
+    pos += 1
+    pos = _dp_put_lit_out(pos, "profile=")
+    pos = _dp_put_mem_out(pos, prof_p, prof_l)
+    _dp_out[pos] = 10
+    pos += 1
+    fd = sys.open(sp, 577, 384)
+    if fd < 0 { return -1 }
+    sys.write(fd, _dp_bptr(10), pos)
+    sys.close(fd)
+    return 0
+}
+
+fn _dp_load_session(sid_ptr: i64, sid_len: i64) -> i64 {
+    g_dp_pid = 0
+    g_dp_pgid = 0
+    g_dp_ticks = 0
+    g_dp_started = 0
+    g_dp_bin_len = 0
+    g_dp_prev_len = 0
+    g_dp_prof_len = 0
+    g_dp_sid_len = sid_len
+    for i in 0..sid_len { _dp_sid[i] = strata_common.rd_u8(sid_ptr + i) }
+    _dp_sid[sid_len] = 0
+    sp = _dp_make_ses_path(sid_ptr, sid_len)
+    fd = sys.open(sp, 0, 0)
+    if fd < 0 { return 0 }
+    bp = _dp_bptr(0)
+    n = sys.read(fd, bp, 4000)
+    sys.close(fd)
+    if n <= 0 { return 0 }
+    pos = 0
+    loop pos < n {
+        ls = pos
+        loop pos < n and strata_common.rd_u8(bp + pos) != 10 { pos += 1 }
+        le = pos
+        if pos < n { pos += 1 }
+        if le - ls >= 4 and strata_common.rd_u8(bp + ls) == 112 and strata_common.rd_u8(bp + ls + 1) == 105 and strata_common.rd_u8(bp + ls + 2) == 100 and strata_common.rd_u8(bp + ls + 3) == 61 {
+            g_dp_pid = _dp_parse_i64_mem(bp + ls + 4, le - ls - 4)
+        } else if le - ls >= 5 and strata_common.rd_u8(bp + ls) == 112 and strata_common.rd_u8(bp + ls + 1) == 103 and strata_common.rd_u8(bp + ls + 2) == 105 and strata_common.rd_u8(bp + ls + 3) == 100 and strata_common.rd_u8(bp + ls + 4) == 61 {
+            g_dp_pgid = _dp_parse_i64_mem(bp + ls + 5, le - ls - 5)
+        } else if le - ls >= 6 and strata_common.rd_u8(bp + ls) == 116 and strata_common.rd_u8(bp + ls + 1) == 105 and strata_common.rd_u8(bp + ls + 2) == 99 and strata_common.rd_u8(bp + ls + 5) == 61 {
+            g_dp_ticks = _dp_parse_i64_mem(bp + ls + 6, le - ls - 6)
+        } else if le - ls >= 8 and strata_common.rd_u8(bp + ls) == 115 and strata_common.rd_u8(bp + ls + 1) == 116 and strata_common.rd_u8(bp + ls + 7) == 61 {
+            g_dp_started = _dp_parse_i64_mem(bp + ls + 8, le - ls - 8)
+        } else if le - ls >= 4 and strata_common.rd_u8(bp + ls) == 98 and strata_common.rd_u8(bp + ls + 1) == 105 and strata_common.rd_u8(bp + ls + 2) == 110 and strata_common.rd_u8(bp + ls + 3) == 61 {
+            bl = le - ls - 4
+            if bl > 500 { bl = 500 }
+            for k in 0..bl { _dp_bin[k] = strata_common.rd_u8(bp + ls + 4 + k) }
+            _dp_bin[bl] = 0
+            g_dp_bin_len = bl
+        } else if le - ls >= 5 and strata_common.rd_u8(bp + ls) == 112 and strata_common.rd_u8(bp + ls + 1) == 114 and strata_common.rd_u8(bp + ls + 2) == 101 and strata_common.rd_u8(bp + ls + 4) == 61 {
+            pl = le - ls - 5
+            if pl > 500 { pl = 500 }
+            for k in 0..pl { _dp_prev[k] = strata_common.rd_u8(bp + ls + 5 + k) }
+            _dp_prev[pl] = 0
+            g_dp_prev_len = pl
+        } else if le - ls >= 8 and strata_common.rd_u8(bp + ls) == 112 and strata_common.rd_u8(bp + ls + 1) == 114 and strata_common.rd_u8(bp + ls + 2) == 111 and strata_common.rd_u8(bp + ls + 7) == 61 {
+            ql = le - ls - 8
+            if ql > 30 { ql = 30 }
+            for k in 0..ql { _dp_prof[k] = strata_common.rd_u8(bp + ls + 8 + k) }
+            _dp_prof[ql] = 0
+            g_dp_prof_len = ql
+        }
+    }
+    return 1
+}
+
+fn _dp_is_control_profile() -> i64 {
+    return strata_common.cstr_eq(_dp_bptr(9), "control")
+}
+
+fn _dp_emit_err(action: []u8, code: []u8, msg: []u8) {
+    strata_common.j_begin("dev", 0)
+    strata_common.j_str(",\"action\":\"")
+    strata_common.j_str(action)
+    strata_common.j_str("\",\"code\":\"")
+    strata_common.j_str(code)
+    strata_common.j_str("\",\"error\":\"")
+    strata_common.j_str(msg)
+    strata_common.j_str("\"}\n")
+    strata_common.j_flush(1)
+}
+
+fn _dp_emit_status_json(action: []u8, alive: i64, ticks_ok: i64, with_tail: i64) {
+    now_s = time.unix()
+    up = now_s - g_dp_started
+    if up < 0 { up = 0 }
+    if alive == 0 or ticks_ok == 0 or g_dp_st_ch == 90 or g_dp_st_ch == 88 { up = 0 }
+    strata_common.j_begin("dev", 1)
+    strata_common.j_str(",\"action\":\"")
+    strata_common.j_str(action)
+    strata_common.j_str("\",\"session\":\"")
+    _dev_emit_span_esc(_dp_bptr(6), g_dp_sid_len)
+    strata_common.j_str("\",\"pid\":")
+    strata_common.j_int(g_dp_pid)
+    strata_common.j_str(",\"pgid\":")
+    strata_common.j_int(g_dp_pgid)
+    strata_common.j_str(",\"state\":\"")
+    _dp_emit_state_name(alive, g_dp_st_ch, ticks_ok)
+    strata_common.j_str("\",\"profile\":\"")
+    _dev_emit_span_esc(_dp_bptr(9), g_dp_prof_len)
+    strata_common.j_str("\",\"uptime_s\":")
+    strata_common.j_int(up)
+    strata_common.j_str(",\"rss_kb\":")
+    strata_common.j_int(g_dp_rss_kb)
+    strata_common.j_str(",\"threads\":")
+    strata_common.j_int(g_dp_threads)
+    strata_common.j_str(",\"cpu_ticks\":")
+    strata_common.j_int(g_dp_utime + g_dp_stime)
+    strata_common.j_str(",\"bin\":\"")
+    _dev_emit_span_esc(_dp_bptr(7), g_dp_bin_len)
+    strata_common.j_str("\",\"prev_bin\":\"")
+    _dev_emit_span_esc(_dp_bptr(8), g_dp_prev_len)
+    if with_tail == 1 {
+        strata_common.j_str("\",\"log_tail\":\"")
+        lp = _dp_make_log_path(_dp_bptr(6), g_dp_sid_len)
+        lfd = sys.open(lp, 0, 0)
+        if lfd >= 0 {
+            lsz = sys.lseek(lfd, 0, 2)
+            off = 0
+            if lsz > 480 { off = lsz - 480 }
+            sys.lseek(lfd, off, 0)
+            tp = _dp_bptr(11)
+            tn = sys.read(lfd, tp, 480)
+            sys.close(lfd)
+            if tn > 0 { _dev_emit_span_esc(tp, tn) }
+        }
+    }
+    strata_common.j_str("\"}\n")
+    strata_common.j_flush(1)
+}
+
+fn _dp_spawn_new(sid_ptr: i64, sid_len: i64, bin_p: i64, bin_l: i64, prev_p: i64, prev_l: i64, prof_p: i64, prof_l: i64, env_p: i64) -> i64 {
+    if sys.access(bin_p, 1) != 0 {
+        _dp_emit_err("proc.start", "E_NOT_EXECUTABLE", "target binary is missing or not executable")
+        return 1
+    }
+    _dp_ensure_dir()
+    # Auto-name session s<rand> only after fork? For clean log path use sid if given else caller passes temp.
+    lp = _dp_make_log_path(sid_ptr, sid_len)
+    dn = _dp_devnull_ptr()
+    cpid = sys.fork()
+    if cpid < 0 {
+        _dp_emit_err("proc.start", "E_FORK", "fork failed")
+        return 1
+    }
+    if cpid == 0 {
+        sys.setsid()
+        nfd = sys.open(dn, 0, 0)
+        if nfd >= 0 {
+            sys.dup2(nfd, 0)
+            if nfd > 2 { sys.close(nfd) }
+        }
+        lfd = sys.open(lp, 577, 384)
+        if lfd >= 0 {
+            sys.dup2(lfd, 1)
+            sys.dup2(lfd, 2)
+            if lfd > 2 { sys.close(lfd) }
+        }
+        av = _dp_argv_ptr()
+        atomic.store(av, bin_p)
+        atomic.store(av + 8, 0)
+        sys.execve(bin_p, av, env_p)
+        exit(127)
+    }
+    # Give child 25ms to enter _start prologue (and run prctl(PR_SET_DUMPABLE,0) if --protect).
+    time.sleep_ms(25)
+    alive = _dp_read_proc(cpid)
+    if alive == 1 and g_dp_st_ch != 90 and g_dp_st_ch != 88 {
+        if _dp_is_dumpable(cpid) == 0 {
+            sys.kill(0 - cpid, 9)
+            sys.wait4(cpid, _dp_bptr(11), 0, 0)
+            sys.unlink(lp)
+            _dp_emit_err("proc.start", "E_PROD_BINARY", "target is non-dumpable (--protect / PR_SET_DUMPABLE=0); attach denied")
+            return 1
+        }
+    }
+    now_s = time.unix()
+    _dp_save_session(sid_ptr, sid_len, cpid, cpid, g_dp_cur_ticks, now_s, bin_p, bin_l, prev_p, prev_l, prof_p, prof_l)
+    _dp_load_session(sid_ptr, sid_len)
+    _dp_emit_status_json("proc.start", alive, 1, 0)
+    return 0
+}
+
+fn _dev_open_ring(path_ptr: i64) -> i64 {
+    fd = sys.open(path_ptr, 0, 0)
+    if fd < 0 { return 0 }
+    fsz = sys.lseek(fd, 0, 2)
+    if fsz < 64 {
+        sys.close(fd)
+        return 0
+    }
+    base = sys.mmap(0, fsz, 1, 1, fd, 0)
+    sys.close(fd)
+    if base < 0 and base > -4096 { return 0 }
+    magic = 3555105115814909011
+    if atomic.load(base) != magic or atomic.load(base + 8) != 1 or atomic.load(base + 24) != 128 {
+        sys.munmap(base, fsz)
+        return 0
+    }
+    rslots = atomic.load(base + 16)
+    if rslots < 1 or (64 + rslots * 128) > fsz {
+        sys.munmap(base, fsz)
+        return 0
+    }
+    return base
+}
+
+fn _env_is_one(envp_ptr: i64, name: []u8) -> i64 {
+    i = 0
+    loop i < 512 {
+        ep = atomic.load(envp_ptr + i * 8)
+        if ep == 0 { return 0 }
+        matched = 1
+        j = 0
+        loop j < name.len {
+            if strata_common.rd_u8(ep + j) != name[j] {
+                matched = 0
+                break
+            }
+            j += 1
+        }
+        if matched == 1 and strata_common.rd_u8(ep + name.len) == 61 and strata_common.rd_u8(ep + name.len + 1) == 49 and strata_common.rd_u8(ep + name.len + 2) == 0 {
+            return 1
+        }
+        i += 1
+    }
+    return 0
+}
+
+
+@no_alloc
+fn dp_pid() -> i64 = g_dp_pid
+@no_alloc
+fn dp_pgid() -> i64 = g_dp_pgid
+@no_alloc
+fn dp_ticks() -> i64 = g_dp_ticks
+@no_alloc
+fn dp_cur_ticks() -> i64 = g_dp_cur_ticks
+@no_alloc
+fn dp_rss_kb() -> i64 = g_dp_rss_kb
+@no_alloc
+fn dp_st_ch() -> i64 = g_dp_st_ch
+@no_alloc
+fn dp_bin_len() -> i64 = g_dp_bin_len
+@no_alloc
+fn dp_prev_len() -> i64 = g_dp_prev_len
+@no_alloc
+fn dp_prof_len() -> i64 = g_dp_prof_len
+@no_alloc
+fn dp_sid_len() -> i64 = g_dp_sid_len
+@no_alloc
+fn dp_sid_byte(i: i64) -> i64 = _dp_sid[i]
+@no_alloc
+fn dp_bin_byte(i: i64) -> i64 = _dp_bin[i]
+@no_alloc
+fn dp_prev_byte(i: i64) -> i64 = _dp_prev[i]
+@no_alloc
+fn dp_prof_byte(i: i64) -> i64 = _dp_prof[i]

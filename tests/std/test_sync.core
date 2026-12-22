@@ -1,0 +1,53 @@
+//! Unit tests for std.sync primitives (single-thread contract checks)
+
+import std.sync
+
+buf _sy_mtx[64]
+buf _sy_once[64]
+buf _sy_wg[64]
+buf _sy_rw[64]
+buf _sy_sem[64]
+buf _sy_cond[64]
+buf _sy_bar[64]
+
+@tag("std")
+test "sync mutex, once, wg, rwlock, sem, cond, and barrier contracts" {
+    sync.mutex_init(_sy_mtx.ptr)
+    assert(sync.mutex_try_lock(_sy_mtx.ptr) == 1)
+    assert(sync.mutex_try_lock(_sy_mtx.ptr) == 0)
+    sync.mutex_unlock(_sy_mtx.ptr)
+    sync.mutex_lock(_sy_mtx.ptr)
+    sync.mutex_unlock(_sy_mtx.ptr)
+
+    sync.once_init(_sy_once.ptr)
+    assert(sync.once_is_done(_sy_once.ptr) == 0)
+    assert(sync.once_begin(_sy_once.ptr) == 1)
+    sync.once_done(_sy_once.ptr)
+    assert(sync.once_is_done(_sy_once.ptr) == 1)
+
+    sync.wg_init(_sy_wg.ptr)
+    sync.wg_add(_sy_wg.ptr, 2)
+    sync.wg_done(_sy_wg.ptr)
+    sync.wg_done(_sy_wg.ptr)
+    sync.wg_wait(_sy_wg.ptr)
+
+    sync.rw_init(_sy_rw.ptr)
+    assert(sync.rw_try_read_lock(_sy_rw.ptr) == 1)
+    sync.rw_read_unlock(_sy_rw.ptr)
+    assert(sync.rw_try_write_lock(_sy_rw.ptr) == 1)
+    sync.rw_write_unlock(_sy_rw.ptr)
+
+    sync.sem_init(_sy_sem.ptr, 1)
+    assert(sync.sem_try_acquire(_sy_sem.ptr) == 1)
+    assert(sync.sem_try_acquire(_sy_sem.ptr) == 0)
+    sync.sem_release(_sy_sem.ptr)
+    sync.sem_acquire(_sy_sem.ptr)
+
+    sync.cond_init(_sy_cond.ptr)
+    sync.cond_signal(_sy_cond.ptr)
+    sync.cond_broadcast(_sy_cond.ptr)
+    sync.barrier_init(_sy_bar.ptr, 1)
+    assert(sync.barrier_wait(_sy_bar.ptr) >= 0)
+}
+
+exit(0)

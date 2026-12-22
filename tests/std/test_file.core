@@ -1,0 +1,44 @@
+//! Comprehensive unit tests for std.file
+
+import std.file
+import std.sys
+
+buf _fl_rb[128]
+
+@tag("std")
+test "file write_text, append_text, write_exec, copy_file, can_read, read_all, and error paths" {
+    p1 = "/tmp/strata_ut_file1.txt"
+    p2 = "/tmp/strata_ut_file2.txt"
+    px = "/tmp/strata_ut_filex.sh"
+    missing = "/tmp/strata_definitely_missing_xyz_999.txt"
+    assert(file.can_read(missing) == 0)
+    assert(file.write_text(p1, "hello ") == 1)
+    assert(file.append_text(p1, "strata") == 1)
+    assert(file.can_read(p1) == 1)
+    assert(file.write_exec(px, "#!/bin/sh\nexit 0\n") == 1)
+    assert(file.can_read(px) == 1)
+    # Self-copy and missing-source error paths
+    assert(file.copy_file(p1, p1) == -1)
+    assert(file.copy_file(missing, p2) == -1)
+    assert(file.copy_file(p1, p2) == 12)
+    n = file.read_all(p2, _fl_rb.ptr, 128)
+    assert(n == 12)
+    exp = "hello strata"
+    for i in 0..12 { assert(_fl_rb[i] == exp[i]) }
+    assert(file.read_all(missing, _fl_rb.ptr, 128) <= 0)
+    # Unified slice-based stat & directory helpers (no sys.slice_ptr boilerplate)
+    assert(file.exists(p1) == 1)
+    assert(file.exists(missing) == 0)
+    assert(file.is_reg(p1) == 1)
+    assert(file.is_dir(p1) == 0)
+    assert(file.is_dir("/tmp") == 1)
+    assert(file.file_size(p1) == 12)
+    assert(file.stat_mtime(p1) > 1700000000)
+    assert(file.stat_mtime(missing) == -1)
+    assert(file.unlink(p1) == 0)
+    assert(file.unlink(p2) == 0)
+    assert(file.unlink(px) == 0)
+    assert(file.exists(p1) == 0)
+}
+
+exit(0)

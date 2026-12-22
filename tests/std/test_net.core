@@ -1,0 +1,174 @@
+//! Offline loopback unit & integration tests for std.net (IPv4, TCP, UDP, poll timeouts, DNS, HTTP/1.1)
+
+import std.net
+import std.sys
+import std.atomic
+import std.string
+
+buf _tn_buf[1024]
+buf _tn_tx[512]
+buf _tn_rx[512]
+buf _tn_st[8]
+
+@tag("std")
+test "net parse_ipv4 and dns_parse_resolv_conf" {
+    assert(net.ipv4(127, 0, 0, 1) == 0x0100007F)
+    assert(net.ipv4(256, 0, 0, 1) == -1)
+    assert(net.parse_ipv4("127.0.0.1") == 0x0100007F)
+    assert(net.parse_ipv4("10.0.0.42") == net.ipv4(10, 0, 0, 42))
+    assert(net.parse_ipv4("999.0.0.1") == -1)
+    assert(net.parse_ipv4("127.0.1") == -1)
+    assert(net.parse_ipv4("127.0.0.1.5") == -1)
+    rc_txt = "# comment\nsearch local\nnameserver 127.0.0.53\nnameserver 8.8.8.8\n"
+    assert(net.dns_parse_resolv_conf(rc_txt) == net.ipv4(127, 0, 0, 53))
+    assert(net.dns_parse_resolv_conf("# empty\n") == -1)
+}
+
+@tag("std")
+test "net TCP loopback echo, accept_timeout, and read_timeout" {
+    lo = net.ipv4(127, 0, 0, 1)
+    sfd = net.tcp_listen_ex(lo, 0, 4)
+    assert(sfd >= 0)
+    port = net.sock_port(sfd)
+    assert(port > 0)
+    # Idle accept hits ETIMEDOUT (-110)
+    assert(net.accept_timeout(sfd, 25) == -110)
+    pid = sys.fork()
+    assert(pid >= 0)
+    if pid == 0 {
+        cfd = net.accept_timeout(sfd, 2000)
+        if cfd >= 0 {
+            bsl = _tn_buf[0..1024]
+            nr = net.read_timeout(cfd, sys.slice_ptr(bsl), 64, 2000)
+            if nr > 0 { net.write_all(cfd, sys.slice_ptr(bsl), nr) }
+            net.close(cfd)
+        }
+        net.close(sfd)
+        exit(0)
+    }
+    cfd = net.tcp_connect_timeout(lo, port, 2000)
+    assert(cfd >= 0)
+    # Before sending anything, server waits for client so reading must time out (-110)
+    bsl = _tn_buf[0..1024]
+    assert(net.read_timeout(cfd, sys.slice_ptr(bsl), 64, 25) == -110)
+    assert(net.write_str(cfd, "ping") == 4)
+    nr = net.read_timeout(cfd, sys.slice_ptr(bsl), 64, 2000)
+    assert(nr == 4)
+    assert(string.eq(_tn_buf[0..4], "ping") == 1)
+    net.close(cfd)
+    net.close(sfd)
+    st_sl = _tn_st[0..8]
+    sys.wait4(pid, sys.slice_ptr(st_sl), 0, 0)
+}
+
+@tag("std")
+test "net UDP RFC 1035 DNS encode/decode with compression pointer & loopback mock server" {
+    lo = net.ipv4(127, 0, 0, 1)
+    tx_sl = _tn_tx[0..512]
+    tx_p = sys.slice_ptr(tx_sl)
+    qlen = net.dns_encode_query(tx_p, 512, 0x1234, "example.local")
+    assert(qlen > 17)
+    # Build synthetic RFC 1035 response with compression pointer 0xC0 0x0C -> 10.20.30.40
+    for i in 0..qlen { _tn_rx[i] = _tn_tx[i] }
+    _tn_rx[2] = 0x81
+    _tn_rx[3] = 0x80
+    _tn_rx[6] = 0
+    _tn_rx[7] = 1
+    p = qlen
+    _tn_rx[p] = 0xC0; _tn_rx[p + 1] = 0x0C
+    _tn_rx[p + 2] = 0; _tn_rx[p + 3] = 1
+    _tn_rx[p + 4] = 0; _tn_rx[p + 5] = 1
+    _tn_rx[p + 6] = 0; _tn_rx[p + 7] = 0; _tn_rx[p + 8] = 0; _tn_rx[p + 9] = 60
+    _tn_rx[p + 10] = 0; _tn_rx[p + 11] = 4
+    _tn_rx[p + 12] = 10; _tn_rx[p + 13] = 20; _tn_rx[p + 14] = 30; _tn_rx[p + 15] = 40
+    rlen = p + 16
+    rx_sl = _tn_rx[0..512]
+    assert(net.dns_decode_a(sys.slice_ptr(rx_sl), rlen, 0x1234) == net.ipv4(10, 20, 30, 40))
+    assert(net.dns_decode_a(sys.slice_ptr(rx_sl), rlen, 0x9999) == -1)
+
+    # Literal IPv4 bypasses network
+    assert(net.dns_resolve("127.0.0.1", 50) == lo)
+
+    # UDP timeout check on unbound peer + live loopback mock DNS server
+    ufd = net.udp_bind(lo, 0)
+    assert(ufd >= 0)
+    uport = net.sock_port(ufd)
+    assert(uport > 0)
+    assert(net.udp_recvfrom_timeout(ufd, sys.slice_ptr(rx_sl), 64, 25) == -110)
+
+    dpid = sys.fork()
+    assert(dpid >= 0)
+    if dpid == 0 {
+        # Receive query + sender sockaddr_in, echo answer 10.20.30.40 with matching txid
+        sa_b = _tn_buf[0..16]
+        sa_p = sys.slice_ptr(sa_b)
+        for z in 0..16 { _tn_buf[z] = 0 }
+        _tn_st[0] = 16; _tn_st[1] = 0; _tn_st[2] = 0; _tn_st[3] = 0
+        st_p = sys.slice_ptr(_tn_st[0..8])
+        pr = net.poll_read(ufd, 2000)
+        if pr > 0 {
+            qn = sys.recvfrom(ufd, sys.slice_ptr(tx_sl), 512, 0, sa_p, st_p)
+            if qn >= 12 {
+                for i in 0..qn { _tn_rx[i] = _tn_tx[i] }
+                _tn_rx[2] = 0x81; _tn_rx[3] = 0x80
+                _tn_rx[6] = 0; _tn_rx[7] = 1
+                rp = qn
+                _tn_rx[rp] = 0xC0; _tn_rx[rp + 1] = 0x0C
+                _tn_rx[rp + 2] = 0; _tn_rx[rp + 3] = 1
+                _tn_rx[rp + 4] = 0; _tn_rx[rp + 5] = 1
+                _tn_rx[rp + 6] = 0; _tn_rx[rp + 7] = 0; _tn_rx[rp + 8] = 0; _tn_rx[rp + 9] = 60
+                _tn_rx[rp + 10] = 0; _tn_rx[rp + 11] = 4
+                _tn_rx[rp + 12] = 10; _tn_rx[rp + 13] = 20; _tn_rx[rp + 14] = 30; _tn_rx[rp + 15] = 40
+                sys.sendto(ufd, sys.slice_ptr(rx_sl), rp + 16, 0, sa_p, 16)
+            }
+        }
+        net.close(ufd)
+        exit(0)
+    }
+    resolved = net.dns_resolve_server("example.local", lo, uport, 2000)
+    net.close(ufd)
+    st_sl2 = _tn_st[0..8]
+    sys.wait4(dpid, sys.slice_ptr(st_sl2), 0, 0)
+    assert(resolved == net.ipv4(10, 20, 30, 40))
+}
+
+@tag("std")
+test "net HTTP/1.1 parser and loopback GET client" {
+    raw = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello"
+    assert(net.http_status_code(raw) == 200)
+    hend = net.http_header_end(raw)
+    assert(hend == 38)
+    assert(string.eq(raw[hend..raw.len], "hello") == 1)
+    assert(net.http_status_code("BAD") == -1)
+    assert(net.http_header_end("no-end") == -1)
+
+    lo = net.ipv4(127, 0, 0, 1)
+    sfd = net.tcp_listen_ex(lo, 0, 4)
+    port = net.sock_port(sfd)
+    pid = sys.fork()
+    assert(pid >= 0)
+    if pid == 0 {
+        cfd = net.accept_timeout(sfd, 2000)
+        if cfd >= 0 {
+            bsl = _tn_buf[0..1024]
+            net.read_timeout(cfd, sys.slice_ptr(bsl), 512, 2000)
+            net.write_str(cfd, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK")
+            net.close(cfd)
+        }
+        net.close(sfd)
+        exit(0)
+    }
+    rx_sl = _tn_buf[0..1024]
+    rn = net.http_get_ip(lo, port, "127.0.0.1", "/hi", sys.slice_ptr(rx_sl), 1024, 2000)
+    net.close(sfd)
+    st_sl = _tn_st[0..8]
+    sys.wait4(pid, sys.slice_ptr(st_sl), 0, 0)
+    assert(rn > 0)
+    resp = _tn_buf[0..rn]
+    assert(net.http_status_code(resp) == 200)
+    he = net.http_header_end(resp)
+    assert(he > 0)
+    assert(string.eq(resp[he..rn], "OK") == 1)
+}
+
+exit(0)

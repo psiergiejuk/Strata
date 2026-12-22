@@ -1,5 +1,32 @@
 # Changelog
 
+## Unreleased — Rounds 23–37 (Post-v0.8.0 Native Toolchain, REPL v2, ARM64 Backend, Zero-Heap Ergonomics & Core 4)
+
+- **Round 37 — Core 4 ergonomics & homogeneous specialized lists:**
+  - `std/dict.core`: added tombstone-safe iteration (`next_slot(d, prev)`, `slot_key(d, slot)`, `slot_val(d, slot)`).
+  - `std/list.core`: added `remove_at`, `swap_remove`, `insert_at`, `reverse`, and in-place iterative Shell `sort` (zero recursion, zero heap).
+  - New arena-backed specialized modules: `std/flist.core` (flat IEEE-754 `f64` list via `f64_bits`/`f64_from_bits`), `std/strlist.core` (contiguous flat byte buffer + `(off, len)` slots for `[]u8`), and `std/strbuf.core` (bounded explicit string builder with overflow flag, `cstr`, `eq_str`, `write_fd`).
+  - `std/string.core`: imported `std.arena` and added `O(n)` cursors (`next_line_end`, `next_line` stripping trailing `\r`, `next_split_end`, `next_split`) plus `to_lower_into`, `to_upper_into`, `replace_into`.
+  - `compiler/stratac.core` (0 new keywords): added lazy `unwrap_or(r, fallback)`, `unwrap_err(r)` (returns `Err` payload or `0`), `expect(r, "msg")` (writes clean `"PANIC: <msg>\n"` to stderr with no NUL byte and exits `101`; preserves `Ok` value), and `emit_slice_eq_ro` enabling `s == "lit"`, `s != "lit"`, and `"lit" == s` for `[]u8` slicevars/params.
+  - Added `tests/std/test_{flist,strlist,strbuf}.core`, extended `test_{dict,list,string}.core`, updated `scripts/test.sh` group `[14/18]` (`66` files, `156/156` passed, `2` skipped, `0` untested std, `109/109` mutations) and added group **`[18/18]`**.
+- **Rounds 32–36 — Zero-heap ergonomics, compiler/CLI primitives & `bin/` promotion (`d9bf636`, `95fe310`, `0d00821`):**
+  - Added zero-heap `fmt(dst, cap, "...{expr}...")` builtin (bounded, null-terminated, supports `i64`, negative ints, expressions, `[]u8` slices, and `cap <= 0` → `0`) and multi-pattern `match` (`case 1 | 2 | 3`, `case "build" | "b"`, `case ""`, `else`) in `compiler/stratac.core`.
+  - Added `win_open`, `win_resize`, `win_present`, and `win_close` lifecycle helpers to `std/wayland.core` (`_wl_st[41]`).
+  - Added internal compiler helpers `emit_jmp()`, `emit_jcc(cc)`, and `ro_put_str(s)` in `compiler/stratac.core` (`-135` lines, removing 3 ASCII byte-dump blocks incl. 27-line `PANIC`), `j_begin(cmd, ok)` / `j_end()` in `tools/strata_common.core`, `_argv2.._argv5` in `tools/strata_cli.core`, and switched redundant 3-line `slice_ptr` wrappers in `tools/` to built-in `buf.ptr`.
+  - Added `scripts/test.sh` group **`[17/17]`** (testing `fmt(...)`, multi-pattern int/str `match`, and `std.wayland` `win_*` type-check) and promoted all 8 verified binaries into `bin/` (`make promote RELEASE=1`).
+- **Bootstrap reliability & diagnostics (Round 30, `43eac50`):**
+  - Switched `Makefile` `bootstrap` writes to atomic `<bin>.tmp && mv -f` (eliminates `ETXTBSY` and 0-byte truncation when rebuilding active binaries) with `[ -s build/stratac ]` fallback to `bin/stratac`.
+  - `compiler/stratac.core` now prints the actual negative Linux `errno` on `openat` output failure (`stratac: failed to open output file (errno=...)`) for both x86-64/PE64 and `--arm64`.
+- **Native W^X REPL v2 & Experimental `linux-arm64` AAPCS64 backend v2 (Rounds 28–29, `268cb2c`, `629850b`):**
+  - Upgraded `stratac --repl` to single-page 64 KB W^X JIT v2: `0x0010` built-in `rp_print_i64`, `0x00C0..0x7FFF` persistent user `fn`s (up to 64 fns, recursion, stack args, globals), `0x8000+` transient eval, `if/else if/else`, `loop [cond]`, `break`, `continue`, `return`, `print(expr)`, multi-line `{ ... }`, `_` last result, safe div-by-zero frame unwind inside `fn`, and `:fns` / `:disasm` / `:load <file>` / `:reset`.
+  - Added experimental `--target linux-arm64` / `--arm64` (`EM_AARCH64=183`, 64 KB-aligned W^X `R-X` `.text` + `R--` `.rodata`, zero RWX): AAPCS64 functions (recursion, up to 8 params, 32 locals/scope), `if/else if/else`, `loop/break/continue`, `return`, `+ - * / % << >> & | ^ == != < <= > >= and or not += -= *=`, `print("...")`, `print(i64_expr)` (`UDIV`/`MSUB`), `exit(expr)`. Unsupported declarations (`table`, `struct`, `buf`, `import`, `enum`, `const`) fail honestly with `exit(2)`. Verified via independent Python A64 bit-field CPU simulator and ELF64/W^X header tests (no `qemu-aarch64` in CI/sandbox).
+  - Promoted `bin/` from Round 9 (`35307b7`) to Round 28 (`268cb2c`, `790K`, upgrades seed `exit()` from `SYS_exit` to `SYS_exit_group`).
+- **Modular CLI split & cleanup (Rounds 27–28, 31):**
+  - Extracted `tools/strata_cov.core` (`629` lines) and `tools/strata_dev.core` (`787` lines) from `tools/strata_cli.core` (`5,255 -> ~3,980` lines), deleted dead `_pb_end` / `_write_file_simple` helpers and unused `saved_ti` in `compiler/stratac.core`, updated `--help` and `scripts/test.sh` `[1/16]..[16/16]` labels. All 10 `tools/*.core` modules pass `strata check --warn-unused` with `0` warnings.
+- **Language & Stdlib (Rounds 23–26):**
+  - `const [...]` `.rodata` byte arrays, `std.gfx` (headless XRGB8888 + `.rodata` 8×16 font + PPM), unified `std.file`, baseline-SSE2 `f64`, `std.net` (TCP/UDP/DNS/HTTP/poll), `std.dict` auto-rehash, `std.wayland` clipboard (`wl_data_device_manager`), `gui_test` keyword, `--warn-unused` flag, `parse_primary()` paren comparison fix, and `tests/std/test_dev.core` (`untested_std: 0`).
+  - Verified suite totals: `16/16` zero-Python native test groups, `63/63` files, `151/151` tests (`2` skipped), `4448/6865 (64.7%)` lines, `1878/3340 (56.2%)` branches, `109/109 (100.0%)` mutations.
+
 ## Unreleased (Post-v0.8.0: Native Toolchain Batches 1–7, S0–S3 Syntax & Docs Sync)
 
 - **Stage 2 optimizations & unified Log + Test + Debug:**

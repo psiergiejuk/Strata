@@ -1,0 +1,32 @@
+//! Unit tests for std.arena
+
+import std.arena
+
+@tag("std")
+test "arena alloc, mark/reset_to, wr64/rd64, and destroy" {
+    a = arena.new(4096)
+    assert(arena.is_valid(a) == 1)
+    assert(arena.cap(a) >= 4096)
+    assert(arena.used(a) == 0)
+    m = arena.mark(a)
+    p1 = arena.alloc_zeroed(a, 64)
+    assert(p1 != 0)
+    assert(arena.rd64(p1, 0) == 0)
+    arena.wr64(p1, 0, 123456789)
+    arena.wr64(p1, 1, -987654)
+    assert(arena.rd64(p1, 0) == 123456789)
+    assert(arena.rd64(p1, 1) == -987654)
+    arena.wr8(p1 + 16, 0xAB)
+    assert(arena.rd8(p1 + 16) == 0xAB)
+    assert(arena.used(a) >= 64)
+    arena.reset_to(a, m)
+    assert(arena.used(a) == 0)
+    p2 = arena.alloc(a, 16)
+    assert(p2 != 0)
+    arena.reset(a)
+    assert(arena.used(a) == 0)
+    assert(arena.remaining(a) == arena.cap(a))
+    arena.destroy(a)
+}
+
+exit(0)

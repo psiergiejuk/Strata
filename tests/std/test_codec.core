@@ -1,0 +1,120 @@
+//! Comprehensive unit tests for std.codec (endianness, hex, base64, utf8)
+
+import std.codec
+import std.sys
+
+buf _c_raw[128]
+buf _c_enc[256]
+buf _c_dec[128]
+
+@tag("std")
+test "codec u16/u32/u64 LE and BE roundtrip" {
+    p = _c_raw.ptr
+    codec.wr_u16_le(p, 0x1234)
+    assert(codec.rd_u16_le(p) == 0x1234)
+    assert(codec.rd_u16_be(p) == 0x3412)
+    codec.wr_u16_be(p, 0xABCD)
+    assert(codec.rd_u16_be(p) == 0xABCD)
+    codec.wr_u32_le(p, 0x12345678)
+    assert(codec.rd_u32_le(p) == 0x12345678)
+    assert(codec.rd_u32_be(p) == 0x78563412)
+    codec.wr_u32_be(p, 0xDEADBEEF)
+    assert(codec.rd_u32_be(p) == 0xDEADBEEF)
+    codec.wr_u64_le(p, 0x0102030405060708)
+    assert(codec.rd_u64_le(p) == 0x0102030405060708)
+    codec.wr_u64_be(p, 0x0102030405060708)
+    assert(codec.rd_u64_be(p) == 0x0102030405060708)
+}
+
+@tag("std")
+test "codec hex encode/decode roundtrip, uppercase, and error paths" {
+    msg = "Hello!\x00"
+    hl = codec.hex_encode(sys.slice_ptr(msg), 6, _c_enc.ptr)
+    assert(hl == 12)
+    dl = codec.hex_decode(_c_enc.ptr, hl, _c_dec.ptr)
+    assert(dl == 6)
+    for i in 0..6 { assert(_c_dec[i] == msg[i]) }
+    # Uppercase hex
+    up = "0A9F"
+    assert(codec.hex_decode(sys.slice_ptr(up), 4, _c_dec.ptr) == 2)
+    assert(_c_dec[0] == 0x0A and _c_dec[1] == 0x9F)
+    # Odd length and invalid chars
+    assert(codec.hex_decode(_c_enc.ptr, 3, _c_dec.ptr) < 0)
+    bad = "ZZ"
+    assert(codec.hex_decode(sys.slice_ptr(bad), 2, _c_dec.ptr) < 0)
+    bad2 = "0Z"
+    assert(codec.hex_decode(sys.slice_ptr(bad2), 2, _c_dec.ptr) < 0)
+}
+
+@tag("std")
+test "codec base64 RFC 4648 vectors, alphabet, and invalid inputs" {
+    assert(codec.b64_encode(_c_raw.ptr, 0, _c_enc.ptr) == 0)
+    assert(codec.b64_decode(_c_enc.ptr, 0, _c_dec.ptr) == 0)
+    s = "foobar"
+    el = codec.b64_encode(sys.slice_ptr(s), s.len, _c_enc.ptr)
+    assert(el == 8)
+    exp = "Zm9vYmFy"
+    for i in 0..8 { assert(_c_enc[i] == exp[i]) }
+    dl = codec.b64_decode(_c_enc.ptr, el, _c_dec.ptr)
+    assert(dl == 6)
+    for i in 0..6 { assert(_c_dec[i] == s[i]) }
+
+    # Cover + and / in base64 alphabet: FB FF -> +/8=
+    _c_raw[0] = 0xFB; _c_raw[1] = 0xFF
+    e_sym = codec.b64_encode(_c_raw.ptr, 2, _c_enc.ptr)
+    assert(e_sym == 4)
+    assert(codec.b64_decode(_c_enc.ptr, 4, _c_dec.ptr) == 2)
+    assert(_c_dec[0] == 0xFB and _c_dec[1] == 0xFF)
+
+    # 1-byte and 3-byte padding paths
+    s1 = "f"
+    e1 = codec.b64_encode(sys.slice_ptr(s1), 1, _c_enc.ptr)
+    assert(e1 == 4 and _c_enc[2] == 61 and _c_enc[3] == 61)
+    assert(codec.b64_decode(_c_enc.ptr, e1, _c_dec.ptr) == 1)
+    assert(_c_dec[0] == 102)
+
+    s2 = "fo"
+    e2 = codec.b64_encode(sys.slice_ptr(s2), 2, _c_enc.ptr)
+    assert(e2 == 4 and _c_enc[3] == 61)
+    assert(codec.b64_decode(_c_enc.ptr, e2, _c_dec.ptr) == 2)
+    assert(_c_dec[0] == 102 and _c_dec[1] == 111)
+
+    # Bad length (not multiple of 4) and invalid char
+    assert(codec.b64_decode(_c_enc.ptr, 3, _c_dec.ptr) < 0)
+    bad = "!@#$"
+    assert(codec.b64_decode(sys.slice_ptr(bad), 4, _c_dec.ptr) < 0)
+}
+
+@tag("std")
+test "codec utf8 validation covers 1, 2, 3, 4-byte valid and invalid cases" {
+    ok_ascii = "STRATA 2026"
+    assert(codec.utf8_is_valid(sys.slice_ptr(ok_ascii), ok_ascii.len) == 1)
+    # 2-byte valid U+00E9 (C3 A9) and truncated
+    _c_raw[0] = 0xC3; _c_raw[1] = 0xA9
+    assert(codec.utf8_is_valid(_c_raw.ptr, 2) == 1)
+    assert(codec.utf8_is_valid(_c_raw.ptr, 1) == 0)
+    # 2-byte overlong (C0 AF) and bad continuation
+    _c_raw[0] = 0xC0; _c_raw[1] = 0xAF
+    assert(codec.utf8_is_valid(_c_raw.ptr, 2) == 0)
+    _c_raw[0] = 0xC3; _c_raw[1] = 0x28
+    assert(codec.utf8_is_valid(_c_raw.ptr, 2) == 0)
+    # 3-byte valid U+20AC Euro (E2 82 AC), truncated, and bad cont
+    _c_raw[0] = 0xE2; _c_raw[1] = 0x82; _c_raw[2] = 0xAC
+    assert(codec.utf8_is_valid(_c_raw.ptr, 3) == 1)
+    assert(codec.utf8_is_valid(_c_raw.ptr, 2) == 0)
+    _c_raw[2] = 0x20
+    assert(codec.utf8_is_valid(_c_raw.ptr, 3) == 0)
+    # 4-byte valid U+1F600 (F0 9F 98 80), truncated, and bad cont
+    _c_raw[0] = 0xF0; _c_raw[1] = 0x9F; _c_raw[2] = 0x98; _c_raw[3] = 0x80
+    assert(codec.utf8_is_valid(_c_raw.ptr, 4) == 1)
+    assert(codec.utf8_is_valid(_c_raw.ptr, 3) == 0)
+    _c_raw[3] = 0x00
+    assert(codec.utf8_is_valid(_c_raw.ptr, 4) == 0)
+    # Stray continuation and invalid lead byte (0xFF)
+    _c_raw[0] = 0x80
+    assert(codec.utf8_is_valid(_c_raw.ptr, 1) == 0)
+    _c_raw[0] = 0xFF
+    assert(codec.utf8_is_valid(_c_raw.ptr, 1) == 0)
+}
+
+exit(0)

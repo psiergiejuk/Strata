@@ -1,0 +1,91 @@
+//! Comprehensive unit tests for std.dict
+
+import std.arena
+import std.dict
+
+@tag("std")
+test "dict put, overwrite, collision/probe, remove, missing, and wipe" {
+    a = arena.new(16384)
+    d = dict.init(a, 32)
+    assert(dict.buckets(d) >= 32)
+    assert(dict.entries(d) == 0)
+    # Insert many keys to exercise linear probing, tombstones, and updates
+    for i in 1..20 {
+        dict.put(d, i, i * 10)
+    }
+    assert(dict.entries(d) == 19)
+    for i in 1..20 {
+        assert(dict.fetch(d, i, -1) == i * 10)
+        assert(dict.contains_key(d, i) == 1)
+    }
+    assert(dict.fetch(d, 999, -1) == -1)
+    assert(dict.contains_key(d, 999) == 0)
+    # Overwrite and remove existing + missing keys
+    dict.put(d, 5, 555)
+    assert(dict.fetch(d, 5, -1) == 555)
+    assert(dict.remove(d, 5) == 1)
+    assert(dict.remove(d, 5) == 0)
+    assert(dict.remove(d, 999) == 0)
+    assert(dict.contains_key(d, 5) == 0)
+    assert(dict.entries(d) == 18)
+    # Re-insert after tombstone deletion
+    dict.put(d, 5, 505)
+    assert(dict.fetch(d, 5, -1) == 505)
+    assert(dict.entries(d) == 19)
+    dict.wipe(d)
+    assert(dict.entries(d) == 0)
+    assert(dict.fetch(d, 1, -1) == -1)
+    # Invalid handle checks
+    assert(dict.entries(0) == 0)
+    assert(dict.buckets(0) == 0)
+    assert(dict.fetch(0, 1, -7) == -7)
+    assert(dict.rehash(0) == 0)
+    arena.destroy(a)
+}
+
+@tag("std")
+test "dict auto-rehash grows buckets cleanly past 70% load and clears tombstones" {
+    a = arena.new(65536)
+    d = dict.init(a, 8)
+    assert(dict.buckets(d) == 8)
+    for i in 1..121 {
+        assert(dict.put(d, i, i * 3) == 1)
+    }
+    assert(dict.entries(d) == 120)
+    assert(dict.buckets(d) >= 256)
+    for i in 1..121 {
+        assert(dict.fetch(d, i, -1) == i * 3)
+    }
+    # Delete half to generate tombstones, then trigger rehash & verify live entries
+    for i in 1..61 {
+        assert(dict.remove(d, i) == 1)
+    }
+    assert(dict.entries(d) == 60)
+    assert(dict.rehash(d) == 1)
+    assert(dict.entries(d) == 60)
+    for i in 1..61 {
+        assert(dict.contains_key(d, i) == 0)
+    }
+    for i in 61..121 {
+        assert(dict.fetch(d, i, -1) == i * 3)
+    }
+    # Iteration over occupied slots (skips tombstones and empty buckets)
+    seen = 0
+    k_sum = 0
+    v_sum = 0
+    slot = dict.next_slot(d, -1)
+    loop slot >= 0 {
+        k_sum = k_sum + dict.slot_key(d, slot)
+        v_sum = v_sum + dict.slot_val(d, slot)
+        seen = seen + 1
+        slot = dict.next_slot(d, slot)
+    }
+    assert(seen == 60)
+    assert(v_sum == k_sum * 3)
+    assert(dict.next_slot(0, -1) == -1)
+    assert(dict.slot_key(0, 0) == 0)
+    assert(dict.slot_val(0, 0) == 0)
+    arena.destroy(a)
+}
+
+exit(0)

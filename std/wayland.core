@@ -43,8 +43,20 @@ const WL_POINTER_INSIDE = 25
 const WL_CFG_W = 26
 const WL_CFG_H = 27
 const WL_LAST_KEY_SHIFT = 28
+const WL_MODS_DEPRESSED = 29
+const WL_LAST_BTN = 30
+const WL_PENDING_AXIS = 31
+const WL_AXIS_VAL = 32
+const WL_DDM_GLOBAL = 33
+const WL_DDM_ID = 34
+const WL_CLIP_OFFER = 35
+const WL_WIN_POOL = 36
+const WL_WIN_BUF = 37
+const WL_WIN_NEXT = 38
+const WL_WIN_W = 39
+const WL_WIN_H = 40
 
-table _wl_st[32] {
+table _wl_st[41] {
     v: i64
 }
 # _wl_st.v indices:
@@ -707,6 +719,9 @@ fn process_events(fd: i64, nbytes: i64) -> i64 {
             if _rx_str_eq(off + 12, "wl_seat") == 1 {
                 _wl_st.v[5] = gname
             }
+            if _rx_str_eq(off + 12, "wl_data_device_manager") == 1 {
+                _wl_st.v[WL_DDM_GLOBAL] = gname
+            }
         }
         # wl_callback(3).done — opcode 0
         if obj_id == 3 and opcode == 0 {
@@ -759,13 +774,36 @@ fn process_events(fd: i64, nbytes: i64) -> i64 {
         if obj_id == 13 and opcode == 3 {
             btn_code = rx_get_u32(off + 16)
             btn_state = rx_get_u32(off + 20)
+            if btn_state == 1 {
+                _wl_st.v[WL_LAST_BTN] = btn_code
+            }
             if btn_code == 272 and btn_state == 1 {
                 _wl_st.v[12] = 1
                 _wl_st.v[13] = _wl_st.v[9]
                 _wl_st.v[14] = _wl_st.v[10]
             } else if btn_code == 272 and btn_state == 0 {
                 _wl_st.v[24] = 1
+            } else if (btn_code == 273 or btn_code == 274) and btn_state == 1 {
+                _wl_st.v[12] = 1
+                _wl_st.v[13] = _wl_st.v[9]
+                _wl_st.v[14] = _wl_st.v[10]
             }
+        }
+        # wl_pointer(13).axis(time, axis, value) — opcode 4 (scroll wheel)
+        if obj_id == 13 and opcode == 4 and msize >= 20 {
+            ax_id = rx_get_u32(off + 12)
+            ax_raw = rx_get_u32(off + 16)
+            if ax_raw >= 2147483648 { ax_raw = ax_raw - 4294967296 }
+            if ax_id == 0 {
+                _wl_st.v[WL_PENDING_AXIS] = 1
+                _wl_st.v[WL_AXIS_VAL] = ax_raw / 256
+            }
+        }
+        # wl_keyboard(14).modifiers(serial, depressed, latched, locked, group) — opcode 4
+        if obj_id == 14 and opcode == 4 and msize >= 28 {
+            mods = rx_get_u32(off + 12)
+            _wl_st.v[WL_MODS_DEPRESSED] = mods
+            if (mods & 1) != 0 { _wl_st.v[WL_SHIFT_DOWN] = 1 } else { _wl_st.v[WL_SHIFT_DOWN] = 0 }
         }
         # wl_keyboard(14).key(serial, time, key, state) — opcode 3
         if obj_id == 14 and opcode == 3 {
@@ -1091,4 +1129,240 @@ fn mouse_y() -> i64 {
 @no_alloc
 fn pointer_inside() -> i64 {
     return _wl_st.v[25]
+}
+
+@no_alloc
+fn take_axis() -> i64 {
+    if _wl_st.v[WL_PENDING_AXIS] == 1 {
+        _wl_st.v[WL_PENDING_AXIS] = 0
+        return 1
+    }
+    return 0
+}
+
+@no_alloc
+fn axis_val() -> i64 {
+    return _wl_st.v[WL_AXIS_VAL]
+}
+
+@no_alloc
+fn last_button() -> i64 {
+    return _wl_st.v[WL_LAST_BTN]
+}
+
+@no_alloc
+fn ctrl_down() -> i64 {
+    if (_wl_st.v[WL_MODS_DEPRESSED] & 4) != 0 { return 1 }
+    return 0
+}
+
+@no_alloc
+fn alt_down() -> i64 {
+    if (_wl_st.v[WL_MODS_DEPRESSED] & 8) != 0 { return 1 }
+    return 0
+}
+
+@no_alloc
+fn super_down() -> i64 {
+    if (_wl_st.v[WL_MODS_DEPRESSED] & 64) != 0 { return 1 }
+    return 0
+}
+
+# --- Wayland clipboard (`wl_data_device_manager` / `wl_data_source` / `wl_data_offer`) ---
+
+@no_alloc
+fn has_data_manager() -> i64 {
+    if _wl_st.v[WL_DDM_GLOBAL] > 0 { return 1 }
+    return 0
+}
+
+@no_alloc
+fn bind_data_manager(fd: i64, mgr_id: i64) -> i64 {
+    if _wl_st.v[WL_DDM_GLOBAL] == 0 { return 0 }
+    _wl_st.v[WL_DDM_ID] = mgr_id
+    return send_bind(fd, _wl_st.v[WL_DDM_GLOBAL], "wl_data_device_manager", 1, mgr_id)
+}
+
+@no_alloc
+fn send_create_data_source(fd: i64, mgr_id: i64, src_id: i64) -> i64 {
+    tx_reset()
+    encode_header(mgr_id, 0, 12)
+    tx_put_u32(src_id)
+    return tx_flush(fd)
+}
+
+@no_alloc
+fn send_get_data_device(fd: i64, mgr_id: i64, dd_id: i64, seat_id: i64) -> i64 {
+    tx_reset()
+    encode_header(mgr_id, 1, 16)
+    tx_put_u32(dd_id)
+    tx_put_u32(seat_id)
+    return tx_flush(fd)
+}
+
+@no_alloc
+fn send_offer_mime(fd: i64, src_id: i64, mime: []u8) -> i64 {
+    n = mime.len + 1
+    pad = (n + 3) & -4
+    tx_reset()
+    encode_header(src_id, 0, 12 + pad)
+    tx_put_u32(n)
+    for i in 0..mime.len {
+        _wl_tx[_wl_st.v[11]] = mime[i]
+        _wl_st.v[11] = _wl_st.v[11] + 1
+    }
+    for i in mime.len..pad {
+        _wl_tx[_wl_st.v[11]] = 0
+        _wl_st.v[11] = _wl_st.v[11] + 1
+    }
+    return tx_flush(fd)
+}
+
+@no_alloc
+fn send_set_selection(fd: i64, dd_id: i64, src_id: i64, serial: i64) -> i64 {
+    tx_reset()
+    encode_header(dd_id, 1, 16)
+    tx_put_u32(src_id)
+    tx_put_u32(serial)
+    return tx_flush(fd)
+}
+
+@no_alloc
+fn send_offer_receive(wl_fd: i64, offer_id: i64, mime: []u8, write_fd: i64) -> i64 {
+    n = mime.len + 1
+    pad = (n + 3) & -4
+    msz = 12 + pad
+    tx_reset()
+    encode_header(offer_id, 0, msz)
+    tx_put_u32(n)
+    for i in 0..mime.len {
+        _wl_tx[_wl_st.v[11]] = mime[i]
+        _wl_st.v[11] = _wl_st.v[11] + 1
+    }
+    for i in mime.len..pad {
+        _wl_tx[_wl_st.v[11]] = 0
+        _wl_st.v[11] = _wl_st.v[11] + 1
+    }
+    tx_sl = _wl_tx[0..1024]
+    _put_u64_iov(0, slice_ptr(tx_sl))
+    _put_u64_iov(8, msz)
+    for i in 0..24 { _wl_cmsg[i] = 0 }
+    _put_u64_cmsg(0, 20)
+    _put_u32_cmsg(8, 1)
+    _put_u32_cmsg(12, 1)
+    _put_u32_cmsg(16, write_fd)
+    for i in 0..56 { _wl_msghdr[i] = 0 }
+    iov_sl = _wl_iov[0..16]
+    cmsg_sl = _wl_cmsg[0..24]
+    _put_u64_msghdr(16, slice_ptr(iov_sl))
+    _put_u64_msghdr(24, 1)
+    _put_u64_msghdr(32, slice_ptr(cmsg_sl))
+    _put_u64_msghdr(40, 24)
+    msg_sl = _wl_msghdr[0..56]
+    rc = sys_sendmsg(wl_fd, slice_ptr(msg_sl), 0)
+    _wl_st.v[11] = 0
+    return rc
+}
+
+@no_alloc
+fn data_offer_id() -> i64 {
+    return _wl_st.v[WL_CLIP_OFFER]
+}
+
+@no_alloc
+fn set_data_offer_id(offer_id: i64) {
+    _wl_st.v[WL_CLIP_OFFER] = offer_id
+}
+
+/// High-level Wayland window lifecycle: connect, bind globals, create surface+toplevel+SHM pool/buffer,
+/// wait for initial xdg_surface.configure. Returns wl_fd >= 0, or negative error code:
+/// -1 no WAYLAND_DISPLAY, -2 closed during sync, -3 missing globals, -4 create_shm_fd failed, -5 closed before configure.
+fn win_open(title: []u8, w: i64, h: i64, byte_size: i64) -> i64 {
+    fd = connect()
+    if fd < 0 { return -1 }
+    send_get_registry(fd)
+    send_sync(fd, 3)
+    loop is_sync_done() == 0 and is_closed() == 0 {
+        poll_once(fd)
+    }
+    if is_closed() == 1 {
+        file_close(fd)
+        return -2
+    }
+    if bind_globals_sequential(fd) == 0 {
+        file_close(fd)
+        return -3
+    }
+    send_create_surface(fd, 4, 8)
+    send_get_xdg_surface(fd, 6, 9, 8)
+    send_get_toplevel(fd, 9, 10)
+    send_set_title(fd, 10, title)
+    send_commit(fd, 8)
+    shm_fd = create_shm_fd(byte_size)
+    if shm_fd < 0 {
+        file_close(fd)
+        return -4
+    }
+    _wl_st.v[WL_WIN_POOL] = 11
+    _wl_st.v[WL_WIN_BUF] = 12
+    _wl_st.v[WL_WIN_NEXT] = 15
+    _wl_st.v[WL_WIN_W] = w
+    _wl_st.v[WL_WIN_H] = h
+    send_create_pool(fd, 5, 11, shm_fd, byte_size)
+    send_create_buffer(fd, 11, 12, w, h)
+    if has_seat() == 1 {
+        send_get_pointer(fd, 7, 13)
+        send_get_keyboard(fd, 7, 14)
+    }
+    loop is_configured() == 0 and is_closed() == 0 {
+        poll_once(fd)
+    }
+    if is_closed() == 1 {
+        file_close(shm_fd)
+        file_close(fd)
+        return -5
+    }
+    return fd
+}
+
+/// Recreates the SHM pool & wl_buffer for resized dimensions, releasing the previous pool/buffer/fd.
+/// Returns 1 on success, 0 on failure.
+@no_alloc
+fn win_resize(new_w: i64, new_h: i64, byte_size: i64) -> i64 {
+    fd = _wl_st.v[WL_FD]
+    old_shm = _wl_st.v[WL_SHM_FD]
+    new_shm = create_shm_fd(byte_size)
+    if new_shm < 0 {
+        _wl_st.v[WL_SHM_FD] = old_shm
+        return 0
+    }
+    old_pool = _wl_st.v[WL_WIN_POOL]
+    old_buf = _wl_st.v[WL_WIN_BUF]
+    nxt = _wl_st.v[WL_WIN_NEXT]
+    _wl_st.v[WL_WIN_POOL] = nxt
+    _wl_st.v[WL_WIN_BUF] = nxt + 1
+    _wl_st.v[WL_WIN_NEXT] = nxt + 2
+    _wl_st.v[WL_WIN_W] = new_w
+    _wl_st.v[WL_WIN_H] = new_h
+    send_create_pool(fd, 5, nxt, new_shm, byte_size)
+    send_create_buffer(fd, nxt, nxt + 1, new_w, new_h)
+    send_buffer_destroy(fd, old_buf)
+    send_pool_destroy(fd, old_pool)
+    file_close(old_shm)
+    return 1
+}
+
+/// Copies the XRGB8888 framebuffer into the active SHM fd and commits damage.
+@no_alloc
+fn win_present(fb_ptr: i64, byte_size: i64) -> i64 {
+    fd = _wl_st.v[WL_FD]
+    sys_pwrite64(_wl_st.v[WL_SHM_FD], fb_ptr, byte_size, 0)
+    return send_attach_damage_commit(fd, 8, _wl_st.v[WL_WIN_BUF], _wl_st.v[WL_WIN_W], _wl_st.v[WL_WIN_H])
+}
+
+/// Closes both the SHM fd and the Wayland display socket.
+@no_alloc
+fn win_close() {
+    if _wl_st.v[WL_SHM_FD] >= 0 { file_close(_wl_st.v[WL_SHM_FD]) }
+    if _wl_st.v[WL_FD] >= 0 { file_close(_wl_st.v[WL_FD]) }
 }

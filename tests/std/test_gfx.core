@@ -1,0 +1,58 @@
+//! Headless unit tests for std.gfx (const .rodata 8x16 font, XRGB8888 canvas, P6 PPM export)
+
+import std.gfx
+import std.file
+
+buf _ppm_in[4096]
+
+@tag("std")
+test "gfx renders headless XRGB8888 canvas with const rodata 8x16 font and saves P6 PPM" {
+    assert(gfx.font_row(65, 3) != 0)
+    assert(gfx.font_row(97, 3) != gfx.font_row(65, 3))
+    assert(gfx.font_row(10, 0) == 0)
+    assert(gfx.init(64, 32, 1) == 0)
+    assert(gfx.width() == 64)
+    assert(gfx.height() == 32)
+    assert(gfx.bytes() == 8192)
+    gfx.clear(0x102030)
+    gfx.fill_rect(4, 4, 20, 10, 0xFF8800)
+    gfx.stroke_rect(0, 0, 64, 32, 0xFFFFFF)
+    gfx.clip_set(4, 4, 56, 24)
+    cx = gfx.draw_str(6, 8, "Hi! Aa", 0x00FF88, 1)
+    assert(cx == 6 + 6 * 8)
+    gfx.clip_reset()
+    out = "/tmp/strata_ut_gfx.ppm"
+    assert(gfx.save_ppm(out) == 0)
+    # P6\n64 32\n255\n = 13 bytes + 64*32*3 = 6144 bytes -> total 6157 bytes
+    assert(file.file_size(out) == 6157)
+    n = file.read_all(out, _ppm_in.ptr, 64)
+    assert(n == 64)
+    assert(_ppm_in[0] == 80)
+    assert(_ppm_in[1] == 54)
+    assert(_ppm_in[2] == 10)
+    assert(file.unlink(out) == 0)
+}
+
+gui_test "gfx headless pixel, rect, color count, and deterministic FNV-1a snapshot assertions" {
+    assert(gfx.init(32, 16, 1) == 0)
+    gfx.clear(0x112233)
+    gfx.fill_rect(4, 4, 8, 6, 0xFF00AA)
+    assert(gfx.assert_px(0, 0, 0x112233) == 1)
+    assert(gfx.assert_px(5, 5, 0xFF00AA) == 1)
+    assert(gfx.assert_px(32, 0, 0x112233) == 0)
+    assert(gfx.assert_rect(4, 4, 8, 6, 0xFF00AA) == 1)
+    assert(gfx.assert_rect(3, 4, 8, 6, 0xFF00AA) == 0)
+    assert(gfx.count_color(0xFF00AA) == 48)
+    assert(gfx.count_color(0x112233) == 32 * 16 - 48)
+    h1 = gfx.fnv1a_hash()
+    assert(h1 != 0)
+    # Redrawing identical scene produces identical FNV-1a digest
+    gfx.clear(0x112233)
+    gfx.fill_rect(4, 4, 8, 6, 0xFF00AA)
+    assert(gfx.assert_hash(h1) == 1)
+    # Changing one pixel changes the digest
+    gfx.fill_rect(0, 0, 1, 1, 0x000000)
+    assert(gfx.assert_hash(h1) == 0)
+}
+
+exit(0)

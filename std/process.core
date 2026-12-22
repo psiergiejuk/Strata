@@ -2,6 +2,7 @@
 //! Cross-platform process identity & execution (`Linux` syscalls via inline `core1`, `Windows` `KERNEL32.dll`; zero `libc`).
 
 import std.atomic
+import std.sys
 
 /// Returns current process ID (Linux sys_getpid = 39 / Windows KERNEL32!GetCurrentProcessId).
 @target(linux)
@@ -58,6 +59,13 @@ buf _proc_sh[16]
 buf _proc_dashc[8]
 buf _proc_argv[32]
 buf _proc_env[16]
+buf _proc_pipe[16]
+buf _proc_drain[256]
+
+@no_alloc
+fn _rd_u32_p(b_off: i64) -> i64 {
+    return _proc_pipe[b_off] | (_proc_pipe[b_off + 1] << 8) | (_proc_pipe[b_off + 2] << 16) | (_proc_pipe[b_off + 3] << 24)
+}
 
 @arch(x86_64)
 core1 fn _sys_execve(path_ptr: i64, argv_ptr: i64, envp_ptr: i64) -> i64 clobbers(rax, rcx, r11) {
@@ -123,7 +131,7 @@ fn run(cmd: []u8) -> i64 {
 
 @target(linux)
 @no_alloc
-fn run(cmd: []u8) -> i64 {
+fn _prep_sh_cmd(cmd: []u8) {
     n = cmd.len
     if n > 1023 {
         n = 1023
@@ -153,6 +161,18 @@ fn run(cmd: []u8) -> i64 {
     atomic.store(av_p + 16, c_p)
     atomic.store(av_p + 24, 0)
     atomic.store(ev_p, 0)
+}
+
+@target(linux)
+@no_alloc
+fn run(cmd: []u8) -> i64 {
+    _prep_sh_cmd(cmd)
+    sh_sl = _proc_sh[0..16]
+    av_sl = _proc_argv[0..32]
+    ev_sl = _proc_env[0..16]
+    sh_p = _slice_ptr(sh_sl)
+    av_p = _slice_ptr(av_sl)
+    ev_p = _slice_ptr(ev_sl)
     cpid = fork()
     if cpid < 0 { return -1 }
     if cpid == 0 {
@@ -160,4 +180,76 @@ fn run(cmd: []u8) -> i64 {
         exit(127)
     }
     return wait(cpid)
+}
+
+/// Starts `cmd` in a new session (`setsid`) without waiting; returns child PID or -1 on error.
+@target(linux)
+@no_alloc
+fn spawn_detached(cmd: []u8) -> i64 {
+    _prep_sh_cmd(cmd)
+    sh_sl = _proc_sh[0..16]
+    av_sl = _proc_argv[0..32]
+    ev_sl = _proc_env[0..16]
+    sh_p = _slice_ptr(sh_sl)
+    av_p = _slice_ptr(av_sl)
+    ev_p = _slice_ptr(ev_sl)
+    cpid = fork()
+    if cpid < 0 { return -1 }
+    if cpid == 0 {
+        sys.setsid()
+        _sys_execve(sh_p, av_p, ev_p)
+        exit(127)
+    }
+    return cpid
+}
+
+/// Runs `cmd`, capturing combined stdout+stderr into `dst[0..cap]`. Returns bytes written or -1 on error.
+@target(linux)
+@no_alloc
+fn run_capture(cmd: []u8, dst: i64, cap: i64) -> i64 {
+    if dst == 0 or cap <= 0 { return -1 }
+    _prep_sh_cmd(cmd)
+    psl = _proc_pipe[0..16]
+    pptr = _slice_ptr(psl)
+    if sys.pipe(pptr) < 0 { return -1 }
+    rfd = _rd_u32_p(0)
+    wfd = _rd_u32_p(4)
+    sh_sl = _proc_sh[0..16]
+    av_sl = _proc_argv[0..32]
+    ev_sl = _proc_env[0..16]
+    sh_p = _slice_ptr(sh_sl)
+    av_p = _slice_ptr(av_sl)
+    ev_p = _slice_ptr(ev_sl)
+    cpid = fork()
+    if cpid < 0 {
+        sys.close(rfd)
+        sys.close(wfd)
+        return -1
+    }
+    if cpid == 0 {
+        sys.dup2(wfd, 1)
+        sys.dup2(wfd, 2)
+        sys.close(rfd)
+        sys.close(wfd)
+        _sys_execve(sh_p, av_p, ev_p)
+        exit(127)
+    }
+    sys.close(wfd)
+    got = 0
+    loop got < cap {
+        n = sys.read(rfd, dst + got, cap - got)
+        if n <= 0 { break }
+        got += n
+    }
+    if got == cap {
+        dsl = _proc_drain[0..256]
+        dptr = _slice_ptr(dsl)
+        loop 1 == 1 {
+            dn = sys.read(rfd, dptr, 256)
+            if dn <= 0 { break }
+        }
+    }
+    sys.close(rfd)
+    wait(cpid)
+    return got
 }

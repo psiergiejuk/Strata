@@ -1,0 +1,72 @@
+//! Unit tests for baseline SSE2 IEEE-754 f64 arithmetic, comparisons, builtins, and conversions
+
+var g_scale: f64 = 2.5
+
+fn lerp(a: f64, b: f64, t: f64) -> f64 {
+    return a + (b - a) * t
+}
+
+fn hypot(a: f64, b: f64) -> f64 {
+    return f64_sqrt(a * a + b * b)
+}
+
+@tag("std")
+test "f64 IEEE-754 literal bits, arithmetic, mixed i64/f64, unary minus, and compound assign" {
+    # Exact IEEE-754 binary64 bit checks (normal, sci-notation, subnormal)
+    assert(f64_bits(0.0) == 0)
+    assert(f64_bits(0.5) == 0x3FE0000000000000)
+    assert(f64_bits(1.25) == 0x3FF4000000000000)
+    assert(f64_bits(0.1) == 0x3FB999999999999A)
+    assert(f64_bits(3.141592653589793) == 0x400921FB54442D18)
+    assert(f64_bits(1e-6) == 0x3EB0C6F7A0B5ED8D)
+    assert(f64_bits(1e12) == 0x426D1A94A2000000)
+    assert(f64_bits(4.9e-324) == 1)
+
+    # Arithmetic & mixed i64/f64 promotion
+    a = 1.5
+    b = 2.0
+    assert(a + b == 3.5)
+    assert(b - a == 0.5)
+    assert(a * 4 == 6.0)
+    assert(3 / b == 1.5)
+    assert(-a == -1.5)
+    assert(f64_abs(-3.25) == 3.25)
+    a += 0.25
+    assert(a == 1.75)
+    a *= 2
+    assert(a == 3.5)
+
+    # Conversions & global f64
+    assert(i64(3.9) == 3)
+    assert(i64(-3.9) == -3)
+    assert(f64(7) == 7.0)
+    assert(g_scale * 4 == 10.0)
+    assert(f64_from_bits(0x4000000000000000) == 2.0)
+
+    # Functions with f64 params & return + sqrt
+    assert(lerp(10.0, 20.0, 0.25) == 12.5)
+    assert(hypot(3.0, 4.0) == 5.0)
+}
+
+@tag("std")
+test "f64 comparisons and NaN-safe equality" {
+    assert(1.5 < 2.0)
+    assert(2.0 <= 2.0)
+    assert(2.5 > 2.0)
+    assert(2.0 >= 2.0)
+    assert(1.5 != 2.0)
+    z = 0.0
+    nan_v = z / z
+    eq_nan = 0
+    if nan_v == nan_v { eq_nan = 1 }
+    ne_nan = 0
+    if nan_v != nan_v { ne_nan = 1 }
+    assert(eq_nan == 0)
+    assert(ne_nan == 1)
+    assert((nan_v == nan_v) == 0)
+    assert((nan_v != nan_v) == 1)
+    assert((1.5 < 2.5) == 1)
+    assert(nan_v != nan_v)
+}
+
+exit(0)

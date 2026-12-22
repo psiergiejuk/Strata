@@ -1,0 +1,29 @@
+//! Unit tests for std.channel bounded lock-free queue
+
+import std.channel
+
+buf _ch_hdr[128]
+buf _ch_slots[128]
+buf _ch_out[16]
+
+@tag("std")
+test "channel send, recv, full/empty, and close semantics" {
+    channel.chan_init(_ch_hdr.ptr, _ch_slots.ptr, 4)
+    assert(channel.chan_len(_ch_hdr.ptr) == 0)
+    assert(channel.chan_is_closed(_ch_hdr.ptr) == 0)
+    assert(channel.chan_try_recv(_ch_hdr.ptr, _ch_out.ptr) == 0)
+    assert(channel.chan_try_send(_ch_hdr.ptr, 11) == 1)
+    assert(channel.chan_try_send(_ch_hdr.ptr, 22) == 1)
+    assert(channel.chan_try_send(_ch_hdr.ptr, 33) == 1)
+    assert(channel.chan_try_send(_ch_hdr.ptr, 44) == 1)
+    assert(channel.chan_try_send(_ch_hdr.ptr, 55) == 0)
+    assert(channel.chan_len(_ch_hdr.ptr) == 4)
+    assert(channel.chan_try_recv(_ch_hdr.ptr, _ch_out.ptr) == 1)
+    assert(channel.chan_len(_ch_hdr.ptr) == 3)
+    assert(channel.chan_recv(_ch_hdr.ptr, _ch_out.ptr) == 1)
+    channel.chan_close(_ch_hdr.ptr)
+    assert(channel.chan_is_closed(_ch_hdr.ptr) == 1)
+    assert(channel.chan_try_send(_ch_hdr.ptr, 99) == 0)
+}
+
+exit(0)

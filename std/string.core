@@ -1,6 +1,8 @@
 //! STRATA Standard Library: string
 //! Pure, zero-allocation UTF-8 / byte-slice helpers (`[]u8`).
 
+import std.arena
+
 /// Returns 1 if byte `c` is an ASCII digit ('0'..'9'), else 0.
 @pure
 @no_alloc
@@ -161,6 +163,8 @@ fn parse_i64(s: []u8) -> i64 {
     i = 0
     if s[0] == 45 {
         neg = 1
+        i = 1
+    } else if s[0] == 43 {
         i = 1
     }
     acc = 0
@@ -389,4 +393,115 @@ fn path_dirname(p: []u8) -> []u8 {
     if sl < 0 { return "." }
     if sl == 0 { return "/" }
     return p[0..sl]
+}
+
+/// Returns end index of the next line starting at `start` (excluding '\n' and trailing '\r').
+/// Advance cursor with `next_line_end(s, pos) + 1` (or `s.len` when already at end).
+@pure
+@no_alloc
+fn next_line_end(s: []u8, start: i64) -> i64 {
+    i = start
+    if i < 0 { i = 0 }
+    loop i < s.len and s[i] != 10 { i += 1 }
+    return i
+}
+
+/// Returns the zero-copy line slice starting at `start` (strips trailing '\r').
+@pure
+@no_alloc
+fn next_line(s: []u8, start: i64) -> []u8 {
+    if start >= s.len { return "" }
+    lo = start
+    if lo < 0 { lo = 0 }
+    hi = next_line_end(s, lo)
+    if hi > lo and s[hi - 1] == 13 { hi -= 1 }
+    return s[lo..hi]
+}
+
+/// Returns end index of the next delimiter-separated field starting at `start` (O(n) cursor).
+@pure
+@no_alloc
+fn next_split_end(s: []u8, delim: i64, start: i64) -> i64 {
+    i = start
+    if i < 0 { i = 0 }
+    loop i < s.len and s[i] != delim { i += 1 }
+    return i
+}
+
+/// Returns the zero-copy field slice starting at `start` up to `delim` (or end of `s`).
+@pure
+@no_alloc
+fn next_split(s: []u8, delim: i64, start: i64) -> []u8 {
+    if start >= s.len { return "" }
+    lo = start
+    if lo < 0 { lo = 0 }
+    hi = next_split_end(s, delim, lo)
+    return s[lo..hi]
+}
+
+/// Lowercases ASCII bytes from `s` into `dst[0..cap]`, null-terminating. Returns written length.
+@no_alloc
+fn to_lower_into(dst: i64, cap: i64, s: []u8) -> i64 {
+    if dst == 0 or cap <= 0 { return 0 }
+    n = s.len
+    if n >= cap { n = cap - 1 }
+    for i in 0..n {
+        arena.wr8(dst + i, to_lower_byte(s[i]))
+    }
+    arena.wr8(dst + n, 0)
+    return n
+}
+
+/// Uppercases ASCII bytes from `s` into `dst[0..cap]`, null-terminating. Returns written length.
+@no_alloc
+fn to_upper_into(dst: i64, cap: i64, s: []u8) -> i64 {
+    if dst == 0 or cap <= 0 { return 0 }
+    n = s.len
+    if n >= cap { n = cap - 1 }
+    for i in 0..n {
+        arena.wr8(dst + i, to_upper_byte(s[i]))
+    }
+    arena.wr8(dst + n, 0)
+    return n
+}
+
+/// Replaces all occurrences of `from` with `to` into `dst[0..cap]`, null-terminating. Returns length.
+@no_alloc
+fn replace_into(dst: i64, cap: i64, s: []u8, from: []u8, to: []u8) -> i64 {
+    if dst == 0 or cap <= 0 { return 0 }
+    lim = cap - 1
+    out = 0
+    i = 0
+    if from.len == 0 {
+        loop i < s.len and out < lim {
+            arena.wr8(dst + out, s[i])
+            out += 1
+            i += 1
+        }
+        arena.wr8(dst + out, 0)
+        return out
+    }
+    loop i < s.len and out < lim {
+        matched = 0
+        if i + from.len <= s.len {
+            matched = 1
+            for k in 0..from.len {
+                if s[i + k] != from[k] { matched = 0; break }
+            }
+        }
+        if matched == 1 {
+            for k in 0..to.len {
+                if out >= lim { break }
+                arena.wr8(dst + out, to[k])
+                out += 1
+            }
+            i += from.len
+        } else {
+            arena.wr8(dst + out, s[i])
+            out += 1
+            i += 1
+        }
+    }
+    arena.wr8(dst + out, 0)
+    return out
 }

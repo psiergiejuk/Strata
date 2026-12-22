@@ -1,0 +1,46 @@
+//! Unit tests for std.strlist
+
+import std.arena
+import std.fmt
+import std.strlist
+
+@tag("std")
+test "strlist push, find, contains, copy_out, overflow, clear" {
+    a = arena.new(4096)
+    l = strlist.make(a, 3, 16)
+    assert(l > 0)
+    assert(strlist.empty(l) == 1)
+    assert(strlist.max_len(l) == 3)
+    assert(strlist.push(l, "alpha") == 1)
+    assert(strlist.push(l, "beta") == 1)
+    assert(strlist.push(l, "gamma") == 1)
+    # Item capacity full
+    assert(strlist.push(l, "z") == 0)
+    assert(strlist.count(l) == 3)
+    assert(strlist.empty(l) == 0)
+    assert(strlist.used_bytes(l) == 14)
+    assert(strlist.get_len(l, 0) == 5)
+    assert(strlist.get_eq(l, 1, "beta") == 1)
+    assert(strlist.get_eq(l, 1, "alpha") == 0)
+    assert(strlist.find(l, "gamma") == 2)
+    assert(strlist.find(l, "missing") == -1)
+    assert(strlist.contains(l, "alpha") == 1)
+    assert(strlist.contains(l, "delta") == 0)
+    dst = arena.alloc(a, 32)
+    n = strlist.copy_out(l, 2, dst, 32)
+    assert(n == 5)
+    assert(fmt.cstr_eq_str(dst, "gamma") == 1)
+    strlist.clear(l)
+    assert(strlist.empty(l) == 1)
+    assert(strlist.used_bytes(l) == 0)
+    # Byte capacity overflow guard
+    assert(strlist.push(l, "0123456789abcdefX") == 0)
+    assert(strlist.count(0) == 0)
+    assert(strlist.find(0, "a") == -1)
+    assert(strlist.get_ptr(0, 0) == 0)
+    assert(strlist.get_len(0, 0) == 0)
+    assert(strlist.empty(0) == 1)
+    arena.destroy(a)
+}
+
+exit(0)
