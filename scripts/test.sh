@@ -264,10 +264,10 @@ check_e2e table_simd.core   24
 check_e2e table_soa.core    24
 check_e2e vars_complex.core  7
 
-echo "[14/22] strata test --all (68 files, X/Y tests passed, deduplicated union cov, 0 untested std, gui_test) + --full + @tag/@skip/--filter"
+echo "[14/22] strata test --all (70 files, X/Y tests passed, deduplicated union cov, 0 untested std, gui_test) + --full + @tag/@skip/--filter"
 COV_ALL_OUT="$(cd "$ROOT" && $CLEAN_ENV "$STRATA" test --coverage --all)"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "Summary: 68 passed, 0 failed (68 files, 162/162 tests passed, 2 skipped)"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "Coverage: 5"
+printf '%s\n' "$COV_ALL_OUT" | grep -q "Summary: 70 passed, 0 failed (70 files, 167/167 tests passed, 2 skipped)"
+printf '%s\n' "$COV_ALL_OUT" | grep -q "Coverage: 6"
 printf '%s\n' "$COV_ALL_OUT" | grep -q "Branches: 2"
 printf '%s\n' "$COV_ALL_OUT" | grep -q "Untested std modules (0)"
 printf '%s\n' "$COV_ALL_OUT" | grep -q "test_dev.core (305/958 lines 31.8%"
@@ -285,9 +285,9 @@ printf 'test "only" {\n  assert(1 == 1)\n}\n' > "$TMP/no_fn.core"
 $CLEAN_ENV "$STRATA" test --coverage --json "$TMP/no_fn.core" | grep -q '"percent":null'
 $CLEAN_ENV "$STRATA" test --coverage "$TMP/no_fn.core" | grep -q '0/0 lines (n/a)'
 FULL_ALL_J="$(cd "$ROOT" && $CLEAN_ENV "$STRATA" test --full --all --json)"
-printf '%s\n' "$FULL_ALL_J" | grep -q '"passed":68,"failed":0,"tests":{"total":164,"passed":162,"failed":0,"skipped":2}'
+printf '%s\n' "$FULL_ALL_J" | grep -q '"passed":70,"failed":0,"tests":{"total":169,"passed":167,"failed":0,"skipped":2}'
 printf '%s\n' "$FULL_ALL_J" | grep -q '"untested_std":{"count":0,"files":\[\]}'
-printf '%s\n' "$FULL_ALL_J" | grep -q '"mutations":{"tested":215,"killed":208,"survived":7,"timeouts":0,"percent":96.7,"configured_files":29,"unconfigured_files":39}'
+printf '%s\n' "$FULL_ALL_J" | grep -q '"mutations":{"tested":217,"killed":210,"survived":7,"timeouts":0,"percent":96.7,"configured_files":30,"unconfigured_files":40}'
 mkdir -p "$TMP/proj2/src" "$TMP/proj2/tests"
 printf 'test "u" {\n  assert(1 == 1)\n}\n' > "$TMP/proj2/src/a.core"
 printf 'test "i" {\n  assert(2 == 2)\n}\n' > "$TMP/proj2/tests/b.core"
@@ -1115,4 +1115,18 @@ grep -q '"policy_ok": false' "$TMP/r47_ver_ns.json"
 grep -q '"ok": true' "$TMP/r47_ver_suef.json"
 grep -q '"policy_ok": true' "$TMP/r47_ver_suef.json"
 
-echo "PASS: all 24 zero-Python native test groups succeeded!"
+echo "[25/25] Round 48: std.tensor AVX2+FMA+2T GEMM, autograd gradient check, MLP XOR, Windows compile guard"
+"$STRATA" test "$ROOT/tests/std/test_tensor.core" --coverage | grep -q "PASS tensor 2-layer MLP learns XOR"
+"$STRATA" test "$ROOT/examples/tensor_bench.core" | grep -q "PASS tensor bench smoke"
+cat > "$TMP/r48_win_t.core" << 'R48W'
+import std.tensor
+ctx = tensor.ctx_new(65536)
+a = tensor.full_2d(2, 2, 1.0)
+b = tensor.full_2d(2, 2, 2.0)
+c = tensor.matmul(a, b)
+tensor.ctx_destroy()
+R48W
+"$STRATAC" --target windows-x86_64 "$TMP/r48_win_t.core" "$TMP/r48_win_t.exe"
+test -s "$TMP/r48_win_t.exe"
+
+echo "PASS: all 25 zero-Python native test groups succeeded!"

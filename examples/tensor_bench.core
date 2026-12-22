@@ -1,0 +1,96 @@
+//! Real performance benchmark for std.tensor (AVX2+FMA + 2-thread GEMM + fused MLP training)
+
+import std.tensor
+import std.time
+
+fn bench_dot(n: i64, reps: i64) -> i64 {
+    a = tensor.rand_uniform_2d(1, n, 11, 1.0)
+    b = tensor.rand_uniform_2d(1, n, 22, 1.0)
+    sink = tensor.dot(a, b)
+    t0 = time.monotonic_ns()
+    for r in 0..reps {
+        sink = sink + tensor.dot(a, b)
+    }
+    t1 = time.monotonic_ns()
+    us = (t1 - t0) / 1000
+    print("DOT n={n} reps={reps}: {us} us (sink={i64(sink)})")
+    return us
+}
+
+fn bench_gemm(m: i64, n: i64, k: i64, reps: i64, threads: i64) -> i64 {
+    tensor.set_threads(threads)
+    a = tensor.rand_uniform_2d(m, k, 101, 0.5)
+    b = tensor.rand_uniform_2d(k, n, 202, 0.5)
+    c = tensor.zeros_2d(m, n)
+    tensor.matmul_into(c, a, b)
+    t0 = time.monotonic_ns()
+    for r in 0..reps {
+        tensor.matmul_into(c, a, b)
+    }
+    t1 = time.monotonic_ns()
+    us = (t1 - t0) / 1000
+    flops = f64(2) * f64(m) * f64(n) * f64(k) * f64(reps)
+    gflops = flops / (f64(t1 - t0))
+    print("GEMM {m}x{n}x{k} ({threads}T) reps={reps}: {us} us | {i64(gflops * 100.0)}/100 GFLOP/s (c00={i64(tensor.get2(c,0,0)*1000.0)})")
+    return us
+}
+
+fn bench_mlp(steps: i64) -> i64 {
+    tensor.set_threads(2)
+    x = tensor.rand_uniform_2d(32, 32, 17, 0.5)
+    y = tensor.zeros_2d(32, 10)
+    for r in 0..32 {
+        tensor.set2(y, r, r % 10, 1.0)
+    }
+    w1 = tensor.rand_uniform_2d(32, 64, 31, 0.2)
+    b1 = tensor.zeros_2d(1, 64)
+    w2 = tensor.rand_uniform_2d(64, 10, 41, 0.2)
+    b2 = tensor.zeros_2d(1, 10)
+    tensor.set_requires_grad(w1, 1)
+    tensor.set_requires_grad(b1, 1)
+    tensor.set_requires_grad(w2, 1)
+    tensor.set_requires_grad(b2, 1)
+
+    am = tensor.ctx_mark()
+    last_loss = 0.0
+    t0 = time.monotonic_ns()
+    for s in 0..steps {
+        tensor.zero_all_grads()
+        tensor.ctx_tape_reset(0)
+        h = tensor.linear_relu(x, w1, b1)
+        logits = tensor.add_bias(tensor.matmul(h, w2), b2)
+        loss = tensor.softmax_ce_loss(logits, y)
+        last_loss = tensor.get(loss, 0)
+        tensor.backward(loss)
+        tensor.sgd_step(w1, 0.05)
+        tensor.sgd_step(b1, 0.05)
+        tensor.sgd_step(w2, 0.05)
+        tensor.sgd_step(b2, 0.05)
+        tensor.ctx_reset(am)
+    }
+    t1 = time.monotonic_ns()
+    us = (t1 - t0) / 1000
+    print("MLP 32->64->10 batch=32 steps={steps}: {us} us | loss*1000={i64(last_loss*1000.0)}")
+    return us
+}
+
+test "tensor bench smoke (small sizes)" {
+    ctx = tensor.ctx_new(4 * 1024 * 1024)
+    assert(ctx != 0)
+    assert(bench_gemm(16, 16, 16, 2, 1) >= 0)
+    tensor.ctx_destroy()
+}
+
+ctx = tensor.ctx_new(64 * 1024 * 1024)
+bench_dot(1000000, 20)
+bench_gemm(64, 64, 64, 100, 1)
+bench_gemm(64, 64, 64, 100, 2)
+bench_gemm(128, 128, 128, 30, 1)
+bench_gemm(128, 128, 128, 30, 2)
+bench_gemm(256, 256, 256, 10, 1)
+bench_gemm(256, 256, 256, 10, 2)
+bench_gemm(512, 512, 512, 3, 1)
+bench_gemm(512, 512, 512, 3, 2)
+bench_mlp(500)
+tensor.ctx_destroy()
+exit(0)

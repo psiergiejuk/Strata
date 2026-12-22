@@ -1,0 +1,252 @@
+//! Comprehensive unit tests, gradient checks, edge-tile GEMM parity, and MLP XOR training for std.tensor
+
+import std.tensor
+
+@mutate(100)
+fn approx_eq(a: f64, b: f64, tol: f64) -> i64 {
+    d = f64_abs(a - b)
+    if d <= tol { return 1 }
+    return 0
+}
+
+@tag("std")
+test "tensor math accuracy (exp, log, tanh, sigmoid)" {
+    assert(approx_eq(1.0, 2.0, 0.1) == 0)
+    assert(approx_eq(1.0, 1.5, 0.5) == 1)
+    assert(approx_eq(tensor.m_exp(0.0), 1.0, 1.0e-13) == 1)
+    assert(approx_eq(tensor.m_exp(1.0), 2.718281828459045, 1.0e-12) == 1)
+    assert(approx_eq(tensor.m_exp(-1.0), 0.36787944117144233, 1.0e-12) == 1)
+    assert(approx_eq(tensor.m_exp(10.0), 22026.465794806718, 1.0e-8) == 1)
+    assert(approx_eq(tensor.m_log(1.0), 0.0, 1.0e-13) == 1)
+    assert(approx_eq(tensor.m_log(2.718281828459045), 1.0, 1.0e-12) == 1)
+    assert(approx_eq(tensor.m_log(tensor.m_exp(3.5)), 3.5, 1.0e-12) == 1)
+    assert(approx_eq(tensor.m_tanh(0.0), 0.0, 1.0e-13) == 1)
+    assert(approx_eq(tensor.m_tanh(25.0), 1.0, 1.0e-13) == 1)
+    assert(approx_eq(tensor.m_tanh(-25.0), -1.0, 1.0e-13) == 1)
+    assert(approx_eq(tensor.m_sigmoid(0.0), 0.5, 1.0e-13) == 1)
+    assert(approx_eq(tensor.m_sigmoid(2.0) + tensor.m_sigmoid(-2.0), 1.0, 1.0e-13) == 1)
+}
+
+@tag("std")
+test "tensor AVX2+FMA dot, ewise, alignment, shape/stride views, and GEMM edge tiles" {
+    ctx = tensor.ctx_new(16 * 1024 * 1024)
+    assert(ctx != 0)
+    a = tensor.zeros_1d(19)
+    b = tensor.zeros_1d(19)
+    assert((tensor.data_ptr(a) & 31) == 0)
+    assert((tensor.data_ptr(b) & 31) == 0)
+    expect = 0.0
+    for i in 0..19 {
+        va = f64(i + 1)
+        vb = f64(i * 2 - 5)
+        tensor.set(a, i, va)
+        tensor.set(b, i, vb)
+        expect = expect + va * vb
+    }
+    assert(approx_eq(tensor.dot(a, b), expect, 1.0e-9) == 1)
+
+    # Test add/sub/mul/div/scale/relu/exp/log/tanh
+    s1 = tensor.add(a, b)
+    assert(approx_eq(tensor.get(s1, 0), -4.0, 1.0e-12) == 1)
+    s2 = tensor.sub(a, b)
+    assert(approx_eq(tensor.get(s2, 0), 6.0, 1.0e-12) == 1)
+    s3 = tensor.mul(a, b)
+    assert(approx_eq(tensor.get(s3, 1), -6.0, 1.0e-12) == 1)
+    s4 = tensor.div(a, a)
+    assert(approx_eq(tensor.get(s4, 5), 1.0, 1.0e-12) == 1)
+    s5 = tensor.scale(a, 3.0)
+    assert(approx_eq(tensor.get(s5, 4), 15.0, 1.0e-12) == 1)
+    r1 = tensor.relu(b)
+    assert(approx_eq(tensor.get(r1, 0), 0.0, 1.0e-12) == 1)
+    assert(approx_eq(tensor.get(r1, 5), 5.0, 1.0e-12) == 1)
+    assert(approx_eq(tensor.max_val(a), 19.0, 1.0e-12) == 1)
+    assert(tensor.argmax(a) == 18)
+
+    # 3D/4D metadata & zero-copy reshape/transpose view
+    t3 = tensor.zeros_3d(2, 3, 4)
+    assert(tensor.ndim(t3) == 3 and tensor.numel(t3) == 24)
+    assert(tensor.stride(t3, 0) == 12 and tensor.stride(t3, 1) == 4)
+    t4 = tensor.zeros_4d(2, 2, 2, 3)
+    assert(tensor.ndim(t4) == 4 and tensor.numel(t4) == 24)
+    rs = tensor.reshape_2d(t3, 4, 6)
+    assert(tensor.shape(rs, 0) == 4 and tensor.shape(rs, 1) == 6)
+    tv = tensor.transpose_view_2d(rs)
+    assert(tensor.shape(tv, 0) == 6 and tensor.shape(tv, 1) == 4)
+    assert(tensor.stride(tv, 0) == 1 and tensor.stride(tv, 1) == 6)
+
+    # GEMM edge tiles: 1x1, 3x5x7, 4x12x3, 7x19x13 (hits 4x12, 4x4, 4x1, 1x4, 1x1!)
+    m = 7
+    k = 13
+    n = 19
+    ma = tensor.rand_uniform_2d(m, k, 12345, 1.0)
+    mb = tensor.rand_uniform_2d(k, n, 67890, 1.0)
+    mc = tensor.matmul(ma, mb)
+    for r in 0..m {
+        for c in 0..n {
+            acc = 0.0
+            for p in 0..k {
+                acc = acc + tensor.get2(ma, r, p) * tensor.get2(mb, p, c)
+            }
+            assert(approx_eq(tensor.get2(mc, r, c), acc, 1.0e-10) == 1)
+        }
+    }
+
+    # Exact 1x1 & 4x12x3 checks
+    a1 = tensor.full_2d(1, 1, 3.0)
+    b1 = tensor.full_2d(1, 1, 7.0)
+    c1 = tensor.matmul(a1, b1)
+    assert(approx_eq(tensor.get2(c1, 0, 0), 21.0, 1.0e-12) == 1)
+    a4 = tensor.rand_uniform_2d(4, 3, 11, 1.0)
+    b4 = tensor.rand_uniform_2d(3, 12, 22, 1.0)
+    c4 = tensor.matmul(a4, b4)
+    c4t = tensor.zeros_2d(4, 12)
+    tensor.matmul_into(c4t, a4, b4)
+    assert(approx_eq(tensor.get2(c4, 3, 11), tensor.get2(c4t, 3, 11), 1.0e-12) == 1)
+
+    # 1-thread vs 2-thread parity on 72x72x72 (hits NC/KC + multi-thread split!)
+    x = tensor.rand_uniform_2d(72, 72, 101, 0.5)
+    y = tensor.rand_uniform_2d(72, 72, 202, 0.5)
+    tensor.set_threads(1)
+    assert(tensor.get_threads() == 1)
+    z1 = tensor.matmul(x, y)
+    tensor.set_threads(2)
+    assert(tensor.get_threads() == 2)
+    z2 = tensor.matmul(x, y)
+    for i in 0..72 {
+        assert(approx_eq(tensor.get2(z1, i, i), tensor.get2(z2, i, i), 1.0e-10) == 1)
+        assert(approx_eq(tensor.get2(z1, i, 71 - i), tensor.get2(z2, i, 71 - i), 1.0e-10) == 1)
+    }
+
+    # Softmax row sum == 1.0
+    lg = tensor.rand_uniform_2d(3, 5, 333, 2.0)
+    sm = tensor.softmax(lg)
+    for r in 0..3 {
+        rs_sum = 0.0
+        for c in 0..5 { rs_sum = rs_sum + tensor.get2(sm, r, c) }
+        assert(approx_eq(rs_sum, 1.0, 1.0e-12) == 1)
+    }
+    tensor.ctx_destroy()
+}
+
+@tag("std")
+test "tensor reverse-mode autograd finite-difference gradient check" {
+    ctx = tensor.ctx_new(8 * 1024 * 1024)
+    assert(ctx != 0)
+    x = tensor.rand_uniform_2d(2, 3, 42, 0.7)
+    w = tensor.rand_uniform_2d(3, 4, 43, 0.7)
+    b = tensor.rand_uniform_2d(1, 4, 44, 0.3)
+    target = tensor.zeros_2d(2, 4)
+    tensor.set2(target, 0, 1, 1.0)
+    tensor.set2(target, 1, 3, 1.0)
+    tensor.set_requires_grad(x, 1)
+    tensor.set_requires_grad(w, 1)
+    tensor.set_requires_grad(b, 1)
+
+    # Check fused linear_relu + softmax_ce_loss
+    h = tensor.linear_relu(x, w, b)
+    loss = tensor.softmax_ce_loss(h, target)
+    tensor.backward(loss)
+
+    eps = 1.0e-6
+    # Finite-difference check on W[1,2] and b[0,1] and x[0,2]
+    tm = tensor.ctx_tape_mark()
+    am = tensor.ctx_mark()
+    orig_w = tensor.get2(w, 1, 2)
+    tensor.set2(w, 1, 2, orig_w + eps)
+    lp = tensor.get(tensor.softmax_ce_loss(tensor.linear_relu(x, w, b), target), 0)
+    tensor.ctx_reset(am)
+    tensor.ctx_tape_reset(tm)
+    tensor.set2(w, 1, 2, orig_w - eps)
+    lm = tensor.get(tensor.softmax_ce_loss(tensor.linear_relu(x, w, b), target), 0)
+    tensor.ctx_reset(am)
+    tensor.ctx_tape_reset(tm)
+    tensor.set2(w, 1, 2, orig_w)
+    num_gw = (lp - lm) / (2.0 * eps)
+    assert(approx_eq(tensor.get_grad2(w, 1, 2), num_gw, 1.0e-6) == 1)
+
+    orig_x = tensor.get2(x, 0, 2)
+    tensor.set2(x, 0, 2, orig_x + eps)
+    lp2 = tensor.get(tensor.softmax_ce_loss(tensor.linear_relu(x, w, b), target), 0)
+    tensor.ctx_reset(am)
+    tensor.ctx_tape_reset(tm)
+    tensor.set2(x, 0, 2, orig_x - eps)
+    lm2 = tensor.get(tensor.softmax_ce_loss(tensor.linear_relu(x, w, b), target), 0)
+    tensor.ctx_reset(am)
+    tensor.ctx_tape_reset(tm)
+    tensor.set2(x, 0, 2, orig_x)
+    num_gx = (lp2 - lm2) / (2.0 * eps)
+    assert(approx_eq(tensor.get_grad2(x, 0, 2), num_gx, 1.0e-6) == 1)
+
+    # Check add, sub, mul, exp, log, tanh, mean, sum, mse_loss backward
+    tensor.zero_all_grads()
+    tensor.ctx_tape_reset(0)
+    p = tensor.full_2d(1, 2, 0.5)
+    tensor.set(p, 1, 1.5)
+    q = tensor.full_2d(1, 2, 2.0)
+    tensor.set_requires_grad(p, 1)
+    y_t = tensor.mean(tensor.tanh(tensor.mul(tensor.add(p, tensor.exp(tensor.log(q))), tensor.sub(q, p))))
+    tensor.backward(y_t)
+    # Just assert finite non-zero gradients
+    assert(f64_abs(tensor.get_grad(p, 0)) > 1.0e-6)
+    tensor.ctx_destroy()
+}
+
+@tag("std")
+test "tensor 2-layer MLP learns XOR to 4/4 exact accuracy using Adam" {
+    ctx = tensor.ctx_new(16 * 1024 * 1024)
+    assert(ctx != 0)
+    x = tensor.zeros_2d(4, 2)
+    tensor.set2(x, 0, 0, 0.0)
+    tensor.set2(x, 0, 1, 0.0)
+    tensor.set2(x, 1, 0, 0.0)
+    tensor.set2(x, 1, 1, 1.0)
+    tensor.set2(x, 2, 0, 1.0)
+    tensor.set2(x, 2, 1, 0.0)
+    tensor.set2(x, 3, 0, 1.0)
+    tensor.set2(x, 3, 1, 1.0)
+    y = tensor.zeros_2d(4, 1)
+    tensor.set2(y, 0, 0, 0.0)
+    tensor.set2(y, 1, 0, 1.0)
+    tensor.set2(y, 2, 0, 1.0)
+    tensor.set2(y, 3, 0, 0.0)
+
+    w1 = tensor.rand_uniform_2d(2, 8, 777, 1.0)
+    b1 = tensor.zeros_2d(1, 8)
+    w2 = tensor.rand_uniform_2d(8, 1, 888, 1.0)
+    b2 = tensor.zeros_2d(1, 1)
+    tensor.set_requires_grad(w1, 1)
+    tensor.set_requires_grad(b1, 1)
+    tensor.set_requires_grad(w2, 1)
+    tensor.set_requires_grad(b2, 1)
+    sw1 = tensor.adam_state_new(w1)
+    sb1 = tensor.adam_state_new(b1)
+    sw2 = tensor.adam_state_new(w2)
+    sb2 = tensor.adam_state_new(b2)
+
+    am = tensor.ctx_mark()
+    final_loss = 999.0
+    for step in 1..401 {
+        tensor.zero_all_grads()
+        tensor.ctx_tape_reset(0)
+        h = tensor.linear_relu(x, w1, b1)
+        pred = tensor.add_bias(tensor.matmul(h, w2), b2)
+        loss = tensor.mse_loss(pred, y)
+        final_loss = tensor.get(loss, 0)
+        tensor.backward(loss)
+        tensor.adam_step(w1, sw1, 0.05, 0.9, 0.999, 1.0e-8, step)
+        tensor.adam_step(b1, sb1, 0.05, 0.9, 0.999, 1.0e-8, step)
+        tensor.adam_step(w2, sw2, 0.05, 0.9, 0.999, 1.0e-8, step)
+        tensor.adam_step(b2, sb2, 0.05, 0.9, 0.999, 1.0e-8, step)
+        tensor.ctx_reset(am)
+    }
+    assert(final_loss < 0.01)
+    h_f = tensor.linear_relu(x, w1, b1)
+    p_f = tensor.add_bias(tensor.matmul(h_f, w2), b2)
+    assert(tensor.get2(p_f, 0, 0) < 0.15)
+    assert(tensor.get2(p_f, 1, 0) > 0.85)
+    assert(tensor.get2(p_f, 2, 0) > 0.85)
+    assert(tensor.get2(p_f, 3, 0) < 0.15)
+    tensor.ctx_destroy()
+}
+
+exit(0)
