@@ -1,0 +1,196 @@
+//! STRATA Standard Library: fmt
+//! Zero-libc, zero-heap formatting, C-string, and environment helpers.
+//! All writer functions operate on a caller-supplied `(dst, cap, pos)` buffer
+//! and return the updated cursor `pos` (clamped so `pos < cap` when finishing NUL).
+
+import std.atomic
+import std.sys
+
+buf _fmt_digits[32]
+buf _fmt_env_buf[8192]
+buf _fmt_env_path[32]
+
+@no_alloc
+fn _rd8(addr: i64) -> i64 {
+    aligned = addr & -8
+    shift = (addr & 7) * 8
+    return (atomic.load(aligned) >> shift) & 255
+}
+
+@no_alloc
+fn _wr8(addr: i64, val: i64) {
+    aligned = addr & -8
+    shift = (addr & 7) * 8
+    mask = 255 << shift
+    cur = atomic.load(aligned)
+    nxt = (cur & (-1 ^ mask)) | ((val & 255) << shift)
+    atomic.store(aligned, nxt)
+}
+
+/// Appends one byte if `pos < cap - 1` (reserving space for NUL terminator).
+@no_alloc
+fn put_byte(dst: i64, cap: i64, pos: i64, b: i64) -> i64 {
+    if pos < 0 or pos >= cap - 1 { return pos }
+    _wr8(dst + pos, b)
+    return pos + 1
+}
+
+/// Appends a slice `s` into `dst[pos..cap-1]`. Returns updated `pos`.
+@no_alloc
+fn put_str(dst: i64, cap: i64, pos: i64, s: []u8) -> i64 {
+    p = pos
+    if p < 0 { p = 0 }
+    for i in 0..s.len {
+        if p >= cap - 1 { break }
+        _wr8(dst + p, s[i])
+        p += 1
+    }
+    return p
+}
+
+/// Appends a NUL-terminated C-string from `src_ptr` into `dst[pos..cap-1]`.
+@no_alloc
+fn put_cstr(dst: i64, cap: i64, pos: i64, src_ptr: i64) -> i64 {
+    p = pos
+    if p < 0 { p = 0 }
+    if src_ptr == 0 { return p }
+    i = 0
+    loop p < cap - 1 {
+        c = _rd8(src_ptr + i)
+        if c == 0 { break }
+        _wr8(dst + p, c)
+        p += 1
+        i += 1
+    }
+    return p
+}
+
+/// Appends a signed decimal `i64` into `dst[pos..cap-1]`. Handles 0, negatives, and INT64_MIN.
+@no_alloc
+fn put_i64(dst: i64, cap: i64, pos: i64, val: i64) -> i64 {
+    p = pos
+    if p < 0 { p = 0 }
+    if val == 0 {
+        return put_byte(dst, cap, p, 48)
+    }
+    if val == (-9223372036854775807 - 1) {
+        return put_str(dst, cap, p, "-9223372036854775808")
+    }
+    v = val
+    if v < 0 {
+        p = put_byte(dst, cap, p, 45)
+        v = 0 - v
+    }
+    dn = 0
+    loop v > 0 and dn < 24 {
+        _fmt_digits[dn] = 48 + (v % 10)
+        v = v / 10
+        dn += 1
+    }
+    loop dn > 0 {
+        dn -= 1
+        if p >= cap - 1 { break }
+        _wr8(dst + p, _fmt_digits[dn])
+        p += 1
+    }
+    return p
+}
+
+/// Appends a trailing NUL terminator and returns the resulting string length.
+@no_alloc
+fn finish_cstr(dst: i64, cap: i64, pos: i64) -> i64 {
+    if cap <= 0 { return 0 }
+    p = pos
+    if p < 0 { p = 0 }
+    if p >= cap { p = cap - 1 }
+    _wr8(dst + p, 0)
+    return p
+}
+
+/// Returns the byte length of a NUL-terminated string, bounded by `max_len`.
+@no_alloc
+fn cstr_len(ptr: i64, max_len: i64) -> i64 {
+    if ptr == 0 or max_len <= 0 { return 0 }
+    i = 0
+    loop i < max_len {
+        if _rd8(ptr + i) == 0 { return i }
+        i += 1
+    }
+    return max_len
+}
+
+/// Returns 1 if two NUL-terminated strings are byte-equal within `max_len`, else 0.
+@no_alloc
+fn cstr_eq(a: i64, b: i64, max_len: i64) -> i64 {
+    if a == 0 or b == 0 or max_len <= 0 { return 0 }
+    i = 0
+    loop i < max_len {
+        ca = _rd8(a + i)
+        cb = _rd8(b + i)
+        if ca != cb { return 0 }
+        if ca == 0 { return 1 }
+        i += 1
+    }
+    return 0
+}
+
+/// Returns 1 if NUL-terminated string `ptr` equals slice literal `s`, else 0.
+@no_alloc
+fn cstr_eq_str(ptr: i64, s: []u8) -> i64 {
+    if ptr == 0 { return 0 }
+    for i in 0..s.len {
+        if _rd8(ptr + i) != s[i] { return 0 }
+    }
+    if _rd8(ptr + s.len) != 0 { return 0 }
+    return 1
+}
+
+/// Reads environment variable `name` from `/proc/self/environ` into `dst[0..cap)`.
+/// Writes trailing NUL and returns value length, or -1 if not found / unreadable.
+@no_alloc
+fn read_env(name: []u8, dst: i64, cap: i64) -> i64 {
+    if cap <= 0 or name.len <= 0 { return -1 }
+    _wr8(dst, 0)
+    psl = _fmt_env_path[0..32]
+    pp = sys.slice_ptr(psl)
+    pstr = "/proc/self/environ"
+    for k in 0..pstr.len { _wr8(pp + k, pstr[k]) }
+    _wr8(pp + pstr.len, 0)
+    fd = sys.open(pp, 0, 0)
+    if fd < 0 { return -1 }
+    esl = _fmt_env_buf[0..8192]
+    ep = sys.slice_ptr(esl)
+    n = 0
+    loop n < 8191 {
+        r = sys.read(fd, ep + n, 8191 - n)
+        if r <= 0 { break }
+        n += r
+    }
+    sys.close(fd)
+    if n <= 0 { return -1 }
+    pos = 0
+    loop pos < n {
+        end = pos
+        loop end < n and _rd8(ep + end) != 0 { end += 1 }
+        if end - pos > name.len and _rd8(ep + pos + name.len) == 61 {
+            matched = 1
+            for i in 0..name.len {
+                if _rd8(ep + pos + i) != name[i] {
+                    matched = 0
+                    break
+                }
+            }
+            if matched == 1 {
+                vlen = end - pos - name.len - 1
+                if vlen >= cap { vlen = cap - 1 }
+                for j in 0..vlen {
+                    _wr8(dst + j, _rd8(ep + pos + name.len + 1 + j))
+                }
+                _wr8(dst + vlen, 0)
+                return vlen
+            }
+        }
+        pos = end + 1
+    }
+    return -1
+}

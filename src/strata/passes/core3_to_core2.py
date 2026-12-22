@@ -362,6 +362,34 @@ def _lower_expr(
                         "tags": [],
                     }
                 )
+            elif a.get("type") == "[]u8" and a["node"] == "SliceSub":
+                s_e = _lower_expr(a["start"], table_layouts)
+                e_e = _lower_expr(a["end"], table_layouts)
+                sp = copy_span(a["span"])
+                lowered_args.append(
+                    {
+                        "node": "BinOp",
+                        "layer": "core2",
+                        "op": "+",
+                        "type": "i64",
+                        "left": {"node": "VarLoad", "layer": "core2", "name": a["var"], "type": "i64", "span": copy_span(sp), "tags": []},
+                        "right": s_e,
+                        "span": copy_span(sp),
+                        "tags": [],
+                    }
+                )
+                lowered_args.append(
+                    {
+                        "node": "BinOp",
+                        "layer": "core2",
+                        "op": "-",
+                        "type": "i64",
+                        "left": e_e,
+                        "right": s_e,
+                        "span": copy_span(sp),
+                        "tags": [],
+                    }
+                )
             elif a.get("type") == "[]u8" and a["node"] == "VarRef":
                 lowered_args.append(
                     {

@@ -13,6 +13,37 @@ buf _wl_msghdr[64]
 buf _wl_name[16]
 buf _wl_pollfd[16]
 
+# Named indices into _wl_st.v (zero-overhead constants replacing raw slot numbers)
+const WL_FD = 0
+const WL_SHM_FD = 1
+const WL_COMP_GLOBAL = 2
+const WL_SHM_GLOBAL = 3
+const WL_XDG_GLOBAL = 4
+const WL_SEAT_GLOBAL = 5
+const WL_SYNC_DONE = 6
+const WL_CONFIGURED = 7
+const WL_CLOSED = 8
+const WL_MOUSE_X = 9
+const WL_MOUSE_Y = 10
+const WL_TX_LEN = 11
+const WL_PENDING_CLICK = 12
+const WL_CLICK_X = 13
+const WL_CLICK_Y = 14
+const WL_RX_BUFFERED = 15
+const WL_PENDING_KEY = 16
+const WL_KEY_CODE = 17
+const WL_SHIFT_DOWN = 18
+const WL_HELD_KEY = 19
+const WL_REPEAT_TICKS = 20
+const WL_MAXIMIZED = 21
+const WL_MINIMIZED_COUNT = 22
+const WL_PENDING_MOTION = 23
+const WL_PENDING_RELEASE = 24
+const WL_POINTER_INSIDE = 25
+const WL_CFG_W = 26
+const WL_CFG_H = 27
+const WL_LAST_KEY_SHIFT = 28
+
 table _wl_st[32] {
     v: i64
 }
@@ -697,8 +728,8 @@ fn process_events(fd: i64, nbytes: i64) -> i64 {
             cw = rx_get_u32(off + 8)
             ch = rx_get_u32(off + 12)
             if cw > 0 and ch > 0 {
-                _wl_st.v[26] = cw
-                _wl_st.v[27] = ch
+                _wl_st.v[WL_CFG_W] = cw
+                _wl_st.v[WL_CFG_H] = ch
             }
         }
         # xdg_toplevel(10).close() — opcode 1
@@ -743,11 +774,11 @@ fn process_events(fd: i64, nbytes: i64) -> i64 {
             if kcode == 42 or kcode == 54 {
                 _wl_st.v[18] = kstate
             } else if kstate == 1 {
-                _wl_st.v[16] = 1
-                _wl_st.v[17] = kcode
-                _wl_st.v[19] = kcode
-                _wl_st.v[20] = 0
-                _wl_st.v[28] = _wl_st.v[18]
+                _wl_st.v[WL_PENDING_KEY] = 1
+                _wl_st.v[WL_KEY_CODE] = kcode
+                _wl_st.v[WL_HELD_KEY] = kcode
+                _wl_st.v[WL_REPEAT_TICKS] = 0
+                _wl_st.v[WL_LAST_KEY_SHIFT] = _wl_st.v[WL_SHIFT_DOWN]
             } else if kstate == 0 {
                 if _wl_st.v[19] == kcode {
                     _wl_st.v[19] = 0
@@ -1009,24 +1040,24 @@ fn evdev_to_ascii_shifted(k: i64, shift: i64) -> i64 {
 
 @no_alloc
 fn cfg_w() -> i64 {
-    return _wl_st.v[26]
+    return _wl_st.v[WL_CFG_W]
 }
 
 @no_alloc
 fn cfg_h() -> i64 {
-    return _wl_st.v[27]
+    return _wl_st.v[WL_CFG_H]
 }
 
 @no_alloc
 fn clear_cfg() -> i64 {
-    _wl_st.v[26] = 0
-    _wl_st.v[27] = 0
+    _wl_st.v[WL_CFG_W] = 0
+    _wl_st.v[WL_CFG_H] = 0
     return 0
 }
 
 @no_alloc
 fn last_key_shift() -> i64 {
-    return _wl_st.v[28]
+    return _wl_st.v[WL_LAST_KEY_SHIFT]
 }
 
 @no_alloc
