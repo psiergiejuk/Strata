@@ -123,3 +123,86 @@ test "spkg pack is deterministic, verifies integrity, unpacks, and rejects tampe
 
     fs.rm_rf(_c(base))
 }
+
+test "semver 2.0.0 prerelease ordering, build metadata, and range matching" {
+    # SemVer 2.0.0 precedence: 1.0.0-alpha < 1.0.0-alpha.1 < 1.0.0-alpha.beta < 1.0.0-beta < 1.0.0-beta.2 < 1.0.0-beta.11 < 1.0.0-rc.1 < 1.0.0 == 1.0.0+build.123
+    a0 = "1.0.0-alpha"
+    a1 = "1.0.0-alpha.1"
+    ab = "1.0.0-alpha.beta"
+    b0 = "1.0.0-beta"
+    b2 = "1.0.0-beta.2"
+    b11 = "1.0.0-beta.11"
+    rc1 = "1.0.0-rc.1"
+    rel = "1.0.0"
+    bld = "1.0.0+build.123"
+    assert(spkg.cmp_semver(sys.slice_ptr(a0), a0.len, sys.slice_ptr(a1), a1.len) == -1)
+    assert(spkg.cmp_semver(sys.slice_ptr(a1), a1.len, sys.slice_ptr(ab), ab.len) == -1)
+    assert(spkg.cmp_semver(sys.slice_ptr(ab), ab.len, sys.slice_ptr(b0), b0.len) == -1)
+    assert(spkg.cmp_semver(sys.slice_ptr(b0), b0.len, sys.slice_ptr(b2), b2.len) == -1)
+    assert(spkg.cmp_semver(sys.slice_ptr(b2), b2.len, sys.slice_ptr(b11), b11.len) == -1)
+    assert(spkg.cmp_semver(sys.slice_ptr(b11), b11.len, sys.slice_ptr(rc1), rc1.len) == -1)
+    assert(spkg.cmp_semver(sys.slice_ptr(rc1), rc1.len, sys.slice_ptr(rel), rel.len) == -1)
+    assert(spkg.cmp_semver(sys.slice_ptr(rel), rel.len, sys.slice_ptr(bld), bld.len) == 0)
+
+    # valid_ver_req
+    r_star = "*"; r_lat = "latest"; r_caret = "^1.2.3"; r_tilde = "~1.2.3"; r_and = ">=1.0.0 <2.0.0"
+    r_bad = "^notaversion"; r_bad2 = ">=1.0.0,"
+    assert(spkg.valid_ver_req(sys.slice_ptr(r_star), r_star.len) == 1)
+    assert(spkg.valid_ver_req(sys.slice_ptr(r_lat), r_lat.len) == 1)
+    assert(spkg.valid_ver_req(sys.slice_ptr(r_caret), r_caret.len) == 1)
+    assert(spkg.valid_ver_req(sys.slice_ptr(r_tilde), r_tilde.len) == 1)
+    assert(spkg.valid_ver_req(sys.slice_ptr(r_and), r_and.len) == 1)
+    assert(spkg.valid_ver_req(sys.slice_ptr(r_bad), r_bad.len) == 0)
+    assert(spkg.valid_ver_req(sys.slice_ptr(r_bad2), r_bad2.len) == 0)
+
+    # match_semver: stable-only by default, caret/tilde bounds, AND clauses, prerelease opt-in
+    v120 = "1.2.0"; v123 = "1.2.3"; v129 = "1.2.9"; v130 = "1.3.0"; v200 = "2.0.0"
+    v200a = "2.0.0-alpha.1"; v121a = "1.2.1-alpha.1"; v025 = "0.2.5"; v030 = "0.3.0"; v003 = "0.0.3"; v004 = "0.0.4"
+    assert(spkg.match_semver(sys.slice_ptr(r_star), r_star.len, sys.slice_ptr(v123), v123.len) == 1)
+    assert(spkg.match_semver(sys.slice_ptr(r_star), r_star.len, sys.slice_ptr(v121a), v121a.len) == 0)
+    assert(spkg.match_semver(sys.slice_ptr(r_lat), r_lat.len, sys.slice_ptr(v200a), v200a.len) == 0)
+
+    assert(spkg.match_semver(sys.slice_ptr(r_caret), r_caret.len, sys.slice_ptr(v123), v123.len) == 1)
+    assert(spkg.match_semver(sys.slice_ptr(r_caret), r_caret.len, sys.slice_ptr(v130), v130.len) == 1)
+    assert(spkg.match_semver(sys.slice_ptr(r_caret), r_caret.len, sys.slice_ptr(v120), v120.len) == 0)
+    assert(spkg.match_semver(sys.slice_ptr(r_caret), r_caret.len, sys.slice_ptr(v200), v200.len) == 0)
+    assert(spkg.match_semver(sys.slice_ptr(r_caret), r_caret.len, sys.slice_ptr(v200a), v200a.len) == 0)
+    assert(spkg.match_semver(sys.slice_ptr(r_caret), r_caret.len, sys.slice_ptr(v121a), v121a.len) == 0)
+
+    rc02 = "^0.2.3"; rc003 = "^0.0.3"
+    assert(spkg.match_semver(sys.slice_ptr(rc02), rc02.len, sys.slice_ptr(v025), v025.len) == 1)
+    assert(spkg.match_semver(sys.slice_ptr(rc02), rc02.len, sys.slice_ptr(v030), v030.len) == 0)
+    assert(spkg.match_semver(sys.slice_ptr(rc003), rc003.len, sys.slice_ptr(v003), v003.len) == 1)
+    assert(spkg.match_semver(sys.slice_ptr(rc003), rc003.len, sys.slice_ptr(v004), v004.len) == 0)
+
+    assert(spkg.match_semver(sys.slice_ptr(r_tilde), r_tilde.len, sys.slice_ptr(v129), v129.len) == 1)
+    assert(spkg.match_semver(sys.slice_ptr(r_tilde), r_tilde.len, sys.slice_ptr(v130), v130.len) == 0)
+    assert(spkg.match_semver(sys.slice_ptr(r_and), r_and.len, sys.slice_ptr(v123), v123.len) == 1)
+    assert(spkg.match_semver(sys.slice_ptr(r_and), r_and.len, sys.slice_ptr(v200), v200.len) == 0)
+
+    r_pre = "^1.2.1-alpha.0"
+    assert(spkg.match_semver(sys.slice_ptr(r_pre), r_pre.len, sys.slice_ptr(v121a), v121a.len) == 1)
+    assert(spkg.match_semver(sys.slice_ptr(r_pre), r_pre.len, sys.slice_ptr(v200a), v200a.len) == 0)
+    r_eq = "=1.2.3"
+    assert(spkg.match_semver(sys.slice_ptr(r_eq), r_eq.len, sys.slice_ptr(v123), v123.len) == 1)
+    assert(spkg.match_semver(sys.slice_ptr(r_eq), r_eq.len, sys.slice_ptr(v129), v129.len) == 0)
+}
+
+test "spkg packs LICENSE.md and CHANGELOG.md alongside sources" {
+    base = "/tmp/strata_ut_spkg_docs"
+    src = "/tmp/strata_ut_spkg_docs/src"
+    out = "/tmp/strata_ut_spkg_docs/p.spkg"
+    dst = "/tmp/strata_ut_spkg_docs/unp"
+    fs.rm_rf(_c(base))
+    fs.mkdir_p(_c(src), 493)
+    assert(_wr_file("/tmp/strata_ut_spkg_docs/src/lib.core", "pub fn ok() -> i64 { return 1 }\n") == 0)
+    assert(_wr_file("/tmp/strata_ut_spkg_docs/src/LICENSE.md", "MIT\n") == 0)
+    assert(_wr_file("/tmp/strata_ut_spkg_docs/src/CHANGELOG.md", "## 1.0.0\n") == 0)
+    nm = "docpkg"; vr = "1.0.0"; ds = "docs test"
+    s1 = _sha1[0..64]
+    assert(spkg.pack_dir(_c(src), _c2(out), sys.slice_ptr(nm), nm.len, sys.slice_ptr(vr), vr.len, sys.slice_ptr(ds), ds.len, sys.slice_ptr(s1)) == 0)
+    assert(spkg.unpack_file(_c(out), _c2(dst), sys.slice_ptr(s1), 64, 0) == 0)
+    assert(fs.is_reg(_c("/tmp/strata_ut_spkg_docs/unp/LICENSE.md")) == 1)
+    assert(fs.is_reg(_c("/tmp/strata_ut_spkg_docs/unp/CHANGELOG.md")) == 1)
+    fs.rm_rf(_c(base))
+}

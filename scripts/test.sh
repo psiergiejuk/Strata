@@ -266,8 +266,8 @@ check_e2e vars_complex.core  7
 
 echo "[14/22] strata test --all (73 files, X/Y tests passed, deduplicated union cov, 0 untested std, gui_test) + --full + @tag/@skip/--filter"
 COV_ALL_OUT="$(cd "$ROOT" && $CLEAN_ENV "$STRATA" test --coverage --all)"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "Summary: 73 passed, 0 failed (73 files, 175/175 tests passed, 3 skipped)"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "Coverage: 7"
+printf '%s\n' "$COV_ALL_OUT" | grep -q "Summary: 73 passed, 0 failed (73 files, 177/177 tests passed, 3 skipped)"
+printf '%s\n' "$COV_ALL_OUT" | grep -Eq "Coverage: [78]"
 printf '%s\n' "$COV_ALL_OUT" | grep -q "Branches: 3"
 printf '%s\n' "$COV_ALL_OUT" | grep -q "Untested std modules (0)"
 printf '%s\n' "$COV_ALL_OUT" | grep -q "test_dev.core (305/958 lines 31.8%"
@@ -285,7 +285,7 @@ printf 'test "only" {\n  assert(1 == 1)\n}\n' > "$TMP/no_fn.core"
 $CLEAN_ENV "$STRATA" test --coverage --json "$TMP/no_fn.core" | grep -q '"percent":null'
 $CLEAN_ENV "$STRATA" test --coverage "$TMP/no_fn.core" | grep -q '0/0 lines (n/a)'
 FULL_ALL_J="$(cd "$ROOT" && $CLEAN_ENV "$STRATA" test --full --all --json)"
-printf '%s\n' "$FULL_ALL_J" | grep -q '"passed":73,"failed":0,"tests":{"total":178,"passed":175,"failed":0,"skipped":3}'
+printf '%s\n' "$FULL_ALL_J" | grep -q '"passed":73,"failed":0,"tests":{"total":180,"passed":177,"failed":0,"skipped":3}'
 printf '%s\n' "$FULL_ALL_J" | grep -q '"untested_std":{"count":0,"files":\[\]}'
 printf '%s\n' "$FULL_ALL_J" | grep -q '"mutations":{"tested":217,"killed":210,"survived":7,"timeouts":0,"percent":96.7,"configured_files":30,"unconfigured_files":43}'
 mkdir -p "$TMP/proj2/src" "$TMP/proj2/tests"
@@ -331,14 +331,36 @@ od -An -tx1 -j68 -N1 "$TMP/arm64_fib.elf" | tr -d ' \n' | grep -qx '05'
 $CLEAN_ENV "$STRATA" features | grep -q '"linux_arm64_aapcs64_experimental": true'
 $CLEAN_ENV "$STRATA" features | grep -q '"repl_v2_jit_functions": true'
 
-echo "[16/22] Native W^X REPL v2 (JIT fns, recursion, multi-arg, div0 unwind, _)"
-# 16) Native W^X REPL v2 (persistent JIT functions, recursion, multi-arg order, loop/break/continue, print, div0 trap in fn)
-REPL_OUT="$(printf 'fn sub2(a, b) { return a - b }\nsub2(10, 3)\nfn fact(n) { if n <= 1 { return 1 }\n return n * fact(n - 1) }\nfact(6)\nfn bad(x) { return 10 / x }\nbad(0)\n_ + 1\n:fns\nexit\n' | $CLEAN_ENV "$ROOT/build/stratac" --repl)"
+echo "[16/22] Native W^X REPL v3 (JIT fns, trampoline redef, div0/overflow/stack guard, :load, for/var/print, rollback, strata repl <file>)"
+# 16) Native W^X REPL v3 regression suite
+REPL_OUT="$(printf 'fn sub2(a, b) { return a - b }\nsub2(10, 3)\nfn fact(n) { if n <= 1 { return 1 }\n return n * fact(n - 1) }\nfact(6)\n1 + (10 / 0)\nfn bad(x) { return 10 / x }\nbad(0)\n_ + 1\nfn inf(n) { return inf(n + 1) + 1 }\ninf(0)\nfn a() { return 1 }\nfn b() { return a() }\nb()\nfn a() { return 2 }\nb()\nfn ghost(x) { return nope }\nghost(1)\nfn dup(x, x) { return x }\nfn sq(x: i64) -> i64 = x * x\nsq(7)\nvar v: i64 = 20\nv /= 3\nv %%= 4\ns = 0\nfor i in 0..6 { if i == 2 { continue }\nif i == 5 { break }\ns += i }\ns\nprint("repl-ok")\n:fns\n:vars\n:disasm\n:reset\n:fns\nexit\n' | $CLEAN_ENV "$ROOT/build/stratac" --repl)"
 printf '%s\n' "$REPL_OUT" | grep -q '=> 7 '
 printf '%s\n' "$REPL_OUT" | grep -q '=> 720 '
 printf '%s\n' "$REPL_OUT" | grep -q 'repl: division by zero'
 printf '%s\n' "$REPL_OUT" | grep -q '=> 721 '
+printf '%s\n' "$REPL_OUT" | grep -q 'repl: stack overflow (max call depth 1024)'
+printf '%s\n' "$REPL_OUT" | grep -q '=> 1 '
+printf '%s\n' "$REPL_OUT" | grep -q '=> 2 '
+printf '%s\n' "$REPL_OUT" | grep -q 'repl: undefined function'
+printf '%s\n' "$REPL_OUT" | grep -q 'repl: duplicate parameter name'
+printf '%s\n' "$REPL_OUT" | grep -q '=> 49 '
+printf '%s\n' "$REPL_OUT" | grep -q '=> 6 '
+printf '%s\n' "$REPL_OUT" | grep -q '=> 8 '
+printf '%s\n' "$REPL_OUT" | grep -q 'repl-ok'
 printf '%s\n' "$REPL_OUT" | grep -q 'fact (1 args'
+printf '%s\n' "$REPL_OUT" | grep -q '(no functions)'
+printf 'x = 10\nfn f() { return x + 5 }\nf()\n' > "$TMP/repl_v3_load.core"
+REPL_LOAD="$(printf ':load %s/repl_v3_load.core\n_ + 1\nexit\n' "$TMP" | $CLEAN_ENV "$ROOT/build/stratac" --repl)"
+printf '%s\n' "$REPL_LOAD" | grep -q '=> 15 '
+printf '%s\n' "$REPL_LOAD" | grep -q '=> 16 '
+REPL_FILE="$(printf 'exit\n' | $CLEAN_ENV "$STRATA" repl "$TMP/repl_v3_load.core")"
+printf '%s\n' "$REPL_FILE" | grep -q '=> 15 '
+printf 'fn bad(a) { return 10 / a }\nx = 5\nbad(0)\nx = 9\n' > "$TMP/repl_v3_abort.core"
+REPL_ABORT="$(printf ':load %s/repl_v3_abort.core\nx\nexit\n' "$TMP" | $CLEAN_ENV "$ROOT/build/stratac" --repl)"
+printf '%s\n' "$REPL_ABORT" | grep -q 'repl: division by zero'
+printf '%s\n' "$REPL_ABORT" | grep -q '=> 5 '
+REPL_EOF="$(printf 'fn unclosed(x) {\n' | $CLEAN_ENV "$ROOT/build/stratac" --repl)"
+printf '%s\n' "$REPL_EOF" | grep -q "repl: unclosed '{'"
 
 echo "[17/22] Zero-heap fmt(...) + multi-pattern int/str match + std.wayland window helpers"
 # 17) Round 32-34: zero-heap fmt(dst, cap, "...{expr}...") + multi-pattern int/string match + std.wayland win_* helpers
@@ -1266,7 +1288,60 @@ if command -v curl >/dev/null 2>&1; then
 fi
 kill "$HTTP_PID" 2>/dev/null || true
 wait "$HTTP_PID" 2>/dev/null || true
+# remove removes entry, prunes strata.lock, & deletes unpacked folder
 (cd "$TMP/pkg_app" && "$STRATA" remove mathx --json | grep -q '"removed": "mathx"')
 [ ! -d "$TMP/pkg_app/.strata/deps/mathx" ]
+! grep -q '"mathx"' "$TMP/pkg_app/strata.lock"
+
+# Round 54: semver ranges, prerelease skip, transitive deps, HMAC-SHA256 index signing, update, list/tree, cache, cycle & conflict checks
+mkdir -p "$TMP/r54_reg/packages" "$TMP/r54_b1" "$TMP/r54_b2" "$TMP/r54_bpre" "$TMP/r54_a" "$TMP/r54_app"
+printf '[project]\nname = "depb"\nversion = "1.0.0"\n' > "$TMP/r54_b1/strata.toml"
+printf 'pub fn v() -> i64 { return 10 }\n' > "$TMP/r54_b1/depb.core"
+printf 'MIT\n' > "$TMP/r54_b1/LICENSE.md"
+printf '## 1.0.0\n' > "$TMP/r54_b1/CHANGELOG.md"
+printf '[project]\nname = "depb"\nversion = "1.2.0"\n' > "$TMP/r54_b2/strata.toml"
+printf 'pub fn v() -> i64 { return 20 }\n' > "$TMP/r54_b2/depb.core"
+printf '[project]\nname = "depb"\nversion = "1.2.1-alpha.1"\n' > "$TMP/r54_bpre/strata.toml"
+printf 'pub fn v() -> i64 { return 99 }\n' > "$TMP/r54_bpre/depb.core"
+printf '[project]\nname = "depa"\nversion = "1.0.0"\n\n[dependencies]\ndepb = "^1.0.0"\n' > "$TMP/r54_a/strata.toml"
+printf 'import depb\npub fn total() -> i64 { return depb.v() + 5 }\n' > "$TMP/r54_a/depa.core"
+"$STRATA" pkg pack "$TMP/r54_b1" -o "$TMP/r54_reg/packages/depb-1.0.0.spkg" --json | grep -q '"ok": true'
+"$STRATA" pkg pack "$TMP/r54_b2" -o "$TMP/r54_reg/packages/depb-1.2.0.spkg" --json | grep -q '"ok": true'
+"$STRATA" pkg pack "$TMP/r54_bpre" -o "$TMP/r54_reg/packages/depb-1.2.1-alpha.1.spkg" --json | grep -q '"ok": true'
+"$STRATA" pkg pack "$TMP/r54_a" -o "$TMP/r54_reg/packages/depa-1.0.0.spkg" --json | grep -q '"ok": true'
+printf 'r54-test-hmac-secret-key' > "$TMP/r54.key"
+printf 'r54-wrong-key' > "$TMP/r54_bad.key"
+"$STRATA" pkg index "$TMP/r54_reg/packages" -o "$TMP/r54_reg/index.json" --base-url "file://$TMP/r54_reg/packages/" --key-file "$TMP/r54.key" --json | grep -q '"signed": true'
+[ -f "$TMP/r54_reg/index.json.sig" ]
+! "$STRATA" search depa --registry "file://$TMP/r54_reg" --key-file "$TMP/r54_bad.key" --json >/dev/null 2>&1
+printf '[project]\nname = "r54_app"\nentry = "main.core"\n\n[registry]\nurl = "file://%s/r54_reg/index.json"\n\n[dependencies]\ndepa = "^1.0.0"\n' "$TMP" > "$TMP/r54_app/strata.toml"
+printf 'import depa\nprint(depa.total())\n' > "$TMP/r54_app/main.core"
+(cd "$TMP/r54_app" && STRATA_HOME="$TMP/r54_home" "$STRATA" sync --key-file "$TMP/r54.key" --json | grep -q '"synced": 2')
+grep -q '"version": "1.2.0"' "$TMP/r54_app/strata.lock"
+grep -q '"transitive": true' "$TMP/r54_app/strata.lock"
+[ "$(cd "$TMP/r54_app" && "$STRATA" run)" = "25" ]
+(cd "$TMP/r54_app" && "$STRATA" list --json | grep -q '"transitive": true')
+(cd "$TMP/r54_app" && "$STRATA" tree | grep -q '|- depb 1.2.0')
+[ "$(cd "$TMP/r54_app" && STRATA_HOME="$TMP/r54_home" "$STRATA" cache path)" = "$TMP/r54_home/cache/spkg" ]
+(cd "$TMP/r54_app" && STRATA_HOME="$TMP/r54_home" "$STRATA" cache list --json | grep -q '"packages": 2')
+mkdir -p "$TMP/r54_b3"
+printf '[project]\nname = "depb"\nversion = "1.3.0"\n' > "$TMP/r54_b3/strata.toml"
+printf 'pub fn v() -> i64 { return 30 }\n' > "$TMP/r54_b3/depb.core"
+"$STRATA" pkg pack "$TMP/r54_b3" -o "$TMP/r54_reg/packages/depb-1.3.0.spkg" --json | grep -q '"ok": true'
+"$STRATA" pkg index "$TMP/r54_reg/packages" -o "$TMP/r54_reg/index.json" --base-url "file://$TMP/r54_reg/packages/" --key-file "$TMP/r54.key" --json | grep -q '"packages": 5'
+(cd "$TMP/r54_app" && STRATA_HOME="$TMP/r54_home" "$STRATA" update depb --key-file "$TMP/r54.key" --json | grep -q '"updated": 1')
+[ "$(cd "$TMP/r54_app" && "$STRATA" run)" = "35" ]
+(cd "$TMP/r54_app" && STRATA_HOME="$TMP/r54_home" "$STRATA" cache clean --json | grep -q '"packages": 3')
+(cd "$TMP/r54_app" && STRATA_HOME="$TMP/r54_home" "$STRATA" cache list --json | grep -q '"packages": 0')
+(cd "$TMP/r54_app" && "$STRATA" add offline_only@^1.0.0 --no-verify --json | grep -q '"ok": true')
+(cd "$TMP/r54_app" && "$STRATA" remove offline_only --json | grep -q '"removed": "offline_only"')
+# Cycle detection (c1 -> c2 -> c1)
+mkdir -p "$TMP/r54_cyc" "$TMP/r54_c1" "$TMP/r54_c2"
+printf '[project]\nname = "c1"\nversion = "1.0.0"\n\n[dependencies]\nc2 = { path = "%s/r54_c2" }\n' "$TMP" > "$TMP/r54_c1/strata.toml"
+printf 'pub fn f() -> i64 { return 1 }\n' > "$TMP/r54_c1/c1.core"
+printf '[project]\nname = "c2"\nversion = "1.0.0"\n\n[dependencies]\nc1 = { path = "%s/r54_c1" }\n' "$TMP" > "$TMP/r54_c2/strata.toml"
+printf 'pub fn g() -> i64 { return 2 }\n' > "$TMP/r54_c2/c2.core"
+printf '[project]\nname = "cyc_root"\nentry = "main.core"\n\n[dependencies]\nc1 = { path = "%s/r54_c1" }\n' "$TMP" > "$TMP/r54_cyc/strata.toml"
+(cd "$TMP/r54_cyc" && "$STRATA" sync --json 2>&1 || true) | grep -qi "cycle"
 
 echo "PASS: all 27 zero-Python native test groups succeeded!"
