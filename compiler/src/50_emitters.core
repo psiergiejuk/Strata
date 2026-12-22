@@ -1,6 +1,184 @@
 # --- Standalone Linux ELF64 Emitter (Strict W^X: R+X code + R+W globals) ---
 
+# --- Opt-in Dynamic-Link Linux ELF64 Emitter (--link-dl / --vulkan, Strict W^X) ---
+# Adds PT_INTERP (/lib64/ld-linux-x86-64.so.2), DT_NEEDED libc.so.6, and a dedicated
+# 4 KB R+W GOT/DYNAMIC page at fixed vaddr 0x600000 (GOT[0]=dlopen, GOT[1]=dlsym, GOT[2]=dlclose).
+# Keeps code[0] at file_off=0x1000 / vaddr=0x401000 so RIP-relative relocs are unchanged.
+
+fn _elf_str_byte(idx: i64) -> i64 {
+    # "\0libc.so.6\0dlopen\0dlsym\0dlclose\0" (32 bytes)
+    if idx == 1 { return 108 }
+    if idx == 2 { return 105 }
+    if idx == 3 { return 98 }
+    if idx == 4 { return 99 }
+    if idx == 5 { return 46 }
+    if idx == 6 { return 115 }
+    if idx == 7 { return 111 }
+    if idx == 8 { return 46 }
+    if idx == 9 { return 54 }
+    if idx == 11 { return 100 }
+    if idx == 12 { return 108 }
+    if idx == 13 { return 111 }
+    if idx == 14 { return 112 }
+    if idx == 15 { return 101 }
+    if idx == 16 { return 110 }
+    if idx == 18 { return 100 }
+    if idx == 19 { return 108 }
+    if idx == 20 { return 115 }
+    if idx == 21 { return 121 }
+    if idx == 22 { return 109 }
+    if idx == 24 { return 100 }
+    if idx == 25 { return 108 }
+    if idx == 26 { return 99 }
+    if idx == 27 { return 108 }
+    if idx == 28 { return 111 }
+    if idx == 29 { return 115 }
+    if idx == 30 { return 101 }
+    return 0
+}
+
+fn _elf_interp_byte(idx: i64) -> i64 {
+    # "/lib64/ld-linux-x86-64.so.2\0" (28 bytes)
+    if idx == 0 { return 47 }
+    if idx == 1 { return 108 }
+    if idx == 2 { return 105 }
+    if idx == 3 { return 98 }
+    if idx == 4 { return 54 }
+    if idx == 5 { return 52 }
+    if idx == 6 { return 47 }
+    if idx == 7 { return 108 }
+    if idx == 8 { return 100 }
+    if idx == 9 { return 45 }
+    if idx == 10 { return 108 }
+    if idx == 11 { return 105 }
+    if idx == 12 { return 110 }
+    if idx == 13 { return 117 }
+    if idx == 14 { return 120 }
+    if idx == 15 { return 45 }
+    if idx == 16 { return 120 }
+    if idx == 17 { return 56 }
+    if idx == 18 { return 54 }
+    if idx == 19 { return 45 }
+    if idx == 20 { return 54 }
+    if idx == 21 { return 52 }
+    if idx == 22 { return 46 }
+    if idx == 23 { return 115 }
+    if idx == 24 { return 111 }
+    if idx == 25 { return 46 }
+    if idx == 26 { return 50 }
+    return 0
+}
+
+fn _elf_phdr(pt: i64, pf: i64, off: i64, va: i64, sz: i64, al: i64) {
+    elf_u32(pt)
+    elf_u32(pf)
+    elf_u64(off)
+    elf_u64(va)
+    elf_u64(va)
+    elf_u64(sz)
+    elf_u64(sz)
+    elf_u64(al)
+}
+
+fn build_elf64_dl() -> i64 {
+    code_len = g_code_len
+    ro_len = g_ro_len
+    rw_len = g_rw_len
+    seg1_size = 0x1000 + code_len + ro_len
+    rw_vaddr = 0x400000 + seg1_size + 0x1000
+    dl_foff = align_up(seg1_size + rw_len, 0x1000)
+    dl_pad = dl_foff - (seg1_size + rw_len)
+    dl_va = 0x600000
+    dyn_va = dl_va + 0x20
+    dyn_foff = dl_foff + 0x20
+    dyn_sz = 10 * 16
+
+    # ELF64 File Header (64 bytes), e_phnum = 6, e_entry = 0x401000
+    elf_u8(0x7F); elf_u8(0x45); elf_u8(0x4C); elf_u8(0x46)
+    elf_u8(2); elf_u8(1); elf_u8(1); elf_u8(0)
+    elf_u64(0)
+    elf_u16(2); elf_u16(62); elf_u32(1)
+    elf_u64(0x401000)
+    elf_u64(64)
+    elf_u64(0)
+    elf_u32(0)
+    elf_u16(64); elf_u16(56); elf_u16(6)
+    elf_u16(0); elf_u16(0); elf_u16(0)
+
+    # 6 program headers (336 bytes -> ends at 0x190)
+    _elf_phdr(6, 4, 64, 0x400040, 336, 8)          # PT_PHDR
+    _elf_phdr(3, 4, 0x200, 0x400200, 28, 1)        # PT_INTERP
+    _elf_phdr(1, 5, 0, 0x400000, seg1_size, 0x1000) # PT_LOAD #1 RX (.ehdr/.dyn*/.text/.rodata)
+    _elf_phdr(1, 6, seg1_size, rw_vaddr, rw_len, 0x1000) # PT_LOAD #2 RW (.rwdata)
+    _elf_phdr(1, 6, dl_foff, dl_va, 0x1000, 0x1000) # PT_LOAD #3 RW (fixed GOT + .dynamic)
+    _elf_phdr(2, 6, dyn_foff, dyn_va, dyn_sz, 8)   # PT_DYNAMIC
+
+    # Pad 0x190 -> 0x200 (112 bytes)
+    elf_zeros(0x200 - 400)
+    # 0x200: PT_INTERP string (28 bytes) + 4 pad -> 0x220
+    for i in 0..28 { elf_u8(_elf_interp_byte(i)) }
+    elf_zeros(4)
+    # 0x220: .dynstr (32 bytes) -> 0x240
+    for i in 0..32 { elf_u8(_elf_str_byte(i)) }
+    # 0x240: .dynsym (4 * 24 = 96 bytes) -> 0x2A0
+    elf_u32(0); elf_u8(0); elf_u8(0); elf_u16(0); elf_u64(0); elf_u64(0)
+    elf_u32(11); elf_u8(0x12); elf_u8(0); elf_u16(0); elf_u64(0); elf_u64(0) # dlopen
+    elf_u32(18); elf_u8(0x12); elf_u8(0); elf_u16(0); elf_u64(0); elf_u64(0) # dlsym
+    elf_u32(24); elf_u8(0x12); elf_u8(0); elf_u16(0); elf_u64(0); elf_u64(0) # dlclose
+    # 0x2A0: SysV DT_HASH (nbucket=1, nchain=4, bucket=[1], chain=[0,2,3,0] = 28B) -> 0x2BC
+    elf_u32(1); elf_u32(4); elf_u32(1); elf_u32(0); elf_u32(2); elf_u32(3); elf_u32(0)
+    elf_zeros(4) # -> 0x2C0
+    # 0x2C0: .rela.dyn (3 * 24 = 72 bytes, R_X86_64_GLOB_DAT=6) -> 0x308
+    elf_u64(dl_va + 0);  elf_u64((1 << 32) | 6); elf_u64(0)
+    elf_u64(dl_va + 8);  elf_u64((2 << 32) | 6); elf_u64(0)
+    elf_u64(dl_va + 16); elf_u64((3 << 32) | 6); elf_u64(0)
+    # Pad 0x308 -> 0x1000
+    elf_zeros(0x1000 - 0x308)
+
+    for i in 0..code_len { elf_u8(code[i]) }
+    for j in 0..ro_len { elf_u8(rodata[j]) }
+    for k in 0..rw_len { elf_u8(rwdata[k]) }
+    elf_zeros(dl_pad)
+
+    # 0x600000..0x60001F: GOT[0..2] (dlopen, dlsym, dlclose) + 8 pad
+    elf_zeros(0x20)
+    # 0x300020: .dynamic (10 * 16 = 160 bytes)
+    elf_u64(1);  elf_u64(1)              # DT_NEEDED libc.so.6
+    elf_u64(4);  elf_u64(0x4002A0)       # DT_HASH
+    elf_u64(5);  elf_u64(0x400220)       # DT_STRTAB
+    elf_u64(6);  elf_u64(0x400240)       # DT_SYMTAB
+    elf_u64(10); elf_u64(32)             # DT_STRSZ
+    elf_u64(11); elf_u64(24)             # DT_SYMENT
+    elf_u64(7);  elf_u64(0x4002C0)       # DT_RELA
+    elf_u64(8);  elf_u64(72)             # DT_RELASZ
+    elf_u64(9);  elf_u64(24)             # DT_RELAENT
+    elf_u64(0);  elf_u64(0)              # DT_NULL
+    elf_zeros(0x1000 - 0x20 - 160)
+
+    # Non-loaded 72-byte STRACAP\x01 trailer
+    elf_u8(83); elf_u8(84); elf_u8(82); elf_u8(65); elf_u8(67); elf_u8(65); elf_u8(80); elf_u8(1)
+    elf_u32(g_stack_max_bytes)
+    cap_flags = 0
+    if g_emit_seccomp == 1 { cap_flags = cap_flags | 1 }
+    if g_stack_unbounded == 1 { cap_flags = cap_flags | 2 }
+    if g_has_dyn_sc == 1 { cap_flags = cap_flags | 4 }
+    elf_u32(cap_flags)
+    elf_u64(g_cap_bits)
+    for bi in 0..48 {
+        bval = 0
+        for bit in 0..8 {
+            snr = bi * 8 + bit
+            if snr < 384 and g_sc_reach[snr] == 1 {
+                bval = bval | (1 << bit)
+            }
+        }
+        elf_u8(bval)
+    }
+    return dl_foff + 0x1000 + 72
+}
+
 fn build_elf64() -> i64 {
+    if g_link_dl == 1 and g_win64 == 0 { return build_elf64_dl() }
     code_len = g_code_len
     ro_len = g_ro_len
     rw_len = g_rw_len

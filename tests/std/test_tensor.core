@@ -319,34 +319,34 @@ test "tensor AVX-512 f64 exp + packed f32 kernels & autograd MLP" {
         }
     }
 
-    x = tensor.from_f64_to_f32(tensor.rand_uniform_2d(16, 8, 5, 0.8))
-    y = tensor.zeros_f32_2d(16, 4)
-    for r in 0..16 { tensor.set2_f32(y, r, r % 4, 1.0) }
-    w1 = tensor.from_f64_to_f32(tensor.rand_uniform_2d(8, 16, 13, 0.4))
-    b1 = tensor.zeros_f32_2d(1, 16)
-    w2 = tensor.from_f64_to_f32(tensor.rand_uniform_2d(16, 4, 23, 0.4))
-    b2 = tensor.zeros_f32_2d(1, 4)
-    tensor.set_requires_grad_f32(w1, 1)
-    tensor.set_requires_grad_f32(b1, 1)
-    tensor.set_requires_grad_f32(w2, 1)
-    tensor.set_requires_grad_f32(b2, 1)
+    xf = tensor.from_f64_to_f32(tensor.rand_uniform_2d(16, 8, 5, 0.8))
+    yf = tensor.zeros_f32_2d(16, 4)
+    for r in 0..16 { tensor.set2_f32(yf, r, r % 4, 1.0) }
+    w1f = tensor.from_f64_to_f32(tensor.rand_uniform_2d(8, 16, 13, 0.4))
+    b1f = tensor.zeros_f32_2d(1, 16)
+    w2f = tensor.from_f64_to_f32(tensor.rand_uniform_2d(16, 4, 23, 0.4))
+    b2f = tensor.zeros_f32_2d(1, 4)
+    tensor.set_requires_grad_f32(w1f, 1)
+    tensor.set_requires_grad_f32(b1f, 1)
+    tensor.set_requires_grad_f32(w2f, 1)
+    tensor.set_requires_grad_f32(b2f, 1)
     am = tensor.ctx_mark()
     loss0 = 0.0
     lossN = 0.0
     for s in 0..250 {
         tensor.zero_all_grads()
         tensor.ctx_tape_reset(0)
-        h = tensor.linear_relu_f32(x, w1, b1)
-        lg = tensor.add_bias_f32(tensor.matmul_f32(h, w2), b2)
-        ls = tensor.softmax_ce_loss_f32(lg, y)
-        lv = tensor.get(ls, 0)
+        hf = tensor.linear_relu_f32(xf, w1f, b1f)
+        lgf = tensor.add_bias_f32(tensor.matmul_f32(hf, w2f), b2f)
+        lsf = tensor.softmax_ce_loss_f32(lgf, yf)
+        lv = tensor.get(lsf, 0)
         if s == 0 { loss0 = lv }
         lossN = lv
-        tensor.backward(ls)
-        tensor.sgd_step_f32(w1, 0.3)
-        tensor.sgd_step_f32(b1, 0.3)
-        tensor.sgd_step_f32(w2, 0.3)
-        tensor.sgd_step_f32(b2, 0.3)
+        tensor.backward(lsf)
+        tensor.sgd_step_f32(w1f, 0.3)
+        tensor.sgd_step_f32(b1f, 0.3)
+        tensor.sgd_step_f32(w2f, 0.3)
+        tensor.sgd_step_f32(b2f, 0.3)
         tensor.ctx_reset(am)
     }
     assert(lossN < loss0 * 0.2)
@@ -383,10 +383,10 @@ test "tensor R50 bf16/fp16, checkpoint I/O, Conv2D, LayerNorm, Dropout, GELU, Tr
     ckpt = "/tmp/strata_r50_test_ckpt.stw"
     t_f64 = tensor.rand_uniform_2d(4, 5, 77, 1.0)
     list_buf = tensor.zeros_2d(1, 4)
-    _z = __mem_st64(tensor.data_ptr(list_buf) + 0, t_f64)
-    _z = __mem_st64(tensor.data_ptr(list_buf) + 8, src)
-    _z = __mem_st64(tensor.data_ptr(list_buf) + 16, b16)
-    _z = __mem_st64(tensor.data_ptr(list_buf) + 24, f16)
+    _zt = __mem_st64(tensor.data_ptr(list_buf) + 0, t_f64)
+    _zf = __mem_st64(tensor.data_ptr(list_buf) + 8, src)
+    _zb = __mem_st64(tensor.data_ptr(list_buf) + 16, b16)
+    _zh = __mem_st64(tensor.data_ptr(list_buf) + 24, f16)
     assert(tensor.save_checkpoint(ckpt, tensor.data_ptr(list_buf), 4) == 0)
     out_buf = tensor.zeros_2d(1, 4)
     assert(tensor.load_checkpoint(ckpt, tensor.data_ptr(out_buf), 4) == 4)
@@ -461,9 +461,9 @@ test "tensor R50 bf16/fp16, checkpoint I/O, Conv2D, LayerNorm, Dropout, GELU, Tr
 
     # 4. LayerNorm (rows=2, cols=37 w/ affine), Dropout (eval identity + train mask), GELU, Causal Softmax
     lx = tensor.from_f64_to_f32(tensor.rand_uniform_2d(2, 37, 91, 2.0))
-    lg = tensor.full_f32_2d(1, 37, 1.0)
+    ln_gam = tensor.full_f32_2d(1, 37, 1.0)
     lb = tensor.zeros_f32_2d(1, 37)
-    ly = tensor.layernorm_f32(lx, lg, lb, 1.0e-5)
+    ly = tensor.layernorm_f32(lx, ln_gam, lb, 1.0e-5)
     for r in 0..2 {
         mu = 0.0
         for c in 0..37 { mu = mu + tensor.get2_f32(ly, r, c) }
@@ -516,18 +516,18 @@ test "tensor R50 bf16/fp16, checkpoint I/O, Conv2D, LayerNorm, Dropout, GELU, Tr
     tx = tensor.from_f64_to_f32(tensor.rand_uniform_2d(seq, dim, 101, 0.5))
     w_arr = tensor.zeros_2d(1, 12)
     wp = tensor.data_ptr(w_arr)
-    _z = __mem_st64(wp + 0,  tensor.full_f32_2d(1, dim, 1.0))
-    _z = __mem_st64(wp + 8,  tensor.zeros_f32_2d(1, dim))
-    _z = __mem_st64(wp + 16, tensor.from_f64_to_f32(tensor.rand_uniform_2d(dim, dim, 201, 0.2)))
-    _z = __mem_st64(wp + 24, tensor.from_f64_to_f32(tensor.rand_uniform_2d(dim, dim, 202, 0.2)))
-    _z = __mem_st64(wp + 32, tensor.from_f64_to_f32(tensor.rand_uniform_2d(dim, dim, 203, 0.2)))
-    _z = __mem_st64(wp + 40, tensor.from_f64_to_f32(tensor.rand_uniform_2d(dim, dim, 204, 0.2)))
-    _z = __mem_st64(wp + 48, tensor.full_f32_2d(1, dim, 1.0))
-    _z = __mem_st64(wp + 56, tensor.zeros_f32_2d(1, dim))
-    _z = __mem_st64(wp + 64, tensor.from_f64_to_f32(tensor.rand_uniform_2d(dim, ff, 205, 0.2)))
-    _z = __mem_st64(wp + 72, tensor.zeros_f32_2d(1, ff))
-    _z = __mem_st64(wp + 80, tensor.from_f64_to_f32(tensor.rand_uniform_2d(ff, dim, 206, 0.2)))
-    _z = __mem_st64(wp + 88, tensor.zeros_f32_2d(1, dim))
+    _zw = __mem_st64(wp + 0,  tensor.full_f32_2d(1, dim, 1.0))
+    _zw = __mem_st64(wp + 8,  tensor.zeros_f32_2d(1, dim))
+    _zw = __mem_st64(wp + 16, tensor.from_f64_to_f32(tensor.rand_uniform_2d(dim, dim, 201, 0.2)))
+    _zw = __mem_st64(wp + 24, tensor.from_f64_to_f32(tensor.rand_uniform_2d(dim, dim, 202, 0.2)))
+    _zw = __mem_st64(wp + 32, tensor.from_f64_to_f32(tensor.rand_uniform_2d(dim, dim, 203, 0.2)))
+    _zw = __mem_st64(wp + 40, tensor.from_f64_to_f32(tensor.rand_uniform_2d(dim, dim, 204, 0.2)))
+    _zw = __mem_st64(wp + 48, tensor.full_f32_2d(1, dim, 1.0))
+    _zw = __mem_st64(wp + 56, tensor.zeros_f32_2d(1, dim))
+    _zw = __mem_st64(wp + 64, tensor.from_f64_to_f32(tensor.rand_uniform_2d(dim, ff, 205, 0.2)))
+    _zw = __mem_st64(wp + 72, tensor.zeros_f32_2d(1, ff))
+    _zw = __mem_st64(wp + 80, tensor.from_f64_to_f32(tensor.rand_uniform_2d(ff, dim, 206, 0.2)))
+    _zw = __mem_st64(wp + 88, tensor.zeros_f32_2d(1, dim))
     ty1 = tensor.transformer_block_f32(tx, wp, 4, 1)
     # Modify future token (row 10) -> causal property guarantees rows 0..9 stay bit-identical!
     tx2 = tensor.from_f64_to_f32(tensor.rand_uniform_2d(seq, dim, 101, 0.5))
@@ -541,6 +541,129 @@ test "tensor R50 bf16/fp16, checkpoint I/O, Conv2D, LayerNorm, Dropout, GELU, Tr
     # Row 10 itself MUST change!
     diff10 = f64_abs(tensor.get2_f32(ty1, 10, 0) - tensor.get2_f32(ty2, 10, 0))
     assert(diff10 > 0.1)
+    tensor.ctx_destroy()
+}
+
+@tag("std")
+test "tensor R51 3-tier f32 parity (AVX-512 vs AVX2+FMA vs scalar fallback)" {
+    ctx = tensor.ctx_new(32 * 1024 * 1024)
+    assert(ctx != 0)
+    ad = tensor.rand_uniform_2d(13, 131, 41, 0.8)
+    bd = tensor.rand_uniform_2d(131, 33, 43, 0.8)
+    vd = tensor.rand_uniform_2d(1, 37, 47, 1.5)
+    lxd = tensor.rand_uniform_2d(3, 37, 53, 1.2)
+    lg_t = tensor.rand_uniform_2d(5, 19, 59, 1.5)
+    t_onehot = tensor.zeros_f32_2d(5, 19)
+    for r in 0..5 { tensor.set2_f32(t_onehot, r, (r * 3) % 19, 1.0) }
+    gam_f = tensor.full_f32_2d(1, 37, 1.25)
+    bet_f = tensor.full_f32_2d(1, 37, -0.1)
+
+    # Reference = scalar tier (mode 1)
+    tensor.set_simd_mode(1)
+    af_s = tensor.from_f64_to_f32(ad)
+    bf_s = tensor.from_f64_to_f32(bd)
+    vf_s = tensor.from_f64_to_f32(vd)
+    lxf_s = tensor.from_f64_to_f32(lxd)
+    lgf_s = tensor.from_f64_to_f32(lg_t)
+    dot_s = tensor.dot_f32(vf_s, vf_s)
+    mm_s = tensor.matmul_f32(af_s, bf_s)
+    exp_s = tensor.exp_f32(vf_s)
+    ln_s = tensor.layernorm_f32(lxf_s, gam_f, bet_f, 1.0e-5)
+    sm_s = tensor.softmax_causal_f32(lgf_s)
+    gl_s = tensor.gelu_f32(vf_s)
+    ce_s = tensor.get(tensor.softmax_ce_loss_f32(lgf_s, t_onehot), 0)
+    # 2T scalar check on small slice not triggered, run 128x128 2T under AVX2!
+    m1d = tensor.rand_uniform_2d(128, 128, 61, 0.5)
+    m2d = tensor.rand_uniform_2d(128, 128, 67, 0.5)
+
+    # Test AVX2+FMA f32 tier (mode 2: avx512=0!) and AVX-512 tier (mode 0)
+    for mode in 2..3 {
+        if mode == 2 {
+            tensor.set_simd_mode(2)
+        } else {
+            tensor.set_simd_mode(0)
+        }
+        af_t = tensor.from_f64_to_f32(ad)
+        bf_t = tensor.from_f64_to_f32(bd)
+        vf_t = tensor.from_f64_to_f32(vd)
+        back_d = tensor.to_f64(vf_t)
+        assert(approx_eq(tensor.get(back_d, 17), tensor.get_f32(vf_s, 17), 1.0e-6) == 1)
+        assert(approx_eq(tensor.dot_f32(vf_t, vf_t), dot_s, 1.0e-3) == 1)
+        mm_t = tensor.matmul_f32(af_t, bf_t)
+        for r in 0..13 {
+            for c in 0..33 {
+                assert(approx_eq(tensor.get2_f32(mm_t, r, c), tensor.get2_f32(mm_s, r, c), 2.0e-3) == 1)
+            }
+        }
+        exp_t = tensor.exp_f32(vf_t)
+        gl_t = tensor.gelu_f32(vf_t)
+        for i in 0..37 {
+            assert(approx_eq(tensor.get_f32(exp_t, i), tensor.get_f32(exp_s, i), 1.0e-4) == 1)
+            assert(approx_eq(tensor.get_f32(gl_t, i), tensor.get_f32(gl_s, i), 1.0e-4) == 1)
+        }
+        ln_t = tensor.layernorm_f32(lxf_s, gam_f, bet_f, 1.0e-5)
+        for r in 0..3 {
+            for c in 0..37 {
+                assert(approx_eq(tensor.get2_f32(ln_t, r, c), tensor.get2_f32(ln_s, r, c), 1.0e-4) == 1)
+            }
+        }
+        sm_t = tensor.softmax_causal_f32(lgf_s)
+        for r in 0..5 {
+            for c in 0..19 {
+                assert(approx_eq(tensor.get2_f32(sm_t, r, c), tensor.get2_f32(sm_s, r, c), 1.0e-5) == 1)
+            }
+        }
+        ce_t = tensor.get(tensor.softmax_ce_loss_f32(lgf_s, t_onehot), 0)
+        assert(approx_eq(ce_t, ce_s, 1.0e-4) == 1)
+
+        # Also verify 2T f32 GEMM parity between mode 2 (AVX2 6x16) and mode 0 (AVX-512 8x48)
+        if mode == 2 {
+            m1f = tensor.from_f64_to_f32(m1d)
+            m2f = tensor.from_f64_to_f32(m2d)
+            tensor.set_threads(1)
+            r1t = tensor.matmul_f32(m1f, m2f)
+            tensor.set_threads(2)
+            r2t = tensor.matmul_f32(m1f, m2f)
+            for r in 0..128 {
+                for c in 0..128 {
+                    assert(approx_eq(tensor.get2_f32(r1t, r, c), tensor.get2_f32(r2t, r, c), 1.0e-4) == 1)
+                }
+            }
+            # Full AVX2+FMA f32 autograd MLP convergence check!
+            xf2 = tensor.from_f64_to_f32(tensor.rand_uniform_2d(16, 8, 5, 0.8))
+            yf2 = tensor.zeros_f32_2d(16, 4)
+            for r in 0..16 { tensor.set2_f32(yf2, r, r % 4, 1.0) }
+            w1_2 = tensor.from_f64_to_f32(tensor.rand_uniform_2d(8, 16, 13, 0.4))
+            b1_2 = tensor.zeros_f32_2d(1, 16)
+            w2_2 = tensor.from_f64_to_f32(tensor.rand_uniform_2d(16, 4, 23, 0.4))
+            b2_2 = tensor.zeros_f32_2d(1, 4)
+            tensor.set_requires_grad_f32(w1_2, 1)
+            tensor.set_requires_grad_f32(b1_2, 1)
+            tensor.set_requires_grad_f32(w2_2, 1)
+            tensor.set_requires_grad_f32(b2_2, 1)
+            mk2 = tensor.ctx_mark()
+            l0_2 = 0.0
+            ln_2 = 0.0
+            for s in 0..120 {
+                tensor.zero_all_grads()
+                tensor.ctx_tape_reset(0)
+                h2 = tensor.linear_relu_f32(xf2, w1_2, b1_2)
+                lg2 = tensor.add_bias_f32(tensor.matmul_f32(h2, w2_2), b2_2)
+                ls2 = tensor.softmax_ce_loss_f32(lg2, yf2)
+                lv2 = tensor.get(ls2, 0)
+                if s == 0 { l0_2 = lv2 }
+                ln_2 = lv2
+                tensor.backward(ls2)
+                tensor.sgd_step_f32(w1_2, 0.3)
+                tensor.sgd_step_f32(b1_2, 0.3)
+                tensor.sgd_step_f32(w2_2, 0.3)
+                tensor.sgd_step_f32(b2_2, 0.3)
+                tensor.ctx_reset(mk2)
+            }
+            assert(ln_2 < l0_2 * 0.35)
+        }
+    }
+    tensor.set_simd_mode(0)
     tensor.ctx_destroy()
 }
 

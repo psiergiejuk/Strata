@@ -1,0 +1,743 @@
+//! std.vulkan — Pure-Strata in-process Vulkan 1.x compute runtime.
+//!
+//! Calls `libvulkan.so.1` directly in-process via `stratac --vulkan` (`PT_INTERP` +
+//! `DT_NEEDED: libc.so.6` + opt-in `__dl_open`/`__dl_sym`/`__ccall_arr`).
+//! Zero C wrapper, zero vulkan.h, zero glslc, zero Python, zero helper daemon.
+//! Shaders are emitted at runtime as valid SPIR-V 1.3 by `std.spirv`.
+//!
+//! Device selection priority:
+//!   DISCRETE_GPU (2) > INTEGRATED_GPU (1) > VIRTUAL_GPU (3) > CPU / Lavapipe (4).
+//! When compiled without `--vulkan` or when `libvulkan.so.1` / ICD is absent,
+//! `init()` returns 0 cleanly so callers can fall back to AVX-512 / AVX2+FMA CPU.
+
+import std.sys
+import std.spirv
+
+# Function pointer slots (32 x 8 = 256 bytes)
+buf _vk_fn[256]
+# Runtime handles/state (32 x 8 = 256 bytes)
+#   0=ready, 8=dl_handle, 16=instance, 24=phys_dev, 32=device, 40=queue,
+#   48=qfam_idx, 56=dev_type, 64=cmd_pool, 72=cmd_buf, 80=fence,
+#   88=desc_set_layout, 96=pipe_layout, 104=desc_pool, 112=desc_set,
+#   120=mem_host_idx
+buf _vk_st[256]
+# Device name buffer
+buf _vk_name[264]
+# Cached compute pipelines (8 x 8 = 64 bytes: 0..6=ewise ops, 7=matmul_f32)
+buf _vk_pipes[64]
+# Cached shader modules (8 x 8 = 64 bytes)
+buf _vk_smods[64]
+# Scratch buffers for C structs, strings, and __ccall_arr args
+buf _vk_args[128]
+buf _vk_str[128]
+buf _vk_tmp[1088]
+buf _vk_memprops[560]
+buf _vk_spv[8192]
+buf _vk_out[32]
+buf _vk_bufinfo[96]
+buf _vk_writes[256]
+
+fn _p(b: []u8) -> i64 { return sys.slice_ptr(b) }
+fn _fp() -> i64 { s = _vk_fn[0..256]; return sys.slice_ptr(s) }
+fn _sp() -> i64 { s = _vk_st[0..256]; return sys.slice_ptr(s) }
+fn _ap() -> i64 { s = _vk_args[0..128]; return sys.slice_ptr(s) }
+fn _tp() -> i64 { s = _vk_tmp[0..1088]; return sys.slice_ptr(s) }
+fn _op() -> i64 { s = _vk_out[0..32]; return sys.slice_ptr(s) }
+fn _np() -> i64 { s = _vk_name[0..264]; return sys.slice_ptr(s) }
+fn _pp() -> i64 { s = _vk_pipes[0..64]; return sys.slice_ptr(s) }
+fn _mp() -> i64 { s = _vk_smods[0..64]; return sys.slice_ptr(s) }
+
+fn _ld(base: i64, off: i64) -> i64 { return __mem_ld64(base + off) }
+fn _st(base: i64, off: i64, v: i64) -> i64 { return __mem_st64(base + off, v) }
+
+fn _wr_u8(ptr: i64, idx: i64, val: i64) -> i64 {
+    addr = ptr + idx
+    base = addr & -8
+    sh = (addr & 7) * 8
+    mask = 0xFF << sh
+    cur = __mem_ld64(base)
+    nxt = (cur & (0 - 1 - mask)) | ((val & 0xFF) << sh)
+    return __mem_st64(base, nxt)
+}
+
+fn _rd_u8(ptr: i64, idx: i64) -> i64 {
+    addr = ptr + idx
+    base = addr & -8
+    sh = (addr & 7) * 8
+    return (__mem_ld64(base) >> sh) & 0xFF
+}
+
+fn _wr_u32(ptr: i64, idx: i64, val: i64) -> i64 {
+    addr = ptr + idx * 4
+    base = addr & -8
+    sh = (addr & 7) * 8
+    mask = 0xFFFFFFFF << sh
+    cur = __mem_ld64(base)
+    nxt = (cur & (0 - 1 - mask)) | ((val & 0xFFFFFFFF) << sh)
+    return __mem_st64(base, nxt)
+}
+
+fn _rd_u32(ptr: i64, idx: i64) -> i64 {
+    addr = ptr + idx * 4
+    base = addr & -8
+    sh = (addr & 7) * 8
+    return (__mem_ld64(base) >> sh) & 0xFFFFFFFF
+}
+
+fn _zero_bytes(ptr: i64, nbytes: i64) -> i64 {
+    qw = nbytes / 8
+    for i in 0..qw { _z = __mem_st64(ptr + i * 8, 0) }
+    for i in (qw * 8)..nbytes { _z = _wr_u8(ptr, i, 0) }
+    return 0
+}
+
+fn _copy_bytes(dst: i64, src: i64, nbytes: i64) -> i64 {
+    qw = nbytes / 8
+    for i in 0..qw {
+        off = i * 8
+        _z = __mem_st64(dst + off, __mem_ld64(src + off))
+    }
+    for i in (qw * 8)..nbytes {
+        _z = _wr_u8(dst, i, _rd_u8(src, i))
+    }
+    return 0
+}
+
+fn _cstr(s: []u8) -> i64 {
+    sl = _vk_str[0..128]
+    p = sys.slice_ptr(sl)
+    n = s.len
+    if n > 127 { n = 127 }
+    for i in 0..n { _z = _wr_u8(p, i, s[i]) }
+    _z = _wr_u8(p, n, 0)
+    return p
+}
+
+fn _sym(h: i64, slot: i64, name: []u8) -> i64 {
+    p = __dl_sym(h, _cstr(name))
+    _z = _st(_fp(), slot * 8, p)
+    return p
+}
+
+fn _call1(slot: i64, a0: i64) -> i64 {
+    ap = _ap()
+    _z = _st(ap, 0, a0)
+    return __ccall_arr(_ld(_fp(), slot * 8), ap, 1)
+}
+fn _call2(slot: i64, a0: i64, a1: i64) -> i64 {
+    ap = _ap()
+    _z = _st(ap, 0, a0); _z = _st(ap, 8, a1)
+    return __ccall_arr(_ld(_fp(), slot * 8), ap, 2)
+}
+fn _call3(slot: i64, a0: i64, a1: i64, a2: i64) -> i64 {
+    ap = _ap()
+    _z = _st(ap, 0, a0); _z = _st(ap, 8, a1); _z = _st(ap, 16, a2)
+    return __ccall_arr(_ld(_fp(), slot * 8), ap, 3)
+}
+fn _call4(slot: i64, a0: i64, a1: i64, a2: i64, a3: i64) -> i64 {
+    ap = _ap()
+    _z = _st(ap, 0, a0); _z = _st(ap, 8, a1); _z = _st(ap, 16, a2); _z = _st(ap, 24, a3)
+    return __ccall_arr(_ld(_fp(), slot * 8), ap, 4)
+}
+fn _call5(slot: i64, a0: i64, a1: i64, a2: i64, a3: i64, a4: i64) -> i64 {
+    ap = _ap()
+    _z = _st(ap, 0, a0); _z = _st(ap, 8, a1); _z = _st(ap, 16, a2); _z = _st(ap, 24, a3); _z = _st(ap, 32, a4)
+    return __ccall_arr(_ld(_fp(), slot * 8), ap, 5)
+}
+fn _call6(slot: i64, a0: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64) -> i64 {
+    ap = _ap()
+    _z = _st(ap, 0, a0); _z = _st(ap, 8, a1); _z = _st(ap, 16, a2); _z = _st(ap, 24, a3); _z = _st(ap, 32, a4); _z = _st(ap, 40, a5)
+    return __ccall_arr(_ld(_fp(), slot * 8), ap, 6)
+}
+fn _call8(slot: i64, a0: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64, a7: i64) -> i64 {
+    ap = _ap()
+    _z = _st(ap, 0, a0); _z = _st(ap, 8, a1); _z = _st(ap, 16, a2); _z = _st(ap, 24, a3)
+    _z = _st(ap, 32, a4); _z = _st(ap, 40, a5); _z = _st(ap, 48, a6); _z = _st(ap, 56, a7)
+    return __ccall_arr(_ld(_fp(), slot * 8), ap, 8)
+}
+
+# Function slot indices
+const _FN_CI = 0          # vkCreateInstance
+const _FN_DI = 1          # vkDestroyInstance
+const _FN_EPD = 2         # vkEnumeratePhysicalDevices
+const _FN_GPDP = 3        # vkGetPhysicalDeviceProperties
+const _FN_GPDQFP = 4      # vkGetPhysicalDeviceQueueFamilyProperties
+const _FN_GPDMP = 5       # vkGetPhysicalDeviceMemoryProperties
+const _FN_CD = 6          # vkCreateDevice
+const _FN_DD = 7          # vkDestroyDevice
+const _FN_GDQ = 8         # vkGetDeviceQueue
+const _FN_CB = 9          # vkCreateBuffer
+const _FN_DB = 10         # vkDestroyBuffer
+const _FN_GBMR = 11       # vkGetBufferMemoryRequirements
+const _FN_AM = 12         # vkAllocateMemory
+const _FN_FM = 13         # vkFreeMemory
+const _FN_BBM = 14        # vkBindBufferMemory
+const _FN_MM = 15         # vkMapMemory
+const _FN_UM = 16         # vkUnmapMemory
+const _FN_CSM = 17        # vkCreateShaderModule
+const _FN_DSM = 18        # vkDestroyShaderModule
+const _FN_CDSL = 19       # vkCreateDescriptorSetLayout
+const _FN_DDSL = 20       # vkDestroyDescriptorSetLayout
+const _FN_CPL = 21        # vkCreatePipelineLayout
+const _FN_DPL = 22        # vkDestroyPipelineLayout
+const _FN_CCP = 23        # vkCreateComputePipelines
+const _FN_DP = 24         # vkDestroyPipeline
+const _FN_CDP = 25        # vkCreateDescriptorPool
+const _FN_DDP = 26        # vkDestroyDescriptorPool
+const _FN_ADS = 27        # vkAllocateDescriptorSets
+const _FN_UDS = 28        # vkUpdateDescriptorSets
+const _FN_CCPL = 29       # vkCreateCommandPool
+const _FN_DCPL = 30       # vkDestroyCommandPool
+const _FN_ACB = 31        # vkAllocateCommandBuffers
+
+# Second table for remaining slots (slots 0..11)
+buf _vk_fn2[128]
+fn _fp2() -> i64 { s = _vk_fn2[0..128]; return sys.slice_ptr(s) }
+fn _sym2(h: i64, slot: i64, name: []u8) -> i64 {
+    p = __dl_sym(h, _cstr(name))
+    _z = _st(_fp2(), slot * 8, p)
+    return p
+}
+fn _call_f2(slot: i64, nargs: i64) -> i64 {
+    return __ccall_arr(_ld(_fp2(), slot * 8), _ap(), nargs)
+}
+const _F2_BCB = 0         # vkBeginCommandBuffer
+const _F2_ECB = 1         # vkEndCommandBuffer
+const _F2_RCB = 2         # vkResetCommandBuffer
+const _F2_CBP = 3         # vkCmdBindPipeline
+const _F2_CBDS = 4        # vkCmdBindDescriptorSets
+const _F2_CPC = 5         # vkCmdPushConstants
+const _F2_CD = 6          # vkCmdDispatch
+const _F2_CF = 7          # vkCreateFence
+const _F2_DF = 8          # vkDestroyFence
+const _F2_RF = 9          # vkResetFences
+const _F2_WFF = 10        # vkWaitForFences
+const _F2_QS = 11         # vkQueueSubmit
+
+fn _dev_priority(dtype: i64) -> i64 {
+    if dtype == 2 { return 4 } # DISCRETE_GPU
+    if dtype == 1 { return 3 } # INTEGRATED_GPU
+    if dtype == 3 { return 2 } # VIRTUAL_GPU
+    if dtype == 4 { return 1 } # CPU (Lavapipe)
+    return 0
+}
+
+fn _find_host_mem_type(type_bits: i64) -> i64 {
+    msl = _vk_memprops[0..560]
+    mp = sys.slice_ptr(msl)
+    cnt = _rd_u32(mp, 0)
+    # Require HOST_VISIBLE (0x2) | HOST_COHERENT (0x4) = 0x6
+    for i in 0..cnt {
+        if ((type_bits >> i) & 1) != 0 {
+            flags = _rd_u32(mp, 1 + i * 2)
+            if (flags & 6) == 6 { return i }
+        }
+    }
+    return -1
+}
+
+fn _create_pipeline(slot: i64, spv_ptr: i64, spv_bytes: i64) -> i64 {
+    dev = _ld(_sp(), 32)
+    tp = _tp()
+    op = _op()
+    # VkShaderModuleCreateInfo (40B)
+    _zero_bytes(tp, 48)
+    _z = _wr_u32(tp, 0, 16)
+    _z = _st(tp, 24, spv_bytes)
+    _z = _st(tp, 32, spv_ptr)
+    if (_call4(_FN_CSM, dev, tp, 0, op) & 0xFFFFFFFF) != 0 { return -1 }
+    smod = _ld(op, 0)
+    _z = _st(_mp(), slot * 8, smod)
+
+    # VkComputePipelineCreateInfo (96B)
+    _zero_bytes(tp, 96)
+    _z = _wr_u32(tp, 0, 28)   # sType
+    _z = _wr_u32(tp, 6, 18)   # stage.sType (offset 24)
+    _z = _wr_u32(tp, 11, 32)  # stage.stage = VK_SHADER_STAGE_COMPUTE_BIT (offset 44)
+    _z = _st(tp, 48, smod)    # stage.module
+    _z = _st(tp, 56, _cstr("main"))
+    _z = _st(tp, 72, _ld(_sp(), 96)) # layout
+    _z = _wr_u32(tp, 22, -1)  # basePipelineIndex = -1 (offset 88)
+    if (_call6(_FN_CCP, dev, 0, 1, tp, 0, op) & 0xFFFFFFFF) != 0 { return -1 }
+    _z = _st(_pp(), slot * 8, _ld(op, 0))
+    return 0
+}
+
+fn available() -> i64 { return _ld(_sp(), 0) }
+fn device_type() -> i64 { return _ld(_sp(), 56) }
+
+fn device_name(dst_ptr: i64, max_len: i64) -> i64 {
+    if available() == 0 { return 0 }
+    np = _np()
+    n = 0
+    loop n < max_len - 1 and n < 255 and _rd_u8(np, n) != 0 {
+        _z = _wr_u8(dst_ptr, n, _rd_u8(np, n))
+        n = n + 1
+    }
+    _z = _wr_u8(dst_ptr, n, 0)
+    return n
+}
+
+fn init() -> i64 {
+    if available() != 0 { return 1 }
+    h = __dl_open(_cstr("libvulkan.so.1"), 2)
+    if h == 0 { return 0 }
+    _z = _st(_sp(), 8, h)
+
+    ok = 1
+    if _sym(h, _FN_CI, "vkCreateInstance") == 0 { ok = 0 }
+    if _sym(h, _FN_DI, "vkDestroyInstance") == 0 { ok = 0 }
+    if _sym(h, _FN_EPD, "vkEnumeratePhysicalDevices") == 0 { ok = 0 }
+    if _sym(h, _FN_GPDP, "vkGetPhysicalDeviceProperties") == 0 { ok = 0 }
+    if _sym(h, _FN_GPDQFP, "vkGetPhysicalDeviceQueueFamilyProperties") == 0 { ok = 0 }
+    if _sym(h, _FN_GPDMP, "vkGetPhysicalDeviceMemoryProperties") == 0 { ok = 0 }
+    if _sym(h, _FN_CD, "vkCreateDevice") == 0 { ok = 0 }
+    if _sym(h, _FN_DD, "vkDestroyDevice") == 0 { ok = 0 }
+    if _sym(h, _FN_GDQ, "vkGetDeviceQueue") == 0 { ok = 0 }
+    if _sym(h, _FN_CB, "vkCreateBuffer") == 0 { ok = 0 }
+    if _sym(h, _FN_DB, "vkDestroyBuffer") == 0 { ok = 0 }
+    if _sym(h, _FN_GBMR, "vkGetBufferMemoryRequirements") == 0 { ok = 0 }
+    if _sym(h, _FN_AM, "vkAllocateMemory") == 0 { ok = 0 }
+    if _sym(h, _FN_FM, "vkFreeMemory") == 0 { ok = 0 }
+    if _sym(h, _FN_BBM, "vkBindBufferMemory") == 0 { ok = 0 }
+    if _sym(h, _FN_MM, "vkMapMemory") == 0 { ok = 0 }
+    if _sym(h, _FN_UM, "vkUnmapMemory") == 0 { ok = 0 }
+    if _sym(h, _FN_CSM, "vkCreateShaderModule") == 0 { ok = 0 }
+    if _sym(h, _FN_DSM, "vkDestroyShaderModule") == 0 { ok = 0 }
+    if _sym(h, _FN_CDSL, "vkCreateDescriptorSetLayout") == 0 { ok = 0 }
+    if _sym(h, _FN_DDSL, "vkDestroyDescriptorSetLayout") == 0 { ok = 0 }
+    if _sym(h, _FN_CPL, "vkCreatePipelineLayout") == 0 { ok = 0 }
+    if _sym(h, _FN_DPL, "vkDestroyPipelineLayout") == 0 { ok = 0 }
+    if _sym(h, _FN_CCP, "vkCreateComputePipelines") == 0 { ok = 0 }
+    if _sym(h, _FN_DP, "vkDestroyPipeline") == 0 { ok = 0 }
+    if _sym(h, _FN_CDP, "vkCreateDescriptorPool") == 0 { ok = 0 }
+    if _sym(h, _FN_DDP, "vkDestroyDescriptorPool") == 0 { ok = 0 }
+    if _sym(h, _FN_ADS, "vkAllocateDescriptorSets") == 0 { ok = 0 }
+    if _sym(h, _FN_UDS, "vkUpdateDescriptorSets") == 0 { ok = 0 }
+    if _sym(h, _FN_CCPL, "vkCreateCommandPool") == 0 { ok = 0 }
+    if _sym(h, _FN_DCPL, "vkDestroyCommandPool") == 0 { ok = 0 }
+    if _sym(h, _FN_ACB, "vkAllocateCommandBuffers") == 0 { ok = 0 }
+    if _sym2(h, _F2_BCB, "vkBeginCommandBuffer") == 0 { ok = 0 }
+    if _sym2(h, _F2_ECB, "vkEndCommandBuffer") == 0 { ok = 0 }
+    if _sym2(h, _F2_RCB, "vkResetCommandBuffer") == 0 { ok = 0 }
+    if _sym2(h, _F2_CBP, "vkCmdBindPipeline") == 0 { ok = 0 }
+    if _sym2(h, _F2_CBDS, "vkCmdBindDescriptorSets") == 0 { ok = 0 }
+    if _sym2(h, _F2_CPC, "vkCmdPushConstants") == 0 { ok = 0 }
+    if _sym2(h, _F2_CD, "vkCmdDispatch") == 0 { ok = 0 }
+    if _sym2(h, _F2_CF, "vkCreateFence") == 0 { ok = 0 }
+    if _sym2(h, _F2_DF, "vkDestroyFence") == 0 { ok = 0 }
+    if _sym2(h, _F2_RF, "vkResetFences") == 0 { ok = 0 }
+    if _sym2(h, _F2_WFF, "vkWaitForFences") == 0 { ok = 0 }
+    if _sym2(h, _F2_QS, "vkQueueSubmit") == 0 { ok = 0 }
+    if ok == 0 {
+        _z = __dl_close(h)
+        return 0
+    }
+
+    # VkApplicationInfo (at tp+128) + VkInstanceCreateInfo (at tp+0)
+    tp = _tp()
+    op = _op()
+    _zero_bytes(tp, 192)
+    _z = _wr_u32(tp + 128, 0, 0) # APPLICATION_INFO
+    _z = _st(tp + 128, 16, _cstr("strata"))
+    _z = _wr_u32(tp + 128, 6, 1)
+    _z = _st(tp + 128, 32, _cstr("strata"))
+    _z = _wr_u32(tp + 128, 10, 1)
+    _z = _wr_u32(tp + 128, 12, 0x00401000) # Vulkan 1.1
+    _z = _wr_u32(tp, 0, 1) # INSTANCE_CREATE_INFO
+    _z = _st(tp, 24, tp + 128)
+    if (_call3(_FN_CI, tp, 0, op) & 0xFFFFFFFF) != 0 { return 0 }
+    inst = _ld(op, 0)
+    _z = _st(_sp(), 16, inst)
+
+    # Enumerate physical devices (up to 8)
+    _z = _wr_u32(op, 0, 0)
+    if (_call3(_FN_EPD, inst, op, 0) & 0xFFFFFFFF) != 0 { return 0 }
+    dcnt = _rd_u32(op, 0)
+    if dcnt <= 0 { return 0 }
+    if dcnt > 8 { dcnt = 8 }
+    _z = _wr_u32(op, 0, dcnt)
+    # Use _vk_writes (256B) temporarily to hold up to 8 VkPhysicalDevice handles
+    wsl = _vk_writes[0..256]
+    devs = sys.slice_ptr(wsl)
+    if (_call3(_FN_EPD, inst, op, devs) & 0xFFFFFFFF) != 0 { return 0 }
+
+    best_prio = -1
+    best_dev = 0
+    best_type = 0
+    best_qfam = -1
+    for i in 0..dcnt {
+        pd = _ld(devs, i * 8)
+        _zero_bytes(tp, 1024)
+        _z = _call2(_FN_GPDP, pd, tp)
+        dt = _rd_u32(tp, 4) # deviceType at byte 16
+        prio = _dev_priority(dt)
+        if prio > best_prio {
+            # Find compute queue family (queueFlags & 2 != 0)
+            _z = _wr_u32(op, 0, 0)
+            _z = _call3(_FN_GPDQFP, pd, op, 0)
+            qc = _rd_u32(op, 0)
+            if qc > 16 { qc = 16 }
+            _z = _wr_u32(op, 0, qc)
+            _zero_bytes(tp, 384)
+            _z = _call3(_FN_GPDQFP, pd, op, tp)
+            qfound = -1
+            for q in 0..qc {
+                if qfound < 0 and (_rd_u32(tp, q * 6) & 2) != 0 {
+                    qfound = q
+                }
+            }
+            if qfound >= 0 {
+                best_prio = prio
+                best_dev = pd
+                best_type = dt
+                best_qfam = qfound
+            }
+        }
+    }
+    if best_dev == 0 { return 0 }
+    _z = _st(_sp(), 24, best_dev)
+    _z = _st(_sp(), 56, best_type)
+    _z = _st(_sp(), 48, best_qfam)
+
+    # Save device name & memory properties
+    _zero_bytes(tp, 1024)
+    _z = _call2(_FN_GPDP, best_dev, tp)
+    _copy_bytes(_np(), tp + 20, 256)
+    msl = _vk_memprops[0..560]
+    _z = _call2(_FN_GPDMP, best_dev, sys.slice_ptr(msl))
+
+    # Create logical device (VkDeviceQueueCreateInfo at tp+80, priority float 1.0 at tp+128)
+    _zero_bytes(tp, 160)
+    _z = _wr_u32(tp + 128, 0, 0x3F800000) # 1.0f
+    _z = _wr_u32(tp + 80, 0, 2)           # DEVICE_QUEUE_CREATE_INFO
+    _z = _wr_u32(tp + 80, 5, best_qfam)   # offset 20
+    _z = _wr_u32(tp + 80, 6, 1)           # offset 24
+    _z = _st(tp + 80, 32, tp + 128)
+    _z = _wr_u32(tp, 0, 3)                # DEVICE_CREATE_INFO
+    _z = _wr_u32(tp, 5, 1)                # queueCreateInfoCount at 20
+    _z = _st(tp, 24, tp + 80)
+    if (_call4(_FN_CD, best_dev, tp, 0, op) & 0xFFFFFFFF) != 0 { return 0 }
+    dev = _ld(op, 0)
+    _z = _st(_sp(), 32, dev)
+    _z = _call4(_FN_GDQ, dev, best_qfam, 0, op)
+    _z = _st(_sp(), 40, _ld(op, 0))
+
+    # CommandPool + CommandBuffer + Fence
+    _zero_bytes(tp, 64)
+    _z = _wr_u32(tp, 0, 39)
+    _z = _wr_u32(tp, 4, 2) # RESET_COMMAND_BUFFER_BIT
+    _z = _wr_u32(tp, 5, best_qfam)
+    if (_call4(_FN_CCPL, dev, tp, 0, op) & 0xFFFFFFFF) != 0 { return 0 }
+    cpool = _ld(op, 0)
+    _z = _st(_sp(), 64, cpool)
+
+    _zero_bytes(tp, 48)
+    _z = _wr_u32(tp, 0, 40)
+    _z = _st(tp, 16, cpool)
+    _z = _wr_u32(tp, 6, 0) # PRIMARY
+    _z = _wr_u32(tp, 7, 1)
+    if (_call3(_FN_ACB, dev, tp, op) & 0xFFFFFFFF) != 0 { return 0 }
+    _z = _st(_sp(), 72, _ld(op, 0))
+
+    _zero_bytes(tp, 32)
+    _z = _wr_u32(tp, 0, 8)
+    ap = _ap()
+    _z = _st(ap, 0, dev); _z = _st(ap, 8, tp); _z = _st(ap, 16, 0); _z = _st(ap, 24, op)
+    if (_call_f2(_F2_CF, 4) & 0xFFFFFFFF) != 0 { return 0 }
+    _z = _st(_sp(), 80, _ld(op, 0))
+
+    # DescriptorSetLayout: 3 storage buffers (bindings 0, 1, 2)
+    _zero_bytes(tp, 128)
+    for b in 0..3 {
+        off = 40 + b * 24
+        _z = _wr_u32(tp + off, 0, b)   # binding
+        _z = _wr_u32(tp + off, 1, 7)   # STORAGE_BUFFER
+        _z = _wr_u32(tp + off, 2, 1)   # descriptorCount
+        _z = _wr_u32(tp + off, 3, 32)  # COMPUTE_BIT
+    }
+    _z = _wr_u32(tp, 0, 32)
+    _z = _wr_u32(tp, 5, 3)
+    _z = _st(tp, 24, tp + 40)
+    if (_call4(_FN_CDSL, dev, tp, 0, op) & 0xFFFFFFFF) != 0 { return 0 }
+    dsl = _ld(op, 0)
+    _z = _st(_sp(), 88, dsl)
+
+    # PipelineLayout: 1 desc set layout + 12-byte push constant range (COMPUTE)
+    _zero_bytes(tp, 128)
+    _z = _st(tp + 64, 0, dsl)
+    _z = _wr_u32(tp + 80, 0, 32) # COMPUTE_BIT
+    _z = _wr_u32(tp + 80, 1, 0)  # offset
+    _z = _wr_u32(tp + 80, 2, 12) # size = 12 bytes
+    _z = _wr_u32(tp, 0, 30)
+    _z = _wr_u32(tp, 5, 1)
+    _z = _st(tp, 24, tp + 64)
+    _z = _wr_u32(tp, 8, 1) # pushConstantRangeCount at 32
+    _z = _st(tp, 40, tp + 80)
+    if (_call4(_FN_CPL, dev, tp, 0, op) & 0xFFFFFFFF) != 0 { return 0 }
+    _z = _st(_sp(), 96, _ld(op, 0))
+
+    # DescriptorPool (1 set, 3 storage buffers) + DescriptorSet
+    _zero_bytes(tp, 80)
+    _z = _wr_u32(tp + 48, 0, 7) # STORAGE_BUFFER
+    _z = _wr_u32(tp + 48, 1, 3)
+    _z = _wr_u32(tp, 0, 33)
+    _z = _wr_u32(tp, 5, 1)
+    _z = _wr_u32(tp, 6, 1)
+    _z = _st(tp, 32, tp + 48)
+    if (_call4(_FN_CDP, dev, tp, 0, op) & 0xFFFFFFFF) != 0 { return 0 }
+    dpool = _ld(op, 0)
+    _z = _st(_sp(), 104, dpool)
+
+    _zero_bytes(tp, 64)
+    _z = _st(tp + 48, 0, dsl)
+    _z = _wr_u32(tp, 0, 34)
+    _z = _st(tp, 16, dpool)
+    _z = _wr_u32(tp, 6, 1)
+    _z = _st(tp, 32, tp + 48)
+    if (_call3(_FN_ADS, dev, tp, op) & 0xFFFFFFFF) != 0 { return 0 }
+    _z = _st(_sp(), 112, _ld(op, 0))
+
+    # Compile all SPIR-V 1.3 shaders straight into VkPipeline cache!
+    spv_sl = _vk_spv[0..8192]
+    spv_p = sys.slice_ptr(spv_sl)
+    for sop in 0..7 {
+        nb = spirv.emit_ewise_f32(spv_p, sop)
+        if _create_pipeline(sop, spv_p, nb) != 0 { return 0 }
+    }
+    mm_nb = spirv.emit_matmul_f32(spv_p)
+    if _create_pipeline(7, spv_p, mm_nb) != 0 { return 0 }
+
+    _z = _st(_sp(), 0, 1)
+    return 1
+}
+
+fn _alloc_buf(nbytes: i64, out_buf_off: i64, out_mem_off: i64) -> i64 {
+    dev = _ld(_sp(), 32)
+    tp = _tp()
+    op = _op()
+    sz = nbytes
+    if sz < 4 { sz = 4 }
+    _zero_bytes(tp, 64)
+    _z = _wr_u32(tp, 0, 12)  # BUFFER_CREATE_INFO
+    _z = _st(tp, 24, sz)
+    _z = _wr_u32(tp, 8, 128) # STORAGE_BUFFER_BIT = 0x80
+    if (_call4(_FN_CB, dev, tp, 0, op) & 0xFFFFFFFF) != 0 { return -1 }
+    bf = _ld(op, 0)
+    _z = _st(tp + 512, out_buf_off, bf)
+
+    _zero_bytes(tp, 32)
+    _z = _call3(_FN_GBMR, dev, bf, tp)
+    req_sz = _ld(tp, 0)
+    type_bits = _rd_u32(tp, 4)
+    m_idx = _find_host_mem_type(type_bits)
+    if m_idx < 0 { return -1 }
+
+    _zero_bytes(tp, 32)
+    _z = _wr_u32(tp, 0, 5) # MEMORY_ALLOCATE_INFO
+    _z = _st(tp, 16, req_sz)
+    _z = _wr_u32(tp, 6, m_idx)
+    if (_call4(_FN_AM, dev, tp, 0, op) & 0xFFFFFFFF) != 0 { return -1 }
+    mem = _ld(op, 0)
+    _z = _st(tp + 512, out_mem_off, mem)
+    if (_call4(_FN_BBM, dev, bf, mem, 0) & 0xFFFFFFFF) != 0 { return -1 }
+    return 0
+}
+
+fn _upload(mem: i64, src_ptr: i64, nbytes: i64) -> i64 {
+    if src_ptr == 0 or nbytes <= 0 { return 0 }
+    dev = _ld(_sp(), 32)
+    op = _op()
+    if (_call6(_FN_MM, dev, mem, 0, nbytes, 0, op) & 0xFFFFFFFF) != 0 { return -1 }
+    mp = _ld(op, 0)
+    _copy_bytes(mp, src_ptr, nbytes)
+    _z = _call2(_FN_UM, dev, mem)
+    return 0
+}
+
+fn _download(mem: i64, dst_ptr: i64, nbytes: i64) -> i64 {
+    if dst_ptr == 0 or nbytes <= 0 { return 0 }
+    dev = _ld(_sp(), 32)
+    op = _op()
+    if (_call6(_FN_MM, dev, mem, 0, nbytes, 0, op) & 0xFFFFFFFF) != 0 { return -1 }
+    mp = _ld(op, 0)
+    _copy_bytes(dst_ptr, mp, nbytes)
+    _z = _call2(_FN_UM, dev, mem)
+    return 0
+}
+
+fn _dispatch(pipe_slot: i64, bA: i64, bB: i64, bC: i64, szA: i64, szB: i64, szC: i64, pc_ptr: i64, pc_sz: i64, gx: i64, gy: i64) -> i64 {
+    dev = _ld(_sp(), 32)
+    dset = _ld(_sp(), 112)
+    playout = _ld(_sp(), 96)
+    cb = _ld(_sp(), 72)
+    fence = _ld(_sp(), 80)
+    q = _ld(_sp(), 40)
+    pipe = _ld(_pp(), pipe_slot * 8)
+
+    # Update descriptor set (3 storage buffers)
+    bisl = _vk_bufinfo[0..96]
+    bi = sys.slice_ptr(bisl)
+    _z = _st(bi, 0, bA);  _z = _st(bi, 8, 0);  _z = _st(bi, 16, szA)
+    _z = _st(bi, 24, bB); _z = _st(bi, 32, 0); _z = _st(bi, 40, szB)
+    _z = _st(bi, 48, bC); _z = _st(bi, 56, 0); _z = _st(bi, 64, szC)
+
+    wsl = _vk_writes[0..256]
+    wr = sys.slice_ptr(wsl)
+    _zero_bytes(wr, 192)
+    for k in 0..3 {
+        off = k * 64
+        _z = _wr_u32(wr + off, 0, 35) # WRITE_DESCRIPTOR_SET
+        _z = _st(wr + off, 16, dset)
+        _z = _wr_u32(wr + off, 6, k)  # dstBinding at 24
+        _z = _wr_u32(wr + off, 8, 1)  # descriptorCount at 32
+        _z = _wr_u32(wr + off, 9, 7)  # STORAGE_BUFFER at 36
+        _z = _st(wr + off, 48, bi + k * 24)
+    }
+    _z = _call5(_FN_UDS, dev, 3, wr, 0, 0)
+
+    # Record & submit command buffer
+    tp = _tp()
+    ap = _ap()
+    _z = _st(ap, 0, cb); _z = _st(ap, 8, 0)
+    _z = _call_f2(_F2_RCB, 2)
+
+    _zero_bytes(tp, 32)
+    _z = _wr_u32(tp, 0, 42) # COMMAND_BUFFER_BEGIN_INFO
+    _z = _wr_u32(tp, 4, 1)  # ONE_TIME_SUBMIT
+    _z = _st(ap, 0, cb); _z = _st(ap, 8, tp)
+    if (_call_f2(_F2_BCB, 2) & 0xFFFFFFFF) != 0 { return -1 }
+
+    _z = _st(ap, 0, cb); _z = _st(ap, 8, 1); _z = _st(ap, 16, pipe) # COMPUTE = 1
+    _z = _call_f2(_F2_CBP, 3)
+
+    _z = _st(tp, 0, dset)
+    _z = _st(ap, 0, cb); _z = _st(ap, 8, 1); _z = _st(ap, 16, playout)
+    _z = _st(ap, 24, 0); _z = _st(ap, 32, 1); _z = _st(ap, 40, tp)
+    _z = _st(ap, 48, 0); _z = _st(ap, 56, 0)
+    _z = _call_f2(_F2_CBDS, 8)
+
+    _z = _st(ap, 0, cb); _z = _st(ap, 8, playout); _z = _st(ap, 16, 32)
+    _z = _st(ap, 24, 0); _z = _st(ap, 32, pc_sz); _z = _st(ap, 40, pc_ptr)
+    _z = _call_f2(_F2_CPC, 6)
+
+    _z = _st(ap, 0, cb); _z = _st(ap, 8, gx); _z = _st(ap, 16, gy); _z = _st(ap, 24, 1)
+    _z = _call_f2(_F2_CD, 4)
+
+    _z = _st(ap, 0, cb)
+    if (_call_f2(_F2_ECB, 1) & 0xFFFFFFFF) != 0 { return -1 }
+
+    _z = _st(tp + 128, 0, fence)
+    _z = _st(ap, 0, dev); _z = _st(ap, 8, 1); _z = _st(ap, 16, tp + 128)
+    _z = _call_f2(_F2_RF, 3)
+
+    _zero_bytes(tp, 72)
+    _z = _wr_u32(tp, 0, 4) # SUBMIT_INFO
+    _z = _wr_u32(tp, 10, 1)
+    _z = _st(tp + 80, 0, cb)
+    _z = _st(tp, 48, tp + 80)
+    _z = _st(ap, 0, q); _z = _st(ap, 8, 1); _z = _st(ap, 16, tp); _z = _st(ap, 24, fence)
+    if (_call_f2(_F2_QS, 4) & 0xFFFFFFFF) != 0 { return -1 }
+
+    _z = _st(ap, 0, dev); _z = _st(ap, 8, 1); _z = _st(ap, 16, tp + 128)
+    _z = _st(ap, 24, 1); _z = _st(ap, 32, -1)
+    if (_call_f2(_F2_WFF, 5) & 0xFFFFFFFF) != 0 { return -1 }
+    return 0
+}
+
+fn _free_buf(buf_h: i64, mem_h: i64) -> i64 {
+    dev = _ld(_sp(), 32)
+    if buf_h != 0 { _z = _call3(_FN_DB, dev, buf_h, 0) }
+    if mem_h != 0 { _z = _call3(_FN_FM, dev, mem_h, 0) }
+    return 0
+}
+
+fn ewise_f32(op: i64, a_ptr: i64, b_ptr: i64, out_ptr: i64, n: i64, alpha: f64) -> i64 {
+    if available() == 0 { return -1 }
+    if n <= 0 { return 0 }
+    nb = n * 4
+    tp = _tp()
+    if _alloc_buf(nb, 0, 24) != 0 { return -1 }
+    if _alloc_buf(nb, 8, 32) != 0 { return -1 }
+    if _alloc_buf(nb, 16, 40) != 0 { return -1 }
+    bA = _ld(tp + 512, 0); mA = _ld(tp + 512, 24)
+    bB = _ld(tp + 512, 8); mB = _ld(tp + 512, 32)
+    bC = _ld(tp + 512, 16); mC = _ld(tp + 512, 40)
+
+    _upload(mA, a_ptr, nb)
+    if b_ptr != 0 and op >= 0 and op <= 3 { _upload(mB, b_ptr, nb) }
+
+    # Push constants {u32 n, f32 alpha} (at tp+600)
+    _z = _wr_u32(tp + 600, 0, n)
+    _z = __f32_set_at(tp + 600, 1, f64_bits(alpha))
+    gx = (n + 63) / 64
+    rc = _dispatch(op, bA, bB, bC, nb, nb, nb, tp + 600, 8, gx, 1)
+    if rc == 0 { _download(mC, out_ptr, nb) }
+    _free_buf(bA, mA); _free_buf(bB, mB); _free_buf(bC, mC)
+    return rc
+}
+
+fn add_f32(a_ptr: i64, b_ptr: i64, out_ptr: i64, n: i64) -> i64 { return ewise_f32(0, a_ptr, b_ptr, out_ptr, n, 0.0) }
+fn sub_f32(a_ptr: i64, b_ptr: i64, out_ptr: i64, n: i64) -> i64 { return ewise_f32(1, a_ptr, b_ptr, out_ptr, n, 0.0) }
+fn mul_f32(a_ptr: i64, b_ptr: i64, out_ptr: i64, n: i64) -> i64 { return ewise_f32(2, a_ptr, b_ptr, out_ptr, n, 0.0) }
+fn div_f32(a_ptr: i64, b_ptr: i64, out_ptr: i64, n: i64) -> i64 { return ewise_f32(3, a_ptr, b_ptr, out_ptr, n, 0.0) }
+fn relu_f32(a_ptr: i64, out_ptr: i64, n: i64) -> i64 { return ewise_f32(4, a_ptr, 0, out_ptr, n, 0.0) }
+fn scale_f32(a_ptr: i64, alpha: f64, out_ptr: i64, n: i64) -> i64 { return ewise_f32(5, a_ptr, 0, out_ptr, n, alpha) }
+fn gelu_f32(a_ptr: i64, out_ptr: i64, n: i64) -> i64 { return ewise_f32(6, a_ptr, 0, out_ptr, n, 0.0) }
+
+fn matmul_f32(a_ptr: i64, b_ptr: i64, out_ptr: i64, m: i64, n: i64, k: i64) -> i64 {
+    if available() == 0 { return -1 }
+    if m <= 0 or k <= 0 or n <= 0 { return 0 }
+    szA = m * k * 4
+    szB = k * n * 4
+    szC = m * n * 4
+    tp = _tp()
+    if _alloc_buf(szA, 0, 24) != 0 { return -1 }
+    if _alloc_buf(szB, 8, 32) != 0 { return -1 }
+    if _alloc_buf(szC, 16, 40) != 0 { return -1 }
+    bA = _ld(tp + 512, 0); mA = _ld(tp + 512, 24)
+    bB = _ld(tp + 512, 8); mB = _ld(tp + 512, 32)
+    bC = _ld(tp + 512, 16); mC = _ld(tp + 512, 40)
+
+    _upload(mA, a_ptr, szA)
+    _upload(mB, b_ptr, szB)
+
+    _z = _wr_u32(tp + 600, 0, m)
+    _z = _wr_u32(tp + 600, 1, n)
+    _z = _wr_u32(tp + 600, 2, k)
+    gx = (n + 15) / 16
+    gy = (m + 15) / 16
+    rc = _dispatch(7, bA, bB, bC, szA, szB, szC, tp + 600, 12, gx, gy)
+    if rc == 0 { _download(mC, out_ptr, szC) }
+    _free_buf(bA, mA); _free_buf(bB, mB); _free_buf(bC, mC)
+    return rc
+}
+
+fn shutdown() -> i64 {
+    if available() == 0 { return 0 }
+    dev = _ld(_sp(), 32)
+    for i in 0..8 {
+        p = _ld(_pp(), i * 8)
+        if p != 0 { _z = _call3(_FN_DP, dev, p, 0); _z = _st(_pp(), i * 8, 0) }
+        sm = _ld(_mp(), i * 8)
+        if sm != 0 { _z = _call3(_FN_DSM, dev, sm, 0); _z = _st(_mp(), i * 8, 0) }
+    }
+    ap = _ap()
+    f = _ld(_sp(), 80)
+    if f != 0 { _z = _st(ap, 0, dev); _z = _st(ap, 8, f); _z = _st(ap, 16, 0); _z = _call_f2(_F2_DF, 3) }
+    cpool = _ld(_sp(), 64)
+    if cpool != 0 { _z = _call3(_FN_DCPL, dev, cpool, 0) }
+    dpool = _ld(_sp(), 104)
+    if dpool != 0 { _z = _call3(_FN_DDP, dev, dpool, 0) }
+    playout = _ld(_sp(), 96)
+    if playout != 0 { _z = _call3(_FN_DPL, dev, playout, 0) }
+    dsl = _ld(_sp(), 88)
+    if dsl != 0 { _z = _call3(_FN_DDSL, dev, dsl, 0) }
+    if dev != 0 { _z = _call2(_FN_DD, dev, 0) }
+    inst = _ld(_sp(), 16)
+    if inst != 0 { _z = _call2(_FN_DI, inst, 0) }
+    h = _ld(_sp(), 8)
+    if h != 0 { _z = __dl_close(h) }
+    _zero_bytes(_sp(), 256)
+    return 0
+}

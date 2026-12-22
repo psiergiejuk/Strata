@@ -264,10 +264,10 @@ check_e2e table_simd.core   24
 check_e2e table_soa.core    24
 check_e2e vars_complex.core  7
 
-echo "[14/22] strata test --all (70 files, X/Y tests passed, deduplicated union cov, 0 untested std, gui_test) + --full + @tag/@skip/--filter"
+echo "[14/22] strata test --all (71 files, X/Y tests passed, deduplicated union cov, 0 untested std, gui_test) + --full + @tag/@skip/--filter"
 COV_ALL_OUT="$(cd "$ROOT" && $CLEAN_ENV "$STRATA" test --coverage --all)"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "Summary: 70 passed, 0 failed (70 files, 169/169 tests passed, 2 skipped)"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "Coverage: 6"
+printf '%s\n' "$COV_ALL_OUT" | grep -q "Summary: 71 passed, 0 failed (71 files, 172/172 tests passed, 3 skipped)"
+printf '%s\n' "$COV_ALL_OUT" | grep -q "Coverage: 7"
 printf '%s\n' "$COV_ALL_OUT" | grep -q "Branches: 2"
 printf '%s\n' "$COV_ALL_OUT" | grep -q "Untested std modules (0)"
 printf '%s\n' "$COV_ALL_OUT" | grep -q "test_dev.core (305/958 lines 31.8%"
@@ -285,9 +285,9 @@ printf 'test "only" {\n  assert(1 == 1)\n}\n' > "$TMP/no_fn.core"
 $CLEAN_ENV "$STRATA" test --coverage --json "$TMP/no_fn.core" | grep -q '"percent":null'
 $CLEAN_ENV "$STRATA" test --coverage "$TMP/no_fn.core" | grep -q '0/0 lines (n/a)'
 FULL_ALL_J="$(cd "$ROOT" && $CLEAN_ENV "$STRATA" test --full --all --json)"
-printf '%s\n' "$FULL_ALL_J" | grep -q '"passed":70,"failed":0,"tests":{"total":171,"passed":169,"failed":0,"skipped":2}'
+printf '%s\n' "$FULL_ALL_J" | grep -q '"passed":71,"failed":0,"tests":{"total":175,"passed":172,"failed":0,"skipped":3}'
 printf '%s\n' "$FULL_ALL_J" | grep -q '"untested_std":{"count":0,"files":\[\]}'
-printf '%s\n' "$FULL_ALL_J" | grep -q '"mutations":{"tested":217,"killed":210,"survived":7,"timeouts":0,"percent":96.7,"configured_files":30,"unconfigured_files":40}'
+printf '%s\n' "$FULL_ALL_J" | grep -q '"mutations":{"tested":217,"killed":210,"survived":7,"timeouts":0,"percent":96.7,"configured_files":30,"unconfigured_files":41}'
 mkdir -p "$TMP/proj2/src" "$TMP/proj2/tests"
 printf 'test "u" {\n  assert(1 == 1)\n}\n' > "$TMP/proj2/src/a.core"
 printf 'test "i" {\n  assert(2 == 2)\n}\n' > "$TMP/proj2/tests/b.core"
@@ -736,6 +736,9 @@ FEAT_OUT="$($CLEAN_ENV "$STRATA" features)"
 printf '%s' "$FEAT_OUT" | grep -q '"std.flist"'
 printf '%s' "$FEAT_OUT" | grep -q '"std.strlist"'
 printf '%s' "$FEAT_OUT" | grep -q '"std.strbuf"'
+printf '%s' "$FEAT_OUT" | grep -q '"std.spirv"'
+printf '%s' "$FEAT_OUT" | grep -q '"std.tensor"'
+printf '%s' "$FEAT_OUT" | grep -q '"std.vulkan"'
 
 echo "[22/22] Round 45 ergonomics & safety: single-line struct, print/fmt interp, nominal handles, -g scope poison, slice-escape warnings"
 cat > "$TMP/r45_pos.core" << 'R45EOF'
@@ -1115,12 +1118,26 @@ grep -q '"policy_ok": false' "$TMP/r47_ver_ns.json"
 grep -q '"ok": true' "$TMP/r47_ver_suef.json"
 grep -q '"policy_ok": true' "$TMP/r47_ver_suef.json"
 
-echo "[25/25] Round 48-50: std.tensor AVX-512 f64/f32/bf16/fp16, checkpoint I/O, Conv2D, LayerNorm, Dropout, GELU, Transformer, Windows guard"
+echo "[25/25] Round 48-51: std.tensor AVX-512 + AVX2+FMA f32, nominal handles, layers, Transformer, Windows guard"
 R49_T_OUT="$("$STRATA" test "$ROOT/tests/std/test_tensor.core" --coverage)"
 printf '%s\n' "$R49_T_OUT" | grep -q "PASS tensor 2-layer MLP learns XOR"
 printf '%s\n' "$R49_T_OUT" | grep -q "PASS tensor AVX-512 f64 exp + packed f32 kernels & autograd MLP"
 printf '%s\n' "$R49_T_OUT" | grep -q "PASS tensor R50 bf16/fp16, checkpoint I/O, Conv2D, LayerNorm, Dropout, GELU, Transformer"
+printf '%s\n' "$R49_T_OUT" | grep -q "PASS tensor R51 3-tier f32 parity (AVX-512 vs AVX2+FMA vs scalar fallback)"
 "$STRATA" test "$ROOT/examples/tensor_bench.core" | grep -q "PASS tensor bench smoke"
+cat > "$TMP/r51_nom_neg.core" << 'R51N'
+import std.tensor
+ctx = tensor.ctx_new(65536)
+af = tensor.full_f32_2d(2, 2, 1.0)
+c = tensor.matmul(af, af)
+tensor.ctx_destroy()
+R51N
+set +e
+R51_NEG_OUT="$("$STRATAC" "$TMP/r51_nom_neg.core" "$TMP/r51_nom_neg" 2>&1)"
+R51_NEG_RC=$?
+set -e
+test "$R51_NEG_RC" -ne 0
+printf '%s' "$R51_NEG_OUT" | grep -q "expected tensor.Tensor, got tensor.TensorF32"
 cat > "$TMP/r48_win_t.core" << 'R48W'
 import std.tensor
 ctx = tensor.ctx_new(65536)
@@ -1142,4 +1159,14 @@ R48W
 "$STRATAC" --target windows-x86_64 "$TMP/r48_win_t.core" "$TMP/r48_win_t.exe"
 test -s "$TMP/r48_win_t.exe"
 
-echo "PASS: all 25 zero-Python native test groups succeeded!"
+echo "[26/26] Round 52: pure-Strata SPIR-V 1.3 + opt-in --vulkan compute + static zero-libc invariant"
+"$STRATA" test "$ROOT/tests/std/test_vulkan.core" | grep -q "PASS spirv 1.3 emitter"
+if [ -e /usr/lib/x86_64-linux-gnu/libvulkan.so.1 ] || [ -e /lib/x86_64-linux-gnu/libvulkan.so.1 ] || [ -e /lib64/libvulkan.so.1 ] || [ -e /usr/lib64/libvulkan.so.1 ]; then
+    R52_OUT="$("$STRATA" test --vulkan "$ROOT/tests/std/test_vulkan.core")"
+    printf '%s\n' "$R52_OUT" | grep -q "PASS vulkan 7/7 SPIR-V 1.3 elementwise kernels"
+    printf '%s\n' "$R52_OUT" | grep -q "PASS vulkan tiled 16x16 Workgroup shared-mem GEMM (128x128x128)"
+fi
+# Ensure default static builds remain PT_INTERP-free / zero-libc
+! readelf -l "$STRATAC" | grep -q "INTERP"
+
+echo "PASS: all 26 zero-Python native test groups succeeded!"

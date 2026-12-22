@@ -94,8 +94,10 @@ Before adding any new feature to STRATA, ask:
 - [x] Runtime `CPUID` auto-dispatch (AVX2 fast path with automatic scalar fallback on older x86-64 CPUs)
 - [x] Native W^X REPL v2 (persistent JIT functions, recursion, loops, `:fns`, `:load`, `:disasm`, div-by-zero frame unwind)
 - [x] Experimental `linux-arm64` AAPCS64 ELF64 subset (`--target linux-arm64` / `--arm64`, W^X `EM_AARCH64=183`; verified via simulator — hardware/`qemu-aarch64` test still pending)
-- [x] Core 4 & Core 5 (`docs/CORE4_CORE5.md`): `std.flist`/`strlist`/`strbuf`, `dict` iteration, zero-import `std.string`, `unwrap_or`/`unwrap_err`/`expect`, `s == "lit"`, `slice_from_raw`, `for ... in` collections/text, `scope a { ... }` (incl. `break`/`continue` unwind), static UFCS Level A, top-level `?`
-- [x] Modularized compiler source (`compiler/stratac.core` split into 9 cohesive files under `compiler/src/*.core`, bit-identical `stratac`) & `tools/strata_common.core` JSON/alignment helpers
+- [x] Core 4 & Core 5 (`docs/CORE4_CORE5.md`): `std.flist`/`strlist`/`strbuf`, `dict` iteration, zero-import `std.string`, `unwrap_or`/`unwrap_err`/`expect`, `s == "lit"`, `slice_from_raw`, `for ... in` collections/text, `scope a { ... }` (incl. `break`/`continue` unwind, `-g` `0xDD` poison, slice-escape warnings), nominal handle types (`type Name = i64`), static UFCS Level A, top-level `?`
+- [x] Modularized compiler source (`compiler/stratac.core` split into 10 cohesive files under `compiler/src/*.core` incl. `35_simd_kernels.core`, bit-identical `stratac`) & `tools/strata_common.core` JSON/alignment helpers
+- [x] Static stack budget (`--stack-budget`, `@no_recurse`), `STRACAP` syscall/capability trailer, `--emit-seccomp`, `strata fuzz`, and `strata verify` policy enforcement
+- [x] Zero-GC Tensor, Autograd & Opt-In Vulkan Compute: `std.tensor` (3-tier AVX-512 / AVX2+FMA / SSE2 `f64`/`f32`/`bf16`/`fp16`, autograd, `.stw` checkpoints, Conv2D, Transformer), `std.spirv` (pure-STRATA SPIR-V 1.3 emitter), `std.vulkan` (`--vulkan` opt-in GPU compute while default builds remain `PT_INTERP`-free)
 - [ ] General loop auto-vectorization + loop-aware register allocation (close the remaining `matmul`/`memory_bw` gap vs `gcc -O2` / `rustc -O`)
 - [ ] Memory Layout Report in `strata xray` (struct/table byte size, stride, 64 B cache-line estimate, padding diagnostics)
 - [ ] Hardware security hardening: Intel CET (`endbr64` landing pads) alongside unconditional W^X / `NX_COMPAT`
