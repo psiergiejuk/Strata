@@ -1,0 +1,132 @@
+//! CPU (AVX2+FMA / AVX-512) vs GPU (Vulkan Compute + pure-STRATA SPIR-V 1.3) f32 benchmark.
+//!
+//! Run with:
+//!   ./strata run --vulkan examples/vulkan_bench.core
+//! (In default static zero-libc mode without `--vulkan`, gracefully skips GPU rows.)
+
+import std.sys
+import std.time
+import std.vulkan
+import std.tensor
+
+buf _vk_name[264]
+
+fn bench_gemm_cmp(m: i64, n: i64, k: i64, reps: i64, gpu_ok: i64) -> i64 {
+    am = tensor.ctx_mark()
+    tensor.set_threads(2)
+    a = tensor.from_f64_to_f32(tensor.rand_uniform_2d(m, k, 101, 0.5))
+    b = tensor.from_f64_to_f32(tensor.rand_uniform_2d(k, n, 202, 0.5))
+    c_cpu = tensor.zeros_f32_2d(m, n)
+    c_gpu = tensor.zeros_f32_2d(m, n)
+
+    # Warmup + measure CPU f32 (2T)
+    tensor.matmul_f32_into(c_cpu, a, b)
+    t0 = time.monotonic_ns()
+    for r in 0..reps {
+        tensor.matmul_f32_into(c_cpu, a, b)
+    }
+    t1 = time.monotonic_ns()
+    cpu_us = (t1 - t0) / 1000
+    flops = f64(2) * f64(m) * f64(n) * f64(k) * f64(reps)
+    cpu_gf = flops / f64(t1 - t0)
+
+    if gpu_ok == 1 {
+        pa = tensor.data_ptr(a)
+        pb = tensor.data_ptr(b)
+        pc = tensor.data_ptr(c_gpu)
+        # Warmup + measure GPU Vulkan SPIR-V 16x16 tiled GEMM
+        _z = vulkan.matmul_f32(pa, pb, pc, m, n, k)
+        g0 = time.monotonic_ns()
+        for r in 0..reps {
+            _z = vulkan.matmul_f32(pa, pb, pc, m, n, k)
+        }
+        g1 = time.monotonic_ns()
+        gpu_us = (g1 - g0) / 1000
+        gpu_gf = flops / f64(g1 - g0)
+        print("GEMM f32 {m}x{n}x{k} x{reps}: CPU(2T)={cpu_us} us ({i64(cpu_gf * 100.0)}/100 GFLOP/s) | GPU(Vulkan)={gpu_us} us ({i64(gpu_gf * 100.0)}/100 GFLOP/s)")
+    } else {
+        print("GEMM f32 {m}x{n}x{k} x{reps}: CPU(2T)={cpu_us} us ({i64(cpu_gf * 100.0)}/100 GFLOP/s) | GPU=unavailable")
+    }
+    tensor.ctx_reset(am)
+    return 0
+}
+
+fn bench_ewise_cmp(n: i64, reps: i64, gpu_ok: i64) -> i64 {
+    am = tensor.ctx_mark()
+    a = tensor.from_f64_to_f32(tensor.rand_uniform_2d(1, n, 11, 1.0))
+    b = tensor.from_f64_to_f32(tensor.rand_uniform_2d(1, n, 22, 1.0))
+    c_gpu = tensor.zeros_f32_2d(1, n)
+
+    # Warmup + measure CPU add_f32
+    _c0 = tensor.add_f32(a, b)
+    t0 = time.monotonic_ns()
+    for r in 0..reps {
+        mk = tensor.ctx_mark()
+        _c1 = tensor.add_f32(a, b)
+        tensor.ctx_reset(mk)
+    }
+    t1 = time.monotonic_ns()
+    cpu_add_us = (t1 - t0) / 1000
+
+    # Warmup + measure CPU gelu_f32
+    _g0 = tensor.gelu_f32(a)
+    t2 = time.monotonic_ns()
+    for r in 0..reps {
+        mk = tensor.ctx_mark()
+        _g1 = tensor.gelu_f32(a)
+        tensor.ctx_reset(mk)
+    }
+    t3 = time.monotonic_ns()
+    cpu_gelu_us = (t3 - t2) / 1000
+
+    if gpu_ok == 1 {
+        pa = tensor.data_ptr(a)
+        pb = tensor.data_ptr(b)
+        pc = tensor.data_ptr(c_gpu)
+        _z = vulkan.add_f32(pa, pb, pc, n)
+        g0 = time.monotonic_ns()
+        for r in 0..reps { _z = vulkan.add_f32(pa, pb, pc, n) }
+        g1 = time.monotonic_ns()
+        gpu_add_us = (g1 - g0) / 1000
+
+        _z = vulkan.gelu_f32(pa, pc, n)
+        g2 = time.monotonic_ns()
+        for r in 0..reps { _z = vulkan.gelu_f32(pa, pc, n) }
+        g3 = time.monotonic_ns()
+        gpu_gelu_us = (g3 - g2) / 1000
+        print("ADD  f32 n={n} x{reps}: CPU={cpu_add_us} us | GPU(Vulkan)={gpu_add_us} us")
+        print("GELU f32 n={n} x{reps}: CPU={cpu_gelu_us} us | GPU(Vulkan)={gpu_gelu_us} us")
+    } else {
+        print("ADD  f32 n={n} x{reps}: CPU={cpu_add_us} us | GPU=unavailable")
+        print("GELU f32 n={n} x{reps}: CPU={cpu_gelu_us} us | GPU=unavailable")
+    }
+    tensor.ctx_reset(am)
+    return 0
+}
+
+test "vulkan bench smoke" {
+    ctx = tensor.ctx_new(8 * 1024 * 1024)
+    assert(ctx != 0)
+    gpu_ok = vulkan.init()
+    assert(bench_gemm_cmp(32, 32, 32, 2, gpu_ok) == 0)
+    if gpu_ok == 1 { vulkan.shutdown() }
+    tensor.ctx_destroy()
+}
+
+ctx = tensor.ctx_new(64 * 1024 * 1024)
+gpu_ok = vulkan.init()
+print("CPU features: avx2_fma={tensor.has_avx2_fma()} avx512={tensor.has_avx512()} | Vulkan available={gpu_ok}")
+if gpu_ok == 1 {
+    nsl = _vk_name[0..264]
+    nlen = vulkan.device_name(sys.slice_ptr(nsl), 256)
+    sys.write(1, sys.slice_ptr(nsl), nlen)
+    print("")
+}
+bench_gemm_cmp(128, 128, 128, 20, gpu_ok)
+bench_gemm_cmp(256, 256, 256, 10, gpu_ok)
+bench_gemm_cmp(512, 512, 512, 5, gpu_ok)
+bench_gemm_cmp(1024, 1024, 1024, 2, gpu_ok)
+bench_ewise_cmp(1048576, 10, gpu_ok)
+if gpu_ok == 1 { vulkan.shutdown() }
+tensor.ctx_destroy()
+exit(0)

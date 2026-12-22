@@ -1,7 +1,19 @@
 # Changelog
 
-## Unreleased — Rounds 23–45 (Post-v0.8.0 Native Toolchain, REPL v2, ARM64 Backend, Zero-Heap Ergonomics, Core 4/5, Nominal Handles, Refactor & Docs)
+## Unreleased — Rounds 23–52 (Post-v0.8.0 Native Toolchain, REPL v2, ARM64 Backend, Core 4/5, Nominal Handles, Security Policy/Fuzz, Tensor/Autograd & Vulkan SPIR-V Compute)
 
+- **Round 52 — Pure-STRATA SPIR-V 1.3 & Opt-In Vulkan Compute:**
+  - Added `std/spirv.core` (pure-STRATA SPIR-V 1.3 binary emitter for 7 `f32` elementwise kernels + 16×16 shared-memory tiled GEMM) and `std/vulkan.core` (in-process Vulkan compute runtime with graceful static fallback).
+  - Added opt-in `--vulkan` / `--link-dl` ELF64 dynamic linking in `compiler/src/50_emitters.core` & `tools/strata_cli.core` while keeping default builds 100% static and `PT_INTERP`-free.
+  - Added `tests/std/test_vulkan.core`, `examples/vulkan_bench.core` (CPU AVX2+FMA vs Vulkan GPU benchmark, verified live on Intel UHD Graphics 620 / Mesa ANV), `scripts/test.sh` group **`[26/26]`** (incl. `/lib64` & `/usr/lib64` ICD detection), and synced `std.spirv` + `std.vulkan` in `strata features` (`39` stdlib modules).
+- **Round 51 — 3-Tier `f32` AVX2+FMA Microkernels, Nominal Tensor Handles & SIMD Split:**
+  - Extracted SIMD/tensor microkernels out of `compiler/src/30_symbols_expr.core` (`-1,005` lines) into `compiler/src/35_simd_kernels.core` (`10` compiler source files).
+  - Added AVX2+FMA `f32` kernels (`dot`, `ewise`, `gemm`, `layernorm`, `softmax`, `gelu`), boosting `GEMM f32 512×512` (2T) on non-AVX-512 CPUs from `0.15` to **`83.01 GFLOP/s`** (`~553×`) and `MLP f32` 500-step autograd from `2.2 s` to **`28.3 ms`** (`~78×`).
+  - Adopted nominal handle types (`Tensor`, `TensorF32`, `TensorBF16`, `TensorFP16`) across `std/tensor.core` (compile-time rejection of `f64`/`f32` mixing) and added `std.tensor` to `strata features`.
+- **Rounds 48–50 — `std.tensor` (`f64`/`f32`/`bf16`/`fp16`, Autograd, Checkpoints, Conv2D & Transformer) (`c1b2b6c`, `2fcf03f`, `7d77b4f`):**
+  - Added `std/tensor.core`, `tests/std/test_tensor.core`, and `examples/tensor_bench.core`: arena-backed 32 B/64 B-aligned storage, AVX2+FMA & AVX-512 microkernels with scalar fallback, 2-thread row-split GEMM, reverse-mode tape autograd (`backward`, SGD, Adam), `.stw` binary checkpoints with FNV-1a tamper detection, `Conv2D` (NCHW im2col + GEMM), `LayerNorm`, `Dropout`, `GELU`, `Causal Softmax`, `Multi-Head Attention`, and Pre-LN `Transformer` block.
+- **Rounds 46–47 — Static Stack Budget, Seccomp, Fuzzing & Policy Engine (`6e6f747`, `5e98dff`):**
+  - Added `@no_recurse`, `--stack-budget`, syscall/capability map + `STRACAP` binary trailer, `--emit-seccomp`, `strata fuzz`, `-g` slice bounds checks, bare `loop { ... }`, `fmt` sub-slices, and `strata verify` policy enforcement (`--max-stack`, `--allow-caps`, `--require-seccomp`) across ELF64 and SUEF bundles (`scripts/test.sh` groups `[23/26]`–`[24/26]`).
 - **Round 45 — Ergonomics & zero-cost safety (`f3f57d0`):**
   - Added zero-cost module-scoped nominal handle types (`type Name = i64`) in `compiler/src/` and adopted them across `std/{arena,list,flist,strlist,strbuf,dict}.core` (`Arena`, `List`, `FList`, `StrList`, `StrBuf`, `Dict`); statically checked at calls, returns, assignments, `scope`, and `for ... in` (`0` literal remains valid).
   - Added debug-mode (`-g`) `0xDD` arena payload poisoning on `scope` exit (including `break`, 0 B overhead under `--release`) and compile-time warnings when a scope-backed `[]u8` slice escapes via `return` or outer variable assignment.

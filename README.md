@@ -112,6 +112,23 @@ STRATA, C, and Rust measured on the same Linux `x86_64` host (2 warmups + 7 runs
 | **File I/O** (`50K` writes + `1.6 MB` copy) | **17.4 ms** | 18.2 ms | 18.7 ms | 20.1 ms | 20.4 ms | 74.9 ms | 66.6 ms | 44.7 ms | **615 B** |
 | **Recursive `fib(35)`** | **19.2 ms** | 19.9 ms | 19.3 ms | 28.0 ms | 27.4 ms | 91.2 ms | 121.1 ms | 1313.9 ms | **535 B** |
 
+### 3. Tensor, Autograd & Opt-In Vulkan Compute Benchmarks (`examples/tensor_bench.core`, `examples/vulkan_bench.core`)
+
+Measured on Linux `x86_64` (15 W **Intel Core i5-8265U**, `avx2_fma=1, avx512=0` + **Intel UHD Graphics 620** via Mesa ANV; `./strata run examples/tensor_bench.core` & `./strata run --vulkan examples/vulkan_bench.core`):
+
+| Workload | STRATA CPU (`f64` AVX2+FMA) | STRATA CPU (`f32` AVX2+FMA) | STRATA GPU (`f32` Vulkan + SPIR-V 1.3) | Notes |
+|---|---:|---:|---:|---|
+| **GEMM `128×128×128`** (2T) | **22.53 GFLOP/s** | **38.21–45.54 GFLOP/s** | **3.92 GFLOP/s** | 1T `f32`: 45.54 GFLOP/s |
+| **GEMM `256×256×256`** (2T) | **32.27 GFLOP/s** | **76.94 GFLOP/s** | **6.11 GFLOP/s** | GPU includes per-call host staging |
+| **GEMM `512×512×512`** (2T) | **20.94 GFLOP/s** | **83.01 GFLOP/s** | **20.62 GFLOP/s** | 16×16 shared-mem SPIR-V tile |
+| **GEMM `1024×1024×1024`** (2T) | **19.71 GFLOP/s** | **81.13 GFLOP/s** | **16.78 GFLOP/s** | `2048×2048` CPU `f32`: **80.94 GFLOP/s** |
+| **DOT `1M × 20`** | **23.6 ms** | **10.5 ms** | — | ~15 GB/s RAM bandwidth |
+| **MLP `32→64→10` (`batch=32`, 500 steps + autograd)** | **78.1 ms** | **28.3 ms** | — | ~57 µs/step (`f32`), zero GC |
+| **Conv2D `4×16×32×32→32 k3` (`×5`)** | — | **21.3 ms** | — | ~4.2 ms/batch (im2col + GEMM) |
+| **Pre-LN Transformer `S=128 D=256 H=8` (`×10`)** | — | **60.2 ms** | — | ~6.0 ms/block (causal MHA + GELU) |
+
+*(Default builds remain 100% static and `PT_INTERP`-free; pass `--vulkan` to opt into dynamic `libvulkan.so.1` compute dispatch with pure-STRATA SPIR-V 1.3 kernels.)*
+
 ---
 
 ## Quickstart
@@ -157,7 +174,7 @@ Core 4 (Ergonomics & Tests) → Core 3 (Scoped Arenas) → Core 2 (Portable Anch
 
 ### Compiler, Toolchain & Targets
 
-- **Stage 2 Self-Hosting Compiler (`compiler/src/*.core` → `build/stratac_all.core`):** pure STRATA, zero `libc`, unconditional W^X, split into 9 cohesive source files (`00_state`..`80_arm64`). Compiles itself to a **bit-for-bit identical fixed point** (`stratac1 == stratac`), reaches **`15/15` `suite/` parity** (`run` + `--test`), emits **Linux ELF64, Windows PE32+** (`--target windows-x86_64`), and an **experimental `linux-arm64` AAPCS64 ELF64 subset** (`--target linux-arm64` / `--arm64`, `EM_AARCH64=183`, verified via Python A64 bit-field simulator — no `qemu-aarch64` in CI/sandbox), supports W^X-safe `--protect`, `--warn-unused`, `f64` SSE2, `const [...]` `.rodata` byte arrays, `gui_test`, diamond-import deduplication, module-scoped `mod_id` dispatch, `[]u8` fat returns, explicit `openat` `errno` diagnostics, and runtime CPUID AVX2 dispatch. Detailed history lives in [CHANGELOG.md](CHANGELOG.md).
+- **Stage 2 Self-Hosting Compiler (`compiler/src/*.core` → `build/stratac_all.core`):** pure STRATA, zero `libc`, unconditional W^X, split into 10 cohesive source files (`00_state`..`35_simd_kernels`..`80_arm64`). Compiles itself to a **bit-for-bit identical fixed point** (`stratac1 == stratac`), reaches **`15/15` `suite/` parity** (`run` + `--test`), emits **Linux ELF64, Windows PE32+** (`--target windows-x86_64`), and an **experimental `linux-arm64` AAPCS64 ELF64 subset** (`--target linux-arm64` / `--arm64`, `EM_AARCH64=183`, verified via Python A64 bit-field simulator — no `qemu-aarch64` in CI/sandbox), supports W^X-safe `--protect`, `--warn-unused`, `--emit-seccomp`, `--stack-budget`, opt-in `--vulkan` (`libvulkan.so.1`), nominal handle types (`type Name = i64`), `-g` arena `0xDD` scope poison + slice-escape warnings, `f64` SSE2 + 3-tier SIMD microkernels (AVX-512 / AVX2+FMA / scalar), `const [...]` `.rodata` byte arrays, `gui_test`, diamond-import deduplication, module-scoped `mod_id` dispatch, `[]u8` fat returns, explicit `openat` `errno` diagnostics, and runtime CPUID dispatch. Detailed history lives in [CHANGELOG.md](CHANGELOG.md).
 - **8-Binary Zero-Python Native Toolchain (`tools/`, `make bootstrap` — atomic `.tmp` + `mv -f`):**
   - `build/stratac` (`324K`) — self-hosted compiler + native W^X REPL v2 (`--repl`) + experimental `--arm64` backend.
   - `build/strata` (`238K`) — zero-Python native CLI launcher (`tools/strata_cli.core`, modularized with `tools/strata_cov.core` and `tools/strata_dev.core`, behind POSIX `./strata`).
@@ -176,6 +193,10 @@ Core 4 (Ergonomics & Tests) → Core 3 (Scoped Arenas) → Core 2 (Portable Anch
 - **1-File SUEF v1 Binary (`Linux + Windows x86_64`):** `--target universal-x86_64` produces a single file containing a valid W^X **PE32+** executable for Windows `x86_64` and an embedded Linux `x86_64` ELF64 slice launched from RAM via `memfd_create` + `execveat` using the **`binfmt_misc` loader `strata-exec`** (`/usr/local/bin/strata-exec`, installed by `./scripts/install-binfmt.sh`), with SHA-256 slice integrity (`./strata inspect --json`).
 - **Experimental `linux-arm64` Backend (`--target linux-arm64` / `--arm64`):** emits 64 KB-aligned W^X `EM_AARCH64` (`183`) ELF64 binaries (`R-X` `.text` at `0x400100`, `R--` `.rodata` at `0x410000`, zero RWX). Supports AAPCS64 functions (recursion, up to 8 params, 32 stack locals/scope), `if/else if/else`, `loop [cond]`, `break`, `continue`, `return`, `+ - * / % << >> & | ^ == != < <= > >= and or not += -= *=`, `print("...")`, `print(i64_expr)` (`UDIV`/`MSUB`), and `exit(expr)`. Unsupported declarations (`table`, `struct`, `buf`, `import`, `enum`, `const`) fail honestly with `exit(2)`. **Note:** no `qemu-aarch64` in CI/sandbox — verified via independent Python A64 bit-field CPU simulator and ELF64/W^X header checks (`scripts/test.sh` group 15).
 - **Opt-In Arena Stdlib & Optimizer v1.2:** zero-cost modules (`std.arena`, `std.list`, `std.dict` with auto-rehash, `std.file`, `std.fs`, `std.gfx` headless XRGB8888 + `.rodata` 8×16 font + PPM, `std.io`, `std.net` TCP/UDP/DNS/HTTP/poll, `std.codec`, `std.dev`, `std.log` with JSONL default + `--log-path`/`--log-level`/`--log-cmd`/`--log-size`/`--log-format` + `strata log tail` + automatic `strata test` / `--json` failure capture & `strata debug` `logs` command, `std.string`, `std.sys`, `std.sync`, `std.channel`, `std.toml`, `std.json_scan`, `std.sha256`, `std.wayland` incl. clipboard & `win_open`/`win_resize`/`win_present`/`win_close` — 0 B overhead when unused) paired with Core 4 ergonomics (`guard cond else { ... }`, `when { cond => expr, else => expr }`, zero-heap `fmt(dst, cap, "...{expr}...")`, multi-pattern int/string `match` `case a | b { ... }`, and `buf.ptr` — 0 B overhead in Core 0–2), Core 2 inlining, constant folding, strength reduction, TCO (Stage 0 + Stage 2 Additive TCO), LICM, caller-saved leaf regalloc, and Core 1 peepholes (disabled automatically in `-g` and `strata debug`). See [examples/ergonomics_demo.core](examples/ergonomics_demo.core).
+
+- **Zero-GC Tensor, Autograd & Opt-In Vulkan Compute (`std.tensor`, `std.spirv`, `std.vulkan`):**
+  - `std.tensor`: arena-backed 32 B/64 B-aligned `f64`/`f32`/`bf16`/`fp16` tensors with zero-cost nominal handles (`Tensor`, `TensorF32`, `TensorBF16`, `TensorFP16`), 3-tier runtime-dispatched SIMD microkernels (**AVX-512 → AVX2+FMA → SSE2 scalar**, 2-thread row-split GEMM), reverse-mode tape autograd (`backward`, SGD, Adam), `.stw` binary checkpoints with FNV-1a integrity verification, `Conv2D`, `LayerNorm`, `Dropout`, `GELU`, `Causal Softmax`, `Multi-Head Attention`, and a Pre-LN `Transformer` block. See [examples/tensor_bench.core](examples/tensor_bench.core).
+  - `std.spirv` + `std.vulkan`: pure-STRATA **SPIR-V 1.3** binary shader emitter (7 elementwise kernels + 16×16 shared-memory tiled GEMM) and opt-in `--vulkan` in-process Vulkan compute runtime (verified live on Intel UHD Graphics 620 / Mesa ANV; gracefully falls back when compiled without `--vulkan` so default binaries stay strictly static and `PT_INTERP`-free). See [examples/vulkan_bench.core](examples/vulkan_bench.core) and [tests/std/test_vulkan.core](tests/std/test_vulkan.core).
 
 ### Native GUI, Concurrency & Lock-Free IPC
 
@@ -201,7 +222,7 @@ Core 4 (Ergonomics & Tests) → Core 3 (Scoped Arenas) → Core 2 (Portable Anch
 ### Self-Hosting Verification & Test Suite
 
 ```bash
-# Run the zero-Python native test suite (21 groups: 21/21 CLI, SUEF, mutate, native_smoke.core, 14 E2E programs, 66 *.core files / 156 passed + 2 skipped / 109/109 mutations / 0 untested std, ARM64 ELF64+W^X, REPL v2, zero-heap fmt + multi-pattern match + std.wayland win_*, Core 4 ergonomics + specialized lists, Core 5a slice_from_raw + for-in collections/text + scope arena, Core 5b static UFCS Level A + top-level ?, Round 41 hardening)
+# Run the zero-Python native test suite (26 groups: CLI, SUEF, mutate, native_smoke.core, 14 E2E programs, full std/example coverage, ARM64 ELF64+W^X, REPL v2, Core 4/5 ergonomics, nominal handles & -g scope poison, stack budget/seccomp/fuzz/policy verify, std.tensor 3-tier SIMD/Transformer, pure-STRATA SPIR-V 1.3 + opt-in --vulkan compute)
 ./scripts/test.sh
 
 # Bootstrap all 8 zero-Python native binaries

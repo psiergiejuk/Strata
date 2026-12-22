@@ -1,0 +1,160 @@
+//! Round 52 pure-Strata SPIR-V 1.3 + in-process Vulkan compute test.
+//!
+//! When built with `--vulkan` on a host with `libvulkan.so.1` and a Vulkan ICD
+//! (real GPU or Lavapipe), verifies all 7 SPIR-V 1.3 elementwise kernels and
+//! the tiled 16x16 shared-memory GEMM kernel live.
+//! When built in default static zero-libc mode (without `--vulkan`), verifies
+//! pure-Strata SPIR-V emission and graceful `vulkan.init() == 0` fallback.
+import std.sys
+import std.time
+import std.fmt
+import std.spirv
+import std.vulkan
+import std.tensor
+
+buf _name_buf[264]
+buf _spv_chk[8192]
+buf _msg_buf[128]
+
+fn _rd32(ptr: i64, idx: i64) -> i64 {
+    addr = ptr + idx * 4
+    base = addr & -8
+    sh = (addr & 7) * 8
+    return (__mem_ld64(base) >> sh) & 0xFFFFFFFF
+}
+
+fn abs_f(x: f64) -> f64 {
+    if x < 0.0 { return 0.0 - x }
+    return x
+}
+
+fn print_kv_i64(label: []u8, val: i64) -> i64 {
+    msl = _msg_buf[0..128]
+    p = sys.slice_ptr(msl)
+    pos = fmt.put_str(p, 128, 0, label)
+    pos = fmt.put_i64(p, 128, pos, val)
+    pos = fmt.put_byte(p, 128, pos, 10)
+    return sys.write(1, p, pos)
+}
+
+fn check_close(a: tensor.TensorF32, b: tensor.TensorF32, n: i64, tol: f64) -> i64 {
+    max_err = 0.0
+    for i in 0..n {
+        va = tensor.get_f32(a, i)
+        vb = tensor.get_f32(b, i)
+        e = abs_f(va - vb)
+        if e > max_err { max_err = e }
+    }
+    if max_err > tol { return 0 }
+    return 1
+}
+
+test "spirv 1.3 emitter generates valid ewise and tiled matmul modules" {
+    csl = _spv_chk[0..8192]
+    cp = sys.slice_ptr(csl)
+    for sop in 0..7 {
+        nb = spirv.emit_ewise_f32(cp, sop)
+        assert(nb >= 200)
+        assert(_rd32(cp, 0) == 0x07230203)
+        assert(_rd32(cp, 1) == 0x00010300)
+        assert(_rd32(cp, 3) >= 10)
+    }
+    nb_mm = spirv.emit_matmul_f32(cp)
+    assert(nb_mm >= 400)
+    assert(_rd32(cp, 0) == 0x07230203)
+    assert(_rd32(cp, 1) == 0x00010300)
+    assert(_rd32(cp, 3) >= 20)
+}
+
+test "vulkan compute runtime (live ICD when --vulkan, graceful fallback when static)" {
+    ok = vulkan.init()
+    if ok != 1 {
+        assert(vulkan.available() == 0)
+        assert(vulkan.device_type() == 0)
+        assert(vulkan.add_f32(0, 0, 0, 4) == -1)
+        assert(vulkan.matmul_f32(0, 0, 0, 2, 2, 2) == -1)
+        assert(vulkan.shutdown() == 0)
+        print("SKIP vulkan runtime unavailable (static build or no libvulkan.so.1 ICD)")
+    } else {
+        nsl = _name_buf[0..264]
+        nlen = vulkan.device_name(sys.slice_ptr(nsl), 256)
+        assert(nlen > 0)
+        _z = print_kv_i64("vulkan device_type: ", vulkan.device_type())
+        sys.write(1, sys.slice_ptr(nsl), nlen)
+        print("")
+
+        _ctx = tensor.ctx_new(16 * 1024 * 1024)
+
+        # All 7 SPIR-V 1.3 elementwise kernels on N=1003 (non-multiple of 64)
+        n = 1003
+        a = tensor.empty_f32_2d(1, n)
+        b = tensor.empty_f32_2d(1, n)
+        c_gpu = tensor.empty_f32_2d(1, n)
+        c_ref = tensor.empty_f32_2d(1, n)
+        for i in 0..n {
+            xv = (i - 500) as f64 * 0.013
+            yv = ((i % 97) + 1) as f64 * 0.05
+            _z = tensor.set_f32(a, i, xv)
+            _z = tensor.set_f32(b, i, yv)
+        }
+        pa = tensor.data_ptr(a); pb = tensor.data_ptr(b); pc = tensor.data_ptr(c_gpu)
+
+        assert(vulkan.add_f32(pa, pb, pc, n) == 0)
+        c_ref = tensor.add_f32(a, b)
+        assert(check_close(c_gpu, c_ref, n, 1e-5) == 1)
+
+        assert(vulkan.sub_f32(pa, pb, pc, n) == 0)
+        c_ref = tensor.sub_f32(a, b)
+        assert(check_close(c_gpu, c_ref, n, 1e-5) == 1)
+
+        assert(vulkan.mul_f32(pa, pb, pc, n) == 0)
+        c_ref = tensor.mul_f32(a, b)
+        assert(check_close(c_gpu, c_ref, n, 1e-5) == 1)
+
+        assert(vulkan.div_f32(pa, pb, pc, n) == 0)
+        for i in 0..n { _z = tensor.set_f32(c_ref, i, tensor.get_f32(a, i) / tensor.get_f32(b, i)) }
+        assert(check_close(c_gpu, c_ref, n, 1e-4) == 1)
+
+        assert(vulkan.relu_f32(pa, pc, n) == 0)
+        c_ref = tensor.relu_f32(a)
+        assert(check_close(c_gpu, c_ref, n, 1e-6) == 1)
+
+        assert(vulkan.scale_f32(pa, -2.25, pc, n) == 0)
+        c_ref = tensor.scale_f32(a, -2.25)
+        assert(check_close(c_gpu, c_ref, n, 1e-5) == 1)
+
+        assert(vulkan.gelu_f32(pa, pc, n) == 0)
+        c_ref = tensor.gelu_f32(a)
+        assert(check_close(c_gpu, c_ref, n, 1e-4) == 1)
+        print("PASS vulkan 7/7 SPIR-V 1.3 elementwise kernels (ADD SUB MUL DIV RELU SCALE GELU)")
+
+        # Tiled 16x16 shared-memory GEMM on unaligned 13x33x19
+        m1 = 13; k1 = 33; n1 = 19
+        ma1 = tensor.empty_f32_2d(m1, k1)
+        mb1 = tensor.empty_f32_2d(k1, n1)
+        mc1_gpu = tensor.empty_f32_2d(m1, n1)
+        for i in 0..(m1 * k1) { _z = tensor.set_f32(ma1, i, ((i * 17) % 29 - 14) as f64 * 0.1) }
+        for i in 0..(k1 * n1) { _z = tensor.set_f32(mb1, i, ((i * 13) % 23 - 11) as f64 * 0.1) }
+        assert(vulkan.matmul_f32(tensor.data_ptr(ma1), tensor.data_ptr(mb1), tensor.data_ptr(mc1_gpu), m1, n1, k1) == 0)
+        mc1_ref = tensor.matmul_f32(ma1, mb1)
+        assert(check_close(mc1_gpu, mc1_ref, m1 * n1, 1e-3) == 1)
+
+        # Tiled 16x16 shared-memory GEMM on 128x128x128
+        m2 = 128; k2 = 128; n2 = 128
+        ma2 = tensor.empty_f32_2d(m2, k2)
+        mb2 = tensor.empty_f32_2d(k2, n2)
+        mc2_gpu = tensor.empty_f32_2d(m2, n2)
+        for i in 0..(m2 * k2) { _z = tensor.set_f32(ma2, i, ((i * 7) % 19 - 9) as f64 * 0.05) }
+        for i in 0..(k2 * n2) { _z = tensor.set_f32(mb2, i, ((i * 11) % 17 - 8) as f64 * 0.05) }
+        t0 = time.monotonic_ns()
+        assert(vulkan.matmul_f32(tensor.data_ptr(ma2), tensor.data_ptr(mb2), tensor.data_ptr(mc2_gpu), m2, n2, k2) == 0)
+        t1 = time.monotonic_ns()
+        mc2_ref = tensor.matmul_f32(ma2, mb2)
+        assert(check_close(mc2_gpu, mc2_ref, m2 * n2, 1e-3) == 1)
+        _z = print_kv_i64("vulkan matmul 128x128x128 us: ", (t1 - t0) / 1000)
+        print("PASS vulkan tiled 16x16 Workgroup shared-mem GEMM (128x128x128)")
+
+        vulkan.shutdown()
+        tensor.ctx_destroy()
+    }
+}
