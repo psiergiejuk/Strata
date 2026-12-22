@@ -17,6 +17,9 @@ import std.sys
 const T_HDR_BYTES = 112
 const T_MAGIC = 6072245709357191217
 const T_MAGIC_F32 = 6072245709357191218
+const T_MAGIC_BF16 = 6072245709357191219
+const T_MAGIC_FP16 = 6072245709357191220
+const CKPT_MAGIC = 0x3130575441525453
 
 const T_OFF_MAGIC = 0
 const T_OFF_NDIM = 8
@@ -73,6 +76,9 @@ const EW_EXP = 9
 buf _tjob0[96]
 buf _tjob1[96]
 buf _tjob_aux[96]
+buf _ln_job[56]
+buf _t_pbuf[512]
+buf _ckpt_hdr[64]
 
 # Packed B scratch buffers in .bss (256 KiB per thread, zero disk bloat, race-free!)
 buf _pack_b0[262144]
@@ -1845,4 +1851,781 @@ fn sgd_step_f32(param: i64, lr: f64) -> i64 {
     neg_lr = _f64_neg(lr)
     _z = _ewise_f32(EW_AXPY, dp, gp, f64_bits(neg_lr), n)
     return 0
+}
+
+# ---- Round 50: Packed bf16 / fp16 Storage + Weight I/O + NN Layers + Transformer ----
+
+fn _rd_u16(ptr: i64, idx: i64) -> i64 {
+    addr = ptr + idx * 2
+    base = addr & -8
+    sh = (addr & 7) * 8
+    return (__mem_ld64(base) >> sh) & 0xFFFF
+}
+
+fn _wr_u16(ptr: i64, idx: i64, val: i64) -> i64 {
+    addr = ptr + idx * 2
+    base = addr & -8
+    sh = (addr & 7) * 8
+    mask = 0xFFFF << sh
+    cur = __mem_ld64(base)
+    nxt = (cur & (0 - 1 - mask)) | ((val & 0xFFFF) << sh)
+    return __mem_st64(base, nxt)
+}
+
+fn _rd_u32(ptr: i64, idx: i64) -> i64 {
+    addr = ptr + idx * 4
+    base = addr & -8
+    sh = (addr & 7) * 8
+    return (__mem_ld64(base) >> sh) & 0xFFFFFFFF
+}
+
+fn _wr_u32(ptr: i64, idx: i64, val: i64) -> i64 {
+    addr = ptr + idx * 4
+    base = addr & -8
+    sh = (addr & 7) * 8
+    mask = 0xFFFFFFFF << sh
+    cur = __mem_ld64(base)
+    nxt = (cur & (0 - 1 - mask)) | ((val & 0xFFFFFFFF) << sh)
+    return __mem_st64(base, nxt)
+}
+
+# Single-site wrappers for R50 AVX-512 builtins (emit code ONCE in .text, clean fallbacks)
+fn _to_bf16_raw(dst: i64, src: i64, n: i64) -> i64 {
+    if _ctx_get(72) != 0 {
+        return __f32_to_bf16(dst, src, n)
+    }
+    for i in 0..n {
+        bits = _rd_u32(src, i)
+        bias = 0x7FFF + ((bits >> 16) & 1)
+        _z = _wr_u16(dst, i, (bits + bias) >> 16)
+    }
+    return 0
+}
+
+fn _from_bf16_raw(dst: i64, src: i64, n: i64) -> i64 {
+    if _ctx_get(72) != 0 {
+        return __bf16_to_f32(dst, src, n)
+    }
+    for i in 0..n {
+        _z = _wr_u32(dst, i, _rd_u16(src, i) << 16)
+    }
+    return 0
+}
+
+fn _to_fp16_raw(dst: i64, src: i64, n: i64) -> i64 {
+    if _ctx_get(72) != 0 {
+        return __f32_to_fp16(dst, src, n)
+    }
+    # Minimal IEEE-754 binary32 -> binary16 fallback (round-to-nearest-away)
+    for i in 0..n {
+        b = _rd_u32(src, i)
+        s = (b >> 16) & 0x8000
+        e = ((b >> 23) & 0xFF) - 112
+        m = b & 0x7FFFFF
+        if e <= 0 {
+            _z = _wr_u16(dst, i, s)
+        } else if e >= 31 {
+            _z = _wr_u16(dst, i, s | 0x7C00)
+        } else {
+            _z = _wr_u16(dst, i, s | (e << 10) | ((m + 0x1000) >> 13))
+        }
+    }
+    return 0
+}
+
+fn _from_fp16_raw(dst: i64, src: i64, n: i64) -> i64 {
+    if _ctx_get(72) != 0 {
+        return __fp16_to_f32(dst, src, n)
+    }
+    for i in 0..n {
+        h = _rd_u16(src, i)
+        s = (h & 0x8000) << 16
+        e = (h >> 10) & 0x1F
+        m = h & 0x3FF
+        if e == 0 {
+            _z = _wr_u32(dst, i, s)
+        } else if e == 31 {
+            _z = _wr_u32(dst, i, s | 0x7F800000 | (m << 13))
+        } else {
+            _z = _wr_u32(dst, i, s | ((e + 112) << 23) | (m << 13))
+        }
+    }
+    return 0
+}
+
+fn _layernorm_exec(job: i64) -> i64 {
+    if _ctx_get(72) != 0 {
+        return __f32_layernorm(job)
+    }
+    dst = _rd(job, 0)
+    src = _rd(job, 8)
+    gam = _rd(job, 16)
+    bet = _rd(job, 24)
+    rows = _rd(job, 32)
+    cols = _rd(job, 40)
+    eps = f64_from_bits(_rd(job, 48))
+    for r in 0..rows {
+        off = r * cols
+        mu = 0.0
+        for c in 0..cols { mu = mu + _ld32(src, off + c) }
+        mu = mu / f64(cols)
+        vv = 0.0
+        for c in 0..cols {
+            d = _ld32(src, off + c) - mu
+            vv = vv + d * d
+        }
+        rstd = 1.0 / f64_sqrt(vv / f64(cols) + eps)
+        for c in 0..cols {
+            y = (_ld32(src, off + c) - mu) * rstd
+            if gam != 0 { y = y * _ld32(gam, c) }
+            if bet != 0 { y = y + _ld32(bet, c) }
+            _z = _st32(dst, off + c, f64_bits(y))
+        }
+    }
+    return 0
+}
+
+fn _softmax_rows_exec(dst: i64, src: i64, rows: i64, cols: i64, causal: i64) -> i64 {
+    if _ctx_get(72) != 0 {
+        return __f32_softmax_rows(dst, src, rows, cols, causal)
+    }
+    for r in 0..rows {
+        off = r * cols
+        lim = cols
+        if causal != 0 and r + 1 < cols { lim = r + 1 }
+        mx = _ld32(src, off)
+        for c in 1..lim {
+            v = _ld32(src, off + c)
+            if v > mx { mx = v }
+        }
+        ss = 0.0
+        for c in 0..lim {
+            e = m_exp(_ld32(src, off + c) - mx)
+            _z = _st32(dst, off + c, f64_bits(e))
+            ss = ss + e
+        }
+        inv_s = 1.0 / ss
+        for c in 0..lim {
+            _z = _st32(dst, off + c, f64_bits(_ld32(dst, off + c) * inv_s))
+        }
+        for c in lim..cols {
+            _z = _st32(dst, off + c, 0)
+        }
+    }
+    return 0
+}
+
+fn _gelu_f32_exec(dst: i64, src: i64, n: i64) -> i64 {
+    if _ctx_get(72) != 0 {
+        return __f32_gelu(dst, src, n)
+    }
+    c_k = 0.7978845608028654
+    for i in 0..n {
+        x = _ld32(src, i)
+        u = c_k * (x + 0.044715 * x * x * x)
+        y = 0.5 * x * (1.0 + m_tanh(u))
+        _z = _st32(dst, i, f64_bits(y))
+    }
+    return 0
+}
+
+fn _alloc_aligned_bytes_uninit(bytes: i64) -> i64 {
+    if bytes <= 0 { return 0 }
+    raw = _arena_alloc_fast(bytes + 64)
+    if raw == 0 { return 0 }
+    rem = raw & 63
+    if rem != 0 { return raw + (64 - rem) }
+    return raw
+}
+
+fn _make_packed16_like(src: i64, magic: i64) -> i64 {
+    num = _rd(src, T_OFF_NUMEL)
+    hdr = _arena_alloc_fast(T_HDR_BYTES)
+    if hdr == 0 { return 0 }
+    dp = _alloc_aligned_bytes_uninit(num * 2 + 8)
+    _wr(hdr, T_OFF_MAGIC, magic)
+    _wr(hdr, T_OFF_NDIM, _rd(src, T_OFF_NDIM))
+    _wr(hdr, T_OFF_NUMEL, num)
+    _wr(hdr, T_OFF_DATA, dp)
+    _wr(hdr, T_OFF_GRAD, 0)
+    _wr(hdr, T_OFF_REQ, 0)
+    _wr(hdr, T_OFF_S0, _rd(src, T_OFF_S0))
+    _wr(hdr, T_OFF_S1, _rd(src, T_OFF_S1))
+    _wr(hdr, T_OFF_S2, _rd(src, T_OFF_S2))
+    _wr(hdr, T_OFF_S3, _rd(src, T_OFF_S3))
+    _wr(hdr, T_OFF_ST0, _rd(src, T_OFF_ST0))
+    _wr(hdr, T_OFF_ST1, _rd(src, T_OFF_ST1))
+    _wr(hdr, T_OFF_ST2, _rd(src, T_OFF_ST2))
+    _wr(hdr, T_OFF_ST3, _rd(src, T_OFF_ST3))
+    return hdr
+}
+
+fn _make_f32_like(src: i64) -> i64 {
+    num = _rd(src, T_OFF_NUMEL)
+    hdr = _arena_alloc_fast(T_HDR_BYTES)
+    if hdr == 0 { return 0 }
+    dp = _alloc_aligned_f32_uninit(num)
+    _wr(hdr, T_OFF_MAGIC, T_MAGIC_F32)
+    _wr(hdr, T_OFF_NDIM, _rd(src, T_OFF_NDIM))
+    _wr(hdr, T_OFF_NUMEL, num)
+    _wr(hdr, T_OFF_DATA, dp)
+    _wr(hdr, T_OFF_GRAD, 0)
+    _wr(hdr, T_OFF_REQ, 0)
+    _wr(hdr, T_OFF_S0, _rd(src, T_OFF_S0))
+    _wr(hdr, T_OFF_S1, _rd(src, T_OFF_S1))
+    _wr(hdr, T_OFF_S2, _rd(src, T_OFF_S2))
+    _wr(hdr, T_OFF_S3, _rd(src, T_OFF_S3))
+    _wr(hdr, T_OFF_ST0, _rd(src, T_OFF_ST0))
+    _wr(hdr, T_OFF_ST1, _rd(src, T_OFF_ST1))
+    _wr(hdr, T_OFF_ST2, _rd(src, T_OFF_ST2))
+    _wr(hdr, T_OFF_ST3, _rd(src, T_OFF_ST3))
+    return hdr
+}
+
+fn is_bf16(t: i64) -> i64 {
+    if _rd(t, T_OFF_MAGIC) == T_MAGIC_BF16 { return 1 }
+    return 0
+}
+
+fn is_fp16(t: i64) -> i64 {
+    if _rd(t, T_OFF_MAGIC) == T_MAGIC_FP16 { return 1 }
+    return 0
+}
+
+fn elem_bytes(t: i64) -> i64 {
+    mg = _rd(t, T_OFF_MAGIC)
+    if mg == T_MAGIC { return 8 }
+    if mg == T_MAGIC_F32 { return 4 }
+    if mg == T_MAGIC_BF16 or mg == T_MAGIC_FP16 { return 2 }
+    return 0
+}
+
+fn storage_bytes(t: i64) -> i64 {
+    return _rd(t, T_OFF_NUMEL) * elem_bytes(t)
+}
+
+fn to_bf16(t_f32: i64) -> i64 {
+    out = _make_packed16_like(t_f32, T_MAGIC_BF16)
+    _to_bf16_raw(_rd(out, T_OFF_DATA), _rd(t_f32, T_OFF_DATA), _rd(t_f32, T_OFF_NUMEL))
+    return out
+}
+
+fn bf16_to_f32(t_bf16: i64) -> i64 {
+    out = _make_f32_like(t_bf16)
+    _from_bf16_raw(_rd(out, T_OFF_DATA), _rd(t_bf16, T_OFF_DATA), _rd(t_bf16, T_OFF_NUMEL))
+    return out
+}
+
+fn to_fp16(t_f32: i64) -> i64 {
+    out = _make_packed16_like(t_f32, T_MAGIC_FP16)
+    _to_fp16_raw(_rd(out, T_OFF_DATA), _rd(t_f32, T_OFF_DATA), _rd(t_f32, T_OFF_NUMEL))
+    return out
+}
+
+fn fp16_to_f32(t_fp16: i64) -> i64 {
+    out = _make_f32_like(t_fp16)
+    _from_fp16_raw(_rd(out, T_OFF_DATA), _rd(t_fp16, T_OFF_DATA), _rd(t_fp16, T_OFF_NUMEL))
+    return out
+}
+
+# ---- Binary Weight / Checkpoint Serialization ("STRATW01" + 64-bit FNV-1a checksum) ----
+
+fn _t_cstr(p: []u8) -> i64 {
+    n = p.len
+    if n > 511 { n = 511 }
+    for i in 0..n { _t_pbuf[i] = p[i] }
+    _t_pbuf[n] = 0
+    sl = _t_pbuf[0..512]
+    return sys.slice_ptr(sl)
+}
+
+fn _write_all(fd: i64, ptr: i64, n: i64) -> i64 {
+    done = 0
+    loop done < n {
+        w = sys.write(fd, ptr + done, n - done)
+        if w <= 0 { return -1 }
+        done = done + w
+    }
+    return 0
+}
+
+fn _read_all_exact(fd: i64, ptr: i64, n: i64) -> i64 {
+    done = 0
+    loop done < n {
+        r = sys.read(fd, ptr + done, n - done)
+        if r <= 0 { return -1 }
+        done = done + r
+    }
+    return 0
+}
+
+fn _fnv1a_update(h: i64, ptr: i64, nbytes: i64) -> i64 {
+    words = nbytes / 8
+    rem = nbytes & 7
+    acc = h
+    for i in 0..words {
+        acc = (acc ^ __mem_ld64(ptr + i * 8)) * 1099511628211
+    }
+    if rem > 0 {
+        mask = (1 << (rem * 8)) - 1
+        acc = (acc ^ (__mem_ld64(ptr + words * 8) & mask)) * 1099511628211
+    }
+    return acc
+}
+
+fn save_checkpoint(path: []u8, arr_ptr: i64, count: i64) -> i64 {
+    if count <= 0 { return -1 }
+    # O_WRONLY (1) | O_CREAT (64) | O_TRUNC (512) = 577, mode 0644 = 420
+    fd = sys.open(_t_cstr(path), 577, 420)
+    if fd < 0 { return -1 }
+    hdr_sl = _ckpt_hdr[0..64]
+    hdr = sys.slice_ptr(hdr_sl)
+    _wr(hdr, 0, CKPT_MAGIC)
+    _wr(hdr, 8, 1)
+    _wr(hdr, 16, count)
+    if _write_all(fd, hdr, 24) != 0 {
+        sys.close(fd)
+        return -1
+    }
+    ck = 0xCBF29CE484222325
+    for i in 0..count {
+        t = _rd(arr_ptr, i * 8)
+        nb = storage_bytes(t)
+        if nb <= 0 {
+            sys.close(fd)
+            return -1
+        }
+        _wr(hdr, 0, _rd(t, T_OFF_MAGIC))
+        _wr(hdr, 8, _rd(t, T_OFF_NDIM))
+        _wr(hdr, 16, _rd(t, T_OFF_NUMEL))
+        _wr(hdr, 24, _rd(t, T_OFF_S0))
+        _wr(hdr, 32, _rd(t, T_OFF_S1))
+        _wr(hdr, 40, _rd(t, T_OFF_S2))
+        _wr(hdr, 48, _rd(t, T_OFF_S3))
+        _wr(hdr, 56, nb)
+        if _write_all(fd, hdr, 64) != 0 {
+            sys.close(fd)
+            return -1
+        }
+        ck = _fnv1a_update(ck, hdr, 64)
+        dp = _rd(t, T_OFF_DATA)
+        if _write_all(fd, dp, nb) != 0 {
+            sys.close(fd)
+            return -1
+        }
+        ck = _fnv1a_update(ck, dp, nb)
+    }
+    _wr(hdr, 0, ck)
+    rc = _write_all(fd, hdr, 8)
+    sys.close(fd)
+    return rc
+}
+
+fn load_checkpoint(path: []u8, out_arr_ptr: i64, max_count: i64) -> i64 {
+    fd = sys.open(_t_cstr(path), 0, 0)
+    if fd < 0 { return -1 }
+    hdr_sl = _ckpt_hdr[0..64]
+    hdr = sys.slice_ptr(hdr_sl)
+    if _read_all_exact(fd, hdr, 24) != 0 {
+        sys.close(fd)
+        return -1
+    }
+    if _rd(hdr, 0) != CKPT_MAGIC or _rd(hdr, 8) != 1 {
+        sys.close(fd)
+        return -1
+    }
+    count = _rd(hdr, 16)
+    if count <= 0 or count > max_count {
+        sys.close(fd)
+        return -1
+    }
+    ck = 0xCBF29CE484222325
+    for i in 0..count {
+        if _read_all_exact(fd, hdr, 64) != 0 {
+            sys.close(fd)
+            return -1
+        }
+        ck = _fnv1a_update(ck, hdr, 64)
+        mg = _rd(hdr, 0)
+        nd = _rd(hdr, 8)
+        num = _rd(hdr, 16)
+        d0 = _rd(hdr, 24)
+        d1 = _rd(hdr, 32)
+        d2 = _rd(hdr, 40)
+        d3 = _rd(hdr, 48)
+        nb = _rd(hdr, 56)
+        eb = 0
+        if mg == T_MAGIC { eb = 8 }
+        else if mg == T_MAGIC_F32 { eb = 4 }
+        else if mg == T_MAGIC_BF16 or mg == T_MAGIC_FP16 { eb = 2 }
+        if eb == 0 or num <= 0 or nb != num * eb {
+            sys.close(fd)
+            return -1
+        }
+        th = _arena_alloc_fast(T_HDR_BYTES)
+        dp = _alloc_aligned_bytes_uninit(nb + 8)
+        if th == 0 or dp == 0 {
+            sys.close(fd)
+            return -1
+        }
+        if _read_all_exact(fd, dp, nb) != 0 {
+            sys.close(fd)
+            return -1
+        }
+        ck = _fnv1a_update(ck, dp, nb)
+        _wr(th, T_OFF_MAGIC, mg)
+        _wr(th, T_OFF_NDIM, nd)
+        _wr(th, T_OFF_NUMEL, num)
+        _wr(th, T_OFF_DATA, dp)
+        _wr(th, T_OFF_GRAD, 0)
+        _wr(th, T_OFF_REQ, 0)
+        _wr(th, T_OFF_S0, d0)
+        _wr(th, T_OFF_S1, d1)
+        _wr(th, T_OFF_S2, d2)
+        _wr(th, T_OFF_S3, d3)
+        st3 = 1
+        st2 = d3
+        st1 = d2 * d3
+        st0 = d1 * d2 * d3
+        if nd == 1 { st0 = 1 }
+        if nd == 2 { st0 = d1; st1 = 1 }
+        _wr(th, T_OFF_ST0, st0)
+        _wr(th, T_OFF_ST1, st1)
+        _wr(th, T_OFF_ST2, st2)
+        _wr(th, T_OFF_ST3, st3)
+        _z = _wr(out_arr_ptr, i * 8, th)
+    }
+    if _read_all_exact(fd, hdr, 8) != 0 {
+        sys.close(fd)
+        return -1
+    }
+    sys.close(fd)
+    if _rd(hdr, 0) != ck { return -2 }
+    return count
+}
+
+fn save_tensor(t: i64, path: []u8) -> i64 {
+    slot = _arena_alloc_fast(8)
+    _z = _wr(slot, 0, t)
+    return save_checkpoint(path, slot, 1)
+}
+
+fn load_tensor(path: []u8) -> i64 {
+    slot = _arena_alloc_fast(8)
+    rc = load_checkpoint(path, slot, 1)
+    if rc != 1 { return 0 }
+    return _rd(slot, 0)
+}
+
+# ---- 4D f32 Tensor Helpers (NCHW layout for Conv2D) ----
+
+fn _make_f32_4d(d0: i64, d1: i64, d2: i64, d3: i64, zero_init: i64) -> i64 {
+    num = d0 * d1 * d2 * d3
+    hdr = _arena_alloc_fast(T_HDR_BYTES)
+    if hdr == 0 { return 0 }
+    dp = 0
+    if zero_init != 0 { dp = _alloc_aligned_f32(num) } else { dp = _alloc_aligned_f32_uninit(num) }
+    _wr(hdr, T_OFF_MAGIC, T_MAGIC_F32)
+    _wr(hdr, T_OFF_NDIM, 4)
+    _wr(hdr, T_OFF_NUMEL, num)
+    _wr(hdr, T_OFF_DATA, dp)
+    _wr(hdr, T_OFF_GRAD, 0)
+    _wr(hdr, T_OFF_REQ, 0)
+    _wr(hdr, T_OFF_S0, d0)
+    _wr(hdr, T_OFF_S1, d1)
+    _wr(hdr, T_OFF_S2, d2)
+    _wr(hdr, T_OFF_S3, d3)
+    _wr(hdr, T_OFF_ST0, d1 * d2 * d3)
+    _wr(hdr, T_OFF_ST1, d2 * d3)
+    _wr(hdr, T_OFF_ST2, d3)
+    _wr(hdr, T_OFF_ST3, 1)
+    return hdr
+}
+
+fn zeros_f32_4d(n: i64, c: i64, h: i64, w: i64) -> i64 { return _make_f32_4d(n, c, h, w, 1) }
+fn empty_f32_4d(n: i64, c: i64, h: i64, w: i64) -> i64 { return _make_f32_4d(n, c, h, w, 0) }
+
+fn get4_f32(t: i64, n: i64, c: i64, h: i64, w: i64) -> f64 {
+    idx = n * _rd(t, T_OFF_ST0) + c * _rd(t, T_OFF_ST1) + h * _rd(t, T_OFF_ST2) + w
+    return _ld32(_rd(t, T_OFF_DATA), idx)
+}
+
+fn set4_f32(t: i64, n: i64, c: i64, h: i64, w: i64, val: f64) -> i64 {
+    idx = n * _rd(t, T_OFF_ST0) + c * _rd(t, T_OFF_ST1) + h * _rd(t, T_OFF_ST2) + w
+    return _st32(_rd(t, T_OFF_DATA), idx, f64_bits(val))
+}
+
+# ---- NN Layers (Conv2D via im2col + AVX-512 GEMM, LayerNorm, Dropout, Softmax, GELU) ----
+
+# Fast x86-64 span copy for f32 arrays (2 floats per 64-bit load/store; unaligned-safe)
+fn _copy_f32_span(dst: i64, src: i64, count: i64) -> i64 {
+    pairs = count / 2
+    for i in 0..pairs {
+        off = i * 8
+        _z = __mem_st64(dst + off, __mem_ld64(src + off))
+    }
+    if (count & 1) != 0 {
+        _z = _wr_u32(dst, count - 1, _rd_u32(src, count - 1))
+    }
+    return 0
+}
+
+# Conv2D NCHW: x=[N, C_in, H, W], w=[C_out, C_in, KH, KW], b=[1, C_out] (or 0)
+fn conv2d_f32(x: i64, w: i64, b: i64, stride_sz: i64, pad: i64) -> i64 {
+    bn = _rd(x, T_OFF_S0)
+    ci = _rd(x, T_OFF_S1)
+    ih = _rd(x, T_OFF_S2)
+    iw = _rd(x, T_OFF_S3)
+    co = _rd(w, T_OFF_S0)
+    kh = _rd(w, T_OFF_S2)
+    kw = _rd(w, T_OFF_S3)
+    oh = (ih + 2 * pad - kh) / stride_sz + 1
+    ow = (iw + 2 * pad - kw) / stride_sz + 1
+    kdim = ci * kh * kw
+    npix = oh * ow
+    out = empty_f32_4d(bn, co, oh, ow)
+    xp = _rd(x, T_OFF_DATA)
+    wp = _rd(w, T_OFF_DATA)
+    op = _rd(out, T_OFF_DATA)
+    bp = 0
+    if b != 0 { bp = _rd(b, T_OFF_DATA) }
+
+    mk = ctx_mark()
+    col_n = kdim * npix
+    col = _alloc_aligned_f32_uninit(col_n)
+    ones = 0
+    if bp != 0 {
+        ones = _alloc_aligned_f32_uninit(npix)
+        one_pair = 0x3F8000003F800000
+        hp = npix / 2
+        for i in 0..hp { _z = __mem_st64(ones + i * 8, one_pair) }
+        if (npix & 1) != 0 { _z = _wr_u32(ones, npix - 1, 0x3F800000) }
+    }
+    for n in 0..bn {
+        if pad > 0 {
+            _z = _ewise_f32(EW_ZERO, col, col, 0, col_n)
+        }
+        x_base = xp + n * ci * ih * iw * 4
+        row = 0
+        for ic in 0..ci {
+            xc = x_base + ic * ih * iw * 4
+            for ky in 0..kh {
+                oy0 = 0
+                oy1 = oh
+                if stride_sz == 1 {
+                    if pad - ky > 0 { oy0 = pad - ky }
+                    lim_y = ih + pad - ky
+                    if lim_y < oy1 { oy1 = lim_y }
+                }
+                for kx in 0..kw {
+                    col_row = col + row * npix * 4
+                    if stride_sz == 1 {
+                        ox0 = 0
+                        ox1 = ow
+                        if pad - kx > 0 { ox0 = pad - kx }
+                        lim_x = iw + pad - kx
+                        if lim_x < ox1 { ox1 = lim_x }
+                        span = ox1 - ox0
+                        if span > 0 {
+                            for oy in oy0..oy1 {
+                                iy = oy - pad + ky
+                                ix = ox0 - pad + kx
+                                _copy_f32_span(col_row + (oy * ow + ox0) * 4, xc + (iy * iw + ix) * 4, span)
+                            }
+                        }
+                    } else {
+                        for oy in 0..oh {
+                            iy = oy * stride_sz - pad + ky
+                            if iy >= 0 and iy < ih {
+                                for ox in 0..ow {
+                                    ix = ox * stride_sz - pad + kx
+                                    if ix >= 0 and ix < iw {
+                                        _z = _wr_u32(col_row, oy * ow + ox, _rd_u32(xc, iy * iw + ix))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    row = row + 1
+                }
+            }
+        }
+        out_n = op + n * co * npix * 4
+        gemm_f32_raw(out_n, wp, col, co, npix, kdim, 0, 0)
+        if bp != 0 {
+            for oc in 0..co {
+                bv = _ld32(bp, oc)
+                ob = out_n + oc * npix * 4
+                _z = _ewise_f32(EW_AXPY, ob, ones, f64_bits(bv), npix)
+            }
+        }
+    }
+    ctx_reset(mk)
+    return out
+}
+
+fn layernorm_f32(x: i64, gamma: i64, beta: i64, eps: f64) -> i64 {
+    rows = _rd(x, T_OFF_S0)
+    cols = _rd(x, T_OFF_S1)
+    out = empty_f32_2d(rows, cols)
+    gp = 0
+    bp = 0
+    if gamma != 0 { gp = _rd(gamma, T_OFF_DATA) }
+    if beta != 0 { bp = _rd(beta, T_OFF_DATA) }
+    job_sl = _ln_job[0..56]
+    job = sys.slice_ptr(job_sl)
+    _wr(job, 0, _rd(out, T_OFF_DATA))
+    _wr(job, 8, _rd(x, T_OFF_DATA))
+    _wr(job, 16, gp)
+    _wr(job, 24, bp)
+    _wr(job, 32, rows)
+    _wr(job, 40, cols)
+    _wr(job, 48, f64_bits(eps))
+    _layernorm_exec(job)
+    return out
+}
+
+fn dropout_f32(x: i64, p: f64, training: i64, seed: i64) -> i64 {
+    n = _rd(x, T_OFF_NUMEL)
+    out = empty_f32_2d(_rd(x, T_OFF_S0), _rd(x, T_OFF_S1))
+    xp = _rd(x, T_OFF_DATA)
+    op = _rd(out, T_OFF_DATA)
+    if training == 0 or p <= 0.0 {
+        _z = _ewise_f32(EW_SCALE, op, xp, f64_bits(1.0), n)
+        return out
+    }
+    keep = 1.0 - p
+    sc = 1.0 / keep
+    st = seed ^ 0x9E3779B97F4A7C15
+    if st == 0 { st = 0xD1B54A32D192ED03 }
+    for i in 0..n {
+        st = st ^ (st << 13)
+        st = st ^ ((st >> 7) & 0x01FFFFFFFFFFFFFF)
+        st = st ^ (st << 17)
+        # Uniform [0, 1) from top 53 bits
+        u = f64((st >> 11) & 0x1FFFFFFFFFFFFF) / 9007199254740992.0
+        if u < keep {
+            _z = _st32(op, i, f64_bits(_ld32(xp, i) * sc))
+        } else {
+            _z = _st32(op, i, 0)
+        }
+    }
+    return out
+}
+
+fn softmax_f32(x: i64) -> i64 {
+    rows = _rd(x, T_OFF_S0)
+    cols = _rd(x, T_OFF_S1)
+    out = empty_f32_2d(rows, cols)
+    _softmax_rows_exec(_rd(out, T_OFF_DATA), _rd(x, T_OFF_DATA), rows, cols, 0)
+    return out
+}
+
+fn softmax_causal_f32(x: i64) -> i64 {
+    rows = _rd(x, T_OFF_S0)
+    cols = _rd(x, T_OFF_S1)
+    out = empty_f32_2d(rows, cols)
+    _softmax_rows_exec(_rd(out, T_OFF_DATA), _rd(x, T_OFF_DATA), rows, cols, 1)
+    return out
+}
+
+fn gelu_f32(x: i64) -> i64 {
+    out = empty_f32_2d(_rd(x, T_OFF_S0), _rd(x, T_OFF_S1))
+    _gelu_f32_exec(_rd(out, T_OFF_DATA), _rd(x, T_OFF_DATA), _rd(x, T_OFF_NUMEL))
+    return out
+}
+
+fn linear_f32(x: i64, w: i64, b: i64) -> i64 {
+    m = _rd(x, T_OFF_S0)
+    k = _rd(x, T_OFF_S1)
+    n = _rd(w, T_OFF_S1)
+    out = empty_f32_2d(m, n)
+    op = _rd(out, T_OFF_DATA)
+    gemm_f32_raw(op, _rd(x, T_OFF_DATA), _rd(w, T_OFF_DATA), m, n, k, 0, 0)
+    if b != 0 {
+        bp = _rd(b, T_OFF_DATA)
+        for r in 0..m {
+            _z = _ewise_f32(EW_ADD, op + r * n * 4, op + r * n * 4, bp, n)
+        }
+    }
+    return out
+}
+
+# ---- Transformer Multi-Head Self-Attention & Pre-LN Block (f32 AVX-512) ----
+
+# x: [S, D], wq/wk/wv/wo: [D, D] -> returns [S, D]
+fn multi_head_attention_f32(x: i64, wq: i64, wk: i64, wv: i64, wo: i64, n_heads: i64, causal: i64) -> i64 {
+    seq = _rd(x, T_OFF_S0)
+    dim = _rd(x, T_OFF_S1)
+    dh = dim / n_heads
+    inv_sqrt = 1.0 / f64_sqrt(f64(dh))
+
+    out = empty_f32_2d(seq, dim)
+    mk = ctx_mark()
+    qp = _alloc_aligned_f32_uninit(seq * dim)
+    kp = _alloc_aligned_f32_uninit(seq * dim)
+    vp = _alloc_aligned_f32_uninit(seq * dim)
+    cp = _alloc_aligned_f32_uninit(seq * dim)
+    gemm_f32_raw(qp, _rd(x, T_OFF_DATA), _rd(wq, T_OFF_DATA), seq, dim, dim, 0, 0)
+    gemm_f32_raw(kp, _rd(x, T_OFF_DATA), _rd(wk, T_OFF_DATA), seq, dim, dim, 0, 0)
+    gemm_f32_raw(vp, _rd(x, T_OFF_DATA), _rd(wv, T_OFF_DATA), seq, dim, dim, 0, 0)
+
+    qh = _alloc_aligned_f32_uninit(seq * dh)
+    kh_t = _alloc_aligned_f32_uninit(dh * seq)
+    vh = _alloc_aligned_f32_uninit(seq * dh)
+    sc = _alloc_aligned_f32_uninit(seq * seq)
+    ctx_h = _alloc_aligned_f32_uninit(seq * dh)
+
+    for h in 0..n_heads {
+        h_off = h * dh
+        for r in 0..seq {
+            rb = (r * dim + h_off) * 4
+            db = r * dh * 4
+            _copy_f32_span(qh + db, qp + rb, dh)
+            _copy_f32_span(vh + db, vp + rb, dh)
+            k_row = kp + rb
+            for j in 0..dh {
+                _z = _wr_u32(kh_t, j * seq + r, _rd_u32(k_row, j))
+            }
+        }
+        # scores = (Q_h @ K_h^T) / sqrt(d_h)
+        gemm_f32_raw(sc, qh, kh_t, seq, seq, dh, 0, 0)
+        _z = _ewise_f32(EW_SCALE, sc, sc, f64_bits(inv_sqrt), seq * seq)
+        _softmax_rows_exec(sc, sc, seq, seq, causal)
+        # ctx_h = P_h @ V_h
+        gemm_f32_raw(ctx_h, sc, vh, seq, dh, seq, 0, 0)
+        for r in 0..seq {
+            _copy_f32_span(cp + (r * dim + h_off) * 4, ctx_h + r * dh * 4, dh)
+        }
+    }
+    gemm_f32_raw(_rd(out, T_OFF_DATA), cp, _rd(wo, T_OFF_DATA), seq, dim, dim, 0, 0)
+    ctx_reset(mk)
+    return out
+}
+
+# Pre-LN Transformer Block:
+# weights_ptr points to 12 i64 tensor handles:
+#   [0]=ln1_g, [1]=ln1_b, [2]=wq, [3]=wk, [4]=wv, [5]=wo,
+#   [6]=ln2_g, [7]=ln2_b, [8]=w1, [9]=b1, [10]=w2, [11]=b2
+fn transformer_block_f32(x: i64, weights_ptr: i64, n_heads: i64, causal: i64) -> i64 {
+    ln1_g = _rd(weights_ptr, 0)
+    ln1_b = _rd(weights_ptr, 8)
+    wq = _rd(weights_ptr, 16)
+    wk = _rd(weights_ptr, 24)
+    wv = _rd(weights_ptr, 32)
+    wo = _rd(weights_ptr, 40)
+    ln2_g = _rd(weights_ptr, 48)
+    ln2_b = _rd(weights_ptr, 56)
+    w1 = _rd(weights_ptr, 64)
+    b1 = _rd(weights_ptr, 72)
+    w2 = _rd(weights_ptr, 80)
+    b2 = _rd(weights_ptr, 88)
+
+    n1 = layernorm_f32(x, ln1_g, ln1_b, 1.0e-5)
+    attn = multi_head_attention_f32(n1, wq, wk, wv, wo, n_heads, causal)
+    x1 = add_f32(x, attn)
+    n2 = layernorm_f32(x1, ln2_g, ln2_b, 1.0e-5)
+    ff1 = gelu_f32(linear_f32(n2, w1, b1))
+    ff2 = linear_f32(ff1, w2, b2)
+    return add_f32(x1, ff2)
 }
