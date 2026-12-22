@@ -1,0 +1,1959 @@
+//! STRATA Native Package Manager & Alwaysdata-Ready Static Registry Client (`build/strata-pkg`)
+//! 100% pure STRATA, zero libc, zero heap allocations.
+//!
+//! Subcommands:
+//!   pkg pack <dir> [-o out.spkg] [--name N] [--version V] [--desc D] [--json]
+//!   pkg unpack <file.spkg> <dest_dir> [--sha256 HEX] [--json]
+//!   pkg inspect <file.spkg> [--json]
+//!   pkg index <spkg_dir> [-o index.json] [--base-url URL] [--registry NAME] [--json]
+//!   search [query] [--registry URL] [--json]
+//!   add <name>[@<ver>] [--path P | --git URL [--rev R] | --registry URL] [--json]
+//!   remove <name> [--json]
+//!   sync [--frozen] [--offline] [--registry URL] [--json]
+//!
+//! Transport:
+//!   file://...      direct zero-subprocess local copy
+//!   http://ip:port  direct std.net HTTP/1.0 GET (fallback to curl for hostnames/redirects)
+//!   https://...     curl via execve (--proto =https --tlsv1.2, strict URL validation)
+
+import std.atomic
+import std.fmt
+import std.fs
+import std.json_scan
+import std.net
+import std.os
+import std.sha256
+import std.spkg
+import std.sys
+import std.toml
+import strata_common
+
+# Static mmap'd buffers (0 B on disk)
+buf _toml[32768]
+buf _toml_out[65536]
+buf _lock_in[65536]
+buf _idx_buf[262144]
+buf _http_buf[262144]
+buf _meta_buf[4096]
+buf _str_pool[65536]
+buf _exec_argv[256]
+buf _exec_pool[16384]
+buf _wstat[16]
+buf _pipe_fd[16]
+buf _dents[16384]
+buf _fbuf[16384]
+buf _path_a[4096]
+buf _path_b[4096]
+buf _path_c[4096]
+buf _url_buf[2048]
+buf _cache_dir[1024]
+buf _reg_buf[1024]
+buf _env_tmp[1024]
+buf _bin_p[64]
+buf _hex_a[64]
+buf _hex_b[64]
+buf _fc_box[8]
+buf _sz_box[8]
+buf _tail_d[64]
+buf _rel_d[4096]
+buf _relpool_d[65536]
+buf _dirpool_d[16384]
+buf _digests[4096]
+buf _rrevs[4096]
+buf _lock_vers[4096]
+buf _lock_urls[16384]
+buf _lock_regs[16384]
+
+# Parsed registry index packages (max 256)
+table idx_pkgs[256] {
+    name_o: i64
+    name_l: i64
+    ver_o: i64
+    ver_l: i64
+    desc_o: i64
+    desc_l: i64
+    file_o: i64
+    file_l: i64
+    url_o: i64
+    url_l: i64
+    sha_o: i64
+    sha_l: i64
+    size: i64
+}
+buf _idx_pool[131072]
+
+# Dependencies from strata.toml (max 64)
+table deps[64] {
+    name_s: i64
+    name_l: i64
+    src_kind: i64  # 0=path, 1=git, 2=registry
+    val_s: i64     # path / git url / version
+    val_l: i64
+    rev_s: i64
+    rev_l: i64
+    sha_s: i64
+    sha_l: i64
+    reg_s: i64
+    reg_l: i64
+    dig_off: i64
+    rver_off: i64
+    rver_len: i64
+    rurl_off: i64
+    rurl_len: i64
+    rreg_off: i64
+    rreg_len: i64
+    rrev_off: i64
+    rrev_len: i64
+}
+
+# Lockfile entries (max 64)
+table ldeps[64] {
+    name_o: i64
+    name_l: i64
+    ver_o: i64
+    ver_l: i64
+    sha_o: i64
+    sha_l: i64
+    url_o: i64
+    url_l: i64
+    reg_o: i64
+    reg_l: i64
+}
+var g_lock_len: i64
+var g_ldep_cnt: i64
+
+# Tree walk for path/git dep sha256 (matching strata-fetch)
+table dfiles[512] { rel_off: i64, rel_len: i64 }
+table dstack[32] { rel_off: i64, rel_len: i64 }
+
+var g_toml_len, g_proj_s, g_proj_l, g_reg_s, g_reg_l, g_dep_cnt: i64
+var g_idx_cnt, g_idx_ppos, g_idx_len: i64
+var g_pool_pos, g_epool_pos: i64
+var g_envp: i64
+var g_rel_pos, g_file_cnt, g_dir_pos, g_sha_prefix, g_sha_tpos: i64
+var g_has_reg_dep: i64
+
+@no_alloc
+fn _rd8(addr: i64) -> i64 {
+    al = addr & -8
+    sh = (addr & 7) * 8
+    return (atomic.load(al) >> sh) & 255
+}
+
+@no_alloc
+fn _wr8(addr: i64, val: i64) {
+    al = addr & -8
+    sh = (addr & 7) * 8
+    mask = 255 << sh
+    cur = atomic.load(al)
+    atomic.store(al, (cur & (-1 - mask)) | ((val & 255) << sh))
+}
+
+@no_alloc
+fn _cstr_len(p: i64) -> i64 = fmt.cstr_len(p, 4096)
+
+@no_alloc
+fn _cstr_eq(p: i64, lit: []u8) -> i64 = strata_common.cstr_eq(p, lit)
+
+@no_alloc
+fn _bytes_eq(a: i64, al: i64, b: i64, bl: i64) -> i64 {
+    if al != bl { return 0 }
+    for i in 0..al {
+        if _rd8(a + i) != _rd8(b + i) { return 0 }
+    }
+    return 1
+}
+
+@no_alloc
+fn _lower(c: i64) -> i64 {
+    if c >= 65 and c <= 90 { return c + 32 }
+    return c
+}
+
+@no_alloc
+fn _bytes_eq_ci(a: i64, al: i64, b: i64, bl: i64) -> i64 {
+    if al != bl { return 0 }
+    for i in 0..al {
+        if _lower(_rd8(a + i)) != _lower(_rd8(b + i)) { return 0 }
+    }
+    return 1
+}
+
+@no_alloc
+fn _contains_ci(hay: i64, hl: i64, ned: i64, nl: i64) -> i64 {
+    if nl == 0 { return 1 }
+    if nl > hl { return 0 }
+    lim = hl - nl + 1
+    for i in 0..lim {
+        ok = 1
+        for j in 0..nl {
+            if _lower(_rd8(hay + i + j)) != _lower(_rd8(ned + j)) {
+                ok = 0
+                break
+            }
+        }
+        if ok == 1 { return 1 }
+    }
+    return 0
+}
+
+@no_alloc
+fn _starts_lit(p: i64, l: i64, lit: []u8) -> i64 {
+    if l < lit.len { return 0 }
+    for i in 0..lit.len {
+        if _rd8(p + i) != lit[i] { return 0 }
+    }
+    return 1
+}
+
+@no_alloc
+fn _copy_cstr(dst: i64, src: i64, src_len: i64, cap: i64) -> i64 {
+    n = src_len
+    if n >= cap { n = cap - 1 }
+    for i in 0..n { _wr8(dst + i, _rd8(src + i)) }
+    _wr8(dst + n, 0)
+    return n
+}
+
+@no_alloc
+fn _j_bytes(ptr: i64, len: i64) {
+    for i in 0..len { strata_common.j_ch_escaped(_rd8(ptr + i)) }
+}
+
+@no_alloc
+fn _j_raw_bytes(ptr: i64, len: i64) {
+    for i in 0..len { strata_common.j_ch(_rd8(ptr + i)) }
+}
+
+@no_alloc
+fn _puts(fd: i64, s: []u8) -> i64 = strata_common.puts(fd, s)
+
+@no_alloc
+fn _emit_err(want_json: i64, cmd: []u8, msg: []u8) {
+    if want_json == 1 {
+        strata_common.j_begin_pretty(cmd, 0)
+        strata_common.j_str(",\n  \"error\": \"")
+        strata_common.j_str(msg)
+        strata_common.j_str("\"\n}\n")
+        strata_common.j_flush(1)
+    } else {
+        _puts(2, "error: ")
+        _puts(2, msg)
+        _puts(2, "\n")
+    }
+}
+
+@no_alloc
+fn _sp_cstr(s: []u8) -> i64 {
+    sl = _exec_pool[0..16384]; base = sys.slice_ptr(sl)
+    if g_epool_pos + s.len + 2 >= 16384 { return base }
+    out = base + g_epool_pos
+    for i in 0..s.len { _wr8(out + i, s[i]) }
+    _wr8(out + s.len, 0)
+    g_epool_pos += s.len + 1
+    return out
+}
+
+@no_alloc
+fn _sp_bytes(p: i64, l: i64) -> i64 {
+    sl = _exec_pool[0..16384]; base = sys.slice_ptr(sl)
+    if g_epool_pos + l + 2 >= 16384 { return base }
+    out = base + g_epool_pos
+    for i in 0..l { _wr8(out + i, _rd8(p + i)) }
+    _wr8(out + l, 0)
+    g_epool_pos += l + 1
+    return out
+}
+
+@no_alloc
+fn _argv_set(idx: i64, ptr: i64) {
+    sl = _exec_argv[0..256]
+    atomic.store(sys.slice_ptr(sl) + idx * 8, ptr)
+}
+
+@no_alloc
+fn _read_file_into(path_p: i64, dst_p: i64, cap: i64) -> i64 {
+    fd = sys.open(path_p, 0, 0)
+    if fd < 0 { return -1 }
+    n = 0
+    loop n < cap {
+        r = sys.read(fd, dst_p + n, cap - n)
+        if r < 0 { sys.close(fd); return -1 }
+        if r == 0 { break }
+        n += r
+    }
+    sys.close(fd)
+    return n
+}
+
+@no_alloc
+fn _write_file_atomic(path_p: i64, data_p: i64, data_l: i64) -> i64 {
+    pl = _cstr_len(path_p)
+    if pl + 5 >= 4096 { return -1 }
+    tsl = _path_c[0..4096]; tp = sys.slice_ptr(tsl)
+    for i in 0..pl { _wr8(tp + i, _rd8(path_p + i)) }
+    _wr8(tp + pl, 46); _wr8(tp + pl + 1, 116); _wr8(tp + pl + 2, 109); _wr8(tp + pl + 3, 112); _wr8(tp + pl + 4, 0)
+    fd = sys.open(tp, 577, 420)
+    if fd < 0 { return -1 }
+    off = 0
+    loop off < data_l {
+        w = sys.write(fd, data_p + off, data_l - off)
+        if w <= 0 { sys.close(fd); sys.unlink(tp); return -1 }
+        off += w
+    }
+    sys.close(fd)
+    if sys.rename(tp, path_p) != 0 {
+        sys.unlink(tp)
+        return -1
+    }
+    return 0
+}
+
+@no_alloc
+fn _copy_file(src_p: i64, dst_p: i64) -> i64 {
+    ifd = sys.open(src_p, 0, 0)
+    if ifd < 0 { return -1 }
+    ofd = sys.open(dst_p, 577, 420)
+    if ofd < 0 { sys.close(ifd); return -1 }
+    fsl = _fbuf[0..16384]; fp = sys.slice_ptr(fsl)
+    loop 1 == 1 {
+        nr = sys.read(ifd, fp, 16384)
+        if nr < 0 { sys.close(ifd); sys.close(ofd); sys.unlink(dst_p); return -1 }
+        if nr == 0 { break }
+        off = 0
+        loop off < nr {
+            w = sys.write(ofd, fp + off, nr - off)
+            if w <= 0 { sys.close(ifd); sys.close(ofd); sys.unlink(dst_p); return -1 }
+            off += w
+        }
+    }
+    sys.close(ifd)
+    sys.close(ofd)
+    return 0
+}
+
+@no_alloc
+fn _valid_url(p: i64, l: i64) -> i64 {
+    if l <= 7 or l > 1024 { return 0 }
+    if _rd8(p) == 45 { return 0 } # reject leading '-'
+    ok_scheme = 0
+    if _starts_lit(p, l, "https://") == 1 { ok_scheme = 1 }
+    if _starts_lit(p, l, "http://") == 1 { ok_scheme = 1 }
+    if _starts_lit(p, l, "file://") == 1 { ok_scheme = 1 }
+    if ok_scheme == 0 { return 0 }
+    for i in 0..l {
+        c = _rd8(p + i)
+        if c <= 32 or c >= 127 { return 0 }
+    }
+    return 1
+}
+
+@no_alloc
+fn _valid_git_url(p: i64, l: i64) -> i64 {
+    if l <= 4 or l > 1024 { return 0 }
+    if _rd8(p) == 45 { return 0 }
+    ok = 0
+    if _starts_lit(p, l, "https://") == 1 { ok = 1 }
+    if _starts_lit(p, l, "http://") == 1 { ok = 1 }
+    if _starts_lit(p, l, "file://") == 1 { ok = 1 }
+    if _starts_lit(p, l, "ssh://") == 1 { ok = 1 }
+    if ok == 0 { return 0 }
+    for i in 0..l {
+        c = _rd8(p + i)
+        if c <= 32 or c >= 127 { return 0 }
+    }
+    return 1
+}
+
+@no_alloc
+fn _run_cmd_quiet(bin_p: i64) -> i64 {
+    asl = _exec_argv[0..256]
+    pid = sys.fork()
+    if pid < 0 { return -1 }
+    if pid == 0 {
+        nfd = sys.open(_sp_cstr("/dev/null"), 2, 0)
+        if nfd >= 0 {
+            sys.dup2(nfd, 1)
+            sys.dup2(nfd, 2)
+            sys.close(nfd)
+        }
+        sys.execve(bin_p, sys.slice_ptr(asl), g_envp)
+        exit(127)
+    }
+    wsl = _wstat[0..16]; wp = sys.slice_ptr(wsl)
+    atomic.store(wp, 0)
+    if sys.wait4(pid, wp, 0, 0) < 0 { return -1 }
+    st = fs.rd_u32(wp)
+    if (st & 127) != 0 { return -1 }
+    return (st >> 8) & 255
+}
+
+@no_alloc
+fn _run_cmd_capture(bin_p: i64, out_p: i64, out_cap: i64) -> i64 {
+    psl = _pipe_fd[0..16]; pp = sys.slice_ptr(psl)
+    if sys.pipe(pp) < 0 { return -1 }
+    rfd = fs.rd_u32(pp)
+    wfd = fs.rd_u32(pp + 4)
+    asl = _exec_argv[0..256]
+    pid = sys.fork()
+    if pid < 0 { sys.close(rfd); sys.close(wfd); return -1 }
+    if pid == 0 {
+        sys.close(rfd)
+        sys.dup2(wfd, 1)
+        sys.close(wfd)
+        nfd = sys.open(_sp_cstr("/dev/null"), 2, 0)
+        if nfd >= 0 { sys.dup2(nfd, 2); sys.close(nfd) }
+        sys.execve(bin_p, sys.slice_ptr(asl), g_envp)
+        exit(127)
+    }
+    sys.close(wfd)
+    got = 0
+    loop got < out_cap {
+        nr = sys.read(rfd, out_p + got, out_cap - got)
+        if nr <= 0 { break }
+        got += nr
+    }
+    sys.close(rfd)
+    wsl = _wstat[0..16]; wp = sys.slice_ptr(wsl)
+    atomic.store(wp, 0)
+    if sys.wait4(pid, wp, 0, 0) < 0 { return -1 }
+    st = fs.rd_u32(wp)
+    if (st & 127) != 0 { return -1 }
+    if ((st >> 8) & 255) != 0 { return -1 }
+    return got
+}
+
+@no_alloc
+fn _set_bin_path(s: []u8) -> i64 {
+    bsl = _bin_p[0..64]; bp = sys.slice_ptr(bsl)
+    n = s.len
+    if n >= 63 { n = 63 }
+    for i in 0..n { _wr8(bp + i, s[i]) }
+    _wr8(bp + n, 0)
+    return bp
+}
+
+@no_alloc
+fn _find_curl() -> i64 {
+    c1 = _set_bin_path("/usr/bin/curl")
+    if sys.access(c1, 1) == 0 { return c1 }
+    c2 = _set_bin_path("/bin/curl")
+    if sys.access(c2, 1) == 0 { return c2 }
+    return 0
+}
+
+# Pure std.net HTTP/1.0 GET for http://<ipv4>[:port]/<path> (zero subprocess!).
+# Returns 0 on success (writes body to dst_file_p), -1 to signal caller to fall back to curl.
+@no_alloc
+fn _http_ip_fetch_to_file(url_p: i64, url_l: i64, dst_file_p: i64) -> i64 {
+    if _starts_lit(url_p, url_l, "http://") == 0 { return -1 }
+    hp = url_p + 7
+    hl = url_l - 7
+    slash = hl
+    colon = -1
+    for i in 0..hl {
+        c = _rd8(hp + i)
+        if c == 47 { slash = i; break }
+        if c == 58 and colon < 0 { colon = i }
+    }
+    host_end = slash
+    port = 80
+    if colon >= 0 {
+        host_end = colon
+        port = 0
+        for i in (colon + 1)..slash {
+            dc = _rd8(hp + i)
+            if dc < 48 or dc > 57 { return -1 }
+            port = port * 10 + (dc - 48)
+        }
+        if port <= 0 or port > 65535 { return -1 }
+    }
+    # Require literal IPv4 dotted quad for direct std.net path
+    host_l = host_end
+    if host_l <= 0 or host_l > 64 { return -1 }
+    octs = 0; cur = 0; digs = 0; valid = 1
+    parts0 = 0; parts1 = 0; parts2 = 0; parts3 = 0
+    for i in 0..host_l {
+        c = _rd8(hp + i)
+        if c == 46 {
+            if digs == 0 or cur > 255 or octs >= 3 { valid = 0; break }
+            if octs == 0 { parts0 = cur }
+            else if octs == 1 { parts1 = cur }
+            else { parts2 = cur }
+            octs += 1; cur = 0; digs = 0
+        } else if c >= 48 and c <= 57 {
+            cur = cur * 10 + (c - 48)
+            digs += 1
+        } else {
+            valid = 0; break
+        }
+    }
+    if valid == 0 or octs != 3 or digs == 0 or cur > 255 { return -1 }
+    parts3 = cur
+    ip_nbo = net.ipv4(parts0, parts1, parts2, parts3)
+    host_sl = slice_from_raw(hp, host_l)
+    path_sl = "/"
+    if slash < hl { path_sl = slice_from_raw(hp + slash, hl - slash) }
+    hsl = _http_buf[0..262144]; hb = sys.slice_ptr(hsl)
+    nr = net.http_get_ip(ip_nbo, port, host_sl, path_sl, hb, 262144, 15000)
+    if nr <= 0 { return -1 }
+    rsl = _http_buf[0..nr]
+    code = net.http_status_code(rsl)
+    if code != 200 { return -1 }
+    hend = net.http_header_end(rsl)
+    if hend < 0 or hend > nr { return -1 }
+    if _write_file_atomic(dst_file_p, hb + hend, nr - hend) != 0 { return -2 }
+    return 0
+}
+
+# Fetch URL (file://, http://ipv4:port, or https:///http:// via curl) into dst_file_p.
+@no_alloc
+fn _fetch_url_to_file(url_p: i64, url_l: i64, dst_file_p: i64) -> i64 {
+    if _valid_url(url_p, url_l) == 0 { return -1 }
+    if _starts_lit(url_p, url_l, "file://") == 1 {
+        psl = _path_b[0..4096]; pp = sys.slice_ptr(psl)
+        _copy_cstr(pp, url_p + 7, url_l - 7, 4096)
+        return _copy_file(pp, dst_file_p)
+    }
+    if _starts_lit(url_p, url_l, "http://") == 1 {
+        hrc = _http_ip_fetch_to_file(url_p, url_l, dst_file_p)
+        if hrc == 0 { return 0 }
+        if hrc == -2 { return -1 }
+    }
+    g_epool_pos = 0
+    curl_p = _find_curl()
+    if curl_p == 0 { return -1 }
+    _argv_set(0, curl_p)
+    _argv_set(1, _sp_cstr("-fsSL"))
+    _argv_set(2, _sp_cstr("--max-time"))
+    _argv_set(3, _sp_cstr("60"))
+    if _starts_lit(url_p, url_l, "https://") == 1 {
+        _argv_set(4, _sp_cstr("--proto"))
+        _argv_set(5, _sp_cstr("=https"))
+        _argv_set(6, _sp_cstr("--tlsv1.2"))
+        _argv_set(7, _sp_cstr("-o"))
+        _argv_set(8, dst_file_p)
+        _argv_set(9, _sp_bytes(url_p, url_l))
+        _argv_set(10, 0)
+    } else {
+        _argv_set(4, _sp_cstr("--proto"))
+        _argv_set(5, _sp_cstr("=http,https"))
+        _argv_set(6, _sp_cstr("-o"))
+        _argv_set(7, dst_file_p)
+        _argv_set(8, _sp_bytes(url_p, url_l))
+        _argv_set(9, 0)
+    }
+    rc = _run_cmd_quiet(curl_p)
+    if rc != 0 { sys.unlink(dst_file_p); return -1 }
+    return 0
+}
+
+@no_alloc
+fn _join_url(dst_p: i64, base_p: i64, base_l: i64, suffix_p: i64, suffix_l: i64) -> i64 {
+    pos = 0
+    for i in 0..base_l {
+        if pos >= 2040 { return -1 }
+        _wr8(dst_p + pos, _rd8(base_p + i)); pos += 1
+    }
+    if pos > 0 and _rd8(dst_p + pos - 1) != 47 and suffix_l > 0 and _rd8(suffix_p) != 47 {
+        _wr8(dst_p + pos, 47); pos += 1
+    }
+    for i in 0..suffix_l {
+        if pos >= 2040 { return -1 }
+        _wr8(dst_p + pos, _rd8(suffix_p + i)); pos += 1
+    }
+    _wr8(dst_p + pos, 0)
+    return pos
+}
+
+@no_alloc
+fn _resolve_cache_dir() -> i64 {
+    csl = _cache_dir[0..1024]; cp = sys.slice_ptr(csl)
+    esl = _env_tmp[0..1024]; ep = sys.slice_ptr(esl)
+    n = fmt.read_env("STRATA_HOME", ep, 1024)
+    if n > 0 {
+        suf = "/cache/spkg"
+        pos = _copy_cstr(cp, ep, n, 900)
+        for i in 0..suf.len { _wr8(cp + pos + i, suf[i]) }
+        _wr8(cp + pos + suf.len, 0)
+        fs.mkdir_p(cp, 493)
+        return pos + suf.len
+    }
+    n = fmt.read_env("HOME", ep, 1024)
+    if n > 0 {
+        suf = "/.strata/cache/spkg"
+        pos = _copy_cstr(cp, ep, n, 900)
+        for i in 0..suf.len { _wr8(cp + pos + i, suf[i]) }
+        _wr8(cp + pos + suf.len, 0)
+        fs.mkdir_p(cp, 493)
+        return pos + suf.len
+    }
+    loc = ".strata/cache/spkg"
+    for i in 0..loc.len { _wr8(cp + i, loc[i]) }
+    _wr8(cp + loc.len, 0)
+    fs.mkdir_p(cp, 493)
+    return loc.len
+}
+
+# Parse registry index.json into idx_pkgs[]
+@no_alloc
+fn _idx_store_str(src: i64, len: i64) -> i64 {
+    if len <= 0 { return 0 }
+    if g_idx_ppos + len + 1 >= 131072 { return 0 }
+    psl = _idx_pool[0..131072]; pp = sys.slice_ptr(psl)
+    off = g_idx_ppos
+    for i in 0..len { _wr8(pp + off + i, _rd8(src + i)) }
+    _wr8(pp + off + len, 0)
+    g_idx_ppos += len + 1
+    return off
+}
+
+@no_alloc
+fn _parse_index_json(base: i64, blen: i64) -> i64 {
+    g_idx_cnt = 0
+    g_idx_ppos = 0
+    pk = json_scan.find_key(base, blen, "packages", 0)
+    if pk < 0 { return -1 }
+    p = pk
+    loop p < blen and _rd8(base + p) != 91 { p += 1 } # '['
+    if p >= blen { return -1 }
+    p += 1
+    loop p < blen and g_idx_cnt < 256 {
+        loop p < blen {
+            c = _rd8(base + p)
+            if c == 123 or c == 93 { break } # '{' or ']'
+            p += 1
+        }
+        if p >= blen or _rd8(base + p) == 93 { break }
+        obj_s = p
+        depth = 0; in_str = 0; esc = 0
+        loop p < blen {
+            c = _rd8(base + p)
+            if in_str == 1 {
+                if esc == 1 { esc = 0 }
+                else if c == 92 { esc = 1 }
+                else if c == 34 { in_str = 0 }
+            } else {
+                if c == 34 { in_str = 1 }
+                else if c == 123 { depth += 1 }
+                else if c == 125 {
+                    depth -= 1
+                    if depth == 0 { p += 1; break }
+                }
+            }
+            p += 1
+        }
+        obj_l = p - obj_s
+        op = base + obj_s
+        ei = g_idx_cnt
+        ns = json_scan.str_val_start(op, obj_l, "name", 0)
+        ne = 0
+        if ns >= 0 { ne = json_scan.str_val_end(op, obj_l, ns) }
+        vs = json_scan.str_val_start(op, obj_l, "version", 0)
+        ve = 0
+        if vs >= 0 { ve = json_scan.str_val_end(op, obj_l, vs) }
+        ds = json_scan.str_val_start(op, obj_l, "description", 0)
+        de = 0
+        if ds >= 0 { de = json_scan.str_val_end(op, obj_l, ds) }
+        fs_s = json_scan.str_val_start(op, obj_l, "file", 0)
+        fs_e = 0
+        if fs_s >= 0 { fs_e = json_scan.str_val_end(op, obj_l, fs_s) }
+        us = json_scan.str_val_start(op, obj_l, "url", 0)
+        ue = 0
+        if us >= 0 { ue = json_scan.str_val_end(op, obj_l, us) }
+        hs = json_scan.str_val_start(op, obj_l, "sha256", 0)
+        he = 0
+        if hs >= 0 { he = json_scan.str_val_end(op, obj_l, hs) }
+        sz = json_scan.extract_int(op, obj_l, "size", 0)
+        if ns >= 0 and ne > ns and vs >= 0 and ve > vs and hs >= 0 and he - hs == 64 {
+            idx_pkgs.name_o[ei] = _idx_store_str(op + ns, ne - ns)
+            idx_pkgs.name_l[ei] = ne - ns
+            idx_pkgs.ver_o[ei] = _idx_store_str(op + vs, ve - vs)
+            idx_pkgs.ver_l[ei] = ve - vs
+            if ds >= 0 and de > ds {
+                idx_pkgs.desc_o[ei] = _idx_store_str(op + ds, de - ds)
+                idx_pkgs.desc_l[ei] = de - ds
+            } else {
+                idx_pkgs.desc_o[ei] = 0; idx_pkgs.desc_l[ei] = 0
+            }
+            if fs_s >= 0 and fs_e > fs_s {
+                idx_pkgs.file_o[ei] = _idx_store_str(op + fs_s, fs_e - fs_s)
+                idx_pkgs.file_l[ei] = fs_e - fs_s
+            } else {
+                idx_pkgs.file_o[ei] = 0; idx_pkgs.file_l[ei] = 0
+            }
+            if us >= 0 and ue > us {
+                idx_pkgs.url_o[ei] = _idx_store_str(op + us, ue - us)
+                idx_pkgs.url_l[ei] = ue - us
+            } else {
+                idx_pkgs.url_o[ei] = 0; idx_pkgs.url_l[ei] = 0
+            }
+            idx_pkgs.sha_o[ei] = _idx_store_str(op + hs, he - hs)
+            idx_pkgs.sha_l[ei] = he - hs
+            idx_pkgs.size[ei] = sz
+            g_idx_cnt += 1
+        }
+    }
+    return g_idx_cnt
+}
+
+@no_alloc
+fn _fetch_registry_index(reg_p: i64, reg_l: i64) -> i64 {
+    usl = _url_buf[0..2048]; up = sys.slice_ptr(usl)
+    suf = "index.json"
+    ul = 0
+    # If URL already ends with index.json, keep it; else append /index.json
+    if reg_l >= 10 and _bytes_eq(reg_p + reg_l - 10, 10, sys.slice_ptr(suf), 10) == 1 {
+        ul = _copy_cstr(up, reg_p, reg_l, 2048)
+    } else {
+        ul = _join_url(up, reg_p, reg_l, sys.slice_ptr(suf), 10)
+    }
+    if ul <= 0 { return -1 }
+    tmp_p = _sp_cstr("/tmp/strata_pkg_idx.json")
+    if _fetch_url_to_file(up, ul, tmp_p) != 0 { return -1 }
+    isl = _idx_buf[0..262144]; ip = sys.slice_ptr(isl)
+    n = _read_file_into(tmp_p, ip, 262144)
+    sys.unlink(tmp_p)
+    if n <= 0 { return -1 }
+    g_idx_len = n
+    return _parse_index_json(ip, n)
+}
+
+@no_alloc
+fn _parse_toml() -> i64 {
+    tsl = _toml[0..32768]; tp = sys.slice_ptr(tsl)
+    g_proj_s = 0; g_proj_l = 0
+    g_reg_s = 0; g_reg_l = 0
+    g_dep_cnt = 0
+    g_has_reg_dep = 0
+    pos = 0; sec = 0
+    loop pos < g_toml_len {
+        le = pos
+        loop le < g_toml_len and _toml[le] != 10 { le += 1 }
+        a = toml.trim_left(tp, pos, le)
+        b = toml.trim_right(tp, a, le)
+        if a < b and _toml[a] == 91 {
+            if b - a >= 9 and toml.match_lit(tp, a, g_toml_len, "[project]") == 1 { sec = 1 }
+            else if b - a >= 10 and toml.match_lit(tp, a, g_toml_len, "[registry]") == 1 { sec = 3 }
+            else if b - a >= 14 and toml.match_lit(tp, a, g_toml_len, "[dependencies]") == 1 { sec = 2 }
+            else { sec = 0 }
+        } else if a < b and _toml[a] != 35 {
+            if sec == 1 and toml.match_lit(tp, a, g_toml_len, "name") == 1 {
+                q = toml.find_quoted_val(tp, a, b, "name")
+                if q >= 0 { g_proj_s = q; g_proj_l = toml.quoted_end(tp, q, b) - q }
+            } else if sec == 3 and toml.match_lit(tp, a, g_toml_len, "url") == 1 {
+                q = toml.find_quoted_val(tp, a, b, "url")
+                if q >= 0 { g_reg_s = q; g_reg_l = toml.quoted_end(tp, q, b) - q }
+            } else if sec == 2 {
+                eqp = a
+                loop eqp < b and _toml[eqp] != 61 { eqp += 1 }
+                if eqp < b and g_dep_cnt < 64 {
+                    nb = toml.trim_right(tp, a, eqp)
+                    di = g_dep_cnt
+                    ps = toml.find_quoted_val(tp, eqp + 1, b, "path")
+                    gs = toml.find_quoted_val(tp, eqp + 1, b, "git")
+                    vs = toml.find_quoted_val(tp, eqp + 1, b, "version")
+                    shs = toml.find_quoted_val(tp, eqp + 1, b, "sha256")
+                    shl = 0
+                    if shs >= 0 { shl = toml.quoted_end(tp, shs, b) - shs } else { shs = 0 }
+                    rs = toml.find_quoted_val(tp, eqp + 1, b, "rev")
+                    rl = 0
+                    if rs >= 0 { rl = toml.quoted_end(tp, rs, b) - rs } else { rs = 0 }
+                    rgs = toml.find_quoted_val(tp, eqp + 1, b, "registry")
+                    rgl = 0
+                    if rgs >= 0 { rgl = toml.quoted_end(tp, rgs, b) - rgs } else { rgs = 0 }
+                    # Also accept bare string shorthand: foo = "1.0.0"
+                    if ps < 0 and gs < 0 and vs < 0 {
+                        qa = toml.trim_left(tp, eqp + 1, b)
+                        if qa < b and _toml[qa] == 34 {
+                            vs = qa + 1
+                        }
+                    }
+                    deps.name_s[di] = a; deps.name_l[di] = nb - a
+                    deps.sha_s[di] = shs; deps.sha_l[di] = shl
+                    deps.rev_s[di] = rs; deps.rev_l[di] = rl
+                    deps.reg_s[di] = rgs; deps.reg_l[di] = rgl
+                    deps.dig_off[di] = di * 64
+                    deps.rver_off[di] = di * 64; deps.rver_len[di] = 0
+                    deps.rurl_off[di] = di * 256; deps.rurl_len[di] = 0
+                    deps.rreg_off[di] = di * 256; deps.rreg_len[di] = 0
+                    deps.rrev_off[di] = di * 64; deps.rrev_len[di] = 0
+                    if ps >= 0 {
+                        deps.src_kind[di] = 0
+                        deps.val_s[di] = ps
+                        deps.val_l[di] = toml.quoted_end(tp, ps, b) - ps
+                        g_dep_cnt += 1
+                    } else if gs >= 0 {
+                        deps.src_kind[di] = 1
+                        deps.val_s[di] = gs
+                        deps.val_l[di] = toml.quoted_end(tp, gs, b) - gs
+                        g_dep_cnt += 1
+                    } else if vs >= 0 {
+                        deps.src_kind[di] = 2
+                        deps.val_s[di] = vs
+                        deps.val_l[di] = toml.quoted_end(tp, vs, b) - vs
+                        g_has_reg_dep = 1
+                        g_dep_cnt += 1
+                    }
+                }
+            }
+        }
+        pos = le + 1
+    }
+    return 1
+}
+
+@no_alloc
+fn _dep_gt(sa: i64, la: i64, sb: i64, lb: i64) -> i64 {
+    mn = la
+    if lb < mn { mn = lb }
+    for i in 0..mn {
+        if _toml[sa + i] != _toml[sb + i] {
+            if _toml[sa + i] > _toml[sb + i] { return 1 }
+            return 0
+        }
+    }
+    if la > lb { return 1 }
+    return 0
+}
+
+@no_alloc
+fn _sort_deps() {
+    for i in 1..g_dep_cnt {
+        ns = deps.name_s[i]; nl = deps.name_l[i]
+        sk = deps.src_kind[i]; vs = deps.val_s[i]; vl = deps.val_l[i]
+        rs = deps.rev_s[i]; rl = deps.rev_l[i]; ss = deps.sha_s[i]; sl = deps.sha_l[i]
+        rgs = deps.reg_s[i]; rgl = deps.reg_l[i]; doff = deps.dig_off[i]
+        rv_o = deps.rver_off[i]; ru_o = deps.rurl_off[i]; rr_o = deps.rreg_off[i]; rrv_o = deps.rrev_off[i]
+        j = i - 1
+        loop j >= 0 {
+            if _dep_gt(deps.name_s[j], deps.name_l[j], ns, nl) == 0 { break }
+            deps.name_s[j + 1] = deps.name_s[j]; deps.name_l[j + 1] = deps.name_l[j]
+            deps.src_kind[j + 1] = deps.src_kind[j]
+            deps.val_s[j + 1] = deps.val_s[j]; deps.val_l[j + 1] = deps.val_l[j]
+            deps.rev_s[j + 1] = deps.rev_s[j]; deps.rev_l[j + 1] = deps.rev_l[j]
+            deps.sha_s[j + 1] = deps.sha_s[j]; deps.sha_l[j + 1] = deps.sha_l[j]
+            deps.reg_s[j + 1] = deps.reg_s[j]; deps.reg_l[j + 1] = deps.reg_l[j]
+            deps.dig_off[j + 1] = deps.dig_off[j]
+            deps.rver_off[j + 1] = deps.rver_off[j]; deps.rurl_off[j + 1] = deps.rurl_off[j]
+            deps.rreg_off[j + 1] = deps.rreg_off[j]; deps.rrev_off[j + 1] = deps.rrev_off[j]
+            j -= 1
+        }
+        deps.name_s[j + 1] = ns; deps.name_l[j + 1] = nl
+        deps.src_kind[j + 1] = sk; deps.val_s[j + 1] = vs; deps.val_l[j + 1] = vl
+        deps.rev_s[j + 1] = rs; deps.rev_l[j + 1] = rl
+        deps.sha_s[j + 1] = ss; deps.sha_l[j + 1] = sl
+        deps.reg_s[j + 1] = rgs; deps.reg_l[j + 1] = rgl
+        deps.dig_off[j + 1] = doff
+        deps.rver_off[j + 1] = rv_o; deps.rurl_off[j + 1] = ru_o
+        deps.rreg_off[j + 1] = rr_o; deps.rrev_off[j + 1] = rrv_o
+    }
+}
+
+# Parse existing strata.lock for --frozen / --offline resolution
+@no_alloc
+fn _parse_lockfile() -> i64 {
+    g_ldep_cnt = 0
+    lsl = _lock_in[0..65536]; lp = sys.slice_ptr(lsl)
+    g_lock_len = _read_file_into(_sp_cstr("strata.lock"), lp, 65536)
+    if g_lock_len <= 0 { return 0 }
+    dk = json_scan.find_key(lp, g_lock_len, "dependencies", 0)
+    if dk < 0 { return 0 }
+    p = dk
+    loop p < g_lock_len and _rd8(lp + p) != 123 { p += 1 }
+    if p >= g_lock_len { return 0 }
+    p += 1
+    loop p < g_lock_len and g_ldep_cnt < 64 {
+        loop p < g_lock_len {
+            c = _rd8(lp + p)
+            if c == 34 or c == 125 { break }
+            p += 1
+        }
+        if p >= g_lock_len or _rd8(lp + p) == 125 { break }
+        ns = p + 1
+        ne = ns
+        loop ne < g_lock_len and _rd8(lp + ne) != 34 { ne += 1 }
+        p = ne + 1
+        loop p < g_lock_len and _rd8(lp + p) != 123 { p += 1 }
+        if p >= g_lock_len { break }
+        os = p; depth = 0; in_s = 0; esc = 0
+        loop p < g_lock_len {
+            c = _rd8(lp + p)
+            if in_s == 1 {
+                if esc == 1 { esc = 0 }
+                else if c == 92 { esc = 1 }
+                else if c == 34 { in_s = 0 }
+            } else {
+                if c == 34 { in_s = 1 }
+                else if c == 123 { depth += 1 }
+                else if c == 125 { depth -= 1; if depth == 0 { p += 1; break } }
+            }
+            p += 1
+        }
+        op = lp + os; ol = p - os
+        vs = json_scan.str_val_start(op, ol, "version", 0); ve = 0
+        if vs >= 0 { ve = json_scan.str_val_end(op, ol, vs) }
+        hs = json_scan.str_val_start(op, ol, "sha256", 0); he = 0
+        if hs >= 0 { he = json_scan.str_val_end(op, ol, hs) }
+        us = json_scan.str_val_start(op, ol, "url", 0); ue = 0
+        if us >= 0 { ue = json_scan.str_val_end(op, ol, us) }
+        rs = json_scan.str_val_start(op, ol, "registry", 0); re = 0
+        if rs >= 0 { re = json_scan.str_val_end(op, ol, rs) }
+        li = g_ldep_cnt
+        ldeps.name_o[li] = ns; ldeps.name_l[li] = ne - ns
+        if vs >= 0 { ldeps.ver_o[li] = os + vs; ldeps.ver_l[li] = ve - vs } else { ldeps.ver_o[li] = 0; ldeps.ver_l[li] = 0 }
+        if hs >= 0 { ldeps.sha_o[li] = os + hs; ldeps.sha_l[li] = he - hs } else { ldeps.sha_o[li] = 0; ldeps.sha_l[li] = 0 }
+        if us >= 0 { ldeps.url_o[li] = os + us; ldeps.url_l[li] = ue - us } else { ldeps.url_o[li] = 0; ldeps.url_l[li] = 0 }
+        if rs >= 0 { ldeps.reg_o[li] = os + rs; ldeps.reg_l[li] = re - rs } else { ldeps.reg_o[li] = 0; ldeps.reg_l[li] = 0 }
+        g_ldep_cnt += 1
+    }
+    return g_ldep_cnt
+}
+
+@no_alloc
+fn _find_lock_dep(np: i64, nl: i64) -> i64 {
+    lsl = _lock_in[0..65536]; lp = sys.slice_ptr(lsl)
+    for i in 0..g_ldep_cnt {
+        if _bytes_eq(lp + ldeps.name_o[i], ldeps.name_l[i], np, nl) == 1 { return i }
+    }
+    return -1
+}
+
+# Deterministic *.core tree SHA-256 (compatible with strata-fetch)
+@no_alloc
+fn _d_sha_byte(b: i64) {
+    _tail_d[g_sha_tpos] = b & 255
+    g_sha_tpos += 1
+    if g_sha_tpos == 64 {
+        for i in 0..64 { sha256.set_blk(i, _tail_d[i]) }
+        sha256.compress()
+        g_sha_prefix += 64
+        g_sha_tpos = 0
+    }
+}
+
+@no_alloc
+fn _hash_tree(dir_p: i64, out_hex64: i64) -> i64 {
+    if fs.is_dir(dir_p) == 0 { return -1 }
+    g_file_cnt = 0; g_rel_pos = 0; g_dir_pos = 0
+    dstack.rel_off[0] = 0; dstack.rel_len[0] = 0
+    sp = 1
+    psl = _path_a[0..4096]; pp = sys.slice_ptr(psl)
+    dsl = _dents[0..16384]; dp = sys.slice_ptr(dsl)
+    dpsl = _dirpool_d[0..16384]; dpp = sys.slice_ptr(dpsl)
+    rsl = _rel_d[0..4096]; rp = sys.slice_ptr(rsl)
+    loop sp > 0 {
+        sp -= 1
+        co = dstack.rel_off[sp]; cl = dstack.rel_len[sp]
+        pos = _copy_cstr(pp, dir_p, _cstr_len(dir_p), 2000)
+        if cl > 0 {
+            if pos > 0 and _rd8(pp + pos - 1) != 47 { _wr8(pp + pos, 47); pos += 1 }
+            for k in 0..cl { _wr8(pp + pos + k, _rd8(dpp + co + k)) }
+            pos += cl
+            _wr8(pp + pos, 0)
+        }
+        dfd = sys.open(pp, 65536, 0)
+        if dfd < 0 { return -1 }
+        loop 1 == 1 {
+            nr = sys.getdents64(dfd, dp, 16384)
+            if nr <= 0 { break }
+            off = 0
+            loop off < nr {
+                reclen = _rd8(dp + off + 16) | (_rd8(dp + off + 17) << 8)
+                if reclen <= 0 { break }
+                np = dp + off + 19; nl = 0
+                loop np + nl < dp + off + reclen and _rd8(np + nl) != 0 { nl += 1 }
+                skip = 0
+                if nl == 1 and _rd8(np) == 46 { skip = 1 }
+                if nl == 2 and _rd8(np) == 46 and _rd8(np + 1) == 46 { skip = 1 }
+                if nl == 4 and _rd8(np) == 46 and _rd8(np + 1) == 103 and _rd8(np + 2) == 105 and _rd8(np + 3) == 116 { skip = 1 }
+                if skip == 0 {
+                    rl = 0
+                    for k in 0..cl { _wr8(rp + rl, _rd8(dpp + co + k)); rl += 1 }
+                    if cl > 0 { _wr8(rp + rl, 47); rl += 1 }
+                    for k in 0..nl { _wr8(rp + rl, _rd8(np + k)); rl += 1 }
+                    fp_pos = _copy_cstr(pp, dir_p, _cstr_len(dir_p), 2000)
+                    if fp_pos > 0 and _rd8(pp + fp_pos - 1) != 47 { _wr8(pp + fp_pos, 47); fp_pos += 1 }
+                    for k in 0..rl { _wr8(pp + fp_pos + k, _rd8(rp + k)) }
+                    _wr8(pp + fp_pos + rl, 0)
+                    if fs.is_symlink(pp) == 0 {
+                        if fs.is_dir(pp) == 1 and sp < 32 and g_dir_pos + rl <= 16384 {
+                            dstack.rel_off[sp] = g_dir_pos; dstack.rel_len[sp] = rl
+                            for k in 0..rl { _wr8(dpp + g_dir_pos + k, _rd8(rp + k)) }
+                            g_dir_pos += rl; sp += 1
+                        } else if fs.is_reg(pp) == 1 and nl > 5 and _rd8(np + nl - 5) == 46 and _rd8(np + nl - 4) == 99 and _rd8(np + nl - 3) == 111 and _rd8(np + nl - 2) == 114 and _rd8(np + nl - 1) == 101 {
+                            if g_file_cnt < 512 and g_rel_pos + rl <= 65536 {
+                                dfiles.rel_off[g_file_cnt] = g_rel_pos; dfiles.rel_len[g_file_cnt] = rl
+                                for k in 0..rl { _relpool_d[g_rel_pos + k] = _rd8(rp + k) }
+                                g_rel_pos += rl; g_file_cnt += 1
+                            }
+                        }
+                    }
+                }
+                off += reclen
+            }
+        }
+        sys.close(dfd)
+    }
+    # Sort relative paths lexicographically
+    for i in 1..g_file_cnt {
+        oi = dfiles.rel_off[i]; li = dfiles.rel_len[i]
+        j = i - 1
+        loop j >= 0 {
+            oj = dfiles.rel_off[j]; lj = dfiles.rel_len[j]
+            mn = li
+            if lj < mn { mn = lj }
+            gt = 0; decided = 0
+            for k in 0..mn {
+                if _relpool_d[oj + k] != _relpool_d[oi + k] {
+                    if _relpool_d[oj + k] > _relpool_d[oi + k] { gt = 1 }
+                    decided = 1; break
+                }
+            }
+            if decided == 0 and lj > li { gt = 1 }
+            if gt == 0 { break }
+            dfiles.rel_off[j + 1] = oj; dfiles.rel_len[j + 1] = lj
+            j -= 1
+        }
+        dfiles.rel_off[j + 1] = oi; dfiles.rel_len[j + 1] = li
+    }
+    sha256.reset(); g_sha_prefix = 0; g_sha_tpos = 0
+    fsl = _fbuf[0..16384]; fp = sys.slice_ptr(fsl)
+    for i in 0..g_file_cnt {
+        ro = dfiles.rel_off[i]; rl = dfiles.rel_len[i]
+        for k in 0..rl { _d_sha_byte(_relpool_d[ro + k]) }
+        _d_sha_byte(0)
+        fp_pos = _copy_cstr(pp, dir_p, _cstr_len(dir_p), 2000)
+        if fp_pos > 0 and _rd8(pp + fp_pos - 1) != 47 { _wr8(pp + fp_pos, 47); fp_pos += 1 }
+        for k in 0..rl { _wr8(pp + fp_pos + k, _relpool_d[ro + k]) }
+        _wr8(pp + fp_pos + rl, 0)
+        fd = sys.open(pp, 0, 0)
+        if fd < 0 { return -1 }
+        loop 1 == 1 {
+            nr = sys.read(fd, fp, 16384)
+            if nr <= 0 { break }
+            for k in 0..nr { _d_sha_byte(_rd8(fp + k)) }
+        }
+        sys.close(fd)
+        _d_sha_byte(0)
+    }
+    tsl = _tail_d[0..64]
+    sha256.finish_mem(sys.slice_ptr(tsl), g_sha_tpos, g_sha_prefix)
+    for i in 0..32 {
+        bv = sha256.out_byte(i)
+        hi = (bv >> 4) & 15; lo = bv & 15
+        if hi < 10 { _wr8(out_hex64 + i * 2, 48 + hi) } else { _wr8(out_hex64 + i * 2, 87 + hi) }
+        if lo < 10 { _wr8(out_hex64 + i * 2 + 1, 48 + lo) } else { _wr8(out_hex64 + i * 2 + 1, 87 + lo) }
+    }
+    return 0
+}
+
+@no_alloc
+fn _read_proj_meta_from_dir(dir_p: i64, out_name: i64, out_ver: i64) -> i64 {
+    psl = _path_a[0..4096]; pp = sys.slice_ptr(psl)
+    pos = _copy_cstr(pp, dir_p, _cstr_len(dir_p), 3900)
+    suf = "/strata.toml"
+    for i in 0..suf.len { _wr8(pp + pos + i, suf[i]) }
+    _wr8(pp + pos + suf.len, 0)
+    tsl = _toml[0..32768]; tp = sys.slice_ptr(tsl)
+    n = _read_file_into(pp, tp, 32768)
+    if n <= 0 { return 0 }
+    p = 0; sec = 0; got = 0
+    loop p < n {
+        le = p
+        loop le < n and _toml[le] != 10 { le += 1 }
+        a = toml.trim_left(tp, p, le)
+        b = toml.trim_right(tp, a, le)
+        if a < b and _toml[a] == 91 {
+            if b - a >= 9 and toml.match_lit(tp, a, n, "[project]") == 1 { sec = 1 } else { sec = 0 }
+        } else if sec == 1 and a < b and _toml[a] != 35 {
+            if toml.match_lit(tp, a, n, "name") == 1 {
+                q = toml.find_quoted_val(tp, a, b, "name")
+                if q >= 0 {
+                    qe = toml.quoted_end(tp, q, b)
+                    _copy_cstr(out_name, tp + q, qe - q, 128)
+                    got = got | 1
+                }
+            } else if toml.match_lit(tp, a, n, "version") == 1 {
+                q = toml.find_quoted_val(tp, a, b, "version")
+                if q >= 0 {
+                    qe = toml.quoted_end(tp, q, b)
+                    _copy_cstr(out_ver, tp + q, qe - q, 128)
+                    got = got | 2
+                }
+            }
+        }
+        p = le + 1
+    }
+    return got
+}
+
+@no_alloc
+fn _parse_opt_flag(argv_ptr: i64, argc: i64, start: i64, flag: []u8) -> i64 {
+    i = start
+    loop i < argc {
+        ap = atomic.load(argv_ptr + i * 8)
+        if _cstr_eq(ap, flag) == 1 and i + 1 < argc {
+            return atomic.load(argv_ptr + (i + 1) * 8)
+        }
+        i += 1
+    }
+    return 0
+}
+
+@no_alloc
+fn _has_flag(argv_ptr: i64, argc: i64, start: i64, flag: []u8) -> i64 {
+    i = start
+    loop i < argc {
+        ap = atomic.load(argv_ptr + i * 8)
+        if _cstr_eq(ap, flag) == 1 { return 1 }
+        i += 1
+    }
+    return 0
+}
+
+@no_alloc
+fn _cmd_pkg(argv_ptr: i64, argc: i64) -> i64 {
+    want_json = _has_flag(argv_ptr, argc, 2, "--json")
+    if argc < 3 {
+        _emit_err(want_json, "pkg", "Usage: strata pkg <pack|unpack|inspect|index> ...")
+        return 2
+    }
+    sub = atomic.load(argv_ptr + 16)
+    if _cstr_eq(sub, "pack") == 1 {
+        if argc < 4 { _emit_err(want_json, "pkg pack", "Usage: strata pkg pack <dir> [-o out.spkg] [--name N] [--version V] [--desc D] [--json]"); return 2 }
+        dir_p = atomic.load(argv_ptr + 24)
+        out_p = _parse_opt_flag(argv_ptr, argc, 4, "-o")
+        name_p = _parse_opt_flag(argv_ptr, argc, 4, "--name")
+        ver_p = _parse_opt_flag(argv_ptr, argc, 4, "--version")
+        desc_p = _parse_opt_flag(argv_ptr, argc, 4, "--desc")
+        nsl = _url_buf[0..128]; np = sys.slice_ptr(nsl); _wr8(np, 0)
+        vsl = _url_buf[128..256]; vp = sys.slice_ptr(vsl); _wr8(vp, 0)
+        _read_proj_meta_from_dir(dir_p, np, vp)
+        if name_p != 0 { _copy_cstr(np, name_p, _cstr_len(name_p), 128) }
+        if ver_p != 0 { _copy_cstr(vp, ver_p, _cstr_len(ver_p), 128) }
+        if _cstr_len(vp) == 0 { dv = "0.1.0"; _copy_cstr(vp, sys.slice_ptr(dv), dv.len, 128) }
+        nl = _cstr_len(np); vl = _cstr_len(vp)
+        if spkg.valid_pkg_name(np, nl) == 0 { _emit_err(want_json, "pkg pack", "Invalid or missing package name (set [project] name or --name)"); return 1 }
+        if spkg.valid_version(vp, vl) == 0 { _emit_err(want_json, "pkg pack", "Invalid version string"); return 1 }
+        if out_p == 0 {
+            psl = _path_b[0..4096]; op = sys.slice_ptr(psl)
+            pos = _copy_cstr(op, np, nl, 128)
+            _wr8(op + pos, 45); pos += 1
+            pos += _copy_cstr(op + pos, vp, vl, 128)
+            ext = ".spkg"
+            for i in 0..ext.len { _wr8(op + pos + i, ext[i]) }
+            _wr8(op + pos + ext.len, 0)
+            out_p = op
+        }
+        dl = 0
+        if desc_p != 0 { dl = _cstr_len(desc_p) }
+        hsl = _hex_a[0..64]; hp = sys.slice_ptr(hsl)
+        rc = spkg.pack_dir(dir_p, out_p, np, nl, vp, vl, desc_p, dl, hp)
+        if rc != 0 { _emit_err(want_json, "pkg pack", "Failed to pack directory into .spkg"); return 1 }
+        sz = fs.file_size(out_p)
+        if want_json == 1 {
+            strata_common.j_begin_pretty("pkg pack", 1)
+            strata_common.j_str(",\n  \"name\": \""); _j_bytes(np, nl)
+            strata_common.j_str("\",\n  \"version\": \""); _j_bytes(vp, vl)
+            strata_common.j_str("\",\n  \"output\": \""); _j_bytes(out_p, _cstr_len(out_p))
+            strata_common.j_str("\",\n  \"sha256\": \""); _j_raw_bytes(hp, 64)
+            strata_common.j_str("\",\n  \"size\": "); strata_common.j_int(sz)
+            strata_common.j_str("\n}\n")
+            strata_common.j_flush(1)
+        } else {
+            strata_common.j_reset()
+            strata_common.j_str("Packed "); _j_raw_bytes(out_p, _cstr_len(out_p))
+            strata_common.j_str(" ("); strata_common.j_int(sz); strata_common.j_str(" bytes, sha256=")
+            _j_raw_bytes(hp, 64); strata_common.j_str(")\n")
+            strata_common.j_flush(1)
+        }
+        return 0
+    }
+    if _cstr_eq(sub, "unpack") == 1 {
+        if argc < 5 { _emit_err(want_json, "pkg unpack", "Usage: strata pkg unpack <file.spkg> <dest_dir> [--sha256 HEX] [--json]"); return 2 }
+        pkg_p = atomic.load(argv_ptr + 24)
+        dest_p = atomic.load(argv_ptr + 32)
+        exp_p = _parse_opt_flag(argv_ptr, argc, 5, "--sha256")
+        exp_l = 0
+        if exp_p != 0 { exp_l = _cstr_len(exp_p) }
+        hsl = _hex_a[0..64]; hp = sys.slice_ptr(hsl)
+        rc = spkg.unpack_file(pkg_p, dest_p, exp_p, exp_l, hp)
+        if rc != 0 { _emit_err(want_json, "pkg unpack", "Failed to verify/unpack .spkg (bad hash, integrity, or unsafe path)"); return 1 }
+        if want_json == 1 {
+            strata_common.j_begin_pretty("pkg unpack", 1)
+            strata_common.j_str(",\n  \"dest\": \""); _j_bytes(dest_p, _cstr_len(dest_p))
+            strata_common.j_str("\",\n  \"sha256\": \""); _j_raw_bytes(hp, 64)
+            strata_common.j_str("\"\n}\n")
+            strata_common.j_flush(1)
+        } else {
+            strata_common.j_reset()
+            strata_common.j_str("Unpacked "); _j_raw_bytes(pkg_p, _cstr_len(pkg_p))
+            strata_common.j_str(" -> "); _j_raw_bytes(dest_p, _cstr_len(dest_p)); strata_common.j_ch(10)
+            strata_common.j_flush(1)
+        }
+        return 0
+    }
+    if _cstr_eq(sub, "inspect") == 1 {
+        if argc < 4 { _emit_err(want_json, "pkg inspect", "Usage: strata pkg inspect <file.spkg> [--json]"); return 2 }
+        pkg_p = atomic.load(argv_ptr + 24)
+        msl = _meta_buf[0..4096]; mp = sys.slice_ptr(msl)
+        hsl = _hex_a[0..64]; hp = sys.slice_ptr(hsl)
+        fsl = _fc_box[0..8]; fcp = sys.slice_ptr(fsl)
+        ssl = _sz_box[0..8]; szp = sys.slice_ptr(ssl)
+        rc = spkg.inspect_file(pkg_p, mp, 4096, hp, fcp, szp)
+        if rc != 0 { _emit_err(want_json, "pkg inspect", "Invalid or tampered .spkg archive"); return 1 }
+        fc = atomic.load(fcp); sz = atomic.load(szp)
+        if want_json == 1 {
+            strata_common.j_begin_pretty("pkg inspect", 1)
+            strata_common.j_str(",\n  \"file\": \""); _j_bytes(pkg_p, _cstr_len(pkg_p))
+            strata_common.j_str("\",\n  \"metadata\": "); _j_raw_bytes(mp, _cstr_len(mp))
+            strata_common.j_str(",\n  \"files\": "); strata_common.j_int(fc)
+            strata_common.j_str(",\n  \"size\": "); strata_common.j_int(sz)
+            strata_common.j_str(",\n  \"sha256\": \""); _j_raw_bytes(hp, 64)
+            strata_common.j_str("\"\n}\n")
+            strata_common.j_flush(1)
+        } else {
+            strata_common.j_reset()
+            strata_common.j_str("spkg "); _j_raw_bytes(pkg_p, _cstr_len(pkg_p))
+            strata_common.j_str(" | files="); strata_common.j_int(fc)
+            strata_common.j_str(" | size="); strata_common.j_int(sz)
+            strata_common.j_str(" | sha256="); _j_raw_bytes(hp, 64)
+            strata_common.j_str("\nmetadata: "); _j_raw_bytes(mp, _cstr_len(mp)); strata_common.j_ch(10)
+            strata_common.j_flush(1)
+        }
+        return 0
+    }
+    if _cstr_eq(sub, "index") == 1 {
+        if argc < 4 { _emit_err(want_json, "pkg index", "Usage: strata pkg index <spkg_dir> [-o index.json] [--base-url URL] [--registry NAME] [--json]"); return 2 }
+        dir_p = atomic.load(argv_ptr + 24)
+        out_p = _parse_opt_flag(argv_ptr, argc, 4, "-o")
+        base_url_p = _parse_opt_flag(argv_ptr, argc, 4, "--base-url")
+        reg_name_p = _parse_opt_flag(argv_ptr, argc, 4, "--registry")
+        if out_p == 0 { out_p = _sp_cstr("index.json") }
+        if reg_name_p == 0 { reg_name_p = _sp_cstr("strata-registry") }
+        if fs.is_dir(dir_p) == 0 { _emit_err(want_json, "pkg index", "Directory does not exist"); return 1 }
+
+        dfd = sys.open(dir_p, 65536, 0)
+        if dfd < 0 { _emit_err(want_json, "pkg index", "Cannot open directory"); return 1 }
+        g_idx_cnt = 0; g_idx_ppos = 0
+        dsl = _dents[0..16384]; dp = sys.slice_ptr(dsl)
+        psl = _path_a[0..4096]; pp = sys.slice_ptr(psl)
+        msl = _meta_buf[0..4096]; mp = sys.slice_ptr(msl)
+        hsl = _hex_a[0..64]; hp = sys.slice_ptr(hsl)
+        fsl = _fc_box[0..8]; fcp = sys.slice_ptr(fsl)
+        ssl = _sz_box[0..8]; szp = sys.slice_ptr(ssl)
+        loop 1 == 1 {
+            nr = sys.getdents64(dfd, dp, 16384)
+            if nr <= 0 { break }
+            off = 0
+            loop off < nr {
+                reclen = _rd8(dp + off + 16) | (_rd8(dp + off + 17) << 8)
+                if reclen <= 0 { break }
+                np = dp + off + 19; nl = 0
+                loop np + nl < dp + off + reclen and _rd8(np + nl) != 0 { nl += 1 }
+                if nl > 5 and _rd8(np + nl - 5) == 46 and _rd8(np + nl - 4) == 115 and _rd8(np + nl - 3) == 112 and _rd8(np + nl - 2) == 107 and _rd8(np + nl - 1) == 103 and g_idx_cnt < 256 {
+                    pos = _copy_cstr(pp, dir_p, _cstr_len(dir_p), 3900)
+                    if pos > 0 and _rd8(pp + pos - 1) != 47 { _wr8(pp + pos, 47); pos += 1 }
+                    for k in 0..nl { _wr8(pp + pos + k, _rd8(np + k)) }
+                    _wr8(pp + pos + nl, 0)
+                    if spkg.inspect_file(pp, mp, 4096, hp, fcp, szp) == 0 {
+                        ml = _cstr_len(mp)
+                        ns = json_scan.str_val_start(mp, ml, "name", 0); ne = 0
+                        if ns >= 0 { ne = json_scan.str_val_end(mp, ml, ns) }
+                        vs = json_scan.str_val_start(mp, ml, "version", 0); ve = 0
+                        if vs >= 0 { ve = json_scan.str_val_end(mp, ml, vs) }
+                        ds = json_scan.str_val_start(mp, ml, "description", 0); de = 0
+                        if ds >= 0 { de = json_scan.str_val_end(mp, ml, ds) }
+                        if ns >= 0 and ne > ns and vs >= 0 and ve > vs {
+                            ei = g_idx_cnt
+                            idx_pkgs.name_o[ei] = _idx_store_str(mp + ns, ne - ns)
+                            idx_pkgs.name_l[ei] = ne - ns
+                            idx_pkgs.ver_o[ei] = _idx_store_str(mp + vs, ve - vs)
+                            idx_pkgs.ver_l[ei] = ve - vs
+                            if ds >= 0 and de > ds {
+                                idx_pkgs.desc_o[ei] = _idx_store_str(mp + ds, de - ds)
+                                idx_pkgs.desc_l[ei] = de - ds
+                            } else {
+                                idx_pkgs.desc_o[ei] = 0; idx_pkgs.desc_l[ei] = 0
+                            }
+                            idx_pkgs.file_o[ei] = _idx_store_str(np, nl)
+                            idx_pkgs.file_l[ei] = nl
+                            if base_url_p != 0 {
+                                usl = _url_buf[0..2048]; up = sys.slice_ptr(usl)
+                                ul = _join_url(up, base_url_p, _cstr_len(base_url_p), np, nl)
+                                idx_pkgs.url_o[ei] = _idx_store_str(up, ul)
+                                idx_pkgs.url_l[ei] = ul
+                            } else {
+                                idx_pkgs.url_o[ei] = _idx_store_str(np, nl)
+                                idx_pkgs.url_l[ei] = nl
+                            }
+                            idx_pkgs.sha_o[ei] = _idx_store_str(hp, 64)
+                            idx_pkgs.sha_l[ei] = 64
+                            idx_pkgs.size[ei] = atomic.load(szp)
+                            g_idx_cnt += 1
+                        }
+                    }
+                }
+                off += reclen
+            }
+        }
+        sys.close(dfd)
+
+        # Sort by (name, version) deterministically
+        ipsl = _idx_pool[0..131072]; ipbase = sys.slice_ptr(ipsl)
+        for i in 1..g_idx_cnt {
+            no_ = idx_pkgs.name_o[i]; nl_ = idx_pkgs.name_l[i]
+            vo_ = idx_pkgs.ver_o[i]; vl_ = idx_pkgs.ver_l[i]
+            do_ = idx_pkgs.desc_o[i]; dl_ = idx_pkgs.desc_l[i]
+            fo_ = idx_pkgs.file_o[i]; fl_ = idx_pkgs.file_l[i]
+            uo_ = idx_pkgs.url_o[i]; ul_ = idx_pkgs.url_l[i]
+            so_ = idx_pkgs.sha_o[i]; sl_ = idx_pkgs.sha_l[i]
+            sz_ = idx_pkgs.size[i]
+            j = i - 1
+            loop j >= 0 {
+                mn = idx_pkgs.name_l[j]
+                if nl_ < mn { mn = nl_ }
+                gt = 0; dec = 0
+                for k in 0..mn {
+                    ca = _rd8(ipbase + idx_pkgs.name_o[j] + k)
+                    cb = _rd8(ipbase + no_ + k)
+                    if ca != cb {
+                        if ca > cb { gt = 1 }
+                        dec = 1; break
+                    }
+                }
+                if dec == 0 {
+                    if idx_pkgs.name_l[j] > nl_ { gt = 1 }
+                    else if idx_pkgs.name_l[j] == nl_ {
+                        if spkg.cmp_semver(ipbase + idx_pkgs.ver_o[j], idx_pkgs.ver_l[j], ipbase + vo_, vl_) > 0 { gt = 1 }
+                    }
+                }
+                if gt == 0 { break }
+                idx_pkgs.name_o[j + 1] = idx_pkgs.name_o[j]; idx_pkgs.name_l[j + 1] = idx_pkgs.name_l[j]
+                idx_pkgs.ver_o[j + 1] = idx_pkgs.ver_o[j]; idx_pkgs.ver_l[j + 1] = idx_pkgs.ver_l[j]
+                idx_pkgs.desc_o[j + 1] = idx_pkgs.desc_o[j]; idx_pkgs.desc_l[j + 1] = idx_pkgs.desc_l[j]
+                idx_pkgs.file_o[j + 1] = idx_pkgs.file_o[j]; idx_pkgs.file_l[j + 1] = idx_pkgs.file_l[j]
+                idx_pkgs.url_o[j + 1] = idx_pkgs.url_o[j]; idx_pkgs.url_l[j + 1] = idx_pkgs.url_l[j]
+                idx_pkgs.sha_o[j + 1] = idx_pkgs.sha_o[j]; idx_pkgs.sha_l[j + 1] = idx_pkgs.sha_l[j]
+                idx_pkgs.size[j + 1] = idx_pkgs.size[j]
+                j -= 1
+            }
+            idx_pkgs.name_o[j + 1] = no_; idx_pkgs.name_l[j + 1] = nl_
+            idx_pkgs.ver_o[j + 1] = vo_; idx_pkgs.ver_l[j + 1] = vl_
+            idx_pkgs.desc_o[j + 1] = do_; idx_pkgs.desc_l[j + 1] = dl_
+            idx_pkgs.file_o[j + 1] = fo_; idx_pkgs.file_l[j + 1] = fl_
+            idx_pkgs.url_o[j + 1] = uo_; idx_pkgs.url_l[j + 1] = ul_
+            idx_pkgs.sha_o[j + 1] = so_; idx_pkgs.sha_l[j + 1] = sl_
+            idx_pkgs.size[j + 1] = sz_
+        }
+
+        strata_common.j_reset()
+        strata_common.j_str("{\n  \"schema_version\": \"1.0\",\n  \"registry\": \"")
+        _j_bytes(reg_name_p, _cstr_len(reg_name_p))
+        strata_common.j_str("\",\n  \"packages\": [")
+        if g_idx_cnt > 0 {
+            strata_common.j_ch(10)
+            for i in 0..g_idx_cnt {
+                strata_common.j_str("    {\n      \"name\": \""); _j_bytes(ipbase + idx_pkgs.name_o[i], idx_pkgs.name_l[i])
+                strata_common.j_str("\",\n      \"version\": \""); _j_bytes(ipbase + idx_pkgs.ver_o[i], idx_pkgs.ver_l[i])
+                strata_common.j_str("\",\n      \"description\": \""); _j_bytes(ipbase + idx_pkgs.desc_o[i], idx_pkgs.desc_l[i])
+                strata_common.j_str("\",\n      \"file\": \""); _j_bytes(ipbase + idx_pkgs.file_o[i], idx_pkgs.file_l[i])
+                strata_common.j_str("\",\n      \"url\": \""); _j_bytes(ipbase + idx_pkgs.url_o[i], idx_pkgs.url_l[i])
+                strata_common.j_str("\",\n      \"sha256\": \""); _j_raw_bytes(ipbase + idx_pkgs.sha_o[i], idx_pkgs.sha_l[i])
+                strata_common.j_str("\",\n      \"size\": "); strata_common.j_int(idx_pkgs.size[i])
+                strata_common.j_str("\n    }")
+                if i + 1 < g_idx_cnt { strata_common.j_ch(44) }
+                strata_common.j_ch(10)
+            }
+            strata_common.j_str("  ]\n}\n")
+        } else {
+            strata_common.j_str("]\n}\n")
+        }
+        ofd = sys.open(out_p, 577, 420)
+        if ofd < 0 { _emit_err(want_json, "pkg index", "Cannot write index.json"); return 1 }
+        strata_common.j_flush(ofd)
+        sys.close(ofd)
+        if want_json == 1 {
+            strata_common.j_begin_pretty("pkg index", 1)
+            strata_common.j_str(",\n  \"output\": \""); _j_bytes(out_p, _cstr_len(out_p))
+            strata_common.j_str("\",\n  \"packages\": "); strata_common.j_int(g_idx_cnt)
+            strata_common.j_str("\n}\n")
+            strata_common.j_flush(1)
+        } else {
+            strata_common.j_reset()
+            strata_common.j_str("Indexed "); strata_common.j_int(g_idx_cnt)
+            strata_common.j_str(" package(s) -> "); _j_raw_bytes(out_p, _cstr_len(out_p)); strata_common.j_ch(10)
+            strata_common.j_flush(1)
+        }
+        return 0
+    }
+    _emit_err(want_json, "pkg", "Unknown pkg subcommand (expected pack|unpack|inspect|index)")
+    return 2
+}
+
+@no_alloc
+fn _resolve_registry_url(cli_reg_p: i64, out_p: i64) -> i64 {
+    if cli_reg_p != 0 {
+        return _copy_cstr(out_p, cli_reg_p, _cstr_len(cli_reg_p), 1024)
+    }
+    esl = _env_tmp[0..1024]; ep = sys.slice_ptr(esl)
+    en = fmt.read_env("STRATA_REGISTRY", ep, 1024)
+    if en > 0 { return _copy_cstr(out_p, ep, en, 1024) }
+    if g_reg_l > 0 {
+        tsl = _toml[0..32768]; tp = sys.slice_ptr(tsl)
+        return _copy_cstr(out_p, tp + g_reg_s, g_reg_l, 1024)
+    }
+    return 0
+}
+
+@no_alloc
+fn _cmd_search(argv_ptr: i64, argc: i64) -> i64 {
+    want_json = _has_flag(argv_ptr, argc, 2, "--json")
+    cli_reg = _parse_opt_flag(argv_ptr, argc, 2, "--registry")
+    query_p = 0
+    i = 2
+    loop i < argc {
+        ap = atomic.load(argv_ptr + i * 8)
+        if _cstr_eq(ap, "--registry") == 1 { i += 1 }
+        else if _rd8(ap) != 45 and query_p == 0 { query_p = ap }
+        i += 1
+    }
+    tsl = _toml[0..32768]; tp = sys.slice_ptr(tsl)
+    tn = _read_file_into(_sp_cstr("strata.toml"), tp, 32768)
+    if tn > 0 { g_toml_len = tn; _parse_toml() }
+    rsl = _reg_buf[0..1024]; rp = sys.slice_ptr(rsl)
+    rl = _resolve_registry_url(cli_reg, rp)
+    if rl <= 0 { _emit_err(want_json, "search", "No registry configured (pass --registry URL, set STRATA_REGISTRY, or add [registry] url in strata.toml)"); return 1 }
+    cnt = _fetch_registry_index(rp, rl)
+    if cnt < 0 { _emit_err(want_json, "search", "Failed to fetch or parse registry index.json"); return 1 }
+    ipsl = _idx_pool[0..131072]; ipbase = sys.slice_ptr(ipsl)
+    ql = 0
+    if query_p != 0 { ql = _cstr_len(query_p) }
+    matched = 0
+    if want_json == 1 {
+        strata_common.j_begin_pretty("search", 1)
+        strata_common.j_str(",\n  \"packages\": [")
+        for k in 0..g_idx_cnt {
+            no_ = ipbase + idx_pkgs.name_o[k]; nl_ = idx_pkgs.name_l[k]
+            do_ = ipbase + idx_pkgs.desc_o[k]; dl_ = idx_pkgs.desc_l[k]
+            if ql == 0 or _contains_ci(no_, nl_, query_p, ql) == 1 or _contains_ci(do_, dl_, query_p, ql) == 1 {
+                if matched > 0 { strata_common.j_str(", ") }
+                strata_common.j_str("{\"name\": \""); _j_bytes(no_, nl_)
+                strata_common.j_str("\", \"version\": \""); _j_bytes(ipbase + idx_pkgs.ver_o[k], idx_pkgs.ver_l[k])
+                strata_common.j_str("\", \"description\": \""); _j_bytes(do_, dl_)
+                strata_common.j_str("\", \"sha256\": \""); _j_raw_bytes(ipbase + idx_pkgs.sha_o[k], idx_pkgs.sha_l[k])
+                strata_common.j_str("\"}")
+                matched += 1
+            }
+        }
+        strata_common.j_str("]\n}\n")
+        strata_common.j_flush(1)
+    } else {
+        strata_common.j_reset()
+        for k in 0..g_idx_cnt {
+            no_ = ipbase + idx_pkgs.name_o[k]; nl_ = idx_pkgs.name_l[k]
+            do_ = ipbase + idx_pkgs.desc_o[k]; dl_ = idx_pkgs.desc_l[k]
+            if ql == 0 or _contains_ci(no_, nl_, query_p, ql) == 1 or _contains_ci(do_, dl_, query_p, ql) == 1 {
+                _j_raw_bytes(no_, nl_); strata_common.j_ch(32)
+                _j_raw_bytes(ipbase + idx_pkgs.ver_o[k], idx_pkgs.ver_l[k])
+                if dl_ > 0 { strata_common.j_str("  -  "); _j_raw_bytes(do_, dl_) }
+                strata_common.j_ch(10)
+                matched += 1
+            }
+        }
+        if matched == 0 { strata_common.j_str("No packages matched.\n") }
+        strata_common.j_flush(1)
+    }
+    return 0
+}
+
+@no_alloc
+fn _cmd_add(argv_ptr: i64, argc: i64) -> i64 {
+    want_json = _has_flag(argv_ptr, argc, 2, "--json")
+    if argc < 3 { _emit_err(want_json, "add", "Usage: strata add <name>[@<ver>] [--path P | --git URL [--rev R] | --registry URL] [--json]"); return 2 }
+    spec_p = atomic.load(argv_ptr + 16)
+    sl = _cstr_len(spec_p)
+    at_pos = -1
+    for i in 0..sl { if _rd8(spec_p + i) == 64 { at_pos = i; break } }
+    name_l = sl
+    ver_p = 0; ver_l = 0
+    if at_pos >= 0 {
+        name_l = at_pos
+        ver_p = spec_p + at_pos + 1
+        ver_l = sl - at_pos - 1
+    }
+    if spkg.valid_pkg_name(spec_p, name_l) == 0 { _emit_err(want_json, "add", "Invalid package name"); return 2 }
+    is_star = 0
+    if ver_l == 1 and _rd8(ver_p) == 42 { is_star = 1 }
+    if ver_l > 0 and is_star == 0 and spkg.valid_version(ver_p, ver_l) == 0 {
+        _emit_err(want_json, "add", "Invalid version spec")
+        return 2
+    }
+    path_opt = _parse_opt_flag(argv_ptr, argc, 3, "--path")
+    git_opt = _parse_opt_flag(argv_ptr, argc, 3, "--git")
+    rev_opt = _parse_opt_flag(argv_ptr, argc, 3, "--rev")
+    reg_opt = _parse_opt_flag(argv_ptr, argc, 3, "--registry")
+    if git_opt != 0 and _valid_git_url(git_opt, _cstr_len(git_opt)) == 0 { _emit_err(want_json, "add", "Invalid --git URL"); return 2 }
+    if reg_opt != 0 and _valid_url(reg_opt, _cstr_len(reg_opt)) == 0 { _emit_err(want_json, "add", "Invalid --registry URL"); return 2 }
+
+    tsl = _toml[0..32768]; tp = sys.slice_ptr(tsl)
+    tn = _read_file_into(_sp_cstr("strata.toml"), tp, 32768)
+    if tn < 0 { _emit_err(want_json, "add", "strata.toml not found in current directory"); return 1 }
+
+    # Build new dependency line in _meta_buf
+    lbuf = _meta_buf[0..4096]; lp = sys.slice_ptr(lbuf)
+    ll = 0
+    for i in 0..name_l { _wr8(lp + ll, _rd8(spec_p + i)); ll += 1 }
+    sep = " = { "
+    for i in 0..sep.len { _wr8(lp + ll, sep[i]); ll += 1 }
+    if path_opt != 0 {
+        k1 = "path = \""
+        for i in 0..k1.len { _wr8(lp + ll, k1[i]); ll += 1 }
+        pl_ = _cstr_len(path_opt)
+        for i in 0..pl_ { _wr8(lp + ll, _rd8(path_opt + i)); ll += 1 }
+        _wr8(lp + ll, 34); ll += 1
+    } else if git_opt != 0 {
+        k2 = "git = \""
+        for i in 0..k2.len { _wr8(lp + ll, k2[i]); ll += 1 }
+        gl_ = _cstr_len(git_opt)
+        for i in 0..gl_ { _wr8(lp + ll, _rd8(git_opt + i)); ll += 1 }
+        _wr8(lp + ll, 34); ll += 1
+        if rev_opt != 0 {
+            k3 = ", rev = \""
+            for i in 0..k3.len { _wr8(lp + ll, k3[i]); ll += 1 }
+            rl_ = _cstr_len(rev_opt)
+            for i in 0..rl_ { _wr8(lp + ll, _rd8(rev_opt + i)); ll += 1 }
+            _wr8(lp + ll, 34); ll += 1
+        }
+    } else {
+        k4 = "version = \""
+        for i in 0..k4.len { _wr8(lp + ll, k4[i]); ll += 1 }
+        if ver_l > 0 {
+            for i in 0..ver_l { _wr8(lp + ll, _rd8(ver_p + i)); ll += 1 }
+        } else {
+            _wr8(lp + ll, 42); ll += 1 # "*"
+        }
+        _wr8(lp + ll, 34); ll += 1
+        if reg_opt != 0 {
+            k5 = ", registry = \""
+            for i in 0..k5.len { _wr8(lp + ll, k5[i]); ll += 1 }
+            rgl_ = _cstr_len(reg_opt)
+            for i in 0..rgl_ { _wr8(lp + ll, _rd8(reg_opt + i)); ll += 1 }
+            _wr8(lp + ll, 34); ll += 1
+        }
+    }
+    end_s = " }\n"
+    for i in 0..end_s.len { _wr8(lp + ll, end_s[i]); ll += 1 }
+
+    # Rebuild strata.toml replacing existing entry or inserting into [dependencies]
+    osl = _toml_out[0..65536]; op = sys.slice_ptr(osl)
+    opos = 0; p = 0; in_deps = 0; saw_deps = 0; replaced = 0
+    loop p < tn {
+        le = p
+        loop le < tn and _rd8(tp + le) != 10 { le += 1 }
+        ln_end = le
+        if le < tn { ln_end = le + 1 }
+        a = toml.trim_left(tp, p, le)
+        b = toml.trim_right(tp, a, le)
+        if a < b and _rd8(tp + a) == 91 {
+            if in_deps == 1 and replaced == 0 {
+                for k in 0..ll { _wr8(op + opos, _rd8(lp + k)); opos += 1 }
+                replaced = 1
+            }
+            if b - a >= 14 and toml.match_lit(tp, a, tn, "[dependencies]") == 1 {
+                in_deps = 1; saw_deps = 1
+            } else {
+                in_deps = 0
+            }
+            for k in p..ln_end { _wr8(op + opos, _rd8(tp + k)); opos += 1 }
+        } else if in_deps == 1 and a < b and _rd8(tp + a) != 35 {
+            eqp = a
+            loop eqp < b and _rd8(tp + eqp) != 61 { eqp += 1 }
+            nb = toml.trim_right(tp, a, eqp)
+            if eqp < b and _bytes_eq(tp + a, nb - a, spec_p, name_l) == 1 {
+                for k in 0..ll { _wr8(op + opos, _rd8(lp + k)); opos += 1 }
+                replaced = 1
+            } else {
+                for k in p..ln_end { _wr8(op + opos, _rd8(tp + k)); opos += 1 }
+            }
+        } else {
+            for k in p..ln_end { _wr8(op + opos, _rd8(tp + k)); opos += 1 }
+        }
+        p = ln_end
+    }
+    if saw_deps == 0 {
+        if opos > 0 and _rd8(op + opos - 1) != 10 { _wr8(op + opos, 10); opos += 1 }
+        hdr = "\n[dependencies]\n"
+        for k in 0..hdr.len { _wr8(op + opos, hdr[k]); opos += 1 }
+        for k in 0..ll { _wr8(op + opos, _rd8(lp + k)); opos += 1 }
+    } else if replaced == 0 {
+        if opos > 0 and _rd8(op + opos - 1) != 10 { _wr8(op + opos, 10); opos += 1 }
+        for k in 0..ll { _wr8(op + opos, _rd8(lp + k)); opos += 1 }
+    }
+    if _write_file_atomic(_sp_cstr("strata.toml"), op, opos) != 0 { _emit_err(want_json, "add", "Failed to write strata.toml"); return 1 }
+    if want_json == 1 {
+        strata_common.j_begin_pretty("add", 1)
+        strata_common.j_str(",\n  \"dependency\": \""); _j_bytes(spec_p, name_l)
+        strata_common.j_str("\"\n}\n")
+        strata_common.j_flush(1)
+    } else {
+        strata_common.j_reset()
+        strata_common.j_str("Added dependency "); _j_raw_bytes(spec_p, name_l)
+        strata_common.j_str(" to strata.toml\n")
+        strata_common.j_flush(1)
+    }
+    return 0
+}
+
+@no_alloc
+fn _cmd_remove(argv_ptr: i64, argc: i64) -> i64 {
+    want_json = _has_flag(argv_ptr, argc, 2, "--json")
+    if argc < 3 { _emit_err(want_json, "remove", "Usage: strata remove <name> [--json]"); return 2 }
+    name_p = atomic.load(argv_ptr + 16)
+    nl = _cstr_len(name_p)
+    if spkg.valid_pkg_name(name_p, nl) == 0 { _emit_err(want_json, "remove", "Invalid package name"); return 2 }
+    tsl = _toml[0..32768]; tp = sys.slice_ptr(tsl)
+    tn = _read_file_into(_sp_cstr("strata.toml"), tp, 32768)
+    if tn < 0 { _emit_err(want_json, "remove", "strata.toml not found"); return 1 }
+    osl = _toml_out[0..65536]; op = sys.slice_ptr(osl)
+    opos = 0; p = 0; in_deps = 0; removed = 0
+    loop p < tn {
+        le = p
+        loop le < tn and _rd8(tp + le) != 10 { le += 1 }
+        ln_end = le
+        if le < tn { ln_end = le + 1 }
+        a = toml.trim_left(tp, p, le)
+        b = toml.trim_right(tp, a, le)
+        if a < b and _rd8(tp + a) == 91 {
+            if b - a >= 14 and toml.match_lit(tp, a, tn, "[dependencies]") == 1 { in_deps = 1 } else { in_deps = 0 }
+            for k in p..ln_end { _wr8(op + opos, _rd8(tp + k)); opos += 1 }
+        } else if in_deps == 1 and a < b and _rd8(tp + a) != 35 {
+            eqp = a
+            loop eqp < b and _rd8(tp + eqp) != 61 { eqp += 1 }
+            nb = toml.trim_right(tp, a, eqp)
+            if eqp < b and _bytes_eq(tp + a, nb - a, name_p, nl) == 1 {
+                removed = 1
+            } else {
+                for k in p..ln_end { _wr8(op + opos, _rd8(tp + k)); opos += 1 }
+            }
+        } else {
+            for k in p..ln_end { _wr8(op + opos, _rd8(tp + k)); opos += 1 }
+        }
+        p = ln_end
+    }
+    if removed == 0 { _emit_err(want_json, "remove", "Dependency not found in strata.toml"); return 1 }
+    if _write_file_atomic(_sp_cstr("strata.toml"), op, opos) != 0 { _emit_err(want_json, "remove", "Failed to write strata.toml"); return 1 }
+    # Remove unpacked folder if present
+    dsl = _path_a[0..4096]; dp = sys.slice_ptr(dsl)
+    pfx = ".strata/deps/"
+    for i in 0..pfx.len { _wr8(dp + i, pfx[i]) }
+    _copy_cstr(dp + pfx.len, name_p, nl, 128)
+    if fs.is_dir(dp) == 1 { fs.rm_rf(dp) }
+    if want_json == 1 {
+        strata_common.j_begin_pretty("remove", 1)
+        strata_common.j_str(",\n  \"removed\": \""); _j_bytes(name_p, nl)
+        strata_common.j_str("\"\n}\n")
+        strata_common.j_flush(1)
+    } else {
+        strata_common.j_reset()
+        strata_common.j_str("Removed dependency "); _j_raw_bytes(name_p, nl); strata_common.j_ch(10)
+        strata_common.j_flush(1)
+    }
+    return 0
+}
+
+@no_alloc
+fn _sync_git_dep(di: i64, tp: i64) -> i64 {
+    ns = tp + deps.name_s[di]; nl = deps.name_l[di]
+    gs = tp + deps.val_s[di]; gl = deps.val_l[di]
+    rs = tp + deps.rev_s[di]; rl = deps.rev_l[di]
+    if _valid_git_url(gs, gl) == 0 { return -1 }
+    git_p = _set_bin_path("/usr/bin/git")
+    if sys.access(git_p, 1) != 0 { git_p = _set_bin_path("/bin/git") }
+    if sys.access(git_p, 1) != 0 { return -1 }
+    fs.mkdir_p(_sp_cstr(".strata/deps"), 493)
+    dsl = _path_b[0..4096]; dp = sys.slice_ptr(dsl)
+    pfx = ".strata/deps/"
+    for i in 0..pfx.len { _wr8(dp + i, pfx[i]) }
+    _copy_cstr(dp + pfx.len, ns, nl, 128)
+    if fs.is_dir(dp) == 0 {
+        g_epool_pos = 0
+        _argv_set(0, git_p); _argv_set(1, _sp_cstr("clone"))
+        _argv_set(2, _sp_cstr("-c")); _argv_set(3, _sp_cstr("protocol.ext.allow=never"))
+        _argv_set(4, _sp_cstr("-c")); _argv_set(5, _sp_cstr("core.symlinks=false"))
+        _argv_set(6, _sp_cstr("--quiet")); _argv_set(7, _sp_cstr("--"))
+        _argv_set(8, _sp_bytes(gs, gl)); _argv_set(9, dp); _argv_set(10, 0)
+        if _run_cmd_quiet(git_p) != 0 { return -1 }
+    }
+    if rl > 0 {
+        g_epool_pos = 0
+        _argv_set(0, git_p); _argv_set(1, _sp_cstr("-C")); _argv_set(2, dp)
+        _argv_set(3, _sp_cstr("checkout")); _argv_set(4, _sp_cstr("-q"))
+        _argv_set(5, _sp_bytes(rs, rl)); _argv_set(6, 0)
+        if _run_cmd_quiet(git_p) != 0 { return -1 }
+    }
+    g_epool_pos = 0
+    _argv_set(0, git_p); _argv_set(1, _sp_cstr("-C")); _argv_set(2, dp)
+    _argv_set(3, _sp_cstr("rev-parse")); _argv_set(4, _sp_cstr("HEAD")); _argv_set(5, 0)
+    rsl = _rrevs[0..4096]; rvp = sys.slice_ptr(rsl) + deps.rrev_off[di]
+    gn = _run_cmd_capture(git_p, rvp, 64)
+    if gn <= 0 { return -1 }
+    loop gn > 0 and (_rd8(rvp + gn - 1) == 10 or _rd8(rvp + gn - 1) == 13) { gn -= 1 }
+    deps.rrev_len[di] = gn
+    hsl = _digests[0..4096]; hp = sys.slice_ptr(hsl) + deps.dig_off[di]
+    return _hash_tree(dp, hp)
+}
+
+@no_alloc
+fn _cmd_sync(argv_ptr: i64, argc: i64) -> i64 {
+    want_json = _has_flag(argv_ptr, argc, 2, "--json")
+    frozen = _has_flag(argv_ptr, argc, 2, "--frozen")
+    offline = _has_flag(argv_ptr, argc, 2, "--offline")
+    cli_reg = _parse_opt_flag(argv_ptr, argc, 2, "--registry")
+
+    tsl = _toml[0..32768]; tp = sys.slice_ptr(tsl)
+    g_toml_len = _read_file_into(_sp_cstr("strata.toml"), tp, 32768)
+    if g_toml_len <= 0 { _emit_err(want_json, "sync", "strata.toml not found"); return 1 }
+    _parse_toml()
+    _sort_deps()
+    _parse_lockfile()
+    if frozen == 1 and g_lock_len <= 0 { _emit_err(want_json, "sync", "--frozen requires an existing strata.lock"); return 1 }
+
+    cache_len = _resolve_cache_dir()
+    csl = _cache_dir[0..1024]; cache_p = sys.slice_ptr(csl)
+    def_rsl = _reg_buf[0..1024]; def_rp = sys.slice_ptr(def_rsl)
+    def_rl = _resolve_registry_url(cli_reg, def_rp)
+    ipsl = _idx_pool[0..131072]; ipbase = sys.slice_ptr(ipsl)
+    lsl = _lock_in[0..65536]; lp = sys.slice_ptr(lsl)
+
+    # Fetch default registry index lazily only if needed
+    loaded_def_idx = 0
+    for di in 0..g_dep_cnt {
+        ns = tp + deps.name_s[di]; nl = deps.name_l[di]
+        if spkg.valid_pkg_name(ns, nl) == 0 { _emit_err(want_json, "sync", "Invalid dependency name"); return 1 }
+        if deps.src_kind[di] == 0 {
+            # path dependency
+            psl = _path_a[0..4096]; pp = sys.slice_ptr(psl)
+            _copy_cstr(pp, tp + deps.val_s[di], deps.val_l[di], 4096)
+            hsl = _digests[0..4096]; hp = sys.slice_ptr(hsl) + deps.dig_off[di]
+            if _hash_tree(pp, hp) != 0 { _emit_err(want_json, "sync", "Path dependency missing or unreadable"); return 1 }
+            if deps.sha_l[di] == 64 and _bytes_eq_ci(hp, 64, tp + deps.sha_s[di], 64) == 0 {
+                _emit_err(want_json, "sync", "SHA-256 mismatch for path dependency")
+                return 1
+            }
+        } else if deps.src_kind[di] == 1 {
+            if offline == 1 { _emit_err(want_json, "sync", "--offline cannot fetch git dependencies"); return 1 }
+            if _sync_git_dep(di, tp) != 0 { _emit_err(want_json, "sync", "Failed to sync git dependency"); return 1 }
+            hsl = _digests[0..4096]; hp = sys.slice_ptr(hsl) + deps.dig_off[di]
+            if deps.sha_l[di] == 64 and _bytes_eq_ci(hp, 64, tp + deps.sha_s[di], 64) == 0 {
+                _emit_err(want_json, "sync", "SHA-256 mismatch for git dependency")
+                return 1
+            }
+        } else {
+            # registry (.spkg) dependency
+            req_ver_p = tp + deps.val_s[di]; req_ver_l = deps.val_l[di]
+            is_any = 0
+            lat_s = "latest"
+            if req_ver_l == 0 or (req_ver_l == 1 and _rd8(req_ver_p) == 42) or _bytes_eq(req_ver_p, req_ver_l, sys.slice_ptr(lat_s), 6) == 1 { is_any = 1 }
+            reg_p = def_rp; reg_l = def_rl
+            if deps.reg_l[di] > 0 { reg_p = tp + deps.reg_s[di]; reg_l = deps.reg_l[di] }
+            lidx = _find_lock_dep(ns, nl)
+            if frozen == 1 and (lidx < 0 or ldeps.sha_l[lidx] != 64) {
+                _emit_err(want_json, "sync", "--frozen: dependency missing from strata.lock")
+                return 1
+            }
+
+            res_ver_p = 0; res_ver_l = 0
+            res_url_p = 0; res_url_l = 0
+            res_sha_p = 0
+
+            if (offline == 1 or frozen == 1) and lidx >= 0 and ldeps.sha_l[lidx] == 64 {
+                res_ver_p = lp + ldeps.ver_o[lidx]; res_ver_l = ldeps.ver_l[lidx]
+                res_url_p = lp + ldeps.url_o[lidx]; res_url_l = ldeps.url_l[lidx]
+                res_sha_p = lp + ldeps.sha_o[lidx]
+                if reg_l == 0 and ldeps.reg_l[lidx] > 0 {
+                    reg_p = lp + ldeps.reg_o[lidx]; reg_l = ldeps.reg_l[lidx]
+                }
+                if frozen == 1 and is_any == 0 and _bytes_eq(res_ver_p, res_ver_l, req_ver_p, req_ver_l) == 0 {
+                    _emit_err(want_json, "sync", "--frozen: version in strata.lock differs from strata.toml")
+                    return 1
+                }
+            } else {
+                if offline == 1 { _emit_err(want_json, "sync", "--offline: dependency not pinned in strata.lock"); return 1 }
+                if reg_l <= 0 { _emit_err(want_json, "sync", "No registry URL configured for registry dependency"); return 1 }
+                # Per-dep registry fetches its own index; default registry cached
+                if deps.reg_l[di] > 0 {
+                    if _fetch_registry_index(reg_p, reg_l) < 0 { _emit_err(want_json, "sync", "Failed to fetch dependency registry index.json"); return 1 }
+                    loaded_def_idx = 0
+                } else if loaded_def_idx == 0 {
+                    if _fetch_registry_index(reg_p, reg_l) < 0 { _emit_err(want_json, "sync", "Failed to fetch registry index.json"); return 1 }
+                    loaded_def_idx = 1
+                }
+                best = -1
+                for k in 0..g_idx_cnt {
+                    if _bytes_eq(ipbase + idx_pkgs.name_o[k], idx_pkgs.name_l[k], ns, nl) == 1 {
+                        if is_any == 1 {
+                            if best < 0 or spkg.cmp_semver(ipbase + idx_pkgs.ver_o[k], idx_pkgs.ver_l[k], ipbase + idx_pkgs.ver_o[best], idx_pkgs.ver_l[best]) > 0 {
+                                best = k
+                            }
+                        } else if _bytes_eq(ipbase + idx_pkgs.ver_o[k], idx_pkgs.ver_l[k], req_ver_p, req_ver_l) == 1 {
+                            best = k
+                        }
+                    }
+                }
+                if best < 0 { _emit_err(want_json, "sync", "Package/version not found in registry index.json"); return 1 }
+                res_ver_p = ipbase + idx_pkgs.ver_o[best]; res_ver_l = idx_pkgs.ver_l[best]
+                res_sha_p = ipbase + idx_pkgs.sha_o[best]
+                # Resolve relative url/file against registry base URL
+                cand_p = ipbase + idx_pkgs.url_o[best]; cand_l = idx_pkgs.url_l[best]
+                if cand_l == 0 { cand_p = ipbase + idx_pkgs.file_o[best]; cand_l = idx_pkgs.file_l[best] }
+                if _starts_lit(cand_p, cand_l, "http://") == 1 or _starts_lit(cand_p, cand_l, "https://") == 1 or _starts_lit(cand_p, cand_l, "file://") == 1 {
+                    res_url_p = cand_p; res_url_l = cand_l
+                } else {
+                    usl = _url_buf[0..2048]; up = sys.slice_ptr(usl)
+                    base_l = reg_l
+                    idx_s = "index.json"
+                    if base_l >= 10 and _bytes_eq(reg_p + base_l - 10, 10, sys.slice_ptr(idx_s), 10) == 1 { base_l -= 10 }
+                    res_url_l = _join_url(up, reg_p, base_l, cand_p, cand_l)
+                    res_url_p = up
+                }
+            }
+            if deps.sha_l[di] == 64 and _bytes_eq_ci(res_sha_p, 64, tp + deps.sha_s[di], 64) == 0 {
+                _emit_err(want_json, "sync", "Resolved package SHA-256 differs from pinned sha256 in strata.toml")
+                return 1
+            }
+
+            # Cache path: <cache_dir>/<sha256>.spkg
+            cpl = _path_c[0..4096]; cp = sys.slice_ptr(cpl)
+            cpos = _copy_cstr(cp, cache_p, cache_len, 900)
+            _wr8(cp + cpos, 47); cpos += 1
+            for k in 0..64 { _wr8(cp + cpos + k, _rd8(res_sha_p + k)) }
+            cpos += 64
+            ext = ".spkg"
+            for k in 0..ext.len { _wr8(cp + cpos + k, ext[k]) }
+            _wr8(cp + cpos + ext.len, 0)
+
+            need_dl = 1
+            if fs.is_reg(cp) == 1 {
+                hb_sl = _hex_b[0..64]; hbp = sys.slice_ptr(hb_sl)
+                if spkg.sha256_file_hex(cp, hbp) == 0 and _bytes_eq_ci(hbp, 64, res_sha_p, 64) == 1 {
+                    need_dl = 0
+                }
+            }
+            if need_dl == 1 {
+                if offline == 1 { _emit_err(want_json, "sync", "--offline: package not present in local cache"); return 1 }
+                tmp_spkg = _sp_cstr("/tmp/strata_pkg_dl.spkg")
+                if _fetch_url_to_file(res_url_p, res_url_l, tmp_spkg) != 0 {
+                    _emit_err(want_json, "sync", "Failed to download .spkg package")
+                    return 1
+                }
+                hb_sl = _hex_b[0..64]; hbp = sys.slice_ptr(hb_sl)
+                if spkg.sha256_file_hex(tmp_spkg, hbp) != 0 or _bytes_eq_ci(hbp, 64, res_sha_p, 64) == 0 {
+                    sys.unlink(tmp_spkg)
+                    _emit_err(want_json, "sync", "Downloaded .spkg SHA-256 verification failed")
+                    return 1
+                }
+                if _copy_file(tmp_spkg, cp) != 0 {
+                    sys.unlink(tmp_spkg)
+                    _emit_err(want_json, "sync", "Failed to store .spkg in cache")
+                    return 1
+                }
+                sys.unlink(tmp_spkg)
+            }
+
+            # Unpack cleanly into .strata/deps/<name>
+            fs.mkdir_p(_sp_cstr(".strata/deps"), 493)
+            dsl = _path_b[0..4096]; dp = sys.slice_ptr(dsl)
+            pfx = ".strata/deps/"
+            for k in 0..pfx.len { _wr8(dp + k, pfx[k]) }
+            _copy_cstr(dp + pfx.len, ns, nl, 128)
+            if fs.is_dir(dp) == 1 { fs.rm_rf(dp) }
+            hsl = _digests[0..4096]; hp = sys.slice_ptr(hsl) + deps.dig_off[di]
+            if spkg.unpack_file(cp, dp, res_sha_p, 64, hp) != 0 {
+                _emit_err(want_json, "sync", "Failed to verify/unpack .spkg into .strata/deps")
+                return 1
+            }
+
+            # Record resolved metadata for strata.lock
+            lvsl = _lock_vers[0..4096]; lvp = sys.slice_ptr(lvsl) + deps.rver_off[di]
+            deps.rver_len[di] = _copy_cstr(lvp, res_ver_p, res_ver_l, 63)
+            lusl = _lock_urls[0..16384]; lup = sys.slice_ptr(lusl) + deps.rurl_off[di]
+            deps.rurl_len[di] = _copy_cstr(lup, res_url_p, res_url_l, 255)
+            lrsl = _lock_regs[0..16384]; lrp = sys.slice_ptr(lrsl) + deps.rreg_off[di]
+            deps.rreg_len[di] = _copy_cstr(lrp, reg_p, reg_l, 255)
+        }
+    }
+
+    # Write deterministic strata.lock (schema 2.0 if registry deps exist, else 1.0)
+    strata_common.j_reset()
+    strata_common.j_str("{\n  \"schema_version\": \"")
+    if g_has_reg_dep == 1 { strata_common.j_str("2.0") } else { strata_common.j_str("1.0") }
+    strata_common.j_str("\",\n  \"project\": \""); _j_bytes(tp + g_proj_s, g_proj_l)
+    strata_common.j_str("\",\n  \"dependencies\": {")
+    if g_dep_cnt > 0 {
+        strata_common.j_ch(10)
+        for di in 0..g_dep_cnt {
+            strata_common.j_str("    \""); _j_bytes(tp + deps.name_s[di], deps.name_l[di])
+            if deps.src_kind[di] == 0 {
+                strata_common.j_str("\": {\n      \"source\": \"path\",\n      \"path\": \""); _j_bytes(tp + deps.val_s[di], deps.val_l[di])
+                strata_common.j_str("\",\n      \"sha256\": \""); _j_raw_bytes(_digests.ptr + deps.dig_off[di], 64)
+                strata_common.j_str("\"\n    }")
+            } else if deps.src_kind[di] == 1 {
+                strata_common.j_str("\": {\n      \"source\": \"git\",\n      \"git\": \""); _j_bytes(tp + deps.val_s[di], deps.val_l[di])
+                strata_common.j_str("\",\n      \"rev\": \""); _j_raw_bytes(_rrevs.ptr + deps.rrev_off[di], deps.rrev_len[di])
+                strata_common.j_str("\",\n      \"sha256\": \""); _j_raw_bytes(_digests.ptr + deps.dig_off[di], 64)
+                strata_common.j_str("\"\n    }")
+            } else {
+                strata_common.j_str("\": {\n      \"source\": \"registry\",\n      \"version\": \""); _j_bytes(_lock_vers.ptr + deps.rver_off[di], deps.rver_len[di])
+                strata_common.j_str("\",\n      \"registry\": \""); _j_bytes(_lock_regs.ptr + deps.rreg_off[di], deps.rreg_len[di])
+                strata_common.j_str("\",\n      \"url\": \""); _j_bytes(_lock_urls.ptr + deps.rurl_off[di], deps.rurl_len[di])
+                strata_common.j_str("\",\n      \"sha256\": \""); _j_raw_bytes(_digests.ptr + deps.dig_off[di], 64)
+                strata_common.j_str("\"\n    }")
+            }
+            if di + 1 < g_dep_cnt { strata_common.j_ch(44) }
+            strata_common.j_ch(10)
+        }
+        strata_common.j_str("  }\n}\n")
+    } else {
+        strata_common.j_str("}\n}\n")
+    }
+    if frozen == 0 {
+        lfd = sys.open(_sp_cstr("strata.lock"), 577, 420)
+        if lfd < 0 { _emit_err(want_json, "sync", "Failed to write strata.lock"); return 1 }
+        strata_common.j_flush(lfd)
+        sys.close(lfd)
+    }
+
+    if want_json == 1 {
+        strata_common.j_begin_pretty("sync", 1)
+        strata_common.j_str(",\n  \"synced\": "); strata_common.j_int(g_dep_cnt)
+        strata_common.j_str(",\n  \"frozen\": "); if frozen == 1 { strata_common.j_str("true") } else { strata_common.j_str("false") }
+        strata_common.j_str(",\n  \"offline\": "); if offline == 1 { strata_common.j_str("true") } else { strata_common.j_str("false") }
+        strata_common.j_str("\n}\n")
+        strata_common.j_flush(1)
+    } else {
+        strata_common.j_reset()
+        strata_common.j_str("Synced "); strata_common.j_int(g_dep_cnt)
+        strata_common.j_str(" dependency(ies) -> strata.lock\n")
+        strata_common.j_flush(1)
+    }
+    return 0
+}
+
+# Entry point
+argc = os.argc()
+argv_ptr = __sys_argv_ptr()
+g_envp = argv_ptr + (argc + 1) * 8
+if argc < 2 {
+    _puts(2, "Usage: strata-pkg <pkg|sync|add|remove|search> ...\n")
+    exit(2)
+}
+cmd = atomic.load(argv_ptr + 8)
+if _cstr_eq(cmd, "pkg") == 1 { exit(_cmd_pkg(argv_ptr, argc)) }
+if _cstr_eq(cmd, "sync") == 1 { exit(_cmd_sync(argv_ptr, argc)) }
+if _cstr_eq(cmd, "add") == 1 { exit(_cmd_add(argv_ptr, argc)) }
+if _cstr_eq(cmd, "remove") == 1 { exit(_cmd_remove(argv_ptr, argc)) }
+if _cstr_eq(cmd, "search") == 1 { exit(_cmd_search(argv_ptr, argc)) }
+_puts(2, "error: unknown strata-pkg command\n")
+exit(2)

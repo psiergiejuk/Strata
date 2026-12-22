@@ -2,7 +2,7 @@
 
 FILE ?= examples/exit42.core
 OUT  ?= build/$(basename $(notdir $(FILE)))
-BINS := strata stratac strata-exec strata-pack strata-doc strata-mutate strata-fetch strata-debug
+BINS := strata stratac strata-exec strata-pack strata-doc strata-mutate strata-fetch strata-debug strata-pkg
 STRATAC_PARTS := $(sort $(wildcard compiler/src/*.core))
 STRATAC_SRC   := build/stratac_all.core
 
@@ -34,9 +34,10 @@ bootstrap: $(STRATAC_SRC)
 	./build/stratac tools/strata_doc.core build/strata-doc.tmp && mv -f build/strata-doc.tmp build/strata-doc
 	./build/stratac tools/strata_mutate.core build/strata-mutate.tmp && mv -f build/strata-mutate.tmp build/strata-mutate
 	./build/stratac tools/strata_fetch.core build/strata-fetch.tmp && mv -f build/strata-fetch.tmp build/strata-fetch
+	./build/stratac tools/strata_pkg.core build/strata-pkg.tmp && mv -f build/strata-pkg.tmp build/strata-pkg
 	./build/stratac tools/strata_debug.core build/strata-debug.tmp && mv -f build/strata-debug.tmp build/strata-debug
 	./build/stratac tools/strata_cli.core build/strata.tmp && mv -f build/strata.tmp build/strata
-	@echo "Bootstrapped zero-Python native toolchain: build/strata, build/stratac, build/strata-exec, build/strata-pack, build/strata-doc, build/strata-mutate, build/strata-fetch, build/strata-debug"
+	@echo "Bootstrapped zero-Python native toolchain: build/strata, build/stratac, build/strata-exec, build/strata-pack, build/strata-doc, build/strata-mutate, build/strata-fetch, build/strata-pkg, build/strata-debug"
 
 # Promote verified build/ binaries into the official checked-in bin/ toolchain directory.
 # Guarded: bin/ is frozen between releases so a broken commit never overwrites the known-good seed.
@@ -47,7 +48,7 @@ promote: bootstrap test
 	fi
 	@mkdir -p bin
 	@for b in $(BINS); do cp "build/$$b" "bin/$$b" && chmod +x "bin/$$b"; done
-	@echo "Promoted 8 verified release binaries into bin/"
+	@echo "Promoted 9 verified release binaries into bin/"
 
 repl: build/stratac
 	./build/stratac --repl

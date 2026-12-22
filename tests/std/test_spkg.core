@@ -1,0 +1,125 @@
+//! Round 53 native `.spkg` archive unit tests (pure STRATA, zero libc, zero external tar/gzip).
+import std.atomic
+import std.fs
+import std.spkg
+import std.sys
+
+buf _sha1[64]
+buf _sha2[64]
+buf _sha3[64]
+buf _meta[4096]
+buf _fc[8]
+buf _sz[8]
+buf _tmp_buf[256]
+buf _cstr_p[256]
+buf _cstr_p2[256]
+
+fn _c(s: []u8) -> i64 {
+    sl = _cstr_p[0..256]
+    p = sys.slice_ptr(sl)
+    n = s.len
+    if n >= 255 { n = 255 }
+    for i in 0..n { _cstr_p[i] = s[i] }
+    _cstr_p[n] = 0
+    return p
+}
+
+fn _c2(s: []u8) -> i64 {
+    sl = _cstr_p2[0..256]
+    p = sys.slice_ptr(sl)
+    n = s.len
+    if n >= 255 { n = 255 }
+    for i in 0..n { _cstr_p2[i] = s[i] }
+    _cstr_p2[n] = 0
+    return p
+}
+
+fn _wr_file(path_s: []u8, body: []u8) -> i64 {
+    fd = sys.open(_c(path_s), 577, 420)
+    if fd < 0 { return -1 }
+    n = sys.write(fd, sys.slice_ptr(body), body.len)
+    sys.close(fd)
+    if n != body.len { return -1 }
+    return 0
+}
+
+test "spkg validation rejects traversal, bad names, bad versions, and compares semver" {
+    ok_n = "my_pkg-1"
+    assert(spkg.valid_pkg_name(sys.slice_ptr(ok_n), ok_n.len) == 1)
+    bad_n1 = "../evil"
+    assert(spkg.valid_pkg_name(sys.slice_ptr(bad_n1), bad_n1.len) == 0)
+    bad_n2 = "-flag"
+    assert(spkg.valid_pkg_name(sys.slice_ptr(bad_n2), bad_n2.len) == 0)
+
+    v1 = "1.2.3"
+    v2 = "1.10.0"
+    v3 = "2.0.0-rc1"
+    assert(spkg.valid_version(sys.slice_ptr(v1), v1.len) == 1)
+    assert(spkg.valid_version(sys.slice_ptr(v3), v3.len) == 1)
+    bad_v = "abc"
+    assert(spkg.valid_version(sys.slice_ptr(bad_v), bad_v.len) == 0)
+    assert(spkg.cmp_semver(sys.slice_ptr(v2), v2.len, sys.slice_ptr(v1), v1.len) == 1)
+    assert(spkg.cmp_semver(sys.slice_ptr(v1), v1.len, sys.slice_ptr(v2), v2.len) == -1)
+    assert(spkg.cmp_semver(sys.slice_ptr(v1), v1.len, sys.slice_ptr(v1), v1.len) == 0)
+    assert(spkg.cmp_semver(sys.slice_ptr(v3), v3.len, sys.slice_ptr(v2), v2.len) == 1)
+
+    p_ok = "sub/lib.core"
+    assert(spkg.valid_rel_path(sys.slice_ptr(p_ok), p_ok.len) == 1)
+    p_abs = "/etc/passwd"
+    assert(spkg.valid_rel_path(sys.slice_ptr(p_abs), p_abs.len) == 0)
+    p_up = "../escape.core"
+    assert(spkg.valid_rel_path(sys.slice_ptr(p_up), p_up.len) == 0)
+    p_up2 = "a/../b.core"
+    assert(spkg.valid_rel_path(sys.slice_ptr(p_up2), p_up2.len) == 0)
+    p_bs = "a\\b.core"
+    assert(spkg.valid_rel_path(sys.slice_ptr(p_bs), p_bs.len) == 0)
+}
+
+test "spkg pack is deterministic, verifies integrity, unpacks, and rejects tampering" {
+    base = "/tmp/strata_ut_spkg"
+    src = "/tmp/strata_ut_spkg/src"
+    sub = "/tmp/strata_ut_spkg/src/sub"
+    out1 = "/tmp/strata_ut_spkg/a.spkg"
+    out2 = "/tmp/strata_ut_spkg/b.spkg"
+    dst = "/tmp/strata_ut_spkg/unpacked"
+    fs.rm_rf(_c(base))
+    fs.mkdir_p(_c(sub), 493)
+    assert(_wr_file("/tmp/strata_ut_spkg/src/lib.core", "pub fn val() -> i64 { return 42 }\n") == 0)
+    assert(_wr_file("/tmp/strata_ut_spkg/src/sub/extra.core", "pub fn k() -> i64 { return 7 }\n") == 0)
+    assert(_wr_file("/tmp/strata_ut_spkg/src/strata.toml", "[project]\nname = \"utlib\"\nversion = \"1.2.3\"\n") == 0)
+
+    nm = "utlib"; vr = "1.2.3"; ds = "unit test pkg"
+    s1 = _sha1[0..64]; s2 = _sha2[0..64]; s3 = _sha3[0..64]
+    assert(spkg.pack_dir(_c(src), _c2(out1), sys.slice_ptr(nm), nm.len, sys.slice_ptr(vr), vr.len, sys.slice_ptr(ds), ds.len, sys.slice_ptr(s1)) == 0)
+    assert(spkg.pack_dir(_c(src), _c2(out2), sys.slice_ptr(nm), nm.len, sys.slice_ptr(vr), vr.len, sys.slice_ptr(ds), ds.len, sys.slice_ptr(s2)) == 0)
+    for i in 0..64 { assert(_sha1[i] == _sha2[i]) }
+
+    msl = _meta[0..4096]; fcsl = _fc[0..8]; szsl = _sz[0..8]
+    assert(spkg.inspect_file(_c(out1), sys.slice_ptr(msl), 4096, sys.slice_ptr(s3), sys.slice_ptr(fcsl), sys.slice_ptr(szsl)) == 0)
+    assert(atomic.load(sys.slice_ptr(fcsl)) == 3)
+    assert(atomic.load(sys.slice_ptr(szsl)) > 100)
+
+    # Unpack with exact SHA-256 verification
+    assert(spkg.unpack_file(_c(out1), _c2(dst), sys.slice_ptr(s1), 64, sys.slice_ptr(s3)) == 0)
+    assert(fs.is_reg(_c("/tmp/strata_ut_spkg/unpacked/lib.core")) == 1)
+    assert(fs.is_reg(_c("/tmp/strata_ut_spkg/unpacked/sub/extra.core")) == 1)
+
+    # Wrong expected SHA-256 must fail
+    bad_sha = "0000000000000000000000000000000000000000000000000000000000000000"
+    assert(spkg.unpack_file(_c(out1), _c2("/tmp/strata_ut_spkg/unpacked_bad"), sys.slice_ptr(bad_sha), 64, 0) < 0)
+
+    # Flip 1 byte in archive -> internal trailer verification must fail!
+    fd = sys.open(_c(out2), 2, 0) # O_RDWR
+    assert(fd >= 0)
+    assert(sys.lseek(fd, 12, 0) == 12)
+    tsl = _tmp_buf[0..16]; tp = sys.slice_ptr(tsl)
+    assert(sys.read(fd, tp, 1) == 1)
+    _tmp_buf[0] = _tmp_buf[0] ^ 0xFF
+    assert(sys.lseek(fd, 12, 0) == 12)
+    assert(sys.write(fd, tp, 1) == 1)
+    sys.close(fd)
+    assert(spkg.inspect_file(_c(out2), sys.slice_ptr(msl), 4096, 0, 0, 0) < 0)
+    assert(spkg.unpack_file(_c(out2), _c2("/tmp/strata_ut_spkg/unpacked_corrupt"), 0, 0, 0) < 0)
+
+    fs.rm_rf(_c(base))
+}

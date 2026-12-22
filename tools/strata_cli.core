@@ -731,6 +731,11 @@ fn _print_help(fd: i64) {
     _puts(fd, "  new <dir> [--json]\n")
     _puts(fd, "  project [--json]\n")
     _puts(fd, "  fetch [--json]\n")
+    _puts(fd, "  sync [--frozen] [--offline] [--registry URL] [--json]\n")
+    _puts(fd, "  add <name>[@<ver>] [--path P | --git URL [--rev R] | --registry URL] [--json]\n")
+    _puts(fd, "  remove <name> [--json]\n")
+    _puts(fd, "  search [query] [--registry URL] [--json]\n")
+    _puts(fd, "  pkg <pack|unpack|inspect|index> ...\n")
     _puts(fd, "  clean [--json]\n")
     _puts(fd, "  sign / verify-sig / inspect / exec / repl (JIT v2: fn, loops, :fns, :load, :disasm) / log / dev / features\n")
     _puts(fd, "  --version | -v | --help | -h\n")
@@ -978,6 +983,12 @@ fn _load_toml() -> i64 {
                     if t_dep_cnt < 16 {
                         qs = _toml_find_qval(eq + 1, b, "path")
                         gs = _toml_find_qval(eq + 1, b, "git")
+                        vs = _toml_find_qval(eq + 1, b, "version")
+                        if qs < 0 and gs < 0 and vs < 0 {
+                            vq = eq + 1
+                            loop vq < b and (_toml[vq] == 32 or _toml[vq] == 9) { vq += 1 }
+                            if vq < b and _toml[vq] == 34 { vs = vq + 1 }
+                        }
                         if qs >= 0 {
                             qe = qs
                             loop qe < b and _toml[qe] != 34 { qe += 1 }
@@ -992,7 +1003,7 @@ fn _load_toml() -> i64 {
                             t_deps.len[t_dep_cnt] = t_dep_pos - off
                             _tdep_ch(0)
                             t_dep_cnt += 1
-                        } else if gs >= 0 {
+                        } else if gs >= 0 or vs >= 0 {
                             off = t_dep_pos
                             for k in a..ke { _tdep_ch(_toml[k]) }
                             _tdep_ch(61)
@@ -1117,6 +1128,7 @@ pack_bin = _resolve_tool("build/strata-pack", "bin/strata-pack")
 doc_bin = _resolve_tool("build/strata-doc", "bin/strata-doc")
 mutate_bin = _resolve_tool("build/strata-mutate", "bin/strata-mutate")
 fetch_bin = _resolve_tool("build/strata-fetch", "bin/strata-fetch")
+pkg_bin = _resolve_tool("build/strata-pkg", "bin/strata-pkg")
 debug_bin = _resolve_tool("build/strata-debug", "bin/strata-debug")
 fl_dep = _intern_str("--dep")
 fl_ir = _intern_str("--ir")
@@ -1154,13 +1166,13 @@ if argc == 2 {
     }
     if strata_common.str_eq(cmd, "features") == 1 {
         _puts(1, "{\n  \"schema_version\": \"1.0\",\n  \"language\": \"STRATA\",\n  \"version\": \"0.8.0\",\n  \"target\": \"linux-x86_64\",\n  \"targets\": [\n    \"linux-x86_64\",\n    \"windows-x86_64\",\n    \"universal-x86_64\",\n    \"linux-arm64\",\n    \"all\"\n  ],\n  \"profiles\": [\n    \"debug\",\n    \"release\",\n    \"hardened\"\n  ],\n  \"abi\": \"internal-gpr-with-rax-rdx-fat-return\",\n")
-        _puts(1, "  \"commands\": [\n    \"check\",\n    \"verify\",\n    \"build\",\n    \"run\",\n    \"test\",\n    \"mutate\",\n    \"bench\",\n    \"xray\",\n    \"ir\",\n    \"doc\",\n    \"debug\",\n    \"new\",\n    \"clean\",\n    \"fetch\",\n    \"features\",\n    \"sign\",\n    \"verify-sig\",\n    \"inspect\",\n    \"exec\",\n    \"repl\",\n    \"log\",\n    \"dev\"\n  ],\n")
+        _puts(1, "  \"commands\": [\n    \"check\",\n    \"verify\",\n    \"build\",\n    \"run\",\n    \"test\",\n    \"mutate\",\n    \"bench\",\n    \"xray\",\n    \"ir\",\n    \"doc\",\n    \"debug\",\n    \"new\",\n    \"clean\",\n    \"fetch\",\n    \"sync\",\n    \"add\",\n    \"remove\",\n    \"search\",\n    \"pkg\",\n    \"features\",\n    \"sign\",\n    \"verify-sig\",\n    \"inspect\",\n    \"exec\",\n    \"repl\",\n    \"log\",\n    \"dev\"\n  ],\n")
         _puts(1, "  \"features\": {\n    \"layers_core4_to_core0\": true,\n    \"zero_libc_elf64\": true,\n    \"windows_pe64_cross_compile\": true,\n    \"universal_suef_v1\": true,\n    \"ui_toolkit\": true,\n    \"native_wayland_gui\": true,\n    \"native_win32_gui\": true,\n    \"os_threads\": true,\n    \"hardware_atomics\": true,\n    \"shared_memory_ipc\": true,\n    \"subprocess_run\": true,\n    \"mutation_testing\": true,\n    \"wx_elf64\": true,\n    \"self_hosted_stage2\": true,\n")
         _puts(1, "    \"struct_sroa\": true,\n    \"enums\": true,\n    \"result_type\": true,\n    \"try_operator\": true,\n    \"must_use_result\": true,\n    \"debug_error_return_trace\": true,\n    \"xray_error_flow\": true,\n    \"table_soa\": true,\n    \"table_aos\": true,\n    \"simd_avx2\": true,\n    \"soa_min_max\": true,\n    \"soa_fusion\": true,\n    \"slices_u8\": true,\n    \"defer\": true,\n    \"string_interpolation\": true,\n")
         _puts(1, "    \"effect_no_alloc\": true,\n    \"effect_no_io\": true,\n    \"effect_no_syscall\": true,\n    \"effect_pure\": true,\n    \"compile_time_tests_and_mocks\": true,\n    \"doc_comments_and_doctests\": true,\n    \"inline_core1_asm\": true,\n    \"generics\": false,\n    \"option_type\": true,\n    \"project_manifest_toml\": true,\n    \"package_dependencies_toml\": true,\n    \"target_conditional_compilation\": true,\n    \"extern_dll_imports\": true,\n")
         _puts(1, "    \"resource_must_close\": true,\n    \"modulo_operator\": true,\n    \"if_expressions\": true,\n    \"print_expr_interpolation\": true,\n    \"implicit_exit_zero\": true,\n    \"native_wx_repl\": true,\n    \"repl_v2_jit_functions\": true,\n    \"sys_wx_exec\": true,\n    \"f64_sse2\": true,\n    \"core1_cov_probes\": true,\n    \"gui_test_keyword\": true,\n    \"linux_arm64_experimental_minimal\": true,\n    \"linux_arm64_aapcs64_experimental\": true,\n")
         _puts(1, "    \"fmt_builtin\": true,\n    \"multi_pattern_match\": true,\n    \"slice_from_raw\": true,\n    \"for_in_collections\": true,\n    \"scope_arena\": true,\n    \"static_ufcs\": true,\n    \"top_level_try\": true,\n    \"nominal_handle_types\": true,\n    \"debug_scope_poison\": true,\n    \"scope_slice_escape_warnings\": true,\n    \"tuples\": false,\n    \"closures\": false,\n    \"async_await\": false,\n    \"garbage_collector\": false,\n    \"implicit_malloc\": false\n  },\n")
-        _puts(1, "  \"stdlib\": [\n    \"std.arena\",\n    \"std.atomic\",\n    \"std.channel\",\n    \"std.codec\",\n    \"std.collections\",\n    \"std.crypto\",\n    \"std.datetime\",\n    \"std.dev\",\n    \"std.dict\",\n    \"std.file\",\n    \"std.flist\",\n    \"std.fmt\",\n    \"std.fs\",\n    \"std.gfx\",\n    \"std.io\",\n    \"std.ipc\",\n    \"std.json\",\n    \"std.json_scan\",\n    \"std.list\",\n    \"std.log\",\n    \"std.math\",\n    \"std.net\",\n    \"std.os\",\n    \"std.path\",\n    \"std.process\",\n    \"std.re\",\n    \"std.sha256\",\n    \"std.spirv\",\n    \"std.strbuf\",\n    \"std.string\",\n    \"std.strlist\",\n    \"std.sync\",\n    \"std.sys\",\n    \"std.tensor\",\n    \"std.time\",\n    \"std.toml\",\n    \"std.ui\",\n    \"std.vulkan\",\n    \"std.wayland\"\n  ]\n}\n")
+        _puts(1, "  \"stdlib\": [\n    \"std.arena\",\n    \"std.atomic\",\n    \"std.channel\",\n    \"std.codec\",\n    \"std.collections\",\n    \"std.crypto\",\n    \"std.datetime\",\n    \"std.dev\",\n    \"std.dict\",\n    \"std.file\",\n    \"std.flist\",\n    \"std.fmt\",\n    \"std.fs\",\n    \"std.gfx\",\n    \"std.io\",\n    \"std.ipc\",\n    \"std.json\",\n    \"std.json_scan\",\n    \"std.list\",\n    \"std.log\",\n    \"std.math\",\n    \"std.net\",\n    \"std.os\",\n    \"std.path\",\n    \"std.process\",\n    \"std.re\",\n    \"std.sha256\",\n    \"std.spkg\",\n    \"std.spirv\",\n    \"std.strbuf\",\n    \"std.string\",\n    \"std.strlist\",\n    \"std.sync\",\n    \"std.sys\",\n    \"std.tensor\",\n    \"std.time\",\n    \"std.toml\",\n    \"std.ui\",\n    \"std.vulkan\",\n    \"std.wayland\"\n  ]\n}\n")
         exit(0)
     }
 }
@@ -3050,6 +3062,25 @@ if strata_common.str_eq(cmd, "fetch") == 1 and sys.access(fetch_bin, 1) == 0 {
     _wr_u64_pool(0)
     frc = _spawn_argv(fetch_bin, avf, envp_ptr)
     exit(frc)
+}
+
+# 0f) sync / add / remove / search / pkg -> native build/strata-pkg (.spkg + static registry)
+is_pkg_cmd = 0
+if strata_common.str_eq(cmd, "sync") == 1 or strata_common.str_eq(cmd, "add") == 1 or strata_common.str_eq(cmd, "remove") == 1 or strata_common.str_eq(cmd, "search") == 1 or strata_common.str_eq(cmd, "pkg") == 1 {
+    is_pkg_cmd = 1
+}
+if is_pkg_cmd == 1 and sys.access(pkg_bin, 1) == 0 {
+    _align8_pool()
+    avp = _pool_cur()
+    _wr_u64_pool(pkg_bin)
+    p_i = 1
+    loop p_i < argc {
+        _wr_u64_pool(rd_u64(argv_ptr + p_i * 8))
+        p_i += 1
+    }
+    _wr_u64_pool(0)
+    prc = _spawn_argv(pkg_bin, avp, envp_ptr)
+    exit(prc)
 }
 
 # 1) repl -> native build/stratac --repl
