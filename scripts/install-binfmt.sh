@@ -41,9 +41,9 @@ fi
 
 echo "1/3 Building & installing native zero-Python SUEF loader -> $LAUNCHER"
 TMP_LOADER="$(mktemp /tmp/strata-exec.XXXXXX)"
+trap 'rm -f "$TMP_LOADER"' EXIT
 "$STRATA_BIN" build "$REPO_ROOT/tools/strata_exec.core" -o "$TMP_LOADER"
 sudo install -m 755 "$TMP_LOADER" "$LAUNCHER"
-rm -f "$TMP_LOADER"
 
 echo "2/3 Writing persistent binfmt_misc rule -> $BINFMT_CONF (loads after wine.conf -> higher priority)"
 sudo mkdir -p /etc/binfmt.d

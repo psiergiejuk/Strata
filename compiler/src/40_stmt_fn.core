@@ -348,7 +348,12 @@ fn parse_import_stmt() {
     }
     mlen = file_read(mfd, modbuf, 262144)
     file_close(mfd)
-    if mlen <= 0 { return }
+    if mlen < 0 or mlen >= 262144 or g_src_len + mlen >= 524288 {
+        file_write(2, "stratac: imported module unreadable or exceeds source buffer limit\n")
+        g_err_cnt += 1
+        return
+    }
+    if mlen == 0 { return }
     m_start = g_src_len
     for mi in 0..mlen {
         src[m_start + mi] = modbuf[mi]
@@ -1357,10 +1362,9 @@ fn skip_braced_block() {
     d = 1
     loop d > 0 and peek_kind() != 12 {
         k = peek_kind()
-        if k == 13 {
-            d += 1
-        } else if k == 14 {
-            d -= 1
+        if k == 13 { d += 1 } else if k == 14 { d -= 1 }
+        if g_warn_unused == 1 and g_test_mode == 0 and k == 1 and tok.kind[g_tok_i + 1] == 29 {
+            find_mod_id(tok.start[g_tok_i], tok.length[g_tok_i])
         }
         adv()
     }
@@ -3539,6 +3543,11 @@ fn parse_stmt() -> i64 {
     # Buffer store: buf_name[idx] = val
     if tok.kind[idx + 1] == 30 {
         bid = find_buf_idx(s, l)
+        if bid < 0 {
+            report_err_span("unknown buffer", idx, s, l)
+            loop peek_kind() != 11 and peek_kind() != 12 and peek_kind() != 14 { adv() }
+            return 0
+        }
         bro = bufs.ro_off[bid]
         g_tok_i = idx + 2
         parse_expr()
@@ -4561,11 +4570,13 @@ fn compile_program() {
                 if fns.owner_sid_p1[f] == 0 and spans_eq(fns.start[f], fns.length[f], ns, nl) == 1 {
                     patch_rel32(call_relocs.patch_pos[c], fns.code_off[f])
                     call_relocs.target_fid_p1[c] = f + 1
+                    matched_f = 1
                     break
                 }
                 f += 1
             }
         }
+        if matched_f == 0 { report_unres_call(ns, nl) }
         c += 1
     }
 
