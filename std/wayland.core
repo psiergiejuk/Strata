@@ -91,64 +91,31 @@ table _wl_st[41] {
 #  26 = reserved
 #  27 = reserved
 
-# --- Direct Linux x86-64 syscalls via inline core1 (zero libc) ---
+# --- Linux x86-64 syscall forwarding wrappers (canonical definitions live in std.sys) ---
 
-@arch(x86_64)
-core1 fn sys_socket(domain: i64, stype: i64, proto: i64) -> i64 clobbers(rax, rcx, r11) {
-    rax = 41
-    syscall
-    ret
-}
+@no_alloc
+fn sys_socket(domain: i64, stype: i64, proto: i64) -> i64 = sys.socket(domain, stype, proto)
 
-@arch(x86_64)
-core1 fn sys_connect(fd: i64, addr: i64, addrlen: i64) -> i64 clobbers(rax, rcx, r11) {
-    rax = 42
-    syscall
-    ret
-}
+@no_alloc
+fn sys_connect(fd: i64, addr: i64, addrlen: i64) -> i64 = sys.connect(fd, addr, addrlen)
 
-@arch(x86_64)
-core1 fn sys_sendmsg(fd: i64, msg: i64, flags: i64) -> i64 clobbers(rax, rcx, r11) {
-    rax = 46
-    syscall
-    ret
-}
+@no_alloc
+fn sys_sendmsg(fd: i64, msg: i64, flags: i64) -> i64 = sys.sendmsg(fd, msg, flags)
 
-@arch(x86_64)
-core1 fn sys_memfd_create(name_ptr: i64, flags: i64) -> i64 clobbers(rax, rcx, r11) {
-    rax = 319
-    syscall
-    ret
-}
+@no_alloc
+fn sys_memfd_create(name_ptr: i64, flags: i64) -> i64 = sys.memfd_create(name_ptr, flags)
 
-@arch(x86_64)
-core1 fn sys_ftruncate(fd: i64, length: i64) -> i64 clobbers(rax, rcx, r11) {
-    rax = 77
-    syscall
-    ret
-}
+@no_alloc
+fn sys_ftruncate(fd: i64, length: i64) -> i64 = sys.ftruncate(fd, length)
 
-@arch(x86_64)
-core1 fn sys_pwrite64(fd: i64, buf_ptr: i64, count: i64, offset: i64) -> i64 clobbers(rax, rcx, r10, r11) {
-    r10 = rcx
-    rax = 18
-    syscall
-    ret
-}
+@no_alloc
+fn sys_pwrite64(fd: i64, buf_ptr: i64, count: i64, offset: i64) -> i64 = sys.pwrite64(fd, buf_ptr, count, offset)
 
-@arch(x86_64)
-core1 fn sys_getuid() -> i64 clobbers(rax, rcx, r11) {
-    rax = 102
-    syscall
-    ret
-}
+@no_alloc
+fn sys_getuid() -> i64 = sys.getuid()
 
-@arch(x86_64)
-core1 fn sys_poll(fds_ptr: i64, nfds: i64, timeout_ms: i64) -> i64 clobbers(rax, rcx, r11) {
-    rax = 7
-    syscall
-    ret
-}
+@no_alloc
+fn sys_poll(fds_ptr: i64, nfds: i64, timeout_ms: i64) -> i64 = sys.poll(fds_ptr, nfds, timeout_ms)
 
 # --- Little-endian wire encoding helpers ---
 
@@ -504,7 +471,7 @@ fn send_create_pool(wl_fd: i64, shm_id: i64, pool_id: i64, shm_fd: i64, byte_siz
 
     msg_sl = _wl_msghdr[0..56]
     msg_ptr = sys.slice_ptr(msg_sl)
-    rc = sys_sendmsg(wl_fd, msg_ptr, 0)
+    rc = sys.sendmsg(wl_fd, msg_ptr, 0)
     _wl_st.v[11] = 0
     return rc
 }
@@ -569,7 +536,7 @@ fn resolve_socket_path() -> i64 {
             _wl_path[i] = prefix[i]
         }
         dir_len = prefix.len
-        u = sys_getuid()
+        u = sys.getuid()
         if u == 0 {
             _wl_path[dir_len] = 48
             dir_len = dir_len + 1
@@ -620,7 +587,7 @@ fn connect() -> i64 {
         _wl_st.v[i] = 0
     }
     plen = resolve_socket_path()
-    fd = sys_socket(1, 1, 0)
+    fd = sys.socket(1, 1, 0)
     if fd < 0 {
         return fd
     }
@@ -638,7 +605,7 @@ fn connect() -> i64 {
     _wl_sockaddr[2 + plen] = 0
     addr_sl = _wl_sockaddr[0..112]
     addr_ptr = sys.slice_ptr(addr_sl)
-    rc = sys_connect(fd, addr_ptr, 2 + plen + 1)
+    rc = sys.connect(fd, addr_ptr, 2 + plen + 1)
     if rc < 0 {
         file_close(fd)
         return rc
@@ -657,11 +624,11 @@ fn create_shm_fd(byte_size: i64) -> i64 {
     _wl_name[nm.len] = 0
     nsl = _wl_name[0..10]
     nptr = sys.slice_ptr(nsl)
-    sfd = sys_memfd_create(nptr, 0)
+    sfd = sys.memfd_create(nptr, 0)
     if sfd < 0 {
         return sfd
     }
-    rc = sys_ftruncate(sfd, byte_size)
+    rc = sys.ftruncate(sfd, byte_size)
     if rc < 0 {
         file_close(sfd)
         return rc
@@ -1020,7 +987,7 @@ fn poll_wait(fd: i64) -> i64 {
     }
     pfd_sl = _wl_pollfd[0..8]
     pfd_ptr = sys.slice_ptr(pfd_sl)
-    rc = sys_poll(pfd_ptr, 1, timeout)
+    rc = sys.poll(pfd_ptr, 1, timeout)
     if rc > 0 {
         return poll_once(fd)
     }
@@ -1260,7 +1227,7 @@ fn send_offer_receive(wl_fd: i64, offer_id: i64, mime: []u8, write_fd: i64) -> i
     _put_u64_msghdr(32, sys.slice_ptr(cmsg_sl))
     _put_u64_msghdr(40, 24)
     msg_sl = _wl_msghdr[0..56]
-    rc = sys_sendmsg(wl_fd, sys.slice_ptr(msg_sl), 0)
+    rc = sys.sendmsg(wl_fd, sys.slice_ptr(msg_sl), 0)
     _wl_st.v[11] = 0
     return rc
 }
@@ -1357,7 +1324,7 @@ fn win_resize(new_w: i64, new_h: i64, byte_size: i64) -> i64 {
 @no_alloc
 fn win_present(fb_ptr: i64, byte_size: i64) -> i64 {
     fd = _wl_st.v[WL_FD]
-    sys_pwrite64(_wl_st.v[WL_SHM_FD], fb_ptr, byte_size, 0)
+    sys.pwrite64(_wl_st.v[WL_SHM_FD], fb_ptr, byte_size, 0)
     return send_attach_damage_commit(fd, 8, _wl_st.v[WL_WIN_BUF], _wl_st.v[WL_WIN_W], _wl_st.v[WL_WIN_H])
 }
 

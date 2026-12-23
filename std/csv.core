@@ -7,6 +7,7 @@
 //! - Spec-compliant auto-quoting CSV writer (`write_field`, `write_delim`, `write_newline`, `write_i64`)
 
 import std.arena
+import std.string
 
 # ============================================================================
 # Scanning & Row Navigation
@@ -230,116 +231,14 @@ fn get_cell_by_header(src_ptr: i64, n: i64, row_idx: i64, name: []u8, delim: i64
 }
 
 # ============================================================================
-# Typed Cell Parsers (strict i64 & IEEE-754 f64)
+# Typed Cell Parsers (strict i64 & IEEE-754 f64; forwarded to std.string)
 # ============================================================================
 
 @no_alloc
-fn parse_i64(ptr: i64, length: i64, ok_ptr: i64) -> i64 {
-    i = 0
-    loop i < length and (arena.rd8(ptr + i) == 32 or arena.rd8(ptr + i) == 9) { i += 1 }
-    end = length
-    loop end > i and (arena.rd8(ptr + end - 1) == 32 or arena.rd8(ptr + end - 1) == 9) { end -= 1 }
-    if i >= end {
-        if ok_ptr != 0 { _z = __mem_st64(ok_ptr, 0) }
-        return 0
-    }
-    neg = 0
-    c0 = arena.rd8(ptr + i)
-    if c0 == 45 { neg = 1; i += 1 }
-    else if c0 == 43 { i += 1 }
-    if i >= end {
-        if ok_ptr != 0 { _z = __mem_st64(ok_ptr, 0) }
-        return 0
-    }
-    val = 0
-    loop i < end {
-        d = arena.rd8(ptr + i) - 48
-        if d < 0 or d > 9 {
-            if ok_ptr != 0 { _z = __mem_st64(ok_ptr, 0) }
-            return 0
-        }
-        val = val * 10 + d
-        i += 1
-    }
-    if ok_ptr != 0 { _z = __mem_st64(ok_ptr, 1) }
-    if neg == 1 { return 0 - val }
-    return val
-}
+fn parse_i64(ptr: i64, length: i64, ok_ptr: i64) -> i64 = string.parse_i64_bytes(ptr, length, ok_ptr)
 
 @no_alloc
-fn parse_f64(ptr: i64, length: i64, ok_ptr: i64) -> f64 {
-    i = 0
-    loop i < length and (arena.rd8(ptr + i) == 32 or arena.rd8(ptr + i) == 9) { i += 1 }
-    end = length
-    loop end > i and (arena.rd8(ptr + end - 1) == 32 or arena.rd8(ptr + end - 1) == 9) { end -= 1 }
-    if i >= end {
-        if ok_ptr != 0 { _z = __mem_st64(ok_ptr, 0) }
-        return 0.0
-    }
-    neg = 0
-    c0 = arena.rd8(ptr + i)
-    if c0 == 45 { neg = 1; i += 1 }
-    else if c0 == 43 { i += 1 }
-    digits = 0
-    acc = 0.0
-    loop i < end {
-        c = arena.rd8(ptr + i)
-        if c >= 48 and c <= 57 {
-            acc = acc * 10.0 + f64(c - 48)
-            digits += 1
-            i += 1
-        } else { break }
-    }
-    frac_pow = 1.0
-    if i < end and arena.rd8(ptr + i) == 46 {
-        i += 1
-        loop i < end {
-            c = arena.rd8(ptr + i)
-            if c >= 48 and c <= 57 {
-                acc = acc * 10.0 + f64(c - 48)
-                frac_pow = frac_pow * 10.0
-                digits += 1
-                i += 1
-            } else { break }
-        }
-    }
-    if digits == 0 {
-        if ok_ptr != 0 { _z = __mem_st64(ok_ptr, 0) }
-        return 0.0
-    }
-    val = acc / frac_pow
-    if i < end and (arena.rd8(ptr + i) == 101 or arena.rd8(ptr + i) == 69) {
-        i += 1
-        eneg = 0
-        if i < end and arena.rd8(ptr + i) == 45 { eneg = 1; i += 1 }
-        else if i < end and arena.rd8(ptr + i) == 43 { i += 1 }
-        exp_n = 0
-        edig = 0
-        loop i < end {
-            c = arena.rd8(ptr + i)
-            if c >= 48 and c <= 57 {
-                exp_n = exp_n * 10 + (c - 48)
-                edig += 1
-                i += 1
-            } else { break }
-        }
-        if edig == 0 {
-            if ok_ptr != 0 { _z = __mem_st64(ok_ptr, 0) }
-            return 0.0
-        }
-        scale = 1.0
-        for e in 0..exp_n { scale = scale * 10.0 }
-        if eneg == 1 { val = val / scale }
-        else { val = val * scale }
-    }
-    if i != end {
-        if ok_ptr != 0 { _z = __mem_st64(ok_ptr, 0) }
-        return 0.0
-    }
-    if ok_ptr != 0 { _z = __mem_st64(ok_ptr, 1) }
-    if neg == 1 { return 0.0 - val }
-    return val
-}
+fn parse_f64(ptr: i64, length: i64, ok_ptr: i64) -> f64 = string.parse_f64_bytes(ptr, length, ok_ptr)
 
 # ============================================================================
 # RFC 4180 CSV Writer (auto-quoting when field contains delim, quote, CR, or LF)
@@ -407,34 +306,4 @@ fn write_newline(crlf: i64, dst_ptr: i64, dst_cap: i64, pos: i64) -> i64 {
 }
 
 @no_alloc
-fn write_i64(val: i64, dst_ptr: i64, dst_cap: i64, pos: i64) -> i64 {
-    if pos < 0 { return -1 }
-    p = pos
-    v = val
-    if v < 0 {
-        if p >= dst_cap { return -1 }
-        arena.wr8(dst_ptr + p, 45); p += 1
-        v = 0 - v
-    }
-    if v == 0 {
-        if p >= dst_cap { return -1 }
-        arena.wr8(dst_ptr + p, 48); return p + 1
-    }
-    start = p
-    loop v > 0 {
-        if p >= dst_cap { return -1 }
-        arena.wr8(dst_ptr + p, 48 + (v % 10))
-        v = v / 10
-        p += 1
-    }
-    lo = start
-    hi = p - 1
-    loop lo < hi {
-        a = arena.rd8(dst_ptr + lo)
-        arena.wr8(dst_ptr + lo, arena.rd8(dst_ptr + hi))
-        arena.wr8(dst_ptr + hi, a)
-        lo += 1
-        hi -= 1
-    }
-    return p
-}
+fn write_i64(val: i64, dst_ptr: i64, dst_cap: i64, pos: i64) -> i64 = string.write_i64(val, dst_ptr, dst_cap, pos)
