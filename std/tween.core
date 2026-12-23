@@ -1,0 +1,210 @@
+//! STRATA Standard Library: tween
+//! Zero-libc, zero-alloc (@no_alloc) interpolation, damping, and easing curves
+//! for animations, cameras, UI transitions, and game feel ("juice").
+//! All curves map normalized progress t in [0.0, 1.0] -> eased factor (IEEE-754 f64).
+
+import std.math
+
+const CURVE_LINEAR = 0
+const CURVE_QUAD_IN = 1
+const CURVE_QUAD_OUT = 2
+const CURVE_QUAD_IN_OUT = 3
+const CURVE_CUBIC_IN = 4
+const CURVE_CUBIC_OUT = 5
+const CURVE_CUBIC_IN_OUT = 6
+const CURVE_SINE_IN = 7
+const CURVE_SINE_OUT = 8
+const CURVE_SINE_IN_OUT = 9
+const CURVE_BACK_OUT = 10
+const CURVE_BOUNCE_OUT = 11
+const CURVE_ELASTIC_OUT = 12
+
+@no_alloc fn curve_linear() -> i64 = CURVE_LINEAR
+@no_alloc fn curve_quad_in() -> i64 = CURVE_QUAD_IN
+@no_alloc fn curve_quad_out() -> i64 = CURVE_QUAD_OUT
+@no_alloc fn curve_quad_in_out() -> i64 = CURVE_QUAD_IN_OUT
+@no_alloc fn curve_cubic_in() -> i64 = CURVE_CUBIC_IN
+@no_alloc fn curve_cubic_out() -> i64 = CURVE_CUBIC_OUT
+@no_alloc fn curve_cubic_in_out() -> i64 = CURVE_CUBIC_IN_OUT
+@no_alloc fn curve_sine_in() -> i64 = CURVE_SINE_IN
+@no_alloc fn curve_sine_out() -> i64 = CURVE_SINE_OUT
+@no_alloc fn curve_sine_in_out() -> i64 = CURVE_SINE_IN_OUT
+@no_alloc fn curve_back_out() -> i64 = CURVE_BACK_OUT
+@no_alloc fn curve_bounce_out() -> i64 = CURVE_BOUNCE_OUT
+@no_alloc fn curve_elastic_out() -> i64 = CURVE_ELASTIC_OUT
+
+@no_alloc
+fn clamp01(t: f64) -> f64 {
+    if t < 0.0 { return 0.0 }
+    if t > 1.0 { return 1.0 }
+    return t
+}
+
+@no_alloc
+fn lerp(a: f64, b: f64, t: f64) -> f64 = a + (b - a) * t
+
+@no_alloc
+fn inv_lerp(a: f64, b: f64, v: f64) -> f64 {
+    d = b - a
+    if math.fabs(d) < 1.0e-12 { return 0.0 }
+    return clamp01((v - a) / d)
+}
+
+@no_alloc
+fn remap(in_lo: f64, in_hi: f64, out_lo: f64, out_hi: f64, v: f64) -> f64 {
+    return lerp(out_lo, out_hi, inv_lerp(in_lo, in_hi, v))
+}
+
+@no_alloc
+fn smoothstep(t: f64) -> f64 {
+    u = clamp01(t)
+    return u * u * (3.0 - 2.0 * u)
+}
+
+@no_alloc
+fn smootherstep(t: f64) -> f64 {
+    u = clamp01(t)
+    return u * u * u * (u * (u * 6.0 - 15.0) + 10.0)
+}
+
+# Frame-rate independent exponential smoothing toward target.
+@no_alloc
+fn damp(cur: f64, target: f64, lambda: f64, dt: f64) -> f64 {
+    if dt <= 0.0 { return cur }
+    return lerp(cur, target, 1.0 - math.exp(-lambda * dt))
+}
+
+@no_alloc
+fn repeat(t: f64, length: f64) -> f64 {
+    if length <= 0.0 { return 0.0 }
+    m = math.fmod(t, length)
+    if m < 0.0 { m = m + length }
+    return m
+}
+
+@no_alloc
+fn ping_pong(t: f64, length: f64) -> f64 {
+    if length <= 0.0 { return 0.0 }
+    r = repeat(t, length * 2.0)
+    if r > length { return length * 2.0 - r }
+    return r
+}
+
+# ============================================================================
+# Easing Curves (input clamped to [0.0, 1.0])
+# ============================================================================
+
+@no_alloc
+fn linear(t: f64) -> f64 = clamp01(t)
+
+@no_alloc
+fn quad_in(t: f64) -> f64 {
+    u = clamp01(t)
+    return u * u
+}
+
+@no_alloc
+fn quad_out(t: f64) -> f64 {
+    u = 1.0 - clamp01(t)
+    return 1.0 - u * u
+}
+
+@no_alloc
+fn quad_in_out(t: f64) -> f64 {
+    u = clamp01(t)
+    if u < 0.5 { return 2.0 * u * u }
+    v = -2.0 * u + 2.0
+    return 1.0 - (v * v) * 0.5
+}
+
+@no_alloc
+fn cubic_in(t: f64) -> f64 {
+    u = clamp01(t)
+    return u * u * u
+}
+
+@no_alloc
+fn cubic_out(t: f64) -> f64 {
+    u = 1.0 - clamp01(t)
+    return 1.0 - u * u * u
+}
+
+@no_alloc
+fn cubic_in_out(t: f64) -> f64 {
+    u = clamp01(t)
+    if u < 0.5 { return 4.0 * u * u * u }
+    v = -2.0 * u + 2.0
+    return 1.0 - (v * v * v) * 0.5
+}
+
+@no_alloc
+fn sine_in(t: f64) -> f64 {
+    u = clamp01(t)
+    return 1.0 - math.cos(u * math.half_pi())
+}
+
+@no_alloc
+fn sine_out(t: f64) -> f64 {
+    u = clamp01(t)
+    return math.sin(u * math.half_pi())
+}
+
+@no_alloc
+fn sine_in_out(t: f64) -> f64 {
+    u = clamp01(t)
+    return -(math.cos(math.pi() * u) - 1.0) * 0.5
+}
+
+@no_alloc
+fn back_out(t: f64) -> f64 {
+    c1 = 1.70158
+    c3 = c1 + 1.0
+    u = clamp01(t) - 1.0
+    return 1.0 + c3 * u * u * u + c1 * u * u
+}
+
+@no_alloc
+fn bounce_out(t: f64) -> f64 {
+    n1 = 7.5625
+    d1 = 2.75
+    u = clamp01(t)
+    if u < 1.0 / d1 {
+        return n1 * u * u
+    }
+    if u < 2.0 / d1 {
+        v = u - 1.5 / d1
+        return n1 * v * v + 0.75
+    }
+    if u < 2.5 / d1 {
+        v = u - 2.25 / d1
+        return n1 * v * v + 0.9375
+    }
+    v = u - 2.625 / d1
+    return n1 * v * v + 0.984375
+}
+
+@no_alloc
+fn elastic_out(t: f64) -> f64 {
+    u = clamp01(t)
+    if u == 0.0 { return 0.0 }
+    if u == 1.0 { return 1.0 }
+    c4 = math.tau() / 3.0
+    return math.exp(-10.0 * u * math.ln2()) * math.sin((u * 10.0 - 0.75) * c4) + 1.0
+}
+
+@no_alloc
+fn eval(curve: i64, t: f64) -> f64 {
+    if curve == CURVE_QUAD_IN { return quad_in(t) }
+    if curve == CURVE_QUAD_OUT { return quad_out(t) }
+    if curve == CURVE_QUAD_IN_OUT { return quad_in_out(t) }
+    if curve == CURVE_CUBIC_IN { return cubic_in(t) }
+    if curve == CURVE_CUBIC_OUT { return cubic_out(t) }
+    if curve == CURVE_CUBIC_IN_OUT { return cubic_in_out(t) }
+    if curve == CURVE_SINE_IN { return sine_in(t) }
+    if curve == CURVE_SINE_OUT { return sine_out(t) }
+    if curve == CURVE_SINE_IN_OUT { return sine_in_out(t) }
+    if curve == CURVE_BACK_OUT { return back_out(t) }
+    if curve == CURVE_BOUNCE_OUT { return bounce_out(t) }
+    if curve == CURVE_ELASTIC_OUT { return elastic_out(t) }
+    return linear(t)
+}

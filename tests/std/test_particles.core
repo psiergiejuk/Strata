@@ -1,0 +1,52 @@
+import std.particles
+import std.math
+import std.sys
+
+buf _hdr[16]
+buf _pool[1536]   # 16 * 96 B
+buf _ssbo[1024]   # 16 * 64 B
+
+fn rd_f32_bits(ptr: i64, idx: i64) -> i64 {
+    addr = ptr + idx * 4
+    if (addr & 4) == 0 {
+        return __mem_ld64(addr) & 0xFFFFFFFF
+    }
+    return (__mem_ld64(addr - 4) >> 32) & 0xFFFFFFFF
+}
+
+test "particles burst step fade and ssbo export" {
+    hp = sys.slice_ptr(_hdr[0..16])
+    pp = sys.slice_ptr(_pool[0..1536])
+    sp = sys.slice_ptr(_ssbo[0..1024])
+
+    particles.init(hp, pp, 16)
+    assert(particles.alive_count(hp, pp) == 0)
+
+    particles.burst(hp, pp, 8, 100.0, 200.0, 40.0, 80.0, 0.5, 10.0, 1.0, 1.0, 0.5, 0.25)
+    assert(particles.alive_count(hp, pp) == 8)
+
+    n_alive = particles.step(hp, pp, 0.25, 200.0, 0.0)
+    assert(n_alive == 8)
+
+    out_n = particles.emit_batch_instances(hp, pp, 20.0, 10.0, sp, 16)
+    assert(out_n == 8)
+    # Alpha at half life should be ~0.5 (f32 0.5 = 0x3F000000)
+    assert(rd_f32_bits(sp, 9) == 0x3F000000)
+
+    n_end = particles.step(hp, pp, 0.30, 200.0, 0.0)
+    assert(n_end == 0)
+    assert(particles.emit_batch_instances(hp, pp, 0.0, 0.0, sp, 16) == 0)
+}
+
+test "particles ring buffer wrap" {
+    hp = sys.slice_ptr(_hdr[0..16])
+    pp = sys.slice_ptr(_pool[0..1536])
+    particles.init(hp, pp, 4)
+    for i in 0..7 {
+        s = particles.spawn(hp, pp, f64(i), 0.0, 0.0, 0.0, 1.0, 4.0, 0.0, 1.0, 1.0, 1.0, 1.0)
+        assert(s == i % 4)
+    }
+    assert(particles.alive_count(hp, pp) == 4)
+    particles.clear(hp, pp)
+    assert(particles.alive_count(hp, pp) == 0)
+}

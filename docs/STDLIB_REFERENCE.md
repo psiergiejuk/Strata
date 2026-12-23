@@ -1,6 +1,6 @@
-# STRATA Standard Library Reference (40 Modules)
+# STRATA Standard Library Reference (58 Modules)
 
-Complete reference for all **40** `std.*` modules (`15,999` total lines). Every module is opt-in and **tree-shaken to 0 bytes** when unused. Zero `extern "C"`, zero `malloc()`, zero `free()` (enforced by Golden Rule G4).
+Complete reference for all **58** `std.*` modules (`28,125` total lines). Every module is opt-in and **tree-shaken to 0 bytes** when unused. Zero `extern "C"`, zero `malloc()`, zero `free()` (enforced by Golden Rule G4).
 
 Import syntax: `import std.<name>` — called via `<name>.<fn>(...)`.
 
@@ -10,16 +10,17 @@ Import syntax: `import std.<name>` — called via `<name>.<fn>(...)`.
 
 | Category | Modules |
 | --- | --- |
-| **Memory & Containers** | `arena`, `list`, `flist`, `strlist`, `strbuf`, `dict`, `collections` |
-| **Text, Parsing & Codecs** | `string`, `fmt`, `re`, `codec`, `json`, `json_scan`, `toml` |
+| **Memory & Containers** | `arena`, `list`, `flist`, `strlist`, `strbuf`, `dict`, `collections`, `sort` |
+| **Text, Parsing & Codecs** | `string`, `fmt`, `re`, `codec`, `json`, `json_scan`, `toml`, `ini`, `csv`, `xml`, `cli`, `compress` |
 | **System, Files, Process & Time** | `sys`, `os`, `file`, `fs`, `io`, `path`, `process`, `time`, `datetime` |
 | **Concurrency & IPC** | `atomic`, `sync`, `channel`, `ipc` |
-| **Networking** | `net` (v2) |
-| **Crypto, Integrity & Packages** | `crypto`, `sha256`, `spkg` |
-| **Graphics, GUI & Compute** | `gfx`, `wayland`, `ui`, `tensor`, `spirv`, `vulkan` |
-| **Observability & Math** | `log`, `dev`, `math` |
+| **Networking** | `net` (v2), `http` |
+| **Crypto, Integrity & Packages** | `crypto`, `sha256`, `spkg`, `uuid`, `rand`, `bits` |
+| **Graphics, Media, GUI & Compute** | `gfx`, `wayland`, `ui`, `image`, `png`, `audio`, `tensor`, `spirv`, `vulkan` |
+| **2D Games, Math & Geometry** | `game`, `physics2d`, `particles`, `tween`, `vec`, `math` |
+| **Observability** | `log`, `dev` |
 
-*(Note: `stratac` does not yet support reading `const` values across module boundaries such as `net.POLLIN`; pass integer literals in caller code where constants are listed below.)*
+*(Note: `stratac` does not yet support reading `const` values across module boundaries such as `net.POLLIN`; pass integer literals or call module getter functions like `game.btn_jump()` / `physics2d.hit_ground()` / `math.pi()`.)*
 
 ---
 
@@ -211,9 +212,12 @@ Zero-libc networking with a **32-slot lock-free `atomic.cas` scratch pool** for 
 - **`f32` (`TensorF32`), `bf16` & `fp16`:** `is_f32`, `zeros_f32_2d`, `empty_f32_2d`, `full_f32_2d`, `zeros_f32_4d`, `empty_f32_4d`, `from_f64_to_f32`, `to_f64`, `get_f32`, `set_f32`, `get2_f32`, `set2_f32`, `get4_f32`, `set4_f32`, `set_requires_grad_f32`, `get_grad_f32`, `get_grad2_f32`, `transpose_copy_f32_raw`, `transpose_f32_2d`, `dot_f32`, `gemm_f32_raw`, `matmul_f32_into`, `matmul_f32`, `add_f32`, `sub_f32`, `mul_f32`, `relu_f32`, `exp_f32`, `scale_f32`, `add_bias_f32`, `linear_relu_f32`, `softmax_ce_loss_f32`, `sgd_step_f32`, `is_bf16`, `is_fp16`, `elem_bytes`, `storage_bytes`, `to_bf16`, `bf16_to_f32`, `to_fp16`, `fp16_to_f32`.
 - **NN layers & checkpoints (`.stw` w/ FNV-1a):** `save_checkpoint`, `load_checkpoint`, `save_tensor`, `load_tensor`, `conv2d_f32`, `layernorm_f32`, `dropout_f32`, `softmax_f32`, `softmax_causal_f32`, `gelu_f32`, `linear_f32`, `multi_head_attention_f32`, `transformer_block_f32`.
 
-### `std.spirv` (`492` L) — Pure-STRATA SPIR-V 1.3 Shader Emitter
-- Ops: `SPV_OP_ADD`, `SPV_OP_SUB`, `SPV_OP_MUL`, `SPV_OP_DIV`, `SPV_OP_RELU`, `SPV_OP_SCALE`, `SPV_OP_GELU`.
-- Functions: `emit_ewise_f32(dst_ptr: i64, op: i64) -> i64`, `emit_matmul_f32(dst_ptr: i64) -> i64`.
+### `std.spirv` (`1,143` L) — Pure-STRATA SPIR-V 1.3 Compute & Graphics Shader Emitter
+- Ops: `SPV_OP_ADD` (`0`), `SPV_OP_SUB` (`1`), `SPV_OP_MUL` (`2`), `SPV_OP_DIV` (`3`), `SPV_OP_RELU` (`4`), `SPV_OP_SCALE` (`5`), `SPV_OP_GELU` (`6`).
+- Compute emitters: `emit_ewise_f32(dst_ptr: i64, op: i64) -> i64`, `emit_matmul_f32(dst_ptr: i64) -> i64`.
+- Single-quad UI SDF emitters: `emit_ui_vert(dst_ptr: i64) -> i64` (`752 B`), `emit_ui_sdf_frag(dst_ptr: i64) -> i64` (`2,064 B`, push `32 B`).
+- Instanced 2D SDF batch emitters (`0 VBO`, `TRIANGLE_STRIP`, 4 verts/widget, push `8 B [res_x, res_y]`, `set=0 binding=0` `64 B/widget`): `emit_ui_batch_vert(dst_ptr: i64) -> i64` (`1,744 B`), `emit_ui_batch_frag(dst_ptr: i64) -> i64` (`2,340 B`).
+- Instanced textured/rotated sprite emitters (`0 VBO`, `TRIANGLE_STRIP`, `set=0 binding=0` `64 B/sprite` w/ `angle_rad` rotation, `set=0 binding=1` `OpTypeSampledImage` 2D): `emit_sprite_uv_vert(dst_ptr: i64) -> i64` (`2,644 B`), `emit_sprite_uv_frag(dst_ptr: i64) -> i64` (`540 B`).
 
 ### `std.vulkan` (`743` L) — Opt-In Vulkan Compute Runtime (`--vulkan`)
 - `available()`, `device_type()`, `device_name(dst_ptr, max_len)`, `init()`, `ewise_f32(op, a_ptr, b_ptr, out_ptr, n, alpha)`, `add_f32`, `sub_f32`, `mul_f32`, `div_f32`, `relu_f32`, `scale_f32`, `gelu_f32`, `matmul_f32(a_ptr, b_ptr, out_ptr, m, n, k)`, `shutdown()`.
@@ -228,5 +232,80 @@ Zero-libc networking with a **32-slot lock-free `atomic.cas` scratch pool** for 
 ### `std.dev` (`491` L) — Structured Execution Ring (`STR_DEV1`)
 - `init(build_id)`, `set_enabled(on)`, `set_coverage(on)`, `attach_ring(path: []u8, ring_bytes)`, `emit(kind, line, val_a, val_b, label)`, `prog_start`, `prog_exit`, `fn_enter`, `fn_exit`, `var_write`, `log_event`, `checkpoint`, `error_event`, `mem_alloc`, `mem_free`, `branch`, `count()`, `total_emitted()`, `dropped()`, `checkpoints()`, `build_id()`, `branches_seen()`, `branches_both()`, `reset()`, `dump_jsonl(fd)`, `fnv1a_bytes(ptr, n)`.
 
-### `std.math` (`41` L)
-- `abs(x: i64) -> i64`, `min(a: i64, b: i64) -> i64`, `max(a: i64, b: i64) -> i64`, `clamp(x: i64, lo: i64, hi: i64) -> i64`, `pow(base: i64, exp: i64) -> i64`.
+### `std.math` (`1,184` L, `115` fns) — Zero-libc `@no_alloc` Integer & IEEE-754 `f64` Math
+- Constants (getter fns): `pi()`, `tau()`, `half_pi()`, `e()`, `ln2()`, `ln10()`, `log2e()`, `log10e()`, `sqrt2()`, `sqrt1_2()`, `eps()`, `inf()`, `neg_inf()`, `nan()`, `max_f64()`, `min_normal()`.
+- Integer (`i64`): `abs`, `min`, `max`, `clamp`, `pow`, plus number-theory/bit helpers.
+- IEEE-754 `f64`: `fabs`, `fmin`, `fmax`, `fclamp`, `floor`, `ceil`, `round`, `trunc`, `fmod`, `hypot`, `fma`, `sqrt`, `cbrt`, `exp`, `exp2`, `expm1`, `ln`, `log1p`, `log2`, `log10`, `log_base`, `fpow`, `sin`, `cos`, `tan`, `cot`, `atan`, `atan2`, `asin`, `acos`, hyperbolic, `erf`/`erfc`, gamma/beta, `deg_to_rad`, `rad_to_deg`, `approx_eq`, `lerp`, `inv_lerp`, `remap`, `smoothstep`, and array statistics.
+
+---
+
+## 9. 2D Games & Geometry (Zero-libc, `@no_alloc`)
+
+See [GAME_TUTORIAL.md](GAME_TUTORIAL.md) for a step-by-step platformer guide using all four game modules.
+
+### `std.tween` (`210` L) — Interpolation, Damping & Easing Curves
+- Curve getters: `curve_linear()` (`0`), `curve_quad_in()` (`1`), `curve_quad_out()` (`2`), `curve_quad_in_out()` (`3`), `curve_cubic_in()` (`4`), `curve_cubic_out()` (`5`), `curve_cubic_in_out()` (`6`), `curve_sine_in()` (`7`), `curve_sine_out()` (`8`), `curve_sine_in_out()` (`9`), `curve_back_out()` (`10`), `curve_bounce_out()` (`11`), `curve_elastic_out()` (`12`).
+- Functions: `clamp01(t)`, `lerp(a, b, t)`, `inv_lerp(a, b, v)`, `remap(in_lo, in_hi, out_lo, out_hi, v)`, `smoothstep(t)`, `smootherstep(t)`, `damp(cur, target, lambda, dt)`, `repeat(t, length)`, `ping_pong(t, length)`, `linear`, `quad_in`/`out`/`in_out`, `cubic_in`/`out`/`in_out`, `sine_in`/`out`/`in_out`, `back_out`, `bounce_out`, `elastic_out`, `eval(curve, t)`.
+
+### `std.physics2d` (`313` L) — Collision Primitives, Raycasts & Platformer Controller
+- Contact mask getters: `hit_ground()` (`1`), `hit_ceil()` (`2`), `hit_wall_l()` (`4`), `hit_wall_r()` (`8`).
+- Primitives: `point_in_aabb`, `point_in_circle`, `aabb_overlap`, `aabb_mtv_x`, `aabb_mtv_y`, `circle_overlap`, `circle_aabb_overlap`, `ray_aabb_t` (slab method, `-1.0` on miss).
+- Tilemap & kinematic body (`64 B` `PlatBody` + `64 B` `PlatCfg`): `tile_at`, `tile_solid`, `plat_cfg_default(cfg_ptr)`, `plat_init(body_ptr, x, y, w, h)`, `plat_step(body_ptr, cfg_ptr, map_ptr, map_w, map_h, tile_sz, dt, move_dir, jump_held, jump_pressed) -> i64` (separate X/Y sweep, coyote time, jump buffering, variable jump height).
+
+### `std.particles` (`174` L) — Caller-Backed Ring-Buffer Particle Pool
+- Layouts: header `16 B` (`[cap, cursor]`), pool `cap × 96 B` (`12 × f64` per slot: `x, y, vx, vy, life, max_life, size, grav_scale, r, g, b, a`).
+- Functions: `init(hdr_ptr, pool_ptr, cap)`, `clear(hdr_ptr, pool_ptr)`, `spawn(...) -> i64`, `burst(hdr_ptr, pool_ptr, count, x, y, speed_min, speed_max, life, size, grav_scale, r, g, b)`, `alive_count(hdr_ptr, pool_ptr) -> i64`, `step(hdr_ptr, pool_ptr, dt, gravity, drag) -> i64`, `emit_batch_instances(hdr_ptr, pool_ptr, cam_x, cam_y, dst_ssbo_ptr, max_out) -> i64` (packs directly into `std.spirv.emit_ui_batch_*` `64 B` SSBO layout).
+
+### `std.game` (`280` L) — Fixed Timestep, Input, 2D Camera, Slot Pool & GPU Packers
+- Button getters: `btn_left()` (`1`), `btn_right()` (`2`), `btn_up()` (`4`), `btn_down()` (`8`), `btn_jump()` (`16`), `btn_action()` (`32`), `btn_pause()` (`64`).
+- Clock (`32 B`): `clock_init(clk_ptr, fixed_dt, max_dt)`, `clock_push(clk_ptr, raw_dt)`, `clock_step(clk_ptr) -> i64`, `clock_alpha(clk_ptr) -> f64`.
+- Input (`16 B`): `input_init(in_ptr)`, `input_update(in_ptr, curr_mask)`, `input_held`, `input_pressed`, `input_released`.
+- Camera (`88 B`): `cam_init(cam_ptr, view_w, view_h, world_w, world_h)`, `cam_shake(cam_ptr, mag, decay)`, `cam_follow(cam_ptr, target_x, target_y, lambda, dt)`, `cam_screen_x`, `cam_screen_y`.
+- Bitmask entity pool (up to 64 slots): `pool_alloc(mask_ptr, max_slots) -> i64`, `pool_free(mask_ptr, slot)`, `pool_alive(mask_ptr, slot) -> i64`.
+- Direct `64 B` GPU SSBO packers: `pack_ui_rect(dst_ptr, idx, cx, cy, hw, hh, radius, border_w, fr, fg, fb, fa, br, bg, bb, ba)`, `pack_sprite_uv(dst_ptr, idx, cx, cy, hw, hh, u0, v0, u1, v1, r, g, b, a, angle_rad, flags)`.
+
+### `std.vec` (`613` L) — 2D/3D/4D Linear Algebra, Quaternions & Column-Major `Mat4`
+- Contiguous little-endian `f64` arrays: `rd`, `wr`, `v2_set`/`add`/`sub`/`scale`/`dot`/`cross`/`len_sq`/`len`/`dist`/`norm`, plus `Vec3`, `Vec4`, unit quaternions, column-major `Mat4` (Vulkan/GL-ready), and 3D intersection geometry.
+
+---
+
+## 10. Media, Data Formats & Utilities
+
+### `std.audio` (`1,273` L) — PCM Audio Buffers & WAV I/O
+- `create(nframes, nch, sr)`, `free_snd`, `frames`, `channels`, `sample_rate`, `samples_ptr`, `duration_sec`, `get_s`, `set_s`, `clone`, `save_wav`, `save_wav24`, plus synthesis/mixing helpers.
+
+### `std.image` (`1,445` L) — RGBA Pixel Buffers & Drawing
+- `rgba`, `rgb`, `ch_r`/`g`/`b`/`a`, `luma_u8`, `create(w, h)`, `free_img`, `width`, `height`, `pixels_ptr`, plus blit/filter/compositing helpers.
+
+### `std.png` (`636` L) — Pure-STRATA PNG Encoder & Decoder
+- `crc32`, `adler32`, `zlib_decompress`, `last_width()`, `last_height()`, `write_rgba_png(fd, w, h, rgba_ptr)`, `decode_rgba_png(file_ptr, file_len, out_rgba_ptr_box)`.
+
+### `std.bits` (`330` L) — Bit Manipulation & Byte Swaps
+- `popcount`, `parity`, `ctz`, `clz`, `bit_len`, `is_pow2`, `next_pow2`, `prev_pow2`, `rotl64`, `rotr64`, `bswap16`, `bswap32`, plus 64-bit bit helpers.
+
+### `std.cli` (`501` L) — Declarative Flag & Subcommand Parser
+- `reset`, `reset_values`, `expect_subcommand`, `add_flag`, `add_bool`, `add_opt`, `feed_bytes`, `feed_slice`, `finish`, `parse_os`, `err_code()`, `err_msg`.
+
+### `std.compress` (`483` L) — Checksums, RLE & LZ4
+- `crc32c_update`, `crc32c`, `crc32`, `adler32_update`, `adler32`, `rle_bound`, `rle_encode`, `rle_decode`, `lz4_compress_bound`, `lz4_compress`, `lz4_decompress`, `gzip_header_len`.
+
+### `std.csv` (`440` L) — Zero-Alloc CSV Reader & Writer
+- `next_row`, `count_rows`, `row_offset`, `row_count_fields`, `get_field`, `get_cell`, `find_header_col`, `get_cell_by_header`, `parse_i64`, `parse_f64`, `write_field`, `write_delim`.
+
+### `std.http` (`526` L) — HTTP/1.1 & URL Codec
+- `url_encode`, `url_decode`, `query_get`, `parse_url`, `build_request`, `build_get`, `build_response`, `parse_request`, `parse_response`, `find_header`, `header_i64`, `chunked_encode`.
+
+### `std.ini` (`302` L) — INI Config Reader & Writer
+- `get`, `has`, `get_i64`, `get_f64`, `get_bool`, `count_sections`, `section_name`, `count_keys`, `write_section`, `write_kv`, `write_i64`, `write_bool`.
+
+### `std.rand` (`471` L) — Deterministic PRNGs (`SplitMix64`, `PCG32`, `Xoshiro`)
+- `splitmix64_seed`, `splitmix64_next`, `seed`, `seed_4`, `seed_os`, `next_u64`, `jump`, `pcg32_next`, `pcg32_seed`, `next_u32()`, `next_pos_i64()`, `next_f64()`.
+
+### `std.sort` (`460` L) — Sorting & Binary Search (`i64`)
+- `is_sorted_i64`, `reverse_i64`, `insertion_i64`, `heapsort_range_i64`, `heapsort_i64`, `sort_i64`, `radix_sort_i64`, `lower_bound_i64`, `upper_bound_i64`, `bsearch_i64`, `unique_i64`, `kth_i64`.
+
+### `std.uuid` (`226` L) — UUID v4, v7 & v8 (RFC 9562)
+- `nil`, `max_uuid`, `is_nil`, `v4_prng`, `v4`, `v7_at_ms`, `v7`, `v8_from_name`, `version(u16)`, `variant(u16)`, `timestamp_ms(u16)`, `eq(a16, b16)`.
+
+### `std.xml` (`367` L) — Streaming XML Tokenizer & Writer
+- `unescape`, `next_token`, `get_attr`, `find_element`, `element_text`, `write_escaped`, `write_open_start`, `write_attr`, `write_open_end`, `write_close`.

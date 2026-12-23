@@ -15,6 +15,7 @@ You are working with **STRATA**, a layered native programming system (`Core 4 â†
 - Architectural & memory contract: [docs/CORE2_CONTRACT.md](docs/CORE2_CONTRACT.md)
 - Core 4 & Core 5 guide (vs Python, Java & Rust): [docs/CORE4_CORE5.md](docs/CORE4_CORE5.md)
 - Language tutorial (full guide): [docs/TUTORIAL.md](docs/TUTORIAL.md)
+- 2D game-dev tutorial (`std.game`, `std.physics2d`, `std.particles`, `std.tween`, `std.spirv` 64 B instancing): [docs/GAME_TUTORIAL.md](docs/GAME_TUTORIAL.md)
 - Procedural agent skill: [skills/strata/SKILL.md](skills/strata/SKILL.md)
 - Android `android-arm64` static ELF64 & zero-Kotlin `NativeActivity` CPU/Vulkan SDF UI (`ADRP+ADD` PIC, `std.spirv` batching): [docs/ANDROID.md](docs/ANDROID.md) Â· [docs/ANDROID_VULKAN.md](docs/ANDROID_VULKAN.md)
 - Code review, bug hunt & anti-monster/duplication audit: [docs/CODE_REVIEW.md](docs/CODE_REVIEW.md)
@@ -38,7 +39,7 @@ You are working with **STRATA**, a layered native programming system (`Core 4 â†
 
 ## Standard Agent Workflow
 
-1. Run `./strata features` to check supported features (`0.8.0`, **31** CLI commands, **54** `std.*` modules, targets incl. `linux-arm64`, `android-arm64`, `esp32-c3`, opt-in `--vulkan` compute).
+1. Run `./strata features` to check supported features (`0.8.0`, **31** CLI commands, **58** `std.*` modules, targets incl. `linux-arm64`, `android-arm64`, `esp32-c3`, opt-in `--vulkan` compute).
 2. Scaffold a project with `./strata new <name>` (creates `strata.toml` + `main.core`) or edit `.core` code using verified patterns from `skills/strata/SKILL.md`, `docs/CORE4_CORE5.md`, `docs/PACKAGES.md`, `examples/`, and `suite/`.
 3. Inside a `strata.toml` project, omit file arguments: `./strata sync --json`, `./strata update [pkg] --json`, `./strata list`/`tree`, `./strata cache [path|list|clean]`, `./strata fetch --json`, `./strata check --json`, `./strata test --json`, `./strata verify --json`, `./strata build --json`, `./strata clean --json`. Run the full workspace suite with `./strata test --coverage --all` (`73` files / `177` tests passed, `3` skipped) and inspect logs/project status via `./strata log` and `./strata dev`.
 4. Use `Option<T>` (`Some(v)` / `None` / `match` / `?`) for optional values, `Result<T, E>` (including standalone `foo()?`, top-level `?`, lazy `unwrap_or(r, fb)`, `unwrap_err(r)`, `expect(r, "msg")`) for typed errors, `s == "lit"` / `s != "lit"` / `"lit" == s` for `[]u8` slicevars/params, `slice_from_raw(ptr, len)` (plus zero-copy `strlist.get` / `strbuf.slice`), `for x in list(l)` / `flist(l)` / `strlist(l)` / `lines(s)` / `split(s, d)` and `for k, v in dict(d)`, `scope a { ... }` for scoped arena reset, static UFCS Level A (`fn Point.move(self: Point, ...) -> Point`, `p.move(...)` value-lowering, `q = p.move(...)`, `Point.sum(p)`), `@must_close` + `defer` for resource handles, `pub fn` for module exports, `@target(linux)`/`@target(windows)` for OS-specific code, `extern "<DLL>" fn ...` for direct Windows DLL calls, `if ... { ... } else { ... }` expressions, `{expr}` inside `print(...)`, zero-heap `fmt(dst, cap, "...{expr}...")`, multi-pattern `match` (`case 1 | 2`, `case "a" | "b"`), built-in `buf.ptr` (no `slice_ptr` wrapper needed), implicit `exit(0)`, and opt-in `std.arena`/`std.list`/`std.flist`/`std.strlist`/`std.strbuf`/`std.dict`/`std.file`/`std.string` (0 B overhead when unused).

@@ -1,0 +1,792 @@
+//! STRATA HOP — Complete 2D Platformer Game (based on docs/GAME_TUTORIAL.md)
+//! Features:
+//!   - Fixed-timestep loop (60 Hz) + edge-triggered input (std.game)
+//!   - Swept X/Y tilemap physics, coyote time, jump buffering, variable jump (std.physics2d)
+//!   - 64-slot ring-buffer particles + direct 64 B/instance Vulkan SSBO export (std.particles)
+//!   - Easing, squash/stretch, bobbing coins, smooth HUD damping, popups (std.tween)
+//!   - Bitmask entity pool (coins + slimes), camera follow + damped shake (std.game)
+//!   - Crisp 2x RGBA8 PNG keyframes (std.image + std.png)
+//!   - Procedural chiptune WAV sound effects (std.audio)
+//!   - Portable interactive terminal play mode (--play) and CI smoke mode (--no-files)
+//!
+//! Run:
+//!   ./build/strata run examples/strata_hop.core
+//!   ./build/stratac examples/strata_hop.core /tmp/strata_hop && /tmp/strata_hop --play
+//!   ./build/stratac examples/strata_hop.core /tmp/strata_hop && /tmp/strata_hop --no-files
+
+import std.game
+import std.physics2d
+import std.particles
+import std.tween
+import std.math
+import std.sys
+import std.os
+import std.image
+import std.audio
+
+const MAP_W    = 28
+const MAP_H    = 12
+const VIEW_W_I = 320
+const VIEW_H_I = 192
+const PNG_SC   = 2
+const MAX_PART = 64
+const MAX_COIN = 6
+const MAX_SLIM = 2
+const MAX_POP  = 8
+
+const ST_PLAY = 0
+const ST_WIN  = 1
+const ST_OVER = 2
+
+# Float config getters (stratac treats float `const` as raw i64 bits)
+fn tile_sz() -> f64 = 16.0
+fn world_w() -> f64 = 448.0
+fn world_h() -> f64 = 192.0
+fn view_w() -> f64 = 320.0
+fn view_h() -> f64 = 192.0
+fn fixed_dt() -> f64 = 0.0166666666666667
+fn flag_x() -> f64 = 402.0
+fn flag_y() -> f64 = 96.0
+fn flag_w() -> f64 = 14.0
+fn flag_h() -> f64 = 32.0
+
+# --- Static zero-heap buffers ---
+buf g_map[336]      # 28 * 12 bytes
+buf g_body[64]      # PlatBody
+buf g_cfg[64]       # PlatCfg
+buf g_clk[32]       # Clock
+buf g_inp[16]       # Input
+buf g_cam[88]       # Camera + shake
+buf g_phdr[16]      # Particle header
+buf g_ppool[6144]   # 64 * 96 B
+buf g_ssbo[16384]   # 256 * 64 B (Vulkan SSBO ABI)
+
+buf g_coin_mask[8]
+buf g_coin_x[48]
+buf g_coin_y[48]
+
+buf g_slim_mask[8]
+buf g_slim_x[16]
+buf g_slim_y[16]
+buf g_slim_vx[16]
+buf g_slim_lo[16]
+buf g_slim_hi[16]
+
+buf g_pop_life[64]
+buf g_pop_x[64]
+buf g_pop_y[64]
+buf g_pop_val[64]
+buf g_inbuf[16]
+buf g_row[40]
+buf g_txt[48]
+
+# --- Game state ---
+var g_state: i64 = ST_PLAY
+var g_score: i64 = 0
+var g_hud_score: f64 = 0.0
+var g_coins_got: i64 = 0
+var g_stomps: i64 = 0
+var g_lives: i64 = 3
+var g_jumps: i64 = 0
+var g_invuln: f64 = 0.0
+var g_was_ground: i64 = 0
+var g_facing: i64 = 1
+var g_squash_t: f64 = 1.0
+var g_win_t: f64 = 0.0
+var g_time: f64 = 0.0
+var g_tick: i64 = 0
+var g_last_inst: i64 = 0
+var g_write_files: i64 = 1
+var g_snap_mask: i64 = 0
+
+fn rd_f64(ptr: i64, idx: i64) -> f64 = f64_from_bits(__mem_ld64(ptr + idx * 8))
+fn wr_f64(ptr: i64, idx: i64, v: f64) { _z = __mem_st64(ptr + idx * 8, f64_bits(v)) }
+fn rd_i64(ptr: i64, idx: i64) -> i64 = __mem_ld64(ptr + idx * 8)
+fn wr_i64(ptr: i64, idx: i64, v: i64) { _z = __mem_st64(ptr + idx * 8, v) }
+
+fn p_map() -> i64 = sys.slice_ptr(g_map[0..336])
+fn p_body() -> i64 = sys.slice_ptr(g_body[0..64])
+fn p_cfg() -> i64 = sys.slice_ptr(g_cfg[0..64])
+fn p_clk() -> i64 = sys.slice_ptr(g_clk[0..32])
+fn p_inp() -> i64 = sys.slice_ptr(g_inp[0..16])
+fn p_cam() -> i64 = sys.slice_ptr(g_cam[0..88])
+fn p_phdr() -> i64 = sys.slice_ptr(g_phdr[0..16])
+fn p_ppool() -> i64 = sys.slice_ptr(g_ppool[0..6144])
+fn p_ssbo() -> i64 = sys.slice_ptr(g_ssbo[0..16384])
+fn p_cmask() -> i64 = sys.slice_ptr(g_coin_mask[0..8])
+fn p_cx() -> i64 = sys.slice_ptr(g_coin_x[0..48])
+fn p_cy() -> i64 = sys.slice_ptr(g_coin_y[0..48])
+fn p_smask() -> i64 = sys.slice_ptr(g_slim_mask[0..8])
+fn p_sx() -> i64 = sys.slice_ptr(g_slim_x[0..16])
+fn p_sy() -> i64 = sys.slice_ptr(g_slim_y[0..16])
+fn p_svx() -> i64 = sys.slice_ptr(g_slim_vx[0..16])
+fn p_slo() -> i64 = sys.slice_ptr(g_slim_lo[0..16])
+fn p_shi() -> i64 = sys.slice_ptr(g_slim_hi[0..16])
+fn p_plife() -> i64 = sys.slice_ptr(g_pop_life[0..64])
+fn p_px() -> i64 = sys.slice_ptr(g_pop_x[0..64])
+fn p_py() -> i64 = sys.slice_ptr(g_pop_y[0..64])
+fn p_pval() -> i64 = sys.slice_ptr(g_pop_val[0..64])
+
+fn _tb_put_s(pos: i64, s: []u8) -> i64 {
+    p = pos
+    for i in 0..s.len {
+        if p < 47 { g_txt[p] = s[i]; p = p + 1 }
+    }
+    return p
+}
+
+fn _tb_put_i(pos: i64, v: i64) -> i64 {
+    p = pos
+    n = v
+    if n < 0 {
+        if p < 47 { g_txt[p] = 45; p = p + 1 }
+        n = 0 - n
+    }
+    if n == 0 {
+        if p < 47 { g_txt[p] = 48; p = p + 1 }
+        return p
+    }
+    start = p
+    loop n > 0 and p < 47 {
+        g_txt[p] = 48 + (n % 10)
+        n = n / 10
+        p = p + 1
+    }
+    lo = start
+    hi = p - 1
+    loop lo < hi {
+        tmp = g_txt[lo]
+        g_txt[lo] = g_txt[hi]
+        g_txt[hi] = tmp
+        lo = lo + 1
+        hi = hi - 1
+    }
+    return p
+}
+
+fn _draw_label_val(img: i64, x: i64, y: i64, prefix: []u8, val: i64, suffix: []u8, col: i64, sc: i64) {
+    n = _tb_put_s(0, prefix)
+    n = _tb_put_i(n, val)
+    n = _tb_put_s(n, suffix)
+    image.draw_text(img, x, y, g_txt[0..n], col, sc)
+}
+
+fn spawn_popup(x: f64, y: f64, val: i64) {
+    for i in 0..MAX_POP {
+        if rd_f64(p_plife(), i) <= 0.0 {
+            wr_f64(p_plife(), i, 0.75)
+            wr_f64(p_px(), i, x)
+            wr_f64(p_py(), i, y)
+            wr_i64(p_pval(), i, val)
+            return
+        }
+    }
+}
+
+fn add_coin(x: f64, y: f64) {
+    slot = game.pool_alloc(p_cmask(), MAX_COIN)
+    if slot >= 0 {
+        wr_f64(p_cx(), slot, x)
+        wr_f64(p_cy(), slot, y)
+    }
+}
+
+fn add_slime(x: f64, y: f64, vx: f64, lo: f64, hi: f64) {
+    slot = game.pool_alloc(p_smask(), MAX_SLIM)
+    if slot >= 0 {
+        wr_f64(p_sx(), slot, x)
+        wr_f64(p_sy(), slot, y)
+        wr_f64(p_svx(), slot, vx)
+        wr_f64(p_slo(), slot, lo)
+        wr_f64(p_shi(), slot, hi)
+    }
+}
+
+fn build_level() {
+    for i in 0..(MAP_W * MAP_H) { g_map[i] = 0 }
+    for x in 0..MAP_W {
+        g_map[10 * MAP_W + x] = 1
+        g_map[11 * MAP_W + x] = 1
+    }
+    for y in 0..MAP_H {
+        g_map[y * MAP_W + 0] = 1
+        g_map[y * MAP_W + (MAP_W - 1)] = 1
+    }
+    for x in 5..10 { g_map[8 * MAP_W + x] = 1 }
+    for x in 11..16 { g_map[6 * MAP_W + x] = 1 }
+    for x in 18..21 { g_map[8 * MAP_W + x] = 1 }
+    for x in 23..27 { g_map[8 * MAP_W + x] = 1 }
+}
+
+fn init_game() {
+    build_level()
+    cp = p_cfg()
+    physics2d.plat_cfg_default(cp)
+    # Tuned for crisp 16 px tile jumps: apex ~51 px (3.2 tiles), reach ~98 px (6 tiles)
+    wr_f64(cp, 0, 150.0)
+    wr_f64(cp, 1, 1600.0)
+    wr_f64(cp, 2, 1800.0)
+    wr_f64(cp, 3, 960.0)
+    wr_f64(cp, 4, 420.0)
+    wr_f64(cp, 5, -315.0)
+    wr_f64(cp, 6, 0.11)
+    wr_f64(cp, 7, 0.12)
+
+    physics2d.plat_init(p_body(), 28.0, 140.0, 12.0, 20.0)
+    game.clock_init(p_clk(), fixed_dt(), 0.05)
+    game.input_init(p_inp())
+    game.cam_init(p_cam(), view_w(), view_h(), world_w(), world_h())
+    particles.init(p_phdr(), p_ppool(), MAX_PART)
+
+    wr_i64(p_cmask(), 0, 0)
+    wr_i64(p_smask(), 0, 0)
+    for i in 0..MAX_POP { wr_f64(p_plife(), i, 0.0) }
+
+    add_coin(96.0, 108.0)
+    add_coin(136.0, 108.0)
+    add_coin(192.0, 76.0)
+    add_coin(232.0, 76.0)
+    add_coin(308.0, 108.0)
+    add_coin(368.0, 82.0)
+
+    add_slime(218.0, 84.0, 12.0, 198.0, 240.0)
+    add_slime(296.0, 148.0, -34.0, 250.0, 355.0)
+
+    g_state = ST_PLAY
+    g_score = 0
+    g_hud_score = 0.0
+    g_coins_got = 0
+    g_stomps = 0
+    g_lives = 3
+    g_jumps = 0
+    g_invuln = 0.0
+    g_was_ground = 1
+    g_facing = 1
+    g_squash_t = 1.0
+    g_win_t = 0.0
+    g_time = 0.0
+    g_tick = 0
+    g_snap_mask = 0
+}
+
+fn victory_burst(cx: f64, cy: f64) {
+    particles.burst(p_phdr(), p_ppool(), 16, cx, cy, 35.0, 110.0, 0.85, 5.0, 0.35, 1.0, 0.85, 0.25)
+    particles.burst(p_phdr(), p_ppool(), 14, cx, cy, 30.0, 95.0, 0.8, 4.5, 0.3, 0.35, 0.92, 1.0)
+    particles.burst(p_phdr(), p_ppool(), 12, cx, cy, 25.0, 90.0, 0.75, 4.5, 0.3, 1.0, 0.42, 0.65)
+}
+
+fn step_entities(bp: i64) {
+    px = rd_f64(bp, 0)
+    py = rd_f64(bp, 1)
+    pw = rd_f64(bp, 2)
+    ph = rd_f64(bp, 3)
+    pvy = rd_f64(bp, 5)
+
+    for i in 0..MAX_COIN {
+        if game.pool_alive(p_cmask(), i) == 1 {
+            cx = rd_f64(p_cx(), i)
+            bob = (tween.sine_in_out(tween.ping_pong(g_time * 1.4 + f64(i) * 0.25, 1.0)) - 0.5) * 6.0
+            cy = rd_f64(p_cy(), i) + bob
+            if physics2d.aabb_overlap(px, py, pw, ph, cx, cy, 10.0, 10.0) == 1 {
+                game.pool_free(p_cmask(), i)
+                g_coins_got = g_coins_got + 1
+                g_score = g_score + 100
+                particles.burst(p_phdr(), p_ppool(), 10, cx + 5.0, cy + 5.0, 28.0, 75.0, 0.45, 4.0, 0.25, 1.0, 0.88, 0.22)
+                spawn_popup(cx, cy - 6.0, 100)
+            }
+        }
+    }
+
+    for i in 0..MAX_SLIM {
+        if game.pool_alive(p_smask(), i) == 1 {
+            sx = rd_f64(p_sx(), i)
+            sy = rd_f64(p_sy(), i)
+            svx = rd_f64(p_svx(), i)
+            slo = rd_f64(p_slo(), i)
+            shi = rd_f64(p_shi(), i)
+            sx = sx + svx * fixed_dt()
+            if sx < slo { sx = slo; svx = f64_abs(svx) }
+            if sx > shi { sx = shi; svx = -f64_abs(svx) }
+            wr_f64(p_sx(), i, sx)
+            wr_f64(p_svx(), i, svx)
+
+            if physics2d.aabb_overlap(px, py, pw, ph, sx, sy, 14.0, 12.0) == 1 {
+                if pvy > 10.0 and (py + ph - pvy * fixed_dt()) <= (sy + 10.0) {
+                    game.pool_free(p_smask(), i)
+                    wr_f64(bp, 5, -245.0)
+                    g_stomps = g_stomps + 1
+                    g_score = g_score + 200
+                    g_squash_t = 0.0
+                    game.cam_shake(p_cam(), 4.5, 11.0)
+                    particles.burst(p_phdr(), p_ppool(), 14, sx + 7.0, sy + 6.0, 32.0, 92.0, 0.52, 4.5, 0.45, 0.92, 0.32, 0.78)
+                    spawn_popup(sx, sy - 10.0, 200)
+                } else if g_invuln <= 0.0 {
+                    g_lives = g_lives - 1
+                    g_invuln = 1.2
+                    wr_f64(bp, 4, -110.0)
+                    wr_f64(bp, 5, -210.0)
+                    game.cam_shake(p_cam(), 6.0, 9.0)
+                    particles.burst(p_phdr(), p_ppool(), 12, px + 6.0, py + 10.0, 30.0, 88.0, 0.48, 4.5, 0.4, 1.0, 0.3, 0.3)
+                    if g_lives <= 0 { g_state = ST_OVER }
+                }
+            }
+        }
+    }
+
+    if g_state == ST_PLAY and physics2d.aabb_overlap(px, py, pw, ph, flag_x(), flag_y(), flag_w(), flag_h()) == 1 {
+        g_state = ST_WIN
+        g_score = g_score + 500
+        g_win_t = 0.0
+        game.cam_shake(p_cam(), 3.0, 8.0)
+        victory_burst(flag_x() + 7.0, flag_y() + 8.0)
+        spawn_popup(flag_x() - 4.0, flag_y() - 8.0, 500)
+    }
+}
+
+fn step_frame(raw_mask: i64) {
+    game.input_update(p_inp(), raw_mask)
+    game.clock_push(p_clk(), fixed_dt())
+    bp = p_body()
+    loop game.clock_step(p_clk()) == 1 {
+        g_tick = g_tick + 1
+        g_time = g_time + fixed_dt()
+        if g_invuln > 0.0 { g_invuln = g_invuln - fixed_dt() }
+        if g_squash_t < 1.0 {
+            g_squash_t = g_squash_t + fixed_dt() * 3.8
+            if g_squash_t > 1.0 { g_squash_t = 1.0 }
+        }
+
+        if g_state == ST_PLAY {
+            move_x = 0.0
+            if game.input_held(p_inp(), game.btn_left()) == 1 { move_x = move_x - 1.0; g_facing = -1 }
+            if game.input_held(p_inp(), game.btn_right()) == 1 { move_x = move_x + 1.0; g_facing = 1 }
+            jh = game.input_held(p_inp(), game.btn_jump())
+            jp = game.input_pressed(p_inp(), game.btn_jump())
+
+            hits = physics2d.plat_step(bp, p_cfg(), p_map(), MAP_W, MAP_H, tile_sz(), fixed_dt(), move_x, jh, jp)
+            on_g = 0
+            if (hits & physics2d.hit_ground()) != 0 { on_g = 1 }
+            if jp == 1 and (on_g == 1 or g_was_ground == 1 or rd_f64(bp, 6) > 0.0) {
+                g_jumps = g_jumps + 1
+                g_squash_t = 0.0
+                particles.burst(p_phdr(), p_ppool(), 7, rd_f64(bp, 0) + 6.0, rd_f64(bp, 1) + 20.0, 22.0, 62.0, 0.36, 4.0, 0.45, 0.98, 0.92, 0.72)
+            }
+            if on_g == 1 and g_was_ground == 0 {
+                g_squash_t = 0.0
+                game.cam_shake(p_cam(), 2.8, 12.0)
+                particles.burst(p_phdr(), p_ppool(), 8, rd_f64(bp, 0) + 6.0, rd_f64(bp, 1) + 20.0, 18.0, 52.0, 0.38, 3.8, 0.35, 0.78, 0.92, 1.0)
+            }
+            g_was_ground = on_g
+            step_entities(bp)
+        } else {
+            g_win_t = g_win_t + fixed_dt()
+            if g_win_t > 1.0 { g_win_t = 1.0 }
+        }
+
+        for i in 0..MAX_POP {
+            lf = rd_f64(p_plife(), i)
+            if lf > 0.0 {
+                wr_f64(p_plife(), i, lf - fixed_dt())
+                wr_f64(p_py(), i, rd_f64(p_py(), i) - 24.0 * fixed_dt())
+            }
+        }
+        _alive = particles.step(p_phdr(), p_ppool(), fixed_dt(), 220.0, 1.6)
+        g_hud_score = tween.damp(g_hud_score, f64(g_score), 10.0, fixed_dt())
+        game.cam_follow(p_cam(), rd_f64(bp, 0) + 6.0, rd_f64(bp, 1) + 10.0, 8.0, fixed_dt())
+    }
+}
+
+fn pack_gpu_batch() -> i64 {
+    ssbo = p_ssbo()
+    camp = p_cam()
+    bp = p_body()
+    n = 0
+    for ty in 0..MAP_H {
+        for tx in 0..MAP_W {
+            if g_map[ty * MAP_W + tx] != 0 {
+                sx = game.cam_screen_x(camp, f64(tx) * tile_sz() + 8.0)
+                sy = game.cam_screen_y(camp, f64(ty) * tile_sz() + 8.0)
+                if sx >= -16.0 and sx <= view_w() + 16.0 {
+                    game.pack_ui_rect(ssbo, n, sx, sy, 8.0, 8.0, 1.5, 0.5, 0.24, 0.48, 0.35, 1.0, 0.40, 0.72, 0.52, 1.0)
+                    n = n + 1
+                }
+            }
+        }
+    }
+    for i in 0..MAX_COIN {
+        if game.pool_alive(p_cmask(), i) == 1 {
+            cx = game.cam_screen_x(camp, rd_f64(p_cx(), i) + 5.0)
+            bob = (tween.sine_in_out(tween.ping_pong(g_time * 1.4 + f64(i) * 0.25, 1.0)) - 0.5) * 6.0
+            cy = game.cam_screen_y(camp, rd_f64(p_cy(), i) + 5.0 + bob)
+            game.pack_ui_rect(ssbo, n, cx, cy, 5.0, 5.0, 5.0, 1.0, 1.0, 0.82, 0.16, 1.0, 1.0, 0.96, 0.65, 1.0)
+            n = n + 1
+        }
+    }
+    for i in 0..MAX_SLIM {
+        if game.pool_alive(p_smask(), i) == 1 {
+            ex = game.cam_screen_x(camp, rd_f64(p_sx(), i) + 7.0)
+            ey = game.cam_screen_y(camp, rd_f64(p_sy(), i) + 6.0)
+            game.pack_ui_rect(ssbo, n, ex, ey, 7.0, 6.0, 4.0, 1.0, 0.82, 0.24, 0.68, 1.0, 1.0, 0.70, 0.95, 1.0)
+            n = n + 1
+        }
+    }
+    game.pack_ui_rect(ssbo, n, game.cam_screen_x(camp, flag_x() + 7.0), game.cam_screen_y(camp, flag_y() + 16.0), 7.0, 16.0, 2.0, 1.0, 1.0, 0.78, 0.2, 1.0, 1.0, 1.0, 1.0, 1.0)
+    n = n + 1
+    px = game.cam_screen_x(camp, rd_f64(bp, 0) + 6.0)
+    py = game.cam_screen_y(camp, rd_f64(bp, 1) + 10.0)
+    game.pack_ui_rect(ssbo, n, px, py, 6.0, 10.0, 3.0, 1.0, 0.98, 0.45, 0.25, 1.0, 1.0, 1.0, 1.0, 1.0)
+    n = n + 1
+    pn = particles.emit_batch_instances(p_phdr(), p_ppool(), rd_f64(camp, 0), rd_f64(camp, 1), ssbo + n * 64, MAX_PART)
+    n = n + pn
+    g_last_inst = n
+    return n
+}
+
+fn _fill_r(img: i64, x: i64, y: i64, w: i64, h: i64, c: i64) {
+    image.fill_rect(img, x * PNG_SC, y * PNG_SC, w * PNG_SC, h * PNG_SC, c)
+}
+
+fn _draw_bg(img: i64, cam_x: f64) {
+    for row in 0..VIEW_H_I {
+        t = f64(row) / view_h()
+        r = i64(tween.lerp(14.0, 38.0, t))
+        g = i64(tween.lerp(20.0, 48.0, t))
+        b = i64(tween.lerp(42.0, 82.0, t))
+        _fill_r(img, 0, row, VIEW_W_I, 1, image.rgb(r, g, b))
+    }
+    star_col = image.rgb(218, 228, 255)
+    for s in 0..18 {
+        sx = (s * 43 + 17) % VIEW_W_I
+        sy = (s * 29 + 11) % 86
+        _fill_r(img, sx, sy, 1 + (s % 2), 1 + (s % 2), star_col)
+    }
+    # Crescent moon cleanly below HUD bar
+    image.draw_circle(img, 268 * PNG_SC, 49 * PNG_SC, 13 * PNG_SC, image.rgb(245, 238, 198), 1)
+    image.draw_circle(img, 273 * PNG_SC, 46 * PNG_SC, 12 * PNG_SC, image.rgb(20, 27, 50), 1)
+    hill_c1 = image.rgb(26, 41, 62)
+    hill_c2 = image.rgb(32, 56, 70)
+    off1 = i64(cam_x * 0.25)
+    off2 = i64(cam_x * 0.5)
+    for h in 0..5 {
+        hx = h * 96 - (off1 % 96)
+        image.draw_circle(img, hx * PNG_SC, 168 * PNG_SC, 46 * PNG_SC, hill_c1, 1)
+        hx2 = h * 78 + 30 - (off2 % 78)
+        image.draw_circle(img, hx2 * PNG_SC, 174 * PNG_SC, 32 * PNG_SC, hill_c2, 1)
+    }
+}
+
+fn _draw_tiles(img: i64, camp: i64) {
+    c_dirt = image.rgb(92, 62, 46)
+    c_dirt2 = image.rgb(74, 48, 36)
+    c_grass = image.rgb(66, 176, 108)
+    c_grass_hi = image.rgb(112, 218, 138)
+    c_brick = image.rgb(108, 76, 56)
+    c_rim = image.rgb(44, 30, 22)
+    for ty in 0..MAP_H {
+        for tx in 0..MAP_W {
+            if g_map[ty * MAP_W + tx] != 0 {
+                sx = i64(game.cam_screen_x(camp, f64(tx) * tile_sz()))
+                sy = i64(game.cam_screen_y(camp, f64(ty) * tile_sz()))
+                if sx >= -16 and sx <= VIEW_W_I {
+                    top_air = 0
+                    if ty > 0 and g_map[(ty - 1) * MAP_W + tx] == 0 { top_air = 1 }
+                    _fill_r(img, sx, sy, 16, 16, c_dirt)
+                    _fill_r(img, sx + 2, sy + 6, 5, 4, c_dirt2)
+                    _fill_r(img, sx + 9, sy + 10, 5, 4, c_brick)
+                    _fill_r(img, sx, sy + 15, 16, 1, c_rim)
+                    if top_air == 1 {
+                        _fill_r(img, sx, sy, 16, 4, c_grass)
+                        _fill_r(img, sx, sy, 16, 2, c_grass_hi)
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn _draw_player(img: i64, camp: i64) {
+    bp = p_body()
+    cx = game.cam_screen_x(camp, rd_f64(bp, 0) + 6.0)
+    by = game.cam_screen_y(camp, rd_f64(bp, 1) + 20.0)
+    pop = tween.back_out(g_squash_t)
+    h_sc = 0.8 + 0.2 * pop
+    w_sc = 1.2 - 0.2 * pop
+    pw = i64(12.0 * w_sc)
+    ph = i64(20.0 * h_sc)
+    px = i64(cx) - pw / 2
+    py = i64(by) - ph
+
+    body_col = image.rgb(250, 115, 64)
+    if g_invuln > 0.0 and (g_tick % 6) < 3 { body_col = image.rgb(255, 220, 200) }
+    _fill_r(img, px - 1, py + 1, pw + 2, ph - 1, image.rgb(36, 24, 28))
+    _fill_r(img, px, py, pw, ph, body_col)
+    _fill_r(img, px, py, pw, 4, image.rgb(255, 168, 92))
+    _fill_r(img, px - g_facing * 2, py + 9, 4, 3, image.rgb(72, 198, 255))
+    ex = px + pw - 5
+    px_off = 1
+    if g_facing < 0 { ex = px + 2; px_off = 0 }
+    _fill_r(img, ex, py + 5, 3, 4, image.rgb(255, 255, 255))
+    _fill_r(img, ex + px_off, py + 6, 2, 2, image.rgb(20, 24, 38))
+}
+
+fn _draw_hud(img: i64) {
+    _fill_r(img, 6, 5, VIEW_W_I - 12, 18, image.rgb(18, 26, 44))
+    image.draw_rect(img, 6 * PNG_SC, 5 * PNG_SC, (VIEW_W_I - 12) * PNG_SC, 18 * PNG_SC, image.rgb(72, 128, 178), 0)
+    for i in 0..3 {
+        hc = image.rgb(58, 66, 86)
+        if i < g_lives { hc = image.rgb(248, 72, 92) }
+        _fill_r(img, 14 + i * 11, 10, 8, 8, hc)
+    }
+    _draw_label_val(img, 58 * PNG_SC, 10 * PNG_SC, "COINS ", g_coins_got, "/6", image.rgb(255, 214, 72), PNG_SC)
+    _draw_label_val(img, 152 * PNG_SC, 10 * PNG_SC, "SCORE ", i64(g_hud_score + 0.5), "", image.rgb(230, 240, 255), PNG_SC)
+    _draw_label_val(img, 258 * PNG_SC, 10 * PNG_SC, "T ", i64(g_time), "S", image.rgb(164, 206, 238), PNG_SC)
+}
+
+fn save_frame_png(path: []u8) -> i64 {
+    camp = p_cam()
+    cam_x = rd_f64(camp, 0)
+    img = image.create(VIEW_W_I * PNG_SC, VIEW_H_I * PNG_SC)
+    if img == 0 { return -1 }
+    _draw_bg(img, cam_x)
+    _draw_tiles(img, camp)
+
+    fx = i64(game.cam_screen_x(camp, flag_x()))
+    fy = i64(game.cam_screen_y(camp, flag_y()))
+    _fill_r(img, fx + 2, fy, 3, 32, image.rgb(218, 224, 235))
+    wave = i64((tween.sine_in_out(tween.ping_pong(g_time * 2.0, 1.0)) - 0.5) * 4.0)
+    _fill_r(img, fx + 5, fy + 2, 13, 9 + wave / 2, image.rgb(255, 198, 42))
+    _fill_r(img, fx + 8, fy + 4, 4, 4, image.rgb(255, 244, 180))
+
+    for i in 0..MAX_COIN {
+        if game.pool_alive(p_cmask(), i) == 1 {
+            bob = (tween.sine_in_out(tween.ping_pong(g_time * 1.4 + f64(i) * 0.25, 1.0)) - 0.5) * 6.0
+            cx = i64(game.cam_screen_x(camp, rd_f64(p_cx(), i) + 5.0))
+            cy = i64(game.cam_screen_y(camp, rd_f64(p_cy(), i) + 5.0 + bob))
+            image.draw_circle(img, cx * PNG_SC, cy * PNG_SC, 5 * PNG_SC, image.rgb(255, 192, 32), 1)
+            image.draw_circle(img, cx * PNG_SC, cy * PNG_SC, 3 * PNG_SC, image.rgb(255, 236, 128), 1)
+            _fill_r(img, cx - 1, cy - 2, 2, 2, image.rgb(255, 255, 240))
+        }
+    }
+
+    for i in 0..MAX_SLIM {
+        if game.pool_alive(p_smask(), i) == 1 {
+            ex = i64(game.cam_screen_x(camp, rd_f64(p_sx(), i)))
+            ey = i64(game.cam_screen_y(camp, rd_f64(p_sy(), i)))
+            _fill_r(img, ex, ey + 2, 14, 10, image.rgb(188, 56, 168))
+            _fill_r(img, ex + 2, ey, 10, 4, image.rgb(228, 96, 208))
+            _fill_r(img, ex + 3, ey + 4, 3, 3, image.rgb(255, 255, 255))
+            _fill_r(img, ex + 8, ey + 4, 3, 3, image.rgb(255, 255, 255))
+            _fill_r(img, ex + 4, ey + 5, 1, 2, image.rgb(24, 12, 28))
+            _fill_r(img, ex + 9, ey + 5, 1, 2, image.rgb(24, 12, 28))
+        }
+    }
+
+    _draw_player(img, camp)
+
+    phdr = p_phdr()
+    ppool = p_ppool()
+    cap = rd_i64(phdr, 0)
+    for i in 0..cap {
+        base = ppool + i * 96
+        life = rd_f64(base, 4)
+        if life > 0.0 {
+            px = i64(game.cam_screen_x(camp, rd_f64(base, 0)))
+            py = i64(game.cam_screen_y(camp, rd_f64(base, 1)))
+            sz = i64(rd_f64(base, 6) * (life / rd_f64(base, 5)))
+            if sz < 1 { sz = 1 }
+            col = image.rgb(i64(rd_f64(base, 8) * 255.0), i64(rd_f64(base, 9) * 255.0), i64(rd_f64(base, 10) * 255.0))
+            _fill_r(img, px - sz / 2, py - sz / 2, sz, sz, col)
+        }
+    }
+
+    for i in 0..MAX_POP {
+        if rd_f64(p_plife(), i) > 0.0 {
+            tx = i64(game.cam_screen_x(camp, rd_f64(p_px(), i)))
+            ty = i64(game.cam_screen_y(camp, rd_f64(p_py(), i)))
+            _draw_label_val(img, tx * PNG_SC, ty * PNG_SC, "+", rd_i64(p_pval(), i), "", image.rgb(255, 245, 168), PNG_SC)
+        }
+    }
+
+    _draw_hud(img)
+
+    if g_state == ST_WIN {
+        pop = tween.back_out(g_win_t)
+        bw = i64(184.0 * pop)
+        bh = i64(46.0 * pop)
+        bx = VIEW_W_I / 2 - bw / 2
+        by = VIEW_H_I / 2 - bh / 2 - 8
+        _fill_r(img, bx, by, bw, bh, image.rgb(20, 32, 54))
+        image.draw_rect(img, bx * PNG_SC, by * PNG_SC, bw * PNG_SC, bh * PNG_SC, image.rgb(255, 212, 64), 0)
+        image.draw_text(img, 90 * PNG_SC, 73 * PNG_SC, "STAGE CLEAR!", image.rgb(255, 224, 72), 2 * PNG_SC)
+        _draw_label_val(img, 130 * PNG_SC, 95 * PNG_SC, "SCORE ", g_score, "", image.rgb(230, 245, 255), PNG_SC)
+    }
+
+    rc = image.save_png(img, path)
+    image.free_img(img)
+    return rc
+}
+
+fn write_sfx_wavs() {
+    sr = 22050
+    n1 = 2600
+    s_jump = audio.create(n1, 1, sr)
+    ph = 0.0
+    for i in 0..n1 {
+        t = f64(i) / f64(n1)
+        freq = tween.lerp(220.0, 560.0, tween.quad_out(t))
+        ph = ph + freq / f64(sr)
+        if ph >= 1.0 { ph = ph - math.floor(ph) }
+        v = -0.25
+        if ph < 0.5 { v = 0.25 }
+        audio.set_s(s_jump, i, 0, v * (1.0 - t))
+    }
+    _w1 = audio.save_wav(s_jump, "/tmp/strata_hop_jump.wav")
+    audio.free_snd(s_jump)
+
+    s_c1 = audio.gen_sine(2200, sr, 987.77, 0.32)
+    s_c2 = audio.gen_sine(2200, sr, 1318.51, 0.32)
+    audio.apply_adsr(s_c1, 80, 300, 0.6, 400)
+    audio.apply_adsr(s_c2, 60, 400, 0.5, 900)
+    s_coin = audio.create(4400, 1, sr)
+    for i in 0..2200 { audio.set_s(s_coin, i, 0, audio.get_s(s_c1, i, 0)) }
+    for i in 0..2200 { audio.set_s(s_coin, i + 2200, 0, audio.get_s(s_c2, i, 0)) }
+    _w2 = audio.save_wav(s_coin, "/tmp/strata_hop_coin.wav")
+    audio.free_snd(s_c1); audio.free_snd(s_c2); audio.free_snd(s_coin)
+
+    s_st1 = audio.gen_square(1800, sr, 160.0, 0.35)
+    s_st2 = audio.gen_noise(1800, sr, 0.18, 42)
+    s_stomp = audio.mix(s_st1, s_st2, 0.8, 0.5)
+    audio.apply_adsr(s_stomp, 40, 500, 0.2, 800)
+    _w3 = audio.save_wav(s_stomp, "/tmp/strata_hop_stomp.wav")
+    audio.free_snd(s_st1); audio.free_snd(s_st2); audio.free_snd(s_stomp)
+
+    n4 = 8800
+    s_a = audio.gen_triangle(n4, sr, 523.25, 0.26)
+    s_b = audio.gen_triangle(n4, sr, 659.25, 0.24)
+    s_c = audio.gen_triangle(n4, sr, 783.99, 0.24)
+    s_ab = audio.mix(s_a, s_b, 1.0, 1.0)
+    s_win = audio.mix(s_ab, s_c, 1.0, 1.0)
+    audio.apply_adsr(s_win, 120, 1200, 0.6, 3600)
+    _w4 = audio.save_wav(s_win, "/tmp/strata_hop_win.wav")
+    audio.free_snd(s_a); audio.free_snd(s_b); audio.free_snd(s_c)
+    audio.free_snd(s_ab); audio.free_snd(s_win)
+}
+
+fn print_ascii_board() {
+    bp = p_body()
+    ptx = i64((rd_f64(bp, 0) + 6.0) / tile_sz())
+    pty = i64((rd_f64(bp, 1) + 10.0) / tile_sz())
+    ftx = i64(flag_x() / tile_sz())
+    fty = i64((flag_y() + 16.0) / tile_sz())
+    rp = sys.slice_ptr(g_row[0..40])
+    for y in 0..MAP_H {
+        for x in 0..MAP_W {
+            ch = 46 # '.'
+            if g_map[y * MAP_W + x] != 0 { ch = 35 } # '#'
+            if x == ftx and y == fty { ch = 70 } # 'F'
+            for c in 0..MAX_COIN {
+                if game.pool_alive(p_cmask(), c) == 1 {
+                    if i64(rd_f64(p_cx(), c) / tile_sz()) == x and i64(rd_f64(p_cy(), c) / tile_sz()) == y {
+                        ch = 111 # 'o'
+                    }
+                }
+            }
+            for s in 0..MAX_SLIM {
+                if game.pool_alive(p_smask(), s) == 1 {
+                    if i64(rd_f64(p_sx(), s) / tile_sz()) == x and i64(rd_f64(p_sy(), s) / tile_sz()) == y {
+                        ch = 83 # 'S'
+                    }
+                }
+            }
+            if x == ptx and y == pty { ch = 64 } # '@'
+            g_row[x] = ch
+        }
+        g_row[MAP_W] = 10 # '\n'
+        _w = sys.write(1, rp, MAP_W + 1)
+    }
+}
+
+fn run_interactive() {
+    print("STRATA HOP -- Interactive Terminal Mode")
+    print("Commands: a=left  d=right  w=jump  q=jump-left  e=jump-right  s=wait  x=quit")
+    in_p = sys.slice_ptr(g_inbuf[0..16])
+    loop g_state == ST_PLAY {
+        print_ascii_board()
+        print("SCORE={g_score} COINS={g_coins_got}/{MAX_COIN} LIVES={g_lives} > ")
+        nr = sys.read(0, in_p, 16)
+        if nr <= 0 { return }
+        cmd = g_inbuf[0]
+        if cmd == 120 or cmd == 88 { return }
+        base = 0
+        if cmd == 97 or cmd == 65 { base = game.btn_left() }
+        if cmd == 100 or cmd == 68 { base = game.btn_right() }
+        if cmd == 119 or cmd == 87 { base = game.btn_jump() }
+        if cmd == 113 or cmd == 81 { base = game.btn_left() | game.btn_jump() }
+        if cmd == 101 or cmd == 69 { base = game.btn_right() | game.btn_jump() }
+        for k in 0..8 {
+            m = base
+            if (base & game.btn_jump()) != 0 and k >= 6 { m = base & (game.btn_left() | game.btn_right()) }
+            step_frame(m)
+            if g_state != ST_PLAY { break }
+        }
+    }
+    print_ascii_board()
+    if g_state == ST_WIN { print("STAGE CLEAR! FINAL SCORE={g_score}") }
+    else { print("GAME OVER! FINAL SCORE={g_score}") }
+}
+
+fn run_showcase() {
+    # Hold jump for full arc when triggered; collect all 6 coins, stomp slime #0, reach goal flag
+    jhold = 0
+    for frame in 0..320 {
+        px = rd_f64(p_body(), 0)
+        py = rd_f64(p_body(), 1)
+        vy = rd_f64(p_body(), 5)
+        mask = game.btn_right()
+
+        # Trigger full jump arcs at each ledge approach (or jump if bumped against wall)
+        if jhold == 0 and vy >= -1.0 and vy <= 1.0 {
+            if px >= 36.0 and px <= 76.0 and py >= 136.0 { jhold = 24 }
+            if px >= 134.0 and px <= 156.0 and py >= 104.0 and py <= 112.0 { jhold = 24 }
+            if px >= 252.0 and px <= 284.0 and py >= 134.0 { jhold = 24 }
+            if px >= 318.0 and px <= 334.0 and py >= 104.0 and py <= 112.0 { jhold = 22 }
+            if px >= 342.0 and px <= 364.0 and py >= 134.0 { jhold = 24 }
+        }
+        if jhold > 0 {
+            mask = mask | game.btn_jump()
+            jhold = jhold - 1
+        }
+        step_frame(mask)
+
+        if g_write_files == 1 {
+            if frame == 34 and (g_snap_mask & 1) == 0 {
+                g_snap_mask = g_snap_mask | 1
+                _r = save_frame_png("/tmp/strata_hop_01_jump.png")
+            }
+            if g_stomps >= 1 and (g_snap_mask & 2) == 0 {
+                g_snap_mask = g_snap_mask | 2
+                _r = save_frame_png("/tmp/strata_hop_02_stomp.png")
+            }
+        }
+        if g_state == ST_WIN and g_win_t >= 0.99 { break }
+    }
+    inst_n = pack_gpu_batch()
+    if g_write_files == 1 {
+        if (g_snap_mask & 2) == 0 { _r = save_frame_png("/tmp/strata_hop_02_stomp.png") }
+        _rw = save_frame_png("/tmp/strata_hop_03_win.png")
+        write_sfx_wavs()
+    }
+    print_ascii_board()
+    if g_state == ST_WIN { print("strata_hop ok: state=WIN score={g_score} coins={g_coins_got}/{MAX_COIN} stomps={g_stomps} jumps={g_jumps} lives={g_lives} pos=({i64(rd_f64(p_body(), 0))},{i64(rd_f64(p_body(), 1))}) gpu_instances={inst_n} frames={g_tick}") }
+    else if g_state == ST_OVER { print("strata_hop ok: state=OVER score={g_score} coins={g_coins_got}/{MAX_COIN} stomps={g_stomps} jumps={g_jumps} lives={g_lives} pos=({i64(rd_f64(p_body(), 0))},{i64(rd_f64(p_body(), 1))}) gpu_instances={inst_n} frames={g_tick}") }
+    else { print("strata_hop ok: state=PLAY score={g_score} coins={g_coins_got}/{MAX_COIN} stomps={g_stomps} jumps={g_jumps} lives={g_lives} pos=({i64(rd_f64(p_body(), 0))},{i64(rd_f64(p_body(), 1))}) gpu_instances={inst_n} frames={g_tick}") }
+}
+
+mode_play = 0
+if os.argc() >= 2 {
+    arg = os.argv(1)
+    if arg == "--play" { mode_play = 1 }
+    if arg == "--no-files" { g_write_files = 0 }
+}
+init_game()
+if mode_play == 1 { run_interactive() } else { run_showcase() }

@@ -1,0 +1,80 @@
+import std.game
+import std.math
+import std.sys
+
+buf _clk[32]
+buf _inp[16]
+buf _cam[88]
+buf _mask[8]
+buf _ssbo[128]
+
+fn rd_f32_bits(ptr: i64, idx: i64) -> i64 {
+    addr = ptr + idx * 4
+    if (addr & 4) == 0 {
+        return __mem_ld64(addr) & 0xFFFFFFFF
+    }
+    return (__mem_ld64(addr - 4) >> 32) & 0xFFFFFFFF
+}
+
+test "game fixed timestep clock" {
+    cp = sys.slice_ptr(_clk[0..32])
+    game.clock_init(cp, 0.02, 0.05)
+    game.clock_push(cp, 0.10) # clamped to 0.05
+    steps = 0
+    loop game.clock_step(cp) == 1 {
+        steps = steps + 1
+    }
+    assert(steps == 2)
+    assert(math.approx_eq(game.clock_alpha(cp), 0.5, 1.0e-9) == 1)
+}
+
+test "game edge-triggered input" {
+    ip = sys.slice_ptr(_inp[0..16])
+    game.input_init(ip)
+    game.input_update(ip, game.btn_jump() | game.btn_right())
+    assert(game.input_pressed(ip, game.btn_jump()) == 1)
+    assert(game.input_held(ip, game.btn_jump()) == 1)
+    assert(game.input_released(ip, game.btn_jump()) == 0)
+
+    game.input_update(ip, game.btn_right())
+    assert(game.input_pressed(ip, game.btn_jump()) == 0)
+    assert(game.input_held(ip, game.btn_jump()) == 0)
+    assert(game.input_released(ip, game.btn_jump()) == 1)
+    assert(game.input_held(ip, game.btn_right()) == 1)
+}
+
+test "game camera follow clamp and shake" {
+    cp = sys.slice_ptr(_cam[0..88])
+    game.cam_init(cp, 320.0, 200.0, 1000.0, 400.0)
+    game.cam_follow(cp, 50.0, 50.0, 10.0, 0.1)
+    assert(game.cam_screen_x(cp, 100.0) >= 99.0)
+    game.cam_shake(cp, 8.0, 10.0)
+    game.cam_follow(cp, 999.0, 399.0, 100.0, 0.1)
+    # Camera must stay clamped to world_w - view_w = 680
+    sx = game.cam_screen_x(cp, 680.0)
+    assert(math.fabs(sx) <= 10.0)
+}
+
+test "game entity slot pool and 64 B GPU packers" {
+    mp = sys.slice_ptr(_mask[0..8])
+    _z = __mem_st64(mp, 0)
+    s0 = game.pool_alloc(mp, 4)
+    s1 = game.pool_alloc(mp, 4)
+    assert(s0 == 0)
+    assert(s1 == 1)
+    assert(game.pool_alive(mp, 0) == 1)
+    game.pool_free(mp, 0)
+    assert(game.pool_alive(mp, 0) == 0)
+    s2 = game.pool_alloc(mp, 4)
+    assert(s2 == 0)
+
+    sp = sys.slice_ptr(_ssbo[0..128])
+    game.pack_ui_rect(sp, 0, 100.0, 50.0, 20.0, 10.0, 4.0, 2.0, 1.0, 0.5, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0)
+    assert(rd_f32_bits(sp, 0) == 0x42C80000) # 100.0f
+    assert(rd_f32_bits(sp, 6) == 0x3F800000) # 1.0f
+
+    game.pack_sprite_uv(sp, 1, 32.0, 64.0, 16.0, 16.0, 0.0, 0.0, 0.5, 0.5, 1.0, 1.0, 1.0, 0.5, 0.0, 0.0)
+    assert(rd_f32_bits(sp, 16 + 0) == 0x42000000) # 32.0f
+    assert(rd_f32_bits(sp, 16 + 6) == 0x3F000000) # u1 = 0.5f
+    assert(rd_f32_bits(sp, 16 + 11) == 0x3F000000) # a = 0.5f
+}

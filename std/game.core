@@ -1,0 +1,280 @@
+//! STRATA Standard Library: game
+//! Zero-libc, @no_alloc 2D game loop core:
+//!   - Fixed-timestep accumulator with dt clamp & interpolation alpha
+//!   - Edge-triggered input bitmask (held / pressed / released)
+//!   - 2D camera with damped follow, world bounds clamp & screen shake
+//!   - Bitmask entity slot pool (up to 64 active entities, zero heap)
+//!   - Direct 64 B GPU instance packers matching `std.spirv` SSBO ABIs:
+//!       * `emit_ui_batch_vert` / `emit_ui_batch_frag` (`pack_ui_rect`)
+//!       * `emit_sprite_uv_vert` / `emit_sprite_uv_frag` (`pack_sprite_uv`)
+//!
+//! Buffer layouts (little-endian IEEE-754 f64):
+//!   Clock:  [fixed_dt, max_dt, accum, alpha]  (32 B)
+//!   Input:  [prev_mask (i64), curr_mask (i64)] (16 B)
+//!   Camera: [x, y, view_w, view_h, world_w, world_h, shake_mag, shake_t, shake_decay, shake_ox, shake_oy] (88 B)
+
+import std.math
+import std.tween
+
+const BTN_LEFT   = 1
+const BTN_RIGHT  = 2
+const BTN_UP     = 4
+const BTN_DOWN   = 8
+const BTN_JUMP   = 16
+const BTN_ACTION = 32
+const BTN_PAUSE  = 64
+
+const CLOCK_BYTES = 32
+const INPUT_BYTES = 16
+const CAM_BYTES   = 88
+const INST_BYTES  = 64
+
+@no_alloc fn btn_left() -> i64 = BTN_LEFT
+@no_alloc fn btn_right() -> i64 = BTN_RIGHT
+@no_alloc fn btn_up() -> i64 = BTN_UP
+@no_alloc fn btn_down() -> i64 = BTN_DOWN
+@no_alloc fn btn_jump() -> i64 = BTN_JUMP
+@no_alloc fn btn_action() -> i64 = BTN_ACTION
+@no_alloc fn btn_pause() -> i64 = BTN_PAUSE
+
+@no_alloc
+fn _rd(ptr: i64, idx: i64) -> f64 = f64_from_bits(__mem_ld64(ptr + idx * 8))
+
+@no_alloc
+fn _wr(ptr: i64, idx: i64, v: f64) {
+    _z = __mem_st64(ptr + idx * 8, f64_bits(v))
+}
+
+@no_alloc
+fn _wf32(ptr: i64, idx_f32: i64, v: f64) {
+    _z = __f32_set_at(ptr, idx_f32, f64_bits(v))
+}
+
+# ============================================================================
+# Fixed-Timestep Accumulator
+# ============================================================================
+
+@no_alloc
+fn clock_init(clk_ptr: i64, fixed_dt: f64, max_dt: f64) {
+    _wr(clk_ptr, 0, fixed_dt)
+    _wr(clk_ptr, 1, max_dt)
+    _wr(clk_ptr, 2, 0.0)
+    _wr(clk_ptr, 3, 0.0)
+}
+
+@no_alloc
+fn clock_push(clk_ptr: i64, raw_dt: f64) {
+    max_dt = _rd(clk_ptr, 1)
+    clamped = math.fclamp(raw_dt, 0.0, max_dt)
+    _wr(clk_ptr, 2, _rd(clk_ptr, 2) + clamped)
+}
+
+# Returns 1 and consumes one fixed step if accum >= fixed_dt; else updates alpha and returns 0.
+@no_alloc
+fn clock_step(clk_ptr: i64) -> i64 {
+    step_dt = _rd(clk_ptr, 0)
+    accum = _rd(clk_ptr, 2)
+    if step_dt <= 0.0 { return 0 }
+    if accum >= step_dt {
+        accum = accum - step_dt
+        _wr(clk_ptr, 2, accum)
+        _wr(clk_ptr, 3, math.fclamp(accum / step_dt, 0.0, 1.0))
+        return 1
+    }
+    _wr(clk_ptr, 3, math.fclamp(accum / step_dt, 0.0, 1.0))
+    return 0
+}
+
+@no_alloc
+fn clock_alpha(clk_ptr: i64) -> f64 = _rd(clk_ptr, 3)
+
+# ============================================================================
+# Edge-Triggered Input Bitmask
+# ============================================================================
+
+@no_alloc
+fn input_init(in_ptr: i64) {
+    _z0 = __mem_st64(in_ptr, 0)
+    _z1 = __mem_st64(in_ptr + 8, 0)
+}
+
+@no_alloc
+fn input_update(in_ptr: i64, curr_mask: i64) {
+    prev = __mem_ld64(in_ptr + 8)
+    _z0 = __mem_st64(in_ptr, prev)
+    _z1 = __mem_st64(in_ptr + 8, curr_mask)
+}
+
+@no_alloc
+fn input_held(in_ptr: i64, bit: i64) -> i64 {
+    if (__mem_ld64(in_ptr + 8) & bit) != 0 { return 1 }
+    return 0
+}
+
+@no_alloc
+fn input_pressed(in_ptr: i64, bit: i64) -> i64 {
+    prev = __mem_ld64(in_ptr)
+    curr = __mem_ld64(in_ptr + 8)
+    if (curr & bit) != 0 and (prev & bit) == 0 { return 1 }
+    return 0
+}
+
+@no_alloc
+fn input_released(in_ptr: i64, bit: i64) -> i64 {
+    prev = __mem_ld64(in_ptr)
+    curr = __mem_ld64(in_ptr + 8)
+    if (curr & bit) == 0 and (prev & bit) != 0 { return 1 }
+    return 0
+}
+
+# ============================================================================
+# 2D Camera (follow, world clamp, decaying screen shake)
+# ============================================================================
+
+@no_alloc
+fn cam_init(cam_ptr: i64, view_w: f64, view_h: f64, world_w: f64, world_h: f64) {
+    _wr(cam_ptr, 0, 0.0)
+    _wr(cam_ptr, 1, 0.0)
+    _wr(cam_ptr, 2, view_w)
+    _wr(cam_ptr, 3, view_h)
+    _wr(cam_ptr, 4, world_w)
+    _wr(cam_ptr, 5, world_h)
+    _wr(cam_ptr, 6, 0.0)
+    _wr(cam_ptr, 7, 0.0)
+    _wr(cam_ptr, 8, 8.0)
+    _wr(cam_ptr, 9, 0.0)
+    _wr(cam_ptr, 10, 0.0)
+}
+
+@no_alloc
+fn cam_shake(cam_ptr: i64, mag: f64, decay: f64) {
+    if mag > _rd(cam_ptr, 6) {
+        _wr(cam_ptr, 6, mag)
+    }
+    if decay > 0.0 {
+        _wr(cam_ptr, 8, decay)
+    }
+}
+
+@no_alloc
+fn cam_follow(cam_ptr: i64, target_x: f64, target_y: f64, lambda: f64, dt: f64) {
+    vw = _rd(cam_ptr, 2)
+    vh = _rd(cam_ptr, 3)
+    ww = _rd(cam_ptr, 4)
+    wh = _rd(cam_ptr, 5)
+    max_x = math.fmax(0.0, ww - vw)
+    max_y = math.fmax(0.0, wh - vh)
+    desired_x = math.fclamp(target_x - vw * 0.5, 0.0, max_x)
+    desired_y = math.fclamp(target_y - vh * 0.5, 0.0, max_y)
+    cx = tween.damp(_rd(cam_ptr, 0), desired_x, lambda, dt)
+    cy = tween.damp(_rd(cam_ptr, 1), desired_y, lambda, dt)
+    _wr(cam_ptr, 0, math.fclamp(cx, 0.0, max_x))
+    _wr(cam_ptr, 1, math.fclamp(cy, 0.0, max_y))
+
+    mag = _rd(cam_ptr, 6)
+    if mag > 0.01 {
+        t = _rd(cam_ptr, 7) + dt
+        decay = _rd(cam_ptr, 8)
+        mag = mag * math.exp(-decay * dt)
+        if mag <= 0.01 {
+            _wr(cam_ptr, 6, 0.0)
+            _wr(cam_ptr, 9, 0.0)
+            _wr(cam_ptr, 10, 0.0)
+        } else {
+            _wr(cam_ptr, 6, mag)
+            _wr(cam_ptr, 7, t)
+            _wr(cam_ptr, 9, math.sin(t * 71.0) * mag)
+            _wr(cam_ptr, 10, math.cos(t * 53.0) * mag)
+        }
+    }
+}
+
+@no_alloc
+fn cam_screen_x(cam_ptr: i64, wx: f64) -> f64 = wx - _rd(cam_ptr, 0) + _rd(cam_ptr, 9)
+
+@no_alloc
+fn cam_screen_y(cam_ptr: i64, wy: f64) -> f64 = wy - _rd(cam_ptr, 1) + _rd(cam_ptr, 10)
+
+# ============================================================================
+# 64-Slot Bitmask Entity Pool (zero heap, i64 bitmask at mask_ptr)
+# ============================================================================
+
+@no_alloc
+fn pool_alloc(mask_ptr: i64, max_slots: i64) -> i64 {
+    mask = __mem_ld64(mask_ptr)
+    lim = max_slots
+    if lim > 64 { lim = 64 }
+    for i in 0..lim {
+        bit = 1 << i
+        if (mask & bit) == 0 {
+            _z = __mem_st64(mask_ptr, mask | bit)
+            return i
+        }
+    }
+    return -1
+}
+
+@no_alloc
+fn pool_free(mask_ptr: i64, slot: i64) {
+    if slot < 0 or slot >= 64 { return }
+    mask = __mem_ld64(mask_ptr)
+    _z = __mem_st64(mask_ptr, mask & (-1 ^ (1 << slot)))
+}
+
+@no_alloc
+fn pool_alive(mask_ptr: i64, slot: i64) -> i64 {
+    if slot < 0 or slot >= 64 { return 0 }
+    if (__mem_ld64(mask_ptr) & (1 << slot)) != 0 { return 1 }
+    return 0
+}
+
+# ============================================================================
+# GPU 64 B/Instance SSBO Packers (matching std.spirv)
+# ============================================================================
+
+# ABI: std.spirv.emit_ui_batch_vert / emit_ui_batch_frag (64 B per rounded rect)
+#   0..1:pos_xy  2..3:half_wh  4:radius  5:border_w  6..9:fill_rgba  10..13:border_rgba  14..15:0
+@no_alloc
+fn pack_ui_rect(dst_ptr: i64, idx: i64, cx: f64, cy: f64, hw: f64, hh: f64, radius: f64, border_w: f64, fr: f64, fg: f64, fb: f64, fa: f64, br: f64, bg: f64, bb: f64, ba: f64) {
+    o = dst_ptr + idx * INST_BYTES
+    _wf32(o, 0, cx)
+    _wf32(o, 1, cy)
+    _wf32(o, 2, hw)
+    _wf32(o, 3, hh)
+    _wf32(o, 4, radius)
+    _wf32(o, 5, border_w)
+    _wf32(o, 6, fr)
+    _wf32(o, 7, fg)
+    _wf32(o, 8, fb)
+    _wf32(o, 9, fa)
+    _wf32(o, 10, br)
+    _wf32(o, 11, bg)
+    _wf32(o, 12, bb)
+    _wf32(o, 13, ba)
+    _wf32(o, 14, 0.0)
+    _wf32(o, 15, 0.0)
+}
+
+# ABI: std.spirv.emit_sprite_uv_vert / emit_sprite_uv_frag (64 B per textured sprite)
+#   0..1:pos_xy  2..3:half_wh  4..5:uv_min  6..7:uv_max  8..11:tint_rgba
+#   12:angle_rad  13:flags  14:tex_slot  15:pad
+@no_alloc
+fn pack_sprite_uv(dst_ptr: i64, idx: i64, cx: f64, cy: f64, hw: f64, hh: f64, u0: f64, v0: f64, u1: f64, v1: f64, r: f64, g: f64, b: f64, a: f64, angle_rad: f64, flags: f64) {
+    o = dst_ptr + idx * INST_BYTES
+    _wf32(o, 0, cx)
+    _wf32(o, 1, cy)
+    _wf32(o, 2, hw)
+    _wf32(o, 3, hh)
+    _wf32(o, 4, u0)
+    _wf32(o, 5, v0)
+    _wf32(o, 6, u1)
+    _wf32(o, 7, v1)
+    _wf32(o, 8, r)
+    _wf32(o, 9, g)
+    _wf32(o, 10, b)
+    _wf32(o, 11, a)
+    _wf32(o, 12, angle_rad)
+    _wf32(o, 13, flags)
+    _wf32(o, 14, 0.0)
+    _wf32(o, 15, 0.0)
+}

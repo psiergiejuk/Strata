@@ -1,0 +1,68 @@
+import std.physics2d
+import std.math
+import std.sys
+
+buf _body[64]
+buf _cfg[64]
+buf _map[64]
+
+fn rd_f64(ptr: i64, idx: i64) -> f64 = f64_from_bits(__mem_ld64(ptr + idx * 8))
+
+test "physics2d primitive overlaps and mtv" {
+    assert(physics2d.point_in_aabb(5.0, 5.0, 0.0, 0.0, 10.0, 10.0) == 1)
+    assert(physics2d.point_in_aabb(12.0, 5.0, 0.0, 0.0, 10.0, 10.0) == 0)
+    assert(physics2d.point_in_circle(3.0, 4.0, 0.0, 0.0, 5.0) == 1)
+    assert(physics2d.aabb_overlap(0.0, 0.0, 10.0, 10.0, 8.0, 5.0, 10.0, 10.0) == 1)
+    assert(physics2d.aabb_overlap(0.0, 0.0, 10.0, 10.0, 10.0, 0.0, 10.0, 10.0) == 0)
+    assert(math.approx_eq(physics2d.aabb_mtv_x(0.0, 0.0, 10.0, 10.0, 8.0, 0.0, 10.0, 10.0), -2.0, 1.0e-9) == 1)
+    assert(math.approx_eq(physics2d.aabb_mtv_y(0.0, 0.0, 10.0, 10.0, 0.0, 7.0, 10.0, 10.0), -3.0, 1.0e-9) == 1)
+    assert(physics2d.circle_overlap(0.0, 0.0, 3.0, 5.0, 0.0, 2.5) == 1)
+    assert(physics2d.circle_aabb_overlap(12.0, 5.0, 3.0, 0.0, 0.0, 10.0, 10.0) == 1)
+    assert(physics2d.circle_aabb_overlap(14.0, 5.0, 3.0, 0.0, 0.0, 10.0, 10.0) == 0)
+}
+
+test "physics2d ray_aabb_t" {
+    t = physics2d.ray_aabb_t(0.0, 5.0, 1.0, 0.0, 10.0, 0.0, 4.0, 10.0)
+    assert(math.approx_eq(t, 10.0, 1.0e-9) == 1)
+    assert(physics2d.ray_aabb_t(0.0, 15.0, 1.0, 0.0, 10.0, 0.0, 4.0, 10.0) < 0.0)
+    assert(physics2d.ray_aabb_t(20.0, 5.0, 1.0, 0.0, 10.0, 0.0, 4.0, 10.0) < 0.0)
+}
+
+test "physics2d platformer floor jump and wall" {
+    # 8x8 tilemap (tile 16px): floor at row 6, right wall at col 7
+    for i in 0..64 { _map[i] = 0 }
+    for x in 0..8 { _map[6 * 8 + x] = 1 }
+    for y in 0..8 { _map[y * 8 + 7] = 1 }
+
+    bp = sys.slice_ptr(_body[0..64])
+    cp = sys.slice_ptr(_cfg[0..64])
+    mp = sys.slice_ptr(_map[0..64])
+    physics2d.plat_cfg_default(cp)
+    physics2d.plat_init(bp, 16.0, 40.0, 12.0, 20.0)
+
+    # Fall until grounded
+    grounded = 0
+    for f in 0..90 {
+        h = physics2d.plat_step(bp, cp, mp, 8, 8, 16.0, 1.0 / 60.0, 0.0, 0, 0)
+        if (h & physics2d.hit_ground()) != 0 { grounded = 1 }
+    }
+    assert(grounded == 1)
+    assert(math.approx_eq(rd_f64(bp, 1), 6.0 * 16.0 - 20.0, 1.0e-6) == 1)
+
+    # Jump rises above floor
+    y_floor = rd_f64(bp, 1)
+    _h0 = physics2d.plat_step(bp, cp, mp, 8, 8, 16.0, 1.0 / 60.0, 0.0, 1, 1)
+    for f in 0..10 {
+        _hk = physics2d.plat_step(bp, cp, mp, 8, 8, 16.0, 1.0 / 60.0, 0.0, 1, 0)
+    }
+    assert(rd_f64(bp, 1) < y_floor - 30.0)
+
+    # Run right into wall at col 7 (x = 112 - 12 = 100)
+    hit_wall = 0
+    for f in 0..90 {
+        hw = physics2d.plat_step(bp, cp, mp, 8, 8, 16.0, 1.0 / 60.0, 1.0, 0, 0)
+        if (hw & physics2d.hit_wall_r()) != 0 { hit_wall = 1 }
+    }
+    assert(hit_wall == 1)
+    assert(math.approx_eq(rd_f64(bp, 0), 7.0 * 16.0 - 12.0, 1.0e-6) == 1)
+}

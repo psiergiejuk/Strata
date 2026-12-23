@@ -1,0 +1,174 @@
+//! STRATA Standard Library: particles
+//! Zero-libc, zero-alloc (@no_alloc) ring-buffer 2D particle emitter & simulator.
+//! Packs alive particles directly into the 64 B/widget SSBO layout consumed by
+//! `std.spirv.emit_ui_batch_vert` / `emit_ui_batch_frag`.
+//!
+//! Header layout (hdr_ptr, 16 B): [0:cap (i64), 1:cursor (i64)]
+//! Pool layout   (pool_ptr, cap * 96 B, 12 x f64 per slot):
+//!   0:x  1:y  2:vx  3:vy  4:life  5:max_life  6:size  7:grav_scale
+//!   8:r  9:g  10:b  11:a
+
+import std.math
+
+const STRIDE_BYTES = 96
+const HDR_BYTES = 16
+
+@no_alloc
+fn _rd(ptr: i64, off_f64: i64) -> f64 = f64_from_bits(__mem_ld64(ptr + off_f64 * 8))
+
+@no_alloc
+fn _wr(ptr: i64, off_f64: i64, v: f64) {
+    _z = __mem_st64(ptr + off_f64 * 8, f64_bits(v))
+}
+
+@no_alloc
+fn _wr_f32(ptr: i64, idx_f32: i64, v: f64) {
+    _z = __f32_set_at(ptr, idx_f32, f64_bits(v))
+}
+
+@no_alloc
+fn init(hdr_ptr: i64, pool_ptr: i64, cap: i64) {
+    _z0 = __mem_st64(hdr_ptr, cap)
+    _z1 = __mem_st64(hdr_ptr + 8, 0)
+    for i in 0..cap {
+        _wr(pool_ptr + i * STRIDE_BYTES, 4, 0.0)
+        _wr(pool_ptr + i * STRIDE_BYTES, 5, 0.0)
+    }
+}
+
+@no_alloc
+fn clear(hdr_ptr: i64, pool_ptr: i64) {
+    cap = __mem_ld64(hdr_ptr)
+    _z = __mem_st64(hdr_ptr + 8, 0)
+    for i in 0..cap {
+        _wr(pool_ptr + i * STRIDE_BYTES, 4, 0.0)
+    }
+}
+
+@no_alloc
+fn spawn(hdr_ptr: i64, pool_ptr: i64, x: f64, y: f64, vx: f64, vy: f64, life: f64, size: f64, grav_scale: f64, r: f64, g: f64, b: f64, a: f64) -> i64 {
+    cap = __mem_ld64(hdr_ptr)
+    if cap <= 0 or life <= 0.0 { return -1 }
+    cur = __mem_ld64(hdr_ptr + 8)
+    slot = cur % cap
+    _z = __mem_st64(hdr_ptr + 8, (cur + 1) % cap)
+    p = pool_ptr + slot * STRIDE_BYTES
+    _wr(p, 0, x)
+    _wr(p, 1, y)
+    _wr(p, 2, vx)
+    _wr(p, 3, vy)
+    _wr(p, 4, life)
+    _wr(p, 5, life)
+    _wr(p, 6, size)
+    _wr(p, 7, grav_scale)
+    _wr(p, 8, r)
+    _wr(p, 9, g)
+    _wr(p, 10, b)
+    _wr(p, 11, a)
+    return slot
+}
+
+# Deterministic radial fan burst (zero RNG state needed).
+@no_alloc
+fn burst(hdr_ptr: i64, pool_ptr: i64, count: i64, x: f64, y: f64, speed_min: f64, speed_max: f64, life: f64, size: f64, grav_scale: f64, r: f64, g: f64, b: f64) {
+    if count <= 0 { return }
+    inv = 1.0 / f64(count)
+    for i in 0..count {
+        t = f64(i) * inv
+        ang = t * math.tau()
+        mix_k = f64((i * 37) % 11) / 10.0
+        spd = speed_min + (speed_max - speed_min) * mix_k
+        vx = math.cos(ang) * spd
+        vy = math.sin(ang) * spd
+        _s = spawn(hdr_ptr, pool_ptr, x, y, vx, vy, life, size, grav_scale, r, g, b, 1.0)
+    }
+}
+
+@no_alloc
+fn alive_count(hdr_ptr: i64, pool_ptr: i64) -> i64 {
+    cap = __mem_ld64(hdr_ptr)
+    n = 0
+    for i in 0..cap {
+        if _rd(pool_ptr + i * STRIDE_BYTES, 4) > 0.0 {
+            n = n + 1
+        }
+    }
+    return n
+}
+
+@no_alloc
+fn step(hdr_ptr: i64, pool_ptr: i64, dt: f64, gravity: f64, drag: f64) -> i64 {
+    if dt <= 0.0 { return alive_count(hdr_ptr, pool_ptr) }
+    cap = __mem_ld64(hdr_ptr)
+    damp = math.fmax(0.0, 1.0 - drag * dt)
+    alive = 0
+    for i in 0..cap {
+        p = pool_ptr + i * STRIDE_BYTES
+        life = _rd(p, 4)
+        if life > 0.0 {
+            life = life - dt
+            if life <= 0.0 {
+                _wr(p, 4, 0.0)
+            } else {
+                x = _rd(p, 0)
+                y = _rd(p, 1)
+                vx = _rd(p, 2) * damp
+                vy = (_rd(p, 3) + gravity * _rd(p, 7) * dt) * damp
+                x = x + vx * dt
+                y = y + vy * dt
+                _wr(p, 0, x)
+                _wr(p, 1, y)
+                _wr(p, 2, vx)
+                _wr(p, 3, vy)
+                _wr(p, 4, life)
+                alive = alive + 1
+            }
+        }
+    }
+    return alive
+}
+
+# Exports alive particles into std.spirv.emit_ui_batch_* SSBO layout (64 B / instance).
+# Returns number of instances written (<= max_out).
+@no_alloc
+fn emit_batch_instances(hdr_ptr: i64, pool_ptr: i64, cam_x: f64, cam_y: f64, dst_ssbo_ptr: i64, max_out: i64) -> i64 {
+    cap = __mem_ld64(hdr_ptr)
+    written = 0
+    for i in 0..cap {
+        if written >= max_out { return written }
+        p = pool_ptr + i * STRIDE_BYTES
+        life = _rd(p, 4)
+        if life > 0.0 {
+            max_life = _rd(p, 5)
+            ratio = 0.0
+            if max_life > 1.0e-9 { ratio = math.fclamp(life / max_life, 0.0, 1.0) }
+            sz = _rd(p, 6) * (0.35 + 0.65 * ratio)
+            half_sz = sz * 0.5
+            sx = _rd(p, 0) - cam_x
+            sy = _rd(p, 1) - cam_y
+            a = _rd(p, 11) * ratio
+            r = _rd(p, 8)
+            g = _rd(p, 9)
+            b = _rd(p, 10)
+            out = dst_ssbo_ptr + written * 64
+            _wr_f32(out, 0, sx)
+            _wr_f32(out, 1, sy)
+            _wr_f32(out, 2, half_sz)
+            _wr_f32(out, 3, half_sz)
+            _wr_f32(out, 4, half_sz)
+            _wr_f32(out, 5, 0.0)
+            _wr_f32(out, 6, r)
+            _wr_f32(out, 7, g)
+            _wr_f32(out, 8, b)
+            _wr_f32(out, 9, a)
+            _wr_f32(out, 10, r)
+            _wr_f32(out, 11, g)
+            _wr_f32(out, 12, b)
+            _wr_f32(out, 13, 0.0)
+            _wr_f32(out, 14, 0.0)
+            _wr_f32(out, 15, 0.0)
+            written = written + 1
+        }
+    }
+    return written
+}
