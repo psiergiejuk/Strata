@@ -87,6 +87,10 @@ fn build_elf64_dl() -> i64 {
     seg1_size = 0x1000 + code_len + ro_len
     rw_vaddr = 0x400000 + seg1_size + 0x1000
     dl_foff = align_up(seg1_size + rw_len, 0x1000)
+    if dl_foff + 0x1000 + 72 > 2097152 {
+        print("error: binary exceeds 2MB output buffer")
+        return -1
+    }
     dl_pad = dl_foff - (seg1_size + rw_len)
     dl_va = 0x600000
     dyn_va = dl_va + 0x20
@@ -142,7 +146,7 @@ fn build_elf64_dl() -> i64 {
 
     # 0x600000..0x60001F: GOT[0..2] (dlopen, dlsym, dlclose) + 8 pad
     elf_zeros(0x20)
-    # 0x300020: .dynamic (10 * 16 = 160 bytes)
+    # 0x600020: .dynamic (10 * 16 = 160 bytes)
     elf_u64(1);  elf_u64(1)              # DT_NEEDED libc.so.6
     elf_u64(4);  elf_u64(0x4002A0)       # DT_HASH
     elf_u64(5);  elf_u64(0x400220)       # DT_STRTAB
@@ -184,6 +188,10 @@ fn build_elf64() -> i64 {
     rw_len = g_rw_len
     seg1_size = 176 + code_len + ro_len
     total_size = seg1_size + rw_len
+    if total_size + 72 > 2097152 {
+        file_write(2, "stratac: error: ELF64 output exceeds 2 MB buffer\n")
+        return -1
+    }
 
     # ELF64 File Header (64 bytes), e_phnum = 2, e_entry = 0x4000B0 (64 + 2*56 = 176)
     elf_u8(0x7F)

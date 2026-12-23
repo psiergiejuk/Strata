@@ -20,7 +20,6 @@ buf _pcon[16384]
 var mod_len, items_len, pdoc_len, pcon_len, pdoc_lines: i64
 
 @no_alloc
-@no_alloc
 fn _is_ws(c: i64) -> i64 = string.is_space(c)
 
 @no_alloc
@@ -100,10 +99,13 @@ fn _match_kw(a: i64, b: i64, kw: []u8) -> i64 {
 
 @no_alloc
 fn _is_item_start(a: i64, b: i64) -> i64 {
-    if _match_kw(a, b, "fn ") == 1 { return 1 }
-    if _match_kw(a, b, "struct ") == 1 { return 1 }
-    if _match_kw(a, b, "table ") == 1 { return 1 }
-    if _match_kw(a, b, "const ") == 1 { return 1 }
+    s = a
+    if _match_kw(s, b, "pub ") == 1 { s += 4 }
+    if _match_kw(s, b, "fn ") == 1 { return 1 }
+    if _match_kw(s, b, "struct ") == 1 { return 1 }
+    if _match_kw(s, b, "enum ") == 1 { return 1 }
+    if _match_kw(s, b, "table ") == 1 { return 1 }
+    if _match_kw(s, b, "const ") == 1 { return 1 }
     return 0
 }
 
@@ -117,8 +119,12 @@ fn _emit_item(a: i64, b: i64) {
     loop sig_end > a and _is_ws(_src[sig_end - 1]) == 1 {
         sig_end -= 1
     }
-    # sym = second whitespace-separated token up to '(' or '['
+    # sym = item name (skip optional `pub` + keyword `fn`/`struct`/`enum`/`table`/`const`)
     sym_s = a
+    if _match_kw(sym_s, sig_end, "pub ") == 1 {
+        sym_s += 4
+        loop sym_s < sig_end and _is_ws(_src[sym_s]) == 1 { sym_s += 1 }
+    }
     loop sym_s < sig_end and _is_ws(_src[sym_s]) == 0 {
         sym_s += 1
     }
@@ -180,7 +186,13 @@ ss = _src[0..262144]
 sp = sys.slice_ptr(ss)
 loop src_len < 262144 {
     r = sys.read(fd, sp + src_len, 262144 - src_len)
-    if r <= 0 { break }
+    if r < 0 {
+        sys.close(fd)
+        msg = "error: cannot read source file\n"
+        strata_common.write_all(2, sys.slice_ptr(msg), msg.len)
+        exit(1)
+    }
+    if r == 0 { break }
     src_len += r
 }
 sys.close(fd)

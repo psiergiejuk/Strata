@@ -1497,50 +1497,35 @@ fn parse_primary() -> i64 {
             eat(5)
             # push arg; mmap(0, 65536, 3, 0x22, -1, 0)
             emit_hu32("504831FF48C7C6", 65536)
-            emit_hu32("48C7C2", 3)
-            emit_hu32("49C7C2", 0x22)
-            emit_hu32("49C7C0", -1)
-            emit_hu32("4D31C948C7C0", 9)
-            emit_hex("0F05")
+            emit_hu32("48C7C2", 3); emit_hu32("49C7C2", 0x22); emit_hu32("49C7C0", -1)
+            emit_hu32("4D31C948C7C0", 9); emit_hex("0F054885C0")
+            p_mf = emit_jcc(0x8E)
             # pop rcx (arg); lea rsi, [rax + 65504]; store [arg, 0, 0, base]
-            emit_hu32("59488DB0", 65504)
-            emit_hu32("48890E48C74608", 0)
-            emit_hu32("48C74610", 0)
-            emit_hex("48894618")
+            emit_hu32("59488DB0", 65504); emit_hu32("48890E48C74608", 0)
+            emit_hu32("48C74610", 0); emit_hex("48894618")
             # clone(0x50F00, rsi, 0, 0, 0)
-            record_sc(9)
-            record_sc(56)
-            record_sc(202)
-            record_sc(60)
-            emit_hu32("48C7C7", 0x50F00)
-            emit_hu32("4831D24D31D24D31C048C7C0", 56)
-            emit_hex("0F05")
-            # test rax, rax; jnz .parent
-            emit_hex("4885C0")
-            p_par = emit_jcc(0x85)
+            record_sc(9); record_sc(11); record_sc(56); record_sc(202); record_sc(60)
+            emit_hu32("48C7C7", 0x50F00); emit_hu32("4831D24D31D24D31C048C7C0", 56); emit_hex("0F054885C0")
+            p_cf = emit_jcc(0x88); p_par = emit_jcc(0x85)
             # Child: mov rbx, rsp; push qword [rbx]; call fn_name; add rsp, 8; mov [rbx+8], rax
             emit_hex("4889E3FF33E8")
             cr = g_creloc_cnt
             call_relocs.patch_pos[cr] = g_code_len
-            call_relocs.name_start[cr] = fn_s
-            call_relocs.name_len[cr] = fn_l
-            call_relocs.mod_id[cr] = g_cur_mod
-            call_relocs.req_mod[cr] = 0
-            call_relocs.caller_fid_p1[cr] = g_cur_fid_p1
-            call_relocs.target_fid_p1[cr] = 0
+            call_relocs.name_start[cr] = fn_s; call_relocs.name_len[cr] = fn_l
+            call_relocs.mod_id[cr] = g_cur_mod; call_relocs.req_mod[cr] = 0
+            call_relocs.caller_fid_p1[cr] = g_cur_fid_p1; call_relocs.target_fid_p1[cr] = 0
             g_creloc_cnt = cr + 1
-            emit_u32(0)
-            emit_hex("4883C40848894308")
+            emit_u32(0); emit_hex("4883C40848894308")
             # mfence; mov dword [rbx+16], 1; futex(rbx+16, FUTEX_WAKE=1, 1); exit(0)
-            emit_hu32("0FAEF0C74310", 1)
-            emit_hu32("488D7B1048C7C6", 1)
-            emit_hu32("48C7C2", 1)
-            emit_hu32("48C7C0", 202)
-            emit_hu32("0F054831FF48C7C0", 60)
-            emit_hex("0F05")
-            # Parent: return handle (rsi) in rax
-            patch_rel32(p_par, g_code_len)
-            emit_hex("4889F0")
+            emit_hu32("0FAEF0C74310", 1); emit_hu32("488D7B1048C7C6", 1)
+            emit_hu32("48C7C2", 1); emit_hu32("48C7C0", 202); emit_hu32("0F054831FF48C7C0", 60); emit_hex("0F05")
+            # Parent: return handle (rsi) in rax; on clone fail munmap & return 0; on mmap fail pop & return 0
+            patch_rel32(p_par, g_code_len); emit_hex("4889F0")
+            p_ok = emit_jmp()
+            patch_rel32(p_cf, g_code_len); emit_hu32("488B7E1848C7C6", 65536); emit_hu32("48C7C0", 11); emit_hex("0F0531C0")
+            p_ok2 = emit_jmp()
+            patch_rel32(p_mf, g_code_len); emit_hex("5931C0")
+            patch_rel32(p_ok, g_code_len); patch_rel32(p_ok2, g_code_len)
             return 0
         }
         # thread_join(handle)
@@ -2157,12 +2142,14 @@ fn parse_primary() -> i64 {
                 c2_off = find_col_off(tid, tok.start[f2], tok.length[f2])
                 g_tok_i = f2 + 1
                 eat(5)
-                if opk == 20 {
-                    # a < b  <=>  b > a
-                    tmp_off = c1_off
-                    c1_off = c2_off
-                    c2_off = tmp_off
+                inv_cnt = 0
+                if opk == 20 or opk == 23 {
+                    tmp_off = c1_off; c1_off = c2_off; c2_off = tmp_off
+                    if opk == 23 { inv_cnt = 1 }
                     opk = 22
+                } else if opk == 19 or opk == 21 {
+                    inv_cnt = 1
+                    if opk == 19 { opk = 18 } else { opk = 22 }
                 }
                 rows = tbls.rows[tid]
                 emit_hex("4C8D05")
@@ -2263,6 +2250,11 @@ fn parse_primary() -> i64 {
                         p_cb = emit_jcc(0x85)
                         patch_rel32(p_cb, l_cnt)
                     }
+                }
+                if inv_cnt == 1 {
+                    emit_hex("48BA")
+                    emit_u64(rows)
+                    emit_hex("4829C24889D0")
                 }
                 return 0
             }
@@ -2752,20 +2744,19 @@ fn parse_cmp() {
             if lhs_f == 1 or rhs_f == 1 {
                 if lhs_f == 0 { emit_hex("F2480F2AC0") } else { emit_hex("66480F6EC0") }
                 if rhs_f == 0 { emit_hex("F2480F2AC9") } else { emit_hex("66480F6EC9") }
-                # ucomisd xmm0, xmm1 (unsigned flags, NaN-safe equality)
-                emit_hex("660F2EC1")
+                # ucomisd (NaN-safe): swap operands to xmm1,xmm0 + seta/setae for < and <=
                 if op == 18 {
-                    emit_hex("0F94C00F9BC120C8480FB6C0")
+                    emit_hex("660F2EC10F94C00F9BC120C8480FB6C0")
                 } else if op == 19 {
-                    emit_hex("0F95C00F9AC108C8480FB6C0")
+                    emit_hex("660F2EC10F95C00F9AC108C8480FB6C0")
                 } else if op == 20 {
-                    emit_hex("0F92C0480FB6C0")
+                    emit_hex("660F2EC80F97C0480FB6C0")
                 } else if op == 21 {
-                    emit_hex("0F96C0480FB6C0")
+                    emit_hex("660F2EC80F93C0480FB6C0")
                 } else if op == 22 {
-                    emit_hex("0F97C0480FB6C0")
+                    emit_hex("660F2EC10F97C0480FB6C0")
                 } else {
-                    emit_hex("0F93C0480FB6C0")
+                    emit_hex("660F2EC10F93C0480FB6C0")
                 }
                 g_expr_is_f64 = 0
                 g_expr_nt_p1 = 0

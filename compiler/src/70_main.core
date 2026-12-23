@@ -46,7 +46,7 @@ g_opt_log_cmd = -1
 g_opt_log_size = 65536
 
 if os.argc() < 2 {
-    print("Usage: stratac [--repl | --check | --test | --bench | --xray | -g | --windows | --arm64 | --json | --protect | --icon <file.ico> | --target linux-x86_64|windows-x86_64|linux-arm64 | --log-path=... | --log-level=... | --log-cmd=... | --log-size=... | --log-format=...] <input.core> [output_bin]")
+    print("Usage: stratac [--repl | --check | --test | --bench | --xray | --ir | --layer <l> | --warn-unused | --coverage | --dep <name=path> | -I <dir> | --link-dl | --emit-seccomp | --stack-budget=N | -g | --windows | --arm64 | --json | --protect | --icon <file.ico> | --target linux-x86_64|windows-x86_64|linux-arm64 | --log-path=... | --log-level=... | --log-cmd=... | --log-size=... | --log-format=...] <input.core> [output_bin]")
     exit(1)
 }
 
@@ -271,12 +271,15 @@ loop ai < argc_n {
             g_win64 = 1
         } else if tgt.len == 12 and tgt[0] == 108 and tgt[1] == 105 and tgt[2] == 110 and tgt[3] == 117 and tgt[4] == 120 and tgt[5] == 45 and tgt[6] == 120 and tgt[7] == 56 and tgt[8] == 54 and tgt[9] == 95 and tgt[10] == 54 and tgt[11] == 52 {
             g_win64 = 0
+        } else if tgt.len == 11 and tgt[0] == 108 and tgt[1] == 105 and tgt[2] == 110 and tgt[3] == 117 and tgt[4] == 120 and tgt[5] == 45 and tgt[6] == 97 and tgt[7] == 114 and tgt[8] == 109 and tgt[9] == 54 and tgt[10] == 52 {
+            g_arm64 = 1
+            g_win64 = 0
         } else {
-            print("stratac: unknown target (expected linux-x86_64|windows-x86_64)")
+            print("stratac: unknown target (expected linux-x86_64|windows-x86_64|linux-arm64)")
             exit(2)
         }
     } else {
-        print("stratac: unknown flag/target (expected -g, --check, --test, --bench, --xray, --windows, --icon, --json, --protect, --emit-seccomp, --stack-budget, --target)")
+        print("stratac: unknown flag/target (expected -g, --check, --test, --bench, --xray, --ir, --layer, --warn-unused, --coverage, --dep, -I, --link-dl, --windows, --arm64, --icon, --json, --protect, --emit-seccomp, --stack-budget, --target)")
         exit(2)
     }
     ai += 1
@@ -349,6 +352,14 @@ if rfd < 0 {
     exit(2)
 }
 g_src_len = file_read(rfd, src, 524288)
-g_main_src_len = g_src_len
 file_close(rfd)
+if g_src_len < 0 {
+    file_write(2, "stratac: cannot read input file (is it a directory?)\n")
+    exit(2)
+}
+if g_src_len >= 524288 {
+    file_write(2, "stratac: input file exceeds 512 KB source buffer limit\n")
+    exit(2)
+}
+g_main_src_len = g_src_len
 

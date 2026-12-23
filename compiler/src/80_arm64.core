@@ -858,9 +858,42 @@ fn compile_arm64_and_write(out_p: []u8) {
         print("stratac: failed to open output file (errno={wfd})")
         exit(3)
     }
-    file_write_buf(wfd, elf, tot)
+    wret = file_write_buf(wfd, elf, tot)
     file_close(wfd)
+    if wret != tot {
+        file_write(2, "stratac: short write or I/O error writing ARM64 output\n")
+        exit(3)
+    }
     exit(0)
+}
+
+fn report_err_span(msg: []u8, tidx: i64, s: i64, l: i64) {
+    if g_emit_suef == 0 {
+        diag_begin(tidx)
+        file_write(2, msg)
+        file_write(2, " '")
+        diag_span(s, l)
+        file_write(2, "'\n")
+        diag_end()
+    } else if g_err_cnt == 0 {
+        diag_compute_loc(tok.start[tidx])
+        g_diag_first_line = g_dl_line
+        g_diag_first_col = g_dl_col
+    }
+    g_err_cnt += 1
+}
+
+fn report_unres_call(ns: i64, nl: i64) {
+    diag_compute_loc(ns)
+    if g_emit_suef == 0 {
+        file_write(2, "error: undefined function '")
+        diag_span(ns, nl)
+        file_write(2, "'\n")
+    } else if g_err_cnt == 0 {
+        g_diag_first_line = g_dl_line
+        g_diag_first_col = g_dl_col
+    }
+    g_err_cnt += 1
 }
 
 lex_all()
@@ -1151,13 +1184,20 @@ if g_emit_suef == 1 {
 if has_out == 0 {
     exit(0)
 }
+if total < 0 {
+    exit(3)
+}
 wfd = file_open(out_path, "wx")
 if wfd < 0 {
     print("stratac: failed to open output file (errno={wfd})")
     exit(3)
 }
-file_write_buf(wfd, elf, total)
+wret = file_write_buf(wfd, elf, total)
 file_close(wfd)
+if wret != total {
+    file_write(2, "stratac: short write or I/O error writing output binary\n")
+    exit(3)
+}
 if g_cov_mode == 1 and g_win64 == 0 and g_cov_out_len > 0 {
     for ci in 0..g_cov_out_len { modrel[ci] = g_cov_out[ci] }
     mp = g_cov_out_len
@@ -1167,9 +1207,11 @@ if g_cov_mode == 1 and g_win64 == 0 and g_cov_out_len > 0 {
         ml = 0
         for ci in 0..g_cov_cnt {
             mid = cov_lines.mod_id[ci]
+            if ml + 280 >= 262144 { break }
             if mid > 0 and mid <= g_mod_cnt {
                 ms = mods.alias_s[mid - 1]
                 mal = mods.alias_l[mid - 1]
+                if mal > 200 { mal = 200 }
                 for ak in 0..mal {
                     modbuf[ml] = src[ms + ak]
                     ml += 1
@@ -1210,9 +1252,11 @@ if g_cov_mode == 1 and g_win64 == 0 and g_cov_out_len > 0 {
         ml = 0
         for ci in 0..g_br_cnt {
             mid = cov_br.mod_id[ci]
+            if ml + 280 >= 262144 { break }
             if mid > 0 and mid <= g_mod_cnt {
                 ms = mods.alias_s[mid - 1]
                 mal = mods.alias_l[mid - 1]
+                if mal > 200 { mal = 200 }
                 for ak in 0..mal {
                     modbuf[ml] = src[ms + ak]
                     ml += 1
@@ -1221,20 +1265,25 @@ if g_cov_mode == 1 and g_win64 == 0 and g_cov_out_len > 0 {
                 ml += 1
             }
             lv = cov_br.line[ci]
-            dstart = ml
-            loop lv > 0 {
-                modbuf[ml] = 48 + (lv % 10)
-                lv = lv / 10
+            if lv == 0 {
+                modbuf[ml] = 48
                 ml += 1
-            }
-            dl = dstart
-            dr = ml - 1
-            loop dl < dr {
-                dt = modbuf[dl]
-                modbuf[dl] = modbuf[dr]
-                modbuf[dr] = dt
-                dl += 1
-                dr -= 1
+            } else {
+                dstart = ml
+                loop lv > 0 {
+                    modbuf[ml] = 48 + (lv % 10)
+                    lv = lv / 10
+                    ml += 1
+                }
+                dl = dstart
+                dr = ml - 1
+                loop dl < dr {
+                    dt = modbuf[dl]
+                    modbuf[dl] = modbuf[dr]
+                    modbuf[dr] = dt
+                    dl += 1
+                    dr -= 1
+                }
             }
             modbuf[ml] = 32; ml += 1
             modbuf[ml] = 48 + cov_br.kind[ci]; ml += 1

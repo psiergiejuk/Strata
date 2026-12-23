@@ -292,12 +292,12 @@ printf '%s\n' "$COV_ALL_OUT" | grep -q "Summary: 73 passed, 0 failed (73 files, 
 printf '%s\n' "$COV_ALL_OUT" | grep -Eq "Coverage: [78]"
 printf '%s\n' "$COV_ALL_OUT" | grep -q "Branches: 3"
 printf '%s\n' "$COV_ALL_OUT" | grep -q "Untested std modules (0)"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "test_dev.core (305/963 lines 31.6%"
+printf '%s\n' "$COV_ALL_OUT" | grep -q "test_dev.core (306/969 lines 31.5%"
 printf '%s\n' "$COV_ALL_OUT" | grep -q "test_math.core (16/16 lines 100.0%, 8/8 br 100.0%)"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "test_strata_common.core (154/770 lines"
+printf '%s\n' "$COV_ALL_OUT" | grep -q "test_strata_common.core (162/790 lines"
 printf '%s\n' "$COV_ALL_OUT" | grep -q "test_string.core (278/561 lines 49.5%"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "test_process.core (91/169 lines 53.8%"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "test_gfx.core (234/694 lines 33.7%"
+printf '%s\n' "$COV_ALL_OUT" | grep -q "test_process.core (93/172 lines 54.0%"
+printf '%s\n' "$COV_ALL_OUT" | grep -q "test_gfx.core (235/700 lines 33.5%"
 printf '%s\n' "$COV_ALL_OUT" | grep -q "test_net.core (464/788 lines 58.8%"
 printf '%s\n' "$COV_ALL_OUT" | grep -q "test_dict.core (211/283 lines 74.5%"
 printf '%s\n' "$COV_ALL_OUT" | grep -q "memory_bw/main.core (12/12 lines 100.0%"
@@ -1365,6 +1365,73 @@ printf '[project]\nname = "c2"\nversion = "1.0.0"\n\n[dependencies]\nc1 = { path
 printf 'pub fn g() -> i64 { return 2 }\n' > "$TMP/r54_c2/c2.core"
 printf '[project]\nname = "cyc_root"\nentry = "main.core"\n\n[dependencies]\nc1 = { path = "%s/r54_c1" }\n' "$TMP" > "$TMP/r54_cyc/strata.toml"
 (cd "$TMP/r54_cyc" && "$STRATA" sync --json 2>&1 || true) | grep -qi "cycle"
+
+# Round 61 deep-review regressions (strict compiler errors, NaN/count, stdlib safety, tools)
+printf 'no_such_fn()\n' > "$TMP/r61_unres.core"
+! "$STRATAC" "$TMP/r61_unres.core" "$TMP/r61_unres" >/dev/null 2>&1
+printf 's[0] = 1\n' > "$TMP/r61_badbuf.core"
+! "$STRATAC" "$TMP/r61_badbuf.core" "$TMP/r61_badbuf" >/dev/null 2>&1
+! "$STRATAC" /tmp "$TMP/r61_dir" >/dev/null 2>&1
+cat > "$TMP/r61_cmp.core" <<'R61C'
+table t[5] { a: i64, b: i64 }
+t.a[0] = 1; t.b[0] = 2
+t.a[1] = 2; t.b[1] = 2
+t.a[2] = 3; t.b[2] = 2
+t.a[3] = 4; t.b[3] = 2
+t.a[4] = 1; t.b[4] = 5
+nan = 0.0 / 0.0
+x = 1.0
+if nan < x { print(1) } else { print(0) }
+if nan <= x { print(1) } else { print(0) }
+if nan > x { print(1) } else { print(0) }
+if nan >= x { print(1) } else { print(0) }
+if nan == x { print(1) } else { print(0) }
+if nan != x { print(1) } else { print(0) }
+print(t.count(a == b))
+print(t.count(a != b))
+print(t.count(a < b))
+print(t.count(a <= b))
+print(t.count(a > b))
+print(t.count(a >= b))
+R61C
+"$STRATAC" "$TMP/r61_cmp.core" "$TMP/r61_cmp"
+[ "$("$TMP/r61_cmp" | tr '\n' ' ')" = "0 0 0 0 0 1 1 4 2 3 2 3 " ]
+cat > "$TMP/r61_std.core" <<'R61S'
+import std.file
+import std.ipc
+import std.log
+import std.process
+import std.sys
+buf _b[64]
+bsl = _b[0..64]
+bp = sys.slice_ptr(bsl)
+print(file.read_cstr("/tmp", bp, 64))
+print(file.read_all("/tmp", bp, 64))
+print(ipc.create(-1))
+print(ipc.create(100000000))
+pstr = "fd:"
+print(log._log_cfg_apply(sys.slice_ptr(pstr), pstr.len, 0, -1, 0, 0))
+print(process.run("kill -9 $$"))
+R61S
+(cd "$TMP" && "$STRATAC" "$TMP/r61_std.core" "$TMP/r61_std")
+[ "$( (cd "$TMP" && "$TMP/r61_std") | tr '\n' ' ' )" = "-1 -1 -1 -1 -1 137 " ]
+[ ! -e "$TMP/fd:" ]
+printf 'print(1)\n' > "$TMP/r61_fz.core"
+! "$STRATA" fuzz "$TMP/r61_fz.core" --fn "a;id" >/dev/null 2>&1
+head -c 16500 /dev/zero | tr '\0' ' ' > "$TMP/r61_big.core"
+! "$STRATA" fuzz "$TMP/r61_big.core" --fn foo >/dev/null 2>&1
+cat > "$TMP/r61_doc.core" <<'R61D'
+/// Greets caller
+pub fn greet(x: i64) -> i64 = x
+/// Sample enum
+enum Color { Red, Blue }
+R61D
+"$ROOT/build/strata-doc" "$TMP/r61_doc.core" | grep -q '## `greet`'
+"$ROOT/build/strata-doc" "$TMP/r61_doc.core" | grep -q '## `Color`'
+"$STRATA" check --warn-unused "$ROOT/examples/ipc_demo.core" >/dev/null
+"$STRATA" check --warn-unused "$ROOT/examples/sdup.core" >/dev/null
+"$STRATA" check --warn-unused "$ROOT/tests/std/test_math.core" >/dev/null
+"$STRATAC" "$ROOT/examples/os_demo.core" "$TMP/r61_os_demo"
 
 echo "[28/28] Golden Rules gate (scripts/check_golden.sh)"
 "$ROOT/scripts/check_golden.sh"

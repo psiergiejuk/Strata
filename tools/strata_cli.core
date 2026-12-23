@@ -744,7 +744,7 @@ fn _print_help(fd: i64) {
     _puts(fd, "  search [query] [--registry URL] [--key-file F] [--json]\n")
     _puts(fd, "  pkg <pack|unpack|inspect|index> ...\n")
     _puts(fd, "  clean [--json]\n")
-    _puts(fd, "  sign / verify-sig / inspect / exec / repl (JIT v2: fn, loops, :fns, :load, :disasm) / log / dev / features\n")
+    _puts(fd, "  sign / verify-sig / inspect / exec / repl (REPL v3: fn, loops, :fns, :load, :disasm) / log / dev / features\n")
     _puts(fd, "  --version | -v | --help | -h\n")
 }
 
@@ -2429,8 +2429,8 @@ if strata_common.str_eq(cmd, "fuzz") == 1 and sys.access(stratac_bin, 1) == 0 {
         }
         fi += 1
     }
-    if fz_src == 0 or fz_fn == 0 {
-        _puts(2, "Usage: strata fuzz <file.core> --fn <name> [--iters N] [--seed S] [--max-len L] [--out-crash P] [--json]\n")
+    if fz_src == 0 or fz_fn == 0 or strata_common.valid_ident(fz_fn) == 0 {
+        _puts(2, "Usage: strata fuzz <file.core> --fn <ident> [--iters N] [--seed S] [--max-len L] [--out-crash P] [--json]\n")
         exit(2)
     }
     if fz_iters < 1 { fz_iters = 1 }
@@ -2445,7 +2445,7 @@ if strata_common.str_eq(cmd, "fuzz") == 1 and sys.access(stratac_bin, 1) == 0 {
     }
     fz_sz = sys.read(rfd_fz, sys.slice_ptr(_toml[0..16000]), 16000)
     sys.close(rfd_fz)
-    if fz_sz < 0 { fz_sz = 0 }
+    if fz_sz < 0 or fz_sz >= 16000 { _puts(2, "strata fuzz: unreadable or >16KB input file\n"); exit(2) }
     has_sys_imp = 0
     has_ar_imp = 0
     si_f = 0

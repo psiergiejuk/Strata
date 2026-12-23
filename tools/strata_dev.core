@@ -14,20 +14,18 @@ buf _dp_dn_lit[16]
 
 @no_alloc
 fn _dp_ses_dir_ptr() -> i64 {
-    s = _dp_dir_lit[0..32]
     lit = "/tmp/strata-dev-sessions"
-    for i in 0..lit.len { s[i] = lit[i] }
-    s[lit.len] = 0
-    return sys.slice_ptr(s)
+    for i in 0..lit.len { _dp_dir_lit[i] = lit[i] }
+    _dp_dir_lit[lit.len] = 0
+    return _dp_dir_lit.ptr
 }
 
 @no_alloc
 fn _dp_devnull_ptr() -> i64 {
-    s = _dp_dn_lit[0..16]
     lit = "/dev/null"
-    for i in 0..lit.len { s[i] = lit[i] }
-    s[lit.len] = 0
-    return sys.slice_ptr(s)
+    for i in 0..lit.len { _dp_dn_lit[i] = lit[i] }
+    _dp_dn_lit[lit.len] = 0
+    return _dp_dn_lit.ptr
 }
 
 @no_alloc
@@ -701,7 +699,10 @@ fn _dp_spawn_new(sid_ptr: i64, sid_len: i64, bin_p: i64, bin_l: i64, prev_p: i64
         }
     }
     now_s = time.unix()
-    _dp_save_session(sid_ptr, sid_len, cpid, cpid, g_dp_cur_ticks, now_s, bin_p, bin_l, prev_p, prev_l, prof_p, prof_l)
+    if _dp_save_session(sid_ptr, sid_len, cpid, cpid, g_dp_cur_ticks, now_s, bin_p, bin_l, prev_p, prev_l, prof_p, prof_l) != 0 {
+        _dp_emit_err("proc.start", "E_SESSION_IO", "failed to save session descriptor")
+        return 1
+    }
     _dp_load_session(sid_ptr, sid_len)
     _dp_emit_status_json("proc.start", alive, 1, 0)
     return 0
@@ -724,7 +725,7 @@ fn _dev_open_ring(path_ptr: i64) -> i64 {
         return 0
     }
     rslots = atomic.load(base + 16)
-    if rslots < 1 or (64 + rslots * 128) > fsz {
+    if rslots < 1 or rslots > (fsz - 64) / 128 {
         sys.munmap(base, fsz)
         return 0
     }
