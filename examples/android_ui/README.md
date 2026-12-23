@@ -1,44 +1,35 @@
-# STRATA Android UI Skeleton (`SUI1` Framebuffer/Touch Host)
+# Direct Android Connection (`NativeActivity`, zero Kotlin / Java / DEX / Gradle / NDK)
 
-Minimal, **zero-NDK, zero-JNI, zero-libc** Android app skeleton where a pure-STRATA `android-arm64` binary renders pixels and handles touch events while a thin ~160-line Kotlin `SurfaceView` host only blits the framebuffer and forwards touch events.
+All Kotlin (`MainActivity.kt`) and Gradle (`*.gradle.kts`, `gradle.properties`) scaffolding has been removed. This example connects **directly** to Android's native windowing and input stack via **`android.app.NativeActivity` (`android:hasCode="false"`)** and a pure-STRATA-emitted **`ET_DYN` shared library (`libstrata_native.so`)**.
 
-## Why `jniLibs/arm64-v8a/libstrata_app.so`?
+## Architecture
 
-On Android 10–16 (API 29+, `targetSdk >= 29`), SELinux blocks `execve()` from an app's writable `filesDir`. Packaging the static zero-libc `android-arm64` executable as **`jniLibs/arm64-v8a/libstrata_app.so`** with `useLegacyPackaging = true` and `android:extractNativeLibs="true"` causes Android to extract it read-only with `0755` into `applicationInfo.nativeLibraryDir`, where `ProcessBuilder` can execute it cleanly without root or JNI. Because STRATA emits `0x10000` (64 KB) `PT_LOAD` alignment, it also satisfies Android 15/16+ 16 KB page-size alignment.
+- **No Kotlin, no Java, no `classes.dex`, no Gradle, no NDK, no C, no `libc.so`, no `pthread`, no pipes, no `Bitmap`/`Canvas` copies.**
+- `AndroidManifest.xml` declares `android:hasCode="false"`, `android:name="android.app.NativeActivity"`, and `android.app.lib_name="strata_native"` (`android:extractNativeLibs="false"` with 64 KB `PT_LOAD` alignment — ready for Android 15/16+ 16 KB pages).
+- `native_bridge.core` is a pure-STRATA generator emitting an `EM_AARCH64` (`183`) `ET_DYN` ELF64 shared library:
+  - **`PT_LOAD R-X` (`0x00000`)**: ELF64 header, 6 Phdrs, `.note.android.ident` (API 24), and **100% PC-relative PIC AArch64 code** (`adr`/`adrp`, zero `DT_TEXTREL`).
+  - **`PT_LOAD R--` (`0x10000`)**: `.dynstr`, `.dynsym`, SysV `.hash`, and `.rela.dyn` (`R_AARCH64_GLOB_DAT`).
+  - **`PT_LOAD RW-` (`0x20000`)**: `.dynamic` (`DT_NEEDED: libandroid.so`, `DF_BIND_NOW`), `.got` (13 slots), and `.bss`.
+- **Direct Android ABI callbacks** (wired in exported `ANativeActivity_onCreate` at `activity->callbacks` offsets `0x38`, `0x48`, `0x50`, `0x58`, `0x60`):
+  - **Zero-copy rendering**: `ANativeWindow_setBuffersGeometry(window, 0, 0, 1)` → `ANativeWindow_lock` → direct RGBA8888 writes into SurfaceFlinger's `buf.bits` (honoring `buf.stride`) → `ANativeWindow_unlockAndPost`.
+  - **Zero-thread touch input**: `ALooper_forThread()` + `AInputQueue_attachLooper` delivers motion events directly on the Android main UI looper (`AInputQueue_getEvent`, `AInputQueue_preDispatchEvent`, `AInputEvent_getType`, `AMotionEvent_getAction`, `AMotionEvent_getX`/`getY`, `AInputQueue_finishEvent`), repainting synchronously on touch.
 
-## `SUI1` Binary Wire Protocol (`stdin`/`stdout`)
+## Build & Verify
 
-### Host → STRATA (`stdin`, 16 bytes little-endian per event)
-| Offset | Type | Field | Values |
-|-------:|------|-------|--------|
-| 0 | `i32` | `type` | `1=INIT/RESIZE`, `2=DOWN`, `3=MOVE`, `4=UP`, `5=KEY`, `6=TICK`, `9=QUIT` |
-| 4 | `i32` | `a` | `x` / `width` / `keycode` / `dt_ms` |
-| 8 | `i32` | `b` | `y` / `height` / `mods` |
-| 12 | `i32` | `c` | reserved (`0`) |
+```bash
+# Build & verify libstrata_native.so (zero Android SDK required):
+./examples/android_ui/build_app.sh
 
-### STRATA → Host (`stdout`)
-| Offset | Size | Field | Notes |
-|-------:|-----:|-------|-------|
-| 0 | 4 B | magic | `"SUI1"` (`0x53 0x55 0x49 0x31`) |
-| 4 | 4 B | `width` | `u32` LE (`320` in demo) |
-| 8 | 4 B | `height` | `u32` LE (`240` in demo) |
-| 12 | 4 B | `flags` | `u32` LE (`0`) |
-| 16 | `w*h*4` B | `pixels` | Row-major **`RGBA8888`** bytes `[R, G, B, 0xFF]` (matches `Bitmap.Config.ARGB_8888` `copyPixelsFromBuffer` with zero channel swapping) |
+# Package & sign zero-Gradle / zero-DEX APK (requires Android SDK build-tools):
+ANDROID_JAR="$ANDROID_HOME/platforms/android-35/android.jar" ./examples/android_ui/build_app.sh
+adb install -r build/strata-native.apk
+```
 
-## Build & Install
+*(Headless / Termux binaries still require no APK at all: use `scripts/android_build.sh` for static zero-libc `android-arm64` ELF64 executables.)*
 
-1. Cross-compile & verify `app.core` into `jniLibs/arm64-v8a/libstrata_app.so` (from Linux `x86_64`):
-   ```bash
-   ./examples/android_ui/build_app.sh
-   ```
-2. Open `examples/android_ui/android/` in Android Studio (or run Gradle with Android SDK 35 + JDK 17):
-   ```bash
-   cd examples/android_ui/android
-   ./gradlew assembleDebug
-   adb install -r app/build/outputs/apk/debug/app-debug.apk
-   ```
-   *(Gradle wrapper JAR is intentionally not checked into this repo — Android Studio generates it automatically, or run `gradle wrapper` locally.)*
+## What Is Verified vs. Next Compiler Step
 
-## Local Smoke Test (Linux `x86_64`)
-
-You can verify `app.core` on desktop without an Android phone by piping `INIT`/`DOWN`/`UP`/`QUIT` events and checking the emitted `SUI1` frames (exact `320*240*4 + 16 = 307216` bytes per frame).
+- **Verified here:** `libstrata_native.so` passes `readelf` (`ET_DYN`, `EM_AARCH64`, strict W^X, `0x10000` align, `PT_GNU_STACK RW`, `PT_NOTE API 24`, zero `PT_INTERP`, zero `TEXTREL`, zero `libc.so`, `DF_BIND_NOW`, `DT_NEEDED: libandroid.so`, exported `ANativeActivity_onCreate`) and AArch64 instruction/ABI checks.
+- **Not yet run in this sandbox:** `aapt2`/`zipalign`/`apksigner` APK packaging and execution on a physical Android device (SDK build-tools and `adb` device are not installed here).
+- **Next step to compile arbitrary `app.core` directly into `ET_DYN` inside `stratac`:** switch `compiler/src/78_arm64_enc.core` `a64_patch_addr_reloc()` from absolute `movz/movk` (anchored at `0x400000`) to PC-relative `adrp/add` and emit `PT_DYNAMIC` + `.got` in `81_arm64_stmt.core` (after freeing headroom under the `580K` G7 budget for `build/stratac`, currently `592 743` B / `593 920` B).
+- `app.core` remains in this directory as the standalone desktop-testable `SUI1` software UI core (with zero Kotlin/Gradle host attached).

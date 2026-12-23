@@ -1,0 +1,387 @@
+# --- Native Zero-C RV32IM Bare-Metal Backend for ESP32-C3 (chip_id=5) ---
+# Reuses stratac's existing src[] / tok.* / tokenize() / code[] buffers.
+# Emits a real Espressif 0xE9 firmware image loaded to IRAM 0x40380000 with
+# WDT disable prologue, UART0 FIFO print, GPIO MMIO, and 0xEF XOR checksum.
+
+const RV_IRAM_BASE = 0x40380000
+const RV_DRAM_BASE = 0x3FC80000
+const RV_SP_INIT   = 0x3FCDE000
+const RV_UART_FIFO = 0x60000000
+const RV_UART_STAT = 0x6000001C
+const RV_GPIO_OUTS = 0x60004008
+const RV_GPIO_OUTC = 0x6000400C
+const RV_GPIO_EN_S = 0x60004024
+const RV_GPIO_IN   = 0x6000403C
+
+var g_rv_putc_off, g_rv_jmain, g_rv_fn_cnt, g_rv_lv_cnt, g_rv_gv_cnt, g_rv_cn_cnt, g_rv_cr_cnt: i64
+table rv_fn[64] { s: i64, l: i64, off: i64 }
+table rv_lv[64] { s: i64, l: i64, slot: i64 }
+table rv_gv[64] { s: i64, l: i64, slot: i64 }
+table rv_cn[64] { s: i64, l: i64, val: i64 }
+table rv_cr[128] { pos: i64, s: i64, l: i64 }
+
+fn rv_u32(w: i64) { emit_u32(w) }
+fn rv_patch(pos: i64, w: i64) {
+    code[pos] = w & 0xFF
+    code[pos + 1] = (w >> 8) & 0xFF
+    code[pos + 2] = (w >> 16) & 0xFF
+    code[pos + 3] = (w >> 24) & 0xFF
+}
+fn rv_r(f7: i64, rs2: i64, rs1: i64, f3: i64, rd: i64) {
+    rv_u32(((f7 & 127) << 25) | ((rs2 & 31) << 20) | ((rs1 & 31) << 15) | ((f3 & 7) << 12) | ((rd & 31) << 7) | 0x33)
+}
+fn rv_i(imm: i64, rs1: i64, f3: i64, rd: i64, op: i64) {
+    rv_u32(((imm & 4095) << 20) | ((rs1 & 31) << 15) | ((f3 & 7) << 12) | ((rd & 31) << 7) | op)
+}
+fn rv_s(imm: i64, rs2: i64, rs1: i64, f3: i64) {
+    rv_u32((((imm >> 5) & 127) << 25) | ((rs2 & 31) << 20) | ((rs1 & 31) << 15) | ((f3 & 7) << 12) | ((imm & 31) << 7) | 0x23)
+}
+fn rv_lui(rd: i64, imm20: i64) { rv_u32(((imm20 & 0xFFFFF) << 12) | ((rd & 31) << 7) | 0x37) }
+fn rv_jal(rd: i64, off: i64) {
+    rv_u32((((off >> 20) & 1) << 31) | (((off >> 1) & 1023) << 21) | (((off >> 11) & 1) << 20) | (((off >> 12) & 255) << 12) | ((rd & 31) << 7) | 0x6F)
+}
+fn rv_patch_j(pos: i64, rv_to: i64, rd: i64) {
+    d = rv_to - pos
+    rv_patch(pos, (((d >> 20) & 1) << 31) | (((d >> 1) & 1023) << 21) | (((d >> 11) & 1) << 20) | (((d >> 12) & 255) << 12) | ((rd & 31) << 7) | 0x6F)
+}
+fn rv_patch_bz(pos: i64, rv_to: i64) {
+    d = rv_to - pos
+    rv_patch(pos, (((d >> 12) & 1) << 31) | (((d >> 5) & 63) << 25) | (10 << 15) | (((d >> 1) & 15) << 8) | (((d >> 11) & 1) << 7) | 0x63)
+}
+fn rv_b(f3: i64, rs1: i64, rs2: i64, off: i64) {
+    rv_u32((((off >> 12) & 1) << 31) | (((off >> 5) & 63) << 25) | ((rs2 & 31) << 20) | ((rs1 & 31) << 15) | ((f3 & 7) << 12) | (((off >> 1) & 15) << 8) | (((off >> 11) & 1) << 7) | 0x63)
+}
+fn rv_addi(rd: i64, rs1: i64, imm: i64) { rv_i(imm, rs1, 0, rd, 0x13) }
+fn rv_lw(rd: i64, rs1: i64, imm: i64) { rv_i(imm, rs1, 2, rd, 0x03) }
+fn rv_lbu(rd: i64, rs1: i64, imm: i64) { rv_i(imm, rs1, 4, rd, 0x03) }
+fn rv_sw(rs2: i64, rs1: i64, imm: i64) { rv_s(imm, rs2, rs1, 2) }
+fn rv_sb(rs2: i64, rs1: i64, imm: i64) { rv_s(imm, rs2, rs1, 0) }
+fn rv_mv(rd: i64, rs1: i64) { rv_addi(rd, rs1, 0) }
+fn rv_li(rd: i64, val: i64) {
+    v = val & 0xFFFFFFFF
+    if v >= 0x80000000 { v = v - 0x100000000 }
+    if v >= -2048 and v <= 2047 { rv_addi(rd, 0, v); return }
+    hi = ((v + 0x800) >> 12) & 0xFFFFF
+    h_sext = hi << 12
+    if (hi & 0x80000) != 0 { h_sext = (hi - 0x100000) << 12 }
+    lo = v - h_sext
+    rv_lui(rd, hi)
+    if lo != 0 { rv_addi(rd, rd, lo) }
+}
+fn rv_mmio_wr(addr: i64, val: i64) { rv_li(5, addr); rv_li(6, val); rv_sw(6, 5, 0) }
+fn rv_push_a0() { rv_addi(2, 2, -4); rv_sw(10, 2, 0) }
+fn rv_pop_t0() { rv_lw(5, 2, 0); rv_addi(2, 2, 4) }
+
+fn rv_eq(s1: i64, l1: i64, s2: i64, l2: i64) -> i64 {
+    if l1 != l2 { return 0 }
+    for i in 0..l1 { if src[s1 + i] != src[s2 + i] { return 0 } }
+    return 1
+}
+fn rv_find_cn(s: i64, l: i64) -> i64 {
+    for i in 0..g_rv_cn_cnt { if rv_eq(rv_cn.s[i], rv_cn.l[i], s, l) == 1 { return i } }
+    return -1
+}
+fn rv_find_lv(s: i64, l: i64) -> i64 {
+    for i in 0..g_rv_lv_cnt { if rv_eq(rv_lv.s[i], rv_lv.l[i], s, l) == 1 { return rv_lv.slot[i] } }
+    return -1
+}
+fn rv_find_gv(s: i64, l: i64) -> i64 {
+    for i in 0..g_rv_gv_cnt { if rv_eq(rv_gv.s[i], rv_gv.l[i], s, l) == 1 { return rv_gv.slot[i] } }
+    return -1
+}
+fn rv_add_lv(s: i64, l: i64) -> i64 {
+    ex = rv_find_lv(s, l)
+    if ex >= 0 { return ex }
+    if g_rv_lv_cnt >= 64 { rv_err("too many locals (max 64)") }
+    sl = g_rv_lv_cnt; rv_lv.s[sl] = s; rv_lv.l[sl] = l; rv_lv.slot[sl] = sl; g_rv_lv_cnt = sl + 1
+    return sl
+}
+fn rv_err(msg: []u8) { file_write(2, "stratac --rv32: "); file_write(2, msg); file_write(2, "\n"); exit(2) }
+fn rv_tk() -> i64 = tok.kind[g_tok_i]
+fn rv_ts() -> i64 = tok.start[g_tok_i]
+fn rv_tl() -> i64 = tok.length[g_tok_i]
+fn rv_is(s: []u8) -> i64 { if rv_tk() == 1 { return tok_is(rv_ts(), rv_tl(), s) } return 0 }
+fn rv_skip_nl() { loop rv_tk() == 11 { g_tok_i += 1 } }
+
+# --- ESP32-C3 Startup: stack, disable TG0/TG1/RTC/Super WDTs, uart_putc helper ---
+fn rv_emit_startup() {
+    rv_li(2, RV_SP_INIT)
+    rv_mmio_wr(0x6001F064, 0x50D83AA1); rv_mmio_wr(0x6001F048, 0); rv_mmio_wr(0x6001F07C, 2)
+    rv_mmio_wr(0x60020064, 0x50D83AA1); rv_mmio_wr(0x60020048, 0); rv_mmio_wr(0x6002007C, 2)
+    rv_mmio_wr(0x600080A8, 0x50D83AA1); rv_mmio_wr(0x60008090, 0)
+    rv_mmio_wr(0x600080B0, 0x8F1D312A); rv_mmio_wr(0x600080AC, 0x84B00000)
+    g_rv_jmain = g_code_len; rv_jal(0, 0)
+    # uart_putc(a0): poll UART0 tx fifo count < 120, write byte to FIFO
+    g_rv_putc_off = g_code_len
+    rv_li(5, RV_UART_STAT)
+    w_pos = g_code_len
+    rv_lw(6, 5, 0)
+    rv_i(16, 6, 5, 6, 0x13)      # srli t1, t1, 16
+    rv_i(255, 6, 7, 6, 0x13)     # andi t1, t1, 0xFF
+    rv_addi(7, 0, 120)
+    rv_b(5, 6, 7, w_pos - g_code_len)  # bge t1, t2, w_pos
+    rv_li(5, RV_UART_FIFO)
+    rv_sb(10, 5, 0)
+    rv_i(0, 1, 0, 0, 0x67)       # ret (jalr x0, ra, 0)
+}
+
+fn rv_call_gpio(addr: i64) {
+    g_tok_i += 2; rv_expr(1); if rv_tk() == 5 { g_tok_i += 1 }
+    rv_addi(5, 0, 1); rv_r(0, 10, 5, 1, 10)   # a0 = 1 << pin
+    rv_li(5, addr); rv_sw(10, 5, 0); rv_addi(10, 0, 0)
+}
+
+fn rv_primary() {
+    k = rv_tk()
+    if k == 2 { rv_li(10, tok.ival[g_tok_i]); g_tok_i += 1; return }
+    if k == 40 { rv_err("f64/float not supported on RV32IMC bare-metal (use integer math)") }
+    if k == 4 { g_tok_i += 1; rv_expr(1); if rv_tk() == 5 { g_tok_i += 1 } return }
+    if k == 8 { g_tok_i += 1; rv_primary(); rv_r(0x20, 10, 0, 0, 10); return }
+    if k == 1 {
+        s = rv_ts(); l = rv_tl()
+        if tok_is(s, l, "true") == 1 { rv_addi(10, 0, 1); g_tok_i += 1; return }
+        if tok_is(s, l, "false") == 1 { rv_addi(10, 0, 0); g_tok_i += 1; return }
+        if tok_is(s, l, "not") == 1 { g_tok_i += 1; rv_primary(); rv_i(1, 10, 3, 10, 0x13); return }
+        if tok.kind[g_tok_i + 1] == 4 {
+            if tok_is(s, l, "gpio_out") == 1 {
+                g_tok_i += 2; rv_expr(1); if rv_tk() == 5 { g_tok_i += 1 }
+                rv_i(2, 10, 1, 5, 0x13); rv_li(6, 0x60004554); rv_r(0, 5, 6, 0, 6); rv_addi(7, 0, 0x280); rv_sw(7, 6, 0)
+                rv_addi(5, 0, 1); rv_r(0, 10, 5, 1, 10); rv_li(5, RV_GPIO_EN_S); rv_sw(10, 5, 0); rv_addi(10, 0, 0); return
+            }
+            if tok_is(s, l, "gpio_set") == 1 { rv_call_gpio(RV_GPIO_OUTS); return }
+            if tok_is(s, l, "gpio_clr") == 1 { rv_call_gpio(RV_GPIO_OUTC); return }
+            if tok_is(s, l, "gpio_get") == 1 {
+                g_tok_i += 2; rv_expr(1); if rv_tk() == 5 { g_tok_i += 1 }
+                rv_li(5, RV_GPIO_IN); rv_lw(5, 5, 0)
+                rv_r(0, 10, 5, 5, 10); rv_i(1, 10, 7, 10, 0x13); return
+            }
+            if tok_is(s, l, "delay_cycles") == 1 {
+                g_tok_i += 2; rv_expr(1); if rv_tk() == 5 { g_tok_i += 1 }
+                lp = g_code_len; rv_b(0, 10, 0, 12); rv_addi(10, 10, -1); rv_jal(0, lp - g_code_len); return
+            }
+            if tok_is(s, l, "__mem_ld32") == 1 {
+                g_tok_i += 2; rv_expr(1); if rv_tk() == 5 { g_tok_i += 1 }; rv_lw(10, 10, 0); return
+            }
+            if tok_is(s, l, "__mem_ld8") == 1 {
+                g_tok_i += 2; rv_expr(1); if rv_tk() == 5 { g_tok_i += 1 }; rv_lbu(10, 10, 0); return
+            }
+            if tok_is(s, l, "__mem_st32") == 1 or tok_is(s, l, "__mem_st8") == 1 {
+                is_b = tok_is(s, l, "__mem_st8")
+                g_tok_i += 2; rv_expr(1); rv_push_a0()
+                if rv_tk() == 15 { g_tok_i += 1 }
+                rv_expr(1); if rv_tk() == 5 { g_tok_i += 1 }
+                rv_pop_t0()
+                if is_b == 1 { rv_sb(10, 5, 0) } else { rv_sw(10, 5, 0) }
+                rv_addi(10, 0, 0); return
+            }
+            # Direct user function call (up to 4 args in a0..a3)
+            g_tok_i += 2; ac = 0
+            loop rv_tk() != 5 and rv_tk() != 12 {
+                rv_expr(1); rv_push_a0(); ac += 1
+                if rv_tk() == 15 { g_tok_i += 1 }
+            }
+            if rv_tk() == 5 { g_tok_i += 1 }
+            ai = ac - 1
+            loop ai >= 0 { rv_lw(10 + ai, 2, 0); rv_addi(2, 2, 4); ai -= 1 }
+            if g_rv_cr_cnt < 128 {
+                rv_cr.pos[g_rv_cr_cnt] = g_code_len; rv_cr.s[g_rv_cr_cnt] = s; rv_cr.l[g_rv_cr_cnt] = l; g_rv_cr_cnt += 1
+            }
+            rv_jal(1, 0); return
+        }
+        ci = rv_find_cn(s, l)
+        if ci >= 0 { rv_li(10, rv_cn.val[ci]); g_tok_i += 1; return }
+        lv = rv_find_lv(s, l)
+        if lv >= 0 { rv_lw(10, 8, -12 - lv * 4); g_tok_i += 1; return }
+        gv = rv_find_gv(s, l)
+        if gv >= 0 { rv_li(5, RV_DRAM_BASE + gv * 4); rv_lw(10, 5, 0); g_tok_i += 1; return }
+        rv_err("undefined identifier in RV32 bare-metal program")
+    }
+    rv_err("unsupported expression token in --rv32")
+}
+
+fn rv_prec(k: i64) -> i64 {
+    if k == 25 { return 2 }
+    if k == 26 { return 3 }
+    if k == 24 { return 4 }
+    if k == 18 or k == 19 { return 5 }
+    if k == 20 or k == 21 or k == 22 or k == 23 { return 6 }
+    if k == 27 or k == 28 { return 7 }
+    if k == 7 or k == 8 { return 8 }
+    if k == 9 or k == 10 or k == 38 { return 9 }
+    return 0
+}
+
+fn rv_expr(minp: i64) {
+    rv_primary()
+    loop 1 == 1 {
+        k = rv_tk()
+        if k == 1 and tok_is(rv_ts(), rv_tl(), "or") == 1 and 1 >= minp {
+            g_tok_i += 1; rv_push_a0(); rv_expr(2); rv_pop_t0(); rv_r(0, 10, 5, 6, 10); rv_i(1, 10, 3, 10, 0x13); rv_i(1, 10, 4, 10, 0x13); continue
+        }
+        if k == 1 and tok_is(rv_ts(), rv_tl(), "and") == 1 and 1 >= minp {
+            g_tok_i += 1; rv_push_a0(); rv_expr(2); rv_pop_t0()
+            rv_i(1, 5, 3, 5, 0x13); rv_i(1, 5, 4, 5, 0x13); rv_i(1, 10, 3, 10, 0x13); rv_i(1, 10, 4, 10, 0x13)
+            rv_r(0, 10, 5, 7, 10); continue
+        }
+        pr = rv_prec(k)
+        if pr < minp or pr == 0 { break }
+        g_tok_i += 1; rv_push_a0(); rv_expr(pr + 1); rv_mv(11, 10); rv_pop_t0()
+        if k == 7 { rv_r(0, 11, 5, 0, 10) }
+        else if k == 8 { rv_r(0x20, 11, 5, 0, 10) }
+        else if k == 9 { rv_r(1, 11, 5, 0, 10) }
+        else if k == 10 { rv_r(1, 11, 5, 4, 10) }
+        else if k == 38 { rv_r(1, 11, 5, 6, 10) }
+        else if k == 24 { rv_r(0, 11, 5, 7, 10) }
+        else if k == 25 { rv_r(0, 11, 5, 6, 10) }
+        else if k == 26 { rv_r(0, 11, 5, 4, 10) }
+        else if k == 27 { rv_r(0, 11, 5, 1, 10) }
+        else if k == 28 { rv_r(0x20, 11, 5, 5, 10) }
+        else if k == 18 { rv_r(0, 11, 5, 4, 10); rv_i(1, 10, 3, 10, 0x13) }
+        else if k == 19 { rv_r(0, 11, 5, 4, 10); rv_i(1, 10, 3, 10, 0x13); rv_i(1, 10, 4, 10, 0x13) }
+        else if k == 20 { rv_r(0, 11, 5, 2, 10) }
+        else if k == 21 { rv_r(0, 5, 11, 2, 10); rv_i(1, 10, 4, 10, 0x13) }
+        else if k == 22 { rv_r(0, 5, 11, 2, 10) }
+        else if k == 23 { rv_r(0, 11, 5, 2, 10); rv_i(1, 10, 4, 10, 0x13) }
+    }
+}
+
+fn rv_block() {
+    rv_skip_nl()
+    if rv_tk() != 13 { rv_err("expected '{'") }
+    g_tok_i += 1
+    loop rv_tk() != 14 and rv_tk() != 12 { rv_stmt() }
+    if rv_tk() == 14 { g_tok_i += 1 }
+}
+
+fn rv_stmt() {
+    rv_skip_nl()
+    if rv_tk() == 12 or rv_tk() == 14 { return }
+    if rv_is("print") == 1 and tok.kind[g_tok_i + 1] == 4 {
+        g_tok_i += 2
+        if rv_tk() == 3 {
+            s = rv_ts(); n = rv_tl(); g_tok_i += 1
+            si = 0
+            loop si < n {
+                c = src[s + si]
+                if c == 92 and si + 1 < n {
+                    nx = src[s + si + 1]; si += 1
+                    if nx == 110 { c = 10 } else if nx == 114 { c = 13 } else { c = nx }
+                }
+                rv_addi(10, 0, c); rv_jal(1, g_rv_putc_off - g_code_len)
+                si += 1
+            }
+            rv_addi(10, 0, 13); rv_jal(1, g_rv_putc_off - g_code_len)
+            rv_addi(10, 0, 10); rv_jal(1, g_rv_putc_off - g_code_len)
+        } else { rv_expr(1) }
+        if rv_tk() == 5 { g_tok_i += 1 }
+        return
+    }
+    if rv_is("return") == 1 {
+        g_tok_i += 1
+        if rv_tk() != 11 and rv_tk() != 14 { rv_expr(1) }
+        rv_lw(1, 2, 268); rv_lw(8, 2, 264); rv_addi(2, 2, 272); rv_i(0, 1, 0, 0, 0x67); return
+    }
+    if rv_is("exit") == 1 and tok.kind[g_tok_i + 1] == 4 {
+        g_tok_i += 2; rv_expr(1); if rv_tk() == 5 { g_tok_i += 1 }; rv_jal(0, 0); return
+    }
+    if rv_is("if") == 1 {
+        g_tok_i += 1; rv_expr(1); bp = g_code_len; rv_b(0, 10, 0, 0)
+        rv_block()
+        if rv_is("else") == 1 {
+            ep = g_code_len; rv_jal(0, 0); rv_patch_bz(bp, g_code_len)
+            g_tok_i += 1; rv_block(); rv_patch_j(ep, g_code_len, 0)
+        } else { rv_patch_bz(bp, g_code_len) }
+        return
+    }
+    if rv_is("loop") == 1 or rv_is("while") == 1 {
+        g_tok_i += 1; top = g_code_len; bp = -1
+        if rv_tk() != 13 { rv_expr(1); bp = g_code_len; rv_b(0, 10, 0, 0) }
+        rv_block(); rv_jal(0, top - g_code_len)
+        if bp >= 0 { rv_patch_bz(bp, g_code_len) }
+        return
+    }
+    if rv_tk() == 1 and (tok.kind[g_tok_i + 1] == 6 or tok.kind[g_tok_i + 1] == 32 or tok.kind[g_tok_i + 1] == 33) {
+        vs = rv_ts(); vl = rv_tl(); op = tok.kind[g_tok_i + 1]; g_tok_i += 2
+        rv_expr(1); sl = rv_add_lv(vs, vl)
+        if op == 32 { rv_lw(5, 8, -12 - sl * 4); rv_r(0, 10, 5, 0, 10) }
+        else if op == 33 { rv_lw(5, 8, -12 - sl * 4); rv_r(0x20, 10, 5, 0, 10) }
+        rv_sw(10, 8, -12 - sl * 4); return
+    }
+    rv_expr(1)
+}
+
+fn rv_zeros(n: i64) { for i in 0..n { elf_u8(0) } }
+
+fn rv_compile_and_write(out_p: []u8) {
+    g_tok_cnt = 0
+    lex_all()
+    g_code_len = 0; g_rv_fn_cnt = 0; g_rv_lv_cnt = 0; g_rv_gv_cnt = 0; g_rv_cn_cnt = 0; g_rv_cr_cnt = 0
+    rv_emit_startup()
+    # Reserve call to main entry body after startup
+    g_tok_i = 0; main_off = -1
+    # First: reject OS-only std.* imports loudly
+    loop rv_tk() != 12 {
+        rv_skip_nl()
+        if rv_tk() == 12 { break }
+        if rv_is("import") == 1 { rv_err("import std.* is not supported on bare-metal ESP32-C3 (use MMIO / gpio_* / print)") }
+        if rv_is("const") == 1 {
+            g_tok_i += 1; cs = rv_ts(); cl = rv_tl(); g_tok_i += 1
+            if rv_tk() == 6 { g_tok_i += 1 }
+            rv_cn.s[g_rv_cn_cnt] = cs; rv_cn.l[g_rv_cn_cnt] = cl; rv_cn.val[g_rv_cn_cnt] = tok.ival[g_tok_i]; g_rv_cn_cnt += 1; g_tok_i += 1
+            continue
+        }
+        if rv_is("fn") == 1 {
+            g_tok_i += 1; fs = rv_ts(); fl = rv_tl(); g_tok_i += 1
+            rv_fn.s[g_rv_fn_cnt] = fs; rv_fn.l[g_rv_fn_cnt] = fl; rv_fn.off[g_rv_fn_cnt] = g_code_len; g_rv_fn_cnt += 1
+            g_rv_lv_cnt = 0
+            if rv_tk() == 4 { g_tok_i += 1 }
+            ac = 0
+            loop rv_tk() != 5 and rv_tk() != 12 {
+                ps = rv_ts(); pl = rv_tl(); g_tok_i += 1
+                if rv_tk() == 16 { g_tok_i += 2 }
+                rv_add_lv(ps, pl); ac += 1
+                if rv_tk() == 15 { g_tok_i += 1 }
+            }
+            if rv_tk() == 5 { g_tok_i += 1 }
+            if rv_tk() == 17 { g_tok_i += 2 }
+            rv_addi(2, 2, -272); rv_sw(1, 2, 268); rv_sw(8, 2, 264); rv_addi(8, 2, 272)
+            for ai in 0..ac { rv_sw(10 + ai, 8, -12 - ai * 4) }
+            rv_block()
+            rv_lw(1, 2, 268); rv_lw(8, 2, 264); rv_addi(2, 2, 272); rv_i(0, 1, 0, 0, 0x67)
+            continue
+        }
+        if main_off < 0 {
+            main_off = g_code_len; g_rv_lv_cnt = 0
+            rv_addi(2, 2, -272); rv_sw(1, 2, 268); rv_sw(8, 2, 264); rv_addi(8, 2, 272)
+        }
+        rv_stmt()
+    }
+    if main_off < 0 { main_off = g_code_len }
+    rv_patch_j(g_rv_jmain, main_off, 0)
+    rv_jal(0, 0) # safe bare-metal halt loop (j .)
+    # Patch user function calls
+    for ci in 0..g_rv_cr_cnt {
+        pos = rv_cr.pos[ci]; rv_to = -1
+        for fi in 0..g_rv_fn_cnt {
+            if rv_eq(rv_fn.s[fi], rv_fn.l[fi], rv_cr.s[ci], rv_cr.l[ci]) == 1 { rv_to = rv_fn.off[fi] }
+        }
+        if rv_to < 0 { rv_err("undefined function call in --rv32") }
+        rv_patch_j(pos, rv_to, 1)
+    }
+    # Pack ESP32-C3 0xE9 firmware image into elf[] buffer
+    g_elf_len = 0
+    # 8B common header: E9, 1 seg, DIO(2), 4MB/40MHz(0x20), entry=0x40380000
+    elf_u8(0xE9); elf_u8(1); elf_u8(2); elf_u8(0x20); elf_u32(RV_IRAM_BASE)
+    # 16B extended header: wp=0xEE, drv=0, chip_id=5 (ESP32-C3), max_rev=0xFFFF, hash=0
+    elf_u8(0xEE); rv_zeros(3); elf_u8(5); elf_u8(0); elf_u8(0); elf_u8(0); elf_u8(0); elf_u8(0xFF); elf_u8(0xFF); rv_zeros(5)
+    # 8B segment header: IRAM_BASE, code_len (aligned to 4)
+    elf_u32(RV_IRAM_BASE); elf_u32(g_code_len)
+    ck = 0xEF
+    for i in 0..g_code_len { b = code[i] & 0xFF; elf_u8(b); ck = ck ^ b }
+    loop ((g_elf_len + 1) & 15) != 0 { elf_u8(0) }
+    elf_u8(ck)
+    fd = file_open(out_p, "w")
+    if fd < 0 { rv_err("cannot open output firmware file") }
+    file_write_buf(fd, elf, g_elf_len)
+    file_close(fd)
+}

@@ -286,9 +286,9 @@ check_e2e table_simd.core   24
 check_e2e table_soa.core    24
 check_e2e vars_complex.core  7
 
-echo "[14/22] strata test --all (87 files, X/Y tests passed, deduplicated union cov, 0 untested std, gui_test) + --full + @tag/@skip/--filter"
+echo "[14/22] strata test --all (86 files, X/Y tests passed, deduplicated union cov, 0 untested std, gui_test) + --full + @tag/@skip/--filter"
 COV_ALL_OUT="$(cd "$ROOT" && $CLEAN_ENV "$STRATA" test --coverage --all)"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "Summary: 87 passed, 0 failed (87 files, 228/228 tests passed, 3 skipped)"
+printf '%s\n' "$COV_ALL_OUT" | grep -q "Summary: 86 passed, 0 failed (86 files, 225/225 tests passed, 3 skipped)"
 printf '%s\n' "$COV_ALL_OUT" | grep -Eq "Coverage: [0-9]+/[0-9]+ lines \([789]"
 printf '%s\n' "$COV_ALL_OUT" | grep -Eq "Branches: [456]"
 printf '%s\n' "$COV_ALL_OUT" | grep -q "Untested std modules (0)"
@@ -321,9 +321,9 @@ printf 'test "only" {\n  assert(1 == 1)\n}\n' > "$TMP/no_fn.core"
 $CLEAN_ENV "$STRATA" test --coverage --json "$TMP/no_fn.core" | grep -q '"percent":null'
 $CLEAN_ENV "$STRATA" test --coverage "$TMP/no_fn.core" | grep -q '0/0 lines (n/a)'
 FULL_ALL_J="$(cd "$ROOT" && $CLEAN_ENV "$STRATA" test --full --all --json)"
-printf '%s\n' "$FULL_ALL_J" | grep -q '"passed":87,"failed":0,"tests":{"total":231,"passed":228,"failed":0,"skipped":3}'
+printf '%s\n' "$FULL_ALL_J" | grep -q '"passed":86,"failed":0,"tests":{"total":228,"passed":225,"failed":0,"skipped":3}'
 printf '%s\n' "$FULL_ALL_J" | grep -q '"untested_std":{"count":0,"files":\[\]}'
-printf '%s\n' "$FULL_ALL_J" | grep -q '"mutations":{"tested":217,"killed":210,"survived":7,"timeouts":0,"percent":96.7,"configured_files":30,"unconfigured_files":57}'
+printf '%s\n' "$FULL_ALL_J" | grep -q '"mutations":{"tested":217,"killed":210,"survived":7,"timeouts":0,"percent":96.7,"configured_files":30,"unconfigured_files":56}'
 mkdir -p "$TMP/proj2/src" "$TMP/proj2/tests"
 printf 'test "u" {\n  assert(1 == 1)\n}\n' > "$TMP/proj2/src/a.core"
 printf 'test "i" {\n  assert(2 == 2)\n}\n' > "$TMP/proj2/tests/b.core"
@@ -1555,15 +1555,21 @@ printf '%s' "$MCP_OUT" | grep -q '"isError":false'
 printf '%s' "$MCP_OUT" | grep -q 'invalid or unsafe'
 printf '%s' "$MCP_OUT" | grep -q 'strata_build disabled'
 
-echo "[28/28] ESP32 Option B C99 transpiler + host-sim + Golden Rules gate"
-"$ROOT/build/strata" check "$ROOT/examples/esp32/blink_sensor/app.core" >/dev/null
-"$ROOT/build/strata" build --target esp32-c3 "$ROOT/examples/esp32/blink_sensor/app.core" -o "$TMP/esp_c3.c"
-grep -q "STRATA_ESP32_CHIP_ESP32C3" "$TMP/esp_c3.c"
-"$ROOT/scripts/esp32_build.sh" host-test "$ROOT/examples/esp32/blink_sensor/app.core" esp32c3 | grep -q "tick=3 mv=1148 duty=88 state=1"
-printf 'import std.wayland\nprint("x")\n' > "$TMP/esp_bad.core"
-if "$ROOT/build/strata-esp32" "$TMP/esp_bad.core" "$TMP/esp_bad.c" 2>/dev/null; then
-    echo "FAIL: strata-esp32 accepted OS-only std.wayland" >&2; exit 1
-fi
+# Zero-Python native smoke check for bare-metal RV32IM ESP32-C3 0xE9 image
+"$STRATA" build --target esp32-c3 "$ROOT/examples/esp32_c3/blink.core" -o "$TMP/esp32c3_blink.bin"
+"$STRATAC" --rv32 "$ROOT/examples/esp32_c3/blink.core" "$TMP/esp32c3_blink2.bin"
+cmp "$TMP/esp32c3_blink.bin" "$TMP/esp32c3_blink2.bin"
+[ "$(od -An -tx1 -N1 "$TMP/esp32c3_blink.bin" | tr -d ' \n')" = "e9" ]
+[ "$(od -An -tx1 -j12 -N2 "$TMP/esp32c3_blink.bin" | tr -d ' \n')" = "0500" ]
+[ "$(od -An -tx1 -j4 -N4 "$TMP/esp32c3_blink.bin" | tr -d ' \n')" = "00003840" ]
+[ "$(( $(wc -c < "$TMP/esp32c3_blink.bin") % 16 ))" -eq 0 ]
+printf 'import std.io\n' > "$TMP/rv_bad_imp.core"
+! "$STRATAC" --rv32 "$TMP/rv_bad_imp.core" "$TMP/rv_bad.bin" 2>&1 | grep -q 'OK'
+"$STRATAC" --rv32 "$TMP/rv_bad_imp.core" "$TMP/rv_bad.bin" 2>&1 | grep -q 'not supported'
+printf 'x = 3.14\n' > "$TMP/rv_bad_fp.core"
+"$STRATAC" --rv32 "$TMP/rv_bad_fp.core" "$TMP/rv_bad.bin" 2>&1 | grep -q 'float'
+
+echo "[28/28] Golden Rules gate (scripts/check_golden.sh)"
 "$ROOT/scripts/check_golden.sh"
 
 echo "PASS: all 28 zero-Python native test groups succeeded!"
