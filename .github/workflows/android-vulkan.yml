@@ -94,9 +94,16 @@ jobs:
           done
 
       - name: Run std.vulkan tests on Lavapipe software ICD
-        env:
-          VK_ICD_FILENAMES: /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
         run: |
+          LVP_ICD="$(find /usr/share/vulkan/icd.d /etc/vulkan/icd.d -maxdepth 1 -name 'lvp_icd*.json' 2>/dev/null | head -n 1)"
+          if [ -z "$LVP_ICD" ]; then
+            echo "ERROR: Lavapipe ICD manifest (lvp_icd*.json) not found. Available ICDs:" >&2
+            ls -la /usr/share/vulkan/icd.d /etc/vulkan/icd.d 2>/dev/null || true
+            exit 1
+          fi
+          echo "Using Lavapipe ICD: $LVP_ICD"
+          export VK_ICD_FILENAMES="$LVP_ICD"
+          export VK_DRIVER_FILES="$LVP_ICD"
           vulkaninfo --summary || true
           ./build/strata test --vulkan tests/std/test_vulkan.core | tee dist/spv/vulkan_test.log
           ! grep -q "SKIP vulkan runtime unavailable" dist/spv/vulkan_test.log
