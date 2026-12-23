@@ -745,32 +745,18 @@ fn compile_arm64_and_write(out_p: []u8) {
 }
 
 fn report_err_span(msg: []u8, tidx: i64, s: i64, l: i64) {
-    if g_emit_suef == 0 {
-        diag_begin(tidx)
-        file_write(2, msg)
-        file_write(2, " '")
-        diag_span(s, l)
-        file_write(2, "'\n")
-        diag_end()
-    } else if g_err_cnt == 0 {
-        diag_compute_loc(tok.start[tidx])
-        g_diag_first_line = g_dl_line
-        g_diag_first_col = g_dl_col
-    }
-    g_err_cnt += 1
+    dm_clear()
+    dh_clear()
+    dc_set("E2003")
+    dm_str(msg)
+    dm_str(" '")
+    dm_span(s, l)
+    dm_ch(39)
+    diag_emit_cur(tidx)
 }
 
 fn report_unres_call(ns: i64, nl: i64) {
-    diag_compute_loc(ns)
-    if g_emit_suef == 0 {
-        file_write(2, "error: undefined function '")
-        diag_span(ns, nl)
-        file_write(2, "'\n")
-    } else if g_err_cnt == 0 {
-        g_diag_first_line = g_dl_line
-        g_diag_first_col = g_dl_col
-    }
-    g_err_cnt += 1
+    diag_unres_call(ns, nl, 0)
 }
 
 lex_all()
@@ -796,25 +782,8 @@ if g_err_cnt == 0 {
     check_thread_globals_heuristic()
 }
 if g_err_cnt > 0 {
-    if g_check_mode == 1 and g_emit_suef == 1 {
-        modbuf[0] = 123
-        modbuf[1] = 10
-        file_write_buf(1, modbuf, 2)
-        print("  \"schema_version\": \"1.0\",")
-        print("  \"ok\": false,")
-        print("  \"success\": false,")
-        print("  \"command\": \"check\",")
-        print("  \"compiler\": \"stratac-stage2\",")
-        if g_diag_first_line > 0 {
-            dfl = g_diag_first_line
-            dfc = g_diag_first_col
-            print("  \"line\": {dfl},")
-            print("  \"col\": {dfc},")
-        }
-        print("  \"error\": \"compile error\"")
-        modbuf[0] = 125
-        modbuf[1] = 10
-        file_write_buf(1, modbuf, 2)
+    if g_emit_suef == 1 {
+        diag_emit_json_err()
     }
     exit(1)
 }

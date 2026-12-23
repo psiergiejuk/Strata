@@ -1,4 +1,4 @@
-# STRATA Tools & Observability Reference (`0.8.0`)
+# STRATA Tools & Observability Reference (`0.9.0`)
 
 Complete reference for all **31** native zero-Python CLI commands (plus `project` alias), the **Flight Recorder (`std.log` + `strata log`)**, **DevSystem & Process Control Center (`strata dev`)**, **`strata test`**, **`strata xray` / `ir`**, **`strata verify`**, **`strata fuzz`**, **`strata mutate`**, and **`strata debug`**.
 
@@ -220,7 +220,7 @@ Targets (`--target`): `linux-x86_64` | `windows-x86_64` | `universal-x86_64` | `
 
 ---
 
-## 9. Known Minor CLI Help Discrepancies (`0.8.0`)
+## 9. Known Minor CLI Help Discrepancies (`0.9.0`)
 
 - `strata --help` prints `repl (JIT v2: ...)` even though the compiler ships **REPL v3**.
 - `strata dev --help` exits with `error: unknown command or missing source file` instead of usage; run **`strata dev api`** to list endpoints.
