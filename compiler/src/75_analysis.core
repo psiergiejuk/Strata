@@ -1,0 +1,360 @@
+# compiler/src/75_analysis.core
+# Etap B static analyses & X-Ray Memory Layout Report (zero Core syntax impact):
+#   - record_tbl_vec(tid)               per-table AVX2 vectorization hit counter
+#   - check_thread_spawn_arena(...)     2B: reject passing Arena handle to thread_spawn
+#   - check_arena_lifetime_pass()       2A: detect arena use after arena.destroy(a)
+#   - check_thread_globals_heuristic()  2C: warn on direct global buf/table writes from spawned fn
+#   - xray_emit_memory_layout_json()    X-Ray JSON "memory_layout" + "buffers_layout"
+#   - xray_emit_memory_layout_text()    X-Ray human MEMORY LAYOUT REPORT
+
+fn record_tbl_vec(tid: i64) {
+    if tid >= 0 and tid < 256 {
+        tbl_vec.hits[tid] = tbl_vec.hits[tid] + 1
+    }
+}
+
+fn _an_write_u64(fd: i64, val: i64) {
+    v = val
+    if v < 0 { v = 0 }
+    if v == 0 {
+        modbuf[0] = 48
+        file_write_buf(fd, modbuf, 1)
+        return
+    }
+    n = 0
+    q = v
+    loop q > 0 {
+        d = q - (q / 10) * 10
+        modbuf[23 - n] = 48 + d
+        n += 1
+        q = q / 10
+    }
+    for k in 0..n { modbuf[k] = modbuf[24 - n + k] }
+    file_write_buf(fd, modbuf, n)
+}
+
+fn _an_write_span_esc(fd: i64, s: i64, l: i64) {
+    cap = l
+    if cap > 128 { cap = 128 }
+    p = 0
+    for i in 0..cap {
+        c = src[s + i]
+        if c == 34 or c == 92 {
+            modbuf[p] = 92
+            p += 1
+        }
+        if c >= 32 and c < 127 and p < 250 {
+            modbuf[p] = c
+            p += 1
+        }
+    }
+    file_write_buf(fd, modbuf, p)
+}
+
+fn _an_is_arena_ntype(nt_p1: i64) -> i64 {
+    if nt_p1 <= 0 or nt_p1 > g_ntype_cnt { return 0 }
+    id = nt_p1 - 1
+    if tok_is(ntypes.name_s[id], ntypes.name_l[id], "Arena") == 1 { return 1 }
+    return 0
+}
+
+fn check_thread_spawn_arena(fn_s: i64, fn_l: i64, arg_tok: i64) {
+    if g_spawn_cnt < 64 {
+        sc = g_spawn_cnt
+        spawn_sites.fn_s[sc] = fn_s
+        spawn_sites.fn_l[sc] = fn_l
+        spawn_sites.tok_idx[sc] = arg_tok
+        spawn_sites.mod_id[sc] = g_cur_mod
+        g_spawn_cnt = sc + 1
+    }
+    # 2B: reject passing an Arena handle variable directly to thread_spawn(fn, a)
+    if tok.kind[arg_tok] == 1 and tok.kind[arg_tok + 1] == 5 {
+        vs = tok.start[arg_tok]
+        vl = tok.length[arg_tok]
+        sl = find_var_slot(vs, vl)
+        if sl > 0 {
+            vi = g_var_base + sl - 1
+            if _an_is_arena_ntype(vars.nt_p1[vi]) == 1 {
+                report_err_span("cannot pass unsynchronized Arena handle to thread_spawn", arg_tok, vs, vl)
+            }
+        }
+    }
+}
+
+fn _an_find_tracked(cnt: i64, s: i64, l: i64) -> i64 {
+    for i in 0..cnt {
+        if spans_eq(arena_track.start[i], arena_track.length[i], s, l) == 1 { return i }
+    }
+    return -1
+}
+
+fn _an_is_arena_new(idx: i64) -> i64 {
+    # Matches: arena.new(
+    if tok.kind[idx] == 1 and tok.kind[idx + 1] == 29 and tok.kind[idx + 2] == 1 and tok.kind[idx + 3] == 4 {
+        if tok_is(tok.start[idx], tok.length[idx], "arena") == 1 and tok_is(tok.start[idx + 2], tok.length[idx + 2], "new") == 1 {
+            return 1
+        }
+    }
+    return 0
+}
+
+fn _an_is_arena_destroy(idx: i64) -> i64 {
+    # Matches: arena.destroy(ident)
+    if tok.kind[idx] == 1 and tok.kind[idx + 1] == 29 and tok.kind[idx + 2] == 1 and tok.kind[idx + 3] == 4 and tok.kind[idx + 4] == 1 and tok.kind[idx + 5] == 5 {
+        if tok_is(tok.start[idx], tok.length[idx], "arena") == 1 and tok_is(tok.start[idx + 2], tok.length[idx + 2], "destroy") == 1 {
+            return 1
+        }
+    }
+    return 0
+}
+
+fn _an_is_arena_valid_check(idx: i64) -> i64 {
+    # Matches: arena.is_valid(ident)
+    if idx >= 4 and tok.kind[idx - 4] == 1 and tok.kind[idx - 3] == 29 and tok.kind[idx - 2] == 1 and tok.kind[idx - 1] == 4 {
+        if tok_is(tok.start[idx - 4], tok.length[idx - 4], "arena") == 1 and tok_is(tok.start[idx - 2], tok.length[idx - 2], "is_valid") == 1 {
+            return 1
+        }
+    }
+    return 0
+}
+
+fn _an_scan_arena_range(t_start: i64, t_end: i64) {
+    cnt = 0
+    bd = 0
+    i = t_start
+    loop i < t_end {
+        k = tok.kind[i]
+        if k == 13 { bd += 1; i += 1; continue }
+        if k == 14 {
+            # Leaving a block clears destroy markers recorded inside inner branches
+            bd -= 1
+            if bd < 0 { bd = 0 }
+            for ti in 0..cnt {
+                if arena_track.destroyed[ti] == 1 and arena_track.destroy_bd[ti] > bd {
+                    arena_track.destroyed[ti] = 0
+                }
+            }
+            i += 1
+            continue
+        }
+        # Assignment: a = arena.new(...)
+        if k == 1 and tok.kind[i + 1] == 6 and _an_is_arena_new(i + 2) == 1 {
+            vs = tok.start[i]
+            vl = tok.length[i]
+            ti = _an_find_tracked(cnt, vs, vl)
+            if ti < 0 {
+                if cnt < 64 {
+                    ti = cnt
+                    arena_track.start[ti] = vs
+                    arena_track.length[ti] = vl
+                    cnt += 1
+                }
+            }
+            if ti >= 0 {
+                arena_track.destroyed[ti] = 0
+                arena_track.destroy_bd[ti] = 0
+            }
+            i += 6
+            continue
+        }
+        # Reassignment of tracked arena var resets destroyed state
+        if k == 1 and tok.kind[i + 1] == 6 and cnt > 0 {
+            ti = _an_find_tracked(cnt, tok.start[i], tok.length[i])
+            if ti >= 0 {
+                arena_track.destroyed[ti] = 0
+                arena_track.destroy_bd[ti] = 0
+                i += 2
+                continue
+            }
+        }
+        # arena.destroy(a)
+        if _an_is_arena_destroy(i) == 1 {
+            as_ = tok.start[i + 4]
+            al_ = tok.length[i + 4]
+            ti = _an_find_tracked(cnt, as_, al_)
+            if ti >= 0 {
+                if arena_track.destroyed[ti] == 1 and arena_track.destroy_bd[ti] <= bd {
+                    report_err_span("double destroy of arena handle", i + 4, as_, al_)
+                }
+                arena_track.destroyed[ti] = 1
+                arena_track.destroy_bd[ti] = bd
+            }
+            i += 6
+            continue
+        }
+        # Use of a tracked arena var after destroy at dominating brace depth
+        if k == 1 and cnt > 0 {
+            ti = _an_find_tracked(cnt, tok.start[i], tok.length[i])
+            if ti >= 0 and arena_track.destroyed[ti] == 1 and arena_track.destroy_bd[ti] <= bd {
+                is_field_rhs = 0
+                if i > t_start and tok.kind[i - 1] == 29 { is_field_rhs = 1 }
+                if is_field_rhs == 0 and _an_is_arena_valid_check(i) == 0 {
+                    report_err_span("use of arena handle after arena.destroy()", i, tok.start[i], tok.length[i])
+                    arena_track.destroyed[ti] = 0
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+fn check_arena_lifetime_pass() {
+    # 2A: scan every compiled function body for arena use-after-destroy & double-destroy
+    for f in 0..g_fn_cnt {
+        ts = fns.tok_start[f]
+        te = fns.tok_end[f]
+        if te > ts and te <= g_tok_cnt {
+            _an_scan_arena_range(ts, te)
+        }
+    }
+}
+
+fn _an_warn_global_write(fid: i64, fn_s: i64, fn_l: i64) {
+    ts = fns.tok_start[fid]
+    te = fns.tok_end[fid]
+    if te <= ts or te > g_tok_cnt { return }
+    i = ts
+    loop i + 4 < te {
+        if tok.kind[i] == 1 {
+            ns = tok.start[i]
+            nl = tok.length[i]
+            # Global buf write: b[...] = ...
+            if tok.kind[i + 1] == 30 and find_buf_idx(ns, nl) >= 0 {
+                j = i + 2
+                dep = 1
+                loop j < te and dep > 0 {
+                    if tok.kind[j] == 30 { dep += 1 }
+                    if tok.kind[j] == 31 { dep -= 1 }
+                    j += 1
+                }
+                if j < te and tok.kind[j] == 6 {
+                    file_write(2, "warning: [thread-race heuristic] spawned function '")
+                    diag_span(fn_s, fn_l)
+                    file_write(2, "' writes to global buffer '")
+                    diag_span(ns, nl)
+                    file_write(2, "' (heuristic, not a data-race proof)\n")
+                    return
+                }
+            }
+            # Global table write: t.col[...] = ...
+            if tok.kind[i + 1] == 29 and tok.kind[i + 2] == 1 and tok.kind[i + 3] == 30 and find_tbl_idx(ns, nl) >= 0 {
+                j = i + 4
+                dep = 1
+                loop j < te and dep > 0 {
+                    if tok.kind[j] == 30 { dep += 1 }
+                    if tok.kind[j] == 31 { dep -= 1 }
+                    j += 1
+                }
+                if j < te and tok.kind[j] == 6 {
+                    file_write(2, "warning: [thread-race heuristic] spawned function '")
+                    diag_span(fn_s, fn_l)
+                    file_write(2, "' writes to global table '")
+                    diag_span(ns, nl)
+                    file_write(2, "' (heuristic, not a data-race proof)\n")
+                    return
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+fn check_thread_globals_heuristic() {
+    if g_spawn_cnt == 0 { return }
+    for si in 0..g_spawn_cnt {
+        sp_s = spawn_sites.fn_s[si]
+        sp_l = spawn_sites.fn_l[si]
+        sm = spawn_sites.mod_id[si]
+        for f in 0..g_fn_cnt {
+            if fns.owner_sid_p1[f] == 0 and fns.mod_id[f] == sm and spans_eq(fns.start[f], fns.length[f], sp_s, sp_l) == 1 {
+                _an_warn_global_write(f, sp_s, sp_l)
+                break
+            }
+        }
+    }
+}
+
+fn xray_emit_memory_layout_json() {
+    file_write(1, "  \"memory_layout\": [")
+    for tid in 0..g_tbl_cnt {
+        if tid > 0 { file_write(1, ", ") }
+        rows = tbls.rows[tid]
+        cb = tbls.col_base[tid]
+        cc = tbls.col_count[tid]
+        tot_b = cc * rows * 8
+        vh = tbl_vec.hits[tid]
+        file_write(1, "{\"table\": \"")
+        _an_write_span_esc(1, tbls.start[tid], tbls.length[tid])
+        file_write(1, "\", \"layout\": \"SoA\", \"rows\": ")
+        _an_write_u64(1, rows)
+        file_write(1, ", \"alignment\": 64, \"cache_line\": 64, \"total_bytes\": ")
+        _an_write_u64(1, tot_b)
+        file_write(1, ", \"simd_eligible\": ")
+        if rows >= 4 { file_write(1, "true") } else { file_write(1, "false") }
+        file_write(1, ", \"vectorized\": ")
+        if vh > 0 { file_write(1, "true") } else { file_write(1, "false") }
+        file_write(1, ", \"simd_loops\": ")
+        _an_write_u64(1, vh)
+        file_write(1, ", \"columns\": [")
+        for ci in 0..cc {
+            if ci > 0 { file_write(1, ", ") }
+            file_write(1, "{\"name\": \"")
+            _an_write_span_esc(1, tcols.start[cb + ci], tcols.length[cb + ci])
+            file_write(1, "\", \"offset\": ")
+            _an_write_u64(1, tcols.col_off[cb + ci])
+            file_write(1, ", \"stride\": 8, \"size\": ")
+            _an_write_u64(1, rows * 8)
+            file_write(1, "}")
+        }
+        file_write(1, "]}")
+    }
+    file_write(1, "],\n")
+    file_write(1, "  \"buffers_layout\": [")
+    for bid in 0..g_buf_cnt {
+        if bid > 0 { file_write(1, ", ") }
+        file_write(1, "{\"name\": \"")
+        _an_write_span_esc(1, bufs.start[bid], bufs.length[bid])
+        file_write(1, "\", \"size\": ")
+        _an_write_u64(1, bufs.size[bid])
+        file_write(1, "}")
+    }
+    file_write(1, "],\n")
+}
+
+fn xray_emit_memory_layout_text() {
+    if g_tbl_cnt == 0 and g_buf_cnt == 0 { return }
+    print("MEMORY LAYOUT REPORT")
+    for tid in 0..g_tbl_cnt {
+        rows = tbls.rows[tid]
+        cb = tbls.col_base[tid]
+        cc = tbls.col_count[tid]
+        vh = tbl_vec.hits[tid]
+        file_write(1, "Table: ")
+        _an_write_span_esc(1, tbls.start[tid], tbls.length[tid])
+        file_write(1, " (Layout: SoA, Rows: ")
+        _an_write_u64(1, rows)
+        file_write(1, ", Alignment: 64, Cache line: 64 bytes, Total: ")
+        _an_write_u64(1, cc * rows * 8)
+        file_write(1, " bytes)\n")
+        for ci in 0..cc {
+            file_write(1, "  ")
+            _an_write_span_esc(1, tcols.start[cb + ci], tcols.length[cb + ci])
+            file_write(1, ": offset=")
+            _an_write_u64(1, tcols.col_off[cb + ci])
+            file_write(1, " stride=8 size=")
+            _an_write_u64(1, rows * 8)
+            file_write(1, "\n")
+        }
+        file_write(1, "  SIMD: AVX2=")
+        if rows >= 4 { file_write(1, "eligible") } else { file_write(1, "ineligible") }
+        file_write(1, ", Vectorized=")
+        if vh > 0 { file_write(1, "yes (") ; _an_write_u64(1, vh) ; file_write(1, ")\n") } else { file_write(1, "no\n") }
+    }
+    for bid in 0..g_buf_cnt {
+        file_write(1, "Buffer: ")
+        _an_write_span_esc(1, bufs.start[bid], bufs.length[bid])
+        file_write(1, " (size=")
+        _an_write_u64(1, bufs.size[bid])
+        file_write(1, " bytes)\n")
+    }
+}

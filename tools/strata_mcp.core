@@ -1,0 +1,372 @@
+//! STRATA Native MCP Server (zero-Python, zero-libc, JSON-RPC 2.0 over stdio).
+//! Thin permission-controlled adapter over the existing STRATA JSON Protocol.
+//!
+//! Usage: strata-mcp [--allow-build] [path/to/strata]
+
+import std.atomic
+import std.string
+import std.sys
+import strata_common
+
+buf _in_buf[65536]
+buf _sub_out[32768]
+buf _strata_bin[512]
+buf _exe_path[512]
+buf _file_buf[512]
+buf _out_buf[512]
+buf _tmp_str[512]
+buf _argv_arr[80]
+buf _pipe_fds[16]
+buf _status_buf[16]
+buf _id_buf[64]
+var _allow_build: i64
+var _id_len: i64
+var _id_is_str: i64
+var _sub_len: i64
+var _sub_rc: i64
+var _envp_ptr: i64
+
+@no_alloc
+fn _rd_cstr_to(dst_ptr: i64, src_ptr: i64, cap: i64) -> i64 {
+    n = 0
+    loop n < cap - 1 {
+        c = strata_common.rd_u8(src_ptr + n)
+        if c == 0 { break }
+        strata_common.wr_u8(dst_ptr + n, c)
+        n += 1
+    }
+    strata_common.wr_u8(dst_ptr + n, 0)
+    return n
+}
+
+@no_alloc
+fn _init_args() {
+    argv = __sys_argv_ptr()
+    argc = 0
+    loop atomic.load(argv + argc * 8) != 0 { argc += 1 }
+    _envp_ptr = argv + (argc + 1) * 8
+    bin_override = 0
+    ai = 1
+    loop ai < 16 {
+        ap = atomic.load(argv + ai * 8)
+        if ap == 0 { break }
+        if strata_common.cstr_eq(ap, "--allow-build") == 1 {
+            _allow_build = 1
+        } else {
+            bin_override = ap
+        }
+        ai += 1
+    }
+    bp = sys.slice_ptr(_strata_bin[0..512])
+    if bin_override != 0 {
+        _rd_cstr_to(bp, bin_override, 512)
+        return
+    }
+    exep = sys.slice_ptr(_exe_path[0..512])
+    pr = "/proc/self/exe"
+    n = sys.readlink(sys.slice_ptr(pr), exep, 510)
+    if n > 0 {
+        sl = -1
+        for i in 0..n {
+            if _exe_path[i] == 47 { sl = i }
+        }
+        if sl >= 0 and sl + 8 < 512 {
+            for i in 0..(sl + 1) { _strata_bin[i] = _exe_path[i] }
+            nm = "strata"
+            for i in 0..nm.len { _strata_bin[sl + 1 + i] = nm[i] }
+            _strata_bin[sl + 1 + nm.len] = 0
+            if sys.access(bp, 1) == 0 { return }
+        }
+    }
+    fb = "./build/strata"
+    for i in 0..fb.len { _strata_bin[i] = fb[i] }
+    _strata_bin[fb.len] = 0
+}
+
+@no_alloc
+fn _safe_path(ptr: i64, n: i64) -> i64 {
+    if n <= 0 or n >= 500 { return 0 }
+    for i in 0..n {
+        c = strata_common.rd_u8(ptr + i)
+        if c < 32 or c == 127 { return 0 }
+        if c == 46 and i + 1 < n and strata_common.rd_u8(ptr + i + 1) == 46 {
+            prev_ok = 0
+            if i == 0 or strata_common.rd_u8(ptr + i - 1) == 47 { prev_ok = 1 }
+            next_ok = 0
+            if i + 2 == n or strata_common.rd_u8(ptr + i + 2) == 47 { next_ok = 1 }
+            if prev_ok == 1 and next_ok == 1 { return 0 }
+        }
+    }
+    return 1
+}
+
+@no_alloc
+fn _find_key(base: i64, start: i64, end: i64, key: []u8) -> i64 {
+    i = start
+    kl = key.len
+    loop i + kl + 2 < end {
+        if strata_common.rd_u8(base + i) == 34 {
+            m = 1
+            for j in 0..kl {
+                if strata_common.rd_u8(base + i + 1 + j) != key[j] { m = 0; break }
+            }
+            if m == 1 and strata_common.rd_u8(base + i + 1 + kl) == 34 {
+                p = i + 2 + kl
+                loop p < end and (strata_common.rd_u8(base + p) == 32 or strata_common.rd_u8(base + p) == 9 or strata_common.rd_u8(base + p) == 10 or strata_common.rd_u8(base + p) == 13) { p += 1 }
+                if p < end and strata_common.rd_u8(base + p) == 58 {
+                    p += 1
+                    loop p < end and (strata_common.rd_u8(base + p) == 32 or strata_common.rd_u8(base + p) == 9) { p += 1 }
+                    return p
+                }
+            }
+        }
+        i += 1
+    }
+    return -1
+}
+
+@no_alloc
+fn _read_json_str(base: i64, pos: i64, end: i64, dst: i64, cap: i64) -> i64 {
+    if pos < 0 or pos >= end or strata_common.rd_u8(base + pos) != 34 { return -1 }
+    p = pos + 1
+    n = 0
+    loop p < end {
+        c = strata_common.rd_u8(base + p)
+        if c == 34 { break }
+        if c == 92 and p + 1 < end {
+            p += 1
+            e = strata_common.rd_u8(base + p)
+            if e == 110 { c = 10 }
+            else if e == 114 { c = 13 }
+            else if e == 116 { c = 9 }
+            else { c = e }
+        }
+        if n < cap - 1 {
+            strata_common.wr_u8(dst + n, c)
+            n += 1
+        }
+        p += 1
+    }
+    strata_common.wr_u8(dst + n, 0)
+    return n
+}
+
+@no_alloc
+fn _extract_id(base: i64, end: i64) -> i64 {
+    _id_len = 0
+    _id_is_str = 0
+    p = _find_key(base, 0, end, "id")
+    if p < 0 { return 0 }
+    if strata_common.rd_u8(base + p) == 34 {
+        _id_is_str = 1
+        _id_len = _read_json_str(base, p, end, sys.slice_ptr(_id_buf[0..64]), 64)
+        return 1
+    }
+    n = 0
+    loop p < end and n < 30 {
+        c = strata_common.rd_u8(base + p)
+        if (c >= 48 and c <= 57) or c == 45 {
+            _id_buf[n] = c; n += 1; p += 1
+        } else { break }
+    }
+    _id_len = n
+    if n > 0 { return 1 }
+    return 0
+}
+
+@no_alloc
+fn _emit_id() {
+    strata_common.j_str("\"id\":")
+    if _id_len == 0 { strata_common.j_str("null") }
+    else if _id_is_str == 1 {
+        strata_common.j_ch(34)
+        for i in 0.._id_len { strata_common.j_ch_escaped(_id_buf[i]) }
+        strata_common.j_ch(34)
+    } else {
+        for i in 0.._id_len { strata_common.j_ch(_id_buf[i]) }
+    }
+}
+
+@no_alloc
+fn _read_line() -> i64 {
+    n = 0
+    b = _status_buf[0..1]
+    bp = sys.slice_ptr(b)
+    loop n < 65530 {
+        r = sys.read(0, bp, 1)
+        if r <= 0 {
+            if n == 0 { return -1 }
+            break
+        }
+        c = _status_buf[0]
+        if c == 10 { break }
+        if c != 13 { _in_buf[n] = c; n += 1 }
+    }
+    _in_buf[n] = 0
+    return n
+}
+
+@no_alloc
+fn _run_strata(cmd: []u8, mode: i64, fptr: i64, optr: i64) -> i64 {
+    pfds = sys.slice_ptr(_pipe_fds[0..16])
+    if sys.pipe(pfds) < 0 { _sub_len = 0; _sub_rc = -1; return -1 }
+    rfd = atomic.load(pfds) & 0xFFFFFFFF
+    wfd = (atomic.load(pfds) >> 32) & 0xFFFFFFFF
+    pid = sys.fork()
+    if pid < 0 {
+        sys.close(rfd); sys.close(wfd)
+        _sub_len = 0; _sub_rc = -1; return -1
+    }
+    if pid == 0 {
+        sys.close(rfd)
+        sys.dup2(wfd, 1)
+        sys.dup2(wfd, 2)
+        sys.close(wfd)
+        av = sys.slice_ptr(_argv_arr[0..80])
+        fl = "--json"
+        oflag = "-o"
+        atomic.store(av, sys.slice_ptr(_strata_bin[0..512]))
+        atomic.store(av + 8, sys.slice_ptr(cmd))
+        if mode == 0 {
+            atomic.store(av + 16, 0)
+        } else if mode == 1 {
+            atomic.store(av + 16, sys.slice_ptr(fl))
+            atomic.store(av + 24, fptr)
+            atomic.store(av + 32, 0)
+        } else {
+            atomic.store(av + 16, sys.slice_ptr(fl))
+            atomic.store(av + 24, fptr)
+            atomic.store(av + 32, sys.slice_ptr(oflag))
+            atomic.store(av + 40, optr)
+            atomic.store(av + 48, 0)
+        }
+        sys.execve(sys.slice_ptr(_strata_bin[0..512]), av, _envp_ptr)
+        exit(127)
+    }
+    sys.close(wfd)
+    op = sys.slice_ptr(_sub_out[0..32768])
+    got = 0
+    loop got < 32760 {
+        r = sys.read(rfd, op + got, 32760 - got)
+        if r <= 0 { break }
+        got += r
+    }
+    sys.close(rfd)
+    _sub_out[got] = 0
+    _sub_len = got
+    st = sys.slice_ptr(_status_buf[0..16])
+    atomic.store(st, 0)
+    sys.wait4(pid, st, 0, 0)
+    _sub_rc = strata_common.wait_rc(atomic.load(st))
+    return _sub_rc
+}
+
+@no_alloc
+fn _reply_tool_text(is_err: i64, msg_ptr: i64, msg_len: i64) {
+    strata_common.j_reset()
+    strata_common.j_str("{\"jsonrpc\":\"2.0\",")
+    _emit_id()
+    strata_common.j_str(",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"")
+    cap = msg_len
+    if cap > 12000 { cap = 12000 }
+    for i in 0..cap { strata_common.j_ch_escaped(strata_common.rd_u8(msg_ptr + i)) }
+    strata_common.j_str("\"}],\"isError\":")
+    if is_err == 1 { strata_common.j_str("true") } else { strata_common.j_str("false") }
+    strata_common.j_str("}}\n")
+    strata_common.j_flush(1)
+}
+
+@no_alloc
+fn _reply_err(msg: []u8) {
+    _reply_tool_text(1, sys.slice_ptr(msg), msg.len)
+}
+
+_init_args()
+mp = sys.slice_ptr(_in_buf[0..65536])
+tp = sys.slice_ptr(_tmp_str[0..512])
+fp = sys.slice_ptr(_file_buf[0..512])
+op = sys.slice_ptr(_out_buf[0..512])
+
+loop 1 == 1 {
+    mlen = _read_line()
+    if mlen < 0 { break }
+    if mlen == 0 { continue }
+    has_id = _extract_id(mp, mlen)
+    mpos = _find_key(mp, 0, mlen, "method")
+    if mpos < 0 { continue }
+    mn = _read_json_str(mp, mpos, mlen, tp, 128)
+    msl = _tmp_str[0..mn]
+    if string.eq(msl, "initialize") == 1 {
+        strata_common.j_reset()
+        strata_common.j_str("{\"jsonrpc\":\"2.0\",")
+        _emit_id()
+        strata_common.j_str(",\"result\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"strata-mcp\",\"version\":\"0.8.0\"}}}\n")
+        strata_common.j_flush(1)
+    } else if string.eq(msl, "tools/list") == 1 {
+        strata_common.j_reset()
+        strata_common.j_str("{\"jsonrpc\":\"2.0\",")
+        _emit_id()
+        strata_common.j_str(",\"result\":{\"tools\":[")
+        strata_common.j_str("{\"name\":\"strata_features\",\"description\":\"Return STRATA JSON feature manifest\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},")
+        strata_common.j_str("{\"name\":\"strata_check\",\"description\":\"Type-check a .core file via JSON Protocol\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"file\":{\"type\":\"string\"}},\"required\":[\"file\"]}},")
+        strata_common.j_str("{\"name\":\"strata_xray\",\"description\":\"Inspect lowering, memory layout, stack & SIMD via JSON Protocol\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"file\":{\"type\":\"string\"}},\"required\":[\"file\"]}},")
+        strata_common.j_str("{\"name\":\"strata_test\",\"description\":\"Run native tests in a .core file via JSON Protocol\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"file\":{\"type\":\"string\"}},\"required\":[\"file\"]}}")
+        if _allow_build == 1 {
+            strata_common.j_str(",{\"name\":\"strata_build\",\"description\":\"Compile a .core file to native binary (requires --allow-build)\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"file\":{\"type\":\"string\"},\"out\":{\"type\":\"string\"}},\"required\":[\"file\",\"out\"]}}")
+        }
+        strata_common.j_str("]}}\n")
+        strata_common.j_flush(1)
+    } else if string.eq(msl, "tools/call") == 1 {
+        apos = _find_key(mp, 0, mlen, "arguments")
+        if apos < 0 { apos = 0 }
+        npos = _find_key(mp, 0, mlen, "name")
+        nn = _read_json_str(mp, npos, mlen, tp, 128)
+        nsl = _tmp_str[0..nn]
+        if string.eq(nsl, "strata_features") == 1 {
+            rc = _run_strata("features", 0, 0, 0)
+            ie = 0
+            if rc != 0 { ie = 1 }
+            _reply_tool_text(ie, sys.slice_ptr(_sub_out[0..32768]), _sub_len)
+        } else if string.eq(nsl, "strata_check") == 1 or string.eq(nsl, "strata_xray") == 1 or string.eq(nsl, "strata_test") == 1 {
+            fpos = _find_key(mp, apos, mlen, "file")
+            fn_ = _read_json_str(mp, fpos, mlen, fp, 500)
+            if fn_ <= 0 or _safe_path(fp, fn_) == 0 or strata_common.cstr_ends_with(fp, ".core") == 0 {
+                _reply_err("invalid or unsafe .core file path")
+            } else {
+                rc = 1
+                if string.eq(nsl, "strata_check") == 1 { rc = _run_strata("check", 1, fp, 0) }
+                else if string.eq(nsl, "strata_xray") == 1 { rc = _run_strata("xray", 1, fp, 0) }
+                else { rc = _run_strata("test", 1, fp, 0) }
+                ie = 0
+                if rc != 0 { ie = 1 }
+                _reply_tool_text(ie, sys.slice_ptr(_sub_out[0..32768]), _sub_len)
+            }
+        } else if string.eq(nsl, "strata_build") == 1 {
+            if _allow_build == 0 {
+                _reply_err("strata_build disabled (start strata-mcp with --allow-build)")
+            } else {
+                fpos = _find_key(mp, apos, mlen, "file")
+                opos = _find_key(mp, apos, mlen, "out")
+                fn_ = _read_json_str(mp, fpos, mlen, fp, 500)
+                on_ = _read_json_str(mp, opos, mlen, op, 500)
+                if fn_ <= 0 or on_ <= 0 or _safe_path(fp, fn_) == 0 or _safe_path(op, on_) == 0 or strata_common.cstr_ends_with(fp, ".core") == 0 {
+                    _reply_err("invalid or unsafe file/out path")
+                } else {
+                    rc = _run_strata("build", 2, fp, op)
+                    ie = 0
+                    if rc != 0 { ie = 1 }
+                    _reply_tool_text(ie, sys.slice_ptr(_sub_out[0..32768]), _sub_len)
+                }
+            }
+        } else {
+            _reply_err("unknown tool")
+        }
+    } else if has_id == 1 {
+        strata_common.j_reset()
+        strata_common.j_str("{\"jsonrpc\":\"2.0\",")
+        _emit_id()
+        strata_common.j_str(",\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}\n")
+        strata_common.j_flush(1)
+    }
+}
+exit(0)

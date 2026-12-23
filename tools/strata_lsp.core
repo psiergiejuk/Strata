@@ -1,0 +1,564 @@
+//! STRATA Native LSP Server (zero-Python, zero-libc, JSON-RPC 2.0 over stdio).
+//! Thin adapter over the existing STRATA JSON Protocol (`strata check --json`, `strata xray --json`).
+//!
+//! Usage: strata-lsp [path/to/strata]
+
+import std.atomic
+import std.string
+import std.sys
+import strata_common
+
+buf _in_buf[65536]
+buf _hdr_buf[1024]
+buf _out_buf[32768]
+buf _sub_out[32768]
+buf _tmp_doc[65536]
+buf _path_buf[512]
+buf _strata_bin[512]
+buf _exe_path[512]
+buf _tmp_file[64]
+buf _argv_arr[64]
+buf _pipe_fds[16]
+buf _status_buf[16]
+buf _id_buf[64]
+buf _uri_buf[640]
+var _in_len: i64
+var _id_len: i64
+var _id_is_str: i64
+var _uri_len: i64
+var _path_len: i64
+var _strata_len: i64
+var _tmp_doc_len: i64
+var _sub_len: i64
+var _sub_rc: i64
+var _envp_ptr: i64
+
+@no_alloc
+fn _rd_cstr_to(dst_ptr: i64, src_ptr: i64, cap: i64) -> i64 {
+    n = 0
+    loop n < cap - 1 {
+        c = strata_common.rd_u8(src_ptr + n)
+        if c == 0 { break }
+        strata_common.wr_u8(dst_ptr + n, c)
+        n += 1
+    }
+    strata_common.wr_u8(dst_ptr + n, 0)
+    return n
+}
+
+@no_alloc
+fn _init_strata_bin() {
+    argv = __sys_argv_ptr()
+    argc = 0
+    loop atomic.load(argv + argc * 8) != 0 { argc += 1 }
+    _envp_ptr = argv + (argc + 1) * 8
+    a1 = atomic.load(argv + 8)
+    bp = sys.slice_ptr(_strata_bin[0..512])
+    if a1 != 0 {
+        _strata_len = _rd_cstr_to(bp, a1, 512)
+        return
+    }
+    # Derive <exe_dir>/strata via /proc/self/exe
+    exep = sys.slice_ptr(_exe_path[0..512])
+    pr = "/proc/self/exe"
+    n = sys.readlink(sys.slice_ptr(pr), exep, 510)
+    if n > 0 {
+        sl = -1
+        for i in 0..n {
+            if _exe_path[i] == 47 { sl = i }
+        }
+        if sl >= 0 and sl + 8 < 512 {
+            for i in 0..(sl + 1) { _strata_bin[i] = _exe_path[i] }
+            nm = "strata"
+            for i in 0..nm.len { _strata_bin[sl + 1 + i] = nm[i] }
+            _strata_bin[sl + 1 + nm.len] = 0
+            _strata_len = sl + 1 + nm.len
+            if sys.access(bp, 1) == 0 { return }
+        }
+    }
+    fb = "./build/strata"
+    for i in 0..fb.len { _strata_bin[i] = fb[i] }
+    _strata_bin[fb.len] = 0
+    _strata_len = fb.len
+}
+
+@no_alloc
+fn _safe_path(ptr: i64, n: i64) -> i64 {
+    if n <= 0 or n >= 500 { return 0 }
+    for i in 0..n {
+        c = strata_common.rd_u8(ptr + i)
+        if c < 32 or c == 127 { return 0 }
+        # Reject '..' segment
+        if c == 46 and i + 1 < n and strata_common.rd_u8(ptr + i + 1) == 46 {
+            prev_ok = 0
+            if i == 0 or strata_common.rd_u8(ptr + i - 1) == 47 { prev_ok = 1 }
+            next_ok = 0
+            if i + 2 == n or strata_common.rd_u8(ptr + i + 2) == 47 { next_ok = 1 }
+            if prev_ok == 1 and next_ok == 1 { return 0 }
+        }
+    }
+    return 1
+}
+
+@no_alloc
+fn _read_byte() -> i64 {
+    b = _status_buf[0..1]
+    r = sys.read(0, sys.slice_ptr(b), 1)
+    if r <= 0 { return -1 }
+    return _status_buf[0]
+}
+
+@no_alloc
+fn _read_lsp_msg() -> i64 {
+    clen = -1
+    loop 1 == 1 {
+        hl = 0
+        loop hl < 1020 {
+            ch = _read_byte()
+            if ch < 0 { return -1 }
+            if ch == 10 { break }
+            if ch != 13 {
+                _hdr_buf[hl] = ch
+                hl += 1
+            }
+        }
+        if hl == 0 { break }
+        if hl >= 15 {
+            k = "Content-Length:"
+            m = 1
+            for i in 0..15 {
+                c = _hdr_buf[i]
+                kc = k[i]
+                if c >= 65 and c <= 90 { c += 32 }
+                if kc >= 65 and kc <= 90 { kc += 32 }
+                if c != kc { m = 0; break }
+            }
+            if m == 1 {
+                v = 0
+                p = 15
+                loop p < hl and (_hdr_buf[p] == 32 or _hdr_buf[p] == 9) { p += 1 }
+                loop p < hl and _hdr_buf[p] >= 48 and _hdr_buf[p] <= 57 {
+                    v = v * 10 + (_hdr_buf[p] - 48)
+                    p += 1
+                }
+                clen = v
+            }
+        }
+    }
+    if clen <= 0 or clen >= 65535 { return 0 }
+    ip = sys.slice_ptr(_in_buf[0..65536])
+    got = 0
+    loop got < clen {
+        r = sys.read(0, ip + got, clen - got)
+        if r <= 0 { return -1 }
+        got += r
+    }
+    _in_buf[got] = 0
+    _in_len = got
+    return got
+}
+
+@no_alloc
+fn _find_key(base: i64, start: i64, end: i64, key: []u8) -> i64 {
+    # Returns index right after ':' following quoted key within [start, end), or -1.
+    i = start
+    kl = key.len
+    loop i + kl + 2 < end {
+        if strata_common.rd_u8(base + i) == 34 {
+            m = 1
+            for j in 0..kl {
+                if strata_common.rd_u8(base + i + 1 + j) != key[j] { m = 0; break }
+            }
+            if m == 1 and strata_common.rd_u8(base + i + 1 + kl) == 34 {
+                p = i + 2 + kl
+                loop p < end and (strata_common.rd_u8(base + p) == 32 or strata_common.rd_u8(base + p) == 9 or strata_common.rd_u8(base + p) == 10 or strata_common.rd_u8(base + p) == 13) { p += 1 }
+                if p < end and strata_common.rd_u8(base + p) == 58 {
+                    p += 1
+                    loop p < end and (strata_common.rd_u8(base + p) == 32 or strata_common.rd_u8(base + p) == 9) { p += 1 }
+                    return p
+                }
+            }
+        }
+        i += 1
+    }
+    return -1
+}
+
+@no_alloc
+fn _read_json_str(base: i64, pos: i64, end: i64, dst: i64, cap: i64) -> i64 {
+    if pos < 0 or pos >= end or strata_common.rd_u8(base + pos) != 34 { return -1 }
+    p = pos + 1
+    n = 0
+    loop p < end {
+        c = strata_common.rd_u8(base + p)
+        if c == 34 { break }
+        if c == 92 and p + 1 < end {
+            p += 1
+            e = strata_common.rd_u8(base + p)
+            if e == 110 { c = 10 }
+            else if e == 114 { c = 13 }
+            else if e == 116 { c = 9 }
+            else { c = e }
+        }
+        if n < cap - 1 {
+            strata_common.wr_u8(dst + n, c)
+            n += 1
+        }
+        p += 1
+    }
+    strata_common.wr_u8(dst + n, 0)
+    return n
+}
+
+@no_alloc
+fn _read_json_int(base: i64, pos: i64, end: i64) -> i64 {
+    if pos < 0 or pos >= end { return -1 }
+    p = pos
+    neg = 0
+    if strata_common.rd_u8(base + p) == 45 { neg = 1; p += 1 }
+    v = 0
+    got = 0
+    loop p < end {
+        c = strata_common.rd_u8(base + p)
+        if c >= 48 and c <= 57 { v = v * 10 + (c - 48); got = 1; p += 1 } else { break }
+    }
+    if got == 0 { return -1 }
+    if neg == 1 { return 0 - v }
+    return v
+}
+
+@no_alloc
+fn _extract_id(base: i64, end: i64) -> i64 {
+    _id_len = 0
+    _id_is_str = 0
+    p = _find_key(base, 0, end, "id")
+    if p < 0 { return 0 }
+    if strata_common.rd_u8(base + p) == 34 {
+        _id_is_str = 1
+        _id_len = _read_json_str(base, p, end, sys.slice_ptr(_id_buf[0..64]), 64)
+        return 1
+    }
+    n = 0
+    loop p < end and n < 30 {
+        c = strata_common.rd_u8(base + p)
+        if (c >= 48 and c <= 57) or c == 45 {
+            _id_buf[n] = c; n += 1; p += 1
+        } else { break }
+    }
+    _id_len = n
+    if n > 0 { return 1 }
+    return 0
+}
+
+@no_alloc
+fn _emit_id_field() {
+    strata_common.j_str("\"id\":")
+    if _id_len == 0 {
+        strata_common.j_str("null")
+    } else if _id_is_str == 1 {
+        strata_common.j_ch(34)
+        for i in 0.._id_len { strata_common.j_ch_escaped(_id_buf[i]) }
+        strata_common.j_ch(34)
+    } else {
+        for i in 0.._id_len { strata_common.j_ch(_id_buf[i]) }
+    }
+}
+
+@no_alloc
+fn _uri_to_path(uri_ptr: i64, uri_n: i64) -> i64 {
+    off = 0
+    pfx = "file://"
+    if uri_n >= 7 {
+        m = 1
+        for i in 0..7 {
+            if strata_common.rd_u8(uri_ptr + i) != pfx[i] { m = 0; break }
+        }
+        if m == 1 { off = 7 }
+    }
+    n = 0
+    loop off < uri_n and n < 510 {
+        c = strata_common.rd_u8(uri_ptr + off)
+        _path_buf[n] = c
+        n += 1
+        off += 1
+    }
+    _path_buf[n] = 0
+    _path_len = n
+    return _safe_path(sys.slice_ptr(_path_buf[0..512]), n)
+}
+
+@no_alloc
+fn _run_strata_cmd(sub: []u8, path_ptr: i64) -> i64 {
+    pfds = sys.slice_ptr(_pipe_fds[0..16])
+    if sys.pipe(pfds) < 0 { _sub_len = 0; _sub_rc = -1; return -1 }
+    rfd = atomic.load(pfds) & 0xFFFFFFFF
+    wfd = (atomic.load(pfds) >> 32) & 0xFFFFFFFF
+    pid = sys.fork()
+    if pid < 0 {
+        sys.close(rfd); sys.close(wfd)
+        _sub_len = 0; _sub_rc = -1; return -1
+    }
+    if pid == 0 {
+        sys.close(rfd)
+        sys.dup2(wfd, 1)
+        sys.dup2(wfd, 2)
+        sys.close(wfd)
+        av = sys.slice_ptr(_argv_arr[0..64])
+        fl = "--json"
+        atomic.store(av, sys.slice_ptr(_strata_bin[0..512]))
+        atomic.store(av + 8, sys.slice_ptr(sub))
+        atomic.store(av + 16, sys.slice_ptr(fl))
+        atomic.store(av + 24, path_ptr)
+        atomic.store(av + 32, 0)
+        sys.execve(sys.slice_ptr(_strata_bin[0..512]), av, _envp_ptr)
+        exit(127)
+    }
+    sys.close(wfd)
+    op = sys.slice_ptr(_sub_out[0..32768])
+    got = 0
+    loop got < 32760 {
+        r = sys.read(rfd, op + got, 32760 - got)
+        if r <= 0 { break }
+        got += r
+    }
+    sys.close(rfd)
+    _sub_out[got] = 0
+    _sub_len = got
+    st = sys.slice_ptr(_status_buf[0..16])
+    atomic.store(st, 0)
+    sys.wait4(pid, st, 0, 0)
+    _sub_rc = strata_common.wait_rc(atomic.load(st))
+    return _sub_rc
+}
+
+@no_alloc
+fn _publish_diagnostics(uri_ptr: i64, uri_n: i64, target_path_ptr: i64) {
+    _run_strata_cmd("check", target_path_ptr)
+    sp = sys.slice_ptr(_sub_out[0..32768])
+    ok_pos = _find_key(sp, 0, _sub_len, "ok")
+    is_ok = 0
+    if ok_pos >= 0 and strata_common.rd_u8(sp + ok_pos) == 116 { is_ok = 1 }
+    strata_common.j_reset()
+    strata_common.j_str("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"")
+    for i in 0..uri_n { strata_common.j_ch_escaped(strata_common.rd_u8(uri_ptr + i)) }
+    strata_common.j_str("\",\"diagnostics\":[")
+    if is_ok == 0 and _sub_rc != 0 {
+        ln = _read_json_int(sp, _find_key(sp, 0, _sub_len, "line"), _sub_len)
+        cl = _read_json_int(sp, _find_key(sp, 0, _sub_len, "col"), _sub_len)
+        if ln < 1 { ln = 1 }
+        if cl < 1 { cl = 1 }
+        strata_common.j_str("{\"range\":{\"start\":{\"line\":")
+        strata_common.j_int(ln - 1)
+        strata_common.j_str(",\"character\":")
+        strata_common.j_int(cl - 1)
+        strata_common.j_str("},\"end\":{\"line\":")
+        strata_common.j_int(ln - 1)
+        strata_common.j_str(",\"character\":")
+        strata_common.j_int(cl)
+        strata_common.j_str("}},\"severity\":1,\"source\":\"strata\",\"message\":\"")
+        # Prefer first non-JSON diagnostic line before '{', else JSON "error" field
+        jstart = 0
+        loop jstart < _sub_len and strata_common.rd_u8(sp + jstart) != 123 { jstart += 1 }
+        if jstart > 1 {
+            mlen = jstart
+            if mlen > 300 { mlen = 300 }
+            strata_common.j_buf_span(sp, 0, mlen, 300)
+        } else {
+            ep = _find_key(sp, 0, _sub_len, "error")
+            el = _read_json_str(sp, ep, _sub_len, sys.slice_ptr(_out_buf[0..32768]), 512)
+            if el > 0 {
+                for k in 0..el { strata_common.j_ch_escaped(_out_buf[k]) }
+            } else {
+                strata_common.j_str("compile error")
+            }
+        }
+        strata_common.j_str("\"}")
+    }
+    strata_common.j_str("]}}")
+    strata_common.j_flush_lsp(1)
+}
+
+@no_alloc
+fn _handle_doc_symbols(path_ptr: i64) {
+    fd = sys.open(path_ptr, 0, 0)
+    dlen = 0
+    if fd >= 0 {
+        dp = sys.slice_ptr(_tmp_doc[0..65536])
+        loop dlen < 65530 {
+            r = sys.read(fd, dp + dlen, 65530 - dlen)
+            if r <= 0 { break }
+            dlen += r
+        }
+        sys.close(fd)
+    }
+    strata_common.j_reset()
+    strata_common.j_str("{\"jsonrpc\":\"2.0\",")
+    _emit_id_field()
+    strata_common.j_str(",\"result\":[")
+    first = 1
+    line = 0
+    i = 0
+    loop i < dlen {
+        ls = i
+        loop i < dlen and _tmp_doc[i] != 10 { i += 1 }
+        le = i
+        p = ls
+        loop p < le and (_tmp_doc[p] == 32 or _tmp_doc[p] == 9) { p += 1 }
+        # Skip optional `pub `
+        if p + 4 < le and _tmp_doc[p] == 112 and _tmp_doc[p + 1] == 117 and _tmp_doc[p + 2] == 98 and _tmp_doc[p + 3] == 32 {
+            p += 4
+        }
+        kind = 0
+        kw_len = 0
+        if p + 3 < le and _tmp_doc[p] == 102 and _tmp_doc[p + 1] == 110 and _tmp_doc[p + 2] == 32 { kind = 12; kw_len = 3 }
+        else if p + 7 < le and _tmp_doc[p] == 115 and _tmp_doc[p + 1] == 116 and _tmp_doc[p + 2] == 114 and _tmp_doc[p + 3] == 117 and _tmp_doc[p + 4] == 99 and _tmp_doc[p + 5] == 116 and _tmp_doc[p + 6] == 32 { kind = 23; kw_len = 7 }
+        else if p + 5 < le and _tmp_doc[p] == 101 and _tmp_doc[p + 1] == 110 and _tmp_doc[p + 2] == 117 and _tmp_doc[p + 3] == 109 and _tmp_doc[p + 4] == 32 { kind = 10; kw_len = 5 }
+        else if p + 6 < le and _tmp_doc[p] == 116 and _tmp_doc[p + 1] == 97 and _tmp_doc[p + 2] == 98 and _tmp_doc[p + 3] == 108 and _tmp_doc[p + 4] == 101 and _tmp_doc[p + 5] == 32 { kind = 13; kw_len = 6 }
+        else if p + 6 < le and _tmp_doc[p] == 99 and _tmp_doc[p + 1] == 111 and _tmp_doc[p + 2] == 110 and _tmp_doc[p + 3] == 115 and _tmp_doc[p + 4] == 116 and _tmp_doc[p + 5] == 32 { kind = 14; kw_len = 6 }
+        if kind > 0 {
+            ns = p + kw_len
+            loop ns < le and _tmp_doc[ns] == 32 { ns += 1 }
+            ne = ns
+            loop ne < le {
+                c = _tmp_doc[ne]
+                if (c >= 97 and c <= 122) or (c >= 65 and c <= 90) or (c >= 48 and c <= 57) or c == 95 { ne += 1 } else { break }
+            }
+            if ne > ns {
+                if first == 0 { strata_common.j_ch(44) }
+                first = 0
+                strata_common.j_str("{\"name\":\"")
+                for k in ns..ne { strata_common.j_ch_escaped(_tmp_doc[k]) }
+                strata_common.j_str("\",\"kind\":")
+                strata_common.j_int(kind)
+                strata_common.j_str(",\"range\":{\"start\":{\"line\":")
+                strata_common.j_int(line)
+                strata_common.j_str(",\"character\":0},\"end\":{\"line\":")
+                strata_common.j_int(line)
+                strata_common.j_str(",\"character\":")
+                strata_common.j_int(le - ls)
+                strata_common.j_str("}},\"selectionRange\":{\"start\":{\"line\":")
+                strata_common.j_int(line)
+                strata_common.j_str(",\"character\":")
+                strata_common.j_int(ns - ls)
+                strata_common.j_str("},\"end\":{\"line\":")
+                strata_common.j_int(line)
+                strata_common.j_str(",\"character\":")
+                strata_common.j_int(ne - ls)
+                strata_common.j_str("}}}")
+            }
+        }
+        line += 1
+        i += 1
+    }
+    strata_common.j_str("]}")
+    strata_common.j_flush_lsp(1)
+}
+
+@no_alloc
+fn _handle_hover(path_ptr: i64) {
+    _run_strata_cmd("xray", path_ptr)
+    strata_common.j_reset()
+    strata_common.j_str("{\"jsonrpc\":\"2.0\",")
+    _emit_id_field()
+    strata_common.j_str(",\"result\":{\"contents\":{\"kind\":\"markdown\",\"value\":\"```json\\n")
+    if _sub_len > 0 {
+        limit = _sub_len
+        if limit > 8000 { limit = 8000 }
+        for k in 0..limit { strata_common.j_ch_escaped(_sub_out[k]) }
+    } else {
+        strata_common.j_str("{}")
+    }
+    strata_common.j_str("\\n```\"}}}")
+    strata_common.j_flush_lsp(1)
+}
+
+@no_alloc
+fn _write_tmp_doc(src_ptr: i64, n: i64) -> i64 {
+    tf = "/tmp/.strata_lsp_buf.core"
+    tp = sys.slice_ptr(_tmp_file[0..64])
+    for i in 0..tf.len { _tmp_file[i] = tf[i] }
+    _tmp_file[tf.len] = 0
+    fd = sys.open(tp, 577, 420)
+    if fd < 0 { return 0 }
+    strata_common.write_all(fd, src_ptr, n)
+    sys.close(fd)
+    return 1
+}
+
+_init_strata_bin()
+mp = sys.slice_ptr(_in_buf[0..65536])
+up = sys.slice_ptr(_uri_buf[0..640])
+pp = sys.slice_ptr(_path_buf[0..512])
+shutdown_req = 0
+
+loop 1 == 1 {
+    mlen = _read_lsp_msg()
+    if mlen < 0 { break }
+    if mlen == 0 { continue }
+    has_id = _extract_id(mp, mlen)
+    mpos = _find_key(mp, 0, mlen, "method")
+    if mpos < 0 { continue }
+    mn = _read_json_str(mp, mpos, mlen, sys.slice_ptr(_out_buf[0..32768]), 128)
+    msl = _out_buf[0..mn]
+    if string.eq(msl, "initialize") == 1 {
+        strata_common.j_reset()
+        strata_common.j_str("{\"jsonrpc\":\"2.0\",")
+        _emit_id_field()
+        strata_common.j_str(",\"result\":{\"capabilities\":{\"textDocumentSync\":1,\"documentSymbolProvider\":true,\"hoverProvider\":true},\"serverInfo\":{\"name\":\"strata-lsp\",\"version\":\"0.8.0\"}}}")
+        strata_common.j_flush_lsp(1)
+    } else if string.eq(msl, "shutdown") == 1 {
+        shutdown_req = 1
+        strata_common.j_reset()
+        strata_common.j_str("{\"jsonrpc\":\"2.0\",")
+        _emit_id_field()
+        strata_common.j_str(",\"result\":null}")
+        strata_common.j_flush_lsp(1)
+    } else if string.eq(msl, "exit") == 1 {
+        if shutdown_req == 1 { exit(0) } else { exit(1) }
+    } else if string.eq(msl, "textDocument/didOpen") == 1 or string.eq(msl, "textDocument/didChange") == 1 or string.eq(msl, "textDocument/didSave") == 1 {
+        upos = _find_key(mp, 0, mlen, "uri")
+        un = _read_json_str(mp, upos, mlen, up, 630)
+        if un > 0 and _uri_to_path(up, un) == 1 {
+            tpos = _find_key(mp, 0, mlen, "text")
+            if tpos >= 0 {
+                tn = _read_json_str(mp, tpos, mlen, sys.slice_ptr(_tmp_doc[0..65536]), 65530)
+                if tn >= 0 and _write_tmp_doc(sys.slice_ptr(_tmp_doc[0..65536]), tn) == 1 {
+                    _publish_diagnostics(up, un, sys.slice_ptr(_tmp_file[0..64]))
+                }
+            } else {
+                _publish_diagnostics(up, un, pp)
+            }
+        }
+    } else if string.eq(msl, "textDocument/documentSymbol") == 1 {
+        upos = _find_key(mp, 0, mlen, "uri")
+        un = _read_json_str(mp, upos, mlen, up, 630)
+        if un > 0 and _uri_to_path(up, un) == 1 {
+            _handle_doc_symbols(pp)
+        } else if has_id == 1 {
+            strata_common.j_reset()
+            strata_common.j_str("{\"jsonrpc\":\"2.0\",")
+            _emit_id_field()
+            strata_common.j_str(",\"result\":[]}")
+            strata_common.j_flush_lsp(1)
+        }
+    } else if string.eq(msl, "textDocument/hover") == 1 {
+        upos = _find_key(mp, 0, mlen, "uri")
+        un = _read_json_str(mp, upos, mlen, up, 630)
+        if un > 0 and _uri_to_path(up, un) == 1 {
+            _handle_hover(pp)
+        } else if has_id == 1 {
+            strata_common.j_reset()
+            strata_common.j_str("{\"jsonrpc\":\"2.0\",")
+            _emit_id_field()
+            strata_common.j_str(",\"result\":null}")
+            strata_common.j_flush_lsp(1)
+        }
+    } else if has_id == 1 {
+        strata_common.j_reset()
+        strata_common.j_str("{\"jsonrpc\":\"2.0\",")
+        _emit_id_field()
+        strata_common.j_str(",\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}")
+        strata_common.j_flush_lsp(1)
+    }
+}
+exit(0)
