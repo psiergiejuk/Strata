@@ -44,6 +44,7 @@ When `--target android-arm64` / `--android` is selected, `compiler/src/81_arm64_
 
 ## Current Honest Status
 
-- **Cross-compiling *for* Android (`x86_64 Linux` → `android-arm64`)**: works today for the ARM64 Core 0–4 backend subset (`i64`, `f64`, `[]u8`, `buf`, `table`, `struct`, `enum`, `match`, `defer`, atomics, `std.sys`, `std.math`, etc.).
+- **Cross-compiling *for* Android (`x86_64 Linux` → `android-arm64`)**: works today for the ARM64 Core 0–4 backend subset (`i64`, `f64`, `[]u8`, `buf`, `table`, `struct`, `enum`, `match`, `defer`, atomics, `std.sys`, `std.math`, etc.). Compiler address relocations now emit **2-instruction PC-relative `ADRP + ADD` (`8 B`)** with zero absolute `0x400000` references in `.text`.
+- **Android GUI (`NativeActivity`, zero Kotlin/Java/Gradle/NDK/C)**: see [ANDROID_VULKAN.md](ANDROID_VULKAN.md) for the pure-STRATA `libstrata_native.so` (CPU zero-copy `ANativeWindow`) and `libstrata_vulkan.so` (Vulkan 1.1 + SPIR-V 1.3 SDF + `AChoreographer` VSync) backends and `.github/workflows/android-vulkan.yml` CI.
 - **Self-hosting *on* Android/Termux (`stratac` running natively on `arm64-v8a`)**: **not yet shipped**. The checked-in `bin/` seed binaries are `linux-x86_64`, and the full compiler source (`compiler/src/*.core`) still uses language constructs outside the current ARM64 backend subset.
 - `android-arm64` binaries are verified structurally with `readelf` and `od` in `scripts/test.sh` (no `qemu-aarch64` runner is present in the default CI image).
