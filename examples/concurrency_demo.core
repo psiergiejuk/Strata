@@ -10,13 +10,14 @@
 
 import std.atomic
 import std.process
+import std.sys
 
 buf _shared_counter[8]
 
 @mutate(100)
 fn atomic_worker(iters: i64) -> i64 {
     sl = _shared_counter[0..8]
-    ptr = atomic.slice_ptr(sl)
+    ptr = sys.slice_ptr(sl)
     for i in 0..iters {
         atomic.add(ptr, 1)
     }
@@ -25,7 +26,7 @@ fn atomic_worker(iters: i64) -> i64 {
 
 test "Hardware lock-free atomics: store, load, add, cas, fence" {
     sl = _shared_counter[0..8]
-    ptr = atomic.slice_ptr(sl)
+    ptr = sys.slice_ptr(sl)
     atomic.store(ptr, 100)
     assert(atomic.load(ptr) == 100)
 
@@ -47,7 +48,7 @@ test "Hardware lock-free atomics: store, load, add, cas, fence" {
 
 test "4 concurrent OS threads increment shared atomic counter 40,000 times with zero lost updates" {
     sl = _shared_counter[0..8]
-    ptr = atomic.slice_ptr(sl)
+    ptr = sys.slice_ptr(sl)
     atomic.store(ptr, 0)
 
     t1 = thread_spawn(atomic_worker, 10000)
@@ -84,7 +85,7 @@ test "Multiprocessing fork + wait returns child exit code" {
 
 # Entry point: run 4 OS threads + subprocess + print results
 sl = _shared_counter[0..8]
-ptr = atomic.slice_ptr(sl)
+ptr = sys.slice_ptr(sl)
 atomic.store(ptr, 0)
 t1 = thread_spawn(atomic_worker, 5000)
 t2 = thread_spawn(atomic_worker, 5000)

@@ -37,7 +37,9 @@ bootstrap: $(STRATAC_SRC)
 	./build/stratac tools/strata_pkg.core build/strata-pkg.tmp && mv -f build/strata-pkg.tmp build/strata-pkg
 	./build/stratac tools/strata_debug.core build/strata-debug.tmp && mv -f build/strata-debug.tmp build/strata-debug
 	./build/stratac tools/strata_cli.core build/strata.tmp && mv -f build/strata.tmp build/strata
-	@echo "Bootstrapped zero-Python native toolchain: build/strata, build/stratac, build/strata-exec, build/strata-pack, build/strata-doc, build/strata-mutate, build/strata-fetch, build/strata-pkg, build/strata-debug"
+	./build/stratac tools/strata_lsp.core build/strata-lsp.tmp && mv -f build/strata-lsp.tmp build/strata-lsp
+	./build/stratac tools/strata_mcp.core build/strata-mcp.tmp && mv -f build/strata-mcp.tmp build/strata-mcp
+	@echo "Bootstrapped zero-Python native toolchain: build/strata, build/stratac, build/strata-exec, build/strata-pack, build/strata-doc, build/strata-mutate, build/strata-fetch, build/strata-pkg, build/strata-debug (+ adapters: strata-lsp, strata-mcp)"
 
 # Promote verified build/ binaries into the official checked-in bin/ toolchain directory.
 # Guarded: bin/ is frozen between releases so a broken commit never overwrites the known-good seed.

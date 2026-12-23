@@ -151,6 +151,7 @@ fn find_sfield_offset(sid: i64, fs: i64, fl: i64) -> i64 {
     for i in 0..cnt {
         if spans_eq(sfields.start[base + i], sfields.length[base + i], fs, fl) == 1 { return i }
     }
+    report_err_span("unknown struct field", g_tok_i, fs, fl)
     return 0
 }
 
@@ -244,6 +245,7 @@ fn find_col_off(tid: i64, cs: i64, cl: i64) -> i64 {
     for i in 0..cnt {
         if spans_eq(tcols.start[base + i], tcols.length[base + i], cs, cl) == 1 { return tcols.col_off[base + i] }
     }
+    report_err_span("unknown table column", g_tok_i, cs, cl)
     return 0
 }
 
@@ -1493,8 +1495,7 @@ fn parse_primary() -> i64 {
             fn_l = tok.length[fidx]
             g_tok_i = fidx + 1
             eat(15)
-            parse_expr()
-            eat(5)
+            arg_t = g_tok_i; parse_expr(); eat(5); check_thread_spawn_arena(fn_s, fn_l, arg_t)
             # push arg; mmap(0, 65536, 3, 0x22, -1, 0)
             emit_hu32("504831FF48C7C6", 65536)
             emit_hu32("48C7C2", 3); emit_hu32("49C7C2", 0x22); emit_hu32("49C7C0", -1)
@@ -2044,7 +2045,7 @@ fn parse_primary() -> i64 {
                 vec_iters = rows / 4
                 rem = rows - vec_iters * 4
                 if vec_iters > 0 {
-                    g_assert_cnt += 1
+                    g_assert_cnt += 1; record_tbl_vec(tid)
                     emit_avx2_cpuid_check()
                     p_sum_sc = emit_jcc(0x84)
                     # vpxor ymm0, ymm0, ymm0
@@ -2168,7 +2169,7 @@ fn parse_primary() -> i64 {
                 vec_iters = rows / 4
                 rem = rows - vec_iters * 4
                 if vec_iters > 0 {
-                    g_assert_cnt += 1
+                    g_assert_cnt += 1; record_tbl_vec(tid)
                     emit_avx2_cpuid_check()
                     p_cnt_sc = emit_jcc(0x84)
                     # vpxor ymm0, ymm0, ymm0

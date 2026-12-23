@@ -22,17 +22,38 @@ jobs:
       - name: Run zero-Python native test suite (scripts/test.sh)
         run: ./scripts/test.sh
 
-      - name: Build protected Windows PE32+ via native Stage 2
+      - name: Build protected Windows PE32+ & std.tensor smoke via native Stage 2
         run: |
           mkdir -p dist/ci
           ./build/strata build --protect --target windows-x86_64 examples/hello.core -o dist/ci/hello_s2_prot.exe
           ! grep -aFq "Hello, STRATA!" dist/ci/hello_s2_prot.exe
+          cat > dist/ci/win_tensor_smoke.core <<'EOF'
+          import std.tensor
+          ctx = tensor.ctx_new(65536)
+          a = tensor.full_2d(2, 2, 1.0)
+          b = tensor.full_2d(2, 2, 2.0)
+          c = tensor.matmul(a, b)
+          af = tensor.from_f64_to_f32(a)
+          bf = tensor.from_f64_to_f32(b)
+          cf = tensor.matmul_f32(af, bf)
+          ln = tensor.layernorm_f32(af, 0, 0, 1.0e-5)
+          gl = tensor.gelu_f32(af)
+          ab = tensor.to_bf16(af)
+          ar = tensor.bf16_to_f32(ab)
+          ah = tensor.to_fp16(af)
+          a2 = tensor.fp16_to_f32(ah)
+          tensor.ctx_destroy()
+          print("WIN_TENSOR_OK")
+          EOF
+          ./build/stratac --target windows-x86_64 dist/ci/win_tensor_smoke.core dist/ci/win_tensor_smoke.exe
 
-      - name: Upload Stage 2 protected PE32+ for Windows verification
+      - name: Upload Stage 2 PE32+ artifacts for Windows verification
         uses: actions/upload-artifact@v4
         with:
           name: hello-s2-prot-windows
-          path: dist/ci/hello_s2_prot.exe
+          path: |
+            dist/ci/hello_s2_prot.exe
+            dist/ci/win_tensor_smoke.exe
           if-no-files-found: error
           retention-days: 1
 
@@ -40,13 +61,14 @@ jobs:
     needs: test
     runs-on: windows-latest
     steps:
-      - name: Download Stage 2 protected PE32+
+      - name: Download Stage 2 PE32+ artifacts
         uses: actions/download-artifact@v4
         with:
           name: hello-s2-prot-windows
           path: .
-      - name: Execute Stage 2 --protect PE32+ on real Windows
+      - name: Execute Stage 2 --protect & std.tensor PE32+ on real Windows
         shell: pwsh
         run: |
           if ([System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes("hello_s2_prot.exe")).Contains("Hello, STRATA!")) { exit 1 }
           .\hello_s2_prot.exe | Out-String | ForEach-Object { if ($_ -notmatch "Hello, STRATA!") { exit 1 } }
+          .\win_tensor_smoke.exe | Out-String | ForEach-Object { if ($_ -notmatch "WIN_TENSOR_OK") { exit 1 } }
