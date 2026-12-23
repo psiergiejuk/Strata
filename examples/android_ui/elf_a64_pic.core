@@ -1,0 +1,269 @@
+# Shared pure-STRATA EM_AARCH64 ET_DYN ELF64 & PIC AArch64 emitter library.
+# Used by examples/android_ui/native_bridge.core (CPU ANativeWindow) and
+# examples/android_ui/native_vulkan.core (GPU Vulkan + SPIR-V 1.3 + AChoreographer).
+# Zero C, zero NDK, zero libc.so, zero DT_TEXTREL, strict W^X, 64 KB PT_LOAD align.
+
+const SEG_RO   = 0x10000
+const SEG_RW   = 0x20000
+const NOTE_OFF = 0x190
+const TEXT_OFF = 0x200
+
+buf g_code[32768]
+buf g_ro[32768]
+buf g_rw[4096]
+buf g_elf[262144]
+buf g_bkt[64]
+buf g_chn[96]
+var g_cl: i64 = 0
+var g_rl: i64 = 0
+var g_wl: i64 = 0
+var g_el: i64 = 0
+
+fn cl() -> i64 { return g_cl }
+fn rl() -> i64 { return g_rl }
+fn text_va() -> i64 { return TEXT_OFF + g_cl }
+fn ro_va(off: i64) -> i64 { return SEG_RO + off }
+fn emit_bl_off(tgt_off: i64) { emit_bl(TEXT_OFF + g_cl, TEXT_OFF + tgt_off) }
+fn emit_adr_off(rd: i64, tgt_off: i64) { emit_adr(rd, TEXT_OFF + g_cl, TEXT_OFF + tgt_off) }
+fn emit_adrp_add_ro(rd: i64, ro_off: i64) {
+    va = TEXT_OFF + g_cl
+    tgt = SEG_RO + ro_off
+    emit_adrp(rd, va, tgt)
+    emit_add_imm(rd, rd, tgt & 4095)
+}
+fn emit_adrp_add_abs(rd: i64, tgt_vaddr: i64) {
+    va = TEXT_OFF + g_cl
+    emit_adrp(rd, va, tgt_vaddr)
+    emit_add_imm(rd, rd, tgt_vaddr & 4095)
+}
+fn emit_adrp_ldr_got(rd: i64, slot_vaddr: i64) {
+    va = TEXT_OFF + g_cl
+    emit_adrp(rd, va, slot_vaddr)
+    emit_ldr64(rd, rd, slot_vaddr & 4095)
+}
+
+# --- Low-level byte writers ---
+fn cw32(w: i64) {
+    g_code[g_cl] = w & 255
+    g_code[g_cl + 1] = (w >> 8) & 255
+    g_code[g_cl + 2] = (w >> 16) & 255
+    g_code[g_cl + 3] = (w >> 24) & 255
+    g_cl += 4
+}
+fn cp32(pos: i64, w: i64) {
+    g_code[pos] = w & 255
+    g_code[pos + 1] = (w >> 8) & 255
+    g_code[pos + 2] = (w >> 16) & 255
+    g_code[pos + 3] = (w >> 24) & 255
+}
+fn rb8(b: i64) { g_ro[g_rl] = b & 255; g_rl += 1 }
+fn ru32(w: i64) { rb8(w); rb8(w >> 8); rb8(w >> 16); rb8(w >> 24) }
+fn ru64(v: i64) { ru32(v); ru32(v >> 32) }
+fn ralign(a: i64) { loop (g_rl % a) != 0 { rb8(0) } }
+fn rstr(s: []u8) -> i64 {
+    off = g_rl
+    for i in 0..s.len { rb8(s[i]) }
+    rb8(0)
+    return off
+}
+fn rbytes(src: []u8, n: i64) -> i64 {
+    ralign(4)
+    off = g_rl
+    for i in 0..n { rb8(src[i]) }
+    return off
+}
+fn wu32(w: i64) {
+    g_rw[g_wl] = w & 255; g_rw[g_wl + 1] = (w >> 8) & 255
+    g_rw[g_wl + 2] = (w >> 16) & 255; g_rw[g_wl + 3] = (w >> 24) & 255
+    g_wl += 4
+}
+fn wu64(v: i64) { wu32(v); wu32(v >> 32) }
+fn eu8(b: i64) { g_elf[g_el] = b & 255; g_el += 1 }
+fn eu16(v: i64) { eu8(v); eu8(v >> 8) }
+fn eu32(v: i64) { eu8(v); eu8(v >> 8); eu8(v >> 16); eu8(v >> 24) }
+fn eu64(v: i64) { eu32(v); eu32(v >> 32) }
+
+# --- SysV ELF .hash & .dynsym helpers ---
+fn sysv_hash(s: []u8) -> i64 {
+    h = 0
+    for i in 0..s.len {
+        h = (h << 4) + (s[i] & 255)
+        g = h & 0xF0000000
+        if g != 0 { h = h ^ (g >> 24) }
+        h = h & (0xFFFFFFFF - g)
+    }
+    return h & 0xFFFFFFFF
+}
+fn bkt_set(idx: i64, val: i64) {
+    o = idx * 4
+    g_bkt[o] = val & 255; g_bkt[o + 1] = (val >> 8) & 255
+    g_bkt[o + 2] = (val >> 16) & 255; g_bkt[o + 3] = (val >> 24) & 255
+}
+fn bkt_get(idx: i64) -> i64 {
+    o = idx * 4
+    return (g_bkt[o] & 255) | ((g_bkt[o + 1] & 255) << 8) | ((g_bkt[o + 2] & 255) << 16) | ((g_bkt[o + 3] & 255) << 24)
+}
+fn chn_set(idx: i64, val: i64) {
+    o = idx * 4
+    g_chn[o] = val & 255; g_chn[o + 1] = (val >> 8) & 255
+    g_chn[o + 2] = (val >> 16) & 255; g_chn[o + 3] = (val >> 24) & 255
+}
+fn chn_get(idx: i64) -> i64 {
+    o = idx * 4
+    return (g_chn[o] & 255) | ((g_chn[o + 1] & 255) << 8) | ((g_chn[o + 2] & 255) << 16) | ((g_chn[o + 3] & 255) << 24)
+}
+fn hash_reset(nbucket: i64, nchain: i64) {
+    for i in 0..nbucket { bkt_set(i, 0) }
+    for i in 0..nchain { chn_set(i, 0) }
+}
+fn add_sym_hash(name: []u8, sym_idx: i64) {
+    bi = sysv_hash(name) % 8
+    cur = bkt_get(bi)
+    chn_set(sym_idx, cur)
+    bkt_set(bi, sym_idx)
+}
+fn hash_emit(nbucket: i64, nchain: i64) {
+    ru32(nbucket); ru32(nchain)
+    for i in 0..nbucket { ru32(bkt_get(i)) }
+    for i in 0..nchain { ru32(chn_get(i)) }
+}
+fn set_sym(idx: i64, s_off: i64, info: i64, shndx: i64, val: i64) {
+    ru32(s_off); rb8(info); rb8(0); rb8(shndx & 255); rb8((shndx >> 8) & 255)
+    ru64(val); ru64(0)
+}
+fn emit_rela_got(got_off: i64, num_imps: i64) {
+    for i in 0..num_imps {
+        ru64(got_off + (i * 8))
+        ru64(((i + 2) << 32) | 1025) # R_AARCH64_GLOB_DAT
+        ru64(0)
+    }
+}
+fn patch_ro_u32(pos: i64, val: i64) {
+    g_ro[pos] = val & 255; g_ro[pos + 1] = (val >> 8) & 255
+    g_ro[pos + 2] = (val >> 16) & 255; g_ro[pos + 3] = (val >> 24) & 255
+}
+
+# --- Pure PIC AArch64 instruction emitters (zero DT_TEXTREL) ---
+fn emit_adrp(rd: i64, cur_vaddr: i64, tgt_vaddr: i64) {
+    imm = ((tgt_vaddr >> 12) - (cur_vaddr >> 12)) & 0x1FFFFF
+    cw32(0x90000000 | ((imm & 3) << 29) | (((imm >> 2) & 0x7FFFF) << 5) | (rd & 31))
+}
+fn emit_adr(rd: i64, cur_vaddr: i64, tgt_vaddr: i64) {
+    imm = (tgt_vaddr - cur_vaddr) & 0x1FFFFF
+    cw32(0x10000000 | ((imm & 3) << 29) | (((imm >> 2) & 0x7FFFF) << 5) | (rd & 31))
+}
+fn emit_add_imm(rd: i64, rn: i64, imm12: i64) {
+    cw32(0x91000000 | ((imm12 & 4095) << 10) | ((rn & 31) << 5) | (rd & 31))
+}
+fn emit_add_lsl3(rd: i64, rn: i64, rm: i64) {
+    cw32(0x8B000C00 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31))
+}
+fn emit_ldr64(rt: i64, rn: i64, off: i64) {
+    cw32(0xF9400000 | (((off >> 3) & 4095) << 10) | ((rn & 31) << 5) | (rt & 31))
+}
+fn emit_str64(rt: i64, rn: i64, off: i64) {
+    cw32(0xF9000000 | (((off >> 3) & 4095) << 10) | ((rn & 31) << 5) | (rt & 31))
+}
+fn emit_ldr32(rt: i64, rn: i64, off: i64) {
+    cw32(0xB9400000 | (((off >> 2) & 4095) << 10) | ((rn & 31) << 5) | (rt & 31))
+}
+fn emit_str32(rt: i64, rn: i64, off: i64) {
+    cw32(0xB9000000 | (((off >> 2) & 4095) << 10) | ((rn & 31) << 5) | (rt & 31))
+}
+fn emit_str_s0(rn: i64, off: i64) {
+    cw32(0xBD000000 | (((off >> 2) & 4095) << 10) | ((rn & 31) << 5))
+}
+fn emit_ucvtf_s0(wn: i64) { cw32(0x1E230000 | ((wn & 31) << 5)) }
+fn emit_mov(rd: i64, rm: i64) { cw32(0xAA0003E0 | ((rm & 31) << 16) | (rd & 31)) }
+fn emit_movz(rd: i64, imm16: i64, hw: i64) {
+    cw32(0xD2800000 | ((hw & 3) << 21) | ((imm16 & 0xFFFF) << 5) | (rd & 31))
+}
+fn emit_movk(rd: i64, imm16: i64, hw: i64) {
+    cw32(0xF2800000 | ((hw & 3) << 21) | ((imm16 & 0xFFFF) << 5) | (rd & 31))
+}
+fn emit_movw(rd: i64, imm32: i64) {
+    cw32(0x52800000 | ((imm32 & 0xFFFF) << 5) | (rd & 31))
+    hi = (imm32 >> 16) & 0xFFFF
+    if hi != 0 { cw32(0x72A00000 | (hi << 5) | (rd & 31)) }
+}
+fn emit_movn_w(rd: i64, imm16: i64) { cw32(0x12800000 | ((imm16 & 0xFFFF) << 5) | (rd & 31)) }
+fn emit_blr(rn: i64) { cw32(0xD63F0000 | ((rn & 31) << 5)) }
+fn emit_ret() { cw32(0xD65F03C0) }
+fn emit_bl(cur_vaddr: i64, tgt_vaddr: i64) {
+    cw32(0x94000000 | (((tgt_vaddr - cur_vaddr) >> 2) & 0x3FFFFFF))
+}
+fn emit_b_patch() -> i64 { pos = g_cl; cw32(0x14000000); return pos }
+fn patch_b(pos: i64, tgt_off: i64) { cp32(pos, 0x14000000 | (((tgt_off - pos) >> 2) & 0x3FFFFFF)) }
+fn emit_cbz_patch(rt: i64, is64: i64) -> i64 {
+    pos = g_cl; cw32((is64 << 31) | 0x34000000 | (rt & 31)); return pos
+}
+fn emit_cbnz_patch(rt: i64, is64: i64) -> i64 {
+    pos = g_cl; cw32((is64 << 31) | 0x35000000 | (rt & 31)); return pos
+}
+fn patch_cb(pos: i64, tgt_off: i64) {
+    w = (g_code[pos] & 255) | ((g_code[pos + 1] & 255) << 8) | ((g_code[pos + 2] & 255) << 16) | ((g_code[pos + 3] & 255) << 24)
+    cp32(pos, w | ((((tgt_off - pos) >> 2) & 0x7FFFF) << 5))
+}
+fn emit_bcond_patch(cond: i64) -> i64 { pos = g_cl; cw32(0x54000000 | (cond & 15)); return pos }
+fn patch_bcond(pos: i64, tgt_off: i64) {
+    w = (g_code[pos] & 255) | ((g_code[pos + 1] & 255) << 8) | ((g_code[pos + 2] & 255) << 16) | ((g_code[pos + 3] & 255) << 24)
+    cp32(pos, w | ((((tgt_off - pos) >> 2) & 0x7FFFF) << 5))
+}
+fn emit_stp_fp_lr(sz: i64) {
+    imm7 = ((-sz) >> 3) & 127
+    cw32(0xA9800000 | (imm7 << 15) | (30 << 10) | (31 << 5) | 29)
+    emit_add_imm(29, 31, 0)
+}
+fn emit_ldp_fp_lr(sz: i64) {
+    imm7 = (sz >> 3) & 127
+    cw32(0xA8C00000 | (imm7 << 15) | (30 << 10) | (31 << 5) | 29)
+}
+
+# --- Pack strict W^X 64 KB-aligned EM_AARCH64 ET_DYN ELF64 and write to disk ---
+fn write_et_dyn_so(out_path: []u8, dyn_entries: i64, bss_extra: i64) -> i64 {
+    g_el = 0
+    eu8(0x7F); eu8(69); eu8(76); eu8(70)
+    eu8(2); eu8(1); eu8(1); eu8(0)
+    for zi in 0..8 { eu8(0) }
+    eu16(3); eu16(183); eu32(1) # ET_DYN=3, EM_AARCH64=183
+    eu64(0); eu64(64); eu64(0); eu32(0)
+    eu16(64); eu16(56); eu16(6)
+    eu16(64); eu16(0); eu16(0)
+
+    # Phdr 0: PT_LOAD R-X
+    eu32(1); eu32(5); eu64(0); eu64(0); eu64(0)
+    eu64(TEXT_OFF + g_cl); eu64(TEXT_OFF + g_cl); eu64(0x10000)
+    # Phdr 1: PT_LOAD R--
+    eu32(1); eu32(4); eu64(SEG_RO); eu64(SEG_RO); eu64(SEG_RO)
+    eu64(g_rl); eu64(g_rl); eu64(0x10000)
+    # Phdr 2: PT_LOAD RW-
+    eu32(1); eu32(6); eu64(SEG_RW); eu64(SEG_RW); eu64(SEG_RW)
+    eu64(g_wl); eu64(g_wl + bss_extra); eu64(0x10000)
+    # Phdr 3: PT_DYNAMIC
+    eu32(2); eu32(6); eu64(SEG_RW); eu64(SEG_RW); eu64(SEG_RW)
+    eu64(dyn_entries * 16); eu64(dyn_entries * 16); eu64(8)
+    # Phdr 4: PT_GNU_STACK (RW)
+    eu32(0x6474E551); eu32(6); eu64(0); eu64(0); eu64(0)
+    eu64(0); eu64(0); eu64(16)
+    # Phdr 5: PT_NOTE (.note.android.ident, API 24)
+    eu32(4); eu32(4); eu64(NOTE_OFF); eu64(NOTE_OFF); eu64(NOTE_OFF)
+    eu64(24); eu64(24); eu64(4)
+
+    loop g_el < NOTE_OFF { eu8(0) }
+    eu32(8); eu32(4); eu32(1)
+    eu8(65); eu8(110); eu8(100); eu8(114); eu8(111); eu8(105); eu8(100); eu8(0)
+    eu32(24)
+
+    loop g_el < TEXT_OFF { eu8(0) }
+    for i in 0..g_cl { eu8(g_code[i]) }
+    loop g_el < SEG_RO { eu8(0) }
+    for i in 0..g_rl { eu8(g_ro[i]) }
+    loop g_el < SEG_RW { eu8(0) }
+    for i in 0..g_wl { eu8(g_rw[i]) }
+
+    fd = file_open(out_path, "wx")
+    if fd < 0 { return fd }
+    file_write_buf(fd, g_elf, g_el)
+    file_close(fd)
+    return g_el
+}

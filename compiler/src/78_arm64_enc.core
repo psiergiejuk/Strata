@@ -30,7 +30,7 @@ fn a64_emit_imm64(rd: i64, val: i64) {
     if h3 != 0 { a64_emit_movk(rd, h3, 3) }
 }
 
-# Fixed 4-instruction movz+3xmovk sequence patched once ro_base/rw_base are known.
+# Fixed 2-instruction PC-relative ADRP+ADD sequence (PIC/ASLR-safe, zero DT_TEXTREL).
 # kind: 0 = .rodata, 1 = .rwdata/.bss
 fn a64_emit_addr_reloc(rd: i64, sym_off: i64, kind: i64) {
     if g_reloc_cnt >= 16384 {
@@ -40,18 +40,19 @@ fn a64_emit_addr_reloc(rd: i64, sym_off: i64, kind: i64) {
     relocs.ro_off[g_reloc_cnt] = sym_off
     relocs.is_rw[g_reloc_cnt] = kind
     g_reloc_cnt += 1
-    a64_emit_movz(rd, 0, 0)
-    a64_emit_movk(rd, 0, 1)
-    a64_emit_movk(rd, 0, 2)
-    a64_emit_movk(rd, 0, 3)
+    emit_u32(0x90000000 | (rd & 31))
+    emit_u32(0x91000000 | ((rd & 31) << 5) | (rd & 31))
 }
 
-fn a64_patch_addr_reloc(pos: i64, addr: i64) {
+fn a64_patch_addr_reloc(pos: i64, addr: i64, hdr_sz: i64) {
     rd = a64_rd_u32(pos) & 31
-    a64_patch_u32(pos + 0, 0xD2800000 | ((addr & 0xFFFF) << 5) | rd)
-    a64_patch_u32(pos + 4, 0xF2A00000 | (((addr >> 16) & 0xFFFF) << 5) | rd)
-    a64_patch_u32(pos + 8, 0xF2C00000 | (((addr >> 32) & 0xFFFF) << 5) | rd)
-    a64_patch_u32(pos + 12, 0xF2E00000 | (((addr >> 48) & 0xFFFF) << 5) | rd)
+    pc = 0x400000 + hdr_sz + pos
+    diff_pg = (addr >> 12) - (pc >> 12)
+    immlo = diff_pg & 3
+    immhi = (diff_pg >> 2) & 0x7FFFF
+    lo12 = addr & 0xFFF
+    a64_patch_u32(pos + 0, 0x90000000 | (immlo << 29) | (immhi << 5) | rd)
+    a64_patch_u32(pos + 4, 0x91000000 | (lo12 << 10) | (rd << 5) | rd)
 }
 
 fn a64_emit_mov(rd: i64, rm: i64) {

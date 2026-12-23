@@ -1,0 +1,473 @@
+# Pure-STRATA zero-C, zero-NDK, zero-GLSL, zero-Kotlin, zero-Java, zero-Gradle
+# Android Vulkan + AChoreographer NativeActivity shared library generator.
+# Reuses shared ELF64 / SysV .hash / PIC AArch64 emitters from elf_a64_pic.core.
+
+import std.os
+import std.sys
+import std.spirv
+import elf_a64_pic
+
+const DYN_ENTRIES = 13
+const NUM_IMPS    = 17
+const TEXT_OFF    = 0x200
+const GOT_OFF     = 0x200D0
+const BSS_OFF     = 0x20160
+const BSS_SIZE    = 0x1000
+
+# --- .bss layout (relative to BSS_OFF, held in callee-saved x20) ---
+const B_INIT = 0x000; const B_ACTIVE = 0x004; const B_WIDTH = 0x008; const B_HEIGHT = 0x00C
+const B_SW_COUNT = 0x018; const B_IMG_IDX = 0x01C; const B_WINDOW = 0x020; const B_LOOPER = 0x028
+const B_CHOREO = 0x030; const B_INST = 0x038; const B_PHYS = 0x040; const B_DEV = 0x048
+const B_QUEUE = 0x050; const B_SURF = 0x058; const B_SWAP = 0x060; const B_RPASS = 0x068
+const B_VS_MOD = 0x070; const B_FS_MOD = 0x078; const B_PLAYOUT = 0x080; const B_PIPE = 0x088
+const B_CPOOL = 0x090; const B_CMDBUF = 0x098; const B_SEM_ACQ = 0x0A0; const B_SEM_REN = 0x0A8
+const B_FENCE = 0x0B0; const B_PUSH = 0x0C0; const B_IMGS = 0x0E0; const B_VIEWS = 0x100
+const B_FBS = 0x120; const B_TMP = 0x140; const B_WAIT_STG = 0x148; const B_DYN_ST = 0x150
+const B_PRIO = 0x158; const B_CAPS = 0x160; const B_EXT_PT = 0x1A0; const B_SCR = 0x200
+const B_PROC = 0x600
+
+# --- Dynamic Vulkan proc slots (byte offsets from B_PROC) ---
+const P_ENUM_PHYS = 0; const P_CREATE_SURF = 8; const P_CREATE_DEV = 16; const P_GET_Q = 24
+const P_SURF_CAPS = 32; const P_CREATE_SW = 40; const P_GET_SW_IMGS = 48; const P_CREATE_IV = 56
+const P_CREATE_RP = 64; const P_CREATE_FB = 72; const P_CREATE_SM = 80; const P_CREATE_PL = 88
+const P_CREATE_GP = 96; const P_CREATE_CP = 104; const P_ALLOC_CB = 112; const P_CREATE_SEM = 120
+const P_CREATE_FEN = 128; const P_ACQ_IMG = 136; const P_WAIT_FEN = 144; const P_RST_FEN = 152
+const P_RST_CB = 160; const P_BEG_CB = 168; const P_BEG_RP = 176; const P_BIND_PIPE = 184
+const P_SET_VP = 192; const P_SET_SC = 200; const P_PUSH_C = 208; const P_DRAW = 216
+const P_END_RP = 224; const P_END_CB = 232; const P_Q_SUBMIT = 240; const P_Q_PRESENT = 248
+const P_DEV_IDLE = 256; const P_DESTROY_SW = 264; const P_DESTROY_FB = 272; const P_DESTROY_IV = 280
+const P_DESTROY_SF = 288; const P_DESTROY_SM = 296
+
+buf g_spv[16384]
+var r_dynstr: i64 = 0; var r_dynstr_sz: i64 = 0; var r_dynsym: i64 = 0
+var r_hash: i64 = 0; var r_rela: i64 = 0; var r_rela_sz: i64 = 0
+var r_n0: i64 = 0; var r_n1: i64 = 0; var r_soname: i64 = 0
+var r_vs: i64 = 0; var r_vs_sz: i64 = 0; var r_fs: i64 = 0; var r_fs_sz: i64 = 0
+var r_app: i64 = 0; var r_main: i64 = 0; var r_esf: i64 = 0; var r_eas: i64 = 0; var r_esw: i64 = 0
+var r_epd: i64 = 0; var r_csf: i64 = 0; var r_cdv: i64 = 0; var r_gdq: i64 = 0; var r_cap: i64 = 0
+var r_csw: i64 = 0; var r_gsi: i64 = 0; var r_civ: i64 = 0; var r_crp: i64 = 0; var r_cfb: i64 = 0
+var r_csm: i64 = 0; var r_cpl: i64 = 0; var r_cgp: i64 = 0; var r_ccp: i64 = 0; var r_acb: i64 = 0
+var r_cse: i64 = 0; var r_cfe: i64 = 0; var r_ani: i64 = 0; var r_wfe: i64 = 0; var r_rfe: i64 = 0
+var r_rcb: i64 = 0; var r_bcb: i64 = 0; var r_brp: i64 = 0; var r_bpi: i64 = 0; var r_svp: i64 = 0
+var r_ssc: i64 = 0; var r_pco: i64 = 0; var r_drw: i64 = 0; var r_erp: i64 = 0; var r_ecb: i64 = 0
+var r_qsu: i64 = 0; var r_qpr: i64 = 0; var r_dwi: i64 = 0; var r_dsw: i64 = 0; var r_dfb: i64 = 0
+var r_div: i64 = 0; var r_dsf: i64 = 0; var r_dsm: i64 = 0
+var off_vk_pipe: i64 = 0; var off_vk_init: i64 = 0; var off_vk_swap: i64 = 0
+var off_render: i64 = 0; var off_vsync: i64 = 0; var off_on_create: i64 = 0
+
+# --- Compact Vulkan-local PIC helpers ---
+fn ro_addr(rd: i64, ro_off: i64) { elf_a64_pic.emit_adrp_add_ro(rd, ro_off) }
+fn bss_addr(rd: i64) { elf_a64_pic.emit_adrp_add_abs(rd, BSS_OFF) }
+fn prolog() {
+    elf_a64_pic.cw32(0xA9BC7BFD); elf_a64_pic.cw32(0xA90153F3)
+    elf_a64_pic.cw32(0xA9025BF5); elf_a64_pic.cw32(0xA90363F7)
+    elf_a64_pic.cw32(0x910003FD); bss_addr(20)
+}
+fn epilog() {
+    elf_a64_pic.cw32(0xA94363F7); elf_a64_pic.cw32(0xA9425BF5)
+    elf_a64_pic.cw32(0xA94153F3); elf_a64_pic.cw32(0xA8C47BFD); elf_a64_pic.emit_ret()
+}
+fn call_got(i: i64) { elf_a64_pic.emit_adrp_ldr_got(16, GOT_OFF + (i * 8)); elf_a64_pic.emit_blr(16) }
+fn call_proc(p: i64) { elf_a64_pic.emit_ldr64(16, 20, B_PROC + p); elf_a64_pic.emit_blr(16) }
+fn call_local(tgt: i64) { elf_a64_pic.emit_bl_off(tgt) }
+fn zero_scr(n: i64) {
+    elf_a64_pic.emit_add_imm(9, 20, B_SCR)
+    off = 0
+    loop off < n { elf_a64_pic.cw32(0xA9007C00 | (((off >> 3) & 0x7F) << 15) | (9 << 5) | 31); off += 16 }
+}
+fn stw(off: i64, imm32: i64) { elf_a64_pic.emit_movw(10, imm32); elf_a64_pic.emit_str32(10, 9, off) }
+fn stx(off: i64, reg: i64) { elf_a64_pic.emit_str64(reg, 9, off) }
+fn ld_ip(ro: i64, po: i64) { elf_a64_pic.emit_ldr64(0, 20, B_INST); ro_addr(1, ro); call_got(15); elf_a64_pic.emit_str64(0, 20, B_PROC + po) }
+fn ld_dp(ro: i64, po: i64) { elf_a64_pic.emit_ldr64(0, 20, B_DEV); ro_addr(1, ro); call_got(16); elf_a64_pic.emit_str64(0, 20, B_PROC + po) }
+
+fn emit_ro_section() {
+    r_dynstr = elf_a64_pic.rl(); elf_a64_pic.rb8(0)
+    r_n0 = elf_a64_pic.rstr("libandroid.so"); r_n1 = elf_a64_pic.rstr("libvulkan.so")
+    r_soname = elf_a64_pic.rstr("libstrata_vulkan.so"); exp = elf_a64_pic.rstr("ANativeActivity_onCreate")
+    i0 = elf_a64_pic.rstr("ALooper_forThread"); i1 = elf_a64_pic.rstr("AInputQueue_attachLooper")
+    i2 = elf_a64_pic.rstr("AInputQueue_detachLooper"); i3 = elf_a64_pic.rstr("AInputQueue_getEvent")
+    i4 = elf_a64_pic.rstr("AInputQueue_preDispatchEvent"); i5 = elf_a64_pic.rstr("AInputQueue_finishEvent")
+    i6 = elf_a64_pic.rstr("AInputEvent_getType"); i7 = elf_a64_pic.rstr("AMotionEvent_getAction")
+    i8 = elf_a64_pic.rstr("AMotionEvent_getX"); i9 = elf_a64_pic.rstr("AMotionEvent_getY")
+    i10 = elf_a64_pic.rstr("AChoreographer_getInstance"); i11 = elf_a64_pic.rstr("AChoreographer_postFrameCallback")
+    i12 = elf_a64_pic.rstr("ANativeWindow_getWidth"); i13 = elf_a64_pic.rstr("ANativeWindow_getHeight")
+    i14 = elf_a64_pic.rstr("vkCreateInstance"); i15 = elf_a64_pic.rstr("vkGetInstanceProcAddr")
+    i16 = elf_a64_pic.rstr("vkGetDeviceProcAddr")
+    r_dynstr_sz = elf_a64_pic.rl() - r_dynstr
+
+    elf_a64_pic.ralign(8); r_dynsym = elf_a64_pic.rl()
+    elf_a64_pic.set_sym(0, 0, 0, 0, 0); elf_a64_pic.set_sym(1, exp, 0x12, 1, 0)
+    elf_a64_pic.set_sym(2, i0, 0x12, 0, 0);  elf_a64_pic.set_sym(3, i1, 0x12, 0, 0)
+    elf_a64_pic.set_sym(4, i2, 0x12, 0, 0);  elf_a64_pic.set_sym(5, i3, 0x12, 0, 0)
+    elf_a64_pic.set_sym(6, i4, 0x12, 0, 0);  elf_a64_pic.set_sym(7, i5, 0x12, 0, 0)
+    elf_a64_pic.set_sym(8, i6, 0x12, 0, 0);  elf_a64_pic.set_sym(9, i7, 0x12, 0, 0)
+    elf_a64_pic.set_sym(10, i8, 0x12, 0, 0); elf_a64_pic.set_sym(11, i9, 0x12, 0, 0)
+    elf_a64_pic.set_sym(12, i10, 0x12, 0, 0); elf_a64_pic.set_sym(13, i11, 0x12, 0, 0)
+    elf_a64_pic.set_sym(14, i12, 0x12, 0, 0); elf_a64_pic.set_sym(15, i13, 0x12, 0, 0)
+    elf_a64_pic.set_sym(16, i14, 0x12, 0, 0); elf_a64_pic.set_sym(17, i15, 0x12, 0, 0)
+    elf_a64_pic.set_sym(18, i16, 0x12, 0, 0)
+
+    elf_a64_pic.ralign(4); r_hash = elf_a64_pic.rl()
+    elf_a64_pic.hash_reset(8, 19)
+    elf_a64_pic.add_sym_hash("ANativeActivity_onCreate", 1); elf_a64_pic.add_sym_hash("ALooper_forThread", 2)
+    elf_a64_pic.add_sym_hash("AInputQueue_attachLooper", 3); elf_a64_pic.add_sym_hash("AInputQueue_detachLooper", 4)
+    elf_a64_pic.add_sym_hash("AInputQueue_getEvent", 5); elf_a64_pic.add_sym_hash("AInputQueue_preDispatchEvent", 6)
+    elf_a64_pic.add_sym_hash("AInputQueue_finishEvent", 7); elf_a64_pic.add_sym_hash("AInputEvent_getType", 8)
+    elf_a64_pic.add_sym_hash("AMotionEvent_getAction", 9); elf_a64_pic.add_sym_hash("AMotionEvent_getX", 10)
+    elf_a64_pic.add_sym_hash("AMotionEvent_getY", 11); elf_a64_pic.add_sym_hash("AChoreographer_getInstance", 12)
+    elf_a64_pic.add_sym_hash("AChoreographer_postFrameCallback", 13); elf_a64_pic.add_sym_hash("ANativeWindow_getWidth", 14)
+    elf_a64_pic.add_sym_hash("ANativeWindow_getHeight", 15); elf_a64_pic.add_sym_hash("vkCreateInstance", 16)
+    elf_a64_pic.add_sym_hash("vkGetInstanceProcAddr", 17); elf_a64_pic.add_sym_hash("vkGetDeviceProcAddr", 18)
+    elf_a64_pic.hash_emit(8, 19)
+
+    elf_a64_pic.ralign(8); r_rela = elf_a64_pic.rl()
+    elf_a64_pic.emit_rela_got(GOT_OFF, NUM_IMPS)
+    r_rela_sz = elf_a64_pic.rl() - r_rela
+
+    spv_sl = g_spv[0..16384]; spv_p = sys.slice_ptr(spv_sl)
+    r_vs_sz = spirv.emit_ui_vert(spv_p); r_vs = elf_a64_pic.rbytes(spv_sl, r_vs_sz)
+    r_fs_sz = spirv.emit_ui_sdf_frag(spv_p); r_fs = elf_a64_pic.rbytes(spv_sl, r_fs_sz)
+
+    r_app = elf_a64_pic.rstr("STRATA"); r_main = elf_a64_pic.rstr("main")
+    r_esf = elf_a64_pic.rstr("VK_KHR_surface"); r_eas = elf_a64_pic.rstr("VK_KHR_android_surface")
+    r_esw = elf_a64_pic.rstr("VK_KHR_swapchain")
+    r_epd = elf_a64_pic.rstr("vkEnumeratePhysicalDevices"); r_csf = elf_a64_pic.rstr("vkCreateAndroidSurfaceKHR")
+    r_cdv = elf_a64_pic.rstr("vkCreateDevice"); r_gdq = elf_a64_pic.rstr("vkGetDeviceQueue")
+    r_cap = elf_a64_pic.rstr("vkGetPhysicalDeviceSurfaceCapabilitiesKHR")
+    r_csw = elf_a64_pic.rstr("vkCreateSwapchainKHR"); r_gsi = elf_a64_pic.rstr("vkGetSwapchainImagesKHR")
+    r_civ = elf_a64_pic.rstr("vkCreateImageView"); r_crp = elf_a64_pic.rstr("vkCreateRenderPass")
+    r_cfb = elf_a64_pic.rstr("vkCreateFramebuffer"); r_csm = elf_a64_pic.rstr("vkCreateShaderModule")
+    r_cpl = elf_a64_pic.rstr("vkCreatePipelineLayout"); r_cgp = elf_a64_pic.rstr("vkCreateGraphicsPipelines")
+    r_ccp = elf_a64_pic.rstr("vkCreateCommandPool"); r_acb = elf_a64_pic.rstr("vkAllocateCommandBuffers")
+    r_cse = elf_a64_pic.rstr("vkCreateSemaphore"); r_cfe = elf_a64_pic.rstr("vkCreateFence")
+    r_ani = elf_a64_pic.rstr("vkAcquireNextImageKHR"); r_wfe = elf_a64_pic.rstr("vkWaitForFences")
+    r_rfe = elf_a64_pic.rstr("vkResetFences"); r_rcb = elf_a64_pic.rstr("vkResetCommandBuffer")
+    r_bcb = elf_a64_pic.rstr("vkBeginCommandBuffer"); r_brp = elf_a64_pic.rstr("vkCmdBeginRenderPass")
+    r_bpi = elf_a64_pic.rstr("vkCmdBindPipeline"); r_svp = elf_a64_pic.rstr("vkCmdSetViewport")
+    r_ssc = elf_a64_pic.rstr("vkCmdSetScissor"); r_pco = elf_a64_pic.rstr("vkCmdPushConstants")
+    r_drw = elf_a64_pic.rstr("vkCmdDraw"); r_erp = elf_a64_pic.rstr("vkCmdEndRenderPass")
+    r_ecb = elf_a64_pic.rstr("vkEndCommandBuffer"); r_qsu = elf_a64_pic.rstr("vkQueueSubmit")
+    r_qpr = elf_a64_pic.rstr("vkQueuePresentKHR"); r_dwi = elf_a64_pic.rstr("vkDeviceWaitIdle")
+    r_dsw = elf_a64_pic.rstr("vkDestroySwapchainKHR"); r_dfb = elf_a64_pic.rstr("vkDestroyFramebuffer")
+    r_div = elf_a64_pic.rstr("vkDestroyImageView"); r_dsf = elf_a64_pic.rstr("vkDestroySurfaceKHR")
+    r_dsm = elf_a64_pic.rstr("vkDestroyShaderModule")
+}
+
+fn emit_vk_init_pipeline() {
+    off_vk_pipe = elf_a64_pic.cl()
+    prolog()
+    zero_scr(256)
+    stw(0x04, 37); stw(0x08, 1); stw(0x0C, 1); stw(0x10, 0); stw(0x14, 2); stw(0x18, 1); stw(0x1C, 0); stw(0x20, 1000001002)
+    elf_a64_pic.emit_add_imm(9, 20, B_SCR + 48); stw(0x04, 2)
+    elf_a64_pic.emit_add_imm(9, 20, B_SCR + 64); stw(0x18, 1); elf_a64_pic.emit_add_imm(11, 20, B_SCR + 48); stx(0x20, 11)
+    elf_a64_pic.emit_add_imm(9, 20, B_SCR + 144); elf_a64_pic.emit_movn_w(10, 0); elf_a64_pic.emit_str32(10, 9, 0x00)
+    stw(0x08, 0x400); stw(0x0C, 0x400); stw(0x14, 0x100)
+    elf_a64_pic.emit_add_imm(9, 20, B_SCR + 176); stw(0x00, 38)
+    stw(0x14, 1); elf_a64_pic.emit_add_imm(11, 20, B_SCR); stx(0x18, 11)
+    stw(0x20, 1); elf_a64_pic.emit_add_imm(11, 20, B_SCR + 64); stx(0x28, 11)
+    stw(0x30, 1); elf_a64_pic.emit_add_imm(11, 20, B_SCR + 144); stx(0x38, 11)
+    elf_a64_pic.emit_ldr64(0, 20, B_DEV); elf_a64_pic.emit_mov(1, 9); elf_a64_pic.emit_mov(2, 31)
+    elf_a64_pic.emit_add_imm(3, 20, B_RPASS); call_proc(P_CREATE_RP); f3 = elf_a64_pic.emit_cbnz_patch(0, 0)
+
+    zero_scr(48); stw(0x00, 16)
+    elf_a64_pic.emit_movw(10, r_vs_sz); elf_a64_pic.emit_str64(10, 9, 0x18); ro_addr(11, r_vs); stx(0x20, 11)
+    elf_a64_pic.emit_ldr64(0, 20, B_DEV); elf_a64_pic.emit_mov(1, 9); elf_a64_pic.emit_mov(2, 31)
+    elf_a64_pic.emit_add_imm(3, 20, B_VS_MOD); call_proc(P_CREATE_SM); f4 = elf_a64_pic.emit_cbnz_patch(0, 0)
+    elf_a64_pic.emit_add_imm(9, 20, B_SCR)
+    elf_a64_pic.emit_movw(10, r_fs_sz); elf_a64_pic.emit_str64(10, 9, 0x18); ro_addr(11, r_fs); stx(0x20, 11)
+    elf_a64_pic.emit_ldr64(0, 20, B_DEV); elf_a64_pic.emit_mov(1, 9); elf_a64_pic.emit_mov(2, 31)
+    elf_a64_pic.emit_add_imm(3, 20, B_FS_MOD); call_proc(P_CREATE_SM); f5 = elf_a64_pic.emit_cbnz_patch(0, 0)
+
+    zero_scr(80); stw(0x00, 0x10); stw(0x04, 0); stw(0x08, 32)
+    elf_a64_pic.emit_add_imm(9, 20, B_SCR + 16); stw(0x00, 30); stw(0x20, 1)
+    elf_a64_pic.emit_add_imm(11, 20, B_SCR); stx(0x28, 11)
+    elf_a64_pic.emit_ldr64(0, 20, B_DEV); elf_a64_pic.emit_mov(1, 9); elf_a64_pic.emit_mov(2, 31)
+    elf_a64_pic.emit_add_imm(3, 20, B_PLAYOUT); call_proc(P_CREATE_PL); f6 = elf_a64_pic.emit_cbnz_patch(0, 0)
+
+    zero_scr(624); ro_addr(21, r_main)
+    stw(0x00, 18); stw(0x14, 1); elf_a64_pic.emit_ldr64(11, 20, B_VS_MOD); stx(0x18, 11); stx(0x20, 21)
+    elf_a64_pic.emit_add_imm(9, 20, B_SCR + 48); stw(0x00, 18); stw(0x14, 0x10)
+    elf_a64_pic.emit_ldr64(11, 20, B_FS_MOD); stx(0x18, 11); stx(0x20, 21)
+    elf_a64_pic.emit_add_imm(9, 20, B_SCR + 96);  stw(0x00, 19)
+    elf_a64_pic.emit_add_imm(9, 20, B_SCR + 144); stw(0x00, 20); stw(0x14, 3)
+    elf_a64_pic.emit_add_imm(9, 20, B_SCR + 176); stw(0x00, 22); stw(0x14, 1); stw(0x20, 1)
+    elf_a64_pic.emit_add_imm(9, 20, B_SCR + 224); stw(0x00, 23); stw(0x3C, 0x3F800000)
+    elf_a64_pic.emit_add_imm(9, 20, B_SCR + 288); stw(0x00, 24); stw(0x14, 1)
+    elf_a64_pic.emit_add_imm(9, 20, B_SCR + 336); stw(0x1C, 0x0F)
+    elf_a64_pic.emit_add_imm(9, 20, B_SCR + 368); stw(0x00, 26); stw(0x1C, 1)
+    elf_a64_pic.emit_add_imm(11, 20, B_SCR + 336); stx(0x20, 11)
+    elf_a64_pic.emit_movw(10, 1); elf_a64_pic.emit_str32(10, 20, B_DYN_ST + 4)
+    elf_a64_pic.emit_add_imm(9, 20, B_SCR + 424); stw(0x00, 27); stw(0x14, 2)
+    elf_a64_pic.emit_add_imm(11, 20, B_DYN_ST); stx(0x18, 11)
+    elf_a64_pic.emit_add_imm(9, 20, B_SCR + 464); stw(0x00, 28); stw(0x14, 2)
+    elf_a64_pic.emit_add_imm(11, 20, B_SCR); stx(0x18, 11); elf_a64_pic.emit_add_imm(11, 20, B_SCR + 96); stx(0x20, 11)
+    elf_a64_pic.emit_add_imm(11, 20, B_SCR + 144); stx(0x28, 11); elf_a64_pic.emit_add_imm(11, 20, B_SCR + 176); stx(0x38, 11)
+    elf_a64_pic.emit_add_imm(11, 20, B_SCR + 224); stx(0x40, 11); elf_a64_pic.emit_add_imm(11, 20, B_SCR + 288); stx(0x48, 11)
+    elf_a64_pic.emit_add_imm(11, 20, B_SCR + 368); stx(0x58, 11); elf_a64_pic.emit_add_imm(11, 20, B_SCR + 424); stx(0x60, 11)
+    elf_a64_pic.emit_ldr64(11, 20, B_PLAYOUT); stx(0x68, 11); elf_a64_pic.emit_ldr64(11, 20, B_RPASS); stx(0x70, 11)
+    elf_a64_pic.emit_movn_w(10, 0); elf_a64_pic.emit_str32(10, 9, 0x88)
+    elf_a64_pic.emit_ldr64(0, 20, B_DEV); elf_a64_pic.emit_mov(1, 31); elf_a64_pic.emit_movw(2, 1)
+    elf_a64_pic.emit_mov(3, 9); elf_a64_pic.emit_mov(4, 31); elf_a64_pic.emit_add_imm(5, 20, B_PIPE)
+    call_proc(P_CREATE_GP); f7 = elf_a64_pic.emit_cbnz_patch(0, 0)
+    elf_a64_pic.emit_ldr64(0, 20, B_DEV); elf_a64_pic.emit_ldr64(1, 20, B_VS_MOD); elf_a64_pic.emit_mov(2, 31); call_proc(P_DESTROY_SM)
+    elf_a64_pic.emit_ldr64(0, 20, B_DEV); elf_a64_pic.emit_ldr64(1, 20, B_FS_MOD); elf_a64_pic.emit_mov(2, 31); call_proc(P_DESTROY_SM)
+
+    zero_scr(48); stw(0x00, 39); stw(0x10, 2)
+    elf_a64_pic.emit_ldr64(0, 20, B_DEV); elf_a64_pic.emit_mov(1, 9); elf_a64_pic.emit_mov(2, 31)
+    elf_a64_pic.emit_add_imm(3, 20, B_CPOOL); call_proc(P_CREATE_CP)
+    zero_scr(48); stw(0x00, 40); elf_a64_pic.emit_ldr64(11, 20, B_CPOOL); stx(0x10, 11); stw(0x1C, 1)
+    elf_a64_pic.emit_ldr64(0, 20, B_DEV); elf_a64_pic.emit_mov(1, 9); elf_a64_pic.emit_add_imm(2, 20, B_CMDBUF); call_proc(P_ALLOC_CB)
+    zero_scr(32); stw(0x00, 9)
+    elf_a64_pic.emit_ldr64(0, 20, B_DEV); elf_a64_pic.emit_mov(1, 9); elf_a64_pic.emit_mov(2, 31); elf_a64_pic.emit_add_imm(3, 20, B_SEM_ACQ); call_proc(P_CREATE_SEM)
+    elf_a64_pic.emit_ldr64(0, 20, B_DEV); elf_a64_pic.emit_add_imm(1, 20, B_SCR); elf_a64_pic.emit_mov(2, 31); elf_a64_pic.emit_add_imm(3, 20, B_SEM_REN); call_proc(P_CREATE_SEM)
+    zero_scr(32); stw(0x00, 8); stw(0x10, 1)
+    elf_a64_pic.emit_ldr64(0, 20, B_DEV); elf_a64_pic.emit_mov(1, 9); elf_a64_pic.emit_mov(2, 31); elf_a64_pic.emit_add_imm(3, 20, B_FENCE); call_proc(P_CREATE_FEN)
+    elf_a64_pic.emit_movw(10, 0x400);      elf_a64_pic.emit_str32(10, 20, B_WAIT_STG)
+    elf_a64_pic.emit_movw(10, 0x42400000); elf_a64_pic.emit_str32(10, 20, B_PUSH + 16)
+    elf_a64_pic.emit_movw(10, 0x43340000); elf_a64_pic.emit_str32(10, 20, B_PUSH + 20)
+    elf_a64_pic.emit_movw(10, 1);          elf_a64_pic.emit_str32(10, 20, B_INIT)
+    ok = elf_a64_pic.cl(); epilog()
+    elf_a64_pic.patch_cb(f3, ok); elf_a64_pic.patch_cb(f4, ok); elf_a64_pic.patch_cb(f5, ok)
+    elf_a64_pic.patch_cb(f6, ok); elf_a64_pic.patch_cb(f7, ok)
+}
+
+fn emit_vk_init_device() {
+    off_vk_init = elf_a64_pic.cl(); prolog()
+    elf_a64_pic.emit_ldr32(8, 20, B_INIT); skip_i = elf_a64_pic.emit_cbnz_patch(8, 0)
+    zero_scr(192); ro_addr(11, r_app)
+    stx(0x10, 11); stw(0x18, 1); stx(0x20, 11); stw(0x28, 1); stw(0x2C, 0x00401000)
+    ro_addr(12, r_esf); ro_addr(13, r_eas)
+    elf_a64_pic.emit_str64(12, 20, B_EXT_PT); elf_a64_pic.emit_str64(13, 20, B_EXT_PT + 8)
+    elf_a64_pic.emit_add_imm(9, 20, B_SCR + 64); stw(0x00, 1)
+    elf_a64_pic.emit_add_imm(11, 20, B_SCR); stx(0x18, 11)
+    stw(0x30, 2); elf_a64_pic.emit_add_imm(11, 20, B_EXT_PT); stx(0x38, 11)
+    elf_a64_pic.emit_mov(0, 9); elf_a64_pic.emit_mov(1, 31); elf_a64_pic.emit_add_imm(2, 20, B_INST); call_got(14)
+    f0 = elf_a64_pic.emit_cbnz_patch(0, 0)
+    ld_ip(r_epd, P_ENUM_PHYS); ld_ip(r_csf, P_CREATE_SURF); ld_ip(r_cdv, P_CREATE_DEV)
+    ld_ip(r_cap, P_SURF_CAPS); ld_ip(r_dsf, P_DESTROY_SF)
+    elf_a64_pic.emit_movw(8, 1); elf_a64_pic.emit_str32(8, 20, B_TMP)
+    elf_a64_pic.emit_ldr64(0, 20, B_INST); elf_a64_pic.emit_add_imm(1, 20, B_TMP); elf_a64_pic.emit_add_imm(2, 20, B_PHYS)
+    call_proc(P_ENUM_PHYS); elf_a64_pic.emit_ldr64(8, 20, B_PHYS); f1 = elf_a64_pic.emit_cbz_patch(8, 1)
+    zero_scr(192); elf_a64_pic.emit_movw(8, 0x3F800000); elf_a64_pic.emit_str32(8, 20, B_PRIO)
+    stw(0x00, 2); stw(0x18, 1); elf_a64_pic.emit_add_imm(11, 20, B_PRIO); stx(0x20, 11)
+    ro_addr(12, r_esw); elf_a64_pic.emit_str64(12, 20, B_EXT_PT)
+    elf_a64_pic.emit_add_imm(9, 20, B_SCR + 64); stw(0x00, 3); stw(0x14, 1)
+    elf_a64_pic.emit_add_imm(11, 20, B_SCR); stx(0x18, 11)
+    stw(0x30, 1); elf_a64_pic.emit_add_imm(11, 20, B_EXT_PT); stx(0x38, 11)
+    elf_a64_pic.emit_ldr64(0, 20, B_PHYS); elf_a64_pic.emit_mov(1, 9); elf_a64_pic.emit_mov(2, 31); elf_a64_pic.emit_add_imm(3, 20, B_DEV)
+    call_proc(P_CREATE_DEV); f2 = elf_a64_pic.emit_cbnz_patch(0, 0)
+    ld_dp(r_gdq, P_GET_Q); ld_dp(r_csw, P_CREATE_SW); ld_dp(r_gsi, P_GET_SW_IMGS); ld_dp(r_civ, P_CREATE_IV)
+    ld_dp(r_crp, P_CREATE_RP); ld_dp(r_cfb, P_CREATE_FB); ld_dp(r_csm, P_CREATE_SM); ld_dp(r_cpl, P_CREATE_PL)
+    ld_dp(r_cgp, P_CREATE_GP); ld_dp(r_ccp, P_CREATE_CP); ld_dp(r_acb, P_ALLOC_CB); ld_dp(r_cse, P_CREATE_SEM)
+    ld_dp(r_cfe, P_CREATE_FEN); ld_dp(r_ani, P_ACQ_IMG); ld_dp(r_wfe, P_WAIT_FEN); ld_dp(r_rfe, P_RST_FEN)
+    ld_dp(r_rcb, P_RST_CB); ld_dp(r_bcb, P_BEG_CB); ld_dp(r_brp, P_BEG_RP); ld_dp(r_bpi, P_BIND_PIPE)
+    ld_dp(r_svp, P_SET_VP); ld_dp(r_ssc, P_SET_SC); ld_dp(r_pco, P_PUSH_C); ld_dp(r_drw, P_DRAW)
+    ld_dp(r_erp, P_END_RP); ld_dp(r_ecb, P_END_CB); ld_dp(r_qsu, P_Q_SUBMIT); ld_dp(r_qpr, P_Q_PRESENT)
+    ld_dp(r_dwi, P_DEV_IDLE); ld_dp(r_dsw, P_DESTROY_SW); ld_dp(r_dfb, P_DESTROY_FB); ld_dp(r_div, P_DESTROY_IV)
+    ld_dp(r_dsm, P_DESTROY_SM)
+    elf_a64_pic.emit_ldr64(0, 20, B_DEV); elf_a64_pic.emit_mov(1, 31); elf_a64_pic.emit_mov(2, 31)
+    elf_a64_pic.emit_add_imm(3, 20, B_QUEUE); call_proc(P_GET_Q)
+    call_local(off_vk_pipe)
+    ok = elf_a64_pic.cl(); epilog()
+    elf_a64_pic.patch_cb(skip_i, ok); elf_a64_pic.patch_cb(f0, ok)
+    elf_a64_pic.patch_cb(f1, ok); elf_a64_pic.patch_cb(f2, ok)
+}
+
+fn emit_vk_swapchain() {
+    off_vk_swap = elf_a64_pic.cl(); prolog(); elf_a64_pic.emit_mov(19, 0)
+    elf_a64_pic.emit_ldr32(8, 20, B_INIT); nd = elf_a64_pic.emit_cbz_patch(8, 0)
+    zero_scr(48); stw(0x00, 1000008000); stx(0x18, 19)
+    elf_a64_pic.emit_ldr64(0, 20, B_INST); elf_a64_pic.emit_mov(1, 9); elf_a64_pic.emit_mov(2, 31)
+    elf_a64_pic.emit_add_imm(3, 20, B_SURF); call_proc(P_CREATE_SURF); ns = elf_a64_pic.emit_cbnz_patch(0, 0)
+    elf_a64_pic.emit_ldr64(0, 20, B_PHYS); elf_a64_pic.emit_ldr64(1, 20, B_SURF)
+    elf_a64_pic.emit_add_imm(2, 20, B_CAPS); call_proc(P_SURF_CAPS)
+    elf_a64_pic.emit_mov(0, 19); call_got(12); elf_a64_pic.emit_str32(0, 20, B_WIDTH)
+    elf_a64_pic.emit_mov(0, 19); call_got(13); elf_a64_pic.emit_str32(0, 20, B_HEIGHT)
+    elf_a64_pic.emit_ldr32(0, 20, B_WIDTH);  elf_a64_pic.emit_ucvtf_s0(0); elf_a64_pic.emit_str_s0(20, B_PUSH + 0)
+    elf_a64_pic.emit_ldr32(0, 20, B_HEIGHT); elf_a64_pic.emit_ucvtf_s0(0); elf_a64_pic.emit_str_s0(20, B_PUSH + 4)
+    elf_a64_pic.emit_ldr32(0, 20, B_WIDTH);  elf_a64_pic.cw32(0x53017C00); elf_a64_pic.emit_ucvtf_s0(0); elf_a64_pic.emit_str_s0(20, B_PUSH + 8)
+    elf_a64_pic.emit_ldr32(0, 20, B_HEIGHT); elf_a64_pic.cw32(0x53017C00); elf_a64_pic.emit_ucvtf_s0(0); elf_a64_pic.emit_str_s0(20, B_PUSH + 12)
+    zero_scr(112); stw(0x00, 1000001000); elf_a64_pic.emit_ldr64(11, 20, B_SURF); stx(0x18, 11)
+    stw(0x20, 2); stw(0x24, 37); stw(0x28, 0)
+    elf_a64_pic.emit_ldr32(10, 20, B_WIDTH);  elf_a64_pic.emit_str32(10, 9, 0x2C)
+    elf_a64_pic.emit_ldr32(10, 20, B_HEIGHT); elf_a64_pic.emit_str32(10, 9, 0x30)
+    stw(0x34, 1); stw(0x38, 0x10); stw(0x50, 1)
+    elf_a64_pic.emit_ldr32(10, 20, B_CAPS + 0x2C); elf_a64_pic.cw32(0x7200015F)
+    io = elf_a64_pic.emit_bcond_patch(1); elf_a64_pic.emit_movw(10, 8); ba = elf_a64_pic.emit_b_patch()
+    elf_a64_pic.patch_bcond(io, elf_a64_pic.cl()); elf_a64_pic.emit_movw(10, 1); elf_a64_pic.patch_b(ba, elf_a64_pic.cl())
+    elf_a64_pic.emit_str32(10, 9, 0x54); stw(0x58, 2); stw(0x5C, 1)
+    elf_a64_pic.emit_ldr64(0, 20, B_DEV); elf_a64_pic.emit_mov(1, 9); elf_a64_pic.emit_mov(2, 31)
+    elf_a64_pic.emit_add_imm(3, 20, B_SWAP); call_proc(P_CREATE_SW); nw = elf_a64_pic.emit_cbnz_patch(0, 0)
+    elf_a64_pic.emit_movw(10, 4); elf_a64_pic.emit_str32(10, 20, B_SW_COUNT)
+    elf_a64_pic.emit_ldr64(0, 20, B_DEV); elf_a64_pic.emit_ldr64(1, 20, B_SWAP)
+    elf_a64_pic.emit_add_imm(2, 20, B_SW_COUNT); elf_a64_pic.emit_add_imm(3, 20, B_IMGS); call_proc(P_GET_SW_IMGS)
+    elf_a64_pic.emit_mov(21, 31); lp = elf_a64_pic.cl()
+    elf_a64_pic.emit_ldr32(10, 20, B_SW_COUNT); elf_a64_pic.cw32(0x6B0A02BF); dn = elf_a64_pic.emit_bcond_patch(2)
+    zero_scr(80); stw(0x00, 15)
+    elf_a64_pic.emit_add_imm(12, 20, B_IMGS); elf_a64_pic.emit_add_lsl3(12, 12, 21); elf_a64_pic.emit_ldr64(11, 12, 0)
+    stx(0x18, 11); stw(0x20, 1); stw(0x24, 37); stw(0x38, 1); stw(0x40, 1); stw(0x48, 1)
+    elf_a64_pic.emit_add_imm(22, 20, B_VIEWS); elf_a64_pic.emit_add_lsl3(22, 22, 21)
+    elf_a64_pic.emit_ldr64(0, 20, B_DEV); elf_a64_pic.emit_mov(1, 9); elf_a64_pic.emit_mov(2, 31); elf_a64_pic.emit_mov(3, 22); call_proc(P_CREATE_IV)
+    zero_scr(64); stw(0x00, 37); elf_a64_pic.emit_ldr64(11, 20, B_RPASS); stx(0x18, 11); stw(0x20, 1); stx(0x28, 22)
+    elf_a64_pic.emit_ldr32(10, 20, B_WIDTH); elf_a64_pic.emit_str32(10, 9, 0x30)
+    elf_a64_pic.emit_ldr32(10, 20, B_HEIGHT); elf_a64_pic.emit_str32(10, 9, 0x34); stw(0x38, 1)
+    elf_a64_pic.emit_add_imm(23, 20, B_FBS); elf_a64_pic.emit_add_lsl3(23, 23, 21)
+    elf_a64_pic.emit_ldr64(0, 20, B_DEV); elf_a64_pic.emit_mov(1, 9); elf_a64_pic.emit_mov(2, 31); elf_a64_pic.emit_mov(3, 23); call_proc(P_CREATE_FB)
+    elf_a64_pic.emit_add_imm(21, 21, 1); br = elf_a64_pic.emit_b_patch(); elf_a64_pic.patch_b(br, lp)
+    elf_a64_pic.patch_bcond(dn, elf_a64_pic.cl())
+    end = elf_a64_pic.cl(); epilog()
+    elf_a64_pic.patch_cb(nd, end); elf_a64_pic.patch_cb(ns, end); elf_a64_pic.patch_cb(nw, end)
+}
+
+fn emit_vk_render() {
+    off_render = elf_a64_pic.cl(); prolog()
+    elf_a64_pic.emit_ldr64(8, 20, B_SWAP); r0 = elf_a64_pic.emit_cbz_patch(8, 1)
+    elf_a64_pic.emit_ldr64(8, 20, B_WINDOW); r1 = elf_a64_pic.emit_cbz_patch(8, 1)
+    elf_a64_pic.emit_ldr64(0, 20, B_DEV); elf_a64_pic.emit_movw(1, 1); elf_a64_pic.emit_add_imm(2, 20, B_FENCE)
+    elf_a64_pic.emit_movw(3, 1); elf_a64_pic.cw32(0x92800004); call_proc(P_WAIT_FEN)
+    elf_a64_pic.emit_ldr64(0, 20, B_DEV); elf_a64_pic.emit_ldr64(1, 20, B_SWAP); elf_a64_pic.cw32(0x92800002)
+    elf_a64_pic.emit_ldr64(3, 20, B_SEM_ACQ); elf_a64_pic.emit_mov(4, 31)
+    elf_a64_pic.emit_add_imm(5, 20, B_IMG_IDX); call_proc(P_ACQ_IMG); r2 = elf_a64_pic.emit_cbnz_patch(0, 0)
+    elf_a64_pic.emit_ldr64(0, 20, B_DEV); elf_a64_pic.emit_movw(1, 1); elf_a64_pic.emit_add_imm(2, 20, B_FENCE); call_proc(P_RST_FEN)
+    elf_a64_pic.emit_ldr64(0, 20, B_CMDBUF); elf_a64_pic.emit_mov(1, 31); call_proc(P_RST_CB)
+    zero_scr(32); stw(0x00, 42); elf_a64_pic.emit_ldr64(0, 20, B_CMDBUF); elf_a64_pic.emit_mov(1, 9); call_proc(P_BEG_CB)
+    zero_scr(80); stw(0x00, 43); elf_a64_pic.emit_ldr64(11, 20, B_RPASS); stx(0x10, 11)
+    elf_a64_pic.emit_ldr32(12, 20, B_IMG_IDX); elf_a64_pic.emit_add_imm(13, 20, B_FBS)
+    elf_a64_pic.emit_add_lsl3(13, 13, 12); elf_a64_pic.emit_ldr64(11, 13, 0); stx(0x18, 11)
+    elf_a64_pic.emit_ldr32(10, 20, B_WIDTH); elf_a64_pic.emit_str32(10, 9, 0x28)
+    elf_a64_pic.emit_ldr32(10, 20, B_HEIGHT); elf_a64_pic.emit_str32(10, 9, 0x2C)
+    stw(0x30, 1); elf_a64_pic.emit_add_imm(11, 20, B_SCR + 64); stx(0x38, 11)
+    elf_a64_pic.emit_movw(10, 0x3D916873); elf_a64_pic.emit_str32(10, 11, 0)
+    elf_a64_pic.emit_movw(10, 0x3DC08312); elf_a64_pic.emit_str32(10, 11, 4)
+    elf_a64_pic.emit_movw(10, 0x3E000000); elf_a64_pic.emit_str32(10, 11, 8)
+    elf_a64_pic.emit_movw(10, 0x3F800000); elf_a64_pic.emit_str32(10, 11, 12)
+    elf_a64_pic.emit_ldr64(0, 20, B_CMDBUF); elf_a64_pic.emit_mov(1, 9); elf_a64_pic.emit_mov(2, 31); call_proc(P_BEG_RP)
+    elf_a64_pic.emit_ldr64(0, 20, B_CMDBUF); elf_a64_pic.emit_mov(1, 31); elf_a64_pic.emit_ldr64(2, 20, B_PIPE); call_proc(P_BIND_PIPE)
+    zero_scr(48)
+    elf_a64_pic.emit_ldr32(0, 20, B_WIDTH); elf_a64_pic.emit_ucvtf_s0(0); elf_a64_pic.emit_str_s0(9, 0x08)
+    elf_a64_pic.emit_ldr32(0, 20, B_HEIGHT); elf_a64_pic.emit_ucvtf_s0(0); elf_a64_pic.emit_str_s0(9, 0x0C)
+    stw(0x14, 0x3F800000); elf_a64_pic.emit_ldr64(0, 20, B_CMDBUF); elf_a64_pic.emit_mov(1, 31); elf_a64_pic.emit_movw(2, 1); elf_a64_pic.emit_mov(3, 9); call_proc(P_SET_VP)
+    elf_a64_pic.emit_add_imm(9, 20, B_SCR + 32)
+    elf_a64_pic.emit_ldr32(10, 20, B_WIDTH); elf_a64_pic.emit_str32(10, 9, 0x08)
+    elf_a64_pic.emit_ldr32(10, 20, B_HEIGHT); elf_a64_pic.emit_str32(10, 9, 0x0C)
+    elf_a64_pic.emit_ldr64(0, 20, B_CMDBUF); elf_a64_pic.emit_mov(1, 31); elf_a64_pic.emit_movw(2, 1); elf_a64_pic.emit_mov(3, 9); call_proc(P_SET_SC)
+    elf_a64_pic.emit_ldr32(10, 20, B_ACTIVE); elf_a64_pic.cw32(0x7100015F)
+    ia = elf_a64_pic.emit_bcond_patch(1); elf_a64_pic.emit_movw(10, 0); ba = elf_a64_pic.emit_b_patch()
+    elf_a64_pic.patch_bcond(ia, elf_a64_pic.cl()); elf_a64_pic.emit_movw(10, 0x3F800000); elf_a64_pic.patch_b(ba, elf_a64_pic.cl())
+    elf_a64_pic.emit_str32(10, 20, B_PUSH + 24)
+    elf_a64_pic.emit_ldr64(0, 20, B_CMDBUF); elf_a64_pic.emit_ldr64(1, 20, B_PLAYOUT); elf_a64_pic.emit_movw(2, 0x10)
+    elf_a64_pic.emit_mov(3, 31); elf_a64_pic.emit_movw(4, 32); elf_a64_pic.emit_add_imm(5, 20, B_PUSH); call_proc(P_PUSH_C)
+    elf_a64_pic.emit_ldr64(0, 20, B_CMDBUF); elf_a64_pic.emit_movw(1, 3); elf_a64_pic.emit_movw(2, 1); elf_a64_pic.emit_mov(3, 31); elf_a64_pic.emit_mov(4, 31); call_proc(P_DRAW)
+    elf_a64_pic.emit_ldr64(0, 20, B_CMDBUF); call_proc(P_END_RP)
+    elf_a64_pic.emit_ldr64(0, 20, B_CMDBUF); call_proc(P_END_CB)
+    zero_scr(80); stw(0x00, 4); stw(0x10, 1); elf_a64_pic.emit_add_imm(11, 20, B_SEM_ACQ); stx(0x18, 11)
+    elf_a64_pic.emit_add_imm(11, 20, B_WAIT_STG); stx(0x20, 11); stw(0x28, 1); elf_a64_pic.emit_add_imm(11, 20, B_CMDBUF); stx(0x30, 11)
+    stw(0x38, 1); elf_a64_pic.emit_add_imm(11, 20, B_SEM_REN); stx(0x40, 11)
+    elf_a64_pic.emit_ldr64(0, 20, B_QUEUE); elf_a64_pic.emit_movw(1, 1); elf_a64_pic.emit_mov(2, 9); elf_a64_pic.emit_ldr64(3, 20, B_FENCE); call_proc(P_Q_SUBMIT)
+    zero_scr(64); stw(0x00, 1000001001); stw(0x10, 1); elf_a64_pic.emit_add_imm(11, 20, B_SEM_REN); stx(0x18, 11)
+    stw(0x20, 1); elf_a64_pic.emit_add_imm(11, 20, B_SWAP); stx(0x28, 11); elf_a64_pic.emit_add_imm(11, 20, B_IMG_IDX); stx(0x30, 11)
+    elf_a64_pic.emit_ldr64(0, 20, B_QUEUE); elf_a64_pic.emit_mov(1, 9); call_proc(P_Q_PRESENT)
+    dn = elf_a64_pic.cl(); epilog()
+    elf_a64_pic.patch_cb(r0, dn); elf_a64_pic.patch_cb(r1, dn); elf_a64_pic.patch_cb(r2, dn)
+}
+
+fn emit_vk_callbacks() {
+    off_vsync = elf_a64_pic.cl(); prolog()
+    elf_a64_pic.emit_ldr64(8, 20, B_WINDOW); vs_s = elf_a64_pic.emit_cbz_patch(8, 1)
+    call_local(off_render)
+    elf_a64_pic.emit_ldr64(0, 20, B_CHOREO); vs_n = elf_a64_pic.emit_cbz_patch(0, 1)
+    elf_a64_pic.emit_adr_off(1, off_vsync); elf_a64_pic.emit_mov(2, 31); call_got(11)
+    dvs = elf_a64_pic.cl(); epilog(); elf_a64_pic.patch_cb(vs_s, dvs); elf_a64_pic.patch_cb(vs_n, dvs)
+
+    off_wc = elf_a64_pic.cl(); prolog()
+    elf_a64_pic.emit_str64(1, 20, B_WINDOW); elf_a64_pic.emit_mov(19, 1)
+    call_local(off_vk_init); elf_a64_pic.emit_mov(0, 19); call_local(off_vk_swap)
+    call_got(10); elf_a64_pic.emit_str64(0, 20, B_CHOREO); nc = elf_a64_pic.emit_cbz_patch(0, 1)
+    elf_a64_pic.emit_adr_off(1, off_vsync); elf_a64_pic.emit_mov(2, 31); call_got(11)
+    elf_a64_pic.patch_cb(nc, elf_a64_pic.cl()); epilog()
+
+    off_wr = elf_a64_pic.cl(); prolog(); call_local(off_render); epilog()
+
+    off_wd = elf_a64_pic.cl(); prolog()
+    elf_a64_pic.emit_str64(31, 20, B_WINDOW)
+    elf_a64_pic.emit_ldr64(8, 20, B_DEV); nd = elf_a64_pic.emit_cbz_patch(8, 1)
+    elf_a64_pic.emit_mov(0, 8); call_proc(P_DEV_IDLE); elf_a64_pic.emit_mov(21, 31)
+    dl = elf_a64_pic.cl(); elf_a64_pic.emit_ldr32(10, 20, B_SW_COUNT); elf_a64_pic.cw32(0x6B0A02BF)
+    dd = elf_a64_pic.emit_bcond_patch(2)
+    elf_a64_pic.emit_add_imm(12, 20, B_FBS); elf_a64_pic.emit_add_lsl3(12, 12, 21); elf_a64_pic.emit_ldr64(1, 12, 0)
+    zf = elf_a64_pic.emit_cbz_patch(1, 1); elf_a64_pic.emit_ldr64(0, 20, B_DEV); elf_a64_pic.emit_mov(2, 31); call_proc(P_DESTROY_FB); elf_a64_pic.patch_cb(zf, elf_a64_pic.cl())
+    elf_a64_pic.emit_add_imm(12, 20, B_VIEWS); elf_a64_pic.emit_add_lsl3(12, 12, 21); elf_a64_pic.emit_ldr64(1, 12, 0)
+    zi = elf_a64_pic.emit_cbz_patch(1, 1); elf_a64_pic.emit_ldr64(0, 20, B_DEV); elf_a64_pic.emit_mov(2, 31); call_proc(P_DESTROY_IV); elf_a64_pic.patch_cb(zi, elf_a64_pic.cl())
+    elf_a64_pic.emit_add_imm(21, 21, 1); br = elf_a64_pic.emit_b_patch(); elf_a64_pic.patch_b(br, dl); elf_a64_pic.patch_bcond(dd, elf_a64_pic.cl())
+    elf_a64_pic.emit_ldr64(1, 20, B_SWAP); zs = elf_a64_pic.emit_cbz_patch(1, 1)
+    elf_a64_pic.emit_ldr64(0, 20, B_DEV); elf_a64_pic.emit_mov(2, 31); call_proc(P_DESTROY_SW); elf_a64_pic.emit_str64(31, 20, B_SWAP); elf_a64_pic.patch_cb(zs, elf_a64_pic.cl())
+    elf_a64_pic.emit_str32(31, 20, B_SW_COUNT)
+    elf_a64_pic.emit_ldr64(1, 20, B_SURF); zf2 = elf_a64_pic.emit_cbz_patch(1, 1)
+    elf_a64_pic.emit_ldr64(0, 20, B_INST); elf_a64_pic.emit_mov(2, 31); call_proc(P_DESTROY_SF); elf_a64_pic.emit_str64(31, 20, B_SURF); elf_a64_pic.patch_cb(zf2, elf_a64_pic.cl())
+    elf_a64_pic.patch_cb(nd, elf_a64_pic.cl()); epilog()
+
+    off_in = elf_a64_pic.cl(); prolog(); elf_a64_pic.emit_mov(19, 2)
+    il = elf_a64_pic.cl(); elf_a64_pic.emit_mov(0, 19); elf_a64_pic.emit_add_imm(1, 20, B_TMP); call_got(3)
+    elf_a64_pic.cw32(0x7100001F); ie = elf_a64_pic.emit_bcond_patch(11)
+    elf_a64_pic.emit_mov(0, 19); elf_a64_pic.emit_ldr64(1, 20, B_TMP); call_got(4); isk = elf_a64_pic.emit_cbnz_patch(0, 0)
+    elf_a64_pic.emit_ldr64(0, 20, B_TMP); call_got(6); elf_a64_pic.cw32(0x7100081F); nm = elf_a64_pic.emit_bcond_patch(1)
+    elf_a64_pic.emit_ldr64(0, 20, B_TMP); call_got(7); elf_a64_pic.cw32(0x12001C08)
+    elf_a64_pic.cw32(0x7100011F); bdn = elf_a64_pic.emit_bcond_patch(0); elf_a64_pic.cw32(0x7100091F); bmv = elf_a64_pic.emit_bcond_patch(0)
+    elf_a64_pic.emit_str32(31, 20, B_ACTIVE); bac = elf_a64_pic.emit_b_patch()
+    elf_a64_pic.patch_bcond(bdn, elf_a64_pic.cl()); elf_a64_pic.patch_bcond(bmv, elf_a64_pic.cl())
+    elf_a64_pic.emit_movw(10, 1); elf_a64_pic.emit_str32(10, 20, B_ACTIVE); elf_a64_pic.patch_b(bac, elf_a64_pic.cl())
+    elf_a64_pic.emit_ldr64(0, 20, B_TMP); elf_a64_pic.emit_mov(1, 31); call_got(8); elf_a64_pic.emit_str_s0(20, B_PUSH + 8)
+    elf_a64_pic.emit_ldr64(0, 20, B_TMP); elf_a64_pic.emit_mov(1, 31); call_got(9); elf_a64_pic.emit_str_s0(20, B_PUSH + 12)
+    elf_a64_pic.patch_bcond(nm, elf_a64_pic.cl())
+    elf_a64_pic.emit_mov(0, 19); elf_a64_pic.emit_ldr64(1, 20, B_TMP); elf_a64_pic.emit_movw(2, 1); call_got(5)
+    elf_a64_pic.patch_cb(isk, elf_a64_pic.cl()); bi = elf_a64_pic.emit_b_patch(); elf_a64_pic.patch_b(bi, il)
+    elf_a64_pic.patch_bcond(ie, elf_a64_pic.cl()); elf_a64_pic.emit_movw(0, 1); epilog()
+
+    off_ic = elf_a64_pic.cl(); prolog(); elf_a64_pic.emit_mov(19, 1); call_got(0); elf_a64_pic.emit_str64(0, 20, B_LOOPER)
+    elf_a64_pic.emit_mov(1, 0); elf_a64_pic.emit_mov(0, 19); elf_a64_pic.emit_movw(2, 1)
+    elf_a64_pic.emit_adr_off(3, off_in); elf_a64_pic.emit_mov(4, 19); call_got(1); epilog()
+    off_id = elf_a64_pic.cl(); prolog(); elf_a64_pic.emit_mov(0, 1); call_got(2); epilog()
+
+    off_on_create = elf_a64_pic.cl(); elf_a64_pic.emit_ldr64(8, 0, 0)
+    elf_a64_pic.emit_adr_off(9, off_wc); elf_a64_pic.emit_str64(9, 8, 0x38)
+    elf_a64_pic.emit_adr_off(9, off_wr); elf_a64_pic.emit_str64(9, 8, 0x48)
+    elf_a64_pic.emit_adr_off(9, off_wd); elf_a64_pic.emit_str64(9, 8, 0x50)
+    elf_a64_pic.emit_adr_off(9, off_ic); elf_a64_pic.emit_str64(9, 8, 0x58)
+    elf_a64_pic.emit_adr_off(9, off_id); elf_a64_pic.emit_str64(9, 8, 0x60)
+    elf_a64_pic.emit_ret()
+    elf_a64_pic.patch_ro_u32(r_dynsym + 32, TEXT_OFF + off_on_create)
+}
+
+fn emit_rw_section() {
+    elf_a64_pic.wu64(1);  elf_a64_pic.wu64(r_n0)
+    elf_a64_pic.wu64(1);  elf_a64_pic.wu64(r_n1)
+    elf_a64_pic.wu64(14); elf_a64_pic.wu64(r_soname)
+    elf_a64_pic.wu64(5);  elf_a64_pic.wu64(elf_a64_pic.ro_va(r_dynstr))
+    elf_a64_pic.wu64(10); elf_a64_pic.wu64(r_dynstr_sz)
+    elf_a64_pic.wu64(6);  elf_a64_pic.wu64(elf_a64_pic.ro_va(r_dynsym))
+    elf_a64_pic.wu64(11); elf_a64_pic.wu64(24)
+    elf_a64_pic.wu64(4);  elf_a64_pic.wu64(elf_a64_pic.ro_va(r_hash))
+    elf_a64_pic.wu64(7);  elf_a64_pic.wu64(elf_a64_pic.ro_va(r_rela))
+    elf_a64_pic.wu64(8);  elf_a64_pic.wu64(r_rela_sz)
+    elf_a64_pic.wu64(9);  elf_a64_pic.wu64(24)
+    elf_a64_pic.wu64(30); elf_a64_pic.wu64(8)
+    elf_a64_pic.wu64(0);  elf_a64_pic.wu64(0)
+    for i in 0..NUM_IMPS { elf_a64_pic.wu64(0) }
+    elf_a64_pic.wu64(0) # align BSS_OFF = 0x20160
+}
+
+out_path = "/tmp/libstrata_vulkan.so"
+if os.argc() >= 2 { out_path = os.argv(1) }
+emit_ro_section()
+emit_vk_init_pipeline()
+emit_vk_init_device()
+emit_vk_swapchain()
+emit_vk_render()
+emit_vk_callbacks()
+emit_rw_section()
+nb = elf_a64_pic.write_et_dyn_so(out_path, DYN_ENTRIES, BSS_SIZE)
+if nb < 0 {
+    print("error: cannot open output .so (errno={nb})")
+    exit(1)
+}
+print("OK libstrata_vulkan.so ({nb} B, {elf_a64_pic.cl()} B PIC .text, vert={r_vs_sz} B + frag={r_fs_sz} B SPIR-V 1.3, {NUM_IMPS} imports, 0 libc, 0 GLSL/Kotlin/Java/Gradle)")

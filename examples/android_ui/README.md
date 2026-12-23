@@ -17,13 +17,25 @@ All Kotlin (`MainActivity.kt`) and Gradle (`*.gradle.kts`, `gradle.properties`) 
 ## Build & Verify
 
 ```bash
-# Build & verify libstrata_native.so (zero Android SDK required):
+# CPU zero-copy ANativeWindow prototype -> build/libstrata_native.so:
 ./examples/android_ui/build_app.sh
 
+# GPU hardware-accelerated Vulkan + SPIR-V 1.3 SDF + AChoreographer VSync -> build/libstrata_vulkan.so:
+./examples/android_ui/build_app.sh --vulkan
+
 # Package & sign zero-Gradle / zero-DEX APK (requires Android SDK build-tools):
-ANDROID_JAR="$ANDROID_HOME/platforms/android-35/android.jar" ./examples/android_ui/build_app.sh
-adb install -r build/strata-native.apk
+ANDROID_JAR="$ANDROID_HOME/platforms/android-35/android.jar" ./examples/android_ui/build_app.sh --vulkan
+adb install -r build/strata_vulkan.apk
 ```
+
+### GPU Prototype (`native_vulkan.core` → `build/libstrata_vulkan.so`)
+
+- Zero GLSL, zero `glslc`, zero C, zero NDK, zero Kotlin, zero Java, zero Gradle, zero `libc.so`, zero `DT_TEXTREL`.
+- Calls `std/spirv.core` (`emit_ui_vert` + `emit_ui_sdf_frag`) **at build time** and embeds the live SPIR-V 1.3 graphics shader binaries directly inside `PT_LOAD R--`:
+  - **Vertex shader (`752` B)**: fullscreen triangle driven by `gl_VertexIndex` (signed `i32`), `gl_PerVertex` block output, zero vertex buffers.
+  - **Fragment shader (`1840` B)**: anti-aliased SDF rounded rectangle reacting to touch via 32 B push constants `{res_x, res_y, touch_x, touch_y, radius, half_sz, active, pad}` (cyan `#38BDF8` idle, green `#4ADE80` active, slate `#121820` background).
+- Links `libandroid.so` + `libvulkan.so` (`DF_BIND_NOW`), resolves `VK_KHR_android_surface` / `VK_KHR_swapchain` and device commands via `vkGetInstanceProcAddr` / `vkGetDeviceProcAddr`, and drives frames on hardware VSync via `AChoreographer_getInstance` + `AChoreographer_postFrameCallback` (API 24+).
+- Verified structurally in this sandbox (`readelf`, SysV `.hash`, `.rela.dyn`/`.got`, PIC branch/BSS/RO audit, byte-exact SPIR-V extraction, strict SPIR-V 1.3 checker + VM pixel test). Not yet run on a real Android GPU device or with `spirv-val` / `aapt2` / `apksigner` (not installed here).
 
 *(Headless / Termux binaries still require no APK at all: use `scripts/android_build.sh` for static zero-libc `android-arm64` ELF64 executables.)*
 
