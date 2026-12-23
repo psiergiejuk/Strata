@@ -1,0 +1,636 @@
+//! STRATA Standard Library: png
+//! Pure-STRATA zero-libc PNG encoder/decoder + zlib/DEFLATE codec (RFC 1950/1951/2083).
+//! Decoder supports BTYPE=0 (stored), BTYPE=1 (fixed Huffman), BTYPE=2 (dynamic Huffman),
+//! all 5 PNG filter types (None, Sub, Up, Average, Paeth), and color types 0/2/4/6 (8-bit).
+//! Encoder emits spec-compliant 8-bit RGBA PNGs with Sub filtering and zlib stored blocks.
+
+import std.sys
+
+table _crc_tbl[256] {
+    v: i64
+}
+var _crc_ready: i64 = 0
+
+# DEFLATE Huffman tables (max 288 symbols, max 15 bits)
+table _hl_cnt[16] { v: i64 }
+table _hl_off[16] { v: i64 }
+table _hl_sym[320] { v: i64 }
+table _hd_cnt[16] { v: i64 }
+table _hd_off[16] { v: i64 }
+table _hd_sym[64] { v: i64 }
+table _hc_cnt[16] { v: i64 }
+table _hc_off[16] { v: i64 }
+table _hc_sym[32] { v: i64 }
+table _code_lens[352] { v: i64 }
+table _cl_order[19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+table _len_base[29] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258]
+table _len_ext[29]  = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]
+table _dst_base[30] = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577]
+table _dst_ext[30]  = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13]
+
+# Bitstream reader state
+var _bs_ptr: i64 = 0
+var _bs_len: i64 = 0
+var _bs_pos: i64 = 0
+var _bs_bit: i64 = 0
+var _bs_cnt: i64 = 0
+
+# Decoded metadata returned alongside decode_png
+var _dec_w: i64 = 0
+var _dec_h: i64 = 0
+
+buf _png_hdr[64]
+
+# ============================================================================
+# Low-level byte & endian helpers
+# ============================================================================
+
+@no_alloc
+fn _rd8(addr: i64) -> i64 {
+    aligned = addr & -8
+    shift = (addr & 7) * 8
+    return (__mem_ld64(aligned) >> shift) & 255
+}
+
+@no_alloc
+fn _wr8(addr: i64, val: i64) {
+    aligned = addr & -8
+    shift = (addr & 7) * 8
+    mask = 255 << shift
+    cur = __mem_ld64(aligned)
+    _z = __mem_st64(aligned, (cur & (-1 ^ mask)) | ((val & 255) << shift))
+}
+
+@no_alloc
+fn _rd_be32(p: i64) -> i64 {
+    return (_rd8(p) << 24) | (_rd8(p + 1) << 16) | (_rd8(p + 2) << 8) | _rd8(p + 3)
+}
+
+@no_alloc
+fn _wr_be32(p: i64, v: i64) {
+    _wr8(p, (v >> 24) & 255)
+    _wr8(p + 1, (v >> 16) & 255)
+    _wr8(p + 2, (v >> 8) & 255)
+    _wr8(p + 3, v & 255)
+}
+
+@no_alloc
+fn _wr_le16(p: i64, v: i64) {
+    _wr8(p, v & 255)
+    _wr8(p + 1, (v >> 8) & 255)
+}
+
+# ============================================================================
+# CRC-32 (IEEE 802.3) & Adler-32 (RFC 1950)
+# ============================================================================
+
+@no_alloc
+fn _crc_init() {
+    if _crc_ready == 1 { return }
+    for n in 0..256 {
+        c = n
+        for k in 0..8 {
+            if (c & 1) != 0 {
+                c = 0xEDB88320 ^ (c >> 1)
+            } else {
+                c = c >> 1
+            }
+        }
+        _crc_tbl.v[n] = c & 0xFFFFFFFF
+    }
+    _crc_ready = 1
+}
+
+@no_alloc
+fn crc32(ptr: i64, length: i64) -> i64 {
+    _crc_init()
+    c = 0xFFFFFFFF
+    for i in 0..length {
+        b = _rd8(ptr + i)
+        c = _crc_tbl.v[(c ^ b) & 255] ^ (c >> 8)
+    }
+    return (c ^ 0xFFFFFFFF) & 0xFFFFFFFF
+}
+
+@no_alloc
+fn adler32(ptr: i64, length: i64) -> i64 {
+    s1 = 1
+    s2 = 0
+    for i in 0..length {
+        s1 = (s1 + _rd8(ptr + i)) % 65521
+        s2 = (s2 + s1) % 65521
+    }
+    return ((s2 << 16) | s1) & 0xFFFFFFFF
+}
+
+# ============================================================================
+# RFC 1951 DEFLATE Inflate
+# ============================================================================
+
+@no_alloc
+fn _bs_init(ptr: i64, length: i64) {
+    _bs_ptr = ptr
+    _bs_len = length
+    _bs_pos = 0
+    _bs_bit = 0
+    _bs_cnt = 0
+}
+
+@no_alloc
+fn _bits(n: i64) -> i64 {
+    loop _bs_cnt < n {
+        if _bs_pos >= _bs_len { return -1 }
+        _bs_bit = _bs_bit | (_rd8(_bs_ptr + _bs_pos) << _bs_cnt)
+        _bs_pos = _bs_pos + 1
+        _bs_cnt = _bs_cnt + 8
+    }
+    val = _bs_bit & ((1 << n) - 1)
+    _bs_bit = _bs_bit >> n
+    _bs_cnt = _bs_cnt - n
+    return val
+}
+
+@no_alloc
+fn _bs_align() {
+    rem = _bs_cnt & 7
+    if rem != 0 {
+        _bs_bit = _bs_bit >> rem
+        _bs_cnt = _bs_cnt - rem
+    }
+}
+
+@no_alloc
+fn _huff_build(kind: i64, lens_off: i64, nsym: i64) -> i64 {
+    # kind: 0=litlen, 1=dist, 2=codelen
+    for i in 0..16 {
+        if kind == 0 { _hl_cnt.v[i] = 0 }
+        else if kind == 1 { _hd_cnt.v[i] = 0 }
+        else { _hc_cnt.v[i] = 0 }
+    }
+    for i in 0..nsym {
+        ln = _code_lens.v[lens_off + i]
+        if ln > 15 { return -1 }
+        if kind == 0 { _hl_cnt.v[ln] = _hl_cnt.v[ln] + 1 }
+        else if kind == 1 { _hd_cnt.v[ln] = _hd_cnt.v[ln] + 1 }
+        else { _hc_cnt.v[ln] = _hc_cnt.v[ln] + 1 }
+    }
+    if kind == 0 { _hl_cnt.v[0] = 0 }
+    else if kind == 1 { _hd_cnt.v[0] = 0 }
+    else { _hc_cnt.v[0] = 0 }
+    sum = 0
+    for i in 1..16 {
+        c = if kind == 0 { _hl_cnt.v[i] } else if kind == 1 { _hd_cnt.v[i] } else { _hc_cnt.v[i] }
+        if kind == 0 { _hl_off.v[i] = sum }
+        else if kind == 1 { _hd_off.v[i] = sum }
+        else { _hc_off.v[i] = sum }
+        sum = sum + c
+    }
+    for sym in 0..nsym {
+        ln = _code_lens.v[lens_off + sym]
+        if ln != 0 {
+            if kind == 0 {
+                p = _hl_off.v[ln]
+                _hl_sym.v[p] = sym
+                _hl_off.v[ln] = p + 1
+            } else if kind == 1 {
+                p = _hd_off.v[ln]
+                _hd_sym.v[p] = sym
+                _hd_off.v[ln] = p + 1
+            } else {
+                p = _hc_off.v[ln]
+                _hc_sym.v[p] = sym
+                _hc_off.v[ln] = p + 1
+            }
+        }
+    }
+    return 0
+}
+
+@no_alloc
+fn _huff_dec(kind: i64) -> i64 {
+    code = 0
+    first = 0
+    idx = 0
+    for ln in 1..16 {
+        b = _bits(1)
+        if b < 0 { return -1 }
+        code = code | b
+        cnt = if kind == 0 { _hl_cnt.v[ln] } else if kind == 1 { _hd_cnt.v[ln] } else { _hc_cnt.v[ln] }
+        if code - cnt < first {
+            pos = idx + (code - first)
+            if kind == 0 { return _hl_sym.v[pos] }
+            if kind == 1 { return _hd_sym.v[pos] }
+            return _hc_sym.v[pos]
+        }
+        idx = idx + cnt
+        first = (first + cnt) << 1
+        code = code << 1
+    }
+    return -1
+}
+
+@no_alloc
+fn _build_fixed_tables() {
+    for i in 0..144 { _code_lens.v[i] = 8 }
+    for i in 144..256 { _code_lens.v[i] = 9 }
+    for i in 256..280 { _code_lens.v[i] = 7 }
+    for i in 280..288 { _code_lens.v[i] = 8 }
+    _z1 = _huff_build(0, 0, 288)
+    for i in 0..32 { _code_lens.v[i] = 5 }
+    _z2 = _huff_build(1, 0, 32)
+}
+
+@no_alloc
+fn _build_dyn_tables() -> i64 {
+    hlit = _bits(5) + 257
+    hdist = _bits(5) + 1
+    hclen = _bits(4) + 4
+    if hlit > 286 or hdist > 30 { return -1 }
+    for i in 0..19 { _code_lens.v[320 + i] = 0 }
+    for i in 0..hclen {
+        v = _bits(3)
+        if v < 0 { return -1 }
+        _code_lens.v[320 + _cl_order.v[i]] = v
+    }
+    if _huff_build(2, 320, 19) < 0 { return -1 }
+    tot = hlit + hdist
+    idx = 0
+    loop idx < tot {
+        sym = _huff_dec(2)
+        if sym < 0 { return -1 }
+        if sym < 16 {
+            _code_lens.v[idx] = sym
+            idx = idx + 1
+        } else {
+            rep_val = 0
+            rep_n = 0
+            if sym == 16 {
+                if idx == 0 { return -1 }
+                rep_val = _code_lens.v[idx - 1]
+                rep_n = _bits(2) + 3
+            } else if sym == 17 {
+                rep_n = _bits(3) + 3
+            } else {
+                rep_n = _bits(7) + 11
+            }
+            if idx + rep_n > tot { return -1 }
+            for k in 0..rep_n {
+                _code_lens.v[idx] = rep_val
+                idx = idx + 1
+            }
+        }
+    }
+    if _huff_build(0, 0, hlit) < 0 { return -1 }
+    if _huff_build(1, hlit, hdist) < 0 { return -1 }
+    return 0
+}
+
+@no_alloc
+fn zlib_decompress(src_ptr: i64, src_len: i64, dst_ptr: i64, dst_cap: i64) -> i64 {
+    if src_len < 6 { return -1 }
+    cmf = _rd8(src_ptr)
+    flg = _rd8(src_ptr + 1)
+    if (cmf & 15) != 8 { return -1 }
+    if ((cmf * 256 + flg) % 31) != 0 { return -1 }
+    if (flg & 32) != 0 { return -1 } # preset dict not used in PNG
+    _bs_init(src_ptr + 2, src_len - 2)
+    op = 0
+    bfinal = 0
+    loop bfinal == 0 {
+        bfinal = _bits(1)
+        btype = _bits(2)
+        if bfinal < 0 or btype < 0 { return -1 }
+        if btype == 0 {
+            _bs_align()
+            if _bs_pos + 4 > _bs_len { return -1 }
+            blen = _rd8(_bs_ptr + _bs_pos) | (_rd8(_bs_ptr + _bs_pos + 1) << 8)
+            nlen = _rd8(_bs_ptr + _bs_pos + 2) | (_rd8(_bs_ptr + _bs_pos + 3) << 8)
+            if ((blen ^ nlen) & 0xFFFF) != 0xFFFF { return -1 }
+            _bs_pos = _bs_pos + 4
+            if _bs_pos + blen > _bs_len or op + blen > dst_cap { return -1 }
+            for i in 0..blen {
+                _wr8(dst_ptr + op, _rd8(_bs_ptr + _bs_pos + i))
+                op = op + 1
+            }
+            _bs_pos = _bs_pos + blen
+        } else if btype == 1 or btype == 2 {
+            if btype == 1 {
+                _build_fixed_tables()
+            } else {
+                if _build_dyn_tables() < 0 { return -1 }
+            }
+            loop 1 == 1 {
+                sym = _huff_dec(0)
+                if sym < 0 { return -1 }
+                if sym < 256 {
+                    if op >= dst_cap { return -1 }
+                    _wr8(dst_ptr + op, sym)
+                    op = op + 1
+                } else if sym == 256 {
+                    break
+                } else {
+                    li = sym - 257
+                    if li < 0 or li >= 29 { return -1 }
+                    ext = _len_ext.v[li]
+                    mlen = _len_base.v[li]
+                    if ext > 0 { mlen = mlen + _bits(ext) }
+                    dsym = _huff_dec(1)
+                    if dsym < 0 or dsym >= 30 { return -1 }
+                    dext = _dst_ext.v[dsym]
+                    dist = _dst_base.v[dsym]
+                    if dext > 0 { dist = dist + _bits(dext) }
+                    if dist <= 0 or dist > op or op + mlen > dst_cap { return -1 }
+                    for k in 0..mlen {
+                        _wr8(dst_ptr + op, _rd8(dst_ptr + op - dist))
+                        op = op + 1
+                    }
+                }
+            }
+        } else {
+            return -1
+        }
+    }
+    return op
+}
+
+# ============================================================================
+# PNG Filters
+# ============================================================================
+
+@no_alloc
+fn _paeth(a: i64, b: i64, c: i64) -> i64 {
+    p = a + b - c
+    pa = p - a
+    if pa < 0 { pa = -pa }
+    pb = p - b
+    if pb < 0 { pb = -pb }
+    pc = p - c
+    if pc < 0 { pc = -pc }
+    if pa <= pb and pa <= pc { return a }
+    if pb <= pc { return b }
+    return c
+}
+
+@no_alloc
+fn _unfilter_rows(raw_ptr: i64, w: i64, h: i64, bpp: i64, out_rgba: i64, ctype: i64) -> i64 {
+    stride = w * bpp
+    # Unfilter in-place into row buffer after filter byte (actually store clean bytes at row*stride)
+    for y in 0..h {
+        fpos = raw_ptr + y * (stride + 1)
+        ftype = _rd8(fpos)
+        src_row = fpos + 1
+        dst_row = raw_ptr + y * stride
+        prev_row = raw_ptr + (y - 1) * stride
+        for x in 0..stride {
+            v = _rd8(src_row + x)
+            a = 0
+            b = 0
+            c = 0
+            if x >= bpp { a = _rd8(dst_row + x - bpp) }
+            if y > 0 { b = _rd8(prev_row + x) }
+            if x >= bpp and y > 0 { c = _rd8(prev_row + x - bpp) }
+            if ftype == 1 { v = (v + a) & 255 }
+            else if ftype == 2 { v = (v + b) & 255 }
+            else if ftype == 3 { v = (v + ((a + b) >> 1)) & 255 }
+            else if ftype == 4 { v = (v + _paeth(a, b, c)) & 255 }
+            else if ftype != 0 { return -1 }
+            _wr8(dst_row + x, v)
+        }
+    }
+    # Convert to RGBA8
+    for y in 0..h {
+        srow = raw_ptr + y * stride
+        drow = out_rgba + y * w * 4
+        for x in 0..w {
+            sp = srow + x * bpp
+            dp = drow + x * 4
+            if ctype == 6 {
+                _wr8(dp, _rd8(sp))
+                _wr8(dp + 1, _rd8(sp + 1))
+                _wr8(dp + 2, _rd8(sp + 2))
+                _wr8(dp + 3, _rd8(sp + 3))
+            } else if ctype == 2 {
+                _wr8(dp, _rd8(sp))
+                _wr8(dp + 1, _rd8(sp + 1))
+                _wr8(dp + 2, _rd8(sp + 2))
+                _wr8(dp + 3, 255)
+            } else if ctype == 4 {
+                g = _rd8(sp)
+                _wr8(dp, g)
+                _wr8(dp + 1, g)
+                _wr8(dp + 2, g)
+                _wr8(dp + 3, _rd8(sp + 1))
+            } else {
+                g = _rd8(sp)
+                _wr8(dp, g)
+                _wr8(dp + 1, g)
+                _wr8(dp + 2, g)
+                _wr8(dp + 3, 255)
+            }
+        }
+    }
+    return 0
+}
+
+# ============================================================================
+# Public PNG Encoder & Decoder (file-level helpers used by std.image)
+# ============================================================================
+
+@no_alloc
+fn last_width() -> i64 = _dec_w
+
+@no_alloc
+fn last_height() -> i64 = _dec_h
+
+@no_alloc
+fn _write_chunk(fd: i64, t0: i64, t1: i64, t2: i64, t3: i64, data_ptr: i64, dlen: i64) -> i64 {
+    _wr_be32(_png_hdr.ptr, dlen)
+    _wr8(_png_hdr.ptr + 4, t0)
+    _wr8(_png_hdr.ptr + 5, t1)
+    _wr8(_png_hdr.ptr + 6, t2)
+    _wr8(_png_hdr.ptr + 7, t3)
+    _z1 = sys.write(fd, _png_hdr.ptr, 8)
+    _crc_init()
+    c = 0xFFFFFFFF
+    for i in 4..8 {
+        b = _rd8(_png_hdr.ptr + i)
+        c = _crc_tbl.v[(c ^ b) & 255] ^ (c >> 8)
+    }
+    if dlen > 0 {
+        _z2 = sys.write(fd, data_ptr, dlen)
+        for i in 0..dlen {
+            b = _rd8(data_ptr + i)
+            c = _crc_tbl.v[(c ^ b) & 255] ^ (c >> 8)
+        }
+    }
+    crc = (c ^ 0xFFFFFFFF) & 0xFFFFFFFF
+    _wr_be32(_png_hdr.ptr, crc)
+    _z3 = sys.write(fd, _png_hdr.ptr, 4)
+    return 0
+}
+
+@no_alloc
+fn write_rgba_png(fd: i64, w: i64, h: i64, rgba_ptr: i64) -> i64 {
+    if w <= 0 or h <= 0 or fd < 0 { return -1 }
+    # PNG 8-byte signature
+    _wr8(_png_hdr.ptr + 0, 137)
+    _wr8(_png_hdr.ptr + 1, 80)
+    _wr8(_png_hdr.ptr + 2, 78)
+    _wr8(_png_hdr.ptr + 3, 71)
+    _wr8(_png_hdr.ptr + 4, 13)
+    _wr8(_png_hdr.ptr + 5, 10)
+    _wr8(_png_hdr.ptr + 6, 26)
+    _wr8(_png_hdr.ptr + 7, 10)
+    _z0 = sys.write(fd, _png_hdr.ptr, 8)
+    # IHDR (13 bytes)
+    _wr_be32(_png_hdr.ptr + 16, w)
+    _wr_be32(_png_hdr.ptr + 20, h)
+    _wr8(_png_hdr.ptr + 24, 8)  # bit depth
+    _wr8(_png_hdr.ptr + 25, 6)  # RGBA
+    _wr8(_png_hdr.ptr + 26, 0)  # compression
+    _wr8(_png_hdr.ptr + 27, 0)  # filter
+    _wr8(_png_hdr.ptr + 28, 0)  # interlace none
+    _z1 = _write_chunk(fd, 73, 72, 68, 82, _png_hdr.ptr + 16, 13)
+    # Build filtered scanlines (filter 1 = Sub) + zlib stored blocks in mmap buffer
+    stride = w * 4
+    raw_len = (stride + 1) * h
+    nblocks = (raw_len + 65534) / 65535
+    if nblocks < 1 { nblocks = 1 }
+    idat_cap = 2 + raw_len + nblocks * 5 + 4
+    map_sz = ((raw_len + idat_cap + 4095) >> 12) << 12
+    mem = sys.mmap(0, map_sz, 3, 34, -1, 0)
+    if mem < 0 { return -1 }
+    raw_ptr = mem
+    idat_ptr = mem + raw_len
+    for y in 0..h {
+        rp = raw_ptr + y * (stride + 1)
+        _wr8(rp, 1) # Sub filter
+        srow = rgba_ptr + y * stride
+        for x in 0..stride {
+            cur = _rd8(srow + x)
+            prev = if x >= 4 { _rd8(srow + x - 4) } else { 0 }
+            _wr8(rp + 1 + x, (cur - prev) & 255)
+        }
+    }
+    # Assemble zlib stream: 0x78 0x01 + stored DEFLATE blocks + Adler-32
+    _wr8(idat_ptr, 0x78)
+    _wr8(idat_ptr + 1, 0x01)
+    wp = 2
+    rem = raw_len
+    rp = 0
+    loop rem > 0 or wp == 2 {
+        blk = rem
+        if blk > 65535 { blk = 65535 }
+        bfin = if rem - blk == 0 { 1 } else { 0 }
+        _wr8(idat_ptr + wp, bfin)
+        _wr_le16(idat_ptr + wp + 1, blk)
+        _wr_le16(idat_ptr + wp + 3, blk ^ 0xFFFF)
+        wp = wp + 5
+        for k in 0..blk {
+            _wr8(idat_ptr + wp + k, _rd8(raw_ptr + rp + k))
+        }
+        wp = wp + blk
+        rp = rp + blk
+        rem = rem - blk
+        if rem == 0 { break }
+    }
+    adl = adler32(raw_ptr, raw_len)
+    _wr_be32(idat_ptr + wp, adl)
+    wp = wp + 4
+    _z2 = _write_chunk(fd, 73, 68, 65, 84, idat_ptr, wp)
+    _z3 = _write_chunk(fd, 73, 69, 78, 68, 0, 0)
+    _z4 = sys.munmap(mem, map_sz)
+    return 0
+}
+
+@no_alloc
+fn decode_rgba_png(file_ptr: i64, file_len: i64, out_rgba_ptr_box: i64) -> i64 {
+    # Checks signature, parses IHDR + concatenated IDATs, decodes into a freshly mmap'd RGBA8 buffer.
+    # Writes the mmap'd RGBA8 ptr at out_rgba_ptr_box (i64), returns byte size (w*h*4) or -1.
+    if file_len < 33 { return -1 }
+    if _rd8(file_ptr) != 137 or _rd8(file_ptr + 1) != 80 or _rd8(file_ptr + 2) != 78 or _rd8(file_ptr + 3) != 71 {
+        return -1
+    }
+    # First pass: read IHDR and sum IDAT sizes
+    pos = 8
+    w = 0
+    h = 0
+    bdepth = 0
+    ctype = 0
+    interlace = 0
+    idat_tot = 0
+    loop pos + 12 <= file_len {
+        clen = _rd_be32(file_ptr + pos)
+        t0 = _rd8(file_ptr + pos + 4)
+        t1 = _rd8(file_ptr + pos + 5)
+        t2 = _rd8(file_ptr + pos + 6)
+        t3 = _rd8(file_ptr + pos + 7)
+        if pos + 12 + clen > file_len { return -1 }
+        if t0 == 73 and t1 == 72 and t2 == 68 and t3 == 82 {
+            dp = file_ptr + pos + 8
+            w = _rd_be32(dp)
+            h = _rd_be32(dp + 4)
+            bdepth = _rd8(dp + 8)
+            ctype = _rd8(dp + 9)
+            interlace = _rd8(dp + 12)
+        } else if t0 == 73 and t1 == 68 and t2 == 65 and t3 == 84 {
+            idat_tot = idat_tot + clen
+        } else if t0 == 73 and t1 == 69 and t2 == 78 and t3 == 68 {
+            break
+        }
+        pos = pos + 12 + clen
+    }
+    if w <= 0 or h <= 0 or bdepth != 8 or interlace != 0 or idat_tot < 6 { return -1 }
+    bpp = 0
+    if ctype == 0 { bpp = 1 }
+    else if ctype == 2 { bpp = 3 }
+    else if ctype == 4 { bpp = 2 }
+    else if ctype == 6 { bpp = 4 }
+    else { return -1 }
+    raw_len = (w * bpp + 1) * h
+    tmp_sz = ((idat_tot + raw_len + 4095) >> 12) << 12
+    tmp = sys.mmap(0, tmp_sz, 3, 34, -1, 0)
+    if tmp < 0 { return -1 }
+    # Second pass: concatenate IDAT payloads
+    ip = 0
+    pos = 8
+    loop pos + 12 <= file_len {
+        clen = _rd_be32(file_ptr + pos)
+        t0 = _rd8(file_ptr + pos + 4)
+        t1 = _rd8(file_ptr + pos + 5)
+        t2 = _rd8(file_ptr + pos + 6)
+        t3 = _rd8(file_ptr + pos + 7)
+        if t0 == 73 and t1 == 68 and t2 == 65 and t3 == 84 {
+            for k in 0..clen {
+                _wr8(tmp + ip + k, _rd8(file_ptr + pos + 8 + k))
+            }
+            ip = ip + clen
+        } else if t0 == 73 and t1 == 69 and t2 == 78 and t3 == 68 {
+            break
+        }
+        pos = pos + 12 + clen
+    }
+    raw_ptr = tmp + idat_tot
+    got = zlib_decompress(tmp, idat_tot, raw_ptr, raw_len)
+    if got != raw_len {
+        _z = sys.munmap(tmp, tmp_sz)
+        return -1
+    }
+    rgba_bytes = w * h * 4
+    out_sz = ((rgba_bytes + 4095) >> 12) << 12
+    out_ptr = sys.mmap(0, out_sz, 3, 34, -1, 0)
+    if out_ptr < 0 {
+        _z = sys.munmap(tmp, tmp_sz)
+        return -1
+    }
+    if _unfilter_rows(raw_ptr, w, h, bpp, out_ptr, ctype) < 0 {
+        _z1 = sys.munmap(out_ptr, out_sz)
+        _z2 = sys.munmap(tmp, tmp_sz)
+        return -1
+    }
+    _z = sys.munmap(tmp, tmp_sz)
+    _dec_w = w
+    _dec_h = h
+    _zs = __mem_st64(out_rgba_ptr_box, out_ptr)
+    return rgba_bytes
+}

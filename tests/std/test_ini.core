@@ -1,0 +1,72 @@
+//! Unit tests for std.ini
+
+import std.arena
+import std.ini
+
+buf _ini_doc[1024]
+buf _ini_out[256]
+buf _ini_dst[512]
+
+fn _wr(ptr: i64, pos: i64, s: []u8) -> i64 {
+    for i in 0..s.len { arena.wr8(ptr + pos + i, s[i]) }
+    return pos + s.len
+}
+
+fn _eq(ptr: i64, n: i64, s: []u8) -> i64 {
+    if n != s.len { return 0 }
+    for i in 0..n {
+        if arena.rd8(ptr + i) != s[i] { return 0 }
+    }
+    return 1
+}
+
+test "INI and .env parsing with sections, escapes, and typed lookups" {
+    p = 0
+    p = _wr(_ini_doc.ptr, p, "# global comment\n")
+    p = _wr(_ini_doc.ptr, p, "export APP_ENV = \"prod\\nmode\"\n")
+    p = _wr(_ini_doc.ptr, p, "[server]\n")
+    p = _wr(_ini_doc.ptr, p, "host = 127.0.0.1 ; inline comment\n")
+    p = _wr(_ini_doc.ptr, p, "port = 8443 # hash comment\n")
+    p = _wr(_ini_doc.ptr, p, "tls = yes\n")
+    p = _wr(_ini_doc.ptr, p, "debug = off\n")
+    p = _wr(_ini_doc.ptr, p, "ratio = 0.75\n")
+    p = _wr(_ini_doc.ptr, p, "[db]\n")
+    p = _wr(_ini_doc.ptr, p, "url = 'sqlite://data#1'\n")
+
+    assert(ini.count_sections(_ini_doc.ptr, p) == 2)
+    sn0 = ini.section_name(_ini_doc.ptr, p, 0, _ini_out.ptr, 256)
+    assert(_eq(_ini_out.ptr, sn0, "server") == 1)
+    sn1 = ini.section_name(_ini_doc.ptr, p, 1, _ini_out.ptr, 256)
+    assert(_eq(_ini_out.ptr, sn1, "db") == 1)
+    assert(ini.count_keys(_ini_doc.ptr, p, "server") == 5)
+
+    el = ini.get(_ini_doc.ptr, p, "", "APP_ENV", _ini_out.ptr, 256)
+    assert(el == 9)
+    assert(arena.rd8(_ini_out.ptr + 4) == 10)
+
+    hl = ini.get(_ini_doc.ptr, p, "server", "host", _ini_out.ptr, 256)
+    assert(_eq(_ini_out.ptr, hl, "127.0.0.1") == 1)
+    assert(ini.get_i64(_ini_doc.ptr, p, "server", "port", 0) == 8443)
+    assert(ini.get_bool(_ini_doc.ptr, p, "server", "tls", 0) == 1)
+    assert(ini.get_bool(_ini_doc.ptr, p, "server", "debug", 1) == 0)
+    r = ini.get_f64(_ini_doc.ptr, p, "server", "ratio", 0.0)
+    assert(r > 0.749 and r < 0.751)
+    assert(ini.has(_ini_doc.ptr, p, "server", "missing") == 0)
+
+    ul = ini.get(_ini_doc.ptr, p, "db", "url", _ini_out.ptr, 256)
+    assert(_eq(_ini_out.ptr, ul, "sqlite://data#1") == 1)
+}
+
+test "INI writer roundtrip" {
+    p = 0
+    p = ini.write_section("net", _ini_dst.ptr, 512, p)
+    p = ini.write_kv("bind", "0.0.0.0", _ini_dst.ptr, 512, p)
+    p = ini.write_i64("max_conn", 1024, _ini_dst.ptr, 512, p)
+    p = ini.write_bool("ipv6", 1, _ini_dst.ptr, 512, p)
+    assert(p > 0)
+
+    assert(ini.get_i64(_ini_dst.ptr, p, "net", "max_conn", 0) == 1024)
+    assert(ini.get_bool(_ini_dst.ptr, p, "net", "ipv6", 0) == 1)
+    bl = ini.get(_ini_dst.ptr, p, "net", "bind", _ini_out.ptr, 256)
+    assert(_eq(_ini_out.ptr, bl, "0.0.0.0") == 1)
+}

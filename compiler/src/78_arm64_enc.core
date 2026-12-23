@@ -1,0 +1,359 @@
+# --- Full linux-arm64 (EM_AARCH64) AArch64 Instruction Encoder ---
+# Pure integer, FP/SIMD IEEE-754 f64 (d0..d7), atomics, relocations, and runtime helpers.
+
+fn a64_patch_u32(off: i64, val: i64) {
+    code[off] = val & 0xFF
+    code[off + 1] = (val >> 8) & 0xFF
+    code[off + 2] = (val >> 16) & 0xFF
+    code[off + 3] = (val >> 24) & 0xFF
+}
+
+fn a64_rd_u32(off: i64) -> i64 {
+    return (code[off] & 0xFF) | ((code[off + 1] & 0xFF) << 8) | ((code[off + 2] & 0xFF) << 16) | ((code[off + 3] & 0xFF) << 24)
+}
+
+fn a64_emit_movz(rd: i64, imm16: i64, hw: i64) {
+    emit_u32(0xD2800000 | (hw << 21) | ((imm16 & 0xFFFF) << 5) | (rd & 31))
+}
+
+fn a64_emit_movk(rd: i64, imm16: i64, hw: i64) {
+    emit_u32(0xF2800000 | (hw << 21) | ((imm16 & 0xFFFF) << 5) | (rd & 31))
+}
+
+fn a64_emit_imm64(rd: i64, val: i64) {
+    a64_emit_movz(rd, val & 0xFFFF, 0)
+    h1 = (val >> 16) & 0xFFFF
+    h2 = (val >> 32) & 0xFFFF
+    h3 = (val >> 48) & 0xFFFF
+    if h1 != 0 { a64_emit_movk(rd, h1, 1) }
+    if h2 != 0 { a64_emit_movk(rd, h2, 2) }
+    if h3 != 0 { a64_emit_movk(rd, h3, 3) }
+}
+
+# Fixed 4-instruction movz+3xmovk sequence patched once ro_base/rw_base are known.
+# kind: 0 = .rodata, 1 = .rwdata/.bss
+fn a64_emit_addr_reloc(rd: i64, sym_off: i64, kind: i64) {
+    if g_reloc_cnt >= 16384 {
+        a64_fail(g_tok_i, "too many arm64 relocations (>16384)")
+    }
+    relocs.code_off[g_reloc_cnt] = g_code_len
+    relocs.ro_off[g_reloc_cnt] = sym_off
+    relocs.is_rw[g_reloc_cnt] = kind
+    g_reloc_cnt += 1
+    a64_emit_movz(rd, 0, 0)
+    a64_emit_movk(rd, 0, 1)
+    a64_emit_movk(rd, 0, 2)
+    a64_emit_movk(rd, 0, 3)
+}
+
+fn a64_patch_addr_reloc(pos: i64, addr: i64) {
+    rd = a64_rd_u32(pos) & 31
+    a64_patch_u32(pos + 0, 0xD2800000 | ((addr & 0xFFFF) << 5) | rd)
+    a64_patch_u32(pos + 4, 0xF2A00000 | (((addr >> 16) & 0xFFFF) << 5) | rd)
+    a64_patch_u32(pos + 8, 0xF2C00000 | (((addr >> 32) & 0xFFFF) << 5) | rd)
+    a64_patch_u32(pos + 12, 0xF2E00000 | (((addr >> 48) & 0xFFFF) << 5) | rd)
+}
+
+fn a64_emit_mov(rd: i64, rm: i64) {
+    emit_u32(0xAA0003E0 | ((rm & 31) << 16) | (rd & 31))
+}
+
+fn a64_emit_add(rd: i64, rn: i64, rm: i64) {
+    emit_u32(0x8B000000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31))
+}
+
+fn a64_emit_add_imm(rd: i64, rn: i64, imm12: i64) {
+    if imm12 >= 0 and imm12 < 4096 {
+        emit_u32(0x91000000 | (imm12 << 10) | ((rn & 31) << 5) | (rd & 31))
+    } else {
+        a64_emit_imm64(16, imm12)
+        a64_emit_add(rd, rn, 16)
+    }
+}
+
+fn a64_emit_sub_imm(rd: i64, rn: i64, imm12: i64) {
+    if imm12 >= 0 and imm12 < 4096 {
+        emit_u32(0xD1000000 | (imm12 << 10) | ((rn & 31) << 5) | (rd & 31))
+    } else {
+        a64_emit_imm64(16, imm12)
+        emit_u32(0xCB100000 | ((rn & 31) << 5) | (rd & 31))
+    }
+}
+
+fn a64_emit_sub(rd: i64, rn: i64, rm: i64) {
+    emit_u32(0xCB000000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31))
+}
+
+fn a64_emit_mul(rd: i64, rn: i64, rm: i64) {
+    emit_u32(0x9B007C00 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31))
+}
+
+fn a64_emit_sdiv(rd: i64, rn: i64, rm: i64) {
+    emit_u32(0x9AC00C00 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31))
+}
+
+fn a64_emit_udiv(rd: i64, rn: i64, rm: i64) {
+    emit_u32(0x9AC00800 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31))
+}
+
+fn a64_emit_msub(rd: i64, rn: i64, rm: i64, ra: i64) {
+    emit_u32(0x9B008000 | ((rm & 31) << 16) | ((ra & 31) << 10) | ((rn & 31) << 5) | (rd & 31))
+}
+
+fn a64_emit_and(rd: i64, rn: i64, rm: i64) {
+    emit_u32(0x8A000000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31))
+}
+
+fn a64_emit_orr(rd: i64, rn: i64, rm: i64) {
+    emit_u32(0xAA000000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31))
+}
+
+fn a64_emit_eor(rd: i64, rn: i64, rm: i64) {
+    emit_u32(0xCA000000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31))
+}
+
+fn a64_emit_lslv(rd: i64, rn: i64, rm: i64) {
+    emit_u32(0x9AC02000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31))
+}
+
+fn a64_emit_asrv(rd: i64, rn: i64, rm: i64) {
+    emit_u32(0x9AC02800 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31))
+}
+
+fn a64_emit_lsrv(rd: i64, rn: i64, rm: i64) {
+    emit_u32(0x9AC02400 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31))
+}
+
+fn a64_emit_cmp(rn: i64, rm: i64) {
+    emit_u32(0xEB00001F | ((rm & 31) << 16) | ((rn & 31) << 5))
+}
+
+fn a64_emit_cset(rd: i64, cond: i64) {
+    emit_u32(0x9A9F07E0 | (((cond ^ 1) & 15) << 12) | (rd & 31))
+}
+
+# Memory (x-reg 64-bit, byte 8-bit)
+fn a64_emit_ldr_x(rt: i64, rn: i64) {
+    emit_u32(0xF9400000 | ((rn & 31) << 5) | (rt & 31))
+}
+
+fn a64_emit_str_x(rt: i64, rn: i64) {
+    emit_u32(0xF9000000 | ((rn & 31) << 5) | (rt & 31))
+}
+
+fn a64_emit_ldrb(rt: i64, rn: i64) {
+    emit_u32(0x39400000 | ((rn & 31) << 5) | (rt & 31))
+}
+
+fn a64_emit_strb(rt: i64, rn: i64) {
+    emit_u32(0x39000000 | ((rn & 31) << 5) | (rt & 31))
+}
+
+fn a64_emit_push(rt: i64) {
+    emit_u32(0xF81F0FE0 | (rt & 31))
+}
+
+fn a64_emit_pop(rt: i64) {
+    emit_u32(0xF84107E0 | (rt & 31))
+}
+
+fn a64_emit_stur_fp(rt: i64, simm9: i64) {
+    if simm9 >= -256 and simm9 <= 255 {
+        emit_u32(0xF8000000 | ((simm9 & 0x1FF) << 12) | (29 << 5) | (rt & 31))
+    } else {
+        a64_emit_imm64(16, simm9)
+        a64_emit_add(16, 29, 16)
+        a64_emit_str_x(rt, 16)
+    }
+}
+
+fn a64_emit_ldur_fp(rt: i64, simm9: i64) {
+    if simm9 >= -256 and simm9 <= 255 {
+        emit_u32(0xF8400000 | ((simm9 & 0x1FF) << 12) | (29 << 5) | (rt & 31))
+    } else {
+        a64_emit_imm64(16, simm9)
+        a64_emit_add(16, 29, 16)
+        a64_emit_ldr_x(rt, 16)
+    }
+}
+
+# Hardware IEEE-754 scalar f64 (d0..d7) instructions
+fn a64_emit_fmov_d_x(dd: i64, xn: i64) {
+    emit_u32(0x9E670000 | ((xn & 31) << 5) | (dd & 31))
+}
+
+fn a64_emit_fmov_x_d(xd: i64, dn: i64) {
+    emit_u32(0x9E660000 | ((dn & 31) << 5) | (xd & 31))
+}
+
+fn a64_emit_fadd_d(dd: i64, dn: i64, dm: i64) {
+    emit_u32(0x1E602800 | ((dm & 31) << 16) | ((dn & 31) << 5) | (dd & 31))
+}
+
+fn a64_emit_fsub_d(dd: i64, dn: i64, dm: i64) {
+    emit_u32(0x1E603800 | ((dm & 31) << 16) | ((dn & 31) << 5) | (dd & 31))
+}
+
+fn a64_emit_fmul_d(dd: i64, dn: i64, dm: i64) {
+    emit_u32(0x1E600800 | ((dm & 31) << 16) | ((dn & 31) << 5) | (dd & 31))
+}
+
+fn a64_emit_fdiv_d(dd: i64, dn: i64, dm: i64) {
+    emit_u32(0x1E601800 | ((dm & 31) << 16) | ((dn & 31) << 5) | (dd & 31))
+}
+
+fn a64_emit_fneg_d(dd: i64, dn: i64) {
+    emit_u32(0x1E614000 | ((dn & 31) << 5) | (dd & 31))
+}
+
+fn a64_emit_fabs_d(dd: i64, dn: i64) {
+    emit_u32(0x1E60C000 | ((dn & 31) << 5) | (dd & 31))
+}
+
+fn a64_emit_fsqrt_d(dd: i64, dn: i64) {
+    emit_u32(0x1E61C000 | ((dn & 31) << 5) | (dd & 31))
+}
+
+fn a64_emit_fcmp_d(dn: i64, dm: i64) {
+    emit_u32(0x1E602000 | ((dm & 31) << 16) | ((dn & 31) << 5))
+}
+
+fn a64_emit_scvtf_d_x(dd: i64, xn: i64) {
+    emit_u32(0x9E620000 | ((xn & 31) << 5) | (dd & 31))
+}
+
+fn a64_emit_fcvtzs_x_d(xd: i64, dn: i64) {
+    emit_u32(0x9E780000 | ((dn & 31) << 5) | (xd & 31))
+}
+
+# Atomics & barriers
+fn a64_emit_dmb_ish() {
+    emit_u32(0xD5033BBF)
+}
+
+fn a64_emit_ldaxr_x(rt: i64, rn: i64) {
+    emit_u32(0xC85FFC00 | ((rn & 31) << 5) | (rt & 31))
+}
+
+fn a64_emit_stlxr_x(rs: i64, rt: i64, rn: i64) {
+    emit_u32(0xC800FC00 | ((rs & 31) << 16) | ((rn & 31) << 5) | (rt & 31))
+}
+
+# Branches & syscalls
+fn a64_emit_b_placeholder() -> i64 {
+    p = g_code_len
+    emit_u32(0x14000000)
+    return p
+}
+
+fn a64_patch_b26(pos: i64, target: i64) {
+    disp = (target - pos) >> 2
+    a64_patch_u32(pos, 0x14000000 | (disp & 0x03FFFFFF))
+}
+
+fn a64_emit_bl_placeholder(fn_idx: i64) -> i64 {
+    p = g_code_len
+    if g_a64_call_cnt >= 1024 {
+        a64_fail(g_tok_i, "too many call sites (>1024)")
+    }
+    a64_calls.patch_off[g_a64_call_cnt] = p
+    a64_calls.fn_idx[g_a64_call_cnt] = fn_idx
+    g_a64_call_cnt += 1
+    emit_u32(0x94000000)
+    return p
+}
+
+fn a64_patch_bl26(pos: i64, target: i64) {
+    disp = (target - pos) >> 2
+    a64_patch_u32(pos, 0x94000000 | (disp & 0x03FFFFFF))
+}
+
+fn a64_emit_cbz_placeholder(rt: i64) -> i64 {
+    p = g_code_len
+    emit_u32(0xB4000000 | (rt & 31))
+    return p
+}
+
+fn a64_emit_cbnz_placeholder(rt: i64) -> i64 {
+    p = g_code_len
+    emit_u32(0xB5000000 | (rt & 31))
+    return p
+}
+
+fn a64_patch_cb19(pos: i64, target: i64) {
+    orig = a64_rd_u32(pos) & 0xFF00001F
+    disp = (target - pos) >> 2
+    a64_patch_u32(pos, orig | ((disp & 0x7FFFF) << 5))
+}
+
+fn a64_emit_svc0() {
+    emit_u32(0xD4000001)
+}
+
+fn a64_emit_ret() {
+    emit_u32(0xD65F03C0)
+}
+
+fn a64_fail(idx: i64, msg: []u8) {
+    diag_begin(idx)
+    file_write(2, "linux-arm64: ")
+    file_write(2, msg)
+    file_write(2, "\n")
+    diag_end()
+    exit(2)
+}
+
+# Built-in print_i64(x0) helper -> stdout via Linux ARM64 write(64)
+fn a64_emit_print_i64_helper() {
+    g_a64_pi64_off = g_code_len
+    emit_u32(0xD10083FF)           # sub sp, sp, #32
+    emit_u32(0x91007FE1)           # add x1, sp, #31
+    a64_emit_movz(5, 10, 0)        # '\n'
+    emit_u32(0x39000025)           # strb w5, [x1]
+    a64_emit_movz(6, 0, 0)         # neg flag
+    a64_emit_mov(2, 0)
+    a64_emit_cmp(0, 31)
+    emit_u32(0x5400006A)           # b.ge +3
+    a64_emit_sub(2, 31, 0)
+    a64_emit_movz(6, 1, 0)
+    a64_emit_movz(3, 10, 0)
+    l_off = g_code_len
+    a64_emit_udiv(4, 2, 3)
+    a64_emit_msub(5, 4, 3, 2)
+    emit_u32(0x9100C0A5)           # add x5, x5, #48
+    emit_u32(0xD1000421)           # sub x1, x1, #1
+    emit_u32(0x39000025)           # strb w5, [x1]
+    a64_emit_mov(2, 4)
+    p_nz = a64_emit_cbnz_placeholder(2)
+    a64_patch_cb19(p_nz, l_off)
+    p_pos = a64_emit_cbz_placeholder(6)
+    emit_u32(0xD1000421)
+    a64_emit_movz(5, 45, 0)        # '-'
+    emit_u32(0x39000025)
+    a64_patch_cb19(p_pos, g_code_len)
+    emit_u32(0x910083E2)           # add x2, sp, #32
+    a64_emit_sub(2, 2, 1)
+    a64_emit_movz(0, 1, 0)
+    a64_emit_movz(8, 64, 0)        # SYS_write
+    a64_emit_svc0()
+    emit_u32(0x910083FF)           # add sp, sp, #32
+    a64_emit_ret()
+}
+
+# Built-in print_slice(x0=ptr, x1=len) -> stdout
+fn a64_emit_print_slice_helper() -> i64 {
+    off = g_code_len
+    a64_emit_mov(2, 1)             # count
+    a64_emit_mov(1, 0)             # buf
+    a64_emit_movz(0, 1, 0)         # fd = 1
+    a64_emit_movz(8, 64, 0)        # SYS_write
+    a64_emit_svc0()
+    a64_emit_ret()
+    return off
+}
+
+# Emit syscall helper for linux-arm64 (nr in x8, args already in x0..x5)
+fn a64_emit_syscall_nr(nr: i64) {
+    a64_emit_imm64(8, nr)
+    a64_emit_svc0()
+}

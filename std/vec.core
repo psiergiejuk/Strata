@@ -1,0 +1,613 @@
+//! STRATA Standard Library: vec
+//! Zero-libc, @no_alloc 2D/3D/4D linear algebra, unit quaternions, column-major Mat4
+//! (OpenGL/Vulkan ready), and 3D intersection geometry (IEEE-754 f64).
+//!
+//! Buffer layouts (all contiguous little-endian f64 arrays):
+//!   Vec2: [x, y]                     (16 bytes)
+//!   Vec3: [x, y, z]                  (24 bytes)
+//!   Vec4/Quat: [x, y, z, w]          (32 bytes)
+//!   Mat4: 16 f64s, column-major m[col*4 + row] (128 bytes)
+//!   Plane: [nx, ny, nz, d]           (32 bytes; n.p + d = 0)
+
+import std.math
+
+# ============================================================================
+# Contiguous f64 Slot Helpers (f64-returning callees defined first)
+# ============================================================================
+
+@no_alloc
+fn rd(ptr: i64, idx: i64) -> f64 {
+    bits = __mem_ld64(ptr + idx * 8)
+    return f64_from_bits(bits)
+}
+
+@no_alloc
+fn wr(ptr: i64, idx: i64, val: f64) {
+    _z = __mem_st64(ptr + idx * 8, f64_bits(val))
+}
+
+@no_alloc
+fn _m_rd(ptr: i64, col: i64, row: i64) -> f64 = rd(ptr, col * 4 + row)
+
+@no_alloc
+fn _m_wr(ptr: i64, col: i64, row: i64, val: f64) {
+    wr(ptr, col * 4 + row, val)
+}
+
+# ============================================================================
+# Vec2 Operations
+# ============================================================================
+
+@no_alloc
+fn v2_set(o: i64, x: f64, y: f64) {
+    wr(o, 0, x); wr(o, 1, y)
+}
+
+@no_alloc
+fn v2_add(o: i64, a: i64, b: i64) {
+    wr(o, 0, rd(a, 0) + rd(b, 0))
+    wr(o, 1, rd(a, 1) + rd(b, 1))
+}
+
+@no_alloc
+fn v2_sub(o: i64, a: i64, b: i64) {
+    wr(o, 0, rd(a, 0) - rd(b, 0))
+    wr(o, 1, rd(a, 1) - rd(b, 1))
+}
+
+@no_alloc
+fn v2_scale(o: i64, a: i64, s: f64) {
+    wr(o, 0, rd(a, 0) * s)
+    wr(o, 1, rd(a, 1) * s)
+}
+
+@no_alloc
+fn v2_dot(a: i64, b: i64) -> f64 = rd(a, 0) * rd(b, 0) + rd(a, 1) * rd(b, 1)
+
+@no_alloc
+fn v2_cross(a: i64, b: i64) -> f64 = rd(a, 0) * rd(b, 1) - rd(a, 1) * rd(b, 0)
+
+@no_alloc
+fn v2_len_sq(a: i64) -> f64 = v2_dot(a, a)
+
+@no_alloc
+fn v2_len(a: i64) -> f64 = math.sqrt(v2_len_sq(a))
+
+@no_alloc
+fn v2_dist(a: i64, b: i64) -> f64 {
+    dx = rd(a, 0) - rd(b, 0)
+    dy = rd(a, 1) - rd(b, 1)
+    return math.sqrt(dx * dx + dy * dy)
+}
+
+@no_alloc
+fn v2_norm(o: i64, a: i64) {
+    ln = v2_len(a)
+    if ln < 1.0e-15 { wr(o, 0, 0.0); wr(o, 1, 0.0); return }
+    inv = 1.0 / ln
+    wr(o, 0, rd(a, 0) * inv)
+    wr(o, 1, rd(a, 1) * inv)
+}
+
+@no_alloc
+fn v2_lerp(o: i64, a: i64, b: i64, t: f64) {
+    wr(o, 0, rd(a, 0) + (rd(b, 0) - rd(a, 0)) * t)
+    wr(o, 1, rd(a, 1) + (rd(b, 1) - rd(a, 1)) * t)
+}
+
+@no_alloc
+fn v2_perp(o: i64, a: i64) {
+    x = rd(a, 0); y = rd(a, 1)
+    wr(o, 0, -y); wr(o, 1, x)
+}
+
+@no_alloc
+fn v2_rot(o: i64, a: i64, rad: f64) {
+    c = math.cos(rad); s = math.sin(rad)
+    x = rd(a, 0); y = rd(a, 1)
+    wr(o, 0, x * c - y * s)
+    wr(o, 1, x * s + y * c)
+}
+
+# ============================================================================
+# Vec3 Operations
+# ============================================================================
+
+@no_alloc
+fn v3_set(o: i64, x: f64, y: f64, z: f64) {
+    wr(o, 0, x); wr(o, 1, y); wr(o, 2, z)
+}
+
+@no_alloc
+fn v3_copy(o: i64, a: i64) {
+    wr(o, 0, rd(a, 0)); wr(o, 1, rd(a, 1)); wr(o, 2, rd(a, 2))
+}
+
+@no_alloc
+fn v3_add(o: i64, a: i64, b: i64) {
+    wr(o, 0, rd(a, 0) + rd(b, 0))
+    wr(o, 1, rd(a, 1) + rd(b, 1))
+    wr(o, 2, rd(a, 2) + rd(b, 2))
+}
+
+@no_alloc
+fn v3_sub(o: i64, a: i64, b: i64) {
+    wr(o, 0, rd(a, 0) - rd(b, 0))
+    wr(o, 1, rd(a, 1) - rd(b, 1))
+    wr(o, 2, rd(a, 2) - rd(b, 2))
+}
+
+@no_alloc
+fn v3_scale(o: i64, a: i64, s: f64) {
+    wr(o, 0, rd(a, 0) * s)
+    wr(o, 1, rd(a, 1) * s)
+    wr(o, 2, rd(a, 2) * s)
+}
+
+@no_alloc
+fn v3_dot(a: i64, b: i64) -> f64 {
+    return rd(a, 0) * rd(b, 0) + rd(a, 1) * rd(b, 1) + rd(a, 2) * rd(b, 2)
+}
+
+@no_alloc
+fn v3_cross(o: i64, a: i64, b: i64) {
+    ax = rd(a, 0); ay = rd(a, 1); az = rd(a, 2)
+    bx = rd(b, 0); by = rd(b, 1); bz = rd(b, 2)
+    wr(o, 0, ay * bz - az * by)
+    wr(o, 1, az * bx - ax * bz)
+    wr(o, 2, ax * by - ay * bx)
+}
+
+@no_alloc
+fn v3_len_sq(a: i64) -> f64 = v3_dot(a, a)
+
+@no_alloc
+fn v3_len(a: i64) -> f64 = math.sqrt(v3_len_sq(a))
+
+@no_alloc
+fn v3_dist(a: i64, b: i64) -> f64 {
+    dx = rd(a, 0) - rd(b, 0)
+    dy = rd(a, 1) - rd(b, 1)
+    dz = rd(a, 2) - rd(b, 2)
+    return math.sqrt(dx * dx + dy * dy + dz * dz)
+}
+
+@no_alloc
+fn v3_norm(o: i64, a: i64) {
+    ln = v3_len(a)
+    if ln < 1.0e-15 { wr(o, 0, 0.0); wr(o, 1, 0.0); wr(o, 2, 0.0); return }
+    inv = 1.0 / ln
+    wr(o, 0, rd(a, 0) * inv)
+    wr(o, 1, rd(a, 1) * inv)
+    wr(o, 2, rd(a, 2) * inv)
+}
+
+@no_alloc
+fn v3_lerp(o: i64, a: i64, b: i64, t: f64) {
+    wr(o, 0, rd(a, 0) + (rd(b, 0) - rd(a, 0)) * t)
+    wr(o, 1, rd(a, 1) + (rd(b, 1) - rd(a, 1)) * t)
+    wr(o, 2, rd(a, 2) + (rd(b, 2) - rd(a, 2)) * t)
+}
+
+/// Reflects incident vector `v` across unit normal `n`.
+@no_alloc
+fn v3_reflect(o: i64, v: i64, n: i64) {
+    d = 2.0 * v3_dot(v, n)
+    wr(o, 0, rd(v, 0) - d * rd(n, 0))
+    wr(o, 1, rd(v, 1) - d * rd(n, 1))
+    wr(o, 2, rd(v, 2) - d * rd(n, 2))
+}
+
+/// Refracts unit incident vector `v` through unit normal `n` with ratio `eta = n1/n2`.
+/// Returns 1 on refraction, 0 on total internal reflection (writes zero vector).
+@no_alloc
+fn v3_refract(o: i64, v: i64, n: i64, eta: f64) -> i64 {
+    cos_i = -v3_dot(n, v)
+    k = 1.0 - eta * eta * (1.0 - cos_i * cos_i)
+    if k < 0.0 {
+        v3_set(o, 0.0, 0.0, 0.0)
+        return 0
+    }
+    c2 = eta * cos_i - math.sqrt(k)
+    wr(o, 0, eta * rd(v, 0) + c2 * rd(n, 0))
+    wr(o, 1, eta * rd(v, 1) + c2 * rd(n, 1))
+    wr(o, 2, eta * rd(v, 2) + c2 * rd(n, 2))
+    return 1
+}
+
+@no_alloc
+fn v3_angle(a: i64, b: i64) -> f64 {
+    denom = v3_len(a) * v3_len(b)
+    if denom < 1.0e-15 { return 0.0 }
+    c = v3_dot(a, b) / denom
+    if c > 1.0 { c = 1.0 }
+    if c < -1.0 { c = -1.0 }
+    return math.acos(c)
+}
+
+# ============================================================================
+# Quaternions [x, y, z, w]
+# ============================================================================
+
+@no_alloc
+fn q_identity(o: i64) {
+    wr(o, 0, 0.0); wr(o, 1, 0.0); wr(o, 2, 0.0); wr(o, 3, 1.0)
+}
+
+@no_alloc
+fn q_norm(o: i64, q: i64) {
+    l2 = rd(q, 0) * rd(q, 0) + rd(q, 1) * rd(q, 1) + rd(q, 2) * rd(q, 2) + rd(q, 3) * rd(q, 3)
+    ln = math.sqrt(l2)
+    if ln < 1.0e-15 { q_identity(o); return }
+    inv = 1.0 / ln
+    for i in 0..4 { wr(o, i, rd(q, i) * inv) }
+}
+
+@no_alloc
+fn q_conj(o: i64, q: i64) {
+    wr(o, 0, -rd(q, 0)); wr(o, 1, -rd(q, 1)); wr(o, 2, -rd(q, 2)); wr(o, 3, rd(q, 3))
+}
+
+@no_alloc
+fn q_from_axis_angle(o: i64, axis: i64, rad: f64) {
+    ln = v3_len(axis)
+    if ln < 1.0e-15 { q_identity(o); return }
+    half = rad * 0.5
+    s = math.sin(half) / ln
+    wr(o, 0, rd(axis, 0) * s)
+    wr(o, 1, rd(axis, 1) * s)
+    wr(o, 2, rd(axis, 2) * s)
+    wr(o, 3, math.cos(half))
+}
+
+@no_alloc
+fn q_mul(o: i64, a: i64, b: i64) {
+    ax = rd(a, 0); ay = rd(a, 1); az = rd(a, 2); aw = rd(a, 3)
+    bx = rd(b, 0); by = rd(b, 1); bz = rd(b, 2); bw = rd(b, 3)
+    wr(o, 0, aw * bx + ax * bw + ay * bz - az * by)
+    wr(o, 1, aw * by - ax * bz + ay * bw + az * bx)
+    wr(o, 2, aw * bz + ax * by - ay * bx + az * bw)
+    wr(o, 3, aw * bw - ax * bx - ay * by - az * bz)
+}
+
+@no_alloc
+fn q_rotate_v3(o: i64, q: i64, v: i64) {
+    qx = rd(q, 0); qy = rd(q, 1); qz = rd(q, 2); qw = rd(q, 3)
+    vx = rd(v, 0); vy = rd(v, 1); vz = rd(v, 2)
+    # t = 2 * cross(q.xyz, v); v' = v + qw * t + cross(q.xyz, t)
+    tx = 2.0 * (qy * vz - qz * vy)
+    ty = 2.0 * (qz * vx - qx * vz)
+    tz = 2.0 * (qx * vy - qy * vx)
+    wr(o, 0, vx + qw * tx + (qy * tz - qz * ty))
+    wr(o, 1, vy + qw * ty + (qz * tx - qx * tz))
+    wr(o, 2, vz + qw * tz + (qx * ty - qy * tx))
+}
+
+@no_alloc
+fn q_slerp(o: i64, a: i64, b: i64, t: f64) {
+    dot = rd(a, 0) * rd(b, 0) + rd(a, 1) * rd(b, 1) + rd(a, 2) * rd(b, 2) + rd(a, 3) * rd(b, 3)
+    bs = 1.0
+    if dot < 0.0 { dot = -dot; bs = -1.0 }
+    if dot > 0.9995 {
+        for i in 0..4 { wr(o, i, rd(a, i) + (rd(b, i) * bs - rd(a, i)) * t) }
+        q_norm(o, o)
+        return
+    }
+    theta0 = math.acos(dot)
+    theta = theta0 * t
+    sin0 = math.sin(theta0)
+    s0 = math.cos(theta) - dot * math.sin(theta) / sin0
+    s1 = (math.sin(theta) / sin0) * bs
+    for i in 0..4 { wr(o, i, rd(a, i) * s0 + rd(b, i) * s1) }
+}
+
+# ============================================================================
+# Mat4 Column-Major Operations (OpenGL / Vulkan ready)
+# ============================================================================
+
+@no_alloc
+fn m4_zero(o: i64) {
+    for i in 0..16 { wr(o, i, 0.0) }
+}
+
+@no_alloc
+fn m4_identity(o: i64) {
+    m4_zero(o)
+    _m_wr(o, 0, 0, 1.0)
+    _m_wr(o, 1, 1, 1.0)
+    _m_wr(o, 2, 2, 1.0)
+    _m_wr(o, 3, 3, 1.0)
+}
+
+@no_alloc
+fn m4_mul(o: i64, a: i64, b: i64) {
+    buf _mt[128]
+    for col in 0..4 {
+        for row in 0..4 {
+            sum = 0.0
+            for k in 0..4 {
+                sum = sum + _m_rd(a, k, row) * _m_rd(b, col, k)
+            }
+            _m_wr(_mt.ptr, col, row, sum)
+        }
+    }
+    for i in 0..16 { wr(o, i, rd(_mt.ptr, i)) }
+}
+
+@no_alloc
+fn m4_transpose(o: i64, a: i64) {
+    buf _tr[128]
+    for col in 0..4 {
+        for row in 0..4 {
+            _m_wr(_tr.ptr, row, col, _m_rd(a, col, row))
+        }
+    }
+    for i in 0..16 { wr(o, i, rd(_tr.ptr, i)) }
+}
+
+@no_alloc
+fn m4_translate(o: i64, x: f64, y: f64, z: f64) {
+    m4_identity(o)
+    _m_wr(o, 3, 0, x)
+    _m_wr(o, 3, 1, y)
+    _m_wr(o, 3, 2, z)
+}
+
+@no_alloc
+fn m4_scale(o: i64, x: f64, y: f64, z: f64) {
+    m4_zero(o)
+    _m_wr(o, 0, 0, x)
+    _m_wr(o, 1, 1, y)
+    _m_wr(o, 2, 2, z)
+    _m_wr(o, 3, 3, 1.0)
+}
+
+@no_alloc
+fn m4_rotate_x(o: i64, rad: f64) {
+    c = math.cos(rad); s = math.sin(rad)
+    m4_identity(o)
+    _m_wr(o, 1, 1, c); _m_wr(o, 2, 1, -s)
+    _m_wr(o, 1, 2, s); _m_wr(o, 2, 2, c)
+}
+
+@no_alloc
+fn m4_rotate_y(o: i64, rad: f64) {
+    c = math.cos(rad); s = math.sin(rad)
+    m4_identity(o)
+    _m_wr(o, 0, 0, c); _m_wr(o, 2, 0, s)
+    _m_wr(o, 0, 2, -s); _m_wr(o, 2, 2, c)
+}
+
+@no_alloc
+fn m4_rotate_z(o: i64, rad: f64) {
+    c = math.cos(rad); s = math.sin(rad)
+    m4_identity(o)
+    _m_wr(o, 0, 0, c); _m_wr(o, 1, 0, -s)
+    _m_wr(o, 0, 1, s); _m_wr(o, 1, 1, c)
+}
+
+@no_alloc
+fn m4_from_quat(o: i64, q: i64) {
+    x = rd(q, 0); y = rd(q, 1); z = rd(q, 2); w = rd(q, 3)
+    xx = x * x; yy = y * y; zz = z * z
+    xy = x * y; xz = x * z; yz = y * z
+    wx = w * x; wy = w * y; wz = w * z
+    m4_identity(o)
+    _m_wr(o, 0, 0, 1.0 - 2.0 * (yy + zz))
+    _m_wr(o, 0, 1, 2.0 * (xy + wz))
+    _m_wr(o, 0, 2, 2.0 * (xz - wy))
+    _m_wr(o, 1, 0, 2.0 * (xy - wz))
+    _m_wr(o, 1, 1, 1.0 - 2.0 * (xx + zz))
+    _m_wr(o, 1, 2, 2.0 * (yz + wx))
+    _m_wr(o, 2, 0, 2.0 * (xz + wy))
+    _m_wr(o, 2, 1, 2.0 * (yz - wx))
+    _m_wr(o, 2, 2, 1.0 - 2.0 * (xx + yy))
+}
+
+@no_alloc
+fn m4_perspective(o: i64, fovy_rad: f64, aspect: f64, near: f64, far: f64) {
+    f = 1.0 / math.tan(fovy_rad * 0.5)
+    m4_zero(o)
+    _m_wr(o, 0, 0, f / aspect)
+    _m_wr(o, 1, 1, f)
+    _m_wr(o, 2, 2, (far + near) / (near - far))
+    _m_wr(o, 2, 3, -1.0)
+    _m_wr(o, 3, 2, (2.0 * far * near) / (near - far))
+}
+
+@no_alloc
+fn m4_ortho(o: i64, left: f64, right: f64, bottom: f64, top: f64, near: f64, far: f64) {
+    m4_zero(o)
+    _m_wr(o, 0, 0, 2.0 / (right - left))
+    _m_wr(o, 1, 1, 2.0 / (top - bottom))
+    _m_wr(o, 2, 2, -2.0 / (far - near))
+    _m_wr(o, 3, 0, -(right + left) / (right - left))
+    _m_wr(o, 3, 1, -(top + bottom) / (top - bottom))
+    _m_wr(o, 3, 2, -(far + near) / (far - near))
+    _m_wr(o, 3, 3, 1.0)
+}
+
+@no_alloc
+fn m4_look_at(o: i64, eye: i64, target: i64, up: i64) {
+    buf _f[24]
+    buf _s[24]
+    buf _u[24]
+    v3_sub(_f.ptr, target, eye); v3_norm(_f.ptr, _f.ptr)
+    v3_cross(_s.ptr, _f.ptr, up); v3_norm(_s.ptr, _s.ptr)
+    v3_cross(_u.ptr, _s.ptr, _f.ptr)
+    m4_identity(o)
+    _m_wr(o, 0, 0, rd(_s.ptr, 0)); _m_wr(o, 1, 0, rd(_s.ptr, 1)); _m_wr(o, 2, 0, rd(_s.ptr, 2))
+    _m_wr(o, 0, 1, rd(_u.ptr, 0)); _m_wr(o, 1, 1, rd(_u.ptr, 1)); _m_wr(o, 2, 1, rd(_u.ptr, 2))
+    _m_wr(o, 0, 2, -rd(_f.ptr, 0)); _m_wr(o, 1, 2, -rd(_f.ptr, 1)); _m_wr(o, 2, 2, -rd(_f.ptr, 2))
+    _m_wr(o, 3, 0, -v3_dot(_s.ptr, eye))
+    _m_wr(o, 3, 1, -v3_dot(_u.ptr, eye))
+    _m_wr(o, 3, 2, v3_dot(_f.ptr, eye))
+}
+
+@no_alloc
+fn m4_mul_point(o: i64, m: i64, p: i64) {
+    x = rd(p, 0); y = rd(p, 1); z = rd(p, 2)
+    rx = _m_rd(m, 0, 0) * x + _m_rd(m, 1, 0) * y + _m_rd(m, 2, 0) * z + _m_rd(m, 3, 0)
+    ry = _m_rd(m, 0, 1) * x + _m_rd(m, 1, 1) * y + _m_rd(m, 2, 1) * z + _m_rd(m, 3, 1)
+    rz = _m_rd(m, 0, 2) * x + _m_rd(m, 1, 2) * y + _m_rd(m, 2, 2) * z + _m_rd(m, 3, 2)
+    rw = _m_rd(m, 0, 3) * x + _m_rd(m, 1, 3) * y + _m_rd(m, 2, 3) * z + _m_rd(m, 3, 3)
+    if math.fabs(rw) > 1.0e-15 and math.fabs(rw - 1.0) > 1.0e-15 {
+        inv = 1.0 / rw
+        rx = rx * inv; ry = ry * inv; rz = rz * inv
+    }
+    wr(o, 0, rx); wr(o, 1, ry); wr(o, 2, rz)
+}
+
+@no_alloc
+fn m4_mul_dir(o: i64, m: i64, v: i64) {
+    x = rd(v, 0); y = rd(v, 1); z = rd(v, 2)
+    wr(o, 0, _m_rd(m, 0, 0) * x + _m_rd(m, 1, 0) * y + _m_rd(m, 2, 0) * z)
+    wr(o, 1, _m_rd(m, 0, 1) * x + _m_rd(m, 1, 1) * y + _m_rd(m, 2, 1) * z)
+    wr(o, 2, _m_rd(m, 0, 2) * x + _m_rd(m, 1, 2) * y + _m_rd(m, 2, 2) * z)
+}
+
+/// Exact cofactor/Gauss-Jordan Mat4 inverse; returns 1 on success, 0 if singular.
+@no_alloc
+fn m4_invert(o: i64, m: i64) -> i64 {
+    buf _aug[256] # 4 rows x 8 cols (row-major)
+    for r in 0..4 {
+        for c in 0..4 {
+            wr(_aug.ptr, r * 8 + c, _m_rd(m, c, r))
+            idv = 0.0
+            if r == c { idv = 1.0 }
+            wr(_aug.ptr, r * 8 + 4 + c, idv)
+        }
+    }
+    for col in 0..4 {
+        piv_r = col
+        piv_abs = math.fabs(rd(_aug.ptr, col * 8 + col))
+        r = col + 1
+        loop r < 4 {
+            av = math.fabs(rd(_aug.ptr, r * 8 + col))
+            if av > piv_abs { piv_abs = av; piv_r = r }
+            r += 1
+        }
+        if piv_abs < 1.0e-15 { return 0 }
+        if piv_r != col {
+            for k in 0..8 {
+                t = rd(_aug.ptr, col * 8 + k)
+                wr(_aug.ptr, col * 8 + k, rd(_aug.ptr, piv_r * 8 + k))
+                wr(_aug.ptr, piv_r * 8 + k, t)
+            }
+        }
+        inv_p = 1.0 / rd(_aug.ptr, col * 8 + col)
+        for k in 0..8 {
+            wr(_aug.ptr, col * 8 + k, rd(_aug.ptr, col * 8 + k) * inv_p)
+        }
+        for rr in 0..4 {
+            if rr == col { continue }
+            fac = rd(_aug.ptr, rr * 8 + col)
+            if fac == 0.0 { continue }
+            for k in 0..8 {
+                wr(_aug.ptr, rr * 8 + k, rd(_aug.ptr, rr * 8 + k) - fac * rd(_aug.ptr, col * 8 + k))
+            }
+        }
+    }
+    for r in 0..4 {
+        for c in 0..4 {
+            _m_wr(o, c, r, rd(_aug.ptr, r * 8 + 4 + c))
+        }
+    }
+    return 1
+}
+
+# ============================================================================
+# 3D Intersection & Geometry Primitives
+# ============================================================================
+
+/// Ray-sphere intersection. Returns hit distance t >= 0, or -1.0 on miss.
+@no_alloc
+fn ray_sphere_hit(orig: i64, dir: i64, center: i64, radius: f64) -> f64 {
+    ocx = rd(orig, 0) - rd(center, 0)
+    ocy = rd(orig, 1) - rd(center, 1)
+    ocz = rd(orig, 2) - rd(center, 2)
+    dx = rd(dir, 0); dy = rd(dir, 1); dz = rd(dir, 2)
+    a = dx * dx + dy * dy + dz * dz
+    b = 2.0 * (ocx * dx + ocy * dy + ocz * dz)
+    c = ocx * ocx + ocy * ocy + ocz * ocz - radius * radius
+    disc = b * b - 4.0 * a * c
+    if disc < 0.0 or a < 1.0e-15 { return -1.0 }
+    sq = math.sqrt(disc)
+    t0 = (-b - sq) / (2.0 * a)
+    if t0 >= 0.0 { return t0 }
+    t1 = (-b + sq) / (2.0 * a)
+    if t1 >= 0.0 { return t1 }
+    return -1.0
+}
+
+/// Slab-method Ray-AABB intersection. Returns entry t >= 0, or -1.0 on miss.
+@no_alloc
+fn ray_aabb_hit(orig: i64, dir: i64, bmin: i64, bmax: i64) -> f64 {
+    tmin = -1.0e30
+    tmax = 1.0e30
+    for ax in 0..3 {
+        d = rd(dir, ax)
+        o = rd(orig, ax)
+        lo = rd(bmin, ax)
+        hi = rd(bmax, ax)
+        if math.fabs(d) < 1.0e-15 {
+            if o < lo or o > hi { return -1.0 }
+        } else {
+            inv = 1.0 / d
+            t1 = (lo - o) * inv
+            t2 = (hi - o) * inv
+            if t1 > t2 { tmp = t1; t1 = t2; t2 = tmp }
+            if t1 > tmin { tmin = t1 }
+            if t2 < tmax { tmax = t2 }
+            if tmax < tmin { return -1.0 }
+        }
+    }
+    if tmax < 0.0 { return -1.0 }
+    if tmin >= 0.0 { return tmin }
+    return tmax
+}
+
+/// Möller-Trumbore ray-triangle intersection. Returns t >= 0, or -1.0 on miss.
+@no_alloc
+fn ray_triangle_hit(orig: i64, dir: i64, v0: i64, v1: i64, v2: i64) -> f64 {
+    buf _e1[24]
+    buf _e2[24]
+    buf _h[24]
+    buf _s[24]
+    buf _q[24]
+    v3_sub(_e1.ptr, v1, v0)
+    v3_sub(_e2.ptr, v2, v0)
+    v3_cross(_h.ptr, dir, _e2.ptr)
+    a = v3_dot(_e1.ptr, _h.ptr)
+    if math.fabs(a) < 1.0e-12 { return -1.0 }
+    f = 1.0 / a
+    v3_sub(_s.ptr, orig, v0)
+    u = f * v3_dot(_s.ptr, _h.ptr)
+    if u < 0.0 or u > 1.0 { return -1.0 }
+    v3_cross(_q.ptr, _s.ptr, _e1.ptr)
+    v = f * v3_dot(dir, _q.ptr)
+    if v < 0.0 or u + v > 1.0 { return -1.0 }
+    t = f * v3_dot(_e2.ptr, _q.ptr)
+    if t >= 1.0e-9 { return t }
+    return -1.0
+}
+
+@no_alloc
+fn plane_from_points(o: i64, a: i64, b: i64, c: i64) {
+    buf _ab[24]
+    buf _ac[24]
+    buf _n[24]
+    v3_sub(_ab.ptr, b, a)
+    v3_sub(_ac.ptr, c, a)
+    v3_cross(_n.ptr, _ab.ptr, _ac.ptr)
+    v3_norm(_n.ptr, _n.ptr)
+    wr(o, 0, rd(_n.ptr, 0))
+    wr(o, 1, rd(_n.ptr, 1))
+    wr(o, 2, rd(_n.ptr, 2))
+    wr(o, 3, -v3_dot(_n.ptr, a))
+}
+
+@no_alloc
+fn plane_dist(pl: i64, p: i64) -> f64 {
+    return rd(pl, 0) * rd(p, 0) + rd(pl, 1) * rd(p, 1) + rd(pl, 2) * rd(p, 2) + rd(pl, 3)
+}

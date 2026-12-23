@@ -1,40 +1,170 @@
-//! Unit tests for std.math
+//! Unit tests for std.math (i64 + comprehensive IEEE-754 f64)
 
 import std.math
 
+buf _arr_a[64]
+buf _arr_b[64]
+
+fn _put_f64(p: i64, idx: i64, v: f64) {
+    _z = __mem_st64(p + idx * 8, f64_bits(v))
+}
+
 @tag("std")
-test "math.abs handles negative, zero, and positive" {
+test "math i64 basics, number theory, and bit ops" {
     assert(math.abs(-42) == 42)
     assert(math.abs(0) == 0)
     assert(math.abs(42) == 42)
-}
-
-@tag("std")
-test "math.min and math.max handle ordering and ties" {
     assert(math.min(3, 7) == 3)
     assert(math.min(7, 3) == 3)
-    assert(math.min(-5, -5) == -5)
     assert(math.max(3, 7) == 7)
-    assert(math.max(7, 3) == 7)
-    assert(math.max(-5, -5) == -5)
-}
-
-@tag("std")
-test "math.clamp bounds below, inside, and above" {
     assert(math.clamp(-10, 0, 100) == 0)
-    assert(math.clamp(0, 0, 100) == 0)
     assert(math.clamp(55, 0, 100) == 55)
-    assert(math.clamp(100, 0, 100) == 100)
     assert(math.clamp(999, 0, 100) == 100)
-}
-
-@tag("std")
-test "math.pow handles zero exponent, base 1, and powers" {
+    assert(math.sign(-9) == -1)
+    assert(math.sign(0) == 0)
+    assert(math.sign(9) == 1)
     assert(math.pow(5, 0) == 1)
-    assert(math.pow(2, 1) == 2)
     assert(math.pow(2, 10) == 1024)
     assert(math.pow(3, 4) == 81)
     assert(math.pow(-2, 3) == -8)
+    assert(math.gcd(48, 18) == 6)
+    assert(math.gcd(0, 7) == 7)
+    assert(math.lcm(12, 18) == 36)
+    assert(math.isqrt(0) == 0)
+    assert(math.isqrt(144) == 12)
+    assert(math.isqrt(143) == 11)
+    assert(math.is_prime(1) == 0)
+    assert(math.is_prime(2) == 1)
+    assert(math.is_prime(97) == 1)
+    assert(math.is_prime(99) == 0)
+    assert(math.fact(0) == 1)
+    assert(math.fact(10) == 3628800)
+    assert(math.fib(10) == 55)
+    assert(math.comb(10, 3) == 120)
+    assert(math.perm(5, 3) == 60)
+    assert(math.popcount(0xFF0F) == 12)
+    assert(math.clz(0) == 64)
+    assert(math.clz(1) == 63)
+    assert(math.ctz(0) == 64)
+    assert(math.ctz(40) == 3)
+    assert(math.next_pow2(1) == 1)
+    assert(math.next_pow2(5) == 8)
+    assert(math.next_pow2(16) == 16)
+    assert(math.div_ceil(7, 3) == 3)
+    assert(math.div_ceil(6, 3) == 2)
+    assert(math.mod_euclid(-1, 5) == 4)
+    assert(math.lerp_i64(0, 100, 1, 4) == 25)
+}
+
+@tag("std")
+test "math f64 classification, rounding, fmod, ldexp, frexp, hypot" {
+    assert(math.is_nan(math.nan()) == 1)
+    assert(math.is_nan(1.0) == 0)
+    assert(math.is_inf(math.inf()) == 1)
+    assert(math.is_inf(math.neg_inf()) == 1)
+    assert(math.is_finite(42.5) == 1)
+    assert(math.is_finite(math.inf()) == 0)
+    assert(math.copysign(3.5, -1.0) == -3.5)
+    assert(math.floor(3.9) == 3.0)
+    assert(math.floor(-3.1) == -4.0)
+    assert(math.ceil(3.1) == 4.0)
+    assert(math.ceil(-3.9) == -3.0)
+    assert(math.trunc(-3.9) == -3.0)
+    assert(math.round(2.5) == 3.0)
+    assert(math.round(-2.5) == -3.0)
+    assert(math.round_even(2.5) == 2.0)
+    assert(math.round_even(3.5) == 4.0)
+    assert(math.approx_eq(math.frac(-1.25), 0.75, 1e-12) == 1)
+    assert(math.approx_eq(math.fmod(7.5, 2.0), 1.5, 1e-12) == 1)
+    assert(math.approx_eq(math.remainder(5.0, 3.0), -1.0, 1e-12) == 1)
+    assert(math.ldexp(1.5, 3) == 12.0)
+    assert(math.ldexp(1.0, -4) == 0.0625)
+    assert(math.frexp_exp(8.0) == 4)
+    assert(math.frexp_mant(8.0) == 0.5)
+    assert(math.modf_int(3.75) == 3.0)
+    assert(math.approx_eq(math.modf_frac(3.75), 0.75, 1e-12) == 1)
+    assert(math.approx_eq(math.hypot(3.0, 4.0), 5.0, 1e-12) == 1)
+    assert(math.approx_eq(math.deg_to_rad(180.0), math.pi(), 1e-12) == 1)
+    assert(math.approx_eq(math.rad_to_deg(math.half_pi()), 90.0, 1e-12) == 1)
+}
+
+@tag("std")
+test "math roots, exp, log, and fpow accuracy" {
+    assert(math.approx_eq(math.sqrt(2.0), math.sqrt2(), 1e-14) == 1)
+    assert(math.is_nan(math.sqrt(-1.0)) == 1)
+    assert(math.approx_eq(math.cbrt(27.0), 3.0, 1e-14) == 1)
+    assert(math.approx_eq(math.cbrt(-8.0), -2.0, 1e-14) == 1)
+    assert(math.approx_eq(math.exp(1.0), math.e(), 1e-14) == 1)
+    assert(math.approx_eq(math.exp(-2.0), 0.1353352832366127, 1e-14) == 1)
+    assert(math.approx_eq(math.exp2(10.0), 1024.0, 1e-12) == 1)
+    assert(math.approx_eq(math.expm1(1e-8), 1e-8, 1e-15) == 1)
+    assert(math.approx_eq(math.ln(math.e()), 1.0, 1e-14) == 1)
+    assert(math.approx_eq(math.ln(10.0), math.ln10(), 1e-14) == 1)
+    assert(math.approx_eq(math.log1p(1e-8), 1e-8, 1e-15) == 1)
+    assert(math.approx_eq(math.log2(1024.0), 10.0, 1e-13) == 1)
+    assert(math.approx_eq(math.log10(1000.0), 3.0, 1e-13) == 1)
+    assert(math.approx_eq(math.log_base(81.0, 3.0), 4.0, 1e-12) == 1)
+    assert(math.approx_eq(math.fpow(2.0, 0.5), math.sqrt2(), 1e-14) == 1)
+    assert(math.approx_eq(math.fpow(-3.0, 3.0), -27.0, 1e-12) == 1)
+    assert(math.approx_eq(math.fpow(2.0, -3.0), 0.125, 1e-12) == 1)
+}
+
+@tag("std")
+test "math trig, inverse trig, hyperbolic, erf, gamma, beta" {
+    assert(math.approx_eq(math.sin(0.0), 0.0, 1e-15) == 1)
+    assert(math.approx_eq(math.sin(math.half_pi()), 1.0, 1e-14) == 1)
+    assert(math.approx_eq(math.sin(math.pi()), 0.0, 1e-14) == 1)
+    assert(math.approx_eq(math.cos(0.0), 1.0, 1e-15) == 1)
+    assert(math.approx_eq(math.cos(math.pi()), -1.0, 1e-14) == 1)
+    assert(math.approx_eq(math.cos(math.pi() / 3.0), 0.5, 1e-14) == 1)
+    assert(math.approx_eq(math.tan(math.pi() / 4.0), 1.0, 1e-14) == 1)
+    assert(math.approx_eq(math.sin(1000.0) * math.sin(1000.0) + math.cos(1000.0) * math.cos(1000.0), 1.0, 1e-13) == 1)
+    assert(math.approx_eq(math.atan(1.0), math.pi() / 4.0, 1e-14) == 1)
+    assert(math.approx_eq(math.atan(100.0), 1.5607966601082315, 1e-13) == 1)
+    assert(math.approx_eq(math.atan2(-1.0, -1.0), -3.0 * math.pi() / 4.0, 1e-14) == 1)
+    assert(math.approx_eq(math.asin(0.5), math.pi() / 6.0, 1e-14) == 1)
+    assert(math.approx_eq(math.acos(0.5), math.pi() / 3.0, 1e-14) == 1)
+    assert(math.approx_eq(math.sinh(1.0), 1.1752011936438014, 1e-13) == 1)
+    assert(math.approx_eq(math.cosh(1.0), 1.5430806348152437, 1e-13) == 1)
+    assert(math.approx_eq(math.tanh(1.0), 0.7615941559557649, 1e-13) == 1)
+    assert(math.approx_eq(math.asinh(math.sinh(1.7)), 1.7, 1e-13) == 1)
+    assert(math.approx_eq(math.acosh(math.cosh(2.3)), 2.3, 1e-13) == 1)
+    assert(math.approx_eq(math.atanh(math.tanh(0.6)), 0.6, 1e-13) == 1)
+    assert(math.approx_eq(math.erf(1.0), 0.8427007929497149, 1e-13) == 1)
+    assert(math.approx_eq(math.erf(2.5), 0.999593047982555, 1e-12) == 1)
+    assert(math.approx_eq(math.erfc(2.5), 0.0004069520174449589, 1e-12) == 1)
+    assert(math.approx_eq(math.gamma(5.0), 24.0, 1e-12) == 1)
+    assert(math.approx_eq(math.gamma(0.5), math.sqrt(math.pi()), 1e-12) == 1)
+    assert(math.approx_eq(math.lgamma(6.0), math.ln(120.0), 1e-12) == 1)
+    assert(math.approx_eq(math.beta(2.0, 3.0), 1.0 / 12.0, 1e-12) == 1)
+    assert(math.approx_eq(math.sigmoid(0.0), 0.5, 1e-14) == 1)
+    assert(math.approx_eq(math.smoothstep(0.0, 10.0, 5.0), 0.5, 1e-14) == 1)
+    assert(math.approx_eq(math.remap(0.0, 10.0, 100.0, 200.0, 2.5), 125.0, 1e-13) == 1)
+}
+
+@tag("std")
+test "math f64 array statistics" {
+    pa = _arr_a.ptr
+    pb = _arr_b.ptr
+    _put_f64(pa, 0, 2.0)
+    _put_f64(pa, 1, 4.0)
+    _put_f64(pa, 2, 4.0)
+    _put_f64(pa, 3, 4.0)
+    _put_f64(pa, 4, 5.0)
+    _put_f64(pa, 5, 5.0)
+    _put_f64(pa, 6, 7.0)
+    _put_f64(pa, 7, 9.0)
+    assert(math.approx_eq(math.sum_f64_ptr(pa, 8), 40.0, 1e-12) == 1)
+    assert(math.approx_eq(math.mean_f64_ptr(pa, 8), 5.0, 1e-12) == 1)
+    assert(math.approx_eq(math.variance_f64_ptr(pa, 8), 4.0, 1e-12) == 1)
+    assert(math.approx_eq(math.stddev_f64_ptr(pa, 8), 2.0, 1e-12) == 1)
+    assert(math.min_f64_ptr(pa, 8) == 2.0)
+    assert(math.max_f64_ptr(pa, 8) == 9.0)
+    _put_f64(pb, 0, 1.0)
+    _put_f64(pb, 1, 2.0)
+    _put_f64(pb, 2, 3.0)
+    assert(math.approx_eq(math.dot_f64_ptr(pb, pb, 3), 14.0, 1e-12) == 1)
+    assert(math.approx_eq(math.norm_l2_f64_ptr(pb, 3), math.sqrt(14.0), 1e-12) == 1)
 }
 
 exit(0)

@@ -1,0 +1,104 @@
+//! Unit tests for std.compress
+
+import std.compress
+import std.arena
+
+buf _src[1024]
+buf _cmp[2048]
+buf _tmp[2048]
+buf _dec[1024]
+buf _cons[16]
+
+fn _fill_slice(dst: i64, s: []u8) -> i64 {
+    for i in 0..s.len { arena.wr8(dst + i, s[i]) }
+    return s.len
+}
+
+fn _eq_bytes(a: i64, b: i64, n: i64) -> i64 {
+    for i in 0..n {
+        if arena.rd8(a + i) != arena.rd8(b + i) { return 0 }
+    }
+    return 1
+}
+
+test "CRC-32, CRC-32C, and Adler-32 RFC test vectors" {
+    n = _fill_slice(_src.ptr, "123456789")
+    assert(compress.crc32(_src.ptr, n) == 0xCBF43926)
+    assert(compress.crc32c(_src.ptr, n) == 0xE3069283)
+    assert(compress.adler32(_src.ptr, n) == 0x091E01DE)
+    # Streaming CRC-32C update matches one-shot
+    c1 = compress.crc32c_update(0, _src.ptr, 4)
+    c2 = compress.crc32c_update(c1, _src.ptr + 4, 5)
+    assert(c2 == 0xE3069283)
+}
+
+test "PackBits byte RLE round-trip on repeated and mixed data" {
+    n = 0
+    for i in 0..40 { arena.wr8(_src.ptr + n, 65); n += 1 }
+    for i in 0..10 { arena.wr8(_src.ptr + n, 48 + i); n += 1 }
+    for i in 0..200 { arena.wr8(_src.ptr + n, 90); n += 1 }
+    for i in 0..5 { arena.wr8(_src.ptr + n, 100 + i); n += 1 }
+    assert(n == 255)
+    clen = compress.rle_encode(_src.ptr, n, _cmp.ptr, 2048)
+    assert(clen > 0 and clen < 40)
+    assert(clen <= compress.rle_bound(n))
+    dlen = compress.rle_decode(_cmp.ptr, clen, _dec.ptr, 1024)
+    assert(dlen == n)
+    assert(_eq_bytes(_src.ptr, _dec.ptr, n) == 1)
+}
+
+test "LZ4 block compress & decompress incl. overlapping matches" {
+    # Repetitive structured text compresses well below input length
+    pat = "STRATA-LZ4-BLOCK-CODEC-TEST-0123456789!"
+    n = 0
+    for r in 0..16 {
+        for i in 0..pat.len { arena.wr8(_src.ptr + n, pat[i]); n += 1 }
+    }
+    clen = compress.lz4_compress(_src.ptr, n, _cmp.ptr, 2048)
+    assert(clen > 0 and clen < n / 4)
+    assert(clen <= compress.lz4_compress_bound(n))
+    dlen = compress.lz4_decompress(_cmp.ptr, clen, _dec.ptr, 1024)
+    assert(dlen == n)
+    assert(_eq_bytes(_src.ptr, _dec.ptr, n) == 1)
+
+    # Single-byte long run exercises overlapping RLE-style LZ4 match decode
+    for i in 0..300 { arena.wr8(_src.ptr + i, 77) }
+    c2 = compress.lz4_compress(_src.ptr, 300, _cmp.ptr, 2048)
+    assert(c2 > 0 and c2 < 30)
+    d2 = compress.lz4_decompress(_cmp.ptr, c2, _dec.ptr, 1024)
+    assert(d2 == 300)
+    assert(_eq_bytes(_src.ptr, _dec.ptr, 300) == 1)
+
+    # Reject truncated/invalid LZ4 offset
+    arena.wr8(_cmp.ptr, 0x00)
+    arena.wr8(_cmp.ptr + 1, 0x05)
+    arena.wr8(_cmp.ptr + 2, 0x00)
+    assert(compress.lz4_decompress(_cmp.ptr, 3, _dec.ptr, 1024) == -1)
+}
+
+test "RFC 1952 gzip wrap/decompress & CRC verification + varint/zigzag" {
+    n = _fill_slice(_src.ptr, "Hello, pure-STRATA RFC 1952 gzip container!")
+    glen = compress.gzip_wrap_stored(_src.ptr, n, _cmp.ptr, 2048)
+    assert(glen == 10 + 5 + n + 8)
+    assert(compress.gzip_header_len(_cmp.ptr, glen) == 10)
+    dlen = compress.gzip_decompress(_cmp.ptr, glen, _tmp.ptr, 2048, _dec.ptr, 1024)
+    assert(dlen == n)
+    assert(_eq_bytes(_src.ptr, _dec.ptr, n) == 1)
+    # Tamper payload byte -> CRC mismatch rejected
+    arena.wr8(_cmp.ptr + 15, arena.rd8(_cmp.ptr + 15) ^ 1)
+    assert(compress.gzip_decompress(_cmp.ptr, glen, _tmp.ptr, 2048, _dec.ptr, 1024) == -1)
+
+    # ZigZag & LEB128 varint round-trip
+    assert(compress.zigzag_encode(0) == 0)
+    assert(compress.zigzag_encode(-1) == 1)
+    assert(compress.zigzag_encode(1) == 2)
+    assert(compress.zigzag_encode(-123456) == 246911)
+    assert(compress.zigzag_decode(compress.zigzag_encode(-987654321)) == -987654321)
+    wl = compress.varint_encode_u64(300, _tmp.ptr, 32)
+    assert(wl == 2)
+    dv = compress.varint_decode_u64(_tmp.ptr, wl, _cons.ptr)
+    assert(dv == 300 and __mem_ld64(_cons.ptr) == 2)
+    wl2 = compress.varint_encode_u64(123456789012345, _tmp.ptr, 32)
+    dv2 = compress.varint_decode_u64(_tmp.ptr, wl2, _cons.ptr)
+    assert(dv2 == 123456789012345 and __mem_ld64(_cons.ptr) == wl2)
+}

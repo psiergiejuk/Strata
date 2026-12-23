@@ -1,0 +1,155 @@
+//! Unit tests for std.rand
+
+import std.rand
+import std.math
+
+buf _sh_i[80]
+buf _sh_f[64]
+buf _wt[32]
+buf _smp[64]
+buf _pt2[16]
+buf _pt3[24]
+
+test "splitmix64, xoshiro256++, pcg32 determinism and jump" {
+    rand.splitmix64_seed(42)
+    a1 = rand.splitmix64_next()
+    a2 = rand.splitmix64_next()
+    rand.splitmix64_seed(42)
+    assert(rand.splitmix64_next() == a1)
+    assert(rand.splitmix64_next() == a2)
+    assert(a1 != a2)
+
+    rand.seed(12345)
+    x1 = rand.next_u64()
+    x2 = rand.next_u64()
+    rand.seed(12345)
+    assert(rand.next_u64() == x1)
+    assert(rand.next_u64() == x2)
+    rand.jump()
+    xj = rand.next_u64()
+    assert(xj != x1 and xj != x2)
+
+    rand.pcg32_seed(42, 54)
+    p1 = rand.pcg32_next()
+    p2 = rand.pcg32_next()
+    assert(p1 >= 0 and p1 <= 0xFFFFFFFF)
+    assert(p2 >= 0 and p2 <= 0xFFFFFFFF)
+    assert(p1 != p2)
+    rand.pcg32_seed(42, 54)
+    assert(rand.pcg32_next() == p1)
+}
+
+test "uniform bounds, bernoulli, and unbiased range_i64" {
+    rand.seed(777)
+    for i in 0..200 {
+        u = rand.next_f64()
+        assert(u >= 0.0 and u < 1.0)
+        s = rand.next_f64_signed()
+        assert(s >= -1.0 and s < 1.0)
+        r = rand.range_i64(10, 20)
+        assert(r >= 10 and r < 20)
+        ri = rand.range_incl(1, 6)
+        assert(ri >= 1 and ri <= 6)
+    }
+    assert(rand.range_i64(5, 5) == 5)
+    assert(rand.bernoulli(0.0) == 0)
+    assert(rand.bernoulli(1.0) == 1)
+    ones = 0
+    for i in 0..500 {
+        ones += rand.chance(0.5)
+    }
+    assert(ones > 180 and ones < 320)
+}
+
+test "normal, exponential, gamma, and poisson distributions" {
+    rand.seed(9999)
+    sum = 0.0
+    sum2 = 0.0
+    n = 1000
+    for i in 0..n {
+        z = rand.normal_f64(5.0, 2.0)
+        sum = sum + z
+        sum2 = sum2 + (z - 5.0) * (z - 5.0)
+    }
+    mean = sum / f64(n)
+    var_est = sum2 / f64(n)
+    assert(math.fabs(mean - 5.0) < 0.3)
+    assert(var_est > 2.8 and var_est < 5.4)
+
+    esum = 0.0
+    for i in 0..500 {
+        e = rand.exponential_f64(2.0)
+        assert(e >= 0.0)
+        esum = esum + e
+    }
+    emean = esum / 500.0
+    assert(emean > 0.35 and emean < 0.65)
+
+    g = rand.gamma_f64(3.0, 2.0)
+    assert(g > 0.0)
+    gf = rand.gamma_f64(0.5, 1.0)
+    assert(gf > 0.0)
+    lnv = rand.lognormal_f64(0.0, 0.5)
+    assert(lnv > 0.0)
+    p = rand.poisson_i64(4.0)
+    assert(p >= 0)
+    p_big = rand.poisson_i64(50.0)
+    assert(p_big > 15 and p_big < 90)
+}
+
+test "shuffle, weighted_choice, sample_k, unit circle/sphere, hash_coords" {
+    rand.seed(2026)
+    for i in 0..10 { _z = __mem_st64(_sh_i.ptr + i * 8, i) }
+    rand.shuffle_i64(_sh_i.ptr, 10)
+    sum = 0
+    same = 0
+    for i in 0..10 {
+        v = __mem_ld64(_sh_i.ptr + i * 8)
+        assert(v >= 0 and v < 10)
+        sum += v
+        if v == i { same += 1 }
+    }
+    assert(sum == 45)
+    assert(same < 10)
+
+    for i in 0..8 { _z = __mem_st64(_sh_f.ptr + i * 8, f64_bits(f64(i))) }
+    rand.shuffle_f64(_sh_f.ptr, 8)
+    fsum = 0.0
+    for i in 0..8 {
+        b = __mem_ld64(_sh_f.ptr + i * 8)
+        fsum = fsum + f64_from_bits(b)
+    }
+    assert(math.fabs(fsum - 28.0) < 1.0e-12)
+
+    _z = __mem_st64(_wt.ptr + 0, f64_bits(0.0))
+    _z = __mem_st64(_wt.ptr + 8, f64_bits(0.0))
+    _z = __mem_st64(_wt.ptr + 16, f64_bits(10.0))
+    _z = __mem_st64(_wt.ptr + 24, f64_bits(0.0))
+    assert(rand.weighted_choice(_wt.ptr, 4) == 2)
+
+    m = rand.sample_k(20, 6, _smp.ptr)
+    assert(m == 6)
+    for i in 0..6 {
+        vi = __mem_ld64(_smp.ptr + i * 8)
+        assert(vi >= 0 and vi < 20)
+        j = i + 1
+        loop j < 6 {
+            assert(vi != __mem_ld64(_smp.ptr + j * 8))
+            j += 1
+        }
+    }
+
+    rand.unit_circle(_pt2.ptr)
+    bx = __mem_ld64(_pt2.ptr); by = __mem_ld64(_pt2.ptr + 8)
+    r2 = f64_from_bits(bx) * f64_from_bits(bx) + f64_from_bits(by) * f64_from_bits(by)
+    assert(math.fabs(r2 - 1.0) < 1.0e-12)
+
+    rand.unit_sphere(_pt3.ptr)
+    sx = f64_from_bits(__mem_ld64(_pt3.ptr))
+    sy = f64_from_bits(__mem_ld64(_pt3.ptr + 8))
+    sz = f64_from_bits(__mem_ld64(_pt3.ptr + 16))
+    assert(math.fabs(sx * sx + sy * sy + sz * sz - 1.0) < 1.0e-12)
+
+    assert(rand.hash_coords(1, 2, 99) == rand.hash_coords(1, 2, 99))
+    assert(rand.hash_coords(1, 2, 99) != rand.hash_coords(2, 1, 99))
+}

@@ -1,0 +1,1161 @@
+# --- Full linux-arm64 (EM_AARCH64) Statements, Declarations, Pass 0-4 & W^X ELF64 ---
+# Supports var, const, buf, table (SoA + initialized), struct, enum, import, fn (>8 params),
+# if/else if/else, loop, while, for i in lo..hi, match expr { pat => ... }, defer,
+# break, continue, return, print (lit/i64/slice/f64), exit, and strict W^X 3-segment ELF64.
+
+fn a64_emit_print_lit(ss: i64, sl: i64) {
+    off = a64_ro_add_bytes(ss, sl, 1, 1)
+    slen = g_a64_patch_base
+    a64_emit_imm64(0, 1)
+    a64_emit_addr_reloc(1, off, 0)
+    a64_emit_imm64(2, slen)
+    a64_emit_syscall_nr(64)
+}
+
+fn a64_run_defers() {
+    di = g_a64_defer_cnt - 1
+    loop di >= g_a64_defer_base {
+        saved = g_tok_i
+        g_tok_i = defers.tok_pos[di]
+        if peek_kind() == 13 { a64_parse_block() } else { a64_parse_stmt() }
+        g_tok_i = saved
+        di -= 1
+    }
+}
+
+fn a64_parse_block() {
+    eat_req(13)
+    loop 1 == 1 {
+        skip_newlines()
+        if peek_kind() == 14 { adv(); return }
+        if peek_kind() == 12 { a64_fail(g_tok_i, "unclosed '{'") }
+        a64_parse_stmt()
+    }
+}
+
+fn a64_parse_stmt_assign(idx: i64, s: i64, l: i64) -> i64 {
+    aop = tok.kind[idx + 1]
+    if aop != 6 and aop != 32 and aop != 33 and aop != 34 { return 0 }
+    # Check global var first only if no local exists
+    g_tok_i = idx + 2
+    # Struct initializer: p = Point { x: 1, y: 2 }
+    if aop == 6 and peek_kind() == 1 and tok.kind[g_tok_i + 1] == 13 {
+        sid = a64_find_struct(tok.start[g_tok_i], tok.length[g_tok_i])
+        if sid >= 0 {
+            adv(); eat_req(13)
+            fc = structs.f_count[sid]
+            base_slot = g_var_cnt
+            for fi in 0..fc { _z = a64_find_var(sfields.start[structs.f_base[sid] + fi], sfields.length[structs.f_base[sid] + fi], 1) }
+            if g_svar_cnt < 1024 {
+                svars.start[g_svar_cnt] = s; svars.length[g_svar_cnt] = l
+                svars.sid[g_svar_cnt] = sid; svars.base_slot[g_svar_cnt] = base_slot
+                g_svar_cnt += 1
+            }
+            loop peek_kind() != 14 and peek_kind() != 12 {
+                skip_newlines()
+                if peek_kind() == 14 { break }
+                fns_s = tok.start[g_tok_i]; fns_l = tok.length[g_tok_i]
+                fidx = a64_find_sfield(sid, fns_s, fns_l)
+                adv(); eat_req(16); a64_parse_or()
+                if fidx >= 0 { a64_emit_stur_fp(0, a64_slot_off(base_slot + fidx)) }
+                if peek_kind() == 15 { adv() }
+                skip_newlines()
+            }
+            eat_req(14)
+            return 1
+        }
+    }
+    a64_parse_or()
+    if g_a64_expr_sl == 1 and aop == 6 {
+        ps = a64_find_var(s, l, 1)
+        _z = a64_find_var(0, 0, 1) # reserve adjacent slot for len
+        a64_emit_stur_fp(0, a64_slot_off(ps))
+        a64_emit_stur_fp(1, a64_slot_off(ps + 1))
+        a64_mark_slicevar(s, l, ps)
+        return 1
+    }
+    loc = a64_find_var(s, l, 0)
+    gvi = if loc < 0 { a64_find_gvar(s, l) } else { -1 }
+    if gvi >= 0 {
+        a64_emit_load_rw_addr(10, gvars.rw_off[gvi])
+        if aop != 6 {
+            a64_emit_ldr_x(9, 10)
+            if aop == 32 { a64_emit_add(0, 9, 0) }
+            else if aop == 33 { a64_emit_sub(0, 9, 0) }
+            else if aop == 34 { a64_emit_mul(0, 9, 0) }
+        }
+        a64_emit_str_x(0, 10)
+        return 1
+    }
+    slot = a64_find_var(s, l, 1)
+    if g_a64_expr_f64 == 1 { a64_mark_fvar(s, l) }
+    off = a64_slot_off(slot)
+    if aop != 6 {
+        a64_emit_ldur_fp(9, off)
+        if a64_is_fvar(s, l) == 1 {
+            a64_emit_fmov_d_x(0, 9); a64_emit_fmov_d_x(1, 0)
+            if aop == 32 { a64_emit_fadd_d(0, 0, 1) }
+            else if aop == 33 { a64_emit_fsub_d(0, 0, 1) }
+            else if aop == 34 { a64_emit_fmul_d(0, 0, 1) }
+            a64_emit_fmov_x_d(0, 0)
+        } else {
+            if aop == 32 { a64_emit_add(0, 9, 0) }
+            else if aop == 33 { a64_emit_sub(0, 9, 0) }
+            else if aop == 34 { a64_emit_mul(0, 9, 0) }
+        }
+    }
+    a64_emit_stur_fp(0, off)
+    return 1
+}
+
+fn a64_parse_for_stmt() {
+    # for i in lo..hi { body }
+    adv()
+    vs = tok.start[g_tok_i]; vl = tok.length[g_tok_i]
+    vslot = a64_find_var(vs, vl, 1)
+    adv()
+    if peek_kind() != 1 or tok_is(tok.start[g_tok_i], tok.length[g_tok_i], "in") == 0 {
+        a64_fail(g_tok_i, "expected 'in' in for loop")
+    }
+    adv()
+    a64_parse_or()
+    a64_emit_stur_fp(0, a64_slot_off(vslot))
+    eat_req(35) # ..
+    a64_parse_or()
+    end_slot = a64_find_var(0, 0, 1)
+    a64_emit_stur_fp(0, a64_slot_off(end_slot))
+    g_a64_loop_dep += 1
+    my_dep = g_a64_loop_dep
+    l_cond = g_code_len
+    a64_emit_ldur_fp(9, a64_slot_off(vslot))
+    a64_emit_ldur_fp(10, a64_slot_off(end_slot))
+    a64_emit_cmp(9, 10)
+    a64_emit_cset(0, 11) # LT
+    p_exit = a64_emit_cbz_placeholder(0)
+    a64_parse_block()
+    l_inc = g_code_len
+    ci = 0
+    loop ci < g_a64_cnt_cnt {
+        if a64_cnt.dep[ci] == my_dep {
+            a64_patch_b26(a64_cnt.pos[ci], l_inc)
+            a64_cnt.dep[ci] = -1
+        }
+        ci += 1
+    }
+    a64_emit_ldur_fp(9, a64_slot_off(vslot))
+    a64_emit_add_imm(9, 9, 1)
+    a64_emit_stur_fp(9, a64_slot_off(vslot))
+    p_back = a64_emit_b_placeholder()
+    a64_patch_b26(p_back, l_cond)
+    l_end = g_code_len
+    a64_patch_cb19(p_exit, l_end)
+    bi = 0
+    loop bi < g_a64_brk_cnt {
+        if a64_brk.dep[bi] == my_dep {
+            a64_patch_b26(a64_brk.pos[bi], l_end)
+            a64_brk.dep[bi] = -1
+        }
+        bi += 1
+    }
+    g_a64_loop_dep -= 1
+}
+
+fn a64_parse_match_stmt() {
+    # match expr { p1 => stmt/block, p2 | p3 => ..., _ => ... }
+    adv()
+    a64_parse_or()
+    mv_slot = a64_find_var(0, 0, 1)
+    a64_emit_stur_fp(0, a64_slot_off(mv_slot))
+    eat_req(13)
+    end_base = g_a64_patch_base
+    end_cnt = 0
+    loop 1 == 1 {
+        skip_newlines()
+        if peek_kind() == 14 { adv(); break }
+        if peek_kind() == 12 { a64_fail(g_tok_i, "unclosed match") }
+        is_wild = 0
+        if peek_kind() == 1 and tok.length[g_tok_i] == 1 and src[tok.start[g_tok_i]] == 95 {
+            is_wild = 1
+            adv()
+            eat_req(39) # =>
+        } else {
+            # Compare against one or more '|' patterns
+            hit_p = -1
+            loop 1 == 1 {
+                a64_parse_or()
+                a64_emit_ldur_fp(9, a64_slot_off(mv_slot))
+                a64_emit_cmp(9, 0)
+                a64_emit_cset(0, 0)
+                if peek_kind() == 25 {
+                    adv()
+                    hp = a64_emit_cbnz_placeholder(0)
+                    if end_cnt < 120 { mhits.patch_pos[end_cnt] = hp }
+                } else {
+                    break
+                }
+            }
+            eat_req(39) # =>
+            hit_p = a64_emit_cbz_placeholder(0)
+            if peek_kind() == 13 { a64_parse_block() } else { a64_parse_stmt() }
+            if end_cnt < 128 { mends.patch_pos[end_cnt] = a64_emit_b_placeholder(); end_cnt += 1 }
+            a64_patch_cb19(hit_p, g_code_len)
+            if peek_kind() == 15 { adv() }
+            continue
+        }
+        if is_wild == 1 {
+            if peek_kind() == 13 { a64_parse_block() } else { a64_parse_stmt() }
+            if end_cnt < 128 { mends.patch_pos[end_cnt] = a64_emit_b_placeholder(); end_cnt += 1 }
+            if peek_kind() == 15 { adv() }
+        }
+    }
+    for mi in 0..end_cnt { a64_patch_b26(mends.patch_pos[mi], g_code_len) }
+}
+
+fn a64_parse_stmt() -> i64 {
+    skip_newlines()
+    idx = g_tok_i
+    k = peek_kind()
+    if k == 36 {
+        # Skip @decorator line (already parsed / informational on arm64)
+        a64_skip_to_nl()
+        return 0
+    }
+    if k != 1 { a64_fail(idx, "unsupported statement token") }
+    s = tok.start[idx]; l = tok.length[idx]
+    # Top-level declarations already processed in Pass 1 -> skip cleanly
+    if tok_is(s, l, "import") == 1 or tok_is(s, l, "const") == 1 or tok_is(s, l, "var") == 1 or tok_is(s, l, "buf") == 1 {
+        a64_skip_to_nl(); return 0
+    }
+    if tok_is(s, l, "table") == 1 {
+        loop peek_kind() != 13 and peek_kind() != 11 and peek_kind() != 12 { adv() }
+        if peek_kind() == 13 { a64_skip_block() }
+        else if peek_kind() == 6 {
+            adv(); loop peek_kind() != 31 and peek_kind() != 12 { adv() }; if peek_kind() == 31 { adv() }
+        }
+        skip_newlines(); return 0
+    }
+    if tok_is(s, l, "struct") == 1 or tok_is(s, l, "enum") == 1 {
+        loop peek_kind() != 13 and peek_kind() != 12 { adv() }
+        a64_skip_block(); return 0
+    }
+    if tok_is(s, l, "defer") == 1 {
+        adv()
+        if g_a64_defer_cnt < 512 {
+            defers.tok_pos[g_a64_defer_cnt] = g_tok_i
+            g_a64_defer_cnt += 1
+        }
+        if peek_kind() == 13 { a64_skip_block() } else { a64_skip_to_nl() }
+        return 0
+    }
+    if tok_is(s, l, "print") == 1 and tok.kind[idx + 1] == 4 {
+        if tok.kind[idx + 2] == 3 and tok.kind[idx + 3] == 5 {
+            a64_emit_print_lit(tok.start[idx + 2], tok.length[idx + 2])
+            g_tok_i = idx + 4; return 0
+        }
+        g_tok_i = idx + 2
+        a64_parse_or(); eat_req(5)
+        if g_a64_expr_sl == 1 {
+            a64_emit_bl_placeholder(-2) # print_slice(x0, x1)
+        } else {
+            a64_emit_bl_placeholder(-1) # print_i64(x0)
+        }
+        return 0
+    }
+    if tok_is(s, l, "exit") == 1 and tok.kind[idx + 1] == 4 {
+        g_tok_i = idx + 2; a64_parse_or(); eat_req(5)
+        a64_emit_syscall_nr(94); return 1
+    }
+    if tok_is(s, l, "return") == 1 {
+        if g_a64_in_fn == 0 { a64_fail(idx, "return outside function") }
+        adv(); skip_newlines()
+        if peek_kind() == 14 or peek_kind() == 12 { a64_emit_movz(0, 0, 0) }
+        else { a64_parse_or() }
+        a64_emit_push(0)
+        a64_run_defers()
+        a64_emit_pop(0)
+        if g_a64_ret_cnt >= 64 { a64_fail(idx, "too many returns in function") }
+        a64_ret.pos[g_a64_ret_cnt] = a64_emit_b_placeholder()
+        g_a64_ret_cnt += 1
+        return 0
+    }
+    if tok_is(s, l, "break") == 1 {
+        if g_a64_loop_dep == 0 or g_a64_brk_cnt >= 64 { a64_fail(idx, "break outside loop") }
+        adv()
+        a64_brk.pos[g_a64_brk_cnt] = a64_emit_b_placeholder()
+        a64_brk.dep[g_a64_brk_cnt] = g_a64_loop_dep
+        g_a64_brk_cnt += 1; return 0
+    }
+    if tok_is(s, l, "continue") == 1 {
+        if g_a64_loop_dep == 0 or g_a64_cnt_cnt >= 64 { a64_fail(idx, "continue outside loop") }
+        adv()
+        a64_cnt.pos[g_a64_cnt_cnt] = a64_emit_b_placeholder()
+        a64_cnt.dep[g_a64_cnt_cnt] = g_a64_loop_dep
+        g_a64_cnt_cnt += 1; return 0
+    }
+    if tok_is(s, l, "if") == 1 {
+        adv(); a64_parse_or(); p_else = a64_emit_cbz_placeholder(0)
+        a64_parse_block(); skip_newlines()
+        if peek_kind() == 1 and tok_is(tok.start[g_tok_i], tok.length[g_tok_i], "else") == 1 {
+            p_end = a64_emit_b_placeholder()
+            a64_patch_cb19(p_else, g_code_len); adv()
+            if peek_kind() == 1 and tok_is(tok.start[g_tok_i], tok.length[g_tok_i], "if") == 1 { a64_parse_stmt() }
+            else { a64_parse_block() }
+            a64_patch_b26(p_end, g_code_len)
+        } else { a64_patch_cb19(p_else, g_code_len) }
+        return 0
+    }
+    if tok_is(s, l, "loop") == 1 or tok_is(s, l, "while") == 1 {
+        adv(); g_a64_loop_dep += 1; my_dep = g_a64_loop_dep
+        l_start = g_code_len; p_exit = -1
+        if peek_kind() != 13 { a64_parse_or(); p_exit = a64_emit_cbz_placeholder(0) }
+        a64_parse_block()
+        ci = 0
+        loop ci < g_a64_cnt_cnt {
+            if a64_cnt.dep[ci] == my_dep { a64_patch_b26(a64_cnt.pos[ci], l_start); a64_cnt.dep[ci] = -1 }
+            ci += 1
+        }
+        p_back = a64_emit_b_placeholder(); a64_patch_b26(p_back, l_start)
+        l_end = g_code_len
+        if p_exit >= 0 { a64_patch_cb19(p_exit, l_end) }
+        bi = 0
+        loop bi < g_a64_brk_cnt {
+            if a64_brk.dep[bi] == my_dep { a64_patch_b26(a64_brk.pos[bi], l_end); a64_brk.dep[bi] = -1 }
+            bi += 1
+        }
+        g_a64_loop_dep -= 1; return 0
+    }
+    if tok_is(s, l, "for") == 1 { a64_parse_for_stmt(); return 0 }
+    if tok_is(s, l, "match") == 1 { a64_parse_match_stmt(); return 0 }
+    # buf[i] = val
+    if tok.kind[idx + 1] == 30 {
+        bi = a64_find_buf(s, l)
+        if bi >= 0 {
+            g_tok_i = idx + 2; a64_parse_or(); eat_req(31); eat_req(6)
+            a64_emit_push(0); a64_parse_or(); a64_emit_pop(9)
+            a64_emit_load_rw_addr(10, bufs.ro_off[bi]); a64_emit_add(10, 10, 9)
+            a64_emit_strb(0, 10); return 0
+        }
+    }
+    # tbl.col[i] = val  OR  st.field = val  OR  mod.fn(...)
+    if tok.kind[idx + 1] == 29 {
+        ms = tok.start[idx + 2]; ml = tok.length[idx + 2]
+        ti = a64_find_tbl(s, l)
+        if ti >= 0 and tok.kind[idx + 3] == 30 {
+            ci = a64_find_tcol(ti, ms, ml)
+            if ci >= 0 {
+                g_tok_i = idx + 4; a64_parse_or(); eat_req(31); eat_req(6)
+                a64_emit_push(0); a64_parse_or(); a64_emit_pop(9)
+                a64_emit_load_rw_addr(10, tbls.ro_off[ti] + tcols.col_off[ci])
+                a64_emit_imm64(11, 3); a64_emit_lslv(9, 9, 11)
+                a64_emit_add(10, 10, 9); a64_emit_str_x(0, 10); return 0
+            }
+        }
+        stvi = a64_find_svar(s, l)
+        if stvi >= 0 and tok.kind[idx + 3] == 6 {
+            fi_s = a64_find_sfield(svars.sid[stvi], ms, ml)
+            if fi_s >= 0 {
+                g_tok_i = idx + 4; a64_parse_or()
+                a64_emit_stur_fp(0, a64_slot_off(svars.base_slot[stvi] + fi_s)); return 0
+            }
+        }
+        a64_parse_atom(); return 0
+    }
+    if a64_parse_stmt_assign(idx, s, l) == 1 { return 0 }
+    if tok.kind[idx + 1] == 4 { a64_parse_atom(); return 0 }
+    a64_fail(idx, "unsupported statement")
+    return 0
+}
+
+fn a64_collect_decls() {
+    g_tok_i = 0
+    g_fn_cnt = 0; g_gvar_cnt = 0; g_buf_cnt = 0; g_tbl_cnt = 0; g_tcol_cnt = 0
+    g_const_cnt = 0; g_enum_cnt = 0; g_struct_cnt = 0; g_sfield_cnt = 0; g_fgvar_cnt = 0
+    loop 1 == 1 {
+        skip_newlines()
+        if peek_kind() == 12 { break }
+        g_a64_cur_mod = a64_mod_of_pos(tok.start[g_tok_i])
+        if peek_kind() == 36 { a64_skip_to_nl(); continue }
+        if peek_kind() == 1 and (tok_is(tok.start[g_tok_i], tok.length[g_tok_i], "pub") == 1 or tok_is(tok.start[g_tok_i], tok.length[g_tok_i], "core1") == 1) {
+            adv(); continue
+        }
+        if peek_kind() != 1 { adv(); continue }
+        s = tok.start[g_tok_i]; l = tok.length[g_tok_i]
+        if tok_is(s, l, "const") == 1 {
+            adv(); cs = tok.start[g_tok_i]; cl = tok.length[g_tok_i]; adv()
+            if peek_kind() == 16 { adv(); if peek_kind() == 1 { adv() } }
+            eat_req(6)
+            val = a64_eval_const_expr()
+            if g_const_cnt < 512 {
+                consts.start[g_const_cnt] = cs; consts.length[g_const_cnt] = cl; consts.val[g_const_cnt] = val
+                g_const_cnt += 1
+            }
+            continue
+        }
+        if tok_is(s, l, "enum") == 1 {
+            adv(); es = tok.start[g_tok_i]; el = tok.length[g_tok_i]; adv(); eat_req(13)
+            ev = 0
+            loop peek_kind() != 14 and peek_kind() != 12 {
+                skip_newlines()
+                if peek_kind() == 14 { break }
+                vs = tok.start[g_tok_i]; vl = tok.length[g_tok_i]; adv()
+                if peek_kind() == 6 { adv(); ev = a64_eval_const_expr() }
+                if g_enum_cnt < 512 {
+                    enums.ename_s[g_enum_cnt] = es; enums.ename_l[g_enum_cnt] = el
+                    enums.vname_s[g_enum_cnt] = vs; enums.vname_l[g_enum_cnt] = vl
+                    enums.val[g_enum_cnt] = ev; g_enum_cnt += 1
+                }
+                ev += 1
+                if peek_kind() == 15 { adv() }
+                skip_newlines()
+            }
+            eat_req(14); continue
+        }
+        if tok_is(s, l, "struct") == 1 {
+            adv(); ss = tok.start[g_tok_i]; sl = tok.length[g_tok_i]; adv(); eat_req(13)
+            fb = g_sfield_cnt; fc = 0
+            loop peek_kind() != 14 and peek_kind() != 12 {
+                skip_newlines()
+                if peek_kind() == 14 { break }
+                sf_s = tok.start[g_tok_i]; sf_l = tok.length[g_tok_i]; adv()
+                if peek_kind() == 16 { adv(); if peek_kind() == 1 { adv() } }
+                if g_sfield_cnt < 1024 {
+                    sfields.start[g_sfield_cnt] = sf_s; sfields.length[g_sfield_cnt] = sf_l
+                    g_sfield_cnt += 1; fc += 1
+                }
+                if peek_kind() == 15 { adv() }
+                skip_newlines()
+            }
+            eat_req(14)
+            if g_struct_cnt < 256 {
+                structs.start[g_struct_cnt] = ss; structs.length[g_struct_cnt] = sl
+                structs.f_base[g_struct_cnt] = fb; structs.f_count[g_struct_cnt] = fc
+                g_struct_cnt += 1
+            }
+            continue
+        }
+        if tok_is(s, l, "buf") == 1 {
+            adv(); bs = tok.start[g_tok_i]; bl = tok.length[g_tok_i]; adv()
+            eat_req(30); bsz = a64_eval_const_expr(); eat_req(31)
+            if bsz < 8 { bsz = 8 }
+            off = a64_rw_alloc(bsz, 0)
+            if g_buf_cnt < 256 {
+                bufs.start[g_buf_cnt] = bs; bufs.length[g_buf_cnt] = bl
+                bufs.ro_off[g_buf_cnt] = off; bufs.size[g_buf_cnt] = bsz
+                g_buf_cnt += 1
+            }
+            continue
+        }
+        if tok_is(s, l, "table") == 1 {
+            adv(); ts = tok.start[g_tok_i]; tl = tok.length[g_tok_i]; adv()
+            eat_req(30); rows = a64_eval_const_expr(); eat_req(31)
+            if rows < 1 { rows = 1 }
+            cb = g_tcol_cnt; cc = 0; is_init = 0
+            if peek_kind() == 6 {
+                # Initialized array table: table name[N] = [v0, v1, ...]
+                adv(); eat_req(30)
+                is_init = 1
+                off = a64_rw_alloc(rows * 8, 1)
+                idx_t = 0
+                loop peek_kind() != 31 and peek_kind() != 12 {
+                    skip_newlines(); if peek_kind() == 31 { break }
+                    t_val = a64_eval_const_expr()
+                    if idx_t < rows { a64_rw_st64(off + idx_t * 8, t_val) }
+                    idx_t += 1
+                    if peek_kind() == 15 { adv() }
+                    skip_newlines()
+                }
+                eat_req(31)
+                tcols.start[g_tcol_cnt] = ts; tcols.length[g_tcol_cnt] = 1
+                tcols.col_off[g_tcol_cnt] = 0; g_tcol_cnt += 1; cc = 1
+                if g_tbl_cnt < 256 {
+                    tbls.start[g_tbl_cnt] = ts; tbls.length[g_tbl_cnt] = tl
+                    tbls.rows[g_tbl_cnt] = rows; tbls.ro_off[g_tbl_cnt] = off
+                    tbls.col_base[g_tbl_cnt] = cb; tbls.col_count[g_tbl_cnt] = cc
+                    tbls.mod_id[g_tbl_cnt] = g_a64_cur_mod; g_tbl_cnt += 1
+                }
+                continue
+            }
+            eat_req(13)
+            loop peek_kind() != 14 and peek_kind() != 12 {
+                skip_newlines(); if peek_kind() == 14 { break }
+                cs = tok.start[g_tok_i]; cl = tok.length[g_tok_i]; adv()
+                if peek_kind() == 16 { adv(); if peek_kind() == 1 { adv() } }
+                if g_tcol_cnt < 1024 {
+                    tcols.start[g_tcol_cnt] = cs; tcols.length[g_tcol_cnt] = cl
+                    tcols.col_off[g_tcol_cnt] = cc * rows * 8
+                    g_tcol_cnt += 1; cc += 1
+                }
+                if peek_kind() == 15 { adv() }
+                skip_newlines()
+            }
+            eat_req(14)
+            off = a64_rw_alloc(cc * rows * 8, 0)
+            if g_tbl_cnt < 256 {
+                tbls.start[g_tbl_cnt] = ts; tbls.length[g_tbl_cnt] = tl
+                tbls.rows[g_tbl_cnt] = rows; tbls.ro_off[g_tbl_cnt] = off
+                tbls.col_base[g_tbl_cnt] = cb; tbls.col_count[g_tbl_cnt] = cc
+                tbls.mod_id[g_tbl_cnt] = g_a64_cur_mod; g_tbl_cnt += 1
+            }
+            continue
+        }
+        if tok_is(s, l, "var") == 1 {
+            adv()
+            loop peek_kind() == 1 {
+                vs = tok.start[g_tok_i]; vl = tok.length[g_tok_i]; adv()
+                is_f = 0; init_v = 0
+                if peek_kind() == 16 {
+                    adv()
+                    if peek_kind() == 1 and tok_is(tok.start[g_tok_i], tok.length[g_tok_i], "f64") == 1 { is_f = 1 }
+                    if peek_kind() == 1 { adv() }
+                }
+                if peek_kind() == 6 { adv(); g_a64_expr_f64 = 0; init_v = a64_eval_const_expr(); if g_a64_expr_f64 == 1 { is_f = 1 } }
+                off = a64_rw_alloc(8, 1)
+                a64_rw_st64(off, init_v)
+                if g_gvar_cnt < 1024 {
+                    gvars.start[g_gvar_cnt] = vs; gvars.length[g_gvar_cnt] = vl
+                    gvars.rw_off[g_gvar_cnt] = off; gvars.mod_id[g_gvar_cnt] = g_a64_cur_mod
+                    g_gvar_cnt += 1
+                }
+                if is_f == 1 and g_fgvar_cnt < 256 {
+                    fgvars.start[g_fgvar_cnt] = vs; fgvars.length[g_fgvar_cnt] = vl; g_fgvar_cnt += 1
+                }
+                if peek_kind() == 15 { adv() } else { break }
+            }
+            continue
+        }
+        if tok_is(s, l, "fn") == 1 {
+            fi = g_fn_cnt
+            if fi >= 1024 { a64_fail(g_tok_i, "too many functions (>1024)") }
+            adv()
+            fns.start[fi] = tok.start[g_tok_i]; fns.length[fi] = tok.length[g_tok_i]
+            fns.mod_id[fi] = g_a64_cur_mod
+            fns.ret_f64[fi] = 0; fns.ret_slice[fi] = 0
+            adv(); eat_req(4)
+            fns.tok_start[fi] = g_tok_i # param list start
+            loop peek_kind() != 5 and peek_kind() != 12 { adv() }
+            eat_req(5)
+            if peek_kind() == 17 {
+                adv()
+                if peek_kind() == 30 and tok.kind[g_tok_i + 1] == 31 { adv(); adv(); if peek_kind() == 1 { adv() }; fns.ret_slice[fi] = 1 }
+                else if peek_kind() == 1 {
+                    if tok_is(tok.start[g_tok_i], tok.length[g_tok_i], "f64") == 1 { fns.ret_f64[fi] = 1 }
+                    adv()
+                }
+            }
+            skip_newlines()
+            if peek_kind() == 6 {
+                # Expression-body fn: fn foo(x) = expr
+                fns.tok_end[fi] = g_tok_i
+                a64_skip_to_nl()
+            } else {
+                # Skip optional clobbers(...) before '{'
+                loop peek_kind() != 13 and peek_kind() != 12 { adv() }
+                fns.tok_end[fi] = g_tok_i # body '{'
+                a64_skip_block()
+            }
+            g_fn_cnt = fi + 1
+            continue
+        }
+        adv()
+    }
+}
+
+fn compile_arm64_and_write(out_p: []u8) {
+    g_code_len = 0; g_ro_len = 0; g_a64_rw_len = 0; g_a64_bss_len = 0
+    g_reloc_cnt = 0; g_a64_call_cnt = 0; g_a64_in_fn = 0; g_a64_loop_dep = 0
+    g_a64_brk_cnt = 0; g_a64_cnt_cnt = 0; g_a64_defer_cnt = 0; g_a64_defer_base = 0
+    g_svar_cnt = 0; g_slvar_cnt = 0; g_fvar_cnt = 0
+
+    # Pass 0: recursively expand all imports into src[]
+    a64_expand_imports()
+    # Pass 1: collect all decls (const, enum, struct, buf, table, var, fn)
+    a64_collect_decls()
+
+    # Pass 2: emit _start (main-module top-level code only, skipping imports/decls/fn defs)
+    g_var_cnt = 0; g_a64_cur_mod = 0; g_a64_in_fn = 0; g_tok_i = 0; has_exit = 0
+    emit_u32(0x910003FD)             # mov x29, sp
+    a64_emit_sub_imm(31, 31, 2048)   # reserve 256 local slots (2048 bytes)
+    loop 1 == 1 {
+        skip_newlines()
+        if peek_kind() == 12 { break }
+        if a64_mod_of_pos(tok.start[g_tok_i]) != 0 { adv(); continue }
+        if peek_kind() == 1 and (tok_is(tok.start[g_tok_i], tok.length[g_tok_i], "fn") == 1 or tok_is(tok.start[g_tok_i], tok.length[g_tok_i], "pub") == 1) {
+            loop peek_kind() != 13 and peek_kind() != 6 and peek_kind() != 12 { adv() }
+            if peek_kind() == 13 { a64_skip_block() } else { a64_skip_to_nl() }
+            continue
+        }
+        if a64_parse_stmt() == 1 { has_exit = 1 }
+    }
+    if has_exit == 0 {
+        a64_run_defers()
+        a64_emit_imm64(0, 0); a64_emit_syscall_nr(94)
+    }
+
+    # Pass 3: emit every non-sys user fn body (dynamic frame for up to 256 locals + >8 params)
+    for fi in 0..g_fn_cnt {
+        if fns.mod_id[fi] == g_a64_sys_mod and g_a64_sys_mod > 0 { continue }
+        fns.code_off[fi] = g_code_len
+        g_a64_cur_mod = fns.mod_id[fi]
+        g_var_cnt = 0; g_a64_fn_locals = 0; g_a64_in_fn = 1
+        g_a64_loop_dep = 0; g_a64_ret_cnt = 0; g_a64_brk_cnt = 0; g_a64_cnt_cnt = 0
+        g_a64_defer_base = g_a64_defer_cnt; g_fvar_cnt = 0; g_slvar_cnt = 0; g_svar_cnt = 0
+        # Prologue: stp x29, x30, [sp, #-16]!; mov x29, sp; sub sp, sp, #2048
+        emit_u32(0xA9BF7BFD)
+        emit_u32(0x910003FD)
+        a64_emit_sub_imm(31, 31, 2048)
+        # Spill params (x0..x7 for pi<8, caller stack [x29, #16+(pi-8)*8] for pi>=8!)
+        g_tok_i = fns.tok_start[fi]
+        pi = 0
+        loop peek_kind() != 5 and peek_kind() != 12 {
+            ps = tok.start[g_tok_i]; pl = tok.length[g_tok_i]; adv()
+            slot = a64_find_var(ps, pl, 1)
+            is_pf = 0
+            if peek_kind() == 16 {
+                adv()
+                if peek_kind() == 1 and tok_is(tok.start[g_tok_i], tok.length[g_tok_i], "f64") == 1 { is_pf = 1 }
+                if peek_kind() == 30 and tok.kind[g_tok_i + 1] == 31 { adv(); adv(); if peek_kind() == 1 { adv() } }
+                else if peek_kind() == 1 { adv() }
+            }
+            if is_pf == 1 { a64_mark_fvar(ps, pl) }
+            if pi < 8 {
+                a64_emit_stur_fp(pi, a64_slot_off(slot))
+            } else {
+                a64_emit_ldur_fp(9, 16 + (pi - 8) * 8)
+                a64_emit_stur_fp(9, a64_slot_off(slot))
+            }
+            pi += 1
+            if peek_kind() == 15 { adv() }
+        }
+        g_tok_i = fns.tok_end[fi]
+        if peek_kind() == 6 {
+            adv(); a64_parse_or()
+        } else {
+            a64_parse_block()
+            a64_run_defers()
+            a64_emit_movz(0, 0, 0)
+        }
+        epi = g_code_len
+        for ri in 0..g_a64_ret_cnt { a64_patch_b26(a64_ret.pos[ri], epi) }
+        g_a64_defer_cnt = g_a64_defer_base
+        emit_u32(0x910003BF) # mov sp, x29
+        emit_u32(0xA8C17BFD) # ldp x29, x30, [sp], #16
+        a64_emit_ret()
+    }
+
+    # Pass 4: runtime helpers + compute dynamic segment addresses + patch all relocs & calls
+    a64_emit_print_i64_helper()
+    g_a64_psl_off = a64_emit_print_slice_helper()
+    for ci in 0..g_a64_call_cnt {
+        poff = a64_calls.patch_off[ci]
+        fidx = a64_calls.fn_idx[ci]
+        if fidx == -1 { a64_patch_bl26(poff, g_a64_pi64_off) }
+        else if fidx == -2 { a64_patch_bl26(poff, g_a64_psl_off) }
+        else { a64_patch_bl26(poff, fns.code_off[fidx]) }
+    }
+    has_ro = if g_ro_len > 0 { 1 } else { 0 }
+    has_rw = if g_a64_rw_len > 0 or g_a64_bss_len > 0 { 1 } else { 0 }
+    ro_foff = a64_align64k(0x100 + g_code_len)
+    ro_base = 0x400000 + ro_foff
+    rw_foff = if has_ro == 1 { a64_align64k(ro_foff + g_ro_len) } else { ro_foff }
+    rw_base = 0x400000 + rw_foff
+    bss_base = rw_base + a64_align8(g_a64_rw_len)
+    for ri in 0..g_reloc_cnt {
+        sym = relocs.ro_off[ri]
+        addr = 0
+        if relocs.is_rw[ri] == 0 {
+            addr = ro_base + sym
+        } else if sym >= 1000000000 {
+            addr = bss_base + (sym - 1000000000)
+        } else {
+            addr = rw_base + sym
+        }
+        a64_patch_addr_reloc(relocs.code_off[ri], addr)
+    }
+
+    # Write strict W^X 64 KB-aligned EM_AARCH64=183 ELF64
+    ph_cnt = 1 + has_ro + has_rw
+    g_elf_len = 0
+    elf_u8(0x7F); elf_u8(69); elf_u8(76); elf_u8(70)
+    elf_u8(2); elf_u8(1); elf_u8(1); elf_u8(0)
+    for zi in 0..8 { elf_u8(0) }
+    elf_u16(2); elf_u16(183); elf_u32(1)
+    elf_u64(0x400100); elf_u64(64); elf_u64(0); elf_u32(0)
+    elf_u16(64); elf_u16(56); elf_u16(ph_cnt)
+    elf_u16(64); elf_u16(0); elf_u16(0)
+    # Phdr 0: PT_LOAD R-X (.text)
+    elf_u32(1); elf_u32(5); elf_u64(0); elf_u64(0x400000); elf_u64(0x400000)
+    elf_u64(0x100 + g_code_len); elf_u64(0x100 + g_code_len); elf_u64(0x10000)
+    # Phdr 1: PT_LOAD R-- (.rodata)
+    if has_ro == 1 {
+        elf_u32(1); elf_u32(4); elf_u64(ro_foff); elf_u64(ro_base); elf_u64(ro_base)
+        elf_u64(g_ro_len); elf_u64(g_ro_len); elf_u64(0x10000)
+    }
+    # Phdr 2: PT_LOAD RW- (.rwdata + .bss)
+    if has_rw == 1 {
+        rw_mem = a64_align8(g_a64_rw_len) + g_a64_bss_len
+        elf_u32(1); elf_u32(6); elf_u64(rw_foff); elf_u64(rw_base); elf_u64(rw_base)
+        elf_u64(g_a64_rw_len); elf_u64(rw_mem); elf_u64(0x10000)
+    }
+    loop g_elf_len < 0x100 { elf_u8(0) }
+    for ci in 0..g_code_len { elf_u8(code[ci]) }
+    if has_ro == 1 {
+        loop g_elf_len < ro_foff { elf_u8(0) }
+        for ri in 0..g_ro_len { elf_u8(rodata[ri]) }
+    }
+    if has_rw == 1 and g_a64_rw_len > 0 {
+        loop g_elf_len < rw_foff { elf_u8(0) }
+        for wi in 0..g_a64_rw_len { elf_u8(rwdata[wi]) }
+    }
+    tot = g_elf_len
+    if g_check_mode == 1 {
+        if g_emit_suef == 1 {
+            print("{\"schema_version\":\"1.0\",\"ok\":true,\"command\":\"check\",\"target\":\"linux-arm64\",\"functions\":{g_fn_cnt},\"bytes\":{tot}}")
+        } else {
+            print("OK linux-arm64 ({g_fn_cnt} fns, {tot} bytes)")
+        }
+        exit(0)
+    }
+    if g_emit_suef == 1 {
+        print("{\"schema_version\":\"1.0\",\"ok\":true,\"command\":\"build\",\"target\":\"linux-arm64\",\"functions\":{g_fn_cnt},\"bytes\":{tot}}")
+    }
+    wfd = file_open(out_p, "wx")
+    if wfd < 0 { print("stratac: failed to open output file (errno={wfd})"); exit(3) }
+    wret = file_write_buf(wfd, elf, tot)
+    file_close(wfd)
+    if wret != tot { file_write(2, "stratac: short write or I/O error writing ARM64 output\n"); exit(3) }
+    exit(0)
+}
+
+fn report_err_span(msg: []u8, tidx: i64, s: i64, l: i64) {
+    if g_emit_suef == 0 {
+        diag_begin(tidx)
+        file_write(2, msg)
+        file_write(2, " '")
+        diag_span(s, l)
+        file_write(2, "'\n")
+        diag_end()
+    } else if g_err_cnt == 0 {
+        diag_compute_loc(tok.start[tidx])
+        g_diag_first_line = g_dl_line
+        g_diag_first_col = g_dl_col
+    }
+    g_err_cnt += 1
+}
+
+fn report_unres_call(ns: i64, nl: i64) {
+    diag_compute_loc(ns)
+    if g_emit_suef == 0 {
+        file_write(2, "error: undefined function '")
+        diag_span(ns, nl)
+        file_write(2, "'\n")
+    } else if g_err_cnt == 0 {
+        g_diag_first_line = g_dl_line
+        g_diag_first_col = g_dl_col
+    }
+    g_err_cnt += 1
+}
+
+lex_all()
+if g_arm64 == 1 {
+    compile_arm64_and_write(out_path)
+}
+compile_program()
+if g_warn_unused == 1 {
+    for wi in 0..g_mod_cnt {
+        if mods.owner_mod[wi] == 0 and mods.used[wi] == 0 {
+            file_write(2, "warning: unused import '")
+            diag_span(mods.alias_s[wi], mods.alias_l[wi])
+            file_write(2, "'\n")
+        }
+    }
+}
+if g_err_cnt == 0 {
+    check_arena_lifetime_pass()
+    check_thread_globals_heuristic()
+}
+if g_err_cnt > 0 {
+    if g_check_mode == 1 and g_emit_suef == 1 {
+        modbuf[0] = 123
+        modbuf[1] = 10
+        file_write_buf(1, modbuf, 2)
+        print("  \"schema_version\": \"1.0\",")
+        print("  \"ok\": false,")
+        print("  \"success\": false,")
+        print("  \"command\": \"check\",")
+        print("  \"compiler\": \"stratac-stage2\",")
+        if g_diag_first_line > 0 {
+            dfl = g_diag_first_line
+            dfc = g_diag_first_col
+            print("  \"line\": {dfl},")
+            print("  \"col\": {dfc},")
+        }
+        print("  \"error\": \"compile error\"")
+        modbuf[0] = 125
+        modbuf[1] = 10
+        file_write_buf(1, modbuf, 2)
+    }
+    exit(1)
+}
+total = 0
+if g_win64 == 1 {
+    total = build_pe64()
+} else {
+    total = build_elf64()
+}
+
+if g_check_mode == 1 {
+    nf = g_fn_cnt
+    ns = g_assert_cnt
+    if g_emit_suef == 1 {
+        modbuf[0] = 123
+        modbuf[1] = 10
+        file_write_buf(1, modbuf, 2)
+        print("  \"schema_version\": \"1.0\",")
+        print("  \"ok\": true,")
+        print("  \"success\": true,")
+        print("  \"command\": \"check\",")
+        print("  \"compiler\": \"stratac-stage2\",")
+        print("  \"functions\": {nf},")
+        print("  \"simd_vectorized\": {ns},")
+        print("  \"bytes\": {total}")
+        modbuf[0] = 125
+        modbuf[1] = 10
+        file_write_buf(1, modbuf, 2)
+    } else {
+        print("OK ({nf} functions, {ns} AVX2 SIMD loops, {total} bytes)")
+    }
+    exit(0)
+}
+
+if g_run_tests == 1 {
+    if g_emit_suef == 1 {
+        nf = g_fn_cnt
+        nt = g_tbl_cnt
+        ns = g_assert_cnt
+        nb = g_buf_cnt
+        nst = g_struct_cnt
+        nc = g_code_len
+        nr = g_ro_len
+        nw = g_rw_len
+        modbuf[0] = 123
+        modbuf[1] = 10
+        file_write_buf(1, modbuf, 2)
+        print("  \"schema_version\": \"1.0\",")
+        print("  \"ok\": true,")
+        if g_ir_mode == 1 {
+            print("  \"command\": \"ir\",")
+        } else {
+            print("  \"command\": \"xray\",")
+        }
+        print("  \"compiler\": \"stratac-stage2\",")
+        if g_layer_len > 0 {
+            file_write(1, "  \"layers\": [\"")
+            file_write_buf(1, g_layer_buf, g_layer_len)
+            file_write(1, "\"],\n")
+        } else {
+            print("  \"layers\": [\"core4\", \"core3\", \"core2\", \"core1\", \"core0\"],")
+        }
+        print("  \"functions\": {nf},")
+        print("  \"tables\": {nt},")
+        print("  \"simd_vectorized\": {ns},")
+        print("  \"simd_diagnostics\": [],")
+        print("  \"buffers\": {nb},")
+        print("  \"structs\": {nst},")
+        print("  \"code_bytes\": {nc},")
+        print("  \"rodata_bytes\": {nr},")
+        print("  \"rwdata_bytes\": {nw},")
+        print("  \"stack_max_bytes\": {g_stack_max_bytes},")
+        if g_stack_unbounded == 1 {
+            print("  \"stack_unbounded\": true,")
+        } else {
+            print("  \"stack_unbounded\": false,")
+        }
+        if g_emit_seccomp == 1 {
+            print("  \"seccomp_enabled\": true,")
+        } else {
+            print("  \"seccomp_enabled\": false,")
+        }
+        file_write(1, "  \"recursive_functions\": [")
+        rf_first = 1
+        for rfi in 0..g_fn_cnt {
+            if g_fn_rec[rfi] == 1 {
+                if rf_first == 0 { file_write(1, ", ") }
+                rf_first = 0
+                file_write(1, "\"")
+                rfn_s = fns.start[rfi]
+                rfn_l = fns.length[rfi]
+                if rfn_l > 64 { rfn_l = 64 }
+                for rfk in 0..rfn_l { modbuf[rfk] = src[rfn_s + rfk] }
+                file_write_buf(1, modbuf, rfn_l)
+                file_write(1, "\"")
+            }
+        }
+        file_write(1, "],\n")
+        file_write(1, "  \"capabilities\": [")
+        cb_first = 1
+        if (g_cap_bits & 1) != 0 {
+            if cb_first == 0 { file_write(1, ", ") }
+            cb_first = 0
+            file_write(1, "\"io\"")
+        }
+        if (g_cap_bits & 2) != 0 {
+            if cb_first == 0 { file_write(1, ", ") }
+            cb_first = 0
+            file_write(1, "\"mem\"")
+        }
+        if (g_cap_bits & 4) != 0 {
+            if cb_first == 0 { file_write(1, ", ") }
+            cb_first = 0
+            file_write(1, "\"fs\"")
+        }
+        if (g_cap_bits & 8) != 0 {
+            if cb_first == 0 { file_write(1, ", ") }
+            cb_first = 0
+            file_write(1, "\"net\"")
+        }
+        if (g_cap_bits & 16) != 0 {
+            if cb_first == 0 { file_write(1, ", ") }
+            cb_first = 0
+            file_write(1, "\"proc\"")
+        }
+        if (g_cap_bits & 32) != 0 {
+            if cb_first == 0 { file_write(1, ", ") }
+            cb_first = 0
+            file_write(1, "\"time\"")
+        }
+        file_write(1, "],\n")
+        file_write(1, "  \"syscalls\": [")
+        for sci in 0..g_sc_rec_cnt {
+            if sci > 0 { file_write(1, ", ") }
+            scv = sc_list.nr[sci]
+            # Write decimal via diag_write_u64 to stdout? Use small buf
+            if scv == 0 {
+                modbuf[0] = 48
+                file_write_buf(1, modbuf, 1)
+            } else {
+                sclen = 0
+                scq = scv
+                loop scq > 0 {
+                    sd = scq - (scq / 10) * 10
+                    modbuf[15 - sclen] = 48 + sd
+                    sclen += 1
+                    scq = scq / 10
+                }
+                for sk in 0..sclen { modbuf[sk] = modbuf[16 - sclen + sk] }
+                file_write_buf(1, modbuf, sclen)
+            }
+        }
+        file_write(1, "],\n")
+        xray_emit_memory_layout_json()
+        print("  \"bytes\": {total}")
+        modbuf[0] = 125
+        modbuf[1] = 10
+        file_write_buf(1, modbuf, 2)
+    } else {
+        if g_layer_len > 0 {
+            file_write(1, "=== STRATA LAYER (")
+            file_write_buf(1, g_layer_buf, g_layer_len)
+            file_write(1, ", Stage 2 Native) ===\n")
+        } else {
+            print("=== STRATA X-RAY (Stage 2 Native) ===")
+        }
+        print("Functions:")
+        print(g_fn_cnt)
+        print("SoA Tables:")
+        print(g_tbl_cnt)
+        print("AVX2 SIMD loops:")
+        print(g_assert_cnt)
+        print("Buffers:")
+        print(g_buf_cnt)
+        print("Structs (SROA):")
+        print(g_struct_cnt)
+        print("Code bytes (.text R-X):")
+        print(g_code_len)
+        print("Rodata bytes (R--):")
+        print(g_ro_len)
+        print("Rwdata bytes (RW-):")
+        print(g_rw_len)
+        print("Total W^X ELF64 bytes:")
+        print(total)
+        print("Static stack max bytes:")
+        if g_stack_unbounded == 1 {
+            print("unbounded (recursion)")
+        } else {
+            print(g_stack_max_bytes)
+        }
+        file_write(1, "Capabilities:")
+        if (g_cap_bits & 1) != 0 { file_write(1, " io") }
+        if (g_cap_bits & 2) != 0 { file_write(1, " mem") }
+        if (g_cap_bits & 4) != 0 { file_write(1, " fs") }
+        if (g_cap_bits & 8) != 0 { file_write(1, " net") }
+        if (g_cap_bits & 16) != 0 { file_write(1, " proc") }
+        if (g_cap_bits & 32) != 0 { file_write(1, " time") }
+        file_write(1, "\nReachable syscalls:")
+        for sci in 0..g_sc_rec_cnt {
+            file_write(1, " ")
+            scv = sc_list.nr[sci]
+            if scv == 0 {
+                modbuf[0] = 48
+                file_write_buf(1, modbuf, 1)
+            } else {
+                sclen = 0
+                scq = scv
+                loop scq > 0 {
+                    sd = scq - (scq / 10) * 10
+                    modbuf[15 - sclen] = 48 + sd
+                    sclen += 1
+                    scq = scq / 10
+                }
+                for sk in 0..sclen { modbuf[sk] = modbuf[16 - sclen + sk] }
+                file_write_buf(1, modbuf, sclen)
+            }
+        }
+        file_write(1, "\n")
+        xray_emit_memory_layout_text()
+    }
+    if has_out == 0 {
+        exit(0)
+    }
+}
+
+if g_emit_suef == 1 {
+    nf = g_fn_cnt
+    nt = g_tbl_cnt
+    ns = g_assert_cnt
+    nb = g_buf_cnt
+    modbuf[0] = 123
+    modbuf[1] = 10
+    file_write_buf(1, modbuf, 2)
+    print("  \"schema_version\": \"1.0\",")
+    print("  \"ok\": true,")
+    print("  \"command\": \"build\",")
+    print("  \"compiler\": \"stratac-stage2\",")
+    print("  \"functions\": {nf},")
+    print("  \"tables\": {nt},")
+    print("  \"simd_loops\": {ns},")
+    print("  \"buffers\": {nb},")
+    print("  \"stack_max_bytes\": {g_stack_max_bytes},")
+    if g_emit_seccomp == 1 {
+        print("  \"seccomp_enabled\": true,")
+    } else {
+        print("  \"seccomp_enabled\": false,")
+    }
+    print("  \"bytes\": {total}")
+    modbuf[0] = 125
+    modbuf[1] = 10
+    file_write_buf(1, modbuf, 2)
+}
+
+if has_out == 0 {
+    exit(0)
+}
+if total < 0 {
+    exit(3)
+}
+wfd = file_open(out_path, "wx")
+if wfd < 0 {
+    print("stratac: failed to open output file (errno={wfd})")
+    exit(3)
+}
+wret = file_write_buf(wfd, elf, total)
+file_close(wfd)
+if wret != total {
+    file_write(2, "stratac: short write or I/O error writing output binary\n")
+    exit(3)
+}
+if g_cov_mode == 1 and g_win64 == 0 and g_cov_out_len > 0 {
+    for ci in 0..g_cov_out_len { modrel[ci] = g_cov_out[ci] }
+    mp = g_cov_out_len
+    modrel[mp] = 46; modrel[mp + 1] = 108; modrel[mp + 2] = 105; modrel[mp + 3] = 110; modrel[mp + 4] = 101; modrel[mp + 5] = 115; modrel[mp + 6] = 0
+    lfd = file_open(modrel, "w")
+    if lfd >= 0 {
+        ml = 0
+        for ci in 0..g_cov_cnt {
+            mid = cov_lines.mod_id[ci]
+            if ml + 280 >= 262144 { break }
+            if mid > 0 and mid <= g_mod_cnt {
+                ms = mods.alias_s[mid - 1]
+                mal = mods.alias_l[mid - 1]
+                if mal > 200 { mal = 200 }
+                for ak in 0..mal {
+                    modbuf[ml] = src[ms + ak]
+                    ml += 1
+                }
+                modbuf[ml] = 58
+                ml += 1
+            }
+            lv = cov_lines.line[ci]
+            if lv == 0 {
+                modbuf[ml] = 48
+                ml += 1
+            } else {
+                dstart = ml
+                loop lv > 0 {
+                    modbuf[ml] = 48 + (lv % 10)
+                    lv = lv / 10
+                    ml += 1
+                }
+                dl = dstart
+                dr = ml - 1
+                loop dl < dr {
+                    dt = modbuf[dl]
+                    modbuf[dl] = modbuf[dr]
+                    modbuf[dr] = dt
+                    dl += 1
+                    dr -= 1
+                }
+            }
+            modbuf[ml] = 10
+            ml += 1
+        }
+        file_write_buf(lfd, modbuf, ml)
+        file_close(lfd)
+    }
+    modrel[mp] = 46; modrel[mp + 1] = 98; modrel[mp + 2] = 114; modrel[mp + 3] = 0
+    bfd = file_open(modrel, "w")
+    if bfd >= 0 {
+        ml = 0
+        for ci in 0..g_br_cnt {
+            mid = cov_br.mod_id[ci]
+            if ml + 280 >= 262144 { break }
+            if mid > 0 and mid <= g_mod_cnt {
+                ms = mods.alias_s[mid - 1]
+                mal = mods.alias_l[mid - 1]
+                if mal > 200 { mal = 200 }
+                for ak in 0..mal {
+                    modbuf[ml] = src[ms + ak]
+                    ml += 1
+                }
+                modbuf[ml] = 58
+                ml += 1
+            }
+            lv = cov_br.line[ci]
+            if lv == 0 {
+                modbuf[ml] = 48
+                ml += 1
+            } else {
+                dstart = ml
+                loop lv > 0 {
+                    modbuf[ml] = 48 + (lv % 10)
+                    lv = lv / 10
+                    ml += 1
+                }
+                dl = dstart
+                dr = ml - 1
+                loop dl < dr {
+                    dt = modbuf[dl]
+                    modbuf[dl] = modbuf[dr]
+                    modbuf[dr] = dt
+                    dl += 1
+                    dr -= 1
+                }
+            }
+            modbuf[ml] = 32; ml += 1
+            modbuf[ml] = 48 + cov_br.kind[ci]; ml += 1
+            modbuf[ml] = 10; ml += 1
+        }
+        file_write_buf(bfd, modbuf, ml)
+        file_close(bfd)
+    }
+}
+exit(0)

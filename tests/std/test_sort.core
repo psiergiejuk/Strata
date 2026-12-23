@@ -1,0 +1,93 @@
+//! Unit tests for std.sort
+
+import std.rand
+import std.sort
+
+buf _s_arr[1024]
+buf _s_scr[1024]
+buf _s_a[80]
+buf _s_idx[80]
+buf _s_f[512]
+buf _s_w[512]
+
+test "introsort, heapsort, reverse, and signed radix sort" {
+    n = 128
+    rand.seed(0x123456789ABCDEF)
+    for i in 0..n {
+        v = (rand.next_u64() % 2000) - 1000
+        _z = __mem_st64(_s_arr.ptr + i * 8, v)
+    }
+    sort.sort_i64(_s_arr.ptr, n)
+    assert(sort.is_sorted_i64(_s_arr.ptr, n) == 1)
+
+    sort.reverse_i64(_s_arr.ptr, n)
+    assert(sort.is_sorted_i64(_s_arr.ptr, n) == 0)
+    sort.heapsort_i64(_s_arr.ptr, n)
+    assert(sort.is_sorted_i64(_s_arr.ptr, n) == 1)
+
+    rand.seed(0xFEEDFACE)
+    for i in 0..n {
+        v = (rand.next_u64() % 200000) - 100000
+        _z = __mem_st64(_s_arr.ptr + i * 8, v)
+    }
+    _z0 = __mem_st64(_s_arr.ptr + 0, -999999999)
+    _z1 = __mem_st64(_s_arr.ptr + 16, 999999999)
+    assert(sort.radix_sort_i64(_s_arr.ptr, n, _s_scr.ptr) == 0)
+    assert(sort.is_sorted_i64(_s_arr.ptr, n) == 1)
+    assert(__mem_ld64(_s_arr.ptr) == -999999999)
+    assert(__mem_ld64(_s_arr.ptr + (n - 1) * 8) == 999999999)
+}
+
+test "bounds, bsearch, unique, argsort, and quickselect kth" {
+    _w0 = __mem_st64(_s_a.ptr + 0, 10)
+    _w1 = __mem_st64(_s_a.ptr + 8, 20)
+    _w2 = __mem_st64(_s_a.ptr + 16, 20)
+    _w3 = __mem_st64(_s_a.ptr + 24, 20)
+    _w4 = __mem_st64(_s_a.ptr + 32, 35)
+    _w5 = __mem_st64(_s_a.ptr + 40, 50)
+    _w6 = __mem_st64(_s_a.ptr + 48, 50)
+    _w7 = __mem_st64(_s_a.ptr + 56, 90)
+
+    assert(sort.lower_bound_i64(_s_a.ptr, 8, 20) == 1)
+    assert(sort.upper_bound_i64(_s_a.ptr, 8, 20) == 4)
+    assert(sort.bsearch_i64(_s_a.ptr, 8, 35) == 4)
+    assert(sort.bsearch_i64(_s_a.ptr, 8, 36) == -1)
+
+    u = sort.unique_i64(_s_a.ptr, 8)
+    assert(u == 5)
+    assert(__mem_ld64(_s_a.ptr + 16) == 35)
+    assert(__mem_ld64(_s_a.ptr + 32) == 90)
+
+    _k0 = __mem_st64(_s_a.ptr + 0, 40)
+    _k1 = __mem_st64(_s_a.ptr + 8, -5)
+    _k2 = __mem_st64(_s_a.ptr + 16, 12)
+    _k3 = __mem_st64(_s_a.ptr + 24, 99)
+    _k4 = __mem_st64(_s_a.ptr + 32, 0)
+    sort.argsort_i64(_s_a.ptr, _s_idx.ptr, 5)
+    assert(__mem_ld64(_s_idx.ptr + 0) == 1)
+    assert(__mem_ld64(_s_idx.ptr + 8) == 4)
+    assert(__mem_ld64(_s_idx.ptr + 16) == 2)
+    assert(__mem_ld64(_s_idx.ptr + 24) == 0)
+    assert(__mem_ld64(_s_idx.ptr + 32) == 3)
+
+    assert(sort.kth_i64(_s_a.ptr, 5, 0) == -5)
+    assert(sort.kth_i64(_s_a.ptr, 5, 2) == 12)
+    assert(sort.kth_i64(_s_a.ptr, 5, 4) == 99)
+}
+
+test "f64 introsort, bsearch, and even/odd median" {
+    n = 64
+    for i in 0..n {
+        val = f64((i * 17) % 64) * 0.25 - 4.0
+        _z = __mem_st64(_s_f.ptr + i * 8, f64_bits(val))
+    }
+    med = sort.median_f64(_s_f.ptr, n, _s_w.ptr)
+    assert(med > 3.874 and med < 3.876)
+    sort.sort_f64(_s_f.ptr, n)
+    assert(sort.is_sorted_f64(_s_f.ptr, n) == 1)
+    assert(sort.bsearch_f64(_s_f.ptr, n, -4.0) == 0)
+    assert(sort.bsearch_f64(_s_f.ptr, n, 11.75) == 63)
+    assert(sort.bsearch_f64(_s_f.ptr, n, 99.0) == -1)
+    med_odd = sort.median_f64(_s_f.ptr, 5, _s_w.ptr)
+    assert(med_odd > -3.51 and med_odd < -3.49)
+}

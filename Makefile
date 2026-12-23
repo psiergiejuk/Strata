@@ -14,7 +14,7 @@ test:
 # (Historical Stage 0 Python compiler is preserved in git tag `legacy-python-stage0`.)
 $(STRATAC_SRC): $(STRATAC_PARTS)
 	@mkdir -p build
-	@LC_ALL=C cat $(STRATAC_PARTS) > $(STRATAC_SRC).tmp && mv -f $(STRATAC_SRC).tmp $(STRATAC_SRC)
+	@LC_ALL=C awk '!/^[[:space:]]*#/ && NF>0' $(STRATAC_PARTS) > $(STRATAC_SRC).tmp && mv -f $(STRATAC_SRC).tmp $(STRATAC_SRC)
 
 bootstrap: $(STRATAC_SRC)
 	@mkdir -p build

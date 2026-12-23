@@ -1,0 +1,226 @@
+//! STRATA Standard Library: uuid
+//! Pure-STRATA, zero-libc, @no_alloc RFC 9562 UUID generator, parser & formatter:
+//! - UUIDv4 (random 122-bit via std.crypto OS CSPRNG or std.rand PRNG)
+//! - UUIDv7 (48-bit Unix ms timestamp + monotonic/random sub-ms, lexicographically sortable!)
+//! - UUIDv8 (deterministic name-based from SHA-256(namespace16 || name) via std.sha256)
+//! - Nil & Max UUID constants, parse (canonical 36-char & compact 32-char), format (lower/upper)
+//! - Comparison, equality, version, variant, and UUIDv7 timestamp extraction
+
+import std.arena
+import std.crypto
+import std.rand
+import std.sha256
+import std.time
+
+buf _v8_msg[1024]
+var _v7_last_ms: i64 = 0
+var _v7_seq: i64 = 0
+
+@no_alloc
+fn _hex_val(c: i64) -> i64 {
+    if c >= 48 and c <= 57 { return c - 48 }
+    if c >= 65 and c <= 70 { return c - 55 }
+    if c >= 97 and c <= 102 { return c - 87 }
+    return -1
+}
+
+@no_alloc
+fn _hex_ch(n: i64, upper: i64) -> i64 {
+    v = n & 15
+    if v < 10 { return 48 + v }
+    if upper == 1 { return 55 + v }
+    return 87 + v
+}
+
+@no_alloc
+fn _stamp_ver_var(out16: i64, ver: i64) {
+    b6 = arena.rd8(out16 + 6)
+    arena.wr8(out16 + 6, (b6 & 0x0F) | ((ver & 15) << 4))
+    b8 = arena.rd8(out16 + 8)
+    arena.wr8(out16 + 8, (b8 & 0x3F) | 0x80) # RFC 9562 variant 10xx
+}
+
+# ============================================================================
+# Constants & Generators
+# ============================================================================
+
+@no_alloc
+fn nil(out16: i64) {
+    for i in 0..16 { arena.wr8(out16 + i, 0) }
+}
+
+@no_alloc
+fn max_uuid(out16: i64) {
+    for i in 0..16 { arena.wr8(out16 + i, 255) }
+}
+
+@no_alloc
+fn is_nil(u16: i64) -> i64 {
+    for i in 0..16 {
+        if arena.rd8(u16 + i) != 0 { return 0 }
+    }
+    return 1
+}
+
+/// Generates a deterministic-stream UUIDv4 using `std.rand` (fast, @no_alloc).
+@no_alloc
+fn v4_prng(out16: i64) {
+    a = rand.next_u64()
+    b = rand.next_u64()
+    _z1 = __mem_st64(out16, a)
+    _z2 = __mem_st64(out16 + 8, b)
+    _stamp_ver_var(out16, 4)
+}
+
+/// Generates a cryptographically seeded UUIDv4 using kernel CSPRNG (`std.crypto.random_i64`).
+fn v4(out16: i64) {
+    a = crypto.random_i64()
+    b = crypto.random_i64()
+    _z1 = __mem_st64(out16, a)
+    _z2 = __mem_st64(out16 + 8, b)
+    _stamp_ver_var(out16, 4)
+}
+
+/// Builds a UUIDv7 from explicit Unix timestamp in milliseconds + random/monotonic tail.
+@no_alloc
+fn v7_at_ms(ms: i64, out16: i64) {
+    if ms == _v7_last_ms {
+        _v7_seq = (_v7_seq + 1) & 0x0FFF
+    } else {
+        _v7_last_ms = ms
+        _v7_seq = rand.next_u64() & 0x03FF
+    }
+    # Top 48 bits big-endian timestamp ms
+    arena.wr8(out16 + 0, (ms >> 40) & 255)
+    arena.wr8(out16 + 1, (ms >> 32) & 255)
+    arena.wr8(out16 + 2, (ms >> 24) & 255)
+    arena.wr8(out16 + 3, (ms >> 16) & 255)
+    arena.wr8(out16 + 4, (ms >> 8) & 255)
+    arena.wr8(out16 + 5, ms & 255)
+    # 12-bit rand_a / monotonic sequence
+    arena.wr8(out16 + 6, 0x70 | ((_v7_seq >> 8) & 0x0F))
+    arena.wr8(out16 + 7, _v7_seq & 255)
+    # 62-bit rand_b
+    r = rand.next_u64()
+    for i in 0..8 {
+        arena.wr8(out16 + 8 + i, (r >> (i * 8)) & 255)
+    }
+    _stamp_ver_var(out16, 7)
+}
+
+/// Generates a live monotonic RFC 9562 UUIDv7 using current Unix epoch time.
+fn v7(out16: i64) {
+    ms = time.monotonic_ns() / 1000000
+    now_ms = time.unix() * 1000 + (ms % 1000)
+    v7_at_ms(now_ms, out16)
+}
+
+/// Deterministic RFC 9562 UUIDv8 derived from SHA-256(namespace16 || name).
+@no_alloc
+fn v8_from_name(ns16: i64, name_ptr: i64, name_len: i64, out16: i64) {
+    n = name_len
+    if n > 1008 { n = 1008 }
+    for i in 0..16 { arena.wr8(_v8_msg.ptr + i, arena.rd8(ns16 + i)) }
+    for i in 0..n { arena.wr8(_v8_msg.ptr + 16 + i, arena.rd8(name_ptr + i)) }
+    _rc = sha256.sha256_mem(_v8_msg.ptr, 16 + n)
+    for i in 0..16 {
+        arena.wr8(out16 + i, sha256.out_byte(i))
+    }
+    _stamp_ver_var(out16, 8)
+}
+
+# ============================================================================
+# Inspection, Comparison, Parsing & Formatting
+# ============================================================================
+
+@no_alloc
+fn version(u16: i64) -> i64 = (arena.rd8(u16 + 6) >> 4) & 15
+
+@no_alloc
+fn variant(u16: i64) -> i64 {
+    b = arena.rd8(u16 + 8)
+    if (b & 0x80) == 0 { return 0 }
+    if (b & 0xC0) == 0x80 { return 1 } # RFC 9562
+    if (b & 0xE0) == 0xC0 { return 2 } # Microsoft
+    return 3
+}
+
+/// Extracts the 48-bit Unix millisecond timestamp from a UUIDv7.
+@no_alloc
+fn timestamp_ms(u16: i64) -> i64 {
+    ms = 0
+    for i in 0..6 {
+        ms = (ms << 8) | arena.rd8(u16 + i)
+    }
+    return ms
+}
+
+@no_alloc
+fn eq(a16: i64, b16: i64) -> i64 {
+    for i in 0..16 {
+        if arena.rd8(a16 + i) != arena.rd8(b16 + i) { return 0 }
+    }
+    return 1
+}
+
+@no_alloc
+fn cmp(a16: i64, b16: i64) -> i64 {
+    for i in 0..16 {
+        xa = arena.rd8(a16 + i)
+        xb = arena.rd8(b16 + i)
+        if xa < xb { return -1 }
+        if xa > xb { return 1 }
+    }
+    return 0
+}
+
+/// Parses canonical 36-char hyphenated or 32-char compact hex UUID into `out16`.
+/// Returns 0 on success, -1 on invalid format.
+@no_alloc
+fn parse(src_ptr: i64, n: i64, out16: i64) -> i64 {
+    if n != 36 and n != 32 { return -1 }
+    if n == 36 {
+        if arena.rd8(src_ptr + 8) != 45 or arena.rd8(src_ptr + 13) != 45 or arena.rd8(src_ptr + 18) != 45 or arena.rd8(src_ptr + 23) != 45 {
+            return -1
+        }
+    }
+    sp = 0
+    for bi in 0..16 {
+        if n == 36 and (sp == 8 or sp == 13 or sp == 18 or sp == 23) { sp += 1 }
+        h1 = _hex_val(arena.rd8(src_ptr + sp))
+        h2 = _hex_val(arena.rd8(src_ptr + sp + 1))
+        if h1 < 0 or h2 < 0 { return -1 }
+        arena.wr8(out16 + bi, (h1 << 4) | h2)
+        sp += 2
+    }
+    return 0
+}
+
+/// Formats `in16` as canonical 36-char UUID string into `out36`. Returns 36.
+@no_alloc
+fn format(in16: i64, out36: i64, upper: i64) -> i64 {
+    dp = 0
+    for bi in 0..16 {
+        if bi == 4 or bi == 6 or bi == 8 or bi == 10 {
+            arena.wr8(out36 + dp, 45); dp += 1
+        }
+        b = arena.rd8(in16 + bi)
+        arena.wr8(out36 + dp, _hex_ch((b >> 4) & 15, upper))
+        arena.wr8(out36 + dp + 1, _hex_ch(b & 15, upper))
+        dp += 2
+    }
+    return 36
+}
+
+/// Formats `in16` as compact 32-char lowercase hex string into `out32`. Returns 32.
+@no_alloc
+fn format_compact(in16: i64, out32: i64) -> i64 {
+    dp = 0
+    for bi in 0..16 {
+        b = arena.rd8(in16 + bi)
+        arena.wr8(out32 + dp, _hex_ch((b >> 4) & 15, 0))
+        arena.wr8(out32 + dp + 1, _hex_ch(b & 15, 0))
+        dp += 2
+    }
+    return 32
+}

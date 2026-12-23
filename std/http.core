@@ -1,0 +1,526 @@
+//! STRATA Standard Library: http
+//! Pure-STRATA, zero-libc, @no_alloc HTTP/1.1 protocol, URL parser, query string,
+//! percent-encoding (RFC 3986), chunked transfer-encoding (RFC 9112), and MIME table.
+//! Pairs directly with `std.net` TCP sockets for zero-dependency clients & servers.
+
+import std.arena
+
+# ============================================================================
+# Low-level Byte Span & ASCII Helpers
+# ============================================================================
+
+@no_alloc
+fn _to_lower(c: i64) -> i64 {
+    if c >= 65 and c <= 90 { return c + 32 }
+    return c
+}
+
+@no_alloc
+fn _is_hex(c: i64) -> i64 {
+    if c >= 48 and c <= 57 { return c - 48 }
+    if c >= 65 and c <= 70 { return c - 55 }
+    if c >= 97 and c <= 102 { return c - 87 }
+    return -1
+}
+
+@no_alloc
+fn _hex_ch(v: i64) -> i64 {
+    n = v & 15
+    if n < 10 { return 48 + n }
+    return 55 + n
+}
+
+@no_alloc
+fn _is_unreserved(c: i64) -> i64 {
+    if c >= 65 and c <= 90 { return 1 }
+    if c >= 97 and c <= 122 { return 1 }
+    if c >= 48 and c <= 57 { return 1 }
+    if c == 45 or c == 95 or c == 46 or c == 126 { return 1 } # - _ . ~
+    return 0
+}
+
+@no_alloc
+fn _cp_slice(dst: i64, pos: i64, cap: i64, s: []u8) -> i64 {
+    if pos < 0 or pos + s.len > cap { return -1 }
+    for i in 0..s.len { arena.wr8(dst + pos + i, s[i]) }
+    return pos + s.len
+}
+
+@no_alloc
+fn _cp_bytes(dst: i64, pos: i64, cap: i64, src: i64, n: i64) -> i64 {
+    if pos < 0 or pos + n > cap { return -1 }
+    for i in 0..n { arena.wr8(dst + pos + i, arena.rd8(src + i)) }
+    return pos + n
+}
+
+@no_alloc
+fn _wr_i64(dst: i64, pos: i64, cap: i64, val: i64) -> i64 {
+    if pos < 0 { return -1 }
+    v = val
+    if v == 0 {
+        if pos >= cap { return -1 }
+        arena.wr8(dst + pos, 48); return pos + 1
+    }
+    p = pos
+    if v < 0 {
+        if p >= cap { return -1 }
+        arena.wr8(dst + p, 45); p += 1
+        v = 0 - v
+    }
+    start = p
+    loop v > 0 {
+        if p >= cap { return -1 }
+        arena.wr8(dst + p, 48 + (v % 10))
+        v = v / 10
+        p += 1
+    }
+    lo = start; hi = p - 1
+    loop lo < hi {
+        a = arena.rd8(dst + lo)
+        arena.wr8(dst + lo, arena.rd8(dst + hi))
+        arena.wr8(dst + hi, a)
+        lo += 1; hi -= 1
+    }
+    return p
+}
+
+@no_alloc
+fn _eq_ci_bytes(p: i64, plen: i64, s: []u8) -> i64 {
+    if plen != s.len { return 0 }
+    for i in 0..plen {
+        if _to_lower(arena.rd8(p + i)) != _to_lower(s[i]) { return 0 }
+    }
+    return 1
+}
+
+@no_alloc
+fn _find_crlfcrlf(ptr: i64, n: i64) -> i64 {
+    i = 0
+    loop i + 3 < n {
+        if arena.rd8(ptr + i) == 13 and arena.rd8(ptr + i + 1) == 10 and arena.rd8(ptr + i + 2) == 13 and arena.rd8(ptr + i + 3) == 10 {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+
+@no_alloc
+fn _find_crlf(ptr: i64, start: i64, end: i64) -> i64 {
+    i = start
+    loop i + 1 < end {
+        if arena.rd8(ptr + i) == 13 and arena.rd8(ptr + i + 1) == 10 { return i }
+        i += 1
+    }
+    return -1
+}
+
+@no_alloc
+fn _parse_uint(ptr: i64, a: i64, b: i64) -> i64 {
+    if a >= b { return -1 }
+    v = 0
+    for i in a..b {
+        d = arena.rd8(ptr + i) - 48
+        if d < 0 or d > 9 { return -1 }
+        v = v * 10 + d
+    }
+    return v
+}
+
+# ============================================================================
+# RFC 3986 Percent-Encoding & Query String Lookup
+# ============================================================================
+
+@no_alloc
+fn url_encode(src_ptr: i64, src_len: i64, dst_ptr: i64, dst_cap: i64) -> i64 {
+    dp = 0
+    for i in 0..src_len {
+        b = arena.rd8(src_ptr + i)
+        if _is_unreserved(b) == 1 {
+            if dp >= dst_cap { return -1 }
+            arena.wr8(dst_ptr + dp, b); dp += 1
+        } else {
+            if dp + 3 > dst_cap { return -1 }
+            arena.wr8(dst_ptr + dp, 37) # '%'
+            arena.wr8(dst_ptr + dp + 1, _hex_ch((b >> 4) & 15))
+            arena.wr8(dst_ptr + dp + 2, _hex_ch(b & 15))
+            dp += 3
+        }
+    }
+    return dp
+}
+
+@no_alloc
+fn url_decode(src_ptr: i64, src_len: i64, plus_as_space: i64, dst_ptr: i64, dst_cap: i64) -> i64 {
+    sp = 0
+    dp = 0
+    loop sp < src_len {
+        if dp >= dst_cap { return -1 }
+        b = arena.rd8(src_ptr + sp)
+        if b == 37 and sp + 2 < src_len {
+            h1 = _is_hex(arena.rd8(src_ptr + sp + 1))
+            h2 = _is_hex(arena.rd8(src_ptr + sp + 2))
+            if h1 >= 0 and h2 >= 0 {
+                arena.wr8(dst_ptr + dp, (h1 << 4) | h2)
+                dp += 1; sp += 3; continue
+            }
+        }
+        if plus_as_space == 1 and b == 43 { b = 32 }
+        arena.wr8(dst_ptr + dp, b)
+        dp += 1; sp += 1
+    }
+    return dp
+}
+
+/// Looks up `key` in `a=1&b=hello%20world`, decodes value into `out_ptr[0..out_cap)`.
+@no_alloc
+fn query_get(q_ptr: i64, q_len: i64, key: []u8, out_ptr: i64, out_cap: i64) -> i64 {
+    i = 0
+    loop i < q_len {
+        amp = i
+        loop amp < q_len and arena.rd8(q_ptr + amp) != 38 { amp += 1 }
+        eq = i
+        loop eq < amp and arena.rd8(q_ptr + eq) != 61 { eq += 1 }
+        klen = eq - i
+        if klen == key.len {
+            ok = 1
+            for k in 0..klen {
+                if arena.rd8(q_ptr + i + k) != key[k] { ok = 0; break }
+            }
+            if ok == 1 {
+                if eq >= amp { return 0 }
+                return url_decode(q_ptr + eq + 1, amp - eq - 1, 1, out_ptr, out_cap)
+            }
+        }
+        i = amp + 1
+    }
+    return -1
+}
+
+# ============================================================================
+# URL Parser
+# Writes 11 i64 fields into `out_ptr` (88 bytes):
+#   [0]=scheme_off [1]=scheme_len [2]=host_off [3]=host_len [4]=port
+#   [5]=path_off   [6]=path_len   [7]=query_off [8]=query_len [9]=frag_off [10]=frag_len
+# ============================================================================
+
+@no_alloc
+fn parse_url(url_ptr: i64, n: i64, out_ptr: i64) -> i64 {
+    for k in 0..11 { _z = __mem_st64(out_ptr + k * 8, 0) }
+    p = 0
+    port = 80
+    # scheme://
+    sep = -1
+    for i in 0..(n - 2) {
+        if arena.rd8(url_ptr + i) == 58 and arena.rd8(url_ptr + i + 1) == 47 and arena.rd8(url_ptr + i + 2) == 47 {
+            sep = i; break
+        }
+    }
+    if sep > 0 {
+        _z = __mem_st64(out_ptr + 0, 0)
+        _z = __mem_st64(out_ptr + 8, sep)
+        if _eq_ci_bytes(url_ptr, sep, "https") == 1 { port = 443 }
+        p = sep + 3
+    } else { return -1 }
+
+    # host[:port] up to '/', '?', '#' or end
+    auth_end = p
+    loop auth_end < n {
+        c = arena.rd8(url_ptr + auth_end)
+        if c == 47 or c == 63 or c == 35 { break }
+        auth_end += 1
+    }
+    if auth_end <= p { return -1 }
+    host_end = auth_end
+    colon = -1
+    i = p
+    loop i < auth_end {
+        if arena.rd8(url_ptr + i) == 58 { colon = i; break }
+        i += 1
+    }
+    if colon >= 0 {
+        host_end = colon
+        parsed_p = _parse_uint(url_ptr, colon + 1, auth_end)
+        if parsed_p <= 0 or parsed_p > 65535 { return -1 }
+        port = parsed_p
+    }
+    _z = __mem_st64(out_ptr + 16, p)
+    _z = __mem_st64(out_ptr + 24, host_end - p)
+    _z = __mem_st64(out_ptr + 32, port)
+
+    # path, ?query, #fragment
+    p = auth_end
+    path_s = p
+    loop p < n {
+        c = arena.rd8(url_ptr + p)
+        if c == 63 or c == 35 { break }
+        p += 1
+    }
+    _z = __mem_st64(out_ptr + 40, path_s)
+    _z = __mem_st64(out_ptr + 48, p - path_s)
+    if p < n and arena.rd8(url_ptr + p) == 63 {
+        p += 1
+        qs = p
+        loop p < n and arena.rd8(url_ptr + p) != 35 { p += 1 }
+        _z = __mem_st64(out_ptr + 56, qs)
+        _z = __mem_st64(out_ptr + 64, p - qs)
+    }
+    if p < n and arena.rd8(url_ptr + p) == 35 {
+        p += 1
+        _z = __mem_st64(out_ptr + 72, p)
+        _z = __mem_st64(out_ptr + 80, n - p)
+    }
+    return 0
+}
+
+# ============================================================================
+# HTTP/1.1 Message Builders & Parsers
+# ============================================================================
+
+@no_alloc
+fn build_request(method: []u8, host: []u8, path: []u8, extra_hdr: []u8, body_ptr: i64, body_len: i64, dst: i64, cap: i64) -> i64 {
+    p = 0
+    p = _cp_slice(dst, p, cap, method)
+    p = _cp_slice(dst, p, cap, " ")
+    if path.len == 0 { p = _cp_slice(dst, p, cap, "/") }
+    else { p = _cp_slice(dst, p, cap, path) }
+    p = _cp_slice(dst, p, cap, " HTTP/1.1\r\nHost: ")
+    p = _cp_slice(dst, p, cap, host)
+    p = _cp_slice(dst, p, cap, "\r\nConnection: close\r\n")
+    if extra_hdr.len > 0 {
+        p = _cp_slice(dst, p, cap, extra_hdr)
+    }
+    if body_len > 0 {
+        p = _cp_slice(dst, p, cap, "Content-Length: ")
+        p = _wr_i64(dst, p, cap, body_len)
+        p = _cp_slice(dst, p, cap, "\r\n")
+    }
+    p = _cp_slice(dst, p, cap, "\r\n")
+    if body_len > 0 {
+        p = _cp_bytes(dst, p, cap, body_ptr, body_len)
+    }
+    return p
+}
+
+@no_alloc
+fn build_get(host: []u8, path: []u8, dst: i64, cap: i64) -> i64 = build_request("GET", host, path, "", 0, 0, dst, cap)
+
+@no_alloc
+fn build_response(status: i64, reason: []u8, content_type: []u8, body_ptr: i64, body_len: i64, dst: i64, cap: i64) -> i64 {
+    p = 0
+    p = _cp_slice(dst, p, cap, "HTTP/1.1 ")
+    p = _wr_i64(dst, p, cap, status)
+    p = _cp_slice(dst, p, cap, " ")
+    p = _cp_slice(dst, p, cap, reason)
+    p = _cp_slice(dst, p, cap, "\r\nContent-Type: ")
+    p = _cp_slice(dst, p, cap, content_type)
+    p = _cp_slice(dst, p, cap, "\r\nContent-Length: ")
+    p = _wr_i64(dst, p, cap, body_len)
+    p = _cp_slice(dst, p, cap, "\r\nConnection: close\r\n\r\n")
+    if body_len > 0 {
+        p = _cp_bytes(dst, p, cap, body_ptr, body_len)
+    }
+    return p
+}
+
+/// Parses HTTP/1.1 request line + locates headers & body.
+/// Writes 8 i64s into `out_ptr` (64 bytes):
+///   [0]=method_off [1]=method_len [2]=target_off [3]=target_len
+///   [4]=hdrs_off   [5]=hdrs_len   [6]=body_off   [7]=body_len
+@no_alloc
+fn parse_request(ptr: i64, n: i64, out_ptr: i64) -> i64 {
+    hend = _find_crlfcrlf(ptr, n)
+    if hend < 0 { return -1 }
+    lend = _find_crlf(ptr, 0, hend + 2)
+    if lend < 0 { return -1 }
+    sp1 = 0
+    loop sp1 < lend and arena.rd8(ptr + sp1) != 32 { sp1 += 1 }
+    if sp1 == 0 or sp1 >= lend { return -1 }
+    sp2 = sp1 + 1
+    loop sp2 < lend and arena.rd8(ptr + sp2) != 32 { sp2 += 1 }
+    if sp2 <= sp1 + 1 or sp2 >= lend { return -1 }
+    hdr_s = lend + 2
+    hdr_l = hend - hdr_s
+    if hdr_l < 0 { hdr_l = 0 }
+    body_s = hend + 4
+    _z = __mem_st64(out_ptr + 0, 0)
+    _z = __mem_st64(out_ptr + 8, sp1)
+    _z = __mem_st64(out_ptr + 16, sp1 + 1)
+    _z = __mem_st64(out_ptr + 24, sp2 - (sp1 + 1))
+    _z = __mem_st64(out_ptr + 32, hdr_s)
+    _z = __mem_st64(out_ptr + 40, hdr_l)
+    _z = __mem_st64(out_ptr + 48, body_s)
+    _z = __mem_st64(out_ptr + 56, n - body_s)
+    return 0
+}
+
+/// Parses HTTP/1.1 response status line + locates headers & body.
+/// Writes 7 i64s into `out_ptr` (56 bytes):
+///   [0]=status_code [1]=reason_off [2]=reason_len
+///   [3]=hdrs_off    [4]=hdrs_len   [5]=body_off   [6]=body_len
+@no_alloc
+fn parse_response(ptr: i64, n: i64, out_ptr: i64) -> i64 {
+    hend = _find_crlfcrlf(ptr, n)
+    if hend < 0 { return -1 }
+    lend = _find_crlf(ptr, 0, hend + 2)
+    if lend < 12 { return -1 }
+    if arena.rd8(ptr) != 72 or arena.rd8(ptr + 1) != 84 or arena.rd8(ptr + 2) != 84 or arena.rd8(ptr + 3) != 80 {
+        return -1
+    }
+    sp1 = 0
+    loop sp1 < lend and arena.rd8(ptr + sp1) != 32 { sp1 += 1 }
+    if sp1 + 4 > lend { return -1 }
+    code = _parse_uint(ptr, sp1 + 1, sp1 + 4)
+    if code < 100 or code > 599 { return -1 }
+    rs = sp1 + 4
+    if rs < lend and arena.rd8(ptr + rs) == 32 { rs += 1 }
+    hdr_s = lend + 2
+    hdr_l = hend - hdr_s
+    if hdr_l < 0 { hdr_l = 0 }
+    body_s = hend + 4
+    _z = __mem_st64(out_ptr + 0, code)
+    _z = __mem_st64(out_ptr + 8, rs)
+    _z = __mem_st64(out_ptr + 16, lend - rs)
+    _z = __mem_st64(out_ptr + 24, hdr_s)
+    _z = __mem_st64(out_ptr + 32, hdr_l)
+    _z = __mem_st64(out_ptr + 40, body_s)
+    _z = __mem_st64(out_ptr + 48, n - body_s)
+    return code
+}
+
+/// Case-insensitive HTTP header lookup inside `hdrs_ptr[0..hdrs_len)`.
+/// Copies trimmed value into `out_ptr[0..out_cap)`. Returns length or -1.
+@no_alloc
+fn find_header(hdrs_ptr: i64, hdrs_len: i64, name: []u8, out_ptr: i64, out_cap: i64) -> i64 {
+    i = 0
+    loop i < hdrs_len {
+        eol = _find_crlf(hdrs_ptr, i, hdrs_len)
+        if eol < 0 { eol = hdrs_len }
+        colon = i
+        loop colon < eol and arena.rd8(hdrs_ptr + colon) != 58 { colon += 1 }
+        if colon < eol and _eq_ci_bytes(hdrs_ptr + i, colon - i, name) == 1 {
+            vs = colon + 1
+            loop vs < eol and (arena.rd8(hdrs_ptr + vs) == 32 or arena.rd8(hdrs_ptr + vs) == 9) { vs += 1 }
+            ve = eol
+            loop ve > vs and (arena.rd8(hdrs_ptr + ve - 1) == 32 or arena.rd8(hdrs_ptr + ve - 1) == 9) { ve -= 1 }
+            vlen = ve - vs
+            if vlen > out_cap { return -1 }
+            for k in 0..vlen { arena.wr8(out_ptr + k, arena.rd8(hdrs_ptr + vs + k)) }
+            return vlen
+        }
+        i = eol + 2
+    }
+    return -1
+}
+
+@no_alloc
+fn header_i64(hdrs_ptr: i64, hdrs_len: i64, name: []u8) -> i64 {
+    buf _hv[64]
+    vl = find_header(hdrs_ptr, hdrs_len, name, _hv.ptr, 64)
+    if vl <= 0 { return -1 }
+    return _parse_uint(_hv.ptr, 0, vl)
+}
+
+# ============================================================================
+# RFC 9112 Chunked Transfer-Encoding
+# ============================================================================
+
+@no_alloc
+fn chunked_encode(src_ptr: i64, src_len: i64, chunk_sz: i64, dst_ptr: i64, dst_cap: i64) -> i64 {
+    csz = chunk_sz
+    if csz <= 0 { csz = 4096 }
+    sp = 0
+    dp = 0
+    loop sp < src_len {
+        n = src_len - sp
+        if n > csz { n = csz }
+        # Emit hex chunk size
+        buf _hx[16]
+        hl = 0
+        tmp = n
+        loop tmp > 0 {
+            arena.wr8(_hx.ptr + hl, _hex_ch(tmp & 15))
+            tmp = (tmp >> 4) & 0x0FFFFFFFFFFFFFFF
+            hl += 1
+        }
+        if dp + hl + 2 + n + 2 > dst_cap { return -1 }
+        k = hl - 1
+        loop k >= 0 {
+            arena.wr8(dst_ptr + dp, arena.rd8(_hx.ptr + k))
+            dp += 1; k -= 1
+        }
+        arena.wr8(dst_ptr + dp, 13); arena.wr8(dst_ptr + dp + 1, 10); dp += 2
+        for i in 0..n { arena.wr8(dst_ptr + dp + i, arena.rd8(src_ptr + sp + i)) }
+        dp += n
+        arena.wr8(dst_ptr + dp, 13); arena.wr8(dst_ptr + dp + 1, 10); dp += 2
+        sp += n
+    }
+    if dp + 5 > dst_cap { return -1 }
+    return _cp_slice(dst_ptr, dp, dst_cap, "0\r\n\r\n")
+}
+
+@no_alloc
+fn chunked_decode(src_ptr: i64, src_len: i64, dst_ptr: i64, dst_cap: i64) -> i64 {
+    sp = 0
+    dp = 0
+    loop sp < src_len {
+        eol = _find_crlf(src_ptr, sp, src_len)
+        if eol < 0 { return -1 }
+        sz = 0
+        digits = 0
+        i = sp
+        loop i < eol {
+            c = arena.rd8(src_ptr + i)
+            if c == 59 { break } # ignore chunk extensions
+            hv = _is_hex(c)
+            if hv < 0 { return -1 }
+            sz = (sz << 4) | hv
+            digits += 1
+            i += 1
+        }
+        if digits == 0 { return -1 }
+        sp = eol + 2
+        if sz == 0 { return dp }
+        if sp + sz + 2 > src_len or dp + sz > dst_cap { return -1 }
+        for k in 0..sz { arena.wr8(dst_ptr + dp + k, arena.rd8(src_ptr + sp + k)) }
+        dp += sz
+        sp += sz
+        if arena.rd8(src_ptr + sp) != 13 or arena.rd8(src_ptr + sp + 1) != 10 { return -1 }
+        sp += 2
+    }
+    return -1
+}
+
+# ============================================================================
+# MIME Type Helper
+# ============================================================================
+
+@no_alloc
+fn mime_from_ext(path_ptr: i64, path_len: i64) -> []u8 {
+    dot = -1
+    i = path_len - 1
+    loop i >= 0 {
+        c = arena.rd8(path_ptr + i)
+        if c == 46 { dot = i + 1; break }
+        if c == 47 or c == 92 { break }
+        i -= 1
+    }
+    if dot < 0 { return "application/octet-stream" }
+    ep = path_ptr + dot
+    el = path_len - dot
+    if _eq_ci_bytes(ep, el, "html") == 1 or _eq_ci_bytes(ep, el, "htm") == 1 { return "text/html; charset=utf-8" }
+    if _eq_ci_bytes(ep, el, "css") == 1 { return "text/css; charset=utf-8" }
+    if _eq_ci_bytes(ep, el, "js") == 1 { return "application/javascript" }
+    if _eq_ci_bytes(ep, el, "json") == 1 { return "application/json" }
+    if _eq_ci_bytes(ep, el, "txt") == 1 { return "text/plain; charset=utf-8" }
+    if _eq_ci_bytes(ep, el, "csv") == 1 { return "text/csv; charset=utf-8" }
+    if _eq_ci_bytes(ep, el, "xml") == 1 { return "application/xml" }
+    if _eq_ci_bytes(ep, el, "svg") == 1 { return "image/svg+xml" }
+    if _eq_ci_bytes(ep, el, "png") == 1 { return "image/png" }
+    if _eq_ci_bytes(ep, el, "jpg") == 1 or _eq_ci_bytes(ep, el, "jpeg") == 1 { return "image/jpeg" }
+    if _eq_ci_bytes(ep, el, "wav") == 1 { return "audio/wav" }
+    if _eq_ci_bytes(ep, el, "aiff") == 1 or _eq_ci_bytes(ep, el, "aif") == 1 { return "audio/aiff" }
+    if _eq_ci_bytes(ep, el, "wasm") == 1 { return "application/wasm" }
+    if _eq_ci_bytes(ep, el, "pdf") == 1 { return "application/pdf" }
+    return "application/octet-stream"
+}

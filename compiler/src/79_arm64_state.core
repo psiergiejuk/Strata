@@ -1,0 +1,446 @@
+# --- Full linux-arm64 Backend State, Symbols, Layout & Import Expansion ---
+# Reuses existing compiler tables (vars, fns, gvars, bufs, tbls, tcols, consts,
+# enums, structs, sfields, svars, fvars, fgvars, slicevars, defers, mods, relocs)
+# so build/stratac stays compact and well within G7 budgets.
+
+var g_a64_rw_len: i64
+var g_a64_bss_len: i64
+var g_a64_psl_off: i64
+var g_a64_pf64_off: i64
+var g_a64_cur_mod: i64
+var g_a64_expr_f64: i64
+var g_a64_expr_sl: i64
+var g_a64_fn_locals: i64
+var g_a64_sys_mod: i64
+var g_a64_res_tag: i64
+var g_a64_defer_base: i64
+var g_a64_defer_cnt: i64
+var g_a64_skip_top: i64
+var g_a64_cur_frame: i64
+var g_a64_in_for_depth: i64
+var g_a64_patch_base: i64
+var g_a64_fn_f64_ret: i64
+var g_a64_fn_sl_ret: i64
+var g_a64_tbl_init_cnt: i64
+
+fn a64_align8(n: i64) -> i64 {
+    return (n + 7) & -8
+}
+
+fn a64_align16(n: i64) -> i64 {
+    return (n + 15) & -16
+}
+
+fn a64_align64k(n: i64) -> i64 {
+    return (n + 65535) & -65536
+}
+
+fn a64_rw_alloc(sz: i64, init_zero: i64) -> i64 {
+    off = a64_align8(g_a64_rw_len)
+    if init_zero == 1 and off + sz <= 16384 {
+        for i in 0..sz { rwdata[off + i] = 0 }
+        g_a64_rw_len = off + sz
+        return off
+    }
+    # Large buf/table placed after rwdata in zero-initialized .bss tail
+    boff = a64_align8(g_a64_bss_len)
+    g_a64_bss_len = boff + sz
+    return 1000000000 + boff
+}
+
+fn a64_rw_st64(off: i64, val: i64) {
+    if off < 0 or off + 8 > 16384 { return }
+    for b in 0..8 {
+        rwdata[off + b] = (val >> (b * 8)) & 255
+    }
+}
+
+fn a64_ro_add_bytes(ss: i64, sl: i64, add_nl: i64, out_len_ptr: i64) -> i64 {
+    off = g_ro_len
+    ri = 0
+    loop ri < sl {
+        ch = src[ss + ri]
+        if ch == 92 and ri + 1 < sl {
+            nx = src[ss + ri + 1]
+            if nx == 110 { rodata[g_ro_len] = 10; ri += 2 }
+            else if nx == 116 { rodata[g_ro_len] = 9; ri += 2 }
+            else if nx == 114 { rodata[g_ro_len] = 13; ri += 2 }
+            else if nx == 48 { rodata[g_ro_len] = 0; ri += 2 }
+            else if nx == 120 and ri + 3 < sl {
+                h1 = hex_val(src[ss + ri + 2])
+                h2 = hex_val(src[ss + ri + 3])
+                if h1 >= 0 and h2 >= 0 {
+                    rodata[g_ro_len] = (h1 << 4) | h2
+                    ri += 4
+                } else {
+                    rodata[g_ro_len] = nx
+                    ri += 2
+                }
+            } else {
+                rodata[g_ro_len] = nx
+                ri += 2
+            }
+            g_ro_len += 1
+        } else {
+            rodata[g_ro_len] = ch
+            g_ro_len += 1
+            ri += 1
+        }
+    }
+    if add_nl == 1 {
+        rodata[g_ro_len] = 10
+        g_ro_len += 1
+    }
+    slen = g_ro_len - off
+    if out_len_ptr != 0 {
+        # caller gets len via global g_a64_patch_base to avoid ptr deref
+        g_a64_patch_base = slen
+    }
+    return off
+}
+
+fn a64_mod_of_pos(pos: i64) -> i64 {
+    for mi in 0..g_mod_cnt {
+        if pos >= mods.src_start[mi] and pos < mods.src_end[mi] {
+            return mods.mod_id[mi]
+        }
+    }
+    return 0
+}
+
+fn a64_find_mod_id(s: i64, l: i64) -> i64 {
+    for mi in 0..g_mod_cnt {
+        if spans_eq(mods.alias_s[mi], mods.alias_l[mi], s, l) == 1 {
+            return mods.mod_id[mi]
+        }
+    }
+    return -1
+}
+
+fn a64_is_sys_alias(s: i64, l: i64) -> i64 {
+    return tok_is(s, l, "sys")
+}
+
+fn a64_skip_block() {
+    eat_req(13)
+    d = 1
+    loop d > 0 {
+        k = peek_kind()
+        if k == 12 { a64_fail(g_tok_i, "unclosed '{'") }
+        if k == 13 { d += 1 }
+        if k == 14 { d -= 1 }
+        adv()
+    }
+}
+
+fn a64_skip_to_nl() {
+    loop peek_kind() != 11 and peek_kind() != 12 { adv() }
+    skip_newlines()
+}
+
+fn a64_eval_const_expr() -> i64 {
+    neg = 0
+    if peek_kind() == 8 { neg = 1; adv() }
+    v = 0
+    k = peek_kind()
+    if k == 2 {
+        v = tok.ival[g_tok_i]
+        adv()
+    } else if k == 40 {
+        v = tok.ival[g_tok_i]
+        g_a64_expr_f64 = 1
+        adv()
+        return v
+    } else if k == 1 {
+        s = tok.start[g_tok_i]; l = tok.length[g_tok_i]
+        if tok_is(s, l, "true") == 1 { v = 1; adv() }
+        else if l == 5 and src[s] == 102 and src[s + 1] == 97 and src[s + 2] == 108 and src[s + 3] == 115 and src[s + 4] == 101 { v = 0; adv() }
+        else {
+            ci = a64_find_const(s, l)
+            if ci >= 0 { v = consts.val[ci] }
+            adv()
+        }
+    }
+    if neg == 1 { v = 0 - v }
+    loop peek_kind() == 7 or peek_kind() == 8 or peek_kind() == 9 or peek_kind() == 10 or peek_kind() == 27 or peek_kind() == 28 or peek_kind() == 24 or peek_kind() == 25 {
+        op = peek_kind(); adv()
+        r = a64_eval_const_expr()
+        if op == 7 { v = v + r }
+        else if op == 8 { v = v - r }
+        else if op == 9 { v = v * r }
+        else if op == 10 and r != 0 { v = v / r }
+        else if op == 27 { v = v << r }
+        else if op == 28 { v = v >> r }
+        else if op == 24 { v = v & r }
+        else if op == 25 { v = v | r }
+    }
+    return v
+}
+
+fn a64_find_const(s: i64, l: i64) -> i64 {
+    i = g_const_cnt - 1
+    loop i >= 0 {
+        if spans_eq(consts.start[i], consts.length[i], s, l) == 1 { return i }
+        i -= 1
+    }
+    return -1
+}
+
+fn a64_find_enum(es: i64, el: i64, vs: i64, vl: i64) -> i64 {
+    for i in 0..g_enum_cnt {
+        if spans_eq(enums.ename_s[i], enums.ename_l[i], es, el) == 1 and spans_eq(enums.vname_s[i], enums.vname_l[i], vs, vl) == 1 {
+            return i
+        }
+    }
+    return -1
+}
+
+fn a64_find_buf(s: i64, l: i64) -> i64 {
+    i = g_buf_cnt - 1
+    loop i >= 0 {
+        if spans_eq(bufs.start[i], bufs.length[i], s, l) == 1 { return i }
+        i -= 1
+    }
+    return -1
+}
+
+fn a64_find_tbl(s: i64, l: i64) -> i64 {
+    i = g_tbl_cnt - 1
+    loop i >= 0 {
+        if spans_eq(tbls.start[i], tbls.length[i], s, l) == 1 {
+            if tbls.mod_id[i] == g_a64_cur_mod or tbls.mod_id[i] == 0 { return i }
+        }
+        i -= 1
+    }
+    i = g_tbl_cnt - 1
+    loop i >= 0 {
+        if spans_eq(tbls.start[i], tbls.length[i], s, l) == 1 { return i }
+        i -= 1
+    }
+    return -1
+}
+
+fn a64_find_tcol(ti: i64, f_s: i64, f_l: i64) -> i64 {
+    base = tbls.col_base[ti]
+    cnt = tbls.col_count[ti]
+    for c in 0..cnt {
+        if spans_eq(tcols.start[base + c], tcols.length[base + c], f_s, f_l) == 1 {
+            return base + c
+        }
+    }
+    if cnt == 1 and tok_is(f_s, f_l, "v") == 1 { return base }
+    return -1
+}
+
+fn a64_find_gvar(s: i64, l: i64) -> i64 {
+    i = g_gvar_cnt - 1
+    loop i >= 0 {
+        if spans_eq(gvars.start[i], gvars.length[i], s, l) == 1 and gvars.mod_id[i] == g_a64_cur_mod {
+            return i
+        }
+        i -= 1
+    }
+    i = g_gvar_cnt - 1
+    loop i >= 0 {
+        if spans_eq(gvars.start[i], gvars.length[i], s, l) == 1 { return i }
+        i -= 1
+    }
+    return -1
+}
+
+fn a64_find_struct(s: i64, l: i64) -> i64 {
+    for i in 0..g_struct_cnt {
+        if spans_eq(structs.start[i], structs.length[i], s, l) == 1 { return i }
+    }
+    return -1
+}
+
+fn a64_find_sfield(sid: i64, f_s: i64, f_l: i64) -> i64 {
+    base = structs.f_base[sid]
+    cnt = structs.f_count[sid]
+    for i in 0..cnt {
+        if spans_eq(sfields.start[base + i], sfields.length[base + i], f_s, f_l) == 1 { return i }
+    }
+    return -1
+}
+
+fn a64_find_svar(s: i64, l: i64) -> i64 {
+    i = g_svar_cnt - 1
+    loop i >= 0 {
+        if spans_eq(svars.start[i], svars.length[i], s, l) == 1 { return i }
+        i -= 1
+    }
+    return -1
+}
+
+fn a64_find_var(s: i64, l: i64, create: i64) -> i64 {
+    for i in 0..g_var_cnt {
+        if spans_eq(vars.start[i], vars.length[i], s, l) == 1 { return i }
+    }
+    if create == 0 { return -1 }
+    if g_var_cnt >= 256 { a64_fail(g_tok_i, "too many local variables (>256)") }
+    id = g_var_cnt
+    vars.start[id] = s
+    vars.length[id] = l
+    vars.nt_p1[id] = 0
+    g_var_cnt = id + 1
+    if g_var_cnt > g_a64_fn_locals { g_a64_fn_locals = g_var_cnt }
+    return id
+}
+
+fn a64_is_fvar(s: i64, l: i64) -> i64 {
+    for i in 0..g_fvar_cnt {
+        if spans_eq(fvars.start[i], fvars.length[i], s, l) == 1 { return 1 }
+    }
+    return 0
+}
+
+fn a64_mark_fvar(s: i64, l: i64) {
+    if a64_is_fvar(s, l) == 1 { return }
+    if g_fvar_cnt < 512 {
+        fvars.start[g_fvar_cnt] = s
+        fvars.length[g_fvar_cnt] = l
+        g_fvar_cnt += 1
+    }
+}
+
+fn a64_is_fgvar(s: i64, l: i64) -> i64 {
+    for i in 0..g_fgvar_cnt {
+        if spans_eq(fgvars.start[i], fgvars.length[i], s, l) == 1 { return 1 }
+    }
+    return 0
+}
+
+fn a64_find_slicevar(s: i64, l: i64) -> i64 {
+    i = g_slvar_cnt - 1
+    loop i >= 0 {
+        if spans_eq(slicevars.start[i], slicevars.length[i], s, l) == 1 { return i }
+        i -= 1
+    }
+    return -1
+}
+
+fn a64_mark_slicevar(s: i64, l: i64, ptr_slot: i64) {
+    existing = a64_find_slicevar(s, l)
+    if existing >= 0 {
+        slicevars.ptr_slot[existing] = ptr_slot
+        return
+    }
+    if g_slvar_cnt < 512 {
+        slicevars.start[g_slvar_cnt] = s
+        slicevars.length[g_slvar_cnt] = l
+        slicevars.ptr_slot[g_slvar_cnt] = ptr_slot
+        g_slvar_cnt += 1
+    }
+}
+
+fn a64_find_fn_mod(s: i64, l: i64, req_mod: i64) -> i64 {
+    if req_mod >= 0 {
+        for i in 0..g_fn_cnt {
+            if fns.mod_id[i] == req_mod and spans_eq(fns.start[i], fns.length[i], s, l) == 1 {
+                return i
+            }
+        }
+        return -1
+    }
+    for i in 0..g_fn_cnt {
+        if fns.mod_id[i] == g_a64_cur_mod and spans_eq(fns.start[i], fns.length[i], s, l) == 1 {
+            return i
+        }
+    }
+    for i in 0..g_fn_cnt {
+        if fns.mod_id[i] == 0 and spans_eq(fns.start[i], fns.length[i], s, l) == 1 {
+            return i
+        }
+    }
+    for i in 0..g_fn_cnt {
+        if spans_eq(fns.start[i], fns.length[i], s, l) == 1 { return i }
+    }
+    return -1
+}
+
+fn a64_expand_imports() {
+    # Scan top-level imports iteratively (handles transitive std.* imports too)
+    g_mod_cnt = 0
+    g_fimp_cnt = 0
+    g_a64_sys_mod = -1
+    changed = 1
+    loop changed == 1 {
+        changed = 0
+        g_tok_i = 0
+        loop peek_kind() != 12 {
+            if peek_kind() == 1 and tok_is(tok.start[g_tok_i], tok.length[g_tok_i], "import") == 1 {
+                cur_m = a64_mod_of_pos(tok.start[g_tok_i])
+                adv()
+                pp = 0
+                last_s = 0; last_l = 0
+                loop peek_kind() == 1 {
+                    last_s = tok.start[g_tok_i]
+                    last_l = tok.length[g_tok_i]
+                    for k in 0..last_l { modrel[pp] = src[last_s + k]; pp += 1 }
+                    adv()
+                    if peek_kind() == 29 { modrel[pp] = 47; pp += 1; adv() } else { break }
+                }
+                modrel[pp] = 46; modrel[pp + 1] = 99; modrel[pp + 2] = 111; modrel[pp + 3] = 114; modrel[pp + 4] = 101
+                rel_len = pp + 5
+                if a64_find_mod_id(last_s, last_l) < 0 and g_mod_cnt < 256 {
+                    mfd = try_open_import(0, 0, rel_len)
+                    if mfd < 0 { mfd = try_open_import(1, 0, rel_len) }
+                    if mfd < 0 { mfd = try_open_import(0, 1, rel_len) }
+                    if mfd < 0 { mfd = try_open_import(0, 2, rel_len) }
+                    if mfd < 0 { mfd = try_open_import(1, 1, rel_len) }
+                    if mfd < 0 { mfd = try_open_import(1, 2, rel_len) }
+                    if mfd < 0 { mfd = try_open_import(2, 0, rel_len) }
+                    if mfd < 0 { mfd = try_open_import(2, 1, rel_len) }
+                    if mfd < 0 { mfd = try_open_dep_import(rel_len) }
+                    if mfd < 0 { a64_fail(g_tok_i, "cannot resolve imported module") }
+                    nread = file_read(mfd, modbuf, 262143)
+                    file_close(mfd)
+                    if nread < 0 { nread = 0 }
+                    if g_src_len + nread + 2 >= 1048576 { a64_fail(g_tok_i, "source buffer exceeded (>1 MB)") }
+                    src[g_src_len] = 10
+                    g_src_len += 1
+                    sstart = g_src_len
+                    for rk in 0..nread { src[g_src_len] = modbuf[rk]; g_src_len += 1 }
+                    src[g_src_len] = 10
+                    g_src_len += 1
+                    send = g_src_len
+                    mid = g_mod_cnt + 1
+                    mods.alias_s[g_mod_cnt] = last_s
+                    mods.alias_l[g_mod_cnt] = last_l
+                    mods.mod_id[g_mod_cnt] = mid
+                    mods.src_start[g_mod_cnt] = sstart
+                    mods.src_end[g_mod_cnt] = send
+                    mods.owner_mod[g_mod_cnt] = cur_m
+                    mods.used[g_mod_cnt] = 0
+                    if tok_is(last_s, last_l, "sys") == 1 { g_a64_sys_mod = mid }
+                    g_mod_cnt += 1
+                    g_tok_cnt = 0
+                    lex_all()
+                    changed = 1
+                    break
+                }
+                continue
+            }
+            adv()
+        }
+    }
+}
+
+# Map std.sys function name -> Linux AArch64 syscall number (returns -1 if not a syscall)
+fn a64_sys_nr(s: i64, l: i64) -> i64 {
+    if tok_is(s, l, "read") == 1 { return 63 }
+    if tok_is(s, l, "write") == 1 { return 64 }
+    if tok_is(s, l, "close") == 1 { return 57 }
+    if tok_is(s, l, "lseek") == 1 { return 62 }
+    if tok_is(s, l, "mmap") == 1 { return 222 }
+    if tok_is(s, l, "munmap") == 1 { return 215 }
+    if tok_is(s, l, "getpid") == 1 { return 172 }
+    if tok_is(s, l, "nanosleep") == 1 { return 101 }
+    if tok_is(s, l, "kill") == 1 { return 129 }
+    if tok_is(s, l, "getcwd") == 1 { return 17 }
+    if tok_is(s, l, "ftruncate") == 1 { return 46 }
+    if tok_is(s, l, "socket") == 1 { return 198 }
+    if tok_is(s, l, "chmod") == 1 { return 53 }
+    return -1
+}

@@ -1,0 +1,156 @@
+//! Comprehensive unit tests for std.audio (codecs, synth, DSP, effects, FFT, pitch)
+
+import std.audio
+import std.math
+
+buf _re[2048]
+buf _im[2048]
+buf _win[2048]
+
+@tag("std")
+test "audio synthesis, WAV s16/s24/f32, AIFF, and RAW round-trips" {
+    s = audio.gen_sine(4096, 16000, 440.0, 0.8)
+    assert(s != 0)
+    assert(audio.frames(s) == 4096)
+    assert(audio.sample_rate(s) == 16000)
+    assert(f64_abs(audio.peak_amp(s) - 0.8) < 0.01)
+    assert(f64_abs(audio.rms(s) - 0.8 / f64_sqrt(2.0)) < 0.01)
+
+    assert(audio.save_wav(s, "/tmp/strata_t16.wav") == 0)
+    assert(audio.save_wav24(s, "/tmp/strata_t24.wav") == 0)
+    assert(audio.save_wav_f32(s, "/tmp/strata_tf32.wav") == 0)
+    assert(audio.save_aiff(s, "/tmp/strata_t.aiff") == 0)
+    assert(audio.save_raw_s16(s, "/tmp/strata_t.raw") == 0)
+
+    w16 = audio.load("/tmp/strata_t16.wav")
+    w24 = audio.load("/tmp/strata_t24.wav")
+    wf32 = audio.load("/tmp/strata_tf32.wav")
+    ai = audio.load("/tmp/strata_t.aiff")
+    rw = audio.load_raw_s16("/tmp/strata_t.raw", 1, 16000)
+    assert(w16 != 0 and w24 != 0 and wf32 != 0 and ai != 0 and rw != 0)
+    assert(audio.frames(w16) == 4096 and audio.sample_rate(ai) == 16000)
+    assert(f64_abs(audio.get_s(wf32, 100, 0) - audio.get_s(s, 100, 0)) < 1e-5)
+    assert(f64_abs(audio.get_s(w16, 100, 0) - audio.get_s(s, 100, 0)) < 0.001)
+    assert(f64_abs(audio.get_s(w24, 100, 0) - audio.get_s(s, 100, 0)) < 0.0001)
+    assert(f64_abs(audio.get_s(ai, 100, 0) - audio.get_s(s, 100, 0)) < 0.001)
+    assert(f64_abs(audio.get_s(rw, 100, 0) - audio.get_s(s, 100, 0)) < 0.001)
+    audio.free_snd(s); audio.free_snd(w16); audio.free_snd(w24); audio.free_snd(wf32); audio.free_snd(ai); audio.free_snd(rw)
+}
+
+@tag("std")
+test "audio waveforms, editing, envelopes, dynamics, and resampling" {
+    sq = audio.gen_square(1000, 16000, 200.0, 0.5)
+    sw = audio.gen_saw(1000, 16000, 200.0, 0.5)
+    tr = audio.gen_triangle(1000, 16000, 200.0, 0.5)
+    nz = audio.gen_noise(1000, 16000, 0.5, 42)
+    ch = audio.gen_chirp(1000, 16000, 200.0, 2000.0, 0.5)
+    assert(sq != 0 and sw != 0 and tr != 0 and nz != 0 and ch != 0)
+
+    st = audio.to_stereo(sq)
+    mn = audio.to_mono(st)
+    assert(audio.channels(st) == 2 and audio.channels(mn) == 1)
+    pn = audio.pan(sq, -1.0)
+    assert(f64_abs(audio.get_s(pn, 10, 1)) < 1e-6)
+
+    sl = audio.slice(sq, 100, 400)
+    cc = audio.concat(sl, sl)
+    assert(audio.frames(cc) == 800)
+    rv = audio.reverse(sl)
+    assert(f64_abs(audio.get_s(rv, 0, 0) - audio.get_s(sl, 399, 0)) < 1e-9)
+
+    audio.fade_in(sl, 100); audio.fade_out(sl, 100)
+    assert(audio.get_s(sl, 0, 0) == 0.0)
+    audio.apply_adsr(tr, 50, 50, 0.5, 50)
+    audio.normalize(sw, 0.9)
+    assert(f64_abs(audio.peak_amp(sw) - 0.9) < 0.01)
+
+    rl = audio.resample_linear(sq, 8000)
+    rc = audio.resample_cubic(sq, 8000)
+    assert(audio.frames(rl) == 500 and audio.frames(rc) == 500)
+
+    audio.dc_remove(nz)
+    mx = audio.mix(sq, tr, 0.5, 0.5)
+    assert(audio.frames(mx) == 1000)
+
+    audio.free_snd(sq); audio.free_snd(sw); audio.free_snd(tr); audio.free_snd(nz); audio.free_snd(ch)
+    audio.free_snd(st); audio.free_snd(mn); audio.free_snd(pn); audio.free_snd(sl); audio.free_snd(cc)
+    audio.free_snd(rv); audio.free_snd(rl); audio.free_snd(rc); audio.free_snd(mx)
+}
+
+@tag("std")
+test "audio biquad filters and effects" {
+    # Mix 200 Hz (low) + 4000 Hz (high) at 16 kHz
+    lo = audio.gen_sine(2048, 16000, 200.0, 0.5)
+    hi = audio.gen_sine(2048, 16000, 4000.0, 0.5)
+    both = audio.mix(lo, hi, 1.0, 1.0)
+    lp = audio.lowpass(both, 600.0, 0.707)
+    hp = audio.highpass(both, 2000.0, 0.707)
+    bp = audio.bandpass(both, 4000.0, 2.0)
+    nt = audio.notch(both, 4000.0, 4.0)
+    pk = audio.peaking_eq(both, 200.0, 1.0, 6.0)
+    ls = audio.low_shelf(both, 300.0, 3.0)
+    hs = audio.high_shelf(both, 3000.0, -6.0)
+    op = audio.one_pole_lp(both, 500.0)
+    assert(bp != 0 and nt != 0 and pk != 0 and ls != 0 and hs != 0 and op != 0)
+    # Lowpass attenuates 4 kHz heavily -> spectral centroid drops sharply vs highpass
+    assert(audio.spectral_centroid(lp, 1024) < 800.0)
+    assert(audio.spectral_centroid(hp, 1024) > 3000.0)
+
+    ec = audio.echo(lo, 20.0, 0.4, 0.5)
+    rv = audio.reverb_simple(lo, 0.6, 0.3, 0.4)
+    assert(ec != 0 and rv != 0)
+    audio.soft_clip(lo, 3.0)
+    assert(audio.peak_amp(lo) <= 1.0)
+    audio.bitcrush(lo, 4, 2)
+    audio.compressor(both, -12.0, 4.0, 5.0, 50.0)
+    audio.limiter(both, 0.7)
+    assert(audio.peak_amp(both) <= 0.701)
+    audio.noise_gate(both, -40.0)
+
+    audio.free_snd(lo); audio.free_snd(hi); audio.free_snd(both)
+    audio.free_snd(lp); audio.free_snd(hp); audio.free_snd(bp); audio.free_snd(nt)
+    audio.free_snd(pk); audio.free_snd(ls); audio.free_snd(hs); audio.free_snd(op)
+    audio.free_snd(ec); audio.free_snd(rv)
+}
+
+@tag("std")
+test "audio radix-2 FFT/IFFT round-trip, windows, convolution, pitch" {
+    n = 64
+    for i in 0..n {
+        v = math.sin(math.tau() * 5.0 * f64(i) / f64(n))
+        _z1 = __mem_st64(_re.ptr + i * 8, f64_bits(v))
+        _z2 = __mem_st64(_im.ptr + i * 8, 0)
+    }
+    audio.fft_inplace(_re.ptr, _im.ptr, n, 0)
+    # Peak bin should be k=5 (magnitude ~ n/2 = 32)
+    r5 = f64_from_bits(__mem_ld64(_re.ptr + 5 * 8))
+    i5 = f64_from_bits(__mem_ld64(_im.ptr + 5 * 8))
+    mag5 = f64_sqrt(r5 * r5 + i5 * i5)
+    assert(f64_abs(mag5 - 32.0) < 0.01)
+
+    audio.fft_inplace(_re.ptr, _im.ptr, n, 1)
+    got1 = f64_from_bits(__mem_ld64(_re.ptr + 8))
+    exp1 = math.sin(math.tau() * 5.0 / f64(n))
+    assert(f64_abs(got1 - exp1) < 1e-10)
+
+    audio.window_hann(_win.ptr, 64)
+    audio.window_hamming(_win.ptr, 64)
+    audio.window_blackman(_win.ptr, 64)
+    assert(f64_abs(f64_from_bits(__mem_ld64(_win.ptr + 32 * 8)) - 1.0) < 0.01)
+
+    s440 = audio.gen_sine(2048, 16000, 440.0, 0.7)
+    p = audio.estimate_pitch_autocorr(s440, 100.0, 1000.0)
+    assert(f64_abs(p - 440.0) < 15.0)
+    c = audio.spectral_centroid(s440, 1024)
+    assert(f64_abs(c - 440.0) < 25.0)
+    z = audio.zcr(s440)
+    assert(z > 0.04 and z < 0.07)
+
+    ir = audio.create(3, 1, 16000)
+    audio.set_s(ir, 0, 0, 0.5); audio.set_s(ir, 2, 0, 0.5)
+    cv = audio.convolve_1d(s440, ir)
+    assert(audio.frames(cv) == 2050)
+    audio.free_snd(s440); audio.free_snd(ir); audio.free_snd(cv)
+}
+
+exit(0)

@@ -1,0 +1,330 @@
+//! STRATA Standard Library: bits
+//! Zero-libc, @pure/@no_alloc 64-bit bit manipulation, Morton/Gray codes,
+//! multi-word bitsets, and double-hashed Bloom filters over caller buffers.
+
+import std.arena
+
+# ============================================================================
+# Scalar 64-bit Bit Intrinsics
+# ============================================================================
+
+@pure
+@no_alloc
+fn _lshr(x: i64, k: i64) -> i64 {
+    if k <= 0 { return x }
+    if k >= 64 { return 0 }
+    return (x >> k) & ((1 << (64 - k)) - 1)
+}
+
+@pure
+@no_alloc
+fn popcount(x: i64) -> i64 {
+    v = x
+    c = 0
+    loop v != 0 {
+        v = v & (v - 1)
+        c += 1
+    }
+    return c
+}
+
+@pure
+@no_alloc
+fn parity(x: i64) -> i64 = popcount(x) & 1
+
+@pure
+@no_alloc
+fn ctz(x: i64) -> i64 {
+    if x == 0 { return 64 }
+    n = 0
+    v = x
+    if (v & 0xFFFFFFFF) == 0 { n += 32; v = _lshr(v, 32) }
+    if (v & 0xFFFF) == 0 { n += 16; v = _lshr(v, 16) }
+    if (v & 0xFF) == 0 { n += 8; v = _lshr(v, 8) }
+    if (v & 0x0F) == 0 { n += 4; v = _lshr(v, 4) }
+    if (v & 0x03) == 0 { n += 2; v = _lshr(v, 2) }
+    if (v & 0x01) == 0 { n += 1 }
+    return n
+}
+
+@pure
+@no_alloc
+fn clz(x: i64) -> i64 {
+    if x == 0 { return 64 }
+    n = 0
+    v = x
+    if _lshr(v, 32) == 0 { n += 32; v = v << 32 }
+    if _lshr(v, 48) == 0 { n += 16; v = v << 16 }
+    if _lshr(v, 56) == 0 { n += 8; v = v << 8 }
+    if _lshr(v, 60) == 0 { n += 4; v = v << 4 }
+    if _lshr(v, 62) == 0 { n += 2; v = v << 2 }
+    if _lshr(v, 63) == 0 { n += 1 }
+    return n
+}
+
+@pure
+@no_alloc
+fn bit_len(x: i64) -> i64 = 64 - clz(x)
+
+@pure
+@no_alloc
+fn is_pow2(x: i64) -> i64 {
+    if x > 0 and (x & (x - 1)) == 0 { return 1 }
+    return 0
+}
+
+@pure
+@no_alloc
+fn next_pow2(x: i64) -> i64 {
+    if x <= 1 { return 1 }
+    return 1 << (64 - clz(x - 1))
+}
+
+@pure
+@no_alloc
+fn prev_pow2(x: i64) -> i64 {
+    if x <= 0 { return 0 }
+    return 1 << (63 - clz(x))
+}
+
+@pure
+@no_alloc
+fn rotl64(x: i64, k: i64) -> i64 {
+    s = k & 63
+    if s == 0 { return x }
+    return (x << s) | _lshr(x, 64 - s)
+}
+
+@pure
+@no_alloc
+fn rotr64(x: i64, k: i64) -> i64 {
+    s = k & 63
+    if s == 0 { return x }
+    return _lshr(x, s) | (x << (64 - s))
+}
+
+@pure
+@no_alloc
+fn bswap16(x: i64) -> i64 = ((x & 255) << 8) | ((x >> 8) & 255)
+
+@pure
+@no_alloc
+fn bswap32(x: i64) -> i64 {
+    b0 = (x & 0xFF) << 24
+    b1 = (x & 0xFF00) << 8
+    b2 = _lshr(x, 8) & 0xFF00
+    b3 = _lshr(x, 24) & 0xFF
+    return b0 | b1 | b2 | b3
+}
+
+@pure
+@no_alloc
+fn bswap64(x: i64) -> i64 {
+    lo = bswap32(x & 0xFFFFFFFF) << 32
+    hi = bswap32(_lshr(x, 32) & 0xFFFFFFFF)
+    return lo | hi
+}
+
+@pure
+@no_alloc
+fn bit_reverse64(x: i64) -> i64 {
+    v = x
+    r = 0
+    for i in 0..64 {
+        r = (r << 1) | (v & 1)
+        v = _lshr(v, 1)
+    }
+    return r
+}
+
+@pure
+@no_alloc
+fn extract_bits(x: i64, pos: i64, width: i64) -> i64 {
+    if width <= 0 or pos < 0 or pos >= 64 { return 0 }
+    if width >= 64 { return _lshr(x, pos) }
+    return _lshr(x, pos) & ((1 << width) - 1)
+}
+
+@pure
+@no_alloc
+fn insert_bits(x: i64, val: i64, pos: i64, width: i64) -> i64 {
+    if width <= 0 or pos < 0 or pos >= 64 { return x }
+    mask = -1
+    if width < 64 { mask = (1 << width) - 1 }
+    shifted = mask << pos
+    return (x & (-1 ^ shifted)) | ((val & mask) << pos)
+}
+
+# ============================================================================
+# Gray Code & 2D Morton Z-Order Curve
+# ============================================================================
+
+@pure
+@no_alloc
+fn gray_encode(x: i64) -> i64 = x ^ _lshr(x, 1)
+
+@pure
+@no_alloc
+fn gray_decode(g: i64) -> i64 {
+    x = g
+    x = x ^ _lshr(x, 1)
+    x = x ^ _lshr(x, 2)
+    x = x ^ _lshr(x, 4)
+    x = x ^ _lshr(x, 8)
+    x = x ^ _lshr(x, 16)
+    x = x ^ _lshr(x, 32)
+    return x
+}
+
+@pure
+@no_alloc
+fn _part1by1(n: i64) -> i64 {
+    x = n & 0xFFFFFFFF
+    x = (x | (x << 16)) & 0x0000FFFF0000FFFF
+    x = (x | (x << 8)) & 0x00FF00FF00FF00FF
+    x = (x | (x << 4)) & 0x0F0F0F0F0F0F0F0F
+    x = (x | (x << 2)) & 0x3333333333333333
+    x = (x | (x << 1)) & 0x5555555555555555
+    return x
+}
+
+@pure
+@no_alloc
+fn _compact1by1(n: i64) -> i64 {
+    x = n & 0x5555555555555555
+    x = (x | _lshr(x, 1)) & 0x3333333333333333
+    x = (x | _lshr(x, 2)) & 0x0F0F0F0F0F0F0F0F
+    x = (x | _lshr(x, 4)) & 0x00FF00FF00FF00FF
+    x = (x | _lshr(x, 8)) & 0x0000FFFF0000FFFF
+    x = (x | _lshr(x, 16)) & 0x00000000FFFFFFFF
+    return x
+}
+
+@pure
+@no_alloc
+fn morton_encode2(x: i64, y: i64) -> i64 = _part1by1(x) | (_part1by1(y) << 1)
+
+@pure
+@no_alloc
+fn morton_decode2_x(z: i64) -> i64 = _compact1by1(z)
+
+@pure
+@no_alloc
+fn morton_decode2_y(z: i64) -> i64 = _compact1by1(_lshr(z, 1))
+
+# ============================================================================
+# Multi-Word Bitset (over caller-supplied `n_words` * 8 bytes)
+# ============================================================================
+
+@no_alloc
+fn bs_clear(ptr: i64, n_words: i64) {
+    for i in 0..n_words { _z = __mem_st64(ptr + i * 8, 0) }
+}
+
+@no_alloc
+fn bs_set(ptr: i64, bit: i64) {
+    w = bit >> 6
+    addr = ptr + w * 8
+    _z = __mem_st64(addr, __mem_ld64(addr) | (1 << (bit & 63)))
+}
+
+@no_alloc
+fn bs_reset(ptr: i64, bit: i64) {
+    w = bit >> 6
+    addr = ptr + w * 8
+    _z = __mem_st64(addr, __mem_ld64(addr) & (-1 ^ (1 << (bit & 63))))
+}
+
+@no_alloc
+fn bs_toggle(ptr: i64, bit: i64) {
+    w = bit >> 6
+    addr = ptr + w * 8
+    _z = __mem_st64(addr, __mem_ld64(addr) ^ (1 << (bit & 63)))
+}
+
+@no_alloc
+fn bs_test(ptr: i64, bit: i64) -> i64 {
+    w = bit >> 6
+    return _lshr(__mem_ld64(ptr + w * 8), bit & 63) & 1
+}
+
+@no_alloc
+fn bs_popcount(ptr: i64, n_words: i64) -> i64 {
+    total = 0
+    for i in 0..n_words {
+        total += popcount(__mem_ld64(ptr + i * 8))
+    }
+    return total
+}
+
+@no_alloc
+fn bs_find_first_set(ptr: i64, n_words: i64) -> i64 {
+    for i in 0..n_words {
+        w = __mem_ld64(ptr + i * 8)
+        if w != 0 { return (i << 6) + ctz(w) }
+    }
+    return -1
+}
+
+@no_alloc
+fn bs_and(dst: i64, a: i64, b: i64, n_words: i64) {
+    for i in 0..n_words { _z = __mem_st64(dst + i * 8, __mem_ld64(a + i * 8) & __mem_ld64(b + i * 8)) }
+}
+
+@no_alloc
+fn bs_or(dst: i64, a: i64, b: i64, n_words: i64) {
+    for i in 0..n_words { _z = __mem_st64(dst + i * 8, __mem_ld64(a + i * 8) | __mem_ld64(b + i * 8)) }
+}
+
+@no_alloc
+fn bs_xor(dst: i64, a: i64, b: i64, n_words: i64) {
+    for i in 0..n_words { _z = __mem_st64(dst + i * 8, __mem_ld64(a + i * 8) ^ __mem_ld64(b + i * 8)) }
+}
+
+# ============================================================================
+# Bloom Filter (Kirsch-Mitzenmacher double hashing over caller bitset buffer)
+# ============================================================================
+
+@no_alloc
+fn _bloom_h1(ptr: i64, n: i64) -> i64 {
+    h = 0xCBF29CE484222325
+    for i in 0..n { h = (h ^ arena.rd8(ptr + i)) * 0x100000001B3 }
+    return h
+}
+
+@no_alloc
+fn _bloom_h2(ptr: i64, n: i64) -> i64 {
+    h = 0x9E3779B97F4A7C15
+    for i in 0..n { h = rotl64(h ^ (arena.rd8(ptr + i) * 0xBF58476D1CE4E5B9), 13) }
+    return h | 1
+}
+
+@no_alloc
+fn bloom_clear(bs_ptr: i64, n_words: i64) {
+    bs_clear(bs_ptr, n_words)
+}
+
+@no_alloc
+fn bloom_add(bs_ptr: i64, n_words: i64, k_hashes: i64, key_ptr: i64, key_len: i64) {
+    nbits = n_words << 6
+    if nbits <= 0 { return }
+    h1 = _bloom_h1(key_ptr, key_len)
+    h2 = _bloom_h2(key_ptr, key_len)
+    for k in 0..k_hashes {
+        idx = ((h1 + k * h2) & 0x7FFFFFFFFFFFFFFF) % nbits
+        bs_set(bs_ptr, idx)
+    }
+}
+
+@no_alloc
+fn bloom_might_contain(bs_ptr: i64, n_words: i64, k_hashes: i64, key_ptr: i64, key_len: i64) -> i64 {
+    nbits = n_words << 6
+    if nbits <= 0 { return 0 }
+    h1 = _bloom_h1(key_ptr, key_len)
+    h2 = _bloom_h2(key_ptr, key_len)
+    for k in 0..k_hashes {
+        idx = ((h1 + k * h2) & 0x7FFFFFFFFFFFFFFF) % nbits
+        if bs_test(bs_ptr, idx) == 0 { return 0 }
+    }
+    return 1
+}

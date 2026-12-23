@@ -1,0 +1,102 @@
+//! Unit tests for std.bits
+
+import std.arena
+import std.bits
+
+buf _bs_a[32]
+buf _bs_b[32]
+buf _bs_c[32]
+buf _bf[128]
+buf _bf_key[64]
+
+fn _wr_str(ptr: i64, s: []u8) -> i64 {
+    for i in 0..s.len { arena.wr8(ptr + i, s[i]) }
+    return s.len
+}
+
+test "popcount, clz, ctz, bswap, rotate, Gray, and Morton 2D" {
+    assert(bits.popcount(0) == 0)
+    assert(bits.popcount(0xF0F0) == 8)
+    assert(bits.popcount(-1) == 64)
+    assert(bits.parity(7) == 1)
+    assert(bits.parity(3) == 0)
+
+    assert(bits.ctz(0) == 64)
+    assert(bits.ctz(1) == 0)
+    assert(bits.ctz(0x10000) == 16)
+    assert(bits.clz(0) == 64)
+    assert(bits.clz(1) == 63)
+    assert(bits.clz(-1) == 0)
+    assert(bits.bit_len(0) == 0)
+    assert(bits.bit_len(255) == 8)
+
+    assert(bits.is_pow2(1024) == 1)
+    assert(bits.is_pow2(1000) == 0)
+    assert(bits.next_pow2(1000) == 1024)
+    assert(bits.prev_pow2(1000) == 512)
+
+    x = 0x123456789ABCDEF0
+    assert(bits.rotr64(bits.rotl64(x, 19), 19) == x)
+    assert(bits.bswap16(0x1234) == 0x3412)
+    assert(bits.bswap32(0x12345678) == 0x78563412)
+    assert(bits.bswap64(bits.bswap64(x)) == x)
+    assert(bits.bit_reverse64(bits.bit_reverse64(x)) == x)
+
+    y = bits.insert_bits(0, 0x2A, 12, 6)
+    assert(bits.extract_bits(y, 12, 6) == 0x2A)
+
+    for i in 0..64 {
+        g = bits.gray_encode(i)
+        assert(bits.gray_decode(g) == i)
+        if i > 0 {
+            assert(bits.popcount(g ^ bits.gray_encode(i - 1)) == 1)
+        }
+    }
+
+    mx = 12345
+    my = 54321
+    z = bits.morton_encode2(mx, my)
+    assert(bits.morton_decode2_x(z) == mx)
+    assert(bits.morton_decode2_y(z) == my)
+}
+
+test "multi-word bitset and double-hashed Bloom filter" {
+    bits.bs_clear(_bs_a.ptr, 4)
+    bits.bs_clear(_bs_b.ptr, 4)
+    bits.bs_set(_bs_a.ptr, 5)
+    bits.bs_set(_bs_a.ptr, 130)
+    bits.bs_set(_bs_a.ptr, 250)
+    assert(bits.bs_test(_bs_a.ptr, 130) == 1)
+    assert(bits.bs_test(_bs_a.ptr, 131) == 0)
+    assert(bits.bs_popcount(_bs_a.ptr, 4) == 3)
+    assert(bits.bs_find_first_set(_bs_a.ptr, 4) == 5)
+    bits.bs_reset(_bs_a.ptr, 5)
+    assert(bits.bs_find_first_set(_bs_a.ptr, 4) == 130)
+    bits.bs_toggle(_bs_a.ptr, 130)
+    assert(bits.bs_popcount(_bs_a.ptr, 4) == 1)
+
+    bits.bs_set(_bs_b.ptr, 250)
+    bits.bs_set(_bs_b.ptr, 77)
+    bits.bs_and(_bs_c.ptr, _bs_a.ptr, _bs_b.ptr, 4)
+    assert(bits.bs_popcount(_bs_c.ptr, 4) == 1)
+    bits.bs_or(_bs_c.ptr, _bs_a.ptr, _bs_b.ptr, 4)
+    assert(bits.bs_popcount(_bs_c.ptr, 4) == 2)
+    bits.bs_xor(_bs_c.ptr, _bs_a.ptr, _bs_b.ptr, 4)
+    assert(bits.bs_popcount(_bs_c.ptr, 4) == 1)
+
+    bits.bloom_clear(_bf.ptr, 16)
+    l1 = _wr_str(_bf_key.ptr, "alpha")
+    bits.bloom_add(_bf.ptr, 16, 4, _bf_key.ptr, l1)
+    l2 = _wr_str(_bf_key.ptr, "beta")
+    bits.bloom_add(_bf.ptr, 16, 4, _bf_key.ptr, l2)
+    l3 = _wr_str(_bf_key.ptr, "gamma")
+    bits.bloom_add(_bf.ptr, 16, 4, _bf_key.ptr, l3)
+
+    assert(bits.bloom_might_contain(_bf.ptr, 16, 4, _bf_key.ptr, l3) == 1)
+    l1 = _wr_str(_bf_key.ptr, "alpha")
+    assert(bits.bloom_might_contain(_bf.ptr, 16, 4, _bf_key.ptr, l1) == 1)
+    l2 = _wr_str(_bf_key.ptr, "beta")
+    assert(bits.bloom_might_contain(_bf.ptr, 16, 4, _bf_key.ptr, l2) == 1)
+    lm = _wr_str(_bf_key.ptr, "definitely_absent_xyz_999")
+    assert(bits.bloom_might_contain(_bf.ptr, 16, 4, _bf_key.ptr, lm) == 0)
+}

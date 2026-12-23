@@ -1,0 +1,460 @@
+//! STRATA Standard Library: sort
+//! Zero-libc, @no_alloc sorting, searching, and order-statistics algorithms (i64 & f64):
+//! - IntroSort (median-of-three quicksort + insertion cutoff + heapsort O(n log n) guard)
+//! - Insertion sort, heapsort, LSD base-256 radix sort (signed & unsigned i64)
+//! - Binary search, lower_bound, upper_bound (i64 & f64)
+//! - Quickselect kth_i64, in-place unique_i64, reverse, is_sorted, median_f64
+
+# ============================================================================
+# Contiguous Slot Helpers (f64-returning callees first)
+# ============================================================================
+
+buf _radix_cnt[2048]
+
+@no_alloc
+fn _rd_f(p: i64, i: i64) -> f64 {
+    b = __mem_ld64(p + i * 8)
+    return f64_from_bits(b)
+}
+
+@no_alloc
+fn _wr_f(p: i64, i: i64, v: f64) {
+    _z = __mem_st64(p + i * 8, f64_bits(v))
+}
+
+@no_alloc
+fn _rd_i(p: i64, i: i64) -> i64 = __mem_ld64(p + i * 8)
+
+@no_alloc
+fn _wr_i(p: i64, i: i64, v: i64) {
+    _z = __mem_st64(p + i * 8, v)
+}
+
+@no_alloc
+fn _swap_i(p: i64, a: i64, b: i64) {
+    if a == b { return }
+    t = _rd_i(p, a)
+    _wr_i(p, a, _rd_i(p, b))
+    _wr_i(p, b, t)
+}
+
+@no_alloc
+fn _swap_f(p: i64, a: i64, b: i64) {
+    if a == b { return }
+    t = __mem_ld64(p + a * 8)
+    _z1 = __mem_st64(p + a * 8, __mem_ld64(p + b * 8))
+    _z2 = __mem_st64(p + b * 8, t)
+}
+
+@no_alloc
+fn _log2_floor(n: i64) -> i64 {
+    d = 0
+    x = n
+    loop x > 1 {
+        x = x >> 1
+        d += 1
+    }
+    return d
+}
+
+# ============================================================================
+# i64 Sorting: Insertion, Heapsort, IntroSort, Radix Sort
+# ============================================================================
+
+@no_alloc
+fn is_sorted_i64(p: i64, n: i64) -> i64 {
+    for i in 1..n {
+        if _rd_i(p, i) < _rd_i(p, i - 1) { return 0 }
+    }
+    return 1
+}
+
+@no_alloc
+fn reverse_i64(p: i64, n: i64) {
+    lo = 0; hi = n - 1
+    loop lo < hi {
+        _swap_i(p, lo, hi)
+        lo += 1; hi -= 1
+    }
+}
+
+@no_alloc
+fn insertion_i64(p: i64, lo: i64, hi: i64) {
+    i = lo + 1
+    loop i < hi {
+        key = _rd_i(p, i)
+        j = i - 1
+        loop j >= lo {
+            if _rd_i(p, j) <= key { break }
+            _wr_i(p, j + 1, _rd_i(p, j))
+            j -= 1
+        }
+        _wr_i(p, j + 1, key)
+        i += 1
+    }
+}
+
+@no_alloc
+fn _sift_down_i(p: i64, base: i64, root: i64, n: i64) {
+    r = root
+    loop 1 == 1 {
+        c = r * 2 + 1
+        if c >= n { return }
+        if c + 1 < n {
+            if _rd_i(p, base + c + 1) > _rd_i(p, base + c) { c += 1 }
+        }
+        if _rd_i(p, base + r) >= _rd_i(p, base + c) { return }
+        _swap_i(p, base + r, base + c)
+        r = c
+    }
+}
+
+@no_alloc
+fn heapsort_range_i64(p: i64, lo: i64, hi: i64) {
+    n = hi - lo
+    if n <= 1 { return }
+    i = n / 2 - 1
+    loop i >= 0 {
+        _sift_down_i(p, lo, i, n)
+        i -= 1
+    }
+    end = n - 1
+    loop end > 0 {
+        _swap_i(p, lo, lo + end)
+        _sift_down_i(p, lo, 0, end)
+        end -= 1
+    }
+}
+
+@no_alloc
+fn heapsort_i64(p: i64, n: i64) {
+    heapsort_range_i64(p, 0, n)
+}
+
+@no_alloc
+fn _med3_i(p: i64, a: i64, b: i64, c: i64) -> i64 {
+    va = _rd_i(p, a); vb = _rd_i(p, b); vc = _rd_i(p, c)
+    if va < vb {
+        if vb < vc { return vb }
+        if va < vc { return vc }
+        return va
+    }
+    if va < vc { return va }
+    if vb < vc { return vc }
+    return vb
+}
+
+@no_alloc
+fn _intro_i64(p: i64, lo: i64, hi: i64, depth: i64) {
+    l = lo; h = hi; d = depth
+    loop h - l > 24 {
+        if d <= 0 {
+            heapsort_range_i64(p, l, h)
+            return
+        }
+        d -= 1
+        mid = l + ((h - l) >> 1)
+        piv = _med3_i(p, l, mid, h - 1)
+        i = l
+        j = h - 1
+        loop 1 == 1 {
+            loop _rd_i(p, i) < piv { i += 1 }
+            loop _rd_i(p, j) > piv { j -= 1 }
+            if i >= j { break }
+            _swap_i(p, i, j)
+            i += 1
+            j -= 1
+        }
+        if (j + 1 - l) < (h - (j + 1)) {
+            _intro_i64(p, l, j + 1, d)
+            l = j + 1
+        } else {
+            _intro_i64(p, j + 1, h, d)
+            h = j + 1
+        }
+    }
+    insertion_i64(p, l, h)
+}
+
+@no_alloc
+fn sort_i64(p: i64, n: i64) {
+    if n <= 1 { return }
+    _intro_i64(p, 0, n, 2 * _log2_floor(n))
+}
+
+/// LSD base-256 radix sort for signed i64 arrays using caller scratch buffer (`n` i64s).
+/// Returns 0 on success.
+@no_alloc
+fn radix_sort_i64(p: i64, n: i64, scratch_p: i64) -> i64 {
+    if n <= 1 { return 0 }
+    sign_flip = 1 << 63
+    src = p
+    dst = scratch_p
+    for pass in 0..8 {
+        for b in 0..256 { _wr_i(_radix_cnt.ptr, b, 0) }
+        sh = pass * 8
+        for i in 0..n {
+            v = _rd_i(src, i) ^ sign_flip
+            bucket = (v >> sh) & 255
+            _wr_i(_radix_cnt.ptr, bucket, _rd_i(_radix_cnt.ptr, bucket) + 1)
+        }
+        sum = 0
+        for b in 0..256 {
+            c = _rd_i(_radix_cnt.ptr, b)
+            _wr_i(_radix_cnt.ptr, b, sum)
+            sum += c
+        }
+        for i in 0..n {
+            orig = _rd_i(src, i)
+            bucket = ((orig ^ sign_flip) >> sh) & 255
+            pos = _rd_i(_radix_cnt.ptr, bucket)
+            _wr_i(dst, pos, orig)
+            _wr_i(_radix_cnt.ptr, bucket, pos + 1)
+        }
+        tmp = src; src = dst; dst = tmp
+    }
+    # 8 passes = even swaps, so final data is back in `p`
+    return 0
+}
+
+# ============================================================================
+# i64 Searching, Deduplication & Quickselect
+# ============================================================================
+
+@no_alloc
+fn lower_bound_i64(p: i64, n: i64, target: i64) -> i64 {
+    lo = 0; hi = n
+    loop lo < hi {
+        mid = lo + ((hi - lo) >> 1)
+        if _rd_i(p, mid) < target { lo = mid + 1 }
+        else { hi = mid }
+    }
+    return lo
+}
+
+@no_alloc
+fn upper_bound_i64(p: i64, n: i64, target: i64) -> i64 {
+    lo = 0; hi = n
+    loop lo < hi {
+        mid = lo + ((hi - lo) >> 1)
+        if _rd_i(p, mid) <= target { lo = mid + 1 }
+        else { hi = mid }
+    }
+    return lo
+}
+
+@no_alloc
+fn bsearch_i64(p: i64, n: i64, target: i64) -> i64 {
+    idx = lower_bound_i64(p, n, target)
+    if idx < n and _rd_i(p, idx) == target { return idx }
+    return -1
+}
+
+/// Removes adjacent duplicates from a sorted i64 array in place; returns new length.
+@no_alloc
+fn unique_i64(p: i64, n: i64) -> i64 {
+    if n <= 1 { return n }
+    w = 1
+    for i in 1..n {
+        v = _rd_i(p, i)
+        if v != _rd_i(p, w - 1) {
+            _wr_i(p, w, v)
+            w += 1
+        }
+    }
+    return w
+}
+
+/// Selects the k-th smallest element (0-based) in place using Quickselect.
+@no_alloc
+fn kth_i64(p: i64, n: i64, k: i64) -> i64 {
+    if n <= 0 { return 0 }
+    kk = k
+    if kk < 0 { kk = 0 }
+    if kk >= n { kk = n - 1 }
+    lo = 0; hi = n - 1
+    loop lo < hi {
+        mid = lo + ((hi - lo) >> 1)
+        piv = _med3_i(p, lo, mid, hi)
+        i = lo; j = hi
+        loop i <= j {
+            loop _rd_i(p, i) < piv { i += 1 }
+            loop _rd_i(p, j) > piv { j -= 1 }
+            if i <= j {
+                _swap_i(p, i, j)
+                i += 1; j -= 1
+            }
+        }
+        if kk <= j { hi = j }
+        else if kk >= i { lo = i }
+        else { return _rd_i(p, kk) }
+    }
+    return _rd_i(p, kk)
+}
+
+/// Indirect index sort: fills `idx_p[0..n)` with indices such that `vals_p[idx_p[i]]` is ascending.
+@no_alloc
+fn argsort_i64(vals_p: i64, idx_p: i64, n: i64) {
+    for i in 0..n { _wr_i(idx_p, i, i) }
+    i = 1
+    loop i < n {
+        cur = _rd_i(idx_p, i)
+        cv = _rd_i(vals_p, cur)
+        j = i - 1
+        loop j >= 0 {
+            if _rd_i(vals_p, _rd_i(idx_p, j)) <= cv { break }
+            _wr_i(idx_p, j + 1, _rd_i(idx_p, j))
+            j -= 1
+        }
+        _wr_i(idx_p, j + 1, cur)
+        i += 1
+    }
+}
+
+# ============================================================================
+# f64 Sorting, Binary Search & Median
+# ============================================================================
+
+@no_alloc
+fn is_sorted_f64(p: i64, n: i64) -> i64 {
+    for i in 1..n {
+        if _rd_f(p, i) < _rd_f(p, i - 1) { return 0 }
+    }
+    return 1
+}
+
+@no_alloc
+fn reverse_f64(p: i64, n: i64) {
+    lo = 0; hi = n - 1
+    loop lo < hi {
+        _swap_f(p, lo, hi)
+        lo += 1; hi -= 1
+    }
+}
+
+@no_alloc
+fn insertion_f64(p: i64, lo: i64, hi: i64) {
+    i = lo + 1
+    loop i < hi {
+        key = _rd_f(p, i)
+        j = i - 1
+        loop j >= lo {
+            if _rd_f(p, j) <= key { break }
+            _wr_f(p, j + 1, _rd_f(p, j))
+            j -= 1
+        }
+        _wr_f(p, j + 1, key)
+        i += 1
+    }
+}
+
+@no_alloc
+fn _sift_down_f(p: i64, base: i64, root: i64, n: i64) {
+    r = root
+    loop 1 == 1 {
+        c = r * 2 + 1
+        if c >= n { return }
+        if c + 1 < n {
+            if _rd_f(p, base + c + 1) > _rd_f(p, base + c) { c += 1 }
+        }
+        if _rd_f(p, base + r) >= _rd_f(p, base + c) { return }
+        _swap_f(p, base + r, base + c)
+        r = c
+    }
+}
+
+@no_alloc
+fn heapsort_range_f64(p: i64, lo: i64, hi: i64) {
+    n = hi - lo
+    if n <= 1 { return }
+    i = n / 2 - 1
+    loop i >= 0 {
+        _sift_down_f(p, lo, i, n)
+        i -= 1
+    }
+    end = n - 1
+    loop end > 0 {
+        _swap_f(p, lo, lo + end)
+        _sift_down_f(p, lo, 0, end)
+        end -= 1
+    }
+}
+
+@no_alloc
+fn _med3_f(p: i64, a: i64, b: i64, c: i64) -> f64 {
+    va = _rd_f(p, a); vb = _rd_f(p, b); vc = _rd_f(p, c)
+    if va < vb {
+        if vb < vc { return vb }
+        if va < vc { return vc }
+        return va
+    }
+    if va < vc { return va }
+    if vb < vc { return vc }
+    return vb
+}
+
+@no_alloc
+fn _intro_f64(p: i64, lo: i64, hi: i64, depth: i64) {
+    l = lo; h = hi; d = depth
+    loop h - l > 24 {
+        if d <= 0 {
+            heapsort_range_f64(p, l, h)
+            return
+        }
+        d -= 1
+        mid = l + ((h - l) >> 1)
+        piv = _med3_f(p, l, mid, h - 1)
+        i = l
+        j = h - 1
+        loop 1 == 1 {
+            loop _rd_f(p, i) < piv { i += 1 }
+            loop _rd_f(p, j) > piv { j -= 1 }
+            if i >= j { break }
+            _swap_f(p, i, j)
+            i += 1
+            j -= 1
+        }
+        if (j + 1 - l) < (h - (j + 1)) {
+            _intro_f64(p, l, j + 1, d)
+            l = j + 1
+        } else {
+            _intro_f64(p, j + 1, h, d)
+            h = j + 1
+        }
+    }
+    insertion_f64(p, l, h)
+}
+
+@no_alloc
+fn sort_f64(p: i64, n: i64) {
+    if n <= 1 { return }
+    _intro_f64(p, 0, n, 2 * _log2_floor(n))
+}
+
+@no_alloc
+fn lower_bound_f64(p: i64, n: i64, target: f64) -> i64 {
+    lo = 0; hi = n
+    loop lo < hi {
+        mid = lo + ((hi - lo) >> 1)
+        if _rd_f(p, mid) < target { lo = mid + 1 }
+        else { hi = mid }
+    }
+    return lo
+}
+
+@no_alloc
+fn bsearch_f64(p: i64, n: i64, target: f64) -> i64 {
+    idx = lower_bound_f64(p, n, target)
+    if idx < n and _rd_f(p, idx) == target { return idx }
+    return -1
+}
+
+/// Computes median of `n` f64s (sorts caller scratch buffer `work_p[0..n)` without mutating `p`).
+@no_alloc
+fn median_f64(p: i64, n: i64, work_p: i64) -> f64 {
+    if n <= 0 { return 0.0 }
+    for i in 0..n { _z = __mem_st64(work_p + i * 8, __mem_ld64(p + i * 8)) }
+    sort_f64(work_p, n)
+    if (n & 1) == 1 { return _rd_f(work_p, n / 2) }
+    return (_rd_f(work_p, n / 2 - 1) + _rd_f(work_p, n / 2)) * 0.5
+}
