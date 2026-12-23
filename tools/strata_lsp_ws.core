@@ -1,0 +1,495 @@
+//! Open-document cache, stdlib/workspace module resolver, directory walker, and
+//! built-in/attribute documentation helpers for `strata-lsp`.
+
+import std.atomic
+import std.sys
+import strata_common
+import strata_lsp_io
+import strata_lsp_sym
+
+# 8 open unsaved document slots x 65536 B = 524288 B
+buf _od_data[524288]
+buf _od_paths[4096]
+buf _od_lens[64]
+buf _od_plens[64]
+buf _od_used[64]
+
+buf _ws_root[512]
+buf _std_dir[512]
+buf _mod_path[512]
+buf _mod_buf[131072]
+buf _dir_buf[32768]
+buf _sub_dir[512]
+buf _scan_path[512]
+buf _tmp_doc[131072]
+
+var _ws_root_len: i64
+var _std_dir_len: i64
+var _mod_len: i64
+var _scan_files: i64
+var _scan_first: i64
+
+pub fn ws_root_ptr() -> i64 = sys.slice_ptr(_ws_root[0..512])
+pub fn ws_root_len() -> i64 = _ws_root_len
+pub fn std_dir_ptr() -> i64 = sys.slice_ptr(_std_dir[0..512])
+pub fn std_dir_len() -> i64 = _std_dir_len
+pub fn mod_path_ptr() -> i64 = sys.slice_ptr(_mod_path[0..512])
+pub fn mod_buf_ptr() -> i64 = sys.slice_ptr(_mod_buf[0..131072])
+pub fn mod_len() -> i64 = _mod_len
+pub fn tmp_doc_ptr() -> i64 = sys.slice_ptr(_tmp_doc[0..131072])
+
+@no_alloc
+pub fn set_ws_root(ptr: i64, n: i64) {
+    if n <= 0 or n >= 500 { return }
+    strata_lsp_io.copy_bytes(sys.slice_ptr(_ws_root[0..512]), ptr, n)
+    _ws_root[n] = 0
+    _ws_root_len = n
+    # Also probe <ws_root>/std if _std_dir not yet valid
+    _probe_std_under(sys.slice_ptr(_ws_root[0..512]), n)
+}
+
+@no_alloc
+fn _probe_std_under(base_p: i64, base_l: i64) -> i64 {
+    if base_l <= 0 or base_l + 6 >= 510 { return 0 }
+    tp = sys.slice_ptr(_sub_dir[0..512])
+    strata_lsp_io.copy_bytes(tp, base_p, base_l)
+    suf = "/std"
+    for i in 0..4 { strata_common.wr_u8(tp + base_l + i, suf[i]) }
+    strata_common.wr_u8(tp + base_l + 4, 0)
+    if sys.access(tp, 0) == 0 {
+        strata_lsp_io.copy_bytes(sys.slice_ptr(_std_dir[0..512]), tp, base_l + 4)
+        _std_dir[base_l + 4] = 0
+        _std_dir_len = base_l + 4
+        return 1
+    }
+    return 0
+}
+
+@no_alloc
+pub fn init_std_from_strata_bin(bin_p: i64, bin_l: i64) {
+    # strata_bin is typically <root>/build/strata or <root>/bin/strata
+    d1 = strata_lsp_io.dir_of_path(bin_p, bin_l, sys.slice_ptr(_scan_path[0..512]), 512)
+    if _probe_std_under(sys.slice_ptr(_scan_path[0..512]), d1) == 1 { return }
+    d2 = strata_lsp_io.dir_of_path(sys.slice_ptr(_scan_path[0..512]), d1, sys.slice_ptr(_mod_path[0..512]), 512)
+    if _probe_std_under(sys.slice_ptr(_mod_path[0..512]), d2) == 1 { return }
+    # Fallback: ./std
+    fb = "std"
+    for i in 0..3 { _std_dir[i] = fb[i] }
+    _std_dir[3] = 0
+    _std_dir_len = 3
+}
+
+@no_alloc
+fn _od_path_eq(slot: i64, path_p: i64, path_l: i64) -> i64 {
+    if atomic.load(sys.slice_ptr(_od_used[0..64]) + slot * 8) == 0 { return 0 }
+    if atomic.load(sys.slice_ptr(_od_plens[0..64]) + slot * 8) != path_l { return 0 }
+    return strata_lsp_io.span_eq_span(sys.slice_ptr(_od_paths[0..4096]), slot * 512, slot * 512 + path_l, path_p, 0, path_l)
+}
+
+@no_alloc
+pub fn doc_put(path_p: i64, path_l: i64, src_p: i64, src_l: i64) -> i64 {
+    if path_l <= 0 or path_l >= 510 { return -1 }
+    slot = -1
+    for i in 0..8 {
+        if _od_path_eq(i, path_p, path_l) == 1 { slot = i; break }
+    }
+    if slot < 0 {
+        for i in 0..8 {
+            if atomic.load(sys.slice_ptr(_od_used[0..64]) + i * 8) == 0 { slot = i; break }
+        }
+    }
+    if slot < 0 { slot = 0 }
+    n = src_l
+    if n > 65530 { n = 65530 }
+    if n < 0 { n = 0 }
+    strata_lsp_io.copy_bytes(sys.slice_ptr(_od_paths[0..4096]) + slot * 512, path_p, path_l)
+    strata_common.wr_u8(sys.slice_ptr(_od_paths[0..4096]) + slot * 512 + path_l, 0)
+    if n > 0 {
+        strata_lsp_io.copy_bytes(sys.slice_ptr(_od_data[0..524288]) + slot * 65536, src_p, n)
+    }
+    strata_common.wr_u8(sys.slice_ptr(_od_data[0..524288]) + slot * 65536 + n, 0)
+    atomic.store(sys.slice_ptr(_od_plens[0..64]) + slot * 8, path_l)
+    atomic.store(sys.slice_ptr(_od_lens[0..64]) + slot * 8, n)
+    atomic.store(sys.slice_ptr(_od_used[0..64]) + slot * 8, 1)
+    return slot
+}
+
+@no_alloc
+pub fn doc_close(path_p: i64, path_l: i64) {
+    for i in 0..8 {
+        if _od_path_eq(i, path_p, path_l) == 1 {
+            atomic.store(sys.slice_ptr(_od_used[0..64]) + i * 8, 0)
+            atomic.store(sys.slice_ptr(_od_lens[0..64]) + i * 8, 0)
+            return
+        }
+    }
+}
+
+@no_alloc
+pub fn read_file_to(path_p: i64, dst_p: i64, cap: i64) -> i64 {
+    fd = sys.open(path_p, 0, 0)
+    if fd < 0 { return -1 }
+    got = 0
+    loop got < cap - 2 {
+        r = sys.read(fd, dst_p + got, cap - 2 - got)
+        if r <= 0 { break }
+        got += r
+    }
+    sys.close(fd)
+    strata_common.wr_u8(dst_p + got, 0)
+    return got
+}
+
+@no_alloc
+pub fn doc_get(path_p: i64, path_l: i64) -> i64 {
+    # Returns pointer to active document bytes (cache first, else reads disk into _tmp_doc), sets _mod_len.
+    for i in 0..8 {
+        if _od_path_eq(i, path_p, path_l) == 1 {
+            _mod_len = atomic.load(sys.slice_ptr(_od_lens[0..64]) + i * 8)
+            return sys.slice_ptr(_od_data[0..524288]) + i * 65536
+        }
+    }
+    n = read_file_to(path_p, sys.slice_ptr(_tmp_doc[0..131072]), 131072)
+    if n < 0 { _mod_len = 0; return 0 }
+    _mod_len = n
+    return sys.slice_ptr(_tmp_doc[0..131072])
+}
+
+@no_alloc
+fn _join_mod_file(dir_p: i64, dir_l: i64, name_p: i64, name_l: i64) -> i64 {
+    if dir_l <= 0 or dir_l + name_l + 7 >= 510 { return 0 }
+    mp = sys.slice_ptr(_mod_path[0..512])
+    strata_lsp_io.copy_bytes(mp, dir_p, dir_l)
+    strata_common.wr_u8(mp + dir_l, 47)
+    strata_lsp_io.copy_bytes(mp + dir_l + 1, name_p, name_l)
+    ext = ".core"
+    for i in 0..5 { strata_common.wr_u8(mp + dir_l + 1 + name_l + i, ext[i]) }
+    strata_common.wr_u8(mp + dir_l + 6 + name_l, 0)
+    if sys.access(mp, 0) == 0 { return dir_l + 6 + name_l }
+    return 0
+}
+
+@no_alloc
+pub fn resolve_module(doc_path_p: i64, doc_path_l: i64, mod_p: i64, mod_l: i64) -> i64 {
+    # Resolves `std.<mod>` or `<mod>` into _mod_path, returning its length (0 if missing).
+    if mod_l <= 0 { return 0 }
+    # Try <std_dir>/<mod>.core first (covers `import std.<mod>` alias `<mod>`)
+    n = _join_mod_file(sys.slice_ptr(_std_dir[0..512]), _std_dir_len, mod_p, mod_l)
+    if n > 0 { return n }
+    # Try same directory as active file
+    dl = strata_lsp_io.dir_of_path(doc_path_p, doc_path_l, sys.slice_ptr(_sub_dir[0..512]), 512)
+    n = _join_mod_file(sys.slice_ptr(_sub_dir[0..512]), dl, mod_p, mod_l)
+    if n > 0 { return n }
+    # Try <ws_root>/<mod>.core
+    if _ws_root_len > 0 {
+        n = _join_mod_file(sys.slice_ptr(_ws_root[0..512]), _ws_root_len, mod_p, mod_l)
+        if n > 0 { return n }
+    }
+    return 0
+}
+
+@no_alloc
+pub fn load_module(path_p: i64) -> i64 {
+    n = read_file_to(path_p, sys.slice_ptr(_mod_buf[0..131072]), 131072)
+    if n < 0 { _mod_len = 0; return -1 }
+    _mod_len = n
+    return n
+}
+
+@no_alloc
+fn _read_rd_u16(addr: i64) -> i64 {
+    return strata_common.rd_u8(addr) | (strata_common.rd_u8(addr + 1) << 8)
+}
+
+@no_alloc
+fn _read_mod_brief(path_p: i64, dst_p: i64, cap: i64) -> i64 {
+    n = read_file_to(path_p, sys.slice_ptr(_mod_buf[0..131072]), 1024)
+    if n <= 0 { return 0 }
+    # Extract first //! line (if present)
+    i = 0
+    out = 0
+    loop i + 3 < n {
+        if strata_lsp_io.span_eq(sys.slice_ptr(_mod_buf[0..131072]), i, i + 3, "//!") == 1 {
+            p = i + 3
+            if p < n and strata_common.rd_u8(sys.slice_ptr(_mod_buf[0..131072]) + p) == 32 { p += 1 }
+            loop p < n and out < cap - 2 {
+                c = strata_common.rd_u8(sys.slice_ptr(_mod_buf[0..131072]) + p)
+                if c == 10 or c == 13 { break }
+                strata_common.wr_u8(dst_p + out, c)
+                out += 1
+                p += 1
+            }
+            return out
+        }
+        loop i < n and strata_common.rd_u8(sys.slice_ptr(_mod_buf[0..131072]) + i) != 10 { i += 1 }
+        i += 1
+    }
+    return 0
+}
+
+@no_alloc
+pub fn emit_std_module_completions(pfx_p: i64, pfx_l: i64, first_in: i64) -> i64 {
+    first = first_in
+    fd = sys.open(sys.slice_ptr(_std_dir[0..512]), 65536, 0)
+    if fd < 0 { return first }
+    db = sys.slice_ptr(_dir_buf[0..32768])
+    loop 1 == 1 {
+        nr = sys.getdents64(fd, db, 32000)
+        if nr <= 0 { break }
+        off = 0
+        loop off < nr {
+            reclen = _read_rd_u16(db + off + 16)
+            if reclen <= 0 { break }
+            nm = db + off + 19
+            nl = strata_common.cstr_len(nm)
+            if nl > 5 and strata_common.cstr_ends_with(nm, ".core") == 1 {
+                bl = nl - 5
+                if strata_lsp_io.span_starts_ci(nm, 0, bl, pfx_p, pfx_l) == 1 {
+                    # Build <std_dir>/<name>
+                    fp = sys.slice_ptr(_mod_path[0..512])
+                    strata_lsp_io.copy_bytes(fp, sys.slice_ptr(_std_dir[0..512]), _std_dir_len)
+                    strata_common.wr_u8(fp + _std_dir_len, 47)
+                    strata_lsp_io.copy_bytes(fp + _std_dir_len + 1, nm, nl)
+                    strata_common.wr_u8(fp + _std_dir_len + 1 + nl, 0)
+                    blen = _read_mod_brief(fp, sys.slice_ptr(_scan_path[0..512]), 200)
+                    if first == 0 { strata_lsp_io.o_ch(44) }
+                    first = 0
+                    strata_lsp_io.o_str("{\"label\":\"")
+                    strata_lsp_io.o_span_esc(nm, 0, bl)
+                    strata_lsp_io.o_str("\",\"kind\":9,\"detail\":\"std.")
+                    strata_lsp_io.o_span_esc(nm, 0, bl)
+                    strata_lsp_io.o_str("\"")
+                    if blen > 0 {
+                        strata_lsp_io.o_str(",\"documentation\":\"")
+                        strata_lsp_io.o_span_esc(sys.slice_ptr(_scan_path[0..512]), 0, blen)
+                        strata_lsp_io.o_str("\"")
+                    }
+                    strata_lsp_io.o_ch(125)
+                }
+            }
+            off += reclen
+        }
+    }
+    sys.close(fd)
+    return first
+}
+
+@no_alloc
+fn _skip_dir_name(nm: i64, nl: i64) -> i64 {
+    if nl == 1 and strata_common.rd_u8(nm) == 46 { return 1 }
+    if nl == 2 and strata_common.rd_u8(nm) == 46 and strata_common.rd_u8(nm + 1) == 46 { return 1 }
+    if strata_lsp_io.span_eq(nm, 0, nl, ".git") == 1 or strata_lsp_io.span_eq(nm, 0, nl, "build") == 1 or strata_lsp_io.span_eq(nm, 0, nl, "bin") == 1 or strata_lsp_io.span_eq(nm, 0, nl, "node_modules") == 1 or strata_lsp_io.span_eq(nm, 0, nl, ".cache") == 1 { return 1 }
+    return 0
+}
+
+@no_alloc
+fn _walk_dir_action(dir_p: i64, dir_l: i64, depth: i64, mode: i64, q_p: i64, q_l: i64, skip_p: i64, skip_l: i64) {
+    # mode: 0 = workspace/symbol, 1 = references
+    if depth > 3 or _scan_files >= 300 or strata_lsp_io.o_len() >= 240000 { return }
+    fd = sys.open(dir_p, 65536, 0)
+    if fd < 0 { return }
+    db = sys.slice_ptr(_dir_buf[0..32768])
+    tot = 0
+    loop tot < 30000 {
+        nr = sys.getdents64(fd, db + tot, 32000 - tot)
+        if nr <= 0 { break }
+        tot += nr
+    }
+    sys.close(fd)
+    if tot <= 0 { return }
+    off = 0
+    loop off < tot and _scan_files < 300 and strata_lsp_io.o_len() < 240000 {
+        reclen = _read_rd_u16(db + off + 16)
+        if reclen <= 0 { break }
+        dtype = strata_common.rd_u8(db + off + 18)
+        nm = db + off + 19
+        nl = strata_common.cstr_len(nm)
+        if _skip_dir_name(nm, nl) == 0 and dir_l + nl + 2 < 508 {
+            if (dtype == 8 or dtype == 0) and nl > 5 and strata_common.cstr_ends_with(nm, ".core") == 1 {
+                fp = sys.slice_ptr(_scan_path[0..512])
+                strata_lsp_io.copy_bytes(fp, dir_p, dir_l)
+                strata_common.wr_u8(fp + dir_l, 47)
+                strata_lsp_io.copy_bytes(fp + dir_l + 1, nm, nl)
+                strata_common.wr_u8(fp + dir_l + 1 + nl, 0)
+                fl = dir_l + 1 + nl
+                if mode == 1 and skip_l > 0 and strata_lsp_io.span_eq_span(fp, 0, fl, skip_p, 0, skip_l) == 1 {
+                    # Already scanned from active in-memory doc
+                } else {
+                    bl = read_file_to(fp, sys.slice_ptr(_mod_buf[0..131072]), 131072)
+                    if bl > 0 {
+                        _scan_files += 1
+                        if mode == 0 {
+                            _scan_first = strata_lsp_sym.emit_ws_symbols_in_buf(sys.slice_ptr(_mod_buf[0..131072]), bl, fp, fl, q_p, q_l, _scan_first)
+                        } else {
+                            _scan_first = strata_lsp_sym.emit_sym_hits(sys.slice_ptr(_mod_buf[0..131072]), bl, q_p, q_l, 1, fp, fl, 0, 0, _scan_first)
+                        }
+                    }
+                }
+            }
+        }
+        off += reclen
+    }
+}
+
+@no_alloc
+pub fn emit_workspace_symbols(q_p: i64, q_l: i64) {
+    strata_lsp_io.o_str("[")
+    _scan_files = 0
+    _scan_first = 1
+    if _ws_root_len > 0 {
+        _walk_dir_action(sys.slice_ptr(_ws_root[0..512]), _ws_root_len, 0, 0, q_p, q_l, 0, 0)
+        # Also scan common source dirs: <root>/std, <root>/tools, <root>/examples, <root>/src
+        for k in 0..4 {
+            sub = "std"
+            if k == 1 { sub = "tools" }
+            else if k == 2 { sub = "examples" }
+            else if k == 3 { sub = "src" }
+            if _ws_root_len + sub.len + 2 < 508 {
+                tp = sys.slice_ptr(_sub_dir[0..512])
+                strata_lsp_io.copy_bytes(tp, sys.slice_ptr(_ws_root[0..512]), _ws_root_len)
+                strata_common.wr_u8(tp + _ws_root_len, 47)
+                for j in 0..sub.len { strata_common.wr_u8(tp + _ws_root_len + 1 + j, sub[j]) }
+                strata_common.wr_u8(tp + _ws_root_len + 1 + sub.len, 0)
+                _walk_dir_action(tp, _ws_root_len + 1 + sub.len, 1, 0, q_p, q_l, 0, 0)
+            }
+        }
+    } else if _std_dir_len > 0 {
+        _walk_dir_action(sys.slice_ptr(_std_dir[0..512]), _std_dir_len, 0, 0, q_p, q_l, 0, 0)
+    }
+    strata_lsp_io.o_str("]")
+}
+
+@no_alloc
+pub fn emit_workspace_refs(doc_path_p: i64, doc_path_l: i64, active_p: i64, active_l: i64, sym_p: i64, sym_l: i64) {
+    strata_lsp_io.o_str("[")
+    _scan_files = 0
+    _scan_first = strata_lsp_sym.emit_sym_hits(active_p, active_l, sym_p, sym_l, 1, doc_path_p, doc_path_l, 0, 0, 1)
+    dl = strata_lsp_io.dir_of_path(doc_path_p, doc_path_l, sys.slice_ptr(_sub_dir[0..512]), 512)
+    _walk_dir_action(sys.slice_ptr(_sub_dir[0..512]), dl, 0, 1, sym_p, sym_l, doc_path_p, doc_path_l)
+    if _ws_root_len > 0 {
+        _walk_dir_action(sys.slice_ptr(_ws_root[0..512]), _ws_root_len, 0, 1, sym_p, sym_l, doc_path_p, doc_path_l)
+    }
+    strata_lsp_io.o_str("]")
+}
+
+@no_alloc
+fn _emit_comp_item(first_in: i64, label: []u8, kind: i64, detail: []u8, doc: []u8) -> i64 {
+    if first_in == 0 { strata_lsp_io.o_ch(44) }
+    strata_lsp_io.o_str("{\"label\":\"")
+    strata_lsp_io.o_str_esc(label)
+    strata_lsp_io.o_str("\",\"kind\":")
+    strata_lsp_io.o_int(kind)
+    strata_lsp_io.o_str(",\"detail\":\"")
+    strata_lsp_io.o_str_esc(detail)
+    strata_lsp_io.o_str("\",\"documentation\":\"")
+    strata_lsp_io.o_str_esc(doc)
+    strata_lsp_io.o_str("\"}")
+    return 0
+}
+
+@no_alloc
+pub fn emit_attr_completions(first_in: i64) -> i64 {
+    f = first_in
+    f = _emit_comp_item(f, "no_alloc", 14, "@no_alloc", "Forbids table/buf arena allocations (transitive)")
+    f = _emit_comp_item(f, "no_io", 14, "@no_io", "Forbids print, file_*, sockets, and sleep_ms (transitive)")
+    f = _emit_comp_item(f, "no_syscall", 14, "@no_syscall", "Forbids all OS syscalls (transitive)")
+    f = _emit_comp_item(f, "pure", 14, "@pure", "Enforces @no_syscall + @no_alloc + no global mutation")
+    f = _emit_comp_item(f, "no_recurse", 14, "@no_recurse", "Forbids recursion for static --stack-budget proof")
+    f = _emit_comp_item(f, "must_close", 14, "@must_close", "Requires handle disposal before leaving scope")
+    f = _emit_comp_item(f, "layout(SoA)", 14, "@layout(SoA)", "Struct-of-Arrays table layout (default, AVX2-eligible)")
+    f = _emit_comp_item(f, "layout(AoS)", 14, "@layout(AoS)", "Array-of-Structs table layout")
+    f = _emit_comp_item(f, "target(linux)", 14, "@target(linux)", "Compile declaration only on Linux")
+    f = _emit_comp_item(f, "target(windows)", 14, "@target(windows)", "Compile declaration only on Windows")
+    f = _emit_comp_item(f, "arch(x86_64)", 14, "@arch(x86_64)", "Gate inline core1 assembly block")
+    f = _emit_comp_item(f, "mutate(100)", 14, "@mutate(N)", "Minimum mutation score contract (0 B in prod)")
+    f = _emit_comp_item(f, "tag", 14, "@tag(\"name\")", "Test filter tag for --tag / --exclude-tag")
+    f = _emit_comp_item(f, "skip", 14, "@skip(\"reason\")", "Skip test with reason")
+    return f
+}
+
+@no_alloc
+pub fn emit_kw_builtin_completions(first_in: i64) -> i64 {
+    f = first_in
+    f = _emit_comp_item(f, "fn", 14, "keyword", "Declare a function")
+    f = _emit_comp_item(f, "pub fn", 14, "keyword", "Export a function from this module")
+    f = _emit_comp_item(f, "struct", 14, "keyword", "SROA value aggregate (single-line or multi-line)")
+    f = _emit_comp_item(f, "enum", 14, "keyword", "Tagged integer enum")
+    f = _emit_comp_item(f, "type", 14, "keyword", "Zero-cost nominal handle type (type Name = i64)")
+    f = _emit_comp_item(f, "table", 14, "keyword", "Deterministic mmap SoA/AoS arena table")
+    f = _emit_comp_item(f, "buf", 14, "keyword", "Zero-initialized contiguous byte buffer")
+    f = _emit_comp_item(f, "scope", 14, "keyword", "Deterministic LIFO arena rewind scope")
+    f = _emit_comp_item(f, "defer", 14, "keyword", "LIFO cleanup on block/function exit")
+    f = _emit_comp_item(f, "match", 14, "keyword", "Pattern match (case v { ... }, no =>)")
+    f = _emit_comp_item(f, "when", 14, "keyword", "Multi-branch conditional expression")
+    f = _emit_comp_item(f, "guard", 14, "keyword", "Early-exit guard cond else { ... }")
+    f = _emit_comp_item(f, "import", 14, "keyword", "Import std.<mod> or local module")
+    f = _emit_comp_item(f, "print", 3, "print(x)", "Write value or \"{expr}\" interpolation + newline")
+    f = _emit_comp_item(f, "fmt", 3, "fmt(dst, cap, \"...\") -> i64", "Zero-heap formatted write into buffer")
+    f = _emit_comp_item(f, "exit", 3, "exit(code: i64)", "Terminate process with exit code")
+    f = _emit_comp_item(f, "slice_from_raw", 3, "slice_from_raw(ptr: i64, len: i64) -> []u8", "Construct non-owning slice view")
+    f = _emit_comp_item(f, "unwrap_or", 3, "unwrap_or(r, fallback)", "Unwrap Result/Option with lazy fallback")
+    f = _emit_comp_item(f, "unwrap_err", 3, "unwrap_err(r)", "Extract Err value from Result")
+    f = _emit_comp_item(f, "expect", 3, "expect(r, \"msg\")", "Unwrap Result/Option or stderr + exit 101")
+    f = _emit_comp_item(f, "assert", 3, "assert(cond)", "Assertion inside test/gui_test")
+    f = _emit_comp_item(f, "file_open", 3, "file_open(path, mode) -> i64", "Open file (r/w/a/wx); <0 on error")
+    f = _emit_comp_item(f, "file_read", 3, "file_read(fd, buf, max) -> i64", "Read up to max bytes into buf")
+    f = _emit_comp_item(f, "file_write", 3, "file_write(fd, str)", "Write slice to descriptor")
+    f = _emit_comp_item(f, "file_close", 3, "file_close(fd)", "Close file descriptor")
+    f = _emit_comp_item(f, "i64", 7, "type", "Signed 64-bit integer")
+    f = _emit_comp_item(f, "f64", 7, "type", "IEEE-754 binary64 floating point")
+    f = _emit_comp_item(f, "u8", 7, "type", "Unsigned 8-bit byte")
+    f = _emit_comp_item(f, "bool", 7, "type", "Boolean (i64 0/1)")
+    f = _emit_comp_item(f, "[]u8", 7, "type", "Fat byte slice (ptr, len)")
+    f = _emit_comp_item(f, "Option", 7, "Option<T>", "Some(v) | None in (rax, rdx)")
+    f = _emit_comp_item(f, "Result", 7, "Result<T, E>", "Ok(v) | Err(e) in (rax, rdx)")
+    return f
+}
+
+@no_alloc
+pub fn emit_builtin_hover(name_p: i64, name_l: i64) -> i64 {
+    # Emits markdown hover body (without outer JSON) and returns 1 if matched.
+    if strata_lsp_io.span_eq(name_p, 0, name_l, "print") == 1 {
+        strata_lsp_io.o_str("**`print(x)`** / **`print(\"...{expr}...\")`**\\n\\nWrites value or interpolated UTF-8 text plus `\\n` to stdout.")
+        return 1
+    } else if strata_lsp_io.span_eq(name_p, 0, name_l, "fmt") == 1 {
+        strata_lsp_io.o_str("**`fmt(dst, cap, \"...{expr}...\") -> i64`**\\n\\nZero-heap formatted write into caller buffer `dst`; returns bytes written.")
+        return 1
+    } else if strata_lsp_io.span_eq(name_p, 0, name_l, "exit") == 1 {
+        strata_lsp_io.o_str("**`exit(code: i64)`**\\n\\nTerminates the process (`exit_group` / `ExitProcess`).")
+        return 1
+    } else if strata_lsp_io.span_eq(name_p, 0, name_l, "slice_from_raw") == 1 {
+        strata_lsp_io.o_str("**`slice_from_raw(ptr: i64, len: i64) -> []u8`**\\n\\nCreates a non-owning byte slice view; negative `len` clamps to `0`.")
+        return 1
+    } else if strata_lsp_io.span_eq(name_p, 0, name_l, "unwrap_or") == 1 {
+        strata_lsp_io.o_str("**`unwrap_or(r, fallback)`**\\n\\nReturns inner value of `Ok`/`Some`, else evaluates `fallback`.")
+        return 1
+    } else if strata_lsp_io.span_eq(name_p, 0, name_l, "expect") == 1 {
+        strata_lsp_io.o_str("**`expect(r, \"msg\")`**\\n\\nUnwraps `Result`/`Option` or prints `msg` to stderr and exits `101`.")
+        return 1
+    } else if strata_lsp_io.span_eq(name_p, 0, name_l, "unwrap_err") == 1 {
+        strata_lsp_io.o_str("**`unwrap_err(r)`**\\n\\nExtracts error value from `Result<T, E>`.")
+        return 1
+    } else if strata_lsp_io.span_eq(name_p, 0, name_l, "@no_alloc") == 1 {
+        strata_lsp_io.o_str("**`@no_alloc`**\\n\\nContract: forbids `table`/`buf` arena allocations directly or transitively.")
+        return 1
+    } else if strata_lsp_io.span_eq(name_p, 0, name_l, "@pure") == 1 {
+        strata_lsp_io.o_str("**`@pure`**\\n\\nContract: enforces `@no_syscall` + `@no_alloc` + no global mutation.")
+        return 1
+    } else if strata_lsp_io.span_eq(name_p, 0, name_l, "@no_io") == 1 {
+        strata_lsp_io.o_str("**`@no_io`**\\n\\nContract: forbids `print`, file/path syscalls, sockets, and `sleep_ms`.")
+        return 1
+    } else if strata_lsp_io.span_eq(name_p, 0, name_l, "@no_syscall") == 1 {
+        strata_lsp_io.o_str("**`@no_syscall`**\\n\\nContract: forbids all OS syscalls (transitive).")
+        return 1
+    } else if strata_lsp_io.span_eq(name_p, 0, name_l, "@must_close") == 1 {
+        strata_lsp_io.o_str("**`@must_close`**\\n\\nResource contract: returned handle must be passed to its close/destroy function before leaving scope.")
+        return 1
+    } else if strata_lsp_io.span_eq(name_p, 0, name_l, "@no_recurse") == 1 {
+        strata_lsp_io.o_str("**`@no_recurse`**\\n\\nForbids direct/indirect recursion so `--stack-budget` proves a static upper bound.")
+        return 1
+    } else if strata_lsp_io.span_eq(name_p, 0, name_l, "scope") == 1 {
+        strata_lsp_io.o_str("**`scope arena { ... }`**\\n\\nSaves arena cursor on entry and rewinds deterministically (LIFO) on exit, `return`, `break`, `continue`, and `?`.")
+        return 1
+    }
+    return 0
+}

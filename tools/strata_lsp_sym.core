@@ -1,0 +1,776 @@
+//! Pure-STRATA declaration scanner, symbol/completion/hover/definition/reference/rename/
+//! signatureHelp/folding/highlight/semanticTokens/formatter engine for `strata-lsp`.
+
+import std.sys
+import strata_common
+import strata_lsp_io
+
+# Shared scratch buffers (avoids dynamic allocation)
+buf _sym_q[128]
+buf _sym_n[128]
+buf _doc_acc[2048]
+buf _sig_acc[512]
+buf _fld_stack[2048]
+buf _fld_kind[512]
+
+var _decl_line: i64
+var _decl_col: i64
+var _decl_end_col: i64
+var _decl_kind: i64
+var _sig_len: i64
+var _doc_len: i64
+var _w_qual_len: i64
+var _w_name_len: i64
+var _w_start_col: i64
+var _w_end_col: i64
+var _w_is_attr: i64
+var _w_is_import: i64
+var _call_arg_idx: i64
+
+pub fn decl_line() -> i64 = _decl_line
+pub fn decl_col() -> i64 = _decl_col
+pub fn decl_end_col() -> i64 = _decl_end_col
+pub fn decl_kind() -> i64 = _decl_kind
+pub fn sig_ptr() -> i64 = sys.slice_ptr(_sig_acc[0..512])
+pub fn sig_len() -> i64 = _sig_len
+pub fn doc_ptr() -> i64 = sys.slice_ptr(_doc_acc[0..2048])
+pub fn doc_len() -> i64 = _doc_len
+pub fn w_qual_ptr() -> i64 = sys.slice_ptr(_sym_q[0..128])
+pub fn w_qual_len() -> i64 = _w_qual_len
+pub fn w_name_ptr() -> i64 = sys.slice_ptr(_sym_n[0..128])
+pub fn w_name_len() -> i64 = _w_name_len
+pub fn w_start_col() -> i64 = _w_start_col
+pub fn w_end_col() -> i64 = _w_end_col
+pub fn w_is_attr() -> i64 = _w_is_attr
+pub fn w_is_import() -> i64 = _w_is_import
+pub fn call_arg_idx() -> i64 = _call_arg_idx
+
+@no_alloc
+fn _line_end(doc: i64, dlen: i64, ls: i64) -> i64 {
+    i = ls
+    loop i < dlen {
+        c = strata_common.rd_u8(doc + i)
+        if c == 10 { break }
+        i += 1
+    }
+    if i > ls and strata_common.rd_u8(doc + i - 1) == 13 { return i - 1 }
+    return i
+}
+
+@no_alloc
+fn _skip_ws(doc: i64, p: i64, le: i64) -> i64 {
+    i = p
+    loop i < le {
+        c = strata_common.rd_u8(doc + i)
+        if c == 32 or c == 9 { i += 1 } else { break }
+    }
+    return i
+}
+
+@no_alloc
+fn _parse_decl_line(doc: i64, ls: i64, le: i64, out_kind: i64) -> i64 {
+    # Parses top-level or indented declaration line. Writes [ns, ne] into _fld_stack[0..1] (hack-free: returns packed (ns << 32) | ne via _decl_col/_decl_end_col).
+    p = _skip_ws(doc, ls, le)
+    if p >= le { return 0 }
+    # Optional `pub `
+    if p + 4 < le and strata_lsp_io.span_eq(doc, p, p + 4, "pub ") == 1 {
+        p = _skip_ws(doc, p + 4, le)
+    }
+    # Optional `core1 `
+    if p + 6 < le and strata_lsp_io.span_eq(doc, p, p + 6, "core1 ") == 1 {
+        p = _skip_ws(doc, p + 6, le)
+    }
+    # Optional `extern "DLL" `
+    if p + 7 < le and strata_lsp_io.span_eq(doc, p, p + 7, "extern ") == 1 {
+        p = _skip_ws(doc, p + 7, le)
+        if p < le and strata_common.rd_u8(doc + p) == 34 {
+            p += 1
+            loop p < le and strata_common.rd_u8(doc + p) != 34 { p += 1 }
+            if p < le { p += 1 }
+            p = _skip_ws(doc, p, le)
+        }
+    }
+    kind = 0
+    kw = 0
+    if p + 3 < le and strata_lsp_io.span_eq(doc, p, p + 3, "fn ") == 1 { kind = 12; kw = 3 }
+    else if p + 7 < le and strata_lsp_io.span_eq(doc, p, p + 7, "struct ") == 1 { kind = 23; kw = 7 }
+    else if p + 5 < le and strata_lsp_io.span_eq(doc, p, p + 5, "enum ") == 1 { kind = 10; kw = 5 }
+    else if p + 5 < le and strata_lsp_io.span_eq(doc, p, p + 5, "type ") == 1 { kind = 26; kw = 5 }
+    else if p + 6 < le and strata_lsp_io.span_eq(doc, p, p + 6, "table ") == 1 { kind = 13; kw = 6 }
+    else if p + 4 < le and strata_lsp_io.span_eq(doc, p, p + 4, "buf ") == 1 { kind = 13; kw = 4 }
+    else if p + 6 < le and strata_lsp_io.span_eq(doc, p, p + 6, "const ") == 1 { kind = 14; kw = 6 }
+    else if p + 4 < le and strata_lsp_io.span_eq(doc, p, p + 4, "var ") == 1 { kind = 13; kw = 4 }
+    else if p + 7 < le and strata_lsp_io.span_eq(doc, p, p + 7, "import ") == 1 { kind = 2; kw = 7 }
+    else if p + 6 < le and strata_lsp_io.span_eq(doc, p, p + 6, "test \"") == 1 { kind = 12; kw = 5 }
+    else if p + 10 < le and strata_lsp_io.span_eq(doc, p, p + 10, "gui_test \"") == 1 { kind = 12; kw = 9 }
+    if kind == 0 { return 0 }
+    ns = _skip_ws(doc, p + kw, le)
+    ne = ns
+    if (kind == 12) and strata_common.rd_u8(doc + ns) == 34 {
+        # test "name"
+        ne = ns + 1
+        loop ne < le and strata_common.rd_u8(doc + ne) != 34 { ne += 1 }
+        if ne < le { ne += 1 }
+    } else {
+        loop ne < le {
+            c = strata_common.rd_u8(doc + ne)
+            # Allow '.' inside UFCS `Type.method` and `import std.foo`
+            if strata_lsp_io.is_ident_ch(c) == 1 or c == 46 {
+                if c == 46 and kind == 12 { kind = 6 }
+                ne += 1
+            } else { break }
+        }
+    }
+    if ne <= ns { return 0 }
+    _decl_col = ns - ls
+    _decl_end_col = ne - ls
+    _decl_kind = kind
+    return 1
+}
+
+@no_alloc
+fn _capture_doc_above(doc: i64, dlen: i64, target_line: i64) {
+    # Collect up to 6 contiguous `///` doc-comment lines immediately above target_line (skipping @attrs).
+    _doc_len = 0
+    if target_line <= 0 { return }
+    ln = target_line - 1
+    loop ln >= 0 {
+        ls = strata_lsp_io.line_to_offset(doc, dlen, ln)
+        le = _line_end(doc, dlen, ls)
+        p = _skip_ws(doc, ls, le)
+        if p < le and strata_common.rd_u8(doc + p) == 64 {
+            ln -= 1
+            continue
+        }
+        break
+    }
+    first_doc = ln + 1
+    cnt = 0
+    loop ln >= 0 and cnt < 8 {
+        ls = strata_lsp_io.line_to_offset(doc, dlen, ln)
+        le = _line_end(doc, dlen, ls)
+        p = _skip_ws(doc, ls, le)
+        if p + 3 <= le and strata_lsp_io.span_eq(doc, p, p + 3, "///") == 1 {
+            first_doc = ln
+            cnt += 1
+            ln -= 1
+        } else { break }
+    }
+    if cnt == 0 { return }
+    out = 0
+    for k in 0..cnt {
+        ls = strata_lsp_io.line_to_offset(doc, dlen, first_doc + k)
+        le = _line_end(doc, dlen, ls)
+        p = _skip_ws(doc, ls, le) + 3
+        if p < le and strata_common.rd_u8(doc + p) == 32 { p += 1 }
+        if k > 0 and out < 2040 { _doc_acc[out] = 10; out += 1 }
+        loop p < le and out < 2040 {
+            _doc_acc[out] = strata_common.rd_u8(doc + p)
+            out += 1
+            p += 1
+        }
+    }
+    _doc_len = out
+}
+
+@no_alloc
+fn _capture_sig(doc: i64, ls: i64, le: i64) {
+    p = _skip_ws(doc, ls, le)
+    out = 0
+    loop p < le and out < 500 {
+        c = strata_common.rd_u8(doc + p)
+        if c == 123 { break }
+        _sig_acc[out] = c
+        out += 1
+        p += 1
+    }
+    loop out > 0 and (_sig_acc[out - 1] == 32 or _sig_acc[out - 1] == 9) { out -= 1 }
+    _sig_len = out
+}
+
+@no_alloc
+pub fn emit_doc_symbols(doc: i64, dlen: i64) {
+    strata_lsp_io.o_str("[")
+    first = 1
+    line = 0
+    i = 0
+    loop i < dlen {
+        ls = i
+        le = _line_end(doc, dlen, ls)
+        # Skip indented declarations inside functions (except top-level)
+        if _skip_ws(doc, ls, le) == ls and _parse_decl_line(doc, ls, le, 0) == 1 {
+            if first == 0 { strata_lsp_io.o_ch(44) }
+            first = 0
+            ns = ls + _decl_col
+            ne = ls + _decl_end_col
+            strata_lsp_io.o_str("{\"name\":\"")
+            strata_lsp_io.o_span_esc(doc, ns, ne)
+            strata_lsp_io.o_str("\",\"kind\":")
+            strata_lsp_io.o_int(_decl_kind)
+            strata_lsp_io.o_str(",\"range\":{\"start\":{\"line\":")
+            strata_lsp_io.o_int(line)
+            strata_lsp_io.o_str(",\"character\":0},\"end\":{\"line\":")
+            strata_lsp_io.o_int(line)
+            strata_lsp_io.o_str(",\"character\":")
+            strata_lsp_io.o_int(le - ls)
+            strata_lsp_io.o_str("}},\"selectionRange\":{\"start\":{\"line\":")
+            strata_lsp_io.o_int(line)
+            strata_lsp_io.o_str(",\"character\":")
+            strata_lsp_io.o_int(_decl_col)
+            strata_lsp_io.o_str("},\"end\":{\"line\":")
+            strata_lsp_io.o_int(line)
+            strata_lsp_io.o_str(",\"character\":")
+            strata_lsp_io.o_int(_decl_end_col)
+            strata_lsp_io.o_str("}}}")
+        }
+        line += 1
+        i = le
+        if i < dlen and strata_common.rd_u8(doc + i) == 13 { i += 1 }
+        if i < dlen and strata_common.rd_u8(doc + i) == 10 { i += 1 }
+    }
+    strata_lsp_io.o_str("]")
+}
+
+@no_alloc
+pub fn emit_ws_symbols_in_buf(buf_p: i64, blen: i64, path_p: i64, path_l: i64, q_p: i64, q_l: i64, first_in: i64) -> i64 {
+    first = first_in
+    line = 0
+    i = 0
+    loop i < blen and strata_lsp_io.o_len() < 240000 {
+        ls = i
+        le = _line_end(buf_p, blen, ls)
+        if _skip_ws(buf_p, ls, le) == ls and _parse_decl_line(buf_p, ls, le, 0) == 1 and _decl_kind != 2 {
+            ns = ls + _decl_col
+            ne = ls + _decl_end_col
+            if strata_lsp_io.span_has_ci(buf_p, ns, ne, q_p, q_l) == 1 {
+                if first == 0 { strata_lsp_io.o_ch(44) }
+                first = 0
+                strata_lsp_io.o_str("{\"name\":\"")
+                strata_lsp_io.o_span_esc(buf_p, ns, ne)
+                strata_lsp_io.o_str("\",\"kind\":")
+                strata_lsp_io.o_int(_decl_kind)
+                strata_lsp_io.o_str(",\"location\":{\"uri\":\"")
+                strata_lsp_io.o_path_uri_esc(path_p, path_l)
+                strata_lsp_io.o_str("\",\"range\":{\"start\":{\"line\":")
+                strata_lsp_io.o_int(line)
+                strata_lsp_io.o_str(",\"character\":")
+                strata_lsp_io.o_int(_decl_col)
+                strata_lsp_io.o_str("},\"end\":{\"line\":")
+                strata_lsp_io.o_int(line)
+                strata_lsp_io.o_str(",\"character\":")
+                strata_lsp_io.o_int(_decl_end_col)
+                strata_lsp_io.o_str("}}}}")
+            }
+        }
+        line += 1
+        i = le
+        if i < blen and strata_common.rd_u8(buf_p + i) == 13 { i += 1 }
+        if i < blen and strata_common.rd_u8(buf_p + i) == 10 { i += 1 }
+    }
+    return first
+}
+
+@no_alloc
+pub fn word_at(doc: i64, dlen: i64, line: i64, col: i64) -> i64 {
+    _w_qual_len = 0
+    _w_name_len = 0
+    _w_is_attr = 0
+    _w_is_import = 0
+    ls = strata_lsp_io.line_to_offset(doc, dlen, line)
+    le = _line_end(doc, dlen, ls)
+    llen = le - ls
+    if llen <= 0 { return 0 }
+    p = _skip_ws(doc, ls, le)
+    if p + 7 < le and strata_lsp_io.span_eq(doc, p, p + 7, "import ") == 1 {
+        _w_is_import = 1
+    }
+    c = col
+    if c > llen { c = llen }
+    if c == llen and c > 0 { c -= 1 }
+    ch = strata_common.rd_u8(doc + ls + c)
+    if strata_lsp_io.is_ident_ch(ch) == 0 and c > 0 and strata_lsp_io.is_ident_ch(strata_common.rd_u8(doc + ls + c - 1)) == 1 {
+        c -= 1
+    }
+    if strata_lsp_io.is_ident_ch(strata_common.rd_u8(doc + ls + c)) == 0 { return 0 }
+    s = c
+    loop s > 0 and strata_lsp_io.is_ident_ch(strata_common.rd_u8(doc + ls + s - 1)) == 1 { s -= 1 }
+    e = c
+    loop e < llen and strata_lsp_io.is_ident_ch(strata_common.rd_u8(doc + ls + e)) == 1 { e += 1 }
+    if s > 0 and strata_common.rd_u8(doc + ls + s - 1) == 64 {
+        _w_is_attr = 1
+        s -= 1
+    } else if s >= 2 and strata_common.rd_u8(doc + ls + s - 1) == 46 {
+        # Qualifier before '.'
+        qe = s - 1
+        qs = qe
+        loop qs > 0 and strata_lsp_io.is_ident_ch(strata_common.rd_u8(doc + ls + qs - 1)) == 1 { qs -= 1 }
+        if qe > qs and qe - qs < 126 {
+            strata_lsp_io.copy_bytes(sys.slice_ptr(_sym_q[0..128]), doc + ls + qs, qe - qs)
+            _sym_q[qe - qs] = 0
+            _w_qual_len = qe - qs
+        }
+    }
+    nl = e - s
+    if nl <= 0 or nl >= 126 { return 0 }
+    strata_lsp_io.copy_bytes(sys.slice_ptr(_sym_n[0..128]), doc + ls + s, nl)
+    _sym_n[nl] = 0
+    _w_name_len = nl
+    _w_start_col = s
+    _w_end_col = e
+    return 1
+}
+
+@no_alloc
+pub fn find_decl_in_buf(buf_p: i64, blen: i64, name_p: i64, name_l: i64, allow_ufcs: i64) -> i64 {
+    # Exact declaration match (for `name` or `Type.name` when allow_ufcs == 1)
+    line = 0
+    i = 0
+    loop i < blen {
+        ls = i
+        le = _line_end(buf_p, blen, ls)
+        if _skip_ws(buf_p, ls, le) == ls and _parse_decl_line(buf_p, ls, le, 0) == 1 and _decl_kind != 2 {
+            ns = ls + _decl_col
+            ne = ls + _decl_end_col
+            hit = 0
+            if strata_lsp_io.span_eq_span(buf_p, ns, ne, name_p, 0, name_l) == 1 { hit = 1 }
+            else if allow_ufcs == 1 {
+                dot = -1
+                for k in ns..ne {
+                    if strata_common.rd_u8(buf_p + k) == 46 { dot = k }
+                }
+                if dot >= 0 and strata_lsp_io.span_eq_span(buf_p, dot + 1, ne, name_p, 0, name_l) == 1 { hit = 1 }
+            }
+            if hit == 1 {
+                _decl_line = line
+                _capture_sig(buf_p, ls, le)
+                _capture_doc_above(buf_p, blen, line)
+                return 1
+            }
+        }
+        line += 1
+        i = le
+        if i < blen and strata_common.rd_u8(buf_p + i) == 13 { i += 1 }
+        if i < blen and strata_common.rd_u8(buf_p + i) == 10 { i += 1 }
+    }
+    return 0
+}
+
+@no_alloc
+pub fn collect_module_completions(buf_p: i64, blen: i64, pfx_p: i64, pfx_l: i64, first_in: i64) -> i64 {
+    first = first_in
+    line = 0
+    i = 0
+    loop i < blen {
+        ls = i
+        le = _line_end(buf_p, blen, ls)
+        if _skip_ws(buf_p, ls, le) == ls and _parse_decl_line(buf_p, ls, le, 0) == 1 and _decl_kind != 2 {
+            ns = ls + _decl_col
+            ne = ls + _decl_end_col
+            # Skip internal _private helpers inside stdlib modules
+            if strata_common.rd_u8(buf_p + ns) != 95 and strata_common.rd_u8(buf_p + ns) != 34 {
+                if strata_lsp_io.span_starts_ci(buf_p, ns, ne, pfx_p, pfx_l) == 1 {
+                    _capture_sig(buf_p, ls, le)
+                    _capture_doc_above(buf_p, blen, line)
+                    if first == 0 { strata_lsp_io.o_ch(44) }
+                    first = 0
+                    ck = 3
+                    if _decl_kind == 6 { ck = 2 }
+                    else if _decl_kind == 23 { ck = 22 }
+                    else if _decl_kind == 10 { ck = 13 }
+                    else if _decl_kind == 26 { ck = 7 }
+                    else if _decl_kind == 14 { ck = 21 }
+                    else if _decl_kind == 13 { ck = 6 }
+                    strata_lsp_io.o_str("{\"label\":\"")
+                    strata_lsp_io.o_span_esc(buf_p, ns, ne)
+                    strata_lsp_io.o_str("\",\"kind\":")
+                    strata_lsp_io.o_int(ck)
+                    strata_lsp_io.o_str(",\"detail\":\"")
+                    strata_lsp_io.o_span_esc(sys.slice_ptr(_sig_acc[0..512]), 0, _sig_len)
+                    strata_lsp_io.o_str("\"")
+                    if _doc_len > 0 {
+                        strata_lsp_io.o_str(",\"documentation\":{\"kind\":\"markdown\",\"value\":\"")
+                        strata_lsp_io.o_span_esc(sys.slice_ptr(_doc_acc[0..2048]), 0, _doc_len)
+                        strata_lsp_io.o_str("\"}")
+                    }
+                    strata_lsp_io.o_ch(125)
+                }
+            }
+        }
+        line += 1
+        i = le
+        if i < blen and strata_common.rd_u8(buf_p + i) == 13 { i += 1 }
+        if i < blen and strata_common.rd_u8(buf_p + i) == 10 { i += 1 }
+    }
+    return first
+}
+
+@no_alloc
+pub fn find_enclosing_call(doc: i64, dlen: i64, line: i64, col: i64) -> i64 {
+    _w_qual_len = 0
+    _w_name_len = 0
+    _call_arg_idx = 0
+    ls = strata_lsp_io.line_to_offset(doc, dlen, line)
+    le = _line_end(doc, dlen, ls)
+    pos = col
+    if pos > le - ls { pos = le - ls }
+    depth = 0
+    commas = 0
+    p = pos - 1
+    open_col = -1
+    loop p >= 0 {
+        c = strata_common.rd_u8(doc + ls + p)
+        if c == 41 { depth += 1 }
+        else if c == 40 {
+            if depth == 0 { open_col = p; break }
+            depth -= 1
+        } else if c == 44 and depth == 0 {
+            commas += 1
+        }
+        p -= 1
+    }
+    if open_col <= 0 { return 0 }
+    _call_arg_idx = commas
+    ne = open_col
+    loop ne > 0 and (strata_common.rd_u8(doc + ls + ne - 1) == 32 or strata_common.rd_u8(doc + ls + ne - 1) == 9) { ne -= 1 }
+    ns = ne
+    loop ns > 0 and strata_lsp_io.is_ident_ch(strata_common.rd_u8(doc + ls + ns - 1)) == 1 { ns -= 1 }
+    if ne <= ns or ne - ns >= 126 { return 0 }
+    if ns >= 2 and strata_common.rd_u8(doc + ls + ns - 1) == 46 {
+        qe = ns - 1
+        qs = qe
+        loop qs > 0 and strata_lsp_io.is_ident_ch(strata_common.rd_u8(doc + ls + qs - 1)) == 1 { qs -= 1 }
+        if qe > qs and qe - qs < 126 {
+            strata_lsp_io.copy_bytes(sys.slice_ptr(_sym_q[0..128]), doc + ls + qs, qe - qs)
+            _sym_q[qe - qs] = 0
+            _w_qual_len = qe - qs
+        }
+    }
+    strata_lsp_io.copy_bytes(sys.slice_ptr(_sym_n[0..128]), doc + ls + ns, ne - ns)
+    _sym_n[ne - ns] = 0
+    _w_name_len = ne - ns
+    return 1
+}
+
+@no_alloc
+pub fn emit_folding_ranges(doc: i64, dlen: i64) {
+    strata_lsp_io.o_str("[")
+    first = 1
+    sp = 0
+    imp_start = -1
+    imp_end = -1
+    cmt_start = -1
+    cmt_end = -1
+    line = 0
+    i = 0
+    loop i < dlen {
+        ls = i
+        le = _line_end(doc, dlen, ls)
+        p = _skip_ws(doc, ls, le)
+        is_imp = 0
+        is_cmt = 0
+        if p + 7 <= le and strata_lsp_io.span_eq(doc, p, p + 7, "import ") == 1 { is_imp = 1 }
+        else if p < le and (strata_common.rd_u8(doc + p) == 35 or (p + 1 < le and strata_common.rd_u8(doc + p) == 47 and strata_common.rd_u8(doc + p + 1) == 47)) { is_cmt = 1 }
+        if is_imp == 1 {
+            if imp_start < 0 { imp_start = line }
+            imp_end = line
+        } else {
+            if imp_start >= 0 and imp_end > imp_start {
+                if first == 0 { strata_lsp_io.o_ch(44) }
+                first = 0
+                strata_lsp_io.o_str("{\"startLine\":")
+                strata_lsp_io.o_int(imp_start)
+                strata_lsp_io.o_str(",\"endLine\":")
+                strata_lsp_io.o_int(imp_end)
+                strata_lsp_io.o_str(",\"kind\":\"imports\"}")
+            }
+            imp_start = -1
+        }
+        if is_cmt == 1 {
+            if cmt_start < 0 { cmt_start = line }
+            cmt_end = line
+        } else {
+            if cmt_start >= 0 and cmt_end > cmt_start {
+                if first == 0 { strata_lsp_io.o_ch(44) }
+                first = 0
+                strata_lsp_io.o_str("{\"startLine\":")
+                strata_lsp_io.o_int(cmt_start)
+                strata_lsp_io.o_str(",\"endLine\":")
+                strata_lsp_io.o_int(cmt_end)
+                strata_lsp_io.o_str(",\"kind\":\"comment\"}")
+            }
+            cmt_start = -1
+        }
+        # Brace tracking (skip strings/comments)
+        j = ls
+        in_str = 0
+        loop j < le {
+            ch = strata_common.rd_u8(doc + j)
+            if in_str == 1 {
+                if ch == 92 { j += 1 }
+                else if ch == 34 { in_str = 0 }
+            } else {
+                if ch == 35 { break }
+                if ch == 47 and j + 1 < le and strata_common.rd_u8(doc + j + 1) == 47 { break }
+                if ch == 34 { in_str = 1 }
+                else if ch == 39 {
+                    j += 1
+                    if j < le and strata_common.rd_u8(doc + j) == 92 { j += 1 }
+                    if j < le { j += 1 }
+                } else if ch == 123 {
+                    if sp < 500 { _fld_stack[sp] = line; sp += 1 }
+                } else if ch == 125 {
+                    if sp > 0 {
+                        sp -= 1
+                        sl = _fld_stack[sp]
+                        if line > sl {
+                            if first == 0 { strata_lsp_io.o_ch(44) }
+                            first = 0
+                            strata_lsp_io.o_str("{\"startLine\":")
+                            strata_lsp_io.o_int(sl)
+                            strata_lsp_io.o_str(",\"endLine\":")
+                            strata_lsp_io.o_int(line)
+                            strata_lsp_io.o_str("}")
+                        }
+                    }
+                }
+            }
+            j += 1
+        }
+        line += 1
+        i = le
+        if i < dlen and strata_common.rd_u8(doc + i) == 13 { i += 1 }
+        if i < dlen and strata_common.rd_u8(doc + i) == 10 { i += 1 }
+    }
+    strata_lsp_io.o_str("]")
+}
+
+@no_alloc
+pub fn emit_sym_hits(doc: i64, dlen: i64, sym_p: i64, sym_l: i64, mode: i64, uri_p: i64, uri_l: i64, new_p: i64, new_l: i64, first_in: i64) -> i64 {
+    # mode: 0 = DocumentHighlight[], 1 = Location[] (references), 2 = TextEdit[] (rename)
+    first = first_in
+    line = 0
+    i = 0
+    loop i < dlen {
+        ls = i
+        le = _line_end(doc, dlen, ls)
+        j = ls
+        loop j < le {
+            c = strata_common.rd_u8(doc + j)
+            if c == 35 or (c == 47 and j + 1 < le and strata_common.rd_u8(doc + j + 1) == 47) { break }
+            if c == 34 {
+                j += 1
+                loop j < le {
+                    sc = strata_common.rd_u8(doc + j)
+                    if sc == 92 { j += 2 }
+                    else if sc == 34 { j += 1; break }
+                    else { j += 1 }
+                }
+                continue
+            }
+            if c == 39 {
+                j += 1
+                if j < le and strata_common.rd_u8(doc + j) == 92 { j += 1 }
+                if j < le { j += 1 }
+                if j < le and strata_common.rd_u8(doc + j) == 39 { j += 1 }
+                continue
+            }
+            if strata_lsp_io.is_ident_start(c) == 1 {
+                s = j
+                loop j < le and strata_lsp_io.is_ident_ch(strata_common.rd_u8(doc + j)) == 1 { j += 1 }
+                if strata_lsp_io.span_eq_span(doc, s, j, sym_p, 0, sym_l) == 1 {
+                    if first == 0 { strata_lsp_io.o_ch(44) }
+                    first = 0
+                    if mode == 1 {
+                        strata_lsp_io.o_str("{\"uri\":\"")
+                        strata_lsp_io.o_path_uri_esc(uri_p, uri_l)
+                        strata_lsp_io.o_str("\",\"range\":{\"start\":{\"line\":")
+                    } else {
+                        strata_lsp_io.o_str("{\"range\":{\"start\":{\"line\":")
+                    }
+                    strata_lsp_io.o_int(line)
+                    strata_lsp_io.o_str(",\"character\":")
+                    strata_lsp_io.o_int(s - ls)
+                    strata_lsp_io.o_str("},\"end\":{\"line\":")
+                    strata_lsp_io.o_int(line)
+                    strata_lsp_io.o_str(",\"character\":")
+                    strata_lsp_io.o_int(j - ls)
+                    if mode == 0 { strata_lsp_io.o_str("}},\"kind\":1}") }
+                    else if mode == 1 { strata_lsp_io.o_str("}}}") }
+                    else {
+                        strata_lsp_io.o_str("}},\"newText\":\"")
+                        strata_lsp_io.o_span_esc(new_p, 0, new_l)
+                        strata_lsp_io.o_str("\"}")
+                    }
+                }
+                continue
+            }
+            j += 1
+        }
+        line += 1
+        i = le
+        if i < dlen and strata_common.rd_u8(doc + i) == 13 { i += 1 }
+        if i < dlen and strata_common.rd_u8(doc + i) == 10 { i += 1 }
+    }
+    return first
+}
+
+@no_alloc
+pub fn emit_semantic_tokens(doc: i64, dlen: i64) {
+    # Legend: 0=namespace, 1=type, 2=struct, 3=enum, 4=function, 5=method, 6=variable,
+    #         7=parameter, 8=keyword, 9=comment, 10=string, 11=number, 12=macro, 13=operator
+    strata_lsp_io.o_str("{\"data\":[")
+    first = 1
+    pl = 0
+    pc = 0
+    line = 0
+    i = 0
+    loop i < dlen {
+        ls = i
+        le = _line_end(doc, dlen, ls)
+        j = ls
+        loop j < le {
+            c = strata_common.rd_u8(doc + j)
+            tok_s = j
+            tok_e = j
+            tok_t = -1
+            if c == 32 or c == 9 { j += 1; continue }
+            if c == 35 or (c == 47 and j + 1 < le and strata_common.rd_u8(doc + j + 1) == 47) {
+                tok_e = le; tok_t = 9; j = le
+            } else if c == 34 {
+                j += 1
+                loop j < le {
+                    sc = strata_common.rd_u8(doc + j)
+                    if sc == 92 { j += 2 }
+                    else if sc == 34 { j += 1; break }
+                    else { j += 1 }
+                }
+                tok_e = j; tok_t = 10
+            } else if c == 64 and j + 1 < le and strata_lsp_io.is_ident_start(strata_common.rd_u8(doc + j + 1)) == 1 {
+                j += 1
+                loop j < le and strata_lsp_io.is_ident_ch(strata_common.rd_u8(doc + j)) == 1 { j += 1 }
+                tok_e = j; tok_t = 12
+            } else if c >= 48 and c <= 57 {
+                loop j < le {
+                    nc = strata_common.rd_u8(doc + j)
+                    if strata_lsp_io.is_ident_ch(nc) == 1 or nc == 46 { j += 1 } else { break }
+                }
+                tok_e = j; tok_t = 11
+            } else if strata_lsp_io.is_ident_start(c) == 1 {
+                loop j < le and strata_lsp_io.is_ident_ch(strata_common.rd_u8(doc + j)) == 1 { j += 1 }
+                tok_e = j
+                if strata_lsp_io.is_keyword_span(doc, tok_s, tok_e) == 1 { tok_t = 8 }
+                else if strata_lsp_io.is_type_span(doc, tok_s, tok_e) == 1 { tok_t = 1 }
+                else if tok_e < le and strata_common.rd_u8(doc + tok_e) == 40 {
+                    if tok_s > ls and strata_common.rd_u8(doc + tok_s - 1) == 46 { tok_t = 5 }
+                    else { tok_t = 4 }
+                } else if tok_e < le and strata_common.rd_u8(doc + tok_e) == 46 { tok_t = 0 }
+                else if c >= 65 and c <= 90 { tok_t = 1 }
+            } else { j += 1; continue }
+            if tok_t >= 0 and tok_e > tok_s {
+                dl = line - pl
+                dc = tok_s - ls
+                if dl == 0 { dc = (tok_s - ls) - pc }
+                if first == 0 { strata_lsp_io.o_ch(44) }
+                first = 0
+                strata_lsp_io.o_int(dl); strata_lsp_io.o_ch(44)
+                strata_lsp_io.o_int(dc); strata_lsp_io.o_ch(44)
+                strata_lsp_io.o_int(tok_e - tok_s); strata_lsp_io.o_ch(44)
+                strata_lsp_io.o_int(tok_t); strata_lsp_io.o_str(",0")
+                pl = line
+                pc = tok_s - ls
+            }
+        }
+        line += 1
+        i = le
+        if i < dlen and strata_common.rd_u8(doc + i) == 13 { i += 1 }
+        if i < dlen and strata_common.rd_u8(doc + i) == 10 { i += 1 }
+    }
+    strata_lsp_io.o_str("]}")
+}
+
+@no_alloc
+pub fn format_doc(src: i64, slen: i64, dst: i64, dcap: i64) -> i64 {
+    depth = 0
+    out = 0
+    blanks = 0
+    i = 0
+    loop i < slen {
+        ls = i
+        le = _line_end(src, slen, ls)
+        p = _skip_ws(src, ls, le)
+        te = le
+        loop te > p {
+            tc = strata_common.rd_u8(src + te - 1)
+            if tc == 32 or tc == 9 { te -= 1 } else { break }
+        }
+        if te <= p {
+            blanks += 1
+            if blanks <= 1 and out > 0 and out < dcap - 2 {
+                strata_common.wr_u8(dst + out, 10)
+                out += 1
+            }
+        } else {
+            blanks = 0
+            lead_close = 0
+            if strata_common.rd_u8(src + p) == 125 { lead_close = 1 }
+            ind = depth - lead_close
+            if ind < 0 { ind = 0 }
+            for k in 0..(ind * 4) {
+                if out < dcap - 2 { strata_common.wr_u8(dst + out, 32); out += 1 }
+            }
+            j = p
+            in_str = 0
+            opens = 0
+            closes = 0
+            loop j < te {
+                ch = strata_common.rd_u8(src + j)
+                if out < dcap - 2 { strata_common.wr_u8(dst + out, ch); out += 1 }
+                if in_str == 1 {
+                    if ch == 92 and j + 1 < te {
+                        j += 1
+                        if out < dcap - 2 { strata_common.wr_u8(dst + out, strata_common.rd_u8(src + j)); out += 1 }
+                    } else if ch == 34 { in_str = 0 }
+                } else {
+                    if ch == 35 or (ch == 47 and j + 1 < te and strata_common.rd_u8(src + j + 1) == 47) {
+                        j += 1
+                        loop j < te {
+                            if out < dcap - 2 { strata_common.wr_u8(dst + out, strata_common.rd_u8(src + j)); out += 1 }
+                            j += 1
+                        }
+                        break
+                    }
+                    if ch == 34 { in_str = 1 }
+                    else if ch == 39 {
+                        j += 1
+                        if j < te and strata_common.rd_u8(src + j) == 92 {
+                            if out < dcap - 2 { strata_common.wr_u8(dst + out, 92); out += 1 }
+                            j += 1
+                        }
+                        if j < te {
+                            if out < dcap - 2 { strata_common.wr_u8(dst + out, strata_common.rd_u8(src + j)); out += 1 }
+                            j += 1
+                        }
+                        if j < te and strata_common.rd_u8(src + j) == 39 {
+                            if out < dcap - 2 { strata_common.wr_u8(dst + out, 39); out += 1 }
+                            j += 1
+                        }
+                        continue
+                    } else if ch == 123 { opens += 1 }
+                    else if ch == 125 { closes += 1 }
+                }
+                j += 1
+            }
+            depth = depth + opens - closes
+            if depth < 0 { depth = 0 }
+            if out < dcap - 2 { strata_common.wr_u8(dst + out, 10); out += 1 }
+        }
+        i = le
+        if i < slen and strata_common.rd_u8(src + i) == 13 { i += 1 }
+        if i < slen and strata_common.rd_u8(src + i) == 10 { i += 1 }
+    }
+    # Trim trailing extra blank lines down to single '\n'
+    loop out > 1 and strata_common.rd_u8(dst + out - 1) == 10 and strata_common.rd_u8(dst + out - 2) == 10 {
+        out -= 1
+    }
+    return out
+}

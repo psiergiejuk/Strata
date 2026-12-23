@@ -1,18 +1,22 @@
-//! STRATA Native LSP Server (zero-Python, zero-libc, JSON-RPC 2.0 over stdio).
-//! Thin adapter over the existing STRATA JSON Protocol (`strata check --json`, `strata xray --json`).
+//! STRATA Native LSP Server v0.9.0 (zero-Python, zero-libc, JSON-RPC 2.0 over stdio).
+//! Full IDE support: diagnostics (+ error codes & hints), hover, completion (std.* + local + @attrs),
+//! signatureHelp, definition, references, workspace/symbol, documentSymbol, documentHighlight,
+//! rename (with prepareRename), codeAction (quickfix hints), formatting, foldingRange, semanticTokens.
 //!
-//! Usage: strata-lsp [path/to/strata]
+//! Usage: strata-lsp [--stdio] [path/to/strata]
 
 import std.atomic
 import std.string
 import std.sys
 import strata_common
+import strata_lsp_io
+import strata_lsp_sym
+import strata_lsp_ws
 
-buf _in_buf[65536]
+buf _in_buf[262144]
 buf _hdr_buf[1024]
-buf _out_buf[32768]
-buf _sub_out[32768]
-buf _tmp_doc[65536]
+buf _sub_out[65536]
+buf _fmt_buf[131072]
 buf _path_buf[512]
 buf _strata_bin[512]
 buf _exe_path[512]
@@ -20,31 +24,17 @@ buf _tmp_file[64]
 buf _argv_arr[64]
 buf _pipe_fds[16]
 buf _status_buf[16]
-buf _id_buf[64]
 buf _uri_buf[640]
+buf _str_tmp[1024]
+buf _str_tmp2[512]
+buf _doc_text[131072]
 var _in_len: i64
-var _id_len: i64
-var _id_is_str: i64
 var _uri_len: i64
 var _path_len: i64
 var _strata_len: i64
-var _tmp_doc_len: i64
 var _sub_len: i64
 var _sub_rc: i64
 var _envp_ptr: i64
-
-@no_alloc
-fn _rd_cstr_to(dst_ptr: i64, src_ptr: i64, cap: i64) -> i64 {
-    n = 0
-    loop n < cap - 1 {
-        c = strata_common.rd_u8(src_ptr + n)
-        if c == 0 { break }
-        strata_common.wr_u8(dst_ptr + n, c)
-        n += 1
-    }
-    strata_common.wr_u8(dst_ptr + n, 0)
-    return n
-}
 
 @no_alloc
 fn _init_strata_bin() {
@@ -52,13 +42,16 @@ fn _init_strata_bin() {
     argc = 0
     loop atomic.load(argv + argc * 8) != 0 { argc += 1 }
     _envp_ptr = argv + (argc + 1) * 8
-    a1 = atomic.load(argv + 8)
     bp = sys.slice_ptr(_strata_bin[0..512])
-    if a1 != 0 {
-        _strata_len = _rd_cstr_to(bp, a1, 512)
-        return
+    # Accept `strata-lsp [path/to/strata]` and ignore `--stdio`
+    for idx in 1..argc {
+        a = atomic.load(argv + idx * 8)
+        if a != 0 and strata_common.cstr_eq(a, "--stdio") == 0 {
+            _strata_len = strata_lsp_io.rd_cstr_to(bp, a, 512)
+            strata_lsp_ws.init_std_from_strata_bin(bp, _strata_len)
+            return
+        }
     }
-    # Derive <exe_dir>/strata via /proc/self/exe
     exep = sys.slice_ptr(_exe_path[0..512])
     pr = "/proc/self/exe"
     n = sys.readlink(sys.slice_ptr(pr), exep, 510)
@@ -73,6 +66,7 @@ fn _init_strata_bin() {
             for i in 0..nm.len { _strata_bin[sl + 1 + i] = nm[i] }
             _strata_bin[sl + 1 + nm.len] = 0
             _strata_len = sl + 1 + nm.len
+            strata_lsp_ws.init_std_from_strata_bin(bp, _strata_len)
             if sys.access(bp, 1) == 0 { return }
         }
     }
@@ -80,24 +74,7 @@ fn _init_strata_bin() {
     for i in 0..fb.len { _strata_bin[i] = fb[i] }
     _strata_bin[fb.len] = 0
     _strata_len = fb.len
-}
-
-@no_alloc
-fn _safe_path(ptr: i64, n: i64) -> i64 {
-    if n <= 0 or n >= 500 { return 0 }
-    for i in 0..n {
-        c = strata_common.rd_u8(ptr + i)
-        if c < 32 or c == 127 { return 0 }
-        # Reject '..' segment
-        if c == 46 and i + 1 < n and strata_common.rd_u8(ptr + i + 1) == 46 {
-            prev_ok = 0
-            if i == 0 or strata_common.rd_u8(ptr + i - 1) == 47 { prev_ok = 1 }
-            next_ok = 0
-            if i + 2 == n or strata_common.rd_u8(ptr + i + 2) == 47 { next_ok = 1 }
-            if prev_ok == 1 and next_ok == 1 { return 0 }
-        }
-    }
-    return 1
+    strata_lsp_ws.init_std_from_strata_bin(bp, _strata_len)
 }
 
 @no_alloc
@@ -117,10 +94,7 @@ fn _read_lsp_msg() -> i64 {
             ch = _read_byte()
             if ch < 0 { return -1 }
             if ch == 10 { break }
-            if ch != 13 {
-                _hdr_buf[hl] = ch
-                hl += 1
-            }
+            if ch != 13 { _hdr_buf[hl] = ch; hl += 1 }
         }
         if hl == 0 { break }
         if hl >= 15 {
@@ -145,8 +119,8 @@ fn _read_lsp_msg() -> i64 {
             }
         }
     }
-    if clen <= 0 or clen >= 65535 { return 0 }
-    ip = sys.slice_ptr(_in_buf[0..65536])
+    if clen <= 0 or clen >= 262140 { return 0 }
+    ip = sys.slice_ptr(_in_buf[0..262144])
     got = 0
     loop got < clen {
         r = sys.read(0, ip + got, clen - got)
@@ -156,135 +130,6 @@ fn _read_lsp_msg() -> i64 {
     _in_buf[got] = 0
     _in_len = got
     return got
-}
-
-@no_alloc
-fn _find_key(base: i64, start: i64, end: i64, key: []u8) -> i64 {
-    # Returns index right after ':' following quoted key within [start, end), or -1.
-    i = start
-    kl = key.len
-    loop i + kl + 2 < end {
-        if strata_common.rd_u8(base + i) == 34 {
-            m = 1
-            for j in 0..kl {
-                if strata_common.rd_u8(base + i + 1 + j) != key[j] { m = 0; break }
-            }
-            if m == 1 and strata_common.rd_u8(base + i + 1 + kl) == 34 {
-                p = i + 2 + kl
-                loop p < end and (strata_common.rd_u8(base + p) == 32 or strata_common.rd_u8(base + p) == 9 or strata_common.rd_u8(base + p) == 10 or strata_common.rd_u8(base + p) == 13) { p += 1 }
-                if p < end and strata_common.rd_u8(base + p) == 58 {
-                    p += 1
-                    loop p < end and (strata_common.rd_u8(base + p) == 32 or strata_common.rd_u8(base + p) == 9) { p += 1 }
-                    return p
-                }
-            }
-        }
-        i += 1
-    }
-    return -1
-}
-
-@no_alloc
-fn _read_json_str(base: i64, pos: i64, end: i64, dst: i64, cap: i64) -> i64 {
-    if pos < 0 or pos >= end or strata_common.rd_u8(base + pos) != 34 { return -1 }
-    p = pos + 1
-    n = 0
-    loop p < end {
-        c = strata_common.rd_u8(base + p)
-        if c == 34 { break }
-        if c == 92 and p + 1 < end {
-            p += 1
-            e = strata_common.rd_u8(base + p)
-            if e == 110 { c = 10 }
-            else if e == 114 { c = 13 }
-            else if e == 116 { c = 9 }
-            else { c = e }
-        }
-        if n < cap - 1 {
-            strata_common.wr_u8(dst + n, c)
-            n += 1
-        }
-        p += 1
-    }
-    strata_common.wr_u8(dst + n, 0)
-    return n
-}
-
-@no_alloc
-fn _read_json_int(base: i64, pos: i64, end: i64) -> i64 {
-    if pos < 0 or pos >= end { return -1 }
-    p = pos
-    neg = 0
-    if strata_common.rd_u8(base + p) == 45 { neg = 1; p += 1 }
-    v = 0
-    got = 0
-    loop p < end {
-        c = strata_common.rd_u8(base + p)
-        if c >= 48 and c <= 57 { v = v * 10 + (c - 48); got = 1; p += 1 } else { break }
-    }
-    if got == 0 { return -1 }
-    if neg == 1 { return 0 - v }
-    return v
-}
-
-@no_alloc
-fn _extract_id(base: i64, end: i64) -> i64 {
-    _id_len = 0
-    _id_is_str = 0
-    p = _find_key(base, 0, end, "id")
-    if p < 0 { return 0 }
-    if strata_common.rd_u8(base + p) == 34 {
-        _id_is_str = 1
-        _id_len = _read_json_str(base, p, end, sys.slice_ptr(_id_buf[0..64]), 64)
-        return 1
-    }
-    n = 0
-    loop p < end and n < 30 {
-        c = strata_common.rd_u8(base + p)
-        if (c >= 48 and c <= 57) or c == 45 {
-            _id_buf[n] = c; n += 1; p += 1
-        } else { break }
-    }
-    _id_len = n
-    if n > 0 { return 1 }
-    return 0
-}
-
-@no_alloc
-fn _emit_id_field() {
-    strata_common.j_str("\"id\":")
-    if _id_len == 0 {
-        strata_common.j_str("null")
-    } else if _id_is_str == 1 {
-        strata_common.j_ch(34)
-        for i in 0.._id_len { strata_common.j_ch_escaped(_id_buf[i]) }
-        strata_common.j_ch(34)
-    } else {
-        for i in 0.._id_len { strata_common.j_ch(_id_buf[i]) }
-    }
-}
-
-@no_alloc
-fn _uri_to_path(uri_ptr: i64, uri_n: i64) -> i64 {
-    off = 0
-    pfx = "file://"
-    if uri_n >= 7 {
-        m = 1
-        for i in 0..7 {
-            if strata_common.rd_u8(uri_ptr + i) != pfx[i] { m = 0; break }
-        }
-        if m == 1 { off = 7 }
-    }
-    n = 0
-    loop off < uri_n and n < 510 {
-        c = strata_common.rd_u8(uri_ptr + off)
-        _path_buf[n] = c
-        n += 1
-        off += 1
-    }
-    _path_buf[n] = 0
-    _path_len = n
-    return _safe_path(sys.slice_ptr(_path_buf[0..512]), n)
 }
 
 @no_alloc
@@ -314,10 +159,10 @@ fn _run_strata_cmd(sub: []u8, path_ptr: i64) -> i64 {
         exit(127)
     }
     sys.close(wfd)
-    op = sys.slice_ptr(_sub_out[0..32768])
+    op = sys.slice_ptr(_sub_out[0..65536])
     got = 0
-    loop got < 32760 {
-        r = sys.read(rfd, op + got, 32760 - got)
+    loop got < 65528 {
+        r = sys.read(rfd, op + got, 65528 - got)
         if r <= 0 { break }
         got += r
     }
@@ -332,154 +177,6 @@ fn _run_strata_cmd(sub: []u8, path_ptr: i64) -> i64 {
 }
 
 @no_alloc
-fn _publish_diagnostics(uri_ptr: i64, uri_n: i64, target_path_ptr: i64) {
-    _run_strata_cmd("check", target_path_ptr)
-    sp = sys.slice_ptr(_sub_out[0..32768])
-    ok_pos = _find_key(sp, 0, _sub_len, "ok")
-    is_ok = 0
-    if ok_pos >= 0 and strata_common.rd_u8(sp + ok_pos) == 116 { is_ok = 1 }
-    strata_common.j_reset()
-    strata_common.j_str("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"")
-    for i in 0..uri_n { strata_common.j_ch_escaped(strata_common.rd_u8(uri_ptr + i)) }
-    strata_common.j_str("\",\"diagnostics\":[")
-    if is_ok == 0 and _sub_rc != 0 {
-        ln = _read_json_int(sp, _find_key(sp, 0, _sub_len, "line"), _sub_len)
-        cl = _read_json_int(sp, _find_key(sp, 0, _sub_len, "col"), _sub_len)
-        if ln < 1 { ln = 1 }
-        if cl < 1 { cl = 1 }
-        strata_common.j_str("{\"range\":{\"start\":{\"line\":")
-        strata_common.j_int(ln - 1)
-        strata_common.j_str(",\"character\":")
-        strata_common.j_int(cl - 1)
-        strata_common.j_str("},\"end\":{\"line\":")
-        strata_common.j_int(ln - 1)
-        strata_common.j_str(",\"character\":")
-        strata_common.j_int(cl)
-        strata_common.j_str("}},\"severity\":1,\"source\":\"strata\",\"message\":\"")
-        # Prefer first non-JSON diagnostic line before '{', else JSON "error" field
-        jstart = 0
-        loop jstart < _sub_len and strata_common.rd_u8(sp + jstart) != 123 { jstart += 1 }
-        if jstart > 1 {
-            mlen = jstart
-            if mlen > 300 { mlen = 300 }
-            strata_common.j_buf_span(sp, 0, mlen, 300)
-        } else {
-            ep = _find_key(sp, 0, _sub_len, "error")
-            el = _read_json_str(sp, ep, _sub_len, sys.slice_ptr(_out_buf[0..32768]), 512)
-            if el > 0 {
-                for k in 0..el { strata_common.j_ch_escaped(_out_buf[k]) }
-                hp = _find_key(sp, 0, _sub_len, "hint")
-                hl = _read_json_str(sp, hp, _sub_len, sys.slice_ptr(_out_buf[0..32768]), 256)
-                if hl > 0 {
-                    strata_common.j_str(" (hint: ")
-                    for k in 0..hl { strata_common.j_ch_escaped(_out_buf[k]) }
-                    strata_common.j_str(")")
-                }
-            } else {
-                strata_common.j_str("compile error")
-            }
-        }
-        strata_common.j_str("\"}")
-    }
-    strata_common.j_str("]}}")
-    strata_common.j_flush_lsp(1)
-}
-
-@no_alloc
-fn _handle_doc_symbols(path_ptr: i64) {
-    fd = sys.open(path_ptr, 0, 0)
-    dlen = 0
-    if fd >= 0 {
-        dp = sys.slice_ptr(_tmp_doc[0..65536])
-        loop dlen < 65530 {
-            r = sys.read(fd, dp + dlen, 65530 - dlen)
-            if r <= 0 { break }
-            dlen += r
-        }
-        sys.close(fd)
-    }
-    strata_common.j_reset()
-    strata_common.j_str("{\"jsonrpc\":\"2.0\",")
-    _emit_id_field()
-    strata_common.j_str(",\"result\":[")
-    first = 1
-    line = 0
-    i = 0
-    loop i < dlen {
-        ls = i
-        loop i < dlen and _tmp_doc[i] != 10 { i += 1 }
-        le = i
-        p = ls
-        loop p < le and (_tmp_doc[p] == 32 or _tmp_doc[p] == 9) { p += 1 }
-        # Skip optional `pub `
-        if p + 4 < le and _tmp_doc[p] == 112 and _tmp_doc[p + 1] == 117 and _tmp_doc[p + 2] == 98 and _tmp_doc[p + 3] == 32 {
-            p += 4
-        }
-        kind = 0
-        kw_len = 0
-        if p + 3 < le and _tmp_doc[p] == 102 and _tmp_doc[p + 1] == 110 and _tmp_doc[p + 2] == 32 { kind = 12; kw_len = 3 }
-        else if p + 7 < le and _tmp_doc[p] == 115 and _tmp_doc[p + 1] == 116 and _tmp_doc[p + 2] == 114 and _tmp_doc[p + 3] == 117 and _tmp_doc[p + 4] == 99 and _tmp_doc[p + 5] == 116 and _tmp_doc[p + 6] == 32 { kind = 23; kw_len = 7 }
-        else if p + 5 < le and _tmp_doc[p] == 101 and _tmp_doc[p + 1] == 110 and _tmp_doc[p + 2] == 117 and _tmp_doc[p + 3] == 109 and _tmp_doc[p + 4] == 32 { kind = 10; kw_len = 5 }
-        else if p + 6 < le and _tmp_doc[p] == 116 and _tmp_doc[p + 1] == 97 and _tmp_doc[p + 2] == 98 and _tmp_doc[p + 3] == 108 and _tmp_doc[p + 4] == 101 and _tmp_doc[p + 5] == 32 { kind = 13; kw_len = 6 }
-        else if p + 6 < le and _tmp_doc[p] == 99 and _tmp_doc[p + 1] == 111 and _tmp_doc[p + 2] == 110 and _tmp_doc[p + 3] == 115 and _tmp_doc[p + 4] == 116 and _tmp_doc[p + 5] == 32 { kind = 14; kw_len = 6 }
-        if kind > 0 {
-            ns = p + kw_len
-            loop ns < le and _tmp_doc[ns] == 32 { ns += 1 }
-            ne = ns
-            loop ne < le {
-                c = _tmp_doc[ne]
-                if (c >= 97 and c <= 122) or (c >= 65 and c <= 90) or (c >= 48 and c <= 57) or c == 95 { ne += 1 } else { break }
-            }
-            if ne > ns {
-                if first == 0 { strata_common.j_ch(44) }
-                first = 0
-                strata_common.j_str("{\"name\":\"")
-                for k in ns..ne { strata_common.j_ch_escaped(_tmp_doc[k]) }
-                strata_common.j_str("\",\"kind\":")
-                strata_common.j_int(kind)
-                strata_common.j_str(",\"range\":{\"start\":{\"line\":")
-                strata_common.j_int(line)
-                strata_common.j_str(",\"character\":0},\"end\":{\"line\":")
-                strata_common.j_int(line)
-                strata_common.j_str(",\"character\":")
-                strata_common.j_int(le - ls)
-                strata_common.j_str("}},\"selectionRange\":{\"start\":{\"line\":")
-                strata_common.j_int(line)
-                strata_common.j_str(",\"character\":")
-                strata_common.j_int(ns - ls)
-                strata_common.j_str("},\"end\":{\"line\":")
-                strata_common.j_int(line)
-                strata_common.j_str(",\"character\":")
-                strata_common.j_int(ne - ls)
-                strata_common.j_str("}}}")
-            }
-        }
-        line += 1
-        i += 1
-    }
-    strata_common.j_str("]}")
-    strata_common.j_flush_lsp(1)
-}
-
-@no_alloc
-fn _handle_hover(path_ptr: i64) {
-    _run_strata_cmd("xray", path_ptr)
-    strata_common.j_reset()
-    strata_common.j_str("{\"jsonrpc\":\"2.0\",")
-    _emit_id_field()
-    strata_common.j_str(",\"result\":{\"contents\":{\"kind\":\"markdown\",\"value\":\"```json\\n")
-    if _sub_len > 0 {
-        limit = _sub_len
-        if limit > 8000 { limit = 8000 }
-        for k in 0..limit { strata_common.j_ch_escaped(_sub_out[k]) }
-    } else {
-        strata_common.j_str("{}")
-    }
-    strata_common.j_str("\\n```\"}}}")
-    strata_common.j_flush_lsp(1)
-}
-
-@no_alloc
 fn _write_tmp_doc(src_ptr: i64, n: i64) -> i64 {
     tf = "/tmp/.strata_lsp_buf.core"
     tp = sys.slice_ptr(_tmp_file[0..64])
@@ -487,85 +184,575 @@ fn _write_tmp_doc(src_ptr: i64, n: i64) -> i64 {
     _tmp_file[tf.len] = 0
     fd = sys.open(tp, 577, 420)
     if fd < 0 { return 0 }
-    strata_common.write_all(fd, src_ptr, n)
+    if n > 0 { strata_common.write_all(fd, src_ptr, n) }
     sys.close(fd)
     return 1
 }
 
+@no_alloc
+fn _reply_prefix() {
+    strata_lsp_io.o_reset()
+    strata_lsp_io.o_str("{\"jsonrpc\":\"2.0\",")
+    strata_lsp_io.emit_id_field()
+    strata_lsp_io.o_str(",\"result\":")
+}
+
+@no_alloc
+fn _reply_null() {
+    _reply_prefix()
+    strata_lsp_io.o_str("null}")
+    strata_lsp_io.o_flush_lsp(1)
+}
+
+@no_alloc
+fn _get_req_uri_path(mp: i64, mlen: i64) -> i64 {
+    upos = strata_lsp_io.find_key(mp, 0, mlen, "uri")
+    if upos < 0 { return 0 }
+    _uri_len = strata_lsp_io.read_json_str(mp, upos, mlen, sys.slice_ptr(_uri_buf[0..640]), 630)
+    if _uri_len <= 0 { return 0 }
+    _path_len = strata_lsp_io.uri_to_path(sys.slice_ptr(_uri_buf[0..640]), _uri_len, sys.slice_ptr(_path_buf[0..512]), 512)
+    if _path_len <= 0 { return 0 }
+    return 1
+}
+
+@no_alloc
+fn _get_pos(mp: i64, mlen: i64) -> i64 {
+    # Returns packed (line << 32) | col, or -1 if missing
+    ppos = strata_lsp_io.find_key(mp, 0, mlen, "position")
+    if ppos < 0 { ppos = 0 }
+    ln = strata_lsp_io.read_json_int(mp, strata_lsp_io.find_key(mp, ppos, mlen, "line"), mlen)
+    cl = strata_lsp_io.read_json_int(mp, strata_lsp_io.find_key(mp, ppos, mlen, "character"), mlen)
+    if ln < 0 or cl < 0 { return -1 }
+    return (ln << 32) | cl
+}
+
+@no_alloc
+fn _publish_diagnostics(uri_p: i64, uri_n: i64, target_path_p: i64, clear_only: i64) {
+    strata_lsp_io.o_reset()
+    strata_lsp_io.o_str("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"")
+    strata_lsp_io.o_span_esc(uri_p, 0, uri_n)
+    strata_lsp_io.o_str("\",\"diagnostics\":[")
+    if clear_only == 0 {
+        _run_strata_cmd("check", target_path_p)
+        sp = sys.slice_ptr(_sub_out[0..65536])
+        ok_pos = strata_lsp_io.find_key(sp, 0, _sub_len, "ok")
+        is_ok = 0
+        if ok_pos >= 0 and strata_common.rd_u8(sp + ok_pos) == 116 { is_ok = 1 }
+        if is_ok == 0 and _sub_rc != 0 {
+            ln = strata_lsp_io.read_json_int(sp, strata_lsp_io.find_key(sp, 0, _sub_len, "line"), _sub_len)
+            cl = strata_lsp_io.read_json_int(sp, strata_lsp_io.find_key(sp, 0, _sub_len, "col"), _sub_len)
+            if ln < 1 { ln = 1 }
+            if cl < 1 { cl = 1 }
+            # Compute end character spanning the offending token on active buffer
+            end_cl = cl
+            dp = strata_lsp_ws.doc_get(sys.slice_ptr(_path_buf[0..512]), _path_len)
+            dl = strata_lsp_ws.mod_len()
+            if dp != 0 and strata_lsp_sym.word_at(dp, dl, ln - 1, cl - 1) == 1 {
+                if strata_lsp_sym.w_end_col() > cl - 1 { end_cl = strata_lsp_sym.w_end_col() }
+            }
+            strata_lsp_io.o_str("{\"range\":{\"start\":{\"line\":")
+            strata_lsp_io.o_int(ln - 1)
+            strata_lsp_io.o_str(",\"character\":")
+            strata_lsp_io.o_int(cl - 1)
+            strata_lsp_io.o_str("},\"end\":{\"line\":")
+            strata_lsp_io.o_int(ln - 1)
+            strata_lsp_io.o_str(",\"character\":")
+            strata_lsp_io.o_int(end_cl)
+            strata_lsp_io.o_str("}},\"severity\":1,\"source\":\"strata\"")
+            cp = strata_lsp_io.find_key(sp, 0, _sub_len, "code")
+            clen = strata_lsp_io.read_json_str(sp, cp, _sub_len, sys.slice_ptr(_str_tmp2[0..512]), 32)
+            if clen > 0 {
+                strata_lsp_io.o_str(",\"code\":\"")
+                strata_lsp_io.o_span_esc(sys.slice_ptr(_str_tmp2[0..512]), 0, clen)
+                strata_lsp_io.o_str("\"")
+            }
+            strata_lsp_io.o_str(",\"message\":\"")
+            ep = strata_lsp_io.find_key(sp, 0, _sub_len, "error")
+            el = strata_lsp_io.read_json_str(sp, ep, _sub_len, sys.slice_ptr(_str_tmp[0..1024]), 512)
+            hl = 0
+            if el > 0 {
+                strata_lsp_io.o_span_esc(sys.slice_ptr(_str_tmp[0..1024]), 0, el)
+                hp = strata_lsp_io.find_key(sp, 0, _sub_len, "hint")
+                hl = strata_lsp_io.read_json_str(sp, hp, _sub_len, sys.slice_ptr(_str_tmp2[0..512]), 256)
+                if hl > 0 {
+                    strata_lsp_io.o_str(" (hint: ")
+                    strata_lsp_io.o_span_esc(sys.slice_ptr(_str_tmp2[0..512]), 0, hl)
+                    strata_lsp_io.o_str(")")
+                }
+            } else {
+                jstart = 0
+                loop jstart < _sub_len and strata_common.rd_u8(sp + jstart) != 123 { jstart += 1 }
+                if jstart > 1 {
+                    ml = jstart
+                    if ml > 300 { ml = 300 }
+                    strata_lsp_io.o_span_esc(sp, 0, ml)
+                } else {
+                    strata_lsp_io.o_str("compile error")
+                }
+            }
+            strata_lsp_io.o_str("\"}")
+        }
+    }
+    strata_lsp_io.o_str("]}}")
+    strata_lsp_io.o_flush_lsp(1)
+}
+
+@no_alloc
+fn _handle_hover(mp: i64, mlen: i64) {
+    if _get_req_uri_path(mp, mlen) == 0 { _reply_null(); return }
+    pos = _get_pos(mp, mlen)
+    dp = strata_lsp_ws.doc_get(sys.slice_ptr(_path_buf[0..512]), _path_len)
+    dl = strata_lsp_ws.mod_len()
+    if pos >= 0 and dp != 0 and strata_lsp_sym.word_at(dp, dl, pos >> 32, pos & 0xFFFFFFFF) == 1 {
+        np = strata_lsp_sym.w_name_ptr()
+        nl = strata_lsp_sym.w_name_len()
+        qp = strata_lsp_sym.w_qual_ptr()
+        ql = strata_lsp_sym.w_qual_len()
+        # 1. Qualified mod.sym
+        if ql > 0 {
+            mpl = strata_lsp_ws.resolve_module(sys.slice_ptr(_path_buf[0..512]), _path_len, qp, ql)
+            if mpl > 0 and strata_lsp_ws.load_module(strata_lsp_ws.mod_path_ptr()) > 0 {
+                if strata_lsp_sym.find_decl_in_buf(strata_lsp_ws.mod_buf_ptr(), strata_lsp_ws.mod_len(), np, nl, 1) == 1 {
+                    _reply_prefix()
+                    strata_lsp_io.o_str("{\"contents\":{\"kind\":\"markdown\",\"value\":\"```strata\\n")
+                    strata_lsp_io.o_span_esc(strata_lsp_sym.sig_ptr(), 0, strata_lsp_sym.sig_len())
+                    strata_lsp_io.o_str("\\n```")
+                    if strata_lsp_sym.doc_len() > 0 {
+                        strata_lsp_io.o_str("\\n\\n")
+                        strata_lsp_io.o_span_esc(strata_lsp_sym.doc_ptr(), 0, strata_lsp_sym.doc_len())
+                    }
+                    strata_lsp_io.o_str("\\n\\n*Defined in `")
+                    strata_lsp_io.o_span_esc(qp, 0, ql)
+                    strata_lsp_io.o_str(".core` line ")
+                    strata_lsp_io.o_int(strata_lsp_sym.decl_line() + 1)
+                    strata_lsp_io.o_str("*\"}}}")
+                    strata_lsp_io.o_flush_lsp(1)
+                    return
+                }
+            }
+        }
+        # 2. Local declaration
+        if strata_lsp_sym.find_decl_in_buf(dp, dl, np, nl, 1) == 1 {
+            _reply_prefix()
+            strata_lsp_io.o_str("{\"contents\":{\"kind\":\"markdown\",\"value\":\"```strata\\n")
+            strata_lsp_io.o_span_esc(strata_lsp_sym.sig_ptr(), 0, strata_lsp_sym.sig_len())
+            strata_lsp_io.o_str("\\n```")
+            if strata_lsp_sym.doc_len() > 0 {
+                strata_lsp_io.o_str("\\n\\n")
+                strata_lsp_io.o_span_esc(strata_lsp_sym.doc_ptr(), 0, strata_lsp_sym.doc_len())
+            }
+            strata_lsp_io.o_str("\\n\\n*Line ")
+            strata_lsp_io.o_int(strata_lsp_sym.decl_line() + 1)
+            strata_lsp_io.o_str("*\"}}}")
+            strata_lsp_io.o_flush_lsp(1)
+            return
+        }
+        # 3. Built-in / @attribute docs
+        strata_lsp_io.o_reset()
+        strata_lsp_io.o_str("{\"jsonrpc\":\"2.0\",")
+        strata_lsp_io.emit_id_field()
+        strata_lsp_io.o_str(",\"result\":{\"contents\":{\"kind\":\"markdown\",\"value\":\"")
+        if strata_lsp_ws.emit_builtin_hover(np, nl) == 1 {
+            strata_lsp_io.o_str("\"}}}")
+            strata_lsp_io.o_flush_lsp(1)
+            return
+        }
+    }
+    _reply_null()
+}
+
+@no_alloc
+fn _handle_completion(mp: i64, mlen: i64) {
+    if _get_req_uri_path(mp, mlen) == 0 { _reply_prefix(); strata_lsp_io.o_str("[]}"); strata_lsp_io.o_flush_lsp(1); return }
+    pos = _get_pos(mp, mlen)
+    dp = strata_lsp_ws.doc_get(sys.slice_ptr(_path_buf[0..512]), _path_len)
+    dl = strata_lsp_ws.mod_len()
+    _reply_prefix()
+    strata_lsp_io.o_str("{\"isIncomplete\":false,\"items\":[")
+    first = 1
+    if pos >= 0 and dp != 0 {
+        ln = pos >> 32
+        cl = pos & 0xFFFFFFFF
+        ls = strata_lsp_io.line_to_offset(dp, dl, ln)
+        # Walk back over identifier prefix before cursor
+        pe = ls + cl
+        if pe > dl { pe = dl }
+        ps = pe
+        loop ps > ls and strata_lsp_io.is_ident_ch(strata_common.rd_u8(dp + ps - 1)) == 1 { ps -= 1 }
+        if ps > ls and strata_common.rd_u8(dp + ps - 1) == 64 {
+            first = strata_lsp_ws.emit_attr_completions(first)
+        } else if ps > ls and strata_common.rd_u8(dp + ps - 1) == 46 {
+            # Qualifier before '.'
+            qe = ps - 1
+            qs = qe
+            loop qs > ls and strata_lsp_io.is_ident_ch(strata_common.rd_u8(dp + qs - 1)) == 1 { qs -= 1 }
+            if strata_lsp_io.span_eq(dp, qs, qe, "std") == 1 {
+                first = strata_lsp_ws.emit_std_module_completions(dp + ps, pe - ps, first)
+            } else if qe > qs {
+                mpl = strata_lsp_ws.resolve_module(sys.slice_ptr(_path_buf[0..512]), _path_len, dp + qs, qe - qs)
+                if mpl > 0 and strata_lsp_ws.load_module(strata_lsp_ws.mod_path_ptr()) > 0 {
+                    first = strata_lsp_sym.collect_module_completions(strata_lsp_ws.mod_buf_ptr(), strata_lsp_ws.mod_len(), dp + ps, pe - ps, first)
+                }
+            }
+        } else {
+            first = strata_lsp_sym.collect_module_completions(dp, dl, dp + ps, pe - ps, first)
+            first = strata_lsp_ws.emit_kw_builtin_completions(first)
+        }
+    } else {
+        first = strata_lsp_ws.emit_kw_builtin_completions(first)
+    }
+    strata_lsp_io.o_str("]}}")
+    strata_lsp_io.o_flush_lsp(1)
+}
+
+@no_alloc
+fn _handle_signature_help(mp: i64, mlen: i64) {
+    if _get_req_uri_path(mp, mlen) == 0 { _reply_null(); return }
+    pos = _get_pos(mp, mlen)
+    dp = strata_lsp_ws.doc_get(sys.slice_ptr(_path_buf[0..512]), _path_len)
+    dl = strata_lsp_ws.mod_len()
+    if pos < 0 or dp == 0 or strata_lsp_sym.find_enclosing_call(dp, dl, pos >> 32, pos & 0xFFFFFFFF) == 0 {
+        _reply_null(); return
+    }
+    np = strata_lsp_sym.w_name_ptr()
+    nl = strata_lsp_sym.w_name_len()
+    qp = strata_lsp_sym.w_qual_ptr()
+    ql = strata_lsp_sym.w_qual_len()
+    found = 0
+    if ql > 0 {
+        mpl = strata_lsp_ws.resolve_module(sys.slice_ptr(_path_buf[0..512]), _path_len, qp, ql)
+        if mpl > 0 and strata_lsp_ws.load_module(strata_lsp_ws.mod_path_ptr()) > 0 {
+            found = strata_lsp_sym.find_decl_in_buf(strata_lsp_ws.mod_buf_ptr(), strata_lsp_ws.mod_len(), np, nl, 1)
+        }
+    }
+    if found == 0 {
+        found = strata_lsp_sym.find_decl_in_buf(dp, dl, np, nl, 1)
+    }
+    if found == 0 { _reply_null(); return }
+    _reply_prefix()
+    strata_lsp_io.o_str("{\"signatures\":[{\"label\":\"")
+    strata_lsp_io.o_span_esc(strata_lsp_sym.sig_ptr(), 0, strata_lsp_sym.sig_len())
+    strata_lsp_io.o_str("\"")
+    if strata_lsp_sym.doc_len() > 0 {
+        strata_lsp_io.o_str(",\"documentation\":\"")
+        strata_lsp_io.o_span_esc(strata_lsp_sym.doc_ptr(), 0, strata_lsp_sym.doc_len())
+        strata_lsp_io.o_str("\"")
+    }
+    strata_lsp_io.o_str("}],\"activeSignature\":0,\"activeParameter\":")
+    strata_lsp_io.o_int(strata_lsp_sym.call_arg_idx())
+    strata_lsp_io.o_str("}}")
+    strata_lsp_io.o_flush_lsp(1)
+}
+
+@no_alloc
+fn _handle_definition(mp: i64, mlen: i64) {
+    if _get_req_uri_path(mp, mlen) == 0 { _reply_null(); return }
+    pos = _get_pos(mp, mlen)
+    dp = strata_lsp_ws.doc_get(sys.slice_ptr(_path_buf[0..512]), _path_len)
+    dl = strata_lsp_ws.mod_len()
+    if pos < 0 or dp == 0 or strata_lsp_sym.word_at(dp, dl, pos >> 32, pos & 0xFFFFFFFF) == 0 {
+        _reply_null(); return
+    }
+    np = strata_lsp_sym.w_name_ptr()
+    nl = strata_lsp_sym.w_name_len()
+    qp = strata_lsp_sym.w_qual_ptr()
+    ql = strata_lsp_sym.w_qual_len()
+    # Jump to module file on `import std.foo` or `import foo`
+    if strata_lsp_sym.w_is_import() == 1 {
+        mpl = strata_lsp_ws.resolve_module(sys.slice_ptr(_path_buf[0..512]), _path_len, np, nl)
+        if mpl > 0 {
+            _reply_prefix()
+            strata_lsp_io.o_str("{\"uri\":\"")
+            strata_lsp_io.o_path_uri_esc(strata_lsp_ws.mod_path_ptr(), mpl)
+            strata_lsp_io.o_str("\",\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":0}}}}")
+            strata_lsp_io.o_flush_lsp(1)
+            return
+        }
+    }
+    if ql > 0 {
+        mpl = strata_lsp_ws.resolve_module(sys.slice_ptr(_path_buf[0..512]), _path_len, qp, ql)
+        if mpl > 0 and strata_lsp_ws.load_module(strata_lsp_ws.mod_path_ptr()) > 0 {
+            if strata_lsp_sym.find_decl_in_buf(strata_lsp_ws.mod_buf_ptr(), strata_lsp_ws.mod_len(), np, nl, 1) == 1 {
+                _reply_prefix()
+                strata_lsp_io.o_str("{\"uri\":\"")
+                strata_lsp_io.o_path_uri_esc(strata_lsp_ws.mod_path_ptr(), mpl)
+                strata_lsp_io.o_str("\",\"range\":{\"start\":{\"line\":")
+                strata_lsp_io.o_int(strata_lsp_sym.decl_line())
+                strata_lsp_io.o_str(",\"character\":")
+                strata_lsp_io.o_int(strata_lsp_sym.decl_col())
+                strata_lsp_io.o_str("},\"end\":{\"line\":")
+                strata_lsp_io.o_int(strata_lsp_sym.decl_line())
+                strata_lsp_io.o_str(",\"character\":")
+                strata_lsp_io.o_int(strata_lsp_sym.decl_end_col())
+                strata_lsp_io.o_str("}}}}")
+                strata_lsp_io.o_flush_lsp(1)
+                return
+            }
+        }
+    }
+    if strata_lsp_sym.find_decl_in_buf(dp, dl, np, nl, 1) == 1 {
+        _reply_prefix()
+        strata_lsp_io.o_str("{\"uri\":\"")
+        strata_lsp_io.o_path_uri_esc(sys.slice_ptr(_path_buf[0..512]), _path_len)
+        strata_lsp_io.o_str("\",\"range\":{\"start\":{\"line\":")
+        strata_lsp_io.o_int(strata_lsp_sym.decl_line())
+        strata_lsp_io.o_str(",\"character\":")
+        strata_lsp_io.o_int(strata_lsp_sym.decl_col())
+        strata_lsp_io.o_str("},\"end\":{\"line\":")
+        strata_lsp_io.o_int(strata_lsp_sym.decl_line())
+        strata_lsp_io.o_str(",\"character\":")
+        strata_lsp_io.o_int(strata_lsp_sym.decl_end_col())
+        strata_lsp_io.o_str("}}}}")
+        strata_lsp_io.o_flush_lsp(1)
+        return
+    }
+    _reply_null()
+}
+
+@no_alloc
+fn _handle_code_action(mp: i64, mlen: i64) {
+    if _get_req_uri_path(mp, mlen) == 0 { _reply_prefix(); strata_lsp_io.o_str("[]}"); strata_lsp_io.o_flush_lsp(1); return }
+    _reply_prefix()
+    strata_lsp_io.o_str("[")
+    # Extract "did you mean '<sug>'" from diagnostic message inside request context
+    needle = "did you mean '"
+    hit = -1
+    i = 0
+    loop i + needle.len + 2 < mlen {
+        if strata_lsp_io.span_eq(mp, i, i + needle.len, needle) == 1 { hit = i + needle.len; break }
+        i += 1
+    }
+    if hit > 0 {
+        se = hit
+        loop se < mlen and strata_common.rd_u8(mp + se) != 39 and se - hit < 100 { se += 1 }
+        if se > hit {
+            ln = strata_lsp_io.read_json_int(mp, strata_lsp_io.find_key(mp, 0, mlen, "line"), mlen)
+            cl = strata_lsp_io.read_json_int(mp, strata_lsp_io.find_key(mp, 0, mlen, "character"), mlen)
+            if ln < 0 { ln = 0 }
+            if cl < 0 { cl = 0 }
+            end_cl = cl + 1
+            dp = strata_lsp_ws.doc_get(sys.slice_ptr(_path_buf[0..512]), _path_len)
+            if dp != 0 and strata_lsp_sym.word_at(dp, strata_lsp_ws.mod_len(), ln, cl) == 1 {
+                cl = strata_lsp_sym.w_start_col()
+                end_cl = strata_lsp_sym.w_end_col()
+            }
+            strata_lsp_io.o_str("{\"title\":\"Replace with '")
+            strata_lsp_io.o_span_esc(mp, hit, se)
+            strata_lsp_io.o_str("'\",\"kind\":\"quickfix\",\"isPreferred\":true,\"edit\":{\"changes\":{\"")
+            strata_lsp_io.o_span_esc(sys.slice_ptr(_uri_buf[0..640]), 0, _uri_len)
+            strata_lsp_io.o_str("\":[{\"range\":{\"start\":{\"line\":")
+            strata_lsp_io.o_int(ln)
+            strata_lsp_io.o_str(",\"character\":")
+            strata_lsp_io.o_int(cl)
+            strata_lsp_io.o_str("},\"end\":{\"line\":")
+            strata_lsp_io.o_int(ln)
+            strata_lsp_io.o_str(",\"character\":")
+            strata_lsp_io.o_int(end_cl)
+            strata_lsp_io.o_str("}},\"newText\":\"")
+            strata_lsp_io.o_span_esc(mp, hit, se)
+            strata_lsp_io.o_str("\"}]}}}")
+        }
+    }
+    strata_lsp_io.o_str("]}")
+    strata_lsp_io.o_flush_lsp(1)
+}
+
+@no_alloc
+fn _handle_formatting(mp: i64, mlen: i64) {
+    if _get_req_uri_path(mp, mlen) == 0 { _reply_prefix(); strata_lsp_io.o_str("[]}"); strata_lsp_io.o_flush_lsp(1); return }
+    dp = strata_lsp_ws.doc_get(sys.slice_ptr(_path_buf[0..512]), _path_len)
+    dl = strata_lsp_ws.mod_len()
+    if dp == 0 or dl <= 0 { _reply_prefix(); strata_lsp_io.o_str("[]}"); strata_lsp_io.o_flush_lsp(1); return }
+    flen = strata_lsp_sym.format_doc(dp, dl, sys.slice_ptr(_fmt_buf[0..131072]), 131070)
+    # Count original lines for full-document replacement range
+    lines = 0
+    for i in 0..dl {
+        if strata_common.rd_u8(dp + i) == 10 { lines += 1 }
+    }
+    _reply_prefix()
+    strata_lsp_io.o_str("[{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":")
+    strata_lsp_io.o_int(lines + 1)
+    strata_lsp_io.o_str(",\"character\":0}},\"newText\":\"")
+    strata_lsp_io.o_span_esc(sys.slice_ptr(_fmt_buf[0..131072]), 0, flen)
+    strata_lsp_io.o_str("\"}]}")
+    strata_lsp_io.o_flush_lsp(1)
+}
+
+@no_alloc
+fn _handle_initialize(mp: i64, mlen: i64) {
+    # Capture workspace root from rootUri if present
+    rp = strata_lsp_io.find_key(mp, 0, mlen, "rootUri")
+    if rp >= 0 {
+        rn = strata_lsp_io.read_json_str(mp, rp, mlen, sys.slice_ptr(_uri_buf[0..640]), 630)
+        if rn > 0 {
+            wn = strata_lsp_io.uri_to_path(sys.slice_ptr(_uri_buf[0..640]), rn, sys.slice_ptr(_path_buf[0..512]), 512)
+            if wn > 0 { strata_lsp_ws.set_ws_root(sys.slice_ptr(_path_buf[0..512]), wn) }
+        }
+    }
+    _reply_prefix()
+    strata_lsp_io.o_str("{\"capabilities\":{")
+    strata_lsp_io.o_str("\"textDocumentSync\":{\"openClose\":true,\"change\":1,\"save\":{\"includeText\":true}},")
+    strata_lsp_io.o_str("\"documentSymbolProvider\":true,")
+    strata_lsp_io.o_str("\"workspaceSymbolProvider\":true,")
+    strata_lsp_io.o_str("\"hoverProvider\":true,")
+    strata_lsp_io.o_str("\"completionProvider\":{\"triggerCharacters\":[\".\",\"@\"]},")
+    strata_lsp_io.o_str("\"signatureHelpProvider\":{\"triggerCharacters\":[\"(\",\",\"]},")
+    strata_lsp_io.o_str("\"definitionProvider\":true,")
+    strata_lsp_io.o_str("\"referencesProvider\":true,")
+    strata_lsp_io.o_str("\"documentHighlightProvider\":true,")
+    strata_lsp_io.o_str("\"renameProvider\":{\"prepareProvider\":true},")
+    strata_lsp_io.o_str("\"codeActionProvider\":{\"codeActionKinds\":[\"quickfix\"]},")
+    strata_lsp_io.o_str("\"documentFormattingProvider\":true,")
+    strata_lsp_io.o_str("\"foldingRangeProvider\":true,")
+    strata_lsp_io.o_str("\"semanticTokensProvider\":{\"legend\":{\"tokenTypes\":[\"namespace\",\"type\",\"struct\",\"enum\",\"function\",\"method\",\"variable\",\"parameter\",\"keyword\",\"comment\",\"string\",\"number\",\"macro\",\"operator\"],\"tokenModifiers\":[]},\"full\":true}")
+    strata_lsp_io.o_str("},\"serverInfo\":{\"name\":\"strata-lsp\",\"version\":\"0.9.0\"}}}")
+    strata_lsp_io.o_flush_lsp(1)
+}
+
 _init_strata_bin()
-mp = sys.slice_ptr(_in_buf[0..65536])
-up = sys.slice_ptr(_uri_buf[0..640])
-pp = sys.slice_ptr(_path_buf[0..512])
+mp = sys.slice_ptr(_in_buf[0..262144])
 shutdown_req = 0
 
 loop 1 == 1 {
     mlen = _read_lsp_msg()
     if mlen < 0 { break }
     if mlen == 0 { continue }
-    has_id = _extract_id(mp, mlen)
-    mpos = _find_key(mp, 0, mlen, "method")
+    has_id = strata_lsp_io.extract_id(mp, mlen)
+    mpos = strata_lsp_io.find_key(mp, 0, mlen, "method")
     if mpos < 0 { continue }
-    mn = _read_json_str(mp, mpos, mlen, sys.slice_ptr(_out_buf[0..32768]), 128)
-    msl = _out_buf[0..mn]
+    mn = strata_lsp_io.read_json_str(mp, mpos, mlen, sys.slice_ptr(_str_tmp2[0..512]), 128)
+    msl = _str_tmp2[0..mn]
     if string.eq(msl, "initialize") == 1 {
-        strata_common.j_reset()
-        strata_common.j_str("{\"jsonrpc\":\"2.0\",")
-        _emit_id_field()
-        strata_common.j_str(",\"result\":{\"capabilities\":{\"textDocumentSync\":1,\"documentSymbolProvider\":true,\"hoverProvider\":true},\"serverInfo\":{\"name\":\"strata-lsp\",\"version\":\"0.9.0\"}}}")
-        strata_common.j_flush_lsp(1)
+        _handle_initialize(mp, mlen)
     } else if string.eq(msl, "shutdown") == 1 {
         shutdown_req = 1
-        strata_common.j_reset()
-        strata_common.j_str("{\"jsonrpc\":\"2.0\",")
-        _emit_id_field()
-        strata_common.j_str(",\"result\":null}")
-        strata_common.j_flush_lsp(1)
+        _reply_null()
     } else if string.eq(msl, "exit") == 1 {
         if shutdown_req == 1 { exit(0) } else { exit(1) }
     } else if string.eq(msl, "textDocument/didOpen") == 1 or string.eq(msl, "textDocument/didChange") == 1 or string.eq(msl, "textDocument/didSave") == 1 {
-        upos = _find_key(mp, 0, mlen, "uri")
-        un = _read_json_str(mp, upos, mlen, up, 630)
-        if un > 0 and _uri_to_path(up, un) == 1 {
-            tpos = _find_key(mp, 0, mlen, "text")
+        if _get_req_uri_path(mp, mlen) == 1 {
+            tpos = strata_lsp_io.find_key(mp, 0, mlen, "text")
             if tpos >= 0 {
-                tn = _read_json_str(mp, tpos, mlen, sys.slice_ptr(_tmp_doc[0..65536]), 65530)
-                if tn >= 0 and _write_tmp_doc(sys.slice_ptr(_tmp_doc[0..65536]), tn) == 1 {
-                    _publish_diagnostics(up, un, sys.slice_ptr(_tmp_file[0..64]))
+                tn = strata_lsp_io.read_json_str(mp, tpos, mlen, sys.slice_ptr(_doc_text[0..131072]), 131060)
+                if tn >= 0 {
+                    strata_lsp_ws.doc_put(sys.slice_ptr(_path_buf[0..512]), _path_len, sys.slice_ptr(_doc_text[0..131072]), tn)
+                    if _write_tmp_doc(sys.slice_ptr(_doc_text[0..131072]), tn) == 1 {
+                        _publish_diagnostics(sys.slice_ptr(_uri_buf[0..640]), _uri_len, sys.slice_ptr(_tmp_file[0..64]), 0)
+                    }
                 }
             } else {
-                _publish_diagnostics(up, un, pp)
+                _publish_diagnostics(sys.slice_ptr(_uri_buf[0..640]), _uri_len, sys.slice_ptr(_path_buf[0..512]), 0)
             }
         }
+    } else if string.eq(msl, "textDocument/didClose") == 1 {
+        if _get_req_uri_path(mp, mlen) == 1 {
+            strata_lsp_ws.doc_close(sys.slice_ptr(_path_buf[0..512]), _path_len)
+            _publish_diagnostics(sys.slice_ptr(_uri_buf[0..640]), _uri_len, sys.slice_ptr(_path_buf[0..512]), 1)
+        }
     } else if string.eq(msl, "textDocument/documentSymbol") == 1 {
-        upos = _find_key(mp, 0, mlen, "uri")
-        un = _read_json_str(mp, upos, mlen, up, 630)
-        if un > 0 and _uri_to_path(up, un) == 1 {
-            _handle_doc_symbols(pp)
-        } else if has_id == 1 {
-            strata_common.j_reset()
-            strata_common.j_str("{\"jsonrpc\":\"2.0\",")
-            _emit_id_field()
-            strata_common.j_str(",\"result\":[]}")
-            strata_common.j_flush_lsp(1)
-        }
+        if _get_req_uri_path(mp, mlen) == 1 {
+            dp = strata_lsp_ws.doc_get(sys.slice_ptr(_path_buf[0..512]), _path_len)
+            _reply_prefix()
+            if dp != 0 { strata_lsp_sym.emit_doc_symbols(dp, strata_lsp_ws.mod_len()) } else { strata_lsp_io.o_str("[]") }
+            strata_lsp_io.o_str("}"); strata_lsp_io.o_flush_lsp(1)
+        } else { _reply_prefix(); strata_lsp_io.o_str("[]}"); strata_lsp_io.o_flush_lsp(1) }
+    } else if string.eq(msl, "workspace/symbol") == 1 {
+        qpos = strata_lsp_io.find_key(mp, 0, mlen, "query")
+        qn = strata_lsp_io.read_json_str(mp, qpos, mlen, sys.slice_ptr(_str_tmp2[0..512]), 128)
+        if qn < 0 { qn = 0 }
+        _reply_prefix()
+        strata_lsp_ws.emit_workspace_symbols(sys.slice_ptr(_str_tmp2[0..512]), qn)
+        strata_lsp_io.o_str("}"); strata_lsp_io.o_flush_lsp(1)
     } else if string.eq(msl, "textDocument/hover") == 1 {
-        upos = _find_key(mp, 0, mlen, "uri")
-        un = _read_json_str(mp, upos, mlen, up, 630)
-        if un > 0 and _uri_to_path(up, un) == 1 {
-            _handle_hover(pp)
-        } else if has_id == 1 {
-            strata_common.j_reset()
-            strata_common.j_str("{\"jsonrpc\":\"2.0\",")
-            _emit_id_field()
-            strata_common.j_str(",\"result\":null}")
-            strata_common.j_flush_lsp(1)
-        }
+        _handle_hover(mp, mlen)
+    } else if string.eq(msl, "textDocument/completion") == 1 {
+        _handle_completion(mp, mlen)
+    } else if string.eq(msl, "textDocument/signatureHelp") == 1 {
+        _handle_signature_help(mp, mlen)
+    } else if string.eq(msl, "textDocument/definition") == 1 {
+        _handle_definition(mp, mlen)
+    } else if string.eq(msl, "textDocument/references") == 1 {
+        if _get_req_uri_path(mp, mlen) == 1 {
+            pos = _get_pos(mp, mlen)
+            dp = strata_lsp_ws.doc_get(sys.slice_ptr(_path_buf[0..512]), _path_len)
+            if pos >= 0 and dp != 0 and strata_lsp_sym.word_at(dp, strata_lsp_ws.mod_len(), pos >> 32, pos & 0xFFFFFFFF) == 1 {
+                _reply_prefix()
+                strata_lsp_ws.emit_workspace_refs(sys.slice_ptr(_path_buf[0..512]), _path_len, dp, strata_lsp_ws.mod_len(), strata_lsp_sym.w_name_ptr(), strata_lsp_sym.w_name_len())
+                strata_lsp_io.o_str("}"); strata_lsp_io.o_flush_lsp(1)
+            } else { _reply_prefix(); strata_lsp_io.o_str("[]}"); strata_lsp_io.o_flush_lsp(1) }
+        } else { _reply_prefix(); strata_lsp_io.o_str("[]}"); strata_lsp_io.o_flush_lsp(1) }
+    } else if string.eq(msl, "textDocument/documentHighlight") == 1 {
+        if _get_req_uri_path(mp, mlen) == 1 {
+            pos = _get_pos(mp, mlen)
+            dp = strata_lsp_ws.doc_get(sys.slice_ptr(_path_buf[0..512]), _path_len)
+            dl = strata_lsp_ws.mod_len()
+            if pos >= 0 and dp != 0 and strata_lsp_sym.word_at(dp, dl, pos >> 32, pos & 0xFFFFFFFF) == 1 {
+                _reply_prefix(); strata_lsp_io.o_str("[")
+                strata_lsp_sym.emit_sym_hits(dp, dl, strata_lsp_sym.w_name_ptr(), strata_lsp_sym.w_name_len(), 0, 0, 0, 0, 0, 1)
+                strata_lsp_io.o_str("]}"); strata_lsp_io.o_flush_lsp(1)
+            } else { _reply_prefix(); strata_lsp_io.o_str("[]}"); strata_lsp_io.o_flush_lsp(1) }
+        } else { _reply_prefix(); strata_lsp_io.o_str("[]}"); strata_lsp_io.o_flush_lsp(1) }
+    } else if string.eq(msl, "textDocument/prepareRename") == 1 {
+        if _get_req_uri_path(mp, mlen) == 1 {
+            pos = _get_pos(mp, mlen)
+            dp = strata_lsp_ws.doc_get(sys.slice_ptr(_path_buf[0..512]), _path_len)
+            if pos >= 0 and dp != 0 and strata_lsp_sym.word_at(dp, strata_lsp_ws.mod_len(), pos >> 32, pos & 0xFFFFFFFF) == 1 and strata_lsp_io.is_keyword_span(strata_lsp_sym.w_name_ptr(), 0, strata_lsp_sym.w_name_len()) == 0 {
+                _reply_prefix()
+                strata_lsp_io.o_str("{\"range\":{\"start\":{\"line\":")
+                strata_lsp_io.o_int(pos >> 32)
+                strata_lsp_io.o_str(",\"character\":")
+                strata_lsp_io.o_int(strata_lsp_sym.w_start_col())
+                strata_lsp_io.o_str("},\"end\":{\"line\":")
+                strata_lsp_io.o_int(pos >> 32)
+                strata_lsp_io.o_str(",\"character\":")
+                strata_lsp_io.o_int(strata_lsp_sym.w_end_col())
+                strata_lsp_io.o_str("}},\"placeholder\":\"")
+                strata_lsp_io.o_span_esc(strata_lsp_sym.w_name_ptr(), 0, strata_lsp_sym.w_name_len())
+                strata_lsp_io.o_str("\"}}")
+                strata_lsp_io.o_flush_lsp(1)
+            } else { _reply_null() }
+        } else { _reply_null() }
+    } else if string.eq(msl, "textDocument/rename") == 1 {
+        if _get_req_uri_path(mp, mlen) == 1 {
+            pos = _get_pos(mp, mlen)
+            np_pos = strata_lsp_io.find_key(mp, 0, mlen, "newName")
+            nn = strata_lsp_io.read_json_str(mp, np_pos, mlen, sys.slice_ptr(_str_tmp2[0..512]), 128)
+            dp = strata_lsp_ws.doc_get(sys.slice_ptr(_path_buf[0..512]), _path_len)
+            dl = strata_lsp_ws.mod_len()
+            if nn > 0 and pos >= 0 and dp != 0 and strata_lsp_sym.word_at(dp, dl, pos >> 32, pos & 0xFFFFFFFF) == 1 {
+                _reply_prefix()
+                strata_lsp_io.o_str("{\"changes\":{\"")
+                strata_lsp_io.o_span_esc(sys.slice_ptr(_uri_buf[0..640]), 0, _uri_len)
+                strata_lsp_io.o_str("\":[")
+                strata_lsp_sym.emit_sym_hits(dp, dl, strata_lsp_sym.w_name_ptr(), strata_lsp_sym.w_name_len(), 2, 0, 0, sys.slice_ptr(_str_tmp2[0..512]), nn, 1)
+                strata_lsp_io.o_str("]}}}")
+                strata_lsp_io.o_flush_lsp(1)
+            } else { _reply_null() }
+        } else { _reply_null() }
+    } else if string.eq(msl, "textDocument/codeAction") == 1 {
+        _handle_code_action(mp, mlen)
+    } else if string.eq(msl, "textDocument/formatting") == 1 {
+        _handle_formatting(mp, mlen)
+    } else if string.eq(msl, "textDocument/foldingRange") == 1 {
+        if _get_req_uri_path(mp, mlen) == 1 {
+            dp = strata_lsp_ws.doc_get(sys.slice_ptr(_path_buf[0..512]), _path_len)
+            _reply_prefix()
+            if dp != 0 { strata_lsp_sym.emit_folding_ranges(dp, strata_lsp_ws.mod_len()) } else { strata_lsp_io.o_str("[]") }
+            strata_lsp_io.o_str("}"); strata_lsp_io.o_flush_lsp(1)
+        } else { _reply_prefix(); strata_lsp_io.o_str("[]}"); strata_lsp_io.o_flush_lsp(1) }
+    } else if string.eq(msl, "textDocument/semanticTokens/full") == 1 {
+        if _get_req_uri_path(mp, mlen) == 1 {
+            dp = strata_lsp_ws.doc_get(sys.slice_ptr(_path_buf[0..512]), _path_len)
+            _reply_prefix()
+            if dp != 0 { strata_lsp_sym.emit_semantic_tokens(dp, strata_lsp_ws.mod_len()) } else { strata_lsp_io.o_str("{\"data\":[]}") }
+            strata_lsp_io.o_str("}"); strata_lsp_io.o_flush_lsp(1)
+        } else { _reply_prefix(); strata_lsp_io.o_str("{\"data\":[]}}"); strata_lsp_io.o_flush_lsp(1) }
     } else if has_id == 1 {
-        strata_common.j_reset()
-        strata_common.j_str("{\"jsonrpc\":\"2.0\",")
-        _emit_id_field()
-        strata_common.j_str(",\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}")
-        strata_common.j_flush_lsp(1)
+        strata_lsp_io.o_reset()
+        strata_lsp_io.o_str("{\"jsonrpc\":\"2.0\",")
+        strata_lsp_io.emit_id_field()
+        strata_lsp_io.o_str(",\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}")
+        strata_lsp_io.o_flush_lsp(1)
     }
 }
 exit(0)
