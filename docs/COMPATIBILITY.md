@@ -15,10 +15,12 @@ Legend:
 
 | Target | Arch / Format | W^X | Zero `libc` | Status & Verification |
 | --- | --- | --- | --- | --- |
-| **`linux-x86_64`** | x86-64 / ELF64 (`PT_LOAD` RX + RW) | Yes | Yes (default) | **Primary target.** Verified live across all 28 `scripts/test.sh` groups, 73 test files (180/180 tests), `suite/`, and self-hosted Stage 2 fixed point. Optional `--vulkan` links `libvulkan.so.1` dynamically. |
+| **`linux-x86_64`** | x86-64 / ELF64 (`PT_LOAD` RX + RW) | Yes | Yes (default) | **Primary target.** Verified live across all 28 `scripts/test.sh` groups, **91** test files (`244` passed, `0` failed, `3` skipped), `suite/`, and self-hosted Stage 2 fixed point. Optional `--vulkan` links `libvulkan.so.1` dynamically. |
 | **`windows-x86_64`** | x86-64 / PE32+ (`.text`/`.rdata`/`.data` + optional `.rsrc`) | Yes | Yes (`KERNEL32`/`USER32`/`GDI32` only) | **Cross-compiled natively** (zero LLVM/MinGW). Verified structurally (`file(1)`, MZ/PE32+/W^X/IAT/`.rsrc` parser checks). Not executed live on Windows Explorer in the Linux CI sandbox. |
 | **`universal-x86_64`** | SUEF v1 (PE32+ outer + ELF64 overlay + SHA-256 TOC) | Yes | Yes | **Verified live** on Linux (`strata-pack`, `strata-exec`, `inspect`, `sign`/`verify-sig`, `exec`, `--icon` `.rsrc`). Windows side uses the PE32+ outer header directly. |
 | **`linux-arm64`** | AArch64 / ELF64 (`EM_AARCH64=183`, 64 KB align) | Yes | Yes | **Experimental subset.** Supports functions (recursion, ≤8 params, 32 locals), control flow, scalar ops, `print`, `exit`. Rejects `table`/`struct`/`buf`/`import`/`enum`/`const` with exit `2`. Verified by ELF64/W^X header checks and independent A64 simulator (**no `qemu-aarch64` in CI/sandbox**). |
+| **`android-arm64`** | AArch64 / ELF64 (static Termux CLI & PIC `NativeActivity` `.so`) | Yes | Yes (NDK-free) | **Experimental.** See [ANDROID.md](ANDROID.md) & [ANDROID_VULKAN.md](ANDROID_VULKAN.md). Structurally verified on Linux host; **no Android device/`aapt2`/`spirv-val` in CI sandbox**. |
+| **`esp32-c3`** | RV32IM / `0xE9` firmware image (`chip_id=5`) | N/A | Yes (bare-metal) | **Experimental.** See [ESP32.md](ESP32.md). Binary header/checksum verified; **no ESP32-C3 hardware/QEMU in CI sandbox**. |
 | **macOS (`darwin-*`)** | Mach-O | — | — | **No** |
 | **BSD / RISC-V / WASM** | — | — | — | **No** |
 
@@ -47,15 +49,20 @@ Legend:
 | `strata debug` (interactive debugger) | Yes | No | No | No |
 | `strata fuzz` | Yes | No | No | No |
 | `sign` / `verify-sig` (symmetric HMAC-SHA256, RFC 4231) | Yes | Yes (file-level) | Yes | Yes (file-level) |
+| Structured diagnostics (`E1001`, `E2001`–`E2006`, `E2008`, hints, JSON) | Yes | Compile-time (host) | Yes | Partial (`E2003`/span) |
+| Adapters (`strata-lsp`, `strata-mcp`) | Yes | No (Linux host) | No | No |
 
 ---
 
-## 3. Standard Library Matrix (All 40 `std.*` Modules)
+## 3. Standard Library Matrix (All **58** `std.*` Modules)
 
 | Module | `linux-x86_64` | `windows-x86_64` | Notes |
 | --- | --- | --- | --- |
 | `arena`, `list`, `flist`, `strlist`, `strbuf`, `dict` | Yes | Yes* | Zero-GC arena containers (*requires `std.arena` mmap backend) |
-| `collections`, `math`, `re`, `json`, `json_scan`, `toml`, `codec`, `sha256`, `path`, `string`, `fmt` | Yes | Yes | Pure compute / slice helpers (0 OS deps; `std.string` has 0 imports) |
+| `bits`, `cli`, `collections`, `compress`, `csv`, `ini`, `math`, `rand`, `re`, `sort`, `json`, `json_scan`, `toml`, `xml`, `codec`, `sha256`, `uuid`, `path`, `string`, `fmt`, `vec` | Yes | Yes | Pure compute / slice / data-format helpers (0 OS deps; `std.string` has 0 imports) |
+| `audio`, `image`, `png` | Yes | Yes | Pure-STRATA PCM/WAV synthesis, RGBA image buffers & PNG encoder/decoder (zero deps) |
+| `game`, `physics2d`, `particles`, `tween` | Yes | Yes | Zero-alloc 2D game loop, AABB/tile physics, particle pool & easing curves |
+| `http` | Yes | Partial | Minimal HTTP request/response helpers (network transport depends on `std.net`) |
 | `crypto` | Yes | Partial | Pure hashes & `const_time_eq` portable; `random_i64` OS-backed |
 | `atomic` | Yes | Yes (`x86_64`) | Hardware `lock xadd` / `lock cmpxchg` / `mfence` |
 | `sync`, `channel` | Yes | Partial | `futex`-backed blocking paths are Linux-specific |
@@ -75,7 +82,7 @@ Legend:
 | `vulkan` | Yes (opt-in `--vulkan` + ICD) | No | Verified live on Intel UHD Graphics 620 / Mesa ANV; static fallback without `--vulkan` |
 | `spkg` | Yes | No (uses `std.fs`/`std.sys`) | Streaming `.spkg` archive, SemVer 2.0.0, SHA-256 |
 
-*None of the 40 `std.*` modules support experimental `linux-arm64` yet (since `import` is rejected by the ARM64 subset).*
+*None of the 58 `std.*` modules support experimental `linux-arm64` yet (since `import` is rejected by the ARM64 subset).*
 
 ---
 
@@ -117,7 +124,8 @@ All commands run natively via `build/strata` with zero Python:
 | CLI JSON protocol | `schema_version: "1.0"` | Unified JSON across CLI commands with stable error codes (`E1001`–`E4001`) |
 | Universal binary | `SUEF v1` | PE32+ outer header with `STRATA\x01\x00` at `0x40`, SHA-256 slice table |
 | Package archive / lockfile | `STRSPKG\x01` / `strata.lock` `2.0` | Deterministic packing, traversal protection, SemVer 2.0.0, optional HMAC-SHA256 index `.sig` |
-| Golden Rules gate | `scripts/check_golden.sh` G1–G8 | Zero Python, zero `libc`/W^X, `features` sync, no `malloc`/`free`/`extern "C"` in `std/`, size ratchets, shared helpers, doc link integrity |
+| Golden Rules gate | `scripts/check_golden.sh` G1–G8 | Zero Python, zero `libc`/W^X (11 binaries), `features` sync (58 modules), no `malloc`/`free`/`extern "C"` in `std/`, size ratchets, shared helpers, budgets (`stratac<=608K`), doc link integrity |
+| IDE / Agent adapters | `strata-lsp` `0.9.0` / `strata-mcp` `0.9.0` | JSON-RPC 2.0 LSP (diagnostics + hints, `documentSymbol`, `hover`) and MCP `2024-11-05` (`strata_features`/`check`/`xray`/`test`, opt-in `strata_build`) |
 
 ---
 

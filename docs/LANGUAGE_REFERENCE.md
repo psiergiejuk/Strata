@@ -60,7 +60,7 @@ A `.core` file contains top-level declarations (`import`, `const`, `type`, `enum
 | `f64` | IEEE-754 binary64 (64-bit bit-pattern in GPR; SSE2 `xmm0`–`xmm1` ops) | `%` modulo is rejected for `f64` at compile time |
 | `[]u8` | Fat slice `(ptr: i64, len: i64)` | Non-owning view into `.rodata`, `argv`, or caller arena/buf; returned in `(rax, rdx)`. Negative `len` clamps to `0` |
 | `enum E { A, B }` | `i64` discriminant (`0, 1, ...`) | Referenced as `E.A`, `E.B` |
-| `struct S { ... }` | Scalar Replacement of Aggregates (SROA) | **Must be declared multi-line** (single-line `struct` fails to parse). Zero heap overhead |
+| `struct S { ... }` | Scalar Replacement of Aggregates (SROA) | Supports both multi-line and single-line (`struct Pt { x: i64, y: i64 }`). Zero heap overhead |
 | `type Name = i64` | Nominal handle type (zero runtime cost) | Module-scoped and distinct at calls, returns, assignments, `scope`, and `for ... in` (`0` literal allowed) |
 | `Option<T>` | Tagged pair `(val, tag)` in `(rax, rdx)` | `Some(v)` (`tag = 0`), `None` (`tag = 1`) |
 | `Result<T, E>` | Tagged pair `(val_or_err, tag)` in `(rax, rdx)` | `Ok(v)` (`tag = 0`), `Err(e)` (`tag = 1`). Must-use enforced |
@@ -255,7 +255,7 @@ import mylib               # resolved relative to file dir, exe dir, -I, or --de
 
 | Resource | Limit |
 | --- | --- |
-| Source buffer (`src`) | 512 KiB (`524,288` B) |
+| Source buffer (`src`) | 1 MiB (`1,048,576` B; legacy `bin/stratac` seed: 512 KiB) |
 | Emitted machine code (`code`) | 1 MiB (`1,048,576` B) |
 | `.rodata` buffer | 128 KiB (`131,072` B) |
 | `.rwdata` buffer | 16 KiB (`16,384` B) |
@@ -285,7 +285,6 @@ Do **not** expect or generate:
 - `closures` / lambdas / function pointers as first-class values
 - `async` / `await`
 - Garbage collection or implicit `malloc`
-- Single-line `struct` declarations
 - Cross-module `const` access (`net.CONST`)
 - `table.count` with `>=`, `<=`, or `!=`
 - `scope arena(N) as a { ... }` or `with arena { ... }` (use explicit `a = arena.new(N)`, `scope a { ... }`, `arena.destroy(a)`)
@@ -296,7 +295,9 @@ Do **not** expect or generate:
 ## 15. `stratac` & `strata` CLI Flags Quick Reference
 
 **`stratac` direct flags (before `<input.core> [output_bin]`):**
-`--repl`, `--check`, `--test`, `--bench`, `--xray`, `--ir`, `--layer <L>`, `-g`, `--windows`, `--arm64`, `--target linux-x86_64|windows-x86_64|linux-arm64`, `--icon <file.ico>` / `--icon=<file.ico>`, `--json`, `--protect`, `--emit-seccomp`, `--stack-budget <N|Nk|Nm>`, `--vulkan` / `--link-dl`, `--coverage`, `--cov-out <p>`, `--tag <T>`, `--exclude-tag <T>`, `--filter <S>`, `--warn-unused`, `-I <dir>`, `--dep name=dir`, `--log-path=`, `--log-level=`, `--log-cmd=`, `--log-size=`, `--log-format=`.
+`--repl`, `--check`, `--test`, `--bench`, `--xray`, `--ir`, `--layer <L>`, `-g`, `--windows`, `--arm64`, `--android`, `--rv32`, `--target linux-x86_64|windows-x86_64|linux-arm64|android-arm64|esp32-c3`, `--icon <file.ico>` / `--icon=<file.ico>`, `--json`, `--protect`, `--emit-seccomp`, `--stack-budget <N|Nk|Nm>`, `--vulkan` / `--link-dl`, `--coverage`, `--cov-out <p>`, `--tag <T>`, `--exclude-tag <T>`, `--filter <S>`, `--warn-unused`, `-I <dir>`, `--dep name=dir`, `--log-path=`, `--log-level=`, `--log-cmd=`, `--log-size=`, `--log-format=`.
+
+Structured diagnostics (`compiler/src/31_diag.core`): error codes `E1001` (syntax / unclosed delimiters), `E2001`–`E2006` (symbols, arity, types, imports), and `E2008` (scope nesting), with Levenshtein `"did you mean"` hints and JSON output (`code`, `file`, `line`, `col`, `error`, `snippet`, `hint`). See [TOOLS_REFERENCE.md](TOOLS_REFERENCE.md).
 
 **`strata` subcommands (31 commands + `project` alias):**
 `check`, `verify`, `build`, `run`, `test`, `mutate`, `bench`, `xray`, `ir`, `doc`, `debug`, `new`, `clean`, `fetch`, `sync`, `update`, `add`, `remove`, `list`, `tree`, `cache`, `search`, `pkg`, `features`, `sign`, `verify-sig`, `inspect`, `exec`, `repl`, `log`, `dev`.

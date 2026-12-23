@@ -63,9 +63,9 @@ test "threshold and SIMD count" {
 
 ## Compiler, Toolchain & Targets
 
-- **Stage 2 Self-Hosting Compiler (`compiler/src/*.core` → `build/stratac_all.core`):** pure STRATA, zero `libc`, unconditional W^X, split into 10 cohesive source files (`00_state`..`35_simd_kernels`..`80_arm64`). Compiles itself to a **bit-for-bit identical fixed point** (`stratac1 == stratac`), reaches **`15/15` `suite/` parity** (`run` + `--test`), emits **Linux ELF64, Windows PE32+** (`--target windows-x86_64`), and an **experimental `linux-arm64` AAPCS64 ELF64 subset** (`--target linux-arm64` / `--arm64`, `EM_AARCH64=183`, verified via Python A64 bit-field simulator — no `qemu-aarch64` in CI/sandbox), supports W^X-safe `--protect`, `--warn-unused`, `--emit-seccomp`, `--stack-budget`, opt-in `--vulkan` (`libvulkan.so.1`), nominal handle types (`type Name = i64`), `-g` arena `0xDD` scope poison + slice-escape warnings, `f64` SSE2 + 3-tier SIMD microkernels (AVX-512 / AVX2+FMA / scalar), `const [...]` `.rodata` byte arrays, `gui_test`, diamond-import deduplication, module-scoped `mod_id` dispatch, `[]u8` fat returns, explicit `openat` `errno` diagnostics, and runtime CPUID dispatch. Detailed history lives in [CHANGELOG.md](../CHANGELOG.md).
-- **9-Binary Zero-Python Native Toolchain (`tools/`, `make bootstrap` — atomic `.tmp` + `mv -f`):**
-  - `build/stratac` — self-hosted compiler + native W^X REPL v3 (`--repl`) + Windows PE32+ `.rsrc` icon embedding (`--icon`) + experimental `--arm64` backend + opt-in `--vulkan` SPIR-V 1.3.
+- **Stage 2 Self-Hosting Compiler (`compiler/src/*.core` → `build/stratac_all.core`):** pure STRATA, zero `libc`, unconditional W^X, split into **16** cohesive source files (`00_state`..`31_diag`..`35_simd_kernels`..`75_analysis`..`77_rv32`..`81_arm64_stmt`). Compiles itself to a **bit-for-bit identical fixed point** (`stratac1 == stratac`), reaches **`15/15` `suite/` parity** (`run` + `--test`), emits **Linux ELF64, Windows PE32+** (`--target windows-x86_64`), and experimental `linux-arm64`, `android-arm64`, and `esp32-c3` targets, supports structured diagnostics (`E1001`, `E2001`–`E2006`, `E2008` + Levenshtein hints + JSON), W^X-safe `--protect`, `--warn-unused`, `--emit-seccomp`, `--stack-budget`, opt-in `--vulkan` (`libvulkan.so.1`), nominal handle types (`type Name = i64`), `-g` arena `0xDD` scope poison + slice-escape warnings, `f64` SSE2 + 3-tier SIMD microkernels (AVX-512 / AVX2+FMA / scalar), `const [...]` `.rodata` byte arrays, `gui_test`, diamond-import deduplication, module-scoped `mod_id` dispatch, `[]u8` fat returns, explicit `openat` `errno` diagnostics, and runtime CPUID dispatch. Detailed history lives in [CHANGELOG.md](../CHANGELOG.md).
+- **Zero-Python Native Toolchain (`tools/`, `make bootstrap` — 9 core binaries + 2 adapters, atomic `.tmp` + `mv -f`):**
+  - `build/stratac` — self-hosted compiler + structured diagnostics (`31_diag.core`) + native W^X REPL v3 (`--repl`) + Windows PE32+ `.rsrc` icon embedding (`--icon`) + experimental `--arm64`/`--android`/`--rv32` backends + opt-in `--vulkan` SPIR-V 1.3.
   - `build/strata` — zero-Python native CLI launcher (`tools/strata_cli.core`, modularized with `tools/strata_cov.core` and `tools/strata_dev.core`, behind POSIX `./strata`).
   - `build/strata-pkg` — pure-STRATA `.spkg` package manager & static registry client (SemVer 2.0.0 ranges, transitive BFS resolution, HMAC-SHA256 index signing, cache management; see [docs/PACKAGES.md](PACKAGES.md)).
   - `build/strata-fetch` — zero-Python `path` + `git` dependency fetcher & deterministic SHA-256 `strata.lock` verifier (**171.2× faster** than Stage 0; skips `.git` and symlinks).
@@ -74,6 +74,7 @@ test "threshold and SIMD count" {
   - `build/strata-mutate` — zero-Python mutation tester (`WNOHANG` + `SIGKILL` timeout, **5.1× faster** than Stage 0).
   - `build/strata-exec` — SUEF v1 Linux `binfmt_misc` loader & inspector (**50.6× faster** than Stage 0).
   - `build/strata-doc` — Markdown doc generator.
+  - **Adapters (built in `build/`, see [TOOLS_REFERENCE.md](TOOLS_REFERENCE.md)):** `build/strata-lsp` (JSON-RPC 2.0 LSP server with diagnostic hint forwarding) and `build/strata-mcp` (MCP `2024-11-05` server with opt-in `--allow-build`).
 - **Native CLI Coverage (Zero Python Runtime):**
   - All 31 CLI subcommands (listed in `./strata features`; plus `project` alias) execute natively via `build/strata` (or the checked-in official `bin/` toolchain right after `git clone`) and its 8 companion binaries — no Python runtime or fallback is used anywhere in the CLI, launcher, `Makefile`, or CI.
   - Official self-hosted Linux `x86_64` binaries are checked into `bin/` as the **frozen last-release seed**. Daily development builds into `build/`; `make bootstrap` runs a 3-stage self-hosted build (`seed -> stratac0 -> stratac1 -> stratac.tmp`, bit-exact `cmp`, atomic `mv -f`, `[ -s ]` empty-file fallback to `bin/stratac`), and `bin/` is updated **only when cutting a release** (`make promote RELEASE=1`). The historical Stage 0 Python compiler remains preserved in git tag `legacy-python-stage0` (`c4704a6`).
@@ -81,30 +82,36 @@ test "threshold and SIMD count" {
 - **Native W^X In-Memory REPL v3 (`./strata repl` / `stratac --repl`, Linux `x86_64`):** compiles straight into a single 64 KB anonymous page executed via `__sys_wx_exec(code_ptr, size, arg0)` (`mprotect(RX) → call → mprotect(RW)`, **never `RWX`**, zero VM, zero `libc`). Layout: `0x0000` JMP→`0x8000`, `0x0010` built-in `rp_print_i64`, `0x00C0..0x7FFF` persistent user `fn`s (up to 64 fns, trampoline redefinition, recursion, stack args, global access, call-depth stack guard `1024`), `0x8000+` transient eval. Supports `if/else if/else`, `for`, `var`, `loop [cond]`, `break`, `continue`, `return`, `print(expr)`, `div/mod` by zero guard, expr-fn shorthand, rollback on error, TTY prompt, `strata repl <file>`, `_` last result, up to 511 globals, and `:help` / `:vars` / `:fns` / `:disasm` / `:load <file>` / `:reset` / `exit`. See [examples/wx_exec_demo.core](../examples/wx_exec_demo.core).
 - **1-File SUEF v1 Binary (`Linux + Windows x86_64`):** `--target universal-x86_64` produces a single file containing a valid W^X **PE32+** executable for Windows `x86_64` (optionally with an embedded `.rsrc` icon section via `--icon app.ico`) and an embedded Linux `x86_64` ELF64 slice launched from RAM via `memfd_create` + `execveat` using the **`binfmt_misc` loader `strata-exec`** (`/usr/local/bin/strata-exec`, installed by `./scripts/install-binfmt.sh`), with SHA-256 slice integrity (`./strata inspect --json`).
 - **Experimental `linux-arm64` Backend (`--target linux-arm64` / `--arm64`):** emits 64 KB-aligned W^X `EM_AARCH64` (`183`) ELF64 binaries (`R-X` `.text` at `0x400100`, `R--` `.rodata` at `0x410000`, zero RWX). Supports AAPCS64 functions (recursion, up to 8 params, 32 stack locals/scope), `if/else if/else`, `loop [cond]`, `break`, `continue`, `return`, `+ - * / % << >> & | ^ == != < <= > >= and or not += -= *=`, `print("...")`, `print(i64_expr)` (`UDIV`/`MSUB`), and `exit(expr)`. Unsupported declarations (`table`, `struct`, `buf`, `import`, `enum`, `const`) fail honestly with `exit(2)`. **Note:** no `qemu-aarch64` in CI/sandbox — verified via independent Python A64 bit-field CPU simulator and ELF64/W^X header checks (`scripts/test.sh` group 15).
-- **Opt-In Arena Stdlib & Optimizer v1.2:** **40** zero-cost `std.*` modules (0 B overhead when unused; see [STDLIB_REFERENCE.md](STDLIB_REFERENCE.md)) paired with Core 4/5 ergonomics (`guard`, `when`, zero-heap `fmt`, multi-pattern `match`, `scope a { ... }`, nominal handle types `type Name = i64`, `for ... in` iterators, static UFCS Level A, top-level `?`), Core 2 inlining, constant folding, strength reduction, TCO (Direct + Additive), LICM, caller-saved leaf regalloc, and Core 1 peepholes (disabled automatically in `-g` and `strata debug`). See [examples/ergonomics_demo.core](../examples/ergonomics_demo.core) and [docs/CORE4_CORE5.md](CORE4_CORE5.md).
+- **Opt-In Arena Stdlib & Optimizer v1.2:** **58** zero-cost `std.*` modules (0 B overhead when unused; see [STDLIB_REFERENCE.md](STDLIB_REFERENCE.md)) paired with Core 4/5 ergonomics (`guard`, `when`, zero-heap `fmt`, multi-pattern `match`, `scope a { ... }`, nominal handle types `type Name = i64`, `for ... in` iterators, static UFCS Level A, top-level `?`), Core 2 inlining, constant folding, strength reduction, TCO (Direct + Additive), LICM, caller-saved leaf regalloc, and Core 1 peepholes (disabled automatically in `-g` and `strata debug`). See [examples/ergonomics_demo.core](../examples/ergonomics_demo.core) and [docs/CORE4_CORE5.md](CORE4_CORE5.md).
 
 ---
 
 ## Compiler & Tooling Source Map
 
-### Compiler (`compiler/src/*.core` → `build/stratac_all.core`, `13,964` L)
+### Compiler (`compiler/src/*.core` → `build/stratac_all.core`, `16,613` L)
 
 | File | Lines | Responsibility |
 | --- | ---: | --- |
-| `00_state.core` | 396 | Global buffers (`src` 512K, `code` 1M, `rodata` 128K, `rwdata` 16K, `elf` 2M, `g_icon_buf` 512K), symbol/AST tables |
+| `00_state.core` | 425 | Global buffers (`src` 1M, `code` 1M, `rodata` 128K, `rwdata` 16K, `elf` 2M, `g_icon_buf` 512K), symbol/AST tables |
 | `10_emit_helpers.core` | 368 | x86-64 byte/reloc/jump/ELF emission helpers |
-| `20_lexer.core` | 491 | Tokenizer (comments, hex/char/0-ULP `f64`/strings, operators) |
-| `30_symbols_expr.core` | 2,832 | Symbol tables, expression codegen, `Result`/`Option`, slices, `fmt` |
+| `20_lexer.core` | 492 | Tokenizer (comments, hex/char/0-ULP `f64`/strings, operators) |
+| `30_symbols_expr.core` | 2,800 | Symbol tables, expression codegen, `Result`/`Option`, slices, `fmt` |
+| `31_diag.core` | 636 | Structured diagnostics (`E1001`, `E2001`–`E2006`, `E2008`), Levenshtein hints, JSON escaper & snippets |
 | `35_simd_kernels.core` | 1,465 | 3-tier SIMD microkernels (AVX-512 / AVX2+FMA / scalar) |
-| `40_stmt_fn.core` | 4,607 | Statements, control flow, `match`, `scope`/`defer`, `fn`/UFCS, tests, contracts |
-| `50_emitters.core` | 702 | W^X ELF64 (+ `STRACAP` trailer), `--vulkan` dynamic ELF64, Windows PE32+ (+ optional `.rsrc` `.ico`) |
+| `40_stmt_fn.core` | 4,513 | Statements, control flow, `match`, `scope`/`defer`, `fn`/UFCS, tests, contracts |
+| `50_emitters.core` | 710 | W^X ELF64 (+ `STRACAP` trailer), `--vulkan` dynamic ELF64, Windows PE32+ (+ optional `.rsrc` `.ico`) |
 | `60_repl.core` | 1,502 | Native in-memory W^X REPL v3 (trampolines, guards, `:load`, rollback) |
-| `70_main.core` | 354 | CLI flag parser (`--icon`, `--target`, `--stack-budget`, `--log-*`) & entry |
-| `80_arm64.core` | 1,247 | Experimental `linux-arm64` AAPCS64 emitter + top-level compile/xray/check driver |
+| `70_main.core` | 377 | CLI flag parser (`--icon`, `--target`, `--stack-budget`, `--log-*`) & entry |
+| `75_analysis.core` | 360 | Static analysis helpers (unused/escape/effect checks) |
+| `77_rv32.core` | 387 | Experimental `esp32-c3` RV32IM bare-metal emitter |
+| `78_arm64_enc.core` | 360 | ARM64 A64 instruction encoders |
+| `79_arm64_state.core` | 469 | ARM64 compiler state & helpers |
+| `80_arm64.core` | 597 | Experimental `linux-arm64` / `android-arm64` driver & top-level compile/xray/check |
+| `81_arm64_stmt.core` | 1,152 | ARM64 statement & expression lowering |
 
-### Native Tools (`tools/*.core`, `13,790` L → 9 binaries)
+### Native Tools (`tools/*.core`, `14,795` L → 9 core binaries + 2 adapters)
 
-`strata_cli.core` (`4,795` L, driver) · `strata_common.core` (`287` L, shared JSON/byte helpers) · `strata_cov.core` (`629` L, union line/branch coverage) · `strata_dev.core` (`784` L, `STR_DEV1` inspector) · `strata_pkg.core` (`2,680` L, `.spkg` manager) · `strata_fetch.core` (`1,117` L, `path`/`git` fetcher) · `strata_pack.core` (`828` L, SUEF v1 packer + HMAC-SHA256) · `strata_exec.core` (`723` L, SUEF v1 loader/inspector) · `strata_mutate.core` (`851` L, mutation runner) · `strata_debug.core` (`815` L, native debugger) · `strata_doc.core` (`281` L, Markdown generator).
+`strata_cli.core` (`4,798` L, driver) · `strata_common.core` (`331` L, shared JSON/byte helpers) · `strata_cov.core` (`629` L, union line/branch coverage) · `strata_dev.core` (`785` L, `STR_DEV1` inspector) · `strata_pkg.core` (`2,681` L, `.spkg` manager) · `strata_fetch.core` (`1,117` L, `path`/`git` fetcher) · `strata_pack.core` (`828` L, SUEF v1 packer + HMAC-SHA256) · `strata_exec.core` (`723` L, SUEF v1 loader/inspector) · `strata_mutate.core` (`852` L, mutation runner) · `strata_debug.core` (`815` L, native debugger) · `strata_doc.core` (`293` L, Markdown generator) · `strata_lsp.core` (`571` L, LSP adapter) · `strata_mcp.core` (`372` L, MCP adapter).
 
 ---
 
@@ -121,12 +128,12 @@ test "threshold and SIMD count" {
 
 Every `./scripts/test.sh` run enforces 8 zero-Python architectural invariants:
 1. **G1:** zero Python invocations in runtime, `Makefile`, CI, scripts, `compiler/`, `tools/`, `std/`.
-2. **G2:** all 9 toolchain binaries + default user ELF64 are static zero-`libc` (`PT_INTERP`/`PT_DYNAMIC`-free) and strictly W^X.
-3. **G3:** `./strata features` JSON matches all `40` `std/*.core` modules with 0 duplicates.
+2. **G2:** all 11 toolchain binaries (9 core + `strata-lsp`/`strata-mcp`) + default user ELF64 are static zero-`libc` (`PT_INTERP`/`PT_DYNAMIC`-free) and strictly W^X.
+3. **G3:** `./strata features` JSON matches all `58` `std/*.core` modules with 0 duplicates.
 4. **G4:** `std/` contains no `extern "C"`, `malloc()`, or `free()`.
 5. **G5:** anti-monster file/function line-count ratchets (new files `<= 1500` L, new fns `<= 320` L).
 6. **G6:** `tools/` reuses `strata_common.rd_u8`/`wr_u8` (no cloned `_rd8`/`_wr8` helpers).
-7. **G7:** binary & asset size budgets (`stratac <= 520K`, `strata <= 320K`, `strata-pkg <= 300K`, `logo.png <= 150K`).
+7. **G7:** binary & asset size budgets (`stratac <= 608K`, `strata <= 320K`, `strata-pkg <= 300K`, `logo.png <= 150K`).
 8. **G8:** all `docs/*.md` links in `README.md` and `AGENTS.md` resolve.
 
 See also [GETTING_STARTED.md](GETTING_STARTED.md), [LANGUAGE_REFERENCE.md](LANGUAGE_REFERENCE.md), [STDLIB_REFERENCE.md](STDLIB_REFERENCE.md), [TOOLS_REFERENCE.md](TOOLS_REFERENCE.md), and [COMPATIBILITY.md](COMPATIBILITY.md).

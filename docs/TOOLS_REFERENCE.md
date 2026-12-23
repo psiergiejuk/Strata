@@ -2,7 +2,7 @@
 
 Complete reference for all **31** native zero-Python CLI commands (plus `project` alias), the **Flight Recorder (`std.log` + `strata log`)**, **DevSystem & Process Control Center (`strata dev`)**, **`strata test`**, **`strata xray` / `ir`**, **`strata verify`**, **`strata fuzz`**, **`strata mutate`**, and **`strata debug`**.
 
-Every command runs natively via `build/strata` (behind `./strata`) and its 8 companion binaries with **zero Python**. Run `./strata features` for machine-readable capabilities.
+Every command runs natively via `build/strata` (behind `./strata`), its **8 companion core binaries**, and **2 standalone editor/agent adapters** (`strata-lsp`, `strata-mcp`) — **11 zero-Python binaries** built by `make bootstrap`. Run `./strata features` for machine-readable capabilities.
 
 ---
 
@@ -29,7 +29,7 @@ strata test [file|dir|--all] [--coverage|--cov] [--mutate] [--full] \
 
 | Flag | Behavior |
 | --- | --- |
-| `file` / `dir` / `--all` | Run one `.core` file, a directory tree, or the entire workspace (`73` files / `180` tests passed, `3` skipped in CI baseline) |
+| `file` / `dir` / `--all` | Run one `.core` file, a directory tree, or the entire workspace (`91` files / `244` tests passed, `3` skipped in `0.9.0` baseline) |
 | `--coverage` / `--cov` | Line & branch coverage with deduplicated union across `--all` (reports `0/0 lines (n/a)` / `null` for files with no functions) |
 | `--mutate` | Runs mutation testing via `build/strata-mutate` (honoring `@mutate(N)` annotations) |
 | `--full` | Shorthand for `--coverage --mutate` |
@@ -216,14 +216,55 @@ strata project [--json]
 strata clean [--json]
 strata features
 ```
-Targets (`--target`): `linux-x86_64` | `windows-x86_64` | `universal-x86_64` | `linux-arm64` (experimental) | `all`. Optional suffix `-debug`/`-release`/`-hardened`.
+Targets (`--target`): `linux-x86_64` | `windows-x86_64` | `universal-x86_64` | `linux-arm64` (experimental) | `android-arm64` (experimental) | `esp32-c3` (experimental) | `all`. Optional suffix `-debug`/`-release`/`-hardened`.
 
 ---
 
-## 9. Known Minor CLI Help Discrepancies (`0.9.0`)
+## 9. Adapters, IDE/Agent Ecosystem & Structured Diagnostics (`0.9.0`)
 
-- `strata --help` prints `repl (JIT v2: ...)` even though the compiler ships **REPL v3**.
+`make bootstrap` builds **11** zero-Python native binaries in `build/`:
+- **9 core toolchain binaries (`BINS`, promoted to `bin/` on release):** `strata`, `stratac`, `strata-exec`, `strata-pack`, `strata-doc`, `strata-mutate`, `strata-fetch`, `strata-debug`, `strata-pkg`.
+- **2 standalone protocol adapters (built in `build/`, checked by Golden Rule G2):** `strata-lsp` and `strata-mcp`.
+
+### `build/strata-lsp` (Language Server Protocol, JSON-RPC 2.0)
+```bash
+build/strata-lsp [path/to/strata]
+```
+- `serverInfo`: `{"name":"strata-lsp","version":"0.9.0"}`; `textDocumentSync: 1` (full sync).
+- Supported methods: `initialize`, `textDocument/didOpen`, `textDocument/didChange`, `textDocument/didSave` (publishes `textDocument/publishDiagnostics`, appending compiler `(hint: ...)` strings when present), `textDocument/documentSymbol`, `textDocument/hover`, `shutdown`, `exit`.
+
+### `build/strata-mcp` (Model Context Protocol, `2024-11-05`)
+```bash
+build/strata-mcp [--allow-build] [path/to/strata]
+```
+- `serverInfo`: `{"name":"strata-mcp","version":"0.9.0"}`.
+- Exposed tools (`tools/list` / `tools/call`):
+  - `strata_features` — returns `./strata features` JSON manifest
+  - `strata_check` (`{file}`) — type-check and return structured JSON diagnostics
+  - `strata_xray` (`{file}`) — inspect lowering, memory layout, stack & SIMD JSON
+  - `strata_test` (`{file}`) — run native tests in a `.core` file via JSON Protocol
+  - `strata_build` (`{file, out}`) — **disabled by default**; enabled only with `--allow-build` (validates safe `.core` input and output paths)
+
+### Structured Compiler Diagnostics (`compiler/src/31_diag.core`)
+`stratac --check --json` (and `strata check/build/bench/verify/run --json` on failure) emit structured JSON with `code`, `file`, `line`, `col`, `error`, `snippet`, and optional Levenshtein `"did you mean"` `hint`:
+
+| Code | Category |
+| --- | --- |
+| `E1001` | Syntax error / unexpected token / unclosed delimiter (with opening line hint) |
+| `E2001` | Undeclared variable (with typo suggestion) |
+| `E2002` | Undefined function (or `@must_close` violation) |
+| `E2003` | Unknown field, table column, module member, or method |
+| `E2004` | Wrong argument count (expected vs got) |
+| `E2005` | Type mismatch (includes module alias prefix for nominal handles) |
+| `E2006` | Import resolution error |
+| `E2008` | Scope nesting depth exceeded (`>= 32`) |
+
+---
+
+## 10. Known Minor CLI Help & Diagnostic Quirks (`0.9.0`)
+
 - `strata dev --help` exits with `error: unknown command or missing source file` instead of usage; run **`strata dev api`** to list endpoints.
 - `strata log` provides `tail` only (there is no `strata log dump` subcommand — use `strata log tail --once <file.ring>`).
 - `strata run` does not currently forward runtime CLI arguments (e.g. `--play`, `--no-files`, `--out-dir`, or `-- ...`) to the compiled program; compile with `./build/stratac <file> <out>` and invoke `<out>` directly when passing runtime flags.
 - `build/strata-mutate --help` omits `--only-annotated` from its usage line, though the flag is implemented.
+- On compile failure in `strata build`/`bench`/`verify`/`run --json`, forwarded `stratac --check --json` diagnostics report `"command": "check"` verbatim.

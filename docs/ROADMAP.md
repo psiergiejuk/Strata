@@ -89,7 +89,7 @@ Before adding any new feature to STRATA, ask:
 - [ ] `parallel for i in a..b` over disjoint SoA table chunks
 
 ### v0.9 (Current — `0.9.0`) — Structured Diagnostics, 2D Game Stdlib, Android Vulkan & Core 4/5
-- [x] Structured compiler diagnostics (`compiler/src/31_diag.core`): error codes (`E1001`–`E2005`), Levenshtein "did you mean" suggestions, unclosed delimiter line hints, argument-count checks, JSON diagnostics in `strata build`/`verify`/`bench`, and LSP hint forwarding
+- [x] Structured compiler diagnostics (`compiler/src/31_diag.core`): error codes (`E1001`, `E2001`–`E2006`, `E2008`), Levenshtein "did you mean" suggestions, unclosed delimiter line hints, argument-count checks, JSON diagnostics in `strata build`/`verify`/`bench`/`run`, and LSP hint forwarding
 - [x] Optimizer v1.2: Core 2 Function Inlining, Constant Folding/Propagation, Algebraic Simplification, Strength Reduction, DCE, Direct & Additive TCO, Global Arena Base Hoisting (LICM), leaf caller-saved `rdi`/`rsi` allocation, and Core 1 `CmpImm`/`CmpReg`/`AddReg` peepholes (Stage 0 baseline in git tag `legacy-python-stage0`)
 - [x] 15-Project STRATA Suite (`suite/`): Performance, Applications, Concurrency, Platform, Quality, GUI, and Toolchain/Agent benchmarks with `suite/run_suite.py`
 - [x] Runtime `CPUID` auto-dispatch (AVX2 fast path with automatic scalar fallback on older x86-64 CPUs)
