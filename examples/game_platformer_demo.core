@@ -1,0 +1,136 @@
+//! STRATA Headless 2D Platformer Demo
+//! Demonstrates std.game + std.physics2d + std.particles + std.tween + std.gfx
+//! running 100% zero-libc / @no_alloc simulation and writing a deterministic PPM frame.
+
+import std.game
+import std.physics2d
+import std.particles
+import std.tween
+import std.math
+import std.sys
+import std.gfx
+
+const MAP_W = 20
+const MAP_H = 12
+const VIEW_W_I = 320
+const VIEW_H_I = 192
+const MAX_PART = 32
+
+# Zero-arg f64 getters (stratac treats float `const` as raw i64 bits)
+fn tile_sz() -> f64 = 16.0
+fn view_w() -> f64 = 320.0
+fn view_h() -> f64 = 192.0
+fn fixed_dt() -> f64 = 0.0166666666666667
+
+buf g_map[240]
+buf g_body[64]
+buf g_cfg[64]
+buf g_clk[32]
+buf g_inp[16]
+buf g_cam[88]
+buf g_phdr[16]
+buf g_ppool[3072]   # 32 * 96 B
+buf g_ssbo[4096]    # 64 * 64 B (GPU batch instance stream ready for Vulkan!)
+
+fn rd_f64(ptr: i64, idx: i64) -> f64 = f64_from_bits(__mem_ld64(ptr + idx * 8))
+
+fn build_level() {
+    for i in 0..(MAP_W * MAP_H) { g_map[i] = 0 }
+    # Ground floor (row 10..11)
+    for x in 0..MAP_W {
+        g_map[10 * MAP_W + x] = 1
+        g_map[11 * MAP_W + x] = 1
+    }
+    # Left & right walls
+    for y in 0..MAP_H {
+        g_map[y * MAP_W + 0] = 1
+        g_map[y * MAP_W + (MAP_W - 1)] = 1
+    }
+    # Stepping ledges
+    for x in 5..9 { g_map[8 * MAP_W + x] = 1 }
+    for x in 11..15 { g_map[6 * MAP_W + x] = 1 }
+}
+
+build_level()
+mp = sys.slice_ptr(g_map[0..240])
+bp = sys.slice_ptr(g_body[0..64])
+cp = sys.slice_ptr(g_cfg[0..64])
+clkp = sys.slice_ptr(g_clk[0..32])
+inpp = sys.slice_ptr(g_inp[0..16])
+camp = sys.slice_ptr(g_cam[0..88])
+phdr = sys.slice_ptr(g_phdr[0..16])
+ppool = sys.slice_ptr(g_ppool[0..3072])
+ssbo = sys.slice_ptr(g_ssbo[0..4096])
+
+physics2d.plat_cfg_default(cp)
+physics2d.plat_init(bp, 32.0, 120.0, 12.0, 20.0)
+game.clock_init(clkp, fixed_dt(), 0.05)
+game.input_init(inpp)
+game.cam_init(camp, view_w(), view_h(), f64(MAP_W) * tile_sz(), f64(MAP_H) * tile_sz())
+particles.init(phdr, ppool, MAX_PART)
+
+# Deterministic scripted input: run right, jump onto ledge 1, burst dust, jump onto ledge 2
+jumps = 0
+was_ground = 0
+for frame in 0..110 {
+    mask = game.btn_right()
+    if frame == 25 or frame == 58 { mask = mask | game.btn_jump() }
+    if (frame >= 25 and frame < 42) or (frame >= 58 and frame < 76) {
+        mask = mask | game.btn_jump()
+    }
+    game.input_update(inpp, mask)
+    game.clock_push(clkp, fixed_dt())
+    loop game.clock_step(clkp) == 1 {
+        move_x = 0.0
+        if game.input_held(inpp, game.btn_right()) == 1 { move_x = 1.0 }
+        jh = game.input_held(inpp, game.btn_jump())
+        jp = game.input_pressed(inpp, game.btn_jump())
+        hits = physics2d.plat_step(bp, cp, mp, MAP_W, MAP_H, tile_sz(), fixed_dt(), move_x, jh, jp)
+        on_ground = 0
+        if (hits & physics2d.hit_ground()) != 0 { on_ground = 1 }
+        if jp == 1 {
+            jumps = jumps + 1
+            particles.burst(phdr, ppool, 6, rd_f64(bp, 0) + 6.0, rd_f64(bp, 1) + 20.0, 25.0, 70.0, 0.35, 5.0, 0.5, 1.0, 0.85, 0.4)
+        }
+        if on_ground == 1 and was_ground == 0 and frame > 15 {
+            game.cam_shake(camp, 3.5, 12.0)
+            particles.burst(phdr, ppool, 8, rd_f64(bp, 0) + 6.0, rd_f64(bp, 1) + 20.0, 20.0, 60.0, 0.4, 4.0, 0.4, 0.9, 0.95, 1.0)
+        }
+        was_ground = on_ground
+        _alive = particles.step(phdr, ppool, fixed_dt(), 240.0, 1.5)
+        game.cam_follow(camp, rd_f64(bp, 0) + 6.0, rd_f64(bp, 1) + 10.0, 8.0, fixed_dt())
+    }
+}
+
+px = rd_f64(bp, 0)
+py = rd_f64(bp, 1)
+alive_p = particles.alive_count(phdr, ppool)
+
+# Pack GPU SSBO batch (ready to feed directly into std.spirv.emit_ui_batch_vert/frag)
+inst_n = 0
+game.pack_ui_rect(ssbo, inst_n, game.cam_screen_x(camp, px + 6.0), game.cam_screen_y(camp, py + 10.0), 6.0, 10.0, 3.0, 1.0, 0.98, 0.45, 0.25, 1.0, 1.0, 1.0, 1.0, 1.0)
+inst_n = inst_n + 1
+part_n = particles.emit_batch_instances(phdr, ppool, rd_f64(camp, 0), rd_f64(camp, 1), ssbo + inst_n * 64, 32)
+inst_n = inst_n + part_n
+
+# Also emit a software PPM snapshot via std.gfx so the frame is inspectable headless
+_g = gfx.init(VIEW_W_I, VIEW_H_I, 1)
+_c = gfx.fill_rect(0, 0, VIEW_W_I, VIEW_H_I, 0x161B2E)
+for ty in 0..MAP_H {
+    for tx in 0..MAP_W {
+        if g_map[ty * MAP_W + tx] != 0 {
+            sx = i64(game.cam_screen_x(camp, f64(tx) * tile_sz()))
+            sy = i64(game.cam_screen_y(camp, f64(ty) * tile_sz()))
+            _r1 = gfx.fill_rect(sx, sy, 16, 16, 0x3E7B58)
+            _r2 = gfx.fill_rect(sx, sy, 16, 3, 0x62B381)
+        }
+    }
+}
+sx_p = i64(game.cam_screen_x(camp, px))
+sy_p = i64(game.cam_screen_y(camp, py))
+_r3 = gfx.fill_rect(sx_p, sy_p, 12, 20, 0xFA7340)
+_r4 = gfx.fill_rect(sx_p + 8, sy_p + 4, 3, 3, 0xFFFFFF)
+_hud = gfx.draw_str(20, 12, "STRATA 2D DEMO", 0xE6EEF8, 1)
+_ppm = gfx.save_ppm("/tmp/strata_platformer_demo.ppm")
+
+print("platformer_demo ok: pos=({i64(px)}, {i64(py)}) jumps={jumps} alive_particles={alive_p} gpu_instances={inst_n} ease={i64(tween.back_out(0.5) * 100.0)}")

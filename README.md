@@ -13,7 +13,8 @@
   <a href="docs/GETTING_STARTED.md">Getting Started</a> ·
   <a href="docs/TUTORIAL.md">Tutorial</a> ·
   <a href="docs/LANGUAGE_REFERENCE.md">Language Reference</a> ·
-  <a href="docs/STDLIB_REFERENCE.md">Stdlib (54)</a> ·
+  <a href="docs/STDLIB_REFERENCE.md">Stdlib (58)</a> ·
+  <a href="docs/GAME_TUTORIAL.md">2D Game Tutorial</a> ·
   <a href="docs/COMPATIBILITY.md">Compatibility</a> ·
   <a href="docs/ARCHITECTURE.md">Architecture</a> ·
   <a href="docs/PACKAGES.md">Packages</a> ·
@@ -103,7 +104,8 @@ make repl
 | --- | --- | --- |
 | **Getting Started** | Prerequisites, `make bootstrap`, first program, `strata.toml`, REPL v3, cross-compile `--icon`, troubleshooting | [docs/GETTING_STARTED.md](docs/GETTING_STARTED.md) |
 | **Language Reference** | Grammar, types, nominal handles, `match`, `Result`/`Option`/`?`, `scope`/`defer`, UFCS, effects, static compiler limits & CLI flags | [docs/LANGUAGE_REFERENCE.md](docs/LANGUAGE_REFERENCE.md) |
-| **Standard Library Reference** | API index for `std.*` (**54** modules in `std/`, `40` documented; `14` tracked in [CODE_REVIEW.md](docs/CODE_REVIEW.md)) | [docs/STDLIB_REFERENCE.md](docs/STDLIB_REFERENCE.md) |
+| **Standard Library Reference** | Complete API index for all **58** `std.*` modules (`28,125` lines) incl. `game`, `physics2d`, `particles`, `tween`, `audio`, `image`, `png`, `vec`, `spirv` | [docs/STDLIB_REFERENCE.md](docs/STDLIB_REFERENCE.md) |
+| **2D Game Tutorial** | Zero-libc `@no_alloc` platformer guide (`std.game`, `std.physics2d`, `std.particles`, `std.tween`, `std.gfx`, `std.spirv` 64 B GPU instancing) | [docs/GAME_TUTORIAL.md](docs/GAME_TUTORIAL.md) |
 | **Tools & Observability** | `test`, `log` (`STR_LOG1` Flight Recorder), `dev` (7 endpoints + 11 `proc` ops), `xray`, `ir`, `verify`, `fuzz`, `mutate`, `debug`, `doc`, `repl` | [docs/TOOLS_REFERENCE.md](docs/TOOLS_REFERENCE.md) |
 | **Compatibility Matrix** | Targets (`linux-x86_64`, `windows-x86_64`, `universal-x86_64`, `linux-arm64`), features, stdlib support, verification honesty & stability | [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md) |
 | **Architecture & Toolchain** | 5-layer lowering (`Core 4 → Core 0`), 10-file compiler map, 9-binary toolchain, PE32+ `.rsrc`, `STRACAP`, REPL v3, Golden Rules G1–G8 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) |

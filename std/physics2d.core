@@ -1,0 +1,313 @@
+//! STRATA Standard Library: physics2d
+//! Zero-libc, @no_alloc 2D collision primitives, raycasts, tilemap queries,
+//! and a platformer kinematic controller (coyote time, jump buffer, variable hop).
+//!
+//! Buffer layouts (little-endian IEEE-754 f64):
+//!   AABB:     [x, y, w, h]               (32 B, top-left origin, +Y down)
+//!   Circle:   [cx, cy, r]                (24 B)
+//!   PlatBody: [x, y, w, h, vx, vy, coyote, jump_buf]  (64 B)
+//!   PlatCfg:  [max_speed, accel, friction, gravity, max_fall, jump_vy, coyote_max, jump_buf_max] (64 B)
+
+import std.math
+
+const HIT_GROUND = 1
+const HIT_CEIL = 2
+const HIT_WALL_L = 4
+const HIT_WALL_R = 8
+
+@no_alloc fn hit_ground() -> i64 = HIT_GROUND
+@no_alloc fn hit_ceil() -> i64 = HIT_CEIL
+@no_alloc fn hit_wall_l() -> i64 = HIT_WALL_L
+@no_alloc fn hit_wall_r() -> i64 = HIT_WALL_R
+
+@no_alloc
+fn _rd(ptr: i64, idx: i64) -> f64 = f64_from_bits(__mem_ld64(ptr + idx * 8))
+
+@no_alloc
+fn _wr(ptr: i64, idx: i64, v: f64) {
+    _z = __mem_st64(ptr + idx * 8, f64_bits(v))
+}
+
+@no_alloc
+fn _rd_u8(ptr: i64, idx: i64) -> i64 {
+    addr = ptr + idx
+    base = addr & -8
+    sh = (addr & 7) * 8
+    return (__mem_ld64(base) >> sh) & 0xFF
+}
+
+# ============================================================================
+# Collision Primitives
+# ============================================================================
+
+@no_alloc
+fn point_in_aabb(px: f64, py: f64, x: f64, y: f64, w: f64, h: f64) -> i64 {
+    if px >= x and px <= x + w and py >= y and py <= y + h { return 1 }
+    return 0
+}
+
+@no_alloc
+fn point_in_circle(px: f64, py: f64, cx: f64, cy: f64, r: f64) -> i64 {
+    dx = px - cx
+    dy = py - cy
+    if dx * dx + dy * dy <= r * r { return 1 }
+    return 0
+}
+
+@no_alloc
+fn aabb_overlap(ax: f64, ay: f64, aw: f64, ah: f64, bx: f64, by: f64, bw: f64, bh: f64) -> i64 {
+    if ax < bx + bw and ax + aw > bx and ay < by + bh and ay + ah > by { return 1 }
+    return 0
+}
+
+# Minimum translation vector along X to push box A out of box B (0.0 if separated).
+@no_alloc
+fn aabb_mtv_x(ax: f64, ay: f64, aw: f64, ah: f64, bx: f64, by: f64, bw: f64, bh: f64) -> f64 {
+    if aabb_overlap(ax, ay, aw, ah, bx, by, bw, bh) == 0 { return 0.0 }
+    push_left = (ax + aw) - bx
+    push_right = (bx + bw) - ax
+    if push_left < push_right { return -push_left }
+    return push_right
+}
+
+# Minimum translation vector along Y to push box A out of box B (0.0 if separated).
+@no_alloc
+fn aabb_mtv_y(ax: f64, ay: f64, aw: f64, ah: f64, bx: f64, by: f64, bw: f64, bh: f64) -> f64 {
+    if aabb_overlap(ax, ay, aw, ah, bx, by, bw, bh) == 0 { return 0.0 }
+    push_up = (ay + ah) - by
+    push_down = (by + bh) - ay
+    if push_up < push_down { return -push_up }
+    return push_down
+}
+
+@no_alloc
+fn circle_overlap(ax: f64, ay: f64, ar: f64, bx: f64, by: f64, br: f64) -> i64 {
+    dx = bx - ax
+    dy = by - ay
+    rs = ar + br
+    if dx * dx + dy * dy <= rs * rs { return 1 }
+    return 0
+}
+
+@no_alloc
+fn circle_aabb_overlap(cx: f64, cy: f64, r: f64, bx: f64, by: f64, bw: f64, bh: f64) -> i64 {
+    qx = math.fclamp(cx, bx, bx + bw)
+    qy = math.fclamp(cy, by, by + bh)
+    dx = cx - qx
+    dy = cy - qy
+    if dx * dx + dy * dy <= r * r { return 1 }
+    return 0
+}
+
+# 2D slab ray vs AABB. Returns distance t >= 0.0 on hit, or -1.0 on miss.
+@no_alloc
+fn ray_aabb_t(ox: f64, oy: f64, dx: f64, dy: f64, bx: f64, by: f64, bw: f64, bh: f64) -> f64 {
+    tmin = 0.0
+    tmax = 1.0e30
+    if math.fabs(dx) < 1.0e-12 {
+        if ox < bx or ox > bx + bw { return -1.0 }
+    } else {
+        inv = 1.0 / dx
+        t1 = (bx - ox) * inv
+        t2 = (bx + bw - ox) * inv
+        if t1 > t2 {
+            tmp = t1
+            t1 = t2
+            t2 = tmp
+        }
+        tmin = math.fmax(tmin, t1)
+        tmax = math.fmin(tmax, t2)
+        if tmin > tmax { return -1.0 }
+    }
+    if math.fabs(dy) < 1.0e-12 {
+        if oy < by or oy > by + bh { return -1.0 }
+    } else {
+        inv = 1.0 / dy
+        t1 = (by - oy) * inv
+        t2 = (by + bh - oy) * inv
+        if t1 > t2 {
+            tmp = t1
+            t1 = t2
+            t2 = tmp
+        }
+        tmin = math.fmax(tmin, t1)
+        tmax = math.fmin(tmax, t2)
+        if tmin > tmax { return -1.0 }
+    }
+    return tmin
+}
+
+# ============================================================================
+# Byte Tilemap Queries (0 = empty, non-zero = solid)
+# ============================================================================
+
+@no_alloc
+fn tile_at(map_ptr: i64, map_w: i64, map_h: i64, tx: i64, ty: i64) -> i64 {
+    if tx < 0 or ty < 0 or tx >= map_w or ty >= map_h { return 0 }
+    return _rd_u8(map_ptr, ty * map_w + tx)
+}
+
+@no_alloc
+fn tile_solid(map_ptr: i64, map_w: i64, map_h: i64, tx: i64, ty: i64) -> i64 {
+    if tx < 0 or tx >= map_w { return 1 }
+    if ty < 0 or ty >= map_h { return 0 }
+    if _rd_u8(map_ptr, ty * map_w + tx) != 0 { return 1 }
+    return 0
+}
+
+# ============================================================================
+# Platformer Kinematic Controller (64 B body + 64 B config)
+# ============================================================================
+
+@no_alloc
+fn plat_cfg_default(cfg_ptr: i64) {
+    _wr(cfg_ptr, 0, 220.0)
+    _wr(cfg_ptr, 1, 1800.0)
+    _wr(cfg_ptr, 2, 1600.0)
+    _wr(cfg_ptr, 3, 1400.0)
+    _wr(cfg_ptr, 4, 720.0)
+    _wr(cfg_ptr, 5, -520.0)
+    _wr(cfg_ptr, 6, 0.11)
+    _wr(cfg_ptr, 7, 0.12)
+}
+
+@no_alloc
+fn plat_init(body_ptr: i64, x: f64, y: f64, w: f64, h: f64) {
+    _wr(body_ptr, 0, x)
+    _wr(body_ptr, 1, y)
+    _wr(body_ptr, 2, w)
+    _wr(body_ptr, 3, h)
+    _wr(body_ptr, 4, 0.0)
+    _wr(body_ptr, 5, 0.0)
+    _wr(body_ptr, 6, 0.0)
+    _wr(body_ptr, 7, 0.0)
+}
+
+# Advances body by dt with separate X/Y tilemap sweep. Returns HIT_* bitmask.
+@no_alloc
+fn plat_step(body_ptr: i64, cfg_ptr: i64, map_ptr: i64, map_w: i64, map_h: i64, tile_sz: f64, dt: f64, move_dir: f64, jump_held: i64, jump_pressed: i64) -> i64 {
+    if dt <= 0.0 or tile_sz <= 0.0 { return 0 }
+    x = _rd(body_ptr, 0)
+    y = _rd(body_ptr, 1)
+    w = _rd(body_ptr, 2)
+    h = _rd(body_ptr, 3)
+    vx = _rd(body_ptr, 4)
+    vy = _rd(body_ptr, 5)
+    coyote = _rd(body_ptr, 6)
+    jbuf = _rd(body_ptr, 7)
+
+    max_spd = _rd(cfg_ptr, 0)
+    accel = _rd(cfg_ptr, 1)
+    fric = _rd(cfg_ptr, 2)
+    grav = _rd(cfg_ptr, 3)
+    max_fall = _rd(cfg_ptr, 4)
+    jump_vy = _rd(cfg_ptr, 5)
+    coyote_max = _rd(cfg_ptr, 6)
+    jbuf_max = _rd(cfg_ptr, 7)
+
+    # Horizontal velocity
+    if math.fabs(move_dir) > 0.01 {
+        vx = vx + move_dir * accel * dt
+        vx = math.fclamp(vx, -max_spd, max_spd)
+    } else {
+        dec = fric * dt
+        if math.fabs(vx) <= dec {
+            vx = 0.0
+        } else if vx > 0.0 {
+            vx = vx - dec
+        } else {
+            vx = vx + dec
+        }
+    }
+
+    # Jump buffer & coyote timers
+    if jump_pressed != 0 {
+        jbuf = jbuf_max
+    } else if jbuf > 0.0 {
+        jbuf = math.fmax(0.0, jbuf - dt)
+    }
+    if jbuf > 0.0 and coyote > 0.0 {
+        vy = jump_vy
+        jbuf = 0.0
+        coyote = 0.0
+    } else {
+        # Variable jump height cut when player releases jump mid-ascent
+        if jump_held == 0 and vy < jump_vy * 0.35 {
+            vy = vy * 0.85
+        }
+        vy = math.fmin(vy + grav * dt, max_fall)
+    }
+
+    flags = 0
+    eps = 0.001
+
+    # Move X & resolve tile walls
+    x = x + vx * dt
+    ty0 = i64(math.floor((y + eps) / tile_sz))
+    ty1 = i64(math.floor((y + h - eps) / tile_sz))
+    if vx > 0.0 {
+        tx = i64(math.floor((x + w) / tile_sz))
+        hit = 0
+        for ty in ty0..(ty1 + 1) {
+            if tile_solid(map_ptr, map_w, map_h, tx, ty) != 0 { hit = 1 }
+        }
+        if hit != 0 {
+            x = f64(tx) * tile_sz - w
+            vx = 0.0
+            flags = flags | HIT_WALL_R
+        }
+    } else if vx < 0.0 {
+        tx = i64(math.floor(x / tile_sz))
+        hit = 0
+        for ty in ty0..(ty1 + 1) {
+            if tile_solid(map_ptr, map_w, map_h, tx, ty) != 0 { hit = 1 }
+        }
+        if hit != 0 {
+            x = f64(tx + 1) * tile_sz
+            vx = 0.0
+            flags = flags | HIT_WALL_L
+        }
+    }
+
+    # Move Y & resolve floor / ceiling
+    y = y + vy * dt
+    tx0 = i64(math.floor((x + eps) / tile_sz))
+    tx1 = i64(math.floor((x + w - eps) / tile_sz))
+    if vy >= 0.0 {
+        ty = i64(math.floor((y + h) / tile_sz))
+        hit = 0
+        for tx in tx0..(tx1 + 1) {
+            if tile_solid(map_ptr, map_w, map_h, tx, ty) != 0 { hit = 1 }
+        }
+        if hit != 0 {
+            y = f64(ty) * tile_sz - h
+            vy = 0.0
+            coyote = coyote_max
+            flags = flags | HIT_GROUND
+        } else if coyote > 0.0 {
+            coyote = math.fmax(0.0, coyote - dt)
+        }
+    } else {
+        ty = i64(math.floor(y / tile_sz))
+        hit = 0
+        for tx in tx0..(tx1 + 1) {
+            if tile_solid(map_ptr, map_w, map_h, tx, ty) != 0 { hit = 1 }
+        }
+        if hit != 0 {
+            y = f64(ty + 1) * tile_sz
+            vy = 0.0
+            flags = flags | HIT_CEIL
+        }
+        if coyote > 0.0 {
+            coyote = math.fmax(0.0, coyote - dt)
+        }
+    }
+
+    _wr(body_ptr, 0, x)
+    _wr(body_ptr, 1, y)
+    _wr(body_ptr, 4, vx)
+    _wr(body_ptr, 5, vy)
+    _wr(body_ptr, 6, coyote)
+    _wr(body_ptr, 7, jbuf)
+    return flags
+}
