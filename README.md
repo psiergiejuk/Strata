@@ -13,10 +13,12 @@
   <a href="docs/GETTING_STARTED.md">Getting Started</a> ·
   <a href="docs/TUTORIAL.md">Tutorial</a> ·
   <a href="docs/LANGUAGE_REFERENCE.md">Language Reference</a> ·
-  <a href="docs/STDLIB_REFERENCE.md">Stdlib (40)</a> ·
+  <a href="docs/STDLIB_REFERENCE.md">Stdlib (54)</a> ·
   <a href="docs/COMPATIBILITY.md">Compatibility</a> ·
   <a href="docs/ARCHITECTURE.md">Architecture</a> ·
   <a href="docs/PACKAGES.md">Packages</a> ·
+  <a href="docs/ANDROID_VULKAN.md">Android Vulkan</a> ·
+  <a href="docs/CODE_REVIEW.md">Code Review</a> ·
   <a href="docs/ROADMAP.md">Roadmap</a> ·
   <a href="AGENTS.md">AI Agents</a>
 </p>
@@ -101,7 +103,7 @@ make repl
 | --- | --- | --- |
 | **Getting Started** | Prerequisites, `make bootstrap`, first program, `strata.toml`, REPL v3, cross-compile `--icon`, troubleshooting | [docs/GETTING_STARTED.md](docs/GETTING_STARTED.md) |
 | **Language Reference** | Grammar, types, nominal handles, `match`, `Result`/`Option`/`?`, `scope`/`defer`, UFCS, effects, static compiler limits & CLI flags | [docs/LANGUAGE_REFERENCE.md](docs/LANGUAGE_REFERENCE.md) |
-| **Standard Library Reference** | Complete API index for all **40** `std.*` modules (`sys`, `net` v2, `tensor`, `ui`, `wayland`, `vulkan`, `spkg`, `sync`, ...) | [docs/STDLIB_REFERENCE.md](docs/STDLIB_REFERENCE.md) |
+| **Standard Library Reference** | API index for `std.*` (**54** modules in `std/`, `40` documented; `14` tracked in [CODE_REVIEW.md](docs/CODE_REVIEW.md)) | [docs/STDLIB_REFERENCE.md](docs/STDLIB_REFERENCE.md) |
 | **Tools & Observability** | `test`, `log` (`STR_LOG1` Flight Recorder), `dev` (7 endpoints + 11 `proc` ops), `xray`, `ir`, `verify`, `fuzz`, `mutate`, `debug`, `doc`, `repl` | [docs/TOOLS_REFERENCE.md](docs/TOOLS_REFERENCE.md) |
 | **Compatibility Matrix** | Targets (`linux-x86_64`, `windows-x86_64`, `universal-x86_64`, `linux-arm64`), features, stdlib support, verification honesty & stability | [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md) |
 | **Architecture & Toolchain** | 5-layer lowering (`Core 4 → Core 0`), 10-file compiler map, 9-binary toolchain, PE32+ `.rsrc`, `STRACAP`, REPL v3, Golden Rules G1–G8 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) |
@@ -111,5 +113,7 @@ make repl
 | **Memory & Layer Contract** | Formal `Core 2` portable anchor, W^X invariants, and effect system (`@pure`, `@no_alloc`, `@no_io`, `@no_syscall`) | [docs/CORE2_CONTRACT.md](docs/CORE2_CONTRACT.md) |
 | **AI Agents & JSON Protocol** | `./strata features`, `--json` schema, verified syntax rules, and procedural agent skill | [AGENTS.md](AGENTS.md) · [SKILL.md](skills/strata/SKILL.md) |
 | **Runnable Examples & Suite** | Verified `.core` demos (`core4/5_demo`, `tensor_bench`, `vulkan_bench`, `ui_notes_app`, `ipc_demo`) and 15-project benchmark/quality suite | [examples/](examples/) · [suite/](suite/) |
+| **Android & Vulkan SDF UI (`arm64-v8a`)** | Static `android-arm64` Termux/CLI guide plus zero-Kotlin/NDK/GLSL `NativeActivity` CPU + Vulkan 1.1 / SPIR-V 1.3 SDF + `ADRP+ADD` PIC + CI | [docs/ANDROID.md](docs/ANDROID.md) · [docs/ANDROID_VULKAN.md](docs/ANDROID_VULKAN.md) |
+| **Code Review & Debt Audit** | P0/P1 bug hunt (incl. `ANativeActivityCallbacks` ABI fix), G5 anti-monster & duplication tables, G7 headroom, honest verification matrix | [docs/CODE_REVIEW.md](docs/CODE_REVIEW.md) |
 | **ESP32-C3 Bare-Metal (RV32IM)** | Zero-C native `esp32-c3` `0xE9` firmware image (`chip_id=5`, WDT disable, UART0, GPIO, MMIO), honest boundaries & Android audit | [docs/ESP32.md](docs/ESP32.md) |
 | **Roadmap & History** | Completed milestones, open items, and round-by-round changelog | [docs/ROADMAP.md](docs/ROADMAP.md) · [CHANGELOG.md](CHANGELOG.md) |

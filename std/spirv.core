@@ -1,13 +1,23 @@
-//! std.spirv — Pure-Strata zero-dependency SPIR-V 1.3 compute shader emitter.
+//! std.spirv — Pure-Strata zero-dependency SPIR-V 1.3 compute & graphics shader emitter.
 //!
-//! Generates valid binary SPIR-V 1.3 compute modules directly into a caller buffer
-//! without glslc, glslangValidator, spirv-as, Python, or C tooling.
+//! Generates valid binary SPIR-V 1.3 modules directly into a caller buffer
+//! without glslc, glslangValidator, spirv-as, C tooling, or external assemblers.
 //!
-//! Supported shaders:
+//! Compute shaders:
 //! - `emit_ewise_f32(dst_ptr, op)` — LocalSize(64,1,1), bindings 0/1/2 = A/B/C, push={u32 n, f32 alpha}
 //!     op: 0=ADD, 1=SUB, 2=MUL, 3=DIV, 4=RELU, 5=SCALE, 6=GELU
 //! - `emit_matmul_f32(dst_ptr)`    — LocalSize(16,16,1), tiled Workgroup shared-memory GEMM
 //!     bindings 0/1/2 = A/B/C, push={u32 M, u32 N, u32 K}
+//!
+//! Graphics / UI shaders:
+//! - `emit_ui_vert(dst_ptr)`       — fullscreen triangle (3 verts, `gl_VertexIndex`, `gl_PerVertex`, 0 VBO)
+//! - `emit_ui_sdf_frag(dst_ptr)`   — anti-aliased rounded-rect SDF + `sin(time*3)*6` pulse
+//!     push (32 B, 8xf32): 0:res_x, 4:res_y, 8:touch_x, 12:touch_y, 16:radius, 20:half_sz, 24:active, 28:time
+//! - `emit_ui_batch_vert(dst_ptr)` — instanced TRIANGLE_STRIP (4 verts/widget, 0 VBO, `Flat` `v_inst`)
+//!     push (8 B, 2xf32): 0:res_x, 4:res_y; SSBO (set=0, binding=0, NonWritable): 16xf32 (64 B) / widget
+//! - `emit_ui_batch_frag(dst_ptr)` — instanced rounded-rect fill + border + 1 px AA from SSBO widget array
+//!     slots 0..1:pos_xy, 2..3:half_wh, 4:radius, 5:border_w, 6..9:fill_rgba, 10..13:border_rgba,
+//!     14..15: reserved (`shadow_px`, `flags` — not yet consumed by fragment emitter).
 
 import std.sys
 

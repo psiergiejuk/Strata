@@ -83,7 +83,8 @@ jobs:
           VK_ICD_FILENAMES: /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
         run: |
           vulkaninfo --summary || true
-          ./build/strata test tests/std/test_vulkan.core
+          ./build/strata test --vulkan tests/std/test_vulkan.core | tee dist/spv/vulkan_test.log
+          ! grep -q "SKIP vulkan runtime unavailable" dist/spv/vulkan_test.log
 
       - name: Run STRATA Golden Rules gate (8/8)
         run: ./scripts/check_golden.sh
@@ -118,17 +119,18 @@ jobs:
 
       - name: Package and verify 16 KB page-aligned APKs (aapt2 + zipalign -P 16 + apksigner)
         run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends zip
           export PATH="$ANDROID_HOME/build-tools/35.0.0:$PATH"
           export ANDROID_JAR="$ANDROID_HOME/platforms/android-35/android.jar"
           ./examples/android_ui/build_app.sh
           ./examples/android_ui/build_app.sh --vulkan
-          for apk in build/strata_ui.apk build/strata_ui_vulkan.apk; do
-            if test -f "$apk"; then
-              zipalign -c -P 16 4 "$apk"
-              apksigner verify --verbose --print-certs "$apk"
-            fi
+          for apk in build/strata_native.apk build/strata_vulkan.apk; do
+            test -f "$apk"
+            zipalign -c -P 16 4 "$apk"
+            apksigner verify --verbose --print-certs "$apk"
           done
-          ls -lh build/*.so build/*.apk 2>/dev/null || true
+          ls -lh build/*.so build/*.apk
 
       - uses: actions/upload-artifact@v4
         if: always()

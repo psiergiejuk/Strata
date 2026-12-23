@@ -24,10 +24,10 @@ const B_WINDOW = 0x020; const B_LOOPER = 0x028; const B_CHOREO = 0x030; const B_
 const B_PHYS = 0x040; const B_DEV = 0x048; const B_QUEUE = 0x050; const B_SURF = 0x058
 const B_SWAP = 0x060; const B_RPASS = 0x068; const B_VS_MOD = 0x070; const B_FS_MOD = 0x078
 const B_PLAYOUT = 0x080; const B_PIPE = 0x088; const B_CPOOL = 0x090; const B_QF = 0x098
-const B_FMT = 0x09C; const B_CSPACE = 0x0A0; const B_T0 = 0x0A8
+const B_FMT = 0x09C; const B_CSPACE = 0x0A0; const B_SUBOPT = 0x0A4; const B_T0 = 0x0A8
 const B_CMDBUF = 0x0B0; const B_SEM_ACQ = 0x0C0; const B_SEM_REN = 0x0D0; const B_FENCE = 0x0E0
 const B_PUSH = 0x0F0; const B_IMGS = 0x110; const B_VIEWS = 0x130; const B_FBS = 0x150
-const B_TMP = 0x170; const B_WAIT_STG = 0x178; const B_DYN_ST = 0x180; const B_PRIO = 0x188
+const B_TMP = 0x170; const B_WAIT_STG = 0x178; const B_VSYNC_ARMED = 0x17C; const B_DYN_ST = 0x180; const B_PRIO = 0x188
 const B_CAPS = 0x190; const B_EXT_PT = 0x1D0; const B_SCR = 0x200; const B_PROC = 0x600
 
 # --- Dynamic Vulkan proc slots (byte offsets from B_PROC) ---
@@ -359,12 +359,23 @@ fn emit_vk_swapchain() {
     elf_a64_pic.emit_mov(0, 19); call_got(12); elf_a64_pic.emit_str32(0, 20, B_WIDTH)
     elf_a64_pic.emit_mov(0, 19); call_got(13); elf_a64_pic.emit_str32(0, 20, B_HEIGHT)
     elf_a64_pic.patch_b(b_wh, elf_a64_pic.cl())
+    elf_a64_pic.emit_ldr32(0, 20, B_WIDTH);  zw0 = elf_a64_pic.emit_cbz_patch(0, 0)
+    elf_a64_pic.emit_ldr32(0, 20, B_HEIGHT); zw1 = elf_a64_pic.emit_cbz_patch(0, 0)
     elf_a64_pic.emit_ldr32(0, 20, B_WIDTH);  elf_a64_pic.emit_ucvtf_s0(0); elf_a64_pic.emit_str_s0(20, B_PUSH + 0)
     elf_a64_pic.emit_ldr32(0, 20, B_HEIGHT); elf_a64_pic.emit_ucvtf_s0(0); elf_a64_pic.emit_str_s0(20, B_PUSH + 4)
     elf_a64_pic.emit_ldr32(0, 20, B_WIDTH);  elf_a64_pic.cw32(0x53017C00); elf_a64_pic.emit_ucvtf_s0(0); elf_a64_pic.emit_str_s0(20, B_PUSH + 8)
     elf_a64_pic.emit_ldr32(0, 20, B_HEIGHT); elf_a64_pic.cw32(0x53017C00); elf_a64_pic.emit_ucvtf_s0(0); elf_a64_pic.emit_str_s0(20, B_PUSH + 12)
     zero_scr(112); stw(0x00, 1000001000); elf_a64_pic.emit_ldr64(11, 20, B_SURF); stx(0x18, 11)
-    stw(0x20, 2)
+    # Clamp minImageCount to [max(2, caps.minImageCount), min(4, caps.maxImageCount or 4)]
+    elf_a64_pic.emit_ldr32(10, 20, B_CAPS + 0x00)
+    elf_a64_pic.cw32(0x7100095F); mc_ge2 = elf_a64_pic.emit_bcond_patch(2); elf_a64_pic.emit_movw(10, 2)
+    elf_a64_pic.patch_bcond(mc_ge2, elf_a64_pic.cl())
+    elf_a64_pic.cw32(0x7100115F); mc_le4 = elf_a64_pic.emit_bcond_patch(9); elf_a64_pic.emit_movw(10, 4)
+    elf_a64_pic.patch_bcond(mc_le4, elf_a64_pic.cl())
+    elf_a64_pic.emit_ldr32(11, 20, B_CAPS + 0x04); mc_inf = elf_a64_pic.emit_cbz_patch(11, 0)
+    elf_a64_pic.cw32(0x6B0B015F); mc_ok = elf_a64_pic.emit_bcond_patch(9); elf_a64_pic.emit_mov(10, 11)
+    elf_a64_pic.patch_cb(mc_inf, elf_a64_pic.cl()); elf_a64_pic.patch_bcond(mc_ok, elf_a64_pic.cl())
+    elf_a64_pic.emit_str32(10, 9, 0x20)
     elf_a64_pic.emit_ldr32(10, 20, B_FMT);    elf_a64_pic.emit_str32(10, 9, 0x24)
     elf_a64_pic.emit_ldr32(10, 20, B_CSPACE); elf_a64_pic.emit_str32(10, 9, 0x28)
     elf_a64_pic.emit_ldr32(10, 20, B_WIDTH);  elf_a64_pic.emit_str32(10, 9, 0x2C)
@@ -397,6 +408,7 @@ fn emit_vk_swapchain() {
     elf_a64_pic.patch_bcond(dn, elf_a64_pic.cl())
     end = elf_a64_pic.cl(); epilog()
     elf_a64_pic.patch_cb(nd, end); elf_a64_pic.patch_cb(nw, end)
+    elf_a64_pic.patch_cb(zw0, end); elf_a64_pic.patch_cb(zw1, end)
 }
 
 fn emit_vk_destroy_swap() {
@@ -433,8 +445,13 @@ fn emit_vk_render() {
     elf_a64_pic.emit_ldr64(0, 20, B_DEV); elf_a64_pic.emit_ldr64(1, 20, B_SWAP); elf_a64_pic.cw32(0x92800002)
     elf_a64_pic.emit_ldr64(3, 23, 0); elf_a64_pic.emit_mov(4, 31)
     elf_a64_pic.emit_add_imm(5, 20, B_IMG_IDX); call_proc(P_ACQ_IMG)
-    elf_a64_pic.emit_movw(10, 0xC46535F4); elf_a64_pic.cw32(0x6B0A001F); acq_ood = elf_a64_pic.emit_bcond_patch(0)
+    elf_a64_pic.emit_str32(31, 20, B_SUBOPT)
+    elf_a64_pic.emit_movw(10, 0xC4653214); elf_a64_pic.cw32(0x6B0A001F); acq_ood = elf_a64_pic.emit_bcond_patch(0)
+    elf_a64_pic.emit_movw(10, 0x3B9ACDEB); elf_a64_pic.cw32(0x6B0A001F); acq_sub = elf_a64_pic.emit_bcond_patch(1)
+    elf_a64_pic.emit_movw(10, 1); elf_a64_pic.emit_str32(10, 20, B_SUBOPT); acq_ok = elf_a64_pic.emit_b_patch()
+    elf_a64_pic.patch_bcond(acq_sub, elf_a64_pic.cl())
     r2 = elf_a64_pic.emit_cbnz_patch(0, 0)
+    elf_a64_pic.patch_b(acq_ok, elf_a64_pic.cl())
     elf_a64_pic.emit_ldr64(0, 20, B_DEV); elf_a64_pic.emit_movw(1, 1); elf_a64_pic.emit_mov(2, 22); call_proc(P_RST_FEN)
     elf_a64_pic.emit_add_imm(12, 20, B_CMDBUF); elf_a64_pic.emit_add_lsl3(12, 12, 21); elf_a64_pic.emit_ldr64(21, 12, 0) # x21 = cmdbuf[f]
     elf_a64_pic.emit_mov(0, 21); elf_a64_pic.emit_mov(1, 31); call_proc(P_RST_CB)
@@ -475,11 +492,13 @@ fn emit_vk_render() {
     zero_scr(64); stw(0x00, 1000001001); stw(0x10, 1); stx(0x18, 24)
     stw(0x20, 1); elf_a64_pic.emit_add_imm(11, 20, B_SWAP); stx(0x28, 11); elf_a64_pic.emit_add_imm(11, 20, B_IMG_IDX); stx(0x30, 11)
     elf_a64_pic.emit_ldr64(0, 20, B_QUEUE); elf_a64_pic.emit_mov(1, 9); call_proc(P_Q_PRESENT)
-    elf_a64_pic.emit_movw(10, 0xC46535F4); elf_a64_pic.cw32(0x6B0A001F); pr_o1 = elf_a64_pic.emit_bcond_patch(0)
-    elf_a64_pic.emit_movw(10, 0x3B9ACA0B); elf_a64_pic.cw32(0x6B0A001F); pr_o2 = elf_a64_pic.emit_bcond_patch(0)
+    elf_a64_pic.emit_movw(10, 0xC4653214); elf_a64_pic.cw32(0x6B0A001F); pr_o1 = elf_a64_pic.emit_bcond_patch(0)
+    elf_a64_pic.emit_movw(10, 0x3B9ACDEB); elf_a64_pic.cw32(0x6B0A001F); pr_o2 = elf_a64_pic.emit_bcond_patch(0)
+    elf_a64_pic.emit_ldr32(10, 20, B_SUBOPT); pr_o3 = elf_a64_pic.emit_cbnz_patch(10, 0)
     elf_a64_pic.emit_ldr32(8, 20, B_FRAME); elf_a64_pic.cw32(0x52000108); elf_a64_pic.emit_str32(8, 20, B_FRAME) # frame ^= 1
     b_dn = elf_a64_pic.emit_b_patch()
-    elf_a64_pic.patch_bcond(acq_ood, elf_a64_pic.cl()); elf_a64_pic.patch_bcond(pr_o1, elf_a64_pic.cl()); elf_a64_pic.patch_bcond(pr_o2, elf_a64_pic.cl())
+    elf_a64_pic.patch_bcond(acq_ood, elf_a64_pic.cl()); elf_a64_pic.patch_bcond(pr_o1, elf_a64_pic.cl()); elf_a64_pic.patch_bcond(pr_o2, elf_a64_pic.cl()); elf_a64_pic.patch_cb(pr_o3, elf_a64_pic.cl())
+    elf_a64_pic.emit_str32(31, 20, B_SUBOPT)
     call_local(off_recreate)
     dn = elf_a64_pic.cl(); elf_a64_pic.patch_b(b_dn, dn); epilog()
     elf_a64_pic.patch_cb(r0, dn); elf_a64_pic.patch_cb(r1, dn); elf_a64_pic.patch_cb(r2, dn)
@@ -488,6 +507,7 @@ fn emit_vk_render() {
 fn emit_vk_callbacks() {
     # AChoreographer callback: convert frameTimeNanos (x0) -> seconds f32 at B_PUSH+28
     off_vsync = elf_a64_pic.cl(); prolog()
+    elf_a64_pic.emit_str32(31, 20, B_VSYNC_ARMED)
     elf_a64_pic.emit_ldr32(8, 20, B_PAUSED); vs_p = elf_a64_pic.emit_cbnz_patch(8, 0)
     elf_a64_pic.emit_ldr64(8, 20, B_WINDOW); vs_s = elf_a64_pic.emit_cbz_patch(8, 1)
     elf_a64_pic.emit_ldr64(9, 20, B_T0); t0_ok = elf_a64_pic.emit_cbnz_patch(9, 1)
@@ -498,39 +518,47 @@ fn emit_vk_callbacks() {
     elf_a64_pic.cw32(0x9E670121); elf_a64_pic.cw32(0x1E611800); elf_a64_pic.cw32(0x1E624000) # fmov/fdiv/fcvt s0,d0
     elf_a64_pic.emit_str_s0(20, B_PUSH + 28)
     call_local(off_render)
+    elf_a64_pic.emit_ldr32(8, 20, B_VSYNC_ARMED); vs_a = elf_a64_pic.emit_cbnz_patch(8, 0)
     elf_a64_pic.emit_ldr64(0, 20, B_CHOREO); vs_n = elf_a64_pic.emit_cbz_patch(0, 1)
+    elf_a64_pic.emit_movw(10, 1); elf_a64_pic.emit_str32(10, 20, B_VSYNC_ARMED)
     elf_a64_pic.emit_adr_off(1, off_vsync); elf_a64_pic.emit_mov(2, 31); call_got(11)
     dvs = elf_a64_pic.cl(); epilog()
-    elf_a64_pic.patch_cb(vs_p, dvs); elf_a64_pic.patch_cb(vs_s, dvs); elf_a64_pic.patch_cb(vs_n, dvs)
+    elf_a64_pic.patch_cb(vs_p, dvs); elf_a64_pic.patch_cb(vs_s, dvs); elf_a64_pic.patch_cb(vs_a, dvs); elf_a64_pic.patch_cb(vs_n, dvs)
 
     off_res = elf_a64_pic.cl(); prolog(); elf_a64_pic.emit_str32(31, 20, B_PAUSED)
+    elf_a64_pic.emit_ldr32(8, 20, B_VSYNC_ARMED); rsa = elf_a64_pic.emit_cbnz_patch(8, 0)
     elf_a64_pic.emit_ldr64(8, 20, B_WINDOW); rs0 = elf_a64_pic.emit_cbz_patch(8, 1)
     elf_a64_pic.emit_ldr64(0, 20, B_CHOREO); rs1 = elf_a64_pic.emit_cbz_patch(0, 1)
+    elf_a64_pic.emit_movw(10, 1); elf_a64_pic.emit_str32(10, 20, B_VSYNC_ARMED)
     elf_a64_pic.emit_adr_off(1, off_vsync); elf_a64_pic.emit_mov(2, 31); call_got(11)
-    elf_a64_pic.patch_cb(rs0, elf_a64_pic.cl()); elf_a64_pic.patch_cb(rs1, elf_a64_pic.cl()); epilog()
+    elf_a64_pic.patch_cb(rsa, elf_a64_pic.cl()); elf_a64_pic.patch_cb(rs0, elf_a64_pic.cl()); elf_a64_pic.patch_cb(rs1, elf_a64_pic.cl()); epilog()
     off_pau = elf_a64_pic.cl(); prolog(); elf_a64_pic.emit_movw(10, 1); elf_a64_pic.emit_str32(10, 20, B_PAUSED); epilog()
     off_des = elf_a64_pic.cl(); prolog(); elf_a64_pic.emit_movw(10, 1); elf_a64_pic.emit_str32(10, 20, B_PAUSED)
     elf_a64_pic.emit_str64(31, 20, B_WINDOW); call_local(off_vk_dsw)
     elf_a64_pic.emit_ldr64(1, 20, B_SURF); dz = elf_a64_pic.emit_cbz_patch(1, 1)
-    elf_a64_pic.emit_ldr64(0, 20, B_INST); elf_a64_pic.emit_mov(2, 31); call_proc(P_DESTROY_SF); elf_a64_pic.emit_str64(31, 20, B_SURF)
-    elf_a64_pic.patch_cb(dz, elf_a64_pic.cl()); epilog()
+    elf_a64_pic.emit_ldr64(0, 20, B_INST); di = elf_a64_pic.emit_cbz_patch(0, 1)
+    elf_a64_pic.emit_mov(2, 31); call_proc(P_DESTROY_SF); elf_a64_pic.emit_str64(31, 20, B_SURF)
+    elf_a64_pic.patch_cb(dz, elf_a64_pic.cl()); elf_a64_pic.patch_cb(di, elf_a64_pic.cl()); epilog()
 
     off_wc = elf_a64_pic.cl(); prolog()
-    elf_a64_pic.emit_str64(1, 20, B_WINDOW); elf_a64_pic.emit_mov(19, 1)
+    elf_a64_pic.emit_str64(1, 20, B_WINDOW); elf_a64_pic.emit_str32(31, 20, B_PAUSED); elf_a64_pic.emit_mov(19, 1)
     call_local(off_vk_inst)
     elf_a64_pic.emit_ldr64(8, 20, B_INST); wni = elf_a64_pic.emit_cbz_patch(8, 1)
     zero_scr(48); stw(0x00, 1000008000); stx(0x18, 19)
     elf_a64_pic.emit_ldr64(0, 20, B_INST); elf_a64_pic.emit_mov(1, 9); elf_a64_pic.emit_mov(2, 31)
     elf_a64_pic.emit_add_imm(3, 20, B_SURF); call_proc(P_CREATE_SURF); wsf = elf_a64_pic.emit_cbnz_patch(0, 0)
     call_local(off_vk_pick); call_local(off_vk_dev); elf_a64_pic.emit_mov(0, 19); call_local(off_vk_swap)
+    elf_a64_pic.emit_ldr32(8, 20, B_VSYNC_ARMED); wca = elf_a64_pic.emit_cbnz_patch(8, 0)
     call_got(10); elf_a64_pic.emit_str64(0, 20, B_CHOREO); nc = elf_a64_pic.emit_cbz_patch(0, 1)
+    elf_a64_pic.emit_movw(10, 1); elf_a64_pic.emit_str32(10, 20, B_VSYNC_ARMED)
     elf_a64_pic.emit_adr_off(1, off_vsync); elf_a64_pic.emit_mov(2, 31); call_got(11)
-    elf_a64_pic.patch_cb(nc, elf_a64_pic.cl()); elf_a64_pic.patch_cb(wsf, elf_a64_pic.cl()); elf_a64_pic.patch_cb(wni, elf_a64_pic.cl()); epilog()
+    elf_a64_pic.patch_cb(wca, elf_a64_pic.cl()); elf_a64_pic.patch_cb(nc, elf_a64_pic.cl()); elf_a64_pic.patch_cb(wsf, elf_a64_pic.cl()); elf_a64_pic.patch_cb(wni, elf_a64_pic.cl()); epilog()
     off_wr = elf_a64_pic.cl(); prolog(); call_local(off_render); epilog()
     off_wd = elf_a64_pic.cl(); prolog(); elf_a64_pic.emit_str64(31, 20, B_WINDOW); call_local(off_vk_dsw)
     elf_a64_pic.emit_ldr64(1, 20, B_SURF); zf2 = elf_a64_pic.emit_cbz_patch(1, 1)
-    elf_a64_pic.emit_ldr64(0, 20, B_INST); elf_a64_pic.emit_mov(2, 31); call_proc(P_DESTROY_SF); elf_a64_pic.emit_str64(31, 20, B_SURF)
-    elf_a64_pic.patch_cb(zf2, elf_a64_pic.cl()); epilog()
+    elf_a64_pic.emit_ldr64(0, 20, B_INST); zf3 = elf_a64_pic.emit_cbz_patch(0, 1)
+    elf_a64_pic.emit_mov(2, 31); call_proc(P_DESTROY_SF); elf_a64_pic.emit_str64(31, 20, B_SURF)
+    elf_a64_pic.patch_cb(zf2, elf_a64_pic.cl()); elf_a64_pic.patch_cb(zf3, elf_a64_pic.cl()); epilog()
 
     off_in = elf_a64_pic.cl(); prolog(); elf_a64_pic.emit_mov(19, 2)
     il = elf_a64_pic.cl(); elf_a64_pic.emit_mov(0, 19); elf_a64_pic.emit_add_imm(1, 20, B_TMP); call_got(3)
@@ -555,9 +583,11 @@ fn emit_vk_callbacks() {
     off_id = elf_a64_pic.cl(); prolog(); elf_a64_pic.emit_mov(0, 1); call_got(2); epilog()
 
     off_on_create = elf_a64_pic.cl(); elf_a64_pic.emit_ldr64(8, 0, 0)
-    elf_a64_pic.emit_adr_off(9, off_res); elf_a64_pic.emit_str64(9, 8, 0x18) # onResume
-    elf_a64_pic.emit_adr_off(9, off_pau); elf_a64_pic.emit_str64(9, 8, 0x28) # onPause
-    elf_a64_pic.emit_adr_off(9, off_des); elf_a64_pic.emit_str64(9, 8, 0x30) # onDestroy
+    # ANativeActivityCallbacks arm64-v8a offsets: onStart=0x00, onResume=0x08, onSave=0x10,
+    # onPause=0x18, onStop=0x20, onDestroy=0x28, onWindowFocusChanged=0x30
+    elf_a64_pic.emit_adr_off(9, off_res); elf_a64_pic.emit_str64(9, 8, 0x08) # onResume
+    elf_a64_pic.emit_adr_off(9, off_pau); elf_a64_pic.emit_str64(9, 8, 0x18) # onPause
+    elf_a64_pic.emit_adr_off(9, off_des); elf_a64_pic.emit_str64(9, 8, 0x28) # onDestroy
     elf_a64_pic.emit_adr_off(9, off_wc);  elf_a64_pic.emit_str64(9, 8, 0x38) # onNativeWindowCreated
     elf_a64_pic.emit_adr_off(9, off_wr);  elf_a64_pic.emit_str64(9, 8, 0x48) # onNativeWindowRedrawNeeded
     elf_a64_pic.emit_adr_off(9, off_wd);  elf_a64_pic.emit_str64(9, 8, 0x50) # onNativeWindowDestroyed
