@@ -1,0 +1,378 @@
+# STRATA Interactive Android UI Example (zero-libc, zero-NDK, zero-JNI)
+# Speaks the SUI1 binary framebuffer + touch protocol over stdin/stdout.
+# Compiles cleanly on both linux-x86_64 and android-arm64 (arm64-v8a).
+#
+# Host -> STRATA (stdin, 16 bytes LE per event):
+#   type: i32 (1=INIT/RESIZE, 2=DOWN, 3=MOVE, 4=UP, 5=KEY, 6=TICK, 9=QUIT)
+#   a:    i32 (x or width or keycode or dt_ms)
+#   b:    i32 (y or height or mods)
+#   c:    i32 (reserved)
+#
+# STRATA -> Host (stdout):
+#   "SUI1" (4 bytes) | width (u32 LE) | height (u32 LE) | flags (u32 LE = 0)
+#   pixels: width * height * 4 bytes, RGBA8888 byte order [R, G, B, 0xFF]
+#   (matches Android Bitmap.Config.ARGB_8888 copyPixelsFromBuffer with 0 swap!)
+
+import std.sys
+
+const FB_W = 320
+const FB_H = 240
+const FB_BYTES = 307200
+
+buf g_hdr[16]
+buf g_ev[16]
+buf g_fb[307200]
+
+var g_counter: i64 = 0
+var g_touch_x: i64 = -100
+var g_touch_y: i64 = -100
+var g_touch_down: i64 = 0
+var g_active_btn: i64 = 0
+
+# Pack RGBA8888 little-endian bytes [R, G, B, 0xFF] into one u32 in i64
+fn rgba(r: i64, g: i64, b: i64) -> i64 {
+    return (r & 255) | ((g & 255) << 8) | ((b & 255) << 16) | (255 << 24)
+}
+
+fn hdr_u32(off: i64, v: i64) {
+    g_hdr[off] = v & 255
+    g_hdr[off + 1] = (v >> 8) & 255
+    g_hdr[off + 2] = (v >> 16) & 255
+    g_hdr[off + 3] = (v >> 24) & 255
+}
+
+fn rd_i32_ev(off: i64) -> i64 {
+    v = g_ev[off] | (g_ev[off + 1] << 8) | (g_ev[off + 2] << 16) | (g_ev[off + 3] << 24)
+    if v >= 2147483648 { return v - 4294967296 }
+    return v
+}
+
+fn fb_put_px(x: i64, y: i64, col: i64) {
+    if x < 0 or y < 0 or x >= FB_W or y >= FB_H { return }
+    o = (y * FB_W + x) * 4
+    g_fb[o] = col & 255
+    g_fb[o + 1] = (col >> 8) & 255
+    g_fb[o + 2] = (col >> 16) & 255
+    g_fb[o + 3] = 255
+}
+
+fn fill_rect(x0: i64, y0: i64, w: i64, h: i64, col: i64) {
+    x1 = x0 + w
+    y1 = y0 + h
+    if x0 < 0 { x0 = 0 }
+    if y0 < 0 { y0 = 0 }
+    if x1 > FB_W { x1 = FB_W }
+    if y1 > FB_H { y1 = FB_H }
+    r = col & 255
+    g = (col >> 8) & 255
+    b = (col >> 16) & 255
+    pair = col | (col << 32)
+    y = y0
+    loop y < y1 {
+        row_off = y * FB_W * 4
+        x = x0
+        # Fast 2-pixel 64-bit aligned stores where possible
+        loop x + 1 < x1 {
+            _z = __mem_st64(g_fb.ptr + row_off + x * 4, pair)
+            x += 2
+        }
+        if x < x1 {
+            o = row_off + x * 4
+            g_fb[o] = r
+            g_fb[o + 1] = g
+            g_fb[o + 2] = b
+            g_fb[o + 3] = 255
+        }
+        y += 1
+    }
+}
+
+fn draw_border(x: i64, y: i64, w: i64, h: i64, t: i64, col: i64) {
+    fill_rect(x, y, w, t, col)
+    fill_rect(x, y + h - t, w, t, col)
+    fill_rect(x, y, t, h, col)
+    fill_rect(x + w - t, y, t, h, col)
+}
+
+# Compact 5x7 bitmap font (returns 5-bit row mask, MSB = left column)
+# Supported: '0'-'9', 'A','D','I','N','O','R','S','T','E','+','-'
+fn glyph_row(ch: i64, r: i64) -> i64 {
+    if ch == 48 { # '0'
+        if r == 0 or r == 6 { return 14 }
+        return 17
+    }
+    if ch == 49 { # '1'
+        if r == 0 { return 4 }
+        if r == 1 { return 12 }
+        if r == 6 { return 31 }
+        return 4
+    }
+    if ch == 50 { # '2'
+        if r == 0 or r == 6 { return 30 }
+        if r == 1 or r == 2 { return 1 }
+        if r == 3 { return 14 }
+        if r == 4 or r == 5 { return 16 }
+    }
+    if ch == 51 { # '3'
+        if r == 0 or r == 3 or r == 6 { return 30 }
+        return 1
+    }
+    if ch == 52 { # '4'
+        if r == 3 { return 31 }
+        if r < 3 { return 17 }
+        return 1
+    }
+    if ch == 53 { # '5'
+        if r == 0 or r == 3 or r == 6 { return 31 }
+        if r < 3 { return 16 }
+        return 1
+    }
+    if ch == 54 { # '6'
+        if r == 0 or r == 3 or r == 6 { return 14 }
+        if r < 3 { return 16 }
+        return 17
+    }
+    if ch == 55 { # '7'
+        if r == 0 { return 31 }
+        return 2
+    }
+    if ch == 56 { # '8'
+        if r == 0 or r == 3 or r == 6 { return 14 }
+        return 17
+    }
+    if ch == 57 { # '9'
+        if r == 0 or r == 3 or r == 6 { return 14 }
+        if r < 3 { return 17 }
+        return 1
+    }
+    if ch == 43 { # '+'
+        if r == 3 { return 31 }
+        if r >= 1 and r <= 5 { return 4 }
+        return 0
+    }
+    if ch == 45 { # '-'
+        if r == 3 { return 31 }
+        return 0
+    }
+    if ch == 83 { # 'S'
+        if r == 0 or r == 3 or r == 6 { return 14 }
+        if r < 3 { return 16 }
+        return 1
+    }
+    if ch == 84 { # 'T'
+        if r == 0 { return 31 }
+        return 4
+    }
+    if ch == 82 { # 'R'
+        if r == 0 or r == 3 { return 30 }
+        if r < 3 { return 17 }
+        if r == 4 { return 20 }
+        if r == 5 { return 18 }
+        return 17
+    }
+    if ch == 65 { # 'A'
+        if r == 0 { return 14 }
+        if r == 3 { return 31 }
+        return 17
+    }
+    if ch == 69 { # 'E'
+        if r == 0 or r == 3 or r == 6 { return 31 }
+        return 16
+    }
+    if ch == 78 { # 'N'
+        if r == 0 or r == 6 { return 17 }
+        if r == 1 { return 25 }
+        if r == 2 { return 21 }
+        if r == 3 { return 19 }
+        return 17
+    }
+    if ch == 68 { # 'D'
+        if r == 0 or r == 6 { return 30 }
+        return 17
+    }
+    if ch == 79 { # 'O'
+        if r == 0 or r == 6 { return 14 }
+        return 17
+    }
+    if ch == 73 { # 'I'
+        if r == 0 or r == 6 { return 14 }
+        return 4
+    }
+    return 0
+}
+
+fn draw_char(ch: i64, x: i64, y: i64, scale: i64, col: i64) {
+    for r in 0..7 {
+        bits = glyph_row(ch, r)
+        for c in 0..5 {
+            if ((bits >> (4 - c)) & 1) == 1 {
+                fill_rect(x + c * scale, y + r * scale, scale, scale, col)
+            }
+        }
+    }
+}
+
+fn draw_number(val: i64, cx: i64, y: i64, scale: i64, col: i64) {
+    neg = 0
+    v = val
+    if v < 0 { neg = 1; v = 0 - v }
+    d0 = v % 10; v = v / 10
+    d1 = v % 10; v = v / 10
+    d2 = v % 10; v = v / 10
+    d3 = v % 10
+    step = 6 * scale
+    n = 1
+    if d3 > 0 { n = 4 }
+    else if d2 > 0 { n = 3 }
+    else if d1 > 0 { n = 2 }
+    total_chars = n + neg
+    sx = cx - (total_chars * step - scale) / 2
+    px = sx
+    if neg == 1 {
+        draw_char(45, px, y, scale, col)
+        px += step
+    }
+    if n >= 4 { draw_char(48 + d3, px, y, scale, col); px += step }
+    if n >= 3 { draw_char(48 + d2, px, y, scale, col); px += step }
+    if n >= 2 { draw_char(48 + d1, px, y, scale, col); px += step }
+    draw_char(48 + d0, px, y, scale, col)
+}
+
+fn hit_btn(x: i64, y: i64) -> i64 {
+    # Button row: y in [156..218]
+    if y < 156 or y > 218 { return 0 }
+    if x >= 20 and x <= 104 { return 1 }   # '-'
+    if x >= 118 and x <= 202 { return 2 }  # 'RESET'
+    if x >= 216 and x <= 300 { return 3 }  # '+'
+    return 0
+}
+
+fn render_frame() {
+    bg = rgba(15, 23, 42)          # Slate 900
+    hdr_bg = rgba(30, 41, 59)      # Slate 800
+    card_bg = rgba(23, 33, 53)
+    border_c = rgba(71, 85, 105)
+    txt_c = rgba(241, 245, 249)
+    accent = rgba(56, 189, 248)    # Sky 400
+    minus_c = if g_active_btn == 1 { rgba(245, 158, 11) } else { rgba(180, 83, 9) }
+    reset_c = if g_active_btn == 2 { rgba(239, 68, 68) } else { rgba(153, 27, 27) }
+    plus_c = if g_active_btn == 3 { rgba(34, 197, 94) } else { rgba(21, 128, 61) }
+
+    fill_rect(0, 0, FB_W, FB_H, bg)
+    fill_rect(0, 0, FB_W, 38, hdr_bg)
+    fill_rect(0, 36, FB_W, 2, accent)
+
+    # Title: "STRATA ANDROID"
+    draw_char(83, 38, 12, 2, txt_c)
+    draw_char(84, 52, 12, 2, txt_c)
+    draw_char(82, 66, 12, 2, txt_c)
+    draw_char(65, 80, 12, 2, txt_c)
+    draw_char(84, 94, 12, 2, txt_c)
+    draw_char(65, 108, 12, 2, txt_c)
+    draw_char(65, 134, 12, 2, accent)
+    draw_char(78, 148, 12, 2, accent)
+    draw_char(68, 162, 12, 2, accent)
+    draw_char(82, 176, 12, 2, accent)
+    draw_char(79, 190, 12, 2, accent)
+    draw_char(73, 204, 12, 2, accent)
+    draw_char(68, 218, 12, 2, accent)
+
+    # Counter card
+    fill_rect(20, 52, 280, 88, card_bg)
+    draw_border(20, 52, 280, 88, 2, border_c)
+    draw_number(g_counter, 160, 76, 6, txt_c)
+
+    # '-' button
+    fill_rect(20, 156, 84, 62, minus_c)
+    draw_border(20, 156, 84, 62, 2, rgba(251, 191, 36))
+    draw_char(45, 50, 173, 4, txt_c)
+
+    # 'RST' button (drawn as R S T)
+    fill_rect(118, 156, 84, 62, reset_c)
+    draw_border(118, 156, 84, 62, 2, rgba(248, 113, 113))
+    draw_char(82, 136, 177, 3, txt_c)
+    draw_char(83, 154, 177, 3, txt_c)
+    draw_char(84, 172, 177, 3, txt_c)
+
+    # '+' button
+    fill_rect(216, 156, 84, 62, plus_c)
+    draw_border(216, 156, 84, 62, 2, rgba(74, 222, 128))
+    draw_char(43, 246, 173, 4, txt_c)
+
+    # Live touch indicator
+    if g_touch_down == 1 {
+        fill_rect(g_touch_x - 5, g_touch_y - 5, 11, 11, accent)
+        fill_rect(g_touch_x - 2, g_touch_y - 2, 5, 5, txt_c)
+    }
+}
+
+fn write_all(ptr: i64, total: i64) -> i64 {
+    sent = 0
+    loop sent < total {
+        n = sys.write(1, ptr + sent, total - sent)
+        if n <= 0 { return -1 }
+        sent += n
+    }
+    return 0
+}
+
+fn read_event() -> i64 {
+    got = 0
+    loop got < 16 {
+        n = sys.read(0, g_ev.ptr + got, 16 - got)
+        if n <= 0 { return -1 }
+        got += n
+    }
+    return 0
+}
+
+fn send_frame() -> i64 {
+    # Magic "SUI1"
+    g_hdr[0] = 83
+    g_hdr[1] = 85
+    g_hdr[2] = 73
+    g_hdr[3] = 49
+    hdr_u32(4, FB_W)
+    hdr_u32(8, FB_H)
+    hdr_u32(12, 0)
+    if write_all(g_hdr.ptr, 16) != 0 { return -1 }
+    return write_all(g_fb.ptr, FB_BYTES)
+}
+
+# Initial frame on startup
+render_frame()
+if send_frame() != 0 { exit(0) }
+
+# Event loop
+loop 1 == 1 {
+    if read_event() != 0 { break }
+    et = rd_i32_ev(0)
+    ea = rd_i32_ev(4)
+    eb = rd_i32_ev(8)
+    if et == 9 { break }
+    if et == 2 {
+        g_touch_x = ea
+        g_touch_y = eb
+        g_touch_down = 1
+        g_active_btn = hit_btn(ea, eb)
+    } else if et == 3 {
+        g_touch_x = ea
+        g_touch_y = eb
+        g_active_btn = hit_btn(ea, eb)
+    } else if et == 4 {
+        btn = hit_btn(ea, eb)
+        if btn == 1 { g_counter -= 1 }
+        else if btn == 2 { g_counter = 0 }
+        else if btn == 3 { g_counter += 1 }
+        g_touch_down = 0
+        g_active_btn = 0
+    } else if et == 5 {
+        # Optional key shortcut: '+'=43, '-'=45, 'r'=114
+        if ea == 43 { g_counter += 1 }
+        else if ea == 45 { g_counter -= 1 }
+        else if ea == 114 { g_counter = 0 }
+    }
+    render_frame()
+    if send_frame() != 0 { break }
+}
+exit(0)
