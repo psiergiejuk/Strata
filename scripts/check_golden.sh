@@ -235,14 +235,14 @@ check_max_kb() {
         fail "G7: $f is ${sz_kb} KB (budget <= ${max_kb} KB)"
     fi
 }
-check_max_kb "$ROOT/build/stratac" 580
+check_max_kb "$ROOT/build/stratac" 608
 check_max_kb "$ROOT/build/strata" 320
 check_max_kb "$ROOT/build/strata-pkg" 300
 if [ -f "$ROOT/docs/assets/logo.png" ]; then
     check_max_kb "$ROOT/docs/assets/logo.png" 150
 fi
 if [ "$FAIL" -eq 0 ]; then
-    pass "G7: binary and asset size budgets respected (stratac<=580K, strata<=320K, strata-pkg<=300K, logo<=150K)"
+    pass "G7: binary and asset size budgets respected (stratac<=608K, strata<=320K, strata-pkg<=300K, logo<=150K)"
 fi
 
 # ---------------------------------------------------------------------------

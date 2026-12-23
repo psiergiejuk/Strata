@@ -16,7 +16,7 @@ TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
 echo "[1/22] --version, --help, features"
-$CLEAN_ENV "$STRATA" --version | grep -q "strata 0.8.0"
+$CLEAN_ENV "$STRATA" --version | grep -q "strata 0.9.0"
 $CLEAN_ENV "$STRATA" --help | grep -q "zero-Python native toolchain"
 $CLEAN_ENV "$STRATA" features | grep -q '"language": "STRATA"'
 
@@ -31,7 +31,7 @@ BAD_OUT="$($CLEAN_ENV "$STRATA" build --json "$TMP/bad.core" -o "$TMP/bad_out" 2
 BAD_RC=$?
 set -e
 [ "$BAD_RC" -ne 0 ]
-printf '%s\n' "$BAD_OUT" | grep -q '"ok":false'
+printf '%s\n' "$BAD_OUT" | grep -Eq '"ok":[[:space:]]*false'
 printf 'fn f() {\n    x = 1\n    y = ghost + x\n}\n' > "$TMP/undef.core"
 set +e
 UNDEF_ERR="$($CLEAN_ENV "$STRATA" check "$TMP/undef.core" 2>&1)"

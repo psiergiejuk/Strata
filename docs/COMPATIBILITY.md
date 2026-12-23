@@ -1,4 +1,4 @@
-# STRATA Compatibility Matrix (`0.8.0`)
+# STRATA Compatibility Matrix (`0.9.0`)
 
 Honest matrix of targets, compiler features, standard library modules, CLI commands, and what has been **verified live** versus **structurally/simulator-checked**.
 

@@ -76,18 +76,10 @@ fn parse_scope() {
     sc_aidx = g_tok_i
     parse_expr()
     if g_expr_nt_p1 > 0 and ntype_is_name(g_expr_nt_p1, "Arena") == 0 {
-        if g_emit_suef == 0 {
-            diag_begin(sc_aidx)
-            file_write(2, "scope requires an Arena handle, got ")
-            ntype_write_name(g_expr_nt_p1)
-            file_write(2, "\n")
-            diag_end()
-        } else if g_err_cnt == 0 {
-            diag_compute_loc(tok.start[sc_aidx])
-            g_diag_first_line = g_dl_line
-            g_diag_first_col = g_dl_col
-        }
-        g_err_cnt += 1
+        dm_clear(); dh_clear(); dc_set("E2005")
+        dm_str("scope requires an Arena handle, got ")
+        dm_ntype_name(g_expr_nt_p1)
+        diag_emit_cur(sc_aidx)
     }
     a_slot = (g_var_cnt - g_var_base) + 1
     alloc_anon_slots(2)
@@ -104,16 +96,7 @@ fn parse_scope() {
     emit_hu32("488985", 0 - m_slot * 8)
     sc = g_scope_cnt
     if sc >= 32 {
-        if g_emit_suef == 0 {
-            diag_begin(s_idx)
-            file_write(2, "scope nesting depth exceeded (max 32)\n")
-            diag_end()
-        } else if g_err_cnt == 0 {
-            diag_compute_loc(tok.start[s_idx])
-            g_diag_first_line = g_dl_line
-            g_diag_first_col = g_dl_col
-        }
-        g_err_cnt += 1
+        diag_err(s_idx, "E2008", "scope nesting depth exceeded (max 32)")
         parse_block()
         return
     }
@@ -252,16 +235,7 @@ fn parse_import_stmt() {
     loop 1 == 1 {
         tidx = g_tok_i
         if tok.kind[tidx] != 1 {
-            if g_emit_suef == 0 {
-                diag_begin(tidx)
-                file_write(2, "import expects module identifier\n")
-                diag_end()
-            } else if g_err_cnt == 0 {
-                diag_compute_loc(tok.start[tidx])
-                g_diag_first_line = g_dl_line
-                g_diag_first_col = g_dl_col
-            }
-            g_err_cnt += 1
+            diag_err(tidx, "E2006", "import expects module identifier")
             return
         }
         ts = tok.start[tidx]
@@ -296,18 +270,14 @@ fn parse_import_stmt() {
     imp_h = ((imp_h * 31) + rel_len) & 0x3FFFFFFFFFFFFFFF
     for fi in 0..g_fimp_cnt {
         if file_imps.owner_mod[fi] == g_cur_mod and file_imps.hash[fi] == imp_h {
-            if g_emit_suef == 0 {
-                diag_begin(imp_tok)
-                file_write(2, "duplicate import '")
-                file_write_buf(2, modrel, rel_len)
-                file_write(2, "'\n")
-                diag_end()
-            } else if g_err_cnt == 0 {
-                diag_compute_loc(tok.start[imp_tok])
-                g_diag_first_line = g_dl_line
-                g_diag_first_col = g_dl_col
-            }
-            g_err_cnt += 1
+            dm_clear()
+            dh_clear()
+            dc_set("E2006")
+            dm_str("duplicate import '")
+            for di_e in 0..rel_len { dm_ch(modrel[di_e]) }
+            dm_ch(39)
+            dh_str("remove the duplicate import statement")
+            diag_emit_cur(imp_tok)
             return
         }
     }
@@ -332,18 +302,14 @@ fn parse_import_stmt() {
     if mfd < 0 { mfd = try_open_import(2, 2, rel_len) }
     if mfd < 0 { mfd = try_open_dep_import(rel_len) }
     if mfd < 0 {
-        if g_emit_suef == 0 {
-            diag_begin(imp_tok)
-            file_write(2, "cannot find imported module '")
-            file_write_buf(2, modrel, rel_len)
-            file_write(2, "'\n")
-            diag_end()
-        } else if g_err_cnt == 0 {
-            diag_compute_loc(tok.start[imp_tok])
-            g_diag_first_line = g_dl_line
-            g_diag_first_col = g_dl_col
-        }
-        g_err_cnt += 1
+        dm_clear()
+        dh_clear()
+        dc_set("E2006")
+        dm_str("cannot find imported module '")
+        for mi_e in 0..rel_len { dm_ch(modrel[mi_e]) }
+        dm_ch(39)
+        dh_str("check module path under std/ or pass -I <dir> / --dep <name=dir>")
+        diag_emit_cur(imp_tok)
         return
     }
     mlen = file_read(mfd, modbuf, 262144)
@@ -655,12 +621,7 @@ fn parse_type_decl() {
     adv()
     nidx = g_tok_i
     if tok.kind[nidx] != 1 {
-        if g_emit_suef == 0 {
-            diag_begin(nidx)
-            file_write(2, "expected type name in type declaration\n")
-            diag_end()
-        }
-        g_err_cnt += 1
+        diag_err(nidx, "E1001", "expected type name in type declaration")
         return
     }
     ns = tok.start[nidx]
@@ -669,21 +630,11 @@ fn parse_type_decl() {
     eat_req(6)
     if peek_kind() == 1 {
         if tok_is(tok.start[g_tok_i], tok.length[g_tok_i], "i64") == 0 {
-            if g_emit_suef == 0 {
-                diag_begin(g_tok_i)
-                file_write(2, "type alias currently supports only '= i64' nominal handles\n")
-                diag_end()
-            }
-            g_err_cnt += 1
+            diag_err(g_tok_i, "E2005", "type alias currently supports only '= i64' nominal handles")
         }
         adv()
     } else {
-        if g_emit_suef == 0 {
-            diag_begin(g_tok_i)
-            file_write(2, "expected 'i64' after '='\n")
-            diag_end()
-        }
-        g_err_cnt += 1
+        diag_err(g_tok_i, "E1001", "expected 'i64' after '='")
     }
     if find_ntype_local(ns, nl) == 0 and g_ntype_cnt < 128 {
         id = g_ntype_cnt
@@ -696,22 +647,10 @@ fn parse_type_decl() {
 
 fn check_for_handle_nt(aidx: i64, want: []u8, ctx: []u8) {
     if g_expr_nt_p1 > 0 and ntype_is_name(g_expr_nt_p1, want) == 0 {
-        if g_emit_suef == 0 {
-            diag_begin(aidx)
-            file_write(2, "for ")
-            file_write(2, ctx)
-            file_write(2, " requires ")
-            file_write(2, want)
-            file_write(2, " handle, got ")
-            ntype_write_name(g_expr_nt_p1)
-            file_write(2, "\n")
-            diag_end()
-        } else if g_err_cnt == 0 {
-            diag_compute_loc(tok.start[aidx])
-            g_diag_first_line = g_dl_line
-            g_diag_first_col = g_dl_col
-        }
-        g_err_cnt += 1
+        dm_clear(); dh_clear(); dc_set("E2005")
+        dm_str("for "); dm_str(ctx); dm_str(" requires "); dm_str(want); dm_str(" handle, got ")
+        dm_ntype_name(g_expr_nt_p1)
+        diag_emit_cur(aidx)
     }
 }
 
@@ -2193,7 +2132,9 @@ fn emit_print_str(s_start: i64, s_len: i64) {
 
 fn parse_block() {
     skip_newlines()
-    eat(13)
+    open_tok = -1
+    if peek_kind() == 13 { open_tok = g_tok_i }
+    eat_req(13)
     g_cov_in_body += 1
     loop peek_kind() != 14 and peek_kind() != 12 {
         skip_newlines()
@@ -2201,7 +2142,7 @@ fn parse_block() {
         parse_stmt()
     }
     g_cov_in_body -= 1
-    eat(14)
+    eat_req_open(14, open_tok)
 }
 
 fn parse_if_expr() {
@@ -2210,11 +2151,13 @@ fn parse_if_expr() {
     emit_hex("4883F800")
     p_else = emit_jcc(0x84)
     skip_newlines()
-    eat(13)
+    open_tok = -1
+    if peek_kind() == 13 { open_tok = g_tok_i }
+    eat_req(13)
     skip_newlines()
     parse_expr()
     skip_newlines()
-    eat(14)
+    eat_req_open(14, open_tok)
     # jmp p_end
     p_end = emit_jmp()
     patch_rel32(p_else, g_code_len)
@@ -2229,11 +2172,13 @@ fn parse_if_expr() {
         g_tok_i = nidx + 1
         parse_if_expr()
     } else {
-        eat(13)
+        open_tok2 = -1
+        if peek_kind() == 13 { open_tok2 = g_tok_i }
+        eat_req(13)
         skip_newlines()
         parse_expr()
         skip_newlines()
-        eat(14)
+        eat_req_open(14, open_tok2)
     }
     patch_rel32(p_end, g_code_len)
 }
@@ -2270,10 +2215,12 @@ fn parse_when_arm() {
 
 fn parse_when_expr() {
     skip_newlines()
-    eat(13)
+    open_tok = -1
+    if peek_kind() == 13 { open_tok = g_tok_i }
+    eat_req(13)
     parse_when_arm()
     skip_newlines()
-    eat(14)
+    eat_req_open(14, open_tok)
 }
 
 fn parse_guard() {
@@ -2580,16 +2527,7 @@ fn parse_fn() {
         loop 1 == 1 {
             pidx = g_tok_i
             if tok.kind[pidx] != 1 {
-                if g_emit_suef == 0 {
-                    diag_begin(pidx)
-                    file_write(2, "expected parameter name in fn declaration\n")
-                    diag_end()
-                } else if g_err_cnt == 0 {
-                    diag_compute_loc(tok.start[pidx])
-                    g_diag_first_line = g_dl_line
-                    g_diag_first_col = g_dl_col
-                }
-                g_err_cnt += 1
+                diag_err(pidx, "E1001", "expected parameter name in fn declaration")
                 break
             }
             pslot = find_or_add_var(tok.start[pidx], tok.length[pidx])
@@ -2673,6 +2611,7 @@ fn parse_fn() {
         }
     }
     eat_req(5)
+    if is_clone == 0 { fns.n_lparams[fid] = l_idx + 1 }
     if peek_kind() == 17 {
         adv()
         if peek_kind() == 30 and tok.kind[g_tok_i + 1] == 31 and tok.kind[g_tok_i + 2] == 1 {
@@ -3511,16 +3450,7 @@ fn parse_stmt() -> i64 {
             emit_hex("0F05")
             return 0
         }
-        if g_emit_suef == 0 {
-            diag_begin(sidx)
-            file_write(2, "file_write expects string literal or []u8 variable\n")
-            diag_end()
-        } else if g_err_cnt == 0 {
-            diag_compute_loc(tok.start[sidx])
-            g_diag_first_line = g_dl_line
-            g_diag_first_col = g_dl_col
-        }
-        g_err_cnt += 1
+        diag_err(sidx, "E2005", "file_write expects string literal or []u8 variable")
         g_tok_i = sidx + 1
         eat(5)
         return 0
@@ -3580,20 +3510,7 @@ fn parse_stmt() -> i64 {
                 }
                 return 0
             }
-            if g_emit_suef == 0 {
-                diag_begin(idx + 2)
-                file_write(2, "unknown or forward-declared method '")
-                diag_span(tok.start[idx + 2], tok.length[idx + 2])
-                file_write(2, "' on struct variable '")
-                diag_span(s, l)
-                file_write(2, "'\n")
-                diag_end()
-            } else if g_err_cnt == 0 {
-                diag_compute_loc(tok.start[idx + 2])
-                g_diag_first_line = g_dl_line
-                g_diag_first_col = g_dl_col
-            }
-            g_err_cnt += 1
+            diag_bad_method(idx + 2, s, l, tok.start[idx + 2], tok.length[idx + 2])
             loop peek_kind() != 11 and peek_kind() != 12 and peek_kind() != 14 { adv() }
             return 0
         }
@@ -3646,18 +3563,7 @@ fn parse_stmt() -> i64 {
         if tid < 0 {
             sv = find_svar_idx(s, l)
             if sv < 0 {
-                if g_emit_suef == 0 {
-                    diag_begin(idx)
-                    file_write(2, "unsupported member store (cross-module table/var or unknown struct '")
-                    diag_span(s, l)
-                    file_write(2, "')\n")
-                    diag_end()
-                } else if g_err_cnt == 0 {
-                    diag_compute_loc(tok.start[idx])
-                    g_diag_first_line = g_dl_line
-                    g_diag_first_col = g_dl_col
-                }
-                g_err_cnt += 1
+                diag_bad_member(idx, s, l, 1)
                 loop peek_kind() != 11 and peek_kind() != 12 and peek_kind() != 14 { adv() }
                 return 0
             }
@@ -3752,18 +3658,7 @@ fn parse_stmt() -> i64 {
         }
         slot = find_var_slot(s, l)
         if slot < 0 {
-            if g_emit_suef == 0 {
-                diag_begin(idx)
-                file_write(2, "undeclared variable '")
-                diag_span(s, l)
-                file_write(2, "'\n")
-                diag_end()
-            } else if g_err_cnt == 0 {
-                diag_compute_loc(tok.start[idx])
-                g_diag_first_line = g_dl_line
-                g_diag_first_col = g_dl_col
-            }
-            g_err_cnt += 1
+            diag_undef_var(idx, s, l)
             g_tok_i = idx + 2
             parse_expr()
             return 0
@@ -4576,7 +4471,7 @@ fn compile_program() {
                 f += 1
             }
         }
-        if matched_f == 0 { report_unres_call(ns, nl) }
+        if matched_f == 0 { diag_unres_call(ns, nl, r_mod) }
         c += 1
     }
 

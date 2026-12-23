@@ -151,7 +151,7 @@ fn find_sfield_offset(sid: i64, fs: i64, fl: i64) -> i64 {
     for i in 0..cnt {
         if spans_eq(sfields.start[base + i], sfields.length[base + i], fs, fl) == 1 { return i }
     }
-    report_err_span("unknown struct field", g_tok_i, fs, fl)
+    diag_bad_field(sid, g_tok_i, fs, fl)
     return 0
 }
 
@@ -245,7 +245,7 @@ fn find_col_off(tid: i64, cs: i64, cl: i64) -> i64 {
     for i in 0..cnt {
         if spans_eq(tcols.start[base + i], tcols.length[base + i], cs, cl) == 1 { return tcols.col_off[base + i] }
     }
-    report_err_span("unknown table column", g_tok_i, cs, cl)
+    diag_bad_col(tid, g_tok_i, cs, cl)
     return 0
 }
 
@@ -338,26 +338,20 @@ fn ntype_is_name(nt_p1: i64, want: []u8) -> i64 {
 }
 
 fn emit_nt_mismatch(tok_idx: i64, exp_nt: i64, act_nt: i64, fn_s: i64, fn_l: i64) {
-    if g_emit_suef == 0 {
-        diag_begin(tok_idx)
-        file_write(2, "type mismatch")
-        if fn_l > 0 {
-            file_write(2, " in '")
-            diag_span(fn_s, fn_l)
-            file_write(2, "'")
-        }
-        file_write(2, ": expected ")
-        ntype_write_name(exp_nt)
-        file_write(2, ", got ")
-        ntype_write_name(act_nt)
-        file_write(2, "\n")
-        diag_end()
-    } else if g_err_cnt == 0 {
-        diag_compute_loc(tok.start[tok_idx])
-        g_diag_first_line = g_dl_line
-        g_diag_first_col = g_dl_col
+    dm_clear()
+    dh_clear()
+    dc_set("E2005")
+    dm_str("type mismatch")
+    if fn_l > 0 {
+        dm_str(" in '")
+        dm_span(fn_s, fn_l)
+        dm_ch(39)
     }
-    g_err_cnt += 1
+    dm_str(": expected ")
+    dm_ntype_name(exp_nt)
+    dm_str(", got ")
+    dm_ntype_name(act_nt)
+    diag_emit_cur(tok_idx)
 }
 
 fn parse_var_decl() {
@@ -554,6 +548,7 @@ fn diag_begin(tidx: i64) {
     if g_err_cnt == 0 {
         g_diag_first_line = g_dl_line
         g_diag_first_col = g_dl_col
+        diag_save_file()
     }
     if g_dl_mod_idx < 0 {
         pl = g_in_path_len
@@ -619,23 +614,12 @@ fn diag_end() {
     file_write_buf(2, g_diag_line, 4 + pad)
 }
 
+fn eat_req_open(k: i64, open_tok: i64) {
+    diag_eat_req(k, open_tok)
+}
+
 fn eat_req(k: i64) {
-    if peek_kind() == k {
-        adv()
-    } else {
-        if g_emit_suef == 0 {
-            diag_begin(g_tok_i)
-            file_write(2, "unexpected token (syntax error)\n")
-            diag_end()
-        } else if g_err_cnt == 0 {
-            pos = 0
-            if g_tok_cnt > 0 and g_tok_i < g_tok_cnt { pos = tok.start[g_tok_i] }
-            diag_compute_loc(pos)
-            g_diag_first_line = g_dl_line
-            g_diag_first_col = g_dl_col
-        }
-        g_err_cnt += 1
-    }
+    diag_eat_req(k, -1)
 }
 
 fn skip_newlines() {
@@ -887,6 +871,7 @@ fn emit_call(name_start: i64, name_len: i64) {
     saved_req_mod = g_req_mod
     g_req_mod = 0
     call_fid = find_fn_idx_exact(saved_req_mod, name_start, name_len)
+    open_tok = g_tok_i
     adv()
     nargs = 0
     l_idx = 0
@@ -1016,7 +1001,13 @@ fn emit_call(name_start: i64, name_len: i64) {
             }
         }
     }
-    eat(5)
+    eat_req_open(5, open_tok)
+    if call_fid >= 0 and fns.n_lparams[call_fid] > 0 {
+        exp_lp = fns.n_lparams[call_fid] - 1
+        if l_idx != exp_lp {
+            diag_bad_argc(open_tok, name_start, name_len, exp_lp, l_idx)
+        }
+    }
     # Apply active `with mock` redirections (innermost wins)
     eff_s = name_start
     eff_l = name_len
@@ -1194,7 +1185,7 @@ fn parse_primary() -> i64 {
         } else {
             parse_expr()
         }
-        eat(5)
+        eat_req_open(5, idx)
         return 0
     }
     if k == 8 {
@@ -1905,18 +1896,7 @@ fn parse_primary() -> i64 {
             # Raw byte pointer indexing (e.g. argv[1]): mov rcx, [rbp - slot*8]; add rcx, rax; movzx rax, byte [rcx]
             pslot = find_var_slot(ns, nl)
             if pslot < 0 {
-                if g_emit_suef == 0 {
-                    diag_begin(idx)
-                    file_write(2, "undeclared variable '")
-                    diag_span(ns, nl)
-                    file_write(2, "'\n")
-                    diag_end()
-                } else if g_err_cnt == 0 {
-                    diag_compute_loc(tok.start[idx])
-                    g_diag_first_line = g_dl_line
-                    g_diag_first_col = g_dl_col
-                }
-                g_err_cnt += 1
+                diag_undef_var(idx, ns, nl)
                 return 0
             }
             emit_hu32("488B8D", 0 - pslot * 8)
@@ -1946,20 +1926,7 @@ fn parse_primary() -> i64 {
                 # Module-qualified function call: mod.fn(...) — never fall through for struct vars!
                 if peek_kind() == 4 {
                     if find_svar_idx(ns, nl) >= 0 {
-                        if g_emit_suef == 0 {
-                            diag_begin(fidx)
-                            file_write(2, "unknown or forward-declared method '")
-                            diag_span(fs, fl)
-                            file_write(2, "' on struct variable '")
-                            diag_span(ns, nl)
-                            file_write(2, "'\n")
-                            diag_end()
-                        } else if g_err_cnt == 0 {
-                            diag_compute_loc(tok.start[fidx])
-                            g_diag_first_line = g_dl_line
-                            g_diag_first_col = g_dl_col
-                        }
-                        g_err_cnt += 1
+                        diag_bad_method(fidx, ns, nl, fs, fl)
                         adv()
                         depth_e = 1
                         loop depth_e > 0 and peek_kind() != 12 {
@@ -1995,18 +1962,7 @@ fn parse_primary() -> i64 {
                 # Struct field load: p.x
                 sv = find_svar_idx(ns, nl)
                 if sv < 0 {
-                    if g_emit_suef == 0 {
-                        diag_begin(idx)
-                        file_write(2, "unsupported member access (cross-module table/var or unknown struct '")
-                        diag_span(ns, nl)
-                        file_write(2, "')\n")
-                        diag_end()
-                    } else if g_err_cnt == 0 {
-                        diag_compute_loc(tok.start[idx])
-                        g_diag_first_line = g_dl_line
-                        g_diag_first_col = g_dl_col
-                    }
-                    g_err_cnt += 1
+                    diag_bad_member(idx, ns, nl, 0)
                     loop peek_kind() == 29 {
                         adv()
                         if peek_kind() == 1 { adv() }
@@ -2274,16 +2230,7 @@ fn parse_primary() -> i64 {
                 eat_req(29)
                 m3 = g_tok_i
                 if tok.kind[m3] != 1 or tok_is(tok.start[m3], tok.length[m3], "sum") == 0 or tok.kind[m3 + 1] != 4 {
-                    if g_emit_suef == 0 {
-                        diag_begin(m3)
-                        file_write(2, "filter() expects .sum(field)\n")
-                        diag_end()
-                    } else if g_err_cnt == 0 {
-                        diag_compute_loc(tok.start[m3])
-                        g_diag_first_line = g_dl_line
-                        g_diag_first_col = g_dl_col
-                    }
-                    g_err_cnt += 1
+                    diag_err(m3, "E1001", "filter() expects .sum(field)")
                     return 0
                 }
                 g_tok_i = m3 + 2
@@ -2390,18 +2337,7 @@ fn parse_primary() -> i64 {
         # Local variable load (hard error if undeclared — prevents silent stack garbage)
         slot = find_var_slot(ns, nl)
         if slot < 0 {
-            if g_emit_suef == 0 {
-                diag_begin(idx)
-                file_write(2, "undeclared variable '")
-                diag_span(ns, nl)
-                file_write(2, "'\n")
-                diag_end()
-            } else if g_err_cnt == 0 {
-                diag_compute_loc(tok.start[idx])
-                g_diag_first_line = g_dl_line
-                g_diag_first_col = g_dl_col
-            }
-            g_err_cnt += 1
+            diag_undef_var(idx, ns, nl)
             return 0
         }
         disp = 0 - slot * 8
@@ -2721,8 +2657,46 @@ fn parse_cmp() {
     }
     parse_expr()
     lhs_f = g_expr_is_f64
+    lhs_sl = g_expr_is_slice
     op = peek_kind()
     if op >= 18 and op <= 23 {
+        if lhs_sl == 1 and (op == 18 or op == 19) and tok.kind[g_tok_i + 1] == 3 {
+            adv()
+            s_tok = g_tok_i
+            adv()
+            ro_s = g_ro_len
+            blen_s = rodata_append_str(tok.start[s_tok], tok.length[s_tok])
+            # mov rcx, rdx (len); mov rsi, rax (ptr); movabs rdx, blen_s; cmp rcx, rdx; jne L_neq1
+            emit_hex("4889D14889C648BA")
+            emit_u64(blen_s)
+            emit_hex("4839D1")
+            p_sn1 = emit_jcc(0x85)
+            emit_hex("488D3D")
+            add_ro_reloc(ro_s)
+            sl_lp = g_code_len
+            emit_hex("4885C9")
+            p_seq = emit_jcc(0x84)
+            emit_hex("8A063A07")
+            p_sn2 = emit_jcc(0x85)
+            emit_hex("48FFC648FFC748FFC9E9")
+            p_sbk = g_code_len
+            emit_u32(0)
+            patch_rel32(p_sbk, sl_lp)
+            patch_rel32(p_seq, g_code_len)
+            emit_hex("48C7C0")
+            if op == 18 { emit_u32(1) } else { emit_u32(0) }
+            p_sdn = emit_jmp()
+            patch_rel32(p_sn1, g_code_len)
+            patch_rel32(p_sn2, g_code_len)
+            emit_hex("48C7C0")
+            if op == 18 { emit_u32(0) } else { emit_u32(1) }
+            patch_rel32(p_sdn, g_code_len)
+            g_expr_is_f64 = 0
+            g_expr_nt_p1 = 0
+            g_expr_is_slice = 0
+            g_expr_from_scope = 0
+            return
+        }
         adv()
         ridx = g_tok_i
         cfast = 0

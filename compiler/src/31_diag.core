@@ -1,0 +1,636 @@
+# --- Structured Diagnostics, Error Codes & Suggestions ---
+
+fn dm_clear() {
+    if g_emit_suef == 1 and g_err_cnt > 0 { return }
+    g_diag_msg_len = 0
+}
+fn dh_clear() {
+    if g_emit_suef == 1 and g_err_cnt > 0 { return }
+    g_diag_hint_len = 0
+}
+
+fn dm_ch(c: i64) {
+    if g_emit_suef == 1 and g_err_cnt > 0 { return }
+    if g_diag_msg_len < 252 {
+        g_diag_msg[g_diag_msg_len] = c
+        g_diag_msg_len += 1
+    }
+}
+
+fn dh_ch(c: i64) {
+    if g_emit_suef == 1 and g_err_cnt > 0 { return }
+    if g_diag_hint_len < 188 {
+        g_diag_hint[g_diag_hint_len] = c
+        g_diag_hint_len += 1
+    }
+}
+
+fn dm_str(s: []u8) {
+    for i in 0..s.len {
+        dm_ch(s[i])
+    }
+}
+
+fn dh_str(s: []u8) {
+    for i in 0..s.len {
+        dh_ch(s[i])
+    }
+}
+
+fn dm_span(s: i64, l: i64) {
+    n = l
+    if n < 0 { n = 0 }
+    if s < 0 { n = 0 }
+    if s + n > g_src_len { n = g_src_len - s }
+    if n > 80 { n = 80 }
+    for i in 0..n {
+        dm_ch(src[s + i])
+    }
+}
+
+fn dh_span(s: i64, l: i64) {
+    n = l
+    if n < 0 { n = 0 }
+    if s < 0 { n = 0 }
+    if s + n > g_src_len { n = g_src_len - s }
+    if n > 64 { n = 64 }
+    for i in 0..n {
+        dh_ch(src[s + i])
+    }
+}
+
+fn dm_u64(n: i64) {
+    v = n
+    if v < 0 { v = 0 }
+    if v == 0 {
+        dm_ch(48)
+        return
+    }
+    len = 0
+    loop v > 0 and len < 20 {
+        q = v / 10
+        g_diag_line[23 - len] = 48 + (v - q * 10)
+        len += 1
+        v = q
+    }
+    for i in 0..len {
+        dm_ch(g_diag_line[24 - len + i])
+    }
+}
+
+fn dh_u64(n: i64) {
+    v = n
+    if v < 0 { v = 0 }
+    if v == 0 {
+        dh_ch(48)
+        return
+    }
+    len = 0
+    loop v > 0 and len < 20 {
+        q = v / 10
+        g_diag_line[23 - len] = 48 + (v - q * 10)
+        len += 1
+        v = q
+    }
+    for i in 0..len {
+        dh_ch(g_diag_line[24 - len + i])
+    }
+}
+
+fn dc_set(s: []u8) {
+    if g_emit_suef == 1 and g_err_cnt > 0 { return }
+    g_diag_code_len = 0
+    for i in 0..s.len {
+        if g_diag_code_len < 12 {
+            g_diag_code[g_diag_code_len] = s[i]
+            g_diag_code_len += 1
+        }
+    }
+}
+
+fn diag_save_file() {
+    g_diag_file_len = 0
+    if g_dl_mod_idx < 0 {
+        pl = g_in_path_len
+        if pl > 250 { pl = 250 }
+        for i in 0..pl {
+            g_diag_file[i] = g_in_path[i]
+        }
+        g_diag_file_len = pl
+    } else {
+        po = mods.path_off[g_dl_mod_idx]
+        pl = mods.path_len[g_dl_mod_idx]
+        if pl > 250 { pl = 250 }
+        for i in 0..pl {
+            g_diag_file[i] = g_mod_paths[po + i]
+        }
+        g_diag_file_len = pl
+    }
+    lim = g_main_src_len
+    if g_dl_mod_idx >= 0 { lim = mods.src_end[g_dl_mod_idx] }
+    if lim > g_src_len { lim = g_src_len }
+    ls = g_dl_line_start
+    sn = 0
+    loop ls + sn < lim and sn < 196 {
+        c = src[ls + sn]
+        if c == 10 or c == 13 { break }
+        g_diag_snip[sn] = c
+        sn += 1
+    }
+    g_diag_snip_len = sn
+}
+
+fn dm_tok_kind(k: i64) {
+    if k == 1 { dm_str("identifier"); return }
+    if k == 2 { dm_str("integer"); return }
+    if k == 3 { dm_str("string"); return }
+    if k == 4 { dm_str("'('"); return }
+    if k == 5 { dm_str("')'"); return }
+    if k == 6 { dm_str("'='"); return }
+    if k == 7 { dm_str("'+'"); return }
+    if k == 8 { dm_str("'-'"); return }
+    if k == 9 { dm_str("'*'"); return }
+    if k == 10 { dm_str("'/'"); return }
+    if k == 11 { dm_str("newline"); return }
+    if k == 12 { dm_str("end of file"); return }
+    if k == 13 { dm_str("'{'"); return }
+    if k == 14 { dm_str("'}'"); return }
+    if k == 15 { dm_str("','"); return }
+    if k == 16 { dm_str("':'"); return }
+    if k == 17 { dm_str("'->'"); return }
+    if k == 18 { dm_str("'=='"); return }
+    if k == 19 { dm_str("'!='"); return }
+    if k == 20 { dm_str("'<'"); return }
+    if k == 21 { dm_str("'<='"); return }
+    if k == 22 { dm_str("'>'"); return }
+    if k == 23 { dm_str("'>='"); return }
+    if k == 24 { dm_str("'&'"); return }
+    if k == 25 { dm_str("'|'"); return }
+    if k == 26 { dm_str("'^'"); return }
+    if k == 27 { dm_str("'<<'"); return }
+    if k == 28 { dm_str("'>>'"); return }
+    if k == 29 { dm_str("'.'"); return }
+    if k == 30 { dm_str("'['"); return }
+    if k == 31 { dm_str("']'"); return }
+    if k == 32 { dm_str("'+='"); return }
+    if k == 33 { dm_str("'-='"); return }
+    if k == 34 { dm_str("'*='"); return }
+    if k == 35 { dm_str("'..'"); return }
+    if k == 36 { dm_str("'@'"); return }
+    if k == 37 { dm_str("'?'"); return }
+    if k == 38 { dm_str("'%'"); return }
+    if k == 39 { dm_str("'=>'"); return }
+    if k == 40 { dm_str("float"); return }
+    dm_str("token")
+}
+
+fn dm_tok_actual(tidx: i64) {
+    idx = tidx
+    if g_tok_cnt > 0 and idx >= g_tok_cnt { idx = g_tok_cnt - 1 }
+    if idx < 0 { dm_str("end of file"); return }
+    tk = tok.kind[idx]
+    if tk == 1 or tk == 2 or tk == 40 {
+        dm_ch(39)
+        dm_span(tok.start[idx], tok.length[idx])
+        dm_ch(39)
+        return
+    }
+    if tk == 3 {
+        dm_str("string literal")
+        return
+    }
+    dm_tok_kind(tk)
+}
+
+fn diag_char_lower(c: i64) -> i64 {
+    if c >= 65 and c <= 90 { return c + 32 }
+    return c
+}
+
+fn diag_str_dist(s1: i64, l1: i64, s2: i64, l2: i64) -> i64 {
+    if l1 <= 0 or l2 <= 0 { return 9 }
+    if l1 > 44 or l2 > 44 { return 9 }
+    diff = l1 - l2
+    if diff < 0 { diff = 0 - diff }
+    if diff > 2 { return 9 }
+    if l1 == l2 {
+        same = 1
+        for k in 0..l1 {
+            if src[s1 + k] != src[s2 + k] {
+                same = 0
+                break
+            }
+        }
+        if same == 1 { return 9 }
+    }
+    for j in 0..l2 + 1 {
+        g_diag_dp[j] = j
+    }
+    for i in 1..l1 + 1 {
+        cur_base = (i & 1) * 48
+        prv_base = ((i - 1) & 1) * 48
+        g_diag_dp[cur_base] = i
+        c1 = diag_char_lower(src[s1 + i - 1])
+        row_min = i
+        for j in 1..l2 + 1 {
+            c2 = diag_char_lower(src[s2 + j - 1])
+            cost = 1
+            if c1 == c2 { cost = 0 }
+            v = g_diag_dp[prv_base + j - 1] + cost
+            del_v = g_diag_dp[prv_base + j] + 1
+            ins_v = g_diag_dp[cur_base + j - 1] + 1
+            if del_v < v { v = del_v }
+            if ins_v < v { v = ins_v }
+            g_diag_dp[cur_base + j] = v
+            if v < row_min { row_min = v }
+        }
+        if row_min > 2 { return 9 }
+    }
+    return g_diag_dp[(l1 & 1) * 48 + l2]
+}
+
+fn diag_max_dist(l: i64) -> i64 {
+    if l <= 1 { return 0 }
+    if l <= 3 { return 1 }
+    return 2
+}
+
+fn diag_set_dym(s: i64, l: i64) {
+    dh_clear()
+    dh_str("did you mean '")
+    dh_span(s, l)
+    dh_str("'?")
+}
+
+fn diag_try_cand(ns: i64, nl: i64, cs: i64, cl: i64, best_d: i64, max_d: i64) -> i64 {
+    if cl <= 0 { return best_d }
+    d = diag_str_dist(ns, nl, cs, cl)
+    if d <= max_d and d < best_d {
+        diag_set_dym(cs, cl)
+        return d
+    }
+    return best_d
+}
+
+fn diag_suggest_var(ns: i64, nl: i64) -> i64 {
+    if find_struct_idx(ns, nl) >= 0 {
+        dh_clear()
+        dh_ch(39)
+        dh_span(ns, nl)
+        dh_str("' is a struct type, not a variable (declare with 'var x: ")
+        dh_span(ns, nl)
+        dh_str("')")
+        return 1
+    }
+    if find_fn_idx_exact(0, ns, nl) >= 0 {
+        dh_clear()
+        dh_ch(39)
+        dh_span(ns, nl)
+        dh_str("' is a function; did you forget '()'?")
+        return 1
+    }
+    max_d = diag_max_dist(nl)
+    best_d = max_d + 1
+    if max_d > 0 {
+        for i in g_var_base..g_var_cnt {
+            best_d = diag_try_cand(ns, nl, vars.start[i], vars.length[i], best_d, max_d)
+        }
+        for i in 0..g_gvar_cnt {
+            if gvars.mod_id[i] == g_cur_mod {
+                best_d = diag_try_cand(ns, nl, gvars.start[i], gvars.length[i], best_d, max_d)
+            }
+        }
+        for i in 0..g_const_cnt {
+            best_d = diag_try_cand(ns, nl, consts.start[i], consts.length[i], best_d, max_d)
+        }
+        for i in 0..g_buf_cnt {
+            best_d = diag_try_cand(ns, nl, bufs.start[i], bufs.length[i], best_d, max_d)
+        }
+        for i in 0..g_tbl_cnt {
+            if tbls.mod_id[i] == g_cur_mod {
+                best_d = diag_try_cand(ns, nl, tbls.start[i], tbls.length[i], best_d, max_d)
+            }
+        }
+    }
+    if best_d <= max_d { return 1 }
+    return 0
+}
+
+fn diag_suggest_fn(req_mod: i64, ns: i64, nl: i64) -> i64 {
+    max_d = diag_max_dist(nl)
+    if max_d <= 0 { return 0 }
+    best_d = max_d + 1
+    want_mod = g_cur_mod
+    if req_mod > 0 { want_mod = req_mod - 1 }
+    for i in 0..g_fn_cnt {
+        fm = fns.mod_id[i]
+        if fm == want_mod or (req_mod == 0 and fm == 0) {
+            best_d = diag_try_cand(ns, nl, fns.start[i], fns.length[i], best_d, max_d)
+        }
+    }
+    if best_d <= max_d { return 1 }
+    return 0
+}
+
+fn diag_suggest_field(sid: i64, fs: i64, fl: i64) {
+    if sid < 0 or sid >= g_struct_cnt { return }
+    base = structs.f_base[sid]
+    cnt = structs.f_count[sid]
+    max_d = diag_max_dist(fl)
+    best_d = max_d + 1
+    if max_d > 0 {
+        for i in 0..cnt {
+            best_d = diag_try_cand(fs, fl, sfields.start[base + i], sfields.length[base + i], best_d, max_d)
+        }
+    }
+    if best_d <= max_d { return }
+    if cnt > 0 and cnt <= 8 {
+        dh_clear()
+        dh_str("available fields: ")
+        for i in 0..cnt {
+            if i > 0 { dh_str(", ") }
+            dh_span(sfields.start[base + i], sfields.length[base + i])
+        }
+    }
+}
+
+fn diag_suggest_col(tid: i64, cs: i64, cl: i64) {
+    if tid < 0 or tid >= g_tbl_cnt { return }
+    base = tbls.col_base[tid]
+    cnt = tbls.col_count[tid]
+    max_d = diag_max_dist(cl)
+    best_d = max_d + 1
+    if max_d > 0 {
+        for i in 0..cnt {
+            best_d = diag_try_cand(cs, cl, tcols.start[base + i], tcols.length[base + i], best_d, max_d)
+        }
+    }
+    if best_d <= max_d { return }
+    if cnt > 0 and cnt <= 8 {
+        dh_clear()
+        dh_str("available columns: ")
+        for i in 0..cnt {
+            if i > 0 { dh_str(", ") }
+            dh_span(tcols.start[base + i], tcols.length[base + i])
+        }
+    }
+}
+
+fn diag_emit_cur(tidx: i64) {
+    idx = tidx
+    if g_tok_cnt > 0 and idx >= g_tok_cnt { idx = g_tok_cnt - 1 }
+    if idx < 0 { idx = 0 }
+    pos = 0
+    if g_tok_cnt > 0 { pos = tok.start[idx] }
+    diag_compute_loc(pos)
+    diag_emit_at_loc()
+}
+
+fn diag_emit_at_loc() {
+    if g_err_cnt == 0 {
+        g_diag_first_line = g_dl_line
+        g_diag_first_col = g_dl_col
+        diag_save_file()
+    }
+    if g_emit_suef == 0 {
+        if g_dl_mod_idx < 0 {
+            pl = g_in_path_len
+            if pl > 250 { pl = 250 }
+            for i in 0..pl { g_diag_line[i] = g_in_path[i] }
+            if pl > 0 { file_write_buf(2, g_diag_line, pl) } else { file_write(2, "stratac") }
+        } else {
+            po = mods.path_off[g_dl_mod_idx]
+            pl = mods.path_len[g_dl_mod_idx]
+            if pl > 250 { pl = 250 }
+            for i in 0..pl { g_diag_line[i] = g_mod_paths[po + i] }
+            file_write_buf(2, g_diag_line, pl)
+        }
+        file_write(2, ":")
+        diag_write_u64(g_dl_line)
+        file_write(2, ":")
+        diag_write_u64(g_dl_col)
+        file_write(2, ": error: ")
+        if g_diag_msg_len > 0 { file_write_buf(2, g_diag_msg, g_diag_msg_len) }
+        if g_diag_code_len > 0 {
+            file_write(2, " [")
+            file_write_buf(2, g_diag_code, g_diag_code_len)
+            file_write(2, "]")
+        }
+        file_write(2, "\n")
+        diag_end()
+        if g_diag_hint_len > 0 {
+            file_write(2, "  hint: ")
+            file_write_buf(2, g_diag_hint, g_diag_hint_len)
+            file_write(2, "\n")
+        }
+    }
+    g_err_cnt += 1
+}
+
+fn diag_eat_req(k: i64, open_tok: i64) {
+    if peek_kind() == k {
+        adv()
+        return
+    }
+    open_ln = 0
+    if open_tok >= 0 and open_tok < g_tok_cnt {
+        diag_compute_loc(tok.start[open_tok])
+        open_ln = g_dl_line
+    }
+    dm_clear()
+    dh_clear()
+    dc_set("E1001")
+    dm_str("expected ")
+    dm_tok_kind(k)
+    dm_str(", got ")
+    dm_tok_actual(g_tok_i)
+    if open_ln > 0 {
+        if k == 14 {
+            dh_str("unclosed '{' opened on line ")
+            dh_u64(open_ln)
+        } else if k == 5 {
+            dh_str("unclosed '(' opened on line ")
+            dh_u64(open_ln)
+        } else if k == 31 {
+            dh_str("unclosed '[' opened on line ")
+            dh_u64(open_ln)
+        }
+    }
+    diag_emit_cur(g_tok_i)
+}
+
+fn diag_undef_var(tidx: i64, ns: i64, nl: i64) {
+    dm_clear()
+    dh_clear()
+    dc_set("E2001")
+    dm_str("undeclared variable '")
+    dm_span(ns, nl)
+    dm_ch(39)
+    diag_suggest_var(ns, nl)
+    diag_emit_cur(tidx)
+}
+
+fn diag_unres_call(ns: i64, nl: i64, req_mod: i64) {
+    dm_clear()
+    dh_clear()
+    dc_set("E2002")
+    dm_str("undefined function '")
+    dm_span(ns, nl)
+    dm_ch(39)
+    diag_suggest_fn(req_mod, ns, nl)
+    diag_compute_loc(ns)
+    diag_emit_at_loc()
+}
+
+fn diag_bad_field(sid: i64, tidx: i64, fs: i64, fl: i64) {
+    dm_clear()
+    dh_clear()
+    dc_set("E2003")
+    dm_str("unknown struct field '")
+    dm_span(fs, fl)
+    dm_ch(39)
+    diag_suggest_field(sid, fs, fl)
+    diag_emit_cur(tidx)
+}
+
+fn diag_bad_col(tid: i64, tidx: i64, cs: i64, cl: i64) {
+    dm_clear()
+    dh_clear()
+    dc_set("E2003")
+    dm_str("unknown table column '")
+    dm_span(cs, cl)
+    dm_ch(39)
+    diag_suggest_col(tid, cs, cl)
+    diag_emit_cur(tidx)
+}
+
+fn diag_bad_member(tidx: i64, ns: i64, nl: i64, is_store: i64) {
+    dm_clear()
+    dh_clear()
+    dc_set("E2003")
+    if is_store == 1 {
+        dm_str("unknown struct or table '")
+    } else {
+        dm_str("unknown struct, table, or module '")
+    }
+    dm_span(ns, nl)
+    dm_str("' in member access")
+    diag_suggest_var(ns, nl)
+    diag_emit_cur(tidx)
+}
+
+fn diag_bad_method(tidx: i64, ns: i64, nl: i64, fs: i64, fl: i64) {
+    dm_clear()
+    dh_clear()
+    dc_set("E2003")
+    dm_str("unknown or forward-declared method '")
+    dm_span(fs, fl)
+    dm_str("' on struct variable '")
+    dm_span(ns, nl)
+    dm_ch(39)
+    diag_emit_cur(tidx)
+}
+
+fn dm_ntype_name(nt_p1: i64) {
+    if nt_p1 <= 0 or nt_p1 > g_ntype_cnt { dm_str("i64"); return }
+    id = nt_p1 - 1
+    mid = ntypes.mod_id[id]
+    if mid > 0 {
+        for i in 0..g_mod_cnt {
+            if mods.mod_id[i] == mid and mods.alias_l[i] > 0 {
+                dm_span(mods.alias_s[i], mods.alias_l[i])
+                dm_ch(46)
+                break
+            }
+        }
+    }
+    dm_span(ntypes.name_s[id], ntypes.name_l[id])
+}
+
+fn diag_err(tidx: i64, code: []u8, msg: []u8) {
+    dm_clear()
+    dh_clear()
+    dc_set(code)
+    dm_str(msg)
+    diag_emit_cur(tidx)
+}
+
+fn diag_bad_argc(tidx: i64, ns: i64, nl: i64, exp_n: i64, got_n: i64) {
+    dm_clear()
+    dh_clear()
+    dc_set("E2004")
+    dm_str("function '")
+    dm_span(ns, nl)
+    dm_str("' expects ")
+    dm_u64(exp_n)
+    if exp_n == 1 { dm_str(" argument, got ") } else { dm_str(" arguments, got ") }
+    dm_u64(got_n)
+    diag_emit_cur(tidx)
+}
+
+fn diag_j_ch(c: i64) {
+    if c == 34 { file_write(1, "\\\""); return }
+    if c == 92 { file_write(1, "\\\\"); return }
+    if c == 10 { file_write(1, "\\n"); return }
+    if c == 13 { file_write(1, "\\r"); return }
+    if c == 9 { file_write(1, "\\t"); return }
+    if c < 32 { return }
+    g_diag_dp[0] = c
+    file_write_buf(1, g_diag_dp, 1)
+}
+
+fn diag_j_buf(b_idx: i64, n: i64) {
+    for i in 0..n {
+        if b_idx == 0 {
+            diag_j_ch(g_diag_msg[i])
+        } else if b_idx == 1 {
+            diag_j_ch(g_diag_hint[i])
+        } else if b_idx == 2 {
+            diag_j_ch(g_diag_code[i])
+        } else if b_idx == 3 {
+            diag_j_ch(g_diag_file[i])
+        } else {
+            diag_j_ch(g_diag_snip[i])
+        }
+    }
+}
+
+fn diag_emit_json_err() {
+    modbuf[0] = 123
+    modbuf[1] = 10
+    file_write_buf(1, modbuf, 2)
+    file_write(1, "  \"schema_version\": \"1.0\",\n")
+    file_write(1, "  \"ok\": false,\n")
+    file_write(1, "  \"success\": false,\n")
+    if g_check_mode == 1 {
+        file_write(1, "  \"command\": \"check\",\n")
+    } else {
+        file_write(1, "  \"command\": \"build\",\n")
+    }
+    file_write(1, "  \"compiler\": \"stratac-stage2\",\n")
+    file_write(1, "  \"code\": \"")
+    if g_diag_code_len > 0 { diag_j_buf(2, g_diag_code_len) } else { file_write(1, "E1000") }
+    file_write(1, "\",\n")
+    if g_diag_file_len > 0 {
+        file_write(1, "  \"file\": \"")
+        diag_j_buf(3, g_diag_file_len)
+        file_write(1, "\",\n")
+    }
+    if g_diag_first_line > 0 {
+        dfl = g_diag_first_line
+        dfc = g_diag_first_col
+        print("  \"line\": {dfl},")
+        print("  \"col\": {dfc},")
+    }
+    file_write(1, "  \"error\": \"")
+    if g_diag_msg_len > 0 { diag_j_buf(0, g_diag_msg_len) } else { file_write(1, "compile error") }
+    if g_diag_snip_len > 0 {
+        file_write(1, "\",\n  \"snippet\": \"")
+        diag_j_buf(4, g_diag_snip_len)
+    }
+    if g_diag_hint_len > 0 {
+        file_write(1, "\",\n  \"hint\": \"")
+        diag_j_buf(1, g_diag_hint_len)
+    }
+    file_write(1, "\"\n}\n")
+}

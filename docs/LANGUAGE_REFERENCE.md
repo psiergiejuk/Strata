@@ -1,4 +1,4 @@
-# STRATA Language Reference (`0.8.0`)
+# STRATA Language Reference (`0.9.0`)
 
 Authoritative specification for the `.core` language as implemented by the Stage 2 self-hosted compiler (`compiler/src/*.core`, zero `libc`, zero GC, zero VM). For the frozen Core 2 ABI and W^X invariants, see [CORE2_CONTRACT.md](CORE2_CONTRACT.md).
 

@@ -464,6 +464,25 @@ fn _spawn_capture_stdout(exe_ptr: i64, argv_mem: i64, envp_ptr: i64) -> i64 {
 }
 
 @no_alloc
+fn _emit_compile_diag_json(stratac_bin: i64, fl_check: i64, fl_json: i64, fl_dep: i64, src_p: i64, envp_ptr: i64, cmd: []u8, code: []u8) {
+    _align8_pool()
+    av = _pool_cur()
+    _wr_u64_pool(stratac_bin)
+    _wr_u64_pool(fl_check)
+    _wr_u64_pool(fl_json)
+    _emit_dep_flags(fl_dep)
+    _wr_u64_pool(src_p)
+    _wr_u64_pool(0)
+    crc = _spawn_capture_stdout(stratac_bin, av, envp_ptr)
+    if crc != 0 and g_cap_len > 0 { strata_common.write_all(1, sys.slice_ptr(_pipe_buf[0..16384]), g_cap_len); return }
+    strata_common.j_begin(cmd, 0)
+    strata_common.j_kv_str(1, "compiler", "stratac-stage2")
+    strata_common.j_kv_str(1, "code", code)
+    strata_common.j_kv_str(1, "error", "compile error")
+    strata_common.j_end()
+}
+
+@no_alloc
 fn _rd_u16_vbuf1(off: i64) -> i64 = _vbuf1[off] | (_vbuf1[off + 1] << 8)
 
 @no_alloc
@@ -716,7 +735,7 @@ fn _j_sha256_hex(nibbles: i64) {
 
 @no_alloc
 fn _print_help(fd: i64) {
-    _puts(fd, "STRATA 0.8.0 — zero-Python native toolchain\n")
+    _puts(fd, "STRATA 0.9.0 — zero-Python native toolchain\n")
     _puts(fd, "Usage: strata <command> [options]\n\n")
     _puts(fd, "Commands:\n")
     _puts(fd, "  build [file] [-o out] [--target T] [--profile P] [--icon app.ico] [--protect] [--emit-seccomp] [--stack-budget N] [-g] [--json]\n")
@@ -1316,11 +1335,11 @@ if argc == 2 {
         exit(0)
     }
     if strata_common.str_eq(cmd, "--version") == 1 or strata_common.str_eq(cmd, "-v") == 1 {
-        _puts(1, "strata 0.8.0\n")
+        _puts(1, "strata 0.9.0\n")
         exit(0)
     }
     if strata_common.str_eq(cmd, "features") == 1 {
-        _puts(1, "{\n  \"schema_version\": \"1.0\",\n  \"language\": \"STRATA\",\n  \"version\": \"0.8.0\",\n  \"target\": \"linux-x86_64\",\n  \"targets\": [\n    \"linux-x86_64\",\n    \"windows-x86_64\",\n    \"universal-x86_64\",\n    \"linux-arm64\",\n    \"android-arm64\",\n    \"esp32-c3\",\n    \"all\"\n  ],\n  \"profiles\": [\n    \"debug\",\n    \"release\",\n    \"hardened\"\n  ],\n  \"abi\": \"internal-gpr-with-rax-rdx-fat-return\",\n")
+        _puts(1, "{\n  \"schema_version\": \"1.0\",\n  \"language\": \"STRATA\",\n  \"version\": \"0.9.0\",\n  \"target\": \"linux-x86_64\",\n  \"targets\": [\n    \"linux-x86_64\",\n    \"windows-x86_64\",\n    \"universal-x86_64\",\n    \"linux-arm64\",\n    \"android-arm64\",\n    \"esp32-c3\",\n    \"all\"\n  ],\n  \"profiles\": [\n    \"debug\",\n    \"release\",\n    \"hardened\"\n  ],\n  \"abi\": \"internal-gpr-with-rax-rdx-fat-return\",\n")
         _puts(1, "  \"commands\": [\n    \"check\",\n    \"verify\",\n    \"build\",\n    \"run\",\n    \"test\",\n    \"mutate\",\n    \"bench\",\n    \"xray\",\n    \"ir\",\n    \"doc\",\n    \"debug\",\n    \"new\",\n    \"clean\",\n    \"fetch\",\n    \"sync\",\n    \"update\",\n    \"add\",\n    \"remove\",\n    \"list\",\n    \"tree\",\n    \"cache\",\n    \"search\",\n    \"pkg\",\n    \"features\",\n    \"sign\",\n    \"verify-sig\",\n    \"inspect\",\n    \"exec\",\n    \"repl\",\n    \"log\",\n    \"dev\"\n  ],\n")
         _puts(1, "  \"features\": {\n    \"layers_core4_to_core0\": true,\n    \"zero_libc_elf64\": true,\n    \"windows_pe64_cross_compile\": true,\n    \"universal_suef_v1\": true,\n    \"ui_toolkit\": true,\n    \"native_wayland_gui\": true,\n    \"native_win32_gui\": true,\n    \"os_threads\": true,\n    \"hardware_atomics\": true,\n    \"shared_memory_ipc\": true,\n    \"subprocess_run\": true,\n    \"mutation_testing\": true,\n    \"wx_elf64\": true,\n    \"self_hosted_stage2\": true,\n")
         _puts(1, "    \"struct_sroa\": true,\n    \"enums\": true,\n    \"result_type\": true,\n    \"try_operator\": true,\n    \"must_use_result\": true,\n    \"debug_error_return_trace\": true,\n    \"xray_error_flow\": true,\n    \"table_soa\": true,\n    \"table_aos\": true,\n    \"simd_avx2\": true,\n    \"soa_min_max\": true,\n    \"soa_fusion\": true,\n    \"slices_u8\": true,\n    \"defer\": true,\n    \"string_interpolation\": true,\n")
@@ -2861,13 +2880,7 @@ if (strata_common.str_eq(cmd, "verify") == 1 or strata_common.str_eq(cmd, "bench
                 brc = _spawn_argv(stratac_bin, avb, envp_ptr)
                 if brc != 0 {
                     sys.unlink(b_tmp)
-                    if vb_json == 1 {
-                        strata_common.j_reset()
-                        strata_common.j_str("{\n  \"schema_version\": \"1.0\",\n  \"ok\": false,\n  \"command\": \"bench\",\n  \"compiler\": \"stratac-stage2\",\n  \"file\": \"")
-                        _j_cstr_basename(vb_src)
-                        strata_common.j_str("\",\n  \"error\": \"compile error\"\n}\n")
-                        strata_common.j_flush(1)
-                    }
+                    if vb_json == 1 { _emit_compile_diag_json(stratac_bin, fl_check, fl_json, fl_dep, vb_src, envp_ptr, "bench", "E1001") }
                     exit(brc)
                 }
                 _align8_pool()
@@ -3028,11 +3041,7 @@ if (strata_common.str_eq(cmd, "verify") == 1 or strata_common.str_eq(cmd, "bench
             rc1 = _spawn_argv(stratac_bin, av1, envp_ptr)
             if rc1 != 0 {
                 sys.unlink(v1_tmp)
-                if vb_json == 1 {
-                    strata_common.j_reset()
-                    strata_common.j_str("{\n  \"schema_version\": \"1.0\",\n  \"ok\": false,\n  \"command\": \"verify\",\n  \"compiler\": \"stratac-stage2\",\n  \"passed\": false,\n  \"error\": \"compile error\"\n}\n")
-                    strata_common.j_flush(1)
-                }
+                if vb_json == 1 { _emit_compile_diag_json(stratac_bin, fl_check, fl_json, fl_dep, vb_src, envp_ptr, "verify", "E1001") }
                 exit(rc1)
             }
 
@@ -4434,13 +4443,7 @@ if is_brt == 1 and sys.access(stratac_bin, 1) == 0 {
                 rc = _spawn_argv(stratac_bin, av, envp_ptr)
                 if rc != 0 {
                     sys.unlink(tmp_exe)
-                    if want_json == 1 {
-                        strata_common.j_reset()
-                        strata_common.j_str("{\"schema_version\":\"1.0\",\"ok\":false,\"command\":\"")
-                        strata_common.j_str(cmd)
-                        strata_common.j_str("\",\"compiler\":\"stratac-stage2\",\"code\":\"E100\",\"error\":\"compile error\"}\n")
-                        strata_common.j_flush(1)
-                    }
+                    if want_json == 1 { _emit_compile_diag_json(stratac_bin, fl_check, fl_json, fl_dep, src_p, envp_ptr, cmd, "E100") }
                     exit(rc)
                 }
                 _align8_pool()
@@ -4784,10 +4787,8 @@ if is_brt == 1 and sys.access(stratac_bin, 1) == 0 {
                         if (g_sc_flags & 1) != 0 { strata_common.j_str("true") } else { strata_common.j_str("false") }
                     }
                     strata_common.j_str("}\n")
-                } else {
-                    strata_common.j_str("{\"schema_version\":\"1.0\",\"ok\":false,\"command\":\"build\",\"compiler\":\"stratac-stage2\",\"code\":\"E1001\",\"error\":\"compile error\"}\n")
-                }
-                strata_common.j_flush(1)
+                } else { _emit_compile_diag_json(stratac_bin, fl_check, fl_json, fl_dep, src_p, envp_ptr, "build", "E1001") }
+                if rc == 0 { strata_common.j_flush(1) }
             }
             exit(rc)
         }
