@@ -956,11 +956,11 @@ fn emit_ui_batch_frag(dst_ptr: i64) -> i64 {
 # Instanced textured/rotated 2D sprite vertex shader (TRIANGLE_STRIP, 4 verts/sprite, 0 VBO):
 #   Push (8 B): 0:res_x, 4:res_y.  SSBO (set=0, bind=0): f32[] (16 f32 = 64 B per sprite):
 #     0:pos_x 1:pos_y 2:half_w 3:half_h 4:u0 5:v0 6:u1 7:v1
-#     8..11:tint_rgba 12:angle_rad 13:flags 14:tex_slot 15:pad
+#     8..11:tint_rgba 12:angle_rad 13:flags (bit0=flip_x, bit1=flip_y) 14:tex_slot 15:pad
 fn emit_sprite_uv_vert(dst_ptr: i64) -> i64 {
     _begin(dst_ptr)
     id_ext = _id(); id_main = _id(); id_void = _id(); id_fnty = _id()
-    id_i32 = _id(); id_f32 = _id(); id_v2f = _id(); id_v4f = _id(); id_perv = _id()
+    id_bool = _id(); id_i32 = _id(); id_f32 = _id(); id_v2f = _id(); id_v4f = _id(); id_perv = _id()
     id_rta = _id(); id_ssbo_t = _id(); id_push_t = _id()
     id_p_in_i = _id(); id_p_out_pv = _id(); id_p_out_v4 = _id(); id_p_out_v2 = _id()
     id_p_sb = _id(); id_p_sb_f = _id(); id_p_pc = _id(); id_p_pc_f = _id()
@@ -969,7 +969,7 @@ fn emit_sprite_uv_vert(dst_ptr: i64) -> i64 {
     id_c0i = _id(); id_c1i = _id(); id_c2i = _id(); id_c3i = _id()
     id_c4i = _id(); id_c5i = _id(); id_c6i = _id(); id_c7i = _id()
     id_c8i = _id(); id_c9i = _id(); id_c10i = _id(); id_c11i = _id()
-    id_c12i = _id(); id_c16i = _id()
+    id_c12i = _id(); id_c13i = _id(); id_c16i = _id()
     id_c0f = _id(); id_c1f = _id(); id_c2f = _id(); id_lbl = _id()
 
     _op(2, 17); _w(1)                                       # OpCapability Shader
@@ -995,6 +995,7 @@ fn emit_sprite_uv_vert(dst_ptr: i64) -> i64 {
     _op(5, 72); _w(id_push_t); _w(1); _w(35); _w(4)
 
     _op(2, 19); _w(id_void); _op(3, 33); _w(id_fnty); _w(id_void)
+    _op(2, 20); _w(id_bool)
     _op(4, 21); _w(id_i32); _w(32); _w(1)
     _op(3, 22); _w(id_f32); _w(32)
     _op(4, 23); _w(id_v2f); _w(id_f32); _w(2)
@@ -1018,7 +1019,8 @@ fn emit_sprite_uv_vert(dst_ptr: i64) -> i64 {
     _op(4, 43); _w(id_i32); _w(id_c6i); _w(6); _op(4, 43); _w(id_i32); _w(id_c7i); _w(7)
     _op(4, 43); _w(id_i32); _w(id_c8i); _w(8); _op(4, 43); _w(id_i32); _w(id_c9i); _w(9)
     _op(4, 43); _w(id_i32); _w(id_c10i); _w(10); _op(4, 43); _w(id_i32); _w(id_c11i); _w(11)
-    _op(4, 43); _w(id_i32); _w(id_c12i); _w(12); _op(4, 43); _w(id_i32); _w(id_c16i); _w(16)
+    _op(4, 43); _w(id_i32); _w(id_c12i); _w(12); _op(4, 43); _w(id_i32); _w(id_c13i); _w(13)
+    _op(4, 43); _w(id_i32); _w(id_c16i); _w(16)
     _op(4, 43); _w(id_f32); _w(id_c0f); _w(0)
     _op(4, 43); _w(id_f32); _w(id_c1f); _w(_f64_to_f32_bits(1.0))
     _op(4, 43); _w(id_f32); _w(id_c2f); _w(_f64_to_f32_bits(2.0))
@@ -1050,6 +1052,7 @@ fn emit_sprite_uv_vert(dst_ptr: i64) -> i64 {
     tb = _spv_ssbo_f32(id_p_sb_f, id_f32, id_i32, id_ssbo, id_c0i, _spv_idx_off(id_i32, base, id_c10i))
     ta = _spv_ssbo_f32(id_p_sb_f, id_f32, id_i32, id_ssbo, id_c0i, _spv_idx_off(id_i32, base, id_c11i))
     ang = _spv_ssbo_f32(id_p_sb_f, id_f32, id_i32, id_ssbo, id_c0i, _spv_idx_off(id_i32, base, id_c12i))
+    flg_f = _spv_ssbo_f32(id_p_sb_f, id_f32, id_i32, id_ssbo, id_c0i, _spv_idx_off(id_i32, base, id_c13i))
     rx = _spv_pc_f32(id_p_pc_f, id_f32, id_i32, id_pc, id_c0i)
     ry = _spv_pc_f32(id_p_pc_f, id_f32, id_i32, id_pc, id_c1i)
 
@@ -1062,6 +1065,20 @@ fn emit_sprite_uv_vert(dst_ptr: i64) -> i64 {
     _op(4, 111); _w(id_f32); _w(fx); _w(ix); _op(4, 111); _w(id_f32); _w(fy); _w(iy)
     _op(5, 133); _w(id_f32); _w(fx2); _w(fx); _w(id_c2f); _op(5, 133); _w(id_f32); _w(fy2); _w(fy); _w(id_c2f)
     _op(5, 131); _w(id_f32); _w(sx); _w(fx2); _w(id_c1f); _op(5, 131); _w(id_f32); _w(sy); _w(fy2); _w(id_c1f)
+
+    # UV flip flags: bit 0 = flip_x, bit 1 = flip_y
+    flg_i = _id(); fx_bit = _id(); fy_sh = _id(); fy_bit = _id()
+    flip_x = _id(); flip_y = _id(); fx_inv = _id(); fy_inv = _id(); ufx = _id(); ufy = _id()
+    _op(4, 110); _w(id_i32); _w(flg_i); _w(flg_f)                         # OpConvertFToS
+    _op(5, 199); _w(id_i32); _w(fx_bit); _w(flg_i); _w(id_c1i)            # & 1
+    _op(5, 194); _w(id_i32); _w(fy_sh); _w(flg_i); _w(id_c1i)             # >> 1
+    _op(5, 199); _w(id_i32); _w(fy_bit); _w(fy_sh); _w(id_c1i)            # & 1
+    _op(5, 171); _w(id_bool); _w(flip_x); _w(fx_bit); _w(id_c0i)          # != 0
+    _op(5, 171); _w(id_bool); _w(flip_y); _w(fy_bit); _w(id_c0i)          # != 0
+    _op(5, 131); _w(id_f32); _w(fx_inv); _w(id_c1f); _w(fx)               # 1.0 - fx
+    _op(5, 131); _w(id_f32); _w(fy_inv); _w(id_c1f); _w(fy)               # 1.0 - fy
+    _op(6, 169); _w(id_f32); _w(ufx); _w(flip_x); _w(fx_inv); _w(fx)      # OpSelect
+    _op(6, 169); _w(id_f32); _w(ufy); _w(flip_y); _w(fy_inv); _w(fy)      # OpSelect
 
     # Rotate local corner by angle_rad
     lx = _id(); ly = _id(); cs = _id(); sn = _id()
@@ -1080,8 +1097,8 @@ fn emit_sprite_uv_vert(dst_ptr: i64) -> i64 {
     _op(5, 136); _w(id_f32); _w(nx0); _w(wx); _w(rx); _op(5, 136); _w(id_f32); _w(ny0); _w(wy); _w(ry)
     _op(5, 133); _w(id_f32); _w(nx1); _w(nx0); _w(id_c2f); _op(5, 133); _w(id_f32); _w(ny1); _w(ny0); _w(id_c2f)
     _op(5, 131); _w(id_f32); _w(nx); _w(nx1); _w(id_c1f); _op(5, 131); _w(id_f32); _w(ny); _w(ny1); _w(id_c1f)
-    _op(8, 12); _w(id_f32); _w(uvx); _w(id_ext); _w(46); _w(u0); _w(u1); _w(fx) # FMix
-    _op(8, 12); _w(id_f32); _w(uvy); _w(id_ext); _w(46); _w(v0); _w(v1); _w(fy)
+    _op(8, 12); _w(id_f32); _w(uvx); _w(id_ext); _w(46); _w(u0); _w(u1); _w(ufx) # FMix
+    _op(8, 12); _w(id_f32); _w(uvy); _w(id_ext); _w(46); _w(v0); _w(v1); _w(ufy)
     _op(5, 80); _w(id_v2f); _w(vuv); _w(uvx); _w(uvy)
     _op(7, 80); _w(id_v4f); _w(vtint); _w(tr); _w(tg); _w(tb); _w(ta)
     _op(7, 80); _w(id_v4f); _w(vpos); _w(nx); _w(ny); _w(id_c0f); _w(id_c1f)

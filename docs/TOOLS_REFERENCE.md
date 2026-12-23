@@ -225,4 +225,5 @@ Targets (`--target`): `linux-x86_64` | `windows-x86_64` | `universal-x86_64` | `
 - `strata --help` prints `repl (JIT v2: ...)` even though the compiler ships **REPL v3**.
 - `strata dev --help` exits with `error: unknown command or missing source file` instead of usage; run **`strata dev api`** to list endpoints.
 - `strata log` provides `tail` only (there is no `strata log dump` subcommand — use `strata log tail --once <file.ring>`).
+- `strata run` does not currently forward runtime CLI arguments (e.g. `--play`, `--no-files`, `--out-dir`, or `-- ...`) to the compiled program; compile with `./build/stratac <file> <out>` and invoke `<out>` directly when passing runtime flags.
 - `build/strata-mutate --help` omits `--only-annotated` from its usage line, though the flag is implemented.

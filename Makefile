@@ -10,35 +10,38 @@ test:
 	./scripts/test.sh
 
 # Self-hosted zero-Python bootstrap: assembles compiler/src/*.core -> build/stratac_all.core,
-# then seeds from build/stratac if present, else official seed bin/stratac.
+# strips comments/blank lines/leading indentation (keeping it well under legacy bin/stratac's
+# 512 KiB source buffer), then seeds from build/stratac if present, else official bin/stratac.
 # (Historical Stage 0 Python compiler is preserved in git tag `legacy-python-stage0`.)
-$(STRATAC_SRC): $(STRATAC_PARTS)
+$(STRATAC_SRC): $(STRATAC_PARTS) Makefile
 	@mkdir -p build
-	@LC_ALL=C awk '!/^[[:space:]]*#/ && NF>0' $(STRATAC_PARTS) > $(STRATAC_SRC).tmp && mv -f $(STRATAC_SRC).tmp $(STRATAC_SRC)
+	@LC_ALL=C awk '!/^[[:space:]]*#/ && NF>0 { sub(/^[[:space:]]+/, ""); print }' $(STRATAC_PARTS) > $(STRATAC_SRC).tmp && mv -f $(STRATAC_SRC).tmp $(STRATAC_SRC)
 
 bootstrap: $(STRATAC_SRC)
 	@mkdir -p build
-	@SEED=""; \
+	@chmod +x scripts/bootstrap_diag.sh
+	@set -e; SEED=""; \
 	if [ -s build/stratac ] && [ -x build/stratac ]; then SEED="./build/stratac"; \
 	elif [ -s bin/stratac ] && [ -x bin/stratac ]; then SEED="./bin/stratac"; \
 	else echo "error: neither build/stratac nor bin/stratac found" >&2; exit 1; fi; \
-	echo "Seeding from $$SEED"; \
-	"$$SEED" $(STRATAC_SRC) build/stratac0
-	./build/stratac0 $(STRATAC_SRC) build/stratac1
-	./build/stratac1 $(STRATAC_SRC) build/stratac.tmp
-	cmp build/stratac1 build/stratac.tmp
+	./scripts/bootstrap_diag.sh probe $(STRATAC_SRC) "$$SEED"; \
+	./scripts/bootstrap_diag.sh stage stage0 "$$SEED" $(STRATAC_SRC) build/stratac0; \
+	./scripts/bootstrap_diag.sh stage stage1 ./build/stratac0 $(STRATAC_SRC) build/stratac1; \
+	./scripts/bootstrap_diag.sh stage stage2 ./build/stratac1 $(STRATAC_SRC) build/stratac.tmp; \
+	./scripts/bootstrap_diag.sh compare build/stratac1 build/stratac.tmp
 	mv -f build/stratac.tmp build/stratac
 	rm -f build/stratac0 build/stratac1
-	./build/stratac tools/strata_exec.core build/strata-exec.tmp && mv -f build/strata-exec.tmp build/strata-exec
-	./build/stratac tools/strata_pack.core build/strata-pack.tmp && mv -f build/strata-pack.tmp build/strata-pack
-	./build/stratac tools/strata_doc.core build/strata-doc.tmp && mv -f build/strata-doc.tmp build/strata-doc
-	./build/stratac tools/strata_mutate.core build/strata-mutate.tmp && mv -f build/strata-mutate.tmp build/strata-mutate
-	./build/stratac tools/strata_fetch.core build/strata-fetch.tmp && mv -f build/strata-fetch.tmp build/strata-fetch
-	./build/stratac tools/strata_pkg.core build/strata-pkg.tmp && mv -f build/strata-pkg.tmp build/strata-pkg
-	./build/stratac tools/strata_debug.core build/strata-debug.tmp && mv -f build/strata-debug.tmp build/strata-debug
-	./build/stratac tools/strata_cli.core build/strata.tmp && mv -f build/strata.tmp build/strata
-	./build/stratac tools/strata_lsp.core build/strata-lsp.tmp && mv -f build/strata-lsp.tmp build/strata-lsp
-	./build/stratac tools/strata_mcp.core build/strata-mcp.tmp && mv -f build/strata-mcp.tmp build/strata-mcp
+	@./scripts/bootstrap_diag.sh stage strata-exec   ./build/stratac tools/strata_exec.core   build/strata-exec.tmp   && mv -f build/strata-exec.tmp   build/strata-exec
+	@./scripts/bootstrap_diag.sh stage strata-pack   ./build/stratac tools/strata_pack.core   build/strata-pack.tmp   && mv -f build/strata-pack.tmp   build/strata-pack
+	@./scripts/bootstrap_diag.sh stage strata-doc    ./build/stratac tools/strata_doc.core    build/strata-doc.tmp    && mv -f build/strata-doc.tmp    build/strata-doc
+	@./scripts/bootstrap_diag.sh stage strata-mutate ./build/stratac tools/strata_mutate.core build/strata-mutate.tmp && mv -f build/strata-mutate.tmp build/strata-mutate
+	@./scripts/bootstrap_diag.sh stage strata-fetch  ./build/stratac tools/strata_fetch.core  build/strata-fetch.tmp  && mv -f build/strata-fetch.tmp  build/strata-fetch
+	@./scripts/bootstrap_diag.sh stage strata-pkg    ./build/stratac tools/strata_pkg.core    build/strata-pkg.tmp    && mv -f build/strata-pkg.tmp    build/strata-pkg
+	@./scripts/bootstrap_diag.sh stage strata-debug  ./build/stratac tools/strata_debug.core  build/strata-debug.tmp  && mv -f build/strata-debug.tmp  build/strata-debug
+	@./scripts/bootstrap_diag.sh stage strata        ./build/stratac tools/strata_cli.core    build/strata.tmp        && mv -f build/strata.tmp        build/strata
+	@./scripts/bootstrap_diag.sh stage strata-lsp    ./build/stratac tools/strata_lsp.core    build/strata-lsp.tmp    && mv -f build/strata-lsp.tmp    build/strata-lsp
+	@./scripts/bootstrap_diag.sh stage strata-mcp    ./build/stratac tools/strata_mcp.core    build/strata-mcp.tmp    && mv -f build/strata-mcp.tmp    build/strata-mcp
+	@./scripts/bootstrap_diag.sh clean
 	@echo "Bootstrapped zero-Python native toolchain: build/strata, build/stratac, build/strata-exec, build/strata-pack, build/strata-doc, build/strata-mutate, build/strata-fetch, build/strata-pkg, build/strata-debug (+ adapters: strata-lsp, strata-mcp)"
 
 # Promote verified build/ binaries into the official checked-in bin/ toolchain directory.

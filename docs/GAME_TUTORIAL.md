@@ -29,7 +29,9 @@ Everything in this guide compiles with **zero `libc`, zero GC, zero heap allocat
 3. **Function declarations stay on a single line**: put all parameters on the `fn name(...)` line.
 4. **Boolean operators, casts & strings**: use `and` / `or` (not `&&` / `||`), `i64(x)` / `f64(x)` (not `as`), avoid semicolons (`;`), avoid `if ... else ...` expressions returning strings, and keep `{expr}` string interpolation inside `print(...)` (format text into a byte `buf` for `image.draw_text`).
 
-> **Complete playable game:** [`examples/strata_hop.core`](../examples/strata_hop.core) builds on this tutorial with 6 bobbing coins, 2 patrolling slimes (stomp + knockback/invulnerability), goal flag, `STAGE CLEAR!` popup, 2× RGBA8 PNG keyframes (`std.image` + `std.png`), procedural WAV SFX (`std.audio`), and portable interactive terminal play (`--play`).
+> **Complete playable games:**
+> - [`examples/strata_hop.core`](../examples/strata_hop.core) — 2D platformer with 6 bobbing coins, 2 patrolling slimes (stomp + knockback/invulnerability), goal flag, `STAGE CLEAR!` / `GAME OVER` banners, 2× RGBA8 PNG keyframes (`std.image` + `std.png`), procedural WAV SFX (`std.audio`), and interactive terminal play (`--play`).
+> - [`examples/breakout_2d.core`](../examples/breakout_2d.core) — native Linux Wayland (`std.wayland` + `std.gfx` XRGB8888, 60 FPS continuous keyboard via `wayland.held_key()` + mouse tracking) & headless-testable 2D Breakout arcade game with SoA SIMD `bricks` table and `gui_test` pixel/hash verification.
 
 ---
 
@@ -240,7 +242,7 @@ Run the demo and all 4 game stdlib test suites:
 ./build/strata test tests/std/test_game.core
 ```
 
-*(Note: `std.gfx.save_ppm` writes the full backing canvas `3840×2160` P6 PPM; your active region sits in the top-left `w×h` pixels. For compact sprite/screenshot export, use `std.png.write_rgba_png` with `std.image`.)*
+*(Note: `std.gfx.save_ppm` writes a binary P6 PPM matching the active `w×h` dimensions initialized by `gfx.init(w, h, scale)`. For compact PNG sprite/screenshot export, use `std.image.save_png(img, path)` — which wraps `std.png.write_rgba_png(fd, w, h, rgba_ptr)`. Also note `strata run` does not currently forward runtime CLI flags such as `--play`, `--no-files`, or `--out-dir` to the compiled program; compile with `./build/stratac <file> <out>` and invoke `<out>` directly when passing runtime arguments.)*
 
 ---
 

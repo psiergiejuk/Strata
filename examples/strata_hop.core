@@ -79,12 +79,32 @@ buf g_pop_val[64]
 buf g_inbuf[16]
 buf g_row[40]
 buf g_txt[48]
+buf g_path[256]
+buf g_fbuf[2048]
+var g_out_dir_len: i64 = 0
+buf g_out_dir[192]
+var g_cfg_max_spd: f64 = 150.0
+var g_cfg_accel: f64 = 1600.0
+var g_cfg_decel: f64 = 1800.0
+var g_cfg_grav: f64 = 960.0
+var g_cfg_max_fall: f64 = 420.0
+var g_cfg_jump_v: f64 = -315.0
+var g_cfg_coyote: f64 = 0.11
+var g_cfg_jbuf: f64 = 0.12
+var g_cfg_lives: i64 = 3
+var g_spawn_x: f64 = 28.0
+var g_spawn_y: f64 = 140.0
+var g_flag_x: f64 = 402.0
+var g_flag_y: f64 = 96.0
+var g_loaded_cfg: i64 = 0
+var g_loaded_lvl: i64 = 0
 
 # --- Game state ---
 var g_state: i64 = ST_PLAY
 var g_score: i64 = 0
 var g_hud_score: f64 = 0.0
 var g_coins_got: i64 = 0
+var g_coin_total: i64 = 6
 var g_stomps: i64 = 0
 var g_lives: i64 = 3
 var g_jumps: i64 = 0
@@ -93,9 +113,9 @@ var g_was_ground: i64 = 0
 var g_facing: i64 = 1
 var g_squash_t: f64 = 1.0
 var g_win_t: f64 = 0.0
+var g_win_burst2: i64 = 0
 var g_time: f64 = 0.0
 var g_tick: i64 = 0
-var g_last_inst: i64 = 0
 var g_write_files: i64 = 1
 var g_snap_mask: i64 = 0
 
@@ -218,52 +238,234 @@ fn build_level() {
     for x in 23..27 { g_map[8 * MAP_W + x] = 1 }
 }
 
+fn _set_out_dir(s: []u8) {
+    n = s.len
+    if n > 190 { n = 190 }
+    for i in 0..n { g_out_dir[i] = s[i] }
+    g_out_dir_len = n
+}
+
+fn _make_out_path(name: []u8) -> i64 {
+    p = 0
+    for i in 0..g_out_dir_len {
+        if p < 254 { g_path[p] = g_out_dir[i]; p = p + 1 }
+    }
+    if p > 0 and g_path[p - 1] != 47 and p < 254 {
+        g_path[p] = 47
+        p = p + 1
+    }
+    for i in 0..name.len {
+        if p < 254 { g_path[p] = name[i]; p = p + 1 }
+    }
+    g_path[p] = 0
+    return p
+}
+
+fn _parse_f64_span(s_i: i64, e_i: i64) -> f64 {
+    i = s_i
+    loop i < e_i and (g_fbuf[i] == 32 or g_fbuf[i] == 9) { i = i + 1 }
+    neg = 0.0
+    if i < e_i and g_fbuf[i] == 45 { neg = 1.0; i = i + 1 }
+    val = 0.0
+    loop i < e_i and g_fbuf[i] >= 48 and g_fbuf[i] <= 57 {
+        val = val * 10.0 + f64(g_fbuf[i] - 48)
+        i = i + 1
+    }
+    if i < e_i and g_fbuf[i] == 46 {
+        i = i + 1
+        div = 10.0
+        loop i < e_i and g_fbuf[i] >= 48 and g_fbuf[i] <= 57 {
+            val = val + f64(g_fbuf[i] - 48) / div
+            div = div * 10.0
+            i = i + 1
+        }
+    }
+    if neg > 0.5 { return 0.0 - val }
+    return val
+}
+
+fn _key_eq(ks: i64, ke: i64, target: []u8) -> i64 {
+    if (ke - ks) != target.len { return 0 }
+    for i in 0..target.len {
+        if g_fbuf[ks + i] != target[i] { return 0 }
+    }
+    return 1
+}
+
+fn load_config_ini(path: []u8) -> i64 {
+    fd = file_open(path, "r")
+    if fd < 0 { return 0 }
+    n = file_read(fd, g_fbuf, 2047)
+    file_close(fd)
+    if n <= 0 { return 0 }
+    pos = 0
+    loop pos < n {
+        le = pos
+        loop le < n and g_fbuf[le] != 10 and g_fbuf[le] != 13 { le = le + 1 }
+        ls = pos
+        loop ls < le and (g_fbuf[ls] == 32 or g_fbuf[ls] == 9) { ls = ls + 1 }
+        if ls < le and g_fbuf[ls] != 35 and g_fbuf[ls] != 59 and g_fbuf[ls] != 91 {
+            eq = -1
+            for k in ls..le {
+                if g_fbuf[k] == 61 and eq < 0 { eq = k }
+            }
+            if eq > ls {
+                ke = eq
+                loop ke > ls and (g_fbuf[ke - 1] == 32 or g_fbuf[ke - 1] == 9) { ke = ke - 1 }
+                v = _parse_f64_span(eq + 1, le)
+                if _key_eq(ls, ke, "max_speed") == 1 { g_cfg_max_spd = v }
+                if _key_eq(ls, ke, "accel") == 1 { g_cfg_accel = v }
+                if _key_eq(ls, ke, "decel") == 1 { g_cfg_decel = v }
+                if _key_eq(ls, ke, "gravity") == 1 { g_cfg_grav = v }
+                if _key_eq(ls, ke, "max_fall") == 1 { g_cfg_max_fall = v }
+                if _key_eq(ls, ke, "jump_vel") == 1 { g_cfg_jump_v = v }
+                if _key_eq(ls, ke, "coyote_sec") == 1 { g_cfg_coyote = v }
+                if _key_eq(ls, ke, "jump_buffer_sec") == 1 { g_cfg_jbuf = v }
+                if _key_eq(ls, ke, "lives") == 1 and i64(v) >= 1 { g_cfg_lives = i64(v) }
+            }
+        }
+        pos = le + 1
+        loop pos < n and (g_fbuf[pos] == 10 or g_fbuf[pos] == 13) { pos = pos + 1 }
+    }
+    return 1
+}
+
+fn load_level_txt(path: []u8) -> i64 {
+    fd = file_open(path, "r")
+    if fd < 0 { return 0 }
+    n = file_read(fd, g_fbuf, 2047)
+    file_close(fd)
+    if n <= 0 { return 0 }
+    for i in 0..(MAP_W * MAP_H) { g_map[i] = 0 }
+    wr_i64(p_cmask(), 0, 0)
+    wr_i64(p_smask(), 0, 0)
+    g_coin_total = 0
+    row = 0
+    pos = 0
+    loop pos < n and row < MAP_H {
+        le = pos
+        loop le < n and g_fbuf[le] != 10 and g_fbuf[le] != 13 { le = le + 1 }
+        if le > pos and g_fbuf[pos] != 35 {
+            w = le - pos
+            if w > MAP_W { w = MAP_W }
+            for col in 0..w {
+                ch = g_fbuf[pos + col]
+                if ch == 35 { g_map[row * MAP_W + col] = 1 }
+            }
+            row = row + 1
+        } else if le > pos and g_fbuf[pos] == 35 and (le - pos) == MAP_W {
+            for col in 0..MAP_W {
+                ch = g_fbuf[pos + col]
+                if ch == 35 { g_map[row * MAP_W + col] = 1 }
+            }
+            row = row + 1
+        }
+        pos = le + 1
+        loop pos < n and (g_fbuf[pos] == 10 or g_fbuf[pos] == 13) { pos = pos + 1 }
+    }
+    if row < MAP_H { return 0 }
+    # Pass 2: parse entities ('@', 'o', 'S', 'F') now that solid floor tiles exist
+    row = 0
+    pos = 0
+    loop pos < n and row < MAP_H {
+        le = pos
+        loop le < n and g_fbuf[le] != 10 and g_fbuf[le] != 13 { le = le + 1 }
+        is_map_row = 0
+        if le > pos and g_fbuf[pos] != 35 { is_map_row = 1 }
+        if le > pos and g_fbuf[pos] == 35 and (le - pos) == MAP_W { is_map_row = 1 }
+        if is_map_row == 1 {
+            w = le - pos
+            if w > MAP_W { w = MAP_W }
+            for col in 0..w {
+                ch = g_fbuf[pos + col]
+                wx = f64(col) * tile_sz()
+                wy = f64(row) * tile_sz()
+                if ch == 64 { g_spawn_x = wx; g_spawn_y = wy - 4.0 }
+                if ch == 111 {
+                    add_coin(wx + 3.0, wy + 12.0)
+                    g_coin_total = g_coin_total + 1
+                }
+                if ch == 83 {
+                    lo_c = col
+                    hi_c = col
+                    if row + 1 < MAP_H {
+                        loop lo_c > 1 and g_map[(row + 1) * MAP_W + (lo_c - 1)] == 1 and g_map[row * MAP_W + (lo_c - 1)] == 0 {
+                            lo_c = lo_c - 1
+                        }
+                        loop hi_c < MAP_W - 2 and g_map[(row + 1) * MAP_W + (hi_c + 1)] == 1 and g_map[row * MAP_W + (hi_c + 1)] == 0 {
+                            hi_c = hi_c + 1
+                        }
+                    }
+                    spd = 26.0
+                    if row < 7 { spd = 14.0 }
+                    add_slime(wx, wy + 4.0, spd, f64(lo_c) * tile_sz(), f64(hi_c) * tile_sz() + 2.0)
+                }
+                if ch == 70 { g_flag_x = wx + 2.0; g_flag_y = wy - 16.0 }
+            }
+            row = row + 1
+        }
+        pos = le + 1
+        loop pos < n and (g_fbuf[pos] == 10 or g_fbuf[pos] == 13) { pos = pos + 1 }
+    }
+    if g_coin_total == 0 { g_coin_total = MAX_COIN }
+    return 1
+}
+
 fn init_game() {
-    build_level()
+    g_loaded_cfg = load_config_ini("assets/config.ini")
     cp = p_cfg()
     physics2d.plat_cfg_default(cp)
-    # Tuned for crisp 16 px tile jumps: apex ~51 px (3.2 tiles), reach ~98 px (6 tiles)
-    wr_f64(cp, 0, 150.0)
-    wr_f64(cp, 1, 1600.0)
-    wr_f64(cp, 2, 1800.0)
-    wr_f64(cp, 3, 960.0)
-    wr_f64(cp, 4, 420.0)
-    wr_f64(cp, 5, -315.0)
-    wr_f64(cp, 6, 0.11)
-    wr_f64(cp, 7, 0.12)
-
-    physics2d.plat_init(p_body(), 28.0, 140.0, 12.0, 20.0)
-    game.clock_init(p_clk(), fixed_dt(), 0.05)
-    game.input_init(p_inp())
-    game.cam_init(p_cam(), view_w(), view_h(), world_w(), world_h())
-    particles.init(p_phdr(), p_ppool(), MAX_PART)
+    # Tuned for crisp 16 px tile jumps (overridable via assets/config.ini)
+    wr_f64(cp, 0, g_cfg_max_spd)
+    wr_f64(cp, 1, g_cfg_accel)
+    wr_f64(cp, 2, g_cfg_decel)
+    wr_f64(cp, 3, g_cfg_grav)
+    wr_f64(cp, 4, g_cfg_max_fall)
+    wr_f64(cp, 5, g_cfg_jump_v)
+    wr_f64(cp, 6, g_cfg_coyote)
+    wr_f64(cp, 7, g_cfg_jbuf)
 
     wr_i64(p_cmask(), 0, 0)
     wr_i64(p_smask(), 0, 0)
     for i in 0..MAX_POP { wr_f64(p_plife(), i, 0.0) }
 
-    add_coin(96.0, 108.0)
-    add_coin(136.0, 108.0)
-    add_coin(192.0, 76.0)
-    add_coin(232.0, 76.0)
-    add_coin(308.0, 108.0)
-    add_coin(368.0, 82.0)
+    g_spawn_x = 28.0
+    g_spawn_y = 140.0
+    g_flag_x = flag_x()
+    g_flag_y = flag_y()
+    g_loaded_lvl = load_level_txt("assets/levels/level1.txt")
+    if g_loaded_lvl == 0 {
+        build_level()
+        add_coin(96.0, 108.0)
+        add_coin(136.0, 108.0)
+        add_coin(192.0, 76.0)
+        add_coin(232.0, 76.0)
+        add_coin(308.0, 108.0)
+        add_coin(368.0, 82.0)
+        g_coin_total = 6
+        add_slime(218.0, 84.0, 12.0, 198.0, 240.0)
+        add_slime(296.0, 148.0, -34.0, 250.0, 355.0)
+    }
 
-    add_slime(218.0, 84.0, 12.0, 198.0, 240.0)
-    add_slime(296.0, 148.0, -34.0, 250.0, 355.0)
+    physics2d.plat_init(p_body(), g_spawn_x, g_spawn_y, 12.0, 20.0)
+    game.clock_init(p_clk(), fixed_dt(), 0.05)
+    game.input_init(p_inp())
+    game.cam_init(p_cam(), view_w(), view_h(), world_w(), world_h())
+    particles.init(p_phdr(), p_ppool(), MAX_PART)
 
     g_state = ST_PLAY
     g_score = 0
     g_hud_score = 0.0
     g_coins_got = 0
     g_stomps = 0
-    g_lives = 3
+    g_lives = g_cfg_lives
     g_jumps = 0
     g_invuln = 0.0
     g_was_ground = 1
     g_facing = 1
     g_squash_t = 1.0
     g_win_t = 0.0
+    g_win_burst2 = 0
     g_time = 0.0
     g_tick = 0
     g_snap_mask = 0
@@ -333,13 +535,14 @@ fn step_entities(bp: i64) {
         }
     }
 
-    if g_state == ST_PLAY and physics2d.aabb_overlap(px, py, pw, ph, flag_x(), flag_y(), flag_w(), flag_h()) == 1 {
+    if g_state == ST_PLAY and physics2d.aabb_overlap(px, py, pw, ph, g_flag_x, g_flag_y, flag_w(), flag_h()) == 1 {
         g_state = ST_WIN
         g_score = g_score + 500
         g_win_t = 0.0
+        g_win_burst2 = 0
         game.cam_shake(p_cam(), 3.0, 8.0)
-        victory_burst(flag_x() + 7.0, flag_y() + 8.0)
-        spawn_popup(flag_x() - 4.0, flag_y() - 8.0, 500)
+        victory_burst(g_flag_x + 7.0, g_flag_y + 8.0)
+        spawn_popup(g_flag_x - 4.0, g_flag_y - 8.0, 500)
     }
 }
 
@@ -380,6 +583,10 @@ fn step_frame(raw_mask: i64) {
             step_entities(bp)
         } else {
             g_win_t = g_win_t + fixed_dt()
+            if g_state == ST_WIN and g_win_t >= 0.45 and g_win_burst2 == 0 {
+                g_win_burst2 = 1
+                victory_burst(g_flag_x - 28.0, g_flag_y - 6.0)
+            }
             if g_win_t > 1.0 { g_win_t = 1.0 }
         }
 
@@ -430,7 +637,7 @@ fn pack_gpu_batch() -> i64 {
             n = n + 1
         }
     }
-    game.pack_ui_rect(ssbo, n, game.cam_screen_x(camp, flag_x() + 7.0), game.cam_screen_y(camp, flag_y() + 16.0), 7.0, 16.0, 2.0, 1.0, 1.0, 0.78, 0.2, 1.0, 1.0, 1.0, 1.0, 1.0)
+    game.pack_ui_rect(ssbo, n, game.cam_screen_x(camp, g_flag_x + 7.0), game.cam_screen_y(camp, g_flag_y + 16.0), 7.0, 16.0, 2.0, 1.0, 1.0, 0.78, 0.2, 1.0, 1.0, 1.0, 1.0, 1.0)
     n = n + 1
     px = game.cam_screen_x(camp, rd_f64(bp, 0) + 6.0)
     py = game.cam_screen_y(camp, rd_f64(bp, 1) + 10.0)
@@ -438,7 +645,6 @@ fn pack_gpu_batch() -> i64 {
     n = n + 1
     pn = particles.emit_batch_instances(p_phdr(), p_ppool(), rd_f64(camp, 0), rd_f64(camp, 1), ssbo + n * 64, MAX_PART)
     n = n + pn
-    g_last_inst = n
     return n
 }
 
@@ -537,7 +743,11 @@ fn _draw_hud(img: i64) {
         if i < g_lives { hc = image.rgb(248, 72, 92) }
         _fill_r(img, 14 + i * 11, 10, 8, 8, hc)
     }
-    _draw_label_val(img, 58 * PNG_SC, 10 * PNG_SC, "COINS ", g_coins_got, "/6", image.rgb(255, 214, 72), PNG_SC)
+    n = _tb_put_s(0, "COINS ")
+    n = _tb_put_i(n, g_coins_got)
+    n = _tb_put_s(n, "/")
+    n = _tb_put_i(n, g_coin_total)
+    image.draw_text(img, 58 * PNG_SC, 10 * PNG_SC, g_txt[0..n], image.rgb(255, 214, 72), PNG_SC)
     _draw_label_val(img, 152 * PNG_SC, 10 * PNG_SC, "SCORE ", i64(g_hud_score + 0.5), "", image.rgb(230, 240, 255), PNG_SC)
     _draw_label_val(img, 258 * PNG_SC, 10 * PNG_SC, "T ", i64(g_time), "S", image.rgb(164, 206, 238), PNG_SC)
 }
@@ -550,8 +760,8 @@ fn save_frame_png(path: []u8) -> i64 {
     _draw_bg(img, cam_x)
     _draw_tiles(img, camp)
 
-    fx = i64(game.cam_screen_x(camp, flag_x()))
-    fy = i64(game.cam_screen_y(camp, flag_y()))
+    fx = i64(game.cam_screen_x(camp, g_flag_x))
+    fy = i64(game.cam_screen_y(camp, g_flag_y))
     _fill_r(img, fx + 2, fy, 3, 32, image.rgb(218, 224, 235))
     wave = i64((tween.sine_in_out(tween.ping_pong(g_time * 2.0, 1.0)) - 0.5) * 4.0)
     _fill_r(img, fx + 5, fy + 2, 13, 9 + wave / 2, image.rgb(255, 198, 42))
@@ -619,6 +829,16 @@ fn save_frame_png(path: []u8) -> i64 {
         image.draw_rect(img, bx * PNG_SC, by * PNG_SC, bw * PNG_SC, bh * PNG_SC, image.rgb(255, 212, 64), 0)
         image.draw_text(img, 90 * PNG_SC, 73 * PNG_SC, "STAGE CLEAR!", image.rgb(255, 224, 72), 2 * PNG_SC)
         _draw_label_val(img, 130 * PNG_SC, 95 * PNG_SC, "SCORE ", g_score, "", image.rgb(230, 245, 255), PNG_SC)
+    } else if g_state == ST_OVER {
+        pop = tween.back_out(g_win_t)
+        bw = i64(184.0 * pop)
+        bh = i64(46.0 * pop)
+        bx = VIEW_W_I / 2 - bw / 2
+        by = VIEW_H_I / 2 - bh / 2 - 8
+        _fill_r(img, bx, by, bw, bh, image.rgb(42, 18, 26))
+        image.draw_rect(img, bx * PNG_SC, by * PNG_SC, bw * PNG_SC, bh * PNG_SC, image.rgb(248, 82, 98), 0)
+        image.draw_text(img, 102 * PNG_SC, 73 * PNG_SC, "GAME OVER", image.rgb(255, 112, 120), 2 * PNG_SC)
+        _draw_label_val(img, 130 * PNG_SC, 95 * PNG_SC, "SCORE ", g_score, "", image.rgb(255, 228, 232), PNG_SC)
     }
 
     rc = image.save_png(img, path)
@@ -640,7 +860,8 @@ fn write_sfx_wavs() {
         if ph < 0.5 { v = 0.25 }
         audio.set_s(s_jump, i, 0, v * (1.0 - t))
     }
-    _w1 = audio.save_wav(s_jump, "/tmp/strata_hop_jump.wav")
+    _pn = _make_out_path("strata_hop_jump.wav")
+    _w1 = audio.save_wav(s_jump, g_path[0.._pn])
     audio.free_snd(s_jump)
 
     s_c1 = audio.gen_sine(2200, sr, 987.77, 0.32)
@@ -650,14 +871,16 @@ fn write_sfx_wavs() {
     s_coin = audio.create(4400, 1, sr)
     for i in 0..2200 { audio.set_s(s_coin, i, 0, audio.get_s(s_c1, i, 0)) }
     for i in 0..2200 { audio.set_s(s_coin, i + 2200, 0, audio.get_s(s_c2, i, 0)) }
-    _w2 = audio.save_wav(s_coin, "/tmp/strata_hop_coin.wav")
+    _pn = _make_out_path("strata_hop_coin.wav")
+    _w2 = audio.save_wav(s_coin, g_path[0.._pn])
     audio.free_snd(s_c1); audio.free_snd(s_c2); audio.free_snd(s_coin)
 
     s_st1 = audio.gen_square(1800, sr, 160.0, 0.35)
     s_st2 = audio.gen_noise(1800, sr, 0.18, 42)
     s_stomp = audio.mix(s_st1, s_st2, 0.8, 0.5)
     audio.apply_adsr(s_stomp, 40, 500, 0.2, 800)
-    _w3 = audio.save_wav(s_stomp, "/tmp/strata_hop_stomp.wav")
+    _pn = _make_out_path("strata_hop_stomp.wav")
+    _w3 = audio.save_wav(s_stomp, g_path[0.._pn])
     audio.free_snd(s_st1); audio.free_snd(s_st2); audio.free_snd(s_stomp)
 
     n4 = 8800
@@ -667,7 +890,8 @@ fn write_sfx_wavs() {
     s_ab = audio.mix(s_a, s_b, 1.0, 1.0)
     s_win = audio.mix(s_ab, s_c, 1.0, 1.0)
     audio.apply_adsr(s_win, 120, 1200, 0.6, 3600)
-    _w4 = audio.save_wav(s_win, "/tmp/strata_hop_win.wav")
+    _pn = _make_out_path("strata_hop_win.wav")
+    _w4 = audio.save_wav(s_win, g_path[0.._pn])
     audio.free_snd(s_a); audio.free_snd(s_b); audio.free_snd(s_c)
     audio.free_snd(s_ab); audio.free_snd(s_win)
 }
@@ -676,8 +900,8 @@ fn print_ascii_board() {
     bp = p_body()
     ptx = i64((rd_f64(bp, 0) + 6.0) / tile_sz())
     pty = i64((rd_f64(bp, 1) + 10.0) / tile_sz())
-    ftx = i64(flag_x() / tile_sz())
-    fty = i64((flag_y() + 16.0) / tile_sz())
+    ftx = i64(g_flag_x / tile_sz())
+    fty = i64((g_flag_y + 16.0) / tile_sz())
     rp = sys.slice_ptr(g_row[0..40])
     for y in 0..MAP_H {
         for x in 0..MAP_W {
@@ -761,32 +985,55 @@ fn run_showcase() {
         if g_write_files == 1 {
             if frame == 34 and (g_snap_mask & 1) == 0 {
                 g_snap_mask = g_snap_mask | 1
-                _r = save_frame_png("/tmp/strata_hop_01_jump.png")
+                _pn = _make_out_path("strata_hop_01_jump.png")
+                _r = save_frame_png(g_path[0.._pn])
             }
             if g_stomps >= 1 and (g_snap_mask & 2) == 0 {
                 g_snap_mask = g_snap_mask | 2
-                _r = save_frame_png("/tmp/strata_hop_02_stomp.png")
+                _pn = _make_out_path("strata_hop_02_stomp.png")
+                _r = save_frame_png(g_path[0.._pn])
+            }
+            # Capture victory frame while second firework burst is visibly blooming
+            if g_state == ST_WIN and g_win_t >= 0.62 and (g_snap_mask & 4) == 0 {
+                g_snap_mask = g_snap_mask | 4
+                _pn = _make_out_path("strata_hop_03_win.png")
+                _rw = save_frame_png(g_path[0.._pn])
             }
         }
         if g_state == ST_WIN and g_win_t >= 0.99 { break }
     }
     inst_n = pack_gpu_batch()
     if g_write_files == 1 {
-        if (g_snap_mask & 2) == 0 { _r = save_frame_png("/tmp/strata_hop_02_stomp.png") }
-        _rw = save_frame_png("/tmp/strata_hop_03_win.png")
+        if (g_snap_mask & 2) == 0 {
+            _pn = _make_out_path("strata_hop_02_stomp.png")
+            _r = save_frame_png(g_path[0.._pn])
+        }
+        if (g_snap_mask & 4) == 0 {
+            _pn = _make_out_path("strata_hop_03_win.png")
+            _rw = save_frame_png(g_path[0.._pn])
+        }
         write_sfx_wavs()
     }
     print_ascii_board()
-    if g_state == ST_WIN { print("strata_hop ok: state=WIN score={g_score} coins={g_coins_got}/{MAX_COIN} stomps={g_stomps} jumps={g_jumps} lives={g_lives} pos=({i64(rd_f64(p_body(), 0))},{i64(rd_f64(p_body(), 1))}) gpu_instances={inst_n} frames={g_tick}") }
-    else if g_state == ST_OVER { print("strata_hop ok: state=OVER score={g_score} coins={g_coins_got}/{MAX_COIN} stomps={g_stomps} jumps={g_jumps} lives={g_lives} pos=({i64(rd_f64(p_body(), 0))},{i64(rd_f64(p_body(), 1))}) gpu_instances={inst_n} frames={g_tick}") }
-    else { print("strata_hop ok: state=PLAY score={g_score} coins={g_coins_got}/{MAX_COIN} stomps={g_stomps} jumps={g_jumps} lives={g_lives} pos=({i64(rd_f64(p_body(), 0))},{i64(rd_f64(p_body(), 1))}) gpu_instances={inst_n} frames={g_tick}") }
+    file_write(1, "strata_hop ok: state=")
+    if g_state == ST_WIN { file_write(1, "WIN") }
+    else if g_state == ST_OVER { file_write(1, "OVER") }
+    else { file_write(1, "PLAY") }
+    print(" score={g_score} coins={g_coins_got}/{g_coin_total} stomps={g_stomps} jumps={g_jumps} lives={g_lives} pos=({i64(rd_f64(p_body(), 0))},{i64(rd_f64(p_body(), 1))}) gpu_instances={inst_n} frames={g_tick} cfg={g_loaded_cfg} lvl={g_loaded_lvl}")
 }
 
+_set_out_dir("/tmp")
 mode_play = 0
-if os.argc() >= 2 {
-    arg = os.argv(1)
+ai = 1
+loop ai < os.argc() {
+    arg = os.argv(ai)
     if arg == "--play" { mode_play = 1 }
     if arg == "--no-files" { g_write_files = 0 }
+    if arg == "--out-dir" and ai + 1 < os.argc() {
+        _set_out_dir(os.argv(ai + 1))
+        ai = ai + 1
+    }
+    ai = ai + 1
 }
 init_game()
 if mode_play == 1 { run_interactive() } else { run_showcase() }
