@@ -1,540 +1,256 @@
 # Pure-STRATA zero-C, zero-NDK, zero-Kotlin, zero-Java, zero-Gradle Android
-# NativeActivity shared library generator (EM_AARCH64=183, ET_DYN, strict W^X).
+# NativeActivity CPU shared library generator (reuses elf_a64_pic.core).
 #
-# Emits libstrata_native.so for android.app.NativeActivity (android:hasCode="false"):
+# Emits libstrata_native.so (EM_AARCH64=183, ET_DYN, strict W^X, 64 KB aligned):
 #   - PT_LOAD R-X (0x00000): ELF64 header, Phdrs, .note.android.ident (API 24), PIC AArch64 .text
 #   - PT_LOAD R-- (0x10000): .dynstr, .dynsym, .hash (SysV), .rela.dyn (R_AARCH64_GLOB_DAT)
 #   - PT_LOAD RW- (0x20000): .dynamic (DF_BIND_NOW, DT_NEEDED libandroid.so), .got, .bss
-#   - Zero PT_INTERP, zero DT_TEXTREL, zero libc.so, zero pthread, zero pipes, zero copies.
-#   - 64 KB (0x10000) PT_LOAD alignment satisfies 4 KB and Android 15/16 16 KB page sizes.
-#
-# Usage:
-#   ./build/strata build examples/android_ui/native_bridge.core -o /tmp/gen_so
-#   /tmp/gen_so examples/android_ui/android/app/src/main/lib/arm64-v8a/libstrata_native.so
 
-const SEG_RO  = 0x10000
-const SEG_RW  = 0x20000
-const TEXT_OFF = 0x200
-const NOTE_OFF = 0x190
-const NUM_IMPS = 13
+import std.os
+import elf_a64_pic
+
+const NUM_IMPS    = 13
 const DYN_ENTRIES = 12
-const GOT_OFF = 0x200C0
-const BSS_OFF = 0x20128
+const TEXT_OFF    = 0x200
+const GOT_OFF     = 0x200C0
+const BSS_OFF     = 0x20128
 
-buf g_code[16384]
-buf g_ro[16384]
-buf g_rw[4096]
-buf g_elf[262144]
-var g_cl: i64 = 0
-var g_rl: i64 = 0
-var g_wl: i64 = 0
-var g_el: i64 = 0
+var off_render: i64 = 0
+var off_win_created: i64 = 0
+var off_win_redraw: i64 = 0
+var off_win_destroyed: i64 = 0
+var off_input_cb: i64 = 0
+var off_in_created: i64 = 0
+var off_in_destroyed: i64 = 0
+var off_on_create: i64 = 0
 
-buf g_bkt[64]
-buf g_chn[64]
+fn emit_bl_imp(idx: i64) { elf_a64_pic.emit_bl_off(idx * 12) }
+fn emit_bss_addr(rd: i64, bss_rel: i64) { elf_a64_pic.emit_adrp_add_abs(rd, BSS_OFF + bss_rel) }
 
-# --- Low-level byte writers ---
-fn cw32(w: i64) {
-    g_code[g_cl] = w & 255
-    g_code[g_cl + 1] = (w >> 8) & 255
-    g_code[g_cl + 2] = (w >> 16) & 255
-    g_code[g_cl + 3] = (w >> 24) & 255
-    g_cl += 4
-}
-fn cp32(pos: i64, w: i64) {
-    g_code[pos] = w & 255
-    g_code[pos + 1] = (w >> 8) & 255
-    g_code[pos + 2] = (w >> 16) & 255
-    g_code[pos + 3] = (w >> 24) & 255
-}
-fn rb8(b: i64) { g_ro[g_rl] = b & 255; g_rl += 1 }
-fn ru32(w: i64) {
-    rb8(w); rb8(w >> 8); rb8(w >> 16); rb8(w >> 24)
-}
-fn ru64(v: i64) { ru32(v); ru32(v >> 32) }
-fn ralign(a: i64) { loop (g_rl % a) != 0 { rb8(0) } }
-fn rstr(s: []u8) -> i64 {
-    off = g_rl
-    for i in 0..s.len { rb8(s[i]) }
-    rb8(0)
-    return off
-}
-fn wu32(w: i64) {
-    g_rw[g_wl] = w & 255; g_rw[g_wl + 1] = (w >> 8) & 255
-    g_rw[g_wl + 2] = (w >> 16) & 255; g_rw[g_wl + 3] = (w >> 24) & 255
-    g_wl += 4
-}
-fn wu64(v: i64) { wu32(v); wu32(v >> 32) }
-fn eu8(b: i64) { g_elf[g_el] = b & 255; g_el += 1 }
-fn eu16(v: i64) { eu8(v); eu8(v >> 8) }
-fn eu32(v: i64) { eu8(v); eu8(v >> 8); eu8(v >> 16); eu8(v >> 24) }
-fn eu64(v: i64) { eu32(v); eu32(v >> 32) }
-
-# --- SysV ELF hash ---
-fn sysv_hash(s: []u8) -> i64 {
-    h = 0
-    for i in 0..s.len {
-        h = (h << 4) + (s[i] & 255)
-        g = h & 0xF0000000
-        if g != 0 { h = h ^ (g >> 24) }
-        h = h & (0xFFFFFFFF - g)
+fn emit_got_stubs() {
+    for i in 0..NUM_IMPS {
+        elf_a64_pic.emit_adrp_ldr_got(16, GOT_OFF + (i * 8))
+        elf_a64_pic.cw32(0xD61F0200) # br x16
     }
-    return h & 0xFFFFFFFF
 }
 
-# --- Pure PIC AArch64 instruction emitters (zero DT_TEXTREL) ---
-fn emit_adrp(rd: i64, cur_vaddr: i64, tgt_vaddr: i64) {
-    imm = ((tgt_vaddr >> 12) - (cur_vaddr >> 12)) & 0x1FFFFF
-    immlo = imm & 3
-    immhi = (imm >> 2) & 0x7FFFF
-    cw32(0x90000000 | (immlo << 29) | (immhi << 5) | (rd & 31))
-}
-fn emit_adr(rd: i64, cur_vaddr: i64, tgt_vaddr: i64) {
-    imm = (tgt_vaddr - cur_vaddr) & 0x1FFFFF
-    immlo = imm & 3
-    immhi = (imm >> 2) & 0x7FFFF
-    cw32(0x10000000 | (immlo << 29) | (immhi << 5) | (rd & 31))
-}
-fn emit_add_imm(rd: i64, rn: i64, imm12: i64) {
-    cw32(0x91000000 | ((imm12 & 4095) << 10) | ((rn & 31) << 5) | (rd & 31))
-}
-fn emit_sub_imm(rd: i64, rn: i64, imm12: i64) {
-    cw32(0xD1000000 | ((imm12 & 4095) << 10) | ((rn & 31) << 5) | (rd & 31))
-}
-fn emit_ldr64_uoff(rt: i64, rn: i64, off: i64) {
-    cw32(0xF9400000 | (((off >> 3) & 4095) << 10) | ((rn & 31) << 5) | (rt & 31))
-}
-fn emit_str64_uoff(rt: i64, rn: i64, off: i64) {
-    cw32(0xF9000000 | (((off >> 3) & 4095) << 10) | ((rn & 31) << 5) | (rt & 31))
-}
-fn emit_ldr32_uoff(rt: i64, rn: i64, off: i64) {
-    cw32(0xB9400000 | (((off >> 2) & 4095) << 10) | ((rn & 31) << 5) | (rt & 31))
-}
-fn emit_str32_uoff(rt: i64, rn: i64, off: i64) {
-    cw32(0xB9000000 | (((off >> 2) & 4095) << 10) | ((rn & 31) << 5) | (rt & 31))
-}
-fn emit_mov(rd: i64, rm: i64) { cw32(0xAA0003E0 | ((rm & 31) << 16) | (rd & 31)) }
-fn emit_movz(rd: i64, imm16: i64, hw: i64) {
-    cw32(0xD2800000 | ((hw & 3) << 21) | ((imm16 & 0xFFFF) << 5) | (rd & 31))
-}
-fn emit_movk(rd: i64, imm16: i64, hw: i64) {
-    cw32(0xF2800000 | ((hw & 3) << 21) | ((imm16 & 0xFFFF) << 5) | (rd & 31))
-}
-fn emit_bl(cur_vaddr: i64, tgt_vaddr: i64) {
-    d = (tgt_vaddr - cur_vaddr) >> 2
-    cw32(0x94000000 | (d & 0x3FFFFFF))
-}
-fn emit_b_patch() -> i64 { pos = g_cl; cw32(0x14000000); return pos }
-fn patch_b(pos: i64, tgt_off: i64) { cp32(pos, 0x14000000 | (((tgt_off - pos) >> 2) & 0x3FFFFFF)) }
-fn emit_cbz_patch(rt: i64, is64: i64) -> i64 {
-    pos = g_cl; cw32((is64 << 31) | 0x34000000 | (rt & 31)); return pos
-}
-fn patch_cbz(pos: i64, tgt_off: i64) {
-    w = (g_code[pos] & 255) | ((g_code[pos + 1] & 255) << 8) | ((g_code[pos + 2] & 255) << 16) | ((g_code[pos + 3] & 255) << 24)
-    cp32(pos, w | ((((tgt_off - pos) >> 2) & 0x7FFFF) << 5))
-}
-fn emit_bcond_patch(cond: i64) -> i64 { pos = g_cl; cw32(0x54000000 | (cond & 15)); return pos }
-fn patch_bcond(pos: i64, tgt_off: i64) {
-    w = (g_code[pos] & 255) | ((g_code[pos + 1] & 255) << 8) | ((g_code[pos + 2] & 255) << 16) | ((g_code[pos + 3] & 255) << 24)
-    cp32(pos, w | ((((tgt_off - pos) >> 2) & 0x7FFFF) << 5))
-}
-fn emit_ret() { cw32(0xD65F03C0) }
-fn emit_stp_fp_lr(sz: i64) {
-    # stp x29, x30, [sp, #-sz]! ; mov x29, sp
-    imm7 = ((-sz) >> 3) & 127
-    cw32(0xA9800000 | (imm7 << 15) | (30 << 10) | (31 << 5) | 29)
-    emit_add_imm(29, 31, 0)
-}
-fn emit_ldp_fp_lr(sz: i64) {
-    # ldp x29, x30, [sp], #sz
-    imm7 = (sz >> 3) & 127
-    cw32(0xA8C00000 | (imm7 << 15) | (30 << 10) | (31 << 5) | 29)
-}
-fn emit_bl_imp(idx: i64) {
-    stub_v = TEXT_OFF + (idx * 12)
-    emit_bl(TEXT_OFF + g_cl, stub_v)
-}
-fn emit_bss_addr(rd: i64, bss_rel: i64) {
-    cur = TEXT_OFF + g_cl
-    tgt = BSS_OFF + bss_rel
-    emit_adrp(rd, cur, tgt)
-    emit_add_imm(rd, rd, tgt & 4095)
-}
-fn wr_u32_sym_at(base_pos: i64, off: i64, val: i64) {
-    g_ro[base_pos + off] = val & 255
-    g_ro[base_pos + off + 1] = (val >> 8) & 255
-    g_ro[base_pos + off + 2] = (val >> 16) & 255
-    g_ro[base_pos + off + 3] = (val >> 24) & 255
-}
-fn set_sym(idx: i64, s_off: i64, info: i64, shndx: i64, val: i64) {
-    ru32(s_off); rb8(info); rb8(0); rb8(shndx & 255); rb8((shndx >> 8) & 255)
-    ru64(val); ru64(0)
-}
-fn bkt_set(idx: i64, val: i64) {
-    o = idx * 4
-    g_bkt[o] = val & 255; g_bkt[o + 1] = (val >> 8) & 255
-    g_bkt[o + 2] = (val >> 16) & 255; g_bkt[o + 3] = (val >> 24) & 255
-}
-fn bkt_get(idx: i64) -> i64 {
-    o = idx * 4
-    return (g_bkt[o] & 255) | ((g_bkt[o + 1] & 255) << 8) | ((g_bkt[o + 2] & 255) << 16) | ((g_bkt[o + 3] & 255) << 24)
-}
-fn chn_set(idx: i64, val: i64) {
-    o = idx * 4
-    g_chn[o] = val & 255; g_chn[o + 1] = (val >> 8) & 255
-    g_chn[o + 2] = (val >> 16) & 255; g_chn[o + 3] = (val >> 24) & 255
-}
-fn chn_get(idx: i64) -> i64 {
-    o = idx * 4
-    return (g_chn[o] & 255) | ((g_chn[o + 1] & 255) << 8) | ((g_chn[o + 2] & 255) << 16) | ((g_chn[o + 3] & 255) << 24)
+fn emit_render_fn() {
+    off_render = elf_a64_pic.cl()
+    elf_a64_pic.emit_stp_fp_lr(128)
+    elf_a64_pic.emit_str64(19, 31, 80); elf_a64_pic.emit_str64(20, 31, 88)
+    elf_a64_pic.emit_str64(21, 31, 96); elf_a64_pic.emit_str64(22, 31, 104)
+    elf_a64_pic.emit_str64(23, 31, 112)
+    elf_a64_pic.emit_mov(19, 0)
+    elf_a64_pic.emit_movz(1, 0, 0); elf_a64_pic.emit_movz(2, 0, 0); elf_a64_pic.emit_movz(3, 1, 0)
+    emit_bl_imp(0) # ANativeWindow_setBuffersGeometry(win, 0, 0, RGBA_8888=1)
+    elf_a64_pic.emit_mov(0, 19); elf_a64_pic.emit_add_imm(1, 31, 16); elf_a64_pic.emit_movz(2, 0, 0)
+    emit_bl_imp(1) # ANativeWindow_lock
+    p_fail = elf_a64_pic.emit_cbnz_patch(0, 0)
+    elf_a64_pic.emit_ldr32(20, 31, 16) # width
+    elf_a64_pic.emit_ldr32(21, 31, 20) # height
+    elf_a64_pic.emit_ldr32(22, 31, 24) # stride
+    elf_a64_pic.emit_ldr64(23, 31, 32) # bits
+    p_null = elf_a64_pic.emit_cbz_patch(23, 1)
+    emit_bss_addr(8, 0x10)
+    elf_a64_pic.emit_ldr32(9, 8, 0); elf_a64_pic.emit_ldr32(10, 8, 4)
+    elf_a64_pic.emit_ldr32(11, 8, 8); elf_a64_pic.emit_ldr32(12, 8, 12)
+    p_ht = elf_a64_pic.emit_cbz_patch(12, 0)
+    p_ht_skip = elf_a64_pic.emit_b_patch()
+    elf_a64_pic.patch_cb(p_ht, elf_a64_pic.cl())
+    elf_a64_pic.cw32(0x53017E89); elf_a64_pic.cw32(0x53017EAA)
+    elf_a64_pic.patch_b(p_ht_skip, elf_a64_pic.cl())
+    elf_a64_pic.emit_movz(13, 0x1812, 0); elf_a64_pic.emit_movk(13, 0xFF20, 1)
+    elf_a64_pic.emit_movz(14, 0xBD38, 0); elf_a64_pic.emit_movk(14, 0xFFF8, 1)
+    p_act = elf_a64_pic.emit_cbz_patch(11, 0)
+    elf_a64_pic.emit_movz(14, 0xDE80, 0); elf_a64_pic.emit_movk(14, 0xFF4A, 1)
+    elf_a64_pic.patch_cb(p_act, elf_a64_pic.cl())
+    elf_a64_pic.emit_movz(15, 0, 0)
+    lp_y = elf_a64_pic.cl()
+    elf_a64_pic.cw32(0x6B1501FF)
+    p_ydone = elf_a64_pic.emit_bcond_patch(10)
+    elf_a64_pic.cw32(0x1B167DF0); elf_a64_pic.cw32(0x8B100800 | (23 << 5) | 0)
+    elf_a64_pic.emit_movz(17, 0, 0)
+    lp_x = elf_a64_pic.cl()
+    elf_a64_pic.cw32(0x6B14023F)
+    p_xdone = elf_a64_pic.emit_bcond_patch(10)
+    elf_a64_pic.cw32(0x4B090221); elf_a64_pic.cw32(0x4B0A01E2)
+    elf_a64_pic.cw32(0x1B017C21); elf_a64_pic.cw32(0x1B027C42); elf_a64_pic.cw32(0x0B020021)
+    elf_a64_pic.emit_movz(2, 6400, 0)
+    elf_a64_pic.cw32(0x6B02003F); elf_a64_pic.cw32(0x1A8DB1C1)
+    elf_a64_pic.cw32(0xB8004401); elf_a64_pic.cw32(0x11000631)
+    p_bx = elf_a64_pic.emit_b_patch(); elf_a64_pic.patch_b(p_bx, lp_x)
+    elf_a64_pic.patch_bcond(p_xdone, elf_a64_pic.cl())
+    elf_a64_pic.cw32(0x110005EF)
+    p_by = elf_a64_pic.emit_b_patch(); elf_a64_pic.patch_b(p_by, lp_y)
+    elf_a64_pic.patch_bcond(p_ydone, elf_a64_pic.cl())
+    elf_a64_pic.patch_cb(p_null, elf_a64_pic.cl())
+    elf_a64_pic.emit_mov(0, 19); emit_bl_imp(2) # ANativeWindow_unlockAndPost
+    elf_a64_pic.patch_cb(p_fail, elf_a64_pic.cl())
+    elf_a64_pic.emit_ldr64(19, 31, 80); elf_a64_pic.emit_ldr64(20, 31, 88)
+    elf_a64_pic.emit_ldr64(21, 31, 96); elf_a64_pic.emit_ldr64(22, 31, 104)
+    elf_a64_pic.emit_ldr64(23, 31, 112)
+    elf_a64_pic.emit_ldp_fp_lr(128)
+    elf_a64_pic.emit_ret()
 }
 
-fn add_sym_hash(name: []u8, sym_idx: i64) {
-    bi = sysv_hash(name) % 8
-    cur = bkt_get(bi)
-    chn_set(sym_idx, cur)
-    bkt_set(bi, sym_idx)
+fn emit_callbacks() {
+    off_win_created = elf_a64_pic.cl()
+    elf_a64_pic.emit_stp_fp_lr(16)
+    emit_bss_addr(8, 0x00); elf_a64_pic.emit_str64(1, 8, 0)
+    elf_a64_pic.emit_mov(0, 1); elf_a64_pic.emit_bl_off(off_render)
+    elf_a64_pic.emit_ldp_fp_lr(16); elf_a64_pic.emit_ret()
+
+    off_win_redraw = elf_a64_pic.cl()
+    elf_a64_pic.emit_stp_fp_lr(16)
+    elf_a64_pic.emit_mov(0, 1); elf_a64_pic.emit_bl_off(off_render)
+    elf_a64_pic.emit_ldp_fp_lr(16); elf_a64_pic.emit_ret()
+
+    off_win_destroyed = elf_a64_pic.cl()
+    emit_bss_addr(8, 0x00); elf_a64_pic.emit_str64(31, 8, 0)
+    elf_a64_pic.emit_ret()
+
+    off_input_cb = elf_a64_pic.cl()
+    elf_a64_pic.emit_stp_fp_lr(64)
+    elf_a64_pic.emit_str64(19, 31, 32); elf_a64_pic.emit_str64(20, 31, 40)
+    emit_bss_addr(8, 0x08); elf_a64_pic.emit_ldr64(19, 8, 0)
+    p_nq = elf_a64_pic.emit_cbz_patch(19, 1)
+    lp_ev = elf_a64_pic.cl()
+    elf_a64_pic.emit_mov(0, 19); elf_a64_pic.emit_add_imm(1, 31, 16); emit_bl_imp(6)
+    elf_a64_pic.cw32(0x7100001F); p_ev_done = elf_a64_pic.emit_bcond_patch(11)
+    elf_a64_pic.emit_ldr64(20, 31, 16)
+    elf_a64_pic.emit_mov(0, 19); elf_a64_pic.emit_mov(1, 20); emit_bl_imp(7)
+    p_pre = elf_a64_pic.emit_cbnz_patch(0, 0); elf_a64_pic.patch_cb(p_pre, lp_ev)
+    elf_a64_pic.emit_mov(0, 20); emit_bl_imp(9)
+    elf_a64_pic.cw32(0x7100081F); p_not_mot = elf_a64_pic.emit_bcond_patch(1)
+    elf_a64_pic.emit_mov(0, 20); emit_bl_imp(10)
+    elf_a64_pic.cw32(0x12001C08); emit_bss_addr(9, 0x10)
+    elf_a64_pic.cw32(0x7100051F); elf_a64_pic.cw32(0x1A9F07E8)
+    elf_a64_pic.emit_str32(8, 9, 8)
+    elf_a64_pic.emit_movz(8, 1, 0); elf_a64_pic.emit_str32(8, 9, 12)
+    elf_a64_pic.emit_mov(0, 20); elf_a64_pic.emit_movz(1, 0, 0); emit_bl_imp(11)
+    elf_a64_pic.cw32(0x1E380008); emit_bss_addr(9, 0x10); elf_a64_pic.emit_str32(8, 9, 0)
+    elf_a64_pic.emit_mov(0, 20); elf_a64_pic.emit_movz(1, 0, 0); emit_bl_imp(12)
+    elf_a64_pic.cw32(0x1E380008); emit_bss_addr(9, 0x10); elf_a64_pic.emit_str32(8, 9, 4)
+    emit_bss_addr(9, 0x00); elf_a64_pic.emit_ldr64(0, 9, 0)
+    p_nw = elf_a64_pic.emit_cbz_patch(0, 1)
+    elf_a64_pic.emit_bl_off(off_render)
+    elf_a64_pic.patch_cb(p_nw, elf_a64_pic.cl())
+    elf_a64_pic.emit_mov(0, 19); elf_a64_pic.emit_mov(1, 20); elf_a64_pic.emit_movz(2, 1, 0); emit_bl_imp(8)
+    p_ev1 = elf_a64_pic.emit_b_patch(); elf_a64_pic.patch_b(p_ev1, lp_ev)
+    elf_a64_pic.patch_bcond(p_not_mot, elf_a64_pic.cl())
+    elf_a64_pic.emit_mov(0, 19); elf_a64_pic.emit_mov(1, 20); elf_a64_pic.emit_movz(2, 0, 0); emit_bl_imp(8)
+    p_ev2 = elf_a64_pic.emit_b_patch(); elf_a64_pic.patch_b(p_ev2, lp_ev)
+    elf_a64_pic.patch_bcond(p_ev_done, elf_a64_pic.cl())
+    elf_a64_pic.patch_cb(p_nq, elf_a64_pic.cl())
+    elf_a64_pic.emit_movz(0, 1, 0)
+    elf_a64_pic.emit_ldr64(19, 31, 32); elf_a64_pic.emit_ldr64(20, 31, 40)
+    elf_a64_pic.emit_ldp_fp_lr(64); elf_a64_pic.emit_ret()
+
+    off_in_created = elf_a64_pic.cl()
+    elf_a64_pic.emit_stp_fp_lr(32); elf_a64_pic.emit_str64(19, 31, 16)
+    elf_a64_pic.emit_mov(19, 1); emit_bss_addr(8, 0x08); elf_a64_pic.emit_str64(19, 8, 0)
+    emit_bl_imp(3); elf_a64_pic.emit_mov(1, 0); elf_a64_pic.emit_mov(0, 19); elf_a64_pic.emit_movz(2, 1, 0)
+    elf_a64_pic.emit_adr_off(3, off_input_cb)
+    elf_a64_pic.emit_movz(4, 0, 0); emit_bl_imp(4)
+    elf_a64_pic.emit_ldr64(19, 31, 16); elf_a64_pic.emit_ldp_fp_lr(32); elf_a64_pic.emit_ret()
+
+    off_in_destroyed = elf_a64_pic.cl()
+    elf_a64_pic.emit_stp_fp_lr(16)
+    elf_a64_pic.emit_mov(0, 1); emit_bl_imp(5)
+    emit_bss_addr(8, 0x08); elf_a64_pic.emit_str64(31, 8, 0)
+    elf_a64_pic.emit_ldp_fp_lr(16); elf_a64_pic.emit_ret()
+
+    off_on_create = elf_a64_pic.cl()
+    elf_a64_pic.emit_ldr64(8, 0, 0)
+    elf_a64_pic.emit_adr_off(9, off_win_created);   elf_a64_pic.emit_str64(9, 8, 0x38)
+    elf_a64_pic.emit_adr_off(9, off_win_redraw);    elf_a64_pic.emit_str64(9, 8, 0x48)
+    elf_a64_pic.emit_adr_off(9, off_win_destroyed); elf_a64_pic.emit_str64(9, 8, 0x50)
+    elf_a64_pic.emit_adr_off(9, off_in_created);    elf_a64_pic.emit_str64(9, 8, 0x58)
+    elf_a64_pic.emit_adr_off(9, off_in_destroyed);  elf_a64_pic.emit_str64(9, 8, 0x60)
+    elf_a64_pic.emit_ret()
 }
 
-# --- Main ---
+fn emit_tables() {
+    dynstr_off = elf_a64_pic.rl()
+    elf_a64_pic.rb8(0)
+    so_needed = elf_a64_pic.rstr("libandroid.so")
+    so_soname = elf_a64_pic.rstr("libstrata_native.so")
+    so_exp    = elf_a64_pic.rstr("ANativeActivity_onCreate")
+    s0  = elf_a64_pic.rstr("ANativeWindow_setBuffersGeometry")
+    s1  = elf_a64_pic.rstr("ANativeWindow_lock")
+    s2  = elf_a64_pic.rstr("ANativeWindow_unlockAndPost")
+    s3  = elf_a64_pic.rstr("ALooper_forThread")
+    s4  = elf_a64_pic.rstr("AInputQueue_attachLooper")
+    s5  = elf_a64_pic.rstr("AInputQueue_detachLooper")
+    s6  = elf_a64_pic.rstr("AInputQueue_getEvent")
+    s7  = elf_a64_pic.rstr("AInputQueue_preDispatchEvent")
+    s8  = elf_a64_pic.rstr("AInputQueue_finishEvent")
+    s9  = elf_a64_pic.rstr("AInputEvent_getType")
+    s10 = elf_a64_pic.rstr("AMotionEvent_getAction")
+    s11 = elf_a64_pic.rstr("AMotionEvent_getX")
+    s12 = elf_a64_pic.rstr("AMotionEvent_getY")
+    dynstr_sz = elf_a64_pic.rl() - dynstr_off
+
+    elf_a64_pic.ralign(8)
+    dynsym_off = elf_a64_pic.rl()
+    elf_a64_pic.set_sym(0, 0, 0, 0, 0)
+    elf_a64_pic.set_sym(1, so_exp, 0x12, 1, TEXT_OFF + off_on_create)
+    elf_a64_pic.set_sym(2, s0, 0x12, 0, 0);   elf_a64_pic.set_sym(3, s1, 0x12, 0, 0)
+    elf_a64_pic.set_sym(4, s2, 0x12, 0, 0);   elf_a64_pic.set_sym(5, s3, 0x12, 0, 0)
+    elf_a64_pic.set_sym(6, s4, 0x12, 0, 0);   elf_a64_pic.set_sym(7, s5, 0x12, 0, 0)
+    elf_a64_pic.set_sym(8, s6, 0x12, 0, 0);   elf_a64_pic.set_sym(9, s7, 0x12, 0, 0)
+    elf_a64_pic.set_sym(10, s8, 0x12, 0, 0);  elf_a64_pic.set_sym(11, s9, 0x12, 0, 0)
+    elf_a64_pic.set_sym(12, s10, 0x12, 0, 0); elf_a64_pic.set_sym(13, s11, 0x12, 0, 0)
+    elf_a64_pic.set_sym(14, s12, 0x12, 0, 0)
+
+    elf_a64_pic.ralign(4)
+    hash_off = elf_a64_pic.rl()
+    elf_a64_pic.hash_reset(8, 15)
+    elf_a64_pic.add_sym_hash("ANativeActivity_onCreate", 1)
+    elf_a64_pic.add_sym_hash("ANativeWindow_setBuffersGeometry", 2)
+    elf_a64_pic.add_sym_hash("ANativeWindow_lock", 3)
+    elf_a64_pic.add_sym_hash("ANativeWindow_unlockAndPost", 4)
+    elf_a64_pic.add_sym_hash("ALooper_forThread", 5)
+    elf_a64_pic.add_sym_hash("AInputQueue_attachLooper", 6)
+    elf_a64_pic.add_sym_hash("AInputQueue_detachLooper", 7)
+    elf_a64_pic.add_sym_hash("AInputQueue_getEvent", 8)
+    elf_a64_pic.add_sym_hash("AInputQueue_preDispatchEvent", 9)
+    elf_a64_pic.add_sym_hash("AInputQueue_finishEvent", 10)
+    elf_a64_pic.add_sym_hash("AInputEvent_getType", 11)
+    elf_a64_pic.add_sym_hash("AMotionEvent_getAction", 12)
+    elf_a64_pic.add_sym_hash("AMotionEvent_getX", 13)
+    elf_a64_pic.add_sym_hash("AMotionEvent_getY", 14)
+    elf_a64_pic.hash_emit(8, 15)
+
+    elf_a64_pic.ralign(8)
+    rela_off = elf_a64_pic.rl()
+    elf_a64_pic.emit_rela_got(GOT_OFF, NUM_IMPS)
+    rela_sz = elf_a64_pic.rl() - rela_off
+
+    elf_a64_pic.wu64(1);  elf_a64_pic.wu64(so_needed)
+    elf_a64_pic.wu64(14); elf_a64_pic.wu64(so_soname)
+    elf_a64_pic.wu64(5);  elf_a64_pic.wu64(elf_a64_pic.ro_va(dynstr_off))
+    elf_a64_pic.wu64(10); elf_a64_pic.wu64(dynstr_sz)
+    elf_a64_pic.wu64(6);  elf_a64_pic.wu64(elf_a64_pic.ro_va(dynsym_off))
+    elf_a64_pic.wu64(11); elf_a64_pic.wu64(24)
+    elf_a64_pic.wu64(4);  elf_a64_pic.wu64(elf_a64_pic.ro_va(hash_off))
+    elf_a64_pic.wu64(7);  elf_a64_pic.wu64(elf_a64_pic.ro_va(rela_off))
+    elf_a64_pic.wu64(8);  elf_a64_pic.wu64(rela_sz)
+    elf_a64_pic.wu64(9);  elf_a64_pic.wu64(24)
+    elf_a64_pic.wu64(30); elf_a64_pic.wu64(8)
+    elf_a64_pic.wu64(0);  elf_a64_pic.wu64(0)
+    for i in 0..NUM_IMPS { elf_a64_pic.wu64(0) }
+}
+
 out_path = "/tmp/libstrata_native.so"
 if os.argc() >= 2 { out_path = os.argv(1) }
-
-# 1) Emit 13 GOT trampoline stubs (3 insns = 12 B each, zero PLT lazy stub, zero DT_TEXTREL)
-for i in 0..NUM_IMPS {
-    slot_v = GOT_OFF + (i * 8)
-    stub_v = TEXT_OFF + g_cl
-    emit_adrp(16, stub_v, slot_v)
-    emit_ldr64_uoff(16, 16, slot_v & 4095)
-    cw32(0xD61F0200) # br x16
-}
-
-# 2) .bss layout (relative to BSS_OFF, zero-initialized by kernel):
-#    +0x00 g_win (8B), +0x08 g_queue (8B), +0x10 g_tx (4B), +0x14 g_ty (4B),
-#    +0x18 g_active (4B), +0x1C g_has_touch (4B)
-
-# 3) render_frame(x0 = ANativeWindow*) — zero-copy direct write to SurfaceFlinger buf.bits
-off_render = g_cl
-emit_stp_fp_lr(128)
-emit_str64_uoff(19, 31, 80); emit_str64_uoff(20, 31, 88)
-emit_str64_uoff(21, 31, 96); emit_str64_uoff(22, 31, 104)
-emit_str64_uoff(23, 31, 112)
-emit_mov(19, 0)                      # x19 = window
-# ANativeWindow_setBuffersGeometry(window, 0, 0, WINDOW_FORMAT_RGBA_8888=1)
-emit_movz(1, 0, 0); emit_movz(2, 0, 0); emit_movz(3, 1, 0)
-emit_bl_imp(0)
-# ANativeWindow_lock(window, &buf [sp+16], NULL)
-emit_mov(0, 19); emit_add_imm(1, 31, 16); emit_movz(2, 0, 0)
-emit_bl_imp(1)
-p_fail = g_cl; cw32(0x35000000)      # cbnz w0, done
-# Load width/height/stride/bits from ANativeWindow_Buffer at [sp+16]
-emit_ldr32_uoff(20, 31, 16)          # w20 = width
-emit_ldr32_uoff(21, 31, 20)          # w21 = height
-emit_ldr32_uoff(22, 31, 24)          # w22 = stride
-emit_ldr64_uoff(23, 31, 32)          # x23 = bits
-p_null = emit_cbz_patch(23, 1)
-# Load touch state from .bss into w9=tx, w10=ty, w11=active, w12=has_touch
-emit_bss_addr(8, 0x10)
-emit_ldr32_uoff(9, 8, 0)             # w9 = tx
-emit_ldr32_uoff(10, 8, 4)            # w10 = ty
-emit_ldr32_uoff(11, 8, 8)            # w11 = active
-emit_ldr32_uoff(12, 8, 12)           # w12 = has_touch
-# Default circle to center (width/2, height/2) if no touch yet
-p_ht = emit_cbz_patch(12, 0)
-p_ht_skip = emit_b_patch()
-patch_cbz(p_ht, g_cl)
-cw32(0x53017E89)                     # lsr w9, w20, #1
-cw32(0x53017EAA)                     # lsr w10, w21, #1
-patch_b(p_ht_skip, g_cl)
-# Choose colors: bg = 0xFF201812 (RGBA dark slate), accent = 0xFF4ADE80 (touch) or 0xFFF8BD38 (idle)
-emit_movz(13, 0x1812, 0); emit_movk(13, 0xFF20, 1)  # w13 = bg
-emit_movz(14, 0xBD38, 0); emit_movk(14, 0xFFF8, 1)  # w14 = cyan/amber RGBA [0x38,0xBD,0xF8,0xFF]
-p_act = emit_cbz_patch(11, 0)
-emit_movz(14, 0xDE80, 0); emit_movk(14, 0xFF4A, 1)  # w14 = [0x80,0xDE,0x4A,0xFF]
-patch_cbz(p_act, g_cl)
-# y = 0..height-1
-emit_movz(15, 0, 0)                  # w15 = y
-lp_y = g_cl
-cw32(0x6B1501FF)                     # cmp w15, w21
-p_ydone = emit_bcond_patch(10)       # b.ge ydone
-# row = bits + y * stride * 4  (w16 = y * stride, x16 = bits + x16*4)
-cw32(0x1B167DF0)                     # mul w16, w15, w22
-cw32(0x8B100800 | (23 << 5) | 0)     # add x0, x23, x16, lsl #2
-emit_movz(17, 0, 0)                  # w17 = x
-lp_x = g_cl
-cw32(0x6B14023F)                     # cmp w17, w20
-p_xdone = emit_bcond_patch(10)       # b.ge xdone
-# dx = x - tx; dy = y - ty; d2 = dx*dx + dy*dy; if d2 < 80*80 (6400) -> accent else bg
-cw32(0x4B090221)                     # sub w1, w17, w9
-cw32(0x4B0A01E2)                     # sub w2, w15, w10
-cw32(0x1B017C21)                     # mul w1, w1, w1
-cw32(0x1B027C42)                     # mul w2, w2, w2
-cw32(0x0B020021)                     # add w1, w1, w2
-emit_movz(2, 6400, 0)
-cw32(0x6B02003F)                     # cmp w1, w2
-cw32(0x1A8DB1C1)                     # csel w1, w14, w13, lt
-cw32(0xB8004401)                     # str w1, [x0], #4
-cw32(0x11000631)                     # add w17, w17, #1
-p_bx = emit_b_patch(); patch_b(p_bx, lp_x)
-patch_bcond(p_xdone, g_cl)
-cw32(0x110005EF)                     # add w15, w15, #1
-p_by = emit_b_patch(); patch_b(p_by, lp_y)
-patch_bcond(p_ydone, g_cl)
-patch_cbz(p_null, g_cl)
-# ANativeWindow_unlockAndPost(window)
-emit_mov(0, 19)
-emit_bl_imp(2)
-patch_cbz(p_fail, g_cl)
-emit_ldr64_uoff(19, 31, 80); emit_ldr64_uoff(20, 31, 88)
-emit_ldr64_uoff(21, 31, 96); emit_ldr64_uoff(22, 31, 104)
-emit_ldr64_uoff(23, 31, 112)
-emit_ldp_fp_lr(128)
-emit_ret()
-
-# 4) on_window_created(x0=activity, x1=window)
-off_win_created = g_cl
-emit_stp_fp_lr(16)
-emit_bss_addr(8, 0x00)
-emit_str64_uoff(1, 8, 0)             # g_win = window
-emit_mov(0, 1)
-emit_bl(TEXT_OFF + g_cl, TEXT_OFF + off_render)
-emit_ldp_fp_lr(16)
-emit_ret()
-
-# 5) on_window_redraw(x0=activity, x1=window)
-off_win_redraw = g_cl
-emit_stp_fp_lr(16)
-emit_mov(0, 1)
-emit_bl(TEXT_OFF + g_cl, TEXT_OFF + off_render)
-emit_ldp_fp_lr(16)
-emit_ret()
-
-# 6) on_window_destroyed(x0=activity, x1=window)
-off_win_destroyed = g_cl
-emit_bss_addr(8, 0x00)
-emit_str64_uoff(31, 8, 0)            # g_win = 0
-emit_ret()
-
-# 7) on_input_event(w0=fd, w1=events, x2=data) -> w0=1 (called directly by Android UI ALooper!)
-off_input_cb = g_cl
-emit_stp_fp_lr(64)
-emit_str64_uoff(19, 31, 32); emit_str64_uoff(20, 31, 40)
-emit_bss_addr(8, 0x08)
-emit_ldr64_uoff(19, 8, 0)            # x19 = g_queue
-p_nq = emit_cbz_patch(19, 1)
-lp_ev = g_cl
-emit_mov(0, 19); emit_add_imm(1, 31, 16)
-emit_bl_imp(6)                       # AInputQueue_getEvent(queue, &ev)
-cw32(0x7100001F)                     # cmp w0, #0
-p_ev_done = emit_bcond_patch(11)     # b.lt ev_done
-emit_ldr64_uoff(20, 31, 16)          # x20 = ev
-emit_mov(0, 19); emit_mov(1, 20)
-emit_bl_imp(7)                       # AInputQueue_preDispatchEvent(queue, ev)
-cw32(0x35000000)                     # cbnz w0, lp_ev
-patch_cbz(g_cl - 4, lp_ev)
-emit_mov(0, 20)
-emit_bl_imp(9)                       # AInputEvent_getType(ev)
-cw32(0x7100081F)                     # cmp w0, #2 (AINPUT_EVENT_TYPE_MOTION)
-p_not_mot = emit_bcond_patch(1)      # b.ne not_mot
-emit_mov(0, 20)
-emit_bl_imp(10)                      # w0 = AMotionEvent_getAction(ev)
-cw32(0x12001C08)                     # and w8, w0, #0xFF
-emit_bss_addr(9, 0x10)
-cw32(0x7100051F)                     # cmp w8, #1 (UP)
-cw32(0x1A9F07E8)                     # cset w8, ne (active = 1 if != UP else 0)
-emit_str32_uoff(8, 9, 8)
-emit_movz(8, 1, 0); emit_str32_uoff(8, 9, 12) # g_has_touch = 1
-emit_mov(0, 20); emit_movz(1, 0, 0)
-emit_bl_imp(11)                      # s0 = AMotionEvent_getX(ev, 0)
-cw32(0x1E380008)                     # fcvtzs w8, s0
-emit_bss_addr(9, 0x10); emit_str32_uoff(8, 9, 0)
-emit_mov(0, 20); emit_movz(1, 0, 0)
-emit_bl_imp(12)                      # s0 = AMotionEvent_getY(ev, 0)
-cw32(0x1E380008)                     # fcvtzs w8, s0
-emit_bss_addr(9, 0x10); emit_str32_uoff(8, 9, 4)
-# Repaint window immediately zero-copy if g_win != 0
-emit_bss_addr(9, 0x00); emit_ldr64_uoff(0, 9, 0)
-p_nw = emit_cbz_patch(0, 1)
-emit_bl(TEXT_OFF + g_cl, TEXT_OFF + off_render)
-patch_cbz(p_nw, g_cl)
-# AInputQueue_finishEvent(queue, ev, 1)
-emit_mov(0, 19); emit_mov(1, 20); emit_movz(2, 1, 0)
-emit_bl_imp(8)
-p_ev_lp1 = emit_b_patch(); patch_b(p_ev_lp1, lp_ev)
-patch_bcond(p_not_mot, g_cl)
-emit_mov(0, 19); emit_mov(1, 20); emit_movz(2, 0, 0)
-emit_bl_imp(8)
-p_ev_lp2 = emit_b_patch(); patch_b(p_ev_lp2, lp_ev)
-patch_bcond(p_ev_done, g_cl)
-patch_cbz(p_nq, g_cl)
-emit_movz(0, 1, 0)                   # return 1 (stay registered)
-emit_ldr64_uoff(19, 31, 32); emit_ldr64_uoff(20, 31, 40)
-emit_ldp_fp_lr(64)
-emit_ret()
-
-# 8) on_input_created(x0=activity, x1=queue)
-off_in_created = g_cl
-emit_stp_fp_lr(32)
-emit_str64_uoff(19, 31, 16)
-emit_mov(19, 1)
-emit_bss_addr(8, 0x08); emit_str64_uoff(19, 8, 0) # g_queue = queue
-emit_bl_imp(3)                       # x0 = ALooper_forThread()
-emit_mov(1, 0)                       # looper
-emit_mov(0, 19)                      # queue
-emit_movz(2, 1, 0)                   # ident = 1
-emit_adr(3, TEXT_OFF + g_cl, TEXT_OFF + off_input_cb)
-emit_movz(4, 0, 0)                   # data = NULL
-emit_bl_imp(4)                       # AInputQueue_attachLooper(...)
-emit_ldr64_uoff(19, 31, 16)
-emit_ldp_fp_lr(32)
-emit_ret()
-
-# 9) on_input_destroyed(x0=activity, x1=queue)
-off_in_destroyed = g_cl
-emit_stp_fp_lr(16)
-emit_mov(0, 1)
-emit_bl_imp(5)                       # AInputQueue_detachLooper(queue)
-emit_bss_addr(8, 0x08); emit_str64_uoff(31, 8, 0)
-emit_ldp_fp_lr(16)
-emit_ret()
-
-# 10) Exported entry: ANativeActivity_onCreate(x0=activity, x1=savedState, x2=savedStateSize)
-off_on_create = g_cl
-emit_ldr64_uoff(8, 0, 0)             # x8 = activity->callbacks
-emit_adr(9, TEXT_OFF + g_cl, TEXT_OFF + off_win_created);   emit_str64_uoff(9, 8, 0x38)
-emit_adr(9, TEXT_OFF + g_cl, TEXT_OFF + off_win_redraw);    emit_str64_uoff(9, 8, 0x48)
-emit_adr(9, TEXT_OFF + g_cl, TEXT_OFF + off_win_destroyed); emit_str64_uoff(9, 8, 0x50)
-emit_adr(9, TEXT_OFF + g_cl, TEXT_OFF + off_in_created);    emit_str64_uoff(9, 8, 0x58)
-emit_adr(9, TEXT_OFF + g_cl, TEXT_OFF + off_in_destroyed);  emit_str64_uoff(9, 8, 0x60)
-emit_ret()
-
-# --- Segment 1 (R-- at 0x10000): .dynstr, .dynsym, .hash, .rela.dyn ---
-dynstr_off = g_rl
-rb8(0)
-so_needed = rstr("libandroid.so")
-so_soname = rstr("libstrata_native.so")
-so_exp    = rstr("ANativeActivity_onCreate")
-s_i0  = rstr("ANativeWindow_setBuffersGeometry")
-s_i1  = rstr("ANativeWindow_lock")
-s_i2  = rstr("ANativeWindow_unlockAndPost")
-s_i3  = rstr("ALooper_forThread")
-s_i4  = rstr("AInputQueue_attachLooper")
-s_i5  = rstr("AInputQueue_detachLooper")
-s_i6  = rstr("AInputQueue_getEvent")
-s_i7  = rstr("AInputQueue_preDispatchEvent")
-s_i8  = rstr("AInputQueue_finishEvent")
-s_i9  = rstr("AInputEvent_getType")
-s_i10 = rstr("AMotionEvent_getAction")
-s_i11 = rstr("AMotionEvent_getX")
-s_i12 = rstr("AMotionEvent_getY")
-dynstr_sz = g_rl - dynstr_off
-
-ralign(8)
-dynsym_off = g_rl
-# Sym 0: STN_UNDEF
-set_sym(0, 0, 0, 0, 0)
-# Sym 1: exported ANativeActivity_onCreate (STB_GLOBAL=1, STT_FUNC=2 -> 0x12, shndx=1)
-set_sym(1, so_exp, 0x12, 1, TEXT_OFF + off_on_create)
-# Syms 2..14: imported libandroid.so functions (SHN_UNDEF=0, STB_GLOBAL|STT_FUNC=0x12)
-set_sym(2, s_i0, 0x12, 0, 0); set_sym(3, s_i1, 0x12, 0, 0); set_sym(4, s_i2, 0x12, 0, 0)
-set_sym(5, s_i3, 0x12, 0, 0); set_sym(6, s_i4, 0x12, 0, 0); set_sym(7, s_i5, 0x12, 0, 0)
-set_sym(8, s_i6, 0x12, 0, 0); set_sym(9, s_i7, 0x12, 0, 0); set_sym(10, s_i8, 0x12, 0, 0)
-set_sym(11, s_i9, 0x12, 0, 0); set_sym(12, s_i10, 0x12, 0, 0); set_sym(13, s_i11, 0x12, 0, 0)
-set_sym(14, s_i12, 0x12, 0, 0)
-
-# SysV .hash (nbucket=8, nchain=15)
-ralign(4)
-hash_off = g_rl
-for i in 0..16 { bkt_set(i, 0); chn_set(i, 0) }
-add_sym_hash("ANativeActivity_onCreate", 1)
-add_sym_hash("ANativeWindow_setBuffersGeometry", 2)
-add_sym_hash("ANativeWindow_lock", 3)
-add_sym_hash("ANativeWindow_unlockAndPost", 4)
-add_sym_hash("ALooper_forThread", 5)
-add_sym_hash("AInputQueue_attachLooper", 6)
-add_sym_hash("AInputQueue_detachLooper", 7)
-add_sym_hash("AInputQueue_getEvent", 8)
-add_sym_hash("AInputQueue_preDispatchEvent", 9)
-add_sym_hash("AInputQueue_finishEvent", 10)
-add_sym_hash("AInputEvent_getType", 11)
-add_sym_hash("AMotionEvent_getAction", 12)
-add_sym_hash("AMotionEvent_getX", 13)
-add_sym_hash("AMotionEvent_getY", 14)
-ru32(8); ru32(15)
-for i in 0..8 { ru32(bkt_get(i)) }
-for i in 0..15 { ru32(chn_get(i)) }
-
-# .rela.dyn: 13 * R_AARCH64_GLOB_DAT (1025) patching .got slots
-ralign(8)
-rela_off = g_rl
-for i in 0..NUM_IMPS {
-    ru64(GOT_OFF + (i * 8))
-    ru64(((i + 2) << 32) | 1025)
-    ru64(0)
-}
-rela_sz = g_rl - rela_off
-
-# --- Segment 2 (RW- at 0x20000): .dynamic (12 entries = 192 B), .got (104 B), .bss (32 B) ---
-wu64(1);  wu64(so_needed)             # DT_NEEDED libandroid.so
-wu64(14); wu64(so_soname)             # DT_SONAME libstrata_native.so
-wu64(5);  wu64(SEG_RO + dynstr_off)   # DT_STRTAB
-wu64(10); wu64(dynstr_sz)             # DT_STRSZ
-wu64(6);  wu64(SEG_RO + dynsym_off)   # DT_SYMTAB
-wu64(11); wu64(24)                    # DT_SYMENT
-wu64(4);  wu64(SEG_RO + hash_off)     # DT_HASH
-wu64(7);  wu64(SEG_RO + rela_off)     # DT_RELA
-wu64(8);  wu64(rela_sz)               # DT_RELASZ
-wu64(9);  wu64(24)                    # DT_RELAENT
-wu64(30); wu64(8)                     # DT_FLAGS = DF_BIND_NOW
-wu64(0);  wu64(0)                     # DT_NULL
-for i in 0..NUM_IMPS { wu64(0) }      # .got slots
-
-# --- Pack strict W^X 64 KB-aligned EM_AARCH64 ET_DYN ELF64 ---
-# Phdrs (6): LOAD(RX), LOAD(R), LOAD(RW), DYNAMIC, GNU_STACK(RW), NOTE
-eu8(0x7F); eu8(69); eu8(76); eu8(70)
-eu8(2); eu8(1); eu8(1); eu8(0)
-for zi in 0..8 { eu8(0) }
-eu16(3); eu16(183); eu32(1)           # ET_DYN=3, EM_AARCH64=183
-eu64(0); eu64(64); eu64(0); eu32(0)
-eu16(64); eu16(56); eu16(6)
-eu16(64); eu16(0); eu16(0)
-
-# Phdr 0: PT_LOAD R-X (header + note + .text)
-eu32(1); eu32(5); eu64(0); eu64(0); eu64(0)
-eu64(TEXT_OFF + g_cl); eu64(TEXT_OFF + g_cl); eu64(0x10000)
-# Phdr 1: PT_LOAD R-- (.dynstr/.dynsym/.hash/.rela.dyn)
-eu32(1); eu32(4); eu64(SEG_RO); eu64(SEG_RO); eu64(SEG_RO)
-eu64(g_rl); eu64(g_rl); eu64(0x10000)
-# Phdr 2: PT_LOAD RW- (.dynamic/.got/.bss)
-eu32(1); eu32(6); eu64(SEG_RW); eu64(SEG_RW); eu64(SEG_RW)
-eu64(g_wl); eu64(g_wl + 64); eu64(0x10000)
-# Phdr 3: PT_DYNAMIC (2)
-eu32(2); eu32(6); eu64(SEG_RW); eu64(SEG_RW); eu64(SEG_RW)
-eu64(DYN_ENTRIES * 16); eu64(DYN_ENTRIES * 16); eu64(8)
-# Phdr 4: PT_GNU_STACK (RW)
-eu32(0x6474E551); eu32(6); eu64(0); eu64(0); eu64(0)
-eu64(0); eu64(0); eu64(16)
-# Phdr 5: PT_NOTE (.note.android.ident, API 24)
-eu32(4); eu32(4); eu64(NOTE_OFF); eu64(NOTE_OFF); eu64(NOTE_OFF)
-eu64(24); eu64(24); eu64(4)
-
-loop g_el < NOTE_OFF { eu8(0) }
-eu32(8); eu32(4); eu32(1)
-eu8(65); eu8(110); eu8(100); eu8(114); eu8(111); eu8(105); eu8(100); eu8(0)
-eu32(24)
-
-loop g_el < TEXT_OFF { eu8(0) }
-for i in 0..g_cl { eu8(g_code[i]) }
-loop g_el < SEG_RO { eu8(0) }
-for i in 0..g_rl { eu8(g_ro[i]) }
-loop g_el < SEG_RW { eu8(0) }
-for i in 0..g_wl { eu8(g_rw[i]) }
-
-fd = file_open(out_path, "wx")
-if fd < 0 {
-    print("error: cannot open output .so (errno={fd})")
+emit_got_stubs()
+emit_render_fn()
+emit_callbacks()
+emit_tables()
+nb = elf_a64_pic.write_et_dyn_so(out_path, DYN_ENTRIES, 64)
+if nb < 0 {
+    print("error: cannot open output .so (errno={nb})")
     exit(1)
 }
-file_write_buf(fd, g_elf, g_el)
-file_close(fd)
-print("OK libstrata_native.so ({g_el} B, {g_cl} B PIC .text, {NUM_IMPS} libandroid.so imports, 0 libc, 0 Kotlin/Java/Gradle)")
+print("OK libstrata_native.so ({nb} B, {elf_a64_pic.cl()} B PIC .text, {NUM_IMPS} libandroid.so imports, 0 libc, 0 Kotlin/Java/Gradle)")

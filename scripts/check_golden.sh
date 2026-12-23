@@ -204,7 +204,7 @@ END {
     }
     exit bad
 }
-' compiler/src/*.core tools/*.core std/*.core || FAIL=1
+' compiler/src/*.core tools/*.core std/*.core examples/android_ui/*.core || FAIL=1
 if [ "$FAIL" -eq 0 ]; then
     pass "G5: all files and functions respect anti-monster ratchet limits"
 fi

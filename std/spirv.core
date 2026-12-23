@@ -20,6 +20,7 @@ const SPV_OP_SCALE = 5
 const SPV_OP_GELU = 6
 
 const _SC_INPUT = 1
+const _SC_OUTPUT = 3
 const _SC_WORKGROUP = 4
 const _SC_FUNCTION = 7
 const _SC_PUSH = 9
@@ -236,6 +237,202 @@ fn emit_ewise_f32(dst_ptr: i64, op: i64) -> i64 {
     _op(2, 249); _w(lbl_end)
 
     _op(2, 248); _w(lbl_end)
+    _op(1, 253) # OpReturn
+    _op(1, 56)  # OpFunctionEnd
+    return _finish()
+}
+
+# Fullscreen triangle vertex shader (3 verts, 0 vertex buffers, 0 descriptors):
+#   gl_VertexIndex -> gl_PerVertex.gl_Position = (-1,-1), (3,-1), (-1,3); v_uv (loc 0)
+fn emit_ui_vert(dst_ptr: i64) -> i64 {
+    _begin(dst_ptr)
+    id_main = _id(); id_void = _id(); id_fnty = _id()
+    id_i32 = _id(); id_f32 = _id(); id_v2f = _id(); id_v4f = _id(); id_perv = _id()
+    id_p_in_i = _id(); id_p_out_pv = _id(); id_p_out_v4 = _id(); id_p_out_v2 = _id()
+    id_vid = _id(); id_pv = _id(); id_uv = _id()
+    id_c0i = _id(); id_c1i = _id(); id_c2i = _id()
+    id_c0f = _id(); id_c1f = _id(); id_c2f = _id()
+    id_lbl = _id(); id_v = _id(); id_s = _id(); id_ix = _id(); id_iy = _id()
+    id_gx = _id(); id_gy = _id(); id_x2 = _id(); id_y2 = _id()
+    id_px = _id(); id_py = _id(); id_vp = _id(); id_vuv = _id(); id_ppos = _id()
+
+    _op(2, 17); _w(1)                                       # OpCapability Shader
+    _op(3, 14); _w(0); _w(1)                                # OpMemoryModel Logical GLSL450
+    _op(8, 15); _w(0); _w(id_main); _w(0x6E69616D); _w(0)   # OpEntryPoint Vertex "main"
+    _w(id_vid); _w(id_pv); _w(id_uv)
+
+    _op(4, 71); _w(id_vid); _w(11); _w(42)                  # BuiltIn VertexIndex
+    _op(3, 71); _w(id_perv); _w(2)                          # Block (gl_PerVertex)
+    _op(5, 72); _w(id_perv); _w(0); _w(11); _w(0)           # member 0 BuiltIn Position
+    _op(4, 71); _w(id_uv);  _w(30); _w(0)                   # Location 0
+
+    _op(2, 19); _w(id_void)
+    _op(3, 33); _w(id_fnty); _w(id_void)
+    _op(4, 21); _w(id_i32); _w(32); _w(1)                   # i32 (signed for VertexIndex)
+    _op(3, 22); _w(id_f32); _w(32)
+    _op(4, 23); _w(id_v2f); _w(id_f32); _w(2)
+    _op(4, 23); _w(id_v4f); _w(id_f32); _w(4)
+    _op(3, 30); _w(id_perv); _w(id_v4f)
+    _op(4, 32); _w(id_p_in_i); _w(_SC_INPUT); _w(id_i32)
+    _op(4, 32); _w(id_p_out_pv); _w(_SC_OUTPUT); _w(id_perv)
+    _op(4, 32); _w(id_p_out_v4); _w(_SC_OUTPUT); _w(id_v4f)
+    _op(4, 32); _w(id_p_out_v2); _w(_SC_OUTPUT); _w(id_v2f)
+
+    _op(4, 43); _w(id_i32); _w(id_c0i); _w(0)
+    _op(4, 43); _w(id_i32); _w(id_c1i); _w(1)
+    _op(4, 43); _w(id_i32); _w(id_c2i); _w(2)
+    _op(4, 43); _w(id_f32); _w(id_c0f); _w(0)
+    _op(4, 43); _w(id_f32); _w(id_c1f); _w(_f64_to_f32_bits(1.0))
+    _op(4, 43); _w(id_f32); _w(id_c2f); _w(_f64_to_f32_bits(2.0))
+
+    _op(4, 59); _w(id_p_in_i); _w(id_vid); _w(_SC_INPUT)
+    _op(4, 59); _w(id_p_out_pv); _w(id_pv); _w(_SC_OUTPUT)
+    _op(4, 59); _w(id_p_out_v2); _w(id_uv); _w(_SC_OUTPUT)
+
+    _op(5, 54); _w(id_void); _w(id_main); _w(0); _w(id_fnty)
+    _op(2, 248); _w(id_lbl)
+    _op(4, 61); _w(id_i32); _w(id_v); _w(id_vid)
+    _op(5, 196); _w(id_i32); _w(id_s); _w(id_v); _w(id_c1i)  # vid << 1
+    _op(5, 199); _w(id_i32); _w(id_ix); _w(id_s); _w(id_c2i) # (vid << 1) & 2
+    _op(5, 199); _w(id_i32); _w(id_iy); _w(id_v); _w(id_c2i) # vid & 2
+    _op(4, 111); _w(id_f32); _w(id_gx); _w(id_ix)
+    _op(4, 111); _w(id_f32); _w(id_gy); _w(id_iy)
+    _op(5, 133); _w(id_f32); _w(id_x2); _w(id_gx); _w(id_c2f)
+    _op(5, 133); _w(id_f32); _w(id_y2); _w(id_gy); _w(id_c2f)
+    _op(5, 131); _w(id_f32); _w(id_px); _w(id_x2); _w(id_c1f)
+    _op(5, 131); _w(id_f32); _w(id_py); _w(id_y2); _w(id_c1f)
+    _op(7, 80); _w(id_v4f); _w(id_vp); _w(id_px); _w(id_py); _w(id_c0f); _w(id_c1f)
+    _op(5, 80); _w(id_v2f); _w(id_vuv); _w(id_gx); _w(id_gy)
+    _op(5, 65); _w(id_p_out_v4); _w(id_ppos); _w(id_pv); _w(id_c0i)
+    _op(3, 62); _w(id_ppos); _w(id_vp)
+    _op(3, 62); _w(id_uv); _w(id_vuv)
+    _op(1, 253) # OpReturn
+    _op(1, 56)  # OpFunctionEnd
+    return _finish()
+}
+
+fn _spv_pc_f32(p_f: i64, id_f32: i64, id_i32: i64, id_pc: i64, idx: i64) -> i64 {
+    id_p = _id(); id_v = _id()
+    _op(5, 65); _w(p_f); _w(id_p); _w(id_pc); _w(idx)
+    _op(4, 61); _w(id_f32); _w(id_v); _w(id_p)
+    return id_v
+}
+
+# Hardware SDF Rounded-Rect UI fragment shader (push constants = 32 B, 8 x f32):
+#   0:res_x, 4:res_y, 8:touch_x, 12:touch_y, 16:radius, 20:half_sz, 24:active, 28:pad
+fn emit_ui_sdf_frag(dst_ptr: i64) -> i64 {
+    _begin(dst_ptr)
+    id_ext = _id(); id_main = _id(); id_void = _id(); id_fnty = _id()
+    id_i32 = _id(); id_f32 = _id(); id_v2f = _id(); id_v3f = _id(); id_v4f = _id()
+    id_push = _id(); id_p_in_v4 = _id(); id_p_in_v2 = _id(); id_p_out_v4 = _id()
+    id_p_pc = _id(); id_p_pc_f = _id()
+    id_fc = _id(); id_uv = _id(); id_col = _id(); id_pc = _id()
+    id_c0i = _id(); id_c2i = _id(); id_c3i = _id(); id_c4i = _id(); id_c5i = _id(); id_c6i = _id()
+    id_c0f = _id(); id_c05f = _id(); id_c1f = _id(); id_v0 = _id()
+    id_bg = _id(); id_idle = _id(); id_act = _id(); id_lbl = _id()
+    id_bg0 = _id(); id_bg1 = _id(); id_bg2 = _id()
+    id_i0 = _id(); id_i1 = _id(); id_i2 = _id()
+    id_a0 = _id(); id_a1 = _id(); id_a2 = _id()
+
+    _op(2, 17); _w(1)                                       # OpCapability Shader
+    _op(6, 11); _w(id_ext); _w(0x4C534C47); _w(0x6474732E); _w(0x3035342E); _w(0)
+    _op(3, 14); _w(0); _w(1)                                # OpMemoryModel Logical GLSL450
+    _op(8, 15); _w(4); _w(id_main); _w(0x6E69616D); _w(0)   # OpEntryPoint Fragment "main"
+    _w(id_fc); _w(id_uv); _w(id_col)
+    _op(3, 16); _w(id_main); _w(7)                          # ExecutionMode OriginUpperLeft
+
+    _op(4, 71); _w(id_fc); _w(11); _w(15)                   # BuiltIn FragCoord
+    _op(4, 71); _w(id_uv); _w(30); _w(0)                    # Location 0 (input from vertex)
+    _op(4, 71); _w(id_col); _w(30); _w(0)                   # Location 0 (color output)
+    _op(3, 71); _w(id_push); _w(2)                          # Block
+    for mi in 0..8 { _op(5, 72); _w(id_push); _w(mi); _w(35); _w(mi * 4) }
+
+    _op(2, 19); _w(id_void); _op(3, 33); _w(id_fnty); _w(id_void)
+    _op(4, 21); _w(id_i32); _w(32); _w(1)
+    _op(3, 22); _w(id_f32); _w(32)
+    _op(4, 23); _w(id_v2f); _w(id_f32); _w(2)
+    _op(4, 23); _w(id_v3f); _w(id_f32); _w(3)
+    _op(4, 23); _w(id_v4f); _w(id_f32); _w(4)
+    _op(10, 30); _w(id_push)
+    for mi in 0..8 { _w(id_f32) }
+    _op(4, 32); _w(id_p_in_v4); _w(_SC_INPUT); _w(id_v4f)
+    _op(4, 32); _w(id_p_in_v2); _w(_SC_INPUT); _w(id_v2f)
+    _op(4, 32); _w(id_p_out_v4); _w(_SC_OUTPUT); _w(id_v4f)
+    _op(4, 32); _w(id_p_pc); _w(_SC_PUSH); _w(id_push)
+    _op(4, 32); _w(id_p_pc_f); _w(_SC_PUSH); _w(id_f32)
+
+    _op(4, 43); _w(id_i32); _w(id_c0i); _w(0)
+    _op(4, 43); _w(id_i32); _w(id_c2i); _w(2)
+    _op(4, 43); _w(id_i32); _w(id_c3i); _w(3)
+    _op(4, 43); _w(id_i32); _w(id_c4i); _w(4)
+    _op(4, 43); _w(id_i32); _w(id_c5i); _w(5)
+    _op(4, 43); _w(id_i32); _w(id_c6i); _w(6)
+    _op(4, 43); _w(id_f32); _w(id_c0f); _w(0)
+    _op(4, 43); _w(id_f32); _w(id_c05f); _w(_f64_to_f32_bits(0.5))
+    _op(4, 43); _w(id_f32); _w(id_c1f); _w(_f64_to_f32_bits(1.0))
+    _op(5, 44); _w(id_v2f); _w(id_v0); _w(id_c0f); _w(id_c0f)
+    _op(4, 43); _w(id_f32); _w(id_bg0); _w(_f64_to_f32_bits(0.071))
+    _op(4, 43); _w(id_f32); _w(id_bg1); _w(_f64_to_f32_bits(0.094))
+    _op(4, 43); _w(id_f32); _w(id_bg2); _w(_f64_to_f32_bits(0.125))
+    _op(6, 44); _w(id_v3f); _w(id_bg); _w(id_bg0); _w(id_bg1); _w(id_bg2)
+    _op(4, 43); _w(id_f32); _w(id_i0); _w(_f64_to_f32_bits(0.220))
+    _op(4, 43); _w(id_f32); _w(id_i1); _w(_f64_to_f32_bits(0.741))
+    _op(4, 43); _w(id_f32); _w(id_i2); _w(_f64_to_f32_bits(0.973))
+    _op(6, 44); _w(id_v3f); _w(id_idle); _w(id_i0); _w(id_i1); _w(id_i2)
+    _op(4, 43); _w(id_f32); _w(id_a0); _w(_f64_to_f32_bits(0.290))
+    _op(4, 43); _w(id_f32); _w(id_a1); _w(_f64_to_f32_bits(0.871))
+    _op(4, 43); _w(id_f32); _w(id_a2); _w(_f64_to_f32_bits(0.502))
+    _op(6, 44); _w(id_v3f); _w(id_act); _w(id_a0); _w(id_a1); _w(id_a2)
+
+    _op(4, 59); _w(id_p_in_v4); _w(id_fc); _w(_SC_INPUT)
+    _op(4, 59); _w(id_p_in_v2); _w(id_uv); _w(_SC_INPUT)
+    _op(4, 59); _w(id_p_out_v4); _w(id_col); _w(_SC_OUTPUT)
+    _op(4, 59); _w(id_p_pc); _w(id_pc); _w(_SC_PUSH)
+
+    _op(5, 54); _w(id_void); _w(id_main); _w(0); _w(id_fnty)
+    _op(2, 248); _w(id_lbl)
+    fv = _id(); fx = _id(); fy = _id()
+    _op(4, 61); _w(id_v4f); _w(fv); _w(id_fc)
+    _op(5, 81); _w(id_f32); _w(fx); _w(fv); _w(0)
+    _op(5, 81); _w(id_f32); _w(fy); _w(fv); _w(1)
+    tx = _spv_pc_f32(id_p_pc_f, id_f32, id_i32, id_pc, id_c2i)
+    ty = _spv_pc_f32(id_p_pc_f, id_f32, id_i32, id_pc, id_c3i)
+    rad = _spv_pc_f32(id_p_pc_f, id_f32, id_i32, id_pc, id_c4i)
+    hsz = _spv_pc_f32(id_p_pc_f, id_f32, id_i32, id_pc, id_c5i)
+    act = _spv_pc_f32(id_p_pc_f, id_f32, id_i32, id_pc, id_c6i)
+
+    # p = frag - touch; q = abs(p) - (half_sz - radius)
+    dx = _id(); dy = _id(); ax = _id(); ay = _id(); hr = _id(); qx = _id(); qy = _id()
+    _op(5, 131); _w(id_f32); _w(dx); _w(fx); _w(tx)
+    _op(5, 131); _w(id_f32); _w(dy); _w(fy); _w(ty)
+    _op(6, 12); _w(id_f32); _w(ax); _w(id_ext); _w(4); _w(dx)     # FAbs
+    _op(6, 12); _w(id_f32); _w(ay); _w(id_ext); _w(4); _w(dy)
+    _op(5, 131); _w(id_f32); _w(hr); _w(hsz); _w(rad)
+    _op(5, 131); _w(id_f32); _w(qx); _w(ax); _w(hr)
+    _op(5, 131); _w(id_f32); _w(qy); _w(ay); _w(hr)
+    # m = min(max(qx, qy), 0); qpos = max((qx, qy), (0, 0)); d = length(qpos) + m - rad
+    qmax = _id(); mmin = _id(); qv = _id(); qpos = _id(); dlen = _id(); d1 = _id(); d = _id()
+    _op(7, 12); _w(id_f32); _w(qmax); _w(id_ext); _w(40); _w(qx); _w(qy)       # FMax
+    _op(7, 12); _w(id_f32); _w(mmin); _w(id_ext); _w(37); _w(qmax); _w(id_c0f) # FMin
+    _op(5, 80); _w(id_v2f); _w(qv); _w(qx); _w(qy)
+    _op(7, 12); _w(id_v2f); _w(qpos); _w(id_ext); _w(40); _w(qv); _w(id_v0)    # FMax
+    _op(6, 12); _w(id_f32); _w(dlen); _w(id_ext); _w(66); _w(qpos)             # Length
+    _op(5, 129); _w(id_f32); _w(d1); _w(dlen); _w(mmin)
+    _op(5, 131); _w(id_f32); _w(d); _w(d1); _w(rad)
+    # alpha = clamp(0.5 - d, 0.0, 1.0); card = mix(idle, act, active); rgb = mix(bg, card, alpha)
+    hd = _id(); alp = _id(); av3 = _id(); alv3 = _id(); card = _id(); rgb = _id()
+    r = _id(); g = _id(); b = _id(); out = _id()
+    _op(5, 131); _w(id_f32); _w(hd); _w(id_c05f); _w(d)
+    _op(8, 12); _w(id_f32); _w(alp); _w(id_ext); _w(43); _w(hd); _w(id_c0f); _w(id_c1f) # FClamp
+    _op(6, 80); _w(id_v3f); _w(av3); _w(act); _w(act); _w(act)
+    _op(6, 80); _w(id_v3f); _w(alv3); _w(alp); _w(alp); _w(alp)
+    _op(8, 12); _w(id_v3f); _w(card); _w(id_ext); _w(46); _w(id_idle); _w(id_act); _w(av3) # FMix
+    _op(8, 12); _w(id_v3f); _w(rgb); _w(id_ext); _w(46); _w(id_bg); _w(card); _w(alv3)
+    _op(5, 81); _w(id_f32); _w(r); _w(rgb); _w(0)
+    _op(5, 81); _w(id_f32); _w(g); _w(rgb); _w(1)
+    _op(5, 81); _w(id_f32); _w(b); _w(rgb); _w(2)
+    _op(7, 80); _w(id_v4f); _w(out); _w(r); _w(g); _w(b); _w(id_c1f)
+    _op(3, 62); _w(id_col); _w(out)
     _op(1, 253) # OpReturn
     _op(1, 56)  # OpFunctionEnd
     return _finish()
