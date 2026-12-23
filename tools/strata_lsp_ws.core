@@ -7,8 +7,8 @@ import strata_common
 import strata_lsp_io
 import strata_lsp_sym
 
-# 8 open unsaved document slots x 65536 B = 524288 B
-buf _od_data[524288]
+# 8 open unsaved document slots x 131072 B = 1048576 B
+buf _od_data[1048576]
 buf _od_paths[4096]
 buf _od_lens[64]
 buf _od_plens[64]
@@ -100,14 +100,14 @@ pub fn doc_put(path_p: i64, path_l: i64, src_p: i64, src_l: i64) -> i64 {
     }
     if slot < 0 { slot = 0 }
     n = src_l
-    if n > 65530 { n = 65530 }
+    if n > 131060 { n = 131060 }
     if n < 0 { n = 0 }
     strata_lsp_io.copy_bytes(sys.slice_ptr(_od_paths[0..4096]) + slot * 512, path_p, path_l)
     strata_common.wr_u8(sys.slice_ptr(_od_paths[0..4096]) + slot * 512 + path_l, 0)
     if n > 0 {
-        strata_lsp_io.copy_bytes(sys.slice_ptr(_od_data[0..524288]) + slot * 65536, src_p, n)
+        strata_lsp_io.copy_bytes(sys.slice_ptr(_od_data[0..1048576]) + slot * 131072, src_p, n)
     }
-    strata_common.wr_u8(sys.slice_ptr(_od_data[0..524288]) + slot * 65536 + n, 0)
+    strata_common.wr_u8(sys.slice_ptr(_od_data[0..1048576]) + slot * 131072 + n, 0)
     atomic.store(sys.slice_ptr(_od_plens[0..64]) + slot * 8, path_l)
     atomic.store(sys.slice_ptr(_od_lens[0..64]) + slot * 8, n)
     atomic.store(sys.slice_ptr(_od_used[0..64]) + slot * 8, 1)
@@ -146,7 +146,7 @@ pub fn doc_get(path_p: i64, path_l: i64) -> i64 {
     for i in 0..8 {
         if _od_path_eq(i, path_p, path_l) == 1 {
             _mod_len = atomic.load(sys.slice_ptr(_od_lens[0..64]) + i * 8)
-            return sys.slice_ptr(_od_data[0..524288]) + i * 65536
+            return sys.slice_ptr(_od_data[0..1048576]) + i * 131072
         }
     }
     n = read_file_to(path_p, sys.slice_ptr(_tmp_doc[0..131072]), 131072)

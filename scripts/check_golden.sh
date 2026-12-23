@@ -129,8 +129,6 @@ function file_limit(p) {
     if (p == "compiler/src/40_stmt_fn.core") return 4620
     if (p == "compiler/src/30_symbols_expr.core") return 2850
     if (p == "tools/strata_pkg.core") return 2700
-    if (p == "std/tensor.core") return 2700
-    if (p == "std/ui.core") return 1730
     if (p == "compiler/src/60_repl.core") return 1520
     return 1500
 }
