@@ -213,6 +213,7 @@ fn make_sockaddr_un(dst_ptr: i64, path: []u8) -> i64 {
 
 # --- Socket options & status helpers ---
 
+/// Sets an `i32` socket option via `setsockopt(fd, level, optname, val)`.
 @target(linux)
 @no_alloc
 fn set_sockopt_i32(fd: i64, level: i64, optname: i64, val: i64) -> i64 {
@@ -225,6 +226,7 @@ fn set_sockopt_i32(fd: i64, level: i64, optname: i64, val: i64) -> i64 {
     return rc
 }
 
+/// Gets an `i32` socket option via `getsockopt`; returns value or negative errno.
 @target(linux)
 @no_alloc
 fn get_sockopt_i32(fd: i64, level: i64, optname: i64) -> i64 {
@@ -241,6 +243,7 @@ fn get_sockopt_i32(fd: i64, level: i64, optname: i64) -> i64 {
     return val
 }
 
+/// Enables (`enable != 0`) or disables `O_NONBLOCK` on `fd`.
 @target(linux)
 @no_alloc
 fn set_nonblock(fd: i64, enable: i64) -> i64 {
@@ -250,14 +253,17 @@ fn set_nonblock(fd: i64, enable: i64) -> i64 {
     return sys.fcntl(fd, F_SETFL, fl & (0 - 1 - O_NONBLOCK))
 }
 
+/// Toggles `TCP_NODELAY` (Nagle algorithm) on TCP socket `fd`.
 @target(linux)
 @no_alloc
 fn set_nodelay(fd: i64, enable: i64) -> i64 = set_sockopt_i32(fd, IPPROTO_TCP, TCP_NODELAY, enable)
 
+/// Toggles `SO_REUSEPORT` on socket `fd`.
 @target(linux)
 @no_alloc
 fn set_reuseport(fd: i64, enable: i64) -> i64 = set_sockopt_i32(fd, SOL_SOCKET, SO_REUSEPORT, enable)
 
+/// Toggles `SO_KEEPALIVE` on socket `fd`.
 @target(linux)
 @no_alloc
 fn set_keepalive(fd: i64, enable: i64) -> i64 = set_sockopt_i32(fd, SOL_SOCKET, SO_KEEPALIVE, enable)
@@ -268,6 +274,7 @@ fn _set_reuseaddr(fd: i64) {
     set_sockopt_i32(fd, SOL_SOCKET, SO_REUSEADDR, 1)
 }
 
+/// Shuts down part or all of full-duplex socket `fd` (`SHUT_RD`/`WR`/`RDWR`).
 @target(linux)
 @no_alloc
 fn shutdown(fd: i64, how: i64) -> i64 = sys.shutdown(fd, how)
@@ -305,6 +312,7 @@ fn get_peer(fd: i64, out_ip_ptr: i64, out_port_ptr: i64) -> i64 {
     return rc
 }
 
+/// Returns remote peer IPv4 address (network byte order) of `fd`, or `< 0`.
 @target(linux)
 @no_alloc
 fn peer_ip(fd: i64) -> i64 {
@@ -321,6 +329,7 @@ fn peer_ip(fd: i64) -> i64 {
     return ip
 }
 
+/// Returns remote peer TCP/UDP port (host byte order) of `fd`, or `< 0`.
 @target(linux)
 @no_alloc
 fn peer_port(fd: i64) -> i64 {
@@ -339,6 +348,7 @@ fn peer_port(fd: i64) -> i64 {
 
 # --- Multi-fd poll & epoll ---
 
+/// Writes `struct pollfd` entry `idx` into `base_ptr` (8-byte stride).
 @no_alloc
 fn pack_pollfd(base_ptr: i64, idx: i64, fd: i64, events: i64) {
     pf_p = base_ptr + idx * 8
@@ -347,12 +357,14 @@ fn pack_pollfd(base_ptr: i64, idx: i64, fd: i64, events: i64) {
     _wr_u16_le(pf_p + 6, 0)
 }
 
+/// Reads `revents` field from `struct pollfd` entry `idx`.
 @no_alloc
 fn pollfd_revents(base_ptr: i64, idx: i64) -> i64 {
     pf_p = base_ptr + idx * 8
     return _rd_u8(pf_p + 6) | (_rd_u8(pf_p + 7) << 8)
 }
 
+/// Calls `poll(fds_ptr, nfds, timeout_ms)` on packed `pollfd` array.
 @target(linux)
 @no_alloc
 fn poll_many(fds_ptr: i64, nfds: i64, timeout_ms: i64) -> i64 = sys.poll(fds_ptr, nfds, timeout_ms)
@@ -370,15 +382,18 @@ fn poll_fd(fd: i64, events: i64, timeout_ms: i64) -> i64 {
     return rc
 }
 
+/// Polls single `fd` for `POLLIN` up to `timeout_ms` (`< 0` blocks).
 @target(linux)
 @no_alloc
 fn poll_read(fd: i64, timeout_ms: i64) -> i64 = poll_fd(fd, POLLIN, timeout_ms)
 
+/// Polls single `fd` for `POLLOUT` up to `timeout_ms` (`< 0` blocks).
 @target(linux)
 @no_alloc
 fn poll_write(fd: i64, timeout_ms: i64) -> i64 = poll_fd(fd, POLLOUT, timeout_ms)
 
-@target(linux)
+/// Creates a new `epoll` fd with `EPOLL_CLOEXEC` (close via `net.close`).
+@target(linux) @must_close
 @no_alloc
 fn epoll_create() -> i64 = sys.epoll_create1(EPOLL_CLOEXEC)
 
@@ -395,14 +410,17 @@ fn _epoll_ctl_tag(epfd: i64, op: i64, fd: i64, events: i64, tag: i64) -> i64 {
     return rc
 }
 
+/// Registers `fd` on `epfd` with `events` mask and user `tag`.
 @target(linux)
 @no_alloc
 fn epoll_add(epfd: i64, fd: i64, events: i64, tag: i64) -> i64 = _epoll_ctl_tag(epfd, EPOLL_CTL_ADD, fd, events, tag)
 
+/// Updates registered `fd` on `epfd` with new `events` and `tag`.
 @target(linux)
 @no_alloc
 fn epoll_mod(epfd: i64, fd: i64, events: i64, tag: i64) -> i64 = _epoll_ctl_tag(epfd, EPOLL_CTL_MOD, fd, events, tag)
 
+/// Removes `fd` from `epfd` interest list.
 @target(linux)
 @no_alloc
 fn epoll_del(epfd: i64, fd: i64) -> i64 = sys.epoll_ctl(epfd, EPOLL_CTL_DEL, fd, 0)
@@ -412,16 +430,18 @@ fn epoll_del(epfd: i64, fd: i64) -> i64 = sys.epoll_ctl(epfd, EPOLL_CTL_DEL, fd,
 @no_alloc
 fn epoll_wait(epfd: i64, ev_buf_ptr: i64, maxevents: i64, timeout_ms: i64) -> i64 = sys.epoll_wait(epfd, ev_buf_ptr, maxevents, timeout_ms)
 
+/// Reads `events` bitmask from 12-byte packed `epoll_event` at `idx`.
 @no_alloc
 fn epoll_ev_flags(ev_buf_ptr: i64, idx: i64) -> i64 = _rd_i32_le(ev_buf_ptr + idx * 12)
 
+/// Reads 64-bit user `data` tag from 12-byte packed `epoll_event` at `idx`.
 @no_alloc
 fn epoll_ev_data(ev_buf_ptr: i64, idx: i64) -> i64 = _rd_u64_le(ev_buf_ptr + idx * 12 + 4)
 
 # --- TCP IPv4 ---
 
 /// Opens a listening IPv4 TCP socket bound to `ipv4_nbo:port` (pass `port = 0` for ephemeral).
-@target(linux)
+@target(linux) @must_close
 @no_alloc
 fn tcp_listen_ex(ipv4_nbo: i64, port: i64, backlog: i64) -> i64 {
     fd = sys.socket(AF_INET, SOCK_STREAM, 0)
@@ -439,14 +459,16 @@ fn tcp_listen_ex(ipv4_nbo: i64, port: i64, backlog: i64) -> i64 {
     return fd
 }
 
-@target(linux)
+/// Opens listening IPv4 TCP socket on `0.0.0.0:port` with backlog 16.
+@target(linux) @must_close
 fn tcp_listen(port: i64) -> i64 = tcp_listen_ex(0, port, 16)
 
-@target(linux)
+/// Blocks until an incoming connection arrives on `server_fd`; returns client fd.
+@target(linux) @must_close
 fn accept(server_fd: i64) -> i64 = sys.accept(server_fd, 0, 0)
 
 /// Accepts a TCP connection and optionally writes peer IPv4 (NBO) and port.
-@target(linux)
+@target(linux) @must_close
 @no_alloc
 fn accept_peer(server_fd: i64, out_ip_ptr: i64, out_port_ptr: i64) -> i64 {
     sl = _acquire_slot()
@@ -462,7 +484,7 @@ fn accept_peer(server_fd: i64, out_ip_ptr: i64, out_port_ptr: i64) -> i64 {
 }
 
 /// Accepts a TCP connection waiting up to `timeout_ms`. Returns `-110` (`ETIMEDOUT`) on timeout.
-@target(linux)
+@target(linux) @must_close
 @no_alloc
 fn accept_timeout(server_fd: i64, timeout_ms: i64) -> i64 {
     pr = poll_read(server_fd, timeout_ms)
@@ -471,7 +493,8 @@ fn accept_timeout(server_fd: i64, timeout_ms: i64) -> i64 {
     return sys.accept(server_fd, 0, 0)
 }
 
-@target(linux)
+/// Accepts with `timeout_ms` and writes peer IPv4 (NBO) and port.
+@target(linux) @must_close
 @no_alloc
 fn accept_timeout_peer(server_fd: i64, timeout_ms: i64, out_ip_ptr: i64, out_port_ptr: i64) -> i64 {
     pr = poll_read(server_fd, timeout_ms)
@@ -481,7 +504,7 @@ fn accept_timeout_peer(server_fd: i64, timeout_ms: i64, out_ip_ptr: i64, out_por
 }
 
 /// Opens a blocking TCP connection to `ipv4_nbo:port`.
-@target(linux)
+@target(linux) @must_close
 @no_alloc
 fn tcp_connect(ipv4_nbo: i64, port: i64) -> i64 {
     fd = sys.socket(AF_INET, SOCK_STREAM, 0)
@@ -498,7 +521,7 @@ fn tcp_connect(ipv4_nbo: i64, port: i64) -> i64 {
 
 /// Opens a TCP connection with a `poll` timeout in milliseconds.
 /// Returns connected fd on success, `-110` (`ETIMEDOUT`) on timeout, or negative errno.
-@target(linux)
+@target(linux) @must_close
 @no_alloc
 fn tcp_connect_timeout(ipv4_nbo: i64, port: i64, timeout_ms: i64) -> i64 {
     fd = sys.socket(AF_INET, SOCK_STREAM, 0)
@@ -529,6 +552,7 @@ fn tcp_connect_timeout(ipv4_nbo: i64, port: i64, timeout_ms: i64) -> i64 {
 
 # --- Stream I/O (SIGPIPE-safe) ---
 
+/// Sends `n` bytes with `MSG_NOSIGNAL` (falls back to `write` if `ENOTSOCK`).
 @target(linux)
 @no_alloc
 fn send_nosig(fd: i64, ptr: i64, n: i64, flags: i64) -> i64 {
@@ -537,6 +561,7 @@ fn send_nosig(fd: i64, ptr: i64, n: i64, flags: i64) -> i64 {
     return w
 }
 
+/// Receives up to `max_len` bytes from socket `fd` with `flags`.
 @target(linux)
 @no_alloc
 fn recv(fd: i64, ptr: i64, max_len: i64, flags: i64) -> i64 = sys.recvfrom(fd, ptr, max_len, flags, 0, 0)
@@ -581,15 +606,18 @@ fn write_all_timeout(fd: i64, ptr: i64, n: i64, timeout_ms: i64) -> i64 {
     return sent
 }
 
+/// Writes all bytes of slice `data` to `fd` with `MSG_NOSIGNAL`.
 @target(linux)
 fn write_str(fd: i64, data: []u8) -> i64 = write_all(fd, sys.slice_ptr(data), data.len)
 
+/// Closes socket/epoll file descriptor `fd`.
 @target(linux)
 fn close(fd: i64) -> i64 = sys.close(fd)
 
 # --- AF_UNIX stream sockets ---
 
-@target(linux)
+/// Creates, binds, and listens on an `AF_UNIX` stream socket at `path`.
+@target(linux) @must_close
 @no_alloc
 fn unix_listen(path: []u8, backlog: i64) -> i64 {
     if path.len <= 0 or path.len >= 108 { return -1 }
@@ -607,7 +635,8 @@ fn unix_listen(path: []u8, backlog: i64) -> i64 {
     return fd
 }
 
-@target(linux)
+/// Connects to an `AF_UNIX` stream socket at `path`.
+@target(linux) @must_close
 @no_alloc
 fn unix_connect(path: []u8) -> i64 {
     if path.len <= 0 or path.len >= 108 { return -1 }
@@ -625,11 +654,13 @@ fn unix_connect(path: []u8) -> i64 {
 
 # --- UDP ---
 
-@target(linux)
+/// Creates an IPv4 `SOCK_DGRAM` UDP socket.
+@target(linux) @must_close
 @no_alloc
 fn udp_socket() -> i64 = sys.socket(AF_INET, SOCK_DGRAM, 0)
 
-@target(linux)
+/// Creates and binds an IPv4 UDP socket to `ipv4_nbo:port` (`SO_REUSEADDR`).
+@target(linux) @must_close
 @no_alloc
 fn udp_bind(ipv4_nbo: i64, port: i64) -> i64 {
     fd = sys.socket(AF_INET, SOCK_DGRAM, 0)
@@ -645,6 +676,7 @@ fn udp_bind(ipv4_nbo: i64, port: i64) -> i64 {
     return fd
 }
 
+/// Sends `n` UDP bytes from `buf_ptr` to `ipv4_nbo:port`.
 @target(linux)
 @no_alloc
 fn udp_sendto(fd: i64, buf_ptr: i64, n: i64, ipv4_nbo: i64, port: i64) -> i64 {
@@ -657,6 +689,7 @@ fn udp_sendto(fd: i64, buf_ptr: i64, n: i64, ipv4_nbo: i64, port: i64) -> i64 {
     return rc
 }
 
+/// Receives UDP datagram into `buf_ptr` waiting up to `timeout_ms`.
 @target(linux)
 @no_alloc
 fn udp_recvfrom_timeout(fd: i64, buf_ptr: i64, max_len: i64, timeout_ms: i64) -> i64 {
@@ -666,6 +699,7 @@ fn udp_recvfrom_timeout(fd: i64, buf_ptr: i64, max_len: i64, timeout_ms: i64) ->
     return sys.recvfrom(fd, buf_ptr, max_len, 0, 0, 0)
 }
 
+/// Receives UDP datagram with `timeout_ms` and writes peer IPv4 (NBO) and port.
 @target(linux)
 @no_alloc
 fn udp_recvfrom_peer(fd: i64, buf_ptr: i64, max_len: i64, timeout_ms: i64, out_ip_ptr: i64, out_port_ptr: i64) -> i64 {

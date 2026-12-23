@@ -93,28 +93,28 @@ table _wl_st[41] {
 
 # --- Linux x86-64 syscall forwarding wrappers (canonical definitions live in std.sys) ---
 
-@no_alloc
+@target(linux) @no_alloc
 fn sys_socket(domain: i64, stype: i64, proto: i64) -> i64 = sys.socket(domain, stype, proto)
 
-@no_alloc
+@target(linux) @no_alloc
 fn sys_connect(fd: i64, addr: i64, addrlen: i64) -> i64 = sys.connect(fd, addr, addrlen)
 
-@no_alloc
+@target(linux) @no_alloc
 fn sys_sendmsg(fd: i64, msg: i64, flags: i64) -> i64 = sys.sendmsg(fd, msg, flags)
 
-@no_alloc
+@target(linux) @no_alloc
 fn sys_memfd_create(name_ptr: i64, flags: i64) -> i64 = sys.memfd_create(name_ptr, flags)
 
-@no_alloc
+@target(linux) @no_alloc
 fn sys_ftruncate(fd: i64, length: i64) -> i64 = sys.ftruncate(fd, length)
 
-@no_alloc
+@target(linux) @no_alloc
 fn sys_pwrite64(fd: i64, buf_ptr: i64, count: i64, offset: i64) -> i64 = sys.pwrite64(fd, buf_ptr, count, offset)
 
-@no_alloc
+@target(linux) @no_alloc
 fn sys_getuid() -> i64 = sys.getuid()
 
-@no_alloc
+@target(linux) @no_alloc
 fn sys_poll(fds_ptr: i64, nfds: i64, timeout_ms: i64) -> i64 = sys.poll(fds_ptr, nfds, timeout_ms)
 
 # --- Little-endian wire encoding helpers ---
@@ -434,7 +434,7 @@ fn _put_u64_msghdr(off: i64, val: i64) -> i64 {
 }
 
 /// Sends `wl_shm.create_pool(new_id=pool_id, fd=shm_fd, size=byte_size)` with `SCM_RIGHTS` FD passing.
-@no_alloc
+@target(linux) @no_alloc
 fn send_create_pool(wl_fd: i64, shm_id: i64, pool_id: i64, shm_fd: i64, byte_size: i64) -> i64 {
     tx_reset()
     encode_header(shm_id, 0, 16)
@@ -517,7 +517,7 @@ fn _env_find(env_len: i64, key: []u8, dst_off: i64) -> i64 {
 
 /// Resolves Wayland Unix socket path into `_wl_path` (from `/proc/self/environ` or `/run/user/<uid>/wayland-0`).
 /// Returns byte length of the path (excluding NUL).
-@no_alloc
+@target(linux) @no_alloc
 fn resolve_socket_path() -> i64 {
     efd = file_open("/proc/self/environ", 0)
     env_len = 0
@@ -581,7 +581,7 @@ fn resolve_socket_path() -> i64 {
 }
 
 /// Connects to the Linux Wayland compositor Unix domain socket. Returns fd >= 0 on success, or < 0.
-@no_alloc
+@target(linux) @must_close @no_alloc
 fn connect() -> i64 {
     for i in 0..28 {
         _wl_st.v[i] = 0
@@ -615,7 +615,7 @@ fn connect() -> i64 {
 }
 
 /// Creates a Wayland `memfd` shared memory backing file of `byte_size` bytes.
-@no_alloc
+@target(linux) @must_close @no_alloc
 fn create_shm_fd(byte_size: i64) -> i64 {
     nm = "strata_ui"
     for i in 0..nm.len {
@@ -970,7 +970,7 @@ fn evdev_to_ascii(k: i64) -> i64 {
 /// Waits for Wayland socket readability using `sys_poll`:
 /// - When no key is held down: blocks indefinitely (`timeout = -1`, 0% CPU!).
 /// - When a key IS held down: wakes every 40ms to emit smooth key-repeat (after 240ms initial delay).
-@no_alloc
+@target(linux) @no_alloc
 fn poll_wait(fd: i64) -> i64 {
     # struct pollfd { int fd; short events=POLLIN(1); short revents=0; } (8 bytes)
     _wl_pollfd[0] = fd & 255
@@ -1195,7 +1195,7 @@ fn send_set_selection(fd: i64, dd_id: i64, src_id: i64, serial: i64) -> i64 {
     return _tx_flush(fd)
 }
 
-@no_alloc
+@target(linux) @no_alloc
 fn send_offer_receive(wl_fd: i64, offer_id: i64, mime: []u8, write_fd: i64) -> i64 {
     n = mime.len + 1
     pad = (n + 3) & -4
@@ -1245,6 +1245,7 @@ fn set_data_offer_id(offer_id: i64) {
 /// High-level Wayland window lifecycle: connect, bind globals, create surface+toplevel+SHM pool/buffer,
 /// wait for initial xdg_surface.configure. Returns wl_fd >= 0, or negative error code:
 /// -1 no WAYLAND_DISPLAY, -2 closed during sync, -3 missing globals, -4 create_shm_fd failed, -5 closed before configure.
+@target(linux) @must_close
 fn win_open(title: []u8, w: i64, h: i64, byte_size: i64) -> i64 {
     fd = connect()
     if fd < 0 { return -1 }
@@ -1295,7 +1296,7 @@ fn win_open(title: []u8, w: i64, h: i64, byte_size: i64) -> i64 {
 
 /// Recreates the SHM pool & wl_buffer for resized dimensions, releasing the previous pool/buffer/fd.
 /// Returns 1 on success, 0 on failure.
-@no_alloc
+@target(linux) @no_alloc
 fn win_resize(new_w: i64, new_h: i64, byte_size: i64) -> i64 {
     fd = _wl_st.v[WL_FD]
     old_shm = _wl_st.v[WL_SHM_FD]
@@ -1321,7 +1322,7 @@ fn win_resize(new_w: i64, new_h: i64, byte_size: i64) -> i64 {
 }
 
 /// Copies the XRGB8888 framebuffer into the active SHM fd and commits damage.
-@no_alloc
+@target(linux) @no_alloc
 fn win_present(fb_ptr: i64, byte_size: i64) -> i64 {
     fd = _wl_st.v[WL_FD]
     sys.pwrite64(_wl_st.v[WL_SHM_FD], fb_ptr, byte_size, 0)

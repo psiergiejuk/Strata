@@ -15,12 +15,14 @@ import std.math
 # Contiguous f64 Slot Helpers (f64-returning callees defined first)
 # ============================================================================
 
+/// Reads `f64` element at index `idx` from contiguous buffer `ptr`.
 @no_alloc
 fn rd(ptr: i64, idx: i64) -> f64 {
     bits = __mem_ld64(ptr + idx * 8)
     return f64_from_bits(bits)
 }
 
+/// Writes `f64` value `val` at index `idx` into contiguous buffer `ptr`.
 @no_alloc
 fn wr(ptr: i64, idx: i64, val: f64) {
     _z = __mem_st64(ptr + idx * 8, f64_bits(val))
@@ -38,41 +40,50 @@ fn _m_wr(ptr: i64, col: i64, row: i64, val: f64) {
 # Vec2 Operations
 # ============================================================================
 
+/// Stores `(x, y)` into Vec2 buffer `o`.
 @no_alloc
 fn v2_set(o: i64, x: f64, y: f64) {
     wr(o, 0, x); wr(o, 1, y)
 }
 
+/// Computes `o = a + b` for Vec2 buffers.
 @no_alloc
 fn v2_add(o: i64, a: i64, b: i64) {
     wr(o, 0, rd(a, 0) + rd(b, 0))
     wr(o, 1, rd(a, 1) + rd(b, 1))
 }
 
+/// Computes `o = a - b` for Vec2 buffers.
 @no_alloc
 fn v2_sub(o: i64, a: i64, b: i64) {
     wr(o, 0, rd(a, 0) - rd(b, 0))
     wr(o, 1, rd(a, 1) - rd(b, 1))
 }
 
+/// Computes `o = a * s` for Vec2 buffer `a` and scalar `s`.
 @no_alloc
 fn v2_scale(o: i64, a: i64, s: f64) {
     wr(o, 0, rd(a, 0) * s)
     wr(o, 1, rd(a, 1) * s)
 }
 
+/// Dot product `a . b` of two Vec2 buffers.
 @no_alloc
 fn v2_dot(a: i64, b: i64) -> f64 = rd(a, 0) * rd(b, 0) + rd(a, 1) * rd(b, 1)
 
+/// 2D scalar cross product `a.x * b.y - a.y * b.x`.
 @no_alloc
 fn v2_cross(a: i64, b: i64) -> f64 = rd(a, 0) * rd(b, 1) - rd(a, 1) * rd(b, 0)
 
+/// Squared Euclidean length of Vec2 `a`.
 @no_alloc
 fn v2_len_sq(a: i64) -> f64 = v2_dot(a, a)
 
+/// Euclidean length of Vec2 `a`.
 @no_alloc
 fn v2_len(a: i64) -> f64 = math.sqrt(v2_len_sq(a))
 
+/// Euclidean distance between Vec2 `a` and `b`.
 @no_alloc
 fn v2_dist(a: i64, b: i64) -> f64 {
     dx = rd(a, 0) - rd(b, 0)
@@ -80,6 +91,7 @@ fn v2_dist(a: i64, b: i64) -> f64 {
     return math.sqrt(dx * dx + dy * dy)
 }
 
+/// Stores normalized Vec2 `a` into `o` (zero if degenerate).
 @no_alloc
 fn v2_norm(o: i64, a: i64) {
     ln = v2_len(a)
@@ -89,18 +101,21 @@ fn v2_norm(o: i64, a: i64) {
     wr(o, 1, rd(a, 1) * inv)
 }
 
+/// Linearly interpolates `a` toward `b` by `t` into Vec2 `o`.
 @no_alloc
 fn v2_lerp(o: i64, a: i64, b: i64, t: f64) {
     wr(o, 0, rd(a, 0) + (rd(b, 0) - rd(a, 0)) * t)
     wr(o, 1, rd(a, 1) + (rd(b, 1) - rd(a, 1)) * t)
 }
 
+/// Stores 90-degree CCW perpendicular `(-y, x)` of Vec2 `a` into `o`.
 @no_alloc
 fn v2_perp(o: i64, a: i64) {
     x = rd(a, 0); y = rd(a, 1)
     wr(o, 0, -y); wr(o, 1, x)
 }
 
+/// Rotates Vec2 `a` counter-clockwise by `rad` radians into `o`.
 @no_alloc
 fn v2_rot(o: i64, a: i64, rad: f64) {
     c = math.cos(rad); s = math.sin(rad)
@@ -113,16 +128,19 @@ fn v2_rot(o: i64, a: i64, rad: f64) {
 # Vec3 Operations
 # ============================================================================
 
+/// Stores `(x, y, z)` into Vec3 buffer `o`.
 @no_alloc
 fn v3_set(o: i64, x: f64, y: f64, z: f64) {
     wr(o, 0, x); wr(o, 1, y); wr(o, 2, z)
 }
 
+/// Copies Vec3 `a` into `o`.
 @no_alloc
 fn v3_copy(o: i64, a: i64) {
     wr(o, 0, rd(a, 0)); wr(o, 1, rd(a, 1)); wr(o, 2, rd(a, 2))
 }
 
+/// Computes `o = a + b` for Vec3 buffers.
 @no_alloc
 fn v3_add(o: i64, a: i64, b: i64) {
     wr(o, 0, rd(a, 0) + rd(b, 0))
@@ -130,6 +148,7 @@ fn v3_add(o: i64, a: i64, b: i64) {
     wr(o, 2, rd(a, 2) + rd(b, 2))
 }
 
+/// Computes `o = a - b` for Vec3 buffers.
 @no_alloc
 fn v3_sub(o: i64, a: i64, b: i64) {
     wr(o, 0, rd(a, 0) - rd(b, 0))
@@ -137,6 +156,7 @@ fn v3_sub(o: i64, a: i64, b: i64) {
     wr(o, 2, rd(a, 2) - rd(b, 2))
 }
 
+/// Computes `o = a * s` for Vec3 buffer `a` and scalar `s`.
 @no_alloc
 fn v3_scale(o: i64, a: i64, s: f64) {
     wr(o, 0, rd(a, 0) * s)
@@ -144,11 +164,13 @@ fn v3_scale(o: i64, a: i64, s: f64) {
     wr(o, 2, rd(a, 2) * s)
 }
 
+/// Dot product `a . b` of two Vec3 buffers.
 @no_alloc
 fn v3_dot(a: i64, b: i64) -> f64 {
     return rd(a, 0) * rd(b, 0) + rd(a, 1) * rd(b, 1) + rd(a, 2) * rd(b, 2)
 }
 
+/// 3D cross product `o = a x b` (aliasing-safe).
 @no_alloc
 fn v3_cross(o: i64, a: i64, b: i64) {
     ax = rd(a, 0); ay = rd(a, 1); az = rd(a, 2)
@@ -158,12 +180,15 @@ fn v3_cross(o: i64, a: i64, b: i64) {
     wr(o, 2, ax * by - ay * bx)
 }
 
+/// Squared Euclidean length of Vec3 `a`.
 @no_alloc
 fn v3_len_sq(a: i64) -> f64 = v3_dot(a, a)
 
+/// Euclidean length of Vec3 `a`.
 @no_alloc
 fn v3_len(a: i64) -> f64 = math.sqrt(v3_len_sq(a))
 
+/// Euclidean distance between Vec3 `a` and `b`.
 @no_alloc
 fn v3_dist(a: i64, b: i64) -> f64 {
     dx = rd(a, 0) - rd(b, 0)
@@ -172,6 +197,7 @@ fn v3_dist(a: i64, b: i64) -> f64 {
     return math.sqrt(dx * dx + dy * dy + dz * dz)
 }
 
+/// Stores normalized Vec3 `a` into `o` (zero if degenerate).
 @no_alloc
 fn v3_norm(o: i64, a: i64) {
     ln = v3_len(a)
@@ -182,6 +208,7 @@ fn v3_norm(o: i64, a: i64) {
     wr(o, 2, rd(a, 2) * inv)
 }
 
+/// Linearly interpolates `a` toward `b` by `t` into Vec3 `o`.
 @no_alloc
 fn v3_lerp(o: i64, a: i64, b: i64, t: f64) {
     wr(o, 0, rd(a, 0) + (rd(b, 0) - rd(a, 0)) * t)
@@ -215,6 +242,7 @@ fn v3_refract(o: i64, v: i64, n: i64, eta: f64) -> i64 {
     return 1
 }
 
+/// Angle in radians in `[0, pi]` between Vec3 `a` and `b`.
 @no_alloc
 fn v3_angle(a: i64, b: i64) -> f64 {
     denom = v3_len(a) * v3_len(b)
@@ -229,11 +257,13 @@ fn v3_angle(a: i64, b: i64) -> f64 {
 # Quaternions [x, y, z, w]
 # ============================================================================
 
+/// Writes identity quaternion `(0, 0, 0, 1)` into `o`.
 @no_alloc
 fn q_identity(o: i64) {
     wr(o, 0, 0.0); wr(o, 1, 0.0); wr(o, 2, 0.0); wr(o, 3, 1.0)
 }
 
+/// Normalizes quaternion `q` into `o`.
 @no_alloc
 fn q_norm(o: i64, q: i64) {
     l2 = rd(q, 0) * rd(q, 0) + rd(q, 1) * rd(q, 1) + rd(q, 2) * rd(q, 2) + rd(q, 3) * rd(q, 3)
@@ -243,11 +273,13 @@ fn q_norm(o: i64, q: i64) {
     for i in 0..4 { wr(o, i, rd(q, i) * inv) }
 }
 
+/// Stores conjugate `(-x, -y, -z, w)` of quaternion `q` into `o`.
 @no_alloc
 fn q_conj(o: i64, q: i64) {
     wr(o, 0, -rd(q, 0)); wr(o, 1, -rd(q, 1)); wr(o, 2, -rd(q, 2)); wr(o, 3, rd(q, 3))
 }
 
+/// Builds unit quaternion from `axis` Vec3 and angle `rad`.
 @no_alloc
 fn q_from_axis_angle(o: i64, axis: i64, rad: f64) {
     ln = v3_len(axis)
@@ -260,6 +292,7 @@ fn q_from_axis_angle(o: i64, axis: i64, rad: f64) {
     wr(o, 3, math.cos(half))
 }
 
+/// Hamilton product `o = a * b` (aliasing-safe).
 @no_alloc
 fn q_mul(o: i64, a: i64, b: i64) {
     ax = rd(a, 0); ay = rd(a, 1); az = rd(a, 2); aw = rd(a, 3)
@@ -270,6 +303,7 @@ fn q_mul(o: i64, a: i64, b: i64) {
     wr(o, 3, aw * bw - ax * bx - ay * by - az * bz)
 }
 
+/// Rotates Vec3 `v` by unit quaternion `q` into `o`.
 @no_alloc
 fn q_rotate_v3(o: i64, q: i64, v: i64) {
     qx = rd(q, 0); qy = rd(q, 1); qz = rd(q, 2); qw = rd(q, 3)
@@ -283,6 +317,7 @@ fn q_rotate_v3(o: i64, q: i64, v: i64) {
     wr(o, 2, vz + qw * tz + (qx * ty - qy * tx))
 }
 
+/// Spherical linear interpolation between quaternions `a` and `b` by `t`.
 @no_alloc
 fn q_slerp(o: i64, a: i64, b: i64, t: f64) {
     dot = rd(a, 0) * rd(b, 0) + rd(a, 1) * rd(b, 1) + rd(a, 2) * rd(b, 2) + rd(a, 3) * rd(b, 3)
@@ -305,11 +340,13 @@ fn q_slerp(o: i64, a: i64, b: i64, t: f64) {
 # Mat4 Column-Major Operations (OpenGL / Vulkan ready)
 # ============================================================================
 
+/// Zero-fills column-major Mat4 `o` (16 f64s).
 @no_alloc
 fn m4_zero(o: i64) {
     for i in 0..16 { wr(o, i, 0.0) }
 }
 
+/// Writes 4x4 identity matrix into Mat4 `o`.
 @no_alloc
 fn m4_identity(o: i64) {
     m4_zero(o)
@@ -319,6 +356,7 @@ fn m4_identity(o: i64) {
     _m_wr(o, 3, 3, 1.0)
 }
 
+/// Column-major matrix product `o = a * b` (aliasing-safe).
 @no_alloc
 fn m4_mul(o: i64, a: i64, b: i64) {
     buf _mt[128]
@@ -334,6 +372,7 @@ fn m4_mul(o: i64, a: i64, b: i64) {
     for i in 0..16 { wr(o, i, rd(_mt.ptr, i)) }
 }
 
+/// Stores transpose of Mat4 `a` into `o` (aliasing-safe).
 @no_alloc
 fn m4_transpose(o: i64, a: i64) {
     buf _tr[128]
@@ -345,6 +384,7 @@ fn m4_transpose(o: i64, a: i64) {
     for i in 0..16 { wr(o, i, rd(_tr.ptr, i)) }
 }
 
+/// Builds translation Mat4 `(x, y, z)` in `o`.
 @no_alloc
 fn m4_translate(o: i64, x: f64, y: f64, z: f64) {
     m4_identity(o)
@@ -353,6 +393,7 @@ fn m4_translate(o: i64, x: f64, y: f64, z: f64) {
     _m_wr(o, 3, 2, z)
 }
 
+/// Builds diagonal scale Mat4 `(x, y, z)` in `o`.
 @no_alloc
 fn m4_scale(o: i64, x: f64, y: f64, z: f64) {
     m4_zero(o)
@@ -362,6 +403,7 @@ fn m4_scale(o: i64, x: f64, y: f64, z: f64) {
     _m_wr(o, 3, 3, 1.0)
 }
 
+/// Builds X-axis rotation Mat4 by `rad` radians.
 @no_alloc
 fn m4_rotate_x(o: i64, rad: f64) {
     c = math.cos(rad); s = math.sin(rad)
@@ -370,6 +412,7 @@ fn m4_rotate_x(o: i64, rad: f64) {
     _m_wr(o, 1, 2, s); _m_wr(o, 2, 2, c)
 }
 
+/// Builds Y-axis rotation Mat4 by `rad` radians.
 @no_alloc
 fn m4_rotate_y(o: i64, rad: f64) {
     c = math.cos(rad); s = math.sin(rad)
@@ -378,6 +421,7 @@ fn m4_rotate_y(o: i64, rad: f64) {
     _m_wr(o, 0, 2, -s); _m_wr(o, 2, 2, c)
 }
 
+/// Builds Z-axis rotation Mat4 by `rad` radians.
 @no_alloc
 fn m4_rotate_z(o: i64, rad: f64) {
     c = math.cos(rad); s = math.sin(rad)
@@ -386,6 +430,7 @@ fn m4_rotate_z(o: i64, rad: f64) {
     _m_wr(o, 0, 1, s); _m_wr(o, 1, 1, c)
 }
 
+/// Converts unit quaternion `q` into rotation Mat4 `o`.
 @no_alloc
 fn m4_from_quat(o: i64, q: i64) {
     x = rd(q, 0); y = rd(q, 1); z = rd(q, 2); w = rd(q, 3)
@@ -404,6 +449,7 @@ fn m4_from_quat(o: i64, q: i64) {
     _m_wr(o, 2, 2, 1.0 - 2.0 * (xx + yy))
 }
 
+/// Builds right-handed perspective projection Mat4 (`fovy_rad`, `aspect`, `near`, `far`).
 @no_alloc
 fn m4_perspective(o: i64, fovy_rad: f64, aspect: f64, near: f64, far: f64) {
     f = 1.0 / math.tan(fovy_rad * 0.5)
@@ -415,6 +461,7 @@ fn m4_perspective(o: i64, fovy_rad: f64, aspect: f64, near: f64, far: f64) {
     _m_wr(o, 3, 2, (2.0 * far * near) / (near - far))
 }
 
+/// Builds orthographic projection Mat4.
 @no_alloc
 fn m4_ortho(o: i64, left: f64, right: f64, bottom: f64, top: f64, near: f64, far: f64) {
     m4_zero(o)
@@ -427,6 +474,7 @@ fn m4_ortho(o: i64, left: f64, right: f64, bottom: f64, top: f64, near: f64, far
     _m_wr(o, 3, 3, 1.0)
 }
 
+/// Builds right-handed view Mat4 looking from `eye` toward `target` with `up`.
 @no_alloc
 fn m4_look_at(o: i64, eye: i64, target: i64, up: i64) {
     buf _f[24]
@@ -444,6 +492,7 @@ fn m4_look_at(o: i64, eye: i64, target: i64, up: i64) {
     _m_wr(o, 3, 2, v3_dot(_f.ptr, eye))
 }
 
+/// Transforms 3D point `p` by Mat4 `m` with perspective divide into `o`.
 @no_alloc
 fn m4_mul_point(o: i64, m: i64, p: i64) {
     x = rd(p, 0); y = rd(p, 1); z = rd(p, 2)
@@ -458,6 +507,7 @@ fn m4_mul_point(o: i64, m: i64, p: i64) {
     wr(o, 0, rx); wr(o, 1, ry); wr(o, 2, rz)
 }
 
+/// Transforms 3D direction `v` by upper 3x3 of Mat4 `m` into `o`.
 @no_alloc
 fn m4_mul_dir(o: i64, m: i64, v: i64) {
     x = rd(v, 0); y = rd(v, 1); z = rd(v, 2)
@@ -592,6 +642,7 @@ fn ray_triangle_hit(orig: i64, dir: i64, v0: i64, v1: i64, v2: i64) -> f64 {
     return -1.0
 }
 
+/// Constructs unit-normal plane `[nx, ny, nz, d]` from 3 points `a, b, c`.
 @no_alloc
 fn plane_from_points(o: i64, a: i64, b: i64, c: i64) {
     buf _ab[24]
@@ -607,6 +658,7 @@ fn plane_from_points(o: i64, a: i64, b: i64, c: i64) {
     wr(o, 3, -v3_dot(_n.ptr, a))
 }
 
+/// Signed distance `n . p + d` from point `p` to plane `pl`.
 @no_alloc
 fn plane_dist(pl: i64, p: i64) -> f64 {
     return rd(pl, 0) * rd(p, 0) + rd(pl, 1) * rd(p, 1) + rd(pl, 2) * rd(p, 2) + rd(pl, 3)

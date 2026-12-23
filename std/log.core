@@ -185,7 +185,7 @@ fn _is_stderr(ptr: i64, n: i64) -> i64 {
     return 1
 }
 
-@no_alloc
+@target(linux) @no_alloc
 fn _attach_ring_ptr(path_ptr: i64, path_len: i64, ring_bytes: i64) -> i64 {
     _copy_path_cstr(path_ptr, path_len)
     slots = _round_slots(ring_bytes)
@@ -222,12 +222,12 @@ fn _attach_ring_ptr(path_ptr: i64, path_len: i64, ring_bytes: i64) -> i64 {
     return 0
 }
 
-@no_alloc
+@target(linux) @no_alloc
 fn attach_ring(path: []u8, ring_bytes: i64) -> i64 {
     return _attach_ring_ptr(sys.slice_ptr(path), path.len, ring_bytes)
 }
 
-@no_alloc
+@target(linux) @no_alloc
 fn _attach_unix_ptr(path_ptr: i64, path_len: i64) -> i64 {
     up = path_ptr + 5
     ul = path_len - 5
@@ -251,7 +251,7 @@ fn _attach_unix_ptr(path_ptr: i64, path_len: i64) -> i64 {
 
 /// Compile-time entrypoint emitted by `stratac` when `--log-*` flags are supplied
 /// and the program imports `std.log` (0 bytes emitted otherwise).
-@no_alloc
+@target(linux) @no_alloc
 fn _log_cfg_apply(path_ptr: i64, path_len: i64, level: i64, cmd_level: i64, fmt: i64, ring_bytes: i64) -> i64 {
     g_log_level = level
     if cmd_level >= 0 {
@@ -308,7 +308,7 @@ fn _log_cfg_apply(path_ptr: i64, path_len: i64, level: i64, cmd_level: i64, fmt:
     return 0
 }
 
-@no_alloc
+@target(linux) @no_alloc
 fn clear() -> i64 {
     mp = _log_mtx_ptr()
     sync.mutex_lock(mp)
@@ -482,7 +482,7 @@ fn _write_record(rp: i64, ts: i64, lvl: i64, has_val: i64, val: i64, msg_ptr: i6
     _copy_msg_8b(rp + 40, msg_ptr, ml)
 }
 
-@no_alloc
+@target(linux) @no_alloc
 fn _emit(lvl: i64, msg: []u8, has_val: i64, val: i64) -> i64 {
     want_log = 0
     if lvl >= g_log_level and g_log_level < 4 { want_log = 1 }
@@ -552,7 +552,7 @@ fn _emit(lvl: i64, msg: []u8, has_val: i64, val: i64) -> i64 {
     return 1
 }
 
-@no_alloc
+@target(linux) @no_alloc
 fn _emit_ring_slot(fd: i64, base: i64, slot: i64) {
     rp = base + slot * 128
     ts = atomic.load(rp)
@@ -565,7 +565,7 @@ fn _emit_ring_slot(fd: i64, base: i64, slot: i64) {
     sys.write(fd, _log_out_ptr(), g_log_opos)
 }
 
-@no_alloc
+@target(linux) @no_alloc
 fn dump(fd: i64) -> i64 {
     mp = _log_mtx_ptr()
     sync.mutex_lock(mp)
@@ -600,32 +600,32 @@ fn dump(fd: i64) -> i64 {
     return cnt
 }
 
-@no_alloc
+@target(linux) @no_alloc
 fn debug(msg: []u8) -> i64 = _emit(0, msg, 0, 0)
 
-@no_alloc
+@target(linux) @no_alloc
 fn info(msg: []u8) -> i64 = _emit(1, msg, 0, 0)
 
-@no_alloc
+@target(linux) @no_alloc
 fn warn(msg: []u8) -> i64 = _emit(2, msg, 0, 0)
 
-@no_alloc
+@target(linux) @no_alloc
 fn error(msg: []u8) -> i64 = _emit(3, msg, 0, 0)
 
-@no_alloc
+@target(linux) @no_alloc
 fn debug_i64(label: []u8, val: i64) -> i64 = _emit(0, label, 1, val)
 
-@no_alloc
+@target(linux) @no_alloc
 fn info_i64(label: []u8, val: i64) -> i64 = _emit(1, label, 1, val)
 
-@no_alloc
+@target(linux) @no_alloc
 fn warn_i64(label: []u8, val: i64) -> i64 = _emit(2, label, 1, val)
 
-@no_alloc
+@target(linux) @no_alloc
 fn error_i64(label: []u8, val: i64) -> i64 = _emit(3, label, 1, val)
 
 /// Begins silent flight-recorder capture for a test block.
-@no_alloc
+@target(linux) @no_alloc
 fn test_begin() -> i64 {
     clear()
     g_log_level = 0
@@ -637,7 +637,7 @@ fn test_begin() -> i64 {
 }
 
 /// Ends test capture; dumps buffered chronological logs (JSONL by default) to stderr only when `passed == 0`.
-@no_alloc
+@target(linux) @no_alloc
 fn test_end(passed: i64) -> i64 {
     if passed == 0 and g_log_cnt > 0 {
         g_log_opos = 0
