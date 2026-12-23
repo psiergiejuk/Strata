@@ -112,3 +112,4 @@ make repl
 | **AI Agents & JSON Protocol** | `./strata features`, `--json` schema, verified syntax rules, and procedural agent skill | [AGENTS.md](AGENTS.md) · [SKILL.md](skills/strata/SKILL.md) |
 | **Runnable Examples & Suite** | Verified `.core` demos (`core4/5_demo`, `tensor_bench`, `vulkan_bench`, `ui_notes_app`, `ipc_demo`) and 15-project benchmark/quality suite | [examples/](examples/) · [suite/](suite/) |
 | **Roadmap & History** | Completed milestones, open items, and round-by-round changelog | [docs/ROADMAP.md](docs/ROADMAP.md) · [CHANGELOG.md](CHANGELOG.md) |
+| **ESP32 (C99 / ESP-IDF / Arduino)** | Option B transpiler (`strata-esp32`), all 7 chip families, `std.esp32` HAL, host simulation, troubleshooting & fixes | [docs/ESP32.md](docs/ESP32.md) |

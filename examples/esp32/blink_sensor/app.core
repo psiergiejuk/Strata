@@ -1,0 +1,96 @@
+//! STRATA ESP32 Blink + Sensor + NVS + Wi-Fi Demo (`examples/esp32/blink_sensor/app.core`)
+//! Transpiles to ESP-IDF v5.x C99, Arduino-ESP32 `.ino`, or host simulation (`gcc`).
+//! Run on Linux host: ./scripts/esp32_build.sh host-test examples/esp32/blink_sensor/app.core esp32c3
+
+import std.esp32
+
+const LED_PIN = 8
+const ADC_PIN = 4
+const PWM_CH  = 0
+const BLINK_MS = 250
+
+struct SensorCfg {
+    threshold_mv: i64,
+    sample_count: i64
+}
+
+const MODE_IDLE = 0
+const MODE_NORMAL = 1
+const MODE_ALERT = 2
+
+var g_ticks: i64 = 0
+buf g_scratch[64]
+
+@no_alloc
+fn clamp_duty(mv: i64) -> i64 {
+    scaled = (mv * 255) / 3300
+    if scaled < 0 { return 0 }
+    if scaled > 255 { return 255 }
+    return scaled
+}
+
+@no_alloc
+fn classify(mv: i64, threshold_mv: i64) -> i64 {
+    if mv >= threshold_mv {
+        return MODE_ALERT
+    }
+    if mv > 500 {
+        return MODE_NORMAL
+    }
+    return MODE_IDLE
+}
+
+@no_alloc
+fn setup() {
+    esp32.gpio_mode(LED_PIN, esp32.OUTPUT())
+    esp32.pwm_init(PWM_CH, LED_PIN, 5000, 8)
+    esp32.adc_init(ADC_PIN)
+    esp32.nvs_init()
+    boots = esp32.nvs_get_i64("boots", 0) + 1
+    esp32.nvs_set_i64("boots", boots)
+    g_scratch[0] = boots & 255
+    esp32.log_info("STRATA ESP32 firmware started")
+    heap_free = esp32.free_heap()
+    print("boot={boots} heap={heap_free}")
+    cid = esp32.chip_id()
+    print("chip_id={cid}")
+    w = esp32.wifi_connect("demo-ap", "demo-pass", 5000)
+    print("wifi_up={w}")
+}
+
+@no_alloc
+fn sample_avg(n: i64) -> i64 {
+    defer esp32.wdt_reset()
+    acc = 0
+    for i in 0..n {
+        acc += esp32.adc_read_mv(ADC_PIN)
+    }
+    return acc / n
+}
+
+@no_alloc
+fn loop() {
+    cfg = SensorCfg(1500, 4)
+    mv = sample_avg(cfg.sample_count)
+    duty = clamp_duty(mv)
+    esp32.pwm_write(PWM_CH, duty)
+    st = classify(mv, cfg.threshold_mv)
+    match st {
+        0 => {
+            esp32.gpio_write(LED_PIN, esp32.LOW())
+        }
+        1 => {
+            esp32.gpio_write(LED_PIN, esp32.HIGH())
+        }
+        2 => {
+            esp32.gpio_write(LED_PIN, esp32.HIGH())
+            esp32.log_warn("ADC threshold exceeded")
+        }
+        _ => {
+            esp32.gpio_write(LED_PIN, esp32.LOW())
+        }
+    }
+    g_ticks += 1
+    print("tick={g_ticks} mv={mv} duty={duty} state={st}")
+    esp32.delay_ms(BLINK_MS)
+}
