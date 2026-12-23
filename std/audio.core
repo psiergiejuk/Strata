@@ -160,14 +160,14 @@ fn _cstr_path(path: []u8) -> i64 {
     return _aud_pbuf.ptr
 }
 
-@no_alloc
+@target(linux) @no_alloc
 fn _open_write(path: []u8) -> i64 {
     cp = _cstr_path(path)
     if cp == 0 { return -1 }
     return sys.open(cp, 577, 420)
 }
 
-@no_alloc
+@target(linux) @no_alloc
 fn _open_read_mmap(path: []u8, out_len_ptr: i64) -> i64 {
     cp = _cstr_path(path)
     if cp == 0 { return 0 }
@@ -195,7 +195,7 @@ fn _open_read_mmap(path: []u8, out_len_ptr: i64) -> i64 {
 # Buffer lifecycle & sample accessors
 # ============================================================================
 
-@no_alloc
+@target(linux) @must_close @no_alloc
 fn create(nframes: i64, nch: i64, sr: i64) -> i64 {
     if nframes <= 0 or nch <= 0 or nch > 8 or sr <= 0 { return 0 }
     bytes = 64 + nframes * nch * 8
@@ -210,7 +210,7 @@ fn create(nframes: i64, nch: i64, sr: i64) -> i64 {
     return ptr
 }
 
-@no_alloc
+@target(linux) @no_alloc
 fn free_snd(snd: i64) {
     if snd == 0 { return }
     alloc = __mem_ld64(snd + 24)
@@ -250,7 +250,7 @@ fn set_s(snd: i64, frame: i64, ch: i64, val: f64) {
     _z = __mem_st64(samples_ptr(snd) + (frame * nc + ch) * 8, f64_bits(val))
 }
 
-@no_alloc
+@target(linux) @must_close @no_alloc
 fn clone(src: i64) -> i64 {
     nf = frames(src); nc = channels(src); sr = sample_rate(src)
     dst = create(nf, nc, sr)
@@ -265,7 +265,7 @@ fn clone(src: i64) -> i64 {
 # Codecs: WAV (8/16/24/32/f32/f64), AIFF (16-bit BE), RAW s16le
 # ============================================================================
 
-@no_alloc
+@target(linux) @no_alloc
 fn save_wav(snd: i64, path: []u8) -> i64 {
     nf = frames(snd); nc = channels(snd); sr = sample_rate(snd)
     if nf <= 0 or nc <= 0 { return -1 }
@@ -300,7 +300,7 @@ fn save_wav(snd: i64, path: []u8) -> i64 {
     return 0
 }
 
-@no_alloc
+@target(linux) @no_alloc
 fn save_wav24(snd: i64, path: []u8) -> i64 {
     nf = frames(snd); nc = channels(snd); sr = sample_rate(snd)
     if nf <= 0 or nc <= 0 { return -1 }
@@ -332,7 +332,7 @@ fn save_wav24(snd: i64, path: []u8) -> i64 {
     return 0
 }
 
-@no_alloc
+@target(linux) @no_alloc
 fn save_wav_f32(snd: i64, path: []u8) -> i64 {
     nf = frames(snd); nc = channels(snd); sr = sample_rate(snd)
     if nf <= 0 or nc <= 0 { return -1 }
@@ -363,7 +363,7 @@ fn save_wav_f32(snd: i64, path: []u8) -> i64 {
     return 0
 }
 
-@no_alloc
+@target(linux) @no_alloc
 fn save_aiff(snd: i64, path: []u8) -> i64 {
     nf = frames(snd); nc = channels(snd); sr = sample_rate(snd)
     if nf <= 0 or nc <= 0 { return -1 }
@@ -394,7 +394,7 @@ fn save_aiff(snd: i64, path: []u8) -> i64 {
     return 0
 }
 
-@no_alloc
+@target(linux) @no_alloc
 fn save_raw_s16(snd: i64, path: []u8) -> i64 {
     nf = frames(snd); nc = channels(snd)
     fd = _open_write(path)
@@ -413,7 +413,7 @@ fn save_raw_s16(snd: i64, path: []u8) -> i64 {
     return 0
 }
 
-@no_alloc
+@target(linux) @no_alloc
 fn _load_wav(mem: i64, flen: i64) -> i64 {
     if flen < 44 { return 0 }
     if _rd8(mem+8) != 87 or _rd8(mem+9) != 65 or _rd8(mem+10) != 86 or _rd8(mem+11) != 69 { return 0 }
@@ -465,7 +465,7 @@ fn _load_wav(mem: i64, flen: i64) -> i64 {
     return snd
 }
 
-@no_alloc
+@target(linux) @no_alloc
 fn _load_aiff(mem: i64, flen: i64) -> i64 {
     if flen < 54 { return 0 }
     nc = 0; nf = 0; bits = 0; sr = 0; doff = 0
@@ -496,7 +496,7 @@ fn _load_aiff(mem: i64, flen: i64) -> i64 {
     return snd
 }
 
-@no_alloc
+@target(linux) @must_close @no_alloc
 fn load(path: []u8) -> i64 {
     mem = _open_read_mmap(path, _aud_box.ptr)
     if mem == 0 { return 0 }
@@ -512,7 +512,7 @@ fn load(path: []u8) -> i64 {
     return snd
 }
 
-@no_alloc
+@target(linux) @must_close @no_alloc
 fn load_raw_s16(path: []u8, nch: i64, sr: i64) -> i64 {
     mem = _open_read_mmap(path, _aud_box.ptr)
     if mem == 0 { return 0 }
@@ -535,10 +535,10 @@ fn load_raw_s16(path: []u8, nch: i64, sr: i64) -> i64 {
 # Synthesis
 # ============================================================================
 
-@no_alloc
+@target(linux) @no_alloc
 fn gen_silence(nf: i64, nc: i64, sr: i64) -> i64 = create(nf, nc, sr)
 
-@no_alloc
+@target(linux) @no_alloc
 fn gen_sine(nf: i64, sr: i64, freq: f64, amp: f64) -> i64 {
     s = create(nf, 1, sr)
     if s == 0 { return 0 }
@@ -547,7 +547,7 @@ fn gen_sine(nf: i64, sr: i64, freq: f64, amp: f64) -> i64 {
     return s
 }
 
-@no_alloc
+@target(linux) @no_alloc
 fn gen_square(nf: i64, sr: i64, freq: f64, amp: f64) -> i64 {
     s = create(nf, 1, sr)
     if s == 0 { return 0 }
@@ -561,7 +561,7 @@ fn gen_square(nf: i64, sr: i64, freq: f64, amp: f64) -> i64 {
     return s
 }
 
-@no_alloc
+@target(linux) @no_alloc
 fn gen_saw(nf: i64, sr: i64, freq: f64, amp: f64) -> i64 {
     s = create(nf, 1, sr)
     if s == 0 { return 0 }
@@ -574,7 +574,7 @@ fn gen_saw(nf: i64, sr: i64, freq: f64, amp: f64) -> i64 {
     return s
 }
 
-@no_alloc
+@target(linux) @no_alloc
 fn gen_triangle(nf: i64, sr: i64, freq: f64, amp: f64) -> i64 {
     s = create(nf, 1, sr)
     if s == 0 { return 0 }
@@ -588,7 +588,7 @@ fn gen_triangle(nf: i64, sr: i64, freq: f64, amp: f64) -> i64 {
     return s
 }
 
-@no_alloc
+@target(linux) @no_alloc
 fn gen_noise(nf: i64, sr: i64, amp: f64, seed: i64) -> i64 {
     s = create(nf, 1, sr)
     if s == 0 { return 0 }
@@ -601,7 +601,7 @@ fn gen_noise(nf: i64, sr: i64, amp: f64, seed: i64) -> i64 {
     return s
 }
 
-@no_alloc
+@target(linux) @no_alloc
 fn gen_chirp(nf: i64, sr: i64, f0: f64, f1: f64, amp: f64) -> i64 {
     s = create(nf, 1, sr)
     if s == 0 { return 0 }
@@ -619,7 +619,7 @@ fn gen_chirp(nf: i64, sr: i64, f0: f64, f1: f64, amp: f64) -> i64 {
 # Channel, Editing, Envelope, Dynamics & Resampling
 # ============================================================================
 
-@no_alloc
+@target(linux) @no_alloc
 fn to_mono(src: i64) -> i64 {
     nf = frames(src); nc = channels(src); sr = sample_rate(src)
     dst = create(nf, 1, sr)
@@ -633,7 +633,7 @@ fn to_mono(src: i64) -> i64 {
     return dst
 }
 
-@no_alloc
+@target(linux) @no_alloc
 fn to_stereo(src: i64) -> i64 {
     nf = frames(src); nc = channels(src); sr = sample_rate(src)
     dst = create(nf, 2, sr)
@@ -648,7 +648,7 @@ fn to_stereo(src: i64) -> i64 {
     return dst
 }
 
-@no_alloc
+@target(linux) @no_alloc
 fn slice(src: i64, start_f: i64, cnt: i64) -> i64 {
     nf = frames(src); nc = channels(src); sr = sample_rate(src)
     if start_f < 0 { start_f = 0 }
@@ -662,7 +662,7 @@ fn slice(src: i64, start_f: i64, cnt: i64) -> i64 {
     return dst
 }
 
-@no_alloc
+@target(linux) @no_alloc
 fn concat(a: i64, b: i64) -> i64 {
     na = frames(a); nb = frames(b); nc = channels(a); sr = sample_rate(a)
     dst = create(na + nb, nc, sr)
@@ -672,7 +672,7 @@ fn concat(a: i64, b: i64) -> i64 {
     return dst
 }
 
-@no_alloc
+@target(linux) @no_alloc
 fn reverse(src: i64) -> i64 {
     nf = frames(src); nc = channels(src); sr = sample_rate(src)
     dst = create(nf, nc, sr)
@@ -695,7 +695,7 @@ fn gain_lin(snd: i64, factor: f64) {
 @no_alloc
 fn gain_db(snd: i64, db: f64) { gain_lin(snd, _db_to_lin(db)) }
 
-@no_alloc
+@target(linux) @no_alloc
 fn pan(src: i64, pos: f64) -> i64 {
     p = _clamp_f(pos, -1.0, 1.0)
     ang = (p + 1.0) * 0.25 * math.pi()
@@ -765,7 +765,7 @@ fn normalize(snd: i64, target: f64) {
     if pk > 1e-12 { gain_lin(snd, target / pk) }
 }
 
-@no_alloc
+@target(linux) @no_alloc
 fn mix(a: i64, b: i64, ga: f64, gb: f64) -> i64 {
     na = frames(a); nb = frames(b)
     nf = if na > nb { na } else { nb }
@@ -794,7 +794,7 @@ fn dc_remove(snd: i64) {
     }
 }
 
-@no_alloc
+@target(linux) @no_alloc
 fn trim_silence(src: i64, thr: f64) -> i64 {
     nf = frames(src); nc = channels(src)
     s0 = 0
@@ -815,7 +815,7 @@ fn trim_silence(src: i64, thr: f64) -> i64 {
     return slice(src, s0, s1 - s0 + 1)
 }
 
-@no_alloc
+@target(linux) @no_alloc
 fn resample_linear(src: i64, new_sr: i64) -> i64 {
     nf = frames(src); nc = channels(src); sr = sample_rate(src)
     if nf <= 1 or new_sr <= 0 { return 0 }
@@ -838,7 +838,7 @@ fn resample_linear(src: i64, new_sr: i64) -> i64 {
     return dst
 }
 
-@no_alloc
+@target(linux) @no_alloc
 fn resample_cubic(src: i64, new_sr: i64) -> i64 {
     nf = frames(src); nc = channels(src); sr = sample_rate(src)
     if nf <= 1 or new_sr <= 0 { return 0 }
@@ -871,7 +871,7 @@ fn resample_cubic(src: i64, new_sr: i64) -> i64 {
 # Filters (RBJ Audio EQ Biquads + 1-Pole)
 # ============================================================================
 
-@no_alloc
+@target(linux) @no_alloc
 fn biquad(src: i64, b0: f64, b1: f64, b2: f64, a1: f64, a2: f64) -> i64 {
     nf = frames(src); nc = channels(src); sr = sample_rate(src)
     dst = create(nf, nc, sr)
@@ -888,7 +888,7 @@ fn biquad(src: i64, b0: f64, b1: f64, b2: f64, a1: f64, a2: f64) -> i64 {
     return dst
 }
 
-@no_alloc
+@target(linux) @no_alloc
 fn lowpass(src: i64, cutoff: f64, q: f64) -> i64 {
     w0 = math.tau() * cutoff / f64(sample_rate(src))
     cs = math.cos(w0); al = math.sin(w0) / (2.0 * q)
@@ -896,7 +896,7 @@ fn lowpass(src: i64, cutoff: f64, q: f64) -> i64 {
     return biquad(src, ((1.0 - cs) * 0.5) / a0, (1.0 - cs) / a0, ((1.0 - cs) * 0.5) / a0, (-2.0 * cs) / a0, (1.0 - al) / a0)
 }
 
-@no_alloc
+@target(linux) @no_alloc
 fn highpass(src: i64, cutoff: f64, q: f64) -> i64 {
     w0 = math.tau() * cutoff / f64(sample_rate(src))
     cs = math.cos(w0); al = math.sin(w0) / (2.0 * q)
@@ -904,7 +904,7 @@ fn highpass(src: i64, cutoff: f64, q: f64) -> i64 {
     return biquad(src, ((1.0 + cs) * 0.5) / a0, (-(1.0 + cs)) / a0, ((1.0 + cs) * 0.5) / a0, (-2.0 * cs) / a0, (1.0 - al) / a0)
 }
 
-@no_alloc
+@target(linux) @no_alloc
 fn bandpass(src: i64, center: f64, q: f64) -> i64 {
     w0 = math.tau() * center / f64(sample_rate(src))
     cs = math.cos(w0); al = math.sin(w0) / (2.0 * q)
@@ -912,7 +912,7 @@ fn bandpass(src: i64, center: f64, q: f64) -> i64 {
     return biquad(src, al / a0, 0.0, (-al) / a0, (-2.0 * cs) / a0, (1.0 - al) / a0)
 }
 
-@no_alloc
+@target(linux) @no_alloc
 fn notch(src: i64, center: f64, q: f64) -> i64 {
     w0 = math.tau() * center / f64(sample_rate(src))
     cs = math.cos(w0); al = math.sin(w0) / (2.0 * q)
@@ -920,7 +920,7 @@ fn notch(src: i64, center: f64, q: f64) -> i64 {
     return biquad(src, 1.0 / a0, (-2.0 * cs) / a0, 1.0 / a0, (-2.0 * cs) / a0, (1.0 - al) / a0)
 }
 
-@no_alloc
+@target(linux) @no_alloc
 fn peaking_eq(src: i64, freq: f64, q: f64, gdb: f64) -> i64 {
     aa = math.fpow(10.0, gdb / 40.0)
     w0 = math.tau() * freq / f64(sample_rate(src))
@@ -929,7 +929,7 @@ fn peaking_eq(src: i64, freq: f64, q: f64, gdb: f64) -> i64 {
     return biquad(src, (1.0 + al * aa) / a0, (-2.0 * cs) / a0, (1.0 - al * aa) / a0, (-2.0 * cs) / a0, (1.0 - al / aa) / a0)
 }
 
-@no_alloc
+@target(linux) @no_alloc
 fn low_shelf(src: i64, freq: f64, gdb: f64) -> i64 {
     aa = math.fpow(10.0, gdb / 40.0)
     w0 = math.tau() * freq / f64(sample_rate(src))
@@ -943,7 +943,7 @@ fn low_shelf(src: i64, freq: f64, gdb: f64) -> i64 {
     return biquad(src, b0, b1, b2, a1, a2)
 }
 
-@no_alloc
+@target(linux) @no_alloc
 fn high_shelf(src: i64, freq: f64, gdb: f64) -> i64 {
     aa = math.fpow(10.0, gdb / 40.0)
     w0 = math.tau() * freq / f64(sample_rate(src))
@@ -957,7 +957,7 @@ fn high_shelf(src: i64, freq: f64, gdb: f64) -> i64 {
     return biquad(src, b0, b1, b2, a1, a2)
 }
 
-@no_alloc
+@target(linux) @no_alloc
 fn one_pole_lp(src: i64, cutoff: f64) -> i64 {
     nf = frames(src); nc = channels(src); sr = sample_rate(src)
     dst = create(nf, nc, sr)
@@ -977,7 +977,7 @@ fn one_pole_lp(src: i64, cutoff: f64) -> i64 {
 # Effects (echo, reverb, soft_clip, bitcrush, compressor, limiter, gate)
 # ============================================================================
 
-@no_alloc
+@target(linux) @no_alloc
 fn echo(src: i64, delay_ms: f64, feedback: f64, wet: f64) -> i64 {
     nf = frames(src); nc = channels(src); sr = sample_rate(src)
     d = i64(delay_ms * f64(sr) / 1000.0)
@@ -994,7 +994,7 @@ fn echo(src: i64, delay_ms: f64, feedback: f64, wet: f64) -> i64 {
     return dst
 }
 
-@no_alloc
+@target(linux) @no_alloc
 fn _comb_add(src: i64, dst: i64, d_len: i64, fb: f64, damp: f64, gain: f64) {
     nf = frames(src)
     msz = ((d_len * 8 + 4095) >> 12) << 12
@@ -1011,7 +1011,7 @@ fn _comb_add(src: i64, dst: i64, d_len: i64, fb: f64, damp: f64, gain: f64) {
     _zu = sys.munmap(bufp, msz)
 }
 
-@no_alloc
+@target(linux) @no_alloc
 fn reverb_simple(src: i64, room: f64, damp: f64, wet: f64) -> i64 {
     nf = frames(src); sr = sample_rate(src)
     mono = if channels(src) == 1 { clone(src) } else { to_mono(src) }
@@ -1186,7 +1186,7 @@ fn window_blackman(out_ptr: i64, n: i64) {
     }
 }
 
-@no_alloc
+@target(linux) @no_alloc
 fn convolve_1d(sig: i64, ir: i64) -> i64 {
     ns = frames(sig); nir = frames(ir); sr = sample_rate(sig)
     nout = ns + nir - 1
@@ -1227,7 +1227,7 @@ fn zcr(snd: i64) -> f64 {
     return f64(cross) / f64(nf - 1)
 }
 
-@no_alloc
+@target(linux) @no_alloc
 fn spectral_centroid(snd: i64, fft_n: i64) -> f64 {
     sr = sample_rate(snd); nf = frames(snd)
     msz = ((fft_n * 16 + 4095) >> 12) << 12

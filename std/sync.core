@@ -25,7 +25,7 @@ fn mutex_try_lock(addr: i64) -> i64 {
     return 0
 }
 
-@no_alloc
+@target(linux) @no_alloc
 fn mutex_lock(addr: i64) -> i64 {
     c = atomic.cas(addr, 0, 1)
     if c == 0 { return 0 }
@@ -39,7 +39,7 @@ fn mutex_lock(addr: i64) -> i64 {
     return 0
 }
 
-@no_alloc
+@target(linux) @no_alloc
 fn mutex_unlock(addr: i64) -> i64 {
     if atomic.add(addr, -1) != 1 {
         atomic.store(addr, 0)
@@ -65,7 +65,7 @@ fn once_is_done(addr: i64) -> i64 {
 }
 
 /// Returns 1 for the single caller elected to run initialization; others block until `once_done` and get 0.
-@no_alloc
+@target(linux) @no_alloc
 fn once_begin(addr: i64) -> i64 {
     loop 1 == 1 {
         st = atomic.load(addr)
@@ -80,7 +80,7 @@ fn once_begin(addr: i64) -> i64 {
     return 0
 }
 
-@no_alloc
+@target(linux) @no_alloc
 fn once_done(addr: i64) -> i64 {
     atomic.store(addr, 2)
     sys.futex(addr, 129, 2147483647, 0)
@@ -102,7 +102,7 @@ fn wg_add(addr: i64, delta: i64) -> i64 {
     return atomic.add(addr, delta) + delta
 }
 
-@no_alloc
+@target(linux) @no_alloc
 fn wg_done(addr: i64) -> i64 {
     prev = atomic.add(addr, -1)
     if prev == 1 {
@@ -111,7 +111,7 @@ fn wg_done(addr: i64) -> i64 {
     return prev - 1
 }
 
-@no_alloc
+@target(linux) @no_alloc
 fn wg_wait(addr: i64) -> i64 {
     loop 1 == 1 {
         v = atomic.load(addr)
@@ -139,7 +139,7 @@ fn rw_try_read_lock(addr: i64) -> i64 {
     return 0
 }
 
-@no_alloc
+@target(linux) @no_alloc
 fn rw_read_lock(addr: i64) -> i64 {
     loop 1 == 1 {
         v = atomic.load(addr)
@@ -153,7 +153,7 @@ fn rw_read_lock(addr: i64) -> i64 {
     return 0
 }
 
-@no_alloc
+@target(linux) @no_alloc
 fn rw_read_unlock(addr: i64) -> i64 {
     prev = atomic.add(addr, -1)
     if prev == 1 {
@@ -168,7 +168,7 @@ fn rw_try_write_lock(addr: i64) -> i64 {
     return 0
 }
 
-@no_alloc
+@target(linux) @no_alloc
 fn rw_write_lock(addr: i64) -> i64 {
     loop 1 == 1 {
         v = atomic.load(addr)
@@ -182,7 +182,7 @@ fn rw_write_lock(addr: i64) -> i64 {
     return 0
 }
 
-@no_alloc
+@target(linux) @no_alloc
 fn rw_write_unlock(addr: i64) -> i64 {
     atomic.store(addr, 0)
     sys.futex(addr, 129, 2147483647, 0)
@@ -207,7 +207,7 @@ fn sem_try_acquire(addr: i64) -> i64 {
     return 0
 }
 
-@no_alloc
+@target(linux) @no_alloc
 fn sem_acquire(addr: i64) -> i64 {
     loop 1 == 1 {
         v = atomic.load(addr)
@@ -221,7 +221,7 @@ fn sem_acquire(addr: i64) -> i64 {
     return 0
 }
 
-@no_alloc
+@target(linux) @no_alloc
 fn sem_release(addr: i64) -> i64 {
     atomic.add(addr, 1)
     sys.futex(addr, 129, 1, 0)
@@ -238,7 +238,7 @@ fn cond_init(addr: i64) -> i64 {
     return 0
 }
 
-@no_alloc
+@target(linux) @no_alloc
 fn cond_wait(cond_addr: i64, mtx_addr: i64) -> i64 {
     seq = atomic.load(cond_addr)
     mutex_unlock(mtx_addr)
@@ -247,14 +247,14 @@ fn cond_wait(cond_addr: i64, mtx_addr: i64) -> i64 {
     return 0
 }
 
-@no_alloc
+@target(linux) @no_alloc
 fn cond_signal(cond_addr: i64) -> i64 {
     atomic.add(cond_addr, 1)
     sys.futex(cond_addr, 129, 1, 0)
     return 0
 }
 
-@no_alloc
+@target(linux) @no_alloc
 fn cond_broadcast(cond_addr: i64) -> i64 {
     atomic.add(cond_addr, 1)
     sys.futex(cond_addr, 129, 2147483647, 0)
@@ -275,7 +275,7 @@ fn barrier_init(addr: i64, parties: i64) -> i64 {
 }
 
 /// Returns 1 for the last arriving thread of the generation, 0 for all others.
-@no_alloc
+@target(linux) @no_alloc
 fn barrier_wait(addr: i64) -> i64 {
     parties = atomic.load(addr)
     gen = atomic.load(addr + 8)

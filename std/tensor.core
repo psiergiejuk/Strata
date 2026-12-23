@@ -369,7 +369,7 @@ fn _f64_floor(x: f64) -> f64 {
     return fx
 }
 
-# Accurate exp(x) via base-2 range reduction + degree-7 minimax polynomial
+/// Accurate exp(x) via base-2 range reduction + degree-7 minimax polynomial
 fn m_exp(x: f64) -> f64 {
     if x > 700.0 { return f64_from_bits(0x7FEFFFFFFFFFFFFF) }
     if x < -700.0 { return 0.0 }
@@ -400,7 +400,7 @@ fn m_exp(x: f64) -> f64 {
     return p * pow2
 }
 
-# Accurate ln(x) for x > 0 via exponent extraction + atanh series
+/// Accurate ln(x) for x > 0 via exponent extraction + atanh series
 fn m_log(x: f64) -> f64 {
     if x <= 0.0 { return -700.0 }
     bits = f64_bits(x)
@@ -444,6 +444,7 @@ fn m_sigmoid(x: f64) -> f64 {
 
 # ---- Context & Arena Management ----
 
+@must_close
 fn ctx_new(cap_bytes: i64) -> i64 {
     a = arena.new(cap_bytes)
     if arena.is_valid(a) == 0 { return 0 }
@@ -465,8 +466,8 @@ fn ctx_new(cap_bytes: i64) -> i64 {
 fn has_avx2_fma() -> i64 { return _ctx_get(64) }
 fn has_avx512() -> i64 { return _ctx_get(72) }
 
-# Select SIMD tier safely (clamped by actual CPUID capabilities):
-#   0 = auto, 1 = scalar, 2 = force AVX2+FMA (disable AVX-512), 3 = force AVX-512
+/// Select SIMD tier safely (clamped by actual CPUID capabilities):
+///   0 = auto, 1 = scalar, 2 = force AVX2+FMA (disable AVX-512), 3 = force AVX-512
 fn set_simd_mode(mode: i64) -> i64 {
     hw_avx2 = __cpu_has_avx2_fma()
     hw_avx512 = __cpu_has_avx512()
@@ -773,7 +774,7 @@ fn reshape_2d(t: Tensor, r: i64, c: i64) -> Tensor {
     return hdr
 }
 
-# Zero-copy strided transpose view for 2D tensor
+/// Zero-copy strided transpose view for 2D tensor
 fn transpose_view_2d(t: Tensor) -> Tensor {
     hdr = arena.alloc_zeroed(_ctx_get(0), T_HDR_BYTES)
     _wr(hdr, T_OFF_MAGIC, T_MAGIC)
@@ -789,7 +790,7 @@ fn transpose_view_2d(t: Tensor) -> Tensor {
     return hdr
 }
 
-# Contiguous transpose copy (cache-blocked 16x16) for optimal GEMM NT
+/// Contiguous transpose copy (cache-blocked 16x16) for optimal GEMM NT
 fn transpose_copy_raw(dst: i64, src: i64, rows: i64, cols: i64) -> i64 {
     r0 = 0
     loop r0 < rows {
@@ -859,8 +860,8 @@ fn _fill_job(jptr: i64, c: i64, a: i64, b: i64, r0: i64, r1: i64, n: i64, k: i64
     return 0
 }
 
-# General row-major GEMM: C = op(A) @ B (mode=0) or C += op(A) @ B (mode=1)
-# trans_a=0: A is [M, K]; trans_a=1: A is [K, M] (zero-transpose TN backward!)
+/// General row-major GEMM: C = op(A) @ B (mode=0) or C += op(A) @ B (mode=1)
+/// trans_a=0: A is [M, K]; trans_a=1: A is [K, M] (zero-transpose TN backward!)
 fn gemm_raw(c_ptr: i64, a_ptr: i64, b_ptr: i64, m: i64, n: i64, k: i64, mode: i64, trans_a: i64) -> i64 {
     a_rs = k * 8
     a_ks = 8
@@ -1013,7 +1014,7 @@ fn tanh(a: Tensor) -> Tensor {
     return out
 }
 
-# Broadcast row bias: out[r, c] = x[r, c] + b[0, c]
+/// Broadcast row bias: out[r, c] = x[r, c] + b[0, c]
 fn add_bias(x: Tensor, b: Tensor) -> Tensor {
     m = _rd(x, T_OFF_S0)
     n = _rd(x, T_OFF_S1)
@@ -1031,7 +1032,7 @@ fn add_bias(x: Tensor, b: Tensor) -> Tensor {
     return out
 }
 
-# Fused Linear + Bias + ReLU: out = relu(x @ w + b) — zero intermediate tensors!
+/// Fused Linear + Bias + ReLU: out = relu(x @ w + b) — zero intermediate tensors!
 fn linear_relu_into(out: Tensor, x: Tensor, w: Tensor, b: Tensor) -> Tensor {
     m = _rd(x, T_OFF_S0)
     k = _rd(x, T_OFF_S1)
@@ -1125,7 +1126,7 @@ fn argmax(a: Tensor) -> i64 {
     return best_i
 }
 
-# Row-wise numerically stable softmax (bulk AVX-512 exp!)
+/// Row-wise numerically stable softmax (bulk AVX-512 exp!)
 fn softmax(a: Tensor) -> Tensor {
     m = _rd(a, T_OFF_S0)
     n = _rd(a, T_OFF_S1)
@@ -1172,7 +1173,7 @@ fn mse_loss(pred: Tensor, target: Tensor) -> Tensor {
     return out
 }
 
-# Fused Softmax + Cross-Entropy loss (one-hot/soft target [M, C], fused AVX-512 kernel!)
+/// Fused Softmax + Cross-Entropy loss (one-hot/soft target [M, C], fused AVX-512 kernel!)
 fn softmax_ce_loss(logits: Tensor, target: Tensor) -> Tensor {
     m = _rd(logits, T_OFF_S0)
     c = _rd(logits, T_OFF_S1)
@@ -1519,7 +1520,7 @@ fn sgd_step(param: Tensor, lr: f64) -> i64 {
     return 0
 }
 
-# Adam state: 16 bytes header (m_ptr, v_ptr) allocated in tensor arena
+/// Adam state: 16 bytes header (m_ptr, v_ptr) allocated in tensor arena
 fn adam_state_new(param: Tensor) -> AdamState {
     n = _rd(param, T_OFF_NUMEL)
     st = arena.alloc_zeroed(_ctx_get(0), 16)
@@ -2437,7 +2438,7 @@ fn _copy_f32_span(dst: i64, src: i64, count: i64) -> i64 {
     return 0
 }
 
-# Conv2D NCHW: x=[N, C_in, H, W], w=[C_out, C_in, KH, KW], b=[1, C_out] (or 0)
+/// Conv2D NCHW: x=[N, C_in, H, W], w=[C_out, C_in, KH, KW], b=[1, C_out] (or 0)
 fn conv2d_f32(x: TensorF32, w: TensorF32, b: TensorF32, stride_sz: i64, pad: i64) -> TensorF32 {
     bn = _rd(x, T_OFF_S0)
     ci = _rd(x, T_OFF_S1)
@@ -2620,7 +2621,7 @@ fn linear_f32(x: TensorF32, w: TensorF32, b: TensorF32) -> TensorF32 {
 
 # ---- Transformer Multi-Head Self-Attention & Pre-LN Block (f32 AVX-512) ----
 
-# x: [S, D], wq/wk/wv/wo: [D, D] -> returns [S, D]
+/// x: [S, D], wq/wk/wv/wo: [D, D] -> returns [S, D]
 fn multi_head_attention_f32(x: TensorF32, wq: TensorF32, wk: TensorF32, wv: TensorF32, wo: TensorF32, n_heads: i64, causal: i64) -> TensorF32 {
     seq = _rd(x, T_OFF_S0)
     dim = _rd(x, T_OFF_S1)
@@ -2670,10 +2671,10 @@ fn multi_head_attention_f32(x: TensorF32, wq: TensorF32, wk: TensorF32, wv: Tens
     return out
 }
 
-# Pre-LN Transformer Block:
-# weights_ptr points to 12 i64 tensor handles:
-#   [0]=ln1_g, [1]=ln1_b, [2]=wq, [3]=wk, [4]=wv, [5]=wo,
-#   [6]=ln2_g, [7]=ln2_b, [8]=w1, [9]=b1, [10]=w2, [11]=b2
+/// Pre-LN Transformer Block:
+/// weights_ptr points to 12 i64 tensor handles:
+///   [0]=ln1_g, [1]=ln1_b, [2]=wq, [3]=wk, [4]=wv, [5]=wo,
+///   [6]=ln2_g, [7]=ln2_b, [8]=w1, [9]=b1, [10]=w2, [11]=b2
 fn transformer_block_f32(x: TensorF32, weights_ptr: i64, n_heads: i64, causal: i64) -> TensorF32 {
     ln1_g = _rd(weights_ptr, 0)
     ln1_b = _rd(weights_ptr, 8)
