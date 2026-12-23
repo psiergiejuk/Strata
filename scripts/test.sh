@@ -286,34 +286,35 @@ check_e2e table_simd.core   24
 check_e2e table_soa.core    24
 check_e2e vars_complex.core  7
 
-echo "[14/22] strata test --all (91 files, X/Y tests passed, deduplicated union cov, 0 untested std, gui_test) + --full + @tag/@skip/--filter"
+echo "[14/22] strata test --all (92 files, X/Y tests passed, deduplicated union cov, 0 untested std, gui_test) + --full + @tag/@skip/--filter"
 COV_ALL_OUT="$(cd "$ROOT" && $CLEAN_ENV "$STRATA" test --coverage --all)"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "Summary: 91 passed, 0 failed (91 files, 244/244 tests passed, 3 skipped)"
+printf '%s\n' "$COV_ALL_OUT" | grep -q "Summary: 92 passed, 0 failed (92 files, 246/246 tests passed, 3 skipped)"
 printf '%s\n' "$COV_ALL_OUT" | grep -Eq "Coverage: [0-9]+/[0-9]+ lines \([789]"
 printf '%s\n' "$COV_ALL_OUT" | grep -Eq "Branches: [456]"
 printf '%s\n' "$COV_ALL_OUT" | grep -q "Untested std modules (0)"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "test_dev.core (306/969 lines 31.5%"
+printf '%s\n' "$COV_ALL_OUT" | grep -q "test_dev.core (306/1087 lines 28.1%"
 printf '%s\n' "$COV_ALL_OUT" | grep -q "test_math.core (579/645 lines 89.7%, 259/428 br 60.5%)"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "test_re.core (744/1074 lines 69.2%, 447/722 br 61.9%)"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "test_image.core (1039/1791 lines 58.0%, 323/972 br 33.2%)"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "test_audio.core (923/1476 lines 62.5%, 253/730 br 34.6%)"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "test_compress.core (365/845 lines 43.1%, 132/402 br 32.8%)"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "test_csv.core (267/1017 lines 26.2%, 152/686 br 22.1%)"
+printf '%s\n' "$COV_ALL_OUT" | grep -q "test_re.core (744/1189 lines 62.5%, 447/814 br 54.9%)"
+printf '%s\n' "$COV_ALL_OUT" | grep -q "test_image.core (944/2048 lines 46.0%, 326/1176 br 27.7%)"
+printf '%s\n' "$COV_ALL_OUT" | grep -q "test_audio.core (923/1479 lines 62.4%, 253/730 br 34.6%)"
+printf '%s\n' "$COV_ALL_OUT" | grep -q "test_compress.core (357/562 lines 63.5%, 132/318 br 41.5%)"
+printf '%s\n' "$COV_ALL_OUT" | grep -q "test_csv.core (276/1269 lines 21.7%, 152/852 br 17.8%)"
 printf '%s\n' "$COV_ALL_OUT" | grep -q "test_http.core (332/424 lines 78.3%, 166/274 br 60.5%)"
 printf '%s\n' "$COV_ALL_OUT" | grep -q "test_rand.core (332/911 lines 36.4%, 108/548 br 19.7%)"
 printf '%s\n' "$COV_ALL_OUT" | grep -q "test_vec.core (318/946 lines 33.6%, 77/496 br 15.5%)"
 printf '%s\n' "$COV_ALL_OUT" | grep -q "test_bits.core (144/215 lines 66.9%, 47/92 br 51.0%)"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "test_cli.core (309/624 lines 49.5%, 138/406 br 33.9%)"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "test_ini.core (251/540 lines 46.4%, 149/388 br 38.4%)"
+printf '%s\n' "$COV_ALL_OUT" | grep -q "test_cli.core (312/704 lines 44.3%, 138/442 br 31.2%)"
+printf '%s\n' "$COV_ALL_OUT" | grep -q "test_ini.core (260/620 lines 41.9%, 149/424 br 35.1%)"
 printf '%s\n' "$COV_ALL_OUT" | grep -q "test_sort.core (255/1162 lines 21.9%, 128/710 br 18.0%)"
 printf '%s\n' "$COV_ALL_OUT" | grep -q "test_uuid.core (235/1191 lines 19.7%, 47/630 br 7.4%)"
 printf '%s\n' "$COV_ALL_OUT" | grep -q "test_xml.core (219/311 lines 70.4%, 144/228 br 63.1%)"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "test_strata_common.core (162/808 lines"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "test_string.core (278/561 lines 49.5%"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "test_process.core (93/172 lines 54.0%"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "test_gfx.core (235/700 lines 33.5%"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "test_net.core (464/788 lines 58.8%"
+printf '%s\n' "$COV_ALL_OUT" | grep -q "test_strata_common.core (162/926 lines"
+printf '%s\n' "$COV_ALL_OUT" | grep -q "test_string.core (278/679 lines 40.9%"
+printf '%s\n' "$COV_ALL_OUT" | grep -q "test_process.core (93/175 lines 53.1%"
+printf '%s\n' "$COV_ALL_OUT" | grep -q "test_gfx.core (235/818 lines 28.7%"
+printf '%s\n' "$COV_ALL_OUT" | grep -q "test_net.core (464/906 lines 51.2%"
 printf '%s\n' "$COV_ALL_OUT" | grep -q "test_dict.core (211/283 lines 74.5%"
+printf '%s\n' "$COV_ALL_OUT" | grep -q "test_spirv.core (948/1001 lines 94.7%, 23/32 br 71.8%)"
 printf '%s\n' "$COV_ALL_OUT" | grep -q "memory_bw/main.core (12/12 lines 100.0%"
 printf '%s\n' "$COV_ALL_OUT" | grep -q "soa_vs_aos/main.core (9/9 lines 100.0%"
 $CLEAN_ENV "$STRATA" test --tag gui --json "$ROOT/tests/std/test_gfx.core" | grep -q '"passed":1,"failed":0,"skipped":0'
@@ -321,9 +322,9 @@ printf 'test "only" {\n  assert(1 == 1)\n}\n' > "$TMP/no_fn.core"
 $CLEAN_ENV "$STRATA" test --coverage --json "$TMP/no_fn.core" | grep -q '"percent":null'
 $CLEAN_ENV "$STRATA" test --coverage "$TMP/no_fn.core" | grep -q '0/0 lines (n/a)'
 FULL_ALL_J="$(cd "$ROOT" && $CLEAN_ENV "$STRATA" test --full --all --json)"
-printf '%s\n' "$FULL_ALL_J" | grep -q '"passed":91,"failed":0,"tests":{"total":247,"passed":244,"failed":0,"skipped":3}'
+printf '%s\n' "$FULL_ALL_J" | grep -q '"passed":92,"failed":0,"tests":{"total":249,"passed":246,"failed":0,"skipped":3}'
 printf '%s\n' "$FULL_ALL_J" | grep -q '"untested_std":{"count":0,"files":\[\]}'
-printf '%s\n' "$FULL_ALL_J" | grep -q '"mutations":{"tested":217,"killed":210,"survived":7,"timeouts":0,"percent":96.7,"configured_files":30,"unconfigured_files":61}'
+printf '%s\n' "$FULL_ALL_J" | grep -q '"mutations":{"tested":217,"killed":210,"survived":7,"timeouts":0,"percent":96.7,"configured_files":30,"unconfigured_files":62}'
 mkdir -p "$TMP/proj2/src" "$TMP/proj2/tests"
 printf 'test "u" {\n  assert(1 == 1)\n}\n' > "$TMP/proj2/src/a.core"
 printf 'test "i" {\n  assert(2 == 2)\n}\n' > "$TMP/proj2/tests/b.core"

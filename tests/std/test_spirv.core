@@ -1,0 +1,98 @@
+//! Standalone headless unit tests for std.spirv (no Vulkan ICD or GPU required)
+
+import std.spirv
+import std.sys
+
+buf _spv_a[8192]
+buf _spv_b[8192]
+
+fn _rd32(ptr: i64, idx: i64) -> i64 {
+    addr = ptr + idx * 4
+    base = addr & -8
+    sh = (addr & 7) * 8
+    return (__mem_ld64(base) >> sh) & 0xFFFFFFFF
+}
+
+fn _check_header(ptr: i64, nbytes: i64, min_bytes: i64, min_bound: i64) -> i64 {
+    if nbytes < min_bytes { return 0 }
+    if (nbytes % 4) != 0 { return 0 }
+    if _rd32(ptr, 0) != 0x07230203 { return 0 } # SPIR-V magic
+    if _rd32(ptr, 1) != 0x00010300 { return 0 } # SPIR-V 1.3
+    if _rd32(ptr, 2) != 0 { return 0 }          # generator
+    if _rd32(ptr, 3) < min_bound { return 0 }   # id bound
+    if _rd32(ptr, 4) != 0 { return 0 }          # schema
+    if _rd32(ptr, 5) != ((2 << 16) | 17) { return 0 } # OpCapability
+    if _rd32(ptr, 6) != 1 { return 0 }          # Shader
+    return 1
+}
+
+fn _eq_words(a: i64, b: i64, nbytes: i64) -> i64 {
+    words = nbytes / 4
+    for i in 0..words {
+        if _rd32(a, i) != _rd32(b, i) { return 0 }
+    }
+    return 1
+}
+
+@tag("std")
+test "spirv compute emitters produce valid deterministic distinct modules" {
+    pa = sys.slice_ptr(_spv_a[0..8192])
+    pb = sys.slice_ptr(_spv_b[0..8192])
+    for op in 0..7 {
+        na = spirv.emit_ewise_f32(pa, op)
+        nb = spirv.emit_ewise_f32(pb, op)
+        assert(_check_header(pa, na, 200, 10) == 1)
+        assert(na == nb)
+        assert(_eq_words(pa, pb, na) == 1)
+    }
+    # Distinct ewise ops (ADD=0 vs SUB=1, RELU=4 vs SCALE=5 vs GELU=6) emit distinct SPIR-V
+    n_add = spirv.emit_ewise_f32(pa, 0)
+    n_sub = spirv.emit_ewise_f32(pb, 1)
+    assert(n_add == n_sub and _eq_words(pa, pb, n_add) == 0)
+    n_relu = spirv.emit_ewise_f32(pa, 4)
+    n_gelu = spirv.emit_ewise_f32(pb, 6)
+    assert(n_relu != n_gelu)
+    ma = spirv.emit_matmul_f32(pa)
+    mb = spirv.emit_matmul_f32(pb)
+    assert(_check_header(pa, ma, 400, 20) == 1)
+    assert(ma == mb)
+    assert(_eq_words(pa, pb, ma) == 1)
+}
+
+@tag("std")
+test "spirv graphics and ui emitters produce valid deterministic modules" {
+    pa = sys.slice_ptr(_spv_a[0..8192])
+    pb = sys.slice_ptr(_spv_b[0..8192])
+
+    n1 = spirv.emit_ui_vert(pa)
+    m1 = spirv.emit_ui_vert(pb)
+    assert(_check_header(pa, n1, 200, 10) == 1)
+    assert(n1 == m1 and _eq_words(pa, pb, n1) == 1)
+
+    n2 = spirv.emit_ui_sdf_frag(pa)
+    m2 = spirv.emit_ui_sdf_frag(pb)
+    assert(_check_header(pa, n2, 400, 10) == 1)
+    assert(n2 == m2 and _eq_words(pa, pb, n2) == 1)
+
+    n3 = spirv.emit_ui_batch_vert(pa)
+    m3 = spirv.emit_ui_batch_vert(pb)
+    assert(_check_header(pa, n3, 400, 10) == 1)
+    assert(n3 == m3 and _eq_words(pa, pb, n3) == 1)
+
+    n4 = spirv.emit_ui_batch_frag(pa)
+    m4 = spirv.emit_ui_batch_frag(pb)
+    assert(_check_header(pa, n4, 600, 10) == 1)
+    assert(n4 == m4 and _eq_words(pa, pb, n4) == 1)
+
+    n5 = spirv.emit_sprite_uv_vert(pa)
+    m5 = spirv.emit_sprite_uv_vert(pb)
+    assert(_check_header(pa, n5, 600, 10) == 1)
+    assert(n5 == m5 and _eq_words(pa, pb, n5) == 1)
+
+    n6 = spirv.emit_sprite_uv_frag(pa)
+    m6 = spirv.emit_sprite_uv_frag(pb)
+    assert(_check_header(pa, n6, 200, 10) == 1)
+    assert(n6 == m6 and _eq_words(pa, pb, n6) == 1)
+}
+
+exit(0)
