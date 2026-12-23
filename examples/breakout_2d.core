@@ -1,0 +1,550 @@
+//! STRATA Breakout 2D — Zero-libc, Zero-heap 2D Arcade Game
+//!
+//! Uses `std.gfx` (XRGB8888 software framebuffer + .rodata 8x16 bitmap font),
+//! `std.wayland` (pure-STRATA `wl_shm` + `xdg_wm_base` + keyboard/pointer),
+//! `std.time` (monotonic clock for ~60 FPS frame pacing), and SoA `table`
+//! for SIMD-friendly brick queries.
+//!
+//! Controls (Wayland window):
+//!   - Left / Right arrows or A / D, or move mouse: move paddle
+//!   - R or Space (after Win / Game Over): restart
+//!   - Esc or Q: quit
+//!
+//! Headless fallback:
+//!   When no Wayland compositor is available, runs a deterministic 120-frame
+//!   auto-play simulation, exports `/tmp/strata_breakout_2d.ppm`, and prints
+//!   the resulting score, remaining bricks, and FNV-1a framebuffer hash.
+
+import std.gfx
+import std.wayland
+import std.time
+
+# --- Screen & Playfield Constants ---
+const WIN_W = 640
+const WIN_H = 480
+const HUD_H = 40
+const FIELD_X0 = 16
+const FIELD_Y0 = 44
+const FIELD_X1 = 624
+const FIELD_Y1 = 464
+
+const PADDLE_W = 104
+const PADDLE_H = 14
+const PADDLE_Y = 438
+const PADDLE_SPEED = 12
+const BALL_SIZE = 10
+
+const BRICK_ROWS = 5
+const BRICK_COLS = 8
+const BRICK_COUNT = 40
+const BRICK_W = 68
+const BRICK_H = 20
+const BRICK_GAP_X = 6
+const BRICK_GAP_Y = 6
+const BRICK_START_X = 27
+const BRICK_START_Y = 72
+
+# --- Color Palette (XRGB8888) ---
+const COL_BG = 0x0F172A
+const COL_HUD_BG = 0x1E293B
+const COL_BORDER = 0x334155
+const COL_PADDLE = 0x38BDF8
+const COL_PADDLE_HI = 0xBAE6FD
+const COL_BALL = 0xF8FAFC
+const COL_TEXT = 0xF1F5F9
+const COL_ACCENT = 0xFACC15
+const COL_WIN = 0x22C55E
+const COL_LOSE = 0xEF4444
+
+# --- Linux evdev Keycodes ---
+const KEY_ESC = 1
+const KEY_Q = 16
+const KEY_R = 19
+const KEY_A = 30
+const KEY_D = 32
+const KEY_SPACE = 57
+const KEY_LEFT = 105
+const KEY_RIGHT = 106
+
+enum GameState {
+    Playing
+    Won
+    GameOver
+}
+
+struct Rect {
+    x: i64
+    y: i64
+    w: i64
+    h: i64
+}
+
+# SoA brick table (40 bricks, 5x8 grid)
+table bricks[40] {
+    x: i64
+    y: i64
+    alive: i64
+    color: i64
+    points: i64
+}
+
+# Global game state (zero heap)
+var g_paddle_x, g_ball_x, g_ball_y, g_ball_vx, g_ball_vy: i64
+var g_score, g_lives, g_state, g_frame: i64
+
+buf g_hud_buf[128]
+buf g_pollfd[8]
+
+@pure
+@no_alloc
+fn clamp_i64(val: i64, lo: i64, hi: i64) -> i64 {
+    if val < lo { return lo }
+    if val > hi { return hi }
+    return val
+}
+
+@pure
+@no_alloc
+fn rects_overlap(ax: i64, ay: i64, aw: i64, ah: i64, bx: i64, by: i64, bw: i64, bh: i64) -> i64 {
+    if ax + aw <= bx { return 0 }
+    if bx + bw <= ax { return 0 }
+    if ay + ah <= by { return 0 }
+    if by + bh <= ay { return 0 }
+    return 1
+}
+
+@pure
+@no_alloc
+fn row_color(row: i64) -> i64 {
+    match row {
+        case 0 { return 0xEF4444 }
+        case 1 { return 0xF97316 }
+        case 2 { return 0xEAB308 }
+        case 3 { return 0x22C55E }
+        else { return 0x3B82F6 }
+    }
+}
+
+@pure
+@no_alloc
+fn row_points(row: i64) -> i64 {
+    return (BRICK_ROWS - row) * 10
+}
+
+@pure
+@no_alloc
+fn compute_paddle_bounce_vx(ball_cx: i64, paddle_cx: i64) -> i64 {
+    offset = ball_cx - paddle_cx
+    if offset < -30 { return -5 }
+    if offset < -12 { return -3 }
+    if offset <= 12 {
+        if offset < 0 { return -2 }
+        return 2
+    }
+    if offset <= 30 { return 3 }
+    return 5
+}
+
+@no_alloc
+fn reset_ball_and_paddle() {
+    g_paddle_x = (WIN_W - PADDLE_W) / 2
+    g_ball_x = (WIN_W - BALL_SIZE) / 2
+    g_ball_y = PADDLE_Y - BALL_SIZE - 8
+    g_ball_vx = 3
+    g_ball_vy = -4
+}
+
+@no_alloc
+fn init_bricks() {
+    idx = 0
+    for r in 0..BRICK_ROWS {
+        col = row_color(r)
+        pts = row_points(r)
+        by = BRICK_START_Y + r * (BRICK_H + BRICK_GAP_Y)
+        for c in 0..BRICK_COLS {
+            bx = BRICK_START_X + c * (BRICK_W + BRICK_GAP_X)
+            bricks.x[idx] = bx
+            bricks.y[idx] = by
+            bricks.alive[idx] = 1
+            bricks.color[idx] = col
+            bricks.points[idx] = pts
+            idx += 1
+        }
+    }
+}
+
+@no_alloc
+fn game_reset() {
+    init_bricks()
+    reset_ball_and_paddle()
+    g_score = 0
+    g_lives = 3
+    g_state = GameState.Playing
+    g_frame = 0
+}
+
+@no_alloc
+fn move_paddle(dx: i64) {
+    max_x = FIELD_X1 - PADDLE_W - 2
+    g_paddle_x = clamp_i64(g_paddle_x + dx, FIELD_X0 + 2, max_x)
+}
+
+@no_alloc
+fn set_paddle_center(cx: i64) {
+    max_x = FIELD_X1 - PADDLE_W - 2
+    g_paddle_x = clamp_i64(cx - PADDLE_W / 2, FIELD_X0 + 2, max_x)
+}
+
+@no_alloc
+fn alive_bricks() -> i64 {
+    return bricks.sum(alive)
+}
+
+@no_alloc
+fn game_step() {
+    if g_state != GameState.Playing {
+        return
+    }
+    g_frame += 1
+    g_ball_x += g_ball_vx
+    g_ball_y += g_ball_vy
+
+    # Left / Right playfield walls
+    if g_ball_x <= FIELD_X0 + 2 {
+        g_ball_x = FIELD_X0 + 2
+        if g_ball_vx < 0 { g_ball_vx = -g_ball_vx }
+    }
+    if g_ball_x + BALL_SIZE >= FIELD_X1 - 2 {
+        g_ball_x = FIELD_X1 - 2 - BALL_SIZE
+        if g_ball_vx > 0 { g_ball_vx = -g_ball_vx }
+    }
+
+    # Top playfield wall
+    if g_ball_y <= FIELD_Y0 + 2 {
+        g_ball_y = FIELD_Y0 + 2
+        if g_ball_vy < 0 { g_ball_vy = -g_ball_vy }
+    }
+
+    # Paddle collision (only when moving downward)
+    if g_ball_vy > 0 {
+        if rects_overlap(g_ball_x, g_ball_y, BALL_SIZE, BALL_SIZE, g_paddle_x, PADDLE_Y, PADDLE_W, PADDLE_H) == 1 {
+            g_ball_y = PADDLE_Y - BALL_SIZE
+            g_ball_vy = -g_ball_vy
+            ball_cx = g_ball_x + BALL_SIZE / 2
+            paddle_cx = g_paddle_x + PADDLE_W / 2
+            g_ball_vx = compute_paddle_bounce_vx(ball_cx, paddle_cx)
+        }
+    }
+
+    # Brick collisions (first hit per tick)
+    hit = 0
+    for i in 0..BRICK_COUNT {
+        if hit == 0 and bricks.alive[i] == 1 {
+            bx = bricks.x[i]
+            by = bricks.y[i]
+            if rects_overlap(g_ball_x, g_ball_y, BALL_SIZE, BALL_SIZE, bx, by, BRICK_W, BRICK_H) == 1 {
+                bricks.alive[i] = 0
+                g_score += bricks.points[i]
+                g_ball_vy = -g_ball_vy
+                hit = 1
+            }
+        }
+    }
+
+    # Check win condition (SIMD AVX2 count over SoA table)
+    if alive_bricks() == 0 {
+        g_state = GameState.Won
+        return
+    }
+
+    # Bottom miss
+    if g_ball_y + BALL_SIZE >= FIELD_Y1 {
+        g_lives -= 1
+        if g_lives <= 0 {
+            g_lives = 0
+            g_state = GameState.GameOver
+        } else {
+            reset_ball_and_paddle()
+        }
+    }
+}
+
+@no_alloc
+fn render_frame() {
+    gfx.clear(COL_BG)
+
+    # HUD bar
+    gfx.fill_rect(0, 0, WIN_W, HUD_H, COL_HUD_BG)
+    gfx.hline(0, HUD_H, WIN_W, COL_BORDER)
+
+    rem = alive_bricks()
+    n1 = fmt(g_hud_buf.ptr, 128, "STRATA BREAKOUT 2D   SCORE:{g_score}   LIVES:{g_lives}   BRICKS:{rem}")
+    hud_sl = g_hud_buf[0..n1]
+    gfx.draw_str(16, 12, hud_sl, COL_TEXT, 1)
+
+    # Playfield border
+    gfx.stroke_rect(FIELD_X0, FIELD_Y0, FIELD_X1 - FIELD_X0, FIELD_Y1 - FIELD_Y0, COL_BORDER)
+
+    # Bricks
+    for i in 0..BRICK_COUNT {
+        if bricks.alive[i] == 1 {
+            bx = bricks.x[i]
+            by = bricks.y[i]
+            bc = bricks.color[i]
+            gfx.fill_rect(bx, by, BRICK_W, BRICK_H, bc)
+            gfx.hline(bx + 1, by + 1, BRICK_W - 2, 0xFFFFFF)
+        }
+    }
+
+    # Paddle
+    gfx.fill_rect(g_paddle_x, PADDLE_Y, PADDLE_W, PADDLE_H, COL_PADDLE)
+    gfx.fill_rect(g_paddle_x + 4, PADDLE_Y + 2, PADDLE_W - 8, 3, COL_PADDLE_HI)
+
+    # Ball
+    gfx.fill_rect(g_ball_x, g_ball_y, BALL_SIZE, BALL_SIZE, COL_BALL)
+
+    # End-state overlay banner
+    if g_state == GameState.Won {
+        gfx.fill_rect(170, 210, 300, 76, COL_HUD_BG)
+        gfx.stroke_rect(170, 210, 300, 76, COL_WIN)
+        gfx.draw_str(244, 224, "YOU WIN!", COL_WIN, 2)
+        gfx.draw_str(200, 260, "Press R or SPACE to restart", COL_TEXT, 1)
+    } else if g_state == GameState.GameOver {
+        gfx.fill_rect(170, 210, 300, 76, COL_HUD_BG)
+        gfx.stroke_rect(170, 210, 300, 76, COL_LOSE)
+        gfx.draw_str(236, 224, "GAME OVER", COL_LOSE, 2)
+        gfx.draw_str(200, 260, "Press R or SPACE to restart", COL_TEXT, 1)
+    }
+}
+
+@no_alloc
+fn poll_wayland_nonblocking(fd: i64, timeout_ms: i64) -> i64 {
+    g_pollfd[0] = fd & 255
+    g_pollfd[1] = (fd >> 8) & 255
+    g_pollfd[2] = (fd >> 16) & 255
+    g_pollfd[3] = (fd >> 24) & 255
+    g_pollfd[4] = 1
+    g_pollfd[5] = 0
+    g_pollfd[6] = 0
+    g_pollfd[7] = 0
+    rc = sys_poll(g_pollfd.ptr, 1, timeout_ms)
+    if rc > 0 {
+        return wayland.poll_once(fd)
+    }
+    return 0
+}
+
+@no_alloc
+fn drain_wayland_events(fd: i64) {
+    # Drain all currently queued Wayland events without blocking
+    for i in 0..16 {
+        if poll_wayland_nonblocking(fd, 0) <= 0 {
+            return
+        }
+    }
+}
+
+fn handle_input() -> i64 {
+    # Mouse tracking for instant paddle control
+    if wayland.take_motion() == 1 {
+        set_paddle_center(wayland.mouse_x())
+    }
+    # Discrete key press events (quit / restart / tap)
+    moved = 0
+    if wayland.take_key() == 1 {
+        k = wayland.key_code()
+        match k {
+            case KEY_ESC | KEY_Q {
+                wayland.request_close()
+                return 1
+            }
+            case KEY_LEFT | KEY_A {
+                move_paddle(-PADDLE_SPEED)
+                moved = 1
+            }
+            case KEY_RIGHT | KEY_D {
+                move_paddle(PADDLE_SPEED)
+                moved = 1
+            }
+            case KEY_R | KEY_SPACE {
+                if g_state != GameState.Playing {
+                    game_reset()
+                }
+            }
+            else {}
+        }
+    }
+    # Continuous held-key movement every frame (60 FPS, zero repeat delay)
+    if moved == 0 {
+        hk = wayland.held_key()
+        match hk {
+            case KEY_LEFT | KEY_A {
+                move_paddle(-PADDLE_SPEED)
+            }
+            case KEY_RIGHT | KEY_D {
+                move_paddle(PADDLE_SPEED)
+            }
+            else {}
+        }
+    }
+    return 0
+}
+
+fn run_headless_demo() {
+    game_reset()
+    for tick in 0..120 {
+        # Auto-track ball center for deterministic demo
+        set_paddle_center(g_ball_x + BALL_SIZE / 2)
+        game_step()
+    }
+    render_frame()
+    saved = gfx.save_ppm("/tmp/strata_breakout_2d.ppm")
+    h = gfx.fnv1a_hash()
+    rem = alive_bricks()
+    print("Headless 2D Breakout demo complete: frames={g_frame} score={g_score} lives={g_lives} bricks={rem} ppm_ok={saved} hash={h}")
+}
+
+fn run_game() {
+    if gfx.init(WIN_W, WIN_H, 1) != 0 {
+        print("Failed to initialize gfx framebuffer")
+        exit(1)
+    }
+    game_reset()
+    render_frame()
+
+    fd = wayland.win_open("STRATA Breakout 2D", WIN_W, WIN_H, gfx.bytes())
+    if fd < 0 {
+        print("No Wayland display detected (code={fd}) — running headless 120-frame demo...")
+        run_headless_demo()
+        return
+    }
+    defer wayland.win_close()
+
+    wayland.win_present(gfx.ptr(), gfx.bytes())
+
+    loop wayland.is_closed() == 0 {
+        t0 = time.monotonic_ms()
+        drain_wayland_events(fd)
+        if handle_input() == 1 {
+            break
+        }
+        game_step()
+        render_frame()
+        wayland.win_present(gfx.ptr(), gfx.bytes())
+
+        elapsed = time.monotonic_ms() - t0
+        if elapsed < 16 {
+            time.sleep_ms(16 - elapsed)
+        }
+    }
+}
+
+# --- Unit Tests ---
+
+test "clamp and AABB overlap detection" {
+    assert(clamp_i64(5, 0, 10) == 5)
+    assert(clamp_i64(-3, 0, 10) == 0)
+    assert(clamp_i64(42, 0, 10) == 10)
+
+    assert(rects_overlap(0, 0, 10, 10, 5, 5, 10, 10) == 1)
+    assert(rects_overlap(0, 0, 10, 10, 10, 0, 10, 10) == 0)
+    assert(rects_overlap(10, 0, 10, 10, 0, 0, 10, 10) == 0)
+    assert(rects_overlap(0, 0, 10, 10, 0, 10, 10, 10) == 0)
+    assert(rects_overlap(0, 10, 10, 10, 0, 0, 10, 10) == 0)
+}
+
+test "paddle bounce angles and row points" {
+    assert(compute_paddle_bounce_vx(10, 50) == -5)
+    assert(compute_paddle_bounce_vx(35, 50) == -3)
+    assert(compute_paddle_bounce_vx(45, 50) == -2)
+    assert(compute_paddle_bounce_vx(55, 50) == 2)
+    assert(compute_paddle_bounce_vx(70, 50) == 3)
+    assert(compute_paddle_bounce_vx(90, 50) == 5)
+
+    assert(row_points(0) == 50)
+    assert(row_points(4) == 10)
+    assert(row_color(0) == 0xEF4444)
+    assert(row_color(4) == 0x3B82F6)
+}
+
+test "game physics: wall bounce" {
+    game_reset()
+    assert(alive_bricks() == 40)
+    assert(g_lives == 3)
+    assert(g_state == GameState.Playing)
+
+    g_ball_x = FIELD_X0 + 3
+    g_ball_y = 250
+    g_ball_vx = -5
+    g_ball_vy = 0
+    game_step()
+    assert(g_ball_x == FIELD_X0 + 2)
+    assert(g_ball_vx == 5)
+}
+
+test "game physics: brick hit increments score" {
+    game_reset()
+    g_ball_x = bricks.x[0] + 5
+    g_ball_y = bricks.y[0] + 5
+    g_ball_vx = 0
+    g_ball_vy = -2
+    game_step()
+    assert(bricks.alive[0] == 0)
+    assert(alive_bricks() == 39)
+    assert(g_score == 50)
+    assert(g_ball_vy == 2)
+}
+
+test "game physics: clearing last brick wins" {
+    game_reset()
+    for i in 0..BRICK_COUNT {
+        bricks.alive[i] = 0
+    }
+    bricks.alive[39] = 1
+    g_ball_x = bricks.x[39] + 5
+    g_ball_y = bricks.y[39] + 5
+    g_ball_vx = 0
+    g_ball_vy = -2
+    game_step()
+    assert(alive_bricks() == 0)
+    assert(g_state == GameState.Won)
+}
+
+test "game physics: missing ball triggers game over" {
+    game_reset()
+    g_lives = 1
+    g_ball_x = 100
+    g_ball_y = FIELD_Y1 - BALL_SIZE + 2
+    g_ball_vx = 0
+    g_ball_vy = 4
+    game_step()
+    assert(g_lives == 0)
+    assert(g_state == GameState.GameOver)
+}
+
+gui_test "headless 2D breakout framebuffer renders paddle, ball, bricks, and deterministic hash" {
+    assert(gfx.init(WIN_W, WIN_H, 1) == 0)
+    game_reset()
+    render_frame()
+
+    # HUD bar background at (10, 10)
+    assert(gfx.assert_px(10, 10, COL_HUD_BG) == 1)
+    # Top row brick 0 is red (0xEF4444) inside its body
+    assert(gfx.assert_px(bricks.x[0] + 4, bricks.y[0] + 4, 0xEF4444) == 1)
+    # Paddle body pixel
+    assert(gfx.assert_rect(g_paddle_x + 4, PADDLE_Y + 6, 20, 4, COL_PADDLE) == 1)
+    # Ball rect
+    assert(gfx.assert_rect(g_ball_x, g_ball_y, BALL_SIZE, BALL_SIZE, COL_BALL) == 1)
+    assert(gfx.count_color(COL_BALL) >= BALL_SIZE * BALL_SIZE)
+
+    h1 = gfx.fnv1a_hash()
+    render_frame()
+    assert(gfx.assert_hash(h1) == 1)
+
+    # Stepping changes the rendered frame hash
+    game_step()
+    render_frame()
+    assert(gfx.assert_hash(h1) == 0)
+}
+
+run_game()

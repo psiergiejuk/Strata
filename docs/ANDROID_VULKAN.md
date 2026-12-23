@@ -47,7 +47,7 @@ From Android NDK `include/android/native_activity.h`:
 | `0x10` | `onSaveInstanceState` | — | — |
 | `0x18` | `onPause` | — | `off_pau` (sets `B_PAUSED = 1`) |
 | `0x20` | `onStop` | — | — |
-| `0x28` | `onDestroy` | — | `off_des` (pauses, destroys swapchain + surface if `B_INST != 0`) |
+| `0x28` | `onDestroy` | — | `off_des` (pauses, disarms VSync, calls `off_vk_dall` for full reverse-order Vulkan teardown + `B_INIT = 0`) |
 | `0x30` | `onWindowFocusChanged` | — | — |
 | `0x38` | `onNativeWindowCreated` | `off_win_created` | `off_wc` |
 | `0x40` | `onNativeWindowResized` | — | — |
@@ -64,7 +64,9 @@ From Android NDK `include/android/native_activity.h`:
 - **`OUT_OF_DATE` / `SUBOPTIMAL` recovery**:
   - `vkAcquireNextImageKHR`: recreates immediately on `VK_ERROR_OUT_OF_DATE_KHR` (`-1000001004`), or marks `B_SUBOPT = 1` on `VK_SUBOPTIMAL_KHR` (`1000001003`) so the acquired semaphore is cleanly consumed before rebuilding after present.
   - `vkQueuePresentKHR`: recreates on `OUT_OF_DATE`, `SUBOPTIMAL`, or `B_SUBOPT != 0` without advancing `B_FRAME`.
-- **Single-armed VSync loop (`B_VSYNC_ARMED`)**: `AChoreographer_postFrameCallback` is gated so `onNativeWindowCreated` + `onResume` cannot spawn duplicate callback chains; `frameTimeNanos` is converted to `f32` seconds at `B_TIME_S`, touch coordinates live at `B_TOUCH_X` / `B_TOUCH_Y`, and push constants shrink to `8 B` (`[res_x, res_y]` at `B_PUSH`).
+- **Single-armed VSync loop (`B_VSYNC_ARMED`)**: `AChoreographer_postFrameCallback` is gated so `onNativeWindowCreated` + `onResume` cannot spawn duplicate callback chains; `frameTimeNanos` is converted to `f32` seconds at `B_TIME_S` and drives live triangle-wave animation in `emit_vk_fill_batch()` (bobbing coin emblem + breathing touch orb), touch coordinates live at `B_TOUCH_X` / `B_TOUCH_Y`, widget geometry scales proportionally to `min(W, H)`, and push constants are `8 B` (`[res_x, res_y]` at `B_PUSH`).
+- **SSBO race-freedom & memory fallback**: `emit_vk_render()` waits on **both** in-flight fences (`vkWaitForFences(dev, 2, &B_FENCE, VK_TRUE, UINT64_MAX)`) **before** rewriting the shared `1024 B` SSBO; `emit_vk_init_ssbo()` prefers `HOST_VISIBLE | HOST_COHERENT` (`6`), falls back cleanly to `HOST_VISIBLE` (`2`) with `vkFlushMappedMemoryRanges` before submit (`B_MEM_COH = 0`), checks `vkBindBufferMemory` and every init `VkResult`, and records any failure in `B_INIT_ERR` (`0xB44`).
+- **Full `onDestroy` teardown (`off_vk_dall`)**: destroys swapchain/views/framebuffers, fences, semaphores, command pool, pipeline, pipeline layout, render pass, unmaps & frees SSBO + memory + descriptor pool/layout, destroys `VkDevice`, `VkSurfaceKHR`, and `VkInstance` (each null-checked on both handle and proc pointer) and resets `B_INIT = 0`.
 - **Scratch zeroing (`zero_scr`)**: uses post-index `STP xzr, xzr, [x10], #16` (`0xA8817D5F`) keeping `x9 = B_SCR` intact — avoids the signed 7-bit `imm7` wrap bug at `off >= 512`.
 
 ## `std.spirv` Graphics & Instanced UI Batching ABI
@@ -75,7 +77,7 @@ From Android NDK `include/android/native_activity.h`:
 | `emit_ui_sdf_frag` | Fragment | `2064 B` | Push `32 B`: `[res_x, res_y, touch_x, touch_y, radius, half_sz, active, time]` (`hsz + active*10 + sin(time*3)*6`) |
 | `emit_ui_batch_vert` | Vertex | `1744 B` | `TRIANGLE_STRIP`, 4 verts/widget, 0 VBO, `Flat` `v_inst` (`Location 1`), Push `8 B`: `[res_x, res_y]`, SSBO `set=0, binding=0` |
 | `emit_ui_batch_frag` | Fragment | `2340 B` | SSBO `set=0, binding=0` (`NonWritable`, `16 × f32 = 64 B` / widget): `0..1:pos_xy`, `2..3:half_wh`, `4:radius`, `5:border_w`, `6..9:fill_rgba`, `10..13:border_rgba`, `14..15:reserved` |
-| `emit_sprite_uv_vert` | Vertex | `2644 B` | `TRIANGLE_STRIP`, 4 verts/sprite, 0 VBO, Push `8 B`: `[res_x, res_y]`, SSBO `set=0, binding=0` (`64 B/sprite`): `0..1:pos_xy`, `2..3:half_wh`, `4..5:uv_min`, `6..7:uv_max`, `8..11:tint_rgba`, `12:angle_rad` (`Cos`/`Sin` rotated), `13:flags`, `14:tex_slot`, `15:pad` |
+| `emit_sprite_uv_vert` | Vertex | `2932 B` | `TRIANGLE_STRIP`, 4 verts/sprite, 0 VBO, Push `8 B`: `[res_x, res_y]`, SSBO `set=0, binding=0` (`64 B/sprite`): `0..1:pos_xy`, `2..3:half_wh`, `4..5:uv_min`, `6..7:uv_max`, `8..11:tint_rgba`, `12:angle_rad` (`Cos`/`Sin` rotated), `13:flags` (`bit0=flip_x`, `bit1=flip_y` via `OpConvertFToS`+`OpSelect`), `14:tex_slot`, `15:pad` |
 | `emit_sprite_uv_frag` | Fragment | `540 B` | `set=0, binding=1` `OpTypeSampledImage` (2D), samples `v_uv` (`Location 0`) × `v_tint` (`Location 1`) → `Location 0` RGBA |
 
 ## ARM64 Compiler PIC Relocations
@@ -90,6 +92,6 @@ From Android NDK `include/android/native_activity.h`:
 ## Known Limitations & Honest Status
 
 - **Device-level execution**: `libstrata_native.so` and `libstrata_vulkan.so` have been audited structurally (`readelf`, SysV `.hash`, `.got`, `BL` prologs, AArch64 encodings, Python SPIR-V 1.3 VM) — they have **not yet been run on a physical Android GPU** or through `spirv-val` / `aapt2` / `apksigner` inside this sandbox (those tools are absent here and wired into GitHub Actions CI).
-- **Full `onDestroy` teardown**: `off_des` destroys swapchain, framebuffers, image views, and surface; `VkDevice`, pipeline, render pass, command pool, semaphores, and fences persist in `.bss` for fast Activity reuse. Full teardown + `B_INIT = 0` is tracked in [CODE_REVIEW.md](CODE_REVIEW.md).
-- **Instanced batching integration**: `emit_ui_batch_vert` / `emit_ui_batch_frag` are **now wired directly into `native_vulkan.core`** — rendering 6 alpha-blended rounded SDF widgets/sprites (dark panel card, header pill, ground bar, coin emblem, mint tile, and touch-reactive cyan/coral player orb) in **one `vkCmdDraw(4, 6, 0, 0)` call** with zero VBO, `TRIANGLE_STRIP` topology, and a mapped `HOST_VISIBLE | HOST_COHERENT` (`1024 B`) SSBO.
-- **Textured sprite shaders (`std.spirv`)**: `emit_sprite_uv_vert` (`2644 B`) and `emit_sprite_uv_frag` (`540 B`) are emitted and structurally verified (`OpTypeImage 2D`, `OpTypeSampledImage`, `OpImageSampleImplicitLod`, `set=0 binding=0` 64 B SSBO with `angle_rad` rotation + `set=0 binding=1` combined image sampler), ready to be bound to a texture atlas pipeline.
+- **Full `onDestroy` teardown**: **resolved** — `off_vk_dall` performs full reverse-order null-checked destruction of all Vulkan handles (including `VkDevice`, `VkSurfaceKHR`, and `VkInstance`) and resets `B_INIT = 0`.
+- **Instanced batching integration**: `emit_ui_batch_vert` / `emit_ui_batch_frag` are **now wired directly into `native_vulkan.core`** — rendering 6 alpha-blended rounded SDF widgets/sprites (viewport-scaled to `min(W, H)`, animated via `B_TIME_S`) in **one `vkCmdDraw(4, 6, 0, 0)` call** with zero VBO, `TRIANGLE_STRIP` topology, and a race-free mapped `HOST_VISIBLE` (`HOST_COHERENT` preferred, `vkFlushMappedMemoryRanges` fallback) `1024 B` SSBO.
+- **Textured sprite shaders (`std.spirv`)**: `emit_sprite_uv_vert` (`2932 B`, with `flip_x`/`flip_y` `flags` wired) and `emit_sprite_uv_frag` (`540 B`) are emitted and structurally verified (`OpTypeImage 2D`, `OpTypeSampledImage`, `OpImageSampleImplicitLod`, `set=0 binding=0` 64 B SSBO with `angle_rad` rotation + `set=0 binding=1` combined image sampler), ready to be bound to a texture atlas pipeline (`tex_slot` binding array remains future work).

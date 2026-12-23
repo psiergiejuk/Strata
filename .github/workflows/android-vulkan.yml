@@ -5,6 +5,8 @@ on:
     branches: [main]
     paths:
       - '.github/workflows/android-vulkan.yml'
+      - 'Makefile'
+      - 'scripts/bootstrap_diag.sh'
       - 'examples/android_ui/**'
       - 'std/spirv.core'
       - 'std/vulkan.core'
@@ -12,6 +14,8 @@ on:
   pull_request:
     paths:
       - '.github/workflows/android-vulkan.yml'
+      - 'Makefile'
+      - 'scripts/bootstrap_diag.sh'
       - 'examples/android_ui/**'
       - 'std/spirv.core'
       - 'std/vulkan.core'
@@ -35,8 +39,17 @@ jobs:
 
       - name: Bootstrap STRATA toolchain from bin/ seed
         run: |
-          chmod +x scripts/test.sh strata bin/* examples/android_ui/build_app.sh
+          chmod +x scripts/test.sh scripts/bootstrap_diag.sh strata bin/* examples/android_ui/build_app.sh
           make bootstrap
+
+      - name: Upload bootstrap X-Ray diagnostics on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-spirv-bootstrap-diagnostics
+          path: build/bootstrap_logs/
+          if-no-files-found: ignore
+          retention-days: 3
 
       - name: Build Android ARM64 ET_DYN libraries (CPU + Vulkan SDF)
         run: |
@@ -116,8 +129,17 @@ jobs:
 
       - name: Bootstrap STRATA toolchain from bin/ seed
         run: |
-          chmod +x scripts/test.sh strata bin/* examples/android_ui/build_app.sh
+          chmod +x scripts/test.sh scripts/bootstrap_diag.sh strata bin/* examples/android_ui/build_app.sh
           make bootstrap
+
+      - name: Upload bootstrap X-Ray diagnostics on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-apk-bootstrap-diagnostics
+          path: build/bootstrap_logs/
+          if-no-files-found: ignore
+          retention-days: 3
 
       - name: Package and verify 16 KB page-aligned APKs (aapt2 + zipalign -P 16 + apksigner)
         run: |

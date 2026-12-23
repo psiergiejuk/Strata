@@ -25,6 +25,7 @@ You are working with **STRATA**, a layered native programming system (`Core 4 â†
   - Telemetry / SIMD / `Result`: `examples/telemetry_engine.core`
   - Testing & mocking: `examples/testing_demo.core`
   - Native GUI (Linux Wayland + Windows Win32 + Headless UI tests + JSON `ui.dump()`): `examples/ui_notes_app.core`, `examples/ui_dashboard_app.core`
+  - 2D Games (Zero-libc `@no_alloc` platformer, Wayland Breakout, PNG/WAV/SSBO): `examples/game_platformer_demo.core`, `examples/strata_hop.core`, `examples/breakout_2d.core`
   - OS Threads, Hardware Atomics & Subprocess: `examples/concurrency_demo.core`
   - Lock-Free Shared Memory IPC (`std.ipc`, `@must_close`, `pop_timeout`, `fork` + threads): `examples/ipc_demo.core`
   - Zero-libc HTTP server: `examples/http_server.core`
