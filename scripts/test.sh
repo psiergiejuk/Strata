@@ -294,7 +294,7 @@ printf '%s\n' "$COV_ALL_OUT" | grep -q "Branches: 3"
 printf '%s\n' "$COV_ALL_OUT" | grep -q "Untested std modules (0)"
 printf '%s\n' "$COV_ALL_OUT" | grep -q "test_dev.core (306/969 lines 31.5%"
 printf '%s\n' "$COV_ALL_OUT" | grep -q "test_math.core (16/16 lines 100.0%, 8/8 br 100.0%)"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "test_strata_common.core (162/790 lines"
+printf '%s\n' "$COV_ALL_OUT" | grep -q "test_strata_common.core (162/808 lines"
 printf '%s\n' "$COV_ALL_OUT" | grep -q "test_string.core (278/561 lines 49.5%"
 printf '%s\n' "$COV_ALL_OUT" | grep -q "test_process.core (93/172 lines 54.0%"
 printf '%s\n' "$COV_ALL_OUT" | grep -q "test_gfx.core (235/700 lines 33.5%"
@@ -1432,6 +1432,67 @@ R61D
 "$STRATA" check --warn-unused "$ROOT/examples/sdup.core" >/dev/null
 "$STRATA" check --warn-unused "$ROOT/tests/std/test_math.core" >/dev/null
 "$STRATAC" "$ROOT/examples/os_demo.core" "$TMP/r61_os_demo"
+
+# Round 62: Etap A + B regressions (X-Ray layout, print cmp, strict field/col, 2A/2B/2C, LSP/MCP)
+"$STRATA" xray --json "$ROOT/tests/e2e/programs/table_simd.core" | grep -q '"memory_layout": \[{"table": "sensors"'
+"$STRATA" xray "$ROOT/tests/e2e/programs/table_simd.core" | grep -q 'MEMORY LAYOUT REPORT'
+printf 'nan = 0.0 / 0.0\nx = 1.0\nprint(5 < 2)\nprint(2 < 5)\nprint(nan < x)\nprint(nan <= x)\nprint(nan != x)\n' > "$TMP/r62_pc.core"
+"$STRATAC" "$TMP/r62_pc.core" "$TMP/r62_pc"
+[ "$("$TMP/r62_pc" | tr '\n' ' ')" = "0 1 0 0 1 " ]
+printf 'struct P { x: i64, y: i64 }\np = P(1, 2)\nprint(p.z)\n' > "$TMP/r62_bf.core"
+! "$STRATAC" "$TMP/r62_bf.core" "$TMP/r62_bf" >/dev/null 2>&1
+printf 'table t[4] { a: i64 }\nt.b[0] = 1\n' > "$TMP/r62_bc.core"
+! "$STRATAC" "$TMP/r62_bc.core" "$TMP/r62_bc" >/dev/null 2>&1
+cat > "$TMP/r62_uaf.core" <<'R62U'
+import std.arena
+fn bad() -> i64 {
+    a = arena.new(1024)
+    arena.destroy(a)
+    return arena.alloc(a, 16)
+}
+exit(bad())
+R62U
+(cd "$ROOT" && ! "$STRATAC" "$TMP/r62_uaf.core" "$TMP/r62_uaf" >/dev/null 2>&1)
+cat > "$TMP/r62_tha.core" <<'R62A'
+import std.arena
+fn worker(a: arena.Arena) -> i64 { return arena.used(a) }
+fn mf() -> i64 {
+    a = arena.new(1024)
+    t = thread_spawn(worker, a)
+    return thread_join(t)
+}
+exit(mf())
+R62A
+(cd "$ROOT" && ! "$STRATAC" "$TMP/r62_tha.core" "$TMP/r62_tha" >/dev/null 2>&1)
+cat > "$TMP/r62_thg.core" <<'R62G'
+buf _g[16]
+fn w(x: i64) -> i64 {
+    _g[0] = x
+    return x
+}
+t = thread_spawn(w, 1)
+exit(thread_join(t))
+R62G
+"$STRATAC" "$TMP/r62_thg.core" "$TMP/r62_thg" 2>&1 | grep -q 'thread-race heuristic'
+send_r62_lsp() { printf 'Content-Length: %d\r\n\r\n%s' "${#1}" "$1"; }
+LSP_OUT="$({
+  send_r62_lsp '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}'
+  send_r62_lsp '{"jsonrpc":"2.0","id":2,"method":"textDocument/documentSymbol","params":{"textDocument":{"uri":"file://'"$ROOT"'/examples/concurrency_demo.core"}}}'
+  send_r62_lsp '{"jsonrpc":"2.0","id":3,"method":"shutdown"}'
+  send_r62_lsp '{"jsonrpc":"2.0","method":"exit"}'
+} | "$ROOT/build/strata-lsp" "$STRATA")"
+printf '%s' "$LSP_OUT" | grep -q '"strata-lsp"'
+printf '%s' "$LSP_OUT" | grep -q '"atomic_worker"'
+MCP_OUT="$({
+  echo '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
+  echo '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"strata_check","arguments":{"file":"examples/hello.core"}}}'
+  echo '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"strata_check","arguments":{"file":"../etc/passwd.core"}}}'
+  echo '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"strata_build","arguments":{"file":"examples/hello.core","out":"'"$TMP"'/x"}}}'
+} | (cd "$ROOT" && "$ROOT/build/strata-mcp" "$STRATA"))"
+printf '%s' "$MCP_OUT" | grep -q '"strata_xray"'
+printf '%s' "$MCP_OUT" | grep -q '"isError":false'
+printf '%s' "$MCP_OUT" | grep -q 'invalid or unsafe'
+printf '%s' "$MCP_OUT" | grep -q 'strata_build disabled'
 
 echo "[28/28] Golden Rules gate (scripts/check_golden.sh)"
 "$ROOT/scripts/check_golden.sh"
