@@ -400,6 +400,18 @@ $CLEAN_ENV "$ROOT/build/stratac" --arm64 "$TMP/arm64_fib.core" "$TMP/arm64_fib.e
 od -An -tx1 -j18 -N2 "$TMP/arm64_fib.elf" | tr -d ' \n' | grep -qx 'b700'
 od -An -tx1 -j68 -N1 "$TMP/arm64_fib.elf" | tr -d ' \n' | grep -qx '05'
 $CLEAN_ENV "$STRATA" features | grep -q '"linux_arm64_aapcs64_experimental": true'
+$CLEAN_ENV "$STRATA" features | grep -q '"android_arm64_target": true'
+$CLEAN_ENV "$STRATA" features | grep -q '"android-arm64"'
+# Android arm64-v8a target: 64 KB aligned (>= 16 KB Android 15/16 page size), PT_GNU_STACK RW, .note.android.ident API 24
+$CLEAN_ENV "$STRATA" build --target android-arm64 "$ROOT/examples/hello.core" -o "$TMP/hello_android.elf" --json | grep -q '"target":"android-arm64"'
+readelf -h "$TMP/hello_android.elf" | grep -qE 'Machine:[[:space:]]+AArch64'
+readelf -h "$TMP/hello_android.elf" | grep -qE 'Entry point address:[[:space:]]+0x400200'
+! readelf -lW "$TMP/hello_android.elf" | grep -qE '^[[:space:]]*(INTERP|DYNAMIC)[[:space:]]'
+! readelf -lW "$TMP/hello_android.elf" | grep -qE '^[[:space:]]*LOAD[[:space:]].*[[:space:]]RWE[[:space:]]'
+readelf -lW "$TMP/hello_android.elf" | grep -qE '^[[:space:]]*GNU_STACK[[:space:]].*[[:space:]]RW[[:space:]]'
+readelf -lW "$TMP/hello_android.elf" | grep -qE '^[[:space:]]*LOAD[[:space:]].*0x10000$'
+readelf -n "$TMP/hello_android.elf" | grep -q 'Android'
+$CLEAN_ENV "$ROOT/scripts/android_build.sh" "$TMP/arm64_math.core" "$TMP/arm64_math_android.elf" | grep -q 'OK android-arm64'
 $CLEAN_ENV "$STRATA" features | grep -q '"repl_v2_jit_functions": true'
 
 echo "[16/22] Native W^X REPL v3 (JIT fns, trampoline redef, div0/overflow/stack guard, :load, for/var/print, rollback, strata repl <file>)"

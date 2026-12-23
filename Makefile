@@ -1,4 +1,4 @@
-.PHONY: test build run xray ir mutate bootstrap promote repl clean
+.PHONY: test build android android-smoke run xray ir mutate bootstrap promote repl clean
 
 FILE ?= examples/exit42.core
 OUT  ?= build/$(basename $(notdir $(FILE)))
@@ -62,6 +62,12 @@ build:
 	@mkdir -p $(dir $(OUT))
 	./strata build $(FILE) -o $(OUT)
 	@echo "Built $(OUT)"
+
+android:
+	./scripts/android_build.sh $(FILE) $(OUT)
+
+android-smoke:
+	./scripts/android_build.sh examples/hello.core build/hello-android-arm64.elf
 
 run:
 	./strata run $(FILE)

@@ -9,6 +9,19 @@ BIN_NAME="stratac"
 
 ARCH="$(uname -m)"
 OS="$(uname -s)"
+KERNEL_O="$(uname -o 2>/dev/null || true)"
+IS_ANDROID=0
+if [ "$KERNEL_O" = "Android" ] || [ -n "${ANDROID_ROOT:-}" ] || [ -n "${TERMUX_VERSION:-}" ]; then
+    IS_ANDROID=1
+fi
+if [ "$IS_ANDROID" -eq 1 ]; then
+    echo "note: Android/Termux detected ($OS $ARCH)." >&2
+    echo "note: prebuilt STRATA compiler releases currently target linux-x86_64." >&2
+    echo "note: cross-compile user binaries from x86_64 Linux or CI with:" >&2
+    echo "      ./strata build --target android-arm64 app.core -o app" >&2
+    echo "      and run them from Termux \$HOME/\$PREFIX (not /sdcard, which is mounted noexec)." >&2
+    exit 1
+fi
 if [ "$OS" != "Linux" ] || [ "$ARCH" != "x86_64" ]; then
     echo "error: STRATA native binaries currently target Linux x86_64 (detected: $OS $ARCH)" >&2
     exit 1
