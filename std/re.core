@@ -1,156 +1,1407 @@
-# STRATA Standard Library: re (100% pure @no_alloc STRATA regex engine!)
-# Supports: literals, ., ^, $, *, +, ?, \d, \w, \s, and escaped chars (\(, \), \., \\)
+//! STRATA Standard Library: re
+//! Full pure-STRATA @no_alloc Pike-VM Thompson NFA regular expression engine.
+//! Linear-time O(n*m) matching (zero ReDoS!) with bounded backref fallback for \1..\9.
+//! Syntax: literals, escapes (\., \\, \*, \+, \?, \n, \t, \r, \0, \xHH, etc.),
+//!         wildcard '.', anchors ^ $ \b \B, classes [...] [^...] ranges a-z,
+//!         shorthands \d \D \w \W \s \S, POSIX [:digit:] [:alpha:] [:alnum:]
+//!         [:space:] [:upper:] [:lower:] [:xdigit:] [:punct:],
+//!         quantifiers * + ? {n} {n,} {n,m} + lazy *? +? ?? {n,m}?,
+//!         groups (...) non-capturing (?:...) alternation a|b|c,
+//!         inline flags (?i) (?m) (?s), flags RE_ICASE / RE_MULTILINE / RE_DOTALL,
+//!         backreferences \1..\9 (bounded backtracking fallback).
+
+const _OP_NONE   = 0
+const _OP_CHAR   = 1
+const _OP_ANY    = 2
+const _OP_CLASS  = 3
+const _OP_SPLIT  = 4
+const _OP_JMP    = 5
+const _OP_SAVE   = 6
+const _OP_ASSERT = 7
+const _OP_MATCH  = 8
+const _OP_BREF   = 9
+
+const _A_BOL = 1
+const _A_EOL = 2
+const _A_WB  = 3
+const _A_NWB = 4
+
+const _MAX_INST   = 1024
+const _MAX_CLASS  = 64
+const _MAX_STATES = 256
+const _MAX_CAPS   = 20
+const _MAX_DEPTH  = 32
+
+# Compiled NFA bytecode (literal sizes required for table/buf declarations)
+table _inst[1024] {
+    op: i64
+    arg: i64
+    out1: i64
+    out2: i64
+}
+
+# 256-bit (32-byte) character class bitmaps
+buf _cls_bits[2048]
+
+# Pike-VM thread pools (2 pools x 256 states)
+table _th0[256] {
+    pc: i64
+}
+table _th1[256] {
+    pc: i64
+}
+buf _cap0[40960]   # 256 * 20 * 8 bytes (i64 capture slots)
+buf _cap1[40960]
+table _seen[1024] {
+    gen: i64
+}
+buf _tmp_cap[160]  # 20 * 8 bytes
+buf _best_cap[160] # 20 * 8 bytes
+table _eps_stk[1024] {
+    pc: i64
+    cidx: i64
+}
+buf _eps_cap[81920] # 512 * 20 * 8
+buf _raw_pat[512]
+
+var _n_inst: i64 = 0
+var _n_cls: i64 = 0
+var _n_grp: i64 = 0
+var _flags: i64 = 0
+var _err: i64 = 0
+var _has_bref: i64 = 0
+var _pos: i64 = 0
+var _pat_len: i64 = 0
+var _depth: i64 = 0
+var _gen: i64 = 0
+var _matched: i64 = 0
+var _br_steps: i64 = 0
+var _frag_s: i64 = 0
+var _frag_p: i64 = 0
+
+# ============================================================================
+# Public Flags
+# ============================================================================
 
 @no_alloc
-fn _atom_len(pat: []u8, pi: i64) -> i64 {
-    if pat[pi] == 92 and pi + 1 < pat.len {
-        return 2
+fn flag_none() -> i64 = 0
+
+@no_alloc
+fn flag_icase() -> i64 = 1
+
+@no_alloc
+fn flag_multiline() -> i64 = 2
+
+@no_alloc
+fn flag_dotall() -> i64 = 4
+
+# ============================================================================
+# Low-level helpers
+# ============================================================================
+
+@no_alloc
+fn _wr8(addr: i64, val: i64) {
+    aligned = addr & -8
+    shift = (addr & 7) * 8
+    mask = 255 << shift
+    cur = __mem_ld64(aligned)
+    nxt = (cur & (-1 ^ mask)) | ((val & 255) << shift)
+    _z = __mem_st64(aligned, nxt)
+}
+
+@no_alloc
+fn _cap_get(buf_ptr: i64, th_i: i64, slot: i64) -> i64 {
+    return __mem_ld64(buf_ptr + (th_i * _MAX_CAPS + slot) * 8)
+}
+
+@no_alloc
+fn _cap_set(buf_ptr: i64, th_i: i64, slot: i64, val: i64) {
+    _z = __mem_st64(buf_ptr + (th_i * _MAX_CAPS + slot) * 8, val)
+}
+
+@no_alloc
+fn _cap_copy(dst_ptr: i64, dst_i: i64, src_ptr: i64, src_i: i64) {
+    db = dst_ptr + dst_i * _MAX_CAPS * 8
+    sb = src_ptr + src_i * _MAX_CAPS * 8
+    for k in 0.._MAX_CAPS {
+        _z = __mem_st64(db + k * 8, __mem_ld64(sb + k * 8))
+    }
+}
+
+@no_alloc
+fn _cap_clear(buf_ptr: i64, th_i: i64) {
+    base = buf_ptr + th_i * _MAX_CAPS * 8
+    for k in 0.._MAX_CAPS {
+        _z = __mem_st64(base + k * 8, -1)
+    }
+}
+
+@no_alloc
+fn _lower(ch: i64) -> i64 {
+    if ch >= 65 and ch <= 90 { return ch + 32 }
+    return ch
+}
+
+@no_alloc
+fn _is_digit(ch: i64) -> i64 {
+    if ch >= 48 and ch <= 57 { return 1 }
+    return 0
+}
+
+@no_alloc
+fn _is_upper(ch: i64) -> i64 {
+    if ch >= 65 and ch <= 90 { return 1 }
+    return 0
+}
+
+@no_alloc
+fn _is_lower(ch: i64) -> i64 {
+    if ch >= 97 and ch <= 122 { return 1 }
+    return 0
+}
+
+@no_alloc
+fn _is_alpha(ch: i64) -> i64 {
+    if _is_upper(ch) == 1 or _is_lower(ch) == 1 { return 1 }
+    return 0
+}
+
+@no_alloc
+fn _is_word(ch: i64) -> i64 {
+    if _is_alpha(ch) == 1 or _is_digit(ch) == 1 or ch == 95 { return 1 }
+    return 0
+}
+
+@no_alloc
+fn _is_space(ch: i64) -> i64 {
+    if ch == 32 or ch == 9 or ch == 10 or ch == 13 or ch == 11 or ch == 12 { return 1 }
+    return 0
+}
+
+@no_alloc
+fn _is_xdigit(ch: i64) -> i64 {
+    if _is_digit(ch) == 1 or (ch >= 65 and ch <= 70) or (ch >= 97 and ch <= 102) { return 1 }
+    return 0
+}
+
+@no_alloc
+fn _is_punct(ch: i64) -> i64 {
+    if ch >= 33 and ch <= 126 and _is_alpha(ch) == 0 and _is_digit(ch) == 0 { return 1 }
+    return 0
+}
+
+@no_alloc
+fn _hex_val(ch: i64) -> i64 {
+    if ch >= 48 and ch <= 57 { return ch - 48 }
+    if ch >= 65 and ch <= 70 { return ch - 55 }
+    if ch >= 97 and ch <= 102 { return ch - 87 }
+    return -1
+}
+
+@no_alloc
+fn _ch_eq(a: i64, b: i64, flags: i64) -> i64 {
+    if a == b { return 1 }
+    if (flags & 1) != 0 {
+        if _lower(a) == _lower(b) { return 1 }
+    }
+    return 0
+}
+
+# ============================================================================
+# Character class bitmaps (32 bytes = 256 bits each)
+# ============================================================================
+
+@no_alloc
+fn _cls_alloc() -> i64 {
+    if _n_cls >= _MAX_CLASS {
+        _err = 1
+        return 0
+    }
+    id = _n_cls
+    _n_cls = id + 1
+    base = id * 32
+    for i in 0..32 { _cls_bits[base + i] = 0 }
+    return id
+}
+
+@no_alloc
+fn _cls_set(id: i64, ch: i64) {
+    if ch < 0 or ch > 255 { return }
+    off = id * 32 + (ch >> 3)
+    _cls_bits[off] = _cls_bits[off] | (1 << (ch & 7))
+}
+
+@no_alloc
+fn _cls_test(id: i64, ch: i64) -> i64 {
+    if ch < 0 or ch > 255 { return 0 }
+    b = _cls_bits[id * 32 + (ch >> 3)]
+    if (b & (1 << (ch & 7))) != 0 { return 1 }
+    return 0
+}
+
+@no_alloc
+fn _cls_test_flags(id: i64, ch: i64, flags: i64) -> i64 {
+    if _cls_test(id, ch) == 1 { return 1 }
+    if (flags & 1) != 0 {
+        if ch >= 65 and ch <= 90 {
+            if _cls_test(id, ch + 32) == 1 { return 1 }
+        } else if ch >= 97 and ch <= 122 {
+            if _cls_test(id, ch - 32) == 1 { return 1 }
+        }
+    }
+    return 0
+}
+
+@no_alloc
+fn _cls_negate(id: i64) {
+    base = id * 32
+    for i in 0..32 {
+        _cls_bits[base + i] = _cls_bits[base + i] ^ 255
+    }
+}
+
+@no_alloc
+fn _cls_add_range(id: i64, lo: i64, hi: i64) {
+    c = lo
+    loop c <= hi {
+        _cls_set(id, c)
+        c = c + 1
+    }
+}
+
+@no_alloc
+fn _cls_add_shorthand(id: i64, code: i64) {
+    # d=100, D=68, w=119, W=87, s=115, S=83
+    neg = 0
+    kind = code
+    if code == 68 { kind = 100; neg = 1 }
+    if code == 87 { kind = 119; neg = 1 }
+    if code == 83 { kind = 115; neg = 1 }
+    for ch in 0..256 {
+        hit = 0
+        if kind == 100 { hit = _is_digit(ch) }
+        else if kind == 119 { hit = _is_word(ch) }
+        else if kind == 115 { hit = _is_space(ch) }
+        if neg == 1 { hit = 1 - hit }
+        if hit == 1 { _cls_set(id, ch) }
+    }
+}
+
+@no_alloc
+fn _cls_add_posix(id: i64, name_code: i64) {
+    # 1=digit 2=alpha 3=alnum 4=space 5=upper 6=lower 7=xdigit 8=punct
+    for ch in 0..256 {
+        hit = 0
+        if name_code == 1 { hit = _is_digit(ch) }
+        else if name_code == 2 { hit = _is_alpha(ch) }
+        else if name_code == 3 { if _is_alpha(ch) == 1 or _is_digit(ch) == 1 { hit = 1 } }
+        else if name_code == 4 { hit = _is_space(ch) }
+        else if name_code == 5 { hit = _is_upper(ch) }
+        else if name_code == 6 { hit = _is_lower(ch) }
+        else if name_code == 7 { hit = _is_xdigit(ch) }
+        else if name_code == 8 { hit = _is_punct(ch) }
+        if hit == 1 { _cls_set(id, ch) }
+    }
+}
+
+# ============================================================================
+# Pattern helpers & NFA builder
+# ============================================================================
+
+@no_alloc
+fn _emit(op: i64, arg: i64, o1: i64, o2: i64) -> i64 {
+    if _n_inst >= _MAX_INST {
+        _err = 1
+        return 0
+    }
+    pc = _n_inst
+    _inst.op[pc] = op
+    _inst.arg[pc] = arg
+    _inst.out1[pc] = o1
+    _inst.out2[pc] = o2
+    _n_inst = pc + 1
+    return pc
+}
+
+@no_alloc
+fn _peek() -> i64 {
+    if _pos >= _pat_len { return -1 }
+    return _raw_pat[_pos]
+}
+
+@no_alloc
+fn _parse_escape_char() -> i64 {
+    # _pos points right after '\'
+    if _pos >= _pat_len {
+        _err = 1
+        return -1
+    }
+    ch = _raw_pat[_pos]
+    _pos = _pos + 1
+    if ch == 110 { return 10 }
+    if ch == 116 { return 9 }
+    if ch == 114 { return 13 }
+    if ch == 48 { return 0 }
+    if ch == 120 {
+        if _pos + 1 >= _pat_len {
+            _err = 1
+            return -1
+        }
+        h1 = _hex_val(_raw_pat[_pos])
+        h2 = _hex_val(_raw_pat[_pos + 1])
+        if h1 < 0 or h2 < 0 {
+            _err = 1
+            return -1
+        }
+        _pos = _pos + 2
+        return (h1 << 4) | h2
+    }
+    return ch
+}
+
+@no_alloc
+fn _match_posix_kw(start: i64, len: i64, kw: []u8) -> i64 {
+    if len != kw.len { return 0 }
+    for i in 0..len {
+        if _raw_pat[start + i] != kw[i] { return 0 }
     }
     return 1
 }
 
 @no_alloc
-fn _match_atom(pat: []u8, pi: i64, ch: u8) -> i64 {
-    p = pat[pi]
-    if p == 46 {
-        return 1
-    }
-    if p == 92 and pi + 1 < pat.len {
-        esc = pat[pi + 1]
-        if esc == 100 {
-            if ch >= 48 and ch <= 57 {
-                return 1
+fn _parse_posix_class(id: i64) -> i64 {
+    # Assumes _raw_pat[_pos] == '[' and _raw_pat[_pos+1] == ':'
+    p = _pos + 2
+    ks = p
+    loop p + 1 < _pat_len {
+        if _raw_pat[p] == 58 and _raw_pat[p + 1] == 93 {
+            kl = p - ks
+            code = 0
+            if _match_posix_kw(ks, kl, "digit") == 1 { code = 1 }
+            else if _match_posix_kw(ks, kl, "alpha") == 1 { code = 2 }
+            else if _match_posix_kw(ks, kl, "alnum") == 1 { code = 3 }
+            else if _match_posix_kw(ks, kl, "space") == 1 { code = 4 }
+            else if _match_posix_kw(ks, kl, "upper") == 1 { code = 5 }
+            else if _match_posix_kw(ks, kl, "lower") == 1 { code = 6 }
+            else if _match_posix_kw(ks, kl, "xdigit") == 1 { code = 7 }
+            else if _match_posix_kw(ks, kl, "punct") == 1 { code = 8 }
+            else {
+                _err = 1
+                return 0
             }
-            return 0
-        }
-        if esc == 119 {
-            if ch >= 48 and ch <= 57 or ch >= 65 and ch <= 90 or ch >= 97 and ch <= 122 or ch == 95 {
-                return 1
-            }
-            return 0
-        }
-        if esc == 115 {
-            if ch == 32 or ch == 9 or ch == 10 or ch == 13 {
-                return 1
-            }
-            return 0
-        }
-        if ch == esc {
+            _cls_add_posix(id, code)
+            _pos = p + 2
             return 1
         }
+        p = p + 1
+    }
+    _err = 1
+    return 0
+}
+
+@no_alloc
+fn _parse_class() -> i64 {
+    # Called after '[' consumed
+    id = _cls_alloc()
+    neg = 0
+    if _peek() == 94 {
+        neg = 1
+        _pos = _pos + 1
+    }
+    first = 1
+    closed = 0
+    loop _pos < _pat_len and _err == 0 {
+        ch = _raw_pat[_pos]
+        if ch == 93 and first == 0 {
+            _pos = _pos + 1
+            closed = 1
+            break
+        }
+        first = 0
+        if ch == 91 and _pos + 1 < _pat_len and _raw_pat[_pos + 1] == 58 {
+            _z = _parse_posix_class(id)
+            continue
+        }
+        is_sh = 0
+        val = 0
+        if ch == 92 {
+            _pos = _pos + 1
+            if _pos >= _pat_len { _err = 1; return id }
+            nx = _raw_pat[_pos]
+            if nx == 100 or nx == 68 or nx == 119 or nx == 87 or nx == 115 or nx == 83 {
+                _pos = _pos + 1
+                _cls_add_shorthand(id, nx)
+                is_sh = 1
+            } else {
+                val = _parse_escape_char()
+            }
+        } else {
+            val = ch
+            _pos = _pos + 1
+        }
+        if is_sh == 1 { continue }
+        # Check range lo-hi
+        if _peek() == 45 and _pos + 1 < _pat_len and _raw_pat[_pos + 1] != 93 {
+            _pos = _pos + 1
+            hi = 0
+            if _raw_pat[_pos] == 92 {
+                _pos = _pos + 1
+                hi = _parse_escape_char()
+            } else {
+                hi = _raw_pat[_pos]
+                _pos = _pos + 1
+            }
+            if hi < val { _err = 1; return id }
+            _cls_add_range(id, val, hi)
+        } else {
+            _cls_set(id, val)
+        }
+    }
+    if closed == 0 { _err = 1; return id }
+    if neg == 1 { _cls_negate(id) }
+    return id
+}
+
+# Parse {n}, {n,}, {n,m}. Returns 1 if parsed, outputs via _q_min/_q_max/_q_unbounded
+var _q_min: i64 = 0
+var _q_max: i64 = 0
+var _q_unb: i64 = 0
+
+@no_alloc
+fn _parse_brace_quant() -> i64 {
+    saved = _pos
+    if _peek() != 123 { return 0 }
+    _pos = _pos + 1
+    if _pos >= _pat_len or _is_digit(_raw_pat[_pos]) == 0 {
+        _pos = saved
         return 0
     }
-    if ch == p {
-        return 1
+    lo = 0
+    loop _pos < _pat_len and _is_digit(_raw_pat[_pos]) == 1 {
+        lo = lo * 10 + (_raw_pat[_pos] - 48)
+        if lo > 64 { _err = 1; return 0 }
+        _pos = _pos + 1
+    }
+    hi = lo
+    unb = 0
+    if _peek() == 44 {
+        _pos = _pos + 1
+        if _peek() == 125 {
+            unb = 1
+        } else if _pos < _pat_len and _is_digit(_raw_pat[_pos]) == 1 {
+            hi = 0
+            loop _pos < _pat_len and _is_digit(_raw_pat[_pos]) == 1 {
+                hi = hi * 10 + (_raw_pat[_pos] - 48)
+                if hi > 64 { _err = 1; return 0 }
+                _pos = _pos + 1
+            }
+            if hi < lo { _err = 1; return 0 }
+        } else {
+            _err = 1
+            return 0
+        }
+    }
+    if _peek() != 125 {
+        _err = 1
+        return 0
+    }
+    _pos = _pos + 1
+    _q_min = lo
+    _q_max = hi
+    _q_unb = unb
+    return 1
+}
+
+# Forward-declared recursive descent using a clean single-pass compiler emitting
+# (start_pc, end_pc) fragments where end_pc is a single trailing OP_JMP out or patched target.
+# To avoid forward calls returning non-i64 or complex patch lists, every sub-expression
+# emits into [s..e] with a SINGLE open exit patch stored in _inst[exit_pc].out1 = -1!
+
+@no_alloc
+fn _patch_open(start_pc: i64, end_excl: i64, target: i64) {
+    pc = start_pc
+    loop pc < end_excl {
+        op = _inst.op[pc]
+        if op == _OP_JMP or op == _OP_CHAR or op == _OP_ANY or op == _OP_CLASS or op == _OP_SAVE or op == _OP_ASSERT or op == _OP_BREF {
+            if _inst.out1[pc] == -1 { _inst.out1[pc] = target }
+        } else if op == _OP_SPLIT {
+            if _inst.out1[pc] == -1 { _inst.out1[pc] = target }
+            if _inst.out2[pc] == -1 { _inst.out2[pc] = target }
+        }
+        pc = pc + 1
+    }
+}
+
+@no_alloc
+fn _compile_atom() -> i64 {
+    # Returns packed (start_pc << 32) | end_pc_excl (after _n_inst before any quantifier)
+    if _err != 0 or _pos >= _pat_len { _err = 1; return 0 }
+    ch = _raw_pat[_pos]
+    if ch == 42 or ch == 43 or ch == 63 { _err = 1; return 0 }
+    if ch == 41 { _err = 1; return 0 }
+    if ch == 46 {
+        _pos = _pos + 1
+        pc = _emit(_OP_ANY, 0, -1, -1)
+        return (pc << 32) | _n_inst
+    }
+    if ch == 94 {
+        _pos = _pos + 1
+        pc = _emit(_OP_ASSERT, _A_BOL, -1, -1)
+        return (pc << 32) | _n_inst
+    }
+    if ch == 36 {
+        _pos = _pos + 1
+        pc = _emit(_OP_ASSERT, _A_EOL, -1, -1)
+        return (pc << 32) | _n_inst
+    }
+    if ch == 91 {
+        _pos = _pos + 1
+        cid = _parse_class()
+        pc = _emit(_OP_CLASS, cid, -1, -1)
+        return (pc << 32) | _n_inst
+    }
+    if ch == 92 {
+        _pos = _pos + 1
+        if _pos >= _pat_len { _err = 1; return 0 }
+        nx = _raw_pat[_pos]
+        if nx == 98 {
+            _pos = _pos + 1
+            pc = _emit(_OP_ASSERT, _A_WB, -1, -1)
+            return (pc << 32) | _n_inst
+        }
+        if nx == 66 {
+            _pos = _pos + 1
+            pc = _emit(_OP_ASSERT, _A_NWB, -1, -1)
+            return (pc << 32) | _n_inst
+        }
+        if nx == 100 or nx == 68 or nx == 119 or nx == 87 or nx == 115 or nx == 83 {
+            _pos = _pos + 1
+            cid = _cls_alloc()
+            _cls_add_shorthand(cid, nx)
+            pc = _emit(_OP_CLASS, cid, -1, -1)
+            return (pc << 32) | _n_inst
+        }
+        if nx >= 49 and nx <= 57 {
+            # Backreference \1..\9 -> bounded backtracking fallback
+            _has_bref = 1
+            _pos = _pos + 1
+            pc = _emit(_OP_BREF, nx - 48, -1, -1)
+            return (pc << 32) | _n_inst
+        }
+        lit = _parse_escape_char()
+        pc = _emit(_OP_CHAR, lit, -1, -1)
+        return (pc << 32) | _n_inst
+    }
+    _pos = _pos + 1
+    pc = _emit(_OP_CHAR, ch, -1, -1)
+    return (pc << 32) | _n_inst
+}
+
+@no_alloc
+fn _compile_alt_impl() -> i64 {
+    if _depth >= _MAX_DEPTH { _err = 1; return 0 }
+    _depth = _depth + 1
+    # Parse branches separated by '|'
+    br_starts_0 = 0
+    br_ends_0 = 0
+    # Compile first branch via inline loop over repeats
+    alt_entry = _n_inst
+    has_alt = 0
+    first_s = 0
+    first_e = 0
+    # Collect up to 32 branch JMP-to-end pcs using local slice of _patches? Use iterative right-fold!
+    s1 = _n_inst
+    _z = _compile_cat_body()
+    e1 = _n_inst
+    if _peek() != 124 {
+        _depth = _depth - 1
+        return (s1 << 32) | e1
+    }
+    # Shift-less split builder: emit split before branches by cloning/reordering?
+    # Simpler: compile each branch right after a placeholder JMP/SPLIT slot!
+    # We have already emitted [s1..e1]; rewrite by shifting [s1..e1] right by 1!
+    loop _peek() == 124 and _err == 0 {
+        _pos = _pos + 1
+        # Reserve SPLIT at s1 by shifting [s1..e1] up by 1 and fixing internal targets
+        k = e1
+        loop k > s1 {
+            _inst.op[k] = _inst.op[k - 1]
+            _inst.arg[k] = _inst.arg[k - 1]
+            o1 = _inst.out1[k - 1]
+            o2 = _inst.out2[k - 1]
+            if o1 >= s1 { o1 = o1 + 1 }
+            if o2 >= s1 { o2 = o2 + 1 }
+            _inst.out1[k] = o1
+            _inst.out2[k] = o2
+            k = k - 1
+        }
+        _n_inst = _n_inst + 1
+        if _n_inst >= _MAX_INST { _err = 1; _depth = _depth - 1; return 0 }
+        e1 = e1 + 1
+        # Add JMP at end of branch 1 to skip branch 2
+        j1 = _emit(_OP_JMP, 0, -1, -1)
+        b2_s = _n_inst
+        _z2 = _compile_cat_body()
+        b2_e = _n_inst
+        # Set SPLIT at s1: out1 = s1 + 1 (leftmost branch), out2 = b2_s
+        _inst.op[s1] = _OP_SPLIT
+        _inst.arg[s1] = 0
+        _inst.out1[s1] = s1 + 1
+        _inst.out2[s1] = b2_s
+        # Mark open exits of branch 1 [s1+1..j1) and branch 2 [b2_s..b2_e) -> open (-1)
+        _patch_open(s1 + 1, j1, j1)
+        _inst.out1[j1] = -1
+        e1 = b2_e
+        has_alt = 1
+    }
+    _depth = _depth - 1
+    return (s1 << 32) | e1
+}
+
+@no_alloc
+fn _wrap_repeat(s: i64, e: i64, kind: i64, lazy: i64) -> i64 {
+    # kind: 1='*', 2='+', 3='?'
+    if kind == 2 {
+        sp = _emit(_OP_SPLIT, 0, -1, -1)
+        _patch_open(s, sp, sp)
+        if lazy == 1 {
+            _inst.out1[sp] = -1
+            _inst.out2[sp] = s
+        } else {
+            _inst.out1[sp] = s
+            _inst.out2[sp] = -1
+        }
+        return (s << 32) | _n_inst
+    }
+    # For '*' and '?', shift [s..e) up by 1 to place SPLIT at s
+    if _n_inst + 2 >= _MAX_INST { _err = 1; return 0 }
+    k = e
+    loop k > s {
+        _inst.op[k] = _inst.op[k - 1]
+        _inst.arg[k] = _inst.arg[k - 1]
+        o1 = _inst.out1[k - 1]
+        o2 = _inst.out2[k - 1]
+        if o1 >= s { o1 = o1 + 1 }
+        if o2 >= s { o2 = o2 + 1 }
+        _inst.out1[k] = o1
+        _inst.out2[k] = o2
+        k = k - 1
+    }
+    _n_inst = _n_inst + 1
+    e_new = e + 1
+    _inst.op[s] = _OP_SPLIT
+    _inst.arg[s] = 0
+    if lazy == 1 {
+        _inst.out1[s] = -1
+        _inst.out2[s] = s + 1
+    } else {
+        _inst.out1[s] = s + 1
+        _inst.out2[s] = -1
+    }
+    if kind == 1 {
+        _patch_open(s + 1, e_new, s)
+    }
+    return (s << 32) | _n_inst
+}
+
+@no_alloc
+fn _compile_cat_body() -> i64 {
+    cat_s = _n_inst
+    prev_s = -1
+    prev_e = -1
+    loop _pos < _pat_len and _err == 0 {
+        ch = _raw_pat[_pos]
+        if ch == 124 or ch == 41 { break }
+        # Check group '('
+        atom_start_pos = _pos
+        frag = 0
+        if ch == 40 {
+            _pos = _pos + 1
+            # Inline flags (?i), (?m), (?s)
+            if _peek() == 63 and _pos + 1 < _pat_len {
+                nx = _raw_pat[_pos + 1]
+                if nx == 58 {
+                    # Non-capturing (?:...)
+                    _pos = _pos + 2
+                    frag = _compile_alt_impl()
+                    if _peek() != 41 { _err = 1; return 0 }
+                    _pos = _pos + 1
+                } else if nx == 105 or nx == 109 or nx == 115 {
+                    _pos = _pos + 1
+                    loop _pos < _pat_len {
+                        fc = _raw_pat[_pos]
+                        if fc == 105 { _flags = _flags | 1 }
+                        else if fc == 109 { _flags = _flags | 2 }
+                        else if fc == 115 { _flags = _flags | 4 }
+                        else if fc == 41 { _pos = _pos + 1; break }
+                        else { _err = 1; return 0 }
+                        _pos = _pos + 1
+                    }
+                    continue
+                } else {
+                    _err = 1
+                    return 0
+                }
+            } else {
+                gid = _n_grp + 1
+                cap = 0
+                if gid < 10 {
+                    _n_grp = gid
+                    cap = 1
+                }
+                s_save = -1
+                if cap == 1 { s_save = _emit(_OP_SAVE, gid * 2, -1, -1) }
+                inner = _compile_alt_impl()
+                if _peek() != 41 { _err = 1; return 0 }
+                _pos = _pos + 1
+                in_s = inner >> 32
+                in_e = inner & 0xFFFFFFFF
+                if cap == 1 {
+                    e_save = _emit(_OP_SAVE, gid * 2 + 1, -1, -1)
+                    _inst.out1[s_save] = in_s
+                    _patch_open(in_s, in_e, e_save)
+                    frag = (s_save << 32) | _n_inst
+                } else {
+                    frag = inner
+                }
+            }
+        } else {
+            frag = _compile_atom()
+        }
+        if _err != 0 { return 0 }
+        fs = frag >> 32
+        fe = frag & 0xFFFFFFFF
+        # Check quantifier
+        qch = _peek()
+        if qch == 42 or qch == 43 or qch == 63 {
+            _pos = _pos + 1
+            lazy = 0
+            if _peek() == 63 { lazy = 1; _pos = _pos + 1 }
+            qk = 1
+            if qch == 43 { qk = 2 }
+            if qch == 63 { qk = 3 }
+            frag = _wrap_repeat(fs, fe, qk, lazy)
+            fs = frag >> 32
+            fe = frag & 0xFFFFFFFF
+        } else if qch == 123 {
+            atom_end_pos = _pos
+            if _parse_brace_quant() == 1 {
+                lazy = 0
+                if _peek() == 63 { lazy = 1; _pos = _pos + 1 }
+                after_q = _pos
+                # Roll back emitted single copy and re-emit lo mandatory + (hi-lo) optional / '+'
+                _n_inst = fs
+                # Wait: handle {0} / {0,0} / {n} / {n,} / {n,m}
+                lo = _q_min
+                hi = _q_max
+                unb = _q_unb
+                rep_s = _n_inst
+                rep_prev_s = -1
+                rep_prev_e = -1
+                if lo == 0 and unb == 0 and hi == 0 {
+                    # Matches empty string
+                    ep = _emit(_OP_JMP, 0, -1, -1)
+                    fs = ep
+                    fe = _n_inst
+                } else {
+                    # Emit lo required copies
+                    cnt = 0
+                    loop cnt < lo and _err == 0 {
+                        _pos = atom_start_pos
+                        cf = 0
+                        if _raw_pat[_pos] == 40 {
+                            _pos = _pos + 1
+                            if _peek() == 63 and _pos + 1 < _pat_len and _raw_pat[_pos + 1] == 58 {
+                                _pos = _pos + 2
+                                cf = _compile_alt_impl()
+                                _pos = _pos + 1
+                            } else {
+                                cf = _compile_alt_impl()
+                                _pos = _pos + 1
+                            }
+                        } else {
+                            cf = _compile_atom()
+                        }
+                        cs = cf >> 32
+                        ce = cf & 0xFFFFFFFF
+                        if rep_prev_s >= 0 { _patch_open(rep_prev_s, rep_prev_e, cs) }
+                        rep_prev_s = cs
+                        rep_prev_e = ce
+                        cnt = cnt + 1
+                    }
+                    if unb == 1 {
+                        _pos = atom_start_pos
+                        cf = 0
+                        if _raw_pat[_pos] == 40 {
+                            _pos = _pos + 1
+                            if _peek() == 63 and _pos + 1 < _pat_len and _raw_pat[_pos + 1] == 58 {
+                                _pos = _pos + 2
+                                cf = _compile_alt_impl()
+                                _pos = _pos + 1
+                            } else {
+                                cf = _compile_alt_impl()
+                                _pos = _pos + 1
+                            }
+                        } else {
+                            cf = _compile_atom()
+                        }
+                        cf = _wrap_repeat(cf >> 32, cf & 0xFFFFFFFF, 1, lazy)
+                        cs = cf >> 32
+                        ce = cf & 0xFFFFFFFF
+                        if rep_prev_s >= 0 { _patch_open(rep_prev_s, rep_prev_e, cs) }
+                        rep_prev_s = cs
+                        rep_prev_e = ce
+                    } else {
+                        opt_n = hi - lo
+                        oi = 0
+                        loop oi < opt_n and _err == 0 {
+                            _pos = atom_start_pos
+                            cf = 0
+                            if _raw_pat[_pos] == 40 {
+                                _pos = _pos + 1
+                                if _peek() == 63 and _pos + 1 < _pat_len and _raw_pat[_pos + 1] == 58 {
+                                    _pos = _pos + 2
+                                    cf = _compile_alt_impl()
+                                    _pos = _pos + 1
+                                } else {
+                                    cf = _compile_alt_impl()
+                                    _pos = _pos + 1
+                                }
+                            } else {
+                                cf = _compile_atom()
+                            }
+                            cf = _wrap_repeat(cf >> 32, cf & 0xFFFFFFFF, 3, lazy)
+                            cs = cf >> 32
+                            ce = cf & 0xFFFFFFFF
+                            if rep_prev_s >= 0 { _patch_open(rep_prev_s, rep_prev_e, cs) }
+                            rep_prev_s = cs
+                            rep_prev_e = ce
+                            oi = oi + 1
+                        }
+                    }
+                    fs = rep_s
+                    fe = _n_inst
+                }
+                _pos = after_q
+            }
+        }
+        if prev_s >= 0 {
+            _patch_open(prev_s, prev_e, fs)
+        }
+        prev_s = fs
+        prev_e = fe
+    }
+    if prev_s < 0 {
+        # Empty branch
+        ep = _emit(_OP_JMP, 0, -1, -1)
+        return (ep << 32) | _n_inst
+    }
+    return (cat_s << 32) | _n_inst
+}
+
+# ============================================================================
+# Public compile / validate
+# ============================================================================
+
+@no_alloc
+fn compile(pat: []u8, flags: i64) -> i64 {
+    if pat.len > 511 {
+        _err = 1
+        return 0
+    }
+    _n_inst = 0
+    _n_cls = 0
+    _n_grp = 0
+    _flags = flags
+    _err = 0
+    _has_bref = 0
+    _pos = 0
+    _pat_len = pat.len
+    _depth = 0
+    for i in 0..pat.len { _raw_pat[i] = pat[i] }
+    s0 = _emit(_OP_SAVE, 0, -1, -1)
+    body = _compile_alt_impl()
+    if _err != 0 or _pos != _pat_len {
+        _err = 1
+        return 0
+    }
+    bs = body >> 32
+    be = body & 0xFFFFFFFF
+    s1 = _emit(_OP_SAVE, 1, -1, -1)
+    mp = _emit(_OP_MATCH, 0, 0, 0)
+    _inst.out1[s0] = bs
+    _patch_open(bs, be, s1)
+    _inst.out1[s1] = mp
+    for k in 0.._MAX_CAPS {
+        _z = __mem_st64(_best_cap.ptr + k * 8, -1)
+    }
+    return 1
+}
+
+@no_alloc
+fn validate(pat: []u8) -> i64 {
+    return compile(pat, 0)
+}
+
+@no_alloc
+fn group_count() -> i64 = _n_grp
+
+@no_alloc
+fn group_start(i: i64) -> i64 {
+    if i < 0 or i >= 10 { return -1 }
+    return __mem_ld64(_best_cap.ptr + (i * 2) * 8)
+}
+
+@no_alloc
+fn group_end(i: i64) -> i64 {
+    if i < 0 or i >= 10 { return -1 }
+    return __mem_ld64(_best_cap.ptr + (i * 2 + 1) * 8)
+}
+
+@no_alloc
+fn group_len(i: i64) -> i64 {
+    gs = group_start(i)
+    ge = group_end(i)
+    if gs < 0 or ge < gs { return 0 }
+    return ge - gs
+}
+
+@no_alloc
+fn group_slice(text: []u8, i: i64) -> []u8 {
+    gs = group_start(i)
+    ge = group_end(i)
+    if gs < 0 or ge < gs or ge > text.len { return "" }
+    return text[gs..ge]
+}
+
+# ============================================================================
+# Pike-VM Executor (O(n*m) guaranteed, leftmost-first greedy & lazy)
+# ============================================================================
+
+@no_alloc
+fn _check_assert(kind: i64, text: []u8, pos: i64) -> i64 {
+    tlen = text.len
+    if kind == _A_BOL {
+        if pos == 0 { return 1 }
+        if (_flags & 2) != 0 and text[pos - 1] == 10 { return 1 }
+        return 0
+    }
+    if kind == _A_EOL {
+        if pos == tlen { return 1 }
+        if (_flags & 2) != 0 and text[pos] == 10 { return 1 }
+        return 0
+    }
+    if kind == _A_WB or kind == _A_NWB {
+        pw = 0
+        cw = 0
+        if pos > 0 { pw = _is_word(text[pos - 1]) }
+        if pos < tlen { cw = _is_word(text[pos]) }
+        is_wb = 0
+        if pw != cw { is_wb = 1 }
+        if kind == _A_WB { return is_wb }
+        return 1 - is_wb
     }
     return 0
 }
 
 @no_alloc
-fn _match_here(pat: []u8, pi: i64, text: []u8, ti: i64) -> i64 {
-    if pi == pat.len {
-        return 1
-    }
-    if pat[pi] == 36 and pi + 1 == pat.len {
-        if ti == text.len {
-            return 1
+fn _add_thread(dst_is_1: i64, dst_len: i64, start_pc: i64, src_cap_ptr: i64, src_idx: i64, text: []u8, pos: i64) -> i64 {
+    # Iterative DFS epsilon-closure preserving exact leftmost-first thread priority
+    ep = 0
+    _eps_stk.pc[0] = start_pc
+    _eps_stk.cidx[0] = 0
+    _cap_copy(_eps_cap.ptr, 0, src_cap_ptr, src_idx)
+    c_alloc = 1
+    out_n = dst_len
+    ep = 1
+    loop ep > 0 {
+        ep = ep - 1
+        pc = _eps_stk.pc[ep]
+        ci = _eps_stk.cidx[ep]
+        if pc < 0 or pc >= _n_inst { continue }
+        if _seen.gen[pc] == _gen { continue }
+        _seen.gen[pc] = _gen
+        op = _inst.op[pc]
+        if op == _OP_JMP {
+            if ep < _MAX_INST {
+                _eps_stk.pc[ep] = _inst.out1[pc]
+                _eps_stk.cidx[ep] = ci
+                ep = ep + 1
+            }
+        } else if op == _OP_SPLIT {
+            # Push out2 first so out1 pops FIRST (higher priority!)
+            if ep + 1 < _MAX_INST {
+                _eps_stk.pc[ep] = _inst.out2[pc]
+                _eps_stk.cidx[ep] = ci
+                ep = ep + 1
+                _eps_stk.pc[ep] = _inst.out1[pc]
+                _eps_stk.cidx[ep] = ci
+                ep = ep + 1
+            }
+        } else if op == _OP_SAVE {
+            if c_alloc < 512 and ep < _MAX_INST {
+                nci = c_alloc
+                c_alloc = c_alloc + 1
+                _cap_copy(_eps_cap.ptr, nci, _eps_cap.ptr, ci)
+                _cap_set(_eps_cap.ptr, nci, _inst.arg[pc], pos)
+                _eps_stk.pc[ep] = _inst.out1[pc]
+                _eps_stk.cidx[ep] = nci
+                ep = ep + 1
+            }
+        } else if op == _OP_ASSERT {
+            if _check_assert(_inst.arg[pc], text, pos) == 1 {
+                if ep < _MAX_INST {
+                    _eps_stk.pc[ep] = _inst.out1[pc]
+                    _eps_stk.cidx[ep] = ci
+                    ep = ep + 1
+                }
+            }
+        } else {
+            if out_n < _MAX_STATES {
+                if dst_is_1 == 0 {
+                    _th0.pc[out_n] = pc
+                    _cap_copy(_cap0.ptr, out_n, _eps_cap.ptr, ci)
+                } else {
+                    _th1.pc[out_n] = pc
+                    _cap_copy(_cap1.ptr, out_n, _eps_cap.ptr, ci)
+                }
+                out_n = out_n + 1
+            }
         }
+    }
+    return out_n
+}
+
+@no_alloc
+fn _bt_exec(pc: i64, text: []u8, pos: i64, full: i64) -> i64 {
+    if _br_steps > 200000 { return 0 }
+    _br_steps = _br_steps + 1
+    if pc < 0 or pc >= _n_inst { return 0 }
+    op = _inst.op[pc]
+    if op == _OP_MATCH {
+        if full == 0 or pos == text.len { return 1 }
         return 0
     }
-
-    alen = _atom_len(pat, pi)
-    next_pi = pi + alen
-
-    if next_pi < pat.len {
-        q = pat[next_pi]
-        if q == 42 {
-            cur = ti
-            loop cur <= text.len {
-                if _match_here(pat, next_pi + 1, text, cur) == 1 {
-                    return 1
-                }
-                if cur < text.len {
-                    if _match_atom(pat, pi, text[cur]) == 1 {
-                        cur = cur + 1
-                    } else {
-                        return 0
-                    }
-                } else {
-                    return 0
-                }
-            }
-            return 0
-        }
-        if q == 43 {
-            if ti >= text.len {
-                return 0
-            }
-            if _match_atom(pat, pi, text[ti]) == 0 {
-                return 0
-            }
-            cur = ti + 1
-            loop cur <= text.len {
-                if _match_here(pat, next_pi + 1, text, cur) == 1 {
-                    return 1
-                }
-                if cur < text.len {
-                    if _match_atom(pat, pi, text[cur]) == 1 {
-                        cur = cur + 1
-                    } else {
-                        return 0
-                    }
-                } else {
-                    return 0
-                }
-            }
-            return 0
-        }
-        if q == 63 {
-            if ti < text.len {
-                if _match_atom(pat, pi, text[ti]) == 1 {
-                    if _match_here(pat, next_pi + 1, text, ti + 1) == 1 {
-                        return 1
-                    }
-                }
-            }
-            return _match_here(pat, next_pi + 1, text, ti)
-        }
+    if op == _OP_JMP { return _bt_exec(_inst.out1[pc], text, pos, full) }
+    if op == _OP_SPLIT {
+        if _bt_exec(_inst.out1[pc], text, pos, full) == 1 { return 1 }
+        return _bt_exec(_inst.out2[pc], text, pos, full)
     }
-
-    if ti < text.len {
-        if _match_atom(pat, pi, text[ti]) == 1 {
-            return _match_here(pat, next_pi, text, ti + 1)
+    if op == _OP_SAVE {
+        slot = _inst.arg[pc]
+        oldv = __mem_ld64(_best_cap.ptr + slot * 8)
+        _z = __mem_st64(_best_cap.ptr + slot * 8, pos)
+        if _bt_exec(_inst.out1[pc], text, pos, full) == 1 { return 1 }
+        _z2 = __mem_st64(_best_cap.ptr + slot * 8, oldv)
+        return 0
+    }
+    if op == _OP_ASSERT {
+        if _check_assert(_inst.arg[pc], text, pos) == 0 { return 0 }
+        return _bt_exec(_inst.out1[pc], text, pos, full)
+    }
+    if op == _OP_CHAR {
+        if pos >= text.len { return 0 }
+        if _ch_eq(_inst.arg[pc], text[pos], _flags) == 0 { return 0 }
+        return _bt_exec(_inst.out1[pc], text, pos + 1, full)
+    }
+    if op == _OP_ANY {
+        if pos >= text.len { return 0 }
+        if text[pos] == 10 and (_flags & 4) == 0 { return 0 }
+        return _bt_exec(_inst.out1[pc], text, pos + 1, full)
+    }
+    if op == _OP_CLASS {
+        if pos >= text.len { return 0 }
+        if _cls_test_flags(_inst.arg[pc], text[pos], _flags) == 0 { return 0 }
+        return _bt_exec(_inst.out1[pc], text, pos + 1, full)
+    }
+    if op == _OP_BREF {
+        gid = _inst.arg[pc]
+        gs = __mem_ld64(_best_cap.ptr + (gid * 2) * 8)
+        ge = __mem_ld64(_best_cap.ptr + (gid * 2 + 1) * 8)
+        if gs < 0 or ge < gs { return 0 }
+        glen = ge - gs
+        if pos + glen > text.len { return 0 }
+        for k in 0..glen {
+            if _ch_eq(text[gs + k], text[pos + k], _flags) == 0 { return 0 }
         }
+        return _bt_exec(_inst.out1[pc], text, pos + glen, full)
     }
     return 0
 }
 
 @no_alloc
-fn match(pat: []u8, text: []u8) -> i64 {
-    if pat.len > 0 {
-        if pat[0] == 94 {
-            return _match_here(pat, 1, text, 0)
+fn _run_bt(text: []u8, start_pos: i64, anchored: i64, full: i64) -> i64 {
+    tlen = text.len
+    _br_steps = 0
+    pos = start_pos
+    loop pos <= tlen {
+        for k in 0.._MAX_CAPS {
+            _z = __mem_st64(_best_cap.ptr + k * 8, -1)
         }
-    }
-    return _match_here(pat, 0, text, 0)
-}
-
-@no_alloc
-fn search(pat: []u8, text: []u8) -> i64 {
-    if pat.len > 0 {
-        if pat[0] == 94 {
-            if _match_here(pat, 1, text, 0) == 1 {
-                return 0
-            }
-            return -1
+        if _bt_exec(0, text, pos, full) == 1 {
+            return __mem_ld64(_best_cap.ptr)
         }
-    }
-    pos = 0
-    loop pos <= text.len {
-        if _match_here(pat, 0, text, pos) == 1 {
-            return pos
-        }
+        if anchored == 1 { break }
         pos = pos + 1
     }
     return -1
+}
+
+@no_alloc
+fn _run_pike(text: []u8, start_pos: i64, anchored: i64, full: i64) -> i64 {
+    if _err != 0 or _n_inst == 0 { return -1 }
+    if _has_bref == 1 { return _run_bt(text, start_pos, anchored, full) }
+    tlen = text.len
+    if start_pos < 0 or start_pos > tlen { return -1 }
+    for k in 0.._MAX_CAPS {
+        _z = __mem_st64(_best_cap.ptr + k * 8, -1)
+    }
+    _matched = 0
+    cur_n = 0
+    cur_is_1 = 0
+    pos = start_pos
+    loop pos <= tlen {
+        _gen = _gen + 1
+        # Seed new start thread only if no match found yet (and anchored only at start_pos)
+        if _matched == 0 and (anchored == 0 or pos == start_pos) {
+            _cap_clear(_tmp_cap.ptr, 0)
+            cur_n = _add_thread(cur_is_1, cur_n, 0, _tmp_cap.ptr, 0, text, pos)
+        }
+        nxt_is_1 = 1 - cur_is_1
+        nxt_n = 0
+        _gen = _gen + 1
+        ch = -1
+        if pos < tlen { ch = text[pos] }
+        ti = 0
+        loop ti < cur_n {
+            pc = if cur_is_1 == 0 { _th0.pc[ti] } else { _th1.pc[ti] }
+            src_cp = if cur_is_1 == 0 { _cap0.ptr } else { _cap1.ptr }
+            op = _inst.op[pc]
+            if op == _OP_MATCH {
+                if full == 0 or pos == tlen {
+                    _matched = 1
+                    _cap_copy(_best_cap.ptr, 0, src_cp, ti)
+                    break
+                }
+            } else if pos < tlen {
+                hit = 0
+                if op == _OP_CHAR {
+                    hit = _ch_eq(_inst.arg[pc], ch, _flags)
+                } else if op == _OP_ANY {
+                    if ch != 10 or (_flags & 4) != 0 { hit = 1 }
+                } else if op == _OP_CLASS {
+                    hit = _cls_test_flags(_inst.arg[pc], ch, _flags)
+                }
+                if hit == 1 {
+                    nxt_n = _add_thread(nxt_is_1, nxt_n, _inst.out1[pc], src_cp, ti, text, pos + 1)
+                }
+            }
+            ti = ti + 1
+        }
+        cur_is_1 = nxt_is_1
+        cur_n = nxt_n
+        if cur_n == 0 and (_matched == 1 or anchored == 1) { break }
+        pos = pos + 1
+    }
+    if _matched == 1 {
+        return __mem_ld64(_best_cap.ptr)
+    }
+    return -1
+}
+
+# ============================================================================
+# Public Execution API
+# ============================================================================
+
+@no_alloc
+fn compiled_search(text: []u8, start_pos: i64) -> i64 {
+    return _run_pike(text, start_pos, 0, 0)
+}
+
+@no_alloc
+fn compiled_match(text: []u8) -> i64 {
+    if _run_pike(text, 0, 1, 0) >= 0 { return 1 }
+    return 0
+}
+
+@no_alloc
+fn compiled_fullmatch(text: []u8) -> i64 {
+    if _run_pike(text, 0, 1, 1) >= 0 { return 1 }
+    return 0
+}
+
+@no_alloc
+fn match_flags(pat: []u8, text: []u8, flags: i64) -> i64 {
+    if compile(pat, flags) == 0 { return 0 }
+    return compiled_match(text)
+}
+
+@no_alloc
+fn match(pat: []u8, text: []u8) -> i64 = match_flags(pat, text, 0)
+
+@no_alloc
+fn fullmatch_flags(pat: []u8, text: []u8, flags: i64) -> i64 {
+    if compile(pat, flags) == 0 { return 0 }
+    return compiled_fullmatch(text)
+}
+
+@no_alloc
+fn fullmatch(pat: []u8, text: []u8) -> i64 = fullmatch_flags(pat, text, 0)
+
+@no_alloc
+fn search_from(pat: []u8, text: []u8, start_pos: i64, flags: i64) -> i64 {
+    if compile(pat, flags) == 0 { return -1 }
+    return compiled_search(text, start_pos)
+}
+
+@no_alloc
+fn search_flags(pat: []u8, text: []u8, flags: i64) -> i64 = search_from(pat, text, 0, flags)
+
+@no_alloc
+fn search(pat: []u8, text: []u8) -> i64 = search_from(pat, text, 0, 0)
+
+@no_alloc
+fn find_all(pat: []u8, text: []u8, out_starts_ptr: i64, out_ends_ptr: i64, max_matches: i64, flags: i64) -> i64 {
+    if compile(pat, flags) == 0 { return 0 }
+    cnt = 0
+    pos = 0
+    loop cnt < max_matches and pos <= text.len {
+        ms = compiled_search(text, pos)
+        if ms < 0 { break }
+        me = group_end(0)
+        _z1 = __mem_st64(out_starts_ptr + cnt * 8, ms)
+        _z2 = __mem_st64(out_ends_ptr + cnt * 8, me)
+        cnt = cnt + 1
+        if me > ms {
+            pos = me
+        } else {
+            pos = ms + 1
+        }
+    }
+    return cnt
+}
+
+@no_alloc
+fn count_flags(pat: []u8, text: []u8, flags: i64) -> i64 {
+    if compile(pat, flags) == 0 { return 0 }
+    cnt = 0
+    pos = 0
+    loop pos <= text.len {
+        ms = compiled_search(text, pos)
+        if ms < 0 { break }
+        me = group_end(0)
+        cnt = cnt + 1
+        if me > ms { pos = me } else { pos = ms + 1 }
+    }
+    return cnt
+}
+
+@no_alloc
+fn count(pat: []u8, text: []u8) -> i64 = count_flags(pat, text, 0)
+
+@no_alloc
+fn replace_n(pat: []u8, text: []u8, repl: []u8, max_n: i64, flags: i64, out_ptr: i64, out_cap: i64) -> i64 {
+    if compile(pat, flags) == 0 { return -1 }
+    wp = 0
+    pos = 0
+    done = 0
+    loop pos <= text.len {
+        if max_n > 0 and done >= max_n { break }
+        ms = compiled_search(text, pos)
+        if ms < 0 { break }
+        me = group_end(0)
+        # Copy literal text[pos..ms]
+        for i in pos..ms {
+            if wp < out_cap { _wr8(out_ptr + wp, text[i]); wp = wp + 1 }
+        }
+        # Emit replacement supporting \0..\9 and \\
+        ri = 0
+        loop ri < repl.len {
+            if repl[ri] == 92 and ri + 1 < repl.len {
+                nx = repl[ri + 1]
+                if nx >= 48 and nx <= 57 {
+                    gid = nx - 48
+                    gs = group_start(gid)
+                    ge = group_end(gid)
+                    if gs >= 0 and ge >= gs and ge <= text.len {
+                        for k in gs..ge {
+                            if wp < out_cap { _wr8(out_ptr + wp, text[k]); wp = wp + 1 }
+                        }
+                    }
+                    ri = ri + 2
+                    continue
+                }
+                if wp < out_cap { _wr8(out_ptr + wp, nx); wp = wp + 1 }
+                ri = ri + 2
+                continue
+            }
+            if wp < out_cap { _wr8(out_ptr + wp, repl[ri]); wp = wp + 1 }
+            ri = ri + 1
+        }
+        done = done + 1
+        if me > ms {
+            pos = me
+        } else {
+            if ms < text.len {
+                if wp < out_cap { _wr8(out_ptr + wp, text[ms]); wp = wp + 1 }
+            }
+            pos = ms + 1
+        }
+    }
+    for i in pos..text.len {
+        if wp < out_cap { _wr8(out_ptr + wp, text[i]); wp = wp + 1 }
+    }
+    return wp
+}
+
+@no_alloc
+fn replace(pat: []u8, text: []u8, repl: []u8, out_ptr: i64, out_cap: i64) -> i64 {
+    return replace_n(pat, text, repl, 0, 0, out_ptr, out_cap)
+}
+
+@no_alloc
+fn split(pat: []u8, text: []u8, out_starts_ptr: i64, out_ends_ptr: i64, max_parts: i64, flags: i64) -> i64 {
+    if max_parts <= 0 { return 0 }
+    if compile(pat, flags) == 0 { return 0 }
+    parts = 0
+    pos = 0
+    last_s = 0
+    loop parts + 1 < max_parts and pos <= text.len {
+        ms = compiled_search(text, pos)
+        if ms < 0 { break }
+        me = group_end(0)
+        _z1 = __mem_st64(out_starts_ptr + parts * 8, last_s)
+        _z2 = __mem_st64(out_ends_ptr + parts * 8, ms)
+        parts = parts + 1
+        if me > ms {
+            pos = me
+            last_s = me
+        } else {
+            pos = ms + 1
+            last_s = ms + 1
+        }
+    }
+    if parts < max_parts and last_s <= text.len {
+        _z1 = __mem_st64(out_starts_ptr + parts * 8, last_s)
+        _z2 = __mem_st64(out_ends_ptr + parts * 8, text.len)
+        parts = parts + 1
+    }
+    return parts
+}
+
+@no_alloc
+fn escape(src: []u8, out_ptr: i64, out_cap: i64) -> i64 {
+    wp = 0
+    for i in 0..src.len {
+        ch = src[i]
+        # Escape . ^ $ * + ? ( ) [ ] { } \ |
+        is_m = 0
+        if ch == 46 or ch == 94 or ch == 36 or ch == 42 or ch == 43 or ch == 63 { is_m = 1 }
+        if ch == 40 or ch == 41 or ch == 91 or ch == 93 or ch == 123 or ch == 125 or ch == 92 or ch == 124 { is_m = 1 }
+        if is_m == 1 {
+            if wp < out_cap { _wr8(out_ptr + wp, 92); wp = wp + 1 }
+        }
+        if wp < out_cap { _wr8(out_ptr + wp, ch); wp = wp + 1 }
+    }
+    return wp
 }

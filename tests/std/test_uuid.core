@@ -1,0 +1,80 @@
+//! Unit tests for std.uuid
+
+import std.arena
+import std.rand
+import std.uuid
+
+buf _u1[16]
+buf _u2[16]
+buf _u3[16]
+buf _s36[36]
+buf _s32[32]
+buf _ns[16]
+buf _nm[32]
+
+fn _wr_slice(ptr: i64, s: []u8) -> i64 {
+    for i in 0..s.len { arena.wr8(ptr + i, s[i]) }
+    return s.len
+}
+
+test "RFC 9562 UUID v4, v7 ordering, v8 determinism, and parse/format" {
+    uuid.nil(_u1.ptr)
+    assert(uuid.is_nil(_u1.ptr) == 1)
+    uuid.max_uuid(_u2.ptr)
+    assert(uuid.is_nil(_u2.ptr) == 0)
+    assert(uuid.cmp(_u1.ptr, _u2.ptr) < 0)
+
+    rand.seed(0xABCDEF)
+    uuid.v4_prng(_u1.ptr)
+    assert(uuid.version(_u1.ptr) == 4)
+    assert(uuid.variant(_u1.ptr) == 1)
+
+    uuid.v4(_u2.ptr)
+    assert(uuid.version(_u2.ptr) == 4)
+    assert(uuid.variant(_u2.ptr) == 1)
+    assert(uuid.eq(_u1.ptr, _u2.ptr) == 0)
+
+    assert(uuid.format(_u1.ptr, _s36.ptr, 0) == 36)
+    assert(arena.rd8(_s36.ptr + 8) == 45)
+    assert(arena.rd8(_s36.ptr + 13) == 45)
+    assert(arena.rd8(_s36.ptr + 18) == 45)
+    assert(arena.rd8(_s36.ptr + 23) == 45)
+    assert(arena.rd8(_s36.ptr + 14) == 52)
+    assert(uuid.parse(_s36.ptr, 36, _u3.ptr) == 0)
+    assert(uuid.eq(_u1.ptr, _u3.ptr) == 1)
+
+    assert(uuid.format_compact(_u1.ptr, _s32.ptr) == 32)
+    assert(uuid.parse(_s32.ptr, 32, _u3.ptr) == 0)
+    assert(uuid.eq(_u1.ptr, _u3.ptr) == 1)
+
+    assert(uuid.format(_u1.ptr, _s36.ptr, 1) == 36)
+    assert(uuid.parse(_s36.ptr, 36, _u3.ptr) == 0)
+    assert(uuid.eq(_u1.ptr, _u3.ptr) == 1)
+
+    assert(uuid.parse(_s36.ptr, 10, _u3.ptr) == -1)
+    arena.wr8(_s36.ptr + 0, 122)
+    assert(uuid.parse(_s36.ptr, 36, _u3.ptr) == -1)
+
+    t1 = 1766200000000
+    t2 = 1766200000500
+    uuid.v7_at_ms(t1, _u1.ptr)
+    uuid.v7_at_ms(t1, _u2.ptr)
+    uuid.v7_at_ms(t2, _u3.ptr)
+    assert(uuid.version(_u1.ptr) == 7)
+    assert(uuid.variant(_u1.ptr) == 1)
+    assert(uuid.timestamp_ms(_u1.ptr) == t1)
+    assert(uuid.timestamp_ms(_u3.ptr) == t2)
+    assert(uuid.cmp(_u1.ptr, _u2.ptr) < 0)
+    assert(uuid.cmp(_u2.ptr, _u3.ptr) < 0)
+
+    uuid.nil(_ns.ptr)
+    nl = _wr_slice(_nm.ptr, "strata-lang.org")
+    uuid.v8_from_name(_ns.ptr, _nm.ptr, nl, _u1.ptr)
+    uuid.v8_from_name(_ns.ptr, _nm.ptr, nl, _u2.ptr)
+    assert(uuid.version(_u1.ptr) == 8)
+    assert(uuid.variant(_u1.ptr) == 1)
+    assert(uuid.eq(_u1.ptr, _u2.ptr) == 1)
+    nl2 = _wr_slice(_nm.ptr, "other.org")
+    uuid.v8_from_name(_ns.ptr, _nm.ptr, nl2, _u3.ptr)
+    assert(uuid.eq(_u1.ptr, _u3.ptr) == 0)
+}

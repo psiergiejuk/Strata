@@ -1,9 +1,14 @@
-//! Comprehensive unit tests for std.re
+//! Comprehensive unit tests for std.re (Pike-VM Thompson NFA)
 
 import std.re
+import std.string
+
+buf _s_buf[256]
+buf _e_buf[256]
+buf _out_buf[512]
 
 @tag("std")
-test "re.match covers literals, ., ^, $, *, +, ?, escapes, and classes" {
+test "re.match basics, escapes, and shorthands" {
     assert(re.match("abc", "abc") == 1)
     assert(re.match("abc", "abd") == 0)
     assert(re.match("a.c", "axc") == 1)
@@ -21,25 +26,125 @@ test "re.match covers literals, ., ^, $, *, +, ?, escapes, and classes" {
     assert(re.match("^foo", "barfoo") == 0)
     assert(re.match("foo$", "foo") == 1)
     assert(re.match("foo$", "foobar") == 0)
-    # Character classes \d, \w, \s and escaped literals
     assert(re.match("\\d+\\s+\\w+", "42 ok_1") == 1)
+    assert(re.match("\\D+\\S+", "hi!9") == 1)
+    assert(re.match("\\W+", "---") == 1)
     assert(re.match("\\d+", "abc") == 0)
-    assert(re.match("\\w+", "---") == 0)
-    assert(re.match("\\s+", "abc") == 0)
     assert(re.match("a\\.b", "a.b") == 1)
     assert(re.match("a\\.b", "axb") == 0)
     assert(re.match("a\\\\b", "a\\b") == 1)
+    assert(re.match("\\x41\\x42", "AB") == 1)
+    assert(re.fullmatch("foo", "foo") == 1)
+    assert(re.fullmatch("foo", "foobar") == 0)
 }
 
 @tag("std")
-test "re.search returns start offset, anchored matches, or -1" {
-    assert(re.search("world", "hello world") == 6)
-    assert(re.search("xyz", "hello world") == -1)
-    assert(re.search("^hello", "hello world") == 0)
-    assert(re.search("^world", "hello world") == -1)
-    assert(re.search("bar$", "foobar") == 3)
-    assert(re.search("\\d+", "id=420 end") == 3)
-    assert(re.search("\\s\\w+$", "hi strata") == 2)
+test "re character classes, ranges, negation, and POSIX classes" {
+    assert(re.fullmatch("[a-z]+", "strata") == 1)
+    assert(re.fullmatch("[a-z]+", "Strata") == 0)
+    assert(re.fullmatch("[^0-9]+", "abc!") == 1)
+    assert(re.fullmatch("[^0-9]+", "ab3c") == 0)
+    assert(re.fullmatch("[[:digit:]]+", "12345") == 1)
+    assert(re.fullmatch("[[:xdigit:]]+", "deadBEEF09") == 1)
+    assert(re.fullmatch("[[:alpha:]]+[[:punct:]]", "Hi!") == 1)
+    assert(re.fullmatch("[a-z0-9._-]+@[a-z0-9-]+\\.[a-z]{2,6}", "user_1@strata.dev") == 1)
+}
+
+@tag("std")
+test "re alternation, groups, captures, and non-capturing groups" {
+    assert(re.search("cat|dog|bird", "I have a dog!") == 9)
+    assert(re.search("(?:foo|bar)+", "zzbarfoox") == 2)
+    assert(re.group_end(0) == 8)
+    s = re.search("(\\w+)=(\\d+)", "k=10 count=42 end")
+    assert(s == 0)
+    assert(re.group_count() == 2)
+    assert(string.eq(re.group_slice("k=10 count=42 end", 0), "k=10") == 1)
+    assert(string.eq(re.group_slice("k=10 count=42 end", 1), "k") == 1)
+    assert(string.eq(re.group_slice("k=10 count=42 end", 2), "10") == 1)
+    s2 = re.search("([0-9]{4})-([0-9]{2})-([0-9]{2})", "date: 2026-12-23!")
+    assert(s2 == 6)
+    assert(string.eq(re.group_slice("date: 2026-12-23!", 1), "2026") == 1)
+    assert(string.eq(re.group_slice("date: 2026-12-23!", 2), "12") == 1)
+    assert(string.eq(re.group_slice("date: 2026-12-23!", 3), "23") == 1)
+}
+
+@tag("std")
+test "re lazy vs greedy quantifiers and bounded {n,m}" {
+    assert(re.search("a.*b", "a1b2b") == 0)
+    assert(re.group_end(0) == 5)
+    assert(re.search("a.*?b", "a1b2b") == 0)
+    assert(re.group_end(0) == 3)
+    assert(re.search("a+?", "aaa") == 0)
+    assert(re.group_end(0) == 1)
+    assert(re.fullmatch("x{3}", "xxx") == 1)
+    assert(re.fullmatch("x{3}", "xx") == 0)
+    assert(re.fullmatch("x{2,4}", "xxxx") == 1)
+    assert(re.fullmatch("x{2,4}", "xxxxx") == 0)
+    assert(re.fullmatch("x{2,}", "xxxxxx") == 1)
+    assert(re.fullmatch("(ab){2,3}", "ababab") == 1)
+    assert(re.fullmatch("(ab){2,3}", "ab") == 0)
+}
+
+@tag("std")
+test "re word boundaries, flags, and inline flags" {
+    assert(re.search("\\bcat\\b", "scatter cat!") == 8)
+    assert(re.search("\\Bcat", "scatter") == 1)
+    assert(re.search_flags("hello", "HeLLo", re.flag_icase()) == 0)
+    assert(re.search("(?i)world", "hi WoRLd") == 3)
+    assert(re.search_flags("^bar", "foo\nbar", re.flag_multiline()) == 4)
+    assert(re.search("(?m)end$", "end\nnext") == 0)
+    assert(re.fullmatch("a.b", "a\nb") == 0)
+    assert(re.fullmatch_flags("a.b", "a\nb", re.flag_dotall()) == 1)
+    assert(re.fullmatch("(?s)a.b", "a\nb") == 1)
+}
+
+@tag("std")
+test "re find_all, count, replace with backrefs, split, escape, validate" {
+    n = re.find_all("\\d+", "a1 b22 c333", _s_buf.ptr, _e_buf.ptr, 16, 0)
+    assert(n == 3)
+    assert(__mem_ld64(_s_buf.ptr + 0) == 1)
+    assert(__mem_ld64(_e_buf.ptr + 0) == 2)
+    assert(__mem_ld64(_s_buf.ptr + 16) == 8)
+    assert(__mem_ld64(_e_buf.ptr + 16) == 11)
+    assert(re.count("\\b[a-z]+\\b", "one two three 4") == 3)
+
+    wn = re.replace("(\\w+)=(\\d+)", "x=1 y=22", "[\\1:\\2]", _out_buf.ptr, 512)
+    assert(string.eq(_out_buf[0..wn], "[x:1] [y:22]") == 1)
+
+    wn2 = re.replace_n("\\d+", "1 2 3 4", "X", 2, 0, _out_buf.ptr, 512)
+    assert(string.eq(_out_buf[0..wn2], "X X 3 4") == 1)
+
+    pn = re.split(",\\s*", "a, b,c,  d", _s_buf.ptr, _e_buf.ptr, 16, 0)
+    assert(pn == 4)
+    txt = "a, b,c,  d"
+    assert(string.eq(txt[__mem_ld64(_s_buf.ptr + 24)..__mem_ld64(_e_buf.ptr + 24)], "d") == 1)
+
+    en = re.escape("a.b+c(d)?[e]", _out_buf.ptr, 512)
+    assert(string.eq(_out_buf[0..en], "a\\.b\\+c\\(d\\)\\?\\[e\\]") == 1)
+
+    assert(re.validate("(a|b)+\\d{2,4}") == 1)
+    assert(re.validate("(unclosed") == 0)
+    assert(re.validate("[abc") == 0)
+    assert(re.validate("a{5,2}") == 0)
+    assert(re.validate("*bad") == 0)
+}
+
+@tag("std")
+test "re linear-time Pike-VM avoids catastrophic ReDoS backtracking" {
+    assert(re.search("(a+)+b", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") == -1)
+    assert(re.search("(a+)+b", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab") == 0)
+}
+
+@tag("std")
+test "re backreferences and multi-way alternation" {
+    assert(re.fullmatch("a|b|c", "a") == 1)
+    assert(re.fullmatch("a|b|c", "b") == 1)
+    assert(re.fullmatch("a|b|c", "c") == 1)
+    assert(re.fullmatch("a|b|c", "d") == 0)
+    assert(re.search("(\\w+)\\s+\\1", "hi foo foo bye") == 3)
+    assert(re.search("(\\w+)\\s+\\1", "hi foo bar bye") == -1)
+    assert(re.search("<(\\w+)>.*?</\\1>", "x <b>ok</b> y") == 2)
+    assert(string.eq(re.group_slice("x <b>ok</b> y", 1), "b") == 1)
 }
 
 exit(0)

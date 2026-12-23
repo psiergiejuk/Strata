@@ -1,0 +1,84 @@
+//! Unit tests for std.csv
+
+import std.csv
+import std.arena
+import std.math
+
+buf _doc[1024]
+buf _out[256]
+buf _ok[16]
+buf _wbuf[512]
+
+fn _put(dst: i64, s: []u8) -> i64 {
+    for i in 0..s.len { arena.wr8(dst + i, s[i]) }
+    return s.len
+}
+
+fn _eq_s(ptr: i64, plen: i64, s: []u8) -> i64 {
+    if plen != s.len { return 0 }
+    for i in 0..plen {
+        if arena.rd8(ptr + i) != s[i] { return 0 }
+    }
+    return 1
+}
+
+test "RFC 4180 quoted fields, escaped quotes, embedded comma & newline" {
+    n = _put(_doc.ptr, "name,age,score,note\r\nAlice,30,9.5,\"hello, \"\"world\"\"\"\r\nBob,-7,1.25e2,\"line1\nline2\"\r\n")
+    assert(csv.count_rows(_doc.ptr, n) == 3)
+    assert(csv.row_count_fields(_doc.ptr, n, 0, 44) == 4)
+
+    r1 = csv.row_offset(_doc.ptr, n, 1)
+    assert(r1 > 0)
+    fl = csv.get_field(_doc.ptr, n, r1, 3, 44, _out.ptr, 256)
+    assert(_eq_s(_out.ptr, fl, "hello, \"world\"") == 1)
+
+    l2 = csv.get_cell_by_header(_doc.ptr, n, 2, "note", 44, _out.ptr, 256)
+    assert(_eq_s(_out.ptr, l2, "line1\nline2") == 1)
+
+    assert(csv.find_header_col(_doc.ptr, n, "score", 44, _out.ptr, 256) == 2)
+    assert(csv.find_header_col(_doc.ptr, n, "missing", 44, _out.ptr, 256) == -1)
+}
+
+test "typed parse_i64 and parse_f64 cells" {
+    n = _put(_doc.ptr, "name,age,score\nAlice,30,9.5\nBob,-7,1.25e2\nBad,12x,abc\n")
+    al = csv.get_cell_by_header(_doc.ptr, n, 1, "age", 44, _out.ptr, 256)
+    assert(csv.parse_i64(_out.ptr, al, _ok.ptr) == 30 and __mem_ld64(_ok.ptr) == 1)
+
+    bl = csv.get_cell_by_header(_doc.ptr, n, 2, "age", 44, _out.ptr, 256)
+    assert(csv.parse_i64(_out.ptr, bl, _ok.ptr) == -7 and __mem_ld64(_ok.ptr) == 1)
+
+    sl = csv.get_cell_by_header(_doc.ptr, n, 2, "score", 44, _out.ptr, 256)
+    fv = csv.parse_f64(_out.ptr, sl, _ok.ptr)
+    assert(__mem_ld64(_ok.ptr) == 1 and math.fabs(fv - 125.0) < 1.0e-9)
+
+    xl = csv.get_cell(_doc.ptr, n, 3, 1, 44, _out.ptr, 256)
+    _z1 = csv.parse_i64(_out.ptr, xl, _ok.ptr)
+    assert(__mem_ld64(_ok.ptr) == 0)
+    fl2 = csv.get_cell(_doc.ptr, n, 3, 2, 44, _out.ptr, 256)
+    _z2 = csv.parse_f64(_out.ptr, fl2, _ok.ptr)
+    assert(__mem_ld64(_ok.ptr) == 0)
+}
+
+test "TSV custom delimiter and auto-quoting writer round-trip" {
+    n = _put(_doc.ptr, "k\tv\nalpha\t42\nbeta\t99\n")
+    vl = csv.get_cell(_doc.ptr, n, 2, 1, 9, _out.ptr, 256)
+    assert(csv.parse_i64(_out.ptr, vl, _ok.ptr) == 99 and __mem_ld64(_ok.ptr) == 1)
+
+    # Writer emits quotes only when needed and doubles embedded quotes
+    p = 0
+    l1 = _put(_doc.ptr, "plain")
+    p = csv.write_field(_doc.ptr, l1, 44, _wbuf.ptr, 512, p)
+    p = csv.write_delim(44, _wbuf.ptr, 512, p)
+    l2 = _put(_doc.ptr, "a, \"b\"")
+    p = csv.write_field(_doc.ptr, l2, 44, _wbuf.ptr, 512, p)
+    p = csv.write_delim(44, _wbuf.ptr, 512, p)
+    p = csv.write_i64(-1234, _wbuf.ptr, 512, p)
+    p = csv.write_newline(0, _wbuf.ptr, 512, p)
+    assert(_eq_s(_wbuf.ptr, p, "plain,\"a, \"\"b\"\"\",-1234\n") == 1)
+
+    # Parse back what writer emitted
+    c1 = csv.get_cell(_wbuf.ptr, p, 0, 1, 44, _out.ptr, 256)
+    assert(_eq_s(_out.ptr, c1, "a, \"b\"") == 1)
+    c2 = csv.get_cell(_wbuf.ptr, p, 0, 2, 44, _out.ptr, 256)
+    assert(csv.parse_i64(_out.ptr, c2, _ok.ptr) == -1234 and __mem_ld64(_ok.ptr) == 1)
+}

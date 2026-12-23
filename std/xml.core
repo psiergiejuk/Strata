@@ -1,0 +1,367 @@
+//! STRATA Standard Library: xml
+//! Zero-libc, zero-heap streaming XML / SVG / HTML-lite parser & auto-escaping builder:
+//! - Token kinds: 0=EOF, 1=OPEN, 2=CLOSE, 3=SELF_CLOSE, 4=TEXT, 5=COMMENT, 6=CDATA, 7=PI
+//! - Attribute lookup with full entity unescaping (`&lt; &gt; &amp; &quot; &apos; &#NNN; &#xHH;`)
+//! - Element search (`find_element`) & inner text extraction (`element_text`)
+//! - Safe XML writer (`write_open`, `write_attr`, `write_text`, `write_close`, `write_self_close`)
+
+import std.arena
+
+buf _xml_tk[40]
+
+@no_alloc
+fn _is_ws(c: i64) -> i64 {
+    if c == 32 or c == 9 or c == 10 or c == 13 { return 1 }
+    return 0
+}
+
+@no_alloc
+fn _is_name_ch(c: i64) -> i64 {
+    if c >= 65 and c <= 90 { return 1 }
+    if c >= 97 and c <= 122 { return 1 }
+    if c >= 48 and c <= 57 { return 1 }
+    if c == 95 or c == 45 or c == 58 or c == 46 { return 1 }
+    return 0
+}
+
+@no_alloc
+fn _hex_val(c: i64) -> i64 {
+    if c >= 48 and c <= 57 { return c - 48 }
+    if c >= 65 and c <= 70 { return c - 55 }
+    if c >= 97 and c <= 102 { return c - 87 }
+    return -1
+}
+
+@no_alloc
+fn _eq_bytes_slice(ptr: i64, n: i64, s: []u8) -> i64 {
+    if n != s.len { return 0 }
+    for i in 0..n {
+        if arena.rd8(ptr + i) != s[i] { return 0 }
+    }
+    return 1
+}
+
+@no_alloc
+fn _starts_with(ptr: i64, pos: i64, n: i64, s: []u8) -> i64 {
+    if pos + s.len > n { return 0 }
+    for i in 0..s.len {
+        if arena.rd8(ptr + pos + i) != s[i] { return 0 }
+    }
+    return 1
+}
+
+# ============================================================================
+# Entity Decoding & Encoding
+# ============================================================================
+
+@no_alloc
+fn _emit_utf8(cp: i64, dst: i64, op: i64, cap: i64) -> i64 {
+    if cp < 128 {
+        if op >= cap { return -1 }
+        arena.wr8(dst + op, cp); return op + 1
+    }
+    if cp < 2048 {
+        if op + 2 > cap { return -1 }
+        arena.wr8(dst + op, 0xC0 | ((cp >> 6) & 31))
+        arena.wr8(dst + op + 1, 0x80 | (cp & 63))
+        return op + 2
+    }
+    if op + 3 > cap { return -1 }
+    arena.wr8(dst + op, 0xE0 | ((cp >> 12) & 15))
+    arena.wr8(dst + op + 1, 0x80 | ((cp >> 6) & 63))
+    arena.wr8(dst + op + 2, 0x80 | (cp & 63))
+    return op + 3
+}
+
+/// Decodes XML entities inside `src_ptr[0..n)` into `dst_ptr[0..cap)`.
+@no_alloc
+fn unescape(src_ptr: i64, n: i64, dst_ptr: i64, cap: i64) -> i64 {
+    i = 0
+    op = 0
+    loop i < n {
+        c = arena.rd8(src_ptr + i)
+        if c == 38 {
+            semi = i + 1
+            loop semi < n and semi - i < 12 and arena.rd8(src_ptr + semi) != 59 { semi += 1 }
+            if semi < n and arena.rd8(src_ptr + semi) == 59 {
+                ep = src_ptr + i + 1
+                el = semi - i - 1
+                cp = -1
+                if _eq_bytes_slice(ep, el, "lt") == 1 { cp = 60 }
+                else if _eq_bytes_slice(ep, el, "gt") == 1 { cp = 62 }
+                else if _eq_bytes_slice(ep, el, "amp") == 1 { cp = 38 }
+                else if _eq_bytes_slice(ep, el, "quot") == 1 { cp = 34 }
+                else if _eq_bytes_slice(ep, el, "apos") == 1 { cp = 39 }
+                else if el >= 2 and arena.rd8(ep) == 35 {
+                    if arena.rd8(ep + 1) == 120 or arena.rd8(ep + 1) == 88 {
+                        v = 0; ok = 1
+                        k = 2
+                        loop k < el {
+                            hv = _hex_val(arena.rd8(ep + k))
+                            if hv < 0 { ok = 0; break }
+                            v = (v << 4) | hv; k += 1
+                        }
+                        if ok == 1 and el > 2 { cp = v }
+                    } else {
+                        v = 0; ok = 1
+                        k = 1
+                        loop k < el {
+                            d = arena.rd8(ep + k) - 48
+                            if d < 0 or d > 9 { ok = 0; break }
+                            v = v * 10 + d; k += 1
+                        }
+                        if ok == 1 { cp = v }
+                    }
+                }
+                if cp >= 0 {
+                    op = _emit_utf8(cp, dst_ptr, op, cap)
+                    if op < 0 { return -1 }
+                    i = semi + 1
+                    continue
+                }
+            }
+        }
+        if op >= cap { return -1 }
+        arena.wr8(dst_ptr + op, c)
+        op += 1; i += 1
+    }
+    return op
+}
+
+# ============================================================================
+# Streaming Tokenizer
+# Writes 5 i64 fields into `tok_out` (40 bytes):
+#   [0]=kind  [1]=start_off  [2]=end_off  [3]=name_off  [4]=name_len
+# Returns next cursor position (or -1 on syntax error).
+# ============================================================================
+
+@no_alloc
+fn next_token(doc: i64, n: i64, pos: i64, tok_out: i64) -> i64 {
+    for k in 0..5 { _z = __mem_st64(tok_out + k * 8, 0) }
+    if pos >= n { return n }
+    if arena.rd8(doc + pos) != 60 {
+        # TEXT node until next '<'
+        end = pos
+        loop end < n and arena.rd8(doc + end) != 60 { end += 1 }
+        _z0 = __mem_st64(tok_out + 0, 4)
+        _z1 = __mem_st64(tok_out + 8, pos)
+        _z2 = __mem_st64(tok_out + 16, end)
+        return end
+    }
+    # Comment <!-- ... -->
+    if _starts_with(doc, pos, n, "<!--") == 1 {
+        e = pos + 4
+        loop e + 2 < n {
+            if arena.rd8(doc + e) == 45 and arena.rd8(doc + e + 1) == 45 and arena.rd8(doc + e + 2) == 62 {
+                _z0 = __mem_st64(tok_out + 0, 5)
+                _z1 = __mem_st64(tok_out + 8, pos + 4)
+                _z2 = __mem_st64(tok_out + 16, e)
+                return e + 3
+            }
+            e += 1
+        }
+        return -1
+    }
+    # CDATA <![CDATA[ ... ]]>
+    if _starts_with(doc, pos, n, "<![CDATA[") == 1 {
+        e = pos + 9
+        loop e + 2 < n {
+            if arena.rd8(doc + e) == 93 and arena.rd8(doc + e + 1) == 93 and arena.rd8(doc + e + 2) == 62 {
+                _z0 = __mem_st64(tok_out + 0, 6)
+                _z1 = __mem_st64(tok_out + 8, pos + 9)
+                _z2 = __mem_st64(tok_out + 16, e)
+                return e + 3
+            }
+            e += 1
+        }
+        return -1
+    }
+    # Processing instruction <? ... ?>
+    if _starts_with(doc, pos, n, "<?") == 1 {
+        e = pos + 2
+        loop e + 1 < n {
+            if arena.rd8(doc + e) == 63 and arena.rd8(doc + e + 1) == 62 {
+                _z0 = __mem_st64(tok_out + 0, 7)
+                _z1 = __mem_st64(tok_out + 8, pos + 2)
+                _z2 = __mem_st64(tok_out + 16, e)
+                return e + 2
+            }
+            e += 1
+        }
+        return -1
+    }
+    # Close tag </name>
+    is_close = 0
+    ns = pos + 1
+    if ns < n and arena.rd8(doc + ns) == 47 { is_close = 1; ns += 1 }
+    ne = ns
+    loop ne < n and _is_name_ch(arena.rd8(doc + ne)) == 1 { ne += 1 }
+    if ne == ns { return -1 }
+    e = ne
+    in_q = 0
+    loop e < n {
+        c = arena.rd8(doc + e)
+        if in_q != 0 {
+            if c == in_q { in_q = 0 }
+        } else {
+            if c == 34 or c == 39 { in_q = c }
+            else if c == 62 { break }
+        }
+        e += 1
+    }
+    if e >= n { return -1 }
+    kind = 1
+    if is_close == 1 { kind = 2 }
+    else if e > ne and arena.rd8(doc + e - 1) == 47 { kind = 3 }
+    _z0 = __mem_st64(tok_out + 0, kind)
+    _z1 = __mem_st64(tok_out + 8, pos)
+    _z2 = __mem_st64(tok_out + 16, e + 1)
+    _z3 = __mem_st64(tok_out + 24, ns)
+    _z4 = __mem_st64(tok_out + 32, ne - ns)
+    return e + 1
+}
+
+# ============================================================================
+# Attribute & Element Helpers
+# ============================================================================
+
+/// Reads attribute `name` from a tag slice `<tag a="1" b='2'>` into `out_ptr[0..cap)`.
+/// Decodes XML entities. Returns unescaped length or -1 if absent.
+@no_alloc
+fn get_attr(tag_ptr: i64, tag_len: i64, name: []u8, out_ptr: i64, cap: i64) -> i64 {
+    i = 1
+    loop i < tag_len and _is_name_ch(arena.rd8(tag_ptr + i)) == 1 { i += 1 }
+    loop i < tag_len {
+        loop i < tag_len and _is_ws(arena.rd8(tag_ptr + i)) == 1 { i += 1 }
+        if i >= tag_len or arena.rd8(tag_ptr + i) == 62 or arena.rd8(tag_ptr + i) == 47 { break }
+        ks = i
+        loop i < tag_len and _is_name_ch(arena.rd8(tag_ptr + i)) == 1 { i += 1 }
+        ke = i
+        if ke == ks { i += 1; continue }
+        loop i < tag_len and _is_ws(arena.rd8(tag_ptr + i)) == 1 { i += 1 }
+        if i >= tag_len or arena.rd8(tag_ptr + i) != 61 { continue }
+        i += 1
+        loop i < tag_len and _is_ws(arena.rd8(tag_ptr + i)) == 1 { i += 1 }
+        if i >= tag_len { break }
+        q = arena.rd8(tag_ptr + i)
+        if q != 34 and q != 39 { break }
+        i += 1
+        vs = i
+        loop i < tag_len and arena.rd8(tag_ptr + i) != q { i += 1 }
+        ve = i
+        if i < tag_len { i += 1 }
+        if _eq_bytes_slice(tag_ptr + ks, ke - ks, name) == 1 {
+            return unescape(tag_ptr + vs, ve - vs, out_ptr, cap)
+        }
+    }
+    return -1
+}
+
+/// Finds first element opening (or self-closing) tag named `tag` starting at `start_pos`.
+/// Writes token info to `tok_out` (40 bytes) and returns cursor after tag, or -1 if not found.
+@no_alloc
+fn find_element(doc: i64, n: i64, start_pos: i64, tag: []u8, tok_out: i64) -> i64 {
+    p = start_pos
+    loop p < n {
+        nxt = next_token(doc, n, p, tok_out)
+        if nxt < 0 { return -1 }
+        k = __mem_ld64(tok_out + 0)
+        if k == 1 or k == 3 {
+            no = __mem_ld64(tok_out + 24)
+            nl = __mem_ld64(tok_out + 32)
+            if _eq_bytes_slice(doc + no, nl, tag) == 1 { return nxt }
+        }
+        if nxt == p { break }
+        p = nxt
+    }
+    return -1
+}
+
+/// Extracts decoded direct text content of the first `<tag>...</tag>` element.
+@no_alloc
+fn element_text(doc: i64, n: i64, tag: []u8, out_ptr: i64, cap: i64) -> i64 {
+    after_open = find_element(doc, n, 0, tag, _xml_tk.ptr)
+    if after_open < 0 or __mem_ld64(_xml_tk.ptr + 0) == 3 { return -1 }
+    p = after_open
+    op = 0
+    loop p < n {
+        nxt = next_token(doc, n, p, _xml_tk.ptr)
+        if nxt < 0 { return -1 }
+        k = __mem_ld64(_xml_tk.ptr + 0)
+        if k == 2 { return op }
+        if k == 4 {
+            ts = __mem_ld64(_xml_tk.ptr + 8)
+            te = __mem_ld64(_xml_tk.ptr + 16)
+            wl = unescape(doc + ts, te - ts, out_ptr + op, cap - op)
+            if wl < 0 { return -1 }
+            op += wl
+        } else if k == 6 {
+            ts = __mem_ld64(_xml_tk.ptr + 8)
+            te = __mem_ld64(_xml_tk.ptr + 16)
+            ln = te - ts
+            if op + ln > cap { return -1 }
+            for i in 0..ln { arena.wr8(out_ptr + op + i, arena.rd8(doc + ts + i)) }
+            op += ln
+        }
+        p = nxt
+    }
+    return op
+}
+
+# ============================================================================
+# Auto-Escaping XML Builder
+# ============================================================================
+
+@no_alloc
+fn _ws(dst: i64, pos: i64, cap: i64, s: []u8) -> i64 {
+    if pos < 0 or pos + s.len > cap { return -1 }
+    for i in 0..s.len { arena.wr8(dst + pos + i, s[i]) }
+    return pos + s.len
+}
+
+@no_alloc
+fn write_escaped(src_ptr: i64, src_len: i64, dst: i64, pos: i64, cap: i64) -> i64 {
+    p = pos
+    for i in 0..src_len {
+        if p < 0 { return -1 }
+        c = arena.rd8(src_ptr + i)
+        if c == 60 { p = _ws(dst, p, cap, "&lt;") }
+        else if c == 62 { p = _ws(dst, p, cap, "&gt;") }
+        else if c == 38 { p = _ws(dst, p, cap, "&amp;") }
+        else if c == 34 { p = _ws(dst, p, cap, "&quot;") }
+        else if c == 39 { p = _ws(dst, p, cap, "&apos;") }
+        else {
+            if p >= cap { return -1 }
+            arena.wr8(dst + p, c); p += 1
+        }
+    }
+    return p
+}
+
+@no_alloc
+fn write_open_start(tag: []u8, dst: i64, pos: i64, cap: i64) -> i64 {
+    p = _ws(dst, pos, cap, "<")
+    return _ws(dst, p, cap, tag)
+}
+
+@no_alloc
+fn write_attr(name: []u8, val_ptr: i64, val_len: i64, dst: i64, pos: i64, cap: i64) -> i64 {
+    p = _ws(dst, pos, cap, " ")
+    p = _ws(dst, p, cap, name)
+    p = _ws(dst, p, cap, "=\"")
+    p = write_escaped(val_ptr, val_len, dst, p, cap)
+    return _ws(dst, p, cap, "\"")
+}
+
+@no_alloc
+fn write_open_end(self_close: i64, dst: i64, pos: i64, cap: i64) -> i64 {
+    if self_close == 1 { return _ws(dst, pos, cap, "/>") }
+    return _ws(dst, pos, cap, ">")
+}
+
+@no_alloc
+fn write_close(tag: []u8, dst: i64, pos: i64, cap: i64) -> i64 {
+    p = _ws(dst, pos, cap, "</")
+    p = _ws(dst, p, cap, tag)
+    return _ws(dst, p, cap, ">")
+}

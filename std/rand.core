@@ -1,0 +1,471 @@
+//! STRATA Standard Library: rand
+//! Deterministic, zero-libc, zero-heap pseudo-random number generators & distributions:
+//! - SplitMix64 (Stafford Mix13)
+//! - Xoshiro256++ (Blackman & Vigna 2019, default generator)
+//! - PCG32 (O'Neill XSH-RR 64->32)
+//! - Exact 53-bit uniform f64 in [0, 1), unbiased Lemire/rejection range_i64
+//! - Box-Muller normal_f64, exponential, lognormal, gamma (Marsaglia-Tsang), Poisson
+//! - Fisher-Yates shuffle (i64/f64), weighted_choice, sample_k, unit_circle, unit_sphere
+//! - Optional OS entropy seeding via std.crypto.random_i64()
+
+import std.math
+import std.crypto
+
+# ============================================================================
+# Generator state (SplitMix64, Xoshiro256++, PCG32)
+# ============================================================================
+
+var _sm_state: i64 = 0x243F6A8885A308D3
+table _xo_s[4] { v: i64 }
+var _xo_ready: i64 = 0
+var _pcg_state: i64 = 0x853C49E6748FEA9B
+var _pcg_inc: i64 = 0xDA3E39CB94B95BDB
+var _gauss_has: i64 = 0
+var _gauss_spare: f64 = 0.0
+
+# ----------------------------------------------------------------------------
+# Bitwise helpers (exact 64-bit unsigned arithmetic via two's complement masks)
+# ----------------------------------------------------------------------------
+
+@no_alloc
+fn _rotl(x: i64, k: i64) -> i64 {
+    rk = 64 - k
+    hi = x << k
+    lo = (x >> rk) & ((1 << k) - 1)
+    return hi | lo
+}
+
+@no_alloc
+fn _lshr(x: i64, k: i64) -> i64 {
+    if k <= 0 { return x }
+    if k >= 64 { return 0 }
+    mask = (1 << (64 - k)) - 1
+    return (x >> k) & mask
+}
+
+@no_alloc
+fn _u64_lt(a: i64, b: i64) -> i64 {
+    sa = (a >> 63) & 1
+    sb = (b >> 63) & 1
+    if sa != sb {
+        if sa == 0 { return 1 }
+        return 0
+    }
+    if a < b { return 1 }
+    return 0
+}
+
+@no_alloc
+fn _rd_i64(ptr: i64, idx: i64) -> i64 = __mem_ld64(ptr + idx * 8)
+
+@no_alloc
+fn _wr_i64(ptr: i64, idx: i64, val: i64) {
+    _z = __mem_st64(ptr + idx * 8, val)
+}
+
+@no_alloc
+fn _rd_f64(ptr: i64, idx: i64) -> f64 {
+    bits = __mem_ld64(ptr + idx * 8)
+    return f64_from_bits(bits)
+}
+
+@no_alloc
+fn _wr_f64(ptr: i64, idx: i64, val: f64) {
+    _z = __mem_st64(ptr + idx * 8, f64_bits(val))
+}
+
+# ============================================================================
+# SplitMix64 (Stafford Mix13)
+# ============================================================================
+
+@no_alloc
+fn splitmix64_seed(s: i64) {
+    _sm_state = s
+}
+
+@no_alloc
+fn splitmix64_next() -> i64 {
+    _sm_state = _sm_state + 0x9E3779B97F4A7C15
+    z = _sm_state
+    z = (z ^ _lshr(z, 30)) * 0xBF58476D1CE4E5B9
+    z = (z ^ _lshr(z, 27)) * 0x94D049BB133111EB
+    return z ^ _lshr(z, 31)
+}
+
+@no_alloc
+fn _splitmix_step(val: i64) -> i64 {
+    z = val + 0x9E3779B97F4A7C15
+    z = (z ^ _lshr(z, 30)) * 0xBF58476D1CE4E5B9
+    z = (z ^ _lshr(z, 27)) * 0x94D049BB133111EB
+    return z ^ _lshr(z, 31)
+}
+
+# ============================================================================
+# Xoshiro256++ (default global stream)
+# ============================================================================
+
+@no_alloc
+fn seed(s: i64) {
+    st = s
+    for i in 0..4 {
+        st = st + 0x9E3779B97F4A7C15
+        z = st
+        z = (z ^ _lshr(z, 30)) * 0xBF58476D1CE4E5B9
+        z = (z ^ _lshr(z, 27)) * 0x94D049BB133111EB
+        _xo_s.v[i] = z ^ _lshr(z, 31)
+    }
+    if (_xo_s.v[0] | _xo_s.v[1] | _xo_s.v[2] | _xo_s.v[3]) == 0 {
+        _xo_s.v[0] = 0x9E3779B97F4A7C15
+    }
+    _xo_ready = 1
+    _gauss_has = 0
+}
+
+@no_alloc
+fn seed_4(s0: i64, s1: i64, s2: i64, s3: i64) {
+    _xo_s.v[0] = s0
+    _xo_s.v[1] = s1
+    _xo_s.v[2] = s2
+    _xo_s.v[3] = s3
+    if (s0 | s1 | s2 | s3) == 0 {
+        _xo_s.v[0] = 1
+    }
+    _xo_ready = 1
+    _gauss_has = 0
+}
+
+fn seed_os() {
+    a = crypto.random_i64()
+    b = crypto.random_i64()
+    seed(a ^ _rotl(b, 17))
+}
+
+@no_alloc
+fn next_u64() -> i64 {
+    if _xo_ready == 0 {
+        seed(0x123456789ABCDEF0)
+    }
+    s0 = _xo_s.v[0]
+    s1 = _xo_s.v[1]
+    s2 = _xo_s.v[2]
+    s3 = _xo_s.v[3]
+    res = _rotl(s0 + s3, 23) + s0
+    t = s1 << 17
+    s2 = s2 ^ s0
+    s3 = s3 ^ s1
+    s1 = s1 ^ s2
+    s0 = s0 ^ s3
+    s2 = s2 ^ t
+    s3 = _rotl(s3, 45)
+    _xo_s.v[0] = s0
+    _xo_s.v[1] = s1
+    _xo_s.v[2] = s2
+    _xo_s.v[3] = s3
+    return res
+}
+
+@no_alloc
+fn jump() {
+    if _xo_ready == 0 { seed(0x123456789ABCDEF0) }
+    s0 = 0
+    s1 = 0
+    s2 = 0
+    s3 = 0
+    table _jc[4] = [0x180EC6D33CFD0ABA, 0xD5A61266F0C9392C, 0xA9582618E03FC9AA, 0x39ABDC4529B1661C]
+    for i in 0..4 {
+        jc_v = _jc.v[i]
+        for b in 0..64 {
+            if ((jc_v >> b) & 1) != 0 {
+                s0 = s0 ^ _xo_s.v[0]
+                s1 = s1 ^ _xo_s.v[1]
+                s2 = s2 ^ _xo_s.v[2]
+                s3 = s3 ^ _xo_s.v[3]
+            }
+            _dummy = next_u64()
+        }
+    }
+    _xo_s.v[0] = s0
+    _xo_s.v[1] = s1
+    _xo_s.v[2] = s2
+    _xo_s.v[3] = s3
+    _gauss_has = 0
+}
+
+# ============================================================================
+# PCG32 (O'Neill XSH-RR 64->32)
+# ============================================================================
+
+@no_alloc
+fn pcg32_next() -> i64 {
+    old = _pcg_state
+    _pcg_state = old * 6364136223846793005 + _pcg_inc
+    xsh = _lshr(_lshr(old, 18) ^ old, 27) & 0xFFFFFFFF
+    rot = _lshr(old, 59) & 31
+    if rot == 0 { return xsh }
+    return ((xsh >> rot) | (xsh << (32 - rot))) & 0xFFFFFFFF
+}
+
+@no_alloc
+fn pcg32_seed(initstate: i64, initseq: i64) {
+    _pcg_state = 0
+    _pcg_inc = (initseq << 1) | 1
+    _d1 = pcg32_next()
+    _pcg_state = _pcg_state + initstate
+    _d2 = pcg32_next()
+}
+
+# ============================================================================
+# Uniform & Bounded Sampling
+# ============================================================================
+
+@no_alloc
+fn next_u32() -> i64 = _lshr(next_u64(), 32) & 0xFFFFFFFF
+
+@no_alloc
+fn next_pos_i64() -> i64 = next_u64() & 0x7FFFFFFFFFFFFFFF
+
+@no_alloc
+fn next_f64() -> f64 {
+    top53 = _lshr(next_u64(), 11)
+    return f64(top53) * (1.0 / 9007199254740992.0)
+}
+
+@no_alloc
+fn next_f64_signed() -> f64 = next_f64() * 2.0 - 1.0
+
+@no_alloc
+fn range_f64(lo: f64, hi: f64) -> f64 = lo + next_f64() * (hi - lo)
+
+/// Unbiased uniform integer in [lo, hi) using rejection sampling.
+/// Returns `lo` if `hi <= lo`.
+@no_alloc
+fn range_i64(lo: i64, hi: i64) -> i64 {
+    if hi <= lo { return lo }
+    span = hi - lo
+    if span == 1 { return lo }
+    if span > 0 {
+        limit = (0x7FFFFFFFFFFFFFFF / span) * span
+        loop 1 == 1 {
+            r = next_pos_i64()
+            if r < limit {
+                return lo + (r % span)
+            }
+        }
+    }
+    # Full-range fallback when span overflows signed i64
+    return next_u64()
+}
+
+@no_alloc
+fn range_incl(lo: i64, hi: i64) -> i64 {
+    if hi <= lo { return lo }
+    return range_i64(lo, hi + 1)
+}
+
+@no_alloc
+fn bernoulli(p: f64) -> i64 {
+    if p <= 0.0 { return 0 }
+    if p >= 1.0 { return 1 }
+    if next_f64() < p { return 1 }
+    return 0
+}
+
+@no_alloc
+fn chance(p: f64) -> i64 = bernoulli(p)
+
+# ============================================================================
+# Continuous & Discrete Distributions (require f64 callees defined above)
+# ============================================================================
+
+/// Standard normal N(0, 1) via polar Box-Muller with spare-value caching.
+@no_alloc
+fn normal_std() -> f64 {
+    if _gauss_has == 1 {
+        _gauss_has = 0
+        return _gauss_spare
+    }
+    loop 1 == 1 {
+        u = next_f64() * 2.0 - 1.0
+        v = next_f64() * 2.0 - 1.0
+        s = u * u + v * v
+        if s > 0.0 and s < 1.0 {
+            mul = math.sqrt(-2.0 * math.ln(s) / s)
+            _gauss_spare = v * mul
+            _gauss_has = 1
+            return u * mul
+        }
+    }
+    return 0.0
+}
+
+@no_alloc
+fn normal_f64(mean: f64, stddev: f64) -> f64 = mean + stddev * normal_std()
+
+@no_alloc
+fn exponential_f64(rate: f64) -> f64 {
+    if rate <= 0.0 { return 0.0 }
+    u = next_f64()
+    if u < 1.0e-300 { u = 1.0e-300 }
+    return -math.ln(u) / rate
+}
+
+@no_alloc
+fn lognormal_f64(mu: f64, sigma: f64) -> f64 = math.exp(normal_f64(mu, sigma))
+
+/// Gamma(alpha, beta) where beta is the scale parameter (mean = alpha * beta).
+/// Uses Marsaglia-Tsang (2000) rejection method.
+@no_alloc
+fn gamma_f64(alpha: f64, scale: f64) -> f64 {
+    if alpha <= 0.0 or scale <= 0.0 { return 0.0 }
+    if alpha < 1.0 {
+        u = next_f64()
+        if u < 1.0e-300 { u = 1.0e-300 }
+        return gamma_f64(alpha + 1.0, scale) * math.fpow(u, 1.0 / alpha)
+    }
+    d = alpha - 1.0 / 3.0
+    c = 1.0 / math.sqrt(9.0 * d)
+    loop 1 == 1 {
+        x = normal_std()
+        v = 1.0 + c * x
+        if v <= 0.0 { continue }
+        v3 = v * v * v
+        u = next_f64()
+        x2 = x * x
+        if u < 1.0 - 0.0331 * x2 * x2 {
+            return d * v3 * scale
+        }
+        if u < 1.0e-300 { u = 1.0e-300 }
+        if math.ln(u) < 0.5 * x2 + d * (1.0 - v3 + math.ln(v3)) {
+            return d * v3 * scale
+        }
+    }
+    return 0.0
+}
+
+@no_alloc
+fn poisson_i64(lam: f64) -> i64 {
+    if lam <= 0.0 { return 0 }
+    if lam < 30.0 {
+        lim = math.exp(-lam)
+        k = 0
+        p = 1.0
+        loop 1 == 1 {
+            k += 1
+            p = p * next_f64()
+            if p <= lim { return k - 1 }
+        }
+    }
+    # Normal approximation fallback for large lambda (clamped >= 0)
+    est = i64(lam + math.sqrt(lam) * normal_std() + 0.5)
+    if est < 0 { return 0 }
+    return est
+}
+
+# ============================================================================
+# Shuffling, Weighted Selection & Geometric Sampling
+# ============================================================================
+
+@no_alloc
+fn shuffle_i64(ptr: i64, n: i64) {
+    if n <= 1 { return }
+    i = n - 1
+    loop i > 0 {
+        j = range_i64(0, i + 1)
+        tmp = _rd_i64(ptr, i)
+        _wr_i64(ptr, i, _rd_i64(ptr, j))
+        _wr_i64(ptr, j, tmp)
+        i -= 1
+    }
+}
+
+@no_alloc
+fn shuffle_f64(ptr: i64, n: i64) {
+    if n <= 1 { return }
+    i = n - 1
+    loop i > 0 {
+        j = range_i64(0, i + 1)
+        tmp = _rd_f64(ptr, i)
+        _wr_f64(ptr, i, _rd_f64(ptr, j))
+        _wr_f64(ptr, j, tmp)
+        i -= 1
+    }
+}
+
+@no_alloc
+fn choice_idx(n: i64) -> i64 {
+    if n <= 0 { return -1 }
+    return range_i64(0, n)
+}
+
+/// Picks an index in 0..n proportional to non-negative f64 weights at `w_ptr`.
+@no_alloc
+fn weighted_choice(w_ptr: i64, n: i64) -> i64 {
+    if n <= 0 { return -1 }
+    total = 0.0
+    for i in 0..n {
+        w = _rd_f64(w_ptr, i)
+        if w > 0.0 { total = total + w }
+    }
+    if total <= 0.0 { return -1 }
+    target = next_f64() * total
+    acc = 0.0
+    last = n - 1
+    for i in 0..n {
+        w = _rd_f64(w_ptr, i)
+        if w > 0.0 {
+            acc = acc + w
+            last = i
+            if target < acc { return i }
+        }
+    }
+    return last
+}
+
+/// Samples `k` unique indices from 0..n into `out_ptr` (i64 array) via reservoir sampling.
+/// Returns number of indices written (`min(k, n)`).
+@no_alloc
+fn sample_k(n: i64, k: i64, out_ptr: i64) -> i64 {
+    if n <= 0 or k <= 0 { return 0 }
+    m = k
+    if m > n { m = n }
+    for i in 0..m {
+        _wr_i64(out_ptr, i, i)
+    }
+    i = m
+    loop i < n {
+        j = range_i64(0, i + 1)
+        if j < m {
+            _wr_i64(out_ptr, j, i)
+        }
+        i += 1
+    }
+    return m
+}
+
+/// Writes a uniform random unit 2D vector (x, y) into `out_ptr` (2 f64s).
+@no_alloc
+fn unit_circle(out_ptr: i64) {
+    ang = next_f64() * math.tau()
+    _wr_f64(out_ptr, 0, math.cos(ang))
+    _wr_f64(out_ptr, 1, math.sin(ang))
+}
+
+/// Writes a uniform random unit 3D vector (x, y, z) into `out_ptr` (3 f64s).
+@no_alloc
+fn unit_sphere(out_ptr: i64) {
+    z = next_f64() * 2.0 - 1.0
+    ang = next_f64() * math.tau()
+    r = math.sqrt(1.0 - z * z)
+    _wr_f64(out_ptr, 0, r * math.cos(ang))
+    _wr_f64(out_ptr, 1, r * math.sin(ang))
+    _wr_f64(out_ptr, 2, z)
+}
+
+/// Stateless 64-bit hash/mix for deterministic procedural noise / coordinates.
+@pure
+@no_alloc
+fn hash_coords(x: i64, y: i64, s: i64) -> i64 {
+    h = s ^ (x * 0x9E3779B97F4A7C15)
+    h = h ^ (y * 0xBF58476D1CE4E5B9)
+    return _splitmix_step(h)
+}

@@ -1,0 +1,191 @@
+//! Comprehensive unit tests for std.image and std.png (PIL/Pillow equivalent)
+
+import std.image
+import std.png
+import std.math
+
+buf _hist[2048]
+
+@tag("std")
+test "image lifecycle, pixels, and RGBA color packing" {
+    img = image.create_filled(16, 12, image.rgba(10, 20, 30, 255))
+    assert(img != 0)
+    assert(image.width(img) == 16)
+    assert(image.height(img) == 12)
+    c0 = image.get_px(img, 3, 4)
+    assert(image.ch_r(c0) == 10 and image.ch_g(c0) == 20 and image.ch_b(c0) == 30 and image.ch_a(c0) == 255)
+    image.set_px(img, 5, 6, image.rgba(200, 100, 50, 128))
+    c1 = image.get_px(img, 5, 6)
+    assert(image.ch_r(c1) == 200 and image.ch_g(c1) == 100 and image.ch_b(c1) == 50 and image.ch_a(c1) == 128)
+    cl = image.clone(img)
+    assert(image.get_px(cl, 5, 6) == c1)
+    assert(image.mse(img, cl) == 0.0)
+    image.free_img(cl)
+    image.free_img(img)
+}
+
+@tag("std")
+test "image codecs: PNG, BMP, TGA, PPM, PGM exact round-trip" {
+    src = image.create(24, 18)
+    for y in 0..18 {
+        for x in 0..24 {
+            image.set_px(src, x, y, image.rgba((x * 11) & 255, (y * 13) & 255, ((x + y) * 7) & 255, 255))
+        }
+    }
+    assert(image.save_png(src, "/tmp/strata_test.png") == 0)
+    assert(image.save_bmp(src, "/tmp/strata_test.bmp") == 0)
+    assert(image.save_tga(src, "/tmp/strata_test.tga") == 0)
+    assert(image.save_ppm(src, "/tmp/strata_test.ppm") == 0)
+    assert(image.save_pgm(src, "/tmp/strata_test.pgm") == 0)
+
+    p = image.load("/tmp/strata_test.png")
+    b = image.load("/tmp/strata_test.bmp")
+    t = image.load("/tmp/strata_test.tga")
+    m = image.load("/tmp/strata_test.ppm")
+    g = image.load("/tmp/strata_test.pgm")
+    assert(p != 0 and b != 0 and t != 0 and m != 0 and g != 0)
+    assert(image.mse(src, p) == 0.0)
+    assert(image.mse(src, b) == 0.0)
+    assert(image.mse(src, t) == 0.0)
+    assert(image.mse(src, m) == 0.0)
+    assert(image.width(g) == 24 and image.height(g) == 18)
+    image.free_img(p); image.free_img(b); image.free_img(t); image.free_img(m); image.free_img(g)
+    image.free_img(src)
+}
+
+@tag("std")
+test "image geometry: resize, crop, flip, rotate, paste, alpha_composite, blend" {
+    src = image.create(16, 12)
+    for y in 0..12 {
+        for x in 0..16 {
+            image.set_px(src, x, y, image.rgb(x * 16, y * 20, 128))
+        }
+    }
+    rn = image.resize_nearest(src, 32, 24)
+    rb = image.resize_bilinear(src, 32, 24)
+    rc = image.resize_bicubic(src, 32, 24)
+    assert(image.width(rn) == 32 and image.height(rn) == 24)
+    assert(image.width(rb) == 32 and image.height(rc) == 24)
+
+    cr = image.crop(src, 4, 3, 8, 6)
+    assert(image.get_px(cr, 0, 0) == image.get_px(src, 4, 3))
+
+    fh = image.flip_h(src)
+    fh2 = image.flip_h(fh)
+    assert(image.mse(src, fh2) == 0.0)
+
+    r90 = image.rotate90(src)
+    r270 = image.rotate270(r90)
+    assert(image.width(r90) == 12 and image.height(r90) == 16)
+    assert(image.mse(src, r270) == 0.0)
+
+    r180 = image.rotate180(image.rotate180(src))
+    assert(image.mse(src, r180) == 0.0)
+
+    rd = image.rotate_deg(src, 30.0)
+    assert(image.width(rd) == 16 and image.height(rd) == 12)
+
+    # Alpha composite 50% red over solid blue
+    bg = image.create_filled(8, 8, image.rgb(0, 0, 200))
+    fg = image.create_filled(4, 4, image.rgba(200, 0, 0, 128))
+    image.alpha_composite(bg, fg, 2, 2)
+    mc = image.get_px(bg, 3, 3)
+    assert(image.ch_r(mc) > 95 and image.ch_r(mc) < 105)
+    assert(image.ch_b(mc) > 95 and image.ch_b(mc) < 105)
+
+    bl = image.blend(image.create_filled(4, 4, image.rgb(0, 0, 0)), image.create_filled(4, 4, image.rgb(200, 100, 50)), 0.5)
+    assert(image.ch_r(image.get_px(bl, 0, 0)) == 100)
+
+    image.free_img(rn); image.free_img(rb); image.free_img(rc); image.free_img(cr)
+    image.free_img(fh); image.free_img(fh2); image.free_img(r90); image.free_img(r270)
+    image.free_img(r180); image.free_img(rd); image.free_img(bg); image.free_img(fg); image.free_img(bl)
+    image.free_img(src)
+}
+
+@tag("std")
+test "image color ops, Otsu threshold, filters, morphology, draw, stats" {
+    # Bimodal image for Otsu threshold
+    img = image.create(20, 20)
+    for y in 0..20 {
+        for x in 0..20 {
+            v = if x < 10 { 30 } else { 220 }
+            image.set_px(img, x, y, image.rgb(v, v, v))
+        }
+    }
+    ot = image.otsu_threshold(img)
+    assert(ot >= 30 and ot <= 220)
+
+    inv = image.invert(img)
+    assert(image.ch_r(image.get_px(inv, 2, 2)) == 225)
+
+    sob = image.sobel(img)
+    # Strong vertical edge near x=9..10
+    assert(image.ch_r(image.get_px(sob, 10, 10)) > 200)
+    assert(image.ch_r(image.get_px(sob, 2, 10)) == 0)
+
+    bl = image.box_blur(img, 1)
+    gb = image.gaussian_blur(img, 1.0)
+    sh = image.sharpen(img)
+    um = image.unsharp_mask(img, 1.0, 1.0)
+    ed = image.edge_detect(img)
+    em = image.emboss(img)
+    md = image.median3x3(img)
+    er = image.erode3x3(img)
+    dl = image.dilate3x3(img)
+    assert(bl != 0 and gb != 0 and sh != 0 and um != 0 and ed != 0 and em != 0 and md != 0 and er != 0 and dl != 0)
+    # Erode shrinks bright region at boundary x=10 -> 30
+    assert(image.ch_r(image.get_px(er, 10, 10)) == 30)
+    # Dilate grows bright region at boundary x=9 -> 220
+    assert(image.ch_r(image.get_px(dl, 9, 10)) == 220)
+
+    gs = image.grayscale(img)
+    sp = image.sepia(img)
+    ps = image.posterize(img, 2)
+    sl = image.solarize(img, 128)
+    br = image.brightness(img, 0.5)
+    ct = image.contrast(img, 1.2)
+    sa = image.saturation(img, 0.0)
+    gm = image.gamma_correct(img, 2.2)
+    ac = image.autocontrast(img)
+    eq = image.equalize(img)
+    assert(gs != 0 and sp != 0 and ps != 0 and sl != 0 and br != 0 and ct != 0 and sa != 0 and gm != 0 and ac != 0 and eq != 0)
+
+    hsv_r = image.hsv_to_rgba(0.0, 1.0, 1.0, 255)
+    assert(image.ch_r(hsv_r) == 255 and image.ch_g(hsv_r) == 0 and image.ch_b(hsv_r) == 0)
+
+    # Draw primitives
+    c = image.create_filled(64, 32, image.rgb(0, 0, 0))
+    image.draw_rect(c, 2, 2, 10, 10, image.rgb(255, 0, 0), 1)
+    image.draw_circle(c, 32, 16, 8, image.rgb(0, 255, 0), 1)
+    image.draw_line(c, 0, 0, 63, 31, image.rgb(0, 0, 255))
+    image.draw_ellipse(c, 50, 16, 8, 5, image.rgb(255, 255, 0), 1)
+    image.draw_triangle(c, 10, 20, 20, 30, 5, 30, image.rgb(255, 0, 255), 1)
+    image.draw_text(c, 4, 2, "STRATA", image.rgb(255, 255, 255), 1)
+    assert(image.ch_r(image.get_px(c, 5, 5)) == 255)
+    assert(image.ch_g(image.get_px(c, 32, 12)) == 255)
+    assert(image.ch_b(image.get_px(c, 0, 0)) == 255)
+
+    # Histogram & stats
+    image.histogram(img, 0, _hist.ptr)
+    h30 = __mem_ld64(_hist.ptr + 30 * 8)
+    h220 = __mem_ld64(_hist.ptr + 220 * 8)
+    assert(h30 == 200)
+    assert(h220 == 200)
+    mu = image.stat_mean(img, 0)
+    assert(f64_abs(mu - 125.0) < 0.01)
+    sd = image.stat_stddev(img, 0)
+    assert(f64_abs(sd - 95.0) < 0.01)
+
+    d = image.diff(img, inv)
+    assert(image.ch_r(image.get_px(d, 2, 2)) == 195)
+    assert(image.psnr(img, inv) > 0.0 and image.psnr(img, inv) < 20.0)
+
+    image.free_img(img); image.free_img(inv); image.free_img(sob)
+    image.free_img(bl); image.free_img(gb); image.free_img(sh); image.free_img(um)
+    image.free_img(ed); image.free_img(em); image.free_img(md); image.free_img(er); image.free_img(dl)
+    image.free_img(gs); image.free_img(sp); image.free_img(ps); image.free_img(sl)
+    image.free_img(br); image.free_img(ct); image.free_img(sa); image.free_img(gm)
+    image.free_img(ac); image.free_img(eq); image.free_img(c); image.free_img(d)
+}
+
+exit(0)

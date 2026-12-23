@@ -1,0 +1,121 @@
+//! Unit tests for std.vec
+
+import std.vec
+import std.math
+
+buf _a[32]
+buf _b[32]
+buf _c[32]
+buf _q1[32]
+buf _q2[32]
+buf _m1[128]
+buf _m2[128]
+buf _m3[128]
+buf _p0[24]
+buf _p1[24]
+buf _p2[24]
+buf _pl[32]
+
+fn _approx(x: f64, y: f64, eps: f64) -> i64 {
+    if math.fabs(x - y) <= eps { return 1 }
+    return 0
+}
+
+test "Vec2 & Vec3 arithmetic, reflect, refract, angle" {
+    vec.v2_set(_a.ptr, 3.0, 4.0)
+    assert(_approx(vec.v2_len(_a.ptr), 5.0, 1.0e-12) == 1)
+    vec.v2_rot(_b.ptr, _a.ptr, math.half_pi())
+    assert(_approx(vec.rd(_b.ptr, 0), -4.0, 1.0e-12) == 1)
+    assert(_approx(vec.rd(_b.ptr, 1), 3.0, 1.0e-12) == 1)
+
+    vec.v3_set(_a.ptr, 1.0, 0.0, 0.0)
+    vec.v3_set(_b.ptr, 0.0, 1.0, 0.0)
+    vec.v3_cross(_c.ptr, _a.ptr, _b.ptr)
+    assert(_approx(vec.rd(_c.ptr, 2), 1.0, 1.0e-12) == 1)
+    assert(_approx(vec.v3_angle(_a.ptr, _b.ptr), math.half_pi(), 1.0e-12) == 1)
+
+    # Reflect (1, -1, 0) across (0, 1, 0) -> (1, 1, 0)
+    vec.v3_set(_a.ptr, 1.0, -1.0, 0.0)
+    vec.v3_reflect(_c.ptr, _a.ptr, _b.ptr)
+    assert(_approx(vec.rd(_c.ptr, 0), 1.0, 1.0e-12) == 1)
+    assert(_approx(vec.rd(_c.ptr, 1), 1.0, 1.0e-12) == 1)
+
+    # Refract straight down through normal (0, 1, 0)
+    vec.v3_set(_a.ptr, 0.0, -1.0, 0.0)
+    ok = vec.v3_refract(_c.ptr, _a.ptr, _b.ptr, 0.75)
+    assert(ok == 1)
+    assert(_approx(vec.rd(_c.ptr, 1), -1.0, 1.0e-12) == 1)
+}
+
+test "Quaternion rotation, slerp, and Mat4 conversion" {
+    vec.v3_set(_a.ptr, 0.0, 0.0, 1.0) # Z axis
+    vec.q_from_axis_angle(_q1.ptr, _a.ptr, math.half_pi())
+    vec.v3_set(_b.ptr, 1.0, 0.0, 0.0) # X vector
+    vec.q_rotate_v3(_c.ptr, _q1.ptr, _b.ptr)
+    assert(_approx(vec.rd(_c.ptr, 0), 0.0, 1.0e-12) == 1)
+    assert(_approx(vec.rd(_c.ptr, 1), 1.0, 1.0e-12) == 1)
+    assert(_approx(vec.rd(_c.ptr, 2), 0.0, 1.0e-12) == 1)
+
+    vec.m4_from_quat(_m1.ptr, _q1.ptr)
+    vec.m4_mul_dir(_c.ptr, _m1.ptr, _b.ptr)
+    assert(_approx(vec.rd(_c.ptr, 0), 0.0, 1.0e-12) == 1)
+    assert(_approx(vec.rd(_c.ptr, 1), 1.0, 1.0e-12) == 1)
+
+    vec.q_identity(_q2.ptr)
+    vec.q_slerp(_q2.ptr, _q2.ptr, _q1.ptr, 0.5)
+    vec.q_rotate_v3(_c.ptr, _q2.ptr, _b.ptr)
+    assert(_approx(vec.rd(_c.ptr, 0), math.sqrt1_2(), 1.0e-12) == 1)
+    assert(_approx(vec.rd(_c.ptr, 1), math.sqrt1_2(), 1.0e-12) == 1)
+}
+
+test "Mat4 multiply, invert (M * M^-1 == I), perspective, look_at" {
+    vec.m4_translate(_m1.ptr, 3.0, -4.0, 5.0)
+    vec.m4_rotate_y(_m2.ptr, 0.7)
+    vec.m4_mul(_m1.ptr, _m1.ptr, _m2.ptr)
+    assert(vec.m4_invert(_m2.ptr, _m1.ptr) == 1)
+    vec.m4_mul(_m3.ptr, _m1.ptr, _m2.ptr)
+    for col in 0..4 {
+        for row in 0..4 {
+            exp_v = 0.0
+            if col == row { exp_v = 1.0 }
+            assert(_approx(vec.rd(_m3.ptr, col * 4 + row), exp_v, 1.0e-11) == 1)
+        }
+    }
+    vec.m4_zero(_m1.ptr)
+    assert(vec.m4_invert(_m2.ptr, _m1.ptr) == 0)
+
+    vec.m4_perspective(_m1.ptr, math.half_pi(), 1.0, 1.0, 100.0)
+    assert(_approx(vec.rd(_m1.ptr, 5), 1.0, 1.0e-12) == 1)
+    assert(_approx(vec.rd(_m1.ptr, 11), -1.0, 1.0e-12) == 1)
+
+    vec.v3_set(_p0.ptr, 0.0, 0.0, 5.0)
+    vec.v3_set(_p1.ptr, 0.0, 0.0, 0.0)
+    vec.v3_set(_p2.ptr, 0.0, 1.0, 0.0)
+    vec.m4_look_at(_m1.ptr, _p0.ptr, _p1.ptr, _p2.ptr)
+    vec.m4_mul_point(_c.ptr, _m1.ptr, _p1.ptr)
+    assert(_approx(vec.rd(_c.ptr, 2), -5.0, 1.0e-12) == 1)
+}
+
+test "ray-sphere, ray-AABB, ray-triangle (Moller-Trumbore), and plane" {
+    vec.v3_set(_a.ptr, 0.0, 0.0, 0.0)  # origin
+    vec.v3_set(_b.ptr, 0.0, 0.0, 1.0)  # dir +Z
+    vec.v3_set(_c.ptr, 0.0, 0.0, 10.0) # center
+    assert(_approx(vec.ray_sphere_hit(_a.ptr, _b.ptr, _c.ptr, 2.0), 8.0, 1.0e-12) == 1)
+    vec.v3_set(_c.ptr, 5.0, 0.0, 10.0)
+    assert(vec.ray_sphere_hit(_a.ptr, _b.ptr, _c.ptr, 2.0) < 0.0)
+
+    vec.v3_set(_p0.ptr, -1.0, -1.0, 4.0)
+    vec.v3_set(_p1.ptr, 1.0, 1.0, 6.0)
+    assert(_approx(vec.ray_aabb_hit(_a.ptr, _b.ptr, _p0.ptr, _p1.ptr), 4.0, 1.0e-12) == 1)
+
+    vec.v3_set(_p0.ptr, -1.0, -1.0, 5.0)
+    vec.v3_set(_p1.ptr, 1.0, -1.0, 5.0)
+    vec.v3_set(_p2.ptr, 0.0, 1.0, 5.0)
+    assert(_approx(vec.ray_triangle_hit(_a.ptr, _b.ptr, _p0.ptr, _p1.ptr, _p2.ptr), 5.0, 1.0e-12) == 1)
+    vec.v3_set(_b.ptr, 2.0, 0.0, 1.0)
+    assert(vec.ray_triangle_hit(_a.ptr, _b.ptr, _p0.ptr, _p1.ptr, _p2.ptr) < 0.0)
+
+    vec.plane_from_points(_pl.ptr, _p0.ptr, _p1.ptr, _p2.ptr)
+    assert(_approx(vec.plane_dist(_pl.ptr, _p0.ptr), 0.0, 1.0e-12) == 1)
+    assert(_approx(math.fabs(vec.plane_dist(_pl.ptr, _a.ptr)), 5.0, 1.0e-12) == 1)
+}

@@ -1,0 +1,71 @@
+//! Unit tests for std.xml
+
+import std.arena
+import std.xml
+
+buf _xml_doc[1024]
+buf _xml_tk[40]
+buf _xml_out[256]
+buf _xml_val[64]
+
+fn _wr(ptr: i64, pos: i64, s: []u8) -> i64 {
+    for i in 0..s.len { arena.wr8(ptr + pos + i, s[i]) }
+    return pos + s.len
+}
+
+fn _eq(ptr: i64, n: i64, s: []u8) -> i64 {
+    if n != s.len { return 0 }
+    for i in 0..n {
+        if arena.rd8(ptr + i) != s[i] { return 0 }
+    }
+    return 1
+}
+
+test "XML tokenize, attributes, CDATA, and numeric/named entities" {
+    p = 0
+    p = _wr(_xml_doc.ptr, p, "<?xml version=\"1.0\"?>")
+    p = _wr(_xml_doc.ptr, p, "<!-- hi -->")
+    p = _wr(_xml_doc.ptr, p, "<svg viewBox=\"0 0 100 50\">")
+    p = _wr(_xml_doc.ptr, p, "<rect id=\"r1\" fill='#ff0000' label=\"A &amp; B &lt; C\"/>")
+    p = _wr(_xml_doc.ptr, p, "<title>Hello &#65;&#x42; <![CDATA[<raw>]]></title>")
+    p = _wr(_xml_doc.ptr, p, "</svg>")
+
+    cur = 0
+    cur = xml.next_token(_xml_doc.ptr, p, cur, _xml_tk.ptr); assert(__mem_ld64(_xml_tk.ptr) == 7)
+    cur = xml.next_token(_xml_doc.ptr, p, cur, _xml_tk.ptr); assert(__mem_ld64(_xml_tk.ptr) == 5)
+    cur = xml.next_token(_xml_doc.ptr, p, cur, _xml_tk.ptr); assert(__mem_ld64(_xml_tk.ptr) == 1)
+
+    nxt = xml.find_element(_xml_doc.ptr, p, 0, "rect", _xml_tk.ptr)
+    assert(nxt > 0)
+    assert(__mem_ld64(_xml_tk.ptr) == 3)
+    ts = __mem_ld64(_xml_tk.ptr + 8)
+    te = __mem_ld64(_xml_tk.ptr + 16)
+    fl = xml.get_attr(_xml_doc.ptr + ts, te - ts, "fill", _xml_out.ptr, 256)
+    assert(_eq(_xml_out.ptr, fl, "#ff0000") == 1)
+    ll = xml.get_attr(_xml_doc.ptr + ts, te - ts, "label", _xml_out.ptr, 256)
+    assert(_eq(_xml_out.ptr, ll, "A & B < C") == 1)
+    assert(xml.get_attr(_xml_doc.ptr + ts, te - ts, "nope", _xml_out.ptr, 256) == -1)
+
+    tl = xml.element_text(_xml_doc.ptr, p, "title", _xml_out.ptr, 256)
+    assert(_eq(_xml_out.ptr, tl, "Hello AB <raw>") == 1)
+}
+
+test "XML auto-escaping writer roundtrip" {
+    vl = _wr(_xml_val.ptr, 0, "x < 1 & \"y\"")
+    p = 0
+    p = xml.write_open_start("item", _xml_doc.ptr, p, 1024)
+    p = xml.write_attr("note", _xml_val.ptr, vl, _xml_doc.ptr, p, 1024)
+    p = xml.write_open_end(0, _xml_doc.ptr, p, 1024)
+    p = xml.write_escaped(_xml_val.ptr, vl, _xml_doc.ptr, p, 1024)
+    p = xml.write_close("item", _xml_doc.ptr, p, 1024)
+    assert(p > 0)
+
+    nxt = xml.find_element(_xml_doc.ptr, p, 0, "item", _xml_tk.ptr)
+    assert(nxt > 0)
+    ts = __mem_ld64(_xml_tk.ptr + 8)
+    te = __mem_ld64(_xml_tk.ptr + 16)
+    al = xml.get_attr(_xml_doc.ptr + ts, te - ts, "note", _xml_out.ptr, 256)
+    assert(_eq(_xml_out.ptr, al, "x < 1 & \"y\"") == 1)
+    tl = xml.element_text(_xml_doc.ptr, p, "item", _xml_out.ptr, 256)
+    assert(_eq(_xml_out.ptr, tl, "x < 1 & \"y\"") == 1)
+}

@@ -1,0 +1,483 @@
+//! STRATA Standard Library: compress
+//! Pure-STRATA, zero-libc, @no_alloc lossless compression, framing & checksums:
+//! - Checksums: IEEE CRC-32 (via std.png), Castagnoli CRC-32C, Adler-32
+//! - PackBits-style byte RLE (rle_encode / rle_decode)
+//! - Spec-compliant LZ4 block codec (4096-entry hash table, overlapping match decode)
+//! - RFC 1952 gzip header/footer wrapper (stored DEFLATE) & gzip_decompress (via std.png)
+//! - LEB128 unsigned varint & Protobuf ZigZag signed encoding
+
+import std.arena
+import std.png
+
+table _crc32c_tbl[256] { v: i64 }
+var _crc32c_ready: i64 = 0
+table _lz4_ht[4096] { v: i64 }
+
+# ============================================================================
+# Checksums: CRC-32 (IEEE), CRC-32C (Castagnoli), Adler-32
+# ============================================================================
+
+@no_alloc
+fn _crc32c_init() {
+    if _crc32c_ready == 1 { return }
+    for i in 0..256 {
+        c = i
+        for b in 0..8 {
+            if (c & 1) != 0 {
+                c = ((c >> 1) & 0x7FFFFFFF) ^ 0x82F63B78
+            } else {
+                c = (c >> 1) & 0x7FFFFFFF
+            }
+        }
+        _crc32c_tbl.v[i] = c & 0xFFFFFFFF
+    }
+    _crc32c_ready = 1
+}
+
+@no_alloc
+fn crc32c_update(crc: i64, ptr: i64, length: i64) -> i64 {
+    _crc32c_init()
+    c = (crc ^ 0xFFFFFFFF) & 0xFFFFFFFF
+    for i in 0..length {
+        b = arena.rd8(ptr + i)
+        idx = (c ^ b) & 255
+        c = (((c >> 8) & 0xFFFFFF) ^ _crc32c_tbl.v[idx]) & 0xFFFFFFFF
+    }
+    return (c ^ 0xFFFFFFFF) & 0xFFFFFFFF
+}
+
+@no_alloc
+fn crc32c(ptr: i64, length: i64) -> i64 = crc32c_update(0, ptr, length)
+
+@no_alloc
+fn crc32(ptr: i64, length: i64) -> i64 = png.crc32(ptr, length)
+
+@no_alloc
+fn adler32_update(prev: i64, ptr: i64, length: i64) -> i64 {
+    a = prev & 0xFFFF
+    b = (prev >> 16) & 0xFFFF
+    for i in 0..length {
+        a = a + arena.rd8(ptr + i)
+        if a >= 65521 { a = a - 65521 }
+        b = b + a
+        if b >= 65521 { b = b - 65521 }
+    }
+    return ((b << 16) | a) & 0xFFFFFFFF
+}
+
+@no_alloc
+fn adler32(ptr: i64, length: i64) -> i64 = adler32_update(1, ptr, length)
+
+# ============================================================================
+# PackBits-style Byte RLE (header byte 0..127 = literal N+1; 128..255 = repeat (257-H))
+# ============================================================================
+
+@no_alloc
+fn rle_bound(n: i64) -> i64 {
+    if n <= 0 { return 0 }
+    return n + (n / 128) + 2
+}
+
+@no_alloc
+fn rle_encode(src_ptr: i64, src_len: i64, dst_ptr: i64, dst_cap: i64) -> i64 {
+    if src_len <= 0 { return 0 }
+    sp = 0
+    dp = 0
+    loop sp < src_len {
+        # Check for run of >= 3 identical bytes
+        b0 = arena.rd8(src_ptr + sp)
+        rlen = 1
+        loop sp + rlen < src_len and rlen < 128 {
+            if arena.rd8(src_ptr + sp + rlen) != b0 { break }
+            rlen += 1
+        }
+        if rlen >= 3 {
+            if dp + 2 > dst_cap { return -1 }
+            arena.wr8(dst_ptr + dp, 257 - rlen)
+            arena.wr8(dst_ptr + dp + 1, b0)
+            dp += 2
+            sp += rlen
+            continue
+        }
+        # Collect literal run up to 128 bytes, stopping before a run of >= 3
+        lstart = sp
+        llen = 0
+        loop sp < src_len and llen < 128 {
+            if sp + 2 < src_len {
+                c0 = arena.rd8(src_ptr + sp)
+                if c0 == arena.rd8(src_ptr + sp + 1) and c0 == arena.rd8(src_ptr + sp + 2) {
+                    break
+                }
+            }
+            sp += 1
+            llen += 1
+        }
+        if dp + 1 + llen > dst_cap { return -1 }
+        arena.wr8(dst_ptr + dp, llen - 1)
+        dp += 1
+        for k in 0..llen {
+            arena.wr8(dst_ptr + dp + k, arena.rd8(src_ptr + lstart + k))
+        }
+        dp += llen
+    }
+    return dp
+}
+
+@no_alloc
+fn rle_decode(src_ptr: i64, src_len: i64, dst_ptr: i64, dst_cap: i64) -> i64 {
+    sp = 0
+    dp = 0
+    loop sp < src_len {
+        hdr = arena.rd8(src_ptr + sp)
+        sp += 1
+        if hdr < 128 {
+            cnt = hdr + 1
+            if sp + cnt > src_len or dp + cnt > dst_cap { return -1 }
+            for k in 0..cnt {
+                arena.wr8(dst_ptr + dp + k, arena.rd8(src_ptr + sp + k))
+            }
+            sp += cnt
+            dp += cnt
+        } else if hdr > 128 {
+            cnt = 257 - hdr
+            if sp >= src_len or dp + cnt > dst_cap { return -1 }
+            val = arena.rd8(src_ptr + sp)
+            sp += 1
+            for k in 0..cnt {
+                arena.wr8(dst_ptr + dp + k, val)
+            }
+            dp += cnt
+        }
+        # hdr == 128 is NOP in PackBits spec
+    }
+    return dp
+}
+
+# ============================================================================
+# LZ4 Block Codec (spec-compliant Yann Collet block format)
+# ============================================================================
+
+@no_alloc
+fn _rd32_le(p: i64) -> i64 {
+    return arena.rd8(p) | (arena.rd8(p + 1) << 8) | (arena.rd8(p + 2) << 16) | (arena.rd8(p + 3) << 24)
+}
+
+@no_alloc
+fn _lz4_hash(v: i64) -> i64 {
+    h = (v * 2654435761) & 0xFFFFFFFF
+    return (h >> 20) & 4095
+}
+
+@no_alloc
+fn lz4_compress_bound(n: i64) -> i64 {
+    if n <= 0 { return 1 }
+    return n + (n / 255) + 16
+}
+
+@no_alloc
+fn _lz4_write_len(dst_ptr: i64, dp: i64, dst_cap: i64, rem: i64) -> i64 {
+    p = dp
+    r = rem
+    loop r >= 255 {
+        if p >= dst_cap { return -1 }
+        arena.wr8(dst_ptr + p, 255)
+        p += 1
+        r -= 255
+    }
+    if p >= dst_cap { return -1 }
+    arena.wr8(dst_ptr + p, r)
+    return p + 1
+}
+
+@no_alloc
+fn lz4_compress(src_ptr: i64, src_len: i64, dst_ptr: i64, dst_cap: i64) -> i64 {
+    if src_len < 0 or dst_cap <= 0 { return -1 }
+    if src_len == 0 {
+        arena.wr8(dst_ptr, 0)
+        return 1
+    }
+    for i in 0..4096 { _lz4_ht.v[i] = -1 }
+    sp = 0
+    anchor = 0
+    dp = 0
+    mflimit = src_len - 12
+    matchlimit = src_len - 5
+
+    loop sp <= mflimit {
+        v = _rd32_le(src_ptr + sp)
+        h = _lz4_hash(v)
+        cand = _lz4_ht.v[h]
+        _lz4_ht.v[h] = sp
+        if cand < 0 or (sp - cand) > 65535 or (sp - cand) <= 0 or _rd32_le(src_ptr + cand) != v {
+            sp += 1
+            continue
+        }
+        # Found a 4-byte match at cand -> extend forward
+        mlen = 4
+        loop sp + mlen < matchlimit {
+            if arena.rd8(src_ptr + cand + mlen) != arena.rd8(src_ptr + sp + mlen) { break }
+            mlen += 1
+        }
+        litlen = sp - anchor
+        tok_pos = dp
+        if dp >= dst_cap { return -1 }
+        dp += 1
+        lit_nib = litlen
+        if lit_nib >= 15 {
+            lit_nib = 15
+            dp = _lz4_write_len(dst_ptr, dp, dst_cap, litlen - 15)
+            if dp < 0 { return -1 }
+        }
+        if dp + litlen + 2 > dst_cap { return -1 }
+        for k in 0..litlen {
+            arena.wr8(dst_ptr + dp + k, arena.rd8(src_ptr + anchor + k))
+        }
+        dp += litlen
+        off = sp - cand
+        arena.wr8(dst_ptr + dp, off & 255)
+        arena.wr8(dst_ptr + dp + 1, (off >> 8) & 255)
+        dp += 2
+        ml_enc = mlen - 4
+        ml_nib = ml_enc
+        if ml_nib >= 15 {
+            ml_nib = 15
+            dp = _lz4_write_len(dst_ptr, dp, dst_cap, ml_enc - 15)
+            if dp < 0 { return -1 }
+        }
+        arena.wr8(dst_ptr + tok_pos, (lit_nib << 4) | ml_nib)
+        sp += mlen
+        anchor = sp
+    }
+
+    # Emit final literal sequence (spec requires last >=5 bytes as literals)
+    tail = src_len - anchor
+    tok_pos = dp
+    if dp >= dst_cap { return -1 }
+    dp += 1
+    lit_nib = tail
+    if lit_nib >= 15 {
+        lit_nib = 15
+        dp = _lz4_write_len(dst_ptr, dp, dst_cap, tail - 15)
+        if dp < 0 { return -1 }
+    }
+    if dp + tail > dst_cap { return -1 }
+    for k in 0..tail {
+        arena.wr8(dst_ptr + dp + k, arena.rd8(src_ptr + anchor + k))
+    }
+    dp += tail
+    arena.wr8(dst_ptr + tok_pos, lit_nib << 4)
+    return dp
+}
+
+@no_alloc
+fn lz4_decompress(src_ptr: i64, src_len: i64, dst_ptr: i64, dst_cap: i64) -> i64 {
+    if src_len < 0 or dst_cap < 0 { return -1 }
+    sp = 0
+    dp = 0
+    loop sp < src_len {
+        tok = arena.rd8(src_ptr + sp)
+        sp += 1
+        litlen = (tok >> 4) & 15
+        if litlen == 15 {
+            loop 1 == 1 {
+                if sp >= src_len { return -1 }
+                ex = arena.rd8(src_ptr + sp)
+                sp += 1
+                litlen += ex
+                if ex != 255 { break }
+            }
+        }
+        if sp + litlen > src_len or dp + litlen > dst_cap { return -1 }
+        for k in 0..litlen {
+            arena.wr8(dst_ptr + dp + k, arena.rd8(src_ptr + sp + k))
+        }
+        sp += litlen
+        dp += litlen
+        if sp >= src_len { break }
+        if sp + 2 > src_len { return -1 }
+        off = arena.rd8(src_ptr + sp) | (arena.rd8(src_ptr + sp + 1) << 8)
+        sp += 2
+        if off <= 0 or off > dp { return -1 }
+        mlen = (tok & 15) + 4
+        if (tok & 15) == 15 {
+            loop 1 == 1 {
+                if sp >= src_len { return -1 }
+                ex = arena.rd8(src_ptr + sp)
+                sp += 1
+                mlen += ex
+                if ex != 255 { break }
+            }
+        }
+        if dp + mlen > dst_cap { return -1 }
+        # Byte-by-byte copy preserves overlapping RLE-style LZ4 matches
+        mpos = dp - off
+        for k in 0..mlen {
+            arena.wr8(dst_ptr + dp + k, arena.rd8(dst_ptr + mpos + k))
+        }
+        dp += mlen
+    }
+    return dp
+}
+
+# ============================================================================
+# RFC 1952 GZIP Framing (reuses std.png DEFLATE inflate & IEEE CRC-32)
+# ============================================================================
+
+@no_alloc
+fn _wr32_le(ptr: i64, val: i64) {
+    arena.wr8(ptr, val & 255)
+    arena.wr8(ptr + 1, (val >> 8) & 255)
+    arena.wr8(ptr + 2, (val >> 16) & 255)
+    arena.wr8(ptr + 3, (val >> 24) & 255)
+}
+
+@no_alloc
+fn gzip_header_len(src_ptr: i64, src_len: i64) -> i64 {
+    if src_len < 18 { return -1 }
+    if arena.rd8(src_ptr) != 0x1F or arena.rd8(src_ptr + 1) != 0x8B or arena.rd8(src_ptr + 2) != 8 {
+        return -1
+    }
+    flg = arena.rd8(src_ptr + 3)
+    p = 10
+    if (flg & 4) != 0 {
+        if p + 2 > src_len { return -1 }
+        xlen = arena.rd8(src_ptr + p) | (arena.rd8(src_ptr + p + 1) << 8)
+        p += 2 + xlen
+    }
+    if (flg & 8) != 0 {
+        loop p < src_len {
+            b = arena.rd8(src_ptr + p); p += 1
+            if b == 0 { break }
+        }
+    }
+    if (flg & 16) != 0 {
+        loop p < src_len {
+            b = arena.rd8(src_ptr + p); p += 1
+            if b == 0 { break }
+        }
+    }
+    if (flg & 2) != 0 { p += 2 }
+    if p + 8 > src_len { return -1 }
+    return p
+}
+
+/// Wraps raw bytes in a spec-compliant RFC 1952 gzip container using stored DEFLATE blocks.
+@no_alloc
+fn gzip_wrap_stored(src_ptr: i64, src_len: i64, dst_ptr: i64, dst_cap: i64) -> i64 {
+    if src_len < 0 { return -1 }
+    # 10-byte gzip header + stored blocks + 8-byte trailer (CRC32 + ISIZE)
+    nblk = (src_len + 65534) / 65535
+    if nblk == 0 { nblk = 1 }
+    need = 10 + nblk * 5 + src_len + 8
+    if need > dst_cap { return -1 }
+    arena.wr8(dst_ptr + 0, 0x1F)
+    arena.wr8(dst_ptr + 1, 0x8B)
+    arena.wr8(dst_ptr + 2, 8)    # DEFLATE
+    arena.wr8(dst_ptr + 3, 0)    # flags
+    _wr32_le(dst_ptr + 4, 0)     # mtime
+    arena.wr8(dst_ptr + 8, 0)    # xfl
+    arena.wr8(dst_ptr + 9, 255)  # OS unknown
+    dp = 10
+    sp = 0
+    loop 1 == 1 {
+        rem = src_len - sp
+        blen = rem
+        if blen > 65535 { blen = 65535 }
+        bfinal = 0
+        if sp + blen >= src_len { bfinal = 1 }
+        nlen = blen ^ 0xFFFF
+        arena.wr8(dst_ptr + dp, bfinal)
+        arena.wr8(dst_ptr + dp + 1, blen & 255)
+        arena.wr8(dst_ptr + dp + 2, (blen >> 8) & 255)
+        arena.wr8(dst_ptr + dp + 3, nlen & 255)
+        arena.wr8(dst_ptr + dp + 4, (nlen >> 8) & 255)
+        dp += 5
+        for k in 0..blen {
+            arena.wr8(dst_ptr + dp + k, arena.rd8(src_ptr + sp + k))
+        }
+        dp += blen
+        sp += blen
+        if bfinal == 1 { break }
+    }
+    _wr32_le(dst_ptr + dp, png.crc32(src_ptr, src_len))
+    _wr32_le(dst_ptr + dp + 4, src_len & 0xFFFFFFFF)
+    return dp + 8
+}
+
+/// Decompresses a gzip stream (stored, fixed Huffman, or dynamic Huffman) and verifies CRC-32 & ISIZE.
+@no_alloc
+fn gzip_decompress(src_ptr: i64, src_len: i64, tmp_zlib_ptr: i64, tmp_cap: i64, dst_ptr: i64, dst_cap: i64) -> i64 {
+    hdr = gzip_header_len(src_ptr, src_len)
+    if hdr < 0 { return -1 }
+    def_len = src_len - hdr - 8
+    if def_len <= 0 or def_len + 6 > tmp_cap { return -1 }
+    # Rewrap raw DEFLATE into zlib (CMF=0x78, FLG=0x01; 0x7801 % 31 == 0) to reuse std.png.zlib_decompress
+    arena.wr8(tmp_zlib_ptr, 0x78)
+    arena.wr8(tmp_zlib_ptr + 1, 0x01)
+    for i in 0..def_len {
+        arena.wr8(tmp_zlib_ptr + 2 + i, arena.rd8(src_ptr + hdr + i))
+    }
+    arena.wr8(tmp_zlib_ptr + 2 + def_len, 0)
+    arena.wr8(tmp_zlib_ptr + 3 + def_len, 0)
+    arena.wr8(tmp_zlib_ptr + 4 + def_len, 0)
+    arena.wr8(tmp_zlib_ptr + 5 + def_len, 0)
+    out_len = png.zlib_decompress(tmp_zlib_ptr, def_len + 6, dst_ptr, dst_cap)
+    if out_len < 0 { return -1 }
+    tr = src_ptr + src_len - 8
+    exp_crc = _rd32_le(tr)
+    exp_sz = _rd32_le(tr + 4)
+    if (out_len & 0xFFFFFFFF) != exp_sz { return -1 }
+    if png.crc32(dst_ptr, out_len) != exp_crc { return -1 }
+    return out_len
+}
+
+# ============================================================================
+# LEB128 Unsigned Varint & Protobuf ZigZag Signed Encoding
+# ============================================================================
+
+@pure
+@no_alloc
+fn zigzag_encode(v: i64) -> i64 = (v << 1) ^ (v >> 63)
+
+@pure
+@no_alloc
+fn zigzag_decode(u: i64) -> i64 = ((u >> 1) & 0x7FFFFFFFFFFFFFFF) ^ (0 - (u & 1))
+
+@no_alloc
+fn varint_encode_u64(val: i64, dst_ptr: i64, dst_cap: i64) -> i64 {
+    v = val
+    n = 0
+    loop 1 == 1 {
+        if n >= dst_cap { return -1 }
+        b = v & 127
+        v = (v >> 7) & 0x01FFFFFFFFFFFFFF
+        if v != 0 {
+            arena.wr8(dst_ptr + n, b | 128)
+            n += 1
+        } else {
+            arena.wr8(dst_ptr + n, b)
+            return n + 1
+        }
+    }
+    return -1
+}
+
+/// Decodes an unsigned LEB128 varint; writes bytes consumed into `consumed_ptr` if non-zero.
+@no_alloc
+fn varint_decode_u64(src_ptr: i64, src_len: i64, consumed_ptr: i64) -> i64 {
+    res = 0
+    shift = 0
+    i = 0
+    loop i < src_len and i < 10 {
+        b = arena.rd8(src_ptr + i)
+        res = res | ((b & 127) << shift)
+        i += 1
+        if (b & 128) == 0 {
+            if consumed_ptr != 0 { _z = __mem_st64(consumed_ptr, i) }
+            return res
+        }
+        shift += 7
+    }
+    if consumed_ptr != 0 { _z = __mem_st64(consumed_ptr, -1) }
+    return 0
+}

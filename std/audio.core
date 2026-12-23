@@ -1,0 +1,1273 @@
+//! STRATA Standard Library: audio
+//! Pure-STRATA zero-libc audio loading, encoding, synthesis, DSP, effects, and FFT.
+//! Backed by mmap-allocated interleaved f64 sample buffers (normalized [-1.0, 1.0]).
+//! Codecs: WAV (read PCM 8/16/24/32, IEEE float32/64; write s16/s24/f32),
+//!         AIFF (read/write 16-bit BE with 80-bit extended sample rate), RAW s16le.
+//! Synth: silence, sine, square, saw, triangle, noise, chirp.
+//! Edit: to_mono/stereo, slice, concat, reverse, gain/dB, pan, fade_in/out, ADSR,
+//!       normalize, mix, dc_remove, trim_silence, resample (linear/cubic).
+//! DSP: RBJ biquad (lowpass/highpass/bandpass/notch/peaking/shelf), one_pole_lp,
+//!      echo, Schroeder reverb, soft_clip, bitcrush, compressor, limiter, noise_gate,
+//!      radix-2 Cooley-Tukey FFT/IFFT, Hann/Hamming/Blackman windows, convolve_1d,
+//!      peak_amp, rms, zcr, spectral_centroid, estimate_pitch_autocorr.
+
+import std.sys
+import std.math
+
+buf _aud_pbuf[512]
+buf _aud_hdr[128]
+buf _aud_box[16]
+
+# ============================================================================
+# Low-level byte/endian & IEEE-754 float32 conversion helpers (f64 above callers)
+# ============================================================================
+
+@no_alloc
+fn _rd8(addr: i64) -> i64 {
+    aligned = addr & -8
+    shift = (addr & 7) * 8
+    return (__mem_ld64(aligned) >> shift) & 255
+}
+
+@no_alloc
+fn _wr8(addr: i64, val: i64) {
+    aligned = addr & -8
+    shift = (addr & 7) * 8
+    mask = 255 << shift
+    cur = __mem_ld64(aligned)
+    _z = __mem_st64(aligned, (cur & (-1 ^ mask)) | ((val & 255) << shift))
+}
+
+@no_alloc
+fn _rd_le16(p: i64) -> i64 = _rd8(p) | (_rd8(p + 1) << 8)
+
+@no_alloc
+fn _rd_le24(p: i64) -> i64 = _rd8(p) | (_rd8(p + 1) << 8) | (_rd8(p + 2) << 16)
+
+@no_alloc
+fn _rd_le32(p: i64) -> i64 = _rd8(p) | (_rd8(p + 1) << 8) | (_rd8(p + 2) << 16) | (_rd8(p + 3) << 24)
+
+@no_alloc
+fn _rd_be16(p: i64) -> i64 = (_rd8(p) << 8) | _rd8(p + 1)
+
+@no_alloc
+fn _rd_be32(p: i64) -> i64 = (_rd8(p) << 24) | (_rd8(p + 1) << 16) | (_rd8(p + 2) << 8) | _rd8(p + 3)
+
+@no_alloc
+fn _wr_le16(p: i64, v: i64) { _wr8(p, v & 255); _wr8(p + 1, (v >> 8) & 255) }
+
+@no_alloc
+fn _wr_le24(p: i64, v: i64) { _wr8(p, v & 255); _wr8(p + 1, (v >> 8) & 255); _wr8(p + 2, (v >> 16) & 255) }
+
+@no_alloc
+fn _wr_le32(p: i64, v: i64) {
+    _wr8(p, v & 255); _wr8(p + 1, (v >> 8) & 255)
+    _wr8(p + 2, (v >> 16) & 255); _wr8(p + 3, (v >> 24) & 255)
+}
+
+@no_alloc
+fn _wr_be16(p: i64, v: i64) { _wr8(p, (v >> 8) & 255); _wr8(p + 1, v & 255) }
+
+@no_alloc
+fn _wr_be32(p: i64, v: i64) {
+    _wr8(p, (v >> 24) & 255); _wr8(p + 1, (v >> 16) & 255)
+    _wr8(p + 2, (v >> 8) & 255); _wr8(p + 3, v & 255)
+}
+
+@no_alloc
+fn _clamp_f(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo { return lo }
+    if x > hi { return hi }
+    return x
+}
+
+@no_alloc
+fn _f32_bits_to_f64(bits32: i64) -> f64 {
+    s = (bits32 >> 31) & 1
+    e = (bits32 >> 23) & 255
+    m = bits32 & 0x7FFFFF
+    if e == 0 {
+        if m == 0 { return if s != 0 { -0.0 } else { 0.0 } }
+        v = math.ldexp(f64(m), -149)
+        return if s != 0 { -v } else { v }
+    }
+    if e == 255 {
+        if m != 0 { return 0.0 / 0.0 }
+        return if s != 0 { math.neg_inf() } else { math.inf() }
+    }
+    b64 = (s << 63) | ((e - 127 + 1023) << 52) | (m << 29)
+    return f64_from_bits(b64)
+}
+
+@no_alloc
+fn _f64_to_f32_bits(x: f64) -> i64 {
+    b = f64_bits(x)
+    s = (b >> 63) & 1
+    e = ((b >> 52) & 2047) - 1023
+    m = b & 0x000FFFFFFFFFFFFF
+    if e <= -127 { return s << 31 }
+    if e >= 128 { return (s << 31) | (255 << 23) }
+    return (s << 31) | ((e + 127) << 23) | (m >> 29)
+}
+
+@no_alloc
+fn _cubic_wt(t: f64) -> f64 {
+    x = f64_abs(t)
+    if x < 1.0 { return (1.5 * x - 2.5) * x * x + 1.0 }
+    if x < 2.0 { return ((-0.5 * x + 2.5) * x - 4.0) * x + 2.0 }
+    return 0.0
+}
+
+@no_alloc
+fn _db_to_lin(db: f64) -> f64 = math.fpow(10.0, db / 20.0)
+
+@no_alloc
+fn _lin_to_db(lin: f64) -> f64 {
+    a = f64_abs(lin)
+    if a < 1e-12 { return -240.0 }
+    return 20.0 * math.log10(a)
+}
+
+@no_alloc
+fn _rd_ext80_sr(p: i64) -> i64 {
+    exp = ((_rd8(p) & 0x7F) << 8) | _rd8(p + 1)
+    hi = _rd_be32(p + 2)
+    if exp == 0 or hi == 0 { return 44100 }
+    f = math.ldexp(f64(hi), exp - 16383 - 31)
+    return i64(f + 0.5)
+}
+
+@no_alloc
+fn _wr_ext80_sr(p: i64, sr: i64) {
+    for i in 0..10 { _wr8(p + i, 0) }
+    if sr <= 0 { return }
+    val = sr
+    shift = 0
+    loop (val & 0x80000000) == 0 and shift < 31 {
+        val = val << 1
+        shift = shift + 1
+    }
+    exp = 16383 + 31 - shift
+    _wr_be16(p, exp)
+    _wr_be32(p + 2, val & 0xFFFFFFFF)
+}
+
+@no_alloc
+fn _cstr_path(path: []u8) -> i64 {
+    if path.len >= 511 { return 0 }
+    for i in 0..path.len { _wr8(_aud_pbuf.ptr + i, path[i]) }
+    _wr8(_aud_pbuf.ptr + path.len, 0)
+    return _aud_pbuf.ptr
+}
+
+@no_alloc
+fn _open_write(path: []u8) -> i64 {
+    cp = _cstr_path(path)
+    if cp == 0 { return -1 }
+    return sys.open(cp, 577, 420)
+}
+
+@no_alloc
+fn _open_read_mmap(path: []u8, out_len_ptr: i64) -> i64 {
+    cp = _cstr_path(path)
+    if cp == 0 { return 0 }
+    fd = sys.open(cp, 0, 0)
+    if fd < 0 { return 0 }
+    flen = sys.lseek(fd, 0, 2)
+    if flen <= 0 { _z = sys.close(fd); return 0 }
+    _z0 = sys.lseek(fd, 0, 0)
+    msz = ((flen + 4095) >> 12) << 12
+    mem = sys.mmap(0, msz, 3, 34, -1, 0)
+    if mem < 0 { _z = sys.close(fd); return 0 }
+    got = 0
+    loop got < flen {
+        r = sys.read(fd, mem + got, flen - got)
+        if r <= 0 { break }
+        got = got + r
+    }
+    _z = sys.close(fd)
+    if got != flen { _zu = sys.munmap(mem, msz); return 0 }
+    _zs = __mem_st64(out_len_ptr, flen)
+    return mem
+}
+
+# ============================================================================
+# Buffer lifecycle & sample accessors
+# ============================================================================
+
+@no_alloc
+fn create(nframes: i64, nch: i64, sr: i64) -> i64 {
+    if nframes <= 0 or nch <= 0 or nch > 8 or sr <= 0 { return 0 }
+    bytes = 64 + nframes * nch * 8
+    alloc = ((bytes + 4095) >> 12) << 12
+    ptr = sys.mmap(0, alloc, 3, 34, -1, 0)
+    if ptr < 0 { return 0 }
+    _z1 = __mem_st64(ptr + 0, nframes)
+    _z2 = __mem_st64(ptr + 8, nch)
+    _z3 = __mem_st64(ptr + 16, sr)
+    _z4 = __mem_st64(ptr + 24, alloc)
+    _z5 = __mem_st64(ptr + 32, ptr + 64)
+    return ptr
+}
+
+@no_alloc
+fn free_snd(snd: i64) {
+    if snd == 0 { return }
+    alloc = __mem_ld64(snd + 24)
+    if alloc > 0 { _z = sys.munmap(snd, alloc) }
+}
+
+@no_alloc
+fn frames(snd: i64) -> i64 { if snd == 0 { return 0 }; return __mem_ld64(snd + 0) }
+
+@no_alloc
+fn channels(snd: i64) -> i64 { if snd == 0 { return 0 }; return __mem_ld64(snd + 8) }
+
+@no_alloc
+fn sample_rate(snd: i64) -> i64 { if snd == 0 { return 0 }; return __mem_ld64(snd + 16) }
+
+@no_alloc
+fn samples_ptr(snd: i64) -> i64 { if snd == 0 { return 0 }; return __mem_ld64(snd + 32) }
+
+@no_alloc
+fn duration_sec(snd: i64) -> f64 {
+    sr = sample_rate(snd)
+    if sr <= 0 { return 0.0 }
+    return f64(frames(snd)) / f64(sr)
+}
+
+@no_alloc
+fn get_s(snd: i64, frame: i64, ch: i64) -> f64 {
+    nf = frames(snd); nc = channels(snd)
+    if frame < 0 or frame >= nf or ch < 0 or ch >= nc { return 0.0 }
+    return f64_from_bits(__mem_ld64(samples_ptr(snd) + (frame * nc + ch) * 8))
+}
+
+@no_alloc
+fn set_s(snd: i64, frame: i64, ch: i64, val: f64) {
+    nf = frames(snd); nc = channels(snd)
+    if frame < 0 or frame >= nf or ch < 0 or ch >= nc { return }
+    _z = __mem_st64(samples_ptr(snd) + (frame * nc + ch) * 8, f64_bits(val))
+}
+
+@no_alloc
+fn clone(src: i64) -> i64 {
+    nf = frames(src); nc = channels(src); sr = sample_rate(src)
+    dst = create(nf, nc, sr)
+    if dst == 0 { return 0 }
+    sp = samples_ptr(src); dp = samples_ptr(dst)
+    tot = nf * nc
+    for i in 0..tot { _z = __mem_st64(dp + i * 8, __mem_ld64(sp + i * 8)) }
+    return dst
+}
+
+# ============================================================================
+# Codecs: WAV (8/16/24/32/f32/f64), AIFF (16-bit BE), RAW s16le
+# ============================================================================
+
+@no_alloc
+fn save_wav(snd: i64, path: []u8) -> i64 {
+    nf = frames(snd); nc = channels(snd); sr = sample_rate(snd)
+    if nf <= 0 or nc <= 0 { return -1 }
+    fd = _open_write(path)
+    if fd < 0 { return -1 }
+    data_sz = nf * nc * 2
+    hp = _aud_hdr.ptr
+    _wr8(hp+0,82); _wr8(hp+1,73); _wr8(hp+2,70); _wr8(hp+3,70) # RIFF
+    _wr_le32(hp+4, 36 + data_sz)
+    _wr8(hp+8,87); _wr8(hp+9,65); _wr8(hp+10,86); _wr8(hp+11,69) # WAVE
+    _wr8(hp+12,102); _wr8(hp+13,109); _wr8(hp+14,116); _wr8(hp+15,32) # "fmt "
+    _wr_le32(hp+16, 16); _wr_le16(hp+20, 1); _wr_le16(hp+22, nc)
+    _wr_le32(hp+24, sr); _wr_le32(hp+28, sr * nc * 2)
+    _wr_le16(hp+32, nc * 2); _wr_le16(hp+34, 16)
+    _wr8(hp+36,100); _wr8(hp+37,97); _wr8(hp+38,116); _wr8(hp+39,97) # data
+    _wr_le32(hp+40, data_sz)
+    _z0 = sys.write(fd, hp, 44)
+    msz = ((data_sz + 4095) >> 12) << 12
+    bufp = sys.mmap(0, msz, 3, 34, -1, 0)
+    sp = samples_ptr(snd)
+    tot = nf * nc
+    for i in 0..tot {
+        v = _clamp_f(f64_from_bits(__mem_ld64(sp + i * 8)), -1.0, 1.0)
+        iv = i64(v * 32767.0)
+        if iv > 32767 { iv = 32767 }
+        if iv < -32768 { iv = -32768 }
+        _wr_le16(bufp + i * 2, iv & 0xFFFF)
+    }
+    _z1 = sys.write(fd, bufp, data_sz)
+    _z2 = sys.munmap(bufp, msz)
+    _z3 = sys.close(fd)
+    return 0
+}
+
+@no_alloc
+fn save_wav24(snd: i64, path: []u8) -> i64 {
+    nf = frames(snd); nc = channels(snd); sr = sample_rate(snd)
+    if nf <= 0 or nc <= 0 { return -1 }
+    fd = _open_write(path)
+    if fd < 0 { return -1 }
+    data_sz = nf * nc * 3
+    hp = _aud_hdr.ptr
+    _wr8(hp+0,82); _wr8(hp+1,73); _wr8(hp+2,70); _wr8(hp+3,70)
+    _wr_le32(hp+4, 36 + data_sz)
+    _wr8(hp+8,87); _wr8(hp+9,65); _wr8(hp+10,86); _wr8(hp+11,69)
+    _wr8(hp+12,102); _wr8(hp+13,109); _wr8(hp+14,116); _wr8(hp+15,32)
+    _wr_le32(hp+16, 16); _wr_le16(hp+20, 1); _wr_le16(hp+22, nc)
+    _wr_le32(hp+24, sr); _wr_le32(hp+28, sr * nc * 3)
+    _wr_le16(hp+32, nc * 3); _wr_le16(hp+34, 24)
+    _wr8(hp+36,100); _wr8(hp+37,97); _wr8(hp+38,116); _wr8(hp+39,97)
+    _wr_le32(hp+40, data_sz)
+    _z0 = sys.write(fd, hp, 44)
+    msz = ((data_sz + 4095) >> 12) << 12
+    bufp = sys.mmap(0, msz, 3, 34, -1, 0)
+    sp = samples_ptr(snd); tot = nf * nc
+    for i in 0..tot {
+        v = _clamp_f(f64_from_bits(__mem_ld64(sp + i * 8)), -1.0, 1.0)
+        iv = i64(v * 8388607.0)
+        _wr_le24(bufp + i * 3, iv & 0xFFFFFF)
+    }
+    _z1 = sys.write(fd, bufp, data_sz)
+    _z2 = sys.munmap(bufp, msz)
+    _z3 = sys.close(fd)
+    return 0
+}
+
+@no_alloc
+fn save_wav_f32(snd: i64, path: []u8) -> i64 {
+    nf = frames(snd); nc = channels(snd); sr = sample_rate(snd)
+    if nf <= 0 or nc <= 0 { return -1 }
+    fd = _open_write(path)
+    if fd < 0 { return -1 }
+    data_sz = nf * nc * 4
+    hp = _aud_hdr.ptr
+    _wr8(hp+0,82); _wr8(hp+1,73); _wr8(hp+2,70); _wr8(hp+3,70)
+    _wr_le32(hp+4, 36 + data_sz)
+    _wr8(hp+8,87); _wr8(hp+9,65); _wr8(hp+10,86); _wr8(hp+11,69)
+    _wr8(hp+12,102); _wr8(hp+13,109); _wr8(hp+14,116); _wr8(hp+15,32)
+    _wr_le32(hp+16, 16); _wr_le16(hp+20, 3); _wr_le16(hp+22, nc) # IEEE float
+    _wr_le32(hp+24, sr); _wr_le32(hp+28, sr * nc * 4)
+    _wr_le16(hp+32, nc * 4); _wr_le16(hp+34, 32)
+    _wr8(hp+36,100); _wr8(hp+37,97); _wr8(hp+38,116); _wr8(hp+39,97)
+    _wr_le32(hp+40, data_sz)
+    _z0 = sys.write(fd, hp, 44)
+    msz = ((data_sz + 4095) >> 12) << 12
+    bufp = sys.mmap(0, msz, 3, 34, -1, 0)
+    sp = samples_ptr(snd); tot = nf * nc
+    for i in 0..tot {
+        v = f64_from_bits(__mem_ld64(sp + i * 8))
+        _wr_le32(bufp + i * 4, _f64_to_f32_bits(v))
+    }
+    _z1 = sys.write(fd, bufp, data_sz)
+    _z2 = sys.munmap(bufp, msz)
+    _z3 = sys.close(fd)
+    return 0
+}
+
+@no_alloc
+fn save_aiff(snd: i64, path: []u8) -> i64 {
+    nf = frames(snd); nc = channels(snd); sr = sample_rate(snd)
+    if nf <= 0 or nc <= 0 { return -1 }
+    fd = _open_write(path)
+    if fd < 0 { return -1 }
+    ssnd_data = nf * nc * 2
+    form_sz = 4 + 26 + 16 + ssnd_data
+    hp = _aud_hdr.ptr
+    _wr8(hp+0,70); _wr8(hp+1,79); _wr8(hp+2,82); _wr8(hp+3,77) # FORM
+    _wr_be32(hp+4, form_sz)
+    _wr8(hp+8,65); _wr8(hp+9,73); _wr8(hp+10,70); _wr8(hp+11,70) # AIFF
+    _wr8(hp+12,67); _wr8(hp+13,79); _wr8(hp+14,77); _wr8(hp+15,77) # COMM
+    _wr_be32(hp+16, 18); _wr_be16(hp+20, nc); _wr_be32(hp+22, nf); _wr_be16(hp+26, 16)
+    _wr_ext80_sr(hp+28, sr)
+    _wr8(hp+38,83); _wr8(hp+39,83); _wr8(hp+40,78); _wr8(hp+41,68) # SSND
+    _wr_be32(hp+42, 8 + ssnd_data); _wr_be32(hp+46, 0); _wr_be32(hp+50, 0)
+    _z0 = sys.write(fd, hp, 54)
+    msz = ((ssnd_data + 4095) >> 12) << 12
+    bufp = sys.mmap(0, msz, 3, 34, -1, 0)
+    sp = samples_ptr(snd); tot = nf * nc
+    for i in 0..tot {
+        v = _clamp_f(f64_from_bits(__mem_ld64(sp + i * 8)), -1.0, 1.0)
+        _wr_be16(bufp + i * 2, i64(v * 32767.0) & 0xFFFF)
+    }
+    _z1 = sys.write(fd, bufp, ssnd_data)
+    _z2 = sys.munmap(bufp, msz)
+    _z3 = sys.close(fd)
+    return 0
+}
+
+@no_alloc
+fn save_raw_s16(snd: i64, path: []u8) -> i64 {
+    nf = frames(snd); nc = channels(snd)
+    fd = _open_write(path)
+    if fd < 0 { return -1 }
+    data_sz = nf * nc * 2
+    msz = ((data_sz + 4095) >> 12) << 12
+    bufp = sys.mmap(0, msz, 3, 34, -1, 0)
+    sp = samples_ptr(snd); tot = nf * nc
+    for i in 0..tot {
+        v = _clamp_f(f64_from_bits(__mem_ld64(sp + i * 8)), -1.0, 1.0)
+        _wr_le16(bufp + i * 2, i64(v * 32767.0) & 0xFFFF)
+    }
+    _z1 = sys.write(fd, bufp, data_sz)
+    _z2 = sys.munmap(bufp, msz)
+    _z3 = sys.close(fd)
+    return 0
+}
+
+@no_alloc
+fn _load_wav(mem: i64, flen: i64) -> i64 {
+    if flen < 44 { return 0 }
+    if _rd8(mem+8) != 87 or _rd8(mem+9) != 65 or _rd8(mem+10) != 86 or _rd8(mem+11) != 69 { return 0 }
+    fmt = 0; nc = 0; sr = 0; bits = 0; doff = 0; dlen = 0
+    pos = 12
+    loop pos + 8 <= flen {
+        c0 = _rd8(mem+pos); c1 = _rd8(mem+pos+1); c2 = _rd8(mem+pos+2); c3 = _rd8(mem+pos+3)
+        csz = _rd_le32(mem + pos + 4)
+        if pos + 8 + csz > flen { break }
+        if c0 == 102 and c1 == 109 and c2 == 116 and c3 == 32 {
+            fmt = _rd_le16(mem + pos + 8)
+            nc = _rd_le16(mem + pos + 10)
+            sr = _rd_le32(mem + pos + 12)
+            bits = _rd_le16(mem + pos + 22)
+        } else if c0 == 100 and c1 == 97 and c2 == 116 and c3 == 97 {
+            doff = pos + 8; dlen = csz; break
+        }
+        pos = pos + 8 + csz + (csz & 1)
+    }
+    if (fmt != 1 and fmt != 3) or nc <= 0 or sr <= 0 or dlen <= 0 { return 0 }
+    bps = bits / 8
+    if bps <= 0 { return 0 }
+    nf = dlen / (nc * bps)
+    snd = create(nf, nc, sr)
+    if snd == 0 { return 0 }
+    dp = samples_ptr(snd); sp = mem + doff; tot = nf * nc
+    for i in 0..tot {
+        p = sp + i * bps
+        val = 0.0
+        if fmt == 3 and bits == 32 {
+            val = _f32_bits_to_f64(_rd_le32(p))
+        } else if fmt == 3 and bits == 64 {
+            lo = _rd_le32(p); hi = _rd_le32(p + 4)
+            val = f64_from_bits(lo | (hi << 32))
+        } else if bits == 8 {
+            val = (f64(_rd8(p)) - 128.0) / 128.0
+        } else if bits == 16 {
+            sv = _rd_le16(p); if sv >= 32768 { sv = sv - 65536 }
+            val = f64(sv) / 32768.0
+        } else if bits == 24 {
+            sv = _rd_le24(p); if sv >= 8388608 { sv = sv - 16777216 }
+            val = f64(sv) / 8388608.0
+        } else if bits == 32 {
+            sv = _rd_le32(p); if sv >= 2147483648 { sv = sv - 4294967296 }
+            val = f64(sv) / 2147483648.0
+        }
+        _z = __mem_st64(dp + i * 8, f64_bits(val))
+    }
+    return snd
+}
+
+@no_alloc
+fn _load_aiff(mem: i64, flen: i64) -> i64 {
+    if flen < 54 { return 0 }
+    nc = 0; nf = 0; bits = 0; sr = 0; doff = 0
+    pos = 12
+    loop pos + 8 <= flen {
+        c0 = _rd8(mem+pos); c1 = _rd8(mem+pos+1); c2 = _rd8(mem+pos+2); c3 = _rd8(mem+pos+3)
+        csz = _rd_be32(mem + pos + 4)
+        if c0 == 67 and c1 == 79 and c2 == 77 and c3 == 77 {
+            nc = _rd_be16(mem + pos + 8)
+            nf = _rd_be32(mem + pos + 10)
+            bits = _rd_be16(mem + pos + 14)
+            sr = _rd_ext80_sr(mem + pos + 16)
+        } else if c0 == 83 and c1 == 83 and c2 == 78 and c3 == 68 {
+            off = _rd_be32(mem + pos + 8)
+            doff = pos + 16 + off; break
+        }
+        pos = pos + 8 + csz + (csz & 1)
+    }
+    if nc <= 0 or nf <= 0 or sr <= 0 or doff <= 0 or bits != 16 { return 0 }
+    snd = create(nf, nc, sr)
+    if snd == 0 { return 0 }
+    dp = samples_ptr(snd); sp = mem + doff; tot = nf * nc
+    for i in 0..tot {
+        if doff + i * 2 + 2 > flen { break }
+        sv = _rd_be16(sp + i * 2); if sv >= 32768 { sv = sv - 65536 }
+        _z = __mem_st64(dp + i * 8, f64_bits(f64(sv) / 32768.0))
+    }
+    return snd
+}
+
+@no_alloc
+fn load(path: []u8) -> i64 {
+    mem = _open_read_mmap(path, _aud_box.ptr)
+    if mem == 0 { return 0 }
+    flen = __mem_ld64(_aud_box.ptr)
+    msz = ((flen + 4095) >> 12) << 12
+    snd = 0
+    if flen >= 12 and _rd8(mem) == 82 and _rd8(mem+1) == 73 and _rd8(mem+2) == 70 and _rd8(mem+3) == 70 {
+        snd = _load_wav(mem, flen)
+    } else if flen >= 12 and _rd8(mem) == 70 and _rd8(mem+1) == 79 and _rd8(mem+2) == 82 and _rd8(mem+3) == 77 {
+        snd = _load_aiff(mem, flen)
+    }
+    _z = sys.munmap(mem, msz)
+    return snd
+}
+
+@no_alloc
+fn load_raw_s16(path: []u8, nch: i64, sr: i64) -> i64 {
+    mem = _open_read_mmap(path, _aud_box.ptr)
+    if mem == 0 { return 0 }
+    flen = __mem_ld64(_aud_box.ptr)
+    msz = ((flen + 4095) >> 12) << 12
+    nf = flen / (nch * 2)
+    snd = create(nf, nch, sr)
+    if snd != 0 {
+        dp = samples_ptr(snd); tot = nf * nch
+        for i in 0..tot {
+            sv = _rd_le16(mem + i * 2); if sv >= 32768 { sv = sv - 65536 }
+            _z = __mem_st64(dp + i * 8, f64_bits(f64(sv) / 32768.0))
+        }
+    }
+    _z = sys.munmap(mem, msz)
+    return snd
+}
+
+# ============================================================================
+# Synthesis
+# ============================================================================
+
+@no_alloc
+fn gen_silence(nf: i64, nc: i64, sr: i64) -> i64 = create(nf, nc, sr)
+
+@no_alloc
+fn gen_sine(nf: i64, sr: i64, freq: f64, amp: f64) -> i64 {
+    s = create(nf, 1, sr)
+    if s == 0 { return 0 }
+    w = math.tau() * freq / f64(sr)
+    for i in 0..nf { set_s(s, i, 0, amp * math.sin(w * f64(i))) }
+    return s
+}
+
+@no_alloc
+fn gen_square(nf: i64, sr: i64, freq: f64, amp: f64) -> i64 {
+    s = create(nf, 1, sr)
+    if s == 0 { return 0 }
+    inc = freq / f64(sr)
+    ph = 0.0
+    for i in 0..nf {
+        v = if ph < 0.5 { amp } else { -amp }
+        set_s(s, i, 0, v)
+        ph = ph + inc; if ph >= 1.0 { ph = ph - math.floor(ph) }
+    }
+    return s
+}
+
+@no_alloc
+fn gen_saw(nf: i64, sr: i64, freq: f64, amp: f64) -> i64 {
+    s = create(nf, 1, sr)
+    if s == 0 { return 0 }
+    inc = freq / f64(sr)
+    ph = 0.0
+    for i in 0..nf {
+        set_s(s, i, 0, amp * (2.0 * ph - 1.0))
+        ph = ph + inc; if ph >= 1.0 { ph = ph - math.floor(ph) }
+    }
+    return s
+}
+
+@no_alloc
+fn gen_triangle(nf: i64, sr: i64, freq: f64, amp: f64) -> i64 {
+    s = create(nf, 1, sr)
+    if s == 0 { return 0 }
+    inc = freq / f64(sr)
+    ph = 0.0
+    for i in 0..nf {
+        v = if ph < 0.5 { 4.0 * ph - 1.0 } else { 3.0 - 4.0 * ph }
+        set_s(s, i, 0, amp * v)
+        ph = ph + inc; if ph >= 1.0 { ph = ph - math.floor(ph) }
+    }
+    return s
+}
+
+@no_alloc
+fn gen_noise(nf: i64, sr: i64, amp: f64, seed: i64) -> i64 {
+    s = create(nf, 1, sr)
+    if s == 0 { return 0 }
+    st = if seed == 0 { 0x9E3779B97F4A7C15 } else { seed }
+    for i in 0..nf {
+        st = st ^ (st << 13); st = st ^ (st >> 7); st = st ^ (st << 17)
+        u = f64((st & 0xFFFFFF) - 0x800000) / 8388608.0
+        set_s(s, i, 0, amp * u)
+    }
+    return s
+}
+
+@no_alloc
+fn gen_chirp(nf: i64, sr: i64, f0: f64, f1: f64, amp: f64) -> i64 {
+    s = create(nf, 1, sr)
+    if s == 0 { return 0 }
+    dur = f64(nf) / f64(sr)
+    k = (f1 - f0) / dur
+    for i in 0..nf {
+        t = f64(i) / f64(sr)
+        ph = math.tau() * (f0 * t + 0.5 * k * t * t)
+        set_s(s, i, 0, amp * math.sin(ph))
+    }
+    return s
+}
+
+# ============================================================================
+# Channel, Editing, Envelope, Dynamics & Resampling
+# ============================================================================
+
+@no_alloc
+fn to_mono(src: i64) -> i64 {
+    nf = frames(src); nc = channels(src); sr = sample_rate(src)
+    dst = create(nf, 1, sr)
+    if dst == 0 { return 0 }
+    inv = 1.0 / f64(nc)
+    for i in 0..nf {
+        acc = 0.0
+        for c in 0..nc { acc = acc + get_s(src, i, c) }
+        set_s(dst, i, 0, acc * inv)
+    }
+    return dst
+}
+
+@no_alloc
+fn to_stereo(src: i64) -> i64 {
+    nf = frames(src); nc = channels(src); sr = sample_rate(src)
+    dst = create(nf, 2, sr)
+    if dst == 0 { return 0 }
+    for i in 0..nf {
+        if nc == 1 {
+            v = get_s(src, i, 0); set_s(dst, i, 0, v); set_s(dst, i, 1, v)
+        } else {
+            set_s(dst, i, 0, get_s(src, i, 0)); set_s(dst, i, 1, get_s(src, i, 1))
+        }
+    }
+    return dst
+}
+
+@no_alloc
+fn slice(src: i64, start_f: i64, cnt: i64) -> i64 {
+    nf = frames(src); nc = channels(src); sr = sample_rate(src)
+    if start_f < 0 { start_f = 0 }
+    if start_f + cnt > nf { cnt = nf - start_f }
+    if cnt <= 0 { return 0 }
+    dst = create(cnt, nc, sr)
+    if dst == 0 { return 0 }
+    for i in 0..cnt {
+        for c in 0..nc { set_s(dst, i, c, get_s(src, start_f + i, c)) }
+    }
+    return dst
+}
+
+@no_alloc
+fn concat(a: i64, b: i64) -> i64 {
+    na = frames(a); nb = frames(b); nc = channels(a); sr = sample_rate(a)
+    dst = create(na + nb, nc, sr)
+    if dst == 0 { return 0 }
+    for i in 0..na { for c in 0..nc { set_s(dst, i, c, get_s(a, i, c)) } }
+    for i in 0..nb { for c in 0..nc { set_s(dst, na + i, c, get_s(b, i, c)) } }
+    return dst
+}
+
+@no_alloc
+fn reverse(src: i64) -> i64 {
+    nf = frames(src); nc = channels(src); sr = sample_rate(src)
+    dst = create(nf, nc, sr)
+    if dst == 0 { return 0 }
+    for i in 0..nf {
+        for c in 0..nc { set_s(dst, nf - 1 - i, c, get_s(src, i, c)) }
+    }
+    return dst
+}
+
+@no_alloc
+fn gain_lin(snd: i64, factor: f64) {
+    tot = frames(snd) * channels(snd); sp = samples_ptr(snd)
+    for i in 0..tot {
+        v = f64_from_bits(__mem_ld64(sp + i * 8)) * factor
+        _z = __mem_st64(sp + i * 8, f64_bits(v))
+    }
+}
+
+@no_alloc
+fn gain_db(snd: i64, db: f64) { gain_lin(snd, _db_to_lin(db)) }
+
+@no_alloc
+fn pan(src: i64, pos: f64) -> i64 {
+    p = _clamp_f(pos, -1.0, 1.0)
+    ang = (p + 1.0) * 0.25 * math.pi()
+    gl = math.cos(ang); gr = math.sin(ang)
+    nf = frames(src); sr = sample_rate(src)
+    dst = create(nf, 2, sr)
+    if dst == 0 { return 0 }
+    for i in 0..nf {
+        v = get_s(src, i, 0)
+        set_s(dst, i, 0, v * gl); set_s(dst, i, 1, v * gr)
+    }
+    return dst
+}
+
+@no_alloc
+fn fade_in(snd: i64, n: i64) {
+    nf = frames(snd); nc = channels(snd)
+    if n > nf { n = nf }
+    if n <= 0 { return }
+    for i in 0..n {
+        g = f64(i) / f64(n)
+        for c in 0..nc { set_s(snd, i, c, get_s(snd, i, c) * g) }
+    }
+}
+
+@no_alloc
+fn fade_out(snd: i64, n: i64) {
+    nf = frames(snd); nc = channels(snd)
+    if n > nf { n = nf }
+    if n <= 0 { return }
+    for i in 0..n {
+        g = f64(n - 1 - i) / f64(n)
+        for c in 0..nc { set_s(snd, nf - n + i, c, get_s(snd, nf - n + i, c) * g) }
+    }
+}
+
+@no_alloc
+fn apply_adsr(snd: i64, a_fr: i64, d_fr: i64, s_lvl: f64, r_fr: i64) {
+    nf = frames(snd); nc = channels(snd)
+    for i in 0..nf {
+        env = s_lvl
+        if i < a_fr and a_fr > 0 {
+            env = f64(i) / f64(a_fr)
+        } else if i < a_fr + d_fr and d_fr > 0 {
+            env = 1.0 - (1.0 - s_lvl) * (f64(i - a_fr) / f64(d_fr))
+        } else if i >= nf - r_fr and r_fr > 0 {
+            env = s_lvl * (f64(nf - 1 - i) / f64(r_fr))
+        }
+        for c in 0..nc { set_s(snd, i, c, get_s(snd, i, c) * env) }
+    }
+}
+
+@no_alloc
+fn peak_amp(snd: i64) -> f64 {
+    tot = frames(snd) * channels(snd); sp = samples_ptr(snd)
+    best = 0.0
+    for i in 0..tot {
+        a = f64_abs(f64_from_bits(__mem_ld64(sp + i * 8)))
+        if a > best { best = a }
+    }
+    return best
+}
+
+@no_alloc
+fn normalize(snd: i64, target: f64) {
+    pk = peak_amp(snd)
+    if pk > 1e-12 { gain_lin(snd, target / pk) }
+}
+
+@no_alloc
+fn mix(a: i64, b: i64, ga: f64, gb: f64) -> i64 {
+    na = frames(a); nb = frames(b)
+    nf = if na > nb { na } else { nb }
+    nc = channels(a); sr = sample_rate(a)
+    dst = create(nf, nc, sr)
+    if dst == 0 { return 0 }
+    for i in 0..nf {
+        for c in 0..nc {
+            va = if i < na { get_s(a, i, c) } else { 0.0 }
+            vb = if i < nb { get_s(b, i, c) } else { 0.0 }
+            set_s(dst, i, c, va * ga + vb * gb)
+        }
+    }
+    return dst
+}
+
+@no_alloc
+fn dc_remove(snd: i64) {
+    nf = frames(snd); nc = channels(snd)
+    if nf <= 0 { return }
+    for c in 0..nc {
+        sum = 0.0
+        for i in 0..nf { sum = sum + get_s(snd, i, c) }
+        mu = sum / f64(nf)
+        for i in 0..nf { set_s(snd, i, c, get_s(snd, i, c) - mu) }
+    }
+}
+
+@no_alloc
+fn trim_silence(src: i64, thr: f64) -> i64 {
+    nf = frames(src); nc = channels(src)
+    s0 = 0
+    loop s0 < nf {
+        hit = 0
+        for c in 0..nc { if f64_abs(get_s(src, s0, c)) > thr { hit = 1 } }
+        if hit == 1 { break }
+        s0 = s0 + 1
+    }
+    if s0 >= nf { return 0 }
+    s1 = nf - 1
+    loop s1 > s0 {
+        hit = 0
+        for c in 0..nc { if f64_abs(get_s(src, s1, c)) > thr { hit = 1 } }
+        if hit == 1 { break }
+        s1 = s1 - 1
+    }
+    return slice(src, s0, s1 - s0 + 1)
+}
+
+@no_alloc
+fn resample_linear(src: i64, new_sr: i64) -> i64 {
+    nf = frames(src); nc = channels(src); sr = sample_rate(src)
+    if nf <= 1 or new_sr <= 0 { return 0 }
+    nnf = i64(f64(nf) * f64(new_sr) / f64(sr))
+    if nnf <= 0 { return 0 }
+    dst = create(nnf, nc, new_sr)
+    if dst == 0 { return 0 }
+    ratio = f64(sr) / f64(new_sr)
+    for i in 0..nnf {
+        pos = f64(i) * ratio
+        i0 = i64(math.floor(pos))
+        t = pos - f64(i0)
+        i1 = if i0 + 1 < nf { i0 + 1 } else { nf - 1 }
+        if i0 >= nf { i0 = nf - 1 }
+        for c in 0..nc {
+            v = get_s(src, i0, c) * (1.0 - t) + get_s(src, i1, c) * t
+            set_s(dst, i, c, v)
+        }
+    }
+    return dst
+}
+
+@no_alloc
+fn resample_cubic(src: i64, new_sr: i64) -> i64 {
+    nf = frames(src); nc = channels(src); sr = sample_rate(src)
+    if nf <= 1 or new_sr <= 0 { return 0 }
+    nnf = i64(f64(nf) * f64(new_sr) / f64(sr))
+    if nnf <= 0 { return 0 }
+    dst = create(nnf, nc, new_sr)
+    if dst == 0 { return 0 }
+    ratio = f64(sr) / f64(new_sr)
+    for i in 0..nnf {
+        pos = f64(i) * ratio
+        ix = i64(math.floor(pos))
+        for c in 0..nc {
+            acc = 0.0; wsum = 0.0
+            for k in 0..4 {
+                idx = ix + k - 1
+                if idx < 0 { idx = 0 }
+                if idx >= nf { idx = nf - 1 }
+                wt = _cubic_wt(pos - f64(ix + k - 1))
+                acc = acc + wt * get_s(src, idx, c)
+                wsum = wsum + wt
+            }
+            if f64_abs(wsum) > 1e-9 { acc = acc / wsum }
+            set_s(dst, i, c, acc)
+        }
+    }
+    return dst
+}
+
+# ============================================================================
+# Filters (RBJ Audio EQ Biquads + 1-Pole)
+# ============================================================================
+
+@no_alloc
+fn biquad(src: i64, b0: f64, b1: f64, b2: f64, a1: f64, a2: f64) -> i64 {
+    nf = frames(src); nc = channels(src); sr = sample_rate(src)
+    dst = create(nf, nc, sr)
+    if dst == 0 { return 0 }
+    for c in 0..nc {
+        x1 = 0.0; x2 = 0.0; y1 = 0.0; y2 = 0.0
+        for i in 0..nf {
+            x0 = get_s(src, i, c)
+            y0 = b0 * x0 + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2
+            set_s(dst, i, c, y0)
+            x2 = x1; x1 = x0; y2 = y1; y1 = y0
+        }
+    }
+    return dst
+}
+
+@no_alloc
+fn lowpass(src: i64, cutoff: f64, q: f64) -> i64 {
+    w0 = math.tau() * cutoff / f64(sample_rate(src))
+    cs = math.cos(w0); al = math.sin(w0) / (2.0 * q)
+    a0 = 1.0 + al
+    return biquad(src, ((1.0 - cs) * 0.5) / a0, (1.0 - cs) / a0, ((1.0 - cs) * 0.5) / a0, (-2.0 * cs) / a0, (1.0 - al) / a0)
+}
+
+@no_alloc
+fn highpass(src: i64, cutoff: f64, q: f64) -> i64 {
+    w0 = math.tau() * cutoff / f64(sample_rate(src))
+    cs = math.cos(w0); al = math.sin(w0) / (2.0 * q)
+    a0 = 1.0 + al
+    return biquad(src, ((1.0 + cs) * 0.5) / a0, (-(1.0 + cs)) / a0, ((1.0 + cs) * 0.5) / a0, (-2.0 * cs) / a0, (1.0 - al) / a0)
+}
+
+@no_alloc
+fn bandpass(src: i64, center: f64, q: f64) -> i64 {
+    w0 = math.tau() * center / f64(sample_rate(src))
+    cs = math.cos(w0); al = math.sin(w0) / (2.0 * q)
+    a0 = 1.0 + al
+    return biquad(src, al / a0, 0.0, (-al) / a0, (-2.0 * cs) / a0, (1.0 - al) / a0)
+}
+
+@no_alloc
+fn notch(src: i64, center: f64, q: f64) -> i64 {
+    w0 = math.tau() * center / f64(sample_rate(src))
+    cs = math.cos(w0); al = math.sin(w0) / (2.0 * q)
+    a0 = 1.0 + al
+    return biquad(src, 1.0 / a0, (-2.0 * cs) / a0, 1.0 / a0, (-2.0 * cs) / a0, (1.0 - al) / a0)
+}
+
+@no_alloc
+fn peaking_eq(src: i64, freq: f64, q: f64, gdb: f64) -> i64 {
+    aa = math.fpow(10.0, gdb / 40.0)
+    w0 = math.tau() * freq / f64(sample_rate(src))
+    cs = math.cos(w0); al = math.sin(w0) / (2.0 * q)
+    a0 = 1.0 + al / aa
+    return biquad(src, (1.0 + al * aa) / a0, (-2.0 * cs) / a0, (1.0 - al * aa) / a0, (-2.0 * cs) / a0, (1.0 - al / aa) / a0)
+}
+
+@no_alloc
+fn low_shelf(src: i64, freq: f64, gdb: f64) -> i64 {
+    aa = math.fpow(10.0, gdb / 40.0)
+    w0 = math.tau() * freq / f64(sample_rate(src))
+    cs = math.cos(w0); sqa = 2.0 * f64_sqrt(aa) * math.sin(w0) * 0.70710678
+    a0 = (aa + 1.0) + (aa - 1.0) * cs + sqa
+    b0 = aa * ((aa + 1.0) - (aa - 1.0) * cs + sqa) / a0
+    b1 = 2.0 * aa * ((aa - 1.0) - (aa + 1.0) * cs) / a0
+    b2 = aa * ((aa + 1.0) - (aa - 1.0) * cs - sqa) / a0
+    a1 = -2.0 * ((aa - 1.0) + (aa + 1.0) * cs) / a0
+    a2 = ((aa + 1.0) + (aa - 1.0) * cs - sqa) / a0
+    return biquad(src, b0, b1, b2, a1, a2)
+}
+
+@no_alloc
+fn high_shelf(src: i64, freq: f64, gdb: f64) -> i64 {
+    aa = math.fpow(10.0, gdb / 40.0)
+    w0 = math.tau() * freq / f64(sample_rate(src))
+    cs = math.cos(w0); sqa = 2.0 * f64_sqrt(aa) * math.sin(w0) * 0.70710678
+    a0 = (aa + 1.0) - (aa - 1.0) * cs + sqa
+    b0 = aa * ((aa + 1.0) + (aa - 1.0) * cs + sqa) / a0
+    b1 = -2.0 * aa * ((aa - 1.0) + (aa + 1.0) * cs) / a0
+    b2 = aa * ((aa + 1.0) + (aa - 1.0) * cs - sqa) / a0
+    a1 = 2.0 * ((aa - 1.0) - (aa + 1.0) * cs) / a0
+    a2 = ((aa + 1.0) - (aa - 1.0) * cs - sqa) / a0
+    return biquad(src, b0, b1, b2, a1, a2)
+}
+
+@no_alloc
+fn one_pole_lp(src: i64, cutoff: f64) -> i64 {
+    nf = frames(src); nc = channels(src); sr = sample_rate(src)
+    dst = create(nf, nc, sr)
+    if dst == 0 { return 0 }
+    al = 1.0 - math.exp((-math.tau()) * cutoff / f64(sr))
+    for c in 0..nc {
+        y = 0.0
+        for i in 0..nf {
+            y = y + al * (get_s(src, i, c) - y)
+            set_s(dst, i, c, y)
+        }
+    }
+    return dst
+}
+
+# ============================================================================
+# Effects (echo, reverb, soft_clip, bitcrush, compressor, limiter, gate)
+# ============================================================================
+
+@no_alloc
+fn echo(src: i64, delay_ms: f64, feedback: f64, wet: f64) -> i64 {
+    nf = frames(src); nc = channels(src); sr = sample_rate(src)
+    d = i64(delay_ms * f64(sr) / 1000.0)
+    if d <= 0 { return clone(src) }
+    dst = clone(src)
+    if dst == 0 { return 0 }
+    for c in 0..nc {
+        for i in d..nf {
+            cur = get_s(dst, i, c)
+            prev = get_s(dst, i - d, c)
+            set_s(dst, i, c, cur * (1.0 - wet) + (cur + prev * feedback) * wet)
+        }
+    }
+    return dst
+}
+
+@no_alloc
+fn _comb_add(src: i64, dst: i64, d_len: i64, fb: f64, damp: f64, gain: f64) {
+    nf = frames(src)
+    msz = ((d_len * 8 + 4095) >> 12) << 12
+    bufp = sys.mmap(0, msz, 3, 34, -1, 0)
+    idx = 0; filt = 0.0
+    for i in 0..nf {
+        out = f64_from_bits(__mem_ld64(bufp + idx * 8))
+        filt = out * (1.0 - damp) + filt * damp
+        inp = get_s(src, i, 0) + filt * fb
+        _z = __mem_st64(bufp + idx * 8, f64_bits(inp))
+        set_s(dst, i, 0, get_s(dst, i, 0) + out * gain)
+        idx = idx + 1; if idx >= d_len { idx = 0 }
+    }
+    _zu = sys.munmap(bufp, msz)
+}
+
+@no_alloc
+fn reverb_simple(src: i64, room: f64, damp: f64, wet: f64) -> i64 {
+    nf = frames(src); sr = sample_rate(src)
+    mono = if channels(src) == 1 { clone(src) } else { to_mono(src) }
+    dst = create(nf, 1, sr)
+    if mono == 0 or dst == 0 { free_snd(mono); free_snd(dst); return 0 }
+    fb = _clamp_f(room, 0.1, 0.92)
+    sc = f64(sr) / 44100.0
+    _comb_add(mono, dst, i64(1116.0 * sc) + 1, fb, damp, 0.25)
+    _comb_add(mono, dst, i64(1188.0 * sc) + 1, fb, damp, 0.25)
+    _comb_add(mono, dst, i64(1277.0 * sc) + 1, fb, damp, 0.25)
+    _comb_add(mono, dst, i64(1356.0 * sc) + 1, fb, damp, 0.25)
+    for i in 0..nf {
+        set_s(dst, i, 0, get_s(mono, i, 0) * (1.0 - wet) + get_s(dst, i, 0) * wet)
+    }
+    free_snd(mono)
+    return dst
+}
+
+@no_alloc
+fn soft_clip(snd: i64, drive: f64) {
+    tot = frames(snd) * channels(snd); sp = samples_ptr(snd)
+    for i in 0..tot {
+        v = math.tanh(f64_from_bits(__mem_ld64(sp + i * 8)) * drive)
+        _z = __mem_st64(sp + i * 8, f64_bits(v))
+    }
+}
+
+@no_alloc
+fn bitcrush(snd: i64, bits: i64, hold: i64) {
+    if bits < 2 { bits = 2 }
+    if hold < 1 { hold = 1 }
+    steps = f64((1 << (bits - 1)) - 1)
+    nf = frames(snd); nc = channels(snd)
+    for c in 0..nc {
+        held = 0.0
+        for i in 0..nf {
+            if (i % hold) == 0 {
+                q = math.round(get_s(snd, i, c) * steps) / steps
+                held = _clamp_f(q, -1.0, 1.0)
+            }
+            set_s(snd, i, c, held)
+        }
+    }
+}
+
+@no_alloc
+fn compressor(snd: i64, thresh_db: f64, ratio: f64, att_ms: f64, rel_ms: f64) {
+    nf = frames(snd); nc = channels(snd); sr = sample_rate(snd)
+    att = math.exp(-1.0 / (f64(sr) * att_ms / 1000.0 + 1.0))
+    rel = math.exp(-1.0 / (f64(sr) * rel_ms / 1000.0 + 1.0))
+    env = 0.0
+    for i in 0..nf {
+        pk = 0.0
+        for c in 0..nc {
+            a = f64_abs(get_s(snd, i, c))
+            if a > pk { pk = a }
+        }
+        coef = if pk > env { att } else { rel }
+        env = coef * env + (1.0 - coef) * pk
+        edb = _lin_to_db(env)
+        gain = 1.0
+        if edb > thresh_db and ratio > 1.0 {
+            over = edb - thresh_db
+            red = over - over / ratio
+            gain = _db_to_lin(-red)
+        }
+        for c in 0..nc { set_s(snd, i, c, get_s(snd, i, c) * gain) }
+    }
+}
+
+@no_alloc
+fn limiter(snd: i64, ceil: f64) {
+    tot = frames(snd) * channels(snd); sp = samples_ptr(snd)
+    for i in 0..tot {
+        v = _clamp_f(f64_from_bits(__mem_ld64(sp + i * 8)), -ceil, ceil)
+        _z = __mem_st64(sp + i * 8, f64_bits(v))
+    }
+}
+
+@no_alloc
+fn noise_gate(snd: i64, thresh_db: f64) {
+    thr = _db_to_lin(thresh_db)
+    tot = frames(snd) * channels(snd); sp = samples_ptr(snd)
+    for i in 0..tot {
+        v = f64_from_bits(__mem_ld64(sp + i * 8))
+        if f64_abs(v) < thr { v = 0.0 }
+        _z = __mem_st64(sp + i * 8, f64_bits(v))
+    }
+}
+
+# ============================================================================
+# Spectral Analysis: Radix-2 Cooley-Tukey FFT/IFFT, Windows, Convolution, Pitch
+# ============================================================================
+
+@no_alloc
+fn fft_inplace(re_ptr: i64, im_ptr: i64, n: i64, inverse: i64) {
+    # Bit-reversal permutation
+    j = 0
+    for i in 1..n {
+        bit = n >> 1
+        loop (j & bit) != 0 { j = j ^ bit; bit = bit >> 1 }
+        j = j ^ bit
+        if i < j {
+            tr = __mem_ld64(re_ptr + i * 8); ti = __mem_ld64(im_ptr + i * 8)
+            _z1 = __mem_st64(re_ptr + i * 8, __mem_ld64(re_ptr + j * 8))
+            _z2 = __mem_st64(im_ptr + i * 8, __mem_ld64(im_ptr + j * 8))
+            _z3 = __mem_st64(re_ptr + j * 8, tr); _z4 = __mem_st64(im_ptr + j * 8, ti)
+        }
+    }
+    sgn = if inverse != 0 { 1.0 } else { -1.0 }
+    mlen = 2
+    loop mlen <= n {
+        half = mlen >> 1
+        ang = sgn * math.tau() / f64(mlen)
+        wlen_r = math.cos(ang); wlen_i = math.sin(ang)
+        i = 0
+        loop i < n {
+            wr = 1.0; wi = 0.0
+            for k in 0..half {
+                p1 = i + k; p2 = p1 + half
+                ur = f64_from_bits(__mem_ld64(re_ptr + p1 * 8))
+                ui = f64_from_bits(__mem_ld64(im_ptr + p1 * 8))
+                br = f64_from_bits(__mem_ld64(re_ptr + p2 * 8))
+                bi = f64_from_bits(__mem_ld64(im_ptr + p2 * 8))
+                vr = br * wr - bi * wi
+                vi = br * wi + bi * wr
+                _z1 = __mem_st64(re_ptr + p1 * 8, f64_bits(ur + vr))
+                _z2 = __mem_st64(im_ptr + p1 * 8, f64_bits(ui + vi))
+                _z3 = __mem_st64(re_ptr + p2 * 8, f64_bits(ur - vr))
+                _z4 = __mem_st64(im_ptr + p2 * 8, f64_bits(ui - vi))
+                nwr = wr * wlen_r - wi * wlen_i
+                wi = wr * wlen_i + wi * wlen_r
+                wr = nwr
+            }
+            i = i + mlen
+        }
+        mlen = mlen << 1
+    }
+    if inverse != 0 {
+        inv_n = 1.0 / f64(n)
+        for i in 0..n {
+            rr = f64_from_bits(__mem_ld64(re_ptr + i * 8)) * inv_n
+            ii = f64_from_bits(__mem_ld64(im_ptr + i * 8)) * inv_n
+            _z1 = __mem_st64(re_ptr + i * 8, f64_bits(rr))
+            _z2 = __mem_st64(im_ptr + i * 8, f64_bits(ii))
+        }
+    }
+}
+
+@no_alloc
+fn window_hann(out_ptr: i64, n: i64) {
+    for i in 0..n {
+        w = 0.5 * (1.0 - math.cos(math.tau() * f64(i) / f64(n - 1)))
+        _z = __mem_st64(out_ptr + i * 8, f64_bits(w))
+    }
+}
+
+@no_alloc
+fn window_hamming(out_ptr: i64, n: i64) {
+    for i in 0..n {
+        w = 0.54 - 0.46 * math.cos(math.tau() * f64(i) / f64(n - 1))
+        _z = __mem_st64(out_ptr + i * 8, f64_bits(w))
+    }
+}
+
+@no_alloc
+fn window_blackman(out_ptr: i64, n: i64) {
+    for i in 0..n {
+        ph = math.tau() * f64(i) / f64(n - 1)
+        w = 0.42 - 0.5 * math.cos(ph) + 0.08 * math.cos(2.0 * ph)
+        _z = __mem_st64(out_ptr + i * 8, f64_bits(w))
+    }
+}
+
+@no_alloc
+fn convolve_1d(sig: i64, ir: i64) -> i64 {
+    ns = frames(sig); nir = frames(ir); sr = sample_rate(sig)
+    nout = ns + nir - 1
+    dst = create(nout, 1, sr)
+    if dst == 0 { return 0 }
+    for i in 0..ns {
+        sv = get_s(sig, i, 0)
+        for j in 0..nir {
+            set_s(dst, i + j, 0, get_s(dst, i + j, 0) + sv * get_s(ir, j, 0))
+        }
+    }
+    return dst
+}
+
+@no_alloc
+fn rms(snd: i64) -> f64 {
+    tot = frames(snd) * channels(snd); sp = samples_ptr(snd)
+    if tot == 0 { return 0.0 }
+    acc = 0.0
+    for i in 0..tot {
+        v = f64_from_bits(__mem_ld64(sp + i * 8))
+        acc = acc + v * v
+    }
+    return f64_sqrt(acc / f64(tot))
+}
+
+@no_alloc
+fn zcr(snd: i64) -> f64 {
+    nf = frames(snd)
+    if nf <= 1 { return 0.0 }
+    cross = 0
+    prev = get_s(snd, 0, 0)
+    for i in 1..nf {
+        cur = get_s(snd, i, 0)
+        if (prev >= 0.0 and cur < 0.0) or (prev < 0.0 and cur >= 0.0) { cross = cross + 1 }
+        prev = cur
+    }
+    return f64(cross) / f64(nf - 1)
+}
+
+@no_alloc
+fn spectral_centroid(snd: i64, fft_n: i64) -> f64 {
+    sr = sample_rate(snd); nf = frames(snd)
+    msz = ((fft_n * 16 + 4095) >> 12) << 12
+    mem = sys.mmap(0, msz, 3, 34, -1, 0)
+    re_p = mem; im_p = mem + fft_n * 8
+    for i in 0..fft_n {
+        v = if i < nf { get_s(snd, i, 0) } else { 0.0 }
+        w = 0.5 * (1.0 - math.cos(math.tau() * f64(i) / f64(fft_n - 1)))
+        _z1 = __mem_st64(re_p + i * 8, f64_bits(v * w))
+        _z2 = __mem_st64(im_p + i * 8, 0)
+    }
+    fft_inplace(re_p, im_p, fft_n, 0)
+    half = fft_n >> 1
+    num = 0.0; den = 0.0
+    for k in 0..half {
+        rr = f64_from_bits(__mem_ld64(re_p + k * 8))
+        ii = f64_from_bits(__mem_ld64(im_p + k * 8))
+        mag = f64_sqrt(rr * rr + ii * ii)
+        freq = f64(k) * f64(sr) / f64(fft_n)
+        num = num + freq * mag; den = den + mag
+    }
+    _zu = sys.munmap(mem, msz)
+    if den < 1e-12 { return 0.0 }
+    return num / den
+}
+
+@no_alloc
+fn estimate_pitch_autocorr(snd: i64, fmin: f64, fmax: f64) -> f64 {
+    nf = frames(snd); sr = sample_rate(snd)
+    lag_min = i64(f64(sr) / fmax)
+    lag_max = i64(f64(sr) / fmin)
+    if lag_min < 2 { lag_min = 2 }
+    if lag_max > nf / 2 { lag_max = nf / 2 }
+    best_lag = 0; best_r = -1e30
+    for lag in lag_min..(lag_max + 1) {
+        acc = 0.0
+        lim = nf - lag
+        for i in 0..lim { acc = acc + get_s(snd, i, 0) * get_s(snd, i + lag, 0) }
+        if acc > best_r { best_r = acc; best_lag = lag }
+    }
+    if best_lag <= 0 { return 0.0 }
+    return f64(sr) / f64(best_lag)
+}

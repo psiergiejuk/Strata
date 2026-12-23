@@ -1,0 +1,501 @@
+//! STRATA Standard Library: cli
+//! Zero-libc, zero-heap command-line argument parser:
+//! - Long flags (`--verbose`, `--output=out.bin`, `--output out.bin`, `--no-color`)
+//! - Short flags (`-v`, `-o out.bin`, `-o=out.bin`, bundled `-abc`)
+//! - End-of-options separator (`--`), negative numeric positionals (`-42`, `-3.14`)
+//! - Optional subcommand detection, typed getters (`get_flag`, `get_i64`, `get_f64`, `get_str`)
+//! - Positional argument list, error reporting, and auto-generated aligned `--help` text
+//! - Works both against live OS args (`parse_os()`) and deterministic slices (`feed_slice()`)
+
+import std.arena
+import std.csv
+
+# Fixed @no_alloc storage (max 64 flags, max 64 positionals, 16 KB string pool)
+table _flg_name_off[64] { v: i64 }
+table _flg_name_len[64] { v: i64 }
+table _flg_desc_off[64] { v: i64 }
+table _flg_desc_len[64] { v: i64 }
+table _flg_short[64] { v: i64 }
+table _flg_takes[64] { v: i64 }
+table _flg_set[64] { v: i64 }
+table _flg_val_off[64] { v: i64 }
+table _flg_val_len[64] { v: i64 }
+table _flg_bval[64] { v: i64 }
+
+table _pos_off[64] { v: i64 }
+table _pos_len[64] { v: i64 }
+
+buf _pool[16384]
+buf _tmp_arg[512]
+buf _ok[8]
+buf _okf[8]
+var _pool_len: i64 = 0
+var _flg_cnt: i64 = 0
+var _pos_cnt: i64 = 0
+var _after_dd: i64 = 0
+var _pending_idx: i64 = -1
+var _err_code: i64 = 0
+var _err_off: i64 = 0
+var _err_len: i64 = 0
+var _sub_off: i64 = 0
+var _sub_len: i64 = 0
+var _want_sub: i64 = 0
+
+# ============================================================================
+# Pool & String Helpers
+# ============================================================================
+
+@no_alloc
+fn _pool_put_slice(s: []u8) -> i64 {
+    if _pool_len + s.len > 16384 { return -1 }
+    off = _pool_len
+    for i in 0..s.len {
+        arena.wr8(_pool.ptr + off + i, s[i])
+    }
+    _pool_len += s.len
+    return off
+}
+
+@no_alloc
+fn _pool_put_bytes(ptr: i64, n: i64) -> i64 {
+    if _pool_len + n > 16384 { return -1 }
+    off = _pool_len
+    for i in 0..n {
+        arena.wr8(_pool.ptr + off + i, arena.rd8(ptr + i))
+    }
+    _pool_len += n
+    return off
+}
+
+@no_alloc
+fn _eq_pool_slice(off: i64, n: i64, s: []u8) -> i64 {
+    if n != s.len { return 0 }
+    for i in 0..n {
+        if arena.rd8(_pool.ptr + off + i) != s[i] { return 0 }
+    }
+    return 1
+}
+
+@no_alloc
+fn _eq_pool_bytes(off: i64, n: i64, ptr: i64, plen: i64) -> i64 {
+    if n != plen { return 0 }
+    for i in 0..n {
+        if arena.rd8(_pool.ptr + off + i) != arena.rd8(ptr + i) { return 0 }
+    }
+    return 1
+}
+
+@no_alloc
+fn _cp_out(src_off: i64, slen: i64, out_ptr: i64, out_cap: i64) -> i64 {
+    if slen > out_cap { return -1 }
+    for i in 0..slen {
+        arena.wr8(out_ptr + i, arena.rd8(_pool.ptr + src_off + i))
+    }
+    return slen
+}
+
+@no_alloc
+fn _set_err(code: i64, msg: []u8) {
+    if _err_code != 0 { return }
+    _err_code = code
+    off = _pool_put_slice(msg)
+    if off >= 0 { _err_off = off; _err_len = msg.len }
+}
+
+@no_alloc
+fn _is_neg_number(ptr: i64, n: i64) -> i64 {
+    if n < 2 or arena.rd8(ptr) != 45 { return 0 }
+    c1 = arena.rd8(ptr + 1)
+    if c1 >= 48 and c1 <= 57 { return 1 }
+    return 0
+}
+
+@no_alloc
+fn _find_long(ptr: i64, n: i64) -> i64 {
+    for i in 0.._flg_cnt {
+        if _eq_pool_bytes(_flg_name_off.v[i], _flg_name_len.v[i], ptr, n) == 1 {
+            return i
+        }
+    }
+    return -1
+}
+
+@no_alloc
+fn _find_long_slice(name: []u8) -> i64 {
+    for i in 0.._flg_cnt {
+        if _eq_pool_slice(_flg_name_off.v[i], _flg_name_len.v[i], name) == 1 {
+            return i
+        }
+    }
+    return -1
+}
+
+@no_alloc
+fn _find_short(ch: i64) -> i64 {
+    if ch <= 0 { return -1 }
+    for i in 0.._flg_cnt {
+        if _flg_short.v[i] == ch { return i }
+    }
+    return -1
+}
+
+# ============================================================================
+# Setup & Flag Registration
+# ============================================================================
+
+@no_alloc
+fn reset() {
+    _pool_len = 0
+    _flg_cnt = 0
+    _pos_cnt = 0
+    _after_dd = 0
+    _pending_idx = -1
+    _err_code = 0
+    _err_off = 0
+    _err_len = 0
+    _sub_off = 0
+    _sub_len = 0
+    _want_sub = 0
+}
+
+/// Clears only parsed values/positionals/errors while keeping registered flags.
+@no_alloc
+fn reset_values() {
+    for i in 0.._flg_cnt {
+        _flg_set.v[i] = 0
+        _flg_val_off.v[i] = 0
+        _flg_val_len.v[i] = 0
+        _flg_bval.v[i] = 0
+    }
+    _pos_cnt = 0
+    _after_dd = 0
+    _pending_idx = -1
+    _err_code = 0
+    _err_off = 0
+    _err_len = 0
+    _sub_off = 0
+    _sub_len = 0
+}
+
+@no_alloc
+fn expect_subcommand(enabled: i64) {
+    _want_sub = enabled
+}
+
+/// Registers a flag. `short_ch` = ASCII code (e.g. 'v' / 118) or 0 for none.
+/// `takes_val` = 0 for boolean flag, 1 for value-taking option.
+/// Returns flag index or -1 if full.
+@no_alloc
+fn add_flag(long_name: []u8, short_ch: i64, takes_val: i64, desc: []u8) -> i64 {
+    if _flg_cnt >= 64 { return -1 }
+    noff = _pool_put_slice(long_name)
+    doff = _pool_put_slice(desc)
+    if noff < 0 or doff < 0 { return -1 }
+    idx = _flg_cnt
+    _flg_name_off.v[idx] = noff
+    _flg_name_len.v[idx] = long_name.len
+    _flg_desc_off.v[idx] = doff
+    _flg_desc_len.v[idx] = desc.len
+    _flg_short.v[idx] = short_ch
+    _flg_takes.v[idx] = takes_val
+    _flg_set.v[idx] = 0
+    _flg_val_off.v[idx] = 0
+    _flg_val_len.v[idx] = 0
+    _flg_bval.v[idx] = 0
+    _flg_cnt += 1
+    return idx
+}
+
+@no_alloc
+fn add_bool(long_name: []u8, short_ch: i64, desc: []u8) -> i64 = add_flag(long_name, short_ch, 0, desc)
+
+@no_alloc
+fn add_opt(long_name: []u8, short_ch: i64, desc: []u8) -> i64 = add_flag(long_name, short_ch, 1, desc)
+
+# ============================================================================
+# Argument Feeding & Parsing
+# ============================================================================
+
+@no_alloc
+fn _push_pos(ptr: i64, n: i64) {
+    off = _pool_put_bytes(ptr, n)
+    if off < 0 { _set_err(4, "argument pool overflow"); return }
+    if _want_sub == 1 and _sub_len == 0 and _pos_cnt == 0 {
+        _sub_off = off
+        _sub_len = n
+        return
+    }
+    if _pos_cnt >= 64 { _set_err(5, "too many positional arguments"); return }
+    _pos_off.v[_pos_cnt] = off
+    _pos_len.v[_pos_cnt] = n
+    _pos_cnt += 1
+}
+
+@no_alloc
+fn _parse_long(ptr: i64, n: i64) {
+    # ptr starts right after "--"
+    eq = -1
+    for i in 0..n {
+        if arena.rd8(ptr + i) == 61 { eq = i; break }
+    }
+    name_len = n
+    if eq >= 0 { name_len = eq }
+    idx = _find_long(ptr, name_len)
+    if idx < 0 and eq < 0 and name_len > 3 {
+        # Support --no-<bool-flag> negation
+        if arena.rd8(ptr) == 110 and arena.rd8(ptr + 1) == 111 and arena.rd8(ptr + 2) == 45 {
+            nidx = _find_long(ptr + 3, name_len - 3)
+            if nidx >= 0 and _flg_takes.v[nidx] == 0 {
+                _flg_set.v[nidx] = 1
+                _flg_bval.v[nidx] = 0
+                return
+            }
+        }
+    }
+    if idx < 0 { _set_err(1, "unknown option"); return }
+    if _flg_takes.v[idx] == 0 {
+        _flg_set.v[idx] = 1
+        _flg_bval.v[idx] = 1
+        if eq >= 0 {
+            vptr = ptr + eq + 1
+            vlen = n - eq - 1
+            if vlen == 5 and arena.rd8(vptr) == 102 and arena.rd8(vptr + 1) == 97 and arena.rd8(vptr + 2) == 108 and arena.rd8(vptr + 3) == 115 and arena.rd8(vptr + 4) == 101 {
+                _flg_bval.v[idx] = 0
+            } else if vlen == 1 and arena.rd8(vptr) == 48 {
+                _flg_bval.v[idx] = 0
+            }
+        }
+        return
+    }
+    if eq >= 0 {
+        voff = _pool_put_bytes(ptr + eq + 1, n - eq - 1)
+        if voff < 0 { _set_err(4, "argument pool overflow"); return }
+        _flg_set.v[idx] = 1
+        _flg_val_off.v[idx] = voff
+        _flg_val_len.v[idx] = n - eq - 1
+    } else {
+        _pending_idx = idx
+    }
+}
+
+@no_alloc
+fn _parse_short(ptr: i64, n: i64) {
+    # ptr starts right after "-"
+    i = 0
+    loop i < n {
+        ch = arena.rd8(ptr + i)
+        idx = _find_short(ch)
+        if idx < 0 { _set_err(1, "unknown short option"); return }
+        if _flg_takes.v[idx] == 0 {
+            _flg_set.v[idx] = 1
+            _flg_bval.v[idx] = 1
+            i += 1
+            continue
+        }
+        # Value-taking short option: -o=val, -oval, or -o val
+        if i + 1 < n {
+            vs = i + 1
+            if arena.rd8(ptr + vs) == 61 { vs += 1 }
+            voff = _pool_put_bytes(ptr + vs, n - vs)
+            if voff < 0 { _set_err(4, "argument pool overflow"); return }
+            _flg_set.v[idx] = 1
+            _flg_val_off.v[idx] = voff
+            _flg_val_len.v[idx] = n - vs
+        } else {
+            _pending_idx = idx
+        }
+        return
+    }
+}
+
+/// Feeds one raw argument buffer `[ptr..ptr+n)`. Returns 0 on success, non-zero on error.
+@no_alloc
+fn feed_bytes(ptr: i64, n: i64) -> i64 {
+    if _err_code != 0 { return _err_code }
+    if _pending_idx >= 0 {
+        voff = _pool_put_bytes(ptr, n)
+        if voff < 0 { _set_err(4, "argument pool overflow"); return _err_code }
+        _flg_set.v[_pending_idx] = 1
+        _flg_val_off.v[_pending_idx] = voff
+        _flg_val_len.v[_pending_idx] = n
+        _pending_idx = -1
+        return 0
+    }
+    if _after_dd == 1 {
+        _push_pos(ptr, n)
+        return _err_code
+    }
+    if n == 2 and arena.rd8(ptr) == 45 and arena.rd8(ptr + 1) == 45 {
+        _after_dd = 1
+        return 0
+    }
+    if n > 2 and arena.rd8(ptr) == 45 and arena.rd8(ptr + 1) == 45 {
+        _parse_long(ptr + 2, n - 2)
+        return _err_code
+    }
+    if n >= 2 and arena.rd8(ptr) == 45 and _is_neg_number(ptr, n) == 0 {
+        _parse_short(ptr + 1, n - 1)
+        return _err_code
+    }
+    _push_pos(ptr, n)
+    return _err_code
+}
+
+@no_alloc
+fn feed_slice(arg: []u8) -> i64 {
+    if arg.len > 512 { _set_err(4, "argument exceeds 512 bytes"); return _err_code }
+    for i in 0..arg.len { arena.wr8(_tmp_arg.ptr + i, arg[i]) }
+    return feed_bytes(_tmp_arg.ptr, arg.len)
+}
+
+/// Finalizes parsing (checks for dangling option missing its value).
+@no_alloc
+fn finish() -> i64 {
+    if _pending_idx >= 0 {
+        _set_err(2, "missing value for option")
+    }
+    return _err_code
+}
+
+/// Parses live OS process command-line arguments (`os.argv(1..argc)`).
+fn parse_os() -> i64 {
+    n = os.argc()
+    i = 1
+    loop i < n {
+        rc = feed_slice(os.argv(i))
+        if rc != 0 { return rc }
+        i += 1
+    }
+    return finish()
+}
+
+# ============================================================================
+# Typed Getters & Error / Subcommand Inspection
+# ============================================================================
+
+@no_alloc
+fn err_code() -> i64 = _err_code
+
+@no_alloc
+fn err_msg(out_ptr: i64, out_cap: i64) -> i64 {
+    if _err_code == 0 { return 0 }
+    return _cp_out(_err_off, _err_len, out_ptr, out_cap)
+}
+
+@no_alloc
+fn has(name: []u8) -> i64 {
+    idx = _find_long_slice(name)
+    if idx < 0 { return 0 }
+    return _flg_set.v[idx]
+}
+
+@no_alloc
+fn get_flag(name: []u8) -> i64 {
+    idx = _find_long_slice(name)
+    if idx < 0 or _flg_set.v[idx] == 0 { return 0 }
+    return _flg_bval.v[idx]
+}
+
+@no_alloc
+fn get_str(name: []u8, out_ptr: i64, out_cap: i64) -> i64 {
+    idx = _find_long_slice(name)
+    if idx < 0 or _flg_set.v[idx] == 0 or _flg_takes.v[idx] == 0 { return -1 }
+    return _cp_out(_flg_val_off.v[idx], _flg_val_len.v[idx], out_ptr, out_cap)
+}
+
+@no_alloc
+fn get_i64(name: []u8, default_val: i64) -> i64 {
+    idx = _find_long_slice(name)
+    if idx < 0 or _flg_set.v[idx] == 0 or _flg_takes.v[idx] == 0 { return default_val }
+    v = csv.parse_i64(_pool.ptr + _flg_val_off.v[idx], _flg_val_len.v[idx], _ok.ptr)
+    if __mem_ld64(_ok.ptr) == 0 { return default_val }
+    return v
+}
+
+@no_alloc
+fn get_f64(name: []u8, default_val: f64) -> f64 {
+    idx = _find_long_slice(name)
+    if idx < 0 or _flg_set.v[idx] == 0 or _flg_takes.v[idx] == 0 { return default_val }
+    v = csv.parse_f64(_pool.ptr + _flg_val_off.v[idx], _flg_val_len.v[idx], _okf.ptr)
+    if __mem_ld64(_okf.ptr) == 0 { return default_val }
+    return v
+}
+
+@no_alloc
+fn pos_count() -> i64 = _pos_cnt
+
+@no_alloc
+fn pos_get(idx: i64, out_ptr: i64, out_cap: i64) -> i64 {
+    if idx < 0 or idx >= _pos_cnt { return -1 }
+    return _cp_out(_pos_off.v[idx], _pos_len.v[idx], out_ptr, out_cap)
+}
+
+@no_alloc
+fn subcmd_is(name: []u8) -> i64 {
+    if _sub_len == 0 { return 0 }
+    return _eq_pool_slice(_sub_off, _sub_len, name)
+}
+
+@no_alloc
+fn get_subcmd(out_ptr: i64, out_cap: i64) -> i64 {
+    if _sub_len == 0 { return 0 }
+    return _cp_out(_sub_off, _sub_len, out_ptr, out_cap)
+}
+
+# ============================================================================
+# Auto-Generated Aligned Help Formatter
+# ============================================================================
+
+@no_alloc
+fn _hp_slice(dst: i64, pos: i64, cap: i64, s: []u8) -> i64 {
+    if pos < 0 or pos + s.len > cap { return -1 }
+    for i in 0..s.len { arena.wr8(dst + pos + i, s[i]) }
+    return pos + s.len
+}
+
+@no_alloc
+fn _hp_pool(dst: i64, pos: i64, cap: i64, off: i64, n: i64) -> i64 {
+    if pos < 0 or pos + n > cap { return -1 }
+    for i in 0..n { arena.wr8(dst + pos + i, arena.rd8(_pool.ptr + off + i)) }
+    return pos + n
+}
+
+@no_alloc
+fn format_help(prog: []u8, summary: []u8, dst: i64, cap: i64) -> i64 {
+    p = 0
+    p = _hp_slice(dst, p, cap, "Usage: ")
+    p = _hp_slice(dst, p, cap, prog)
+    p = _hp_slice(dst, p, cap, " [OPTIONS]")
+    if _want_sub == 1 { p = _hp_slice(dst, p, cap, " <COMMAND>") }
+    p = _hp_slice(dst, p, cap, " [ARGS...]\n")
+    if summary.len > 0 {
+        p = _hp_slice(dst, p, cap, summary)
+        p = _hp_slice(dst, p, cap, "\n")
+    }
+    if _flg_cnt > 0 {
+        p = _hp_slice(dst, p, cap, "\nOptions:\n")
+        for i in 0.._flg_cnt {
+            line_s = p
+            p = _hp_slice(dst, p, cap, "  ")
+            if _flg_short.v[i] > 0 {
+                if p < 0 or p + 4 > cap { return -1 }
+                arena.wr8(dst + p, 45); arena.wr8(dst + p + 1, _flg_short.v[i])
+                arena.wr8(dst + p + 2, 44); arena.wr8(dst + p + 3, 32)
+                p += 4
+            } else {
+                p = _hp_slice(dst, p, cap, "    ")
+            }
+            p = _hp_slice(dst, p, cap, "--")
+            p = _hp_pool(dst, p, cap, _flg_name_off.v[i], _flg_name_len.v[i])
+            if _flg_takes.v[i] == 1 { p = _hp_slice(dst, p, cap, " <VAL>") }
+            if p < 0 { return -1 }
+            loop (p - line_s) < 28 {
+                if p >= cap { return -1 }
+                arena.wr8(dst + p, 32); p += 1
+            }
+            p = _hp_pool(dst, p, cap, _flg_desc_off.v[i], _flg_desc_len.v[i])
+            p = _hp_slice(dst, p, cap, "\n")
+        }
+    }
+    return p
+}

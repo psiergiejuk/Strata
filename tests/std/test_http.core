@@ -1,0 +1,84 @@
+//! Unit tests for std.http
+
+import std.http
+import std.arena
+
+buf _in[1024]
+buf _out[1024]
+buf _body[256]
+buf _fields[128]
+buf _hdr[128]
+
+fn _put(dst: i64, s: []u8) -> i64 {
+    for i in 0..s.len { arena.wr8(dst + i, s[i]) }
+    return s.len
+}
+
+fn _eq_s(ptr: i64, plen: i64, s: []u8) -> i64 {
+    if plen != s.len { return 0 }
+    for i in 0..plen {
+        if arena.rd8(ptr + i) != s[i] { return 0 }
+    }
+    return 1
+}
+
+test "URL parser and RFC 3986 percent-encoding + query lookup" {
+    n = _put(_in.ptr, "https://example.com:8443/api/v1?q=hello%20world&n=42#top")
+    assert(http.parse_url(_in.ptr, n, _fields.ptr) == 0)
+    assert(_eq_s(_in.ptr + __mem_ld64(_fields.ptr + 0), __mem_ld64(_fields.ptr + 8), "https") == 1)
+    assert(_eq_s(_in.ptr + __mem_ld64(_fields.ptr + 16), __mem_ld64(_fields.ptr + 24), "example.com") == 1)
+    assert(__mem_ld64(_fields.ptr + 32) == 8443)
+    assert(_eq_s(_in.ptr + __mem_ld64(_fields.ptr + 40), __mem_ld64(_fields.ptr + 48), "/api/v1") == 1)
+    qp = _in.ptr + __mem_ld64(_fields.ptr + 56)
+    ql = __mem_ld64(_fields.ptr + 64)
+    assert(_eq_s(_in.ptr + __mem_ld64(_fields.ptr + 72), __mem_ld64(_fields.ptr + 80), "top") == 1)
+
+    vl = http.query_get(qp, ql, "q", _out.ptr, 256)
+    assert(_eq_s(_out.ptr, vl, "hello world") == 1)
+    vl2 = http.query_get(qp, ql, "n", _out.ptr, 256)
+    assert(_eq_s(_out.ptr, vl2, "42") == 1)
+    assert(http.query_get(qp, ql, "missing", _out.ptr, 256) == -1)
+
+    # Round-trip encode/decode
+    el_in = _put(_body.ptr, "a b/c?d=1&e=2")
+    en = http.url_encode(_body.ptr, el_in, _out.ptr, 1024)
+    assert(_eq_s(_out.ptr, en, "a%20b%2Fc%3Fd%3D1%26e%3D2") == 1)
+    dn = http.url_decode(_out.ptr, en, 0, _in.ptr, 1024)
+    assert(_eq_s(_in.ptr, dn, "a b/c?d=1&e=2") == 1)
+}
+
+test "HTTP/1.1 build & parse request and response + case-insensitive headers" {
+    rn = http.build_get("example.org", "/health", _out.ptr, 1024)
+    assert(http.parse_request(_out.ptr, rn, _fields.ptr) == 0)
+    assert(_eq_s(_out.ptr + __mem_ld64(_fields.ptr + 0), __mem_ld64(_fields.ptr + 8), "GET") == 1)
+    assert(_eq_s(_out.ptr + __mem_ld64(_fields.ptr + 16), __mem_ld64(_fields.ptr + 24), "/health") == 1)
+    hl = http.find_header(_out.ptr + __mem_ld64(_fields.ptr + 32), __mem_ld64(_fields.ptr + 40), "host", _hdr.ptr, 128)
+    assert(_eq_s(_hdr.ptr, hl, "example.org") == 1)
+
+    bl = _put(_body.ptr, "{\"ok\":true}")
+    sn = http.build_response(200, "OK", "application/json", _body.ptr, bl, _out.ptr, 1024)
+    assert(http.parse_response(_out.ptr, sn, _fields.ptr) == 200)
+    assert(_eq_s(_out.ptr + __mem_ld64(_fields.ptr + 8), __mem_ld64(_fields.ptr + 16), "OK") == 1)
+    hp = _out.ptr + __mem_ld64(_fields.ptr + 24)
+    hsz = __mem_ld64(_fields.ptr + 32)
+    assert(http.header_i64(hp, hsz, "content-length") == bl)
+    assert(_eq_s(_out.ptr + __mem_ld64(_fields.ptr + 40), __mem_ld64(_fields.ptr + 48), "{\"ok\":true}") == 1)
+}
+
+test "chunked transfer-encoding round-trip and MIME types" {
+    sl = _put(_in.ptr, "Hello, chunked HTTP/1.1 world!")
+    cl = http.chunked_encode(_in.ptr, sl, 7, _out.ptr, 1024)
+    assert(cl > sl)
+    dl = http.chunked_decode(_out.ptr, cl, _body.ptr, 256)
+    assert(dl == sl)
+    assert(_eq_s(_body.ptr, dl, "Hello, chunked HTTP/1.1 world!") == 1)
+
+    p1 = _put(_hdr.ptr, "/assets/app.PNG")
+    assert(http.mime_from_ext(_hdr.ptr, p1) == "image/png")
+    p2 = _put(_hdr.ptr, "index.html")
+    assert(http.mime_from_ext(_hdr.ptr, p2) == "text/html; charset=utf-8")
+    p3 = _put(_hdr.ptr, "track.wav")
+    assert(http.mime_from_ext(_hdr.ptr, p3) == "audio/wav")
+    p4 = _put(_hdr.ptr, "blob")
+    assert(http.mime_from_ext(_hdr.ptr, p4) == "application/octet-stream")
+}

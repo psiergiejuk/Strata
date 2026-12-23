@@ -286,14 +286,28 @@ check_e2e table_simd.core   24
 check_e2e table_soa.core    24
 check_e2e vars_complex.core  7
 
-echo "[14/22] strata test --all (73 files, X/Y tests passed, deduplicated union cov, 0 untested std, gui_test) + --full + @tag/@skip/--filter"
+echo "[14/22] strata test --all (86 files, X/Y tests passed, deduplicated union cov, 0 untested std, gui_test) + --full + @tag/@skip/--filter"
 COV_ALL_OUT="$(cd "$ROOT" && $CLEAN_ENV "$STRATA" test --coverage --all)"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "Summary: 73 passed, 0 failed (73 files, 180/180 tests passed, 3 skipped)"
-printf '%s\n' "$COV_ALL_OUT" | grep -Eq "Coverage: [78]"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "Branches: 3"
+printf '%s\n' "$COV_ALL_OUT" | grep -q "Summary: 86 passed, 0 failed (86 files, 225/225 tests passed, 3 skipped)"
+printf '%s\n' "$COV_ALL_OUT" | grep -Eq "Coverage: [0-9]+/[0-9]+ lines \([789]"
+printf '%s\n' "$COV_ALL_OUT" | grep -Eq "Branches: [456]"
 printf '%s\n' "$COV_ALL_OUT" | grep -q "Untested std modules (0)"
 printf '%s\n' "$COV_ALL_OUT" | grep -q "test_dev.core (306/969 lines 31.5%"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "test_math.core (16/16 lines 100.0%, 8/8 br 100.0%)"
+printf '%s\n' "$COV_ALL_OUT" | grep -q "test_math.core (579/645 lines 89.7%, 259/428 br 60.5%)"
+printf '%s\n' "$COV_ALL_OUT" | grep -q "test_re.core (744/1074 lines 69.2%, 447/722 br 61.9%)"
+printf '%s\n' "$COV_ALL_OUT" | grep -q "test_image.core (1039/1791 lines 58.0%, 323/972 br 33.2%)"
+printf '%s\n' "$COV_ALL_OUT" | grep -q "test_audio.core (923/1476 lines 62.5%, 253/730 br 34.6%)"
+printf '%s\n' "$COV_ALL_OUT" | grep -q "test_compress.core (365/845 lines 43.1%, 132/402 br 32.8%)"
+printf '%s\n' "$COV_ALL_OUT" | grep -q "test_csv.core (267/1017 lines 26.2%, 152/686 br 22.1%)"
+printf '%s\n' "$COV_ALL_OUT" | grep -q "test_http.core (332/424 lines 78.3%, 166/274 br 60.5%)"
+printf '%s\n' "$COV_ALL_OUT" | grep -q "test_rand.core (332/911 lines 36.4%, 108/548 br 19.7%)"
+printf '%s\n' "$COV_ALL_OUT" | grep -q "test_vec.core (318/946 lines 33.6%, 77/496 br 15.5%)"
+printf '%s\n' "$COV_ALL_OUT" | grep -q "test_bits.core (144/215 lines 66.9%, 47/92 br 51.0%)"
+printf '%s\n' "$COV_ALL_OUT" | grep -q "test_cli.core (309/624 lines 49.5%, 138/406 br 33.9%)"
+printf '%s\n' "$COV_ALL_OUT" | grep -q "test_ini.core (251/540 lines 46.4%, 149/388 br 38.4%)"
+printf '%s\n' "$COV_ALL_OUT" | grep -q "test_sort.core (255/1162 lines 21.9%, 128/710 br 18.0%)"
+printf '%s\n' "$COV_ALL_OUT" | grep -q "test_uuid.core (235/1191 lines 19.7%, 47/630 br 7.4%)"
+printf '%s\n' "$COV_ALL_OUT" | grep -q "test_xml.core (219/311 lines 70.4%, 144/228 br 63.1%)"
 printf '%s\n' "$COV_ALL_OUT" | grep -q "test_strata_common.core (162/808 lines"
 printf '%s\n' "$COV_ALL_OUT" | grep -q "test_string.core (278/561 lines 49.5%"
 printf '%s\n' "$COV_ALL_OUT" | grep -q "test_process.core (93/172 lines 54.0%"
@@ -307,9 +321,9 @@ printf 'test "only" {\n  assert(1 == 1)\n}\n' > "$TMP/no_fn.core"
 $CLEAN_ENV "$STRATA" test --coverage --json "$TMP/no_fn.core" | grep -q '"percent":null'
 $CLEAN_ENV "$STRATA" test --coverage "$TMP/no_fn.core" | grep -q '0/0 lines (n/a)'
 FULL_ALL_J="$(cd "$ROOT" && $CLEAN_ENV "$STRATA" test --full --all --json)"
-printf '%s\n' "$FULL_ALL_J" | grep -q '"passed":73,"failed":0,"tests":{"total":183,"passed":180,"failed":0,"skipped":3}'
+printf '%s\n' "$FULL_ALL_J" | grep -q '"passed":86,"failed":0,"tests":{"total":228,"passed":225,"failed":0,"skipped":3}'
 printf '%s\n' "$FULL_ALL_J" | grep -q '"untested_std":{"count":0,"files":\[\]}'
-printf '%s\n' "$FULL_ALL_J" | grep -q '"mutations":{"tested":217,"killed":210,"survived":7,"timeouts":0,"percent":96.7,"configured_files":30,"unconfigured_files":43}'
+printf '%s\n' "$FULL_ALL_J" | grep -q '"mutations":{"tested":217,"killed":210,"survived":7,"timeouts":0,"percent":96.7,"configured_files":30,"unconfigured_files":56}'
 mkdir -p "$TMP/proj2/src" "$TMP/proj2/tests"
 printf 'test "u" {\n  assert(1 == 1)\n}\n' > "$TMP/proj2/src/a.core"
 printf 'test "i" {\n  assert(2 == 2)\n}\n' > "$TMP/proj2/tests/b.core"
@@ -331,19 +345,54 @@ printf '%s\n' "$FULL_J" | grep -q '"missed":\["L3:else"\]'
 printf '%s\n' "$FULL_J" | grep -q '"survived": 1'
 printf '%s\n' "$FULL_J" | grep -q '"mutants_tested": 1'
 
-echo "[15/22] Experimental linux-arm64 (EM_AARCH64=183) W^X ELF64 + AAPCS64 fib + honest reject"
-# 15) Experimental minimal linux-arm64 (EM_AARCH64=183) W^X ELF64 cross-emitter check
-# (Header, W^X segment flags, and A64 SVC/MOVZ/MOVK encodings only; no qemu-aarch64 in sandbox.)
+echo "[15/22] Full linux-arm64 (EM_AARCH64=183) W^X 3-segment ELF64 + Core 0-4 + f64 + import std.math + honest reject"
+# 15) Full linux-arm64 (EM_AARCH64=183) W^X 3-segment ELF64 cross-emitter check
+# (Header, W^X segment flags R-X/R--/RW-, Core 0-4 compilation, and honest reject on unknown fn.)
 $CLEAN_ENV "$STRATA" build --target linux-arm64 "$ROOT/examples/hello.core" -o "$TMP/hello_arm64.elf" --json | grep -q '"target":"linux-arm64"'
 test -s "$TMP/hello_arm64.elf"
-# Verify ELF64 magic (7f 45 4c 46 02 01 01), e_machine=183 (b7 00), PT_LOAD[0] PF_R|PF_X=5, PT_LOAD[1] PF_R=4, e_entry=0x400100
+# Verify ELF64 magic (7f 45 4c 46 02 01), e_machine=183 (b7 00), PT_LOAD[0] PF_R|PF_X=5, PT_LOAD[1] PF_R=4
 od -An -tx1 -N6 "$TMP/hello_arm64.elf" | tr -d ' \n' | grep -qx '7f454c460201'
 od -An -tx1 -j18 -N2 "$TMP/hello_arm64.elf" | tr -d ' \n' | grep -qx 'b700'
 od -An -tx1 -j68 -N1 "$TMP/hello_arm64.elf" | tr -d ' \n' | grep -qx '05'
 od -An -tx1 -j124 -N1 "$TMP/hello_arm64.elf" | tr -d ' \n' | grep -qx '04'
-printf 'table t[4] { x: i64 }\n' > "$TMP/arm64_bad.core"
+# Core 0-4 full program: const, enum, struct, var, buf, SoA table, init table, f64, match, defer, atomics, >8 args
+cat > "$TMP/arm64_full.core" <<'EOF'
+const BASE = 10
+enum Color { Red = 1, Blue = 5 }
+struct Pt { x: i64, y: i64 }
+var g_acc: i64 = 100
+var g_scale: f64 = 2.5
+buf g_buf[32]
+table g_tbl[8] { v: i64, w: i64 }
+table g_lut[4] = [10, 20, 30, 40]
+fn sum10(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64, h: i64, i: i64, j: i64) -> i64 {
+  return a + b + c + d + e + f + g + h + i + j
+}
+fn use_defer(x: i64) -> i64 { defer { g_acc += 7 }; return x * 2 }
+p = Pt { x: 12, y: 30 }
+g_tbl.v[3] = p.x + p.y + g_lut.v[2] + BASE + Color.Blue
+print("arm64-core4-ok")
+print(g_tbl.v[3])
+print(sum10(1, 2, 3, 4, 5, 6, 7, 8, 9, 10))
+print(i64(f64_sqrt(25.0) * g_scale))
+print(use_defer(21))
+__atomic_store(g_buf.ptr, 40)
+print(__atomic_add(g_buf.ptr, 2))
+exit(0)
+EOF
+$CLEAN_ENV "$ROOT/build/stratac" --arm64 "$TMP/arm64_full.core" "$TMP/arm64_full.elf"
+od -An -tx1 -j18 -N2 "$TMP/arm64_full.elf" | tr -d ' \n' | grep -qx 'b700'
+od -An -tx1 -j68 -N1 "$TMP/arm64_full.elf" | tr -d ' \n' | grep -qx '05'
+od -An -tx1 -j124 -N1 "$TMP/arm64_full.elf" | tr -d ' \n' | grep -qx '04'
+od -An -tx1 -j180 -N1 "$TMP/arm64_full.elf" | tr -d ' \n' | grep -qx '06'
+# Real std.math import compiles cleanly to linux-arm64 ELF64
+printf 'import std.math\nprint(i64(math.sin(1.5707963267948966) * 1000.0))\nexit(0)\n' > "$TMP/arm64_math.core"
+$CLEAN_ENV "$STRATA" build --target linux-arm64 "$TMP/arm64_math.core" -o "$TMP/arm64_math.elf"
+od -An -tx1 -j18 -N2 "$TMP/arm64_math.elf" | tr -d ' \n' | grep -qx 'b700'
+# Honest reject on unknown function
+printf 'unknown_arm64_fn(1)\n' > "$TMP/arm64_bad.core"
 if $CLEAN_ENV "$ROOT/build/stratac" --arm64 "$TMP/arm64_bad.core" "$TMP/arm64_bad.elf" >/dev/null 2>&1; then
-  echo "FAIL: arm64 accepted unsupported table" >&2
+  echo "FAIL: arm64 accepted unknown_arm64_fn" >&2
   exit 1
 fi
 printf 'fn fib(n: i64) -> i64 {\n  if n < 2 { return n }\n  return fib(n - 1) + fib(n - 2)\n}\nprint(fib(10))\nexit(0)\n' > "$TMP/arm64_fib.core"

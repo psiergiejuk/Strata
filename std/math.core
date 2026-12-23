@@ -1,4 +1,64 @@
-# STRATA Standard Library: math (zero-FFI native Core 4)
+//! STRATA Standard Library: math
+//! Comprehensive zero-libc, zero-FFI, @no_alloc i64 + IEEE-754 f64 math library.
+//! Covers constants, integer number theory & bit ops, IEEE-754 classification/rounding,
+//! roots/exp/log/pow, Cody-Waite trig & inverse trig, hyperbolic, erf/erfc,
+//! Lanczos gamma/lgamma/beta, interpolation/ML helpers, and f64 array statistics.
+
+# ============================================================================
+# Constants (IEEE-754 binary64)
+# ============================================================================
+
+@no_alloc
+fn pi() -> f64 = 3.141592653589793
+
+@no_alloc
+fn tau() -> f64 = 6.283185307179586
+
+@no_alloc
+fn half_pi() -> f64 = 1.5707963267948966
+
+@no_alloc
+fn e() -> f64 = 2.718281828459045
+
+@no_alloc
+fn ln2() -> f64 = 0.6931471805599453
+
+@no_alloc
+fn ln10() -> f64 = 2.302585092994046
+
+@no_alloc
+fn log2e() -> f64 = 1.4426950408889634
+
+@no_alloc
+fn log10e() -> f64 = 0.4342944819032518
+
+@no_alloc
+fn sqrt2() -> f64 = 1.4142135623730951
+
+@no_alloc
+fn sqrt1_2() -> f64 = 0.7071067811865476
+
+@no_alloc
+fn eps() -> f64 = 2.220446049250313e-16
+
+@no_alloc
+fn inf() -> f64 = f64_from_bits(0x7FF0000000000000)
+
+@no_alloc
+fn neg_inf() -> f64 = f64_from_bits(0xFFF0000000000000)
+
+@no_alloc
+fn nan() -> f64 = f64_from_bits(0x7FF8000000000000)
+
+@no_alloc
+fn max_f64() -> f64 = f64_from_bits(0x7FEFFFFFFFFFFFFF)
+
+@no_alloc
+fn min_normal() -> f64 = f64_from_bits(0x0010000000000000)
+
+# ============================================================================
+# Integer Math (i64)
+# ============================================================================
 
 @no_alloc
 fn abs(x: i64) -> i64 {
@@ -30,12 +90,1095 @@ fn clamp(x: i64, lo: i64, hi: i64) -> i64 {
 }
 
 @no_alloc
+fn sign(x: i64) -> i64 {
+    if x > 0 { return 1 }
+    if x < 0 { return -1 }
+    return 0
+}
+
+@no_alloc
 fn pow(base: i64, exp: i64) -> i64 {
+    if exp < 0 { return 0 }
     res = 1
-    i = 0
-    loop i < exp {
-        res = res * base
+    b = base
+    e_v = exp
+    loop e_v > 0 {
+        if (e_v & 1) != 0 { res = res * b }
+        e_v = e_v >> 1
+        if e_v > 0 { b = b * b }
+    }
+    return res
+}
+
+@no_alloc
+fn gcd(a: i64, b: i64) -> i64 {
+    x = abs(a)
+    y = abs(b)
+    loop y != 0 {
+        t = x % y
+        x = y
+        y = t
+    }
+    return x
+}
+
+@no_alloc
+fn lcm(a: i64, b: i64) -> i64 {
+    if a == 0 or b == 0 { return 0 }
+    return abs((a / gcd(a, b)) * b)
+}
+
+@no_alloc
+fn isqrt(n: i64) -> i64 {
+    if n <= 0 { return 0 }
+    if n == 1 { return 1 }
+    x = n
+    y = (x + 1) >> 1
+    loop y < x {
+        x = y
+        y = (x + n / x) >> 1
+    }
+    return x
+}
+
+@no_alloc
+fn is_prime(n: i64) -> i64 {
+    if n < 2 { return 0 }
+    if n == 2 or n == 3 { return 1 }
+    if (n % 2) == 0 or (n % 3) == 0 { return 0 }
+    d = 5
+    loop d * d <= n {
+        if (n % d) == 0 or (n % (d + 2)) == 0 { return 0 }
+        d = d + 6
+    }
+    return 1
+}
+
+@no_alloc
+fn fact(n: i64) -> i64 {
+    if n < 0 { return 0 }
+    res = 1
+    i = 2
+    loop i <= n {
+        res = res * i
         i = i + 1
     }
     return res
 }
+
+@no_alloc
+fn fib(n: i64) -> i64 {
+    if n <= 0 { return 0 }
+    if n == 1 { return 1 }
+    a = 0
+    b = 1
+    i = 2
+    loop i <= n {
+        c = a + b
+        a = b
+        b = c
+        i = i + 1
+    }
+    return b
+}
+
+@no_alloc
+fn comb(n: i64, k: i64) -> i64 {
+    if k < 0 or k > n { return 0 }
+    kk = k
+    if kk > n - kk { kk = n - kk }
+    res = 1
+    i = 1
+    loop i <= kk {
+        res = (res * (n - kk + i)) / i
+        i = i + 1
+    }
+    return res
+}
+
+@no_alloc
+fn perm(n: i64, k: i64) -> i64 {
+    if k < 0 or k > n { return 0 }
+    res = 1
+    i = 0
+    loop i < k {
+        res = res * (n - i)
+        i = i + 1
+    }
+    return res
+}
+
+@no_alloc
+fn popcount(x: i64) -> i64 {
+    v = x
+    c = 0
+    i = 0
+    loop i < 64 {
+        c = c + (v & 1)
+        v = v >> 1
+        i = i + 1
+    }
+    return c
+}
+
+@no_alloc
+fn clz(x: i64) -> i64 {
+    if x == 0 { return 64 }
+    if x < 0 { return 0 }
+    n = 0
+    mask = 1 << 62
+    loop mask != 0 {
+        if (x & mask) != 0 { return n + 1 }
+        n = n + 1
+        mask = mask >> 1
+    }
+    return 64
+}
+
+@no_alloc
+fn ctz(x: i64) -> i64 {
+    if x == 0 { return 64 }
+    v = x
+    n = 0
+    loop (v & 1) == 0 {
+        n = n + 1
+        v = v >> 1
+    }
+    return n
+}
+
+@no_alloc
+fn next_pow2(x: i64) -> i64 {
+    if x <= 1 { return 1 }
+    p = 1
+    loop p < x {
+        if p > (1 << 61) { return 1 << 62 }
+        p = p << 1
+    }
+    return p
+}
+
+@no_alloc
+fn div_ceil(a: i64, b: i64) -> i64 {
+    if b == 0 { return 0 }
+    q = a / b
+    r = a % b
+    if r != 0 and ((a > 0) == (b > 0)) {
+        return q + 1
+    }
+    return q
+}
+
+@no_alloc
+fn mod_euclid(a: i64, m: i64) -> i64 {
+    if m <= 0 { return 0 }
+    r = a % m
+    if r < 0 { return r + m }
+    return r
+}
+
+@no_alloc
+fn lerp_i64(a: i64, b: i64, num: i64, den: i64) -> i64 {
+    if den == 0 { return a }
+    return a + ((b - a) * num) / den
+}
+
+# ============================================================================
+# IEEE-754 Classification, Sign & Manipulation (f64)
+# ============================================================================
+
+@no_alloc
+fn _neg(x: f64) -> f64 {
+    return f64_from_bits(f64_bits(x) ^ (1 << 63))
+}
+
+@no_alloc
+fn fabs(x: f64) -> f64 = f64_abs(x)
+
+@no_alloc
+fn is_nan(x: f64) -> i64 {
+    b = f64_bits(x) & 0x7FFFFFFFFFFFFFFF
+    if b > 0x7FF0000000000000 { return 1 }
+    return 0
+}
+
+@no_alloc
+fn is_inf(x: f64) -> i64 {
+    b = f64_bits(x) & 0x7FFFFFFFFFFFFFFF
+    if b == 0x7FF0000000000000 { return 1 }
+    return 0
+}
+
+@no_alloc
+fn is_finite(x: f64) -> i64 {
+    b = f64_bits(x) & 0x7FFFFFFFFFFFFFFF
+    if b < 0x7FF0000000000000 { return 1 }
+    return 0
+}
+
+@no_alloc
+fn copysign(mag: f64, sgn: f64) -> f64 {
+    mb = f64_bits(mag) & 0x7FFFFFFFFFFFFFFF
+    sb = f64_bits(sgn) & (1 << 63)
+    return f64_from_bits(mb | sb)
+}
+
+@no_alloc
+fn signf(x: f64) -> f64 {
+    if is_nan(x) == 1 { return nan() }
+    if x > 0.0 { return 1.0 }
+    if x < 0.0 { return -1.0 }
+    return 0.0
+}
+
+@no_alloc
+fn fmin(a: f64, b: f64) -> f64 {
+    if is_nan(a) == 1 { return b }
+    if is_nan(b) == 1 { return a }
+    if a < b { return a }
+    return b
+}
+
+@no_alloc
+fn fmax(a: f64, b: f64) -> f64 {
+    if is_nan(a) == 1 { return b }
+    if is_nan(b) == 1 { return a }
+    if a > b { return a }
+    return b
+}
+
+@no_alloc
+fn fclamp(x: f64, lo: f64, hi: f64) -> f64 {
+    if is_nan(x) == 1 { return nan() }
+    return fmin(fmax(x, lo), hi)
+}
+
+@no_alloc
+fn trunc(x: f64) -> f64 {
+    if is_finite(x) == 0 { return x }
+    ax = f64_abs(x)
+    if ax >= 4503599627370496.0 { return x }
+    n = i64(x)
+    return f64(n)
+}
+
+@no_alloc
+fn floor(x: f64) -> f64 {
+    if is_finite(x) == 0 { return x }
+    ax = f64_abs(x)
+    if ax >= 4503599627370496.0 { return x }
+    t = f64(i64(x))
+    if t > x { return t - 1.0 }
+    return t
+}
+
+@no_alloc
+fn ceil(x: f64) -> f64 {
+    if is_finite(x) == 0 { return x }
+    ax = f64_abs(x)
+    if ax >= 4503599627370496.0 { return x }
+    t = f64(i64(x))
+    if t < x { return t + 1.0 }
+    return t
+}
+
+@no_alloc
+fn round(x: f64) -> f64 {
+    if is_finite(x) == 0 { return x }
+    ax = f64_abs(x)
+    if ax >= 4503599627370496.0 { return x }
+    if x >= 0.0 { return floor(x + 0.5) }
+    return ceil(x - 0.5)
+}
+
+@no_alloc
+fn round_even(x: f64) -> f64 {
+    if is_finite(x) == 0 { return x }
+    ax = f64_abs(x)
+    if ax >= 4503599627370496.0 { return x }
+    f = floor(x)
+    diff = x - f
+    if diff < 0.5 { return f }
+    if diff > 0.5 { return f + 1.0 }
+    n = i64(f)
+    if (n & 1) == 0 { return f }
+    return f + 1.0
+}
+
+@no_alloc
+fn frac(x: f64) -> f64 {
+    if is_finite(x) == 0 { return nan() }
+    return x - floor(x)
+}
+
+@no_alloc
+fn fmod(x: f64, y: f64) -> f64 {
+    if is_nan(x) == 1 or is_nan(y) == 1 or is_inf(x) == 1 or y == 0.0 {
+        return nan()
+    }
+    if is_inf(y) == 1 { return x }
+    q = x / y
+    if f64_abs(q) < 4503599627370496.0 {
+        return x - trunc(q) * y
+    }
+    # Large quotient exact binary reduction
+    ax = f64_abs(x)
+    ay = f64_abs(y)
+    s = ay
+    loop s * 2.0 <= ax {
+        s = s * 2.0
+    }
+    loop ax >= ay {
+        if ax >= s { ax = ax - s }
+        s = s * 0.5
+    }
+    if x < 0.0 { return _neg(ax) }
+    return ax
+}
+
+@no_alloc
+fn remainder(x: f64, y: f64) -> f64 {
+    if is_nan(x) == 1 or is_nan(y) == 1 or is_inf(x) == 1 or y == 0.0 {
+        return nan()
+    }
+    if is_inf(y) == 1 { return x }
+    n = round_even(x / y)
+    return x - n * y
+}
+
+@no_alloc
+fn ldexp(x: f64, exp_i: i64) -> f64 {
+    if x == 0.0 or is_finite(x) == 0 { return x }
+    v = x
+    k = exp_i
+    loop k > 512 {
+        v = v * f64_from_bits((512 + 1023) << 52)
+        k = k - 512
+        if is_finite(v) == 0 { return v }
+    }
+    loop k < -512 {
+        v = v * f64_from_bits((1023 - 512) << 52)
+        k = k + 512
+        if v == 0.0 { return v }
+    }
+    return v * f64_from_bits((k + 1023) << 52)
+}
+
+@no_alloc
+fn frexp_exp(x: f64) -> i64 {
+    if x == 0.0 or is_finite(x) == 0 { return 0 }
+    v = f64_abs(x)
+    adj = 0
+    if v < min_normal() {
+        v = v * f64_from_bits((54 + 1023) << 52)
+        adj = -54
+    }
+    b = f64_bits(v)
+    return ((b >> 52) & 2047) - 1022 + adj
+}
+
+@no_alloc
+fn frexp_mant(x: f64) -> f64 {
+    if x == 0.0 or is_finite(x) == 0 { return x }
+    sgn = f64_bits(x) & (1 << 63)
+    v = f64_abs(x)
+    if v < min_normal() {
+        v = v * f64_from_bits((54 + 1023) << 52)
+    }
+    mant = (f64_bits(v) & 0x000FFFFFFFFFFFFF) | 0x3FE0000000000000
+    return f64_from_bits(mant | sgn)
+}
+
+@no_alloc
+fn modf_int(x: f64) -> f64 = trunc(x)
+
+@no_alloc
+fn modf_frac(x: f64) -> f64 {
+    if is_nan(x) == 1 { return nan() }
+    if is_inf(x) == 1 { return copysign(0.0, x) }
+    return x - trunc(x)
+}
+
+@no_alloc
+fn hypot(a: f64, b: f64) -> f64 {
+    if is_inf(a) == 1 or is_inf(b) == 1 { return inf() }
+    if is_nan(a) == 1 or is_nan(b) == 1 { return nan() }
+    x = f64_abs(a)
+    y = f64_abs(b)
+    if x < y {
+        t = x
+        x = y
+        y = t
+    }
+    if x == 0.0 { return 0.0 }
+    r = y / x
+    return x * f64_sqrt(1.0 + r * r)
+}
+
+@no_alloc
+fn fma(a: f64, b: f64, c: f64) -> f64 = a * b + c
+
+@no_alloc
+fn deg_to_rad(deg: f64) -> f64 = deg * 0.017453292519943295
+
+@no_alloc
+fn rad_to_deg(rad: f64) -> f64 = rad * 57.29577951308232
+
+@no_alloc
+fn approx_eq(a: f64, b: f64, tol: f64) -> i64 {
+    if is_nan(a) == 1 or is_nan(b) == 1 { return 0 }
+    if f64_abs(a - b) <= tol { return 1 }
+    return 0
+}
+
+# ============================================================================
+# Roots, Exponential, Logarithms & Power
+# ============================================================================
+
+@no_alloc
+fn sqrt(x: f64) -> f64 {
+    if is_nan(x) == 1 or x < 0.0 { return nan() }
+    return f64_sqrt(x)
+}
+
+@no_alloc
+fn cbrt(x: f64) -> f64 {
+    if x == 0.0 or is_finite(x) == 0 { return x }
+    neg = 0
+    ax = x
+    if x < 0.0 {
+        neg = 1
+        ax = _neg(x)
+    }
+    e_adj = 0
+    if ax < min_normal() {
+        ax = ax * f64_from_bits((54 + 1023) << 52)
+        e_adj = -18
+    }
+    bits = f64_bits(ax)
+    guess_bits = (bits / 3) + 0x2A9F789300000000
+    y = f64_from_bits(guess_bits)
+    # 4 Halley/Newton steps -> full 53-bit IEEE-754 accuracy
+    for i in 0..5 {
+        y2 = y * y
+        y3 = y2 * y
+        y = y - (y3 - ax) / (2.0 * y3 + ax) * y
+    }
+    if e_adj != 0 {
+        y = ldexp(y, e_adj)
+    }
+    if neg == 1 { return _neg(y) }
+    return y
+}
+
+@no_alloc
+fn exp(x: f64) -> f64 {
+    if is_nan(x) == 1 { return nan() }
+    if x > 709.782712893384 { return inf() }
+    if x < -745.1332191019412 { return 0.0 }
+    inv_ln2 = 1.4426950408889634
+    ln2_hi = 0.6931471803691238
+    ln2_lo = 1.9082149292705877e-10
+    kf = floor(x * inv_ln2 + 0.5)
+    k = i64(kf)
+    r = (x - kf * ln2_hi) - kf * ln2_lo
+    # Degree-12 Taylor polynomial on |r| <= ln(2)/2 -> < 1e-16 relative error
+    p = 1.0 / 479001600.0
+    p = p * r + 1.0 / 39916800.0
+    p = p * r + 1.0 / 3628800.0
+    p = p * r + 1.0 / 362880.0
+    p = p * r + 1.0 / 40320.0
+    p = p * r + 1.0 / 5040.0
+    p = p * r + 1.0 / 720.0
+    p = p * r + 1.0 / 120.0
+    p = p * r + 1.0 / 24.0
+    p = p * r + 1.0 / 6.0
+    p = p * r + 0.5
+    p = p * r + 1.0
+    p = p * r + 1.0
+    if k > 1023 {
+        return p * f64_from_bits((512 + 1023) << 52) * f64_from_bits(((k - 512) + 1023) << 52)
+    }
+    if k < -1022 {
+        # Subnormal scaling without underflowing exponent field
+        return ldexp(p, k)
+    }
+    return p * f64_from_bits((k + 1023) << 52)
+}
+
+@no_alloc
+fn exp2(x: f64) -> f64 {
+    if is_nan(x) == 1 { return nan() }
+    if x > 1024.0 { return inf() }
+    if x < -1075.0 { return 0.0 }
+    kf = floor(x + 0.5)
+    k = i64(kf)
+    r = (x - kf) * 0.6931471805599453
+    p = 1.0 / 479001600.0
+    p = p * r + 1.0 / 39916800.0
+    p = p * r + 1.0 / 3628800.0
+    p = p * r + 1.0 / 362880.0
+    p = p * r + 1.0 / 40320.0
+    p = p * r + 1.0 / 5040.0
+    p = p * r + 1.0 / 720.0
+    p = p * r + 1.0 / 120.0
+    p = p * r + 1.0 / 24.0
+    p = p * r + 1.0 / 6.0
+    p = p * r + 0.5
+    p = p * r + 1.0
+    p = p * r + 1.0
+    return ldexp(p, k)
+}
+
+@no_alloc
+fn expm1(x: f64) -> f64 {
+    if is_nan(x) == 1 { return nan() }
+    if f64_abs(x) < 1e-4 {
+        p = 1.0 / 720.0
+        p = p * x + 1.0 / 120.0
+        p = p * x + 1.0 / 24.0
+        p = p * x + 1.0 / 6.0
+        p = p * x + 0.5
+        return x * (1.0 + x * p)
+    }
+    return exp(x) - 1.0
+}
+
+@no_alloc
+fn ln(x: f64) -> f64 {
+    if is_nan(x) == 1 or x < 0.0 { return nan() }
+    if x == 0.0 { return neg_inf() }
+    if is_inf(x) == 1 { return inf() }
+    v = x
+    exp_adj = 0
+    if v < min_normal() {
+        v = v * f64_from_bits((54 + 1023) << 52)
+        exp_adj = -54
+    }
+    bits = f64_bits(v)
+    exp_i = ((bits >> 52) & 2047) - 1023 + exp_adj
+    m = f64_from_bits((bits & 0x000FFFFFFFFFFFFF) | 0x3FF0000000000000)
+    if m > 1.4142135623730951 {
+        m = m * 0.5
+        exp_i = exp_i + 1
+    }
+    t = (m - 1.0) / (m + 1.0)
+    t2 = t * t
+    # 2*t*(1 + t^2/3 + ... + t^22/23) on |t| <= 0.1716 -> < 1e-16 accuracy
+    s = 1.0 / 23.0
+    s = s * t2 + 1.0 / 21.0
+    s = s * t2 + 1.0 / 19.0
+    s = s * t2 + 1.0 / 17.0
+    s = s * t2 + 1.0 / 15.0
+    s = s * t2 + 1.0 / 13.0
+    s = s * t2 + 1.0 / 11.0
+    s = s * t2 + 1.0 / 9.0
+    s = s * t2 + 1.0 / 7.0
+    s = s * t2 + 1.0 / 5.0
+    s = s * t2 + 1.0 / 3.0
+    s = s * t2 + 1.0
+    ke = f64(exp_i)
+    ln2_hi = 0.6931471803691238
+    ln2_lo = 1.9082149292705877e-10
+    return ke * ln2_hi + (ke * ln2_lo + 2.0 * t * s)
+}
+
+@no_alloc
+fn log1p(x: f64) -> f64 {
+    if is_nan(x) == 1 or x < -1.0 { return nan() }
+    if x == -1.0 { return neg_inf() }
+    if f64_abs(x) < 1e-4 {
+        p = 1.0 / 7.0
+        p = p * _neg(x) + 1.0 / 6.0
+        p = p * _neg(x) + 1.0 / 5.0
+        p = p * _neg(x) + 1.0 / 4.0
+        p = p * _neg(x) + 1.0 / 3.0
+        p = p * _neg(x) + 0.5
+        return x * (1.0 - x * p)
+    }
+    return ln(1.0 + x)
+}
+
+@no_alloc
+fn log2(x: f64) -> f64 = ln(x) * 1.4426950408889634
+
+@no_alloc
+fn log10(x: f64) -> f64 = ln(x) * 0.4342944819032518
+
+@no_alloc
+fn log_base(x: f64, base: f64) -> f64 = ln(x) / ln(base)
+
+@no_alloc
+fn fpow(x: f64, y: f64) -> f64 {
+    if y == 0.0 { return 1.0 }
+    if x == 1.0 { return 1.0 }
+    if is_nan(x) == 1 or is_nan(y) == 1 { return nan() }
+    if x == 0.0 {
+        if y > 0.0 { return 0.0 }
+        return inf()
+    }
+    # Fast exact path for small integer exponents
+    if y == trunc(y) and f64_abs(y) <= 1024.0 {
+        n = i64(y)
+        neg_e = 0
+        if n < 0 {
+            neg_e = 1
+            n = -n
+        }
+        res = 1.0
+        b = x
+        loop n > 0 {
+            if (n & 1) != 0 { res = res * b }
+            n = n >> 1
+            if n > 0 { b = b * b }
+        }
+        if neg_e == 1 { return 1.0 / res }
+        return res
+    }
+    if x < 0.0 { return nan() }
+    return exp(y * ln(x))
+}
+
+# ============================================================================
+# Trigonometry (Cody-Waite range reduction -> < 1e-14 accuracy)
+# ============================================================================
+
+@no_alloc
+fn _sin_poly(r: f64) -> f64 {
+    r2 = r * r
+    p = -1.0 / 1307674368000.0
+    p = p * r2 + 1.0 / 6227020800.0
+    p = p * r2 - 1.0 / 39916800.0
+    p = p * r2 + 1.0 / 362880.0
+    p = p * r2 - 1.0 / 5040.0
+    p = p * r2 + 1.0 / 120.0
+    p = p * r2 - 1.0 / 6.0
+    return r + r * r2 * p
+}
+
+@no_alloc
+fn _cos_poly(r: f64) -> f64 {
+    r2 = r * r
+    p = 1.0 / 87178291200.0
+    p = p * r2 - 1.0 / 479001600.0
+    p = p * r2 + 1.0 / 3628800.0
+    p = p * r2 - 1.0 / 40320.0
+    p = p * r2 + 1.0 / 720.0
+    p = p * r2 - 1.0 / 24.0
+    p = p * r2 + 0.5
+    return 1.0 - r2 * p
+}
+
+@no_alloc
+fn _reduce_trig_q(x: f64) -> i64 {
+    inv_hp = 0.6366197723675814
+    kf = floor(x * inv_hp + 0.5)
+    return i64(kf) & 3
+}
+
+@no_alloc
+fn _reduce_trig_r(x: f64) -> f64 {
+    inv_hp = 0.6366197723675814
+    hp1 = 1.5707963267341256
+    hp2 = 6.077100506303966e-11
+    hp3 = 2.0222662487111665e-21
+    kf = floor(x * inv_hp + 0.5)
+    return ((x - kf * hp1) - kf * hp2) - kf * hp3
+}
+
+@no_alloc
+fn sin(x: f64) -> f64 {
+    if is_finite(x) == 0 { return nan() }
+    v = x
+    if f64_abs(v) > 1e6 { v = fmod(v, 6.283185307179586) }
+    q = _reduce_trig_q(v)
+    r = _reduce_trig_r(v)
+    if q == 0 { return _sin_poly(r) }
+    if q == 1 { return _cos_poly(r) }
+    if q == 2 { return _neg(_sin_poly(r)) }
+    return _neg(_cos_poly(r))
+}
+
+@no_alloc
+fn cos(x: f64) -> f64 {
+    if is_finite(x) == 0 { return nan() }
+    v = x
+    if f64_abs(v) > 1e6 { v = fmod(v, 6.283185307179586) }
+    q = _reduce_trig_q(v)
+    r = _reduce_trig_r(v)
+    if q == 0 { return _cos_poly(r) }
+    if q == 1 { return _neg(_sin_poly(r)) }
+    if q == 2 { return _neg(_cos_poly(r)) }
+    return _sin_poly(r)
+}
+
+@no_alloc
+fn tan(x: f64) -> f64 {
+    if is_finite(x) == 0 { return nan() }
+    v = x
+    if f64_abs(v) > 1e6 { v = fmod(v, 6.283185307179586) }
+    q = _reduce_trig_q(v)
+    r = _reduce_trig_r(v)
+    s = _sin_poly(r)
+    c = _cos_poly(r)
+    if q == 0 or q == 2 { return s / c }
+    return _neg(c / s)
+}
+
+@no_alloc
+fn cot(x: f64) -> f64 = cos(x) / sin(x)
+
+@no_alloc
+fn atan(x: f64) -> f64 {
+    if is_nan(x) == 1 { return nan() }
+    if is_inf(x) == 1 {
+        if x > 0.0 { return half_pi() }
+        return _neg(half_pi())
+    }
+    neg = 0
+    v = x
+    if v < 0.0 {
+        neg = 1
+        v = _neg(v)
+    }
+    inv = 0
+    if v > 1.0 {
+        v = 1.0 / v
+        inv = 1
+    }
+    shifted = 0
+    # tan(pi/12) = 2 - sqrt(3)
+    if v > 0.2679491924311227 {
+        s3 = 1.7320508075688772
+        v = (v * s3 - 1.0) / (v + s3)
+        shifted = 1
+    }
+    v2 = v * v
+    p = -1.0 / 23.0
+    p = p * v2 + 1.0 / 21.0
+    p = p * v2 - 1.0 / 19.0
+    p = p * v2 + 1.0 / 17.0
+    p = p * v2 - 1.0 / 15.0
+    p = p * v2 + 1.0 / 13.0
+    p = p * v2 - 1.0 / 11.0
+    p = p * v2 + 1.0 / 9.0
+    p = p * v2 - 1.0 / 7.0
+    p = p * v2 + 1.0 / 5.0
+    p = p * v2 - 1.0 / 3.0
+    res = v + v * v2 * p
+    if shifted == 1 { res = res + 0.5235987755982989 }
+    if inv == 1 { res = 1.5707963267948966 - res }
+    if neg == 1 { return _neg(res) }
+    return res
+}
+
+@no_alloc
+fn atan2(y: f64, x: f64) -> f64 {
+    if is_nan(x) == 1 or is_nan(y) == 1 { return nan() }
+    if x > 0.0 { return atan(y / x) }
+    if x < 0.0 {
+        if y >= 0.0 { return atan(y / x) + pi() }
+        return atan(y / x) - pi()
+    }
+    if y > 0.0 { return half_pi() }
+    if y < 0.0 { return _neg(half_pi()) }
+    return 0.0
+}
+
+@no_alloc
+fn asin(x: f64) -> f64 {
+    if is_nan(x) == 1 or f64_abs(x) > 1.0 { return nan() }
+    return atan2(x, f64_sqrt(1.0 - x * x))
+}
+
+@no_alloc
+fn acos(x: f64) -> f64 {
+    if is_nan(x) == 1 or f64_abs(x) > 1.0 { return nan() }
+    return atan2(f64_sqrt(1.0 - x * x), x)
+}
+
+# ============================================================================
+# Hyperbolic Functions
+# ============================================================================
+
+@no_alloc
+fn sinh(x: f64) -> f64 {
+    if is_finite(x) == 0 { return x }
+    if f64_abs(x) < 1e-4 {
+        x2 = x * x
+        return x * (1.0 + x2 * (1.0 / 6.0 + x2 / 120.0))
+    }
+    ep = exp(x)
+    em = exp(_neg(x))
+    return 0.5 * (ep - em)
+}
+
+@no_alloc
+fn cosh(x: f64) -> f64 {
+    if is_finite(x) == 0 { return f64_abs(x) }
+    ep = exp(x)
+    em = exp(_neg(x))
+    return 0.5 * (ep + em)
+}
+
+@no_alloc
+fn tanh(x: f64) -> f64 {
+    if is_nan(x) == 1 { return nan() }
+    if x > 20.0 { return 1.0 }
+    if x < -20.0 { return -1.0 }
+    if f64_abs(x) < 1e-4 {
+        x2 = x * x
+        return x * (1.0 - x2 / 3.0)
+    }
+    e2 = exp(2.0 * x)
+    return (e2 - 1.0) / (e2 + 1.0)
+}
+
+@no_alloc
+fn asinh(x: f64) -> f64 {
+    if is_finite(x) == 0 { return x }
+    ax = f64_abs(x)
+    if ax < 1e-4 { return x * (1.0 - x * x / 6.0) }
+    r = ln(ax + f64_sqrt(ax * ax + 1.0))
+    if x < 0.0 { return _neg(r) }
+    return r
+}
+
+@no_alloc
+fn acosh(x: f64) -> f64 {
+    if is_nan(x) == 1 or x < 1.0 { return nan() }
+    if is_inf(x) == 1 { return inf() }
+    return ln(x + f64_sqrt((x - 1.0) * (x + 1.0)))
+}
+
+@no_alloc
+fn atanh(x: f64) -> f64 {
+    if is_nan(x) == 1 or f64_abs(x) > 1.0 { return nan() }
+    if x == 1.0 { return inf() }
+    if x == -1.0 { return neg_inf() }
+    return 0.5 * log1p(2.0 * x / (1.0 - x))
+}
+
+# ============================================================================
+# Special Functions, Probability & Interpolation
+# ============================================================================
+
+@no_alloc
+fn _erfc_cf(x: f64) -> f64 {
+    # Modified Lentz continued fraction for exp(x^2)*sqrt(pi)*erfc(x) = 1/(x + (1/2)/(x + 1/(x + ...)))
+    tiny = 1e-300
+    f = x
+    if f == 0.0 { f = tiny }
+    c = f
+    d = 0.0
+    for i in 1..40 {
+        a = f64(i) * 0.5
+        b = x
+        d = b + a * d
+        if f64_abs(d) < tiny { d = tiny }
+        c = b + a / c
+        if f64_abs(c) < tiny { c = tiny }
+        d = 1.0 / d
+        delta = c * d
+        f = f * delta
+        if f64_abs(delta - 1.0) < 1e-15 { break }
+    }
+    return exp(_neg(x * x)) / (f * 1.772453850905516)
+}
+
+@no_alloc
+fn erf(x: f64) -> f64 {
+    if is_nan(x) == 1 { return nan() }
+    if is_inf(x) == 1 {
+        if x > 0.0 { return 1.0 }
+        return -1.0
+    }
+    ax = f64_abs(x)
+    if ax > 6.0 {
+        if x > 0.0 { return 1.0 }
+        return -1.0
+    }
+    if ax < 2.0 {
+        # Convergent power series: (2/sqrt(pi)) * sum (-1)^n x^(2n+1) / (n!(2n+1))
+        term = ax
+        s = ax
+        ax2 = ax * ax
+        n = 1
+        loop n < 45 {
+            term = term * _neg(ax2) / f64(n)
+            add = term / f64(2 * n + 1)
+            s = s + add
+            if f64_abs(add) < 1e-16 * f64_abs(s) { break }
+            n = n + 1
+        }
+        r = s * 1.1283791670955126
+        if x < 0.0 { return _neg(r) }
+        return r
+    }
+    # Continued fraction for erfc(ax) -> Lentz algorithm
+    r = 1.0 - _erfc_cf(ax)
+    if x < 0.0 { return _neg(r) }
+    return r
+}
+
+@no_alloc
+fn erfc(x: f64) -> f64 {
+    if is_nan(x) == 1 { return nan() }
+    if x >= 0.0 and x >= 2.0 {
+        if x > 27.0 { return 0.0 }
+        return _erfc_cf(x)
+    }
+    return 1.0 - erf(x)
+}
+
+@no_alloc
+fn _lanczos_sum(z: f64) -> f64 {
+    # g=7, n=9 Lanczos approximation coefficients
+    x = 0.99999999999980993
+    x = x + 676.5203681218851 / (z + 1.0)
+    x = x - 1259.1392167224028 / (z + 2.0)
+    x = x + 771.32342877765313 / (z + 3.0)
+    x = x - 176.61502916214059 / (z + 4.0)
+    x = x + 12.507343278686905 / (z + 5.0)
+    x = x - 0.13857109526572012 / (z + 6.0)
+    x = x + 9.9843695780195716e-6 / (z + 7.0)
+    x = x + 1.5056327351493116e-7 / (z + 8.0)
+    return x
+}
+
+@no_alloc
+fn gamma(x: f64) -> f64 {
+    if is_nan(x) == 1 { return nan() }
+    if x == trunc(x) and x <= 0.0 { return nan() }
+    if x < 0.5 {
+        return pi() / (sin(pi() * x) * gamma(1.0 - x))
+    }
+    z = x - 1.0
+    a = _lanczos_sum(z)
+    t = z + 7.5
+    return 2.5066282746310002 * fpow(t, z + 0.5) * exp(_neg(t)) * a
+}
+
+@no_alloc
+fn lgamma(x: f64) -> f64 {
+    if is_nan(x) == 1 { return nan() }
+    if x == trunc(x) and x <= 0.0 { return inf() }
+    if x < 0.5 {
+        s = f64_abs(sin(pi() * x))
+        return ln(pi()) - ln(s) - lgamma(1.0 - x)
+    }
+    z = x - 1.0
+    a = _lanczos_sum(z)
+    t = z + 7.5
+    return 0.9189385332046727 + (z + 0.5) * ln(t) - t + ln(a)
+}
+
+@no_alloc
+fn beta(a: f64, b: f64) -> f64 = exp(lgamma(a) + lgamma(b) - lgamma(a + b))
+
+@no_alloc
+fn sigmoid(x: f64) -> f64 {
+    if x >= 0.0 {
+        e_v = exp(_neg(x))
+        return 1.0 / (1.0 + e_v)
+    }
+    e_v = exp(x)
+    return e_v / (1.0 + e_v)
+}
+
+@no_alloc
+fn softplus(x: f64) -> f64 {
+    if x > 30.0 { return x }
+    if x < -30.0 { return exp(x) }
+    return log1p(exp(x))
+}
+
+@no_alloc
+fn lerp(a: f64, b: f64, t: f64) -> f64 = a + (b - a) * t
+
+@no_alloc
+fn inv_lerp(a: f64, b: f64, v: f64) -> f64 {
+    if a == b { return 0.0 }
+    return (v - a) / (b - a)
+}
+
+@no_alloc
+fn remap(in_lo: f64, in_hi: f64, out_lo: f64, out_hi: f64, v: f64) -> f64 {
+    return lerp(out_lo, out_hi, inv_lerp(in_lo, in_hi, v))
+}
+
+@no_alloc
+fn smoothstep(edge0: f64, edge1: f64, x: f64) -> f64 {
+    t = fclamp(inv_lerp(edge0, edge1, x), 0.0, 1.0)
+    return t * t * (3.0 - 2.0 * t)
+}
+
+# ============================================================================
+# Array / Pointer Statistics (IEEE-754 f64 elements packed at ptr + i*8)
+# ============================================================================
+
+@no_alloc
+fn sum_f64_ptr(ptr: i64, n: i64) -> f64 {
+    acc = 0.0
+    for i in 0..n {
+        acc = acc + f64_from_bits(__mem_ld64(ptr + i * 8))
+    }
+    return acc
+}
+
+@no_alloc
+fn mean_f64_ptr(ptr: i64, n: i64) -> f64 {
+    if n <= 0 { return 0.0 }
+    return sum_f64_ptr(ptr, n) / f64(n)
+}
+
+@no_alloc
+fn variance_f64_ptr(ptr: i64, n: i64) -> f64 {
+    if n <= 0 { return 0.0 }
+    mu = mean_f64_ptr(ptr, n)
+    acc = 0.0
+    for i in 0..n {
+        d = f64_from_bits(__mem_ld64(ptr + i * 8)) - mu
+        acc = acc + d * d
+    }
+    return acc / f64(n)
+}
+
+@no_alloc
+fn stddev_f64_ptr(ptr: i64, n: i64) -> f64 = sqrt(variance_f64_ptr(ptr, n))
+
+@no_alloc
+fn min_f64_ptr(ptr: i64, n: i64) -> f64 {
+    if n <= 0 { return nan() }
+    best = f64_from_bits(__mem_ld64(ptr))
+    for i in 1..n {
+        v = f64_from_bits(__mem_ld64(ptr + i * 8))
+        if v < best { best = v }
+    }
+    return best
+}
+
+@no_alloc
+fn max_f64_ptr(ptr: i64, n: i64) -> f64 {
+    if n <= 0 { return nan() }
+    best = f64_from_bits(__mem_ld64(ptr))
+    for i in 1..n {
+        v = f64_from_bits(__mem_ld64(ptr + i * 8))
+        if v > best { best = v }
+    }
+    return best
+}
+
+@no_alloc
+fn dot_f64_ptr(a_ptr: i64, b_ptr: i64, n: i64) -> f64 {
+    acc = 0.0
+    for i in 0..n {
+        va = f64_from_bits(__mem_ld64(a_ptr + i * 8))
+        vb = f64_from_bits(__mem_ld64(b_ptr + i * 8))
+        acc = acc + va * vb
+    }
+    return acc
+}
+
+@no_alloc
+fn norm_l2_f64_ptr(ptr: i64, n: i64) -> f64 = sqrt(dot_f64_ptr(ptr, ptr, n))
