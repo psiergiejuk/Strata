@@ -228,10 +228,11 @@ Targets (`--target`): `linux-x86_64` | `windows-x86_64` | `universal-x86_64` | `
 
 ### `build/strata-lsp` (Language Server Protocol, JSON-RPC 2.0)
 ```bash
-build/strata-lsp [path/to/strata]
+build/strata-lsp [--stdio] [path/to/strata]
 ```
-- `serverInfo`: `{"name":"strata-lsp","version":"0.9.0"}`; `textDocumentSync: 1` (full sync).
-- Supported methods: `initialize`, `textDocument/didOpen`, `textDocument/didChange`, `textDocument/didSave` (publishes `textDocument/publishDiagnostics`, appending compiler `(hint: ...)` strings when present), `textDocument/documentSymbol`, `textDocument/hover`, `shutdown`, `exit`.
+- `serverInfo`: `{"name":"strata-lsp","version":"0.9.0"}`; `tools/strata_lsp.core` + `strata_lsp_io.core`, `strata_lsp_sym.core`, `strata_lsp_ws.core` (256 KiB streaming output, 8-slot open-document cache).
+- **14 LSP capabilities:** `textDocumentSync` (`openClose`, full sync, `save` + `didClose` clear), `publishDiagnostics` (token range, `code`, `(hint: ...)`), `codeAction` (one-click `"Replace with '...'"` quick fixes), `hover` (local + 58 `std.*` `///` docs + `@attrs` + built-ins), `completion` (`.` and `@` triggers), `signatureHelp` (`(`, `,`), `definition` (local, `std/*.core`, `import`), `references`, `workspace/symbol`, `documentSymbol`, `documentHighlight`, `rename` (`prepareProvider`), `formatting`, `foldingRange`, `semanticTokens/full` (14 token types).
+- **Editor plugins:** full zero-dependency **VSCode extension** ([`editors/vscode/`](../editors/vscode/), `build_vsix.sh` → `.vsix`, Test Explorer, CodeLens, 19 commands, tasks, 27 snippets) and **Vim 8/9 + Neovim 0.9–0.11 plugin** ([`editors/vim/`](../editors/vim/), native Lua LSP, `vim-lsp`/`yegappan/lsp`/`ALE` bridges, `:compiler strata`, indent, folding, 20 snippets). See [`editors/README.md`](../editors/README.md).
 
 ### `build/strata-mcp` (Model Context Protocol, `2024-11-05`)
 ```bash

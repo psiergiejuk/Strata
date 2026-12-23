@@ -1,13 +1,22 @@
 {
   "name": "strata-lang",
   "displayName": "STRATA Language Support",
-  "description": "Syntax highlighting and language configuration for STRATA (.core) files",
-  "version": "0.2.0",
+  "description": "Full IDE support for STRATA (.core): native LSP (diagnostics, hints, quick fixes, hover, completion, signature help, go to definition, references, rename, formatting, folding, semantic tokens), Test Explorer, CodeLens, tasks, snippets, and syntax highlighting.",
+  "version": "0.9.0",
   "publisher": "strata",
+  "license": "Apache-2.0",
+  "icon": "icon.png",
   "engines": {
-    "vscode": "^1.75.0"
+    "vscode": "^1.80.0"
   },
-  "categories": ["Programming Languages"],
+  "categories": ["Programming Languages", "Linters", "Formatters", "Testing", "Snippets"],
+  "keywords": ["strata", "core", "native", "zero-libc", "lsp", "simd", "systems"],
+  "activationEvents": [
+    "onLanguage:strata",
+    "workspaceContains:**/*.core",
+    "workspaceContains:strata.toml"
+  ],
+  "main": "./extension.js",
   "contributes": {
     "languages": [
       {
@@ -22,6 +31,157 @@
         "language": "strata",
         "scopeName": "source.strata",
         "path": "./syntaxes/strata.tmLanguage.json"
+      }
+    ],
+    "snippets": [
+      {
+        "language": "strata",
+        "path": "./snippets/strata.json"
+      }
+    ],
+    "commands": [
+      { "command": "strata.runFile", "title": "STRATA: Run Current File", "icon": "$(play)" },
+      { "command": "strata.buildFile", "title": "STRATA: Build Current File", "icon": "$(tools)" },
+      { "command": "strata.buildUniversal", "title": "STRATA: Build Universal (Linux + Windows SUEF v1)", "icon": "$(package)" },
+      { "command": "strata.buildWindows", "title": "STRATA: Build Windows x86_64 (.exe)", "icon": "$(desktop-download)" },
+      { "command": "strata.buildAndroid", "title": "STRATA: Build Android ARM64 (experimental)", "icon": "$(device-mobile)" },
+      { "command": "strata.buildEsp32", "title": "STRATA: Build ESP32-C3 Firmware (experimental)", "icon": "$(circuit-board)" },
+      { "command": "strata.testFile", "title": "STRATA: Test Current File", "icon": "$(beaker)" },
+      { "command": "strata.testAll", "title": "STRATA: Run All Workspace Tests", "icon": "$(testing-run-all-icon)" },
+      { "command": "strata.testSingle", "title": "STRATA: Run Single Test" },
+      { "command": "strata.benchFile", "title": "STRATA: Benchmark Current File", "icon": "$(dashboard)" },
+      { "command": "strata.xrayFile", "title": "STRATA: Inspect Compiler Layers (xray)", "icon": "$(telescope)" },
+      { "command": "strata.verifyFile", "title": "STRATA: Verify W^X & STRACAP Policy", "icon": "$(shield)" },
+      { "command": "strata.docFile", "title": "STRATA: Generate Markdown Docs", "icon": "$(book)" },
+      { "command": "strata.repl", "title": "STRATA: Open Native W^X REPL", "icon": "$(terminal)" },
+      { "command": "strata.newProject", "title": "STRATA: New Project (strata new)", "icon": "$(new-folder)" },
+      { "command": "strata.syncPackages", "title": "STRATA: Sync Packages (strata sync)", "icon": "$(cloud-download)" },
+      { "command": "strata.showFeatures", "title": "STRATA: Show Live Capabilities (features)", "icon": "$(info)" },
+      { "command": "strata.restartLsp", "title": "STRATA: Restart Language Server", "icon": "$(refresh)" },
+      { "command": "strata.quickMenu", "title": "STRATA: Quick Actions Menu" }
+    ],
+    "menus": {
+      "editor/title": [
+        {
+          "command": "strata.runFile",
+          "when": "editorLangId == strata",
+          "group": "navigation@1"
+        },
+        {
+          "command": "strata.testFile",
+          "when": "editorLangId == strata",
+          "group": "navigation@2"
+        },
+        {
+          "command": "strata.xrayFile",
+          "when": "editorLangId == strata",
+          "group": "navigation@3"
+        }
+      ],
+      "editor/context": [
+        { "command": "strata.runFile", "when": "editorLangId == strata", "group": "strata@1" },
+        { "command": "strata.buildFile", "when": "editorLangId == strata", "group": "strata@2" },
+        { "command": "strata.testFile", "when": "editorLangId == strata", "group": "strata@3" },
+        { "command": "strata.xrayFile", "when": "editorLangId == strata", "group": "strata@4" },
+        { "command": "strata.verifyFile", "when": "editorLangId == strata", "group": "strata@5" }
+      ]
+    },
+    "keybindings": [
+      { "command": "strata.runFile", "key": "ctrl+f5", "mac": "cmd+f5", "when": "editorLangId == strata" },
+      { "command": "strata.testFile", "key": "ctrl+shift+t", "mac": "cmd+shift+t", "when": "editorLangId == strata" },
+      { "command": "strata.buildFile", "key": "ctrl+shift+b", "mac": "cmd+shift+b", "when": "editorLangId == strata" },
+      { "command": "strata.xrayFile", "key": "ctrl+alt+x", "mac": "cmd+alt+x", "when": "editorLangId == strata" }
+    ],
+    "taskDefinitions": [
+      {
+        "type": "strata",
+        "required": ["command"],
+        "properties": {
+          "command": { "type": "string", "enum": ["build", "run", "test", "check", "bench", "verify", "xray", "doc", "sync"] },
+          "file": { "type": "string", "description": "Target .core file" },
+          "args": { "type": "array", "items": { "type": "string" } }
+        }
+      }
+    ],
+    "problemMatchers": [
+      {
+        "name": "strata",
+        "owner": "strata",
+        "fileLocation": ["relative", "${workspaceFolder}"],
+        "pattern": [
+          {
+            "regexp": "^([^:\\s][^:]*\\.core):(\\d+):(\\d+):\\s*(error|warning)(?:\\s*\\[(E\\d+)\\])?:\\s*(.*)$",
+            "file": 1,
+            "line": 2,
+            "column": 3,
+            "severity": 4,
+            "code": 5,
+            "message": 6
+          }
+        ]
+      }
+    ],
+    "configuration": {
+      "title": "STRATA",
+      "properties": {
+        "strata.lsp.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable native zero-Python strata-lsp language server."
+        },
+        "strata.lsp.path": {
+          "type": "string",
+          "default": "",
+          "description": "Explicit path to strata-lsp binary (auto-detected from build/, bin/, or PATH if empty)."
+        },
+        "strata.cli.path": {
+          "type": "string",
+          "default": "",
+          "description": "Explicit path to strata CLI binary (auto-detected from build/, bin/, ./strata, or PATH if empty)."
+        },
+        "strata.format.onSave": {
+          "type": "boolean",
+          "default": false,
+          "description": "Format .core files automatically on save via strata-lsp."
+        },
+        "strata.codeLens.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show Run / Test / Xray CodeLens actions above test and entry blocks."
+        },
+        "strata.defaultTarget": {
+          "type": "string",
+          "default": "linux-x86_64",
+          "enum": ["linux-x86_64", "windows-x86_64", "universal-x86_64", "linux-arm64", "android-arm64", "esp32-c3"],
+          "description": "Default target for STRATA build tasks."
+        },
+        "strata.trace.server": {
+          "type": "string",
+          "default": "off",
+          "enum": ["off", "messages"],
+          "description": "Log LSP JSON-RPC traffic to the STRATA LSP output channel."
+        }
+      }
+    },
+    "semanticTokenScopes": [
+      {
+        "language": "strata",
+        "scopes": {
+          "namespace": ["entity.name.namespace.strata"],
+          "type": ["entity.name.type.strata"],
+          "struct": ["entity.name.type.struct.strata"],
+          "enum": ["entity.name.type.enum.strata"],
+          "function": ["entity.name.function.strata"],
+          "method": ["entity.name.function.method.strata"],
+          "variable": ["variable.other.strata"],
+          "parameter": ["variable.parameter.strata"],
+          "keyword": ["keyword.control.strata"],
+          "comment": ["comment.line.strata"],
+          "string": ["string.quoted.double.strata"],
+          "number": ["constant.numeric.strata"],
+          "macro": ["entity.other.attribute-name.strata"],
+          "operator": ["keyword.operator.strata"]
+        }
       }
     ]
   }

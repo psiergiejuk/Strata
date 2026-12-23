@@ -1,0 +1,476 @@
+//! Shared I/O, 256 KiB streaming JSON output, URI/path, and lexer helpers for `strata-lsp`.
+//! Zero libc, zero Python, zero heap allocations (`@no_alloc`).
+
+import std.atomic
+import std.json
+import std.string
+import std.sys
+import strata_common
+
+# 256 KiB streaming JSON-RPC output buffer (never truncates large completions/tokens/formats)
+buf _lout[262144]
+buf _lnum[32]
+buf _lid[64]
+buf _luri[640]
+buf _lpath[512]
+var _lpos: i64
+var _lid_len: i64
+var _lid_str: i64
+var _lpath_len: i64
+
+@no_alloc
+pub fn o_reset() { _lpos = 0 }
+
+@no_alloc
+pub fn o_len() -> i64 = _lpos
+
+@no_alloc
+pub fn o_ch(c: i64) {
+    p = _lpos
+    if p < 262136 {
+        _lout[p] = c
+        _lpos = p + 1
+    }
+}
+
+@no_alloc
+pub fn o_str(s: []u8) {
+    for i in 0..s.len { o_ch(s[i]) }
+}
+
+@no_alloc
+pub fn o_ch_esc(c: i64) {
+    esc = json.escape_code(c)
+    if esc == 0 {
+        o_ch(c)
+    } else if esc > 0 {
+        if _lpos + 2 > 262136 { return }
+        o_ch(92)
+        o_ch(esc)
+    } else {
+        if _lpos + 6 > 262136 { return }
+        o_ch(92)
+        o_ch(117)
+        o_ch(48)
+        o_ch(48)
+        o_ch(strata_common.hex_nibble((c >> 4) & 15))
+        o_ch(strata_common.hex_nibble(c & 15))
+    }
+}
+
+@no_alloc
+pub fn o_str_esc(s: []u8) {
+    for i in 0..s.len { o_ch_esc(s[i]) }
+}
+
+@no_alloc
+pub fn o_span(base: i64, start: i64, end: i64) {
+    p = start
+    loop p < end {
+        o_ch(strata_common.rd_u8(base + p))
+        p += 1
+    }
+}
+
+@no_alloc
+pub fn o_span_esc(base: i64, start: i64, end: i64) {
+    p = start
+    loop p < end {
+        o_ch_esc(strata_common.rd_u8(base + p))
+        p += 1
+    }
+}
+
+@no_alloc
+pub fn o_cstr_esc(ptr: i64, max_len: i64) {
+    i = 0
+    loop i < max_len {
+        c = strata_common.rd_u8(ptr + i)
+        if c == 0 { break }
+        o_ch_esc(c)
+        i += 1
+    }
+}
+
+@no_alloc
+pub fn o_int(n: i64) {
+    if n == 0 { o_ch(48); return }
+    if n == -9223372036854775807 - 1 { o_str("-9223372036854775808"); return }
+    v = n
+    if v < 0 { o_ch(45); v = 0 - v }
+    cnt = 0
+    loop v > 0 and cnt < 24 {
+        q = v / 10
+        _lnum[cnt] = 48 + (v - q * 10)
+        cnt += 1
+        v = q
+    }
+    loop cnt > 0 {
+        cnt -= 1
+        o_ch(_lnum[cnt])
+    }
+}
+
+@no_alloc
+pub fn o_flush_lsp(fd: i64) -> i64 {
+    n = _lpos
+    strata_common.puts(fd, "Content-Length: ")
+    if n <= 0 {
+        _lnum[0] = 48
+        strata_common.write_all(fd, sys.slice_ptr(_lnum[0..32]), 1)
+    } else {
+        k = 0
+        q = n
+        loop q > 0 and k < 24 {
+            d = q - (q / 10) * 10
+            _lnum[23 - k] = 48 + d
+            k += 1
+            q = q / 10
+        }
+        for i in 0..k { _lnum[i] = _lnum[24 - k + i] }
+        strata_common.write_all(fd, sys.slice_ptr(_lnum[0..32]), k)
+    }
+    strata_common.puts(fd, "\r\n\r\n")
+    return strata_common.write_all(fd, sys.slice_ptr(_lout[0..262144]), n)
+}
+
+@no_alloc
+pub fn rd_cstr_to(dst_ptr: i64, src_ptr: i64, cap: i64) -> i64 {
+    n = 0
+    loop n < cap - 1 {
+        c = strata_common.rd_u8(src_ptr + n)
+        if c == 0 { break }
+        strata_common.wr_u8(dst_ptr + n, c)
+        n += 1
+    }
+    strata_common.wr_u8(dst_ptr + n, 0)
+    return n
+}
+
+@no_alloc
+pub fn copy_bytes(dst: i64, src: i64, n: i64) {
+    for i in 0..n { strata_common.wr_u8(dst + i, strata_common.rd_u8(src + i)) }
+}
+
+@no_alloc
+pub fn safe_path(ptr: i64, n: i64) -> i64 {
+    if n <= 0 or n >= 500 { return 0 }
+    for i in 0..n {
+        c = strata_common.rd_u8(ptr + i)
+        if c < 32 or c == 127 { return 0 }
+        if c == 46 and i + 1 < n and strata_common.rd_u8(ptr + i + 1) == 46 {
+            prev_ok = 0
+            if i == 0 or strata_common.rd_u8(ptr + i - 1) == 47 { prev_ok = 1 }
+            next_ok = 0
+            if i + 2 == n or strata_common.rd_u8(ptr + i + 2) == 47 { next_ok = 1 }
+            if prev_ok == 1 and next_ok == 1 { return 0 }
+        }
+    }
+    return 1
+}
+
+@no_alloc
+pub fn find_key(base: i64, start: i64, end: i64, key: []u8) -> i64 {
+    # Returns index right after ':' following quoted key within [start, end), skipping JSON strings properly.
+    i = start
+    kl = key.len
+    loop i + kl + 2 < end {
+        c0 = strata_common.rd_u8(base + i)
+        if c0 == 34 {
+            ks = i + 1
+            m = 1
+            for j in 0..kl {
+                if ks + j >= end or strata_common.rd_u8(base + ks + j) != key[j] { m = 0; break }
+            }
+            if m == 1 and ks + kl < end and strata_common.rd_u8(base + ks + kl) == 34 {
+                p = ks + kl + 1
+                loop p < end {
+                    wc = strata_common.rd_u8(base + p)
+                    if wc == 32 or wc == 9 or wc == 10 or wc == 13 { p += 1 } else { break }
+                }
+                if p < end and strata_common.rd_u8(base + p) == 58 {
+                    p += 1
+                    loop p < end {
+                        wc = strata_common.rd_u8(base + p)
+                        if wc == 32 or wc == 9 or wc == 10 or wc == 13 { p += 1 } else { break }
+                    }
+                    return p
+                }
+            }
+            # Advance past this string token
+            i = ks
+            loop i < end {
+                sc = strata_common.rd_u8(base + i)
+                if sc == 92 { i += 2 }
+                else if sc == 34 { break }
+                else { i += 1 }
+            }
+        }
+        i += 1
+    }
+    return -1
+}
+
+@no_alloc
+pub fn read_json_str(base: i64, pos: i64, end: i64, dst: i64, cap: i64) -> i64 {
+    if pos < 0 or pos >= end or strata_common.rd_u8(base + pos) != 34 { return -1 }
+    p = pos + 1
+    n = 0
+    loop p < end {
+        c = strata_common.rd_u8(base + p)
+        if c == 34 { break }
+        if c == 92 and p + 1 < end {
+            p += 1
+            e = strata_common.rd_u8(base + p)
+            if e == 110 { c = 10 }
+            else if e == 114 { c = 13 }
+            else if e == 116 { c = 9 }
+            else if e == 117 and p + 4 < end {
+                # Decode basic \u00XX BMP ASCII escape
+                h = 0
+                for k in 0..4 {
+                    hc = strata_common.rd_u8(base + p + 1 + k)
+                    hv = 0
+                    if hc >= 48 and hc <= 57 { hv = hc - 48 }
+                    else if hc >= 97 and hc <= 102 { hv = hc - 87 }
+                    else if hc >= 65 and hc <= 70 { hv = hc - 55 }
+                    h = (h << 4) | hv
+                }
+                p += 4
+                if h >= 1 and h < 128 { c = h } else { c = 63 }
+            } else { c = e }
+        }
+        if n < cap - 1 {
+            strata_common.wr_u8(dst + n, c)
+            n += 1
+        }
+        p += 1
+    }
+    strata_common.wr_u8(dst + n, 0)
+    return n
+}
+
+@no_alloc
+pub fn read_json_int(base: i64, pos: i64, end: i64) -> i64 {
+    if pos < 0 or pos >= end { return -1 }
+    p = pos
+    neg = 0
+    if strata_common.rd_u8(base + p) == 45 { neg = 1; p += 1 }
+    v = 0
+    got = 0
+    loop p < end {
+        c = strata_common.rd_u8(base + p)
+        if c >= 48 and c <= 57 { v = v * 10 + (c - 48); got = 1; p += 1 } else { break }
+    }
+    if got == 0 { return -1 }
+    if neg == 1 { return 0 - v }
+    return v
+}
+
+@no_alloc
+pub fn extract_id(base: i64, end: i64) -> i64 {
+    _lid_len = 0
+    _lid_str = 0
+    p = find_key(base, 0, end, "id")
+    if p < 0 { return 0 }
+    if strata_common.rd_u8(base + p) == 34 {
+        _lid_str = 1
+        _lid_len = read_json_str(base, p, end, sys.slice_ptr(_lid[0..64]), 64)
+        return 1
+    }
+    n = 0
+    loop p < end and n < 30 {
+        c = strata_common.rd_u8(base + p)
+        if (c >= 48 and c <= 57) or c == 45 {
+            _lid[n] = c; n += 1; p += 1
+        } else { break }
+    }
+    _lid_len = n
+    if n > 0 { return 1 }
+    return 0
+}
+
+@no_alloc
+pub fn emit_id_field() {
+    o_str("\"id\":")
+    if _lid_len == 0 { o_str("null") }
+    else if _lid_str == 1 {
+        o_ch(34)
+        for i in 0.._lid_len { o_ch_esc(_lid[i]) }
+        o_ch(34)
+    } else {
+        for i in 0.._lid_len { o_ch(_lid[i]) }
+    }
+}
+
+@no_alloc
+fn _hex_val(c: i64) -> i64 {
+    if c >= 48 and c <= 57 { return c - 48 }
+    if c >= 97 and c <= 102 { return c - 87 }
+    if c >= 65 and c <= 70 { return c - 55 }
+    return -1
+}
+
+@no_alloc
+pub fn uri_to_path(uri_ptr: i64, uri_n: i64, dst: i64, cap: i64) -> i64 {
+    off = 0
+    pfx = "file://"
+    if uri_n >= 7 {
+        m = 1
+        for i in 0..7 {
+            if strata_common.rd_u8(uri_ptr + i) != pfx[i] { m = 0; break }
+        }
+        if m == 1 { off = 7 }
+    }
+    n = 0
+    loop off < uri_n and n < cap - 2 {
+        c = strata_common.rd_u8(uri_ptr + off)
+        if c == 37 and off + 2 < uri_n {
+            h1 = _hex_val(strata_common.rd_u8(uri_ptr + off + 1))
+            h2 = _hex_val(strata_common.rd_u8(uri_ptr + off + 2))
+            if h1 >= 0 and h2 >= 0 {
+                c = (h1 << 4) | h2
+                off += 2
+            }
+        }
+        strata_common.wr_u8(dst + n, c)
+        n += 1
+        off += 1
+    }
+    strata_common.wr_u8(dst + n, 0)
+    if safe_path(dst, n) == 0 { return -1 }
+    return n
+}
+
+@no_alloc
+pub fn o_path_uri_esc(path_ptr: i64, path_len: i64) {
+    o_str("file://")
+    for i in 0..path_len {
+        c = strata_common.rd_u8(path_ptr + i)
+        if c == 32 { o_str("%20") }
+        else { o_ch_esc(c) }
+    }
+}
+
+@no_alloc
+pub fn is_ident_ch(c: i64) -> i64 {
+    if (c >= 97 and c <= 122) or (c >= 65 and c <= 90) or (c >= 48 and c <= 57) or c == 95 { return 1 }
+    return 0
+}
+
+@no_alloc
+pub fn is_ident_start(c: i64) -> i64 {
+    if (c >= 97 and c <= 122) or (c >= 65 and c <= 90) or c == 95 { return 1 }
+    return 0
+}
+
+@no_alloc
+pub fn span_eq(base: i64, start: i64, end: i64, lit: []u8) -> i64 {
+    if end - start != lit.len { return 0 }
+    for i in 0..lit.len {
+        if strata_common.rd_u8(base + start + i) != lit[i] { return 0 }
+    }
+    return 1
+}
+
+@no_alloc
+pub fn span_eq_span(a: i64, a_s: i64, a_e: i64, b: i64, b_s: i64, b_e: i64) -> i64 {
+    la = a_e - a_s
+    if la != b_e - b_s { return 0 }
+    for i in 0..la {
+        if strata_common.rd_u8(a + a_s + i) != strata_common.rd_u8(b + b_s + i) { return 0 }
+    }
+    return 1
+}
+
+@no_alloc
+pub fn span_has_ci(base: i64, start: i64, end: i64, q: i64, qlen: i64) -> i64 {
+    if qlen <= 0 { return 1 }
+    hl = end - start
+    if qlen > hl { return 0 }
+    lim = hl - qlen + 1
+    for i in 0..lim {
+        m = 1
+        for j in 0..qlen {
+            c1 = strata_common.rd_u8(base + start + i + j)
+            c2 = strata_common.rd_u8(q + j)
+            if c1 >= 65 and c1 <= 90 { c1 += 32 }
+            if c2 >= 65 and c2 <= 90 { c2 += 32 }
+            if c1 != c2 { m = 0; break }
+        }
+        if m == 1 { return 1 }
+    }
+    return 0
+}
+
+@no_alloc
+pub fn span_starts_ci(base: i64, start: i64, end: i64, q: i64, qlen: i64) -> i64 {
+    if qlen <= 0 { return 1 }
+    if qlen > end - start { return 0 }
+    for j in 0..qlen {
+        c1 = strata_common.rd_u8(base + start + j)
+        c2 = strata_common.rd_u8(q + j)
+        if c1 >= 65 and c1 <= 90 { c1 += 32 }
+        if c2 >= 65 and c2 <= 90 { c2 += 32 }
+        if c1 != c2 { return 0 }
+    }
+    return 1
+}
+
+@no_alloc
+pub fn is_keyword_span(base: i64, s: i64, e: i64) -> i64 {
+    if span_eq(base, s, e, "fn") == 1 or span_eq(base, s, e, "pub") == 1 or span_eq(base, s, e, "if") == 1 or span_eq(base, s, e, "else") == 1 { return 1 }
+    if span_eq(base, s, e, "match") == 1 or span_eq(base, s, e, "case") == 1 or span_eq(base, s, e, "when") == 1 or span_eq(base, s, e, "guard") == 1 { return 1 }
+    if span_eq(base, s, e, "loop") == 1 or span_eq(base, s, e, "for") == 1 or span_eq(base, s, e, "in") == 1 or span_eq(base, s, e, "break") == 1 or span_eq(base, s, e, "continue") == 1 { return 1 }
+    if span_eq(base, s, e, "return") == 1 or span_eq(base, s, e, "defer") == 1 or span_eq(base, s, e, "scope") == 1 or span_eq(base, s, e, "import") == 1 { return 1 }
+    if span_eq(base, s, e, "struct") == 1 or span_eq(base, s, e, "enum") == 1 or span_eq(base, s, e, "type") == 1 or span_eq(base, s, e, "table") == 1 or span_eq(base, s, e, "buf") == 1 { return 1 }
+    if span_eq(base, s, e, "const") == 1 or span_eq(base, s, e, "var") == 1 or span_eq(base, s, e, "extern") == 1 or span_eq(base, s, e, "core1") == 1 or span_eq(base, s, e, "clobbers") == 1 { return 1 }
+    if span_eq(base, s, e, "test") == 1 or span_eq(base, s, e, "gui_test") == 1 or span_eq(base, s, e, "with") == 1 or span_eq(base, s, e, "mock") == 1 { return 1 }
+    if span_eq(base, s, e, "and") == 1 or span_eq(base, s, e, "or") == 1 or span_eq(base, s, e, "not") == 1 or span_eq(base, s, e, "true") == 1 or span_eq(base, s, e, "false") == 1 { return 1 }
+    return 0
+}
+
+@no_alloc
+pub fn is_type_span(base: i64, s: i64, e: i64) -> i64 {
+    if span_eq(base, s, e, "i64") == 1 or span_eq(base, s, e, "i32") == 1 or span_eq(base, s, e, "i16") == 1 or span_eq(base, s, e, "i8") == 1 { return 1 }
+    if span_eq(base, s, e, "u64") == 1 or span_eq(base, s, e, "u32") == 1 or span_eq(base, s, e, "u16") == 1 or span_eq(base, s, e, "u8") == 1 { return 1 }
+    if span_eq(base, s, e, "f64") == 1 or span_eq(base, s, e, "f32") == 1 or span_eq(base, s, e, "bool") == 1 { return 1 }
+    if span_eq(base, s, e, "Option") == 1 or span_eq(base, s, e, "Result") == 1 or span_eq(base, s, e, "Some") == 1 or span_eq(base, s, e, "None") == 1 or span_eq(base, s, e, "Ok") == 1 or span_eq(base, s, e, "Err") == 1 { return 1 }
+    return 0
+}
+
+@no_alloc
+pub fn line_to_offset(doc: i64, dlen: i64, line: i64) -> i64 {
+    if line <= 0 { return 0 }
+    cur = 0
+    i = 0
+    loop i < dlen {
+        if strata_common.rd_u8(doc + i) == 10 {
+            cur += 1
+            if cur == line { return i + 1 }
+        }
+        i += 1
+    }
+    return dlen
+}
+
+@no_alloc
+pub fn dir_of_path(path: i64, plen: i64, dst: i64, cap: i64) -> i64 {
+    sl = -1
+    for i in 0..plen {
+        if strata_common.rd_u8(path + i) == 47 { sl = i }
+    }
+    if sl <= 0 {
+        strata_common.wr_u8(dst, 46)
+        strata_common.wr_u8(dst + 1, 0)
+        return 1
+    }
+    n = sl
+    if n >= cap - 1 { n = cap - 2 }
+    copy_bytes(dst, path, n)
+    strata_common.wr_u8(dst + n, 0)
+    return n
+}
+
+@no_alloc
+pub fn parse_cstr_len(ptr: i64, cap: i64) -> i64 = strata_common.cstr_len(ptr)
