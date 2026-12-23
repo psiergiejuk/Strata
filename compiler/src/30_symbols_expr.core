@@ -1369,29 +1369,29 @@ fn parse_primary() -> i64 {
         }
         # __sys_shm_alloc(size)
         if tok_is(ns, nl, "__sys_shm_alloc") == 1 and peek_kind() == 4 {
-            adv()
-            parse_expr()
-            eat(5)
+            adv(); parse_expr(); eat(5)
+            if g_win64 == 1 {
+                # Win64 VirtualAlloc(NULL, size, MEM_COMMIT|MEM_RESERVE=0x3000, PAGE_READWRITE=4)
+                emit_hex("4889C2554889E54883E4F04883EC204831C9")
+                emit_hu32("49C7C0", 0x3000); emit_hu32("49C7C1", 4)
+                emit_hex("FF15"); add_iat_reloc(5); emit_hex("4889EC5D")
+                return 0
+            }
             # mov rsi, rax; mmap(0, size, 3, MAP_SHARED|MAP_ANON=0x21, -1, 0)
             record_sc(9)
-            emit_hu32("4889C64831FF48C7C2", 3)
-            emit_hu32("49C7C2", 0x21)
-            emit_hu32("49C7C0", -1)
-            emit_hu32("4D31C948C7C0", 9)
-            emit_hex("0F05")
+            emit_hu32("4889C64831FF48C7C2", 3); emit_hu32("49C7C2", 0x21)
+            emit_hu32("49C7C0", -1); emit_hu32("4D31C948C7C0", 9); emit_hex("0F05")
             return 0
         }
         # __sys_shm_free(addr, size)
         if tok_is(ns, nl, "__sys_shm_free") == 1 and peek_kind() == 4 {
-            adv()
-            parse_expr()
-            emit_u8(0x50)
-            eat(15)
-            parse_expr()
-            eat(5)
+            adv(); parse_expr(); emit_u8(0x50); eat(15); parse_expr(); eat(5)
+            if g_win64 == 1 {
+                # No-op on Win64 PE32+ (VirtualAlloc pages reclaimed on ExitProcess; avoids Linux syscall 11)
+                emit_hex("5831C0"); return 0
+            }
             record_sc(11)
-            emit_hu32("4889C65F48C7C0", 11)
-            emit_hex("0F05")
+            emit_hu32("4889C65F48C7C0", 11); emit_hex("0F05")
             return 0
         }
         # __sys_wx_exec(code_ptr, size, arg0): strict atomic W^X (RW -> RX -> call -> RW)
@@ -1496,6 +1496,7 @@ fn parse_primary() -> i64 {
             g_tok_i = fidx + 1
             eat(15)
             arg_t = g_tok_i; parse_expr(); eat(5); check_thread_spawn_arena(fn_s, fn_l, arg_t)
+            if g_win64 == 1 { emit_hex("31C0"); return 0 }
             # push arg; mmap(0, 65536, 3, 0x22, -1, 0)
             emit_hu32("504831FF48C7C6", 65536)
             emit_hu32("48C7C2", 3); emit_hu32("49C7C2", 0x22); emit_hu32("49C7C0", -1)
@@ -1534,6 +1535,7 @@ fn parse_primary() -> i64 {
             adv()
             parse_expr()
             eat(5)
+            if g_win64 == 1 { emit_hex("31C0"); return 0 }
             # push rbx; mov rbx, rax
             emit_hex("534889C3")
             # .wait_loop: mov eax, [rbx+16]; cmp eax, 0; jne .done
