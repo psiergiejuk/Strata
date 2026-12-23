@@ -1,0 +1,318 @@
+//! STRATA Standard Library: ui_render
+//! Software XRGB8888 framebuffer (`800x600`), built-in 5x7 ASCII bitmap font,
+//! and stateless widget rasterizers used by `std.ui` (zero-libc, `@no_alloc`).
+
+import std.sys
+
+buf _ui_xrgb[1920000]
+
+/// Returns raw pointer to the internal 800x600 XRGB8888 framebuffer (1,920,000 bytes).
+@no_alloc
+pub fn xrgb_ptr() -> i64 = sys.slice_ptr(_ui_xrgb[0..1920000])
+
+/// Returns packed `0x00RRGGBB` pixel value at `(x, y)` for framebuffer width `ww`.
+@no_alloc
+pub fn xrgb_pixel(ww: i64, x: i64, y: i64) -> i64 {
+    off = (y * ww + x) * 4
+    if off < 0 or off + 2 >= 1920000 {
+        return 0
+    }
+    b = _ui_xrgb[off]
+    g = _ui_xrgb[off + 1]
+    r = _ui_xrgb[off + 2]
+    return (r << 16) | (g << 8) | b
+}
+
+/// Returns packed 35-bit row-major 5x7 bitmap glyph for ASCII character `ch`.
+@pure
+@no_alloc
+pub fn glyph_bits(ch: i64) -> i64 {
+    c = ch
+    if c >= 97 and c <= 122 {
+        c = c - 32
+    }
+    if c == 65 { return 15621670449 }  # A
+    if c == 66 { return 32801506878 }  # B
+    if c == 67 { return 15620129326 }  # C
+    if c == 68 { return 30687151708 }  # D
+    if c == 69 { return 33840644639 }  # E
+    if c == 70 { return 33840644624 }  # F
+    if c == 71 { return 15620359726 }  # G
+    if c == 72 { return 18842895921 }  # H
+    if c == 73 { return 15170932878 }  # I
+    if c == 74 { return 7585466956 }   # J
+    if c == 75 { return 18879369809 }  # K
+    if c == 76 { return 17734058527 }  # L
+    if c == 77 { return 19182306865 }  # M
+    if c == 78 { return 19115132465 }  # N
+    if c == 79 { return 15621211694 }  # O
+    if c == 80 { return 32801505808 }  # P
+    if c == 81 { return 15621215821 }  # Q
+    if c == 82 { return 32801509969 }  # R
+    if c == 83 { return 16660235326 }  # S
+    if c == 84 { return 33424543876 }  # T
+    if c == 85 { return 18842437166 }  # U
+    if c == 86 { return 18842436932 }  # V
+    if c == 87 { return 18842572657 }  # W
+    if c == 88 { return 18834663985 }  # X
+    if c == 89 { return 18834657412 }  # Y
+    if c == 90 { return 33321787935 }  # Z
+    if c == 48 { return 15623448110 }  # 0
+    if c == 49 { return 4701950094 }   # 1
+    if c == 50 { return 15604064799 }  # 2
+    if c == 51 { return 32247317566 }  # 3
+    if c == 52 { return 2359917634 }   # 4
+    if c == 53 { return 33854359086 }  # 5
+    if c == 54 { return 15601288750 }  # 6
+    if c == 55 { return 33321787656 }  # 7
+    if c == 56 { return 15621113390 }  # 8
+    if c == 57 { return 15621129262 }  # 9
+    if c == 45 { return 1015808 }      # -
+    if c == 46 { return 396 }          # .
+    if c == 58 { return 415248768 }    # :
+    if c == 47 { return 1143087376 }   # /
+    if c == 43 { return 139432064 }    # +
+    if c == 95 { return 31 }           # _
+    if c == 33 { return 4433514500 }   # !
+    if c == 64 { return 15627639310 }  # @
+    if c == 94 { return 4648337408 }   # ^
+    return 0
+}
+
+/// Plots a single clipped RGB pixel into the XRGB8888 framebuffer.
+@no_alloc
+pub fn set_px(ww: i64, wh: i64, x: i64, y: i64, r: i64, g: i64, b: i64) -> i64 {
+    if x < 0 or y < 0 or x >= ww or y >= wh {
+        return 0
+    }
+    off = (y * ww + x) * 4
+    if off + 3 >= 1920000 {
+        return 0
+    }
+    _ui_xrgb[off] = b
+    _ui_xrgb[off + 1] = g
+    _ui_xrgb[off + 2] = r
+    _ui_xrgb[off + 3] = 255
+    return 0
+}
+
+/// Fills a clipped axis-aligned rectangle in the XRGB8888 framebuffer.
+@no_alloc
+pub fn fill_rect(ww: i64, wh: i64, rx: i64, ry: i64, rw: i64, rh: i64, r: i64, g: i64, b: i64) -> i64 {
+    x0 = rx
+    y0 = ry
+    x1 = rx + rw
+    y1 = ry + rh
+    if x0 < 0 { x0 = 0 }
+    if y0 < 0 { y0 = 0 }
+    if x1 > ww { x1 = ww }
+    if y1 > wh { y1 = wh }
+    py = y0
+    loop py < y1 {
+        row = py * ww
+        px = x0
+        loop px < x1 {
+            off = (row + px) * 4
+            if off + 3 < 1920000 {
+                _ui_xrgb[off] = b
+                _ui_xrgb[off + 1] = g
+                _ui_xrgb[off + 2] = r
+                _ui_xrgb[off + 3] = 255
+            }
+            px = px + 1
+        }
+        py = py + 1
+    }
+    return 0
+}
+
+/// Draws a 1px rectangular border in the XRGB8888 framebuffer.
+@no_alloc
+pub fn draw_border(ww: i64, wh: i64, rx: i64, ry: i64, rw: i64, rh: i64, r: i64, g: i64, b: i64) -> i64 {
+    fill_rect(ww, wh, rx, ry, rw, 1, r, g, b)
+    fill_rect(ww, wh, rx, ry + rh - 1, rw, 1, r, g, b)
+    fill_rect(ww, wh, rx, ry, 1, rh, r, g, b)
+    fill_rect(ww, wh, rx + rw - 1, ry, 1, rh, r, g, b)
+    return 0
+}
+
+/// Draws one 2x-scaled (10x14px) bitmap ASCII glyph at `(cx, cy)`.
+@no_alloc
+pub fn draw_char(ww: i64, wh: i64, cx: i64, cy: i64, ch: i64, r: i64, g: i64, b: i64) -> i64 {
+    bits = glyph_bits(ch)
+    if bits == 0 {
+        return 0
+    }
+    row = 0
+    loop row < 7 {
+        col = 0
+        loop col < 5 {
+            bit_idx = (6 - row) * 5 + (4 - col)
+            if ((bits >> bit_idx) & 1) == 1 {
+                fill_rect(ww, wh, cx + col * 2, cy + row * 2, 2, 2, r, g, b)
+            }
+            col = col + 1
+        }
+        row = row + 1
+    }
+    return 0
+}
+
+/// Draws `slen` ASCII bytes starting at raw memory address `ptr`.
+@no_alloc
+pub fn draw_text_ptr(ww: i64, wh: i64, tx: i64, ty: i64, ptr: i64, slen: i64, r: i64, g: i64, b: i64) -> i64 {
+    i = 0
+    loop i < slen {
+        addr = ptr + i
+        w = __mem_ld64(addr & -8)
+        ch = (w >> ((addr & 7) * 8)) & 255
+        draw_char(ww, wh, tx + i * 11, ty, ch, r, g, b)
+        i = i + 1
+    }
+    return 0
+}
+
+/// Draws a container background panel (VBox / HBox).
+@no_alloc
+pub fn draw_panel(ww: i64, wh: i64, wx: i64, wy: i64, wd: i64, ht: i64) {
+    fill_rect(ww, wh, wx - 8, wy - 8, wd + 16, ht + 16, 34, 39, 51)
+    draw_border(ww, wh, wx - 8, wy - 8, wd + 16, ht + 16, 52, 60, 78)
+}
+
+/// Draws a button widget with disabled, pressed, and hover styling.
+@no_alloc
+pub fn draw_button(ww: i64, wh: i64, wx: i64, wy: i64, wd: i64, ht: i64, enabled: i64, pressed: i64, hovered: i64, tptr: i64, tlen: i64) {
+    br = 37; bg = 99; bb = 235
+    if enabled == 0 {
+        br = 55; bg = 65; bb = 81
+    } else if pressed == 1 {
+        br = 22; bg = 163; bb = 74
+    } else if hovered == 1 {
+        br = 59; bg = 130; bb = 246
+    }
+    fill_rect(ww, wh, wx, wy, wd, ht, br, bg, bb)
+    if hovered == 1 {
+        draw_border(ww, wh, wx, wy, wd, ht, 255, 255, 255)
+        draw_border(ww, wh, wx + 1, wy + 1, wd - 2, ht - 2, 191, 219, 254)
+    } else {
+        draw_border(ww, wh, wx, wy, wd, ht, 147, 197, 253)
+    }
+    draw_text_ptr(ww, wh, wx + 12, wy + 11, tptr, tlen, 255, 255, 255)
+}
+
+/// Draws a single-line text input box with placeholder/value and caret bar.
+@no_alloc
+pub fn draw_input(ww: i64, wh: i64, wx: i64, wy: i64, wd: i64, ht: i64, foc: i64, hov: i64, tptr: i64, tlen: i64, vptr: i64, vlen: i64, cursor: i64) {
+    fill_rect(ww, wh, wx, wy, wd, ht, 17, 21, 28)
+    if foc == 1 {
+        draw_border(ww, wh, wx, wy, wd, ht, 96, 165, 250)
+    } else if hov == 1 {
+        draw_border(ww, wh, wx, wy, wd, ht, 147, 197, 253)
+    } else {
+        draw_border(ww, wh, wx, wy, wd, ht, 75, 85, 99)
+    }
+    if vlen > 0 {
+        draw_text_ptr(ww, wh, wx + 10, wy + 10, vptr, vlen, 243, 244, 246)
+    } else {
+        draw_text_ptr(ww, wh, wx + 10, wy + 10, tptr, tlen, 120, 130, 148)
+    }
+    if foc == 1 {
+        cur_x = wx + 10 + cursor * 11
+        if cur_x < wx + wd - 6 {
+            fill_rect(ww, wh, cur_x, wy + 8, 2, 18, 96, 165, 250)
+        }
+    }
+}
+
+/// Draws a checkbox widget with hover highlight and checked indicator.
+@no_alloc
+pub fn draw_checkbox(ww: i64, wh: i64, wx: i64, wy: i64, wd: i64, ht: i64, checked: i64, hov: i64, tptr: i64, tlen: i64) {
+    if hov == 1 {
+        fill_rect(ww, wh, wx, wy, wd, ht, 43, 50, 66)
+    }
+    fill_rect(ww, wh, wx + 2, wy + 4, 20, 20, 17, 21, 28)
+    if hov == 1 {
+        draw_border(ww, wh, wx + 2, wy + 4, 20, 20, 255, 255, 255)
+    } else {
+        draw_border(ww, wh, wx + 2, wy + 4, 20, 20, 96, 165, 250)
+    }
+    if checked == 1 {
+        fill_rect(ww, wh, wx + 6, wy + 8, 12, 12, 34, 197, 94)
+    }
+    draw_text_ptr(ww, wh, wx + 32, wy + 7, tptr, tlen, 229, 231, 235)
+}
+
+/// Draws a list widget outer frame.
+@no_alloc
+pub fn draw_list_frame(ww: i64, wh: i64, wx: i64, wy: i64, wd: i64, ht: i64, active: i64) {
+    fill_rect(ww, wh, wx, wy, wd, ht, 17, 21, 28)
+    if active == 1 {
+        draw_border(ww, wh, wx, wy, wd, ht, 96, 165, 250)
+    } else {
+        draw_border(ww, wh, wx, wy, wd, ht, 75, 85, 99)
+    }
+}
+
+/// Draws a single 26px row inside a list widget.
+@no_alloc
+pub fn draw_list_row(ww: i64, wh: i64, wx: i64, ry: i64, wd: i64, selected: i64, tptr: i64, tlen: i64) {
+    if selected == 1 {
+        fill_rect(ww, wh, wx + 4, ry, wd - 8, 26, 29, 78, 216)
+        draw_text_ptr(ww, wh, wx + 12, ry + 6, tptr, tlen, 255, 255, 255)
+    } else {
+        fill_rect(ww, wh, wx + 4, ry, wd - 8, 26, 26, 31, 42)
+        draw_text_ptr(ww, wh, wx + 12, ry + 6, tptr, tlen, 209, 213, 219)
+    }
+}
+
+/// Draws client-side titlebar controls (Minimize `[_]`, Maximize `[+]`, Close `[X]`).
+@no_alloc
+pub fn draw_titlebar(ww: i64, wh: i64, htb: i64, maximized: i64) {
+    if htb == 1 {
+        fill_rect(ww, wh, ww - 104, 6, 28, 24, 71, 85, 105)
+        draw_border(ww, wh, ww - 104, 6, 28, 24, 255, 255, 255)
+    } else {
+        fill_rect(ww, wh, ww - 104, 6, 28, 24, 51, 65, 85)
+        draw_border(ww, wh, ww - 104, 6, 28, 24, 100, 116, 139)
+    }
+    draw_char(ww, wh, ww - 95, 11, 95, 241, 245, 249)
+    if maximized == 1 {
+        fill_rect(ww, wh, ww - 70, 6, 28, 24, 37, 99, 235)
+    } else if htb == 2 {
+        fill_rect(ww, wh, ww - 70, 6, 28, 24, 71, 85, 105)
+    } else {
+        fill_rect(ww, wh, ww - 70, 6, 28, 24, 51, 65, 85)
+    }
+    if htb == 2 {
+        draw_border(ww, wh, ww - 70, 6, 28, 24, 255, 255, 255)
+    } else {
+        draw_border(ww, wh, ww - 70, 6, 28, 24, 100, 116, 139)
+    }
+    draw_char(ww, wh, ww - 61, 11, 43, 241, 245, 249)
+    if htb == 3 {
+        fill_rect(ww, wh, ww - 36, 6, 30, 24, 239, 68, 68)
+        draw_border(ww, wh, ww - 36, 6, 30, 24, 255, 255, 255)
+    } else {
+        fill_rect(ww, wh, ww - 36, 6, 30, 24, 220, 38, 38)
+        draw_border(ww, wh, ww - 36, 6, 30, 24, 248, 113, 113)
+    }
+    draw_char(ww, wh, ww - 26, 11, 88, 255, 255, 255)
+}
+
+/// Draws a modal dialog card with shadow, header bar, text, and OK button.
+@no_alloc
+pub fn draw_dialog(ww: i64, wh: i64, dx: i64, dy: i64, dw: i64, dh: i64, tptr: i64, tlen: i64, mptr: i64, mlen: i64) {
+    fill_rect(ww, wh, dx + 6, dy + 6, dw, dh, 8, 10, 14)
+    fill_rect(ww, wh, dx, dy, dw, dh, 30, 41, 59)
+    fill_rect(ww, wh, dx, dy, dw, 34, 15, 23, 42)
+    draw_border(ww, wh, dx, dy, dw, dh, 96, 165, 250)
+    draw_border(ww, wh, dx + 1, dy + 1, dw - 2, dh - 2, 59, 130, 246)
+    draw_text_ptr(ww, wh, dx + 14, dy + 10, tptr, tlen, 248, 250, 252)
+    draw_text_ptr(ww, wh, dx + 14, dy + 54, mptr, mlen, 203, 213, 225)
+    ok_x = dx + dw - 96
+    ok_y = dy + dh - 44
+    fill_rect(ww, wh, ok_x, ok_y, 80, 30, 37, 99, 235)
+    draw_border(ww, wh, ok_x, ok_y, 80, 30, 191, 219, 254)
+    draw_char(ww, wh, ok_x + 28, ok_y + 8, 79, 255, 255, 255)
+    draw_char(ww, wh, ok_x + 40, ok_y + 8, 75, 255, 255, 255)
+}

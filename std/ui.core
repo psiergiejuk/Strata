@@ -5,6 +5,7 @@
 //! renderer with built-in bitmap font, and native zero-libc Linux Wayland `ui.show()`.
 
 import std.sys
+import std.ui_render
 import std.wayland
 
 # Widget kinds:
@@ -72,7 +73,6 @@ table _ui_w[64] {
 buf _ui_text[4096]
 buf _ui_val[4096]
 buf _ui_fb[16384]
-buf _ui_xrgb[1920000]
 
 /// Resets the UI arena (call at the start of each `test "..."` block).
 @no_alloc
@@ -483,6 +483,7 @@ fn click_at(px: i64, py: i64) -> i64 {
     return hit
 }
 
+/// Returns the caret character index inside text input widget `id`.
 @no_alloc
 fn get_cursor(id: i64) -> i64 {
     if id < 0 or id >= _ui_meta.v[0] {
@@ -491,6 +492,7 @@ fn get_cursor(id: i64) -> i64 {
     return _ui_w.cursor[id]
 }
 
+/// Sets and clamps the caret position inside text input widget `id`.
 @no_alloc
 fn set_cursor(id: i64, pos: i64) -> i64 {
     if id < 0 or id >= _ui_meta.v[0] {
@@ -687,6 +689,7 @@ fn set_enabled(id: i64, v: i64) -> i64 {
     return 0
 }
 
+/// Returns 1 if widget `id` is visible, else 0.
 @no_alloc
 fn is_visible(id: i64) -> i64 {
     if id < 0 or id >= _ui_meta.v[0] {
@@ -695,6 +698,7 @@ fn is_visible(id: i64) -> i64 {
     return _ui_w.visible[id]
 }
 
+/// Returns 1 if widget `id` is enabled, else 0.
 @no_alloc
 fn is_enabled(id: i64) -> i64 {
     if id < 0 or id >= _ui_meta.v[0] {
@@ -742,26 +746,31 @@ fn is_focused(id: i64) -> i64 {
     return 0
 }
 
+/// Returns the total number of allocated widgets in the UI arena.
 @no_alloc
 fn widget_count() -> i64 {
     return _ui_meta.v[0]
 }
 
+/// Returns the computed X coordinate of widget `id` in pixels.
 @no_alloc
 fn get_x(id: i64) -> i64 {
     return _ui_w.x[id]
 }
 
+/// Returns the computed Y coordinate of widget `id` in pixels.
 @no_alloc
 fn get_y(id: i64) -> i64 {
     return _ui_w.y[id]
 }
 
+/// Returns the computed width of widget `id` in pixels.
 @no_alloc
 fn get_w(id: i64) -> i64 {
     return _ui_w.w[id]
 }
 
+/// Returns the computed height of widget `id` in pixels.
 @no_alloc
 fn get_h(id: i64) -> i64 {
     return _ui_w.h[id]
@@ -984,156 +993,7 @@ fn dump() -> i64 {
     return n
 }
 
-# --- Built-in 5x7 ASCII bitmap font (packed 35-bit row-major bitmaps, zero external files) ---
-
-@pure
-@no_alloc
-fn _glyph_bits(ch: i64) -> i64 {
-    c = ch
-    if c >= 97 and c <= 122 {
-        c = c - 32
-    }
-    if c == 65 { return 15621670449 }  # A
-    if c == 66 { return 32801506878 }  # B
-    if c == 67 { return 15620129326 }  # C
-    if c == 68 { return 30687151708 }  # D
-    if c == 69 { return 33840644639 }  # E
-    if c == 70 { return 33840644624 }  # F
-    if c == 71 { return 15620359726 }  # G
-    if c == 72 { return 18842895921 }  # H
-    if c == 73 { return 15170932878 }  # I
-    if c == 74 { return 7585466956 }   # J
-    if c == 75 { return 18879369809 }  # K
-    if c == 76 { return 17734058527 }  # L
-    if c == 77 { return 19182306865 }  # M
-    if c == 78 { return 19115132465 }  # N
-    if c == 79 { return 15621211694 }  # O
-    if c == 80 { return 32801505808 }  # P
-    if c == 81 { return 15621215821 }  # Q
-    if c == 82 { return 32801509969 }  # R
-    if c == 83 { return 16660235326 }  # S
-    if c == 84 { return 33424543876 }  # T
-    if c == 85 { return 18842437166 }  # U
-    if c == 86 { return 18842436932 }  # V
-    if c == 87 { return 18842572657 }  # W
-    if c == 88 { return 18834663985 }  # X
-    if c == 89 { return 18834657412 }  # Y
-    if c == 90 { return 33321787935 }  # Z
-    if c == 48 { return 15623448110 }  # 0
-    if c == 49 { return 4701950094 }   # 1
-    if c == 50 { return 15604064799 }  # 2
-    if c == 51 { return 32247317566 }  # 3
-    if c == 52 { return 2359917634 }   # 4
-    if c == 53 { return 33854359086 }  # 5
-    if c == 54 { return 15601288750 }  # 6
-    if c == 55 { return 33321787656 }  # 7
-    if c == 56 { return 15621113390 }  # 8
-    if c == 57 { return 15621129262 }  # 9
-    if c == 45 { return 1015808 }      # -
-    if c == 46 { return 396 }          # .
-    if c == 58 { return 415248768 }    # :
-    if c == 47 { return 1143087376 }   # /
-    if c == 43 { return 139432064 }    # +
-    if c == 95 { return 31 }           # _
-    if c == 33 { return 4433514500 }   # !
-    if c == 64 { return 15627639310 }  # @
-    if c == 94 { return 4648337408 }   # ^
-    return 0
-}
-
-@no_alloc
-fn _set_px(ww: i64, wh: i64, x: i64, y: i64, r: i64, g: i64, b: i64) -> i64 {
-    if x < 0 or y < 0 or x >= ww or y >= wh {
-        return 0
-    }
-    off = (y * ww + x) * 4
-    if off + 3 >= 1920000 {
-        return 0
-    }
-    _ui_xrgb[off] = b
-    _ui_xrgb[off + 1] = g
-    _ui_xrgb[off + 2] = r
-    _ui_xrgb[off + 3] = 255
-    return 0
-}
-
-@no_alloc
-fn _fill_rect(ww: i64, wh: i64, rx: i64, ry: i64, rw: i64, rh: i64, r: i64, g: i64, b: i64) -> i64 {
-    x0 = rx
-    y0 = ry
-    x1 = rx + rw
-    y1 = ry + rh
-    if x0 < 0 { x0 = 0 }
-    if y0 < 0 { y0 = 0 }
-    if x1 > ww { x1 = ww }
-    if y1 > wh { y1 = wh }
-    py = y0
-    loop py < y1 {
-        row = py * ww
-        px = x0
-        loop px < x1 {
-            off = (row + px) * 4
-            if off + 3 < 1920000 {
-                _ui_xrgb[off] = b
-                _ui_xrgb[off + 1] = g
-                _ui_xrgb[off + 2] = r
-                _ui_xrgb[off + 3] = 255
-            }
-            px = px + 1
-        }
-        py = py + 1
-    }
-    return 0
-}
-
-@no_alloc
-fn _draw_border(ww: i64, wh: i64, rx: i64, ry: i64, rw: i64, rh: i64, r: i64, g: i64, b: i64) -> i64 {
-    _fill_rect(ww, wh, rx, ry, rw, 1, r, g, b)
-    _fill_rect(ww, wh, rx, ry + rh - 1, rw, 1, r, g, b)
-    _fill_rect(ww, wh, rx, ry, 1, rh, r, g, b)
-    _fill_rect(ww, wh, rx + rw - 1, ry, 1, rh, r, g, b)
-    return 0
-}
-
-@no_alloc
-fn _draw_char(ww: i64, wh: i64, cx: i64, cy: i64, ch: i64, r: i64, g: i64, b: i64) -> i64 {
-    bits = _glyph_bits(ch)
-    if bits == 0 {
-        return 0
-    }
-    row = 0
-    loop row < 7 {
-        col = 0
-        loop col < 5 {
-            bit_idx = (6 - row) * 5 + (4 - col)
-            if ((bits >> bit_idx) & 1) == 1 {
-                # 2x scale for crisp readability (10x14 glyph)
-                _fill_rect(ww, wh, cx + col * 2, cy + row * 2, 2, 2, r, g, b)
-            }
-            col = col + 1
-        }
-        row = row + 1
-    }
-    return 0
-}
-
-@no_alloc
-fn _draw_text_from_arena(ww: i64, wh: i64, tx: i64, ty: i64, off: i64, slen: i64, use_val: i64, r: i64, g: i64, b: i64) -> i64 {
-    i = 0
-    loop i < slen {
-        ch = 32
-        if use_val == 1 {
-            ch = _ui_val[off + i]
-        } else {
-            ch = _ui_text[off + i]
-        }
-        _draw_char(ww, wh, tx + i * 11, ty, ch, r, g, b)
-        i = i + 1
-    }
-    return 0
-}
-
-/// Renders the entire UI tree into the native XRGB8888 framebuffer (`_ui_xrgb`, up to 800x600).
+/// Renders the entire UI tree into the native XRGB8888 framebuffer (`std.ui_render`, up to 800x600).
 /// Returns total rendered byte count (`w * h * 4`).
 @no_alloc
 fn render_xrgb() -> i64 {
@@ -1144,111 +1004,47 @@ fn render_xrgb() -> i64 {
     }
     if ww > 800 { ww = 800 }
     if wh > 600 { wh = 600 }
+    tbase = sys.slice_ptr(_ui_text[0..4096])
+    vbase = sys.slice_ptr(_ui_val[0..4096])
     # Deep slate window background (#181C24)
-    _fill_rect(ww, wh, 0, 0, ww, wh, 24, 28, 36)
+    ui_render.fill_rect(ww, wh, 0, 0, ww, wh, 24, 28, 36)
 
     n = _ui_meta.v[0]
     # Pass 1: Container backgrounds (VBox / HBox)
     for id in 1..n {
         k = _ui_w.kind[id]
-        if _ui_w.visible[id] == 1 {
-            if k == 2 or k == 3 {
-                _fill_rect(ww, wh, _ui_w.x[id] - 8, _ui_w.y[id] - 8, _ui_w.w[id] + 16, _ui_w.h[id] + 16, 34, 39, 51)
-                _draw_border(ww, wh, _ui_w.x[id] - 8, _ui_w.y[id] - 8, _ui_w.w[id] + 16, _ui_w.h[id] + 16, 52, 60, 78)
-            }
+        if _ui_w.visible[id] == 1 and (k == 2 or k == 3) {
+            ui_render.draw_panel(ww, wh, _ui_w.x[id], _ui_w.y[id], _ui_w.w[id], _ui_w.h[id])
         }
     }
     # Pass 2: Leaf widgets
     for id in 1..n {
         if _ui_w.visible[id] == 1 {
             k = _ui_w.kind[id]
-            wx = _ui_w.x[id]
-            wy = _ui_w.y[id]
-            wd = _ui_w.w[id]
-            ht = _ui_w.h[id]
+            wx = _ui_w.x[id]; wy = _ui_w.y[id]; wd = _ui_w.w[id]; ht = _ui_w.h[id]
             foc = is_focused(id)
+            hov = 0
+            if _ui_meta.v[12] == id { hov = 1 }
+            tp = tbase + _ui_w.text_off[id]; tl = _ui_w.text_len[id]
+            vp = vbase + _ui_w.val_off[id]; vl = _ui_w.val_len[id]
             if k == 4 {
-                # Label
-                _draw_text_from_arena(ww, wh, wx + 4, wy + 7, _ui_w.text_off[id], _ui_w.text_len[id], 0, 243, 244, 246)
+                ui_render.draw_text_ptr(ww, wh, wx + 4, wy + 7, tp, tl, 243, 244, 246)
             }
             if k == 5 {
-                # Button: green ONLY while actively pressed (`pressed_id == id`), bright blue on hover!
-                br = 37
-                bg = 99
-                bb = 235
-                hov = 0
-                if _ui_meta.v[12] == id {
-                    hov = 1
-                }
-                if _ui_w.enabled[id] == 0 {
-                    br = 55
-                    bg = 65
-                    bb = 81
-                } else if _ui_meta.v[13] == id {
-                    br = 22
-                    bg = 163
-                    bb = 74
-                } else if hov == 1 {
-                    br = 59
-                    bg = 130
-                    bb = 246
-                }
-                _fill_rect(ww, wh, wx, wy, wd, ht, br, bg, bb)
-                if hov == 1 {
-                    _draw_border(ww, wh, wx, wy, wd, ht, 255, 255, 255)
-                    _draw_border(ww, wh, wx + 1, wy + 1, wd - 2, ht - 2, 191, 219, 254)
-                } else {
-                    _draw_border(ww, wh, wx, wy, wd, ht, 147, 197, 253)
-                }
-                _draw_text_from_arena(ww, wh, wx + 12, wy + 11, _ui_w.text_off[id], _ui_w.text_len[id], 0, 255, 255, 255)
+                prs = 0
+                if _ui_meta.v[13] == id { prs = 1 }
+                ui_render.draw_button(ww, wh, wx, wy, wd, ht, _ui_w.enabled[id], prs, hov, tp, tl)
             }
             if k == 6 {
-                # Input box
-                _fill_rect(ww, wh, wx, wy, wd, ht, 17, 21, 28)
-                if foc == 1 {
-                    _draw_border(ww, wh, wx, wy, wd, ht, 96, 165, 250)
-                } else if _ui_meta.v[12] == id {
-                    _draw_border(ww, wh, wx, wy, wd, ht, 147, 197, 253)
-                } else {
-                    _draw_border(ww, wh, wx, wy, wd, ht, 75, 85, 99)
-                }
-                if _ui_w.val_len[id] > 0 {
-                    _draw_text_from_arena(ww, wh, wx + 10, wy + 10, _ui_w.val_off[id], _ui_w.val_len[id], 1, 243, 244, 246)
-                } else {
-                    _draw_text_from_arena(ww, wh, wx + 10, wy + 10, _ui_w.text_off[id], _ui_w.text_len[id], 0, 120, 130, 148)
-                }
-                if foc == 1 {
-                    # Visible typing cursor bar at exact cursor position (mid-text editing!)
-                    cur_x = wx + 10 + _ui_w.cursor[id] * 11
-                    if cur_x < wx + wd - 6 {
-                        _fill_rect(ww, wh, cur_x, wy + 8, 2, 18, 96, 165, 250)
-                    }
-                }
+                ui_render.draw_input(ww, wh, wx, wy, wd, ht, foc, hov, tp, tl, vp, vl, _ui_w.cursor[id])
             }
             if k == 7 {
-                # Checkbox
-                if _ui_meta.v[12] == id {
-                    _fill_rect(ww, wh, wx, wy, wd, ht, 43, 50, 66)
-                }
-                _fill_rect(ww, wh, wx + 2, wy + 4, 20, 20, 17, 21, 28)
-                if _ui_meta.v[12] == id {
-                    _draw_border(ww, wh, wx + 2, wy + 4, 20, 20, 255, 255, 255)
-                } else {
-                    _draw_border(ww, wh, wx + 2, wy + 4, 20, 20, 96, 165, 250)
-                }
-                if _ui_w.checked[id] == 1 {
-                    _fill_rect(ww, wh, wx + 6, wy + 8, 12, 12, 34, 197, 94)
-                }
-                _draw_text_from_arena(ww, wh, wx + 32, wy + 7, _ui_w.text_off[id], _ui_w.text_len[id], 0, 229, 231, 235)
+                ui_render.draw_checkbox(ww, wh, wx, wy, wd, ht, _ui_w.checked[id], hov, tp, tl)
             }
             if k == 8 {
-                # List: dark frame + 28px selectable rows
-                _fill_rect(ww, wh, wx, wy, wd, ht, 17, 21, 28)
-                if _ui_meta.v[12] == id or foc == 1 {
-                    _draw_border(ww, wh, wx, wy, wd, ht, 96, 165, 250)
-                } else {
-                    _draw_border(ww, wh, wx, wy, wd, ht, 75, 85, 99)
-                }
+                act = 0
+                if hov == 1 or foc == 1 { act = 1 }
+                ui_render.draw_list_frame(ww, wh, wx, wy, wd, ht, act)
                 tot_items = _ui_list_meta.v[0]
                 sel = _ui_w.checked[id]
                 row_idx = 0
@@ -1256,13 +1052,9 @@ fn render_xrgb() -> i64 {
                     if _ui_list_items.list_id[li] == id {
                         ry = wy + 4 + row_idx * 28
                         if ry + 26 <= wy + ht {
-                            if row_idx == sel {
-                                _fill_rect(ww, wh, wx + 4, ry, wd - 8, 26, 29, 78, 216)
-                                _draw_text_from_arena(ww, wh, wx + 12, ry + 6, _ui_list_items.text_off[li], _ui_list_items.text_len[li], 0, 255, 255, 255)
-                            } else {
-                                _fill_rect(ww, wh, wx + 4, ry, wd - 8, 26, 26, 31, 42)
-                                _draw_text_from_arena(ww, wh, wx + 12, ry + 6, _ui_list_items.text_off[li], _ui_list_items.text_len[li], 0, 209, 213, 219)
-                            }
+                            is_sel = 0
+                            if row_idx == sel { is_sel = 1 }
+                            ui_render.draw_list_row(ww, wh, wx, ry, wd, is_sel, tbase + _ui_list_items.text_off[li], _ui_list_items.text_len[li])
                         }
                         row_idx = row_idx + 1
                     }
@@ -1272,63 +1064,12 @@ fn render_xrgb() -> i64 {
     }
     # Pass 3: Client-side titlebar controls (Linux Wayland CSD only — Windows draws native titlebar!)
     if _ui_meta.v[11] != 2 {
-        htb = _ui_meta.v[14]
-        # Minimize [_] at [ww - 104, 6, 28, 24]
-        if htb == 1 {
-            _fill_rect(ww, wh, ww - 104, 6, 28, 24, 71, 85, 105)
-            _draw_border(ww, wh, ww - 104, 6, 28, 24, 255, 255, 255)
-        } else {
-            _fill_rect(ww, wh, ww - 104, 6, 28, 24, 51, 65, 85)
-            _draw_border(ww, wh, ww - 104, 6, 28, 24, 100, 116, 139)
-        }
-        _draw_char(ww, wh, ww - 95, 11, 95, 241, 245, 249)
-        # Maximize [+] at [ww - 70, 6, 28, 24]
-        if wayland.is_maximized() == 1 {
-            _fill_rect(ww, wh, ww - 70, 6, 28, 24, 37, 99, 235)
-        } else if htb == 2 {
-            _fill_rect(ww, wh, ww - 70, 6, 28, 24, 71, 85, 105)
-        } else {
-            _fill_rect(ww, wh, ww - 70, 6, 28, 24, 51, 65, 85)
-        }
-        if htb == 2 {
-            _draw_border(ww, wh, ww - 70, 6, 28, 24, 255, 255, 255)
-        } else {
-            _draw_border(ww, wh, ww - 70, 6, 28, 24, 100, 116, 139)
-        }
-        _draw_char(ww, wh, ww - 61, 11, 43, 241, 245, 249)
-        # Close [X] at [ww - 36, 6, 30, 24]
-        if htb == 3 {
-            _fill_rect(ww, wh, ww - 36, 6, 30, 24, 239, 68, 68)
-            _draw_border(ww, wh, ww - 36, 6, 30, 24, 255, 255, 255)
-        } else {
-            _fill_rect(ww, wh, ww - 36, 6, 30, 24, 220, 38, 38)
-            _draw_border(ww, wh, ww - 36, 6, 30, 24, 248, 113, 113)
-        }
-        _draw_char(ww, wh, ww - 26, 11, 88, 255, 255, 255)
+        ui_render.draw_titlebar(ww, wh, _ui_meta.v[14], wayland.is_maximized())
     }
     # Pass 4: Active Modal Dialog overlay (topmost layer!)
     dlg = _ui_meta.v[15]
     if dlg >= 0 and _ui_w.visible[dlg] == 1 {
-        dx = _ui_w.x[dlg]
-        dy = _ui_w.y[dlg]
-        dw = _ui_w.w[dlg]
-        dh = _ui_w.h[dlg]
-        # Shadow + modal card (#1E293B) + bright blue 2px border
-        _fill_rect(ww, wh, dx + 6, dy + 6, dw, dh, 8, 10, 14)
-        _fill_rect(ww, wh, dx, dy, dw, dh, 30, 41, 59)
-        _fill_rect(ww, wh, dx, dy, dw, 34, 15, 23, 42)
-        _draw_border(ww, wh, dx, dy, dw, dh, 96, 165, 250)
-        _draw_border(ww, wh, dx + 1, dy + 1, dw - 2, dh - 2, 59, 130, 246)
-        # Title & message
-        _draw_text_from_arena(ww, wh, dx + 14, dy + 10, _ui_w.text_off[dlg], _ui_w.text_len[dlg], 0, 248, 250, 252)
-        _draw_text_from_arena(ww, wh, dx + 14, dy + 54, _ui_w.val_off[dlg], _ui_w.val_len[dlg], 1, 203, 213, 225)
-        # OK button at [dx + dw - 96, dy + dh - 44, 80, 30]
-        ok_x = dx + dw - 96
-        ok_y = dy + dh - 44
-        _fill_rect(ww, wh, ok_x, ok_y, 80, 30, 37, 99, 235)
-        _draw_border(ww, wh, ok_x, ok_y, 80, 30, 191, 219, 254)
-        _draw_char(ww, wh, ok_x + 28, ok_y + 8, 79, 255, 255, 255)
-        _draw_char(ww, wh, ok_x + 40, ok_y + 8, 75, 255, 255, 255)
+        ui_render.draw_dialog(ww, wh, _ui_w.x[dlg], _ui_w.y[dlg], _ui_w.w[dlg], _ui_w.h[dlg], tbase + _ui_w.text_off[dlg], _ui_w.text_len[dlg], vbase + _ui_w.val_off[dlg], _ui_w.val_len[dlg])
     }
     return ww * wh * 4
 }
@@ -1338,21 +1079,12 @@ fn render_xrgb() -> i64 {
 fn xrgb_pixel(x: i64, y: i64) -> i64 {
     ww = _ui_meta.v[1]
     if ww > 800 { ww = 800 }
-    off = (y * ww + x) * 4
-    if off < 0 or off + 2 >= 1920000 {
-        return 0
-    }
-    b = _ui_xrgb[off]
-    g = _ui_xrgb[off + 1]
-    r = _ui_xrgb[off + 2]
-    return (r << 16) | (g << 8) | b
+    return ui_render.xrgb_pixel(ww, x, y)
 }
 
 @target(linux) @no_alloc
 fn _push_frame_to_shm(shm_fd: i64, fb_bytes: i64) -> i64 {
-    fb_sl = _ui_xrgb[0..fb_bytes]
-    fb_ptr = sys.slice_ptr(fb_sl)
-    return sys.pwrite64(shm_fd, fb_ptr, fb_bytes, 0)
+    return sys.pwrite64(shm_fd, ui_render.xrgb_ptr(), fb_bytes, 0)
 }
 
 /// Native Win32 window bridge stub (returns -1 when running on non-Win32 targets or when unimplemented by backend).
@@ -1376,9 +1108,7 @@ fn open(title: []u8) -> i64 {
     if win_rc > 0 {
         _ui_meta.v[11] = 2
         fb_bytes = render_xrgb()
-        fb_sl = _ui_xrgb[0..fb_bytes]
-        fb_ptr = sys.slice_ptr(fb_sl)
-        __sys_ui_present(1, fb_ptr, 0)
+        __sys_ui_present(1, ui_render.xrgb_ptr(), 0)
         return 0
     }
     fb_bytes = render_xrgb()
@@ -1453,9 +1183,7 @@ fn is_open() -> i64 {
 fn redraw() -> i64 {
     if _ui_meta.v[11] == 2 {
         fb_bytes = render_xrgb()
-        fb_sl = _ui_xrgb[0..fb_bytes]
-        fb_ptr = sys.slice_ptr(fb_sl)
-        __sys_ui_present(1, fb_ptr, 0)
+        __sys_ui_present(1, ui_render.xrgb_ptr(), 0)
         return 1
     }
     if _ui_meta.v[11] == 0 or wayland.is_closed() == 1 {

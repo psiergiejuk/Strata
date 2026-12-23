@@ -1,0 +1,1297 @@
+//! std.tensor_nn — Packed f32/bf16/fp16 engine, checkpoints, Conv2D, NN layers, Transformer & autograd.
+//! Internal split backing `std.tensor` (use `import std.tensor` for nominal types & full API).
+
+import std.arena
+import std.atomic
+import std.sys
+import std.tensor_core
+
+const T_HDR_BYTES = 112
+const T_MAGIC = 6072245709357191217
+const T_MAGIC_F32 = 6072245709357191218
+const T_MAGIC_BF16 = 6072245709357191219
+const T_MAGIC_FP16 = 6072245709357191220
+const CKPT_MAGIC = 0x3130575441525453
+const T_OFF_MAGIC = 0
+const T_OFF_NDIM = 8
+const T_OFF_NUMEL = 16
+const T_OFF_DATA = 24
+const T_OFF_GRAD = 32
+const T_OFF_REQ = 40
+const T_OFF_S0 = 48
+const T_OFF_S1 = 56
+const T_OFF_S2 = 64
+const T_OFF_S3 = 72
+const T_OFF_ST0 = 80
+const T_OFF_ST1 = 88
+const T_OFF_ST2 = 96
+const T_OFF_ST3 = 104
+const TAPE_STRIDE = 48
+const MAX_TAPE = 4096
+const MAX_PARAMS = 512
+const OP_ADD = 1
+const OP_SUB = 2
+const OP_MUL = 3
+const OP_MATMUL = 4
+const OP_RELU = 5
+const OP_SUM = 6
+const OP_MEAN = 7
+const OP_SOFTMAX_CE = 8
+const OP_ADD_BIAS = 9
+const OP_EXP = 10
+const OP_LOG = 11
+const OP_TANH = 12
+const OP_MSE = 13
+const OP_LINEAR_RELU = 14
+const OP_F32_MATMUL = 20
+const OP_F32_ADD_BIAS = 21
+const OP_F32_LINEAR_RELU = 22
+const OP_F32_SOFTMAX_CE = 23
+const EW_ADD = 0
+const EW_SUB = 1
+const EW_MUL = 2
+const EW_DIV = 3
+const EW_RELU = 4
+const EW_RELU_BWD = 5
+const EW_SCALE = 6
+const EW_AXPY = 7
+const EW_ZERO = 8
+const EW_EXP = 9
+
+buf _ln_job[56]
+buf _t_pbuf[512]
+buf _ckpt_hdr[64]
+
+# ---- Packed f32 Tensor Engine (AVX-512 16-lane, 8x48 GEMM, 2x bandwidth vs f64) ----
+
+fn _alloc_aligned_f32_uninit(count: i64) -> i64 {
+    if count <= 0 { return 0 }
+    bytes = count * 4 + 64
+    raw = tensor_core._arena_alloc_fast(bytes)
+    if raw == 0 { return 0 }
+    rem = raw & 63
+    p = raw
+    if rem != 0 { p = raw + (64 - rem) }
+    return p
+}
+
+fn _alloc_aligned_f32(count: i64) -> i64 {
+    p = _alloc_aligned_f32_uninit(count)
+    if p == 0 { return 0 }
+    _z = tensor_core._ewise_f32(EW_ZERO, p, 0, 0, count)
+    return p
+}
+
+fn _make_f32_tensor(r: i64, c: i64, zero_init: i64) -> i64 {
+    num = r * c
+    hdr = tensor_core._arena_alloc_fast(T_HDR_BYTES)
+    if hdr == 0 { return 0 }
+    dp = 0
+    if zero_init != 0 { dp = _alloc_aligned_f32(num) } else { dp = _alloc_aligned_f32_uninit(num) }
+    tensor_core._wr(hdr, T_OFF_MAGIC, T_MAGIC_F32)
+    tensor_core._wr(hdr, T_OFF_NDIM, 2)
+    tensor_core._wr(hdr, T_OFF_NUMEL, num)
+    tensor_core._wr(hdr, T_OFF_DATA, dp)
+    tensor_core._wr(hdr, T_OFF_GRAD, 0)
+    tensor_core._wr(hdr, T_OFF_REQ, 0)
+    tensor_core._wr(hdr, T_OFF_S0, r)
+    tensor_core._wr(hdr, T_OFF_S1, c)
+    tensor_core._wr(hdr, T_OFF_S2, 1)
+    tensor_core._wr(hdr, T_OFF_S3, 1)
+    tensor_core._wr(hdr, T_OFF_ST0, c)
+    tensor_core._wr(hdr, T_OFF_ST1, 1)
+    tensor_core._wr(hdr, T_OFF_ST2, 1)
+    tensor_core._wr(hdr, T_OFF_ST3, 1)
+    return hdr
+}
+
+fn is_f32(t: i64) -> i64 {
+    if tensor_core._rd(t, T_OFF_MAGIC) == T_MAGIC_F32 { return 1 }
+    return 0
+}
+
+fn zeros_f32_2d(r: i64, c: i64) -> i64 { return _make_f32_tensor(r, c, 1) }
+fn empty_f32_2d(r: i64, c: i64) -> i64 { return _make_f32_tensor(r, c, 0) }
+
+fn full_f32_2d(r: i64, c: i64, val: f64) -> i64 {
+    t = empty_f32_2d(r, c)
+    dp = tensor_core._rd(t, T_OFF_DATA)
+    n = r * c
+    vb = f64_bits(val)
+    for i in 0..n { _z = tensor_core._st32(dp, i, vb) }
+    return t
+}
+
+fn from_f64_to_f32(t: i64) -> i64 {
+    out = empty_f32_2d(tensor_core._rd(t, T_OFF_S0), tensor_core._rd(t, T_OFF_S1))
+    tensor_core._to32(tensor_core._rd(out, T_OFF_DATA), tensor_core._rd(t, T_OFF_DATA), tensor_core._rd(t, T_OFF_NUMEL))
+    return out
+}
+
+fn to_f64(t_f32: i64) -> i64 {
+    out = tensor_core.empty_2d(tensor_core._rd(t_f32, T_OFF_S0), tensor_core._rd(t_f32, T_OFF_S1))
+    tensor_core._to64(tensor_core._rd(out, T_OFF_DATA), tensor_core._rd(t_f32, T_OFF_DATA), tensor_core._rd(t_f32, T_OFF_NUMEL))
+    return out
+}
+
+fn get_f32(t: i64, idx: i64) -> f64 {
+    return tensor_core._ld32(tensor_core._rd(t, T_OFF_DATA), idx)
+}
+
+fn set_f32(t: i64, idx: i64, val: f64) -> i64 {
+    return tensor_core._st32(tensor_core._rd(t, T_OFF_DATA), idx, f64_bits(val))
+}
+
+fn get2_f32(t: i64, r: i64, c: i64) -> f64 {
+    return tensor_core._ld32(tensor_core._rd(t, T_OFF_DATA), r * tensor_core._rd(t, T_OFF_ST0) + c * tensor_core._rd(t, T_OFF_ST1))
+}
+
+fn set2_f32(t: i64, r: i64, c: i64, val: f64) -> i64 {
+    return tensor_core._st32(tensor_core._rd(t, T_OFF_DATA), r * tensor_core._rd(t, T_OFF_ST0) + c * tensor_core._rd(t, T_OFF_ST1), f64_bits(val))
+}
+
+fn _ensure_grad_f32(t: i64) -> i64 {
+    gp = tensor_core._rd(t, T_OFF_GRAD)
+    if gp != 0 { return gp }
+    gp = _alloc_aligned_f32(tensor_core._rd(t, T_OFF_NUMEL))
+    tensor_core._wr(t, T_OFF_GRAD, gp)
+    return gp
+}
+
+fn set_requires_grad_f32(t: i64, flag: i64) -> i64 {
+    if flag != 0 {
+        tensor_core._wr(t, T_OFF_REQ, 1)
+        _ensure_grad_f32(t)
+        tensor_core._register_param(t)
+    } else {
+        tensor_core._wr(t, T_OFF_REQ, 0)
+    }
+    return t
+}
+
+fn get_grad_f32(t: i64, idx: i64) -> f64 {
+    gp = tensor_core._rd(t, T_OFF_GRAD)
+    if gp == 0 { return 0.0 }
+    return tensor_core._ld32(gp, idx)
+}
+
+fn get_grad2_f32(t: i64, r: i64, c: i64) -> f64 {
+    gp = tensor_core._rd(t, T_OFF_GRAD)
+    if gp == 0 { return 0.0 }
+    return tensor_core._ld32(gp, r * tensor_core._rd(t, T_OFF_S1) + c)
+}
+
+fn transpose_copy_f32_raw(dst: i64, src: i64, rows: i64, cols: i64) -> i64 {
+    for r in 0..rows {
+        for c in 0..cols {
+            v = tensor_core._ld32(src, r * cols + c)
+            _z = tensor_core._st32(dst, c * rows + r, f64_bits(v))
+        }
+    }
+    return 0
+}
+
+fn transpose_f32_2d(t: i64) -> i64 {
+    r = tensor_core._rd(t, T_OFF_S0)
+    c = tensor_core._rd(t, T_OFF_S1)
+    out = empty_f32_2d(c, r)
+    transpose_copy_f32_raw(tensor_core._rd(out, T_OFF_DATA), tensor_core._rd(t, T_OFF_DATA), r, c)
+    return out
+}
+
+fn dot_f32(a: i64, b: i64) -> f64 {
+    n = tensor_core._rd(a, T_OFF_NUMEL)
+    if n != tensor_core._rd(b, T_OFF_NUMEL) { return 0.0 }
+    ap = tensor_core._rd(a, T_OFF_DATA)
+    bp = tensor_core._rd(b, T_OFF_DATA)
+    if tensor_core._ctx_get(72) != 0 {
+        return __f32_dot_avx512(ap, bp, n)
+    }
+    if tensor_core._ctx_get(64) != 0 {
+        return __f32_dot_avx2(ap, bp, n)
+    }
+    acc = 0.0
+    for i in 0..n {
+        acc = acc + tensor_core._ld32(ap, i) * tensor_core._ld32(bp, i)
+    }
+    return acc
+}
+
+fn gemm_f32_raw(c_ptr: i64, a_ptr: i64, b_ptr: i64, m: i64, n: i64, k: i64, mode: i64, trans_a: i64) -> i64 {
+    a_rs = k * 4
+    a_ks = 4
+    if trans_a != 0 {
+        a_rs = 4
+        a_ks = m * 4
+    }
+    pk0 = tensor_core._pk0_ptr()
+    pk1 = tensor_core._pk1_ptr()
+    nth = tensor_core._ctx_get(24)
+    work = m * n * k
+    if nth >= 2 and m >= 16 and work >= 8000000 {
+        mid = ((m / 2) + 7) & -8
+        if mid >= m { mid = m / 2 }
+        j0 = tensor_core._j0_ptr()
+        j1 = tensor_core._j1_ptr()
+        tensor_core._fill_job(j0, c_ptr, a_ptr, b_ptr, 0, mid, n, k, a_rs, a_ks, mode, pk0)
+        tensor_core._fill_job(j1, c_ptr, a_ptr, b_ptr, mid, m, n, k, a_rs, a_ks, mode, pk1)
+        th = thread_spawn(_gemm_f32_exec, j1)
+        tensor_core._gemm_f32_exec(j0)
+        thread_join(th)
+        return 0
+    }
+    ja = tensor_core._ja_ptr()
+    tensor_core._fill_job(ja, c_ptr, a_ptr, b_ptr, 0, m, n, k, a_rs, a_ks, mode, pk0)
+    tensor_core._gemm_f32_exec(ja)
+    return 0
+}
+
+fn matmul_f32_into(out: i64, a: i64, b: i64) -> i64 {
+    m = tensor_core._rd(a, T_OFF_S0)
+    k = tensor_core._rd(a, T_OFF_S1)
+    n = tensor_core._rd(b, T_OFF_S1)
+    gemm_f32_raw(tensor_core._rd(out, T_OFF_DATA), tensor_core._rd(a, T_OFF_DATA), tensor_core._rd(b, T_OFF_DATA), m, n, k, 0, 0)
+    return out
+}
+
+fn matmul_f32(a: i64, b: i64) -> i64 {
+    m = tensor_core._rd(a, T_OFF_S0)
+    k = tensor_core._rd(a, T_OFF_S1)
+    n = tensor_core._rd(b, T_OFF_S1)
+    if k != tensor_core._rd(b, T_OFF_S0) { return 0 }
+    out = empty_f32_2d(m, n)
+    gemm_f32_raw(tensor_core._rd(out, T_OFF_DATA), tensor_core._rd(a, T_OFF_DATA), tensor_core._rd(b, T_OFF_DATA), m, n, k, 0, 0)
+    if tensor_core._rd(a, T_OFF_REQ) != 0 or tensor_core._rd(b, T_OFF_REQ) != 0 {
+        tensor_core._wr(out, T_OFF_REQ, 1)
+        tensor_core._tape_push(OP_F32_MATMUL, out, a, b, 0, 0)
+    }
+    return out
+}
+
+fn add_f32(a: i64, b: i64) -> i64 {
+    out = empty_f32_2d(tensor_core._rd(a, T_OFF_S0), tensor_core._rd(a, T_OFF_S1))
+    _z = tensor_core._ewise_f32(EW_ADD, tensor_core._rd(out, T_OFF_DATA), tensor_core._rd(a, T_OFF_DATA), tensor_core._rd(b, T_OFF_DATA), tensor_core._rd(a, T_OFF_NUMEL))
+    return out
+}
+
+fn sub_f32(a: i64, b: i64) -> i64 {
+    out = empty_f32_2d(tensor_core._rd(a, T_OFF_S0), tensor_core._rd(a, T_OFF_S1))
+    _z = tensor_core._ewise_f32(EW_SUB, tensor_core._rd(out, T_OFF_DATA), tensor_core._rd(a, T_OFF_DATA), tensor_core._rd(b, T_OFF_DATA), tensor_core._rd(a, T_OFF_NUMEL))
+    return out
+}
+
+fn mul_f32(a: i64, b: i64) -> i64 {
+    out = empty_f32_2d(tensor_core._rd(a, T_OFF_S0), tensor_core._rd(a, T_OFF_S1))
+    _z = tensor_core._ewise_f32(EW_MUL, tensor_core._rd(out, T_OFF_DATA), tensor_core._rd(a, T_OFF_DATA), tensor_core._rd(b, T_OFF_DATA), tensor_core._rd(a, T_OFF_NUMEL))
+    return out
+}
+
+fn relu_f32(a: i64) -> i64 {
+    out = empty_f32_2d(tensor_core._rd(a, T_OFF_S0), tensor_core._rd(a, T_OFF_S1))
+    _z = tensor_core._ewise_f32(EW_RELU, tensor_core._rd(out, T_OFF_DATA), tensor_core._rd(a, T_OFF_DATA), 0, tensor_core._rd(a, T_OFF_NUMEL))
+    return out
+}
+
+fn exp_f32(a: i64) -> i64 {
+    out = empty_f32_2d(tensor_core._rd(a, T_OFF_S0), tensor_core._rd(a, T_OFF_S1))
+    _z = tensor_core._ewise_f32(EW_EXP, tensor_core._rd(out, T_OFF_DATA), tensor_core._rd(a, T_OFF_DATA), 0, tensor_core._rd(a, T_OFF_NUMEL))
+    return out
+}
+
+fn scale_f32(a: i64, s: f64) -> i64 {
+    out = empty_f32_2d(tensor_core._rd(a, T_OFF_S0), tensor_core._rd(a, T_OFF_S1))
+    _z = tensor_core._ewise_f32(EW_SCALE, tensor_core._rd(out, T_OFF_DATA), tensor_core._rd(a, T_OFF_DATA), f64_bits(s), tensor_core._rd(a, T_OFF_NUMEL))
+    return out
+}
+
+fn add_bias_f32(x: i64, b: i64) -> i64 {
+    m = tensor_core._rd(x, T_OFF_S0)
+    n = tensor_core._rd(x, T_OFF_S1)
+    out = empty_f32_2d(m, n)
+    xp = tensor_core._rd(x, T_OFF_DATA)
+    bp = tensor_core._rd(b, T_OFF_DATA)
+    op = tensor_core._rd(out, T_OFF_DATA)
+    for r in 0..m {
+        _z = tensor_core._ewise_f32(EW_ADD, op + r * n * 4, xp + r * n * 4, bp, n)
+    }
+    if tensor_core._rd(x, T_OFF_REQ) != 0 or tensor_core._rd(b, T_OFF_REQ) != 0 {
+        tensor_core._wr(out, T_OFF_REQ, 1)
+        tensor_core._tape_push(OP_F32_ADD_BIAS, out, x, b, 0, 0)
+    }
+    return out
+}
+
+fn linear_relu_f32(x: i64, w: i64, b: i64) -> i64 {
+    m = tensor_core._rd(x, T_OFF_S0)
+    k = tensor_core._rd(x, T_OFF_S1)
+    n = tensor_core._rd(w, T_OFF_S1)
+    out = empty_f32_2d(m, n)
+    op = tensor_core._rd(out, T_OFF_DATA)
+    gemm_f32_raw(op, tensor_core._rd(x, T_OFF_DATA), tensor_core._rd(w, T_OFF_DATA), m, n, k, 0, 0)
+    if b != 0 {
+        bp = tensor_core._rd(b, T_OFF_DATA)
+        for r in 0..m {
+            _z = tensor_core._ewise_f32(EW_ADD, op + r * n * 4, op + r * n * 4, bp, n)
+        }
+    }
+    _z = tensor_core._ewise_f32(EW_RELU, op, op, 0, m * n)
+    if tensor_core._rd(x, T_OFF_REQ) != 0 or tensor_core._rd(w, T_OFF_REQ) != 0 or (b != 0 and tensor_core._rd(b, T_OFF_REQ) != 0) {
+        tensor_core._wr(out, T_OFF_REQ, 1)
+        tensor_core._tape_push(OP_F32_LINEAR_RELU, out, x, w, b, 0)
+    }
+    return out
+}
+
+fn softmax_ce_loss_f32(logits: i64, target: i64) -> i64 {
+    m = tensor_core._rd(logits, T_OFF_S0)
+    c = tensor_core._rd(logits, T_OFF_S1)
+    probs = empty_f32_2d(m, c)
+    lp = tensor_core._rd(logits, T_OFF_DATA)
+    tp = tensor_core._rd(target, T_OFF_DATA)
+    pp = tensor_core._rd(probs, T_OFF_DATA)
+    mean_loss = 0.0
+    if tensor_core._ctx_get(72) != 0 {
+        mean_loss = __f32_softmax_ce(lp, tp, pp, m, c)
+    } else if tensor_core._ctx_get(64) != 0 {
+        mean_loss = __f32_softmax_ce_avx2(lp, tp, pp, m, c)
+    } else {
+        for r in 0..m {
+            rl = lp + r * c * 4
+            rp = pp + r * c * 4
+            mx = tensor_core._ld32(rl, 0)
+            for j in 1..c {
+                v = tensor_core._ld32(rl, j)
+                if v > mx { mx = v }
+            }
+            for j in 0..c {
+                _z = tensor_core._st32(rp, j, f64_bits(tensor_core._ld32(rl, j) - mx))
+            }
+        }
+        _z = tensor_core._ewise_f32(EW_EXP, pp, pp, 0, m * c)
+        total_loss = 0.0
+        for r in 0..m {
+            rp = pp + r * c * 4
+            rt = tp + r * c * 4
+            ss = 0.0
+            for j in 0..c { ss = ss + tensor_core._ld32(rp, j) }
+            inv_s = 1.0 / ss
+            for j in 0..c {
+                pj = tensor_core._ld32(rp, j) * inv_s
+                _z = tensor_core._st32(rp, j, f64_bits(pj))
+                y = tensor_core._ld32(rt, j)
+                if y > 0.0 {
+                    if pj < 1.0e-7 { pj = 1.0e-7 }
+                    total_loss = total_loss - y * tensor_core.m_log(pj)
+                }
+            }
+        }
+        mean_loss = total_loss / f64(m)
+    }
+    out = tensor_core.zeros_2d(1, 1)
+    tensor_core.set(out, 0, mean_loss)
+    if tensor_core._rd(logits, T_OFF_REQ) != 0 {
+        tensor_core._wr(out, T_OFF_REQ, 1)
+        tensor_core._tape_push(OP_F32_SOFTMAX_CE, out, logits, target, probs, 0)
+    }
+    return out
+}
+
+fn sgd_step_f32(param: i64, lr: f64) -> i64 {
+    gp = tensor_core._rd(param, T_OFF_GRAD)
+    if gp == 0 { return 0 }
+    dp = tensor_core._rd(param, T_OFF_DATA)
+    n = tensor_core._rd(param, T_OFF_NUMEL)
+    neg_lr = tensor_core._f64_neg(lr)
+    _z = tensor_core._ewise_f32(EW_AXPY, dp, gp, f64_bits(neg_lr), n)
+    return 0
+}
+
+# ---- Round 50: Packed bf16 / fp16 Storage + Weight I/O + NN Layers + Transformer ----
+
+fn _rd_u16(ptr: i64, idx: i64) -> i64 {
+    addr = ptr + idx * 2
+    base = addr & -8
+    sh = (addr & 7) * 8
+    return (__mem_ld64(base) >> sh) & 0xFFFF
+}
+
+fn _wr_u16(ptr: i64, idx: i64, val: i64) -> i64 {
+    addr = ptr + idx * 2
+    base = addr & -8
+    sh = (addr & 7) * 8
+    mask = 0xFFFF << sh
+    cur = __mem_ld64(base)
+    nxt = (cur & (0 - 1 - mask)) | ((val & 0xFFFF) << sh)
+    return __mem_st64(base, nxt)
+}
+
+fn _rd_u32(ptr: i64, idx: i64) -> i64 {
+    addr = ptr + idx * 4
+    base = addr & -8
+    sh = (addr & 7) * 8
+    return (__mem_ld64(base) >> sh) & 0xFFFFFFFF
+}
+
+fn _wr_u32(ptr: i64, idx: i64, val: i64) -> i64 {
+    addr = ptr + idx * 4
+    base = addr & -8
+    sh = (addr & 7) * 8
+    mask = 0xFFFFFFFF << sh
+    cur = __mem_ld64(base)
+    nxt = (cur & (0 - 1 - mask)) | ((val & 0xFFFFFFFF) << sh)
+    return __mem_st64(base, nxt)
+}
+
+# Single-site wrappers for R50 AVX-512 builtins (emit code ONCE in .text, clean fallbacks)
+fn _to_bf16_raw(dst: i64, src: i64, n: i64) -> i64 {
+    if tensor_core._ctx_get(72) != 0 {
+        return __f32_to_bf16(dst, src, n)
+    }
+    for i in 0..n {
+        bits = _rd_u32(src, i)
+        bias = 0x7FFF + ((bits >> 16) & 1)
+        _z = _wr_u16(dst, i, (bits + bias) >> 16)
+    }
+    return 0
+}
+
+fn _from_bf16_raw(dst: i64, src: i64, n: i64) -> i64 {
+    if tensor_core._ctx_get(72) != 0 {
+        return __bf16_to_f32(dst, src, n)
+    }
+    for i in 0..n {
+        _z = _wr_u32(dst, i, _rd_u16(src, i) << 16)
+    }
+    return 0
+}
+
+fn _to_fp16_raw(dst: i64, src: i64, n: i64) -> i64 {
+    if tensor_core._ctx_get(72) != 0 {
+        return __f32_to_fp16(dst, src, n)
+    }
+    # Minimal IEEE-754 binary32 -> binary16 fallback (round-to-nearest-away)
+    for i in 0..n {
+        b = _rd_u32(src, i)
+        s = (b >> 16) & 0x8000
+        e = ((b >> 23) & 0xFF) - 112
+        m = b & 0x7FFFFF
+        if e <= 0 {
+            _z = _wr_u16(dst, i, s)
+        } else if e >= 31 {
+            _z = _wr_u16(dst, i, s | 0x7C00)
+        } else {
+            _z = _wr_u16(dst, i, s | (e << 10) | ((m + 0x1000) >> 13))
+        }
+    }
+    return 0
+}
+
+fn _from_fp16_raw(dst: i64, src: i64, n: i64) -> i64 {
+    if tensor_core._ctx_get(72) != 0 {
+        return __fp16_to_f32(dst, src, n)
+    }
+    for i in 0..n {
+        h = _rd_u16(src, i)
+        s = (h & 0x8000) << 16
+        e = (h >> 10) & 0x1F
+        m = h & 0x3FF
+        if e == 0 {
+            _z = _wr_u32(dst, i, s)
+        } else if e == 31 {
+            _z = _wr_u32(dst, i, s | 0x7F800000 | (m << 13))
+        } else {
+            _z = _wr_u32(dst, i, s | ((e + 112) << 23) | (m << 13))
+        }
+    }
+    return 0
+}
+
+fn _layernorm_exec(job: i64) -> i64 {
+    if tensor_core._ctx_get(72) != 0 {
+        return __f32_layernorm(job)
+    }
+    if tensor_core._ctx_get(64) != 0 {
+        return __f32_layernorm_avx2(job)
+    }
+    dst = tensor_core._rd(job, 0)
+    src = tensor_core._rd(job, 8)
+    gam = tensor_core._rd(job, 16)
+    bet = tensor_core._rd(job, 24)
+    rows = tensor_core._rd(job, 32)
+    cols = tensor_core._rd(job, 40)
+    eps = f64_from_bits(tensor_core._rd(job, 48))
+    for r in 0..rows {
+        off = r * cols
+        mu = 0.0
+        for c in 0..cols { mu = mu + tensor_core._ld32(src, off + c) }
+        mu = mu / f64(cols)
+        vv = 0.0
+        for c in 0..cols {
+            d = tensor_core._ld32(src, off + c) - mu
+            vv = vv + d * d
+        }
+        rstd = 1.0 / f64_sqrt(vv / f64(cols) + eps)
+        for c in 0..cols {
+            y = (tensor_core._ld32(src, off + c) - mu) * rstd
+            if gam != 0 { y = y * tensor_core._ld32(gam, c) }
+            if bet != 0 { y = y + tensor_core._ld32(bet, c) }
+            _z = tensor_core._st32(dst, off + c, f64_bits(y))
+        }
+    }
+    return 0
+}
+
+fn _softmax_rows_exec(dst: i64, src: i64, rows: i64, cols: i64, causal: i64) -> i64 {
+    if tensor_core._ctx_get(72) != 0 {
+        return __f32_softmax_rows(dst, src, rows, cols, causal)
+    }
+    if tensor_core._ctx_get(64) != 0 {
+        return __f32_softmax_rows_avx2(dst, src, rows, cols, causal)
+    }
+    for r in 0..rows {
+        off = r * cols
+        lim = cols
+        if causal != 0 and r + 1 < cols { lim = r + 1 }
+        mx = tensor_core._ld32(src, off)
+        for c in 1..lim {
+            v = tensor_core._ld32(src, off + c)
+            if v > mx { mx = v }
+        }
+        ss = 0.0
+        for c in 0..lim {
+            e = tensor_core.m_exp(tensor_core._ld32(src, off + c) - mx)
+            _z = tensor_core._st32(dst, off + c, f64_bits(e))
+            ss = ss + e
+        }
+        inv_s = 1.0 / ss
+        for c in 0..lim {
+            _z = tensor_core._st32(dst, off + c, f64_bits(tensor_core._ld32(dst, off + c) * inv_s))
+        }
+        for c in lim..cols {
+            _z = tensor_core._st32(dst, off + c, 0)
+        }
+    }
+    return 0
+}
+
+fn _gelu_f32_exec(dst: i64, src: i64, n: i64) -> i64 {
+    if tensor_core._ctx_get(72) != 0 {
+        return __f32_gelu(dst, src, n)
+    }
+    if tensor_core._ctx_get(64) != 0 {
+        return __f32_gelu_avx2(dst, src, n)
+    }
+    c_k = 0.7978845608028654
+    for i in 0..n {
+        x = tensor_core._ld32(src, i)
+        u = c_k * (x + 0.044715 * x * x * x)
+        y = 0.5 * x * (1.0 + tensor_core.m_tanh(u))
+        _z = tensor_core._st32(dst, i, f64_bits(y))
+    }
+    return 0
+}
+
+fn _alloc_aligned_bytes_uninit(bytes: i64) -> i64 {
+    if bytes <= 0 { return 0 }
+    raw = tensor_core._arena_alloc_fast(bytes + 64)
+    if raw == 0 { return 0 }
+    rem = raw & 63
+    if rem != 0 { return raw + (64 - rem) }
+    return raw
+}
+
+fn _make_packed16_like(src: i64, magic: i64) -> i64 {
+    num = tensor_core._rd(src, T_OFF_NUMEL)
+    hdr = tensor_core._arena_alloc_fast(T_HDR_BYTES)
+    if hdr == 0 { return 0 }
+    dp = _alloc_aligned_bytes_uninit(num * 2 + 8)
+    tensor_core._wr(hdr, T_OFF_MAGIC, magic)
+    tensor_core._wr(hdr, T_OFF_NDIM, tensor_core._rd(src, T_OFF_NDIM))
+    tensor_core._wr(hdr, T_OFF_NUMEL, num)
+    tensor_core._wr(hdr, T_OFF_DATA, dp)
+    tensor_core._wr(hdr, T_OFF_GRAD, 0)
+    tensor_core._wr(hdr, T_OFF_REQ, 0)
+    tensor_core._wr(hdr, T_OFF_S0, tensor_core._rd(src, T_OFF_S0))
+    tensor_core._wr(hdr, T_OFF_S1, tensor_core._rd(src, T_OFF_S1))
+    tensor_core._wr(hdr, T_OFF_S2, tensor_core._rd(src, T_OFF_S2))
+    tensor_core._wr(hdr, T_OFF_S3, tensor_core._rd(src, T_OFF_S3))
+    tensor_core._wr(hdr, T_OFF_ST0, tensor_core._rd(src, T_OFF_ST0))
+    tensor_core._wr(hdr, T_OFF_ST1, tensor_core._rd(src, T_OFF_ST1))
+    tensor_core._wr(hdr, T_OFF_ST2, tensor_core._rd(src, T_OFF_ST2))
+    tensor_core._wr(hdr, T_OFF_ST3, tensor_core._rd(src, T_OFF_ST3))
+    return hdr
+}
+
+fn _make_f32_like(src: i64) -> i64 {
+    num = tensor_core._rd(src, T_OFF_NUMEL)
+    hdr = tensor_core._arena_alloc_fast(T_HDR_BYTES)
+    if hdr == 0 { return 0 }
+    dp = _alloc_aligned_f32_uninit(num)
+    tensor_core._wr(hdr, T_OFF_MAGIC, T_MAGIC_F32)
+    tensor_core._wr(hdr, T_OFF_NDIM, tensor_core._rd(src, T_OFF_NDIM))
+    tensor_core._wr(hdr, T_OFF_NUMEL, num)
+    tensor_core._wr(hdr, T_OFF_DATA, dp)
+    tensor_core._wr(hdr, T_OFF_GRAD, 0)
+    tensor_core._wr(hdr, T_OFF_REQ, 0)
+    tensor_core._wr(hdr, T_OFF_S0, tensor_core._rd(src, T_OFF_S0))
+    tensor_core._wr(hdr, T_OFF_S1, tensor_core._rd(src, T_OFF_S1))
+    tensor_core._wr(hdr, T_OFF_S2, tensor_core._rd(src, T_OFF_S2))
+    tensor_core._wr(hdr, T_OFF_S3, tensor_core._rd(src, T_OFF_S3))
+    tensor_core._wr(hdr, T_OFF_ST0, tensor_core._rd(src, T_OFF_ST0))
+    tensor_core._wr(hdr, T_OFF_ST1, tensor_core._rd(src, T_OFF_ST1))
+    tensor_core._wr(hdr, T_OFF_ST2, tensor_core._rd(src, T_OFF_ST2))
+    tensor_core._wr(hdr, T_OFF_ST3, tensor_core._rd(src, T_OFF_ST3))
+    return hdr
+}
+
+fn is_bf16(t: i64) -> i64 {
+    if tensor_core._rd(t, T_OFF_MAGIC) == T_MAGIC_BF16 { return 1 }
+    return 0
+}
+
+fn is_fp16(t: i64) -> i64 {
+    if tensor_core._rd(t, T_OFF_MAGIC) == T_MAGIC_FP16 { return 1 }
+    return 0
+}
+
+fn elem_bytes(t: i64) -> i64 {
+    mg = tensor_core._rd(t, T_OFF_MAGIC)
+    if mg == T_MAGIC { return 8 }
+    if mg == T_MAGIC_F32 { return 4 }
+    if mg == T_MAGIC_BF16 or mg == T_MAGIC_FP16 { return 2 }
+    return 0
+}
+
+fn storage_bytes(t: i64) -> i64 {
+    return tensor_core._rd(t, T_OFF_NUMEL) * elem_bytes(t)
+}
+
+fn to_bf16(t_f32: i64) -> i64 {
+    out = _make_packed16_like(t_f32, T_MAGIC_BF16)
+    _to_bf16_raw(tensor_core._rd(out, T_OFF_DATA), tensor_core._rd(t_f32, T_OFF_DATA), tensor_core._rd(t_f32, T_OFF_NUMEL))
+    return out
+}
+
+fn bf16_to_f32(t_bf16: i64) -> i64 {
+    out = _make_f32_like(t_bf16)
+    _from_bf16_raw(tensor_core._rd(out, T_OFF_DATA), tensor_core._rd(t_bf16, T_OFF_DATA), tensor_core._rd(t_bf16, T_OFF_NUMEL))
+    return out
+}
+
+fn to_fp16(t_f32: i64) -> i64 {
+    out = _make_packed16_like(t_f32, T_MAGIC_FP16)
+    _to_fp16_raw(tensor_core._rd(out, T_OFF_DATA), tensor_core._rd(t_f32, T_OFF_DATA), tensor_core._rd(t_f32, T_OFF_NUMEL))
+    return out
+}
+
+fn fp16_to_f32(t_fp16: i64) -> i64 {
+    out = _make_f32_like(t_fp16)
+    _from_fp16_raw(tensor_core._rd(out, T_OFF_DATA), tensor_core._rd(t_fp16, T_OFF_DATA), tensor_core._rd(t_fp16, T_OFF_NUMEL))
+    return out
+}
+
+# ---- Binary Weight / Checkpoint Serialization ("STRATW01" + 64-bit FNV-1a checksum) ----
+
+fn _t_cstr(p: []u8) -> i64 {
+    n = p.len
+    if n > 511 { n = 511 }
+    for i in 0..n { _t_pbuf[i] = p[i] }
+    _t_pbuf[n] = 0
+    sl = _t_pbuf[0..512]
+    return sys.slice_ptr(sl)
+}
+
+@target(linux)
+fn _write_all(fd: i64, ptr: i64, n: i64) -> i64 {
+    done = 0
+    loop done < n {
+        w = sys.write(fd, ptr + done, n - done)
+        if w <= 0 { return -1 }
+        done = done + w
+    }
+    return 0
+}
+@target(linux)
+fn _read_all_exact(fd: i64, ptr: i64, n: i64) -> i64 {
+    done = 0
+    loop done < n {
+        r = sys.read(fd, ptr + done, n - done)
+        if r <= 0 { return -1 }
+        done = done + r
+    }
+    return 0
+}
+
+fn _fnv1a_update(h: i64, ptr: i64, nbytes: i64) -> i64 {
+    words = nbytes / 8
+    rem = nbytes & 7
+    acc = h
+    for i in 0..words {
+        acc = (acc ^ __mem_ld64(ptr + i * 8)) * 1099511628211
+    }
+    if rem > 0 {
+        mask = (1 << (rem * 8)) - 1
+        acc = (acc ^ (__mem_ld64(ptr + words * 8) & mask)) * 1099511628211
+    }
+    return acc
+}
+
+@target(windows)
+fn save_checkpoint(path: []u8, arr_ptr: i64, count: i64) -> i64 = -1
+@target(windows)
+fn load_checkpoint(path: []u8, out_arr_ptr: i64, max_count: i64) -> i64 = -1
+@target(linux)
+fn save_checkpoint(path: []u8, arr_ptr: i64, count: i64) -> i64 {
+    if count <= 0 { return -1 }
+    # O_WRONLY (1) | O_CREAT (64) | O_TRUNC (512) = 577, mode 0644 = 420
+    fd = sys.open(_t_cstr(path), 577, 420)
+    if fd < 0 { return -1 }
+    hdr_sl = _ckpt_hdr[0..64]
+    hdr = sys.slice_ptr(hdr_sl)
+    tensor_core._wr(hdr, 0, CKPT_MAGIC)
+    tensor_core._wr(hdr, 8, 1)
+    tensor_core._wr(hdr, 16, count)
+    if _write_all(fd, hdr, 24) != 0 {
+        sys.close(fd)
+        return -1
+    }
+    ck = 0xCBF29CE484222325
+    for i in 0..count {
+        t = tensor_core._rd(arr_ptr, i * 8)
+        nb = storage_bytes(t)
+        if nb <= 0 {
+            sys.close(fd)
+            return -1
+        }
+        tensor_core._wr(hdr, 0, tensor_core._rd(t, T_OFF_MAGIC))
+        tensor_core._wr(hdr, 8, tensor_core._rd(t, T_OFF_NDIM))
+        tensor_core._wr(hdr, 16, tensor_core._rd(t, T_OFF_NUMEL))
+        tensor_core._wr(hdr, 24, tensor_core._rd(t, T_OFF_S0))
+        tensor_core._wr(hdr, 32, tensor_core._rd(t, T_OFF_S1))
+        tensor_core._wr(hdr, 40, tensor_core._rd(t, T_OFF_S2))
+        tensor_core._wr(hdr, 48, tensor_core._rd(t, T_OFF_S3))
+        tensor_core._wr(hdr, 56, nb)
+        if _write_all(fd, hdr, 64) != 0 {
+            sys.close(fd)
+            return -1
+        }
+        ck = _fnv1a_update(ck, hdr, 64)
+        dp = tensor_core._rd(t, T_OFF_DATA)
+        if _write_all(fd, dp, nb) != 0 {
+            sys.close(fd)
+            return -1
+        }
+        ck = _fnv1a_update(ck, dp, nb)
+    }
+    tensor_core._wr(hdr, 0, ck)
+    rc = _write_all(fd, hdr, 8)
+    sys.close(fd)
+    return rc
+}
+
+@target(linux)
+fn load_checkpoint(path: []u8, out_arr_ptr: i64, max_count: i64) -> i64 {
+    fd = sys.open(_t_cstr(path), 0, 0)
+    if fd < 0 { return -1 }
+    hdr_sl = _ckpt_hdr[0..64]
+    hdr = sys.slice_ptr(hdr_sl)
+    if _read_all_exact(fd, hdr, 24) != 0 {
+        sys.close(fd)
+        return -1
+    }
+    if tensor_core._rd(hdr, 0) != CKPT_MAGIC or tensor_core._rd(hdr, 8) != 1 {
+        sys.close(fd)
+        return -1
+    }
+    count = tensor_core._rd(hdr, 16)
+    if count <= 0 or count > max_count {
+        sys.close(fd)
+        return -1
+    }
+    ck = 0xCBF29CE484222325
+    for i in 0..count {
+        if _read_all_exact(fd, hdr, 64) != 0 {
+            sys.close(fd)
+            return -1
+        }
+        ck = _fnv1a_update(ck, hdr, 64)
+        mg = tensor_core._rd(hdr, 0)
+        nd = tensor_core._rd(hdr, 8)
+        num = tensor_core._rd(hdr, 16)
+        d0 = tensor_core._rd(hdr, 24)
+        d1 = tensor_core._rd(hdr, 32)
+        d2 = tensor_core._rd(hdr, 40)
+        d3 = tensor_core._rd(hdr, 48)
+        nb = tensor_core._rd(hdr, 56)
+        eb = 0
+        if mg == T_MAGIC { eb = 8 }
+        else if mg == T_MAGIC_F32 { eb = 4 }
+        else if mg == T_MAGIC_BF16 or mg == T_MAGIC_FP16 { eb = 2 }
+        if eb == 0 or num <= 0 or nb != num * eb {
+            sys.close(fd)
+            return -1
+        }
+        th = tensor_core._arena_alloc_fast(T_HDR_BYTES)
+        dp = _alloc_aligned_bytes_uninit(nb + 8)
+        if th == 0 or dp == 0 {
+            sys.close(fd)
+            return -1
+        }
+        if _read_all_exact(fd, dp, nb) != 0 {
+            sys.close(fd)
+            return -1
+        }
+        ck = _fnv1a_update(ck, dp, nb)
+        tensor_core._wr(th, T_OFF_MAGIC, mg)
+        tensor_core._wr(th, T_OFF_NDIM, nd)
+        tensor_core._wr(th, T_OFF_NUMEL, num)
+        tensor_core._wr(th, T_OFF_DATA, dp)
+        tensor_core._wr(th, T_OFF_GRAD, 0)
+        tensor_core._wr(th, T_OFF_REQ, 0)
+        tensor_core._wr(th, T_OFF_S0, d0)
+        tensor_core._wr(th, T_OFF_S1, d1)
+        tensor_core._wr(th, T_OFF_S2, d2)
+        tensor_core._wr(th, T_OFF_S3, d3)
+        st3 = 1
+        st2 = d3
+        st1 = d2 * d3
+        st0 = d1 * d2 * d3
+        if nd == 1 { st0 = 1 }
+        if nd == 2 { st0 = d1; st1 = 1 }
+        tensor_core._wr(th, T_OFF_ST0, st0)
+        tensor_core._wr(th, T_OFF_ST1, st1)
+        tensor_core._wr(th, T_OFF_ST2, st2)
+        tensor_core._wr(th, T_OFF_ST3, st3)
+        _z = tensor_core._wr(out_arr_ptr, i * 8, th)
+    }
+    if _read_all_exact(fd, hdr, 8) != 0 {
+        sys.close(fd)
+        return -1
+    }
+    sys.close(fd)
+    if tensor_core._rd(hdr, 0) != ck { return -2 }
+    return count
+}
+
+fn save_tensor(t: i64, path: []u8) -> i64 {
+    slot = tensor_core._arena_alloc_fast(8)
+    _z = tensor_core._wr(slot, 0, t)
+    return save_checkpoint(path, slot, 1)
+}
+
+fn load_tensor(path: []u8) -> i64 {
+    slot = tensor_core._arena_alloc_fast(8)
+    rc = load_checkpoint(path, slot, 1)
+    if rc != 1 { return 0 }
+    return tensor_core._rd(slot, 0)
+}
+
+# ---- 4D f32 Tensor Helpers (NCHW layout for Conv2D) ----
+
+fn _make_f32_4d(d0: i64, d1: i64, d2: i64, d3: i64, zero_init: i64) -> i64 {
+    num = d0 * d1 * d2 * d3
+    hdr = tensor_core._arena_alloc_fast(T_HDR_BYTES)
+    if hdr == 0 { return 0 }
+    dp = 0
+    if zero_init != 0 { dp = _alloc_aligned_f32(num) } else { dp = _alloc_aligned_f32_uninit(num) }
+    tensor_core._wr(hdr, T_OFF_MAGIC, T_MAGIC_F32)
+    tensor_core._wr(hdr, T_OFF_NDIM, 4)
+    tensor_core._wr(hdr, T_OFF_NUMEL, num)
+    tensor_core._wr(hdr, T_OFF_DATA, dp)
+    tensor_core._wr(hdr, T_OFF_GRAD, 0)
+    tensor_core._wr(hdr, T_OFF_REQ, 0)
+    tensor_core._wr(hdr, T_OFF_S0, d0)
+    tensor_core._wr(hdr, T_OFF_S1, d1)
+    tensor_core._wr(hdr, T_OFF_S2, d2)
+    tensor_core._wr(hdr, T_OFF_S3, d3)
+    tensor_core._wr(hdr, T_OFF_ST0, d1 * d2 * d3)
+    tensor_core._wr(hdr, T_OFF_ST1, d2 * d3)
+    tensor_core._wr(hdr, T_OFF_ST2, d3)
+    tensor_core._wr(hdr, T_OFF_ST3, 1)
+    return hdr
+}
+
+fn zeros_f32_4d(n: i64, c: i64, h: i64, w: i64) -> i64 { return _make_f32_4d(n, c, h, w, 1) }
+fn empty_f32_4d(n: i64, c: i64, h: i64, w: i64) -> i64 { return _make_f32_4d(n, c, h, w, 0) }
+
+fn get4_f32(t: i64, n: i64, c: i64, h: i64, w: i64) -> f64 {
+    idx = n * tensor_core._rd(t, T_OFF_ST0) + c * tensor_core._rd(t, T_OFF_ST1) + h * tensor_core._rd(t, T_OFF_ST2) + w
+    return tensor_core._ld32(tensor_core._rd(t, T_OFF_DATA), idx)
+}
+
+fn set4_f32(t: i64, n: i64, c: i64, h: i64, w: i64, val: f64) -> i64 {
+    idx = n * tensor_core._rd(t, T_OFF_ST0) + c * tensor_core._rd(t, T_OFF_ST1) + h * tensor_core._rd(t, T_OFF_ST2) + w
+    return tensor_core._st32(tensor_core._rd(t, T_OFF_DATA), idx, f64_bits(val))
+}
+
+# ---- NN Layers (Conv2D via im2col + AVX-512 GEMM, LayerNorm, Dropout, Softmax, GELU) ----
+
+# Fast x86-64 span copy for f32 arrays (2 floats per 64-bit load/store; unaligned-safe)
+fn _copy_f32_span(dst: i64, src: i64, count: i64) -> i64 {
+    pairs = count / 2
+    for i in 0..pairs {
+        off = i * 8
+        _z = __mem_st64(dst + off, __mem_ld64(src + off))
+    }
+    if (count & 1) != 0 {
+        _z = _wr_u32(dst, count - 1, _rd_u32(src, count - 1))
+    }
+    return 0
+}
+
+/// Conv2D NCHW: x=[N, C_in, H, W], w=[C_out, C_in, KH, KW], b=[1, C_out] (or 0)
+fn conv2d_f32(x: i64, w: i64, b: i64, stride_sz: i64, pad: i64) -> i64 {
+    bn = tensor_core._rd(x, T_OFF_S0)
+    ci = tensor_core._rd(x, T_OFF_S1)
+    ih = tensor_core._rd(x, T_OFF_S2)
+    iw = tensor_core._rd(x, T_OFF_S3)
+    co = tensor_core._rd(w, T_OFF_S0)
+    kh = tensor_core._rd(w, T_OFF_S2)
+    kw = tensor_core._rd(w, T_OFF_S3)
+    oh = (ih + 2 * pad - kh) / stride_sz + 1
+    ow = (iw + 2 * pad - kw) / stride_sz + 1
+    kdim = ci * kh * kw
+    npix = oh * ow
+    out = empty_f32_4d(bn, co, oh, ow)
+    xp = tensor_core._rd(x, T_OFF_DATA)
+    wp = tensor_core._rd(w, T_OFF_DATA)
+    op = tensor_core._rd(out, T_OFF_DATA)
+    bp = 0
+    if b != 0 { bp = tensor_core._rd(b, T_OFF_DATA) }
+
+    mk = tensor_core.ctx_mark()
+    col_n = kdim * npix
+    col = _alloc_aligned_f32_uninit(col_n)
+    ones = 0
+    if bp != 0 {
+        ones = _alloc_aligned_f32_uninit(npix)
+        one_pair = 0x3F8000003F800000
+        hp = npix / 2
+        for i in 0..hp { _z = __mem_st64(ones + i * 8, one_pair) }
+        if (npix & 1) != 0 { _z = _wr_u32(ones, npix - 1, 0x3F800000) }
+    }
+    for n in 0..bn {
+        if pad > 0 {
+            _z = tensor_core._ewise_f32(EW_ZERO, col, col, 0, col_n)
+        }
+        x_base = xp + n * ci * ih * iw * 4
+        row = 0
+        for ic in 0..ci {
+            xc = x_base + ic * ih * iw * 4
+            for ky in 0..kh {
+                oy0 = 0
+                oy1 = oh
+                if stride_sz == 1 {
+                    if pad - ky > 0 { oy0 = pad - ky }
+                    lim_y = ih + pad - ky
+                    if lim_y < oy1 { oy1 = lim_y }
+                }
+                for kx in 0..kw {
+                    col_row = col + row * npix * 4
+                    if stride_sz == 1 {
+                        ox0 = 0
+                        ox1 = ow
+                        if pad - kx > 0 { ox0 = pad - kx }
+                        lim_x = iw + pad - kx
+                        if lim_x < ox1 { ox1 = lim_x }
+                        span = ox1 - ox0
+                        if span > 0 {
+                            for oy in oy0..oy1 {
+                                iy = oy - pad + ky
+                                ix = ox0 - pad + kx
+                                _copy_f32_span(col_row + (oy * ow + ox0) * 4, xc + (iy * iw + ix) * 4, span)
+                            }
+                        }
+                    } else {
+                        for oy in 0..oh {
+                            iy = oy * stride_sz - pad + ky
+                            if iy >= 0 and iy < ih {
+                                for ox in 0..ow {
+                                    ix = ox * stride_sz - pad + kx
+                                    if ix >= 0 and ix < iw {
+                                        _z = _wr_u32(col_row, oy * ow + ox, _rd_u32(xc, iy * iw + ix))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    row = row + 1
+                }
+            }
+        }
+        out_n = op + n * co * npix * 4
+        gemm_f32_raw(out_n, wp, col, co, npix, kdim, 0, 0)
+        if bp != 0 {
+            for oc in 0..co {
+                bv = tensor_core._ld32(bp, oc)
+                ob = out_n + oc * npix * 4
+                _z = tensor_core._ewise_f32(EW_AXPY, ob, ones, f64_bits(bv), npix)
+            }
+        }
+    }
+    tensor_core.ctx_reset(mk)
+    return out
+}
+
+fn layernorm_f32(x: i64, gamma: i64, beta: i64, eps: f64) -> i64 {
+    rows = tensor_core._rd(x, T_OFF_S0)
+    cols = tensor_core._rd(x, T_OFF_S1)
+    out = empty_f32_2d(rows, cols)
+    gp = 0
+    bp = 0
+    if gamma != 0 { gp = tensor_core._rd(gamma, T_OFF_DATA) }
+    if beta != 0 { bp = tensor_core._rd(beta, T_OFF_DATA) }
+    job_sl = _ln_job[0..56]
+    job = sys.slice_ptr(job_sl)
+    tensor_core._wr(job, 0, tensor_core._rd(out, T_OFF_DATA))
+    tensor_core._wr(job, 8, tensor_core._rd(x, T_OFF_DATA))
+    tensor_core._wr(job, 16, gp)
+    tensor_core._wr(job, 24, bp)
+    tensor_core._wr(job, 32, rows)
+    tensor_core._wr(job, 40, cols)
+    tensor_core._wr(job, 48, f64_bits(eps))
+    _layernorm_exec(job)
+    return out
+}
+
+fn dropout_f32(x: i64, p: f64, training: i64, seed: i64) -> i64 {
+    n = tensor_core._rd(x, T_OFF_NUMEL)
+    out = empty_f32_2d(tensor_core._rd(x, T_OFF_S0), tensor_core._rd(x, T_OFF_S1))
+    xp = tensor_core._rd(x, T_OFF_DATA)
+    op = tensor_core._rd(out, T_OFF_DATA)
+    if training == 0 or p <= 0.0 {
+        _z = tensor_core._ewise_f32(EW_SCALE, op, xp, f64_bits(1.0), n)
+        return out
+    }
+    keep = 1.0 - p
+    sc = 1.0 / keep
+    st = seed ^ 0x9E3779B97F4A7C15
+    if st == 0 { st = 0xD1B54A32D192ED03 }
+    for i in 0..n {
+        st = st ^ (st << 13)
+        st = st ^ ((st >> 7) & 0x01FFFFFFFFFFFFFF)
+        st = st ^ (st << 17)
+        # Uniform [0, 1) from top 53 bits
+        u = f64((st >> 11) & 0x1FFFFFFFFFFFFF) / 9007199254740992.0
+        if u < keep {
+            _z = tensor_core._st32(op, i, f64_bits(tensor_core._ld32(xp, i) * sc))
+        } else {
+            _z = tensor_core._st32(op, i, 0)
+        }
+    }
+    return out
+}
+
+fn softmax_f32(x: i64) -> i64 {
+    rows = tensor_core._rd(x, T_OFF_S0)
+    cols = tensor_core._rd(x, T_OFF_S1)
+    out = empty_f32_2d(rows, cols)
+    _softmax_rows_exec(tensor_core._rd(out, T_OFF_DATA), tensor_core._rd(x, T_OFF_DATA), rows, cols, 0)
+    return out
+}
+
+fn softmax_causal_f32(x: i64) -> i64 {
+    rows = tensor_core._rd(x, T_OFF_S0)
+    cols = tensor_core._rd(x, T_OFF_S1)
+    out = empty_f32_2d(rows, cols)
+    _softmax_rows_exec(tensor_core._rd(out, T_OFF_DATA), tensor_core._rd(x, T_OFF_DATA), rows, cols, 1)
+    return out
+}
+
+fn gelu_f32(x: i64) -> i64 {
+    out = empty_f32_2d(tensor_core._rd(x, T_OFF_S0), tensor_core._rd(x, T_OFF_S1))
+    _gelu_f32_exec(tensor_core._rd(out, T_OFF_DATA), tensor_core._rd(x, T_OFF_DATA), tensor_core._rd(x, T_OFF_NUMEL))
+    return out
+}
+
+fn linear_f32(x: i64, w: i64, b: i64) -> i64 {
+    m = tensor_core._rd(x, T_OFF_S0)
+    k = tensor_core._rd(x, T_OFF_S1)
+    n = tensor_core._rd(w, T_OFF_S1)
+    out = empty_f32_2d(m, n)
+    op = tensor_core._rd(out, T_OFF_DATA)
+    gemm_f32_raw(op, tensor_core._rd(x, T_OFF_DATA), tensor_core._rd(w, T_OFF_DATA), m, n, k, 0, 0)
+    if b != 0 {
+        bp = tensor_core._rd(b, T_OFF_DATA)
+        for r in 0..m {
+            _z = tensor_core._ewise_f32(EW_ADD, op + r * n * 4, op + r * n * 4, bp, n)
+        }
+    }
+    return out
+}
+
+# ---- Transformer Multi-Head Self-Attention & Pre-LN Block (f32 AVX-512) ----
+
+/// x: [S, D], wq/wk/wv/wo: [D, D] -> returns [S, D]
+fn multi_head_attention_f32(x: i64, wq: i64, wk: i64, wv: i64, wo: i64, n_heads: i64, causal: i64) -> i64 {
+    seq = tensor_core._rd(x, T_OFF_S0)
+    dim = tensor_core._rd(x, T_OFF_S1)
+    dh = dim / n_heads
+    inv_sqrt = 1.0 / f64_sqrt(f64(dh))
+
+    out = empty_f32_2d(seq, dim)
+    mk = tensor_core.ctx_mark()
+    qp = _alloc_aligned_f32_uninit(seq * dim)
+    kp = _alloc_aligned_f32_uninit(seq * dim)
+    vp = _alloc_aligned_f32_uninit(seq * dim)
+    cp = _alloc_aligned_f32_uninit(seq * dim)
+    gemm_f32_raw(qp, tensor_core._rd(x, T_OFF_DATA), tensor_core._rd(wq, T_OFF_DATA), seq, dim, dim, 0, 0)
+    gemm_f32_raw(kp, tensor_core._rd(x, T_OFF_DATA), tensor_core._rd(wk, T_OFF_DATA), seq, dim, dim, 0, 0)
+    gemm_f32_raw(vp, tensor_core._rd(x, T_OFF_DATA), tensor_core._rd(wv, T_OFF_DATA), seq, dim, dim, 0, 0)
+
+    qh = _alloc_aligned_f32_uninit(seq * dh)
+    kh_t = _alloc_aligned_f32_uninit(dh * seq)
+    vh = _alloc_aligned_f32_uninit(seq * dh)
+    sc = _alloc_aligned_f32_uninit(seq * seq)
+    ctx_h = _alloc_aligned_f32_uninit(seq * dh)
+
+    for h in 0..n_heads {
+        h_off = h * dh
+        for r in 0..seq {
+            rb = (r * dim + h_off) * 4
+            db = r * dh * 4
+            _copy_f32_span(qh + db, qp + rb, dh)
+            _copy_f32_span(vh + db, vp + rb, dh)
+            k_row = kp + rb
+            for j in 0..dh {
+                _z = _wr_u32(kh_t, j * seq + r, _rd_u32(k_row, j))
+            }
+        }
+        # scores = (Q_h @ K_h^T) / sqrt(d_h)
+        gemm_f32_raw(sc, qh, kh_t, seq, seq, dh, 0, 0)
+        _z = tensor_core._ewise_f32(EW_SCALE, sc, sc, f64_bits(inv_sqrt), seq * seq)
+        _softmax_rows_exec(sc, sc, seq, seq, causal)
+        # ctx_h = P_h @ V_h
+        gemm_f32_raw(ctx_h, sc, vh, seq, dh, seq, 0, 0)
+        for r in 0..seq {
+            _copy_f32_span(cp + (r * dim + h_off) * 4, ctx_h + r * dh * 4, dh)
+        }
+    }
+    gemm_f32_raw(tensor_core._rd(out, T_OFF_DATA), cp, tensor_core._rd(wo, T_OFF_DATA), seq, dim, dim, 0, 0)
+    tensor_core.ctx_reset(mk)
+    return out
+}
+
+/// Pre-LN Transformer Block:
+/// weights_ptr points to 12 i64 tensor handles:
+///   [0]=ln1_g, [1]=ln1_b, [2]=wq, [3]=wk, [4]=wv, [5]=wo,
+///   [6]=ln2_g, [7]=ln2_b, [8]=w1, [9]=b1, [10]=w2, [11]=b2
+fn transformer_block_f32(x: i64, weights_ptr: i64, n_heads: i64, causal: i64) -> i64 {
+    ln1_g = tensor_core._rd(weights_ptr, 0)
+    ln1_b = tensor_core._rd(weights_ptr, 8)
+    wq = tensor_core._rd(weights_ptr, 16)
+    wk = tensor_core._rd(weights_ptr, 24)
+    wv = tensor_core._rd(weights_ptr, 32)
+    wo = tensor_core._rd(weights_ptr, 40)
+    ln2_g = tensor_core._rd(weights_ptr, 48)
+    ln2_b = tensor_core._rd(weights_ptr, 56)
+    w1 = tensor_core._rd(weights_ptr, 64)
+    b1 = tensor_core._rd(weights_ptr, 72)
+    w2 = tensor_core._rd(weights_ptr, 80)
+    b2 = tensor_core._rd(weights_ptr, 88)
+
+    n1 = layernorm_f32(x, ln1_g, ln1_b, 1.0e-5)
+    attn = multi_head_attention_f32(n1, wq, wk, wv, wo, n_heads, causal)
+    x1 = add_f32(x, attn)
+    n2 = layernorm_f32(x1, ln2_g, ln2_b, 1.0e-5)
+    ff1 = gelu_f32(linear_f32(n2, w1, b1))
+    ff2 = linear_f32(ff1, w2, b2)
+    return add_f32(x1, ff2)
+}
+
+# ---- Reverse-Mode Autograd Dispatcher (f64 in tensor_core, f32 here) ----
+
+fn backward(loss: i64) -> i64 {
+    lg = tensor_core._ensure_grad(loss)
+    ln = tensor_core._rd(loss, T_OFF_NUMEL)
+    one_b = f64_bits(1.0)
+    for i in 0..ln { tensor_core._wr(lg, i * 8, one_b) }
+    tlen = tensor_core._ctx_get(16)
+    tbase = tensor_core._ctx_get(8)
+    idx = tlen - 1
+    loop idx >= 0 {
+        eb = tbase + idx * TAPE_STRIDE
+        op = tensor_core._rd(eb, 0)
+        out = tensor_core._rd(eb, 8)
+        a = tensor_core._rd(eb, 16)
+        b = tensor_core._rd(eb, 24)
+        c = tensor_core._rd(eb, 32)
+        go = tensor_core._rd(out, T_OFF_GRAD)
+        if go == 0 { idx = idx - 1; continue }
+        if op < 20 {
+            tensor_core.backward_f64_step(op, out, a, b, c, go)
+        } else {
+        if op == OP_F32_MATMUL {
+            m = tensor_core._rd(a, T_OFF_S0)
+            k = tensor_core._rd(a, T_OFF_S1)
+            n = tensor_core._rd(b, T_OFF_S1)
+            if tensor_core._rd(a, T_OFF_REQ) != 0 {
+                ga = _ensure_grad_f32(a)
+                mk = tensor_core.ctx_mark()
+                bt = _alloc_aligned_f32_uninit(n * k)
+                transpose_copy_f32_raw(bt, tensor_core._rd(b, T_OFF_DATA), k, n)
+                gemm_f32_raw(ga, go, bt, m, k, n, 1, 0)
+                tensor_core.ctx_reset(mk)
+            }
+            if tensor_core._rd(b, T_OFF_REQ) != 0 {
+                gb = _ensure_grad_f32(b)
+                gemm_f32_raw(gb, tensor_core._rd(a, T_OFF_DATA), go, k, n, m, 1, 1)
+            }
+        } else if op == OP_F32_ADD_BIAS {
+            m = tensor_core._rd(a, T_OFF_S0)
+            n = tensor_core._rd(a, T_OFF_S1)
+            if tensor_core._rd(a, T_OFF_REQ) != 0 {
+                ga = _ensure_grad_f32(a)
+                tensor_core._ewise_f32(EW_ADD, ga, ga, go, m * n)
+            }
+            if tensor_core._rd(b, T_OFF_REQ) != 0 {
+                gb = _ensure_grad_f32(b)
+                for r in 0..m {
+                    tensor_core._ewise_f32(EW_ADD, gb, gb, go + r * n * 4, n)
+                }
+            }
+        } else if op == OP_F32_LINEAR_RELU {
+            m = tensor_core._rd(a, T_OFF_S0)
+            k = tensor_core._rd(a, T_OFF_S1)
+            n = tensor_core._rd(b, T_OFF_S1)
+            mk = tensor_core.ctx_mark()
+            dz = _alloc_aligned_f32_uninit(m * n)
+            tensor_core._ewise_f32(EW_RELU_BWD, dz, tensor_core._rd(out, T_OFF_DATA), go, m * n)
+            if c != 0 and tensor_core._rd(c, T_OFF_REQ) != 0 {
+                gc = _ensure_grad_f32(c)
+                for r in 0..m {
+                    tensor_core._ewise_f32(EW_ADD, gc, gc, dz + r * n * 4, n)
+                }
+            }
+            if tensor_core._rd(a, T_OFF_REQ) != 0 {
+                ga = _ensure_grad_f32(a)
+                bt = _alloc_aligned_f32_uninit(n * k)
+                transpose_copy_f32_raw(bt, tensor_core._rd(b, T_OFF_DATA), k, n)
+                gemm_f32_raw(ga, dz, bt, m, k, n, 1, 0)
+            }
+            if tensor_core._rd(b, T_OFF_REQ) != 0 {
+                gb = _ensure_grad_f32(b)
+                gemm_f32_raw(gb, tensor_core._rd(a, T_OFF_DATA), dz, k, n, m, 1, 1)
+            }
+            tensor_core.ctx_reset(mk)
+        } else if op == OP_F32_SOFTMAX_CE {
+            m = tensor_core._rd(a, T_OFF_S0)
+            nc = tensor_core._rd(a, T_OFF_S1)
+            tot = m * nc
+            sc = f64_from_bits(tensor_core._rd(go, 0)) / f64(m)
+            if tensor_core._rd(a, T_OFF_REQ) != 0 {
+                ga = _ensure_grad_f32(a)
+                pp = tensor_core._rd(c, T_OFF_DATA)
+                tp = tensor_core._rd(b, T_OFF_DATA)
+                mk = tensor_core.ctx_mark()
+                diff = _alloc_aligned_f32_uninit(tot)
+                tensor_core._ewise_f32(EW_SUB, diff, pp, tp, tot)
+                tensor_core._ewise_f32(EW_AXPY, ga, diff, f64_bits(sc), tot)
+                tensor_core.ctx_reset(mk)
+            }
+        }
+        }
+        idx = idx - 1
+    }
+    return 0
+}
