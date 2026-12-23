@@ -17,6 +17,7 @@ You are working with **STRATA**, a layered native programming system (`Core 4 â†
 - Language tutorial (full guide): [docs/TUTORIAL.md](docs/TUTORIAL.md)
 - Procedural agent skill: [skills/strata/SKILL.md](skills/strata/SKILL.md)
 - System roadmap & boundaries: [docs/ROADMAP.md](docs/ROADMAP.md)
+- ESP32 support (Option B C99 / ESP-IDF / Arduino + troubleshooting/fixes): [docs/ESP32.md](docs/ESP32.md)
 - Verified runnable examples (all CI-checked): `examples/`
   - Telemetry / SIMD / `Result`: `examples/telemetry_engine.core`
   - Testing & mocking: `examples/testing_demo.core`

@@ -1,8 +1,8 @@
-.PHONY: test build android android-smoke run xray ir mutate bootstrap promote repl clean
+.PHONY: test build android android-smoke esp32 esp32-smoke run xray ir mutate bootstrap promote repl clean
 
 FILE ?= examples/exit42.core
 OUT  ?= build/$(basename $(notdir $(FILE)))
-BINS := strata stratac strata-exec strata-pack strata-doc strata-mutate strata-fetch strata-debug strata-pkg
+BINS := strata stratac strata-exec strata-pack strata-doc strata-mutate strata-fetch strata-debug strata-pkg strata-esp32
 STRATAC_PARTS := $(sort $(wildcard compiler/src/*.core))
 STRATAC_SRC   := build/stratac_all.core
 
@@ -36,10 +36,11 @@ bootstrap: $(STRATAC_SRC)
 	./build/stratac tools/strata_fetch.core build/strata-fetch.tmp && mv -f build/strata-fetch.tmp build/strata-fetch
 	./build/stratac tools/strata_pkg.core build/strata-pkg.tmp && mv -f build/strata-pkg.tmp build/strata-pkg
 	./build/stratac tools/strata_debug.core build/strata-debug.tmp && mv -f build/strata-debug.tmp build/strata-debug
+	./build/stratac tools/strata_esp32.core build/strata-esp32.tmp && mv -f build/strata-esp32.tmp build/strata-esp32
 	./build/stratac tools/strata_cli.core build/strata.tmp && mv -f build/strata.tmp build/strata
 	./build/stratac tools/strata_lsp.core build/strata-lsp.tmp && mv -f build/strata-lsp.tmp build/strata-lsp
 	./build/stratac tools/strata_mcp.core build/strata-mcp.tmp && mv -f build/strata-mcp.tmp build/strata-mcp
-	@echo "Bootstrapped zero-Python native toolchain: build/strata, build/stratac, build/strata-exec, build/strata-pack, build/strata-doc, build/strata-mutate, build/strata-fetch, build/strata-pkg, build/strata-debug (+ adapters: strata-lsp, strata-mcp)"
+	@echo "Bootstrapped zero-Python native toolchain: build/strata, build/stratac, build/strata-exec, build/strata-pack, build/strata-doc, build/strata-mutate, build/strata-fetch, build/strata-pkg, build/strata-debug, build/strata-esp32 (+ adapters: strata-lsp, strata-mcp)"
 
 # Promote verified build/ binaries into the official checked-in bin/ toolchain directory.
 # Guarded: bin/ is frozen between releases so a broken commit never overwrites the known-good seed.
@@ -68,6 +69,12 @@ android:
 
 android-smoke:
 	./scripts/android_build.sh examples/hello.core build/hello-android-arm64.elf
+
+esp32:
+	./scripts/esp32_build.sh transpile $(FILE) $(OUT) $(CHIP)
+
+esp32-smoke:
+	./scripts/esp32_build.sh host-test examples/esp32/blink_sensor/app.core esp32c3
 
 run:
 	./strata run $(FILE)
