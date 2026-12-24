@@ -1,0 +1,353 @@
+//! STRATA CLI helper: `strata log` (`tail`, `stats`, `clear`) for `STR_LOG1` rings.
+//! Supports tag decoding, truncation indicator (`trunc`), and `--level=` / `--tag=` / `--grep=` filters.
+
+import std.atomic
+import std.sys
+import std.time
+import strata_common
+
+buf _lcli_tags[384]
+buf _lcli_tag_lens[16]
+buf _lcli_dec[24]
+buf _lcli_sz[8]
+
+@no_alloc
+fn _tags_ptr() -> i64 = sys.slice_ptr(_lcli_tags[0..384])
+
+@no_alloc
+fn _cstr_len(p: i64) -> i64 {
+    n = 0
+    loop strata_common.rd_u8(p + n) != 0 { n += 1 }
+    return n
+}
+
+@no_alloc
+fn _cstr_eq(p: i64, lit: []u8) -> i64 {
+    for i in 0..lit.len {
+        if strata_common.rd_u8(p + i) != lit[i] { return 0 }
+    }
+    if strata_common.rd_u8(p + lit.len) == 0 { return 1 }
+    return 0
+}
+
+@no_alloc
+fn _cstr_starts(p: i64, lit: []u8) -> i64 {
+    for i in 0..lit.len {
+        if strata_common.rd_u8(p + i) != lit[i] { return 0 }
+    }
+    return 1
+}
+
+@no_alloc
+fn _parse_level(p: i64) -> i64 {
+    if _cstr_eq(p, "debug") == 1 { return 0 }
+    if _cstr_eq(p, "info") == 1 { return 1 }
+    if _cstr_eq(p, "warn") == 1 { return 2 }
+    if _cstr_eq(p, "error") == 1 { return 3 }
+    return -1
+}
+
+@no_alloc
+fn _bytes_eq(a: i64, al: i64, b: i64, bl: i64) -> i64 {
+    if al != bl { return 0 }
+    for i in 0..al {
+        if strata_common.rd_u8(a + i) != strata_common.rd_u8(b + i) { return 0 }
+    }
+    return 1
+}
+
+@no_alloc
+fn _contains(hay: i64, hlen: i64, ned: i64, nlen: i64) -> i64 {
+    if nlen <= 0 { return 1 }
+    if nlen > hlen { return 0 }
+    lim = hlen - nlen + 1
+    for i in 0..lim {
+        ok = 1
+        for j in 0..nlen {
+            if strata_common.rd_u8(hay + i + j) != strata_common.rd_u8(ned + j) {
+                ok = 0
+                break
+            }
+        }
+        if ok == 1 { return 1 }
+    }
+    return 0
+}
+
+@no_alloc
+fn _puts(fd: i64, s: []u8) {
+    sys.write(fd, sys.slice_ptr(s), s.len)
+}
+
+@no_alloc
+fn _rd_u64(addr: i64) -> i64 = atomic.load(addr)
+
+@no_alloc
+fn _open_ring(path_p: i64, writable: i64, out_sz_ptr: i64) -> i64 {
+    flags = if writable == 1 { 2 } else { 0 }
+    fd = sys.open(path_p, flags, 0)
+    if fd < 0 {
+        _puts(2, "error: failed to open ring file\n")
+        return 0
+    }
+    fsz = sys.lseek(fd, 0, 2)
+    if fsz < 192 {
+        sys.close(fd)
+        _puts(2, "error: invalid ring file (too small)\n")
+        return 0
+    }
+    prot = if writable == 1 { 3 } else { 1 }
+    rbase = sys.mmap(0, fsz, prot, 1, fd, 0)
+    sys.close(fd)
+    if rbase < 0 and rbase > -4096 {
+        _puts(2, "error: mmap failed on ring file\n")
+        return 0
+    }
+    magic = 3550894020640265299
+    if atomic.load(rbase) != magic or atomic.load(rbase + 8) != 1 or atomic.load(rbase + 24) != 128 {
+        sys.munmap(rbase, fsz)
+        _puts(2, "error: invalid STR_LOG1 ring header\n")
+        return 0
+    }
+    rslots = atomic.load(rbase + 16)
+    if rslots < 1 or (rslots & (rslots - 1)) != 0 or (64 + rslots * 128) > fsz {
+        sys.munmap(rbase, fsz)
+        _puts(2, "error: corrupt ring slot count\n")
+        return 0
+    }
+    atomic.store(out_sz_ptr, fsz)
+    return rbase
+}
+
+@no_alloc
+fn _decode_slot(rp: i64, ml_out: i64, tl_out: i64, tr_out: i64) {
+    meta = atomic.load(rp + 32)
+    ml = meta & 255
+    tl = (meta >> 8) & 255
+    tr = (meta >> 16) & 1
+    if tl > 24 { tl = 24 }
+    if ml > 88 { ml = 88 }
+    if ml + tl > 88 { ml = 88 - tl }
+    atomic.store(ml_out, ml)
+    atomic.store(tl_out, tl)
+    atomic.store(tr_out, tr)
+}
+
+@no_alloc
+fn _emit_slot(base: i64, slot: i64, text_mode: i64, min_lvl: i64, tag_p: i64, tag_l: i64, grep_p: i64, grep_l: i64) {
+    rp = base + 64 + slot * 128
+    ts = atomic.load(rp)
+    lvl = atomic.load(rp + 8)
+    hv = atomic.load(rp + 16)
+    val = atomic.load(rp + 24)
+    if min_lvl >= 0 and lvl < min_lvl { return }
+    dp = sys.slice_ptr(_lcli_dec[0..24])
+    _decode_slot(rp, dp, dp + 8, dp + 16)
+    ml = atomic.load(dp)
+    tl = atomic.load(dp + 8)
+    trunc = atomic.load(dp + 16)
+    tp = rp + 40 + ml
+    if tag_l > 0 and _bytes_eq(tp, tl, tag_p, tag_l) == 0 { return }
+    if grep_l > 0 {
+        if _contains(rp + 40, ml, grep_p, grep_l) == 0 and _contains(tp, tl, grep_p, grep_l) == 0 {
+            return
+        }
+    }
+    strata_common.j_reset()
+    if text_mode == 1 {
+        if lvl == 0 { strata_common.j_str("[DEBUG] ") }
+        if lvl == 1 { strata_common.j_str("[INFO]  ") }
+        if lvl == 2 { strata_common.j_str("[WARN]  ") }
+        if lvl >= 3 { strata_common.j_str("[ERROR] ") }
+        if tl > 0 {
+            strata_common.j_ch(91)
+            for ti in 0..tl { strata_common.j_ch(strata_common.rd_u8(tp + ti)) }
+            strata_common.j_ch(93)
+            strata_common.j_ch(32)
+        }
+        for i in 0..ml { strata_common.j_ch(strata_common.rd_u8(rp + 40 + i)) }
+        if trunc == 1 { strata_common.j_str("...") }
+        if hv == 1 { strata_common.j_ch(61); strata_common.j_int(val) }
+        strata_common.j_ch(10)
+    } else {
+        strata_common.j_str("{\"ts_ms\":")
+        strata_common.j_int(ts)
+        strata_common.j_str(",\"level\":\"")
+        if lvl == 0 { strata_common.j_str("debug") }
+        if lvl == 1 { strata_common.j_str("info") }
+        if lvl == 2 { strata_common.j_str("warn") }
+        if lvl >= 3 { strata_common.j_str("error") }
+        strata_common.j_ch(34)
+        if tl > 0 {
+            strata_common.j_str(",\"tag\":\"")
+            for ti in 0..tl { strata_common.j_ch_escaped(strata_common.rd_u8(tp + ti)) }
+            strata_common.j_ch(34)
+        }
+        strata_common.j_str(",\"msg\":\"")
+        for i in 0..ml { strata_common.j_ch_escaped(strata_common.rd_u8(rp + 40 + i)) }
+        strata_common.j_ch(34)
+        if hv == 1 { strata_common.j_str(",\"val\":"); strata_common.j_int(val) }
+        if trunc == 1 { strata_common.j_str(",\"trunc\":true") }
+        strata_common.j_str("}\n")
+    }
+    strata_common.j_flush(1)
+}
+
+@no_alloc
+fn _run_stats(path_p: i64) -> i64 {
+    szp = sys.slice_ptr(_lcli_sz[0..8])
+    rbase = _open_ring(path_p, 0, szp)
+    if rbase == 0 { return 1 }
+    fsz = atomic.load(szp)
+    rslots = atomic.load(rbase + 16)
+    rmask = rslots - 1
+    wseq = atomic.load(rbase + 32)
+    cnt = wseq
+    start_seq = 0
+    if wseq > rslots { cnt = rslots; start_seq = wseq - rslots }
+    c_dbg = 0; c_inf = 0; c_wrn = 0; c_err = 0; c_tr = 0; tcnt = 0
+    dp = sys.slice_ptr(_lcli_dec[0..24])
+    i = 0
+    loop i < cnt {
+        rp = rbase + 64 + ((start_seq + i) & rmask) * 128
+        lvl = atomic.load(rp + 8)
+        if lvl == 0 { c_dbg += 1 }
+        if lvl == 1 { c_inf += 1 }
+        if lvl == 2 { c_wrn += 1 }
+        if lvl >= 3 { c_err += 1 }
+        _decode_slot(rp, dp, dp + 8, dp + 16)
+        ml = atomic.load(dp); tl = atomic.load(dp + 8)
+        if atomic.load(dp + 16) == 1 { c_tr += 1 }
+        if tl > 0 {
+            tp = rp + 40 + ml
+            seen = 0
+            for k in 0..tcnt {
+                if _bytes_eq(_tags_ptr() + k * 24, _lcli_tag_lens[k], tp, tl) == 1 { seen = 1 }
+            }
+            if seen == 0 and tcnt < 16 {
+                for j in 0..tl { strata_common.wr_u8(_tags_ptr() + tcnt * 24 + j, strata_common.rd_u8(tp + j)) }
+                _lcli_tag_lens[tcnt] = tl
+                tcnt += 1
+            }
+        }
+        i += 1
+    }
+    strata_common.j_reset()
+    strata_common.j_str("{\"slots\":"); strata_common.j_int(rslots)
+    strata_common.j_str(",\"slot_bytes\":128,\"write_seq\":"); strata_common.j_int(wseq)
+    strata_common.j_str(",\"retained\":"); strata_common.j_int(cnt)
+    strata_common.j_str(",\"truncated\":"); strata_common.j_int(c_tr)
+    strata_common.j_str(",\"levels\":{\"debug\":"); strata_common.j_int(c_dbg)
+    strata_common.j_str(",\"info\":"); strata_common.j_int(c_inf)
+    strata_common.j_str(",\"warn\":"); strata_common.j_int(c_wrn)
+    strata_common.j_str(",\"error\":"); strata_common.j_int(c_err)
+    strata_common.j_str("},\"tags\":[")
+    for k in 0..tcnt {
+        if k > 0 { strata_common.j_ch(44) }
+        strata_common.j_ch(34)
+        for j in 0.._lcli_tag_lens[k] { strata_common.j_ch_escaped(strata_common.rd_u8(_tags_ptr() + k * 24 + j)) }
+        strata_common.j_ch(34)
+    }
+    strata_common.j_str("]}\n")
+    strata_common.j_flush(1)
+    sys.munmap(rbase, fsz)
+    return 0
+}
+
+@no_alloc
+fn _run_clear(path_p: i64) -> i64 {
+    szp = sys.slice_ptr(_lcli_sz[0..8])
+    rbase = _open_ring(path_p, 1, szp)
+    if rbase == 0 { return 1 }
+    fsz = atomic.load(szp)
+    atomic.store(rbase + 32, 0)
+    atomic.fence()
+    sys.munmap(rbase, fsz)
+    return 0
+}
+
+pub fn run(argc: i64, argv_ptr: i64) -> i64 {
+    if argc < 4 {
+        _puts(2, "Usage: strata log <tail|stats|clear> [flags] <file.ring>\n")
+        return 2
+    }
+    sub = _rd_u64(argv_ptr + 2 * 8)
+    if _cstr_eq(sub, "stats") == 1 { return _run_stats(_rd_u64(argv_ptr + 3 * 8)) }
+    if _cstr_eq(sub, "clear") == 1 { return _run_clear(_rd_u64(argv_ptr + 3 * 8)) }
+    if _cstr_eq(sub, "tail") == 0 {
+        _puts(2, "Usage: strata log tail [--text] [--last=N] [--once] [--level=LVL] [--tag=TAG] [--grep=S] <file.ring>\n")
+        return 2
+    }
+    lt_text = 0; lt_once = 0; lt_last = -1; lt_lvl = -1
+    lt_tag_p = 0; lt_tag_l = 0; lt_grep_p = 0; lt_grep_l = 0; lt_path = 0
+    li = 3
+    loop li < argc {
+        ap = _rd_u64(argv_ptr + li * 8)
+        if _cstr_eq(ap, "--text") == 1 { lt_text = 1 }
+        else if _cstr_eq(ap, "--once") == 1 { lt_once = 1 }
+        else if _cstr_starts(ap, "--last=") == 1 {
+            lv = 0; ln = _cstr_len(ap)
+            for lj in 7..ln {
+                c = strata_common.rd_u8(ap + lj)
+                if c >= 48 and c <= 57 { lv = lv * 10 + (c - 48) }
+            }
+            lt_last = lv
+        } else if _cstr_starts(ap, "--level=") == 1 {
+            lt_lvl = _parse_level(ap + 8)
+            if lt_lvl < 0 { _puts(2, "error: invalid --level (expected debug|info|warn|error)\n"); return 2 }
+        } else if _cstr_starts(ap, "--tag=") == 1 {
+            lt_tag_p = ap + 6; lt_tag_l = _cstr_len(lt_tag_p)
+        } else if _cstr_starts(ap, "--grep=") == 1 {
+            lt_grep_p = ap + 7; lt_grep_l = _cstr_len(lt_grep_p)
+        } else if strata_common.rd_u8(ap) != 45 {
+            lt_path = ap
+        }
+        li += 1
+    }
+    if lt_path == 0 {
+        _puts(2, "error: strata log tail requires a .ring file path\n")
+        return 2
+    }
+    szp = sys.slice_ptr(_lcli_sz[0..8])
+    rbase = _open_ring(lt_path, 0, szp)
+    if rbase == 0 { return 1 }
+    fsz = atomic.load(szp)
+    rslots = atomic.load(rbase + 16)
+    rmask = rslots - 1
+    wseq = atomic.load(rbase + 32)
+    rseq = 0
+    if wseq > rslots { rseq = wseq - rslots }
+    if lt_last >= 0 {
+        want_r = wseq - lt_last
+        if want_r > rseq { rseq = want_r }
+        if rseq < 0 { rseq = 0 }
+    }
+    loop 1 == 1 {
+        wseq = atomic.load(rbase + 32)
+        if wseq - rseq > rslots {
+            dropped = (wseq - rseq) - rslots
+            strata_common.j_reset()
+            if lt_text == 1 {
+                strata_common.j_str("[WARN]  ring_dropped=")
+                strata_common.j_int(dropped)
+                strata_common.j_ch(10)
+            } else {
+                strata_common.j_str("{\"level\":\"warn\",\"msg\":\"ring_dropped\",\"val\":")
+                strata_common.j_int(dropped)
+                strata_common.j_str("}\n")
+            }
+            strata_common.j_flush(1)
+            rseq = wseq - rslots
+        }
+        loop rseq < wseq {
+            _emit_slot(rbase, rseq & rmask, lt_text, lt_lvl, lt_tag_p, lt_tag_l, lt_grep_p, lt_grep_l)
+            rseq += 1
+        }
+        if lt_once == 1 {
+            sys.munmap(rbase, fsz)
+            return 0
+        }
+        time.sleep_ms(5)
+    }
+    return 0
+}

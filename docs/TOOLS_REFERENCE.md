@@ -63,21 +63,33 @@ Mutates arithmetic/comparison/logical operators (`+↔-`, `*↔/`, `and↔or`, c
 | `--log-size=<sz>` | Ring size, e.g. `16k` \| `64k` (default `65536`) \| `256k` \| `1m` |
 | `--log-format=<fmt>` | `json` (default JSONL) \| `text` \| `syslog` (`<PRI>` + JSONL for `systemd-journald`) |
 
-### `strata log tail`
+### `strata log` (`tail` / `stats` / `clear`)
 ```bash
-strata log tail [--text] [--last=N] [--once] <file.ring>
+strata log tail [--text] [--last=N] [--once] [--level=LVL] [--tag=TAG] [--grep=S] <file.ring>
+strata log stats <file.ring>
+strata log clear <file.ring>
 ```
-| Flag | Behavior |
+| Flag / Subcommand | Behavior |
 | --- | --- |
-| `--text` | Human-readable `[INFO]  ...` lines instead of JSONL |
+| `--text` | Human-readable `[INFO]  [tag] ...` lines instead of JSONL |
 | `--last=N` | Start reading from the last `N` retained records |
 | `--once` | Dump currently retained records and exit (acts as ring dump) |
+| `--level=LVL` | Minimum level filter (`debug` \| `info` \| `warn` \| `error`) |
+| `--tag=TAG` | Exact tag filter (matches entries written with `*_tag` / `set_tag`) |
+| `--grep=S` | Substring filter across message and tag |
+| `stats <file.ring>` | JSON summary: `slots`, `write_seq`, `retained`, `truncated`, `levels`, `tags` |
+| `clear <file.ring>` | Atomically resets `write_seq` to `0` after validating `STR_LOG1` header |
 
 *(If the producer wraps around before the reader catches up, `strata log tail` emits a `ring_dropped` warning record.)*
 
-### `STR_LOG1` Ring Binary Layout
+### `STR_LOG1` Ring Binary Layout (backward-compatible)
 - **64-byte cache-line-aligned header:** `+0` magic `0x31474F4C5F525453` (`"STR_LOG1"`), `+8` version (`1`), `+16` `slot_count` (power of 2), `+24` `slot_size` (`128`), `+32` monotonic atomic `write_seq`, `+40..63` reserved (`0`).
-- **128-byte record:** `+0` `ts_ms`, `+8` `level` (`0=DEBUG, 1=INFO, 2=WARN, 3=ERROR, 4=OFF`), `+16` `has_val` (`0|1`), `+24` `val` (`i64`), `+32` `msg_len` (`0..88`), `+40` UTF-8 message payload (`88` B max).
+- **128-byte record:** `+0` `ts_ms`, `+8` `level` (`0=DEBUG, 1=INFO, 2=WARN, 3=ERROR, 4=OFF`), `+16` `has_val` (`0|1`), `+24` `val` (`i64`), `+32` `meta` (`bits 0..7 = msg_len`, `bits 8..15 = tag_len [0..24]`, `bit 16 = truncated`), `+40` UTF-8 payload (`88` B max: `msg` followed by `tag`). Legacy rings (`tag_len=0`, `truncated=0`) remain identical.
+
+### Rotation & Tag API (`std.log`)
+- File rotation: `set_rotation(max_bytes, keep)` (`1..16` archives: `app.log` → `app.log.1` → … → `app.log.<keep>`), `rotate_now()`, `rotations()`, `close()`.
+- Tags & filters: `set_tag(tag)`, `clear_tag()`, `debug_tag`..`error_tag`, `debug_tag_i64`..`error_tag_i64`, `allow_tag(tag)`, `mute_tag(tag)`, `reset_tag_filters()`.
+- Non-destructive `attach_ring`: preserves existing valid `STR_LOG1` ring size instead of calling `ftruncate` under a live producer, and emits a release fence (`atomic.fence()`) before advancing `write_seq`.
 
 ### Example
 ```bash

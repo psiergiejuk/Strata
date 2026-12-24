@@ -1,0 +1,43 @@
+//! Demo: `std.log` file rotation + structured tags + allow/mute filters + shared `STR_LOG1` ring.
+//! Build & run:
+//!   ./strata run examples/log_rotation_tags_demo.core
+//! Inspect ring with CLI:
+//!   ./strata log stats /tmp/strata_log_demo.ring
+//!   ./strata log tail --once --tag=auth /tmp/strata_log_demo.ring
+
+import std.file
+import std.log
+import std.sys
+
+log_path = "/tmp/strata_log_demo.log"
+ring_path = "/tmp/strata_log_demo.ring"
+sys.unlink(sys.slice_ptr(log_path))
+sys.unlink(sys.slice_ptr("/tmp/strata_log_demo.log.1"))
+sys.unlink(sys.slice_ptr("/tmp/strata_log_demo.log.2"))
+sys.unlink(sys.slice_ptr(ring_path))
+
+# 1) File sink with size-based rotation (max 180 bytes, keep 2 archives)
+_ = log._log_cfg_apply(sys.slice_ptr(log_path), log_path.len, 0, 4, 0, 0)
+_ = log.set_rotation(180, 2)
+_ = log.mute_tag("heartbeat")
+i = 0
+loop i < 8 {
+    _ = log.info_tag("heartbeat", "ignored")
+    _ = log.info_tag_i64("auth", "session_login_event", i)
+    i += 1
+}
+rots = log.rotations()
+has_r1 = file.can_read("/tmp/strata_log_demo.log.1")
+has_r2 = file.can_read("/tmp/strata_log_demo.log.2")
+_ = log.close()
+
+# 2) Shared STR_LOG1 ring with tags + truncation marker
+_ = log.reset_tag_filters()
+_ = log.attach_ring(ring_path, 16384)
+_ = log.info_tag("auth", "token issued")
+_ = log.warn_tag_i64("db", "slow_query_ms", 315)
+_ = log.error_tag("net", "connection reset while streaming a long payload exceeding eighty eight bytes in the ring buffer")
+_ = log.close()
+
+print("log_demo rotations={rots} r1={has_r1} r2={has_r2}")
+exit(0)

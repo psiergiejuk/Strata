@@ -288,7 +288,7 @@ check_e2e vars_complex.core  7
 
 echo "[14/22] strata test --all (99 files, X/Y tests passed, deduplicated union cov, 0 untested std, gui_test) + --full + @tag/@skip/--filter"
 COV_ALL_OUT="$(cd "$ROOT" && $CLEAN_ENV "$STRATA" test --coverage --all)"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "Summary: 99 passed, 0 failed (99 files, 265/265 tests passed, 3 skipped)"
+printf '%s\n' "$COV_ALL_OUT" | grep -q "Summary: 99 passed, 0 failed (99 files, 267/267 tests passed, 3 skipped)"
 printf '%s\n' "$COV_ALL_OUT" | grep -Eq "Coverage: [0-9]+/[0-9]+ lines \([789]"
 printf '%s\n' "$COV_ALL_OUT" | grep -Eq "Branches: [456]"
 printf '%s\n' "$COV_ALL_OUT" | grep -q "Untested std modules (0)"
@@ -322,7 +322,7 @@ printf 'test "only" {\n  assert(1 == 1)\n}\n' > "$TMP/no_fn.core"
 $CLEAN_ENV "$STRATA" test --coverage --json "$TMP/no_fn.core" | grep -q '"percent":null'
 $CLEAN_ENV "$STRATA" test --coverage "$TMP/no_fn.core" | grep -q '0/0 lines (n/a)'
 FULL_ALL_J="$(cd "$ROOT" && $CLEAN_ENV "$STRATA" test --full --all --json)"
-printf '%s\n' "$FULL_ALL_J" | grep -q '"passed":99,"failed":0,"tests":{"total":268,"passed":265,"failed":0,"skipped":3}'
+printf '%s\n' "$FULL_ALL_J" | grep -q '"passed":99,"failed":0,"tests":{"total":270,"passed":267,"failed":0,"skipped":3}'
 printf '%s\n' "$FULL_ALL_J" | grep -q '"untested_std":{"count":0,"files":\[\]}'
 printf '%s\n' "$FULL_ALL_J" | grep -q '"mutations":{"tested":341,"killed":327,"survived":14,"timeouts":0,"percent":95.8,"configured_files":39,"unconfigured_files":60}'
 mkdir -p "$TMP/proj2/src" "$TMP/proj2/tests"
@@ -1676,6 +1676,17 @@ exit(0)
 EOF
 "$STRATAC" "$TMP/tbl_aug_reg.core" "$TMP/tbl_aug_reg"
 "$TMP/tbl_aug_reg"
+
+# std.log rotation/tags/truncation + strata log stats/tail/filters/clear + dual-target --log-* regression
+"$STRATA" run "$ROOT/examples/log_rotation_tags_demo.core" | grep -q 'rotations=3 r1=1 r2=1'
+"$STRATA" log stats /tmp/strata_log_demo.ring | grep -q '"truncated":1'
+"$STRATA" log stats /tmp/strata_log_demo.ring | grep -q '"tags":\["auth","db","net"\]'
+"$STRATA" log tail --once --tag=auth /tmp/strata_log_demo.ring | grep -q '"token issued"'
+"$STRATA" log tail --once --text --level=warn /tmp/strata_log_demo.ring | grep -q '\[WARN\]  \[db\] slow_query_ms=315'
+"$STRATA" log tail --once --grep=payload /tmp/strata_log_demo.ring | grep -q '"trunc":true'
+"$STRATA" log clear /tmp/strata_log_demo.ring
+"$STRATA" log stats /tmp/strata_log_demo.ring | grep -q '"retained":0'
+rm -f /tmp/strata_log_demo.log* /tmp/strata_log_demo.ring
 
 echo "[28/28] Golden Rules gate (scripts/check_golden.sh)"
 "$ROOT/scripts/check_golden.sh"
