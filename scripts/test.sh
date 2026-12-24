@@ -286,9 +286,9 @@ check_e2e table_simd.core   24
 check_e2e table_soa.core    24
 check_e2e vars_complex.core  7
 
-echo "[14/22] strata test --all (94 files, X/Y tests passed, deduplicated union cov, 0 untested std, gui_test) + --full + @tag/@skip/--filter"
+echo "[14/22] strata test --all (99 files, X/Y tests passed, deduplicated union cov, 0 untested std, gui_test) + --full + @tag/@skip/--filter"
 COV_ALL_OUT="$(cd "$ROOT" && $CLEAN_ENV "$STRATA" test --coverage --all)"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "Summary: 94 passed, 0 failed (94 files, 255/255 tests passed, 3 skipped)"
+printf '%s\n' "$COV_ALL_OUT" | grep -q "Summary: 99 passed, 0 failed (99 files, 265/265 tests passed, 3 skipped)"
 printf '%s\n' "$COV_ALL_OUT" | grep -Eq "Coverage: [0-9]+/[0-9]+ lines \([789]"
 printf '%s\n' "$COV_ALL_OUT" | grep -Eq "Branches: [456]"
 printf '%s\n' "$COV_ALL_OUT" | grep -q "Untested std modules (0)"
@@ -322,9 +322,9 @@ printf 'test "only" {\n  assert(1 == 1)\n}\n' > "$TMP/no_fn.core"
 $CLEAN_ENV "$STRATA" test --coverage --json "$TMP/no_fn.core" | grep -q '"percent":null'
 $CLEAN_ENV "$STRATA" test --coverage "$TMP/no_fn.core" | grep -q '0/0 lines (n/a)'
 FULL_ALL_J="$(cd "$ROOT" && $CLEAN_ENV "$STRATA" test --full --all --json)"
-printf '%s\n' "$FULL_ALL_J" | grep -q '"passed":94,"failed":0,"tests":{"total":258,"passed":255,"failed":0,"skipped":3}'
+printf '%s\n' "$FULL_ALL_J" | grep -q '"passed":99,"failed":0,"tests":{"total":268,"passed":265,"failed":0,"skipped":3}'
 printf '%s\n' "$FULL_ALL_J" | grep -q '"untested_std":{"count":0,"files":\[\]}'
-printf '%s\n' "$FULL_ALL_J" | grep -q '"mutations":{"tested":320,"killed":306,"survived":14,"timeouts":0,"percent":95.6,"configured_files":34,"unconfigured_files":60}'
+printf '%s\n' "$FULL_ALL_J" | grep -q '"mutations":{"tested":341,"killed":327,"survived":14,"timeouts":0,"percent":95.8,"configured_files":39,"unconfigured_files":60}'
 mkdir -p "$TMP/proj2/src" "$TMP/proj2/tests"
 printf 'test "u" {\n  assert(1 == 1)\n}\n' > "$TMP/proj2/src/a.core"
 printf 'test "i" {\n  assert(2 == 2)\n}\n' > "$TMP/proj2/tests/b.core"
@@ -1569,6 +1569,22 @@ printf 'import std.io\n' > "$TMP/rv_bad_imp.core"
 "$STRATAC" --rv32 "$TMP/rv_bad_imp.core" "$TMP/rv_bad.bin" 2>&1 | grep -q 'not supported'
 printf 'x = 3.14\n' > "$TMP/rv_bad_fp.core"
 "$STRATAC" --rv32 "$TMP/rv_bad_fp.core" "$TMP/rv_bad.bin" 2>&1 | grep -q 'float'
+
+# Zero-Python native smoke check for table SoA compound assignment (+=, -=, *=)
+cat > "$TMP/tbl_aug_reg.core" <<'EOF'
+table t[4] { a: i64, b: i64, c: i64 }
+t.a[0] = 10
+t.b[0] = 10
+t.c[2] = 5
+t.a[0] += 1
+t.b[0] += 7
+t.b[0] -= 3
+t.c[2] *= 4
+if t.a[0] != 11 or t.b[0] != 14 or t.c[2] != 20 { exit(1) }
+exit(0)
+EOF
+"$STRATAC" "$TMP/tbl_aug_reg.core" "$TMP/tbl_aug_reg"
+"$TMP/tbl_aug_reg"
 
 echo "[28/28] Golden Rules gate (scripts/check_golden.sh)"
 "$ROOT/scripts/check_golden.sh"

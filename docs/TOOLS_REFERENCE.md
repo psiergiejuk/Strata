@@ -2,7 +2,7 @@
 
 Complete reference for all **32** native zero-Python CLI commands (incl. `core-level` + `project` alias), the **Flight Recorder (`std.log` + `strata log`)**, **DevSystem & Process Control Center (`strata dev`)**, **`strata core-level`**, **`strata test`**, **`strata xray` / `ir`**, **`strata verify`**, **`strata fuzz`**, **`strata mutate`**, and **`strata debug`**.
 
-Every command runs natively via `build/strata` (behind `./strata`), its **9 companion core binaries** (incl. `strata-core-level`), and **2 standalone editor/agent adapters** (`strata-lsp`, `strata-mcp`) — **12 zero-Python binaries** built by `make bootstrap`. Run `./strata features` for machine-readable capabilities.
+Every command runs natively via `build/strata` (behind `./strata`), its **10 companion core binaries** (incl. `strata-core-level`, `strata-c67`), and **2 standalone editor/agent adapters** (`strata-lsp`, `strata-mcp`) — **13 zero-Python binaries** built by `make bootstrap`. Run `./strata features` for machine-readable capabilities. Runnable `Core 6/7` class-syntax demos live in `examples/c67/`.
 
 ---
 
