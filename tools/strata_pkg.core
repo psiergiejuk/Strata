@@ -473,18 +473,24 @@ fn _valid_url(p: i64, l: i64) -> i64 {
 
 @no_alloc
 fn _valid_git_url(p: i64, l: i64) -> i64 {
-    if l <= 4 or l > 1024 { return 0 }
-    if strata_common.rd_u8(p) == 45 { return 0 }
+    if l <= 4 or l > 1024 or strata_common.rd_u8(p) == 45 { return 0 }
     ok = 0
-    if _starts_lit(p, l, "https://") == 1 { ok = 1 }
-    if _starts_lit(p, l, "http://") == 1 { ok = 1 }
-    if _starts_lit(p, l, "file://") == 1 { ok = 1 }
-    if _starts_lit(p, l, "ssh://") == 1 { ok = 1 }
-    if ok == 0 { return 0 }
+    if _starts_lit(p, l, "https://") == 1 or _starts_lit(p, l, "http://") == 1 or _starts_lit(p, l, "file://") == 1 or _starts_lit(p, l, "ssh://") == 1 { ok = 1 }
+    at = -1; col = -1
     for i in 0..l {
         c = strata_common.rd_u8(p + i)
         if c <= 32 or c >= 127 { return 0 }
+        if ok == 0 {
+            if c == 59 or c == 124 or c == 38 or c == 36 or c == 96 { return 0 }
+            if c == 64 { if at >= 0 or col >= 0 { return 0 }; at = i }
+            if c == 58 { if col >= 0 { return 0 }; col = i }
+            if c == 47 and col < 0 { return 0 }
+            if i > col and col >= 0 and i + 1 < l and c == 46 and strata_common.rd_u8(p + i + 1) == 46 { return 0 }
+        }
     }
+    if ok == 1 { return 1 }
+    if at <= 0 or col <= at + 1 or col >= l - 1 { return 0 }
+    if strata_common.rd_u8(p + at + 1) == 45 or strata_common.rd_u8(p + col + 1) == 47 or strata_common.rd_u8(p + col + 1) == 45 { return 0 }
     return 1
 }
 

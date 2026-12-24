@@ -220,6 +220,18 @@ Targets (`--target`): `linux-x86_64` | `windows-x86_64` | `universal-x86_64` | `
 
 ---
 
+## 9. Remote / SSH Development
+
+All 13 native toolchain binaries are pure terminal / `stdio` programs with zero `DISPLAY`/`WAYLAND`/`X11` dependencies:
+
+- **VS Code Remote-SSH:** `editors/vscode/package.json` declares `"extensionKind": ["workspace"]` so `build/strata-lsp` (`JSON-RPC 2.0` over `stdio`) always runs on the remote host.
+- **Vim / Neovim / `tmux`:** `editors/vim/`, `strata repl`, `strata debug`, `strata log`, and all 11 `strata dev proc` commands run headless (sessions in `/tmp/strata-dev-sessions/*.ses`).
+- **Remote `strata-mcp`:** invoke directly over SSH `stdio`: `ssh user@host '/path/to/Strata/build/strata-mcp /path/to/Strata/build/strata'`.
+- **Git over SSH (`strata fetch` / `strata pkg`):** accepts both `ssh://` URLs and SCP-style `git@host:org/repo.git` (with strict validation rejecting leading `-`, whitespace, shell metacharacters, and `..` path traversal). `strata-fetch` forwards only the allowlisted SSH environment (`HOME`, `USER`, `SSH_AUTH_SOCK`, `GIT_SSH_COMMAND`, `GIT_SSH`) into `git`. Note that `std/` does not yet include an in-language `std.ssh` or `std.tls` client library (only raw `std.net`).
+- **Headless GUI / GPU:** `std.wayland` / `std.gfx` / `--tag gui` require Wayland/X11 (e.g. `waypipe` or `ssh -X`), whereas `--vulkan` compute runs headless if the remote host provides `libvulkan.so.1`.
+
+---
+
 ## 9. Adapters, Core-Level Enforcer, IDE/Agent Ecosystem & Structured Diagnostics (`0.9.0`)
 
 `make bootstrap` builds **12** zero-Python native binaries in `build/` (all verified by Golden Rule G2):
