@@ -302,18 +302,33 @@ if [ "$EX_OK" -eq 1 ]; then
     ok "All $EX_CNT examples/c67/*.core lower, pass --max-core=5, compile, and run"
 fi
 
-echo "=== [9/9] Transparent strata CLI auto-lowering (check/run/build, no temp leftovers) ==="
+echo "=== [9/10] Transparent strata CLI auto-lowering (check/run/build, no temp leftovers) ==="
 STRATA_BIN="$ROOT/build/strata"
 if [ -x "$STRATA_BIN" ]; then
     if "$STRATA_BIN" check "$ROOT/examples/c67/core6_classes.core" >/dev/null \
         && "$STRATA_BIN" check "$ROOT/examples/c67/core7_auto_arc.core" >/dev/null \
         && "$STRATA_BIN" run "$ROOT/examples/c67/core6_classes.core" | grep -q 'total=148' \
         && "$STRATA_BIN" run "$ROOT/examples/c67/core7_auto_arc.core" | grep -q 'deinits=204' \
+        && "$STRATA_BIN" run "$ROOT/examples/c67/core7_multi_shared.core" | grep -q 'core7_multi_shared a=81 b=81 c=0' \
         && "$STRATA_BIN" build "$ROOT/examples/c67/core7_auto_arc.core" -o "$TMP/auto_cli_bin" \
         && "$TMP/auto_cli_bin" | grep -q 'core7_auto_arc deinits=204'; then
         ok "Transparent strata check/run/build auto-lowers Core 6 & Core 7 via strata-c67"
     else
         bad "Transparent strata CLI Core 6/7 auto-lowering failed"
+    fi
+fi
+
+echo "=== [10/10] Dual-target (all) & universal-x86_64 builds on Core 6/7 ==="
+EXEC_BIN="$ROOT/build/strata-exec"
+if [ -x "$STRATA_BIN" ] && [ -x "$EXEC_BIN" ] && [ -x "$ROOT/build/strata-pack" ]; then
+    if "$STRATA_BIN" build --target all "$ROOT/examples/c67/core7_auto_arc.core" -o "$TMP/c7_all" >/dev/null \
+        && "$TMP/c7_all" | grep -q 'deinits=204' \
+        && test -s "$TMP/c7_all.exe" \
+        && "$STRATA_BIN" build --target universal-x86_64 "$ROOT/examples/c67/core7_multi_shared.core" -o "$TMP/c7_univ.exe" >/dev/null \
+        && "$EXEC_BIN" "$TMP/c7_univ.exe" | grep -q 'core7_multi_shared a=81 b=81 c=0'; then
+        ok "Transparent strata build --target all & universal-x86_64 work on Core 7"
+    else
+        bad "Dual-target / universal-x86_64 build on Core 7 failed"
     fi
 fi
 

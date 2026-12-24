@@ -1,0 +1,119 @@
+//! Core 7 — Multiple `@shared class` pools side-by-side:
+//! verifies independent lazy default slab pools, relative 8-byte alignment of `__<Cls>_dpool`,
+//! cross-class retain/release/deinit ordering, weak refs, and slab growth across two classes.
+//!   ./strata run examples/c67/core7_multi_shared.core
+@core(7)
+
+var g_a_deinits: i64 = 0
+var g_b_deinits: i64 = 0
+var g_c_deinits: i64 = 0
+
+buf g_odd_pad[3]
+
+@shared class NodeA {
+    id: i64
+    score: i64
+    fn init(self, id: i64, score: i64) {
+        self.id = id
+        self.score = score
+    }
+    fn total(self) -> i64 {
+        return self.id + self.score
+    }
+    deinit {
+        g_a_deinits += 1
+    }
+}
+
+buf g_odd_pad2[5]
+
+@shared class NodeB {
+    code: i64
+    weight: i64
+    tag: i64
+    fn init(self, code: i64, weight: i64) {
+        self.code = code
+        self.weight = weight
+        self.tag = code * 10 + weight
+    }
+    fn get_tag(self) -> i64 {
+        return self.tag
+    }
+    deinit {
+        g_b_deinits += 1
+    }
+}
+
+@shared class NodeC {
+    val: i64
+    fn init(self, v: i64) {
+        self.val = v
+    }
+    fn get(self) -> i64 {
+        return self.val
+    }
+    deinit {
+        g_c_deinits += 1
+    }
+}
+
+# Odd buffer lengths must not break relative 8-byte alignment between default pool slots
+g_odd_pad[0] = 1
+g_odd_pad2[0] = 2
+pa = sys.slice_ptr(__NodeA_dpool[0..8])
+pb = sys.slice_ptr(__NodeB_dpool[0..8])
+pc = sys.slice_ptr(__NodeC_dpool[0..8])
+if (pa & 7) != 0 or (pb & 7) != 0 or (pc & 7) != 0 { exit(1) }
+if ((pa - pb) & 7) != 0 or ((pb - pc) & 7) != 0 { exit(2) }
+if pa == pb or pb == pc or pa == pc { exit(3) }
+
+# Allocate instances from all three independent lazy default pools
+a1 = NodeA.new(10, 5)
+b1 = NodeB.new(7, 3)
+c1 = NodeC.new(99)
+if a1.total() != 15 { exit(4) }
+if b1.get_tag() != 73 { exit(5) }
+if c1.get() != 99 { exit(6) }
+
+# Cross-class scoped lifetimes & auto retain/release do not interfere across pools
+if 1 == 1 {
+    a2 = a1
+    b2 = NodeB.new(2, 4)
+    c2 = c1
+    if a2.total() != 15 { exit(7) }
+    if b2.get_tag() != 24 { exit(8) }
+    if c2.get() != 99 { exit(9) }
+}
+if g_a_deinits != 0 or g_b_deinits != 1 or g_c_deinits != 0 { exit(10) }
+
+# Simultaneous growth past initial 64-slot slab on two different @shared classes
+table live_a[80] { h: i64 }
+table live_b[80] { h: i64 }
+k = 0
+loop k < 80 {
+    ha = NodeA_auto_new(k, k + 1)
+    hb = NodeB_auto_new(k, 2)
+    if ha == 0 or hb == 0 { exit(11) }
+    if ha == hb { exit(12) }
+    live_a.h[k] = ha
+    live_b.h[k] = hb
+    k += 1
+}
+k = 0
+loop k < 80 {
+    _ = NodeA_auto_release(live_a.h[k])
+    _ = NodeB_auto_release(live_b.h[k])
+    k += 1
+}
+if g_a_deinits != 80 or g_b_deinits != 81 or g_c_deinits != 0 { exit(13) }
+
+# Overwriting one class variable releases only that class pool
+a1 = NodeA.new(1, 2)
+if g_a_deinits != 81 or g_b_deinits != 81 or g_c_deinits != 0 { exit(14) }
+if a1.total() != 3 { exit(15) }
+
+ta = a1.total()
+tb = b1.get_tag()
+tc = c1.get()
+print("core7_multi_shared a={g_a_deinits} b={g_b_deinits} c={g_c_deinits} ta={ta} tb={tb} tc={tc}")
+exit(0)
