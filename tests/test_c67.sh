@@ -1,0 +1,286 @@
+#!/bin/sh
+# End-to-end test suite for tools/strata_c67.core (Core 7 -> Core 6 -> Core 5 lowering pass)
+set -eu
+
+ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+C67="$ROOT/build/strata-c67"
+STRATAC="$ROOT/build/stratac"
+CLEVEL="$ROOT/build/strata-core-level"
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+
+PASS=0
+FAIL=0
+ok() { PASS=$((PASS + 1)); echo "  [OK] $1"; }
+bad() { FAIL=$((FAIL + 1)); echo "  [FAIL] $1" >&2; }
+
+echo "=== [1/7] Core 6 OOP + interface dyn dispatch + with LIFO deinit + ??"
+cat > "$TMP/c6_oop.core" <<'EOF'
+@core(6)
+import std.arena
+
+var g_deinit_log: i64 = 0
+
+interface Shape {
+    fn area(self) -> i64
+    fn scale(self, f: i64)
+}
+
+class Rect : Shape {
+    w: i64
+    h: i64
+    fn init(self, w: i64, h: i64) {
+        self.w = w
+        self.h = h
+    }
+    fn area(self) -> i64 {
+        return self.w * self.h
+    }
+    fn scale(self, f: i64) {
+        self.w = self.w * f
+        self.h = self.h * f
+    }
+    deinit {
+        g_deinit_log = g_deinit_log * 10 + 1
+    }
+}
+
+class Square : Shape {
+    side: i64
+    fn init(self, s: i64) {
+        self.side = s
+    }
+    fn area(self) -> i64 {
+        return self.side * self.side
+    }
+    fn scale(self, f: i64) {
+        self.side = self.side * f
+    }
+    deinit {
+        g_deinit_log = g_deinit_log * 10 + 2
+    }
+}
+
+fn measure(s: Shape) -> i64 {
+    s.scale(2)
+    return s.area()
+}
+
+ar = arena.new(4096)
+total = 0
+with r = Rect.new(ar, 3, 4) {
+    with q = Square.new(ar, 5) {
+        total = measure(r) + measure(q)
+    }
+}
+fallback = 0 ?? 77
+present = 19 ?? 77
+arena.destroy(ar)
+if total != 148 { exit(10) }
+if g_deinit_log != 21 { exit(11) }
+if fallback != 77 { exit(12) }
+if present != 19 { exit(13) }
+exit(0)
+EOF
+
+if "$C67" "$TMP/c6_oop.core" -o "$TMP/c6_oop.c5.core" \
+    && "$CLEVEL" --max-core=5 "$TMP/c6_oop.c5.core" >/dev/null \
+    && "$STRATAC" "$TMP/c6_oop.c5.core" "$TMP/c6_oop_bin" \
+    && "$TMP/c6_oop_bin"; then
+    ok "Core 6 class/interface/with LIFO deinit/?? lowered to Core 5 and ran cleanly (total=148, LIFO=21)"
+else
+    bad "Core 6 OOP test failed"
+fi
+
+echo "=== [2/7] Core 6 value class & soa class ==="
+cat > "$TMP/c6_val_soa.core" <<'EOF'
+@core(6)
+
+value class Vec2 {
+    x: i64
+    y: i64
+    fn dot(self, ox: i64, oy: i64) -> i64 {
+        return self.x * ox + self.y * oy
+    }
+}
+
+soa class Particle {
+    px: i64
+    py: i64
+}
+
+buf vmem[32]
+vp = 0
+Vec2_set_x(vmem_ptr, 3)
+i0 = Particle_push(10, 20)
+i1 = Particle_push(30, 40)
+if i0 != 0 or i1 != 1 { exit(20) }
+if Particle_count() != 2 { exit(21) }
+if Particle_get_px(0) + Particle_get_py(1) != 50 { exit(22) }
+exit(0)
+EOF
+# Use real buf pointer via std.sys.slice_ptr
+cat > "$TMP/c6_val_soa.core" <<'EOF'
+@core(6)
+import std.sys
+
+value class Vec2 {
+    x: i64
+    y: i64
+    fn init(self, x: i64, y: i64) {
+        self.x = x
+        self.y = y
+    }
+    fn dot(self, ox: i64, oy: i64) -> i64 {
+        return self.x * ox + self.y * oy
+    }
+}
+
+soa class Particle {
+    px: i64
+    py: i64
+}
+
+buf vmem[32]
+vp: Vec2 = sys.slice_ptr(vmem[0..32])
+Vec2_init(vp, 3, 4)
+d = vp.dot(5, 6)
+i0 = Particle_push(10, 20)
+i1 = Particle_push(30, 40)
+if d != 39 { exit(20) }
+if i0 != 0 or i1 != 1 or Particle_count() != 2 { exit(21) }
+if Particle_get_px(0) + Particle_get_py(1) != 50 { exit(22) }
+exit(0)
+EOF
+
+if "$C67" "$TMP/c6_val_soa.core" -o "$TMP/c6_val_soa.c5.core" \
+    && "$CLEVEL" --max-core=5 "$TMP/c6_val_soa.c5.core" >/dev/null \
+    && "$STRATAC" "$TMP/c6_val_soa.c5.core" "$TMP/c6_val_soa_bin" \
+    && "$TMP/c6_val_soa_bin"; then
+    ok "Core 6 value class + soa class lowered and ran cleanly (dot=39, soa_sum=50)"
+else
+    bad "Core 6 value/soa test failed"
+fi
+
+echo "=== [3/7] Core 7 @shared class (ABA-safe slab ARC), weak, borrow, @no_rc, with arc ==="
+cat > "$TMP/c7_arc.core" <<'EOF'
+@core(7)
+
+var g_deinits: i64 = 0
+
+@shared class Node {
+    val: i64
+    fn init(self, v: i64) {
+        self.val = v
+    }
+    fn get_val(self) -> i64 {
+        return self.val
+    }
+    deinit {
+        g_deinits += 1
+    }
+}
+
+@no_rc
+fn read_borrowed(borrow n: Node) -> i64 {
+    return n.get_val() * 2
+}
+
+pool = __c7_pool_new(8, Node_SIZE)
+if pool == 0 { exit(30) }
+kept = 0
+with n = arc Node.new(pool, 21) {
+    kept = n
+    if read_borrowed(n) != 42 { exit(31) }
+    if weak(kept) == 0 { exit(32) }
+    _ = Node_retain(n)
+    _ = Node_release(pool, n, 0)
+    if weak(kept) == 0 { exit(33) }
+}
+if g_deinits != 1 { exit(34) }
+if weak(kept) != 0 { exit(35) }
+_ = __c7_pool_destroy(pool)
+exit(0)
+EOF
+
+if "$C67" "$TMP/c7_arc.core" -o "$TMP/c7_arc.c5.core" \
+    && "$CLEVEL" --max-core=5 "$TMP/c7_arc.c5.core" >/dev/null \
+    && "$STRATAC" "$TMP/c7_arc.c5.core" "$TMP/c7_arc_bin" \
+    && "$TMP/c7_arc_bin"; then
+    ok "Core 7 @shared ARC + weak + borrow + @no_rc + with arc ran cleanly"
+else
+    bad "Core 7 ARC test failed"
+fi
+
+echo "=== [4/7] Core 7 fused zero-alloc pipeline ==="
+cat > "$TMP/c7_fused.core" <<'EOF'
+@core(7)
+
+buf data[10]
+for i in 0..10 { data[i] = i + 1 }
+fused total = data[0..10].filter(x => x % 2 == 0).map(x => x * 3 + 1).filter(x => x % 5 != 0).sum()
+# even: 2,4,6,8,10 -> 3x+1: 7,13,19,25,31 -> %5!=0: 7,13,19,31 -> sum = 70
+if total != 70 { exit(40) }
+exit(0)
+EOF
+
+if "$C67" "$TMP/c7_fused.core" -o "$TMP/c7_fused.c5.core" \
+    && "$CLEVEL" --max-core=5 "$TMP/c7_fused.c5.core" >/dev/null \
+    && "$STRATAC" "$TMP/c7_fused.c5.core" "$TMP/c7_fused_bin" \
+    && "$TMP/c7_fused_bin"; then
+    ok "Core 7 fused pipeline lowered to single loop and produced 70"
+else
+    bad "Core 7 fused pipeline test failed"
+fi
+
+echo "=== [5/7] Intermediate --target=core6 preserves strict onion step ==="
+if "$C67" --target=core6 "$TMP/c7_fused.core" -o "$TMP/c7_fused.c6.core" \
+    && grep -q '^@core(6)$' "$TMP/c7_fused.c6.core" \
+    && grep -q 'for _fi in 0..10' "$TMP/c7_fused.c6.core"; then
+    ok "--target=core6 emits @core(6) with lowered Core 7 pipeline"
+else
+    bad "--target=core6 test failed"
+fi
+
+echo "=== [6/7] Error enforcement: E7001 (@no_rc violation) and E6702 (missing interface method) ==="
+cat > "$TMP/bad_norc.core" <<'EOF'
+@core(7)
+@no_rc
+fn oops(p: i64) -> i64 {
+    return rc_retain(p)
+}
+EOF
+if "$C67" --check "$TMP/bad_norc.core" 2>&1 | grep -q '\[E7001\]'; then
+    ok "E7001 rejects retain/release inside @no_rc"
+else
+    bad "E7001 was not triggered"
+fi
+
+cat > "$TMP/bad_iface.core" <<'EOF'
+@core(6)
+interface Drawable {
+    fn draw(self) -> i64
+}
+class Empty : Drawable {
+    x: i64
+}
+EOF
+if "$C67" --check "$TMP/bad_iface.core" 2>&1 | grep -q '\[E6702\]'; then
+    ok "E6702 rejects class missing interface method"
+else
+    bad "E6702 was not triggered"
+fi
+
+echo "=== [7/7] JSON output protocol ==="
+JOUT="$("$C67" --json --check "$TMP/c6_oop.core")"
+if printf '%s\n' "$JOUT" | grep -q '"ok":true' \
+    && printf '%s\n' "$JOUT" | grep -q '"classes":2' \
+    && printf '%s\n' "$JOUT" | grep -q '"interfaces":1' \
+    && printf '%s\n' "$JOUT" | grep -q '"with_blocks":2'; then
+    ok "--json reports classes=2, interfaces=1, with_blocks=2"
+else
+    bad "--json unexpected output: $JOUT"
+fi
+
+echo "=== SUMMARY: $PASS passed, $FAIL failed ==="
+test "$FAIL" -eq 0

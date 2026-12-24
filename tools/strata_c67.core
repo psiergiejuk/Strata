@@ -1,0 +1,1474 @@
+//! STRATA Core 7 -> Core 6 -> Core 5 Lowering Pass (`build/strata-c67`)
+//! Pure STRATA, zero libc, zero Python, `@no_alloc` (static BSS buffers only).
+//! Keeps `build/stratac` within G7 (<= 608 KB) while compiling Core 6/7 syntax
+//! strictly through the onion pipeline: Core 7 -> Core 6 -> Core 5.
+//!
+//! Usage:
+//!   strata-c67 [--target=core5|core6] [--check] [--json] [-o <out.core>] <input.core>
+//!
+//! Exit codes:
+//!   0  OK
+//!   1  Lowering / contract error (E6701..E7002)
+//!   2  Usage or I/O error
+
+import std.os
+import std.string
+import std.sys
+import strata_common
+import strata_c67_rt
+
+buf g_src[131072]
+buf g_p1[196608]
+buf g_out[196608]
+buf g_str[65536]
+buf g_path[4096]
+buf g_opath[4096]
+buf g_err[8192]
+buf g_body[65536]
+
+var g_src_len, g_p1_len, g_out_len, g_str_pos, g_err_len, g_err_cnt: i64
+var g_target, g_check, g_json, g_has_out: i64
+var g_need_c7, g_need_arena, g_has_arena_imp, g_has_atomic_imp: i64
+var g_if_cnt, g_im_cnt, g_cls_cnt, g_fld_cnt, g_mth_cnt, g_var_cnt, g_with_cnt: i64
+var g_fused_cnt, g_with_total, g_norc_cnt, g_cur_cls, g_brace_depth: i64
+var g_in_fn, g_fn_depth, g_err_code, g_err_line: i64
+
+table ifaces[32] {
+    n_off: i64
+    n_len: i64
+    m_start: i64
+    m_cnt: i64
+}
+table iface_ms[128] {
+    n_off: i64
+    n_len: i64
+    p_off: i64
+    p_len: i64
+    r_off: i64
+    r_len: i64
+}
+table classes[64] {
+    n_off: i64
+    n_len: i64
+    kind: i64
+    is_shared: i64
+    iface_idx: i64
+    f_start: i64
+    f_cnt: i64
+    m_start: i64
+    m_cnt: i64
+    has_init: i64
+    has_deinit: i64
+    ip_off: i64
+    ip_len: i64
+    ib_off: i64
+    ib_len: i64
+    db_off: i64
+    db_len: i64
+    tag: i64
+}
+table fields[512] {
+    n_off: i64
+    n_len: i64
+    off_b: i64
+    is_weak: i64
+    cls_idx: i64
+}
+table methods[512] {
+    n_off: i64
+    n_len: i64
+    p_off: i64
+    p_len: i64
+    r_off: i64
+    r_len: i64
+    b_off: i64
+    b_len: i64
+    cls_idx: i64
+    is_no_rc: i64
+}
+table vars[512] {
+    n_off: i64
+    n_len: i64
+    cls_idx: i64
+    is_iface: i64
+    is_arc: i64
+    depth: i64
+}
+table withs[64] {
+    v_off: i64
+    v_len: i64
+    cls_idx: i64
+    is_arc: i64
+    pool_off: i64
+    pool_len: i64
+    depth: i64
+}
+
+@no_alloc
+fn rd(b: i64, i: i64) -> i64 = strata_common.rd_u8(b + i)
+@no_alloc
+fn wr(b: i64, i: i64, v: i64) { strata_common.wr_u8(b + i, v) }
+@no_alloc
+fn p_src() -> i64 = sys.slice_ptr(g_src[0..131072])
+@no_alloc
+fn p_p1() -> i64 = sys.slice_ptr(g_p1[0..196608])
+@no_alloc
+fn p_out() -> i64 = sys.slice_ptr(g_out[0..196608])
+@no_alloc
+fn p_str() -> i64 = sys.slice_ptr(g_str[0..65536])
+@no_alloc
+fn is_ws(c: i64) -> i64 { if c == 32 or c == 9 or c == 13 { return 1 }; return 0 }
+@no_alloc
+fn is_id0(c: i64) -> i64 { if (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95 { return 1 }; return 0 }
+@no_alloc
+fn is_idc(c: i64) -> i64 { if is_id0(c) == 1 or (c >= 48 and c <= 57) { return 1 }; return 0 }
+@no_alloc
+fn eq_lit(b: i64, pos: i64, len: i64, lit: []u8) -> i64 {
+    if len != lit.len { return 0 }
+    for i in 0..len { if rd(b, pos + i) != lit[i] { return 0 } }
+    return 1
+}
+@no_alloc
+fn starts_lit(b: i64, pos: i64, max_len: i64, lit: []u8) -> i64 {
+    if pos + lit.len > max_len { return 0 }
+    for i in 0..lit.len { if rd(b, pos + i) != lit[i] { return 0 } }
+    return 1
+}
+@no_alloc
+fn kw_at(b: i64, pos: i64, max_len: i64, lit: []u8) -> i64 {
+    if starts_lit(b, pos, max_len, lit) == 0 { return 0 }
+    end = pos + lit.len
+    if end < max_len and is_idc(rd(b, end)) == 1 { return 0 }
+    return 1
+}
+@no_alloc
+fn eq_span(b1: i64, p1: i64, l1: i64, b2: i64, p2: i64, l2: i64) -> i64 {
+    if l1 != l2 { return 0 }
+    for i in 0..l1 { if rd(b1, p1 + i) != rd(b2, p2 + i) { return 0 } }
+    return 1
+}
+@no_alloc
+fn skip_ws(b: i64, pos: i64, lim: i64) -> i64 { p = pos; loop p < lim and is_ws(rd(b, p)) == 1 { p += 1 }; return p }
+@no_alloc
+fn scan_id_end(b: i64, pos: i64, lim: i64) -> i64 { p = pos; loop p < lim and is_idc(rd(b, p)) == 1 { p += 1 }; return p }
+@no_alloc
+fn line_end(b: i64, pos: i64, lim: i64) -> i64 { p = pos; loop p < lim and rd(b, p) != 10 { p += 1 }; return p }
+@no_alloc
+fn find_char(b: i64, pos: i64, lim: i64, ch: i64) -> i64 { p = pos; loop p < lim { if rd(b, p) == ch { return p }; p += 1 }; return -1 }
+@no_alloc
+fn intern(b: i64, pos: i64, len: i64) -> i64 {
+    if len <= 0 or g_str_pos + len > 65536 { return 0 }
+    off = g_str_pos
+    for i in 0..len { wr(p_str(), off + i, rd(b, pos + i)) }
+    g_str_pos += len; return off
+}
+@no_alloc
+fn intern_trim(b: i64, pos: i64, len: i64) -> i64 {
+    s = pos; e = pos + len
+    loop s < e and (is_ws(rd(b, s)) == 1 or rd(b, s) == 10) { s += 1 }
+    loop e > s and (is_ws(rd(b, e - 1)) == 1 or rd(b, e - 1) == 10) { e -= 1 }
+    return intern(b, s, e - s)
+}
+@no_alloc
+fn trim_len(b: i64, pos: i64, len: i64) -> i64 {
+    s = pos; e = pos + len
+    loop s < e and (is_ws(rd(b, s)) == 1 or rd(b, s) == 10) { s += 1 }
+    loop e > s and (is_ws(rd(b, e - 1)) == 1 or rd(b, e - 1) == 10) { e -= 1 }
+    return e - s
+}
+
+@no_alloc
+fn match_brace(b: i64, open_pos: i64, lim: i64) -> i64 {
+    d = 0
+    p = open_pos
+    in_s = 0
+    loop p < lim {
+        c = rd(b, p)
+        if in_s == 1 {
+            if c == 92 { p += 2; continue }
+            if c == 34 { in_s = 0 }
+        } else {
+            if c == 34 { in_s = 1 }
+            else if c == 35 { p = line_end(b, p, lim); continue }
+            else if c == 123 { d += 1 }
+            else if c == 125 {
+                d -= 1
+                if d == 0 { return p }
+            }
+        }
+        p += 1
+    }
+    return -1
+}
+
+@no_alloc
+fn match_paren(b: i64, open_pos: i64, lim: i64) -> i64 {
+    d = 0
+    p = open_pos
+    in_s = 0
+    loop p < lim {
+        c = rd(b, p)
+        if in_s == 1 {
+            if c == 92 { p += 2; continue }
+            if c == 34 { in_s = 0 }
+        } else {
+            if c == 34 { in_s = 1 }
+            else if c == 40 { d += 1 }
+            else if c == 41 {
+                d -= 1
+                if d == 0 { return p }
+            }
+        }
+        p += 1
+    }
+    return -1
+}
+
+@no_alloc
+fn p1_ch(c: i64) { if g_p1_len < 196608 { wr(p_p1(), g_p1_len, c); g_p1_len += 1 } }
+@no_alloc
+fn p1_str(s: []u8) { g_p1_len = strata_c67_rt.ap_str(p_p1(), g_p1_len, 196608, s) }
+@no_alloc
+fn p1_span(b: i64, pos: i64, len: i64) {
+    for i in 0..len { p1_ch(rd(b, pos + i)) }
+}
+
+@no_alloc
+fn o_ch(c: i64) { if g_out_len < 196608 { wr(p_out(), g_out_len, c); g_out_len += 1 } }
+@no_alloc
+fn o_str(s: []u8) { g_out_len = strata_c67_rt.ap_str(p_out(), g_out_len, 196608, s) }
+@no_alloc
+fn o_nl() { o_ch(10) }
+@no_alloc
+fn o_span(b: i64, pos: i64, len: i64) {
+    for i in 0..len { o_ch(rd(b, pos + i)) }
+}
+@no_alloc
+fn o_int(n: i64) {
+    if n == 0 { o_ch(48); return }
+    v = n
+    if v < 0 { o_ch(45); v = 0 - v }
+    buf tmp[24]
+    k = 0
+    loop v > 0 { tmp[k] = 48 + (v % 10); v = v / 10; k += 1 }
+    loop k > 0 { k -= 1; o_ch(tmp[k]) }
+}
+
+@no_alloc
+fn record_err(code: i64, line: i64, msg: []u8) {
+    if g_err_cnt == 0 { g_err_code = code; g_err_line = line }
+    g_err_cnt += 1
+    pe = sys.slice_ptr(g_err[0..8192])
+    g_err_len = strata_c67_rt.ap_str(pe, g_err_len, 8192, "[E")
+    buf db[8]
+    v = code; k = 0
+    loop v > 0 { db[k] = 48 + (v % 10); v = v / 10; k += 1 }
+    loop k > 0 { k -= 1; if g_err_len < 8192 { wr(pe, g_err_len, db[k]); g_err_len += 1 } }
+    g_err_len = strata_c67_rt.ap_str(pe, g_err_len, 8192, "] line ")
+    v = line; k = 0
+    if v == 0 { db[0] = 48; k = 1 }
+    loop v > 0 { db[k] = 48 + (v % 10); v = v / 10; k += 1 }
+    loop k > 0 { k -= 1; if g_err_len < 8192 { wr(pe, g_err_len, db[k]); g_err_len += 1 } }
+    g_err_len = strata_c67_rt.ap_str(pe, g_err_len, 8192, ": ")
+    g_err_len = strata_c67_rt.ap_line(pe, g_err_len, 8192, msg)
+}
+
+@no_alloc
+fn find_iface(b: i64, pos: i64, len: i64) -> i64 {
+    for i in 0..g_if_cnt {
+        if eq_span(b, pos, len, p_str(), ifaces.n_off[i], ifaces.n_len[i]) == 1 { return i }
+    }
+    return -1
+}
+
+@no_alloc
+fn find_class(b: i64, pos: i64, len: i64) -> i64 {
+    for i in 0..g_cls_cnt {
+        if eq_span(b, pos, len, p_str(), classes.n_off[i], classes.n_len[i]) == 1 { return i }
+    }
+    return -1
+}
+
+@no_alloc
+fn find_field(ci: i64, b: i64, pos: i64, len: i64) -> i64 {
+    s = classes.f_start[ci]
+    e = s + classes.f_cnt[ci]
+    for i in s..e {
+        if eq_span(b, pos, len, p_str(), fields.n_off[i], fields.n_len[i]) == 1 { return i }
+    }
+    return -1
+}
+
+@no_alloc
+fn find_method(ci: i64, b: i64, pos: i64, len: i64) -> i64 {
+    s = classes.m_start[ci]
+    e = s + classes.m_cnt[ci]
+    for i in s..e {
+        if eq_span(b, pos, len, p_str(), methods.n_off[i], methods.n_len[i]) == 1 { return i }
+    }
+    return -1
+}
+
+@no_alloc
+fn find_iface_method(ii: i64, b: i64, pos: i64, len: i64) -> i64 {
+    s = ifaces.m_start[ii]
+    e = s + ifaces.m_cnt[ii]
+    for i in s..e {
+        if eq_span(b, pos, len, p_str(), iface_ms.n_off[i], iface_ms.n_len[i]) == 1 { return i }
+    }
+    return -1
+}
+
+@no_alloc
+fn find_var(b: i64, pos: i64, len: i64) -> i64 {
+    i = g_var_cnt - 1
+    loop i >= 0 {
+        if eq_span(b, pos, len, p_str(), vars.n_off[i], vars.n_len[i]) == 1 { return i }
+        i -= 1
+    }
+    return -1
+}
+
+@no_alloc
+fn add_var(b: i64, pos: i64, len: i64, ci: i64, is_if: i64, is_arc: i64, depth: i64) {
+    if g_var_cnt >= 512 or len <= 0 { return }
+    vars.n_off[g_var_cnt] = intern(b, pos, len)
+    vars.n_len[g_var_cnt] = len
+    vars.cls_idx[g_var_cnt] = ci
+    vars.is_iface[g_var_cnt] = is_if
+    vars.is_arc[g_var_cnt] = is_arc
+    vars.depth[g_var_cnt] = depth
+    g_var_cnt += 1
+}
+
+@no_alloc
+fn pop_vars_above(depth: i64) {
+    loop g_var_cnt > 0 and vars.depth[g_var_cnt - 1] > depth {
+        g_var_cnt -= 1
+    }
+}
+
+# ---- Pass 1 helper: check @no_rc body for forbidden RC/ARC calls ----
+@no_alloc
+fn check_no_rc_body(b: i64, s: i64, e: i64, line: i64) {
+    p = s
+    in_s = 0
+    loop p < e {
+        c = rd(b, p)
+        if in_s == 1 {
+            if c == 92 { p += 2; continue }
+            if c == 34 { in_s = 0 }
+            p += 1; continue
+        }
+        if c == 34 { in_s = 1; p += 1; continue }
+        if c == 35 { p = line_end(b, p, e); continue }
+        if is_id0(c) == 1 {
+            ie = scan_id_end(b, p, e)
+            il = ie - p
+            if eq_lit(b, p, il, "rc_retain") == 1 or eq_lit(b, p, il, "rc_release") == 1 or eq_lit(b, p, il, "arc_retain") == 1 or eq_lit(b, p, il, "arc_release") == 1 or eq_lit(b, p, il, "__c7_rc_retain") == 1 or eq_lit(b, p, il, "__c7_rc_release") == 1 or eq_lit(b, p, il, "__c7_arc_retain") == 1 or eq_lit(b, p, il, "__c7_arc_release") == 1 {
+                record_err(7001, line, "@no_rc violation: forbidden retain/release call inside @no_rc function")
+                return
+            }
+            p = ie; continue
+        }
+        p += 1
+    }
+}
+
+# ---- Pass 1 helper: lower `fused acc = arr[0..n].filter(x => c).map(x => m)[.filter(x => c2)].sum()` ----
+@no_alloc
+fn try_lower_fused(b: i64, ls: i64, le: i64, line: i64) -> i64 {
+    p = skip_ws(b, ls, le)
+    if kw_at(b, p, le, "fused") == 0 { return 0 }
+    ind_len = p - ls
+    p = skip_ws(b, p + 5, le)
+    acc_s = p; acc_e = scan_id_end(b, p, le)
+    if acc_e == acc_s { record_err(7002, line, "malformed fused pipeline accumulator"); return 1 }
+    p = skip_ws(b, acc_e, le)
+    if p >= le or rd(b, p) != 61 { record_err(7002, line, "expected '=' in fused pipeline"); return 1 }
+    p = skip_ws(b, p + 1, le)
+    arr_s = p; arr_e = scan_id_end(b, p, le)
+    if arr_e == arr_s { record_err(7002, line, "expected array name in fused pipeline"); return 1 }
+    p = skip_ws(b, arr_e, le)
+    if starts_lit(b, p, le, "[0..") == 0 { record_err(7002, line, "expected '[0..n]' in fused pipeline"); return 1 }
+    p += 4
+    n_s = p; n_e = find_char(b, p, le, 93)
+    if n_e < 0 { record_err(7002, line, "missing ']' in fused pipeline"); return 1 }
+    p = n_e + 1
+
+    has_f1 = 0; f1_p_s = 0; f1_p_e = 0; f1_c_s = 0; f1_c_e = 0
+    has_m  = 0; m_p_s = 0;  m_p_e = 0;  m_e_s = 0;  m_e_e = 0
+    has_f2 = 0; f2_p_s = 0; f2_p_e = 0; f2_c_s = 0; f2_c_e = 0
+    got_sum = 0
+
+    loop p < le {
+        p = skip_ws(b, p, le)
+        if p >= le or rd(b, p) != 46 { break }
+        p += 1
+        if starts_lit(b, p, le, "filter(") == 1 {
+            op = p + 6
+            cp = match_paren(b, op, le)
+            if cp < 0 { record_err(7002, line, "unclosed filter() in fused pipeline"); return 1 }
+            ip = skip_ws(b, op + 1, cp); ie = scan_id_end(b, ip, cp)
+            arw = skip_ws(b, ie, cp)
+            if starts_lit(b, arw, cp, "=>") == 0 { record_err(7002, line, "expected '=>' in filter()"); return 1 }
+            cs = skip_ws(b, arw + 2, cp)
+            if has_m == 0 {
+                has_f1 = 1; f1_p_s = ip; f1_p_e = ie; f1_c_s = cs; f1_c_e = cp
+            } else {
+                has_f2 = 1; f2_p_s = ip; f2_p_e = ie; f2_c_s = cs; f2_c_e = cp
+            }
+            p = cp + 1
+        } else if starts_lit(b, p, le, "map(") == 1 {
+            op = p + 3
+            cp = match_paren(b, op, le)
+            if cp < 0 { record_err(7002, line, "unclosed map() in fused pipeline"); return 1 }
+            ip = skip_ws(b, op + 1, cp); ie = scan_id_end(b, ip, cp)
+            arw = skip_ws(b, ie, cp)
+            if starts_lit(b, arw, cp, "=>") == 0 { record_err(7002, line, "expected '=>' in map()"); return 1 }
+            has_m = 1; m_p_s = ip; m_p_e = ie; m_e_s = skip_ws(b, arw + 2, cp); m_e_e = cp
+            p = cp + 1
+        } else if starts_lit(b, p, le, "sum()") == 1 {
+            got_sum = 1
+            p += 5
+            break
+        } else {
+            record_err(7002, line, "unknown stage in fused pipeline")
+            return 1
+        }
+    }
+    if got_sum == 0 { record_err(7002, line, "fused pipeline must end with .sum()"); return 1 }
+    g_fused_cnt += 1
+    p1_span(b, ls, ind_len); p1_span(b, acc_s, acc_e - acc_s); p1_str(" = 0\n")
+    p1_span(b, ls, ind_len); p1_str("for _fi in 0.."); p1_span(b, n_s, n_e - n_s); p1_str(" {\n")
+    p1_span(b, ls, ind_len); p1_str("    ")
+    if has_f1 == 1 { p1_span(b, f1_p_s, f1_p_e - f1_p_s) }
+    else if has_m == 1 { p1_span(b, m_p_s, m_p_e - m_p_s) }
+    else { p1_str("_x") }
+    p1_str(" = "); p1_span(b, arr_s, arr_e - arr_s); p1_str("[_fi]\n")
+    if has_f1 == 1 {
+        p1_span(b, ls, ind_len); p1_str("    if "); p1_span(b, f1_c_s, f1_c_e - f1_c_s); p1_str(" {\n")
+    }
+    if has_m == 1 {
+        p1_span(b, ls, ind_len); p1_str("        "); p1_span(b, m_p_s, m_p_e - m_p_s)
+        p1_str(" = "); p1_span(b, m_e_s, m_e_e - m_e_s); p1_ch(10)
+    }
+    if has_f2 == 1 {
+        p1_span(b, ls, ind_len); p1_str("        if "); p1_span(b, f2_c_s, f2_c_e - f2_c_s); p1_str(" {\n")
+    }
+    p1_span(b, ls, ind_len); p1_str("            "); p1_span(b, acc_s, acc_e - acc_s); p1_str(" += ")
+    if has_m == 1 { p1_span(b, m_p_s, m_p_e - m_p_s) }
+    else if has_f1 == 1 { p1_span(b, f1_p_s, f1_p_e - f1_p_s) }
+    else { p1_str("_x") }
+    p1_ch(10)
+    if has_f2 == 1 { p1_span(b, ls, ind_len); p1_str("        }\n") }
+    if has_f1 == 1 { p1_span(b, ls, ind_len); p1_str("    }\n") }
+    p1_span(b, ls, ind_len); p1_str("}\n")
+    return 1
+}
+
+# ---- Pass 1: Core 7 -> Core 6 ----
+fn run_pass1() {
+    g_p1_len = 0
+    b = p_src()
+    lim = g_src_len
+    p = 0
+    line = 1
+    pending_norc = 0
+    loop p < lim {
+        le = line_end(b, p, lim)
+        t = skip_ws(b, p, le)
+
+        # Track std.arena / std.atomic already imported
+        if starts_lit(b, t, le, "import std.arena") == 1 { g_has_arena_imp = 1 }
+        if starts_lit(b, t, le, "import std.atomic") == 1 { g_has_atomic_imp = 1 }
+
+        # Rewrite @core(7) -> @core(6) (pass 2 will rewrite -> @core(5))
+        if starts_lit(b, t, le, "@core(7)") == 1 {
+            p1_span(b, p, t - p); p1_str("@core(6)\n")
+            g_need_c7 = 1
+            p = le + 1; line += 1; continue
+        }
+
+        # Handle @no_rc line (check next fn body for forbidden retain/release)
+        if starts_lit(b, t, le, "@no_rc") == 1 and (t + 6 >= le or is_idc(rd(b, t + 6)) == 0) {
+            pending_norc = 1
+            g_norc_cnt += 1
+            p1_span(b, p, t - p); p1_str("# [@no_rc checked]\n")
+            p = le + 1; line += 1; continue
+        }
+
+        # Detect @shared class (Core 7 atomic slab ARC)
+        if starts_lit(b, t, le, "@shared") == 1 { g_need_c7 = 1 }
+
+        # Fused pipeline lowering
+        if try_lower_fused(b, p, le, line) == 1 {
+            p = le + 1; line += 1; continue
+        }
+
+        # Inline transforms within the line: borrow, weak(, arc Cls.new(
+        if pending_norc == 1 and kw_at(b, t, le, "fn") == 1 {
+            op = find_char(b, t, lim, 123)
+            if op >= 0 {
+                cp = match_brace(b, op, lim)
+                if cp > op { check_no_rc_body(b, op + 1, cp, line) }
+            }
+            pending_norc = 0
+        }
+
+        q = p
+        in_s = 0
+        loop q < le {
+            c = rd(b, q)
+            if in_s == 1 {
+                p1_ch(c)
+                if c == 92 and q + 1 < le { q += 1; p1_ch(rd(b, q)) }
+                else if c == 34 { in_s = 0 }
+                q += 1; continue
+            }
+            if c == 34 { in_s = 1; p1_ch(c); q += 1; continue }
+            if c == 35 { p1_span(b, q, le - q); break }
+            if kw_at(b, q, le, "borrow") == 1 {
+                q = skip_ws(b, q + 6, le)
+                continue
+            }
+            if starts_lit(b, q, le, "weak(") == 1 and (q == p or is_idc(rd(b, q - 1)) == 0) {
+                g_need_c7 = 1
+                p1_str("__c7_weak_get(")
+                q += 5; continue
+            }
+            if starts_lit(b, q, le, "__c7_") == 1 { g_need_c7 = 1 }
+            if kw_at(b, q, le, "arc") == 1 and (q == p or is_idc(rd(b, q - 1)) == 0) {
+                nxt = skip_ws(b, q + 3, le)
+                ie = scan_id_end(b, nxt, le)
+                if ie > nxt and starts_lit(b, ie, le, ".new(") == 1 {
+                    g_need_c7 = 1
+                    p1_span(b, nxt, ie - nxt)
+                    p1_str(".arc_new(")
+                    q = ie + 5; continue
+                }
+            }
+            p1_ch(c); q += 1
+        }
+        p1_ch(10)
+        p = le + 1
+        line += 1
+    }
+}
+
+# ---- Pass 2 scan: collect interfaces & classes ----
+fn parse_iface_decl(b: i64, header_s: i64, lim: i64) -> i64 {
+    p = skip_ws(b, header_s + 9, lim)
+    ne = scan_id_end(b, p, lim)
+    op = find_char(b, ne, lim, 123)
+    if op < 0 { return lim }
+    cp = match_brace(b, op, lim)
+    if cp < 0 { record_err(6701, 1, "unclosed interface body"); return lim }
+    ii = g_if_cnt
+    ifaces.n_off[ii] = intern(b, p, ne - p)
+    ifaces.n_len[ii] = ne - p
+    ifaces.m_start[ii] = g_im_cnt
+    ifaces.m_cnt[ii] = 0
+    g_if_cnt += 1
+
+    q = op + 1
+    loop q < cp {
+        le = line_end(b, q, cp)
+        t = skip_ws(b, q, le)
+        if kw_at(b, t, le, "fn") == 1 {
+            ms = skip_ws(b, t + 2, le)
+            me = scan_id_end(b, ms, le)
+            lp = find_char(b, me, le, 40)
+            if lp >= 0 {
+                rp = match_paren(b, lp, le)
+                if rp > lp {
+                    # Strip leading `self` param if present
+                    ps = skip_ws(b, lp + 1, rp)
+                    if kw_at(b, ps, rp, "self") == 1 {
+                        ps = skip_ws(b, ps + 4, rp)
+                        if ps < rp and rd(b, ps) == 58 {
+                            ps = find_char(b, ps, rp, 44)
+                            if ps < 0 { ps = rp }
+                        }
+                        if ps < rp and rd(b, ps) == 44 { ps = skip_ws(b, ps + 1, rp) }
+                    }
+                    rs = rp + 1
+                    arw = -1
+                    k = rp + 1
+                    loop k + 1 < le {
+                        if rd(b, k) == 45 and rd(b, k + 1) == 62 { arw = k + 2; break }
+                        k += 1
+                    }
+                    im = g_im_cnt
+                    iface_ms.n_off[im] = intern(b, ms, me - ms)
+                    iface_ms.n_len[im] = me - ms
+                    iface_ms.p_off[im] = intern_trim(b, ps, rp - ps)
+                    iface_ms.p_len[im] = trim_len(b, ps, rp - ps)
+                    if arw >= 0 {
+                        re = find_char(b, arw, le, 123)
+                        if re < 0 { re = le }
+                        iface_ms.r_off[im] = intern_trim(b, arw, re - arw)
+                        iface_ms.r_len[im] = trim_len(b, arw, re - arw)
+                    } else {
+                        iface_ms.r_off[im] = 0
+                        iface_ms.r_len[im] = 0
+                    }
+                    g_im_cnt += 1
+                    ifaces.m_cnt[ii] = ifaces.m_cnt[ii] + 1
+                }
+            }
+        }
+        q = le + 1
+    }
+    return cp + 1
+}
+
+fn parse_class_decl(b: i64, start: i64, lim: i64, kind: i64, is_shared: i64) -> i64 {
+    p = skip_ws(b, start, lim)
+    ne = scan_id_end(b, p, lim)
+    nl = ne - p
+    op = find_char(b, ne, lim, 123)
+    if op < 0 { return lim }
+    cp = match_brace(b, op, lim)
+    if cp < 0 { record_err(6701, 1, "unclosed class body"); return lim }
+
+    ii = -1
+    col = find_char(b, ne, op, 58)
+    if col >= 0 {
+        ins = skip_ws(b, col + 1, op)
+        ine = scan_id_end(b, ins, op)
+        ii = find_iface(b, ins, ine - ins)
+        if ii < 0 { record_err(6701, 1, "unknown interface in class declaration") }
+    }
+
+    ci = g_cls_cnt
+    classes.n_off[ci] = intern(b, p, nl)
+    classes.n_len[ci] = nl
+    classes.kind[ci] = kind
+    classes.is_shared[ci] = is_shared
+    classes.iface_idx[ci] = ii
+    classes.f_start[ci] = g_fld_cnt
+    classes.f_cnt[ci] = 0
+    classes.m_start[ci] = g_mth_cnt
+    classes.m_cnt[ci] = 0
+    classes.has_init[ci] = 0
+    classes.has_deinit[ci] = 0
+    classes.tag[ci] = ci + 1
+    g_cls_cnt += 1
+    if kind == 0 and is_shared == 0 { g_need_arena = 1 }
+    if is_shared == 1 { g_need_c7 = 1 }
+
+    q = op + 1
+    loop q < cp {
+        le = line_end(b, q, cp)
+        t = skip_ws(b, q, le)
+        if t >= le or rd(b, t) == 35 { q = le + 1; continue }
+
+        if kw_at(b, t, le, "deinit") == 1 {
+            dop = find_char(b, t, cp, 123)
+            dcp = match_brace(b, dop, cp)
+            if dop >= 0 and dcp > dop {
+                classes.has_deinit[ci] = 1
+                classes.db_off[ci] = intern(b, dop + 1, dcp - dop - 1)
+                classes.db_len[ci] = dcp - dop - 1
+                q = dcp + 1; continue
+            }
+        }
+        if kw_at(b, t, le, "fn") == 1 {
+            ms = skip_ws(b, t + 2, le)
+            me = scan_id_end(b, ms, le)
+            lp = find_char(b, me, le, 40)
+            rp = match_paren(b, lp, le)
+            mop = find_char(b, rp, cp, 123)
+            mcp = match_brace(b, mop, cp)
+            if lp >= 0 and rp > lp and mop >= 0 and mcp > mop {
+                ps = skip_ws(b, lp + 1, rp)
+                if kw_at(b, ps, rp, "self") == 1 {
+                    ps = skip_ws(b, ps + 4, rp)
+                    if ps < rp and rd(b, ps) == 58 {
+                        ps = find_char(b, ps, rp, 44)
+                        if ps < 0 { ps = rp }
+                    }
+                    if ps < rp and rd(b, ps) == 44 { ps = skip_ws(b, ps + 1, rp) }
+                }
+                if eq_lit(b, ms, me - ms, "init") == 1 {
+                    classes.has_init[ci] = 1
+                    classes.ip_off[ci] = intern_trim(b, ps, rp - ps)
+                    classes.ip_len[ci] = trim_len(b, ps, rp - ps)
+                    classes.ib_off[ci] = intern(b, mop + 1, mcp - mop - 1)
+                    classes.ib_len[ci] = mcp - mop - 1
+                } else if eq_lit(b, ms, me - ms, "deinit") == 1 {
+                    classes.has_deinit[ci] = 1
+                    classes.db_off[ci] = intern(b, mop + 1, mcp - mop - 1)
+                    classes.db_len[ci] = mcp - mop - 1
+                } else {
+                    arw = -1
+                    k = rp + 1
+                    loop k + 1 < mop {
+                        if rd(b, k) == 45 and rd(b, k + 1) == 62 { arw = k + 2; break }
+                        k += 1
+                    }
+                    mi = g_mth_cnt
+                    methods.n_off[mi] = intern(b, ms, me - ms)
+                    methods.n_len[mi] = me - ms
+                    methods.p_off[mi] = intern_trim(b, ps, rp - ps)
+                    methods.p_len[mi] = trim_len(b, ps, rp - ps)
+                    if arw >= 0 {
+                        methods.r_off[mi] = intern_trim(b, arw, mop - arw)
+                        methods.r_len[mi] = trim_len(b, arw, mop - arw)
+                    } else {
+                        methods.r_off[mi] = 0
+                        methods.r_len[mi] = 0
+                    }
+                    methods.b_off[mi] = intern(b, mop + 1, mcp - mop - 1)
+                    methods.b_len[mi] = mcp - mop - 1
+                    methods.cls_idx[mi] = ci
+                    methods.is_no_rc[mi] = 0
+                    g_mth_cnt += 1
+                    classes.m_cnt[ci] = classes.m_cnt[ci] + 1
+                }
+                q = mcp + 1; continue
+            }
+        }
+        # Field declaration: `[weak] name: type`
+        fs = t
+        is_wk = 0
+        if kw_at(b, fs, le, "weak") == 1 { is_wk = 1; fs = skip_ws(b, fs + 4, le); g_need_c7 = 1 }
+        fe = scan_id_end(b, fs, le)
+        fc = skip_ws(b, fe, le)
+        if fe > fs and fc < le and rd(b, fc) == 58 {
+            fi = g_fld_cnt
+            fields.n_off[fi] = intern(b, fs, fe - fs)
+            fields.n_len[fi] = fe - fs
+            fields.off_b[fi] = (1 + classes.f_cnt[ci]) * 8
+            fields.is_weak[fi] = is_wk
+            fields.cls_idx[fi] = ci
+            g_fld_cnt += 1
+            classes.f_cnt[ci] = classes.f_cnt[ci] + 1
+        }
+        q = le + 1
+    }
+    return cp + 1
+}
+
+# ---- Rewrite `self.field`, `obj.field`, `obj.method()`, `Cls.new()`, `a ?? b` inside any code span ----
+fn emit_rewritten_expr_chunk(b: i64, s: i64, e: i64, self_ci: i64) {
+    p = s
+    in_s = 0
+    loop p < e {
+        c = rd(b, p)
+        if in_s == 1 {
+            o_ch(c)
+            if c == 92 and p + 1 < e { p += 1; o_ch(rd(b, p)) }
+            else if c == 34 { in_s = 0 }
+            p += 1; continue
+        }
+        if c == 34 { in_s = 1; o_ch(c); p += 1; continue }
+        if c == 35 { o_span(b, p, e - p); break }
+
+        if c >= 48 and c <= 57 {
+            ne = p
+            loop ne < e and rd(b, ne) >= 48 and rd(b, ne) <= 57 { ne += 1 }
+            ws = skip_ws(b, ne, e)
+            if starts_lit(b, ws, e, "??") == 1 {
+                rhs_s = skip_ws(b, ws + 2, e)
+                rhs_e = rhs_s
+                loop rhs_e < e and (is_idc(rd(b, rhs_e)) == 1) { rhs_e += 1 }
+                if rhs_e > rhs_s {
+                    o_str("__c6_coalesce("); o_span(b, p, ne - p); o_str(", ")
+                    o_span(b, rhs_s, rhs_e - rhs_s); o_ch(41)
+                    p = rhs_e; continue
+                }
+            }
+            o_span(b, p, ne - p); p = ne; continue
+        }
+
+        if is_id0(c) == 1 {
+            ie = scan_id_end(b, p, e)
+            il = ie - p
+            # Check `a ?? b` simple null-coalescing (ident ?? ident|int)
+            ws = skip_ws(b, ie, e)
+            if starts_lit(b, ws, e, "??") == 1 {
+                rhs_s = skip_ws(b, ws + 2, e)
+                rhs_e = rhs_s
+                loop rhs_e < e and is_idc(rd(b, rhs_e)) == 1 { rhs_e += 1 }
+                if rhs_e > rhs_s {
+                    o_str("__c6_coalesce(")
+                    if self_ci >= 0 and eq_lit(b, p, il, "self") == 1 { o_str("self") }
+                    else { o_span(b, p, il) }
+                    o_str(", ")
+                    o_span(b, rhs_s, rhs_e - rhs_s)
+                    o_ch(41)
+                    p = rhs_e; continue
+                }
+            }
+            # Check `Cls.new(` or `Cls.arc_new(`
+            if ie < e and rd(b, ie) == 46 {
+                ci = find_class(b, p, il)
+                ms = ie + 1
+                me = scan_id_end(b, ms, e)
+                ml = me - ms
+                if ci >= 0 and me < e and rd(b, me) == 40 {
+                    o_span(p_str(), classes.n_off[ci], classes.n_len[ci])
+                    o_ch(95); o_span(b, ms, ml); o_ch(40)
+                    p = me + 1; continue
+                }
+                # Check `self.field` / `self.method(`
+                if self_ci >= 0 and eq_lit(b, p, il, "self") == 1 {
+                    fi = find_field(self_ci, b, ms, ml)
+                    if fi >= 0 {
+                        eqp = skip_ws(b, me, e)
+                        if eqp < e and rd(b, eqp) == 61 and (eqp + 1 >= e or rd(b, eqp + 1) != 61) {
+                            o_str("_ = __mem_st64(self + "); o_int(fields.off_b[fi]); o_str(", ")
+                            re = line_end(b, eqp + 1, e)
+                            emit_rewritten_expr_chunk(b, skip_ws(b, eqp + 1, re), re, self_ci)
+                            o_ch(41)
+                            p = re; continue
+                        }
+                        if fields.is_weak[fi] == 1 { o_str("__c7_weak_get(") }
+                        o_str("__mem_ld64(self + "); o_int(fields.off_b[fi]); o_ch(41)
+                        if fields.is_weak[fi] == 1 { o_ch(41) }
+                        p = me; continue
+                    }
+                    mi = find_method(self_ci, b, ms, ml)
+                    if mi >= 0 and me < e and rd(b, me) == 40 {
+                        o_span(p_str(), classes.n_off[self_ci], classes.n_len[self_ci])
+                        o_ch(95); o_span(b, ms, ml); o_str("(self")
+                        ap = skip_ws(b, me + 1, e)
+                        if ap < e and rd(b, ap) != 41 { o_str(", ") }
+                        p = me + 1; continue
+                    }
+                }
+                # Check registered variable `obj.field` / `obj.method(`
+                vi = find_var(b, p, il)
+                if vi >= 0 {
+                    if vars.is_iface[vi] == 1 {
+                        ii = vars.cls_idx[vi]
+                        imi = find_iface_method(ii, b, ms, ml)
+                        if imi >= 0 and me < e and rd(b, me) == 40 {
+                            o_span(p_str(), ifaces.n_off[ii], ifaces.n_len[ii])
+                            o_ch(95); o_span(b, ms, ml); o_ch(40)
+                            o_span(b, p, il)
+                            ap = skip_ws(b, me + 1, e)
+                            if ap < e and rd(b, ap) != 41 { o_str(", ") }
+                            p = me + 1; continue
+                        }
+                    } else {
+                        vci = vars.cls_idx[vi]
+                        fi = find_field(vci, b, ms, ml)
+                        if fi >= 0 {
+                            eqp = skip_ws(b, me, e)
+                            if eqp < e and rd(b, eqp) == 61 and (eqp + 1 >= e or rd(b, eqp + 1) != 61) {
+                                o_str("_ = __mem_st64("); o_span(b, p, il); o_str(" + ")
+                                o_int(fields.off_b[fi]); o_str(", ")
+                                re = line_end(b, eqp + 1, e)
+                                emit_rewritten_expr_chunk(b, skip_ws(b, eqp + 1, re), re, self_ci)
+                                o_ch(41)
+                                p = re; continue
+                            }
+                            if fields.is_weak[fi] == 1 { o_str("__c7_weak_get(") }
+                            o_str("__mem_ld64("); o_span(b, p, il); o_str(" + ")
+                            o_int(fields.off_b[fi]); o_ch(41)
+                            if fields.is_weak[fi] == 1 { o_ch(41) }
+                            p = me; continue
+                        }
+                        mi = find_method(vci, b, ms, ml)
+                        if mi >= 0 and me < e and rd(b, me) == 40 {
+                            o_span(p_str(), classes.n_off[vci], classes.n_len[vci])
+                            o_ch(95); o_span(b, ms, ml); o_ch(40)
+                            o_span(b, p, il)
+                            ap = skip_ws(b, me + 1, e)
+                            if ap < e and rd(b, ap) != 41 { o_str(", ") }
+                            p = me + 1; continue
+                        }
+                    }
+                }
+            }
+            o_span(b, p, il)
+            p = ie; continue
+        }
+        o_ch(c); p += 1
+    }
+}
+
+fn emit_class_def(ci: i64) {
+    no = classes.n_off[ci]; nl = classes.n_len[ci]
+    k = classes.kind[ci]
+    o_str("# --- class "); o_span(p_str(), no, nl); o_str(" ---\n")
+    o_str("const "); o_span(p_str(), no, nl); o_str("_TAG = "); o_int(classes.tag[ci]); o_nl()
+    o_str("const "); o_span(p_str(), no, nl); o_str("_SIZE = "); o_int((1 + classes.f_cnt[ci]) * 8); o_nl()
+
+    if k == 2 {
+        # soa class: columnar buffers
+        fs = classes.f_start[ci]; fe = fs + classes.f_cnt[ci]
+        for fi in fs..fe {
+            o_str("buf "); o_span(p_str(), no, nl); o_ch(95)
+            o_span(p_str(), fields.n_off[fi], fields.n_len[fi]); o_str("[1024]\n")
+        }
+        o_str("var "); o_span(p_str(), no, nl); o_str("_len: i64 = 0\n")
+        o_str("fn "); o_span(p_str(), no, nl); o_str("_count() -> i64 = "); o_span(p_str(), no, nl); o_str("_len\n")
+        o_str("fn "); o_span(p_str(), no, nl); o_str("_push(")
+        for fi in fs..fe {
+            if fi > fs { o_str(", ") }
+            o_span(p_str(), fields.n_off[fi], fields.n_len[fi]); o_str(": i64")
+        }
+        o_str(") -> i64 {\n")
+        o_str("    if "); o_span(p_str(), no, nl); o_str("_len >= 1024 { return -1 }\n")
+        o_str("    idx = "); o_span(p_str(), no, nl); o_str("_len\n")
+        for fi in fs..fe {
+            o_str("    "); o_span(p_str(), no, nl); o_ch(95)
+            o_span(p_str(), fields.n_off[fi], fields.n_len[fi]); o_str("[idx] = ")
+            o_span(p_str(), fields.n_off[fi], fields.n_len[fi]); o_nl()
+        }
+        o_str("    "); o_span(p_str(), no, nl); o_str("_len += 1\n    return idx\n}\n")
+        for fi in fs..fe {
+            o_str("fn "); o_span(p_str(), no, nl); o_str("_get_")
+            o_span(p_str(), fields.n_off[fi], fields.n_len[fi]); o_str("(idx: i64) -> i64 = ")
+            o_span(p_str(), no, nl); o_ch(95)
+            o_span(p_str(), fields.n_off[fi], fields.n_len[fi]); o_str("[idx]\n")
+            o_str("fn "); o_span(p_str(), no, nl); o_str("_set_")
+            o_span(p_str(), fields.n_off[fi], fields.n_len[fi]); o_str("(idx: i64, v: i64) { ")
+            o_span(p_str(), no, nl); o_ch(95)
+            o_span(p_str(), fields.n_off[fi], fields.n_len[fi]); o_str("[idx] = v }\n")
+        }
+        return
+    }
+
+    # init helper
+    if classes.has_init[ci] == 1 {
+        o_str("fn "); o_span(p_str(), no, nl); o_str("_init(self: i64")
+        if classes.ip_len[ci] > 0 { o_str(", "); o_span(p_str(), classes.ip_off[ci], classes.ip_len[ci]) }
+        o_str(") {\n")
+        emit_rewritten_expr_chunk(p_str(), classes.ib_off[ci], classes.ib_off[ci] + classes.ib_len[ci], ci)
+        o_str("\n}\n")
+    }
+    # deinit helper
+    o_str("fn "); o_span(p_str(), no, nl); o_str("_deinit(self: i64) {\n")
+    if classes.has_deinit[ci] == 1 {
+        emit_rewritten_expr_chunk(p_str(), classes.db_off[ci], classes.db_off[ci] + classes.db_len[ci], ci)
+        o_nl()
+    }
+    o_str("}\n")
+
+    # Constructor: `class` uses arena.alloc_local (zero mfence!); `@shared` uses slab ARC
+    if k == 0 {
+        o_str("fn "); o_span(p_str(), no, nl); o_str("_new(ar: i64")
+        if classes.has_init[ci] == 1 and classes.ip_len[ci] > 0 {
+            o_str(", "); o_span(p_str(), classes.ip_off[ci], classes.ip_len[ci])
+        }
+        o_str(") -> i64 {\n")
+        o_str("    self = __c6_bump(ar, "); o_span(p_str(), no, nl); o_str("_SIZE)\n")
+        o_str("    if self == 0 { return 0 }\n")
+        o_str("    _ = __mem_st64(self, "); o_span(p_str(), no, nl); o_str("_TAG)\n")
+        if classes.has_init[ci] == 1 {
+            o_str("    "); o_span(p_str(), no, nl); o_str("_init(self")
+            if classes.ip_len[ci] > 0 {
+                # Emit bare parameter names
+                pp = classes.ip_off[ci]; pe = pp + classes.ip_len[ci]
+                loop pp < pe {
+                    pp = skip_ws(p_str(), pp, pe)
+                    pne = scan_id_end(p_str(), pp, pe)
+                    if pne > pp { o_str(", "); o_span(p_str(), pp, pne - pp) }
+                    cma = find_char(p_str(), pne, pe, 44)
+                    if cma < 0 { break }
+                    pp = cma + 1
+                }
+            }
+            o_str(")\n")
+        }
+        o_str("    return self\n}\n")
+    }
+    if classes.is_shared[ci] == 1 {
+        o_str("fn "); o_span(p_str(), no, nl); o_str("_arc_new(pool: i64")
+        if classes.has_init[ci] == 1 and classes.ip_len[ci] > 0 {
+            o_str(", "); o_span(p_str(), classes.ip_off[ci], classes.ip_len[ci])
+        }
+        o_str(") -> i64 {\n")
+        o_str("    self = __c7_anew(pool, "); o_span(p_str(), no, nl); o_str("_TAG)\n")
+        o_str("    if self == 0 { return 0 }\n")
+        o_str("    _ = __mem_st64(self, "); o_span(p_str(), no, nl); o_str("_TAG)\n")
+        if classes.has_init[ci] == 1 {
+            o_str("    "); o_span(p_str(), no, nl); o_str("_init(self")
+            if classes.ip_len[ci] > 0 {
+                pp = classes.ip_off[ci]; pe = pp + classes.ip_len[ci]
+                loop pp < pe {
+                    pp = skip_ws(p_str(), pp, pe)
+                    pne = scan_id_end(p_str(), pp, pe)
+                    if pne > pp { o_str(", "); o_span(p_str(), pp, pne - pp) }
+                    cma = find_char(p_str(), pne, pe, 44)
+                    if cma < 0 { break }
+                    pp = cma + 1
+                }
+            }
+            o_str(")\n")
+        }
+        o_str("    return self\n}\n")
+        o_str("fn "); o_span(p_str(), no, nl); o_str("_retain(self: i64) -> i64 = __c7_aget(self)\n")
+        o_str("fn "); o_span(p_str(), no, nl); o_str("_release(pool: i64, self: i64, cnt_ptr: i64) -> i64 {\n")
+        o_str("    if self != 0 and atomic.load(self - 16) == 1 { "); o_span(p_str(), no, nl); o_str("_deinit(self) }\n")
+        o_str("    return __c7_aput(pool, self, cnt_ptr)\n}\n")
+    }
+
+    # Field accessors
+    fs = classes.f_start[ci]; fe = fs + classes.f_cnt[ci]
+    for fi in fs..fe {
+        o_str("fn "); o_span(p_str(), no, nl); o_str("_get_")
+        o_span(p_str(), fields.n_off[fi], fields.n_len[fi])
+        o_str("(self: i64) -> i64 = __mem_ld64(self + "); o_int(fields.off_b[fi]); o_str(")\n")
+        o_str("fn "); o_span(p_str(), no, nl); o_str("_set_")
+        o_span(p_str(), fields.n_off[fi], fields.n_len[fi])
+        o_str("(self: i64, v: i64) { _ = __mem_st64(self + "); o_int(fields.off_b[fi]); o_str(", v) }\n")
+    }
+    # Methods
+    ms = classes.m_start[ci]; me = ms + classes.m_cnt[ci]
+    for mi in ms..me {
+        o_str("fn "); o_span(p_str(), no, nl); o_ch(95)
+        o_span(p_str(), methods.n_off[mi], methods.n_len[mi])
+        o_str("(self: i64")
+        if methods.p_len[mi] > 0 { o_str(", "); o_span(p_str(), methods.p_off[mi], methods.p_len[mi]) }
+        o_ch(41)
+        if methods.r_len[mi] > 0 { o_str(" -> "); o_span(p_str(), methods.r_off[mi], methods.r_len[mi]) }
+        o_str(" {\n")
+        emit_rewritten_expr_chunk(p_str(), methods.b_off[mi], methods.b_off[mi] + methods.b_len[mi], ci)
+        o_str("\n}\n")
+    }
+    o_nl()
+}
+
+fn verify_and_emit_ifaces() {
+    for ii in 0..g_if_cnt {
+        ms = ifaces.m_start[ii]; me = ms + ifaces.m_cnt[ii]
+        for im in ms..me {
+            o_str("fn "); o_span(p_str(), ifaces.n_off[ii], ifaces.n_len[ii]); o_ch(95)
+            o_span(p_str(), iface_ms.n_off[im], iface_ms.n_len[im])
+            o_str("(self: i64")
+            if iface_ms.p_len[im] > 0 { o_str(", "); o_span(p_str(), iface_ms.p_off[im], iface_ms.p_len[im]) }
+            o_ch(41)
+            if iface_ms.r_len[im] > 0 { o_str(" -> "); o_span(p_str(), iface_ms.r_off[im], iface_ms.r_len[im]) }
+            o_str(" {\n    _tag = __mem_ld64(self)\n")
+            for ci in 0..g_cls_cnt {
+                if classes.iface_idx[ci] == ii {
+                    if find_method(ci, p_str(), iface_ms.n_off[im], iface_ms.n_len[im]) < 0 {
+                        record_err(6702, 1, "class does not implement required interface method")
+                    } else {
+                        o_str("    if _tag == "); o_span(p_str(), classes.n_off[ci], classes.n_len[ci])
+                        o_str("_TAG { return "); o_span(p_str(), classes.n_off[ci], classes.n_len[ci])
+                        o_ch(95); o_span(p_str(), iface_ms.n_off[im], iface_ms.n_len[im])
+                        o_str("(self")
+                        if iface_ms.p_len[im] > 0 {
+                            pp = iface_ms.p_off[im]; pe = pp + iface_ms.p_len[im]
+                            loop pp < pe {
+                                pp = skip_ws(p_str(), pp, pe)
+                                pne = scan_id_end(p_str(), pp, pe)
+                                if pne > pp { o_str(", "); o_span(p_str(), pp, pne - pp) }
+                                cma = find_char(p_str(), pne, pe, 44)
+                                if cma < 0 { break }
+                                pp = cma + 1
+                            }
+                        }
+                        o_str(") }\n")
+                    }
+                }
+            }
+            if iface_ms.r_len[im] > 0 { o_str("    return 0\n") }
+            o_str("}\n")
+        }
+    }
+    o_nl()
+}
+
+# ---- Pass 2: collect decls into tables & copy non-decl source to g_body ----
+fn run_pass2() {
+    b = p_p1()
+    lim = g_p1_len
+    pb = sys.slice_ptr(g_body[0..65536])
+    blen = 0
+    p = 0
+    loop p < lim {
+        le = line_end(b, p, lim)
+        t = skip_ws(b, p, le)
+        if kw_at(b, t, le, "interface") == 1 {
+            p = parse_iface_decl(b, t, lim); continue
+        }
+        if starts_lit(b, t, le, "@shared") == 1 {
+            cl = skip_ws(b, t + 7, le)
+            if kw_at(b, cl, le, "class") == 1 {
+                p = parse_class_decl(b, cl + 5, lim, 0, 1); continue
+            }
+        }
+        if kw_at(b, t, le, "value") == 1 {
+            cl = skip_ws(b, t + 5, le)
+            if kw_at(b, cl, le, "class") == 1 {
+                p = parse_class_decl(b, cl + 5, lim, 1, 0); continue
+            }
+        }
+        if kw_at(b, t, le, "soa") == 1 {
+            cl = skip_ws(b, t + 3, le)
+            if kw_at(b, cl, le, "class") == 1 {
+                p = parse_class_decl(b, cl + 5, lim, 2, 0); continue
+            }
+        }
+        if kw_at(b, t, le, "class") == 1 {
+            p = parse_class_decl(b, t + 5, lim, 0, 0); continue
+        }
+        # Preserve line in g_body (rewrite @core(6) -> @core(5))
+        if starts_lit(b, t, le, "@core(6)") == 1 {
+            blen = strata_c67_rt.ap_line(pb, blen, 65536, "@core(5)")
+        } else {
+            for i in p..le {
+                if blen < 65536 { wr(pb, blen, rd(b, i)); blen += 1 }
+            }
+            if blen < 65536 { wr(pb, blen, 10); blen += 1 }
+        }
+        p = le + 1
+    }
+
+    # Emit header imports & runtime helpers before declarations
+    g_out_len = 0
+    o_str("@core(5)\n")
+    if g_need_arena == 1 and g_has_arena_imp == 0 { o_str("import std.arena\n") }
+    if g_need_c7 == 1 and g_has_atomic_imp == 0 { o_str("import std.atomic\n") }
+    g_out_len = strata_c67_rt.emit_c6_helpers(p_out(), g_out_len, 196608)
+    if g_need_c7 == 1 {
+        g_out_len = strata_c67_rt.emit_c7_helpers(p_out(), g_out_len, 196608)
+    }
+
+    # Hoist top-level `import `, `var `, `const `, `buf ` lines before classes so
+    # class methods and `deinit` blocks can reference global state cleanly.
+    hp = 0
+    hd = 0
+    loop hp < blen {
+        hle = line_end(pb, hp, blen)
+        ht = skip_ws(pb, hp, hle)
+        if hd == 0 and (kw_at(pb, ht, hle, "import") == 1 or kw_at(pb, ht, hle, "var") == 1 or kw_at(pb, ht, hle, "const") == 1 or kw_at(pb, ht, hle, "buf") == 1) {
+            o_span(pb, hp, hle - hp); o_nl()
+        }
+        hk = ht
+        loop hk < hle {
+            hc = rd(pb, hk)
+            if hc == 35 { break }
+            if hc == 123 { hd += 1 }
+            else if hc == 125 and hd > 0 { hd -= 1 }
+            hk += 1
+        }
+        hp = hle + 1
+    }
+
+    # Emit classes & verified interface dispatchers
+    for ci in 0..g_cls_cnt { emit_class_def(ci) }
+    verify_and_emit_ifaces()
+
+    # Emit remaining user code with `with` RAII, typed fn params, var tracking & member rewrites
+    emit_body(pb, blen)
+}
+
+fn emit_fn_sig_and_track(b: i64, p: i64, le: i64) {
+    lp = find_char(b, p, le, 40)
+    if lp < 0 { emit_rewritten_expr_chunk(b, p, le, -1); o_nl(); return }
+    rp = match_paren(b, lp, le)
+    if rp < 0 { emit_rewritten_expr_chunk(b, p, le, -1); o_nl(); return }
+    o_span(b, p, lp + 1 - p)
+    q = lp + 1
+    first = 1
+    loop q < rp {
+        q = skip_ws(b, q, rp)
+        if q >= rp { break }
+        pne = scan_id_end(b, q, rp)
+        col = skip_ws(b, pne, rp)
+        if first == 0 { o_str(", ") }
+        first = 0
+        if pne > q and col < rp and rd(b, col) == 58 {
+            ts = skip_ws(b, col + 1, rp)
+            te = scan_id_end(b, ts, rp)
+            ci = find_class(b, ts, te - ts)
+            ii = find_iface(b, ts, te - ts)
+            o_span(b, q, pne - q)
+            if ci >= 0 {
+                o_str(": i64")
+                add_var(b, q, pne - q, ci, 0, 0, g_brace_depth + 1)
+                q = te
+            } else if ii >= 0 {
+                o_str(": i64")
+                add_var(b, q, pne - q, ii, 1, 0, g_brace_depth + 1)
+                q = te
+            } else {
+                cma = find_char(b, col, rp, 44)
+                if cma < 0 { cma = rp }
+                o_span(b, col, cma - col)
+                q = cma
+            }
+        } else {
+            cma = find_char(b, q, rp, 44)
+            if cma < 0 { cma = rp }
+            o_span(b, q, cma - q)
+            q = cma
+        }
+        cma2 = find_char(b, q, rp, 44)
+        if cma2 < 0 { break }
+        q = cma2 + 1
+    }
+    o_span(b, rp, le - rp)
+    o_nl()
+}
+
+fn emit_body(b: i64, lim: i64) {
+    p = 0
+    g_brace_depth = 0
+    g_var_cnt = 0
+    g_with_cnt = 0
+    loop p < lim {
+        le = line_end(b, p, lim)
+        t = skip_ws(b, p, le)
+
+        # Skip duplicate @core(5) and hoisted top-level import/var/const/buf lines
+        if starts_lit(b, t, le, "@core(5)") == 1 { p = le + 1; continue }
+        if g_brace_depth == 0 and (kw_at(b, t, le, "import") == 1 or kw_at(b, t, le, "var") == 1 or kw_at(b, t, le, "const") == 1 or kw_at(b, t, le, "buf") == 1) {
+            p = le + 1; continue
+        }
+
+        # Handle closing brace: emit LIFO `deinit` / `release` for any `with` at this depth
+        if t < le and rd(b, t) == 125 {
+            loop g_with_cnt > 0 and withs.depth[g_with_cnt - 1] == g_brace_depth {
+                wi = g_with_cnt - 1
+                ci = withs.cls_idx[wi]
+                o_span(b, p, t - p); o_str("    ")
+                o_span(p_str(), classes.n_off[ci], classes.n_len[ci])
+                if withs.is_arc[wi] == 1 {
+                    o_str("_release("); o_span(p_str(), withs.pool_off[wi], withs.pool_len[wi])
+                    o_str(", "); o_span(p_str(), withs.v_off[wi], withs.v_len[wi]); o_str(", 0)\n")
+                } else {
+                    o_str("_deinit("); o_span(p_str(), withs.v_off[wi], withs.v_len[wi]); o_str(")\n")
+                }
+                g_with_cnt -= 1
+            }
+            pop_vars_above(g_brace_depth - 1)
+            g_brace_depth -= 1
+            if g_brace_depth < 0 { g_brace_depth = 0 }
+            o_span(b, p, le - p); o_nl()
+            p = le + 1; continue
+        }
+
+        # Track fn signature with class/interface parameter types
+        if kw_at(b, t, le, "fn") == 1 {
+            emit_fn_sig_and_track(b, p, le)
+            if find_char(b, t, le, 123) >= 0 and find_char(b, t, le, 125) < 0 { g_brace_depth += 1 }
+            p = le + 1; continue
+        }
+
+        # Handle `with x = Cls.new(...) {` / `with x = Cls.arc_new(pool, ...) {`
+        if kw_at(b, t, le, "with") == 1 and starts_lit(b, skip_ws(b, t + 4, le), le, "mock") == 0 {
+            vs = skip_ws(b, t + 4, le); ve = scan_id_end(b, vs, le)
+            eqp = skip_ws(b, ve, le)
+            if ve > vs and eqp < le and rd(b, eqp) == 61 {
+                cs = skip_ws(b, eqp + 1, le); ce = scan_id_end(b, cs, le)
+                ci = find_class(b, cs, ce - cs)
+                if ci >= 0 and (starts_lit(b, ce, le, ".new(") == 1 or starts_lit(b, ce, le, ".arc_new(") == 1) {
+                    is_a = 0
+                    if starts_lit(b, ce, le, ".arc_new(") == 1 { is_a = 1 }
+                    op_p = find_char(b, ce, le, 40)
+                    cp_p = match_paren(b, op_p, le)
+                    pool_off = 0; pool_len = 0
+                    if is_a == 1 and op_p >= 0 and cp_p > op_p {
+                        ps = skip_ws(b, op_p + 1, cp_p)
+                        pe = scan_id_end(b, ps, cp_p)
+                        pool_off = intern(b, ps, pe - ps); pool_len = pe - ps
+                    }
+                    g_brace_depth += 1
+                    g_with_total += 1
+                    withs.v_off[g_with_cnt] = intern(b, vs, ve - vs)
+                    withs.v_len[g_with_cnt] = ve - vs
+                    withs.cls_idx[g_with_cnt] = ci
+                    withs.is_arc[g_with_cnt] = is_a
+                    withs.pool_off[g_with_cnt] = pool_off
+                    withs.pool_len[g_with_cnt] = pool_len
+                    withs.depth[g_with_cnt] = g_brace_depth
+                    g_with_cnt += 1
+                    add_var(b, vs, ve - vs, ci, 0, is_a, g_brace_depth)
+                    o_span(b, p, t - p)
+                    emit_rewritten_expr_chunk(b, vs, find_char(b, eqp, le, 123), -1)
+                    o_nl()
+                    p = le + 1; continue
+                }
+            }
+        }
+
+        # Track variable binding `x = Cls.new(...)` or `x = Cls.arc_new(...)` or `x: Iface = ...`
+        vs = t; ve = scan_id_end(b, vs, le)
+        if ve > vs {
+            nxt = skip_ws(b, ve, le)
+            if nxt < le and rd(b, nxt) == 61 and (nxt + 1 >= le or rd(b, nxt + 1) != 61) {
+                cs = skip_ws(b, nxt + 1, le); ce = scan_id_end(b, cs, le)
+                ci = find_class(b, cs, ce - cs)
+                if ci >= 0 and (starts_lit(b, ce, le, ".new(") == 1 or starts_lit(b, ce, le, ".arc_new(") == 1) {
+                    is_a = 0
+                    if starts_lit(b, ce, le, ".arc_new(") == 1 { is_a = 1 }
+                    add_var(b, vs, ve - vs, ci, 0, is_a, g_brace_depth)
+                }
+            } else if nxt < le and rd(b, nxt) == 58 {
+                ts = skip_ws(b, nxt + 1, le); te = scan_id_end(b, ts, le)
+                ii = find_iface(b, ts, te - ts)
+                ci = find_class(b, ts, te - ts)
+                if ii >= 0 {
+                    add_var(b, vs, ve - vs, ii, 1, 0, g_brace_depth)
+                    eqp = find_char(b, te, le, 61)
+                    if eqp >= 0 {
+                        o_span(b, p, ve - p); o_ch(32)
+                        emit_rewritten_expr_chunk(b, eqp, le, -1); o_nl()
+                        p = le + 1; continue
+                    }
+                } else if ci >= 0 {
+                    add_var(b, vs, ve - vs, ci, 0, 0, g_brace_depth)
+                    eqp = find_char(b, te, le, 61)
+                    if eqp >= 0 {
+                        o_span(b, p, ve - p); o_ch(32)
+                        emit_rewritten_expr_chunk(b, eqp, le, -1); o_nl()
+                        p = le + 1; continue
+                    }
+                }
+            }
+        }
+
+        emit_rewritten_expr_chunk(b, p, le, -1)
+        o_nl()
+        # Update brace depth for regular lines
+        k = t
+        in_s = 0
+        loop k < le {
+            ch = rd(b, k)
+            if in_s == 1 {
+                if ch == 92 { k += 2; continue }
+                if ch == 34 { in_s = 0 }
+            } else {
+                if ch == 34 { in_s = 1 }
+                else if ch == 35 { break }
+                else if ch == 123 { g_brace_depth += 1 }
+                else if ch == 125 {
+                    pop_vars_above(g_brace_depth - 1)
+                    g_brace_depth -= 1
+                    if g_brace_depth < 0 { g_brace_depth = 0 }
+                }
+            }
+            k += 1
+        }
+        p = le + 1
+    }
+}
+
+fn read_input(path: []u8) -> i64 {
+    if path.len <= 0 or path.len >= 4090 { return -1 }
+    pz = sys.slice_ptr(g_path[0..4096])
+    for i in 0..path.len { wr(pz, i, path[i]) }
+    wr(pz, path.len, 0)
+    fd = sys.open(pz, 0, 0)
+    if fd < 0 { return -1 }
+    total = 0
+    loop total < 131072 {
+        r = sys.read(fd, p_src() + total, 131072 - total)
+        if r <= 0 { break }
+        total += r
+    }
+    sys.close(fd)
+    g_src_len = total
+    return 0
+}
+
+fn write_output(path: []u8, ptr: i64, n: i64) -> i64 {
+    if path.len <= 0 or path.len >= 4090 { return -1 }
+    pz = sys.slice_ptr(g_opath[0..4096])
+    for i in 0..path.len { wr(pz, i, path[i]) }
+    wr(pz, path.len, 0)
+    fd = sys.open(pz, 577, 420)
+    if fd < 0 { return -1 }
+    rc = strata_common.write_all(fd, ptr, n)
+    sys.close(fd)
+    return rc
+}
+
+fn emit_json_report(inp: []u8) {
+    ok = 0
+    if g_err_cnt == 0 { ok = 1 }
+    strata_common.j_begin("c67", ok)
+    strata_common.j_kv_str(1, "input", inp)
+    if g_target == 6 { strata_common.j_kv_str(1, "target", "core6") }
+    else { strata_common.j_kv_str(1, "target", "core5") }
+    strata_common.j_kv_int(1, "classes", g_cls_cnt)
+    strata_common.j_kv_int(1, "interfaces", g_if_cnt)
+    strata_common.j_kv_int(1, "fused_loops", g_fused_cnt)
+    strata_common.j_kv_int(1, "with_blocks", g_with_total)
+    strata_common.j_kv_int(1, "no_rc_checked", g_norc_cnt)
+    strata_common.j_kv_int(1, "errors", g_err_cnt)
+    strata_common.j_kv_int(1, "error_code", g_err_code)
+    strata_common.j_end()
+}
+
+# ---- CLI Entry ----
+g_target = 5
+argc = os.argc()
+if argc < 2 {
+    strata_common.puts(2, "usage: strata-c67 [--target=core5|core6] [--check] [--json] [-o <out.core>] <input.core>\n")
+    exit(2)
+}
+in_idx = -1
+out_idx = -1
+ai = 1
+loop ai < argc {
+    a = os.argv(ai)
+    if strata_common.str_eq(a, "--target=core6") == 1 { g_target = 6 }
+    else if strata_common.str_eq(a, "--target=core5") == 1 { g_target = 5 }
+    else if strata_common.str_eq(a, "--check") == 1 { g_check = 1 }
+    else if strata_common.str_eq(a, "--json") == 1 { g_json = 1 }
+    else if strata_common.str_eq(a, "-o") == 1 {
+        ai += 1
+        if ai >= argc { strata_common.puts(2, "error: missing path after -o\n"); exit(2) }
+        out_idx = ai; g_has_out = 1
+    } else {
+        in_idx = ai
+    }
+    ai += 1
+}
+if in_idx < 0 {
+    strata_common.puts(2, "error: missing input .core file\n")
+    exit(2)
+}
+in_path = os.argv(in_idx)
+if read_input(in_path) != 0 {
+    strata_common.puts(2, "error: cannot read input file\n")
+    exit(2)
+}
+
+run_pass1()
+if g_target == 6 {
+    if g_json == 1 { emit_json_report(in_path) }
+    else if g_err_cnt > 0 { strata_common.write_all(2, sys.slice_ptr(g_err[0..8192]), g_err_len); exit(1) }
+    else if g_check == 0 {
+        if g_has_out == 1 {
+            if write_output(os.argv(out_idx), p_p1(), g_p1_len) != 0 { exit(2) }
+        } else {
+            strata_common.write_all(1, p_p1(), g_p1_len)
+        }
+    }
+    if g_err_cnt > 0 { exit(1) }
+    exit(0)
+}
+
+run_pass2()
+if g_json == 1 {
+    emit_json_report(in_path)
+    if g_err_cnt > 0 { exit(1) }
+    exit(0)
+}
+if g_err_cnt > 0 {
+    strata_common.write_all(2, sys.slice_ptr(g_err[0..8192]), g_err_len)
+    exit(1)
+}
+if g_check == 0 {
+    if g_has_out == 1 {
+        if write_output(os.argv(out_idx), p_out(), g_out_len) != 0 {
+            strata_common.puts(2, "error: cannot write output file\n")
+            exit(2)
+        }
+    } else {
+        strata_common.write_all(1, p_out(), g_out_len)
+    }
+}
+exit(0)

@@ -5,7 +5,7 @@
 <h1 align="center">STRATA</h1>
 
 <p align="center">
-  <strong>Layered native programming system:</strong> <code>Core 0..7</code> strict onion (native lowering <code>Core 5 → Core 0</code>; <code>Core 6–7</code> prototypes) → Linux ELF64 · Windows PE32+ · 1-File Linux + Windows <code>x86_64</code> SUEF v1 Binaries.<br/>
+  <strong>Layered native programming system:</strong> <code>Core 0..7</code> strict onion (native <code>stratac</code> <code>Core 5 → Core 0</code> + standalone <code>strata-c67</code> <code>Core 7 → Core 6 → Core 5</code>) → Linux ELF64 · Windows PE32+ · 1-File Linux + Windows <code>x86_64</code> SUEF v1 Binaries.<br/>
   Zero <code>libc</code> · Zero GC in <code>Core 0–5</code> (no tracing GC at any level: <code>Core 6</code> arena + <code>deinit</code>, <code>Core 7</code> slab ARC/Perceus) · Zero VM · Zero internal FFI.
 </p>
 
@@ -30,9 +30,9 @@
 
 - **Zero `libc`, zero tracing GC, zero VM** — direct Linux/Windows syscalls with no GC by design across layers:
   - **`Core 0–5` (no GC, no ARC):** 100% explicit memory (`table`, `buf`, `std.arena`, `scope`, `defer`, `@must_close`).
-  - **`Core 6` (no GC, no hidden ARC):** OOP on explicit arena with deterministic `deinit` and `arena.alloc_local()` *(prototype via `exp/core67/*`)*.
-  - **`Core 7` (no tracing GC / no STW):** deterministic slab ARC + Perceus reuse-in-place, `weak`, `@shared`, `borrow`, `@no_rc`, CoW, and SSO *(prototype via `exp/core67/*`)*.
-- **One layered compiler (`Core 0 → Core 7` strict onion)** — native progressive lowering (`Core 5 → Core 0`, with `Core 6–7` via `exp/core67/*` prototypes) and no FFI boundary; write high-level logic and drop to `core1` assembly in the same `.core` file.
+  - **`Core 6` (no GC, no hidden ARC):** OOP on explicit arena with deterministic `deinit` and zero-`mfence` bump (`strata-c67` lowering + `exp/core67/*`).
+  - **`Core 7` (no tracing GC / no STW):** deterministic slab ARC + Perceus reuse-in-place, `weak`, `@shared`, `borrow`, `@no_rc`, CoW, SSO, and `fused` pipelines (`strata-c67` lowering + `exp/core67/*`).
+- **One layered compiler (`Core 0 → Core 7` strict onion)** — `stratac` lowers `Core 5 → Core 0` (`<= 608K` G7 budget), while `strata-c67` lowers `Core 7 → Core 6 → Core 5` cleanly with zero FFI boundary; write high-level logic and drop to `core1` assembly in the same `.core` file.
 - **Hardware-first data, SIMD & errors** — columnar `SoA` + runtime-dispatched AVX2/AVX-512 SIMD (with scalar fallback), opt-in `--vulkan` SPIR-V 1.3 compute, zero-cost `Option<T>` / `Result<T, E>` in `(rax, rdx)`, unconditional W^X.
 - **Quality is part of the language** — built-in `test`, `with mock`, `@mutate(100)`, `fuzz`, `benchmark`, static `--stack-budget` / `--emit-seccomp`, and Headless GUI testing (`ui.dump()`) — **0 bytes** in production binaries.
 - **Linux + Windows `x86_64` from one source** — emit Linux ELF64, Windows PE32+, or a **1-file SUEF v1 binary** (native PE32+ on Windows, `binfmt_misc` loader `strata-exec` on Linux).
@@ -165,7 +165,7 @@ Core 7 (arc)         weak, @shared, borrow, @no_rc, CoW, SSO, fused pipelines   
 - **`Core 5` (`16`):** `benchmark_studio`, `breakout_2d`, `concurrency_demo`, `core5_demo`, `game_platformer_demo`, `ipc_demo`, `log_audit_pipeline`, `log_rate_budget_demo`, `log_retry_backoff`, `log_ring_dump_demo`, `log_service_demo`, `sdup`, `strata_hop`, `tensor_bench`, `ui_dashboard_app`, `vulkan_bench`
 - **`Core 7` (`1`):** `telemetry_engine` *(uses fused iterator pipeline)*
 
-*(`*` `Core 6` and `Core 7` run today via `exp/core67/*` prototypes; see [docs/CORE6_CORE7.md](docs/CORE6_CORE7.md) for benchmarks and roadmap syntax.)*
+*(`*` `Core 6` and `Core 7` compile today via the standalone `build/strata-c67` lowering pass (`Core 7 → Core 6 → Core 5`, `make test-c67`) as well as `exp/core67/*` prototypes; see [docs/CORE6_CORE7.md](docs/CORE6_CORE7.md) for benchmarks, syntax, and remaining open items.)*
 
 <details>
 <summary><b>Code Examples per Level (<code>Core 0</code> – <code>Core 7</code>)</b></summary>
