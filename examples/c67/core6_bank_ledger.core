@@ -1,0 +1,73 @@
+//! Core 6 — Stateful domain class: Bank Account with guarded withdraw, overdraft fallback (`??`),
+//! and deterministic audit logging inside `deinit` on LIFO `with` exit.
+//! Build & run via `build/strata-c67`:
+//!   ./build/strata-c67 examples/c67/core6_bank_ledger.core -o /tmp/core6_bank_ledger.c5.core
+//!   ./build/strata-core-level --max-core=5 /tmp/core6_bank_ledger.c5.core
+//!   ./build/stratac /tmp/core6_bank_ledger.c5.core /tmp/core6_bank_ledger && /tmp/core6_bank_ledger
+@core(6)
+import std.arena
+
+var g_closed: i64 = 0
+var g_audit_total: i64 = 0
+
+class Account {
+    id: i64
+    balance: i64
+    tx_count: i64
+    fn init(self, id: i64, opening: i64) {
+        self.id = id
+        self.balance = opening
+        self.tx_count = 0
+    }
+    fn deposit(self, amount: i64) -> i64 {
+        if amount <= 0 { return 0 }
+        self.balance = self.balance + amount
+        self.tx_count = self.tx_count + 1
+        return 1
+    }
+    fn withdraw(self, amount: i64) -> i64 {
+        if amount <= 0 or amount > self.balance { return 0 }
+        self.balance = self.balance - amount
+        self.tx_count = self.tx_count + 1
+        return 1
+    }
+    fn get_balance(self) -> i64 {
+        return self.balance
+    }
+    fn get_tx(self) -> i64 {
+        return self.tx_count
+    }
+    deinit {
+        g_closed = g_closed * 10 + self.id
+        g_audit_total = g_audit_total + self.balance
+    }
+}
+
+ar = arena.new(4096)
+alice_ok = 0
+bob_bal = 0
+txs = 0
+with alice = Account.new(ar, 1, 500) {
+    with bob = Account.new(ar, 2, 100) {
+        _ = alice.deposit(250)
+        alice_ok = alice.withdraw(300)
+        denied = alice.withdraw(9999)
+        if denied != 0 { exit(10) }
+        _ = bob.deposit(300)
+        bob_bal = bob.get_balance()
+        txs = alice.get_tx() + bob.get_tx()
+    }
+}
+
+limit_override = 0
+effective_limit = limit_override ?? 1000
+arena.destroy(ar)
+
+print("core6_bank_ledger closed={g_closed} audit={g_audit_total} bob={bob_bal} txs={txs} limit={effective_limit}")
+if alice_ok != 1 { exit(11) }
+if bob_bal != 400 { exit(12) }
+if txs != 3 { exit(13) }
+if g_closed != 21 { exit(14) }
+if g_audit_total != 850 { exit(15) }
+if effective_limit != 1000 { exit(16) }
+exit(0)

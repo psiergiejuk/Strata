@@ -1,0 +1,58 @@
+//! Core 7 — Combining `@shared class Packet` (ABA-safe slab ARC, `weak`, `@no_rc` `borrow`)
+//! with a zero-allocation `fused` pipeline summarizing filtered traffic in one loop.
+//! Build & run via `build/strata-c67`:
+//!   ./build/strata-c67 examples/c67/core7_packet_fused.core -o /tmp/core7_packet_fused.c5.core
+//!   ./build/strata-core-level --max-core=5 /tmp/core7_packet_fused.c5.core
+//!   ./build/stratac /tmp/core7_packet_fused.c5.core /tmp/core7_packet_fused && /tmp/core7_packet_fused
+@core(7)
+
+var g_freed: i64 = 0
+
+@shared class Packet {
+    seq: i64
+    payload: i64
+    fn init(self, seq: i64, payload: i64) {
+        self.seq = seq
+        self.payload = payload
+    }
+    fn checksum(self) -> i64 {
+        return self.seq * 100 + self.payload
+    }
+    deinit {
+        g_freed += 1
+    }
+}
+
+@no_rc
+fn inspect_checksum(borrow p: Packet) -> i64 {
+    return p.checksum()
+}
+
+pool = __c7_pool_new(8, Packet_SIZE)
+if pool == 0 { exit(50) }
+
+buf sizes[8]
+kept = 0
+chk = 0
+with p0 = arc Packet.new(pool, 1, 24) {
+    with p1 = arc Packet.new(pool, 2, 40) {
+        kept = p1
+        chk = inspect_checksum(p0) + inspect_checksum(p1)
+        if weak(kept) == 0 { exit(51) }
+        for i in 0..8 {
+            sizes[i] = i + 1
+        }
+    }
+}
+
+if g_freed != 2 { exit(52) }
+if weak(kept) != 0 { exit(53) }
+_ = __c7_pool_destroy(pool)
+
+# sizes = [1..8]; even -> [2, 4, 6, 8]; *3+1 -> [7, 13, 19, 25]; %5!=0 -> [7, 13, 19] => sum = 39
+fused wire_total = sizes[0..8].filter(x => x % 2 == 0).map(x => x * 3 + 1).filter(x => x % 5 != 0).sum()
+
+print("core7_packet_fused chk={chk} freed={g_freed} wire_total={wire_total}")
+if chk != 364 { exit(54) }
+if wire_total != 39 { exit(55) }
+exit(0)

@@ -1,0 +1,47 @@
+//! Core 7 — `@shared class` (ABA-safe slab ARC), `weak`, `@no_rc` + `borrow`, and `with arc`.
+//! Build & run via `build/strata-c67`:
+//!   ./build/strata-c67 examples/c67/core7_shared_arc.core -o /tmp/core7_shared_arc.c5.core
+//!   ./build/strata-core-level --max-core=5 /tmp/core7_shared_arc.c5.core
+//!   ./build/stratac /tmp/core7_shared_arc.c5.core /tmp/core7_shared_arc && /tmp/core7_shared_arc
+@core(7)
+
+var g_deinits: i64 = 0
+
+@shared class Node {
+    val: i64
+    fn init(self, v: i64) {
+        self.val = v
+    }
+    fn get_val(self) -> i64 {
+        return self.val
+    }
+    deinit {
+        g_deinits += 1
+    }
+}
+
+@no_rc
+fn read_borrowed(borrow n: Node) -> i64 {
+    return n.get_val() * 2
+}
+
+pool = __c7_pool_new(8, Node_SIZE)
+if pool == 0 { exit(30) }
+
+kept = 0
+borrowed_val = 0
+with n = arc Node.new(pool, 21) {
+    kept = n
+    borrowed_val = read_borrowed(n)
+    if borrowed_val != 42 { exit(31) }
+    if weak(kept) == 0 { exit(32) }
+    _ = Node_retain(n)
+    _ = Node_release(pool, n, 0)
+    if weak(kept) == 0 { exit(33) }
+}
+
+if g_deinits != 1 { exit(34) }
+if weak(kept) != 0 { exit(35) }
+_ = __c7_pool_destroy(pool)
+print("core7_shared_arc borrowed={borrowed_val} deinits={g_deinits} weak_after=0")
+exit(0)

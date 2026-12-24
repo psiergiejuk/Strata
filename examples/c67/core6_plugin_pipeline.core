@@ -1,0 +1,82 @@
+//! Core 6 — Polymorphic 3-stage data pipeline using `interface Filter` + 3 implementing classes.
+//! Build & run via `build/strata-c67`:
+//!   ./build/strata-c67 examples/c67/core6_plugin_pipeline.core -o /tmp/core6_plugin_pipeline.c5.core
+//!   ./build/strata-core-level --max-core=5 /tmp/core6_plugin_pipeline.c5.core
+//!   ./build/stratac /tmp/core6_plugin_pipeline.c5.core /tmp/core6_plugin_pipeline && /tmp/core6_plugin_pipeline
+@core(6)
+import std.arena
+
+var g_teardown_order: i64 = 0
+
+interface Filter {
+    fn apply(self, x: i64) -> i64
+}
+
+class ClampFilter : Filter {
+    lo: i64
+    hi: i64
+    fn init(self, lo: i64, hi: i64) {
+        self.lo = lo
+        self.hi = hi
+    }
+    fn apply(self, x: i64) -> i64 {
+        if x < self.lo { return self.lo }
+        if x > self.hi { return self.hi }
+        return x
+    }
+    deinit {
+        g_teardown_order = g_teardown_order * 10 + 1
+    }
+}
+
+class ScaleFilter : Filter {
+    factor: i64
+    fn init(self, factor: i64) {
+        self.factor = factor
+    }
+    fn apply(self, x: i64) -> i64 {
+        return x * self.factor
+    }
+    deinit {
+        g_teardown_order = g_teardown_order * 10 + 2
+    }
+}
+
+class OffsetFilter : Filter {
+    delta: i64
+    fn init(self, delta: i64) {
+        self.delta = delta
+    }
+    fn apply(self, x: i64) -> i64 {
+        return x + self.delta
+    }
+    deinit {
+        g_teardown_order = g_teardown_order * 10 + 3
+    }
+}
+
+fn run_stage(f: Filter, x: i64) -> i64 {
+    return f.apply(x)
+}
+
+ar = arena.new(4096)
+total = 0
+with f1 = ClampFilter.new(ar, 0, 5) {
+    with f2 = ScaleFilter.new(ar, 3) {
+        with f3 = OffsetFilter.new(ar, 2) {
+            # Values: -2 -> clamp(0) -> *3(0) -> +2(2)
+            #          3 -> clamp(3) -> *3(9) -> +2(11)
+            #          9 -> clamp(5) -> *3(15)-> +2(17)
+            v0 = run_stage(f3, run_stage(f2, run_stage(f1, -2)))
+            v1 = run_stage(f3, run_stage(f2, run_stage(f1, 3)))
+            v2 = run_stage(f3, run_stage(f2, run_stage(f1, 9)))
+            total = v0 + v1 + v2
+        }
+    }
+}
+arena.destroy(ar)
+
+print("core6_plugin_pipeline total={total} lifo={g_teardown_order}")
+if total != 30 { exit(30) }
+if g_teardown_order != 321 { exit(31) }
+exit(0)

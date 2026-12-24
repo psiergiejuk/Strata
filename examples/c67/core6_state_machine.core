@@ -1,0 +1,69 @@
+//! Core 6 — Encapsulated finite state machine (`class TrafficLight`) with counters & `with` RAII.
+//! States: 0 = RED, 1 = GREEN, 2 = YELLOW.
+//! Build & run via `build/strata-c67`:
+//!   ./build/strata-c67 examples/c67/core6_state_machine.core -o /tmp/core6_state_machine.c5.core
+//!   ./build/strata-core-level --max-core=5 /tmp/core6_state_machine.c5.core
+//!   ./build/stratac /tmp/core6_state_machine.c5.core /tmp/core6_state_machine && /tmp/core6_state_machine
+@core(6)
+import std.arena
+
+var g_shutdown_ticks: i64 = 0
+
+class TrafficLight {
+    state: i64
+    ticks: i64
+    green_hits: i64
+    red_hits: i64
+    fn init(self, initial: i64) {
+        self.state = initial
+        self.ticks = 0
+        self.green_hits = 0
+        self.red_hits = 0
+    }
+    fn step(self) {
+        self.ticks = self.ticks + 1
+        if self.state == 0 {
+            self.state = 1
+            self.green_hits = self.green_hits + 1
+        } else if self.state == 1 {
+            self.state = 2
+        } else {
+            self.state = 0
+            self.red_hits = self.red_hits + 1
+        }
+    }
+    fn get_state(self) -> i64 {
+        return self.state
+    }
+    fn get_green(self) -> i64 {
+        return self.green_hits
+    }
+    fn get_red(self) -> i64 {
+        return self.red_hits
+    }
+    deinit {
+        g_shutdown_ticks = self.ticks
+    }
+}
+
+ar = arena.new(4096)
+final_state = 0
+greens = 0
+reds = 0
+with tl = TrafficLight.new(ar, 0) {
+    for i in 0..8 {
+        tl.step()
+    }
+    final_state = tl.get_state()
+    greens = tl.get_green()
+    reds = tl.get_red()
+}
+arena.destroy(ar)
+
+# Sequence from RED(0): G(1), Y(2), R(0), G(1), Y(2), R(0), G(1), Y(2)
+print("core6_state_machine state={final_state} greens={greens} reds={reds} ticks={g_shutdown_ticks}")
+if final_state != 2 { exit(20) }
+if greens != 3 { exit(21) }
+if reds != 2 { exit(22) }
+if g_shutdown_ticks != 8 { exit(23) }
+exit(0)

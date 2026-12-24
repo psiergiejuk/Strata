@@ -284,8 +284,11 @@ fi
 
 echo "=== [8/8] Runnable examples/c67/*.core ==="
 EX_OK=1
-for ex in core6_classes core6_value_soa core7_shared_arc; do
-    if "$C67" "$ROOT/examples/c67/${ex}.core" -o "$TMP/${ex}.c5.core" \
+EX_CNT=0
+for ex_path in "$ROOT"/examples/c67/*.core; do
+    ex="$(basename "$ex_path" .core)"
+    EX_CNT=$((EX_CNT + 1))
+    if "$C67" "$ex_path" -o "$TMP/${ex}.c5.core" \
         && "$CLEVEL" --max-core=5 "$TMP/${ex}.c5.core" >/dev/null \
         && "$STRATAC" "$TMP/${ex}.c5.core" "$TMP/${ex}_bin" \
         && "$TMP/${ex}_bin" >/dev/null; then
@@ -296,7 +299,7 @@ for ex in core6_classes core6_value_soa core7_shared_arc; do
     fi
 done
 if [ "$EX_OK" -eq 1 ]; then
-    ok "All 3 examples/c67/*.core lower, pass --max-core=5, compile, and run"
+    ok "All $EX_CNT examples/c67/*.core lower, pass --max-core=5, compile, and run"
 fi
 
 echo "=== SUMMARY: $PASS passed, $FAIL failed ==="

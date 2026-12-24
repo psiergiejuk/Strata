@@ -1,0 +1,39 @@
+//! Core 6 — Header-free `value class` on a static buffer and `soa class` table layout.
+//! Build & run via `build/strata-c67`:
+//!   ./build/strata-c67 examples/c67/core6_value_soa.core -o /tmp/core6_value_soa.c5.core
+//!   ./build/strata-core-level --max-core=5 /tmp/core6_value_soa.c5.core
+//!   ./build/stratac /tmp/core6_value_soa.c5.core /tmp/core6_value_soa && /tmp/core6_value_soa
+@core(6)
+import std.sys
+
+value class Vec2 {
+    x: i64
+    y: i64
+    fn init(self, x: i64, y: i64) {
+        self.x = x
+        self.y = y
+    }
+    fn dot(self, ox: i64, oy: i64) -> i64 {
+        return self.x * ox + self.y * oy
+    }
+}
+
+soa class Particle {
+    px: i64
+    py: i64
+}
+
+buf vmem[32]
+vp: Vec2 = sys.slice_ptr(vmem[0..32])
+Vec2_init(vp, 3, 4)
+d = vp.dot(5, 6)
+
+i0 = Particle_push(10, 20)
+i1 = Particle_push(30, 40)
+soa_sum = Particle_get_px(0) + Particle_get_py(1)
+
+print("core6_value_soa dot={d} count={Particle_count()} soa_sum={soa_sum}")
+if d != 39 { exit(20) }
+if i0 != 0 or i1 != 1 or Particle_count() != 2 { exit(21) }
+if soa_sum != 50 { exit(22) }
+exit(0)

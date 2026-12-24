@@ -1,0 +1,72 @@
+//! Core 6 — Zero-GC classes, interface dynamic dispatch, LIFO `with` deinit, and `??`.
+//! Build & run via `build/strata-c67`:
+//!   ./build/strata-c67 examples/c67/core6_classes.core -o /tmp/core6_classes.c5.core
+//!   ./build/strata-core-level --max-core=5 /tmp/core6_classes.c5.core
+//!   ./build/stratac /tmp/core6_classes.c5.core /tmp/core6_classes && /tmp/core6_classes
+@core(6)
+import std.arena
+
+var g_deinit_log: i64 = 0
+
+interface Shape {
+    fn area(self) -> i64
+    fn scale(self, f: i64)
+}
+
+class Rect : Shape {
+    w: i64
+    h: i64
+    fn init(self, w: i64, h: i64) {
+        self.w = w
+        self.h = h
+    }
+    fn area(self) -> i64 {
+        return self.w * self.h
+    }
+    fn scale(self, f: i64) {
+        self.w = self.w * f
+        self.h = self.h * f
+    }
+    deinit {
+        g_deinit_log = g_deinit_log * 10 + 1
+    }
+}
+
+class Square : Shape {
+    side: i64
+    fn init(self, s: i64) {
+        self.side = s
+    }
+    fn area(self) -> i64 {
+        return self.side * self.side
+    }
+    fn scale(self, f: i64) {
+        self.side = self.side * f
+    }
+    deinit {
+        g_deinit_log = g_deinit_log * 10 + 2
+    }
+}
+
+fn measure(s: Shape) -> i64 {
+    s.scale(2)
+    return s.area()
+}
+
+ar = arena.new(4096)
+total = 0
+with r = Rect.new(ar, 3, 4) {
+    with q = Square.new(ar, 5) {
+        total = measure(r) + measure(q)
+    }
+}
+fallback = 0 ?? 77
+present = 19 ?? 77
+arena.destroy(ar)
+
+print("core6_classes total={total} deinits={g_deinit_log} fallback={fallback} present={present}")
+if total != 148 { exit(10) }
+if g_deinit_log != 21 { exit(11) }
+if fallback != 77 { exit(12) }
+if present != 19 { exit(13) }
+exit(0)
