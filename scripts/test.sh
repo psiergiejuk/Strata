@@ -288,14 +288,14 @@ check_e2e vars_complex.core  7
 
 echo "[14/22] strata test --all (99 files, X/Y tests passed, deduplicated union cov, 0 untested std, gui_test) + --full + @tag/@skip/--filter"
 COV_ALL_OUT="$(cd "$ROOT" && $CLEAN_ENV "$STRATA" test --coverage --all)"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "Summary: 99 passed, 0 failed (99 files, 267/267 tests passed, 3 skipped)"
+printf '%s\n' "$COV_ALL_OUT" | grep -q "Summary: 99 passed, 0 failed (99 files, 268/268 tests passed, 3 skipped)"
 printf '%s\n' "$COV_ALL_OUT" | grep -Eq "Coverage: [0-9]+/[0-9]+ lines \([789]"
 printf '%s\n' "$COV_ALL_OUT" | grep -Eq "Branches: [456]"
 printf '%s\n' "$COV_ALL_OUT" | grep -q "Untested std modules (0)"
 printf '%s\n' "$COV_ALL_OUT" | grep -q "test_dev.core (306/1099 lines 27.8%"
 printf '%s\n' "$COV_ALL_OUT" | grep -q "test_math.core (587/653 lines 89.8%, 273/442 br 61.7%)"
 printf '%s\n' "$COV_ALL_OUT" | grep -q "test_re.core (744/1189 lines 62.5%, 447/814 br 54.9%)"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "test_image.core (924/2048 lines 45.1%, 326/1196 br 27.2%)"
+printf '%s\n' "$COV_ALL_OUT" | grep -q "test_image.core (897/2048 lines 43.7%, 447/1380 br 32.3%)"
 printf '%s\n' "$COV_ALL_OUT" | grep -q "test_audio.core (923/1488 lines 62.0%, 253/744 br 34.0%)"
 printf '%s\n' "$COV_ALL_OUT" | grep -q "test_compress.core (357/573 lines 62.3%, 132/324 br 40.7%)"
 printf '%s\n' "$COV_ALL_OUT" | grep -q "test_csv.core (276/1288 lines 21.4%, 152/872 br 17.4%)"
@@ -322,7 +322,7 @@ printf 'test "only" {\n  assert(1 == 1)\n}\n' > "$TMP/no_fn.core"
 $CLEAN_ENV "$STRATA" test --coverage --json "$TMP/no_fn.core" | grep -q '"percent":null'
 $CLEAN_ENV "$STRATA" test --coverage "$TMP/no_fn.core" | grep -q '0/0 lines (n/a)'
 FULL_ALL_J="$(cd "$ROOT" && $CLEAN_ENV "$STRATA" test --full --all --json)"
-printf '%s\n' "$FULL_ALL_J" | grep -q '"passed":99,"failed":0,"tests":{"total":270,"passed":267,"failed":0,"skipped":3}'
+printf '%s\n' "$FULL_ALL_J" | grep -q '"passed":99,"failed":0,"tests":{"total":271,"passed":268,"failed":0,"skipped":3}'
 printf '%s\n' "$FULL_ALL_J" | grep -q '"untested_std":{"count":0,"files":\[\]}'
 printf '%s\n' "$FULL_ALL_J" | grep -q '"mutations":{"tested":341,"killed":327,"survived":14,"timeouts":0,"percent":95.8,"configured_files":39,"unconfigured_files":60}'
 mkdir -p "$TMP/proj2/src" "$TMP/proj2/tests"

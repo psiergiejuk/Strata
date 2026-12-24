@@ -15,7 +15,7 @@ Legend:
 
 | Target | Arch / Format | W^X | Zero `libc` | Status & Verification |
 | --- | --- | --- | --- | --- |
-| **`linux-x86_64`** | x86-64 / ELF64 (`PT_LOAD` RX + RW) | Yes | Yes (default) | **Primary target.** Verified live across all 28 `scripts/test.sh` groups, **91** test files (`244` passed, `0` failed, `3` skipped), `suite/`, and self-hosted Stage 2 fixed point. Optional `--vulkan` links `libvulkan.so.1` dynamically. |
+| **`linux-x86_64`** | x86-64 / ELF64 (`PT_LOAD` RX + RW) | Yes | Yes (default) | **Primary target.** Verified live across all 28 `scripts/test.sh` groups, **99** test files (`265` passed, `0` failed, `3` skipped), `suite/`, `tests/test_core_levels.sh`, `tests/test_c67.sh`, and self-hosted Stage 2 fixed point. Optional `--vulkan` links `libvulkan.so.1` dynamically. |
 | **`windows-x86_64`** | x86-64 / PE32+ (`.text`/`.rdata`/`.data` + optional `.rsrc`) | Yes | Yes (`KERNEL32`/`USER32`/`GDI32` only) | **Cross-compiled natively** (zero LLVM/MinGW). Verified structurally (`file(1)`, MZ/PE32+/W^X/IAT/`.rsrc` parser checks). Not executed live on Windows Explorer in the Linux CI sandbox. |
 | **`universal-x86_64`** | SUEF v1 (PE32+ outer + ELF64 overlay + SHA-256 TOC) | Yes | Yes | **Verified live** on Linux (`strata-pack`, `strata-exec`, `inspect`, `sign`/`verify-sig`, `exec`, `--icon` `.rsrc`). Windows side uses the PE32+ outer header directly. |
 | **`linux-arm64`** | AArch64 / ELF64 (`EM_AARCH64=183`, 64 KB align) | Yes | Yes | **Experimental subset.** Supports functions (recursion, ≤8 params, 32 locals), control flow, scalar ops, `print`, `exit`. Rejects `table`/`struct`/`buf`/`import`/`enum`/`const` with exit `2`. Verified by ELF64/W^X header checks and independent A64 simulator (**no `qemu-aarch64` in CI/sandbox**). |
@@ -31,6 +31,7 @@ Legend:
 | Feature | `linux-x86_64` | `windows-x86_64` | `universal-x86_64` | `linux-arm64` |
 | --- | --- | --- | --- | --- |
 | Core 4 / Core 5 ergonomics (`for-in`, `scope`, UFCS, `?`, nominal handles) | Yes | Yes | Yes | No |
+| Core 6 / Core 7 (`class`, `interface`, `soa class`, `with`/`deinit`, `@shared` auto-ARC, `weak`, `fused`) via `strata-c67` | Yes | Yes | Yes | No |
 | `struct` (SROA), `enum`, `Option<T>`, `Result<T, E>` | Yes | Yes | Yes | No |
 | `table` (`SoA` / `AoS`), `buf`, `std.arena` | Yes | Yes | Yes | No |
 | `f64` SSE2 (0-ULP literals) | Yes | Yes | Yes | No |
@@ -41,12 +42,12 @@ Legend:
 | `--stack-budget` / `@no_recurse` / `STRACAP` trailer | Yes | No | Yes (Linux slice) | No |
 | `--emit-seccomp` (BPF filter emission) | Yes | No | Yes (Linux slice) | No |
 | `strata verify` policy (`--max-stack`, `--allow-caps`, `--require-seccomp`) | Yes | No | Yes (Linux slice) | No |
-| Native W^X REPL v3 (`--repl`, `__sys_wx_exec`) | Yes | No (returns `-1`; CLI falls back) | — | No |
+| Native W^X REPL v4 (`build/strata-repl`, full Core 0..7) & legacy JIT v3 (`--jit`) | Yes | No (falls back to `strata run`) | — | No |
 | Inline `core1 fn` + `clobbers(...)` | Yes (`x86_64`) | Yes (`x86_64`, `@target(windows)`) | Per slice | No |
 | `extern "<DLL>" fn ...` (PE32+ IAT) | No | Yes (`KERNEL32`, `USER32`, `GDI32`, ...) | Windows slice | No |
 | Native `test`, `gui_test`, `with mock`, `@mutate(N)`, `--coverage` | Yes | Compile-time only on Linux host | — | No |
-| `-g` bounds check, `0xDD` scope poison, Error Return Trace | Yes | Partial | Per slice | No |
-| `strata debug` (interactive debugger) | Yes | No | No | No |
+| `-g` ELF64 `.symtab` + DWARF v4 `.debug_line`, bounds check, `0xDD` scope poison, Error Return Trace | Yes | Partial (no ELF DWARF) | Per slice | No |
+| `strata debug` (native `ptrace` + Core 6/7 `--linemap`, plus `--interp`) | Yes | No | No | No |
 | `strata fuzz` | Yes | No | No | No |
 | `sign` / `verify-sig` (symmetric HMAC-SHA256, RFC 4231) | Yes | Yes (file-level) | Yes | Yes (file-level) |
 | Structured diagnostics (`E1001`, `E2001`–`E2006`, `E2008`, hints, JSON) | Yes | Compile-time (host) | Yes | Partial (`E2003`/span) |
@@ -54,13 +55,13 @@ Legend:
 
 ---
 
-## 3. Standard Library Matrix (All **61** `std.*` Modules)
+## 3. Standard Library Matrix (All **62** `std.*` Modules)
 
 | Module | `linux-x86_64` | `windows-x86_64` | Notes |
 | --- | --- | --- | --- |
 | `arena`, `list`, `flist`, `strlist`, `strbuf`, `dict` | Yes | Yes* | Zero-GC arena containers (*requires `std.arena` mmap backend) |
 | `bits`, `cli`, `collections`, `compress`, `csv`, `ini`, `math`, `rand`, `re`, `sort`, `json`, `json_scan`, `toml`, `xml`, `codec`, `sha256`, `uuid`, `path`, `string`, `fmt`, `vec` | Yes | Yes | Pure compute / slice / data-format helpers (0 OS deps; `std.string` has 0 imports) |
-| `audio`, `image`, `png` | Yes | Yes | Pure-STRATA PCM/WAV synthesis, RGBA image buffers & PNG encoder/decoder (zero deps) |
+| `audio`, `image`, `jpeg`, `png` | Yes | Yes | Pure-STRATA PCM/WAV synthesis, RGBA image buffers, Baseline/Sequential JPEG decoder & PNG encoder/decoder (zero deps) |
 | `game`, `physics2d`, `particles`, `tween` | Yes | Yes | Zero-alloc 2D game loop, AABB/tile physics, particle pool & easing curves |
 | `http` | Yes | Partial | Minimal HTTP request/response helpers (network transport depends on `std.net`) |
 | `crypto` | Yes | Partial | Pure hashes & `const_time_eq` portable; `random_i64` OS-backed |
@@ -105,11 +106,11 @@ Legend:
 
 ---
 
-## 5. CLI Commands (`31` + `project` alias)
+## 5. CLI Commands (`32` + `project` alias)
 
 All commands run natively via `build/strata` with zero Python:
 - **Core build/run:** `check`, `build`, `run`, `clean`, `new`, `project` (alias), `features`, `--version`
-- **Quality & security:** `test`, `mutate`, `bench`, `verify`, `fuzz`, `debug`, `xray`, `ir`, `doc`
+- **Quality & security:** `test`, `mutate`, `core-level`, `bench`, `verify`, `fuzz`, `debug`, `xray`, `ir`, `doc`
 - **Packages:** `fetch`, `sync`, `update`, `add`, `remove`, `list`, `tree`, `cache`, `search`, `pkg`
 - **Universal & integrity:** `sign`, `verify-sig`, `inspect`, `exec`
 - **Interactive & observability:** `repl`, `log`, `dev`

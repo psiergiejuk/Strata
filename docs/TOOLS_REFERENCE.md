@@ -2,7 +2,7 @@
 
 Complete reference for all **32** native zero-Python CLI commands (incl. `core-level` + `project` alias), the **Flight Recorder (`std.log` + `strata log`)**, **DevSystem & Process Control Center (`strata dev`)**, **`strata core-level`**, **`strata test`**, **`strata xray` / `ir`**, **`strata verify`**, **`strata fuzz`**, **`strata mutate`**, and **`strata debug`**.
 
-Every command runs natively via `build/strata` (behind `./strata`), its **10 companion core binaries** (incl. `strata-core-level`, `strata-c67`), and **2 standalone editor/agent adapters** (`strata-lsp`, `strata-mcp`) — **13 zero-Python binaries** built by `make bootstrap`. Run `./strata features` for machine-readable capabilities. Runnable `Core 6/7` class-syntax demos live in `examples/c67/`.
+Every command runs natively via `build/strata` (behind `./strata`), its **11 companion core binaries** (incl. `strata-core-level`, `strata-c67`, `strata-repl`), and **2 standalone editor/agent adapters** (`strata-lsp`, `strata-mcp`) — **14 zero-Python binaries** built by `make bootstrap`. Run `./strata features` for machine-readable capabilities. Runnable `Core 6/7` class-syntax demos live in `examples/c67/`.
 
 ---
 
@@ -13,7 +13,7 @@ Every command runs natively via `build/strata` (behind `./strata`), its **10 com
 | **Build, Run & Project** | `build`, `run`, `check`, `new`, `project` (alias), `clean`, `features`, `--version` (`-v`), `--help` (`-h`) |
 | **Testing & Quality** | `test`, `mutate`, `core-level`, `bench`, `fuzz`, `doc` |
 | **Introspection & Debugging** | `xray`, `ir`, `debug`, `repl` |
-| **Logs & DevSystem** | `log` (`tail`), `dev` (`api`, `status`, `project`, `check`, `proc`, `events`, `replay`, `agent`) |
+| **Logs & DevSystem** | `log` (`tail`, `stats`, `clear`), `dev` (`api`, `status`, `project`, `check`, `proc`, `events`, `replay`, `agent`) |
 | **Security & Universal SUEF v1** | `verify`, `sign`, `verify-sig`, `inspect`, `exec` |
 | **Packages** | `fetch`, `sync`, `update`, `add`, `remove`, `list`, `tree`, `cache`, `search`, `pkg` (see [PACKAGES.md](PACKAGES.md)) |
 
@@ -239,7 +239,7 @@ Targets (`--target`): `linux-x86_64` | `windows-x86_64` | `universal-x86_64` | `
 
 ## 9. Remote / SSH Development
 
-All 13 native toolchain binaries are pure terminal / `stdio` programs with zero `DISPLAY`/`WAYLAND`/`X11` dependencies:
+All 14 native toolchain binaries are pure terminal / `stdio` programs with zero `DISPLAY`/`WAYLAND`/`X11` dependencies:
 
 - **VS Code Remote-SSH:** `editors/vscode/package.json` declares `"extensionKind": ["workspace"]` so `build/strata-lsp` (`JSON-RPC 2.0` over `stdio`) always runs on the remote host.
 - **Vim / Neovim / `tmux`:** `editors/vim/`, `strata repl`, `strata debug`, `strata log`, and all 11 `strata dev proc` commands run headless (sessions in `/tmp/strata-dev-sessions/*.ses`).
@@ -249,10 +249,10 @@ All 13 native toolchain binaries are pure terminal / `stdio` programs with zero 
 
 ---
 
-## 9. Adapters, Core-Level Enforcer, IDE/Agent Ecosystem & Structured Diagnostics (`0.9.0`)
+## 10. Adapters, Core-Level Enforcer, IDE/Agent Ecosystem & Structured Diagnostics (`0.9.0`)
 
-`make bootstrap` builds **12** zero-Python native binaries in `build/` (all verified by Golden Rule G2):
-- **10 core toolchain binaries:** `strata`, `stratac`, `strata-exec`, `strata-pack`, `strata-doc`, `strata-mutate`, `strata-fetch`, `strata-debug`, `strata-pkg`, and `strata-core-level` (the first 9 are promoted to `bin/` on `make promote RELEASE=1`).
+`make bootstrap` builds **14** zero-Python native binaries in `build/` (all verified by Golden Rule G2):
+- **12 core toolchain binaries:** `strata`, `stratac`, `strata-exec`, `strata-pack`, `strata-doc`, `strata-mutate`, `strata-fetch`, `strata-debug`, `strata-pkg`, `strata-core-level`, `strata-c67`, and `strata-repl` (the first 9 are promoted to `bin/` on `make promote RELEASE=1`).
 - **2 standalone protocol adapters (built in `build/`, checked by Golden Rule G2):** `strata-lsp` and `strata-mcp`.
 
 ### `strata core-level` / `build/strata-core-level` (Strict Onion Classifier & Enforcer)
