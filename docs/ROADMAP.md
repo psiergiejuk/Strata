@@ -14,7 +14,7 @@ Before adding any new feature to STRATA, ask:
 
 | Layer / Component | Responsibility | Lives In |
 |---|---|---|
-| **Core Language (`Core 4 → Core 0`)** | Types, arenas (`table`/`buf`), `struct` (SROA), `enum`, `Result<T, E>`, `?`, effects (`@pure`, `@no_alloc`, `@no_io`, `@no_syscall`), W^X ELF64 | Self-hosted compiler (`compiler/src/*.core` → `build/stratac_all.core`) |
+| **Core Language (`Core 0..7`, native `Core 5 → Core 0`)** | Types, arenas (`table`/`buf`), `struct` (SROA), `enum`, `Result<T, E>`, `?`, `scope`, `for..in`, UFCS, effects (`@pure`, `@no_alloc`, `@no_io`, `@no_syscall`), W^X ELF64 | Self-hosted compiler (`compiler/src/*.core` → `build/stratac_all.core`) |
 | **Quality Engine** | Native `test`, `assert`, `with mock`, doctests, `benchmark "..."` — **0 bytes** in production ELF64 | Core 4 → stripped before Core 3 |
 | **Verification & X-Ray** | `strata xray` (layer lowering, SIMD proofs, Error Flow), `strata verify` (static proofs + tests + reproducible SHA-256) | Compiler CLI |
 | **STRATA Shield** | Optional `--protect` pass (W^X-safe string obfuscation, symbol stripping), `strata sign` / `strata verify-sig` | Backend / Toolchain |
@@ -107,7 +107,7 @@ Before adding any new feature to STRATA, ask:
 - [ ] Quality Engine v2: `property "..."` (deterministic PRNG + shrinking) and `fuzz "..."`
 - [ ] Thin MCP Server & LSP wrapping `strata check --json`, `strata features`, and `strata xray`
 - [x] Full self-hosted bootstrap: Stage 0 Python archived to git tag `legacy-python-stage0`, official **10 core + 2 adapter = 12-binary** zero-Python toolchain (`make bootstrap` / `make promote`; G2 verifies all 12)
-- [x] Strict-onion `Core 0..7` classifier & enforcer (`docs/CORE_LEVELS.md`, `fbdc4cb`): modular `build/strata-core-level` (`_patterns`, `_rules`), `strata core-level` CLI (`32` commands), live `strata-lsp` diagnostics (`E6000`–`E6010`/`E6900`), `make test-core-levels` CI gate (`251` assertions, `96/100` mutants, `20/20` meta-mutants), `25` runnable examples + 6-layer `onion_app`, `std.arena.alloc_local`, `core1 fn +=`, `61/61 std/*.core` clean under `--check-imports`, ABA-safe tagged freelist (`arc_alloc`/`arc_release`) & `sso_hash_full` in `exp/core67/`
+- [x] Strict-onion `Core 0..7` classifier & enforcer (`docs/CORE_LEVELS.md`, `fbdc4cb`): modular `build/strata-core-level` (`_patterns`, `_rules`), `strata core-level` CLI (`32` commands), live `strata-lsp` diagnostics (`E6000`–`E6010`/`E6900`), `make test-core-levels` CI gate (`287` assertions, `96/100` mutants, `20/20` meta-mutants), `43` runnable examples + 6-layer `onion_app`, `std.arena.alloc_local`, `core1 fn +=`, `61/61 std/*.core` clean under `--check-imports`, ABA-safe tagged freelist (`arc_alloc`/`arc_release`) & `sso_hash_full` in `exp/core67/`
 - [ ] Native `compiler/src/` lowering for `Core 6/7` syntax (`class`, `value class`, `soa class`, `interface`, `dyn`, `deinit`, `weak`, `@shared`, fused pipelines) — requires dedicated G7 budget plan beyond `stratac <= 608K`
 - [x] Pure-STRATA `.spkg` package manager & Alwaysdata-ready static registry (`docs/PACKAGES.md`): `std.spkg`, `strata-pkg`, SemVer 2.0.0 ranges, BFS transitive deps with cycle/conflict checks, HMAC-SHA256 `index.json.sig`, `sync`/`update`/`add`/`remove`/`list`/`tree`/`cache`/`search`/`pkg`
 - [ ] Package Manager v2: Ed25519 asymmetric registry signing, `.spkg` payload compression, Windows backend, `strata pkg publish` (`scp`/`rsync`), consolidation of `tools/strata_fetch.core` into `tools/strata_pkg.core`

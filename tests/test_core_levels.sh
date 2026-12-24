@@ -55,7 +55,7 @@ printf '%s\n' "$MUT_OUT" | grep -q "Killed: 96" && ok || bad "unexpected killed 
 echo "  [OK] $(printf '%s\n' "$MUT_OUT" | grep 'Mutants tested:')"
 echo "  [OK] $(printf '%s\n' "$MUT_OUT" | grep 'Mutation Score:')"
 
-echo "=== [3/10] All 25 runnable single-file examples (examples/levels/core0..core7) ==="
+echo "=== [3/10] All 43 runnable single-file examples (examples/levels/core0..core7) ==="
 EX_CNT=0
 for f in examples/levels/core*.core; do
     EX_CNT=$((EX_CNT + 1))
@@ -65,7 +65,7 @@ for f in examples/levels/core*.core; do
     OUT="$("$CL" --check-imports -I "$ROOT" "$f" 2>&1)" || { bad "classifier failed on $f: $OUT"; continue; }
     printf '%s\n' "$OUT" | grep -q "effective=Core $lvl " && ok || bad "wrong effective core on $f: $OUT"
 done
-[ "$EX_CNT" -eq 25 ] && ok || bad "expected 25 single-file examples, got $EX_CNT"
+[ "$EX_CNT" -eq 43 ] && ok || bad "expected 43 single-file examples, got $EX_CNT"
 echo "  [OK] $EX_CNT/$EX_CNT examples compile, run (exit 0), and classify exact Core 0..7"
 
 echo "=== [4/10] Multi-file onion_app (Core 7 -> 6 -> 5 -> 4 -> 3 -> 2) ==="
