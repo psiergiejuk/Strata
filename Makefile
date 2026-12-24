@@ -1,4 +1,4 @@
-.PHONY: test build android android-smoke run xray ir mutate core-level test-core-levels c67 test-c67 bootstrap promote repl clean
+.PHONY: test build android android-smoke run xray ir mutate core-level test-core-levels c67 test-c67 bootstrap promote repl repl-jit clean
 
 FILE ?= examples/exit42.core
 OUT  ?= build/$(basename $(notdir $(FILE)))
@@ -43,8 +43,9 @@ bootstrap: $(STRATAC_SRC)
 	@./scripts/bootstrap_diag.sh stage strata-mcp    ./build/stratac tools/strata_mcp.core    build/strata-mcp.tmp    && mv -f build/strata-mcp.tmp    build/strata-mcp
 	@./build/stratac -I tools tools/strata_core_level.core build/strata-core-level.tmp && mv -f build/strata-core-level.tmp build/strata-core-level
 	@./build/stratac -I tools tools/strata_c67.core build/strata-c67.tmp && mv -f build/strata-c67.tmp build/strata-c67
+	@./build/stratac -I tools tools/strata_repl.core build/strata-repl.tmp && mv -f build/strata-repl.tmp build/strata-repl
 	@./scripts/bootstrap_diag.sh clean
-	@echo "Bootstrapped zero-Python native toolchain: build/strata, build/stratac, build/strata-exec, build/strata-pack, build/strata-doc, build/strata-mutate, build/strata-fetch, build/strata-pkg, build/strata-debug, build/strata-core-level, build/strata-c67 (+ adapters: strata-lsp, strata-mcp)"
+	@echo "Bootstrapped zero-Python native toolchain: build/strata, build/stratac, build/strata-exec, build/strata-pack, build/strata-doc, build/strata-mutate, build/strata-fetch, build/strata-pkg, build/strata-debug, build/strata-core-level, build/strata-c67, build/strata-repl (+ adapters: strata-lsp, strata-mcp)"
 
 # Promote verified build/ binaries into the official checked-in bin/ toolchain directory.
 # Guarded: bin/ is frozen between releases so a broken commit never overwrites the known-good seed.
@@ -57,8 +58,14 @@ promote: bootstrap test
 	@for b in $(BINS); do cp "build/$$b" "bin/$$b" && chmod +x "bin/$$b"; done
 	@echo "Promoted 9 verified release binaries into bin/"
 
-repl: build/stratac
+repl: build/stratac build/strata-repl
+	./build/strata-repl
+
+repl-jit: build/stratac
 	./build/stratac --repl
+
+build/strata-repl: tools/strata_repl.core build/stratac
+	./build/stratac -I tools tools/strata_repl.core build/strata-repl
 
 build/stratac: $(STRATAC_PARTS)
 	$(MAKE) bootstrap

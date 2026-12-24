@@ -129,19 +129,21 @@ See [PACKAGES.md](PACKAGES.md) for registry deployment, SemVer ranges, caching, 
 
 ---
 
-## 5. Interactive Native REPL v3
+## 5. Interactive Native REPL v4 (`--jit` for v3)
 
-On Linux `x86_64`, `./strata repl` launches an in-memory native x86-64 JIT compiler (strict `RW → RX → call → RW` W^X, zero VM, zero `libc`):
+On Linux `x86_64`, `./strata repl` launches the standalone native **REPL v4** (`build/strata-repl`, zero `libc`, static W^X): full Core 0..7 via incremental `stratac` + automatic `strata-c67` lowering, raw `termios` line editing (`↑/↓`, `←/→`, Home/End, Ctrl shortcuts, Tab completion), rollback on error, and 256 KB `:load`:
 
 ```bash
 ./strata repl
-# Or preload a script:
+# Preload a script:
 ./strata repl examples/fib.core
+# Legacy in-memory W^X JIT REPL v3:
+./strata repl --jit
 # Or invoke the compiler directly:
 ./build/stratac --repl
 ```
 
-Useful REPL commands: `:help`, `:vars`, `:fns`, `:disasm`, `:load <file>`, `:reset`, `exit`.
+Useful REPL v4 commands: `:help`, `:vars`, `:fns`, `:decls`, `:imports`, `:history`, `:save <file>`, `:load <file>`, `:time <code>`, `:type <expr>`, `:del <name>`, `:clear`, `:reset`, `:quit`.
 
 ---
 

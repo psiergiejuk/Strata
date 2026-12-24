@@ -446,6 +446,97 @@ printf '%s\n' "$REPL_ABORT" | grep -q '=> 5 '
 REPL_EOF="$(printf 'fn unclosed(x) {\n' | $CLEAN_ENV "$ROOT/build/stratac" --repl)"
 printf '%s\n' "$REPL_EOF" | grep -q "repl: unclosed '{'"
 
+# 16b) Native REPL v4 (`build/strata-repl` / `strata repl`, Core 0..7 + :save/:load/:time/:type/:del/:history + rollback; zero Python)
+REPL4_OUT="$(printf '%s\n' \
+  'import std.math' \
+  '1 + 2 * 3' \
+  '_ + 10' \
+  'math.sqrt(144.0)' \
+  'fn sq(x: i64) -> i64 { return x * x }' \
+  'sq(7)' \
+  'fn sq(x: i64) -> i64 { return x * x + 1 }' \
+  'sq(7)' \
+  'bad syntax !!!' \
+  'sq(4)' \
+  'table Items[4] { id: i64, price: i64 }' \
+  'Items.price[0] = 250' \
+  'Items.price[0] += 50' \
+  'Items.price[0]' \
+  'enum Color { Red = 1, Blue = 3 }' \
+  'c = Color.Blue' \
+  'r = 0' \
+  'match c { case Color.Red { r = 10 }, case Color.Blue { r = 30 } }' \
+  'r' \
+  'import std.arena' \
+  'var g_d: i64 = 0' \
+  'interface Shape {' \
+  '  fn area(self) -> i64' \
+  '}' \
+  'class Rect : Shape {' \
+  '  w: i64' \
+  '  h: i64' \
+  '  fn init(self, w: i64, h: i64) {' \
+  '    self.w = w' \
+  '    self.h = h' \
+  '  }' \
+  '  fn area(self) -> i64 {' \
+  '    return self.w * self.h' \
+  '  }' \
+  '  deinit {' \
+  '    g_d = g_d + 1' \
+  '  }' \
+  '}' \
+  'ar = arena.new(4096)' \
+  'tot = 0' \
+  'with rc = Rect.new(ar, 6, 7) {' \
+  '  tot = rc.area()' \
+  '}' \
+  'tot' \
+  'g_d' \
+  'buf fbuf[6]' \
+  'for fk in 0..6 { fbuf[fk] = fk + 1 }' \
+  'fused fsum = fbuf[0..6].filter(x => x % 2 == 0).map(x => x * 10).sum()' \
+  'fsum' \
+  'arena.destroy(ar)' \
+  ':type 42' \
+  ':type 3.14' \
+  ':time sq(10)' \
+  ':imports' \
+  ':del g_d' \
+  ":save $TMP/repl_v4_saved.core" \
+  ':history' \
+  ':quit' \
+  | $CLEAN_ENV "$STRATA" repl 2>/dev/null)"
+printf '%s\n' "$REPL4_OUT" | grep -q '=> 7 '
+printf '%s\n' "$REPL4_OUT" | grep -q '=> 17 '
+printf '%s\n' "$REPL4_OUT" | grep -q '=> 12.000000 '
+printf '%s\n' "$REPL4_OUT" | grep -q '=> 49 '
+printf '%s\n' "$REPL4_OUT" | grep -q '=> 50 '
+printf '%s\n' "$REPL4_OUT" | grep -q '=> 300 '
+printf '%s\n' "$REPL4_OUT" | grep -q '=> 30 '
+printf '%s\n' "$REPL4_OUT" | grep -q '=> 42 '
+printf '%s\n' "$REPL4_OUT" | grep -q '=> 1 '
+printf '%s\n' "$REPL4_OUT" | grep -q '=> 120 '
+printf '%s\n' "$REPL4_OUT" | grep -q 'time: compile='
+printf '%s\n' "$REPL4_OUT" | grep -q 'import std.math'
+printf '%s\n' "$REPL4_OUT" | grep -q 'deleted'
+printf '%s\n' "$REPL4_OUT" | grep -q '10: sq(4)'
+test -s "$TMP/repl_v4_saved.core"
+{
+  printf 'var g_big: i64 = 0\n'
+  bi=0
+  while [ "$bi" -lt 700 ]; do
+    printf '# filler comment line exceeding legacy 65001 byte repl v3 buffer %04d padding padding padding padding\n' "$bi"
+    bi=$((bi + 1))
+  done
+  printf 'g_big = 7331\ng_big\n'
+} > "$TMP/repl_v4_big.core"
+REPL4_BIG="$(printf ':load %s/repl_v4_big.core\n:quit\n' "$TMP" | $CLEAN_ENV "$STRATA" repl)"
+printf '%s\n' "$REPL4_BIG" | grep -q '=> 7331 '
+REPL4_JIT="$(printf '1 + 2\nexit\n' | $CLEAN_ENV "$STRATA" repl --jit)"
+printf '%s\n' "$REPL4_JIT" | grep -q '=> 3 '
+printf '%s\n' "$REPL4_JIT" | grep -q 'REPL v3'
+
 echo "[17/22] Zero-heap fmt(...) + multi-pattern int/str match + std.wayland window helpers"
 # 17) Round 32-34: zero-heap fmt(dst, cap, "...{expr}...") + multi-pattern int/string match + std.wayland win_* helpers
 cat > "$TMP/r33_test.core" << 'R33EOF'

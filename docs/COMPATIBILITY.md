@@ -124,7 +124,7 @@ All commands run natively via `build/strata` with zero Python:
 | CLI JSON protocol | `schema_version: "1.0"` | Unified JSON across CLI commands with stable error codes (`E1001`–`E4001`) |
 | Universal binary | `SUEF v1` | PE32+ outer header with `STRATA\x01\x00` at `0x40`, SHA-256 slice table |
 | Package archive / lockfile | `STRSPKG\x01` / `strata.lock` `2.0` | Deterministic packing, traversal protection, SemVer 2.0.0, optional HMAC-SHA256 index `.sig` |
-| Golden Rules gate | `scripts/check_golden.sh` G1–G8 | Zero Python, zero `libc`/W^X (13 binaries incl. `strata-core-level`, `strata-c67`), `features` sync (61 modules, `0 E6010`), no `malloc`/`free`/`extern "C"` in `std/`, size ratchets, shared helpers, budgets (`stratac<=608K`), doc link integrity |
+| Golden Rules gate | `scripts/check_golden.sh` G1–G8 | Zero Python, zero `libc`/W^X (14 binaries incl. `strata-core-level`, `strata-c67`, `strata-repl`), `features` sync (61 modules, `0 E6010`), no `malloc`/`free`/`extern "C"` in `std/`, size ratchets, shared helpers, budgets (`stratac<=608K`), doc link integrity |
 | IDE / Agent adapters | `strata-lsp` `0.9.0` / `strata-mcp` `0.9.0` | JSON-RPC 2.0 LSP (diagnostics + hints + live `strata-core-level` `E6000`–`E6010`/`E6900`, `documentSymbol`, `hover`) and MCP `2024-11-05` (`strata_features`/`check`/`xray`/`test`, opt-in `strata_build`) |
 
 ---
