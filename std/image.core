@@ -2,6 +2,7 @@
 //! Python PIL / Pillow equivalent pure-STRATA zero-libc image processing library.
 //! Backed by mmap-allocated tight RGBA8 buffers (header + w*h*4 bytes).
 //! Codecs: PNG (via std.png: read stored/fixed/dynamic DEFLATE, write RGBA Sub-filtered),
+//!         JPEG (via std.jpeg: Baseline/Sequential SOF0/SOF1, grayscale & YCbCr 4:4:4/4:2:2/4:2:0/4:4:0/4:1:1),
 //!         BMP (24/32-bit BI_RGB), TGA (24/32-bit uncompressed), PPM (P6/P3), PGM (P5).
 //! Ops: resize (nearest/bilinear/bicubic), crop, paste, alpha_composite, blend,
 //!      flip_h/v, rotate90/180/270/deg, grayscale, invert, threshold, otsu_threshold,
@@ -12,6 +13,7 @@
 import std.sys
 import std.math
 import std.png
+import std.jpeg
 buf _img_pbuf[512]
 buf _img_hdr[128]
 buf _img_box[16]
@@ -514,6 +516,20 @@ fn load(path: []u8) -> i64 {
             if img != 0 {
                 dp = pixels_ptr(img)
                 for off in 0..(pw * ph * 4) { _wr8(dp + off, _rd8(rptr + off)) }
+            }
+            rsz = ((rgba_bytes + 4095) >> 12) << 12
+            _zu = sys.munmap(rptr, rsz)
+        }
+    } else if flen >= 3 and _rd8(mem) == 255 and _rd8(mem + 1) == 216 and _rd8(mem + 2) == 255 {
+        rgba_bytes = jpeg.decode_rgba_jpeg(mem, flen, _img_box.ptr)
+        if rgba_bytes > 0 {
+            jw = jpeg.last_width()
+            jh = jpeg.last_height()
+            rptr = __mem_ld64(_img_box.ptr)
+            img = create(jw, jh)
+            if img != 0 {
+                dp = pixels_ptr(img)
+                for off in 0..(jw * jh * 4) { _wr8(dp + off, _rd8(rptr + off)) }
             }
             rsz = ((rgba_bytes + 4095) >> 12) << 12
             _zu = sys.munmap(rptr, rsz)

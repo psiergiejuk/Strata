@@ -1,0 +1,652 @@
+//! STRATA Standard Library: jpeg
+//! Pure-STRATA zero-libc Baseline/Extended Sequential JPEG decoder (ITU-T T.81 SOF0/SOF1).
+//! Supports 8-bit grayscale and 3-component YCbCr (4:4:4, 4:2:2, 4:2:0, 4:4:0, 4:1:1),
+//! 8/16-bit DQT, canonical DHT (8-bit fast LUT + 9..16-bit fallback), DRI/RST markers,
+//! and integer separable 8x8 IDCT. Matches `std.png` buffer API (`decode_rgba_jpeg`).
+
+import std.arena
+import std.atomic
+import std.sys
+
+# Static scratch buffers (0 B on disk in .bss)
+buf _jd_qt[1024]         # 4 tables * 64 i32
+buf _jd_qt_ok[4]
+buf _jd_ht_ok[8]         # 0..3 = DC, 4..7 = AC
+buf _jd_ht_cnt[544]      # 8 * 17 * 4
+buf _jd_ht_min[544]      # 8 * 17 * 4
+buf _jd_ht_max[544]      # 8 * 17 * 4
+buf _jd_ht_valp[544]     # 8 * 17 * 4
+buf _jd_ht_sym[2048]     # 8 * 256
+buf _jd_ht_lut[4096]     # 8 * 256 * 2 (u16: sym | len<<8)
+buf _jd_zz[64]
+buf _jd_cos[256]         # 64 * 4 (i32)
+
+buf _jd_cid[4]
+buf _jd_hs[4]
+buf _jd_vs[4]
+buf _jd_tq[4]
+buf _jd_td[4]
+buf _jd_ta[4]
+buf _jd_dc_pred[32]      # 4 * 8 (i64)
+buf _jd_scan_idx[4]
+
+buf _jd_coef[512]        # 64 * 8 (i64)
+buf _jd_tmp[512]         # 64 * 8 (i64)
+buf _jd_blk[64]
+buf _jd_mcu_y[256]
+buf _jd_mcu_cb[256]
+buf _jd_mcu_cr[256]
+
+var g_jd_init, g_jd_ptr, g_jd_len, g_jd_pos, g_jd_bbuf, g_jd_bcnt, g_jd_rst_seen: i64
+var g_jd_w, g_jd_h, g_jd_ncomp, g_jd_hmax, g_jd_vmax, g_jd_dri, g_jd_sof, g_jd_err: i64
+
+@no_alloc fn last_width() -> i64 = g_jd_w
+@no_alloc fn last_height() -> i64 = g_jd_h
+@no_alloc fn last_err() -> i64 = g_jd_err
+@no_alloc fn last_sof() -> i64 = g_jd_sof
+
+@no_alloc
+fn _rd_i32(base: i64, idx: i64) -> i64 {
+    p = base + idx * 4
+    v = arena.rd8(p) | (arena.rd8(p + 1) << 8) | (arena.rd8(p + 2) << 16) | (arena.rd8(p + 3) << 24)
+    if v >= 2147483648 { v -= 4294967296 }
+    return v
+}
+
+@no_alloc
+fn _wr_i32(base: i64, idx: i64, v: i64) {
+    p = base + idx * 4
+    arena.wr8(p, v & 255)
+    arena.wr8(p + 1, (v >> 8) & 255)
+    arena.wr8(p + 2, (v >> 16) & 255)
+    arena.wr8(p + 3, (v >> 24) & 255)
+}
+
+@no_alloc
+fn _wr_u16(base: i64, idx: i64, v: i64) {
+    p = base + idx * 2
+    arena.wr8(p, v & 255)
+    arena.wr8(p + 1, (v >> 8) & 255)
+}
+
+@no_alloc
+fn _rd_u16(base: i64, idx: i64) -> i64 {
+    p = base + idx * 2
+    return arena.rd8(p) | (arena.rd8(p + 1) << 8)
+}
+
+@no_alloc
+fn _rd_be16(p: i64) -> i64 = (arena.rd8(p) << 8) | arena.rd8(p + 1)
+
+@no_alloc
+fn _clamp_u8(v: i64) -> i64 {
+    if v < 0 { return 0 }
+    if v > 255 { return 255 }
+    return v
+}
+
+@no_alloc
+fn _jd_set_zz8(off: i64, a0: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64, a7: i64) {
+    zp = _jd_zz.ptr + off
+    arena.wr8(zp + 0, a0); arena.wr8(zp + 1, a1); arena.wr8(zp + 2, a2); arena.wr8(zp + 3, a3)
+    arena.wr8(zp + 4, a4); arena.wr8(zp + 5, a5); arena.wr8(zp + 6, a6); arena.wr8(zp + 7, a7)
+}
+
+@no_alloc
+fn _jd_set_cos8(u: i64, c0: i64, c1: i64, c2: i64, c3: i64, c4: i64, c5: i64, c6: i64, c7: i64) {
+    cp = _jd_cos.ptr
+    b = u * 8
+    _wr_i32(cp, b + 0, c0); _wr_i32(cp, b + 1, c1); _wr_i32(cp, b + 2, c2); _wr_i32(cp, b + 3, c3)
+    _wr_i32(cp, b + 4, c4); _wr_i32(cp, b + 5, c5); _wr_i32(cp, b + 6, c6); _wr_i32(cp, b + 7, c7)
+}
+
+@no_alloc
+fn _jd_init_tables() {
+    if g_jd_init == 1 { return }
+    _jd_set_zz8(0,   0,  1,  8, 16,  9,  2,  3, 10)
+    _jd_set_zz8(8,  17, 24, 32, 25, 18, 11,  4,  5)
+    _jd_set_zz8(16, 12, 19, 26, 33, 40, 48, 41, 34)
+    _jd_set_zz8(24, 27, 20, 13,  6,  7, 14, 21, 28)
+    _jd_set_zz8(32, 35, 42, 49, 56, 57, 50, 43, 36)
+    _jd_set_zz8(40, 29, 22, 15, 23, 30, 37, 44, 51)
+    _jd_set_zz8(48, 58, 59, 52, 45, 38, 31, 39, 46)
+    _jd_set_zz8(56, 53, 60, 61, 54, 47, 55, 62, 63)
+
+    # round(alpha(u) * cos((2*x+1)*u*pi/16) * 2048)
+    _jd_set_cos8(0,  1448,  1448,  1448,  1448,  1448,  1448,  1448,  1448)
+    _jd_set_cos8(1,  2009,  1703,  1138,   400,  -400, -1138, -1703, -2009)
+    _jd_set_cos8(2,  1892,   784,  -784, -1892, -1892,  -784,   784,  1892)
+    _jd_set_cos8(3,  1703,  -400, -2009, -1138,  1138,  2009,   400, -1703)
+    _jd_set_cos8(4,  1448, -1448, -1448,  1448,  1448, -1448, -1448,  1448)
+    _jd_set_cos8(5,  1138, -2009,   400,  1703, -1703,  -400,  2009, -1138)
+    _jd_set_cos8(6,   784, -1892,  1892,  -784,  -784,  1892, -1892,   784)
+    _jd_set_cos8(7,   400, -1138,  1703, -2009,  2009, -1703,  1138,  -400)
+    g_jd_init = 1
+}
+
+@no_alloc
+fn _jd_reset_state() {
+    for i in 0..4 {
+        arena.wr8(_jd_qt_ok.ptr + i, 0)
+        arena.wr8(_jd_cid.ptr + i, 0)
+        arena.wr8(_jd_hs.ptr + i, 1)
+        arena.wr8(_jd_vs.ptr + i, 1)
+        arena.wr8(_jd_tq.ptr + i, 0)
+        arena.wr8(_jd_td.ptr + i, 0)
+        arena.wr8(_jd_ta.ptr + i, 0)
+        arena.wr8(_jd_scan_idx.ptr + i, 0)
+        atomic.store(_jd_dc_pred.ptr + i * 8, 0)
+    }
+    for i in 0..8 { arena.wr8(_jd_ht_ok.ptr + i, 0) }
+    g_jd_w = 0
+    g_jd_h = 0
+    g_jd_ncomp = 0
+    g_jd_hmax = 1
+    g_jd_vmax = 1
+    g_jd_dri = 0
+    g_jd_sof = 0
+    g_jd_err = 0
+    g_jd_bbuf = 0
+    g_jd_bcnt = 0
+    g_jd_rst_seen = 0
+}
+
+@no_alloc
+fn _jd_parse_dqt(p: i64, end: i64) -> i64 {
+    pos = p
+    loop pos < end {
+        pq_tq = arena.rd8(pos)
+        pos += 1
+        prec = pq_tq >> 4
+        tq = pq_tq & 15
+        if tq > 3 or prec > 1 { return -1 }
+        need = 64
+        if prec == 1 { need = 128 }
+        if pos + need > end { return -1 }
+        qp = _jd_qt.ptr
+        base = tq * 64
+        for k in 0..64 {
+            v = 0
+            if prec == 0 {
+                v = arena.rd8(pos)
+                pos += 1
+            } else {
+                v = _rd_be16(pos)
+                pos += 2
+            }
+            _wr_i32(qp, base + k, v)
+        }
+        arena.wr8(_jd_qt_ok.ptr + tq, 1)
+    }
+    return 0
+}
+
+@no_alloc
+fn _jd_parse_dht(p: i64, end: i64) -> i64 {
+    pos = p
+    loop pos < end {
+        if pos + 17 > end { return -1 }
+        tc_th = arena.rd8(pos)
+        pos += 1
+        tc = tc_th >> 4
+        th = tc_th & 15
+        if tc > 1 or th > 3 { return -1 }
+        ti = tc * 4 + th
+        cntp = _jd_ht_cnt.ptr
+        minp = _jd_ht_min.ptr
+        maxp = _jd_ht_max.ptr
+        valp = _jd_ht_valp.ptr
+        symp = _jd_ht_sym.ptr + ti * 256
+        lutp = _jd_ht_lut.ptr + ti * 512
+
+        tot = 0
+        for bl in 1..17 {
+            c = arena.rd8(pos + bl - 1)
+            _wr_i32(cntp, ti * 17 + bl, c)
+            tot += c
+        }
+        pos += 16
+        if tot > 256 or pos + tot > end { return -1 }
+        for si in 0..tot { arena.wr8(symp + si, arena.rd8(pos + si)) }
+        pos += tot
+
+        for li in 0..256 { _wr_u16(lutp, li, 0) }
+        code = 0
+        idx = 0
+        for bl in 1..17 {
+            c = _rd_i32(cntp, ti * 17 + bl)
+            if c == 0 {
+                _wr_i32(minp, ti * 17 + bl, 0)
+                _wr_i32(maxp, ti * 17 + bl, -1)
+                _wr_i32(valp, ti * 17 + bl, idx)
+            } else {
+                _wr_i32(minp, ti * 17 + bl, code)
+                _wr_i32(valp, ti * 17 + bl, idx)
+                for j in 0..c {
+                    sv = arena.rd8(symp + idx + j)
+                    if bl <= 8 {
+                        sh = 8 - bl
+                        rep = 1 << sh
+                        start_l = (code + j) << sh
+                        enc = sv | (bl << 8)
+                        for ri in 0..rep { _wr_u16(lutp, start_l + ri, enc) }
+                    }
+                }
+                _wr_i32(maxp, ti * 17 + bl, code + c - 1)
+                code += c
+                idx += c
+            }
+            code = code << 1
+        }
+        arena.wr8(_jd_ht_ok.ptr + ti, 1)
+    }
+    return 0
+}
+
+@no_alloc
+fn _jd_parse_sof(p: i64, end: i64, sof_mk: i64) -> i64 {
+    if end - p < 6 { return -1 }
+    prec = arena.rd8(p)
+    if prec != 8 { return -2 }
+    hh = _rd_be16(p + 1)
+    ww = _rd_be16(p + 3)
+    nc = arena.rd8(p + 5)
+    if ww <= 0 or hh <= 0 or ww > 8192 or hh > 8192 { return -3 }
+    if nc != 1 and nc != 3 { return -4 }
+    if end - p < 6 + nc * 3 { return -1 }
+    g_jd_sof = sof_mk
+    g_jd_w = ww
+    g_jd_h = hh
+    g_jd_ncomp = nc
+    hmax = 1
+    vmax = 1
+    for i in 0..nc {
+        q = p + 6 + i * 3
+        cid = arena.rd8(q)
+        hv = arena.rd8(q + 1)
+        hs = hv >> 4
+        vs = hv & 15
+        tq = arena.rd8(q + 2)
+        if hs < 1 or hs > 4 or vs < 1 or vs > 2 or hs * vs > 4 or tq > 3 { return -5 }
+        arena.wr8(_jd_cid.ptr + i, cid)
+        arena.wr8(_jd_hs.ptr + i, hs)
+        arena.wr8(_jd_vs.ptr + i, vs)
+        arena.wr8(_jd_tq.ptr + i, tq)
+        if hs > hmax { hmax = hs }
+        if vs > vmax { vmax = vs }
+    }
+    g_jd_hmax = hmax
+    g_jd_vmax = vmax
+    return 0
+}
+
+@no_alloc
+fn _jd_fill_bits(need: i64) {
+    loop g_jd_bcnt < need {
+        if g_jd_pos >= g_jd_len {
+            g_jd_bbuf = g_jd_bbuf << 8
+            g_jd_bcnt += 8
+            continue
+        }
+        b = arena.rd8(g_jd_ptr + g_jd_pos)
+        g_jd_pos += 1
+        if b == 255 {
+            if g_jd_pos >= g_jd_len {
+                b = 0
+            } else {
+                nxt = arena.rd8(g_jd_ptr + g_jd_pos)
+                if nxt == 0 {
+                    g_jd_pos += 1
+                } else if nxt >= 208 and nxt <= 215 {
+                    g_jd_pos -= 1
+                    g_jd_rst_seen = 1
+                    g_jd_bbuf = g_jd_bbuf << 8
+                    g_jd_bcnt += 8
+                    continue
+                } else {
+                    g_jd_pos -= 1
+                    g_jd_bbuf = g_jd_bbuf << 8
+                    g_jd_bcnt += 8
+                    continue
+                }
+            }
+        }
+        g_jd_bbuf = (g_jd_bbuf << 8) | b
+        g_jd_bcnt += 8
+    }
+}
+
+@no_alloc
+fn _jd_get_bits(n: i64) -> i64 {
+    if n == 0 { return 0 }
+    if g_jd_bcnt < n { _jd_fill_bits(n) }
+    g_jd_bcnt -= n
+    return (g_jd_bbuf >> g_jd_bcnt) & ((1 << n) - 1)
+}
+
+@no_alloc
+fn _jd_huff_decode(ti: i64) -> i64 {
+    if g_jd_bcnt < 16 { _jd_fill_bits(16) }
+    top8 = (g_jd_bbuf >> (g_jd_bcnt - 8)) & 255
+    enc = _rd_u16(_jd_ht_lut.ptr + ti * 512, top8)
+    if enc != 0 {
+        bl = enc >> 8
+        g_jd_bcnt -= bl
+        return enc & 255
+    }
+    code = top8
+    g_jd_bcnt -= 8
+    minp = _jd_ht_min.ptr
+    maxp = _jd_ht_max.ptr
+    valp = _jd_ht_valp.ptr
+    symp = _jd_ht_sym.ptr + ti * 256
+    for bl in 9..17 {
+        if g_jd_bcnt < 1 { _jd_fill_bits(1) }
+        g_jd_bcnt -= 1
+        bit = (g_jd_bbuf >> g_jd_bcnt) & 1
+        code = (code << 1) | bit
+        mx = _rd_i32(maxp, ti * 17 + bl)
+        if mx >= 0 and code <= mx {
+            mn = _rd_i32(minp, ti * 17 + bl)
+            vp = _rd_i32(valp, ti * 17 + bl)
+            idx = vp + (code - mn)
+            if idx >= 0 and idx < 256 { return arena.rd8(symp + idx) }
+            return -1
+        }
+    }
+    return -1
+}
+
+@no_alloc
+fn _jd_extend(v: i64, n: i64) -> i64 {
+    if n == 0 { return 0 }
+    vt = 1 << (n - 1)
+    if v < vt { return v - ((1 << n) - 1) }
+    return v
+}
+
+@no_alloc
+fn _jd_decode_block(comp_i: i64) -> i64 {
+    cp = _jd_coef.ptr
+    for i in 0..64 { atomic.store(cp + i * 8, 0) }
+    td = arena.rd8(_jd_td.ptr + comp_i)
+    ta = arena.rd8(_jd_ta.ptr + comp_i) + 4
+    tq = arena.rd8(_jd_tq.ptr + comp_i)
+    if arena.rd8(_jd_ht_ok.ptr + td) == 0 or arena.rd8(_jd_ht_ok.ptr + ta) == 0 or arena.rd8(_jd_qt_ok.ptr + tq) == 0 {
+        return -1
+    }
+    qp = _jd_qt.ptr
+    qbase = tq * 64
+    zp = _jd_zz.ptr
+
+    dc_sz = _jd_huff_decode(td)
+    if dc_sz < 0 or dc_sz > 11 { return -1 }
+    diff = 0
+    if dc_sz > 0 { diff = _jd_extend(_jd_get_bits(dc_sz), dc_sz) }
+    dc = atomic.load(_jd_dc_pred.ptr + comp_i * 8) + diff
+    atomic.store(_jd_dc_pred.ptr + comp_i * 8, dc)
+    atomic.store(cp, dc * _rd_i32(qp, qbase))
+
+    k = 1
+    loop k < 64 {
+        rs = _jd_huff_decode(ta)
+        if rs < 0 { return -1 }
+        if rs == 0 { break }
+        run = rs >> 4
+        sz = rs & 15
+        if sz == 0 {
+            if run == 15 {
+                k += 16
+                continue
+            }
+            break
+        }
+        k += run
+        if k >= 64 { break }
+        av = _jd_extend(_jd_get_bits(sz), sz)
+        nat = arena.rd8(zp + k)
+        atomic.store(cp + nat * 8, av * _rd_i32(qp, qbase + k))
+        k += 1
+    }
+    return 0
+}
+
+@no_alloc
+fn _jd_idct_8x8() {
+    src = _jd_coef.ptr
+    tmp = _jd_tmp.ptr
+    dst = _jd_blk.ptr
+    cosp = _jd_cos.ptr
+
+    for r in 0..8 {
+        rb = r * 8
+        for x in 0..8 {
+            acc = 0
+            for u in 0..8 {
+                fv = atomic.load(src + (rb + u) * 8)
+                if fv != 0 { acc += fv * _rd_i32(cosp, u * 8 + x) }
+            }
+            atomic.store(tmp + (rb + x) * 8, (acc + 256) >> 9)
+        }
+    }
+    for c in 0..8 {
+        for y in 0..8 {
+            acc = 0
+            for v in 0..8 {
+                tv = atomic.load(tmp + (v * 8 + c) * 8)
+                if tv != 0 { acc += tv * _rd_i32(cosp, v * 8 + y) }
+            }
+            val = ((acc + 16384) >> 15) + 128
+            arena.wr8(dst + y * 8 + c, _clamp_u8(val))
+        }
+    }
+}
+
+@no_alloc
+fn _jd_copy_block_to_plane(plane: i64, stride: i64, bx: i64, by: i64) {
+    bp = _jd_blk.ptr
+    for r in 0..8 {
+        dp = plane + (by * 8 + r) * stride + bx * 8
+        sp = bp + r * 8
+        for c in 0..8 { arena.wr8(dp + c, arena.rd8(sp + c)) }
+    }
+}
+
+@no_alloc
+fn _jd_consume_rst() {
+    g_jd_bbuf = 0
+    g_jd_bcnt = 0
+    g_jd_rst_seen = 0
+    for ci in 0..4 { atomic.store(_jd_dc_pred.ptr + ci * 8, 0) }
+    loop g_jd_pos + 1 < g_jd_len {
+        if arena.rd8(g_jd_ptr + g_jd_pos) == 255 {
+            m = arena.rd8(g_jd_ptr + g_jd_pos + 1)
+            if m >= 208 and m <= 215 {
+                g_jd_pos += 2
+                return
+            }
+            if m == 217 { return }
+            if m == 0 {
+                g_jd_pos += 2
+                continue
+            }
+        }
+        g_jd_pos += 1
+    }
+}
+
+/// Checks signature, parses JPEG headers (DQT/DHT/DRI/SOF0/SOF1/SOS), and decodes into a freshly mmap'd RGBA8 buffer.
+/// Writes the mmap'd RGBA8 ptr at `out_rgba_ptr_box` (i64), returns byte size (`w*h*4`) or `-1` (see `last_err()`).
+@target(linux) @no_alloc
+fn decode_rgba_jpeg(file_ptr: i64, file_len: i64, out_rgba_ptr_box: i64) -> i64 {
+    _jd_init_tables()
+    _jd_reset_state()
+    if file_len < 4 or arena.rd8(file_ptr) != 255 or arena.rd8(file_ptr + 1) != 216 {
+        g_jd_err = -1
+        return -1
+    }
+    pos = 2
+    found_sof = 0
+    found_sos = 0
+    loop pos + 1 < file_len {
+        if arena.rd8(file_ptr + pos) != 255 {
+            pos += 1
+            continue
+        }
+        loop pos < file_len and arena.rd8(file_ptr + pos) == 255 { pos += 1 }
+        if pos >= file_len { break }
+        mk = arena.rd8(file_ptr + pos)
+        pos += 1
+        if mk == 0 { continue }
+        if mk == 217 { break }
+        if mk == 1 or (mk >= 208 and mk <= 215) { continue }
+        if pos + 2 > file_len { break }
+        slen = _rd_be16(file_ptr + pos)
+        if slen < 2 or pos + slen > file_len {
+            g_jd_err = -2
+            return -1
+        }
+        seg_p = file_ptr + pos + 2
+        seg_end = file_ptr + pos + slen
+        if mk == 219 {
+            if _jd_parse_dqt(seg_p, seg_end) < 0 { g_jd_err = -3; return -1 }
+        } else if mk == 196 {
+            if _jd_parse_dht(seg_p, seg_end) < 0 { g_jd_err = -4; return -1 }
+        } else if mk == 221 {
+            if slen >= 4 { g_jd_dri = _rd_be16(seg_p) }
+        } else if mk == 192 or mk == 193 {
+            rc = _jd_parse_sof(seg_p, seg_end, mk)
+            if rc < 0 { g_jd_err = rc - 10; return -1 }
+            found_sof = 1
+        } else if mk == 194 {
+            _ = _jd_parse_sof(seg_p, seg_end, mk)
+            g_jd_err = -20
+            return -1
+        } else if mk >= 195 and mk <= 207 {
+            g_jd_err = -21
+            return -1
+        } else if mk == 218 {
+            if found_sof == 0 { g_jd_err = -5; return -1 }
+            ns = arena.rd8(seg_p)
+            if ns != g_jd_ncomp or seg_end - seg_p < 1 + ns * 2 + 3 {
+                g_jd_err = -22
+                return -1
+            }
+            for si in 0..ns {
+                sc_id = arena.rd8(seg_p + 1 + si * 2)
+                tdta = arena.rd8(seg_p + 2 + si * 2)
+                mapped = si
+                for ci in 0..g_jd_ncomp {
+                    if arena.rd8(_jd_cid.ptr + ci) == sc_id { mapped = ci }
+                }
+                arena.wr8(_jd_scan_idx.ptr + si, mapped)
+                arena.wr8(_jd_td.ptr + mapped, tdta >> 4)
+                arena.wr8(_jd_ta.ptr + mapped, tdta & 15)
+            }
+            pos = seg_end - file_ptr
+            found_sos = 1
+            break
+        }
+        pos = seg_end - file_ptr
+    }
+    if found_sof == 0 or found_sos == 0 {
+        g_jd_err = -6
+        return -1
+    }
+
+    rgba_bytes = g_jd_w * g_jd_h * 4
+    msz = ((rgba_bytes + 4095) >> 12) << 12
+    pxp = sys.mmap(0, msz, 3, 34, -1, 0)
+    if pxp < 0 {
+        g_jd_err = -7
+        return -1
+    }
+    atomic.store(out_rgba_ptr_box, pxp)
+
+    g_jd_ptr = file_ptr
+    g_jd_len = file_len
+    g_jd_pos = pos
+    g_jd_bbuf = 0
+    g_jd_bcnt = 0
+    g_jd_rst_seen = 0
+
+    mcu_w = g_jd_hmax * 8
+    mcu_h = g_jd_vmax * 8
+    mcus_x = (g_jd_w + mcu_w - 1) / mcu_w
+    mcus_y = (g_jd_h + mcu_h - 1) / mcu_h
+    mcu_cnt = 0
+
+    h0 = arena.rd8(_jd_hs.ptr)
+    v0 = arena.rd8(_jd_vs.ptr)
+    h1 = if g_jd_ncomp == 3 { arena.rd8(_jd_hs.ptr + 1) } else { 1 }
+    v1 = if g_jd_ncomp == 3 { arena.rd8(_jd_vs.ptr + 1) } else { 1 }
+    h2 = if g_jd_ncomp == 3 { arena.rd8(_jd_hs.ptr + 2) } else { 1 }
+    v2 = if g_jd_ncomp == 3 { arena.rd8(_jd_vs.ptr + 2) } else { 1 }
+
+    my = 0
+    loop my < mcus_y {
+        mx = 0
+        loop mx < mcus_x {
+            if g_jd_dri > 0 and mcu_cnt > 0 and (mcu_cnt % g_jd_dri) == 0 {
+                _jd_consume_rst()
+            }
+            for si in 0..g_jd_ncomp {
+                ci = arena.rd8(_jd_scan_idx.ptr + si)
+                hs = arena.rd8(_jd_hs.ptr + ci)
+                vs = arena.rd8(_jd_vs.ptr + ci)
+                plane = _jd_mcu_y.ptr
+                if ci == 1 { plane = _jd_mcu_cb.ptr }
+                if ci == 2 { plane = _jd_mcu_cr.ptr }
+                stride = hs * 8
+                for by in 0..vs {
+                    for bx in 0..hs {
+                        if _jd_decode_block(ci) < 0 {
+                            g_jd_err = -30
+                            return rgba_bytes
+                        }
+                        _jd_idct_8x8()
+                        _jd_copy_block_to_plane(plane, stride, bx, by)
+                    }
+                }
+            }
+
+            ox = mx * mcu_w
+            oy = my * mcu_h
+            max_dy = g_jd_h - oy
+            if max_dy > mcu_h { max_dy = mcu_h }
+            max_dx = g_jd_w - ox
+            if max_dx > mcu_w { max_dx = mcu_w }
+
+            for dy in 0..max_dy {
+                row_dst = pxp + (oy + dy) * g_jd_w * 4
+                y_row = _jd_mcu_y.ptr + ((dy * v0) / g_jd_vmax) * (h0 * 8)
+                cb_row = _jd_mcu_cb.ptr + ((dy * v1) / g_jd_vmax) * (h1 * 8)
+                cr_row = _jd_mcu_cr.ptr + ((dy * v2) / g_jd_vmax) * (h2 * 8)
+                for dx in 0..max_dx {
+                    dp = row_dst + (ox + dx) * 4
+                    yv = arena.rd8(y_row + (dx * h0) / g_jd_hmax)
+                    if g_jd_ncomp == 1 {
+                        arena.wr8(dp, yv)
+                        arena.wr8(dp + 1, yv)
+                        arena.wr8(dp + 2, yv)
+                        arena.wr8(dp + 3, 255)
+                    } else {
+                        cb = arena.rd8(cb_row + (dx * h1) / g_jd_hmax) - 128
+                        cr = arena.rd8(cr_row + (dx * h2) / g_jd_hmax) - 128
+                        rr = _clamp_u8(yv + ((91881 * cr + 32768) >> 16))
+                        gg = _clamp_u8(yv - ((22554 * cb + 46802 * cr + 32768) >> 16))
+                        bb = _clamp_u8(yv + ((116130 * cb + 32768) >> 16))
+                        arena.wr8(dp, rr)
+                        arena.wr8(dp + 1, gg)
+                        arena.wr8(dp + 2, bb)
+                        arena.wr8(dp + 3, 255)
+                    }
+                }
+            }
+            mcu_cnt += 1
+            mx += 1
+        }
+        my += 1
+    }
+    return rgba_bytes
+}

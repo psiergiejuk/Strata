@@ -12,6 +12,8 @@ buf _c67_flag_lm[12]
 buf _c67_flag_o[4]
 buf _c67_num[24]
 buf _c67_status[8]
+buf _c67_dir[512]
+buf _c67_flag_i[4]
 
 fn _starts(p: i64, l: i64, lit: []u8) -> i64 {
     if l < lit.len { return 0 }
@@ -174,6 +176,46 @@ pub fn maybe_lower_map(c67_bin: i64, src_cstr: i64, map_cstr: i64, envp_ptr: i64
     raw = strata_common.rd_u8(st) | (strata_common.rd_u8(st + 1) << 8)
     if strata_common.wait_rc(raw) != 0 { _ = sys.unlink(tp); _ = sys.unlink(map_cstr); return 0 }
     return tp
+}
+
+/// Returns a NUL-terminated "-I" C-string pointer (zero pool allocation).
+@no_alloc
+pub fn flag_inc() -> i64 {
+    p = sys.slice_ptr(_c67_flag_i[0..4])
+    strata_common.wr_u8(p, 45); strata_common.wr_u8(p + 1, 73); strata_common.wr_u8(p + 2, 0)
+    return p
+}
+
+/// Returns a NUL-terminated directory path for `src_cstr` (or "." when no '/'), so `stratac`
+/// can resolve relative imports after lowering to `/tmp/strata_c67_<pid>.c5.core`.
+@no_alloc
+pub fn src_dir(src_cstr: i64) -> i64 {
+    dp = sys.slice_ptr(_c67_dir[0..512])
+    if src_cstr == 0 {
+        strata_common.wr_u8(dp, 46); strata_common.wr_u8(dp + 1, 0)
+        return dp
+    }
+    n = 0
+    last_sl = -1
+    loop n < 510 {
+        c = strata_common.rd_u8(src_cstr + n)
+        if c == 0 { break }
+        if c == 47 { last_sl = n }
+        n += 1
+    }
+    if last_sl < 0 {
+        strata_common.wr_u8(dp, 46); strata_common.wr_u8(dp + 1, 0)
+        return dp
+    }
+    if last_sl == 0 {
+        strata_common.wr_u8(dp, 47); strata_common.wr_u8(dp + 1, 0)
+        return dp
+    }
+    for i in 0..last_sl {
+        strata_common.wr_u8(dp + i, strata_common.rd_u8(src_cstr + i))
+    }
+    strata_common.wr_u8(dp + last_sl, 0)
+    return dp
 }
 
 /// Unlinks `path` only when it differs from `orig` (i.e. was created by `maybe_lower`).
