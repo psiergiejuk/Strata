@@ -1,17 +1,26 @@
 //! STRATA Standard Library: png
 //! Pure-STRATA zero-libc PNG encoder/decoder (RFC 2083); reuses std.compress for CRC-32, Adler-32, and DEFLATE inflate.
-//! Decoder supports BTYPE=0 (stored), BTYPE=1 (fixed Huffman), BTYPE=2 (dynamic Huffman),
-//! all 5 PNG filter types (None, Sub, Up, Average, Paeth), and color types 0/2/4/6 (8-bit).
+//! Decoder supports BTYPE=0/1/2 (stored, fixed, dynamic Huffman), all 5 PNG filters (None, Sub, Up, Average, Paeth),
+//! color types 0/2/3/4/6, bit depths 1/2/4/8/16, PLTE indexed palettes, tRNS transparency, and Adam7 interlacing.
 //! Encoder emits spec-compliant 8-bit RGBA PNGs with Sub filtering and zlib stored blocks.
 
 import std.sys
 import std.compress
 
-# Decoded metadata returned alongside decode_png
+# Decoded metadata returned alongside decode_rgba_png
 var _dec_w: i64 = 0
 var _dec_h: i64 = 0
+var _dec_err: i64 = 0
 
 buf _png_hdr[64]
+buf _png_plte[768]
+buf _png_trns[256]
+var _png_plte_n: i64 = 0
+var _png_trns_n: i64 = 0
+var _trns_has_key: i64 = 0
+var _trns_r: i64 = 0
+var _trns_g: i64 = 0
+var _trns_b: i64 = 0
 
 # ============================================================================
 # Low-level byte & endian helpers
@@ -31,6 +40,11 @@ fn _wr8(addr: i64, val: i64) {
     mask = 255 << shift
     cur = __mem_ld64(aligned)
     _z = __mem_st64(aligned, (cur & (-1 ^ mask)) | ((val & 255) << shift))
+}
+
+@no_alloc
+fn _rd_be16(p: i64) -> i64 {
+    return (_rd8(p) << 8) | _rd8(p + 1)
 }
 
 @no_alloc
@@ -66,7 +80,7 @@ fn adler32(ptr: i64, length: i64) -> i64 = compress.adler32(ptr, length)
 fn zlib_decompress(src_ptr: i64, src_len: i64, dst_ptr: i64, dst_cap: i64) -> i64 = compress.zlib_decompress(src_ptr, src_len, dst_ptr, dst_cap)
 
 # ============================================================================
-# PNG Filters
+# PNG Filters & Sample Unpacking
 # ============================================================================
 
 @no_alloc
@@ -84,15 +98,69 @@ fn _paeth(a: i64, b: i64, c: i64) -> i64 {
 }
 
 @no_alloc
-fn _unfilter_rows(raw_ptr: i64, w: i64, h: i64, bpp: i64, out_rgba: i64, ctype: i64) -> i64 {
-    stride = w * bpp
-    # Unfilter in-place into row buffer after filter byte (actually store clean bytes at row*stride)
-    for y in 0..h {
-        fpos = raw_ptr + y * (stride + 1)
+fn _valid_format(ctype: i64, bdepth: i64) -> i64 {
+    if ctype == 0 {
+        if bdepth == 1 or bdepth == 2 or bdepth == 4 or bdepth == 8 or bdepth == 16 { return 1 }
+        return 0
+    }
+    if ctype == 3 {
+        if bdepth == 1 or bdepth == 2 or bdepth == 4 or bdepth == 8 { return 1 }
+        return 0
+    }
+    if ctype == 2 or ctype == 4 or ctype == 6 {
+        if bdepth == 8 or bdepth == 16 { return 1 }
+        return 0
+    }
+    return 0
+}
+
+@no_alloc
+fn _bits_per_pixel(ctype: i64, bdepth: i64) -> i64 {
+    if ctype == 0 or ctype == 3 { return bdepth }
+    if ctype == 2 { return bdepth * 3 }
+    if ctype == 4 { return bdepth * 2 }
+    return bdepth * 4
+}
+
+@no_alloc
+fn _pass_x0(p: i64) -> i64 {
+    if p == 1 { return 4 }
+    if p == 3 { return 2 }
+    if p == 5 { return 1 }
+    return 0
+}
+
+@no_alloc
+fn _pass_y0(p: i64) -> i64 {
+    if p == 2 { return 4 }
+    if p == 4 { return 2 }
+    if p == 6 { return 1 }
+    return 0
+}
+
+@no_alloc
+fn _pass_xs(p: i64) -> i64 {
+    if p <= 1 { return 8 }
+    if p <= 3 { return 4 }
+    if p <= 5 { return 2 }
+    return 1
+}
+
+@no_alloc
+fn _pass_ys(p: i64) -> i64 {
+    if p <= 1 { return 8 }
+    if p <= 3 { return 4 }
+    return 2
+}
+
+@no_alloc
+fn _unfilter_pass(src_base: i64, dst_base: i64, ph: i64, stride: i64, bpp: i64) -> i64 {
+    for y in 0..ph {
+        fpos = src_base + y * (stride + 1)
         ftype = _rd8(fpos)
         src_row = fpos + 1
-        dst_row = raw_ptr + y * stride
-        prev_row = raw_ptr + (y - 1) * stride
+        dst_row = dst_base + y * stride
+        prev_row = dst_base + (y - 1) * stride
         for x in 0..stride {
             v = _rd8(src_row + x)
             a = 0
@@ -109,39 +177,128 @@ fn _unfilter_rows(raw_ptr: i64, w: i64, h: i64, bpp: i64, out_rgba: i64, ctype: 
             _wr8(dst_row + x, v)
         }
     }
-    # Convert to RGBA8
-    for y in 0..h {
-        srow = raw_ptr + y * stride
-        drow = out_rgba + y * w * 4
-        for x in 0..w {
-            sp = srow + x * bpp
-            dp = drow + x * 4
-            if ctype == 6 {
-                _wr8(dp, _rd8(sp))
-                _wr8(dp + 1, _rd8(sp + 1))
-                _wr8(dp + 2, _rd8(sp + 2))
-                _wr8(dp + 3, _rd8(sp + 3))
-            } else if ctype == 2 {
-                _wr8(dp, _rd8(sp))
-                _wr8(dp + 1, _rd8(sp + 1))
-                _wr8(dp + 2, _rd8(sp + 2))
-                _wr8(dp + 3, 255)
-            } else if ctype == 4 {
-                g = _rd8(sp)
-                _wr8(dp, g)
-                _wr8(dp + 1, g)
-                _wr8(dp + 2, g)
-                _wr8(dp + 3, _rd8(sp + 1))
-            } else {
-                g = _rd8(sp)
-                _wr8(dp, g)
-                _wr8(dp + 1, g)
-                _wr8(dp + 2, g)
-                _wr8(dp + 3, 255)
-            }
+    return 0
+}
+
+@no_alloc
+fn _sample_subbyte(srow: i64, px: i64, bdepth: i64) -> i64 {
+    if bdepth == 1 {
+        return (_rd8(srow + (px >> 3)) >> (7 - (px & 7))) & 1
+    }
+    if bdepth == 2 {
+        return (_rd8(srow + (px >> 2)) >> ((3 - (px & 3)) * 2)) & 3
+    }
+    if bdepth == 4 {
+        return (_rd8(srow + (px >> 1)) >> ((1 - (px & 1)) * 4)) & 15
+    }
+    return _rd8(srow + px)
+}
+
+@no_alloc
+fn _emit_pixel(srow: i64, px: i64, ctype: i64, bdepth: i64, dp: i64) {
+    if ctype == 3 {
+        idx = _sample_subbyte(srow, px, bdepth)
+        r = 0; g = 0; b = 0; a = 255
+        if idx < _png_plte_n {
+            pp = _png_plte.ptr + idx * 3
+            r = _rd8(pp)
+            g = _rd8(pp + 1)
+            b = _rd8(pp + 2)
+        }
+        if idx < _png_trns_n { a = _rd8(_png_trns.ptr + idx) }
+        _wr8(dp, r); _wr8(dp + 1, g); _wr8(dp + 2, b); _wr8(dp + 3, a)
+        return
+    }
+    if ctype == 0 {
+        if bdepth == 16 {
+            sp = srow + px * 2
+            raw = _rd_be16(sp)
+            g = _rd8(sp)
+            a = 255
+            if _trns_has_key == 1 and raw == _trns_r { a = 0 }
+            _wr8(dp, g); _wr8(dp + 1, g); _wr8(dp + 2, g); _wr8(dp + 3, a)
+            return
+        }
+        raw = _sample_subbyte(srow, px, bdepth)
+        g = raw
+        if bdepth == 1 { g = raw * 255 }
+        else if bdepth == 2 { g = raw * 85 }
+        else if bdepth == 4 { g = raw * 17 }
+        a = 255
+        if _trns_has_key == 1 and raw == _trns_r { a = 0 }
+        _wr8(dp, g); _wr8(dp + 1, g); _wr8(dp + 2, g); _wr8(dp + 3, a)
+        return
+    }
+    if ctype == 2 {
+        if bdepth == 16 {
+            sp = srow + px * 6
+            r16 = _rd_be16(sp); g16 = _rd_be16(sp + 2); b16 = _rd_be16(sp + 4)
+            a = 255
+            if _trns_has_key == 1 and r16 == _trns_r and g16 == _trns_g and b16 == _trns_b { a = 0 }
+            _wr8(dp, _rd8(sp)); _wr8(dp + 1, _rd8(sp + 2)); _wr8(dp + 2, _rd8(sp + 4)); _wr8(dp + 3, a)
+            return
+        }
+        sp = srow + px * 3
+        r = _rd8(sp); g = _rd8(sp + 1); b = _rd8(sp + 2)
+        a = 255
+        if _trns_has_key == 1 and r == _trns_r and g == _trns_g and b == _trns_b { a = 0 }
+        _wr8(dp, r); _wr8(dp + 1, g); _wr8(dp + 2, b); _wr8(dp + 3, a)
+        return
+    }
+    if ctype == 4 {
+        if bdepth == 16 {
+            sp = srow + px * 4
+            g = _rd8(sp); a = _rd8(sp + 2)
+            _wr8(dp, g); _wr8(dp + 1, g); _wr8(dp + 2, g); _wr8(dp + 3, a)
+            return
+        }
+        sp = srow + px * 2
+        g = _rd8(sp); a = _rd8(sp + 1)
+        _wr8(dp, g); _wr8(dp + 1, g); _wr8(dp + 2, g); _wr8(dp + 3, a)
+        return
+    }
+    if bdepth == 16 {
+        sp = srow + px * 8
+        _wr8(dp, _rd8(sp)); _wr8(dp + 1, _rd8(sp + 2)); _wr8(dp + 2, _rd8(sp + 4)); _wr8(dp + 3, _rd8(sp + 6))
+        return
+    }
+    sp = srow + px * 4
+    _wr8(dp, _rd8(sp)); _wr8(dp + 1, _rd8(sp + 1)); _wr8(dp + 2, _rd8(sp + 2)); _wr8(dp + 3, _rd8(sp + 3))
+}
+
+@no_alloc
+fn _decode_pass_rows(src_ptr: i64, out_rgba: i64, w: i64, h: i64, pw: i64, ph: i64, x0: i64, y0: i64, xs: i64, ys: i64, ctype: i64, bdepth: i64, bits_px: i64) -> i64 {
+    stride = (pw * bits_px + 7) >> 3
+    fbpp = (bits_px + 7) >> 3
+    if fbpp < 1 { fbpp = 1 }
+    if _unfilter_pass(src_ptr, src_ptr, ph, stride, fbpp) < 0 { return -1 }
+    for py in 0..ph {
+        dy = y0 + py * ys
+        srow = src_ptr + py * stride
+        drow = out_rgba + dy * w * 4
+        for px in 0..pw {
+            dx = x0 + px * xs
+            _emit_pixel(srow, px, ctype, bdepth, drow + dx * 4)
         }
     }
     return 0
+}
+
+@no_alloc
+fn _expected_raw_len(w: i64, h: i64, bits_px: i64, interlace: i64) -> i64 {
+    if interlace == 0 {
+        return (((w * bits_px + 7) >> 3) + 1) * h
+    }
+    tot = 0
+    for p in 0..7 {
+        x0 = _pass_x0(p); y0 = _pass_y0(p); xs = _pass_xs(p); ys = _pass_ys(p)
+        if w > x0 and h > y0 {
+            pw = (w - x0 + xs - 1) / xs
+            ph = (h - y0 + ys - 1) / ys
+            tot = tot + (((pw * bits_px + 7) >> 3) + 1) * ph
+        }
+    }
+    return tot
 }
 
 # ============================================================================
@@ -153,6 +310,9 @@ fn last_width() -> i64 = _dec_w
 
 @no_alloc
 fn last_height() -> i64 = _dec_h
+
+@no_alloc
+fn last_err() -> i64 = _dec_err
 
 @target(linux) @no_alloc
 fn _write_chunk(fd: i64, t0: i64, t1: i64, t2: i64, t3: i64, data_ptr: i64, dlen: i64) -> i64 {
@@ -246,15 +406,42 @@ fn write_rgba_png(fd: i64, w: i64, h: i64, rgba_ptr: i64) -> i64 {
     return 0
 }
 
+@no_alloc
+fn _parse_trns(dp: i64, clen: i64, ctype: i64) {
+    if ctype == 3 {
+        tn = clen
+        if tn > 256 { tn = 256 }
+        for k in 0..tn { _wr8(_png_trns.ptr + k, _rd8(dp + k)) }
+        _png_trns_n = tn
+        return
+    }
+    if ctype == 0 and clen >= 2 {
+        _trns_has_key = 1
+        _trns_r = _rd_be16(dp)
+        return
+    }
+    if ctype == 2 and clen >= 6 {
+        _trns_has_key = 1
+        _trns_r = _rd_be16(dp)
+        _trns_g = _rd_be16(dp + 2)
+        _trns_b = _rd_be16(dp + 4)
+    }
+}
+
 @target(linux) @no_alloc
 fn decode_rgba_png(file_ptr: i64, file_len: i64, out_rgba_ptr_box: i64) -> i64 {
-    # Checks signature, parses IHDR + concatenated IDATs, decodes into a freshly mmap'd RGBA8 buffer.
+    # Checks signature, parses IHDR/PLTE/tRNS + concatenated IDATs, decodes into a freshly mmap'd RGBA8 buffer.
     # Writes the mmap'd RGBA8 ptr at out_rgba_ptr_box (i64), returns byte size (w*h*4) or -1.
-    if file_len < 33 { return -1 }
+    _dec_err = 0
+    _dec_w = 0
+    _dec_h = 0
+    _png_plte_n = 0
+    _png_trns_n = 0
+    _trns_has_key = 0
+    if file_len < 33 { _dec_err = -1; return -1 }
     if _rd8(file_ptr) != 137 or _rd8(file_ptr + 1) != 80 or _rd8(file_ptr + 2) != 78 or _rd8(file_ptr + 3) != 71 {
-        return -1
+        _dec_err = -1; return -1
     }
-    # First pass: read IHDR and sum IDAT sizes
     pos = 8
     w = 0
     h = 0
@@ -268,14 +455,21 @@ fn decode_rgba_png(file_ptr: i64, file_len: i64, out_rgba_ptr_box: i64) -> i64 {
         t1 = _rd8(file_ptr + pos + 5)
         t2 = _rd8(file_ptr + pos + 6)
         t3 = _rd8(file_ptr + pos + 7)
-        if pos + 12 + clen > file_len { return -1 }
+        if clen < 0 or pos + 12 + clen > file_len { _dec_err = -2; return -1 }
+        dp = file_ptr + pos + 8
         if t0 == 73 and t1 == 72 and t2 == 68 and t3 == 82 {
-            dp = file_ptr + pos + 8
+            if clen < 13 { _dec_err = -2; return -1 }
             w = _rd_be32(dp)
             h = _rd_be32(dp + 4)
             bdepth = _rd8(dp + 8)
             ctype = _rd8(dp + 9)
             interlace = _rd8(dp + 12)
+        } else if t0 == 80 and t1 == 76 and t2 == 84 and t3 == 69 {
+            if clen < 3 or (clen % 3) != 0 or clen > 768 { _dec_err = -3; return -1 }
+            for k in 0..clen { _wr8(_png_plte.ptr + k, _rd8(dp + k)) }
+            _png_plte_n = clen / 3
+        } else if t0 == 116 and t1 == 82 and t2 == 78 and t3 == 83 {
+            _parse_trns(dp, clen, ctype)
         } else if t0 == 73 and t1 == 68 and t2 == 65 and t3 == 84 {
             idat_tot = idat_tot + clen
         } else if t0 == 73 and t1 == 69 and t2 == 78 and t3 == 68 {
@@ -283,18 +477,14 @@ fn decode_rgba_png(file_ptr: i64, file_len: i64, out_rgba_ptr_box: i64) -> i64 {
         }
         pos = pos + 12 + clen
     }
-    if w <= 0 or h <= 0 or bdepth != 8 or interlace != 0 or idat_tot < 6 { return -1 }
-    bpp = 0
-    if ctype == 0 { bpp = 1 }
-    else if ctype == 2 { bpp = 3 }
-    else if ctype == 4 { bpp = 2 }
-    else if ctype == 6 { bpp = 4 }
-    else { return -1 }
-    raw_len = (w * bpp + 1) * h
+    if w <= 0 or h <= 0 or w > 16384 or h > 16384 or idat_tot < 6 { _dec_err = -4; return -1 }
+    if _valid_format(ctype, bdepth) == 0 or (interlace != 0 and interlace != 1) { _dec_err = -5; return -1 }
+    if ctype == 3 and _png_plte_n == 0 { _dec_err = -6; return -1 }
+    bits_px = _bits_per_pixel(ctype, bdepth)
+    raw_len = _expected_raw_len(w, h, bits_px, interlace)
     tmp_sz = ((idat_tot + raw_len + 4095) >> 12) << 12
     tmp = sys.mmap(0, tmp_sz, 3, 34, -1, 0)
-    if tmp < 0 { return -1 }
-    # Second pass: concatenate IDAT payloads
+    if tmp < 0 { _dec_err = -7; return -1 }
     ip = 0
     pos = 8
     loop pos + 12 <= file_len {
@@ -304,9 +494,7 @@ fn decode_rgba_png(file_ptr: i64, file_len: i64, out_rgba_ptr_box: i64) -> i64 {
         t2 = _rd8(file_ptr + pos + 6)
         t3 = _rd8(file_ptr + pos + 7)
         if t0 == 73 and t1 == 68 and t2 == 65 and t3 == 84 {
-            for k in 0..clen {
-                _wr8(tmp + ip + k, _rd8(file_ptr + pos + 8 + k))
-            }
+            for k in 0..clen { _wr8(tmp + ip + k, _rd8(file_ptr + pos + 8 + k)) }
             ip = ip + clen
         } else if t0 == 73 and t1 == 69 and t2 == 78 and t3 == 68 {
             break
@@ -317,6 +505,7 @@ fn decode_rgba_png(file_ptr: i64, file_len: i64, out_rgba_ptr_box: i64) -> i64 {
     got = compress.zlib_decompress(tmp, idat_tot, raw_ptr, raw_len)
     if got != raw_len {
         _z = sys.munmap(tmp, tmp_sz)
+        _dec_err = -8
         return -1
     }
     rgba_bytes = w * h * 4
@@ -324,14 +513,31 @@ fn decode_rgba_png(file_ptr: i64, file_len: i64, out_rgba_ptr_box: i64) -> i64 {
     out_ptr = sys.mmap(0, out_sz, 3, 34, -1, 0)
     if out_ptr < 0 {
         _z = sys.munmap(tmp, tmp_sz)
+        _dec_err = -7
         return -1
     }
-    if _unfilter_rows(raw_ptr, w, h, bpp, out_ptr, ctype) < 0 {
-        _z1 = sys.munmap(out_ptr, out_sz)
-        _z2 = sys.munmap(tmp, tmp_sz)
-        return -1
+    rc = 0
+    if interlace == 0 {
+        rc = _decode_pass_rows(raw_ptr, out_ptr, w, h, w, h, 0, 0, 1, 1, ctype, bdepth, bits_px)
+    } else {
+        off = 0
+        for p in 0..7 {
+            x0 = _pass_x0(p); y0 = _pass_y0(p); xs = _pass_xs(p); ys = _pass_ys(p)
+            if w > x0 and h > y0 {
+                pw = (w - x0 + xs - 1) / xs
+                ph = (h - y0 + ys - 1) / ys
+                rc = _decode_pass_rows(raw_ptr + off, out_ptr, w, h, pw, ph, x0, y0, xs, ys, ctype, bdepth, bits_px)
+                if rc < 0 { break }
+                off = off + (((pw * bits_px + 7) >> 3) + 1) * ph
+            }
+        }
     }
     _z = sys.munmap(tmp, tmp_sz)
+    if rc < 0 {
+        _z1 = sys.munmap(out_ptr, out_sz)
+        _dec_err = -9
+        return -1
+    }
     _dec_w = w
     _dec_h = h
     _zs = __mem_st64(out_rgba_ptr_box, out_ptr)

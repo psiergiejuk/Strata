@@ -3,12 +3,34 @@
 import std.image
 import std.png
 import std.jpeg
+import std.gif
 import std.math
 import std.arena
 import std.sys
 
 buf _hist[2048]
 buf _jpg_out_box[8]
+const _TEST_PNG_P4_TRNS = [
+    137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 4, 0, 0, 0, 4, 4, 3,
+    0, 0, 0, 91, 223, 131, 77, 0, 0, 0, 12, 80, 76, 84, 69, 255, 0, 0, 0, 255, 0, 0, 0, 255, 255,
+    255, 0, 214, 2, 143, 123, 0, 0, 0, 4, 116, 82, 78, 83, 0, 128, 255, 255, 236, 128, 111, 229,
+    0, 0, 0, 13, 73, 68, 65, 84, 120, 156, 99, 96, 84, 102, 128, 33, 0, 3, 40, 0, 145, 13, 59,
+    68, 132, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130
+]
+const _TEST_PNG_ADAM7 = [
+    137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 5, 0, 0, 0, 5, 8, 6,
+    0, 0, 0, 141, 111, 38, 229, 0, 0, 0, 44, 73, 68, 65, 84, 120, 156, 99, 100, 96, 56, 241, 223,
+    136, 129, 33, 213, 136, 129, 97, 54, 140, 102, 97, 48, 98, 72, 101, 96, 96, 152, 205, 192,
+    128, 160, 89, 24, 140, 80, 5, 24, 72, 82, 9, 0, 111, 48, 15, 105, 3, 9, 29, 167, 0, 0, 0, 0,
+    73, 69, 78, 68, 174, 66, 96, 130
+]
+const _TEST_GIF_ANIM = [
+    71, 73, 70, 56, 57, 97, 4, 0, 4, 0, 129, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 255, 0, 0, 0, 33,
+    255, 11, 78, 69, 84, 83, 67, 65, 80, 69, 50, 46, 48, 3, 1, 0, 0, 0, 33, 249, 4, 1, 10, 0, 0,
+    0, 44, 0, 0, 0, 0, 4, 0, 4, 0, 0, 8, 14, 0, 1, 4, 16, 32, 32, 192, 192, 130, 7, 13, 18, 12,
+    8, 0, 33, 249, 4, 1, 10, 0, 0, 0, 44, 0, 0, 0, 0, 4, 0, 4, 0, 129, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 8, 9, 0, 1, 8, 28, 72, 176, 32, 128, 128, 0, 59
+]
 const _TEST_JPG_8X8 = [
     255, 216, 255, 224, 0, 16, 74, 70, 73, 70, 0, 1, 1, 0, 0, 1,
     0, 1, 0, 0, 255, 219, 0, 67, 0, 2, 1, 1, 1, 1, 1, 2,
@@ -269,6 +291,54 @@ test "image codec: Baseline JPEG (SOF0) decode, image.load(), and SOF2 reject" {
     # Progressive JPEG (SOF2) returns -1 with last_err() == -20
     pr = jpeg.decode_rgba_jpeg(sys.slice_ptr(_TEST_JPG_SOF2), _TEST_JPG_SOF2.len, _jpg_out_box.ptr)
     assert(pr == -1 and jpeg.last_err() == -20)
+}
+
+@tag("std")
+test "image codec: PNG PLTE/tRNS (4-bit) and Adam7 interlace" {
+    nb = png.decode_rgba_png(sys.slice_ptr(_TEST_PNG_P4_TRNS), _TEST_PNG_P4_TRNS.len, _jpg_out_box.ptr)
+    assert(nb == 4 * 4 * 4 and png.last_width() == 4 and png.last_height() == 4)
+    rp = __mem_ld64(_jpg_out_box.ptr)
+    # idx0=(255,0,0,0), idx1=(0,255,0,128), idx2=(0,0,255,255), idx3=(255,255,0,255)
+    assert(arena.rd8(rp + 0) == 255 and arena.rd8(rp + 3) == 0)
+    assert(arena.rd8(rp + 5) == 255 and arena.rd8(rp + 7) == 128)
+    assert(arena.rd8(rp + 10) == 255 and arena.rd8(rp + 11) == 255)
+    assert(arena.rd8(rp + 12) == 255 and arena.rd8(rp + 13) == 255 and arena.rd8(rp + 14) == 0)
+    _ = sys.munmap(rp, 4096)
+
+    nb2 = png.decode_rgba_png(sys.slice_ptr(_TEST_PNG_ADAM7), _TEST_PNG_ADAM7.len, _jpg_out_box.ptr)
+    assert(nb2 == 5 * 5 * 4 and png.last_width() == 5 and png.last_height() == 5)
+    rp2 = __mem_ld64(_jpg_out_box.ptr)
+    # pixel (3,2) -> (150, 100, 200, 100); pixel (4,4) -> (200, 200, 200, 255)
+    o32 = (2 * 5 + 3) * 4
+    o44 = (4 * 5 + 4) * 4
+    assert(arena.rd8(rp2 + o32) == 150 and arena.rd8(rp2 + o32 + 1) == 100 and arena.rd8(rp2 + o32 + 2) == 200 and arena.rd8(rp2 + o32 + 3) == 100)
+    assert(arena.rd8(rp2 + o44) == 200 and arena.rd8(rp2 + o44 + 3) == 255)
+    _ = sys.munmap(rp2, 4096)
+}
+
+@tag("std")
+test "image codec: GIF89a LZW, transparency, frame count, and image.load()" {
+    nb = gif.decode_rgba_gif(sys.slice_ptr(_TEST_GIF_ANIM), _TEST_GIF_ANIM.len, _jpg_out_box.ptr)
+    assert(nb == 4 * 4 * 4 and gif.last_width() == 4 and gif.last_height() == 4)
+    assert(gif.last_frames() == 2 and gif.last_delay_ms() == 100)
+    rp = __mem_ld64(_jpg_out_box.ptr)
+    # (0,0) transparent, (1,0) red, (2,0) blue
+    assert(arena.rd8(rp + 3) == 0)
+    assert(arena.rd8(rp + 4) == 255 and arena.rd8(rp + 5) == 0 and arena.rd8(rp + 7) == 255)
+    assert(arena.rd8(rp + 10) == 255 and arena.rd8(rp + 11) == 255)
+    _ = sys.munmap(rp, 4096)
+
+    fd = sys.open(sys.slice_ptr("/tmp/strata_test_anim.gif"), 577, 420)
+    assert(fd >= 0)
+    _ = sys.write(fd, sys.slice_ptr(_TEST_GIF_ANIM), _TEST_GIF_ANIM.len)
+    _ = sys.close(fd)
+    loaded = image.load("/tmp/strata_test_anim.gif")
+    _ = sys.unlink(sys.slice_ptr("/tmp/strata_test_anim.gif"))
+    assert(loaded != 0 and image.width(loaded) == 4 and image.height(loaded) == 4)
+    assert(image.ch_a(image.get_px(loaded, 0, 0)) == 0)
+    assert(image.ch_r(image.get_px(loaded, 1, 0)) == 255)
+    assert(image.ch_b(image.get_px(loaded, 2, 0)) == 255)
+    image.free_img(loaded)
 }
 
 exit(0)

@@ -1,0 +1,412 @@
+//! STRATA Standard Library: gif
+//! Pure-STRATA zero-libc GIF87a/GIF89a decoder.
+//! Supports Global/Local Color Tables (GCT/LCT), Graphic Control Extension (0xF9) transparency & delay,
+//! 4-pass GIF interlacing, variable-width LZW (up to 12-bit codes with clear/EOI & deferred clear),
+//! and frame counting across animated GIFs. Decodes frame 0 into an mmap'd RGBA8 buffer.
+
+import std.arena
+import std.atomic
+import std.sys
+
+buf _gif_gct[768]
+buf _gif_pal[768]
+buf _gif_prefix[8192]
+buf _gif_suffix[4096]
+buf _gif_first[4096]
+buf _gif_stack[4096]
+
+var g_gif_w: i64 = 0
+var g_gif_h: i64 = 0
+var g_gif_frames: i64 = 0
+var g_gif_delay_ms: i64 = 0
+var g_gif_err: i64 = 0
+
+var g_bs_ptr: i64 = 0
+var g_bs_end: i64 = 0
+var g_blk_rem: i64 = 0
+var g_bit_buf: i64 = 0
+var g_bit_cnt: i64 = 0
+var g_bs_done: i64 = 0
+
+var g_dx: i64 = 0
+var g_dy: i64 = 0
+var g_pass: i64 = 0
+var g_out_ptr: i64 = 0
+var g_lsd_w: i64 = 0
+var g_lsd_h: i64 = 0
+var g_fx: i64 = 0
+var g_fy: i64 = 0
+var g_fw: i64 = 0
+var g_fh: i64 = 0
+var g_ilace: i64 = 0
+var g_pal_n: i64 = 0
+var g_has_trans: i64 = 0
+var g_trans_idx: i64 = 0
+
+@no_alloc
+fn last_width() -> i64 = g_gif_w
+
+@no_alloc
+fn last_height() -> i64 = g_gif_h
+
+@no_alloc
+fn last_frames() -> i64 = g_gif_frames
+
+@no_alloc
+fn last_delay_ms() -> i64 = g_gif_delay_ms
+
+@no_alloc
+fn last_err() -> i64 = g_gif_err
+
+@no_alloc
+fn _rd16_le(p: i64) -> i64 {
+    return arena.rd8(p) | (arena.rd8(p + 1) << 8)
+}
+
+@no_alloc
+fn _rd_prefix(code: i64) -> i64 {
+    p = _gif_prefix.ptr + code * 2
+    return arena.rd8(p) | (arena.rd8(p + 1) << 8)
+}
+
+@no_alloc
+fn _wr_prefix(code: i64, val: i64) {
+    p = _gif_prefix.ptr + code * 2
+    arena.wr8(p, val & 255)
+    arena.wr8(p + 1, (val >> 8) & 255)
+}
+
+@no_alloc
+fn _gif_next_byte() -> i64 {
+    if g_bs_done == 1 { return -1 }
+    if g_blk_rem == 0 {
+        if g_bs_ptr >= g_bs_end { g_bs_done = 1; return -1 }
+        blen = arena.rd8(g_bs_ptr)
+        g_bs_ptr = g_bs_ptr + 1
+        if blen == 0 or g_bs_ptr + blen > g_bs_end {
+            g_bs_done = 1
+            return -1
+        }
+        g_blk_rem = blen
+    }
+    b = arena.rd8(g_bs_ptr)
+    g_bs_ptr = g_bs_ptr + 1
+    g_blk_rem = g_blk_rem - 1
+    return b
+}
+
+@no_alloc
+fn _gif_read_code(nbits: i64) -> i64 {
+    loop g_bit_cnt < nbits {
+        b = _gif_next_byte()
+        if b < 0 { return -1 }
+        g_bit_buf = g_bit_buf | (b << g_bit_cnt)
+        g_bit_cnt = g_bit_cnt + 8
+    }
+    mask = (1 << nbits) - 1
+    code = g_bit_buf & mask
+    g_bit_buf = g_bit_buf >> nbits
+    g_bit_cnt = g_bit_cnt - nbits
+    return code
+}
+
+@no_alloc
+fn _gif_skip_subblocks(pos: i64, file_len: i64, mem: i64) -> i64 {
+    p = pos
+    loop p < file_len {
+        blen = arena.rd8(mem + p)
+        p = p + 1
+        if blen == 0 { return p }
+        if p + blen > file_len { return -1 }
+        p = p + blen
+    }
+    return -1
+}
+
+@no_alloc
+fn _gif_step_start(pass: i64) -> i64 {
+    if pass == 0 { return 0 }
+    if pass == 1 { return 4 }
+    if pass == 2 { return 2 }
+    return 1
+}
+
+@no_alloc
+fn _gif_step_inc(pass: i64) -> i64 {
+    if pass <= 1 { return 8 }
+    if pass == 2 { return 4 }
+    return 2
+}
+
+@no_alloc
+fn _gif_emit_idx(idx: i64) {
+    if g_dy < g_fh {
+        px = g_fx + g_dx
+        py = g_fy + g_dy
+        if px >= 0 and px < g_lsd_w and py >= 0 and py < g_lsd_h {
+            if g_has_trans == 0 or idx != g_trans_idx {
+                if idx < g_pal_n {
+                    pp = _gif_pal.ptr + idx * 3
+                    dp = g_out_ptr + (py * g_lsd_w + px) * 4
+                    arena.wr8(dp, arena.rd8(pp))
+                    arena.wr8(dp + 1, arena.rd8(pp + 1))
+                    arena.wr8(dp + 2, arena.rd8(pp + 2))
+                    arena.wr8(dp + 3, 255)
+                }
+            }
+        }
+        g_dx = g_dx + 1
+        if g_dx >= g_fw {
+            g_dx = 0
+            if g_ilace == 0 {
+                g_dy = g_dy + 1
+            } else {
+                g_dy = g_dy + _gif_step_inc(g_pass)
+                loop g_pass < 3 and g_dy >= g_fh {
+                    g_pass = g_pass + 1
+                    g_dy = _gif_step_start(g_pass)
+                }
+            }
+        }
+    }
+}
+
+@no_alloc
+fn _gif_decode_lzw(min_cs: i64) -> i64 {
+    if min_cs < 2 or min_cs > 11 { return -6 }
+    clear_code = 1 << min_cs
+    eoi_code = clear_code + 1
+    code_size = min_cs + 1
+    next_code = eoi_code + 1
+    prev_code = -1
+
+    for i in 0..clear_code {
+        _wr_prefix(i, 65535)
+        arena.wr8(_gif_suffix.ptr + i, i)
+        arena.wr8(_gif_first.ptr + i, i)
+    }
+
+    loop 1 == 1 {
+        code = _gif_read_code(code_size)
+        if code < 0 { break }
+        if code == eoi_code { return 0 }
+        if code == clear_code {
+            code_size = min_cs + 1
+            next_code = eoi_code + 1
+            prev_code = -1
+            continue
+        }
+        if code > next_code or code >= 4096 { return -8 }
+
+        sp = 0
+        c = code
+        if code == next_code {
+            if prev_code < 0 { return -8 }
+            arena.wr8(_gif_stack.ptr + sp, arena.rd8(_gif_first.ptr + prev_code))
+            sp = sp + 1
+            c = prev_code
+        }
+        loop c >= clear_code and sp < 4095 {
+            arena.wr8(_gif_stack.ptr + sp, arena.rd8(_gif_suffix.ptr + c))
+            sp = sp + 1
+            c = _rd_prefix(c)
+            if c == 65535 or c >= 4096 { return -8 }
+        }
+        first_ch = arena.rd8(_gif_first.ptr + c)
+        arena.wr8(_gif_stack.ptr + sp, first_ch)
+        sp = sp + 1
+
+        k = sp - 1
+        loop k >= 0 {
+            _gif_emit_idx(arena.rd8(_gif_stack.ptr + k))
+            k = k - 1
+        }
+
+        if prev_code >= 0 and next_code < 4096 {
+            _wr_prefix(next_code, prev_code)
+            arena.wr8(_gif_suffix.ptr + next_code, first_ch)
+            arena.wr8(_gif_first.ptr + next_code, arena.rd8(_gif_first.ptr + prev_code))
+            next_code = next_code + 1
+            if next_code == (1 << code_size) and code_size < 12 {
+                code_size = code_size + 1
+            }
+        }
+        prev_code = code
+    }
+    return 0
+}
+
+@no_alloc
+fn _gif_count_frames_from(pos0: i64, file_len: i64, mem: i64, base_frames: i64) -> i64 {
+    p = pos0
+    frames = base_frames
+    loop p < file_len {
+        tag = arena.rd8(mem + p)
+        p = p + 1
+        if tag == 59 { break }
+        if tag == 33 {
+            if p >= file_len { break }
+            p = p + 1
+            np = _gif_skip_subblocks(p, file_len, mem)
+            if np < 0 { break }
+            p = np
+        } else if tag == 44 {
+            if p + 9 > file_len { break }
+            pk = arena.rd8(mem + p + 8)
+            p = p + 9
+            if (pk & 128) != 0 {
+                lct_n = 1 << ((pk & 7) + 1)
+                if p + lct_n * 3 > file_len { break }
+                p = p + lct_n * 3
+            }
+            if p >= file_len { break }
+            p = p + 1
+            np = _gif_skip_subblocks(p, file_len, mem)
+            if np < 0 { break }
+            p = np
+            frames = frames + 1
+        } else {
+            break
+        }
+    }
+    return frames
+}
+
+@target(linux) @no_alloc
+fn decode_rgba_gif(file_ptr: i64, file_len: i64, out_rgba_ptr_box: i64) -> i64 {
+    g_gif_err = 0
+    g_gif_w = 0
+    g_gif_h = 0
+    g_gif_frames = 0
+    g_gif_delay_ms = 0
+    if file_len < 14 { g_gif_err = -2; return -1 }
+    if arena.rd8(file_ptr) != 71 or arena.rd8(file_ptr + 1) != 73 or arena.rd8(file_ptr + 2) != 70 {
+        g_gif_err = -1; return -1
+    }
+    v0 = arena.rd8(file_ptr + 3)
+    v1 = arena.rd8(file_ptr + 4)
+    v2 = arena.rd8(file_ptr + 5)
+    if v0 != 56 or (v1 != 55 and v1 != 57) or v2 != 97 {
+        g_gif_err = -1; return -1
+    }
+    lsd_w = _rd16_le(file_ptr + 6)
+    lsd_h = _rd16_le(file_ptr + 8)
+    packed = arena.rd8(file_ptr + 10)
+    bg_idx = arena.rd8(file_ptr + 11)
+    if lsd_w <= 0 or lsd_h <= 0 or lsd_w > 16384 or lsd_h > 16384 {
+        g_gif_err = -3; return -1
+    }
+
+    pos = 13
+    gct_n = 0
+    if (packed & 128) != 0 {
+        gct_n = 1 << ((packed & 7) + 1)
+        if pos + gct_n * 3 > file_len { g_gif_err = -2; return -1 }
+        for k in 0..(gct_n * 3) { arena.wr8(_gif_gct.ptr + k, arena.rd8(file_ptr + pos + k)) }
+        pos = pos + gct_n * 3
+    }
+
+    g_has_trans = 0
+    g_trans_idx = 0
+    g_delay_cs = 0
+    found = 0
+    loop pos < file_len {
+        tag = arena.rd8(file_ptr + pos)
+        pos = pos + 1
+        if tag == 59 { break }
+        if tag == 33 {
+            if pos >= file_len { g_gif_err = -2; return -1 }
+            lbl = arena.rd8(file_ptr + pos)
+            pos = pos + 1
+            if lbl == 249 and pos + 5 <= file_len {
+                bsz = arena.rd8(file_ptr + pos)
+                if bsz == 4 {
+                    gpf = arena.rd8(file_ptr + pos + 1)
+                    g_has_trans = gpf & 1
+                    g_delay_cs = _rd16_le(file_ptr + pos + 2)
+                    g_trans_idx = arena.rd8(file_ptr + pos + 4)
+                }
+            }
+            np = _gif_skip_subblocks(pos, file_len, file_ptr)
+            if np < 0 { g_gif_err = -2; return -1 }
+            pos = np
+        } else if tag == 44 {
+            found = 1
+            break
+        } else {
+            g_gif_err = -4
+            return -1
+        }
+    }
+    if found == 0 or pos + 10 > file_len { g_gif_err = -4; return -1 }
+
+    g_fx = _rd16_le(file_ptr + pos)
+    g_fy = _rd16_le(file_ptr + pos + 2)
+    g_fw = _rd16_le(file_ptr + pos + 4)
+    g_fh = _rd16_le(file_ptr + pos + 6)
+    ipk = arena.rd8(file_ptr + pos + 8)
+    pos = pos + 9
+    g_ilace = (ipk >> 6) & 1
+
+    if (ipk & 128) != 0 {
+        lct_n = 1 << ((ipk & 7) + 1)
+        if pos + lct_n * 3 > file_len { g_gif_err = -2; return -1 }
+        for k in 0..(lct_n * 3) { arena.wr8(_gif_pal.ptr + k, arena.rd8(file_ptr + pos + k)) }
+        g_pal_n = lct_n
+        pos = pos + lct_n * 3
+    } else if gct_n > 0 {
+        for k in 0..(gct_n * 3) { arena.wr8(_gif_pal.ptr + k, arena.rd8(_gif_gct.ptr + k)) }
+        g_pal_n = gct_n
+    } else {
+        g_gif_err = -5
+        return -1
+    }
+
+    if pos >= file_len { g_gif_err = -2; return -1 }
+    min_cs = arena.rd8(file_ptr + pos)
+    pos = pos + 1
+
+    rgba_bytes = lsd_w * lsd_h * 4
+    out_sz = ((rgba_bytes + 4095) >> 12) << 12
+    out_ptr = sys.mmap(0, out_sz, 3, 34, -1, 0)
+    if out_ptr < 0 { g_gif_err = -7; return -1 }
+
+    # Fill background with GCT bg color only when frame 0 is opaque and smaller than the canvas
+    if g_has_trans == 0 and gct_n > 0 and bg_idx < gct_n {
+        if g_fx > 0 or g_fy > 0 or g_fw < lsd_w or g_fh < lsd_h {
+            bp = _gif_gct.ptr + bg_idx * 3
+            br = arena.rd8(bp); bg = arena.rd8(bp + 1); bb = arena.rd8(bp + 2)
+            for pi in 0..(lsd_w * lsd_h) {
+                dp = out_ptr + pi * 4
+                arena.wr8(dp, br); arena.wr8(dp + 1, bg); arena.wr8(dp + 2, bb); arena.wr8(dp + 3, 255)
+            }
+        }
+    }
+
+    g_out_ptr = out_ptr
+    g_lsd_w = lsd_w
+    g_lsd_h = lsd_h
+    g_dx = 0; g_dy = 0; g_pass = 0
+    g_bs_ptr = file_ptr + pos
+    g_bs_end = file_ptr + file_len
+    g_blk_rem = 0; g_bit_buf = 0; g_bit_cnt = 0; g_bs_done = 0
+
+    rc = _gif_decode_lzw(min_cs)
+    if rc < 0 {
+        _z = sys.munmap(out_ptr, out_sz)
+        g_gif_err = rc
+        return -1
+    }
+
+    after = _gif_skip_subblocks(pos, file_len, file_ptr)
+    if after > 0 {
+        g_gif_frames = _gif_count_frames_from(after, file_len, file_ptr, 1)
+    } else {
+        g_gif_frames = 1
+    }
+    g_gif_w = lsd_w
+    g_gif_h = lsd_h
+    g_gif_delay_ms = g_delay_cs * 10
+    atomic.store(out_rgba_ptr_box, out_ptr)
+    return rgba_bytes
+}
