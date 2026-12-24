@@ -281,8 +281,11 @@ See [GAME_TUTORIAL.md](GAME_TUTORIAL.md) for a step-by-step platformer guide usi
 ### `std.image` (`1,445` L) — RGBA Pixel Buffers & Drawing
 - `rgba`, `rgb`, `ch_r`/`g`/`b`/`a`, `luma_u8`, `create(w, h)`, `free_img`, `width`, `height`, `pixels_ptr`, plus blit/filter/compositing helpers.
 
-### `std.png` (`340` L) — Pure-STRATA PNG Encoder & Decoder
-- `crc32`, `adler32`, `zlib_decompress`, `last_width()`, `last_height()`, `write_rgba_png(fd, w, h, rgba_ptr)`, `decode_rgba_png(file_ptr, file_len, out_rgba_ptr_box)`.
+### `std.png` (`545` L) — Pure-STRATA PNG Encoder & Decoder
+- `crc32`, `adler32`, `zlib_decompress`, `last_width()`, `last_height()`, `last_err()`, `write_rgba_png(fd, w, h, rgba_ptr)`, `decode_rgba_png(file_ptr, file_len, out_rgba_ptr_box)` — supports DEFLATE stored/fixed/dynamic, all 5 filters, color types `0`/`2`/`3`/`4`/`6`, bit depths `1`/`2`/`4`/`8`/`16`, `PLTE` indexed palettes, `tRNS` transparency (types `0`/`2`/`3`), and Adam7 interlacing.
+
+### `std.gif` — Pure-STRATA GIF87a/GIF89a Decoder
+- `decode_rgba_gif(file_ptr, file_len, out_rgba_ptr_box)`, `last_width()`, `last_height()`, `last_frames()`, `last_delay_ms()`, `last_err()` — supports `GIF87a`/`GIF89a`, GCT/LCT, GCE (`0xF9`) transparency & frame delay, 4-pass interlacing, variable-width LZW (up to 12-bit codes with clear/EOI & deferred clear), and animated GIF frame counting (decodes frame 0 via `std.image.load()`).
 
 ### `std.jpeg` — Pure-STRATA Baseline/Sequential JPEG Decoder
 - `decode_rgba_jpeg(file_ptr, file_len, out_rgba_ptr_box)`, `last_width()`, `last_height()`, `last_err()`, `last_sof()` — decodes 8-bit grayscale and YCbCr `4:4:4`/`4:2:2`/`4:2:0`/`4:4:0`/`4:1:1` (`SOF0`/`SOF1`, `DQT` 8/16-bit, canonical `DHT`, `DRI`/`RST`), automatically invoked by `std.image.load()`. Progressive `SOF2` returns `-1` with `last_err() == -20`.
