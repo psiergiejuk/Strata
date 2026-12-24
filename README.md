@@ -42,33 +42,41 @@
 
 ## Benchmarks
 
+Benchmarks are split cleanly by layer so memory-model tradeoffs stay explicit:
+- **Part A — `STRATA Core 0–4`** *(native `0.9.0`, zero GC, zero ARC — static/arena; plus `Core 5` Tensor/Vulkan)*
+- **Part B — `STRATA Core 6` & `Core 7`** *(prototype `exp/core67/*` — `Core 6`: zero-GC OOP on arena + `deinit`; `Core 7`: slab ARC/Perceus, zero tracing GC/STW)*
+
+---
+
+### Part A — `STRATA Core 0–4` (Zero GC, Zero ARC; Native `0.9.0`)
+
 Default `gcc -O2` and `rustc -O` target baseline `x86_64` (SSE2), whereas STRATA emits runtime-dispatched **AVX2** for SoA queries. Both tables therefore include **`gcc -O3 -march=native`** and **`rustc -C opt-level=3 -C target-cpu=native`** for symmetric AVX2 comparison.
 
-### 1. STRATA Performance Suite (`suite/performance/`, Wave 1)
+#### A1. STRATA Performance Suite (`suite/performance/`, Wave 1 — `Core 3–4`)
 
-Measured on Linux `x86_64` (Intel Xeon AVX2) via `PYTHONPATH=src python3 suite/run_suite.py` (2 warmups + 7 measured runs, median wall time, identical checksums verified across all compilers; `gcc 14.2.0`, `rustc 1.85.1 -C strip=symbols`; C and Rust dynamically link `libc`, while STRATA emits static zero-`libc` ELF64; full report in [suite/reports/latest.json](suite/reports/latest.json)):
+Measured on Linux `x86_64` (Intel Xeon AVX2) via `PYTHONPATH=src python3 suite/run_suite.py` (2 warmups + 7 measured runs, median wall time, identical checksums verified across all compilers; `gcc 14.2.0`, `rustc 1.85.1 -C strip=symbols`; C and Rust dynamically link `libc`, while STRATA emits static zero-`libc` ELF64; full report in [suite/reports/latest.json](suite/reports/latest.json)). Detected layers: `hash_table` = **`Core 4`**, other 4 = **`Core 3`**.
 
-| Workload | STRATA | C (`-O0`) | C (`-O2`) | C (`-O3 -march=native`) | Rust (`-O`) | Rust (`opt=3 native`) | Size (STRATA / C `-O2` / Rust) |
+| Workload | STRATA (`Core 3–4`) | C (`-O0`) | C (`-O2`) | C (`-O3 -march=native`) | Rust (`-O`) | Rust (`opt=3 native`) | Size (STRATA / C `-O2` / Rust) |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| **`hash_table`** (open addressing + `Option<i64>`) | **5.43 ms** | 7.73 ms | 5.23 ms | 5.14 ms | 4.20 ms | 4.53 ms | **957 B** / 15.7 KB / 382.5 KB |
-| **`soa_vs_aos`** (2M rows, AVX2 `SIMD=2`) | **36.64 ms** | 41.75 ms | 37.07 ms | 34.45 ms | 36.67 ms | 36.03 ms | **1,065 B** / 15.7 KB / 386.5 KB |
-| **`memory_bw`** (L1/L2/RAM throughput) | **9.01 ms** | 26.36 ms | 7.91 ms | 7.42 ms | 5.74 ms | 5.82 ms | **679 B** / 15.6 KB / 382.5 KB |
-| **`sorting`** (200K Heapsort) | **25.70 ms** | 51.15 ms | 15.50 ms | 23.29 ms | 26.47 ms | 26.37 ms | **1,019 B** / 15.6 KB / 386.5 KB |
-| **`matmul`** (192×192 tiled 16×16) | **10.80 ms** | 19.61 ms | 6.03 ms | 2.65 ms | 3.90 ms | 23.10 ms | **1,370 B** / 15.7 KB / 386.5 KB |
+| **`hash_table`** (`Core 4`, open addressing + `Option<i64>`) | **5.43 ms** | 7.73 ms | 5.23 ms | 5.14 ms | 4.20 ms | 4.53 ms | **957 B** / 15.7 KB / 382.5 KB |
+| **`soa_vs_aos`** (`Core 3`, 2M rows, AVX2 `SIMD=2`) | **36.64 ms** | 41.75 ms | 37.07 ms | 34.45 ms | 36.67 ms | 36.03 ms | **1,065 B** / 15.7 KB / 386.5 KB |
+| **`memory_bw`** (`Core 3`, L1/L2/RAM throughput) | **9.01 ms** | 26.36 ms | 7.91 ms | 7.42 ms | 5.74 ms | 5.82 ms | **679 B** / 15.6 KB / 382.5 KB |
+| **`sorting`** (`Core 3`, 200K Heapsort) | **25.70 ms** | 51.15 ms | 15.50 ms | 23.29 ms | 26.47 ms | 26.37 ms | **1,019 B** / 15.6 KB / 386.5 KB |
+| **`matmul`** (`Core 3`, 192×192 tiled 16×16) | **10.80 ms** | 19.61 ms | 6.03 ms | 2.65 ms | 3.90 ms | 23.10 ms | **1,370 B** / 15.7 KB / 386.5 KB |
 
 All 5 workloads pass `@mutate(100)` mutation testing, unconditional W^X, and bit-for-bit reproducible ELF64 verification.
 
-### 2. Core Micro-Benchmarks (`benchmarks/run_benchmarks.py`)
+#### A2. Core Micro-Benchmarks (`benchmarks/run_benchmarks.py` — `Core 2`)
 
 STRATA, C, and Rust measured on the same Linux `x86_64` host (2 warmups + 7 runs, median, `gcc 14.2.0`, `rustc 1.85.1`). Java, Node.js, and Python 3.13 reference figures are retained from the earlier baseline run:
 
-| Benchmark | STRATA | C (`-O2`) | C (`-O3 -march=native`) | Rust (`-O`) | Rust (`opt=3 native`) | Java 21 | Node 20 | Python 3.13 | STRATA Size |
+| Benchmark | STRATA (`Core 2`) | C (`-O2`) | C (`-O3 -march=native`) | Rust (`-O`) | Rust (`opt=3 native`) | Java 21 | Node 20 | Python 3.13 | STRATA Size |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | **SoA Table** (`10M` rows, AVX2) | **87.7 ms** | 83.1 ms | 87.6 ms | 81.2 ms | 87.5 ms | 193.4 ms | 149.0 ms | 2896.1 ms | **509 B** |
 | **File I/O** (`50K` writes + `1.6 MB` copy) | **17.4 ms** | 18.2 ms | 18.7 ms | 20.1 ms | 20.4 ms | 74.9 ms | 66.6 ms | 44.7 ms | **615 B** |
 | **Recursive `fib(35)`** | **19.2 ms** | 19.9 ms | 19.3 ms | 28.0 ms | 27.4 ms | 91.2 ms | 121.1 ms | 1313.9 ms | **535 B** |
 
-### 3. Tensor, Autograd & Opt-In Vulkan Compute (`examples/tensor_bench.core`, `examples/vulkan_bench.core`)
+#### A3. Tensor, Autograd & Opt-In Vulkan Compute (`examples/tensor_bench.core`, `examples/vulkan_bench.core` — `Core 5`, zero GC / zero ARC)
 
 Measured on Linux `x86_64` (15 W **Intel Core i5-8265U**, `avx2_fma=1, avx512=0` + **Intel UHD Graphics 620** via Mesa ANV; `./strata run examples/tensor_bench.core` & `./strata run --vulkan examples/vulkan_bench.core`):
 
@@ -84,6 +92,27 @@ Measured on Linux `x86_64` (15 W **Intel Core i5-8265U**, `avx2_fma=1, avx512=0`
 | **Pre-LN Transformer `S=128 D=256 H=8` (`×10`)** | — | **60.2 ms** | — | ~6.0 ms/block (causal MHA + GELU) |
 
 *(Default builds remain 100% static and `PT_INTERP`-free; pass `--vulkan` to opt into dynamic `libvulkan.so.1` compute dispatch.)*
+
+---
+
+### Part B — `STRATA Core 6` (Zero-GC OOP) & `Core 7` (Slab ARC / Perceus) *(prototype `exp/core67/*`)*
+
+Hand-lowered `.core` prototypes matching native `Core 7 → Core 6 → Core 5` lowering (Linux `x86_64`, **5-run medians**, identical checksums: `oop = 30796155964`, `churn = 3849448916`; full details & `W3–W6` SSO/CoW/fused tables in [docs/CORE6_CORE7.md](docs/CORE6_CORE7.md)):
+
+| Mode / Language | Binary / Runtime | `oop_scene` med (min) | `churn_window` med | Memory / `deinit` |
+| --- | ---: | ---: | ---: | --- |
+| **STRATA `Core 6` `OPT_C6_SOA`** *(inlined `soa class`)* | **`7,092 B`** | **`37.6 ms`** (`36.7`) | **`18.8 ms`** | Zero GC, arena + `deinit` (`3M`) |
+| **STRATA `Core 6` `OPT_C6_OOP`** *(inlined AoS + `scope`, no `mfence`)* | **`7,618 B`** | `46.4 ms` (`45.3`) | **`18.7 ms`** | Zero GC, arena + `deinit` (`3M`) |
+| **STRATA `Core 7` `OPT_C7_REUSE`** *(inlined Perceus `rc == 1`)* | **`11,115 B`** | **`47.7 ms`** (`43.2`) | **`20.9 ms`** | Slab ARC/Perceus, no STW (`3M+1`) |
+| **STRATA `Core 7` `OPT_C7_ARC`** *(inlined slab freelist, no reuse)* | **`11,368 B`** | `81.8 ms` (`61.3`) | **`31.9 ms`** | Slab ARC, no STW (`3M`) |
+| **C (`gcc -O3 -march=native -s`, `malloc`+`vtable`)** | `14,568 B` + `libc` | `43.9 ms` (`43.4`) | `20.8 ms` | Manual `free` (`3M`) |
+| **Java `OpenJDK 21` (warm JIT, `interface`)** | `~250 MB` JVM | `42.8 ms` (`40.8`) | `42.4 ms` | Tracing GC |
+| **Node.js `v20` (V8 JIT, `class`)** | `~100 MB` runtime | `48.7 ms` (`44.8`) | `45.0 ms` | Tracing GC |
+| **Rust (`rustc -C opt-level=3 native`, `Box<dyn>`)** | `420,352 B` + `libc` | `49.8 ms` (`48.4`) | `32.5 ms` | `Drop` |
+| **Go `1.24.4` (`interface`, static)** | `1,454,264 B` | `77.3 ms` (`66.6`) | `41.7 ms` | Tracing GC |
+| **Python `3.13` (`__slots__`, `class`)** *(prior 1×)* | `~50 MB` interp. | `2013.1 ms` | `1013.1 ms` | Refcnt + GC |
+
+*(Additional `Core 7` feature workloads from [docs/CORE6_CORE7.md](docs/CORE6_CORE7.md): `W3 sso_strings` **`45.5 ms`** vs `74.9 ms` slab, `W4 cow_list` **`3.8 ms`** opt / `7.6 ms` call vs `32.6 ms` eager, `W5 fused_pipeline` **`17.7 ms`** vs `52.3 ms` unfused.)*
 
 ---
 
