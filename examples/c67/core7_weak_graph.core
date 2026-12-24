@@ -1,0 +1,83 @@
+//! Core 7 — Cycle-safe graph (`@shared class GraphNode`) with multiple `weak` fields (`prev`, `next`, `parent`).
+//! Even when nodes reference each other in a cycle, `weak` fields never hold strong RC counts,
+//! so exiting `with ... = arc ...` releases every node deterministically (`freed == 3`, all `weak` reads == 0).
+//! Build & run via `build/strata-c67`:
+//!   ./build/strata-c67 examples/c67/core7_weak_graph.core -o /tmp/core7_weak_graph.c5.core
+//!   ./build/strata-core-level --max-core=5 /tmp/core7_weak_graph.c5.core
+//!   ./build/stratac /tmp/core7_weak_graph.c5.core /tmp/core7_weak_graph && /tmp/core7_weak_graph
+@core(7)
+
+var g_freed: i64 = 0
+var g_freed_ids: i64 = 0
+
+@shared class GraphNode {
+    id: i64
+    weak prev: i64
+    weak next: i64
+    weak parent: i64
+    fn init(self, id: i64) {
+        self.id = id
+        self.prev = 0
+        self.next = 0
+        self.parent = 0
+    }
+    fn link_prev(self, p: i64) {
+        self.prev = p
+    }
+    fn link_next(self, n: i64) {
+        self.next = n
+    }
+    fn link_parent(self, p: i64) {
+        self.parent = p
+    }
+    fn live_links(self) -> i64 {
+        c = 0
+        if self.prev != 0 { c = c + 1 }
+        if self.next != 0 { c = c + 1 }
+        if self.parent != 0 { c = c + 1 }
+        return c
+    }
+    deinit {
+        g_freed += 1
+        g_freed_ids = g_freed_ids * 10 + self.id
+    }
+}
+
+pool = __c7_pool_new(8, GraphNode_SIZE)
+if pool == 0 { exit(60) }
+
+live_b = 0
+live_a_after_c = 0
+kept_a = 0
+kept_b = 0
+kept_c = 0
+with a = arc GraphNode.new(pool, 1) {
+    kept_a = a
+    with b = arc GraphNode.new(pool, 2) {
+        kept_b = b
+        a.link_next(b)
+        b.link_prev(a)
+        b.link_parent(a)
+        with c = arc GraphNode.new(pool, 3) {
+            kept_c = c
+            b.link_next(c)
+            c.link_prev(b)
+            c.link_parent(a)
+            a.link_prev(c)
+            # Inside all three scopes: a has 2 live weak links, b has 3, c has 2
+            live_b = b.live_links()
+            if a.live_links() != 2 or c.live_links() != 2 { exit(61) }
+        }
+        # c is freed here; a.prev and b.next auto-resolve to 0 via weak generation check
+        live_a_after_c = a.live_links()
+        if b.live_links() != 2 { exit(62) }
+    }
+}
+
+if g_freed != 3 { exit(63) }
+if g_freed_ids != 321 { exit(64) }
+if weak(kept_a) != 0 or weak(kept_b) != 0 or weak(kept_c) != 0 { exit(65) }
+_ = __c7_pool_destroy(pool)
+print("core7_weak_graph live_b={live_b} a_after_c={live_a_after_c} freed={g_freed} lifo={g_freed_ids}")
+if live_b != 3 or live_a_after_c != 1 { exit(66) }
+exit(0)

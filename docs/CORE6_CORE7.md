@@ -107,7 +107,7 @@ make test-c67                                                 # run tests/test_c
 - Open `.rodata` `vtable` + indirect `call rax` (currently closed tag dispatch per `interface`).
 - Automatic method/RC inlining & CoW/SSO surface syntax sugar (runtime helpers `__c7_shash` / `__c7_rreuse` are emitted; `exp/core67/` holds the full `W3–W6` prototypes).
 - Direct `stratac` parsing of `Core 6/7` syntax without invoking `strata-c67` (requires raising G7 beyond `608 KB`).
-- Observed `stratac` bug while building `strata-c67`: `table.col[idx] += 1` currently adds the column base offset instead of `1` (worked around in `strata_c67.core` with `tbl.col[idx] = tbl.col[idx] + 1`).
+- *(Fixed on `x86-64` in `compiler/src/40_stmt_fn.core`: `table.col[idx] += / -= / *=` now emits proper compound store ops instead of overwriting with `coff`; `tools/strata_c67.core` keeps its explicit `= ... + 1` form; ARM64 `81_arm64_stmt.core` still expects `=` only and requires hardware/CI test before changing.)*
 
 ---
 

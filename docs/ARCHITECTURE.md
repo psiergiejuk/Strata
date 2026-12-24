@@ -64,7 +64,7 @@ test "threshold and SIMD count" {
 ## Compiler, Toolchain & Targets
 
 - **Stage 2 Self-Hosting Compiler (`compiler/src/*.core` → `build/stratac_all.core`):** pure STRATA, zero `libc`, unconditional W^X, split into **16** cohesive source files (`00_state`..`31_diag`..`35_simd_kernels`..`75_analysis`..`77_rv32`..`81_arm64_stmt`). Compiles itself to a **bit-for-bit identical fixed point** (`stratac1 == stratac`), reaches **`15/15` `suite/` parity** (`run` + `--test`), emits **Linux ELF64, Windows PE32+** (`--target windows-x86_64`), and experimental `linux-arm64`, `android-arm64`, and `esp32-c3` targets, supports structured diagnostics (`E1001`, `E2001`–`E2006`, `E2008` + Levenshtein hints + JSON), W^X-safe `--protect`, `--warn-unused`, `--emit-seccomp`, `--stack-budget`, opt-in `--vulkan` (`libvulkan.so.1`), nominal handle types (`type Name = i64`), `-g` arena `0xDD` scope poison + slice-escape warnings, `f64` SSE2 + 3-tier SIMD microkernels (AVX-512 / AVX2+FMA / scalar), `const [...]` `.rodata` byte arrays, `gui_test`, diamond-import deduplication, module-scoped `mod_id` dispatch, `[]u8` fat returns, explicit `openat` `errno` diagnostics, and runtime CPUID dispatch. Detailed history lives in [CHANGELOG.md](../CHANGELOG.md).
-- **Zero-Python Native Toolchain (`tools/`, `make bootstrap` — 10 core binaries + 2 adapters = 12 binaries, atomic `.tmp` + `mv -f`):**
+- **Zero-Python Native Toolchain (`tools/`, `make bootstrap` — 11 core binaries + 2 adapters = 13 binaries, atomic `.tmp` + `mv -f`):**
   - `build/stratac` — self-hosted compiler + structured diagnostics (`31_diag.core`) + native W^X REPL v3 (`--repl`) + Windows PE32+ `.rsrc` icon embedding (`--icon`) + experimental `--arm64`/`--android`/`--rv32` backends + opt-in `--vulkan` SPIR-V 1.3.
   - `build/strata` — zero-Python native CLI launcher (`tools/strata_cli.core`, modularized with `tools/strata_cov.core` and `tools/strata_dev.core`, behind POSIX `./strata`).
   - `build/strata-core-level` — modular strict-onion `Core 0..7` classifier & enforcer (`tools/strata_core_level.core` + `_patterns.core` + `_rules.core`, `87 KB`, `E6000`–`E6010` / `E6900`).
@@ -110,7 +110,7 @@ test "threshold and SIMD count" {
 | `80_arm64.core` | 597 | Experimental `linux-arm64` / `android-arm64` driver & top-level compile/xray/check |
 | `81_arm64_stmt.core` | 1,152 | ARM64 statement & expression lowering |
 
-### Native Tools (`tools/*.core`, `18,164` L → 10 core binaries + 2 adapters = 12 binaries)
+### Native Tools (`tools/*.core` → 11 core binaries + 2 adapters = 13 binaries)
 
 `strata_cli.core` (`4,796` L, driver) · `strata_common.core` (shared JSON/byte helpers) · `strata_cov.core` (union line/branch coverage) · `strata_dev.core` (`STR_DEV1` inspector) · `strata_core_level.core` (`797` L) + `strata_core_level_patterns.core` (`290` L) + `strata_core_level_rules.core` (`266` L, strict-onion `Core 0..7` classifier) · `strata_pkg.core` (`.spkg` manager) · `strata_fetch.core` (`path`/`git` fetcher) · `strata_pack.core` (SUEF v1 packer + HMAC-SHA256) · `strata_exec.core` (SUEF v1 loader/inspector) · `strata_mutate.core` (mutation runner) · `strata_debug.core` (native debugger) · `strata_doc.core` (Markdown generator) · `strata_lsp.core` (`842` L) + `strata_lsp_{io,sym,ws}.core` (LSP adapter w/ live `strata-core-level` diagnostics) · `strata_mcp.core` (MCP adapter).
 
