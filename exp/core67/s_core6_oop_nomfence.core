@@ -1,0 +1,58 @@
+//! Benchmark: STRATA Core 6 (Zero-GC OOP + RAII deinit on explicit arena, NO ARC)
+//! Uses scope ar outside the hot loop and non-atomic stack-like cursor reset
+//! (what a native Core 6 compiler lowers inner scoped objects to — no mfence per iteration!).
+import std.arena
+import std.time
+import exp.core67.core6_oop
+
+ar = arena.new(131072)
+cnt_ptr = arena.alloc(ar, 8)
+_ = __mem_st64(cnt_ptr, 0)
+
+state = 42
+total1 = 0
+t0 = time.monotonic_ns()
+scope ar {
+    base_cur = __mem_ld64(ar + 16)
+    base_ptr = ar + 32 + base_cur
+    i = 0
+    loop i < 2000000 {
+        state = (state * 1103515245 + 12345) & 2147483647
+        tag = state % 3
+        a = (state % 97) + 1
+        b = ((state / 97) % 53) + 1
+        obj = core6_oop.shape_init(base_ptr, tag, a, b)
+        core6_oop.shape_scale(obj, 2)
+        total1 = total1 + core6_oop.shape_area(obj)
+        core6_oop.shape_deinit(obj, cnt_ptr)
+        _ = __mem_st64(ar + 16, base_cur)
+        i = i + 1
+    }
+}
+t1 = time.monotonic_ns()
+
+objs = arena.alloc(ar, 1024 * 8)
+i = 0
+loop i < 1024 {
+    o = core6_oop.shape_new_on(ar, i % 3, (i % 97) + 1, (i % 53) + 1)
+    _ = __mem_st64(objs + i * 8, o)
+    i = i + 1
+}
+total2 = 0
+t2 = time.monotonic_ns()
+i = 0
+loop i < 1000000 {
+    state = (state * 1103515245 + 12345) & 2147483647
+    slot = i & 1023
+    o = __mem_ld64(objs + slot * 8)
+    total2 = total2 + core6_oop.shape_area(o)
+    core6_oop.shape_deinit(o, cnt_ptr)
+    core6_oop.shape_init(o, state % 3, (state % 97) + 1, ((state / 97) % 53) + 1)
+    i = i + 1
+}
+t3 = time.monotonic_ns()
+d_cnt = __mem_ld64(cnt_ptr)
+arena.destroy(ar)
+d1 = (t1 - t0) / 100000
+d2 = (t3 - t2) / 100000
+print("CORE6F oop={total1} ({d1}x0.1ms)  churn={total2} ({d2}x0.1ms)  deinits={d_cnt}")

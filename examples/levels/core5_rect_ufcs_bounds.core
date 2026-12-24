@@ -1,0 +1,54 @@
+//! Core 5 — Static UFCS Rect geometry, Result propagation ('?'), for..in, and dict histogram.
+@core(5)
+import std.arena
+import std.dict
+
+struct Rect {
+    w: i64
+    h: i64
+}
+
+fn Rect.scale(self: Rect, f: i64) -> Rect {
+    self.w = self.w * f
+    self.h = self.h * f
+    return self
+}
+
+fn Rect.area(self: Rect) -> i64 {
+    return self.w * self.h
+}
+
+fn checked_factor(f: i64) -> Result[i64, i64] {
+    if f <= 0 { return Err(1) }
+    return Ok(f)
+}
+
+factor = checked_factor(2)?
+ar = arena.new(16384)
+used0 = arena.used(ar)
+sum_area = 0
+unique_buckets = 0
+big_count = 0
+
+scope ar {
+    hist = dict.init(ar, 8)
+    for i in 1..6 {
+        r = Rect(i, i + 1)
+        rs = r.scale(factor)
+        a = rs.area()
+        sum_area = sum_area + a
+        bucket = 0
+        if a >= 48 { bucket = 1 }
+        prev = dict.fetch(hist, bucket, 0)
+        dict.put(hist, bucket, prev + 1)
+    }
+    unique_buckets = dict.entries(hist)
+    big_count = dict.fetch(hist, 1, 0)
+}
+
+restored = 0
+if arena.used(ar) == used0 { restored = 1 }
+arena.destroy(ar)
+print("core5_rect sum_area={sum_area} buckets={unique_buckets} big={big_count} restored={restored}")
+if sum_area != 280 or unique_buckets != 2 or big_count != 3 or restored != 1 { exit(1) }
+exit(0)

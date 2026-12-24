@@ -1,0 +1,266 @@
+//! Pure decision rules for STRATA Core 0..7 layer caps and strict onion enforcement.
+//! All rule functions are `@pure @no_alloc @mutate(100)` and reused by `strata-core-level`
+//! and `tests/core_levels_mutate.core`.
+
+/// Returns 1 if ASCII byte `c` is a valid Core layer digit `'0'..'7'`, else 0.
+@pure
+@no_alloc
+@mutate(100)
+pub fn is_core_digit(c: i64) -> i64 {
+    if c >= 48 and c <= 55 {
+        return 1
+    }
+    return 0
+}
+
+/// Converts ASCII digit `'0'..'7'` to integer `0..7`, or returns -1 if out of range.
+@pure
+@no_alloc
+@mutate(100)
+pub fn parse_core_digit(c: i64) -> i64 {
+    if c >= 48 and c <= 55 {
+        return c - 48
+    }
+    return -1
+}
+
+/// Returns 1 if `c` is an ASCII decimal digit `'0'..'9'`, else 0.
+@pure
+@no_alloc
+@mutate(100)
+pub fn is_dec_digit(c: i64) -> i64 {
+    if c >= 48 and c <= 57 { return 1 }
+    return 0
+}
+
+/// Returns 1 if `c` is an ASCII letter (`'A'..'Z'` or `'a'..'z'`), else 0.
+@pure
+@no_alloc
+@mutate(100)
+pub fn is_alpha(c: i64) -> i64 {
+    if c >= 65 and c <= 90 { return 1 }
+    if c >= 97 and c <= 122 { return 1 }
+    return 0
+}
+
+/// Returns 1 if `c` is an ASCII identifier character (`[A-Za-z0-9_]`), else 0.
+@pure
+@no_alloc
+@mutate(100)
+pub fn is_ident_ch(c: i64) -> i64 {
+    if c >= 65 and c <= 90 { return 1 }
+    if c >= 97 and c <= 122 { return 1 }
+    if c >= 48 and c <= 57 { return 1 }
+    if c == 95 { return 1 }
+    return 0
+}
+
+/// Returns 1 if `c` is an ASCII horizontal whitespace (`' '` or `'\t'`).
+@pure
+@no_alloc
+@mutate(100)
+pub fn is_hspace(c: i64) -> i64 {
+    if c == 32 or c == 9 { return 1 }
+    return 0
+}
+
+/// Returns 1 if `c` should be trimmed from the right end of a line (`' '`, `'\t'`, `'\r'`).
+@pure
+@no_alloc
+@mutate(100)
+pub fn is_trail_ws(c: i64) -> i64 {
+    if c == 32 or c == 9 or c == 13 { return 1 }
+    return 0
+}
+
+/// Combines up to three optional caps (`file_cap`, `toml_cap`, `cli_cap`; `-1` means unset).
+/// The strictest (lowest) explicitly set cap wins. Returns `-1` when none are set.
+@pure
+@no_alloc
+@mutate(100)
+pub fn effective_cap(file_cap: i64, toml_cap: i64, cli_cap: i64) -> i64 {
+    cap = -1
+    if file_cap >= 0 {
+        cap = file_cap
+    }
+    if toml_cap >= 0 {
+        if cap < 0 or toml_cap < cap {
+            cap = toml_cap
+        }
+    }
+    if cli_cap >= 0 {
+        if cap < 0 or cli_cap < cap {
+            cap = cli_cap
+        }
+    }
+    return cap
+}
+
+/// Returns 1 if `used_layer` is permitted under `cap` (`-1` means unrestricted), else 0.
+@pure
+@no_alloc
+@mutate(100)
+pub fn cap_allows(used_layer: i64, cap: i64) -> i64 {
+    if cap < 0 { return 1 }
+    if used_layer <= cap { return 1 }
+    return 0
+}
+
+/// Inverse helper: returns 1 if `feat_layer` strictly breaks `cap` (when `cap >= 0`).
+@pure
+@no_alloc
+@mutate(100)
+pub fn feature_breaks_cap(feat_layer: i64, cap: i64) -> i64 {
+    if cap < 0 { return 0 }
+    if feat_layer > cap { return 1 }
+    return 0
+}
+
+/// Strict onion invariant: a module capped (or classified) at `caller_cap`
+/// may only import dependencies whose effective layer is `<= caller_cap`.
+/// When `caller_cap < 0`, returns 1 (unrestricted caller).
+@pure
+@no_alloc
+@mutate(100)
+pub fn can_import_layer(caller_cap: i64, dep_layer: i64) -> i64 {
+    if caller_cap < 0 { return 1 }
+    if dep_layer <= caller_cap { return 1 }
+    return 0
+}
+
+/// Returns 1 if raising/changing cap from `from_cap` to `to_cap` is allowed (`from_cap < 0` or `to_cap <= from_cap`).
+@pure
+@no_alloc
+@mutate(100)
+pub fn can_raise_cap(from_cap: i64, to_cap: i64) -> i64 {
+    if from_cap < 0 { return 1 }
+    if to_cap <= from_cap { return 1 }
+    return 0
+}
+
+/// Returns the diagnostic code number (`6000` for invalid/Core 0, `6001..6007`, or `6010` for onion import violation).
+@pure
+@no_alloc
+@mutate(100)
+pub fn error_code_for_layer(req_layer: i64, is_import: i64) -> i64 {
+    if is_import != 0 { return 6010 }
+    if req_layer >= 1 and req_layer <= 7 { return 6000 + req_layer }
+    return 6000
+}
+
+/// Classifies diagnostic severity: 3=non-goal(6900), 2=onion(6010), 1=layer(6000..6007), 0=other.
+@pure
+@no_alloc
+@mutate(100)
+pub fn classify_severity(code: i64) -> i64 {
+    if code == 6900 { return 3 }
+    if code == 6010 { return 2 }
+    if code >= 6000 and code <= 6007 { return 1 }
+    return 0
+}
+
+/// Checks if a file's `@core(N)` declaration conflicts with a stricter project or CLI cap.
+/// Returns 0 if compatible, 1 if `file_cap > toml_cap`, 2 if `file_cap > cli_cap`, 3 if both.
+@pure
+@no_alloc
+@mutate(100)
+pub fn cap_conflict_mask(file_cap: i64, toml_cap: i64, cli_cap: i64) -> i64 {
+    mask = 0
+    if file_cap >= 1 and toml_cap >= 0 and file_cap > toml_cap {
+        mask = mask + 1
+    }
+    if file_cap >= 1 and cli_cap >= 0 and file_cap > cli_cap {
+        mask = mask + 2
+    }
+    return mask
+}
+
+/// Validates a duplicate `@core(N)` attribute inside the same file.
+/// Returns 0 if first occurrence (`prev < 0`) or identical, 1 if conflicting value.
+@pure
+@no_alloc
+@mutate(100)
+pub fn dup_core_conflict(prev_cap: i64, new_cap: i64) -> i64 {
+    if prev_cap < 0 { return 0 }
+    if prev_cap == new_cap { return 0 }
+    return 1
+}
+
+/// Validates a raw integer CLI/TOML cap value (`0..7`). Returns 1 if valid, else 0.
+@pure
+@no_alloc
+@mutate(100)
+pub fn is_valid_layer(lvl: i64) -> i64 {
+    if lvl >= 0 and lvl <= 7 { return 1 }
+    return 0
+}
+
+/// Validates an optional cap value (`-1` unset, or `0..7`). Returns 1 if valid, else 0.
+@pure
+@no_alloc
+@mutate(100)
+pub fn is_valid_opt_cap(lvl: i64) -> i64 {
+    if lvl >= -1 and lvl <= 7 { return 1 }
+    return 0
+}
+
+/// Updates brace nesting depth for `{` (123) and `}` (125), clamping at 0.
+@pure
+@no_alloc
+@mutate(100)
+pub fn next_brace_depth(depth: i64, ch: i64) -> i64 {
+    if ch == 123 { return depth + 1 }
+    if ch == 125 and depth > 0 { return depth - 1 }
+    return depth
+}
+
+/// Computes CLI exit status: 1 if any violation, non-goal, or bad `@core(N)` attribute; else 0.
+@pure
+@no_alloc
+@mutate(100)
+pub fn result_ok(viol_cnt: i64, has_non_goal: i64, bad_core_attr: i64) -> i64 {
+    if viol_cnt > 0 or has_non_goal != 0 or bad_core_attr != 0 { return 0 }
+    return 1
+}
+
+/// Returns 1 if `sec_id` permits `core = N` in `strata.toml` (1=[project], 2=[build]).
+@pure
+@no_alloc
+@mutate(100)
+pub fn is_toml_sec_allowed(sec_id: i64) -> i64 {
+    if sec_id == 1 or sec_id == 2 { return 1 }
+    return 0
+}
+
+/// Clamps length `n` to `[0, limit]`.
+@pure
+@no_alloc
+@mutate(100)
+pub fn clamp_buf_len(n: i64, limit: i64) -> i64 {
+    if n < 0 { return 0 }
+    if n > limit { return limit }
+    return n
+}
+
+/// Returns 1 if `dep_layer` is scannable and import checking is enabled.
+@pure
+@no_alloc
+@mutate(100)
+pub fn needs_onion_check(check_flag: i64, dep_layer: i64) -> i64 {
+    if check_flag != 0 and dep_layer >= 0 { return 1 }
+    return 0
+}
+
+/// Returns human-readable name for a Core layer `0..7`.
+@no_alloc
+pub fn layer_name(lvl: i64) -> []u8 {
+    if lvl == 0 { return "raw" }
+    if lvl == 1 { return "asm" }
+    if lvl == 2 { return "imperative" }
+    if lvl == 3 { return "contracts" }
+    if lvl == 4 { return "arena" }
+    if lvl == 5 { return "ergonomics" }
+    if lvl == 6 { return "oop" }
+    if lvl == 7 { return "arc" }
+    return "unknown"
+}

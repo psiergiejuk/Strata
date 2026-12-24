@@ -1,0 +1,69 @@
+//! Benchmark: STRATA Core 6 SoA (OOP-style API over columnar SoA layout, zero ARC/GC)
+import std.arena
+import std.time
+
+fn shape_area_soa(tag: i64, a: i64, b: i64) -> i64 {
+    if tag == 0 { return a * b }
+    if tag == 1 { return 3 * a * a }
+    return (a * b) / 2
+}
+
+ar = arena.new(131072)
+# Columnar SoA batch for W=1024 shapes (tags[], as[], bs[] — cache-friendly!)
+tags = arena.alloc(ar, 1024 * 8)
+col_a = arena.alloc(ar, 1024 * 8)
+col_b = arena.alloc(ar, 1024 * 8)
+cnt_ptr = arena.alloc(ar, 8)
+_ = __mem_st64(cnt_ptr, 0)
+
+state = 42
+total1 = 0
+t0 = time.monotonic_ns()
+# Single-element SoA view (zero object allocation, zero header)
+i = 0
+loop i < 2000000 {
+    state = (state * 1103515245 + 12345) & 2147483647
+    tag = state % 3
+    a = (state % 97) + 1
+    b = ((state / 97) % 53) + 1
+    _ = __mem_st64(tags, tag)
+    _ = __mem_st64(col_a, a * 2)
+    _ = __mem_st64(col_b, b * 2)
+    total1 = total1 + shape_area_soa(__mem_ld64(tags), __mem_ld64(col_a), __mem_ld64(col_b))
+    c = __mem_ld64(cnt_ptr)
+    _ = __mem_st64(cnt_ptr, c + 1)
+    i = i + 1
+}
+t1 = time.monotonic_ns()
+
+i = 0
+loop i < 1024 {
+    _ = __mem_st64(tags + i * 8, i % 3)
+    _ = __mem_st64(col_a + i * 8, (i % 97) + 1)
+    _ = __mem_st64(col_b + i * 8, (i % 53) + 1)
+    i = i + 1
+}
+total2 = 0
+t2 = time.monotonic_ns()
+i = 0
+loop i < 1000000 {
+    state = (state * 1103515245 + 12345) & 2147483647
+    slot = i & 1023
+    off = slot * 8
+    otag = __mem_ld64(tags + off)
+    oa = __mem_ld64(col_a + off)
+    ob = __mem_ld64(col_b + off)
+    total2 = total2 + shape_area_soa(otag, oa, ob)
+    c = __mem_ld64(cnt_ptr)
+    _ = __mem_st64(cnt_ptr, c + 1)
+    _ = __mem_st64(tags + off, state % 3)
+    _ = __mem_st64(col_a + off, (state % 97) + 1)
+    _ = __mem_st64(col_b + off, ((state / 97) % 53) + 1)
+    i = i + 1
+}
+t3 = time.monotonic_ns()
+d_cnt = __mem_ld64(cnt_ptr)
+arena.destroy(ar)
+d1 = (t1 - t0) / 100000
+d2 = (t3 - t2) / 100000
+print("CORE6S oop={total1} ({d1}x0.1ms)  churn={total2} ({d2}x0.1ms)  deinits={d_cnt}")

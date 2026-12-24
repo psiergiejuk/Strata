@@ -1,0 +1,38 @@
+//! Core 7 — Chained CoW snapshots, zero-cost borrow_sum(), and bounds/OOM safety guards.
+@core(7)
+import exp.core67.core7_mem
+import exp.core67.core7_extras
+
+# Pool of 3 buffers holding 16 x i64 elements each (128 B payload)
+pool = core7_mem.pool_new(3, 16 * 8)
+oversized = core7_extras.cow_new(pool, 32)
+v0 = core7_extras.cow_new(pool, 16)
+for i in 0..16 {
+    _ = __mem_st64(v0 + i * 8, i + 1)
+}
+
+# v1 shares v0 (O(1) rc++), v2 forks at idx=2, v3 forks at idx=10
+v1 = core7_extras.cow_clone(v0)
+v2 = core7_extras.cow_set(pool, v1, 2, 100)
+v1_share = core7_extras.cow_clone(v0)
+v3 = core7_extras.cow_set(pool, v1_share, 10, 200)
+
+# Zero-cost read-only borrow_sum (0 RC ops)
+s0 = core7_extras.borrow_sum(v0, 16)
+s2 = core7_extras.borrow_sum(v2, 16)
+s3 = core7_extras.borrow_sum(v3, 16)
+
+# Pool is now full (3/3 live slots): extra CoW fork fails safely without changing v0's rc
+bad_idx = core7_extras.cow_set(pool, v0, 99, 7)
+v0_extra = core7_extras.cow_clone(v0)
+oom_fork = core7_extras.cow_set(pool, v0_extra, 0, 5)
+rc_preserved = __mem_ld64(v0 - 16)
+
+_ = core7_extras.cow_release(pool, v0_extra)
+_ = core7_extras.cow_release(pool, v3)
+_ = core7_extras.cow_release(pool, v2)
+_ = core7_extras.cow_release(pool, v0)
+core7_mem.pool_destroy(pool)
+print("core7_cow_chain sums={s0},{s2},{s3} ov={oversized} bad={bad_idx} oom={oom_fork} rc={rc_preserved}")
+if s0 != 136 or s2 != 233 or s3 != 325 or oversized != 0 or bad_idx != 0 or oom_fork != 0 or rc_preserved != 2 { exit(1) }
+exit(0)

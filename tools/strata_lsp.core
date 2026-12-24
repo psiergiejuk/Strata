@@ -227,18 +227,101 @@ fn _get_pos(mp: i64, mlen: i64) -> i64 {
 }
 
 @no_alloc
+fn _run_strata_core_level(path_ptr: i64) -> i64 {
+    pfds = sys.slice_ptr(_pipe_fds[0..16])
+    if sys.pipe(pfds) < 0 { _sub_len = 0; _sub_rc = -1; return -1 }
+    rfd = atomic.load(pfds) & 0xFFFFFFFF
+    wfd = (atomic.load(pfds) >> 32) & 0xFFFFFFFF
+    pid = sys.fork()
+    if pid < 0 { sys.close(rfd); sys.close(wfd); _sub_len = 0; _sub_rc = -1; return -1 }
+    if pid == 0 {
+        sys.close(rfd); sys.dup2(wfd, 1); sys.dup2(wfd, 2); sys.close(wfd)
+        av = sys.slice_ptr(_argv_arr[0..64])
+        sub = "core-level"
+        fl_j = "--json"
+        fl_ci = "--check-imports"
+        fl_i = "-I"
+        fl_dot = "."
+        atomic.store(av, sys.slice_ptr(_strata_bin[0..512]))
+        atomic.store(av + 8, sys.slice_ptr(sub))
+        atomic.store(av + 16, sys.slice_ptr(fl_j))
+        atomic.store(av + 24, sys.slice_ptr(fl_ci))
+        atomic.store(av + 32, sys.slice_ptr(fl_i))
+        atomic.store(av + 40, sys.slice_ptr(fl_dot))
+        atomic.store(av + 48, path_ptr)
+        atomic.store(av + 56, 0)
+        sys.execve(sys.slice_ptr(_strata_bin[0..512]), av, _envp_ptr)
+        exit(127)
+    }
+    sys.close(wfd)
+    op = sys.slice_ptr(_sub_out[0..65536])
+    got = 0
+    loop got < 65528 {
+        r = sys.read(rfd, op + got, 65528 - got)
+        if r <= 0 { break }
+        got += r
+    }
+    sys.close(rfd)
+    _sub_out[got] = 0
+    _sub_len = got
+    st = sys.slice_ptr(_status_buf[0..16])
+    atomic.store(st, 0)
+    sys.wait4(pid, st, 0, 0)
+    _sub_rc = strata_common.wait_rc(atomic.load(st))
+    return _sub_rc
+}
+
+@no_alloc
+fn _append_core_level_diags(target_path_p: i64, emitted_first: i64) {
+    _run_strata_core_level(target_path_p)
+    if _sub_rc != 1 or _sub_len <= 0 { return }
+    sp = sys.slice_ptr(_sub_out[0..65536])
+    vpos = strata_lsp_io.find_key(sp, 0, _sub_len, "violations")
+    if vpos < 0 { return }
+    need_comma = emitted_first
+    pos = vpos
+    loop pos < _sub_len {
+        cpos = strata_lsp_io.find_key(sp, pos, _sub_len, "code")
+        if cpos < 0 { break }
+        clen = strata_lsp_io.read_json_str(sp, cpos, _sub_len, sys.slice_ptr(_str_tmp2[0..512]), 32)
+        ln = strata_lsp_io.read_json_int(sp, strata_lsp_io.find_key(sp, cpos, _sub_len, "line"), _sub_len)
+        mpos = strata_lsp_io.find_key(sp, cpos, _sub_len, "message")
+        ml = strata_lsp_io.read_json_str(sp, mpos, _sub_len, sys.slice_ptr(_str_tmp[0..1024]), 512)
+        if ln < 1 { ln = 1 }
+        if need_comma == 1 { strata_lsp_io.o_str(",") }
+        need_comma = 1
+        strata_lsp_io.o_str("{\"range\":{\"start\":{\"line\":")
+        strata_lsp_io.o_int(ln - 1)
+        strata_lsp_io.o_str(",\"character\":0},\"end\":{\"line\":")
+        strata_lsp_io.o_int(ln - 1)
+        strata_lsp_io.o_str(",\"character\":1}},\"severity\":1,\"source\":\"strata-core-level\"")
+        if clen > 0 {
+            strata_lsp_io.o_str(",\"code\":\"")
+            strata_lsp_io.o_span_esc(sys.slice_ptr(_str_tmp2[0..512]), 0, clen)
+            strata_lsp_io.o_str("\"")
+        }
+        strata_lsp_io.o_str(",\"message\":\"")
+        if ml > 0 { strata_lsp_io.o_span_esc(sys.slice_ptr(_str_tmp[0..1024]), 0, ml) } else { strata_lsp_io.o_str("core layer violation") }
+        strata_lsp_io.o_str("\"}")
+        if mpos > cpos { pos = mpos + 8 } else { pos = cpos + 8 }
+    }
+}
+
+@no_alloc
 fn _publish_diagnostics(uri_p: i64, uri_n: i64, target_path_p: i64, clear_only: i64) {
     strata_lsp_io.o_reset()
     strata_lsp_io.o_str("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"")
     strata_lsp_io.o_span_esc(uri_p, 0, uri_n)
     strata_lsp_io.o_str("\",\"diagnostics\":[")
     if clear_only == 0 {
+        emitted = 0
         _run_strata_cmd("check", target_path_p)
         sp = sys.slice_ptr(_sub_out[0..65536])
         ok_pos = strata_lsp_io.find_key(sp, 0, _sub_len, "ok")
         is_ok = 0
         if ok_pos >= 0 and strata_common.rd_u8(sp + ok_pos) == 116 { is_ok = 1 }
         if is_ok == 0 and _sub_rc != 0 {
+            emitted = 1
             ln = strata_lsp_io.read_json_int(sp, strata_lsp_io.find_key(sp, 0, _sub_len, "line"), _sub_len)
             cl = strata_lsp_io.read_json_int(sp, strata_lsp_io.find_key(sp, 0, _sub_len, "col"), _sub_len)
             if ln < 1 { ln = 1 }
@@ -292,6 +375,7 @@ fn _publish_diagnostics(uri_p: i64, uri_n: i64, target_path_p: i64, clear_only: 
             }
             strata_lsp_io.o_str("\"}")
         }
+        _append_core_level_diags(target_path_p, emitted)
     }
     strata_lsp_io.o_str("]}}")
     strata_lsp_io.o_flush_lsp(1)

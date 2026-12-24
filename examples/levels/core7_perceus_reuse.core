@@ -1,0 +1,32 @@
+//! Core 7 — Perceus Reuse-in-Place: rc==1 reuses exact slot address; rc>1 allocates a fresh slot.
+@core(7)
+import std.arena
+import exp.core67.core7_mem
+
+ar = arena.new(4096)
+cnt = arena.alloc(ar, 16)
+_ = __mem_st64(cnt, 0)
+pool = core7_mem.pool_new(4, 32)
+
+# Unique owner (rc == 1): rc_reuse_or_alloc keeps the exact same memory slot
+a = core7_mem.rc_alloc(pool, 10)
+a_reused = core7_mem.rc_reuse_or_alloc(pool, a, 20, cnt)
+same_addr = 0
+if a_reused == a { same_addr = 1 }
+new_tag = __mem_ld64(a_reused - 8)
+
+# Shared owner (rc == 2): decrements old rc and allocates a distinct fresh slot
+_ = core7_mem.rc_retain(a_reused)
+b = core7_mem.rc_reuse_or_alloc(pool, a_reused, 30, cnt)
+distinct_addr = 0
+if b != 0 and b != a_reused { distinct_addr = 1 }
+
+r1 = core7_mem.rc_release(pool, a_reused, cnt)
+r2 = core7_mem.rc_release(pool, b, cnt)
+df = core7_mem.rc_release(pool, b, cnt)
+deinits = __mem_ld64(cnt)
+core7_mem.pool_destroy(pool)
+arena.destroy(ar)
+print("core7_perceus same={same_addr} tag={new_tag} distinct={distinct_addr} rel={r1},{r2},{df} deinits={deinits}")
+if same_addr != 1 or new_tag != 20 or distinct_addr != 1 or r1 != 1 or r2 != 1 or df != -1 or deinits != 3 { exit(1) }
+exit(0)

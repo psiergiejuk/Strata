@@ -1,0 +1,290 @@
+//! Stateless lexical sanitizers and pattern detectors for `strata-core-level`.
+//! Pure STRATA, zero libc, zero allocations (`@no_alloc`), zero mutable globals.
+
+import strata_common
+import strata_core_level_rules
+
+@no_alloc
+pub fn has_lit_at(base: i64, len: i64, pos: i64, lit: []u8) -> i64 {
+    if pos < 0 or pos + lit.len > len { return 0 }
+    for i in 0..lit.len {
+        if strata_common.rd_u8(base + pos + i) != lit[i] { return 0 }
+    }
+    return 1
+}
+
+@no_alloc
+pub fn has_word_at(base: i64, len: i64, pos: i64, lit: []u8) -> i64 {
+    if has_lit_at(base, len, pos, lit) == 0 { return 0 }
+    if pos > 0 {
+        prev = strata_common.rd_u8(base + pos - 1)
+        if strata_core_level_rules.is_ident_ch(prev) == 1 { return 0 }
+    }
+    after = pos + lit.len
+    if after < len {
+        nxt = strata_common.rd_u8(base + after)
+        if strata_core_level_rules.is_ident_ch(nxt) == 1 { return 0 }
+    }
+    return 1
+}
+
+@no_alloc
+pub fn contains_word(base: i64, len: i64, lit: []u8) -> i64 {
+    i = 0
+    loop i + lit.len <= len {
+        if has_word_at(base, len, i, lit) == 1 { return 1 }
+        i += 1
+    }
+    return 0
+}
+
+@no_alloc
+pub fn contains_lit(base: i64, len: i64, lit: []u8) -> i64 {
+    i = 0
+    loop i + lit.len <= len {
+        if has_lit_at(base, len, i, lit) == 1 { return 1 }
+        i += 1
+    }
+    return 0
+}
+
+@no_alloc
+pub fn trim_start(base: i64, a: i64, b: i64) -> i64 {
+    i = a
+    loop i < b and strata_core_level_rules.is_hspace(strata_common.rd_u8(base + i)) == 1 {
+        i += 1
+    }
+    return i
+}
+
+@no_alloc
+pub fn trim_end(base: i64, a: i64, b: i64) -> i64 {
+    k = b
+    loop k > a and strata_core_level_rules.is_trail_ws(strata_common.rd_u8(base + k - 1)) == 1 {
+        k -= 1
+    }
+    return k
+}
+
+/// Strips comments and string/char bodies while preserving offsets.
+/// `flags`: bit0 = in_str, bit1 = in_chr, bit2 = in_cmt.
+/// Returns `out_n | (in_str << 16) | (in_chr << 17) | (in_cmt << 18)`.
+@no_alloc
+pub fn sanitize_chunk_into(src_ptr: i64, chunk_len: i64, dst_base: i64, flags: i64) -> i64 {
+    if (flags & 4) != 0 { return 4 << 16 }
+    in_str = flags & 1
+    in_chr = (flags >> 1) & 1
+    n = strata_core_level_rules.clamp_buf_len(chunk_len, 4094)
+    i = 0
+    out_n = 0
+    loop i < n {
+        c = strata_common.rd_u8(src_ptr + i)
+        if in_str == 1 {
+            if c == 92 and i + 1 < n {
+                strata_common.wr_u8(dst_base + out_n, 32)
+                strata_common.wr_u8(dst_base + out_n + 1, 32)
+                out_n += 2
+                i += 2
+            } else if c == 34 {
+                strata_common.wr_u8(dst_base + out_n, 34)
+                out_n += 1
+                in_str = 0
+                i += 1
+            } else {
+                strata_common.wr_u8(dst_base + out_n, 32)
+                out_n += 1
+                i += 1
+            }
+        } else if in_chr == 1 {
+            if c == 92 and i + 1 < n {
+                strata_common.wr_u8(dst_base + out_n, 32)
+                strata_common.wr_u8(dst_base + out_n + 1, 32)
+                out_n += 2
+                i += 2
+            } else if c == 39 {
+                strata_common.wr_u8(dst_base + out_n, 39)
+                out_n += 1
+                in_chr = 0
+                i += 1
+            } else {
+                strata_common.wr_u8(dst_base + out_n, 32)
+                out_n += 1
+                i += 1
+            }
+        } else {
+            if c == 35 {
+                return out_n | (4 << 16)
+            }
+            if c == 47 and i + 1 < n and strata_common.rd_u8(src_ptr + i + 1) == 47 {
+                return out_n | (4 << 16)
+            }
+            if c == 34 {
+                strata_common.wr_u8(dst_base + out_n, 34)
+                out_n += 1
+                in_str = 1
+                i += 1
+            } else if c == 39 {
+                strata_common.wr_u8(dst_base + out_n, 39)
+                out_n += 1
+                in_chr = 1
+                i += 1
+            } else {
+                strata_common.wr_u8(dst_base + out_n, c)
+                out_n += 1
+                i += 1
+            }
+        }
+    }
+    return out_n | (in_str << 16) | (in_chr << 17)
+}
+
+@no_alloc
+pub fn detect_ufcs_def(base: i64, a: i64, b: i64) -> i64 {
+    p = a
+    if has_word_at(base, b, p, "pub") == 1 {
+        p += 3
+        loop p < b and strata_core_level_rules.is_hspace(strata_common.rd_u8(base + p)) == 1 { p += 1 }
+    }
+    if has_word_at(base, b, p, "fn") == 0 { return 0 }
+    p += 2
+    loop p < b and strata_core_level_rules.is_hspace(strata_common.rd_u8(base + p)) == 1 { p += 1 }
+    saw_dot = 0
+    saw_name = 0
+    loop p < b {
+        c = strata_common.rd_u8(base + p)
+        if strata_core_level_rules.is_ident_ch(c) == 1 {
+            saw_name = 1
+        } else if c == 46 and saw_name == 1 {
+            saw_dot = 1
+            saw_name = 0
+        } else if c == 40 {
+            if saw_dot == 1 and saw_name == 1 { return 1 }
+            return 0
+        } else {
+            return 0
+        }
+        p += 1
+    }
+    return 0
+}
+
+@no_alloc
+pub fn is_kw_decl(sub: i64, sn: i64, kw: []u8) -> i64 {
+    if has_word_at(sub, sn, 0, kw) == 0 { return 0 }
+    p = kw.len
+    loop p < sn and strata_core_level_rules.is_hspace(strata_common.rd_u8(sub + p)) == 1 { p += 1 }
+    if p >= sn { return 0 }
+    return strata_core_level_rules.is_ident_ch(strata_common.rd_u8(sub + p))
+}
+
+@no_alloc
+pub fn has_standalone_try_q(base: i64, a: i64, b: i64) -> i64 {
+    i = a
+    loop i < b {
+        if strata_common.rd_u8(base + i) == 63 {
+            nxt = 0
+            prv = 0
+            if i + 1 < b { nxt = strata_common.rd_u8(base + i + 1) }
+            if i > a { prv = strata_common.rd_u8(base + i - 1) }
+            if nxt != 46 and nxt != 63 and prv != 63 {
+                return 1
+            }
+        }
+        i += 1
+    }
+    return 0
+}
+
+@no_alloc
+pub fn has_try_block(sub: i64, sn: i64) -> i64 {
+    i = 0
+    loop i + 3 <= sn {
+        if has_word_at(sub, sn, i, "try") == 1 {
+            p = i + 3
+            loop p < sn and strata_core_level_rules.is_hspace(strata_common.rd_u8(sub + p)) == 1 { p += 1 }
+            if p < sn and strata_common.rd_u8(sub + p) == 123 { return 1 }
+        }
+        i += 1
+    }
+    return 0
+}
+
+@no_alloc
+pub fn has_eval_call_not_def(sub: i64, sn: i64) -> i64 {
+    i = 0
+    loop i + 5 <= sn {
+        if has_word_at(sub, sn, i, "eval") == 1 and strata_common.rd_u8(sub + i + 4) == 40 {
+            if i > 0 and strata_common.rd_u8(sub + i - 1) == 46 {
+                i += 1
+                continue
+            }
+            k = i - 1
+            loop k >= 0 and strata_core_level_rules.is_hspace(strata_common.rd_u8(sub + k)) == 1 { k -= 1 }
+            if k >= 1 and strata_common.rd_u8(sub + k - 1) == 102 and strata_common.rd_u8(sub + k) == 110 {
+                if k == 1 or strata_core_level_rules.is_ident_ch(strata_common.rd_u8(sub + k - 2)) == 0 {
+                    i += 1
+                    continue
+                }
+            }
+            return 1
+        }
+        i += 1
+    }
+    return 0
+}
+
+@no_alloc
+pub fn has_print_call(sub: i64, sn: i64) -> i64 {
+    i = 0
+    loop i + 6 <= sn {
+        if has_word_at(sub, sn, i, "print") == 1 and strata_common.rd_u8(sub + i + 5) == 40 {
+            if i == 0 or strata_common.rd_u8(sub + i - 1) != 46 { return 1 }
+        }
+        i += 1
+    }
+    return 0
+}
+
+@no_alloc
+pub fn has_core4_coll_use(sub: i64, sn: i64) -> i64 {
+    if contains_lit(sub, sn, "std.arena") == 1 or contains_lit(sub, sn, "arena.new") == 1 or contains_lit(sub, sn, "arena.alloc(") == 1 { return 1 }
+    if contains_lit(sub, sn, "std.list") == 1 or contains_lit(sub, sn, "std.flist") == 1 or contains_lit(sub, sn, "std.strlist") == 1 or contains_lit(sub, sn, "std.strbuf") == 1 or contains_lit(sub, sn, "std.dict") == 1 { return 1 }
+    if contains_lit(sub, sn, "list.") == 1 or contains_lit(sub, sn, "flist.") == 1 or contains_lit(sub, sn, "strlist.") == 1 or contains_lit(sub, sn, "strbuf.") == 1 or contains_lit(sub, sn, "dict.") == 1 { return 1 }
+    if contains_word(sub, sn, "Result") == 1 or contains_word(sub, sn, "Option") == 1 or contains_lit(sub, sn, "unwrap_or") == 1 or contains_lit(sub, sn, "unwrap_err") == 1 or contains_lit(sub, sn, "expect(") == 1 { return 1 }
+    return 0
+}
+
+@no_alloc
+pub fn extract_import_mod(base: i64, a: i64, b: i64) -> i64 {
+    if has_word_at(base, b, a, "import") == 0 { return 0 }
+    p = a + 6
+    loop p < b and strata_core_level_rules.is_hspace(strata_common.rd_u8(base + p)) == 1 { p += 1 }
+    ms = p
+    loop p < b {
+        c = strata_common.rd_u8(base + p)
+        if strata_core_level_rules.is_ident_ch(c) == 1 or c == 46 {
+            p += 1
+        } else {
+            break
+        }
+    }
+    mlen = p - ms
+    if mlen <= 0 { return 0 }
+    return (ms << 16) | mlen
+}
+
+@no_alloc
+pub fn is_max_core_prefix(arg: []u8) -> i64 {
+    pfx = "--max-core"
+    if arg.len < pfx.len { return 0 }
+    for i in 0..pfx.len {
+        if arg[i] != pfx[i] { return 0 }
+    }
+    return 1
+}
+
+@no_alloc
+pub fn parse_max_core_arg(arg: []u8) -> i64 {
+    if arg.len != 12 or arg[10] != 61 { return -2 }
+    return strata_core_level_rules.parse_core_digit(arg[11])
+}

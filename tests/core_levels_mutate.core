@@ -1,0 +1,372 @@
+//! Mutation-tested (target 100% non-equivalent score) Core 0..7 decision rules & onion invariants.
+//! Mirrors `tools/strata_core_level_rules.core` 1:1 (drift-checked in `tests/test_core_levels.sh`).
+
+@mutate(100)
+fn is_core_digit(c: i64) -> i64 {
+    if c >= 48 and c <= 55 {
+        return 1
+    }
+    return 0
+}
+
+@mutate(100)
+fn parse_core_digit(c: i64) -> i64 {
+    if c >= 48 and c <= 55 {
+        return c - 48
+    }
+    return -1
+}
+
+@mutate(100)
+fn is_dec_digit(c: i64) -> i64 {
+    if c >= 48 and c <= 57 { return 1 }
+    return 0
+}
+
+@mutate(100)
+fn is_alpha(c: i64) -> i64 {
+    if c >= 65 and c <= 90 { return 1 }
+    if c >= 97 and c <= 122 { return 1 }
+    return 0
+}
+
+@mutate(100)
+fn is_ident_ch(c: i64) -> i64 {
+    if c >= 65 and c <= 90 { return 1 }
+    if c >= 97 and c <= 122 { return 1 }
+    if c >= 48 and c <= 57 { return 1 }
+    if c == 95 { return 1 }
+    return 0
+}
+
+@mutate(100)
+fn is_hspace(c: i64) -> i64 {
+    if c == 32 or c == 9 { return 1 }
+    return 0
+}
+
+@mutate(100)
+fn is_trail_ws(c: i64) -> i64 {
+    if c == 32 or c == 9 or c == 13 { return 1 }
+    return 0
+}
+
+@mutate(100)
+fn effective_cap(file_cap: i64, toml_cap: i64, cli_cap: i64) -> i64 {
+    cap = -1
+    if file_cap >= 0 {
+        cap = file_cap
+    }
+    if toml_cap >= 0 {
+        if cap < 0 or toml_cap < cap {
+            cap = toml_cap
+        }
+    }
+    if cli_cap >= 0 {
+        if cap < 0 or cli_cap < cap {
+            cap = cli_cap
+        }
+    }
+    return cap
+}
+
+@mutate(100)
+fn cap_allows(used_layer: i64, cap: i64) -> i64 {
+    if cap < 0 { return 1 }
+    if used_layer <= cap { return 1 }
+    return 0
+}
+
+@mutate(100)
+fn feature_breaks_cap(feat_layer: i64, cap: i64) -> i64 {
+    if cap < 0 { return 0 }
+    if feat_layer > cap { return 1 }
+    return 0
+}
+
+@mutate(100)
+fn can_import_layer(caller_cap: i64, dep_layer: i64) -> i64 {
+    if caller_cap < 0 { return 1 }
+    if dep_layer <= caller_cap { return 1 }
+    return 0
+}
+
+@mutate(100)
+fn can_raise_cap(from_cap: i64, to_cap: i64) -> i64 {
+    if from_cap < 0 { return 1 }
+    if to_cap <= from_cap { return 1 }
+    return 0
+}
+
+@mutate(100)
+fn error_code_for_layer(req_layer: i64, is_import: i64) -> i64 {
+    if is_import != 0 { return 6010 }
+    if req_layer >= 1 and req_layer <= 7 { return 6000 + req_layer }
+    return 6000
+}
+
+@mutate(100)
+fn classify_severity(code: i64) -> i64 {
+    if code == 6900 { return 3 }
+    if code == 6010 { return 2 }
+    if code >= 6000 and code <= 6007 { return 1 }
+    return 0
+}
+
+@mutate(100)
+fn cap_conflict_mask(file_cap: i64, toml_cap: i64, cli_cap: i64) -> i64 {
+    mask = 0
+    if file_cap >= 1 and toml_cap >= 0 and file_cap > toml_cap {
+        mask = mask + 1
+    }
+    if file_cap >= 1 and cli_cap >= 0 and file_cap > cli_cap {
+        mask = mask + 2
+    }
+    return mask
+}
+
+@mutate(100)
+fn dup_core_conflict(prev_cap: i64, new_cap: i64) -> i64 {
+    if prev_cap < 0 { return 0 }
+    if prev_cap == new_cap { return 0 }
+    return 1
+}
+
+@mutate(100)
+fn is_valid_layer(lvl: i64) -> i64 {
+    if lvl >= 0 and lvl <= 7 { return 1 }
+    return 0
+}
+
+@mutate(100)
+fn is_valid_opt_cap(lvl: i64) -> i64 {
+    if lvl >= -1 and lvl <= 7 { return 1 }
+    return 0
+}
+
+@mutate(100)
+fn next_brace_depth(depth: i64, ch: i64) -> i64 {
+    if ch == 123 { return depth + 1 }
+    if ch == 125 and depth > 0 { return depth - 1 }
+    return depth
+}
+
+@mutate(100)
+fn result_ok(viol_cnt: i64, has_non_goal: i64, bad_core_attr: i64) -> i64 {
+    if viol_cnt > 0 or has_non_goal != 0 or bad_core_attr != 0 { return 0 }
+    return 1
+}
+
+@mutate(100)
+fn is_toml_sec_allowed(sec_id: i64) -> i64 {
+    if sec_id == 1 or sec_id == 2 { return 1 }
+    return 0
+}
+
+@mutate(100)
+fn clamp_buf_len(n: i64, limit: i64) -> i64 {
+    if n < 0 { return 0 }
+    if n > limit { return limit }
+    return n
+}
+
+@mutate(100)
+fn needs_onion_check(check_flag: i64, dep_layer: i64) -> i64 {
+    if check_flag != 0 and dep_layer >= 0 { return 1 }
+    return 0
+}
+
+@tag("unit")
+test "digit, alpha, ident, and whitespace boundaries" {
+    assert(is_core_digit(47) == 0)
+    assert(is_core_digit(48) == 1)
+    assert(is_core_digit(52) == 1)
+    assert(is_core_digit(55) == 1)
+    assert(is_core_digit(56) == 0)
+    assert(parse_core_digit(47) == -1)
+    assert(parse_core_digit(48) == 0)
+    assert(parse_core_digit(53) == 5)
+    assert(parse_core_digit(55) == 7)
+    assert(parse_core_digit(56) == -1)
+    assert(is_dec_digit(47) == 0)
+    assert(is_dec_digit(48) == 1)
+    assert(is_dec_digit(57) == 1)
+    assert(is_dec_digit(58) == 0)
+    assert(is_alpha(64) == 0)
+    assert(is_alpha(65) == 1)
+    assert(is_alpha(90) == 1)
+    assert(is_alpha(91) == 0)
+    assert(is_alpha(96) == 0)
+    assert(is_alpha(97) == 1)
+    assert(is_alpha(122) == 1)
+    assert(is_alpha(123) == 0)
+    assert(is_ident_ch(64) == 0)
+    assert(is_ident_ch(65) == 1)
+    assert(is_ident_ch(90) == 1)
+    assert(is_ident_ch(91) == 0)
+    assert(is_ident_ch(96) == 0)
+    assert(is_ident_ch(97) == 1)
+    assert(is_ident_ch(122) == 1)
+    assert(is_ident_ch(123) == 0)
+    assert(is_ident_ch(47) == 0)
+    assert(is_ident_ch(48) == 1)
+    assert(is_ident_ch(57) == 1)
+    assert(is_ident_ch(58) == 0)
+    assert(is_ident_ch(95) == 1)
+    assert(is_ident_ch(94) == 0)
+    assert(is_hspace(32) == 1)
+    assert(is_hspace(9) == 1)
+    assert(is_hspace(10) == 0)
+    assert(is_hspace(33) == 0)
+    assert(is_trail_ws(32) == 1)
+    assert(is_trail_ws(9) == 1)
+    assert(is_trail_ws(13) == 1)
+    assert(is_trail_ws(10) == 0)
+    assert(is_trail_ws(14) == 0)
+}
+
+@tag("unit")
+test "layer range and optional cap validators" {
+    assert(is_valid_layer(-1) == 0)
+    assert(is_valid_layer(0) == 1)
+    assert(is_valid_layer(4) == 1)
+    assert(is_valid_layer(7) == 1)
+    assert(is_valid_layer(8) == 0)
+    assert(is_valid_opt_cap(-2) == 0)
+    assert(is_valid_opt_cap(-1) == 1)
+    assert(is_valid_opt_cap(0) == 1)
+    assert(is_valid_opt_cap(7) == 1)
+    assert(is_valid_opt_cap(8) == 0)
+}
+
+@tag("unit")
+test "effective_cap strictest-wins matrix" {
+    assert(effective_cap(-1, -1, -1) == -1)
+    assert(effective_cap(0, -1, -1) == 0)
+    assert(effective_cap(5, -1, -1) == 5)
+    assert(effective_cap(-1, 0, -1) == 0)
+    assert(effective_cap(-1, 4, -1) == 4)
+    assert(effective_cap(-1, -1, 0) == 0)
+    assert(effective_cap(-1, -1, 3) == 3)
+    assert(effective_cap(0, 4, -1) == 0)
+    assert(effective_cap(0, -1, 4) == 0)
+    assert(effective_cap(6, 4, -1) == 4)
+    assert(effective_cap(4, 6, -1) == 4)
+    assert(effective_cap(5, 5, -1) == 5)
+    assert(effective_cap(6, 4, 2) == 2)
+    assert(effective_cap(2, 4, 6) == 2)
+    assert(effective_cap(6, 2, 4) == 2)
+    assert(effective_cap(0, 1, 2) == 0)
+    assert(effective_cap(7, 7, 7) == 7)
+}
+
+@tag("unit")
+test "cap_allows, feature_breaks_cap, can_import_layer, can_raise_cap" {
+    assert(cap_allows(7, -1) == 1)
+    assert(cap_allows(0, 0) == 1)
+    assert(cap_allows(1, 0) == 0)
+    assert(cap_allows(4, 4) == 1)
+    assert(cap_allows(5, 4) == 0)
+    assert(cap_allows(6, 5) == 0)
+    assert(cap_allows(7, 6) == 0)
+    assert(cap_allows(3, 5) == 1)
+
+    assert(feature_breaks_cap(7, -1) == 0)
+    assert(feature_breaks_cap(0, 0) == 0)
+    assert(feature_breaks_cap(1, 0) == 1)
+    assert(feature_breaks_cap(5, 5) == 0)
+    assert(feature_breaks_cap(6, 5) == 1)
+    assert(feature_breaks_cap(3, 5) == 0)
+
+    assert(can_import_layer(-1, 7) == 1)
+    assert(can_import_layer(0, 0) == 1)
+    assert(can_import_layer(0, 1) == 0)
+    assert(can_import_layer(5, 4) == 1)
+    assert(can_import_layer(5, 5) == 1)
+    assert(can_import_layer(5, 6) == 0)
+    assert(can_import_layer(6, 7) == 0)
+    assert(can_import_layer(7, 6) == 1)
+
+    assert(can_raise_cap(-1, 7) == 1)
+    assert(can_raise_cap(0, 0) == 1)
+    assert(can_raise_cap(0, 1) == 0)
+    assert(can_raise_cap(5, 4) == 1)
+    assert(can_raise_cap(5, 5) == 1)
+    assert(can_raise_cap(5, 6) == 0)
+}
+
+@tag("unit")
+test "error codes, severities, conflict masks, dup_core_conflict" {
+    assert(error_code_for_layer(5, 1) == 6010)
+    assert(error_code_for_layer(0, 1) == 6010)
+    assert(error_code_for_layer(-1, 0) == 6000)
+    assert(error_code_for_layer(8, 0) == 6000)
+    assert(error_code_for_layer(0, 0) == 6000)
+    assert(error_code_for_layer(1, 0) == 6001)
+    assert(error_code_for_layer(5, 0) == 6005)
+    assert(error_code_for_layer(7, 0) == 6007)
+
+    assert(classify_severity(6900) == 3)
+    assert(classify_severity(6899) == 0)
+    assert(classify_severity(6010) == 2)
+    assert(classify_severity(6009) == 0)
+    assert(classify_severity(5999) == 0)
+    assert(classify_severity(6000) == 1)
+    assert(classify_severity(6004) == 1)
+    assert(classify_severity(6007) == 1)
+    assert(classify_severity(6008) == 0)
+
+    assert(cap_conflict_mask(-1, 4, 3) == 0)
+    assert(cap_conflict_mask(0, 0, 0) == 0)
+    assert(cap_conflict_mask(1, 0, 0) == 3)
+    assert(cap_conflict_mask(1, 0, 1) == 1)
+    assert(cap_conflict_mask(1, 1, 0) == 2)
+    assert(cap_conflict_mask(5, -1, -1) == 0)
+    assert(cap_conflict_mask(4, 4, 4) == 0)
+    assert(cap_conflict_mask(5, 4, 5) == 1)
+    assert(cap_conflict_mask(5, 5, 4) == 2)
+    assert(cap_conflict_mask(6, 4, 5) == 3)
+    assert(cap_conflict_mask(0, -1, 0) == 0)
+    assert(cap_conflict_mask(0, 0, -1) == 0)
+
+    assert(dup_core_conflict(-1, 0) == 0)
+    assert(dup_core_conflict(-1, 4) == 0)
+    assert(dup_core_conflict(0, 1) == 1)
+    assert(dup_core_conflict(4, 4) == 0)
+    assert(dup_core_conflict(4, 5) == 1)
+    assert(dup_core_conflict(5, 4) == 1)
+}
+
+@tag("unit")
+test "brace depth, result_ok, toml section, clamp, needs_onion_check" {
+    assert(next_brace_depth(0, 123) == 1)
+    assert(next_brace_depth(2, 123) == 3)
+    assert(next_brace_depth(0, 125) == 0)
+    assert(next_brace_depth(1, 125) == 0)
+    assert(next_brace_depth(3, 125) == 2)
+    assert(next_brace_depth(2, 65) == 2)
+
+    assert(result_ok(0, 0, 0) == 1)
+    assert(result_ok(1, 0, 0) == 0)
+    assert(result_ok(0, 1, 0) == 0)
+    assert(result_ok(0, 0, 1) == 0)
+    assert(result_ok(2, 1, 1) == 0)
+
+    assert(is_toml_sec_allowed(0) == 0)
+    assert(is_toml_sec_allowed(1) == 1)
+    assert(is_toml_sec_allowed(2) == 1)
+    assert(is_toml_sec_allowed(3) == 0)
+
+    assert(clamp_buf_len(-5, 100) == 0)
+    assert(clamp_buf_len(0, 100) == 0)
+    assert(clamp_buf_len(42, 100) == 42)
+    assert(clamp_buf_len(100, 100) == 100)
+    assert(clamp_buf_len(101, 100) == 100)
+
+    assert(needs_onion_check(0, 5) == 0)
+    assert(needs_onion_check(1, -1) == 0)
+    assert(needs_onion_check(1, 0) == 1)
+    assert(needs_onion_check(1, 7) == 1)
+}
+
+exit(0)

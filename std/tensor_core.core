@@ -118,8 +118,9 @@ fn _to32(dst: i64, src: i64, n: i64) -> i64 {
     if _ctx_get(64) != 0 {
         return __f64_to_f32_avx2(dst, src, n)
     }
-    for i in 0..n {
+    i = 0; loop i < n {
         _z = _st32(dst, i, _rd(src, i * 8))
+        i = i + 1
     }
     return 0
 }
@@ -131,8 +132,9 @@ fn _to64(dst: i64, src: i64, n: i64) -> i64 {
     if _ctx_get(64) != 0 {
         return __f32_to_f64_avx2(dst, src, n)
     }
-    for i in 0..n {
+    i = 0; loop i < n {
         _z = _wr(dst, i * 8, f64_bits(_ld32(src, i)))
+        i = i + 1
     }
     return 0
 }
@@ -144,8 +146,9 @@ fn _zero_words(ptr: i64, count: i64) -> i64 {
         _z = _ewise(EW_ZERO, ptr, 0, 0, count)
         return 0
     }
-    for i in 0..count {
+    i = 0; loop i < count {
         _z = __mem_st64(ptr + i * 8, 0)
+        i = i + 1
     }
     return 0
 }
@@ -237,16 +240,17 @@ fn _ewise(op: i64, dst: i64, a: i64, b: i64, n: i64) -> i64 {
         return __f64_ewise(op, dst, a, b, n)
     }
     if op == 8 {
-        for i in 0..n { _z = __mem_st64(dst + i * 8, 0) }
+        i = 0; loop i < n { _z = __mem_st64(dst + i * 8, 0); i = i + 1 }
         return 0
     }
     if op == 9 {
-        for i in 0..n {
+        i = 0; loop i < n {
             _z = _wr(dst, i * 8, f64_bits(m_exp(f64_from_bits(_rd(a, i * 8)))))
+            i = i + 1
         }
         return 0
     }
-    for i in 0..n {
+    i = 0; loop i < n {
         va = f64_from_bits(_rd(a, i * 8))
         if op == 0 {
             _wr(dst, i * 8, f64_bits(va + f64_from_bits(_rd(b, i * 8))))
@@ -266,6 +270,7 @@ fn _ewise(op: i64, dst: i64, a: i64, b: i64, n: i64) -> i64 {
             cur = f64_from_bits(_rd(dst, i * 8))
             _wr(dst, i * 8, f64_bits(cur + va * f64_from_bits(b)))
         }
+        i = i + 1
     }
     return 0
 }
@@ -278,7 +283,7 @@ fn _ewise_f32(op: i64, dst: i64, a: i64, b: i64, n: i64) -> i64 {
     if _ctx_get(64) != 0 {
         return __f32_ewise_avx2(op, dst, a, b, n)
     }
-    for i in 0..n {
+    i = 0; loop i < n {
         if op == 8 {
             _z = _st32(dst, i, 0)
         } else if op == 9 {
@@ -303,6 +308,7 @@ fn _ewise_f32(op: i64, dst: i64, a: i64, b: i64, n: i64) -> i64 {
                 _z = _st32(dst, i, f64_bits(_ld32(dst, i) + va * f64_from_bits(b)))
             }
         }
+        i = i + 1
     }
     return 0
 }
@@ -601,7 +607,7 @@ fn ones_2d(r: i64, c: i64) -> i64 {
     dp = _rd(t, T_OFF_DATA)
     one_b = f64_bits(1.0)
     n = r * c
-    for i in 0..n { _wr(dp, i * 8, one_b) }
+    i = 0; loop i < n { _wr(dp, i * 8, one_b); i = i + 1 }
     return t
 }
 
@@ -610,7 +616,7 @@ fn full_2d(r: i64, c: i64, val: f64) -> i64 {
     dp = _rd(t, T_OFF_DATA)
     vb = f64_bits(val)
     n = r * c
-    for i in 0..n { _wr(dp, i * 8, vb) }
+    i = 0; loop i < n { _wr(dp, i * 8, vb); i = i + 1 }
     return t
 }
 
@@ -629,10 +635,11 @@ fn rand_uniform_2d(r: i64, c: i64, seed: i64, scale: f64) -> i64 {
     dp = _rd(t, T_OFF_DATA)
     n = r * c
     inv = 1.0 / 9007199254740992.0
-    for i in 0..n {
+    i = 0; loop i < n {
         u = (_rng_next_u64() >> 11) & 9007199254740991
         v = (f64(u) * inv * 2.0 - 1.0) * scale
         _wr(dp, i * 8, f64_bits(v))
+        i = i + 1
     }
     return t
 }
@@ -691,8 +698,9 @@ fn zero_grad(t: i64) -> i64 {
 fn zero_all_grads() -> i64 {
     pcnt = _ctx_get(48)
     pbase = _ctx_get(40)
-    for i in 0..pcnt {
+    i = 0; loop i < pcnt {
         zero_grad(_rd(pbase, i * 8))
+        i = i + 1
     }
     return 0
 }
@@ -813,8 +821,9 @@ fn dot(a: i64, b: i64) -> f64 {
         return __f64_dot(ap, bp, n)
     }
     acc = 0.0
-    for i in 0..n {
+    i = 0; loop i < n {
         acc = acc + f64_from_bits(_rd(ap, i * 8)) * f64_from_bits(_rd(bp, i * 8))
+        i = i + 1
     }
     return acc
 }
@@ -961,9 +970,10 @@ fn log(a: i64) -> i64 {
     out = empty_2d(_rd(a, T_OFF_S0), _rd(a, T_OFF_S1))
     ap = _rd(a, T_OFF_DATA)
     op = _rd(out, T_OFF_DATA)
-    for i in 0..n {
+    i = 0; loop i < n {
         v = f64_from_bits(_rd(ap, i * 8))
         _wr(op, i * 8, f64_bits(m_log(v)))
+        i = i + 1
     }
     if _rd(a, T_OFF_REQ) != 0 {
         _wr(out, T_OFF_REQ, 1)
@@ -977,9 +987,10 @@ fn tanh(a: i64) -> i64 {
     out = empty_2d(_rd(a, T_OFF_S0), _rd(a, T_OFF_S1))
     ap = _rd(a, T_OFF_DATA)
     op = _rd(out, T_OFF_DATA)
-    for i in 0..n {
+    i = 0; loop i < n {
         v = f64_from_bits(_rd(ap, i * 8))
         _wr(op, i * 8, f64_bits(m_tanh(v)))
+        i = i + 1
     }
     if _rd(a, T_OFF_REQ) != 0 {
         _wr(out, T_OFF_REQ, 1)
@@ -996,8 +1007,9 @@ fn add_bias(x: i64, b: i64) -> i64 {
     xp = _rd(x, T_OFF_DATA)
     bp = _rd(b, T_OFF_DATA)
     op = _rd(out, T_OFF_DATA)
-    for r in 0..m {
+    r = 0; loop r < m {
         _ewise(EW_ADD, op + r * n * 8, xp + r * n * 8, bp, n)
+        r = r + 1
     }
     if _rd(x, T_OFF_REQ) != 0 or _rd(b, T_OFF_REQ) != 0 {
         _wr(out, T_OFF_REQ, 1)
@@ -1015,10 +1027,11 @@ fn linear_relu_into(out: i64, x: i64, w: i64, b: i64) -> i64 {
     bp = _rd(b, T_OFF_DATA)
     gemm_raw(op, _rd(x, T_OFF_DATA), _rd(w, T_OFF_DATA), m, n, k, 0, 0)
     if b != 0 {
-        for r in 0..m {
+        r = 0; loop r < m {
             row_p = op + r * n * 8
             _ewise(EW_ADD, row_p, row_p, bp, n)
             _ewise(EW_RELU, row_p, row_p, 0, n)
+            r = r + 1
         }
     } else {
         _ewise(EW_RELU, op, op, 0, m * n)
@@ -1046,8 +1059,9 @@ fn sum(a: i64) -> i64 {
     n = _rd(a, T_OFF_NUMEL)
     ap = _rd(a, T_OFF_DATA)
     acc = 0.0
-    for i in 0..n {
+    i = 0; loop i < n {
         acc = acc + f64_from_bits(_rd(ap, i * 8))
+        i = i + 1
     }
     out = zeros_2d(1, 1)
     set(out, 0, acc)
@@ -1062,8 +1076,9 @@ fn mean(a: i64) -> i64 {
     n = _rd(a, T_OFF_NUMEL)
     ap = _rd(a, T_OFF_DATA)
     acc = 0.0
-    for i in 0..n {
+    i = 0; loop i < n {
         acc = acc + f64_from_bits(_rd(ap, i * 8))
+        i = i + 1
     }
     out = zeros_2d(1, 1)
     set(out, 0, acc / f64(n))
@@ -1078,9 +1093,10 @@ fn max_val(a: i64) -> f64 {
     n = _rd(a, T_OFF_NUMEL)
     ap = _rd(a, T_OFF_DATA)
     best = f64_from_bits(_rd(ap, 0))
-    for i in 1..n {
+    i = 1; loop i < n {
         v = f64_from_bits(_rd(ap, i * 8))
         if v > best { best = v }
+        i = i + 1
     }
     return best
 }
@@ -1090,12 +1106,13 @@ fn argmax(a: i64) -> i64 {
     ap = _rd(a, T_OFF_DATA)
     best_i = 0
     best = f64_from_bits(_rd(ap, 0))
-    for i in 1..n {
+    i = 1; loop i < n {
         v = f64_from_bits(_rd(ap, i * 8))
         if v > best {
             best = v
             best_i = i
         }
+        i = i + 1
     }
     return best_i
 }
@@ -1107,24 +1124,28 @@ fn softmax(a: i64) -> i64 {
     out = empty_2d(m, n)
     ap = _rd(a, T_OFF_DATA)
     op = _rd(out, T_OFF_DATA)
-    for r in 0..m {
+    r = 0; loop r < m {
         row_a = ap + r * n * 8
         row_o = op + r * n * 8
         mx = f64_from_bits(_rd(row_a, 0))
-        for c in 1..n {
+        c = 1; loop c < n {
             v = f64_from_bits(_rd(row_a, c * 8))
             if v > mx { mx = v }
+            c = c + 1
         }
-        for c in 0..n {
+        c = 0; loop c < n {
             _wr(row_o, c * 8, f64_bits(f64_from_bits(_rd(row_a, c * 8)) - mx))
+            c = c + 1
         }
+        r = r + 1
     }
     _ewise(EW_EXP, op, op, 0, m * n)
-    for r in 0..m {
+    r = 0; loop r < m {
         row_o = op + r * n * 8
         ss = 0.0
-        for c in 0..n { ss = ss + f64_from_bits(_rd(row_o, c * 8)) }
+        c = 0; loop c < n { ss = ss + f64_from_bits(_rd(row_o, c * 8)); c = c + 1 }
         _ewise(EW_SCALE, row_o, row_o, f64_bits(1.0 / ss), n)
+        r = r + 1
     }
     return out
 }
@@ -1134,9 +1155,10 @@ fn mse_loss(pred: i64, target: i64) -> i64 {
     pp = _rd(pred, T_OFF_DATA)
     tp = _rd(target, T_OFF_DATA)
     acc = 0.0
-    for i in 0..n {
+    i = 0; loop i < n {
         d = f64_from_bits(_rd(pp, i * 8)) - f64_from_bits(_rd(tp, i * 8))
         acc = acc + d * d
+        i = i + 1
     }
     out = zeros_2d(1, 1)
     set(out, 0, acc / f64(n))
@@ -1159,27 +1181,30 @@ fn softmax_ce_loss(logits: i64, target: i64) -> i64 {
     if _ctx_get(72) != 0 {
         mean_loss = __f64_softmax_ce(lp, tp, pp, m, c)
     } else {
-        for r in 0..m {
+        r = 0; loop r < m {
             rl = lp + r * c * 8
             rp = pp + r * c * 8
             mx = f64_from_bits(_rd(rl, 0))
-            for j in 1..c {
+            j = 1; loop j < c {
                 v = f64_from_bits(_rd(rl, j * 8))
                 if v > mx { mx = v }
+                j = j + 1
             }
-            for j in 0..c {
+            j = 0; loop j < c {
                 _wr(rp, j * 8, f64_bits(f64_from_bits(_rd(rl, j * 8)) - mx))
+                j = j + 1
             }
+            r = r + 1
         }
         _ewise(EW_EXP, pp, pp, 0, m * c)
         total_loss = 0.0
-        for r in 0..m {
+        r = 0; loop r < m {
             rp = pp + r * c * 8
             rt = tp + r * c * 8
             ss = 0.0
-            for j in 0..c { ss = ss + f64_from_bits(_rd(rp, j * 8)) }
+            j = 0; loop j < c { ss = ss + f64_from_bits(_rd(rp, j * 8)); j = j + 1 }
             inv_s = 1.0 / ss
-            for j in 0..c {
+            j = 0; loop j < c {
                 pj = f64_from_bits(_rd(rp, j * 8)) * inv_s
                 _wr(rp, j * 8, f64_bits(pj))
                 y = f64_from_bits(_rd(rt, j * 8))
@@ -1187,7 +1212,9 @@ fn softmax_ce_loss(logits: i64, target: i64) -> i64 {
                     if pj < 1.0e-15 { pj = 1.0e-15 }
                     total_loss = total_loss - y * m_log(pj)
                 }
+                j = j + 1
             }
+            r = r + 1
         }
         mean_loss = total_loss / f64(m)
     }
@@ -1270,8 +1297,9 @@ fn backward_f64_step(op: i64, out: i64, a: i64, b: i64, c: i64, go: i64) -> i64 
             }
             if _rd(b, T_OFF_REQ) != 0 {
                 gb = _ensure_grad(b)
-                for r in 0..m {
+                r = 0; loop r < m {
                     _ewise(EW_ADD, gb, gb, go + r * n * 8, n)
+                    r = r + 1
                 }
             }
         } else if op == OP_RELU {
@@ -1294,8 +1322,9 @@ fn backward_f64_step(op: i64, out: i64, a: i64, b: i64, c: i64, go: i64) -> i64 
             _ewise(EW_RELU_BWD, dz, _rd(out, T_OFF_DATA), go, m * n)
             if c != 0 and _rd(c, T_OFF_REQ) != 0 {
                 gc = _ensure_grad(c)
-                for r in 0..m {
+                r = 0; loop r < m {
                     _ewise(EW_ADD, gc, gc, dz + r * n * 8, n)
+                    r = r + 1
                 }
             }
             if _rd(a, T_OFF_REQ) != 0 {
@@ -1334,11 +1363,12 @@ fn backward_f64_step(op: i64, out: i64, a: i64, b: i64, c: i64, go: i64) -> i64 
             if _rd(a, T_OFF_REQ) != 0 {
                 ga = _ensure_grad(a)
                 op_d = _rd(out, T_OFF_DATA)
-                for i in 0..n {
+                i = 0; loop i < n {
                     y = f64_from_bits(_rd(op_d, i * 8))
                     dg = f64_from_bits(_rd(go, i * 8)) * (1.0 - y * y)
                     cur = f64_from_bits(_rd(ga, i * 8))
                     _wr(ga, i * 8, f64_bits(cur + dg))
+                    i = i + 1
                 }
             }
         } else if op == OP_SUM {
@@ -1346,8 +1376,9 @@ fn backward_f64_step(op: i64, out: i64, a: i64, b: i64, c: i64, go: i64) -> i64 
             if _rd(a, T_OFF_REQ) != 0 {
                 ga = _ensure_grad(a)
                 g0 = f64_from_bits(_rd(go, 0))
-                for i in 0..n {
+                i = 0; loop i < n {
                     _wr(ga, i * 8, f64_bits(f64_from_bits(_rd(ga, i * 8)) + g0))
+                    i = i + 1
                 }
             }
         } else if op == OP_MEAN {
@@ -1355,8 +1386,9 @@ fn backward_f64_step(op: i64, out: i64, a: i64, b: i64, c: i64, go: i64) -> i64 
             if _rd(a, T_OFF_REQ) != 0 {
                 ga = _ensure_grad(a)
                 g0 = f64_from_bits(_rd(go, 0)) / f64(n)
-                for i in 0..n {
+                i = 0; loop i < n {
                     _wr(ga, i * 8, f64_bits(f64_from_bits(_rd(ga, i * 8)) + g0))
+                    i = i + 1
                 }
             }
         } else if op == OP_MSE {
@@ -1366,16 +1398,18 @@ fn backward_f64_step(op: i64, out: i64, a: i64, b: i64, c: i64, go: i64) -> i64 
             bp = _rd(b, T_OFF_DATA)
             if _rd(a, T_OFF_REQ) != 0 {
                 ga = _ensure_grad(a)
-                for i in 0..n {
+                i = 0; loop i < n {
                     d = f64_from_bits(_rd(ap, i * 8)) - f64_from_bits(_rd(bp, i * 8))
                     _wr(ga, i * 8, f64_bits(f64_from_bits(_rd(ga, i * 8)) + sc * d))
+                    i = i + 1
                 }
             }
             if _rd(b, T_OFF_REQ) != 0 {
                 gb = _ensure_grad(b)
-                for i in 0..n {
+                i = 0; loop i < n {
                     d = f64_from_bits(_rd(ap, i * 8)) - f64_from_bits(_rd(bp, i * 8))
                     _wr(gb, i * 8, f64_bits(f64_from_bits(_rd(gb, i * 8)) - sc * d))
+                    i = i + 1
                 }
             }
         } else if op == OP_SOFTMAX_CE {
@@ -1421,7 +1455,7 @@ fn adam_state_new(param: i64) -> i64 {
 
 fn _pow_f64(base: f64, exp: i64) -> f64 {
     acc = 1.0
-    for i in 0..exp { acc = acc * base }
+    i = 0; loop i < exp { acc = acc * base; i = i + 1 }
     return acc
 }
 
@@ -1436,7 +1470,7 @@ fn adam_step(param: i64, state: i64, lr: f64, beta1: f64, beta2: f64, eps: f64, 
     b2_c = 1.0 - _pow_f64(beta2, step)
     one_m_b1 = 1.0 - beta1
     one_m_b2 = 1.0 - beta2
-    for i in 0..n {
+    i = 0; loop i < n {
         g = f64_from_bits(_rd(gp, i * 8))
         m_val = beta1 * f64_from_bits(_rd(mp, i * 8)) + one_m_b1 * g
         v_val = beta2 * f64_from_bits(_rd(vp, i * 8)) + one_m_b2 * g * g
@@ -1447,6 +1481,7 @@ fn adam_step(param: i64, state: i64, lr: f64, beta1: f64, beta2: f64, eps: f64, 
         p_val = f64_from_bits(_rd(dp, i * 8))
         p_val = p_val - lr * m_hat / (f64_sqrt(v_hat) + eps)
         _wr(dp, i * 8, f64_bits(p_val))
+        i = i + 1
     }
     return 0
 }

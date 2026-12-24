@@ -1,0 +1,55 @@
+//! Core 5 — Two-stage scoped arena pipeline: scratch List sort discarded before summary UFCS.
+@core(5)
+import std.arena
+import std.list
+
+struct Summary {
+    min_v: i64
+    max_v: i64
+    total: i64
+}
+
+fn Summary.span(self: Summary) -> i64 {
+    return self.max_v - self.min_v
+}
+
+fn load_threshold(ok: i64) -> Result[i64, i64] {
+    if ok == 0 { return Err(2) }
+    return Ok(10)
+}
+
+thresh = load_threshold(1)?
+ar = arena.new(16384)
+used0 = arena.used(ar)
+span = 0
+kept_total = 0
+
+scope ar {
+    raw = list.make(ar, 8)
+    list.push(raw, 42)
+    list.push(raw, 5)
+    list.push(raw, 18)
+    list.push(raw, 9)
+    list.push(raw, 30)
+    list.push(raw, 12)
+    list.sort(raw)
+
+    filtered = list.make(ar, 8)
+    for i in 0..list.count(raw) {
+        v = list.get(raw, i, 0)
+        if v >= thresh {
+            list.push(filtered, v)
+        }
+    }
+    n = list.count(filtered)
+    s = Summary(list.get(filtered, 0, 0), list.get(filtered, n - 1, 0), list.total(filtered))
+    span = s.span()
+    kept_total = s.total
+}
+
+restored = 0
+if arena.used(ar) == used0 { restored = 1 }
+arena.destroy(ar)
+print("core5_pipe span={span} total={kept_total} restored={restored}")
+if span != 30 or kept_total != 102 or restored != 1 { exit(1) }
+exit(0)

@@ -1,0 +1,73 @@
+//! STRATA Experimental Core 6: Zero-GC OOP + RAII (no ARC, no GC, no malloc)
+//! Lives strictly on explicit Core 4/5 stack or std.arena / scope.
+//!
+//! Layout of a boxed Shape object on explicit arena (32 bytes, 0 B hidden GC header):
+//!   +0  tag (0 = Rect, 1 = Circle, 2 = Tri)
+//!   +8  a   (w / r / b)
+//!   +16 b   (h / 0 / h)
+//!   +24 reserved (init=1; reserved instance metadata slot)
+//!
+//! Notice: zero libc, zero reference count, zero hidden Object lock/vtable pointer.
+//! `deinit` runs deterministically at scope exit or explicit release.
+
+import std.arena
+
+# Tag constants (sealed class hierarchy: Rect, Circle, Tri)
+# 0 = Rect, 1 = Circle, 2 = Tri
+
+@no_alloc
+fn shape_init(ptr: i64, tag: i64, a: i64, b: i64) -> i64 {
+    _ = __mem_st64(ptr, tag)
+    _ = __mem_st64(ptr + 8, a)
+    _ = __mem_st64(ptr + 16, b)
+    _ = __mem_st64(ptr + 24, 1)
+    return ptr
+}
+
+@no_alloc
+fn shape_new_on(ar: i64, tag: i64, a: i64, b: i64) -> i64 {
+    ptr = arena.alloc(ar, 32)
+    if ptr == 0 { return 0 }
+    return shape_init(ptr, tag, a, b)
+}
+
+@no_alloc
+fn shape_scale(ptr: i64, factor: i64) -> i64 {
+    if ptr == 0 { return 0 }
+    tag = __mem_ld64(ptr)
+    a = __mem_ld64(ptr + 8)
+    _ = __mem_st64(ptr + 8, a * factor)
+    if tag != 1 {
+        b = __mem_ld64(ptr + 16)
+        _ = __mem_st64(ptr + 16, b * factor)
+    }
+    return ptr
+}
+
+@no_alloc
+fn shape_area(ptr: i64) -> i64 {
+    if ptr == 0 { return -1 }
+    tag = __mem_ld64(ptr)
+    a = __mem_ld64(ptr + 8)
+    if tag == 0 {
+        b = __mem_ld64(ptr + 16)
+        return a * b
+    }
+    if tag == 1 {
+        return 3 * a * a
+    }
+    if tag == 2 {
+        b = __mem_ld64(ptr + 16)
+        return (a * b) / 2
+    }
+    return -1
+}
+
+@no_alloc
+fn shape_deinit(ptr: i64, counter_ptr: i64) -> i64 {
+    if ptr == 0 or counter_ptr == 0 { return -1 }
+    # Deterministic RAII hook (e.g. close fd / release counter)
+    c = __mem_ld64(counter_ptr)
+    _ = __mem_st64(counter_ptr, c + 1)
+    return 0
+}
