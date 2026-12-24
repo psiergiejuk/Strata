@@ -6,7 +6,7 @@
 
 <p align="center">
   <strong>Layered native programming system:</strong> <code>Core 0..7</code> strict onion (native lowering <code>Core 5 → Core 0</code>; <code>Core 6–7</code> prototypes) → Linux ELF64 · Windows PE32+ · 1-File Linux + Windows <code>x86_64</code> SUEF v1 Binaries.<br/>
-  Zero <code>libc</code> · Zero GC · Zero VM · Zero internal FFI.
+  Zero <code>libc</code> · Zero GC in <code>Core 0–5</code> (no tracing GC at any level: <code>Core 6</code> arena + <code>deinit</code>, <code>Core 7</code> slab ARC/Perceus) · Zero VM · Zero internal FFI.
 </p>
 
 <p align="center">
@@ -28,7 +28,10 @@
 
 ## Golden Rules
 
-- **Zero `libc`, zero GC, zero VM** — direct Linux/Windows syscalls and 100% explicit memory (`table`, `buf`, `std.arena`, `scope`, `defer`, `@must_close`).
+- **Zero `libc`, zero tracing GC, zero VM** — direct Linux/Windows syscalls with no GC by design across layers:
+  - **`Core 0–5` (no GC, no ARC):** 100% explicit memory (`table`, `buf`, `std.arena`, `scope`, `defer`, `@must_close`).
+  - **`Core 6` (no GC, no hidden ARC):** OOP on explicit arena with deterministic `deinit` and `arena.alloc_local()` *(prototype via `exp/core67/*`)*.
+  - **`Core 7` (no tracing GC / no STW):** deterministic slab ARC + Perceus reuse-in-place, `weak`, `@shared`, `borrow`, `@no_rc`, CoW, and SSO *(prototype via `exp/core67/*`)*.
 - **One layered compiler (`Core 0 → Core 7` strict onion)** — native progressive lowering (`Core 5 → Core 0`, with `Core 6–7` via `exp/core67/*` prototypes) and no FFI boundary; write high-level logic and drop to `core1` assembly in the same `.core` file.
 - **Hardware-first data, SIMD & errors** — columnar `SoA` + runtime-dispatched AVX2/AVX-512 SIMD (with scalar fallback), opt-in `--vulkan` SPIR-V 1.3 compute, zero-cost `Option<T>` / `Result<T, E>` in `(rax, rdx)`, unconditional W^X.
 - **Quality is part of the language** — built-in `test`, `with mock`, `@mutate(100)`, `fuzz`, `benchmark`, static `--stack-budget` / `--emit-seccomp`, and Headless GUI testing (`ui.dump()`) — **0 bytes** in production binaries.
@@ -76,7 +79,7 @@ Measured on Linux `x86_64` (15 W **Intel Core i5-8265U**, `avx2_fma=1, avx512=0`
 | **GEMM `512×512×512`** (2T) | **20.94 GFLOP/s** | **83.01 GFLOP/s** | **20.62 GFLOP/s** | 16×16 shared-mem SPIR-V tile |
 | **GEMM `1024×1024×1024`** (2T) | **19.71 GFLOP/s** | **81.13 GFLOP/s** | **16.78 GFLOP/s** | `2048×2048` CPU `f32`: **80.94 GFLOP/s** |
 | **DOT `1M × 20`** | **23.6 ms** | **10.5 ms** | — | ~15 GB/s RAM bandwidth |
-| **MLP `32→64→10` (`batch=32`, 500 steps + autograd)** | **78.1 ms** | **28.3 ms** | — | ~57 µs/step (`f32`), zero GC |
+| **MLP `32→64→10` (`batch=32`, 500 steps + autograd)** | **78.1 ms** | **28.3 ms** | — | ~57 µs/step (`f32`), zero GC (`Core 0–5`) |
 | **Conv2D `4×16×32×32→32 k3` (`×5`)** | — | **21.3 ms** | — | ~4.2 ms/batch (im2col + GEMM) |
 | **Pre-LN Transformer `S=128 D=256 H=8` (`×10`)** | — | **60.2 ms** | — | ~6.0 ms/block (causal MHA + GELU) |
 
