@@ -2,6 +2,13 @@
 
 import std.arena
 
+@mutate(100)
+fn _align8_ok(base: i64, p: i64) -> i64 {
+    if p <= base { return 0 }
+    if (p & 7) != 0 { return 0 }
+    return 1
+}
+
 @tag("std")
 test "arena alloc, mark/reset_to, wr64/rd64, and destroy" {
     a = arena.new(4096)
@@ -26,6 +33,33 @@ test "arena alloc, mark/reset_to, wr64/rd64, and destroy" {
     arena.reset(a)
     assert(arena.used(a) == 0)
     assert(arena.remaining(a) == arena.cap(a))
+    arena.destroy(a)
+}
+
+@tag("std")
+test "arena.alloc_local non-atomic Core 6 bump, alignment, scope rewind, and OOM" {
+    a = arena.new(4096)
+    assert(arena.is_valid(a) == 1)
+    p1 = arena.alloc_local(a, 13)
+    p2 = arena.alloc_local(a, 24)
+    assert(p1 != 0)
+    assert(_align8_ok(p1, p2) == 1)
+    assert(_align8_ok(p1, p1) == 0)
+    assert(_align8_ok(p1, p1 + 9) == 0)
+    assert(p2 - p1 == 16)
+    arena.wr64(p1, 0, 777)
+    arena.wr64(p2, 0, 888)
+    assert(arena.rd64(p1, 0) == 777)
+    assert(arena.rd64(p2, 0) == 888)
+    assert(arena.alloc_local(a, 9000) == 0)
+    assert(arena.alloc_local(0, 16) == 0)
+    m = arena.mark(a)
+    scope a {
+        p3 = arena.alloc_local(a, 32)
+        assert(p3 != 0)
+        assert(arena.used(a) > m)
+    }
+    assert(arena.used(a) == m)
     arena.destroy(a)
 }
 

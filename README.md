@@ -87,7 +87,7 @@ Measured on Linux `x86_64` (15 W **Intel Core i5-8265U**, `avx2_fma=1, avx512=0`
 ## Quickstart
 
 ```bash
-# Bootstrap the zero-Python native toolchain (9 core binaries + 2 adapters: strata-lsp, strata-mcp)
+# Bootstrap the zero-Python native toolchain (10 core binaries + 2 adapters: strata-lsp, strata-mcp)
 make bootstrap
 
 # Run programs, built-in tests, or the native W^X REPL
@@ -249,14 +249,14 @@ make test-core-levels
 | --- | --- | --- |
 | **Getting Started** | Prerequisites, `make bootstrap`, first program, `strata.toml`, REPL v3, cross-compile `--icon`, troubleshooting | [docs/GETTING_STARTED.md](docs/GETTING_STARTED.md) |
 | **Language Reference** | Grammar, types, nominal handles, `match`, `Result`/`Option`/`?`, `scope`/`defer`, UFCS, effects, static compiler limits & CLI flags | [docs/LANGUAGE_REFERENCE.md](docs/LANGUAGE_REFERENCE.md) |
-| **Standard Library Reference** | Complete API index for all **61** `std.*` modules (`28,125` lines) incl. `game`, `physics2d`, `particles`, `tween`, `audio`, `image`, `png`, `vec`, `spirv` | [docs/STDLIB_REFERENCE.md](docs/STDLIB_REFERENCE.md) |
+| **Standard Library Reference** | Complete API index for all **61** `std.*` modules (`28,917` lines, `0 E6010`) incl. `tensor_core`, `tensor_nn`, `ui_render`, `game`, `physics2d`, `particles`, `tween`, `audio`, `image`, `png`, `vec`, `spirv` | [docs/STDLIB_REFERENCE.md](docs/STDLIB_REFERENCE.md) |
 | **2D Game Tutorial** | Zero-libc `@no_alloc` platformer guide (`std.game`, `std.physics2d`, `std.particles`, `std.tween`, `std.gfx`, `std.spirv` 64 B GPU instancing) | [docs/GAME_TUTORIAL.md](docs/GAME_TUTORIAL.md) |
 | **Tools & Observability** | `test`, `log`, `dev`, `xray`, `ir`, `verify`, `fuzz`, `mutate`, `debug`, `doc`, `repl`, structured diagnostics (`E1001`–`E2008`), **`strata-lsp` & `strata-mcp` adapters** | [docs/TOOLS_REFERENCE.md](docs/TOOLS_REFERENCE.md) |
 | **Compatibility Matrix** | Targets (`linux-x86_64`, `windows-x86_64`, `universal-x86_64`, `linux-arm64`, `android-arm64`, `esp32-c3`), features, all **61** stdlib modules, verification honesty & stability | [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md) |
-| **Architecture & Toolchain** | 5-layer lowering (`Core 4 → Core 0`), 16-file compiler map, 9 core binaries + 2 adapters (`strata-lsp`, `strata-mcp`), PE32+ `.rsrc`, `STRACAP`, REPL v3, Golden Rules G1–G8 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) |
+| **Architecture & Toolchain** | Strict onion (`Core 0..7`; native lowering `Core 5 → Core 0`), 16-file compiler map, 10 core binaries (`+strata-core-level`) + 2 adapters (`strata-lsp`, `strata-mcp`), PE32+ `.rsrc`, `STRACAP`, REPL v3, Golden Rules G1–G8 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) |
 | **Language Tutorial** | 30-chapter step-by-step guide from `hello.core` to `std.net` v2, `.spkg`, `--icon`, seccomp, `std.tensor`, `--vulkan` & REPL v3 | [docs/TUTORIAL.md](docs/TUTORIAL.md) |
 | **Packages & Registry** | Pure-STRATA `.spkg` package manager (`strata-pkg`), SemVer 2.0.0 ranges, transitive resolution, HMAC-SHA256 index signing & cache | [docs/PACKAGES.md](docs/PACKAGES.md) |
-| **Core 0–7 Levels & Enforcer** | Strict onion diagram, `@core(N)` / `strata.toml` / `--max-core` rules, `E6000`–`E6010` / `E6900`, `strata-core-level`, 8 runnable examples & mutation report | [docs/CORE_LEVELS.md](docs/CORE_LEVELS.md) |
+| **Core 0–7 Levels & Enforcer** | Strict onion diagram, `@core(N)` / `strata.toml` / `--max-core` rules, `E6000`–`E6010` / `E6900`, `strata-core-level`, 25 runnable examples + 6-layer `onion_app` & mutation report | [docs/CORE_LEVELS.md](docs/CORE_LEVELS.md) |
 | **Core 6 & Core 7 Prototype** | Two-layer Zero-GC OOP + Perceus ARC/slab/CoW/SSO design and 7-language `W1`–`W6` benchmarks | [docs/CORE6_CORE7.md](docs/CORE6_CORE7.md) |
 | **Core 4 & Core 5 Ergonomics** | Explicit arenas, `scope a { ... }`, nominal handles (`type Name = i64`), `for ... in`, static UFCS, top-level `?` vs Python/Java/Rust | [docs/CORE4_CORE5.md](docs/CORE4_CORE5.md) |
 | **Memory & Layer Contract** | Formal `Core 2` portable anchor, W^X invariants, and effect system (`@pure`, `@no_alloc`, `@no_io`, `@no_syscall`) | [docs/CORE2_CONTRACT.md](docs/CORE2_CONTRACT.md) |

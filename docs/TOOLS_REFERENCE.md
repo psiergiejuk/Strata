@@ -1,8 +1,8 @@
 # STRATA Tools & Observability Reference (`0.9.0`)
 
-Complete reference for all **31** native zero-Python CLI commands (plus `project` alias), the **Flight Recorder (`std.log` + `strata log`)**, **DevSystem & Process Control Center (`strata dev`)**, **`strata test`**, **`strata xray` / `ir`**, **`strata verify`**, **`strata fuzz`**, **`strata mutate`**, and **`strata debug`**.
+Complete reference for all **32** native zero-Python CLI commands (incl. `core-level` + `project` alias), the **Flight Recorder (`std.log` + `strata log`)**, **DevSystem & Process Control Center (`strata dev`)**, **`strata core-level`**, **`strata test`**, **`strata xray` / `ir`**, **`strata verify`**, **`strata fuzz`**, **`strata mutate`**, and **`strata debug`**.
 
-Every command runs natively via `build/strata` (behind `./strata`), its **8 companion core binaries**, and **2 standalone editor/agent adapters** (`strata-lsp`, `strata-mcp`) — **11 zero-Python binaries** built by `make bootstrap`. Run `./strata features` for machine-readable capabilities.
+Every command runs natively via `build/strata` (behind `./strata`), its **9 companion core binaries** (incl. `strata-core-level`), and **2 standalone editor/agent adapters** (`strata-lsp`, `strata-mcp`) — **12 zero-Python binaries** built by `make bootstrap`. Run `./strata features` for machine-readable capabilities.
 
 ---
 
@@ -11,7 +11,7 @@ Every command runs natively via `build/strata` (behind `./strata`), its **8 comp
 | Category | Commands |
 | --- | --- |
 | **Build, Run & Project** | `build`, `run`, `check`, `new`, `project` (alias), `clean`, `features`, `--version` (`-v`), `--help` (`-h`) |
-| **Testing & Quality** | `test`, `mutate`, `bench`, `fuzz`, `doc` |
+| **Testing & Quality** | `test`, `mutate`, `core-level`, `bench`, `fuzz`, `doc` |
 | **Introspection & Debugging** | `xray`, `ir`, `debug`, `repl` |
 | **Logs & DevSystem** | `log` (`tail`), `dev` (`api`, `status`, `project`, `check`, `proc`, `events`, `replay`, `agent`) |
 | **Security & Universal SUEF v1** | `verify`, `sign`, `verify-sig`, `inspect`, `exec` |
@@ -220,18 +220,25 @@ Targets (`--target`): `linux-x86_64` | `windows-x86_64` | `universal-x86_64` | `
 
 ---
 
-## 9. Adapters, IDE/Agent Ecosystem & Structured Diagnostics (`0.9.0`)
+## 9. Adapters, Core-Level Enforcer, IDE/Agent Ecosystem & Structured Diagnostics (`0.9.0`)
 
-`make bootstrap` builds **11** zero-Python native binaries in `build/`:
-- **9 core toolchain binaries (`BINS`, promoted to `bin/` on release):** `strata`, `stratac`, `strata-exec`, `strata-pack`, `strata-doc`, `strata-mutate`, `strata-fetch`, `strata-debug`, `strata-pkg`.
+`make bootstrap` builds **12** zero-Python native binaries in `build/` (all verified by Golden Rule G2):
+- **10 core toolchain binaries:** `strata`, `stratac`, `strata-exec`, `strata-pack`, `strata-doc`, `strata-mutate`, `strata-fetch`, `strata-debug`, `strata-pkg`, and `strata-core-level` (the first 9 are promoted to `bin/` on `make promote RELEASE=1`).
 - **2 standalone protocol adapters (built in `build/`, checked by Golden Rule G2):** `strata-lsp` and `strata-mcp`.
+
+### `strata core-level` / `build/strata-core-level` (Strict Onion Classifier & Enforcer)
+```bash
+strata core-level [--explain-core] [--check-imports] [--max-core=0..7] [--no-toml] [-I <dir>] [--json] <file.core>
+```
+- Modularized across `tools/strata_core_level.core` (`797` L), `tools/strata_core_level_patterns.core` (`290` L), and `tools/strata_core_level_rules.core` (`266` L; `23` `@mutate(100)` rules mirrored 1:1 with `tests/core_levels_mutate.core`).
+- Emits JSON (`effective_core`, `effective_name`, `file_cap`, `toml_cap`, `cli_cap`, `effective_cap`, `features[]`, `imports[]`, `violations[]`) with diagnostic codes `E6000`–`E6007` (layer violation), `E6010` (onion import violation), and `E6900` (non-goal). See [CORE_LEVELS.md](CORE_LEVELS.md).
 
 ### `build/strata-lsp` (Language Server Protocol, JSON-RPC 2.0)
 ```bash
 build/strata-lsp [--stdio] [path/to/strata]
 ```
 - `serverInfo`: `{"name":"strata-lsp","version":"0.9.0"}`; `tools/strata_lsp.core` + `strata_lsp_io.core`, `strata_lsp_sym.core`, `strata_lsp_ws.core` (256 KiB streaming output, 8-slot open-document cache).
-- **14 LSP capabilities:** `textDocumentSync` (`openClose`, full sync, `save` + `didClose` clear), `publishDiagnostics` (token range, `code`, `(hint: ...)`), `codeAction` (one-click `"Replace with '...'"` quick fixes), `hover` (local + 58 `std.*` `///` docs + `@attrs` + built-ins), `completion` (`.` and `@` triggers), `signatureHelp` (`(`, `,`), `definition` (local, `std/*.core`, `import`), `references`, `workspace/symbol`, `documentSymbol`, `documentHighlight`, `rename` (`prepareProvider`), `formatting`, `foldingRange`, `semanticTokens/full` (14 token types).
+- **14 LSP capabilities:** `textDocumentSync` (`openClose`, full sync, `save` + `didClose` clear), `publishDiagnostics` (token range, `code`, `(hint: ...)`, **plus live `source: "strata-core-level"` diagnostics for `E6000`–`E6010` / `E6900`**), `codeAction` (one-click `"Replace with '...'"` quick fixes), `hover` (local + 61 `std.*` `///` docs + `@attrs` + built-ins), `completion` (`.` and `@` triggers), `signatureHelp` (`(`, `,`), `definition` (local, `std/*.core`, `import`), `references`, `workspace/symbol`, `documentSymbol`, `documentHighlight`, `rename` (`prepareProvider`), `formatting`, `foldingRange`, `semanticTokens/full` (14 token types).
 - **Editor plugins:** full zero-dependency **VSCode extension** ([`editors/vscode/`](../editors/vscode/), `build_vsix.sh` → `.vsix`, Test Explorer, CodeLens, 19 commands, tasks, 27 snippets) and **Vim 8/9 + Neovim 0.9–0.11 plugin** ([`editors/vim/`](../editors/vim/), native Lua LSP, `vim-lsp`/`yegappan/lsp`/`ALE` bridges, `:compiler strata`, indent, folding, 20 snippets). See [`editors/README.md`](../editors/README.md).
 
 ### `build/strata-mcp` (Model Context Protocol, `2024-11-05`)

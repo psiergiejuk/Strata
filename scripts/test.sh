@@ -286,9 +286,9 @@ check_e2e table_simd.core   24
 check_e2e table_soa.core    24
 check_e2e vars_complex.core  7
 
-echo "[14/22] strata test --all (93 files, X/Y tests passed, deduplicated union cov, 0 untested std, gui_test) + --full + @tag/@skip/--filter"
+echo "[14/22] strata test --all (94 files, X/Y tests passed, deduplicated union cov, 0 untested std, gui_test) + --full + @tag/@skip/--filter"
 COV_ALL_OUT="$(cd "$ROOT" && $CLEAN_ENV "$STRATA" test --coverage --all)"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "Summary: 93 passed, 0 failed (93 files, 252/252 tests passed, 3 skipped)"
+printf '%s\n' "$COV_ALL_OUT" | grep -q "Summary: 94 passed, 0 failed (94 files, 255/255 tests passed, 3 skipped)"
 printf '%s\n' "$COV_ALL_OUT" | grep -Eq "Coverage: [0-9]+/[0-9]+ lines \([789]"
 printf '%s\n' "$COV_ALL_OUT" | grep -Eq "Branches: [456]"
 printf '%s\n' "$COV_ALL_OUT" | grep -q "Untested std modules (0)"
@@ -322,9 +322,9 @@ printf 'test "only" {\n  assert(1 == 1)\n}\n' > "$TMP/no_fn.core"
 $CLEAN_ENV "$STRATA" test --coverage --json "$TMP/no_fn.core" | grep -q '"percent":null'
 $CLEAN_ENV "$STRATA" test --coverage "$TMP/no_fn.core" | grep -q '0/0 lines (n/a)'
 FULL_ALL_J="$(cd "$ROOT" && $CLEAN_ENV "$STRATA" test --full --all --json)"
-printf '%s\n' "$FULL_ALL_J" | grep -q '"passed":93,"failed":0,"tests":{"total":255,"passed":252,"failed":0,"skipped":3}'
+printf '%s\n' "$FULL_ALL_J" | grep -q '"passed":94,"failed":0,"tests":{"total":258,"passed":255,"failed":0,"skipped":3}'
 printf '%s\n' "$FULL_ALL_J" | grep -q '"untested_std":{"count":0,"files":\[\]}'
-printf '%s\n' "$FULL_ALL_J" | grep -q '"mutations":{"tested":267,"killed":258,"survived":9,"timeouts":0,"percent":96.6,"configured_files":31,"unconfigured_files":62}'
+printf '%s\n' "$FULL_ALL_J" | grep -q '"mutations":{"tested":320,"killed":306,"survived":14,"timeouts":0,"percent":95.6,"configured_files":34,"unconfigured_files":60}'
 mkdir -p "$TMP/proj2/src" "$TMP/proj2/tests"
 printf 'test "u" {\n  assert(1 == 1)\n}\n' > "$TMP/proj2/src/a.core"
 printf 'test "i" {\n  assert(2 == 2)\n}\n' > "$TMP/proj2/tests/b.core"

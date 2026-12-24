@@ -1,6 +1,6 @@
-# STRATA Standard Library Reference (58 Modules)
+# STRATA Standard Library Reference (61 Modules)
 
-Complete reference for all **58** `std.*` modules (`28,125` total lines). Every module is opt-in and **tree-shaken to 0 bytes** when unused. Zero `extern "C"`, zero `malloc()`, zero `free()` (enforced by Golden Rule G4).
+Complete reference for all **61** `std.*` modules (`28,917` total lines; `61/61` pass `strata core-level --check-imports` with zero `E6010` / `E6900`). Every module is opt-in and **tree-shaken to 0 bytes** when unused. Zero `extern "C"`, zero `malloc()`, zero `free()` (enforced by Golden Rule G4).
 
 Import syntax: `import std.<name>` — called via `<name>.<fn>(...)`.
 
@@ -26,7 +26,7 @@ Import syntax: `import std.<name>` — called via `<name>.<fn>(...)`.
 
 ## 1. Memory & Containers
 
-### `std.arena` (`184` L) — Deterministic Bump Arena
+### `std.arena` (`204` L) — Deterministic Bump Arena
 - **Type:** `type Arena = i64`
 - **Functions:**
   - `[@must_close] new(capacity: i64) -> Arena`
@@ -34,7 +34,7 @@ Import syntax: `import std.<name>` — called via `<name>.<fn>(...)`.
   - `destroy(a: Arena) -> i64`
   - `cap(a: Arena) -> i64`, `used(a: Arena) -> i64`, `remaining(a: Arena) -> i64`
   - `mark(a: Arena) -> i64`, `reset_to(a: Arena, saved_mark: i64) -> i64`, `reset(a: Arena) -> i64`
-  - `alloc(a: Arena, size: i64) -> i64`, `alloc_zeroed(a: Arena, size: i64) -> i64`
+  - `alloc(a: Arena, size: i64) -> i64`, `alloc_zeroed(a: Arena, size: i64) -> i64`, `alloc_local(a: Arena, size: i64) -> i64` (Core 6 non-atomic fast bump, zero `mfence`)
   - `wr64(ptr: i64, idx: i64, val: i64) -> i64`, `rd64(ptr: i64, idx: i64) -> i64`
   - `rd8(addr: i64) -> i64`, `wr8(addr: i64, val: i64) -> i64`
 
@@ -198,12 +198,14 @@ Zero-libc networking with a **32-slot lock-free `atomic.cas` scratch pool** for 
 - Clipboard: `has_data_manager`, `bind_data_manager`, `send_create_data_source`, `send_get_data_device`, `send_offer_mime`, `send_set_selection`, `send_offer_receive`, `data_offer_id`, `set_data_offer_id`.
 - High-level window helpers: `win_open(title, w, h, byte_size)`, `win_resize(new_w, new_h, byte_size)`, `win_present(fb_ptr, byte_size)`, `win_close()`.
 
-### `std.ui` (`1,716` L) — Cross-Platform Widget Toolkit + Headless Testing
+### `std.ui` (`1,457` L) & `std.ui_render` (`318` L) — Cross-Platform Widget Toolkit + Headless Testing
+- Internal split: `std.ui_render` holds software/XRGB rendering helpers backing `std.ui` (re-exported via `import std.ui`).
 - Tree & widgets: `reset`, `window(w, h)`, `set_resolution(w, h)`, `vbox`, `hbox`, `label`, `button`, `input`, `checkbox`, `list`, `list_add`, `list_count`, `list_selected`, `list_select`, `dialog`, `dialog_open`, `dialog_close`, `dialog_is_open`, `layout`.
 - Input & state: `click`, `hit_test`, `click_at`, `get_cursor`, `set_cursor`, `hover_id`, `pressed_id`, `type_text`, `append_char`, `backspace`, `delete_char`, `clear_input`, `value_eq`, `text_eq`, `set_visible`, `set_enabled`, `is_visible`, `is_enabled`, `was_clicked`, `click_count`, `is_checked`, `is_focused`, `widget_count`, `get_x`, `get_y`, `get_w`, `get_h`.
 - Verification & rendering: `assert_in_bounds`, `assert_no_overlap`, `render`, `framebuffer_hash`, `dump`, `render_xrgb`, `xrgb_pixel`, `open(title)`, `is_open`, `redraw`, `poll_event`, `close`, `show(title)`.
 
-### `std.tensor` (`2,691` L) — Zero-GC Tensors, Autograd & Transformer
+### `std.tensor` (`286` L), `std.tensor_core` (`1,488` L) & `std.tensor_nn` (`1,340` L) — Zero-GC Tensors, Autograd & Transformer
+- Internal splits (`@core(4)` facade in `std.tensor`): `std.tensor_core` implements aligned arena buffers, CPUID dispatch, `f64` ops & autograd tape; `std.tensor_nn` implements `f32`/`bf16`/`fp16` kernels, `Conv2D`, `LayerNorm`, `Dropout`, `GELU`, `MHA`, `Transformer`, and `.stw` checkpoint I/O. Prefer `import std.tensor` for nominal types and the full API.
 - **Nominal handle types:** `Tensor = i64`, `TensorF32 = i64`, `TensorBF16 = i64`, `TensorFP16 = i64`, `AdamState = i64`.
 - **Context & dispatch:** `ctx_new(cap_bytes)`, `ctx_destroy()`, `ctx_mark()`, `ctx_reset(saved)`, `ctx_tape_mark()`, `ctx_tape_reset(mark)`, `has_avx2_fma()`, `has_avx512()`, `set_simd_mode(mode)`, `set_threads(n)`, `get_threads()`, `set_no_grad(flag)`, `tape_len()`.
 - **Math scalars:** `m_exp`, `m_log`, `m_tanh`, `m_sigmoid`.

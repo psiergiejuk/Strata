@@ -2,11 +2,11 @@
 
 Every STRATA source file uses the **same `.core` extension** and compiles inside one **strict onion model**:
 
-> **Strict Onion Invariant:** Every layer `N` sits strictly on and lowers only into `N - 1`.  
-> Higher layers may import and call lower layers (`Core 7 → Core 6 → … → Core 0`).  
+> **Strict Onion Invariant:** Every layer `N` sits strictly on and lowers only into `N - 1`.
+> Higher layers may import and call lower layers (`Core 7 → Core 6 → … → Core 0`).
 > Lower layers **never** know about, depend on, or import higher layers.
 
-This branch (`exp/core-levels`) adds a **zero-libc, zero-Python native classifier and enforcer** (`build/strata-core-level`, `87 KB`), **25 runnable per-level examples** (`examples/levels/core0..core7_*.core`, including 5 each for `Core 5`, `Core 6`, and `Core 7`), a **6-layer multi-file project** (`examples/levels/onion_app/`), **23 `@mutate(100)` rule functions** (`tests/core_levels_mutate.core`), and a **251-assertion E2E + 8×8 matrix + deep-review regression + 20-meta-mutant suite** (`tests/test_core_levels.sh`). See [CORE_LEVELS_REVIEW.md](CORE_LEVELS_REVIEW.md) for the full adversarial security & code review report.
+STRATA now ships on **`main`** (`fbdc4cb`) a **zero-libc, zero-Python native classifier and enforcer** (`build/strata-core-level`, `87 KB`), **25 runnable per-level examples** (`examples/levels/core0..core7_*.core`, including 5 each for `Core 5`, `Core 6`, and `Core 7`), a **6-layer multi-file project** (`examples/levels/onion_app/`), **23 `@mutate(100)` rule functions** (`tests/core_levels_mutate.core`), and a **251-assertion E2E + 8×8 matrix + deep-review regression + 20-meta-mutant suite** (`tests/test_core_levels.sh`). See [CORE_LEVELS_REVIEW.md](CORE_LEVELS_REVIEW.md) for the full adversarial security & code review report.
 
 ---
 
@@ -114,7 +114,7 @@ make core-level
 ./tests/test_core_levels.sh
 ```
 
-Verified results on `exp/core-levels`:
+Verified results on `main` (`fbdc4cb`):
 
 | Check | Result | Notes |
 | --- | --- | --- |

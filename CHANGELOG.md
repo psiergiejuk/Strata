@@ -1,5 +1,18 @@
 # Changelog
 
+## Core 0–7 Levels, `strata-core-level`, Stdlib 61 & `0.9.0` LSP (`fbdc4cb`)
+
+- **Core 0–7 strict onion enforcer (`docs/CORE_LEVELS.md`, `docs/CORE_LEVELS_REVIEW.md`):**
+  - Added modular zero-`libc` `build/strata-core-level` (`87 KB`, split across `tools/strata_core_level.core`, `strata_core_level_patterns.core`, and `strata_core_level_rules.core` with `23` `@mutate(100)` rules mirrored 1:1 in `tests/core_levels_mutate.core`).
+  - Integrated `core-level` into `tools/strata_cli.core` (`32` commands in `strata features`), live `source: "strata-core-level"` diagnostics (`E6000`–`E6010`/`E6900`) into `tools/strata_lsp.core`, `make test-core-levels` into `.github/workflows/ci.yml`, and `strata-core-level` into `make bootstrap` + Golden Rule G2 (`12` binaries).
+  - Added `25` runnable examples (`examples/levels/core0..core7_*.core`), 6-layer `examples/levels/onion_app/` (`Core 7 → 6 → 5 → 4 → 3 → 2`, `36, deinits=2`), `tests/test_core_levels.sh` (`251` assertions, `64/64` matrix, `20/20` meta-mutants), and `tests/tools/test_core_level_patterns.core` (`@mutate(100)`).
+- **Compiler, Stdlib & `exp/core67/` updates:**
+  - `std/arena.core`: added non-atomic Core 6 `@no_alloc fn alloc_local(a: Arena, size: i64) -> i64` (zero `mfence`); covered by unit & `@mutate(100)` tests in `tests/std/test_arena.core`.
+  - `compiler/src/40_stmt_fn.core`: extended `parse_core1_fn` with `+=` (`rax += rdi|rsi|rdx|rcx`).
+  - `std/` (`a0fbfb0` `1-stl`/`2-std`/`3-std` + `fbdc4cb`): split `std.tensor` → `tensor_core`/`tensor_nn` and `std.ui` → `ui_render` (**`61`** `std.*` modules, `28,917` L); converted `for ... in` loops in `std/math.core`, `std/crypto.core`, `std/tensor_core.core`, `std/tensor_nn.core` and added `@core(4)` to `std/tensor.core` so **`61/61 std/*.core`** pass `strata core-level --check-imports` with zero `E6010`/`E6900`.
+  - `exp/core67/`: added 48-bit ptr + 16-bit ABA generation tag on `free_head` (`arc_alloc`, `arc_release`, `pool_pop_slot`, `pool_push_slot`), `sso_hash_full` (full 16 bytes alongside `sso_hash_two_words`), and fixed `opt_w4_cow.core`; `13/13` programs compile and exit `0`.
+  - Test suite totals: **`94` files, `255/255` tests passed (`3` skipped), `82.7%` lines / `65.9%` branches, `306/320` mutants (`95.6%`, `34` configured files), `0` untested `std.*`**.
+
 ## Unreleased — Rounds 23–54 (Post-v0.8.0 Native Toolchain, REPL v2, ARM64 Backend, Core 4/5, Nominal Handles, Security Policy/Fuzz, Tensor/Autograd, Vulkan SPIR-V & `.spkg` Package Manager)
 
 - **Round 54 — `.spkg` package manager hardening, core features & docs:**
