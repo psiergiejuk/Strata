@@ -14,6 +14,7 @@ import std.sys
 import std.time
 import std.toml
 import strata_common
+import strata_cli_c67
 import strata_cov
 import strata_dev
 
@@ -1297,6 +1298,7 @@ if argc < 2 {
 
 cmd = os.argv(1)
 stratac_bin = _resolve_tool("build/stratac", "bin/stratac")
+c67_bin = _resolve_tool("build/strata-c67", "bin/strata-c67")
 repl_bin = _resolve_tool("build/strata-repl", "bin/strata-repl")
 exec_bin = _resolve_tool("build/strata-exec", "bin/strata-exec")
 pack_bin = _resolve_tool("build/strata-pack", "bin/strata-pack")
@@ -2332,42 +2334,28 @@ if (strata_common.str_eq(cmd, "check") == 1 or strata_common.str_eq(cmd, "xray")
         _pb_ch(0)
     }
     if cx_src != 0 and sys.access(cx_src, 0) == 0 {
-        fl_wun = _intern_str("--warn-unused")
-        fl_sb = _intern_str("--stack-budget")
-        _align8_pool()
-        av = _pool_cur()
-        _wr_u64_pool(stratac_bin)
+        cx_lo = strata_cli_c67.maybe_lower(c67_bin, cx_src, envp_ptr)
+        if cx_lo == 0 { exit(1) }
+        fl_wun = _intern_str("--warn-unused"); fl_sb = _intern_str("--stack-budget")
+        _align8_pool(); av = _pool_cur(); _wr_u64_pool(stratac_bin)
         if cx_is_check == 1 {
             _wr_u64_pool(fl_check)
             if cx_json == 1 { _wr_u64_pool(fl_json) }
             if cx_warn_unused == 1 { _wr_u64_pool(fl_wun) }
-            if cx_sb_p != 0 {
-                _wr_u64_pool(fl_sb)
-                _wr_u64_pool(cx_sb_p)
-            }
+            if cx_sb_p != 0 { _wr_u64_pool(fl_sb); _wr_u64_pool(cx_sb_p) }
         } else if cx_is_ir == 1 {
             _wr_u64_pool(fl_ir)
-            if cx_layer_p != 0 {
-                _wr_u64_pool(fl_layer)
-                _wr_u64_pool(cx_layer_p)
-            }
+            if cx_layer_p != 0 { _wr_u64_pool(fl_layer); _wr_u64_pool(cx_layer_p) }
         } else {
             _wr_u64_pool(fl_xray)
-            if cx_layer_p != 0 {
-                _wr_u64_pool(fl_layer)
-                _wr_u64_pool(cx_layer_p)
-            }
-            if cx_sb_p != 0 {
-                _wr_u64_pool(fl_sb)
-                _wr_u64_pool(cx_sb_p)
-            }
+            if cx_layer_p != 0 { _wr_u64_pool(fl_layer); _wr_u64_pool(cx_layer_p) }
+            if cx_sb_p != 0 { _wr_u64_pool(fl_sb); _wr_u64_pool(cx_sb_p) }
             if cx_json == 1 { _wr_u64_pool(fl_json) }
         }
-        _emit_dep_flags(fl_dep)
-        _wr_u64_pool(cx_src)
-        _wr_u64_pool(0)
-        sys.execve(stratac_bin, av, envp_ptr)
-        exit(127)
+        _emit_dep_flags(fl_dep); _wr_u64_pool(cx_lo); _wr_u64_pool(0)
+        cx_rc = _spawn_argv(stratac_bin, av, envp_ptr)
+        strata_cli_c67.cleanup(cx_lo, cx_src)
+        exit(cx_rc)
     }
 }
 
@@ -4431,11 +4419,11 @@ if is_brt == 1 and sys.access(stratac_bin, 1) == 0 {
                 if want_vulkan == 1 { _wr_u64_pool(fl_vk_b) }
                 if sb_p != 0 { _wr_u64_pool(fl_sb_b); _wr_u64_pool(sb_p) }
                 for lfi in 0..log_fc { _wr_u64_pool(atomic.load(_log_fl_ptr() + lfi * 8)) }
-                _emit_dep_flags(fl_dep)
-                _wr_u64_pool(src_p)
-                _wr_u64_pool(tmp_exe)
-                _wr_u64_pool(0)
+                rt_src = strata_cli_c67.maybe_lower(c67_bin, src_p, envp_ptr)
+                if rt_src == 0 { exit(1) }
+                _emit_dep_flags(fl_dep); _wr_u64_pool(rt_src); _wr_u64_pool(tmp_exe); _wr_u64_pool(0)
                 rc = _spawn_argv(stratac_bin, av, envp_ptr)
+                strata_cli_c67.cleanup(rt_src, src_p)
                 if rc != 0 {
                     sys.unlink(tmp_exe)
                     if want_json == 1 { _emit_compile_diag_json(stratac_bin, fl_check, fl_json, fl_dep, src_p, envp_ptr, cmd, "E100") }
@@ -4728,13 +4716,11 @@ if is_brt == 1 and sys.access(stratac_bin, 1) == 0 {
                 rc = _spawn_argv(stratac_bin, av2, envp_ptr)
                 exit(rc)
             }
-            fl_sec_s = _intern_str("--emit-seccomp")
-            fl_vk_s = _intern_str("--vulkan")
-            fl_sb_s = _intern_str("--stack-budget")
-            fl_ic_s = _intern_str("--icon")
-            _align8_pool()
-            av = _pool_cur()
-            _wr_u64_pool(stratac_bin)
+            bl_src = strata_cli_c67.maybe_lower(c67_bin, src_p, envp_ptr)
+            if bl_src == 0 { exit(1) }
+            fl_sec_s = _intern_str("--emit-seccomp"); fl_vk_s = _intern_str("--vulkan")
+            fl_sb_s = _intern_str("--stack-budget"); fl_ic_s = _intern_str("--icon")
+            _align8_pool(); av = _pool_cur(); _wr_u64_pool(stratac_bin)
             if _cstr_eq(tgt_p, "windows-x86_64") == 1 { _wr_u64_pool(fl_win) }
             if _cstr_eq(tgt_p, "linux-arm64") == 1 { _wr_u64_pool(fl_arm64) }
             if _cstr_eq(tgt_p, "android-arm64") == 1 { _wr_u64_pool(fl_and) }
@@ -4746,11 +4732,9 @@ if is_brt == 1 and sys.access(stratac_bin, 1) == 0 {
             if sb_p != 0 { _wr_u64_pool(fl_sb_s); _wr_u64_pool(sb_p) }
             if icon_p != 0 { _wr_u64_pool(fl_ic_s); _wr_u64_pool(icon_p) }
             for lfi in 0..log_fc { _wr_u64_pool(atomic.load(_log_fl_ptr() + lfi * 8)) }
-            _emit_dep_flags(fl_dep)
-            _wr_u64_pool(src_p)
-            _wr_u64_pool(out_p)
-            _wr_u64_pool(0)
+            _emit_dep_flags(fl_dep); _wr_u64_pool(bl_src); _wr_u64_pool(out_p); _wr_u64_pool(0)
             rc = _spawn_argv(stratac_bin, av, envp_ptr)
+            strata_cli_c67.cleanup(bl_src, src_p)
             if want_json == 1 {
                 strata_common.j_reset()
                 if rc == 0 {

@@ -1,0 +1,105 @@
+//! Core 7 — Zero-boilerplate automatic ARC: lazy chained default slab pool (no `__c7_pool_new`),
+//! automatic `retain`/`release` across scopes, copies (`b = a`), self-assign (`b = b`),
+//! reassignment, move-return, early single-line `return`, loop `break`/`continue`, and slab growth (>64).
+//! Build & run directly via `./strata`:
+//!   ./strata run examples/c67/core7_auto_arc.core
+@core(7)
+
+var g_deinits: i64 = 0
+var g_sum_deinit: i64 = 0
+
+@shared class Item {
+    val: i64
+    fn init(self, v: i64) {
+        self.val = v
+    }
+    fn get(self) -> i64 {
+        return self.val
+    }
+    deinit {
+        g_deinits += 1
+        g_sum_deinit += self.val
+    }
+}
+
+fn make_item(v: i64) -> Item {
+    tmp = Item.new(v)
+    return tmp
+}
+
+fn clone_ref(x: Item) -> Item {
+    return x
+}
+
+fn early_pick(flag: i64) -> i64 {
+    x = Item.new(11)
+    y = Item.new(22)
+    if flag == 1 { return x.get() }
+    return y.get()
+}
+
+# 1) Direct allocation without explicit pool or `with`
+a = Item.new(10)
+if a.get() != 10 { exit(1) }
+
+# 2) Auto retain on copy, safe self-assign, auto release on block exit
+if 1 == 1 {
+    b = a
+    if b.get() != 10 { exit(2) }
+    b = b
+    if b.get() != 10 { exit(3) }
+}
+if g_deinits != 0 { exit(4) }
+
+# 3) Borrowed parameter return retains automatically; reassign drops old ref
+c = clone_ref(a)
+if c.get() != 10 { exit(5) }
+c = Item.new(77)
+if g_deinits != 0 { exit(6) }
+
+# 4) Reassign releases old object (10); move-return avoids extra atomic RC bump
+a = make_item(25)
+if g_deinits != 1 or g_sum_deinit != 10 { exit(7) }
+if a.get() != 25 { exit(8) }
+
+# 5) Loop with single-line break / continue releases every iteration (zero leaks)
+i = 0
+loop i < 200 {
+    it = Item.new(i)
+    i += 1
+    if i == 100 { break }
+    if i % 2 == 0 { continue }
+    _ = it.get()
+}
+if g_deinits != 101 { exit(9) }
+
+# 6) Early single-line return releases both locals cleanly
+ep = early_pick(1)
+if ep != 11 or g_deinits != 103 { exit(10) }
+
+# 7) Nested `with` without explicit pool
+with w1 = Item.new(500) {
+    if w1.get() != 500 { exit(11) }
+}
+if g_deinits != 104 { exit(12) }
+
+# 8) Live count > 64 triggers lazy chained mmap slab growth (64 -> 128)
+table live[100] { h: i64 }
+k = 0
+loop k < 100 {
+    h = Item_auto_new(k + 1)
+    if h == 0 { exit(13) }
+    live.h[k] = h
+    k += 1
+}
+k = 0
+loop k < 100 {
+    _ = Item_auto_release(live.h[k])
+    k += 1
+}
+if g_deinits != 204 { exit(14) }
+
+av = a.get()
+cv = c.get()
+print("core7_auto_arc deinits={g_deinits} a={av} c={cv} ep={ep}")
+exit(0)

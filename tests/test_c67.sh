@@ -302,5 +302,20 @@ if [ "$EX_OK" -eq 1 ]; then
     ok "All $EX_CNT examples/c67/*.core lower, pass --max-core=5, compile, and run"
 fi
 
+echo "=== [9/9] Transparent strata CLI auto-lowering (check/run/build, no temp leftovers) ==="
+STRATA_BIN="$ROOT/build/strata"
+if [ -x "$STRATA_BIN" ]; then
+    if "$STRATA_BIN" check "$ROOT/examples/c67/core6_classes.core" >/dev/null \
+        && "$STRATA_BIN" check "$ROOT/examples/c67/core7_auto_arc.core" >/dev/null \
+        && "$STRATA_BIN" run "$ROOT/examples/c67/core6_classes.core" | grep -q 'total=148' \
+        && "$STRATA_BIN" run "$ROOT/examples/c67/core7_auto_arc.core" | grep -q 'deinits=204' \
+        && "$STRATA_BIN" build "$ROOT/examples/c67/core7_auto_arc.core" -o "$TMP/auto_cli_bin" \
+        && "$TMP/auto_cli_bin" | grep -q 'core7_auto_arc deinits=204'; then
+        ok "Transparent strata check/run/build auto-lowers Core 6 & Core 7 via strata-c67"
+    else
+        bad "Transparent strata CLI Core 6/7 auto-lowering failed"
+    fi
+fi
+
 echo "=== SUMMARY: $PASS passed, $FAIL failed ==="
 test "$FAIL" -eq 0
