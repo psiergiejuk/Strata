@@ -7,7 +7,8 @@ import strata_common
 
 buf _c67_scan[131072]
 buf _c67_tmp[128]
-buf _c67_argv[48]
+buf _c67_argv[64]
+buf _c67_flag_lm[12]
 buf _c67_flag_o[4]
 buf _c67_num[24]
 buf _c67_status[8]
@@ -115,7 +116,7 @@ pub fn maybe_lower(c67_bin: i64, src_cstr: i64, envp_ptr: i64) -> i64 {
     strata_common.wr_u8(tp + k, 0)
     fp = sys.slice_ptr(_c67_flag_o[0..4])
     strata_common.wr_u8(fp, 45); strata_common.wr_u8(fp + 1, 111); strata_common.wr_u8(fp + 2, 0)
-    av = sys.slice_ptr(_c67_argv[0..48])
+    av = sys.slice_ptr(_c67_argv[0..64])
     _wr_u64_ptr(av, c67_bin)
     _wr_u64_ptr(av + 8, src_cstr)
     _wr_u64_ptr(av + 16, fp)
@@ -135,6 +136,43 @@ pub fn maybe_lower(c67_bin: i64, src_cstr: i64, envp_ptr: i64) -> i64 {
         _ = sys.unlink(tp)
         return 0
     }
+    return tp
+}
+
+/// Lowers Core 6/7 `src_cstr` and writes a `<c5_line> <orig_line>` linemap to `map_cstr`.
+/// Returns lowered temp path (must be passed to `cleanup`), `src_cstr` when Core 0..5, or `0` on error.
+@no_alloc
+pub fn maybe_lower_map(c67_bin: i64, src_cstr: i64, map_cstr: i64, envp_ptr: i64) -> i64 {
+    if needs_c67_file(src_cstr) == 0 { return src_cstr }
+    if sys.access(c67_bin, 1) != 0 { return 0 }
+    tp = sys.slice_ptr(_c67_tmp[0..512])
+    pfx = "/tmp/strata_c67_"
+    k = 0
+    for i in 0..pfx.len { strata_common.wr_u8(tp + k, pfx[i]); k += 1 }
+    np = sys.slice_ptr(_c67_num[0..24])
+    dl = _put_dec(np, sys.getpid())
+    for i in 0..dl { strata_common.wr_u8(tp + k, strata_common.rd_u8(np + i)); k += 1 }
+    sfx = ".c5.core"
+    for i in 0..sfx.len { strata_common.wr_u8(tp + k, sfx[i]); k += 1 }
+    strata_common.wr_u8(tp + k, 0)
+    fp = sys.slice_ptr(_c67_flag_o[0..4])
+    strata_common.wr_u8(fp, 45); strata_common.wr_u8(fp + 1, 111); strata_common.wr_u8(fp + 2, 0)
+    flm = sys.slice_ptr(_c67_flag_lm[0..12])
+    lm = "--linemap"
+    for i in 0..lm.len { strata_common.wr_u8(flm + i, lm[i]) }
+    strata_common.wr_u8(flm + lm.len, 0)
+    av = sys.slice_ptr(_c67_argv[0..64])
+    _wr_u64_ptr(av, c67_bin); _wr_u64_ptr(av + 8, src_cstr)
+    _wr_u64_ptr(av + 16, fp); _wr_u64_ptr(av + 24, tp)
+    _wr_u64_ptr(av + 32, flm); _wr_u64_ptr(av + 40, map_cstr)
+    _wr_u64_ptr(av + 48, 0)
+    pid = sys.fork()
+    if pid < 0 { return 0 }
+    if pid == 0 { sys.execve(c67_bin, av, envp_ptr); exit(127) }
+    st = sys.slice_ptr(_c67_status[0..8])
+    _ = sys.wait4(pid, st, 0, 0)
+    raw = strata_common.rd_u8(st) | (strata_common.rd_u8(st + 1) << 8)
+    if strata_common.wait_rc(raw) != 0 { _ = sys.unlink(tp); _ = sys.unlink(map_cstr); return 0 }
     return tp
 }
 

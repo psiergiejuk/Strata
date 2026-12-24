@@ -2462,25 +2462,41 @@ if strata_common.str_eq(cmd, "fuzz") == 1 and sys.access(stratac_bin, 1) == 0 {
     exit(rc_fe)
 }
 
-# 0b2) debug <file.core> -> native build/strata-debug (zero Python)
+# 0b2) debug [--interp] <binary | file.core> -> native ptrace debugger (build/strata-debug)
 if strata_common.str_eq(cmd, "debug") == 1 and sys.access(debug_bin, 1) == 0 {
-    db_src = 0
-    db_i = 2
+    db_src = 0; db_interp = 0; db_i = 2
     loop db_i < argc {
         ap = rd_u64(argv_ptr + db_i * 8)
-        if strata_common.rd_u8(ap) != 45 { db_src = ap }
+        if _cstr_eq(ap, "--interp") == 1 { db_interp = 1 }
+        else if strata_common.rd_u8(ap) != 45 { db_src = ap }
         db_i += 1
     }
     if db_src == 0 and _load_toml() == 1 and t_entry_len > 0 {
-        db_src = _pool_cur()
-        for j in 0..t_entry_len { _pb_ch(_t_entry[j]) }
-        _pb_ch(0)
+        db_src = _pool_cur(); for j in 0..t_entry_len { _pb_ch(_t_entry[j]) }; _pb_ch(0)
     }
     if db_src != 0 and sys.access(db_src, 0) == 0 {
-        _align8_pool()
-        avd = _pool_cur()
-        _wr_u64_pool(debug_bin)
-        _wr_u64_pool(db_src)
+        if db_interp == 0 and _cstr_ends_with(db_src, ".core") == 1 and sys.access(stratac_bin, 1) == 0 {
+            db_map = _pool_cur(); _pb_str("/tmp/strata_dbg_"); _pb_int(sys.getpid()); _pb_str(".map"); _pb_ch(0)
+            db_bin = _pool_cur(); _pb_str("/tmp/strata_dbg_"); _pb_int(sys.getpid()); _pb_str(".bin"); _pb_ch(0)
+            db_low = strata_cli_c67.maybe_lower_map(c67_bin, db_src, db_map, envp_ptr)
+            if db_low == 0 { exit(1) }
+            fl_g = _intern_str("-g"); fl_map = _intern_str("--map"); fl_src = _intern_str("--src")
+            _align8_pool(); avc = _pool_cur()
+            _wr_u64_pool(stratac_bin); _wr_u64_pool(fl_g); _wr_u64_pool(db_low); _wr_u64_pool(db_bin); _wr_u64_pool(0)
+            rc_c = _spawn_argv(stratac_bin, avc, envp_ptr)
+            strata_cli_c67.cleanup(db_low, db_src)
+            if rc_c != 0 { sys.unlink(db_map); sys.unlink(db_bin); exit(rc_c) }
+            _align8_pool(); avd = _pool_cur()
+            _wr_u64_pool(debug_bin); _wr_u64_pool(db_bin)
+            if db_low != db_src { _wr_u64_pool(fl_map); _wr_u64_pool(db_map) }
+            _wr_u64_pool(fl_src); _wr_u64_pool(db_src); _wr_u64_pool(0)
+            rc_d = _spawn_argv(debug_bin, avd, envp_ptr)
+            sys.unlink(db_map); sys.unlink(db_bin); exit(rc_d)
+        }
+        fl_int = _intern_str("--interp")
+        _align8_pool(); avd = _pool_cur()
+        _wr_u64_pool(debug_bin); _wr_u64_pool(db_src)
+        if db_interp == 1 { _wr_u64_pool(fl_int) }
         _wr_u64_pool(0)
         sys.execve(debug_bin, avd, envp_ptr)
         exit(127)

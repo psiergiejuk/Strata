@@ -37,7 +37,7 @@ bootstrap: $(STRATAC_SRC)
 	@./scripts/bootstrap_diag.sh stage strata-mutate ./build/stratac tools/strata_mutate.core build/strata-mutate.tmp && mv -f build/strata-mutate.tmp build/strata-mutate
 	@./scripts/bootstrap_diag.sh stage strata-fetch  ./build/stratac tools/strata_fetch.core  build/strata-fetch.tmp  && mv -f build/strata-fetch.tmp  build/strata-fetch
 	@./scripts/bootstrap_diag.sh stage strata-pkg    ./build/stratac tools/strata_pkg.core    build/strata-pkg.tmp    && mv -f build/strata-pkg.tmp    build/strata-pkg
-	@./scripts/bootstrap_diag.sh stage strata-debug  ./build/stratac tools/strata_debug.core  build/strata-debug.tmp  && mv -f build/strata-debug.tmp  build/strata-debug
+	@./scripts/bootstrap_diag.sh stage strata-debug  ./build/stratac -I tools tools/strata_debug.core  build/strata-debug.tmp  && mv -f build/strata-debug.tmp  build/strata-debug
 	@./scripts/bootstrap_diag.sh stage strata        ./build/stratac tools/strata_cli.core    build/strata.tmp        && mv -f build/strata.tmp        build/strata
 	@./scripts/bootstrap_diag.sh stage strata-lsp    ./build/stratac tools/strata_lsp.core    build/strata-lsp.tmp    && mv -f build/strata-lsp.tmp    build/strata-lsp
 	@./scripts/bootstrap_diag.sh stage strata-mcp    ./build/stratac tools/strata_mcp.core    build/strata-mcp.tmp    && mv -f build/strata-mcp.tmp    build/strata-mcp

@@ -228,8 +228,8 @@ Zero-libc networking with a **32-slot lock-free `atomic.cas` scratch pool** for 
 
 ## 8. Observability & Math
 
-### `std.log` (`996` L) — Thread-Safe Flight Recorder (`*.ring`), Rotation & Tags
-- Core & sinks: `set_level(lvl)`, `set_cmd_level(lvl)`, `set_format(fmt)`, `set_json(enabled)`, `set_capture(enabled)`, `set_fd(fd)`, `attach_ring(path: []u8, ring_bytes)` (non-destructive re-attach + release fence), `close()`, `clear()`, `count()`, `dropped()`, `dump(fd)`, `debug`/`info`/`warn`/`error(msg: []u8)`, `debug_i64`/`info_i64`/`warn_i64`/`error_i64(label: []u8, val)`, `test_begin()`, `test_end(passed)`.
+### `std.log` (`1007` L) — Thread-Safe Flight Recorder (`*.ring`), Rotation & Tags
+- Core & sinks: `set_level(lvl)`, `set_cmd_level(lvl)`, `set_format(fmt)`, `set_json(enabled)`, `set_capture(enabled)`, `set_fd(fd)`, `open_file(path: []u8)`, `attach_ring(path: []u8, ring_bytes)` (non-destructive re-attach + release fence), `close()`, `clear()`, `count()`, `dropped()`, `dump(fd)`, `debug`/`info`/`warn`/`error(msg: []u8)`, `debug_i64`/`info_i64`/`warn_i64`/`error_i64(label: []u8, val)`, `test_begin()`, `test_end(passed)`.
 - File rotation: `set_rotation(max_bytes, keep)` (`1..16` archives), `rotate_now()`, `rotations()`.
 - Tags & filters (max `24` B, `STR_LOG1`-compatible): `set_tag(tag)`, `clear_tag()`, `debug_tag`/`info_tag`/`warn_tag`/`error_tag`, `debug_tag_i64`/`info_tag_i64`/`warn_tag_i64`/`error_tag_i64`, `allow_tag(tag)`, `mute_tag(tag)`, `reset_tag_filters()`.
 
