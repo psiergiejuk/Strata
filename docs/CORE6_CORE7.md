@@ -1,7 +1,7 @@
 # STRATA Experimental Layers: `Core 6` (Zero-GC OOP) & `Core 7` (Smart Memory)
 
 Branch: **`exp/core6-core7`** (isolated git worktree forked from `origin/main` `a0fbfb0`).
-Status: **Experimental spec + pure-STRATA prototype + optimization pass + verified 7-language benchmark (`exp/core67/`)**.
+Status: **Dedicated `strata-c67` lowering pass (`Core 7 → Core 6 → Core 5`, keeping `stratac <= 608K`) + pure-STRATA `exp/core67/` prototype & verified 7-language benchmark**.
 Zero changes to `compiler/`, `std/`, `scripts/`, or `Core 0..5`.
 
 ---
@@ -79,8 +79,34 @@ Checksums verified `OK` on every run: `oop = 30796155964` (`2,000,000` polymorph
 ## Honest Trade-Offs & Notes
 
 - **What `OPT_C7_REUSE` really compares:** Perceus reuse-in-place detects unique ownership (`rc == 1`) dynamically and skips freelist push/pop — that is a genuine language-level advantage over naive `malloc`/`free` or tracing GC, **not** cheating. For a strict no-reuse slab comparison, read **`OPT_C7_ARC`** (`81.8 ms` / `31.9 ms` — still **faster than Go, Java 21, and Node V8 on live heap churn**, and tied with Rust `opt=3 native` `32.5 ms`!).
-- **What `OPT_*` represents:** hand-lowered `.core` output matching what a real `Core 7 → Core 6 → Core 5` compiler pass with method/RC inlining emits. The next engineering milestone is teaching `compiler/src/` to emit those exact sequences automatically (plus adding `std.arena.alloc_local` without `mfence`, and true open `.rodata` `vtable` + `call rax`).
-- **Golden Rules:** `./scripts/check_golden.sh` remains **`8/8 PASS`** on `exp/core6-core7`.
+- **What `OPT_*` represents:** hand-lowered `.core` output matching what a real `Core 7 → Core 6 → Core 5` compiler pass with method/RC inlining emits. `std.arena.alloc_local` (zero `mfence`) is already shipped in `std/arena.core`, and the standalone lowering pass **`build/strata-c67`** (`tools/strata_c67.core` + `tools/strata_c67_rt.core`) now compiles `Core 6/7` syntax down to `Core 5` without exceeding `stratac <= 608K` (see section below). Remaining native compiler milestones: open `.rodata` `vtable` + `call rax`, automatic method/RC inlining, and loop register allocation.
+- **Golden Rules:** `./scripts/check_golden.sh` remains **`8/8 PASS`**.
+
+---
+
+## Standalone Lowering Pass: `build/strata-c67` (`Core 7 → Core 6 → Core 5`)
+
+To keep `build/stratac` within its **G7 `608 KB` budget** (`599 KB`, `~9.5 KB` headroom), `Core 6/7` lowering lives in a dedicated pure-STRATA, zero-`libc`, zero-Python tool (`tools/strata_c67.core` + `tools/strata_c67_rt.core`, static W^X ELF64, `G2`/`G5`/`G6` clean):
+
+```bash
+make c67                                                      # build build/strata-c67
+make test-c67                                                 # run tests/test_c67.sh (8/8 end-to-end)
+./build/strata-c67 app.core --target=core6 -o app.c6.core     # Pass 1 only: Core 7 -> Core 6
+./build/strata-c67 app.core -o app.c5.core                    # Pass 1+2:    Core 7 -> Core 6 -> Core 5
+./build/strata-c67 app.core --check --json                    # validate contracts + JSON protocol
+./build/strata-core-level --max-core=5 app.c5.core            # verify strict onion output
+./build/stratac app.c5.core app_bin && ./app_bin              # compile & run static ELF64
+```
+
+**Implemented in `strata-c67` (end-to-end verified in `tests/test_c67.sh`):**
+- **Pass 1 (`Core 7 → Core 6`):** `@core(7)` → `@core(6)`, `@shared class` (ABA-safe 48+16 bit tagged slab ARC via `atomic.cas`), `weak(...)` / `weak` fields (`__c7_weak_get`), `borrow` params (zero-overhead raw pointers), `@no_rc` enforcement (**`E7001`** on forbidden retain/release), `with x = arc Cls.new(pool, ...)`, and zero-alloc `fused acc = arr[0..n].filter(...).map(...)[.filter(...)].sum()` lowered to a single `for` loop.
+- **Pass 2 (`Core 6 → Core 5`):** `@core(6)` → `@core(5)`, `class` (zero-`mfence` arena bump `__c6_bump` matching `std.arena` header layout), `value class` (no-arena raw buffer), `soa class` (columnar buffers + push/get/set/count), `interface` + tag-based dynamic dispatch with missing-method check (**`E6702`**), deterministic LIFO `with` RAII calling `deinit`/`release` at block exit, `a ?? b` (`__c6_coalesce`), typed `fn` params, `self.field`/`obj.field`/`obj.method()` rewrites, and top-level `import`/`var`/`const`/`buf` hoisting before generated methods.
+
+**Remaining gaps vs. full in-compiler lowering:**
+- Open `.rodata` `vtable` + indirect `call rax` (currently closed tag dispatch per `interface`).
+- Automatic method/RC inlining & CoW/SSO surface syntax sugar (runtime helpers `__c7_shash` / `__c7_rreuse` are emitted; `exp/core67/` holds the full `W3–W6` prototypes).
+- Direct `stratac` parsing of `Core 6/7` syntax without invoking `strata-c67` (requires raising G7 beyond `608 KB`).
+- Observed `stratac` bug while building `strata-c67`: `table.col[idx] += 1` currently adds the column base offset instead of `1` (worked around in `strata_c67.core` with `tbl.col[idx] = tbl.col[idx] + 1`).
 
 ---
 
