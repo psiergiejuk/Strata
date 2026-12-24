@@ -1,0 +1,79 @@
+//! Binary ring log buffer demo (std.log attach_ring + dump + clear + tests)
+//! Run:  strata run examples/log_ring_dump_demo.core
+//! Test: strata test examples/log_ring_dump_demo.core --full --json
+
+@core(5)
+import std.log
+import std.file
+import std.sys
+
+@mutate(100)
+fn batch_score(passed: i64, failed: i64) -> i64 {
+    total = passed + failed
+    if total <= 0 { return 0 }
+    return (passed * 100) / total
+}
+
+fn record_suite(passed: i64, failed: i64) -> i64 {
+    pct = batch_score(passed, failed)
+    log.info_i64("suite_pass_pct", pct)
+    if failed > 0 {
+        log.error_i64("suite_failed", failed)
+        return 0
+    }
+    return 1
+}
+
+ring_path = "/tmp/strata_ex_demo.ring"
+dump_path = "/tmp/strata_ex_demo.dump"
+log.clear()
+log.set_level(0)
+log.set_cmd_level(4)
+log.set_capture(1)
+ok1 = record_suite(10, 0)
+ok2 = record_suite(8, 2)
+cap_cnt = log.count()
+log.attach_ring(ring_path, 65536)
+record_suite(5, 0)
+fd_d = file_open(dump_path, "w")
+if fd_d >= 0 {
+    log.dump(fd_d)
+    file_close(fd_d)
+}
+sys.unlink(sys.slice_ptr(ring_path))
+sys.unlink(sys.slice_ptr(dump_path))
+print("ring suites_ok={ok1 + ok2} captured={cap_cnt} dropped={log.dropped()}")
+
+@tag("log")
+test "batch score percentages" {
+    assert(batch_score(0, 0) == 0)
+    assert(batch_score(-1, 1) == 0)
+    assert(batch_score(3, 1) == 75)
+    assert(batch_score(5, 0) == 100)
+    assert(batch_score(0, 4) == 0)
+}
+
+@tag("log")
+test "ring buffer attach dump and clear" {
+    rp = "/tmp/strata_ut_ex.ring"
+    dp = "/tmp/strata_ut_ex.dump"
+    log.clear()
+    assert(log.set_level(0) == 0)
+    assert(log.set_cmd_level(4) == 0)
+    assert(log.set_capture(1) == 0)
+    assert(record_suite(4, 0) == 1)
+    assert(record_suite(3, 1) == 0)
+    assert(log.count() == 3)
+    log.attach_ring(rp, 65536)
+    assert(record_suite(2, 0) == 1)
+    fd = file_open(dp, "w")
+    assert(fd >= 0)
+    log.dump(fd)
+    file_close(fd)
+    assert(file.can_read(dp) == 1)
+    assert(log.dropped() == 0)
+    log.clear()
+    assert(log.count() == 0)
+    sys.unlink(sys.slice_ptr(rp))
+    sys.unlink(sys.slice_ptr(dp))
+}

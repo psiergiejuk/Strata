@@ -58,8 +58,9 @@ const P_DESTROY_RP = 480; const P_DESTROY_CP = 488; const P_DESTROY_SEM = 496; c
 const P_DESTROY_DEV = 512; const P_DESTROY_INST = 520
 
 buf g_spv[16384]
-var r_dynstr: i64 = 0; var r_dynstr_sz: i64 = 0; var r_dynsym: i64 = 0
-var r_hash: i64 = 0; var r_rela: i64 = 0; var r_rela_sz: i64 = 0
+var r_dynstr: i64 = 0; var r_dynstr_sz: i64 = 0; var r_dynsym: i64 = 0; var r_dynsym_sz: i64 = 0
+var r_hash: i64 = 0; var r_hash_sz: i64 = 0; var r_rela: i64 = 0; var r_rela_sz: i64 = 0
+var r_rodata: i64 = 0; var r_rodata_sz: i64 = 0
 var r_n0: i64 = 0; var r_n1: i64 = 0; var r_soname: i64 = 0
 var r_vs: i64 = 0; var r_vs_sz: i64 = 0; var r_fs: i64 = 0; var r_fs_sz: i64 = 0
 var r_app: i64 = 0; var r_main: i64 = 0; var r_esf: i64 = 0; var r_eas: i64 = 0; var r_esw: i64 = 0
@@ -155,6 +156,7 @@ fn emit_ro_section() {
     elf_a64_pic.set_sym(14, i12, 0x12, 0, 0); elf_a64_pic.set_sym(15, i13, 0x12, 0, 0)
     elf_a64_pic.set_sym(16, i14, 0x12, 0, 0); elf_a64_pic.set_sym(17, i15, 0x12, 0, 0)
     elf_a64_pic.set_sym(18, i16, 0x12, 0, 0)
+    r_dynsym_sz = elf_a64_pic.rl() - r_dynsym
 
     elf_a64_pic.ralign(4); r_hash = elf_a64_pic.rl(); elf_a64_pic.hash_reset(8, 19)
     elf_a64_pic.add_sym_hash("ANativeActivity_onCreate", 1); elf_a64_pic.add_sym_hash("ALooper_forThread", 2)
@@ -167,9 +169,11 @@ fn emit_ro_section() {
     elf_a64_pic.add_sym_hash("ANativeWindow_getHeight", 15); elf_a64_pic.add_sym_hash("vkCreateInstance", 16)
     elf_a64_pic.add_sym_hash("vkGetInstanceProcAddr", 17); elf_a64_pic.add_sym_hash("vkGetDeviceProcAddr", 18)
     elf_a64_pic.hash_emit(8, 19)
+    r_hash_sz = elf_a64_pic.rl() - r_hash
 
     elf_a64_pic.ralign(8); r_rela = elf_a64_pic.rl()
     elf_a64_pic.emit_rela_got(GOT_OFF, NUM_IMPS); r_rela_sz = elf_a64_pic.rl() - r_rela
+    elf_a64_pic.ralign(4); r_rodata = elf_a64_pic.rl()
 
     spv_sl = g_spv[0..16384]; spv_p = sys.slice_ptr(spv_sl)
     r_vs_sz = spirv.emit_ui_batch_vert(spv_p); r_vs = elf_a64_pic.rbytes(spv_sl, r_vs_sz)
@@ -214,6 +218,8 @@ fn emit_ro_section() {
     r_drp = elf_a64_pic.rstr("vkDestroyRenderPass"); r_dcp = elf_a64_pic.rstr("vkDestroyCommandPool")
     r_dsem = elf_a64_pic.rstr("vkDestroySemaphore"); r_dfen = elf_a64_pic.rstr("vkDestroyFence")
     r_ddev = elf_a64_pic.rstr("vkDestroyDevice"); r_dins = elf_a64_pic.rstr("vkDestroyInstance")
+    r_rodata_sz = elf_a64_pic.rl() - r_rodata
+    elf_a64_pic.set_sec_layout(r_dynstr, r_dynstr_sz, r_dynsym, r_dynsym_sz, r_hash, r_hash_sz, r_rela, r_rela_sz, r_rodata, r_rodata_sz, NUM_IMPS * 8)
 }
 
 fn emit_vk_instance() {
@@ -843,7 +849,9 @@ fn emit_vk_callbacks() {
     elf_a64_pic.emit_adr_off(9, off_wd);  elf_a64_pic.emit_str64(9, 8, 0x50)
     elf_a64_pic.emit_adr_off(9, off_ic);  elf_a64_pic.emit_str64(9, 8, 0x58)
     elf_a64_pic.emit_adr_off(9, off_id);  elf_a64_pic.emit_str64(9, 8, 0x60)
-    elf_a64_pic.emit_ret(); elf_a64_pic.patch_ro_u32(r_dynsym + 32, TEXT_OFF + off_on_create)
+    elf_a64_pic.emit_ret()
+    elf_a64_pic.patch_ro_u32(r_dynsym + 32, TEXT_OFF + off_on_create)
+    elf_a64_pic.patch_ro_u32(r_dynsym + 40, elf_a64_pic.cl() - off_on_create)
 }
 
 fn emit_rw_section() {

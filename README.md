@@ -125,12 +125,12 @@ Core 7 (arc)         weak, @shared, borrow, @no_rc, CoW, SSO, fused pipelines   
 | **`Core 7`** | Slab ARC, Perceus reuse, CoW, SSO, fused pipelines* (strictly on `Core 6`) | [`core7_arc.core`](examples/levels/core7_arc.core) · [`core7_cow_sso_reuse.core`](examples/levels/core7_cow_sso_reuse.core) · [`core7_perceus_reuse.core`](examples/levels/core7_perceus_reuse.core) · [`core7_atomic_arc_lifecycle.core`](examples/levels/core7_atomic_arc_lifecycle.core) · [`core7_cow_borrow_chain.core`](examples/levels/core7_cow_borrow_chain.core) · [`core7_sso_hash_collision.core`](examples/levels/core7_sso_hash_collision.core) · [`core7_rc_reuse_chain.core`](examples/levels/core7_rc_reuse_chain.core) |
 | **Multi-file** | Live 6-layer onion project (`Core 7 → 6 → 5 → 4 → 3 → 2`, `strata.toml`) | [`examples/levels/onion_app/`](examples/levels/onion_app/) |
 
-*Top-level `examples/*.core` (`32` full demos) by detected level (`strata core-level --check-imports -I .`):*
+*Top-level `examples/*.core` (`37` full demos) by detected level (`strata core-level --check-imports -I .`):*
 - **`Core 0` (`3`):** `arith`, `exit42`, `file_io`
 - **`Core 2` (`11`):** `datetime_demo`, `fib`, `functions`, `hello`, `http_server`, `modules_demo`, `os_demo`, `re_demo`, `table_simd`, `table_soa`, `types_f64`
 - **`Core 3` (`4`):** `testing_demo`, `ui_login_demo`, `ui_notes_app`, `wx_exec_demo`
 - **`Core 4` (`2`):** `core4_demo`, `ergonomics_demo`
-- **`Core 5` (`11`):** `benchmark_studio`, `breakout_2d`, `concurrency_demo`, `core5_demo`, `game_platformer_demo`, `ipc_demo`, `sdup`, `strata_hop`, `tensor_bench`, `ui_dashboard_app`, `vulkan_bench`
+- **`Core 5` (`16`):** `benchmark_studio`, `breakout_2d`, `concurrency_demo`, `core5_demo`, `game_platformer_demo`, `ipc_demo`, `log_audit_pipeline`, `log_rate_budget_demo`, `log_retry_backoff`, `log_ring_dump_demo`, `log_service_demo`, `sdup`, `strata_hop`, `tensor_bench`, `ui_dashboard_app`, `vulkan_bench`
 - **`Core 7` (`1`):** `telemetry_engine` *(uses fused iterator pipeline)*
 
 *(`*` `Core 6` and `Core 7` run today via `exp/core67/*` prototypes; see [docs/CORE6_CORE7.md](docs/CORE6_CORE7.md) for benchmarks and roadmap syntax.)*

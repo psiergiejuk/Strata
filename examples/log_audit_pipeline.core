@@ -1,0 +1,86 @@
+//! Audit pipeline logging demo (std.log fd sink + JSON escaping + guards)
+//! Run:  strata run examples/log_audit_pipeline.core
+//! Test: strata test examples/log_audit_pipeline.core --full --json
+
+@core(5)
+import std.log
+import std.file
+import std.sys
+
+@mutate(100)
+fn validate_transfer(amount: i64, seq: i64, last_seq: i64, limit: i64) -> i64 {
+    if seq <= last_seq { return -1 }
+    if amount <= 0 { return -2 }
+    if amount > limit { return -3 }
+    return 0
+}
+
+fn audit_transfer(amount: i64, seq: i64, last_seq: i64, limit: i64) -> i64 {
+    rc = validate_transfer(amount, seq, last_seq, limit)
+    if rc == -1 {
+        log.warn_i64("dup_seq", seq)
+        return rc
+    }
+    if rc == -2 {
+        log.error_i64("bad_amount", amount)
+        return rc
+    }
+    if rc == -3 {
+        log.error_i64("over_limit", amount)
+        return rc
+    }
+    log.info_i64("transfer_ok", amount)
+    return 0
+}
+
+log.clear()
+log.set_level(0)
+log.set_cmd_level(4)
+log.set_json(1)
+log.set_capture(1)
+p_demo = "/tmp/strata_ex_audit.jsonl"
+fd_demo = file_open(p_demo, "w")
+ok_cnt = 0
+if fd_demo >= 0 {
+    log.set_fd(fd_demo)
+    log.info("audit \"start\" \\batch\nok\tend")
+    if audit_transfer(150, 1, 0, 500) == 0 { ok_cnt += 1 }
+    audit_transfer(150, 1, 1, 500)
+    audit_transfer(900, 2, 1, 500)
+    file_close(fd_demo)
+    sys.unlink(sys.slice_ptr(p_demo))
+}
+print("audit accepted={ok_cnt} dropped={log.dropped()}")
+
+@tag("log")
+test "transfer validation boundaries" {
+    assert(validate_transfer(100, 1, 1, 500) == -1)
+    assert(validate_transfer(100, 0, 1, 500) == -1)
+    assert(validate_transfer(0, 2, 1, 500) == -2)
+    assert(validate_transfer(-5, 2, 1, 500) == -2)
+    assert(validate_transfer(501, 2, 1, 500) == -3)
+    assert(validate_transfer(500, 2, 1, 500) == 0)
+    assert(validate_transfer(1, 2, 1, 500) == 0)
+}
+
+@tag("log")
+test "audit sink writes json lines with escaping" {
+    log.clear()
+    assert(log.set_level(0) == 0)
+    assert(log.set_cmd_level(4) == 0)
+    assert(log.set_json(1) == 0)
+    p = "/tmp/strata_ut_audit.jsonl"
+    fd = file_open(p, "w")
+    assert(fd >= 0)
+    assert(log.set_fd(-1) == -1)
+    assert(log.set_fd(fd) == 0)
+    log.info("actor=\"alice\" path=\\tmp\nline\t1")
+    assert(audit_transfer(200, 5, 4, 500) == 0)
+    assert(audit_transfer(200, 5, 5, 500) == -1)
+    assert(audit_transfer(0, 6, 5, 500) == -2)
+    assert(audit_transfer(700, 7, 6, 500) == -3)
+    file_close(fd)
+    assert(file.can_read(p) == 1)
+    assert(log.dropped() == 0)
+    sys.unlink(sys.slice_ptr(p))
+}
