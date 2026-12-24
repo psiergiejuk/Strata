@@ -90,7 +90,8 @@ To keep `build/stratac` within its **G7 `608 KB` budget** (`599 KB`, `~9.5 KB` h
 
 ```bash
 make c67                                                      # build build/strata-c67
-make test-c67                                                 # run tests/test_c67.sh (8/8 end-to-end)
+make test-c67                                                 # run tests/test_c67.sh (9/9 end-to-end)
+./build/strata-c67 examples/c67/core6_classes.core -o /tmp/core6_classes.c5.core  # runnable class demos in examples/c67/
 ./build/strata-c67 app.core --target=core6 -o app.c6.core     # Pass 1 only: Core 7 -> Core 6
 ./build/strata-c67 app.core -o app.c5.core                    # Pass 1+2:    Core 7 -> Core 6 -> Core 5
 ./build/strata-c67 app.core --check --json                    # validate contracts + JSON protocol
