@@ -1,0 +1,147 @@
+//! Transparent Core 6/7 auto-lowering helper for `tools/strata_cli.core`.
+//! Detects `@core(6)`/`@core(7)` or `class`/`interface`/`@shared`/`value class`/`soa class`/`fused`
+//! and invokes `build/strata-c67` -> `/tmp/strata_c67_<pid>.c5.core` without growing `build/stratac`.
+
+import std.sys
+import strata_common
+
+buf _c67_scan[131072]
+buf _c67_tmp[128]
+buf _c67_argv[48]
+buf _c67_flag_o[4]
+buf _c67_num[24]
+buf _c67_status[8]
+
+fn _starts(p: i64, l: i64, lit: []u8) -> i64 {
+    if l < lit.len { return 0 }
+    for i in 0..lit.len {
+        if strata_common.rd_u8(p + i) != lit[i] { return 0 }
+    }
+    return 1
+}
+
+fn _kw(p: i64, l: i64, lit: []u8) -> i64 {
+    if _starts(p, l, lit) == 0 { return 0 }
+    if l == lit.len { return 1 }
+    c = strata_common.rd_u8(p + lit.len)
+    if (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95 { return 0 }
+    return 1
+}
+
+fn _wr_u64_ptr(dst: i64, v: i64) {
+    for i in 0..8 {
+        strata_common.wr_u8(dst + i, (v >> (i * 8)) & 255)
+    }
+}
+
+fn _put_dec(dst: i64, v: i64) -> i64 {
+    if v == 0 { strata_common.wr_u8(dst, 48); return 1 }
+    x = v
+    if x < 0 { x = 0 - x }
+    k = 0
+    loop x > 0 {
+        strata_common.wr_u8(dst + k, 48 + (x % 10))
+        x = x / 10
+        k += 1
+    }
+    lo = 0
+    hi = k - 1
+    loop lo < hi {
+        t = strata_common.rd_u8(dst + lo)
+        strata_common.wr_u8(dst + lo, strata_common.rd_u8(dst + hi))
+        strata_common.wr_u8(dst + hi, t)
+        lo += 1
+        hi -= 1
+    }
+    return k
+}
+
+/// Returns 1 if the `.core` file at `src_cstr` contains Core 6/7 syntax requiring `strata-c67`.
+@no_alloc
+pub fn needs_c67_file(src_cstr: i64) -> i64 {
+    if src_cstr == 0 { return 0 }
+    fd = sys.open(src_cstr, 0, 0)
+    if fd < 0 { return 0 }
+    bp = sys.slice_ptr(_c67_scan[0..131072])
+    n = 0
+    loop n < 131072 {
+        r = sys.read(fd, bp + n, 131072 - n)
+        if r <= 0 { break }
+        n += r
+    }
+    sys.close(fd)
+    pos = 0
+    loop pos < n {
+        ls = pos
+        loop pos < n and strata_common.rd_u8(bp + pos) != 10 { pos += 1 }
+        le = pos
+        if pos < n { pos += 1 }
+        s = ls
+        loop s < le and (strata_common.rd_u8(bp + s) == 32 or strata_common.rd_u8(bp + s) == 9 or strata_common.rd_u8(bp + s) == 13) { s += 1 }
+        ll = le - s
+        if ll <= 0 { continue }
+        c0 = strata_common.rd_u8(bp + s)
+        if c0 == 35 or _starts(bp + s, ll, "//") == 1 { continue }
+        if _starts(bp + s, ll, "@core(6)") == 1 or _starts(bp + s, ll, "@core(7)") == 1 { return 1 }
+        if _starts(bp + s, ll, "@shared") == 1 { return 1 }
+        if _kw(bp + s, ll, "class") == 1 or _kw(bp + s, ll, "interface") == 1 or _kw(bp + s, ll, "fused") == 1 { return 1 }
+        if _kw(bp + s, ll, "value") == 1 or _kw(bp + s, ll, "soa") == 1 {
+            q = s
+            loop q < le and strata_common.rd_u8(bp + q) != 32 and strata_common.rd_u8(bp + q) != 9 { q += 1 }
+            loop q < le and (strata_common.rd_u8(bp + q) == 32 or strata_common.rd_u8(bp + q) == 9) { q += 1 }
+            if _kw(bp + q, le - q, "class") == 1 { return 1 }
+        }
+    }
+    return 0
+}
+
+/// If `src_cstr` needs Core 6/7 lowering and `c67_bin` is executable, lowers it to a temp `.c5.core`
+/// file and returns the C-string pointer to that temp file (caller should `sys.unlink` it when done).
+/// Returns `src_cstr` unchanged if lowering is not needed, or `0` on lowering failure (stderr emitted).
+@no_alloc
+pub fn maybe_lower(c67_bin: i64, src_cstr: i64, envp_ptr: i64) -> i64 {
+    if src_cstr == 0 or c67_bin == 0 { return src_cstr }
+    if sys.access(c67_bin, 1) != 0 { return src_cstr }
+    if needs_c67_file(src_cstr) == 0 { return src_cstr }
+    tp = sys.slice_ptr(_c67_tmp[0..128])
+    pfx = "/tmp/strata_c67_"
+    k = 0
+    for i in 0..pfx.len { strata_common.wr_u8(tp + k, pfx[i]); k += 1 }
+    np = sys.slice_ptr(_c67_num[0..24])
+    dl = _put_dec(np, sys.getpid())
+    for i in 0..dl { strata_common.wr_u8(tp + k, strata_common.rd_u8(np + i)); k += 1 }
+    sfx = ".c5.core"
+    for i in 0..sfx.len { strata_common.wr_u8(tp + k, sfx[i]); k += 1 }
+    strata_common.wr_u8(tp + k, 0)
+    fp = sys.slice_ptr(_c67_flag_o[0..4])
+    strata_common.wr_u8(fp, 45); strata_common.wr_u8(fp + 1, 111); strata_common.wr_u8(fp + 2, 0)
+    av = sys.slice_ptr(_c67_argv[0..48])
+    _wr_u64_ptr(av, c67_bin)
+    _wr_u64_ptr(av + 8, src_cstr)
+    _wr_u64_ptr(av + 16, fp)
+    _wr_u64_ptr(av + 24, tp)
+    _wr_u64_ptr(av + 32, 0)
+    pid = sys.fork()
+    if pid < 0 { return 0 }
+    if pid == 0 {
+        sys.execve(c67_bin, av, envp_ptr)
+        exit(127)
+    }
+    st = sys.slice_ptr(_c67_status[0..8])
+    _ = sys.wait4(pid, st, 0, 0)
+    raw = strata_common.rd_u8(st) | (strata_common.rd_u8(st + 1) << 8)
+    rc = strata_common.wait_rc(raw)
+    if rc != 0 {
+        _ = sys.unlink(tp)
+        return 0
+    }
+    return tp
+}
+
+/// Unlinks `path` only when it differs from `orig` (i.e. was created by `maybe_lower`).
+@no_alloc
+pub fn cleanup(path: i64, orig: i64) {
+    if path != 0 and path != orig {
+        _ = sys.unlink(path)
+    }
+}

@@ -86,28 +86,31 @@ Checksums verified `OK` on every run: `oop = 30796155964` (`2,000,000` polymorph
 
 ## Standalone Lowering Pass: `build/strata-c67` (`Core 7 → Core 6 → Core 5`)
 
-To keep `build/stratac` within its **G7 `608 KB` budget** (`599 KB`, `~9.5 KB` headroom), `Core 6/7` lowering lives in a dedicated pure-STRATA, zero-`libc`, zero-Python tool (`tools/strata_c67.core` + `tools/strata_c67_rt.core`, static W^X ELF64, `G2`/`G5`/`G6` clean):
+To keep `build/stratac` within its **G7 `608 KB` budget** (`599 KB`, `~9.5 KB` headroom), `Core 6/7` lowering lives in a dedicated pure-STRATA, zero-`libc`, zero-Python tool (`tools/strata_c67.core` + `tools/strata_c67_scan.core` + `tools/strata_c67_rt.core`, static W^X ELF64, `G2`/`G5`/`G6` clean), and **`strata build` / `run` / `check` / `test` invoke it transparently** via `tools/strata_cli_c67.core` whenever a file contains `@core(6)`/`@core(7)` or `class`/`interface`/`@shared`/`fused`:
 
 ```bash
+./strata check examples/c67/core7_auto_arc.core               # auto-lowers via strata-c67
+./strata run examples/c67/core7_auto_arc.core                 # auto-lowers, compiles, runs
+./strata build examples/c67/core6_classes.core -o /tmp/c6     # emits standalone static ELF64
 make c67                                                      # build build/strata-c67
-make test-c67                                                 # run tests/test_c67.sh (9/9 end-to-end)
-./build/strata-c67 examples/c67/core6_classes.core -o /tmp/core6_classes.c5.core  # runnable class demos in examples/c67/
+make test-c67                                                 # run tests/test_c67.sh (10/10)
 ./build/strata-c67 app.core --target=core6 -o app.c6.core     # Pass 1 only: Core 7 -> Core 6
 ./build/strata-c67 app.core -o app.c5.core                    # Pass 1+2:    Core 7 -> Core 6 -> Core 5
 ./build/strata-c67 app.core --check --json                    # validate contracts + JSON protocol
 ./build/strata-core-level --max-core=5 app.c5.core            # verify strict onion output
-./build/stratac app.c5.core app_bin && ./app_bin              # compile & run static ELF64
 ```
 
 **Implemented in `strata-c67` (end-to-end verified in `tests/test_c67.sh`):**
-- **Pass 1 (`Core 7 → Core 6`):** `@core(7)` → `@core(6)`, `@shared class` (ABA-safe 48+16 bit tagged slab ARC via `atomic.cas`), `weak(...)` / `weak` fields (`__c7_weak_get`), `borrow` params (zero-overhead raw pointers), `@no_rc` enforcement (**`E7001`** on forbidden retain/release), `with x = arc Cls.new(pool, ...)`, and zero-alloc `fused acc = arr[0..n].filter(...).map(...)[.filter(...)].sum()` lowered to a single `for` loop.
-- **Pass 2 (`Core 6 → Core 5`):** `@core(6)` → `@core(5)`, `class` (zero-`mfence` arena bump `__c6_bump` matching `std.arena` header layout), `value class` (no-arena raw buffer), `soa class` (columnar buffers + push/get/set/count), `interface` + tag-based dynamic dispatch with missing-method check (**`E6702`**), deterministic LIFO `with` RAII calling `deinit`/`release` at block exit, `a ?? b` (`__c6_coalesce`), typed `fn` params, `self.field`/`obj.field`/`obj.method()` rewrites, and top-level `import`/`var`/`const`/`buf` hoisting before generated methods.
+- **Pass 1 (`Core 7 → Core 6`):** `@core(7)` → `@core(6)`, `@shared class` (ABA-safe 48+16 bit tagged slab ARC via `atomic.cas`), **lazy chained default `mmap` slab pool** (`Cls.new(args...)` with no visible `__c7_pool_new`, growing `64 → 128 → ...` up to `4096`/slab; explicit `Cls.new(pool, args...)` remains supported), **automatic `retain`/`release`** across block exits, copy bindings (`b = a`), self-assignment (`b = b`), reassignments, move-returns, borrowed-param returns, single-line `if ... { break/continue/return }`, top-level `exit(...)` cleanup, `weak(...)` / `weak` fields (`__c7_weak_get`), `borrow` params, `@no_rc` enforcement (**`E7001`**), `with x = [arc] Cls.new(...)`, and zero-alloc `fused acc = arr[0..n].filter(...).map(...)[.filter(...)].sum()`.
+- **Pass 2 (`Core 6 → Core 5`):** `@core(6)` → `@core(5)`, `class` (zero-`mfence` arena bump `__c6_bump` matching `std.arena` header layout), `value class` (no-arena raw buffer), `soa class` (columnar buffers + push/get/set/count), `interface` + tag-based dynamic dispatch with missing-method check (**`E6702`**), deterministic LIFO `with` RAII calling `deinit`/`release` at block exit, `a ?? b` (`__c6_coalesce`), typed `fn` params and `-> Cls` return types, `self.field`/`obj.field`/`obj.method()` rewrites, and top-level `import`/`var`/`const`/`buf` hoisting before generated methods.
+- **Transparent CLI integration:** `tools/strata_cli_c67.core` auto-lowers Core 6/7 inputs in `strata build`, `run`, `check`, `xray`, `ir`, and `test`, cleaning up temp `.c5.core` files automatically.
 
-**Remaining gaps vs. full in-compiler lowering:**
+**Remaining gaps vs. full in-compiler / app-language OOP:**
 - Open `.rodata` `vtable` + indirect `call rax` (currently closed tag dispatch per `interface`).
-- Automatic method/RC inlining & CoW/SSO surface syntax sugar (runtime helpers `__c7_shash` / `__c7_rreuse` are emitted; `exp/core67/` holds the full `W3–W6` prototypes).
+- First-class `String` (SSO/CoW) surface type, generic classes (`List<T>`, `Box<T>`), and closures (runtime helpers `__c7_shash` / `__c7_rreuse` are emitted; `exp/core67/` holds the `W3–W6` prototypes).
 - Direct `stratac` parsing of `Core 6/7` syntax without invoking `strata-c67` (requires raising G7 beyond `608 KB`).
-- *(Fixed on `x86-64` in `compiler/src/40_stmt_fn.core`: `table.col[idx] += / -= / *=` now emits proper compound store ops instead of overwriting with `coff`; `tools/strata_c67.core` keeps its explicit `= ... + 1` form; ARM64 `81_arm64_stmt.core` still expects `=` only and requires hardware/CI test before changing.)*
+- Single-line class/interface/with blocks (parser currently expects one statement per line inside blocks).
+- *(Fixed on `x86-64` in `compiler/src/40_stmt_fn.core`: `table.col[idx] += / -= / *=`; ARM64 `81_arm64_stmt.core` still expects `=` only and requires hardware/CI test before changing.)*
 
 ---
 
