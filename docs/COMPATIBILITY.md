@@ -54,7 +54,7 @@ Legend:
 
 ---
 
-## 3. Standard Library Matrix (All **58** `std.*` Modules)
+## 3. Standard Library Matrix (All **61** `std.*` Modules)
 
 | Module | `linux-x86_64` | `windows-x86_64` | Notes |
 | --- | --- | --- | --- |
@@ -76,13 +76,13 @@ Legend:
 | `log`, `dev` | Yes | Partial | Shared `*.ring` flight recorder uses Linux `mmap` |
 | `gfx` | Yes | Yes | Headless XRGB8888 software framebuffer + 8×16 font + PPM |
 | `wayland` | Yes (Wayland compositor) | No | Pure-STRATA `wl_shm` client (zero `libwayland`) |
-| `ui` | Yes (Wayland + headless) | Yes (Win32 `USER32`/`GDI32` + headless) | Headless layout/pixel tests & JSON `ui.dump()` work without display |
-| `tensor` | Yes (AVX-512 / AVX2+FMA / scalar) | Partial (scalar fallback; SIMD builtins stubbed) | `f64`/`f32`/`bf16`/`fp16`, autograd, `.stw`, Conv2D, Transformer |
+| `ui`, `ui_render` | Yes (Wayland + headless) | Yes (Win32 `USER32`/`GDI32` + headless) | Headless layout/pixel tests & JSON `ui.dump()` work without display |
+| `tensor`, `tensor_core`, `tensor_nn` | Yes (AVX-512 / AVX2+FMA / scalar) | Partial (scalar fallback; SIMD builtins stubbed) | `f64`/`f32`/`bf16`/`fp16`, autograd, `.stw`, Conv2D, Transformer |
 | `spirv` | Yes | Yes | Pure-STRATA SPIR-V 1.3 binary emitter (zero deps) |
 | `vulkan` | Yes (opt-in `--vulkan` + ICD) | No | Verified live on Intel UHD Graphics 620 / Mesa ANV; static fallback without `--vulkan` |
 | `spkg` | Yes | No (uses `std.fs`/`std.sys`) | Streaming `.spkg` archive, SemVer 2.0.0, SHA-256 |
 
-*None of the 58 `std.*` modules support experimental `linux-arm64` yet (since `import` is rejected by the ARM64 subset).*
+*None of the 61 `std.*` modules support experimental `linux-arm64` yet (since `import` is rejected by the ARM64 subset).*
 
 ---
 
@@ -124,8 +124,8 @@ All commands run natively via `build/strata` with zero Python:
 | CLI JSON protocol | `schema_version: "1.0"` | Unified JSON across CLI commands with stable error codes (`E1001`–`E4001`) |
 | Universal binary | `SUEF v1` | PE32+ outer header with `STRATA\x01\x00` at `0x40`, SHA-256 slice table |
 | Package archive / lockfile | `STRSPKG\x01` / `strata.lock` `2.0` | Deterministic packing, traversal protection, SemVer 2.0.0, optional HMAC-SHA256 index `.sig` |
-| Golden Rules gate | `scripts/check_golden.sh` G1–G8 | Zero Python, zero `libc`/W^X (11 binaries), `features` sync (58 modules), no `malloc`/`free`/`extern "C"` in `std/`, size ratchets, shared helpers, budgets (`stratac<=608K`), doc link integrity |
-| IDE / Agent adapters | `strata-lsp` `0.9.0` / `strata-mcp` `0.9.0` | JSON-RPC 2.0 LSP (diagnostics + hints, `documentSymbol`, `hover`) and MCP `2024-11-05` (`strata_features`/`check`/`xray`/`test`, opt-in `strata_build`) |
+| Golden Rules gate | `scripts/check_golden.sh` G1–G8 | Zero Python, zero `libc`/W^X (12 binaries incl. `strata-core-level`), `features` sync (61 modules, `0 E6010`), no `malloc`/`free`/`extern "C"` in `std/`, size ratchets, shared helpers, budgets (`stratac<=608K`), doc link integrity |
+| IDE / Agent adapters | `strata-lsp` `0.9.0` / `strata-mcp` `0.9.0` | JSON-RPC 2.0 LSP (diagnostics + hints + live `strata-core-level` `E6000`–`E6010`/`E6900`, `documentSymbol`, `hover`) and MCP `2024-11-05` (`strata_features`/`check`/`xray`/`test`, opt-in `strata_build`) |
 
 ---
 

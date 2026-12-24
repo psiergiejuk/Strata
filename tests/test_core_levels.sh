@@ -506,9 +506,11 @@ EOF
 cat << 'EOF' > "$TMP/int_local_c1.core"
 import std.arena
 @arch(x86_64)
-core1 fn add2(a: i64, b: i64) -> i64 clobbers(rax) {
+core1 fn add4(a: i64, b: i64, c: i64, d: i64) -> i64 clobbers(rax) {
     rax = rdi
     rax += rsi
+    rax += rdx
+    rax += rcx
     ret
 }
 ar = arena.new(4096)
@@ -516,7 +518,7 @@ p1 = arena.alloc_local(ar, 24)
 p2 = arena.alloc_local(ar, 16)
 bad = arena.alloc_local(ar, 9000)
 arena.destroy(ar)
-if add2(17, 25) != 42 or p2 - p1 != 24 or bad != 0 { exit(1) }
+if add4(10, 12, 9, 11) != 42 or p2 - p1 != 24 or bad != 0 { exit(1) }
 print("INT_OK")
 EOF
 "$STRATA" run "$TMP/int_local_c1.core" 2>&1 | grep -q "INT_OK" && ok || bad "int_alloc_local_and_core1_add"

@@ -169,7 +169,8 @@ Run tests, coverage, mutation analysis, and workspace-wide checks:
 ./strata test my_app.core
 ./strata test --coverage --json my_app.core
 ./strata test --full my_app.core              # coverage + branches + @mutate
-./strata test --all --coverage                # full workspace (91 files)
+./strata test --all --coverage                # full workspace (94 files, 255/255 passed, 3 skipped)
+./strata core-level --check-imports -I . my_app.core
 ./strata test --tag gui tests/std/test_gfx.core
 ./strata test --exclude-tag integration --filter boundary tests/mutation_smoke.core
 ./strata mutate --json my_app.core
@@ -269,7 +270,8 @@ Enable optional GPU compute (links `libvulkan.so.1`; default builds stay 100% st
 
 - Walk through hands-on examples in [TUTORIAL.md](TUTORIAL.md)
 - Look up exact syntax, types, and limits in [LANGUAGE_REFERENCE.md](LANGUAGE_REFERENCE.md)
-- Browse all 58 modules in [STDLIB_REFERENCE.md](STDLIB_REFERENCE.md)
+- Browse all 61 modules in [STDLIB_REFERENCE.md](STDLIB_REFERENCE.md)
+- Check Core 0–7 strict onion rules and `strata core-level` in [CORE_LEVELS.md](CORE_LEVELS.md)
 - Look up every CLI tool (`test`, `log`, `dev`, `xray`, `ir`, `verify`, `fuzz`, `mutate`, `debug`) in [TOOLS_REFERENCE.md](TOOLS_REFERENCE.md)
 - Check target & feature support in [COMPATIBILITY.md](COMPATIBILITY.md)
 - Read compiler internals in [ARCHITECTURE.md](ARCHITECTURE.md)

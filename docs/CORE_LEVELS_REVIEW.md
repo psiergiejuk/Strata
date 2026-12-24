@@ -1,7 +1,7 @@
 # Pełny audyt i przegląd bezpieczeństwa `exp/core-levels` (`STRATA Core 0..7`)
 
-> **Uwaga aktualizacyjna (`f4970fc`):** Ten raport dokumentuje stan audytu na commit **`c9d3951`** (`16` przykładów, `224` asercje). W kolejnych commitach rozszerzono pakiet przykładów dla `Core 5..7` (`25` przykładów), dodano warstwę `Core 6` do `onion_app`, rozbito `tools/strata_core_level.core`, podpięto `make test-core-levels` do CI, zintegrowano CLI/LSP oraz naprawiono `std.arena.alloc_local` i `parse_core1_fn`.
-**Gałąź:** `exp/core-levels` (bazowy commit przed naprawami: `51c8e90`, forked from `e820b82`)  
+> **Uwaga aktualizacyjna (`main` = `fbdc4cb`):** Ten raport dokumentuje stan audytu na commit **`c9d3951`** (`16` przykładów, `224` asercje). W kolejnych commitach rozszerzono pakiet przykładów dla `Core 5..7` (`25` przykładów), dodano warstwę `Core 6` do `onion_app`, rozbito `tools/strata_core_level.core`, podpięto `make test-core-levels` do CI, zintegrowano CLI/LSP (`core-level`, diagnostyki `E600x`/`E6010`/`E6900`), dodano `std.arena.alloc_local`, naprawiono `parse_core1_fn` (`+=`), wyeliminowano `E6010` w `61/61 std/*.core`, dodano ABA-safe tagged freelist (`arc_alloc`/`arc_release`) i `sso_hash_full`, włączono `strata-core-level` do G2 (`12` binariów) i zmergowano całość na `main` (`fbdc4cb`, zielone CI).
+**Gałąź:** `exp/core-levels` (bazowy commit przed naprawami: `51c8e90`, forked from `e820b82`)
 **Zakres:** `tools/strata_core_level.core`, `tools/strata_core_level_rules.core`, `exp/core67/{core6_oop,core7_mem,core7_extras,opt_w4_cow}.core`, `tests/{core_levels_mutate.core,test_core_levels.sh}`, `docs/{CORE_LEVELS,CORE6_CORE7}.md`, `README.md`, audyt `std/*.core` (`61` modułów) oraz weryfikacja faktów w `compiler/src/40_stmt_fn.core` i `std/arena.core`.
 
 ---

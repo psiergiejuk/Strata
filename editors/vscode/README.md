@@ -5,9 +5,9 @@ Full zero-dependency VSCode extension powered by the native zero-Python **`strat
 ## Features
 
 - **Native LSP (`strata-lsp` `0.9.0`):**
-  - Live diagnostics with error codes (`E1001`, `E2001`–`E2008`) & typo hints
+  - Live diagnostics with error codes (`E1001`, `E2001`–`E2008`, plus live `strata-core-level` `E6000`–`E6010` / `E6900`) & typo hints
   - One-click **Quick Fixes** (`did you mean 'X'?`)
-  - **Hover** docs (local `fn`/`struct`/`enum`/`type`, all 58 `std.*` modules via `///` comments, built-ins, `@attributes`)
+  - **Hover** docs (local `fn`/`struct`/`enum`/`type`, all 61 `std.*` modules via `///` comments, built-ins, `@attributes`)
   - **Completion** (triggers: `.` for `std.*` / module members, `@` for contract attributes, local symbols, keywords & built-ins)
   - **Signature Help** (triggers: `(`, `,`) with active parameter tracking
   - **Go to Definition** (same file, local modules, `std/*.core`, `import` paths)
@@ -21,7 +21,7 @@ Full zero-dependency VSCode extension powered by the native zero-Python **`strat
   - **CodeLens** (`▶ Run`, `🧪 Run Test`, `📊 Xray`, `🛡 Verify`)
   - **19 Commands** (Run, Build, Universal SUEF v1, Windows `.exe`, Android ARM64, ESP32-C3, Test/All, Bench, Xray, Verify, Doc, REPL, New Project, Sync, Features, Restart LSP)
   - **Tasks & Problem Matcher** (`$strata`), **27 Snippets**, **Status Bar** quick-actions menu
-  - Full **TextMate grammar** (`//`, `///`, `//!`, `#`, `{expr}` string interpolation, all 58 `std.*`, Core 4→Core 0, x86-64/ARM64 registers)
+  - Full **TextMate grammar** (`//`, `///`, `//!`, `#`, `{expr}` string interpolation, all 61 `std.*`, Core 0–7, x86-64/ARM64 registers)
 
 ## Install
 
