@@ -14,10 +14,23 @@ buf g_rw[4096]
 buf g_elf[262144]
 buf g_bkt[64]
 buf g_chn[96]
+buf g_shstr[256]
 var g_cl: i64 = 0
 var g_rl: i64 = 0
 var g_wl: i64 = 0
 var g_el: i64 = 0
+var g_shsl: i64 = 0
+var g_s_ds_off: i64 = 0
+var g_s_ds_sz: i64 = 0
+var g_s_sym_off: i64 = 0
+var g_s_sym_sz: i64 = 0
+var g_s_hash_off: i64 = 0
+var g_s_hash_sz: i64 = 0
+var g_s_rela_off: i64 = 0
+var g_s_rela_sz: i64 = 0
+var g_s_ro_off: i64 = 0
+var g_s_ro_sz: i64 = 0
+var g_s_got_sz: i64 = 0
 
 fn cl() -> i64 { return g_cl }
 fn rl() -> i64 { return g_rl }
@@ -82,6 +95,30 @@ fn eu8(b: i64) { g_elf[g_el] = b & 255; g_el += 1 }
 fn eu16(v: i64) { eu8(v); eu8(v >> 8) }
 fn eu32(v: i64) { eu8(v); eu8(v >> 8); eu8(v >> 16); eu8(v >> 24) }
 fn eu64(v: i64) { eu32(v); eu32(v >> 32) }
+fn ep32(pos: i64, v: i64) {
+    g_elf[pos] = v & 255; g_elf[pos + 1] = (v >> 8) & 255
+    g_elf[pos + 2] = (v >> 16) & 255; g_elf[pos + 3] = (v >> 24) & 255
+}
+fn ep64(pos: i64, v: i64) { ep32(pos, v); ep32(pos + 4, v >> 32) }
+fn shstr_add(s: []u8) -> i64 {
+    off = g_shsl
+    for i in 0..s.len { g_shstr[g_shsl] = s[i] & 255; g_shsl += 1 }
+    g_shstr[g_shsl] = 0; g_shsl += 1
+    return off
+}
+fn set_sec_layout(ds_off: i64, ds_sz: i64, sym_off: i64, sym_sz: i64, hash_off: i64, hash_sz: i64, rela_off: i64, rela_sz: i64, ro_off: i64, ro_sz: i64, got_sz: i64) {
+    g_s_ds_off = ds_off; g_s_ds_sz = ds_sz
+    g_s_sym_off = sym_off; g_s_sym_sz = sym_sz
+    g_s_hash_off = hash_off; g_s_hash_sz = hash_sz
+    g_s_rela_off = rela_off; g_s_rela_sz = rela_sz
+    g_s_ro_off = ro_off; g_s_ro_sz = ro_sz
+    g_s_got_sz = got_sz
+}
+fn emit_shdr(name_off: i64, sh_type: i64, flags: i64, addr: i64, off: i64, sz: i64, link: i64, info: i64, align: i64, entsize: i64) {
+    eu32(name_off); eu32(sh_type); eu64(flags)
+    eu64(addr); eu64(off); eu64(sz)
+    eu32(link); eu32(info); eu64(align); eu64(entsize)
+}
 
 # --- SysV ELF .hash & .dynsym helpers ---
 fn sysv_hash(s: []u8) -> i64 {
@@ -226,9 +263,9 @@ fn write_et_dyn_so(out_path: []u8, dyn_entries: i64, bss_extra: i64) -> i64 {
     eu8(2); eu8(1); eu8(1); eu8(0)
     for zi in 0..8 { eu8(0) }
     eu16(3); eu16(183); eu32(1) # ET_DYN=3, EM_AARCH64=183
-    eu64(0); eu64(64); eu64(0); eu32(0)
+    eu64(0); eu64(64); eu64(0); eu32(0) # e_shoff patched at offset 40 below
     eu16(64); eu16(56); eu16(6)
-    eu16(64); eu16(0); eu16(0)
+    eu16(64); eu16(12); eu16(11) # e_shentsize=64, e_shnum=12, e_shstrndx=11 (required by Android Bionic linker64)
 
     # Phdr 0: PT_LOAD R-X
     eu32(1); eu32(5); eu64(0); eu64(0); eu64(0)
@@ -260,6 +297,52 @@ fn write_et_dyn_so(out_path: []u8, dyn_entries: i64, bss_extra: i64) -> i64 {
     for i in 0..g_rl { eu8(g_ro[i]) }
     loop g_el < SEG_RW { eu8(0) }
     for i in 0..g_wl { eu8(g_rw[i]) }
+
+    # Emit .shstrtab + 12 Elf64_Shdr entries (Android 7+ Bionic linker64 requires
+    # e_shnum > 0, e_shstrndx != 0, SHT_DYNAMIC matching PT_DYNAMIC, sh_link -> .dynstr).
+    g_shsl = 0
+    g_shstr[0] = 0; g_shsl = 1
+    sn_text = shstr_add(".text")
+    sn_note = shstr_add(".note.android.ident")
+    sn_dstr = shstr_add(".dynstr")
+    sn_dsym = shstr_add(".dynsym")
+    sn_hash = shstr_add(".hash")
+    sn_rela = shstr_add(".rela.dyn")
+    sn_ro   = shstr_add(".rodata")
+    sn_dyn  = shstr_add(".dynamic")
+    sn_got  = shstr_add(".got")
+    sn_bss  = shstr_add(".bss")
+    sn_shst = shstr_add(".shstrtab")
+    shstr_off = g_el
+    for i in 0..g_shsl { eu8(g_shstr[i]) }
+    loop (g_el & 7) != 0 { eu8(0) }
+    shoff = g_el
+    ep64(40, shoff)
+    dyn_sz = dyn_entries * 16
+    # [0] SHT_NULL
+    emit_shdr(0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    # [1] .text (matches ANativeActivity_onCreate st_shndx=1)
+    emit_shdr(sn_text, 1, 6, TEXT_OFF, TEXT_OFF, g_cl, 0, 0, 4, 0)
+    # [2] .note.android.ident
+    emit_shdr(sn_note, 7, 2, NOTE_OFF, NOTE_OFF, 24, 0, 0, 4, 0)
+    # [3] .dynstr (SHT_STRTAB)
+    emit_shdr(sn_dstr, 3, 2, SEG_RO + g_s_ds_off, SEG_RO + g_s_ds_off, g_s_ds_sz, 0, 0, 1, 0)
+    # [4] .dynsym (SHT_DYNSYM, sh_link=3 -> .dynstr, sh_info=1 -> first global sym)
+    emit_shdr(sn_dsym, 11, 2, SEG_RO + g_s_sym_off, SEG_RO + g_s_sym_off, g_s_sym_sz, 3, 1, 8, 24)
+    # [5] .hash (SHT_HASH, sh_link=4 -> .dynsym)
+    emit_shdr(sn_hash, 5, 2, SEG_RO + g_s_hash_off, SEG_RO + g_s_hash_off, g_s_hash_sz, 4, 0, 4, 4)
+    # [6] .rela.dyn (SHT_RELA, sh_link=4 -> .dynsym)
+    emit_shdr(sn_rela, 4, 2, SEG_RO + g_s_rela_off, SEG_RO + g_s_rela_off, g_s_rela_sz, 4, 0, 8, 24)
+    # [7] .rodata (SHT_PROGBITS, embedded SPIR-V & Vulkan strings)
+    emit_shdr(sn_ro, 1, 2, SEG_RO + g_s_ro_off, SEG_RO + g_s_ro_off, g_s_ro_sz, 0, 0, 4, 0)
+    # [8] .dynamic (SHT_DYNAMIC, MUST match PT_DYNAMIC offset/size, sh_link=3 -> .dynstr)
+    emit_shdr(sn_dyn, 6, 3, SEG_RW, SEG_RW, dyn_sz, 3, 0, 8, 16)
+    # [9] .got (SHT_PROGBITS)
+    emit_shdr(sn_got, 1, 3, SEG_RW + dyn_sz, SEG_RW + dyn_sz, g_s_got_sz, 0, 0, 8, 8)
+    # [10] .bss (SHT_NOBITS)
+    emit_shdr(sn_bss, 8, 3, SEG_RW + g_wl, SEG_RW + g_wl, bss_extra, 0, 0, 8, 0)
+    # [11] .shstrtab (SHT_STRTAB)
+    emit_shdr(sn_shst, 3, 0, 0, shstr_off, g_shsl, 0, 0, 1, 0)
 
     fd = file_open(out_path, "wx")
     if fd < 0 { return fd }

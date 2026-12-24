@@ -32,10 +32,9 @@ adb install -r build/strata_vulkan.apk
 ### GPU Prototype (`native_vulkan.core` → `build/libstrata_vulkan.so`)
 
 - Zero GLSL, zero `glslc`, zero C, zero NDK, zero Kotlin, zero Java, zero Gradle, zero `libc.so`, zero `DT_TEXTREL`.
-- Calls `std/spirv.core` (`emit_ui_vert` + `emit_ui_sdf_frag`) **at build time** and embeds the live SPIR-V 1.3 graphics shader binaries directly inside `PT_LOAD R--`:
-  - **Vertex shader (`752` B)**: fullscreen triangle driven by `gl_VertexIndex` (signed `i32`), `gl_PerVertex` block output, zero vertex buffers.
-  - **Fragment shader (`2064` B)**: anti-aliased SDF rounded rectangle reacting to touch and hardware VSync via 32 B push constants `{res_x, res_y, touch_x, touch_y, radius, half_sz, active, time}` (`hsz + active*10 + sin(time*3)*6`, cyan `#38BDF8` idle, green `#4ADE80` active, slate `#121820` background).
-  - **Instanced batching emitters in `std/spirv.core`**: `emit_ui_batch_vert` (`1744 B`) and `emit_ui_batch_frag` (`2340 B`) render rounded-rect widgets with borders and 1 px AA from a `64 B`/widget SSBO in 1 draw call (VM-verified, not yet wired into `native_vulkan.core`).
+- Calls `std/spirv.core` (`emit_ui_batch_vert` + `emit_ui_batch_frag`) **at build time** and embeds the live SPIR-V 1.3 graphics shader binaries directly inside `PT_LOAD R--`:
+  - **Vertex shader (`1744` B)**: instanced 6-widget SSBO (`64 B`/widget) quad generator (`TRIANGLE_STRIP`, 0 VBO).
+  - **Fragment shader (`2340` B)**: alpha-blended anti-aliased SDF rounded rectangles with borders and 1 px AA reacting to touch and hardware VSync.
 - Links `libandroid.so` + `libvulkan.so` (`DF_BIND_NOW`), resolves `VK_KHR_android_surface` / `VK_KHR_swapchain` dynamically (queue family, surface format, `currentExtent`, `currentTransform`, `minImageCount` clamp, `OUT_OF_DATE`/`SUBOPTIMAL` rebuild with `B_SUBOPT` semaphore safety), double-buffers 2 frames-in-flight, guards single-flight VSync (`B_VSYNC_ARMED`), and zeroes scratch buffers safely with post-index `STP xzr, xzr, [x10], #16` (`0xA8817D5F`).
 - Full reference & review findings: [docs/ANDROID_VULKAN.md](../../docs/ANDROID_VULKAN.md) and [docs/CODE_REVIEW.md](../../docs/CODE_REVIEW.md). CI validation (`spirv-val`, Lavapipe `--vulkan`, `zipalign -c -P 16 4`, `apksigner`) lives in `.github/workflows/android-vulkan.yml`.
 
@@ -43,8 +42,8 @@ adb install -r build/strata_vulkan.apk
 
 ## What Is Verified vs. Next Compiler Step
 
-- **Verified here:** `libstrata_native.so` passes `readelf` (`ET_DYN`, `EM_AARCH64`, strict W^X, `0x10000` align, `PT_GNU_STACK RW`, `PT_NOTE API 24`, zero `PT_INTERP`, zero `TEXTREL`, zero `libc.so`, `DF_BIND_NOW`, `DT_NEEDED: libandroid.so`, exported `ANativeActivity_onCreate`) and AArch64 instruction/ABI checks.
-- **Not yet run in this sandbox:** `aapt2`/`zipalign`/`apksigner` APK packaging and execution on a physical Android device (SDK build-tools and `adb` device are not installed here).
+- **Verified here:** Both `libstrata_native.so` and `libstrata_vulkan.so` emit a 12-entry ELF64 section header table (`.text`, `.note.android.ident`, `.dynstr`, `.dynsym`, `.hash`, `.rela.dyn`, `.rodata`, `.dynamic`, `.got`, `.bss`, `.shstrtab`) required by Android 7+ Bionic `linker64` (`e_shnum > 0`, `e_shentsize == 64`, `e_shstrndx != 0`, 8-byte-aligned `e_shoff`, `SHT_DYNAMIC` matching `PT_DYNAMIC` with `sh_link -> .dynstr`), pass `readelf -h -lW -SW -rW --use-dynamic --dyn-syms` with zero errors (`ET_DYN`, `EM_AARCH64`, strict W^X, `0x10000` align, `PT_GNU_STACK RW`, `PT_NOTE API 24`, zero `PT_INTERP`, zero `TEXTREL`, zero `libc.so`, `DF_BIND_NOW`, exported `ANativeActivity_onCreate` with real `st_size`), and pass AArch64 instruction/ABI checks.
+- **Not yet run in this sandbox:** `aapt2`/`zipalign`/`apksigner` APK packaging and execution on a physical Android device (SDK build-tools and `adb` device are not installed here). Earlier APKs emitted `e_shoff=0, e_shnum=0, e_shstrndx=0`, which Bionic `linker64` rejects unconditionally (`"has no section headers"` / `DL_ERROR_AFTER(26, ...)` for `e_shstrndx == 0`); rebuild and re-test the APK on device after this fix.
 - **Done in `compiler/src/`:** `compiler/src/78_arm64_enc.core` `a64_emit_addr_reloc()` / `a64_patch_addr_reloc(pos, addr, hdr_sz)` now emits 2-instruction PC-relative **`ADRP + ADD` (`8 B`)** with zero absolute `0x400000` references in `.text` (`build/stratac` is currently `592 664` B / `593 920` B under G7 `580K`).
 - **Next step to compile arbitrary `app.core` directly into `ET_DYN` inside `stratac`:** emit `PT_DYNAMIC`, `.dynsym`, SysV `.hash`, and `.got` in `compiler/src/81_arm64_stmt.core`.
 - `app.core` remains in this directory as the standalone desktop-testable `SUI1` software UI core (with zero Kotlin/Gradle host attached).

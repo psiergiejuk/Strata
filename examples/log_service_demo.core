@@ -1,0 +1,87 @@
+//! Structured service logging demo (std.log JSON + plain text + dump + tests)
+//! Run:  strata run examples/log_service_demo.core
+//! Test: strata test examples/log_service_demo.core --full --json
+
+@core(5)
+import std.log
+import std.file
+import std.sys
+
+@mutate(100)
+fn classify_status(code: i64) -> i64 {
+    if code >= 500 { return 3 }
+    if code >= 400 { return 2 }
+    if code >= 200 { return 1 }
+    return 0
+}
+
+@mutate(100)
+fn should_alert(severity: i64, threshold: i64) -> i64 {
+    if severity >= threshold { return 1 }
+    return 0
+}
+
+fn handle_request(code: i64, latency_ms: i64) -> i64 {
+    sev = classify_status(code)
+    if sev == 3 {
+        log.error_i64("http_5xx", code)
+    } else if sev == 2 {
+        log.warn_i64("http_4xx", code)
+    } else if sev == 1 {
+        log.info_i64("http_ok", code)
+    } else {
+        log.debug_i64("http_info", code)
+    }
+    if should_alert(sev, 3) == 1 {
+        log.error_i64("alert_latency_ms", latency_ms)
+        return 1
+    }
+    if latency_ms > 250 {
+        log.warn_i64("slow_latency_ms", latency_ms)
+    }
+    return 0
+}
+
+log.clear()
+log.set_level(0)
+log.set_cmd_level(1)
+log.set_capture(1)
+log.set_json(1)
+alerts = handle_request(200, 18) + handle_request(404, 42) + handle_request(503, 410)
+log.info_i64("service_alerts", alerts)
+print("service logged={log.count()} alerts={alerts}")
+
+@tag("log")
+test "status classification and alert threshold" {
+    assert(classify_status(199) == 0)
+    assert(classify_status(200) == 1)
+    assert(classify_status(399) == 1)
+    assert(classify_status(400) == 2)
+    assert(classify_status(499) == 2)
+    assert(classify_status(500) == 3)
+    assert(should_alert(2, 3) == 0)
+    assert(should_alert(3, 3) == 1)
+    assert(should_alert(4, 3) == 1)
+}
+
+@tag("log")
+test "json capture counts and file dump" {
+    log.clear()
+    assert(log.set_level(0) == 0)
+    assert(log.set_cmd_level(4) == 0)
+    assert(log.set_capture(1) == 0)
+    assert(log.set_json(1) == 0)
+    assert(handle_request(101, 5) == 0)
+    assert(handle_request(200, 260) == 0)
+    assert(handle_request(429, 30) == 0)
+    assert(handle_request(502, 120) == 1)
+    assert(log.count() == 6)
+    assert(log.dropped() == 0)
+    p = "/tmp/strata_ex_log_service.jsonl"
+    fd = file_open(p, "w")
+    assert(fd >= 0)
+    log.dump(fd)
+    file_close(fd)
+    assert(file.can_read(p) == 1)
+    sys.unlink(sys.slice_ptr(p))
+}

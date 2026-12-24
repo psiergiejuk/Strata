@@ -8,7 +8,7 @@ For static zero-libc CLI binaries (`Termux` / `adb shell`), see [ANDROID.md](AND
 
 | File | Role |
 |---|---|
-| `examples/android_ui/elf_a64_pic.core` | Shared pure-STRATA AArch64 PIC assembler + ELF64 `ET_DYN` writer (SysV `.hash`, `.dynsym`, `.rela.dyn` `R_AARCH64_GLOB_DAT`, `.note.android.ident` API 24, `PT_GNU_STACK RW`, 64 KB `PT_LOAD` alignment, `DF_BIND_NOW`). |
+| `examples/android_ui/elf_a64_pic.core` | Shared pure-STRATA AArch64 PIC assembler + ELF64 `ET_DYN` writer (12-entry section header table incl. `.shstrtab` & `SHT_DYNAMIC == PT_DYNAMIC` for Android 7+ Bionic `linker64`, SysV `.hash`, `.dynsym`, `.rela.dyn` `R_AARCH64_GLOB_DAT`, `.note.android.ident` API 24, `PT_GNU_STACK RW`, 64 KB `PT_LOAD` alignment, `DF_BIND_NOW`). |
 | `examples/android_ui/native_bridge.core` | CPU zero-copy `ANativeWindow` backend → `build/libstrata_native.so` (`13` `libandroid.so` imports, zero `libc`). |
 | `examples/android_ui/native_vulkan.core` | Hardware Vulkan 1.1 + `AChoreographer` VSync + embedded SPIR-V 1.3 **instanced SSBO 2D batching** (`emit_ui_batch_vert`/`frag`, 6 alpha-blended SDF widgets in 1 draw call, 0 VBO, `TRIANGLE_STRIP`) → `build/libstrata_vulkan.so` (`libandroid.so` + `libvulkan.so`, zero `libc`). |
 | `examples/android_ui/build_app.sh` | Builds and verifies `.so` outputs with `readelf`, and optionally packages/signs 16 KB page-aligned APKs (`aapt2` + `zip -0` + `zipalign -P 16` + `apksigner`). |
