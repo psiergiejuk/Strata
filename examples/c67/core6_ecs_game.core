@@ -1,0 +1,101 @@
+//! Core 6 — Combined mini game/ECS combining all three class kinds in one program:
+//!   - `value class Vec2` (header-free math struct on a static buffer)
+//!   - `soa class Bullet` (columnar SoA projectile array)
+//!   - `class Player` (arena-allocated entity with deterministic `with` + `deinit`)
+//! Build & run via `build/strata-c67`:
+//!   ./build/strata-c67 examples/c67/core6_ecs_game.core -o /tmp/core6_ecs_game.c5.core
+//!   ./build/strata-core-level --max-core=5 /tmp/core6_ecs_game.c5.core
+//!   ./build/stratac /tmp/core6_ecs_game.c5.core /tmp/core6_ecs_game && /tmp/core6_ecs_game
+@core(6)
+import std.arena
+import std.sys
+
+var g_final_score: i64 = 0
+
+value class Vec2 {
+    x: i64
+    y: i64
+    fn init(self, x: i64, y: i64) {
+        self.x = x
+        self.y = y
+    }
+    fn move_by(self, dx: i64, dy: i64) {
+        self.x = self.x + dx
+        self.y = self.y + dy
+    }
+    fn manhattan(self) -> i64 {
+        return self.x + self.y
+    }
+}
+
+soa class Bullet {
+    px: i64
+    vx: i64
+    active: i64
+}
+
+class Player {
+    hp: i64
+    score: i64
+    fn init(self, hp: i64) {
+        self.hp = hp
+        self.score = 0
+    }
+    fn take_damage(self, dmg: i64) {
+        self.hp = self.hp - dmg
+        if self.hp < 0 { self.hp = 0 }
+    }
+    fn add_score(self, pts: i64) {
+        self.score = self.score + pts
+    }
+    fn get_hp(self) -> i64 {
+        return self.hp
+    }
+    fn get_score(self) -> i64 {
+        return self.score
+    }
+    deinit {
+        g_final_score = self.score
+    }
+}
+
+# 1. value class movement math (no arena, no header)
+buf pos_mem[32]
+pos: Vec2 = sys.slice_ptr(pos_mem[0..32])
+Vec2_init(pos, 2, 5)
+pos.move_by(4, 3)
+dist = pos.manhattan()
+
+# 2. soa class projectile tick (contiguous columnar layout)
+for i in 0..5 {
+    _ = Bullet_push(i * 10, i + 1, 1)
+}
+sum_px = 0
+for i in 0..5 {
+    nx = Bullet_get_px(i) + Bullet_get_vx(i) * 2
+    Bullet_set_px(i, nx)
+    if Bullet_get_active(i) == 1 {
+        sum_px = sum_px + nx
+    }
+}
+
+# 3. arena class player entity with RAII cleanup
+ar = arena.new(4096)
+hp_left = 0
+with hero = Player.new(ar, 100) {
+    hero.take_damage(35)
+    hero.add_score(sum_px + dist)
+    hp_left = hero.get_hp()
+}
+arena.destroy(ar)
+
+# dist = 6 + 8 = 14
+# bullets nx = 2, 14, 26, 38, 50 => sum_px = 130
+# score = 144, hp_left = 65
+print("core6_ecs_game dist={dist} sum_px={sum_px} score={g_final_score} hp={hp_left}")
+if dist != 14 { exit(40) }
+if sum_px != 130 { exit(41) }
+if g_final_score != 144 { exit(42) }
+if hp_left != 65 { exit(43) }
+if Bullet_count() != 5 { exit(44) }
+exit(0)
