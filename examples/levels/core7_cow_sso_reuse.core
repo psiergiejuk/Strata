@@ -1,0 +1,28 @@
+//! Core 7 — CoW snapshot isolation, SSO hashing, and Perceus slot reuse via slab ARC.
+@core(7)
+import std.arena
+import exp.core67.core7_mem
+import exp.core67.core7_extras
+
+ar = arena.new(4096)
+deinits_buf = arena.alloc(ar, 16)
+_ = __mem_st64(deinits_buf, 0)
+pool = core7_mem.pool_new(8, 256 * 8)
+v1 = core7_extras.cow_new(pool, 256)
+_ = __mem_st64(v1 + 5 * 8, 11)
+v2 = core7_extras.cow_clone(v1)
+v2 = core7_extras.cow_set(pool, v2, 5, 99)
+a = __mem_ld64(v1 + 5 * 8)
+b = __mem_ld64(v2 + 5 * 8)
+h1 = core7_extras.sso_hash_two_words(0x61626364, 0x65666768, 8)
+h2 = core7_extras.sso_hash_two_words(0x61626364, 0x65666768, 8)
+_ = core7_extras.cow_release(pool, v1)
+_ = core7_extras.cow_release(pool, v2)
+reused = core7_mem.rc_alloc(pool, 256)
+_ = core7_mem.rc_release(pool, reused, deinits_buf)
+deinits = __mem_ld64(deinits_buf)
+core7_mem.pool_destroy(pool)
+arena.destroy(ar)
+print("core7_cow={a},{b} sso_eq={h1 == h2} deinits={deinits}")
+if a != 11 or b != 99 or h1 != h2 or deinits != 1 { exit(1) }
+exit(0)

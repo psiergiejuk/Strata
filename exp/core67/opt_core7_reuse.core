@@ -1,0 +1,100 @@
+//! Optimized STRATA Core 7 (STRICTLY over Core 6):
+//! Slab mmap + inlined non-atomic Perceus reuse-in-place (`if rc == 1`, ~1-cycle L1 fast path!)
+//! + cold fallback to freelist. Zero libc, zero STW pauses, unified Core 6 deinit.
+import std.arena
+import std.time
+import exp.core67.core7_mem
+
+ar = arena.new(65536)
+pool = core7_mem.pool_new(2048, 32)
+cnt = 0
+cnt_ptr = arena.alloc(ar, 8)
+_ = __mem_st64(cnt_ptr, 0)
+
+state = 42
+total1 = 0
+obj = core7_mem.rc_alloc(pool, 0)
+t0 = time.monotonic_ns()
+i = 0
+loop i < 2000000 {
+    state = (state * 1103515245 + 12345) & 2147483647
+    tag = state % 3
+    a = (state % 97) + 1
+    b = ((state / 97) % 53) + 1
+
+    # Inlined Perceus check: unique rc == 1 reuses exact L1 slot without call/freelist!
+    if __mem_ld64(obj - 16) == 1 {
+        cnt = cnt + 1
+        _ = __mem_st64(obj - 8, tag)
+    } else {
+        _ = __mem_st64(obj - 16, __mem_ld64(obj - 16) - 1)
+        obj = core7_mem.rc_alloc(pool, tag)
+    }
+    _ = __mem_st64(obj, tag)
+    a2 = a * 2
+    b2 = b * 2
+    _ = __mem_st64(obj + 8, a2)
+    _ = __mem_st64(obj + 16, b2)
+
+    t = __mem_ld64(obj)
+    fa = __mem_ld64(obj + 8)
+    if t == 0 {
+        total1 = total1 + fa * __mem_ld64(obj + 16)
+    } else if t == 1 {
+        total1 = total1 + 3 * fa * fa
+    } else {
+        total1 = total1 + (fa * __mem_ld64(obj + 16)) / 2
+    }
+    i = i + 1
+}
+core7_mem.rc_release(pool, obj, cnt_ptr)
+cnt = cnt + __mem_ld64(cnt_ptr)
+t1 = time.monotonic_ns()
+
+objs = arena.alloc(ar, 1024 * 8)
+i = 0
+loop i < 1024 {
+    o = core7_mem.rc_alloc(pool, i % 3)
+    _ = __mem_st64(o, i % 3)
+    _ = __mem_st64(o + 8, (i % 97) + 1)
+    _ = __mem_st64(o + 16, (i % 53) + 1)
+    _ = __mem_st64(objs + i * 8, o)
+    i = i + 1
+}
+total2 = 0
+t2 = time.monotonic_ns()
+i = 0
+loop i < 1000000 {
+    state = (state * 1103515245 + 12345) & 2147483647
+    off = (i & 1023) * 8
+    old = __mem_ld64(objs + off)
+    t = __mem_ld64(old)
+    fa = __mem_ld64(old + 8)
+    if t == 0 {
+        total2 = total2 + fa * __mem_ld64(old + 16)
+    } else if t == 1 {
+        total2 = total2 + 3 * fa * fa
+    } else {
+        total2 = total2 + (fa * __mem_ld64(old + 16)) / 2
+    }
+    ntag = state % 3
+    if __mem_ld64(old - 16) == 1 {
+        cnt = cnt + 1
+        _ = __mem_st64(old - 8, ntag)
+        no = old
+    } else {
+        _ = __mem_st64(old - 16, __mem_ld64(old - 16) - 1)
+        no = core7_mem.rc_alloc(pool, ntag)
+    }
+    _ = __mem_st64(no, ntag)
+    _ = __mem_st64(no + 8, (state % 97) + 1)
+    _ = __mem_st64(no + 16, ((state / 97) % 53) + 1)
+    _ = __mem_st64(objs + off, no)
+    i = i + 1
+}
+t3 = time.monotonic_ns()
+core7_mem.pool_destroy(pool)
+arena.destroy(ar)
+d1 = (t1 - t0) / 100000
+d2 = (t3 - t2) / 100000
+print("OPT_C7R  oop={total1} ({d1}x0.1ms)  churn={total2} ({d2}x0.1ms)  deinits={cnt}")

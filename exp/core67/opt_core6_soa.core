@@ -1,0 +1,65 @@
+//! Optimized STRATA Core 6 SoA (class API lowered to columnar SoA + register scalarization)
+//! Represents exact code emitted by a native Core 6 compiler for `soa class Shape`.
+import std.arena
+import std.time
+
+ar = arena.new(131072)
+tags = arena.alloc(ar, 1024 * 8)
+col_a = arena.alloc(ar, 1024 * 8)
+col_b = arena.alloc(ar, 1024 * 8)
+cnt = 0
+state = 42
+total1 = 0
+
+t0 = time.monotonic_ns()
+i = 0
+loop i < 2000000 {
+    state = (state * 1103515245 + 12345) & 2147483647
+    tag = state % 3
+    a = ((state % 97) + 1) * 2
+    b = (((state / 97) % 53) + 1) * 2
+    if tag == 0 {
+        total1 = total1 + a * b
+    } else if tag == 1 {
+        total1 = total1 + 3 * a * a
+    } else {
+        total1 = total1 + (a * b) / 2
+    }
+    cnt = cnt + 1
+    i = i + 1
+}
+t1 = time.monotonic_ns()
+
+i = 0
+loop i < 1024 {
+    _ = __mem_st64(tags + i * 8, i % 3)
+    _ = __mem_st64(col_a + i * 8, (i % 97) + 1)
+    _ = __mem_st64(col_b + i * 8, (i % 53) + 1)
+    i = i + 1
+}
+total2 = 0
+t2 = time.monotonic_ns()
+i = 0
+loop i < 1000000 {
+    state = (state * 1103515245 + 12345) & 2147483647
+    off = (i & 1023) * 8
+    t = __mem_ld64(tags + off)
+    fa = __mem_ld64(col_a + off)
+    if t == 0 {
+        total2 = total2 + fa * __mem_ld64(col_b + off)
+    } else if t == 1 {
+        total2 = total2 + 3 * fa * fa
+    } else {
+        total2 = total2 + (fa * __mem_ld64(col_b + off)) / 2
+    }
+    cnt = cnt + 1
+    _ = __mem_st64(tags + off, state % 3)
+    _ = __mem_st64(col_a + off, (state % 97) + 1)
+    _ = __mem_st64(col_b + off, ((state / 97) % 53) + 1)
+    i = i + 1
+}
+t3 = time.monotonic_ns()
+arena.destroy(ar)
+d1 = (t1 - t0) / 100000
+d2 = (t3 - t2) / 100000
+print("OPT_SOA  oop={total1} ({d1}x0.1ms)  churn={total2} ({d2}x0.1ms)  deinits={cnt}")

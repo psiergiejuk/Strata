@@ -1,0 +1,21 @@
+//! Layer 7: top-level app combining Core 7 slab ARC + Core 6 -> 5 -> 4 -> 3 -> 2 onion.
+@core(7)
+import std.arena
+import oop_shape
+import exp.core67.core7_mem
+
+ar = arena.new(16384)
+deinits_buf = arena.alloc(ar, 16)
+_ = __mem_st64(deinits_buf, 0)
+rep = oop_shape.eval_report(ar, deinits_buf)
+pool = core7_mem.pool_new(4, 64)
+blk = core7_mem.rc_alloc(pool, 8)
+_ = __mem_st64(blk, rep)
+final_val = __mem_ld64(blk)
+_ = core7_mem.rc_release(pool, blk, deinits_buf)
+deinits = __mem_ld64(deinits_buf)
+core7_mem.pool_destroy(pool)
+arena.destroy(ar)
+print("onion_app_result={final_val} deinits={deinits}")
+if final_val != 36 or deinits != 2 { exit(1) }
+exit(0)

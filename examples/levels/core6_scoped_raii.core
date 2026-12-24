@@ -1,0 +1,31 @@
+//! Core 6 — Scoped RAII group on explicit arena: rewind verification + null-safe deinit hooks.
+@core(6)
+import std.arena
+import exp.core67.core6_oop
+
+ar = arena.new(65536)
+cnt = arena.alloc(ar, 16)
+_ = __mem_st64(cnt, 0)
+used0 = arena.used(ar)
+scene_sum = 0
+
+scope ar {
+    base = core6_oop.shape_new_on(ar, 0, 10, 4)
+    dome = core6_oop.shape_new_on(ar, 1, 3, 0)
+    roof = core6_oop.shape_new_on(ar, 2, 10, 6)
+    _ = core6_oop.shape_scale(base, 2)
+    scene_sum = core6_oop.shape_area(base) + core6_oop.shape_area(dome) + core6_oop.shape_area(roof)
+    _ = core6_oop.shape_deinit(roof, cnt)
+    _ = core6_oop.shape_deinit(dome, cnt)
+    _ = core6_oop.shape_deinit(base, cnt)
+}
+
+null_area = core6_oop.shape_area(0)
+null_deinit = core6_oop.shape_deinit(0, cnt)
+deinits = __mem_ld64(cnt)
+restored = 0
+if arena.used(ar) == used0 { restored = 1 }
+arena.destroy(ar)
+print("core6_raii sum={scene_sum} deinits={deinits} restored={restored} null={null_area},{null_deinit}")
+if scene_sum != 217 or deinits != 3 or restored != 1 or null_area != -1 or null_deinit != -1 { exit(1) }
+exit(0)

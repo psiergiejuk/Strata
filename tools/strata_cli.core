@@ -1301,6 +1301,7 @@ exec_bin = _resolve_tool("build/strata-exec", "bin/strata-exec")
 pack_bin = _resolve_tool("build/strata-pack", "bin/strata-pack")
 doc_bin = _resolve_tool("build/strata-doc", "bin/strata-doc")
 mutate_bin = _resolve_tool("build/strata-mutate", "bin/strata-mutate")
+core_level_bin = _resolve_tool("build/strata-core-level", "bin/strata-core-level")
 fetch_bin = _resolve_tool("build/strata-fetch", "bin/strata-fetch")
 pkg_bin = _resolve_tool("build/strata-pkg", "bin/strata-pkg")
 debug_bin = _resolve_tool("build/strata-debug", "bin/strata-debug")
@@ -1340,7 +1341,7 @@ if argc == 2 {
     }
     if strata_common.str_eq(cmd, "features") == 1 {
         _puts(1, "{\n  \"schema_version\": \"1.0\",\n  \"language\": \"STRATA\",\n  \"version\": \"0.9.0\",\n  \"target\": \"linux-x86_64\",\n  \"targets\": [\n    \"linux-x86_64\",\n    \"windows-x86_64\",\n    \"universal-x86_64\",\n    \"linux-arm64\",\n    \"android-arm64\",\n    \"esp32-c3\",\n    \"all\"\n  ],\n  \"profiles\": [\n    \"debug\",\n    \"release\",\n    \"hardened\"\n  ],\n  \"abi\": \"internal-gpr-with-rax-rdx-fat-return\",\n")
-        _puts(1, "  \"commands\": [\n    \"check\",\n    \"verify\",\n    \"build\",\n    \"run\",\n    \"test\",\n    \"mutate\",\n    \"bench\",\n    \"xray\",\n    \"ir\",\n    \"doc\",\n    \"debug\",\n    \"new\",\n    \"clean\",\n    \"fetch\",\n    \"sync\",\n    \"update\",\n    \"add\",\n    \"remove\",\n    \"list\",\n    \"tree\",\n    \"cache\",\n    \"search\",\n    \"pkg\",\n    \"features\",\n    \"sign\",\n    \"verify-sig\",\n    \"inspect\",\n    \"exec\",\n    \"repl\",\n    \"log\",\n    \"dev\"\n  ],\n")
+        _puts(1, "  \"commands\": [\n    \"check\",\n    \"verify\",\n    \"build\",\n    \"run\",\n    \"test\",\n    \"mutate\",\n    \"core-level\",\n    \"bench\",\n    \"xray\",\n    \"ir\",\n    \"doc\",\n    \"debug\",\n    \"new\",\n    \"clean\",\n    \"fetch\",\n    \"sync\",\n    \"update\",\n    \"add\",\n    \"remove\",\n    \"list\",\n    \"tree\",\n    \"cache\",\n    \"search\",\n    \"pkg\",\n    \"features\",\n    \"sign\",\n    \"verify-sig\",\n    \"inspect\",\n    \"exec\",\n    \"repl\",\n    \"log\",\n    \"dev\"\n  ],\n")
         _puts(1, "  \"features\": {\n    \"layers_core4_to_core0\": true,\n    \"zero_libc_elf64\": true,\n    \"windows_pe64_cross_compile\": true,\n    \"universal_suef_v1\": true,\n    \"ui_toolkit\": true,\n    \"native_wayland_gui\": true,\n    \"native_win32_gui\": true,\n    \"os_threads\": true,\n    \"hardware_atomics\": true,\n    \"shared_memory_ipc\": true,\n    \"subprocess_run\": true,\n    \"mutation_testing\": true,\n    \"wx_elf64\": true,\n    \"self_hosted_stage2\": true,\n")
         _puts(1, "    \"struct_sroa\": true,\n    \"enums\": true,\n    \"result_type\": true,\n    \"try_operator\": true,\n    \"must_use_result\": true,\n    \"debug_error_return_trace\": true,\n    \"xray_error_flow\": true,\n    \"table_soa\": true,\n    \"table_aos\": true,\n    \"simd_avx2\": true,\n    \"soa_min_max\": true,\n    \"soa_fusion\": true,\n    \"slices_u8\": true,\n    \"defer\": true,\n    \"string_interpolation\": true,\n")
         _puts(1, "    \"effect_no_alloc\": true,\n    \"effect_no_io\": true,\n    \"effect_no_syscall\": true,\n    \"effect_pure\": true,\n    \"compile_time_tests_and_mocks\": true,\n    \"doc_comments_and_doctests\": true,\n    \"inline_core1_asm\": true,\n    \"generics\": false,\n    \"option_type\": true,\n    \"project_manifest_toml\": true,\n    \"package_dependencies_toml\": true,\n    \"target_conditional_compilation\": true,\n    \"extern_dll_imports\": true,\n")
@@ -3214,18 +3215,15 @@ if strata_common.str_eq(cmd, "mutate") == 1 and sys.access(mutate_bin, 1) == 0 a
 
 # 0e) fetch -> native build/strata-fetch (path + git deps, zero Python fallback)
 if strata_common.str_eq(cmd, "fetch") == 1 and sys.access(fetch_bin, 1) == 0 {
-    _align8_pool()
-    avf = _pool_cur()
-    _wr_u64_pool(fetch_bin)
-    f_i = 2
-    loop f_i < argc {
-        fp = rd_u64(argv_ptr + f_i * 8)
-        if _cstr_eq(fp, "--native") == 0 { _wr_u64_pool(fp) }
-        f_i += 1
-    }
-    _wr_u64_pool(0)
-    frc = _spawn_argv(fetch_bin, avf, envp_ptr)
-    exit(frc)
+    _align8_pool(); avf = _pool_cur(); _wr_u64_pool(fetch_bin)
+    f_i = 2; loop f_i < argc { fp = rd_u64(argv_ptr + f_i * 8); if _cstr_eq(fp, "--native") == 0 { _wr_u64_pool(fp) }; f_i += 1 }
+    _wr_u64_pool(0); frc = _spawn_argv(fetch_bin, avf, envp_ptr); exit(frc)
+}
+# 0e2) core-level -> native build/strata-core-level (Core 0..7 onion enforcer)
+if strata_common.str_eq(cmd, "core-level") == 1 and sys.access(core_level_bin, 1) == 0 {
+    _align8_pool(); avc = _pool_cur(); _wr_u64_pool(core_level_bin)
+    c_i = 2; loop c_i < argc { _wr_u64_pool(rd_u64(argv_ptr + c_i * 8)); c_i += 1 }
+    _wr_u64_pool(0); sys.execve(core_level_bin, avc, envp_ptr); exit(127)
 }
 
 # 0f) sync / update / add / remove / list / tree / cache / search / pkg -> native build/strata-pkg

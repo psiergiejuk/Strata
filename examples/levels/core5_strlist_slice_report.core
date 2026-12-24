@@ -1,0 +1,40 @@
+//! Core 5 — Nested scope rewind, StrList, StrBuf, zero-copy slice(), and for..in report.
+@core(5)
+import std.arena
+import std.strbuf
+import std.strlist
+
+ar = arena.new(32768)
+outer0 = arena.used(ar)
+found_idx = -1
+total_bytes = 0
+inner_restored = 0
+
+scope ar {
+    tags = strlist.make(ar, 8, 256)
+    strlist.push(tags, "net")
+    strlist.push(tags, "gpu")
+    strlist.push(tags, "io")
+    strlist.push(tags, "fs")
+    found_idx = strlist.find(tags, "io")
+
+    inner0 = arena.used(ar)
+    scope ar {
+        sb = strbuf.from_arena(ar, 128)
+        for i in 0..strlist.count(tags) {
+            tok = strlist.get(tags, i)
+            strbuf.push_str(sb, tok)
+            strbuf.push_byte(sb, 44)
+        }
+        view = strbuf.slice(sb)
+        total_bytes = view.len
+    }
+    if arena.used(ar) == inner0 { inner_restored = 1 }
+}
+
+outer_restored = 0
+if arena.used(ar) == outer0 { outer_restored = 1 }
+arena.destroy(ar)
+print("core5_strlist idx={found_idx} bytes={total_bytes} inner={inner_restored} outer={outer_restored}")
+if found_idx != 2 or total_bytes != 14 or inner_restored != 1 or outer_restored != 1 { exit(1) }
+exit(0)

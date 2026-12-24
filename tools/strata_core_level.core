@@ -1,0 +1,797 @@
+//! STRATA Core 0..7 Layer Classifier & Onion Enforcer (`build/strata-core-level`)
+//! Pure STRATA, zero libc, zero Python, `@no_alloc` (static BSS buffers only).
+//!
+//! Usage:
+//!   strata-core-level [--max-core=N] [--explain-core] [--json] [--check-imports]
+//!                     [--no-toml] [-I <dir>] <file.core>
+//!
+//! Exit codes:
+//!   0  OK (all caps and strict onion rules satisfied)
+//!   1  Layer violation, malformed/conflicting @core(N), onion import violation,
+//!      buffer/scan limit exceeded, invalid strata.toml core value, or non-goal
+//!   2  Usage error or unreadable input file
+
+import std.atomic
+import std.string
+import std.sys
+import strata_common
+import strata_core_level_rules
+import strata_core_level_patterns
+
+buf _src[262144]
+buf _toml[16384]
+buf _path_z[4096]
+buf _dir_buf[4096]
+buf _imp_path[4096]
+buf _inc_dirs[16384]
+buf _dep_stack[65536]
+buf _dep_line_buf[4096]
+buf _line_buf[4096]
+buf _feat_buf[65536]
+buf _viol_buf[65536]
+buf _imp_log[32768]
+buf _q_buf[65536]
+buf _vis_buf[65536]
+
+var g_src_len, g_file_cap, g_eff_core, g_feat_cnt, g_viol_cnt: i64
+var g_feat_pos, g_viol_pos, g_imp_log_pos, g_imp_cnt: i64
+var g_has_non_goal, g_bad_core_attr, g_feat_overflow: i64
+var g_brace_depth, g_dir_len, g_dep_trunc, g_dep_q_overflow: i64
+var g_cli_cap, g_toml_cap, g_explain, g_json, g_check_imports, g_no_toml: i64
+var g_inc_cnt, g_inc_pos, g_q_head, g_q_tail, g_q_pos, g_vis_cnt, g_vis_pos: i64
+
+table feats[256] {
+    layer: i64
+    line: i64
+    msg_off: i64
+    msg_len: i64
+}
+table layer_seen[8] {
+    seen: i64
+    line: i64
+    has_viol: i64
+}
+table viols[256] {
+    code: i64
+    line: i64
+    req_layer: i64
+    cap_layer: i64
+    msg_off: i64
+    msg_len: i64
+}
+table imps[128] {
+    line: i64
+    dep_layer: i64
+    ok: i64
+    name_off: i64
+    name_len: i64
+}
+table inc_tbl[16] {
+    off: i64
+    len: i64
+}
+table q_tbl[64] {
+    off: i64
+    len: i64
+}
+table vis_tbl[128] {
+    off: i64
+    len: i64
+}
+
+# --- Buffer base accessors ---
+
+@no_alloc
+fn _src_base() -> i64 { return sys.slice_ptr(_src[0..262144]) }
+@no_alloc
+fn _feat_base() -> i64 { return sys.slice_ptr(_feat_buf[0..65536]) }
+@no_alloc
+fn _viol_base() -> i64 { return sys.slice_ptr(_viol_buf[0..65536]) }
+@no_alloc
+fn _imp_base() -> i64 { return sys.slice_ptr(_imp_log[0..32768]) }
+@no_alloc
+fn _line_base() -> i64 { return sys.slice_ptr(_line_buf[0..4096]) }
+@no_alloc
+fn _dep_line_base() -> i64 { return sys.slice_ptr(_dep_line_buf[0..4096]) }
+@no_alloc
+fn _dep_base() -> i64 { return sys.slice_ptr(_dep_stack[0..65536]) }
+@no_alloc
+fn _q_base() -> i64 { return sys.slice_ptr(_q_buf[0..65536]) }
+
+# --- Recording features, violations, and imports ---
+
+@no_alloc
+fn _add_feat(layer: i64, line: i64, msg: []u8) {
+    if layer > g_eff_core { g_eff_core = layer }
+    if layer >= 0 and layer <= 7 and layer_seen.seen[layer] == 0 {
+        layer_seen.seen[layer] = 1
+        layer_seen.line[layer] = line
+    }
+    idx = g_feat_cnt
+    if idx >= 256 { g_feat_overflow = 1; return }
+    off = g_feat_pos
+    if off + msg.len > 65500 { g_feat_overflow = 1; return }
+    for i in 0..msg.len { _feat_buf[off + i] = msg[i] }
+    feats.layer[idx] = layer
+    feats.line[idx] = line
+    feats.msg_off[idx] = off
+    feats.msg_len[idx] = msg.len
+    g_feat_pos = off + msg.len
+    g_feat_cnt = idx + 1
+}
+
+@no_alloc
+fn _add_viol(code: i64, line: i64, req_layer: i64, cap_layer: i64, msg: []u8) {
+    idx = g_viol_cnt
+    if idx >= 256 { return }
+    off = g_viol_pos
+    if off + msg.len > 65500 { return }
+    for i in 0..msg.len { _viol_buf[off + i] = msg[i] }
+    viols.code[idx] = code
+    viols.line[idx] = line
+    viols.req_layer[idx] = req_layer
+    viols.cap_layer[idx] = cap_layer
+    viols.msg_off[idx] = off
+    viols.msg_len[idx] = msg.len
+    g_viol_pos = off + msg.len
+    g_viol_cnt = idx + 1
+}
+
+@no_alloc
+fn _add_viol_span(code: i64, line: i64, req_layer: i64, cap_layer: i64, src_ptr: i64, src_len: i64) {
+    idx = g_viol_cnt
+    if idx >= 256 { return }
+    off = g_viol_pos
+    n = src_len
+    if off + n > 65500 { n = 65500 - off }
+    if n <= 0 { return }
+    for i in 0..n { _viol_buf[off + i] = strata_common.rd_u8(src_ptr + i) }
+    viols.code[idx] = code
+    viols.line[idx] = line
+    viols.req_layer[idx] = req_layer
+    viols.cap_layer[idx] = cap_layer
+    viols.msg_off[idx] = off
+    viols.msg_len[idx] = n
+    g_viol_pos = off + n
+    g_viol_cnt = idx + 1
+}
+
+@no_alloc
+fn _add_imp_rec(line: i64, dep_layer: i64, ok: i64, name_ptr: i64, name_len: i64) {
+    idx = g_imp_cnt
+    if idx >= 128 { return }
+    off = g_imp_log_pos
+    if off + name_len > 32700 { return }
+    for i in 0..name_len { _imp_log[off + i] = strata_common.rd_u8(name_ptr + i) }
+    imps.line[idx] = line
+    imps.dep_layer[idx] = dep_layer
+    imps.ok[idx] = ok
+    imps.name_off[idx] = off
+    imps.name_len[idx] = name_len
+    g_imp_log_pos = off + name_len
+    g_imp_cnt = idx + 1
+}
+
+@no_alloc
+fn _rec_feat(layer: i64, line: i64, record: i64, msg: []u8) {
+    if record == 1 { _add_feat(layer, line, msg) } else if layer > g_eff_core { g_eff_core = layer }
+}
+
+# --- Parse @core(N) directive (rejects trailing tokens on the same line) ---
+
+@no_alloc
+fn _parse_core_attr(base: i64, a: i64, b: i64, line: i64, record: i64) -> i64 {
+    if strata_core_level_patterns.has_lit_at(base, b, a, "@core(") == 0 { return a }
+    p = a + 6
+    loop p < b and strata_core_level_rules.is_hspace(strata_common.rd_u8(base + p)) == 1 { p += 1 }
+    if p >= b {
+        if record == 1 {
+            g_bad_core_attr = 1
+            _add_viol(6000, line, 0, -1, "malformed @core(...) attribute (expected single digit 0..7)")
+        }
+        return b
+    }
+    lvl = strata_core_level_rules.parse_core_digit(strata_common.rd_u8(base + p))
+    if lvl < 0 {
+        if record == 1 {
+            g_bad_core_attr = 1
+            _add_viol(6000, line, 0, -1, "invalid @core(N) value (expected 0..7)")
+        }
+        return b
+    }
+    p += 1
+    loop p < b and strata_core_level_rules.is_hspace(strata_common.rd_u8(base + p)) == 1 { p += 1 }
+    if p >= b or strata_common.rd_u8(base + p) != 41 {
+        if record == 1 {
+            g_bad_core_attr = 1
+            _add_viol(6000, line, 0, -1, "invalid @core(N) syntax (expected single digit 0..7 and ')')")
+        }
+        return b
+    }
+    if strata_core_level_rules.dup_core_conflict(g_file_cap, lvl) == 1 {
+        if record == 1 {
+            g_bad_core_attr = 1
+            _add_viol(6000, line, lvl, g_file_cap, "conflicting duplicate @core(N) declaration in file")
+        }
+    } else {
+        g_file_cap = lvl
+    }
+    rest = strata_core_level_patterns.trim_start(base, p + 1, b)
+    if rest < b {
+        if record == 1 {
+            g_bad_core_attr = 1
+            _add_viol(6000, line, lvl, g_file_cap, "unexpected trailing token after @core(N) (put directive on its own line)")
+        }
+        return rest
+    }
+    return b
+}
+
+# --- Classify one semicolon-delimited statement segment ---
+
+@no_alloc
+fn _classify_seg(base: i64, a_in: i64, b: i64, line: i64, record: i64) {
+    a = strata_core_level_patterns.trim_start(base, a_in, b)
+    if a >= b { return }
+    if strata_core_level_patterns.has_lit_at(base, b, a, "@core(") == 1 {
+        next_a = _parse_core_attr(base, a, b, line, record)
+        if next_a >= b { return }
+        a = next_a
+    }
+    sub = base + a
+    sn = b - a
+
+    # Non-goals (forbidden at all layers)
+    if strata_core_level_patterns.has_try_block(sub, sn) == 1 or strata_core_level_patterns.contains_word(sub, sn, "catch") == 1 {
+        g_has_non_goal = 1
+        if record == 1 { _add_viol(6900, line, 8, -1, "non-goal syntax: exceptions (try/catch) are forbidden in STRATA") }
+    }
+    if strata_core_level_patterns.contains_word(sub, sn, "extends") == 1 {
+        g_has_non_goal = 1
+        if record == 1 { _add_viol(6900, line, 8, -1, "non-goal syntax: class inheritance (extends) is forbidden in STRATA") }
+    }
+    if strata_core_level_patterns.has_eval_call_not_def(sub, sn) == 1 {
+        g_has_non_goal = 1
+        if record == 1 { _add_viol(6900, line, 8, -1, "non-goal syntax: runtime eval() is forbidden in STRATA") }
+    }
+
+    # Core 1
+    if strata_core_level_patterns.has_word_at(sub, sn, 0, "core1") == 1 or strata_core_level_patterns.contains_lit(sub, sn, "clobbers(") == 1 or strata_core_level_patterns.contains_lit(sub, sn, "@arch(") == 1 {
+        _rec_feat(1, line, record, "core1 asm / clobbers / @arch")
+    } else if strata_core_level_patterns.contains_lit(sub, sn, "__mem_ld") == 1 or strata_core_level_patterns.contains_lit(sub, sn, "__mem_st") == 1 or strata_core_level_patterns.contains_lit(sub, sn, "__syscall") == 1 {
+        _rec_feat(1, line, record, "core1 raw memory/syscall intrinsic")
+    }
+
+    # Core 2
+    is_core1_decl = strata_core_level_patterns.has_word_at(sub, sn, 0, "core1")
+    has_c2_fn = 0
+    if is_core1_decl == 0 and strata_core_level_patterns.contains_word(sub, sn, "fn") == 1 { has_c2_fn = 1 }
+    if has_c2_fn == 1 or strata_core_level_patterns.has_print_call(sub, sn) == 1 or strata_core_level_patterns.has_word_at(sub, sn, 0, "var") == 1 or strata_core_level_patterns.has_word_at(sub, sn, 0, "const") == 1 or strata_core_level_patterns.has_word_at(sub, sn, 0, "struct") == 1 or strata_core_level_patterns.has_word_at(sub, sn, 0, "enum") == 1 or strata_core_level_patterns.has_word_at(sub, sn, 0, "table") == 1 or strata_core_level_patterns.has_word_at(sub, sn, 0, "buf") == 1 or strata_core_level_patterns.has_word_at(sub, sn, 0, "type") == 1 or strata_core_level_patterns.has_word_at(sub, sn, 0, "loop") == 1 or strata_core_level_patterns.has_word_at(sub, sn, 0, "while") == 1 or strata_core_level_patterns.has_word_at(sub, sn, 0, "if") == 1 or strata_core_level_patterns.has_word_at(sub, sn, 0, "match") == 1 {
+        _rec_feat(2, line, record, "core2 portable imperative syntax")
+    }
+
+    # Core 3
+    if strata_core_level_patterns.contains_lit(sub, sn, "@pure") == 1 or strata_core_level_patterns.contains_lit(sub, sn, "@no_alloc") == 1 or strata_core_level_patterns.contains_lit(sub, sn, "@no_io") == 1 or strata_core_level_patterns.contains_lit(sub, sn, "@no_syscall") == 1 or strata_core_level_patterns.contains_lit(sub, sn, "@must_close") == 1 or strata_core_level_patterns.contains_lit(sub, sn, "@target(") == 1 or strata_core_level_patterns.contains_lit(sub, sn, "@mutate(") == 1 or strata_core_level_patterns.has_word_at(sub, sn, 0, "defer") == 1 or strata_core_level_patterns.has_word_at(sub, sn, 0, "test") == 1 or strata_core_level_patterns.contains_lit(sub, sn, "assert(") == 1 or strata_core_level_patterns.contains_lit(sub, sn, "with mock") == 1 or strata_core_level_patterns.has_word_at(sub, sn, 0, "fuzz") == 1 {
+        _rec_feat(3, line, record, "core3 contract / effect / defer / test")
+    }
+
+    # Core 4
+    if strata_core_level_patterns.has_core4_coll_use(sub, sn) == 1 {
+        _rec_feat(4, line, record, "core4 arena / collections / Result-Option")
+    }
+
+    # Core 5
+    if strata_core_level_patterns.has_word_at(sub, sn, 0, "scope") == 1 { _rec_feat(5, line, record, "core5 scope rewind block") }
+    if strata_core_level_patterns.has_word_at(sub, sn, 0, "for") == 1 and strata_core_level_patterns.contains_word(sub, sn, "in") == 1 { _rec_feat(5, line, record, "core5 for..in iterator") }
+    if strata_core_level_patterns.contains_lit(sub, sn, "slice(") == 1 or strata_core_level_patterns.contains_lit(sub, sn, "slice_from_raw") == 1 { _rec_feat(5, line, record, "core5 zero-copy slice view") }
+    if strata_core_level_patterns.detect_ufcs_def(base, a, b) == 1 { _rec_feat(5, line, record, "core5 static UFCS method (Type.method)") }
+    if g_brace_depth == 0 and strata_core_level_patterns.has_standalone_try_q(base, a, b) == 1 { _rec_feat(5, line, record, "core5 top-level '?' propagation") }
+
+    # Core 6
+    if strata_core_level_patterns.contains_word(sub, sn, "class") == 1 or strata_core_level_patterns.contains_lit(sub, sn, "value class") == 1 or strata_core_level_patterns.contains_lit(sub, sn, "soa class") == 1 { _rec_feat(6, line, record, "core6 class / value class / soa class") }
+    if strata_core_level_patterns.has_word_at(sub, sn, 0, "interface") == 1 or strata_core_level_patterns.contains_word(sub, sn, "dyn") == 1 or strata_core_level_patterns.contains_word(sub, sn, "deinit") == 1 { _rec_feat(6, line, record, "core6 interface / dyn dispatch / deinit") }
+    if strata_core_level_patterns.contains_lit(sub, sn, "arena.alloc_local") == 1 or strata_core_level_patterns.contains_lit(sub, sn, "pub(get)") == 1 or strata_core_level_patterns.contains_lit(sub, sn, "@derive") == 1 { _rec_feat(6, line, record, "core6 alloc_local / pub(get) / @derive") }
+    if strata_core_level_patterns.contains_lit(sub, sn, "?.") == 1 or strata_core_level_patterns.contains_lit(sub, sn, "??") == 1 or strata_core_level_patterns.is_kw_decl(sub, sn, "val") == 1 { _rec_feat(6, line, record, "core6 nullable ?. / ?? or val binding") }
+    if strata_core_level_patterns.is_kw_decl(sub, sn, "with") == 1 and strata_core_level_patterns.contains_lit(sub, sn, "with mock") == 0 { _rec_feat(6, line, record, "core6 with resource scope") }
+    if strata_core_level_patterns.contains_lit(sub, sn, "core6_oop") == 1 { _rec_feat(6, line, record, "core6 OOP prototype (exp.core67.core6_oop)") }
+
+    # Core 7
+    if strata_core_level_patterns.contains_word(sub, sn, "weak") == 1 or strata_core_level_patterns.contains_lit(sub, sn, "@shared") == 1 or strata_core_level_patterns.contains_lit(sub, sn, "@cyclic") == 1 or strata_core_level_patterns.contains_word(sub, sn, "borrow") == 1 or strata_core_level_patterns.contains_lit(sub, sn, "@no_rc") == 1 or strata_core_level_patterns.contains_lit(sub, sn, "@no_heap") == 1 { _rec_feat(7, line, record, "core7 ARC qualifier (weak/@shared/@cyclic/borrow/@no_rc)") }
+    if strata_core_level_patterns.contains_lit(sub, sn, "core7_mem") == 1 or strata_core_level_patterns.contains_lit(sub, sn, "core7_extras") == 1 or strata_core_level_patterns.contains_lit(sub, sn, "rc_alloc") == 1 or strata_core_level_patterns.contains_lit(sub, sn, "rc_reuse_or_alloc") == 1 { _rec_feat(7, line, record, "core7 ARC slab runtime / Perceus reuse") }
+    if strata_core_level_patterns.contains_lit(sub, sn, "cow_new") == 1 or strata_core_level_patterns.contains_lit(sub, sn, "cow_clone") == 1 or strata_core_level_patterns.contains_lit(sub, sn, "cow_set") == 1 or strata_core_level_patterns.contains_lit(sub, sn, "sso_hash") == 1 { _rec_feat(7, line, record, "core7 CoW / SSO primitive") }
+    if strata_core_level_patterns.contains_lit(sub, sn, ".filter(") == 1 or strata_core_level_patterns.contains_lit(sub, sn, ".map(") == 1 or strata_core_level_patterns.contains_lit(sub, sn, ".reduce(") == 1 or strata_core_level_patterns.contains_lit(sub, sn, ").sum(") == 1 { _rec_feat(7, line, record, "core7 fused iterator pipeline") }
+}
+
+@no_alloc
+fn _update_braces(base: i64, a: i64, b: i64) {
+    i = a
+    loop i < b {
+        g_brace_depth = strata_core_level_rules.next_brace_depth(g_brace_depth, strata_common.rd_u8(base + i))
+        i += 1
+    }
+}
+
+# --- File reading (returns -2 on truncation), TOML & import BFS ---
+
+@no_alloc
+fn _read_file_into(path_ptr: i64, path_len: i64, dst_ptr: i64, max_len: i64) -> i64 {
+    if path_len <= 0 or path_len >= 4095 { return -1 }
+    for i in 0..path_len { _path_z[i] = strata_common.rd_u8(path_ptr + i) }
+    _path_z[path_len] = 0
+    fd = sys.open(sys.slice_ptr(_path_z[0..4096]), 0, 0)
+    if fd < 0 { return -1 }
+    total = 0
+    loop total < max_len {
+        r = sys.read(fd, dst_ptr + total, max_len - total)
+        if r <= 0 { break }
+        total += r
+    }
+    if total == max_len {
+        pr = sys.read(fd, sys.slice_ptr(_path_z[0..4096]), 1)
+        if pr > 0 { sys.close(fd); return -2 }
+    }
+    sys.close(fd)
+    return total
+}
+
+@no_alloc
+fn _extract_dir(path_ptr: i64, path_len: i64) -> i64 {
+    last = -1
+    for i in 0..path_len {
+        if strata_common.rd_u8(path_ptr + i) == 47 { last = i }
+    }
+    if last < 0 { _dir_buf[0] = 46; return 1 }
+    if last == 0 { _dir_buf[0] = 47; return 1 }
+    n = last
+    if n > 4000 { n = 4000 }
+    for i in 0..n { _dir_buf[i] = strata_common.rd_u8(path_ptr + i) }
+    return n
+}
+
+@no_alloc
+fn _load_toml_core(dir_len: i64) -> i64 {
+    suf = "strata.toml"
+    if dir_len + 1 + suf.len >= 4095 { return -1 }
+    for i in 0..dir_len { _path_z[i] = _dir_buf[i] }
+    _path_z[dir_len] = 47
+    for i in 0..suf.len { _path_z[dir_len + 1 + i] = suf[i] }
+    tb = _toml[0..16384]
+    n = _read_file_into(sys.slice_ptr(_path_z[0..4096]), dir_len + 1 + suf.len, sys.slice_ptr(tb), 16380)
+    if n == -2 { return -3 }
+    if n <= 0 { return -1 }
+    sec_id = 1
+    best = -1
+    pos = 0
+    tbase = sys.slice_ptr(tb)
+    loop pos < n {
+        le = pos
+        loop le < n and _toml[le] != 10 { le += 1 }
+        a = pos
+        loop a < le and strata_core_level_rules.is_hspace(_toml[a]) == 1 { a += 1 }
+        if a < le and _toml[a] == 91 {
+            sec_id = 0
+            if strata_core_level_patterns.has_lit_at(tbase, le, a, "[project]") == 1 { sec_id = 1 }
+            else if strata_core_level_patterns.has_lit_at(tbase, le, a, "[build]") == 1 { sec_id = 2 }
+        } else if strata_core_level_rules.is_toml_sec_allowed(sec_id) == 1 and a < le and _toml[a] != 35 {
+            if strata_core_level_patterns.has_word_at(tbase, le, a, "core") == 1 {
+                p = a + 4
+                loop p < le and strata_core_level_rules.is_hspace(_toml[p]) == 1 { p += 1 }
+                if p < le and _toml[p] == 61 {
+                    p += 1
+                    loop p < le and strata_core_level_rules.is_hspace(_toml[p]) == 1 { p += 1 }
+                    ve = p
+                    loop ve < le and _toml[ve] != 35 and strata_core_level_rules.is_trail_ws(_toml[ve]) == 0 { ve += 1 }
+                    if ve - p != 1 { return -3 }
+                    lvl = strata_core_level_rules.parse_core_digit(_toml[p])
+                    if lvl < 0 { return -3 }
+                    if best < 0 or lvl < best { best = lvl }
+                }
+            }
+        }
+        pos = le + 1
+    }
+    return best
+}
+
+@no_alloc
+fn _build_imp_path(prefix_ptr: i64, prefix_len: i64, mod_ptr: i64, mod_len: i64) -> i64 {
+    k = 0
+    if prefix_len > 0 {
+        if prefix_len + 1 >= 4095 { return -1 }
+        for i in 0..prefix_len { _imp_path[k] = strata_common.rd_u8(prefix_ptr + i); k += 1 }
+        _imp_path[k] = 47; k += 1
+    }
+    if k + mod_len + 6 >= 4095 { return -1 }
+    for i in 0..mod_len {
+        c = strata_common.rd_u8(mod_ptr + i)
+        if c == 46 { c = 47 }
+        _imp_path[k] = c; k += 1
+    }
+    ext = ".core"
+    for i in 0..ext.len { _imp_path[k] = ext[i]; k += 1 }
+    _imp_path[k] = 0
+    return k
+}
+
+@no_alloc
+fn _resolve_dep_path(dir_len: i64, mod_ptr: i64, mod_len: i64) -> i64 {
+    ip_b = sys.slice_ptr(_imp_path[0..4096])
+    k = _build_imp_path(sys.slice_ptr(_dir_buf[0..4096]), dir_len, mod_ptr, mod_len)
+    if k > 0 { fd = sys.open(ip_b, 0, 0); if fd >= 0 { sys.close(fd); return k } }
+    k = _build_imp_path(0, 0, mod_ptr, mod_len)
+    if k > 0 { fd = sys.open(ip_b, 0, 0); if fd >= 0 { sys.close(fd); return k } }
+    inc_b = sys.slice_ptr(_inc_dirs[0..16384])
+    for d in 0..g_inc_cnt {
+        k = _build_imp_path(inc_b + inc_tbl.off[d], inc_tbl.len[d], mod_ptr, mod_len)
+        if k > 0 { fd = sys.open(ip_b, 0, 0); if fd >= 0 { sys.close(fd); return k } }
+    }
+    return -1
+}
+
+@no_alloc
+fn _vis_has(ptr: i64, len: i64) -> i64 {
+    for i in 0..g_vis_cnt {
+        if vis_tbl.len[i] == len {
+            off = vis_tbl.off[i]
+            same = 1
+            for j in 0..len {
+                if _vis_buf[off + j] != strata_common.rd_u8(ptr + j) { same = 0; break }
+            }
+            if same == 1 { return 1 }
+        }
+    }
+    return 0
+}
+
+@no_alloc
+fn _q_push(ptr: i64, len: i64) {
+    if len <= 0 or _vis_has(ptr, len) == 1 { return }
+    if g_vis_cnt >= 128 or g_vis_pos + len > 65500 { g_dep_q_overflow = 1; return }
+    if g_q_tail >= 64 or g_q_pos + len > 65500 { g_dep_q_overflow = 1; return }
+    for i in 0..len {
+        b = strata_common.rd_u8(ptr + i)
+        _vis_buf[g_vis_pos + i] = b
+        _q_buf[g_q_pos + i] = b
+    }
+    vis_tbl.off[g_vis_cnt] = g_vis_pos; vis_tbl.len[g_vis_cnt] = len
+    g_vis_pos += len; g_vis_cnt += 1
+    q_tbl.off[g_q_tail] = g_q_pos; q_tbl.len[g_q_tail] = len
+    g_q_pos += len; g_q_tail += 1
+}
+
+@no_alloc
+fn _process_line_segments(base: i64, out_n: i64, line: i64, record: i64, dir_len: i64, enqueue_deps: i64) {
+    seg_s = 0
+    loop seg_s < out_n {
+        seg_e = seg_s
+        loop seg_e < out_n and strata_common.rd_u8(base + seg_e) != 59 { seg_e += 1 }
+        sa = strata_core_level_patterns.trim_start(base, seg_s, seg_e)
+        sb = strata_core_level_patterns.trim_end(base, sa, seg_e)
+        if sa < sb {
+            if enqueue_deps == 1 {
+                pk = strata_core_level_patterns.extract_import_mod(base, sa, sb)
+                if pk != 0 {
+                    ms = pk >> 16
+                    mlen = pk & 65535
+                    if record == 1 and strata_core_level_patterns.has_lit_at(base, sb, ms, "std.arena") == 1 {
+                        _add_feat(4, line, "import std.arena (Core 4 arena allocator)")
+                    }
+                    if g_check_imports == 1 {
+                        ip_len = _resolve_dep_path(dir_len, base + ms, mlen)
+                        if ip_len > 0 {
+                            ip_ptr = sys.slice_ptr(_imp_path[0..4096])
+                            if record == 1 {
+                                dep_l = _scan_dep_bfs(ip_ptr, ip_len)
+                                if strata_core_level_rules.needs_onion_check(g_check_imports, dep_l) == 1 {
+                                    _add_imp_rec(line, dep_l, 1, base + ms, mlen)
+                                }
+                            } else {
+                                _q_push(ip_ptr, ip_len)
+                            }
+                        }
+                    }
+                }
+            }
+            _classify_seg(base, sa, sb, line, record)
+            _update_braces(base, sa, sb)
+        }
+        seg_s = seg_e + 1
+    }
+}
+
+@no_alloc
+fn _scan_dep_bfs(start_ptr: i64, start_len: i64) -> i64 {
+    saved_cap = g_file_cap
+    saved_eff = g_eff_core
+    saved_bd = g_brace_depth
+    saved_ng = g_has_non_goal
+    g_q_head = 0; g_q_tail = 0; g_q_pos = 0
+    g_vis_cnt = 0; g_vis_pos = 0
+    max_layer = 0; g_dep_trunc = 0; g_dep_q_overflow = 0
+
+    _q_push(start_ptr, start_len)
+    dep_b = _dep_base()
+    dlb = _dep_line_base()
+    qb = _q_base()
+
+    loop g_q_head < g_q_tail {
+        qoff = q_tbl.off[g_q_head]
+        qlen = q_tbl.len[g_q_head]
+        g_q_head += 1
+        dn = _read_file_into(qb + qoff, qlen, dep_b, 65500)
+        if dn == -2 { g_dep_trunc = 1; break }
+        if dn <= 0 { continue }
+
+        g_file_cap = -1; g_eff_core = 0; g_brace_depth = 0
+        pos = 0; ln = 1
+        loop pos < dn {
+            le = pos
+            loop le < dn and _dep_stack[le] != 10 { le += 1 }
+            cflags = 0
+            cpos = pos
+            loop cpos < le {
+                clen = le - cpos
+                if clen > 4090 { clen = 4090 }
+                res = strata_core_level_patterns.sanitize_chunk_into(dep_b + cpos, clen, dlb, cflags)
+                out_n = res & 65535
+                cflags = res >> 16
+                if out_n > 0 { _process_line_segments(dlb, out_n, ln, 0, g_dir_len, 1) }
+                cpos += clen
+            }
+            pos = le + 1
+            ln += 1
+        }
+        cur_l = g_eff_core
+        if g_file_cap >= 0 and g_file_cap > cur_l { cur_l = g_file_cap }
+        if cur_l > max_layer { max_layer = cur_l }
+    }
+
+    g_file_cap = saved_cap
+    g_eff_core = saved_eff
+    g_brace_depth = saved_bd
+    g_has_non_goal = saved_ng
+    if g_dep_trunc == 1 or g_dep_q_overflow == 1 { return 8 }
+    return max_layer
+}
+
+# --- Streaming output formatters (never silently truncate >16 KiB) ---
+
+@no_alloc
+fn _j_maybe_flush(fd: i64) {
+    if strata_common.j_len() > 14000 {
+        strata_common.j_flush(fd)
+        strata_common.j_reset()
+    }
+}
+
+@no_alloc
+fn _emit_json(path_ptr: i64, path_len: i64, cap: i64, ok: i64) {
+    strata_common.j_begin("core-level", ok)
+    strata_common.j_str(",\"file\":\"")
+    for i in 0..path_len { _j_maybe_flush(1); strata_common.j_ch_escaped(strata_common.rd_u8(path_ptr + i)) }
+    strata_common.j_ch(34)
+    strata_common.j_kv_int(1, "effective_core", g_eff_core)
+    strata_common.j_kv_str(1, "effective_name", strata_core_level_rules.layer_name(g_eff_core))
+    strata_common.j_kv_int(1, "file_cap", g_file_cap)
+    strata_common.j_kv_int(1, "toml_cap", g_toml_cap)
+    strata_common.j_kv_int(1, "cli_cap", g_cli_cap)
+    strata_common.j_kv_int(1, "effective_cap", cap)
+    strata_common.j_kv_int(1, "feature_count", g_feat_cnt)
+    strata_common.j_kv_int(1, "violation_count", g_viol_cnt)
+    strata_common.j_str(",\"features\":[")
+    fb = _feat_base()
+    for i in 0..g_feat_cnt {
+        _j_maybe_flush(1)
+        if i > 0 { strata_common.j_ch(44) }
+        strata_common.j_str("{\"layer\":"); strata_common.j_int(feats.layer[i])
+        strata_common.j_str(",\"line\":"); strata_common.j_int(feats.line[i])
+        strata_common.j_str(",\"reason\":\"")
+        mo = feats.msg_off[i]; ml = feats.msg_len[i]
+        for j in 0..ml { _j_maybe_flush(1); strata_common.j_ch_escaped(strata_common.rd_u8(fb + mo + j)) }
+        strata_common.j_str("\"}")
+    }
+    strata_common.j_str("],\"imports\":[")
+    ib = _imp_base()
+    for i in 0..g_imp_cnt {
+        _j_maybe_flush(1)
+        if i > 0 { strata_common.j_ch(44) }
+        strata_common.j_str("{\"name\":\"")
+        no = imps.name_off[i]; nl = imps.name_len[i]
+        for j in 0..nl { _j_maybe_flush(1); strata_common.j_ch_escaped(strata_common.rd_u8(ib + no + j)) }
+        strata_common.j_str("\",\"line\":"); strata_common.j_int(imps.line[i])
+        strata_common.j_str(",\"dep_core\":"); strata_common.j_int(imps.dep_layer[i])
+        strata_common.j_str(",\"ok\":")
+        if imps.ok[i] != 0 { strata_common.j_str("true}") } else { strata_common.j_str("false}") }
+    }
+    strata_common.j_str("],\"violations\":[")
+    vb = _viol_base()
+    for i in 0..g_viol_cnt {
+        _j_maybe_flush(1)
+        if i > 0 { strata_common.j_ch(44) }
+        strata_common.j_str("{\"code\":\"E"); strata_common.j_int(viols.code[i])
+        strata_common.j_str("\",\"line\":"); strata_common.j_int(viols.line[i])
+        strata_common.j_str(",\"required_core\":"); strata_common.j_int(viols.req_layer[i])
+        strata_common.j_str(",\"cap\":"); strata_common.j_int(viols.cap_layer[i])
+        strata_common.j_str(",\"message\":\"")
+        mo = viols.msg_off[i]; ml = viols.msg_len[i]
+        for j in 0..ml { _j_maybe_flush(1); strata_common.j_ch_escaped(strata_common.rd_u8(vb + mo + j)) }
+        strata_common.j_str("\"}")
+    }
+    strata_common.j_str("]")
+    strata_common.j_end()
+}
+
+@no_alloc
+fn _emit_text(path_ptr: i64, path_len: i64, cap: i64, ok: i64) {
+    fd = 1
+    if ok == 0 { fd = 2 }
+    strata_common.j_reset()
+    if ok == 1 { strata_common.j_str("OK ") } else { strata_common.j_str("FAIL ") }
+    for i in 0..path_len { _j_maybe_flush(fd); strata_common.j_ch(strata_common.rd_u8(path_ptr + i)) }
+    strata_common.j_str(": effective=Core "); strata_common.j_int(g_eff_core)
+    strata_common.j_str(" ("); strata_common.j_str(strata_core_level_rules.layer_name(g_eff_core)); strata_common.j_str(")")
+    if cap >= 0 { strata_common.j_str(" cap=Core "); strata_common.j_int(cap) }
+    strata_common.j_ch(10)
+    if g_explain == 1 {
+        fb = _feat_base()
+        for i in 0..g_feat_cnt {
+            _j_maybe_flush(fd)
+            strata_common.j_str("  line "); strata_common.j_int(feats.line[i])
+            strata_common.j_str(": Core "); strata_common.j_int(feats.layer[i]); strata_common.j_str(" — ")
+            mo = feats.msg_off[i]; ml = feats.msg_len[i]
+            for j in 0..ml { _j_maybe_flush(fd); strata_common.j_ch(strata_common.rd_u8(fb + mo + j)) }
+            strata_common.j_ch(10)
+        }
+        ib = _imp_base()
+        for i in 0..g_imp_cnt {
+            _j_maybe_flush(fd)
+            strata_common.j_str("  import line "); strata_common.j_int(imps.line[i]); strata_common.j_str(": ")
+            no = imps.name_off[i]; nl = imps.name_len[i]
+            for j in 0..nl { _j_maybe_flush(fd); strata_common.j_ch(strata_common.rd_u8(ib + no + j)) }
+            strata_common.j_str(" -> Core "); strata_common.j_int(imps.dep_layer[i])
+            if imps.ok[i] == 1 { strata_common.j_str(" [ok]\n") } else { strata_common.j_str(" [VIOLATION]\n") }
+        }
+    }
+    vb = _viol_base()
+    for i in 0..g_viol_cnt {
+        _j_maybe_flush(fd)
+        strata_common.j_str("[E"); strata_common.j_int(viols.code[i])
+        strata_common.j_str("] line "); strata_common.j_int(viols.line[i]); strata_common.j_str(": ")
+        mo = viols.msg_off[i]; ml = viols.msg_len[i]
+        for j in 0..ml { _j_maybe_flush(fd); strata_common.j_ch(strata_common.rd_u8(vb + mo + j)) }
+        strata_common.j_ch(10)
+    }
+    strata_common.j_flush(fd)
+}
+
+@no_alloc
+fn _add_inc_dir(dir: []u8) {
+    if g_inc_cnt >= 16 or g_inc_pos + dir.len > 16300 { return }
+    for i in 0..dir.len { _inc_dirs[g_inc_pos + i] = dir[i] }
+    inc_tbl.off[g_inc_cnt] = g_inc_pos; inc_tbl.len[g_inc_cnt] = dir.len
+    g_inc_pos += dir.len; g_inc_cnt += 1
+}
+
+# --- Main CLI ---
+
+g_cli_cap = -1; g_toml_cap = -1; g_file_cap = -1; g_eff_core = 0
+g_explain = 0; g_json = 0; g_check_imports = 0; g_no_toml = 0
+g_inc_cnt = 0; g_inc_pos = 0; g_feat_cnt = 0; g_viol_cnt = 0; g_imp_cnt = 0
+g_feat_pos = 0; g_viol_pos = 0; g_imp_log_pos = 0
+g_has_non_goal = 0; g_bad_core_attr = 0; g_feat_overflow = 0; g_brace_depth = 0
+for i in 0..8 { layer_seen.seen[i] = 0; layer_seen.line[i] = 0; layer_seen.has_viol[i] = 0 }
+
+argc = os.argc()
+if argc < 2 {
+    strata_common.puts(2, "usage: strata-core-level [--max-core=0..7] [--explain-core] [--json] [--check-imports] [--no-toml] [-I dir] <file.core>\n")
+    exit(2)
+}
+
+file_arg_idx = -1
+ai = 1
+loop ai < argc {
+    a = os.argv(ai)
+    if strata_common.str_eq(a, "--explain-core") == 1 { g_explain = 1 }
+    else if strata_common.str_eq(a, "--json") == 1 { g_json = 1 }
+    else if strata_common.str_eq(a, "--check-imports") == 1 { g_check_imports = 1 }
+    else if strata_common.str_eq(a, "--no-toml") == 1 { g_no_toml = 1 }
+    else if strata_common.str_eq(a, "-I") == 1 {
+        ai += 1
+        if ai >= argc { strata_common.puts(2, "error: missing directory after -I\n"); exit(2) }
+        _add_inc_dir(os.argv(ai))
+    } else if strata_core_level_patterns.is_max_core_prefix(a) == 1 {
+        cv = strata_core_level_patterns.parse_max_core_arg(a)
+        if cv < 0 { strata_common.puts(2, "error: invalid --max-core value (expected --max-core=0..7)\n"); exit(2) }
+        g_cli_cap = cv
+    } else if a.len > 0 and a[0] == 45 {
+        strata_common.puts(2, "error: unknown option\n"); exit(2)
+    } else {
+        if file_arg_idx >= 0 { strata_common.puts(2, "error: multiple input files specified (pass one file at a time)\n"); exit(2) }
+        file_arg_idx = ai
+    }
+    ai += 1
+}
+
+if file_arg_idx < 0 { strata_common.puts(2, "error: missing input .core file\n"); exit(2) }
+
+fpath = os.argv(file_arg_idx)
+fp = sys.slice_ptr(fpath)
+fl = fpath.len
+g_src_len = _read_file_into(fp, fl, _src_base(), 262140)
+if g_src_len == -1 { strata_common.puts(2, "error: cannot open input file\n"); exit(2) }
+if g_src_len == -2 { _add_viol(6000, 1, 0, -1, "input file exceeds 256 KiB scan limit"); g_src_len = 0 }
+
+g_dir_len = _extract_dir(fp, fl)
+if g_no_toml == 0 {
+    tr = _load_toml_core(g_dir_len)
+    if tr == -3 { _add_viol(6000, 1, 0, -1, "invalid strata.toml core value (expected single digit 0..7) or oversized TOML") }
+    else { g_toml_cap = tr }
+}
+
+sb = _src_base()
+lb = _line_base()
+pos = 0
+line = 1
+loop pos < g_src_len {
+    le = pos
+    loop le < g_src_len and _src[le] != 10 { le += 1 }
+    cflags = 0
+    cpos = pos
+    loop cpos < le {
+        clen = le - cpos
+        if clen > 4090 { clen = 4090 }
+        res = strata_core_level_patterns.sanitize_chunk_into(sb + cpos, clen, lb, cflags)
+        out_n = res & 65535
+        cflags = res >> 16
+        if out_n > 0 { _process_line_segments(lb, out_n, line, 1, g_dir_len, 1) }
+        cpos += clen
+    }
+    pos = le + 1
+    line += 1
+}
+
+cap = strata_core_level_rules.effective_cap(g_file_cap, g_toml_cap, g_cli_cap)
+
+if cap >= 0 {
+    fb = _feat_base()
+    for i in 0..g_feat_cnt {
+        rl = feats.layer[i]
+        if strata_core_level_rules.feature_breaks_cap(rl, cap) == 1 {
+            code = strata_core_level_rules.error_code_for_layer(rl, 0)
+            if rl >= 0 and rl <= 7 { layer_seen.has_viol[rl] = 1 }
+            _add_viol_span(code, feats.line[i], rl, cap, fb + feats.msg_off[i], feats.msg_len[i])
+        }
+    }
+    for rl in 0..8 {
+        if layer_seen.seen[rl] == 1 and layer_seen.has_viol[rl] == 0 and strata_core_level_rules.feature_breaks_cap(rl, cap) == 1 {
+            code = strata_core_level_rules.error_code_for_layer(rl, 0)
+            _add_viol(code, layer_seen.line[rl], rl, cap, "feature exceeds cap (recorded past 256-feature detail table limit)")
+        }
+    }
+}
+
+if g_check_imports == 1 {
+    onion_cap = cap
+    if onion_cap < 0 { onion_cap = g_eff_core }
+    for i in 0..g_imp_cnt {
+        dl = imps.dep_layer[i]
+        if dl >= 8 {
+            imps.ok[i] = 0
+            _add_viol(6000, imps.line[i], dl, onion_cap, "dependency scan limit exceeded (file > 64 KiB or > 64 transitive deps)")
+        } else if strata_core_level_rules.can_import_layer(onion_cap, dl) == 0 {
+            imps.ok[i] = 0
+            _add_viol(6010, imps.line[i], dl, onion_cap, "onion violation: cannot import higher Core layer module")
+        }
+    }
+}
+
+cmask = strata_core_level_rules.cap_conflict_mask(g_file_cap, g_toml_cap, g_cli_cap)
+if cmask != 0 {
+    if (cmask & 1) != 0 { _add_viol(6000, 1, g_file_cap, g_toml_cap, "file @core(N) exceeds strata.toml project core cap") }
+    if (cmask & 2) != 0 { _add_viol(6000, 1, g_file_cap, g_cli_cap, "file @core(N) exceeds CLI --max-core cap") }
+}
+
+ok = strata_core_level_rules.result_ok(g_viol_cnt, g_has_non_goal, g_bad_core_attr)
+if g_json == 1 { _emit_json(fp, fl, cap, ok) } else { _emit_text(fp, fl, cap, ok) }
+if ok == 1 { exit(0) }
+exit(1)

@@ -280,40 +280,40 @@ check_e2e fn_add.core       42
 check_e2e fn_fact.core     120
 check_e2e hello.core         0 "Hello, STRATA!"
 check_e2e if_else.core     123
-check_e2e inline_core1.core 17
+check_e2e inline_core1.core 42
 check_e2e multi_print.core   7 "$(printf 'Line 1\nLine 2')"
 check_e2e table_simd.core   24
 check_e2e table_soa.core    24
 check_e2e vars_complex.core  7
 
-echo "[14/22] strata test --all (92 files, X/Y tests passed, deduplicated union cov, 0 untested std, gui_test) + --full + @tag/@skip/--filter"
+echo "[14/22] strata test --all (93 files, X/Y tests passed, deduplicated union cov, 0 untested std, gui_test) + --full + @tag/@skip/--filter"
 COV_ALL_OUT="$(cd "$ROOT" && $CLEAN_ENV "$STRATA" test --coverage --all)"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "Summary: 92 passed, 0 failed (92 files, 246/246 tests passed, 3 skipped)"
+printf '%s\n' "$COV_ALL_OUT" | grep -q "Summary: 93 passed, 0 failed (93 files, 252/252 tests passed, 3 skipped)"
 printf '%s\n' "$COV_ALL_OUT" | grep -Eq "Coverage: [0-9]+/[0-9]+ lines \([789]"
 printf '%s\n' "$COV_ALL_OUT" | grep -Eq "Branches: [456]"
 printf '%s\n' "$COV_ALL_OUT" | grep -q "Untested std modules (0)"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "test_dev.core (306/1087 lines 28.1%"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "test_math.core (579/645 lines 89.7%, 259/428 br 60.5%)"
+printf '%s\n' "$COV_ALL_OUT" | grep -q "test_dev.core (306/1098 lines 27.8%"
+printf '%s\n' "$COV_ALL_OUT" | grep -q "test_math.core (587/653 lines 89.8%, 273/442 br 61.7%)"
 printf '%s\n' "$COV_ALL_OUT" | grep -q "test_re.core (744/1189 lines 62.5%, 447/814 br 54.9%)"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "test_image.core (944/2048 lines 46.0%, 326/1176 br 27.7%)"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "test_audio.core (923/1479 lines 62.4%, 253/730 br 34.6%)"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "test_compress.core (357/562 lines 63.5%, 132/318 br 41.5%)"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "test_csv.core (276/1269 lines 21.7%, 152/852 br 17.8%)"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "test_http.core (332/424 lines 78.3%, 166/274 br 60.5%)"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "test_rand.core (332/911 lines 36.4%, 108/548 br 19.7%)"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "test_vec.core (318/946 lines 33.6%, 77/496 br 15.5%)"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "test_bits.core (144/215 lines 66.9%, 47/92 br 51.0%)"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "test_cli.core (312/704 lines 44.3%, 138/442 br 31.2%)"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "test_ini.core (260/620 lines 41.9%, 149/424 br 35.1%)"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "test_sort.core (255/1162 lines 21.9%, 128/710 br 18.0%)"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "test_uuid.core (235/1191 lines 19.7%, 47/630 br 7.4%)"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "test_xml.core (219/311 lines 70.4%, 144/228 br 63.1%)"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "test_strata_common.core (162/926 lines"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "test_string.core (278/679 lines 40.9%"
+printf '%s\n' "$COV_ALL_OUT" | grep -q "test_image.core (925/2048 lines 45.1%, 326/1196 br 27.2%)"
+printf '%s\n' "$COV_ALL_OUT" | grep -q "test_audio.core (923/1487 lines 62.0%, 253/744 br 34.0%)"
+printf '%s\n' "$COV_ALL_OUT" | grep -q "test_compress.core (357/573 lines 62.3%, 132/324 br 40.7%)"
+printf '%s\n' "$COV_ALL_OUT" | grep -q "test_csv.core (276/1288 lines 21.4%, 152/872 br 17.4%)"
+printf '%s\n' "$COV_ALL_OUT" | grep -q "test_http.core (332/435 lines 76.3%, 166/280 br 59.2%)"
+printf '%s\n' "$COV_ALL_OUT" | grep -q "test_rand.core (332/924 lines 35.9%, 108/572 br 18.8%)"
+printf '%s\n' "$COV_ALL_OUT" | grep -q "test_vec.core (318/954 lines 33.3%, 77/510 br 15.0%)"
+printf '%s\n' "$COV_ALL_OUT" | grep -q "test_bits.core (144/226 lines 63.7%, 47/98 br 47.9%)"
+printf '%s\n' "$COV_ALL_OUT" | grep -q "test_cli.core (312/715 lines 43.6%, 138/448 br 30.8%)"
+printf '%s\n' "$COV_ALL_OUT" | grep -q "test_ini.core (260/631 lines 41.2%, 149/430 br 34.6%)"
+printf '%s\n' "$COV_ALL_OUT" | grep -q "test_sort.core (255/1175 lines 21.7%, 128/734 br 17.4%)"
+printf '%s\n' "$COV_ALL_OUT" | grep -q "test_uuid.core (236/1215 lines 19.4%, 49/660 br 7.4%)"
+printf '%s\n' "$COV_ALL_OUT" | grep -q "test_xml.core (219/322 lines 68.0%, 144/234 br 61.5%)"
+printf '%s\n' "$COV_ALL_OUT" | grep -q "test_strata_common.core (162/931 lines"
+printf '%s\n' "$COV_ALL_OUT" | grep -q "test_string.core (278/690 lines 40.2%"
 printf '%s\n' "$COV_ALL_OUT" | grep -q "test_process.core (93/175 lines 53.1%"
 printf '%s\n' "$COV_ALL_OUT" | grep -q "test_gfx.core (235/818 lines 28.7%"
 printf '%s\n' "$COV_ALL_OUT" | grep -q "test_net.core (464/906 lines 51.2%"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "test_dict.core (211/283 lines 74.5%"
+printf '%s\n' "$COV_ALL_OUT" | grep -q "test_dict.core (211/294 lines 71.7%"
 printf '%s\n' "$COV_ALL_OUT" | grep -q "test_spirv.core (948/1001 lines 94.7%, 23/32 br 71.8%)"
 printf '%s\n' "$COV_ALL_OUT" | grep -q "memory_bw/main.core (12/12 lines 100.0%"
 printf '%s\n' "$COV_ALL_OUT" | grep -q "soa_vs_aos/main.core (9/9 lines 100.0%"
@@ -322,9 +322,9 @@ printf 'test "only" {\n  assert(1 == 1)\n}\n' > "$TMP/no_fn.core"
 $CLEAN_ENV "$STRATA" test --coverage --json "$TMP/no_fn.core" | grep -q '"percent":null'
 $CLEAN_ENV "$STRATA" test --coverage "$TMP/no_fn.core" | grep -q '0/0 lines (n/a)'
 FULL_ALL_J="$(cd "$ROOT" && $CLEAN_ENV "$STRATA" test --full --all --json)"
-printf '%s\n' "$FULL_ALL_J" | grep -q '"passed":92,"failed":0,"tests":{"total":249,"passed":246,"failed":0,"skipped":3}'
+printf '%s\n' "$FULL_ALL_J" | grep -q '"passed":93,"failed":0,"tests":{"total":255,"passed":252,"failed":0,"skipped":3}'
 printf '%s\n' "$FULL_ALL_J" | grep -q '"untested_std":{"count":0,"files":\[\]}'
-printf '%s\n' "$FULL_ALL_J" | grep -q '"mutations":{"tested":217,"killed":210,"survived":7,"timeouts":0,"percent":96.7,"configured_files":30,"unconfigured_files":62}'
+printf '%s\n' "$FULL_ALL_J" | grep -q '"mutations":{"tested":267,"killed":258,"survived":9,"timeouts":0,"percent":96.6,"configured_files":31,"unconfigured_files":62}'
 mkdir -p "$TMP/proj2/src" "$TMP/proj2/tests"
 printf 'test "u" {\n  assert(1 == 1)\n}\n' > "$TMP/proj2/src/a.core"
 printf 'test "i" {\n  assert(2 == 2)\n}\n' > "$TMP/proj2/tests/b.core"

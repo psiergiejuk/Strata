@@ -1,0 +1,209 @@
+//! STRATA Experimental Core 7: Smart Hardware-Respecting Memory
+//! Zero-libc Slab Allocator backed by __sys_shm_alloc (mmap) + O(1) freelist
+//! + Non-Atomic Perceus ARC (1-cycle L1 inc/dec) + Reuse-in-Place (when rc == 1)
+//! + Optional @shared Atomic ARC (lock xadd via std.atomic.add).
+//!
+//! Pool header (32 bytes):
+//!   +0   base_ptr   (slab mmap region)
+//!   +8   total_bytes
+//!   +16  free_head  (tagged ABA-safe freelist head: bits 0..47 = slot ptr, bits 48..63 = 16-bit tag)
+//!   +24  slot_stride (header + payload, e.g. 48 bytes = 16 B ARC hdr + 32 B Shape)
+//!
+//! Object header (16 bytes immediately before payload ptr):
+//!   -16  rc         (non-atomic i64 or atomic @shared i64)
+//!   -8   next_free  (only used when on freelist) / type_flags when live
+//!   +0   payload[0..payload_size)
+
+import std.atomic
+import exp.core67.core6_oop
+
+const HEAD_PTR_MASK = 281474976710655
+const HEAD_TAG_SHIFT = 48
+const HEAD_TAG_MASK = 65535
+
+@no_alloc
+fn _head_ptr(h: i64) -> i64 = h & HEAD_PTR_MASK
+
+@no_alloc
+fn _head_tag(h: i64) -> i64 = (h >> HEAD_TAG_SHIFT) & HEAD_TAG_MASK
+
+@no_alloc
+fn _pack_head(ptr: i64, tag: i64) -> i64 = (ptr & HEAD_PTR_MASK) | ((tag & HEAD_TAG_MASK) << HEAD_TAG_SHIFT)
+
+fn pool_new(max_slots: i64, payload_bytes: i64) -> i64 {
+    if max_slots <= 0 or payload_bytes < 0 { return 0 }
+    if payload_bytes > 67108800 { return 0 }
+    stride = 16 + payload_bytes
+    stride = (stride + 7) & -8
+    if stride <= 0 or max_slots > (67108864 / stride) { return 0 }
+    data_bytes = max_slots * stride
+    total = (64 + data_bytes + 4095) & -4096
+    base = __sys_shm_alloc(total)
+    if base <= 0 { return 0 }
+    if ((base + total) >> HEAD_TAG_SHIFT) != 0 {
+        __sys_shm_free(base, total)
+        return 0
+    }
+
+    _ = __mem_st64(base, base + 64)
+    _ = __mem_st64(base + 8, total)
+    _ = __mem_st64(base + 24, stride)
+
+    # Link intrusive freelist from slot 0 .. max_slots - 1
+    head = 0
+    i = max_slots - 1
+    loop i >= 0 {
+        slot = (base + 64) + i * stride
+        _ = __mem_st64(slot, 0)
+        _ = __mem_st64(slot + 8, head)
+        head = slot
+        i = i - 1
+    }
+    _ = __mem_st64(base + 16, _pack_head(head, 0))
+    return base
+}
+
+@no_alloc
+fn pool_pop_slot(pool: i64) -> i64 {
+    if pool == 0 { return 0 }
+    raw = __mem_ld64(pool + 16)
+    slot = _head_ptr(raw)
+    if slot == 0 { return 0 }
+    next = __mem_ld64(slot + 8)
+    _ = __mem_st64(pool + 16, _pack_head(next, (_head_tag(raw) + 1) & HEAD_TAG_MASK))
+    return slot
+}
+
+@no_alloc
+fn pool_push_slot(pool: i64, slot: i64) -> i64 {
+    if pool == 0 or slot == 0 { return 0 }
+    raw = __mem_ld64(pool + 16)
+    _ = __mem_st64(slot + 8, _head_ptr(raw))
+    _ = __mem_st64(pool + 16, _pack_head(slot, (_head_tag(raw) + 1) & HEAD_TAG_MASK))
+    return 1
+}
+
+@no_alloc
+fn pool_destroy(pool: i64) -> i64 {
+    if pool == 0 { return 0 }
+    total = __mem_ld64(pool + 8)
+    return __sys_shm_free(pool, total)
+}
+
+# Allocate a 16B-header + payload object with rc = 1 (non-atomic, O(1))
+@no_alloc
+fn rc_alloc(pool: i64, type_tag: i64) -> i64 {
+    slot = pool_pop_slot(pool)
+    if slot == 0 { return 0 }
+    _ = __mem_st64(slot, 1)
+    _ = __mem_st64(slot + 8, type_tag)
+    return slot + 16
+}
+
+# Non-atomic retain (~1 cycle in L1); guards null / already-freed slots
+@no_alloc
+fn rc_retain(obj: i64) -> i64 {
+    if obj == 0 { return 0 }
+    rc = __mem_ld64(obj - 16)
+    if rc <= 0 { return 0 }
+    _ = __mem_st64(obj - 16, rc + 1)
+    return obj
+}
+
+# Non-atomic release; guards null / double-free (rc <= 0 returns -1 without corrupting freelist)
+@no_alloc
+fn rc_release(pool: i64, obj: i64, deinit_cnt_ptr: i64) -> i64 {
+    if pool == 0 or obj == 0 { return -1 }
+    cur_rc = __mem_ld64(obj - 16)
+    if cur_rc <= 0 { return -1 }
+    rc = cur_rc - 1
+    if rc == 0 {
+        if deinit_cnt_ptr != 0 {
+            c = __mem_ld64(deinit_cnt_ptr)
+            _ = __mem_st64(deinit_cnt_ptr, c + 1)
+        }
+        slot = obj - 16
+        _ = __mem_st64(slot, 0)
+        pool_push_slot(pool, slot)
+        return 1
+    }
+    _ = __mem_st64(obj - 16, rc)
+    return 0
+}
+
+# Perceus Reuse-in-Place: if rc == 1, reuse the exact same memory slot without touching freelist!
+@no_alloc
+fn rc_reuse_or_alloc(pool: i64, obj: i64, type_tag: i64, deinit_cnt_ptr: i64) -> i64 {
+    if pool == 0 { return 0 }
+    if obj == 0 { return rc_alloc(pool, type_tag) }
+    rc = __mem_ld64(obj - 16)
+    if rc <= 0 { return 0 }
+    if rc == 1 {
+        if deinit_cnt_ptr != 0 {
+            c = __mem_ld64(deinit_cnt_ptr)
+            _ = __mem_st64(deinit_cnt_ptr, c + 1)
+        }
+        _ = __mem_st64(obj - 8, type_tag)
+        return obj
+    }
+    _ = __mem_st64(obj - 16, rc - 1)
+    return rc_alloc(pool, type_tag)
+}
+
+# @shared Atomic ARC allocate (lock-free CAS pop with 16-bit ABA generation tag)
+@no_alloc
+fn arc_alloc(pool: i64, type_tag: i64) -> i64 {
+    if pool == 0 { return 0 }
+    loop 1 == 1 {
+        raw = atomic.load(pool + 16)
+        slot = _head_ptr(raw)
+        if slot == 0 { return 0 }
+        next = __mem_ld64(slot + 8)
+        nhead = _pack_head(next, (_head_tag(raw) + 1) & HEAD_TAG_MASK)
+        if atomic.cas(pool + 16, raw, nhead) == raw {
+            atomic.store(slot, 1)
+            _ = __mem_st64(slot + 8, type_tag)
+            return slot + 16
+        }
+    }
+    return 0
+}
+
+# @shared Atomic ARC retain (lock xadd — realistic thread-safe cost!)
+@no_alloc
+fn arc_retain(obj: i64) -> i64 {
+    if obj == 0 { return 0 }
+    if atomic.load(obj - 16) <= 0 { return 0 }
+    atomic.add(obj - 16, 1)
+    return obj
+}
+
+# @shared Atomic ARC release (lock xadd + ABA-safe tagged CAS freelist push).
+# Uses 48-bit canonical ptr + 16-bit monotonic generation tag in pool+16.
+@no_alloc
+fn arc_release(pool: i64, obj: i64, deinit_cnt_ptr: i64) -> i64 {
+    if pool == 0 or obj == 0 { return -1 }
+    if atomic.load(obj - 16) <= 0 { return -1 }
+    prev = atomic.add(obj - 16, -1)
+    if prev <= 0 {
+        atomic.add(obj - 16, 1)
+        return -1
+    }
+    if prev == 1 {
+        if deinit_cnt_ptr != 0 {
+            atomic.add(deinit_cnt_ptr, 1)
+        }
+        slot = obj - 16
+        atomic.store(slot, 0)
+        loop 1 == 1 {
+            raw = atomic.load(pool + 16)
+            _ = __mem_st64(slot + 8, _head_ptr(raw))
+            nhead = _pack_head(slot, (_head_tag(raw) + 1) & HEAD_TAG_MASK)
+            if atomic.cas(pool + 16, raw, nhead) == raw {
+                break
+            }
+        }
+        return 1
+    }
+    return 0
+}

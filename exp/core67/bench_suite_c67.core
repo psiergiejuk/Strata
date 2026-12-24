@@ -1,0 +1,247 @@
+//! Comprehensive STRATA Core 6 & Core 7 Benchmark Suite (W3..W6)
+//! Tests:
+//!   W3 sso_strings    (1,000,000 short strings: inline SSO vs slab-allocated heap strings)
+//!   W4 cow_list       (50,000 snapshots of 256-i64 list: 80% read-only clone, 20% mutate)
+//!   W5 fused_pipeline (5,000,000 elements: fused .filter().map().filter().sum() vs unfused temp lists)
+//!   W6 borrow_interop (5,000,000 calls: Core 7->5 borrow (0 RC) vs retain/release)
+import std.arena
+import std.time
+import exp.core67.core7_mem
+import exp.core67.core7_extras
+
+ar = arena.new(134217728)
+
+# =========================================================================
+# W3: SSO Strings (1,000,000 short 12-byte keys — hash + compare)
+# =========================================================================
+# Exact deterministic byte formula for i in 0..999999:
+#   b0 = 65 + (i % 26), b1 = 97 + ((i / 26) % 26), b2 = 48 + (i % 10), b3 = 48 + ((i / 10) % 10)
+#   b4 = 95 ('_'), b5 = 107 ('k'), b6 = 48 + ((i / 100) % 10), b7 = 48 + ((i / 1000) % 10)
+#   b8 = 65 + ((i / 10000) % 26), b9 = 97 + ((i / 260000) % 26), b10 = 33 ('!'), b11 = 48 + (i & 7)
+# Hash: 32-bit FNV-1a (masked with 0x7fffffff on every step) over bytes 0..11 — identical in all langs!
+
+sso_pool = core7_mem.pool_new(64, 32)
+h_sso = 0
+t0 = time.monotonic_ns()
+i = 0
+loop i < 1000000 {
+    # Inline SSO buffer packed into 2 x i64 locals (0 slab allocs, 0 RC!)
+    b0 = 65 + (i % 26)
+    b1 = 97 + ((i / 26) % 26)
+    b2 = 48 + (i % 10)
+    b3 = 48 + ((i / 10) % 10)
+    b4 = 95
+    b5 = 107
+    b6 = 48 + ((i / 100) % 10)
+    b7 = 48 + ((i / 1000) % 10)
+    b8 = 65 + ((i / 10000) % 26)
+    b9 = 97 + ((i / 260000) % 26)
+    b10 = 33
+    b11 = 48 + (i & 7)
+
+    # FNV-1a masked 31-bit
+    h = 2166136261
+    h = ((h ^ b0) * 16777619) & 2147483647
+    h = ((h ^ b1) * 16777619) & 2147483647
+    h = ((h ^ b2) * 16777619) & 2147483647
+    h = ((h ^ b3) * 16777619) & 2147483647
+    h = ((h ^ b4) * 16777619) & 2147483647
+    h = ((h ^ b5) * 16777619) & 2147483647
+    h = ((h ^ b6) * 16777619) & 2147483647
+    h = ((h ^ b7) * 16777619) & 2147483647
+    h = ((h ^ b8) * 16777619) & 2147483647
+    h = ((h ^ b9) * 16777619) & 2147483647
+    h = ((h ^ b10) * 16777619) & 2147483647
+    h = ((h ^ b11) * 16777619) & 2147483647
+    h_sso = (h_sso + h) & 2147483647
+    i = i + 1
+}
+t1 = time.monotonic_ns()
+
+# Control: same 12-byte strings heap-allocated on slab + ARC (no SSO)
+h_heap = 0
+t2 = time.monotonic_ns()
+i = 0
+loop i < 1000000 {
+    slot = core7_mem.pool_pop_slot(sso_pool)
+    _ = __mem_st64(slot, 1)
+    p = slot + 16
+    w0 = (65 + (i % 26)) | ((97 + ((i / 26) % 26)) << 8) | ((48 + (i % 10)) << 16) | ((48 + ((i / 10) % 10)) << 24)
+    w0 = w0 | (95 << 32) | (107 << 40) | ((48 + ((i / 100) % 10)) << 48) | ((48 + ((i / 1000) % 10)) << 56)
+    w1 = (65 + ((i / 10000) % 26)) | ((97 + ((i / 260000) % 26)) << 8) | (33 << 16) | ((48 + (i & 7)) << 24)
+    _ = __mem_st64(p, w0)
+    _ = __mem_st64(p + 8, w1)
+    qw0 = __mem_ld64(p)
+    qw1 = __mem_ld64(p + 8)
+    h = 2166136261
+    h = ((h ^ (qw0 & 255)) * 16777619) & 2147483647
+    h = ((h ^ ((qw0 >> 8) & 255)) * 16777619) & 2147483647
+    h = ((h ^ ((qw0 >> 16) & 255)) * 16777619) & 2147483647
+    h = ((h ^ ((qw0 >> 24) & 255)) * 16777619) & 2147483647
+    h = ((h ^ ((qw0 >> 32) & 255)) * 16777619) & 2147483647
+    h = ((h ^ ((qw0 >> 40) & 255)) * 16777619) & 2147483647
+    h = ((h ^ ((qw0 >> 48) & 255)) * 16777619) & 2147483647
+    h = ((h ^ ((qw0 >> 56) & 255)) * 16777619) & 2147483647
+    h = ((h ^ (qw1 & 255)) * 16777619) & 2147483647
+    h = ((h ^ ((qw1 >> 8) & 255)) * 16777619) & 2147483647
+    h = ((h ^ ((qw1 >> 16) & 255)) * 16777619) & 2147483647
+    h = ((h ^ ((qw1 >> 24) & 255)) * 16777619) & 2147483647
+    h_heap = (h_heap + h) & 2147483647
+    # Release back to freelist
+    rc = __mem_ld64(slot) - 1
+    if rc == 0 {
+        core7_mem.pool_push_slot(sso_pool, slot)
+    }
+    i = i + 1
+}
+t3 = time.monotonic_ns()
+core7_mem.pool_destroy(sso_pool)
+
+# =========================================================================
+# W4: CoW List[i64] (50,000 snapshots of 256-i64 list: 80% read, 20% mutate)
+# =========================================================================
+cow_pool = core7_mem.pool_new(64, 256 * 8)
+base_list = core7_extras.cow_new(cow_pool, 256)
+i = 0
+loop i < 256 {
+    _ = __mem_st64(base_list + i * 8, i + 1)
+    i = i + 1
+}
+
+cow_sum = 0
+t4 = time.monotonic_ns()
+i = 0
+loop i < 50000 {
+    snap = core7_extras.cow_clone(base_list)
+    idx = i & 255
+    if (i % 5) == 0 {
+        # 20% mutating branch -> triggers CoW copy because rc == 2!
+        snap = core7_extras.cow_set(cow_pool, snap, idx, (i % 97) + 1)
+    }
+    cow_sum = cow_sum + __mem_ld64(snap + idx * 8) + __mem_ld64(snap + ((idx + 127) & 255) * 8)
+    core7_extras.cow_release(cow_pool, snap)
+    i = i + 1
+}
+t5 = time.monotonic_ns()
+
+# Control: Eager deep-copy on every snapshot (100% copy)
+eager_sum = 0
+t6 = time.monotonic_ns()
+i = 0
+loop i < 50000 {
+    snap = core7_extras.cow_new(cow_pool, 256)
+    j = 0
+    loop j < 256 {
+        _ = __mem_st64(snap + j * 8, __mem_ld64(base_list + j * 8))
+        j = j + 1
+    }
+    idx = i & 255
+    if (i % 5) == 0 {
+        _ = __mem_st64(snap + idx * 8, (i % 97) + 1)
+    }
+    eager_sum = eager_sum + __mem_ld64(snap + idx * 8) + __mem_ld64(snap + ((idx + 127) & 255) * 8)
+    core7_extras.cow_release(cow_pool, snap)
+    i = i + 1
+}
+t7 = time.monotonic_ns()
+core7_extras.cow_release(cow_pool, base_list)
+core7_mem.pool_destroy(cow_pool)
+
+# =========================================================================
+# W5: Fused Pipeline .filter(even).map(3x+1).filter(%5!=0).sum() (5,000,000)
+# =========================================================================
+data = arena.alloc(ar, 5000000 * 8)
+i = 0
+loop i < 5000000 {
+    _ = __mem_st64(data + i * 8, (i * 17 + 3) & 1023)
+    i = i + 1
+}
+fsum = 0
+t8 = time.monotonic_ns()
+i = 0
+loop i < 5000000 {
+    x = __mem_ld64(data + i * 8)
+    if (x & 1) == 0 {
+        y = x * 3 + 1
+        if (y % 5) != 0 {
+            fsum = fsum + y
+        }
+    }
+    i = i + 1
+}
+t9 = time.monotonic_ns()
+
+# Control: Unfused pipeline (2 intermediate materialized buffers in arena!)
+tmp1 = arena.alloc(ar, 5000000 * 8)
+tmp2 = arena.alloc(ar, 5000000 * 8)
+usum = 0
+t10 = time.monotonic_ns()
+n1 = 0
+i = 0
+loop i < 5000000 {
+    x = __mem_ld64(data + i * 8)
+    if (x & 1) == 0 {
+        _ = __mem_st64(tmp1 + n1 * 8, x)
+        n1 = n1 + 1
+    }
+    i = i + 1
+}
+n2 = 0
+i = 0
+loop i < n1 {
+    y = __mem_ld64(tmp1 + i * 8) * 3 + 1
+    _ = __mem_st64(tmp2 + n2 * 8, y)
+    n2 = n2 + 1
+    i = i + 1
+}
+i = 0
+loop i < n2 {
+    y = __mem_ld64(tmp2 + i * 8)
+    if (y % 5) != 0 {
+        usum = usum + y
+    }
+    i = i + 1
+}
+t11 = time.monotonic_ns()
+
+# =========================================================================
+# W6: borrow (0 RC) vs retain/release (5,000,000 calls bridging Core 7 -> Core 5)
+# =========================================================================
+bp = core7_mem.pool_new(8, 32)
+bobj = core7_mem.rc_alloc(bp, 1)
+_ = __mem_st64(bobj, 42)
+bsum = 0
+t12 = time.monotonic_ns()
+i = 0
+loop i < 5000000 {
+    bsum = bsum + __mem_ld64(bobj)
+    i = i + 1
+}
+t13 = time.monotonic_ns()
+
+rsum = 0
+t14 = time.monotonic_ns()
+i = 0
+loop i < 5000000 {
+    _ = __mem_st64(bobj - 16, __mem_ld64(bobj - 16) + 1)
+    rsum = rsum + __mem_ld64(bobj)
+    _ = __mem_st64(bobj - 16, __mem_ld64(bobj - 16) - 1)
+    i = i + 1
+}
+t15 = time.monotonic_ns()
+core7_mem.pool_destroy(bp)
+arena.destroy(ar)
+
+w3_sso = (t1 - t0) / 100000
+w3_heap = (t3 - t2) / 100000
+w4_cow = (t5 - t4) / 100000
+w4_eag = (t7 - t6) / 100000
+w5_fus = (t9 - t8) / 100000
+w5_unf = (t11 - t10) / 100000
+w6_brw = (t13 - t12) / 100000
+w6_arc = (t15 - t14) / 100000
+
+print("W3_SSO   chk={h_sso} dt={w3_sso}x0.1ms  | W3_HEAP chk={h_heap} dt={w3_heap}x0.1ms")
+print("W4_COW   chk={cow_sum} dt={w4_cow}x0.1ms  | W4_EAG  chk={eager_sum} dt={w4_eag}x0.1ms")
+print("W5_FUSED chk={fsum} dt={w5_fus}x0.1ms  | W5_UNF  chk={usum} dt={w5_unf}x0.1ms")
+print("W6_BORROW chk={bsum} dt={w6_brw}x0.1ms | W6_RC   chk={rsum} dt={w6_arc}x0.1ms")

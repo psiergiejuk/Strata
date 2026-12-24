@@ -1,0 +1,47 @@
+//! Core 6 — SoA (Struct-of-Arrays) batch geometry on explicit arena cross-checked vs AoS OOP.
+@core(6)
+import std.arena
+import exp.core67.core6_oop
+
+N = 128
+ar = arena.new(65536)
+tags = arena.alloc(ar, N * 8)
+col_a = arena.alloc(ar, N * 8)
+col_b = arena.alloc(ar, N * 8)
+cnt = arena.alloc(ar, 16)
+_ = __mem_st64(cnt, 0)
+
+aos_total = 0
+for i in 0..N {
+    t = i % 3
+    a = (i % 7) + 1
+    b = (i % 5) + 2
+    _ = __mem_st64(tags + i * 8, t)
+    _ = __mem_st64(col_a + i * 8, a)
+    _ = __mem_st64(col_b + i * 8, b)
+    obj = core6_oop.shape_new_on(ar, t, a, b)
+    _ = core6_oop.shape_scale(obj, 2)
+    aos_total = aos_total + core6_oop.shape_area(obj)
+    _ = core6_oop.shape_deinit(obj, cnt)
+}
+
+# Tight contiguous SoA pass (no pointer chasing, zero hidden object headers)
+soa_total = 0
+for i in 0..N {
+    t = __mem_ld64(tags + i * 8)
+    a = __mem_ld64(col_a + i * 8) * 2
+    b = __mem_ld64(col_b + i * 8) * 2
+    if t == 0 {
+        soa_total = soa_total + a * b
+    } else if t == 1 {
+        soa_total = soa_total + 3 * a * a
+    } else {
+        soa_total = soa_total + (a * b) / 2
+    }
+}
+
+deinits = __mem_ld64(cnt)
+arena.destroy(ar)
+print("core6_soa total={soa_total} aos={aos_total} deinits={deinits}")
+if soa_total != aos_total or deinits != N { exit(1) }
+exit(0)

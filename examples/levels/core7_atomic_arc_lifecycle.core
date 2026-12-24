@@ -1,0 +1,36 @@
+//! Core 7 — @shared atomic ARC lifecycle (lock xadd + lock cmpxchg freelist push) & double-free guard.
+@core(7)
+import std.arena
+import exp.core67.core7_mem
+
+ar = arena.new(4096)
+cnt = arena.alloc(ar, 16)
+_ = __mem_st64(cnt, 0)
+pool = core7_mem.pool_new(2, 32)
+
+# Acquire unique slot, retain 3 more shared references (rc: 1 -> 4)
+o = core7_mem.rc_alloc(pool, 77)
+_ = core7_mem.arc_retain(o)
+_ = core7_mem.arc_retain(o)
+_ = core7_mem.arc_retain(o)
+rc_peak = __mem_ld64(o - 16)
+
+# Release down to zero: deinit must fire exactly once on the 4th release
+d1 = core7_mem.arc_release(pool, o, cnt)
+d2 = core7_mem.arc_release(pool, o, cnt)
+d3 = core7_mem.arc_release(pool, o, cnt)
+d4 = core7_mem.arc_release(pool, o, cnt)
+df = core7_mem.arc_release(pool, o, cnt)
+
+# Confirm freed slot returned to freelist (pool has 2 full slots again)
+p1 = core7_mem.rc_alloc(pool, 1)
+p2 = core7_mem.rc_alloc(pool, 2)
+oom = core7_mem.rc_alloc(pool, 3)
+_ = core7_mem.arc_release(pool, p1, cnt)
+_ = core7_mem.arc_release(pool, p2, cnt)
+deinits = __mem_ld64(cnt)
+core7_mem.pool_destroy(pool)
+arena.destroy(ar)
+print("core7_arc peak={rc_peak} rel={d1},{d2},{d3},{d4},{df} oom={oom} deinits={deinits}")
+if rc_peak != 4 or d1 != 0 or d2 != 0 or d3 != 0 or d4 != 1 or df != -1 or oom != 0 or deinits != 3 { exit(1) }
+exit(0)

@@ -133,6 +133,26 @@ fn alloc(a: Arena, size: i64) -> i64 {
     return a + 32 + cur
 }
 
+/// Non-atomic single-threaded bump allocation fast path (Core 6 local arena; zero mfence).
+/// Caller MUST guarantee the arena handle is valid and unshared across threads.
+@no_alloc
+fn alloc_local(a: Arena, size: i64) -> i64 {
+    if a == 0 or size <= 0 or size > 1073741824 {
+        return 0
+    }
+    if __mem_ld64(a) != 53545241524501 {
+        return 0
+    }
+    aligned = (size + 7) & -8
+    c = __mem_ld64(a + 8)
+    cur = __mem_ld64(a + 16)
+    if aligned > c - cur {
+        return 0
+    }
+    _ = __mem_st64(a + 16, cur + aligned)
+    return a + 32 + cur
+}
+
 /// Bump-allocates `size` bytes (8-byte aligned) and zeroes all words.
 @no_alloc
 fn alloc_zeroed(a: Arena, size: i64) -> i64 {

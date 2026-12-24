@@ -1,0 +1,60 @@
+//! Benchmark: STRATA Core 6 + Core 7 (Slab + Perceus Reuse-in-Place when rc == 1)
+import std.arena
+import std.time
+import exp.core67.core6_oop
+import exp.core67.core7_mem
+
+ar = arena.new(65536)
+cnt_ptr = arena.alloc(ar, 8)
+_ = __mem_st64(cnt_ptr, 0)
+pool = core7_mem.pool_new(2048, 32)
+
+state = 42
+total1 = 0
+t0 = time.monotonic_ns()
+obj = core7_mem.rc_alloc(pool, 0)
+i = 0
+loop i < 2000000 {
+    state = (state * 1103515245 + 12345) & 2147483647
+    tag = state % 3
+    a = (state % 97) + 1
+    b = ((state / 97) % 53) + 1
+    # Perceus: unique rc == 1 slot reused directly in L1 without freelist push/pop!
+    obj = core7_mem.rc_reuse_or_alloc(pool, obj, tag, cnt_ptr)
+    core6_oop.shape_init(obj, tag, a, b)
+    core6_oop.shape_scale(obj, 2)
+    total1 = total1 + core6_oop.shape_area(obj)
+    i = i + 1
+}
+core7_mem.rc_release(pool, obj, cnt_ptr)
+t1 = time.monotonic_ns()
+
+# Churn window W=1024: Perceus reuse-in-place on unique eviction
+objs = arena.alloc(ar, 1024 * 8)
+i = 0
+loop i < 1024 {
+    o = core7_mem.rc_alloc(pool, i % 3)
+    core6_oop.shape_init(o, i % 3, (i % 97) + 1, (i % 53) + 1)
+    _ = __mem_st64(objs + i * 8, o)
+    i = i + 1
+}
+total2 = 0
+t2 = time.monotonic_ns()
+i = 0
+loop i < 1000000 {
+    state = (state * 1103515245 + 12345) & 2147483647
+    slot = i & 1023
+    old = __mem_ld64(objs + slot * 8)
+    total2 = total2 + core6_oop.shape_area(old)
+    no = core7_mem.rc_reuse_or_alloc(pool, old, state % 3, cnt_ptr)
+    core6_oop.shape_init(no, state % 3, (state % 97) + 1, ((state / 97) % 53) + 1)
+    _ = __mem_st64(objs + slot * 8, no)
+    i = i + 1
+}
+t3 = time.monotonic_ns()
+d_cnt = __mem_ld64(cnt_ptr)
+core7_mem.pool_destroy(pool)
+arena.destroy(ar)
+d1 = (t1 - t0) / 100000
+d2 = (t3 - t2) / 100000
+print("CORE7R oop={total1} ({d1}x0.1ms)  churn={total2} ({d2}x0.1ms)  deinits={d_cnt}")

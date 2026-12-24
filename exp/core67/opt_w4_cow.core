@@ -1,0 +1,61 @@
+//! Optimized W4 CoW List[i64]: inlined Core 7 rc ops + 4x unrolled copy on mutation (rc > 1)
+//! 50,000 snapshots of 256-i64 list (80% read-only O(1) rc++, 20% copy-on-write mutate).
+import std.arena
+import std.time
+import exp.core67.core7_mem
+
+cp = core7_mem.pool_new(64, 256 * 8)
+base = core7_mem.rc_alloc(cp, 256)
+i = 0
+loop i < 256 {
+    _ = __mem_st64(base + i * 8, i + 1)
+    i = i + 1
+}
+
+csum = 0
+t0 = time.monotonic_ns()
+next5 = 0
+i = 0
+loop i < 50000 {
+    _ = __mem_st64(base - 16, __mem_ld64(base - 16) + 1)
+    snap = base
+    idx = i & 255
+    if next5 == 0 {
+        rc = __mem_ld64(snap - 16)
+        sl = core7_mem.pool_pop_slot(cp)
+        if sl == 0 {
+            core7_mem.pool_destroy(cp)
+            print("OPT_W4_COW OOM")
+            exit(1)
+        }
+        _ = __mem_st64(snap - 16, rc - 1)
+        _ = __mem_st64(sl, 1)
+        nobj = sl + 16
+        j = 0
+        loop j < 2048 {
+            _ = __mem_st64(nobj + j, __mem_ld64(snap + j))
+            _ = __mem_st64(nobj + j + 8, __mem_ld64(snap + j + 8))
+            _ = __mem_st64(nobj + j + 16, __mem_ld64(snap + j + 16))
+            _ = __mem_st64(nobj + j + 24, __mem_ld64(snap + j + 24))
+            j = j + 32
+        }
+        _ = __mem_st64(nobj + idx * 8, (i % 97) + 1)
+        snap = nobj
+    }
+    next5 = next5 + 1
+    if next5 == 5 { next5 = 0 }
+    csum = csum + __mem_ld64(snap + idx * 8) + __mem_ld64(snap + ((idx + 127) & 255) * 8)
+    rc2 = __mem_ld64(snap - 16) - 1
+    if rc2 == 0 {
+        sl2 = snap - 16
+        _ = __mem_st64(sl2, 0)
+        core7_mem.pool_push_slot(cp, sl2)
+    } else {
+        _ = __mem_st64(snap - 16, rc2)
+    }
+    i = i + 1
+}
+t1 = time.monotonic_ns()
+core7_mem.pool_destroy(cp)
+d4 = (t1 - t0) / 100000
+print("OPT_W4_COW chk={csum} dt={d4}x0.1ms")

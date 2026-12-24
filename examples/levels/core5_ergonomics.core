@@ -1,0 +1,38 @@
+//! Core 5 — Scoped arena rewind, for..in, zero-copy slices, static UFCS, and top-level '?'.
+@core(5)
+import std.arena
+
+struct Point {
+    x: i64
+    y: i64
+}
+
+fn Point.move(self: Point, dx: i64, dy: i64) -> Point {
+    self.x += dx
+    self.y += dy
+    return self
+}
+
+fn Point.sum(self: Point) -> i64 {
+    return self.x + self.y
+}
+
+fn load_offset(ok: i64) -> Result[i64, i64] {
+    if ok == 0 { return Err(1) }
+    return Ok(10)
+}
+
+off = load_offset(1)?
+ar = arena.new(4096)
+acc = 0
+scope ar {
+    p = Point(12, 20)
+    q = p.move(off, 0)
+    for k in 0..4 {
+        acc = acc + k
+    }
+    acc = acc + q.sum()
+}
+arena.destroy(ar)
+print("core5_acc={acc}")
+exit(acc - 48)

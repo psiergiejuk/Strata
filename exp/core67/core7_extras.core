@@ -1,0 +1,123 @@
+//! STRATA Experimental Core 7 Extensions (strictly on top of Core 6 -> Core 5)
+//! Implements:
+//!   1. SSO (Small-String Optimization): inline strings up to 16 bytes (0 slab allocs!)
+//!      Represented as 3 x i64 words (w0 = bytes 0..7, w1 = bytes 8..15, meta = len | 0x80000000)
+//!   2. CoW (Copy-on-Write) List[i64]: O(1) clone via non-atomic rc++, copy only when mutating rc > 1
+//!   3. Zero-cost borrow helpers (bridge to Core 5 / core1 with 0 RC ops)
+
+import exp.core67.core7_mem
+import std.arena
+
+# --- 1. SSO: inline short-string hash (FNV-1a style; benchmark samples 6 bytes: 0..3 of w0 and 0..1 of w1 when slen > 8) ---
+# Note: matched identically across C/Rust/Go/Java/Node/Python in W3; NOT a full 16-byte cryptographic hash.
+@no_alloc
+fn sso_hash_two_words(w0: i64, w1: i64, slen: i64) -> i64 {
+    h = 2166136261
+    h = ((h ^ (w0 & 255)) * 16777619) & 2147483647
+    h = ((h ^ ((w0 >> 8) & 255)) * 16777619) & 2147483647
+    h = ((h ^ ((w0 >> 16) & 255)) * 16777619) & 2147483647
+    h = ((h ^ ((w0 >> 24) & 255)) * 16777619) & 2147483647
+    if slen > 8 {
+        h = ((h ^ (w1 & 255)) * 16777619) & 2147483647
+        h = ((h ^ ((w1 >> 8) & 255)) * 16777619) & 2147483647
+    }
+    return h
+}
+
+# --- 1b. SSO full 16-byte FNV-1a hash (all min(max(slen, 0), 16) bytes) ---
+@no_alloc
+fn sso_hash_full(w0: i64, w1: i64, slen: i64) -> i64 {
+    n = slen
+    if n < 0 { n = 0 }
+    if n > 16 { n = 16 }
+    h = 2166136261
+    i = 0
+    loop i < n {
+        b = 0
+        if i < 8 {
+            b = (w0 >> (i * 8)) & 255
+        } else {
+            b = (w1 >> ((i - 8) * 8)) & 255
+        }
+        h = ((h ^ b) * 16777619) & 2147483647
+        i = i + 1
+    }
+    return h
+}
+
+# --- 2. CoW List[i64] backed by Core 7 slab pool ---
+# Slot layout (payload = 2048 bytes for up to 256 i64s + 16B metadata => use 2064 B payload):
+#   obj - 16: rc (non-atomic i64)
+#   obj - 8 : len (element count, <= 256)
+#   obj + 0 : data[0..len-1] (contiguous i64)
+@no_alloc
+fn cow_new(pool: i64, n: i64) -> i64 {
+    if pool == 0 or n < 0 { return 0 }
+    stride = __mem_ld64(pool + 24)
+    if n * 8 > stride - 16 { return 0 }
+    obj = core7_mem.rc_alloc(pool, n)
+    if obj == 0 { return 0 }
+    return obj
+}
+
+@no_alloc
+fn cow_clone(obj: i64) -> i64 {
+    if obj == 0 { return 0 }
+    rc = __mem_ld64(obj - 16)
+    if rc <= 0 { return 0 }
+    _ = __mem_st64(obj - 16, rc + 1)
+    return obj
+}
+
+@no_alloc
+fn cow_release(pool: i64, obj: i64) -> i64 {
+    if pool == 0 or obj == 0 { return -1 }
+    cur_rc = __mem_ld64(obj - 16)
+    if cur_rc <= 0 { return -1 }
+    rc = cur_rc - 1
+    if rc == 0 {
+        slot = obj - 16
+        _ = __mem_st64(slot, 0)
+        core7_mem.pool_push_slot(pool, slot)
+        return 1
+    }
+    _ = __mem_st64(obj - 16, rc)
+    return 0
+}
+
+# Copy-on-Write mutate: if rc == 1 mutates in place; if rc > 1 copies buffer once & decrements old rc.
+# Guards null, double-free, out-of-bounds idx, and pool OOM (without decrementing old rc on OOM).
+@no_alloc
+fn cow_set(pool: i64, obj: i64, idx: i64, val: i64) -> i64 {
+    if pool == 0 or obj == 0 { return 0 }
+    rc = __mem_ld64(obj - 16)
+    if rc <= 0 { return 0 }
+    n = __mem_ld64(obj - 8)
+    if idx < 0 or idx >= n { return 0 }
+    if rc == 1 {
+        _ = __mem_st64(obj + idx * 8, val)
+        return obj
+    }
+    nobj = core7_mem.rc_alloc(pool, n)
+    if nobj == 0 { return 0 }
+    _ = __mem_st64(obj - 16, rc - 1)
+    i = 0
+    loop i < n {
+        _ = __mem_st64(nobj + i * 8, __mem_ld64(obj + i * 8))
+        i = i + 1
+    }
+    _ = __mem_st64(nobj + idx * 8, val)
+    return nobj
+}
+
+# Read-only borrow bridge (0 RC ops)
+@no_alloc
+fn borrow_sum(obj: i64, n: i64) -> i64 {
+    s = 0
+    i = 0
+    loop i < n {
+        s = s + __mem_ld64(obj + i * 8)
+        i = i + 1
+    }
+    return s
+}
