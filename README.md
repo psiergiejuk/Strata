@@ -5,7 +5,7 @@
 <h1 align="center">STRATA</h1>
 
 <p align="center">
-  <strong>Layered native programming system:</strong> <code>Core 4 → Core 0</code> → Linux ELF64 · Windows PE32+ · 1-File Linux + Windows <code>x86_64</code> SUEF v1 Binaries.<br/>
+  <strong>Layered native programming system:</strong> <code>Core 0..7</code> strict onion (native lowering <code>Core 5 → Core 0</code>; <code>Core 6–7</code> prototypes) → Linux ELF64 · Windows PE32+ · 1-File Linux + Windows <code>x86_64</code> SUEF v1 Binaries.<br/>
   Zero <code>libc</code> · Zero GC · Zero VM · Zero internal FFI.
 </p>
 
@@ -29,7 +29,7 @@
 ## Golden Rules
 
 - **Zero `libc`, zero GC, zero VM** — direct Linux/Windows syscalls and 100% explicit memory (`table`, `buf`, `std.arena`, `scope`, `defer`, `@must_close`).
-- **One layered compiler (`Core 4 → Core 0`)** — progressive lowering with no FFI boundary; write high-level logic and drop to `core1` assembly in the same `.core` file.
+- **One layered compiler (`Core 0 → Core 7` strict onion)** — native progressive lowering (`Core 5 → Core 0`, with `Core 6–7` via `exp/core67/*` prototypes) and no FFI boundary; write high-level logic and drop to `core1` assembly in the same `.core` file.
 - **Hardware-first data, SIMD & errors** — columnar `SoA` + runtime-dispatched AVX2/AVX-512 SIMD (with scalar fallback), opt-in `--vulkan` SPIR-V 1.3 compute, zero-cost `Option<T>` / `Result<T, E>` in `(rax, rdx)`, unconditional W^X.
 - **Quality is part of the language** — built-in `test`, `with mock`, `@mutate(100)`, `fuzz`, `benchmark`, static `--stack-budget` / `--emit-seccomp`, and Headless GUI testing (`ui.dump()`) — **0 bytes** in production binaries.
 - **Linux + Windows `x86_64` from one source** — emit Linux ELF64, Windows PE32+, or a **1-file SUEF v1 binary** (native PE32+ on Windows, `binfmt_misc` loader `strata-exec` on Linux).
@@ -113,17 +113,25 @@ Core 7 (arc)         weak, @shared, borrow, @no_rc, CoW, SSO, fused pipelines   
                           └─ Core 0  raw exit / bytes / emitter substrate       ◄─┘
 ```
 
-| Level | Rule Summary | Runnable Examples (2 per layer) |
+| Level | Rule Summary | Runnable Examples (`43` total: `2–7` per layer) |
 | :---: | --- | --- |
 | **`Core 0`** | Raw exit/emitter only; no `core1`, `fn`, loops, or stdlib | [`core0_raw.core`](examples/levels/core0_raw.core) · [`core0_const_exit.core`](examples/levels/core0_const_exit.core) |
 | **`Core 1`** | `core1 fn`, `@arch`, `clobbers(...)`, raw intrinsics; no `fn`/loops | [`core1_asm.core`](examples/levels/core1_asm.core) · [`core1_mfence_imm.core`](examples/levels/core1_mfence_imm.core) |
-| **`Core 2`** | Portable imperative core (`fn`, `struct`, `table`, `loop`, `match`); no effects/heap | [`core2_imperative.core`](examples/levels/core2_imperative.core) · [`core2_ring_buffer.core`](examples/levels/core2_ring_buffer.core) |
-| **`Core 3`** | `@pure`, `@no_alloc`, `@no_io`, `@mutate`, `defer`, `test`, `assert`; zero heap | [`core3_contracts.core`](examples/levels/core3_contracts.core) · [`core3_checksum_contract.core`](examples/levels/core3_checksum_contract.core) |
-| **`Core 4`** | Explicit `std.arena`, `list`, `flist`, `Result`/`Option`, `unwrap_or`; no `scope`/UFCS/`?` | [`core4_arena.core`](examples/levels/core4_arena.core) · [`core4_arena_collections.core`](examples/levels/core4_arena_collections.core) |
-| **`Core 5`** | `scope`, `for..in`, `strbuf.slice()`, `dict`, static UFCS, top-level `?`; no `class`/ARC | [`core5_ergonomics.core`](examples/levels/core5_ergonomics.core) · [`core5_scoped_vec2.core`](examples/levels/core5_scoped_vec2.core) · [`core5_strlist_slice_report.core`](examples/levels/core5_strlist_slice_report.core) · [`core5_rect_ufcs_bounds.core`](examples/levels/core5_rect_ufcs_bounds.core) · [`core5_nested_scope_pipeline.core`](examples/levels/core5_nested_scope_pipeline.core) |
-| **`Core 6`** | Zero-GC OOP on explicit arena (`deinit`, sealed/dyn dispatch)*; no hidden ARC | [`core6_oop.core`](examples/levels/core6_oop.core) · [`core6_scene_oop.core`](examples/levels/core6_scene_oop.core) · [`core6_rect_area_table.core`](examples/levels/core6_rect_area_table.core) · [`core6_soa_batch.core`](examples/levels/core6_soa_batch.core) · [`core6_scoped_raii.core`](examples/levels/core6_scoped_raii.core) |
-| **`Core 7`** | Slab ARC, Perceus reuse, CoW, SSO, fused pipelines* (strictly on `Core 6`) | [`core7_arc.core`](examples/levels/core7_arc.core) · [`core7_cow_sso_reuse.core`](examples/levels/core7_cow_sso_reuse.core) · [`core7_perceus_reuse.core`](examples/levels/core7_perceus_reuse.core) · [`core7_atomic_arc_lifecycle.core`](examples/levels/core7_atomic_arc_lifecycle.core) · [`core7_cow_borrow_chain.core`](examples/levels/core7_cow_borrow_chain.core) |
+| **`Core 2`** | Portable imperative core (`fn`, `struct`, `table`, `loop`, `match`); no effects/heap | [`core2_imperative.core`](examples/levels/core2_imperative.core) · [`core2_ring_buffer.core`](examples/levels/core2_ring_buffer.core) · [`core2_bitflags_fsm.core`](examples/levels/core2_bitflags_fsm.core) · [`core2_soa_stats.core`](examples/levels/core2_soa_stats.core) · [`core2_gcd_lcm.core`](examples/levels/core2_gcd_lcm.core) · [`core2_lut_crc.core`](examples/levels/core2_lut_crc.core) |
+| **`Core 3`** | `@pure`, `@no_alloc`, `@no_io`, `@no_recurse`, `@mutate`, `defer`, `test`, `assert`; zero heap | [`core3_contracts.core`](examples/levels/core3_contracts.core) · [`core3_checksum_contract.core`](examples/levels/core3_checksum_contract.core) · [`core3_range_clamp.core`](examples/levels/core3_range_clamp.core) · [`core3_stack_guard.core`](examples/levels/core3_stack_guard.core) · [`core3_rate_limiter.core`](examples/levels/core3_rate_limiter.core) · [`core3_fixed_parser.core`](examples/levels/core3_fixed_parser.core) |
+| **`Core 4`** | Explicit `std.arena`, `list`, `flist`, `Result`/`Option`, `unwrap_or`; no `scope`/UFCS/`?` | [`core4_arena.core`](examples/levels/core4_arena.core) · [`core4_arena_collections.core`](examples/levels/core4_arena_collections.core) · [`core4_option_lookup.core`](examples/levels/core4_option_lookup.core) · [`core4_arena_reset_loop.core`](examples/levels/core4_arena_reset_loop.core) · [`core4_flist_stats.core`](examples/levels/core4_flist_stats.core) · [`core4_dual_arena.core`](examples/levels/core4_dual_arena.core) |
+| **`Core 5`** | `scope`, `for..in`, `strbuf.slice()`, `dict`, static UFCS, top-level `?`; no `class`/ARC | [`core5_ergonomics.core`](examples/levels/core5_ergonomics.core) · [`core5_scoped_vec2.core`](examples/levels/core5_scoped_vec2.core) · [`core5_strlist_slice_report.core`](examples/levels/core5_strlist_slice_report.core) · [`core5_rect_ufcs_bounds.core`](examples/levels/core5_rect_ufcs_bounds.core) · [`core5_nested_scope_pipeline.core`](examples/levels/core5_nested_scope_pipeline.core) · [`core5_strbuf_csv_row.core`](examples/levels/core5_strbuf_csv_row.core) · [`core5_matrix2x2_ufcs.core`](examples/levels/core5_matrix2x2_ufcs.core) |
+| **`Core 6`** | Zero-GC OOP on explicit arena (`deinit`, `alloc_local`, sealed/dyn dispatch)*; no hidden ARC | [`core6_oop.core`](examples/levels/core6_oop.core) · [`core6_scene_oop.core`](examples/levels/core6_scene_oop.core) · [`core6_rect_area_table.core`](examples/levels/core6_rect_area_table.core) · [`core6_soa_batch.core`](examples/levels/core6_soa_batch.core) · [`core6_scoped_raii.core`](examples/levels/core6_scoped_raii.core) · [`core6_scale_transform.core`](examples/levels/core6_scale_transform.core) · [`core6_arena_checkpoint_oop.core`](examples/levels/core6_arena_checkpoint_oop.core) |
+| **`Core 7`** | Slab ARC, Perceus reuse, CoW, SSO, fused pipelines* (strictly on `Core 6`) | [`core7_arc.core`](examples/levels/core7_arc.core) · [`core7_cow_sso_reuse.core`](examples/levels/core7_cow_sso_reuse.core) · [`core7_perceus_reuse.core`](examples/levels/core7_perceus_reuse.core) · [`core7_atomic_arc_lifecycle.core`](examples/levels/core7_atomic_arc_lifecycle.core) · [`core7_cow_borrow_chain.core`](examples/levels/core7_cow_borrow_chain.core) · [`core7_sso_hash_collision.core`](examples/levels/core7_sso_hash_collision.core) · [`core7_rc_reuse_chain.core`](examples/levels/core7_rc_reuse_chain.core) |
 | **Multi-file** | Live 6-layer onion project (`Core 7 → 6 → 5 → 4 → 3 → 2`, `strata.toml`) | [`examples/levels/onion_app/`](examples/levels/onion_app/) |
+
+*Top-level `examples/*.core` (`32` full demos) by detected level (`strata core-level --check-imports -I .`):*
+- **`Core 0` (`3`):** `arith`, `exit42`, `file_io`
+- **`Core 2` (`11`):** `datetime_demo`, `fib`, `functions`, `hello`, `http_server`, `modules_demo`, `os_demo`, `re_demo`, `table_simd`, `table_soa`, `types_f64`
+- **`Core 3` (`4`):** `testing_demo`, `ui_login_demo`, `ui_notes_app`, `wx_exec_demo`
+- **`Core 4` (`2`):** `core4_demo`, `ergonomics_demo`
+- **`Core 5` (`11`):** `benchmark_studio`, `breakout_2d`, `concurrency_demo`, `core5_demo`, `game_platformer_demo`, `ipc_demo`, `sdup`, `strata_hop`, `tensor_bench`, `ui_dashboard_app`, `vulkan_bench`
+- **`Core 7` (`1`):** `telemetry_engine` *(uses fused iterator pipeline)*
 
 *(`*` `Core 6` and `Core 7` run today via `exp/core67/*` prototypes; see [docs/CORE6_CORE7.md](docs/CORE6_CORE7.md) for benchmarks and roadmap syntax.)*
 
@@ -235,7 +243,7 @@ core7_mem.pool_destroy(pool)
 </details>
 
 ```bash
-# Enforce layer caps, inspect features, and run the 251-assertion E2E + 100-mutant + 20-meta-mutant suite
+# Enforce layer caps, inspect features, and run the 287-assertion E2E + 100-mutant + 20-meta-mutant suite
 make core-level
 ./build/strata-core-level --explain-core --check-imports -I . examples/levels/core5_ergonomics.core
 make test-core-levels
@@ -256,7 +264,7 @@ make test-core-levels
 | **Architecture & Toolchain** | Strict onion (`Core 0..7`; native lowering `Core 5 → Core 0`), 16-file compiler map, 10 core binaries (`+strata-core-level`) + 2 adapters (`strata-lsp`, `strata-mcp`), PE32+ `.rsrc`, `STRACAP`, REPL v3, Golden Rules G1–G8 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) |
 | **Language Tutorial** | 30-chapter step-by-step guide from `hello.core` to `std.net` v2, `.spkg`, `--icon`, seccomp, `std.tensor`, `--vulkan` & REPL v3 | [docs/TUTORIAL.md](docs/TUTORIAL.md) |
 | **Packages & Registry** | Pure-STRATA `.spkg` package manager (`strata-pkg`), SemVer 2.0.0 ranges, transitive resolution, HMAC-SHA256 index signing & cache | [docs/PACKAGES.md](docs/PACKAGES.md) |
-| **Core 0–7 Levels & Enforcer** | Strict onion diagram, `@core(N)` / `strata.toml` / `--max-core` rules, `E6000`–`E6010` / `E6900`, `strata-core-level`, 25 runnable examples + 6-layer `onion_app` & mutation report | [docs/CORE_LEVELS.md](docs/CORE_LEVELS.md) |
+| **Core 0–7 Levels & Enforcer** | Strict onion diagram, `@core(N)` / `strata.toml` / `--max-core` rules, `E6000`–`E6010` / `E6900`, `strata-core-level`, 43 runnable examples + 6-layer `onion_app` & mutation report | [docs/CORE_LEVELS.md](docs/CORE_LEVELS.md) |
 | **Core 6 & Core 7 Prototype** | Two-layer Zero-GC OOP + Perceus ARC/slab/CoW/SSO design and 7-language `W1`–`W6` benchmarks | [docs/CORE6_CORE7.md](docs/CORE6_CORE7.md) |
 | **Core 4 & Core 5 Ergonomics** | Explicit arenas, `scope a { ... }`, nominal handles (`type Name = i64`), `for ... in`, static UFCS, top-level `?` vs Python/Java/Rust | [docs/CORE4_CORE5.md](docs/CORE4_CORE5.md) |
 | **Memory & Layer Contract** | Formal `Core 2` portable anchor, W^X invariants, and effect system (`@pure`, `@no_alloc`, `@no_io`, `@no_syscall`) | [docs/CORE2_CONTRACT.md](docs/CORE2_CONTRACT.md) |

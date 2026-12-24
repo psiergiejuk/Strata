@@ -11,7 +11,7 @@ syntax match strataComment "//.*$" contains=strataTodo
 syntax match strataComment "#.*$" contains=strataTodo
 syntax match strataDocCode contained "`[^`]*`"
 
-" Keywords across Core 4 -> Core 0
+" Keywords across Core 0..7 (native lowering Core 5 -> Core 0)
 syntax keyword strataKeyword pub fn core1 core2 clobbers extern struct enum type table buf var const import
 syntax keyword strataConditional if else match case when guard
 syntax keyword strataRepeat loop for in break continue

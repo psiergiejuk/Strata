@@ -5,7 +5,7 @@
 - **Core 0–7 strict onion enforcer (`docs/CORE_LEVELS.md`, `docs/CORE_LEVELS_REVIEW.md`):**
   - Added modular zero-`libc` `build/strata-core-level` (`87 KB`, split across `tools/strata_core_level.core`, `strata_core_level_patterns.core`, and `strata_core_level_rules.core` with `23` `@mutate(100)` rules mirrored 1:1 in `tests/core_levels_mutate.core`).
   - Integrated `core-level` into `tools/strata_cli.core` (`32` commands in `strata features`), live `source: "strata-core-level"` diagnostics (`E6000`–`E6010`/`E6900`) into `tools/strata_lsp.core`, `make test-core-levels` into `.github/workflows/ci.yml`, and `strata-core-level` into `make bootstrap` + Golden Rule G2 (`12` binaries).
-  - Added `25` runnable examples (`examples/levels/core0..core7_*.core`), 6-layer `examples/levels/onion_app/` (`Core 7 → 6 → 5 → 4 → 3 → 2`, `36, deinits=2`), `tests/test_core_levels.sh` (`251` assertions, `64/64` matrix, `20/20` meta-mutants), and `tests/tools/test_core_level_patterns.core` (`@mutate(100)`).
+  - Added `43` runnable examples (`examples/levels/core0..core7_*.core`: `2` each for `Core 0–1`, `6` each for `Core 2–4`, `7` each for `Core 5–7`), 6-layer `examples/levels/onion_app/` (`Core 7 → 6 → 5 → 4 → 3 → 2`, `36, deinits=2`), `tests/test_core_levels.sh` (`287` assertions, `64/64` matrix, `20/20` meta-mutants), and `tests/tools/test_core_level_patterns.core` (`@mutate(100)`).
 - **Compiler, Stdlib & `exp/core67/` updates:**
   - `std/arena.core`: added non-atomic Core 6 `@no_alloc fn alloc_local(a: Arena, size: i64) -> i64` (zero `mfence`); covered by unit & `@mutate(100)` tests in `tests/std/test_arena.core`.
   - `compiler/src/40_stmt_fn.core`: extended `parse_core1_fn` with `+=` (`rax += rdi|rsi|rdx|rcx`).
