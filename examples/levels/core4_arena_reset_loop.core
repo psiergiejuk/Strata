@@ -1,0 +1,25 @@
+//! Core 4 — Batch processing with explicit arena.mark() / arena.reset_to() (zero leaks across rounds).
+@core(4)
+import std.arena
+import std.list
+
+ar = arena.new(32768)
+base = arena.mark(ar)
+grand = 0
+round = 1
+loop round <= 5 {
+    batch = list.make(ar, 8)
+    j = 0
+    loop j < 4 {
+        list.push(batch, round * 10 + j)
+        j += 1
+    }
+    grand += list.total(batch)
+    _ = arena.reset_to(ar, base)
+    round += 1
+}
+after = arena.used(ar)
+arena.destroy(ar)
+print("core4_batch grand={grand} after={after}")
+if grand != 630 or after != base { exit(1) }
+exit(0)

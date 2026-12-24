@@ -1,0 +1,35 @@
+//! Core 5 — Scoped CSV record builder using std.strbuf, zero-copy slice(), std.dict, for..in, and top-level '?'.
+@core(5)
+import std.arena
+import std.strbuf
+import std.dict
+
+fn check_rows(n: i64) -> Result[i64, i64] {
+    if n <= 0 { return Err(1) }
+    return Ok(n)
+}
+
+rows = check_rows(3)?
+ar = arena.new(16384)
+used0 = arena.used(ar)
+bytes_written = 0
+score_sum = 0
+scope ar {
+    sb = strbuf.from_arena(ar, 128)
+    tbl = dict.init(ar, 8)
+    for i in 0..rows {
+        val = (i + 1) * 10
+        dict.put(tbl, i, val)
+        if i > 0 { _ = strbuf.push_byte(sb, 44) }
+        _ = strbuf.push_i64(sb, val)
+        score_sum += dict.fetch(tbl, i, 0)
+    }
+    row_view = strbuf.slice(sb)
+    bytes_written = row_view.len
+    print("core5_csv={row_view} sum={score_sum}")
+}
+restored = 0
+if arena.used(ar) == used0 { restored = 1 }
+arena.destroy(ar)
+if bytes_written != 8 or score_sum != 60 or restored != 1 { exit(1) }
+exit(0)

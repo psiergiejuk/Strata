@@ -1,0 +1,31 @@
+//! Core 6 — Two-phase arena checkpoint with deterministic OOP deinit counts across temporary and kept shapes.
+//! Note: tag=0 is rectangle (a*b) in exp.core67.core6_oop.
+@core(6)
+import std.arena
+import exp.core67.core6_oop
+
+ar = arena.new(65536)
+deinits_buf = arena.alloc_local(ar, 16)
+_ = __mem_st64(deinits_buf, 0)
+
+kept = core6_oop.shape_new_on(ar, 0, 5, 4)
+kept_area = core6_oop.shape_area(kept)
+mark = arena.mark(ar)
+
+tmp_sum = 0
+i = 1
+loop i <= 3 {
+    t = core6_oop.shape_new_on(ar, 0, i + 1, 2)
+    tmp_sum += core6_oop.shape_area(t)
+    _ = core6_oop.shape_deinit(t, deinits_buf)
+    i += 1
+}
+_ = arena.reset_to(ar, mark)
+after_reset = arena.used(ar)
+_ = core6_oop.shape_deinit(kept, deinits_buf)
+deinits = __mem_ld64(deinits_buf)
+arena.destroy(ar)
+
+print("core6_checkpoint kept={kept_area} tmp_sum={tmp_sum} deinits={deinits}")
+if kept_area != 20 or tmp_sum != 18 or after_reset != mark or deinits != 4 { exit(1) }
+exit(0)

@@ -1,0 +1,51 @@
+//! Core 5 — Static UFCS Mat2 value type with scope arena and for..in iteration.
+@core(5)
+import std.arena
+
+struct Mat2 {
+    a: i64
+    b: i64
+    c: i64
+    d: i64
+}
+
+fn Mat2.det(self: Mat2) -> i64 {
+    return self.a * self.d - self.b * self.c
+}
+
+fn Mat2.trace(self: Mat2) -> i64 {
+    return self.a + self.d
+}
+
+fn Mat2.scale(self: Mat2, k: i64) -> Mat2 {
+    self.a *= k
+    self.b *= k
+    self.c *= k
+    self.d *= k
+    return self
+}
+
+fn require_pos(n: i64) -> Result[i64, i64] {
+    if n <= 0 { return Err(1) }
+    return Ok(n)
+}
+
+steps = require_pos(2)?
+ar = arena.new(8192)
+used0 = arena.used(ar)
+acc_det = 0
+acc_tr = 0
+scope ar {
+    m = Mat2(3, 1, 2, 4)
+    for k in 1..(steps + 1) {
+        ms = m.scale(k)
+        acc_det += ms.det()
+        acc_tr += ms.trace()
+    }
+}
+restored = 0
+if arena.used(ar) == used0 { restored = 1 }
+arena.destroy(ar)
+print("core5_mat2 det={acc_det} trace={acc_tr} restored={restored}")
+if acc_det != 50 or acc_tr != 21 or restored != 1 { exit(1) }
+exit(0)

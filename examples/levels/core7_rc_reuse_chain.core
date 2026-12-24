@@ -1,0 +1,30 @@
+//! Core 7 — Slab RC retain + Perceus rc_reuse_or_alloc chain (shared vs unique reuse paths) and exact deinit count.
+@core(7)
+import std.arena
+import exp.core67.core7_mem
+
+ar = arena.new(16384)
+deinits_buf = arena.alloc(ar, 16)
+_ = __mem_st64(deinits_buf, 0)
+
+pool = core7_mem.pool_new(8, 128)
+o1 = core7_mem.rc_alloc(pool, 7)
+_ = core7_mem.rc_retain(o1)
+// Shared (rc=2): rc_reuse_or_alloc decrements o1 and allocates a distinct slot o2 (deinits=0)
+o2 = core7_mem.rc_reuse_or_alloc(pool, o1, 7, deinits_buf)
+shared_diff = 0
+if o2 != o1 { shared_diff = 1 }
+// Unique (rc=1): rc_reuse_or_alloc deinits the old value (deinits=1) and reuses slot o2 in place
+o3 = core7_mem.rc_reuse_or_alloc(pool, o2, 7, deinits_buf)
+unique_same = 0
+if o3 == o2 { unique_same = 1 }
+// Final releases: o1 (deinits=2) and reused o3 (deinits=3)
+_ = core7_mem.rc_release(pool, o1, deinits_buf)
+_ = core7_mem.rc_release(pool, o3, deinits_buf)
+deinits = __mem_ld64(deinits_buf)
+core7_mem.pool_destroy(pool)
+arena.destroy(ar)
+
+print("core7_reuse shared_diff={shared_diff} unique_same={unique_same} deinits={deinits}")
+if shared_diff != 1 or unique_same != 1 or deinits != 3 { exit(1) }
+exit(0)
