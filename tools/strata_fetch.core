@@ -60,6 +60,7 @@ buf _git_revbuf[128]
 var g_git_ppos: i64
 var g_use_git_dest: i64
 var g_git_dest_len: i64
+var g_envp: i64
 
 # Collected *.core relative paths during recursive walk (max 512)
 table files[512] {
@@ -595,6 +596,23 @@ fn _toml_starts(pos: i64, end: i64, pfx: []u8) -> i64 {
 }
 
 @no_alloc
+fn _valid_scp_git_url(gs: i64, gl: i64) -> i64 {
+    if gl < 5 or _toml[gs] == 45 { return 0 }
+    at = -1; col = -1
+    for k in 0..gl {
+        c = _toml[gs + k]
+        if c <= 32 or c >= 127 or c == 59 or c == 124 or c == 38 or c == 36 or c == 96 { return 0 }
+        if c == 64 { if at >= 0 or col >= 0 { return 0 }; at = k }
+        if c == 58 { if col >= 0 { return 0 }; col = k }
+        if c == 47 and col < 0 { return 0 }
+    }
+    if at <= 0 or col <= at + 1 or col >= gl - 1 { return 0 }
+    if _toml[gs + at + 1] == 45 or _toml[gs + col + 1] == 47 or _toml[gs + col + 1] == 45 { return 0 }
+    for k in 0..(gl - 1) { if k > col and _toml[gs + k] == 46 and _toml[gs + k + 1] == 46 { return 0 } }
+    return 1
+}
+
+@no_alloc
 fn _valid_git_url(gs: i64, gl: i64) -> i64 {
     if gl <= 0 or _toml[gs] == 45 { return 0 }
     ge = gs + gl
@@ -603,7 +621,7 @@ fn _valid_git_url(gs: i64, gl: i64) -> i64 {
     if _toml_starts(gs, ge, "http://") == 1 { ok = 1 }
     if _toml_starts(gs, ge, "ssh://") == 1 { ok = 1 }
     if _toml_starts(gs, ge, "file://") == 1 { ok = 1 }
-    if ok == 0 { return 0 }
+    if ok == 0 { return _valid_scp_git_url(gs, gl) }
     for k in 0..gl {
         c = _toml[gs + k]
         if c <= 32 or c == 127 { return 0 }
@@ -719,14 +737,44 @@ fn _env_set(idx: i64, val: i64) {
 }
 
 @no_alloc
+fn _env_pfx(ep: i64, pfx: []u8) -> i64 {
+    pl = pfx.len
+    for i in 0..pl {
+        if strata_common.rd_u8(ep + i) != pfx[i] { return 0 }
+    }
+    return 1
+}
+
+@no_alloc
+fn _fill_git_env() {
+    _env_set(0, _gp_cstr("PATH=/usr/bin:/bin"))
+    _env_set(1, _gp_cstr("GIT_TERMINAL_PROMPT=0"))
+    n = 2
+    if g_envp != 0 {
+        ei = 0
+        loop n < 7 and ei < 256 {
+            ep = rd_u64(g_envp + ei * 8)
+            if ep == 0 { break }
+            keep = 0
+            if _env_pfx(ep, "HOME=") == 1 { keep = 1 }
+            if _env_pfx(ep, "USER=") == 1 { keep = 1 }
+            if _env_pfx(ep, "SSH_AUTH_SOCK=") == 1 { keep = 1 }
+            if _env_pfx(ep, "GIT_SSH_COMMAND=") == 1 { keep = 1 }
+            if _env_pfx(ep, "GIT_SSH=") == 1 { keep = 1 }
+            if keep == 1 { _env_set(n, ep); n += 1 }
+            ei += 1
+        }
+    }
+    _env_set(n, 0)
+}
+
+@no_alloc
 fn _run_exec_capture(bin_p: i64, out_buf_p: i64, out_cap: i64) -> i64 {
     # When out_cap > 0, captures stdout into out_buf_p; returns exit code (0=ok, else <0 or >0).
     # When out_cap == 0, redirects stdout/stderr to /dev/null.
     asl = _git_argv[0..256]
     esl = _git_env[0..64]
-    _env_set(0, _gp_cstr("PATH=/usr/bin:/bin"))
-    _env_set(1, _gp_cstr("GIT_TERMINAL_PROMPT=0"))
-    _env_set(2, 0)
+    _fill_git_env()
     psl = _git_pipe[0..16]
     pptr = sys.slice_ptr(psl)
     rfd = -1
@@ -800,7 +848,7 @@ fn _fetch_git_dep(di: i64, want_json: i64) -> i64 {
         return 0
     }
     if _valid_git_url(gs, gl) == 0 {
-        _emit_err(want_json, "Disallowed or invalid git dependency URL (allowed: https, http, ssh, file)")
+        _emit_err(want_json, "Disallowed or invalid git dependency URL (allowed: https, http, ssh, file, user@host:path)")
         return 0
     }
     if _valid_git_rev(rs, rl) == 0 {
@@ -934,6 +982,7 @@ fn _emit_err(want_json: i64, msg: []u8) {
 # ---------------------------------------------------------------------------
 argc = os.argc()
 argv_ptr = __sys_argv_ptr()
+g_envp = argv_ptr + (argc + 1) * 8
 want_json = 0
 ai = 1
 loop ai < argc {
