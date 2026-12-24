@@ -763,7 +763,7 @@ fn _print_help(fd: i64) {
     _puts(fd, "  search [query] [--registry URL] [--key-file F] [--json]\n")
     _puts(fd, "  pkg <pack|unpack|inspect|index> ...\n")
     _puts(fd, "  clean [--json]\n")
-    _puts(fd, "  sign / verify-sig / inspect / exec / repl (REPL v3: fn, loops, :fns, :load, :disasm) / log / dev / features\n")
+    _puts(fd, "  sign / verify-sig / inspect / exec / repl [--jit] [file.core] (REPL v4: TTY, Core 0..7, :save/:load/:time/:type/:del) / log / dev / features\n")
     _puts(fd, "  --version | -v | --help | -h\n")
 }
 
@@ -1297,6 +1297,7 @@ if argc < 2 {
 
 cmd = os.argv(1)
 stratac_bin = _resolve_tool("build/stratac", "bin/stratac")
+repl_bin = _resolve_tool("build/strata-repl", "bin/strata-repl")
 exec_bin = _resolve_tool("build/strata-exec", "bin/strata-exec")
 pack_bin = _resolve_tool("build/strata-pack", "bin/strata-pack")
 doc_bin = _resolve_tool("build/strata-doc", "bin/strata-doc")
@@ -3245,30 +3246,26 @@ if is_pkg_cmd == 1 and sys.access(pkg_bin, 1) == 0 {
     exit(prc)
 }
 
-# 1) repl [file.core] -> native build/stratac --repl [file.core]
-if strata_common.str_eq(cmd, "repl") == 1 and (argc == 2 or argc == 3) and sys.access(stratac_bin, 1) == 0 {
-    if argc == 3 {
-        av = _argv3(stratac_bin, fl_repl, rd_u64(argv_ptr + 16))
-    } else {
-        av = _argv2(stratac_bin, fl_repl)
+# 1) repl [--jit] [file.core] -> build/strata-repl (v4, Core 0..7 + TTY); --jit or fallback -> build/stratac --repl
+if strata_common.str_eq(cmd, "repl") == 1 and argc >= 2 and argc <= 4 {
+    use_jit = 0; rfile = 0
+    if argc >= 3 and _cstr_eq(rd_u64(argv_ptr + 16), "--jit") == 1 { use_jit = 1; if argc == 4 { rfile = rd_u64(argv_ptr + 24) } }
+    else if argc == 3 { rfile = rd_u64(argv_ptr + 16) }
+    if use_jit == 0 and sys.access(repl_bin, 1) == 0 {
+        if rfile != 0 { av = _argv2(repl_bin, rfile) } else { _align8_pool(); av = _pool_cur(); _wr_u64_pool(repl_bin); _wr_u64_pool(0) }
+        sys.execve(repl_bin, av, envp_ptr); exit(127)
     }
-    sys.execve(stratac_bin, av, envp_ptr)
-    exit(127)
+    if sys.access(stratac_bin, 1) == 0 {
+        if rfile != 0 { av = _argv3(stratac_bin, fl_repl, rfile) } else { av = _argv2(stratac_bin, fl_repl) }
+        sys.execve(stratac_bin, av, envp_ptr); exit(127)
+    }
 }
 
 # 2) exec <bin> [args...] -> native build/strata-exec
 if strata_common.str_eq(cmd, "exec") == 1 and argc >= 3 and sys.access(exec_bin, 1) == 0 {
-    _align8_pool()
-    av = _pool_cur()
-    _wr_u64_pool(exec_bin)
-    i = 2
-    loop i < argc {
-        _wr_u64_pool(rd_u64(argv_ptr + i * 8))
-        i += 1
-    }
-    _wr_u64_pool(0)
-    sys.execve(exec_bin, av, envp_ptr)
-    exit(127)
+    _align8_pool(); av = _pool_cur(); _wr_u64_pool(exec_bin)
+    i = 2; loop i < argc { _wr_u64_pool(rd_u64(argv_ptr + i * 8)); i += 1 }
+    _wr_u64_pool(0); sys.execve(exec_bin, av, envp_ptr); exit(127)
 }
 
 # 3) inspect [--json] <bin> -> native build/strata-exec --inspect (zero Python)

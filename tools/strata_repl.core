@@ -1,0 +1,1351 @@
+//! STRATA Native Interactive REPL v4 (`build/strata-repl`, zero-Python, zero-libc, static W^X).
+//! Features:
+//!   - Full STRATA language via incremental `stratac` + automatic `strata-c67` lowering for Core 6/7
+//!     (`import std.*`, `f64`, `struct`, `enum`, `table`, `buf`, `match`, `class`, `interface`, `@shared`, `fused`).
+//!   - Raw `termios` line editor when stdin is a TTY: ↑/↓ history, ←/→ cursor, Home/End, Ctrl+A/E/U/K/L/D,
+//!     Delete, and Tab completion for commands, keywords, and `std.*` modules (falls back cleanly on pipes).
+//!   - Transactional rollback on compile or runtime error, clean delta output (no repeated prior prints),
+//!     `:vars`, `:fns`, `:decls`, `:imports`, `:history`, `:save <f>`, `:load <f>`, `:time <code>`,
+//!     `:type <expr>`, `:del <name>`, `:clear`, `:reset`, `:help`, `:quit`.
+//! Usage: strata-repl [file.core]
+
+import std.atomic
+import std.fs
+import std.os
+import std.sys
+import std.time
+import strata_common
+
+@target(linux)
+@arch(x86_64)
+core1 fn _ioctl(fd: i64, req: i64, arg: i64) -> i64 clobbers(rax, rcx, r11) {
+    rax = 16
+    rdi = fd
+    rsi = req
+    rdx = arg
+    syscall
+    ret
+}
+
+# ---- Fixed static pools (zero heap, zero libc) ----
+buf _orig_tios[128]
+buf _raw_tios[128]
+buf _ch_buf[8]
+buf _line_buf[4096]
+buf _block_buf[32768]
+buf _tmp_buf[32768]
+buf _pvar_buf[128]
+buf _path_buf[512]
+buf _stratac_bin[512]
+buf _c67_bin[512]
+buf _src_path[128]
+buf _c5_path[128]
+buf _bin_path[128]
+buf _out_path[128]
+buf _err_path[128]
+buf _src_pool[262144]
+buf _out_buf[65536]
+buf _err_buf[16384]
+buf _file_buf[262144]
+buf _hist_pool[32768]
+buf _imp_pool[16384]
+buf _decl_pool[131072]
+buf _decl_names[8192]
+buf _stmt_pool[131072]
+buf _last_val[512]
+buf _argv_arr[128]
+buf _wstat[16]
+buf _num_buf[32]
+buf _comp_buf[128]
+
+table _hist[64] { off: i64, len: i64 }
+table _imps[64] { off: i64, len: i64 }
+table _decls[256] { off: i64, len: i64, noff: i64, nlen: i64, kind: i64 }
+table _stmts[512] { off: i64, len: i64 }
+
+var g_envp: i64
+var g_is_tty: i64
+var g_pid: i64
+var g_src_len: i64
+var g_hist_cnt: i64
+var g_hist_pos: i64
+var g_imp_cnt: i64
+var g_imp_pos: i64
+var g_decl_cnt: i64
+var g_decl_pos: i64
+var g_dn_pos: i64
+var g_stmt_cnt: i64
+var g_stmt_pos: i64
+var g_last_len: i64
+var g_has_c67: i64
+var g_quiet_mark: i64
+var g_save_imp_cnt: i64
+var g_save_imp_pos: i64
+var g_save_decl_cnt: i64
+var g_save_decl_pos: i64
+var g_save_dn_pos: i64
+var g_save_stmt_cnt: i64
+var g_save_stmt_pos: i64
+var g_save_last_len: i64
+var g_save_repl_idx: i64
+var g_repl_idx: i64
+
+# ---- Tiny byte / string helpers (reusing strata_common.rd_u8 / wr_u8) ----
+@no_alloc
+fn _bp(s: []u8) -> i64 = sys.slice_ptr(s)
+
+@no_alloc
+fn _is_sp(c: i64) -> i64 {
+    if c == 32 or c == 9 or c == 13 or c == 10 { return 1 }
+    return 0
+}
+
+@no_alloc
+fn _is_id(c: i64) -> i64 {
+    if c >= 48 and c <= 57 { return 1 }
+    if c >= 65 and c <= 90 { return 1 }
+    if c >= 97 and c <= 122 { return 1 }
+    if c == 95 { return 1 }
+    return 0
+}
+
+@no_alloc
+fn _mem_eq(a: i64, b: i64, n: i64) -> i64 {
+    for i in 0..n {
+        if strata_common.rd_u8(a + i) != strata_common.rd_u8(b + i) { return 0 }
+    }
+    return 1
+}
+
+@no_alloc
+fn _lit_eq(p: i64, l: i64, lit: []u8) -> i64 {
+    if l != lit.len { return 0 }
+    return _mem_eq(p, _bp(lit), l)
+}
+
+@no_alloc
+fn _starts(p: i64, l: i64, lit: []u8) -> i64 {
+    if l < lit.len { return 0 }
+    return _mem_eq(p, _bp(lit), lit.len)
+}
+
+@no_alloc
+fn _copy(dst: i64, src: i64, n: i64) {
+    for i in 0..n { strata_common.wr_u8(dst + i, strata_common.rd_u8(src + i)) }
+}
+
+@no_alloc
+fn _cstr_copy(dst: i64, lit: []u8, cap: i64) -> i64 {
+    n = lit.len
+    if n >= cap { n = cap - 1 }
+    _copy(dst, _bp(lit), n)
+    strata_common.wr_u8(dst + n, 0)
+    return n
+}
+
+@no_alloc
+fn _trim_span(p: i64, l: i64) -> i64 {
+    # Returns packed (start_off << 32) | new_len relative to p
+    s = 0
+    e = l
+    loop s < e and _is_sp(strata_common.rd_u8(p + s)) == 1 { s += 1 }
+    loop e > s and _is_sp(strata_common.rd_u8(p + e - 1)) == 1 { e -= 1 }
+    return (s * 4294967296) + (e - s)
+}
+
+@no_alloc
+fn _contains(p: i64, l: i64, sub: []u8) -> i64 {
+    sl = sub.len
+    if sl == 0 { return 1 }
+    if l < sl { return 0 }
+    sp = _bp(sub)
+    lim = l - sl + 1
+    for i in 0..lim {
+        if _mem_eq(p + i, sp, sl) == 1 { return 1 }
+    }
+    return 0
+}
+
+@no_alloc
+fn _kw_at(p: i64, l: i64, off: i64, kw: []u8) -> i64 {
+    kl = kw.len
+    if off + kl > l { return 0 }
+    if _mem_eq(p + off, _bp(kw), kl) == 0 { return 0 }
+    if off > 0 and _is_id(strata_common.rd_u8(p + off - 1)) == 1 { return 0 }
+    if off + kl < l and _is_id(strata_common.rd_u8(p + off + kl)) == 1 { return 0 }
+    return 1
+}
+
+@no_alloc
+fn _put_u64(dst: i64, v: i64) -> i64 {
+    if v == 0 { strata_common.wr_u8(dst, 48); return 1 }
+    n = 0
+    x = v
+    if x < 0 { strata_common.wr_u8(dst, 45); x = 0 - x; n = 1 }
+    ds = 0
+    loop x > 0 {
+        strata_common.wr_u8(dst + n + ds, 48 + (x % 10))
+        x = x / 10
+        ds += 1
+    }
+    lo = 0
+    hi = ds - 1
+    loop lo < hi {
+        t = strata_common.rd_u8(dst + n + lo)
+        strata_common.wr_u8(dst + n + lo, strata_common.rd_u8(dst + n + hi))
+        strata_common.wr_u8(dst + n + hi, t)
+        lo += 1
+        hi -= 1
+    }
+    return n + ds
+}
+
+@no_alloc
+fn _write_u64(fd: i64, v: i64) {
+    tmp = _bp(_num_buf[0..32])
+    n = _put_u64(tmp, v)
+    strata_common.write_all(fd, tmp, n)
+}
+
+@no_alloc
+fn _mk_tmp_path(dst: i64, tag: []u8) {
+    k = _cstr_copy(dst, "/tmp/strata_repl_", 120)
+    k = k + _put_u64(dst + k, g_pid)
+    for i in 0..tag.len { strata_common.wr_u8(dst + k + i, tag[i]) }
+    strata_common.wr_u8(dst + k + tag.len, 0)
+}
+
+@no_alloc
+fn _resolve_bin(dst: i64, p1: []u8, p2: []u8, argv0: i64, leaf: []u8) {
+    _ = _cstr_copy(dst, p1, 512)
+    if sys.access(dst, 1) == 0 { return }
+    _ = _cstr_copy(dst, p2, 512)
+    if sys.access(dst, 1) == 0 { return }
+    # Try sibling of argv[0]
+    a0l = strata_common.cstr_len(argv0)
+    slash = -1
+    for i in 0..a0l { if strata_common.rd_u8(argv0 + i) == 47 { slash = i } }
+    if slash >= 0 and slash + 1 + leaf.len < 511 {
+        _copy(dst, argv0, slash + 1)
+        _copy(dst + slash + 1, _bp(leaf), leaf.len)
+        strata_common.wr_u8(dst + slash + 1 + leaf.len, 0)
+        if sys.access(dst, 1) == 0 { return }
+    }
+    _ = _cstr_copy(dst, leaf, 512)
+}
+
+# ---- Source assembly buffer helpers ----
+@no_alloc
+fn _sb_ch(c: i64) {
+    if g_src_len < 262140 {
+        strata_common.wr_u8(_bp(_src_pool[0..262144]) + g_src_len, c)
+        g_src_len += 1
+    }
+}
+
+@no_alloc
+fn _sb_str(s: []u8) {
+    for i in 0..s.len { _sb_ch(s[i]) }
+}
+
+@no_alloc
+fn _sb_mem(p: i64, l: i64) {
+    for i in 0..l { _sb_ch(strata_common.rd_u8(p + i)) }
+}
+
+# ---- Subprocess & file helpers ----
+@no_alloc
+fn _write_file(path_p: i64, ptr: i64, n: i64) -> i64 {
+    fd = sys.open(path_p, 577, 420)  # O_WRONLY|O_CREAT|O_TRUNC, 0644
+    if fd < 0 { return -1 }
+    rc = strata_common.write_all(fd, ptr, n)
+    sys.close(fd)
+    return rc
+}
+
+@no_alloc
+fn _read_file(path_p: i64, dst: i64, cap: i64) -> i64 {
+    fd = sys.open(path_p, 0, 0)
+    if fd < 0 { return -1 }
+    tot = 0
+    loop tot < cap {
+        r = sys.read(fd, dst + tot, cap - tot)
+        if r <= 0 { break }
+        tot += r
+    }
+    sys.close(fd)
+    return tot
+}
+
+@no_alloc
+fn _av_set(idx: i64, p: i64) {
+    atomic.store(_bp(_argv_arr[0..128]) + idx * 8, p)
+}
+
+@no_alloc
+fn _spawn_io(bin_p: i64, out_p: i64, err_p: i64) -> i64 {
+    pid = sys.fork()
+    if pid < 0 { return -1 }
+    if pid == 0 {
+        if out_p != 0 {
+            ofd = sys.open(out_p, 577, 420)
+            if ofd >= 0 { sys.dup2(ofd, 1); sys.close(ofd) }
+        }
+        if err_p != 0 {
+            efd = sys.open(err_p, 577, 420)
+            if efd >= 0 { sys.dup2(efd, 2); sys.close(efd) }
+        }
+        sys.execve(bin_p, _bp(_argv_arr[0..128]), g_envp)
+        exit(127)
+    }
+    wp = _bp(_wstat[0..16])
+    atomic.store(wp, 0)
+    if sys.wait4(pid, wp, 0, 0) < 0 { return -1 }
+    return strata_common.wait_rc(fs.rd_u32(wp))
+}
+
+# ---- Raw termios line editor (TTY) + plain reader (pipe) ----
+@no_alloc
+fn _tty_enter() {
+    if g_is_tty == 0 { return }
+    op = _bp(_orig_tios[0..128])
+    rp = _bp(_raw_tios[0..128])
+    _copy(rp, op, 60)
+    # Disable ECHO (0x08) and ICANON (0x02) in c_lflag (u32 at offset 12); keep ISIG & OPOST
+    lf = fs.rd_u32(rp + 12)
+    lf = lf & (0 - 11)
+    strata_common.wr_u8(rp + 12, lf & 255)
+    strata_common.wr_u8(rp + 13, (lf / 256) & 255)
+    strata_common.wr_u8(rp + 14, (lf / 65536) & 255)
+    strata_common.wr_u8(rp + 15, (lf / 16777216) & 255)
+    # VMIN = 1, VTIME = 0 (c_cc[6]=VMIN, c_cc[5]=VTIME on Linux x86-64 -> 17+6=23, 17+5=22)
+    strata_common.wr_u8(rp + 22, 0)
+    strata_common.wr_u8(rp + 23, 1)
+    _ = _ioctl(0, 0x5402, rp)
+}
+
+@no_alloc
+fn _tty_leave() {
+    if g_is_tty == 0 { return }
+    _ = _ioctl(0, 0x5402, _bp(_orig_tios[0..128]))
+}
+
+@no_alloc
+fn _read_byte() -> i64 {
+    p = _bp(_ch_buf[0..8])
+    r = sys.read(0, p, 1)
+    if r <= 0 { return -1 }
+    return strata_common.rd_u8(p)
+}
+
+@no_alloc
+fn _put_esc_csi(seq: []u8) {
+    ep = _bp(_ch_buf[0..8])
+    strata_common.wr_u8(ep, 27)
+    strata_common.wr_u8(ep + 1, 91)
+    strata_common.write_all(1, ep, 2)
+    if seq.len > 0 { strata_common.puts(1, seq) }
+}
+
+@no_alloc
+fn _put_clear_screen() {
+    _put_esc_csi("2J")
+    _put_esc_csi("H")
+}
+
+@no_alloc
+fn _redraw_line(prompt: []u8, buf_p: i64, ln: i64, cur: i64) {
+    strata_common.puts(1, "\r")
+    _put_esc_csi("2K")
+    strata_common.puts(1, prompt)
+    if ln > 0 { strata_common.write_all(1, buf_p, ln) }
+    back = ln - cur
+    if back > 0 {
+        _put_esc_csi("")
+        _write_u64(1, back)
+        strata_common.puts(1, "D")
+    }
+}
+
+@no_alloc
+fn _hist_push(p: i64, l: i64) {
+    if l <= 0 or l > 4090 { return }
+    if g_hist_cnt > 0 {
+        po = _hist.off[g_hist_cnt - 1]
+        pl = _hist.len[g_hist_cnt - 1]
+        if pl == l and _mem_eq(_bp(_hist_pool[0..32768]) + po, p, l) == 1 { return }
+    }
+    if g_hist_cnt >= 64 or g_hist_pos + l >= 32760 {
+        # Simple wrap: reset history storage cleanly when full
+        g_hist_cnt = 0
+        g_hist_pos = 0
+    }
+    _copy(_bp(_hist_pool[0..32768]) + g_hist_pos, p, l)
+    _hist.off[g_hist_cnt] = g_hist_pos
+    _hist.len[g_hist_cnt] = l
+    g_hist_pos += l
+    g_hist_cnt += 1
+}
+
+@no_alloc
+fn _try_complete_one(pfx_p: i64, pfx_l: i64, cand: []u8, match_cnt: i64, out_p: i64) -> i64 {
+    if cand.len < pfx_l { return match_cnt }
+    if _mem_eq(pfx_p, _bp(cand), pfx_l) == 0 { return match_cnt }
+    if match_cnt == 0 {
+        _copy(out_p, _bp(cand), cand.len)
+        strata_common.wr_u8(out_p + cand.len, 0)
+    } else {
+        # Longest common prefix across matches
+        ol = strata_common.cstr_len(out_p)
+        m = 0
+        loop m < ol and m < cand.len and strata_common.rd_u8(out_p + m) == cand[m] { m += 1 }
+        strata_common.wr_u8(out_p + m, 0)
+    }
+    return match_cnt + 1
+}
+
+@no_alloc
+fn _tab_complete(buf_p: i64, ln: i64, cur: i64) -> i64 {
+    # Returns new line length (cursor moves to end of completed token)
+    if cur != ln or ln == 0 { return ln }
+    ws = ln
+    loop ws > 0 {
+        c = strata_common.rd_u8(buf_p + ws - 1)
+        if _is_id(c) == 1 or c == 58 or c == 46 or c == 64 { ws -= 1 } else { break }
+    }
+    pl = ln - ws
+    if pl == 0 { return ln }
+    op = _bp(_comp_buf[0..128])
+    pp = buf_p + ws
+    mc = 0
+    mc = _try_complete_one(pp, pl, ":help", mc, op)
+    mc = _try_complete_one(pp, pl, ":vars", mc, op)
+    mc = _try_complete_one(pp, pl, ":fns", mc, op)
+    mc = _try_complete_one(pp, pl, ":decls", mc, op)
+    mc = _try_complete_one(pp, pl, ":imports", mc, op)
+    mc = _try_complete_one(pp, pl, ":history", mc, op)
+    mc = _try_complete_one(pp, pl, ":save", mc, op)
+    mc = _try_complete_one(pp, pl, ":load", mc, op)
+    mc = _try_complete_one(pp, pl, ":time", mc, op)
+    mc = _try_complete_one(pp, pl, ":type", mc, op)
+    mc = _try_complete_one(pp, pl, ":del", mc, op)
+    mc = _try_complete_one(pp, pl, ":clear", mc, op)
+    mc = _try_complete_one(pp, pl, ":reset", mc, op)
+    mc = _try_complete_one(pp, pl, ":quit", mc, op)
+    mc = _try_complete_one(pp, pl, "class", mc, op)
+    mc = _try_complete_one(pp, pl, "interface", mc, op)
+    mc = _try_complete_one(pp, pl, "@shared", mc, op)
+    mc = _try_complete_one(pp, pl, "struct", mc, op)
+    mc = _try_complete_one(pp, pl, "enum", mc, op)
+    mc = _try_complete_one(pp, pl, "table", mc, op)
+    mc = _try_complete_one(pp, pl, "import", mc, op)
+    mc = _try_complete_one(pp, pl, "match", mc, op)
+    mc = _try_complete_one(pp, pl, "fused", mc, op)
+    mc = _try_complete_one(pp, pl, "with", mc, op)
+    mc = _try_complete_one(pp, pl, "std.math", mc, op)
+    mc = _try_complete_one(pp, pl, "std.arena", mc, op)
+    mc = _try_complete_one(pp, pl, "std.string", mc, op)
+    mc = _try_complete_one(pp, pl, "std.list", mc, op)
+    mc = _try_complete_one(pp, pl, "std.dict", mc, op)
+    mc = _try_complete_one(pp, pl, "std.fs", mc, op)
+    mc = _try_complete_one(pp, pl, "std.net", mc, op)
+    mc = _try_complete_one(pp, pl, "std.log", mc, op)
+    mc = _try_complete_one(pp, pl, "std.time", mc, op)
+    mc = _try_complete_one(pp, pl, "std.tensor", mc, op)
+    mc = _try_complete_one(pp, pl, "std.json", mc, op)
+    mc = _try_complete_one(pp, pl, "std.sys", mc, op)
+    if mc == 0 { return ln }
+    cl = strata_common.cstr_len(op)
+    if cl > pl and ws + cl < 4090 {
+        _copy(buf_p + ws, op, cl)
+        return ws + cl
+    }
+    return ln
+}
+
+@no_alloc
+fn _read_line_pipe(dst: i64) -> i64 {
+    ln = 0
+    loop ln < 4090 {
+        c = _read_byte()
+        if c < 0 {
+            if ln == 0 { return -1 }
+            break
+        }
+        if c == 10 { break }
+        if c != 13 {
+            strata_common.wr_u8(dst + ln, c)
+            ln += 1
+        }
+    }
+    strata_common.wr_u8(dst + ln, 0)
+    return ln
+}
+
+@no_alloc
+fn _read_line_tty(prompt: []u8, dst: i64) -> i64 {
+    ln = 0
+    cur = 0
+    hidx = g_hist_cnt
+    _tty_enter()
+    strata_common.puts(1, prompt)
+    loop 1 == 1 {
+        c = _read_byte()
+        if c < 0 {
+            _tty_leave()
+            if ln == 0 { return -1 }
+            strata_common.puts(1, "\n")
+            strata_common.wr_u8(dst + ln, 0)
+            return ln
+        }
+        if c == 13 or c == 10 {
+            _tty_leave()
+            strata_common.puts(1, "\n")
+            strata_common.wr_u8(dst + ln, 0)
+            return ln
+        }
+        if c == 4 {  # Ctrl+D
+            if ln == 0 {
+                _tty_leave()
+                strata_common.puts(1, "\n")
+                return -1
+            }
+            continue
+        }
+        if c == 1 { cur = 0; _redraw_line(prompt, dst, ln, cur); continue }         # Ctrl+A
+        if c == 5 { cur = ln; _redraw_line(prompt, dst, ln, cur); continue }        # Ctrl+E
+        if c == 21 { ln = 0; cur = 0; _redraw_line(prompt, dst, ln, cur); continue }# Ctrl+U
+        if c == 11 { ln = cur; _redraw_line(prompt, dst, ln, cur); continue }       # Ctrl+K
+        if c == 12 {                                                                # Ctrl+L
+            _put_clear_screen()
+            _redraw_line(prompt, dst, ln, cur)
+            continue
+        }
+        if c == 9 {  # Tab completion
+            nln = _tab_complete(dst, ln, cur)
+            if nln != ln { ln = nln; cur = nln; _redraw_line(prompt, dst, ln, cur) }
+            continue
+        }
+        if c == 127 or c == 8 {  # Backspace
+            if cur > 0 {
+                for j in cur..ln { strata_common.wr_u8(dst + j - 1, strata_common.rd_u8(dst + j)) }
+                cur -= 1
+                ln -= 1
+                _redraw_line(prompt, dst, ln, cur)
+            }
+            continue
+        }
+        if c == 27 {  # ANSI escape sequences
+            b1 = _read_byte()
+            if b1 == 91 {  # '['
+                b2 = _read_byte()
+                if b2 == 65 {  # Up arrow -> older history
+                    if hidx > 0 {
+                        hidx -= 1
+                        hl = _hist.len[hidx]
+                        _copy(dst, _bp(_hist_pool[0..32768]) + _hist.off[hidx], hl)
+                        ln = hl; cur = hl
+                        _redraw_line(prompt, dst, ln, cur)
+                    }
+                } else if b2 == 66 {  # Down arrow -> newer history
+                    if hidx < g_hist_cnt {
+                        hidx += 1
+                        if hidx == g_hist_cnt { ln = 0; cur = 0 } else {
+                            hl = _hist.len[hidx]
+                            _copy(dst, _bp(_hist_pool[0..32768]) + _hist.off[hidx], hl)
+                            ln = hl; cur = hl
+                        }
+                        _redraw_line(prompt, dst, ln, cur)
+                    }
+                } else if b2 == 67 {  # Right
+                    if cur < ln { cur += 1; _redraw_line(prompt, dst, ln, cur) }
+                } else if b2 == 68 {  # Left
+                    if cur > 0 { cur -= 1; _redraw_line(prompt, dst, ln, cur) }
+                } else if b2 == 72 {  # Home
+                    cur = 0; _redraw_line(prompt, dst, ln, cur)
+                } else if b2 == 70 {  # End
+                    cur = ln; _redraw_line(prompt, dst, ln, cur)
+                } else if b2 == 51 {  # Delete: ESC [ 3 ~
+                    _ = _read_byte()
+                    if cur < ln {
+                        for j in (cur + 1)..ln { strata_common.wr_u8(dst + j - 1, strata_common.rd_u8(dst + j)) }
+                        ln -= 1
+                        _redraw_line(prompt, dst, ln, cur)
+                    }
+                }
+            }
+            continue
+        }
+        if c >= 32 and c < 127 and ln < 4090 {
+            j = ln
+            loop j > cur {
+                strata_common.wr_u8(dst + j, strata_common.rd_u8(dst + j - 1))
+                j -= 1
+            }
+            strata_common.wr_u8(dst + cur, c)
+            cur += 1
+            ln += 1
+            _redraw_line(prompt, dst, ln, cur)
+        }
+    }
+    _tty_leave()
+    return ln
+}
+
+@no_alloc
+fn _read_line(prompt: []u8, dst: i64) -> i64 {
+    if g_is_tty == 1 { return _read_line_tty(prompt, dst) }
+    return _read_line_pipe(dst)
+}
+
+# ---- Session snapshots (transactional rollback) ----
+@no_alloc
+fn _snap_save() {
+    g_save_imp_cnt = g_imp_cnt
+    g_save_imp_pos = g_imp_pos
+    g_save_decl_cnt = g_decl_cnt
+    g_save_decl_pos = g_decl_pos
+    g_save_dn_pos = g_dn_pos
+    g_save_stmt_cnt = g_stmt_cnt
+    g_save_stmt_pos = g_stmt_pos
+    g_save_last_len = g_last_len
+    g_save_repl_idx = g_repl_idx
+}
+
+@no_alloc
+fn _snap_restore() {
+    g_imp_cnt = g_save_imp_cnt
+    g_imp_pos = g_save_imp_pos
+    g_decl_cnt = g_save_decl_cnt
+    g_decl_pos = g_save_decl_pos
+    g_dn_pos = g_save_dn_pos
+    g_stmt_cnt = g_save_stmt_cnt
+    g_stmt_pos = g_save_stmt_pos
+    g_last_len = g_save_last_len
+    g_repl_idx = g_save_repl_idx
+}
+
+@no_alloc
+fn _session_reset() {
+    g_imp_cnt = 0; g_imp_pos = 0
+    g_decl_cnt = 0; g_decl_pos = 0; g_dn_pos = 0
+    g_stmt_cnt = 0; g_stmt_pos = 0
+    g_last_len = 0
+    g_repl_idx = 0
+    g_has_c67 = 0
+}
+
+# ---- Classification helpers ----
+@no_alloc
+fn _brace_delta(p: i64, l: i64) -> i64 {
+    d = 0
+    in_s = 0
+    in_c = 0
+    for i in 0..l {
+        c = strata_common.rd_u8(p + i)
+        if in_c == 1 { if c == 10 { in_c = 0 }; continue }
+        if in_s == 1 {
+            if c == 92 and i + 1 < l { continue }
+            if c == 34 and (i == 0 or strata_common.rd_u8(p + i - 1) != 92) { in_s = 0 }
+            continue
+        }
+        if c == 35 { in_c = 1; continue }
+        if c == 47 and i + 1 < l and strata_common.rd_u8(p + i + 1) == 47 { in_c = 1; continue }
+        if c == 34 { in_s = 1; continue }
+        if c == 123 { d += 1 }
+        if c == 125 { d -= 1 }
+    }
+    return d
+}
+
+@no_alloc
+fn _needs_c67(p: i64, l: i64) -> i64 {
+    if _contains(p, l, "@core(6)") == 1 or _contains(p, l, "@core(7)") == 1 { return 1 }
+    if _contains(p, l, "class ") == 1 or _contains(p, l, "interface ") == 1 { return 1 }
+    if _contains(p, l, "@shared") == 1 or _contains(p, l, "fused ") == 1 { return 1 }
+    if _contains(p, l, "with ") == 1 { return 1 }
+    return 0
+}
+
+@no_alloc
+fn _extract_decl_name(p: i64, l: i64, out_p: i64) -> i64 {
+    # Skip leading @attrs / pub / value / soa / core1 / keywords to grab identifier name
+    i = 0
+    loop i < l {
+        loop i < l and _is_sp(strata_common.rd_u8(p + i)) == 1 { i += 1 }
+        if i < l and strata_common.rd_u8(p + i) == 64 {
+            loop i < l and strata_common.rd_u8(p + i) != 32 and strata_common.rd_u8(p + i) != 10 { i += 1 }
+            continue
+        }
+        if _kw_at(p, l, i, "pub") == 1 { i += 3; continue }
+        if _kw_at(p, l, i, "core1") == 1 { i += 5; continue }
+        if _kw_at(p, l, i, "value") == 1 { i += 5; continue }
+        if _kw_at(p, l, i, "soa") == 1 { i += 3; continue }
+        if _kw_at(p, l, i, "fn") == 1 { i += 2; break }
+        if _kw_at(p, l, i, "var") == 1 { i += 3; break }
+        if _kw_at(p, l, i, "const") == 1 { i += 5; break }
+        if _kw_at(p, l, i, "struct") == 1 { i += 6; break }
+        if _kw_at(p, l, i, "enum") == 1 { i += 4; break }
+        if _kw_at(p, l, i, "table") == 1 { i += 5; break }
+        if _kw_at(p, l, i, "buf") == 1 { i += 3; break }
+        if _kw_at(p, l, i, "class") == 1 { i += 5; break }
+        if _kw_at(p, l, i, "interface") == 1 { i += 9; break }
+        break
+    }
+    loop i < l and _is_sp(strata_common.rd_u8(p + i)) == 1 { i += 1 }
+    nl = 0
+    loop i + nl < l and _is_id(strata_common.rd_u8(p + i + nl)) == 1 and nl < 63 {
+        strata_common.wr_u8(out_p + nl, strata_common.rd_u8(p + i + nl))
+        nl += 1
+    }
+    return nl
+}
+
+@no_alloc
+fn _classify(p: i64, l: i64) -> i64 {
+    # 1=import, 2=fn_decl, 3=var_decl, 4=other_decl(struct/enum/table/buf/const/class/interface), 5=stmt, 6=expr, 7=pragma(@core)
+    if _starts(p, l, "@core(") == 1 and _contains(p, l, "class ") == 0 and _contains(p, l, "fn ") == 0 { return 7 }
+    if _kw_at(p, l, 0, "import") == 1 { return 1 }
+    if _kw_at(p, l, 0, "fn") == 1 or _kw_at(p, l, 0, "core1") == 1 { return 2 }
+    if _kw_at(p, l, 0, "var") == 1 { return 3 }
+    if _kw_at(p, l, 0, "const") == 1 or _kw_at(p, l, 0, "struct") == 1 or _kw_at(p, l, 0, "enum") == 1 { return 4 }
+    if _kw_at(p, l, 0, "table") == 1 or _kw_at(p, l, 0, "buf") == 1 { return 4 }
+    if _kw_at(p, l, 0, "class") == 1 or _kw_at(p, l, 0, "interface") == 1 { return 4 }
+    if _kw_at(p, l, 0, "value") == 1 or _kw_at(p, l, 0, "soa") == 1 or _starts(p, l, "@shared") == 1 { return 4 }
+    if _kw_at(p, l, 0, "if") == 1 or _kw_at(p, l, 0, "for") == 1 or _kw_at(p, l, 0, "loop") == 1 { return 5 }
+    if _kw_at(p, l, 0, "match") == 1 or _kw_at(p, l, 0, "with") == 1 or _kw_at(p, l, 0, "fused") == 1 { return 5 }
+    if _kw_at(p, l, 0, "print") == 1 or _kw_at(p, l, 0, "assert") == 1 or _kw_at(p, l, 0, "exit") == 1 { return 5 }
+    if _kw_at(p, l, 0, "defer") == 1 or _kw_at(p, l, 0, "scope") == 1 { return 5 }
+    # Top-level assignment (`=` not `==`, `+=`, `-=`, `*=`, `/=`, `%=`)
+    pd = 0
+    in_s = 0
+    for i in 0..l {
+        c = strata_common.rd_u8(p + i)
+        if c == 34 and (i == 0 or strata_common.rd_u8(p + i - 1) != 92) { in_s = 1 - in_s; continue }
+        if in_s == 1 { continue }
+        if c == 40 or c == 91 { pd += 1; continue }
+        if c == 41 or c == 93 { pd -= 1; continue }
+        if pd == 0 and c == 61 {
+            if i + 1 < l and strata_common.rd_u8(p + i + 1) == 61 { continue }
+            if i > 0 {
+                pc = strata_common.rd_u8(p + i - 1)
+                if pc == 33 or pc == 60 or pc == 62 or pc == 61 { continue }
+            }
+            return 5
+        }
+    }
+    return 6
+}
+
+@no_alloc
+fn _subst_last_val(src_p: i64, src_l: i64, dst_p: i64) -> i64 {
+    # Replace standalone `_` tokens with `(<g_last_val>)` when a previous result exists
+    if g_last_len == 0 {
+        _copy(dst_p, src_p, src_l)
+        return src_l
+    }
+    ol = 0
+    in_s = 0
+    lvp = _bp(_last_val[0..512])
+    i = 0
+    loop i < src_l and ol < 32700 {
+        c = strata_common.rd_u8(src_p + i)
+        if c == 34 and (i == 0 or strata_common.rd_u8(src_p + i - 1) != 92) {
+            in_s = 1 - in_s
+            strata_common.wr_u8(dst_p + ol, c); ol += 1; i += 1; continue
+        }
+        if in_s == 0 and c == 95 {
+            prev_ok = 1
+            if i > 0 and _is_id(strata_common.rd_u8(src_p + i - 1)) == 1 { prev_ok = 0 }
+            next_ok = 1
+            if i + 1 < src_l and _is_id(strata_common.rd_u8(src_p + i + 1)) == 1 { next_ok = 0 }
+            # Do not replace assignment target `_ = ...`
+            if prev_ok == 1 and next_ok == 1 {
+                j = i + 1
+                loop j < src_l and strata_common.rd_u8(src_p + j) == 32 { j += 1 }
+                if j < src_l and strata_common.rd_u8(src_p + j) == 61 and (j + 1 >= src_l or strata_common.rd_u8(src_p + j + 1) != 61) {
+                    next_ok = 0
+                }
+            }
+            if prev_ok == 1 and next_ok == 1 and ol + g_last_len + 2 < 32700 {
+                strata_common.wr_u8(dst_p + ol, 40); ol += 1
+                _copy(dst_p + ol, lvp, g_last_len); ol += g_last_len
+                strata_common.wr_u8(dst_p + ol, 41); ol += 1
+                i += 1; continue
+            }
+        }
+        strata_common.wr_u8(dst_p + ol, c); ol += 1; i += 1
+    }
+    return ol
+}
+
+# ---- Session mutation helpers ----
+@no_alloc
+fn _add_import(p: i64, l: i64) {
+    ip = _bp(_imp_pool[0..16384])
+    for i in 0..g_imp_cnt {
+        if _imps.len[i] == l and _mem_eq(ip + _imps.off[i], p, l) == 1 { return }
+    }
+    if g_imp_cnt >= 64 or g_imp_pos + l >= 16380 { return }
+    _copy(ip + g_imp_pos, p, l)
+    _imps.off[g_imp_cnt] = g_imp_pos
+    _imps.len[g_imp_cnt] = l
+    g_imp_pos += l
+    g_imp_cnt += 1
+}
+
+@no_alloc
+fn _add_or_replace_decl(p: i64, l: i64, kind: i64) {
+    dp = _bp(_decl_pool[0..131072])
+    np = _bp(_decl_names[0..8192])
+    nl = _extract_decl_name(p, l, np + g_dn_pos)
+    # Replace existing decl of same name & kind (redefinition!)
+    if nl > 0 {
+        for i in 0..g_decl_cnt {
+            if _decls.nlen[i] == nl and _mem_eq(np + _decls.noff[i], np + g_dn_pos, nl) == 1 {
+                if g_decl_pos + l >= 131060 { return }
+                _copy(dp + g_decl_pos, p, l)
+                _decls.off[i] = g_decl_pos
+                _decls.len[i] = l
+                _decls.kind[i] = kind
+                g_decl_pos += l
+                return
+            }
+        }
+    }
+    if g_decl_cnt >= 256 or g_decl_pos + l >= 131060 or g_dn_pos + nl >= 8180 { return }
+    _copy(dp + g_decl_pos, p, l)
+    _decls.off[g_decl_cnt] = g_decl_pos
+    _decls.len[g_decl_cnt] = l
+    _decls.noff[g_decl_cnt] = g_dn_pos
+    _decls.nlen[g_decl_cnt] = nl
+    _decls.kind[g_decl_cnt] = kind
+    g_decl_pos += l
+    g_dn_pos += nl
+    g_decl_cnt += 1
+}
+
+@no_alloc
+fn _add_stmt(p: i64, l: i64) {
+    if g_stmt_cnt >= 512 or g_stmt_pos + l >= 131060 { return }
+    _copy(_bp(_stmt_pool[0..131072]) + g_stmt_pos, p, l)
+    _stmts.off[g_stmt_cnt] = g_stmt_pos
+    _stmts.len[g_stmt_cnt] = l
+    g_stmt_pos += l
+    g_stmt_cnt += 1
+}
+
+@no_alloc
+fn _session_needs_c67() -> i64 {
+    if g_has_c67 == 1 { return 1 }
+    dp = _bp(_decl_pool[0..131072])
+    for i in 0..g_decl_cnt {
+        if _needs_c67(dp + _decls.off[i], _decls.len[i]) == 1 { return 1 }
+    }
+    sp = _bp(_stmt_pool[0..131072])
+    for i in 0..g_stmt_cnt {
+        if _needs_c67(sp + _stmts.off[i], _stmts.len[i]) == 1 { return 1 }
+    }
+    return 0
+}
+
+# ---- Build full source, compile (via strata-c67 if needed -> stratac), run, emit delta ----
+@no_alloc
+fn _is_int_assign(p: i64, l: i64, np: i64) -> i64 {
+    # Matches `<ident> = <optional -><digits>` with no trailing tokens; writes name to np, returns name len (0 if no match)
+    tp = _trim_span(p, l)
+    so = tp / 4294967296
+    sl = tp & 4294967295
+    if sl < 3 { return 0 }
+    s = p + so
+    c0 = strata_common.rd_u8(s)
+    if not ((c0 >= 65 and c0 <= 90) or (c0 >= 97 and c0 <= 122) or c0 == 95) { return 0 }
+    nl = 0
+    loop nl < sl and _is_id(strata_common.rd_u8(s + nl)) == 1 { nl += 1 }
+    if nl == 0 or nl >= 60 { return 0 }
+    j = nl
+    loop j < sl and strata_common.rd_u8(s + j) == 32 { j += 1 }
+    if j >= sl or strata_common.rd_u8(s + j) != 61 { return 0 }
+    if j + 1 < sl and strata_common.rd_u8(s + j + 1) == 61 { return 0 }
+    j += 1
+    loop j < sl and strata_common.rd_u8(s + j) == 32 { j += 1 }
+    if j >= sl { return 0 }
+    if strata_common.rd_u8(s + j) == 45 { j += 1 }
+    if j >= sl { return 0 }
+    ds = j
+    loop j < sl {
+        dc = strata_common.rd_u8(s + j)
+        if dc < 48 or dc > 57 { return 0 }
+        j += 1
+    }
+    if j == ds { return 0 }
+    _copy(np, s, nl)
+    return nl
+}
+
+@no_alloc
+fn _decl_has_name(nm: i64, nl: i64) -> i64 {
+    np = _bp(_decl_names[0..8192])
+    for i in 0..g_decl_cnt {
+        if _decls.nlen[i] == nl and _mem_eq(np + _decls.noff[i], nm, nl) == 1 { return 1 }
+    }
+    return 0
+}
+
+@no_alloc
+fn _assemble_source(tail_p: i64, tail_l: i64, is_expr: i64, use_c67: i64) {
+    g_src_len = 0
+    if use_c67 == 1 { _sb_str("@core(7)\n") }
+    ip = _bp(_imp_pool[0..16384])
+    for i in 0..g_imp_cnt {
+        _sb_mem(ip + _imps.off[i], _imps.len[i]); _sb_ch(10)
+    }
+    dp = _bp(_decl_pool[0..131072])
+    for i in 0..g_decl_cnt {
+        if _decls.kind[i] != 2 {
+            _sb_mem(dp + _decls.off[i], _decls.len[i]); _sb_ch(10)
+        }
+    }
+    sp = _bp(_stmt_pool[0..131072])
+    # Promote top-level `<ident> = <int>` statements to `var <ident>: i64 = 0` so subsequent `fn` bodies can capture them
+    pbuf = _bp(_pvar_buf[0..128])
+    for i in 0..g_stmt_cnt {
+        nl = _is_int_assign(sp + _stmts.off[i], _stmts.len[i], pbuf)
+        if nl > 0 and _decl_has_name(pbuf, nl) == 0 {
+            dup = 0
+            for pj in 0..i {
+                pl = _is_int_assign(sp + _stmts.off[pj], _stmts.len[pj], pbuf + 64)
+                if pl == nl and _mem_eq(pbuf, pbuf + 64, nl) == 1 { dup = 1; break }
+            }
+            if dup == 0 {
+                _sb_str("var "); _sb_mem(pbuf, nl); _sb_str(": i64 = 0\n")
+            }
+        }
+    }
+    for i in 0..g_decl_cnt {
+        if _decls.kind[i] == 2 {
+            _sb_mem(dp + _decls.off[i], _decls.len[i]); _sb_ch(10)
+        }
+    }
+    for i in 0..g_stmt_cnt {
+        _sb_mem(sp + _stmts.off[i], _stmts.len[i]); _sb_ch(10)
+    }
+    if tail_l > 0 {
+        if g_quiet_mark == 0 { _sb_str("print(\"__STR_REPL_MARK__\")\n") }
+        if is_expr == 1 {
+            _sb_str("__rpv")
+            _sb_mem(_bp(_num_buf[0..32]), _put_u64(_bp(_num_buf[0..32]), g_repl_idx))
+            _sb_str(" = (")
+            _sb_mem(tail_p, tail_l)
+            _sb_str(")\nprint(\"=> {__rpv")
+            _sb_mem(_bp(_num_buf[0..32]), _put_u64(_bp(_num_buf[0..32]), g_repl_idx))
+            _sb_str("} \")\n")
+            g_repl_idx += 1
+        } else if is_expr == 2 {
+            # Fallback for non-printable expressions (e.g. void calls / handles)
+            _sb_str("_ = (")
+            _sb_mem(tail_p, tail_l)
+            _sb_str(")\n")
+        } else {
+            _sb_mem(tail_p, tail_l); _sb_ch(10)
+        }
+    }
+    _sb_str("exit(0)\n")
+}
+
+@no_alloc
+fn _compile_and_run(tail_p: i64, tail_l: i64, is_expr: i64, want_time: i64) -> i64 {
+    use_c67 = _session_needs_c67()
+    if tail_l > 0 and _needs_c67(tail_p, tail_l) == 1 { use_c67 = 1 }
+    _assemble_source(tail_p, tail_l, is_expr, use_c67)
+    src_p = _bp(_src_path[0..128])
+    c5_p = _bp(_c5_path[0..128])
+    bin_p = _bp(_bin_path[0..128])
+    out_p = _bp(_out_path[0..128])
+    err_p = _bp(_err_path[0..128])
+    _ = _write_file(src_p, _bp(_src_pool[0..262144]), g_src_len)
+
+    t0 = time.monotonic_ns()
+    comp_in = src_p
+    if use_c67 == 1 {
+        c67p = _bp(_c67_bin[0..512])
+        if sys.access(c67p, 1) != 0 {
+            strata_common.puts(2, "repl: Core 6/7 syntax requires build/strata-c67\n")
+            return -2
+        }
+        _av_set(0, c67p); _av_set(1, comp_in); _av_set(2, _bp("-o")); _av_set(3, c5_p); _av_set(4, 0)
+        crc = _spawn_io(c67p, err_p, err_p)
+        if crc != 0 {
+            if is_expr != 1 {
+                el = _read_file(err_p, _bp(_err_buf[0..16384]), 16000)
+                if el > 0 { strata_common.write_all(2, _bp(_err_buf[0..16384]), el) }
+            }
+            return -1
+        }
+        comp_in = c5_p
+    }
+    stp = _bp(_stratac_bin[0..512])
+    _av_set(0, stp); _av_set(1, comp_in); _av_set(2, bin_p); _av_set(3, 0)
+    brc = _spawn_io(stp, err_p, err_p)
+    if brc != 0 {
+        if is_expr != 1 {
+            el = _read_file(err_p, _bp(_err_buf[0..16384]), 16000)
+            if el > 0 { strata_common.write_all(2, _bp(_err_buf[0..16384]), el) }
+        }
+        return -1
+    }
+    t1 = time.monotonic_ns()
+    _av_set(0, bin_p); _av_set(1, 0)
+    rrc = _spawn_io(bin_p, out_p, err_p)
+    t2 = time.monotonic_ns()
+    if rrc != 0 {
+        el = _read_file(err_p, _bp(_err_buf[0..16384]), 16000)
+        if el > 0 { strata_common.write_all(2, _bp(_err_buf[0..16384]), el) }
+        strata_common.puts(2, "repl: exited with status ")
+        _write_u64(2, rrc)
+        strata_common.puts(2, "\n")
+        return -3
+    }
+    if tail_l > 0 and g_quiet_mark == 0 {
+        ol = _read_file(out_p, _bp(_out_buf[0..65536]), 65530)
+        if ol > 0 {
+            op = _bp(_out_buf[0..65536])
+            mp = _bp("__STR_REPL_MARK__\n")
+            ml = 18
+            pos = -1
+            if ol >= ml {
+                lim = ol - ml + 1
+                for i in 0..lim {
+                    if _mem_eq(op + i, mp, ml) == 1 { pos = i }
+                }
+            }
+            if pos >= 0 {
+                ds = pos + ml
+                dl = ol - ds
+                if dl > 0 {
+                    strata_common.write_all(1, op + ds, dl)
+                    # Capture numeric / scalar result after "=> " for `_`
+                    if is_expr == 1 and dl > 3 and _starts(op + ds, dl, "=> ") == 1 {
+                        vl = dl - 3
+                        loop vl > 0 and _is_sp(strata_common.rd_u8(op + ds + 3 + vl - 1)) == 1 { vl -= 1 }
+                        if vl > 0 and vl < 500 {
+                            _copy(_bp(_last_val[0..512]), op + ds + 3, vl)
+                            g_last_len = vl
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if want_time == 1 {
+        comp_us = (t1 - t0) / 1000
+        run_us = (t2 - t1) / 1000
+        strata_common.puts(1, "time: compile=")
+        _write_u64(1, comp_us / 1000); strata_common.puts(1, ".")
+        _write_u64(1, (comp_us % 1000) / 100); strata_common.puts(1, "ms  run=")
+        _write_u64(1, run_us / 1000); strata_common.puts(1, ".")
+        _write_u64(1, (run_us % 1000) / 100); strata_common.puts(1, "ms\n")
+    }
+    return 0
+}
+
+# ---- Eval one complete snippet (decl/stmt/expr) transactionally ----
+@no_alloc
+fn _eval_unit(p: i64, l: i64, want_time: i64) -> i64 {
+    tp = _trim_span(p, l)
+    so = tp / 4294967296
+    sl = tp & 4294967295
+    if sl == 0 { return 0 }
+    up = p + so
+    sp = _bp(_tmp_buf[0..32768])
+    ul = _subst_last_val(up, sl, sp)
+    kind = _classify(sp, ul)
+    if kind == 7 { return 0 }  # ignore standalone @core(N) pragma (auto-handled)
+    _snap_save()
+    if kind == 1 {
+        _add_import(sp, ul)
+        rc = _compile_and_run(0, 0, 0, want_time)
+        if rc != 0 { _snap_restore(); return rc }
+        return 0
+    }
+    if kind == 2 or kind == 3 or kind == 4 {
+        _add_or_replace_decl(sp, ul, kind)
+        rc = _compile_and_run(0, 0, 0, want_time)
+        if rc != 0 { _snap_restore(); return rc }
+        return 0
+    }
+    if kind == 5 {
+        rc = _compile_and_run(sp, ul, 0, want_time)
+        if rc != 0 { _snap_restore(); return rc }
+        _add_stmt(sp, ul)
+        return 0
+    }
+    # kind == 6: expression — try printable `=> {val}`, fall back to void `_ = (expr)`
+    rc = _compile_and_run(sp, ul, 1, want_time)
+    if rc == -1 {
+        _snap_restore()
+        rc = _compile_and_run(sp, ul, 2, want_time)
+    }
+    if rc != 0 { _snap_restore(); return rc }
+    return 0
+}
+
+# ---- Commands ----
+@no_alloc
+fn _save_session(arg_p: i64, arg_l: i64) {
+    tp = _trim_span(arg_p, arg_l)
+    so = tp / 4294967296
+    sl = tp & 4294967295
+    if sl == 0 or sl >= 500 {
+        strata_common.puts(2, "repl: usage :save <path.core>\n")
+        return
+    }
+    pp = _bp(_path_buf[0..512])
+    _copy(pp, arg_p + so, sl)
+    strata_common.wr_u8(pp + sl, 0)
+    g_quiet_mark = 1
+    _assemble_source(0, 0, 0, _session_needs_c67())
+    g_quiet_mark = 0
+    if _write_file(pp, _bp(_src_pool[0..262144]), g_src_len) < 0 {
+        strata_common.puts(2, "repl: failed to write file\n")
+        return
+    }
+    strata_common.puts(1, "saved ")
+    _write_u64(1, g_src_len)
+    strata_common.puts(1, " bytes to ")
+    strata_common.write_all(1, pp, sl)
+    strata_common.puts(1, "\n")
+}
+
+@no_alloc
+fn _load_file(arg_p: i64, arg_l: i64) {
+    tp = _trim_span(arg_p, arg_l)
+    so = tp / 4294967296
+    sl = tp & 4294967295
+    if sl == 0 or sl >= 500 {
+        strata_common.puts(2, "repl: usage :load <path.core>\n")
+        return
+    }
+    pp = _bp(_path_buf[0..512])
+    _copy(pp, arg_p + so, sl)
+    strata_common.wr_u8(pp + sl, 0)
+    fl = _read_file(pp, _bp(_file_buf[0..262144]), 262140)
+    if fl < 0 {
+        strata_common.puts(2, "repl: cannot open file\n")
+        return
+    }
+    fp = _bp(_file_buf[0..262144])
+    bp = _bp(_block_buf[0..32768])
+    bl = 0
+    depth = 0
+    pos = 0
+    loop pos < fl {
+        ls = pos
+        loop pos < fl and strata_common.rd_u8(fp + pos) != 10 { pos += 1 }
+        ll = pos - ls
+        if pos < fl { pos += 1 }
+        # Skip blank lines and pure comment lines outside blocks
+        lt = _trim_span(fp + ls, ll)
+        lo = lt / 4294967296
+        ln = lt & 4294967295
+        if depth == 0 {
+            if ln == 0 or strata_common.rd_u8(fp + ls + lo) == 35 or _starts(fp + ls + lo, ln, "//") == 1 { continue }
+        }
+        if bl + ll + 1 < 32760 {
+            _copy(bp + bl, fp + ls, ll); bl += ll
+            strata_common.wr_u8(bp + bl, 10); bl += 1
+        }
+        depth = depth + _brace_delta(fp + ls, ll)
+        if depth <= 0 {
+            depth = 0
+            if _eval_unit(bp, bl, 0) != 0 { return }
+            bl = 0
+        }
+    }
+    if bl > 0 { _ = _eval_unit(bp, bl, 0) }
+}
+
+@no_alloc
+fn _del_decl(arg_p: i64, arg_l: i64) {
+    tp = _trim_span(arg_p, arg_l)
+    so = tp / 4294967296
+    sl = tp & 4294967295
+    if sl == 0 { strata_common.puts(2, "repl: usage :del <name>\n"); return }
+    np = _bp(_decl_names[0..8192])
+    found = -1
+    for i in 0..g_decl_cnt {
+        if _decls.nlen[i] == sl and _mem_eq(np + _decls.noff[i], arg_p + so, sl) == 1 { found = i; break }
+    }
+    if found < 0 { strata_common.puts(2, "repl: declaration not found\n"); return }
+    for j in (found + 1)..g_decl_cnt {
+        _decls.off[j - 1] = _decls.off[j]
+        _decls.len[j - 1] = _decls.len[j]
+        _decls.noff[j - 1] = _decls.noff[j]
+        _decls.nlen[j - 1] = _decls.nlen[j]
+        _decls.kind[j - 1] = _decls.kind[j]
+    }
+    g_decl_cnt -= 1
+    strata_common.puts(1, "deleted\n")
+}
+
+@no_alloc
+fn _type_of(arg_p: i64, arg_l: i64) {
+    tp = _trim_span(arg_p, arg_l)
+    so = tp / 4294967296
+    sl = tp & 4294967295
+    if sl == 0 { strata_common.puts(2, "repl: usage :type <expr>\n"); return }
+    ep = arg_p + so
+    if sl >= 2 and strata_common.rd_u8(ep) == 34 and strata_common.rd_u8(ep + sl - 1) == 34 {
+        strata_common.puts(1, "[]u8 (string)\n"); return
+    }
+    if _contains(ep, sl, ".") == 1 and _contains(ep, sl, ".new(") == 1 {
+        strata_common.puts(1, "class instance pointer (i64 handle)\n"); return
+    }
+    has_dot = 0
+    all_num = 1
+    for i in 0..sl {
+        c = strata_common.rd_u8(ep + i)
+        if c == 46 { has_dot = 1 } else if (c < 48 or c > 57) and not (i == 0 and c == 45) { all_num = 0 }
+    }
+    if all_num == 1 {
+        if has_dot == 1 { strata_common.puts(1, "f64\n") } else { strata_common.puts(1, "i64\n") }
+        return
+    }
+    if _lit_eq(ep, sl, "true") == 1 or _lit_eq(ep, sl, "false") == 1 { strata_common.puts(1, "bool\n"); return }
+    # Check declared fn / var / class signatures
+    dp = _bp(_decl_pool[0..131072])
+    np = _bp(_decl_names[0..8192])
+    for i in 0..g_decl_cnt {
+        nl = _decls.nlen[i]
+        if nl > 0 and ((_lit_eq(ep, sl, " ") == 0 and nl == sl and _mem_eq(np + _decls.noff[i], ep, nl) == 1) or (_starts(ep, sl, " ") == 0 and sl > nl and _mem_eq(np + _decls.noff[i], ep, nl) == 1 and strata_common.rd_u8(ep + nl) == 40)) {
+            dl = _decls.len[i]; if dl > 72 { dl = 72 }
+            strata_common.write_all(1, dp + _decls.off[i], dl)
+            strata_common.puts(1, "\n"); return
+        }
+    }
+    strata_common.puts(1, "expr (inferred by stratac; use :vars / :fns to inspect)\n")
+}
+
+@no_alloc
+fn _print_list(kind_flt: i64) {
+    np = _bp(_decl_names[0..8192])
+    shown = 0
+    for i in 0..g_decl_cnt {
+        if kind_flt == 0 or _decls.kind[i] == kind_flt {
+            strata_common.puts(1, "  ")
+            if _decls.nlen[i] > 0 { strata_common.write_all(1, np + _decls.noff[i], _decls.nlen[i]) } else { strata_common.puts(1, "(anon)") }
+            strata_common.puts(1, "\n")
+            shown += 1
+        }
+    }
+    if shown == 0 { strata_common.puts(1, "(none)\n") }
+}
+
+@no_alloc
+fn _handle_cmd(p: i64, l: i64) -> i64 {
+    # Returns 1 to quit, 0 to continue
+    if _lit_eq(p, l, ":quit") == 1 or _lit_eq(p, l, ":q") == 1 or _lit_eq(p, l, "exit") == 1 or _lit_eq(p, l, "quit") == 1 { return 1 }
+    if _lit_eq(p, l, ":help") == 1 {
+        strata_common.puts(1, "Commands: :help, :vars, :fns, :decls, :imports, :history, :save <f>, :load <f>, :time <code>, :type <expr>, :del <name>, :clear, :reset, :quit\n")
+        strata_common.puts(1, "Supports: import std.*, f64, struct, enum, table, buf, match, fn, and Core 6/7 (class, interface, @shared, with, fused via strata-c67). `_` holds last printed result.\n")
+        return 0
+    }
+    if _lit_eq(p, l, ":vars") == 1 { _print_list(3); return 0 }
+    if _lit_eq(p, l, ":fns") == 1 { _print_list(2); return 0 }
+    if _lit_eq(p, l, ":decls") == 1 { _print_list(0); return 0 }
+    if _lit_eq(p, l, ":imports") == 1 {
+        if g_imp_cnt == 0 { strata_common.puts(1, "(none)\n"); return 0 }
+        ip = _bp(_imp_pool[0..16384])
+        for i in 0..g_imp_cnt { strata_common.puts(1, "  "); strata_common.write_all(1, ip + _imps.off[i], _imps.len[i]); strata_common.puts(1, "\n") }
+        return 0
+    }
+    if _lit_eq(p, l, ":history") == 1 {
+        hp = _bp(_hist_pool[0..32768])
+        for hi in 0..g_hist_cnt {
+            _write_u64(1, hi + 1); strata_common.puts(1, ": ")
+            strata_common.write_all(1, hp + _hist.off[hi], _hist.len[hi]); strata_common.puts(1, "\n")
+        }
+        return 0
+    }
+    if _lit_eq(p, l, ":clear") == 1 { _put_clear_screen(); return 0 }
+    if _lit_eq(p, l, ":reset") == 1 { _session_reset(); strata_common.puts(1, "session reset\n"); return 0 }
+    if _starts(p, l, ":save ") == 1 { _save_session(p + 6, l - 6); return 0 }
+    if _starts(p, l, ":load ") == 1 { _load_file(p + 6, l - 6); return 0 }
+    if _starts(p, l, ":del ") == 1 { _del_decl(p + 5, l - 5); return 0 }
+    if _starts(p, l, ":type ") == 1 { _type_of(p + 6, l - 6); return 0 }
+    if _starts(p, l, ":time ") == 1 { _ = _eval_unit(p + 6, l - 6, 1); return 0 }
+    strata_common.puts(2, "repl: unknown command (try :help)\n")
+    return 0
+}
+
+@no_alloc
+fn _cleanup_tmp() {
+    _ = sys.unlink(_bp(_src_path[0..128]))
+    _ = sys.unlink(_bp(_c5_path[0..128]))
+    _ = sys.unlink(_bp(_bin_path[0..128]))
+    _ = sys.unlink(_bp(_out_path[0..128]))
+    _ = sys.unlink(_bp(_err_path[0..128]))
+}
+
+# ---- Entry point ----
+argc = os.argc()
+argv_ptr = __sys_argv_ptr()
+g_envp = argv_ptr + (argc + 1) * 8
+argv0 = atomic.load(argv_ptr)
+g_pid = sys.getpid()
+if _ioctl(0, 0x5401, _bp(_orig_tios[0..128])) == 0 { g_is_tty = 1 } else { g_is_tty = 0 }
+
+_mk_tmp_path(_bp(_src_path[0..128]), ".core")
+_mk_tmp_path(_bp(_c5_path[0..128]), ".c5.core")
+_mk_tmp_path(_bp(_bin_path[0..128]), ".bin")
+_mk_tmp_path(_bp(_out_path[0..128]), ".out")
+_mk_tmp_path(_bp(_err_path[0..128]), ".err")
+_resolve_bin(_bp(_stratac_bin[0..512]), "./build/stratac", "./bin/stratac", argv0, "stratac")
+_resolve_bin(_bp(_c67_bin[0..512]), "./build/strata-c67", "./bin/strata-c67", argv0, "strata-c67")
+
+if argc >= 2 {
+    ap = atomic.load(argv_ptr + 8)
+    al = strata_common.cstr_len(ap)
+    if _lit_eq(ap, al, "--help") == 1 or _lit_eq(ap, al, "-h") == 1 {
+        strata_common.puts(1, "usage: strata-repl [file.core]\n")
+        exit(0)
+    }
+    _load_file(ap, al)
+}
+
+if g_is_tty == 1 {
+    strata_common.puts(1, "STRATA Native REPL v4 (Core 0..7 via stratac + strata-c67; zero libc; :help or :quit)\n")
+}
+
+lp = _bp(_line_buf[0..4096])
+bp = _bp(_block_buf[0..32768])
+bl = 0
+depth = 0
+loop 1 == 1 {
+    if depth > 0 { n = _read_line("... ", lp) } else { n = _read_line("strata> ", lp) }
+    if n < 0 { break }
+    tp = _trim_span(lp, n)
+    so = tp / 4294967296
+    sl = tp & 4294967295
+    if depth == 0 and sl == 0 { continue }
+    if depth == 0 and (strata_common.rd_u8(lp + so) == 58 or _lit_eq(lp + so, sl, "exit") == 1 or _lit_eq(lp + so, sl, "quit") == 1) {
+        _hist_push(lp + so, sl)
+        if _handle_cmd(lp + so, sl) == 1 { break }
+        continue
+    }
+    if sl > 0 { _hist_push(lp + so, sl) }
+    if bl + n + 1 < 32760 {
+        _copy(bp + bl, lp, n); bl += n
+        strata_common.wr_u8(bp + bl, 10); bl += 1
+    }
+    depth = depth + _brace_delta(lp, n)
+    if depth <= 0 {
+        depth = 0
+        _ = _eval_unit(bp, bl, 0)
+        bl = 0
+    }
+}
+if bl > 0 { strata_common.puts(2, "repl: unclosed '{'\n") }
+_tty_leave()
+_cleanup_tmp()
+exit(0)

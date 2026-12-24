@@ -37,9 +37,9 @@ fi
 
 # ---------------------------------------------------------------------------
 # G2) Zero libc (no PT_INTERP, no PT_DYNAMIC) & Unconditional W^X (no RWE/RWX)
-#     on all 12 built toolchain binaries + a fresh default user binary
+#     on all 14 built toolchain binaries + a fresh default user binary
 # ---------------------------------------------------------------------------
-BINS="strata stratac strata-exec strata-pack strata-doc strata-mutate strata-fetch strata-pkg strata-debug strata-lsp strata-mcp strata-core-level strata-c67"
+BINS="strata stratac strata-exec strata-pack strata-doc strata-mutate strata-fetch strata-pkg strata-debug strata-lsp strata-mcp strata-core-level strata-c67 strata-repl"
 BIN_COUNT=0
 for b in $BINS; do
     BIN_PATH="$ROOT/build/$b"
