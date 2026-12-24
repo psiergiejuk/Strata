@@ -6,7 +6,7 @@ You are working with **STRATA**, a layered native programming system (`Core 0..7
 
 1. **Do NOT assume Rust, C, Zig, or Python syntax.** Run `./strata features` first to see the exact JSON manifest of implemented features (`0.9.0`, **32** CLI commands) and available `std.*` modules (**61** modules).
 2. **No semicolons (`;`)** in idiomatic STRATA code — use newline-delimited uniform brace syntax (`{ ... }`).
-3. **100% explicit memory** — no GC, no implicit `malloc`. Use `table` (SoA/AoS), `buf`, opt-in `std.arena` (incl. non-atomic `arena.alloc_local`), and `defer`.
+3. **100% explicit memory in `Core 0–5` (zero tracing GC at any level)** — no GC and no implicit `malloc` in `Core 0–5` (`table` SoA/AoS, `buf`, opt-in `std.arena` incl. non-atomic `arena.alloc_local`, `defer`); `Core 6` stays GC-free with explicit arena + `deinit`; `Core 7` adds deterministic slab ARC + Perceus reuse (still no tracing GC/STW).
 4. **Never guess whether code compiles** — always verify with `./strata check --json <file.core>`, check layer caps/onion imports with `./strata core-level --check-imports --json <file.core>`, run tests with `./strata test --json <file.core>`, check test strength with `./strata mutate --json <file.core>`, and inspect lowering/guarantees with `./strata xray --json <file.core>`. All CLI commands emit the unified **STRATA JSON Protocol** (`schema_version: "1.0"`, `ok`, `command`, stable error codes `E1001`–`E4001`, plus `E6000`–`E6010`/`E6900` from `strata-core-level`).
 
 ## Key Documentation & Verified Examples

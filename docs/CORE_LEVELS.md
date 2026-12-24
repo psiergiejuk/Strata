@@ -67,7 +67,7 @@ STRATA now ships on **`main`** a **zero-libc, zero-Python native classifier and 
 | **`6`** | `oop` | Explicit arena + `deinit` | `class`, `value class`, `soa class`, `interface`, `dyn`, `deinit`, `with`, `val x`, `pub(get)`, `@derive`, `?.`/`??`, `arena.alloc_local()` | `weak`, `@shared`, `@cyclic`, `borrow`, `@no_rc`, CoW/SSO, fused pipelines | `0..6` | `Core 5` |
 | **`7`** | `arc` | Zero-libc slab ARC + Perceus | `weak`, `@shared`, `@cyclic`, `borrow`, `@no_rc`, `@no_heap`, `core7_mem`, `rc_alloc`/`rc_reuse_or_alloc`, CoW, SSO, fused `.filter().map().sum()` | Global tracing GC/STW, `try`/`catch`, `extends`, runtime `eval("...")` | `0..7` | `Core 6` |
 
-*(Prototype note: on `0.9.0`, `examples/levels/core6_oop.core` and `core7_arc.core` execute via the `exp.core67.*` prototypes; full native `class`/`dyn`/`weak`/fused-pipeline compiler lowering is specified in [CORE6_CORE7.md](CORE6_CORE7.md).)*
+*(GC note: **no GC exists in `Core 0–5`** (100% explicit memory) and **no GC or hidden ARC exists in `Core 6`** (explicit arena + `deinit`). **`Core 7`** adds deterministic zero-`libc` slab ARC + Perceus reuse-in-place, still with **zero tracing GC and zero stop-the-world pauses**. Prototype note: on `0.9.0`, `examples/levels/core6_oop.core` and `core7_arc.core` execute via the `exp.core67.*` prototypes; full native `class`/`dyn`/`weak`/fused-pipeline compiler lowering is specified in [CORE6_CORE7.md](CORE6_CORE7.md).)*
 
 ---
 
