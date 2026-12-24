@@ -1,0 +1,770 @@
+//! STRATA Native Zero-Python `ptrace` Debugger Engine (`tools/strata_debug_ptrace.core`)
+//! Reads ELF64 `.symtab`/`.strtab` + DWARF v4 `.debug_line` (+ optional Core 6/7 `.map` linemap),
+//! spawns target under Linux `ptrace`, supports INT3 (`0xCC`) breakpoints, single-step (`si`/`s`/`n`),
+//! `c`, `r`/`regs`, symbolic `bt`, `l`/`list`, `x/N 0xaddr`, `syms`, and automatic crash reports.
+
+import std.atomic
+import std.sys
+import strata_common
+
+# Static buffers (zero heap, zero disk bloat)
+buf _pt_elf[2097152]
+buf _pt_strtab[131072]
+buf _pt_src[131072]
+buf _pt_src_path[512]
+buf _pt_map_buf[65536]
+buf _pt_map_src[512]
+buf _pt_cmd[256]
+buf _pt_regs[256]
+buf _pt_peek[8]
+buf _pt_st[8]
+buf _pt_argv[64]
+buf _pt_num[32]
+buf _pt_hex[16]
+buf _pt_bp_used[32]
+buf _pt_bp_orig[32]
+
+table pt_syms[1024] {
+    addr: i64
+    size: i64
+    name_off: i64
+    name_len: i64
+}
+
+table pt_lines[4096] {
+    addr: i64
+    line: i64
+}
+
+table pt_map[4096] {
+    c5_ln: i64
+    orig_ln: i64
+}
+
+table pt_src_lns[4096] {
+    start: i64
+    len: i64
+}
+
+table pt_bps[32] {
+    addr: i64
+}
+
+var g_pt_elf_len, g_pt_str_len, g_pt_sym_cnt, g_pt_ln_cnt: i64
+var g_pt_map_cnt, g_pt_has_map, g_pt_src_len, g_pt_src_lnc, g_pt_src_plen, g_pt_map_slen: i64
+var g_pt_pid, g_pt_alive, g_pt_last_bp, g_pt_stopped_sig, g_pt_hex_ready: i64
+
+@no_alloc fn _p_elf() -> i64 = sys.slice_ptr(_pt_elf[0..2097152])
+@no_alloc fn _p_str() -> i64 = sys.slice_ptr(_pt_strtab[0..131072])
+@no_alloc fn _p_src() -> i64 = sys.slice_ptr(_pt_src[0..131072])
+@no_alloc fn _p_spath() -> i64 = sys.slice_ptr(_pt_src_path[0..512])
+@no_alloc fn _p_mpath() -> i64 = sys.slice_ptr(_pt_map_src[0..512])
+@no_alloc fn _p_regs() -> i64 = sys.slice_ptr(_pt_regs[0..256])
+@no_alloc fn _p_peek() -> i64 = sys.slice_ptr(_pt_peek[0..8])
+@no_alloc fn _p_st() -> i64 = sys.slice_ptr(_pt_st[0..8])
+@no_alloc fn _p_cmd() -> i64 = sys.slice_ptr(_pt_cmd[0..256])
+
+@no_alloc
+fn _rd16(p: i64) -> i64 = strata_common.rd_u8(p) | (strata_common.rd_u8(p + 1) << 8)
+
+@no_alloc
+fn _rd32(p: i64) -> i64 {
+    return strata_common.rd_u8(p) | (strata_common.rd_u8(p + 1) << 8) | (strata_common.rd_u8(p + 2) << 16) | (strata_common.rd_u8(p + 3) << 24)
+}
+
+@no_alloc
+fn _rd64(p: i64) -> i64 {
+    lo = _rd32(p)
+    hi = _rd32(p + 4)
+    return lo | (hi << 32)
+}
+
+@no_alloc
+fn _wr64_raw(p: i64, v: i64) {
+    for i in 0..8 { strata_common.wr_u8(p + i, (v >> (i * 8)) & 255) }
+}
+
+@no_alloc fn _puts(fd: i64, s: []u8) { strata_common.puts(fd, s) }
+
+@no_alloc
+fn _put_i64(fd: i64, v: i64) {
+    if v == 0 { _puts(fd, "0"); return }
+    x = v
+    if v < 0 { _puts(fd, "-"); x = 0 - v }
+    n = 0
+    loop x > 0 { _pt_num[n] = 48 + (x % 10); n += 1; x = x / 10 }
+    k = n - 1
+    loop k >= 0 { sys.write(fd, sys.slice_ptr(_pt_num[0..32]) + k, 1); k -= 1 }
+}
+
+@no_alloc
+fn _put_hex(fd: i64, v: i64) {
+    if g_pt_hex_ready == 0 {
+        d = "0123456789abcdef"
+        for i in 0..16 { _pt_hex[i] = d[i] }
+        g_pt_hex_ready = 1
+    }
+    _puts(fd, "0x")
+    if v == 0 { _puts(fd, "0"); return }
+    started = 0
+    sh = 60
+    loop sh >= 0 {
+        nib = (v >> sh) & 15
+        if nib != 0 or started == 1 or sh == 0 {
+            started = 1
+            sys.write(fd, sys.slice_ptr(_pt_hex[0..16]) + nib, 1)
+        }
+        sh -= 4
+    }
+}
+
+@no_alloc
+fn _read_uleb(ptr: i64, pos_p: i64, end: i64) -> i64 {
+    res = 0; sh = 0; p = atomic.load(pos_p)
+    loop p < end {
+        b = strata_common.rd_u8(ptr + p); p += 1
+        res = res | ((b & 127) << sh)
+        if (b & 128) == 0 { break }
+        sh += 7
+    }
+    atomic.store(pos_p, p)
+    return res
+}
+
+@no_alloc
+fn _read_sleb(ptr: i64, pos_p: i64, end: i64) -> i64 {
+    res = 0; sh = 0; b = 0; p = atomic.load(pos_p)
+    loop p < end {
+        b = strata_common.rd_u8(ptr + p); p += 1
+        res = res | ((b & 127) << sh)
+        sh += 7
+        if (b & 128) == 0 { break }
+    }
+    if sh < 64 and (b & 64) != 0 { res = res | ((0 - 1) << sh) }
+    atomic.store(pos_p, p)
+    return res
+}
+
+@no_alloc
+fn _cstr_len(p: i64) -> i64 {
+    n = 0; loop strata_common.rd_u8(p + n) != 0 { n += 1 }; return n
+}
+
+@no_alloc
+fn _cstr_eq_span(p: i64, plen: i64, lit: []u8) -> i64 {
+    if plen != lit.len { return 0 }
+    for i in 0..plen { if strata_common.rd_u8(p + i) != lit[i] { return 0 } }
+    return 1
+}
+
+@no_alloc
+fn _bytes_eq(a: i64, al: i64, b: i64, bl: i64) -> i64 {
+    if al != bl { return 0 }
+    for i in 0..al { if strata_common.rd_u8(a + i) != strata_common.rd_u8(b + i) { return 0 } }
+    return 1
+}
+
+@no_alloc
+fn _parse_dec(p: i64, n: i64) -> i64 {
+    if n <= 0 { return -1 }
+    v = 0
+    for i in 0..n {
+        c = strata_common.rd_u8(p + i)
+        if c < 48 or c > 57 { return -1 }
+        v = v * 10 + (c - 48)
+    }
+    return v
+}
+
+@no_alloc
+fn _parse_hex(p: i64, n: i64) -> i64 {
+    if n <= 2 or strata_common.rd_u8(p) != 48 { return -1 }
+    c1 = strata_common.rd_u8(p + 1)
+    if c1 != 120 and c1 != 88 { return -1 }
+    v = 0
+    for i in 2..n {
+        c = strata_common.rd_u8(p + i)
+        d = -1
+        if c >= 48 and c <= 57 { d = c - 48 }
+        else if c >= 97 and c <= 102 { d = 10 + c - 97 }
+        else if c >= 65 and c <= 70 { d = 10 + c - 65 }
+        else { return -1 }
+        v = (v << 4) | d
+    }
+    return v
+}
+
+pub fn is_elf64_file(path: []u8) -> i64 {
+    buf _mg[4]
+    mp = sys.slice_ptr(_mg[0..4])
+    fd = sys.open(sys.slice_ptr(path), 0, 0)
+    if fd < 0 { return 0 }
+    r = sys.read(fd, mp, 4)
+    sys.close(fd)
+    if r == 4 and strata_common.rd_u8(mp) == 127 and strata_common.rd_u8(mp + 1) == 69 and strata_common.rd_u8(mp + 2) == 76 and strata_common.rd_u8(mp + 3) == 70 {
+        return 1
+    }
+    return 0
+}
+
+fn _load_source_cstr(path_p: i64, path_l: i64) {
+    if path_l <= 0 or path_l >= 511 { return }
+    for i in 0..path_l { _pt_src_path[i] = strata_common.rd_u8(path_p + i) }
+    _pt_src_path[path_l] = 0
+    g_pt_src_plen = path_l
+    fd = sys.open(_p_spath(), 0, 0)
+    if fd < 0 { g_pt_src_len = 0; g_pt_src_lnc = 0; return }
+    tot = 0
+    loop tot < 131072 { r = sys.read(fd, _p_src() + tot, 131072 - tot); if r <= 0 { break }; tot += r }
+    sys.close(fd)
+    g_pt_src_len = tot
+    g_pt_src_lnc = 0
+    ls = 0; i = 0
+    loop i <= tot and g_pt_src_lnc < 4096 {
+        if i == tot or strata_common.rd_u8(_p_src() + i) == 10 {
+            pt_src_lns.start[g_pt_src_lnc] = ls
+            pt_src_lns.len[g_pt_src_lnc] = i - ls
+            g_pt_src_lnc += 1
+            ls = i + 1
+        }
+        i += 1
+    }
+}
+
+fn _load_linemap(path: []u8) {
+    if path.len <= 0 { return }
+    fd = sys.open(sys.slice_ptr(path), 0, 0)
+    if fd < 0 { return }
+    mb = sys.slice_ptr(_pt_map_buf[0..65536])
+    tot = 0
+    loop tot < 65536 { r = sys.read(fd, mb + tot, 65536 - tot); if r <= 0 { break }; tot += r }
+    sys.close(fd)
+    g_pt_map_cnt = 0; g_pt_map_slen = 0; g_pt_has_map = 0
+    i = 0; ls = 0
+    loop i <= tot {
+        if i == tot or strata_common.rd_u8(mb + i) == 10 {
+            ll = i - ls; lp = mb + ls
+            if ll > 4 and strata_common.rd_u8(lp) == 83 and strata_common.rd_u8(lp + 1) == 82 and strata_common.rd_u8(lp + 2) == 67 and strata_common.rd_u8(lp + 3) == 32 {
+                sl = ll - 4; if sl > 511 { sl = 511 }
+                for k in 0..sl { _pt_map_src[k] = strata_common.rd_u8(lp + 4 + k) }
+                _pt_map_src[sl] = 0; g_pt_map_slen = sl; g_pt_has_map = 1
+            } else if ll > 0 and g_pt_map_cnt < 4096 {
+                sp = -1; for k in 0..ll { if strata_common.rd_u8(lp + k) == 32 { sp = k; break } }
+                if sp > 0 {
+                    c5 = _parse_dec(lp, sp); ol = _parse_dec(lp + sp + 1, ll - sp - 1)
+                    if c5 > 0 and ol > 0 {
+                        pt_map.c5_ln[g_pt_map_cnt] = c5
+                        pt_map.orig_ln[g_pt_map_cnt] = ol
+                        g_pt_map_cnt += 1
+                    }
+                }
+            }
+            ls = i + 1
+        }
+        i += 1
+    }
+}
+
+fn _map_c5_to_orig(c5_ln: i64) -> i64 {
+    if g_pt_has_map == 0 or g_pt_map_cnt == 0 { return c5_ln }
+    best = pt_map.orig_ln[0]
+    for i in 0..g_pt_map_cnt {
+        if pt_map.c5_ln[i] <= c5_ln { best = pt_map.orig_ln[i] } else { break }
+    }
+    return best
+}
+
+fn _map_orig_to_c5(orig_ln: i64) -> i64 {
+    if g_pt_has_map == 0 or g_pt_map_cnt == 0 { return orig_ln }
+    for i in 0..g_pt_map_cnt {
+        if pt_map.orig_ln[i] >= orig_ln { return pt_map.c5_ln[i] }
+    }
+    return orig_ln
+}
+
+fn _parse_dwarf_line(base: i64, dl_off: i64, dl_sz: i64) {
+    if dl_sz < 24 { return }
+    buf _pos[8]; pp = sys.slice_ptr(_pos[0..8])
+    p = dl_off; end = dl_off + dl_sz
+    unit_len = _rd32(base + p); p += 4
+    if unit_len <= 0 or p + unit_len > end { return }
+    uend = p + unit_len
+    ver = _rd16(base + p); p += 2
+    if ver < 2 or ver > 4 { return }
+    hdr_len = _rd32(base + p); p += 4
+    prog_start = p + hdr_len
+    if prog_start > uend { return }
+    min_insn = strata_common.rd_u8(base + p); p += 1
+    max_ops = 1
+    if ver >= 4 { max_ops = strata_common.rd_u8(base + p); p += 1 }
+    if max_ops < 1 { max_ops = 1 }
+    _ = min_insn
+    def_stmt = strata_common.rd_u8(base + p); p += 1; _ = def_stmt
+    line_base = strata_common.rd_u8(base + p); if line_base >= 128 { line_base = line_base - 256 }; p += 1
+    line_range = strata_common.rd_u8(base + p); p += 1
+    opcode_base = strata_common.rd_u8(base + p); p += 1
+    p += (opcode_base - 1)
+    # Skip include_directories
+    loop p < prog_start and strata_common.rd_u8(base + p) != 0 {
+        loop p < prog_start and strata_common.rd_u8(base + p) != 0 { p += 1 }
+        p += 1
+    }
+    p += 1
+    # First file name entry
+    if p < prog_start and strata_common.rd_u8(base + p) != 0 {
+        fn_p = base + p; fn_l = _cstr_len(fn_p)
+        if g_pt_src_plen == 0 { _load_source_cstr(fn_p, fn_l) }
+    }
+    # Execute line number program
+    p = prog_start
+    addr = 0; line = 1
+    g_pt_ln_cnt = 0
+    loop p < uend and g_pt_ln_cnt < 4096 {
+        op = strata_common.rd_u8(base + p); p += 1
+        if op == 0 {
+            atomic.store(pp, p)
+            ext_len = _read_uleb(base, pp, uend)
+            p = atomic.load(pp)
+            ext_end = p + ext_len
+            if ext_len > 0 and ext_end <= uend {
+                sub = strata_common.rd_u8(base + p)
+                if sub == 1 { addr = 0; line = 1 } # DW_LNE_end_sequence
+                else if sub == 2 and ext_len >= 9 { addr = _rd64(base + p + 1) } # DW_LNE_set_address
+            }
+            p = ext_end
+        } else if op == 1 {
+            pt_lines.addr[g_pt_ln_cnt] = addr
+            pt_lines.line[g_pt_ln_cnt] = line
+            g_pt_ln_cnt += 1
+        } else if op == 2 {
+            atomic.store(pp, p); addr += _read_uleb(base, pp, uend) * min_insn; p = atomic.load(pp)
+        } else if op == 3 {
+            atomic.store(pp, p); line += _read_sleb(base, pp, uend); p = atomic.load(pp)
+        } else if op == 4 or op == 5 or op == 9 {
+            atomic.store(pp, p)
+            if op == 9 { p += 2 } else { _ = _read_uleb(base, pp, uend); p = atomic.load(pp) }
+        } else if op == 6 or op == 7 or op == 8 or op == 10 or op == 11 {
+            # 0-operand standard opcodes (8 = DW_LNS_const_add_pc)
+            if op == 8 and line_range > 0 { addr += ((255 - opcode_base) / line_range) * min_insn }
+        } else if op == 12 {
+            atomic.store(pp, p); _ = _read_uleb(base, pp, uend); p = atomic.load(pp)
+        } else if op >= opcode_base and line_range > 0 {
+            adj = op - opcode_base
+            addr += (adj / line_range) * min_insn
+            line += line_base + (adj % line_range)
+            pt_lines.addr[g_pt_ln_cnt] = addr
+            pt_lines.line[g_pt_ln_cnt] = line
+            g_pt_ln_cnt += 1
+        }
+    }
+}
+
+fn _load_elf(bin_path: []u8) -> i64 {
+    fd = sys.open(sys.slice_ptr(bin_path), 0, 0)
+    if fd < 0 { _puts(2, "error: cannot open ELF64 binary\n"); return -1 }
+    ep = _p_elf(); tot = 0
+    loop tot < 2097152 { r = sys.read(fd, ep + tot, 2097152 - tot); if r <= 0 { break }; tot += r }
+    sys.close(fd)
+    g_pt_elf_len = tot
+    if tot < 64 or strata_common.rd_u8(ep) != 127 or strata_common.rd_u8(ep + 4) != 2 {
+        _puts(2, "error: invalid ELF64 binary\n"); return -1
+    }
+    e_shoff = _rd64(ep + 40)
+    e_shent = _rd16(ep + 58)
+    e_shnum = _rd16(ep + 60)
+    e_shstr = _rd16(ep + 62)
+    g_pt_sym_cnt = 0; g_pt_ln_cnt = 0; g_pt_str_len = 0
+    if e_shoff == 0 or e_shnum == 0 or e_shent < 64 or e_shoff + e_shnum * e_shent > tot { return 0 }
+    if e_shstr >= e_shnum { return 0 }
+    shstr_off = _rd64(ep + e_shoff + e_shstr * e_shent + 24)
+    sym_off = 0; sym_sz = 0; str_off = 0; str_sz = 0; dl_off = 0; dl_sz = 0
+    for si in 0..e_shnum {
+        sh = ep + e_shoff + si * e_shent
+        nm = _rd32(sh); ty = _rd32(sh + 4); off = _rd64(sh + 24); sz = _rd64(sh + 32)
+        if shstr_off + nm < tot {
+            np = ep + shstr_off + nm; nl = _cstr_len(np)
+            if ty == 2 and _cstr_eq_span(np, nl, ".symtab") == 1 { sym_off = off; sym_sz = sz }
+            else if ty == 3 and _cstr_eq_span(np, nl, ".strtab") == 1 { str_off = off; str_sz = sz }
+            else if _cstr_eq_span(np, nl, ".debug_line") == 1 { dl_off = off; dl_sz = sz }
+        }
+    }
+    if str_sz > 0 and str_off + str_sz <= tot {
+        csz = str_sz; if csz > 131072 { csz = 131072 }
+        for k in 0..csz { _pt_strtab[k] = strata_common.rd_u8(ep + str_off + k) }
+        g_pt_str_len = csz
+    }
+    if sym_sz >= 24 and sym_off + sym_sz <= tot {
+        nsym = sym_sz / 24
+        for si in 0..nsym {
+            if g_pt_sym_cnt >= 1024 { break }
+            se = ep + sym_off + si * 24
+            st_name = _rd32(se); st_info = strata_common.rd_u8(se + 4); st_val = _rd64(se + 8); st_size = _rd64(se + 16)
+            if (st_info & 15) == 2 and st_val != 0 and st_name < g_pt_str_len {
+                pt_syms.addr[g_pt_sym_cnt] = st_val
+                pt_syms.size[g_pt_sym_cnt] = st_size
+                pt_syms.name_off[g_pt_sym_cnt] = st_name
+                pt_syms.name_len[g_pt_sym_cnt] = _cstr_len(_p_str() + st_name)
+                g_pt_sym_cnt += 1
+            }
+        }
+    }
+    if dl_sz > 0 and dl_off + dl_sz <= tot { _parse_dwarf_line(ep, dl_off, dl_sz) }
+    return 0
+}
+
+@no_alloc
+fn _find_sym_by_addr(addr: i64) -> i64 {
+    best = -1; best_d = 9223372036854775807
+    for i in 0..g_pt_sym_cnt {
+        sa = pt_syms.addr[i]; ss = pt_syms.size[i]
+        if addr >= sa and (ss == 0 or addr < sa + ss) {
+            d = addr - sa
+            if d < best_d { best_d = d; best = i }
+        }
+    }
+    return best
+}
+
+@no_alloc
+fn _find_line_by_addr(addr: i64) -> i64 {
+    best = 0
+    for i in 0..g_pt_ln_cnt {
+        if pt_lines.addr[i] <= addr { best = pt_lines.line[i] } else { break }
+    }
+    return best
+}
+
+@no_alloc
+fn _find_addr_by_line(orig_ln: i64) -> i64 {
+    target = _map_orig_to_c5(orig_ln)
+    for i in 0..g_pt_ln_cnt {
+        if pt_lines.line[i] >= target { return pt_lines.addr[i] }
+    }
+    return 0
+}
+
+@no_alloc
+fn _find_sym_by_name(p: i64, n: i64) -> i64 {
+    for i in 0..g_pt_sym_cnt {
+        if _bytes_eq(_p_str() + pt_syms.name_off[i], pt_syms.name_len[i], p, n) == 1 {
+            return pt_syms.addr[i]
+        }
+    }
+    return 0
+}
+
+@no_alloc
+fn _put_loc(addr: i64) {
+    si = _find_sym_by_addr(addr)
+    if si >= 0 {
+        sys.write(1, _p_str() + pt_syms.name_off[si], pt_syms.name_len[si])
+        off = addr - pt_syms.addr[si]
+        if off > 0 { _puts(1, "+"); _put_hex(1, off) }
+    } else { _puts(1, "??") }
+    ln = _find_line_by_addr(addr)
+    if ln > 0 {
+        oln = _map_c5_to_orig(ln)
+        _puts(1, " (")
+        if g_pt_has_map == 1 and g_pt_map_slen > 0 { sys.write(1, _p_mpath(), g_pt_map_slen) }
+        else if g_pt_src_plen > 0 { sys.write(1, _p_spath(), g_pt_src_plen) }
+        else { _puts(1, "?") }
+        _puts(1, ":"); _put_i64(1, oln); _puts(1, ")")
+    }
+}
+
+@no_alloc
+fn _show_src(orig_ln: i64) {
+    if g_pt_src_lnc == 0 or orig_ln <= 0 { return }
+    lo = orig_ln - 2; if lo < 1 { lo = 1 }
+    hi = orig_ln + 2; if hi > g_pt_src_lnc { hi = g_pt_src_lnc }
+    l = lo
+    loop l <= hi {
+        if l == orig_ln { _puts(1, " => ") } else { _puts(1, "    ") }
+        _put_i64(1, l); _puts(1, " | ")
+        sys.write(1, _p_src() + pt_src_lns.start[l - 1], pt_src_lns.len[l - 1])
+        _puts(1, "\n")
+        l += 1
+    }
+}
+
+@no_alloc
+fn _peek_qword(addr: i64) -> i64 {
+    rc = sys.ptrace(1, g_pt_pid, addr, _p_peek())
+    if rc != 0 { return 0 }
+    return atomic.load(_p_peek())
+}
+
+@no_alloc
+fn _poke_byte(addr: i64, val: i64) {
+    al = addr & (0 - 8)
+    sh = (addr & 7) * 8
+    w = _peek_qword(al)
+    nw = (w & (0 - 1 - (255 << sh))) | ((val & 255) << sh)
+    _ = sys.ptrace(4, g_pt_pid, al, nw)
+}
+
+@no_alloc
+fn _peek_byte(addr: i64) -> i64 {
+    al = addr & (0 - 8)
+    sh = (addr & 7) * 8
+    return (_peek_qword(al) >> sh) & 255
+}
+
+@no_alloc
+fn _find_bp(addr: i64) -> i64 {
+    for i in 0..32 { if _pt_bp_used[i] == 1 and pt_bps.addr[i] == addr { return i } }
+    return -1
+}
+
+@no_alloc
+fn _set_bp(addr: i64) -> i64 {
+    if addr == 0 { _puts(1, "error: invalid breakpoint target\n"); return -1 }
+    if _find_bp(addr) >= 0 { _puts(1, "breakpoint already set\n"); return 0 }
+    slot = -1
+    for i in 0..32 { if _pt_bp_used[i] == 0 { slot = i; break } }
+    if slot < 0 { _puts(1, "error: max 32 breakpoints\n"); return -1 }
+    orig = _peek_byte(addr)
+    _pt_bp_used[slot] = 1
+    _pt_bp_orig[slot] = orig
+    pt_bps.addr[slot] = addr
+    _poke_byte(addr, 0xCC)
+    _puts(1, "Breakpoint "); _put_i64(1, slot); _puts(1, " at "); _put_hex(1, addr); _puts(1, " ")
+    _put_loc(addr); _puts(1, "\n")
+    return slot
+}
+
+@no_alloc
+fn _del_bp(id: i64) {
+    if id < 0 or id >= 32 or _pt_bp_used[id] == 0 { _puts(1, "error: no such breakpoint\n"); return }
+    _poke_byte(pt_bps.addr[id], _pt_bp_orig[id])
+    _pt_bp_used[id] = 0
+    _puts(1, "Deleted breakpoint "); _put_i64(1, id); _puts(1, "\n")
+}
+
+@no_alloc
+fn _step_past_bp_if_needed() {
+    if g_pt_last_bp >= 0 and _pt_bp_used[g_pt_last_bp] == 1 {
+        bi = g_pt_last_bp; g_pt_last_bp = -1
+        addr = pt_bps.addr[bi]
+        _ = sys.ptrace(12, g_pt_pid, 0, _p_regs())
+        if atomic.load(_p_regs() + 128) == addr {
+            _poke_byte(addr, _pt_bp_orig[bi])
+            _ = sys.ptrace(9, g_pt_pid, 0, 0)
+            _ = sys.wait4(g_pt_pid, _p_st(), 0, 0)
+            _poke_byte(addr, 0xCC)
+        }
+    }
+}
+
+@no_alloc
+fn _print_regs() {
+    rp = _p_regs()
+    _ = sys.ptrace(12, g_pt_pid, 0, rp)
+    _puts(1, "rip="); _put_hex(1, atomic.load(rp + 128)); _puts(1, " rsp="); _put_hex(1, atomic.load(rp + 152)); _puts(1, " rbp="); _put_hex(1, atomic.load(rp + 32)); _puts(1, "\n")
+    _puts(1, "rax="); _put_hex(1, atomic.load(rp + 80));  _puts(1, " rbx="); _put_hex(1, atomic.load(rp + 40));  _puts(1, " rcx="); _put_hex(1, atomic.load(rp + 88)); _puts(1, " rdx="); _put_hex(1, atomic.load(rp + 96)); _puts(1, "\n")
+    _puts(1, "rdi="); _put_hex(1, atomic.load(rp + 112)); _puts(1, " rsi="); _put_hex(1, atomic.load(rp + 104)); _puts(1, " r8 ="); _put_hex(1, atomic.load(rp + 72)); _puts(1, " r9 ="); _put_hex(1, atomic.load(rp + 64)); _puts(1, "\n")
+}
+
+@no_alloc
+fn _print_bt() {
+    rp = _p_regs()
+    _ = sys.ptrace(12, g_pt_pid, 0, rp)
+    rip = atomic.load(rp + 128)
+    rbp = atomic.load(rp + 32)
+    _puts(1, "#0 "); _put_hex(1, rip); _puts(1, " "); _put_loc(rip); _puts(1, "\n")
+    d = 1
+    loop d < 24 and rbp >= 4096 and (rbp & 7) == 0 {
+        ret_a = _peek_qword(rbp + 8)
+        next_rbp = _peek_qword(rbp)
+        if ret_a < 0x400000 or ret_a > 0x7FFFFFFFFFFF { break }
+        _puts(1, "#"); _put_i64(1, d); _puts(1, " "); _put_hex(1, ret_a); _puts(1, " "); _put_loc(ret_a - 1); _puts(1, "\n")
+        if next_rbp <= rbp or next_rbp - rbp > 1048576 { break }
+        rbp = next_rbp; d += 1
+    }
+}
+
+@no_alloc
+fn _sig_name(sig: i64) -> []u8 {
+    if sig == 4 { return "SIGILL" }
+    if sig == 5 { return "SIGTRAP" }
+    if sig == 6 { return "SIGABRT" }
+    if sig == 8 { return "SIGFPE" }
+    if sig == 9 { return "SIGKILL" }
+    if sig == 11 { return "SIGSEGV" }
+    if sig == 15 { return "SIGTERM" }
+    return "SIGNAL"
+}
+
+@no_alloc
+fn _handle_wait_status() -> i64 {
+    raw = strata_common.rd_u8(_p_st()) | (strata_common.rd_u8(_p_st() + 1) << 8)
+    lo = raw & 127
+    if lo == 0 {
+        code = (raw >> 8) & 255
+        _puts(1, "Process exited with code "); _put_i64(1, code); _puts(1, "\n")
+        g_pt_alive = 0
+        return 0
+    }
+    if lo != 127 {
+        _puts(1, "Process terminated by signal "); _puts(1, _sig_name(lo)); _puts(1, " ("); _put_i64(1, lo); _puts(1, ")\n")
+        g_pt_alive = 0
+        return 0
+    }
+    sig = (raw >> 8) & 255
+    g_pt_stopped_sig = sig
+    rp = _p_regs()
+    _ = sys.ptrace(12, g_pt_pid, 0, rp)
+    rip = atomic.load(rp + 128)
+    if sig == 5 {
+        bi = _find_bp(rip - 1)
+        if bi >= 0 {
+            _wr64_raw(rp + 128, rip - 1)
+            _ = sys.ptrace(13, g_pt_pid, 0, rp)
+            g_pt_last_bp = bi
+            _puts(1, "Hit breakpoint "); _put_i64(1, bi); _puts(1, " at "); _put_hex(1, rip - 1); _puts(1, " ")
+            _put_loc(rip - 1); _puts(1, "\n")
+            _show_src(_map_c5_to_orig(_find_line_by_addr(rip - 1)))
+            return 1
+        }
+        return 1
+    }
+    # Crash report!
+    _puts(1, "*** CRASH: "); _puts(1, _sig_name(sig)); _puts(1, " ("); _put_i64(1, sig); _puts(1, ") at "); _put_hex(1, rip); _puts(1, " ")
+    _put_loc(rip); _puts(1, "\n")
+    _show_src(_map_c5_to_orig(_find_line_by_addr(rip)))
+    _print_bt()
+    _print_regs()
+    return 1
+}
+
+@no_alloc
+fn _read_line_cmd() -> i64 {
+    p = _p_cmd(); n = 0
+    loop n < 255 {
+        r = sys.read(0, p + n, 1)
+        if r <= 0 { if n == 0 { return -1 }; break }
+        if strata_common.rd_u8(p + n) == 10 { break }
+        if strata_common.rd_u8(p + n) != 13 { n += 1 }
+    }
+    strata_common.wr_u8(p + n, 0)
+    return n
+}
+
+pub fn run_ptrace(bin_path: []u8, map_path: []u8, src_path: []u8, envp_ptr: i64) -> i64 {
+    g_pt_src_plen = 0; g_pt_has_map = 0; g_pt_last_bp = -1
+    for i in 0..32 { _pt_bp_used[i] = 0 }
+    if map_path.len > 0 { _load_linemap(map_path) }
+    if src_path.len > 0 { _load_source_cstr(sys.slice_ptr(src_path), src_path.len) }
+    if _load_elf(bin_path) != 0 { return 1 }
+
+    # Spawn target under PTRACE_TRACEME
+    av = sys.slice_ptr(_pt_argv[0..64])
+    _wr64_raw(av, sys.slice_ptr(bin_path))
+    _wr64_raw(av + 8, 0)
+    pid = sys.fork()
+    if pid < 0 { _puts(2, "error: fork failed\n"); return 1 }
+    if pid == 0 {
+        _ = sys.ptrace(0, 0, 0, 0)
+        _ = sys.execve(sys.slice_ptr(bin_path), av, envp_ptr)
+        exit(127)
+    }
+    g_pt_pid = pid; g_pt_alive = 1
+    _ = sys.wait4(pid, _p_st(), 0, 0)
+    _puts(1, "STRATA ptrace debugger attached to "); _puts(1, bin_path)
+    _puts(1, " (syms="); _put_i64(1, g_pt_sym_cnt); _puts(1, ", lines="); _put_i64(1, g_pt_ln_cnt)
+    if g_pt_has_map == 1 { _puts(1, ", c67_map="); _put_i64(1, g_pt_map_cnt) }
+    _puts(1, ")\n")
+
+    loop g_pt_alive == 1 {
+        _puts(1, "(sdb) ")
+        cl = _read_line_cmd()
+        if cl < 0 { break }
+        cp = _p_cmd()
+        if cl == 0 { continue }
+        if _cstr_eq_span(cp, cl, "q") == 1 or _cstr_eq_span(cp, cl, "quit") == 1 { break }
+        else if _cstr_eq_span(cp, cl, "h") == 1 or _cstr_eq_span(cp, cl, "help") == 1 {
+            _puts(1, "Commands: b <fn|line|0xaddr>, del <id>, info b, c, si, s/n, r/regs, bt, l/list, x/N 0xaddr, syms, q\n")
+        } else if _cstr_eq_span(cp, cl, "c") == 1 or _cstr_eq_span(cp, cl, "continue") == 1 {
+            _step_past_bp_if_needed()
+            _ = sys.ptrace(7, g_pt_pid, 0, 0)
+            _ = sys.wait4(g_pt_pid, _p_st(), 0, 0)
+            _ = _handle_wait_status()
+        } else if _cstr_eq_span(cp, cl, "si") == 1 {
+            _step_past_bp_if_needed()
+            _ = sys.ptrace(9, g_pt_pid, 0, 0)
+            _ = sys.wait4(g_pt_pid, _p_st(), 0, 0)
+            if _handle_wait_status() == 1 {
+                _ = sys.ptrace(12, g_pt_pid, 0, _p_regs())
+                rip = atomic.load(_p_regs() + 128)
+                _put_hex(1, rip); _puts(1, " "); _put_loc(rip); _puts(1, "\n")
+            }
+        } else if _cstr_eq_span(cp, cl, "s") == 1 or _cstr_eq_span(cp, cl, "n") == 1 or _cstr_eq_span(cp, cl, "step") == 1 or _cstr_eq_span(cp, cl, "next") == 1 {
+            _ = sys.ptrace(12, g_pt_pid, 0, _p_regs())
+            start_ln = _find_line_by_addr(atomic.load(_p_regs() + 128))
+            steps = 0
+            loop g_pt_alive == 1 and steps < 2000 {
+                _step_past_bp_if_needed()
+                _ = sys.ptrace(9, g_pt_pid, 0, 0)
+                _ = sys.wait4(g_pt_pid, _p_st(), 0, 0)
+                if _handle_wait_status() == 0 { break }
+                if g_pt_last_bp >= 0 { break }
+                _ = sys.ptrace(12, g_pt_pid, 0, _p_regs())
+                cur_rip = atomic.load(_p_regs() + 128)
+                cur_ln = _find_line_by_addr(cur_rip)
+                if cur_ln > 0 and cur_ln != start_ln {
+                    _put_loc(cur_rip); _puts(1, "\n")
+                    _show_src(_map_c5_to_orig(cur_ln))
+                    break
+                }
+                steps += 1
+            }
+        } else if _cstr_eq_span(cp, cl, "r") == 1 or _cstr_eq_span(cp, cl, "regs") == 1 {
+            _print_regs()
+        } else if _cstr_eq_span(cp, cl, "bt") == 1 {
+            _print_bt()
+        } else if _cstr_eq_span(cp, cl, "l") == 1 or _cstr_eq_span(cp, cl, "list") == 1 {
+            _ = sys.ptrace(12, g_pt_pid, 0, _p_regs())
+            _show_src(_map_c5_to_orig(_find_line_by_addr(atomic.load(_p_regs() + 128))))
+        } else if _cstr_eq_span(cp, cl, "info b") == 1 {
+            for i in 0..32 {
+                if _pt_bp_used[i] == 1 {
+                    _puts(1, "  #"); _put_i64(1, i); _puts(1, " "); _put_hex(1, pt_bps.addr[i]); _puts(1, " ")
+                    _put_loc(pt_bps.addr[i]); _puts(1, "\n")
+                }
+            }
+        } else if _cstr_eq_span(cp, cl, "syms") == 1 {
+            for i in 0..g_pt_sym_cnt {
+                _put_hex(1, pt_syms.addr[i]); _puts(1, " ")
+                sys.write(1, _p_str() + pt_syms.name_off[i], pt_syms.name_len[i]); _puts(1, "\n")
+            }
+        } else if cl > 2 and strata_common.rd_u8(cp) == 98 and strata_common.rd_u8(cp + 1) == 32 {
+            arg_p = cp + 2; arg_l = cl - 2
+            addr = _parse_hex(arg_p, arg_l)
+            if addr < 0 {
+                lno = _parse_dec(arg_p, arg_l)
+                if lno > 0 { addr = _find_addr_by_line(lno) }
+                else { addr = _find_sym_by_name(arg_p, arg_l) }
+            }
+            _ = _set_bp(addr)
+        } else if cl > 4 and strata_common.rd_u8(cp) == 100 and strata_common.rd_u8(cp + 1) == 101 and strata_common.rd_u8(cp + 2) == 108 and strata_common.rd_u8(cp + 3) == 32 {
+            _del_bp(_parse_dec(cp + 4, cl - 4))
+        } else if cl > 2 and strata_common.rd_u8(cp) == 120 and strata_common.rd_u8(cp + 1) == 47 {
+            sp = -1; for k in 2..cl { if strata_common.rd_u8(cp + k) == 32 { sp = k; break } }
+            if sp > 2 {
+                cnt = _parse_dec(cp + 2, sp - 2); addr = _parse_hex(cp + sp + 1, cl - sp - 1)
+                if cnt > 0 and cnt <= 64 and addr >= 0 {
+                    for k in 0..cnt {
+                        _put_hex(1, addr + k * 8); _puts(1, ": "); _put_hex(1, _peek_qword(addr + k * 8)); _puts(1, "\n")
+                    }
+                }
+            }
+        } else {
+            _puts(1, "unknown command (try 'h')\n")
+        }
+    }
+    if g_pt_alive == 1 {
+        _ = sys.ptrace(8, g_pt_pid, 0, 0)
+        _ = sys.wait4(g_pt_pid, _p_st(), 0, 0)
+    }
+    return 0
+}

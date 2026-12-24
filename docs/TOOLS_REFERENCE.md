@@ -87,7 +87,7 @@ strata log clear <file.ring>
 - **128-byte record:** `+0` `ts_ms`, `+8` `level` (`0=DEBUG, 1=INFO, 2=WARN, 3=ERROR, 4=OFF`), `+16` `has_val` (`0|1`), `+24` `val` (`i64`), `+32` `meta` (`bits 0..7 = msg_len`, `bits 8..15 = tag_len [0..24]`, `bit 16 = truncated`), `+40` UTF-8 payload (`88` B max: `msg` followed by `tag`). Legacy rings (`tag_len=0`, `truncated=0`) remain identical.
 
 ### Rotation & Tag API (`std.log`)
-- File rotation: `set_rotation(max_bytes, keep)` (`1..16` archives: `app.log` → `app.log.1` → … → `app.log.<keep>`), `rotate_now()`, `rotations()`, `close()`.
+- File rotation: `open_file(path)`, `set_rotation(max_bytes, keep)` (`1..16` archives: `app.log` → `app.log.1` → … → `app.log.<keep>`), `rotate_now()`, `rotations()`, `close()`.
 - Tags & filters: `set_tag(tag)`, `clear_tag()`, `debug_tag`..`error_tag`, `debug_tag_i64`..`error_tag_i64`, `allow_tag(tag)`, `mute_tag(tag)`, `reset_tag_filters()`.
 - Non-destructive `attach_ring`: preserves existing valid `STR_LOG1` ring size instead of calling `ftruncate` under a live producer, and emits a release fence (`atomic.fence()`) before advancing `write_seq`.
 
@@ -200,15 +200,20 @@ Zero-`libc` interactive source-level debugger supporting functions with recursio
 
 | Command | Alias | Action |
 | --- | --- | --- |
-| `b <line>` | `break <line>` | Set breakpoint at source line |
-| `c` | `continue` | Continue until next breakpoint or exit |
-| `s` / `n` | `step` / `next` | Execute one step / line |
-| `bt` | `backtrace` | Print call stack |
-| `vars` | `locals` | Show variables in current frame |
-| `p <var>` | `print <var>` | Inspect variable value |
-| `q` | `quit` | Exit debugger |
+| `b <fn\|line\|0xaddr>` | — | Set software `INT3` (`0xCC`) breakpoint in native `ptrace` mode (`b <line>` in `--interp`) |
+| `del <id>` / `info b` | — | Delete / list breakpoints (`ptrace`) |
+| `c` | `continue` | Continue until next breakpoint, crash, or exit |
+| `si` / `s` / `n` | `step` / `next` | Single instruction step (`si`) or line-level step (`s`/`n` via DWARF v4 `.debug_line`) |
+| `r` | `regs` | Print x86-64 registers (`rip`, `rsp`, `rbp`, `rax`..`r9`) (`ptrace`) |
+| `bt` | `backtrace` | Symbolic frame-pointer backtrace with `.symtab` + `.debug_line` (+ Core 6/7 `--linemap`) |
+| `l` | `list` | Print source context around current line (`ptrace`) |
+| `x/N 0xaddr` | — | Inspect `N` 64-bit words of target memory via `PTRACE_PEEKTEXT` |
+| `syms` | — | List `.symtab` function symbols |
+| `vars` / `p <var>` | `locals` / `print` | Variable inspection (`--interp` legacy Core 2 mode) |
+| `q` | `quit` | Detach/terminate and exit debugger |
 
-*(For compiled ELF64 machine-level debugging, build with `-g` to emit `.symtab`/`.strtab`/`.shstrtab` for `gdb`/`nm`/`readelf`, bounds checks, `0xDD` scope-arena poisoning, and Error Return Trace.)*
+- **Compiled ELF64 `-g` debug info (`build/stratac`):** emits non-loaded `.symtab`, `.strtab`, DWARF v4 `.debug_line`, and `.shstrtab` (0 B overhead without `-g`; keeps `STRACAP\x01` at `EOF-72` and strict W^X `PT_LOAD` segments) — works directly with `nm`, `objdump -d -l`, `readelf -S / --debug-dump=decodedline`, `addr2line -f`, `gdb`, and `lldb`.
+- **Automatic `ptrace` mode & Core 6/7 linemap:** `strata debug <file.core>` compiles via `stratac -g` (and `strata-c67 --linemap` for Core 6/7), runs under Linux `ptrace`, prints automatic crash reports (`SIGSEGV`/`SIGFPE`/`SIGILL`/`SIGABRT` + source context + symbolic `bt` + registers), and cleans up temp files on exit. Pass `strata debug <elf64_bin>` to attach directly or `--interp` for the legacy interpreter. *(Remaining roadmap: VS Code DAP adapter and non-Linux-x86_64 debugger targets.)*
 
 ### `strata doc`, `strata bench`, `strata repl`
 - **`strata doc [file] [-o out.md]`** — extracts `///` and `//!` doc-comments into Markdown.

@@ -181,6 +181,148 @@ fn build_elf64_dl() -> i64 {
     return dl_foff + 0x1000 + 72
 }
 
+fn elf_put_u16_at(p: i64, v: i64) {
+    elf[p] = v & 0xFF
+    elf[p + 1] = (v >> 8) & 0xFF
+}
+
+fn elf_put_u32_at(p: i64, v: i64) {
+    elf[p] = v & 0xFF; elf[p + 1] = (v >> 8) & 0xFF
+    elf[p + 2] = (v >> 16) & 0xFF; elf[p + 3] = (v >> 24) & 0xFF
+}
+
+fn elf_put_u64_at(p: i64, v: i64) {
+    elf_put_u32_at(p, v)
+    elf_put_u32_at(p + 4, v >> 32)
+}
+
+fn elf_uleb(v: i64) {
+    x = v
+    loop x >= 128 { elf_u8((x & 127) | 128); x = x >> 7 }
+    elf_u8(x)
+}
+
+fn elf_sleb(v: i64) {
+    x = v
+    more = 1
+    loop more == 1 {
+        b = x & 127
+        x = x >> 7
+        sb = b & 64
+        if (x == 0 and sb == 0) or (x == -1 and sb != 0) { more = 0 } else { b = b | 128 }
+        elf_u8(b)
+    }
+}
+
+fn _elf_cstr(s: []u8) {
+    for i in 0..s.len { elf_u8(s[i]) }
+    elf_u8(0)
+}
+
+fn _elf_shdr(nm: i64, ty: i64, fl: i64, ad: i64, off: i64, sz: i64, lk: i64, inf: i64, al: i64, es: i64) {
+    elf_u32(nm); elf_u32(ty); elf_u64(fl); elf_u64(ad); elf_u64(off)
+    elf_u64(sz); elf_u32(lk); elf_u32(inf); elf_u64(al); elf_u64(es)
+}
+
+fn emit_elf64_debug(code_len: i64) {
+    # Guard against overflowing the 2MB output buffer (incl. 72B STRACAP trailer).
+    if g_elf_len + 65536 > 2097152 { return }
+    fc = g_fn_cnt
+    # 1) .strtab: \0 + file + _start + fn names
+    str_off = g_elf_len
+    elf_u8(0)
+    file_so = g_elf_len - str_off
+    for i in 0..g_in_path_len { elf_u8(g_in_path[i]) }
+    if g_in_path_len == 0 { _elf_cstr("main.core") } else { elf_u8(0) }
+    start_so = g_elf_len - str_off
+    _elf_cstr("_start")
+    for f in 0..fc {
+        # Reuse dbg_lines temporarily? No, store offsets in scratch space right after? Compute directly!
+        fs = fns.start[f]; fl = fns.length[f]
+        for k in 0..fl { elf_u8(src[fs + k]) }
+        elf_u8(0)
+    }
+    str_sz = g_elf_len - str_off
+
+    # 2) .symtab (8-byte aligned): NULL, STT_FILE, _start, fns[0..fc]
+    elf_zeros((8 - (g_elf_len & 7)) & 7)
+    sym_off = g_elf_len
+    elf_zeros(24) # NULL symbol
+    elf_u32(file_so); elf_u8(4); elf_u8(0); elf_u16(0xFFF1); elf_u64(0); elf_u64(0) # STT_FILE SHN_ABS
+    elf_u32(start_so); elf_u8(0x12); elf_u8(0); elf_u16(1); elf_u64(0x4000B0); elf_u64(code_len) # _start
+    cur_so = start_so + 7
+    for f in 0..fc {
+        co = fns.code_off[f]
+        sz = code_len - co
+        if co < 0 or co >= code_len { co = 0; sz = 0 } else {
+            for k in 0..fc {
+                ko = fns.code_off[k]
+                if ko > co and ko - co < sz { sz = ko - co }
+            }
+        }
+        elf_u32(cur_so); elf_u8(0x12); elf_u8(0); elf_u16(1); elf_u64(0x4000B0 + co); elf_u64(sz)
+        cur_so += fns.length[f] + 1
+    }
+    sym_sz = g_elf_len - sym_off
+
+    # 3) .debug_line (DWARF v4 Line Number Program)
+    dl_off = g_elf_len
+    ul_pos = g_elf_len
+    elf_u32(0) # unit_length (patched)
+    elf_u16(4) # DWARF version 4
+    hl_pos = g_elf_len
+    elf_u32(0) # header_length (patched)
+    hdr_after = g_elf_len
+    elf_u8(1); elf_u8(1); elf_u8(1); elf_u8(251); elf_u8(14); elf_u8(13) # min_insn, max_ops, default_stmt, line_base(-5), line_range, opcode_base
+    # standard_opcode_lengths (12 bytes for opcode_base=13)
+    elf_u8(0); elf_u8(1); elf_u8(1); elf_u8(1); elf_u8(1); elf_u8(0)
+    elf_u8(0); elf_u8(0); elf_u8(1); elf_u8(0); elf_u8(0); elf_u8(1)
+    elf_u8(0) # include_directories (empty)
+    # file_names entry: path\0, dir=0, mtime=0, size=0, end=0
+    for i in 0..g_in_path_len { elf_u8(g_in_path[i]) }
+    if g_in_path_len == 0 { _elf_cstr("main.core") } else { elf_u8(0) }
+    elf_u8(0); elf_u8(0); elf_u8(0); elf_u8(0)
+    elf_put_u32_at(hl_pos, g_elf_len - hdr_after)
+    if g_dbg_ln_cnt > 0 {
+        cur_off = dbg_lines.code_off[0]
+        cur_ln = 1
+        elf_u8(0); elf_u8(9); elf_u8(2); elf_u64(0x4000B0 + cur_off) # DW_LNE_set_address
+        for li in 0..g_dbg_ln_cnt {
+            lo = dbg_lines.code_off[li]; ln = dbg_lines.line[li]
+            if lo >= cur_off and ln > 0 {
+                if lo > cur_off { elf_u8(2); elf_uleb(lo - cur_off); cur_off = lo }
+                if ln != cur_ln { elf_u8(3); elf_sleb(ln - cur_ln); cur_ln = ln }
+                elf_u8(1) # DW_LNS_copy
+            }
+        }
+        if code_len > cur_off { elf_u8(2); elf_uleb(code_len - cur_off) }
+        elf_u8(0); elf_u8(1); elf_u8(1) # DW_LNE_end_sequence
+    }
+    elf_put_u32_at(ul_pos, g_elf_len - (ul_pos + 4))
+    dl_sz = g_elf_len - dl_off
+
+    # 4) .shstrtab
+    shs_off = g_elf_len
+    elf_u8(0)
+    _elf_cstr(".text"); _elf_cstr(".symtab"); _elf_cstr(".strtab"); _elf_cstr(".debug_line"); _elf_cstr(".shstrtab")
+    shs_sz = g_elf_len - shs_off
+
+    # 5) Section Headers (6 * 64B, 8-byte aligned)
+    elf_zeros((8 - (g_elf_len & 7)) & 7)
+    shdr_off = g_elf_len
+    _elf_shdr(0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    _elf_shdr(1, 1, 6, 0x4000B0, 0xB0, code_len, 0, 0, 16, 0)
+    _elf_shdr(7, 2, 0, 0, sym_off, sym_sz, 3, 2, 8, 24)
+    _elf_shdr(15, 3, 0, 0, str_off, str_sz, 0, 0, 1, 0)
+    _elf_shdr(23, 1, 0, 0, dl_off, dl_sz, 0, 0, 1, 0)
+    _elf_shdr(35, 3, 0, 0, shs_off, shs_sz, 0, 0, 1, 0)
+    # Patch ELF64 header e_shoff (40), e_shentsize (58), e_shnum (60), e_shstrndx (62)
+    elf_put_u64_at(40, shdr_off)
+    elf_put_u16_at(58, 64)
+    elf_put_u16_at(60, 6)
+    elf_put_u16_at(62, 5)
+}
+
 fn build_elf64() -> i64 {
     if g_link_dl == 1 and g_win64 == 0 { return build_elf64_dl() }
     code_len = g_code_len
@@ -247,6 +389,9 @@ fn build_elf64() -> i64 {
     for k in 0..rw_len {
         elf_u8(rwdata[k])
     }
+    if g_bounds_chk == 1 {
+        emit_elf64_debug(code_len)
+    }
     # Append non-loaded 72-byte STRACAP\x01 capability/stack manifest trailer (zero RAM overhead, W^X clean)
     elf_u8(83)
     elf_u8(84)
@@ -273,7 +418,7 @@ fn build_elf64() -> i64 {
         }
         elf_u8(bval)
     }
-    return total_size + 72
+    return g_elf_len
 }
 
 # --- Standalone Windows PE32+ Emitter (Strict W^X + STRATA\x01\x00 Universal Magic) ---

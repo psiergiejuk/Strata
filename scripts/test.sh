@@ -199,7 +199,7 @@ grep -q "hello.core" "$TMP/doc.md"
 echo "[8/22] debug"
 printf 'fn add(a: i64, b: i64) -> i64 {\n  sum = a + b\n  return sum\n}\nx = 10\ny = add(x, 32)\nexit(y)\n' > "$TMP/dbg.core"
 set +e
-DBG_OUT="$(printf 'b 3\nc\nbt\np sum\nc\n' | $CLEAN_ENV "$STRATA" debug "$TMP/dbg.core")"
+DBG_OUT="$(printf 'b 3\nc\nbt\np sum\nc\n' | $CLEAN_ENV "$STRATA" debug --interp "$TMP/dbg.core")"
 DBG_RC=$?
 set -e
 [ "$DBG_RC" -eq 42 ]
@@ -292,11 +292,11 @@ printf '%s\n' "$COV_ALL_OUT" | grep -q "Summary: 99 passed, 0 failed (99 files, 
 printf '%s\n' "$COV_ALL_OUT" | grep -Eq "Coverage: [0-9]+/[0-9]+ lines \([789]"
 printf '%s\n' "$COV_ALL_OUT" | grep -Eq "Branches: [456]"
 printf '%s\n' "$COV_ALL_OUT" | grep -q "Untested std modules (0)"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "test_dev.core (306/1098 lines 27.8%"
+printf '%s\n' "$COV_ALL_OUT" | grep -q "test_dev.core (306/1099 lines 27.8%"
 printf '%s\n' "$COV_ALL_OUT" | grep -q "test_math.core (587/653 lines 89.8%, 273/442 br 61.7%)"
 printf '%s\n' "$COV_ALL_OUT" | grep -q "test_re.core (744/1189 lines 62.5%, 447/814 br 54.9%)"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "test_image.core (925/2048 lines 45.1%, 326/1196 br 27.2%)"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "test_audio.core (923/1487 lines 62.0%, 253/744 br 34.0%)"
+printf '%s\n' "$COV_ALL_OUT" | grep -q "test_image.core (924/2048 lines 45.1%, 326/1196 br 27.2%)"
+printf '%s\n' "$COV_ALL_OUT" | grep -q "test_audio.core (923/1488 lines 62.0%, 253/744 br 34.0%)"
 printf '%s\n' "$COV_ALL_OUT" | grep -q "test_compress.core (357/573 lines 62.3%, 132/324 br 40.7%)"
 printf '%s\n' "$COV_ALL_OUT" | grep -q "test_csv.core (276/1288 lines 21.4%, 152/872 br 17.4%)"
 printf '%s\n' "$COV_ALL_OUT" | grep -q "test_http.core (332/435 lines 76.3%, 166/280 br 59.2%)"
@@ -308,13 +308,13 @@ printf '%s\n' "$COV_ALL_OUT" | grep -q "test_ini.core (260/631 lines 41.2%, 149/
 printf '%s\n' "$COV_ALL_OUT" | grep -q "test_sort.core (255/1175 lines 21.7%, 128/734 br 17.4%)"
 printf '%s\n' "$COV_ALL_OUT" | grep -q "test_uuid.core (236/1215 lines 19.4%, 49/660 br 7.4%)"
 printf '%s\n' "$COV_ALL_OUT" | grep -q "test_xml.core (219/322 lines 68.0%, 144/234 br 61.5%)"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "test_strata_common.core (162/931 lines"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "test_string.core (278/690 lines 40.2%"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "test_process.core (93/175 lines 53.1%"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "test_gfx.core (235/818 lines 28.7%"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "test_net.core (464/906 lines 51.2%"
+printf '%s\n' "$COV_ALL_OUT" | grep -q "test_strata_common.core (162/932 lines"
+printf '%s\n' "$COV_ALL_OUT" | grep -q "test_string.core (278/691 lines 40.2%"
+printf '%s\n' "$COV_ALL_OUT" | grep -q "test_process.core (93/176 lines 52.8%"
+printf '%s\n' "$COV_ALL_OUT" | grep -q "test_gfx.core (235/819 lines 28.6%"
+printf '%s\n' "$COV_ALL_OUT" | grep -q "test_net.core (464/907 lines 51.1%"
 printf '%s\n' "$COV_ALL_OUT" | grep -q "test_dict.core (211/294 lines 71.7%"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "test_spirv.core (948/1001 lines 94.7%, 23/32 br 71.8%)"
+printf '%s\n' "$COV_ALL_OUT" | grep -q "test_spirv.core (948/1002 lines 94.6%, 23/32 br 71.8%)"
 printf '%s\n' "$COV_ALL_OUT" | grep -q "memory_bw/main.core (12/12 lines 100.0%"
 printf '%s\n' "$COV_ALL_OUT" | grep -q "soa_vs_aos/main.core (9/9 lines 100.0%"
 $CLEAN_ENV "$STRATA" test --tag gui --json "$ROOT/tests/std/test_gfx.core" | grep -q '"passed":1,"failed":0,"skipped":0'
@@ -1687,6 +1687,39 @@ EOF
 "$STRATA" log clear /tmp/strata_log_demo.ring
 "$STRATA" log stats /tmp/strata_log_demo.ring | grep -q '"retained":0'
 rm -f /tmp/strata_log_demo.log* /tmp/strata_log_demo.ring
+
+# stratac -g ELF64 .symtab + DWARF v4 .debug_line + native ptrace debugger + Core 7 linemap + crash report
+cat > "$TMP/dbg_reg.core" <<'EOF'
+fn mul2(x: i64) -> i64 {
+    return x * 2
+}
+fn caller(n: i64) -> i64 {
+    return mul2(n)
+}
+r = caller(21)
+print("r={r}")
+exit(0)
+EOF
+"$STRATAC" -g "$TMP/dbg_reg.core" "$TMP/dbg_reg"
+readelf -SW "$TMP/dbg_reg" | grep -q '\.symtab'
+readelf -SW "$TMP/dbg_reg" | grep -q '\.debug_line'
+nm "$TMP/dbg_reg" | grep -q ' mul2$'
+readelf --debug-dump=decodedline "$TMP/dbg_reg" | grep -q 'dbg_reg.core'
+"$STRATA" verify "$TMP/dbg_reg" --max-stack=64k --json | grep -q '"policy_ok": true'
+DBG_OUT="$(printf 'b 2\nc\nbt\ndel 0\nc\n' | "$STRATA" debug "$TMP/dbg_reg.core")"
+printf '%s\n' "$DBG_OUT" | grep -q 'Hit breakpoint 0 at .* mul2'
+printf '%s\n' "$DBG_OUT" | grep -q 'r=42'
+DBG_C7="$(printf 'b Item_get\nc\ns\nbt\nq\n' | "$STRATA" debug "$ROOT/examples/c67/core7_auto_arc.core")"
+printf '%s\n' "$DBG_C7" | grep -q 'c67_map='
+printf '%s\n' "$DBG_C7" | grep -q 'Item_get.*core7_auto_arc.core'
+cat > "$TMP/dbg_crash.core" <<'EOF'
+fn boom(x: i64, y: i64) -> i64 {
+    return x / y
+}
+_ = boom(10, 0)
+exit(0)
+EOF
+printf 'c\nq\n' | "$STRATA" debug "$TMP/dbg_crash.core" | grep -q 'CRASH: SIGFPE .* boom'
 
 echo "[28/28] Golden Rules gate (scripts/check_golden.sh)"
 "$ROOT/scripts/check_golden.sh"

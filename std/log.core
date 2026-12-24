@@ -511,6 +511,36 @@ fn _attach_ring_ptr(path_ptr: i64, path_len: i64, ring_bytes: i64) -> i64 {
 }
 
 @target(linux) @no_alloc
+fn _open_file_ptr(path_ptr: i64, path_len: i64) -> i64 {
+    if path_len <= 0 { return -1 }
+    mp = _log_mtx_ptr()
+    sync.mutex_lock(mp)
+    _close_sink_locked()
+    pl = _copy_path_cstr(path_ptr, path_len)
+    # O_WRONLY | O_CREAT | O_APPEND = 0x441 (1089), mode 0644 (420)
+    fd = sys.open(_log_path_ptr(), 1089, 420)
+    if fd < 0 {
+        sync.mutex_unlock(mp)
+        return -1
+    }
+    sz = sys.lseek(fd, 0, 2)
+    if sz < 0 { sz = 0 }
+    g_log_fd = fd
+    g_log_fd_owned = 1
+    g_log_path_len = pl
+    g_log_cur_size = sz
+    g_log_sink = 1
+    g_log_capture = 0
+    sync.mutex_unlock(mp)
+    return 0
+}
+
+@target(linux) @no_alloc
+fn open_file(path: []u8) -> i64 {
+    return _open_file_ptr(sys.slice_ptr(path), path.len)
+}
+
+@target(linux) @no_alloc
 fn attach_ring(path: []u8, ring_bytes: i64) -> i64 {
     return _attach_ring_ptr(sys.slice_ptr(path), path.len, ring_bytes)
 }
@@ -592,26 +622,7 @@ fn _log_cfg_apply(path_ptr: i64, path_len: i64, level: i64, cmd_level: i64, fmt:
     if _ends_with_ring(path_ptr, path_len) == 1 {
         return _attach_ring_ptr(path_ptr, path_len, ring_bytes)
     }
-    mp = _log_mtx_ptr()
-    sync.mutex_lock(mp)
-    _close_sink_locked()
-    pl = _copy_path_cstr(path_ptr, path_len)
-    # O_WRONLY | O_CREAT | O_APPEND = 0x441 (1089), mode 0644 (420)
-    fd = sys.open(_log_path_ptr(), 1089, 420)
-    if fd < 0 {
-        sync.mutex_unlock(mp)
-        return -1
-    }
-    sz = sys.lseek(fd, 0, 2)
-    if sz < 0 { sz = 0 }
-    g_log_fd = fd
-    g_log_fd_owned = 1
-    g_log_path_len = pl
-    g_log_cur_size = sz
-    g_log_sink = 1
-    g_log_capture = 0
-    sync.mutex_unlock(mp)
-    return 0
+    return _open_file_ptr(path_ptr, path_len)
 }
 
 @target(linux) @no_alloc

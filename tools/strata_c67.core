@@ -1247,6 +1247,92 @@ fn write_output(path: []u8, ptr: i64, n: i64) -> i64 {
     sys.close(fd); return 0
 }
 
+buf g_lmap_path[4096]
+buf g_lmap_buf[65536]
+var g_has_lmap: i64 = 0
+var g_lmap_len: i64 = 0
+table orig_lns[4096] { off: i64, len: i64 }
+var g_orig_ln_cnt: i64 = 0
+
+fn lm_ch(c: i64) { if g_lmap_len < 65534 { strata_common.wr_u8(sys.slice_ptr(g_lmap_buf[0..65536]) + g_lmap_len, c & 255); g_lmap_len += 1 } }
+fn lm_str(s: []u8) { for i in 0..s.len { lm_ch(s[i]) } }
+fn lm_int(v: i64) {
+    if v <= 0 { lm_ch(48); return }
+    buf _lmn[24]; n = 0; x = v
+    loop x > 0 { _lmn[n] = 48 + (x % 10); n += 1; x = x / 10 }
+    k = n - 1; loop k >= 0 { lm_ch(_lmn[k]); k -= 1 }
+}
+
+fn lm_trim_off(base: i64, off: i64, ln: i64) -> i64 {
+    i = 0; loop i < ln { c = strata_common.rd_u8(base + off + i); if c != 32 and c != 9 { break }; i += 1 }; return i
+}
+
+fn lm_eq_prefix(ap: i64, al: i64, bp: i64, bl: i64) -> i64 {
+    if al < 2 or bl < 2 { return 0 }
+    lim = al; if bl < lim { lim = bl }; if lim > 20 { lim = 20 }
+    if lim < 2 { return 0 }
+    for i in 0..lim { if strata_common.rd_u8(ap + i) != strata_common.rd_u8(bp + i) { return 0 } }
+    return 1
+}
+
+fn write_linemap(in_path: []u8, map_path: []u8) -> i64 {
+    # Index original source lines
+    g_orig_ln_cnt = 0
+    ps = p_src(); i = 0; ls = 0
+    loop i <= g_src_len and g_orig_ln_cnt < 4096 {
+        if i == g_src_len or strata_common.rd_u8(ps + i) == 10 {
+            orig_lns.off[g_orig_ln_cnt] = ls; orig_lns.len[g_orig_ln_cnt] = i - ls
+            g_orig_ln_cnt += 1; ls = i + 1
+        }
+        i += 1
+    }
+    g_lmap_len = 0
+    lm_str("SRC "); lm_str(in_path); lm_ch(10)
+    po = p_out(); oi = 0; ols = 0; c5_ln = 1; cur_orig = 1
+    loop oi <= g_out_len {
+        if oi == g_out_len or strata_common.rd_u8(po + oi) == 10 {
+            clen = oi - ols; csk = lm_trim_off(po, ols, clen); cp = po + ols + csk; ccl = clen - csk
+            # Skip empty lines and comments
+            if ccl > 0 and strata_common.rd_u8(cp) != 35 and strata_common.rd_u8(cp) != 47 {
+                # Search forward from cur_orig-1 for matching prefix (then fallback to exact fn/class name)
+                found = 0
+                j = cur_orig - 1
+                loop j < g_orig_ln_cnt and j < cur_orig + 80 {
+                    ol = orig_lns.len[j]; osk = lm_trim_off(ps, orig_lns.off[j], ol)
+                    op = ps + orig_lns.off[j] + osk; ocl = ol - osk
+                    if ocl > 0 and lm_eq_prefix(cp, ccl, op, ocl) == 1 { cur_orig = j + 1; found = 1; break }
+                    j += 1
+                }
+                if found == 0 and ccl > 3 and strata_common.rd_u8(cp) == 102 and strata_common.rd_u8(cp + 1) == 110 and strata_common.rd_u8(cp + 2) == 32 {
+                    # Match lowered method `fn Cls_method(` to `fn method(` or `class Cls`
+                    us = -1; k = 3
+                    loop k < ccl and strata_common.rd_u8(cp + k) != 40 { if strata_common.rd_u8(cp + k) == 95 { us = k; break }; k += 1 }
+                    if us > 3 {
+                        mp = cp + us + 1; ml = 0
+                        loop us + 1 + ml < ccl and strata_common.rd_u8(mp + ml) != 40 and strata_common.rd_u8(mp + ml) != 32 { ml += 1 }
+                        if ml >= 2 {
+                            j = 0
+                            loop j < g_orig_ln_cnt {
+                                ol = orig_lns.len[j]; osk = lm_trim_off(ps, orig_lns.off[j], ol)
+                                op = ps + orig_lns.off[j] + osk; ocl = ol - osk
+                                if ocl >= 3 + ml and strata_common.rd_u8(op) == 102 and strata_common.rd_u8(op + 1) == 110 and strata_common.rd_u8(op + 2) == 32 {
+                                    eq = 1; for t in 0..ml { if strata_common.rd_u8(op + 3 + t) != strata_common.rd_u8(mp + t) { eq = 0; break } }
+                                    if eq == 1 and (3 + ml == ocl or strata_common.rd_u8(op + 3 + ml) == 40) { cur_orig = j + 1; found = 1; break }
+                                }
+                                j += 1
+                            }
+                        }
+                    }
+                }
+                lm_int(c5_ln); lm_ch(32); lm_int(cur_orig); lm_ch(10)
+            }
+            c5_ln += 1; ols = oi + 1
+        }
+        oi += 1
+    }
+    return write_output(map_path, sys.slice_ptr(g_lmap_buf[0..65536]), g_lmap_len)
+}
+
 fn emit_json_report(inp: []u8) {
     ok = 0; if g_err_cnt == 0 { ok = 1 }
     strata_common.j_begin("c67", ok)
@@ -1259,15 +1345,18 @@ fn emit_json_report(inp: []u8) {
 }
 
 g_target = 5; argc = os.argc()
-if argc < 2 { strata_common.puts(2, "usage: strata-c67 [--target=core5|core6] [--check] [--json] [-o <out.core>] <input.core>\n"); exit(2) }
-in_idx = -1; out_idx = -1; ai = 1
+if argc < 2 { strata_common.puts(2, "usage: strata-c67 [--target=core5|core6] [--check] [--json] [--linemap <out.map>] [-o <out.core>] <input.core>\n"); exit(2) }
+in_idx = -1; out_idx = -1; lmap_idx = -1; ai = 1
 loop ai < argc {
     a = os.argv(ai)
     if strata_common.str_eq(a, "--target=core6") == 1 { g_target = 6 }
     else if strata_common.str_eq(a, "--target=core5") == 1 { g_target = 5 }
     else if strata_common.str_eq(a, "--check") == 1 { g_check = 1 }
     else if strata_common.str_eq(a, "--json") == 1 { g_json = 1 }
-    else if strata_common.str_eq(a, "-o") == 1 {
+    else if strata_common.str_eq(a, "--linemap") == 1 {
+        ai += 1; if ai >= argc { strata_common.puts(2, "error: missing path after --linemap\n"); exit(2) }
+        lmap_idx = ai; g_has_lmap = 1
+    } else if strata_common.str_eq(a, "-o") == 1 {
         ai += 1; if ai >= argc { strata_common.puts(2, "error: missing path after -o\n"); exit(2) }
         out_idx = ai; g_has_out = 1
     } else { in_idx = ai }
@@ -1293,5 +1382,6 @@ if g_err_cnt > 0 { strata_common.write_all(2, sys.slice_ptr(g_err[0..8192]), g_e
 if g_check == 0 {
     if g_has_out == 1 { if write_output(os.argv(out_idx), p_out(), g_out_len) != 0 { strata_common.puts(2, "error: cannot write output file\n"); exit(2) } }
     else { strata_common.write_all(1, p_out(), g_out_len) }
+    if g_has_lmap == 1 { _ = write_linemap(in_path, os.argv(lmap_idx)) }
 }
 exit(0)

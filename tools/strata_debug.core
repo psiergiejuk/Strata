@@ -9,6 +9,7 @@ import std.fmt
 import std.string
 import std.toml
 import strata_common
+import strata_debug_ptrace
 
 @no_alloc
 fn _puts(fd: i64, s: []u8) -> i64 = strata_common.puts(fd, s)
@@ -765,10 +766,37 @@ fn _index_source() {
 # ---------------------------------------------------------------------------
 argc = os.argc()
 if argc < 2 {
-    _puts(2, "Usage: strata-debug <file.core>\n")
+    _puts(2, "Usage: strata-debug <binary | file.core> [--map <out.map>] [--src <orig.core>]\n")
     exit(2)
 }
-path = os.argv(1)
+path_idx = -1
+dbg_map = ""
+dbg_src = ""
+dbg_interp = 0
+dai = 1
+loop dai < argc {
+    da = os.argv(dai)
+    if strata_common.str_eq(da, "--map") == 1 and dai + 1 < argc {
+        dai += 1; dbg_map = os.argv(dai)
+    } else if strata_common.str_eq(da, "--src") == 1 and dai + 1 < argc {
+        dai += 1; dbg_src = os.argv(dai)
+    } else if strata_common.str_eq(da, "--interp") == 1 {
+        dbg_interp = 1
+    } else if path_idx < 0 {
+        path_idx = dai
+    }
+    dai += 1
+}
+if path_idx < 0 {
+    _puts(2, "error: missing target binary or source file\n")
+    exit(2)
+}
+path = os.argv(path_idx)
+if dbg_interp == 0 and (strata_debug_ptrace.is_elf64_file(path) == 1 or dbg_map.len > 0) {
+    argv_p = __sys_argv_ptr()
+    envp_p = argv_p + (argc + 1) * 8
+    exit(strata_debug_ptrace.run_ptrace(path, dbg_map, dbg_src, envp_p))
+}
 fd = sys.open(sys.slice_ptr(path), 0, 0)
 if fd < 0 {
     _puts(2, "error: cannot open source file\n")
