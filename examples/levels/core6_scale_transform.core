@@ -1,0 +1,25 @@
+//! Core 6 — Zero-GC OOP transforms on explicit arena: allocate, scale, verify area delta, and deinit.
+//! Note: in exp.core67.core6_oop, tag=0 is rectangle (a*b), tag=1 is circle (3*a*a), tag=2 is triangle (a*b/2).
+@core(6)
+import std.arena
+import exp.core67.core6_oop
+
+ar = arena.new(65536)
+deinits_buf = arena.alloc_local(ar, 16)
+_ = __mem_st64(deinits_buf, 0)
+
+rect = core6_oop.shape_new_on(ar, 0, 3, 5)
+circ = core6_oop.shape_new_on(ar, 1, 4, 0)
+before_rect = core6_oop.shape_area(rect)
+_ = core6_oop.shape_scale(rect, 3)
+_ = core6_oop.shape_scale(circ, 2)
+after_rect = core6_oop.shape_area(rect)
+after_circ = core6_oop.shape_area(circ)
+_ = core6_oop.shape_deinit(rect, deinits_buf)
+_ = core6_oop.shape_deinit(circ, deinits_buf)
+deinits = __mem_ld64(deinits_buf)
+arena.destroy(ar)
+
+print("core6_scale before_rect={before_rect} after_rect={after_rect} after_circ={after_circ} deinits={deinits}")
+if before_rect != 15 or after_rect != 135 or after_circ != 192 or deinits != 2 { exit(1) }
+exit(0)

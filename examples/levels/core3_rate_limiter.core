@@ -1,0 +1,43 @@
+//! Core 3 — Fixed zero-alloc token-bucket rate limiter verified by @no_alloc/@no_io contracts.
+@core(3)
+struct Bucket {
+    tokens: i64
+    cap: i64
+    refill: i64
+}
+
+@pure
+@no_alloc
+@no_io
+fn bucket_tick(tokens: i64, cap: i64, refill: i64) -> i64 {
+    t = tokens + refill
+    if t > cap { t = cap }
+    return t
+}
+
+@pure
+@no_alloc
+@no_io
+fn bucket_take(tokens: i64, cost: i64) -> i64 {
+    if tokens >= cost {
+        return tokens - cost
+    }
+    return tokens
+}
+
+@no_alloc
+fn verify_bucket() -> i64 {
+    defer print("core3_bucket_ok")
+    b = Bucket(2, 5, 2)
+    b.tokens = bucket_take(b.tokens, 3)
+    assert(b.tokens == 2)
+    b.tokens = bucket_tick(b.tokens, b.cap, b.refill)
+    assert(b.tokens == 4)
+    b.tokens = bucket_tick(b.tokens, b.cap, b.refill)
+    assert(b.tokens == 5)
+    b.tokens = bucket_take(b.tokens, 4)
+    assert(b.tokens == 1)
+    return 0
+}
+
+exit(verify_bucket())
