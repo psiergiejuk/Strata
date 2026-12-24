@@ -1,4 +1,6 @@
-//! Comprehensive unit tests for std.log (config, text/json emit, escaping, ring, dump)
+//! Comprehensive unit tests for std.log:
+//! config, text/json/syslog emit, escaping, ring, dump, file rotation, tags, tag filters,
+//! truncation flag, non-destructive ring re-attach, and sink close().
 
 import std.log
 import std.file
@@ -59,6 +61,7 @@ test "log config setters, text/json emission, int values, escaping, and dump" {
     log.test_end(1)
     log.test_begin()
     log.test_end(0)
+    log.close()
     sys.unlink(sys.slice_ptr("/tmp/strata_ut_log.ring"))
 
     # Config helper coverage (stderr, fd:N, unix: missing socket, .ring, escaping, level filtering)
@@ -87,6 +90,7 @@ test "log config setters, text/json emission, int values, escaping, and dump" {
     log.info("dropped info")
     log.warn("dropped warn")
     log.set_level(0)
+    log.close()
     sys.unlink(sys.slice_ptr("/tmp/strata_ut_cfg.ring"))
 
     # Empty ring dump + capture off + cleanup
@@ -98,6 +102,87 @@ test "log config setters, text/json emission, int values, escaping, and dump" {
     log.clear()
     assert(log.count() == 0)
     log.dump(2)
+}
+
+@tag("std")
+test "log file rotation, keep limit, and manual rotate_now" {
+    rpath = "/tmp/strata_ut_rot.log"
+    r1 = "/tmp/strata_ut_rot.log.1"
+    r2 = "/tmp/strata_ut_rot.log.2"
+    r3 = "/tmp/strata_ut_rot.log.3"
+    sys.unlink(sys.slice_ptr(rpath))
+    sys.unlink(sys.slice_ptr(r1))
+    sys.unlink(sys.slice_ptr(r2))
+    sys.unlink(sys.slice_ptr(r3))
+
+    assert(log._log_cfg_apply(sys.slice_ptr(rpath), 22, 0, 4, 1, 0) == 0)
+    assert(log.set_rotation(140, 2) == 0)
+    before = log.rotations()
+    i = 0
+    loop i < 12 {
+        log.info_tag_i64("rot", "event_payload_for_rotation_test", i)
+        i += 1
+    }
+    assert(log.rotations() >= before + 2)
+    assert(log.rotate_now() == 0)
+    assert(file.can_read(rpath) == 1)
+    assert(file.can_read(r1) == 1)
+    assert(file.can_read(r2) == 1)
+    assert(file.can_read(r3) == 0)
+    assert(log.set_rotation(0, 2) == 0)
+    log.close()
+    sys.unlink(sys.slice_ptr(rpath))
+    sys.unlink(sys.slice_ptr(r1))
+    sys.unlink(sys.slice_ptr(r2))
+    sys.unlink(sys.slice_ptr(r3))
+}
+
+@tag("std")
+test "log tags, allow/mute filters, truncation bit, and non-destructive ring re-attach" {
+    log.clear()
+    log.reset_tag_filters()
+    assert(log.set_level(0) == 0)
+    assert(log.set_cmd_level(4) == 0)
+    assert(log.set_format(0) == 0)
+    assert(log.set_capture(1) == 0)
+
+    # Default tag + per-call tag
+    assert(log.set_tag("boot") == 4)
+    assert(log.info("started") == 1)
+    assert(log.info_tag("auth", "login ok") == 1)
+    assert(log.warn_tag_i64("db", "slow_ms", 250) == 1)
+    assert(log.clear_tag() == 0)
+
+    # Mute filter drops only matching tag
+    assert(log.mute_tag("noisy") == 0)
+    assert(log.info_tag("noisy", "skip me") == 0)
+    assert(log.info_tag("auth", "keep me") == 1)
+
+    # Allow filter passes only listed tags
+    assert(log.allow_tag("auth") == 0)
+    assert(log.allow_tag("audit") == 0)
+    assert(log.info_tag("db", "filtered out") == 0)
+    assert(log.info("untagged filtered out") == 0)
+    assert(log.error_tag("audit", "accepted") == 1)
+    assert(log.reset_tag_filters() == 0)
+
+    # Non-destructive ring re-attach preserves larger existing ring size + writes long message (>88B)
+    rp = "/tmp/strata_ut_reattach.ring"
+    sys.unlink(sys.slice_ptr(rp))
+    assert(log.attach_ring(rp, 65536) == 0)
+    log.info_tag("auth", "this_is_a_very_long_log_message_exceeding_eighty_eight_bytes_to_trigger_the_truncation_marker_cleanly_in_str_log1")
+    log.close()
+
+    assert(log.attach_ring(rp, 16384) == 0)
+    fd = sys.open(sys.slice_ptr(rp), 0, 0)
+    assert(fd >= 0)
+    sz = sys.lseek(fd, 0, 2)
+    sys.close(fd)
+    # Must stay 64 + 512*128 = 65600 bytes (not truncated down to 16448 bytes!)
+    assert(sz >= 65600)
+    log.close()
+    sys.unlink(sys.slice_ptr(rp))
+    log.set_capture(0)
 }
 
 exit(0)

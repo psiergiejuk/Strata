@@ -11,6 +11,10 @@
 //!     --log-size=<16k|64k|256k|1m>
 //!     --log-format=<json|text|syslog>
 //! - Private ring buffer: `128 × 128 B = 16 KiB` (or shared `mmap(MAP_SHARED)` `*.ring`).
+//! - File rotation: `set_rotation(max_bytes, keep)` / `rotate_now()` / `rotations()`
+//!   (renames `app.log -> app.log.1 -> ... -> app.log.<keep>` under mutex).
+//! - Tags: `set_tag`/`clear_tag`, `debug_tag`..`error_tag`, `*_tag_i64`,
+//!   plus allow/mute filters (`allow_tag`, `mute_tag`, `reset_tag_filters`).
 //! - Shared `*.ring` layout (64 B cache-line-aligned header + `slot_count × 128 B` records):
 //!     +0   magic = 0x31474F4C5F525453 ("STR_LOG1")
 //!     +8   version = 1
@@ -19,13 +23,13 @@
 //!     +32  write_seq (monotonic atomic i64)
 //!     +40..63 reserved (0)
 //!
-//! Record layout (128 bytes):
+//! Record layout (128 bytes, backward-compatible with legacy STR_LOG1 readers):
 //!   +0   ts_ms (i64)
 //!   +8   level (0=DEBUG, 1=INFO, 2=WARN, 3=ERROR, 4=OFF)
 //!   +16  has_val (0 or 1)
 //!   +24  val (i64)
-//!   +32  msg_len (0..88)
-//!   +40  msg bytes (88 bytes max payload)
+//!   +32  meta: bits 0..7 = msg_len, bits 8..15 = tag_len (0..24), bit 16 = truncated
+//!   +40  payload (88 bytes max: msg[0..msg_len] followed by tag[0..tag_len])
 
 import std.arena
 import std.atomic
@@ -35,47 +39,48 @@ import std.time
 
 buf _log_mtx[64]
 buf _log_ring[16384]
-buf _log_out[512]
+buf _log_out[1024]
 buf _log_num[24]
 buf _log_path_buf[256]
+buf _log_rot_old[272]
+buf _log_rot_new[272]
 buf _log_sun[112]
 buf _log_hex[16]
+buf _log_tag_buf[24]
+buf _log_allow[192]
+buf _log_allow_len[8]
+buf _log_deny[192]
+buf _log_deny_len[8]
 
 # Sink modes: 0=stderr/private-ring, 1=fd stream (file or fd:N), 2=mmap *.ring, 3=unix dgram
 # Formats:    0=json (default), 1=text, 2=syslog (<PRI> + json)
 var g_log_level, g_log_cmd_level, g_log_cmd_set, g_log_capture, g_log_fmt: i64
-var g_log_sink, g_log_fd, g_log_ring_base, g_log_ring_slots, g_log_ring_mask, g_log_ring_bytes: i64
+var g_log_sink, g_log_fd, g_log_fd_owned, g_log_path_len: i64
+var g_log_ring_base, g_log_ring_slots, g_log_ring_mask, g_log_ring_bytes: i64
 var g_log_head, g_log_cnt, g_log_drop, g_log_opos, g_log_sun_len, g_log_hex_init: i64
+var g_log_rot_max, g_log_rot_keep, g_log_cur_size, g_log_rotations: i64
+var g_log_tag_len, g_log_allow_cnt, g_log_deny_cnt: i64
 
 @no_alloc
-fn _log_mtx_ptr() -> i64 {
-    sl = _log_mtx[0..64]
-    return sys.slice_ptr(sl)
-}
-
+fn _log_mtx_ptr() -> i64 { sl = _log_mtx[0..64]; return sys.slice_ptr(sl) }
 @no_alloc
-fn _log_ring_ptr() -> i64 {
-    sl = _log_ring[0..16384]
-    return sys.slice_ptr(sl)
-}
-
+fn _log_ring_ptr() -> i64 { sl = _log_ring[0..16384]; return sys.slice_ptr(sl) }
 @no_alloc
-fn _log_out_ptr() -> i64 {
-    sl = _log_out[0..512]
-    return sys.slice_ptr(sl)
-}
-
+fn _log_out_ptr() -> i64 { sl = _log_out[0..1024]; return sys.slice_ptr(sl) }
 @no_alloc
-fn _log_path_ptr() -> i64 {
-    sl = _log_path_buf[0..256]
-    return sys.slice_ptr(sl)
-}
-
+fn _log_path_ptr() -> i64 { sl = _log_path_buf[0..256]; return sys.slice_ptr(sl) }
 @no_alloc
-fn _log_sun_ptr() -> i64 {
-    sl = _log_sun[0..112]
-    return sys.slice_ptr(sl)
-}
+fn _log_rot_old_ptr() -> i64 { sl = _log_rot_old[0..272]; return sys.slice_ptr(sl) }
+@no_alloc
+fn _log_rot_new_ptr() -> i64 { sl = _log_rot_new[0..272]; return sys.slice_ptr(sl) }
+@no_alloc
+fn _log_sun_ptr() -> i64 { sl = _log_sun[0..112]; return sys.slice_ptr(sl) }
+@no_alloc
+fn _log_tag_ptr() -> i64 { sl = _log_tag_buf[0..24]; return sys.slice_ptr(sl) }
+@no_alloc
+fn _log_allow_ptr() -> i64 { sl = _log_allow[0..192]; return sys.slice_ptr(sl) }
+@no_alloc
+fn _log_deny_ptr() -> i64 { sl = _log_deny[0..192]; return sys.slice_ptr(sl) }
 
 @no_alloc
 fn _round_slots(bytes: i64) -> i64 {
@@ -87,6 +92,41 @@ fn _round_slots(bytes: i64) -> i64 {
         s = s * 2
     }
     return s
+}
+
+@no_alloc
+fn _is_pow2(v: i64) -> i64 {
+    if v < 1 { return 0 }
+    if (v & (v - 1)) == 0 { return 1 }
+    return 0
+}
+
+@target(linux) @no_alloc
+fn _close_sink_locked() {
+    if g_log_ring_base != 0 and g_log_ring_bytes > 0 {
+        sys.munmap(g_log_ring_base, g_log_ring_bytes)
+        g_log_ring_base = 0
+        g_log_ring_slots = 0
+        g_log_ring_mask = 0
+        g_log_ring_bytes = 0
+    }
+    if g_log_fd_owned == 1 and g_log_fd >= 0 {
+        sys.close(g_log_fd)
+    }
+    g_log_fd = -1
+    g_log_fd_owned = 0
+    g_log_cur_size = 0
+}
+
+@target(linux) @no_alloc
+fn close() -> i64 {
+    mp = _log_mtx_ptr()
+    sync.mutex_lock(mp)
+    _close_sink_locked()
+    g_log_sink = 0
+    g_log_path_len = 0
+    sync.mutex_unlock(mp)
+    return 0
 }
 
 @no_alloc
@@ -121,104 +161,352 @@ fn set_capture(enabled: i64) -> i64 {
     return 0
 }
 
-@no_alloc
+@target(linux) @no_alloc
 fn set_fd(fd: i64) -> i64 {
-    if fd >= 0 {
-        g_log_sink = 1
-        g_log_fd = fd
+    if fd < 0 { return -1 }
+    mp = _log_mtx_ptr()
+    sync.mutex_lock(mp)
+    _close_sink_locked()
+    g_log_sink = 1
+    g_log_fd = fd
+    g_log_fd_owned = 0
+    g_log_path_len = 0
+    sync.mutex_unlock(mp)
+    return 0
+}
+
+@no_alloc
+fn set_rotation(max_bytes: i64, keep: i64) -> i64 {
+    if max_bytes <= 0 {
+        g_log_rot_max = 0
         return 0
     }
-    return -1
+    k = keep
+    if k < 1 { k = 1 }
+    if k > 16 { k = 16 }
+    g_log_rot_max = max_bytes
+    g_log_rot_keep = k
+    return 0
+}
+
+@no_alloc
+fn rotations() -> i64 = g_log_rotations
+
+@no_alloc
+fn _tag_eq_bytes(ap: i64, al: i64, bp: i64, bl: i64) -> i64 {
+    if al != bl { return 0 }
+    for i in 0..al {
+        if arena.rd8(ap + i) != arena.rd8(bp + i) { return 0 }
+    }
+    return 1
+}
+
+@no_alloc
+fn _copy_tag_to(dst: i64, src: i64, n: i64) -> i64 {
+    tl = n
+    if tl < 0 { tl = 0 }
+    if tl > 24 { tl = 24 }
+    for i in 0..tl {
+        arena.wr8(dst + i, arena.rd8(src + i))
+    }
+    return tl
+}
+
+@target(linux) @no_alloc
+fn set_tag(tag: []u8) -> i64 {
+    mp = _log_mtx_ptr()
+    sync.mutex_lock(mp)
+    g_log_tag_len = _copy_tag_to(_log_tag_ptr(), sys.slice_ptr(tag), tag.len)
+    sync.mutex_unlock(mp)
+    return g_log_tag_len
+}
+
+@target(linux) @no_alloc
+fn clear_tag() -> i64 {
+    mp = _log_mtx_ptr()
+    sync.mutex_lock(mp)
+    g_log_tag_len = 0
+    sync.mutex_unlock(mp)
+    return 0
+}
+
+@target(linux) @no_alloc
+fn allow_tag(tag: []u8) -> i64 {
+    mp = _log_mtx_ptr()
+    sync.mutex_lock(mp)
+    tp = sys.slice_ptr(tag)
+    tl = tag.len
+    if tl > 24 { tl = 24 }
+    if tl <= 0 {
+        sync.mutex_unlock(mp)
+        return -1
+    }
+    for i in 0..g_log_allow_cnt {
+        if _tag_eq_bytes(_log_allow_ptr() + i * 24, _log_allow_len[i], tp, tl) == 1 {
+            sync.mutex_unlock(mp)
+            return 0
+        }
+    }
+    if g_log_allow_cnt >= 8 {
+        sync.mutex_unlock(mp)
+        return -1
+    }
+    idx = g_log_allow_cnt
+    _ = _copy_tag_to(_log_allow_ptr() + idx * 24, tp, tl)
+    _log_allow_len[idx] = tl
+    g_log_allow_cnt = idx + 1
+    sync.mutex_unlock(mp)
+    return 0
+}
+
+@target(linux) @no_alloc
+fn mute_tag(tag: []u8) -> i64 {
+    mp = _log_mtx_ptr()
+    sync.mutex_lock(mp)
+    tp = sys.slice_ptr(tag)
+    tl = tag.len
+    if tl > 24 { tl = 24 }
+    if tl <= 0 {
+        sync.mutex_unlock(mp)
+        return -1
+    }
+    for i in 0..g_log_deny_cnt {
+        if _tag_eq_bytes(_log_deny_ptr() + i * 24, _log_deny_len[i], tp, tl) == 1 {
+            sync.mutex_unlock(mp)
+            return 0
+        }
+    }
+    if g_log_deny_cnt >= 8 {
+        sync.mutex_unlock(mp)
+        return -1
+    }
+    idx = g_log_deny_cnt
+    _ = _copy_tag_to(_log_deny_ptr() + idx * 24, tp, tl)
+    _log_deny_len[idx] = tl
+    g_log_deny_cnt = idx + 1
+    sync.mutex_unlock(mp)
+    return 0
+}
+
+@target(linux) @no_alloc
+fn reset_tag_filters() -> i64 {
+    mp = _log_mtx_ptr()
+    sync.mutex_lock(mp)
+    g_log_allow_cnt = 0
+    g_log_deny_cnt = 0
+    sync.mutex_unlock(mp)
+    return 0
+}
+
+@no_alloc
+fn _tag_allowed_locked(tp: i64, tl: i64) -> i64 {
+    if g_log_deny_cnt > 0 and tl > 0 {
+        for i in 0..g_log_deny_cnt {
+            if _tag_eq_bytes(_log_deny_ptr() + i * 24, _log_deny_len[i], tp, tl) == 1 {
+                return 0
+            }
+        }
+    }
+    if g_log_allow_cnt > 0 {
+        if tl <= 0 { return 0 }
+        for i in 0..g_log_allow_cnt {
+            if _tag_eq_bytes(_log_allow_ptr() + i * 24, _log_allow_len[i], tp, tl) == 1 {
+                return 1
+            }
+        }
+        return 0
+    }
+    return 1
+}
+
+@no_alloc
+fn _build_rot_path(dst_buf_kind: i64, idx: i64) -> i64 {
+    dst = if dst_buf_kind == 0 { _log_rot_old_ptr() } else { _log_rot_new_ptr() }
+    pl = g_log_path_len
+    for i in 0..pl {
+        arena.wr8(dst + i, _log_path_buf[i])
+    }
+    p = pl
+    if idx > 0 {
+        arena.wr8(dst + p, 46)
+        p += 1
+        if idx >= 10 {
+            arena.wr8(dst + p, 48 + (idx / 10))
+            p += 1
+        }
+        arena.wr8(dst + p, 48 + (idx % 10))
+        p += 1
+    }
+    arena.wr8(dst + p, 0)
+    return dst
+}
+
+@target(linux) @no_alloc
+fn _rotate_locked() -> i64 {
+    if g_log_sink != 1 or g_log_fd_owned != 1 or g_log_path_len <= 0 {
+        return -1
+    }
+    keep = g_log_rot_keep
+    if keep < 1 { keep = 3 }
+    if keep > 16 { keep = 16 }
+    if g_log_fd >= 0 {
+        sys.close(g_log_fd)
+        g_log_fd = -1
+    }
+    _ = sys.unlink(_build_rot_path(0, keep))
+    k = keep - 1
+    loop k >= 1 {
+        op = _build_rot_path(0, k)
+        np = _build_rot_path(1, k + 1)
+        _ = sys.rename(op, np)
+        k -= 1
+    }
+    op0 = _build_rot_path(0, 0)
+    np1 = _build_rot_path(1, 1)
+    _ = sys.rename(op0, np1)
+    # O_WRONLY | O_CREAT | O_TRUNC = 0x241 (577), mode 0644 (420)
+    nfd = sys.open(_log_path_ptr(), 577, 420)
+    if nfd < 0 {
+        g_log_fd_owned = 0
+        g_log_cur_size = 0
+        return -1
+    }
+    g_log_fd = nfd
+    g_log_fd_owned = 1
+    g_log_cur_size = 0
+    g_log_rotations += 1
+    return 0
+}
+
+@target(linux) @no_alloc
+fn rotate_now() -> i64 {
+    mp = _log_mtx_ptr()
+    sync.mutex_lock(mp)
+    rc = _rotate_locked()
+    sync.mutex_unlock(mp)
+    return rc
 }
 
 @no_alloc
 fn _copy_path_cstr(ptr: i64, n: i64) -> i64 {
-    m = n
-    if m > 255 { m = 255 }
-    for i in 0..m {
+    pn = n
+    if pn > 255 { pn = 255 }
+    for i in 0..pn {
         _log_path_buf[i] = arena.rd8(ptr + i)
     }
-    _log_path_buf[m] = 0
-    return m
+    _log_path_buf[pn] = 0
+    return pn
 }
 
 @no_alloc
 fn _ends_with_ring(ptr: i64, n: i64) -> i64 {
     if n < 5 { return 0 }
-    if arena.rd8(ptr + n - 5) != 46 { return 0 }
-    if arena.rd8(ptr + n - 4) != 114 { return 0 }
-    if arena.rd8(ptr + n - 3) != 105 { return 0 }
-    if arena.rd8(ptr + n - 2) != 110 { return 0 }
-    if arena.rd8(ptr + n - 1) != 103 { return 0 }
-    return 1
+    b = ptr + n - 5
+    if arena.rd8(b) == 46 and arena.rd8(b + 1) == 114 and arena.rd8(b + 2) == 105 and arena.rd8(b + 3) == 110 and arena.rd8(b + 4) == 103 {
+        return 1
+    }
+    return 0
 }
 
 @no_alloc
 fn _starts_with_unix(ptr: i64, n: i64) -> i64 {
-    if n < 6 { return 0 }
-    if arena.rd8(ptr) != 117 { return 0 }
-    if arena.rd8(ptr + 1) != 110 { return 0 }
-    if arena.rd8(ptr + 2) != 105 { return 0 }
-    if arena.rd8(ptr + 3) != 120 { return 0 }
-    if arena.rd8(ptr + 4) != 58 { return 0 }
-    return 1
+    if n < 5 { return 0 }
+    if arena.rd8(ptr) == 117 and arena.rd8(ptr + 1) == 110 and arena.rd8(ptr + 2) == 105 and arena.rd8(ptr + 3) == 120 and arena.rd8(ptr + 4) == 58 {
+        return 1
+    }
+    return 0
 }
 
 @no_alloc
 fn _starts_with_fd(ptr: i64, n: i64) -> i64 {
     if n < 3 { return 0 }
-    if arena.rd8(ptr) != 102 { return 0 }
-    if arena.rd8(ptr + 1) != 100 { return 0 }
-    if arena.rd8(ptr + 2) != 58 { return 0 }
-    return 1
+    if arena.rd8(ptr) == 102 and arena.rd8(ptr + 1) == 100 and arena.rd8(ptr + 2) == 58 {
+        return 1
+    }
+    return 0
 }
 
 @no_alloc
 fn _is_stderr(ptr: i64, n: i64) -> i64 {
     if n != 6 { return 0 }
-    if arena.rd8(ptr) != 115 { return 0 }
-    if arena.rd8(ptr + 1) != 116 { return 0 }
-    if arena.rd8(ptr + 2) != 100 { return 0 }
-    if arena.rd8(ptr + 3) != 101 { return 0 }
-    if arena.rd8(ptr + 4) != 114 { return 0 }
-    if arena.rd8(ptr + 5) != 114 { return 0 }
-    return 1
+    if arena.rd8(ptr) == 115 and arena.rd8(ptr + 1) == 116 and arena.rd8(ptr + 2) == 100 and arena.rd8(ptr + 3) == 101 and arena.rd8(ptr + 4) == 114 and arena.rd8(ptr + 5) == 114 {
+        return 1
+    }
+    return 0
 }
 
 @target(linux) @no_alloc
 fn _attach_ring_ptr(path_ptr: i64, path_len: i64, ring_bytes: i64) -> i64 {
-    _copy_path_cstr(path_ptr, path_len)
+    mp = _log_mtx_ptr()
+    sync.mutex_lock(mp)
+    _close_sink_locked()
+    pl = _copy_path_cstr(path_ptr, path_len)
     slots = _round_slots(ring_bytes)
     total = 64 + slots * 128
     # O_RDWR | O_CREAT = 0x42 (66), mode 0644 (420)
     fd = sys.open(_log_path_ptr(), 66, 420)
-    if fd < 0 { return -1 }
+    if fd < 0 {
+        sync.mutex_unlock(mp)
+        return -1
+    }
+    # Preserve existing valid STR_LOG1 ring size instead of truncating under a live producer.
+    cur_sz = sys.lseek(fd, 0, 2)
+    reuse = 0
+    if cur_sz >= 192 {
+        # PROT_READ | PROT_WRITE = 3, MAP_SHARED = 1
+        probe = sys.mmap(0, cur_sz, 3, 1, fd, 0)
+        if not (probe < 0 and probe > -4096) {
+            magic = 3550894020640265299
+            pslots = atomic.load(probe + 16)
+            if atomic.load(probe) == magic and atomic.load(probe + 8) == 1 and atomic.load(probe + 24) == 128 and _is_pow2(pslots) == 1 and (64 + pslots * 128) <= cur_sz {
+                sys.close(fd)
+                g_log_ring_base = probe
+                g_log_ring_slots = pslots
+                g_log_ring_mask = pslots - 1
+                g_log_ring_bytes = cur_sz
+                g_log_path_len = pl
+                g_log_sink = 2
+                g_log_capture = 1
+                reuse = 1
+            } else {
+                sys.munmap(probe, cur_sz)
+            }
+        }
+    }
+    if reuse == 1 {
+        sync.mutex_unlock(mp)
+        return 0
+    }
     tr = sys.ftruncate(fd, total)
     if tr < 0 {
         sys.close(fd)
+        sync.mutex_unlock(mp)
         return -1
     }
-    # PROT_READ | PROT_WRITE = 3, MAP_SHARED = 1
     base = sys.mmap(0, total, 3, 1, fd, 0)
     sys.close(fd)
-    if base < 0 and base > -4096 { return -1 }
-    magic = 3550894020640265299
-    if atomic.load(base) != magic or atomic.load(base + 16) != slots {
-        atomic.store(base + 8, 1)
-        atomic.store(base + 16, slots)
-        atomic.store(base + 24, 128)
-        atomic.store(base + 32, 0)
-        atomic.store(base + 40, 0)
-        atomic.store(base + 48, 0)
-        atomic.store(base + 56, 0)
-        atomic.store(base, magic)
+    if base < 0 and base > -4096 {
+        sync.mutex_unlock(mp)
+        return -1
     }
+    magic = 3550894020640265299
+    atomic.store(base + 8, 1)
+    atomic.store(base + 16, slots)
+    atomic.store(base + 24, 128)
+    atomic.store(base + 32, 0)
+    atomic.store(base + 40, 0)
+    atomic.store(base + 48, 0)
+    atomic.store(base + 56, 0)
+    atomic.fence()
+    atomic.store(base, magic)
     g_log_ring_base = base
     g_log_ring_slots = slots
     g_log_ring_mask = slots - 1
     g_log_ring_bytes = total
+    g_log_path_len = pl
     g_log_sink = 2
     g_log_capture = 1
+    sync.mutex_unlock(mp)
     return 0
 }
 
@@ -235,8 +523,10 @@ fn _attach_unix_ptr(path_ptr: i64, path_len: i64) -> i64 {
     # AF_UNIX = 1, SOCK_DGRAM = 2
     fd = sys.socket(1, 2, 0)
     if fd < 0 { return -1 }
+    mp = _log_mtx_ptr()
+    sync.mutex_lock(mp)
+    _close_sink_locked()
     for i in 0..112 { _log_sun[i] = 0 }
-    # sun_family = AF_UNIX (1, little-endian u16)
     _log_sun[0] = 1
     _log_sun[1] = 0
     for i in 0..ul {
@@ -245,7 +535,10 @@ fn _attach_unix_ptr(path_ptr: i64, path_len: i64) -> i64 {
     _log_sun[2 + ul] = 0
     g_log_sun_len = 2 + ul + 1
     g_log_fd = fd
+    g_log_fd_owned = 1
     g_log_sink = 3
+    g_log_path_len = 0
+    sync.mutex_unlock(mp)
     return 0
 }
 
@@ -263,14 +556,18 @@ fn _log_cfg_apply(path_ptr: i64, path_len: i64, level: i64, cmd_level: i64, fmt:
     }
     if path_len <= 0 {
         if cmd_level >= 0 and level < 4 {
-            # Keep private flight recorder when cmd threshold was set without a file path
             g_log_capture = 1
         }
         return 0
     }
     if _is_stderr(path_ptr, path_len) == 1 {
+        mp = _log_mtx_ptr()
+        sync.mutex_lock(mp)
+        _close_sink_locked()
         g_log_sink = 0
         g_log_capture = 0
+        g_log_path_len = 0
+        sync.mutex_unlock(mp)
         return 0
     }
     if _starts_with_fd(path_ptr, path_len) == 1 {
@@ -286,10 +583,7 @@ fn _log_cfg_apply(path_ptr: i64, path_len: i64, level: i64, cmd_level: i64, fmt:
             }
         }
         if has_dig == 0 { return -1 }
-        g_log_fd = fd
-        g_log_sink = 1
-        g_log_capture = 0
-        return 0
+        return set_fd(fd)
     }
     if _starts_with_unix(path_ptr, path_len) == 1 {
         g_log_capture = 0
@@ -298,13 +592,25 @@ fn _log_cfg_apply(path_ptr: i64, path_len: i64, level: i64, cmd_level: i64, fmt:
     if _ends_with_ring(path_ptr, path_len) == 1 {
         return _attach_ring_ptr(path_ptr, path_len, ring_bytes)
     }
-    _copy_path_cstr(path_ptr, path_len)
+    mp = _log_mtx_ptr()
+    sync.mutex_lock(mp)
+    _close_sink_locked()
+    pl = _copy_path_cstr(path_ptr, path_len)
     # O_WRONLY | O_CREAT | O_APPEND = 0x441 (1089), mode 0644 (420)
     fd = sys.open(_log_path_ptr(), 1089, 420)
-    if fd < 0 { return -1 }
+    if fd < 0 {
+        sync.mutex_unlock(mp)
+        return -1
+    }
+    sz = sys.lseek(fd, 0, 2)
+    if sz < 0 { sz = 0 }
     g_log_fd = fd
+    g_log_fd_owned = 1
+    g_log_path_len = pl
+    g_log_cur_size = sz
     g_log_sink = 1
     g_log_capture = 0
+    sync.mutex_unlock(mp)
     return 0
 }
 
@@ -315,6 +621,9 @@ fn clear() -> i64 {
     g_log_head = 0
     g_log_cnt = 0
     g_log_drop = 0
+    if g_log_sink == 2 and g_log_ring_base != 0 {
+        atomic.store(g_log_ring_base + 32, 0)
+    }
     sync.mutex_unlock(mp)
     return 0
 }
@@ -335,7 +644,7 @@ fn _init_hex() {
 
 @no_alloc
 fn _och(c: i64) {
-    if g_log_opos < 510 {
+    if g_log_opos < 1020 {
         _log_out[g_log_opos] = c & 255
         g_log_opos += 1
     }
@@ -351,45 +660,25 @@ fn _ostr_esc(ptr: i64, n: i64) {
     _init_hex()
     for i in 0..n {
         c = arena.rd8(ptr + i)
-        if c == 34 or c == 92 {
-            _och(92)
-            _och(c)
-        }
-        if c == 10 {
-            _och(92)
-            _och(110)
-        }
-        if c == 13 {
-            _och(92)
-            _och(114)
-        }
-        if c == 9 {
-            _och(92)
-            _och(116)
-        }
+        if c == 34 or c == 92 { _och(92); _och(c) }
+        if c == 10 { _och(92); _och(110) }
+        if c == 13 { _och(92); _och(114) }
+        if c == 9 { _och(92); _och(116) }
         if c < 32 and c != 10 and c != 13 and c != 9 {
             _ostr("\\u00")
             _och(_log_hex[(c >> 4) & 15])
             _och(_log_hex[c & 15])
         }
-        if c >= 32 and c != 34 and c != 92 {
-            _och(c)
-        }
+        if c >= 32 and c != 34 and c != 92 { _och(c) }
     }
 }
 
 @no_alloc
 fn _oint(val: i64) {
-    if val == 0 {
-        _och(48)
-        return
-    }
+    if val == 0 { _och(48); return }
     v = val
     if val < 0 {
-        if val == -9223372036854775808 {
-            _ostr("-9223372036854775808")
-            return
-        }
+        if val == -9223372036854775808 { _ostr("-9223372036854775808"); return }
         _och(45)
         v = 0 - val
     }
@@ -400,17 +689,13 @@ fn _oint(val: i64) {
         v = v / 10
     }
     k = nd - 1
-    loop k >= 0 {
-        _och(_log_num[k])
-        k -= 1
-    }
+    loop k >= 0 { _och(_log_num[k]); k -= 1 }
 }
 
 @no_alloc
-fn _fmt_buf(ts: i64, lvl: i64, has_val: i64, val: i64, msg_ptr: i64, msg_len: i64) {
+fn _fmt_buf(ts: i64, lvl: i64, has_val: i64, val: i64, msg_ptr: i64, msg_len: i64, tag_ptr: i64, tag_len: i64, trunc: i64) {
     g_log_opos = 0
     if g_log_fmt == 2 {
-        # systemd-journald / sd-daemon priority prefix: <7>=debug, <6>=info, <4>=warn, <3>=err
         _och(60)
         if lvl == 0 { _och(55) }
         if lvl == 1 { _och(54) }
@@ -426,13 +711,17 @@ fn _fmt_buf(ts: i64, lvl: i64, has_val: i64, val: i64, msg_ptr: i64, msg_len: i6
         if lvl == 1 { _ostr("info") }
         if lvl == 2 { _ostr("warn") }
         if lvl >= 3 { _ostr("error") }
-        _ostr("\",\"msg\":\"")
+        _och(34)
+        if tag_len > 0 {
+            _ostr(",\"tag\":\"")
+            _ostr_esc(tag_ptr, tag_len)
+            _och(34)
+        }
+        _ostr(",\"msg\":\"")
         _ostr_esc(msg_ptr, msg_len)
         _och(34)
-        if has_val == 1 {
-            _ostr(",\"val\":")
-            _oint(val)
-        }
+        if has_val == 1 { _ostr(",\"val\":"); _oint(val) }
+        if trunc == 1 { _ostr(",\"trunc\":true") }
         _ostr("}\n")
     }
     if g_log_fmt == 1 {
@@ -440,17 +729,20 @@ fn _fmt_buf(ts: i64, lvl: i64, has_val: i64, val: i64, msg_ptr: i64, msg_len: i6
         if lvl == 1 { _ostr("[INFO]  ") }
         if lvl == 2 { _ostr("[WARN]  ") }
         if lvl >= 3 { _ostr("[ERROR] ") }
-        for i in 0..msg_len { _och(arena.rd8(msg_ptr + i)) }
-        if has_val == 1 {
-            _och(61)
-            _oint(val)
+        if tag_len > 0 {
+            _och(91)
+            for ti in 0..tag_len { _och(arena.rd8(tag_ptr + ti)) }
+            _och(93)
+            _och(32)
         }
+        for i in 0..msg_len { _och(arena.rd8(msg_ptr + i)) }
+        if trunc == 1 { _ostr("...") }
+        if has_val == 1 { _och(61); _oint(val) }
         _och(10)
     }
 }
 
 # Copies up to 88 bytes into an 8-byte-aligned destination slot using 64-bit word stores.
-# Uses aligned 64-bit loads when src is 8-byte aligned; otherwise packs 8 bytes per single store.
 @no_alloc
 fn _copy_msg_8b(dst: i64, src: i64, n: i64) {
     i = 0
@@ -473,17 +765,33 @@ fn _copy_msg_8b(dst: i64, src: i64, n: i64) {
 }
 
 @no_alloc
-fn _write_record(rp: i64, ts: i64, lvl: i64, has_val: i64, val: i64, msg_ptr: i64, ml: i64) {
+fn _write_record(rp: i64, ts: i64, lvl: i64, has_val: i64, val: i64, msg_ptr: i64, ml: i64, tag_ptr: i64, tl: i64) {
+    utl = tl
+    if utl < 0 { utl = 0 }
+    if utl > 24 { utl = 24 }
+    max_ml = 88 - utl
+    rml = ml
+    trunc = 0
+    if rml > max_ml {
+        rml = max_ml
+        trunc = 1
+    }
+    meta = rml | (utl << 8) | (trunc << 16)
     atomic.store(rp, ts)
     atomic.store(rp + 8, lvl)
     atomic.store(rp + 16, has_val)
     atomic.store(rp + 24, val)
-    atomic.store(rp + 32, ml)
-    _copy_msg_8b(rp + 40, msg_ptr, ml)
+    atomic.store(rp + 32, meta)
+    _copy_msg_8b(rp + 40, msg_ptr, rml)
+    if utl > 0 {
+        for ti in 0..utl {
+            arena.wr8(rp + 40 + rml + ti, arena.rd8(tag_ptr + ti))
+        }
+    }
 }
 
 @target(linux) @no_alloc
-fn _emit(lvl: i64, msg: []u8, has_val: i64, val: i64) -> i64 {
+fn _emit_raw(lvl: i64, msg: []u8, has_val: i64, val: i64, use_tag: i64, tag: []u8) -> i64 {
     want_log = 0
     if lvl >= g_log_level and g_log_level < 4 { want_log = 1 }
     want_cmd = 0
@@ -500,42 +808,59 @@ fn _emit(lvl: i64, msg: []u8, has_val: i64, val: i64) -> i64 {
     mp = _log_mtx_ptr()
     sync.mutex_lock(mp)
 
+    tp = _log_tag_ptr()
+    tl = g_log_tag_len
+    if use_tag == 1 {
+        tp = sys.slice_ptr(tag)
+        tl = tag.len
+        if tl > 24 { tl = 24 }
+    }
+    if _tag_allowed_locked(tp, tl) == 0 {
+        sync.mutex_unlock(mp)
+        return 0
+    }
+
     formatted = 0
     if want_log == 1 {
         if g_log_sink == 2 and g_log_ring_base != 0 {
-            rml = ml
-            if rml > 88 { rml = 88 }
             seq = atomic.load(g_log_ring_base + 32)
             slot = seq & g_log_ring_mask
             rp = g_log_ring_base + 64 + slot * 128
-            _write_record(rp, ts, lvl, has_val, val, msl, rml)
+            _write_record(rp, ts, lvl, has_val, val, msl, ml, tp, tl)
+            # Release barrier ensures record payload is visible before seq advances (ARM64/TSO).
+            atomic.fence()
             atomic.store(g_log_ring_base + 32, seq + 1)
         }
         if g_log_sink == 0 and g_log_capture == 1 {
-            rml = ml
-            if rml > 88 { rml = 88 }
             idx = g_log_head
             rp = _log_ring_ptr() + idx * 128
-            _write_record(rp, ts, lvl, has_val, val, msl, rml)
+            _write_record(rp, ts, lvl, has_val, val, msl, ml, tp, tl)
             g_log_head = (idx + 1) & 127
             if g_log_cnt == 128 { g_log_drop += 1 }
             if g_log_cnt < 128 { g_log_cnt += 1 }
         }
         if g_log_sink == 1 {
-            _fmt_buf(ts, lvl, has_val, val, msl, ml)
+            _fmt_buf(ts, lvl, has_val, val, msl, ml, tp, tl, 0)
             formatted = 1
-            wr = sys.write(g_log_fd, _log_out_ptr(), g_log_opos)
-            if wr < 0 { g_log_drop += 1 }
+            if g_log_fd_owned == 1 and g_log_rot_max > 0 and g_log_cur_size > 0 and g_log_cur_size + g_log_opos > g_log_rot_max {
+                _ = _rotate_locked()
+            }
+            if g_log_fd >= 0 {
+                wr = sys.write(g_log_fd, _log_out_ptr(), g_log_opos)
+                if wr < 0 { g_log_drop += 1 }
+                else if g_log_fd_owned == 1 { g_log_cur_size += wr }
+            } else {
+                g_log_drop += 1
+            }
         }
         if g_log_sink == 3 {
-            _fmt_buf(ts, lvl, has_val, val, msl, ml)
+            _fmt_buf(ts, lvl, has_val, val, msl, ml, tp, tl, 0)
             formatted = 1
-            # MSG_DONTWAIT = 0x40 (64) so logging never stalls the application
             sr = sys.sendto(g_log_fd, _log_out_ptr(), g_log_opos, 64, _log_sun_ptr(), g_log_sun_len)
             if sr < 0 { g_log_drop += 1 }
         }
         if g_log_sink == 0 and g_log_capture == 0 and want_cmd == 0 {
-            _fmt_buf(ts, lvl, has_val, val, msl, ml)
+            _fmt_buf(ts, lvl, has_val, val, msl, ml, tp, tl, 0)
             formatted = 1
             sys.write(2, _log_out_ptr(), g_log_opos)
         }
@@ -543,7 +868,7 @@ fn _emit(lvl: i64, msg: []u8, has_val: i64, val: i64) -> i64 {
 
     if want_cmd == 1 {
         if formatted == 0 {
-            _fmt_buf(ts, lvl, has_val, val, msl, ml)
+            _fmt_buf(ts, lvl, has_val, val, msl, ml, tp, tl, 0)
         }
         sys.write(2, _log_out_ptr(), g_log_opos)
     }
@@ -553,15 +878,23 @@ fn _emit(lvl: i64, msg: []u8, has_val: i64, val: i64) -> i64 {
 }
 
 @target(linux) @no_alloc
+fn _emit(lvl: i64, msg: []u8, has_val: i64, val: i64) -> i64 = _emit_raw(lvl, msg, has_val, val, 0, "")
+
+@target(linux) @no_alloc
 fn _emit_ring_slot(fd: i64, base: i64, slot: i64) {
     rp = base + slot * 128
     ts = atomic.load(rp)
     lvl = atomic.load(rp + 8)
     hv = atomic.load(rp + 16)
     val = atomic.load(rp + 24)
-    ml = atomic.load(rp + 32)
+    meta = atomic.load(rp + 32)
+    ml = meta & 255
+    tl = (meta >> 8) & 255
+    trunc = (meta >> 16) & 1
+    if tl > 24 { tl = 24 }
     if ml > 88 { ml = 88 }
-    _fmt_buf(ts, lvl, hv, val, rp + 40, ml)
+    if ml + tl > 88 { ml = 88 - tl }
+    _fmt_buf(ts, lvl, hv, val, rp + 40, ml, rp + 40 + ml, tl, trunc)
     sys.write(fd, _log_out_ptr(), g_log_opos)
 }
 
@@ -602,27 +935,37 @@ fn dump(fd: i64) -> i64 {
 
 @target(linux) @no_alloc
 fn debug(msg: []u8) -> i64 = _emit(0, msg, 0, 0)
-
 @target(linux) @no_alloc
 fn info(msg: []u8) -> i64 = _emit(1, msg, 0, 0)
-
 @target(linux) @no_alloc
 fn warn(msg: []u8) -> i64 = _emit(2, msg, 0, 0)
-
 @target(linux) @no_alloc
 fn error(msg: []u8) -> i64 = _emit(3, msg, 0, 0)
-
 @target(linux) @no_alloc
 fn debug_i64(label: []u8, val: i64) -> i64 = _emit(0, label, 1, val)
-
 @target(linux) @no_alloc
 fn info_i64(label: []u8, val: i64) -> i64 = _emit(1, label, 1, val)
-
 @target(linux) @no_alloc
 fn warn_i64(label: []u8, val: i64) -> i64 = _emit(2, label, 1, val)
-
 @target(linux) @no_alloc
 fn error_i64(label: []u8, val: i64) -> i64 = _emit(3, label, 1, val)
+
+@target(linux) @no_alloc
+fn debug_tag(tag: []u8, msg: []u8) -> i64 = _emit_raw(0, msg, 0, 0, 1, tag)
+@target(linux) @no_alloc
+fn info_tag(tag: []u8, msg: []u8) -> i64 = _emit_raw(1, msg, 0, 0, 1, tag)
+@target(linux) @no_alloc
+fn warn_tag(tag: []u8, msg: []u8) -> i64 = _emit_raw(2, msg, 0, 0, 1, tag)
+@target(linux) @no_alloc
+fn error_tag(tag: []u8, msg: []u8) -> i64 = _emit_raw(3, msg, 0, 0, 1, tag)
+@target(linux) @no_alloc
+fn debug_tag_i64(tag: []u8, label: []u8, val: i64) -> i64 = _emit_raw(0, label, 1, val, 1, tag)
+@target(linux) @no_alloc
+fn info_tag_i64(tag: []u8, label: []u8, val: i64) -> i64 = _emit_raw(1, label, 1, val, 1, tag)
+@target(linux) @no_alloc
+fn warn_tag_i64(tag: []u8, label: []u8, val: i64) -> i64 = _emit_raw(2, label, 1, val, 1, tag)
+@target(linux) @no_alloc
+fn error_tag_i64(tag: []u8, label: []u8, val: i64) -> i64 = _emit_raw(3, label, 1, val, 1, tag)
 
 /// Begins silent flight-recorder capture for a test block.
 @target(linux) @no_alloc
