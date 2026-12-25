@@ -448,7 +448,6 @@ fn parse_match_stmt() {
         # Ok/Some = tag 0, Err/None = catch-all non-zero, Buffered = tag 1, Dropped = tag 2.
         # `Err`/`None` stay catch-alls so an Ok/Err match over a Core 8 Outcome still sees
         # Buffered and Dropped instead of silently falling through.
-        end_n = 0
         end_base = g_mend_top
         loop peek_kind() != 14 and peek_kind() != 12 {
             skip_newlines()
@@ -502,7 +501,6 @@ fn parse_match_stmt() {
             emit_u8(0xE9)
             mends.patch_pos[g_mend_top] = g_code_len
             g_mend_top += 1
-            end_n += 1
             emit_u32(0)
             patch_rel32(p_next, g_code_len)
         }
@@ -513,7 +511,6 @@ fn parse_match_stmt() {
         g_mend_top = end_base
         return
     }
-    mcnt = 0
     mend_base = g_mend_top
     loop peek_kind() != 14 and peek_kind() != 12 {
         skip_newlines()
@@ -595,7 +592,6 @@ fn parse_match_stmt() {
             emit_u8(0xE9)
             mends.patch_pos[g_mend_top] = g_code_len
             g_mend_top += 1
-            mcnt += 1
             emit_u32(0)
             patch_rel32(p_next, g_code_len)
             continue
@@ -3145,8 +3141,12 @@ fn parse_stmt() -> i64 {
         is_blk = 1
     }
     if tok_is(s, l, "fn") == 1 or is_blk == 1 {
+        # Bind the id BEFORE parse_fn(): a nested `fn` declared in the block body gets the
+        # next free id, so `g_fn_cnt - 1` after parse_fn() is the inner function, not the block
+        # (that produced a false E8024 for a correctly annotated block with a helper fn).
+        blk_fid = g_fn_cnt
         parse_fn()
-        if is_blk == 1 and g_fn_cnt > 0 and fns.rate[g_fn_cnt - 1] == 0 {
+        if is_blk == 1 and blk_fid < g_fn_cnt and fns.rate[blk_fid] == 0 {
             diag_err(idx, "E8024", "a 'block' must declare its rate class: @rate(in: C, out: C)")
         }
         return 0

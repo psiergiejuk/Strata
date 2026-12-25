@@ -1,9 +1,9 @@
 # STRATA — Architecture, Toolchain & Capabilities
 
-STRATA organizes `.core` programs in a **strict onion** (`Core 0..7`, enforced by `build/strata-core-level`; see [CORE_LEVELS.md](CORE_LEVELS.md)). **`Core 8` (pipelines)** sits above it as Level 8 — not a `@core` layer: `block`, mandatory `@rate(in:, out:)` and `a |> f` are checked and lowered by `stratac` itself (`E8020`–`E8024`), so `stratac` lowers `Core 8 → Core 5 → Core 0`; see [CORE8.md](CORE8.md). Currently, `stratac` natively lowers `Core 8 → Core 5 → Core 0` (plus `std.arena.alloc_local` and `core1 fn +=`), while `Core 6/7` syntax is enforced by `strata-core-level` and prototyped in `exp/core67/`:
+STRATA organizes `.core` programs in a **strict onion** (`Core 0..7`, enforced by `build/strata-core-level`; see [CORE_LEVELS.md](CORE_LEVELS.md)), with **Level 8** on top: **`Core 8` (pipelines)** is *not* a `@core` layer — `block`, mandatory `@rate(in:, out:)` and `a |> f` are checked and lowered by `stratac` itself (`E8020`–`E8024`), so the native path is `Core 8 → Core 5 → Core 0` (plus `std.arena.alloc_local` and `core1 fn +=`). `Core 6/7` syntax is enforced by `strata-core-level`, lowered by `build/strata-c67` (`Core 7 → Core 6 → Core 5`) and prototyped in `exp/core67/` — see [CORE8.md](CORE8.md):
 
 ```text
-[Core 7 (ARC/CoW/SSO) → Core 6 (Zero-GC OOP)] → Core 5 (Ergonomics) → Core 4 (Arenas/Std) → Core 3 (Contracts/Tests) → Core 2 (Portable Anchor) → Core 1 (Structured Assembly) → Core 0 (x86-64 Machine Code) → ELF64 / PE32+ / SUEF v1
+[Core 8 (block/@rate/|> pipelines)] → [Core 7 (ARC/CoW/SSO) → Core 6 (Zero-GC OOP)] → Core 5 (Ergonomics) → Core 4 (Arenas/Std) → Core 3 (Contracts/Tests) → Core 2 (Portable Anchor) → Core 1 (Structured Assembly) → Core 0 (x86-64 Machine Code) → ELF64 / PE32+ / SUEF v1
 ```
 
 ---
@@ -83,7 +83,7 @@ test "threshold and SIMD count" {
   - `--version` / `-v`, `features`, `new`, `project`, `clean`, `build [--json] [--protect] [--icon app.ico] [--vulkan] [--emit-seccomp] [--stack-budget N] [--target ...]`, `run [--json] [--vulkan]`, `test [--all] [<dir>] [--vulkan] [--coverage] [--mutate] [--full] [--tag T] [--exclude-tag T] [--filter S] [--json]`, `bench [--json]`, `check [--warn-unused] [--json]`, `xray [--layer] [--json]`, `ir [--layer]`, `verify [--max-stack N] [--allow-caps ...] [--require-seccomp] [--json]`, `fuzz`, `fetch [--json]`, `sync [--frozen] [--offline] [--registry URL] [--key-file F] [--json]`, `update [pkg]`, `add <name>[@<req>]`, `remove <name>`, `list` / `tree`, `cache [path|list|clean]`, `search [query]`, `pkg <pack|unpack|inspect|index>`, `mutate [--only-annotated] [--json]`, `doc [-o]`, `debug`, `dev`, `repl`, `exec`, `inspect [--json]`, `sign [--json]`, `verify-sig [--json]`, `log`.
 - **Native REPL v4 (`./strata repl` / `build/strata-repl`) & In-Memory W^X REPL v3 (`./strata repl --jit` / `stratac --repl`):** REPL v4 compiles incrementally via `stratac` (+ automatic `strata-c67` lowering for Core 6/7 `class`, `interface`, `@shared`, `with`/`deinit`, `fused`), supports `import std.*`, `f64`, `struct`, `enum`, `table`, `buf`, `match`, raw `termios` line editing (`↑/↓`, `←/→`, Home/End, Ctrl+A/E/U/K/L/D, Delete, Tab completion, pipe fallback), transactional rollback, delta output (`__STR_REPL_MARK__`), `_` last value, 256 KB `:load`, and `:save`/`:time`/`:type`/`:del`/`:clear`/`:imports`/`:decls`/`:history`/`:reset`/`:quit`. `--jit` invokes the legacy Linux `x86_64` 64 KB anonymous page W^X REPL v3 (`__sys_wx_exec`, `mprotect(RX) → call → mprotect(RW)`, never `RWX`; `:disasm`, trampoline redefinition, `1024`-frame recursion guard). See [examples/wx_exec_demo.core](../examples/wx_exec_demo.core).
 - **1-File SUEF v1 Binary (`Linux + Windows x86_64`):** `--target universal-x86_64` produces a single file containing a valid W^X **PE32+** executable for Windows `x86_64` (optionally with an embedded `.rsrc` icon section via `--icon app.ico`) and an embedded Linux `x86_64` ELF64 slice launched from RAM via `memfd_create` + `execveat` using the **`binfmt_misc` loader `strata-exec`** (`/usr/local/bin/strata-exec`, installed by `./scripts/install-binfmt.sh`), with SHA-256 slice integrity (`./strata inspect --json`).
-- **Experimental `linux-arm64` Backend (`--target linux-arm64` / `--arm64`):** emits 64 KB-aligned W^X `EM_AARCH64` (`183`) ELF64 binaries (`R-X` `.text` at `0x400100`, `R--` `.rodata` at `0x410000`, zero RWX). Supports AAPCS64 functions (recursion, up to 8 params, 32 stack locals/scope), `if/else if/else`, `loop [cond]`, `break`, `continue`, `return`, `+ - * / % << >> & | ^ == != < <= > >= and or not += -= *=`, `print("...")`, `print(i64_expr)` (`UDIV`/`MSUB`), and `exit(expr)`. Unsupported declarations (`table`, `struct`, `buf`, `import`, `enum`, `const`) fail honestly with `exit(2)`. **Note:** no `qemu-aarch64` in CI/sandbox — verified via independent Python A64 bit-field CPU simulator and ELF64/W^X header checks (`scripts/test.sh` group 15).
+- **Experimental `linux-arm64` Backend (`--target linux-arm64` / `--arm64`):** emits 64 KB-aligned W^X `EM_AARCH64` (`183`) ELF64 binaries (`R-X` `.text` at `0x400100`, `R--` `.rodata` at `0x410000`, zero RWX). Supports AAPCS64 functions (recursion, up to 8 params, 32 stack locals/scope), `if/else if/else`, `loop [cond]`, `break`, `continue`, `return`, arithmetic/logic/shift operators, `print`, and `exit(expr)`. The full `arm64_full.core` fixture in `scripts/test.sh` group 15 also compiles `const`, `enum`, `struct`, `var`, `buf`, `table` (including literal init), `defer`, 10-argument calls, `f64` (`f64_sqrt`), `__atomic_store`/`__atomic_add`, and `import std.math`; anything not lowered yet is **rejected** with `exit(2)` instead of being emitted wrongly. **Note:** there is no `qemu-aarch64` in CI/sandbox, so *execution* is not verified — only the ELF64/W^X headers and instruction encodings are (`scripts/test.sh` group 15).
 - **Opt-In Arena Stdlib & Optimizer v1.2:** **61** zero-cost `std.*` modules (0 B overhead when unused; all `61/61` pass `strata core-level --check-imports`; see [STDLIB_REFERENCE.md](STDLIB_REFERENCE.md)) paired with Core 4/5 ergonomics (`guard`, `when`, zero-heap `fmt`, multi-pattern `match`, `scope a { ... }`, nominal handle types `type Name = i64`, `for ... in` iterators, static UFCS Level A, top-level `?`, non-atomic `arena.alloc_local`), Core 2 inlining, constant folding, strength reduction, TCO (Direct + Additive), LICM, caller-saved leaf regalloc, and Core 1 peepholes (`rax += rdi|rsi|rdx|rcx`; disabled automatically in `-g` and `strata debug`). See [examples/ergonomics_demo.core](../examples/ergonomics_demo.core) and [docs/CORE4_CORE5.md](CORE4_CORE5.md).
 
 ---
@@ -128,15 +128,16 @@ test "threshold and SIMD count" {
 
 ## Golden Rules Gate (`scripts/check_golden.sh`, G1–G9)
 
-Every `./scripts/test.sh` run enforces 8 zero-Python architectural invariants:
+Every `./scripts/test.sh` run enforces 9 zero-Python architectural invariants:
 1. **G1:** zero Python invocations in runtime, `Makefile`, CI, scripts, `compiler/`, `tools/`, `std/`.
 2. **G2:** all 14 toolchain binaries (12 core incl. `strata-core-level`, `strata-c67`, `strata-repl` + `strata-lsp`/`strata-mcp`) + default user ELF64 are static zero-`libc` (`PT_INTERP`/`PT_DYNAMIC`-free) and strictly W^X.
-3. **G3:** `./strata features` JSON matches all `61` `std/*.core` modules with 0 duplicates.
+3. **G3:** `./strata features` JSON matches all `64` `std/*.core` modules with 0 duplicates.
 4. **G4:** `std/` contains no `extern "C"`, `malloc()`, or `free()`.
 5. **G5:** anti-monster file/function line-count ratchets (new files `<= 1500` L, new fns `<= 320` L).
 6. **G6:** `tools/` reuses `strata_common.rd_u8`/`wr_u8` (no cloned `_rd8`/`_wr8` helpers).
 7. **G7:** binary & asset size budgets (`stratac <= 616K`, `strata <= 320K`, `strata-pkg <= 300K`, `logo.png <= 150K`).
 8. **G8:** all `docs/*.md` links in `README.md` and `AGENTS.md` resolve.
+9. **G9:** every binary `make bootstrap` produces is packaged by `.github/workflows/release.yml` (a built-but-unshipped tool is a release bug, not an optional extra).
 
 See also [GETTING_STARTED.md](GETTING_STARTED.md), [LANGUAGE_REFERENCE.md](LANGUAGE_REFERENCE.md), [STDLIB_REFERENCE.md](STDLIB_REFERENCE.md), [TOOLS_REFERENCE.md](TOOLS_REFERENCE.md), and [COMPATIBILITY.md](COMPATIBILITY.md).
 
@@ -179,7 +180,7 @@ See also [GETTING_STARTED.md](GETTING_STARTED.md), [LANGUAGE_REFERENCE.md](LANGU
 ## Self-Hosting Verification & Test Suite
 
 ```bash
-# Run the full zero-Python native test suite (28 groups incl. Golden Rules 8/8)
+# Run the full zero-Python native test suite (29 groups incl. Golden Rules 9/9)
 ./scripts/test.sh
 
 # Bootstrap all 9 zero-Python native binaries (bit-exact Stage 2 fixed point)

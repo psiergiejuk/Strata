@@ -217,6 +217,24 @@ $CLEAN_ENV "$STRATA" build --target windows-x86_64 --protect "$ROOT/examples/hel
 [ "$(od -An -tx1 -j86 -N2 "$TMP/hello_prot.exe" | tr -d ' \n')" = "0400" ]
 [ "$(od -An -tx1 -j174 -N2 "$TMP/hello_prot.exe" | tr -d ' \n')" = "6001" ]
 [ "$(od -An -tx1 -j464 -N5 "$TMP/hello_prot.exe" | tr -d ' \n')" = "2e72656c6f" ]
+
+# Bez --icon zostaje 4 sekcje i SizeOfHeaders = 0x200 (512).
+[ "$(od -An -tu4 -j164 -N4 "$TMP/hello_prot.exe" | tr -d ' \n')" = "512" ]
+# --icon dokłada 5. sekcję (.rsrc), więc nagłówki to 0x50+24+240+5*40 = 544 B. Przy sztywnym
+# 0x200 tablica sekcji wystawała 32 B ponad SizeOfHeaders, a .text zaczynał się W tablicy sekcji
+# (Windows czytał nagłówek .reloc jako pierwsze instrukcje). Regresja: SizeOfHeaders >= 544,
+# wielokrotność FileAlignment, a PointerToRawData .text nie mniejszy niż SizeOfHeaders.
+printf '\000\000\001\000\001\000\020\020\000\000\001\000\040\000\050\000\000\000\026\000\000\000' > "$TMP/app.ico"
+head -c 40 /dev/zero >> "$TMP/app.ico"
+$CLEAN_ENV "$STRATA" build --target windows-x86_64 --icon "$TMP/app.ico" "$ROOT/examples/hello.core" -o "$TMP/hello_icon.exe"
+[ "$(od -An -tx1 -j86 -N2 "$TMP/hello_icon.exe" | tr -d ' \n')" = "0500" ]
+ICON_SOH="$(od -An -tu4 -j164 -N4 "$TMP/hello_icon.exe" | tr -d ' \n')"
+[ "$ICON_SOH" -ge 544 ]
+[ $((ICON_SOH % 512)) -eq 0 ]
+ICON_TEXT="$(od -An -tu4 -j364 -N4 "$TMP/hello_icon.exe" | tr -d ' \n')"
+[ "$ICON_TEXT" -ge "$ICON_SOH" ]
+# .text zachowuje W^X: IMAGE_SCN_CNT_CODE|EXECUTE|READ = 0x60000020 (charakterystyka @364+16)
+[ "$(od -An -tx1 -j380 -N4 "$TMP/hello_icon.exe" | tr -d ' \n')" = "20000060" ]
 # PE32+ must never contain a Linux `syscall` (0F 05): print("f={x}"), print(slice), expect()
 printf 'f = 3.25\nprint("f={f}")\nexit(0)\n' > "$TMP/win_f64.core"
 printf 's = "SLICE_OK"\nprint(s)\nprint("v={s}")\nexit(0)\n' > "$TMP/win_slice.core"
@@ -1873,6 +1891,34 @@ printf '%s\n' "$UI_OUT" | grep -q '^ui session ninth=1008'
 
 printf '@core(5)\nblock = 3\nblock = block + 1\nprint("{block}")\nexit(0)\n' > "$TMP/c8_ident.core"
 [ "$("$STRATA" run "$TMP/c8_ident.core")" = "4" ]
+
+# Regresja E8024: id bloku bierzemy PRZED parse_fn(). Wcześniej sprawdzenie czytało
+# fns.rate[g_fn_cnt-1], czyli funkcję zagnieżdżoną w ciele bloku, i poprawnie zaanotowany
+# block z pomocniczą fn był odrzucany (fałszywe "must declare its rate class").
+cat > "$TMP/c8_nested_fn.core" <<'EOF'
+@core(5)
+@rate(in: R1, out: R1)
+block c8_outer(v: i64) -> Outcome[i64] {
+    fn c8_helper(x: i64) -> i64 { return x + 1 }
+    return Ok(c8_helper(v))
+}
+fn c8_use(v: i64) -> i64 {
+    match c8_outer(v) {
+        Ok(a) { return a }
+        Buffered(d) { return 0 - 1 }
+        Dropped(e) { return 0 - 2 }
+    }
+}
+print("nested {c8_use(41)}")
+exit(0)
+EOF
+if "$STRATA" check "$TMP/c8_nested_fn.core" 2>&1 | grep -q 'E8024'; then
+    echo "FAIL: fałszywe E8024 dla block z @rate i zagnieżdżoną fn"; exit 1
+fi
+[ "$("$STRATA" run "$TMP/c8_nested_fn.core")" = "nested 42" ]
+# ... a block BEZ @rate dalej jest odrzucany, także gdy ma zagnieżdżoną fn.
+printf '@core(5)\nblock c8_nor2(v: i64) -> i64 {\n    fn h(x: i64) -> i64 { return x }\n    return h(v)\n}\nexit(0)\n' > "$TMP/c8_nested_bad.core"
+"$STRATA" check "$TMP/c8_nested_bad.core" 2>&1 | grep -q 'E8024'
 
 echo "[29/29] Golden Rules gate (scripts/check_golden.sh)"
 "$ROOT/scripts/check_golden.sh"

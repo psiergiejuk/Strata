@@ -80,13 +80,13 @@ Checksums verified `OK` on every run: `oop = 30796155964` (`2,000,000` polymorph
 
 - **What `OPT_C7_REUSE` really compares:** Perceus reuse-in-place detects unique ownership (`rc == 1`) dynamically and skips freelist push/pop — that is a genuine language-level advantage over naive `malloc`/`free` or tracing GC, **not** cheating. For a strict no-reuse slab comparison, read **`OPT_C7_ARC`** (`81.8 ms` / `31.9 ms` — still **faster than Go, Java 21, and Node V8 on live heap churn**, and tied with Rust `opt=3 native` `32.5 ms`!).
 - **What `OPT_*` represents:** hand-lowered `.core` output matching what a real `Core 7 → Core 6 → Core 5` compiler pass with method/RC inlining emits. `std.arena.alloc_local` (zero `mfence`) is already shipped in `std/arena.core`, and the standalone lowering pass **`build/strata-c67`** (`tools/strata_c67.core` + `tools/strata_c67_rt.core`) now compiles `Core 6/7` syntax down to `Core 5` without exceeding `stratac <= 616K` (see section below). Remaining native compiler milestones: open `.rodata` `vtable` + `call rax`, automatic method/RC inlining, and loop register allocation.
-- **Golden Rules:** `./scripts/check_golden.sh` remains **`8/8 PASS`**.
+- **Golden Rules:** `./scripts/check_golden.sh` remains **`9/9 PASS`**.
 
 ---
 
 ## Standalone Lowering Pass: `build/strata-c67` (`Core 7 → Core 6 → Core 5`)
 
-To keep `build/stratac` within its **G7 `608 KB` budget** (`599 KB`, `~9.5 KB` headroom), `Core 6/7` lowering lives in a dedicated pure-STRATA, zero-`libc`, zero-Python tool (`tools/strata_c67.core` + `tools/strata_c67_scan.core` + `tools/strata_c67_rt.core`, static W^X ELF64, `G2`/`G5`/`G6` clean), and **`strata build` / `run` / `check` / `test` invoke it transparently** via `tools/strata_cli_c67.core` whenever a file contains `@core(6)`/`@core(7)` or `class`/`interface`/`@shared`/`fused`:
+To keep `build/stratac` within its **G7 `616 KB` budget** (`630 697 B` = `616 KB`, `87 B` headroom), `Core 6/7` lowering lives in a dedicated pure-STRATA, zero-`libc`, zero-Python tool (`tools/strata_c67.core` + `tools/strata_c67_scan.core` + `tools/strata_c67_rt.core`, static W^X ELF64, `G2`/`G5`/`G6` clean), and **`strata build` / `run` / `check` / `test` invoke it transparently** via `tools/strata_cli_c67.core` whenever a file contains `@core(6)`/`@core(7)` or `class`/`interface`/`@shared`/`fused`:
 
 ```bash
 ./strata check examples/c67/core7_auto_arc.core               # auto-lowers via strata-c67
@@ -108,7 +108,7 @@ make test-c67                                                 # run tests/test_c
 **Remaining gaps vs. full in-compiler / app-language OOP:**
 - Open `.rodata` `vtable` + indirect `call rax` (currently closed tag dispatch per `interface`).
 - First-class `String` (SSO/CoW) surface type, generic classes (`List<T>`, `Box<T>`), and closures (runtime helpers `__c7_shash` / `__c7_rreuse` are emitted; `exp/core67/` holds the `W3–W6` prototypes).
-- Direct `stratac` parsing of `Core 6/7` syntax without invoking `strata-c67` (requires raising G7 beyond `608 KB`).
+- Direct `stratac` parsing of `Core 6/7` syntax without invoking `strata-c67` (requires raising G7 beyond `616 KB`).
 - Single-line class/interface/with blocks (parser currently expects one statement per line inside blocks).
 - *(Fixed on `x86-64` in `compiler/src/40_stmt_fn.core`: `table.col[idx] += / -= / *=`; ARM64 `81_arm64_stmt.core` still expects `=` only and requires hardware/CI test before changing.)*
 

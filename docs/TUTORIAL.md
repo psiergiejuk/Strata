@@ -929,5 +929,5 @@ Before submitting changes, run the zero-Python Golden Rules gate (enforces zero 
 
 ```bash
 ./scripts/check_golden.sh
-./scripts/test.sh          # all 28 groups including Golden Rules (8/8)
+./scripts/test.sh          # all 29 groups including Golden Rules (9/9)
 ```
