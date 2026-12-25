@@ -150,3 +150,6 @@ test "compute works" {
    ```bash
    ./strata xray path/to/file.core
    ```
+7. **Core 8 pipelines (`block` / `@rate` / `|>`):**
+   - Declare rate-checked stages with `@rate(in: R1, out: R100) block name(v: i64) -> Outcome[i64]` returning `Ok(v)` / `Buffered(d)` / `Dropped(e)`, compose with `|>`, or reuse the 117 blocks in `import std.blocks` (`docs/CORE8.md`, `docs/BLOCKS_REFERENCE.md`).
+   - Compiler enforces `E8020`–`E8024` (rates/blocks), `E8025`/`E8027` (slice shape / `return buf`), and `E8030` (`.rodata` write).

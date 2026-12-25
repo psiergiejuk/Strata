@@ -171,7 +171,7 @@ na `lim_need` w każdym z tych miejsc.
 Every `./scripts/test.sh` run enforces 9 zero-Python architectural invariants:
 1. **G1:** zero Python invocations in runtime, `Makefile`, CI, scripts, `compiler/`, `tools/`, `std/`.
 2. **G2:** all 14 toolchain binaries (12 core incl. `strata-core-level`, `strata-c67`, `strata-repl` + `strata-lsp`/`strata-mcp`) + default user ELF64 are static zero-`libc` (`PT_INTERP`/`PT_DYNAMIC`-free) and strictly W^X.
-3. **G3:** `./strata features` JSON matches all `64` `std/*.core` modules with 0 duplicates.
+3. **G3:** `./strata features` JSON matches all `65` `std/*.core` modules with 0 duplicates.
 4. **G4:** `std/` contains no `extern "C"`, `malloc()`, or `free()`.
 5. **G5:** anti-monster file/function line-count ratchets (new files `<= 1500` L, new fns `<= 320` L).
 6. **G6:** `tools/` reuses `strata_common.rd_u8`/`wr_u8` (no cloned `_rd8`/`_wr8` helpers).

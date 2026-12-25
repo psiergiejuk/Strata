@@ -1,6 +1,6 @@
 # STRATA Standard Library Reference (64 Modules)
 
-Complete reference for all **64** `std.*` modules (`31,691` total lines; `64/64` pass `strata core-level --check-imports` with zero `E6010` / `E6900`). Every module is opt-in and **tree-shaken to 0 bytes** when unused. Zero `extern "C"`, zero `malloc()`, zero `free()` (enforced by Golden Rule G4).
+Complete reference for all **65** `std.*` modules (`65/65` pass `strata core-level --check-imports` with zero `E6010` / `E6900`). Every module is opt-in and **tree-shaken to 0 bytes** when unused. Zero `extern "C"`, zero `malloc()`, zero `free()` (enforced by Golden Rule G4).
 
 Import syntax: `import std.<name>` — called via `<name>.<fn>(...)`.
 
@@ -228,7 +228,7 @@ Zero-libc networking with a **32-slot lock-free `atomic.cas` scratch pool** for 
 - Wire helpers: `tx_reset`, `tx_put_u32`, `tx_put_str`, `tx_len`, `tx_byte`, `rx_get_u32`, `encode_header`.
 - Protocol senders: `send_get_registry`, `send_sync`, `send_bind`, `send_create_surface`, `send_get_xdg_surface`, `send_get_toplevel`, `send_set_title`, `send_set_maximized`/`unset_maximized`, `send_set_fullscreen`/`unset_fullscreen`, `send_set_minimized`, `send_buffer_destroy`, `send_pool_destroy`, `send_get_pointer`, `send_get_keyboard`, `send_pong`, `send_ack_configure`, `send_create_buffer`, `send_attach_damage_commit`, `send_commit`, `send_create_pool`.
 - Connection & events: `resolve_socket_path`, `connect`, `create_shm_fd`, `process_events`, `poll_once`, `poll_wait`, `bind_globals_sequential`, `is_sync_done`, `is_configured`, `is_closed`, `has_seat`, `is_maximized`, `toggle_maximize`, `cfg_w`, `cfg_h`, `clear_cfg`, `take_click`, `click_x`, `click_y`, `take_key`, `key_code`, `held_key`, `last_key_shift`, `shift_down`, `ctrl_down`, `alt_down`, `super_down`, `evdev_to_ascii`, `evdev_to_ascii_shifted`, `take_motion`, `take_release`, `mouse_x`, `mouse_y`, `pointer_inside`, `take_axis`, `axis_val`, `last_button`, `request_close`.
-- Clipboard: `has_data_manager`, `bind_data_manager`, `send_create_data_source`, `send_get_data_device`, `send_offer_mime`, `send_set_selection`, `send_offer_receive`, `data_offer_id`, `set_data_offer_id`.
+- Clipboard: `has_data_manager`, `bind_data_manager`, `send_create_data_source`, `send_get_data_device`, `send_offer_mime`, `send_set_selection`, `send_offer_receive`, `data_offer_id`, `set_data_offer_id`, `clip_set_out(ptr, n)`, `clip_announce(fd)`, `clip_offer_available()`, `clip_request(fd, timeout_ms)`, `clip_in_ptr()`, `clip_is_uri()`.
 - High-level window helpers: `win_open(title, w, h, byte_size)`, `win_resize(new_w, new_h, byte_size)`, `win_present(fb_ptr, byte_size)`, `win_close()`.
 
 ### `std.ui` (`1,457` L) & `std.ui_render` (`318` L) — Cross-Platform Widget Toolkit + Headless Testing

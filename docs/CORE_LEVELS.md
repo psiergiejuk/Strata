@@ -1,9 +1,9 @@
-# STRATA Core Levels (`Core 0` – `Core 7`): Architecture, Rules & Enforcement
+# STRATA Core Levels (`Core 0` – `Core 8`): Architecture, Rules & Enforcement
 
 Every STRATA source file uses the **same `.core` extension** and compiles inside one **strict onion model**:
 
 > **Strict Onion Invariant:** Every layer `N` sits strictly on and lowers only into `N - 1`.
-> Higher layers may import and call lower layers (`Core 7 → Core 6 → … → Core 0`).
+> Higher layers may import and call lower layers (`Core 8 → Core 7 → … → Core 0`).
 > Lower layers **never** know about, depend on, or import higher layers.
 
 STRATA now ships on **`main`** a **zero-libc, zero-Python native classifier and enforcer** (`build/strata-core-level`, `87 KB`), **43 runnable per-level examples** (`examples/levels/core0..core7_*.core`: `2` each for `Core 0–1`, `6` each for `Core 2–4`, and `7` each for `Core 5–7`), a **6-layer multi-file project** (`examples/levels/onion_app/`), **23 `@mutate(100)` rule functions** (`tests/core_levels_mutate.core`), and a **287-assertion E2E + 8×8 matrix + deep-review regression + 20-meta-mutant suite** (`tests/test_core_levels.sh`). See [CORE_LEVELS_REVIEW.md](CORE_LEVELS_REVIEW.md) for the full adversarial security & code review report.
@@ -14,8 +14,11 @@ STRATA now ships on **`main`** a **zero-libc, zero-Python native classifier and 
 
 ```text
 +------------------------------------------------------------------------------+
-| Core 7  ARC & Ergonomics     weak, @shared, @cyclic, borrow, @no_rc, CoW,   |
-|  lowers -> Core 6            SSO, fused .filter().map().sum(), slab ARC     |
+| Core 8  Pipelines & Blocks   block, @rate(in:, out:), a |> f, Outcome[T]     |
+|  lowers -> Core 5 (native)   Ok / Buffered / Dropped, E8020-E8024, std.blocks|
+|  +------------------------------------------------------------------------+  |
+|  | Core 7  ARC & Ergonomics  weak, @shared, @cyclic, borrow, @no_rc, CoW, |  |
+|  |  lowers -> Core 6         SSO, fused .filter().map().sum(), slab ARC   |  |
 |  +------------------------------------------------------------------------+  |
 |  | Core 6  Zero-GC OOP       class / value class / soa class, interface,  |  |
 |  |  lowers -> Core 5         dyn, deinit, with, val, pub(get), ?./??,     |  |
@@ -66,6 +69,9 @@ STRATA now ships on **`main`** a **zero-libc, zero-Python native classifier and 
 | **`5`** | `ergonomics` | Scoped explicit arena | `scope ar {}`, `for..in`, `slice()`/`slice_from_raw`, static UFCS `fn Type.method()`, top-level `?` | `class`, `dyn`, `deinit`, `with`, `?.`/`??`, ARC | `0..5` | `Core 4` |
 | **`6`** | `oop` | Explicit arena + `deinit` | `class`, `value class`, `soa class`, `interface`, `dyn`, `deinit`, `with`, `val x`, `pub(get)`, `@derive`, `?.`/`??`, `arena.alloc_local()` | `weak`, `@shared`, `@cyclic`, `borrow`, `@no_rc`, CoW/SSO, fused pipelines | `0..6` | `Core 5` |
 | **`7`** | `arc` | Zero-libc slab ARC + Perceus | `weak`, `@shared`, `@cyclic`, `borrow`, `@no_rc`, `@no_heap`, `core7_mem`, `rc_alloc`/`rc_reuse_or_alloc`, CoW, SSO, fused `.filter().map().sum()` | Global tracing GC/STW, `try`/`catch`, `extends`, runtime `eval("...")` | `0..7` | `Core 6` |
+| **`8`** | `pipes` | Zero-alloc static pipelines | `block`, `@rate(in:, out:)`, `a |> f`, `Outcome[T]` (`Ok`/`Buffered`/`Dropped`), `std.blocks` (117 blocks), static `E8020`–`E8024` checks | Unchecked rate mismatches, implicit queues/allocations | `0..8` | `Core 5` (native `stratac`) |
+
+*(See [CORE8.md](CORE8.md) and [BLOCKS_REFERENCE.md](BLOCKS_REFERENCE.md) for the full `Core 8` specification and all 117 starter blocks.)*
 
 *(GC note: **no GC exists in `Core 0–5`** (100% explicit memory) and **no GC or hidden ARC exists in `Core 6`** (explicit arena + `deinit`). **`Core 7`** adds deterministic zero-`libc` slab ARC + Perceus reuse-in-place, still with **zero tracing GC and zero stop-the-world pauses**. Tooling note: on `0.9.0`, `Core 6/7` syntax (`class`, `value class`, `soa class`, `interface`, `with`, `@shared`, `weak`, `borrow`, `@no_rc`, `fused` pipelines, `??`) compiles through the dedicated **`build/strata-c67`** lowering pass (`tools/strata_c67.core`, `Core 7 → Core 6 → Core 5`) without exceeding `stratac <= 616K`; `examples/levels/core6_*.core` and `core7_*.core` also run directly via `exp.core67.*`. See [CORE6_CORE7.md](CORE6_CORE7.md).)*
 
