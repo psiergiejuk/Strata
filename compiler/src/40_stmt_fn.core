@@ -412,8 +412,10 @@ fn parse_import_stmt() {
 fn parse_match_stmt() {
     adv()
     sub_sl = -1
+    scr_var_slot = -1
     if tok.kind[g_tok_i] == 1 and (tok.kind[g_tok_i + 1] == 13 or tok.kind[g_tok_i + 1] == 11) {
         sub_sl = find_slicevar_slot(tok.start[g_tok_i], tok.length[g_tok_i])
+        if sub_sl < 0 { scr_var_slot = find_var_slot(tok.start[g_tok_i], tok.length[g_tok_i]) }
     }
     if sub_sl >= 0 {
         adv()
@@ -422,6 +424,13 @@ fn parse_match_stmt() {
         emit_hu32("488B95", 0 - (sub_sl + 1) * 8)
     } else {
         parse_expr()
+    }
+    if scr_var_slot >= 0 {
+        vi_m = g_var_base + scr_var_slot - 1
+        if vars.tagged[vi_m] == 0 or vars.tag_sl[vi_m] == 0 {
+            # `match` na zwykłej zmiennej: tag Ok, nie śmieci z poprzedniego wyrażenia.
+            emit_hex("4831D2")
+        }
     }
     val_slot = (g_var_cnt - g_var_base) + 1
     alloc_anon_slots(2)
@@ -2348,6 +2357,33 @@ fn scan_fn_has_add_tco(ns: i64, nl: i64) -> i64 {
     return found
 }
 
+# Tag Outcome trzymany przy zmiennej. Rdzeń (rdx) jest jeden i globalny, więc wartość zapisana
+# w zmiennej musi mieć własny slot na tag — inaczej `a = f(); b = g(); match a` czyta tag od g.
+fn var_tag_slot_ensure(v_idx: i64) -> i64 {
+    if vars.tag_sl[v_idx] != 0 { return vars.tag_sl[v_idx] }
+    alloc_anon_slots(1)
+    sl = g_var_cnt - g_var_base
+    vars.tag_sl[v_idx] = sl
+    return sl
+}
+
+# Klasa @rate zwracanej wartości: (rate-1)%8 to klasa wyjściowa (patrz pipe_step: cout).
+fn note_val_class(rate: i64) {
+    g_last_val_cls = -1
+    if rate > 0 { g_last_val_cls = (rate - 1) % 8 }
+}
+
+fn var_store_tag(v_idx: i64) {
+    if g_last_tagged == 1 {
+        tsl = var_tag_slot_ensure(v_idx)
+        # mov [rbp - tsl*8], rdx
+        emit_hu32("488995", 0 - tsl * 8)
+        vars.tagged[v_idx] = 1
+    } else {
+        vars.tagged[v_idx] = 0
+    }
+}
+
 fn emit_try_prop() {
     # test rdx, rdx; jz .ok
     emit_hex("4885D2")
@@ -2368,6 +2404,8 @@ fn emit_try_prop() {
         emit_hex("4885C048C7C701000000480F45F848C7C0E70000000F05")
     }
     patch_rel32(p_try_ok, g_code_len)
+    # Po `?` w ręku jest już zwykła wartość (payload), nie Outcome.
+    tag_clear()
 }
 
 fn emit_struct_method_call(sv: i64, fid: i64, out_base_slot: i64, already_in_parens: i64) {
@@ -4067,6 +4105,10 @@ fn parse_stmt() -> i64 {
         }
         disp = 0 - slot * 8
         emit_hu32("488985", disp)
+        # Wartość tagowana (Outcome) zapisana w zmiennej zachowuje swój tag obok wartości.
+        var_store_tag(v_idx)
+        # ...i klasę @rate, żeby `t |> slow` po `t = fast(v)?` nadal było sprawdzane (E8020).
+        vars.cls[v_idx] = g_last_val_cls
         return 0
     }
     g_tok_i = idx + 1
