@@ -14,6 +14,9 @@ buf _wl_cmsg[32]
 buf _wl_msghdr[64]
 buf _wl_name[16]
 buf _wl_pollfd[16]
+buf _wl_clip_out[8192]
+buf _wl_clip_in[8192]
+buf _wl_clip_pipe[8]
 
 # Named indices into _wl_st.v (zero-overhead constants replacing raw slot numbers)
 const WL_FD = 0
@@ -57,8 +60,13 @@ const WL_WIN_BUF = 37
 const WL_WIN_NEXT = 38
 const WL_WIN_W = 39
 const WL_WIN_H = 40
+const WL_CLIP_DD_ID = 41
+const WL_CLIP_OUT_LEN = 42
+const WL_CLIP_IS_URI = 43
+const WL_CLIP_MIME = 44
+const WL_CLIP_SER = 45
 
-table _wl_st[41] {
+table _wl_st[46] {
     v: i64
 }
 # _wl_st.v indices:
@@ -1240,6 +1248,106 @@ fn data_offer_id() -> i64 {
 @no_alloc
 fn set_data_offer_id(offer_id: i64) {
     _wl_st.v[WL_CLIP_OFFER] = offer_id
+}
+
+@no_alloc
+fn _wl_rd8(addr: i64) -> i64 {
+    aligned = addr & -8
+    shift = (addr & 7) * 8
+    return (__atomic_load(aligned) >> shift) & 255
+}
+
+@no_alloc
+fn _wl_rd32_pipe(off: i64) -> i64 {
+    b0 = _wl_clip_pipe[off]
+    b1 = _wl_clip_pipe[off + 1]
+    b2 = _wl_clip_pipe[off + 2]
+    b3 = _wl_clip_pipe[off + 3]
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+@no_alloc
+fn clip_set_out(ptr: i64, n: i64) -> i64 {
+    m = n
+    if m < 0 { m = 0 }
+    if m > 8192 { m = 8192 }
+    for i in 0..m {
+        _wl_clip_out[i] = _wl_rd8(ptr + i)
+    }
+    _wl_st.v[WL_CLIP_OUT_LEN] = m
+    return m
+}
+
+@no_alloc
+fn clip_announce(fd: i64) -> i64 {
+    if fd < 0 or has_data_manager() == 0 or has_seat() == 0 { return -1 }
+    if _wl_st.v[WL_WIN_NEXT] < 15 { _wl_st.v[WL_WIN_NEXT] = 15 }
+    mgr_id = _wl_st.v[WL_DDM_ID]
+    if mgr_id == 0 {
+        mgr_id = _wl_st.v[WL_WIN_NEXT]
+        _wl_st.v[WL_WIN_NEXT] = mgr_id + 1
+        bind_data_manager(fd, mgr_id)
+    }
+    dd_id = _wl_st.v[WL_CLIP_DD_ID]
+    if dd_id == 0 {
+        dd_id = _wl_st.v[WL_WIN_NEXT]
+        _wl_st.v[WL_WIN_NEXT] = dd_id + 1
+        _wl_st.v[WL_CLIP_DD_ID] = dd_id
+        send_get_data_device(fd, mgr_id, dd_id, 7)
+    }
+    src_id = _wl_st.v[WL_WIN_NEXT]
+    _wl_st.v[WL_WIN_NEXT] = src_id + 1
+    send_create_data_source(fd, mgr_id, src_id)
+    send_offer_mime(fd, src_id, "text/plain;charset=utf-8")
+    send_offer_mime(fd, src_id, "text/plain")
+    send_set_selection(fd, dd_id, src_id, _wl_st.v[WL_CLIP_SER])
+    return 0
+}
+
+@no_alloc
+fn clip_offer_available() -> i64 {
+    if _wl_st.v[WL_CLIP_OFFER] > 0 and _wl_st.v[WL_CLIP_MIME] > 0 { return 1 }
+    return 0
+}
+
+@no_alloc
+fn clip_in_ptr() -> i64 = _wl_clip_in.ptr
+
+@no_alloc
+fn clip_is_uri() -> i64 = _wl_st.v[WL_CLIP_IS_URI]
+
+@target(linux) @no_alloc
+fn clip_request(fd: i64, timeout_ms: i64) -> i64 {
+    if fd < 0 or clip_offer_available() == 0 { return 0 }
+    if sys.pipe(_wl_clip_pipe.ptr) < 0 { return -1 }
+    rfd = _wl_rd32_pipe(0)
+    wfd = _wl_rd32_pipe(4)
+    offer_id = _wl_st.v[WL_CLIP_OFFER]
+    if _wl_st.v[WL_CLIP_IS_URI] == 1 {
+        send_offer_receive(fd, offer_id, "text/uri-list", wfd)
+    } else {
+        send_offer_receive(fd, offer_id, "text/plain;charset=utf-8", wfd)
+    }
+    sys.close(wfd)
+    _wl_pollfd[0] = rfd & 255
+    _wl_pollfd[1] = (rfd >> 8) & 255
+    _wl_pollfd[2] = (rfd >> 16) & 255
+    _wl_pollfd[3] = (rfd >> 24) & 255
+    _wl_pollfd[4] = 1
+    _wl_pollfd[5] = 0
+    _wl_pollfd[6] = 0
+    _wl_pollfd[7] = 0
+    tot = 0
+    if sys.poll(_wl_pollfd.ptr, 1, timeout_ms) > 0 {
+        loop tot < 8191 {
+            got = sys.read(rfd, _wl_clip_in.ptr + tot, 8191 - tot)
+            if got <= 0 { break }
+            tot += got
+        }
+    }
+    sys.close(rfd)
+    _wl_clip_in[tot] = 0
+    return tot
 }
 
 /// High-level Wayland window lifecycle: connect, bind globals, create surface+toplevel+SHM pool/buffer,
