@@ -340,8 +340,8 @@ See [GAME_TUTORIAL.md](GAME_TUTORIAL.md) for a step-by-step platformer guide usi
 
 ## 11. Core 8 Blocks
 
-### `std.blocks` (`1210` L) — Starter Block Library (108 blocks)
-- 108 bloków `-> Outcome[i64]` z obowiązkowym `@rate(in:, out:)`: kształt danych
+### `std.blocks` (`1400` L) — Starter Block Library (117 blocks)
+- 117 bloków `-> Outcome[i64]` z obowiązkowym `@rate(in:, out:)`: kształt danych
   (`pass`, `clamp`, `abs_v`, `negate`, `scale2`, `sign_of`, `floor_to_10`, `reject`), walidacja
   (`require_pos`, `require_nonzero`, `not_negative`, `max_val`, `in_range`, `even_only`, `odd_only`,
   `mod_k`), bramki tempa (`hold`, `rate_gate`, `budget`, `retry_once`, `throttle_half`, `shed_gt`),
@@ -356,5 +356,11 @@ See [GAME_TUTORIAL.md](GAME_TUTORIAL.md) for a step-by-step platformer guide usi
   `drop_space`, `slug_char`, `join_pair`, `split_hi`, `rot13`, `checksum8`) oraz harmonogram
   (`tick_ms`, `debounce`, `cooldown`, `backoff`, `window_open`, `heartbeat`, `next_slot`).
 - Pomocnicze: `reset_all()`, `set_budget(n)`.
+- **Bloki usługowe (`v0.9.2`):** 9 bloków, które robią realną robotę, nie arytmetykę na `i64`:
+  `csv_rows`, `csv_fields`, `csv_header`, `csv_cell` (przez `std.csv`), `json_check` (balans nawiasów
+  i maks. głębokość), `http_status` (kod z pierwszej linii odpowiedzi), `clock_gate_h` (prawdziwy
+  zegar, `now_ms` od wołającego), `queue_push_h` / `queue_pop_h` (FIFO 16 slotów na instancję).
+  Dane wchodzą jako `(ptr, len)`, bufor wyjściowy podaje wołający — zero alokacji, I/O zostaje po
+  stronie `std.file`. Szczegóły i granice: CORE8.md §16.4.
 - Pełna tabela: [BLOCKS_REFERENCE.md](BLOCKS_REFERENCE.md). Design: [CORE8.md](CORE8.md) §16.
 - **Instancje (`v0.9.2`):** 8 bloków stanowych ma warianty z uchwytem — `rate_gate_h`, `batch_h`, `dedup_h`, `debounce_h`, `acc_sum_h`, `acc_avg_h`, `budget_h`, `first_only_h` (`h` = 0..7, ostatni argument), plus `reset_h(h)` / `acc_take_h(h)`; `reset_all()` zeruje też instancje. Wcześniej każdy blok stanowy był singletonem, więc dwie niezależne bramki w jednym programie dzieliły licznik.

@@ -1979,10 +1979,11 @@ UI_OUT="$("$STRATA" run "$ROOT/examples/level8/ui_flow.core")"
 printf '%s\n' "$UI_OUT" | grep -q '^ui accepted=2 denied=4 codes=400:2,409:1,413:1,422:0 buffered=0$'
 printf '%s\n' "$UI_OUT" | grep -q '^ui chart rows=2 bar=8 spark=9603 cols=40 role=1$'
 printf '%s\n' "$UI_OUT" | grep -q '^ui session ninth=1008'
-# Biblioteka ma dokładnie 108 bloków (100 singletonów + 8 wariantów `*_h` z uchwytem instancji)
+# Biblioteka ma dokładnie 117 bloków (100 singletonów + 8 wariantów `*_h` z uchwytem instancji
+# + 9 bloków usługowych: CSV/JSON/HTTP, zegar i kolejka)
 # i wszystkie mają @rate (E8024 pilnuje reszty).
-[ "$(grep -c '^block ' "$ROOT/std/blocks.core")" = "108" ]
-[ "$(grep -c '^@rate(in:' "$ROOT/std/blocks.core")" = "108" ]
+[ "$(grep -c '^block ' "$ROOT/std/blocks.core")" = "117" ]
+[ "$(grep -c '^@rate(in:' "$ROOT/std/blocks.core")" = "117" ]
 
 printf '@core(5)\nblock = 3\nblock = block + 1\nprint("{block}")\nexit(0)\n' > "$TMP/c8_ident.core"
 [ "$("$STRATA" run "$TMP/c8_ident.core")" = "4" ]

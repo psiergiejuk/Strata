@@ -1,6 +1,6 @@
 //! STRATA Standard Library: blocks (Core 8)
 //!
-//! 108 bloków startowych, z których składa się potok: kształt danych, walidacja, bramki tempa,
+//! 117 bloków startowych, z których składa się potok: kształt danych, walidacja, bramki tempa,
 //! agregacja, algebra klas `@rate`, sploty diamentu, drobna arytmetyka cyfr, dialog/UI, login/sesja,
 //! wykres/raport, tekst i harmonogram. Każdy blok to zwykła
 //! funkcja z `@rate(in:, out:)` i zwrotką `Outcome[i64]` — zero runtime'u, zero alokacji.
@@ -22,6 +22,11 @@
 //! Warianty `*_h` biorą na końcu uchwyt `h` (0..7) i trzymają stan we **własnym** wierszu tabeli,
 //! więc `batch_h(v, 3, 0)` i `batch_h(v, 5, 1)` to dwie niezależne instancje. Uchwyt to zwykłe
 //! `i64` — żadnej nowej składni, żadnej alokacji; `reset_h(h)` zeruje jedną instancję.
+
+// Usługi graniczne (§16.4) parsują dane przez `std.csv` i czytają bajty przez `std.arena.rd8` —
+// to jedyne zależności tej biblioteki; bloki arytmetyczne ich nie dotykają.
+import std.arena
+import std.csv
 
 var blk_rate_tick: i64
 var blk_thr_tick: i64
@@ -66,6 +71,16 @@ table blk_h_reg[8] {
 # znacznika, bo sam adres nie jest tożsamością (ten sam błąd, co w singletonie).
 table blk_h_dedup_seen[256] { v: i64 }
 table blk_h_dedup_key[256] { v: i64 }
+
+# Zegar per instancja: ostatnie dopuszczone zdarzenie + flaga „widziano".
+table blk_clock[8] { last: i64
+    seen: i64 }
+# Kolejka per instancja: pierścień 16 slotów na uchwyt (osobne tabele, żeby nie kolidowały
+# z rejestrami `*_h` innych bloków).
+table blk_q[8] { head: i64
+    tail: i64
+    n: i64 }
+table blk_q_slot[128] { v: i64 }
 
 
 # --- paczka 51–100: dialog/UI, login/sesja, wykres/raport, tekst, harmonogram ---
@@ -132,6 +147,20 @@ fn reset_all() -> i64 {
         blk_h_dedup_seen.v[hd] = 0
         blk_h_dedup_key.v[hd] = 0
         hd = hd + 1
+    }
+    hc = 0
+    loop hc < 8 {
+        blk_clock.last[hc] = 0
+        blk_clock.seen[hc] = 0
+        blk_q.head[hc] = 0
+        blk_q.tail[hc] = 0
+        blk_q.n[hc] = 0
+        hc = hc + 1
+    }
+    hq = 0
+    loop hq < 128 {
+        blk_q_slot.v[hq] = 0
+        hq = hq + 1
     }
     blk_dialog_open = 0
     blk_login_tries = 0
@@ -1207,4 +1236,165 @@ fn acc_take_h(h: i64) -> i64 {
     blk_h_reg.a[h] = 0
     blk_h_reg.b[h] = 0
     return out
+}
+
+# ============================================================================
+# Usługi graniczne (§16.4): parsowanie CSV/JSON/HTTP i zegar zamiast arytmetyki na i64
+# ============================================================================
+# Recenzja: „brakuje bloków, które naprawdę oszczędzają dziesiątki linii — I/O, HTTP,
+# parsowania JSON/CSV, prawdziwego zegarowego limitera czy kolejki". Poniższe bloki nie
+# ukrywają I/O (plik czytasz raz przez `std.file` do `buf`) — zdejmują żmudne *parsowanie*
+# i *stan*, czyli to, co faktycznie kopiuje się z projektu do projektu. Zero alokacji:
+# bufor wyjściowy podaje wołający (`out`, `cap`), bajty czytamy przez `arena.rd8`.
+
+# csv_rows — ile wierszy ma bufor CSV/TSV; pusty lub za duży to jawne odrzucenie.
+@rate(in: R100, out: R1)
+block csv_rows(src: i64, len: i64) -> Outcome[i64] {
+    if src <= 0 or len <= 0 { return Dropped(400) }
+    rows = csv.count_rows(src, len)
+    if rows <= 0 { return Dropped(422) }
+    if rows > 100000 { return Dropped(413) }
+    return Ok(rows)
+}
+
+# csv_fields — ile pól ma pierwszy wiersz (nagłówek); `delim` spoza 1..255 to zły kształt.
+@rate(in: R100, out: R1)
+block csv_fields(src: i64, len: i64, delim: i64) -> Outcome[i64] {
+    if src <= 0 or len <= 0 { return Dropped(400) }
+    if delim <= 0 or delim > 255 { return Dropped(422) }
+    nf = csv.row_count_fields(src, len, 0, delim)
+    if nf <= 0 { return Dropped(422) }
+    return Ok(nf)
+}
+
+# csv_header — nagłówek musi mieć dokładnie `want` kolumn; zwraca liczbę kolumn.
+@rate(in: R100, out: R1)
+block csv_header(src: i64, len: i64, delim: i64, want: i64) -> Outcome[i64] {
+    if src <= 0 or len <= 0 { return Dropped(400) }
+    if delim <= 0 or delim > 255 { return Dropped(422) }
+    if want <= 0 { return Dropped(400) }
+    nf = csv.row_count_fields(src, len, 0, delim)
+    if nf != want { return Dropped(422) }
+    return Ok(nf)
+}
+
+# csv_cell — komórka (row, col) do bufora `out`; zwraca długość w bajtach.
+# `Dropped(400)` = brak takiego wiersza/kolumny, `Dropped(413)` = nie mieści się w `cap`.
+@rate(in: R100, out: R1)
+block csv_cell(src: i64, len: i64, row: i64, col: i64, delim: i64, out: i64, cap: i64) -> Outcome[i64] {
+    if src <= 0 or len <= 0 or out <= 0 or cap <= 0 { return Dropped(400) }
+    if row < 0 or col < 0 { return Dropped(400) }
+    if delim <= 0 or delim > 255 { return Dropped(422) }
+    # `csv.get_field` zwraca -1 tak samo dla „nie ma takiej komórki", jak i dla „nie mieści się
+    # w buforze" — dlatego istnienie wiersza i kolumny sprawdzamy PRZED zapisem, a -1 po nich
+    # znaczy już tylko jedno: za mały `cap` (413).
+    roff = csv.row_offset(src, len, row)
+    if roff < 0 { return Dropped(400) }
+    if col >= csv.row_count_fields(src, len, roff, delim) { return Dropped(400) }
+    got = csv.get_cell(src, len, row, col, delim, out, cap)
+    if got < 0 { return Dropped(413) }
+    if got >= cap { return Dropped(413) }
+    return Ok(got)
+}
+
+# json_check — balans nawiasów i cudzysłowów + maksymalna głębokość; `Ok(depth)`.
+# To nie jest pełny walidator JSON-a (nie sprawdza typów ani przecinków) — sprawdza strukturę,
+# czyli dokładnie to, co psuje się przy obciętym lub sklejonym buforze.
+@rate(in: R100, out: R1)
+block json_check(src: i64, len: i64) -> Outcome[i64] {
+    if src <= 0 or len <= 0 { return Dropped(400) }
+    depth = 0
+    maxd = 0
+    instr = 0
+    esc = 0
+    i = 0
+    loop i < len {
+        c = arena.rd8(src + i)
+        if instr == 1 {
+            if esc == 1 {
+                esc = 0
+            } else if c == 92 {
+                esc = 1
+            } else if c == 34 {
+                instr = 0
+            }
+        } else if c == 34 {
+            instr = 1
+        } else if c == 123 or c == 91 {
+            depth = depth + 1
+            if depth > maxd { maxd = depth }
+        } else if c == 125 or c == 93 {
+            depth = depth - 1
+            if depth < 0 { return Dropped(422) }
+        }
+        i = i + 1
+    }
+    if depth != 0 or instr != 0 { return Dropped(422) }
+    if maxd == 0 { return Dropped(422) }
+    return Ok(maxd)
+}
+
+# http_status — kod odpowiedzi z pierwszej linii ("HTTP/1.1 200 OK" -> Ok(200)).
+# Malformed albo kod spoza 100..599 to Dropped(422): to kształt transportu, nie ocena treści.
+@rate(in: R10K, out: R1)
+block http_status(src: i64, len: i64) -> Outcome[i64] {
+    if src <= 0 or len < 12 { return Dropped(400) }
+    if arena.rd8(src) != 72 or arena.rd8(src + 1) != 84 { return Dropped(422) }
+    sp = -1
+    i = 0
+    loop i < len and i < 16 {
+        if arena.rd8(src + i) == 32 { sp = i  break }
+        i = i + 1
+    }
+    if sp < 0 or sp + 4 > len { return Dropped(422) }
+    code = 0
+    k = 0
+    loop k < 3 {
+        d = arena.rd8(src + sp + 1 + k) - 48
+        if d < 0 or d > 9 { return Dropped(422) }
+        code = code * 10 + d
+        k = k + 1
+    }
+    if code < 100 or code > 599 { return Dropped(422) }
+    return Ok(code)
+}
+
+# clock_gate_h — PRAWDZIWY zegarowy limiter (nie licznik wywołań): jedno zdarzenie na `per_ms`
+# dla instancji `h`. `now_ms` podaje wołający (`time.monotonic_ms()`), więc blok jest deterministyczny
+# i testowalny. Za wcześnie -> Buffered(ile ms jeszcze czekać).
+@rate(in: R1, out: R1)
+block clock_gate_h(now_ms: i64, per_ms: i64, h: i64) -> Outcome[i64] {
+    if _h_ok(h) == 0 { return Dropped(400) }
+    if per_ms <= 0 { return Dropped(400) }
+    if blk_clock.seen[h] == 0 {
+        blk_clock.seen[h] = 1
+        blk_clock.last[h] = now_ms
+        return Ok(now_ms)
+    }
+    wait = per_ms - (now_ms - blk_clock.last[h])
+    if wait > 0 { return Buffered(wait) }
+    blk_clock.last[h] = now_ms
+    return Ok(now_ms)
+}
+
+# queue_push_h — kolejka FIFO 16 slotów na instancję; pełna kolejka to 413.
+@rate(in: R1, out: R1)
+block queue_push_h(v: i64, h: i64) -> Outcome[i64] {
+    if _h_ok(h) == 0 { return Dropped(400) }
+    if blk_q.n[h] >= 16 { return Dropped(413) }
+    blk_q_slot.v[h * 16 + blk_q.tail[h]] = v
+    blk_q.tail[h] = (blk_q.tail[h] + 1) & 15
+    blk_q.n[h] = blk_q.n[h] + 1
+    return Ok(blk_q.n[h])
+}
+
+# queue_pop_h — zdjęcie z kolejki; pusto -> Buffered(0) („nie teraz", nie błąd).
+@rate(in: R1, out: R1)
+block queue_pop_h(h: i64) -> Outcome[i64] {
+    if _h_ok(h) == 0 { return Dropped(400) }
+    if blk_q.n[h] == 0 { return Buffered(0) }
+    v = blk_q_slot.v[h * 16 + blk_q.head[h]]
+    blk_q.head[h] = (blk_q.head[h] + 1) & 15
+    blk_q.n[h] = blk_q.n[h] - 1
+    return Ok(v)
 }

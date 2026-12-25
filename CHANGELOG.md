@@ -1,5 +1,25 @@
 # Changelog
 
+## v0.9.2 (nieopublikowane) — bloki, które naprawdę pracują
+
+- **`std.blocks`: 9 bloków usługowych (108 → 117).** Najostrzejszy punkt recenzji: biblioteka nie
+  robiła żadnej roboty — każdy blok brał `i64`, więc prawdziwy program dalej sam pisał pętlę CSV,
+  sanity-check JSON-a, parsowanie linii statusu HTTP i limiter tempa. Nowe bloki: `csv_rows`,
+  `csv_fields`, `csv_header`, `csv_cell` (na `std.csv`), `json_check` (balans nawiasów i
+  cudzysłowów + maks. głębokość), `http_status` (kod z pierwszej linii odpowiedzi), `clock_gate_h`
+  (`now_ms` od wołującego — deterministyczny, w odróżnieniu od licznikowego `rate_gate`),
+  `queue_push_h` / `queue_pop_h` (FIFO 16 slotów na instancję). Dane wchodzą jako `(ptr, len)`,
+  bufor wyjściowy podaje wołający: **zero alokacji**, I/O zostaje po stronie `std.file`.
+  `csv_cell` rozróżnia „nie ma takiej komórki" (`Dropped(400)`) od „nie mieści się w `cap`"
+  (`Dropped(413)`), bo `csv.get_field` zwraca `-1` w obu przypadkach — istnienie wiersza i kolumny
+  sprawdzamy przed zapisem. `reset_all()` zeruje też zegar i kolejki.
+- 5 nowych testów pinuje: wiersze/pola/nagłówek/komórkę CSV (w tym 400 vs 413), głębokość
+  i obcięcie JSON-a, kod HTTP (404/503 vs linia żądania vs kod 999), zegar naprawdę oparty na czasie
+  (w tym dwie niezależne instancje), kolejkę FIFO (pustość, przepełnienie 16, reset).
+  Biblioteka: **117 bloków**, 1400 linii; `stratac` **591 876 B** bez zmian (std jest tree-shake'owany).
+- Granice opisane wprost: `json_check` to nie parser JSON-a, `http_status` to nie klient HTTP,
+  `csv_*` pracuje na buforze wołającego, kolejka ma 16 slotów.
+
 ## v0.9.1 (nieopublikowane) — poprawki po przeglądzie paczki błędów
 
 - **`std.blocks`: stan per instancja (8 bloków `*_h`).** Wszystkie bloki stanowe były
