@@ -1,7 +1,9 @@
 # STRATA Core 8 — Starter Block Library (`std.blocks`)
 
-**50** podstawowych bloków, na których składa się potok Core 8: kształt danych, walidacja, bramki
-tempa, agregacja, algebra klas `@rate`, sploty diamentu i arytmetyka cyfr. Import:
+**117** bloków, na których składa się potok Core 8: kształt danych, walidacja, bramki tempa,
+agregacja, algebra klas `@rate`, sploty diamentu, arytmetyka cyfr, warianty z uchwytem instancji
+(§M) oraz bloki usługowe — CSV/JSON/HTTP, zegar i kolejka (§N). Numeracja 1–100 to rdzeń,
+101–108 to `*_h`, 109–117 to usługi. Import:
 
 ```strata
 import std.blocks
@@ -42,6 +44,8 @@ dialog/UI, login i sesja, wykres i raport, tekst oraz harmonogram. Wszystkie mó
 | **J. Wykres / raport** | `bar_height`, `axis_ticks`, `plot_point`, `legend_label`, `pct_of`, `histogram_bin`, `series_len`, `report_cols`, `spark_char`, `chart_scale` |
 | **K. Tekst** | `lower_ascii`, `drop_space`, `slug_char`, `truncate_at`, `join_pair`, `split_hi`, `split_lo`, `rot13`, `checksum8`, `is_alpha` |
 | **L. Harmonogram** | `tick_ms`, `debounce`, `cooldown`, `backoff`, `window_open`, `window_close`, `heartbeat`, `deadline_ok`, `next_slot`, `cron_min` |
+| **M. Instancje `*_h`** | `rate_gate_h`, `batch_h`, `dedup_h`, `debounce_h`, `acc_sum_h`, `acc_avg_h`, `budget_h`, `first_only_h` |
+| **N. Usługi** | `csv_rows`, `csv_fields`, `csv_header`, `csv_cell`, `json_check`, `http_status`, `clock_gate_h`, `queue_push_h`, `queue_pop_h` |
 
 ## Full reference
 
@@ -165,6 +169,47 @@ Wcześniej każdy blok miał własną, niespójną granicę (`dialog_title(0)` d
 | 98 | `deadline_ok` | `in: R1, out: R1` | ms | dodatni zapas czasu przechodzi, zerowy/ujemny to minięty termin (429) |
 | 99 | `next_slot` | `in: R1, out: R1` | v | round-robin po 8 slotach **dla tego klucza**: `v` wybiera pierścień (16 pierścieni), |
 | 100 | `cron_min` | `in: R1, out: R1` | m | minuta 0..59; poza zakresem to zły kształt |
+
+### M. Instancje: `*_h` (101–108)
+
+Każdy blok stanowy bez sufiksu jest **singletonem**. Wariant z uchwytem `h` (0..7) trzyma stan we
+własnym wierszu tabeli, więc dwie bramki / dwa batche / dwa dedupy w jednym programie są niezależne.
+Poza zakresem `h` → `Dropped(400)`.
+
+| # | Blok | `@rate` | Wejścia | Co robi |
+|---|---|---|---|---|
+| 101 | `rate_gate_h` | `in: R1, out: R1` | v, k, h | co `k`-te zdarzenie instancji `h` przechodzi; reszta `Buffered(0)` |
+| 102 | `batch_h` | `in: R100, out: R1` | v, k, h | zbiera `k` wartości instancji `h`, domyka `Ok(sum)` |
+| 103 | `dedup_h` | `in: R100, out: R100` | v, h | 32 klucze **na instancję**; powtórka → `Dropped(409)` |
+| 104 | `debounce_h` | `in: R1, out: R1` | v, h | powtórka tej samej wartości w instancji → `Dropped(204)` |
+| 105 | `acc_sum_h` | `in: R10K, out: R1` | v, h | suma bieżąca instancji |
+| 106 | `acc_avg_h` | `in: R10K, out: R1` | v, h | średnia bieżąca instancji |
+| 107 | `budget_h` | `in: R1, out: R1` | v, cap, h | po `cap` zdarzeniach instancji → `Dropped(429)` |
+| 108 | `first_only_h` | `in: R1, out: R1` | v, h | tylko pierwsza wartość instancji, reszta `Dropped(204)` |
+
+Pomocnicze (nie bloki): `reset_h(h)` zeruje jedną instancję i zwraca `0`, `acc_take_h(h)` zabiera
+sumę i zeruje akumulator. `reset_all()` zeruje też instancje.
+
+### N. Bloki usługowe (109–117)
+
+Robią realną robotę, ale **nie dotykają I/O**: dane dostają jako `(ptr, len)`, bufor wyjściowy
+podaje wołający. Zero alokacji — czytają bajty przez `arena.rd8`, CSV przez `std.csv`.
+
+| # | Blok | `@rate` | Wejścia | Co robi |
+|---|---|---|---|---|
+| 109 | `csv_rows` | `in: R100, out: R1` | src, len | liczba wierszy; pusto → 400, >100 000 → 413, brak wierszy → 422 |
+| 110 | `csv_fields` | `in: R100, out: R1` | src, len, delim | liczba pól nagłówka; zły `delim` → 422 |
+| 111 | `csv_header` | `in: R100, out: R1` | src, len, delim, want | nagłówek musi mieć `want` kolumn, inaczej `Dropped(422)` |
+| 112 | `csv_cell` | `in: R100, out: R1` | src, len, row, col, delim, out, cap | odkodowana komórka do `out`; brak komórki → 400, nie mieści się → 413 |
+| 113 | `json_check` | `in: R100, out: R1` | src, len | balans nawiasów i cudzysłowów; `Ok(maks. głębokość)`, niezbalansowany → 422 |
+| 114 | `http_status` | `in: R10K, out: R1` | src, len | kod z pierwszej linii odpowiedzi; nie `HTTP…` lub spoza 100–599 → 422 |
+| 115 | `clock_gate_h` | `in: R1, out: R1` | now_ms, per_ms, h | **prawdziwy** zegar: jedno zdarzenie na `per_ms`; za wcześnie → `Buffered(ile ms)` |
+| 116 | `queue_push_h` | `in: R1, out: R1` | v, h | FIFO 16 slotów na instancję; pełna → `Dropped(413)` |
+| 117 | `queue_pop_h` | `in: R1, out: R1` | h | zdjęcie z kolejki; pusto → `Buffered(0)` |
+
+Granice tych bloków są opisane wprost w [CORE8.md](CORE8.md) §16.4: `json_check` sprawdza tylko
+**strukturę** (nie jest parserem JSON-a), `http_status` czyta tylko pierwszą linię (nie jest
+klientem HTTP), a `clock_gate_h` dostaje `now_ms` od wołającego, żeby został deterministyczny.
 
 ## Reguły, których te bloki pilnują
 

@@ -1,7 +1,7 @@
 # Core 8 — Superblocks
 
 Status: **phases 1-3 shipped in `v0.9.0` (`main`)** (`block`, `@rate`, `|>`, Outcome
-tri-state, E8020/E8021/E8024; 108 blocks in `std/blocks.core`, 14 pipelines in `examples/level8/`). Phases 4-6 (`Ctx` threading, `app`, `policy`) are design only — see §10.
+tri-state, E8020/E8021/E8024; 117 blocks in `std/blocks.core`, 14 pipelines in `examples/level8/`). Phases 4-6 (`Ctx` threading, `app`, `policy`) are design only — see §10.
 
 Two runnable companions:
 
@@ -1207,3 +1207,93 @@ you want one), instances are capped at 8, and `dedup_h` remembers 32 keys per in
 carry `i64` payload only — passing a struct or a `[]u8` through a block remains an open item
 (ROADMAP), and the Core 8 `|>` chain still cannot hold two live `Outcome` values *unless* each is
 stored in a variable (fixed in `v0.9.2`, see §3.2.1).
+
+### 16.4 Service blocks: parsing, clock, queue (`std.blocks`, `v0.9.2`)
+
+The recenzja's sharpest point was that the library did no *work*: every block took an `i64` and
+did arithmetic on it, so a real program still hand-wrote its CSV loop, its JSON sanity check, its
+HTTP status parse and its rate limiter. Nine blocks now do that work.
+
+They are still blocks in the Core 8 sense — `-> Outcome[i64]`, mandatory `@rate`, an ordinary `fn`
+body — and they still allocate nothing. **I/O stays outside**: you read the file once with
+`std.file` into a `buf` and hand the blocks a `(ptr, len)` pair. What they remove is the boring,
+copy-pasted part: parsing and state.
+
+| block | what it does | `Ok` | `Buffered` | `Dropped` |
+|---|---|---|---|---|
+| `csv_rows(src, len)` | rows in a CSV/TSV buffer | row count | — | `400` empty input, `413` > 100 000 rows, `422` no rows |
+| `csv_fields(src, len, delim)` | fields in the header row | field count | — | `400` empty, `422` bad `delim` / no fields |
+| `csv_header(src, len, delim, want)` | header width must equal `want` | `want` | — | `400` empty/`want<=0`, `422` width mismatch |
+| `csv_cell(src, len, row, col, delim, out, cap)` | unescaped cell into `out[0..cap]` | bytes written | — | `400` no such row/column, `413` does not fit `cap` |
+| `json_check(src, len)` | bracket/quote balance, max depth | depth | — | `400` empty, `422` unbalanced |
+| `http_status(src, len)` | status code of the first response line | code | — | `400` too short, `422` not `HTTP…` / code outside 100–599 |
+| `clock_gate_h(now_ms, per_ms, h)` | **real** time gate: one event per `per_ms` | `now_ms` | ms still to wait | `400` bad handle/period |
+| `queue_push_h(v, h)` | FIFO, 16 slots per instance | depth | — | `400` bad handle, `413` full |
+| `queue_pop_h(h)` | FIFO pop | value | `0` when empty | `400` bad handle |
+
+Two details worth stating plainly, because they are exactly where a home-grown helper goes wrong:
+
+* `csv_cell` distinguishes "there is no such cell" from "it does not fit" **before** writing: it
+  resolves the row with `csv.row_offset` and counts the row's fields first, because
+  `csv.get_field` returns `-1` for both. Measured both ways: row 9 of a 3-row buffer → `Dropped(400)`;
+  the same cell with `cap = 1` → `Dropped(413)`.
+* `clock_gate_h` takes `now_ms` **as an argument** and does not call the clock itself. `std.blocks`
+  stays deterministic and testable, and the caller decides which clock it means
+  (`time.monotonic_ms()` in a program, a literal in a test). It is a genuine time gate — unlike
+  `rate_gate`, which counts calls.
+
+All `Dropped` codes here are **shape/rate guards** (empty buffer, wrong `delim`, malformed status
+line, full queue), not domain judgments — the library has no opinion about your data.
+
+Verified end to end (file read through `std.file`, clock through `std.time`, `stratac` 591 876 B — bez zmian, bo `std` jest tree-shake'owany):
+
+```strata
+import std.blocks
+import std.file
+import std.time
+
+buf csv_buf[4096]
+buf cell[64]
+
+# `?` forwards the tag, so a caller does not need to know csv_rows exists.
+@rate(in: R100, out: R1)
+block rows_of(src: i64, len: i64) -> Outcome[i64] {
+    return csv_rows(src, len)?
+}
+
+fn main() -> i64 {
+    blocks.reset_all()
+    n = file.read_all("data.csv", csv_buf.ptr, 4096)
+    if n < 0 { print("brak pliku")  return 1 }
+    match rows_of(csv_buf.ptr, n) {
+        Ok(r) { print("wiersze: {r}") }
+        Buffered(d) { print("czekam") }
+        Dropped(k) { print("odrzucone {k}") }
+    }
+    match csv_cell(csv_buf.ptr, n, 2, 0, 44, cell.ptr, 64) {
+        Ok(len) { print("komorka: {len} B") }
+        Buffered(d) { print("--") }
+        Dropped(k) { print("D{k}") }
+    }
+    match clock_gate_h(time.monotonic_ms(), 1000, 0) {
+        Ok(t) { print("przepuszczone") }
+        Buffered(w) { print("jeszcze {w} ms") }
+        Dropped(k) { print("D{k}") }
+    }
+    return 0
+}
+exit(main())
+```
+
+with `data.csv` = `a,b,c\n1,2,3\n45,5,6\n` the program prints:
+
+```
+wiersze: 3
+komorka: 2 B
+przepuszczone
+```
+
+Known limits, stated plainly: `json_check` validates **structure** only (balance, quoting, depth) —
+it is not a JSON parser and does not check types or commas; `http_status` reads the first line only
+and is not an HTTP client; `csv_*` works on a buffer you provide, so the maximum file size is your
+`buf`; queues hold 16 values per instance and instances are capped at 8.

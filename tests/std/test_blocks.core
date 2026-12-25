@@ -1,4 +1,5 @@
-//! Unit tests for std.blocks — 108 bloków Core 8 (100 singletonów + 8 wariantów `*_h`).
+//! Unit tests for std.blocks — 117 bloków Core 8 (100 singletonów + 8 wariantów `*_h`
+//! + 9 bloków usługowych).
 //!
 //! Trójstan kodowany w jednej liczbie, żeby asercja była jednym porównaniem:
 //!   Ok(v)       -> 1_000_000 + v
@@ -575,4 +576,126 @@ test "instancje: reset_h zeruje tylko wskazany uchwyt" {
     assert(h_batch(5, 2, 1) == 1000007)
     # nieprawidłowy uchwyt to zły kształt, nie ciche zero
     assert(h_gate(2, 99, 1) == 3000400)
+}
+
+# ============================================================================
+# §17 Bloki usługowe: parsowanie CSV/JSON/HTTP, zegar, kolejka
+# ============================================================================
+buf svc_csv[256]
+buf svc_json[128]
+buf svc_http[64]
+buf svc_cell[32]
+
+fn svc_put(dst: i64, s: []u8) -> i64 {
+    i = 0
+    loop i < s.len {
+        arena.wr8(dst + i, s[i])
+        i = i + 1
+    }
+    return s.len
+}
+
+fn w_csv_rows(a: i64, b: i64) -> i64 { match blocks.csv_rows(a, b) { Ok(v) { return 1000000 + v } Buffered(d) { return 2000000 + d } Dropped(e) { return 3000000 + e } } }
+fn w_csv_fields(a: i64, b: i64, c: i64) -> i64 { match blocks.csv_fields(a, b, c) { Ok(v) { return 1000000 + v } Buffered(d) { return 2000000 + d } Dropped(e) { return 3000000 + e } } }
+fn w_csv_header(a: i64, b: i64, c: i64, d: i64) -> i64 { match blocks.csv_header(a, b, c, d) { Ok(v) { return 1000000 + v } Buffered(x) { return 2000000 + x } Dropped(e) { return 3000000 + e } } }
+fn w_csv_cell(a: i64, b: i64, r: i64, c: i64, d: i64, o: i64, cap: i64) -> i64 { match blocks.csv_cell(a, b, r, c, d, o, cap) { Ok(v) { return 1000000 + v } Buffered(x) { return 2000000 + x } Dropped(e) { return 3000000 + e } } }
+fn w_json(a: i64, b: i64) -> i64 { match blocks.json_check(a, b) { Ok(v) { return 1000000 + v } Buffered(d) { return 2000000 + d } Dropped(e) { return 3000000 + e } } }
+fn w_http(a: i64, b: i64) -> i64 { match blocks.http_status(a, b) { Ok(v) { return 1000000 + v } Buffered(d) { return 2000000 + d } Dropped(e) { return 3000000 + e } } }
+fn w_clock(now: i64, per: i64, h: i64) -> i64 { match blocks.clock_gate_h(now, per, h) { Ok(v) { return 1000000 + v } Buffered(d) { return 2000000 + d } Dropped(e) { return 3000000 + e } } }
+fn w_push(v: i64, h: i64) -> i64 { match blocks.queue_push_h(v, h) { Ok(x) { return 1000000 + x } Buffered(d) { return 2000000 + d } Dropped(e) { return 3000000 + e } } }
+fn w_pop(h: i64) -> i64 { match blocks.queue_pop_h(h) { Ok(v) { return 1000000 + v } Buffered(d) { return 2000000 + d } Dropped(e) { return 3000000 + e } } }
+
+@tag("core8")
+test "csv: wiersze, pola, nagłówek, komórka" {
+    blocks.reset_all()
+    n = svc_put(svc_csv.ptr, "a,b,c\n1,2,3\n45,5,6\n")
+    assert(w_csv_rows(svc_csv.ptr, n) == 1000003)
+    assert(w_csv_fields(svc_csv.ptr, n, 44) == 1000003)
+    assert(w_csv_header(svc_csv.ptr, n, 44, 3) == 1000003)
+    # nagłówek o złej szerokości to zły kształt wejścia
+    assert(w_csv_header(svc_csv.ptr, n, 44, 4) == 3000422)
+    # komórka (2,0) = "45"
+    assert(w_csv_cell(svc_csv.ptr, n, 2, 0, 44, svc_cell.ptr, 32) == 1000002)
+    assert(arena.rd8(svc_cell.ptr) == 52)
+    assert(arena.rd8(svc_cell.ptr + 1) == 53)
+    # wiersz poza zakresem -> 400, za mały bufor -> 413, śmieciowy delimiter -> 422
+    assert(w_csv_cell(svc_csv.ptr, n, 9, 0, 44, svc_cell.ptr, 32) == 3000400)
+    assert(w_csv_cell(svc_csv.ptr, n, 2, 0, 44, svc_cell.ptr, 1) == 3000413)
+    assert(w_csv_fields(svc_csv.ptr, n, 0) == 3000422)
+    # pusty bufor ma kształt zerowy
+    assert(w_csv_rows(svc_csv.ptr, 0) == 3000400)
+}
+
+@tag("core8")
+test "json_check: głębokość, obcięcie, śmieci" {
+    blocks.reset_all()
+    n = svc_put(svc_json.ptr, "{\"a\":[1,2],\"b\":{\"c\":3}}")
+    assert(w_json(svc_json.ptr, n) == 1000002)
+    # obcięty o ostatni bajt -> niezbalansowany
+    assert(w_json(svc_json.ptr, n - 1) == 3000422)
+    # niezamknięty cudzysłów: wszystko po nim jest „w stringu", więc niedomknięte
+    m = svc_put(svc_json.ptr, "{\"a:1}")
+    assert(w_json(svc_json.ptr, m) == 3000422)
+    assert(w_json(svc_json.ptr, 0) == 3000400)
+}
+
+@tag("core8")
+test "http_status: kod z linii statusu" {
+    blocks.reset_all()
+    n = svc_put(svc_http.ptr, "HTTP/1.1 404 Not Found\r\n")
+    assert(w_http(svc_http.ptr, n) == 1000404)
+    n2 = svc_put(svc_http.ptr, "HTTP/1.1 503 Service Unavailable\r\n")
+    assert(w_http(svc_http.ptr, n2) == 1000503)
+    # linia żądania (GET ...) to nie odpowiedź
+    n3 = svc_put(svc_http.ptr, "GET /x HTTP/1.1\r\n")
+    assert(w_http(svc_http.ptr, n3) == 3000422)
+    # kod spoza 100..599
+    n4 = svc_put(svc_http.ptr, "HTTP/1.1 999 Nope\r\n")
+    assert(w_http(svc_http.ptr, n4) == 3000422)
+    assert(w_http(svc_http.ptr, 3) == 3000400)
+}
+
+@tag("core8")
+test "clock_gate_h: zegar, nie licznik wywołań" {
+    blocks.reset_all()
+    # pierwsze zdarzenie przechodzi, kolejne w oknie czeka z konkretnym czasem
+    assert(w_clock(1000, 500, 0) == 1001000)
+    assert(w_clock(1200, 500, 0) == 2000300)
+    assert(w_clock(1499, 500, 0) == 2000001)
+    assert(w_clock(1500, 500, 0) == 1001500)
+    # instancja 1 ma własny zegar
+    assert(w_clock(1200, 500, 1) == 1001200)
+    assert(w_clock(600, 500, 1) == 2001100)
+    # zły okres i zły uchwyt to zły kształt
+    assert(w_clock(2000, 0, 0) == 3000400)
+    assert(w_clock(2000, 500, 8) == 3000400)
+}
+
+@tag("core8")
+test "queue: FIFO, pusty, przepełnienie, reset" {
+    blocks.reset_all()
+    assert(w_pop(0) == 2000000)
+    assert(w_push(10, 0) == 1000001)
+    assert(w_push(20, 0) == 1000002)
+    assert(w_pop(0) == 1000010)
+    assert(w_pop(0) == 1000020)
+    assert(w_pop(0) == 2000000)
+    # instancja 1 jest niezależna
+    assert(w_push(99, 1) == 1000001)
+    assert(w_pop(0) == 2000000)
+    # 16 slotów, siedemnasty push to 413
+    blocks.reset_all()
+    k = 0
+    loop k < 16 {
+        assert(w_push(k, 0) == 1000000 + k + 1)
+        k = k + 1
+    }
+    assert(w_push(77, 0) == 3000413)
+    # reset_all() czyści też zegar (nie tylko kolejki): przed resetem zegar instancji 0
+    # jest zajęty, po resecie pierwsze zdarzenie znów przechodzi
+    assert(w_clock(900, 100, 0) == 1000900)
+    assert(w_clock(950, 100, 0) == 2000050)
+    blocks.reset_all()
+    assert(w_pop(0) == 2000000)
+    assert(w_clock(5, 100, 0) == 1000005)
 }
