@@ -1,6 +1,7 @@
 //! Headless unit tests for std.gfx (const .rodata 8x16 font, XRGB8888 canvas, P6 PPM export)
 
 import std.gfx
+import std.jpeg
 import std.file
 
 buf _ppm_in[4096]
@@ -53,6 +54,26 @@ gui_test "gfx headless pixel, rect, color count, and deterministic FNV-1a snapsh
     # Changing one pixel changes the digest
     gfx.fill_rect(0, 0, 1, 1, 0x000000)
     assert(gfx.assert_hash(h1) == 0)
+}
+
+@tag("std")
+test "gfx.shutdown releases the mmap'd canvas and is idempotent" {
+    assert(gfx.init(32, 16, 1) == 0)
+    assert(gfx.width() == 32)
+    # the canvas is an mmap, not arena memory: without shutdown() a program could never
+    # give the address space back (up to 33 MB reserved by init)
+    assert(gfx.shutdown() == 0)
+    assert(gfx.width() == 0)
+    assert(gfx.height() == 0)
+    assert(gfx.shutdown() == 0)          # idempotent
+    # and the module can be initialised again after shutdown
+    assert(gfx.init(16, 8, 1) == 0)
+    assert(gfx.width() == 16)
+    assert(gfx.shutdown() == 0)
+
+    # jpeg hands out an mmap'd RGBA buffer too; its free() refuses a null pointer
+    assert(jpeg.free_rgba(0, 8, 8) == -1)
+    assert(jpeg.free_rgba(1, 0, 8) == -1)
 }
 
 exit(0)

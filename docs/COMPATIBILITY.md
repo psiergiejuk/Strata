@@ -18,11 +18,39 @@ Legend:
 | **`linux-x86_64`** | x86-64 / ELF64 (`PT_LOAD` RX + RW) | Yes | Yes (default) | **Primary target.** Verified live across all 28 `scripts/test.sh` groups, **99** test files (`265` passed, `0` failed, `3` skipped), `suite/`, `tests/test_core_levels.sh`, `tests/test_c67.sh`, and self-hosted Stage 2 fixed point. Optional `--vulkan` links `libvulkan.so.1` dynamically. |
 | **`windows-x86_64`** | x86-64 / PE32+ (`.text`/`.rdata`/`.data` + optional `.rsrc`) | Yes | Yes (`KERNEL32`/`USER32`/`GDI32` only) | **Cross-compiled natively** (zero LLVM/MinGW). Verified structurally (`file(1)`, MZ/PE32+/W^X/IAT/`.rsrc` parser checks). Not executed live on Windows Explorer in the Linux CI sandbox. |
 | **`universal-x86_64`** | SUEF v1 (PE32+ outer + ELF64 overlay + SHA-256 TOC) | Yes | Yes | **Verified live** on Linux (`strata-pack`, `strata-exec`, `inspect`, `sign`/`verify-sig`, `exec`, `--icon` `.rsrc`). Windows side uses the PE32+ outer header directly. |
-| **`linux-arm64`** | AArch64 / ELF64 (`EM_AARCH64=183`, 64 KB align) | Yes | Yes | **Experimental subset.** Supports functions (recursion, ≤8 params, 32 locals), control flow, scalar ops, `print`, `exit`. Rejects `table`/`struct`/`buf`/`import`/`enum`/`const` with exit `2`. Verified by ELF64/W^X header checks and independent A64 simulator (**no `qemu-aarch64` in CI/sandbox**). |
+| **`linux-arm64`** | AArch64 / ELF64 (`EM_AARCH64=183`, 64 KB align) | Yes | Yes | **Experimental subset** — every ARM64 compile prints an `EXPERIMENTAL` warning on stderr, and anything the subset cannot lower is a **hard error with exit `2`**, never a silent no-op (see [§1.1](#11-linux-arm64-what-the-experimental-subset-refuses)). Supports functions (recursion, ≤8 params, 32 locals), control flow, scalar ops, `print`, `exit`. Verified by ELF64/W^X header checks and independent A64 simulator (**no `qemu-aarch64` in CI/sandbox**). |
 | **`android-arm64`** | AArch64 / ELF64 (static Termux CLI & PIC `NativeActivity` `.so`) | Yes | Yes (NDK-free) | **Experimental.** See [ANDROID.md](ANDROID.md) & [ANDROID_VULKAN.md](ANDROID_VULKAN.md). Structurally verified on Linux host; **no Android device/`aapt2`/`spirv-val` in CI sandbox**. |
 | **`esp32-c3`** | RV32IM / `0xE9` firmware image (`chip_id=5`) | N/A | Yes (bare-metal) | **Experimental.** See [ESP32.md](ESP32.md). Binary header/checksum verified; **no ESP32-C3 hardware/QEMU in CI sandbox**. |
 | **macOS (`darwin-*`)** | Mach-O | — | — | **No** |
 | **BSD / RISC-V / WASM** | — | — | — | **No** |
+
+### 1.1 `linux-arm64`: what the experimental subset refuses
+
+The AArch64 front-end is an **independent, still-incomplete second back-end** (~2.6 kLOC vs ~7.4 kLOC for
+x86-64), so it is declared experimental: since `0.9.0` every ARM64 build emits
+
+```
+warning: linux-arm64 is EXPERIMENTAL: unsupported constructs are rejected, not lowered silently (see docs/COMPATIBILITY.md)
+```
+
+and the constructs below abort with `error: linux-arm64: …` + exit code `2`. The rule the compiler enforces:
+**no construct may be dropped on the floor** — a construct that produces no code must produce a diagnostic.
+(`0.9.0` fixed the one place that broke this rule: `?` was accepted and emitted **nothing**, so a `?`-free
+twin and its `?` version produced *byte-identical* binaries.)
+
+| Construct | `linux-arm64` behaviour |
+| --- | --- |
+| `expr?` (try propagation) | **Error** — *"the '?' operator is not implemented on this experimental target"* |
+| `[]u8` slice element/`.len` access | **Error** — *"unsupported statement"* (exit `2`) |
+| `match` alternative patterns (`\|`) | **Error** — rejected by the ARM64 statement pass |
+| `table` / `struct` / `enum` / `const` / `buf` / `import` | **Error** (exit `2`) |
+| unknown function call | **Error** (exit `2`) |
+| functions, recursion, `if`/`loop`, scalar + `f64` math, `print`, `exit` | **Supported** (Core 0–4, validated by header/simulator checks) |
+
+Detect it programmatically: `strata features` reports `"linux_arm64_aapcs64_experimental": true`.
+Use `linux-x86_64` / `windows-x86_64` for anything production; treat `linux-arm64` output as
+"structurally verified only" (`android-arm64` builds on the same encoder and carries the same caveat).
+
 
 ---
 

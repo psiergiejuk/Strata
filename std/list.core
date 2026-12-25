@@ -25,9 +25,9 @@ fn make(a: arena.Arena, max_items: i64) -> List {
     if data == 0 {
         return 0
     }
-    arena.wr64(hdr, 0, data)
-    arena.wr64(hdr, 1, 0)
-    arena.wr64(hdr, 2, max_items)
+    arena.st64(hdr + 0 * 8, data)
+    arena.st64(hdr + 1 * 8, 0)
+    arena.st64(hdr + 2 * 8, max_items)
     return hdr
 }
 
@@ -37,7 +37,7 @@ fn count(l: List) -> i64 {
     if l <= 0 {
         return 0
     }
-    return arena.rd64(l, 1)
+    return arena.ld64(l + 1 * 8)
 }
 
 /// Returns maximum capacity of `l`.
@@ -46,7 +46,7 @@ fn max_len(l: List) -> i64 {
     if l <= 0 {
         return 0
     }
-    return arena.rd64(l, 2)
+    return arena.ld64(l + 2 * 8)
 }
 
 /// Returns 1 if `l` has zero elements, else 0.
@@ -64,14 +64,14 @@ fn push(l: List, val: i64) -> i64 {
     if l <= 0 {
         return 0
     }
-    n = arena.rd64(l, 1)
-    c = arena.rd64(l, 2)
+    n = arena.ld64(l + 1 * 8)
+    c = arena.ld64(l + 2 * 8)
     if n >= c {
         return 0
     }
-    data = arena.rd64(l, 0)
-    arena.wr64(data, n, val)
-    arena.wr64(l, 1, n + 1)
+    data = arena.ld64(l + 0 * 8)
+    arena.st64(data + n * 8, val)
+    arena.st64(l + 1 * 8, n + 1)
     return 1
 }
 
@@ -81,14 +81,14 @@ fn pop(l: List, fallback: i64) -> i64 {
     if l <= 0 {
         return fallback
     }
-    n = arena.rd64(l, 1)
+    n = arena.ld64(l + 1 * 8)
     if n <= 0 {
         return fallback
     }
-    data = arena.rd64(l, 0)
+    data = arena.ld64(l + 0 * 8)
     n1 = n - 1
-    val = arena.rd64(data, n1)
-    arena.wr64(l, 1, n1)
+    val = arena.ld64(data + n1 * 8)
+    arena.st64(l + 1 * 8, n1)
     return val
 }
 
@@ -98,11 +98,11 @@ fn get(l: List, idx: i64, fallback: i64) -> i64 {
     if l <= 0 or idx < 0 {
         return fallback
     }
-    n = arena.rd64(l, 1)
+    n = arena.ld64(l + 1 * 8)
     if idx >= n {
         return fallback
     }
-    return arena.rd64(arena.rd64(l, 0), idx)
+    return arena.ld64(arena.rd64(l, 0) + idx * 8)
 }
 
 /// Sets element at `idx` to `val`. Returns 1 on success, or 0 if out of bounds.
@@ -111,11 +111,11 @@ fn set(l: List, idx: i64, val: i64) -> i64 {
     if l <= 0 or idx < 0 {
         return 0
     }
-    n = arena.rd64(l, 1)
+    n = arena.ld64(l + 1 * 8)
     if idx >= n {
         return 0
     }
-    arena.wr64(arena.rd64(l, 0), idx, val)
+    arena.st64(arena.ld64(l + 0 * 8) + idx * 8, val)
     return 1
 }
 
@@ -125,7 +125,7 @@ fn clear(l: List) -> i64 {
     if l <= 0 {
         return 0
     }
-    arena.wr64(l, 1, 0)
+    arena.st64(l + 1 * 8, 0)
     return 1
 }
 
@@ -135,11 +135,11 @@ fn find(l: List, val: i64) -> i64 {
     if l <= 0 {
         return -1
     }
-    data = arena.rd64(l, 0)
-    n = arena.rd64(l, 1)
+    data = arena.ld64(l + 0 * 8)
+    n = arena.ld64(l + 1 * 8)
     i = 0
     loop i < n {
-        if arena.rd64(data, i) == val {
+        if arena.ld64(data + i * 8) == val {
             return i
         }
         i = i + 1
@@ -162,12 +162,12 @@ fn total(l: List) -> i64 {
     if l <= 0 {
         return 0
     }
-    data = arena.rd64(l, 0)
-    n = arena.rd64(l, 1)
+    data = arena.ld64(l + 0 * 8)
+    n = arena.ld64(l + 1 * 8)
     acc = 0
     i = 0
     loop i < n {
-        acc = acc + arena.rd64(data, i)
+        acc = acc + arena.ld64(data + i * 8)
         i = i + 1
     }
     return acc
@@ -177,16 +177,16 @@ fn total(l: List) -> i64 {
 @no_alloc
 fn remove_at(l: List, idx: i64) -> i64 {
     if l <= 0 { return 0 }
-    n = arena.rd64(l, 1)
+    n = arena.ld64(l + 1 * 8)
     if idx < 0 or idx >= n { return 0 }
-    data = arena.rd64(l, 0)
-    removed = arena.rd64(data, idx)
+    data = arena.ld64(l + 0 * 8)
+    removed = arena.ld64(data + idx * 8)
     i = idx
     loop i + 1 < n {
-        arena.wr64(data, i, arena.rd64(data, i + 1))
+        arena.st64(data + i * 8, arena.ld64(data + (i + 1) * 8))
         i = i + 1
     }
-    arena.wr64(l, 1, n - 1)
+    arena.st64(l + 1 * 8, n - 1)
     return removed
 }
 
@@ -194,14 +194,14 @@ fn remove_at(l: List, idx: i64) -> i64 {
 @no_alloc
 fn swap_remove(l: List, idx: i64) -> i64 {
     if l <= 0 { return 0 }
-    n = arena.rd64(l, 1)
+    n = arena.ld64(l + 1 * 8)
     if idx < 0 or idx >= n { return 0 }
-    data = arena.rd64(l, 0)
-    removed = arena.rd64(data, idx)
+    data = arena.ld64(l + 0 * 8)
+    removed = arena.ld64(data + idx * 8)
     if idx + 1 < n {
-        arena.wr64(data, idx, arena.rd64(data, n - 1))
+        arena.st64(data + idx * 8, arena.ld64(data + (n - 1) * 8))
     }
-    arena.wr64(l, 1, n - 1)
+    arena.st64(l + 1 * 8, n - 1)
     return removed
 }
 
@@ -209,17 +209,17 @@ fn swap_remove(l: List, idx: i64) -> i64 {
 @no_alloc
 fn insert_at(l: List, idx: i64, val: i64) -> i64 {
     if l <= 0 { return 0 }
-    n = arena.rd64(l, 1)
-    c = arena.rd64(l, 2)
+    n = arena.ld64(l + 1 * 8)
+    c = arena.ld64(l + 2 * 8)
     if idx < 0 or idx > n or n >= c { return 0 }
-    data = arena.rd64(l, 0)
+    data = arena.ld64(l + 0 * 8)
     i = n
     loop i > idx {
-        arena.wr64(data, i, arena.rd64(data, i - 1))
+        arena.st64(data + i * 8, arena.ld64(data + (i - 1) * 8))
         i = i - 1
     }
-    arena.wr64(data, idx, val)
-    arena.wr64(l, 1, n + 1)
+    arena.st64(data + idx * 8, val)
+    arena.st64(l + 1 * 8, n + 1)
     return 1
 }
 
@@ -227,13 +227,13 @@ fn insert_at(l: List, idx: i64, val: i64) -> i64 {
 @no_alloc
 fn reverse(l: List) -> i64 {
     if l <= 0 { return 0 }
-    data = arena.rd64(l, 0)
+    data = arena.ld64(l + 0 * 8)
     lo = 0
-    hi = arena.rd64(l, 1) - 1
+    hi = arena.ld64(l + 1 * 8) - 1
     loop lo < hi {
-        tmp = arena.rd64(data, lo)
-        arena.wr64(data, lo, arena.rd64(data, hi))
-        arena.wr64(data, hi, tmp)
+        tmp = arena.ld64(data + lo * 8)
+        arena.st64(data + lo * 8, arena.ld64(data + hi * 8))
+        arena.st64(data + hi * 8, tmp)
         lo = lo + 1
         hi = hi - 1
     }
@@ -244,19 +244,19 @@ fn reverse(l: List) -> i64 {
 @no_alloc
 fn sort(l: List) -> i64 {
     if l <= 0 { return 0 }
-    data = arena.rd64(l, 0)
-    n = arena.rd64(l, 1)
+    data = arena.ld64(l + 0 * 8)
+    n = arena.ld64(l + 1 * 8)
     gap = n / 2
     loop gap > 0 {
         i = gap
         loop i < n {
-            cur = arena.rd64(data, i)
+            cur = arena.ld64(data + i * 8)
             j = i
-            loop j >= gap and arena.rd64(data, j - gap) > cur {
-                arena.wr64(data, j, arena.rd64(data, j - gap))
+            loop j >= gap and arena.ld64(data + (j - gap) * 8) > cur {
+                arena.st64(data + j * 8, arena.ld64(data + (j - gap) * 8))
                 j = j - gap
             }
-            arena.wr64(data, j, cur)
+            arena.st64(data + j * 8, cur)
             i = i + 1
         }
         gap = gap / 2

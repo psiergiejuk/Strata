@@ -38,6 +38,14 @@ Import syntax: `import std.<name>` — called via `<name>.<fn>(...)`.
   - `wr64(ptr: i64, idx: i64, val: i64) -> i64`, `rd64(ptr: i64, idx: i64) -> i64`
   - `rd8(addr: i64) -> i64`, `wr8(addr: i64, val: i64) -> i64`
 
+> **Container memory model (`0.9.0`).** `list`, `flist`, `strlist`, `strbuf` and `dict` are arena-backed and
+> **single-owner**: since round 8 their element accesses use plain 8-byte loads/stores (`arena.ld64`/`arena.st64`)
+> instead of the fence-carrying `arena.rd64`/`arena.wr64`, because the compiler already rejects handing an
+> unsynchronised `Arena` handle to `thread_spawn` (*"cannot pass unsynchronized Arena handle to thread_spawn"*).
+> Measured on 200 k elements: `list.push` 135 → 20 ns, `strbuf.push_byte` 100 → 15 ns, `dict.put` 900 → 365 ns,
+> `list.get` 74 → 33 ns. Do **not** share one container between threads; hand data over through `std.sync` /
+> `std.channel`, or keep the explicit `arena.rd64`/`arena.wr64` helpers (still public) for hand-written shared state.
+
 ### `std.list` (`265` L) — Contiguous `i64` List
 - **Type:** `type List = i64` (iterable via `for x in list(l)`)
 - **Functions:** `make(a: arena.Arena, max_items: i64) -> List`, `count(l: List) -> i64`, `max_len(l: List) -> i64`, `empty(l: List) -> i64`, `push(l: List, val: i64) -> i64`, `pop(l: List, fallback: i64) -> i64`, `get(l: List, idx: i64, fallback: i64) -> i64`, `set(l: List, idx: i64, val: i64) -> i64`, `clear(l: List) -> i64`, `find(l: List, val: i64) -> i64`, `has_val(l: List, val: i64) -> i64`, `total(l: List) -> i64`, `remove_at(l: List, idx: i64) -> i64`, `swap_remove(l: List, idx: i64) -> i64`, `insert_at(l: List, idx: i64, val: i64) -> i64`, `reverse(l: List) -> i64`, `sort(l: List) -> i64`.
@@ -189,7 +197,10 @@ Zero-libc networking with a **32-slot lock-free `atomic.cas` scratch pool** for 
 ## 7. Graphics, GUI & Compute
 
 ### `std.gfx` (`432` L) — Headless XRGB8888 Framebuffer + 8×16 Font
-- `init(w, h, scale)`, `resize(w, h, scale)`, `ptr()`, `width()`, `height()`, `scale()`, `bytes()`, `clip_set(x, y, w, h)`, `clip_reset()`, `clear(col)`, `hline(x, y, w, col)`, `vline(x, y, h, col)`, `fill_rect(x, y, w, h, col)`, `stroke_rect(x, y, w, h, col)`, `font_row(ch, y)`, `draw_char(x, y, ch, col, sc)`, `draw_str(x, y, s: []u8, col, sc)`, `save_ppm(path: []u8)`, `read_px(x, y)`, `count_color(col)`, `fnv1a_hash()`, `assert_px(x, y, want_col)`, `assert_rect(x, y, w, h, want_col)`, `assert_hash(want_hash)`.
+- `init(w, h, scale)`, `shutdown()`, `resize(w, h, scale)`, `ptr()`, `width()`, `height()`, `scale()`, `bytes()`, `clip_set(x, y, w, h)`, `clip_reset()`, `clear(col)`, `hline(x, y, w, col)`, `vline(x, y, h, col)`, `fill_rect(x, y, w, h, col)`, `stroke_rect(x, y, w, h, col)`, `font_row(ch, y)`, `draw_char(x, y, ch, col, sc)`, `draw_str(x, y, s: []u8, col, sc)`, `save_ppm(path: []u8)`, `read_px(x, y)`, `count_color(col)`, `fnv1a_hash()`, `assert_px(x, y, want_col)`, `assert_rect(x, y, w, h, want_col)`, `assert_hash(want_hash)`.
+- **Ownership:** `init` reserves the canvas with `mmap` (up to `3840*2160*4` ≈ **33 MB**) — it is *not* arena
+  memory, so arena/`scope` teardown cannot reclaim it. `shutdown()` munmaps it and resets the module to its
+  pre-`init` state (idempotent, returns `0`), after which `init` can be called again.
 
 ### `std.wayland` (`1,364` L) — Zero-`libwayland` `wl_shm` Client
 - Wire helpers: `tx_reset`, `tx_put_u32`, `tx_put_str`, `tx_len`, `tx_byte`, `rx_get_u32`, `encode_header`.
@@ -288,7 +299,11 @@ See [GAME_TUTORIAL.md](GAME_TUTORIAL.md) for a step-by-step platformer guide usi
 - `decode_rgba_gif(file_ptr, file_len, out_rgba_ptr_box)`, `last_width()`, `last_height()`, `last_frames()`, `last_delay_ms()`, `last_err()` — supports `GIF87a`/`GIF89a`, GCT/LCT, GCE (`0xF9`) transparency & frame delay, 4-pass interlacing, variable-width LZW (up to 12-bit codes with clear/EOI & deferred clear), and animated GIF frame counting (decodes frame 0 via `std.image.load()`).
 
 ### `std.jpeg` — Pure-STRATA Baseline/Sequential JPEG Decoder
-- `decode_rgba_jpeg(file_ptr, file_len, out_rgba_ptr_box)`, `last_width()`, `last_height()`, `last_err()`, `last_sof()` — decodes 8-bit grayscale and YCbCr `4:4:4`/`4:2:2`/`4:2:0`/`4:4:0`/`4:1:1` (`SOF0`/`SOF1`, `DQT` 8/16-bit, canonical `DHT`, `DRI`/`RST`), automatically invoked by `std.image.load()`. Progressive `SOF2` returns `-1` with `last_err() == -20`.
+- `decode_rgba_jpeg(file_ptr, file_len, out_rgba_ptr_box)`, `free_rgba(ptr, w, h)`, `last_width()`, `last_height()`, `last_err()`, `last_sof()` — decodes 8-bit grayscale and YCbCr `4:4:4`/`4:2:2`/`4:2:0`/`4:4:0`/`4:1:1` (`SOF0`/`SOF1`, `DQT` 8/16-bit, canonical `DHT`, `DRI`/`RST`), automatically invoked by `std.image.load()`. Progressive `SOF2` returns `-1` with `last_err() == -20`.
+- **Ownership:** the `RGBA` buffer is a raw `mmap` of `page_align(w*h*4)` bytes (the pointer is stored through
+  `out_rgba_ptr_box`) and is **not** part of any arena — the caller must release it with
+  `free_rgba(ptr, w, h)` (`0` on success, `-1` for a null/half-zero argument). `w`/`h` are the dimensions
+  reported by `last_width()`/`last_height()`, the same ones used to size the mapping.
 
 ### `std.bits` (`330` L) — Bit Manipulation & Byte Swaps
 - `popcount`, `parity`, `ctz`, `clz`, `bit_len`, `is_pow2`, `next_pow2`, `prev_pow2`, `rotl64`, `rotr64`, `bswap16`, `bswap32`, plus 64-bit bit helpers.

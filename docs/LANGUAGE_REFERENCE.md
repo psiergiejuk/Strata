@@ -170,7 +170,11 @@ s = p.sum()           # or Point.sum(p)
 - **`must_use`:** discarding a `Result<T, E>` return value is a compile-time error.
 - **`?` try operator:** propagates `Err`/`None` after running `scope`/`defer` cleanup; works inside `fn` and at **top level** (exits with `Err` code or `1` when `rax == 0`). `?` wraps **function calls only** (`foo()?`, `mod.foo()?`), never bare variables (`m?`), and cannot mix `Option<T>` with `Result<T, E>`.
 - **Lazy/explicit helpers:** `unwrap_or(r, fallback)`, `unwrap_err(r)`, `expect(r, "msg")`.
-- **`@must_close`:** handle returned by an `@must_close` function must be passed to its closing/destroy function before leaving scope (otherwise compile-time error `E2002`).
+- **`@must_close` (declarative, *not* enforced in `0.9.0`):** the annotation is parsed, accepted and preserved
+  for tooling, but **no diagnostic is produced if you leak the handle** — `strata check` reports the file as `OK`.
+  There is no `E2002` must-close error (`E2002` is *"undefined function"*). Deterministic cleanup today comes from
+  `scope` / `defer` / explicit `free`-style APIs (e.g. `gfx.shutdown()`, `jpeg.free_rgba()`, `arena` scopes).
+  Enforcement of `@must_close` is tracked as an open item in [ROADMAP.md](ROADMAP.md).
 
 ---
 
@@ -178,15 +182,21 @@ s = p.sum()           # or Point.sum(p)
 
 | Attribute / Construct | Effect |
 | --- | --- |
-| `@no_alloc` | Forbids `table`/`buf` arena allocations directly or transitively |
-| `@no_io` | Forbids `print`, `file_*`, path syscalls, sockets, `sleep_ms` (transitive) |
-| `@no_syscall` | Forbids all OS syscalls (transitive) |
-| `@pure` | Enforces `@no_syscall` + `@no_alloc` + no global state mutation (transitive) |
-| `@no_recurse` | Forbids direct/indirect recursion so `--stack-budget` proves a static upper bound |
-| `@must_close` | Enforces deterministic resource handle disposal |
+| `@no_alloc` | **Declared only in `0.9.0`** — *not* enforced: an `@no_alloc` fn that allocates a `buf` still compiles |
+| `@no_io` | **Declared only in `0.9.0`** — *not* enforced: an `@no_io` fn may call `print` |
+| `@no_syscall` | **Declared only in `0.9.0`** — *not* enforced: an `@no_syscall` fn may call `sys.write` |
+| `@pure` | **Declared only in `0.9.0`** — *not* enforced (neither the syscall/alloc part nor global writes) |
+| `@no_recurse` | **Enforced** — `error: @no_recurse function 'f' participates in or reaches recursion cycle`; feeds `--stack-budget` |
+| `@must_close` | **Declared only in `0.9.0`** — *not* enforced, see §7 |
 | `@layout(SoA)` / `@layout(AoS)` | Explicit memory layout on `table` declarations (`SoA` is default) |
 | `@target(linux)` / `@target(windows)` | OS-conditional compilation (dead branch omitted completely) |
 | `@arch(x86_64)` | Gates inline `core1 fn` assembly blocks |
+
+> **Honesty note (`0.9.0`).** Of the effect/ownership attributes, only `@no_recurse` is currently verified by the
+> compiler. `@pure`, `@no_alloc`, `@no_io`, `@no_syscall` and `@must_close` are **declarations of intent that the
+> compiler accepts and then ignores** (`compiler/src/40_stmt_fn.core` skips unrecognised annotations, so nothing is
+> checked transitively). Use them for documentation and for future tooling, never as a safety guarantee; enforce the
+> real invariant with an explicit `check`/`assert` in the function body.
 | `@mutate` / `@mutate(N)` | Minimum mutation score contract enforced by `strata test` (0 B in prod) |
 | `@tag("name")` / `@skip("reason")` | Test filtering metadata (`--tag`, `--exclude-tag`, `--filter`) |
 | `extern "<DLL>" fn ...` | Direct Windows Win64 ABI DLL import (emits PE32+ IAT entry) |

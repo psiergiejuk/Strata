@@ -24,57 +24,57 @@ fn make(a: arena.Arena, max_items: i64, data_cap: i64) -> StrList {
     if meta == 0 { return 0 }
     data = arena.alloc(a, data_cap)
     if data == 0 { return 0 }
-    arena.wr64(hdr, 0, meta)
-    arena.wr64(hdr, 1, data)
-    arena.wr64(hdr, 2, 0)
-    arena.wr64(hdr, 3, max_items)
-    arena.wr64(hdr, 4, 0)
-    arena.wr64(hdr, 5, data_cap)
+    arena.st64(hdr + 0 * 8, meta)
+    arena.st64(hdr + 1 * 8, data)
+    arena.st64(hdr + 2 * 8, 0)
+    arena.st64(hdr + 3 * 8, max_items)
+    arena.st64(hdr + 4 * 8, 0)
+    arena.st64(hdr + 5 * 8, data_cap)
     return hdr
 }
 
 @no_alloc
 fn count(l: StrList) -> i64 {
     if l <= 0 { return 0 }
-    return arena.rd64(l, 2)
+    return arena.ld64(l + 2 * 8)
 }
 
 @no_alloc
 fn max_len(l: StrList) -> i64 {
     if l <= 0 { return 0 }
-    return arena.rd64(l, 3)
+    return arena.ld64(l + 3 * 8)
 }
 
 @no_alloc
 fn empty(l: StrList) -> i64 {
-    if l <= 0 or arena.rd64(l, 2) == 0 { return 1 }
+    if l <= 0 or arena.ld64(l + 2 * 8) == 0 { return 1 }
     return 0
 }
 
 @no_alloc
 fn used_bytes(l: StrList) -> i64 {
     if l <= 0 { return 0 }
-    return arena.rd64(l, 4)
+    return arena.ld64(l + 4 * 8)
 }
 
 /// Appends string slice `s`. Returns 1 on success, 0 if item/byte capacity exceeded.
 @no_alloc
 fn push(l: StrList, s: []u8) -> i64 {
     if l <= 0 { return 0 }
-    n = arena.rd64(l, 2)
-    cap = arena.rd64(l, 3)
-    used = arena.rd64(l, 4)
-    bcap = arena.rd64(l, 5)
+    n = arena.ld64(l + 2 * 8)
+    cap = arena.ld64(l + 3 * 8)
+    used = arena.ld64(l + 4 * 8)
+    bcap = arena.ld64(l + 5 * 8)
     if n >= cap or used + s.len > bcap { return 0 }
-    meta = arena.rd64(l, 0)
-    data = arena.rd64(l, 1)
+    meta = arena.ld64(l + 0 * 8)
+    data = arena.ld64(l + 1 * 8)
     for i in 0..s.len {
         arena.wr8(data + used + i, s[i])
     }
-    arena.wr64(meta, n * 2, used)
-    arena.wr64(meta, n * 2 + 1, s.len)
-    arena.wr64(l, 2, n + 1)
-    arena.wr64(l, 4, used + s.len)
+    arena.st64(meta + (n * 2) * 8, used)
+    arena.st64(meta + (n * 2 + 1) * 8, s.len)
+    arena.st64(l + 2 * 8, n + 1)
+    arena.st64(l + 4 * 8, used + s.len)
     return 1
 }
 
@@ -82,17 +82,17 @@ fn push(l: StrList, s: []u8) -> i64 {
 @no_alloc
 fn get_ptr(l: StrList, idx: i64) -> i64 {
     if l <= 0 { return 0 }
-    if idx < 0 or idx >= arena.rd64(l, 2) { return 0 }
-    off = arena.rd64(arena.rd64(l, 0), idx * 2)
-    return arena.rd64(l, 1) + off
+    if idx < 0 or idx >= arena.ld64(l + 2 * 8) { return 0 }
+    off = arena.ld64(arena.rd64(l, 0) + (idx * 2) * 8)
+    return arena.ld64(l + 1 * 8) + off
 }
 
 /// Returns byte length of item `idx` (0 if out of bounds).
 @no_alloc
 fn get_len(l: StrList, idx: i64) -> i64 {
     if l <= 0 { return 0 }
-    if idx < 0 or idx >= arena.rd64(l, 2) { return 0 }
-    return arena.rd64(arena.rd64(l, 0), idx * 2 + 1)
+    if idx < 0 or idx >= arena.ld64(l + 2 * 8) { return 0 }
+    return arena.ld64(arena.rd64(l, 0) + (idx * 2 + 1) * 8)
 }
 
 /// Returns item `idx` as a zero-copy `[]u8` slice (empty slice if out of bounds).
@@ -104,7 +104,7 @@ fn get(l: StrList, idx: i64) -> []u8 {
 /// Returns 1 if item `idx` equals `s`, else 0.
 @no_alloc
 fn get_eq(l: StrList, idx: i64, s: []u8) -> i64 {
-    if l <= 0 or idx < 0 or idx >= arena.rd64(l, 2) { return 0 }
+    if l <= 0 or idx < 0 or idx >= arena.ld64(l + 2 * 8) { return 0 }
     blen = get_len(l, idx)
     if blen != s.len { return 0 }
     ptr = get_ptr(l, idx)
@@ -117,7 +117,7 @@ fn get_eq(l: StrList, idx: i64, s: []u8) -> i64 {
 /// Copies item `idx` into caller buffer `dst[0..cap]`, null-terminating when `cap > 0`.
 @no_alloc
 fn copy_out(l: StrList, idx: i64, dst: i64, cap: i64) -> i64 {
-    if l <= 0 or dst == 0 or cap <= 0 or idx < 0 or idx >= arena.rd64(l, 2) { return 0 }
+    if l <= 0 or dst == 0 or cap <= 0 or idx < 0 or idx >= arena.ld64(l + 2 * 8) { return 0 }
     ptr = get_ptr(l, idx)
     n = get_len(l, idx)
     if n >= cap { n = cap - 1 }
@@ -131,7 +131,7 @@ fn copy_out(l: StrList, idx: i64, dst: i64, cap: i64) -> i64 {
 /// Writes item `idx` directly to file descriptor `fd` without copying.
 @target(linux) @no_alloc
 fn write_fd(l: StrList, idx: i64, fd: i64) -> i64 {
-    if l <= 0 or idx < 0 or idx >= arena.rd64(l, 2) { return -1 }
+    if l <= 0 or idx < 0 or idx >= arena.ld64(l + 2 * 8) { return -1 }
     return sys.write(fd, get_ptr(l, idx), get_len(l, idx))
 }
 
@@ -139,7 +139,7 @@ fn write_fd(l: StrList, idx: i64, fd: i64) -> i64 {
 @no_alloc
 fn find(l: StrList, s: []u8) -> i64 {
     if l <= 0 { return -1 }
-    n = arena.rd64(l, 2)
+    n = arena.ld64(l + 2 * 8)
     i = 0
     loop i < n {
         if get_eq(l, i, s) == 1 { return i }
@@ -157,7 +157,7 @@ fn contains(l: StrList, s: []u8) -> i64 {
 @no_alloc
 fn clear(l: StrList) -> i64 {
     if l <= 0 { return 0 }
-    arena.wr64(l, 2, 0)
-    arena.wr64(l, 4, 0)
+    arena.st64(l + 2 * 8, 0)
+    arena.st64(l + 4 * 8, 0)
     return 1
 }

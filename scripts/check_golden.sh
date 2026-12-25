@@ -255,8 +255,35 @@ if [ "$FAIL" -eq 0 ]; then
     pass "G8: all docs/*.md links in README.md and AGENTS.md resolve"
 fi
 
+# ---------------------------------------------------------------------------
+# G9) Release coverage: every binary `make bootstrap` produces must be packaged by
+# .github/workflows/release.yml (it shipped 9 of 14 before round 8: strata-c67,
+# strata-core-level, strata-lsp, strata-mcp and strata-repl never reached a release).
+# ---------------------------------------------------------------------------
+REL_YML="$ROOT/.github/workflows/release.yml"
+if [ -f "$REL_YML" ]; then
+    g9_bad=0
+    for b in $(grep -oE 'build/strata[a-z0-9-]*' "$ROOT/Makefile" | sed 's|build/||' | sort -u); do
+        case "$b" in
+            strata-lsp|strata-mcp) ;;   # adapters, shipped as build/* only
+        esac
+        if [ ! -f "$ROOT/build/$b" ]; then continue; fi
+        # must be in the packaging loop *and* in the published asset list
+        loop_ok=0; asset_ok=0
+        if grep -E "^ *for b in .*" "$REL_YML" | grep -qE "(^| )${b}( |;|$)"; then loop_ok=1; fi
+        if grep -qxE " *dist/release/${b}-linux-x86_64" "$REL_YML"; then asset_ok=1; fi
+        if [ "$loop_ok" -eq 0 ] || [ "$asset_ok" -eq 0 ]; then
+            fail "G9: $b is built but not packaged in release.yml"
+            g9_bad=1
+        fi
+    done
+    if [ "$g9_bad" -eq 0 ]; then
+        pass "G9: every built binary is packaged by release.yml"
+    fi
+fi
+
 if [ "$FAIL" -ne 0 ]; then
     echo "=== GOLDEN RULES FAILED ===" >&2
     exit 1
 fi
-echo "=== GOLDEN RULES PASSED (8/8) ==="
+echo "=== GOLDEN RULES PASSED (9/9) ==="

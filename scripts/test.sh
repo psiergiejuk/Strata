@@ -396,6 +396,19 @@ if $CLEAN_ENV "$ROOT/build/stratac" --arm64 "$TMP/arm64_bad.core" "$TMP/arm64_ba
   echo "FAIL: arm64 accepted unknown_arm64_fn" >&2
   exit 1
 fi
+# `?` used to be *silently dropped* on linux-arm64 (the `?`-free twin produced a byte-identical
+# ELF); the experimental target now refuses it instead of miscompiling.
+printf 'fn f(x: i64) -> i64 {\n  return x\n}\nfn g() -> i64 {\n  return f(1)?\n}\nprint(g())\nexit(0)\n' > "$TMP/arm64_q.core"
+if $CLEAN_ENV "$ROOT/build/stratac" --arm64 "$TMP/arm64_q.core" "$TMP/arm64_q.elf" 2>"$TMP/arm64_q.err"; then
+  echo "FAIL: arm64 accepted the '?' operator (silent miscompile regression)" >&2
+  exit 1
+fi
+grep -q "the '?' operator is not implemented" "$TMP/arm64_q.err"
+grep -q 'EXPERIMENTAL' "$TMP/arm64_q.err"
+# ... while the `?`-free twin still compiles, so the reject is targeted, not a blanket break
+printf 'fn f(x: i64) -> i64 {\n  return x\n}\nfn g() -> i64 {\n  return f(1)\n}\nprint(g())\nexit(0)\n' > "$TMP/arm64_noq.core"
+$CLEAN_ENV "$ROOT/build/stratac" --arm64 "$TMP/arm64_noq.core" "$TMP/arm64_noq.elf"
+od -An -tx1 -j18 -N2 "$TMP/arm64_noq.elf" | tr -d ' \n' | grep -qx 'b700'
 printf 'fn fib(n: i64) -> i64 {\n  if n < 2 { return n }\n  return fib(n - 1) + fib(n - 2)\n}\nprint(fib(10))\nexit(0)\n' > "$TMP/arm64_fib.core"
 $CLEAN_ENV "$ROOT/build/stratac" --arm64 "$TMP/arm64_fib.core" "$TMP/arm64_fib.elf"
 od -An -tx1 -j18 -N2 "$TMP/arm64_fib.elf" | tr -d ' \n' | grep -qx 'b700'
@@ -1193,6 +1206,11 @@ grep -q '^Seccomp:[[:space:]]*2$' "$TMP/r46_sc.out"
 grep -q '^Seccomp_filters:[[:space:]]*1$' "$TMP/r46_sc.out"
 
 "$STRATA" build "$TMP/r46_simple.core" -o "$TMP/r46_simple_sc" --emit-seccomp
+# Windows panic path: the bounds check must not emit the Linux `syscall` instruction (0F 05)
+# inside a PE (it faulted with STATUS_ILLEGAL_INSTRUCTION); it must call ExitProcess(101) instead.
+printf 'buf b[16]\nimport std.arena\nfor i in 0..4 { arena.wr8(b.ptr + i, i + 1) }\nk = 2\nprint(b[k])\nexit(0)\n' > "$TMP/win_oob.core"
+"$ROOT/build/stratac" --target windows-x86_64 -g "$TMP/win_oob.core" "$TMP/win_oob.exe"
+test "$(od -An -v -tx1 "$TMP/win_oob.exe" | tr -d ' \n' | grep -o '0f05' | wc -l)" -eq 0
 "$STRATA" build "$TMP/r46_simple.core" --target windows-x86_64 -o "$TMP/r46_simple_w.exe"
 "$ROOT/build/strata-pack" pack "$TMP/r46_simple_w.exe" "$TMP/r46_simple_sc" "$TMP/r46_simple.suef" >/dev/null
 "$STRATA" inspect "$TMP/r46_simple.suef" --json > "$TMP/r46_ins.json"
