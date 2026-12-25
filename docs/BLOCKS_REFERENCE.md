@@ -18,6 +18,10 @@ Kody odrzuceń: **204** brak dopasowania · **400** złe wejście · **409** dup
 
 Każdy blok trzymający stan zeruje `blocks.reset_all()`; zapas dla `budget` ustawia `blocks.set_budget(n)`.
 
+Sto bloków: 50 pierwszych to kształt/rate/agregacja/diament/cyfry (§5–§15 CORE8), 50 kolejnych to
+dialog/UI, login i sesja, wykres i raport, tekst oraz harmonogram. Wszystkie mówią jednym payloadem
+`i64`, więc składają się w jeden potok bez konwersji.
+
 ## Quick Index
 
 | Grupa | Bloki |
@@ -29,6 +33,11 @@ Każdy blok trzymający stan zeruje `blocks.reset_all()`; zapas dla `budget` ust
 | **E. Algebra klas @rate** | `class_for_hz`, `merge_class`, `wire_ok`, `class_ns`, `fanin_ok`, `clamp_class` |
 | **F. Diament** | `join_sum`, `join_max`, `join_ratio`, `tee_l`, `tee_r`, `pair_left`, `pair_right` |
 | **G. Cyfry i kody** | `digits_sum`, `digits_count`, `ascii_upper`, `hex_nibble`, `hex_digit`, `is_digit`, `hash_djb2` |
+| **H. Dialog / UI** | `dialog_open`, `dialog_modal`, `dialog_title`, `dialog_body`, `dialog_buttons`, `dialog_choice`, `dialog_busy`, `dialog_close`, `menu_item`, `hotkey` |
+| **I. Login / sesja** | `user_shape`, `pass_shape`, `login_pair`, `token_issue`, `token_check`, `session_open`, `session_close`, `role_of`, `attempt_budget`, `lockout_reset` |
+| **J. Wykres / raport** | `bar_height`, `axis_ticks`, `plot_point`, `legend_label`, `pct_of`, `histogram_bin`, `series_len`, `report_cols`, `spark_char`, `chart_scale` |
+| **K. Tekst** | `lower_ascii`, `drop_space`, `slug_char`, `truncate_at`, `join_pair`, `split_hi`, `split_lo`, `rot13`, `checksum8`, `is_alpha` |
+| **L. Harmonogram** | `tick_ms`, `debounce`, `cooldown`, `backoff`, `window_open`, `window_close`, `heartbeat`, `deadline_ok`, `next_slot`, `cron_min` |
 
 ## Full reference
 
@@ -85,6 +94,61 @@ Każdy blok trzymający stan zeruje `blocks.reset_all()`; zapas dla `budget` ust
 | 48 | `hex_digit` | `in: R100, out: R100` | c | kod ASCII cyfry szesnastkowej na wartość 0..15, inaczej Dropped(422) |
 | 49 | `is_digit` | `in: R100, out: R100` | c | cyfra ASCII czy nie; nie-cyfra to Dropped(422), nie „fałsz" |
 | 50 | `hash_djb2` | `in: R100, out: R100` | v | djb2 po cyfrach dziesiętnych, przycięty do 16 bitów |
+
+### H–L. Paczka 51–100
+
+| # | Blok | `@rate` | Wejścia | Co robi |
+|---|---|---|---|---|
+| 51 | `dialog_open` | `in: R1, out: R1` | spec | spec = kind (0..3) \| buttons (1..3) przesunięte o 4: bramka kształtu okna |
+| 52 | `dialog_modal` | `in: R1, out: R1` | spec | tylko bit modalności przechodzi dalej |
+| 53 | `dialog_title` | `in: R100, out: R100` | n | tytuł 1..64 znaków; 0 to pusty tytuł (400), więcej niż 64 to 413 |
+| 54 | `dialog_body` | `in: R100, out: R100` | n | treść 0..512; pusta treść jest poprawna (dialog z samym tytułem) |
+| 55 | `dialog_buttons` | `in: R1, out: R1` | n | 1..3 przyciski; 0 i 4+ to zły kształt okna |
+| 56 | `dialog_choice` | `in: R1, out: R1` | n | wybór przycisku: 0 = zamknięcie krzyżykiem, 1..3 = przycisk |
+| 57 | `dialog_busy` | `in: R1, out: R1` | v | dopóki okno jest otwarte, nic nowego nie wchodzi (Buffered, nie Dropped) |
+| 58 | `dialog_close` | `in: R1, out: R1` | v | zamknięcie okna zwalnia bramkę `dialog_busy` |
+| 59 | `menu_item` | `in: R1, out: R1` | i | pozycja menu 0..9; wybór zapamiętany w module (jedna instancja, §16) |
+| 60 | `hotkey` | `in: R100, out: R100` | c | ASCII litera/cyfra na kod akcji: 0..25 dla a..z, 100..109 dla 0..9 |
+| 61 | `user_shape` | `in: R1, out: R1` | u | identyfikator użytkownika 1..999999; 0 to brak, ujemny to zły format |
+| 62 | `pass_shape` | `in: R100, out: R100` | n | długość hasła 8..128: za krótkie 422, za długie 413 |
+| 63 | `login_pair` | `in: R1, out: R1` | u, p | dwa wejścia naraz: użytkownik i hasło muszą być oba kształtne. |
+| 64 | `token_issue` | `in: R1, out: R1` | seed | token z ziarna (ten sam algorytm co `hash_djb2`, inny klucz) |
+| 65 | `token_check` | `in: R1, out: R1` | tok | token jednorazowy: powtórka to 409, nie „fałsz" |
+| 66 | `session_open` | `in: R1, out: R1` | sid | do 8 równoległych sesji; powyżej Buffered(ile czeka), nie odrzucenie |
+| 67 | `session_close` | `in: R1, out: R1` | sid | zwalnia slot sesji |
+| 68 | `role_of` | `in: R1, out: R1` | level | 0 gość, 1 użytkownik, 2 administrator; inna wartość to zły kształt |
+| 69 | `attempt_budget` | `in: R100, out: R100` | n | bramka tempa prób logowania: ponad `n` prób to 429 |
+| 70 | `lockout_reset` | `in: R1, out: R1` | v | zerowanie licznika prób (po udanym logowaniu) |
+| 71 | `bar_height` | `in: R1, out: R1` | v, maxh | wartość 0..100 na wysokość 0..maxh pikseli |
+| 72 | `axis_ticks` | `in: R1, out: R1` | n | 1..10 podziałek; 0 nic nie znaczy, 11+ to za dużo na osi |
+| 73 | `plot_point` | `in: R1, out: R1` | x, y | punkt (x, y) w zakresie 0..1023, pakowany jako x * 1024 + y |
+| 74 | `legend_label` | `in: R100, out: R100` | n | długość etykiety 1..16; dłuższa nie zmieści się w legendzie |
+| 75 | `pct_of` | `in: R1, out: R1` | v, total | promile całości (0..1000); total <= 0 to zły format, nie „zero procent" |
+| 76 | `histogram_bin` | `in: R1, out: R1` | v | koszyk 0..9 po 10 jednostek; powyżej 99 wpada do ostatniego |
+| 77 | `series_len` | `in: R1, out: R1` | n | długość serii 1..4096 punktów |
+| 78 | `report_cols` | `in: R1, out: R1` | n | szerokość kolumny raportu 1..80 (terminal) |
+| 79 | `spark_char` | `in: R1, out: R1` | v | 0..7 na znak „iskry" ▁..█ (U+2581 + v), jak w sparkline |
+| 80 | `chart_scale` | `in: R1, out: R1` | v, k | mnożenie skali z bramką przepełnienia (\|v\| > 10^9 to 413) |
+| 81 | `lower_ascii` | `in: R100, out: R100` | c | wielka litera na małą, reszta bez zmian |
+| 82 | `drop_space` | `in: R100, out: R100` | c | spacja/tabulator/nowa linia wypada ze strumienia jako 204 (brak dopasowania) |
+| 83 | `slug_char` | `in: R100, out: R100` | c | tylko [a-z0-9-] przechodzi; reszta to 204 (wypada), nie „błąd" |
+| 84 | `truncate_at` | `in: R100, out: R100` | n, limit | długość do `n`: dłuższy tekst to 413 (obcinanie to decyzja wołającego) |
+| 85 | `join_pair` | `in: R1, out: R1` | hi, lo | dwie 10-bitowe liczby w jedną: hi * 1024 + lo |
+| 86 | `split_hi` | `in: R1, out: R1` | v | górne 10 bitów pary |
+| 87 | `split_lo` | `in: R1, out: R1` | v | dolne 10 bitów pary |
+| 88 | `rot13` | `in: R100, out: R100` | c | litery przesunięte o 13, cyfry i znaki bez zmian |
+| 89 | `checksum8` | `in: R100, out: R100` | v | suma bajtów złożona do 8 bitów |
+| 90 | `is_alpha` | `in: R100, out: R100` | c | litera ASCII czy nie; nie-litera to 422 (żeby nie mylić z „fałsz") |
+| 91 | `tick_ms` | `in: R1, out: R1` | ms | długość kroku 0..1000 ms; większa to zły kształt |
+| 92 | `debounce` | `in: R1, out: R1` | v | przepuszcza co drugi sygnał: pierwszy idzie, drugi czeka (Buffered(1)), |
+| 93 | `cooldown` | `in: R1, out: R1` | v | po przyjęciu zdarzenia bramka zamyka się na jeden krok |
+| 94 | `backoff` | `in: R1, out: R1` | attempt | 2^próba przycięte do 1024 kroczy |
+| 95 | `window_open` | `in: R1, out: R1` | v | otwiera okno zbierania; otwarte okno to zły kształt (409) |
+| 96 | `window_close` | `in: R1, out: R1` | v | zamyka okno zbierania |
+| 97 | `heartbeat` | `in: R1, out: R1` | tick, gap | brak bicia przez `gap` kroczy to Buffered (czekamy), nie odrzucenie |
+| 98 | `deadline_ok` | `in: R1, out: R1` | ms | dodatni zapas czasu przechodzi, zerowy/ujemny to minięty termin (429) |
+| 99 | `next_slot` | `in: R1, out: R1` | v | round-robin po 8 slotach; zwraca numer slotu i przesuwa wskaznik |
+| 100 | `cron_min` | `in: R1, out: R1` | m | minuta 0..59; poza zakresem to zły kształt |
 
 ## Reguły, których te bloki pilnują
 

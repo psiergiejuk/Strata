@@ -1063,10 +1063,14 @@ it is the main reason to introduce the keyword rather than keep hand-rolling mai
 
 ## 16. Starter block library (`std.blocks`)
 
-Fifty blocks, one per concept Core 8 needs to demonstrate, importable as `import std.blocks`
-(full table: [BLOCKS_REFERENCE.md](BLOCKS_REFERENCE.md), tests: `tests/std/test_blocks.core`,
-12 tests). They are ordinary `block`s — `-> Outcome[i64]` with a mandatory `@rate` — so nothing in
-this section adds semantics; the library is what the existing syntax is *sufficient* for.
+One hundred blocks, importable as `import std.blocks` (full table:
+[BLOCKS_REFERENCE.md](BLOCKS_REFERENCE.md), tests: `tests/std/test_blocks.core`, 18 tests). They are
+ordinary `block`s — `-> Outcome[i64]` with a mandatory `@rate` — so nothing in this section adds
+semantics; the library is what the existing syntax is *sufficient* for.
+
+Blocks 1–50 are one-per-concept (§5–§15). Blocks 51–100 are the pack that turns the library into
+something an application can actually be written against: dialog/UI events, login and sessions,
+charts and reports, ASCII text shaping, and a stepped scheduler (§16.1).
 
 | group | blocks | the concept it pins down |
 |---|---|---|
@@ -1077,8 +1081,45 @@ this section adds semantics; the library is what the existing syntax is *suffici
 | E. class algebra | `class_for_hz` `merge_class` `wire_ok` `class_ns` `fanin_ok` `clamp_class` | §5.2's fan-in rule as executable code, so examples can assert it instead of quoting it |
 | F. diamond | `join_sum` `join_max` `join_ratio` `tee_l` `tee_r` `pair_left` `pair_right` | a join is a two-input block (§3.5); `pair_*` is the keyed rendezvous of §15 |
 | G. digits | `digits_sum` `digits_count` `ascii_upper` `hex_nibble` `hex_digit` `is_digit` `hash_djb2` | payloads are `i64` handles today, so "text" blocks are digit arithmetic |
+| H. dialog/UI | `dialog_open` `dialog_modal` `dialog_title` `dialog_body` `dialog_buttons` `dialog_choice` `dialog_busy` `dialog_close` `menu_item` `hotkey` | a UI event is a *shape*: kind 0..3, 1..3 buttons. `dialog_busy` is the modal gate — `Buffered`, never `Dropped`, because "a window is open" is not a mistake (§13.3) |
+| I. login/session | `user_shape` `pass_shape` `login_pair` `token_issue` `token_check` `session_open` `session_close` `role_of` `attempt_budget` `lockout_reset` | `login_pair(u, p)` is the two-input block of §3.4 done without a mailbox: both inputs are shaped before the hash exists. `token_check` is §13.4's at-least-once artefact answered with `Dropped(409)`, `attempt_budget` is `rate_gate`'s shape (§13.5) |
+| J. charts/reports | `bar_height` `axis_ticks` `plot_point` `legend_label` `pct_of` `histogram_bin` `series_len` `report_cols` `spark_char` `chart_scale` | every chart coordinate is one `i64`; clamping is a shape guard (413), not a rendering opinion. `pct_of` refuses `total <= 0` with 422 instead of inventing 0% |
+| K. text | `lower_ascii` `drop_space` `slug_char` `truncate_at` `join_pair` `split_hi` `split_lo` `rot13` `checksum8` `is_alpha` | `drop_space`/`slug_char` show the honest use of `Dropped(204)`: the character is *filtered out* of the stream, which is a no-match, not an error. `join_pair`/`split_*` pack two coordinates into one payload — the concrete cost of an `i64`-only ABI (§14.1) |
+| L. scheduling | `tick_ms` `debounce` `cooldown` `backoff` `window_open` `window_close` `heartbeat` `deadline_ok` `next_slot` `cron_min` | time is a *step counter*, never a clock (§13.5): `debounce` passes every second signal, `cooldown` closes the gate for one step, `heartbeat` answers `Buffered(gap)` when beats are late |
 
-### 16.1 Worked example: `job.to(login)`
+### 16.1 The UI pack in practice (`examples/level8/ui_flow.core`)
+
+`ui_flow.core` wires one login dialog out of the H and I groups and renders the tally with the J
+group, so the two halves of the library meet in one pipeline:
+
+```strata
+match blocks.dialog_busy(1)      { Ok(v) { } Buffered(d) { return deny(503) } Dropped(e) { return deny(e) } }
+match blocks.dialog_open(spec)   { Ok(v) { } ... }
+match blocks.user_shape(u)       { Ok(v) { } ... }
+match blocks.pass_shape(p)       { Ok(v) { } ... }
+match blocks.login_pair(u, p)    { Ok(h) { hh = h } ... }
+match blocks.token_check(hh)     { Ok(t) { } ... }
+match blocks.role_of(1)          { Ok(r) { last_role = r } ... }
+match blocks.dialog_close(1)     { Ok(v) { } ... }
+```
+
+Measured output for six attempts `[(42,12), (0,12), (42,4), (1000000,12), (7,128), (42,12)]`:
+
+```
+ui accepted=2 denied=4 codes=400:1,409:1,413:1,422:1,503:0
+ui chart rows=2 bar=8 spark=9603 cols=40 role=1
+ui session ninth=1008 (1000+d = czeka, nie odrzucone)
+```
+
+Two things it makes visible that prose hides:
+
+1. **A rejected attempt must close its dialog.** The first version of the example forgot
+   `dialog_close` on the rejection paths and every later attempt got `503` — the modal gate is real
+   state, so `Buffered` is a consequence of the pipeline's own history, not of the input.
+2. **`bar_height(20, 40) = 8`** and `spark_char(2) = 9603` (▃): the same two numbers the test file
+   asserts (`test_blocks.core`, group J), so the example cannot drift from the library silently.
+
+### 16.2 Worked example: `job.to(login)`
 
 `examples/level8/login_flow.core` composes five library blocks into one `block login(user)` — the
 body has **no `match`**, because `?` carries the tri-state (`blocks.require_pos(user)?` returns

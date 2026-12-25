@@ -1,5 +1,51 @@
 # Changelog
 
+## v0.9.0 — 2026-12-25 — Core 8 blocks on master, 100-block library
+
+Wersja `0.9.0` jest już deklarowana przez narzędzia (`strata --version`, `strata --features`,
+`strata-lsp`, `strata-mcp`, `docs/COMPATIBILITY.md`, `docs/LANGUAGE_REFERENCE.md`) — ten wpis
+zamyka „Unreleased" i nazywa wydanie po imieniu. Zakres: wszystkie rundy od `v0.8.0`
+(REPL v2, ARM64, Core 4/5, nominal handles, security/fuzz, tensor/autograd, SPIR-V, `.spkg`,
+round 8/9 Windows PE),Core 8 (Level 8: `block`, `@rate`, `|>`, `Outcome`) oraz druga paczka bloków.
+
+- **`std.blocks`: 50 → 100 bloków** (`std/blocks.core`, 1039 linii) — pięć nowych grup po dziesięć:
+  * **H. Dialog / UI** — `dialog_open`, `dialog_modal`, `dialog_title`, `dialog_body`,
+    `dialog_buttons`, `dialog_choice`, `dialog_busy`, `dialog_close`, `menu_item`, `hotkey`.
+    `dialog_busy` to bramka modalna: dopóki okno wisi, odpowiedź brzmi `Buffered(1)`, nie `Dropped` —
+    „okno jest otwarte" nie jest błędem danych.
+  * **I. Login / sesja** — `user_shape`, `pass_shape`, `login_pair`, `token_issue`, `token_check`,
+    `session_open`, `session_close`, `role_of`, `attempt_budget`, `lockout_reset`. `login_pair(u, p)`
+    to blok dwuwejściowy bez skrzynki: hash powstaje tylko z poprawnie ukształtowanej pary;
+    `token_check` odpowiada `Dropped(409)` na powtórkę, `attempt_budget` — `Dropped(429)` po `n` próbach.
+  * **J. Wykres / raport** — `bar_height`, `axis_ticks`, `plot_point`, `legend_label`, `pct_of`,
+    `histogram_bin`, `series_len`, `report_cols`, `spark_char`, `chart_scale`. Każda współrzędna to
+    jeden `i64`; przekroczenie zakresu to `Dropped(413)`, a `pct_of` odmawia `total <= 0` z 422
+    zamiast wymyślać „0%".
+  * **K. Tekst** — `lower_ascii`, `drop_space`, `slug_char`, `truncate_at`, `join_pair`, `split_hi`,
+    `split_lo`, `rot13`, `checksum8`, `is_alpha`. `drop_space`/`slug_char` to uczciwe użycie
+    `Dropped(204)`: znak **wypada ze strumienia**, bo nie pasuje — to brak dopasowania, nie błąd.
+  * **L. Harmonogram** — `tick_ms`, `debounce`, `cooldown`, `backoff`, `window_open`, `window_close`,
+    `heartbeat`, `deadline_ok`, `next_slot`, `cron_min`. Czas jest licznikiem kroków, nie zegarem:
+    `debounce` przepuszcza co drugi sygnał, `cooldown` zamyka bramkę na jeden krok, `heartbeat`
+    odpowiada `Buffered(luka)`, gdy bicia się spóźniają.
+- **Nowy przykład `examples/level8/ui_flow.core`** — okno logowania złożone z grup H i I, raport
+  z grupy J: `ui accepted=2 denied=4 codes=400:1,409:1,413:1,422:1,503:0`,
+  `ui chart rows=2 bar=8 spark=9603 cols=40 role=1`, `ui session ninth=1008`. W przykładzie jest
+  pokazana pułapka, która wyszła przy jego pisaniu: **odrzucona próba musi zamknąć okno**, inaczej
+  bramka modalna zostaje zamknięta i wszystkie kolejne próby dostają `503`.
+- **Testy:** `tests/std/test_blocks.core` 12 → **18 testów** (pięć nowych po jednym na grupę +
+  test niezależnych liczników bramek). Suite: **101 plików, 304/304 testy**, coverage 82.1%,
+  branches 67.1%, `Untested std modules (0)`.
+- **Dokumentacja:** `docs/BLOCKS_REFERENCE.md` — 100 wierszy w tabeli (grupy H–L z opisem, klasą
+  `@rate`, wejściami i kodami odrzuceń) + rozszerzony indeks; `docs/CORE8.md` §16 — 100 bloków,
+  tabela koncepcji dla H–L i nowa §16.1 z przebiegiem `ui_flow.core` (`job.to(login)` przesunięte do
+  §16.2); `docs/STDLIB_REFERENCE.md` §11 — 100 bloków z listą nowych grup; `README.md` — wiersz
+  „Core 8 Block Library" (100) i nowy wiersz „Core 8 Examples" (14 uruchamialnych potoków).
+- **Audyt dokumentacji i przykładów przy okazji wydania:** wszystkie 14 przykładów
+  `examples/level8/*.core` uruchamiają się z kodem wyjścia 0; dwa, których nie było w żadnym
+  dokumencie (`block_shapes.core`, `fan_in.core`), są teraz w indeksie przykładowym, a `ui_flow.core`
+  jest opisany w §16.1. Liczby `std.*` przeliczone: **64 moduły / 31 672 linie**.
+
 ## Windows PE32+: working `TensorF32`, no Linux syscalls, real ASLR (`round 9`)
 
 - **`std.tensor` f32 returned zeros on `windows-x86_64`.** `__f32_get_at` and `__f32_set_at`
@@ -357,7 +403,7 @@ albo w grupie `[28/29]` `scripts/test.sh`.
   - `exp/core67/`: added 48-bit ptr + 16-bit ABA generation tag on `free_head` (`arc_alloc`, `arc_release`, `pool_pop_slot`, `pool_push_slot`), `sso_hash_full` (full 16 bytes alongside `sso_hash_two_words`), and fixed `opt_w4_cow.core`; `13/13` programs compile and exit `0`.
   - Test suite totals: **`94` files, `255/255` tests passed (`3` skipped), `82.7%` lines / `65.9%` branches, `306/320` mutants (`95.6%`, `34` configured files), `0` untested `std.*`**.
 
-## Unreleased — Rounds 23–54 (Post-v0.8.0 Native Toolchain, REPL v2, ARM64 Backend, Core 4/5, Nominal Handles, Security Policy/Fuzz, Tensor/Autograd, Vulkan SPIR-V & `.spkg` Package Manager)
+## v0.9.0 — Rounds 23–54 (Post-v0.8.0 Native Toolchain, REPL v2, ARM64 Backend, Core 4/5, Nominal Handles, Security Policy/Fuzz, Tensor/Autograd, Vulkan SPIR-V & `.spkg` Package Manager)
 
 - **Round 54 — `.spkg` package manager hardening, core features & docs:**
   - `std/spkg.core`: full **SemVer 2.0.0** prerelease/`+build` ordering in `cmp_semver`, `valid_ver_req` (rejecting leading/duplicate/trailing commas), `match_semver` (`""`/`*`/`"latest"`, `=`, `^`, `~`, `>=`, `<=`, `>`, `<`, space/comma AND conjunctions, prerelease opt-in, upper-bound prerelease rejection), and packing of `LICENSE.md` / `CHANGELOG.md`.
@@ -439,7 +485,7 @@ albo w grupie `[28/29]` `scripts/test.sh`.
   - `const [...]` `.rodata` byte arrays, `std.gfx` (headless XRGB8888 + `.rodata` 8×16 font + PPM), unified `std.file`, baseline-SSE2 `f64`, `std.net` (TCP/UDP/DNS/HTTP/poll), `std.dict` auto-rehash, `std.wayland` clipboard (`wl_data_device_manager`), `gui_test` keyword, `--warn-unused` flag, `parse_primary()` paren comparison fix, and `tests/std/test_dev.core` (`untested_std: 0`).
   - Verified suite totals: `16/16` zero-Python native test groups, `63/63` files, `151/151` tests (`2` skipped), `4448/6865 (64.7%)` lines, `1878/3340 (56.2%)` branches, `109/109 (100.0%)` mutations.
 
-## Unreleased (Post-v0.8.0: Native Toolchain Batches 1–7, S0–S3 Syntax & Docs Sync)
+## v0.9.0 — Native Toolchain Batches 1–7, S0–S3 Syntax & Docs Sync
 
 - **Stage 2 optimizations & unified Log + Test + Debug:**
   - `compiler/stratac.core` (`180,844 B` fixed point, `-4.5 KB`): added **Additive Tail-Call Optimization** (`return <lhs> + <self>(<arg>)` loop rewrite) and **`parse_cmp` `imm8` fast-path** (`cmp rax, imm8`), cutting Stage 2 `fib(35)` wall time by ~29%.
