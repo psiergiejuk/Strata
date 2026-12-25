@@ -117,6 +117,11 @@ var g_cur_fid_p1, g_fn_sc_cnt, g_next_no_recurse, g_emit_seccomp, g_stack_budget
 var g_stack_max_bytes, g_stack_unbounded, g_main_frame_bytes, g_cap_bits, g_sc_rec_cnt: i64
 var g_sc_tramp_jmp_p1, g_sc_ret_off: i64
 var g_icon_len, g_icon_cnt, g_icon_path_len: i64
+# Core 8 (superblocks): @rate wiring classes, `|>` short-circuit jump list, last call fid.
+# g_last_tagged: 1 when the just-parsed value is a tagged pair (rdx = tag); g_pipe_notag: 1 once
+# the chain passed through a value-only step, so a later `|>` must not test rdx.
+# g_mend_top: stack top for `match` arm end-jumps (nested matches must not share slot 0).
+var g_next_rate, g_pipe_cnt, g_pipe_cls, g_last_call_fid, g_last_tagged, g_pipe_notag, g_mend_top: i64
 
 buf g_sc_reach[512]
 buf g_fn_visit[1024]
@@ -280,6 +285,15 @@ table fns[1024] {
     no_recurse: i64
     max_stack: i64
     n_lparams: i64
+    rate: i64
+    # 1 when the declared return type is Outcome/Result/Option: the callee leaves the tag in rdx,
+    # so `x |> find` may propagate it even though `find` is a plain fn with no @rate.
+    ret_tagged: i64
+}
+
+# Core 8: patch positions of `|>` short-circuit jumps (per chain, LIFO restored)
+table pipe_jmps[256] {
+    pos: i64
 }
 
 # Line table for -g DWARF v4 .debug_line emission (non-loaded, 0 B without -g)

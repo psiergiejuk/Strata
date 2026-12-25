@@ -1,0 +1,54 @@
+//! Fan-in bez schedulera: trzy wejścia jako wartości + reduktor graniczny z własną kolejką.
+//!
+//! `i |> filter_rows(2, 5) |> collect(2)`:
+//!   * `filter_rows(row, lo, hi)` — wartość piped + dwa jawne argumenty (bez @rate na nich),
+//!   * `collect(row, scale)` — `@rate(in: R10K, out: R1)`: k strumieni wchodzi, jedna partia
+//!     wychodzi. Kolejka (`pending`) jest **stanem bloku**, a nie runtime'em języka: dopóki partia
+//!     nie jest pełna, blok odpowiada `Buffered(depth)` i łańcuch staje (nic nie ginie, nikt nie czeka).
+//!
+//! To jest odpowiedź na "merge k strumieni": deklaracja klasy + blok-granica, nie scheduler.
+//! Expected: batches=1 last=18
+@core(5)
+// Trzy inputy jako wartości + reduktor graniczny z własną kolejką (Buffered).
+var pending: i64
+var cap: i64
+var sum: i64
+
+@rate(in: R10, out: R10)
+block filter_rows(row: i64, lo: i64, hi: i64) -> Outcome[i64] {
+    if row < lo or row > hi { return Dropped(204) }
+    return Ok(row)
+}
+
+// k strumieni -> 1 partia: to jest granica, nie scheduler
+@rate(in: R10K, out: R1)
+block collect(row: i64, scale: i64) -> Outcome[i64] {
+    pending = pending + 1
+    sum = sum + row * scale
+    if pending < cap { return Buffered(pending) }
+    n = sum
+    pending = 0
+    sum = 0
+    return Ok(n)
+}
+
+fn main() -> i64 {
+    cap = 3
+    pending = 0
+    sum = 0
+    got = 0
+    last = 0
+    i = 0
+    loop i < 7 {
+        r = i |> filter_rows(2, 5) |> collect(2)
+        match r {
+            Ok(n) { got = got + 1; last = n }
+            Buffered(d) { }
+            Dropped(e) { }
+        }
+        i = i + 1
+    }
+    print("batches={got} last={last}")
+    return 0
+}
+exit(main())

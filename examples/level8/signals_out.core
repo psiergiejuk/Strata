@@ -1,0 +1,269 @@
+//! Sygnał niesie **dane**, nie werdykt: `out` to `Req` / `Doc` / treść pliku.
+//!
+//! Poprawka do `signals.core`: tam napisałem `Dropped(400)` na „zły dokument" i `Dropped(409)` na
+//! konflikt zapisu. To była pomyłka — 400 i 409 to **werdykty domenowe**, a `Outcome` to
+//! **transport**. Rozdzielone warstwy:
+//!
+//!   transport (tag `Outcome`, ortodogonalny do danych):
+//!     Ok(v)        — przyjąłem, mam twoje dane
+//!     Buffered(d)  — nie teraz, wróć później (backpressure)
+//!     Dropped(e)   — **wyrzuciłem** na bramce (429); tylko flow control, nigdy „zły plik"
+//!
+//!   dane (payload sygnału):
+//!     `parsed(Doc)` — port `.ok` wynika z tego, że funkcja zwraca `Result<Doc, i64>`,
+//!                     a nie z tego, że transport się udał. Werdykt jedzie w payloadzie.
+//!     `rejected(400)` / `conflict(409)` — **osobne sygnały domenowe**. `store` sam je emituje.
+//!
+//! Dziś `Outcome[i64]` nie umie nosić `Result<Doc, i64>` (brak zagnieżdżonych generyków), więc
+//! payload to handle (`id`), a tag werdyktu leży w tabeli `verdict` — to jedyne odstępstwo od
+//! docelowego `Outcome[Result<Doc, i64>]`.
+//!
+//! Druga rzecz, którą to wydobywa: przy rozgałęzieniu **retry musi być per krawędź**. Ponowienie
+//! całego `emit` („naive") dubluje dostawy do slotów, które zdążyły przyjąć — zmierzone niżej:
+//! `audit=49` (per krawędź) vs `audit=54` (retry całego emit).
+//!
+//! Expected:
+//!   out per-edge: orders=60 health=30 nf=10 rejected=6 parked=5 parsed=49 stored=43 conflict=6 busy=5 render=10 superseded=39 audit=49
+//!   out naive   : audit=54  (5 zdublowanych dostaw)
+@core(5)
+
+var n_orders: i64
+var n_health: i64
+var n_nf: i64
+var n_rejected: i64
+var n_parked: i64
+var n_parsed: i64
+var n_stored: i64
+var n_conflict: i64
+var n_busy: i64
+var n_audit: i64
+var n_render: i64
+var n_superseded: i64
+var mb_full: i64
+var mb_val: i64
+var tick: i64
+
+// Werdykt domenowy w payloadzie: 0 = Ok(Doc), 1 = Err(code). To udaje `Result<Doc, i64>`.
+table verdict[128] { v: i64 }
+table vcode[128] { v: i64 }
+// „zajęte" per id — potrzebne, by `store` raz odpowiedział `Buffered` i potem przyjął
+table seen[128] { v: i64 }
+
+// ---- sygnały domenowe (osobne porty, własne klasy) -------------------------
+
+@rate(in: R100, out: R1)
+block rejected(code: i64) -> Outcome[i64] {
+    n_rejected = n_rejected + 1
+    return Ok(code)
+}
+
+@rate(in: R100, out: R1)
+block conflict(id: i64) -> Outcome[i64] {
+    n_conflict = n_conflict + 1
+    return Ok(id)
+}
+
+// ---- slot: parse. Port .ok/.err wynika z PAYLOADU, nie z transportu --------
+@rate(in: R100, out: R100)
+block parse(id: i64) -> Outcome[i64] {
+    if id % 12 == 0 {
+        verdict.v[id] = 1                       // Err(400) w payloadzie…
+        vcode.v[id] = 400
+        return Ok(id)                           // …a transport mówi „przyjąłem"
+    }
+    if id % 9 == 0 {
+        n_parked = n_parked + 1
+        return Buffered(1)                      // transport: nie teraz
+    }
+    verdict.v[id] = 0
+    n_parsed = n_parsed + 1
+    return Ok(id)
+}
+
+// ---- slot: store. Sam emituje swój sygnał domenowy -------------------------
+@rate(in: R100, out: R100)
+block store(id: i64) -> Outcome[i64] {
+    if id % 11 == 0 and seen.v[id] == 0 {
+        seen.v[id] = 1
+        n_busy = n_busy + 1
+        return Buffered(1)                      // transport: zajęty, spróbuj jeszcze raz
+    }
+    if id % 7 == 0 {
+        rc = id |> conflict                     // emit z wnętrza slotu
+        match rc {
+            Ok(x) { }
+            Buffered(d) { }
+            Dropped(e) { }
+        }
+        return Ok(id)                           // przyjąłem, werdykt poszedł osobno
+    }
+    n_stored = n_stored + 1
+    return Ok(id)
+}
+
+// ---- slot: audit (drugi odbiorca sygnału `parsed`) ------------------------
+@rate(in: R100, out: R1)
+block audit(id: i64) -> Outcome[i64] {
+    n_audit = n_audit + 1
+    return Ok(0)
+}
+
+// ---- slot: render, wolny (in: R1) -> skrzynka .coalesce -------------------
+@rate(in: R1, out: R1)
+block render(id: i64) -> Outcome[i64] {
+    n_render = n_render + 1
+    return Ok(id)
+}
+
+fn mb_push(id: i64) -> i64 {
+    if mb_full == 1 { n_superseded = n_superseded + 1 }
+    mb_val = id
+    mb_full = 1
+    return 0
+}
+
+// `.coalesce()`: głębokość 1, opróżniana raz na okno. Zostaje **najnowsze**,
+// przestarzałe jest zastąpione (i policzone) — odwrotnie niż `.limit()`, które
+// przepuszczało najstarsze i wyrzucało resztę.
+fn mb_drain() -> i64 {
+    if mb_full == 1 {
+        mb_full = 0
+        r = mb_val |> render
+        match r {
+            Ok(v) { }
+            Buffered(d) { mb_full = 1 }
+            Dropped(e) { }
+        }
+    }
+    return 0
+}
+
+// ---- emit: kolejność deklaracji; `.ok` -> {store, audit, coalesce(render)} -
+fn deliver(id: i64, naive: i64) -> i64 {
+    if naive == 1 {
+        again = 1
+        loop again == 1 {
+            again = 0
+            r1 = id |> store
+            match r1 {
+                Ok(v) { }
+                Buffered(d) { again = 1 }
+                Dropped(e) { }
+            }
+            r2 = id |> audit
+            match r2 {
+                Ok(v) { }
+                Buffered(d) { }
+                Dropped(e) { }
+            }
+        }
+        mb_push(id)
+        return 0
+    }
+
+    tries = 0
+    done = 0
+    loop done == 0 and tries < 4 {
+        r = id |> store
+        match r {
+            Ok(v) { done = 1 }
+            Buffered(d) { tries = tries + 1 }
+            Dropped(e) { done = 1 }
+        }
+    }
+    r2 = id |> audit
+    match r2 {
+        Ok(v) { }
+        Buffered(d) { }
+        Dropped(e) { }
+    }
+    mb_push(id)
+    return 0
+}
+
+// ---- router + pętla zdarzeń ----------------------------------------------
+fn route(id: i64, naive: i64) -> i64 {
+    port = id % 10
+    if port <= 5 {
+        n_orders = n_orders + 1
+        r = id |> parse                         // signal orders(Req) -> slot parse
+        match r {
+            Ok(v) {
+                if verdict.v[v] == 1 {
+                    rc = vcode.v[v] |> rejected  // port .err -> sygnał domenowy rejected
+                    match rc {
+                        Ok(x) { }
+                        Buffered(d) { }
+                        Dropped(e) { }
+                    }
+                } else {
+                    deliver(v, naive)
+                }
+            }
+            Buffered(d) { }                      // .wait: źródło parkuje i wróci w następnym oknie
+                                                 // (liczone w `parse`, żeby nie dublować)
+            Dropped(e) { }                       // tu trafia tylko bramka (429)
+        }
+    } else {
+        if port <= 8 {
+            n_health = n_health + 1
+        } else {
+            n_nf = n_nf + 1
+        }
+    }
+    return 0
+}
+
+fn reset() {
+    n_orders = 0
+    n_health = 0
+    n_nf = 0
+    n_rejected = 0
+    n_parked = 0
+    n_parsed = 0
+    n_stored = 0
+    n_conflict = 0
+    n_busy = 0
+    n_audit = 0
+    n_render = 0
+    n_superseded = 0
+    mb_full = 0
+    mb_val = 0
+    tick = 0
+    i = 0
+    loop i < 128 {
+        seen.v[i] = 0
+        verdict.v[i] = 1
+        vcode.v[i] = 0
+        i = i + 1
+    }
+}
+
+fn drain(naive: i64) -> i64 {
+    reset()
+    i = 0
+    loop i < 100 {
+        tick = i
+        if i % 10 == 9 { mb_drain() }
+        route(i, naive)
+        i = i + 1
+    }
+    return 0
+}
+
+fn main() -> i64 {
+    drain(0)
+    print("out per-edge: orders={n_orders} health={n_health} nf={n_nf} rejected={n_rejected} parked={n_parked} parsed={n_parsed} stored={n_stored} conflict={n_conflict} busy={n_busy} render={n_render} superseded={n_superseded} audit={n_audit}")
+    if n_orders != 60 or n_health != 30 or n_nf != 10 { return 2 }
+    if n_rejected != 6 or n_parked != 5 or n_parsed != 49 { return 3 }
+    if n_busy != 5 or n_conflict != 6 or n_stored != 43 { return 4 }
+    if n_render != 10 or n_superseded != 39 { return 5 }
+    if n_audit != 49 { return 6 }
+
+    drain(1)
+    print("out naive   : audit={n_audit}  (5 zdublowanych dostaw)")
+    if n_audit != 54 { return 7 }
+    return 0
+}
+
+exit(main())

@@ -1,0 +1,255 @@
+//! Blok, który potrzebuje **dwóch sygnałów**: rusza, gdy oba są dostępne (AND), chyba że
+//! zadeklarowano inaczej. Dziś nie ma `takes` — poniżej obniżenie, uruchomione i policzone.
+//!
+//! Docelowy zapis (projekt, docs/CORE8.md §15):
+//!
+//!     @rate(in: R10, out: R1)
+//!     block settle(order: Req, payment: Payment)
+//!         needs { audit }                       // sloty, które woła
+//!         takes { order, payment }              // sygnały, na które czeka — DOMYŚLNIE wszystkie
+//!         emits { settled(Receipt), expired(id) }
+//!     { … }
+//!
+//!     # użycie: ten sam slot podpięty pod dwa sygnały
+//!     orders.to(settle)        # orders(order)   \
+//!     payments.to(settle)      # payments(payment) >- kto przyjdzie drugi, ten Odpala
+//!
+//! Trzy rzeczy, które to obniżenie wydobywa:
+//!
+//!   1. „Oba dostępne" wymaga **skrzynki na klucz** — nie licznika. Para (order 7, payment 7)
+//!      musi się spotkać; `order 7` + `payment 9` to nie spotkanie. Klucz jest częścią deklaracji.
+//!   2. Dopóki para nie jest pełna, blok odpowiada `Buffered(depth)` — to jest jedyny mechanizm
+//!      „czekam", jaki Core 8 ma (§3.4). Zero schedulera, kolejka jest stanem bloku.
+//!   3. Spięcie dwusygnałowe jako **dwa bloki jednoargumentowe** dzieli jedną tabelę stanu, więc
+//!      reguła fan-inu `merge_class` (§5.2) w ogóle się nie uruchamia — każda krawędź jest
+//!      jednoargumentowa. To wygodne i zarazem nieuczciwe: deklarowane klasy przestają opisywać
+//!      rzeczywiste sprzężenie, bo ono siedzi w stanie, a nie na krawędzi.
+//!
+//! Warianty reguły („chyba że określono inaczej") — patrz `take_any`:
+//!     takes { a, b }            wszystkie (AND)  <- domyślne
+//!     takes any { a, b }        pierwszy (OR)
+//!     takes { a, b } quorum 1   N z K
+//!     takes { a required, b latest }   b opcjonalne, bierz ostatnie znane
+//!     takes { a, b } within 500ms on_expire expired    termin gdzieś musi być czytany (§5.4)
+//!
+//! Expected:
+//!   join and settled=9 by_order=6 by_payment=3 expired=3 sum=162
+//!   join any fired=12 sum=114 ignored=9
+@core(5)
+
+var half: i64
+var n_settled: i64
+var by_order: i64
+var by_payment: i64
+var n_expired: i64
+var total_sum: i64
+var n_any: i64
+var any_sum: i64
+var n_ignored: i64
+
+// Skrzynka spotkania, kluczowana po id. 0/1 = czy dana strona przyszła.
+table has_o[16] { v: i64 }
+table has_p[16] { v: i64 }
+table ord_amt[16] { v: i64 }
+table pay_amt[16] { v: i64 }
+table any_done[16] { v: i64 }
+
+// ---- wspólna skrzynka: push jednej strony, odpal gdy obie są --------------
+fn join_push(k: i64, amt: i64, side: i64) -> Outcome[i64] {
+    was_empty = 0
+    if has_o.v[k] == 0 and has_p.v[k] == 0 { was_empty = 1 }
+    if side == 0 {
+        has_o.v[k] = 1
+        ord_amt.v[k] = amt
+    } else {
+        has_p.v[k] = 1
+        pay_amt.v[k] = amt
+    }
+    if has_o.v[k] == 1 and has_p.v[k] == 1 {
+        has_o.v[k] = 0
+        has_p.v[k] = 0
+        half = half - 1
+        n_settled = n_settled + 1
+        v = ord_amt.v[k] + pay_amt.v[k]
+        total_sum = total_sum + v
+        return Ok(v)                        // emit settled(Receipt)
+    }
+    if was_empty == 1 { half = half + 1 }
+    return Buffered(half)                   // transport: mam jedną stronę, czekam na drugą
+}
+
+// ---- dwa sygnały, dwa sloty, jedna skrzynka ------------------------------
+@rate(in: R10, out: R1)
+block take_order(id: i64, amt: i64) -> Outcome[i64] {
+    r = join_push(id, amt, 0)
+    match r {
+        Ok(v) { by_order = by_order + 1 }   // para domknęła się na order
+        Buffered(d) { }
+        Dropped(e) { }
+    }
+    return r
+}
+
+@rate(in: R10, out: R1)
+block take_payment(id: i64, amt: i64) -> Outcome[i64] {
+    r = join_push(id, amt, 1)
+    match r {
+        Ok(v) { by_payment = by_payment + 1 }
+        Buffered(d) { }
+        Dropped(e) { }
+    }
+    return r
+}
+
+// ---- wariant „chyba że określono inaczej": OR, pierwszy wygrywa -----------
+@rate(in: R10, out: R1)
+block take_any(id: i64, amt: i64) -> Outcome[i64] {
+    if any_done.v[id] == 1 {
+        n_ignored = n_ignored + 1           // druga strona przyszła za późno
+        return Ok(0)
+    }
+    any_done.v[id] = 1
+    n_any = n_any + 1
+    any_sum = any_sum + amt                 // uwaga: to jest połowa danych
+    return Ok(amt)
+}
+
+// ---- termin: sweep granicy, nie timer w bloku ----------------------------
+fn sweep() -> i64 {
+    k = 0
+    loop k < 12 {
+        if has_o.v[k] == 1 or has_p.v[k] == 1 {
+            n_expired = n_expired + 1       // emit expired(id) — para nigdy nie przyszła
+            has_o.v[k] = 0
+            has_p.v[k] = 0
+            half = half - 1
+        }
+        k = k + 1
+    }
+    return 0
+}
+
+fn reset() {
+    half = 0
+    n_settled = 0
+    by_order = 0
+    by_payment = 0
+    n_expired = 0
+    total_sum = 0
+    n_any = 0
+    any_sum = 0
+    n_ignored = 0
+    k = 0
+    loop k < 16 {
+        has_o.v[k] = 0
+        has_p.v[k] = 0
+        ord_amt.v[k] = 0
+        pay_amt.v[k] = 0
+        any_done.v[k] = 0
+        k = k + 1
+    }
+}
+
+// id % 4 == 3 -> payment nigdy nie przychodzi (3, 7, 11)
+fn has_payment(id: i64) -> i64 {
+    if id % 4 == 3 { return 0 }
+    return 1
+}
+
+fn run_and() -> i64 {
+    reset()
+    i = 0
+    loop i < 12 {
+        if i % 2 == 0 {
+            # parzyste: payment pierwszy, order domyka
+            if has_payment(i) == 1 {
+                r = i |> take_payment(2 * (i + 1))
+                match r {
+                    Ok(v) { }
+                    Buffered(d) { }
+                    Dropped(e) { }
+                }
+            }
+            r2 = i |> take_order(i + 1)
+            match r2 {
+                Ok(v) { }
+                Buffered(d) { }
+                Dropped(e) { }
+            }
+        } else {
+            # nieparzyste: order pierwszy, payment domyka (albo nie przychodzi)
+            r3 = i |> take_order(i + 1)
+            match r3 {
+                Ok(v) { }
+                Buffered(d) { }
+                Dropped(e) { }
+            }
+            if has_payment(i) == 1 {
+                r4 = i |> take_payment(2 * (i + 1))
+                match r4 {
+                    Ok(v) { }
+                    Buffered(d) { }
+                    Dropped(e) { }
+                }
+            }
+        }
+        i = i + 1
+    }
+    sweep()
+    return 0
+}
+
+fn run_any() -> i64 {
+    reset()
+    i = 0
+    loop i < 12 {
+        if i % 2 == 0 {
+            if has_payment(i) == 1 {
+                r = i |> take_any(2 * (i + 1))
+                match r {
+                    Ok(v) { }
+                    Buffered(d) { }
+                    Dropped(e) { }
+                }
+            }
+            r2 = i |> take_any(i + 1)
+            match r2 {
+                Ok(v) { }
+                Buffered(d) { }
+                Dropped(e) { }
+            }
+        } else {
+            r3 = i |> take_any(i + 1)
+            match r3 {
+                Ok(v) { }
+                Buffered(d) { }
+                Dropped(e) { }
+            }
+            if has_payment(i) == 1 {
+                r4 = i |> take_any(2 * (i + 1))
+                match r4 {
+                    Ok(v) { }
+                    Buffered(d) { }
+                    Dropped(e) { }
+                }
+            }
+        }
+        i = i + 1
+    }
+    return 0
+}
+
+fn main() -> i64 {
+    run_and()
+    print("join and settled={n_settled} by_order={by_order} by_payment={by_payment} expired={n_expired} sum={total_sum}")
+    if n_settled != 9 or by_order != 6 or by_payment != 3 { return 2 }
+    if n_expired != 3 or total_sum != 162 { return 3 }
+    if half != 0 { return 4 }
+
+    run_any()
+    print("join any fired={n_any} sum={any_sum} ignored={n_ignored}")
+    if n_any != 12 or any_sum != 114 or n_ignored != 9 { return 5 }
+    return 0
+}
+
+exit(main())

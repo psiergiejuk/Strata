@@ -1,0 +1,151 @@
+//! Deklaracja wejść i wyjść **wewnątrz** bloku, jak w Qt: `needs` (jakie sloty) i
+//! `emits` (co emituje po skończeniu). Dziś kompilator tego nie zna — poniżej jest dokładnie to,
+//! w co taki zapis musiałby się obniżyć, uruchomione i policzone.
+//!
+//! Docelowy zapis (projekt, docs/CORE8.md §14):
+//!
+//!     @rate(in: R100, out: R100)
+//!     block parse(job: Job)
+//!         needs  { }                                  // nic nie potrzebuje
+//!         emits  { parsed(Doc), rejected(code) }      // dokładnie jedno, na każdym wyjściu
+//!     { … parsed.emit(doc) … rejected.emit(400) … }
+//!
+//! Obniżenie, które tu widać w całości:
+//!
+//!   `needs`  -> dodatkowe parametry bloku (§3.4) + krawędź sprawdzana przy spięciu (E8020),
+//!   `emits`  -> **payload zwrotki**: numer sygnału w wartości, nie w tagu. Tag zostaje transportem
+//!               (`Ok` / `Buffered` / `Dropped`), więc `emits` i `Buffered` się nie mieszają (§13.2),
+//!   `emit`   -> `return` z kodem sygnału; wywołujący robi `match` i woła slot — czyli emisja jest
+//!               **odroczona do wołującego**, ramka bloku już nie żyje (tail call zapisany ręcznie).
+//!
+//! Dwa razy widać, czego brakuje:
+//!   1. `buggy`: ścieżka, która **nie emituje nic** (zwraca `Ok(0)`). Kompilator dziś milczy —
+//!      trzeba łapać w runtime (`missing=50`). To jest miejsce na nowy błąd: „każda ścieżka emituje
+//!      dokładnie jeden sygnał z `emits`".
+//!   2. `parse`: `Buffered(1)` **nie jest** sygnałem — transport (§13.2). Dlatego `parked=5` nie ma
+//!      i nie może mieć odpowiednika w `emits`.
+//!
+//! Expected: decl parsed=49 rejected=6 parked=5 stored=43 conflict=6 audited=49 | noemit done=50 missing=50
+@core(5)
+
+var n_parsed: i64
+var n_rejected: i64
+var n_parked: i64
+var n_stored: i64
+var n_conflict: i64
+var n_audited: i64
+var n_done: i64
+var n_missing: i64
+
+// Kody sygnałów w payloadzie: 1xxx = parsed, 2xxx = rejected, 3xxx = stored, 4xxx = conflict,
+// 5xxx = audited. To jest miejsce, w którym docelowo stoi wygenerowany `enum ParseEmitted { … }`.
+
+// ---- parse: needs {} , emits { parsed, rejected } ---------------------------
+@rate(in: R100, out: R100)
+block parse(id: i64) -> Outcome[i64] {
+    if id % 12 == 0 { return Ok(2000 + id) }        // emit rejected(400)
+    if id % 9 == 0 { return Buffered(1) }           // transport, NIE sygnał
+    return Ok(1000 + id)                            // emit parsed(Doc)
+}
+
+// ---- store: needs { conflict } , emits { stored, conflict } ----------------
+// Slot `conflict` jest tu tylko zadeklarowany — w obniżeniu store go *zwraca* jako kod,
+// a wołujący (emit_parsed) go woła. Kolejność: deklaracja, potem użycie.
+@rate(in: R100, out: R100)
+block store(id: i64) -> Outcome[i64] {
+    if id % 7 == 0 { return Ok(4000 + id) }         // emit conflict(409)
+    return Ok(3000 + id)                            // emit stored(id)
+}
+
+// ---- audit: needs {} , emits { audited } ----------------------------------
+@rate(in: R100, out: R1)
+block audit(id: i64) -> Outcome[i64] {
+    return Ok(5000 + id)                            // emit audited
+}
+
+// ---- buggy: emits { done }, ale jedna ścieżka nic nie emituje -------------
+@rate(in: R100, out: R1)
+block buggy(id: i64) -> Outcome[i64] {
+    if id % 2 == 0 { return Ok(1000 + id) }         // emit done
+    return Ok(0)                                    // BRAK emisji — dziś kompilator milczy
+}
+
+// ---- okablowanie: tu `needs` staje się wywołaniem -------------------------
+fn emit_parsed(id: i64) -> i64 {
+    n_parsed = n_parsed + 1
+    // needs: store, audit — kolejność deklaracji
+    rs = id |> store
+    match rs {
+        Ok(code) {
+            if code >= 4000 { n_conflict = n_conflict + 1 }     // store wyemitował conflict
+            else { n_stored = n_stored + 1 }                    // store wyemitował stored
+        }
+        Buffered(d) { }
+        Dropped(e) { }
+    }
+    ra = id |> audit
+    match ra {
+        Ok(code) { if code >= 5000 { n_audited = n_audited + 1 } }
+        Buffered(d) { }
+        Dropped(e) { }
+    }
+    return 0
+}
+
+fn emit_rejected(code: i64) -> i64 {
+    n_rejected = n_rejected + 1
+    return 0
+}
+
+fn wire(id: i64) -> i64 {
+    r = id |> parse
+    match r {
+        Ok(code) {
+            if code >= 2000 { return emit_rejected(400) }
+            return emit_parsed(code - 1000)
+        }
+        Buffered(d) { n_parked = n_parked + 1 }         // transport: wróć później
+        Dropped(e) { }
+    }
+    return 0
+}
+
+// Ta sama dyscyplina dla buggy — z ręcznym strażnikiem, który docelowo ma być błędem kompilacji.
+fn wire_buggy(id: i64) -> i64 {
+    r = id |> buggy
+    match r {
+        Ok(code) {
+            if code < 1000 { n_missing = n_missing + 1 }   // ← brak emisji, łapane tylko w runtime
+            else { n_done = n_done + 1 }
+        }
+        Buffered(d) { }
+        Dropped(e) { }
+    }
+    return 0
+}
+
+fn main() -> i64 {
+    n_parsed = 0
+    n_rejected = 0
+    n_parked = 0
+    n_stored = 0
+    n_conflict = 0
+    n_audited = 0
+    n_done = 0
+    n_missing = 0
+
+    i = 0
+    loop i < 100 {
+        if i % 10 <= 5 { wire(i) }                      // signal orders -> parse
+        wire_buggy(i)
+        i = i + 1
+    }
+
+    print("decl parsed={n_parsed} rejected={n_rejected} parked={n_parked} stored={n_stored} conflict={n_conflict} audited={n_audited} | noemit done={n_done} missing={n_missing}")
+    if n_parsed != 49 or n_rejected != 6 or n_parked != 5 { return 2 }
+    if n_stored != 43 or n_conflict != 6 or n_audited != 49 { return 3 }
+    if n_done != 50 or n_missing != 50 { return 4 }
+    return 0
+}
+
+exit(main())

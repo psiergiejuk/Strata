@@ -1,6 +1,6 @@
-# STRATA Standard Library Reference (61 Modules)
+# STRATA Standard Library Reference (64 Modules)
 
-Complete reference for all **61** `std.*` modules (`28,917` total lines; `61/61` pass `strata core-level --check-imports` with zero `E6010` / `E6900`). Every module is opt-in and **tree-shaken to 0 bytes** when unused. Zero `extern "C"`, zero `malloc()`, zero `free()` (enforced by Golden Rule G4).
+Complete reference for all **64** `std.*` modules (`31,208` total lines; `64/64` pass `strata core-level --check-imports` with zero `E6010` / `E6900`). Every module is opt-in and **tree-shaken to 0 bytes** when unused. Zero `extern "C"`, zero `malloc()`, zero `free()` (enforced by Golden Rule G4).
 
 Import syntax: `import std.<name>` — called via `<name>.<fn>(...)`.
 
@@ -19,6 +19,7 @@ Import syntax: `import std.<name>` — called via `<name>.<fn>(...)`.
 | **Graphics, Media, GUI & Compute** | `gfx`, `wayland`, `ui`, `image`, `png`, `audio`, `tensor`, `spirv`, `vulkan` |
 | **2D Games, Math & Geometry** | `game`, `physics2d`, `particles`, `tween`, `vec`, `math` |
 | **Observability** | `log`, `dev` |
+| **Core 8 Blocks** | `blocks` |
 
 *(Note: `stratac` does not yet support reading `const` values across module boundaries such as `net.POLLIN`; pass integer literals or call module getter functions like `game.btn_jump()` / `physics2d.hit_ground()` / `math.pi()`.)*
 
@@ -334,3 +335,20 @@ See [GAME_TUTORIAL.md](GAME_TUTORIAL.md) for a step-by-step platformer guide usi
 
 ### `std.xml` (`367` L) — Streaming XML Tokenizer & Writer
 - `unescape`, `next_token`, `get_attr`, `find_element`, `element_text`, `write_escaped`, `write_open_start`, `write_attr`, `write_open_end`, `write_close`.
+
+---
+
+## 11. Core 8 Blocks
+
+### `std.blocks` (`534` L) — Starter Block Library (50 blocks)
+- 50 podstawowych bloków `-> Outcome[i64]` z obowiązkowym `@rate(in:, out:)`: kształt danych
+  (`pass`, `clamp`, `abs_v`, `negate`, `scale2`, `sign_of`, `floor_to_10`, `reject`), walidacja
+  (`require_pos`, `require_nonzero`, `not_negative`, `max_val`, `in_range`, `even_only`, `odd_only`,
+  `mod_k`), bramki tempa (`hold`, `rate_gate`, `budget`, `retry_once`, `throttle_half`, `shed_gt`),
+  agregacja (`acc_sum`, `acc_count`, `acc_min`, `acc_max`, `acc_avg`, `batch`, `first_only`, `dedup`),
+  algebra klas `@rate` (`class_for_hz`, `merge_class`, `wire_ok`, `class_ns`, `fanin_ok`,
+  `clamp_class`), sploty diamentu (`join_sum`, `join_max`, `join_ratio`, `tee_l`, `tee_r`,
+  `pair_left`, `pair_right`) i cyfry (`digits_sum`, `digits_count`, `ascii_upper`, `hex_nibble`,
+  `hex_digit`, `is_digit`, `hash_djb2`).
+- Pomocnicze: `reset_all()`, `set_budget(n)`.
+- Pełna tabela: [BLOCKS_REFERENCE.md](BLOCKS_REFERENCE.md). Design: [CORE8.md](CORE8.md) §16.

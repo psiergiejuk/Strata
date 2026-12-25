@@ -311,8 +311,8 @@ check_e2e vars_complex.core  7
 
 echo "[14/22] strata test --all (99 files, X/Y tests passed, deduplicated union cov, 0 untested std, gui_test) + --full + @tag/@skip/--filter"
 COV_ALL_OUT="$(cd "$ROOT" && $CLEAN_ENV "$STRATA" test --coverage --all)"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "Summary: 99 passed, 0 failed (99 files, 272/272 tests passed, 3 skipped)"
-printf '%s\n' "$COV_ALL_OUT" | grep -Eq "Coverage: [0-9]+/[0-9]+ lines \(8[01]"
+printf '%s\n' "$COV_ALL_OUT" | grep -q "Summary: 101 passed, 0 failed (101 files, 299/299 tests passed, 3 skipped)"
+printf '%s\n' "$COV_ALL_OUT" | grep -Eq "Coverage: [0-9]+/[0-9]+ lines \(8[0-2]"
 printf '%s\n' "$COV_ALL_OUT" | grep -Eq "Branches: [456]"
 printf '%s\n' "$COV_ALL_OUT" | grep -q "Untested std modules (0)"
 printf '%s\n' "$COV_ALL_OUT" | grep -q "test_dev.core (307/1101 lines 27.8%, 105/600 br 17.5%)"
@@ -345,9 +345,9 @@ printf 'test "only" {\n  assert(1 == 1)\n}\n' > "$TMP/no_fn.core"
 $CLEAN_ENV "$STRATA" test --coverage --json "$TMP/no_fn.core" | grep -q '"percent":null'
 $CLEAN_ENV "$STRATA" test --coverage "$TMP/no_fn.core" | grep -q '0/0 lines (n/a)'
 FULL_ALL_J="$(cd "$ROOT" && $CLEAN_ENV "$STRATA" test --full --all --json)"
-printf '%s\n' "$FULL_ALL_J" | grep -q '"passed":99,"failed":0,"tests":{"total":275,"passed":272,"failed":0,"skipped":3}'
+printf '%s\n' "$FULL_ALL_J" | grep -q '"passed":101,"failed":0,"tests":{"total":302,"passed":299,"failed":0,"skipped":3}'
 printf '%s\n' "$FULL_ALL_J" | grep -q '"untested_std":{"count":0,"files":\[\]}'
-printf '%s\n' "$FULL_ALL_J" | grep -q '"mutations":{"tested":341,"killed":327,"survived":14,"timeouts":0,"percent":95.8,"configured_files":39,"unconfigured_files":60}'
+printf '%s\n' "$FULL_ALL_J" | grep -q '"mutations":{"tested":341,"killed":327,"survived":14,"timeouts":0,"percent":95.8,"configured_files":39,"unconfigured_files":62}'
 mkdir -p "$TMP/proj2/src" "$TMP/proj2/tests"
 printf 'test "u" {\n  assert(1 == 1)\n}\n' > "$TMP/proj2/src/a.core"
 printf 'test "i" {\n  assert(2 == 2)\n}\n' > "$TMP/proj2/tests/b.core"
@@ -1762,7 +1762,110 @@ exit(0)
 EOF
 printf 'c\nq\n' | "$STRATA" debug "$TMP/dbg_crash.core" | grep -q 'CRASH: SIGFPE .* boom'
 
-echo "[28/28] Golden Rules gate (scripts/check_golden.sh)"
+echo "[28/29] Core 8: block/@rate/|> pipeline operator + E8020/E8021/E8024 rejects, tag propagation and match arms"
+cat > "$TMP/c8_pipe.core" <<'EOF'
+@rate(in: R1, out: R100)
+block c8_fan(v: i64) -> Outcome[i64] { return Ok(v + 1) }
+@rate(in: R100, out: R1)
+block c8_reduce(v: i64) -> Outcome[i64] {
+    if v == 0 { return Buffered(2) }
+    return Ok(v * 10)
+}
+r = c8_fan(0) |> c8_reduce
+print("c8 r={r}")
+exit(0)
+EOF
+[ "$("$STRATA" run "$TMP/c8_pipe.core")" = "c8 r=10" ]
+cat > "$TMP/c8_bad.core" <<'EOF'
+@rate(in: R100, out: R100)
+block c8_src(v: i64) -> Outcome[i64] { return Ok(v) }
+@rate(in: R1, out: R1)
+block c8_sink(v: i64) -> Outcome[i64] { return Ok(v) }
+x = c8_src(1) |> c8_sink
+exit(0)
+EOF
+"$STRATA" check "$TMP/c8_bad.core" 2>&1 | grep -q 'E8020'
+printf '@core(5)\nx = 3 |> 4\nexit(0)\n' > "$TMP/c8_bad2.core"
+"$STRATA" check "$TMP/c8_bad2.core" 2>&1 | grep -q 'E8021'
+printf '@core(5)\nblock c8_nor(v: i64) -> i64 { return v }\nexit(0)\n' > "$TMP/c8_bad3.core"
+"$STRATA" check "$TMP/c8_bad3.core" 2>&1 | grep -q 'E8024'
+printf '@core(5)\n@rate(in: R5, out: R1)\nblock c8_x(v: i64) -> i64 { return v }\nexit(0)\n' > "$TMP/c8_bad4.core"
+"$STRATA" check "$TMP/c8_bad4.core" 2>&1 | grep -q 'E8024'
+# E8020 przez zwykłą funkcję w środku łańcucha: klasa nie może zniknąć na granicy wywołania.
+cat > "$TMP/c8_bad5.core" <<'EOF'
+@core(5)
+@rate(in: R1, out: R100)
+block c8_wide(v: i64) -> Outcome[i64] { return Ok(v) }
+@rate(in: R1, out: R1)
+block c8_narrow(v: i64) -> Outcome[i64] { return Ok(v) }
+fn c8_mid(v: i64) -> i64 { return v }
+x = 7 |> c8_wide |> c8_mid |> c8_narrow
+exit(0)
+EOF
+"$STRATA" check "$TMP/c8_bad5.core" 2>&1 | grep -q 'E8020'
+# ...ale sam przelot przez zwykłą funkcję jest legalny, dopóki klasy się zgadzają.
+cat > "$TMP/c8_ok5.core" <<'EOF'
+@core(5)
+@rate(in: R1, out: R100)
+block c8_wide(v: i64) -> Outcome[i64] { return Ok(v) }
+@rate(in: R100, out: R1)
+block c8_back(v: i64) -> Outcome[i64] { return Ok(v) }
+fn c8_mid2(v: i64) -> i64 { return v }
+x = 7 |> c8_wide |> c8_mid2 |> c8_back
+print("c8 mid x={x}")
+exit(0)
+EOF
+[ "$("$STRATA" run "$TMP/c8_ok5.core")" = "c8 mid x=7" ]
+# Konstruktor jako źródło potoku: tag zatrzymuje łańcuch (wcześniej leciał dalej jako goła liczba).
+cat > "$TMP/c8_ctor_tags.core" <<'EOF'
+@core(5)
+var c8_n: i64
+@rate(in: R1, out: R1)
+block c8_cnt(v: i64) -> Outcome[i64] {
+    c8_n = c8_n + 1
+    return Ok(v + 1)
+}
+fn go() -> i64 {
+    match Dropped(429) |> c8_cnt {
+        Dropped(e) { c8_n = c8_n + 1000 }
+        Ok(a) { c8_n = c8_n + 2000 }
+        Buffered(d) { c8_n = c8_n + 3000 }
+    }
+    print("ctor n={c8_n}")
+    return 0
+}
+go()
+c8_n = 0
+match Ok(1) |> c8_cnt {
+    Ok(a) { print("ok a={a} n={c8_n}") }
+    Dropped(e) { print("drop e={e}") }
+    Buffered(d) { print("buf d={d}") }
+}
+exit(0)
+EOF
+CTOR_OUT="$("$STRATA" run "$TMP/c8_ctor_tags.core")"
+printf '%s\n' "$CTOR_OUT" | grep -q '^ctor n=1000$'
+printf '%s\n' "$CTOR_OUT" | grep -q '^ok a=2 n=1$'
+# Match zaczynający się od Buffered/Dropped to nadal match po trójstanie.
+cat > "$TMP/c8_first_arm.core" <<'EOF'
+@core(5)
+@rate(in: R1, out: R1)
+block c8_hold(v: i64) -> Outcome[i64] { return Buffered(4) }
+fn f(v: i64) -> i64 {
+    match c8_hold(v) {
+        Buffered(d) { return 200 + d }
+        Ok(a) { return 100 + a }
+        Dropped(e) { return 300 + e }
+    }
+}
+print("first-arm {f(1)}")
+exit(0)
+EOF
+[ "$("$STRATA" run "$TMP/c8_first_arm.core")" = "first-arm 204" ]
+printf '@core(5)\nblock = 3\nblock = block + 1\nprint("{block}")\nexit(0)\n' > "$TMP/c8_ident.core"
+[ "$("$STRATA" run "$TMP/c8_ident.core")" = "4" ]
+
+echo "[29/29] Golden Rules gate (scripts/check_golden.sh)"
 "$ROOT/scripts/check_golden.sh"
 
-echo "PASS: all 28 zero-Python native test groups succeeded!"
+echo "PASS: all 29 zero-Python native test groups succeeded!"

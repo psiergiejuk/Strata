@@ -440,85 +440,81 @@ fn parse_match_stmt() {
     fl = tok.length[first_idx]
     is_res_match = 0
     if tok.kind[first_idx] == 1 {
-        if tok_is(fs, fl, "Ok") == 1 or tok_is(fs, fl, "Err") == 1 or tok_is(fs, fl, "Some") == 1 or tok_is(fs, fl, "None") == 1 {
+        if tok_is(fs, fl, "Ok") == 1 or tok_is(fs, fl, "Err") == 1 or tok_is(fs, fl, "Some") == 1 or tok_is(fs, fl, "None") == 1 or tok_is(fs, fl, "Buffered") == 1 or tok_is(fs, fl, "Dropped") == 1 {
             is_res_match = 1
         }
     }
     if is_res_match == 1 {
-        p_end0 = -1
-        p_end1 = -1
+        # Ok/Some = tag 0, Err/None = catch-all non-zero, Buffered = tag 1, Dropped = tag 2.
+        # `Err`/`None` stay catch-alls so an Ok/Err match over a Core 8 Outcome still sees
+        # Buffered and Dropped instead of silently falling through.
         end_n = 0
+        end_base = g_mend_top
         loop peek_kind() != 14 and peek_kind() != 12 {
             skip_newlines()
             if peek_kind() == 14 or peek_kind() == 12 { break }
             cidx = g_tok_i
             cs = tok.start[cidx]
             cl = tok.length[cidx]
-            is_ok_arm = 0
-            if tok_is(cs, cl, "Ok") == 1 or tok_is(cs, cl, "Some") == 1 { is_ok_arm = 1 }
-            is_err_arm = tok_is(cs, cl, "Err")
-            is_none_arm = tok_is(cs, cl, "None")
-            if is_ok_arm == 1 or is_err_arm == 1 {
+            arm_tag = -1
+            is_catch = 0
+            if tok_is(cs, cl, "Ok") == 1 or tok_is(cs, cl, "Some") == 1 { arm_tag = 0 }
+            if tok_is(cs, cl, "Buffered") == 1 { arm_tag = 1 }
+            if tok_is(cs, cl, "Dropped") == 1 { arm_tag = 2 }
+            if tok_is(cs, cl, "Err") == 1 or tok_is(cs, cl, "None") == 1 {
+                arm_tag = 0
+                is_catch = 1
+            }
+            if arm_tag < 0 {
                 g_tok_i = cidx + 1
+                continue
+            }
+            g_tok_i = cidx + 1
+            is_pay = 0
+            vs = 0
+            vl = 0
+            if peek_kind() == 4 {
                 eat(4)
                 vidx = g_tok_i
                 vs = tok.start[vidx]
                 vl = tok.length[vidx]
                 g_tok_i = vidx + 1
                 eat(5)
-                # mov rax, [rbp + tag_disp]; cmp rax, 0; jne/je p_next
-                emit_hu32("488B85", tag_disp)
-                emit_hex("4883F8000F")
-                if is_ok_arm == 1 {
-                    emit_u8(0x85)
-                } else {
-                    emit_u8(0x84)
-                }
-                p_next = g_code_len
-                emit_u32(0)
+                is_pay = 1
+            }
+            # mov rax, [rbp + tag_disp]; cmp rax, arm_tag; jne .next (catch-all: jne on 0)
+            emit_hu32("488B85", tag_disp)
+            emit_hex("4883F8")
+            emit_u8(arm_tag)
+            if is_catch == 1 {
+                p_next = emit_jcc(0x84)
+            } else {
+                p_next = emit_jcc(0x85)
+            }
+            if is_pay == 1 {
                 # Bind arm variable: mov rax, [rbp + disp]; mov [rbp + vdisp], rax
                 vslot = find_or_add_var(vs, vl)
                 vdisp = 0 - vslot * 8
                 emit_hu32("488B85", disp)
                 emit_hu32("488985", vdisp)
-                parse_block()
-                emit_u8(0xE9)
-                if end_n == 0 {
-                    p_end0 = g_code_len
-                } else {
-                    p_end1 = g_code_len
-                }
-                end_n += 1
-                emit_u32(0)
-                patch_rel32(p_next, g_code_len)
-                continue
             }
-            if is_none_arm == 1 {
-                g_tok_i = cidx + 1
-                # mov rax, [rbp + tag_disp]; cmp rax, 0; je p_next
-                emit_hu32("488B85", tag_disp)
-                emit_hex("4883F800")
-                p_next = emit_jcc(0x84)
-                parse_block()
-                emit_u8(0xE9)
-                if end_n == 0 {
-                    p_end0 = g_code_len
-                } else {
-                    p_end1 = g_code_len
-                }
-                end_n += 1
-                emit_u32(0)
-                patch_rel32(p_next, g_code_len)
-                continue
-            }
-            g_tok_i = cidx + 1
+            parse_block()
+            emit_u8(0xE9)
+            mends.patch_pos[g_mend_top] = g_code_len
+            g_mend_top += 1
+            end_n += 1
+            emit_u32(0)
+            patch_rel32(p_next, g_code_len)
         }
         eat(14)
-        if p_end0 >= 0 { patch_rel32(p_end0, g_code_len) }
-        if p_end1 >= 0 { patch_rel32(p_end1, g_code_len) }
+        for k in end_base..g_mend_top {
+            patch_rel32(mends.patch_pos[k], g_code_len)
+        }
+        g_mend_top = end_base
         return
     }
     mcnt = 0
+    mend_base = g_mend_top
     loop peek_kind() != 14 and peek_kind() != 12 {
         skip_newlines()
         if peek_kind() == 14 or peek_kind() == 12 { break }
@@ -597,7 +593,8 @@ fn parse_match_stmt() {
             }
             parse_block()
             emit_u8(0xE9)
-            mends.patch_pos[mcnt] = g_code_len
+            mends.patch_pos[g_mend_top] = g_code_len
+            g_mend_top += 1
             mcnt += 1
             emit_u32(0)
             patch_rel32(p_next, g_code_len)
@@ -611,9 +608,10 @@ fn parse_match_stmt() {
         g_tok_i = cidx + 1
     }
     eat(14)
-    for k in 0..mcnt {
+    for k in mend_base..g_mend_top {
         patch_rel32(mends.patch_pos[k], g_code_len)
     }
+    g_mend_top = mend_base
 }
 
 fn parse_type_decl() {
@@ -2482,6 +2480,9 @@ fn parse_fn() {
         fns.ret_nt_p1[fid] = 0
         fns.frame_bytes[fid] = 16
         fns.no_recurse[fid] = g_next_no_recurse
+        fns.rate[fid] = g_next_rate
+        fns.ret_tagged[fid] = 0
+        g_next_rate = 0
         fns.max_stack[fid] = 0
         g_next_no_recurse = 0
         g_fn_cnt = fid + 1
@@ -2629,6 +2630,8 @@ fn parse_fn() {
             rt_l = tok.length[g_tok_i]
             if tok_is(rt_s, rt_l, "f64") == 1 {
                 if is_clone == 0 { fns.ret_f64[fid] = 1 }
+            } else if tok_is(rt_s, rt_l, "Outcome") == 1 or tok_is(rt_s, rt_l, "Result") == 1 or tok_is(rt_s, rt_l, "Option") == 1 {
+                if is_clone == 0 { fns.ret_tagged[fid] = 1 }
             } else {
                 r_sid = find_struct_idx(rt_s, rt_l)
                 if r_sid >= 0 {
@@ -2753,6 +2756,8 @@ fn parse_core1_fn() {
     fns.ret_f64[fid] = 0
     fns.frame_bytes[fid] = 16
     fns.no_recurse[fid] = g_next_no_recurse
+    fns.rate[fid] = g_next_rate
+    g_next_rate = 0
     fns.max_stack[fid] = 16
     g_next_no_recurse = 0
     g_fn_cnt = fid + 1
@@ -2892,6 +2897,8 @@ fn parse_core1_fn() {
 
 fn parse_stmt() -> i64 {
     idx = g_tok_i
+    tag_clear()
+    g_pipe_cls = -1
     dbg_rec_line(tok.start[idx])
     if tok.kind[idx] == 36 {
         # Handle @target(linux|windows), @no_recurse; skip other annotations
@@ -2929,6 +2936,30 @@ fn parse_stmt() -> i64 {
                 if ml > 250 { ml = 250 }
                 for k in 0..ml { g_tskip_msg[k] = src[ms + k] }
                 g_tskip_len = ml
+            }
+        }
+        if tok_is(an_s, an_l, "rate") == 1 {
+            # Core 8: @rate(in: R100, out: R1) -- declared rate class of a block's input/output.
+            rin = -1
+            rout = -1
+            k = idx + 2
+            loop k < idx + 24 and tok.kind[k] != 5 and tok.kind[k] != 11 and tok.kind[k] != 12 {
+                if tok.kind[k] == 1 and tok.kind[k + 1] == 16 and tok.kind[k + 2] == 1 {
+                    if tok_is(tok.start[k], tok.length[k], "in") == 1 {
+                        rin = rate_class(tok.start[k + 2], tok.length[k + 2])
+                    }
+                    if tok_is(tok.start[k], tok.length[k], "out") == 1 {
+                        rout = rate_class(tok.start[k + 2], tok.length[k + 2])
+                    }
+                    k += 3
+                    continue
+                }
+                k += 1
+            }
+            if rin < 0 or rout < 0 {
+                diag_err(idx, "E8024", "@rate needs '@rate(in: C, out: C)' with C one of R1, R10, R100, R1K, R10K")
+            } else {
+                g_next_rate = rin * 8 + rout + 1
             }
         }
         if tok_is(an_s, an_l, "tag") == 1 {
@@ -3107,8 +3138,17 @@ fn parse_stmt() -> i64 {
         parse_var_decl()
         return 0
     }
-    if tok_is(s, l, "fn") == 1 {
+    is_blk = 0
+    if tok_is(s, l, "block") == 1 and tok.kind[idx + 1] == 1 and tok.kind[idx + 2] == 4 {
+        # Core 8: `block name(...)` is `fn` plus a mandatory @rate declaration.
+        # `block` stays a normal identifier everywhere else (`block = "..."`, `f(block)`).
+        is_blk = 1
+    }
+    if tok_is(s, l, "fn") == 1 or is_blk == 1 {
         parse_fn()
+        if is_blk == 1 and g_fn_cnt > 0 and fns.rate[g_fn_cnt - 1] == 0 {
+            diag_err(idx, "E8024", "a 'block' must declare its rate class: @rate(in: C, out: C)")
+        }
         return 0
     }
     if tok_is(s, l, "test") == 0 and tok_is(s, l, "gui_test") == 0 and tok_is(s, l, "benchmark") == 0 {
@@ -4051,6 +4091,7 @@ fn is_top_decl() -> i64 {
     if tok_is(s, l, "table") == 1 { return 1 }
     if tok_is(s, l, "var") == 1 { return 1 }
     if tok_is(s, l, "fn") == 1 { return 1 }
+    if tok_is(s, l, "block") == 1 and tok.kind[idx + 1] == 1 and tok.kind[idx + 2] == 4 { return 1 }
     if tok_is(s, l, "gui_test") == 1 { return 1 }
     if tok_is(s, l, "test") == 1 { return 1 }
     if tok_is(s, l, "benchmark") == 1 { return 1 }

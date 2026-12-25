@@ -1,0 +1,150 @@
+//! Diament: A -> B -> {C, D} -> E.
+//!
+//!     A --> B --+--> C --+
+//!               |        +--> E
+//!               +--> D --+
+//!
+//! `|>` jest łańcuchem, więc sam diament nim się nie zapisze. Trzy uczciwe sposoby:
+//!
+//!   1. ręcznie: `match` na B, dwie gałęzie, `E(cv, dv)` jako blok **dwuwejściowy** (`run_diamond`)
+//!      — B wykonuje się **raz**, C i D po kolei, gałęzie zwarciowo,
+//!   2. fuzja: jeśli C i D nie muszą być niezależne, sklejasz je w `CD` (`run_fused`)
+//!      i diament staje się zwykłym łańcuchem,
+//!   3. prawdziwy scheduler: kolejka na krawędziach + wątki — to runtime, którego Core 8
+//!      świadomie nie ma (byłby to executor, nie blok).
+//!
+//! Klasy @rate dla diamentu:
+//!   A  R1  -> R100    jeden request rozdmuchuje się na wiele wierszy
+//!   B  R100-> R100    wzbogacenie, nic nie zmienia
+//!   C  R100-> R1      reduktor lewej gałęzi
+//!   D  R100-> R1      reduktor prawej gałęzi
+//!   E  R10 -> R1      **join dwóch strumieni R1**: merge_class(R1, 2) = R10, nie R1
+//!   CD R100-> R1      fuzja: cały diament redukuje się do jednego wyjścia
+//!
+//! Expected: diamond ok=7 d1=422 buf=1 big=16 fused=422 c_runs=4 d_runs=3
+@core(5)
+
+var c_runs: i64
+var d_runs: i64
+
+// ---- A: źródło (granica) ---------------------------------------------------
+@rate(in: R1, out: R100)
+block A(req: i64) -> Outcome[i64] {
+    rows = req + 3
+    if rows > 8 { return Dropped(413) }
+    return Ok(rows)
+}
+
+// ---- B: wzbogacenie; jego wyjście idzie do C **i** do D ---------------------
+@rate(in: R100, out: R100)
+block B(rows: i64) -> Outcome[i64] {
+    if rows == 0 { return Dropped(204) }
+    return Ok(rows)
+}
+
+// ---- C: lewa gałąź ---------------------------------------------------------
+@rate(in: R100, out: R1)
+block C(rows: i64) -> Outcome[i64] {
+    c_runs = c_runs + 1
+    if rows == 5 { return Buffered(1) }        // „jeszcze nie mam wszystkich"
+    return Ok(rows - 2)
+}
+
+// ---- D: prawa gałąź --------------------------------------------------------
+@rate(in: R100, out: R1)
+block D(rows: i64) -> Outcome[i64] {
+    d_runs = d_runs + 1
+    if rows == 4 { return Dropped(422) }
+    return Ok(rows * 2)
+}
+
+// ---- E: join (dwa wejścia: liczba z C + suma z D) --------------------------
+@rate(in: R10, out: R1)
+block E(count: i64, sum: i64) -> Outcome[i64] {
+    if count <= 0 { return Dropped(204) }
+    return Ok(count + sum)
+}
+
+// ---- wariant 2: C i D sklejone w jeden blok --------------------------------
+@rate(in: R100, out: R1)
+block CD(rows: i64) -> Outcome[i64] {
+    if rows == 5 { return Buffered(1) }
+    if rows == 4 { return Dropped(422) }
+    return Ok((rows - 2) + (rows * 2))
+}
+
+@rate(in: R1, out: R1)
+block E1(total: i64) -> Outcome[i64] {
+    return Ok(total)
+}
+
+// ---------------------------------------------------------------------------
+// 1. Diament ręcznie. B raz, gałęzie zwarciowo, E jako blok dwuwejściowy.
+//    Kolejność gałęzi to polityka: C przed D, więc nie-Ok z C wygrywa i D nie startuje.
+// ---------------------------------------------------------------------------
+fn run_diamond(req: i64) -> i64 {
+    r_a = req |> A
+    match r_a {
+        Ok(rows_a) {
+            r_b = rows_a |> B
+            match r_b {
+                Ok(rows) {
+                    match rows |> C {
+                        Ok(cv) {
+                            match rows |> D {
+                                Ok(dv) { return cv |> E(dv) }
+                                Buffered(dd) { return Buffered(dd) }
+                                Dropped(ed) { return Dropped(ed) }
+                            }
+                        }
+                        Buffered(dc) { return Buffered(dc) }
+                        Dropped(ec) { return Dropped(ec) }
+                    }
+                }
+                Buffered(db) { return Buffered(db) }
+                Dropped(eb) { return Dropped(eb) }
+            }
+        }
+        Buffered(da) { return Buffered(da) }
+        Dropped(ea) { return Dropped(ea) }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Fuzja: diament -> łańcuch. Jedno wyjście, jedna klasa, zero zagnieżdżeń.
+// ---------------------------------------------------------------------------
+fn run_fused(req: i64) -> i64 {
+    return req |> A |> B |> CD |> E1
+}
+
+fn classify(r: i64) -> i64 {
+    # 1xx: Ok (wartość + 100), 2xx: Buffered, 5xx: Dropped (kod)
+    match r {
+        Ok(n) { return n + 100 }
+        Buffered(d) { return 200 + d }
+        Dropped(e) { return 500 + e - 400 }
+    }
+}
+
+fn main() -> i64 {
+    c_runs = 0
+    d_runs = 0
+
+    # req=0 -> rows=3: obie gałęzie Ok -> E(1, 6) = 7
+    ok_val = classify(run_diamond(0)) - 100
+    # req=1 -> rows=4: C Ok(2), D Dropped(422)  — D jest wołane, więc d_runs rośnie
+    d1 = classify(run_diamond(1)) - 500 + 400
+    # req=2 -> rows=5: C Buffered(1) -> D nie startuje
+    held = classify(run_diamond(2)) - 200
+    # req=3 -> rows=6: obie Ok -> E(4, 12) = 16
+    big = classify(run_diamond(3)) - 100
+    # fuzja: ta sama ścieżka co req=1, ale bez zagnieżdżeń
+    fused_v = classify(run_fused(1)) - 500 + 400
+
+    print("diamond ok={ok_val} d1={d1} buf={held} big={big} fused={fused_v} c_runs={c_runs} d_runs={d_runs}")
+    if ok_val != 7 or d1 != 422 or held != 1 or big != 16 or fused_v != 422 { return 2 }
+    if c_runs != 4 or d_runs != 3 { return 3 }
+    return 0
+}
+
+exit(main())

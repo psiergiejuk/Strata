@@ -1,0 +1,287 @@
+//! Core 8 reference pipeline, written in *today's* STRATA (Core 5).
+//!
+//! Executable counterpart of `docs/CORE8.md`. It shows the semantics a Core 8 superblock must
+//! have, without Core 8 syntax. Two things force the shape of this file and are worth knowing
+//! before designing Core 8 on top of Core 5:
+//!
+//!   * a `struct` value cannot be passed as a function argument (`E2001 undeclared variable`)
+//!     and its fields are unreadable when it is a call result (`E2003 unknown struct`), so the
+//!     advertised `fn(ctx, in) -> Outcome<Out>` signature is *not expressible* today: `ctx`, the
+//!     incoming payload and the outgoing value all travel as `i64` handles into SoA tables,
+//!   * which is exactly what a `strata-c8` lowering would generate for `-> Out` anyway.
+//!
+//! Mapping Core 8 concept -> code below:
+//!   Ctx            ctx_t[0]           (arena, trace_id, deadline_ns)
+//!   Outcome<T>     out_t[slot]        (tag 0=Ok 1=Buffered 2=Dropped, val)
+//!   block          fn(ctx, in, out) -> tag          stateless
+//!                  batcher_call(ctx, in, out) -> tag  stateful + batcher_deinit()
+//!   @rate          `wire_ok` / `merge_class` (what E8020 proves statically)
+//!   boundary guard `rate_allow` (token bucket; only at a source/reducer edge)
+//!   `a |> f`       `f(ctx, a, out)`  -- plain nested call, 0 B overhead
+//!   app lifecycle  app_start() in declaration order, app_stop() LIFO
+//!
+//! Run: ./build/strata run examples/level8/doc_pipeline.core
+//! Expected: level8 batches=2 rendered=2 buffered=6 dropped=0 rejected=1 wire=8020 fixed=1 pool=1
+@core(5)
+import std.arena
+import std.sys
+
+// ---------------------------------------------------------------------------
+// Rate lattice: 5 order-of-magnitude classes, total order on i64.
+// ---------------------------------------------------------------------------
+const R1 = 0
+const R10 = 1
+const R100 = 2
+const R1K = 3
+const R10K = 4
+
+// E8020 as a value: A.out <= B.in. Negative = "inherits" (stateless helper, R -> R).
+fn wire_ok(a_out: i64, b_in: i64) -> i64 {
+    if a_out < 0 or b_in < 0 { return 1 }
+    if a_out <= b_in { return 1 }
+    return 0
+}
+
+// Fan-in is n-aware, not "+1 threshold": k sources of class r need class r + ceil(log10 k).
+fn merge_class(r: i64, k: i64) -> i64 {
+    c = r
+    n = k
+    loop n > 1 {
+        c = c + 1
+        n = (n + 9) / 10
+    }
+    if c > R10K { return R10K }
+    return c
+}
+
+fn class_name(r: i64) -> []u8 {
+    if r == R1 { return "R1" }
+    if r == R10 { return "R10" }
+    if r == R100 { return "R100" }
+    if r == R1K { return "R1K" }
+    return "R10K"
+}
+
+// ---------------------------------------------------------------------------
+// Outcome<T> -- Ok / Buffered / Dropped. Deliberately NOT Result: `?` must not treat
+// "buffered" or "rate limited" as failure, or the pipeline aborts on backpressure.
+// ---------------------------------------------------------------------------
+const OK = 0
+const BUFFERED = 1
+const DROPPED = 2
+
+table out_t[8] {
+    tag: i64
+    val: i64
+}
+
+fn out_set(slot: i64, tag: i64, val: i64) -> i64 {
+    out_t.tag[slot] = tag
+    out_t.val[slot] = val
+    return tag
+}
+
+// ---------------------------------------------------------------------------
+// Ctx: request-scoped working arena + correlation + deadline (0 = no limit).
+// ---------------------------------------------------------------------------
+table ctx_t[1] {
+    arena: i64
+    trace_id: i64
+    deadline_ns: i64
+}
+
+// Incoming documents (payload by handle).
+table docs[16] {
+    id: i64
+    body_len: i64
+}
+
+// ---------------------------------------------------------------------------
+// Block 1 (stateless, no @rate => inherits the pipeline class): validate
+// ---------------------------------------------------------------------------
+fn validate_doc(ctx: i64, doc: i64, out: i64) -> i64 {
+    if docs.body_len[doc] == 0 { return out_set(out, DROPPED, 400) }
+    if docs.body_len[doc] > 4096 { return out_set(out, DROPPED, 413) }
+    return out_set(out, OK, docs.id[doc])
+}
+
+// ---------------------------------------------------------------------------
+// Block 2 (stateful): DocBatcher. `@rate(in: R100, out: R1)` -- reducer.
+// State lives in the batcher's OWN arena (never ctx.arena) and survives requests.
+// ---------------------------------------------------------------------------
+table batch[1] {
+    cap: i64
+    cnt: i64
+    own_arena: i64
+    pages: i64
+}
+
+fn batcher_init(cap: i64) -> i64 {
+    batch.cap[0] = cap
+    batch.cnt[0] = 0
+    batch.pages[0] = 0
+    batch.own_arena[0] = arena.new(cap * 64)
+    if batch.own_arena[0] == 0 { return 1 }
+    return 0
+}
+
+fn batcher_call(ctx: i64, doc: i64, out: i64) -> i64 {
+    if batch.cnt[0] >= batch.cap[0] { return out_set(out, DROPPED, 202) }
+    slot = arena.alloc_local(batch.own_arena[0], 16)
+    if slot == 0 { return out_set(out, DROPPED, 507) }
+    _ = __mem_st64(slot, docs.id[doc])
+    _ = __mem_st64(slot + 8, docs.body_len[doc])
+    batch.cnt[0] = batch.cnt[0] + 1
+    if batch.cnt[0] < batch.cap[0] { return out_set(out, BUFFERED, batch.cnt[0]) }
+    n = batch.cnt[0]
+    batch.cnt[0] = 0
+    batch.pages[0] = batch.pages[0] + 1
+    return out_set(out, OK, n)
+}
+
+fn batcher_deinit() -> i64 {
+    if batch.own_arena[0] != 0 {
+        _ = arena.destroy(batch.own_arena[0])
+        batch.own_arena[0] = 0
+    }
+    return 0
+}
+
+// ---------------------------------------------------------------------------
+// Boundary guard -- the only clock read in the pipeline. R1 = one token per 1e9 ns.
+// `now_ns` is passed in so the demo is deterministic; a real build passes
+// time.monotonic_ns() and nothing else changes.
+// ---------------------------------------------------------------------------
+table bucket[1] {
+    tokens: i64
+    last_ns: i64
+    window_ns: i64
+}
+
+fn bucket_init(r: i64) -> i64 {
+    bucket.tokens[0] = 1
+    bucket.last_ns[0] = 0
+    bucket.window_ns[0] = 1000000000
+    if r == R10 { bucket.window_ns[0] = 100000000 }
+    if r == R100 { bucket.window_ns[0] = 10000000 }
+    if r == R1K { bucket.window_ns[0] = 1000000 }
+    if r == R10K { bucket.window_ns[0] = 100000 }
+    return 0
+}
+
+fn rate_allow(now_ns: i64) -> i64 {
+    # capacity-1 bucket: the token is refilled once per window and spent by the same call,
+    # so "one render per R1 window" holds even when two requests land in the same window.
+    if bucket.last_ns[0] == 0 {
+        bucket.last_ns[0] = now_ns
+        bucket.tokens[0] = 0
+        return 1
+    }
+    if now_ns - bucket.last_ns[0] >= bucket.window_ns[0] {
+        bucket.last_ns[0] = now_ns
+        bucket.tokens[0] = 0
+        return 1
+    }
+    bucket.tokens[0] = 0
+    return 0
+}
+
+// ---------------------------------------------------------------------------
+// Block 3 (sink, slow): render -- `@rate(in: R1)`. This is the E8020 counter-example.
+// ---------------------------------------------------------------------------
+fn render_pdf(ctx: i64, count: i64, now_ns: i64, out: i64) -> i64 {
+    if rate_allow(now_ns) == 0 { return out_set(out, DROPPED, 429) }
+    return out_set(out, OK, count)
+}
+
+// ---------------------------------------------------------------------------
+// app lifecycle: init in declaration order, deinit LIFO (201 = batcher failed).
+// ---------------------------------------------------------------------------
+fn app_start() -> i64 {
+    _ = bucket_init(R1)
+    if batcher_init(4) != 0 { return 201 }
+    return 0
+}
+
+fn app_stop() -> i64 {
+    _ = batcher_deinit()
+    return 0
+}
+
+// `http |> validate_doc |> batcher` desugars to batcher_call(ctx, validate_doc(ctx, d, out), out)
+// -- the whole "pipeline" below is one plain nested call, no scheduler, no queue.
+fn pipe_validate_batch(ctx: i64, doc: i64, out: i64) -> i64 {
+    t = validate_doc(ctx, doc, out)
+    if t != OK { return t }
+    return batcher_call(ctx, out_t.val[out], out)
+}
+
+fn main() -> i64 {
+    if app_start() != 0 { return 1 }
+
+    # E8020: what the compiler rejects / accepts, here as values
+    bad = wire_ok(R100, R1)                     # R100 |> render(R1)  -> 0 (rejected)
+    fixed = wire_ok(R1, R1)                     # insert batcher       -> 1
+    pooled = wire_ok(R100, merge_class(R1, 100)) # pool(100, @shared)   -> 1
+
+    ar = arena.new(65536)
+    if ar == 0 { return 2 }
+    ctx_t.arena[0] = ar
+    ctx_t.trace_id[0] = 1001
+    ctx_t.deadline_ns[0] = 0
+
+    docs.id[0] = 0; docs.body_len[0] = 64
+    docs.id[1] = 1; docs.body_len[1] = 65
+    docs.id[2] = 2; docs.body_len[2] = 66
+    docs.id[3] = 3; docs.body_len[3] = 67
+    docs.id[4] = 4; docs.body_len[4] = 68
+    docs.id[5] = 5; docs.body_len[5] = 69
+    docs.id[6] = 6; docs.body_len[6] = 70
+    docs.id[7] = 7; docs.body_len[7] = 71
+
+    batches = 0
+    rendered = 0
+    buffered = 0
+    dropped = 0
+    rejected = 0
+    now_ns = 5000000000
+    i = 0
+    loop i < 8 {
+        scope ar {
+            tag = pipe_validate_batch(0, i, 0)
+            if tag == OK {
+                batches = batches + 1
+                now_ns = now_ns + 1000000000
+                r = render_pdf(0, out_t.val[0], now_ns, 1)
+                if r == OK {
+                    rendered = rendered + 1
+                } else {
+                    rejected = rejected + 1
+                }
+            } else if tag == BUFFERED {
+                buffered = buffered + 1
+            } else {
+                dropped = dropped + 1
+            }
+        }
+        i = i + 1
+    }
+    # one extra render inside the same R1 window: the guard must say no (429), no queue grows
+    r2 = render_pdf(0, 1, now_ns, 1)
+    if r2 == DROPPED { rejected = rejected + 1 }
+
+    _ = app_stop()
+    _ = arena.destroy(ar)
+
+    print("level8 batches={batches} rendered={rendered} buffered={buffered} dropped={dropped} rejected={rejected} wire={bad} fixed={fixed} pool={pooled} class={class_name(R100)}")
+    if bad != 0 { return 3 }
+    if fixed != 1 or pooled != 1 { return 4 }
+    if batches != 2 { return 5 }
+    if rendered != 2 { return 6 }
+    if buffered != 6 { return 7 }
+    if dropped != 0 { return 8 }
+    if rejected != 1 { return 9 }
+    return 0
+}
+
+exit(main())

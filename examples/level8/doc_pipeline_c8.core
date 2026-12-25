@@ -1,0 +1,152 @@
+//! Core 8 superblock pipeline in Core 8 syntax (`block`, `@rate`, `|>`, Outcome tri-state),
+//! compiled by the `core8-superblocks` branch of `stratac`.
+//!
+//! Compare with `doc_pipeline.core`, which expresses the same semantics in Core 5 syntax with
+//! `fn`s, explicit slot tables and hand-written tag checks. Here:
+//!   * `block validate_doc(doc: i64) -> Outcome[i64]` is a block; `@rate` is mandatory (E8024),
+//!   * `i |> validate_doc |> batcher |> render_pdf` is one nested call chain with the Outcome
+//!     tag propagated between stages, so Buffered/Dropped stop the chain (no queue, no executor),
+//!   * the wiring is checked at compile time: `@rate(in: R100, out: R100)` into a block declared
+//!     `@rate(in: R1, ...)` is E8020 and does not build.
+//!
+//! Wiring (checked, not documented):
+//!   request (R100) -> validate_doc (R100) -> batcher (R100 -> R1) -> render_pdf (R1)
+//!   fan-in: 100 callers of render_pdf need R100, which is what the batcher's input class is.
+//!
+//! v0 scope: `a |> f` passes the piped value as the block's only argument, so `Ctx` does not
+//! travel in the signature yet -- it lives in `ctx_*` state below, and the boundary clock is a
+//! parameter to the driver, not a syscall inside a block.
+//!
+//! Run: ./build/strata run examples/level8/doc_pipeline_c8.core
+//! Expected: level8c8 batches=2 rendered=2 buffered=6 dropped=1 limited=1 calls=9
+@core(5)
+
+// ---------------------------------------------------------------------------
+// State: request-independent, owned by the pipeline (never by the caller's scope).
+// ---------------------------------------------------------------------------
+var clock_ns: i64        // boundary clock, advanced by the driver (no syscall inside a block)
+var batcher_pending: i64
+var batcher_batches: i64
+var render_last_ns: i64
+var batcher_cap: i64
+var window_ns: i64
+
+table docs[16] {
+    size: i64
+}
+var validated: i64
+
+// R1 = one render per 1e9 ns window; every class drops one order of magnitude.
+const R1_NS = 1000000000
+
+fn bucket_init() {
+    clock_ns = 0
+    render_last_ns = 0
+    window_ns = R1_NS
+}
+
+fn render_allow() -> i64 {
+    if render_last_ns == 0 {
+        render_last_ns = clock_ns
+        return 1
+    }
+    if clock_ns - render_last_ns >= window_ns {
+        render_last_ns = clock_ns
+        return 1
+    }
+    return 0
+}
+
+// ---------------------------------------------------------------------------
+// Blocks. `@rate` is the declared class of the input and of the output.
+// ---------------------------------------------------------------------------
+@rate(in: R100, out: R100)
+block validate_doc(doc: i64) -> Outcome[i64] {
+    if doc >= 16 { return Dropped(400) }
+    if docs.size[doc] == 0 { return Dropped(400) }
+    if docs.size[doc] > 4096 { return Dropped(413) }
+    validated = validated + 1
+    return Ok(doc)
+}
+
+@rate(in: R100, out: R1)
+block batcher(doc: i64) -> Outcome[i64] {
+    if batcher_pending >= batcher_cap { return Dropped(507) }
+    batcher_pending = batcher_pending + 1
+    if batcher_pending < batcher_cap { return Buffered(batcher_pending) }
+    n = batcher_pending
+    batcher_pending = 0
+    batcher_batches = batcher_batches + 1
+    return Ok(n)
+}
+
+@rate(in: R1, out: R1)
+block render_pdf(count: i64) -> Outcome[i64] {
+    if render_allow() == 0 { return Dropped(429) }
+    return Ok(count)
+}
+
+// ---------------------------------------------------------------------------
+// Driver: the boundary owns the clock and the decision table for each Outcome.
+// ---------------------------------------------------------------------------
+fn main() -> i64 {
+    bucket_init()
+    batcher_cap = 4
+    batcher_pending = 0
+    batcher_batches = 0
+    validated = 0
+
+    i = 0
+    loop i < 9 {
+        docs.size[i] = 64
+        i = i + 1
+    }
+    docs.size[8] = 5000          // oversized -> Dropped(413) at validation
+
+    batches = 0
+    rendered = 0
+    buffered = 0
+    dropped = 0
+    limited = 0
+    calls = 0
+    i = 0
+    loop i < 9 {
+        clock_ns = clock_ns + R1_NS
+        calls = calls + 1
+        r = i |> validate_doc |> batcher |> render_pdf
+        match r {
+            Ok(n) {
+                batches = batches + 1
+                rendered = rendered + n - n + 1
+            }
+            Buffered(d) { buffered = buffered + 1 }
+            Dropped(e) {
+                if e == 429 { limited = limited + 1 } else { dropped = dropped + 1 }
+            }
+        }
+        i = i + 1
+    }
+
+    # one more render inside the *same* R1 window as the last one: the guard refuses (429)
+    # instead of queueing, and the refusal is a decision the boundary can answer with.
+    clock_ns = render_last_ns
+    extra = render_pdf(1)
+    match extra {
+        Ok(n) { rendered = rendered + 1 }
+        Buffered(d) { buffered = buffered + 1 }
+        Dropped(e) {
+            if e == 429 { limited = limited + 1 } else { dropped = dropped + 1 }
+        }
+    }
+
+    print("level8c8 batches={batches} rendered={rendered} buffered={buffered} dropped={dropped} limited={limited} calls={calls}")
+    if validated != 8 { return 2 }
+    if batcher_batches != 2 { return 3 }
+    if rendered != 2 { return 4 }
+    if buffered != 6 { return 5 }
+    if dropped != 1 { return 6 }
+    if limited != 1 { return 7 }
+    return 0
+}
+
+exit(main())

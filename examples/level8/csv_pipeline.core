@@ -1,0 +1,285 @@
+//! Core 8 pipeline: file-select popup -> read -> CSV parse -> filter -> save.
+//!
+//! Five blocks, real file I/O, and one block with three inputs (the filter takes the piped rows
+//! plus its bounds: `... |> filter_rows(lo, hi) |> ...`), and the three reasons the tri-state is not `Result`:
+//!   * the popup is *asynchronous*: while the dialog is open it answers `Buffered(0)`, so the chain
+//!     stops *without* being an error, and the caller resumes it at stage 2 when the user picks;
+//!   * a cancel (`Dropped(499)`) and a missing file (`Dropped(404)`) must be answerable at the
+//!     boundary, not unwound as exceptions;
+//!   * "nothing matched the filter" (`Dropped(204)`) is a decision, not a fault.
+//!
+//! Wiring, checked by the compiler (E8020), not by comment:
+//!   file_select (R1 -> R1) -> read_file (R1 -> R10) -> parse_csv (R10 -> R10)
+//!                          -> filter_rows (R10 -> R1) -> save_file (R1 -> R1)
+//! `filter_rows` MUST declare `out: R1`: it is the reducer that collapses 10 000 rows into one file.
+//! Declare it `out: R10` and the build fails at `|> save_file` with E8020.
+//!
+//! v0 note: `a |> f` passes one value, so the stages talk through a job handle (i64) plus module
+//! state (SoA tables + static buffers, zero heap). That is the shape `strata-c8` would lower
+//! `Ctx`/`Out` to anyway.
+//!
+//! Run: ./build/strata run examples/level8/csv_pipeline.core
+//! Expected: csv8 popup=buffered resumed=ok saved=2 cancelled=499 verify=1
+@core(5)
+
+// ---------------------------------------------------------------------------
+// Boundary state: the "dialog" and the paths. In the app these come from vfs + the UI.
+// ---------------------------------------------------------------------------
+var pick_state: i64        // 0 = dialog open, 1 = picked, -1 = cancelled
+
+// ---------------------------------------------------------------------------
+// Static scratch (zero heap): the file, the parsed rows (SoA), the filtered CSV, the names.
+// ---------------------------------------------------------------------------
+buf csv_buf[4096]
+var csv_len: i64
+table rows[128] {
+    name_off: i64
+    name_len: i64
+    amount: i64
+}
+var row_cnt: i64
+buf names[2048]
+var names_len: i64
+buf out_buf[4096]
+var out_len: i64
+var kept: i64
+
+// ---------------------------------------------------------------------------
+// 1. Popup: UI boundary. @rate(in: R1) -- a human picks at most once a second.
+// ---------------------------------------------------------------------------
+@rate(in: R1, out: R1)
+block file_select(job: i64) -> Outcome[i64] {
+    if pick_state == 0 { return Buffered(0) }      // dialog still open: nowhere to go yet
+    if pick_state < 0 { return Dropped(499) }      // user pressed Esc
+    csv_len = 0
+    row_cnt = 0
+    return Ok(job)
+}
+
+// ---------------------------------------------------------------------------
+// 2. Reader: R1 -> R10 (one pick yields many lines downstream).
+// ---------------------------------------------------------------------------
+@rate(in: R1, out: R10)
+block read_file(job: i64) -> Outcome[i64] {
+    fd = file_open("/tmp/strata_c8_in.csv", "r")
+    if fd < 0 { return Dropped(404) }
+    n = file_read(fd, csv_buf, 4096)
+    file_close(fd)
+    if n < 0 { return Dropped(500) }
+    if n == 0 { return Dropped(204) }              // empty file: nothing to work on
+    csv_len = n
+    return Ok(job)
+}
+
+// ---------------------------------------------------------------------------
+// 3. Parser: <name>,<amount> per line, line 0 is a header. Malformed -> Dropped(422).
+// ---------------------------------------------------------------------------
+@rate(in: R10, out: R10)
+block parse_csv(job: i64) -> Outcome[i64] {
+    row_cnt = 0
+    names_len = 0
+    i = 0
+    line = 0
+    loop i < csv_len {
+        off = names_len
+        loop i < csv_len and csv_buf[i] != 44 and csv_buf[i] != 10 {
+            names[names_len] = csv_buf[i]
+            names_len = names_len + 1
+            i = i + 1
+        }
+        if i >= csv_len or csv_buf[i] == 10 {      // a line without a comma is malformed
+            return Dropped(422)
+        }
+        i = i + 1                                  // skip ','
+        amt = 0
+        ndig = 0
+        loop i < csv_len and csv_buf[i] != 10 {
+            ch = csv_buf[i]
+            if ch >= 48 and ch <= 57 {
+                amt = amt * 10 + (ch - 48)
+                ndig = ndig + 1
+            }
+            i = i + 1
+        }
+        if i < csv_len { i = i + 1 }               // skip '\n'
+        if line > 0 {
+            if ndig == 0 { return Dropped(422) }
+            nlen = names_len - off
+            rows.name_off[row_cnt] = off
+            rows.name_len[row_cnt] = nlen
+            rows.amount[row_cnt] = amt
+            row_cnt = row_cnt + 1
+            names[names_len] = 10
+            names_len = names_len + 1
+        } else {
+            names_len = off                        // drop the header name again
+        }
+        line = line + 1
+    }
+    if row_cnt == 0 { return Dropped(204) }
+    return Ok(job)
+}
+
+// ---------------------------------------------------------------------------
+// 4. Filter: the reducer. R10 -> R1: 10 000 rows collapse into one file.
+// ---------------------------------------------------------------------------
+@rate(in: R10, out: R1)
+block filter_rows(job: i64, min_amt: i64, max_amt: i64) -> Outcome[i64] {
+    out_len = 0
+    kept = 0
+    out_buf[out_len] = 110; out_len = out_len + 1     // "name,amount\n"
+    out_buf[out_len] = 97; out_len = out_len + 1
+    out_buf[out_len] = 109; out_len = out_len + 1
+    out_buf[out_len] = 101; out_len = out_len + 1
+    out_buf[out_len] = 44; out_len = out_len + 1
+    out_buf[out_len] = 97; out_len = out_len + 1
+    out_buf[out_len] = 109; out_len = out_len + 1
+    out_buf[out_len] = 111; out_len = out_len + 1
+    out_buf[out_len] = 117; out_len = out_len + 1
+    out_buf[out_len] = 110; out_len = out_len + 1
+    out_buf[out_len] = 116; out_len = out_len + 1
+    out_buf[out_len] = 10; out_len = out_len + 1
+    k = 0
+    loop k < row_cnt {
+        if rows.amount[k] >= min_amt and rows.amount[k] <= max_amt {
+            j = 0
+            nlen = rows.name_len[k]
+            off = rows.name_off[k]
+            loop j < nlen {
+                out_buf[out_len] = names[off + j]
+                out_len = out_len + 1
+                j = j + 1
+            }
+            out_buf[out_len] = 44
+            out_len = out_len + 1
+            out_len = emit_u64(rows.amount[k])
+            out_buf[out_len] = 10
+            out_len = out_len + 1
+            kept = kept + 1
+        }
+        k = k + 1
+    }
+    if kept == 0 { return Dropped(204) }               // policy: nothing matched -> save nothing
+    return Ok(kept)
+}
+
+// Append `v` as decimal digits at out_buf[out_len]; returns the new length.
+fn emit_u64(v: i64) -> i64 {
+    if v == 0 {
+        out_buf[out_len] = 48
+        return out_len + 1
+    }
+    start = out_len
+    loop v > 0 {
+        out_buf[out_len] = 48 + (v % 10)
+        out_len = out_len + 1
+        v = v / 10
+    }
+    a = start
+    b = out_len - 1
+    loop a < b {
+        t = out_buf[a]
+        out_buf[a] = out_buf[b]
+        out_buf[b] = t
+        a = a + 1
+        b = b - 1
+    }
+    return out_len
+}
+
+// ---------------------------------------------------------------------------
+// 5. Save: R1 -> R1, the second boundary (disk). Dropped(507) = cannot write.
+// ---------------------------------------------------------------------------
+@rate(in: R1, out: R1)
+block save_file(count: i64) -> Outcome[i64] {
+    fd = file_open("/tmp/strata_c8_out.csv", "w")
+    if fd < 0 { return Dropped(507) }
+    _ = file_write_buf(fd, out_buf, out_len)
+    file_close(fd)
+    return Ok(count)
+}
+
+// ---------------------------------------------------------------------------
+// Driver: the boundary decides what Buffered / Dropped mean, and resumes after a Buffered.
+// ---------------------------------------------------------------------------
+fn run_full(job: i64, lo: i64, hi: i64) -> i64 {
+    # `a |> f(x, y)` binds the piped value to parameter 1: f(a, x, y).
+    return job |> file_select |> read_file |> parse_csv |> filter_rows(lo, hi) |> save_file
+}
+
+fn run_from_reader(job: i64, lo: i64, hi: i64) -> i64 {
+    # What the UI does when the dialog finally answers: resume at stage 2, not from the popup.
+    return job |> read_file |> parse_csv |> filter_rows(lo, hi) |> save_file
+}
+
+fn main() -> i64 {
+    lo = 30
+    hi = 99
+
+    # fixture: name,amount (header + 4 rows, two of them >= 30)
+    fd = file_open("/tmp/strata_c8_in.csv", "w")
+    if fd < 0 { return 1 }
+    file_write(fd, "name,amount\n")
+    file_write(fd, "alpha,10\n")
+    file_write(fd, "beta,42\n")
+    file_write(fd, "gamma,7\n")
+    file_write(fd, "delta,35\n")
+    file_close(fd)
+
+    popup = 0
+    resumed = 0
+    saved = 0
+    cancelled = 0
+
+    # 1. dialog open -> Buffered, and NOTHING downstream runs (no read, no parse, no write)
+    pick_state = 0
+    r1 = run_full(1, lo, hi)
+    match r1 {
+        Ok(n) { saved = n }
+        Buffered(d) { popup = 1 }
+        Dropped(e) { cancelled = e }
+    }
+
+    # 2. user picked -> resume at the reader
+    pick_state = 1
+    r2 = run_from_reader(1, lo, hi)
+    match r2 {
+        Ok(n) { saved = n; resumed = 1 }
+        Buffered(d) { popup = 2 }
+        Dropped(e) { cancelled = e }
+    }
+
+    # 3. user cancelled -> Dropped(499), still nothing written
+    pick_state = -1
+    r3 = run_full(1, lo, hi)
+    match r3 {
+        Ok(n) { saved = n }
+        Buffered(d) { popup = 3 }
+        Dropped(e) { cancelled = e }
+    }
+
+    # boundary check: read the saved file back and compare with what the filter should produce
+    ok = 0
+    fd2 = file_open("/tmp/strata_c8_out.csv", "r")
+    if fd2 >= 0 {
+        n = file_read(fd2, out_buf, 4096)
+        file_close(fd2)
+        want = "name,amount\nbeta,42\ndelta,35\n"
+        if n == want.len { ok = bytes_eq(want) }
+    }
+
+    print("csv8 popup={popup} resumed={resumed} saved={saved} cancelled={cancelled} verify={ok}")
+    if popup != 1 or resumed != 1 or saved != 2 or cancelled != 499 or ok != 1 { return 2 }
+    return 0
+}
+
+fn bytes_eq(want: []u8) -> i64 {
+    i = 0
+    loop i < want.len {
+        if out_buf[i] != want[i] { return 0 }
+        i = i + 1
+    }
+    return 1
+}
+
+exit(main())
