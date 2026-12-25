@@ -155,3 +155,40 @@ fn read_all(path: []u8, dst: i64, cap: i64) -> i64 {
     file_close(fd)
     return got
 }
+
+/// Kopiuje plik `src` do `dst` w jądrze (`copy_file_range`, syscall 326) blokami po `chunk`,
+/// z fallbackiem na `copy_file` przy `EOPNOTSUPP`/`ENOSYS`/`EXDEV`/`EINVAL` (starsze jądra,
+/// inne systemy plików, montowania). Zwraca skopiowane bajty albo -1.
+///
+/// Różnica wobec `copy_file`: tam dane przechodzą przez przestrzeń użytkownika (read+write),
+/// tu zostają w jądrze — dla dużych plików to brak podwójnego kopiowania i mniej pracy CPU.
+@target(linux) @no_alloc
+fn copy_fast(src: []u8, dst: []u8) -> i64 {
+    in_fd = sys.open(_file_cstr(src), 0, 0)
+    if in_fd < 0 { return -1 }
+    out_fd = sys.open(_file_cstr(dst), 577, 420)
+    if out_fd < 0 {
+        sys.close(in_fd)
+        return -1
+    }
+    total = 0
+    moved_in_kernel = 1
+    loop 1 == 1 {
+        n = sys.copy_file_range(in_fd, 0, out_fd, 0, 1048576, 0)
+        if n < 0 {
+            if n == -95 or n == -38 or n == -18 or n == -22 {
+                moved_in_kernel = 0
+            }
+            break
+        }
+        if n == 0 { break }
+        total = total + n
+    }
+    sys.close(in_fd)
+    sys.close(out_fd)
+    if moved_in_kernel == 0 {
+        return copy_file(src, dst)
+    }
+    if total == 0 { return copy_file(src, dst) }
+    return total
+}

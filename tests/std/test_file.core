@@ -2,6 +2,7 @@
 
 import std.file
 import std.sys
+import std.mem
 
 buf _fl_rb[128]
 
@@ -39,6 +40,24 @@ test "file write_text, append_text, write_exec, copy_file, can_read, read_all, a
     assert(file.unlink(p2) == 0)
     assert(file.unlink(px) == 0)
     assert(file.exists(p1) == 0)
+}
+
+@tag("std")
+test "file.copy_fast: kopiowanie w jądrze (copy_file_range)" {
+    buf p1[32]
+    buf p2[32]
+    mem.cstr_copy_to(p1, "/tmp/strata_copyfast_src.txt")
+    mem.cstr_copy_to(p2, "/tmp/strata_copyfast_dst.txt")
+    assert(file.write_text(p1[0..27], "kernel copy") > 0)
+    n = file.copy_fast(p1[0..27], p2[0..27])
+    assert(n == 11)
+    assert(file.exists(p2[0..27]) == 1)
+    buf got[32]
+    k = file.read_cstr(sys.slice_ptr(p2[0..27]), sys.slice_ptr(got[0..32]), 32)
+    assert(k == 11)
+    assert(mem.eq(got[0..11], "kernel copy") == 1)
+    assert(file.unlink(p1[0..27]) == 0)
+    assert(file.unlink(p2[0..27]) == 0)
 }
 
 exit(0)

@@ -4,6 +4,8 @@
 //! pisać `f(b[0..N])` albo `f(sys.slice_ptr(b[0..N]))`. Teraz cały bufor jest argumentem
 //! `(ptr, len = rozmiar buf)`.
 
+import std.mem
+
 @tag("lang")
 test "buf jako argument []u8: suma trzech bajtów" {
     buf b[4]
@@ -42,3 +44,66 @@ test "const [..] w .rodata nadal działa jako []u8 (bez zmian)" {
 fn sum3(s: []u8) -> i64 { return s[0] + s[1] + s[2] }
 fn slice_len(s: []u8) -> i64 { return s.len }
 fn first_byte(s: []u8) -> i64 { return s[0] }
+
+// ---- regresja: nazwa `buf` jest lokalna dla funkcji i dla bloku testu -------------------------
+// Przed v0.9.9 `find_buf_idx` brało pierwsze wystąpienie nazwy w pliku, więc druga funkcja
+// dostawała slot i rozmiar pierwszej — ciche pisanie po cudzej ramce.
+
+@tag("lang")
+test "buf o tej samej nazwie w dwóch funkcjach: różne rozmiary" {
+    assert(fill2(1) == 2)
+    assert(fill8(2) == 8)
+    assert(fill2(1) == 2)
+}
+
+@tag("lang")
+test "buf z[8] w tym teście nie dziedziczy z[2] z innego testu" {
+    buf z[8]
+    assert(mem.fill(z, 3) == 8)
+    assert(z[7] == 3)
+}
+
+fn fill2(v: i64) -> i64 {
+    buf t[2]
+    return mem.fill(t, v)
+}
+fn fill8(v: i64) -> i64 {
+    buf t[8]
+    return mem.fill(t, v)
+}
+
+// ---- `var a: [N]i64` (v0.9.11): lokalna tablica elementów 64-bitowych -------------------------
+
+@tag("lang")
+test "var a: [4]i64: zapis, odczyt, .len" {
+    var a: [4]i64
+    a[0] = 10
+    a[3] = 40
+    assert(a[0] == 10)
+    assert(a[3] == 40)
+    assert(a.len == 4)
+    assert(a[1] == 0)
+}
+
+@tag("lang")
+test "var a: [N]i64: indeks dynamiczny i pętla" {
+    var a: [8]i64
+    for i in 0..8 { a[i] = i * 3 }
+    s = 0
+    for i in 0..8 { s = s + a[i] }
+    assert(s == 84)
+    k = 5
+    assert(a[k] == 15)
+    a[k] = 99
+    assert(a[5] == 99)
+}
+
+@tag("lang")
+test "var a: [64]i64: elementy nie są bajtami (a[1] != a[0] >> 8)" {
+    var big: [64]i64
+    for i in 0..64 { big[i] = i }
+    t = 0
+    for i in 0..64 { t = t + big[i] }
+    assert(t == 2016)
+    assert(big[7] == 7)
+}

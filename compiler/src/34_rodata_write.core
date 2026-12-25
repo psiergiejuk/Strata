@@ -1,0 +1,244 @@
+# --- .rodata write diagnostic (E8030) ---
+#
+# `buf`/`const [..]`/literał łańcuchowy żyją w .rodata (mapowanie RX). Jeśli funkcja, która
+# przez parametr `[]u8` PISZE, dostanie taki argument, program padnie na SIGSEGV przy pierwszym
+# zapisie — bez komunikatu, bez linii, bez szansy na diagnozę. Ten przebieg zamienia to na błąd
+# kompilacji w miejscu wywołania.
+#
+# Zasięg, świadomie ograniczony (żadnych obietnic poza tym, co zmierzone):
+#   * tylko funkcje z TEGO pliku (moduły kompilują się osobno, więc cudze `fns` tu nie ma),
+#   * tylko wywołania proste `nazwa(...)`, nie `mod.nazwa(...)`,
+#   * argument musi być pojedynczym tokenem: literał (kind 3) albo nazwa `const [..]`;
+#     `"abc"[0..2]`, `p.ptr` i wyrażenia pośrednie nie są łapane (fałszywy negatyw, nie dodatni).
+
+# Czy ciało [ts, te] pisze przez parametr (ns, nl): wzorzec `name [ ... ] =`, także `+=` itd.
+fn rw_body_writes(ts: i64, te: i64, ns: i64, nl: i64) -> i64 {
+    i = ts
+    loop i + 1 < te {
+        if tok.kind[i] == 1 and tok.kind[i + 1] == 30 and spans_eq(tok.start[i], tok.length[i], ns, nl) == 1 {
+            j = i + 2
+            dep = 1
+            loop j < te and dep > 0 {
+                if tok.kind[j] == 30 { dep += 1 }
+                if tok.kind[j] == 31 { dep -= 1 }
+                j += 1
+            }
+            if j + 1 < te {
+                if tok.kind[j] == 6 { return 1 }
+                if tok.kind[j] >= 7 and tok.kind[j] <= 10 and tok.kind[j + 1] == 6 { return 1 }
+            }
+        }
+        i += 1
+    }
+    return 0
+}
+
+# Zbiera (fn_id, indeks parametru) dla każdego parametru `[]u8`, przez który ciało pisze.
+fn rw_scan_fn(fid: i64) {
+    ts = fns.tok_start[fid]
+    te = fns.tok_end[fid]
+    if te <= ts { return }
+    if te > g_tok_cnt { te = g_tok_cnt }
+    # x86 kładzie w tok_start `fn`, arm64 — pierwszy parametr; szukamy więc `(` listy parametrów.
+    po = ts
+    loop po < te and tok.kind[po] != 4 { po += 1 }
+    if po >= te { return }
+    pidx = 0
+    i = po + 1
+    loop i + 2 < te and tok.kind[i] != 5 {
+        if tok.kind[i] == 15 {
+            pidx += 1
+            i += 1
+            continue
+        }
+        if tok.kind[i] == 1 and tok.kind[i + 1] == 16 {
+            ns = tok.start[i]
+            nl = tok.length[i]
+            t = i + 2
+            if tok.kind[t] == 30 and tok.kind[t + 1] == 31 and tok.kind[t + 2] == 1 and tok_is(tok.start[t + 2], tok.length[t + 2], "u8") == 1 {
+                if rw_fn_written_param(fid, pidx) == 0 and g_rw_cnt < 256 {
+                    if rw_body_writes(ts, te, ns, nl) == 1 or rw_body_forwards(ts, te, ns, nl) == 1 {
+                        rw_prm.fn_id[g_rw_cnt] = fid
+                        rw_prm.p_idx[g_rw_cnt] = pidx
+                        g_rw_cnt += 1
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+# Czy ciało [ts, te] przekazuje parametr (ns, nl) do parametru, który callee pisze — czyli czy
+# pisze "przez" wrapper (`fn fwd(s: []u8) { return wr(s) }`). Bez tego `fwd("abc")` nadal SIGSEGV.
+fn rw_body_forwards(ts: i64, te: i64, ns: i64, nl: i64) -> i64 {
+    i = ts
+    loop i + 1 < te {
+        if tok.kind[i] == 1 and tok.kind[i + 1] == 4 and (i == 0 or tok.kind[i - 1] != 29) {
+            tgt = find_fn_idx_exact(0, tok.start[i], tok.length[i])
+            if tgt >= 0 {
+                astart = i + 2
+                pidx = 0
+                dep = 0
+                a = astart
+                done = 0
+                loop a < te and done == 0 {
+                    kd = tok.kind[a]
+                    if (kd == 5 or kd == 15) and dep == 0 {
+                        if a == astart + 1 and spans_eq(tok.start[astart], tok.length[astart], ns, nl) == 1 {
+                            if rw_fn_written_param(tgt, pidx) == 1 { return 1 }
+                        }
+                        pidx += 1
+                        astart = a + 1
+                        if kd == 5 { done = 1 }
+                    } else if kd == 4 or kd == 30 or kd == 13 {
+                        dep += 1
+                    } else if kd == 5 or kd == 31 or kd == 14 {
+                        dep -= 1
+                    }
+                    a += 1
+                }
+            }
+        }
+        i += 1
+    }
+    return 0
+}
+
+# Czy argument [a, b) jest wartością z .rodata: literał albo nazwa `const [..]`.
+fn rw_arg_rodata(a: i64, b: i64) -> i64 {
+    if b != a + 1 { return 0 }
+    if tok.kind[a] == 3 { return 1 }
+    if tok.kind[a] == 1 and find_carr_idx(tok.start[a], tok.length[a]) >= 0 { return 1 }
+    return 0
+}
+
+fn rw_fn_written_param(fid: i64, pidx: i64) -> i64 {
+    k = 0
+    loop k < g_rw_cnt {
+        if rw_prm.fn_id[k] == fid and rw_prm.p_idx[k] == pidx { return 1 }
+        k += 1
+    }
+    return 0
+}
+
+fn rw_emit_at(src_pos: i64) {
+    if g_tok_cnt > 0 {
+        diag_compute_loc(src_pos)
+        diag_emit_at_loc()
+    }
+}
+
+fn rw_diag(tidx: i64, fn_s: i64, fn_l: i64) {
+    dm_clear()
+    dh_clear()
+    dc_set("E8030")
+    dm_str("argument to '")
+    dm_span(fn_s, fn_l)
+    dm_str("' is read-only .rodata, but that parameter is written by the callee")
+    dh_str("pass a mutable `buf` (or a `var a: [N]u8`), not a string literal or a `const [..]`")
+    diag_emit_cur(tidx)
+}
+
+# Wołane z interpolacji `"{f(...)}"` PRZED wyrzuceniem tokenów: zapisuje (nazwa, argument)
+# dla wywołań prostych, żeby przebieg końcowy mógł je sprawdzić.
+fn rw_note_interp_calls(ts: i64, te: i64) {
+    i = ts
+    loop i + 1 < te {
+        if tok.kind[i] == 1 and tok.kind[i + 1] == 4 and (i == 0 or tok.kind[i - 1] != 29) {
+            astart = i + 2
+            pidx = 0
+            dep = 0
+            a = astart
+            done = 0
+            loop a < te and done == 0 {
+                kd = tok.kind[a]
+                if (kd == 5 or kd == 15) and dep == 0 {
+                    if a == astart + 1 and g_rw_call_cnt < 128 {
+                        if tok.kind[astart] == 3 or (tok.kind[astart] == 1 and find_carr_idx(tok.start[astart], tok.length[astart]) >= 0) {
+                            rw_calls.name_s[g_rw_call_cnt] = tok.start[i]
+                            rw_calls.name_l[g_rw_call_cnt] = tok.length[i]
+                            rw_calls.arg_s[g_rw_call_cnt] = tok.start[astart]
+                            rw_calls.arg_l[g_rw_call_cnt] = tok.length[astart]
+                            rw_calls.p_idx[g_rw_call_cnt] = pidx
+                            g_rw_call_cnt += 1
+                        }
+                    }
+                    pidx += 1
+                    astart = a + 1
+                    if kd == 5 { done = 1 }
+                } else if kd == 4 or kd == 30 or kd == 13 {
+                    dep += 1
+                } else if kd == 5 or kd == 31 or kd == 14 {
+                    dep -= 1
+                }
+                a += 1
+            }
+        }
+        i += 1
+    }
+}
+
+fn check_rodata_write_pass() {
+    g_rw_cnt = 0
+    # Fixpoint: `fwd(s)` jest zapisem tylko dlatego, że `wr` pisze — a `wr` może sam pisać przez
+    # kolejny wrapper. Cztery przebiegi pokrywają łańcuchy czterech poziomów; dalej nie idziemy.
+    it = 0
+    loop it < 4 {
+        prev = g_rw_cnt
+        for f in 0..g_fn_cnt { rw_scan_fn(f) }
+        if g_rw_cnt == prev { break }
+        it += 1
+    }
+    # Wywołania z interpolacji: tokeny już wyrzucone, ale (nazwa, argument) zapisane.
+    k = 0
+    loop k < g_rw_call_cnt {
+        fid2 = find_fn_idx_exact(0, rw_calls.name_s[k], rw_calls.name_l[k])
+        if fid2 >= 0 and rw_fn_written_param(fid2, rw_calls.p_idx[k]) == 1 {
+            dm_clear()
+            dh_clear()
+            dc_set("E8030")
+            dm_str("argument to '")
+            dm_span(rw_calls.name_s[k], rw_calls.name_l[k])
+            dm_str("' is read-only .rodata, but that parameter is written by the callee")
+            dh_str("pass a mutable `buf` (or a `var a: [N]u8`), not a string literal or a `const [..]`")
+            rw_emit_at(rw_calls.arg_s[k])
+        }
+        k += 1
+    }
+    if g_rw_cnt == 0 { return }
+    i = 0
+    loop i + 1 < g_tok_cnt {
+        if tok.kind[i] == 1 and tok.kind[i + 1] == 4 and (i == 0 or tok.kind[i - 1] != 29) {
+            fid = find_fn_idx_exact(0, tok.start[i], tok.length[i])
+            if fid >= 0 {
+                astart = i + 2
+                pidx = 0
+                dep = 0
+                a = astart
+                done = 0
+                loop a < g_tok_cnt and done == 0 {
+                    kd = tok.kind[a]
+                    if kd == 5 and dep == 0 {
+                        if rw_fn_written_param(fid, pidx) == 1 and rw_arg_rodata(astart, a) == 1 {
+                            rw_diag(astart, tok.start[i], tok.length[i])
+                        }
+                        done = 1
+                    } else if kd == 15 and dep == 0 {
+                        if rw_fn_written_param(fid, pidx) == 1 and rw_arg_rodata(astart, a) == 1 {
+                            rw_diag(astart, tok.start[i], tok.length[i])
+                        }
+                        pidx += 1
+                        astart = a + 1
+                    } else if kd == 4 or kd == 30 or kd == 13 {
+                        dep += 1
+                    } else if kd == 5 or kd == 31 or kd == 14 {
+                        dep -= 1
+                    }
+                    a += 1
+                }
+            }
+        }
+        i += 1
+    }
+}

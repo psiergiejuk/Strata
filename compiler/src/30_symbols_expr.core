@@ -112,8 +112,15 @@ fn find_sfield_offset(sid: i64, fs: i64, fl: i64) -> i64 {
 
 fn find_buf_idx(s: i64, l: i64) -> i64 {
     cnt = g_buf_cnt
+    # `buf` jest lokalny dla funkcji: dwie funkcje mogą mieć `buf tmp[8]` i `buf tmp[64]`.
+    # Wcześniej wygrywało pierwsze wystąpienie nazwy w pliku, więc druga funkcja dostawała
+    # slot i rozmiar pierwszej — ciche pisanie po cudzej ramce. Teraz szukamy najpierw
+    # deklaracji z bieżącej funkcji, a potem globalnych (fn_id == 0).
     for i in 0..cnt {
-        if spans_eq(bufs.start[i], bufs.length[i], s, l) == 1 { return i }
+        if bufs.fn_id[i] == g_buf_scope and spans_eq(bufs.start[i], bufs.length[i], s, l) == 1 { return i }
+    }
+    for i in 0..cnt {
+        if bufs.fn_id[i] == 0 and spans_eq(bufs.start[i], bufs.length[i], s, l) == 1 { return i }
     }
     return -1
 }
@@ -1748,6 +1755,12 @@ fn parse_primary() -> i64 {
         # Buffer base pointer (`buf.ptr`) or const byte array `.len` / `.ptr`
         if peek_kind() == 29 {
             b_idx = find_buf_idx(ns, nl)
+            if b_idx >= 0 and tok.kind[g_tok_i + 1] == 1 and bufs.elem[b_idx] == 8 and tok_is(tok.start[g_tok_i + 1], tok.length[g_tok_i + 1], "len") == 1 {
+                g_tok_i += 2
+                emit_hex("48B8")
+                emit_u64(bufs.count[b_idx])
+                return 0
+            }
             if b_idx >= 0 and tok.kind[g_tok_i + 1] == 1 and tok_is(tok.start[g_tok_i + 1], tok.length[g_tok_i + 1], "ptr") == 1 {
                 g_tok_i += 2
                 emit_hex("488D05")
@@ -1862,6 +1875,14 @@ fn parse_primary() -> i64 {
             parse_expr()
             eat(31)
             if bid >= 0 {
+                if bufs.elem[bid] == 8 {
+                    # `var a: [N]i64`: granica = liczba elementów, indeks * 8, odczyt 64-bitowy
+                    emit_bounds_check(bufs.count[bid])
+                    emit_hex("488D0D")
+                    add_rw_reloc(bufs.ro_off[bid])
+                    emit_hex("488B0948C1E0034801C1488B01")
+                    return 0
+                }
                 emit_bounds_check(bufs.size[bid])
                 # lea rcx, [rip + bro]; mov rcx, [rcx]; add rcx, rax; movzx rax, byte [rcx]
                 emit_hex("488D0D")

@@ -1,6 +1,8 @@
 //! Unit tests for std.arena
 
 import std.arena
+import std.mem
+import std.sys
 
 @mutate(100)
 fn _align8_ok(base: i64, p: i64) -> i64 {
@@ -61,6 +63,38 @@ test "arena.alloc_local non-atomic Core 6 bump, alignment, scope rewind, and OOM
     }
     assert(arena.used(a) == m)
     arena.destroy(a)
+}
+
+@tag("std")
+test "arena.grow: payload przeżywa, cap rośnie, alokacja działa" {
+    a = arena.new(64)
+    p = arena.alloc(a, 16)
+    mem.fill(slice_from_raw(p, 16), 65)
+    assert(arena.used(a) == 16)
+    cap0 = arena.cap(a)
+    b = arena.grow(a, 65536)
+    assert(b != 0)
+    assert(arena.cap(b) > cap0)
+    assert(arena.used(b) == 16)
+    assert(mem.rd16_le(slice_from_raw(b + 32, 2)) == 16705)
+    assert(arena.alloc(b, 32000) != 0)
+    arena.destroy(b)
+}
+
+@tag("std")
+test "arena.grow: mniejszy lub równy cap zwraca ten sam uchwyt" {
+    a = arena.new(4096)
+    assert(arena.grow(a, 64) == a)
+    arena.destroy(a)
+}
+
+@tag("std")
+test "sys.mremap: powiększenie mapowania bez kopiowania" {
+    p = sys.mmap(0, 4096, 3, 0x22, -1, 0)
+    assert(p > 0)
+    q = sys.mremap(p, 4096, 8192, 1, 0)
+    assert(q > 0)
+    assert(sys.munmap(q, 8192) == 0)
 }
 
 exit(0)

@@ -1,5 +1,100 @@
 # Changelog
 
+## v0.9.14 (nieopublikowane) — diagnostyka E8030: zapis do `.rodata`
+
+Ostatnia pozycja z listy: literały i tablice `const [..]` leżą w `.rodata` mapowanym `RX`, więc
+przekazanie ich do parametru, przez który funkcja pisze, kończyło się **SIGSEGV bez komunikatu,
+bez linii, bez nazwy funkcji**. Teraz to błąd kompilacji w miejscu wywołania:
+
+```
+probe/p1.core:6:17: error: argument to 'set1' is read-only .rodata, but that parameter is written
+    by the callee [E8030]
+  hint: pass a mutable `buf` (or a `var a: [N]u8`), not a string literal or a `const [..]`
+```
+
+- Nowy przebieg `check_rodata_write_pass` w `compiler/src/34_rodata_write.core` (~150 L): zbiera
+  pary (funkcja, indeks parametru `[]u8`), przez które ciało pisze, i sprawdza argumenty w miejscach
+  wywołań. **Fixpoint** po wrapperach: `fn fwd(s: []u8) { return wr(s) }` → `fwd("abc")` też jest
+  błędem, bo `fwd` pisze *przez* `wr` (4 iteracje, dalej nie idziemy).
+- Wywołania w interpolacji `"{f(...)}"` są notowane **przed** wyrzuceniem tokenów
+  (`rw_note_interp_calls`, tabela `rw_calls`) — bez tego `print("{wr(\"abc\")}")` umykało.
+- **Zmierzone luki (udokumentowane, nie ukryte):** `sl = "abc"  wr(sl)` nadal się kompiluje
+  i kończy SIGSEGV (rc=139) — potrzeba analizy przepływu, nie skanu tokenów; `mod.fn("abc")`
+  w innym module też umyka, bo moduły kompilują się osobno.
+- **Koszt:** `stratac` 598 745 → **608 139 B** (+9 394 B; G7 630 784 B, zapas 22 645 B), pin w
+  `test.sh` 600 000 → 612 000 B; `40_stmt_fn.core` 4 610 → 4 612 L (limit 4 620) — dwa hooki.
+- **Testy:** 4 przypadki złe (literał, `const [..]`, interpolacja, wrapper) + 1 dobry (mutowalny
+  `buf`, parametr tylko do czytania: `3 2 4`) w `scripts/test.sh`; `341/341` bez zmian.
+
+## v0.9.13 (nieopublikowane) — runda D: `copy_file_range`, `mremap`, `arena.grow`
+
+Ostatni punkt listy StrataCommandera po stronie biblioteki: zdejmuje potrzebę własnych obejść
+na limitach sztywnych rozmiarów i na kopiowaniu plików przez przestrzeń użytkownika.
+
+- **`std.sys.mremap`** (syscall 25) i **`std.sys.copy_file_range`** (syscall 326) — surowe
+  `core1 fn`, tak jak pozostałe 51. `std.sys` ma teraz **53** syscalle (`532` L).
+- **`std.file.copy_fast(src, dst)`** — kopiowanie w jądrze blokami po 1 MiB, z fallbackiem na
+  `copy_file` przy `EOPNOTSUPP`/`ENOSYS`/`EXDEV`/`EINVAL`. Zmierzone: plik `hello world` → `copy_fast=12`,
+  zawartość docelowa identyczna; szybka ścieżka nie dotyka przestrzeni użytkownika.
+- **`std.arena.grow(a, new_capacity)`** — nowe mapowanie + kopiowanie żywego payloadu + `destroy`
+  starej areny; zwraca **nowy** uchwyt (stare wskaźniki przestają być ważne — to jest w dokumentacji,
+  nie domyśl): koszt O(used), zero ukrytej reallokacji. Zmierzone: `cap=4064 used=16` →
+  `grow(cap 8160, used 16, payload 0x4141 przeżył)` → `alloc(32000)` działa.
+- **Pułapka złapana przez onion (E6010):** pierwsza wersja `grow` użyła `for i in 0..live`, a
+  `for .. in` to **cecha Core 5** — `std.arena` wskoczyło na Core 5 i **każdy** moduł importujący
+  arenę (`list`, `flist`, `codec`, …) oraz 7 przykładów `core4_*` zaczęło łamać onion (8 testów
+  czerwonych). Poprawka: kopiowanie słowami 8-bajtowymi przez `loop`, arena wróciła na Core 3.
+- **Bramka pokrycia przepisana z procentów na liczniki.** Procenty karały każdy wzrost wspólnych
+  modułów (mianownik = linie osiągalne z importów): +300 linii w v0.9.5 i +70 w tej rundzie zbiły
+  **10 pinów**, choć żaden test nie stracił ani jednej pokrytej linii. Teraz `check_cov` pilnuje
+  liczby pokrytych linii i gałęzi (`test_audio` 923/253, `test_bits` 144/47, …), więc ratchet
+  karze tylko realny spadek.
+- **Testy:** `test_arena` +3 (`grow` payload/cap/alloc, `grow` z mniejszym cap = ten sam uchwyt,
+  `sys.mremap`), `test_file` +1 (`copy_fast`); `337 → 341`.
+- `stratac` bez zmian (598 745 B — kompilator nietknięty), 341/341, test.sh EXIT 0, golden 9/9,
+  core-levels 287/287.
+
+## v0.9.11 (nieopublikowane) — runda B: `var a: [N]i64`
+
+Ostatnia realna luka z punktu B listy StrataCommandera (`const [..]` w `.rodata`, `LUT[i]`
+i przekazanie jako `[]u8` już działały).
+
+- **`var a: [N]i64` — tablica elementów 64-bitowych.** `a[i]` czyta 8 B, `a[i] = v` pisze 8 B,
+  `a.len` = N, granica (`-g`) liczona w **elementach**, nie bajtach. Pamięć: jeden `mmap` na
+  tablicę (ta sama maszyneria co `buf`), zero alokatora i zero przyrostu.
+  Zmierzone: `var a: [4]i64` → `sum=60 len=4`; `[64]i64` w pętli → `2016`; OOB bez `-g` przechodzi,
+  z `-g` → `PANIC: index out of bounds` (rc=101), tak jak `buf`.
+- **`var a: [N]u8` → jawne `E1005`** z podpowiedzią `buf b[N]`. Wcześniej taka deklaracja była
+  po cichu zwykłym skalarem, a błąd wychodził dopiero przy `a[i] = v` (`E2003 unknown buffer`).
+- **Mechanika:** `bufs` dostało kolumny `elem` (1 = bajty, 8 = elementy 64-bitowe) i `count`;
+  `parse_var_decl` rozpoznaje `: [N]typ`; ścieżki odczytu i zapisu skalują indeks (`shl rax, 3`)
+  i używają 64-bitowego `mov`.
+- **Testy:** `tests/test_slices.core` +3 (zapis/odczyt/`.len`, indeks dynamiczny w pętli,
+  `[64]i64` z sumą 2016) + 2 sprawdzenia w `scripts/test.sh` (`arr_ok` → `60 4`, `arr_bad` → `E1005`);
+  `334 → 337`.
+- `stratac` **598 745 B** (+2 069 B; G7 zapas ~17,2 KB), 337/337, test.sh EXIT 0, golden 9/9.
+
+## v0.9.9 (nieopublikowane) — runda A3: zapis przez `[]u8` + naprawa zakresu `buf`
+
+- **`d[i] = val` przez parametr `[]u8` (nowe).** Zapis idzie przez wskaźnik slice'a, a granica jest
+  brana z `len` w runtime (`emit_bounds_check_slot`) zamiast ze stałego rozmiaru. Z `-g` wychodzi
+  `PANIC: index out of bounds` (rc=101); bez `-g` niezaznaczone, dokładnie jak `buf[i]` — ta sama
+  umowa, żadnej nowej. To zdejmuje potrzebę `(dst: i64, cap: i64)` w API: `std.mem` dostaje
+  `copy`, `fill`, `zero_slice`, `cstr_copy_to` na zwykłych slice'ach.
+- **Znane ograniczenie (jawne, nie ukryte):** kompilator nie wie, czy slice wskazuje pamięć
+  zapisywalną. `set1("abc")` pisze w `.rodata` i kończy się SIGSEGV (rc=139) — ta sama klasa co
+  zdjęcie `const` w C. Nie da się tego sprawdzić per call site bez typów typu `&mut`; opisane w
+  `LANGUAGE_REFERENCE`.
+- **Naprawiony błąd: nazwa `buf` nie była lokalna dla funkcji.** `find_buf_idx` zwracało pierwsze
+  wystąpienie nazwy w pliku, więc dwie funkcje z `buf tmp[8]` i `buf tmp[64]` dzieliły slot i rozmiar
+  pierwszej — druga pisała po cudzej ramce, bez diagnostyki. Teraz `bufs.fn_id` + `g_buf_scope`:
+  każda funkcja i każdy blok `test` ma własny zakres (`g_test_seq`). Wyszło na tym, że `buf z[2]`
+  w jednym teście i `buf z[8]` w drugim to była ta sama pamięć.
+- **Testy:** `tests/test_slices.core` +2 (buf w dwóch funkcjach, buf w dwóch testach),
+  `tests/std/test_mem.core` +2 (warianty `[]u8`, zapis przez parametr); `330 → 334`.
+- `stratac` **596 676 B** (+984 B; G7 zapas ~19,3 KB), 334/334 testów, test.sh EXIT 0, golden 9/9,
+  core-levels 287/287.
+
 ## v0.9.7 (nieopublikowane) — runda A: `buf` jako `[]u8`, jawne E8027
 
 Najboleśniejsza luka językowa z audytu StrataCommandera. Do tej rundy `f(b)` z `fn f(s: []u8)`

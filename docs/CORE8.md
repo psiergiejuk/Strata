@@ -611,6 +611,7 @@ pipeline is deterministic — and one render deliberately lands in the same wind
 | `E8024` | `block` without `@rate`, or an unknown rate class (`R5`) | implemented |
 | `E8025` | slice/`i64` shape mismatch: a `[]u8` (2 stack slots) on either side of a call or `\|>`, or a string literal that would continue an expression | implemented |
 | `E8027` | `return buf` from a `-> []u8` function: the buffer lives in the callee frame, so the returned slice would dangle — copy into a caller-provided `dst` or use `scope arena(N)` |
+| `E8030` | `.rodata` write: a string literal or a `const [..]` array (mapped `RX`) passed to a parameter the callee writes through — either directly, through a forwarding wrapper, or inside `"{...}"` interpolation. The old behaviour was a bare SIGSEGV. Slice variables that only *start* as a literal are not tracked (dataflow, not a token scan) | implemented |
 
 **`E8025` — one value, one shape.** `i64` takes one stack slot; `[]u8` takes two (`ptr`, `len`).
 The two are not interchangeable, and mixing them used to be *silent*: `f("abc")` against

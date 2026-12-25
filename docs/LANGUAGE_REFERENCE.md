@@ -77,6 +77,19 @@ A `.core` file contains top-level declarations (`import`, `const`, `type`, `enum
 - **`buf` as a `[]u8` value (since `v0.9.7`):** a whole `buf` may be passed where `[]u8` is expected —
   `f(b)` passes `(ptr, len = buf size)`, no `b[0..N]` slicing needed. Passing a `buf` where a scalar is
   expected is `E8025`; `return b` from a `-> []u8` function is `E8027` (the storage dies with the frame).
+- **`.rodata` is read-only — and that is now a compile error (`E8030`, since `v0.9.14`):** a string
+  literal and a `const [..]` array live in `.rodata` (mapped `RX`), so passing one to a parameter
+  that the callee writes through is an immediate SIGSEGV with no message. The compiler scans every
+  function body of the file and refuses the call:
+  ```strata
+  fn set1(s: []u8) -> i64 { s[0] = 88  return s.len }
+  set1("abc")          # error[E8030]: argument is read-only .rodata, but that parameter is written
+  ```
+  The check also follows wrappers (`fn fwd(s: []u8) { return set1(s) }` → `fwd("abc")`) and sees
+  calls inside `"{...}"` interpolation. **What it does not see** (honest limits, all measured):
+  a slice *variable* first assigned a literal (`sl = "abc"  set1(sl)` still compiles and SIGSEGVs —
+  that needs dataflow, not a token scan) and calls written as `mod.fn("abc")` across modules
+  (modules compile separately, so the callee's body is not in this file). Pass a `buf`.
 - **Global scalars:** `var counter: i64 = 10` or grouped `var a, b, c: i64` / `var x, y: i64 = 7` (stored in `.rwdata`, `PT_LOAD #2` `R+W`).
 
 > **Cross-module constants work since `v0.9.3`:** `net.POLLIN`, `wayland.KEY_ESC` and `blocks.MODE_SLUG`
@@ -319,3 +332,18 @@ Structured diagnostics (`compiler/src/31_diag.core`): error codes `E1001` (synta
 
 **`strata` subcommands (31 commands + `project` alias):**
 `check`, `verify`, `build`, `run`, `test`, `mutate`, `bench`, `xray`, `ir`, `doc`, `debug`, `new`, `clean`, `fetch`, `sync`, `update`, `add`, `remove`, `list`, `tree`, `cache`, `search`, `pkg`, `features`, `sign`, `verify-sig`, `inspect`, `exec`, `repl`, `log`, `dev`.
+- **Writing through a `[]u8` parameter (since `v0.9.9`):** `d[i] = val` inside a function works when `d` is a
+  `[]u8` parameter or local — the store goes through the slice pointer with a runtime bound taken from `len`
+  (`-g` turns the bound into a `PANIC: index out of bounds`; without `-g` it is unchecked, like `buf[i]`).
+  The compiler does **not** know whether the memory is writable: passing a string literal or a `const [..]`
+  array to a function that writes gives a store into read-only `.rodata` (segfault, same class as C's cast
+  away `const`). Pass a `buf`.
+- **`buf` names are scoped per function (since `v0.9.9`):** two functions may each declare `buf tmp[8]` and
+  `buf tmp[64]`; each gets its own slot and size. Before, the first declaration in the file won and the second
+  function silently wrote into the first one's frame slot.
+- **`var a: [N]i64` — fixed-size scalar array (since `v0.9.11`):** `var a: [64]i64` gives N
+  eight-byte elements; `a[i]` reads 64 bits, `a[i] = v` writes 64 bits, `a.len` is N, and the
+  bounds check (`-g`) is against N, not against bytes. Storage is one `mmap` per array, like a
+  `buf`, so there is no hidden allocator and no growth. `var b: [N]u8` is `E1005` — byte storage
+  is `buf b[N]`. Before `v0.9.11` the declaration parsed as an ordinary scalar and only the
+  first `a[i] = v` failed, with `E2003 unknown buffer`.

@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <strong>v0.9.0</strong> (2026-12-25) · <strong>117</strong> Core 8 blocks · <strong>65</strong> <code>std.*</code> modules · <code>103</code> test files / <code>330</code> tests · Windows PE32+ + Linux ELF64
+  <strong>v0.9.0</strong> (2026-12-25) · <strong>117</strong> Core 8 blocks · <strong>65</strong> <code>std.*</code> modules · <code>103</code> test files / <code>341</code> tests · Windows PE32+ + Linux ELF64
 </p>
 
 <p align="center">
@@ -37,6 +37,7 @@
   - **`Core 6` (no GC, no hidden ARC):** OOP on explicit arena with deterministic `deinit` and zero-`mfence` bump (`strata-c67` lowering + `exp/core67/*`).
   - **`Core 7` (no tracing GC / no STW):** deterministic slab ARC + Perceus reuse-in-place, `weak`, `@shared`, `borrow`, `@no_rc`, CoW, SSO, and `fused` pipelines (`strata-c67` lowering + `exp/core67/*`).
 - **One layered compiler (`Core 0 → Core 8` strict onion)** — `stratac` lowers `Core 8 → Core 5 → Core 0` (`<= 616K` G7 budget; `block`/`@rate`/`|>` are checked and lowered here, `E8020`–`E8024`), while `strata-c67` lowers `Core 7 → Core 6 → Core 5` cleanly with zero FFI boundary; write high-level logic and drop to `core1` assembly in the same `.core` file.
+- **Memory honesty, not luck** — literals and `const [..]` live in `RX` `.rodata`, so writing through one is `E8030` at compile time (was a bare SIGSEGV); `E8030` follows wrappers and `"{...}"` interpolation, and the slice-variable-from-literal gap is documented, not glossed over.
 - **Hardware-first data, SIMD & errors** — columnar `SoA` + runtime-dispatched AVX2/AVX-512 SIMD (with scalar fallback), opt-in `--vulkan` SPIR-V 1.3 compute, zero-cost `Option<T>` / `Result<T, E>` in `(rax, rdx)`, unconditional W^X.
 - **Quality is part of the language** — built-in `test`, `with mock`, `@mutate(100)`, `fuzz`, `benchmark`, static `--stack-budget` / `--emit-seccomp`, and Headless GUI testing (`ui.dump()`) — **0 bytes** in production binaries.
 - **Linux + Windows `x86_64` from one source** — emit Linux ELF64, Windows PE32+, or a **1-file SUEF v1 binary** (native PE32+ on Windows, `binfmt_misc` loader `strata-exec` on Linux).
