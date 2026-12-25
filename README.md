@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <strong>v0.9.0</strong> (2026-12-25) · <strong>100</strong> Core 8 blocks · <strong>64</strong> <code>std.*</code> modules · <code>101</code> test files / <code>304</code> tests · Windows PE32+ + Linux ELF64
+  <strong>v0.9.0</strong> (2026-12-25) · <strong>117</strong> Core 8 blocks · <strong>64</strong> <code>std.*</code> modules · <code>101</code> test files / <code>318</code> tests · Windows PE32+ + Linux ELF64
 </p>
 
 <p align="center">

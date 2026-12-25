@@ -1680,7 +1680,7 @@ import std.sys
 buf _b[64]
 bsl = _b[0..64]
 bp = sys.slice_ptr(bsl)
-print(file.read_cstr("/tmp", bp, 64))
+print(file.read_cstr(sys.slice_ptr("/tmp"), bp, 64))
 print(file.read_all("/tmp", bp, 64))
 print(ipc.create(-1))
 print(ipc.create(100000000))
@@ -1904,6 +1904,47 @@ fn main() -> i64 { x = c8_chain7(1)?  print("{x}\n")  return 0 }
 exit(main())
 EOF
 "$STRATA" check "$TMP/c8_bad7.core" 2>&1 | grep -q 'E8020'
+# E8025: `[]u8` to dwa sloty (ptr, len), `i64` jeden. Mieszanie kształtów kompilowało się
+# i cicho psuło stos — `f("abc")` z `fn f(v: i64)` drukowało fragment wskaźnika, a `"Ahoj" |> g`
+# nie drukowało NIC (match nie łapał żadnego arm-a). Teraz to błąd kompilacji.
+cat > "$TMP/c8_bad8.core" <<'EOF'
+@core(5)
+fn c8_scal8(v: i64) -> i64 { return v + 1 }
+fn main() -> i64 { print("{c8_scal8(\"abc\")}\n")  return 0 }
+exit(main())
+EOF
+"$STRATA" check "$TMP/c8_bad8.core" 2>&1 | grep -q 'E8025'
+cat > "$TMP/c8_bad9.core" <<'EOF'
+@core(5)
+@rate(in: R1, out: R1)
+block c8_pipe9(v: i64) -> Outcome[i64] { return Ok(v) }
+fn main() -> i64 {
+    r = "Ahoj" |> c8_pipe9
+    match r { Ok(v) { print("ok {v}\n") } Buffered(d) { print("b\n") } Dropped(k) { print("d\n") } }
+    return 0
+}
+exit(main())
+EOF
+"$STRATA" check "$TMP/c8_bad9.core" 2>&1 | grep -q 'E8025'
+# Literał kończy instrukcję: `x = "ab" |> f` nie może po cichu urwać ogona linii.
+cat > "$TMP/c8_bad10.core" <<'EOF'
+@core(5)
+fn main() -> i64 { x = "ab" |> 1  print("{x}\n")  return 0 }
+exit(main())
+EOF
+"$STRATA" check "$TMP/c8_bad10.core" 2>&1 | grep -q -E 'E8025|E8021'
+# ...i kontrola w drugą stronę: `[]u8` do parametru `[]u8` nadal przechodzi i widzi oba sloty.
+cat > "$TMP/c8_ok8.core" <<'EOF'
+@core(5)
+fn c8_len8(s: []u8) -> i64 { return s.len }
+fn c8_first8(s: []u8) -> i64 { return s[0] }
+fn main() -> i64 {
+    print("{c8_len8(\"Ahoj\")} {c8_first8(\"Ahoj\")}\n")
+    return 0
+}
+exit(main())
+EOF
+"$STRATA" check "$TMP/c8_ok8.core" 2>&1 | grep -qv 'E8025'
 cat > "$TMP/c8_bad5.core" <<'EOF'
 @core(5)
 @rate(in: R1, out: R100)

@@ -573,6 +573,16 @@ fn find_fn_idx_exact(req_mod: i64, ns: i64, nl: i64) -> i64 {
     return -1
 }
 
+fn find_fn_param_slice(fid: i64, p_idx: i64) -> i64 {
+    if fid < 0 { return 0 }
+    i = g_fn_psl_cnt - 1
+    loop i >= 0 {
+        if fn_psl.fid[i] == fid and fn_psl.p_idx[i] == p_idx { return 1 }
+        i -= 1
+    }
+    return 0
+}
+
 fn find_fn_param_nt(fid: i64, p_idx: i64) -> i64 {
     if fid < 0 { return 0 }
     cnt = g_fn_pt_cnt
@@ -860,11 +870,33 @@ fn emit_call(name_start: i64, name_len: i64) {
                     }
                 }
             }
+            if is_sl == 1 and call_fid >= 0 {
+                # The argument pushed two slots (ptr, len); a scalar parameter reads one. That used
+                # to compile and silently corrupt the stack — `f("abc")` with `fn f(v: i64)`
+                # printed a pointer fragment instead of failing.
+                if find_fn_param_slice(call_fid, l_idx) == 0 and find_fn_param_nt(call_fid, l_idx) == 0 {
+                    diag_err(aidx, "E8025", "parameter expects a scalar (i64), got a []u8: pass p.ptr for the address or p.len for the length")
+                }
+            }
             if is_sl == 0 {
                 exp_nt = find_fn_param_nt(call_fid, l_idx)
+                exp_sl = find_fn_param_slice(call_fid, l_idx)
                 parse_expr()
                 if exp_nt > 0 and g_expr_nt_p1 > 0 and g_expr_nt_p1 != exp_nt {
                     emit_nt_mismatch(aidx, exp_nt, g_expr_nt_p1, name_start, name_len)
+                }
+                # E8025: `[]u8` and `i64` are different shapes (1 vs 2 stack slots). Mixing them
+                # used to compile and then corrupt the stack — a silent wrong value or a lost
+                # Outcome tag. Now it is a compile error, always.
+                # Only real declarations are checked: builtins (`sys.*`, `print`, …) have no
+                # parameter table and handle their own shapes.
+                if call_fid >= 0 and exp_nt == 0 {
+                    if exp_sl == 1 and g_expr_is_slice == 0 {
+                        diag_err(aidx, "E8025", "parameter expects a []u8 (ptr, len): pass a string, a buf name or a slice, not a scalar")
+                    }
+                    if exp_sl == 0 and g_expr_is_slice == 1 {
+                        diag_err(aidx, "E8025", "parameter expects a scalar (i64), got a []u8: pass p.ptr for the address or p.len for the length")
+                    }
                 }
                 emit_u8(0x50)
                 nargs += 1
@@ -1084,6 +1116,15 @@ fn parse_primary() -> i64 {
             parse_expr()
         }
         eat_req_open(5, idx)
+        return 0
+    }
+    if k == 3 {
+        # A string literal is a (ptr, len) pair, not a scalar. It is meaningful only where the
+        # compiler knows both halves exist: a call argument, `print`, or a slice comparison.
+        # Anywhere else it used to consume nothing and leave the rest of the line unparsed — the
+        # statement and the `match` built on it simply vanished (silent no-op). Say so instead.
+        diag_err(idx, "E8025", "a string literal cannot stand alone in an expression: it is a (ptr, len) pair — pass it as a call argument or copy it into a buf first")
+        g_tok_i = idx + 1
         return 0
     }
     if k == 8 {
@@ -2565,6 +2606,7 @@ fn parse_expr() {
     pbase = g_pipe_cnt
     pn = 0
     ptest = 0
+    lhs_sl = g_expr_is_slice
     if peek_kind() == 41 {
         # The piped value is an Outcome only when the left side was a call or a tag
         # constructor; any other value leaves rdx undefined, so the tag test is emitted only
@@ -2585,6 +2627,12 @@ fn parse_expr() {
     }
     loop peek_kind() == 25 or peek_kind() == 41 {
         if peek_kind() == 41 {
+            # E8025: a []u8 on the left of `|>` leaves two values (ptr, len) on the stack while the
+            # pipeline passes and cleans up one. That used to lose the Outcome tag in silence
+            # (`"Ahoj" |> f` printed nothing at all); now it is a compile error.
+            if pn == 0 and lhs_sl == 1 {
+                diag_err(g_tok_i, "E8025", "'|>' got a []u8 on the left: blocks and functions take a scalar — pass p.ptr (or p.len) explicitly")
+            }
             adv()
             if pn == 0 {
                 pipe_step(ptest)

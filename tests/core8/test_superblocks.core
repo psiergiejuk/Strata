@@ -416,3 +416,23 @@ test "regresja: zwykła wartość po tagowanej nie dziedziczy tagu (Ok, nie śmi
 test "regresja: tagi w pętli nie mieszają się między iteracjami" {
     assert(c8_loop_tags() == 936)
 }
+
+// ── E8025: `[]u8` to dwa sloty (ptr, len), `i64` jeden ──────────────────────────────────────
+// Mieszanie kształtów kompilowało się i cicho psuło stos: `f("abc")` z `fn f(v: i64)` drukowało
+// fragment wskaźnika, a `"Ahoj" |> block` nie drukowało NIC (match nie łapał żadnego arm-a).
+// Pin błędów: scripts/test.sh grupa 28 (c8_bad8/9/10). Tu pinujemy kierunek poprawny.
+buf c8_sl_b[8]
+
+fn c8_sl_len(s: []u8) -> i64 { return s.len }
+fn c8_sl_first(s: []u8) -> i64 { return s[0] }
+
+@tag("core8")
+test "E8025: parametr []u8 dostaje oba sloty — z literału i ze zmiennej slice" {
+    assert(c8_sl_len("Ahoj") == 4)
+    assert(c8_sl_first("Ahoj") == 65)
+    c8_sl_b[0] = 72
+    c8_sl_b[1] = 105
+    sl = c8_sl_b[0..2]
+    assert(c8_sl_len(sl) == 2)
+    assert(c8_sl_first(sl) == 72)
+}

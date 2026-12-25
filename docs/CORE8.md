@@ -1,7 +1,7 @@
 # Core 8 — Superblocks
 
 Status: **phases 1-3 shipped in `v0.9.0` (`main`)** (`block`, `@rate`, `|>`, Outcome
-tri-state, E8020/E8021/E8024; 117 blocks in `std/blocks.core`, 14 pipelines in `examples/level8/`). Phases 4-6 (`Ctx` threading, `app`, `policy`) are design only — see §10.
+tri-state, E8020/E8021/E8024/E8025; 117 blocks in `std/blocks.core`, 14 pipelines in `examples/level8/`). Phases 4-6 (`Ctx` threading, `app`, `policy`) are design only — see §10.
 
 Two runnable companions:
 
@@ -609,6 +609,29 @@ pipeline is deterministic — and one render deliberately lands in the same wind
 | `E8022` | block frees or escapes `ctx.arena`, or keeps request-derived pointer in state | phase 4 |
 | `E8023` | clock/syscall inside a non-boundary block | phase 4 |
 | `E8024` | `block` without `@rate`, or an unknown rate class (`R5`) | implemented |
+| `E8025` | slice/`i64` shape mismatch: a `[]u8` (2 stack slots) on either side of a call or `\|>`, or a string literal that would continue an expression | implemented |
+
+**`E8025` — one value, one shape.** `i64` takes one stack slot; `[]u8` takes two (`ptr`, `len`).
+The two are not interchangeable, and mixing them used to be *silent*: `f("abc")` against
+`fn f(v: i64)` pushed two slots for a one-slot parameter, so the callee read a pointer fragment
+(`v + 1` printed `5`) and every later argument was shifted; `"Ahoj" |> blk` compiled to nothing at
+all, and the `match` built on the result printed **no arm** — not `Ok`, not `Buffered`, not
+`Dropped`. All of it is now a compile error:
+
+```strata
+fn f(v: i64) -> i64 { return v + 1 }
+f("abc")                 // E8025: parameter expects a scalar (i64), got a []u8
+fn g(s: []u8) -> i64 { return s.len }
+n = 7
+g(n)                     // E8025: parameter expects a []u8, got a scalar
+"Ahoj" |> blk            // E8025: '|>' got a []u8 on the left
+x = "ab" |> blk          // E8025: a string literal ends the statement
+```
+
+The correct spellings are explicit: `p.ptr` / `p.len` for the halves, a `buf` + slice for a
+buffer, and a string literal only where both halves are known to exist (a call argument, `print`,
+a slice comparison). A `[]u8` parameter still receives both slots — that direction is pinned by a
+test (`c8_sl_len("Ahoj") == 4`).
 
 A block may not: free `ctx.arena`; store `ctx`-derived pointers in state; spawn detached threads
 (E8023-adjacent: `@shared` state plus threads requires an explicit `atomic:` declaration); block on

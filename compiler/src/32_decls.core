@@ -157,3 +157,70 @@ fn parse_var_decl() {
         }
     }
 }
+
+
+/// `x = "literal"` — kopiuje literał do `.rodata`, rejestruje `x` jako slice (ptr, len) i zapisuje
+/// oba sloty. Zwraca 1, gdy deklaracja została obsłużona.
+///
+/// Wydzielone z `parse_stmt` (G5: 40_stmt_fn.core jest zaratchetowany). Przy okazji pilnuje
+/// E8025: literał kończy instrukcję, więc `x = "abc" |> f` czy `x = "ab" + 1` to błąd, a nie
+/// cicho urwany ogon linii (dawniej cała instrukcja i `match` na niej po prostu znikały).
+fn emit_str_assign(s: i64, l: i64, rhs_idx: i64) -> i64 {
+    ss = tok.start[rhs_idx]
+    sl = tok.length[rhs_idx]
+    ro_start = g_ro_len
+    ro_p = ro_start
+    si = 0
+    loop si < sl {
+        ch = src[ss + si]
+        if ch == 92 and si + 1 < sl {
+            nxt = src[ss + si + 1]
+            if nxt == 110 {
+                rodata[ro_p] = 10
+            } else if nxt == 116 {
+                rodata[ro_p] = 9
+            } else if nxt == 114 {
+                rodata[ro_p] = 13
+            } else {
+                rodata[ro_p] = nxt
+            }
+            ro_p += 1
+            si += 2
+            continue
+        }
+        rodata[ro_p] = ch
+        ro_p += 1
+        si += 1
+    }
+    byte_len = ro_p - ro_start
+    rodata[ro_p] = 0
+    g_ro_len = ro_p + 1
+    dst_slot = find_slicevar_slot(s, l)
+    if dst_slot < 0 {
+        dst_slot = (g_var_cnt - g_var_base) + 1
+        alloc_anon_slots(2)
+        slid = g_slvar_cnt
+        slicevars.start[slid] = s
+        slicevars.length[slid] = l
+        slicevars.ptr_slot[slid] = dst_slot
+        slicevars.scope_dep[slid] = 0
+        slicevars.from_scope[slid] = 0
+        g_slvar_cnt = slid + 1
+    }
+    # lea rax, [rip + ro_start]; mov [rbp - dst_slot*8], rax
+    emit_hex("488D05")
+    add_ro_reloc(ro_start)
+    emit_hu32("488985", 0 - dst_slot * 8)
+    # mov rax, byte_len; mov [rbp - (dst_slot+1)*8], rax
+    emit_hex("48B8")
+    emit_u64(byte_len)
+    emit_hu32("488985", 0 - (dst_slot + 1) * 8)
+    g_tok_i = rhs_idx + 1
+    # Tylko operatory, które „ciągnęłyby" wyrażenie dalej; `;` lekser gubi, więc kolejna
+    # instrukcja w tej samej linii jest w porządku i zostaje dozwolona.
+    nxt_k = tok.kind[g_tok_i]
+    if nxt_k == 41 or nxt_k == 6 or (nxt_k >= 7 and nxt_k <= 10) or (nxt_k >= 18 and nxt_k <= 26) {
+        diag_err(rhs_idx, "E8025", "a string literal assigns a (ptr, len) pair and ends the statement: nothing may follow it on the same line — use a buf or pass it as a call argument")
+    }
+    return 1
+}
