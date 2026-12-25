@@ -1,7 +1,8 @@
 //! STRATA Standard Library: blocks (Core 8)
 //!
-//! 50 podstawowych bloków, z których składa się potok: kształt danych, walidacja, bramki tempa,
-//! agregacja, algebra klas `@rate`, sploty diamentu i drobna arytmetyka cyfr. Każdy blok to zwykła
+//! 100 bloków startowych, z których składa się potok: kształt danych, walidacja, bramki tempa,
+//! agregacja, algebra klas `@rate`, sploty diamentu, drobna arytmetyka cyfr, dialog/UI, login/sesja,
+//! wykres/raport, tekst i harmonogram. Każdy blok to zwykła
 //! funkcja z `@rate(in:, out:)` i zwrotką `Outcome[i64]` — zero runtime'u, zero alokacji.
 //!
 //! Trójstan (docs/CORE8.md §13.2):
@@ -46,6 +47,17 @@ table blk_pair_rv[256] { v: i64 }
 table blk_pair_rk[256] { v: i64 }
 table blk_pair_rf[256] { v: i64 }
 
+# --- paczka 51–100: dialog/UI, login/sesja, wykres/raport, tekst, harmonogram ---
+var blk_dialog_open: i64
+var blk_login_tries: i64
+var blk_session_n: i64
+var blk_deb_tick: i64
+var blk_window_on: i64
+var blk_hb_last: i64
+var blk_slot_rr: i64
+var blk_menu_pick: i64
+table blk_token_used[256] { v: i64 }
+
 fn reset_all() -> i64 {
     blk_rate_tick = 0
     blk_thr_tick = 0
@@ -73,8 +85,17 @@ fn reset_all() -> i64 {
         blk_pair_rv.v[i] = 0
         blk_pair_rk.v[i] = 0
         blk_pair_rf.v[i] = 0
+        blk_token_used.v[i] = 0
         i = i + 1
     }
+    blk_dialog_open = 0
+    blk_login_tries = 0
+    blk_session_n = 0
+    blk_deb_tick = 0
+    blk_window_on = 0
+    blk_hb_last = 0
+    blk_slot_rr = 0
+    blk_menu_pick = 0
     return 0
 }
 
@@ -572,4 +593,447 @@ block hash_djb2(v: i64) -> Outcome[i64] {
         n = n / 10
     }
     return Ok(h)
+}
+
+# ============================================================================
+# H. Dialog / UI — kształt zdarzenia okna, nie decyzja co użytkownik myśli
+# ============================================================================
+
+# dialog_open — spec = kind (0..3) | buttons (1..3) przesunięte o 4: bramka kształtu okna
+@rate(in: R1, out: R1)
+block dialog_open(spec: i64) -> Outcome[i64] {
+    kind = spec & 15
+    buttons = (spec >> 4) & 15
+    if kind > 3 { return Dropped(400) }
+    if buttons < 1 or buttons > 3 { return Dropped(400) }
+    blk_dialog_open = 1
+    return Ok(spec)
+}
+
+# dialog_modal — tylko bit modalności przechodzi dalej
+@rate(in: R1, out: R1)
+block dialog_modal(spec: i64) -> Outcome[i64] {
+    return Ok(spec & 1)
+}
+
+# dialog_title — tytuł 1..64 znaków; 0 to pusty tytuł (400), więcej niż 64 to 413
+@rate(in: R100, out: R100)
+block dialog_title(n: i64) -> Outcome[i64] {
+    if n < 0 { return Dropped(422) }
+    if n == 0 { return Dropped(400) }
+    if n > 64 { return Dropped(413) }
+    return Ok(n)
+}
+
+# dialog_body — treść 0..512; pusta treść jest poprawna (dialog z samym tytułem)
+@rate(in: R100, out: R100)
+block dialog_body(n: i64) -> Outcome[i64] {
+    if n < 0 { return Dropped(422) }
+    if n > 512 { return Dropped(413) }
+    return Ok(n)
+}
+
+# dialog_buttons — 1..3 przyciski; 0 i 4+ to zły kształt okna
+@rate(in: R1, out: R1)
+block dialog_buttons(n: i64) -> Outcome[i64] {
+    if n < 1 or n > 3 { return Dropped(400) }
+    return Ok(n)
+}
+
+# dialog_choice — wybór przycisku: 0 = zamknięcie krzyżykiem, 1..3 = przycisk
+@rate(in: R1, out: R1)
+block dialog_choice(n: i64) -> Outcome[i64] {
+    if n < 0 or n > 3 { return Dropped(400) }
+    return Ok(n)
+}
+
+# dialog_busy — dopóki okno jest otwarte, nic nowego nie wchodzi (Buffered, nie Dropped)
+@rate(in: R1, out: R1)
+block dialog_busy(v: i64) -> Outcome[i64] {
+    if blk_dialog_open == 1 { return Buffered(1) }
+    return Ok(v)
+}
+
+# dialog_close — zamknięcie okna zwalnia bramkę `dialog_busy`
+@rate(in: R1, out: R1)
+block dialog_close(v: i64) -> Outcome[i64] {
+    blk_dialog_open = 0
+    return Ok(v)
+}
+
+# menu_item — pozycja menu 0..9; wybór zapamiętany w module (jedna instancja, §16)
+@rate(in: R1, out: R1)
+block menu_item(i: i64) -> Outcome[i64] {
+    if i < 0 or i > 9 { return Dropped(400) }
+    blk_menu_pick = i
+    return Ok(i)
+}
+
+# hotkey — ASCII litera/cyfra na kod akcji: 0..25 dla a..z, 100..109 dla 0..9
+@rate(in: R100, out: R100)
+block hotkey(c: i64) -> Outcome[i64] {
+    if c >= 97 and c <= 122 { return Ok(c - 97) }
+    if c >= 65 and c <= 90 { return Ok(c - 65) }
+    if c >= 48 and c <= 57 { return Ok(100 + c - 48) }
+    return Dropped(422)
+}
+
+# ============================================================================
+# I. Login / sesja — para wejść, znacznik zużycia, bramka prób
+# ============================================================================
+
+# user_shape — identyfikator użytkownika 1..999999; 0 to brak, ujemny to zły format
+@rate(in: R1, out: R1)
+block user_shape(u: i64) -> Outcome[i64] {
+    if u < 0 { return Dropped(422) }
+    if u == 0 { return Dropped(400) }
+    if u > 999999 { return Dropped(413) }
+    return Ok(u)
+}
+
+# pass_shape — długość hasła 8..128: za krótkie 422, za długie 413
+@rate(in: R100, out: R100)
+block pass_shape(n: i64) -> Outcome[i64] {
+    if n < 8 { return Dropped(422) }
+    if n > 128 { return Dropped(413) }
+    return Ok(n)
+}
+
+# login_pair — dwa wejścia naraz: użytkownik i hasło muszą być oba kształtne.
+# `@rate(in: R1, out: R1)`: obie strony spotkania są w jednej klasie, jak w `pair_*` (§15).
+@rate(in: R1, out: R1)
+block login_pair(u: i64, p: i64) -> Outcome[i64] {
+    if u < 1 or u > 999999 { return Dropped(400) }
+    if p < 8 or p > 128 { return Dropped(422) }
+    h = 5381
+    n = u
+    loop n > 0 {
+        h = (h * 33 + n % 10) & 65535
+        n = n / 10
+    }
+    h = (h * 33 + p) & 65535
+    return Ok(h)
+}
+
+# token_issue — token z ziarna (ten sam algorytm co `hash_djb2`, inny klucz)
+@rate(in: R1, out: R1)
+block token_issue(seed: i64) -> Outcome[i64] {
+    if seed < 0 { return Dropped(422) }
+    t = ((seed * 2654435761) & 65535) + 1
+    return Ok(t)
+}
+
+# token_check — token jednorazowy: powtórka to 409, nie „fałsz"
+@rate(in: R1, out: R1)
+block token_check(tok: i64) -> Outcome[i64] {
+    slot = tok & 255
+    if blk_token_used.v[slot] == 1 { return Dropped(409) }
+    blk_token_used.v[slot] = 1
+    return Ok(tok)
+}
+
+# session_open — do 8 równoległych sesji; powyżej Buffered(ile czeka), nie odrzucenie
+@rate(in: R1, out: R1)
+block session_open(sid: i64) -> Outcome[i64] {
+    if blk_session_n >= 8 { return Buffered(blk_session_n) }
+    blk_session_n = blk_session_n + 1
+    return Ok(sid)
+}
+
+# session_close — zwalnia slot sesji
+@rate(in: R1, out: R1)
+block session_close(sid: i64) -> Outcome[i64] {
+    if blk_session_n > 0 { blk_session_n = blk_session_n - 1 }
+    return Ok(sid)
+}
+
+# role_of — 0 gość, 1 użytkownik, 2 administrator; inna wartość to zły kształt
+@rate(in: R1, out: R1)
+block role_of(level: i64) -> Outcome[i64] {
+    if level < 0 or level > 2 { return Dropped(400) }
+    return Ok(level)
+}
+
+# attempt_budget — bramka tempa prób logowania: ponad `n` prób to 429
+@rate(in: R100, out: R100)
+block attempt_budget(n: i64) -> Outcome[i64] {
+    if n <= 0 { return Dropped(400) }
+    blk_login_tries = blk_login_tries + 1
+    if blk_login_tries > n { return Dropped(429) }
+    return Ok(n)
+}
+
+# lockout_reset — zerowanie licznika prób (po udanym logowaniu)
+@rate(in: R1, out: R1)
+block lockout_reset(v: i64) -> Outcome[i64] {
+    blk_login_tries = 0
+    return Ok(v)
+}
+
+# ============================================================================
+# J. Wykres / raport — skala, osie, punkty; wszystko w jednym i64
+# ============================================================================
+
+# bar_height — wartość 0..100 na wysokość 0..maxh pikseli
+@rate(in: R1, out: R1)
+block bar_height(v: i64, maxh: i64) -> Outcome[i64] {
+    if v < 0 { return Dropped(400) }
+    if v > 100 { return Dropped(413) }
+    if maxh <= 0 { return Dropped(400) }
+    return Ok(v * maxh / 100)
+}
+
+# axis_ticks — 1..10 podziałek; 0 nic nie znaczy, 11+ to za dużo na osi
+@rate(in: R1, out: R1)
+block axis_ticks(n: i64) -> Outcome[i64] {
+    if n < 1 { return Dropped(400) }
+    if n > 10 { return Dropped(413) }
+    return Ok(n)
+}
+
+# plot_point — punkt (x, y) w zakresie 0..1023, pakowany jako x * 1024 + y
+@rate(in: R1, out: R1)
+block plot_point(x: i64, y: i64) -> Outcome[i64] {
+    if x < 0 or x > 1023 { return Dropped(400) }
+    if y < 0 or y > 1023 { return Dropped(400) }
+    return Ok(x * 1024 + y)
+}
+
+# legend_label — długość etykiety 1..16; dłuższa nie zmieści się w legendzie
+@rate(in: R100, out: R100)
+block legend_label(n: i64) -> Outcome[i64] {
+    if n < 1 { return Dropped(400) }
+    if n > 16 { return Dropped(413) }
+    return Ok(n)
+}
+
+# pct_of — promile całości (0..1000); total <= 0 to zły format, nie „zero procent"
+@rate(in: R1, out: R1)
+block pct_of(v: i64, total: i64) -> Outcome[i64] {
+    if total <= 0 { return Dropped(422) }
+    if v < 0 { return Dropped(400) }
+    return Ok(v * 1000 / total)
+}
+
+# histogram_bin — koszyk 0..9 po 10 jednostek; powyżej 99 wpada do ostatniego
+@rate(in: R1, out: R1)
+block histogram_bin(v: i64) -> Outcome[i64] {
+    if v < 0 { return Dropped(400) }
+    b = v / 10
+    if b > 9 { b = 9 }
+    return Ok(b)
+}
+
+# series_len — długość serii 1..4096 punktów
+@rate(in: R1, out: R1)
+block series_len(n: i64) -> Outcome[i64] {
+    if n < 1 { return Dropped(400) }
+    if n > 4096 { return Dropped(413) }
+    return Ok(n)
+}
+
+# report_cols — szerokość kolumny raportu 1..80 (terminal)
+@rate(in: R1, out: R1)
+block report_cols(n: i64) -> Outcome[i64] {
+    if n < 1 { return Dropped(400) }
+    if n > 80 { return Dropped(413) }
+    return Ok(n)
+}
+
+# spark_char — 0..7 na znak „iskry" ▁..█ (U+2581 + v), jak w sparkline
+@rate(in: R1, out: R1)
+block spark_char(v: i64) -> Outcome[i64] {
+    if v < 0 or v > 7 { return Dropped(400) }
+    return Ok(9601 + v)
+}
+
+# chart_scale — mnożenie skali z bramką przepełnienia (|v| > 10^9 to 413)
+@rate(in: R1, out: R1)
+block chart_scale(v: i64, k: i64) -> Outcome[i64] {
+    if v > 1000000000 or v < 0 - 1000000000 { return Dropped(413) }
+    if k < 1 or k > 1000 { return Dropped(400) }
+    return Ok(v * k)
+}
+
+# ============================================================================
+# K. Tekst — ASCII bez łańcuchów: znak to liczba
+# ============================================================================
+
+# lower_ascii — wielka litera na małą, reszta bez zmian
+@rate(in: R100, out: R100)
+block lower_ascii(c: i64) -> Outcome[i64] {
+    if c >= 65 and c <= 90 { return Ok(c + 32) }
+    return Ok(c)
+}
+
+# is_space — spacja/tabulator/nowa linia wypada ze strumienia jako 204 (brak dopasowania)
+@rate(in: R100, out: R100)
+block drop_space(c: i64) -> Outcome[i64] {
+    if c == 32 or c == 9 or c == 10 or c == 13 { return Dropped(204) }
+    return Ok(c)
+}
+
+# slug_char — tylko [a-z0-9-] przechodzi; reszta to 204 (wypada), nie „błąd"
+@rate(in: R100, out: R100)
+block slug_char(c: i64) -> Outcome[i64] {
+    if c >= 97 and c <= 122 { return Ok(c) }
+    if c >= 48 and c <= 57 { return Ok(c) }
+    if c == 45 { return Ok(c) }
+    return Dropped(204)
+}
+
+# truncate_at — długość do `n`: dłuższy tekst to 413 (obcinanie to decyzja wołającego)
+@rate(in: R100, out: R100)
+block truncate_at(n: i64, limit: i64) -> Outcome[i64] {
+    if limit < 0 { return Dropped(400) }
+    if n < 0 { return Dropped(422) }
+    if n > limit { return Dropped(413) }
+    return Ok(n)
+}
+
+# join_pair — dwie 10-bitowe liczby w jedną: hi * 1024 + lo
+@rate(in: R1, out: R1)
+block join_pair(hi: i64, lo: i64) -> Outcome[i64] {
+    if hi < 0 or hi > 1023 { return Dropped(400) }
+    if lo < 0 or lo > 1023 { return Dropped(400) }
+    return Ok(hi * 1024 + lo)
+}
+
+# split_hi — górne 10 bitów pary
+@rate(in: R1, out: R1)
+block split_hi(v: i64) -> Outcome[i64] {
+    if v < 0 { return Dropped(400) }
+    return Ok((v >> 10) & 1023)
+}
+
+# split_lo — dolne 10 bitów pary
+@rate(in: R1, out: R1)
+block split_lo(v: i64) -> Outcome[i64] {
+    if v < 0 { return Dropped(400) }
+    return Ok(v & 1023)
+}
+
+# rot13 — litery przesunięte o 13, cyfry i znaki bez zmian
+@rate(in: R100, out: R100)
+block rot13(c: i64) -> Outcome[i64] {
+    if c >= 97 and c <= 122 { return Ok(97 + (c - 97 + 13) % 26) }
+    if c >= 65 and c <= 90 { return Ok(65 + (c - 65 + 13) % 26) }
+    return Ok(c)
+}
+
+# checksum8 — suma bajtów złożona do 8 bitów
+@rate(in: R100, out: R100)
+block checksum8(v: i64) -> Outcome[i64] {
+    n = v
+    if n < 0 { n = 0 - n }
+    s = 0
+    loop n > 0 {
+        s = (s + n % 256) & 255
+        n = n / 256
+    }
+    return Ok(s)
+}
+
+# is_alpha — litera ASCII czy nie; nie-litera to 422 (żeby nie mylić z „fałsz")
+@rate(in: R100, out: R100)
+block is_alpha(c: i64) -> Outcome[i64] {
+    if c >= 97 and c <= 122 { return Ok(c) }
+    if c >= 65 and c <= 90 { return Ok(c) }
+    return Dropped(422)
+}
+
+# ============================================================================
+# L. Harmonogram — zegar kroczony, nie zegarowy (§13.5)
+# ============================================================================
+
+# tick_ms — długość kroku 0..1000 ms; większa to zły kształt
+@rate(in: R1, out: R1)
+block tick_ms(ms: i64) -> Outcome[i64] {
+    if ms < 0 { return Dropped(422) }
+    if ms > 1000 { return Dropped(400) }
+    return Ok(ms)
+}
+
+# debounce — przepuszcza co drugi sygnał: pierwszy idzie, drugi czeka (Buffered(1)),
+# trzeci znów idzie. Licznik kroczony, nie zegarowy (§13.5) — bez `sleep`, bez czasu.
+@rate(in: R1, out: R1)
+block debounce(v: i64) -> Outcome[i64] {
+    blk_deb_tick = blk_deb_tick + 1
+    if blk_deb_tick % 2 == 1 { return Ok(v) }
+    return Buffered(1)
+}
+
+# cooldown — po przyjęciu zdarzenia bramka zamyka się na jeden krok
+@rate(in: R1, out: R1)
+block cooldown(v: i64) -> Outcome[i64] {
+    if blk_window_on == 1 {
+        blk_window_on = 0
+        return Buffered(1)
+    }
+    blk_window_on = 1
+    return Ok(v)
+}
+
+# backoff — 2^próba przycięte do 1024 kroczy
+@rate(in: R1, out: R1)
+block backoff(attempt: i64) -> Outcome[i64] {
+    if attempt < 0 { return Dropped(400) }
+    if attempt > 10 { return Ok(1024) }
+    n = 1
+    i = 0
+    loop i < attempt {
+        n = n * 2
+        i = i + 1
+    }
+    return Ok(n)
+}
+
+# window_open — otwiera okno zbierania; otwarte okno to zły kształt (409)
+@rate(in: R1, out: R1)
+block window_open(v: i64) -> Outcome[i64] {
+    if blk_window_on == 1 { return Dropped(409) }
+    blk_window_on = 1
+    return Ok(v)
+}
+
+# window_close — zamyka okno zbierania
+@rate(in: R1, out: R1)
+block window_close(v: i64) -> Outcome[i64] {
+    blk_window_on = 0
+    return Ok(v)
+}
+
+# heartbeat — brak bicia przez `gap` kroczy to Buffered (czekamy), nie odrzucenie
+@rate(in: R1, out: R1)
+block heartbeat(tick: i64, gap: i64) -> Outcome[i64] {
+    if gap <= 0 { return Dropped(400) }
+    if tick < 0 { return Dropped(422) }
+    if blk_hb_last == 0 { blk_hb_last = tick; return Ok(tick) }
+    d = tick - blk_hb_last
+    if d < 0 { return Dropped(422) }
+    blk_hb_last = tick
+    if d > gap { return Buffered(d) }
+    return Ok(tick)
+}
+
+# deadline_ok — dodatni zapas czasu przechodzi, zerowy/ujemny to minięty termin (429)
+@rate(in: R1, out: R1)
+block deadline_ok(ms: i64) -> Outcome[i64] {
+    if ms <= 0 { return Dropped(429) }
+    return Ok(ms)
+}
+
+# next_slot — round-robin po 8 slotach; zwraca numer slotu i przesuwa wskaznik
+@rate(in: R1, out: R1)
+block next_slot(v: i64) -> Outcome[i64] {
+    s = blk_slot_rr
+    blk_slot_rr = (blk_slot_rr + 1) & 7
+    return Ok(s)
+}
+
+# cron_min — minuta 0..59; poza zakresem to zły kształt
+@rate(in: R1, out: R1)
+block cron_min(m: i64) -> Outcome[i64] {
+    if m < 0 or m > 59 { return Dropped(400) }
+    return Ok(m)
 }

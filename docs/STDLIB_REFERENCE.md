@@ -1,6 +1,6 @@
 # STRATA Standard Library Reference (64 Modules)
 
-Complete reference for all **64** `std.*` modules (`31,208` total lines; `64/64` pass `strata core-level --check-imports` with zero `E6010` / `E6900`). Every module is opt-in and **tree-shaken to 0 bytes** when unused. Zero `extern "C"`, zero `malloc()`, zero `free()` (enforced by Golden Rule G4).
+Complete reference for all **64** `std.*` modules (`31,672` total lines; `64/64` pass `strata core-level --check-imports` with zero `E6010` / `E6900`). Every module is opt-in and **tree-shaken to 0 bytes** when unused. Zero `extern "C"`, zero `malloc()`, zero `free()` (enforced by Golden Rule G4).
 
 Import syntax: `import std.<name>` — called via `<name>.<fn>(...)`.
 
@@ -340,15 +340,20 @@ See [GAME_TUTORIAL.md](GAME_TUTORIAL.md) for a step-by-step platformer guide usi
 
 ## 11. Core 8 Blocks
 
-### `std.blocks` (`534` L) — Starter Block Library (50 blocks)
-- 50 podstawowych bloków `-> Outcome[i64]` z obowiązkowym `@rate(in:, out:)`: kształt danych
+### `std.blocks` (`1039` L) — Starter Block Library (100 blocks)
+- 100 bloków `-> Outcome[i64]` z obowiązkowym `@rate(in:, out:)`: kształt danych
   (`pass`, `clamp`, `abs_v`, `negate`, `scale2`, `sign_of`, `floor_to_10`, `reject`), walidacja
   (`require_pos`, `require_nonzero`, `not_negative`, `max_val`, `in_range`, `even_only`, `odd_only`,
   `mod_k`), bramki tempa (`hold`, `rate_gate`, `budget`, `retry_once`, `throttle_half`, `shed_gt`),
   agregacja (`acc_sum`, `acc_count`, `acc_min`, `acc_max`, `acc_avg`, `batch`, `first_only`, `dedup`),
   algebra klas `@rate` (`class_for_hz`, `merge_class`, `wire_ok`, `class_ns`, `fanin_ok`,
   `clamp_class`), sploty diamentu (`join_sum`, `join_max`, `join_ratio`, `tee_l`, `tee_r`,
-  `pair_left`, `pair_right`) i cyfry (`digits_sum`, `digits_count`, `ascii_upper`, `hex_nibble`,
-  `hex_digit`, `is_digit`, `hash_djb2`).
+  `pair_left`, `pair_right`), cyfry (`digits_sum`, `digits_count`, `ascii_upper`, `hex_nibble`,
+  `hex_digit`, `is_digit`, `hash_djb2`), a od paczki 51–100 także: dialog/UI (`dialog_open`,
+  `dialog_busy`, `dialog_close`, `menu_item`, `hotkey`), login i sesja (`user_shape`, `pass_shape`,
+  `login_pair`, `token_check`, `session_open`, `attempt_budget`), wykres i raport (`bar_height`,
+  `axis_ticks`, `plot_point`, `pct_of`, `histogram_bin`, `spark_char`), tekst (`lower_ascii`,
+  `drop_space`, `slug_char`, `join_pair`, `split_hi`, `rot13`, `checksum8`) oraz harmonogram
+  (`tick_ms`, `debounce`, `cooldown`, `backoff`, `window_open`, `heartbeat`, `next_slot`).
 - Pomocnicze: `reset_all()`, `set_budget(n)`.
 - Pełna tabela: [BLOCKS_REFERENCE.md](BLOCKS_REFERENCE.md). Design: [CORE8.md](CORE8.md) §16.
