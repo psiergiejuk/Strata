@@ -264,7 +264,7 @@ Enable optional GPU compute (links `libvulkan.so.1`; default builds stay 100% st
 | `error: unsupported member access (cross-module table/var or unknown struct 'net')` | `stratac` does not yet read `const` values from imported modules (`net.POLLIN`). Pass integer literals directly. |
 | `stratac: PE32+ output exceeds 2 MB buffer` | Use a smaller `.ico` (compiled PE32+ output buffer is fixed at 2 MiB). |
 | `strata.toml uses [package], expected [project]` | Rename `[package]` to `[project]` in `strata.toml`. |
-| `GOLDEN FAIL` from `./scripts/check_golden.sh` | Check G1–G8 rules (no Python in runtime/CI/scripts, static W^X binaries, `features` JSON synced with `std/*.core`, file/fn size ratchets, size budgets, valid doc links). |
+| `GOLDEN FAIL` from `./scripts/check_golden.sh` | Check G1–G9 rules (no Python in runtime/CI/scripts, static W^X binaries, `features` JSON synced with `std/*.core`, file/fn size ratchets, size budgets, valid doc links). |
 
 ---
 

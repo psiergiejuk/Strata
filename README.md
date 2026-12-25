@@ -10,10 +10,14 @@
 </p>
 
 <p align="center">
+  <strong>v0.9.0</strong> (2026-12-25) · <strong>100</strong> Core 8 blocks · <strong>64</strong> <code>std.*</code> modules · <code>101</code> test files / <code>304</code> tests · Windows PE32+ + Linux ELF64
+</p>
+
+<p align="center">
   <a href="docs/GETTING_STARTED.md">Getting Started</a> ·
   <a href="docs/TUTORIAL.md">Tutorial</a> ·
   <a href="docs/LANGUAGE_REFERENCE.md">Language Reference</a> ·
-  <a href="docs/STDLIB_REFERENCE.md">Stdlib (61)</a> ·
+  <a href="docs/STDLIB_REFERENCE.md">Stdlib (64)</a> ·
   <a href="docs/GAME_TUTORIAL.md">2D Game Tutorial</a> ·
   <a href="docs/COMPATIBILITY.md">Compatibility</a> ·
   <a href="docs/ARCHITECTURE.md">Architecture</a> ·
@@ -32,10 +36,11 @@
   - **`Core 0–5` (no GC, no ARC):** 100% explicit memory (`table`, `buf`, `std.arena`, `scope`, `defer`, `@must_close`).
   - **`Core 6` (no GC, no hidden ARC):** OOP on explicit arena with deterministic `deinit` and zero-`mfence` bump (`strata-c67` lowering + `exp/core67/*`).
   - **`Core 7` (no tracing GC / no STW):** deterministic slab ARC + Perceus reuse-in-place, `weak`, `@shared`, `borrow`, `@no_rc`, CoW, SSO, and `fused` pipelines (`strata-c67` lowering + `exp/core67/*`).
-- **One layered compiler (`Core 0 → Core 7` strict onion)** — `stratac` lowers `Core 5 → Core 0` (`<= 608K` G7 budget), while `strata-c67` lowers `Core 7 → Core 6 → Core 5` cleanly with zero FFI boundary; write high-level logic and drop to `core1` assembly in the same `.core` file.
+- **One layered compiler (`Core 0 → Core 7` strict onion)** — `stratac` lowers `Core 5 → Core 0` (`<= 616K` G7 budget), while `strata-c67` lowers `Core 7 → Core 6 → Core 5` cleanly with zero FFI boundary; write high-level logic and drop to `core1` assembly in the same `.core` file.
 - **Hardware-first data, SIMD & errors** — columnar `SoA` + runtime-dispatched AVX2/AVX-512 SIMD (with scalar fallback), opt-in `--vulkan` SPIR-V 1.3 compute, zero-cost `Option<T>` / `Result<T, E>` in `(rax, rdx)`, unconditional W^X.
 - **Quality is part of the language** — built-in `test`, `with mock`, `@mutate(100)`, `fuzz`, `benchmark`, static `--stack-budget` / `--emit-seccomp`, and Headless GUI testing (`ui.dump()`) — **0 bytes** in production binaries.
 - **Linux + Windows `x86_64` from one source** — emit Linux ELF64, Windows PE32+, or a **1-file SUEF v1 binary** (native PE32+ on Windows, `binfmt_misc` loader `strata-exec` on Linux).
+- **Pipelines are the composition primitive (`Core 8` / Level 8)** — a `block` is an ordinary `fn` with a mandatory `@rate(in:, out:)`; `a |> f` is a call plus implicit propagation of the `Outcome` tag, so `E8020` (producer class vs. consumer class) is proven **statically** and there is no runtime, no queue and no allocation behind a pipeline. `std.blocks` ships **100** starter blocks (shape, validation, rate gates, aggregation, diamond joins, dialog/UI, login & session, charts, text, scheduling) and `examples/level8/` has **14** runnable pipelines.
 - **Agent-native by design** — unified JSON Protocol (`--json`, `schema_version: "1.0"`), `./strata features`, and bit-for-bit reproducible builds.
 
 ---
@@ -291,11 +296,11 @@ make test-core-levels
 | **Language Reference** | Grammar, types, nominal handles, `match`, `Result`/`Option`/`?`, `scope`/`defer`, UFCS, effects, static compiler limits & CLI flags | [docs/LANGUAGE_REFERENCE.md](docs/LANGUAGE_REFERENCE.md) |
 | **Core 8 Block Library** | 100 starter blocks for `block` / `@rate` / `|>` pipelines (`std.blocks`): shape, validation, rate gates, aggregation, `@rate` class algebra, diamond joins, digit math, plus dialog/UI, login & session, charts & reports, text and scheduling — `import std.blocks` | [docs/BLOCKS_REFERENCE.md](docs/BLOCKS_REFERENCE.md) |
 | **Core 8 Examples** | 14 runnable pipelines: `block_shapes`, `block_io_decl`, `signals`, `signals_out`, `join_two`, `takes_trace`, `fan_in`, `diamond`, `flow_graph`, `csv_pipeline`, `doc_pipeline`, `doc_pipeline_c8`, `login_flow`, `ui_flow` | [docs/CORE8.md](docs/CORE8.md) §3–§16, [examples/level8](../examples/level8) |
-| **Standard Library Reference** | Complete API index for all **64** `std.*` modules (`31,672` lines, `0 E6010`) incl. `tensor_core`, `tensor_nn`, `ui_render`, `game`, `physics2d`, `particles`, `tween`, `audio`, `image`, `png`, `vec`, `spirv` | [docs/STDLIB_REFERENCE.md](docs/STDLIB_REFERENCE.md) |
+| **Standard Library Reference** | Complete API index for all **64** `std.*` modules (`31,691` lines, `0 E6010`) incl. `tensor_core`, `tensor_nn`, `ui_render`, `game`, `physics2d`, `particles`, `tween`, `audio`, `image`, `png`, `vec`, `spirv` | [docs/STDLIB_REFERENCE.md](docs/STDLIB_REFERENCE.md) |
 | **2D Game Tutorial** | Zero-libc `@no_alloc` platformer guide (`std.game`, `std.physics2d`, `std.particles`, `std.tween`, `std.gfx`, `std.spirv` 64 B GPU instancing) | [docs/GAME_TUTORIAL.md](docs/GAME_TUTORIAL.md) |
 | **Tools & Observability** | `test`, `log`, `dev`, `xray`, `ir`, `verify`, `fuzz`, `mutate`, `debug`, `doc`, `repl`, structured diagnostics (`E1001`–`E2008`), **`strata-lsp` & `strata-mcp` adapters** | [docs/TOOLS_REFERENCE.md](docs/TOOLS_REFERENCE.md) |
 | **Compatibility Matrix** | Targets (`linux-x86_64`, `windows-x86_64`, `universal-x86_64`, `linux-arm64`, `android-arm64`, `esp32-c3`), features, all **64** stdlib modules, verification honesty & stability | [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md) |
-| **Architecture & Toolchain** | Strict onion (`Core 0..7`; native lowering `Core 5 → Core 0`), 16-file compiler map, 12 core binaries (`+strata-core-level`, `strata-c67`, `strata-repl`) + 2 adapters (`strata-lsp`, `strata-mcp`), PE32+ `.rsrc`, `STRACAP`, REPL v4/v3, Golden Rules G1–G8 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) |
+| **Architecture & Toolchain** | Strict onion (`Core 0..7`; native lowering `Core 5 → Core 0`), 16-file compiler map, 12 core binaries (`+strata-core-level`, `strata-c67`, `strata-repl`) + 2 adapters (`strata-lsp`, `strata-mcp`), PE32+ `.rsrc`, `STRACAP`, REPL v4/v3, Golden Rules G1–G9 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) |
 | **Language Tutorial** | 30-chapter step-by-step guide from `hello.core` to `std.net` v2, `.spkg`, `--icon`, seccomp, `std.tensor`, `--vulkan` & REPL v3 | [docs/TUTORIAL.md](docs/TUTORIAL.md) |
 | **Packages & Registry** | Pure-STRATA `.spkg` package manager (`strata-pkg`), SemVer 2.0.0 ranges, transitive resolution, HMAC-SHA256 index signing & cache | [docs/PACKAGES.md](docs/PACKAGES.md) |
 | **Core 0–7 Levels & Enforcer** | Strict onion diagram, `@core(N)` / `strata.toml` / `--max-core` rules, `E6000`–`E6010` / `E6900`, `strata-core-level`, 43 runnable examples + 6-layer `onion_app` & mutation report | [docs/CORE_LEVELS.md](docs/CORE_LEVELS.md) |

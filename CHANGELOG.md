@@ -29,12 +29,35 @@ round 8/9 Windows PE),Core 8 (Level 8: `block`, `@rate`, `|>`, `Outcome`) oraz d
     `debounce` przepuszcza co drugi sygnał, `cooldown` zamyka bramkę na jeden krok, `heartbeat`
     odpowiada `Buffered(luka)`, gdy bicia się spóźniają.
 - **Nowy przykład `examples/level8/ui_flow.core`** — okno logowania złożone z grup H i I, raport
-  z grupy J: `ui accepted=2 denied=4 codes=400:1,409:1,413:1,422:1,503:0`,
+  z grupy J: `ui accepted=2 denied=4 codes=400:2,409:1,413:1,422:0 buffered=0`,
   `ui chart rows=2 bar=8 spark=9603 cols=40 role=1`, `ui session ninth=1008`. W przykładzie jest
   pokazana pułapka, która wyszła przy jego pisaniu: **odrzucona próba musi zamknąć okno**, inaczej
   bramka modalna zostaje zamknięta i wszystkie kolejne próby dostają `503`.
+- **Przegląd koncepcyjny nowej paczki (to samo kryterium, co przy poprzednim przeglądzie kodu):**
+  pięć „potworów" znalezionych po fakcie i naprawionych, każdy z testem:
+  1. **`cooldown` i `window_open`/`window_close` dzieliły jedną zmienną** (`blk_window_on`) — dwa
+     różne pojęcia w jednym stanie, dokładnie ten błąd, co niegdyś wspólny licznik `throttle_half`
+     i `rate_gate`. Osobne `blk_cool_on`; test przeplata oba bloki.
+  2. **`token_check` sprawdzał tylko adres (`tok & 255`), nie klucz** — dwa różne tokeny o tym samym
+     adresie dawały fałszywe `Dropped(409)`. Teraz klucz jest zapisywany i porównywany
+     (test: `token_check(7)` po `token_check(263)`, bo `263 & 255 == 7`).
+  3. **`heartbeat` używał `0` jako wartownika „jeszcze nie było bicia"** — a `0` jest poprawnym
+     pierwszym biciem, więc blok mylił dane ze stanem (ta sama klasa błędu, co `v + 1` w `pair_*`).
+     Osobna flaga `blk_hb_seen`; test: `heartbeat(0, 3)` → `Ok(0)`.
+  4. **`next_slot(v)` ignorował `v`** — parametr nie wpływał na nic, czyli blok kłamał, że
+     przetwarza wejście. Round-robin jest teraz **per klucz** (16 pierścieni), a `v` ujemne to `422`.
+  5. **`session_open`/`session_close` nie znały tożsamości sesji** — dwa `close` jednej sesji
+     zwalniały dwa sloty, a ta sama sesja mogła być otwarta osiem razy. Teraz tabela z flagą na
+     `sid`, duplikat i „zamykanie czegoś, czego nie ma" to `Dropped(409)`, a dziewiąta sesja czeka
+     (`Buffered(8)`), nie odpada.
+  Przy okazji: **`menu_item` trzymał martwy stan** (`blk_menu_pick`, którego nikt nie czytał) → blok
+  jest czysty; **dziewięć bramek długości miało dziewięć własnych granic** (`dialog_title(0)` → 400,
+  `pass_shape(4)` → 422 za to samo) → jedna reguła `_shape_len(n, lo, hi)`: ujemna = 422, poniżej
+  zakresu = 400, powyżej = 413; **hash w `login_pair` był kopią `hash_djb2`** → jeden `_djb2(n)`;
+  a przykład zwracał wymyślone `503` na `Buffered` → trójstan `1000+d`/`2000+e`, żeby nie nazywać
+  transportu kodem HTTP.
 - **Testy:** `tests/std/test_blocks.core` 12 → **18 testów** (pięć nowych po jednym na grupę +
-  test niezależnych liczników bramek). Suite: **101 plików, 304/304 testy**, coverage 82.1%,
+  test niezależnych liczników bramek). Suite: **101 plików, 304/304 testy**, coverage 82.2%,
   branches 67.1%, `Untested std modules (0)`.
 - **Dokumentacja:** `docs/BLOCKS_REFERENCE.md` — 100 wierszy w tabeli (grupy H–L z opisem, klasą
   `@rate`, wejściami i kodami odrzuceń) + rozszerzony indeks; `docs/CORE8.md` §16 — 100 bloków,

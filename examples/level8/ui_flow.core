@@ -61,55 +61,60 @@ fn deny(code: i64) -> i64 {
     return code
 }
 
-# Jedno podejście: 0 = przyjęte, inaczej kod odrzucenia (503 = okno zajęte).
+# Jedno podejście. Zwrotka to **trójstan zakodowany w jednej liczbie**, tak jak w testach:
+#   0          przyjęte
+#   1000 + d   Buffered(d) — nie teraz, wróć później (okno zajęte)
+#   2000 + e   Dropped(e)  — odrzucone z kodem kształtu
+# Wcześniej przykład zwracał wymyślone `503` na Buffered, czyli mieszał transport z kodem HTTP —
+# dokładnie to, czego CORE8 §13.2 zabrania.
 fn run_dialog(u: i64, p: i64) -> i64 {
     # 1. bramka: jeśli okno wisi, to nie jest błąd, tylko „wróć później"
     match blocks.dialog_busy(1) {
         Ok(v) { }
-        Buffered(d) { return deny(503) }
-        Dropped(e) { return deny(e) }
+        Buffered(d) { return deny(1000 + d) }
+        Dropped(e) { return deny(2000 + e) }
     }
     # 2. kształt okna: kind = 2 (login), 2 przyciski
     spec = 2 | (2 << 4)
     match blocks.dialog_open(spec) {
         Ok(v) { }
-        Buffered(d) { return deny(503) }
-        Dropped(e) { return deny(e) }
+        Buffered(d) { return deny(1000 + d) }
+        Dropped(e) { return deny(2000 + e) }
     }
     # 3-4. kształt wejść
     match blocks.user_shape(u) {
         Ok(v) { }
-        Buffered(d) { return deny(503) }
-        Dropped(e) { return deny(e) }
+        Buffered(d) { return deny(1000 + d) }
+        Dropped(e) { return deny(2000 + e) }
     }
     match blocks.pass_shape(p) {
         Ok(v) { }
-        Buffered(d) { return deny(503) }
-        Dropped(e) { return deny(e) }
+        Buffered(d) { return deny(1000 + d) }
+        Dropped(e) { return deny(2000 + e) }
     }
     # 5. para wejść: hash tylko z poprawnie ukształtowanej pary
     match blocks.login_pair(u, p) {
         Ok(h) { hh = h }
-        Buffered(d) { return deny(503) }
-        Dropped(e) { return deny(e) }
+        Buffered(d) { return deny(1000 + d) }
+        Dropped(e) { return deny(2000 + e) }
     }
     # 6. token jednorazowy
     match blocks.token_check(hh) {
         Ok(t) { }
-        Buffered(d) { return deny(503) }
-        Dropped(e) { return deny(e) }
+        Buffered(d) { return deny(1000 + d) }
+        Dropped(e) { return deny(2000 + e) }
     }
     # 7. rola: przyjęte logowanie jest logowaniem użytkownika
     match blocks.role_of(1) {
         Ok(r) { last_role = r }
-        Buffered(d) { return deny(503) }
-        Dropped(e) { return deny(e) }
+        Buffered(d) { return deny(1000 + d) }
+        Dropped(e) { return deny(2000 + e) }
     }
     # 8. zamknięcie okna zwalnia bramkę
     match blocks.dialog_close(1) {
         Ok(v) { }
-        Buffered(d) { return deny(503) }
-        Dropped(e) { return deny(e) }
+        Buffered(d) { return deny(1000 + d) }
+        Dropped(e) { return deny(2000 + e) }
     }
     return 0
 }
@@ -125,7 +130,7 @@ fn main() -> i64 {
     c409 = 0
     c413 = 0
     c422 = 0
-    c503 = 0
+    cbuffered = 0
     last_bar = 0
     last_spark = 0
     cols = 0
@@ -147,11 +152,15 @@ fn main() -> i64 {
             }
         } else {
             denied = denied + 1
-            if rc == 400 { c400 = c400 + 1 }
-            if rc == 409 { c409 = c409 + 1 }
-            if rc == 413 { c413 = c413 + 1 }
-            if rc == 422 { c422 = c422 + 1 }
-            if rc == 503 { c503 = c503 + 1 }
+            if rc >= 2000 {
+                code = rc - 2000
+                if code == 400 { c400 = c400 + 1 }
+                if code == 409 { c409 = c409 + 1 }
+                if code == 413 { c413 = c413 + 1 }
+                if code == 422 { c422 = c422 + 1 }
+            } else {
+                cbuffered = cbuffered + 1     // Buffered: nie teraz, nie „błąd"
+            }
         }
         i = i + 1
     }
@@ -184,7 +193,7 @@ fn main() -> i64 {
         Dropped(e) { }
     }
 
-    print("ui accepted={accepted} denied={denied} codes=400:{c400},409:{c409},413:{c413},422:{c422},503:{c503}")
+    print("ui accepted={accepted} denied={denied} codes=400:{c400},409:{c409},413:{c413},422:{c422} buffered={cbuffered}")
     print("ui chart rows={accepted} bar={last_bar} spark={last_spark} cols={cols} role={last_role}")
     print("ui session ninth={ninth} (1000+d = czeka, nie odrzucone)")
     return 0
