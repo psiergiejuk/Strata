@@ -1,0 +1,193 @@
+//! `ui_flow.core` — okno dialogowe + para logowania + wykres, wszystko z `std.blocks`
+//!
+//! Po co jest druga paczka bloków (51–100): te same reguły trójstanu co w `login_flow.core`,
+//! ale na zdarzeniach UI. Potok czyta się jak lista rzeczy do zrobienia:
+//!
+//!   1. `dialog_busy`      — czy jakieś okno już wisi (Buffered = wróć później)
+//!   2. `dialog_open`      — kształt okna: kind 0..3, 1..3 przyciski
+//!   3. `user_shape`       — użytkownik 1..999999
+//!   4. `pass_shape`       — hasło 8..128 znaków
+//!   5. `login_pair(u, p)` — **para wejść**: oba muszą być kształtne, dopiero wtedy hash
+//!   6. `token_check`      — token jednorazowy (powtórka = `Dropped(409)`)
+//!   7. `role_of`          — 0 gość / 1 użytkownik / 2 administrator
+//!   8. `dialog_close`     — zwalnia bramkę `dialog_busy`
+//!
+//! Na końcu wynik idzie na „wykres": `bar_height` skaluje licznik do wysokości słupka (0..40 px),
+//! `spark_char` zamienia 0..7 na znak iskry ▁..█, `report_cols` pilnuje szerokości kolumny.
+//!
+//! `Buffered` po drodze nie jest błędem: `dialog_busy` mówi „okno jest otwarte, wróć później",
+//! `session_open` — „jest już 8 sesji". Odrzucenie (`Dropped`) to zawsze kształt, nie ocena
+//! użytkownika: 400 zły kształt, 409 duplikat, 413 za duże, 422 zły format, 429 tempo.
+
+import std.blocks
+
+@core(5)
+
+# Próby logowania: (użytkownik, hasło).
+#   0        = brak użytkownika (400)
+#   hasło 4  = za krótkie (422)
+#   1000000  = użytkownik za duży (413)
+#   128      = brzeg hasła, przechodzi
+#   powtórka (42, 12) = ten sam hash, token już zużyty (409)
+table attempts[6] {
+    u: i64
+    p: i64
+}
+
+fn seed_attempts() -> i64 {
+    attempts.u[0] = 42          attempts.p[0] = 12
+    attempts.u[1] = 0           attempts.p[1] = 12
+    attempts.u[2] = 42          attempts.p[2] = 4
+    attempts.u[3] = 1000000     attempts.p[3] = 12
+    attempts.u[4] = 7           attempts.p[4] = 128
+    attempts.u[5] = 42          attempts.p[5] = 12
+    return 0
+}
+
+var last_role: i64
+
+# Zamknięcie okna na ścieżce odrzucenia: bez tego bramka `dialog_busy` zostałaby zamknięta
+# na zawsze i każde kolejne podejście dostałoby 503.
+fn close_dialog() -> i64 {
+    match blocks.dialog_close(1) {
+        Ok(v) { return v }
+        Buffered(d) { return 0 }
+        Dropped(e) { return 0 }
+    }
+}
+
+fn deny(code: i64) -> i64 {
+    close_dialog()
+    return code
+}
+
+# Jedno podejście: 0 = przyjęte, inaczej kod odrzucenia (503 = okno zajęte).
+fn run_dialog(u: i64, p: i64) -> i64 {
+    # 1. bramka: jeśli okno wisi, to nie jest błąd, tylko „wróć później"
+    match blocks.dialog_busy(1) {
+        Ok(v) { }
+        Buffered(d) { return deny(503) }
+        Dropped(e) { return deny(e) }
+    }
+    # 2. kształt okna: kind = 2 (login), 2 przyciski
+    spec = 2 | (2 << 4)
+    match blocks.dialog_open(spec) {
+        Ok(v) { }
+        Buffered(d) { return deny(503) }
+        Dropped(e) { return deny(e) }
+    }
+    # 3-4. kształt wejść
+    match blocks.user_shape(u) {
+        Ok(v) { }
+        Buffered(d) { return deny(503) }
+        Dropped(e) { return deny(e) }
+    }
+    match blocks.pass_shape(p) {
+        Ok(v) { }
+        Buffered(d) { return deny(503) }
+        Dropped(e) { return deny(e) }
+    }
+    # 5. para wejść: hash tylko z poprawnie ukształtowanej pary
+    match blocks.login_pair(u, p) {
+        Ok(h) { hh = h }
+        Buffered(d) { return deny(503) }
+        Dropped(e) { return deny(e) }
+    }
+    # 6. token jednorazowy
+    match blocks.token_check(hh) {
+        Ok(t) { }
+        Buffered(d) { return deny(503) }
+        Dropped(e) { return deny(e) }
+    }
+    # 7. rola: przyjęte logowanie jest logowaniem użytkownika
+    match blocks.role_of(1) {
+        Ok(r) { last_role = r }
+        Buffered(d) { return deny(503) }
+        Dropped(e) { return deny(e) }
+    }
+    # 8. zamknięcie okna zwalnia bramkę
+    match blocks.dialog_close(1) {
+        Ok(v) { }
+        Buffered(d) { return deny(503) }
+        Dropped(e) { return deny(e) }
+    }
+    return 0
+}
+
+fn main() -> i64 {
+    blocks.reset_all()
+    seed_attempts()
+    last_role = 0
+
+    accepted = 0
+    denied = 0
+    c400 = 0
+    c409 = 0
+    c413 = 0
+    c422 = 0
+    c503 = 0
+    last_bar = 0
+    last_spark = 0
+    cols = 0
+
+    i = 0
+    loop i < 6 {
+        rc = run_dialog(attempts.u[i], attempts.p[i])
+        if rc == 0 {
+            accepted = accepted + 1
+            match blocks.bar_height(accepted * 10, 40) {
+                Ok(h) { last_bar = h }
+                Buffered(d) { last_bar = 0 }
+                Dropped(e) { last_bar = 0 }
+            }
+            match blocks.spark_char(accepted) {
+                Ok(ch) { last_spark = ch }
+                Buffered(d) { last_spark = 0 }
+                Dropped(e) { last_spark = 0 }
+            }
+        } else {
+            denied = denied + 1
+            if rc == 400 { c400 = c400 + 1 }
+            if rc == 409 { c409 = c409 + 1 }
+            if rc == 413 { c413 = c413 + 1 }
+            if rc == 422 { c422 = c422 + 1 }
+            if rc == 503 { c503 = c503 + 1 }
+        }
+        i = i + 1
+    }
+
+    # Szerokość kolumny raportu też jest bramkowana kształtem.
+    match blocks.report_cols(40) {
+        Ok(c) { cols = c }
+        Buffered(d) { cols = 0 }
+        Dropped(e) { cols = 0 }
+    }
+
+    # Sesja: osiem równoległych, dziewiąta czeka (Buffered), nie jest odrzucana.
+    s = 0
+    loop s < 8 {
+        match blocks.session_open(s) {
+            Ok(v) { }
+            Buffered(d) { }
+            Dropped(e) { }
+        }
+        s = s + 1
+    }
+    match blocks.session_open(9) {
+        Ok(v) { ninth = v }
+        Buffered(d) { ninth = 1000 + d }
+        Dropped(e) { ninth = 2000 + e }
+    }
+    match blocks.session_close(1) {
+        Ok(v) { }
+        Buffered(d) { }
+        Dropped(e) { }
+    }
+
+    print("ui accepted={accepted} denied={denied} codes=400:{c400},409:{c409},413:{c413},422:{c422},503:{c503}")
+    print("ui chart rows={accepted} bar={last_bar} spark={last_spark} cols={cols} role={last_role}")
+    print("ui session ninth={ninth} (1000+d = czeka, nie odrzucone)")
+    return 0
+}
+
+exit(main())
