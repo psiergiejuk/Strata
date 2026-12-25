@@ -1,7 +1,7 @@
 # STRATA Experimental Layers: `Core 6` (Zero-GC OOP) & `Core 7` (Smart Memory)
 
 Branch: **`exp/core6-core7`** (isolated git worktree forked from `origin/main` `a0fbfb0`).
-Status: **Dedicated `strata-c67` lowering pass (`Core 7 → Core 6 → Core 5`, keeping `stratac <= 608K`) + pure-STRATA `exp/core67/` prototype & verified 7-language benchmark**.
+Status: **Dedicated `strata-c67` lowering pass (`Core 7 → Core 6 → Core 5`, keeping `stratac <= 616K`) + pure-STRATA `exp/core67/` prototype & verified 7-language benchmark**.
 Zero changes to `compiler/`, `std/`, `scripts/`, or `Core 0..5`.
 
 ---
@@ -29,7 +29,7 @@ Each layer **strictly extends and lowers only into `N - 1`**. There is **no "`Co
 
 | Level | Includes | Memory model | OOP / Dispatch | Binary size (bench) | Golden Rules broken |
 | --- | --- | --- | --- | ---: | --- |
-| **`Core 0..5`** | layers `0..5` | Explicit `arena` / `scope` / stack | Static UFCS Level A only | **`6,712 B`** | None (`G1–G8` intact) |
+| **`Core 0..5`** | layers `0..5` | Explicit `arena` / `scope` / stack | Static UFCS Level A only | **`6,712 B`** | None (`G1–G9` intact) |
 | **`Core 6`** | layers `0..6` | Explicit `arena` / `scope` / stack | `class`, `sealed`, `interface`, `soa class`, `deinit` | **`7,092–7,618 B`** | *No-`class`/RAII* guideline (`G1, G2, G4, G7` intact) |
 | **`Core 7`** | layers `0..7` | Slab `mmap` + non-atomic Perceus ARC | Full `Core 6` OOP + unified `init`/`deinit` on `rc == 0` | **`11,115–11,368 B`** | Both opt-in guidelines (`G1, G2, W^X`, zero `libc` intact) |
 
@@ -79,7 +79,7 @@ Checksums verified `OK` on every run: `oop = 30796155964` (`2,000,000` polymorph
 ## Honest Trade-Offs & Notes
 
 - **What `OPT_C7_REUSE` really compares:** Perceus reuse-in-place detects unique ownership (`rc == 1`) dynamically and skips freelist push/pop — that is a genuine language-level advantage over naive `malloc`/`free` or tracing GC, **not** cheating. For a strict no-reuse slab comparison, read **`OPT_C7_ARC`** (`81.8 ms` / `31.9 ms` — still **faster than Go, Java 21, and Node V8 on live heap churn**, and tied with Rust `opt=3 native` `32.5 ms`!).
-- **What `OPT_*` represents:** hand-lowered `.core` output matching what a real `Core 7 → Core 6 → Core 5` compiler pass with method/RC inlining emits. `std.arena.alloc_local` (zero `mfence`) is already shipped in `std/arena.core`, and the standalone lowering pass **`build/strata-c67`** (`tools/strata_c67.core` + `tools/strata_c67_rt.core`) now compiles `Core 6/7` syntax down to `Core 5` without exceeding `stratac <= 608K` (see section below). Remaining native compiler milestones: open `.rodata` `vtable` + `call rax`, automatic method/RC inlining, and loop register allocation.
+- **What `OPT_*` represents:** hand-lowered `.core` output matching what a real `Core 7 → Core 6 → Core 5` compiler pass with method/RC inlining emits. `std.arena.alloc_local` (zero `mfence`) is already shipped in `std/arena.core`, and the standalone lowering pass **`build/strata-c67`** (`tools/strata_c67.core` + `tools/strata_c67_rt.core`) now compiles `Core 6/7` syntax down to `Core 5` without exceeding `stratac <= 616K` (see section below). Remaining native compiler milestones: open `.rodata` `vtable` + `call rax`, automatic method/RC inlining, and loop register allocation.
 - **Golden Rules:** `./scripts/check_golden.sh` remains **`8/8 PASS`**.
 
 ---

@@ -1864,7 +1864,7 @@ EOF
 [ "$("$STRATA" run "$TMP/c8_first_arm.core")" = "first-arm 204" ]
 # Paczka 51-100 w praktyce: ui_flow.core (dialog + para logowania + wykres).
 UI_OUT="$("$STRATA" run "$ROOT/examples/level8/ui_flow.core")"
-printf '%s\n' "$UI_OUT" | grep -q '^ui accepted=2 denied=4 codes=400:1,409:1,413:1,422:1,503:0$'
+printf '%s\n' "$UI_OUT" | grep -q '^ui accepted=2 denied=4 codes=400:2,409:1,413:1,422:0 buffered=0$'
 printf '%s\n' "$UI_OUT" | grep -q '^ui chart rows=2 bar=8 spark=9603 cols=40 role=1$'
 printf '%s\n' "$UI_OUT" | grep -q '^ui session ninth=1008'
 # Biblioteka ma dokładnie 100 bloków i wszystkie mają @rate (E8024 pilnuje reszty).

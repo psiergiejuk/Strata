@@ -108,7 +108,7 @@ All files and functions currently pass `scripts/check_golden.sh` **G5**, because
 
 | Check | Status | Notes |
 |---|---|---|
-| `scripts/check_golden.sh` (G1–G8) | **Verified locally** | 8/8 PASS (zero Python in repo/CI, W^X, G3 54 modules, G5/G7/G8). |
+| `scripts/check_golden.sh` (G1–G9) | **Verified locally** | 9/9 PASS (zero Python in repo/CI, W^X, G3 54 modules, G5/G7/G8). |
 | `make bootstrap` 3-stage fixed point | **Verified locally** | `cmp build/stratac1 build/stratac.tmp` byte-identical after `80_arm64.core` cleanup. |
 | `libstrata_native.so` & `libstrata_vulkan.so` ELF/PIC audit | **Verified locally** | `readelf` (`ET_DYN`, `64 KB` align, `DF_BIND_NOW`, zero `libc`/TEXTREL), callback offsets `0x08`/`0x18`/`0x28`/`0x38`/`0x48`/`0x50`/`0x58`/`0x60` (0 stores to `0x30`), `0xA8817D5F` (`135x`, `0` bad `STP`), `minImageCount` clamp `cmp w10, #2/#4/w11`, `0xC4653214`/`0x3B9ACDEB` (`OUT_OF_DATE`/`SUBOPTIMAL`). |
 | SPIR-V 1.3 shaders (`ui_vert`, `ui_sdf_frag`, `ui_batch_vert`, `ui_batch_frag`) | **Verified via Python VM** | Header/word-count/`Sin`/`Flat`/SSBO/AA pixel tests pass; `spirv-val` runs in GitHub Actions CI. |

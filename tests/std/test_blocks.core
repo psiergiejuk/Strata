@@ -388,7 +388,8 @@ test "I login/sesja: para wejść, token jednorazowy, bramka prób" {
     blocks.reset_all()
     assert(w_user_shape(0) == 3000400)
     assert(w_user_shape(1000000) == 3000413)
-    assert(w_pass_shape(4) == 3000422)
+    assert(w_pass_shape(4) == 3000400)        // za mało = poza zakresem (400), nie „zły format"
+    assert(w_pass_shape(0 - 1) == 3000422)    // ujemna długość = zły format (422)
     assert(w_pass_shape(12) == 1000012)
     // para: oba wejścia muszą być kształtne, inaczej Dropped
     assert(w_login_pair(42, 4) == 3000422)
@@ -396,6 +397,8 @@ test "I login/sesja: para wejść, token jednorazowy, bramka prób" {
     assert(w_login_pair(42, 12) == w_login_pair(42, 12))
     assert(w_token_check(7) == 1000007)
     assert(w_token_check(7) == 3000409)       // powtórka tego samego tokenu
+    // 263 & 255 == 7: inny token o tym samym adresie NIE jest powtórką (klucz jest sprawdzany)
+    assert(w_token_check(263) == 1000263)
     assert(w_role_of(2) == 1000002)
     assert(w_role_of(3) == 3000400)
     // bramka prób: 2 dozwolone, trzecia to 429; reset odblokowuje
@@ -404,10 +407,18 @@ test "I login/sesja: para wejść, token jednorazowy, bramka prób" {
     assert(w_attempt_budget(2) == 3000429)
     assert(w_lockout_reset(0) == 1000000)
     assert(w_attempt_budget(2) == 1000002)
-    // sesje: do 8 równolegle, powyżej Buffered
+    // sesje: tożsamość jest sprawdzana, do 8 równolegle
     blocks.reset_all()
     assert(w_session_open(1) == 1000001)
+    assert(w_session_open(1) == 3000409)      // ta sama sesja drugi raz = duplikat
     assert(w_session_close(1) == 1000001)
+    assert(w_session_close(1) == 3000409)     // zamykanie czegoś, czego nie ma
+    i = 0
+    loop i < 8 {
+        assert(w_session_open(10 + i) == 1000010 + i)
+        i = i + 1
+    }
+    assert(w_session_open(99) == 2000008)     // dziewiąta sesja czeka (Buffered(8)), nie odpada
 }
 
 test "J wykres/raport: skala słupka, oś, punkt, promile, iskra" {
@@ -468,14 +479,23 @@ test "L harmonogram: krok, debounce, cooldown, backoff, okno, slot" {
     // cooldown: po przyjęciu bramka zamyka się na jeden krok
     assert(w_cooldown(1) == 1000001)
     assert(w_cooldown(1) == 2000001)
+    // cooldown i okno zbierania to dwa różne pojęcia — nie dzielą już jednej zmiennej
+    blocks.reset_all()
+    assert(w_window_open(1) == 1000001)
+    assert(w_cooldown(5) == 1000005)
+    assert(w_window_close(1) == 1000001)
+    assert(w_cooldown(5) == 2000001)
     // okno: drugie otwarcie to duplikat (409)
     assert(w_window_open(1) == 1000001)
     assert(w_window_open(1) == 3000409)
     assert(w_window_close(1) == 1000001)
-    // round-robin po 8 slotach
+    // round-robin po 8 slotach, osobny pierścień na klucz
     assert(w_next_slot(0) == 1000000)
     assert(w_next_slot(0) == 1000001)
-    assert(w_heartbeat(5, 3) == 1000005)      // pierwsze bicie jest na czasie
-    assert(w_heartbeat(2, 3) == 3000422)      // czas wstecz to zły format, nie „spóźnienie"
-    assert(w_heartbeat(20, 3) == 2000015)     // luka 15 kroczy > gap=3 -> Buffered(15)
+    assert(w_next_slot(1) == 1000000)         // inny klucz = inny pierścień
+    assert(w_next_slot(0 - 1) == 3000422)     // ujemny klucz to zły format
+    assert(w_heartbeat(0, 3) == 1000000)      // 0 to poprawne pierwsze bicie (flaga „widziano")
+    assert(w_heartbeat(2, 3) == 1000002)      // luka 2 <= gap=3 -> na czasie
+    assert(w_heartbeat(1, 3) == 3000422)      // czas wstecz to zły format, nie „spóźnienie"
+    assert(w_heartbeat(20, 3) == 2000018)     // luka 18 > gap=3 -> Buffered(18)
 }

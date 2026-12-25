@@ -13,8 +13,12 @@ Wszystkie zwracają `Outcome[i64]` (trójstan `Ok` / `Buffered` / `Dropped`) i m
 `@rate(in:, out:)`. Zero alokacji, zero runtime'u — patrz [CORE8.md](CORE8.md) §13.2 (transport vs
 payload) i §16 (ta biblioteka).
 
-Kody odrzuceń: **204** brak dopasowania · **400** złe wejście · **409** duplikat · **413** za duże ·
-**422** niepoprawny format · **429** przekroczone tempo.
+Kody odrzuceń: **204** brak dopasowania (element wypada ze strumienia) · **400** poza zadeklarowanym
+zakresem / zły kształt · **409** duplikat (klucz już widziany) · **413** za duże · **422** niepoprawny
+format (np. wartość ujemna tam, gdzie nie ma sensu) · **429** przekroczone tempo.
+
+Te kody to **bramki kształtu i tempa, nie werdykty domenowe** (§13.2 CORE8): blok mówi „nie obsługuję
+tego wejścia", a nie „dane są złe".
 
 Każdy blok trzymający stan zeruje `blocks.reset_all()`; zapas dla `budget` ustawia `blocks.set_budget(n)`.
 
@@ -97,6 +101,18 @@ dialog/UI, login i sesja, wykres i raport, tekst oraz harmonogram. Wszystkie mó
 
 ### H–L. Paczka 51–100
 
+Bloki 51–100 mówią jednym payloadem `i64` i mają **jedną wspólną regułę kształtu**
+(`_shape_len(n, lo, hi)` w kodzie):
+
+| sytuacja | kod |
+|---|---|
+| wartość ujemna | **422** zły format |
+| poniżej dolnej granicy | **400** poza zadeklarowanym zakresem |
+| powyżej górnej granicy | **413** za duże |
+
+Wcześniej każdy blok miał własną, niespójną granicę (`dialog_title(0)` dawało 400, a
+`pass_shape(4)` 422 za to samo — za małą wartość).
+
 | # | Blok | `@rate` | Wejścia | Co robi |
 |---|---|---|---|---|
 | 51 | `dialog_open` | `in: R1, out: R1` | spec | spec = kind (0..3) \| buttons (1..3) przesunięte o 4: bramka kształtu okna |
@@ -107,15 +123,15 @@ dialog/UI, login i sesja, wykres i raport, tekst oraz harmonogram. Wszystkie mó
 | 56 | `dialog_choice` | `in: R1, out: R1` | n | wybór przycisku: 0 = zamknięcie krzyżykiem, 1..3 = przycisk |
 | 57 | `dialog_busy` | `in: R1, out: R1` | v | dopóki okno jest otwarte, nic nowego nie wchodzi (Buffered, nie Dropped) |
 | 58 | `dialog_close` | `in: R1, out: R1` | v | zamknięcie okna zwalnia bramkę `dialog_busy` |
-| 59 | `menu_item` | `in: R1, out: R1` | i | pozycja menu 0..9; wybór zapamiętany w module (jedna instancja, §16) |
+| 59 | `menu_item` | `in: R1, out: R1` | i | pozycja menu 0..9. Czysty kształt: wcześniej zapisywał `blk_menu_pick`, którego |
 | 60 | `hotkey` | `in: R100, out: R100` | c | ASCII litera/cyfra na kod akcji: 0..25 dla a..z, 100..109 dla 0..9 |
 | 61 | `user_shape` | `in: R1, out: R1` | u | identyfikator użytkownika 1..999999; 0 to brak, ujemny to zły format |
-| 62 | `pass_shape` | `in: R100, out: R100` | n | długość hasła 8..128: za krótkie 422, za długie 413 |
+| 62 | `pass_shape` | `in: R100, out: R100` | n | długość hasła 8..128: poniżej 8 → 400, powyżej 128 → 413, ujemna → 422 |
 | 63 | `login_pair` | `in: R1, out: R1` | u, p | dwa wejścia naraz: użytkownik i hasło muszą być oba kształtne. |
 | 64 | `token_issue` | `in: R1, out: R1` | seed | token z ziarna (ten sam algorytm co `hash_djb2`, inny klucz) |
-| 65 | `token_check` | `in: R1, out: R1` | tok | token jednorazowy: powtórka to 409, nie „fałsz" |
-| 66 | `session_open` | `in: R1, out: R1` | sid | do 8 równoległych sesji; powyżej Buffered(ile czeka), nie odrzucenie |
-| 67 | `session_close` | `in: R1, out: R1` | sid | zwalnia slot sesji |
+| 65 | `token_check` | `in: R1, out: R1` | tok | token jednorazowy: ten sam token drugi raz → 409 (klucz jest sprawdzany, nie tylko adres w tablicy) |
+| 66 | `session_open` | `in: R1, out: R1` | sid | sesja z tożsamością: ta sama `sid` drugi raz → 409; do 8 równoległych, dziewiąta czeka (`Buffered(8)`) |
+| 67 | `session_close` | `in: R1, out: R1` | sid | zwalnia slot sesji; zamykanie sesji, której nie ma → 409 |
 | 68 | `role_of` | `in: R1, out: R1` | level | 0 gość, 1 użytkownik, 2 administrator; inna wartość to zły kształt |
 | 69 | `attempt_budget` | `in: R100, out: R100` | n | bramka tempa prób logowania: ponad `n` prób to 429 |
 | 70 | `lockout_reset` | `in: R1, out: R1` | v | zerowanie licznika prób (po udanym logowaniu) |
@@ -147,7 +163,7 @@ dialog/UI, login i sesja, wykres i raport, tekst oraz harmonogram. Wszystkie mó
 | 96 | `window_close` | `in: R1, out: R1` | v | zamyka okno zbierania |
 | 97 | `heartbeat` | `in: R1, out: R1` | tick, gap | brak bicia przez `gap` kroczy to Buffered (czekamy), nie odrzucenie |
 | 98 | `deadline_ok` | `in: R1, out: R1` | ms | dodatni zapas czasu przechodzi, zerowy/ujemny to minięty termin (429) |
-| 99 | `next_slot` | `in: R1, out: R1` | v | round-robin po 8 slotach; zwraca numer slotu i przesuwa wskaznik |
+| 99 | `next_slot` | `in: R1, out: R1` | v | round-robin po 8 slotach **dla tego klucza**: `v` wybiera pierścień (16 pierścieni), |
 | 100 | `cron_min` | `in: R1, out: R1` | m | minuta 0..59; poza zakresem to zły kształt |
 
 ## Reguły, których te bloki pilnują

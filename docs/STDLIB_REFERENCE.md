@@ -1,6 +1,6 @@
 # STRATA Standard Library Reference (64 Modules)
 
-Complete reference for all **64** `std.*` modules (`31,672` total lines; `64/64` pass `strata core-level --check-imports` with zero `E6010` / `E6900`). Every module is opt-in and **tree-shaken to 0 bytes** when unused. Zero `extern "C"`, zero `malloc()`, zero `free()` (enforced by Golden Rule G4).
+Complete reference for all **64** `std.*` modules (`31,691` total lines; `64/64` pass `strata core-level --check-imports` with zero `E6010` / `E6900`). Every module is opt-in and **tree-shaken to 0 bytes** when unused. Zero `extern "C"`, zero `malloc()`, zero `free()` (enforced by Golden Rule G4).
 
 Import syntax: `import std.<name>` — called via `<name>.<fn>(...)`.
 
@@ -340,7 +340,7 @@ See [GAME_TUTORIAL.md](GAME_TUTORIAL.md) for a step-by-step platformer guide usi
 
 ## 11. Core 8 Blocks
 
-### `std.blocks` (`1039` L) — Starter Block Library (100 blocks)
+### `std.blocks` (`1058` L) — Starter Block Library (100 blocks)
 - 100 bloków `-> Outcome[i64]` z obowiązkowym `@rate(in:, out:)`: kształt danych
   (`pass`, `clamp`, `abs_v`, `negate`, `scale2`, `sign_of`, `floor_to_10`, `reject`), walidacja
   (`require_pos`, `require_nonzero`, `not_negative`, `max_val`, `in_range`, `even_only`, `odd_only`,

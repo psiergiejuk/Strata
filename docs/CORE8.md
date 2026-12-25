@@ -1106,10 +1106,15 @@ match blocks.dialog_close(1)     { Ok(v) { } ... }
 Measured output for six attempts `[(42,12), (0,12), (42,4), (1000000,12), (7,128), (42,12)]`:
 
 ```
-ui accepted=2 denied=4 codes=400:1,409:1,413:1,422:1,503:0
+ui accepted=2 denied=4 codes=400:2,409:1,413:1,422:0 buffered=0
 ui chart rows=2 bar=8 spark=9603 cols=40 role=1
 ui session ninth=1008 (1000+d = czeka, nie odrzucone)
 ```
+
+Both `400`s are *range* failures (missing user, password shorter than 8) — `pass_shape` answers 400,
+not 422, because 422 is reserved for malformed values such as a negative length. The example itself
+returns `0 / 1000+d / 2000+e` instead of inventing an HTTP-looking `503` for `Buffered`: the
+tri-state is the transport, and user code must not rename it.
 
 Two things it makes visible that prose hides:
 

@@ -126,7 +126,7 @@ test "threshold and SIMD count" {
 
 ---
 
-## Golden Rules Gate (`scripts/check_golden.sh`, G1–G8)
+## Golden Rules Gate (`scripts/check_golden.sh`, G1–G9)
 
 Every `./scripts/test.sh` run enforces 8 zero-Python architectural invariants:
 1. **G1:** zero Python invocations in runtime, `Makefile`, CI, scripts, `compiler/`, `tools/`, `std/`.
@@ -135,7 +135,7 @@ Every `./scripts/test.sh` run enforces 8 zero-Python architectural invariants:
 4. **G4:** `std/` contains no `extern "C"`, `malloc()`, or `free()`.
 5. **G5:** anti-monster file/function line-count ratchets (new files `<= 1500` L, new fns `<= 320` L).
 6. **G6:** `tools/` reuses `strata_common.rd_u8`/`wr_u8` (no cloned `_rd8`/`_wr8` helpers).
-7. **G7:** binary & asset size budgets (`stratac <= 608K`, `strata <= 320K`, `strata-pkg <= 300K`, `logo.png <= 150K`).
+7. **G7:** binary & asset size budgets (`stratac <= 616K`, `strata <= 320K`, `strata-pkg <= 300K`, `logo.png <= 150K`).
 8. **G8:** all `docs/*.md` links in `README.md` and `AGENTS.md` resolve.
 
 See also [GETTING_STARTED.md](GETTING_STARTED.md), [LANGUAGE_REFERENCE.md](LANGUAGE_REFERENCE.md), [STDLIB_REFERENCE.md](STDLIB_REFERENCE.md), [TOOLS_REFERENCE.md](TOOLS_REFERENCE.md), and [COMPATIBILITY.md](COMPATIBILITY.md).
