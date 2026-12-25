@@ -2575,6 +2575,11 @@ fn parse_fn() {
                     g_slvar_cnt = slid + 1
                     alloc_anon_slots(1)
                     nparams += 1
+                    if is_clone == 0 and g_fn_psl_cnt < 4096 {
+                        fn_psl.fid[g_fn_psl_cnt] = fid
+                        fn_psl.p_idx[g_fn_psl_cnt] = l_idx
+                        g_fn_psl_cnt = g_fn_psl_cnt + 1
+                    }
                     g_tok_i += 4
                 } else if tok.kind[g_tok_i + 1] == 1 and tok.kind[g_tok_i + 2] == 29 and tok.kind[g_tok_i + 3] == 1 {
                     # Qualified nominal handle parameter: a: arena.Arena
@@ -2801,6 +2806,7 @@ fn parse_core1_fn() {
 
     eat(4)
     nparams = 0
+    lpi = 0
     if peek_kind() != 5 {
         loop 1 == 1 {
             pidx = g_tok_i
@@ -2810,11 +2816,19 @@ fn parse_core1_fn() {
                 if tok.kind[g_tok_i + 1] == 30 {
                     # []u8 slice param takes 2 stack args (ptr, len)
                     nparams += 1
+                    # `core1` declarations get an E8025 shape check too: without this entry the
+                    # call site could not tell `sys.slice_ptr(x)` (slice) from `f(x)` (scalar).
+                    if g_fn_psl_cnt < 4096 {
+                        fn_psl.fid[g_fn_psl_cnt] = fid
+                        fn_psl.p_idx[g_fn_psl_cnt] = lpi
+                        g_fn_psl_cnt = g_fn_psl_cnt + 1
+                    }
                     g_tok_i += 4
                 } else {
                     g_tok_i += 2
                 }
             }
+            lpi += 1
             if peek_kind() == 15 {
                 adv()
             } else {
@@ -3775,59 +3789,9 @@ fn parse_stmt() -> i64 {
     # Assignment: ident = "str" / ident = s[a..b] / ident = StructName(args...) / ident = expr
     if tok.kind[idx + 1] == 6 {
         rhs_idx = idx + 2
-        # String slice literal: s = "STRATA"
+        # String slice literal: s = "STRATA" (helper lives in 32_decls: parse_stmt is G5-ratcheted)
         if tok.kind[rhs_idx] == 3 {
-            ss = tok.start[rhs_idx]
-            sl = tok.length[rhs_idx]
-            ro_start = g_ro_len
-            ro_p = ro_start
-            si = 0
-            loop si < sl {
-                ch = src[ss + si]
-                if ch == 92 and si + 1 < sl {
-                    nxt = src[ss + si + 1]
-                    if nxt == 110 {
-                        rodata[ro_p] = 10
-                    } else if nxt == 116 {
-                        rodata[ro_p] = 9
-                    } else if nxt == 114 {
-                        rodata[ro_p] = 13
-                    } else {
-                        rodata[ro_p] = nxt
-                    }
-                    ro_p += 1
-                    si += 2
-                    continue
-                }
-                rodata[ro_p] = ch
-                ro_p += 1
-                si += 1
-            }
-            byte_len = ro_p - ro_start
-            rodata[ro_p] = 0
-            g_ro_len = ro_p + 1
-            dst_slot = find_slicevar_slot(s, l)
-            if dst_slot < 0 {
-                dst_slot = (g_var_cnt - g_var_base) + 1
-                alloc_anon_slots(2)
-                slid = g_slvar_cnt
-                slicevars.start[slid] = s
-                slicevars.length[slid] = l
-                slicevars.ptr_slot[slid] = dst_slot
-                slicevars.scope_dep[slid] = 0
-                slicevars.from_scope[slid] = 0
-                g_slvar_cnt = slid + 1
-            }
-            # lea rax, [rip + ro_start]; mov [rbp - dst_slot*8], rax
-            emit_hex("488D05")
-            add_ro_reloc(ro_start)
-            emit_hu32("488985", 0 - dst_slot * 8)
-            # mov rax, byte_len; mov [rbp - (dst_slot+1)*8], rax
-            emit_hex("48B8")
-            emit_u64(byte_len)
-            emit_hu32("488985", 0 - (dst_slot + 1) * 8)
-            g_tok_i = rhs_idx + 1
-            return 0
+            if emit_str_assign(s, l, rhs_idx) == 1 { return 0 }
         }
         # Sub-slice: sub = s[a..b]
         if tok.kind[rhs_idx] == 1 and tok.kind[rhs_idx + 1] == 30 {

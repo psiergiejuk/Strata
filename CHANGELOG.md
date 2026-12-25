@@ -1,5 +1,29 @@
 # Changelog
 
+## v0.9.3 (nieopublikowane) — E8025: koniec cichych awarii kształtu
+
+- **`[]u8` i `i64` to dwa różne kształty (2 sloty vs 1) i kompilator wreszcie tego pilnuje.**
+  Wcześniej mieszanie ich kompilowało się i psuło stos **po cichu**:
+  - `f("abc")` z `fn f(v: i64)` → kaleczy odczytywał fragment wskaźnika (`v + 1` drukowało `5`),
+    a każdy następny argument był przesunięty o jeden slot;
+  - `"Ahoj" |> blk` → program kompilował się i **nic nie drukował**: `match` nie łapał żadnego
+    arm-a, ani `Ok`, ani `Buffered`, ani `Dropped` (brakowało też błędu — instrukcja po prostu
+    znikała razem z całym `match` na niej);
+  - `x = "ab" |> blk` / `x = "ab" + 1` → ogon linii był po cichu zjadany.
+  Teraz wszystko to jest **`E8025`** z konkretną podpowiedzią (`p.ptr` / `p.len` / `buf`).
+  Kierunek poprawny zostaje: parametr `[]u8` nadal dostaje oba sloty — pin w teście
+  (`c8_sl_len("Ahoj") == 4`, `sl = b[0..2]` → `2`).
+- **Mechanika:** tabela `fn_psl` zapisuje, które *logiczne* parametry są slice'ami (także dla
+  deklaracji `core1`, czyli `sys.*`), a call site porównuje to z kształtem argumentu; `|>` odrzuca
+  LHS-slice, bo potok przenosi i sprząta jeden slot; literał stringa w wyrażeniu już nie „przemija".
+  Nowa funkcja `emit_str_assign` (w `32_decls.core`) trzyma `parse_stmt` pod ratchetem G5.
+- **Proof of teeth:** te same cztery programy na kompilatorze **przed** poprawką (`origin/main`)
+  przechodzą `check` czysto (`OK`, 0×`E8025`) i zachowują się cicho źle; po poprawce dają `E8025`.
+  Piny: `scripts/test.sh` grupa 28 (`c8_bad8/9/10`, `c8_ok8`) + test w `tests/core8/`.
+- **Znalezione przy okazji:** `scripts/test.sh` wołał `file.read_cstr("/tmp", …)` — literał do
+  parametru `i64`. Działało przez przypadek; teraz `sys.slice_ptr("/tmp")`.
+- `stratac` **594 570 B** (było 591 876; G7 zapas ~35,4 KB), 318 testów.
+
 ## v0.9.2 (nieopublikowane) — bloki, które naprawdę pracują
 
 - **`std.blocks`: 9 bloków usługowych (108 → 117).** Najostrzejszy punkt recenzji: biblioteka nie
