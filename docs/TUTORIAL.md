@@ -10,7 +10,7 @@ Welcome to **STRATA** — a layered native programming system (`Core 4 → Core 
 - **Testing & Verification:** [8. Tests & Mocking](#8-built-in-testing-static-di--safe-mocking) · [10. Debugging](#10-debugging-strata-debug--elf64--g-symbols) · [16. Mutation Testing & Verify](#16-built-in-mutation-testing-mutate--strata-mutate--verification-strata-verify)
 - **Systems, Platform & GUI:** [9. `core1 fn`](#9-single-module-descent-core1-fn) · [13. SUEF v1 Universal Binaries](#13-universal-native-binaries-suef-v1--1-file-for-linux--windows) · [14. Native GUI (`std.ui`)](#14-zero-libc-native-gui-stdui--headless-ui-tests--json-uidump) · [15. Concurrency & Atomics](#15-concurrency-hardware-atomics--subprocess) · [19. Shared-Memory IPC](#19-hardened-lock-free-shared-memory-ipc-stdipc)
 - **Tooling, Modules & Suite:** [11. Stage 2 `stratac`](#11-self-hosting-compiler-stage-2-stratac) · [17. `strata.toml` & JSON Protocol](#17-project-workflow-stratatoml--unified-json-protocol) · [20. Zero-Python Toolchain & Optimizer v1.2](#20-zero-python-native-toolchain--optimizer-v12) · [21. 15-Project Suite](#21-the-15-project-strata-suite-suite) · [22. Modularity, `@target` & Packages (v0.7.0)](#22-modularity-target-extern--packages-v070) · [24. Core 4 & Core 5 Ergonomics (`0.8.0`/`0.9.0`)](#24-core-4--core-5-ergonomics-080090)
-- **Production Features (R46–R58):** [25. Networking (`std.net` v2)](#25-networking-with-stdnet-v2-tcp-af_unix-epoll) · [26. `.spkg` Packages & Registries](#26-packages--static-registries-spkg-strata-pkg) · [27. Windows `.exe` Icons & SUEF v1](#27-windows-pe32-icons---icon--universal-suef-v1) · [28. Stack Budgets, Seccomp & Fuzzing](#28-static-stack-budgets-stracap-seccomp--fuzzing) · [29. Tensors & Opt-In Vulkan](#29-zero-gc-tensors-autograd--opt-in-vulkan-compute) · [30. REPL v3 & Golden Rules](#30-native-wx-repl-v3--golden-rules-gate)
+- **Production Features (R46–R58):** [25. Networking (`std.net` v2)](#25-networking-with-stdnet-v2-tcp-af_unix-epoll) · [26. `.spkg` Packages & Registries](#26-packages--static-registries-spkg-strata-pkg) · [27. Windows `.exe` Icons & SUEF v1](#27-windows-pe32-icons---icon--universal-suef-v1) · [28. Stack Budgets, Seccomp & Fuzzing](#28-static-stack-budgets-stracap-seccomp--fuzzing) · [29. Tensors & Opt-In Vulkan](#29-zero-gc-tensors-autograd--opt-in-vulkan-compute) · [30. REPL v4 & Golden Rules](#30-native-wx-repl-v3--golden-rules-gate)
 
 > New to STRATA? Start with [GETTING_STARTED.md](GETTING_STARTED.md). Need exact grammar or API lookup? See [LANGUAGE_REFERENCE.md](LANGUAGE_REFERENCE.md), [STDLIB_REFERENCE.md](STDLIB_REFERENCE.md), and [COMPATIBILITY.md](COMPATIBILITY.md).
 
@@ -279,7 +279,7 @@ make bootstrap
 sha256sum /tmp/stratac1 /tmp/stratac2   # bit-for-bit identical fixed point!
 ```
 
-`stratac` compiles itself in milliseconds and supports W^X ELF64, Windows PE32+, experimental `linux-arm64` AAPCS64 ELF64, native W^X REPL v3 (`--repl`), `for`, `not`, `struct` (SROA) + static UFCS Level A, `scope a { ... }`, `defer`, `test`/`assert`/`with mock`/`gui_test` (`--test`), `import`, `match`/`case` (incl. multi-pattern), `[]u8` slices, `-g` bounds checks, AVX2 SIMD `table.count`/`sum`/`min`/`max`, string interpolation, zero-heap `fmt(...)`, and `--xray`.
+`stratac` compiles itself in milliseconds and supports W^X ELF64, Windows PE32+, experimental `linux-arm64` AAPCS64 ELF64, native REPL v4 (`./strata repl`), `for`, `not`, `struct` (SROA) + static UFCS Level A, `scope a { ... }`, `defer`, `test`/`assert`/`with mock`/`gui_test` (`--test`), `import`, `match`/`case` (incl. multi-pattern), `[]u8` slices, `-g` bounds checks, AVX2 SIMD `table.count`/`sum`/`min`/`max`, string interpolation, zero-heap `fmt(...)`, and `--xray`.
 
 ---
 
@@ -585,7 +585,7 @@ STRATA ships a **100% pure-STRATA, zero-Python binary toolchain** compiled by th
 
 | Tool | Source | Size | Capability |
 |---|---|---:|---|
-| `stratac` | [`compiler/src/`](../compiler/src/) → `build/stratac_all.core` | 598K | Self-hosting Stage 2 compiler (`Stage 2 == Stage 3` bit-for-bit): W^X Linux ELF64 + W^X Windows PE32+ (`--windows`) + experimental `--arm64`/`--android`/`--rv32` + native W^X REPL v3 (`--repl`), structured diagnostics (`E1001`–`E2008`), `core1 fn`, `enum`, `Option`/`Result`/`?`, AVX2 SIMD, SHM IPC, OS threads, `scope`, `for ... in`, static UFCS Level A, `--xray`, `--json` (pass flags before `<input.core> <output_bin>`) |
+| `stratac` | [`compiler/src/`](../compiler/src/) → `build/stratac_all.core` | 575K | Self-hosting Stage 2 compiler (`Stage 2 == Stage 3` bit-for-bit): W^X Linux ELF64 + W^X Windows PE32+ (`--windows`) + experimental `--arm64`/`--android`/`--rv32`, structured diagnostics (`E1001`–`E2008`), `core1 fn`, `enum`, `Option`/`Result`/`?`, AVX2 SIMD, SHM IPC, OS threads, `scope`, `for ... in`, static UFCS Level A, `--xray`, `--json` (pass flags before `<input.core> <output_bin>`) |
 | `strata-exec` | [tools/strata_exec.core](../tools/strata_exec.core) | 44K | Zero-Python SUEF v1 loader (`memfd_create` + `execveat`, **50.6× faster** than Python) + FIPS 180-4 SHA-256 + `--inspect` JSON |
 | `strata-pack` | [tools/strata_pack.core](../tools/strata_pack.core) | 55K | Streaming SUEF v1 packer (byte-identical to Python) + RFC 4231 HMAC-SHA256 `sign` / `verify-sig` |
 
@@ -698,13 +698,17 @@ label = if v > 40 { 1 } else { 0 }
 print("sum={v} mod={v % 10} flag={label} next={if v == 42 { v + 1 } else { 0 }}")
 ```
 
-Run the native W^X in-memory x86-64 REPL on Linux (zero `libc`, zero VM, backed by atomic `__sys_wx_exec(code_ptr, size, arg0)` — strict `RW → RX → call → RW`, never `RWX`):
+Run the native REPL on Linux (zero `libc`, static W^X, zero VM):
 
 ```bash
-./strata repl
-# or directly with the self-hosted Stage 2 compiler:
-# stratac --repl
+./strata repl                      # REPL v4 — build/strata-repl, incremental stratac
+./strata repl examples/fib.core    # preload a script
 ```
+
+The legacy in-memory W^X **REPL v3** (`./strata repl --jit`, `./build/stratac --repl`) was removed in
+`v0.9.1` — it cost 42.6 KB of the G7 compiler budget and REPL v4 covers the same ground. Both entry
+points now print an explicit error and exit `2`. The `__sys_wx_exec` primitive itself is still there
+(strict `RW → RX → call → RW`, never `RWX`): see [examples/wx_exec_demo.core](../examples/wx_exec_demo.core).
 
 Inside the REPL, evaluate expressions (`+ - * / %`, `<< >> & ^ |`, comparisons, short-circuit `and`/`or`, `not`, `if ... { ... } else { ... }`), assign named variables (`=`, `+=`, `-=`, `*=`), and run `:vars`, `:reset`, `:help`, or `exit`. See runnable examples: [examples/ergonomics_demo.core](../examples/ergonomics_demo.core) and [examples/wx_exec_demo.core](../examples/wx_exec_demo.core).
 
@@ -903,29 +907,25 @@ Run the CPU and opt-in GPU benchmarks (default builds stay strictly static; `--v
 
 ---
 
-## 30. Native W^X REPL v3 & Golden Rules Gate
+## 30. Native REPL v4 & Golden Rules Gate
 
-REPL v3 (`./strata repl` / `stratac --repl`) adds trampoline-based function redefinition (existing callers see the new definition immediately!), `1024`-frame recursion stack guard, `div`/`mod`-by-zero recovery, rollback on failed definitions, `for`/`var`/`print`/expression-function shorthand, chunked `:load <file>`, TTY prompt, and script preload:
+REPL **v4** (`./strata repl` / `build/strata-repl`) compiles each entry incrementally through `stratac`, keeps transactional rollback, supports `import std.*`, `f64`, `struct`, `enum`, `table`, `buf`, `match` and Core 6/7 syntax through automatic `strata-c67` lowering, and offers `:help`, `:vars`, `:fns`, `:decls`, `:imports`, `:history`, `:save`, `:time`, `:type`, `:del`, `:clear`, `:reset` plus chunked `:load <file>`, a `termios` TTY editor and script preload. The in-memory JIT REPL v3 was removed in `v0.9.1`:
 
 ```bash
 ./strata repl
-# Inside REPL:
-# fn a() { return 1 }
-# fn b() { return a() }
-# b()           => 1
-# fn a() { return 2 }
-# b()           => 2
+# Inside REPL v4:
+# sq = fn(x: i64) -> i64 = x * x
+# sq(7)         => 49
 # :fns
-# :disasm
 # :load examples/fib.core
 # :reset
-# exit
+# :quit
 
 # Or preload a file directly:
 ./strata repl examples/fib.core
 ```
 
-Before submitting changes, run the zero-Python Golden Rules gate (enforces zero Python runtime/scripts, static zero-`libc`/W^X binaries, `features` JSON synced with all **58** `std/*.core` modules, no `malloc`/`free`/`extern "C"` in `std/`, file/function size ratchets, shared helpers, size budgets, and valid doc links):
+Before submitting changes, run the zero-Python Golden Rules gate (enforces zero Python runtime/scripts, static zero-`libc`/W^X binaries, `features` JSON synced with all **64** `std/*.core` modules, no `malloc`/`free`/`extern "C"` in `std/`, file/function size ratchets, shared helpers, size budgets, and valid doc links):
 
 ```bash
 ./scripts/check_golden.sh

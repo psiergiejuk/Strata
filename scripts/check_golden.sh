@@ -131,7 +131,6 @@ function file_limit(p) {
     # plus tag_clear()/g_last_tagged and the per-operator tag resets (file is 3003 lines).
     if (p == "compiler/src/30_symbols_expr.core") return 3030
     if (p == "tools/strata_pkg.core") return 2700
-    if (p == "compiler/src/60_repl.core") return 1520
     return 1500
 }
 function fn_limit(name) {
@@ -241,6 +240,10 @@ check_max_kb() {
 # `expect` panic path, honest `win_unsupported()` rejects (file I/O + syscall builtins that
 # would otherwise emit a Linux `syscall` into a PE) and the PE32+ `.reloc` section that makes
 # DYNAMIC_BASE/HIGH_ENTROPY_VA effective. Kept tight on purpose: bump only with a justification.
+# v0.9.1: 630 654 B (616 KB, 87 B headroom) after Core 8 + review fixes; legacy in-memory
+# REPL v3 (compiler/src/60_repl.core, 1 502 L) removed -> 588 406 B / 575 KB. The ceiling stays
+# at 616 KB on purpose: the next work (silent-wrong-code fixes in 40_stmt_fn) needs room, and a
+# ratchet nobody can move is not a ratchet. Bump only with a justification, as before.
 # Core 8 (superblocks) on top of 612 KB: the `|>` chain lowering + implicit Outcome-tag
 # propagation, `@rate` parsing with the E8020/E8021/E8024 checks, the Buffered/Dropped
 # constructors, the tri-state `match` arms, the review fixes (mend stack, tag state machine,

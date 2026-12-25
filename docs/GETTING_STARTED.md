@@ -35,7 +35,7 @@ make bootstrap
 After bootstrapping, `build/` holds all 9 zero-`libc` W^X binaries:
 
 - `build/strata` — CLI driver (`./strata` invokes it automatically)
-- `build/stratac` — Stage 2 self-hosted compiler, REPL v3 (`--repl`), PE32+, experimental `--arm64`
+- `build/stratac` — Stage 2 self-hosted compiler, PE32+, experimental `--arm64`
 - `build/strata-pkg` — `.spkg` package manager & registry client
 - `build/strata-fetch` — `path`/`git` dependency fetcher & `strata.lock` verifier
 - `build/strata-pack` — SUEF v1 universal packer & HMAC-SHA256 signer/verifier
@@ -129,7 +129,7 @@ See [PACKAGES.md](PACKAGES.md) for registry deployment, SemVer ranges, caching, 
 
 ---
 
-## 5. Interactive Native REPL v4 (`--jit` for v3)
+## 5. Interactive Native REPL v4
 
 On Linux `x86_64`, `./strata repl` launches the standalone native **REPL v4** (`build/strata-repl`, zero `libc`, static W^X): full Core 0..7 via incremental `stratac` + automatic `strata-c67` lowering, raw `termios` line editing (`↑/↓`, `←/→`, Home/End, Ctrl shortcuts, Tab completion), rollback on error, and 256 KB `:load`:
 
@@ -137,11 +137,10 @@ On Linux `x86_64`, `./strata repl` launches the standalone native **REPL v4** (`
 ./strata repl
 # Preload a script:
 ./strata repl examples/fib.core
-# Legacy in-memory W^X JIT REPL v3:
-./strata repl --jit
-# Or invoke the compiler directly:
-./build/stratac --repl
 ```
+
+The legacy in-memory W^X JIT **REPL v3** (`./strata repl --jit`, `./build/stratac --repl`) was removed in
+`v0.9.1` — both now print an explicit error and exit `2`. REPL v4 replaces it and shares no code with it.
 
 Useful REPL v4 commands: `:help`, `:vars`, `:fns`, `:decls`, `:imports`, `:history`, `:save <file>`, `:load <file>`, `:time <code>`, `:type <expr>`, `:del <name>`, `:clear`, `:reset`, `:quit`.
 

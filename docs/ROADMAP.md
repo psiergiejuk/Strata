@@ -80,7 +80,7 @@ Before adding any new feature to STRATA, ask:
 - [x] **M1 — Stage 2 Parity (`stratac`) & `%` Modulo:** `15/15` `suite/` `run` + `--test` parity, `@target(linux|windows)`, `pub fn`, Linux `extern` skipping, integer `%` modulo (C/x86 `idiv` semantics)
 - [x] **M2 — Core 4 Ergonomics (0 B Core 0–2 cost):** `{expr}` interpolation inside `print(...)`, `if ... { ... } else { ... }` expressions (including `else if`), implicit `exit(0)`, `strata run`
 - [x] **M3 — Opt-In Arena & Stdlib Batteries (0 B when unused):** `std.arena`, `std.list`, `std.dict`, `std.file` (`can_read`, `write_text`, `append_text`, `write_exec`), `std.string` (`eq`, `index_of`, `trim_left`, `trim_right`, `count_parts`, `split_nth`)
-- [x] **M4 — Native W^X In-Memory REPL (zero VM, zero `libc`):** atomic `__sys_wx_exec(code_ptr, size, arg0)` (`RW → RX → call → RW`, never `RWX`, `-1` on Windows/invalid args), `stratac --repl`, `strata repl`
+- [x] **M4 — Native W^X In-Memory REPL (zero VM, zero `libc`):** atomic `__sys_wx_exec(code_ptr, size, arg0)` (`RW → RX → call → RW`, never `RWX`, `-1` on Windows/invalid args), `stratac --repl` *(removed in v0.9.1 — budget G7; `strata repl` = REPL v4)*, `strata repl`
 - [x] Stage 2 `[]u8` fat returns from functions & module-scoped `mod_id` dispatch
 - [x] Channels (`std.channel`) & synchronization primitives (`std.sync`: `Mutex`, `RwLock`, `Semaphore`, `WaitGroup`, `Once`, `Condvar`, `Barrier`) built on explicit arenas
 - [x] Core 5a collection/text loops: `for x in list(l) / flist(l) / strlist(l) / lines(doc) / split(s, d)` and `for k, v in dict(d)` (plus `scope a { ... }` deterministic arena rewind)

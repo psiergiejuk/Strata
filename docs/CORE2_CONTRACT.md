@@ -18,7 +18,7 @@
 ### Numeric & Overflow Semantics
 - **Machine width:** All integer arithmetic (`+`, `-`, `*`, `/`, `%`, `&`, `|`, `^`, `<<`, `>>`) executes in 64-bit two's-complement arithmetic (modulo $2^{64}$ wrapping on `+`, `-`, `*`). Narrow types (`i8`, `i16`, `i32`, `u8`, `u16`, `u32`) are widened to 64-bit registers during evaluation and truncated on narrow stores (`buf[i] = v` stores `v & 0xFF`).
 - **Bitwise shifts:** Shift counts are masked by the hardware (`count & 63` on x86-64). Right shift `>>` is arithmetic (`sar`).
-- **Division & modulo (`/` and `%`):** Signed 64-bit `idiv`, truncating toward zero (so `-7 % 3 == -1`). `%` is integer-only (`f64` disallowed); constant `% 0` is rejected at compile time. Runtime division/modulo by zero raises hardware `#DE` (`SIGFPE`) unless guarded by user code or `Result` (the native `stratac --repl` guards both `/` and `%` by zero).
+- **Division & modulo (`/` and `%`):** Signed 64-bit `idiv`, truncating toward zero (so `-7 % 3 == -1`). `%` is integer-only (`f64` disallowed); constant `% 0` is rejected at compile time. Runtime division/modulo by zero raises hardware `#DE` (`SIGFPE`) unless guarded by user code or `Result` (REPL v4 reports both `/` and `%` by zero instead of dying).
 - **Floating-point (`f64`):** IEEE-754 round-to-nearest-even via SSE2 scalar instructions (`addsd`, `subsd`, `mulsd`, `divsd`, `ucomisd`).
 
 ### Calling Convention (Internal STRATA ABI vs System V AMD64)

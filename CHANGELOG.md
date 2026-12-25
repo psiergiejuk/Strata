@@ -2,6 +2,22 @@
 
 ## v0.9.1 (nieopublikowane) — poprawki po przeglądzie paczki błędów
 
+- **Legacy REPL v3 usunięty (−42,6 KB budżetu G7).** `compiler/src/60_repl.core` (1 502 L) zjadał
+  większość zapasu G7: `stratac` było **630 654 B** przy budżecie 616 KB, czyli **87 B** zapasu —
+  każda następna poprawka musiałaby i tak podnieść próg. Po usunięciu: **588 406 B**, zapas
+  **≈41,4 KB**. `stratac --repl` i `strata repl --jit` **nie robią już cichego fallbacku** — drukują
+  jawny komunikat i kończą `exit 2` (wcześniej `--jit` po cichu wpadał w `stratac --repl`).
+  `features` nie deklaruje już `repl_v2_jit_functions`. REPL v4 (`build/strata-repl`) zostaje bez zmian,
+  a `__sys_wx_exec` i `examples/wx_exec_demo.core` działają dalej.
+- **`scripts/test.sh` odpięty od dokładnych ułamków pokrycia.** 22 piny typu
+  `(2054/3296 lines 62.3%, 624/1626 br 38.3%)` + 2 piny sumaryczne zamienione na **progi minimalne**
+  (`check_cov <plik> <linie%> <gałęzie%>`, agregat: linie ≥ 80%, gałęzie ≥ 65%). Progi ustawione
+  o punkt poniżej zmierzonych wartości: regresja łapana, zwykła poprawka w `std/` nie wysypuje
+  kilkunastu grepów. Sprawdzone: próg `61/33` przy realnym `62.0/34.0` przechodzi, przy `50.0/34.0`
+  failuje z komunikatem, brak pliku w raporcie też failuje.
+- **Grupa testowa 16 przepisana:** zamiast ~30 pinów REPL v3 pinuje *usunięcie* (kod wyjścia `2`,
+  komunikat, `stratac < 600 000 B`), a testy REPL v4 zostają.
+
 - **P0, Windows PE32+ z `--icon` był zepsuty.** `--icon` dokłada piątą sekcję (`.rsrc`), więc nagłówki
   to `0x50 + 24 + 240 + 5×40 = 544 B`, a `text_foff`, `SizeOfHeaders` i padding pozostały wpisane na
   sztywno jako `0x200`. Skutek: tablica sekcji wystawała 32 B ponad `SizeOfHeaders`, a `.text`
