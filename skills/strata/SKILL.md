@@ -31,6 +31,7 @@ See [docs/CORE4_CORE5.md](../../docs/CORE4_CORE5.md) and [docs/CORE_LEVELS.md](.
 - `for ... in list(l)` / `flist(l)` / `strlist(l)` / `dict(d)` requires the explicit collection wrapper because handles share `i64` (no hidden RTTI or boxing).
 - `break`/`continue` unwinds `scope` arenas opened inside the loop, **not** `defer` blocks.
 - When invoking `stratac` directly, pass `--windows` (not `--win`) or `--arm64` before `<input.core> <output_bin>`, or use `./strata build`.
+- `error: compiler limit: table `fns` is full (...)` means the *compiler* ran out of a static table (since `v0.9.15` never silent): split the program into more `import` modules — each module gets its own budget — or raise the size in `compiler/src/00_state.core`. Measured reference: a 22-module, 12k-line GUI app needs 1 290 of 4 096 functions and 178 423 of 524 288 tokens.
 
 ## 2. Syntax Quick Reference
 

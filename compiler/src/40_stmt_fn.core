@@ -783,6 +783,7 @@ fn parse_with_mock() {
                 parse_fn()
                 g_is_clone = 0
                 cid = g_mclone_cnt
+                lim_need("mclones", cid, 128)
                 if cid < 128 {
                     mclones.orig_s[cid] = fns.start[fi]
                     mclones.orig_l[cid] = fns.length[fi]
@@ -808,6 +809,7 @@ fn parse_buf_decl() {
     sz = tok.ival[nidx + 2]
     g_tok_i = nidx + 4
     ro_off = alloc_rw_slot8()
+    lim_need("bufs", g_buf_cnt, 1024)
     bid = g_buf_cnt
     bufs.start[bid] = ns
     bufs.length[bid] = nl
@@ -837,6 +839,7 @@ fn parse_table_decl() {
         tcols.col_off[col_base] = 0
         g_tcol_cnt = col_base + 1
         ro_off = alloc_rw_slot8()
+        lim_need("tbls", g_tbl_cnt, 512)
         tid = g_tbl_cnt
         tbls.start[tid] = ns
         tbls.length[tid] = nl
@@ -892,6 +895,7 @@ fn parse_table_decl() {
     eat(14)
     g_tcol_cnt = col_base + col_cnt
     ro_off = alloc_rw_slot8()
+    lim_need("tbls", g_tbl_cnt, 512)
     tid = g_tbl_cnt
     tbls.start[tid] = ns
     tbls.length[tid] = nl
@@ -2473,6 +2477,7 @@ fn emit_struct_method_call(sv: i64, fid: i64, out_base_slot: i64, already_in_par
         nargs += 1
     }
     emit_u8(0xE8)
+    lim_need("call_relocs", g_creloc_cnt, 65536)
     cr = g_creloc_cnt
     call_relocs.patch_pos[cr] = g_code_len
     call_relocs.name_start[cr] = fns.start[fid]
@@ -2510,6 +2515,7 @@ fn parse_fn() {
 
     p_skip = emit_jmp()
 
+    lim_need("fns", g_fn_cnt, 4096)
     fid = g_fn_cnt
     if is_clone == 0 {
         fns.start[fid] = ns
@@ -2586,7 +2592,7 @@ fn parse_fn() {
                     g_slvar_cnt = slid + 1
                     alloc_anon_slots(1)
                     nparams += 1
-                    if is_clone == 0 and g_fn_psl_cnt < 4096 {
+                    if is_clone == 0 and g_fn_psl_cnt < 16384 {
                         fn_psl.fid[g_fn_psl_cnt] = fid
                         fn_psl.p_idx[g_fn_psl_cnt] = l_idx
                         g_fn_psl_cnt = g_fn_psl_cnt + 1
@@ -2601,7 +2607,7 @@ fn parse_fn() {
                     }
                     if p_nt > 0 {
                         vars.nt_p1[g_var_base + pslot - 1] = p_nt
-                        if is_clone == 0 and g_fn_pt_cnt < 4096 {
+                        if is_clone == 0 and g_fn_pt_cnt < 16384 {
                             pti = g_fn_pt_cnt
                             fn_pts.fid[pti] = fid
                             fn_pts.p_idx[pti] = l_idx
@@ -2634,7 +2640,7 @@ fn parse_fn() {
                                 p_nt2 = find_ntype_local(pt_s, pt_l)
                                 if p_nt2 > 0 {
                                     vars.nt_p1[g_var_base + pslot - 1] = p_nt2
-                                    if is_clone == 0 and g_fn_pt_cnt < 4096 {
+                                    if is_clone == 0 and g_fn_pt_cnt < 16384 {
                                         pti2 = g_fn_pt_cnt
                                         fn_pts.fid[pti2] = fid
                                         fn_pts.p_idx[pti2] = l_idx
@@ -2798,6 +2804,7 @@ fn parse_core1_fn() {
 
     p_skip = emit_jmp()
 
+    lim_need("fns", g_fn_cnt, 4096)
     fid = g_fn_cnt
     fns.start[fid] = ns
     fns.length[fid] = nl
@@ -2831,7 +2838,7 @@ fn parse_core1_fn() {
                     nparams += 1
                     # `core1` declarations get an E8025 shape check too: without this entry the
                     # call site could not tell `sys.slice_ptr(x)` (slice) from `f(x)` (scalar).
-                    if g_fn_psl_cnt < 4096 {
+                    if g_fn_psl_cnt < 16384 {
                         fn_psl.fid[g_fn_psl_cnt] = fid
                         fn_psl.p_idx[g_fn_psl_cnt] = lpi
                         g_fn_psl_cnt = g_fn_psl_cnt + 1
@@ -3109,7 +3116,8 @@ fn parse_stmt() -> i64 {
                 bv = tok.ival[g_tok_i]
                 if neg_b == 1 { bv = 0 - bv }
                 adv()
-                if g_ro_len < 131072 {
+                lim_need("rodata", g_ro_len + 1, 1048576)
+                if g_ro_len < 1048576 {
                     rodata[g_ro_len] = bv & 0xFF
                     g_ro_len += 1
                     acnt += 1
@@ -3119,8 +3127,9 @@ fn parse_stmt() -> i64 {
             }
             skip_newlines()
             eat_req(31)
+            lim_need("const_arrs", g_carr_cnt, 256)
             caid = g_carr_cnt
-            if caid < 64 {
+            if caid < 256 {
                 const_arrs.start[caid] = ns
                 const_arrs.length[caid] = nl
                 const_arrs.ro_off[caid] = ro_start
@@ -3155,6 +3164,7 @@ fn parse_stmt() -> i64 {
             if cop == 10 and rval != 0 { cval = cval / rval }
             if cop == 38 and rval != 0 { cval = cval - (cval / rval) * rval }
         }
+        lim_need("consts", g_const_cnt, 2048)
         cid = g_const_cnt
         consts.start[cid] = ns
         consts.length[cid] = nl

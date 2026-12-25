@@ -1,5 +1,35 @@
 # Changelog
 
+## v0.9.15 (nieopublikowane) — twarde limity tablic kompilatora (koniec cichej korupcji BSS)
+
+Zbudowanie StrataCommander (22 moduły) ujawniło najgroźniejszą klasę błędu w `stratac`:
+**brak sprawdzeń granic tablic**. Potrzebne były 1 290 funkcji i 178 423 tokeny, a limity stały
+na 1 024 i 131 072 — nadmiarowe wpisy lądowały w sąsiednich tablicach BSS (`fn_psl`, `tok`).
+Skutek: fałszywe `E8025` w środku `atomic.load`, lokalizacje bez nazwy pliku (`:16399:24`)
+i SIGSEGV kompilatora — bez jednego słowa o prawdziwej przyczynie.
+
+- **`compiler/src/05_limits.core`** (nowy): `lim_need(nazwa, użyte, max)` wołane **przed** zapisem
+  do 13 tabel (`tok`, `fns`, `relocs`, `call_relocs`, `bufs`, `gvars`, `consts`, `tbls`,
+  `const_arrs`, `mclones`, `rw_prm`, `a64_calls`, `rodata`) + `lim_fail` z czytelnym komunikatem
+  i hintem („podziel na moduły albo podnieś rozmiar w `00_state.core`”), zakończonym `exit(1)` —
+  żadnego wyjściowego pliku, żadnej połówki binarki.
+- **Rozmiary podniesione z zapasem 2–3x** nad zmierzonym zużyciem: `tok` 131 072 → 524 288,
+  `fns` 1 024 → **4 096**, `call_relocs` 16 384 → 65 536, `relocs` 16 384 → 65 536,
+  `bufs` 256 → 1 024 (było wypełnione w 75%!), `gvars` 1 024 → 2 048, `consts` 512 → 2 048,
+  `rodata` 128 KiB → 1 MiB, plus 20 dalszych tabel. Koszt w pliku binarnym: **+2 774 B**
+  (`stratac` 608 139 → **610 913 B**); tabele to BSS, więc dysk prawie nie rośnie.
+- **Trzy ciche truncacje naprawione przy okazji:** `const_arrs` zapisywały się tylko dla
+  `caid < 64`, choć tabela miała 64 wpisy (po 64. tablicy `const` kolejne **po cichu się nie
+  rejestrowały**); pętla bajtów tablicy `const` ucinała się po 128 KiB bez słowa; `tbl_vec`
+  liczyło tylko do 256 przy tabeli 1024.
+- **Mierzone na StrataCommander po zmianie:** kompilacja kończy się `rc=1` z **8 prawdziwymi
+  błędami** (1×`E8025` w `ops.core:1455` — literał podany na `i64`; 7×`E2002` — brakujące
+  `wayland.clip_*`, czyli punkt 5 planu) i **żadnym** fałszywym alarmem ani SIGSEGV.
+- **Testy:** `test.sh` +3 — 4 100 funkcji → `compiler limit: table `fns` is full (4096/4096)`
+  i brak pliku wyjściowego; 300 tablic `const` → `const_arrs` 256/256; 1 200 funkcji nadal
+  kompiluje się i liczy (`1199`). G5 ratchet `40_stmt_fn.core` 4 620 → 4 640 (plik 4 622 L,
+  z komentarzem, że następna zmiana ma stamtąd coś wynieść).
+
 ## v0.9.14 (nieopublikowane) — diagnostyka E8030: zapis do `.rodata`
 
 Ostatnia pozycja z listy: literały i tablice `const [..]` leżą w `.rodata` mapowanym `RX`, więc

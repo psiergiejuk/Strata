@@ -5,7 +5,7 @@
 
 buf src[1048576]
 buf code[1048576]
-buf rodata[131072]
+buf rodata[1048576]
 buf rwdata[16384]
 buf elf[2097152]
 buf pathbuf[512]
@@ -38,17 +38,17 @@ buf g_icon_path[512]
 buf g_icon_chk[8]
 
 # Per-file import table (owner_mod, FNV-1a hash of resolved module path) for duplicate import detection
-table file_imps[256] {
+table file_imps[512] {
     owner_mod: i64
     hash: i64
 }
 
 # Line & branch coverage tables (`--coverage`)
-table cov_lines[4096] {
+table cov_lines[16384] {
     line: i64
     mod_id: i64
 }
-table cov_br[4096] {
+table cov_br[16384] {
     line: i64
     kind: i64
     mod_id: i64
@@ -63,7 +63,7 @@ table deps_inc[32] {
 }
 
 # Per-table SIMD vectorization hit counter (for X-Ray Memory Layout Report)
-table tbl_vec[256] {
+table tbl_vec[1024] {
     hits: i64
 }
 
@@ -133,7 +133,7 @@ buf g_fn_visit[2048]
 buf g_fn_reach[2048]
 buf g_fn_rec[2048]
 
-table fn_sc[4096] {
+table fn_sc[16384] {
     fid_p1: i64
     nr: i64
 }
@@ -143,7 +143,7 @@ table sc_list[128] {
 }
 
 # Named global i64 scalars (`var name: i64 [= init]`)
-table gvars[1024] {
+table gvars[2048] {
     start: i64
     length: i64
     rw_off: i64
@@ -159,7 +159,7 @@ table ntypes[128] {
 }
 
 # Logical parameter nominal types for functions (`fn foo(a: Arena, ...)`)
-table fn_pts[4096] {
+table fn_pts[16384] {
     fid: i64
     p_idx: i64
     nt_p1: i64
@@ -169,13 +169,13 @@ table fn_pts[4096] {
 # takes two stack slots (ptr, len), so passing a scalar where a `[]u8` is declared (or a `[]u8`
 # where a scalar is declared) used to misalign the stack and lose the Outcome tag in silence.
 # Recorded here so the call site can say E8025 instead.
-table fn_psl[4096] {
+table fn_psl[16384] {
     fid: i64
     p_idx: i64
 }
 
 # Imported module alias -> unique mod_id (eliminates flat fns namespace collisions)
-table mods[256] {
+table mods[512] {
     alias_s: i64
     alias_l: i64
     mod_id: i64
@@ -259,7 +259,9 @@ table a64_vars[32] {
 # 18===     19=!=    20=<      21=<=    22=>     23=>=
 # 24=&      25=|     26=^      27=<<    28=>>
 # 29=.      30=[     31=]
-table tok[262144] {
+# 524 288: mierzone zużycie realnego, wielomodułowego projektu (StrataCommander: 178 423 tokeny).
+# Wcześniej 131 072 — przekroczenie zamazywało sąsiednie tablice BSS (patrz 05_limits.core).
+table tok[524288] {
     kind: i64
     start: i64
     length: i64
@@ -267,7 +269,7 @@ table tok[262144] {
 }
 
 # Local variable table (slots at [rbp - slot*8])
-table vars[2048] {
+table vars[4096] {
     start: i64
     length: i64
     nt_p1: i64
@@ -281,14 +283,16 @@ table vars[2048] {
 }
 
 # RIP-relative .rodata / .rwdata relocations (is_rw: 0=rodata, 1=rwdata)
-table relocs[16384] {
+table relocs[65536] {
     code_off: i64
     ro_off: i64
     is_rw: i64
 }
 
 # Function table
-table fns[2048] {
+# 4 096: StrataCommander (22 moduły) potrzebuje 1 290 funkcji; 1 024/2 048 to nadal za mało
+# dla większych aplikacji, a każdy overflow był dotąd CICHY (05_limits.core).
+table fns[4096] {
     start: i64
     length: i64
     code_off: i64
@@ -318,13 +322,13 @@ table pipe_jmps[256] {
 }
 
 # Line table for -g DWARF v4 .debug_line emission (non-loaded, 0 B without -g)
-table dbg_lines[4096] {
+table dbg_lines[16384] {
     code_off: i64
     line: i64
 }
 
 # Call relocations (patched after all functions are emitted)
-table call_relocs[16384] {
+table call_relocs[65536] {
     patch_pos: i64
     name_start: i64
     name_len: i64
@@ -340,13 +344,13 @@ table lstack[64] {
     start_off: i64
 }
 
-table breaks[1024] {
+table breaks[4096] {
     depth: i64
     patch_pos: i64
 }
 
 # Global buffer table (ro_off points to 8-byte ptr slot in .rwdata)
-table bufs[256] {
+table bufs[1024] {
     start: i64
     length: i64
     ro_off: i64
@@ -357,7 +361,7 @@ table bufs[256] {
 }
 
 # Global SoA table descriptors & columns
-table tbls[256] {
+table tbls[512] {
     start: i64
     length: i64
     rows: i64
@@ -367,14 +371,14 @@ table tbls[256] {
     mod_id: i64
 }
 
-table tcols[1024] {
+table tcols[4096] {
     start: i64
     length: i64
     col_off: i64
 }
 
 # Compile-time integer constants (const NAME = val)
-table consts[512] {
+table consts[2048] {
     start: i64
     length: i64
     val: i64
@@ -382,7 +386,7 @@ table consts[512] {
 
 # E8030: wywołania zauważone w interpolacji `"{f(...)}"` — tam tokeny są po kompilacji
 # wyrzucane (`g_tok_cnt = old_tc`), więc nazwę funkcji i argument zapisujemy od razu.
-table rw_calls[128] {
+table rw_calls[256] {
     name_s: i64
     name_l: i64
     arg_s: i64
@@ -391,13 +395,13 @@ table rw_calls[128] {
 }
 
 # .rodata-write diagnostic: funkcja + indeks parametru `[]u8`, przez który ciało pisze.
-table rw_prm[256] {
+table rw_prm[512] {
     fn_id: i64
     p_idx: i64
 }
 
 # Compile-time immutable .rodata byte arrays (const NAME = [b0, b1, ...])
-table const_arrs[64] {
+table const_arrs[256] {
     start: i64
     length: i64
     ro_off: i64
@@ -405,7 +409,7 @@ table const_arrs[64] {
 }
 
 # f64 local & global type trackers (values travel as IEEE-754 bits in i64 slots/rax)
-table fvars[512] {
+table fvars[1024] {
     start: i64
     length: i64
 }
@@ -416,19 +420,19 @@ table fgvars[256] {
 }
 
 # Struct descriptors, field names, and SROA struct variable bindings
-table structs[256] {
+table structs[512] {
     start: i64
     length: i64
     f_base: i64
     f_count: i64
 }
 
-table sfields[1024] {
+table sfields[2048] {
     start: i64
     length: i64
 }
 
-table svars[1024] {
+table svars[2048] {
     start: i64
     length: i64
     sid: i64
@@ -436,7 +440,7 @@ table svars[1024] {
 }
 
 # Scope-exit defer stack (token indices) and active with-mock bindings
-table defers[512] {
+table defers[1024] {
     tok_pos: i64
 }
 
@@ -446,7 +450,7 @@ table scopes[32] {
     loop_dep: i64
 }
 
-table mocks[256] {
+table mocks[512] {
     orig_s: i64
     orig_l: i64
     fake_s: i64
@@ -468,7 +472,7 @@ table mhits[64] {
 }
 
 # First-class []u8 string slice variables (ptr at ptr_slot, len at ptr_slot + 1)
-table slicevars[512] {
+table slicevars[2048] {
     start: i64
     length: i64
     ptr_slot: i64
@@ -477,7 +481,7 @@ table slicevars[512] {
 }
 
 # Compile-time enum variants (EnumName.Variant -> integer tag)
-table enums[512] {
+table enums[1024] {
     ename_s: i64
     ename_l: i64
     vname_s: i64

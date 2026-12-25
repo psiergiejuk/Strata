@@ -126,7 +126,11 @@ fi
 awk '
 function file_limit(p) {
     if (p == "tools/strata_cli.core") return 4800
-    if (p == "compiler/src/40_stmt_fn.core") return 4620
+    # 4640 (było 4620): v0.9.15 dokłada 7 linii guardów limitów tablic (lim_need przed zapisem do
+    # bufs/tbls/consts/const_arrs/mclones/rodata) — plik ma 4622 linie. To NIE zaproszenie do dalszego
+    # wzrostu: następna zmiana w tym pliku powinna wynieść `parse_buf_decl` albo parsing tablic `const`
+    # do osobnego modułu, a limit obniżyć.
+    if (p == "compiler/src/40_stmt_fn.core") return 4640
     # 3060: Core 8 pipeline lowering lives here: rate_class, pipe_step and the parse_expr chain
     # hook, plus tag_clear/g_last_tagged and the per-operator tag resets. v0.9.2 adds the
     # per-value Outcome tag and the @rate class carried by a variable, so "t = fast(v)?" then
