@@ -114,6 +114,9 @@ var g_dl_mod_idx, g_dl_line, g_dl_col, g_dl_line_start, g_diag_first_line, g_dia
 var g_diag_msg_len, g_diag_hint_len, g_diag_code_len, g_diag_file_len, g_diag_snip_len, g_diag_open_line: i64
 var g_ntype_cnt, g_fn_pt_cnt, g_fn_psl_cnt, g_expr_nt_p1, g_expr_is_slice, g_fn_ret_nt_p1, g_expr_from_scope: i64
 var g_cur_fid_p1, g_fn_sc_cnt, g_next_no_recurse, g_emit_seccomp, g_stack_budget, g_has_dyn_sc: i64
+# Tożsamość `buf` (0 = poza ciałem funkcji). Osobne od `g_cur_fid_p1`, bo ciała testów
+# są wkompilowywane w `main` i muszą mieć własny zakres, inaczej ich buf-y się kłócą.
+var g_buf_scope, g_test_seq, g_rw_cnt, g_rw_call_cnt: i64
 var g_stack_max_bytes, g_stack_unbounded, g_main_frame_bytes, g_cap_bits, g_sc_rec_cnt: i64
 var g_sc_tramp_jmp_p1, g_sc_ret_off: i64
 var g_icon_len, g_icon_cnt, g_icon_path_len: i64
@@ -347,7 +350,10 @@ table bufs[256] {
     start: i64
     length: i64
     ro_off: i64
-    size: i64
+    size: i64    # bajty całego bufora
+    fn_id: i64   # 0 = globalny (poza ciałem funkcji), inaczej g_buf_scope w chwili deklaracji
+    elem: i64    # 1 = `buf` (bajty), 8 = `var a: [N]i64` (elementy 64-bitowe)
+    count: i64   # liczba elementów (dla elem=8 = N, dla buf = size)
 }
 
 # Global SoA table descriptors & columns
@@ -372,6 +378,22 @@ table consts[512] {
     start: i64
     length: i64
     val: i64
+}
+
+# E8030: wywołania zauważone w interpolacji `"{f(...)}"` — tam tokeny są po kompilacji
+# wyrzucane (`g_tok_cnt = old_tc`), więc nazwę funkcji i argument zapisujemy od razu.
+table rw_calls[128] {
+    name_s: i64
+    name_l: i64
+    arg_s: i64
+    arg_l: i64
+    p_idx: i64
+}
+
+# .rodata-write diagnostic: funkcja + indeks parametru `[]u8`, przez który ciało pisze.
+table rw_prm[256] {
+    fn_id: i64
+    p_idx: i64
 }
 
 # Compile-time immutable .rodata byte arrays (const NAME = [b0, b1, ...])

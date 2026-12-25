@@ -813,6 +813,9 @@ fn parse_buf_decl() {
     bufs.length[bid] = nl
     bufs.ro_off[bid] = ro_off
     bufs.size[bid] = sz
+    bufs.fn_id[bid] = g_buf_scope
+    bufs.elem[bid] = 1
+    bufs.count[bid] = sz
     g_buf_cnt = bid + 1
     emit_mmap_to_slot(sz, ro_off)
 }
@@ -1434,6 +1437,11 @@ fn parse_test_decl() {
         return
     }
     # Test mode: zero [tf_slot], auto-enable std.log flight recorder if imported, run block, print PASS/FAIL
+    # Każdy blok `test` ma własny zakres `buf`-ów (ujemny id): wcześniej `buf z[2]` w jednym
+    # teście i `buf z[8]` w drugim wskazywały ten sam slot z rozmiarem pierwszego.
+    saved_bscope_t = g_buf_scope
+    g_buf_scope = 0 - (g_test_seq + 1)
+    g_test_seq = g_test_seq + 1
     log_beg = find_log_fn_off("test_begin")
     log_end = find_log_fn_off("test_end")
     tf_off = g_tf_slot
@@ -1452,6 +1460,7 @@ fn parse_test_decl() {
     g_in_test = 1
     parse_block()
     g_in_test = 0
+    g_buf_scope = saved_bscope_t
 
     # Load [tf_slot], cmp rax, 0; jne fail
     emit_hex("488D05")
@@ -1937,6 +1946,7 @@ fn emit_fmt_to_buf() {
                 } else {
                     emit_fmt_i64_to_buf(d_dst, d_pos, d_cap)
                 }
+                rw_note_interp_calls(old_tc, g_tok_cnt)
                 g_tok_cnt = old_tc
                 g_tok_i = old_ti
             }
@@ -2086,6 +2096,7 @@ fn emit_print_str(s_start: i64, s_len: i64) {
                     } else {
                         emit_print_i64_nl(0)
                     }
+                    rw_note_interp_calls(old_tc, g_tok_cnt)
                     g_tok_cnt = old_tc
                     g_tok_i = old_ti
                 }
@@ -2540,7 +2551,7 @@ fn parse_fn() {
     saved_ret_nt = g_fn_ret_nt_p1
     saved_out_slot = g_fn_out_slot
     saved_cfid = g_cur_fid_p1
-    if is_clone == 0 { g_cur_fid_p1 = fid + 1 }
+    if is_clone == 0 { g_cur_fid_p1 = fid + 1; g_buf_scope = fid + 1 }
     g_fn_ret_sl = 0
     g_fn_ret_sid_p1 = 0
     g_fn_ret_nt_p1 = 0
@@ -2771,6 +2782,7 @@ fn parse_fn() {
     g_fn_ret_nt_p1 = saved_ret_nt
     g_fn_out_slot = saved_out_slot
     g_cur_fid_p1 = saved_cfid
+    g_buf_scope = 0
     g_is_clone = is_clone
     if is_clone == 0 { fns.tok_end[fid] = g_tok_i; fns.code_end[fid] = g_code_len }
     patch_rel32(p_skip, g_code_len)
@@ -2802,6 +2814,7 @@ fn parse_core1_fn() {
     g_fn_cnt = fid + 1
     saved_c1_fid = g_cur_fid_p1
     g_cur_fid_p1 = fid + 1
+    g_buf_scope = fid + 1
     last_rax_lit = -1
 
     eat(4)
@@ -2939,6 +2952,7 @@ fn parse_core1_fn() {
 
     emit_hex("4889EC5DC3")
     g_cur_fid_p1 = saved_c1_fid
+    g_buf_scope = 0
     fns.code_end[fid] = g_code_len
     patch_rel32(p_skip, g_code_len)
 }
@@ -3576,22 +3590,48 @@ fn parse_stmt() -> i64 {
     if tok.kind[idx + 1] == 30 {
         bid = find_buf_idx(s, l)
         if bid < 0 {
+            # `slice[idx] = val`: zapis przez parametr/lokalną `[]u8` (ptr, len). Wcześniej
+            # `E2003 unknown buffer 'd'` — zapis działał tylko na lokalnym `buf`, więc każda
+            # funkcja „wypełnij dst” musiała brać `(dst: i64, cap: i64)` i wołać `arena.wr8`.
+            # Granica sprawdzana w runtime przeciw `len` (emit_bounds_check_slot), nie przeciw
+            # stałemu rozmiarowi. Uwaga: kompilator nie wie, czy slice wskazuje pamięć zapisywalną.
+            sv_w = find_slicevar_idx(s, l)
+            if sv_w >= 0 {
+                p_w = slicevars.ptr_slot[sv_w]
+                g_tok_i = idx + 2
+                parse_expr()
+                emit_bounds_check_slot(p_w + 1)
+                emit_u8(0x50)
+                eat(31)
+                eat(6)
+                parse_expr()
+                # pop rdx (idx); mov rcx, [rbp - ptr]; add rcx, rdx; mov [rcx], al
+                emit_hex("5A")
+                emit_hu32("488B8D", 0 - p_w * 8)
+                emit_hex("4801D18801")
+                return 0
+            }
             report_err_span("unknown buffer", idx, s, l)
             loop peek_kind() != 11 and peek_kind() != 12 and peek_kind() != 14 { adv() }
             return 0
         }
         bro = bufs.ro_off[bid]
+        is_arr_w = bufs.elem[bid]
         g_tok_i = idx + 2
         parse_expr()
-        emit_bounds_check(bufs.size[bid])
+        if is_arr_w == 8 { emit_bounds_check(bufs.count[bid]) } else { emit_bounds_check(bufs.size[bid]) }
         emit_u8(0x50)
         eat(31)
         eat(6)
         parse_expr()
-        # pop rdx (idx); lea rcx, [rip + bro]; mov rcx, [rcx]; add rcx, rdx; mov byte [rcx], al
+        # pop rdx (idx); lea rcx, [rip + bro]; mov rcx, [rcx]; add rcx, rdx; mov [rcx], al|rax
         emit_hex("5A488D0D")
         add_rw_reloc(bro)
-        emit_hex("488B094801D18801")
+        if is_arr_w == 8 {
+            emit_hex("488B0948C1E2034801D1488901")
+        } else {
+            emit_hex("488B094801D18801")
+        }
         return 0
     }
     # Struct UFCS method call statement (p.move(...) lowers to p = Point.move(p, ...)) or module-qualified call: mod.fn(...)

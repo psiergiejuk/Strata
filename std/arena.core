@@ -214,3 +214,34 @@ fn wr8(addr: i64, val: i64) -> i64 {
     atomic.store(aligned, nxt)
     return 0
 }
+
+/// Rośnie do `new_capacity` bajtów: alokuje nową arenę, kopiuje **żywą** część payloadu
+/// (`used()` bajtów od `a + 32`) i niszczy starą. Zwraca nowy uchwyt, albo 0 przy złych
+/// argumentach / braku pamięci (stara arena zostaje wtedy nietknięta).
+///
+/// To jest jawny `grow` — bez ukrytej reallokacji: koszt O(used) i nowe mapowanie, a wywołujący
+/// **musi** podstawić zwrócony uchwyt (`a = arena.grow(a, 4096)`); wszystkie wskaźniki pobrane
+/// ze starej areny przestają być ważne. Dla mapowań, które są własnymi `mmap`-ami, szybszą
+/// drogą jest `sys.mremap` (bez kopiowania), ale arena żyje na `__sys_shm_alloc`, więc
+/// przenosimy dane jawnie.
+@no_alloc
+fn grow(a: Arena, new_capacity: i64) -> Arena {
+    if is_valid(a) == 0 or new_capacity <= cap(a) {
+        return a
+    }
+    fresh = new(new_capacity)
+    if fresh == 0 {
+        return 0
+    }
+    live = atomic.load(a + 16)
+    # Kopiujemy słowami 8-bajtowymi przez `loop`, nie `for .. in`: iterator to cecha Core 5,
+    # a `std.arena` musi zostać na Core 4, inaczej każdy moduł importujący arenę łamie onion (E6010).
+    off = 0
+    loop off < live {
+        atomic.store(fresh + 32 + off, atomic.load(a + 32 + off))
+        off = off + 8
+    }
+    atomic.store(fresh + 16, live)
+    destroy(a)
+    return fresh
+}

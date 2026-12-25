@@ -29,7 +29,7 @@ why this note used to say otherwise.)*
 
 ## 1. Memory & Containers
 
-### `std.mem` (`155` L) — byte primitives (`@no_alloc`, zero-import)
+### `std.mem` (`198` L) — byte primitives (`@no_alloc`, zero-import)
 - **Why it exists:** `std.arena` has `rd8/wr8`, `std.string` has text semantics; nothing in between.
   This is the module that removes hand-rolled `_slen`/`_copy`/`_join`/`_rd32` duplicates.
 - **Copy / compare:** `copy_into(dst, cap, src) -> n`, `cstr_copy_into(dst, cap, src) -> n` (`-1` when
@@ -38,13 +38,15 @@ why this note used to say otherwise.)*
 - **Little-endian:** `rd16_le(s)`, `rd32_le(s)`, `rd64_le(s)`, `wr16_le(dst, cap, v)`,
   `wr32_le(dst, cap, v)`, `wr64_le(dst, cap, v)` — the writers return `2/4/8` or `-1` when `cap`
   is too small; the readers return `0` when the slice is too short.
-- **Signature shape:** writers take `dst: i64, cap: i64` because a `[]u8` **argument is read-only**
-  in this language version (`d[i] = v` → `E2003 unknown buffer 'd'`; stores only work on a local
-  `buf`). Get the pointer with `sys.slice_ptr(b[0..N])`. When the language allows slice writes,
-  `dst: []u8` overloads will be added and these stay as the canonical form.
+- **Slice variants (since `v0.9.9`):** `copy(dst: []u8, src: []u8)`, `fill(dst: []u8, v)`,
+  `zero_slice(dst: []u8)`, `cstr_copy_to(dst: []u8, src: []u8)` — these use ordinary slice writes
+  (`dst[i] = v`), which work now that a `[]u8` parameter is writable.
+- **Signature shape:** the `(dst: i64, cap: i64)` writers stay for raw pointers (`sys.slice_ptr`,
+  `arena.alloc`) and for callers that only have an address. Prefer the slice variants when you have
+  a `buf` or a slice.
 
 
-### `std.arena` (`204` L) — Deterministic Bump Arena
+### `std.arena` (`247` L) — Deterministic Bump Arena
 - **Type:** `type Arena = i64`
 - **Functions:**
   - `[@must_close] new(capacity: i64) -> Arena`
@@ -52,6 +54,7 @@ why this note used to say otherwise.)*
   - `destroy(a: Arena) -> i64`
   - `cap(a: Arena) -> i64`, `used(a: Arena) -> i64`, `remaining(a: Arena) -> i64`
   - `mark(a: Arena) -> i64`, `reset_to(a: Arena, saved_mark: i64) -> i64`, `reset(a: Arena) -> i64`
+  - `grow(a: Arena, new_capacity: i64) -> Arena` — new mapping + copy of the live payload + `destroy` of the old one; returns the **new** handle (old pointers die). Explicit: cost O(used), no hidden realloc.
   - `alloc(a: Arena, size: i64) -> i64`, `alloc_zeroed(a: Arena, size: i64) -> i64`, `alloc_local(a: Arena, size: i64) -> i64` (Core 6 non-atomic fast bump, zero `mfence`)
   - `wr64(ptr: i64, idx: i64, val: i64) -> i64`, `rd64(ptr: i64, idx: i64) -> i64`
   - `rd8(addr: i64) -> i64`, `wr8(addr: i64, val: i64) -> i64`
@@ -122,17 +125,18 @@ why this note used to say otherwise.)*
 
 ## 3. System, Files, Process & Time
 
-### `std.sys` (`419` L, `@target(linux)`) — 51 Raw Linux `x86_64` Syscalls (`core1 fn`)
+### `std.sys` (`532` L, `@target(linux)`) — 53 Raw Linux `x86_64` Syscalls (`core1 fn`)
 - Helper: `slice_ptr(s: []u8) -> i64`.
 - I/O & files: `read` (0), `write` (1), `open` (2), `close` (3), `lseek` (8), `access` (21), `pipe` (22), `dup2` (33), `mkdir` (83), `unlink` (87), `chmod` (90), `lstat` (6), `getcwd` (79), `rename` (82), `rmdir` (84), `getdents64` (217), `ftruncate` (77), `readlink` (89), `statfs` (137), `fcntl` (72).
-- Memory & exec: `mmap` (9), `munmap` (11), `memfd_create` (319), `execveat` (322), `execve` (59), `fork` (57), `wait4` (61), `getpid` (39), `kill` (62), `setpgid` (109), `setsid` (112), `prctl` (157), `nanosleep` (35), `futex` (202).
+- Memory & exec: `mmap` (9), `munmap` (11), `mremap` (25) — resize/move a mapping without copying, `copy_file_range` (326) — kernel-side file copy, `memfd_create` (319), `execveat` (322), `execve` (59), `fork` (57), `wait4` (61), `getpid` (39), `kill` (62), `setpgid` (109), `setsid` (112), `prctl` (157), `nanosleep` (35), `futex` (202).
 - Sockets & multiplexing: `socket` (41), `connect` (42), `accept` (43), `sendto` (44), `recvfrom` (45), `shutdown` (48), `bind` (49), `listen` (50), `getsockname` (51), `getpeername` (52), `setsockopt` (54), `getsockopt` (55), `poll` (7), `epoll_wait` (232), `epoll_ctl` (233), `epoll_create1` (291).
 
 ### `std.os` (`31` L, `@target(linux|windows)`)
 - `getpid() -> i64`, `time() -> i64` (Windows uses `extern "KERNEL32.dll" fn GetCurrentProcessId()`).
 
-### `std.file` (`149` L) — Slice-Path File Utilities
+### `std.file` (`194` L) — Slice-Path File Utilities
 - `exists(p: []u8) -> i64`, `is_dir(p: []u8) -> i64`, `is_reg(p: []u8) -> i64`, `file_size(p: []u8) -> i64`, `stat_mtime(p: []u8) -> i64`, `mkdir_p(p: []u8, mode: i64) -> i64`, `unlink(p: []u8) -> i64`, `can_read(p: []u8) -> i64`, `write_text(p: []u8, data: []u8) -> i64`, `append_text(p: []u8, data: []u8) -> i64`, `write_exec(p: []u8, data: []u8) -> i64`, `copy_file(src_path: []u8, dst_path: []u8) -> i64`, `read_cstr(path_ptr: i64, dst: i64, cap: i64) -> i64`, `read_all(path: []u8, dst: i64, cap: i64) -> i64`.
+- `copy_fast(src: []u8, dst: []u8) -> i64` — `copy_file_range` in 1 MiB chunks, falling back to `copy_file` on `EOPNOTSUPP`/`ENOSYS`/`EXDEV`/`EINVAL`; data never enters user space on the fast path.
 
 ### `std.fs` (`208` L) — Pointer-Path Filesystem & Stat Helpers
 - `rd_u8(addr)`, `rd_u16(addr)`, `rd_u32(addr)`, `stat_mode(path_ptr)`, `exists(path_ptr)`, `is_dir(path_ptr)`, `is_reg(path_ptr)`, `is_symlink(path_ptr)`, `file_size(path_ptr)`, `stat_mtime(path_ptr)`, `mkdir_p(path_ptr, mode)`, `rm_rf(path_ptr)`.

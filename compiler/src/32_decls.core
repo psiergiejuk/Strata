@@ -67,6 +67,37 @@ fn parse_var_decl() {
         g_gvar_cnt = gid + 1
         if peek_kind() == 15 { adv() } else { break }
     }
+    # `var a: [N]i64` — lokalna/globalna tablica elementów 64-bitowych. Reużywamy maszynerii
+    # `buf` (mmap + slot ramki), ale z elementem 8-bajtowym: `a[i]` to odczyt 8 B, `a[i] = v`
+    # zapis 8 B, a granica to liczba elementów N, nie liczba bajtów. Wcześniej taka deklaracja
+    # była po cichu zwykłym skalarem i wywalała się dopiero przy `a[i] = v` (E2003).
+    if peek_kind() == 16 and tok.kind[g_tok_i + 1] == 30 {
+        cnt_a = tok.ival[g_tok_i + 2]
+        if cnt_a <= 0 { cnt_a = 1 }
+        g_tok_i = g_tok_i + 4
+        # opcjonalne `i64`/`u8` po `]`; inne typy odrzucamy jawnie
+        if peek_kind() == 1 {
+            if tok_is(tok.start[g_tok_i], tok.length[g_tok_i], "u8") == 1 {
+                diag_err(g_tok_i, "E1005", "byte arrays are `buf b[N]`, not `var b: [N]u8`")
+            }
+            adv()
+        }
+        bid_a = g_buf_cnt
+        if bid_a < 256 {
+            bufs.start[bid_a] = ns
+            bufs.length[bid_a] = nl
+            bufs.ro_off[bid_a] = ro_off
+            bufs.size[bid_a] = cnt_a * 8
+            bufs.fn_id[bid_a] = g_buf_scope
+            bufs.elem[bid_a] = 8
+            bufs.count[bid_a] = cnt_a
+            g_buf_cnt = bid_a + 1
+            emit_mmap_to_slot(cnt_a * 8, ro_off)
+        }
+        # `var a: [N]i64` nie ma inicjalizatora — kończymy na końcu instrukcji.
+        loop peek_kind() != 11 and peek_kind() != 12 { adv() }
+        return
+    }
     is_f64_gv = 0
     gv_nt = 0
     if peek_kind() == 16 {

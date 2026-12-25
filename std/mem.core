@@ -153,3 +153,46 @@ fn wr64_le(dst: i64, cap: i64, v: i64) -> i64 {
     wr32_le(dst + 4, cap - 4, v >> 32)
     return 8
 }
+
+// ---- warianty `[]u8` (możliwe od `v0.9.9`: zapis przez parametr slice) ----------------------
+// Sygnatury `(dst, cap)` powyżej zostają dla surowych wskaźników (`sys.slice_ptr`, `arena.alloc`).
+// Tam, gdzie masz zwykły bufor albo slice, używaj tych — są krótsze i nie wymagają `slice_ptr`.
+
+/// `memcpy` na slice'ach: kopiuje `src` do `dst`, bez NUL. Zwraca liczbę skopiowanych bajtów
+/// (`min(dst.len, src.len)`), albo 0 gdy `dst` jest puste.
+@no_alloc
+fn copy(dst: []u8, src: []u8) -> i64 {
+    n = dst.len
+    if src.len < n { n = src.len }
+    for i in 0..n {
+        dst[i] = src[i]
+    }
+    return n
+}
+
+/// Wypełnia `dst` bajtem `v`. Zwraca liczbę zapisanych bajtów.
+@no_alloc
+fn fill(dst: []u8, v: i64) -> i64 {
+    for i in 0..dst.len {
+        dst[i] = v
+    }
+    return dst.len
+}
+
+/// Zeruje `dst` (to samo co `fill(dst, 0)`, ale z nazwą, której szukają wszyscy).
+@no_alloc
+fn zero_slice(dst: []u8) -> i64 {
+    return fill(dst, 0)
+}
+
+/// `memcmp` z sufiksem C: porównuje `dst` z napisem C w `src`, kończąc na NUL.
+@no_alloc
+fn cstr_copy_to(dst: []u8, src: []u8) -> i64 {
+    n = cstr_len(src)
+    if n >= dst.len { return -1 }
+    for i in 0..n {
+        dst[i] = src[i]
+    }
+    dst[n] = 0
+    return n
+}

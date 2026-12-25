@@ -110,6 +110,7 @@ test "compute works" {
 - **`buf name[N]`**: raw byte arena (`u8`). Use for file I/O, parsing, and byte streams (`buf.ptr` gives raw address).
 - **Opt-in `std.arena` + collections**: explicit bump arena (`a = arena.new(N)` / `scope a { ... }` / `arena.mark` / `reset_to` / `arena.destroy(a)`) backing `std.list` (`i64`), `std.flist` (`f64`), `std.strlist` (`[]u8`), `std.strbuf`, and `std.dict` (`i64 -> i64`) — 0 B overhead when not imported.
 - **`[]u8` slice**: borrowed `(ptr, len)` view passed downward into functions; never return a slice to dead local memory.
+- **`.rodata` is read-only**: a string literal or `const [..]` array (mapped `RX`) passed to a parameter the callee writes through is `E8030` — pass a `buf` instead. Covered: direct calls, forwarding wrappers, and `"{...}"` interpolation. Not covered: `sl = "abc"` then `wr(sl)` (dataflow gap) and `mod.fn("abc")` across modules — those still SIGSEGV.
 - **`defer`**: schedule cleanup (`defer file_close(fd)`, `defer ipc.destroy(ring)`) immediately after acquiring a resource. Works in `fn`, top-level, and `test "..."` blocks; runs LIFO on `return` and `exit`.
 - **`@must_close`**: annotate handle-producing functions (`@must_close fn open_res() -> i64`); the compiler enforces at compile time (`E2002`) that every acquired handle is closed (`defer`/cleanup) or returned.
 - **`Option<T>` & `Result<T, E>`**: zero-cost dual-register `(rax, rdx)` ABI (`Some(v)`/`None` and `Ok(v)`/`Err(e)`), `match`, `?`, `unwrap_or`, `unwrap_err`, `expect` (`must_use` enforced at compile time, 0 B heap).

@@ -305,6 +305,95 @@ printf 'fn mk() -> []u8 {\n    buf b[8]\n    b[0] = 1\n    return b\n}\nexit(0)\
 printf 'fn f(v: i64) -> i64 { return v }\nfn main() -> i64 {\n    buf b[4]\n    b[0] = 1\n    return f(b)\n}\nexit(main())\n' > "$TMP/bufscalar_bad.core"
 "$STRATA" check "$TMP/bufscalar_bad.core" 2>&1 | grep -q 'E8025'
 
+# E8030 (v0.9.14): parametr `[]u8`, przez który callee PISZE, dostaje literał albo `const [..]`.
+# To zapis do .rodata — wcześniej SIGSEGV bez komunikatu i bez linii. Teraz błąd kompilacji.
+cat > "$TMP/ro_bad.core" <<'EOF'
+fn ro_set(s: []u8) -> i64 {
+    s[0] = 88
+    return s.len
+}
+fn main() -> i64 {
+    print(ro_set("abc"))
+    return 0
+}
+exit(main())
+EOF
+"$STRATA" check "$TMP/ro_bad.core" 2>&1 | grep -q 'E8030'
+cat > "$TMP/ro_bad2.core" <<'EOF'
+fn ro_set2(s: []u8) -> i64 {
+    s[1] = 7
+    return s.len
+}
+fn main() -> i64 {
+    const LUT2 = [10, 20, 30]
+    return ro_set2(LUT2)
+}
+exit(main())
+EOF
+"$STRATA" check "$TMP/ro_bad2.core" 2>&1 | grep -q 'E8030'
+# ...i kontrola w drugą stronę: mutowalny `buf` oraz parametr tylko do czytania są w porządku.
+cat > "$TMP/ro_ok.core" <<'EOF'
+fn ro_rd(s: []u8) -> i64 {
+    return s.len
+}
+fn ro_wr(s: []u8) -> i64 {
+    s[0] = 88
+    return s.len
+}
+fn main() -> i64 {
+    buf rb[4]
+    rb[0] = 65
+    rb[1] = 0
+    print("{ro_rd(\"abc\")} {ro_rd(\"de\")} {ro_wr(rb)}\n")
+    return 0
+}
+exit(main())
+EOF
+[ "$("$STRATA" run "$TMP/ro_ok.core")" = "3 2 4" ]
+# ...tak samo w interpolacji `"{f(...)}"` (tokeny są tam po kompilacji wyrzucane, więc przebieg
+# notuje parę nazwa/argument wcześniej) i przez wrapper, który tylko przekazuje parametr dalej.
+cat > "$TMP/ro_bad3.core" <<'EOF'
+fn ro_set3(s: []u8) -> i64 {
+    s[0] = 88
+    return s.len
+}
+fn main() -> i64 {
+    print("{ro_set3(\"abc\")}\n")
+    return 0
+}
+exit(main())
+EOF
+"$STRATA" check "$TMP/ro_bad3.core" 2>&1 | grep -q 'E8030'
+cat > "$TMP/ro_bad4.core" <<'EOF'
+fn ro_set4(s: []u8) -> i64 {
+    s[3] = 9
+    return s.len
+}
+fn ro_fwd4(s: []u8) -> i64 {
+    return ro_set4(s)
+}
+fn main() -> i64 {
+    return ro_fwd4("abcd")
+}
+exit(main())
+EOF
+"$STRATA" check "$TMP/ro_bad4.core" 2>&1 | grep -q 'E8030'
+
+# `var a: [N]i64` (v0.9.11): tablica elementów 64-bitowych, granica = liczba elementów.
+cat > "$TMP/arr_ok.core" <<'EOF'
+fn main() -> i64 {
+    var a: [4]i64
+    for i in 0..4 { a[i] = i * 10 }
+    print("{a[0] + a[1] + a[2] + a[3]} {a.len}\n")
+    return 0
+}
+exit(main())
+EOF
+[ "$("$STRATA" run "$TMP/arr_ok.core")" = "60 4" ]
+# ...a `var a: [N]u8` to jawny błąd z podpowiedzią, nie cicha deklaracja skalara.
+printf 'fn main() -> i64 {\n    var a: [2]u8\n    return 0\n}\nexit(main())\n' > "$TMP/arr_bad.core"
+"$STRATA" check "$TMP/arr_bad.core" 2>&1 | grep -q 'E1005'
+
 echo "[9/22] dev status --json"
 (cd "$TMP/proj" && $CLEAN_ENV "$STRATA" dev status --json | grep -q '"engine":"native"')
 
@@ -439,45 +528,52 @@ printf '%s\n' "$COV_ALL_OUT" | grep -q "Untested std modules (0)"
 # Piny pokrycia: PROGI minimalne zamiast dokładnych ułamków. Wcześniej 26 miejsc pinowało
 # „(2054/3296 lines 62.3%, 624/1626 br 38.3%)", więc każda poprawka w dowolnym module std/
 # wysypywała kilkanaście grepów. Teraz liczy się tylko to, że pokrycie nie SPADŁO pod próg.
+# Piny pokrycia to **liczby pokrytych linii i gałęzi** w danym pliku testowym, nie procenty.
+# Procenty karały każdy wzrost wspólnych modułów (denominator = linie osiągalne z importów):
+# v0.9.5 (+300 linii w string/path/datetime/wayland) i v0.9.13 (+70 w sys/arena/file) zbiły
+# dziesięć pinów, choć żaden test nie stracił ani jednej pokrytej linii. Licznik rośnie tylko
+# wtedy, gdy test naprawdę dotyka nowego kodu — więc to on jest uczciwym ratchetem.
 check_cov() {
   cov_f="$1"; cov_ml="$2"; cov_mb="$3"
-  cov_line="$(printf '%s\n' "$COV_ALL_OUT" | grep -E "(^|/)$cov_f \\(" | head -1 || true)"
+  cov_line="$(printf '%s\n' "$COV_ALL_OUT" | grep -E "(^|/)$cov_f \(" | head -1 || true)"
   [ -n "$cov_line" ] || { echo "FAIL: brak $cov_f w raporcie pokrycia"; exit 1; }
-  cov_l="$(printf '%s\n' "$cov_line" | sed -n 's/.*lines \([0-9.]*\)%.*/\1/p')"
-  cov_b="$(printf '%s\n' "$cov_line" | sed -n 's/.*br \([0-9.]*\)%.*/\1/p')"
-  awk -v f="$cov_f" -v l="$cov_l" -v b="$cov_b" -v ml="$cov_ml" -v mb="$cov_mb" 'BEGIN { if (l + 0 < ml + 0 || b + 0 < mb + 0) { printf "FAIL: %s pokrycie %s%%/%s%% ponizej progu %s%%/%s%%\n", f, l, b, ml, mb; exit 1 } }'
+  cov_ln="$(printf '%s\n' "$cov_line" | awk '{ gsub(/[^0-9\/]/,"",$3); split($3,a,"/"); print a[1] }')"
+  cov_br="$(printf '%s\n' "$cov_line" | awk '{ gsub(/[^0-9\/]/,"",$6); split($6,a,"/"); print a[1] }')"
+  awk -v f="$cov_f" -v l="$cov_ln" -v b="$cov_br" -v ml="$cov_ml" -v mb="$cov_mb" 'BEGIN { if (l + 0 < ml + 0 || b + 0 < mb + 0) { printf "FAIL: %s pokryte linie %s/%s (prog %s/%s)\n", f, l, b, ml, mb; exit 1 } }'
 }
 
-check_cov test_audio.core 62 34
-check_cov test_bits.core 63 47
-check_cov test_cli.core 43 30
-check_cov test_compress.core 62 40
-check_cov test_csv.core 21 17
-check_cov test_mem.core 12 9
-check_cov test_dev.core 27 17
-check_cov test_dict.core 71 59
+check_cov test_audio.core 923 253
+check_cov test_bits.core 144 47
+check_cov test_cli.core 312 138
+check_cov test_compress.core 357 132
+check_cov test_csv.core 276 152
+check_cov test_mem.core 182 65
+check_cov test_dev.core 307 105
+check_cov test_dict.core 211 79
 # v0.9.5: dojście test_gfx przez import liczy teraz także ~300 linii dopisanych do wspólnych
 # modułów (std.string/path/datetime/wayland + std.mem), więc mianownik urósł, a licznik nie —
 # 245/1362 = 17.9% wobec progu 18%. Sam std.gfx nie stracił ani jednej pokrytej linii.
-check_cov test_gfx.core 17 11
-check_cov test_http.core 75 59
-check_cov test_image.core 62 38
-check_cov test_ini.core 40 34
-check_cov test_math.core 89 61
-check_cov test_net.core 50 31
-check_cov test_process.core 52 53
-check_cov test_rand.core 35 18
-check_cov test_re.core 62 54
-check_cov test_sort.core 21 17
-check_cov test_spirv.core 94 71
-check_cov test_string.core 39 36
-check_cov test_uuid.core 19 7
-check_cov test_vec.core 33 15
-check_cov test_xml.core 67 61
+check_cov test_gfx.core 245 82
+check_cov test_http.core 332 166
+check_cov test_image.core 2054 624
+check_cov test_ini.core 260 149
+check_cov test_math.core 587 273
+check_cov test_net.core 464 173
+check_cov test_process.core 93 17
+check_cov test_rand.core 332 108
+check_cov test_re.core 744 447
+check_cov test_sort.core 255 128
+check_cov test_spirv.core 948 23
+check_cov test_string.core 278 155
+check_cov test_uuid.core 236 49
+check_cov test_vec.core 318 77
+check_cov test_xml.core 219 144
 
 # Te trzy mają inny format ścieżki — próg zamiast dokładnego ułamka, jak wyżej.
-check_cov test_strata_common.core 17 15
-check_cov main.core 100 100
+check_cov test_strata_common.core 162 85
+# Pierwszy `main.core` w raporcie to suite/applications/csv_analytics/main.core — pokryty w całości
+# (40/40 linii, 24/24 gałęzi); licznik zamiast 100%, żeby pin nie zależał od rozmiaru pliku.
+check_cov main.core 40 24
 $CLEAN_ENV "$STRATA" test --tag gui --json "$ROOT/tests/std/test_gfx.core" | grep -q '"passed":1,"failed":0,"skipped":0'
 printf 'test "only" {\n  assert(1 == 1)\n}\n' > "$TMP/no_fn.core"
 $CLEAN_ENV "$STRATA" test --coverage --json "$TMP/no_fn.core" | grep -q '"percent":null'
@@ -605,8 +701,11 @@ set -e
 [ "$REPL_JIT_RC" -eq 2 ]
 printf '%s\n' "$REPL_V3_OUT" | grep -q 'legacy in-memory REPL v3'
 printf '%s\n' "$REPL_JIT_OUT" | grep -q 'legacy REPL v3'
-# ...a budżet G7 jest realnie mniejszy: zmierzone 630 654 -> 588 406 B (-42,2 KB).
-[ "$(wc -c < "$ROOT/build/stratac")" -lt 600000 ]
+# ...a budżet G7 (616 KB = 630 784 B) jest realnie mniejszy. v0.9.14: przebieg E8030 (`.rodata`
+# write: tabela + fixpoint wrapperów + notowanie interpolacji) kosztuje 9 394 B analizy, więc pin
+# rośnie z 600 000 na 612 000 B przy zmierzonych 608 139 B. Zapas do G7 to 22 645 B — kolejny
+# moduł analizy wymaga już świadomej decyzji, nie "przy okazji".
+[ "$(wc -c < "$ROOT/build/stratac")" -lt 612000 ]
 
 # 16b) Native REPL v4 (`build/strata-repl` / `strata repl`, Core 0..7 + :save/:load/:time/:type/:del/:history + rollback; zero Python)
 REPL4_OUT="$(printf '%s\n' \
