@@ -560,7 +560,23 @@ fn a64_collect_decls() {
     }
 }
 
+/// Rejects constructs the arm64 backend cannot lower, *before* any code is emitted.
+/// The backend never implemented the `?` propagation operator, and until this scan
+/// existed it silently emitted code as if the `?` were not written — i.e. the error
+/// short-circuit vanished with `ok:true`. A wrong program is worse than a refused one,
+/// so the experimental target now fails hard instead.
+fn a64_reject_unsupported() {
+    n = g_tok_cnt
+    for i in 0..n {
+        if tok.kind[i] == 37 {
+            a64_fail(i, "the '?' operator is not implemented on this experimental target (refusing instead of silently dropping it)")
+        }
+    }
+}
+
 fn compile_arm64_and_write(out_p: []u8) {
+    file_write(2, "warning: linux-arm64 is EXPERIMENTAL: unsupported constructs are rejected, not lowered silently (see docs/COMPATIBILITY.md)\n")
+    a64_reject_unsupported()
     g_code_len = 0; g_ro_len = 0; g_a64_rw_len = 0; g_a64_bss_len = 0
     g_reloc_cnt = 0; g_a64_call_cnt = 0; g_a64_in_fn = 0; g_a64_loop_dep = 0
     g_a64_brk_cnt = 0; g_a64_cnt_cnt = 0; g_a64_defer_cnt = 0; g_a64_defer_base = 0

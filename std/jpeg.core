@@ -477,6 +477,16 @@ fn _jd_consume_rst() {
 
 /// Checks signature, parses JPEG headers (DQT/DHT/DRI/SOF0/SOF1/SOS), and decodes into a freshly mmap'd RGBA8 buffer.
 /// Writes the mmap'd RGBA8 ptr at `out_rgba_ptr_box` (i64), returns byte size (`w*h*4`) or `-1` (see `last_err()`).
+/// Releases a buffer handed out by `decode_rgba_jpeg` (it is an `mmap` of
+/// `page_align(w * h * 4)` bytes, not part of any arena, so nothing else can free it).
+/// Returns 0 on success, -1 for a null/already-freed pointer.
+@target(linux) @no_alloc
+fn free_rgba(ptr: i64, w: i64, h: i64) -> i64 {
+    if ptr <= 0 or w <= 0 or h <= 0 { return -1 }
+    msz = ((w * h * 4 + 4095) >> 12) << 12
+    return sys.munmap(ptr, msz)
+}
+
 @target(linux) @no_alloc
 fn decode_rgba_jpeg(file_ptr: i64, file_len: i64, out_rgba_ptr_box: i64) -> i64 {
     _jd_init_tables()

@@ -27,7 +27,7 @@ Before adding any new feature to STRATA, ask:
 ### v0.5 (Completed)
 - [x] Unconditional W^X ELF64 (zero `RWX` code paths)
 - [x] Stage 2 self-hosted `stratac` (`compiler/src/*.core` — W^X, `for`, `not`, `struct`, `defer`, `test`/`mock`, `import`, `match`, `[]u8` slices, `-g` bounds checks, AVX2 SIMD, `print("x={x}")`, `--xray`, bit-for-bit fixed point)
-- [x] Transitive effect contracts: `@no_alloc`, `@no_io`, `@no_syscall`, `@pure`
+- [~] Effect contracts `@no_alloc`, `@no_io`, `@no_syscall`, `@pure`: **annotations accepted, enforcement not implemented** (`0.9.0`; only `@no_recurse` is actually verified — see [LANGUAGE_REFERENCE.md §8](LANGUAGE_REFERENCE.md#8-contracts-attributes--low-level-descent))
 - [x] Zero-cost error model: `enum`, `Result<T, E>` in `(rax, rdx)`, `?`, `must_use`, `xray` Error Flow, `-g` Error Return Trace
 - [x] Data-Oriented SoA: `table.min()`, `table.max()`, zero-alloc `table.filter(...).sum(...)` fusion
 - [x] Agent-Ready Kit: `AGENTS.md`, `skills/strata/SKILL.md`, `strata features`, `strata check --json`
@@ -39,7 +39,7 @@ Before adding any new feature to STRATA, ask:
 ### v0.6 (Completed) — Type System, Modules, Universal Binary, GUI, IPC & 15-Project Suite
 - [x] `Option<T>` (`Some(v)` / `None` / `match` / `?`, zero-cost dual-register `(rax, rdx)` ABI)
 - [x] Project manifest (`strata.toml`) + project-aware CLI (`strata new` / `build` / `run` / `test` / `verify` / `clean`)
-- [x] Lightweight compile-time resource ownership (`@must_close` handle verification, 0 bytes runtime overhead)
+- [~] Lightweight compile-time resource ownership (`@must_close`): **parsed, not verified** — no leak diagnostic is emitted yet (`0.9.0`); 0 B runtime overhead holds
 - [ ] Tuples `(T1, T2)` and explicit numeric casts (`as i64`, `as f64`, `as u8`)
 - [x] Explicit symbol exports (`pub fn`), module privacy, collision-free prefixes, and `const`/`enum`/`struct` module exports
 - [x] Whole-program BFS tree-shaking (unreachable functions and unused global `buf`/`table` arenas dropped before codegen)

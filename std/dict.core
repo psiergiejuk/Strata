@@ -55,13 +55,13 @@ fn init(a: arena.Arena, min_cap: i64) -> Dict {
     if states == 0 {
         return 0
     }
-    arena.wr64(hdr, 0, keys)
-    arena.wr64(hdr, 1, vals)
-    arena.wr64(hdr, 2, states)
-    arena.wr64(hdr, 3, c)
-    arena.wr64(hdr, 4, c - 1)
-    arena.wr64(hdr, 5, 0)
-    arena.wr64(hdr, 6, a)
+    arena.st64(hdr + 0 * 8, keys)
+    arena.st64(hdr + 1 * 8, vals)
+    arena.st64(hdr + 2 * 8, states)
+    arena.st64(hdr + 3 * 8, c)
+    arena.st64(hdr + 4 * 8, c - 1)
+    arena.st64(hdr + 5 * 8, 0)
+    arena.st64(hdr + 6 * 8, a)
     return hdr
 }
 
@@ -72,14 +72,14 @@ fn rehash(d: Dict) -> i64 {
     if d <= 0 {
         return 0
     }
-    a = arena.rd64(d, 6)
+    a = arena.ld64(d + 6 * 8)
     if a <= 0 {
         return 0
     }
-    old_keys = arena.rd64(d, 0)
-    old_vals = arena.rd64(d, 1)
-    old_states = arena.rd64(d, 2)
-    old_c = arena.rd64(d, 3)
+    old_keys = arena.ld64(d + 0 * 8)
+    old_vals = arena.ld64(d + 1 * 8)
+    old_states = arena.ld64(d + 2 * 8)
+    old_c = arena.ld64(d + 3 * 8)
     new_c = old_c * 2
     if new_c <= old_c or new_c > 67108864 {
         return 0
@@ -99,25 +99,25 @@ fn rehash(d: Dict) -> i64 {
     new_mask = new_c - 1
     live = 0
     for i in 0..old_c {
-        if arena.rd64(old_states, i) == 1 {
-            k = arena.rd64(old_keys, i)
-            v = arena.rd64(old_vals, i)
+        if arena.ld64(old_states + i * 8) == 1 {
+            k = arena.ld64(old_keys + i * 8)
+            v = arena.ld64(old_vals + i * 8)
             idx = _dict_hash(k) & new_mask
-            loop arena.rd64(new_states, idx) == 1 {
+            loop arena.ld64(new_states + idx * 8) == 1 {
                 idx = (idx + 1) & new_mask
             }
-            arena.wr64(new_keys, idx, k)
-            arena.wr64(new_vals, idx, v)
-            arena.wr64(new_states, idx, 1)
+            arena.st64(new_keys + idx * 8, k)
+            arena.st64(new_vals + idx * 8, v)
+            arena.st64(new_states + idx * 8, 1)
             live += 1
         }
     }
-    arena.wr64(d, 0, new_keys)
-    arena.wr64(d, 1, new_vals)
-    arena.wr64(d, 2, new_states)
-    arena.wr64(d, 3, new_c)
-    arena.wr64(d, 4, new_mask)
-    arena.wr64(d, 5, live)
+    arena.st64(d + 0 * 8, new_keys)
+    arena.st64(d + 1 * 8, new_vals)
+    arena.st64(d + 2 * 8, new_states)
+    arena.st64(d + 3 * 8, new_c)
+    arena.st64(d + 4 * 8, new_mask)
+    arena.st64(d + 5 * 8, live)
     return 1
 }
 
@@ -127,7 +127,7 @@ fn entries(d: Dict) -> i64 {
     if d <= 0 {
         return 0
     }
-    return arena.rd64(d, 5)
+    return arena.ld64(d + 5 * 8)
 }
 
 /// Returns total bucket capacity of `d`.
@@ -136,7 +136,7 @@ fn buckets(d: Dict) -> i64 {
     if d <= 0 {
         return 0
     }
-    return arena.rd64(d, 3)
+    return arena.ld64(d + 3 * 8)
 }
 
 /// Inserts or overwrites `key -> val`, auto-rehashing at >=70% load or when full.
@@ -146,35 +146,35 @@ fn put(d: Dict, key: i64, val: i64) -> i64 {
     if d <= 0 {
         return 0
     }
-    cur_cnt = arena.rd64(d, 5)
-    cur_cap = arena.rd64(d, 3)
+    cur_cnt = arena.ld64(d + 5 * 8)
+    cur_cap = arena.ld64(d + 3 * 8)
     if (cur_cnt + 1) * 10 >= cur_cap * 7 {
         # Best-effort auto-grow; if arena is exhausted we still try overwriting/inserting into free slots.
         rehash(d)
     }
-    keys = arena.rd64(d, 0)
-    vals = arena.rd64(d, 1)
-    states = arena.rd64(d, 2)
-    c = arena.rd64(d, 3)
-    mask = arena.rd64(d, 4)
+    keys = arena.ld64(d + 0 * 8)
+    vals = arena.ld64(d + 1 * 8)
+    states = arena.ld64(d + 2 * 8)
+    c = arena.ld64(d + 3 * 8)
+    mask = arena.ld64(d + 4 * 8)
     idx = _dict_hash(key) & mask
     first_tomb = -1
     probes = 0
     loop probes < c {
-        st = arena.rd64(states, idx)
+        st = arena.ld64(states + idx * 8)
         if st == 0 {
             target = idx
             if first_tomb >= 0 {
                 target = first_tomb
             }
-            arena.wr64(keys, target, key)
-            arena.wr64(vals, target, val)
-            arena.wr64(states, target, 1)
-            arena.wr64(d, 5, arena.rd64(d, 5) + 1)
+            arena.st64(keys + target * 8, key)
+            arena.st64(vals + target * 8, val)
+            arena.st64(states + target * 8, 1)
+            arena.st64(d + 5 * 8, arena.ld64(d + 5 * 8) + 1)
             return 1
         }
-        if st == 1 and arena.rd64(keys, idx) == key {
-            arena.wr64(vals, idx, val)
+        if st == 1 and arena.ld64(keys + idx * 8) == key {
+            arena.st64(vals + idx * 8, val)
             return 1
         }
         if st == 2 and first_tomb < 0 {
@@ -184,10 +184,10 @@ fn put(d: Dict, key: i64, val: i64) -> i64 {
         probes = probes + 1
     }
     if first_tomb >= 0 {
-        arena.wr64(keys, first_tomb, key)
-        arena.wr64(vals, first_tomb, val)
-        arena.wr64(states, first_tomb, 1)
-        arena.wr64(d, 5, arena.rd64(d, 5) + 1)
+        arena.st64(keys + first_tomb * 8, key)
+        arena.st64(vals + first_tomb * 8, val)
+        arena.st64(states + first_tomb * 8, 1)
+        arena.st64(d + 5 * 8, arena.ld64(d + 5 * 8) + 1)
         return 1
     }
     if rehash(d) == 1 {
@@ -202,20 +202,20 @@ fn fetch(d: Dict, key: i64, fallback: i64) -> i64 {
     if d <= 0 {
         return fallback
     }
-    keys = arena.rd64(d, 0)
-    vals = arena.rd64(d, 1)
-    states = arena.rd64(d, 2)
-    c = arena.rd64(d, 3)
-    mask = arena.rd64(d, 4)
+    keys = arena.ld64(d + 0 * 8)
+    vals = arena.ld64(d + 1 * 8)
+    states = arena.ld64(d + 2 * 8)
+    c = arena.ld64(d + 3 * 8)
+    mask = arena.ld64(d + 4 * 8)
     idx = _dict_hash(key) & mask
     probes = 0
     loop probes < c {
-        st = arena.rd64(states, idx)
+        st = arena.ld64(states + idx * 8)
         if st == 0 {
             return fallback
         }
-        if st == 1 and arena.rd64(keys, idx) == key {
-            return arena.rd64(vals, idx)
+        if st == 1 and arena.ld64(keys + idx * 8) == key {
+            return arena.ld64(vals + idx * 8)
         }
         idx = (idx + 1) & mask
         probes = probes + 1
@@ -229,18 +229,18 @@ fn contains_key(d: Dict, key: i64) -> i64 {
     if d <= 0 {
         return 0
     }
-    keys = arena.rd64(d, 0)
-    states = arena.rd64(d, 2)
-    c = arena.rd64(d, 3)
-    mask = arena.rd64(d, 4)
+    keys = arena.ld64(d + 0 * 8)
+    states = arena.ld64(d + 2 * 8)
+    c = arena.ld64(d + 3 * 8)
+    mask = arena.ld64(d + 4 * 8)
     idx = _dict_hash(key) & mask
     probes = 0
     loop probes < c {
-        st = arena.rd64(states, idx)
+        st = arena.ld64(states + idx * 8)
         if st == 0 {
             return 0
         }
-        if st == 1 and arena.rd64(keys, idx) == key {
+        if st == 1 and arena.ld64(keys + idx * 8) == key {
             return 1
         }
         idx = (idx + 1) & mask
@@ -255,20 +255,20 @@ fn remove(d: Dict, key: i64) -> i64 {
     if d <= 0 {
         return 0
     }
-    keys = arena.rd64(d, 0)
-    states = arena.rd64(d, 2)
-    c = arena.rd64(d, 3)
-    mask = arena.rd64(d, 4)
+    keys = arena.ld64(d + 0 * 8)
+    states = arena.ld64(d + 2 * 8)
+    c = arena.ld64(d + 3 * 8)
+    mask = arena.ld64(d + 4 * 8)
     idx = _dict_hash(key) & mask
     probes = 0
     loop probes < c {
-        st = arena.rd64(states, idx)
+        st = arena.ld64(states + idx * 8)
         if st == 0 {
             return 0
         }
-        if st == 1 and arena.rd64(keys, idx) == key {
-            arena.wr64(states, idx, 2)
-            arena.wr64(d, 5, arena.rd64(d, 5) - 1)
+        if st == 1 and arena.ld64(keys + idx * 8) == key {
+            arena.st64(states + idx * 8, 2)
+            arena.st64(d + 5 * 8, arena.ld64(d + 5 * 8) - 1)
             return 1
         }
         idx = (idx + 1) & mask
@@ -283,14 +283,14 @@ fn wipe(d: Dict) -> i64 {
     if d <= 0 {
         return 0
     }
-    states = arena.rd64(d, 2)
-    c = arena.rd64(d, 3)
+    states = arena.ld64(d + 2 * 8)
+    c = arena.ld64(d + 3 * 8)
     i = 0
     loop i < c {
-        arena.wr64(states, i, 0)
+        arena.st64(states + i * 8, 0)
         i = i + 1
     }
-    arena.wr64(d, 5, 0)
+    arena.st64(d + 5 * 8, 0)
     return 1
 }
 
@@ -298,12 +298,12 @@ fn wipe(d: Dict) -> i64 {
 @no_alloc
 fn next_slot(d: Dict, prev: i64) -> i64 {
     if d <= 0 { return -1 }
-    states = arena.rd64(d, 2)
-    c = arena.rd64(d, 3)
+    states = arena.ld64(d + 2 * 8)
+    c = arena.ld64(d + 3 * 8)
     i = prev + 1
     if i < 0 { i = 0 }
     loop i < c {
-        if arena.rd64(states, i) == 1 { return i }
+        if arena.ld64(states + i * 8) == 1 { return i }
         i = i + 1
     }
     return -1
@@ -312,15 +312,15 @@ fn next_slot(d: Dict, prev: i64) -> i64 {
 /// Returns the key stored at occupied slot `slot` (0 if out of range or not occupied).
 @no_alloc
 fn slot_key(d: Dict, slot: i64) -> i64 {
-    if d <= 0 or slot < 0 or slot >= arena.rd64(d, 3) { return 0 }
-    if arena.rd64(arena.rd64(d, 2), slot) != 1 { return 0 }
-    return arena.rd64(arena.rd64(d, 0), slot)
+    if d <= 0 or slot < 0 or slot >= arena.ld64(d + 3 * 8) { return 0 }
+    if arena.ld64(arena.rd64(d, 2) + slot * 8) != 1 { return 0 }
+    return arena.ld64(arena.rd64(d, 0) + slot * 8)
 }
 
 /// Returns the value stored at occupied slot `slot` (0 if out of range or not occupied).
 @no_alloc
 fn slot_val(d: Dict, slot: i64) -> i64 {
-    if d <= 0 or slot < 0 or slot >= arena.rd64(d, 3) { return 0 }
-    if arena.rd64(arena.rd64(d, 2), slot) != 1 { return 0 }
-    return arena.rd64(arena.rd64(d, 1), slot)
+    if d <= 0 or slot < 0 or slot >= arena.ld64(d + 3 * 8) { return 0 }
+    if arena.ld64(arena.rd64(d, 2) + slot * 8) != 1 { return 0 }
+    return arena.ld64(arena.rd64(d, 1) + slot * 8)
 }

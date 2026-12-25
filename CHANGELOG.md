@@ -1,5 +1,49 @@
 # Changelog
 
+## Honest ARM64, a real Windows panic, fence-free containers
+
+- **`linux-arm64` is now explicitly experimental and refuses what it cannot lower.** The AArch64 back-end is a
+  second, still-incomplete front-end (~2.6 kLOC vs ~7.4 kLOC for x86-64), and one construct escaped the
+  "no silent drops" rule: `?` compiled to **nothing**, so a function with `?` and its `?`-free twin produced
+  **byte-identical** ELF64 binaries (a wrong answer with exit code 0). `compile_arm64_and_write()` now calls
+  `a64_reject_unsupported()` (scans for the `?` token, `a64_fail` -> exit `2`) and prints, on every ARM64 build,
+  `warning: linux-arm64 is EXPERIMENTAL: unsupported constructs are rejected, not lowered silently`.
+  What the subset refuses (all hard errors, exit `2`) is now documented in
+  [docs/COMPATIBILITY.md §1.1](docs/COMPATIBILITY.md): `?`, `[]u8` element/`.len`, `match` alternation,
+  `table`/`struct`/`enum`/`const`/`buf`/`import`, unknown calls. The `?`-free twin still compiles (test-pinned in
+  `scripts/test.sh` group 15), so the reject is targeted rather than a blanket break.
+- **Windows bounds-check panic no longer emits a Linux `syscall`.** `emit_bounds_check` and
+  `emit_bounds_check_slot` inlined the panic path with a raw `0F 05` (`syscall`), which inside a PE is
+  `STATUS_ILLEGAL_INSTRUCTION` instead of a panic — a `-g` Windows build of an out-of-bounds program contained
+  **2** such instructions. Both paths now share one target-aware `emit_panic_oob()`: `ExitProcess(101)` on
+  `--target windows-x86_64`, `write(2, ...)` + `exit(101)` on Linux. Verified: the PE has **0** `0F 05` (was 2),
+  the Linux ELF still keeps its 7 and still prints `PANIC: index out of bounds` with `exit=101`.
+- **Containers lost their fences.** `list` (59 sites), `dict` (87), `strbuf` (45), `strlist` (33) and `flist` (31)
+  now touch elements with `arena.ld64`/`arena.st64` instead of the `mfence`-carrying `arena.rd64`/`arena.wr64`.
+  On 200 k elements: `list.push` **27.0 -> 4.1 ms (x6.6)**, `strbuf.push_byte` **20.1 -> 2.9 ms (x6.9)**,
+  `dict.put` **18.1 -> 7.3 ms (x2.5)**, `list.get` **14.8 -> 6.5 ms (x2.3)**. This matches the memory model the
+  compiler already enforces (an unsynchronised `Arena` handle cannot be passed to `thread_spawn`); the fenced
+  helpers stay public for hand-written shared state.
+- **`std.jpeg` and `std.gfx` can finally give their `mmap`s back.** `jpeg.decode_rgba_jpeg` hands out a raw
+  `mmap`ed RGBA buffer with no counterpart, so a decode loop leaked address space forever; new
+  `jpeg.free_rgba(ptr, w, h)` unmaps `page_align(w*h*4)` (`-1` for a null/zero argument). `gfx.init` reserves up
+  to 33 MB for the canvas with no teardown; new `gfx.shutdown()` munmaps it, resets the module and is
+  idempotent, so `init` can follow again. Both documented under *Ownership* in
+  [docs/STDLIB_REFERENCE.md](docs/STDLIB_REFERENCE.md) and covered by `tests/std/test_gfx.core`.
+- **Release workflow ships every binary.** `.github/workflows/release.yml` packaged 9 of the 14 binaries
+  `make bootstrap` builds — `strata-c67`, `strata-core-level`, `strata-lsp`, `strata-mcp` and `strata-repl`
+  never reached a release. The copy loop, tarball members, `SHA256SUMS` and release assets now list all 14, and a
+  new golden rule (**G9**, gate 9/9) fails the build when a built binary is missing from the packaging loop or from
+  the published asset list (verified by sabotage). The ARM64 `?` and Windows `0F 05` regressions are pinned by new
+  cases in `scripts/test.sh`.
+- **Docs no longer promise contracts the compiler does not check.** `@must_close` and the effect attributes
+  (`@pure`, `@no_alloc`, `@no_io`, `@no_syscall`) are **accepted and then ignored** — `strata check` reports an
+  `@no_alloc` function that allocates a `buf`, an `@no_io` function that calls `print` and a `@pure` function that
+  writes a global all as `OK`; only `@no_recurse` is verified. There is no `E2002` must-close diagnostic (`E2002`
+  is *"undefined function"*). [LANGUAGE_REFERENCE.md §8](docs/LANGUAGE_REFERENCE.md),
+  [ARCHITECTURE.md](docs/ARCHITECTURE.md), [ROADMAP.md](docs/ROADMAP.md) and the README now say so, ROADMAP's two
+  `[x]` promises became `[~]`, and the gap is listed as open work.
+
 ## Core 0–7 Levels, `strata-core-level`, Stdlib 61 & `0.9.0` LSP (`fbdc4cb`)
 
 - **Core 0–7 strict onion enforcer (`docs/CORE_LEVELS.md`, `docs/CORE_LEVELS_REVIEW.md`):**
