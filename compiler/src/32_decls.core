@@ -1,0 +1,159 @@
+//! STRATA Compiler: deklaracje globalne (`var` / `enum`)
+//!
+//! Wydzielone z `30_symbols_expr.core` w v0.9.2: tamten plik rósł przez sloty taga i klas `@rate`
+//! i przekraczał ratchet G5. Tu trafia wszystko, co dotyczy *deklaracji*, nie *wyrażeń*.
+
+fn parse_enum_decl() {
+    # enum Name { A, B = 10, C }
+    adv()
+    eidx = g_tok_i
+    es = tok.start[eidx]
+    el = tok.length[eidx]
+    g_tok_i = eidx + 1
+    eat(13)
+    next_val = 0
+    loop 1 == 1 {
+        skip_newlines()
+        k = peek_kind()
+        if k == 14 or k == 12 {
+            if k == 14 { g_tok_i = g_tok_i + 1 }
+            break
+        }
+        if k == 15 {
+            adv()
+            continue
+        }
+        vidx = g_tok_i
+        vs = tok.start[vidx]
+        vl = tok.length[vidx]
+        g_tok_i = vidx + 1
+        if peek_kind() == 6 {
+            adv()
+            if peek_kind() == 8 {
+                adv()
+                next_val = 0 - tok.ival[g_tok_i]
+            } else {
+                next_val = tok.ival[g_tok_i]
+            }
+            adv()
+        }
+        eid = g_enum_cnt
+        enums.ename_s[eid] = es
+        enums.ename_l[eid] = el
+        enums.vname_s[eid] = vs
+        enums.vname_l[eid] = vl
+        enums.val[eid] = next_val
+        g_enum_cnt = eid + 1
+        next_val += 1
+        eat(15)
+    }
+}
+
+fn parse_var_decl() {
+    adv()
+    start_gid = g_gvar_cnt
+    loop 1 == 1 {
+        nidx = g_tok_i
+        ns = tok.start[nidx]
+        nl = tok.length[nidx]
+        g_tok_i = nidx + 1
+        ro_off = alloc_rw_slot8()
+        gid = g_gvar_cnt
+        gvars.start[gid] = ns
+        gvars.length[gid] = nl
+        gvars.rw_off[gid] = ro_off
+        gvars.mod_id[gid] = g_cur_mod
+        gvars.nt_p1[gid] = 0
+        g_gvar_cnt = gid + 1
+        if peek_kind() == 15 { adv() } else { break }
+    }
+    is_f64_gv = 0
+    gv_nt = 0
+    if peek_kind() == 16 {
+        t_pos = g_tok_i + 1
+        if tok.kind[t_pos] == 1 and tok.kind[t_pos + 1] == 29 and tok.kind[t_pos + 2] == 1 {
+            tm_id = find_mod_id(tok.start[t_pos], tok.length[t_pos])
+            if tm_id >= 0 {
+                gv_nt = find_ntype_id(tm_id, tok.start[t_pos + 2], tok.length[t_pos + 2])
+            }
+            g_tok_i = t_pos + 3
+        } else {
+            if tok.kind[t_pos] == 1 {
+                if tok_is(tok.start[t_pos], tok.length[t_pos], "f64") == 1 {
+                    is_f64_gv = 1
+                } else {
+                    gv_nt = find_ntype_local(tok.start[t_pos], tok.length[t_pos])
+                }
+            }
+            g_tok_i = g_tok_i + 2
+        }
+    }
+    if gv_nt > 0 {
+        for gi in start_gid..g_gvar_cnt {
+            gvars.nt_p1[gi] = gv_nt
+        }
+    }
+    if is_f64_gv == 1 {
+        for gi in start_gid..g_gvar_cnt {
+            if g_fgvar_cnt < 256 {
+                fgvars.start[g_fgvar_cnt] = gvars.start[gi]
+                fgvars.length[g_fgvar_cnt] = gvars.length[gi]
+                fgvars.mod_id[g_fgvar_cnt] = gvars.mod_id[gi]
+                g_fgvar_cnt += 1
+            }
+        }
+    }
+    init_val = 0
+    if peek_kind() == 6 {
+        adv()
+        init_ok = 1
+        if peek_kind() == 8 {
+            adv()
+            if peek_kind() == 40 {
+                # Flip sign bit without overflowing signed hex literal
+                init_val = tok.ival[g_tok_i] ^ (1 << 63)
+            } else if peek_kind() == 2 {
+                init_val = 0 - tok.ival[g_tok_i]
+            } else {
+                diag_var_init(g_tok_i)
+                init_ok = 0
+            }
+            adv()
+        } else if peek_kind() == 2 or peek_kind() == 40 {
+            init_val = tok.ival[g_tok_i]
+            adv()
+        } else if peek_kind() == 1 {
+            cid_v = find_const_idx(tok.start[g_tok_i], tok.length[g_tok_i])
+            if cid_v >= 0 {
+                init_val = consts.val[cid_v]
+            } else {
+                diag_var_init(g_tok_i)
+                init_ok = 0
+            }
+            adv()
+        } else {
+            diag_var_init(g_tok_i)
+            init_ok = 0
+        }
+        # Reszta wyrażenia po literale była wcześniej po cichu ignorowana: `var g = 5 + 3`
+        # dawało 5. Albo inicjalizator jest jednym tokenem, albo to błąd.
+        if init_ok == 1 and peek_kind() != 11 and peek_kind() != 12 {
+            diag_var_init(g_tok_i)
+            init_ok = 0
+        }
+        if init_ok == 0 {
+            loop peek_kind() != 11 and peek_kind() != 12 {
+                adv()
+            }
+        }
+    }
+    if init_val != 0 {
+        for gi in start_gid..g_gvar_cnt {
+            emit_hex("48B8")
+            emit_u64(init_val)
+            emit_hex("488D0D")
+            add_rw_reloc(gvars.rw_off[gi])
+            emit_hex("488901")
+        }
+    }
+}

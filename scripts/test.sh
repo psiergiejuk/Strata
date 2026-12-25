@@ -216,6 +216,60 @@ set -e
 [ "$DBG_RC" -eq 42 ]
 printf '%s\n' "$DBG_OUT" | grep -q "sum = 42"
 
+# `var` przyjmuje JEDEN token: literał i64/f64/hex, -literał albo nazwę `const`. Wcześniej
+# wszystko inne wpadało po cichu jako 0, a `var g = 5 + 3` dawało 5 (czytany był tylko pierwszy token).
+cat > "$TMP/var_bad1.core" <<'EOF'
+fn main() -> i64 {
+    var g: i64 = 5 + 3
+    print("g={g}\n")
+    return 0
+}
+exit(main())
+EOF
+"$STRATA" check "$TMP/var_bad1.core" 2>&1 | grep -q 'E2009'
+cat > "$TMP/var_bad2.core" <<'EOF'
+fn main() -> i64 {
+    var t = "abc"
+    print("t={t}\n")
+    return 0
+}
+exit(main())
+EOF
+"$STRATA" check "$TMP/var_bad2.core" 2>&1 | grep -q 'E2009'
+cat > "$TMP/var_bad3.core" <<'EOF'
+fn foo() -> i64 { return 42 }
+fn main() -> i64 {
+    var g: i64 = foo()
+    print("g={g}\n")
+    return 0
+}
+exit(main())
+EOF
+"$STRATA" check "$TMP/var_bad3.core" 2>&1 | grep -q 'E2009'
+# ...a to, co ma działać, działa i ma PRAWDZIWE wartości (const 42, hex 31, f64 150.5).
+cat > "$TMP/var_ok.core" <<'EOF'
+const ST = 42
+fn main() -> i64 {
+    var c: i64 = ST
+    var h: i64 = 0x1F
+    var n: i64 = -7
+    var f: f64 = 150.5
+    print("{c} {h} {n} {f}\n")
+    return 0
+}
+exit(main())
+EOF
+[ "$("$STRATA" run "$TMP/var_ok.core")" = "42 31 -7 150.500000" ]
+# Struktura użyta jako wartość: jawny komunikat, nie „undeclared variable".
+cat > "$TMP/struct_arg.core" <<'EOF'
+struct Pt { x: i64, y: i64 }
+fn dist(p: Pt) -> i64 { return p.x + p.y }
+p = Pt(3, 4)
+print("{dist(p)}\n")
+exit(0)
+EOF
+"$STRATA" check "$TMP/struct_arg.core" 2>&1 | grep -q 'struct value is not a scalar'
+
 echo "[9/22] dev status --json"
 (cd "$TMP/proj" && $CLEAN_ENV "$STRATA" dev status --json | grep -q '"engine":"native"')
 

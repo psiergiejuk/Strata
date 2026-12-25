@@ -104,6 +104,7 @@ Before adding any new feature to STRATA, ask:
 - [x] Zero-libc `@no_alloc` 2D Game Dev Stdlib & Vulkan Instanced Batching: `std.tween`, `std.physics2d`, `std.particles`, `std.game` (`64 B` SSBO packers matching `emit_ui_batch_*` and `emit_sprite_uv_*`), `examples/game_platformer_demo.core`, [docs/GAME_TUTORIAL.md](GAME_TUTORIAL.md), and live 6-widget alpha-blended SSBO instanced rendering in `examples/android_ui/native_vulkan.core`
 - [ ] General loop auto-vectorization + loop-aware register allocation (close the remaining `matmul`/`memory_bw` gap vs `gcc -O2` / `rustc -O`)
 - [ ] Memory Layout Report in `strata xray` (struct/table byte size, stride, 64 B cache-line estimate, padding diagnostics)
+- [ ] **Struct-by-value parameters and struct returns** — a struct can be constructed (`p = Point(1, 2)`), stored in `table`/`buf`/SROA slots, and used through UFCS (`p.move(3, 4)`), but it cannot be **passed to a function** or **returned from one** and then read field-by-field: `dist(p)` / `r.x` on a returned struct are compile errors (`E2001`, `E2003`). Until this lands, pass fields explicitly or stage the aggregate in a `table`. `v0.9.2` turned the silent variants of this (which produced `0`) into diagnostics.
 - [ ] Hardware security hardening: Intel CET (`endbr64` landing pads) alongside unconditional W^X / `NX_COMPAT`
 - [ ] STRATA Shield v2: `@protect("vm")` Core 2 bytecode micro-VM for selected commercial functions (100% W^X)
 - [ ] Quality Engine v2: `property "..."` (deterministic PRNG + shrinking) and `fuzz "..."`
