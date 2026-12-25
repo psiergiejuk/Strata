@@ -6,7 +6,10 @@
 //! - Round 49: AVX-512 f64 (8x24) & packed f32 (8x48) kernels + fused softmax_ce
 //! - Round 50: AVX-512 bf16/fp16 conversions, LayerNorm, causal Softmax, GELU
 //! - Round 51: AVX2+FMA f32 kernels (dot, ewise, 6x16 packed GEMM, conv, softmax_ce, LayerNorm, causal Softmax, GELU)
-//! All builtins emit a g_win64 stub returning 0 on Windows PE32+.
+//! Most AVX/AVX-512 kernels emit a g_win64 stub returning 0 on Windows PE32+ (they are only
+//! reached when __cpu_has_avx2_fma/__cpu_has_avx512 report support, which is 0 on Windows), but
+//! the scalar element accessors __f32_get_at/__f32_set_at are baseline SSE2 and are shared by
+//! both targets -- the whole scalar std.tensor f32 fallback is built on them.
 
 fn try_emit_simd_intrinsic(ns: i64, nl: i64) -> i64 {
         if tok_is(ns, nl, "__cpu_has_avx2_fma") == 1 {
@@ -670,11 +673,10 @@ fn try_emit_simd_intrinsic(ns: i64, nl: i64) -> i64 {
             emit_u8(0x50)
             eat(5)
             emit_hex("5E5F")
-            if g_win64 == 1 {
-                emit_hex("31C0")
-            } else {
-                emit_hex("C5FA5A04B7C4E1F97EC0")
-            }
+            # cvtss2sd xmm0, dword [rdi + rsi*4]; movq rax, xmm0 -- baseline SSE2, so it works on
+            # windows-x86_64 (the old VEX-encoded form was stubbed to `xor eax, eax` there, which
+            # made every std.tensor f32 read return 0.0) and on x86-64 CPUs without AVX.
+            emit_hex("F30F5A04B766480F7EC0")
             g_expr_is_f64 = 1
             return 1
         }
@@ -690,11 +692,9 @@ fn try_emit_simd_intrinsic(ns: i64, nl: i64) -> i64 {
             emit_u8(0x50)
             eat(5)
             emit_hex("5A5E5F")
-            if g_win64 == 1 {
-                emit_hex("31C0")
-            } else {
-                emit_hex("C4E1F96EC2C5FB5AC0C5FA1104B731C0")
-            }
+            # movq xmm0, rdx; cvtsd2ss xmm0, xmm0; movss [rdi + rsi*4], xmm0; xor eax, eax
+            # (baseline SSE2 -- same reason as __f32_get_at above: no Windows stub, no AVX needed)
+            emit_hex("66480F6EC2F20F5AC0F30F1104B731C0")
             g_expr_is_f64 = 0
             return 1
         }

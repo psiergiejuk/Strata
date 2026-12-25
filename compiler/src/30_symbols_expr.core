@@ -766,9 +766,8 @@ fn emit_print_f64() {
     emit_u32(1)
     emit_hex("4889E648C7C2")
     emit_u32(3)
-    emit_hex("48C7C0")
-    emit_u32(1)
-    emit_hex("0F054883C408E9")
+    emit_write_rsi_rdx()
+    emit_hex("4883C408E9")
     p_done0 = g_code_len
     emit_u32(0)
     patch_rel32(p_is_inf, g_code_len)
@@ -780,9 +779,8 @@ fn emit_print_f64() {
     emit_u32(1)
     emit_hex("4889E648C7C2")
     emit_u32(1)
-    emit_hex("48C7C0")
-    emit_u32(1)
-    emit_hex("0F054883C4085848B9")
+    emit_write_rsi_rdx()
+    emit_hex("4883C4085848B9")
     emit_u64(0x7FFFFFFFFFFFFFFF)
     emit_hex("4821C8")
     patch_rel32(p_pos, g_code_len)
@@ -794,9 +792,8 @@ fn emit_print_f64() {
     emit_u32(1)
     emit_hex("4889E648C7C2")
     emit_u32(3)
-    emit_hex("48C7C0")
-    emit_u32(1)
-    emit_hex("0F054883C408E9")
+    emit_write_rsi_rdx()
+    emit_hex("4883C408E9")
     p_done1 = g_code_len
     emit_u32(0)
     patch_rel32(p_fin, g_code_len)
@@ -819,9 +816,8 @@ fn emit_print_f64() {
     emit_u32(1)
     emit_hex("4889E648C7C2")
     emit_u32(1)
-    emit_hex("48C7C0")
-    emit_u32(1)
-    emit_hex("0F054883C408")
+    emit_write_rsi_rdx()
+    emit_hex("4883C408")
     # Pop frac -> rax, format 6 digits onto stack and write
     emit_hex("584883EC0849C7C0")
     emit_u32(10)
@@ -837,9 +833,8 @@ fn emit_print_f64() {
     emit_u32(1)
     emit_hex("4889E648C7C2")
     emit_u32(6)
-    emit_hex("48C7C0")
-    emit_u32(1)
-    emit_hex("0F054883C408")
+    emit_write_rsi_rdx()
+    emit_hex("4883C408")
     patch_rel32(p_done0, g_code_len)
     patch_rel32(p_done1, g_code_len)
 }
@@ -1063,6 +1058,8 @@ fn emit_call(name_start: i64, name_len: i64) {
 }
 
 fn emit_file_open() {
+    if g_win64 == 1 { win_unsupported("file_open") }
+
     # Skip '('
     adv()
     pidx = g_tok_i
@@ -1131,6 +1128,10 @@ fn emit_file_open() {
 }
 
 fn emit_file_rw_buf(sys_nr: i64) {
+    # Windows PE32+ has no file I/O lowering yet (only 4 KERNEL32 imports: ExitProcess,
+    # GetStdHandle, WriteFile, VirtualAlloc). Refusing beats emitting a Linux syscall into a PE.
+    if g_win64 == 1 { win_unsupported("file_read/file_write_buf") }
+
     # (fd, buf_name, len)
     adv()
     parse_expr()
@@ -1219,6 +1220,7 @@ fn parse_primary() -> i64 {
     if k == 1 {
         ns = tok.start[idx]
         nl = tok.length[idx]
+        if g_win64 == 1 { win_reject_syscall_builtin(ns, nl) }
         g_tok_i = idx + 1
         g_expr_is_f64 = 0
         # f64 conversion & math builtins (zero-cost baseline SSE2)
@@ -1323,6 +1325,7 @@ fn parse_primary() -> i64 {
             return 0
         }
         if tok_is(ns, nl, "file_read_to") == 1 and peek_kind() == 4 {
+            if g_win64 == 1 { win_unsupported("file_read_to") }
             adv()
             parse_expr()
             emit_u8(0x50)
@@ -1731,6 +1734,11 @@ fn parse_primary() -> i64 {
             # test rdx, rdx; jz L_ok (preserves Ok value in rax)
             emit_hex("4885D2")
             p_ok = emit_jcc(0x84)
+            if g_win64 == 1 {
+                emit_win_expect_panic(msg_off, msg_len)   # no syscall 60 in a PE32+
+                patch_rel32(p_ok, g_code_len)
+                return 0
+            }
             # write(2, msg_off, msg_len)
             record_sc(1)
             record_sc(60)

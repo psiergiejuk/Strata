@@ -1,5 +1,47 @@
 # Changelog
 
+## Windows PE32+: working `TensorF32`, no Linux syscalls, real ASLR (`round 9`)
+
+- **`std.tensor` f32 returned zeros on `windows-x86_64`.** `__f32_get_at` and `__f32_set_at`
+  (`compiler/src/35_simd_kernels.core`) were VEX/AVX-encoded, so they had a `g_win64` stub that emitted
+  `xor eax, eax` — every read gave `0.0` and every write was a no-op. That was the *only* thing the
+  documented scalar fallback touches (`_ld32`/`_st32` → `_to32`/`_to64`, `_gemm_f32_exec`, `_ewise_f32`,
+  `tensor_nn.get_f32/set_f32/layernorm_f32/gelu_f32/softmax_f32`), so the whole f32 half of the library was
+  dead on Windows while `WIN_TENSOR_OK` still printed — the CI smoke test never compared a number.
+  Both accessors are now **baseline SSE2** (`cvtss2sd xmm0, [rdi+rsi*4]` / `movq xmm0, rdx; cvtsd2ss;
+  movss [rdi+rsi*4], xmm0`) with **no** per-target stub, which also drops the undocumented AVX requirement
+  on old x86-64 Linux CPUs. The smoke test in `ci.yml` now asserts values (`get_f32(cf,0) == 4`,
+  `set_f32`+`get_f32` roundtrip, GELU > 0, LayerNorm == 0, …) and fails the Windows job on exit code.
+- **A second, unreported wrong-answer bug in the parallel GEMM path.** `gemm_raw`/`matmul_f32` split rows
+  between a worker thread and the main thread, but `thread_spawn` returns `0` on Windows — the code then ran
+  only `j0` and returned, leaving rows `[mid, m)` of `C` **uncomputed** for `m >= 16 && m*n*k >= 8e6`.
+  Both modules now check the handle and run both tiles inline when no worker started.
+- **No Linux `syscall` (`0F 05`) inside PE32+ any more.** The f64 printer (5 sites), the `[]u8` printer
+  (3 sites) and `expect(...)` hard-coded `mov rax, 1; mov rdi, 1; 0F 05`; on Windows `rax = 1` is not
+  `write`, so `print("f={f}")` produced nothing and `expect` fell through into the failing code
+  (`exit(60)` is not a Windows syscall either). They share one target-aware `emit_write_rsi_rdx()`
+  (`GetStdHandle(-11)` + `WriteFile` on PE32+, `write(1, …)` on ELF64), and `expect` has a
+  `WriteFile` + `ExitProcess(101)` path (`emit_win_expect_panic`). Verified: a `-g` PE of
+  `print("f={f}")`/`print(slice)`/`expect(r,"msg")` contains **0** `0F 05` bytes (was 5/2/2), while the
+  Linux builds are byte-for-byte unchanged and still print `f=3.250000` / `PANIC: boom` + exit `101`.
+- **Honest rejects instead of silently wrong Windows binaries.** `file_open`/`file_read`/`file_read_to`/
+  `file_write`/`file_write_buf`/`file_close` and `time`/`sleep_ms` (`__sys_time`, `__sys_monotonic_ns`,
+  `__sys_sleep_ms`) have no PE32+ lowering, so they now fail the build with
+  `error: windows-x86_64: file_open is not implemented on this target (it would emit a Linux syscall); use linux-x86_64`
+  instead of emitting a Linux syscall. Everything that *does* have a lowering stays: `__sys_shm_alloc`
+  (`VirtualAlloc`), `__sys_shm_free` (no-op), `__sys_wx_exec` (`-1`), `thread_spawn`/`thread_join` (`0`).
+  [docs/COMPATIBILITY.md §1.2](docs/COMPATIBILITY.md) tabulates the whole Windows surface.
+- **ASLR is actually on.** `build_pe64()` wrote `DllCharacteristics = 0x0100` (NX_COMPAT only) while the
+  CHANGELOG had been claiming `0x0160`; it now writes `NX_COMPAT | DYNAMIC_BASE | HIGH_ENTROPY_VA` **and**
+  emits a 12-byte `.reloc` section (one `IMAGE_REL_BASED_ABSOLUTE` block) plus the base-relocation data
+  directory entry — without that directory the loader ignores `DYNAMIC_BASE`, so the flag alone would have
+  been cosmetic. All references stay RIP-relative, so no real fixups are needed. `scripts/test.sh` pins
+  4 sections (`5` with `--icon`), `DllCharacteristics == 0x0160` and the `.reloc` header.
+- **Budget:** `stratac` 610 → 612 KB (G7) for the shared write helper, the Windows `expect` path, the
+  `win_unsupported()` rejects and the PE `.reloc` section (+1.2 KB total); `30_symbols_expr.core` stays at
+  the G5 ratchet (2850 lines) by folding the per-builtin guards into `win_reject_syscall_builtin()`.
+
+## Honest ARM64, a real Windows panic, fence-free containers (`round 8`)
 ## Honest ARM64, a real Windows panic, fence-free containers
 
 - **`linux-arm64` is now explicitly experimental and refuses what it cannot lower.** The AArch64 back-end is a

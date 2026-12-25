@@ -667,4 +667,29 @@ test "tensor R51 3-tier f32 parity (AVX-512 vs AVX2+FMA vs scalar fallback)" {
     tensor.ctx_destroy()
 }
 
+@tag("std")
+test "tensor R9 threaded 2-way GEMM split computes every row (spawn-failure fallback)" {
+    assert(tensor.ctx_new(8 * 1024 * 1024) > 0)
+    assert(tensor.set_threads(2) == 2)
+    assert(tensor.get_threads() == 2)
+    m = 200
+    a = tensor.full_2d(m, m, 1.0)
+    b = tensor.full_2d(m, m, 1.0)
+    # m*n*k = 8e6 and m >= 16 => the row-split path (worker spawns, j0 on this thread).
+    # If the spawn handle is 0 (windows-x86_64, or a failed clone) both halves must still run,
+    # otherwise rows [mid, m) of C stay uncomputed.
+    c = tensor.matmul(a, b)
+    assert(i64(tensor.get(c, 0)) == 200)
+    assert(i64(tensor.get(c, m * m - 1)) == 200)
+    assert(i64(tensor.get(c, (m / 2) * m)) == 200)
+    assert(i64(tensor.get(c, (m - 1) * m + 1)) == 200)
+    af = tensor.from_f64_to_f32(a)
+    bf = tensor.from_f64_to_f32(b)
+    cf = tensor.matmul_f32(af, bf)
+    assert(i64(tensor.get_f32(cf, 0)) == 200)
+    assert(i64(tensor.get_f32(cf, m * m - 1)) == 200)
+    tensor.set_threads(1)
+    tensor.ctx_destroy()
+}
+
 exit(0)

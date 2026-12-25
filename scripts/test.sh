@@ -212,21 +212,44 @@ echo "[10/22] Windows PE32+ cross-compile (--protect + --icon .rsrc + MZ header)
 $CLEAN_ENV "$STRATA" build --target windows-x86_64 --protect "$ROOT/examples/hello.core" -o "$TMP/hello_prot.exe"
 [ "$(dd if="$TMP/hello_prot.exe" bs=1 count=2 2>/dev/null)" = "MZ" ]
 ! grep -aFq "Hello, STRATA!" "$TMP/hello_prot.exe"
+# 4 sections without an icon (3 + .reloc) and ASLR turned on: DllCharacteristics = 0x0160
+# (NX_COMPAT | DYNAMIC_BASE | HIGH_ENTROPY_VA) at optional-header offset 0x46
+[ "$(od -An -tx1 -j86 -N2 "$TMP/hello_prot.exe" | tr -d ' \n')" = "0400" ]
+[ "$(od -An -tx1 -j174 -N2 "$TMP/hello_prot.exe" | tr -d ' \n')" = "6001" ]
+[ "$(od -An -tx1 -j464 -N5 "$TMP/hello_prot.exe" | tr -d ' \n')" = "2e72656c6f" ]
+# PE32+ must never contain a Linux `syscall` (0F 05): print("f={x}"), print(slice), expect()
+printf 'f = 3.25\nprint("f={f}")\nexit(0)\n' > "$TMP/win_f64.core"
+printf 's = "SLICE_OK"\nprint(s)\nprint("v={s}")\nexit(0)\n' > "$TMP/win_slice.core"
+printf 'r = Err(1)\n_ = expect(r, "boom")\nexit(0)\n' > "$TMP/win_expect.core"
+for wsrc in win_f64 win_slice win_expect; do
+  $CLEAN_ENV "$ROOT/build/stratac" --target windows-x86_64 "$TMP/$wsrc.core" "$TMP/$wsrc.exe"
+  [ "$(od -An -v -tx1 "$TMP/$wsrc.exe" | tr -d ' \n' | grep -o '0f05' | wc -l)" -eq 0 ]
+done
+# ... and Linux still emits write(2)/write(1) + exit for the same programs
+$CLEAN_ENV "$ROOT/build/stratac" "$TMP/win_f64.core" "$TMP/lin_f64"
+[ "$($TMP/lin_f64)" = "f=3.250000" ]
+# ... while the target that has no file I/O lowering refuses instead of lying
+printf 'f = file_open("/tmp/x")\nprint(f)\nexit(0)\n' > "$TMP/win_file.core"
+if $CLEAN_ENV "$ROOT/build/stratac" --target windows-x86_64 "$TMP/win_file.core" "$TMP/win_file.exe" 2>"$TMP/win_file.err"; then
+  echo "FAIL: windows-x86_64 accepted file_open (would emit a Linux syscall)" >&2
+  exit 1
+fi
+grep -q 'file_open is not implemented on this target' "$TMP/win_file.err"
 # Minimal valid 1-image 16x16 ICO (26 bytes: 6B header + 16B entry + 4B payload)
 printf '\000\000\001\000\001\000\020\020\000\000\001\000\040\000\004\000\000\000\026\000\000\000\211PNG' > "$TMP/test.ico"
 $CLEAN_ENV "$STRATA" build --target windows-x86_64 --icon "$TMP/test.ico" "$ROOT/examples/hello.core" -o "$TMP/hello_ico.exe"
-[ "$(od -An -tx1 -j86 -N2 "$TMP/hello_ico.exe" | tr -d ' \n')" = "0400" ]
+[ "$(od -An -tx1 -j86 -N2 "$TMP/hello_ico.exe" | tr -d ' \n')" = "0500" ]
 [ "$(od -An -tx1 -j464 -N5 "$TMP/hello_ico.exe" | tr -d ' \n')" = "2e72737263" ]
 [ "$(od -An -tx1 -j232 -N4 "$TMP/hello_ico.exe" | tr -d ' \n')" != "00000000" ]
 $CLEAN_ENV "$STRATA" build --target universal-x86_64 --icon "$TMP/test.ico" "$ROOT/examples/hello.core" -o "$TMP/hello_ico_uni.exe"
-[ "$(od -An -tx1 -j86 -N2 "$TMP/hello_ico_uni.exe" | tr -d ' \n')" = "0400" ]
+[ "$(od -An -tx1 -j86 -N2 "$TMP/hello_ico_uni.exe" | tr -d ' \n')" = "0500" ]
 $CLEAN_ENV "$STRATA" inspect "$TMP/hello_ico_uni.exe" --json | grep -q '"outer_pe": true'
 mkdir -p "$TMP/ico_proj"
 cp "$TMP/test.ico" "$TMP/ico_proj/app.ico"
 printf 'print("ico")\n' > "$TMP/ico_proj/main.core"
 printf '[project]\nname = "icop"\nentry = "main.core"\n[build]\ntarget = "windows-x86_64"\nicon = "app.ico"\n' > "$TMP/ico_proj/strata.toml"
 (cd "$TMP/ico_proj" && $CLEAN_ENV "$STRATA" build >/dev/null)
-[ "$(od -An -tx1 -j86 -N2 "$TMP/ico_proj/build/icop.exe" | tr -d ' \n')" = "0400" ]
+[ "$(od -An -tx1 -j86 -N2 "$TMP/ico_proj/build/icop.exe" | tr -d ' \n')" = "0500" ]
 LIN_ICO_ERR="$($CLEAN_ENV "$STRATA" build --target linux-x86_64 --icon "$TMP/test.ico" "$ROOT/examples/hello.core" -o "$TMP/hello_ico_lin" 2>&1)"
 printf '%s\n' "$LIN_ICO_ERR" | grep -q "ignored for ELF64"
 printf 'bad' > "$TMP/bad.ico"
@@ -288,32 +311,32 @@ check_e2e vars_complex.core  7
 
 echo "[14/22] strata test --all (99 files, X/Y tests passed, deduplicated union cov, 0 untested std, gui_test) + --full + @tag/@skip/--filter"
 COV_ALL_OUT="$(cd "$ROOT" && $CLEAN_ENV "$STRATA" test --coverage --all)"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "Summary: 99 passed, 0 failed (99 files, 270/270 tests passed, 3 skipped)"
-printf '%s\n' "$COV_ALL_OUT" | grep -Eq "Coverage: [0-9]+/[0-9]+ lines \([789]"
+printf '%s\n' "$COV_ALL_OUT" | grep -q "Summary: 99 passed, 0 failed (99 files, 272/272 tests passed, 3 skipped)"
+printf '%s\n' "$COV_ALL_OUT" | grep -Eq "Coverage: [0-9]+/[0-9]+ lines \(8[01]"
 printf '%s\n' "$COV_ALL_OUT" | grep -Eq "Branches: [456]"
 printf '%s\n' "$COV_ALL_OUT" | grep -q "Untested std modules (0)"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "test_dev.core (306/1099 lines 27.8%"
+printf '%s\n' "$COV_ALL_OUT" | grep -q "test_dev.core (307/1101 lines 27.8%, 105/600 br 17.5%)"
 printf '%s\n' "$COV_ALL_OUT" | grep -q "test_math.core (587/653 lines 89.8%, 273/442 br 61.7%)"
 printf '%s\n' "$COV_ALL_OUT" | grep -q "test_re.core (744/1189 lines 62.5%, 447/814 br 54.9%)"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "test_image.core (2054/3291 lines 62.4%, 624/1624 br 38.4%)"
+printf '%s\n' "$COV_ALL_OUT" | grep -q "test_image.core (2054/3296 lines 62.3%, 624/1626 br 38.3%)"
 printf '%s\n' "$COV_ALL_OUT" | grep -q "test_audio.core (923/1488 lines 62.0%, 253/744 br 34.0%)"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "test_compress.core (357/573 lines 62.3%, 132/324 br 40.7%)"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "test_csv.core (276/1288 lines 21.4%, 152/872 br 17.4%)"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "test_http.core (332/435 lines 76.3%, 166/280 br 59.2%)"
+printf '%s\n' "$COV_ALL_OUT" | grep -q "test_compress.core (357/575 lines 62.0%, 132/324 br 40.7%)"
+printf '%s\n' "$COV_ALL_OUT" | grep -q "test_csv.core (276/1290 lines 21.3%, 152/872 br 17.4%)"
+printf '%s\n' "$COV_ALL_OUT" | grep -q "test_http.core (332/437 lines 75.9%, 166/280 br 59.2%)"
 printf '%s\n' "$COV_ALL_OUT" | grep -q "test_rand.core (332/924 lines 35.9%, 108/572 br 18.8%)"
 printf '%s\n' "$COV_ALL_OUT" | grep -q "test_vec.core (318/954 lines 33.3%, 77/510 br 15.0%)"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "test_bits.core (144/226 lines 63.7%, 47/98 br 47.9%)"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "test_cli.core (312/715 lines 43.6%, 138/448 br 30.8%)"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "test_ini.core (260/631 lines 41.2%, 149/430 br 34.6%)"
+printf '%s\n' "$COV_ALL_OUT" | grep -q "test_bits.core (144/228 lines 63.1%, 47/98 br 47.9%)"
+printf '%s\n' "$COV_ALL_OUT" | grep -q "test_cli.core (312/717 lines 43.5%, 138/448 br 30.8%)"
+printf '%s\n' "$COV_ALL_OUT" | grep -q "test_ini.core (260/633 lines 41.0%, 149/430 br 34.6%)"
 printf '%s\n' "$COV_ALL_OUT" | grep -q "test_sort.core (255/1175 lines 21.7%, 128/734 br 17.4%)"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "test_uuid.core (236/1215 lines 19.4%, 49/660 br 7.4%)"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "test_xml.core (219/322 lines 68.0%, 144/234 br 61.5%)"
+printf '%s\n' "$COV_ALL_OUT" | grep -q "test_uuid.core (236/1217 lines 19.3%, 49/660 br 7.4%)"
+printf '%s\n' "$COV_ALL_OUT" | grep -q "test_xml.core (219/324 lines 67.5%, 144/234 br 61.5%)"
 printf '%s\n' "$COV_ALL_OUT" | grep -q "test_strata_common.core (162/932 lines"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "test_string.core (278/691 lines 40.2%"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "test_process.core (93/176 lines 52.8%"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "test_gfx.core (235/819 lines 28.6%"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "test_net.core (464/907 lines 51.1%"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "test_dict.core (211/294 lines 71.7%"
+printf '%s\n' "$COV_ALL_OUT" | grep -q "test_string.core (278/693 lines 40.1%, 155/416 br 37.2%)"
+printf '%s\n' "$COV_ALL_OUT" | grep -q "test_process.core (93/176 lines 52.8%, 17/32 br 53.1%)"
+printf '%s\n' "$COV_ALL_OUT" | grep -q "test_gfx.core (245/1357 lines 18.0%, 82/684 br 11.9%)"
+printf '%s\n' "$COV_ALL_OUT" | grep -q "test_net.core (464/907 lines 51.1%, 173/540 br 32.0%)"
+printf '%s\n' "$COV_ALL_OUT" | grep -q "test_dict.core (211/296 lines 71.2%, 79/132 br 59.8%)"
 printf '%s\n' "$COV_ALL_OUT" | grep -q "test_spirv.core (948/1002 lines 94.6%, 23/32 br 71.8%)"
 printf '%s\n' "$COV_ALL_OUT" | grep -q "memory_bw/main.core (12/12 lines 100.0%"
 printf '%s\n' "$COV_ALL_OUT" | grep -q "soa_vs_aos/main.core (9/9 lines 100.0%"
@@ -322,7 +345,7 @@ printf 'test "only" {\n  assert(1 == 1)\n}\n' > "$TMP/no_fn.core"
 $CLEAN_ENV "$STRATA" test --coverage --json "$TMP/no_fn.core" | grep -q '"percent":null'
 $CLEAN_ENV "$STRATA" test --coverage "$TMP/no_fn.core" | grep -q '0/0 lines (n/a)'
 FULL_ALL_J="$(cd "$ROOT" && $CLEAN_ENV "$STRATA" test --full --all --json)"
-printf '%s\n' "$FULL_ALL_J" | grep -q '"passed":99,"failed":0,"tests":{"total":273,"passed":270,"failed":0,"skipped":3}'
+printf '%s\n' "$FULL_ALL_J" | grep -q '"passed":99,"failed":0,"tests":{"total":275,"passed":272,"failed":0,"skipped":3}'
 printf '%s\n' "$FULL_ALL_J" | grep -q '"untested_std":{"count":0,"files":\[\]}'
 printf '%s\n' "$FULL_ALL_J" | grep -q '"mutations":{"tested":341,"killed":327,"survived":14,"timeouts":0,"percent":95.8,"configured_files":39,"unconfigured_files":60}'
 mkdir -p "$TMP/proj2/src" "$TMP/proj2/tests"

@@ -239,8 +239,15 @@ fn gemm_f32_raw(c_ptr: i64, a_ptr: i64, b_ptr: i64, m: i64, n: i64, k: i64, mode
         tensor_core._fill_job(j0, c_ptr, a_ptr, b_ptr, 0, mid, n, k, a_rs, a_ks, mode, pk0)
         tensor_core._fill_job(j1, c_ptr, a_ptr, b_ptr, mid, m, n, k, a_rs, a_ks, mode, pk1)
         th = thread_spawn(_gemm_f32_exec, j1)
-        tensor_core._gemm_f32_exec(j0)
-        thread_join(th)
+        # thread_spawn returns 0 when there is no thread support (windows-x86_64) or the clone
+        # failed: running only j0 would leave rows [mid, m) of C uncomputed.
+        if th == 0 {
+            _z = tensor_core._gemm_f32_exec(j0)
+            _z = tensor_core._gemm_f32_exec(j1)
+        } else {
+            _z = tensor_core._gemm_f32_exec(j0)
+            _z = thread_join(th)
+        }
         return 0
     }
     ja = tensor_core._ja_ptr()

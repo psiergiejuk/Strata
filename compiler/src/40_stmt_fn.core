@@ -2005,10 +2005,7 @@ fn emit_print_str(s_start: i64, s_len: i64) {
                     if sl_slot >= 0 {
                         emit_hu32("488BB5", 0 - sl_slot * 8)
                         emit_hu32("488B95", 0 - (sl_slot + 1) * 8)
-                        emit_hu32("48C7C7", 1)
-                        record_sc(1)
-                        emit_hu32("48C7C0", 1)
-                        emit_hex("0F05")
+                        emit_write_rsi_rdx()
                     } else {
                         is_f_pr = 0
                         cid = find_const_idx(vs, vl)
@@ -2080,10 +2077,7 @@ fn emit_print_str(s_start: i64, s_len: i64) {
                     }
                     if g_expr_is_slice == 1 {
                         emit_hex("4889C6")
-                        emit_hu32("48C7C7", 1)
-                        record_sc(1)
-                        emit_hu32("48C7C0", 1)
-                        emit_hex("0F05")
+                        emit_write_rsi_rdx()
                     } else if g_expr_is_f64 == 1 {
                         emit_print_f64()
                     } else {
@@ -3390,21 +3384,15 @@ fn parse_stmt() -> i64 {
                     # write(1, ptr, len)
                     emit_hu32("488BB5", 0 - sl_slot * 8)
                     emit_hu32("488B95", 0 - (sl_slot + 1) * 8)
-                    emit_hu32("48C7C7", 1)
-                    record_sc(1)
-                    emit_hu32("48C7C0", 1)
-                    emit_hex("0F05")
-                    # write(1, "\n", 1)
+                    emit_write_rsi_rdx()
+                    # write "\n"
                     nl_off = g_ro_len
                     rodata[nl_off] = 10
                     g_ro_len = nl_off + 1
                     emit_hex("488D35")
                     add_ro_reloc(nl_off)
                     emit_hu32("48C7C2", 1)
-                    emit_hu32("48C7C7", 1)
-                    record_sc(1)
-                    emit_hu32("48C7C0", 1)
-                    emit_hex("0F05")
+                    emit_write_rsi_rdx()
                 }
             }
             if printed_sl == 0 {
@@ -3416,6 +3404,7 @@ fn parse_stmt() -> i64 {
         return 0
     }
     if tok_is(s, l, "file_close") == 1 {
+        if g_win64 == 1 { win_unsupported("file_close") }
         g_tok_i = idx + 2
         parse_expr()
         eat(5)
@@ -3431,6 +3420,7 @@ fn parse_stmt() -> i64 {
         return 0
     }
     if tok_is(s, l, "file_write") == 1 and tok.kind[idx + 1] == 4 {
+        if g_win64 == 1 { win_unsupported("file_write") }
         g_tok_i = idx + 2
         parse_expr()
         emit_u8(0x50)

@@ -150,6 +150,56 @@ fn emit_win_write_rcx_r8() -> i64 {
     return 0
 }
 
+/// Writes `rdx` bytes at `rsi` to stdout: Linux `write(1, rsi, rdx)` or Windows
+/// GetStdHandle(-11) + WriteFile. Shared by the f64 printer and the `[]u8` print paths, which
+/// used to hard-code `mov rax, 1; mov rdi, 1; 0F 05` (`syscall`) and therefore put a Linux
+/// syscall inside PE32+ binaries.
+fn emit_write_rsi_rdx() {
+    if g_win64 == 1 {
+        emit_hex("4889F1")
+        emit_hex("4989D0")
+        emit_win_write_rcx_r8()
+        return
+    }
+    record_sc(1)
+    emit_hu32("48C7C0", 1)
+    emit_hu32("48C7C7", 1)
+    emit_hex("0F05")
+}
+
+/// Hard error for a construct that has no windows-x86_64 lowering: emitting the Linux syscall
+/// into a PE32+ would be wrong code (garbage output or STATUS_ILLEGAL_INSTRUCTION), so refuse.
+fn win_unsupported(what: []u8) {
+    file_write(2, "error: windows-x86_64: ")
+    file_write(2, what)
+    file_write(2, " is not implemented on this target (it would emit a Linux syscall); use linux-x86_64\n")
+    exit(2)
+}
+
+/// `expect(r, "msg")` failure path for windows-x86_64: the message goes to stdout through
+/// GetStdHandle(-11)/WriteFile and the process ends with ExitProcess(101). Previously the PE
+/// got a Linux `write(2, ...)` + `exit(60, ...)` pair, i.e. neither wrote nor exited.
+fn emit_win_expect_panic(msg_off: i64, msg_len: i64) {
+    emit_hex("488D0D")
+    add_ro_reloc(msg_off)
+    emit_hu32("41B8", msg_len)
+    emit_win_write_rcx_r8()
+    emit_hu32("48C7C0", 101)
+    emit_win_exit()
+}
+
+/// Rejects syscall builtins that have no windows-x86_64 lowering (they would put a Linux
+/// `syscall` with a Linux syscall number into a PE32+). Called once per parsed builtin.
+fn win_reject_syscall_builtin(ns: i64, nl: i64) {
+    if g_win64 == 0 { return }
+    # NB: __sys_shm_alloc/shm_free/wx_exec and thread_spawn/thread_join are deliberately absent --
+    # they *do* have a Windows lowering (VirtualAlloc / no-op / -1 / 0), which std.arena and
+    # std.tensor run on; only the three timing/sleep syscalls have no lowering at all.
+    if tok_is(ns, nl, "__sys_time") == 1 { win_unsupported("__sys_time") }
+    if tok_is(ns, nl, "__sys_monotonic_ns") == 1 { win_unsupported("__sys_monotonic_ns") }
+    if tok_is(ns, nl, "__sys_sleep_ms") == 1 { win_unsupported("__sys_sleep_ms") }
+}
+
 fn record_sc(nr: i64) {
     if g_win64 == 1 { return }
     fp1 = g_cur_fid_p1
