@@ -347,3 +347,9 @@ Structured diagnostics (`compiler/src/31_diag.core`): error codes `E1001` (synta
   `buf`, so there is no hidden allocator and no growth. `var b: [N]u8` is `E1005` — byte storage
   is `buf b[N]`. Before `v0.9.11` the declaration parsed as an ordinary scalar and only the
   first `a[i] = v` failed, with `E2003 unknown buffer`.
+
+## 16. Core 8 — Blocks, `@rate` & `|>` Pipelines
+
+- **`block` & `@rate(in:, out:)`:** a `block` is a compiled `fn` with a mandatory `@rate(in: <R>, out: <R>)` annotation (`R1`, `R10`, `R100`, `R1K`, `R10K`, `R100K`, `R1M`; missing or invalid rate is `E8024`) returning `Outcome[T]` (`Ok(v)`, `Buffered(d)`, `Dropped(e)`).
+- **Pipeline operator `|>`:** `a |> f` calls `f(a)` and propagates non-`Ok` tags automatically with zero runtime queue or allocation; `a |> f(b, c)` binds the piped value to parameter 1. Producer/consumer rate mismatches are rejected statically with `E8020`; invalid targets are `E8021`; passing a `[]u8` slice to a scalar pipeline is `E8025`.
+- **Standard block library:** `import std.blocks` provides 117 `@rate`-checked blocks. Full reference in [CORE8.md](CORE8.md) and [BLOCKS_REFERENCE.md](BLOCKS_REFERENCE.md).
