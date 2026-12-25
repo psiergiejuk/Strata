@@ -2,6 +2,21 @@
 
 ## v0.9.1 (nieopublikowane) — poprawki po przeglądzie paczki błędów
 
+- **`var` nie zjada już inicjalizatora po cichu (`E2009`).** `parse_var_decl` czytał **jeden token**
+  i resztę wyrzucał: `var g = 5 + 3` dawało `5`, `var t = "abc"` i `var g = foo()` dawały `0`,
+  `var p = Point(1, 2)` dawało `0`, a `var g: i64 = ST_PLAY` (nazwa `const`) dawało `0` — czyli
+  **każda** deklaracja z nie-literałem była cicho zła. Teraz dozwolony jest dokładnie jeden token:
+  literał `i64`/hex, literał `f64` (z opcjonalnym `-`) albo nazwa `const` (rozwiązywana do wartości);
+  wszystko inne to `E2009` z podpowiedzią. `var x: f64 = 150.5`, `var g: i64 = 0x1F`, `var g = -7`
+  i `var g: i64 = ST` (gdzie `ST = 42` → **42**) działają.
+- **Struktura użyta jako wartość daje czytelny błąd, nie „undeclared variable”.** `dist(p)` dla
+  `p = Point(1, 2)` (albo `r.x` na zwróconej strukturze) to teraz jawny komunikat: struktura nie
+  jest skalarem, przekaż pola (`p.x`, `p.y`) albo trzymaj ją w `table`. Parametry „struct by value"
+  i zwracanie struktur pozostają **otwartym punktem** (ROADMAP).
+- **Rozbicie `30_symbols_expr.core`:** `parse_enum_decl` i `parse_var_decl` przeniesione do nowego
+  `compiler/src/32_decls.core` (159 linii) — plik zbijał ratchet G5 przez sloty tagów i klas `@rate`.
+  Mapa modułów kompilatora: **15 → 16 plików**; `docs/ARCHITECTURE.md` i README zaktualizowane.
+
 - **Tag `Outcome` należy do wartości, nie do ostatniego wywołania (ciche błędne gałęzie `match`).**
   Tag żył wyłącznie w `rdx`, więc `a = ok(); b = bad(); match a` brał tag od `b` — program drukował
   `Dropped 1` dla `Ok(1)`. Teraz każda zmienna lokalna, która przyjmie wartość tagowaną, dostaje

@@ -75,51 +75,6 @@ fn find_enum_idx(es: i64, el: i64, vs: i64, vl: i64) -> i64 {
     return -1
 }
 
-fn parse_enum_decl() {
-    # enum Name { A, B = 10, C }
-    adv()
-    eidx = g_tok_i
-    es = tok.start[eidx]
-    el = tok.length[eidx]
-    g_tok_i = eidx + 1
-    eat(13)
-    next_val = 0
-    loop 1 == 1 {
-        skip_newlines()
-        k = peek_kind()
-        if k == 14 or k == 12 {
-            if k == 14 { g_tok_i = g_tok_i + 1 }
-            break
-        }
-        if k == 15 {
-            adv()
-            continue
-        }
-        vidx = g_tok_i
-        vs = tok.start[vidx]
-        vl = tok.length[vidx]
-        g_tok_i = vidx + 1
-        if peek_kind() == 6 {
-            adv()
-            if peek_kind() == 8 {
-                adv()
-                next_val = 0 - tok.ival[g_tok_i]
-            } else {
-                next_val = tok.ival[g_tok_i]
-            }
-            adv()
-        }
-        eid = g_enum_cnt
-        enums.ename_s[eid] = es
-        enums.ename_l[eid] = el
-        enums.vname_s[eid] = vs
-        enums.vname_l[eid] = vl
-        enums.val[eid] = next_val
-        g_enum_cnt = eid + 1
-        next_val += 1
-        eat(15)
-    }
-}
 
 fn find_svar_idx(s: i64, l: i64) -> i64 {
     i = g_svar_cnt - 1
@@ -358,87 +313,6 @@ fn emit_nt_mismatch(tok_idx: i64, exp_nt: i64, act_nt: i64, fn_s: i64, fn_l: i64
     diag_emit_cur(tok_idx)
 }
 
-fn parse_var_decl() {
-    adv()
-    start_gid = g_gvar_cnt
-    loop 1 == 1 {
-        nidx = g_tok_i
-        ns = tok.start[nidx]
-        nl = tok.length[nidx]
-        g_tok_i = nidx + 1
-        ro_off = alloc_rw_slot8()
-        gid = g_gvar_cnt
-        gvars.start[gid] = ns
-        gvars.length[gid] = nl
-        gvars.rw_off[gid] = ro_off
-        gvars.mod_id[gid] = g_cur_mod
-        gvars.nt_p1[gid] = 0
-        g_gvar_cnt = gid + 1
-        if peek_kind() == 15 { adv() } else { break }
-    }
-    is_f64_gv = 0
-    gv_nt = 0
-    if peek_kind() == 16 {
-        t_pos = g_tok_i + 1
-        if tok.kind[t_pos] == 1 and tok.kind[t_pos + 1] == 29 and tok.kind[t_pos + 2] == 1 {
-            tm_id = find_mod_id(tok.start[t_pos], tok.length[t_pos])
-            if tm_id >= 0 {
-                gv_nt = find_ntype_id(tm_id, tok.start[t_pos + 2], tok.length[t_pos + 2])
-            }
-            g_tok_i = t_pos + 3
-        } else {
-            if tok.kind[t_pos] == 1 {
-                if tok_is(tok.start[t_pos], tok.length[t_pos], "f64") == 1 {
-                    is_f64_gv = 1
-                } else {
-                    gv_nt = find_ntype_local(tok.start[t_pos], tok.length[t_pos])
-                }
-            }
-            g_tok_i = g_tok_i + 2
-        }
-    }
-    if gv_nt > 0 {
-        for gi in start_gid..g_gvar_cnt {
-            gvars.nt_p1[gi] = gv_nt
-        }
-    }
-    if is_f64_gv == 1 {
-        for gi in start_gid..g_gvar_cnt {
-            if g_fgvar_cnt < 256 {
-                fgvars.start[g_fgvar_cnt] = gvars.start[gi]
-                fgvars.length[g_fgvar_cnt] = gvars.length[gi]
-                fgvars.mod_id[g_fgvar_cnt] = gvars.mod_id[gi]
-                g_fgvar_cnt += 1
-            }
-        }
-    }
-    init_val = 0
-    if peek_kind() == 6 {
-        adv()
-        if peek_kind() == 8 {
-            adv()
-            if peek_kind() == 40 {
-                # Flip sign bit without overflowing signed hex literal
-                init_val = tok.ival[g_tok_i] ^ (1 << 63)
-            } else {
-                init_val = 0 - tok.ival[g_tok_i]
-            }
-            adv()
-        } else {
-            init_val = tok.ival[g_tok_i]
-            adv()
-        }
-    }
-    if init_val != 0 {
-        for gi in start_gid..g_gvar_cnt {
-            emit_hex("48B8")
-            emit_u64(init_val)
-            emit_hex("488D0D")
-            add_rw_reloc(gvars.rw_off[gi])
-            emit_hex("488901")
-        }
-    }
-}
 
 fn find_or_add_var(start: i64, length: i64) -> i64 {
     base = g_var_base
@@ -2394,6 +2268,10 @@ fn parse_primary() -> i64 {
         # Local variable load (hard error if undeclared — prevents silent stack garbage)
         slot = find_var_slot(ns, nl)
         if slot < 0 {
+            if find_svar_idx(ns, nl) >= 0 {
+                diag_err(idx, "E2001", "a struct value is not a scalar: pass its fields (p.x, p.y) or keep it in a table — struct-by-value parameters are not supported")
+                return 0
+            }
             diag_undef_var(idx, ns, nl)
             return 0
         }

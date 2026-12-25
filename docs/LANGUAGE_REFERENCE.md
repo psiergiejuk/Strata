@@ -143,6 +143,7 @@ pub fn add(a: i64, b: i64) -> i64 {
 fn abs_v(v: i64) -> i64 = if v < 0 { 0 - v } else { v }
 ```
 
+- **`var` initializer (`E2009`):** a module-level `var` accepts **one** token — an integer literal, a hex literal, an `f64` literal, either with a leading `-`, or the name of a `const`. Anything else (`var t = "abc"`, `var g = foo()`, `var g = 5 + 3`, `var p = Point(1, 2)`) is a hard `E2009`; before `v0.9.2` those silently became `0` (and `5 + 3` became `5`). For anything richer use a plain assignment inside a function (`t = "abc"`) — locals are ordinary values, and `const` names now resolve to their real value instead of `0`.
 - **Visibility:** `pub fn` exports a function from a module; unreachable functions and unused global buffers/tables are removed by whole-program BFS tree-shaking.
 - **Static UFCS Level A (value-lowering):**
   ```strata

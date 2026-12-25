@@ -101,7 +101,7 @@ pins `0F 05` count = 0 for all three).
 | `strata debug` (native `ptrace` + Core 6/7 `--linemap`, plus `--interp`) | Yes | No | No | No |
 | `strata fuzz` | Yes | No | No | No |
 | `sign` / `verify-sig` (symmetric HMAC-SHA256, RFC 4231) | Yes | Yes (file-level) | Yes | Yes (file-level) |
-| Structured diagnostics (`E1001`, `E2001`–`E2006`, `E2008`, hints, JSON) | Yes | Compile-time (host) | Yes | Partial (`E2003`/span) |
+| Structured diagnostics (`E1001`, `E2001`–`E2006`, `E2008`, `E2009`, hints, JSON) | Yes | Compile-time (host) | Yes | Partial (`E2003`/span) |
 | Adapters (`strata-lsp`, `strata-mcp`) | Yes | No (Linux host) | No | No |
 
 ---
