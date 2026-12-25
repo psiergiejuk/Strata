@@ -2,6 +2,17 @@
 
 ## v0.9.1 (nieopublikowane) — poprawki po przeglądzie paczki błędów
 
+- **`std.blocks`: stan per instancja (8 bloków `*_h`).** Wszystkie bloki stanowe były
+  singletonami — dwa niezależne batche/dedupy/bramki w jednym programie dzieliły jeden licznik,
+  więc jedynym wyjściem było kopiowanie bloku pod inną nazwą. Nowe warianty biorą na końcu
+  uchwyt `h` (0..7) i trzymają stan we własnym wierszu `table blk_h_reg[8]` (dedup: własne 32
+  klucze): `rate_gate_h`, `batch_h`, `dedup_h`, `debounce_h`, `acc_sum_h`, `acc_avg_h`,
+  `budget_h`, `first_only_h`, plus `reset_h(h)`, `acc_take_h(h)`; `reset_all()` zeruje też
+  instancje. Uchwyt to zwykłe `i64` — zero nowej składni, zero alokacji. Poza zakresem: `Dropped(400)`.
+  Biblioteka: **100 → 108 bloków**, 1210 linii; 4 nowe testy pinują niezależność instancji
+  (dwie bramki, dwa dedupy, dwa batche o różnym `k`, `reset_h` ruszający tylko jeden uchwyt).
+  Limit opisany wprost: 8 instancji, 32 klucze dedupu na instancję, payload nadal `i64`.
+
 - **`var` nie zjada już inicjalizatora po cichu (`E2009`).** `parse_var_decl` czytał **jeden token**
   i resztę wyrzucał: `var g = 5 + 3` dawało `5`, `var t = "abc"` i `var g = foo()` dawały `0`,
   `var p = Point(1, 2)` dawało `0`, a `var g: i64 = ST_PLAY` (nazwa `const`) dawało `0` — czyli

@@ -1,7 +1,7 @@
 # Core 8 — Superblocks
 
 Status: **phases 1-3 shipped in `v0.9.0` (`main`)** (`block`, `@rate`, `|>`, Outcome
-tri-state, E8020/E8021/E8024; 100 blocks in `std/blocks.core`, 14 pipelines in `examples/level8/`). Phases 4-6 (`Ctx` threading, `app`, `policy`) are design only — see §10.
+tri-state, E8020/E8021/E8024; 108 blocks in `std/blocks.core`, 14 pipelines in `examples/level8/`). Phases 4-6 (`Ctx` threading, `app`, `policy`) are design only — see §10.
 
 Two runnable companions:
 
@@ -1071,8 +1071,8 @@ it is the main reason to introduce the keyword rather than keep hand-rolling mai
 
 ## 16. Starter block library (`std.blocks`)
 
-One hundred blocks, importable as `import std.blocks` (full table:
-[BLOCKS_REFERENCE.md](BLOCKS_REFERENCE.md), tests: `tests/std/test_blocks.core`, 18 tests). They are
+One hundred and eight blocks, importable as `import std.blocks` (full table:
+[BLOCKS_REFERENCE.md](BLOCKS_REFERENCE.md), tests: `tests/std/test_blocks.core`, 22 tests). They are
 ordinary `block`s — `-> Outcome[i64]` with a mandatory `@rate` — so nothing in this section adds
 semantics; the library is what the existing syntax is *sufficient* for.
 
@@ -1160,3 +1160,50 @@ Three consequences worth stating out loud:
    `3_000_000 + code`), because `Outcome[i64]` cannot be passed as a parameter (E1001) — only
    returned. Every assertion therefore checks the value *and* whether the block rejected or merely
    waited.
+
+### 16.3 Instances: `*_h` variants (`std.blocks`, `v0.9.2`)
+
+Every stateful block without a suffix is a **singleton**: its counter lives in a module-level `var`
+and `reset_all()` clears it. That is enough for one pipeline, but two independent batches, dedups or
+rate gates in the same program used to share a single counter — the honest verdict was "copy the
+block under another name".
+
+Eight blocks now take an extra trailing handle `h` (0–7) and keep their state in the row `h` of
+`table blk_h_reg[8]` (or in their own 32-key slice of `blk_h_dedup_*`):
+
+| block | state per instance | notes |
+|---|---|---|
+| `rate_gate_h(v, k, h)` | tick counter | `Ok` every `k`-th, otherwise `Buffered(n)` |
+| `batch_h(v, k, h)` | pending + sum | `Ok(sum)` once `k` values arrive |
+| `dedup_h(v, h)` | 32 keys per instance | second identical key in the same instance is `Dropped(409)` |
+| `debounce_h(v, h)` | last value + seen flag | repeat is `Dropped(204)` |
+| `acc_sum_h(v, h)` | running sum | `Ok(sum so far)` |
+| `acc_avg_h(v, h)` | running sum + count | `Ok(average)` |
+| `budget_h(v, cap, h)` | used counter | `Dropped(429)` after `cap` |
+| `first_only_h(v, h)` | seen flag | later values are `Dropped(204)` |
+
+Helpers: `reset_h(h)` clears one instance (registers + its keys) and returns `0`; `acc_take_h(h)`
+returns the sum and clears the accumulator. `reset_all()` clears the instances too. An out-of-range
+handle is `Dropped(400)` — a shape error, not a silent `0`.
+
+The handle is a plain `i64`: no new syntax, no allocation, no runtime. Two instances of the same
+block are simply two handles, which is why the recenzja's "copy the block under another name" is no
+longer necessary:
+
+```strata
+import std.blocks
+blocks.reset_all()
+fast = 0                                  # instancja A: batch po 2
+slow = 1                                  # instancja B: batch po 5
+a = 7 |> blocks.batch_h(2, fast)          # Buffered(1)
+b = 8 |> blocks.batch_h(2, fast)          # Ok(15)   <- A domknięty
+c = 9 |> blocks.batch_h(5, slow)          # Buffered(1) <- B ma własny licznik
+```
+
+Verified end to end (`stratac` 591 876 B): the program prints `batch fast sum=15` and `batch slow B=1`.
+
+Known limit, stated plainly: the handle is **not** a nominal type (`type Gate = i64` is available if
+you want one), instances are capped at 8, and `dedup_h` remembers 32 keys per instance. Blocks still
+carry `i64` payload only — passing a struct or a `[]u8` through a block remains an open item
+(ROADMAP), and the Core 8 `|>` chain still cannot hold two live `Outcome` values *unless* each is
+stored in a variable (fixed in `v0.9.2`, see §3.2.1).
