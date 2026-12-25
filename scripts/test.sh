@@ -162,6 +162,17 @@ printf '%s\n' "$TST_JSON" | grep -q '"ok":true'
 printf '%s\n' "$TST_JSON" | grep -q '"failed":0'
 $CLEAN_ENV "$STRATA" bench --json "$ROOT/examples/telemetry_engine.core" | grep -q '"ok": true'
 
+# Pułapka CLI: `stratac in.core -o out` traktował "-o" jako ścieżkę wyjściową i tworzył plik "-o"
+# (raz powstał tak 1,2 KB ELF w repo). Musi odmówić, a nie zapisać plik o nazwie flagi.
+set +e
+$CLEAN_ENV "$ROOT/build/stratac" "$TMP/hello.core" -o "$TMP/should_not_exist" >/dev/null 2>"$TMP/dash_o.err"
+DASH_O_RC=$?
+set -e
+[ "$DASH_O_RC" -eq 1 ]
+grep -q 'refusing to use' "$TMP/dash_o.err"
+[ ! -e "$ROOT/-o" ]
+[ ! -e "./-o" ]
+
 echo "[4/22] verify [--json] (W^X zero RWX + reproducible SHA-256)"
 VER_JSON="$($CLEAN_ENV "$STRATA" verify --json "$ROOT/examples/hello.core")"
 printf '%s\n' "$VER_JSON" | grep -q '"passed": true'
@@ -330,34 +341,47 @@ check_e2e vars_complex.core  7
 echo "[14/22] strata test --all (99 files, X/Y tests passed, deduplicated union cov, 0 untested std, gui_test) + --full + @tag/@skip/--filter"
 COV_ALL_OUT="$(cd "$ROOT" && $CLEAN_ENV "$STRATA" test --coverage --all)"
 printf '%s\n' "$COV_ALL_OUT" | grep -q "Summary: 101 passed, 0 failed (101 files, 304/304 tests passed, 3 skipped)"
-printf '%s\n' "$COV_ALL_OUT" | grep -Eq "Coverage: [0-9]+/[0-9]+ lines \(8[0-2]"
-printf '%s\n' "$COV_ALL_OUT" | grep -Eq "Branches: [456]"
+printf '%s\n' "$COV_ALL_OUT" | sed -n 's/^Coverage: \([0-9]*\)\/\([0-9]*\) lines .*/\1 \2/p' | awk '{ if ($2 > 0 && $1 * 100 / $2 < 80) { printf "FAIL: pokrycie linii %d/%d = %.1f%% < 80%%\n", $1, $2, $1*100/$2; exit 1 } }'
+printf '%s\n' "$COV_ALL_OUT" | sed -n 's/^Branches: \([0-9]*\)\/\([0-9]*\) .*/\1 \2/p' | awk '{ if ($2 > 0 && $1 * 100 / $2 < 65) { printf "FAIL: pokrycie galezi %d/%d = %.1f%% < 65%%\n", $1, $2, $1*100/$2; exit 1 } }'
 printf '%s\n' "$COV_ALL_OUT" | grep -q "Untested std modules (0)"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "test_dev.core (307/1101 lines 27.8%, 105/600 br 17.5%)"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "test_math.core (587/653 lines 89.8%, 273/442 br 61.7%)"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "test_re.core (744/1189 lines 62.5%, 447/814 br 54.9%)"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "test_image.core (2054/3296 lines 62.3%, 624/1626 br 38.3%)"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "test_audio.core (923/1488 lines 62.0%, 253/744 br 34.0%)"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "test_compress.core (357/575 lines 62.0%, 132/324 br 40.7%)"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "test_csv.core (276/1290 lines 21.3%, 152/872 br 17.4%)"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "test_http.core (332/437 lines 75.9%, 166/280 br 59.2%)"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "test_rand.core (332/924 lines 35.9%, 108/572 br 18.8%)"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "test_vec.core (318/954 lines 33.3%, 77/510 br 15.0%)"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "test_bits.core (144/228 lines 63.1%, 47/98 br 47.9%)"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "test_cli.core (312/717 lines 43.5%, 138/448 br 30.8%)"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "test_ini.core (260/633 lines 41.0%, 149/430 br 34.6%)"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "test_sort.core (255/1175 lines 21.7%, 128/734 br 17.4%)"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "test_uuid.core (236/1217 lines 19.3%, 49/660 br 7.4%)"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "test_xml.core (219/324 lines 67.5%, 144/234 br 61.5%)"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "test_strata_common.core (162/932 lines"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "test_string.core (278/693 lines 40.1%, 155/416 br 37.2%)"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "test_process.core (93/176 lines 52.8%, 17/32 br 53.1%)"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "test_gfx.core (245/1357 lines 18.0%, 82/684 br 11.9%)"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "test_net.core (464/907 lines 51.1%, 173/540 br 32.0%)"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "test_dict.core (211/296 lines 71.2%, 79/132 br 59.8%)"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "test_spirv.core (948/1002 lines 94.6%, 23/32 br 71.8%)"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "memory_bw/main.core (12/12 lines 100.0%"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "soa_vs_aos/main.core (9/9 lines 100.0%"
+# Piny pokrycia: PROGI minimalne zamiast dokładnych ułamków. Wcześniej 26 miejsc pinowało
+# „(2054/3296 lines 62.3%, 624/1626 br 38.3%)", więc każda poprawka w dowolnym module std/
+# wysypywała kilkanaście grepów. Teraz liczy się tylko to, że pokrycie nie SPADŁO pod próg.
+check_cov() {
+  cov_f="$1"; cov_ml="$2"; cov_mb="$3"
+  cov_line="$(printf '%s\n' "$COV_ALL_OUT" | grep -E "(^|/)$cov_f \\(" | head -1 || true)"
+  [ -n "$cov_line" ] || { echo "FAIL: brak $cov_f w raporcie pokrycia"; exit 1; }
+  cov_l="$(printf '%s\n' "$cov_line" | sed -n 's/.*lines \([0-9.]*\)%.*/\1/p')"
+  cov_b="$(printf '%s\n' "$cov_line" | sed -n 's/.*br \([0-9.]*\)%.*/\1/p')"
+  awk -v f="$cov_f" -v l="$cov_l" -v b="$cov_b" -v ml="$cov_ml" -v mb="$cov_mb" 'BEGIN { if (l + 0 < ml + 0 || b + 0 < mb + 0) { printf "FAIL: %s pokrycie %s%%/%s%% ponizej progu %s%%/%s%%\n", f, l, b, ml, mb; exit 1 } }'
+}
+
+check_cov test_audio.core 62 34
+check_cov test_bits.core 63 47
+check_cov test_cli.core 43 30
+check_cov test_compress.core 62 40
+check_cov test_csv.core 21 17
+check_cov test_dev.core 27 17
+check_cov test_dict.core 71 59
+check_cov test_gfx.core 18 11
+check_cov test_http.core 75 59
+check_cov test_image.core 62 38
+check_cov test_ini.core 41 34
+check_cov test_math.core 89 61
+check_cov test_net.core 51 32
+check_cov test_process.core 52 53
+check_cov test_rand.core 35 18
+check_cov test_re.core 62 54
+check_cov test_sort.core 21 17
+check_cov test_spirv.core 94 71
+check_cov test_string.core 40 37
+check_cov test_uuid.core 19 7
+check_cov test_vec.core 33 15
+check_cov test_xml.core 67 61
+
+# Te trzy mają inny format ścieżki — próg zamiast dokładnego ułamka, jak wyżej.
+check_cov test_strata_common.core 17 15
+check_cov main.core 100 100
 $CLEAN_ENV "$STRATA" test --tag gui --json "$ROOT/tests/std/test_gfx.core" | grep -q '"passed":1,"failed":0,"skipped":0'
 printf 'test "only" {\n  assert(1 == 1)\n}\n' > "$TMP/no_fn.core"
 $CLEAN_ENV "$STRATA" test --coverage --json "$TMP/no_fn.core" | grep -q '"percent":null'
@@ -467,38 +491,21 @@ readelf -lW "$TMP/hello_android.elf" | grep -qE '^[[:space:]]*GNU_STACK[[:space:
 readelf -lW "$TMP/hello_android.elf" | grep -qE '^[[:space:]]*LOAD[[:space:]].*0x10000$'
 readelf -n "$TMP/hello_android.elf" | grep -q 'Android'
 $CLEAN_ENV "$ROOT/scripts/android_build.sh" "$TMP/arm64_math.core" "$TMP/arm64_math_android.elf" | grep -q 'OK android-arm64'
-$CLEAN_ENV "$STRATA" features | grep -q '"repl_v2_jit_functions": true'
 
-echo "[16/22] Native W^X REPL v3 (JIT fns, trampoline redef, div0/overflow/stack guard, :load, for/var/print, rollback, strata repl <file>)"
-# 16) Native W^X REPL v3 regression suite
-REPL_OUT="$(printf 'fn sub2(a, b) { return a - b }\nsub2(10, 3)\nfn fact(n) { if n <= 1 { return 1 }\n return n * fact(n - 1) }\nfact(6)\n1 + (10 / 0)\nfn bad(x) { return 10 / x }\nbad(0)\n_ + 1\nfn inf(n) { return inf(n + 1) + 1 }\ninf(0)\nfn a() { return 1 }\nfn b() { return a() }\nb()\nfn a() { return 2 }\nb()\nfn ghost(x) { return nope }\nghost(1)\nfn dup(x, x) { return x }\nfn sq(x: i64) -> i64 = x * x\nsq(7)\nvar v: i64 = 20\nv /= 3\nv %%= 4\ns = 0\nfor i in 0..6 { if i == 2 { continue }\nif i == 5 { break }\ns += i }\ns\nprint("repl-ok")\n:fns\n:vars\n:disasm\n:reset\n:fns\nexit\n' | $CLEAN_ENV "$ROOT/build/stratac" --repl)"
-printf '%s\n' "$REPL_OUT" | grep -q '=> 7 '
-printf '%s\n' "$REPL_OUT" | grep -q '=> 720 '
-printf '%s\n' "$REPL_OUT" | grep -q 'repl: division by zero'
-printf '%s\n' "$REPL_OUT" | grep -q '=> 721 '
-printf '%s\n' "$REPL_OUT" | grep -q 'repl: stack overflow (max call depth 1024)'
-printf '%s\n' "$REPL_OUT" | grep -q '=> 1 '
-printf '%s\n' "$REPL_OUT" | grep -q '=> 2 '
-printf '%s\n' "$REPL_OUT" | grep -q 'repl: undefined function'
-printf '%s\n' "$REPL_OUT" | grep -q 'repl: duplicate parameter name'
-printf '%s\n' "$REPL_OUT" | grep -q '=> 49 '
-printf '%s\n' "$REPL_OUT" | grep -q '=> 6 '
-printf '%s\n' "$REPL_OUT" | grep -q '=> 8 '
-printf '%s\n' "$REPL_OUT" | grep -q 'repl-ok'
-printf '%s\n' "$REPL_OUT" | grep -q 'fact (1 args'
-printf '%s\n' "$REPL_OUT" | grep -q '(no functions)'
-printf 'x = 10\nfn f() { return x + 5 }\nf()\n' > "$TMP/repl_v3_load.core"
-REPL_LOAD="$(printf ':load %s/repl_v3_load.core\n_ + 1\nexit\n' "$TMP" | $CLEAN_ENV "$ROOT/build/stratac" --repl)"
-printf '%s\n' "$REPL_LOAD" | grep -q '=> 15 '
-printf '%s\n' "$REPL_LOAD" | grep -q '=> 16 '
-REPL_FILE="$(printf 'exit\n' | $CLEAN_ENV "$STRATA" repl "$TMP/repl_v3_load.core")"
-printf '%s\n' "$REPL_FILE" | grep -q '=> 15 '
-printf 'fn bad(a) { return 10 / a }\nx = 5\nbad(0)\nx = 9\n' > "$TMP/repl_v3_abort.core"
-REPL_ABORT="$(printf ':load %s/repl_v3_abort.core\nx\nexit\n' "$TMP" | $CLEAN_ENV "$ROOT/build/stratac" --repl)"
-printf '%s\n' "$REPL_ABORT" | grep -q 'repl: division by zero'
-printf '%s\n' "$REPL_ABORT" | grep -q '=> 5 '
-REPL_EOF="$(printf 'fn unclosed(x) {\n' | $CLEAN_ENV "$ROOT/build/stratac" --repl)"
-printf '%s\n' "$REPL_EOF" | grep -q "repl: unclosed '{'"
+echo "[16/22] REPL v4 (strata repl / build/strata-repl) + usuniety legacy REPL v3 (uczciwy blad)"
+# 16) Legacy in-memory REPL v3 (`stratac --repl`, `strata repl --jit`) usunięty w v0.9.1:
+# zastępuje go REPL v4 z `build/strata-repl`; oba wejścia muszą teraz odmówić UCZCIWIE,
+# a nie po cichu wpadać w inny tryb (wcześniej `--jit` robił fallback do `stratac --repl`).
+set +e
+REPL_V3_OUT="$($CLEAN_ENV "$ROOT/build/stratac" --repl 2>&1)"; REPL_V3_RC=$?
+REPL_JIT_OUT="$($CLEAN_ENV "$STRATA" repl --jit 2>&1)"; REPL_JIT_RC=$?
+set -e
+[ "$REPL_V3_RC" -eq 2 ]
+[ "$REPL_JIT_RC" -eq 2 ]
+printf '%s\n' "$REPL_V3_OUT" | grep -q 'legacy in-memory REPL v3'
+printf '%s\n' "$REPL_JIT_OUT" | grep -q 'legacy REPL v3'
+# ...a budżet G7 jest realnie mniejszy: zmierzone 630 654 -> 588 406 B (-42,2 KB).
+[ "$(wc -c < "$ROOT/build/stratac")" -lt 600000 ]
 
 # 16b) Native REPL v4 (`build/strata-repl` / `strata repl`, Core 0..7 + :save/:load/:time/:type/:del/:history + rollback; zero Python)
 REPL4_OUT="$(printf '%s\n' \
@@ -587,9 +594,6 @@ test -s "$TMP/repl_v4_saved.core"
 } > "$TMP/repl_v4_big.core"
 REPL4_BIG="$(printf ':load %s/repl_v4_big.core\n:quit\n' "$TMP" | $CLEAN_ENV "$STRATA" repl)"
 printf '%s\n' "$REPL4_BIG" | grep -q '=> 7331 '
-REPL4_JIT="$(printf '1 + 2\nexit\n' | $CLEAN_ENV "$STRATA" repl --jit)"
-printf '%s\n' "$REPL4_JIT" | grep -q '=> 3 '
-printf '%s\n' "$REPL4_JIT" | grep -q 'REPL v3'
 
 echo "[17/22] Zero-heap fmt(...) + multi-pattern int/str match + std.wayland window helpers"
 # 17) Round 32-34: zero-heap fmt(dst, cap, "...{expr}...") + multi-pattern int/string match + std.wayland win_* helpers

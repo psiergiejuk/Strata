@@ -86,7 +86,7 @@ Checksums verified `OK` on every run: `oop = 30796155964` (`2,000,000` polymorph
 
 ## Standalone Lowering Pass: `build/strata-c67` (`Core 7 → Core 6 → Core 5`)
 
-To keep `build/stratac` within its **G7 `616 KB` budget** (`630 697 B` = `616 KB`, `87 B` headroom), `Core 6/7` lowering lives in a dedicated pure-STRATA, zero-`libc`, zero-Python tool (`tools/strata_c67.core` + `tools/strata_c67_scan.core` + `tools/strata_c67_rt.core`, static W^X ELF64, `G2`/`G5`/`G6` clean), and **`strata build` / `run` / `check` / `test` invoke it transparently** via `tools/strata_cli_c67.core` whenever a file contains `@core(6)`/`@core(7)` or `class`/`interface`/`@shared`/`fused`:
+To keep `build/stratac` within its **G7 `616 KB` budget** (`588 406 B` = `575 KB`, `~41.4 KB` headroom since REPL v3 was removed), `Core 6/7` lowering lives in a dedicated pure-STRATA, zero-`libc`, zero-Python tool (`tools/strata_c67.core` + `tools/strata_c67_scan.core` + `tools/strata_c67_rt.core`, static W^X ELF64, `G2`/`G5`/`G6` clean), and **`strata build` / `run` / `check` / `test` invoke it transparently** via `tools/strata_cli_c67.core` whenever a file contains `@core(6)`/`@core(7)` or `class`/`interface`/`@shared`/`fused`:
 
 ```bash
 ./strata check examples/c67/core7_auto_arc.core               # auto-lowers via strata-c67

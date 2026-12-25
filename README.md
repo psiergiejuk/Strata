@@ -294,7 +294,7 @@ make test-core-levels
 
 | Topic | Hint | Link |
 | --- | --- | --- |
-| **Getting Started** | Prerequisites, `make bootstrap`, first program, `strata.toml`, REPL v3, cross-compile `--icon`, troubleshooting | [docs/GETTING_STARTED.md](docs/GETTING_STARTED.md) |
+| **Getting Started** | Prerequisites, `make bootstrap`, first program, `strata.toml`, REPL v4, cross-compile `--icon`, troubleshooting | [docs/GETTING_STARTED.md](docs/GETTING_STARTED.md) |
 | **Language Reference** | Grammar, types, nominal handles, `match`, `Result`/`Option`/`?`, `scope`/`defer`, UFCS, effects, static compiler limits & CLI flags | [docs/LANGUAGE_REFERENCE.md](docs/LANGUAGE_REFERENCE.md) |
 | **Core 8 Block Library** | 100 starter blocks for `block` / `@rate` / `|>` pipelines (`std.blocks`): shape, validation, rate gates, aggregation, `@rate` class algebra, diamond joins, digit math, plus dialog/UI, login & session, charts & reports, text and scheduling — `import std.blocks` | [docs/BLOCKS_REFERENCE.md](docs/BLOCKS_REFERENCE.md) |
 | **Core 8 Examples** | 14 runnable pipelines: `block_shapes`, `block_io_decl`, `signals`, `signals_out`, `join_two`, `takes_trace`, `fan_in`, `diamond`, `flow_graph`, `csv_pipeline`, `doc_pipeline`, `doc_pipeline_c8`, `login_flow`, `ui_flow` | [docs/CORE8.md](docs/CORE8.md) §3–§16, [examples/level8](../examples/level8) |
@@ -302,8 +302,8 @@ make test-core-levels
 | **2D Game Tutorial** | Zero-libc `@no_alloc` platformer guide (`std.game`, `std.physics2d`, `std.particles`, `std.tween`, `std.gfx`, `std.spirv` 64 B GPU instancing) | [docs/GAME_TUTORIAL.md](docs/GAME_TUTORIAL.md) |
 | **Tools & Observability** | `test`, `log`, `dev`, `xray`, `ir`, `verify`, `fuzz`, `mutate`, `debug`, `doc`, `repl`, structured diagnostics (`E1001`–`E2008`), **`strata-lsp` & `strata-mcp` adapters** | [docs/TOOLS_REFERENCE.md](docs/TOOLS_REFERENCE.md) |
 | **Compatibility Matrix** | Targets (`linux-x86_64`, `windows-x86_64`, `universal-x86_64`, `linux-arm64`, `android-arm64`, `esp32-c3`), features, all **64** stdlib modules, verification honesty & stability | [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md) |
-| **Architecture & Toolchain** | Strict onion (`Core 0..8`; native lowering `Core 8 → Core 5 → Core 0`), 16-file compiler map, 12 core binaries (`+strata-core-level`, `strata-c67`, `strata-repl`) + 2 adapters (`strata-lsp`, `strata-mcp`), PE32+ `.rsrc`, `STRACAP`, REPL v4/v3, Golden Rules G1–G9 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) |
-| **Language Tutorial** | 30-chapter step-by-step guide from `hello.core` to `std.net` v2, `.spkg`, `--icon`, seccomp, `std.tensor`, `--vulkan` & REPL v3 | [docs/TUTORIAL.md](docs/TUTORIAL.md) |
+| **Architecture & Toolchain** | Strict onion (`Core 0..8`; native lowering `Core 8 → Core 5 → Core 0`), 15-file compiler map, 12 core binaries (`+strata-core-level`, `strata-c67`, `strata-repl`) + 2 adapters (`strata-lsp`, `strata-mcp`), PE32+ `.rsrc`, `STRACAP`, REPL v4, Golden Rules G1–G9 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) |
+| **Language Tutorial** | 30-chapter step-by-step guide from `hello.core` to `std.net` v2, `.spkg`, `--icon`, seccomp, `std.tensor`, `--vulkan` & REPL v4 | [docs/TUTORIAL.md](docs/TUTORIAL.md) |
 | **Packages & Registry** | Pure-STRATA `.spkg` package manager (`strata-pkg`), SemVer 2.0.0 ranges, transitive resolution, HMAC-SHA256 index signing & cache | [docs/PACKAGES.md](docs/PACKAGES.md) |
 | **Core 0–7 Levels & Enforcer** | Strict onion diagram, `@core(N)` / `strata.toml` / `--max-core` rules, `E6000`–`E6010` / `E6900`, `strata-core-level`, 43 runnable examples + 6-layer `onion_app` & mutation report (Level 8 is not a `@core` layer: its checks live in `stratac` as `E8020`–`E8024` — see [docs/CORE8.md](docs/CORE8.md)) | [docs/CORE_LEVELS.md](docs/CORE_LEVELS.md) |
 | **Core 6 & Core 7 Prototype** | Two-layer Zero-GC OOP + Perceus ARC/slab/CoW/SSO design and 7-language `W1`–`W6` benchmarks | [docs/CORE6_CORE7.md](docs/CORE6_CORE7.md) |

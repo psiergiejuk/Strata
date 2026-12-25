@@ -305,7 +305,7 @@ Do **not** expect or generate:
 ## 15. `stratac` & `strata` CLI Flags Quick Reference
 
 **`stratac` direct flags (before `<input.core> [output_bin]`):**
-`--repl`, `--check`, `--test`, `--bench`, `--xray`, `--ir`, `--layer <L>`, `-g`, `--windows`, `--arm64`, `--android`, `--rv32`, `--target linux-x86_64|windows-x86_64|linux-arm64|android-arm64|esp32-c3`, `--icon <file.ico>` / `--icon=<file.ico>`, `--json`, `--protect`, `--emit-seccomp`, `--stack-budget <N|Nk|Nm>`, `--vulkan` / `--link-dl`, `--coverage`, `--cov-out <p>`, `--tag <T>`, `--exclude-tag <T>`, `--filter <S>`, `--warn-unused`, `-I <dir>`, `--dep name=dir`, `--log-path=`, `--log-level=`, `--log-cmd=`, `--log-size=`, `--log-format=`.
+`--check`, `--test`, `--bench`, `--xray`, `--ir`, `--layer <L>`, `-g`, `--windows`, `--arm64`, `--android`, `--rv32`, `--target linux-x86_64|windows-x86_64|linux-arm64|android-arm64|esp32-c3`, `--icon <file.ico>` / `--icon=<file.ico>`, `--json`, `--protect`, `--emit-seccomp`, `--stack-budget <N|Nk|Nm>`, `--vulkan` / `--link-dl`, `--coverage`, `--cov-out <p>`, `--tag <T>`, `--exclude-tag <T>`, `--filter <S>`, `--warn-unused`, `-I <dir>`, `--dep name=dir`, `--log-path=`, `--log-level=`, `--log-cmd=`, `--log-size=`, `--log-format=`.
 
 Structured diagnostics (`compiler/src/31_diag.core`): error codes `E1001` (syntax / unclosed delimiters), `E2001`–`E2006` (symbols, arity, types, imports), and `E2008` (scope nesting), with Levenshtein `"did you mean"` hints and JSON output (`code`, `file`, `line`, `col`, `error`, `snippet`, `hint`). See [TOOLS_REFERENCE.md](TOOLS_REFERENCE.md).
 
