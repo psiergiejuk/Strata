@@ -128,7 +128,7 @@ Verified results on `main` (`fbdc4cb`):
 | Stdlib false-positive audit (`std/*.core`) | **61/61 clean** | Fixed false positives for `val =`, `list`/`dict`/`with` variable names, `p.sum()`, `tween.eval()`, and `fn eval(...)` |
 | E2E + deep-review regressions (adversarial probes `A1..A18`, CLI/LSP/`alloc_local`/`core1`/ABA/SSO, TOML, BFS transitive onion, streaming JSON >16 KiB, `exp/core67` safety) | **287/287 passed, 0 failed** | Covers transitive onion BFS, >256-feature overflow guard, >256 KiB / >64 KiB limits, >4 KiB long lines, `;` splits, `try{`, `fn ... eval()`, `@core(4) class`, `strata.toml` strictness & no cwd leak |
 | Meta-mutation of `strata-core-level` itself | **`20/20` killed** | Includes `M16..M20` targeting overflow guard, transitive BFS, `;` split, TOML validation, and oversized-file guard |
-| Golden Rules gate (`./scripts/check_golden.sh`) | **`8/8 PASS`** | Zero Python (G1), zero-`libc`/W^X (G2), G3 `61` modules, G5 clean, G8 links valid |
+| Golden Rules gate (`./scripts/check_golden.sh`) | **`9/9 PASS`** | Zero Python (G1), zero-`libc`/W^X (G2), G3 `64` modules, G5 clean, G8 links valid, G9 release coverage |
 
 ### Examples Index (`examples/levels/`)
 

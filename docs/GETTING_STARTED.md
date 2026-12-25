@@ -28,7 +28,7 @@ cd Strata
 # 3-stage self-hosted fixed-point build (seed -> stratac0 -> stratac1 -> stratac.tmp, bit-exact cmp)
 make bootstrap
 
-# Verify all 28 zero-Python native test groups + Golden Rules (8/8)
+# Verify all 29 zero-Python native test groups + Golden Rules (9/9)
 ./scripts/test.sh
 ```
 
@@ -272,7 +272,7 @@ Enable optional GPU compute (links `libvulkan.so.1`; default builds stay 100% st
 
 - Walk through hands-on examples in [TUTORIAL.md](TUTORIAL.md)
 - Look up exact syntax, types, and limits in [LANGUAGE_REFERENCE.md](LANGUAGE_REFERENCE.md)
-- Browse all 61 modules in [STDLIB_REFERENCE.md](STDLIB_REFERENCE.md)
+- Browse all 64 modules in [STDLIB_REFERENCE.md](STDLIB_REFERENCE.md)
 - Check Core 0–7 strict onion rules and `strata core-level` in [CORE_LEVELS.md](CORE_LEVELS.md)
 - Look up every CLI tool (`test`, `log`, `dev`, `xray`, `ir`, `verify`, `fuzz`, `mutate`, `debug`) in [TOOLS_REFERENCE.md](TOOLS_REFERENCE.md)
 - Check target & feature support in [COMPATIBILITY.md](COMPATIBILITY.md)

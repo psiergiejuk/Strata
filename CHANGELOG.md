@@ -1,5 +1,39 @@
 # Changelog
 
+## v0.9.1 (nieopublikowane) — poprawki po przeglądzie paczki błędów
+
+- **P0, Windows PE32+ z `--icon` był zepsuty.** `--icon` dokłada piątą sekcję (`.rsrc`), więc nagłówki
+  to `0x50 + 24 + 240 + 5×40 = 544 B`, a `text_foff`, `SizeOfHeaders` i padding pozostały wpisane na
+  sztywno jako `0x200`. Skutek: tablica sekcji wystawała 32 B ponad `SizeOfHeaders`, a `.text`
+  zaczynał się **w** tablicy sekcji — loader czytał ogon nagłówka `.reloc` jako pierwsze instrukcje.
+  Nagłówek liczy się teraz z liczby sekcji: `align_up(0x50 + 24 + 240 + (n_sects+1)*40, 0x200)` →
+  `0x200` bez ikony, `0x400` z `.rsrc`. Zmierzone: `SizeOfHeaders` **512 → 1024**, `.text`
+  `@0x200 → @0x400`, treść `.text` bit w bit ta sama co bez ikony.
+- **P1, fałszywe `E8024` dla `block` z zagnieżdżoną `fn`.** Sprawdzenie braku `@rate` czytało
+  `fns.rate[g_fn_cnt - 1]` **po** `parse_fn()`, czyli funkcję zdefiniowaną w ciele bloku. Poprawnie
+  zaanotowany blok z pomocniczą funkcją był odrzucany („a 'block' must declare its rate class").
+  Identyfikator bloku jest teraz brany **przed** `parse_fn()` (`blk_fid`); blok bez `@rate` — także
+  z zagnieżdżoną `fn` — dalej jest odrzucany.
+- **Martwy kod w `parse_match_stmt()`:** `end_n` (licznik podnoszony, nigdy nie czytany) i `mcnt`
+  (zerowany i inkrementowany, nigdy nie czytany) usunięte.
+- **Testy regresyjne (`scripts/test.sh`, grupa Core 8 + grupa PE32+):** `SizeOfHeaders >= 544` przy
+  `--icon`, wielokrotność `FileAlignment`, `PointerToRawData .text >= SizeOfHeaders`, `SizeOfHeaders
+  = 512` bez ikony, W^X `0x60000020` na `.text`; oraz `block` z `@rate` + zagnieżdżoną `fn` musi się
+  kompilować i drukować `nested 42`, a bez `@rate` — dalej dawać `E8024`. Oba piny **failują na
+  `0192bb8`** (sprawdzone na starym binarium), więc nie są ozdobą.
+- **Dokumentacja:** `docs/ARCHITECTURE.md` — akapit otwierający nie powtarza już „Core 8 → Core 5 →
+  Core 0" dwa razy, diagram zaczyna się od `Core 8 (block/@rate/|> pipelines)`, sekcja Golden Rules
+  mówi o **9** regułach (było „8") i **ma opis G9** (było urwane na G8), G3 → `64` moduły; opis
+  `linux-arm64` odzwierciedla to, co naprawdę się kompiluje (`const`/`enum`/`struct`/`buf`/`table`/
+  `defer`/`f64`/`__atomic_*`/`import std.math`), a nie listę „unsupported: table, struct, buf, import,
+  enum, const". `docs/CORE6_CORE7.md`: `8/8 PASS` → `9/9`, budżet `608 KB` → `616 KB` z realnym
+  zapasem (`630 697 B`, **87 B**) w dwóch miejscach. `docs/CORE_LEVELS.md`, `GETTING_STARTED.md`,
+  `TUTORIAL.md`, `TOOLS_REFERENCE.md`, `editors/*`, `skills/strata/SKILL.md`: `8/8` → `9/9`,
+  28 grup → **29**, `61` modułów → **64**, do listy w SKILL dopisane `blocks`, `gif`, `jpeg`.
+- **Uwaga o zapasie:** `stratac` = **630 697 B = 616 KB** przy budżecie `616 KB` — zostaje **87 B**.
+  Każda następna zmiana w kompilatorze przekroczy G7, więc próg trzeba podnieść świadomie (z wpisem
+  w komentarzu, jak dotąd), a nie po fakcie.
+
 ## v0.9.0 — 2026-12-25 — Core 8 blocks on master, 100-block library
 
 Wersja `0.9.0` jest już deklarowana przez narzędzia (`strata --version`, `strata --features`,
