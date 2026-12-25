@@ -127,9 +127,11 @@ awk '
 function file_limit(p) {
     if (p == "tools/strata_cli.core") return 4800
     if (p == "compiler/src/40_stmt_fn.core") return 4620
-    # 3030: Core 8 `|>` lowering lives here (rate_class + pipe_step + the parse_expr chain hook),
-    # plus tag_clear()/g_last_tagged and the per-operator tag resets (file is 3003 lines).
-    if (p == "compiler/src/30_symbols_expr.core") return 3030
+    # 3060: Core 8 pipeline lowering lives here: rate_class, pipe_step and the parse_expr chain
+    # hook, plus tag_clear/g_last_tagged and the per-operator tag resets. v0.9.2 adds the
+    # per-value Outcome tag and the @rate class carried by a variable, so "t = fast(v)?" then
+    # "t |> slow" still raises E8020. File is 3050 lines.
+    if (p == "compiler/src/30_symbols_expr.core") return 3060
     if (p == "tools/strata_pkg.core") return 2700
     return 1500
 }

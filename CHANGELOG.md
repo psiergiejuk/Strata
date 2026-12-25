@@ -2,6 +2,26 @@
 
 ## v0.9.1 (nieopublikowane) — poprawki po przeglądzie paczki błędów
 
+- **Tag `Outcome` należy do wartości, nie do ostatniego wywołania (ciche błędne gałęzie `match`).**
+  Tag żył wyłącznie w `rdx`, więc `a = ok(); b = bad(); match a` brał tag od `b` — program drukował
+  `Dropped 1` dla `Ok(1)`. Teraz każda zmienna lokalna, która przyjmie wartość tagowaną, dostaje
+  **własny slot w ramce** na tag; odczyt zmiennej wczytuje go do `rdx`. `match` na zmiennej, która
+  nigdy nie trzymała `Outcome`, dostaje deterministyczne `Ok` (tag 0), a nie śmieci ze stosu.
+  Operatory czyszczą tag w ciele pętli, więc `p + 1` nie dziedziczy tagu od `p`.
+  Regresje w `tests/core8/test_superblocks.core` (4 testy; na starym kompilatorze 3 z 4 FAIL).
+- **E8020 nie da się już wyłączyć zwykłym przypisaniem.** Klasa `@rate` też żyła tylko w wyniku
+  ostatniego wywołania, więc `t = fast(v)?` a potem `t |> slow` (R1K → R1) kompilowało się bez
+  słowa. Teraz klasa jedzie razem z wartością (`vars.cls`), także przez `?`; obie ścieżki emisji
+  wywołania (relokowana i „wsteczna") ją zapisują. Pin w `scripts/test.sh` (`c8_bad6`/`c8_bad7`).
+- **`stratac` nie zapisze już pliku o nazwie flagi.** `stratac in.core -o out` brał `-o` za ścieżkę
+  wyjściową i tworzył plik `-o` (raz trafił do repo jako 1,2 KB ELF). Teraz: `refusing to use '-o'
+  as the output path`, kod wyjścia 1; pin `[ ! -e ./-o ]` w `scripts/test.sh`.
+- **`scripts/test.sh` bez pinów liczby testów.** `304/304` i JSON `"total":307,"passed":304`
+  zamienione na „0 porażek i ≥ 304 testów", bo dopisanie czterech regresji wywaliło bramkę.
+  Kontrole negatywne: linia z `1 failed` failuje, `300/300` failuje, `308/308` przechodzi.
+- **G5 dla `30_symbols_expr.core`: 3030 → 3060 linii** (uzasadnienie w `scripts/check_golden.sh`:
+  slot tagu + klasa `@rate` przy zmiennej; plik ma 3050 linii).
+
 - **Legacy REPL v3 usunięty (−42,6 KB budżetu G7).** `compiler/src/60_repl.core` (1 502 L) zjadał
   większość zapasu G7: `stratac` było **630 654 B** przy budżecie 616 KB, czyli **87 B** zapasu —
   każda następna poprawka musiałaby i tak podnieść próg. Po usunięciu: **588 406 B**, zapas

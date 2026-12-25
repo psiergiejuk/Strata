@@ -242,15 +242,23 @@ is a bare value: the chain still computes, but nothing short-circuits.
 | arithmetic (`a / b`, `a + b`), shifts, comparisons | no — `idiv`/`imul` use `rdx` as scratch | none |
 | bitwise `a | b` | no | none |
 | plain fn returning `i64` (or any untagged type) | no | none |
-| a variable / table row holding a value | no (`E2001`-free, but the tag is not carried) | none |
+| a **local variable** assigned from a tagged expression (`t = parse(x)?`) | yes — the variable gets its own stack slot for the tag | the stored `out:` class |
+| a `table` row / global `var` holding a value | no — tables and globals have no tag slot | none |
 
-Two consequences that are easy to get wrong:
+Three consequences that are easy to get wrong:
 
 1. **A plain fn in the middle of a chain drops the tag but keeps the wire class.** `a |> wide |>
    mid |> narrow` still has to satisfy `wide.out <= narrow.in` — E8020 looks through `mid`. This
    is why the class is tracked separately from the tag (`g_pipe_cls` vs `g_last_tagged` in the
    compiler) and why the two cannot share one "is this an Outcome" flag.
-2. **`match` over a plain `i64`-returning call is meaningless.** `rdx` is whatever the callee left
+2. **The tag belongs to the value, not to the last call.** Since `v0.9.2` every local variable
+   that receives a tagged expression stores the tag in its own frame slot, so `a = ok(); b = bad();
+   match a` sees `Ok` and `match b` sees `Dropped` (before, both read whatever `rdx` held after the
+   second call — a silent wrong arm). The same slot carries the `@rate` class, so `t = fast(v)?`
+   followed by `t |> slow` is still `E8020`; previously an ordinary assignment switched the whole
+   Core 8 check off. A variable that never held a tagged value is matched as tag `0` (`Ok`),
+   never as stack garbage.
+3. **`match` over a plain `i64`-returning call is meaningless.** `rdx` is whatever the callee left
    in it, so `match f(x) { Ok(v) { ... } ... }` with `fn f(...) -> i64` takes a garbage arm. If a
    function has a tri-state result, declare it `-> Outcome[i64]` (or `-> Result[...]`) and the tag
    is honest; otherwise do not `match` on it.

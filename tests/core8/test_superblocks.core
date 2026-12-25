@@ -314,3 +314,105 @@ test "Result z zwykłej funkcji propaguje się przez |> jak tag bloku" {
 test "regresja: bitowe | po łańcuchu nie dziedziczy klasy" {
     assert(c8_bit_or_after_chain(1, 2) == 4)
 }
+
+// --- Regresje: tag Outcome należy do WARTOŚCI, nie do „ostatniego wywołania" ---
+// Przed poprawką tag żył wyłącznie w rdx, więc `a = f(); b = g(); match a` widział tag od g.
+// Te cztery funkcje pinują: własny tag zmiennej, deterministyczne Ok dla zwykłej wartości,
+// poprawność w pętli i brak dziedziczenia tagu przez operator arytmetyczny.
+fn c8_mk_ok(v: i64) -> Outcome[i64] { return Ok(v) }
+fn c8_mk_buf(v: i64) -> Outcome[i64] { return Buffered(v) }
+fn c8_mk_drop(v: i64) -> Outcome[i64] { return Dropped(v) }
+
+fn c8_live_ok_drop() -> i64 {
+    a = c8_mk_ok(11)
+    b = c8_mk_drop(22)
+    ra = 0
+    rb = 0
+    match a {
+        Ok(x) { ra = 1000000 + x }
+        Buffered(n) { ra = 2000000 + n }
+        Dropped(c) { ra = 3000000 + c }
+    }
+    match b {
+        Ok(x) { rb = 1000000 + x }
+        Buffered(n) { rb = 2000000 + n }
+        Dropped(c) { rb = 3000000 + c }
+    }
+    return ra * 10000000 + rb
+}
+
+fn c8_live_three() -> i64 {
+    a = c8_mk_buf(1)
+    b = c8_mk_ok(2)
+    c = c8_mk_drop(3)
+    ra = 0
+    rb = 0
+    rc = 0
+    match c {
+        Ok(x) { rc = 1000000 + x }
+        Buffered(n) { rc = 2000000 + n }
+        Dropped(k) { rc = 3000000 + k }
+    }
+    match a {
+        Ok(x) { ra = 1000000 + x }
+        Buffered(n) { ra = 2000000 + n }
+        Dropped(k) { ra = 3000000 + k }
+    }
+    match b {
+        Ok(x) { rb = 1000000 + x }
+        Buffered(n) { rb = 2000000 + n }
+        Dropped(k) { rb = 3000000 + k }
+    }
+    return ra + rb * 100 + rc * 10000
+}
+
+fn c8_plain_after_tagged() -> i64 {
+    p = c8_mk_ok(5)
+    z = p + 1
+    match z {
+        Ok(x) { return 1000000 + x }
+        Buffered(n) { return 2000000 + n }
+        Dropped(c) { return 3000000 + c }
+    }
+}
+
+fn c8_loop_tags() -> i64 {
+    i = 0
+    acc = 0
+    loop i < 3 {
+        t = c8_mk_ok(i)
+        u = c8_mk_drop(i)
+        match u {
+            Ok(x) { acc = acc + 100 }
+            Buffered(n) { acc = acc + 200 }
+            Dropped(c) { acc = acc + 300 + c }
+        }
+        match t {
+            Ok(x) { acc = acc + 10 + x }
+            Buffered(n) { acc = acc + 20 }
+            Dropped(c) { acc = acc + 30 }
+        }
+        i = i + 1
+    }
+    return acc
+}
+
+@tag("core8")
+test "regresja: dwie żywe wartości Outcome trzymają własne tagi" {
+    assert(c8_live_ok_drop() == 10000113000022)
+}
+
+@tag("core8")
+test "regresja: trzy żywe wartości Outcome, match w innej kolejności niż przypisania" {
+    assert(c8_live_three() == 2000001 + 1000002 * 100 + 3000003 * 10000)
+}
+
+@tag("core8")
+test "regresja: zwykła wartość po tagowanej nie dziedziczy tagu (Ok, nie śmieci)" {
+    assert(c8_plain_after_tagged() == 1000006)
+}
+
+@tag("core8")
+test "regresja: tagi w pętli nie mieszają się między iteracjami" {
+    assert(c8_loop_tags() == 936)
+}

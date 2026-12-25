@@ -255,9 +255,13 @@ fn alloc_anon_slots(n: i64) {
         vars.start[vc] = 0
         vars.length[vc] = 0
         vars.nt_p1[vc] = 0
+        vars.tag_sl[vc] = 0
+        vars.tagged[vc] = 0
+        vars.cls[vc] = -1
         g_var_cnt = vc + 1
     }
 }
+
 
 fn find_var_slot(start: i64, length: i64) -> i64 {
     base = g_var_base
@@ -447,6 +451,9 @@ fn find_or_add_var(start: i64, length: i64) -> i64 {
     vars.start[cnt] = start
     vars.length[cnt] = length
     vars.nt_p1[cnt] = 0
+    vars.tag_sl[cnt] = 0
+    vars.tagged[cnt] = 0
+    vars.cls[cnt] = -1
     g_var_cnt = cnt + 1
     return (cnt - base) + 1
 }
@@ -1048,6 +1055,9 @@ fn emit_call(name_start: i64, name_len: i64) {
     if call_fid >= 0 {
         g_last_call_fid = call_fid
         if fns.rate[call_fid] > 0 or fns.ret_tagged[call_fid] == 1 { g_last_tagged = 1 }
+        # Ścieżka „wsteczna" (callee już złożony) musi nieść klasę jak ścieżka z relokacją,
+        # inaczej `t = fast(v)` gubi @rate i E8020 po zmiennej nie działa.
+        note_val_class(fns.rate[call_fid])
         g_expr_is_f64 = fns.ret_f64[call_fid]
         g_expr_is_slice = fns.ret_slice[call_fid]
         g_expr_nt_p1 = fns.ret_nt_p1[call_fid]
@@ -1164,6 +1174,7 @@ fn tag_clear() {
 
 fn parse_primary() -> i64 {
     tag_clear()
+    g_last_val_cls = -1
     g_expr_nt_p1 = 0
     g_expr_is_slice = 0
     g_expr_from_scope = 0
@@ -2388,8 +2399,15 @@ fn parse_primary() -> i64 {
         }
         disp = 0 - slot * 8
         emit_hu32("488B85", disp)
+        vi_l = g_var_base + slot - 1
+        if vars.tagged[vi_l] == 1 and vars.tag_sl[vi_l] != 0 {
+            # mov rdx, [rbp - tag*8] — wartość niesie swój własny tag z sobą
+            emit_hu32("488B95", 0 - vars.tag_sl[vi_l] * 8)
+            g_last_tagged = 1
+        }
         if find_fvar_idx(ns, nl) >= 0 { g_expr_is_f64 = 1 }
-        g_expr_nt_p1 = vars.nt_p1[g_var_base + slot - 1]
+        g_last_val_cls = vars.cls[vi_l]
+        g_expr_nt_p1 = vars.nt_p1[vi_l]
         return 0
     }
     return 0
@@ -2426,6 +2444,8 @@ fn parse_mul() {
         g_expr_nt_p1 = 0
         g_expr_is_slice = 0
         g_expr_from_scope = 0
+        tag_clear()
+        g_last_val_cls = -1
     }
     g_expr_is_f64 = lhs_f
 }
@@ -2478,6 +2498,8 @@ fn parse_add() {
         g_expr_nt_p1 = 0
         g_expr_is_slice = 0
         g_expr_from_scope = 0
+        tag_clear()
+        g_last_val_cls = -1
     }
     g_expr_is_f64 = lhs_f
 }
@@ -2500,6 +2522,8 @@ fn parse_shift() {
         g_expr_nt_p1 = 0
         g_expr_is_slice = 0
         g_expr_from_scope = 0
+        tag_clear()
+        g_last_val_cls = -1
     }
 }
 
@@ -2516,6 +2540,8 @@ fn parse_bitand() {
         g_expr_nt_p1 = 0
         g_expr_is_slice = 0
         g_expr_from_scope = 0
+        tag_clear()
+        g_last_val_cls = -1
     }
 }
 
@@ -2532,6 +2558,8 @@ fn parse_bitxor() {
         g_expr_nt_p1 = 0
         g_expr_is_slice = 0
         g_expr_from_scope = 0
+        tag_clear()
+        g_last_val_cls = -1
     }
 }
 
@@ -2637,6 +2665,8 @@ fn pipe_step(first: i64) {
     if fid >= 0 {
         g_last_call_fid = fid
         if fns.rate[fid] > 0 or fns.ret_tagged[fid] == 1 { g_last_tagged = 1 } else { g_last_tagged = 0 }
+        # Klasa @rate zwróconej wartości — przeżywa `?`, więc zmienna ją pamięta (patrz vars.cls).
+        note_val_class(fns.rate[fid])
     }
     # A callee that declares no @rate (plain fn) neither changes the wiring class nor keeps the
     # tag: the value flows on, the Outcome tuple is gone. Keeping the previous class is what
@@ -2668,6 +2698,11 @@ fn parse_expr() {
             if g_last_call_fid >= 0 and fns.rate[g_last_call_fid] > 0 {
                 g_pipe_cls = (fns.rate[g_last_call_fid] - 1) % 8
             }
+        }
+        # Klasa zapisana wcześniej w zmiennej liczy się tak samo jak klasa wywołania:
+        # `t = fast(v)?` a potem `t |> slow` to ta sama niezgodność, co `fast(v)? |> slow`.
+        if g_pipe_cls < 0 and g_last_val_cls >= 0 {
+            g_pipe_cls = g_last_val_cls
         }
     }
     loop peek_kind() == 25 or peek_kind() == 41 {
@@ -2771,6 +2806,8 @@ fn parse_cmp() {
                 return
             }
         }
+        tag_clear()
+        g_last_val_cls = -1
     }
     if tok.kind[idx] == 1 and tok_is(tok.start[idx], tok.length[idx], "not") == 1 {
         g_tok_i = idx + 1
@@ -2784,6 +2821,8 @@ fn parse_cmp() {
         # rax = (rax == 0)
         emit_hex("4883F8000F94C0480FB6C0")
         return
+        tag_clear()
+        g_last_val_cls = -1
     }
     # Slice equality / inequality: s == t / s != t
     sop = tok.kind[idx + 1]
@@ -2834,6 +2873,8 @@ fn parse_cmp() {
                 return
             }
         }
+        tag_clear()
+        g_last_val_cls = -1
     }
     # Slice vs string literal equality / inequality: s == "lit" / s != "lit" / "lit" == s
     if sop == 18 or sop == 19 {
@@ -2857,6 +2898,8 @@ fn parse_cmp() {
                 return
             }
         }
+        tag_clear()
+        g_last_val_cls = -1
     }
     parse_expr()
     lhs_f = g_expr_is_f64
@@ -2964,6 +3007,8 @@ fn parse_cmp() {
             emit_u8(0x9D)
         }
         emit_hex("C0480FB6C0")
+        tag_clear()
+        g_last_val_cls = -1
     }
 }
 
@@ -2981,6 +3026,8 @@ fn parse_and() {
         g_expr_nt_p1 = 0
         g_expr_is_slice = 0
         g_expr_from_scope = 0
+        tag_clear()
+        g_last_val_cls = -1
     }
 }
 

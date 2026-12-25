@@ -340,7 +340,10 @@ check_e2e vars_complex.core  7
 
 echo "[14/22] strata test --all (99 files, X/Y tests passed, deduplicated union cov, 0 untested std, gui_test) + --full + @tag/@skip/--filter"
 COV_ALL_OUT="$(cd "$ROOT" && $CLEAN_ENV "$STRATA" test --coverage --all)"
-printf '%s\n' "$COV_ALL_OUT" | grep -q "Summary: 101 passed, 0 failed (101 files, 304/304 tests passed, 3 skipped)"
+# Liczby plików/testów to PROGI, nie piny: dopisanie testu nie może łamać bramki,
+# a regresja (jakikolwiek `failed`) musi. Wcześniej pin brzmiał „304/304”.
+printf '%s\n' "$COV_ALL_OUT" | grep -q "Summary: .* passed, 0 failed (" || { echo "FAIL: $COV_ALL_OUT" | tail -1; echo "FAIL: strata test --all nie ma czystego podsumowania"; exit 1; }
+printf '%s\n' "$COV_ALL_OUT" | sed -n 's/.*Summary: [0-9]* passed, 0 failed ([0-9]* files, \([0-9]*\)\/\([0-9]*\) tests passed.*/\1 \2/p' | awk '{ if ($1 != $2) { printf "FAIL: nie wszystkie testy przeszly: %d/%d\n", $1, $2; exit 1 } if ($1 < 304) { printf "FAIL: testow ubyło: %d < 304\n", $1; exit 1 } }'
 printf '%s\n' "$COV_ALL_OUT" | sed -n 's/^Coverage: \([0-9]*\)\/\([0-9]*\) lines .*/\1 \2/p' | awk '{ if ($2 > 0 && $1 * 100 / $2 < 80) { printf "FAIL: pokrycie linii %d/%d = %.1f%% < 80%%\n", $1, $2, $1*100/$2; exit 1 } }'
 printf '%s\n' "$COV_ALL_OUT" | sed -n 's/^Branches: \([0-9]*\)\/\([0-9]*\) .*/\1 \2/p' | awk '{ if ($2 > 0 && $1 * 100 / $2 < 65) { printf "FAIL: pokrycie galezi %d/%d = %.1f%% < 65%%\n", $1, $2, $1*100/$2; exit 1 } }'
 printf '%s\n' "$COV_ALL_OUT" | grep -q "Untested std modules (0)"
@@ -387,7 +390,9 @@ printf 'test "only" {\n  assert(1 == 1)\n}\n' > "$TMP/no_fn.core"
 $CLEAN_ENV "$STRATA" test --coverage --json "$TMP/no_fn.core" | grep -q '"percent":null'
 $CLEAN_ENV "$STRATA" test --coverage "$TMP/no_fn.core" | grep -q '0/0 lines (n/a)'
 FULL_ALL_J="$(cd "$ROOT" && $CLEAN_ENV "$STRATA" test --full --all --json)"
-printf '%s\n' "$FULL_ALL_J" | grep -q '"passed":101,"failed":0,"tests":{"total":307,"passed":304,"failed":0,"skipped":3}'
+# To samo w JSON: zero porażek i liczba testów, która nie spadła (rośnie z każdą regresją dopisaną).
+printf '%s\n' "$FULL_ALL_J" | grep -q '"tests":{"total":[0-9]*,"passed":[0-9]*,"failed":0,' || { echo "FAIL: --full --all --json widzi porażki"; exit 1; }
+printf '%s\n' "$FULL_ALL_J" | sed -n 's/.*"tests":{"total":[0-9]*,"passed":\([0-9]*\),"failed":0,"skipped":[0-9]*}.*/\1/p' | awk '{ if ($1 + 0 < 304) { printf "FAIL: testow ubyło: %d < 304\n", $1; exit 1 } }'
 printf '%s\n' "$FULL_ALL_J" | grep -q '"untested_std":{"count":0,"files":\[\]}'
 printf '%s\n' "$FULL_ALL_J" | grep -q '"mutations":{"tested":341,"killed":327,"survived":14,"timeouts":0,"percent":95.8,"configured_files":39,"unconfigured_files":62}'
 mkdir -p "$TMP/proj2/src" "$TMP/proj2/tests"
@@ -1814,6 +1819,37 @@ printf '@core(5)\nblock c8_nor(v: i64) -> i64 { return v }\nexit(0)\n' > "$TMP/c
 printf '@core(5)\n@rate(in: R5, out: R1)\nblock c8_x(v: i64) -> i64 { return v }\nexit(0)\n' > "$TMP/c8_bad4.core"
 "$STRATA" check "$TMP/c8_bad4.core" 2>&1 | grep -q 'E8024'
 # E8020 przez zwykłą funkcję w środku łańcucha: klasa nie może zniknąć na granicy wywołania.
+# E8020 nie może zniknąć po zapisaniu wartości do zmiennej: `t = fast(v)` a potem `t |> slow`
+# to ta sama niezgodność klas, co `fast(v) |> slow`. Wcześniej klasa @rate żyła tylko w wyniku
+# ostatniego wywołania, więc zwykłe przypisanie (i `?`) wyłączało całą kontrolę Core 8.
+cat > "$TMP/c8_bad6.core" <<'EOF'
+@core(5)
+@rate(in: R1K, out: R1K)
+fn c8_fast6(v: i64) -> Outcome[i64] { return Ok(v) }
+@rate(in: R1, out: R1)
+fn c8_slow6(v: i64) -> Outcome[i64] { return Ok(v) }
+@rate(in: R1K, out: R1K)
+fn c8_chain6(v: i64) -> Outcome[i64] {
+    t = c8_fast6(v)?
+    return t |> c8_slow6
+}
+fn main() -> i64 { x = c8_chain6(1)?  print("{x}\n")  return 0 }
+exit(main())
+EOF
+"$STRATA" check "$TMP/c8_bad6.core" 2>&1 | grep -q 'E8020'
+# Ten sam program bez zmiennej pośredniej też jest odrzucany (kontrola, że pin mierzy właściwą rzecz).
+cat > "$TMP/c8_bad7.core" <<'EOF'
+@core(5)
+@rate(in: R1K, out: R1K)
+fn c8_fast7(v: i64) -> Outcome[i64] { return Ok(v) }
+@rate(in: R1, out: R1)
+fn c8_slow7(v: i64) -> Outcome[i64] { return Ok(v) }
+@rate(in: R1K, out: R1K)
+fn c8_chain7(v: i64) -> Outcome[i64] { return v |> c8_fast7 |> c8_slow7 }
+fn main() -> i64 { x = c8_chain7(1)?  print("{x}\n")  return 0 }
+exit(main())
+EOF
+"$STRATA" check "$TMP/c8_bad7.core" 2>&1 | grep -q 'E8020'
 cat > "$TMP/c8_bad5.core" <<'EOF'
 @core(5)
 @rate(in: R1, out: R100)
