@@ -139,3 +139,51 @@ fn to_unix(y: i64, m: i64, d: i64, hh: i64, mm: i64, ss: i64) -> i64 {
     days = era * 146097 + doe - 719468
     return days * 86400 + hh * 3600 + mm * 60 + ss
 }
+
+/// Bajt zapisywany przez `__atomic_store` (jak w `std.string`).
+@no_alloc
+fn _wr8(addr: i64, val: i64) {
+    aligned = addr & -8
+    shift = (addr & 7) * 8
+    mask = 255 << shift
+    cur = __atomic_load(aligned)
+    nxt = (cur & (-1 ^ mask)) | ((val & 255) << shift)
+    __atomic_store(aligned, nxt)
+}
+
+/// Dwie cyfry `v & 0xFF` (już 0..99) pod `dst`, zero-dopełnione.
+@no_alloc
+fn _put2(dst: i64, v: i64) {
+    _wr8(dst, 48 + (v / 10) % 10)
+    _wr8(dst + 1, 48 + v % 10)
+}
+
+/// Cztery cyfry roku pod `dst`.
+@no_alloc
+fn _put4(dst: i64, v: i64) {
+    y = v
+    if y < 0 { y = 0 }
+    _wr8(dst, 48 + (y / 1000) % 10)
+    _wr8(dst + 1, 48 + (y / 100) % 10)
+    _wr8(dst + 2, 48 + (y / 10) % 10)
+    _wr8(dst + 3, 48 + y % 10)
+}
+
+/// Formatuje znacznik uniksowy (UTC) jako `YYYY-MM-DD HH:MM` do `dst[0..cap)` z NUL-em.
+/// Zwraca 16 (długość tekstu), albo -1 gdy `cap < 17`. Kolumna daty w panelu bez liczenia
+/// kalendarza w aplikacji — to brakowało w `std.datetime`.
+@no_alloc
+fn format_iso(ts: i64, dst: i64, cap: i64) -> i64 {
+    if dst == 0 or cap < 17 { return -1 }
+    _put4(dst, year(ts))
+    _wr8(dst + 4, 45)
+    _put2(dst + 5, month(ts))
+    _wr8(dst + 7, 45)
+    _put2(dst + 8, day(ts))
+    _wr8(dst + 10, 32)
+    _put2(dst + 11, hour(ts))
+    _wr8(dst + 13, 58)
+    _put2(dst + 14, minute(ts))
+    _wr8(dst + 16, 0)
+    return 16
+}

@@ -805,6 +805,19 @@ fn emit_call(name_start: i64, name_len: i64) {
                             emit_u64(const_arrs.size[ca_arg])
                             emit_u8(0x50)
                             nargs += 2
+                        } else if find_buf_idx(tok.start[aidx], tok.length[aidx]) >= 0 {
+                            # Cały `buf` jako argument `[]u8` (ptr, len). Wcześniej `f(b)` kończyło się
+                            # `E2001 undeclared variable 'b'` i trzeba było pisać `f(b[0..N])`.
+                            # Bezpieczne: bufor żyje w ramce wołającego przez cały czas wywołania.
+                            b_arg = find_buf_idx(tok.start[aidx], tok.length[aidx])
+                            is_sl = 1
+                            g_tok_i = aidx + 1
+                            emit_hex("488D05")
+                            add_rw_reloc(bufs.ro_off[b_arg])
+                            emit_hex("488B005048B8")
+                            emit_u64(bufs.size[b_arg])
+                            emit_u8(0x50)
+                            nargs += 2
                         }
                     }
                 } else if nxtk == 4 {
@@ -1928,6 +1941,18 @@ fn parse_primary() -> i64 {
                         emit_hex("488B00")
                         if find_fgvar_idx(mid_p, fs, fl) >= 0 { g_expr_is_f64 = 1 }
                         g_expr_nt_p1 = gvars.nt_p1[gi_m]
+                        return 0
+                    }
+                }
+                # Cross-module const: mod.NAME (`blocks.MODE_SLUG` zamiast magicznej liczby).
+                # `consts` jest płaska (bez mod_id), więc wymagamy tylko, żeby prefiks był znanym
+                # modułem — kwalifikacja służy czytelności, nie ukrywaniu kolizji.
+                if mid_p > 0 {
+                    cid_m = find_const_idx(fs, fl)
+                    if cid_m >= 0 {
+                        emit_hex("48B8")
+                        emit_u64(consts.val[cid_m])
+                        g_tok_i = fidx + 1
                         return 0
                     }
                 }

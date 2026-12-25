@@ -10,7 +10,7 @@ Import syntax: `import std.<name>` — called via `<name>.<fn>(...)`.
 
 | Category | Modules |
 | --- | --- |
-| **Memory & Containers** | `arena`, `list`, `flist`, `strlist`, `strbuf`, `dict`, `collections`, `sort` |
+| **Memory & Containers** | `arena`, `mem`, `list`, `flist`, `strlist`, `strbuf`, `dict`, `collections`, `sort` |
 | **Text, Parsing & Codecs** | `string`, `fmt`, `re`, `codec`, `json`, `json_scan`, `toml`, `ini`, `csv`, `xml`, `cli`, `compress` |
 | **System, Files, Process & Time** | `sys`, `os`, `file`, `fs`, `io`, `path`, `process`, `time`, `datetime` |
 | **Concurrency & IPC** | `atomic`, `sync`, `channel`, `ipc` |
@@ -21,11 +21,28 @@ Import syntax: `import std.<name>` — called via `<name>.<fn>(...)`.
 | **Observability** | `log`, `dev` |
 | **Core 8 Blocks** | `blocks` |
 
-*(Note: `stratac` does not yet support reading `const` values across module boundaries such as `net.POLLIN`; pass integer literals or call module getter functions like `game.btn_jump()` / `physics2d.hit_ground()` / `math.pi()`.)*
+*(`const` values **are** readable across modules since `v0.9.3` — `net.POLLIN`, `wayland.KEY_ESC` and
+`blocks.MODE_SLUG` are ordinary expressions; before that they needed a duplicated literal, which is
+why this note used to say otherwise.)*
 
 ---
 
 ## 1. Memory & Containers
+
+### `std.mem` (`155` L) — byte primitives (`@no_alloc`, zero-import)
+- **Why it exists:** `std.arena` has `rd8/wr8`, `std.string` has text semantics; nothing in between.
+  This is the module that removes hand-rolled `_slen`/`_copy`/`_join`/`_rd32` duplicates.
+- **Copy / compare:** `copy_into(dst, cap, src) -> n`, `cstr_copy_into(dst, cap, src) -> n` (`-1` when
+  `cap` cannot hold the text **and** the NUL), `zero(dst, cap) -> n`, `eq(a, b) -> 0|1`,
+  `cmp(a, b) -> -1|0|1`, `cstr_len(s) -> n`.
+- **Little-endian:** `rd16_le(s)`, `rd32_le(s)`, `rd64_le(s)`, `wr16_le(dst, cap, v)`,
+  `wr32_le(dst, cap, v)`, `wr64_le(dst, cap, v)` — the writers return `2/4/8` or `-1` when `cap`
+  is too small; the readers return `0` when the slice is too short.
+- **Signature shape:** writers take `dst: i64, cap: i64` because a `[]u8` **argument is read-only**
+  in this language version (`d[i] = v` → `E2003 unknown buffer 'd'`; stores only work on a local
+  `buf`). Get the pointer with `sys.slice_ptr(b[0..N])`. When the language allows slice writes,
+  `dst: []u8` overloads will be added and these stay as the canonical form.
+
 
 ### `std.arena` (`204` L) — Deterministic Bump Arena
 - **Type:** `type Arena = i64`
@@ -340,7 +357,7 @@ See [GAME_TUTORIAL.md](GAME_TUTORIAL.md) for a step-by-step platformer guide usi
 
 ## 11. Core 8 Blocks
 
-### `std.blocks` (`1400` L) — Starter Block Library (117 blocks)
+### `std.blocks` (`1551` L) — Starter Block Library (117 blocks + word helpers)
 - 117 bloków `-> Outcome[i64]` z obowiązkowym `@rate(in:, out:)`: kształt danych
   (`pass`, `clamp`, `abs_v`, `negate`, `scale2`, `sign_of`, `floor_to_10`, `reject`), walidacja
   (`require_pos`, `require_nonzero`, `not_negative`, `max_val`, `in_range`, `even_only`, `odd_only`,
@@ -362,5 +379,10 @@ See [GAME_TUTORIAL.md](GAME_TUTORIAL.md) for a step-by-step platformer guide usi
   zegar, `now_ms` od wołającego), `queue_push_h` / `queue_pop_h` (FIFO 16 slotów na instancję).
   Dane wchodzą jako `(ptr, len)`, bufor wyjściowy podaje wołający — zero alokacji, I/O zostaje po
   stronie `std.file`. Szczegóły i granice: CORE8.md §16.4.
+- **Słowa (`v0.9.3`):** 7 funkcji (nie bloków) na `[]u8`, żeby pętla po znakach została w
+  bibliotece: `word_map(s, mode, dst, cap)`, `word_count(s, mode)`, `word_pack(s)`,
+  `word_unpack(v, dst)`, `word_eq(a, b)`, `word_has(s, c)`, `word_len(s)`; tryby jako stałe
+  `blocks.MODE_LOWER/MODE_SLUG/MODE_ROT13/MODE_NOSPACE`. `-1` = nieznany tryb / za mały `cap`.
+  Szczegóły: CORE8.md §16.5.
 - Pełna tabela: [BLOCKS_REFERENCE.md](BLOCKS_REFERENCE.md). Design: [CORE8.md](CORE8.md) §16.
 - **Instancje (`v0.9.2`):** 8 bloków stanowych ma warianty z uchwytem — `rate_gate_h`, `batch_h`, `dedup_h`, `debounce_h`, `acc_sum_h`, `acc_avg_h`, `budget_h`, `first_only_h` (`h` = 0..7, ostatni argument), plus `reset_h(h)` / `acc_take_h(h)`; `reset_all()` zeruje też instancje. Wcześniej każdy blok stanowy był singletonem, więc dwie niezależne bramki w jednym programie dzieliły licznik.

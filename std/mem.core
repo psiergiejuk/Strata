@@ -1,0 +1,155 @@
+//! STRATA Standard Library: mem
+//! Zero-import, zero-allocation byte primitives, których brakowało między `std.arena` (rd8/wr8)
+//! a `std.string` (semantyka tekstowa): kopiowanie, porównywanie, zerowanie, mało- i wielobajtowe
+//! odczyty/zapisy little-endian oraz operacje na stringach C.
+//!
+//! Dlaczego `dst: i64` + `cap: i64`, a nie `dst: []u8`: w obecnej wersji języka slice przekazany
+//! jako argument jest **tylko do odczytu** (`d[i] = v` → `E2003 unknown buffer 'd'`, bo sklep do
+//! pamięci działa wyłącznie na lokalnym `buf`). Zapis musi więc iść przez surowy wskaźnik, tak jak
+//! w `std.string.to_lower_into`. Gdy język to poluzuje (runda A), sygnatury dostaną wariant
+//! slice'owy, a te zostaną jako cienkie aliasy — kontrakt `(dst, cap)` się nie zmieni.
+//!
+//! Każda funkcja jest jawna co do bajtów: żadnej alokacji, żadnego `free`, żadnego growth.
+
+/// Bajt czytany przez `__atomic_load` (ten sam prymityw co w `std.string` / `std.arena`).
+@no_alloc
+fn _rd8(addr: i64) -> i64 {
+    aligned = addr & -8
+    shift = (addr & 7) * 8
+    return (__atomic_load(aligned) >> shift) & 255
+}
+
+/// Bajt zapisywany przez `__atomic_store` (read-modify-write w obrębie ósemki).
+@no_alloc
+fn _wr8(addr: i64, val: i64) {
+    aligned = addr & -8
+    shift = (addr & 7) * 8
+    mask = 255 << shift
+    cur = __atomic_load(aligned)
+    nxt = (cur & (-1 ^ mask)) | ((val & 255) << shift)
+    __atomic_store(aligned, nxt)
+}
+
+/// `memcpy`: kopiuje `src` do `dst[0..cap)`, **bez** NUL. Zwraca liczbę skopiowanych bajtów
+/// (`min(src.len, cap)`), albo 0 dla `dst == 0` / `cap <= 0`.
+@no_alloc
+fn copy_into(dst: i64, cap: i64, src: []u8) -> i64 {
+    if dst == 0 or cap <= 0 { return 0 }
+    n = src.len
+    if n > cap { n = cap }
+    for i in 0..n {
+        _wr8(dst + i, src[i])
+    }
+    return n
+}
+
+/// `strcpy` z limitem: kopiuje `src`, dokłada NUL (jeśli jest miejsce). Zwraca długość **bez** NUL,
+/// albo -1 gdy `cap` nie pomieści treści ani terminatora.
+@no_alloc
+fn cstr_copy_into(dst: i64, cap: i64, src: []u8) -> i64 {
+    if dst == 0 or cap <= 0 { return -1 }
+    if src.len >= cap { return -1 }
+    for i in 0..src.len {
+        _wr8(dst + i, src[i])
+    }
+    _wr8(dst + src.len, 0)
+    return src.len
+}
+
+/// Zeruje `cap` bajtów pod `dst`. Zwraca liczbę wyzerowanych bajtów.
+@no_alloc
+fn zero(dst: i64, cap: i64) -> i64 {
+    if dst == 0 or cap <= 0 { return 0 }
+    for i in 0..cap {
+        _wr8(dst + i, 0)
+    }
+    return cap
+}
+
+/// `memcmp` w wersji zero/nie-zero-innej: 1 gdy identyczne (łącznie z długością), 0 gdy nie.
+@no_alloc
+fn eq(a: []u8, b: []u8) -> i64 {
+    if a.len != b.len { return 0 }
+    for i in 0..a.len {
+        if a[i] != b[i] { return 0 }
+    }
+    return 1
+}
+
+/// `memcmp`: -1 / 0 / 1 na pierwszej różnicy bajtów; krótszy prefiks jest mniejszy.
+@no_alloc
+fn cmp(a: []u8, b: []u8) -> i64 {
+    n = a.len
+    if b.len < n { n = b.len }
+    for i in 0..n {
+        x = a[i]
+        y = b[i]
+        if x < y { return -1 }
+        if x > y { return 1 }
+    }
+    if a.len < b.len { return -1 }
+    if a.len > b.len { return 1 }
+    return 0
+}
+
+/// Długość napisu C (`cap` = maksymalna liczba bajtów do przeskanowania, włącznie z NUL).
+@no_alloc
+fn cstr_len(s: []u8) -> i64 {
+    for i in 0..s.len {
+        if s[i] == 0 { return i }
+    }
+    return s.len
+}
+
+/// Little-endian 16 bitów z początku `s` (0 gdy `s.len < 2`).
+@no_alloc
+fn rd16_le(s: []u8) -> i64 {
+    if s.len < 2 { return 0 }
+    return s[0] | (s[1] << 8)
+}
+
+/// Little-endian 32 bity z początku `s` (0 gdy `s.len < 4`).
+@no_alloc
+fn rd32_le(s: []u8) -> i64 {
+    if s.len < 4 { return 0 }
+    return s[0] | (s[1] << 8) | (s[2] << 16) | (s[3] << 24)
+}
+
+/// Little-endian 64 bity z początku `s` (0 gdy `s.len < 8`; starszy bit znaku się nie rozszerza —
+/// ujemne wartości wymagają jawnej interpretacji w miejscu użycia).
+@no_alloc
+fn rd64_le(s: []u8) -> i64 {
+    if s.len < 8 { return 0 }
+    lo = rd32_le(s[0..4])
+    hi = rd32_le(s[4..8])
+    return lo | (hi << 32)
+}
+
+/// Zapisuje `v & 0xFFFF` jako LE 16 bitów pod `dst`. Zwraca 2, albo -1 gdy `cap < 2`.
+@no_alloc
+fn wr16_le(dst: i64, cap: i64, v: i64) -> i64 {
+    if dst == 0 or cap < 2 { return -1 }
+    _wr8(dst, v & 255)
+    _wr8(dst + 1, (v >> 8) & 255)
+    return 2
+}
+
+/// Zapisuje `v` jako LE 32 bity pod `dst`. Zwraca 4, albo -1 gdy `cap < 4`.
+@no_alloc
+fn wr32_le(dst: i64, cap: i64, v: i64) -> i64 {
+    if dst == 0 or cap < 4 { return -1 }
+    _wr8(dst, v & 255)
+    _wr8(dst + 1, (v >> 8) & 255)
+    _wr8(dst + 2, (v >> 16) & 255)
+    _wr8(dst + 3, (v >> 24) & 255)
+    return 4
+}
+
+/// Zapisuje `v` jako LE 64 bity pod `dst`. Zwraca 8, albo -1 gdy `cap < 8`.
+@no_alloc
+fn wr64_le(dst: i64, cap: i64, v: i64) -> i64 {
+    if dst == 0 or cap < 8 { return -1 }
+    wr32_le(dst, cap, v)
+    wr32_le(dst + 4, cap - 4, v >> 32)
+    return 8
+}

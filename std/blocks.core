@@ -23,6 +23,12 @@
 //! więc `batch_h(v, 3, 0)` i `batch_h(v, 5, 1)` to dwie niezależne instancje. Uchwyt to zwykłe
 //! `i64` — żadnej nowej składni, żadnej alokacji; `reset_h(h)` zeruje jedną instancję.
 
+// Poziom warstwy: usługi graniczne (§16.4) parsują dane przez `std.csv` (Core 5) i czytają bajty
+// przez `std.arena.rd8` (Core 4), więc moduł deklaruje Core 5. Bez tej deklaracji audyt onion
+// (`make test-core-levels`, `--check-imports`) liczył efektywny poziom z samego `arena`
+// i zgłaszał E6010 na `import std.csv`.
+@core(5)
+
 // Usługi graniczne (§16.4) parsują dane przez `std.csv` i czytają bajty przez `std.arena.rd8` —
 // to jedyne zależności tej biblioteki; bloki arytmetyczne ich nie dotykają.
 import std.arena
@@ -1397,4 +1403,154 @@ block queue_pop_h(h: i64) -> Outcome[i64] {
     blk_q.head[h] = (blk_q.head[h] + 1) & 15
     blk_q.n[h] = blk_q.n[h] - 1
     return Ok(v)
+}
+
+
+# ============================================================================
+# Słowa (§16.5): pomocniki na `[]u8`, żeby pętla po znakach została w bibliotece
+# ============================================================================
+# To **nie są bloki** — to zwykłe `fn` przyjmujące slice (2 sloty). Blok dalej niesie jeden
+# `i64`, a te funkcje są warstwą, która ten `i64` przygotowuje: pakują słowo w liczbę,
+# przepuszczają je przez bloki tekstowe w pętli i oddają gotowe bajty do bufora wołającego.
+# Dzięki nim typowy program nie ma ani jednego ręcznego `match` na trójstanie.
+
+# Tryby dla `word_map` / `word_count` (używaj nazw, nie liczb: `blocks.MODE_SLUG`).
+const MODE_LOWER = 0       # wielkie litery na małe, resztę zostaw
+const MODE_SLUG = 1        # małe + tylko [a-z0-9-]: spacje i interpunkcja wypadają
+const MODE_ROT13 = 2       # litery przesunięte o 13
+const MODE_NOSPACE = 3     # usuwa spacje, tabulatory, CR/LF
+
+pub fn word_len(s: []u8) -> i64 {
+    return s.len
+}
+
+pub fn word_has(s: []u8, c: i64) -> i64 {
+    i = 0
+    loop i < s.len {
+        if s[i] == c { return 1 }
+        i = i + 1
+    }
+    return 0
+}
+
+pub fn word_eq(a: []u8, b: []u8) -> i64 {
+    if a.len != b.len { return 0 }
+    i = 0
+    loop i < a.len {
+        if a[i] != b[i] { return 0 }
+        i = i + 1
+    }
+    return 1
+}
+
+# Słowo -> jedna liczba (big-endian, maks. 8 bajtów; dalsze bajty są pomijane).
+pub fn word_pack(s: []u8) -> i64 {
+    v = 0
+    n = s.len
+    if n > 8 { n = 8 }
+    i = 0
+    loop i < n {
+        v = v * 256 + s[i]
+        i = i + 1
+    }
+    return v
+}
+
+fn _p256(k: i64) -> i64 {
+    r = 1
+    j = 0
+    loop j < k {
+        r = r * 256
+        j = j + 1
+    }
+    return r
+}
+
+# Liczba -> bajty + NUL w `dst`; zwraca długość (0 dla 0, -1 dla liczby ujemnej).
+pub fn word_unpack(v: i64, dst: i64) -> i64 {
+    if v < 0 { return -1 }
+    n = 0
+    w = v
+    loop w > 0 {
+        n = n + 1
+        w = w / 256
+    }
+    i = 0
+    loop i < n {
+        arena.wr8(dst + i, (v / _p256(n - 1 - i)) % 256)
+        i = i + 1
+    }
+    arena.wr8(dst + n, 0)
+    return n
+}
+
+# Jeden znak przez bloki tekstowe; -1 znaczy „wypada ze strumienia" (Dropped 204).
+fn _mode_char(c: i64, mode: i64) -> i64 {
+    if mode == MODE_LOWER {
+        match lower_ascii(c) {
+            Ok(v) { return v }
+            Buffered(d) { return -1 }
+            Dropped(k) { return -1 }
+        }
+    }
+    if mode == MODE_SLUG {
+        match lower_ascii(c) {
+            Ok(l) {
+                match slug_char(l) {
+                    Ok(v) { return v }
+                    Buffered(d) { return -1 }
+                    Dropped(k) { return -1 }
+                }
+            }
+            Buffered(d) { return -1 }
+            Dropped(k) { return -1 }
+        }
+    }
+    if mode == MODE_ROT13 {
+        match rot13(c) {
+            Ok(v) { return v }
+            Buffered(d) { return -1 }
+            Dropped(k) { return -1 }
+        }
+    }
+    if mode == MODE_NOSPACE {
+        match drop_space(c) {
+            Ok(v) { return v }
+            Buffered(d) { return -1 }
+            Dropped(k) { return -1 }
+        }
+    }
+    return -1
+}
+
+# Przepuszcza całe słowo przez bloki w wybranym trybie. Zwraca długość wyniku w `dst`
+# (zakończonego NUL-em) albo -1: nieznany tryb, zły `cap`, albo wynik się nie mieści.
+pub fn word_map(s: []u8, mode: i64, dst: i64, cap: i64) -> i64 {
+    if mode < MODE_LOWER or mode > MODE_NOSPACE { return -1 }
+    if cap <= 0 or dst == 0 { return -1 }
+    op = 0
+    i = 0
+    loop i < s.len {
+        k = _mode_char(s[i], mode)
+        if k >= 0 {
+            if op >= cap { return -1 }
+            arena.wr8(dst + op, k)
+            op = op + 1
+        }
+        i = i + 1
+    }
+    arena.wr8(dst + op, 0)
+    return op
+}
+
+# Ile znaków przeszłoby filtr — bez zapisywania czegokolwiek (do walidacji „zmieści się?").
+pub fn word_count(s: []u8, mode: i64) -> i64 {
+    if mode < MODE_LOWER or mode > MODE_NOSPACE { return -1 }
+    n = 0
+    i = 0
+    loop i < s.len {
+        if _mode_char(s[i], mode) >= 0 { n = n + 1 }
+        i = i + 1
+    }
+    return n
 }

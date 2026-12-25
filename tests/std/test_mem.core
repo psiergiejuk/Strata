@@ -1,0 +1,109 @@
+//! Unit tests for `std.mem` (nowy moduł) oraz dla trzech uzupełnień z rundy „C”:
+//! `path.join_into`, `string.ends_with_ci`, `datetime.format_iso` (+ stałe `wayland.KEY_*`).
+//!
+//! Wszystko przez `(dst: i64, cap: i64)` — slice jako argument jest w tej wersji języka tylko
+//! do odczytu (`E2003 unknown buffer`), więc zapis idzie przez `sys.slice_ptr(buf[0..N])`.
+
+import std.mem
+import std.sys
+import std.path
+import std.string
+import std.datetime
+import std.wayland
+
+@tag("std")
+test "mem: copy / cstr_len / eq / cmp" {
+    buf a[16]
+    p = sys.slice_ptr(a[0..16])
+    assert(mem.cstr_copy_into(p, 16, "hej") == 3)
+    assert(mem.cstr_len(a[0..16]) == 3)
+    assert(mem.eq(a[0..3], "hej") == 1)
+    assert(mem.eq(a[0..3], "hek") == 0)
+    assert(mem.cmp(a[0..3], "hej") == 0)
+    assert(mem.cmp(a[0..3], "hek") == -1)
+    assert(mem.cmp(a[0..3], "he") == 1)
+    assert(mem.cstr_copy_into(p, 3, "hej") == -1)
+}
+
+@tag("std")
+test "mem: little-endian rd/wr 16/32/64" {
+    buf b[16]
+    q = sys.slice_ptr(b[0..16])
+    assert(mem.wr32_le(q, 16, 305419896) == 4)
+    assert(mem.rd32_le(b[0..4]) == 305419896)
+    assert(b[0] == 120)
+    assert(b[3] == 18)
+    assert(mem.wr16_le(q, 16, 4660) == 2)
+    assert(mem.rd16_le(b[0..2]) == 4660)
+    assert(mem.wr64_le(q, 16, 4294967297) == 8)
+    assert(mem.rd64_le(b[0..8]) == 4294967297)
+    assert(mem.wr16_le(q, 1, 1) == -1)
+    assert(mem.wr32_le(q, 3, 1) == -1)
+    assert(mem.rd32_le(b[0..2]) == 0)
+}
+
+@tag("std")
+test "mem: copy_into i zero" {
+    buf c[8]
+    r = sys.slice_ptr(c[0..8])
+    assert(mem.copy_into(r, 8, "abcd") == 4)
+    assert(mem.eq(c[0..4], "abcd") == 1)
+    assert(mem.copy_into(r, 8, "abcdefghij") == 8)
+    assert(mem.copy_into(0, 8, "x") == 0)
+    assert(mem.zero(r, 8) == 8)
+    assert(c[0] == 0)
+    assert(mem.zero(r, 0) == 0)
+}
+
+@tag("std")
+test "path.join_into: jeden separator, absolute wygrywa, cap" {
+    buf j[64]
+    p = sys.slice_ptr(j[0..64])
+    n = path.join_into("/usr/bin", "strata", p, 64)
+    assert(n == 15)
+    assert(string.eq(j[0..n], "/usr/bin/strata") == 1)
+    n2 = path.join_into("/usr/", "strata", p, 64)
+    assert(n2 == 11)
+    assert(string.eq(j[0..n2], "/usr/strata") == 1)
+    n3 = path.join_into("", "rel.core", p, 64)
+    assert(n3 == 8)
+    assert(string.eq(j[0..n3], "rel.core") == 1)
+    n4 = path.join_into("/etc", "/abs", p, 64)
+    assert(n4 == 4)
+    assert(string.eq(j[0..n4], "/abs") == 1)
+    assert(path.join_into("/usr/bin", "strata", p, 4) == -1)
+}
+
+@tag("std")
+test "string.ends_with_ci" {
+    assert(string.ends_with_ci("README.MD", "readme.md") == 1)
+    assert(string.ends_with_ci("a.txt", "TXT") == 1)
+    assert(string.ends_with_ci("a.txt", "md") == 0)
+    assert(string.ends_with_ci("ab", "abc") == 0)
+    assert(string.ends_with_ci("abc", "") == 1)
+}
+
+@tag("std")
+test "datetime.format_iso: YYYY-MM-DD HH:MM" {
+    buf d[32]
+    p = sys.slice_ptr(d[0..32])
+    assert(datetime.format_iso(1766620800, p, 32) == 16)
+    assert(string.eq(d[0..16], "2025-12-25 00:00") == 1)
+    assert(datetime.format_iso(0, p, 32) == 16)
+    assert(string.eq(d[0..16], "1970-01-01 00:00") == 1)
+    assert(datetime.format_iso(1766620800, p, 8) == -1)
+}
+
+@tag("std")
+test "wayland: stałe evdev KEY_*" {
+    assert(wayland.KEY_ESC == 1)
+    assert(wayland.KEY_ENTER == 28)
+    assert(wayland.KEY_SPACE == 57)
+    assert(wayland.KEY_F1 == 59)
+    assert(wayland.KEY_F10 == 68)
+    assert(wayland.KEY_F11 == 87)
+    assert(wayland.KEY_F12 == 88)
+    assert(wayland.KEY_UP == 103)
+    assert(wayland.KEY_DOWN == 108)
+    assert(wayland.KEY_DELETE == 111)
+}

@@ -699,3 +699,33 @@ test "queue: FIFO, pusty, przepełnienie, reset" {
     assert(w_pop(0) == 2000000)
     assert(w_clock(5, 100, 0) == 1000005)
 }
+
+@tag("core8")
+test "słowa: word_map / word_count / pack / unpack (E8025-friendly API)" {
+    blocks.reset_all()
+    # jedno wywołanie zamiast pętli po znakach + match na trójstanie
+    n = blocks.word_map("Hello, World!", blocks.MODE_SLUG, svc_cell.ptr, 32)
+    assert(n == 10)
+    assert(arena.rd8(svc_cell.ptr) == 104)          # 'h'
+    assert(arena.rd8(svc_cell.ptr + 9) == 100)      # 'd'
+    assert(blocks.word_map("Hello World", blocks.MODE_LOWER, svc_cell.ptr, 32) == 11)
+    assert(arena.rd8(svc_cell.ptr + 5) == 32)       # spacja zostaje
+    assert(blocks.word_map("Hello World", blocks.MODE_ROT13, svc_cell.ptr, 32) == 11)
+    assert(arena.rd8(svc_cell.ptr) == 85)           # 'U'
+    assert(blocks.word_map("a b\tc", blocks.MODE_NOSPACE, svc_cell.ptr, 32) == 3)
+    assert(arena.rd8(svc_cell.ptr + 2) == 99)       # 'c'
+    # liczenie bez zapisu i dwie jawne odmowy: za mały bufor i nieznany tryb
+    assert(blocks.word_count("Hello, World!", blocks.MODE_SLUG) == 10)
+    assert(blocks.word_map("Hello World", blocks.MODE_LOWER, svc_cell.ptr, 4) == -1)
+    assert(blocks.word_count("abc", 9) == -1)
+    # słowo jako liczba: round-trip i porównania
+    w = blocks.word_pack("Hello")
+    assert(w == 310939249775)
+    assert(blocks.word_unpack(w, svc_cell.ptr) == 5)
+    assert(arena.rd8(svc_cell.ptr) == 72)           # 'H'
+    assert(blocks.word_eq("abc", "abc") == 1)
+    assert(blocks.word_eq("abc", "abd") == 0)
+    assert(blocks.word_has("STRATA", 84) == 1)
+    assert(blocks.word_has("STRATA", 90) == 0)
+    assert(blocks.word_len("Ahoj") == 4)
+}

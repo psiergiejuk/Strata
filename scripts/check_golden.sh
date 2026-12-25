@@ -132,6 +132,11 @@ function file_limit(p) {
     # per-value Outcome tag and the @rate class carried by a variable, so "t = fast(v)?" then
     # "t |> slow" still raises E8020. File is 3050 lines.
     if (p == "compiler/src/30_symbols_expr.core") return 3060
+    # 1600 (było 1500): std/blocks.core to katalog bloków — 117 bloków plus pomocniki na `[]u8`
+    # (§16.5: word_map/word_count/word_pack/word_unpack/word_eq/word_has), które tymi blokami
+    # sterują. Wydzielenie ich do osobnego pliku wymagałoby albo zduplikowania logiki znaków,
+    # albo 65. modułu `std.*` + zmian w manifeście features. Plik ma 1550 linii.
+    if (p == "std/blocks.core") return 1600
     if (p == "tools/strata_pkg.core") return 2700
     return 1500
 }
