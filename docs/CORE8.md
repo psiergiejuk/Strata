@@ -1,7 +1,7 @@
 # Core 8 — Superblocks
 
-Status: **phase 1-3 implemented on branch `core8-superblocks`** (`block`, `@rate`, `|>`, Outcome
-tri-state, E8020/E8021/E8024). Phases 4-6 (`Ctx` threading, `app`, `policy`) are design only — see §10.
+Status: **phases 1-3 shipped in `v0.9.0` (`main`)** (`block`, `@rate`, `|>`, Outcome
+tri-state, E8020/E8021/E8024; 100 blocks in `std/blocks.core`, 14 pipelines in `examples/level8/`). Phases 4-6 (`Ctx` threading, `app`, `policy`) are design only — see §10.
 
 Two runnable companions:
 

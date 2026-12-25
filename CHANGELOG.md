@@ -56,6 +56,7 @@ round 8/9 Windows PE),Core 8 (Level 8: `block`, `@rate`, `|>`, `Outcome`) oraz d
   zakresu = 400, powyżej = 413; **hash w `login_pair` był kopią `hash_djb2`** → jeden `_djb2(n)`;
   a przykład zwracał wymyślone `503` na `Buffered` → trójstan `1000+d`/`2000+e`, żeby nie nazywać
   transportu kodem HTTP.
+- **README: Level 8 wreszcie w architekturze, nie tylko w jednym punkcie.** Nagłówek mówił `Core 0..7`, diagram warstw kończył się na `Core 7`, a tabela „Rules & Examples per Level” nie miała wiersza dla Core 8 — czyli 100 bloków i 14 pipeline'ów wisiały obok systemu, nie w nim. Teraz: `Core 0..8 strict onion` w bannerze, `stratac` jawnie `Core 8 → Core 5 → Core 0`, nowy wiersz `Core 8` w diagramie i w tabeli (14 przykładów + `std.blocks`), a wiersz „Core 8 Examples” w indeksie już był. Uczciwie: Level 8 **nie jest** warstwą `@core` — `strata-core-level` zna `0..7`, sprawdzenia `E8020`–`E8024` robi `stratac`; tak też jest napisane. `AGENTS.md`, `docs/ARCHITECTURE.md` i status w `docs/CORE8.md` (wciąż mówił „branch `core8-superblocks`”) poprawione.
 - **Testy:** `tests/std/test_blocks.core` 12 → **18 testów** (pięć nowych po jednym na grupę +
   test niezależnych liczników bramek). Suite: **101 plików, 304/304 testy**, coverage 82.2%,
   branches 67.1%, `Untested std modules (0)`.

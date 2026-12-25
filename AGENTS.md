@@ -1,6 +1,6 @@
 # STRATA — Agent Instructions
 
-You are working with **STRATA**, a layered native programming system (`Core 0..7` strict onion: `Core 5` ergonomic layer + `Core 4 → Core 3 → Core 2 → Core 1 → Core 0 → Linux ELF64 / Windows PE32+ / SUEF v1 Universal Binary`, zero `libc`, `.core` source files; `Core 6/7` compile via standalone `build/strata-c67` lowering `Core 7 → Core 6 → Core 5` + `strata-core-level` rules + `exp/core67/` benchmarks).
+You are working with **STRATA**, a layered native programming system (`Core 0..8` strict onion (pipelines above `Core 7`): `Core 5` ergonomic layer + `Core 4 → Core 3 → Core 2 → Core 1 → Core 0 → Linux ELF64 / Windows PE32+ / SUEF v1 Universal Binary`, zero `libc`, `.core` source files; `Core 6/7` compile via standalone `build/strata-c67` lowering `Core 7 → Core 6 → Core 5` + `strata-core-level` rules + `exp/core67/` benchmarks).
 
 ## Golden Rules (Read First)
 
@@ -11,7 +11,7 @@ You are working with **STRATA**, a layered native programming system (`Core 0..7
 
 ## Key Documentation & Verified Examples
 
-- Core 0–7 strict onion levels & enforcer (`strata-core-level`, `@core(N)`, `E6000`–`E6010`/`E6900`): [docs/CORE_LEVELS.md](docs/CORE_LEVELS.md) · [docs/CORE6_CORE7.md](docs/CORE6_CORE7.md) · [docs/CORE_LEVELS_REVIEW.md](docs/CORE_LEVELS_REVIEW.md)
+- Core 0–8 levels: `Core 0–7` strict onion + enforcer, `Core 8` pipelines (`block`/`@rate`/`|>`, `E8020`–`E8024`, checked and lowered by `stratac`) (`strata-core-level`, `@core(N)`, `E6000`–`E6010`/`E6900`): [docs/CORE_LEVELS.md](docs/CORE_LEVELS.md) · [docs/CORE6_CORE7.md](docs/CORE6_CORE7.md) · [docs/CORE_LEVELS_REVIEW.md](docs/CORE_LEVELS_REVIEW.md)
 - Package Manager & Alwaysdata-ready static registry (`.spkg`, SemVer 2.0.0, transitive deps, HMAC-SHA256 signing): [docs/PACKAGES.md](docs/PACKAGES.md)
 - Architectural & memory contract: [docs/CORE2_CONTRACT.md](docs/CORE2_CONTRACT.md)
 - Core 4 & Core 5 guide (vs Python, Java & Rust): [docs/CORE4_CORE5.md](docs/CORE4_CORE5.md)
