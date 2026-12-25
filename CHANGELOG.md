@@ -42,6 +42,264 @@
   the G5 ratchet (2850 lines) by folding the per-builtin guards into `win_reject_syscall_builtin()`.
 
 ## Honest ARM64, a real Windows panic, fence-free containers (`round 8`)
+
+## Core 8: przegląd kodu — pięć błędów kompilatora, trzy w bibliotece
+
+Wszystko poniżej to **odtworzone przypadki**, nie opinie: każdy punkt ma program, który przed
+poprawką dawał złe zachowanie, a po poprawce jest asercją w `tests/core8/test_superblocks.core`
+albo w grupie `[28/29]` `scripts/test.sh`.
+
+- **Nested `match` w drugim/trzecim ramieniu kasował resztę ramienia (P0).** `mends.patch_pos[end_n]`
+  było liczone od zera w każdym `parse_match_stmt`, więc wewnętrzny `match` nadpisywał slot skoku
+  zewnętrznego ramienia i instrukcje po nim znikały. Teraz sloty to stos `g_mend_top` (to samo dla
+  matchy nie-`Outcome`). Test: `regresja: nested match w ramieniu nie zjada reszty ramienia`.
+- **`match`, którego pierwsze ramię to `Buffered`/`Dropped`, nie był rozpoznawany jako match po
+  trójstanie (P0)** — leciał w ogólną ścieżkę i sycił `E2002 undefined function 'Ok'` oraz
+  `E2001 undeclared variable`. `is_res_match` sprawdza teraz sześć pierwszych tokenów.
+- **`g_last_call_fid` przeżywał arytmetykę.** `c8_pass(1) / 3 |> inc` emitowało test `rdx`, w którym
+  `idiv` zostawił resztę — potok losowo się zatrzymywał. Stan tagu zastąpiła para
+  `g_last_tagged` / `g_last_call_fid`, czyszczona przez `tag_clear()` w `parse_primary` i po każdym
+  operatorze dwuargumentowym.
+- **Konstruktor na początku potoku nie zatrzymywał łańcucha.** `Dropped(429) |> f` wołało `f(429)`
+  i zwracało `Ok(430)` — tag ginął. Konstruktory (`Ok`, `Some`, `Buffered`, `Dropped`, `Err`,
+  `None`) ustawiają teraz stan tagu.
+- **E8020 dziurawiło się przez zwykłą funkcję w środku łańcucha.** `7 |> wide(R100) |> mid |> sink(R1)`
+  przechodziło, bo `pipe_step` bezwarunkowo wpisywało `g_pipe_cls = cout`, a `mid` klasy nie ma.
+  Klasa jest teraz zachowywana (`if cout >= 0`), a przelot przez funkcję bez `@rate` gasi tylko tag.
+- **`|` bitowe dziedziczyło klasę z poprzedniej instrukcji** — `x = f(a)` zostawiało `g_pipe_cls`,
+  a `y = a | b |> f` dostawało fałszywe E8020. `g_pipe_cls` zeruje się na starcie instrukcji i po
+  każdym `|`.
+- **Nowe, przy okazji:** `fn f(...) -> Outcome/Result/Option` niesie tag tak samo jak blok, więc
+  `find(x) |> f` zatrzymuje się na `Err`. Reguła „co jest tagiem" jest teraz tabelą w CORE8 §3.2.1.
+- **`throttle_half` przepuszczał 3 z 4** (`tick % 4 <= 2` → kroki 0,1,2) i **dzielił licznik z
+  `rate_gate`**, więc dwie bramki przesuwały sobie fazę. Osobne liczniki, 2 z 4.
+- **`pair_left`/`pair_right`: `v == -1` wyglądało jak „pusto"** (zapis `v + 1`), para nigdy się nie
+  spotykała, a `blk_pair_depth` rósł w nieskończoność; powtórka tej samej strony też podnosiła
+  głębokość. Teraz osobna flaga obecności, klucz sprawdzany, głębokość liczona per klucz, 256
+  slotów i jawne `Dropped(204)` przy kolizji adresu zamiast cichego sklejenia. Ten sam błąd
+  `v & 63` + brak klucza naprawiony w `retry_once` i `dedup`.
+- **Piny i dokumentacja:** `docs/BLOCKS_REFERENCE.md` — usunięty pusty wiersz po separatorze tabeli
+  (rozpadał renderowanie), opis `throttle_half`/`pair_left` zgodny z kodem; `docs/CORE8.md` §3.2.1;
+  piny w `scripts/test.sh` i tutaj przeliczone na zmierzonym wyjściu: **101 plików, 299/299 testów**,
+  JSON `total:302 passed:299`, coverage **82.0–82.1%**, branches **67.0–67.1%**, ratchety G5 podniesione
+  świadomie (`30_symbols_expr.core` 3010→3090, `parse_primary` 1270→1290).
+
+
+## Core 8: `job.to(login)` — worked example of the block library
+
+- `examples/level8/login_flow.core` composes five `std.blocks` blocks into one `login` block and
+  wires it both ways: the target `jobs.to(login)` / `login.token.to(…)` / `login.denied.to(…)` shape
+  and today's `job |> login` + `match`. The two are shown side by side in the file header.
+- **The block body has no `match`**: `?` carries the tri-state, so
+  `v1 = blocks.require_pos(user)? … tok = blocks.hash_djb2(v4)?` propagates `Dropped` and `Buffered`
+  without a single explicit branch — the concrete difference between "a block made of blocks" and the
+  hand-woven match tree of §3.5.
+- Measured, 12 attempts `[3, 0, 7, 3, 12, -5, 3, 9, 7, 0, 15, 4]`, `budget` = 2:
+  `login ok=2 denied=10 codes=400:3,429:7 tokens 46504 46510`; the same stream behind `hold` gives
+  `wait=12 ok=0 denied=0`, i.e. `Buffered` parks while `Dropped` refuses.
+- `docs/BLOCKS_REFERENCE.md` gains a "Przykład: `job.to(login)`" section (both forms, per-block
+  effect table, measured output); `docs/CORE8.md` §16.1 points at it.
+
+## Core 8: starter block library, 50 blocks (`std/blocks.core`)
+
+- **`std.blocks` — 50 podstawowych bloków** `-> Outcome[i64]` z obowiązkowym `@rate(in:, out:)`,
+  podzielonych na siedem grup: kształt danych (8), walidacja (8), bramki tempa (6), agregacja (8),
+  algebra klas `@rate` (6), sploty diamentu (7), cyfry i kody (7). Plus `reset_all()` i
+  `set_budget(n)`. Zero alokacji, zero runtime'u — to zwykłe `block`-i, więc nic nowego w semantyce.
+- **`tests/std/test_blocks.core`** — 12 testów, trójstan kodowany w jednej liczbie
+  (`1_000_000 + v` / `2_000_000 + depth` / `3_000_000 + code`), bo `Outcome[i64]` nie może być
+  parametrem (E1001), tylko zwrotką. Suite: **102 pliki, 325/325 testów**, coverage 82.2%,
+  branches 67.4%, `Untested std modules (0)`.
+- **`docs/BLOCKS_REFERENCE.md`** — tabela wszystkich 50 bloków (klasa, wejścia, opis, kody odrzuceń).
+  `docs/STDLIB_REFERENCE.md` → 65 modułów / 32 302 linii, nowa sekcja §11. `README.md` — nowy wiersz
+  w „Explore STRATA". `docs/CORE8.md` §16 mapuje grupy na koncepcje i nazywa trzy konsekwencje:
+  biblioteka jest jedną instancją (stan w module, `reset_all`), `pair_*` pokazuje problem uczciwych
+  klas zamiast go rozwiązywać, a testy muszą kodować trójstan, bo `Outcome` nie jest typem parametru.
+- **Piny suite zaktualizowane** w `scripts/test.sh`: `102 files, 325/325`, JSON
+  `total:328 passed:325`, mutacje `unconfigured_files` 62 → 63.
+
+## Core 8, docs: what `takes` usage means (`examples/level8/takes_trace.core`)
+
+- Clarified the part the design text had left implicit: `orders.to(settle)` and
+  `payments.to(settle)` are **two call sites of one block**, not a single wiring point, and the block
+  cannot tell which signal called it — so the edge identifies the parameter, which is why the
+  hand-lowered form needs two thin wrappers (`take_order` / `take_payment`) around one `meet()`.
+- `takes_trace.core` prints one key through both paths:
+  `o7=Buffered(1) p7=Ok(24) o9=Buffered(1) -> expired(9)`.
+- Stated the point the example had obscured: **the block body contains none of the mailbox code**.
+  The key table, the `Buffered(depth)` answer and the expiry sweep are generated from `takes`;
+  `join_two.core` is that generated code written by hand, which is why it reads nothing like the
+  usage. `docs/CORE8.md` §15.0.
+
+## Core 8, design: a block that needs two signals (`takes`, `examples/level8/join_two.core`)
+
+- After `needs` (slots it calls, §14) comes `takes`: the **signals it waits for**, with the rule that a
+  block runs when all of them are available unless stated otherwise. Usage is one slot bound to two
+  signals (`orders.to(settle)`, `payments.to(settle)`) — whoever arrives second fires it. Verified
+  lowering, run and asserted: `join and settled=9 by_order=6 by_payment=3 expired=3 sum=162`.
+- **"Both available" is a keyed mailbox, not a counter** — `order 7` + `payment 9` is not a meeting —
+  and until the pair completes the block answers `Buffered(depth)`, which is the only "waiting"
+  mechanism Core 8 has. Delivery order does not matter: the pair completes from either side
+  (`by_order=6`, `by_payment=3`).
+- Rule variants recorded: AND (default), `any` (OR), `quorum n`, `latest` (optional input with the last
+  known value, the GUI case), and `within … on_expire`. **OR measured and warned against**:
+  `fired=12 sum=114`, i.e. 48 less money than the AND run's 162, with `ignored=9` pairs settled on one
+  side. Deadlines are a `sweep()` at the boundary (`expired=3`), never a timer in a block.
+- **The rate declaration becomes a lie:** splitting the join into two one-argument blocks sharing one
+  state table keeps every edge single-input, so `merge_class(R10, 2) = R100` never fires and both
+  blocks pass as `in: R10`. Whatever lives in state escapes the rate algebra — the same theme as §3.6
+  and §13.4, and the strongest argument for the `takes` keyword.
+- `docs/CORE8.md` §15 (keyed mailbox, rule table, OR measurement, honest-class problem, open items:
+  capacity/expiry, duplicate delivery, intra-key ordering, per-instance state).
+
+## Core 8, design: `needs` / `emits` declared inside the block (`examples/level8/block_io_decl.core`)
+
+- The Qt mechanism, moved to where it belongs: a block declares the **slots it requires** and the
+  **signals it emits when finished**, in the block header — not at the call site. Verified lowering,
+  hand-written and run: `needs` becomes extra parameters bound in declaration order, `emits` becomes
+  an enum in the **payload** (`return Ok(1000 + id)`), and the call site becomes a `match` on the
+  payload tag that invokes the slot bound to that variant.
+- **Two layers stay separate** (§13.2): `Buffered`/`Dropped` are transport and never appear in
+  `emits`, because a signal is a *finished* block handing over a value while `Buffered` means it is
+  not finished. Measured: `parsed=49 rejected=6 parked=5 stored=43 conflict=6 audited=49`.
+- **The gap this exposes:** a path that emits nothing. `buggy` declares `emits { done }` and returns
+  `Ok(0)` on half its exits; the compiler is silent and only a hand-written runtime guard catches it
+  (`missing=50` of 100). Proposed `E8030` (exactly one declared signal per path), `E8031` (declared
+  need never bound / undeclared call), `E8032` (binding class mismatch), `E8033` (emit of an
+  undeclared signal).
+- **`needs` is what closes the E8020 hole** measured earlier: a block parameter carries no class, so
+  block-to-block edges were unchecked. A declared need gives the check a left-hand side, makes the
+  body checkable in isolation, and makes a block polymorphic over its sinks — something a `|>` chain
+  cannot express.
+- Adopted a deliberate divergence from Qt: **`emit` is terminal** (one signal per exit path). That is
+  what makes E8030 tractable and makes the lowering a tail call — the sink runs after the emitting
+  frame is dead, so an N-block chain does not grow the stack.
+- `docs/CORE8.md` §14 (syntax, lowering, new checks, terminal-emit rationale, open points) and §12
+  question 10: confirm terminal emit before parser work starts.
+
+## Core 8, fix: a signal carries data, not a verdict (`examples/level8/signals_out.core`)
+
+- **Correction of the previous entry.** `signals.core` encoded business verdicts in the transport
+  state — `Dropped(400)` for a malformed document, `Dropped(409)` for a write conflict. That conflates
+  two layers: `out` is the *payload* (the `Req`, the `Doc`, the file contents), while `Ok` / `Buffered`
+  / `Dropped` is *transport* (accepted / not now / shed by a gate). The old example is kept, marked
+  as superseded, and only its qt-vs-short-circuit measurement still counts.
+- `signals_out.core` separates them: a domain rejection is a **successful delivery** (`parse` answers
+  transport `Ok`, puts `Err(400)` in the payload, the `.err` port emits `rejected(400)` as its own
+  signal); `store` emits `conflict(id)` from its own body and still returns `Ok`; a busy `store`
+  answers `Buffered(1)` (5 of 49) and is retried, not rejected; `Dropped` is now produced **only** by
+  a gate. Measured: `rejected=6 stored=43 conflict=6 busy=5`.
+- **New decision surfaced: retry must be per edge.** Retrying the whole `emit` duplicates deliveries
+  to slots that already accepted — `audit=49` per edge vs `audit=54` whole-emit, i.e. 5 duplicated
+  deliveries. A per-edge mailbox is what keeps a broadcast exactly-once per sink.
+- `.coalesce()` measured as the GUI counterpart of `.limit()`: a depth-1 mailbox drained once per
+  window over 49 arrivals gives `render=10 superseded=39` (newest wins) against `.limit(R10)`'s 4-of-49
+  (oldest win). Both are boundary blocks with asserted counters; neither is a scheduler.
+- `docs/CORE8.md` §13 rewritten around the layering (13.2), fan-out (13.3), per-edge retry (13.4),
+  `.limit` (13.5), `.coalesce` (13.6), blockers (13.7); §12 gains questions on whether the verdict
+  should live in `Outcome[Result[Doc, i64]]` or in named ports, and on where a retry state may live.
+
+## Core 8, design: Qt-style signals and slots, resolved statically (`examples/level8/signals.core`)
+
+- **Design review, not implementation:** no `class`, `signal`, `emit` or `.to()` exists. `signals.core`
+  is the proposal lowered by hand into today's syntax, so the lowering is verified rather than
+  asserted: `a.to(f)` is `a |> f`, `f.ok/f.err` are `match` arms, a `signal` is a block that calls
+  its sinks in declaration order, and `emit` is those calls (no registry, no callback table).
+- **Three ports, not two:** `Result<T,E>` gives `.ok`/`.err` and would delete `Buffered`, the only
+  backpressure mechanism. Signals need `.ok`/`.wait`/`.err`; an unconnected `.wait` must make
+  `emit` return `Buffered(depth)` upstream. Measured: 5 of 100 requests park (`wait=5`).
+- **Fan-out decision, measured on one stream** (`store` rejects 6 of 49): Qt semantics gives
+  `audit=49 shed=45`, short-circuit gives `audit=43 shed=39`. Recommended: **all slots always, in
+  declaration order, `emit` returns void** — three states make short-circuit ill-defined (a
+  `Buffered` from slot 1 would starve the rest), it couples unrelated sinks, and "and stop" is
+  already what a `|>` chain means.
+- **`.limit(R)` is a stateful gate, not a check.** Without it the edge is E8020 (verified);
+  with it the gate counts and sheds — `limit(R10)` forwards 4 of 49, `limit(R1)` forwards **0**.
+  It may only appear on an edge, must be an addressable block with asserted counters, and is the
+  one construct that cannot be erased into a direct call. GUI edges need the opposite gate,
+  `.coalesce()` (keep the newest = `Buffered(1)`), because shedding 99% of clicks is not acceptable.
+- `docs/CORE8.md` §13 records the lowering table, both measurements and the blockers: `Ctx`/struct
+  arguments are still `E2001`, `@rate(R1)` needs the `(in:, out:)` spelling, and `.to(port)` must be
+  a compile-time name because STRATA has no function values — which is also why wiring can never
+  come from data (§3.6). Two open questions added in §12.
+
+## Core 8, cont.: the diamond as data (`examples/level8/flow_graph.core`)
+
+- The §3.5 diamond encoded as **tables**, not syntax: `g_block` (which block per node), `g_a`/`g_b`
+  (where each input comes from), `g_in`/`g_out` (declared classes) plus one generic driver that
+  walks nodes in topological order, reads slots, dispatches on the block id and writes results back.
+  A fork is a repeated index (`g_a[2] == g_a[3] == 1`), a join is a second input column. Same
+  results as the hand-written diamond, and a chain runs through the same driver:
+  `graph ok=7 d1=422 buf=1 big=16 c_runs=4 d_runs=3 chain=3 nodes=3 rej=902`.
+- **Measured cost:** every edge now carries a plain `i64`, so *all* E8020 checks vanish (declaring
+  `E` as `in: R1` still passes `strata check`, while the chain spelling of the same mistake is
+  rejected). The rate rule survives only as a runtime function `cls_ok` that recomputes
+  `max(producer) + ceil(log10 k)` from hand-copied class columns — weaker in two ways: it only sees
+  executed paths, and it drifts if a `@rate` changes without the table. Fusion is also dead, since
+  `dispatch` on a runtime id is opaque.
+- `docs/CORE8.md` §3.6 records the split: syntax when the graph is known at build time and classes
+  matter, data when the graph is loaded — and notes that the data form only becomes safe after the
+  call-graph/flow-sensitive pass that also closes the §3.5 gap. A `fork`/`join` source-level sugar
+  (`A |> B |> fork { c: C, d: D } |> E`) is described as a fixed lowering to §3.5 and left
+  unimplemented.
+
+## Core 8, cont.: a fork-join DAG (`A -> B -> {C,D} -> E`)
+
+- `examples/level8/diamond.core` maps the diamond onto the implemented syntax: **one `match` per
+  fork plus a two-input join block** (`cv |> E(dv)`). `B` runs once and feeds both branches; the
+  branch order is the drop/buffer policy (measured `c_runs=4, d_runs=3` — the short-circuited
+  branch never runs); the join's input class must be `merge_class(R1, 2) = R10`.
+- Also shows the cheaper alternative: fusing `C` and `D` into one `CD` block collapses the diamond
+  into a chain with identical results.
+- **Documented gap, verified:** E8020 only knows the class of the immediately preceding call, so a
+  value stored in a variable loses its class and the join edge `cv |> E(dv)` is unchecked (the same
+  mistake written as a chain *is* caught). Flow-sensitive classes or a call-graph pass are the fix.
+- Two more keyword collisions found the hard way while writing the example: `fused` is reserved by
+  the Core 7 lowering pass (E7002) and `buf` is the buffer declaration keyword — neither may be used
+  as a plain variable name. Same family as `block`.
+
+## Core 8, cont.: blocks with more than one input (`a |> f(x, y)`)
+
+- **`|>` now accepts an explicit argument list** and binds the piped value to parameter 1:
+  `job |> parse_csv |> filter_rows(lo, hi)` is `filter_rows(job, lo, hi)`. The piped value is pushed
+  first, so the calling convention is unchanged; extra arguments are values (not streams), carry no
+  `@rate`, and therefore leave E8020 a per-edge integer comparison. Arity is enforced with E2004 in
+  both directions (`1 |> g` where `g(v, k)` wants two reports `expects 2 arguments, got 1`).
+  Cost: +581 B `stratac` (632 235 B total), G5 ratchet `30_symbols_expr.core` 2985 -> 3010.
+- `examples/level8/csv_pipeline.core` now filters through a three-input block
+  (`filter_rows(job, min_amt, max_amt)`), and `docs/CORE8.md` §3.4 lays out the four multi-input
+  shapes: value inputs, the phase-4 `ctx` input, lockstep pairing, and asynchronous merge — the last
+  one is a boundary *block* with `Buffered(depth)`, never a scheduler.
+- `tests/core8/test_superblocks.core` gained a multi-input test (8 tests total, suite 313/313).
+
+## Core 8 (superblocks): `block`, `@rate`, `|>` and the Outcome tri-state (branch `core8-superblocks`)
+
+- **`|>` is a call, not a runtime.** `a |> f |> g` lowers to `f(a)` then `g(…)` with the Outcome tag
+  propagated between stages: a non-zero tag in `rdx` short-circuits the whole chain and is returned
+  unchanged, so `Dropped(429)` and `Buffered(3)` stop a pipeline without a queue, an executor or an
+  allocation. New token `|>` (41) in `20_lexer.core`; the chain hook is in
+  `30_symbols_expr.core:parse_expr` + `pipe_step`.
+- **`Outcome<T> = Ok | Buffered | Dropped`** is the existing zero-cost `(rax, rdx)` fat return with a
+  three-way tag (0 / 1 / 2) — no new ABI, no new runtime type. `Buffered(x)` and `Dropped(x)`
+  constructors added next to `Ok`/`Err`; `?` already propagates any non-zero tag, which is exactly the
+  semantics Core 8 needs (a `Result` would have treated backpressure as failure).
+- **`match` grew `Buffered` / `Dropped` arms** (tag 1 / 2) and now patches up to `n` arm-end jumps
+  instead of two. `Err`/`None` stay **catch-alls** (`tag != 0`), so an `Ok`/`Err` match written before
+  Core 8 still sees `Buffered` and `Dropped` instead of silently falling through — this was a real
+  hazard of doing the change naively.
+- **`block name(...)` is `fn` plus a mandatory `@rate(in: C, out: C)`** with `C` in
+  `R1, R10, R100, R1K, R10K`; a block without it, or with an unknown class, is **E8024**. `block` is
+  only special in declaration position, so `block = "..."` (used in `tests/std/test_archive.core`)
+  still compiles as an ordinary identifier.
+- **E8020 is enforced, not annotated.** For every `a |> b` edge the declared classes are compared
+  (`R100 |> render_pdf(R1)` fails to build), matching what `docs/CORE8.md` promised. E8021 rejects
+  `|>` into a non-block and `a |> f(x)` (the piped value is implicit).
+- **Cost:** +6.5 KB `stratac` (budget 612 -> 616 KB, justified in `scripts/check_golden.sh`; existing
+  programs emit identical code because the syntax is opt-in), G5 ratchet `30_symbols_expr.core`
+  2850 -> 3030 lines, stage0 = stage1 = stage2 byte-identical. New: `tests/core8/test_superblocks.core`
+  (7 tests), `examples/level8/doc_pipeline_c8.core`, `docs/CORE8.md`, test group 28/29 with the
+  E8020/E8021/E8024 rejects.
+
 ## Honest ARM64, a real Windows panic, fence-free containers
 
 - **`linux-arm64` is now explicitly experimental and refuses what it cannot lower.** The AArch64 back-end is a

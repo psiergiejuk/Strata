@@ -1,0 +1,97 @@
+//! Ślad: co się dzieje, gdy blok potrzebuje dwóch sygnałów — krok po kroku, z wydrukiem.
+//!
+//! Ten sam mechanizm co `join_two.core`, ale bez liczenia sum i bez wariantów: dwie strony
+//! (order, payment), jeden blok, dwa miejsca wywołania, i wydruk każdego wywołania.
+//!
+//! Użycie (docelowo):
+//!     block settle(order: Req, payment: Payment) takes { order, payment } …
+//!     orders.to(settle)          # <- to jest wywołanie nr 1
+//!     payments.to(settle)        # <- to jest wywołanie nr 2
+//!
+//! Dziś te dwa `to()` to dwa zwykłe wywołania tego samego bloku. Blok nie wie, który sygnał go
+//! zawołał, więc dostaje to jawnym argumentem (`side`). Robi się jedno z dwóch:
+//!   * druga strona już czeka w tabeli  -> para pełna, zwraca Ok(kwota) = „odpal settled",
+//!   * nie czeka                         -> zwraca Buffered(1) = „zaparkuj, wróć później".
+//!
+//! Expected:
+//!   trace o7=Buffered(1) p7=Ok(24) o9=Buffered(1) -> expired(9)
+@core(5)
+
+var parked: i64
+var n_expired: i64
+table has_o[16] { v: i64 }
+table has_p[16] { v: i64 }
+table amt_o[16] { v: i64 }
+table amt_p[16] { v: i64 }
+
+// Jedno miejsce z całą logiką spotkania. Dwa `block`-i niżej tylko mówią, którą stroną jesteśmy.
+fn meet(k: i64, amt: i64, side: i64) -> Outcome[i64] {
+    if side == 0 { has_o.v[k] = 1; amt_o.v[k] = amt }
+    else { has_p.v[k] = 1; amt_p.v[k] = amt }
+
+    if has_o.v[k] == 1 and has_p.v[k] == 1 {
+        total = amt_o.v[k] + amt_p.v[k]
+        has_o.v[k] = 0
+        has_p.v[k] = 0
+        parked = parked - 1
+        return Ok(total)                       // obie strony są -> settled(total)
+    }
+    parked = parked + 1
+    return Buffered(parked)                    // jedna strona -> czekam, nic nie leci dalej
+}
+
+@rate(in: R10, out: R1)
+block take_order(id: i64, amt: i64) -> Outcome[i64] {
+    return meet(id, amt, 0)
+}
+
+@rate(in: R10, out: R1)
+block take_payment(id: i64, amt: i64) -> Outcome[i64] {
+    return meet(id, amt, 1)
+}
+
+fn main() -> i64 {
+    parked = 0
+    n_expired = 0
+    k = 0
+    loop k < 16 {
+        has_o.v[k] = 0
+        has_p.v[k] = 0
+        k = k + 1
+    }
+
+    # klucz 7: order (8) przychodzi pierwszy, payment (16) domyka
+    r1 = 7 |> take_order(8)
+    match r1 {
+        Ok(v) { print("o7=Ok({v})") }
+        Buffered(d) { print("o7=Buffered({d})") }
+        Dropped(e) { print("o7=Dropped({e})") }
+    }
+    r2 = 7 |> take_payment(16)
+    match r2 {
+        Ok(v) { print("p7=Ok({v})") }
+        Buffered(d) { print("p7=Buffered({d})") }
+        Dropped(e) { print("p7=Dropped({e})") }
+    }
+
+    # klucz 9: przychodzi tylko order, payment nigdy -> para nie istnieje
+    r3 = 9 |> take_order(4)
+    match r3 {
+        Ok(v) { print("o9=Ok({v})") }
+        Buffered(d) { print("o9=Buffered({d})") }
+        Dropped(e) { print("o9=Dropped({e})") }
+    }
+
+    # granica okna: niedomknięte pary wygasają (tu nie ma timera w bloku)
+    if has_o.v[9] == 1 and has_p.v[9] == 0 {
+        n_expired = n_expired + 1
+        has_o.v[9] = 0
+        parked = parked - 1
+        print("-> expired(9)")
+    }
+    if n_expired != 1 { return 2 }
+    if parked != 0 { return 3 }
+    return 0
+}
+
+exit(main())

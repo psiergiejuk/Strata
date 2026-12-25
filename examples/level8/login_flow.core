@@ -1,0 +1,150 @@
+//! `job.to(login)` — logowanie złożone z bloków biblioteki `std.blocks`.
+//!
+//! Docelowy zapis (docs/CORE8.md §14-15), jeden blok, pięć potrzeb, dwa wyjścia:
+//!
+//!     @rate(in: R100, out: R1)
+//!     block login(user: User)
+//!         needs { require_pos, rate_gate, dedup, budget, hash_djb2 }
+//!         emits { token(Token), denied(code) }
+//!     { … }
+//!
+//!     jobs.to(login)                  # <- to jest wywołanie
+//!     login.token.to(session.open)
+//!     login.denied.to(audit.reject)
+//!
+//! Zapis, który działa dziś, to dokładnie to samo: `job |> login` plus `match` na trójstanie.
+//! Ciało `login` składa pięć bloków biblioteki przez `?`, więc propagacja `Dropped`/`Buffered`
+//! nie wymaga ani jednego `match` w środku.
+//!
+//! Przebieg: 12 prób logowania, użytkownicy [3, 0, 7, 3, 12, -5, 3, 9, 7, 0, 15, 4].
+//!   * `require_pos` odrzuca 0, 0, -5          -> 3× 400
+//!   * `rate_gate(3)` przepuszcza 1 na 3 próby -> 6× 429 (hamulec brute-force)
+//!   * `dedup` — ocalali [3, 9, 4] są różni    -> 0 odrzuceń
+//!   * `budget` (zapas 2)                      -> 1× 429
+//!   * `hash_djb2` daje tokeny 46504 i 46510
+//! Druga część: te same próby za blokiem `hold` — `Buffered` parkuje próbę, nie odrzuca.
+//!
+//! Expected:
+//!   login ok=2 denied=10 codes=400:3,429:7 tokens 46504 46510
+//!   login parked wait=12 ok=0 denied=0
+import std.blocks
+@core(5)
+
+var n_ok: i64
+var n_denied: i64
+var n_400: i64
+var n_429: i64
+var n_wait: i64
+var tok_a: i64
+var tok_b: i64
+var tok_i: i64
+
+// ---------------------------------------------------------------------------
+// Blok z bloków: pięć ogniw biblioteki, zero `match` w środku (propagacja `?`)
+// ---------------------------------------------------------------------------
+@rate(in: R100, out: R1)
+block login(user: i64) -> Outcome[i64] {
+    v1 = blocks.require_pos(user)?       # .needs: require_pos
+    v2 = blocks.rate_gate(v1, 3)?        # .needs: rate_gate — 1 na 3 próby
+    v3 = blocks.dedup(v2)?               # .needs: dedup
+    v4 = blocks.budget(v3)?              # .needs: budget
+    tok = blocks.hash_djb2(v4)?          # .needs: hash_djb2
+    if tok_i == 0 { tok_a = tok } else { tok_b = tok }
+    tok_i = tok_i + 1
+    return Ok(tok)                       # .emits: token(Token)
+}
+
+// Blok z bloków, wariant „poczekalnia": `hold` zawsze odpowiada Buffered(1).
+@rate(in: R100, out: R1)
+block login_queued(user: i64) -> Outcome[i64] {
+    gate = blocks.hold(user)?            # Buffered -> `?` zwraca je w górę
+    v1 = blocks.require_pos(gate)?
+    return Ok(v1)
+}
+
+// ---------------------------------------------------------------------------
+// Okablowanie: `jobs.to(login)` + `login.token.to(...)` / `login.denied.to(...)`
+// ---------------------------------------------------------------------------
+fn auth_job(job: i64) -> i64 {
+    r = job |> login
+    match r {
+        Ok(token) {
+            n_ok = n_ok + 1
+            return token                 # login.token -> session.open
+        }
+        Buffered(d) {
+            n_wait = n_wait + 1          # login.wait  -> retry_pool
+            return 0
+        }
+        Dropped(code) {
+            n_denied = n_denied + 1      # login.denied -> audit.reject
+            if code == 400 { n_400 = n_400 + 1 }
+            if code == 429 { n_429 = n_429 + 1 }
+            return 0
+        }
+    }
+}
+
+fn auth_job_queued(job: i64) -> i64 {
+    r = job |> login_queued
+    match r {
+        Ok(v) { return v }
+        Buffered(d) { n_wait = n_wait + 1; return 0 }
+        Dropped(e) { n_denied = n_denied + 1; return 0 }
+    }
+}
+
+fn reset() {
+    n_ok = 0
+    n_denied = 0
+    n_400 = 0
+    n_429 = 0
+    n_wait = 0
+    tok_a = 0
+    tok_b = 0
+    tok_i = 0
+    blocks.reset_all()
+}
+
+fn user_at(i: i64) -> i64 {
+    if i == 0 { return 3 }
+    if i == 1 { return 0 }
+    if i == 2 { return 7 }
+    if i == 3 { return 3 }
+    if i == 4 { return 12 }
+    if i == 5 { return 0 - 5 }
+    if i == 6 { return 3 }
+    if i == 7 { return 9 }
+    if i == 8 { return 7 }
+    if i == 9 { return 0 }
+    if i == 10 { return 15 }
+    return 4
+}
+
+fn main() -> i64 {
+    reset()
+    blocks.set_budget(2)
+    i = 0
+    loop i < 12 {
+        u = user_at(i)
+        auth_job(u)
+        i = i + 1
+    }
+    print("login ok={n_ok} denied={n_denied} codes=400:{n_400},429:{n_429} tokens {tok_a} {tok_b}")
+    if n_ok != 2 or n_denied != 10 { return 2 }
+    if n_400 != 3 or n_429 != 7 { return 3 }
+    if tok_a != 46504 or tok_b != 46510 { return 4 }
+
+    reset()
+    i = 0
+    loop i < 12 {
+        u = user_at(i)
+        auth_job_queued(u)
+        i = i + 1
+    }
+    print("login parked wait={n_wait} ok={n_ok} denied={n_denied}")
+    if n_wait != 12 or n_ok != 0 or n_denied != 0 { return 5 }
+    return 0
+}
+
+exit(main())

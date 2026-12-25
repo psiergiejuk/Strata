@@ -1,0 +1,214 @@
+//! Graf jako **dane**, nie jako składnia: ten sam diament co `diamond.core`, ale zapisany
+//! w tabelach („coś jak JSON") i uruchamiany jednym generycznym driverem.
+//!
+//!     A --> B --+--> C --+
+//!               |        +--> E
+//!               +--> D --+
+//!
+//! Kształt grafu to trzy kolumny: `g_block` (jaki blok), `g_a`/`g_b` (skąd wartość).
+//! Rozwidlenie to **powtórzony indeks**: `g_a[2] == g_a[3] == 1`, czyli C i D czytają
+//! slot B — dlatego B wykonuje się raz. Join to węzeł z dwoma wejściami (`g_b[4] = 3`).
+//!
+//! Co to daje: jeden driver obsługuje **dowolny** DAG (diament, łańcuch, cokolwiek), a graf
+//! można wczytać z pliku, wygenerować albo podmienić bez rekompilacji.
+//! Co to kosztuje: **wszystkie** krawędzie idą przez slot typu `i64`, więc kompilator nie ma
+//! czego sprawdzać — E8020 znika. Zostaje sprawdzenie **runtime** (`cls_ok`), które odtwarza
+//! regułę `@rate` z liczb w tabeli. Te liczby są przepisane ręcznie z deklaracji bloków,
+//! więc mogą się rozjechać — dlatego runtime-check jest słabszy niż kompilatorowy, nie równy.
+//!
+//! Expected: graph ok=7 d1=422 buf=1 big=16 c_runs=4 d_runs=3 chain=3 nodes=3 rej=901
+@core(5)
+
+var c_runs: i64
+var d_runs: i64
+var taken: i64
+var g_n: i64
+
+// ---- bloki: bez zmian względem diamond.core ---------------------------------
+@rate(in: R1, out: R100)
+block A(req: i64) -> Outcome[i64] {
+    rows = req + 3
+    if rows > 8 { return Dropped(413) }
+    return Ok(rows)
+}
+
+@rate(in: R100, out: R100)
+block B(rows: i64) -> Outcome[i64] {
+    if rows == 0 { return Dropped(204) }
+    return Ok(rows)
+}
+
+@rate(in: R100, out: R1)
+block C(rows: i64) -> Outcome[i64] {
+    c_runs = c_runs + 1
+    if rows == 5 { return Buffered(1) }
+    return Ok(rows - 2)
+}
+
+@rate(in: R100, out: R1)
+block D(rows: i64) -> Outcome[i64] {
+    d_runs = d_runs + 1
+    if rows == 4 { return Dropped(422) }
+    return Ok(rows * 2)
+}
+
+@rate(in: R10, out: R1)
+block E(count: i64, sum: i64) -> Outcome[i64] {
+    if count <= 0 { return Dropped(204) }
+    return Ok(count + sum)
+}
+
+@rate(in: R100, out: R1)
+block Z(total: i64) -> Outcome[i64] {
+    return Ok(total)
+}
+
+// ---- „JSON": graf jako tabele ----------------------------------------------
+// Indeks = numer węzła. Węzeł `g_n` (za ostatnim) to wejście całego grafu.
+// Wartości klas: 0 = R1, 1 = R10, 2 = R100, 3 = R10K.
+table g_block[8] { v: i64 }
+table g_a[8] { v: i64 }
+table g_b[8] { v: i64 }
+table g_in[8] { v: i64 }
+table g_out[8] { v: i64 }
+table g_val[8] { v: i64 }
+
+// ---- dispatcher: id z danych -> blok ---------------------------------------
+fn dispatch(bid: i64, x: i64, y: i64) -> Outcome[i64] {
+    if bid == 0 { return x |> A }
+    if bid == 1 { return x |> B }
+    if bid == 2 { return x |> C }
+    if bid == 3 { return x |> D }
+    if bid == 4 { return x |> E(y) }
+    if bid == 5 { return x |> Z }
+    return Dropped(501)
+}
+
+// ---- E8020 przeniesione do runtime -----------------------------------------
+// need = najwolniejszy z producentów; k wejść => +ceil(log10 k), tu k=2 => +1.
+fn cls_ok(i: i64) -> i64 {
+    src = g_a.v[i]
+    need = g_out.v[src]
+    dst = g_b.v[i]
+    if dst >= 0 {
+        other = g_out.v[dst]
+        if other > need { need = other }
+        need = need + 1
+    }
+    if g_in.v[i] >= need { return 1 }
+    return 0
+}
+
+fn run_graph(req: i64) -> i64 {
+    taken = 0
+    g_val.v[g_n] = req
+    i = 0
+    loop i < g_n {
+        if cls_ok(i) == 0 { return 900 + i }        // krawędź niezgodna z @rate
+        x = g_val.v[g_a.v[i]]
+        y = 0
+        if g_b.v[i] >= 0 { y = g_val.v[g_b.v[i]] }
+        match dispatch(g_block.v[i], x, y) {
+            Ok(v) { g_val.v[i] = v }
+            Buffered(d) { return 200 + d }          // łańcuch staje, dalsze węzły nie startują
+            Dropped(e) { return 300 + e - 400 }
+        }
+        taken = taken + 1
+        i = i + 1
+    }
+    return 100 + g_val.v[g_n - 1]
+}
+
+// ---- loadery: to jest miejsce, w którym wchodziłby parser JSON-a ------------
+fn load_diamond() {
+    g_n = 5
+    g_block.v[0] = 0
+    g_block.v[1] = 1
+    g_block.v[2] = 2
+    g_block.v[3] = 3
+    g_block.v[4] = 4
+    g_a.v[0] = 5                    // A <- request (slot g_n)
+    g_a.v[1] = 0                    // B <- A
+    g_a.v[2] = 1                    // C <- B
+    g_a.v[3] = 1                    // D <- B   <- ten sam slot: to jest fork
+    g_a.v[4] = 2                    // E <- C
+    g_b.v[0] = -1
+    g_b.v[1] = -1
+    g_b.v[2] = -1
+    g_b.v[3] = -1
+    g_b.v[4] = 3                    // E <- D    <- drugie wejście: to jest join
+    g_in.v[0] = 0
+    g_in.v[1] = 2
+    g_in.v[2] = 2
+    g_in.v[3] = 2
+    g_in.v[4] = 1
+    g_out.v[0] = 2
+    g_out.v[1] = 2
+    g_out.v[2] = 0
+    g_out.v[3] = 0
+    g_out.v[4] = 0
+    g_out.v[5] = 0                  // request jest klasy R1
+}
+
+fn load_chain() {
+    g_n = 3
+    g_block.v[0] = 0
+    g_block.v[1] = 1
+    g_block.v[2] = 5
+    g_a.v[0] = 3
+    g_a.v[1] = 0
+    g_a.v[2] = 1
+    g_b.v[0] = -1
+    g_b.v[1] = -1
+    g_b.v[2] = -1
+    g_in.v[0] = 0
+    g_in.v[1] = 2
+    g_in.v[2] = 2
+    g_out.v[0] = 2
+    g_out.v[1] = 2
+    g_out.v[2] = 0
+    g_out.v[3] = 0
+}
+
+// Ten sam graf co load_chain, ale Z deklaruje `in: R1` — czyli krawędź B(R100) -> Z(R1).
+// Kompilator tego nie widzi (wartość idzie przez slot); runtime-check tak.
+fn load_bad() {
+    load_chain()
+    g_in.v[2] = 0
+}
+
+fn classify(r: i64) -> i64 {
+    if r >= 900 { return r }                    # odrzucone przez cls_ok
+    if r >= 300 { return r - 300 + 400 }        # Dropped: kod błędu
+    if r >= 200 { return r - 200 }              # Buffered: głębokość
+    return r - 100                              # Ok: wartość
+}
+
+fn main() -> i64 {
+    c_runs = 0
+    d_runs = 0
+
+    load_diamond()
+    ok_val = classify(run_graph(0))
+    d1 = classify(run_graph(1))
+    held = classify(run_graph(2))
+    big = classify(run_graph(3))
+    d_nodes = taken
+
+    load_chain()
+    ch = classify(run_graph(0))
+    c_nodes = taken
+
+    load_bad()
+    rej = run_graph(0)
+
+    print("graph ok={ok_val} d1={d1} buf={held} big={big} c_runs={c_runs} d_runs={d_runs} chain={ch} nodes={c_nodes} rej={rej}")
+    if ok_val != 7 or d1 != 422 or held != 1 or big != 16 { return 2 }
+    if c_runs != 4 or d_runs != 3 { return 3 }
+    if ch != 3 or c_nodes != 3 { return 4 }
+    if rej != 902 { return 5 }
+    _ = d_nodes
+    return 0
+}
+
+exit(main())

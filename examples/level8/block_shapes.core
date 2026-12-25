@@ -1,0 +1,75 @@
+//! The three shapes of a Core 8 block, and the three ways to use one.
+//!
+//!   1. stateless pass-through      validate_doc   R100 -> R100
+//!   2. reducer with module state   batcher        R100 -> R1   (Buffered = "accepted, not full yet")
+//!   3. boundary (clock/sink)       render         R1   -> R1   (Dropped(429) = refused, no queue)
+//!
+//! Use: chain (`a |> f |> g`), match over the tri-state at the boundary, or a plain call.
+//! Expected: docs=8 batches=2 held=6 refused=1
+@core(5)
+
+
+// --- stan modułu = stan bloku (właścicielem jest blok, nie żądanie) ---
+var pending: i64
+var cap: i64
+
+// 1) blok bezstanowy: walidacja, klasa wejścia = klasa wyjścia
+@rate(in: R100, out: R100)
+block validate_doc(doc: i64) -> Outcome[i64] {
+    if doc < 0 { return Dropped(400) }
+    if doc > 4096 { return Dropped(413) }
+    return Ok(doc)
+}
+
+// 2) blok stanowy: reduktor R100 -> R1 (zbiera 4 dokumenty w partię)
+@rate(in: R100, out: R1)
+block batcher(doc: i64) -> Outcome[i64] {
+    pending = pending + 1
+    if pending < cap { return Buffered(pending) }     // jeszcze niepełna partia
+    n = pending
+    pending = 0
+    return Ok(n)
+}
+
+// 3) blok-granica (sink): R1, dokłada zegar tylko tutaj
+@rate(in: R1, out: R1)
+block render(batch: i64) -> Outcome[i64] {
+    if batch > 64 { return Dropped(429) }
+    return Ok(batch)
+}
+
+fn main() -> i64 {
+    cap = 4
+    pending = 0
+    docs = 0
+    batches = 0
+    held = 0
+    refused = 0
+    i = 0
+    loop i < 9 {
+        size = 64
+        if i == 8 { size = 5000 }
+        // użycie: łańcuch; tagi Ok/Buffered/Dropped przerywają go same
+        r = size |> validate_doc |> batcher |> render
+        match r {
+            Ok(n) { batches = batches + 1; docs = docs + n }
+            Buffered(d) { held = held + 1 }
+            Dropped(e) { refused = refused + 1 }
+        }
+        i = i + 1
+    }
+    print("docs={docs} batches={batches} held={held} refused={refused}")
+    return 0
+}
+
+// blok jest zwykłą funkcją: woła się go też bez |> , a wtedy tag czytasz przez match
+fn call_directly() -> i64 {
+    r = render(4)
+    match r {
+        Ok(n) { return n }
+        Buffered(d) { return -d }
+        Dropped(e) { return -e }
+    }
+}
+
+exit(main())

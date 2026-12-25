@@ -1,0 +1,575 @@
+//! STRATA Standard Library: blocks (Core 8)
+//!
+//! 50 podstawowych bloków, z których składa się potok: kształt danych, walidacja, bramki tempa,
+//! agregacja, algebra klas `@rate`, sploty diamentu i drobna arytmetyka cyfr. Każdy blok to zwykła
+//! funkcja z `@rate(in:, out:)` i zwrotką `Outcome[i64]` — zero runtime'u, zero alokacji.
+//!
+//! Trójstan (docs/CORE8.md §13.2):
+//!   `Ok(v)`       — przyjąłem, wynik jest ważny
+//!   `Buffered(d)` — nie teraz, `d` = ile czeka (backpressure; tylko bramki i skrzynki)
+//!   `Dropped(e)`  — odrzucone; `e` = kod: 204 brak dopasowania, 400 złe wejście, 409 duplikat,
+//!                   413 za duże, 422 niepoprawny format, 429 przekroczone tempo
+//!
+//! `Dropped` to **nie** werdykt domenowy — bloki odrzucają to, czego nie obsługują, a nie oceniają
+//! danych (§13.2). Każdy stan trzymany w module zeruje `reset_all()`.
+//!
+//! Payload jest dziś `i64` (handle): bloki są `-> Outcome[i64]`, więc „dokument" to uchwyt do
+//! wiersza tabeli, nie struktura (§14.1).
+
+var blk_rate_tick: i64
+var blk_thr_tick: i64
+var blk_budget_used: i64
+var blk_budget_cap: i64
+var blk_acc_sum: i64
+var blk_acc_n: i64
+var blk_acc_min: i64
+var blk_acc_max: i64
+var blk_acc_min_set: i64
+var blk_acc_max_set: i64
+var blk_batch_pending: i64
+var blk_batch_sum: i64
+var blk_first_seen: i64
+var blk_pair_depth: i64
+
+# Klucz trzymamy obok znacznika: `v & 255` to adres, nie tożsamość — bez klucza dwa różne
+# wejścia o tym samym adresie udawałyby to samo zdarzenie.
+table blk_retry_seen[256] { v: i64 }
+table blk_retry_key[256] { v: i64 }
+table blk_dedup_seen[256] { v: i64 }
+table blk_dedup_key[256] { v: i64 }
+# Para: wartość trzymana bez przesunięcia (payload -1 jest poprawną wartością), plus flaga
+# obecności — inaczej `v + 1 == 0` dla v == -1 wyglądało jak „pusto".
+table blk_pair_lv[256] { v: i64 }
+table blk_pair_lk[256] { v: i64 }
+table blk_pair_lf[256] { v: i64 }
+table blk_pair_rv[256] { v: i64 }
+table blk_pair_rk[256] { v: i64 }
+table blk_pair_rf[256] { v: i64 }
+
+fn reset_all() -> i64 {
+    blk_rate_tick = 0
+    blk_thr_tick = 0
+    blk_budget_used = 0
+    blk_budget_cap = 0
+    blk_acc_sum = 0
+    blk_acc_n = 0
+    blk_acc_min = 0
+    blk_acc_max = 0
+    blk_acc_min_set = 0
+    blk_acc_max_set = 0
+    blk_batch_pending = 0
+    blk_batch_sum = 0
+    blk_first_seen = 0
+    blk_pair_depth = 0
+    i = 0
+    loop i < 256 {
+        blk_retry_seen.v[i] = 0
+        blk_retry_key.v[i] = 0
+        blk_dedup_seen.v[i] = 0
+        blk_dedup_key.v[i] = 0
+        blk_pair_lv.v[i] = 0
+        blk_pair_lk.v[i] = 0
+        blk_pair_lf.v[i] = 0
+        blk_pair_rv.v[i] = 0
+        blk_pair_rk.v[i] = 0
+        blk_pair_rf.v[i] = 0
+        i = i + 1
+    }
+    return 0
+}
+
+# set_budget — ustawia zapas dla `budget` i zeruje licznik zużycia
+fn set_budget(n: i64) -> i64 {
+    blk_budget_cap = n
+    blk_budget_used = 0
+    return 0
+}
+
+# ============================================================================
+# A. Kształt danych — przejście, obcięcie, znak
+# ============================================================================
+
+# pass — przepuszcza wartość nietkniętą (tożsamość, dno potoku i miejsce na breakpoint)
+@rate(in: R100, out: R100)
+block pass(v: i64) -> Outcome[i64] {
+    return Ok(v)
+}
+
+# reject — odrzuca wszystko z podanym kodem (jawny koniec potoku, świetne w testach)
+@rate(in: R1, out: R1)
+block reject(code: i64) -> Outcome[i64] {
+    return Dropped(code)
+}
+
+# clamp — obcina do [lo, hi]
+@rate(in: R100, out: R100)
+block clamp(v: i64, lo: i64, hi: i64) -> Outcome[i64] {
+    if v < lo { return Ok(lo) }
+    if v > hi { return Ok(hi) }
+    return Ok(v)
+}
+
+# abs_v — wartość bezwzględna
+@rate(in: R100, out: R100)
+block abs_v(v: i64) -> Outcome[i64] {
+    if v < 0 { return Ok(0 - v) }
+    return Ok(v)
+}
+
+# negate — zmiana znaku
+@rate(in: R100, out: R100)
+block negate(v: i64) -> Outcome[i64] {
+    return Ok(0 - v)
+}
+
+# scale2 — podwojenie (typowy „wzbogacenie", które nie zmienia rzędu wielkości)
+@rate(in: R100, out: R100)
+block scale2(v: i64) -> Outcome[i64] {
+    return Ok(v * 2)
+}
+
+# sign_of — -1 / 0 / 1
+@rate(in: R100, out: R100)
+block sign_of(v: i64) -> Outcome[i64] {
+    if v < 0 { return Ok(0 - 1) }
+    if v > 0 { return Ok(1) }
+    return Ok(0)
+}
+
+# floor_to_10 — zaokrągla w dół do dziesiątki
+@rate(in: R100, out: R100)
+block floor_to_10(v: i64) -> Outcome[i64] {
+    r = v % 10
+    if r < 0 { r = r + 10 }
+    return Ok(v - r)
+}
+
+# ============================================================================
+# B. Walidacja — odrzucenie z kodem, dopóki dane nie spełnią warunku
+# ============================================================================
+
+# require_pos — dodatnie, inaczej Dropped(400)
+@rate(in: R100, out: R100)
+block require_pos(v: i64) -> Outcome[i64] {
+    if v <= 0 { return Dropped(400) }
+    return Ok(v)
+}
+
+# require_nonzero — niezerowe, inaczej Dropped(204)
+@rate(in: R100, out: R100)
+block require_nonzero(v: i64) -> Outcome[i64] {
+    if v == 0 { return Dropped(204) }
+    return Ok(v)
+}
+
+# not_negative — nieujemne, inaczej Dropped(400)
+@rate(in: R100, out: R100)
+block not_negative(v: i64) -> Outcome[i64] {
+    if v < 0 { return Dropped(400) }
+    return Ok(v)
+}
+
+# max_val — nie większe niż n, inaczej Dropped(413)
+@rate(in: R100, out: R100)
+block max_val(v: i64, n: i64) -> Outcome[i64] {
+    if v > n { return Dropped(413) }
+    return Ok(v)
+}
+
+# in_range — w [lo, hi], inaczej Dropped(204)
+@rate(in: R100, out: R100)
+block in_range(v: i64, lo: i64, hi: i64) -> Outcome[i64] {
+    if v < lo or v > hi { return Dropped(204) }
+    return Ok(v)
+}
+
+# even_only — parzyste, inaczej Dropped(422)
+@rate(in: R100, out: R100)
+block even_only(v: i64) -> Outcome[i64] {
+    if v % 2 != 0 { return Dropped(422) }
+    return Ok(v)
+}
+
+# odd_only — nieparzyste, inaczej Dropped(422)
+@rate(in: R100, out: R100)
+block odd_only(v: i64) -> Outcome[i64] {
+    if v % 2 == 0 { return Dropped(422) }
+    return Ok(v)
+}
+
+# mod_k — reszta z dzielenia; k == 0 to Dropped(400), nie wyjątek
+@rate(in: R100, out: R100)
+block mod_k(v: i64, k: i64) -> Outcome[i64] {
+    if k == 0 { return Dropped(400) }
+    return Ok(v % k)
+}
+
+# ============================================================================
+# C. Bramki tempa — jedyne miejsce, w którym wolno zwrócić Buffered/Dropped(429)
+# ============================================================================
+
+# hold — zawsze Buffered(1): „nie teraz", bez odrzucania (zawieszenie potoku)
+@rate(in: R100, out: R1)
+block hold(v: i64) -> Outcome[i64] {
+    return Buffered(1)
+}
+
+# rate_gate — przepuszcza 1 na k wywołań, resztę odrzuca z 429 (odpowiednik .limit())
+@rate(in: R100, out: R1)
+block rate_gate(v: i64, k: i64) -> Outcome[i64] {
+    blk_rate_tick = blk_rate_tick + 1
+    if k <= 0 { return Dropped(400) }
+    if blk_rate_tick % k == 0 { return Ok(v) }
+    return Dropped(429)
+}
+
+# budget — puszcza dopóki zapas nie zejdzie do zera, potem Dropped(429)
+@rate(in: R100, out: R1)
+block budget(v: i64) -> Outcome[i64] {
+    if blk_budget_used >= blk_budget_cap { return Dropped(429) }
+    blk_budget_used = blk_budget_used + 1
+    return Ok(v)
+}
+
+# retry_once — pierwsze wejście Buffered(1), drugie z tym samym kluczem Ok(v)
+@rate(in: R100, out: R100)
+block retry_once(v: i64) -> Outcome[i64] {
+    slot = v & 255
+    if blk_retry_seen.v[slot] == 1 and blk_retry_key.v[slot] == v {
+        blk_retry_seen.v[slot] = 0
+        return Ok(v)
+    }
+    # Inny klucz o tym samym adresie to inna sprawa, nie powtórka tamtej.
+    blk_retry_seen.v[slot] = 1
+    blk_retry_key.v[slot] = v
+    return Buffered(1)
+}
+
+# throttle_half — 2 z każdych 4 wywołań, resztę Dropped(429) (okno kroczone, nie zegarowe)
+@rate(in: R100, out: R1)
+block throttle_half(v: i64) -> Outcome[i64] {
+    blk_thr_tick = blk_thr_tick + 1
+    m = blk_thr_tick % 4
+    # 2 z 4: kroki 1 i 2 przechodzą, 3 i 0 odpadają. `% 4 <= 2` przepuszczało 3 z 4 (0,1,2).
+    if m == 1 or m == 2 { return Ok(v) }
+    return Dropped(429)
+}
+
+# shed_gt — odrzuca 429 to, co większe niż n (zrzut nadmiaru, nie błąd danych)
+@rate(in: R100, out: R1)
+block shed_gt(v: i64, n: i64) -> Outcome[i64] {
+    if v > n { return Dropped(429) }
+    return Ok(v)
+}
+
+# ============================================================================
+# D. Agregacja — stan w module, wynik narastający
+# ============================================================================
+
+# acc_sum — suma narastająca
+@rate(in: R10K, out: R1)
+block acc_sum(v: i64) -> Outcome[i64] {
+    blk_acc_sum = blk_acc_sum + v
+    return Ok(blk_acc_sum)
+}
+
+# acc_count — liczba sztuk
+@rate(in: R10K, out: R1)
+block acc_count(v: i64) -> Outcome[i64] {
+    blk_acc_n = blk_acc_n + 1
+    return Ok(blk_acc_n)
+}
+
+# acc_min — minimum (pierwsza wartość ustawia próg)
+@rate(in: R10K, out: R1)
+block acc_min(v: i64) -> Outcome[i64] {
+    if blk_acc_min_set == 0 {
+        blk_acc_min = v
+        blk_acc_min_set = 1
+        return Ok(v)
+    }
+    if v < blk_acc_min { blk_acc_min = v }
+    return Ok(blk_acc_min)
+}
+
+# acc_max — maksimum (pierwsza wartość ustawia próg)
+@rate(in: R10K, out: R1)
+block acc_max(v: i64) -> Outcome[i64] {
+    if blk_acc_max_set == 0 {
+        blk_acc_max = v
+        blk_acc_max_set = 1
+        return Ok(v)
+    }
+    if v > blk_acc_max { blk_acc_max = v }
+    return Ok(blk_acc_max)
+}
+
+# acc_avg — średnia sum narastających podzielona przez k (k == 0 to Dropped(400))
+@rate(in: R10K, out: R1)
+block acc_avg(v: i64, k: i64) -> Outcome[i64] {
+    if k == 0 { return Dropped(400) }
+    blk_acc_sum = blk_acc_sum + v
+    return Ok(blk_acc_sum / k)
+}
+
+# batch — zbiera k sztuk: Buffered(n) do pełna, potem Ok(suma) i zerowanie (wzorzec granicy)
+@rate(in: R10K, out: R1)
+block batch(v: i64, k: i64) -> Outcome[i64] {
+    if k <= 0 { return Dropped(400) }
+    blk_batch_pending = blk_batch_pending + 1
+    blk_batch_sum = blk_batch_sum + v
+    if blk_batch_pending < k { return Buffered(blk_batch_pending) }
+    done = blk_batch_sum
+    blk_batch_pending = 0
+    blk_batch_sum = 0
+    return Ok(done)
+}
+
+# first_only — przepuszcza pierwszy element, kolejne Dropped(409)
+@rate(in: R10K, out: R1)
+block first_only(v: i64) -> Outcome[i64] {
+    if blk_first_seen == 1 { return Dropped(409) }
+    blk_first_seen = 1
+    return Ok(v)
+}
+
+# dedup — klucz już widziany to Dropped(409); klucz = v & 63
+@rate(in: R10K, out: R1)
+block dedup(v: i64) -> Outcome[i64] {
+    slot = v & 255
+    if blk_dedup_seen.v[slot] == 1 and blk_dedup_key.v[slot] == v { return Dropped(409) }
+    blk_dedup_seen.v[slot] = 1
+    blk_dedup_key.v[slot] = v
+    return Ok(v)
+}
+
+# ============================================================================
+# E. Algebra klas @rate — te same reguły, których pilnuje E8020 (docs §5)
+# ============================================================================
+
+# class_for_hz — najmniejsza klasa mieszcząca podaną częstotliwość (R1=1 … R10K=10000)
+@rate(in: R1, out: R1)
+block class_for_hz(hz: i64) -> Outcome[i64] {
+    if hz <= 1 { return Ok(0) }
+    if hz <= 10 { return Ok(1) }
+    if hz <= 100 { return Ok(2) }
+    if hz <= 1000 { return Ok(3) }
+    return Ok(4)
+}
+
+# merge_class — k strumieni klasy r potrzebuje r + ceil(log10 k), najwyżej R10K (§5.2)
+@rate(in: R1, out: R1)
+block merge_class(r: i64, k: i64) -> Outcome[i64] {
+    c = r
+    n = k
+    loop n > 1 {
+        c = c + 1
+        n = (n + 9) / 10
+    }
+    if c > 4 { return Ok(4) }
+    return Ok(c)
+}
+
+# wire_ok — czy krawędź producer.out <= consumer.in przechodzi E8020 (1 = tak)
+@rate(in: R1, out: R1)
+block wire_ok(producer_out: i64, consumer_in: i64) -> Outcome[i64] {
+    if producer_out <= consumer_in { return Ok(1) }
+    return Ok(0)
+}
+
+# class_ns — budżet nanosekund na operację dla klasy (R1 = 1 s, R10K = 100 us)
+@rate(in: R1, out: R1)
+block class_ns(c: i64) -> Outcome[i64] {
+    if c < 0 { return Dropped(400) }
+    if c > 4 { return Ok(100000) }
+    n = 1000000000
+    i = 0
+    loop i < c {
+        n = n / 10
+        i = i + 1
+    }
+    return Ok(n)
+}
+
+# fanin_ok — czy k źródeł klasy r mieści się w zadeklarowanym wejściu konsumenta
+@rate(in: R1, out: R1)
+block fanin_ok(r: i64, k: i64, consumer_in: i64) -> Outcome[i64] {
+    c = r
+    n = k
+    loop n > 1 {
+        c = c + 1
+        n = (n + 9) / 10
+    }
+    if c > 4 { c = 4 }
+    if c <= consumer_in { return Ok(1) }
+    return Ok(0)
+}
+
+# clamp_class — przycina numer klasy do 0..4
+@rate(in: R1, out: R1)
+block clamp_class(c: i64) -> Outcome[i64] {
+    if c < 0 { return Ok(0) }
+    if c > 4 { return Ok(4) }
+    return Ok(c)
+}
+
+# ============================================================================
+# F. Diament — sploty i rozgałęzienia (§3.5)
+# ============================================================================
+
+# join_sum — join dwuwejściowy: a + b (§3.5, klasa merge_class(R1, 2) = R10)
+@rate(in: R10, out: R1)
+block join_sum(a: i64, b: i64) -> Outcome[i64] {
+    return Ok(a + b)
+}
+
+# join_max — join dwuwejściowy: max(a, b)
+@rate(in: R10, out: R1)
+block join_max(a: i64, b: i64) -> Outcome[i64] {
+    if a > b { return Ok(a) }
+    return Ok(b)
+}
+
+# join_ratio — join dwuwejściowy: a * 100 / b, b == 0 to Dropped(204)
+@rate(in: R10, out: R1)
+block join_ratio(a: i64, b: i64) -> Outcome[i64] {
+    if b == 0 { return Dropped(204) }
+    return Ok(a * 100 / b)
+}
+
+# tee_l — lewa noga rozgałęzienia: przepuszcza wartość (fan-out robi okablowanie)
+@rate(in: R1, out: R1)
+block tee_l(v: i64) -> Outcome[i64] {
+    return Ok(v)
+}
+
+# tee_r — prawa noga rozgałęzienia: przepuszcza **tę samą** wartość
+@rate(in: R1, out: R1)
+block tee_r(v: i64) -> Outcome[i64] {
+    return Ok(v)
+}
+
+# pair_left — lewa strona spotkania dwóch sygnałów: czeka Buffered, aż przyjdzie prawa
+@rate(in: R1, out: R1)
+block pair_left(v: i64) -> Outcome[i64] {
+    slot = v & 255
+    # Ta sama lewa strona czeka już na ten klucz: nadpisujemy wartość, głębokość się nie zmienia.
+    if blk_pair_lf.v[slot] == 1 and blk_pair_lk.v[slot] == v {
+        blk_pair_lv.v[slot] = v
+        return Buffered(blk_pair_depth)
+    }
+    if blk_pair_rf.v[slot] == 1 {
+        if blk_pair_rk.v[slot] == v {
+            total = v + blk_pair_rv.v[slot]
+            blk_pair_rf.v[slot] = 0
+            blk_pair_depth = blk_pair_depth - 1
+            return Ok(total)
+        }
+        # Prawa strona czeka na inny klucz o tym samym adresie — nie sklejamy ich po cichu.
+        return Dropped(204)
+    }
+    if blk_pair_lf.v[slot] == 0 { blk_pair_depth = blk_pair_depth + 1 }
+    blk_pair_lf.v[slot] = 1
+    blk_pair_lk.v[slot] = v
+    blk_pair_lv.v[slot] = v
+    return Buffered(blk_pair_depth)
+}
+
+# pair_right — prawa strona spotkania: kto przyjdzie drugi, ten odblokowuje parę
+@rate(in: R1, out: R1)
+block pair_right(v: i64) -> Outcome[i64] {
+    slot = v & 255
+    if blk_pair_rf.v[slot] == 1 and blk_pair_rk.v[slot] == v {
+        blk_pair_rv.v[slot] = v
+        return Buffered(blk_pair_depth)
+    }
+    if blk_pair_lf.v[slot] == 1 {
+        if blk_pair_lk.v[slot] == v {
+            total = blk_pair_lv.v[slot] + v
+            blk_pair_lf.v[slot] = 0
+            blk_pair_depth = blk_pair_depth - 1
+            return Ok(total)
+        }
+        return Dropped(204)
+    }
+    if blk_pair_rf.v[slot] == 0 { blk_pair_depth = blk_pair_depth + 1 }
+    blk_pair_rf.v[slot] = 1
+    blk_pair_rk.v[slot] = v
+    blk_pair_rv.v[slot] = v
+    return Buffered(blk_pair_depth)
+}
+
+# ============================================================================
+# G. Cyfry i kody — drobna arytmetyka bez łańcuchów (payload to i64)
+# ============================================================================
+
+# digits_sum — suma cyfr dziesiętnych (znak ignorowany)
+@rate(in: R100, out: R100)
+block digits_sum(v: i64) -> Outcome[i64] {
+    n = v
+    if n < 0 { n = 0 - n }
+    s = 0
+    loop n > 0 {
+        s = s + n % 10
+        n = n / 10
+    }
+    return Ok(s)
+}
+
+# digits_count — liczba cyfr dziesiętnych (0 ma jedną)
+@rate(in: R100, out: R100)
+block digits_count(v: i64) -> Outcome[i64] {
+    n = v
+    if n < 0 { n = 0 - n }
+    c = 1
+    loop n >= 10 {
+        c = c + 1
+        n = n / 10
+    }
+    return Ok(c)
+}
+
+# ascii_upper — mała litera na wielką, reszta bez zmian
+@rate(in: R100, out: R100)
+block ascii_upper(c: i64) -> Outcome[i64] {
+    if c >= 97 and c <= 122 { return Ok(c - 32) }
+    return Ok(c)
+}
+
+# hex_nibble — 0..15 na kod ASCII cyfry szesnastkowej, poza zakresem Dropped(422)
+@rate(in: R100, out: R100)
+block hex_nibble(n: i64) -> Outcome[i64] {
+    if n < 0 or n > 15 { return Dropped(422) }
+    if n < 10 { return Ok(48 + n) }
+    return Ok(87 + n)
+}
+
+# hex_digit — kod ASCII cyfry szesnastkowej na wartość 0..15, inaczej Dropped(422)
+@rate(in: R100, out: R100)
+block hex_digit(c: i64) -> Outcome[i64] {
+    if c >= 48 and c <= 57 { return Ok(c - 48) }
+    if c >= 97 and c <= 102 { return Ok(c - 87) }
+    if c >= 65 and c <= 70 { return Ok(c - 55) }
+    return Dropped(422)
+}
+
+# is_digit — cyfra ASCII czy nie; nie-cyfra to Dropped(422), nie „fałsz"
+@rate(in: R100, out: R100)
+block is_digit(c: i64) -> Outcome[i64] {
+    if c >= 48 and c <= 57 { return Ok(c - 48) }
+    return Dropped(422)
+}
+
+# hash_djb2 — djb2 po cyfrach dziesiętnych, przycięty do 16 bitów
+@rate(in: R100, out: R100)
+block hash_djb2(v: i64) -> Outcome[i64] {
+    n = v
+    if n < 0 { n = 0 - n }
+    h = 5381
+    if n == 0 { h = (h * 33) & 65535 }
+    loop n > 0 {
+        h = (h * 33 + n % 10) & 65535
+        n = n / 10
+    }
+    return Ok(h)
+}

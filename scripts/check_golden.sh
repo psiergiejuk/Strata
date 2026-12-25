@@ -127,14 +127,17 @@ awk '
 function file_limit(p) {
     if (p == "tools/strata_cli.core") return 4800
     if (p == "compiler/src/40_stmt_fn.core") return 4620
-    if (p == "compiler/src/30_symbols_expr.core") return 2850
+    # 3030: Core 8 `|>` lowering lives here (rate_class + pipe_step + the parse_expr chain hook),
+    # plus tag_clear()/g_last_tagged and the per-operator tag resets (file is 3003 lines).
+    if (p == "compiler/src/30_symbols_expr.core") return 3030
     if (p == "tools/strata_pkg.core") return 2700
     if (p == "compiler/src/60_repl.core") return 1520
     return 1500
 }
 function fn_limit(name) {
     if (name == "try_emit_simd_intrinsic") return 1465
-    if (name == "parse_primary") return 1270
+    # 1290: the Core 8 tag-state transitions (tag_clear() + the six tag constructors) live here.
+    if (name == "parse_primary") return 1290
     if (name == "parse_stmt") return 1190
     return 320
 }
@@ -238,14 +241,18 @@ check_max_kb() {
 # `expect` panic path, honest `win_unsupported()` rejects (file I/O + syscall builtins that
 # would otherwise emit a Linux `syscall` into a PE) and the PE32+ `.reloc` section that makes
 # DYNAMIC_BASE/HIGH_ENTROPY_VA effective. Kept tight on purpose: bump only with a justification.
-check_max_kb "$ROOT/build/stratac" 612
+# Core 8 (superblocks) on top of 612 KB: the `|>` chain lowering + implicit Outcome-tag
+# propagation, `@rate` parsing with the E8020/E8021/E8024 checks, the Buffered/Dropped
+# constructors, the tri-state `match` arms, the review fixes (mend stack, tag state machine,
+# `fns.ret_tagged`) and `std.blocks`. Measured 630 654 B = 616 KB. Kept tight on purpose.
+check_max_kb "$ROOT/build/stratac" 616
 check_max_kb "$ROOT/build/strata" 320
 check_max_kb "$ROOT/build/strata-pkg" 300
 if [ -f "$ROOT/docs/assets/logo.png" ]; then
     check_max_kb "$ROOT/docs/assets/logo.png" 150
 fi
 if [ "$FAIL" -eq 0 ]; then
-    pass "G7: binary and asset size budgets respected (stratac<=612K, strata<=320K, strata-pkg<=300K, logo<=150K)"
+    pass "G7: binary and asset size budgets respected (stratac<=616K, strata<=320K, strata-pkg<=300K, logo<=150K)"
 fi
 
 # ---------------------------------------------------------------------------
