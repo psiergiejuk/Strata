@@ -1,6 +1,6 @@
 # STRATA Standard Library Reference (64 Modules)
 
-Complete reference for all **65** `std.*` modules (`65/65` pass `strata core-level --check-imports` with zero `E6010` / `E6900`). Every module is opt-in and **tree-shaken to 0 bytes** when unused. Zero `extern "C"`, zero `malloc()`, zero `free()` (enforced by Golden Rule G4).
+Complete reference for all **66** `std.*` modules (`66/66` pass `strata core-level --check-imports` with zero `E6010` / `E6900`). Every module is opt-in and **tree-shaken to 0 bytes** when unused. Zero `extern "C"`, zero `malloc()`, zero `free()` (enforced by Golden Rule G4).
 
 Import syntax: `import std.<name>` — called via `<name>.<fn>(...)`.
 
@@ -16,7 +16,7 @@ Import syntax: `import std.<name>` — called via `<name>.<fn>(...)`.
 | **Concurrency & IPC** | `atomic`, `sync`, `channel`, `ipc` |
 | **Networking** | `net` (v2), `http` |
 | **Crypto, Integrity & Packages** | `crypto`, `sha256`, `spkg`, `uuid`, `rand`, `bits` |
-| **Graphics, Media, GUI & Compute** | `gfx`, `wayland`, `ui`, `image`, `png`, `audio`, `tensor`, `spirv`, `vulkan` |
+| **Graphics, Media, GUI & Compute** | `gfx`, `wayland`, `ui`, `text_input`, `image`, `png`, `audio`, `tensor`, `spirv`, `vulkan` |
 | **2D Games, Math & Geometry** | `game`, `physics2d`, `particles`, `tween`, `vec`, `math` |
 | **Observability** | `log`, `dev` |
 | **Core 8 Blocks** | `blocks` |

@@ -1,0 +1,64 @@
+//! Unit tests for std.text_input (cursor, selection, copy/cut/paste, clear, word jump).
+
+import std.text_input
+
+fn _eq(ptr: i64, n: i64, lit: []u8) -> i64 {
+    if n != lit.len { return 0 }
+    i = 0
+    loop i < n {
+        aligned = (ptr + i) & -8
+        shift = ((ptr + i) & 7) * 8
+        c = (__atomic_load(aligned) >> shift) & 255
+        if c != lit[i] { return 0 }
+        i += 1
+    }
+    return 1
+}
+
+test "text_input cursor, selection, replace and clear" {
+    text_input.ti_reset(0)
+    text_input.ti_insert_ch(0, 97)
+    text_input.ti_insert_ch(0, 98)
+    text_input.ti_insert_ch(0, 99)
+    assert(text_input.ti_len(0) == 3)
+    assert(text_input.ti_cursor(0) == 3)
+    assert(_eq(text_input.ti_ptr(0), 3, "abc") == 1)
+
+    # Left + insert in middle -> "abXc"
+    text_input.ti_handle_key(0, 105, 0, 0, 0)
+    text_input.ti_handle_key(0, 0, 0, 0, 88)
+    assert(_eq(text_input.ti_ptr(0), text_input.ti_len(0), "abXc") == 1)
+
+    # Shift+Left selects 'X', typing 'Y' replaces it -> "abYc"
+    text_input.ti_handle_key(0, 105, 0, 1, 0)
+    assert(text_input.ti_has_sel(0) == 1)
+    assert(text_input.ti_sel_start(0) == 2)
+    assert(text_input.ti_sel_end(0) == 3)
+    text_input.ti_handle_key(0, 0, 0, 0, 89)
+    assert(_eq(text_input.ti_ptr(0), text_input.ti_len(0), "abYc") == 1)
+    assert(text_input.ti_has_sel(0) == 0)
+
+    # Ctrl+A + Ctrl+C + Ctrl+U (clear) + paste
+    text_input.ti_handle_key(0, 30, 1, 0, 0)
+    assert(text_input.ti_sel_start(0) == 0)
+    assert(text_input.ti_sel_end(0) == 4)
+    assert(text_input.ti_handle_key(0, 46, 1, 0, 0) == 2)
+    assert(text_input.ti_clip_len() == 4)
+    text_input.ti_handle_key(0, 22, 1, 0, 0)
+    assert(text_input.ti_len(0) == 0)
+    text_input.ti_paste(0)
+    assert(_eq(text_input.ti_ptr(0), text_input.ti_len(0), "abYc") == 1)
+
+    # Home + Delete -> "bYc", End + Backspace -> "bY"
+    text_input.ti_handle_key(0, 102, 0, 0, 0)
+    text_input.ti_handle_key(0, 111, 0, 0, 0)
+    assert(_eq(text_input.ti_ptr(0), text_input.ti_len(0), "bYc") == 1)
+    text_input.ti_handle_key(0, 107, 0, 0, 0)
+    text_input.ti_handle_key(0, 14, 0, 0, 0)
+    assert(_eq(text_input.ti_ptr(0), text_input.ti_len(0), "bY") == 1)
+
+    # Ctrl+X cuts all -> empty, clipboard has "bY"
+    assert(text_input.ti_handle_key(0, 45, 1, 0, 0) == 3)
+    assert(text_input.ti_len(0) == 0)
+    assert(_eq(text_input.ti_clip_ptr(), text_input.ti_clip_len(), "bY") == 1)
+}

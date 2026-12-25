@@ -1,0 +1,456 @@
+//! STRATA Standard Library: text_input
+//! Zero-libc, zero-heap single-line text editor engine for every STRATA GUI / TUI input field.
+//!
+//! Provides 8 independent 512-byte text input slots with full standard editing out of the box:
+//!   - Cursor movement: Left, Right, Home, End, Ctrl+Left, Ctrl+Right (word jump)
+//!   - Selection: Shift+Left/Right/Home/End, Ctrl+A (select all); typing replaces selection
+//!   - Editing: Backspace, Delete, Ctrl+W (delete word), Ctrl+U (clear all), Ctrl+K (clear to end)
+//!   - Clipboard: Ctrl+C (copy), Ctrl+X (cut), Ctrl+V / Ctrl+Shift+V (paste)
+//!   - One-call evdev key handler: `ti_handle_key(id, kc, ctrl, shift, ch)`
+
+const TI_SLOTS = 8
+const TI_CAP = 512
+
+buf _ti_buf[4096]
+buf _ti_clip[512]
+
+table _ti_st[8] {
+    len: i64
+    cur: i64
+    anchor: i64
+}
+
+var g_ti_clip_len: i64
+
+@no_alloc
+fn _ti_rd8(addr: i64) -> i64 {
+    aligned = addr & -8
+    shift = (addr & 7) * 8
+    return (__atomic_load(aligned) >> shift) & 255
+}
+
+@no_alloc
+fn _ti_wr8(addr: i64, val: i64) {
+    aligned = addr & -8
+    shift = (addr & 7) * 8
+    old = __atomic_load(aligned)
+    mask = 255 << shift
+    nv = (old & (mask ^ -1)) | ((val & 255) << shift)
+    __atomic_store(aligned, nv)
+}
+
+@no_alloc fn _ti_ok(id: i64) -> i64 {
+    if id >= 0 and id < TI_SLOTS { return 1 }
+    return 0
+}
+
+@no_alloc fn ti_ptr(id: i64) -> i64 = _ti_buf.ptr + id * TI_CAP
+@no_alloc fn ti_len(id: i64) -> i64 = _ti_st.len[id]
+@no_alloc fn ti_cursor(id: i64) -> i64 = _ti_st.cur[id]
+@no_alloc fn ti_clip_ptr() -> i64 = _ti_clip.ptr
+@no_alloc fn ti_clip_len() -> i64 = g_ti_clip_len
+
+@no_alloc
+fn ti_has_sel(id: i64) -> i64 {
+    if _ti_ok(id) == 0 { return 0 }
+    a = _ti_st.anchor[id]
+    if a < 0 or a == _ti_st.cur[id] { return 0 }
+    return 1
+}
+
+@no_alloc
+fn ti_sel_start(id: i64) -> i64 {
+    if ti_has_sel(id) == 0 { return _ti_st.cur[id] }
+    a = _ti_st.anchor[id]
+    c = _ti_st.cur[id]
+    if a < c { return a }
+    return c
+}
+
+@no_alloc
+fn ti_sel_end(id: i64) -> i64 {
+    if ti_has_sel(id) == 0 { return _ti_st.cur[id] }
+    a = _ti_st.anchor[id]
+    c = _ti_st.cur[id]
+    if a > c { return a }
+    return c
+}
+
+@no_alloc
+fn ti_reset(id: i64) -> i64 {
+    if _ti_ok(id) == 0 { return 0 }
+    _ti_st.len[id] = 0
+    _ti_st.cur[id] = 0
+    _ti_st.anchor[id] = -1
+    _ti_wr8(ti_ptr(id), 0)
+    return 0
+}
+
+@no_alloc
+fn ti_set(id: i64, src_ptr: i64, n: i64) -> i64 {
+    if _ti_ok(id) == 0 { return 0 }
+    m = n
+    if m < 0 { m = 0 }
+    if m > TI_CAP - 1 { m = TI_CAP - 1 }
+    p = ti_ptr(id)
+    i = 0
+    loop i < m {
+        _ti_wr8(p + i, _ti_rd8(src_ptr + i))
+        i += 1
+    }
+    _ti_wr8(p + m, 0)
+    _ti_st.len[id] = m
+    _ti_st.cur[id] = m
+    _ti_st.anchor[id] = -1
+    return m
+}
+
+@no_alloc
+fn ti_select_all(id: i64) -> i64 {
+    if _ti_ok(id) == 0 { return 0 }
+    n = _ti_st.len[id]
+    if n <= 0 {
+        _ti_st.anchor[id] = -1
+        _ti_st.cur[id] = 0
+        return 0
+    }
+    _ti_st.anchor[id] = 0
+    _ti_st.cur[id] = n
+    return n
+}
+
+@no_alloc
+fn ti_clear(id: i64) -> i64 = ti_reset(id)
+
+@no_alloc
+fn ti_del_sel(id: i64) -> i64 {
+    if ti_has_sel(id) == 0 { return 0 }
+    s = ti_sel_start(id)
+    e = ti_sel_end(id)
+    n = _ti_st.len[id]
+    p = ti_ptr(id)
+    tail = n - e
+    i = 0
+    loop i < tail {
+        _ti_wr8(p + s + i, _ti_rd8(p + e + i))
+        i += 1
+    }
+    nl = n - (e - s)
+    _ti_wr8(p + nl, 0)
+    _ti_st.len[id] = nl
+    _ti_st.cur[id] = s
+    _ti_st.anchor[id] = -1
+    return e - s
+}
+
+@no_alloc
+fn ti_insert_ch(id: i64, ch: i64) -> i64 {
+    if _ti_ok(id) == 0 { return 0 }
+    if ch < 32 or ch > 126 { return 0 }
+    if ti_has_sel(id) == 1 { ti_del_sel(id) }
+    n = _ti_st.len[id]
+    if n >= TI_CAP - 1 { return 0 }
+    c = _ti_st.cur[id]
+    p = ti_ptr(id)
+    i = n
+    loop i > c {
+        _ti_wr8(p + i, _ti_rd8(p + i - 1))
+        i -= 1
+    }
+    _ti_wr8(p + c, ch)
+    _ti_wr8(p + n + 1, 0)
+    _ti_st.len[id] = n + 1
+    _ti_st.cur[id] = c + 1
+    _ti_st.anchor[id] = -1
+    return 1
+}
+
+@no_alloc
+fn ti_insert_mem(id: i64, src_ptr: i64, n: i64) -> i64 {
+    if _ti_ok(id) == 0 or n <= 0 { return 0 }
+    if ti_has_sel(id) == 1 { ti_del_sel(id) }
+    added = 0
+    i = 0
+    loop i < n {
+        c = _ti_rd8(src_ptr + i)
+        if c >= 32 and c <= 126 {
+            if ti_insert_ch(id, c) == 1 { added += 1 }
+        }
+        i += 1
+    }
+    return added
+}
+
+@no_alloc
+fn ti_backspace(id: i64) -> i64 {
+    if _ti_ok(id) == 0 { return 0 }
+    if ti_has_sel(id) == 1 {
+        ti_del_sel(id)
+        return 1
+    }
+    c = _ti_st.cur[id]
+    if c <= 0 { return 0 }
+    n = _ti_st.len[id]
+    p = ti_ptr(id)
+    i = c - 1
+    loop i + 1 < n {
+        _ti_wr8(p + i, _ti_rd8(p + i + 1))
+        i += 1
+    }
+    _ti_wr8(p + n - 1, 0)
+    _ti_st.len[id] = n - 1
+    _ti_st.cur[id] = c - 1
+    _ti_st.anchor[id] = -1
+    return 1
+}
+
+@no_alloc
+fn ti_delete(id: i64) -> i64 {
+    if _ti_ok(id) == 0 { return 0 }
+    if ti_has_sel(id) == 1 {
+        ti_del_sel(id)
+        return 1
+    }
+    c = _ti_st.cur[id]
+    n = _ti_st.len[id]
+    if c >= n { return 0 }
+    p = ti_ptr(id)
+    i = c
+    loop i + 1 < n {
+        _ti_wr8(p + i, _ti_rd8(p + i + 1))
+        i += 1
+    }
+    _ti_wr8(p + n - 1, 0)
+    _ti_st.len[id] = n - 1
+    _ti_st.anchor[id] = -1
+    return 1
+}
+
+@no_alloc
+fn ti_clear_to_end(id: i64) -> i64 {
+    if _ti_ok(id) == 0 { return 0 }
+    c = _ti_st.cur[id]
+    _ti_st.len[id] = c
+    _ti_st.anchor[id] = -1
+    _ti_wr8(ti_ptr(id) + c, 0)
+    return 1
+}
+
+@no_alloc
+fn _ti_is_word(c: i64) -> i64 {
+    if c >= 97 and c <= 122 { return 1 }
+    if c >= 65 and c <= 90 { return 1 }
+    if c >= 48 and c <= 57 { return 1 }
+    if c == 95 { return 1 }
+    return 0
+}
+
+@no_alloc
+fn ti_del_word_back(id: i64) -> i64 {
+    if _ti_ok(id) == 0 { return 0 }
+    if ti_has_sel(id) == 1 {
+        ti_del_sel(id)
+        return 1
+    }
+    c = _ti_st.cur[id]
+    if c <= 0 { return 0 }
+    p = ti_ptr(id)
+    s = c
+    loop s > 0 and _ti_is_word(_ti_rd8(p + s - 1)) == 0 { s -= 1 }
+    loop s > 0 and _ti_is_word(_ti_rd8(p + s - 1)) == 1 { s -= 1 }
+    _ti_st.anchor[id] = s
+    ti_del_sel(id)
+    return 1
+}
+
+@no_alloc
+fn ti_move(id: i64, delta: i64, extend_sel: i64) -> i64 {
+    if _ti_ok(id) == 0 { return 0 }
+    c = _ti_st.cur[id]
+    n = _ti_st.len[id]
+    if extend_sel == 1 {
+        if _ti_st.anchor[id] < 0 { _ti_st.anchor[id] = c }
+        nc = c + delta
+        if nc < 0 { nc = 0 }
+        if nc > n { nc = n }
+        _ti_st.cur[id] = nc
+        return 1
+    }
+    if ti_has_sel(id) == 1 {
+        if delta < 0 { _ti_st.cur[id] = ti_sel_start(id) } else { _ti_st.cur[id] = ti_sel_end(id) }
+        _ti_st.anchor[id] = -1
+        return 1
+    }
+    nc = c + delta
+    if nc < 0 { nc = 0 }
+    if nc > n { nc = n }
+    _ti_st.cur[id] = nc
+    _ti_st.anchor[id] = -1
+    return 1
+}
+
+@no_alloc
+fn ti_move_word(id: i64, dir: i64, extend_sel: i64) -> i64 {
+    if _ti_ok(id) == 0 { return 0 }
+    c = _ti_st.cur[id]
+    n = _ti_st.len[id]
+    p = ti_ptr(id)
+    if extend_sel == 1 and _ti_st.anchor[id] < 0 { _ti_st.anchor[id] = c }
+    if extend_sel == 0 { _ti_st.anchor[id] = -1 }
+    nc = c
+    if dir < 0 {
+        loop nc > 0 and _ti_is_word(_ti_rd8(p + nc - 1)) == 0 { nc -= 1 }
+        loop nc > 0 and _ti_is_word(_ti_rd8(p + nc - 1)) == 1 { nc -= 1 }
+    } else {
+        loop nc < n and _ti_is_word(_ti_rd8(p + nc)) == 1 { nc += 1 }
+        loop nc < n and _ti_is_word(_ti_rd8(p + nc)) == 0 { nc += 1 }
+    }
+    _ti_st.cur[id] = nc
+    return 1
+}
+
+@no_alloc
+fn ti_home(id: i64, extend_sel: i64) -> i64 {
+    if _ti_ok(id) == 0 { return 0 }
+    if extend_sel == 1 {
+        if _ti_st.anchor[id] < 0 { _ti_st.anchor[id] = _ti_st.cur[id] }
+    } else {
+        _ti_st.anchor[id] = -1
+    }
+    _ti_st.cur[id] = 0
+    return 1
+}
+
+@no_alloc
+fn ti_end(id: i64, extend_sel: i64) -> i64 {
+    if _ti_ok(id) == 0 { return 0 }
+    if extend_sel == 1 {
+        if _ti_st.anchor[id] < 0 { _ti_st.anchor[id] = _ti_st.cur[id] }
+    } else {
+        _ti_st.anchor[id] = -1
+    }
+    _ti_st.cur[id] = _ti_st.len[id]
+    return 1
+}
+
+@no_alloc
+fn ti_clip_set(src_ptr: i64, n: i64) -> i64 {
+    m = n
+    if m < 0 { m = 0 }
+    if m > TI_CAP - 1 { m = TI_CAP - 1 }
+    cp = _ti_clip.ptr
+    i = 0
+    loop i < m {
+        _ti_wr8(cp + i, _ti_rd8(src_ptr + i))
+        i += 1
+    }
+    _ti_wr8(cp + m, 0)
+    g_ti_clip_len = m
+    return m
+}
+
+@no_alloc
+fn ti_copy(id: i64) -> i64 {
+    if _ti_ok(id) == 0 { return 0 }
+    s = 0
+    e = _ti_st.len[id]
+    if ti_has_sel(id) == 1 {
+        s = ti_sel_start(id)
+        e = ti_sel_end(id)
+    }
+    if e <= s { return 0 }
+    return ti_clip_set(ti_ptr(id) + s, e - s)
+}
+
+@no_alloc
+fn ti_cut(id: i64) -> i64 {
+    n = ti_copy(id)
+    if n <= 0 { return 0 }
+    if ti_has_sel(id) == 1 {
+        ti_del_sel(id)
+    } else {
+        ti_reset(id)
+    }
+    return n
+}
+
+@no_alloc
+fn ti_paste(id: i64) -> i64 {
+    if g_ti_clip_len <= 0 { return 0 }
+    return ti_insert_mem(id, _ti_clip.ptr, g_ti_clip_len)
+}
+
+/// Unified evdev keyboard handler for single-line text inputs.
+/// Returns: 0 = unhandled (e.g. Enter/Esc), 1 = edited/moved, 2 = Ctrl+C copied,
+///          3 = Ctrl+X cut, 4 = Ctrl+V / Ctrl+Shift+V paste requested.
+@no_alloc
+fn ti_handle_key(id: i64, kc: i64, ctrl: i64, shift: i64, ch: i64) -> i64 {
+    if _ti_ok(id) == 0 { return 0 }
+    if ctrl == 1 {
+        if kc == 30 {
+            ti_select_all(id)
+            return 1
+        }
+        if kc == 46 {
+            ti_copy(id)
+            return 2
+        }
+        if kc == 45 {
+            ti_cut(id)
+            return 3
+        }
+        if kc == 47 {
+            return 4
+        }
+        if kc == 22 {
+            ti_clear(id)
+            return 1
+        }
+        if kc == 37 {
+            ti_clear_to_end(id)
+            return 1
+        }
+        if kc == 17 or kc == 14 {
+            ti_del_word_back(id)
+            return 1
+        }
+        if kc == 105 {
+            ti_move_word(id, -1, shift)
+            return 1
+        }
+        if kc == 106 {
+            ti_move_word(id, 1, shift)
+            return 1
+        }
+        return 0
+    }
+    if kc == 105 {
+        ti_move(id, -1, shift)
+        return 1
+    }
+    if kc == 106 {
+        ti_move(id, 1, shift)
+        return 1
+    }
+    if kc == 102 {
+        ti_home(id, shift)
+        return 1
+    }
+    if kc == 107 {
+        ti_end(id, shift)
+        return 1
+    }
+    if kc == 14 {
+        ti_backspace(id)
+        return 1
+    }
+    if kc == 111 {
+        ti_delete(id)
+        return 1
+    }
+    if ch >= 32 and ch <= 126 {
+        ti_insert_ch(id, ch)
+        return 1
+    }
+    return 0
+}
