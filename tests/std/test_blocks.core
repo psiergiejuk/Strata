@@ -1,4 +1,4 @@
-//! Unit tests for std.blocks — 50 podstawowych bloków Core 8.
+//! Unit tests for std.blocks — 108 bloków Core 8 (100 singletonów + 8 wariantów `*_h`).
 //!
 //! Trójstan kodowany w jednej liczbie, żeby asercja była jednym porównaniem:
 //!   Ok(v)       -> 1_000_000 + v
@@ -498,4 +498,81 @@ test "L harmonogram: krok, debounce, cooldown, backoff, okno, slot" {
     assert(w_heartbeat(2, 3) == 1000002)      // luka 2 <= gap=3 -> na czasie
     assert(w_heartbeat(1, 3) == 3000422)      // czas wstecz to zły format, nie „spóźnienie"
     assert(w_heartbeat(20, 3) == 2000018)     // luka 18 > gap=3 -> Buffered(18)
+}
+
+// --- Instancje (`*_h`): stan na uchwyt, nie na moduł -------------------------------------
+// Recenzja bloków słusznie wskazała, że wszystkie bloki stanowe były singletonami: dwóch
+// niezależnych batchy/dedupów w jednym programie nie dało się złożyć. Te cztery testy pinują,
+// że warianty `_h` trzymają stan osobno i że `reset_h` rusza tylko wskazaną instancję.
+fn h_gate(k: i64, h: i64, v: i64) -> i64 {
+    match blocks.rate_gate_h(v, k, h) {
+        Ok(x) { return 1000000 + x }
+        Buffered(d) { return 2000000 + d }
+        Dropped(c) { return 3000000 + c }
+    }
+}
+
+fn h_dedup(v: i64, h: i64) -> i64 {
+    match blocks.dedup_h(v, h) {
+        Ok(x) { return 1000000 + x }
+        Buffered(d) { return 2000000 + d }
+        Dropped(c) { return 3000000 + c }
+    }
+}
+
+fn h_batch(v: i64, k: i64, h: i64) -> i64 {
+    match blocks.batch_h(v, k, h) {
+        Ok(x) { return 1000000 + x }
+        Buffered(d) { return 2000000 + d }
+        Dropped(c) { return 3000000 + c }
+    }
+}
+
+@tag("core8")
+test "instancje: dwie bramki tempa mają własne liczniki" {
+    blocks.reset_all()
+    # instancja 0: co 2 -> Buffered, Ok, Buffered. instancja 1: co 3 -> B, B, Ok.
+    assert(h_gate(2, 0, 7) == 2000001)
+    assert(h_gate(2, 0, 7) == 1000007)
+    assert(h_gate(2, 0, 7) == 2000001)
+    assert(h_gate(3, 1, 9) == 2000001)
+    assert(h_gate(3, 1, 9) == 2000002)
+    assert(h_gate(3, 1, 9) == 1000009)
+    # ...i po tym wszystkim instancja 0 dalej jest na swoim liczniku (4. wywołanie = Ok)
+    assert(h_gate(2, 0, 7) == 1000007)
+}
+
+@tag("core8")
+test "instancje: dwa dedupy nie widzą swoich kluczy" {
+    blocks.reset_all()
+    assert(h_dedup(5, 0) == 1000005)
+    assert(h_dedup(5, 1) == 1000005)
+    assert(h_dedup(5, 0) == 3000409)
+    assert(h_dedup(5, 1) == 3000409)
+    # inny klucz w tej samej instancji przechodzi
+    assert(h_dedup(6, 0) == 1000006)
+}
+
+@tag("core8")
+test "instancje: dwa batche o różnym k zbierają się osobno" {
+    blocks.reset_all()
+    assert(h_batch(10, 3, 0) == 2000001)
+    assert(h_batch(20, 5, 1) == 2000001)
+    assert(h_batch(30, 3, 0) == 2000002)
+    assert(h_batch(40, 5, 1) == 2000002)
+    assert(h_batch(50, 3, 0) == 1000090)
+    assert(h_batch(60, 5, 1) == 2000003)
+}
+
+@tag("core8")
+test "instancje: reset_h zeruje tylko wskazany uchwyt" {
+    blocks.reset_all()
+    assert(h_batch(1, 2, 0) == 2000001)
+    assert(h_batch(2, 2, 1) == 2000001)
+    assert(blocks.reset_h(0) == 0)
+    # instancja 0 zaczyna od nowa, instancja 1 pamięta swój pending
+    assert(h_batch(4, 2, 0) == 2000001)
+    assert(h_batch(5, 2, 1) == 1000007)
+    # nieprawidłowy uchwyt to zły kształt, nie ciche zero
+    assert(h_gate(2, 99, 1) == 3000400)
 }

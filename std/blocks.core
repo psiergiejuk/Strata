@@ -1,6 +1,6 @@
 //! STRATA Standard Library: blocks (Core 8)
 //!
-//! 100 bloków startowych, z których składa się potok: kształt danych, walidacja, bramki tempa,
+//! 108 bloków startowych, z których składa się potok: kształt danych, walidacja, bramki tempa,
 //! agregacja, algebra klas `@rate`, sploty diamentu, drobna arytmetyka cyfr, dialog/UI, login/sesja,
 //! wykres/raport, tekst i harmonogram. Każdy blok to zwykła
 //! funkcja z `@rate(in:, out:)` i zwrotką `Outcome[i64]` — zero runtime'u, zero alokacji.
@@ -16,6 +16,12 @@
 //!
 //! Payload jest dziś `i64` (handle): bloki są `-> Outcome[i64]`, więc „dokument" to uchwyt do
 //! wiersza tabeli, nie struktura (§14.1).
+//!
+//! **Instancje (§16.3).** Bloki stanowe bez sufiksu są singletonami (stan w `var`-ach modułu,
+//! zerowany `reset_all()`) — dwa niezależne batche w jednym programie dzieliły jeden licznik.
+//! Warianty `*_h` biorą na końcu uchwyt `h` (0..7) i trzymają stan we **własnym** wierszu tabeli,
+//! więc `batch_h(v, 3, 0)` i `batch_h(v, 5, 1)` to dwie niezależne instancje. Uchwyt to zwykłe
+//! `i64` — żadnej nowej składni, żadnej alokacji; `reset_h(h)` zeruje jedną instancję.
 
 var blk_rate_tick: i64
 var blk_thr_tick: i64
@@ -46,6 +52,21 @@ table blk_pair_lf[256] { v: i64 }
 table blk_pair_rv[256] { v: i64 }
 table blk_pair_rk[256] { v: i64 }
 table blk_pair_rf[256] { v: i64 }
+
+# Cztery rejestry na instancję pokrywają wszystkie poniższe bloki: licznik/tick, suma, licznik
+# n, oraz znacznik („widziano", „poprzednia wartość", „zużyte").
+table blk_h_reg[8] {
+    a: i64
+    b: i64
+    c: i64
+    d: i64
+}
+
+# Dedup per instancja: 8 instancji × 32 klucze. Adres to `h*32 + (v & 31)`; klucz trzymamy obok
+# znacznika, bo sam adres nie jest tożsamością (ten sam błąd, co w singletonie).
+table blk_h_dedup_seen[256] { v: i64 }
+table blk_h_dedup_key[256] { v: i64 }
+
 
 # --- paczka 51–100: dialog/UI, login/sesja, wykres/raport, tekst, harmonogram ---
 var blk_dialog_open: i64
@@ -96,6 +117,21 @@ fn reset_all() -> i64 {
         blk_token_key.v[i] = 0
         blk_session.v[i] = 0
         i = i + 1
+    }
+    # Instancje `*_h` też należą do modułu — `reset_all` zeruje je razem z singletonami.
+    hh = 0
+    loop hh < 8 {
+        blk_h_reg.a[hh] = 0
+        blk_h_reg.b[hh] = 0
+        blk_h_reg.c[hh] = 0
+        blk_h_reg.d[hh] = 0
+        hh = hh + 1
+    }
+    hd = 0
+    loop hd < 256 {
+        blk_h_dedup_seen.v[hd] = 0
+        blk_h_dedup_key.v[hd] = 0
+        hd = hd + 1
     }
     blk_dialog_open = 0
     blk_login_tries = 0
@@ -1055,4 +1091,120 @@ block next_slot(v: i64) -> Outcome[i64] {
 block cron_min(m: i64) -> Outcome[i64] {
     if m < 0 or m > 59 { return Dropped(400) }
     return Ok(m)
+}
+
+# ============================================================================
+# Instancje: stan per uchwyt (0..7), bez zmian w kompilatorze i bez alokacji
+# ============================================================================
+fn _h_ok(h: i64) -> i64 {
+    if h < 0 or h > 7 { return 0 }
+    return 1
+}
+
+# reset_h — zeruje jedną instancję (rejestry + jej 32 klucze dedupu), nie ruszając pozostałych.
+fn reset_h(h: i64) -> i64 {
+    if _h_ok(h) == 0 { return 400 }
+    blk_h_reg.a[h] = 0
+    blk_h_reg.b[h] = 0
+    blk_h_reg.c[h] = 0
+    blk_h_reg.d[h] = 0
+    i = 0
+    loop i < 32 {
+        blk_h_dedup_seen.v[h * 32 + i] = 0
+        blk_h_dedup_key.v[h * 32 + i] = 0
+        i = i + 1
+    }
+    return 0
+}
+
+# rate_gate_h — co k-te wejście przechodzi; licznik per instancja.
+@rate(in: R1, out: R1)
+block rate_gate_h(v: i64, k: i64, h: i64) -> Outcome[i64] {
+    if _h_ok(h) == 0 { return Dropped(400) }
+    if k <= 0 { return Dropped(400) }
+    blk_h_reg.a[h] = blk_h_reg.a[h] + 1
+    if blk_h_reg.a[h] % k == 0 { return Ok(v) }
+    return Buffered(blk_h_reg.a[h] % k)
+}
+
+# batch_h — zbiera k wartości w instancji `h` i zwraca ich sumę.
+@rate(in: R100, out: R1)
+block batch_h(v: i64, k: i64, h: i64) -> Outcome[i64] {
+    if _h_ok(h) == 0 { return Dropped(400) }
+    if k <= 0 { return Dropped(400) }
+    blk_h_reg.b[h] = blk_h_reg.b[h] + 1
+    blk_h_reg.c[h] = blk_h_reg.c[h] + v
+    if blk_h_reg.b[h] < k { return Buffered(blk_h_reg.b[h]) }
+    done = blk_h_reg.c[h]
+    blk_h_reg.b[h] = 0
+    blk_h_reg.c[h] = 0
+    return Ok(done)
+}
+
+# dedup_h — ten sam klucz drugi raz w instancji `h` to duplikat (409); instancje są niezależne.
+@rate(in: R100, out: R100)
+block dedup_h(v: i64, h: i64) -> Outcome[i64] {
+    if _h_ok(h) == 0 { return Dropped(400) }
+    base = h * 32
+    slot = base + (v & 31)
+    if blk_h_dedup_seen.v[slot] == 1 and blk_h_dedup_key.v[slot] == v { return Dropped(409) }
+    blk_h_dedup_seen.v[slot] = 1
+    blk_h_dedup_key.v[slot] = v
+    return Ok(v)
+}
+
+# debounce_h — powtórka tej samej wartości w instancji `h` jest odrzucana (204).
+@rate(in: R1, out: R1)
+block debounce_h(v: i64, h: i64) -> Outcome[i64] {
+    if _h_ok(h) == 0 { return Dropped(400) }
+    if blk_h_reg.d[h] == 1 and blk_h_reg.a[h] == v { return Dropped(204) }
+    blk_h_reg.d[h] = 1
+    blk_h_reg.a[h] = v
+    return Ok(v)
+}
+
+# acc_sum_h — suma narastająca w instancji `h` (bez zerowania).
+@rate(in: R10K, out: R1)
+block acc_sum_h(v: i64, h: i64) -> Outcome[i64] {
+    if _h_ok(h) == 0 { return Dropped(400) }
+    blk_h_reg.a[h] = blk_h_reg.a[h] + v
+    blk_h_reg.b[h] = blk_h_reg.b[h] + 1
+    return Ok(blk_h_reg.a[h])
+}
+
+# acc_avg_h — średnia narastająca w instancji `h`; pierwsza wartość jest średnią.
+@rate(in: R10K, out: R1)
+block acc_avg_h(v: i64, h: i64) -> Outcome[i64] {
+    if _h_ok(h) == 0 { return Dropped(400) }
+    blk_h_reg.a[h] = blk_h_reg.a[h] + v
+    blk_h_reg.b[h] = blk_h_reg.b[h] + 1
+    return Ok(blk_h_reg.a[h] / blk_h_reg.b[h])
+}
+
+# budget_h — licznik zużycia z własnym limitem per instancja; po limicie 429.
+@rate(in: R1, out: R1)
+block budget_h(v: i64, cap: i64, h: i64) -> Outcome[i64] {
+    if _h_ok(h) == 0 { return Dropped(400) }
+    if cap <= 0 { return Dropped(400) }
+    if blk_h_reg.c[h] >= cap { return Dropped(429) }
+    blk_h_reg.c[h] = blk_h_reg.c[h] + 1
+    return Ok(v)
+}
+
+# first_only_h — pierwsza wartość w instancji `h` przechodzi, kolejne są 204.
+@rate(in: R1, out: R1)
+block first_only_h(v: i64, h: i64) -> Outcome[i64] {
+    if _h_ok(h) == 0 { return Dropped(400) }
+    if blk_h_reg.d[h] == 1 { return Dropped(204) }
+    blk_h_reg.d[h] = 1
+    return Ok(v)
+}
+
+# acc_take_h — zdejmuje i zeruje sumę/średnią instancji (helper, nie blok: nie ma wejścia).
+fn acc_take_h(h: i64) -> i64 {
+    if _h_ok(h) == 0 { return 0 }
+    out = blk_h_reg.a[h]
+    blk_h_reg.a[h] = 0
+    blk_h_reg.b[h] = 0
+    return out
 }
