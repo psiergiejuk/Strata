@@ -1,6 +1,6 @@
 # STRATA — Architecture, Toolchain & Capabilities
 
-STRATA organizes `.core` programs in a **strict onion** (`Core 0..7`, enforced by `build/strata-core-level`; see [CORE_LEVELS.md](CORE_LEVELS.md)). Currently, `stratac` natively lowers `Core 5 → Core 0` (plus `std.arena.alloc_local` and `core1 fn +=`), while `Core 6/7` syntax is enforced by `strata-core-level` and prototyped in `exp/core67/`:
+STRATA organizes `.core` programs in a **strict onion** (`Core 0..7`, enforced by `build/strata-core-level`; see [CORE_LEVELS.md](CORE_LEVELS.md)). **`Core 8` (pipelines)** sits above it as Level 8 — not a `@core` layer: `block`, mandatory `@rate(in:, out:)` and `a |> f` are checked and lowered by `stratac` itself (`E8020`–`E8024`), so `stratac` lowers `Core 8 → Core 5 → Core 0`; see [CORE8.md](CORE8.md). Currently, `stratac` natively lowers `Core 8 → Core 5 → Core 0` (plus `std.arena.alloc_local` and `core1 fn +=`), while `Core 6/7` syntax is enforced by `strata-core-level` and prototyped in `exp/core67/`:
 
 ```text
 [Core 7 (ARC/CoW/SSO) → Core 6 (Zero-GC OOP)] → Core 5 (Ergonomics) → Core 4 (Arenas/Std) → Core 3 (Contracts/Tests) → Core 2 (Portable Anchor) → Core 1 (Structured Assembly) → Core 0 (x86-64 Machine Code) → ELF64 / PE32+ / SUEF v1
