@@ -1,5 +1,51 @@
 # Changelog
 
+## v0.9.7 (nieopublikowane) — runda A: `buf` jako `[]u8`, jawne E8027
+
+Najboleśniejsza luka językowa z audytu StrataCommandera. Do tej rundy `f(b)` z `fn f(s: []u8)`
+kończyło się `E2001 undeclared variable 'b'` — zostawało `f(b[0..N])` albo, częściej,
+`sys.slice_ptr(b[0..N]) + i * STRIDE`. Stąd 126 obejść w Commanderze.
+
+- **`buf` jako argument `[]u8` (nowe).** Cały bufor jest przekazywany jako `(ptr, len = rozmiar buf)`,
+  bez składni krojów: `sum3(b)` działa. Koszt w kodzie: `lea` + `mov` + dwa `push` (17 B), zero
+  nowych struktur danych. `f(b)` w miejscu parametru skalarnego to nadal `E8025` — żadnej cichej
+  korupcji stosu.
+- **`return b` z `-> []u8` → nowy `E8027` (zamiast mylącego `E2001`).** Bufor żyje w ramce
+  wołanej funkcji, więc zwrócony slice dangle'owałby po `ret`. Komunikat mówi wprost: skopiuj do
+  `dst` wołającego albo użyj `scope arena(N)`.
+- **Dokumentacja:** `LANGUAGE_REFERENCE` — nowy punkt o `buf → []u8`, **usunięta** nieaktualna nota
+  „`const` nie działa między modułami" (nieprawda od v0.9.3) i pozycja z listy „tego nie oczekuj";
+  `CORE8` — `E8027` w tabeli kodów.
+- **Testy:** `tests/test_slices.core` (4 testy, `PASS` ×4) + 3 sprawdzenia w `scripts/test.sh`
+  (`bufarg_ok` → `6`, `bufret_bad` → `E8027`, `bufscalar_bad` → `E8025`); `326 → 330`.
+- **Bramka mutacji:** dokładny pin `unconfigured_files` (62→63→64 przy każdym nowym pliku testowym)
+  zastąpiony progami: `timeouts = 0`, `survived <= 20`, `score >= 95%`. Pin przestał padać na
+  własnym sukcesie.
+- `stratac` **595 692 B** (+906 B; G7 zapas ~19,7 KB do 616 KB), 330/330 testów, golden 9/9,
+  core-levels 287/287.
+
+## v0.9.5 (nieopublikowane) — runda C+E: `std.mem`, `path.join_into`, `format_iso`, `KEY_*`
+
+Cztery luki z audytu StrataCommandera, wszystkie w bibliotece — **zero zmian w kompilatorze**.
+
+- **`std.mem`** (nowy moduł, 155 L, `@no_alloc`, zero importów): `copy_into`, `cstr_copy_into`,
+  `zero`, `eq`, `cmp`, `cstr_len`, `rd16_le`/`rd32_le`/`rd64_le`, `wr16_le`/`wr32_le`/`wr64_le`.
+  Dokładnie ta warstwa, której brakowało między `std.arena` (`rd8`/`wr8`) a `std.string`
+  (semantyka tekstowa) — źródło duplikatów `_slen`/`_copy`/`_rd32` w aplikacjach.
+  Sygnatury zapisu: `(dst: i64, cap: i64, …)`, bo **slice jako argument jest tylko do odczytu**
+  (`d[i] = v` → `E2003 unknown buffer 'd'`); to ograniczenie języka, nie biblioteki.
+- **`std.path.join_into(dir, name, dst, cap)`**: dokładnie jeden separator, absolute `name`
+  wygrywa, `-1` gdy `cap` za małe. `path_join` istniało tylko w `std.fmt`, gdzie nikt go nie szukał.
+- **`std.string.ends_with_ci(s, suffix)`**: `README.MD` ~ `readme.md` → 1.
+- **`std.datetime.format_iso(ts, dst, cap)`**: `YYYY-MM-DD HH:MM` (16 znaków + NUL), `-1` gdy
+  `cap < 17` — kolumna daty bez liczenia kalendarza w aplikacji.
+- **`std.wayland`**: 44 stałe `KEY_*` (evdev), m.in. `KEY_ESC=1`, `KEY_ENTER=28`, `KEY_F1=59`,
+  `KEY_F11=87`, `KEY_F12=88`, `KEY_UP=103`, `KEY_DELETE=111` — zamiast `kc == 68`.
+- **Dokumentacja:** usunięta nieaktualna nota w `docs/STDLIB_REFERENCE.md`, że `stratac` nie czyta
+  `const` z innych modułów — nieprawda od `v0.9.3` (`mod.CONST`).
+- **Testy:** `tests/std/test_mem.core` — 7 testów (`PASS` ×7), `319 → 326`.
+- `std.*`: **65 modułów**, 32 499 linii; `stratac` bez zmian (594 786 B — kompilator nietknięty).
+
 ## v0.9.3 (nieopublikowane) — E8025: koniec cichych awarii kształtu
 
 - **`[]u8` i `i64` to dwa różne kształty (2 sloty vs 1) i kompilator wreszcie tego pilnuje.**
@@ -22,7 +68,28 @@
   Piny: `scripts/test.sh` grupa 28 (`c8_bad8/9/10`, `c8_ok8`) + test w `tests/core8/`.
 - **Znalezione przy okazji:** `scripts/test.sh` wołał `file.read_cstr("/tmp", …)` — literał do
   parametru `i64`. Działało przez przypadek; teraz `sys.slice_ptr("/tmp")`.
-- `stratac` **594 570 B** (było 591 876; G7 zapas ~35,4 KB), 318 testów.
+- **`mod.NAME` działa dla `const`.** `blocks.MODE_SLUG`, `game.BTN_LEFT` — wcześniej `E2003`
+  („unknown struct, table, or module"), więc nazwane stałe trzeba było przepisywać jako magiczne
+  liczby. `consts` to nadal jedna płaska przestrzeń nazw: prefiks służy czytelności, nie izolacji.
+  Pin: `scripts/test.sh` (`const_qual` → `1 1 7`, `const_bad` → nadal `E2003`).
+- **`std.blocks`: 7 pomocników na słowa (§16.5).** Reguła `E8025` jest bezpieczna, ale stawiała
+  pętlę między programistą a słowem. Teraz `word_map(s, MODE_SLUG, dst, cap)`, `word_count`,
+  `word_pack`, `word_unpack`, `word_eq`, `word_has`, `word_len` — biorą slice, w środku pędzą
+  bloki tekstowe i zwracają długość albo `-1`. Tryby jako stałe: `MODE_LOWER/SLUG/ROT13/NOSPACE`.
+  Zmierzone: `word_map("Hello, World!", MODE_SLUG, …)` → `10` / `helloworld`,
+  `word_pack("Hello")` → `310939249775`, `word_map(…, cap=4)` → `-1`.
+- **Gate: G5 limit `std/blocks.core` 1500 → 1600 linii (plik ma 1550), świadomie.** To katalog:
+  117 bloków + pomocniki, które tymi blokami sterują; wydzielenie ich wymagałoby albo duplikacji
+  logiki znaków, albo 65. modułu `std.*` i zmian w manifeście features. Limity funkcji bez zmian.
+- **`std/blocks.core` deklaruje `@core(5)`.** Usługi graniczne (§16.4) sięgają po `std.csv`
+  (Core 5) i `std.arena.rd8` (Core 4). Bez deklaracji audyt onion (`make test-core-levels`,
+  `--check-imports`) liczył efektywny poziom z samego `arena` i zgłaszał
+  `FAIL std/blocks.core: effective=Core 4 (arena)` + `E6010` na `import std.csv` — czyli
+  `make test-core-levels` było czerwone (286/287). Po deklaracji: `OK std/blocks.core:
+  effective=Core 4 (arena) cap=Core 5`, **287/287**. Wszystkie 64 moduły `std/*.core` przechodzą
+  audyt. Uwaga na przyszłość: `make test-core-levels` **nie** jest częścią `scripts/test.sh` —
+  to osobna bramka i trzeba ją uruchamiać osobno.
+- `stratac` **594 786 B** (było 591 876; G7 zapas ~35,2 KB), 319 testów.
 
 ## v0.9.2 (nieopublikowane) — bloki, które naprawdę pracują
 

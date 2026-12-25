@@ -82,3 +82,50 @@ fn has_ext(p: []u8, e: []u8) -> i64 {
     }
     return 1
 }
+
+/// Bajt zapisywany przez `__atomic_store` (jak w `std.string`; `[]u8` jako argument jest
+/// w tej wersji języka tylko do odczytu, więc zapis idzie przez surowy wskaźnik).
+@no_alloc
+fn _wr8(addr: i64, val: i64) {
+    aligned = addr & -8
+    shift = (addr & 7) * 8
+    mask = 255 << shift
+    cur = __atomic_load(aligned)
+    nxt = (cur & (-1 ^ mask)) | ((val & 255) << shift)
+    __atomic_store(aligned, nxt)
+}
+
+/// Skleja `dir` i `name` w `dst[0..cap)`, dokładając **dokładnie jeden** separator `/`
+/// (chyba że `dir` już się nim kończy, albo jest pusty). Jeśli `name` jest ścieżką absolutną,
+/// wygrywa `name` — `dir` jest ignorowany. Zwraca długość wyniku, albo -1 gdy `cap` za małe.
+@no_alloc
+fn join_into(dir: []u8, name: []u8, dst: i64, cap: i64) -> i64 {
+    if dst == 0 or cap <= 0 { return -1 }
+    if name.len > 0 and name[0] == 47 {
+        if name.len >= cap { return -1 }
+        for i in 0..name.len { _wr8(dst + i, name[i]) }
+        _wr8(dst + name.len, 0)
+        return name.len
+    }
+    need = name.len
+    if dir.len > 0 {
+        need = need + dir.len
+        if dir[dir.len - 1] != 47 { need = need + 1 }
+    }
+    if need >= cap { return -1 }
+    o = 0
+    for i in 0..dir.len {
+        _wr8(dst + o, dir[i])
+        o = o + 1
+    }
+    if dir.len > 0 and dir[dir.len - 1] != 47 {
+        _wr8(dst + o, 47)
+        o = o + 1
+    }
+    for i in 0..name.len {
+        _wr8(dst + o, name[i])
+        o = o + 1
+    }
+    _wr8(dst + o, 0)
+    return o
+}

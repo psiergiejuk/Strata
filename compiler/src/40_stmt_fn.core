@@ -3364,7 +3364,14 @@ fn parse_stmt() -> i64 {
                 rk_next = tok.kind[ridx + 1]
                 if rk_next == 11 or rk_next == 14 or rk_next == 12 {
                     src_sl2_i = find_slicevar_idx(tok.start[ridx], tok.length[ridx])
-                    if src_sl2_i >= 0 {
+                    if src_sl2_i < 0 and find_buf_idx(tok.start[ridx], tok.length[ridx]) >= 0 {
+                        # `return buf` z `-> []u8`: bufor żyje w ramce *tej* funkcji, więc zwrócony
+                        # wskaźnik dangle'uje po `ret`. Zamiast `E2001 undeclared variable` (mylące)
+                        # mówimy wprost, co się stanie, i jak to zrobić poprawnie.
+                        diag_err(ridx, "E8027", "returning a []u8 backed by a local `buf`: the storage dies with this frame — copy into a caller-provided dst, or allocate with `scope arena(N) as a { ... }`")
+                        g_tok_i = ridx + 1
+                        handled_sl = 1
+                    } else if src_sl2_i >= 0 {
                         if slicevars.from_scope[src_sl2_i] == 1 and slicevars.scope_dep[src_sl2_i] > g_scope_base {
                             emit_slice_escape_warn(ridx, tok.start[ridx], tok.length[ridx], "backed by scope arena may dangle after return")
                         }

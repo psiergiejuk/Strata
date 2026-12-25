@@ -70,10 +70,18 @@ A `.core` file contains top-level declarations (`import`, `const`, `type`, `enum
 
 ### Constants & Globals
 - **Integer constant:** `const LIMIT = 1024` (must fit signed `i64`).
+- **Qualified constant:** `mod.NAME` (`blocks.MODE_SLUG`, `game.BTN_LEFT`) — a module
+  prefix may qualify a `const`, so named limits/tags do not have to be re-typed as magic numbers.
+  Constants live in one flat namespace, so the prefix is for readability, not isolation.
 - **`.rodata` byte array constant:** `const LUT = [0x01, 0x02, 0x03]` (immutable, stored in `.rodata`).
+- **`buf` as a `[]u8` value (since `v0.9.7`):** a whole `buf` may be passed where `[]u8` is expected —
+  `f(b)` passes `(ptr, len = buf size)`, no `b[0..N]` slicing needed. Passing a `buf` where a scalar is
+  expected is `E8025`; `return b` from a `-> []u8` function is `E8027` (the storage dies with the frame).
 - **Global scalars:** `var counter: i64 = 10` or grouped `var a, b, c: i64` / `var x, y: i64 = 7` (stored in `.rwdata`, `PT_LOAD #2` `R+W`).
 
-> **Cross-module constant caveat:** Reading `const` values across module boundaries (e.g. `net.POLLIN`) currently fails in `stratac` with `unsupported member access`. Pass integer literals (or call getter functions) from callers.
+> **Cross-module constants work since `v0.9.3`:** `net.POLLIN`, `wayland.KEY_ESC` and `blocks.MODE_SLUG`
+> are ordinary expressions (`mod.CONST` in `parse_primary`). Before that they needed a duplicated literal,
+> which is why this note used to say otherwise.
 
 ---
 
@@ -296,7 +304,6 @@ Do **not** expect or generate:
 - `closures` / lambdas / function pointers as first-class values
 - `async` / `await`
 - Garbage collection or implicit `malloc`
-- Cross-module `const` access (`net.CONST`)
 - `table.count` with `>=`, `<=`, or `!=`
 - `scope arena(N) as a { ... }` or `with arena { ... }` (use explicit `a = arena.new(N)`, `scope a { ... }`, `arena.destroy(a)`)
 - Variable try syntax (`m?`) or mixing `Option<T>` and `Result<T, E>` in one function

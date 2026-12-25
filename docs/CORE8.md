@@ -610,6 +610,7 @@ pipeline is deterministic — and one render deliberately lands in the same wind
 | `E8023` | clock/syscall inside a non-boundary block | phase 4 |
 | `E8024` | `block` without `@rate`, or an unknown rate class (`R5`) | implemented |
 | `E8025` | slice/`i64` shape mismatch: a `[]u8` (2 stack slots) on either side of a call or `\|>`, or a string literal that would continue an expression | implemented |
+| `E8027` | `return buf` from a `-> []u8` function: the buffer lives in the callee frame, so the returned slice would dangle — copy into a caller-provided `dst` or use `scope arena(N)` |
 
 **`E8025` — one value, one shape.** `i64` takes one stack slot; `[]u8` takes two (`ptr`, `len`).
 The two are not interchangeable, and mixing them used to be *silent*: `f("abc")` against
@@ -1320,3 +1321,49 @@ Known limits, stated plainly: `json_check` validates **structure** only (balance
 it is not a JSON parser and does not check types or commas; `http_status` reads the first line only
 and is not an HTTP client; `csv_*` works on a buffer you provide, so the maximum file size is your
 `buf`; queues hold 16 values per instance and instances are capped at 8.
+
+### 16.5 Words: helpers over `[]u8` (`std.blocks`, `v0.9.3`)
+
+The rule from §7 (`E8025`: `i64` is one slot, `[]u8` is two) makes blocks safe, but it also puts a
+loop between you and a word. Seven **functions** — not blocks — close that gap. They take a slice,
+drive the blocks internally and hand back a length:
+
+| helper | returns |
+|---|---|
+| `word_map(s, mode, dst, cap)` | bytes written to `dst` (NUL-terminated), or `-1`: unknown mode, `cap <= 0`, or the result does not fit |
+| `word_count(s, mode)` | how many characters would survive the same filter, writing nothing |
+| `word_pack(s)` | the word as one `i64` (big-endian, first 8 bytes) |
+| `word_unpack(v, dst)` | bytes written back from an `i64` (max 8), `-1` for a negative value |
+| `word_eq(a, b)` / `word_has(s, c)` / `word_len(s)` | `1`/`0`, `1`/`0`, length |
+
+Modes are named constants, not magic numbers — and `mod.NAME` now resolves for `const`, so
+`blocks.MODE_SLUG` is a real expression (before `v0.9.3` it was `E2003`):
+
+| mode | rule |
+|---|---|
+| `MODE_LOWER` | upper case → lower, everything else unchanged |
+| `MODE_SLUG` | lower case + only `[a-z0-9-]`: spaces and punctuation drop out |
+| `MODE_ROT13` | letters shifted by 13 |
+| `MODE_NOSPACE` | drops spaces, tabs, CR/LF |
+
+Verified (`stratac`, whole program in `bloki-tekst.core`):
+
+```strata
+import std.blocks
+buf o[64]
+n = blocks.word_map("Hello, World!", blocks.MODE_SLUG, o.ptr, 64)   // 10
+print("{o[0..n]}")                                                  // helloworld
+blocks.word_count("Hello, World!", blocks.MODE_SLUG)                // 10 (nic nie zapisuje)
+blocks.word_map("Hello World", blocks.MODE_LOWER, o.ptr, 4)         // -1 (za mały bufor)
+blocks.word_pack("Hello")                                           // 310939249775
+blocks.word_unpack(310939249775, o.ptr)                             // 5 -> "Hello"
+blocks.word_eq("abc", "abd")                                        // 0
+```
+
+Two properties worth knowing: `-1` is the only error channel (no tri-state to `match`, because
+`Outcome[i64]` still cannot be a parameter), and `word_map` writes a NUL after the result, so
+`o[0..n]` and `o` are both usable.
+
+Limits are the same as anywhere else: 8 bytes per `i64`, so `word_pack` silently keeps the first
+eight bytes — `"Hello, World!"` has 13, and `MODE_SLUG` output is 10, of which only 8 fit a packed
+number. Longer text stays in a `buf` and travels as `(ptr, len)`.
