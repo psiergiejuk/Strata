@@ -379,6 +379,38 @@ exit(main())
 EOF
 "$STRATA" check "$TMP/ro_bad4.core" 2>&1 | grep -q 'E8030'
 
+# Limity tablic kompilatora (v0.9.15): przekroczenie `fns[4096]` czy `const_arrs[256]` musi być
+# CZYTELNYM błędem, nie cichym zamazaniem sąsiednich tablic w BSS. Dokładnie to zjadło
+# StrataCommander: 1 290 funkcji przy limicie 1 024 dawało fałszywe E8025 i SIGSEGV kompilatora.
+: > "$TMP/manyfns.core"
+i=0
+while [ $i -lt 4100 ]; do printf 'fn zz%s() -> i64 { return %s }\n' "$i" "$i" >> "$TMP/manyfns.core"; i=$((i+1)); done
+printf 'fn main() -> i64 { return zz4099() }\nexit(main())\n' >> "$TMP/manyfns.core"
+set +e
+"$STRATA" build "$TMP/manyfns.core" -o "$TMP/manyfns.bin" > "$TMP/manyfns.out" 2>&1
+MANYFNS_RC=$?
+set -e
+[ "$MANYFNS_RC" -ne 0 ]
+grep -q 'compiler limit: table `fns` is full (4096/4096' "$TMP/manyfns.out"
+[ ! -f "$TMP/manyfns.bin" ]
+# ...i to samo dla tablic `const`: kiedyś po 64 wpisach kolejne po cichu się nie rejestrowały.
+: > "$TMP/manyconsts.core"
+i=0
+while [ $i -lt 300 ]; do printf 'const CC%s = [%s, 2, 3]\n' "$i" "$i" >> "$TMP/manyconsts.core"; i=$((i+1)); done
+printf 'fn main() -> i64 { return CC299[0] }\nexit(main())\n' >> "$TMP/manyconsts.core"
+set +e
+"$STRATA" build "$TMP/manyconsts.core" -o "$TMP/manyconsts.bin" > "$TMP/manyconsts.out" 2>&1
+MANYCONST_RC=$?
+set -e
+[ "$MANYCONST_RC" -ne 0 ]
+grep -q 'compiler limit: table `const_arrs` is full (256/256' "$TMP/manyconsts.out"
+# ...a 1 200 funkcji (blisko realnego zużycia Commandera) nadal się kompiluje i działa.
+: > "$TMP/f1200.core"
+i=0
+while [ $i -lt 1200 ]; do printf 'fn y%s() -> i64 { return %s }\n' "$i" "$i" >> "$TMP/f1200.core"; i=$((i+1)); done
+printf 'fn main() -> i64 { print("{y1199()}\\n")  return 0 }\nexit(main())\n' >> "$TMP/f1200.core"
+[ "$("$STRATA" run "$TMP/f1200.core")" = "1199" ]
+
 # `var a: [N]i64` (v0.9.11): tablica elementów 64-bitowych, granica = liczba elementów.
 cat > "$TMP/arr_ok.core" <<'EOF'
 fn main() -> i64 {
@@ -702,10 +734,11 @@ set -e
 printf '%s\n' "$REPL_V3_OUT" | grep -q 'legacy in-memory REPL v3'
 printf '%s\n' "$REPL_JIT_OUT" | grep -q 'legacy REPL v3'
 # ...a budżet G7 (616 KB = 630 784 B) jest realnie mniejszy. v0.9.14: przebieg E8030 (`.rodata`
-# write: tabela + fixpoint wrapperów + notowanie interpolacji) kosztuje 9 394 B analizy, więc pin
-# rośnie z 600 000 na 612 000 B przy zmierzonych 608 139 B. Zapas do G7 to 22 645 B — kolejny
-# moduł analizy wymaga już świadomej decyzji, nie "przy okazji".
-[ "$(wc -c < "$ROOT/build/stratac")" -lt 612000 ]
+# write: tabela + fixpoint wrapperów + notowanie interpolacji) kosztuje 9 394 B analizy; v0.9.15
+# dokłada guardy limitów i 13 nowych sprawdzeń granic (+2 774 B), więc pin to 620 000 B przy
+# zmierzonych 610 913 B. Zapas do G7 (630 784 B) to 19 871 B — kolejny moduł analizy wymaga
+# świadomej decyzji, nie "przy okazji".
+[ "$(wc -c < "$ROOT/build/stratac")" -lt 620000 ]
 
 # 16b) Native REPL v4 (`build/strata-repl` / `strata repl`, Core 0..7 + :save/:load/:time/:type/:del/:history + rollback; zero Python)
 REPL4_OUT="$(printf '%s\n' \

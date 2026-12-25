@@ -117,6 +117,46 @@ test "threshold and SIMD count" {
 
 ---
 
+## Compiler Internal Limits (hard, and no longer silent)
+
+Tabele kompilatora to statyczne BSS (zero `malloc`). Do `v0.9.14` przekroczenie rozmiaru tabeli
+**nie było sprawdzane** — zapis szedł w sąsiednią tablicę i kompilator albo kłamał (fałszywe
+`E8025`/`E2002` w niepowiązanym kodzie), albo kończył SIGSEGV. Zmierzone na StrataCommander
+(22 moduły, 12 417 linii): potrzebuje **1 290** funkcji i **178 423** tokenów, przy ówczesnych
+limitach **1 024** i **131 072** — oba pękły i to była przyczyna „niewyjaśnianych” błędów.
+
+Od `v0.9.15` każdy zapis do tabeli jest poprzedzony `lim_need(nazwa, użyte, max)`
+(`compiler/src/05_limits.core`), a rozmiary mają zapas 2–3x nad zmierzonym zużyciem:
+
+| Tabela | Limit | Zmierzone (StrataCommander) | Kto sprawdza |
+| --- | ---: | ---: | --- |
+| `tok` | 524 288 | 178 423 | `push_tok` (lexer) |
+| `fns` | 4 096 | 1 290 | `parse_fn` (2 ścieżki) |
+| `relocs` | 65 536 | 4 111 | `add_ro_reloc`/`add_rw_reloc`/`add_iat_reloc` |
+| `call_relocs` | 65 536 | 6 973 | 4 miejsca wywołań |
+| `bufs` | 1 024 | 193 (75% starego 256!) | `parse_buf_decl`, globalny `buf` |
+| `gvars` | 2 048 | 280 | `parse_var_decl` |
+| `consts` | 2 048 | 211 | `parse_const_decl` |
+| `tbls` | 512 | 33 | `table` (2 ścieżki) |
+| `const_arrs` | 256 | — | `const NAME = [..]` (był twardy `caid < 64`, który po cichu gubił wpisy) |
+| `rw_prm` / `rw_calls` | 512 / 256 | 0 w standardzie | przebieg `E8030` |
+| `rodata` | 1 MiB | — | `ro_put_str`, `emit_str_assign`, tablice `const` |
+
+Komunikat jest celowo „miękki”, bo to limit **kompilatora**, nie błąd w kodzie użytkownika:
+
+```
+error: compiler limit: table `fns` is full (4096/4096 entries in one compilation)
+  hint: split the program into more `import` modules (each module is compiled on its own),
+        or raise this table's size in compiler/src/00_state.core
+```
+
+**Co nadal nie jest w 100% pokryte (uczciwie):** pojedyncze zapisy bajtów do `.rodata`
+w wyrażeniach (`rodata[i] = b` w kilku miejscach `parse_expr`) nie mają sprawdzenia przed
+zapisem — chroni je rozmiar bufora 1 MiB i guardy w helperach znających długość
+(`ro_put_str`, `emit_str_assign`, pętla tablic `const`). Przy ponad 1 MiB literałów w jednym
+pliku granica może zostać przekroczona, zanim ktokolwiek to zauważy — to następny kandydat
+na `lim_need` w każdym z tych miejsc.
+
 ## Binary Layouts (W^X & Zero `libc`)
 
 - **Default Linux ELF64 (`build_elf64`):** 2 `PT_LOAD` segments — `#1` `PF_R|PF_X` (`.text` + `.rodata`), `#2` `PF_R|PF_W` (`.rwdata`, mapped `+0x1000` higher) — plus a non-loaded 72-byte **`STRACAP\x01`** trailer (`stack_max_bytes`, `cap_flags`, `cap_bits`, 384-bit syscall reachability bitmap).

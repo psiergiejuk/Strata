@@ -1,0 +1,48 @@
+# --- Compiler internal limits (twarde granice; żaden overflow nie może być cichy) ---
+#
+# Tabele kompilatora to statyczne BSS. Do v0.9.14 przekroczenie `fns[1024]` i `tok[131072]`
+# zamazywało sąsiednie tablice (`fn_psl`, `tok`) — objawiało się to fałszywym E8025 w środku
+# niepowiązanego kodu, a kończyło SIGSEGV w kompilatorze, bez słowa o prawdziwej przyczynie.
+# Zmierzone na StrataCommander (22 moduły, 12 417 linii): 1 290 funkcji i 178 423 tokenów —
+# oba limity pękły. Stąd: podniesione rozmiary (zapas 2–3x) ORAZ sprawdzenie przed każdym zapisem.
+#
+# Komunikat jest celowo „miękki”: mówi, co się stało, ile było, i co zrobić (podzielić na moduły
+# albo podnieść limit w compiler/src/00_state.core). Nie udaje błędu w kodzie użytkownika.
+
+fn lim_u64(n: i64) {
+    # Cyfra po cyfrze do 1-bajtowego bufora: `file_write_buf(2, lb + pos, 24 - pos)` gubiło
+    # starsze cyfry (mierzone: 4096 drukowane jako "40"), a komunikat o limicie musi mieć prawdziwe liczby.
+    buf d[8]
+    v = n
+    if v <= 0 {
+        d[0] = 48
+        file_write_buf(2, d, 1)
+        return
+    }
+    p = 1
+    loop p * 10 <= v and p < 1000000000000000000 { p = p * 10 }
+    loop p > 0 {
+        dg = v / p
+        d[0] = 48 + dg
+        file_write_buf(2, d, 1)
+        v = v - dg * p
+        p = p / 10
+    }
+}
+
+fn lim_fail(name: []u8, used: i64, max: i64) {
+    file_write(2, "error: compiler limit: table `")
+    file_write(2, name)
+    file_write(2, "` is full (")
+    lim_u64(used)
+    file_write(2, "/")
+    lim_u64(max)
+    file_write(2, " entries in one compilation)\n")
+    file_write(2, "  hint: split the program into more `import` modules (each module is compiled on its own),\n")
+    file_write(2, "        or raise this table's size in compiler/src/00_state.core\n")
+    exit(1)
+}
+
+fn lim_need(name: []u8, used: i64, max: i64) {
+    if used >= max { lim_fail(name, used, max) }
+}
