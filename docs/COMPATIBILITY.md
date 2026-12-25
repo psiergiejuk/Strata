@@ -52,6 +52,29 @@ Use `linux-x86_64` / `windows-x86_64` for anything production; treat `linux-arm6
 "structurally verified only" (`android-arm64` builds on the same encoder and carries the same caveat).
 
 
+### 1.2 `windows-x86_64`: what is lowered, degraded and refused
+
+The PE32+ back-end imports exactly six KERNEL32 routines (`ExitProcess`, `GetStdHandle`, `WriteFile`,
+`VirtualAlloc`, `USER32`/`GDI32` helpers for `extern` blocks), and every runtime feature is classified:
+
+| Feature | Behaviour on `windows-x86_64` |
+| --- | --- |
+| `print("lit")`, `print(i64)`, `print(f64)`, `print([]u8)`, `print("{expr}")` | **Lowered** to `GetStdHandle(-11)` + `WriteFile` (identical output to Linux) |
+| `expect(r, "msg")`, `-g` bounds check, top-level `?` | **Lowered** — message via `WriteFile`, then `ExitProcess(101)` (never a Linux `syscall`) |
+| `std.arena` / `std.tensor` allocation | **Lowered** — `__sys_shm_alloc` → `VirtualAlloc(MEM_COMMIT\|MEM_RESERVE, PAGE_READWRITE)`, free is a no-op (pages go at `ExitProcess`) |
+| `std.tensor` f32 (`TensorF32`, `matmul_f32`, `layernorm_f32`, `gelu_f32`, `bf16`/`fp16`) | **Works** via the scalar fallback: `__f32_get_at`/`__f32_set_at` are baseline SSE2 (`cvtss2sd`/`cvtsd2ss`), not AVX and not a stub |
+| AVX2 / AVX-512 kernels (`__f64_dot`, `__f32_gemm_avx2`, `__f32_softmax_ce`, …) | **Not reachable** — `__cpu_has_avx2_fma()`/`__cpu_has_avx512()` return `0`, so the scalar path is always taken |
+| `thread_spawn` / `thread_join` | **Degraded** — `thread_spawn` returns `0` (no thread is created), `thread_join` is a no-op; kernel splits that depend on a worker (e.g. parallel GEMM) run **both** halves inline |
+| `sleep_ms`, `time.now_ms`, `time.monotonic_ns` | **Compile-time error** (`__sys_time`/`__sys_monotonic_ns`/`__sys_sleep_ms` have no lowering) |
+| `file_open`, `file_read`, `file_read_to`, `file_write`, `file_write_buf`, `file_close` | **Compile-time error** — *"file_open is not implemented on this target (it would emit a Linux syscall); use linux-x86_64"* |
+| `__sys_wx_exec` / REPL | **Returns `-1`** (no JIT pages on Windows) |
+| ASLR / NX | `DllCharacteristics = 0x0160` (`NX_COMPAT | DYNAMIC_BASE | HIGH_ENTROPY_VA`) with a 12-byte `.reloc` section, so the loader can pick a random base (all code/data references were already RIP-relative) |
+
+The rule is the same as for ARM64: a construct either gets a correct PE32+ lowering, a documented
+degradation, or a **hard error** — never a Linux `syscall` byte pair (`0F 05`) smuggled into a `.exe`
+(that used to happen for `print(f64)` ×5, `print([]u8)` ×3 and `expect`; `scripts/test.sh` group 10 now
+pins `0F 05` count = 0 for all three).
+
 ---
 
 ## 2. Language & Toolchain Features × Target
@@ -63,7 +86,7 @@ Use `linux-x86_64` / `windows-x86_64` for anything production; treat `linux-arm6
 | `struct` (SROA), `enum`, `Option<T>`, `Result<T, E>` | Yes | Yes | Yes | No |
 | `table` (`SoA` / `AoS`), `buf`, `std.arena` | Yes | Yes | Yes | No |
 | `f64` SSE2 (0-ULP literals) | Yes | Yes | Yes | No |
-| AVX2 / AVX-512 runtime-dispatched SIMD (`table`, `std.tensor`) | Yes (CPUID fallback) | Partial (Win64 stubs for SIMD builtins) | Yes on Linux slice | No |
+| AVX2 / AVX-512 runtime-dispatched SIMD (`table`, `std.tensor`) | Yes (CPUID fallback) | Yes — scalar fallback only (baseline SSE2; the AVX/AVX-512 kernels stay Linux-only and `__cpu_has_avx2_fma` reports `0`) | Yes on Linux slice | No |
 | Opt-in `--vulkan` SPIR-V 1.3 GPU compute | Yes (graceful fallback) | No | No (Linux-only flag) | No |
 | `--protect` W^X XOR string obfuscation | Yes | Yes | Yes | No |
 | `--icon <file.ico>` / `strata.toml icon =` (`.rsrc`) | Note (validates `.ico`, stderr note: use `.desktop`) | Yes (`RT_ICON` + `RT_GROUP_ICON`, ≤512 KB, 1–32 imgs) | Yes (outer PE32+ `.rsrc`) | Note |
@@ -95,7 +118,7 @@ Use `linux-x86_64` / `windows-x86_64` for anything production; treat `linux-arm6
 | `crypto` | Yes | Partial | Pure hashes & `const_time_eq` portable; `random_i64` OS-backed |
 | `atomic` | Yes | Yes (`x86_64`) | Hardware `lock xadd` / `lock cmpxchg` / `mfence` |
 | `sync`, `channel` | Yes | Partial | `futex`-backed blocking paths are Linux-specific |
-| `time`, `datetime` | Yes | Partial | `datetime` math is pure; `time` uses OS clock/sleep |
+| `time`, `datetime` | Yes | Rejected at compile time | `datetime` math is pure; `time`/`sleep_ms` are built on `__sys_time`/`__sys_sleep_ms`, which have **no windows-x86_64 lowering** and are a hard error there |
 | `os` | Yes (`core1` syscalls) | Yes (`GetCurrentProcessId`) | Explicit `@target(linux)` / `@target(windows)` |
 | `process` | Yes (`fork`/`wait`/`run`/`run_capture`) | Partial (`pid`, `run`) | `fork`/`spawn_detached`/`run_capture` are `@target(linux)` |
 | `sys` | Yes (51 syscalls) | No | Linux `x86_64` raw syscalls (`@target(linux)`) |

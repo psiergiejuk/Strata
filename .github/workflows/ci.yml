@@ -54,6 +54,19 @@ jobs:
           ar = tensor.bf16_to_f32(ab)
           ah = tensor.to_fp16(af)
           a2 = tensor.fp16_to_f32(ah)
+          sf = tensor.zeros_f32_2d(2, 2)
+          _ = tensor.set_f32(sf, 3, 2.5)
+          # The scalar std.tensor f32 path is built on __f32_get_at / __f32_set_at. Those used to be
+          # stubbed to `xor eax, eax` on windows-x86_64, so every value below was silently 0.0 while
+          # this script still printed WIN_TENSOR_OK -- assert the numbers, not just "it ran".
+          if i64(tensor.get_f32(cf, 0)) != 4 { exit(1) }
+          if i64(tensor.get_f32(af, 3)) != 1 { exit(1) }
+          if i64(tensor.get_f32(ar, 0)) != 1 { exit(1) }
+          if i64(tensor.get_f32(a2, 0)) != 1 { exit(1) }
+          if i64(tensor.get_f32(sf, 3) * 2.0) != 5 { exit(1) }
+          if tensor.get_f32(gl, 0) <= 0.0 { exit(1) }
+          if tensor.get_f32(ln, 0) != 0.0 { exit(1) }
+          if i64(tensor.get(c, 0)) != 4 { exit(1) }
           tensor.ctx_destroy()
           print("WIN_TENSOR_OK")
           EOF
@@ -84,3 +97,5 @@ jobs:
           if ([System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes("hello_s2_prot.exe")).Contains("Hello, STRATA!")) { exit 1 }
           .\hello_s2_prot.exe | Out-String | ForEach-Object { if ($_ -notmatch "Hello, STRATA!") { exit 1 } }
           .\win_tensor_smoke.exe | Out-String | ForEach-Object { if ($_ -notmatch "WIN_TENSOR_OK") { exit 1 } }
+          # the smoke test now asserts real f32 values and exits 1 when one is wrong
+          if ($LASTEXITCODE -ne 0) { exit 1 }

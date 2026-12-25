@@ -623,6 +623,17 @@ fn build_pe64() -> i64 {
         img_size = rsrc_rva + align_up(rsrc_vsize, 0x1000)
         total_size = rsrc_foff + rsrc_raw
     }
+    # .reloc: ASLR needs a base-relocation directory even though every reference we emit is
+    # RIP-relative (RVA-based) -- without the directory the loader ignores DYNAMIC_BASE. One
+    # 12-byte block holding a single IMAGE_REL_BASED_ABSOLUTE (0) entry is enough: there is
+    # nothing to fix up, the section only has to exist.
+    n_sects = n_sects + 1
+    reloc_rva = img_size
+    reloc_vsize = 12
+    reloc_raw = 0x200
+    reloc_foff = total_size
+    img_size = reloc_rva + 0x1000
+    total_size = reloc_foff + reloc_raw
     if total_size > 2097152 {
         file_write(2, "stratac: PE32+ output exceeds 2 MB buffer\n")
         exit(2)
@@ -685,7 +696,7 @@ fn build_pe64() -> i64 {
     elf_u8(1)
     elf_u8(0)
     elf_u32(text_raw)
-    elf_u32(rdata_raw + data_raw + rsrc_raw)
+    elf_u32(rdata_raw + data_raw + rsrc_raw + reloc_raw)
     elf_u32(0)
     elf_u32(text_rva)
     elf_u32(text_rva)
@@ -703,7 +714,7 @@ fn build_pe64() -> i64 {
     elf_u32(0x200)
     elf_u32(0)
     elf_u16(3)
-    elf_u16(0x0100)
+    elf_u16(0x0160)
     elf_u64(0x100000)
     elf_u64(0x1000)
     elf_u64(0x100000)
@@ -717,7 +728,10 @@ fn build_pe64() -> i64 {
     elf_u32(40)
     elf_u32(rsrc_rva)
     elf_u32(rsrc_vsize)
-    elf_zeros(72)
+    elf_zeros(16)
+    elf_u32(reloc_rva)
+    elf_u32(reloc_vsize)
+    elf_zeros(48)
     elf_u32(rdata_rva)
     elf_u32(40)
     elf_zeros(24)
@@ -729,6 +743,7 @@ fn build_pe64() -> i64 {
     if has_icon == 1 {
         emit_pe_sect_hdr(46, 114, 115, 114, 99, 0, rsrc_vsize, rsrc_rva, rsrc_raw, rsrc_foff, 0x40000040)
     }
+    emit_pe_sect_hdr(46, 114, 101, 108, 111, 99, reloc_vsize, reloc_rva, reloc_raw, reloc_foff, 0x42000040)
 
     # Pad headers to 0x200 (0x50 + 24 + 240 + 120 = 464 -> 48 zeros)
     elf_zeros(0x200 - g_elf_len)
@@ -848,6 +863,13 @@ fn build_pe64() -> i64 {
     if has_icon == 1 {
         emit_pe_rsrc(rsrc_rva, rsrc_raw, rsrc_vsize)
     }
+
+    # 9) .reloc section: one ABSOLUTE block (page RVA, block size 12, one no-op entry)
+    elf_u32(text_rva)
+    elf_u32(12)
+    elf_u16(0)
+    elf_u16(0)
+    elf_zeros(reloc_raw - reloc_vsize)
     return total_size
 }
 

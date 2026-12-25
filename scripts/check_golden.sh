@@ -233,14 +233,19 @@ check_max_kb() {
         fail "G7: $f is ${sz_kb} KB (budget <= ${max_kb} KB)"
     fi
 }
-check_max_kb "$ROOT/build/stratac" 608
+# 612 KB: 608 KB was the round-5 ceiling (+1.1 KB for the __mem_copy emitters), and round 8
+# added ~1.2 KB: one target-aware write helper shared by the f64/[]u8 printers, the Windows
+# `expect` panic path, honest `win_unsupported()` rejects (file I/O + syscall builtins that
+# would otherwise emit a Linux `syscall` into a PE) and the PE32+ `.reloc` section that makes
+# DYNAMIC_BASE/HIGH_ENTROPY_VA effective. Kept tight on purpose: bump only with a justification.
+check_max_kb "$ROOT/build/stratac" 612
 check_max_kb "$ROOT/build/strata" 320
 check_max_kb "$ROOT/build/strata-pkg" 300
 if [ -f "$ROOT/docs/assets/logo.png" ]; then
     check_max_kb "$ROOT/docs/assets/logo.png" 150
 fi
 if [ "$FAIL" -eq 0 ]; then
-    pass "G7: binary and asset size budgets respected (stratac<=608K, strata<=320K, strata-pkg<=300K, logo<=150K)"
+    pass "G7: binary and asset size budgets respected (stratac<=612K, strata<=320K, strata-pkg<=300K, logo<=150K)"
 fi
 
 # ---------------------------------------------------------------------------
