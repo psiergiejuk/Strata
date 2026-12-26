@@ -157,6 +157,28 @@ zapisem — chroni je rozmiar bufora 1 MiB i guardy w helperach znających dług
 pliku granica może zostać przekroczona, zanim ktokolwiek to zauważy — to następny kandydat
 na `lim_need` w każdym z tych miejsc.
 
+### Size ratchet policy (`v0.9.29`)
+
+Budżety z G7 (rozmiar binarek) i ratchety z G5 (linie plików/funkcji) mają **jeden cel**: nie
+pozwolić, żeby kompilator rósł bez decyzji. Do `v0.9.28` były przy tym tak ciasne, że każda
+optymalizacja (rozwijanie pętli, inline, szybszy dispatcher) zapalała bramkę i stawiała wybór
+„kod albo CI”. Od `v0.9.29` obowiązuje jawne pierwszeństwo:
+
+> **Szybszy kod > mniejsza binarka.** Budżet `stratac` to **656 KB**, a bramka wymaga
+> **co najmniej 16 KB zapasu** nad zmierzonym rozmiarem (`G7: size budgets respected
+> (stratac 604K/656K, zapas 52K >= 16K)`). Budżet bez rezerwy jest błędem, nie sukcesem.
+
+Konsekwencje w praktyce:
+
+- liczby żyją w **jednym miejscu** — `scripts/check_golden.sh` (`G7_STRATAC_KB`, `G7_RESERVE_KB`),
+  a `scripts/test.sh` wyprowadza z nich swój pin (wcześniej pin 626 000 B był osobną, ręcznie
+  podnoszoną stałą i rozjeżdżał się z G7), i sprawdza w grupie `[34/35]`, że oba pliki mają tę
+  samą liczbę;
+- podniesienie budżetu jest **dozwolone i oczekiwane**, jeśli kupuje szybkość — ale musi być
+  świadome (wpis w CHANGELOG + uzasadnienie w komentarzu przy liczbie), nie „przy okazji”;
+- ratchety G5 dostały ten sam zapas (+100–120 linii na plikach, które są pod sufitem), bo
+  optymalizacje dopisują kod również w źródłach.
+
 ## Binary Layouts (W^X & Zero `libc`)
 
 - **Default Linux ELF64 (`build_elf64`):** 2 `PT_LOAD` segments — `#1` `PF_R|PF_X` (`.text` + `.rodata`), `#2` `PF_R|PF_W` (`.rwdata`, mapped `+0x1000` higher) — plus a non-loaded 72-byte **`STRACAP\x01`** trailer (`stack_max_bytes`, `cap_flags`, `cap_bits`, 384-bit syscall reachability bitmap).
@@ -175,7 +197,7 @@ Every `./scripts/test.sh` run enforces 9 zero-Python architectural invariants:
 4. **G4:** `std/` contains no `extern "C"`, `malloc()`, or `free()`.
 5. **G5:** anti-monster file/function line-count ratchets (new files `<= 1500` L, new fns `<= 320` L).
 6. **G6:** `tools/` reuses `strata_common.rd_u8`/`wr_u8` (no cloned `_rd8`/`_wr8` helpers).
-7. **G7:** binary & asset size budgets (`stratac <= 616K`, `strata <= 320K`, `strata-pkg <= 300K`, `logo.png <= 150K`).
+7. **G7:** binary & asset size budgets (`stratac <= 656K`, `strata <= 336K`, `strata-pkg <= 312K`, `logo.png <= 150K`), with a **mandatory reserve** — the budget must sit at least 16 KB above the measured size (see §*Size ratchet policy*).
 8. **G8:** all `docs/*.md` links in `README.md` and `AGENTS.md` resolve.
 9. **G9:** every binary `make bootstrap` produces is packaged by `.github/workflows/release.yml` (a built-but-unshipped tool is a release bug, not an optional extra).
 
