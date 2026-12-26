@@ -272,6 +272,22 @@ p.move(3, 4)          # lowers to p = Point.move(p, 3, 4)
 s = p.sum()           # or Point.sum(p)
   ```
 - **Internal ABI:** args 1..6 in `rdi`, `rsi`, `rdx`, `rcx`, `r8`, `r9`; args 7+ on stack right-to-left. Scalar return in `rax`; fat return (`[]u8`, `Option<T>`, `Result<T, E>`) in `(rax, rdx)`. `f64` values travel as 64-bit IEEE-754 bit-patterns in GPRs for internal calls.
+- **Struct as a return value (`v0.9.31`):** a function may return a `struct` — the value is built
+  into the caller's slots through a **hidden `sret` argument** (address of field 0, pushed *last*
+  so the callee reads it from `[rbp+16]`; every real parameter therefore sits 8 bytes higher):
+  ```strata
+  struct Vec2 { x: i64  y: i64 }
+  fn make(a: i64, b: i64) -> Vec2 { return Vec2(a, b) }
+  p = make(3, 4)          # p.x == 3, p.y == 4 — `p` is a real struct variable
+  print("{p.x},{p.y}")
+  ```
+  `return Vec2(...)`, `return <struct var>` and re-assignment (`p = make(10, 20)`) all work, and a
+  returned value can be used like any other struct (`p.sum()`, `p.x`, passing it to `@table`).
+  Using the call **as a value** (`make().x`, `f(make())`) is a hard `E8025` — assign it to a struct
+  variable first; that is what keeps the ABI honest. A struct as a **parameter** is still rejected
+  (`struct-by-value parameters are not supported`) — pass the fields instead. Before `v0.9.31` a
+  struct-returning function compiled but the value was garbage: `p.x` was `E2003` and using `p` as a
+  value segfaulted.
 
 ---
 
@@ -321,10 +337,18 @@ s = p.sum()           # or Point.sum(p)
 
 On `@layout(SoA)` tables, the compiler automatically lowers vectorized queries to 256-bit AVX2 (with scalar fallback via runtime CPUID dispatch):
 
-- `tbl.count(col op rhs)` — **only `>`, `<`, and `==`** are supported (not `>=`, `<=`, or `!=`), with signed `i64` constant RHS.
+- `tbl.count(col op rhs)` — `rhs` is a **column** (SIMD kernel; only `>`, `<`, `==`) or an
+  **integer constant** (since `v0.9.32`, scalar loop, all six operators `== != < <= > >=` and a
+  negative literal). Before `v0.9.32` a constant was misread as a column name and died with
+  `E2003 unknown table column '5'`.
 - `tbl.sum(col)`
 - `tbl.min(col)` / `tbl.max(col)`
-- `tbl.filter(col op rhs).sum(col2)` — fused single-pass pipeline
+- `tbl.avg(col)` — integer mean over **all rows** (`sum / rows`), implemented in `v0.9.32` with a
+  scalar loop (the AVX2 hsum + `div` upgrade is a later optimisation, not a semantics change).
+  Before `v0.9.32` `avg` was documented here and named in the `E8036` message but had no
+  implementation at all (`E2003 unknown table column 'avg'`).
+- `tbl.filter(col op rhs).sum(col2)` — fused single-pass pipeline; same `rhs` rule as `count`
+  (column → SIMD kernel with `>`, `<`, `==`; integer constant → scalar loop, all six operators).
 
 ### Column element widths (`v0.9.25`)
 
@@ -466,7 +490,8 @@ import mylib               # resolved relative to file dir, exe dir, -I, or --de
 
 Do **not** expect or generate:
 - `generics` (user-defined generic functions/structs)
-- `tuples`
+- struct-by-value **parameters** (`fn f(v: Vec2)` — fields only; returns *are* supported since `v0.9.31`)
+- full `tuples` (only 2-element `(i64, i64)` exists)
 - `closures` / lambdas / function pointers as first-class values
 - `async` / `await`
 - Garbage collection or implicit `malloc`

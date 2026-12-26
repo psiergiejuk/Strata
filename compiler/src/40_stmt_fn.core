@@ -877,8 +877,7 @@ fn parse_table_decl() {
             if neg == 1 { iv = 0 - iv }
             adv()
             if iv != 0 and idx < rows {
-                emit_hex("48B8")
-                emit_u64(iv)
+                emit_mov_rax_imm(iv)
                 emit_hu32("488981", idx * 8)
             }
             idx += 1
@@ -1014,8 +1013,7 @@ fn emit_load_slice_to_slots(ptr_slot: i64, len_slot: i64) {
         emit_hex("488D05")
         add_ro_reloc(ro_start)
         emit_hu32("488985", 0 - ptr_slot * 8)
-        emit_hex("48B8")
-        emit_u64(blen)
+        emit_mov_rax_imm(blen)
         emit_hu32("488985", 0 - len_slot * 8)
         return
     }
@@ -1909,8 +1907,7 @@ fn emit_fmt_to_buf() {
                 } else {
                     cid = find_const_idx(vs, vl)
                     if cid >= 0 {
-                        emit_hex("48B8")
-                        emit_u64(consts.val[cid])
+                        emit_mov_rax_imm(consts.val[cid])
                     } else if find_var_slot(vs, vl) < 0 and find_gvar_rw(vs, vl) >= 0 {
                         grw_p = find_gvar_rw(vs, vl)
                         emit_hex("488D05")
@@ -2049,8 +2046,7 @@ fn emit_print_str(s_start: i64, s_len: i64) {
                         is_f_pr = 0
                         cid = find_const_idx(vs, vl)
                         if cid >= 0 {
-                            emit_hex("48B8")
-                            emit_u64(consts.val[cid])
+                            emit_mov_rax_imm(consts.val[cid])
                         } else if find_var_slot(vs, vl) < 0 and find_gvar_rw(vs, vl) >= 0 {
                             grw_p = find_gvar_rw(vs, vl)
                             emit_hex("488D05")
@@ -2466,8 +2462,8 @@ fn emit_struct_method_call(sv: i64, fid: i64, out_base_slot: i64, already_in_par
                 blen = rodata_append_str(tok.start[aidx], tok.length[aidx])
                 emit_hex("488D05")
                 add_ro_reloc(ro_start)
-                emit_hex("5048B8")
-                emit_u64(blen)
+                emit_u8(0x50)
+                emit_mov_rax_imm(blen)
                 emit_u8(0x50)
                 nargs += 2
             } else if tok.kind[aidx] == 1 and (nxtk == 15 or nxtk == 5) and find_slicevar_slot(tok.start[aidx], tok.length[aidx]) >= 0 {
@@ -4031,6 +4027,37 @@ fn parse_stmt() -> i64 {
                 rhs_idx = rhs_idx + 2
             }
         }
+        # v0.9.31 (struct-by-value): `p = f(...)`, gdzie `f` zwraca strukturę. Alokujemy sloty pól,
+        # rejestrujemy `p` w `svars` i przekazujemy adres jako ukryty argument (sret). Wcześniej
+        # `p = make()` nie rejestrowało `p` wcale, więc `p.x` dawało E2003, a użycie `p` jako
+        # wartości kończyło się SIGSEGV (callee pisał pod adres ze śmieci).
+        if tok.kind[rhs_idx] == 1 and tok.kind[rhs_idx + 1] == 4 {
+            rsid = 0
+            rfn = find_fn_idx_exact(0, tok.start[rhs_idx], tok.length[rhs_idx])
+            if rfn >= 0 and fns.ret_sid_p1[rfn] > 0 { rsid = fns.ret_sid_p1[rfn] }
+            if rsid > 0 {
+                fc_r = structs.f_count[rsid - 1]
+                sv_r = find_svar_idx(s, l)
+                if sv_r >= 0 {
+                    base_r = svars.base_slot[sv_r]
+                } else {
+                    base_r = (g_var_cnt - g_var_base) + 1
+                    alloc_anon_slots(fc_r)
+                    svn = g_svar_cnt
+                    svars.start[svn] = s
+                    svars.length[svn] = l
+                    svars.sid[svn] = rsid - 1
+                    svars.base_slot[svn] = base_r
+                    g_svar_cnt = svn + 1
+                }
+                saved_dst_r = g_ret_sid_dst_slot
+                g_ret_sid_dst_slot = base_r
+                g_tok_i = rhs_idx
+                parse_expr()
+                g_ret_sid_dst_slot = saved_dst_r
+                return 0
+            }
+        }
         if tok.kind[rhs_idx] == 1 and tok.kind[rhs_idx + 1] == 4 {
             sid = find_struct_idx(tok.start[rhs_idx], tok.length[rhs_idx])
             if sid >= 0 {
@@ -4126,7 +4153,7 @@ fn parse_stmt() -> i64 {
         }
         slot = find_or_add_var(s, l)
         rg_a = vars.reg[g_var_base + slot - 1]
-        if is_prom_reg(rg_a) == 1 and try_reg_incdec_assign(s, l, idx + 2, rg_a) == 1 { return 0 }
+        if is_prom_reg(rg_a) == 1 and vars.nt_p1[g_var_base + slot - 1] == 0 and try_reg_fast_assign(s, l, idx + 2, rg_a) == 1 { return 0 }
         g_tok_i = idx + 2
         parse_value()
         if g_expr_is_f64 == 1 {
