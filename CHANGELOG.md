@@ -1,5 +1,32 @@
 # Changelog
 
+## v0.9.24 (nieopublikowane) — jedna statyczna pula dla `buf`/`table`
+
+Do `v0.9.23` **każda** deklaracja `buf`/`table` emitowała własne wywołanie `mmap`. Zmierzone:
+StrataCommander ma 186 globalnych deklaracji, czyli **186 syscalli `mmap` na samo uruchomienie**
+(plus kolejne przy każdym wejściu w funkcję z lokalnym `buf`). Teraz pierwsza globalna deklaracja
+otwiera **jeden** `mmap`, a każda następna dostaje `base + offset`.
+
+| pomiar | przed | po |
+|---|---|---|
+| program z 50 `buf` — wystąpień `mmap` w binarce | **50** | **1** |
+| program z 50 `buf` — rozmiar binarki | 4 042 B | **2 111 B** |
+| StrataCommander — `mmap` w binarce (poza jawnymi `sys.mmap` na framebuffer/obrazy) | 186 | **1** |
+| StrataCommander — binarka | 927 507 B | **915 100 B** (−12 407) |
+| `stratac` | 618 517 B | **615 853 B** (−2 664) |
+| `strata` (CLI) | 318 767 B | **314 996 B** (−3 771) |
+
+- **`compiler/src/10_emit_helpers.core`** — `emit_pool_open()` (jeden `mmap` z rozmiarem do
+  patchowania), `emit_pool_buf()` (`mov r11, [pool]; add r11, off; mov [slot], r11`),
+  `emit_pool_finish()` (patch rozmiaru po sparsowaniu całości — kompilator jest jednoprzebiegowy),
+  `emit_buf_storage()` (globalne → pula, lokalne i Windows → dotychczasowy `mmap`).
+- **`compiler/src/00_state.core`** — stan puli (`g_pool_slot/fix/total/done`).
+- **`compiler/src/81_arm64_stmt.core`** — `emit_pool_finish()` przed budową obrazu.
+- **`scripts/test.sh`** — nowa bramka: 20 globalnych buforów musi dać **1** wystąpienie wzorca
+  `mov rax, 9` w binarce (`od | grep`), plus asercja behawioralna `12`.
+- **Lokalne `buf` zostają na `mmap`** — funkcja może być wołana w pętli, a rekurencja nie jest
+  zabroniona, więc statyczna pula dla lokalnych byłaby współdzielona między wywołaniami.
+
 ## v0.9.23 (nieopublikowane) — stałe wyrażenia, literały, koniec trzech cichych zer
 
 Runda „naprawiamy to, co po cichu kłamie”. Cztery miejsca, w których kompilator liczył **złą

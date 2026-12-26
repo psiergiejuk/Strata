@@ -83,6 +83,11 @@ A `.core` file contains top-level declarations (`import`, `const`, `type`, `enum
 - **Qualified constant:** `mod.NAME` (`blocks.MODE_SLUG`, `game.BTN_LEFT`) — a module
   prefix may qualify a `const`, so named limits/tags do not have to be re-typed as magic numbers.
   Constants live in one flat namespace, so the prefix is for readability, not isolation.
+- **`buf`/`table` storage is pooled (`v0.9.24`):** all global `buf`/`table` declarations share **one**
+  `mmap` at startup; each gets its own `base + offset` slice of it. A program with 50 buffers emits
+  one `mmap` instead of 50 (and is ~2 KB smaller, because every `mmap` was ~30 bytes of code).
+  Local `buf` inside a function body still maps its own memory on entry — a function may be called
+  in a loop and recursion is not forbidden, so local storage cannot be shared.
 - **`.rodata` byte array constant:** `const LUT = [0x01, 0x02, 0x03]` (immutable, stored in `.rodata`).
 - **`buf` as a `[]u8` value (since `v0.9.7`):** a whole `buf` may be passed where `[]u8` is expected —
   `f(b)` passes `(ptr, len = buf size)`, no `b[0..N]` slicing needed. Passing a `buf` where a scalar is

@@ -573,6 +573,31 @@ fn main() -> i64 {
 exit(main())
 EOF
 [ "$("$STRATA" run "$TMP/const_expr_ok.core" | tr '\n' ' ')" = "7 5 8 493 20 " ]
+# Statyczna pula `buf`/`table` (v0.9.24): 20 globalnych buforów ma dawać DOKŁADNIE JEDNO `mmap`
+# w binarce (było: jedno na deklarację — StrataCommander miał 186 syscalli na samo uruchomienie).
+# Liczymy wzorzec `mov rax, 9` (0x48 0xC7 0xC0 09 00 00 00) w binarnym pliku.
+: > "$TMP/pool_ok.core"
+i=0
+while [ $i -lt 20 ]; do
+    printf 'buf p%d[64]\n' "$i" >> "$TMP/pool_ok.core"
+    i=$((i + 1))
+done
+cat >> "$TMP/pool_ok.core" <<'EOF'
+table pt[4] {
+    k: i64
+}
+p0[0] = 3
+p19[0] = 4
+pt.k[3] = 5
+fn main() -> i64 {
+    print(p0[0] + p19[0] + pt.k[3])
+    return 0
+}
+exit(main())
+EOF
+"$STRATA" build "$TMP/pool_ok.core" -o "$TMP/pool_ok.bin" 2>/dev/null
+[ "$("$TMP/pool_ok.bin" | tr '\n' ' ')" = "12 " ]
+[ "$(od -An -v -tx1 "$TMP/pool_ok.bin" | tr -d ' \n' | grep -o '48c7c009000000' | wc -l)" = "1" ]
 # E8034: cokolwiek niepoliczalnego w stałej deklaracji to TWARDY błąd (wcześniej ciche 6/0).
 printf 'const C = 2 * ghost\nprint(C)\n' > "$TMP/const_bad.core"
 "$STRATA" check "$TMP/const_bad.core" 2>&1 | grep -q 'E8034'
