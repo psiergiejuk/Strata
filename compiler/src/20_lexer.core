@@ -430,19 +430,12 @@ fn lex_range(start_i: i64, end_n: i64) -> i64 {
             if i < n { i = i + 1 }
             continue
         }
+        # `0x…` / `0o…` (v0.9.23: ósemkowe wcześniej dawało po cichu 0 — lexer czytał `0`,
+        # a `o755` stawał się osobnym identyfikatorem). Szczegóły w `lex_radix`.
         if c == 48 and i + 1 < n {
             nx = src[i + 1]
-            if nx == 120 or nx == 88 {
-                start = i
-                i += 2
-                val = 0
-                loop i < n {
-                    hv = hex_val(src[i])
-                    if hv < 0 { break }
-                    val = (val << 4) | hv
-                    i += 1
-                }
-                push_tok(2, start, i - start, val)
+            if nx == 120 or nx == 88 or nx == 111 or nx == 79 {
+                i = lex_radix(i, n)
                 continue
             }
         }
@@ -496,3 +489,26 @@ fn lex_range(start_i: i64, end_n: i64) -> i64 {
 
 fn lex_all() -> i64 = lex_range(0, g_src_len)
 
+# Literały o podstawie 16 (`0x1F`) i 8 (`0o755`). `i` wskazuje na `0`, zwraca indeks za literałem.
+# Cyfra spoza podstawy kończy literał (np. `0o189` → `0o1` + `89`, czyli błąd składni, nie ciche 0).
+fn lex_radix(i: i64, n: i64) -> i64 {
+    base = 16
+    if src[i + 1] == 111 or src[i + 1] == 79 { base = 8 }
+    start = i
+    i += 2
+    val = 0
+    loop i < n {
+        d = src[i]
+        if base == 8 and (d < 48 or d > 55) { break }
+        hv = hex_val(d)
+        if hv < 0 { break }
+        if base == 8 {
+            val = val * 8 + (d - 48)
+        } else {
+            val = (val << 4) | hv
+        }
+        i += 1
+    }
+    push_tok(2, start, i - start, val)
+    return i
+}

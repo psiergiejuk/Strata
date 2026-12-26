@@ -549,6 +549,36 @@ fn main() -> i64 {
 exit(main())
 EOF
 [ "$("$STRATA" run "$TMP/slice_write_ok.core" | tr '\n' ' ')" = "90 4 88 4 3 3 65 77 " ]
+# Stałe wyrażenia w deklaracjach (v0.9.23): `const C = 2 * 3 + 1` musi dać 7 (do 0.9.22 dawało 6,
+# bo ogon `+ 1` stawał się osobną instrukcją), `buf ring[A * B]` musi mieć 32 bajty (wcześniej 0
+# i wywalało się przy pierwszym zapisie), a `0o755` musi być 493 (wcześniej ciche 0).
+cat > "$TMP/const_expr_ok.core" <<'EOF'
+const A = 4
+const B = A * 2
+const C = 2 * 3 + 1
+buf ring[A * B]
+table t[A] {
+    a: i64
+}
+fn main() -> i64 {
+    ring[31] = 5
+    t.a[3] = 8
+    print(C)
+    print(ring[31])
+    print(t.a[3])
+    print(0o755)
+    print((2 + 3) * 4)
+    return 0
+}
+exit(main())
+EOF
+[ "$("$STRATA" run "$TMP/const_expr_ok.core" | tr '\n' ' ')" = "7 5 8 493 20 " ]
+# E8034: cokolwiek niepoliczalnego w stałej deklaracji to TWARDY błąd (wcześniej ciche 6/0).
+printf 'const C = 2 * ghost\nprint(C)\n' > "$TMP/const_bad.core"
+"$STRATA" check "$TMP/const_bad.core" 2>&1 | grep -q 'E8034'
+# E8033: globalny `var s: []T` — para (ptr,len) żyje w ramce, w funkcji czytała śmieci (ciche 0).
+printf 'var GS: []u8 = "global"\nfn f() -> i64 = GS.len\nprint(f())\n' > "$TMP/glob_slice.core"
+"$STRATA" check "$TMP/glob_slice.core" 2>&1 | grep -q 'E8033'
 # E8032 zostaje dla deklaracji BEZ inicjalizatora: `var s: []u8` wciąż wpadałoby w gałąź
 # `var a: [N]i64` (ival nieistniejącego indeksu -> 1 element) i po cichu gubiło `.len`.
 printf 'fn f() -> i64 {\n    var s: []u8\n    return 0\n}\nexit(f())\n' > "$TMP/slice_var_bad.core"

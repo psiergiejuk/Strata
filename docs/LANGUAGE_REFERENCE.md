@@ -69,7 +69,17 @@ A `.core` file contains top-level declarations (`import`, `const`, `type`, `enum
 | `buf name[N]` | Contiguous zero-initialized byte arena | `name.ptr` gives raw `i64` pointer; `name[i]` reads/writes `u8` |
 
 ### Constants & Globals
-- **Integer constant:** `const LIMIT = 1024` (must fit signed `i64`).
+- **Integer constant:** `const LIMIT = 1024` (must fit signed `i64`), and since `v0.9.23` the value is
+  a full **constant expression**: literals, earlier `const`s, parentheses and `+ - * / % << >> & |`
+  with normal precedence — `const C = 2 * 3 + 1` is `7`, `const D = (2 + 3) * 4` is `20`,
+  `const E = 1 << 6` is `64`. Anything else is a hard error `E8034`; before `v0.9.23` the parser read
+  only `val [op val]` and silently dropped the tail (`2 * 3 + 1` became `6`).
+- **Constant expressions size declarations too (`v0.9.23`):** `buf ring[LOG_CAP * LOG_SLOT]`,
+  `table slots[LANES * 2] { … }` and `var a: [A * 2]i64` all go through the same evaluator. Before,
+  each read a single token, so `buf ring[A * B]` was allocated with `0` bytes and failed on first write,
+  and `table t[MAX]` with a named bound was `E2003`/garbage.
+- **Octal and character literals:** `0o755` is `493` and `'A'` is `65` (`'\n'`, `'\t'` too).
+  Octal was silently `0` before `v0.9.23` (the lexer read `0` and then a separate identifier `o755`).
 - **Qualified constant:** `mod.NAME` (`blocks.MODE_SLUG`, `game.BTN_LEFT`) — a module
   prefix may qualify a `const`, so named limits/tags do not have to be re-typed as magic numbers.
   Constants live in one flat namespace, so the prefix is for readability, not isolation.
@@ -107,6 +117,9 @@ A `.core` file contains top-level declarations (`import`, `const`, `type`, `enum
   instead of a wrong value.
 - **`and` / `or` / `not` as values (`v0.9.20`):** `x = a > 1 and b < 2` stores `0`/`1`. Normalization
   happens only when the expression actually contains `and`/`or`, so plain `x = a + 4` stays `7`.
+- **`var s: []T` needs a function body (`E8033`, since `v0.9.23`):** the `(ptr, len)` pair lives in a
+  frame, so a *global* slice variable read from inside a function returned garbage (silently `0`).
+  Declare it inside a function, or use `buf b[N]` for storage that must outlive a call.
 - **`var s: []T = …` is a real slice declaration (`v0.9.21`; `v0.9.19` made it `E8032`):** the pair
   `(ptr, len)` lives in two frame slots, exactly like the plain `s = <slice>` binding, so `.len`,
   `.ptr`, `s[i]` and passing it to a `[]u8` parameter all work. Accepted initializers:

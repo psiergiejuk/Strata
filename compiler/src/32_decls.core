@@ -114,6 +114,11 @@ fn parse_var_decl() {
             ip = g_tok_i + 3
             loop tok.kind[ip] == 1 { ip += 1 }
             if tok.kind[ip] == 6 {
+                if g_in_fn == 0 {
+                    diag_err(g_tok_i, "E8033", "`var s: []T` at global scope is not supported: the (ptr,len) pair lives in a frame — declare it inside a function, or use `buf b[N]`")
+                    loop peek_kind() != 11 and peek_kind() != 12 { adv() }
+                    return
+                }
                 g_gvar_cnt = start_gid
                 rhs_i = ip + 1
                 # (a) literał napisu: mintuje rodata i sam zakłada parę slotów
@@ -160,9 +165,11 @@ fn parse_var_decl() {
             loop peek_kind() != 11 and peek_kind() != 12 { adv() }
             return
         }
-        cnt_a = tok.ival[g_tok_i + 2]
+        # liczba elementów to stałe wyrażenie (`var a: [N * 2]i64`), v0.9.23
+        g_tok_i = g_tok_i + 2
+        cnt_a = eval_const_expr()
         if cnt_a <= 0 { cnt_a = 1 }
-        g_tok_i = g_tok_i + 4
+        eat_req(31)
         # opcjonalne `i64`/`u8` po `]`; inne typy odrzucamy jawnie
         if peek_kind() == 1 {
             if tok_is(tok.start[g_tok_i], tok.length[g_tok_i], "u8") == 1 {
@@ -172,7 +179,7 @@ fn parse_var_decl() {
         }
         lim_need("bufs", g_buf_cnt, 1024)
         bid_a = g_buf_cnt
-        if bid_a < 256 {
+        if bid_a < 1024 {
             bufs.start[bid_a] = ns
             bufs.length[bid_a] = nl
             bufs.ro_off[bid_a] = ro_off
@@ -419,3 +426,114 @@ fn load_slicevar_value(ns: i64, nl: i64) -> i64 {
     g_expr_is_slice = 1
     return 1
 }
+
+# ---------------------------------------------------------------------------
+# Stałe wyrażenia (v0.9.23): `const X = 2 * 3 + 1`, `buf ring[A * B]`, `table t[MAX]`,
+# `var a[EXPR]i64`. Wcześniej x86-64 czytał POJEDYNCZY token (`tok.ival[nidx + 2]`), więc
+# `const C = 2 * 3 + 1` zapisywało 6 (ogon `+ 1` parser widział jako nową instrukcję i po cichu
+# gubił), `buf ring[A * B]` alokowało 0 bajtów, a `table t[MAX]` brało `ival` tokenu, który
+# wcale nie był liczbą. Teraz pełna drabina z priorytetami, odwołania do wcześniejszych stałych
+# i nawiasy; cokolwiek innego jest twardym błędem `E8034` (koniec cichego zera).
+# ---------------------------------------------------------------------------
+
+fn diag_const_expr(tidx: i64) {
+    diag_err(tidx, "E8034", "constant expression must use literals, earlier `const`s, parentheses and + - * / % << >> & |")
+}
+
+# 1 = po wyrażeniu stoi dozwolony terminator (EOL, `]`, przecinek); 0 = śmieci (już zgłoszone).
+fn const_expr_end() -> i64 {
+    k = peek_kind()
+    if k == 11 or k == 12 or k == 15 or k == 31 { return 1 }
+    diag_const_expr(g_tok_i)
+    loop peek_kind() != 11 and peek_kind() != 12 { adv() }
+    return 0
+}
+
+fn cexpr_prim() -> i64 {
+    neg = 0
+    loop peek_kind() == 8 {
+        if neg == 0 { neg = 1 } else { neg = 0 }
+        adv()
+    }
+    k = peek_kind()
+    v = 0
+    if k == 2 or k == 40 {
+        v = tok.ival[g_tok_i]
+        adv()
+    } else if k == 4 {
+        adv()
+        v = cexpr_bor()
+        eat_req(5)
+    } else if k == 1 {
+        s = tok.start[g_tok_i]
+        l = tok.length[g_tok_i]
+        ci = find_const_idx(s, l)
+        if ci >= 0 {
+            v = consts.val[ci]
+        } else if tok_is(s, l, "true") == 1 {
+            v = 1
+        } else if tok_is(s, l, "false") == 0 {
+            diag_const_expr(g_tok_i)
+        }
+        adv()
+    } else {
+        diag_const_expr(g_tok_i)
+    }
+    if neg == 1 { v = 0 - v }
+    return v
+}
+
+fn cexpr_mul() -> i64 {
+    v = cexpr_prim()
+    loop peek_kind() == 9 or peek_kind() == 10 or peek_kind() == 38 {
+        op = peek_kind()
+        adv()
+        r = cexpr_prim()
+        if op == 9 { v = v * r }
+        if op == 10 and r != 0 { v = v / r }
+        if op == 38 and r != 0 { v = v - (v / r) * r }
+    }
+    return v
+}
+
+fn cexpr_add() -> i64 {
+    v = cexpr_mul()
+    loop peek_kind() == 7 or peek_kind() == 8 {
+        op = peek_kind()
+        adv()
+        r = cexpr_mul()
+        if op == 7 { v = v + r } else { v = v - r }
+    }
+    return v
+}
+
+fn cexpr_shift() -> i64 {
+    v = cexpr_add()
+    loop peek_kind() == 27 or peek_kind() == 28 {
+        op = peek_kind()
+        adv()
+        r = cexpr_add()
+        if op == 27 { v = v << r } else { v = v >> r }
+    }
+    return v
+}
+
+fn cexpr_band() -> i64 {
+    v = cexpr_shift()
+    loop peek_kind() == 24 {
+        adv()
+        v = v & cexpr_shift()
+    }
+    return v
+}
+
+fn cexpr_bor() -> i64 {
+    v = cexpr_band()
+    loop peek_kind() == 25 {
+        adv()
+        v = v | cexpr_band()
+    }
+    return v
+}
+
+fn eval_const_expr() -> i64 = cexpr_bor()

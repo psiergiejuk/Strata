@@ -1,0 +1,84 @@
+//! Testy stałych wyrażeń w deklaracjach (`v0.9.23`): `const`, `buf`, `table`, `var a: [N]T`.
+//!
+//! Do `v0.9.22` x86-64 czytał **pojedynczy token** (`tok.ival[nidx + 2]`):
+//!   * `const C = 2 * 3 + 1` zapisywało `6` — ogon `+ 1` stawał się osobną instrukcją i ginął,
+//!   * `buf ring[A * B]` alokowało `0` bajtów (pierwszy zapis się wywalał),
+//!   * `table t[MAX]` brało `ival` tokenu, który nie był liczbą,
+//!   * `var a: [K * 2]i64` liczyło 1 element.
+//! Teraz obowiązuje jedna drabina (`eval_const_expr`: priorytety, nawiasy, `<< >> & |`,
+//! odwołania do wcześniejszych stałych), a wszystko inne to `E8034`.
+//!
+//! Sprawdzamy też literały ósemkowe (`0o755` dawało po cichu `0`) i znakowe (`'A'` = 65).
+
+buf RING[64]
+table T[8] {
+    a: i64
+}
+
+const A = 4
+const B = A * 2
+const C = 2 * 3 + 1
+const D = (2 + 3) * 4
+const E = 1 << 6
+const F = 240 & 15
+const G = 1 | 6
+
+@tag("lang")
+test "const: priorytety, nawiasy, przesunięcia, bitowe, referencje" {
+    assert(C == 7)
+    assert(D == 20)
+    assert(E == 64)
+    assert(F == 0)
+    assert(G == 7)
+    assert(B == 8)
+}
+
+@tag("lang")
+test "buf z rozmiarem z wyrażenia stałego" {
+    assert(ring_last() == 5)
+    assert(buf_size() == 32)
+}
+
+@tag("lang")
+test "table z liczbą wierszy z wyrażenia stałego" {
+    set_cell(6)
+    assert(get_cell() == 42)
+}
+
+@tag("lang")
+test "var a: [wyrażenie]i64" {
+    assert(arr_last() == 9)
+}
+
+@tag("lang")
+test "literały: ósemkowy i znakowy" {
+    assert(octal() == 493)
+    assert(char_a() == 65)
+}
+
+// --- programy testowe ---
+
+// RING ma A * B = 32 bajty; ostatni prawidłowy indeks to 31.
+fn ring_last() -> i64 {
+    RING[31] = 5
+    return RING[31]
+}
+
+fn buf_size() -> i64 = A * B
+
+fn set_cell(i: i64) -> i64 {
+    T.a[i] = 42
+    return i
+}
+
+fn get_cell() -> i64 = T.a[6]
+
+fn arr_last() -> i64 {
+    var a: [A * 2]i64
+    a[7] = 9
+    return a[7]
+}
+
+fn octal() -> i64 = 0o755
+
+fn char_a() -> i64 = 'A'
