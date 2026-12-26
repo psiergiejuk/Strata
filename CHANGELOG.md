@@ -1,5 +1,36 @@
 # Changelog
 
+## v0.9.23 (nieopublikowane) — stałe wyrażenia, literały, koniec trzech cichych zer
+
+Runda „naprawiamy to, co po cichu kłamie”. Cztery miejsca, w których kompilator liczył **złą
+wartość bez żadnej diagnostyki**, plus dwa błędy własne z `v0.9.21`:
+
+| objaw (zmierzony) | przed | po |
+|---|---|---|
+| `const C = 2 * 3 + 1` | **6** (ogon `+ 1` ginął jako osobna instrukcja) | **7** |
+| `buf ring[A * B]` (A=4, B=8) | 0 bajtów → crash przy `ring[31]` | 32 bajty, `ring[31] = 5` działa |
+| `table t[ROWS]` z `const ROWS` | `ival` obcego tokenu | 6 wierszy, `t.a[5]` działa |
+| `var a: [K * 2]i64` | 1 element | `A * 2` elementów |
+| `m = 0o755` | **0** (lekser: `0` + ident `o755`) | **493** |
+| globalny `var GS: []u8 = "global"` → `GS.len` w funkcji | **0** (para w ramce `_start`) | twardy `E8033` |
+| >256 buforów: `var a: [N]i64` | cicho niezarejestrowany → mylące `E2003` | limit 1024 z `lim_need` |
+| `const C = 2 * ghost` | ciche 0 | twardy `E8034` |
+
+- **`compiler/src/32_decls.core`** — nowa drabina `eval_const_expr` (`cexpr_prim/mul/add/shift/band/bor`):
+  priorytety, nawiasy, odwołania do wcześniejszych stałych, `+ - * / % << >> & |`, unarne `-`;
+  `const_expr_end()` pilnuje, żeby po wyrażeniu nie zostały śmieci.
+- **`compiler/src/40_stmt_fn.core`** — `const`, `parse_buf_decl`, `parse_table_decl` i `var a: [N]T`
+  liczą rozmiary przez `eval_const_expr` (blok `val [op val]` zniknął — 20 linii mniej).
+- **`compiler/src/20_lexer.core`** — `lex_radix()` obsługuje `0x` i `0o`; cyfra spoza podstawy kończy
+  literał (czyli `0o189` to błąd składni, nie ciche zero).
+- **`std/mem.core`** — publiczne `rd8`/`wr8` (ten sam prymityw co `std.arena`, więc migracja aplikacji
+  nie zmienia zachowania).
+- **Testy:** nowy `tests/test_const_decl.core` (5 przypadków); `scripts/test.sh` dostaje blok
+  `const_expr_ok.core` (`7 5 8 493 20`) oraz asercje `E8034` i `E8033`.
+- **Migracja konsumenta:** StrataCommander — **1037** wywołań `arena.rd8/wr8` → `mem.rd8/wr8`
+  w 23 plikach, a `log.core:_set_ts` zapisuje znacznik czasu **jednym** 8-bajtowym store'em
+  (`mem.wr64_le`) zamiast ośmiu read-modify-write przez `wr8`. Wszystkie 5 self-testów PASS.
+
 ## v0.9.22 (nieopublikowane) — zapis przez slice + warianty slice'owe w `std`
 
 Runda porządkująca: sprawdzenie i **odkręcenie nieprawdziwej dokumentacji**. `std/mem.core`

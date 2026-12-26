@@ -805,9 +805,11 @@ fn parse_buf_decl() {
     nidx = g_tok_i
     ns = tok.start[nidx]
     nl = tok.length[nidx]
-    # name '[' size ']'
-    sz = tok.ival[nidx + 2]
-    g_tok_i = nidx + 4
+    # name '[' size ']' — rozmiar to stałe wyrażenie (`buf ring[A * B]`), v0.9.23
+    g_tok_i = nidx + 2
+    sz = eval_const_expr()
+    eat_req(31)
+    if sz <= 0 { sz = 1 }
     ro_off = alloc_rw_slot8()
     lim_need("bufs", g_buf_cnt, 1024)
     bid = g_buf_cnt
@@ -827,8 +829,11 @@ fn parse_table_decl() {
     nidx = g_tok_i
     ns = tok.start[nidx]
     nl = tok.length[nidx]
-    rows = tok.ival[nidx + 2]
-    g_tok_i = nidx + 4
+    # liczba wierszy to stałe wyrażenie (`table t[SLOTS * LANES]`), v0.9.23
+    g_tok_i = nidx + 2
+    rows = eval_const_expr()
+    eat_req(31)
+    if rows <= 0 { rows = 1 }
     if peek_kind() == 6 {
         adv()
         eat(30)
@@ -3138,38 +3143,20 @@ fn parse_stmt() -> i64 {
             }
             return 0
         }
-        # name '=' val [op val] (supports unary '-' and +, -, *, /, %)
-        cval = 0
-        if tok.kind[vidx] == 8 {
-            cval = 0 - tok.ival[vidx + 1]
-            g_tok_i = vidx + 2
-        } else {
-            cval = tok.ival[vidx]
-            g_tok_i = vidx + 1
+        # name '=' <stałe wyrażenie> — od v0.9.23 pełna drabina (priorytety, nawiasy,
+        # odwołania do wcześniejszych stałych) w `eval_const_expr` (32_decls). Do 0.9.22
+        # czytany był jeden `val [op val]`, więc `const C = 2 * 3 + 1` dawało 6 (ogon `+ 1`
+        # stawał się osobną instrukcją i ginął bez diagnostyki).
+        g_tok_i = vidx
+        cval = eval_const_expr()
+        if const_expr_end() == 1 {
+            lim_need("consts", g_const_cnt, 2048)
+            cid = g_const_cnt
+            consts.start[cid] = ns
+            consts.length[cid] = nl
+            consts.val[cid] = cval
+            g_const_cnt = cid + 1
         }
-        cop = peek_kind()
-        if cop == 7 or cop == 8 or cop == 9 or cop == 10 or cop == 38 {
-            rpos = g_tok_i + 1
-            rval = 0
-            if tok.kind[rpos] == 8 and tok.kind[rpos + 1] == 2 {
-                rval = 0 - tok.ival[rpos + 2]
-                g_tok_i = rpos + 3
-            } else if tok.kind[rpos] == 2 {
-                rval = tok.ival[rpos]
-                g_tok_i = rpos + 1
-            }
-            if cop == 7 { cval = cval + rval }
-            if cop == 8 { cval = cval - rval }
-            if cop == 9 { cval = cval * rval }
-            if cop == 10 and rval != 0 { cval = cval / rval }
-            if cop == 38 and rval != 0 { cval = cval - (cval / rval) * rval }
-        }
-        lim_need("consts", g_const_cnt, 2048)
-        cid = g_const_cnt
-        consts.start[cid] = ns
-        consts.length[cid] = nl
-        consts.val[cid] = cval
-        g_const_cnt = cid + 1
         return 0
     }
     if tok_is(s, l, "type") == 1 {
