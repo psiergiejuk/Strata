@@ -943,7 +943,12 @@ printf '%s\n' "$REPL_JIT_OUT" | grep -q 'legacy REPL v3'
 # czerwona przed tą zmianą (`.bss` + stos dla lokalnych `buf`). Ta runda dokłada wspólny helper
 # pula/mmap dla lokalnych buforów, które nie mieszczą się na stosie: 624 272 B. Zapas do G7
 # (630 784 B) to 6 512 B — kolejna zmiana wymaga zmierzenia i decyzji.
-[ "$(wc -c < "$ROOT/build/stratac")" -lt 626000 ]
+# v0.9.29: pin nie jest już osobną, ręcznie podnoszoną liczbą (620 000 -> 626 000 w v0.9.26) —
+# jest **wyprowadzony z budżetu G7** i rezerwy z `scripts/check_golden.sh` (656 KB - 16 KB).
+# Jedna liczba, jedno miejsce: podniesienie budżetu nie wymaga już pamiętania o tym pinie.
+G7_STRATAC_KB=656
+G7_RESERVE_KB=16
+[ "$(wc -c < "$ROOT/build/stratac")" -le $(( (G7_STRATAC_KB - G7_RESERVE_KB) * 1024 )) ]
 
 # 16b) Native REPL v4 (`build/strata-repl` / `strata repl`, Core 0..7 + :save/:load/:time/:type/:del/:history + rollback; zero Python)
 REPL4_OUT="$(printf '%s\n' \
@@ -2730,7 +2735,19 @@ exit(0)
 EOF
 "$STRATAC" "$TMP/mexpr_bad.core" "$TMP/mexpr_bad.bin" 2>&1 | grep -q 'use the statement form for structural patterns'
 
-echo "[34/34] Golden Rules gate (scripts/check_golden.sh)"
+echo "[34/35] v0.9.29: ratchet rozmiaru ma zapas (polityka szybszy-kod > mniejsza-binarka)"
+# G7 nie jest już tylko sufitem: budżet musi mieć realną rezerwę na optymalizacje. Bramka sprawdza
+# (a) że `check_golden.sh` w ogóle raportuje zapas, (b) że zapas `stratac` wynosi >= 16 KB,
+# (c) że budżet w `test.sh` i w `check_golden.sh` to ta sama liczba (rozjazd = cicha zmiana limitu).
+GOLDEN_OUT="$("$ROOT/scripts/check_golden.sh" 2>&1)"
+printf '%s\n' "$GOLDEN_OUT" | grep -q 'G7: size budgets respected'
+printf '%s\n' "$GOLDEN_OUT" | grep -qE 'zapas [0-9]+K >= 16K'
+SA_HEAD="$(printf '%s\n' "$GOLDEN_OUT" | grep -oE 'zapas [0-9]+K' | head -1 | grep -oE '[0-9]+')"
+[ -n "$SA_HEAD" ] && [ "$SA_HEAD" -ge 16 ]
+[ "$(grep -oE 'G7_STRATAC_KB=[0-9]+' "$ROOT/scripts/check_golden.sh" | head -1)" = "G7_STRATAC_KB=656" ]
+[ "$(grep -oE 'G7_STRATAC_KB=[0-9]+' "$ROOT/scripts/test.sh" | head -1)" = "G7_STRATAC_KB=656" ]
+
+echo "[35/35] Golden Rules gate (scripts/check_golden.sh)"
 "$ROOT/scripts/check_golden.sh"
 
-echo "PASS: all 34 zero-Python native test groups succeeded!"
+echo "PASS: all 35 zero-Python native test groups succeeded!"

@@ -73,7 +73,7 @@ STRATA now ships on **`main`** a **zero-libc, zero-Python native classifier and 
 
 *(See [CORE8.md](CORE8.md) and [BLOCKS_REFERENCE.md](BLOCKS_REFERENCE.md) for the full `Core 8` specification and all 117 starter blocks.)*
 
-*(GC note: **no GC exists in `Core 0–5`** (100% explicit memory) and **no GC or hidden ARC exists in `Core 6`** (explicit arena + `deinit`). **`Core 7`** adds deterministic zero-`libc` slab ARC + Perceus reuse-in-place, still with **zero tracing GC and zero stop-the-world pauses**. Tooling note: on `0.9.0`, `Core 6/7` syntax (`class`, `value class`, `soa class`, `interface`, `with`, `@shared`, `weak`, `borrow`, `@no_rc`, `fused` pipelines, `??`) compiles through the dedicated **`build/strata-c67`** lowering pass (`tools/strata_c67.core`, `Core 7 → Core 6 → Core 5`) without exceeding `stratac <= 616K`; `examples/levels/core6_*.core` and `core7_*.core` also run directly via `exp.core67.*`. See [CORE6_CORE7.md](CORE6_CORE7.md).)*
+*(GC note: **no GC exists in `Core 0–5`** (100% explicit memory) and **no GC or hidden ARC exists in `Core 6`** (explicit arena + `deinit`). **`Core 7`** adds deterministic zero-`libc` slab ARC + Perceus reuse-in-place, still with **zero tracing GC and zero stop-the-world pauses**. Tooling note: on `0.9.0`, `Core 6/7` syntax (`class`, `value class`, `soa class`, `interface`, `with`, `@shared`, `weak`, `borrow`, `@no_rc`, `fused` pipelines, `??`) compiles through the dedicated **`build/strata-c67`** lowering pass (`tools/strata_c67.core`, `Core 7 → Core 6 → Core 5`) without exceeding `stratac <= 656K`; `examples/levels/core6_*.core` and `core7_*.core` also run directly via `exp.core67.*`. See [CORE6_CORE7.md](CORE6_CORE7.md).)*
 
 ---
 
