@@ -693,6 +693,8 @@ fn compile_arm64_and_write(out_p: []u8) {
     ph_cnt = 1 + has_ro + has_rw
     if g_android == 1 { ph_cnt += 2 }
     g_elf_len = 0
+    g_elf_flushed = 0
+    if g_check_mode == 0 { elf_set_out_path(out_p) }
     elf_u8(0x7F); elf_u8(69); elf_u8(76); elf_u8(70)
     elf_u8(2); elf_u8(1); elf_u8(1); elf_u8(0)
     for zi in 0..8 { elf_u8(0) }
@@ -752,11 +754,10 @@ fn compile_arm64_and_write(out_p: []u8) {
         if g_android == 1 { print("{\"schema_version\":\"1.0\",\"ok\":true,\"command\":\"build\",\"target\":\"android-arm64\",\"functions\":{g_fn_cnt},\"bytes\":{tot}}") }
         else { print("{\"schema_version\":\"1.0\",\"ok\":true,\"command\":\"build\",\"target\":\"linux-arm64\",\"functions\":{g_fn_cnt},\"bytes\":{tot}}") }
     }
-    wfd = file_open(out_p, "wx")
-    if wfd < 0 { print("stratac: failed to open output file (errno={wfd})"); exit(3) }
-    wret = file_write_buf(wfd, elf, tot)
-    file_close(wfd)
-    if wret != tot { file_write(2, "stratac: short write or I/O error writing ARM64 output\n"); exit(3) }
+    if g_check_mode == 0 { elf_open_out() }
+    elf_flush()
+    if g_out_fd > 0 { file_close(g_out_fd) }
+    if g_elf_flushed != tot { file_write(2, "stratac: short write or I/O error writing ARM64 output\n"); exit(3) }
     exit(0)
 }
 
@@ -806,6 +807,9 @@ if g_err_cnt > 0 {
 }
 # v0.9.24: dopełnij rozmiar statycznej puli `buf`/`table` (jedno `mmap` na program).
 emit_pool_finish()
+# v0.9.25: strumieniowy zapis obrazu — plik otwieramy PRZED budową, żeby nadmiar
+# ponad okno bufora leciał na dysk na bieżąco (koniec z sufitem 2 MB).
+if g_check_mode == 0 { elf_set_out_path(out_path) }
 total = 0
 if g_win64 == 1 {
     total = build_pe64()
@@ -1062,14 +1066,10 @@ if has_out == 0 {
 if total < 0 {
     exit(3)
 }
-wfd = file_open(out_path, "wx")
-if wfd < 0 {
-    print("stratac: failed to open output file (errno={wfd})")
-    exit(3)
-}
-wret = file_write_buf(wfd, elf, total)
-file_close(wfd)
-if wret != total {
+if g_check_mode == 0 { elf_open_out() }
+elf_flush()
+if g_out_fd > 0 { file_close(g_out_fd) }
+if g_elf_flushed != total {
     file_write(2, "stratac: short write or I/O error writing output binary\n")
     exit(3)
 }

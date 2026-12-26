@@ -306,6 +306,34 @@ On `@layout(SoA)` tables, the compiler automatically lowers vectorized queries t
 - `tbl.min(col)` / `tbl.max(col)`
 - `tbl.filter(col op rhs).sum(col2)` — fused single-pass pipeline
 
+### Column element widths (`v0.9.25`)
+
+A `table t[N] { ... }` column declared `u8` is stored as **1 byte** per row, `u32` as **4 bytes**,
+and every other column type as 8 bytes. Row offsets are packed cumulatively
+(`col_off = sum(rows * elem)`), so a 285 KB `i64` table of bytes becomes ~36 KB.
+
+```strata
+table T[3] {
+    k: u8        # 1 B / row, loaded with `movzx`
+    v: u32       # 4 B / row, loaded with `mov eax`
+    w: i64       # 8 B / row
+}
+T.k[i] = 200      # store: `mov [rcx], al`  (`+=` -> `add`, `-=` -> `sub`)
+x = T.k[i]        # read:   `movzx rax, byte [rcx]`
+```
+
+Rules that come with the narrow widths:
+
+- **Stores truncate.** `T.k[0] = 1000` keeps `1000 & 0xFF` = 232 — a `u8` cell is one byte, exactly
+  like a `u8` field anywhere else. There is no silent 8-byte widening.
+- **`+=` / `-=` work on `u8`/`u32` cells** (`add [rcx], al` / `sub [rcx], eax`); `*=` is a hard
+  **E8036** error — read the cell, compute, assign.
+- **AVX2 aggregates need 8-byte columns.** `t.sum(c)`, `t.min(c)`, `t.max(c)`, `t.avg(c)`,
+  `t.count(...)` and `filter(...).sum(...)` run the 8-byte SIMD/scalar kernels, so on a `u8`/`u32`
+  column they are rejected with **E8036** instead of returning garbage. Widen the column to `i64`
+  (or loop manually) if you need aggregates.
+- The `table t[N] = [1, 2, 3]` shorthand always creates 8-byte elements (it has no column types).
+
 ---
 
 ## 10. Built-In Testing & Mocking

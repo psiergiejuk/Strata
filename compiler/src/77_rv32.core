@@ -370,6 +370,11 @@ fn rv_compile_and_write(out_p: []u8) {
     }
     # Pack ESP32-C3 0xE9 firmware image into elf[] buffer
     g_elf_len = 0
+    g_elf_flushed = 0
+    # v0.9.25: plik otwieramy przed pakowaniem — obraz może przekroczyć okno bufora.
+    fd = file_open(out_p, "w")
+    if fd < 0 { rv_err("cannot open output firmware file") }
+    g_out_fd = fd
     # 8B common header: E9, 1 seg, DIO(2), 4MB/40MHz(0x20), entry=0x40380000
     elf_u8(0xE9); elf_u8(1); elf_u8(2); elf_u8(0x20); elf_u32(RV_IRAM_BASE)
     # 16B extended header: wp=0xEE, drv=0, chip_id=5 (ESP32-C3), max_rev=0xFFFF, hash=0
@@ -380,8 +385,6 @@ fn rv_compile_and_write(out_p: []u8) {
     for i in 0..g_code_len { b = code[i] & 0xFF; elf_u8(b); ck = ck ^ b }
     loop ((g_elf_len + 1) & 15) != 0 { elf_u8(0) }
     elf_u8(ck)
-    fd = file_open(out_p, "w")
-    if fd < 0 { rv_err("cannot open output firmware file") }
-    file_write_buf(fd, elf, g_elf_len)
+    elf_flush()
     file_close(fd)
 }

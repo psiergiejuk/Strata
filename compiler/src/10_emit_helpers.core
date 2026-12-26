@@ -417,10 +417,68 @@ fn emit_avx2_hsum_ymm0() {
     emit_hex("C5F877")
 }
 
+# ---------------------------------------------------------------------------
+# Strumieniowy obraz wyjściowy (v0.9.25). Do 0.9.24 cały obraz (sufit 2 MB) leżał
+# w `buf elf[]` i szedł na dysk jednym `file_write_buf` po zbudowaniu. Teraz bufor
+# jest tylko oknem (262144 B): nadmiar jest zrzucany na dysk na bieżąco.
+# `g_elf_len` pozostaje LOGICZNYM rozmiarem obrazu — wszystkie offsety w emiterach
+# działają bez zmian. `g_elf_flushed` = ile bajtów jest już w pliku.
+# Backpatch (`elf_put_*_at`) w obszar zrzucony idzie przez `lseek` na dysk; w trybie
+# `check` (brak pliku) zrzut jest odrzucany, a licznik bajtów zostaje poprawny.
+# ---------------------------------------------------------------------------
+@target(linux)
+@arch(x86_64)
+core1 fn elf_lseek(fd: i64, off: i64, whence: i64) -> i64 clobbers(rax, rcx, r11) {
+    rax = 8
+    syscall
+    ret
+}
+
+fn elf_disk_patch(p: i64, b: i64) {
+    if g_out_fd <= 0 { return }
+    elf_pb[0] = b & 0xFF
+    elf_lseek(g_out_fd, p, 0)
+    file_write_buf(g_out_fd, elf_pb, 1)
+    elf_lseek(g_out_fd, g_elf_flushed, 0)
+}
+
+fn elf_set_out_path(p: []u8) {
+    n = p.len
+    for i in 0..n { g_out_path[i] = p[i] }
+    g_out_path[n] = 0
+    g_out_path_len = n
+}
+
+fn elf_open_out() {
+    if g_out_fd > 0 { return }
+    g_out_fd = file_open(g_out_path, "wx")
+    if g_out_fd < 0 {
+        print("stratac: failed to open output file (errno={g_out_fd})")
+        exit(3)
+    }
+}
+
+fn elf_flush() {
+    pend = g_elf_len - g_elf_flushed
+    if pend <= 0 { return }
+    elf_open_out()
+    if g_out_fd > 0 {
+        file_write_buf(g_out_fd, elf, pend)
+        elf_lseek(g_out_fd, g_elf_len, 0)
+    }
+    g_elf_flushed = g_elf_len
+}
+
+fn elf_set_at(p: i64, v: i64) {
+    q = p - g_elf_flushed
+    if q >= 0 { elf[q] = v & 0xFF } else { elf_disk_patch(p, v) }
+}
+
 fn elf_u8(b: i64) {
-    p = g_elf_len
-    elf[p] = b & 0xFF
-    g_elf_len = p + 1
+    q = g_elf_len - g_elf_flushed
+    if q >= 262144 { elf_flush(); q = 0 }
+    elf[q] = b & 0xFF
+    g_elf_len = g_elf_len + 1
 }
 
 fn elf_u16(v: i64) {

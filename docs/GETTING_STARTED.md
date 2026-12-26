@@ -261,7 +261,7 @@ Enable optional GPU compute (links `libvulkan.so.1`; default builds stay 100% st
 | `error: '--target universal-x86_64' requires build/strata-pack` | Run `make bootstrap` to build all 9 companion binaries into `build/`. |
 | `stratac: failed to open --icon file` or `invalid .ico header` | Only `.ico` (`type=1`, not `.cur`), 1–32 images, `<= 524,288` bytes are accepted. Convert PNGs to `.ico` externally first. |
 | `error: unsupported member access (cross-module table/var or unknown struct 'net')` | `stratac` does not yet read `const` values from imported modules (`net.POLLIN`). Pass integer literals directly. |
-| `stratac: PE32+ output exceeds 2 MB buffer` | Use a smaller `.ico` (compiled PE32+ output buffer is fixed at 2 MiB). |
+| `stratac: error: cannot open output file` | The output image is streamed to disk in 256 KiB windows (`v0.9.25`); check the target directory exists and is writable. The old `PE32+ output exceeds 2 MB buffer` error is gone — the image buffer is no longer a fixed 2 MiB window. |
 | `strata.toml uses [package], expected [project]` | Rename `[package]` to `[project]` in `strata.toml`. |
 | `GOLDEN FAIL` from `./scripts/check_golden.sh` | Check G1–G9 rules (no Python in runtime/CI/scripts, static W^X binaries, `features` JSON synced with `std/*.core`, file/fn size ratchets, size budgets, valid doc links). |
 
