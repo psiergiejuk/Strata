@@ -2306,6 +2306,38 @@ fn parse_loop() {
     adv()
     n_prom = loop_reg_enter(g_tok_i)
     g_push_pos = -1
+    g_last_sreg_pos = -1
+    g_last_lreg_pos = -1
+    if peek_kind() != 13 and can_invert_loop(g_tok_i) == 1 {
+        cond_tok = g_tok_i
+        loop peek_kind() != 13 and peek_kind() != 12 { adv() }
+        p_ent = emit_jmp()
+        body_off = g_code_len
+        g_push_pos = -1; g_last_sreg_pos = -1; g_last_lreg_pos = -1
+        depth = g_loop_dep
+        lstack.start_off[depth] = body_off
+        g_loop_dep = depth + 1
+        parse_block()
+        g_loop_dep = depth
+        after_blk = g_tok_i
+        cond_off = g_code_len
+        patch_rel32(p_ent, cond_off)
+        g_push_pos = -1; g_last_sreg_pos = -1; g_last_lreg_pos = -1
+        g_tok_i = cond_tok
+        p_true = parse_cond_clause_jcc(1)
+        patch_rel32(p_true, body_off)
+        g_tok_i = after_blk
+        loop_end = g_code_len
+        bc = g_brk_cnt
+        for b in 0..bc {
+            if breaks.depth[b] == depth {
+                patch_rel32(breaks.patch_pos[b], loop_end)
+                breaks.depth[b] = -1
+            }
+        }
+        loop_reg_exit(n_prom)
+        return
+    }
     loop_start = g_code_len
     has_cond = 1
     cj_b = g_cj_top
@@ -2778,6 +2810,12 @@ fn parse_fn() {
         }
     }
 
+    saved_csave = g_fn_csave_slot
+    g_fn_csave_slot = 0
+    if g_tco_active == 0 and peek_kind() == 13 {
+        g_fn_csave_slot = emit_fn_callee_save_enter(g_tok_i)
+    }
+
     is_expr_fn = 0
     if peek_kind() == 6 {
         adv()
@@ -2808,7 +2846,9 @@ fn parse_fn() {
         emit_hu32("48C7C0", 0)
         if g_fn_ret_pair == 1 { emit_hex("4831D2") }
     }
+    emit_fn_callee_save_exit()
     emit_hex("4889EC5DC3")
+    g_fn_csave_slot = saved_csave
 
     g_tco_active = saved_tco_act
     g_tco_ns = saved_tco_ns
@@ -3511,6 +3551,7 @@ fn parse_stmt() -> i64 {
             emit_hex("5A58")
         }
         emit_lreg_restore_for_ret()
+        emit_fn_callee_save_exit()
         emit_hex("4889EC5DC3")
         return 0
     }
@@ -3834,6 +3875,7 @@ fn parse_stmt() -> i64 {
         rg_c = vars.reg[g_var_base + slot - 1]
         if is_prom_reg(rg_c) == 1 { emit_reg_compound(rg_c, op, idx + 2); return 0 }
         disp = 0 - slot * 8
+        if try_stack_compound(s, l, disp, op, idx + 2) == 1 { return 0 }
         g_tok_i = idx + 2
         # mov rax, [rbp + disp]; push rax
         emit_hu32("488B85", disp)
@@ -4177,6 +4219,7 @@ fn parse_stmt() -> i64 {
         slot = find_or_add_var(s, l)
         rg_a = vars.reg[g_var_base + slot - 1]
         if is_prom_reg(rg_a) == 1 and vars.nt_p1[g_var_base + slot - 1] == 0 and try_reg_fast_assign(s, l, idx + 2, rg_a) == 1 { return 0 }
+        if rg_a == 0 and vars.nt_p1[g_var_base + slot - 1] == 0 and try_stack_incdec_assign(s, l, 0 - slot * 8, idx + 2) == 1 { return 0 }
         g_tok_i = idx + 2
         parse_value()
         if g_expr_is_f64 == 1 {
@@ -4673,6 +4716,13 @@ fn compile_program() {
                 patch_rel32(relocs.code_off[r], code_len + ro_len + 0x1000 + relocs.ro_off[r])
             } else if relocs.is_rw[r] == 6 {
                 patch_rel32(relocs.code_off[r], code_len + ro_len + 0x1000 + bss_start + relocs.ro_off[r])
+            } else if relocs.is_rw[r] == 7 {
+                va = 0x400000 + 176 + code_len + ro_len + 0x1000 + bss_start + relocs.ro_off[r]
+                po = relocs.code_off[r]
+                code[po] = va & 255
+                code[po + 1] = (va >> 8) & 255
+                code[po + 2] = (va >> 16) & 255
+                code[po + 3] = (va >> 24) & 255
             } else {
                 patch_rel32(relocs.code_off[r], code_len + relocs.ro_off[r])
             }

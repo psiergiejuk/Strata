@@ -671,6 +671,10 @@ fn find_col_elem(tid: i64, cs: i64, cl: i64) -> i64 {
 # przesunięcia i `movzx`, `u32` -> shl 2 i `mov eax`, reszta -> shl 3 i `mov rax`.
 # `rax` = indeks wiersza, wynik w `rax`.
 fn emit_table_col_load(tid: i64, coff: i64, ew: i64) {
+    if tbls.in_bss[tid] == 1 {
+        emit_abs_bss_tbl_load_rax(tbls.ro_off[tid] + coff, ew)
+        return
+    }
     emit_load_tbl_col_ptr(tid, coff, 1)
     if ew == 1 {
         # movzx eax, byte [rcx + rax]
@@ -701,6 +705,16 @@ fn add_bss_reloc(bss_off: i64) {
     relocs.code_off[r] = g_code_len
     relocs.ro_off[r] = bss_off
     relocs.is_rw[r] = 6
+    g_reloc_cnt = r + 1
+    emit_u32(0)
+}
+
+fn add_bss_abs32_reloc(bss_off: i64) {
+    lim_need("relocs", g_reloc_cnt, 65536)
+    r = g_reloc_cnt
+    relocs.code_off[r] = g_code_len
+    relocs.ro_off[r] = bss_off
+    relocs.is_rw[r] = 7
     g_reloc_cnt = r + 1
     emit_u32(0)
 }
@@ -1081,7 +1095,13 @@ fn is_prom_reg(rg: i64) -> i64 {
 
 fn emit_load_var_rax(slot: i64) {
     rg = vars.reg[g_var_base + slot - 1]
+    if rg == 16 { return }
     if is_prom_reg(rg) == 1 {
+        if g_bounds_chk == 0 and g_last_sreg_pos == g_code_len and g_last_sreg_id == rg {
+            g_last_sreg_pos = -1
+            g_last_lreg_pos = -1
+            return
+        }
         if rg >= 8 { emit_u8(0x4C) } else { emit_u8(0x48) }
         emit_u8(0x89); emit_u8(0xC0 | ((rg & 7) << 3))
         if g_bounds_chk == 0 {
@@ -1122,6 +1142,10 @@ fn emit_for_reg_pop(rg: i64) {
 fn emit_for_reg_from_rax(rg: i64) {
     if rg >= 8 { emit_u8(0x49) } else { emit_u8(0x48) }
     emit_u8(0x89); emit_u8(0xC0 | (rg & 7))
+    if g_bounds_chk == 0 {
+        g_last_sreg_pos = g_code_len
+        g_last_sreg_id = rg
+    }
 }
 
 fn emit_for_reg_inc(rg: i64) {
@@ -1195,6 +1219,33 @@ fn scan_for_reg_ok(start_tok: i64, vs: i64, vl: i64) -> i64 {
     return 1
 }
 
+fn emit_for_reg_cmp_reg(rg: i64, rH: i64) {
+    rex = 0x48
+    if rH >= 8 { rex = rex | 4 }
+    if rg >= 8 { rex = rex | 1 }
+    emit_u8(rex); emit_u8(0x39); emit_u8(0xC0 | ((rH & 7) << 3) | (rg & 7))
+}
+
+fn _for_body_writes_var(b_tok: i64, vs: i64, vl: i64) -> i64 {
+    p = b_tok
+    loop p < g_tok_cnt and tok.kind[p] != 13 and tok.kind[p] != 12 { p += 1 }
+    if p >= g_tok_cnt or tok.kind[p] != 13 { return 1 }
+    p += 1
+    d = 1
+    loop p < g_tok_cnt and d > 0 {
+        tk = tok.kind[p]
+        if tk == 12 { return 1 }
+        if tk == 13 { d += 1 }
+        else if tk == 14 { d -= 1 }
+        else if tk == 1 and spans_eq(tok.start[p], tok.length[p], vs, vl) == 1 {
+            nk = tok.kind[p + 1]
+            if nk == 6 or (nk >= 32 and nk <= 34) { return 1 }
+        }
+        p += 1
+    }
+    return 0
+}
+
 fn parse_for_reg(disp: i64, v_idx_f: i64) {
     rg = 12 + g_for_reg_dep
     emit_for_reg_push(rg)
@@ -1202,6 +1253,7 @@ fn parse_for_reg(disp: i64, v_idx_f: i64) {
     eat(35)
     hi_is_const = 0
     hi_val = 0
+    hi_reg = 0
     end_disp = 0
     if _single_tok_imm(g_tok_i) == 1 and (tok.kind[g_tok_i + 1] == 13 or tok.kind[g_tok_i + 1] == 11) {
         hv = _single_tok_imm_val(g_tok_i)
@@ -1210,10 +1262,19 @@ fn parse_for_reg(disp: i64, v_idx_f: i64) {
             hi_val = hv
             adv()
         }
+    } else if tok.kind[g_tok_i] == 1 and (tok.kind[g_tok_i + 1] == 13 or tok.kind[g_tok_i + 1] == 11) {
+        rH = tok_reg_id(g_tok_i)
+        if is_prom_reg(rH) == 1 and rH != rg and _for_body_writes_var(g_tok_i + 1, tok.start[g_tok_i], tok.length[g_tok_i]) == 0 {
+            hi_reg = rH
+            adv()
+        }
     }
     if hi_is_const == 1 {
         emit_for_reg_from_rax(rg)
         emit_for_reg_cmp_imm(rg, hi_val)
+    } else if hi_reg != 0 {
+        emit_for_reg_from_rax(rg)
+        emit_for_reg_cmp_reg(rg, hi_reg)
     } else {
         end_slot = (g_var_cnt - g_var_base) + 1
         alloc_anon_slots(1)
@@ -1232,9 +1293,10 @@ fn parse_for_reg(disp: i64, v_idx_f: i64) {
     n_prom = loop_reg_enter(g_tok_i)
     p_body = emit_jmp()
     g_push_pos = -1
+    g_last_sreg_pos = -1
     loop_step = g_code_len
     emit_for_reg_inc(rg)
-    if hi_is_const == 1 { emit_for_reg_cmp_imm(rg, hi_val) } else { emit_for_reg_cmp_mem(rg, end_disp) }
+    if hi_is_const == 1 { emit_for_reg_cmp_imm(rg, hi_val) } else if hi_reg != 0 { emit_for_reg_cmp_reg(rg, hi_reg) } else { emit_for_reg_cmp_mem(rg, end_disp) }
     p_end2 = emit_jcc(0x8D)
     g_push_pos = -1
     patch_rel32(p_body, g_code_len)

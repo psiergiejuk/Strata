@@ -160,12 +160,7 @@ fn alloc_zeroed(a: Arena, size: i64) -> i64 {
     if ptr == 0 {
         return 0
     }
-    words = ((size + 7) & -8) >> 3
-    i = 0
-    loop i < words {
-        atomic.store(ptr + i * 8, 0)
-        i = i + 1
-    }
+    _ = __mem_fill(ptr, 0, (size + 7) & -8)
     return ptr
 }
 
@@ -194,25 +189,16 @@ fn st64(addr: i64, val: i64) -> i64 {
     return __mem_st64(addr, val)
 }
 
-/// Page-safe byte load at raw address `addr` (reads aligned 8-byte word).
+/// Byte load at raw address `addr` (single `movzx`, zero mfence).
 @no_alloc
 fn rd8(addr: i64) -> i64 {
-    aligned = addr & -8
-    shift = (addr & 7) * 8
-    w = atomic.load(aligned)
-    return (w >> shift) & 255
+    return __mem_ld8(addr)
 }
 
-/// Page-safe byte store at raw address `addr` (RMW on aligned 8-byte word).
+/// Byte store at raw address `addr` (single byte `mov`, zero mfence).
 @no_alloc
 fn wr8(addr: i64, val: i64) -> i64 {
-    aligned = addr & -8
-    shift = (addr & 7) * 8
-    mask = 255 << shift
-    cur = atomic.load(aligned)
-    nxt = (cur & (-1 ^ mask)) | ((val & 255) << shift)
-    atomic.store(aligned, nxt)
-    return 0
+    return __mem_st8(addr, val)
 }
 
 /// Rośnie do `new_capacity` bajtów: alokuje nową arenę, kopiuje **żywą** część payloadu
@@ -234,13 +220,7 @@ fn grow(a: Arena, new_capacity: i64) -> Arena {
         return 0
     }
     live = atomic.load(a + 16)
-    # Kopiujemy słowami 8-bajtowymi przez `loop`, nie `for .. in`: iterator to cecha Core 5,
-    # a `std.arena` musi zostać na Core 4, inaczej każdy moduł importujący arenę łamie onion (E6010).
-    off = 0
-    loop off < live {
-        atomic.store(fresh + 32 + off, atomic.load(a + 32 + off))
-        off = off + 8
-    }
+    _ = __mem_copy(fresh + 32, a + 32, live)
     atomic.store(fresh + 16, live)
     destroy(a)
     return fresh

@@ -84,20 +84,45 @@ STRATA, C, and Rust measured on the same Linux `x86_64` host (2 warmups + 7 runs
 
 #### A3. Tensor, Autograd & Opt-In Vulkan Compute (`examples/tensor_bench.core`, `examples/vulkan_bench.core` — `Core 5`, zero GC / zero ARC)
 
-Measured on Linux `x86_64` (15 W **Intel Core i5-8265U**, `avx2_fma=1, avx512=0` + **Intel UHD Graphics 620** via Mesa ANV; `./strata run examples/tensor_bench.core` & `./strata run --vulkan examples/vulkan_bench.core`):
+Measured on Linux `x86_64` (15 W **Intel Core i5-8265U**, `avx2_fma=1, avx512=0` + **Intel UHD Graphics 620** via Mesa ANV; `./strata run examples/tensor_bench.core` & `./strata run --vulkan examples/vulkan_bench.core`, `161 KB` static zero-`libc` ELF64):
 
 | Workload | STRATA CPU (`f64` AVX2+FMA) | STRATA CPU (`f32` AVX2+FMA) | STRATA GPU (`f32` Vulkan + SPIR-V 1.3) | Notes |
 |---|---:|---:|---:|---|
-| **GEMM `128×128×128`** (2T) | **22.53 GFLOP/s** | **38.21–45.54 GFLOP/s** | **3.92 GFLOP/s** | 1T `f32`: 45.54 GFLOP/s |
-| **GEMM `256×256×256`** (2T) | **32.27 GFLOP/s** | **76.94 GFLOP/s** | **6.11 GFLOP/s** | GPU includes per-call host staging |
-| **GEMM `512×512×512`** (2T) | **20.94 GFLOP/s** | **83.01 GFLOP/s** | **20.62 GFLOP/s** | 16×16 shared-mem SPIR-V tile |
-| **GEMM `1024×1024×1024`** (2T) | **19.71 GFLOP/s** | **81.13 GFLOP/s** | **16.78 GFLOP/s** | `2048×2048` CPU `f32`: **80.94 GFLOP/s** |
-| **DOT `1M × 20`** | **23.6 ms** | **10.5 ms** | — | ~15 GB/s RAM bandwidth |
-| **MLP `32→64→10` (`batch=32`, 500 steps + autograd)** | **78.1 ms** | **28.3 ms** | — | ~57 µs/step (`f32`), zero GC (`Core 0–5`) |
-| **Conv2D `4×16×32×32→32 k3` (`×5`)** | — | **21.3 ms** | — | ~4.2 ms/batch (im2col + GEMM) |
-| **Pre-LN Transformer `S=128 D=256 H=8` (`×10`)** | — | **60.2 ms** | — | ~6.0 ms/block (causal MHA + GELU) |
+| **GEMM `128×128×128`** (2T) | **17.80–23.50 GFLOP/s** | **50.53 GFLOP/s** | **3.92 GFLOP/s** | 1T `f32`: 49.64 GFLOP/s |
+| **GEMM `256×256×256`** (2T) | **25.56 GFLOP/s** | **71.47 GFLOP/s** | **6.11 GFLOP/s** | GPU includes per-call host staging |
+| **GEMM `512×512×512`** (2T) | **21.89 GFLOP/s** | **91.93 GFLOP/s** | **20.62 GFLOP/s** | 16×16 shared-mem SPIR-V tile |
+| **GEMM `1024×1024×1024`** (2T) | **20.91 GFLOP/s** | **90.45 GFLOP/s** | **16.78 GFLOP/s** | `2048×2048` CPU `f32`: **92.18 GFLOP/s** |
+| **DOT `1M × 20`** | **20.0 ms** | **8.7 ms** | — | ~10.2 GB/s (`f32`) / ~7.9 GB/s (`f64`) |
+| **MLP `32→64→10` (`batch=32`, 500 steps + autograd)** | **54.0 ms** | **22.5 ms** | — | ~45 µs/step (`f32`), zero GC (`Core 0–5`) |
+| **Conv2D `4×16×32×32→32 k3` (`×5`)** | — | **12.6 ms** | — | ~2.5 ms/batch (im2col + GEMM) |
+| **Pre-LN Transformer `S=128 D=256 H=8` (`×10`)** | — | **50.2 ms** | — | ~5.0 ms/block (causal MHA + GELU) |
+
+**Head-to-head vs NumPy 2.5.4 (OpenBLAS) & C `gcc -O3 -march=native -ffast-math`** (same host, matched thread counts):
+
+| Workload | STRATA `std.tensor` (`161 KB` static) | NumPy 2.5.4 (OpenBLAS) | C `-O3 -march=native` | STRATA vs NumPy |
+|---|---:|---:|---:|---:|
+| **GEMM `f32` `64×64` (1T)** | **44.93 GFLOP/s** | 31.51 GFLOP/s | — | **`1.43×` faster** |
+| **GEMM `f32` `128×128` (1T)** | **49.64 GFLOP/s** | 42.63 GFLOP/s | 18.40 GFLOP/s | **`1.16×` faster** (`2.7×` vs C) |
+| **GEMM `f32` `512×512` (1T / 2T)** | **49.71 / 91.93 GFLOP/s** | 51.07 / 73.55 GFLOP/s | 11.43 GFLOP/s (1T) | **`97%` (1T) / `1.25×` faster (2T)** |
+| **GEMM `f32` `1024×1024` / `2048×2048` (2T)** | **90.45 / 92.18 GFLOP/s** | 99.65 / 105.32 GFLOP/s | — | **`91%` / `88%` of OpenBLAS** |
+| **GELU `1M × 20`** | **27.3 ms** | 194.7 ms | — | **`7.1×` faster** |
+| **LayerNorm `512×768 × 50`** | **17.4 ms** | 102.2 ms | — | **`5.9×` faster** |
+| **Softmax causal `512×512 × 50`** | **27.3 ms** | 81.6 ms | — | **`3.0×` faster** |
+| **MLP `f32` (`32→64→10`, b=32, 500 steps)** | **22.5 ms** | 44.3 ms | — | **`2.0×` faster** |
+| **DOT `f64` / `f32` (`1M × 20`)** | **20.0 ms / 8.7 ms** | 36.9 ms / 8.4 ms | — | **`1.85×` faster / `0.97×`** |
 
 *(Default builds remain 100% static and `PT_INTERP`-free; pass `--vulkan` to opt into dynamic `libvulkan.so.1` compute dispatch.)*
+
+#### A4. Zero-libc Compression (`std.compress` vs System `gzip` & C `zlib`)
+
+Measured on `10×` `build/stratac_all.core` (`~5.0 MB`, identical CRC-32 `3683414428`, zero `libc`, hardware `__mem_ld8/32/64` + `rep movsb`):
+
+| Operation | STRATA `std.compress` | Throughput | Reference (System `gzip` / C `zlib`) |
+|---|---:|---:|---|
+| **LZ4 Decompress** | **30 ms** | **~166 MB/s** | `1.5×` faster than system `gzip -dc` (`45.1 ms`) |
+| **LZ4 Compress** | **65 ms** | **~77 MB/s** | `5.4×` faster than system `gzip -c` (`349.7 ms`) |
+| **CRC-32 (IEEE)** | **41 ms** | **~121 MB/s** | Python C `zlib.crc32` (PCLMULQDQ): `0.5 ms` |
+| **GZIP Decompress (DEFLATE + CRC-32)** | **129 ms** | **~39 MB/s** | System `gzip -dc`: `45.1 ms` (`2.86×`) · C `zlib` in-mem: `20.2 ms` |
 
 ---
 

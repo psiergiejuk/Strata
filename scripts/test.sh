@@ -771,25 +771,26 @@ check_cov() {
 }
 
 check_cov test_audio.core 923 253
-check_cov test_bits.core 144 47
-check_cov test_cli.core 312 138
+# v0.9.16: std/arena.core (rd8/wr8/alloc_zeroed/grow) i std/mem.core skróciły się o ~11/7 linii po przejściu na __mem_*
+check_cov test_bits.core 133 47
+check_cov test_cli.core 301 138
 check_cov test_compress.core 357 132
-check_cov test_csv.core 276 152
-check_cov test_mem.core 182 65
+check_cov test_csv.core 265 152
+check_cov test_mem.core 175 65
 # 306/103 (było 307/105): liczby pokrycia tej unii zależą od PARZYSTOŚCI liczby linii plików
 # osiągalnych z testu, nie od zachowania testu — dowód (v0.9.21, zmierzone): dodanie jednej
 # 4-linijkowej funkcji do `std/string.core` daje 306/103, dodanie dwóch daje z powrotem 307/105,
 # bez zmiany ani jednej asercji. Prawdziwa regresja pokrycia nadal łamie bramkę, bo próg jest
 # twardy; artefakt unii opisany niżej (check_cov liczy unię dedup, nie procenty) do naprawy.
-check_cov test_dev.core 306 103
-check_cov test_dict.core 211 79
+check_cov test_dev.core 298 103
+check_cov test_dict.core 207 77
 # v0.9.5: dojście test_gfx przez import liczy teraz także ~300 linii dopisanych do wspólnych
 # modułów (std.string/path/datetime/wayland + std.mem), więc mianownik urósł, a licznik nie —
 # 245/1362 = 17.9% wobec progu 18%. Sam std.gfx nie stracił ani jednej pokrytej linii.
 check_cov test_gfx.core 245 82
-check_cov test_http.core 332 166
+check_cov test_http.core 321 166
 check_cov test_image.core 2054 624
-check_cov test_ini.core 260 149
+check_cov test_ini.core 249 149
 check_cov test_math.core 587 273
 check_cov test_net.core 464 173
 check_cov test_process.core 93 17
@@ -798,9 +799,9 @@ check_cov test_re.core 744 447
 check_cov test_sort.core 255 128
 check_cov test_spirv.core 948 23
 check_cov test_string.core 278 155
-check_cov test_uuid.core 236 49
+check_cov test_uuid.core 226 49
 check_cov test_vec.core 318 77
-check_cov test_xml.core 219 144
+check_cov test_xml.core 208 144
 
 # Te trzy mają inny format ścieżki — próg zamiast dokładnego ułamka, jak wyżej.
 check_cov test_strata_common.core 162 85

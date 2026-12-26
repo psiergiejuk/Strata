@@ -37,9 +37,7 @@ fn copy_into(dst: i64, cap: i64, src: []u8) -> i64 {
     if dst == 0 or cap <= 0 { return 0 }
     n = src.len
     if n > cap { n = cap }
-    for i in 0..n {
-        _wr8(dst + i, src[i])
-    }
+    if n > 0 { __mem_copy(dst, src.ptr, n) }
     return n
 }
 
@@ -49,9 +47,7 @@ fn copy_into(dst: i64, cap: i64, src: []u8) -> i64 {
 fn cstr_copy_into(dst: i64, cap: i64, src: []u8) -> i64 {
     if dst == 0 or cap <= 0 { return -1 }
     if src.len >= cap { return -1 }
-    for i in 0..src.len {
-        _wr8(dst + i, src[i])
-    }
+    if src.len > 0 { __mem_copy(dst, src.ptr, src.len) }
     _wr8(dst + src.len, 0)
     return src.len
 }
@@ -60,9 +56,7 @@ fn cstr_copy_into(dst: i64, cap: i64, src: []u8) -> i64 {
 @no_alloc
 fn zero(dst: i64, cap: i64) -> i64 {
     if dst == 0 or cap <= 0 { return 0 }
-    for i in 0..cap {
-        _wr8(dst + i, 0)
-    }
+    __mem_fill(dst, 0, cap)
     return cap
 }
 
@@ -70,10 +64,7 @@ fn zero(dst: i64, cap: i64) -> i64 {
 @no_alloc
 fn eq(a: []u8, b: []u8) -> i64 {
     if a.len != b.len { return 0 }
-    for i in 0..a.len {
-        if a[i] != b[i] { return 0 }
-    }
-    return 1
+    return __mem_eq(a.ptr, b.ptr, a.len)
 }
 
 /// `memcmp`: -1 / 0 / 1 na pierwszej różnicy bajtów; krótszy prefiks jest mniejszy.
@@ -164,18 +155,14 @@ fn wr64_le(dst: i64, cap: i64, v: i64) -> i64 {
 fn copy(dst: []u8, src: []u8) -> i64 {
     n = dst.len
     if src.len < n { n = src.len }
-    for i in 0..n {
-        dst[i] = src[i]
-    }
+    if n > 0 { __mem_copy(dst.ptr, src.ptr, n) }
     return n
 }
 
 /// Wypełnia `dst` bajtem `v`. Zwraca liczbę zapisanych bajtów.
 @no_alloc
 fn fill(dst: []u8, v: i64) -> i64 {
-    for i in 0..dst.len {
-        dst[i] = v
-    }
+    if dst.len > 0 { __mem_fill(dst.ptr, v, dst.len) }
     return dst.len
 }
 
@@ -208,19 +195,30 @@ fn cstr_copy_to(dst: []u8, src: []u8) -> i64 {
 @no_alloc
 fn eq_bytes(a: i64, b: i64, n: i64) -> i64 {
     if n <= 0 { return 1 }
-    for i in 0..n {
-        if _rd8(a + i) != _rd8(b + i) { return 0 }
-    }
-    return 1
+    return __mem_eq(a, b, n)
 }
 
 /// `memcpy` na wskaźnikach: kopiuje `n` bajtów, zwraca `n` (0 dla `dst == 0` / `n <= 0`).
 @no_alloc
 fn copy_bytes(dst: i64, src: i64, n: i64) -> i64 {
     if dst == 0 or n <= 0 { return 0 }
-    for i in 0..n {
-        _wr8(dst + i, _rd8(src + i))
-    }
+    __mem_copy(dst, src, n)
+    return n
+}
+
+/// `memmove` na wskaźnikach (bezpieczne przy nakładaniu obszarów): zwraca `n`.
+@no_alloc
+fn move_bytes(dst: i64, src: i64, n: i64) -> i64 {
+    if dst == 0 or n <= 0 { return 0 }
+    __mem_move(dst, src, n)
+    return n
+}
+
+/// `memset` na wskaźnikach: wypełnia `n` bajtów wartością `v & 255`, zwraca `n`.
+@no_alloc
+fn fill_bytes(dst: i64, v: i64, n: i64) -> i64 {
+    if dst == 0 or n <= 0 { return 0 }
+    __mem_fill(dst, v, n)
     return n
 }
 
@@ -245,19 +243,14 @@ fn find_byte(p: i64, n: i64, ch: i64) -> i64 {
 fn copy_slice(dst: []u8, src: []u8) -> i64 {
     n = src.len
     if dst.len < n { n = dst.len }
-    for i in 0..n {
-        dst[i] = src[i]
-    }
+    if n > 0 { __mem_copy(dst.ptr, src.ptr, n) }
     return n
 }
 
 /// Wypełnia slice bajtem `v` (maskowane do 0..255), zwraca `dst.len`.
 @no_alloc
 fn fill_slice(dst: []u8, v: i64) -> i64 {
-    b = v & 255
-    for i in 0..dst.len {
-        dst[i] = b
-    }
+    if dst.len > 0 { __mem_fill(dst.ptr, v, dst.len) }
     return dst.len
 }
 

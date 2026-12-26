@@ -64,9 +64,24 @@ fn _crc_init() {
 fn crc32_update(crc: i64, ptr: i64, length: i64) -> i64 {
     _crc_init()
     c = (crc ^ 0xFFFFFFFF) & 0xFFFFFFFF
-    for i in 0..length {
-        b = arena.rd8(ptr + i)
-        c = (_crc_tbl.v[(c ^ b) & 255] ^ ((c >> 8) & 0xFFFFFF)) & 0xFFFFFFFF
+    i = 0
+    lim4 = length - 4
+    loop i <= lim4 {
+        w = __mem_ld32(ptr + i)
+        idx = (c ^ w) & 255
+        c = _crc_tbl.v[idx] ^ (c >> 8)
+        idx = (c ^ (w >> 8)) & 255
+        c = _crc_tbl.v[idx] ^ (c >> 8)
+        idx = (c ^ (w >> 16)) & 255
+        c = _crc_tbl.v[idx] ^ (c >> 8)
+        idx = (c ^ (w >> 24)) & 255
+        c = _crc_tbl.v[idx] ^ (c >> 8)
+        i += 4
+    }
+    loop i < length {
+        idx = (c ^ __mem_ld8(ptr + i)) & 255
+        c = _crc_tbl.v[idx] ^ (c >> 8)
+        i += 1
     }
     return (c ^ 0xFFFFFFFF) & 0xFFFFFFFF
 }
@@ -92,10 +107,24 @@ fn _crc32c_init() {
 fn crc32c_update(crc: i64, ptr: i64, length: i64) -> i64 {
     _crc32c_init()
     c = (crc ^ 0xFFFFFFFF) & 0xFFFFFFFF
-    for i in 0..length {
-        b = arena.rd8(ptr + i)
-        idx = (c ^ b) & 255
-        c = (((c >> 8) & 0xFFFFFF) ^ _crc32c_tbl.v[idx]) & 0xFFFFFFFF
+    i = 0
+    lim4 = length - 4
+    loop i <= lim4 {
+        w = __mem_ld32(ptr + i)
+        idx = (c ^ w) & 255
+        c = _crc32c_tbl.v[idx] ^ (c >> 8)
+        idx = (c ^ (w >> 8)) & 255
+        c = _crc32c_tbl.v[idx] ^ (c >> 8)
+        idx = (c ^ (w >> 16)) & 255
+        c = _crc32c_tbl.v[idx] ^ (c >> 8)
+        idx = (c ^ (w >> 24)) & 255
+        c = _crc32c_tbl.v[idx] ^ (c >> 8)
+        i += 4
+    }
+    loop i < length {
+        idx = (c ^ __mem_ld8(ptr + i)) & 255
+        c = _crc32c_tbl.v[idx] ^ (c >> 8)
+        i += 1
     }
     return (c ^ 0xFFFFFFFF) & 0xFFFFFFFF
 }
@@ -210,12 +239,31 @@ fn _huff_dec(kind: i64) -> i64 {
     code = 0
     first = 0
     idx = 0
+    bb = _bs_bit
+    bc = _bs_cnt
+    bp = _bs_pos
+    bl = _bs_len
+    bptr = _bs_ptr
     for ln in 1..16 {
-        b = _bits(1)
-        if b < 0 { return -1 }
-        code = code | b
+        if bc == 0 {
+            if bp >= bl {
+                _bs_bit = bb
+                _bs_cnt = bc
+                _bs_pos = bp
+                return -1
+            }
+            bb = __mem_ld8(bptr + bp)
+            bp += 1
+            bc = 8
+        }
+        code = code | (bb & 1)
+        bb = bb >> 1
+        bc -= 1
         cnt = if kind == 0 { _hl_cnt.v[ln] } else if kind == 1 { _hd_cnt.v[ln] } else { _hc_cnt.v[ln] }
         if code - cnt < first {
+            _bs_bit = bb
+            _bs_cnt = bc
+            _bs_pos = bp
             pos = idx + (code - first)
             if kind == 0 { return _hl_sym.v[pos] }
             if kind == 1 { return _hd_sym.v[pos] }
@@ -225,6 +273,9 @@ fn _huff_dec(kind: i64) -> i64 {
         first = (first + cnt) << 1
         code = code << 1
     }
+    _bs_bit = bb
+    _bs_cnt = bc
+    _bs_pos = bp
     return -1
 }
 
@@ -308,10 +359,8 @@ fn zlib_decompress(src_ptr: i64, src_len: i64, dst_ptr: i64, dst_cap: i64) -> i6
             if ((blen ^ nlen) & 0xFFFF) != 0xFFFF { return -1 }
             _bs_pos = _bs_pos + 4
             if _bs_pos + blen > _bs_len or op + blen > dst_cap { return -1 }
-            for i in 0..blen {
-                arena.wr8(dst_ptr + op, arena.rd8(_bs_ptr + _bs_pos + i))
-                op = op + 1
-            }
+            _ = __mem_copy(dst_ptr + op, _bs_ptr + _bs_pos, blen)
+            op = op + blen
             _bs_pos = _bs_pos + blen
         } else if btype == 1 or btype == 2 {
             if btype == 1 {
@@ -340,9 +389,14 @@ fn zlib_decompress(src_ptr: i64, src_len: i64, dst_ptr: i64, dst_cap: i64) -> i6
                     dist = _dst_base.v[dsym]
                     if dext > 0 { dist = dist + _bits(dext) }
                     if dist <= 0 or dist > op or op + mlen > dst_cap { return -1 }
-                    for k in 0..mlen {
-                        arena.wr8(dst_ptr + op, arena.rd8(dst_ptr + op - dist))
-                        op = op + 1
+                    if dist >= mlen {
+                        _ = __mem_copy(dst_ptr + op, dst_ptr + op - dist, mlen)
+                        op = op + mlen
+                    } else {
+                        for k in 0..mlen {
+                            arena.wr8(dst_ptr + op, arena.rd8(dst_ptr + op - dist))
+                            op = op + 1
+                        }
                     }
                 }
             }
@@ -400,9 +454,7 @@ fn rle_encode(src_ptr: i64, src_len: i64, dst_ptr: i64, dst_cap: i64) -> i64 {
         if dp + 1 + llen > dst_cap { return -1 }
         arena.wr8(dst_ptr + dp, llen - 1)
         dp += 1
-        for k in 0..llen {
-            arena.wr8(dst_ptr + dp + k, arena.rd8(src_ptr + lstart + k))
-        }
+        _ = __mem_copy(dst_ptr + dp, src_ptr + lstart, llen)
         dp += llen
     }
     return dp
@@ -418,9 +470,7 @@ fn rle_decode(src_ptr: i64, src_len: i64, dst_ptr: i64, dst_cap: i64) -> i64 {
         if hdr < 128 {
             cnt = hdr + 1
             if sp + cnt > src_len or dp + cnt > dst_cap { return -1 }
-            for k in 0..cnt {
-                arena.wr8(dst_ptr + dp + k, arena.rd8(src_ptr + sp + k))
-            }
+            _ = __mem_copy(dst_ptr + dp, src_ptr + sp, cnt)
             sp += cnt
             dp += cnt
         } else if hdr > 128 {
@@ -428,9 +478,7 @@ fn rle_decode(src_ptr: i64, src_len: i64, dst_ptr: i64, dst_cap: i64) -> i64 {
             if sp >= src_len or dp + cnt > dst_cap { return -1 }
             val = arena.rd8(src_ptr + sp)
             sp += 1
-            for k in 0..cnt {
-                arena.wr8(dst_ptr + dp + k, val)
-            }
+            _ = __mem_fill(dst_ptr + dp, val, cnt)
             dp += cnt
         }
         # hdr == 128 is NOP in PackBits spec
@@ -444,7 +492,7 @@ fn rle_decode(src_ptr: i64, src_len: i64, dst_ptr: i64, dst_cap: i64) -> i64 {
 
 @no_alloc
 fn _rd32_le(p: i64) -> i64 {
-    return arena.rd8(p) | (arena.rd8(p + 1) << 8) | (arena.rd8(p + 2) << 16) | (arena.rd8(p + 3) << 24)
+    return __mem_ld32(p)
 }
 
 @no_alloc
@@ -499,6 +547,9 @@ fn lz4_compress(src_ptr: i64, src_len: i64, dst_ptr: i64, dst_cap: i64) -> i64 {
         }
         # Found a 4-byte match at cand -> extend forward
         mlen = 4
+        loop sp + mlen + 8 <= matchlimit and __mem_ld64(src_ptr + cand + mlen) == __mem_ld64(src_ptr + sp + mlen) {
+            mlen += 8
+        }
         loop sp + mlen < matchlimit {
             if arena.rd8(src_ptr + cand + mlen) != arena.rd8(src_ptr + sp + mlen) { break }
             mlen += 1
@@ -514,8 +565,8 @@ fn lz4_compress(src_ptr: i64, src_len: i64, dst_ptr: i64, dst_cap: i64) -> i64 {
             if dp < 0 { return -1 }
         }
         if dp + litlen + 2 > dst_cap { return -1 }
-        for k in 0..litlen {
-            arena.wr8(dst_ptr + dp + k, arena.rd8(src_ptr + anchor + k))
+        if litlen > 0 {
+            _ = __mem_copy(dst_ptr + dp, src_ptr + anchor, litlen)
         }
         dp += litlen
         off = sp - cand
@@ -546,8 +597,8 @@ fn lz4_compress(src_ptr: i64, src_len: i64, dst_ptr: i64, dst_cap: i64) -> i64 {
         if dp < 0 { return -1 }
     }
     if dp + tail > dst_cap { return -1 }
-    for k in 0..tail {
-        arena.wr8(dst_ptr + dp + k, arena.rd8(src_ptr + anchor + k))
+    if tail > 0 {
+        _ = __mem_copy(dst_ptr + dp, src_ptr + anchor, tail)
     }
     dp += tail
     arena.wr8(dst_ptr + tok_pos, lit_nib << 4)
@@ -573,8 +624,8 @@ fn lz4_decompress(src_ptr: i64, src_len: i64, dst_ptr: i64, dst_cap: i64) -> i64
             }
         }
         if sp + litlen > src_len or dp + litlen > dst_cap { return -1 }
-        for k in 0..litlen {
-            arena.wr8(dst_ptr + dp + k, arena.rd8(src_ptr + sp + k))
+        if litlen > 0 {
+            _ = __mem_copy(dst_ptr + dp, src_ptr + sp, litlen)
         }
         sp += litlen
         dp += litlen
@@ -594,10 +645,14 @@ fn lz4_decompress(src_ptr: i64, src_len: i64, dst_ptr: i64, dst_cap: i64) -> i64
             }
         }
         if dp + mlen > dst_cap { return -1 }
-        # Byte-by-byte copy preserves overlapping RLE-style LZ4 matches
+        # Non-overlapping matches use rep movsb; overlapping RLE matches stay byte-by-byte
         mpos = dp - off
-        for k in 0..mlen {
-            arena.wr8(dst_ptr + dp + k, arena.rd8(dst_ptr + mpos + k))
+        if off >= mlen {
+            _ = __mem_copy(dst_ptr + dp, dst_ptr + mpos, mlen)
+        } else {
+            for k in 0..mlen {
+                arena.wr8(dst_ptr + dp + k, arena.rd8(dst_ptr + mpos + k))
+            }
         }
         dp += mlen
     }
@@ -610,10 +665,7 @@ fn lz4_decompress(src_ptr: i64, src_len: i64, dst_ptr: i64, dst_cap: i64) -> i64
 
 @no_alloc
 fn _wr32_le(ptr: i64, val: i64) {
-    arena.wr8(ptr, val & 255)
-    arena.wr8(ptr + 1, (val >> 8) & 255)
-    arena.wr8(ptr + 2, (val >> 16) & 255)
-    arena.wr8(ptr + 3, (val >> 24) & 255)
+    _ = __mem_st32(ptr, val)
 }
 
 @no_alloc
