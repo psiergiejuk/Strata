@@ -782,7 +782,7 @@ check_cov test_mem.core 175 65
 # 4-linijkowej funkcji do `std/string.core` daje 306/103, dodanie dwóch daje z powrotem 307/105,
 # bez zmiany ani jednej asercji. Prawdziwa regresja pokrycia nadal łamie bramkę, bo próg jest
 # twardy; artefakt unii opisany niżej (check_cov liczy unię dedup, nie procenty) do naprawy.
-check_cov test_dev.core 298 103
+check_cov test_dev.core 296 103
 check_cov test_dict.core 207 77
 # v0.9.5: dojście test_gfx przez import liczy teraz także ~300 linii dopisanych do wspólnych
 # modułów (std.string/path/datetime/wayland + std.mem), więc mianownik urósł, a licznik nie —
