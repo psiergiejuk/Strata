@@ -1890,7 +1890,7 @@ fn parse_primary() -> i64 {
             adv()
             if bid >= 0 {
                 brg = idx_reg_fast(g_tok_i)
-                if brg >= 12 {
+                if is_prom_reg(brg) == 1 {
                     g_tok_i += 2
                     emit_load_buf_ptr_rcx(bid)
                     emit_sib_buf_load_reg(brg, bufs.elem[bid])
@@ -2334,7 +2334,7 @@ fn parse_primary() -> i64 {
             ew_l = find_col_elem(tid, cs, cl)
             g_tok_i = cidx + 2
             trg = idx_reg_fast(g_tok_i)
-            if trg >= 12 {
+            if is_prom_reg(trg) == 1 {
                 g_tok_i += 2
                 emit_load_tbl_col_ptr(tid, coff, 1)
                 emit_sib_tbl_load_reg(trg, ew_l)
@@ -2401,21 +2401,23 @@ fn parse_mul() {
         emit_push_rax_mark()
         parse_postfix()
         rhs_f = g_expr_is_f64
-        emit_rcx_pop_rax()
         if (lhs_f == 1 or rhs_f == 1) and (op == 9 or op == 10) {
+            emit_rcx_pop_rax()
             emit_sse2_binop(op, lhs_f, rhs_f)
             lhs_f = 1
-        } else if op == 9 {
-            emit_hex("480FAFC1")
-            g_expr_is_f64 = 0
-            lhs_f = 0
-        } else if op == 10 {
-            emit_hex("489948F7F9")
+        } else if (op == 9 or op == 10) and try_peep_binop(op) == 1 {
             g_expr_is_f64 = 0
             lhs_f = 0
         } else {
-            # cqo; idiv rcx; mov rax, rdx
-            emit_hex("489948F7F94889D0")
+            emit_rcx_pop_rax()
+            if op == 9 {
+                emit_hex("480FAFC1")
+            } else if op == 10 {
+                emit_hex("489948F7F9")
+            } else {
+                # cqo; idiv rcx; mov rax, rdx
+                emit_hex("489948F7F94889D0")
+            }
             g_expr_is_f64 = 0
             lhs_f = 0
         }
@@ -2458,15 +2460,15 @@ fn parse_add() {
             emit_push_rax_mark()
             parse_mul()
             rhs_f = g_expr_is_f64
-            emit_rcx_pop_rax()
             if lhs_f == 1 or rhs_f == 1 {
+                emit_rcx_pop_rax()
                 emit_sse2_binop(op, lhs_f, rhs_f)
                 lhs_f = 1
-            } else if op == 7 {
-                emit_hex("4801C8")
+            } else if try_peep_binop(op) == 1 {
                 lhs_f = 0
             } else {
-                emit_hex("4829C8")
+                emit_rcx_pop_rax()
+                if op == 7 { emit_hex("4801C8") } else { emit_hex("4829C8") }
                 lhs_f = 0
             }
             g_expr_nt_p1 = 0
@@ -2490,11 +2492,13 @@ fn parse_shift() {
         tag_clear()
         emit_push_rax_mark()
         parse_add()
-        emit_rcx_pop_rax()
-        if op == 27 {
-            emit_hex("48D3E0")
-        } else {
-            emit_hex("48D3F8")
+        if try_peep_binop(op) == 0 {
+            emit_rcx_pop_rax()
+            if op == 27 {
+                emit_hex("48D3E0")
+            } else {
+                emit_hex("48D3F8")
+            }
         }
         g_expr_is_f64 = 0
         g_expr_nt_p1 = 0
@@ -2512,8 +2516,10 @@ fn parse_bitand() {
         tag_clear()
         emit_push_rax_mark()
         parse_shift()
-        emit_rcx_pop_rax()
-        emit_hex("4821C8")
+        if try_peep_binop(24) == 0 {
+            emit_rcx_pop_rax()
+            emit_hex("4821C8")
+        }
         g_expr_is_f64 = 0
         g_expr_nt_p1 = 0
         g_expr_is_slice = 0
@@ -2530,8 +2536,10 @@ fn parse_bitxor() {
         tag_clear()
         emit_push_rax_mark()
         parse_bitand()
-        emit_rcx_pop_rax()
-        emit_hex("4831C8")
+        if try_peep_binop(26) == 0 {
+            emit_rcx_pop_rax()
+            emit_hex("4831C8")
+        }
         g_expr_is_f64 = 0
         g_expr_nt_p1 = 0
         g_expr_is_slice = 0
@@ -2706,8 +2714,10 @@ fn parse_expr() {
         tag_clear()
         emit_push_rax_mark()
         parse_bitxor()
-        emit_rcx_pop_rax()
-        emit_hex("4809C8")
+        if try_peep_binop(25) == 0 {
+            emit_rcx_pop_rax()
+            emit_hex("4809C8")
+        }
         # `a | b` is a value, not an Outcome: no class to check, no tag to propagate.
         g_pipe_cls = -1
         ptest = 0
