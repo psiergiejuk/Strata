@@ -1,6 +1,6 @@
-# STRATA Standard Library Reference (64 Modules)
+# STRATA Standard Library Reference (67 Modules)
 
-Complete reference for all **66** `std.*` modules (`66/66` pass `strata core-level --check-imports` with zero `E6010` / `E6900`). Every module is opt-in and **tree-shaken to 0 bytes** when unused. Zero `extern "C"`, zero `malloc()`, zero `free()` (enforced by Golden Rule G4).
+Complete reference for all **67** `std.*` modules (`67/67` pass `strata core-level --check-imports` with zero `E6010` / `E6900`). Every module is opt-in and **tree-shaken to 0 bytes** when unused. Zero `extern "C"`, zero `malloc()`, zero `free()` (enforced by Golden Rule G4).
 
 Import syntax: `import std.<name>` — called via `<name>.<fn>(...)`.
 
@@ -12,7 +12,7 @@ Import syntax: `import std.<name>` — called via `<name>.<fn>(...)`.
 | --- | --- |
 | **Memory & Containers** | `arena`, `mem`, `list`, `flist`, `strlist`, `strbuf`, `dict`, `collections`, `sort` |
 | **Text, Parsing & Codecs** | `string`, `fmt`, `re`, `codec`, `json`, `json_scan`, `toml`, `ini`, `csv`, `xml`, `cli`, `compress` |
-| **System, Files, Process & Time** | `sys`, `os`, `file`, `fs`, `io`, `path`, `process`, `time`, `datetime` |
+| **System, Files, Process & Time** | `sys`, `os`, `env`, `file`, `fs`, `io`, `path`, `process`, `time`, `datetime` |
 | **Concurrency & IPC** | `atomic`, `sync`, `channel`, `ipc` |
 | **Networking** | `net` (v2), `http` |
 | **Crypto, Integrity & Packages** | `crypto`, `sha256`, `spkg`, `uuid`, `rand`, `bits` |
@@ -132,7 +132,10 @@ why this note used to say otherwise.)*
 - Sockets & multiplexing: `socket` (41), `connect` (42), `accept` (43), `sendto` (44), `recvfrom` (45), `shutdown` (48), `bind` (49), `listen` (50), `getsockname` (51), `getpeername` (52), `setsockopt` (54), `getsockopt` (55), `poll` (7), `epoll_wait` (232), `epoll_ctl` (233), `epoll_create1` (291).
 
 ### `std.os` (`31` L, `@target(linux|windows)`)
-- `getpid() -> i64`, `time() -> i64` (Windows uses `extern "KERNEL32.dll" fn GetCurrentProcessId()`).
+- `getpid() -> i64`, `time() -> i64`, `envp() -> i64` (Windows uses `extern "KERNEL32.dll" fn GetCurrentProcessId()`).
+
+### `std.env` (`43` L) — Zero-Syscall Process Environment (`envp`)
+- `envp_ptr() -> i64`, `get_raw(key: []u8) -> (i64, i64)`, `get(key: []u8) -> []u8`. Safe under `--protect` (`PR_SET_DUMPABLE=0`) and `--emit-seccomp` (reads kernel `envp` directly, no `/proc/self/environ`).
 
 ### `std.file` (`194` L) — Slice-Path File Utilities
 - `exists(p: []u8) -> i64`, `is_dir(p: []u8) -> i64`, `is_reg(p: []u8) -> i64`, `file_size(p: []u8) -> i64`, `stat_mtime(p: []u8) -> i64`, `mkdir_p(p: []u8, mode: i64) -> i64`, `unlink(p: []u8) -> i64`, `can_read(p: []u8) -> i64`, `write_text(p: []u8, data: []u8) -> i64`, `append_text(p: []u8, data: []u8) -> i64`, `write_exec(p: []u8, data: []u8) -> i64`, `copy_file(src_path: []u8, dst_path: []u8) -> i64`, `read_cstr(path_ptr: i64, dst: i64, cap: i64) -> i64`, `read_all(path: []u8, dst: i64, cap: i64) -> i64`.
@@ -236,6 +239,10 @@ Zero-libc networking with a **32-slot lock-free `atomic.cas` scratch pool** for 
 - Tree & widgets: `reset`, `window(w, h)`, `set_resolution(w, h)`, `vbox`, `hbox`, `label`, `button`, `input`, `checkbox`, `list`, `list_add`, `list_count`, `list_selected`, `list_select`, `dialog`, `dialog_open`, `dialog_close`, `dialog_is_open`, `layout`.
 - Input & state: `click`, `hit_test`, `click_at`, `get_cursor`, `set_cursor`, `hover_id`, `pressed_id`, `type_text`, `append_char`, `backspace`, `delete_char`, `clear_input`, `value_eq`, `text_eq`, `set_visible`, `set_enabled`, `is_visible`, `is_enabled`, `was_clicked`, `click_count`, `is_checked`, `is_focused`, `widget_count`, `get_x`, `get_y`, `get_w`, `get_h`.
 - Verification & rendering: `assert_in_bounds`, `assert_no_overlap`, `render`, `framebuffer_hash`, `dump`, `render_xrgb`, `xrgb_pixel`, `open(title)`, `is_open`, `redraw`, `poll_event`, `close`, `show(title)`.
+
+### `std.text_input` (`420` L) — Single-Line Text Input Editing, Selection & Clipboard
+- Cursor & selection: `ti_reset`, `ti_clear`, `ti_set`, `ti_has_sel`, `ti_sel_start`, `ti_sel_end`, `ti_select_all`, `ti_del_sel`, `ti_move`, `ti_move_word`, `ti_home`, `ti_end`.
+- Editing & clipboard: `ti_insert_ch`, `ti_insert_mem`, `ti_backspace`, `ti_delete`, `ti_clear_to_end`, `ti_del_word_back`, `ti_clip_set`, `ti_copy`, `ti_cut`, `ti_paste`, `ti_handle_key`.
 
 ### `std.tensor` (`286` L), `std.tensor_core` (`1,488` L) & `std.tensor_nn` (`1,340` L) — Zero-GC Tensors, Autograd & Transformer
 - Internal splits (`@core(4)` facade in `std.tensor`): `std.tensor_core` implements aligned arena buffers, CPUID dispatch, `f64` ops & autograd tape; `std.tensor_nn` implements `f32`/`bf16`/`fp16` kernels, `Conv2D`, `LayerNorm`, `Dropout`, `GELU`, `MHA`, `Transformer`, and `.stw` checkpoint I/O. Prefer `import std.tensor` for nominal types and the full API.

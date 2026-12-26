@@ -158,7 +158,7 @@ consumers could not read — and, with `--json`, with **nothing at all on stdout
 | `vulkan` | Yes (opt-in `--vulkan` + ICD) | No | Verified live on Intel UHD Graphics 620 / Mesa ANV; static fallback without `--vulkan` |
 | `spkg` | Yes | No (uses `std.fs`/`std.sys`) | Streaming `.spkg` archive, SemVer 2.0.0, SHA-256 |
 
-*None of the 64 `std.*` modules support experimental `linux-arm64` yet (since `import` is rejected by the ARM64 subset).*
+*None of the 67 `std.*` modules support experimental `linux-arm64` yet (since `import` is rejected by the ARM64 subset).*
 
 ---
 
