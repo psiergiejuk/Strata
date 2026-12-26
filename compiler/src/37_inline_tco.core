@@ -902,3 +902,73 @@ fn emit_cmp_tbl_cell_imm(tid_c: i64, coff_c: i64, rI_c: i64, iv_c: i64) {
         emit_u8(rex_ti); emit_u8(0x81); emit_u8(0x3C); emit_u8(sib_c); emit_u32(iv_c)
     }
 }
+
+# --- O(1) tablice haszujące dla find_fn_idx_exact i find_gvar_idx (czas kompilacji) ---
+
+fn _span_hash(s: i64, l: i64) -> i64 {
+    h = l * 2654435761
+    if l > 0 { h = (h ^ src[s]) * 16777619 }
+    if l > 1 { h = (h ^ src[s + l - 1]) * 16777619 }
+    if l > 3 { h = (h ^ src[s + (l >> 1)]) * 16777619 }
+    return h
+}
+
+fn fn_ht_sync() {
+    if g_fn_ht_cnt > g_fn_cnt {
+        for i in 0..8192 { fn_ht.head_p1[i] = 0 }
+        g_fn_ht_cnt = 0
+    }
+    loop g_fn_ht_cnt < g_fn_cnt {
+        f = g_fn_ht_cnt
+        if fns.owner_sid_p1[f] == 0 {
+            b = _span_hash(fns.start[f], fns.length[f]) & 8191
+            fn_chn.next_p1[f] = fn_ht.head_p1[b]
+            fn_ht.head_p1[b] = f + 1
+        }
+        g_fn_ht_cnt = f + 1
+    }
+}
+
+fn gv_ht_sync() {
+    if g_gv_ht_cnt > g_gvar_cnt {
+        for i in 0..4096 { gv_ht.head_p1[i] = 0 }
+        g_gv_ht_cnt = 0
+    }
+    loop g_gv_ht_cnt < g_gvar_cnt {
+        g = g_gv_ht_cnt
+        b = _span_hash(gvars.start[g], gvars.length[g]) & 4095
+        gv_chn.next_p1[g] = gv_ht.head_p1[b]
+        gv_ht.head_p1[b] = g + 1
+        g_gv_ht_cnt = g + 1
+    }
+}
+
+fn _find_gvar_ht(mid: i64, s: i64, l: i64) -> i64 {
+    if g_gv_ht_cnt != g_gvar_cnt { gv_ht_sync() }
+    b = _span_hash(s, l) & 4095; b0 = src[s]
+    cp = gv_ht.head_p1[b]; res = -1
+    loop cp > 0 {
+        i = cp - 1
+        if gvars.length[i] == l and (mid < 0 or gvars.mod_id[i] == mid) and src[gvars.start[i]] == b0 and spans_eq(gvars.start[i], l, s, l) == 1 { res = i }
+        cp = gv_chn.next_p1[i]
+    }
+    return res
+}
+
+fn _find_fn_ht(req_mod: i64, ns: i64, nl: i64) -> i64 {
+    if g_fn_ht_cnt != g_fn_cnt { fn_ht_sync() }
+    b = _span_hash(ns, nl) & 8191; b0 = src[ns]
+    target_m = g_cur_mod
+    if req_mod > 0 { target_m = req_mod - 1 }
+    cp = fn_ht.head_p1[b]; best = -1; fb = -1
+    loop cp > 0 {
+        f = cp - 1
+        if fns.length[f] == nl and src[fns.start[f]] == b0 and spans_eq(fns.start[f], nl, ns, nl) == 1 {
+            if fns.mod_id[f] == target_m { best = f }
+            fb = f
+        }
+        cp = fn_chn.next_p1[f]
+    }
+    if best >= 0 { return best }
+    return fb
+}
