@@ -107,6 +107,55 @@ fn parse_var_decl() {
         # ta gałąź czytała `ival` nieistniejącego indeksu (0 -> 1 element), rejestrowała 8-bajtowy
         # bufor i po cichu zjadała inicjalizator: `s.len` dawalo 1, `s[0]` dawalo 0, bez ostrzeżenia.
         if tok.kind[g_tok_i + 2] == 31 {
+            # `var s: []T = <inicjalizator>` — Pełne wsparcie (v0.9.21). Slice to para
+            # (ptr,len), więc trzymamy go w dwóch slotach ramki dokładnie jak `s = <slice>`
+            # (`emit_bind_slicevar`): `.len`, `.ptr`, `s[i]` i przekazanie do `[]u8` działają.
+            # Wcześniej (v0.9.19) ten przypadek był tylko jawnym błędem `E8032`.
+            ip = g_tok_i + 3
+            loop tok.kind[ip] == 1 { ip += 1 }
+            if tok.kind[ip] == 6 {
+                g_gvar_cnt = start_gid
+                rhs_i = ip + 1
+                # (a) literał napisu: mintuje rodata i sam zakłada parę slotów
+                if tok.kind[rhs_i] == 3 {
+                    g_tok_i = rhs_i
+                    if emit_str_assign(ns, nl, rhs_i) == 1 { return }
+                }
+                sl = emit_bind_slicevar(ns, nl)
+                g_tok_i = rhs_i
+                # (b) podslice bufora: `var s: []u8 = b[1..4]`
+                if tok.kind[rhs_i] == 1 and tok.kind[rhs_i + 1] == 30 {
+                    scan = rhs_i + 2
+                    has_range = 0
+                    loop tok.kind[scan] != 31 and tok.kind[scan] != 11 and tok.kind[scan] != 12 {
+                        if tok.kind[scan] == 35 { has_range = 1 }
+                        scan += 1
+                    }
+                    bro = find_buf_ro_off(tok.start[rhs_i], tok.length[rhs_i])
+                    if has_range == 1 and bro >= 0 {
+                        sl = emit_bind_slicevar(ns, nl)
+                        g_tok_i = rhs_i + 2
+                        parse_expr()
+                        emit_u8(0x50)
+                        eat(35)
+                        parse_expr()
+                        eat(31)
+                        # pop rcx (a); sub rax,rcx; store len; lea rax,[rip+off]; add rax,rcx; store ptr
+                        emit_hu32("594829C8488985", 0 - (sl + 1) * 8)
+                        emit_hex("488D05")
+                        add_rw_reloc(bro)
+                        emit_hu32("488B004801C8488985", 0 - sl * 8)
+                        loop peek_kind() != 11 and peek_kind() != 12 { adv() }
+                        return
+                    }
+                }
+                # (c) dowolne wyrażenie dające parę (ptr,len) w RAX:RDX
+                parse_expr()
+                emit_hu32("488985", 0 - sl * 8)
+                emit_hu32("488995", 0 - (sl + 1) * 8)
+                loop peek_kind() != 11 and peek_kind() != 12 { adv() }
+                return
+            }
             diag_err(g_tok_i, "E8032", "`var x: []u8` is not a slice declaration (its initializer would be dropped): assign without `var` (`x = <slice>`) or use `buf b[N]`")
             loop peek_kind() != 11 and peek_kind() != 12 { adv() }
             return
@@ -294,5 +343,79 @@ fn emit_str_assign(s: i64, l: i64, rhs_idx: i64) -> i64 {
     if nxt_k == 41 or nxt_k == 6 or (nxt_k >= 7 and nxt_k <= 10) or (nxt_k >= 18 and nxt_k <= 26) {
         diag_err(rhs_idx, "E8025", "a string literal assigns a (ptr, len) pair and ends the statement: nothing may follow it on the same line — use a buf or pass it as a call argument")
     }
+    return 1
+}
+
+# Postfiks `.len` / `.ptr` na WYRAŻENIU, nie tylko na nazwie.
+# Do 0.9.19 obsługa istniała wyłącznie jako cztery wzorce tokenowe na nazwach (`buf.len`, `tbl.len`,
+# `const[..].len`, `slicevar.len`), więc `f(...).len` było po cichu pomijane i w RAX zostawał
+# wskaźnik. Tu: wyrażenie, które dało parę (ptr,len), może oddać `.len` (len -> RAX) albo `.ptr`
+# (wskaźnik już jest w RAX). Po postfiksie wartość jest skalarem.
+fn parse_postfix() {
+    parse_primary()
+    loop peek_kind() == 29 {
+        if g_expr_is_slice == 0 { break }
+        nt = g_tok_i + 1
+        if tok.kind[nt] != 1 { break }
+        if tok_is(tok.start[nt], tok.length[nt], "len") == 1 {
+            g_tok_i = nt + 1
+            emit_hex("4889D0")
+            g_expr_is_slice = 0
+            g_expr_nt_p1 = 0
+            continue
+        }
+        if tok_is(tok.start[nt], tok.length[nt], "ptr") == 1 {
+            g_tok_i = nt + 1
+            g_expr_is_slice = 0
+            g_expr_nt_p1 = 0
+            continue
+        }
+        break
+    }
+}
+
+# Podslice w kontekście WARTOŚCI: `b[1..4]`, `s[1..4]` -> para (ptr,len) w RAX:RDX
+# (`g_expr_is_slice = 1`). Do 0.9.21 działało tylko w przypisaniu (`s = b[1..4]`); w wyrażeniu
+# `b[1..4].len` zwracało bajt spod indeksu — cicho zła wartość. g_tok_i stoi na `[`.
+fn parse_range_slice(ns: i64, nl: i64) -> i64 {
+    scan_r = g_tok_i + 1
+    has_r = 0
+    loop tok.kind[scan_r] != 31 and tok.kind[scan_r] != 11 and tok.kind[scan_r] != 12 {
+        if tok.kind[scan_r] == 35 { has_r = 1 }
+        scan_r += 1
+    }
+    if has_r == 0 { return 0 }
+    bro_r = find_buf_ro_off(ns, nl)
+    sl_r = find_slicevar_slot(ns, nl)
+    if bro_r < 0 and sl_r < 0 { return 0 }
+    adv()
+    parse_expr()
+    emit_u8(0x50)
+    eat(35)
+    parse_expr()
+    eat(31)
+    # pop rcx (a); sub rax, rcx (len = b - a); mov rdx, rax; <base>; add rax, rcx (ptr = base + a)
+    emit_hex("594829C84889C2")
+    if bro_r >= 0 {
+        emit_hex("488D05")
+        add_rw_reloc(bro_r)
+        emit_hex("488B00")
+    } else {
+        emit_hu32("488B85", 0 - sl_r * 8)
+    }
+    emit_hex("4801C8")
+    g_expr_is_slice = 1
+    return 1
+}
+
+# Slice jako WARTOŚĆ: `x = t`, `s = t`, `var s: []u8 = t` (para ptr,len w dwóch slotach ramki).
+# Wcześniej takie wyrażenie kończyło się `E2001 undeclared variable` — slice działał tylko jako
+# argument wywołania, w `.len`/`.ptr` i w `s[i]`. 1 = obsłużone.
+fn load_slicevar_value(ns: i64, nl: i64) -> i64 {
+    sl_b = find_slicevar_slot(ns, nl)
+    if sl_b < 0 { return 0 }
+    emit_hu32("488B85", 0 - sl_b * 8)
+    emit_hu32("488B95", 0 - (sl_b + 1) * 8)
+    g_expr_is_slice = 1
     return 1
 }

@@ -196,3 +196,40 @@ fn cstr_copy_to(dst: []u8, src: []u8) -> i64 {
     dst[n] = 0
     return n
 }
+
+// ---------------------------------------------------------------------------
+// API `*_bytes` (v0.9.21): te same operacje co `eq`/`copy`, ale na surowych
+// wskaźnikach `(ptr, len)` — bez budowania slice'a przez `slice_from_raw` na
+// każdym wywołaniu. To one zastępują prywatne kopie w aplikacjach (np. `_eq_cstr`
+// w StrataCommanderze), które powstawały, bo nie było czego zaimportować.
+// ---------------------------------------------------------------------------
+
+/// `memcmp` na wskaźnikach: 1 gdy `n` bajtów pod `a` i `b` jest identyczne.
+@no_alloc
+fn eq_bytes(a: i64, b: i64, n: i64) -> i64 {
+    if n <= 0 { return 1 }
+    for i in 0..n {
+        if _rd8(a + i) != _rd8(b + i) { return 0 }
+    }
+    return 1
+}
+
+/// `memcpy` na wskaźnikach: kopiuje `n` bajtów, zwraca `n` (0 dla `dst == 0` / `n <= 0`).
+@no_alloc
+fn copy_bytes(dst: i64, src: i64, n: i64) -> i64 {
+    if dst == 0 or n <= 0 { return 0 }
+    for i in 0..n {
+        _wr8(dst + i, _rd8(src + i))
+    }
+    return n
+}
+
+/// Indeks pierwszego bajtu `ch` w `n` bajtach pod `p`, albo -1.
+@no_alloc
+fn find_byte(p: i64, n: i64, ch: i64) -> i64 {
+    target = ch & 255
+    for i in 0..n {
+        if _rd8(p + i) == target { return i }
+    }
+    return -1
+}

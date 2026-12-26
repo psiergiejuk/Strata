@@ -1,0 +1,96 @@
+//! Testy API `*_bytes` (`v0.9.21`): `mem.eq_bytes` / `mem.copy_bytes` / `mem.find_byte`
+//! oraz `string.eq_bytes` / `string.find_byte` / `string.contains_bytes` / `string.trim_bytes`.
+//!
+//! Po co: aplikacje (m.in. StrataCommander) trzymają tekst w surowych parach `(ptr, len)`, bo
+//! slice przekazany jako argument jest w tym języku tylko do odczytu. Do `v0.9.21` nie było czym
+//! porównać takiego bufora z literałem, więc każda aplikacja pisała własne `_eq_cstr`/`_ut_has`.
+//! Tu sprawdzamy, że `std` daje te operacje publicznie i poprawnie.
+
+import std.mem
+import std.string
+
+buf A[8]      // "abc"       (97 98 99)
+buf B[8]      // "abd"       (97 98 100)
+buf DST[8]    // "XXXXXX"    (88 × 6)
+buf WS[16]    // "  abc \t"  (32 32 97 98 99 32 9)
+
+@tag("std")
+test "mem.eq_bytes: równe, różne i puste bufory" {
+    seed()
+    assert(mem.eq_bytes(A.ptr, A.ptr, 3) == 1)
+    assert(mem.eq_bytes(A.ptr, B.ptr, 3) == 0)
+    assert(mem.eq_bytes(A.ptr, B.ptr, 0) == 1)
+    assert(mem.eq_bytes(A.ptr, B.ptr, 2) == 1)
+}
+
+@tag("std")
+test "mem.copy_bytes: kopiuje n bajtów i zwraca n" {
+    seed()
+    assert(mem.copy_bytes(DST.ptr, A.ptr, 3) == 3)
+    assert(string.eq_bytes(DST.ptr, 3, "abc") == 1)
+    assert(string.eq_bytes(DST.ptr, 6, "XXXdef") == 0)
+    assert(string.eq_bytes(DST.ptr, 6, "abcXXX") == 1)
+    assert(mem.copy_bytes(DST.ptr, A.ptr, 0) == 0)
+}
+
+@tag("std")
+test "mem.find_byte: znajduje bajt albo -1" {
+    seed()
+    assert(mem.find_byte(A.ptr, 3, 98) == 1)
+    assert(mem.find_byte(A.ptr, 3, 122) == -1)
+    assert(mem.find_byte(A.ptr, 0, 97) == -1)
+    assert(mem.find_byte(A.ptr, 3, 97 + 256) == 0)
+}
+
+@tag("std")
+test "string.eq_bytes: bufor vs literał" {
+    seed()
+    assert(string.eq_bytes(A.ptr, 3, "abc") == 1)
+    assert(string.eq_bytes(A.ptr, 3, "abd") == 0)
+    assert(string.eq_bytes(A.ptr, 2, "abc") == 0)
+    assert(string.eq_bytes(A.ptr, 0, "") == 1)
+}
+
+@tag("std")
+test "string.find_byte i contains_bytes" {
+    seed()
+    assert(string.find_byte(A.ptr, 3, 99) == 2)
+    assert(string.find_byte(A.ptr, 3, 100) == -1)
+    assert(string.contains_bytes(WS.ptr, 7, "abc") == 1)
+    assert(string.contains_bytes(A.ptr, 3, "cb") == 0)
+    assert(string.contains_bytes(A.ptr, 3, "") == 0)
+    assert(string.contains_bytes(A.ptr, 2, "abc") == 0)
+}
+
+@tag("std")
+test "string.trim_bytes: offset i długość po przycięciu" {
+    seed()
+    t = string.trim_bytes(WS.ptr, 7)
+    off = t >> 40
+    n = t & 255
+    assert(off == 2)
+    assert(n == 3)
+    assert(string.eq_bytes(WS.ptr + off, n, "abc") == 1)
+    t2 = string.trim_bytes(A.ptr, 3)
+    assert(t2 >> 40 == 0)
+    assert((t2 & 255) == 3)
+}
+
+// Literał nie może stać w miejscu parametru `i64` (para ptr/len), więc dane sypiemy bajtami.
+fn seed() -> i64 {
+    A[0] = 97
+    A[1] = 98
+    A[2] = 99
+    B[0] = 97
+    B[1] = 98
+    B[2] = 100
+    for i in 0..6 { DST[i] = 88 }
+    WS[0] = 32
+    WS[1] = 32
+    WS[2] = 97
+    WS[3] = 98
+    WS[4] = 99
+    WS[5] = 32
+    WS[6] = 9
+    return 0
+}

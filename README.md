@@ -10,14 +10,14 @@
 </p>
 
 <p align="center">
-  <strong>v0.9.15</strong> (2026-12-25) · <strong>117</strong> Core 8 blocks · <strong>65</strong> <code>std.*</code> modules · <code>103</code> test files / <code>341</code> tests · Windows PE32+ + Linux ELF64
+  <strong>v0.9.15</strong> (2026-12-25) · <strong>117</strong> Core 8 blocks · <strong>66</strong> <code>std.*</code> modules · <code>103</code> test files / <code>341</code> tests · Windows PE32+ + Linux ELF64
 </p>
 
 <p align="center">
   <a href="docs/GETTING_STARTED.md">Getting Started</a> ·
   <a href="docs/TUTORIAL.md">Tutorial</a> ·
   <a href="docs/LANGUAGE_REFERENCE.md">Language Reference</a> ·
-  <a href="docs/STDLIB_REFERENCE.md">Stdlib (64)</a> ·
+  <a href="docs/STDLIB_REFERENCE.md">Stdlib (66)</a> ·
   <a href="docs/GAME_TUTORIAL.md">2D Game Tutorial</a> ·
   <a href="docs/COMPATIBILITY.md">Compatibility</a> ·
   <a href="docs/ARCHITECTURE.md">Architecture</a> ·
@@ -125,7 +125,7 @@ Hand-lowered `.core` prototypes matching native `Core 7 → Core 6 → Core 5` l
 ## Quickstart
 
 ```bash
-# Bootstrap the zero-Python native toolchain (10 core binaries + 2 adapters: strata-lsp, strata-mcp)
+# Bootstrap the zero-Python native toolchain (12 core binaries + 2 adapters: strata-lsp, strata-mcp)
 make bootstrap
 
 # Run programs, built-in tests, or the native W^X REPL
@@ -136,20 +136,22 @@ make repl
 
 ---
 
-## Layered Architecture (`Core 0` → `Core 8`): Rules & Examples per Level
+## Layered Architecture (`Core 0` → `Core 8`, Planned `Level 9–10`): Rules & Examples per Level
 
 Every `.core` file uses the **same extension** inside a **strict onion** — layer `N` lowers strictly into `N - 1`, and imports flow **only inward** (`caller >= dep`). Full rules, diagnostics (`E6000`–`E6010`, `E6900`), CLI (`build/strata-core-level`), and mutation report live in [docs/CORE_LEVELS.md](docs/CORE_LEVELS.md).
 
 ```text
-Core 8 (pipes)                           block, @rate(in:, out:), a |> f, Ok / Buffered / Dropped      │
-  └─ Core 7 (arc)                        weak, @shared, borrow, @no_rc, CoW, SSO, fused pipelines      │
-      └─ Core 6 (oop)                    class, value/soa class, dyn, deinit, with, ?./??, alloc_local │
-          └─ Core 5                      scope ar {}, for..in, slice(), UFCS Type.method(), top '?'    │ imports
-              └─ Core 4                  std.arena, list/flist/strbuf/dict, Result/Option, unwrap_or   │ inward
-                  └─ Core 3              @pure, @no_alloc, @no_io, @mutate, defer, test, assert        │ only
-                      └─ Core 2          fn, var, struct, enum, table, buf, loop, match                │ (<=)
-                          └─ Core 1      core1 fn, @arch, clobbers(), __mem_ld/st                      │
-                              └─ Core 0  raw exit / bytes / emitter substrate                          ◄─┘
+[Level 10 (enterprise — planned)]         multi-node topology, governance, budgets, static SLA/SLO     │
+  └─ [Level 9 (business — planned)]       additive app graphs, policy tables, domain workflows         │
+      └─ Core 8 (pipes)                   block, @rate(in:, out:), a |> f, Ok / Buffered / Dropped     │
+          └─ Core 7 (arc)                 weak, @shared, borrow, @no_rc, CoW, SSO, fused pipelines     │
+              └─ Core 6 (oop)             class, value/soa class, dyn, deinit, with, ?./??, alloc_local│ imports
+                  └─ Core 5               scope ar {}, for..in, slice(), UFCS Type.method(), top '?'   │ inward
+                      └─ Core 4           std.arena, list/flist/strbuf/dict, Result/Option, unwrap_or  │ only
+                          └─ Core 3       @pure, @no_alloc, @no_io, @mutate, defer, test, assert       │ (<=)
+                              └─ Core 2   fn, var, struct, enum, table, buf, loop, match               │
+                                  └─ Core 1  core1 fn, @arch, clobbers(), syscall, mfence, __mem_ld/st │
+                                      └─ Core 0  raw exit / direct OS I/O / emitter substrate         ◄┘
 ```
 
 | Level | Rule Summary | Runnable Examples (`43` in `examples/levels/`, plus `14` in [`examples/level8/`](examples/level8/)) |
@@ -163,9 +165,11 @@ Core 8 (pipes)                           block, @rate(in:, out:), a |> f, Ok / B
 | **`Core 6`** | Zero-GC OOP on explicit arena (`deinit`, `alloc_local`, sealed/dyn dispatch)*; no hidden ARC | [`core6_oop.core`](examples/levels/core6_oop.core) · [`core6_scene_oop.core`](examples/levels/core6_scene_oop.core) · [`core6_rect_area_table.core`](examples/levels/core6_rect_area_table.core) · [`core6_soa_batch.core`](examples/levels/core6_soa_batch.core) · [`core6_scoped_raii.core`](examples/levels/core6_scoped_raii.core) · [`core6_scale_transform.core`](examples/levels/core6_scale_transform.core) · [`core6_arena_checkpoint_oop.core`](examples/levels/core6_arena_checkpoint_oop.core) |
 | **`Core 7`** | Slab ARC, Perceus reuse, CoW, SSO, fused pipelines* (strictly on `Core 6`) | [`core7_arc.core`](examples/levels/core7_arc.core) · [`core7_cow_sso_reuse.core`](examples/levels/core7_cow_sso_reuse.core) · [`core7_perceus_reuse.core`](examples/levels/core7_perceus_reuse.core) · [`core7_atomic_arc_lifecycle.core`](examples/levels/core7_atomic_arc_lifecycle.core) · [`core7_cow_borrow_chain.core`](examples/levels/core7_cow_borrow_chain.core) · [`core7_sso_hash_collision.core`](examples/levels/core7_sso_hash_collision.core) · [`core7_rc_reuse_chain.core`](examples/levels/core7_rc_reuse_chain.core) |
 | **`Core 8`** | Pipelines: `block` (an ordinary `fn`) with **mandatory** `@rate(in:, out:)`, `a |> f` = call + implicit `Outcome` tag, `Ok`/`Buffered`/`Dropped` tri-state, static `E8020`/`E8021`/`E8024`; no runtime, no queue, no allocation | [`block_shapes.core`](examples/level8/block_shapes.core) · [`block_io_decl.core`](examples/level8/block_io_decl.core) · [`signals.core`](examples/level8/signals.core) · [`signals_out.core`](examples/level8/signals_out.core) · [`join_two.core`](examples/level8/join_two.core) · [`takes_trace.core`](examples/level8/takes_trace.core) · [`fan_in.core`](examples/level8/fan_in.core) · [`diamond.core`](examples/level8/diamond.core) · [`flow_graph.core`](examples/level8/flow_graph.core) · [`csv_pipeline.core`](examples/level8/csv_pipeline.core) · [`doc_pipeline.core`](examples/level8/doc_pipeline.core) · [`doc_pipeline_c8.core`](examples/level8/doc_pipeline_c8.core) · [`login_flow.core`](examples/level8/login_flow.core) · [`ui_flow.core`](examples/level8/ui_flow.core) · [`std.blocks`](std/blocks.core) (117 blocks) |
+| **`Level 9`** *(planned)* | **Business logic (reserved):** strictly additive layer above `Core 8` — declarative `app` workflow graphs, `policy` tables (`strata.toml`), domain blocks (orders, approvals, audit), and explicit `Outcome` business boundaries without altering `Core 8` block signatures | Reserved — design constraints in [docs/CORE8.md §11](docs/CORE8.md#11-level-9-business-and-level-10-enterprise--reserved) |
+| **`Level 10`** *(planned)* | **Enterprise / corporate logic (reserved):** multi-node topologies, cross-service fan-in, governance, cost/latency budgets, and declarative **SLA/SLO** attributes — verified **statically from declarations** (in the spirit of `E8020`), with no hidden distributed runtime or VM | Reserved — design constraints in [docs/CORE8.md §11](docs/CORE8.md#11-level-9-business-and-level-10-enterprise--reserved) |
 | **Multi-file** | Live 6-layer onion project (`Core 7 → 6 → 5 → 4 → 3 → 2`, `strata.toml`) | [`examples/levels/onion_app/`](examples/levels/onion_app/) |
 
-*Top-level `examples/*.core` (`37` full demos) by detected level (`strata core-level --check-imports -I .`):*
+*Top-level `examples/*.core` (`38` full demos; `37` passing `--check-imports` below + `log_rotation_tags_demo`):*
 - **`Core 0` (`3`):** `arith`, `exit42`, `file_io`
 - **`Core 2` (`11`):** `datetime_demo`, `fib`, `functions`, `hello`, `http_server`, `modules_demo`, `os_demo`, `re_demo`, `table_simd`, `table_soa`, `types_f64`
 - **`Core 3` (`4`):** `testing_demo`, `ui_login_demo`, `ui_notes_app`, `wx_exec_demo`
@@ -176,23 +180,36 @@ Core 8 (pipes)                           block, @rate(in:, out:), a |> f, Ok / B
 *(`*` `Core 6` and `Core 7` compile today via the standalone `build/strata-c67` lowering pass (`Core 7 → Core 6 → Core 5`, `make test-c67`) as well as `exp/core67/*` prototypes; see [docs/CORE6_CORE7.md](docs/CORE6_CORE7.md) for benchmarks, syntax, and remaining open items.)*
 
 <details>
-<summary><b>Code Examples per Level (<code>Core 0</code> – <code>Core 7</code>; <code>Core 8</code> → <code>examples/level8/</code>, <a href="docs/CORE8.md">docs/CORE8.md</a>)</b></summary>
+<summary><b>Code Examples per Level (<code>Core 0</code> – <code>Core 8</code>; full Core 8 pipelines → <code>examples/level8/</code>, <a href="docs/CORE8.md">docs/CORE8.md</a>)</b></summary>
 
-**Core 0 — raw**
+**Core 0 — raw substrate** *(straight-line machine code: no functions, branches, loops, or stdlib — ~500 B static ELF64)*
 ```core
 @core(0)
-exit(0)
+file_write(1, "STRATA Core 0: raw substrate\n")
+code = (6 * 7) - 42
+exit(code)
 ```
 
-**Core 1 — asm**
+**Core 1 — hardware & direct OS syscalls** *(`core1 fn`, `@arch`, explicit registers, `syscall`, `mfence`, `clobbers`)*
 ```core
 @core(1)
 @arch(x86_64)
-core1 fn id_raw(x: i64) -> i64 clobbers(rax) {
-    rax = rdi
+core1 fn sys_getpid() -> i64 clobbers(rax, rcx, r11) {
+    rax = 39
+    syscall
     ret
 }
-exit(id_raw(42) - 42)
+
+@arch(x86_64)
+core1 fn add_fenced(a: i64, b: i64) -> i64 clobbers(rax) {
+    mfence
+    rax = rdi
+    rax += rsi
+    ret
+}
+
+pid = sys_getpid()
+exit(add_fenced(pid, 0) - pid)
 ```
 
 **Core 2 — imperative**
@@ -252,35 +269,78 @@ scope ar {
 arena.destroy(ar)
 ```
 
-**Core 6 — Zero-GC OOP on explicit arena** *(prototype via `exp.core67.core6_oop`)*
+**Core 6 — Zero-GC OOP on explicit arena** *(lowered transparently via `strata-c67`: `interface`, `class`, `deinit`, `with`)*
 ```core
 @core(6)
 import std.arena
-import exp.core67.core6_oop
 
-ar = arena.new(65536)
-s = core6_oop.shape_new_on(ar, 2, 6, 7)
-area = core6_oop.shape_area(s)
-_ = core6_oop.shape_deinit(s, deinits_buf)
+interface Shape {
+    fn area(self) -> i64
+}
+
+class Rect : Shape {
+    w: i64
+    h: i64
+    fn init(self, w: i64, h: i64) {
+        self.w = w
+        self.h = h
+    }
+    fn area(self) -> i64 { return self.w * self.h }
+    deinit { print("rect_freed") }
+}
+
+ar = arena.new(4096)
+with r = Rect.new(ar, 6, 7) {
+    print(r.area())
+}
 arena.destroy(ar)
 ```
 
-**Core 7 — Slab ARC, Perceus reuse, CoW & SSO** *(prototype via `exp.core67.core7_*`)*
+**Core 7 — Slab ARC & Perceus reuse** *(lowered transparently via `strata-c67`: `@shared class`, deterministic retain/release, zero tracing GC)*
 ```core
 @core(7)
-import exp.core67.core7_mem
-import exp.core67.core7_extras
 
-pool = core7_mem.pool_new(8, 256 * 8)
-v1 = core7_extras.cow_new(pool, 256)
-v2 = core7_extras.cow_clone(v1)
-v2 = core7_extras.cow_set(pool, v2, 5, 99)
-_ = core7_extras.cow_release(pool, v1)
-_ = core7_extras.cow_release(pool, v2)
-core7_mem.pool_destroy(pool)
+@shared class Item {
+    val: i64
+    fn init(self, v: i64) { self.val = v }
+    fn get(self) -> i64 { return self.val }
+    deinit { print("item_freed") }
+}
+
+a = Item.new(42)
+b = a
+print(b.get())
+```
+
+**Core 8 — Superblock pipelines** *(native `stratac`: `@rate(in:, out:)`, `block`, `|>`, `Outcome[T]` tri-state, static `E8020`)*
+```core
+@core(5)
+
+@rate(in: R100, out: R100)
+block positive(x: i64) -> Outcome[i64] {
+    if x <= 0 { return Dropped(400) }
+    return Ok(x)
+}
+
+@rate(in: R100, out: R1)
+block scale(x: i64) -> Outcome[i64] {
+    return Ok(x * 2)
+}
+
+res = 21 |> positive |> scale
+match res {
+    Ok(v)       { print(v) }
+    Buffered(n) { print(n) }
+    Dropped(e)  { exit(e) }
+}
 ```
 
 </details>
+
+> **Planned above `Core 8` — Level 9 (Business) & Level 10 (Enterprise):**
+> Both layers are **reserved** (no syntax or implementation yet; see [docs/CORE8.md §11](docs/CORE8.md#11-level-9-business-and-level-10-enterprise--reserved)) and constrained by two invariants so `Core 8` never needs a redesign:
+> - **Level 9 (Business logic)** is strictly **additive** over `Core 8` — `app` workflow graphs, `policy` tables, domain blocks, and explicit `Outcome` business boundaries never change a `Core 8` `block` signature.
+> - **Level 10 (Enterprise / corporate logic)** adds **no hidden runtime or VM** — multi-node topologies, cross-service fan-in, governance, budgets, and SLA/SLO attributes must be checkable statically from declarations, in the same spirit as `E8020`.
 
 ```bash
 # Enforce layer caps, inspect features, and run the 287-assertion E2E + 100-mutant + 20-meta-mutant suite
@@ -298,12 +358,12 @@ make test-core-levels
 | **Getting Started** | Prerequisites, `make bootstrap`, first program, `strata.toml`, REPL v4, cross-compile `--icon`, troubleshooting | [docs/GETTING_STARTED.md](docs/GETTING_STARTED.md) |
 | **Language Reference** | Grammar, types, nominal handles, `match`, `Result`/`Option`/`?`, `scope`/`defer`, UFCS, effects, static compiler limits & CLI flags | [docs/LANGUAGE_REFERENCE.md](docs/LANGUAGE_REFERENCE.md) |
 | **Core 8 Block Library** | 117 blocks for `block` / `@rate` / `|>` pipelines (`std.blocks`): shape, validation, rate gates, aggregation, `@rate` class algebra, diamond joins, digit math, plus dialog/UI, login & session, charts & reports, text, scheduling, CSV/JSON/HTTP & queues — `import std.blocks` | [docs/BLOCKS_REFERENCE.md](docs/BLOCKS_REFERENCE.md) |
-| **Core 8 Examples** | 14 runnable pipelines: `block_shapes`, `block_io_decl`, `signals`, `signals_out`, `join_two`, `takes_trace`, `fan_in`, `diamond`, `flow_graph`, `csv_pipeline`, `doc_pipeline`, `doc_pipeline_c8`, `login_flow`, `ui_flow` | [docs/CORE8.md](docs/CORE8.md) §3–§16, [examples/level8](../examples/level8) |
-| **Standard Library Reference** | Complete API index for all **65** `std.*` modules (`32,499` lines, `0 E6010`) incl. `tensor_core`, `tensor_nn`, `ui_render`, `game`, `physics2d`, `particles`, `tween`, `audio`, `image`, `png`, `vec`, `spirv` | [docs/STDLIB_REFERENCE.md](docs/STDLIB_REFERENCE.md) |
+| **Core 8 Examples** | 14 runnable pipelines: `block_shapes`, `block_io_decl`, `signals`, `signals_out`, `join_two`, `takes_trace`, `fan_in`, `diamond`, `flow_graph`, `csv_pipeline`, `doc_pipeline`, `doc_pipeline_c8`, `login_flow`, `ui_flow` | [docs/CORE8.md](docs/CORE8.md) §3–§16, [examples/level8/](examples/level8/) |
+| **Standard Library Reference** | Complete API index for all **66** `std.*` modules (`33,199` lines, `0 E6010`) incl. `tensor_core`, `tensor_nn`, `ui_render`, `game`, `physics2d`, `particles`, `tween`, `audio`, `image`, `png`, `vec`, `spirv`, `text_input` | [docs/STDLIB_REFERENCE.md](docs/STDLIB_REFERENCE.md) |
 | **2D Game Tutorial** | Zero-libc `@no_alloc` platformer guide (`std.game`, `std.physics2d`, `std.particles`, `std.tween`, `std.gfx`, `std.spirv` 64 B GPU instancing) | [docs/GAME_TUTORIAL.md](docs/GAME_TUTORIAL.md) |
 | **Tools & Observability** | `test`, `log`, `dev`, `xray`, `ir`, `verify`, `fuzz`, `mutate`, `debug`, `doc`, `repl`, structured diagnostics (`E1001`–`E2008`), **`strata-lsp` & `strata-mcp` adapters** | [docs/TOOLS_REFERENCE.md](docs/TOOLS_REFERENCE.md) |
-| **Compatibility Matrix** | Targets (`linux-x86_64`, `windows-x86_64`, `universal-x86_64`, `linux-arm64`, `android-arm64`, `esp32-c3`), features, all **65** stdlib modules, verification honesty & stability | [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md) |
-| **Architecture & Toolchain** | Strict onion (`Core 0..8`; native lowering `Core 8 → Core 5 → Core 0`), 16-file compiler map, 12 core binaries (`+strata-core-level`, `strata-c67`, `strata-repl`) + 2 adapters (`strata-lsp`, `strata-mcp`), PE32+ `.rsrc`, `STRACAP`, REPL v4, Golden Rules G1–G9 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) |
+| **Compatibility Matrix** | Targets (`linux-x86_64`, `windows-x86_64`, `universal-x86_64`, `linux-arm64`, `android-arm64`, `esp32-c3`), features, all **66** stdlib modules, verification honesty & stability | [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md) |
+| **Architecture & Toolchain** | Strict onion (`Core 0..8`, planned `Level 9–10`; native lowering `Core 8 → Core 5 → Core 0`), 18-file compiler map, 12 core binaries (`+strata-core-level`, `strata-c67`, `strata-repl`) + 2 adapters (`strata-lsp`, `strata-mcp`), PE32+ `.rsrc`, `STRACAP`, REPL v4, Golden Rules G1–G9 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) |
 | **Language Tutorial** | 30-chapter step-by-step guide from `hello.core` to `std.net` v2, `.spkg`, `--icon`, seccomp, `std.tensor`, `--vulkan` & REPL v4 | [docs/TUTORIAL.md](docs/TUTORIAL.md) |
 | **Packages & Registry** | Pure-STRATA `.spkg` package manager (`strata-pkg`), SemVer 2.0.0 ranges, transitive resolution, HMAC-SHA256 index signing & cache | [docs/PACKAGES.md](docs/PACKAGES.md) |
 | **Core 0–7 Levels & Enforcer** | Strict onion diagram, `@core(N)` / `strata.toml` / `--max-core` rules, `E6000`–`E6010` / `E6900`, `strata-core-level`, 43 runnable examples + 6-layer `onion_app` & mutation report (Level 8 is not a `@core` layer: its checks live in `stratac` as `E8020`–`E8024` — see [docs/CORE8.md](docs/CORE8.md)) | [docs/CORE_LEVELS.md](docs/CORE_LEVELS.md) |

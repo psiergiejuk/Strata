@@ -679,3 +679,72 @@ fn ends_with_ci(s: []u8, suffix: []u8) -> i64 {
     }
     return 1
 }
+
+// ---------------------------------------------------------------------------
+// API `*_bytes` (v0.9.21): surowy bufor `(ptr, length)` porównywany/szukany bez
+// tworzenia slice'a. `string.eq_bytes(p, n, "GET")` zastępuje ręczne pętle
+// `_eq_cstr` (6 linii w każdej aplikacji), a `contains_bytes` — `_ut_has`.
+// ---------------------------------------------------------------------------
+
+/// Porównanie surowego bufora z `[]u8`: 1 gdy ta sama długość i te same bajty.
+@pure
+@no_alloc
+fn eq_bytes(ptr: i64, length: i64, s: []u8) -> i64 {
+    if length != s.len { return 0 }
+    for i in 0..length {
+        if _rd8(ptr + i) != s[i] { return 0 }
+    }
+    return 1
+}
+
+/// Indeks pierwszego wystąpienia bajtu `target` w buforze `(ptr, length)`, albo -1.
+@pure
+@no_alloc
+fn find_byte(ptr: i64, length: i64, target: i64) -> i64 {
+    t = target & 255
+    for i in 0..length {
+        if _rd8(ptr + i) == t { return i }
+    }
+    return -1
+}
+
+/// Czy bufor `(ptr, length)` zawiera `needle` (1/0).
+@pure
+@no_alloc
+fn contains_bytes(ptr: i64, length: i64, needle: []u8) -> i64 {
+    if length <= 0 or needle.len == 0 or needle.len > length { return 0 }
+    last = length - needle.len
+    for i in 0..last + 1 {
+        hit = 1
+        for k in 0..needle.len {
+            if _rd8(ptr + i + k) != needle[k] {
+                hit = 0
+                break
+            }
+        }
+        if hit == 1 { return 1 }
+    }
+    return 0
+}
+
+/// Przycina spacje/taby/CR/LF po bokach bufora i zwraca `(offset << 40) | length`.
+/// Ten sam kontrakt, którego aplikacje używały w prywatnych `_ap_trim`.
+@pure
+@no_alloc
+fn trim_bytes(ptr: i64, length: i64) -> i64 {
+    n = length
+    if n < 0 { n = 0 }
+    a = 0
+    loop a < n {
+        c = _rd8(ptr + a)
+        if c != 32 and c != 9 { break }
+        a += 1
+    }
+    b = n
+    loop b > a {
+        c = _rd8(ptr + b - 1)
+        if c != 32 and c != 9 and c != 10 and c != 13 { break }
+        b -= 1
+    }
+    return (a << 40) | (b - a)
+}

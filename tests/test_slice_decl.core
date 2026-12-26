@@ -1,0 +1,156 @@
+//! Testy `var x: []T = <inicjalizator>` (`v0.9.21`) — pełne wsparcie slice'ów jako wartości.
+//!
+//! Do `v0.9.19` taka deklaracja kończyła się `E8032` (wcześniej, do 0.9.18, po cichu rejestrowała
+//! 8-bajtowy bufor i zjadała inicjalizator: `.len` == 1, `s[0]` == 0). Teraz `var` z inicjalizatorem
+//! daje parę (ptr,len) w dwóch slotach ramki, więc `.len`, `.ptr`, `s[i]` i przekazanie do `[]u8`
+//! działają. Sprawdzamy też trzy towarzyszące naprawy tej rundy:
+//!   * `s.ptr` na slicevarze (wcześniej KAŻDY `s.<pole>` zwracał długość — cicho zła wartość),
+//!   * `s = t` (slice → slice) i `x = t` (slice jako wartość wyrażenia),
+//!   * `b[a..b]` w kontekście wartości (wcześniej: bajt spod indeksu zamiast pary).
+
+import std.string
+import std.mem
+
+buf BUF[16]
+buf WS[16]
+
+@tag("lang")
+test "var s: []u8 = literał" {
+    seed_bufs()
+    s = lit_len()
+    assert(s == 6)
+    assert(lit_byte() == 98)
+}
+
+@tag("lang")
+test "var s: []u8 = podslice bufora" {
+    seed_bufs()
+    assert(sub_len() == 3)
+    assert(sub_first() == 98)
+    assert(sub_ptr_delta() == 1)
+}
+
+@tag("lang")
+test "var s: []u8 = wynik wywołania (slice_from_raw / std)" {
+    seed_bufs()
+    assert(call_len() == 6)
+    assert(call_ptr_delta() == 0)
+    assert(trim_len() == 3)
+}
+
+@tag("lang")
+test "var s: []u8 = inny slice (kopiowanie pary)" {
+    seed_bufs()
+    assert(copy_len() == 6)
+    assert(copy_ptr_delta() == 0)
+    assert(assign_len() == 6)
+}
+
+@tag("lang")
+test "slice jako wartość wyrażenia i argument" {
+    seed_bufs()
+    assert(eq_via_param() == 1)
+    assert(raw_expr_len() == 3)
+    assert(range_expr_len() == 4)
+    assert(ptr_of_name_delta() == 0)
+}
+
+@tag("lang")
+test "var st: []i64 = podslice bufora" {
+    seed_bufs()
+    assert(i64_len() == 4)
+}
+
+// --- programy testowe ---
+
+fn seed_bufs() -> i64 {
+    for i in 0..16 { BUF[i] = 97 + i }
+    WS[0] = 32
+    WS[1] = 32
+    WS[2] = 97
+    WS[3] = 98
+    WS[4] = 99
+    WS[5] = 32
+    WS[6] = 32
+    return 0
+}
+
+fn lit_len() -> i64 {
+    var s: []u8 = "abcdef"
+    return s.len
+}
+
+fn lit_byte() -> i64 {
+    var s: []u8 = "abcdef"
+    return s[1]
+}
+
+fn sub_len() -> i64 {
+    var s: []u8 = BUF[1..4]
+    return s.len
+}
+
+fn sub_first() -> i64 {
+    var s: []u8 = BUF[1..4]
+    return s[0]
+}
+
+fn sub_ptr_delta() -> i64 {
+    var s: []u8 = BUF[1..4]
+    return s.ptr - BUF.ptr
+}
+
+fn call_len() -> i64 {
+    var s: []u8 = slice_from_raw(BUF.ptr, 6)
+    return s.len
+}
+
+fn call_ptr_delta() -> i64 {
+    var s: []u8 = slice_from_raw(BUF.ptr, 6)
+    return s.ptr - BUF.ptr
+}
+
+fn trim_len() -> i64 {
+    var s: []u8 = string.trim(slice_from_raw(WS.ptr, 7))
+    return s.len
+}
+
+fn copy_len() -> i64 {
+    t = slice_from_raw(BUF.ptr, 6)
+    var s: []u8 = t
+    return s.len
+}
+
+fn copy_ptr_delta() -> i64 {
+    t = slice_from_raw(BUF.ptr, 6)
+    var s: []u8 = t
+    return s.ptr - BUF.ptr
+}
+
+fn assign_len() -> i64 {
+    t = slice_from_raw(BUF.ptr, 6)
+    s = t
+    return s.len
+}
+
+fn eq_via_param() -> i64 {
+    var s: []u8 = slice_from_raw(BUF.ptr, 3)
+    return string.eq(s, "abc")
+}
+
+fn raw_expr_len() -> i64 {
+    t = slice_from_raw(BUF.ptr, 3)
+    return t.len
+}
+
+fn range_expr_len() -> i64 = BUF[0..4].len
+
+fn ptr_of_name_delta() -> i64 {
+    t = slice_from_raw(BUF.ptr, 6)
+    return t.ptr - BUF.ptr
+}
+
+fn i64_len() -> i64 {
+    var st: []i64 = BUF[0..4]
+    return st.len
+}
