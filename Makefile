@@ -25,12 +25,21 @@ bootstrap: $(STRATAC_SRC)
 	elif [ -s bin/stratac ] && [ -x bin/stratac ]; then SEED="./bin/stratac"; \
 	else echo "error: neither build/stratac nor bin/stratac found" >&2; exit 1; fi; \
 	./scripts/bootstrap_diag.sh probe $(STRATAC_SRC) "$$SEED"; \
-	./scripts/bootstrap_diag.sh stage stage0 "$$SEED" $(STRATAC_SRC) build/stratac0; \
-	./scripts/bootstrap_diag.sh stage stage1 ./build/stratac0 $(STRATAC_SRC) build/stratac1; \
-	./scripts/bootstrap_diag.sh stage stage2 ./build/stratac1 $(STRATAC_SRC) build/stratac.tmp; \
-	./scripts/bootstrap_diag.sh compare build/stratac1 build/stratac.tmp
-	mv -f build/stratac.tmp build/stratac
-	rm -f build/stratac0 build/stratac1
+	PREV="$$SEED"; ROUND=0; \
+	while : ; do \
+	  ROUND=$$((ROUND + 1)); \
+	  if [ $$ROUND -gt 6 ]; then \
+	    echo "error: bootstrap did not reach a fixed point after 6 stages (see build/bootstrap_logs)" >&2; exit 1; \
+	  fi; \
+	  ./scripts/bootstrap_diag.sh stage stage$$ROUND "$$PREV" $(STRATAC_SRC) build/stratac_n$$ROUND; \
+	  if cmp -s "$$PREV" build/stratac_n$$ROUND; then \
+	    echo "bootstrap: fixed point reached after $$ROUND stage(s) ($$(wc -c < build/stratac_n$$ROUND | tr -d ' ') B)"; \
+	    break; \
+	  fi; \
+	  PREV="./build/stratac_n$$ROUND"; \
+	done; \
+	mv -f build/stratac_n$$ROUND build/stratac; \
+	rm -f build/stratac_n1 build/stratac_n2 build/stratac_n3 build/stratac_n4 build/stratac_n5 build/stratac_n6
 	@./scripts/bootstrap_diag.sh stage strata-exec   ./build/stratac tools/strata_exec.core   build/strata-exec.tmp   && mv -f build/strata-exec.tmp   build/strata-exec
 	@./scripts/bootstrap_diag.sh stage strata-pack   ./build/stratac tools/strata_pack.core   build/strata-pack.tmp   && mv -f build/strata-pack.tmp   build/strata-pack
 	@./scripts/bootstrap_diag.sh stage strata-doc    ./build/stratac tools/strata_doc.core    build/strata-doc.tmp    && mv -f build/strata-doc.tmp    build/strata-doc

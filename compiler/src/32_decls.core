@@ -641,6 +641,40 @@ fn frame_bufs_patch(fbytes: i64, base: i64) -> i64 {
     return fbytes
 }
 
+# `q = p`, gdzie `p` jest zmienną slice: trzeba skopiować WSKAŹNIK I DŁUGOŚĆ i zarejestrować
+# `q` jako slice. Wcześniej wpadało to w ogólne przypisanie wyrażenia, które zapisywało 8 bajtów
+# (sam wskaźnik), więc `q.len` czytało niezainicjowany slot: `p = os.argv(0)` (22 znaki) →
+# `q = p` → `q.len` = 0. Podslices (`q = p[a..b]`) i `q = buf[a..b]` miały własne ścieżki,
+# więc luka dotyczyła tylko kopii całego slice'a przez zmienną.
+fn try_assign_slice_copy(s: i64, l: i64, rhs_idx: i64) -> i64 {
+    if tok.kind[rhs_idx] != 1 { return 0 }
+    nk = tok.kind[rhs_idx + 1]
+    if nk != 11 and nk != 12 and nk != 14 { return 0 }
+    src_i = find_slicevar_idx(tok.start[rhs_idx], tok.length[rhs_idx])
+    if src_i < 0 { return 0 }
+    src_sl = slicevars.ptr_slot[src_i]
+    dst_sl = find_slicevar_slot(s, l)
+    if dst_sl < 0 {
+        dst_sl = find_or_add_var(s, l)
+        alloc_anon_slots(1)
+        slid = g_slvar_cnt
+        slicevars.start[slid] = s
+        slicevars.length[slid] = l
+        slicevars.ptr_slot[slid] = dst_sl
+        slicevars.from_scope[slid] = slicevars.from_scope[src_i]
+        slicevars.scope_dep[slid] = slicevars.scope_dep[src_i]
+        g_slvar_cnt = slid + 1
+    }
+    # mov rax, [rbp - src_sl*8];  mov [rbp - dst_sl*8], rax      (wskaźnik)
+    emit_hu32("488B85", 0 - src_sl * 8)
+    emit_hu32("488985", 0 - dst_sl * 8)
+    # mov rax, [rbp - (src_sl+1)*8]; mov [rbp - (dst_sl+1)*8], rax  (długość)
+    emit_hu32("488B85", 0 - (src_sl + 1) * 8)
+    emit_hu32("488985", 0 - (dst_sl + 1) * 8)
+    g_tok_i = rhs_idx + 1
+    return 1
+}
+
 fn emit_buf_storage_bid(bid: i64, sz: i64, ro_off: i64) {
     bufs.stk_slot[bid] = 0
     bufs.in_bss[bid] = 0
