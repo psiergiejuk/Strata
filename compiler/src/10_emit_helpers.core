@@ -440,3 +440,61 @@ fn elf_u64(v: i64) {
     elf_u32((v >> 32) & 0xFFFFFFFF)
 }
 
+# ---------------------------------------------------------------------------
+# Statyczna pula dla globalnych `buf`/`table` (v0.9.24). Do 0.9.23 każda deklaracja
+# emitowała własne `mmap` (StrataCommander: 186 syscalli na samo uruchomienie). Teraz
+# pierwsza deklaracja otwiera JEDEN `mmap`, a każda kolejna dostaje `base + offset`
+# w tej puli. Rozmiar jest patchowany po sparsowaniu programu (`emit_pool_finish`),
+# bo kompilator jest jednoprzebiegowy i w chwili emisji `mmap` nie zna jeszcze sumy.
+# Lokalne `buf` (w ciele funkcji) zostają na `mmap`, bo funkcja może być wołana w pętli
+# i nie ma gwarancji braku rekurencji.
+# ---------------------------------------------------------------------------
+
+fn emit_pool_open() {
+    g_pool_done = 1
+    g_pool_slot = alloc_rw_slot8()
+    record_sc(9)
+    emit_hu32("48C7C0", 9)
+    emit_hu32("48C7C7", 0)
+    emit_hex("48C7C6")
+    g_pool_fix = g_code_len
+    emit_u32(4096)
+    emit_hu32("48C7C2", 3)
+    emit_hu32("49C7C2", 0x22)
+    emit_hu32("49C7C0", -1)
+    emit_hu32("49C7C1", 0)
+    emit_hex("0F05")
+    # lea r11, [rip + slot]; mov [r11], rax
+    emit_hex("4C8D1D")
+    add_rw_reloc(g_pool_slot)
+    emit_hex("498903")
+}
+
+fn emit_pool_buf(total_bytes: i64, slot_off: i64) {
+    if g_pool_done == 0 { emit_pool_open() }
+    g_pool_total = (g_pool_total + 15) & -16
+    off = g_pool_total
+    g_pool_total = off + total_bytes
+    # mov r11, [rip + pool_slot]; add r11, off; mov [rip + buf_slot], r11
+    emit_hex("4C8B1D")
+    add_rw_reloc(g_pool_slot)
+    emit_hex("4981C3")
+    emit_u32(off)
+    emit_hex("4C891D")
+    add_rw_reloc(slot_off)
+}
+
+fn emit_pool_finish() {
+    if g_pool_fix > 0 {
+        patch_u32(g_pool_fix, (g_pool_total + 4095) & -4096)
+    }
+}
+
+# Wybór miejsca: globalne `buf`/`table` -> wspólna pula, lokalne (i Windows) -> mmap jak dotąd.
+fn emit_buf_storage(total_bytes: i64, slot_off: i64) {
+    if g_buf_scope != 0 or g_win64 == 1 {
+        emit_mmap_to_slot(total_bytes, slot_off)
+        return
+    }
+    emit_pool_buf(total_bytes, slot_off)
+}
