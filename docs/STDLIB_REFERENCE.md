@@ -207,8 +207,10 @@ Zero-libc networking with a **32-slot lock-free `atomic.cas` scratch pool** for 
 
 ## 6. Crypto, Integrity & Packages
 
-### `std.crypto` (`101` L)
-- `const_time_eq(a: []u8, b: []u8)`, `fnv1a_64(data: []u8)`, `djb2(data: []u8)`, `xor_checksum(data: []u8)`, `random_i64()`, `hex_nibble(n)`, `hex_val(c)`.
+### `std.crypto` (`751` L) — Constant-Time Utils, FIPS 180-4 SHA-512 & RFC 8032 Ed25519
+- `const_time_eq(a: []u8, b: []u8)`, `fnv1a_64(data: []u8)`, `djb2(data: []u8)`, `xor_checksum(data: []u8)`, `random_i64()`, `hex_nibble(n)`, `hex_val(c)`, `hex_encode(src_p, nbytes, out_hex_p)`, `hex_decode(hex_p, nbytes, out_p) -> i64`.
+- **SHA-512 (streaming, `@no_alloc`):** `sha512_reset()`, `sha512_update_mem(ptr, len)`, `sha512_finish_mem(out64_p)`, `sha512_mem(msg_p, msg_l, out64_p)`.
+- **Ed25519 (RFC 8032, `@no_alloc`, constant-time scalar mult):** `ed25519_pubkey(seed32_p, pk32_p)`, `ed25519_sign(msg_p, msg_l, seed32_p, sig64_p)`, `ed25519_verify(msg_p, msg_l, pk32_p, sig64_p) -> i64`.
 
 ### `std.sha256` (`157` L) — FIPS 180-4 SHA-256
 - `reset()`, `compress()`, `finish_mem(base, length, prefix_bytes) -> i64`, `sha256_mem(base, length) -> i64`, `set_blk(i, v)`, `out_byte(i) -> i64`, `set_out(i, v)`.

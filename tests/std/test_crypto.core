@@ -45,4 +45,65 @@ test "crypto.random_i64 yields non-identical values" {
     assert(a != b)
 }
 
+@tag("std")
+test "crypto.sha512_mem matches FIPS 180-4 vector for abc" {
+    buf msg[3]
+    msg[0] = 97; msg[1] = 98; msg[2] = 99
+    buf dig[64]
+    buf hex[128]
+    crypto.sha512_mem(msg.ptr, 3, dig.ptr)
+    crypto.hex_encode(dig.ptr, 64, hex.ptr)
+    # SHA-512("abc") = ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f
+    exp = "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"
+    sl = slice_from_raw(hex.ptr, 128)
+    assert(crypto.const_time_eq(sl, exp) == 1)
+}
+
+@tag("std")
+test "crypto.ed25519 matches RFC 8032 Section 7.1 TEST 1 and TEST 2 + tamper checks" {
+    # RFC 8032 §7.1 TEST 1 (empty message)
+    sk1_hex = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"
+    pk1_exp = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+    sig1_exp = "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
+    buf sk[32]
+    buf pk[32]
+    buf sig[64]
+    buf pk_hex[64]
+    buf sig_hex[128]
+    buf empty[1]
+    assert(crypto.hex_decode(sk1_hex.ptr, 32, sk.ptr) == 1)
+    crypto.ed25519_pubkey(sk.ptr, pk.ptr)
+    crypto.hex_encode(pk.ptr, 32, pk_hex.ptr)
+    assert(crypto.const_time_eq(slice_from_raw(pk_hex.ptr, 64), pk1_exp) == 1)
+    crypto.ed25519_sign(empty.ptr, 0, sk.ptr, sig.ptr)
+    crypto.hex_encode(sig.ptr, 64, sig_hex.ptr)
+    assert(crypto.const_time_eq(slice_from_raw(sig_hex.ptr, 128), sig1_exp) == 1)
+    assert(crypto.ed25519_verify(empty.ptr, 0, pk.ptr, sig.ptr) == 1)
+    # Tampered signature byte must fail
+    sig[0] = sig[0] ^ 1
+    assert(crypto.ed25519_verify(empty.ptr, 0, pk.ptr, sig.ptr) == 0)
+    sig[0] = sig[0] ^ 1
+    # Tampered message must fail
+    empty[0] = 0x72
+    assert(crypto.ed25519_verify(empty.ptr, 1, pk.ptr, sig.ptr) == 0)
+    # Non-canonical S >= L (set top byte of S to 0x20) must fail
+    saved = sig[63]
+    sig[63] = 0x20
+    assert(crypto.ed25519_verify(empty.ptr, 0, pk.ptr, sig.ptr) == 0)
+    sig[63] = saved
+
+    # RFC 8032 §7.1 TEST 2 (1-byte message 0x72)
+    sk2_hex = "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb"
+    pk2_exp = "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c"
+    sig2_exp = "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00"
+    assert(crypto.hex_decode(sk2_hex.ptr, 32, sk.ptr) == 1)
+    crypto.ed25519_pubkey(sk.ptr, pk.ptr)
+    crypto.hex_encode(pk.ptr, 32, pk_hex.ptr)
+    assert(crypto.const_time_eq(slice_from_raw(pk_hex.ptr, 64), pk2_exp) == 1)
+    crypto.ed25519_sign(empty.ptr, 1, sk.ptr, sig.ptr)
+    crypto.hex_encode(sig.ptr, 64, sig_hex.ptr)
+    assert(crypto.const_time_eq(slice_from_raw(sig_hex.ptr, 128), sig2_exp) == 1)
+    assert(crypto.ed25519_verify(empty.ptr, 1, pk.ptr, sig.ptr) == 1)
+}
+
 exit(0)

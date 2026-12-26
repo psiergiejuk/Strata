@@ -20,6 +20,7 @@
 //!   https://...     curl via execve (--proto =https --tlsv1.2, strict URL validation)
 
 import std.atomic
+import std.crypto
 import std.fmt
 import std.fs
 import std.json_scan
@@ -73,6 +74,9 @@ buf _hmac_k[64]
 buf _hmac_in[32]
 buf _hmac_key[4096]
 buf _hmac_sig[256]
+buf _ed_seed[32]
+buf _ed_pk[32]
+buf _ed_sig[64]
 buf _sig_url[2200]
 buf _lstat_b[144]
 
@@ -846,12 +850,29 @@ fn _verify_index_sig(idx_url_p: i64, idx_url_l: i64, idx_data_p: i64, idx_len: i
     sys.unlink(tmp_s)
     if sn <= 0 { return -1 }
     loop sn > 0 and (strata_common.rd_u8(sb + sn - 1) == 10 or strata_common.rd_u8(sb + sn - 1) == 13 or strata_common.rd_u8(sb + sn - 1) == 32 or strata_common.rd_u8(sb + sn - 1) == 9) { sn -= 1 }
+    key_p = sys.slice_ptr(_hmac_key[0..4096])
+    # Asymmetric Ed25519 verification (prevents downgrade to symmetric HMAC)
+    is_ed_pub = 0; is_ed_priv = 0
+    if key_len == 76 and _starts_lit(key_p, key_len, "ed25519-pub:") == 1 { is_ed_pub = 1 }
+    if key_len == 77 and _starts_lit(key_p, key_len, "ed25519-priv:") == 1 { is_ed_priv = 1 }
+    if is_ed_pub == 1 or is_ed_priv == 1 {
+        if sn != 136 or _starts_lit(sb, sn, "ed25519:") == 0 { return -1 }
+        pk_p = _ed_pk.ptr; sg_p = _ed_sig.ptr
+        if crypto.hex_decode(sb + 8, 64, sg_p) == 0 { return -1 }
+        if is_ed_pub == 1 {
+            if crypto.hex_decode(key_p + 12, 32, pk_p) == 0 { return -1 }
+        } else {
+            if crypto.hex_decode(key_p + 13, 32, _ed_seed.ptr) == 0 { return -1 }
+            crypto.ed25519_pubkey(_ed_seed.ptr, pk_p)
+        }
+        if crypto.ed25519_verify(idx_data_p, idx_len, pk_p, sg_p) == 1 { return 0 }
+        return -1
+    }
     hex_p = sb
     hex_l = sn
     if _starts_lit(sb, sn, "hmac-sha256:") == 1 { hex_p = sb + 12; hex_l = sn - 12 }
     if hex_l != 64 { return -1 }
     exp_p = sys.slice_ptr(_hex_a[0..64])
-    key_p = sys.slice_ptr(_hmac_key[0..4096])
     _hmac_sha256_hex(idx_data_p, idx_len, key_p, key_len, exp_p)
     if _const_eq_ci_64(exp_p, hex_p) == 1 { return 0 }
     return -1
@@ -1606,20 +1627,38 @@ fn _cmd_pkg(argv_ptr: i64, argc: i64) -> i64 {
             isl = _idx_buf[0..262144]; ip_rd = sys.slice_ptr(isl)
             in_n = _read_file_into(out_p, ip_rd, 262144)
             if in_n <= 0 or in_n >= 262144 { _emit_err(want_json, "pkg index", "index.json empty or exceeds 256 KB signing buffer"); return 1 }
-            hsl = _hex_a[0..64]; hp_s = sys.slice_ptr(hsl)
             ksl = _hmac_key[0..4096]; kp_s = sys.slice_ptr(ksl)
-            _hmac_sha256_hex(ip_rd, in_n, kp_s, key_len, hp_s)
             sig_p = sys.slice_ptr(_sig_url[0..2200])
             for k in 0..out_l { strata_common.wr_u8(sig_p + k, strata_common.rd_u8(out_p + k)) }
             sext = ".sig"
             for k in 0..sext.len { strata_common.wr_u8(sig_p + out_l + k, sext[k]) }
             strata_common.wr_u8(sig_p + out_l + sext.len, 0)
             sbuf = sys.slice_ptr(_hmac_sig[0..256])
-            spfx = "hmac-sha256:"
-            for k in 0..spfx.len { strata_common.wr_u8(sbuf + k, spfx[k]) }
-            for k in 0..64 { strata_common.wr_u8(sbuf + spfx.len + k, strata_common.rd_u8(hp_s + k)) }
-            strata_common.wr_u8(sbuf + spfx.len + 64, 10)
-            if _write_file_atomic(sig_p, sbuf, spfx.len + 65) != 0 {
+            sig_out_len = 0
+            if key_len == 76 and _starts_lit(kp_s, key_len, "ed25519-pub:") == 1 {
+                _emit_err(want_json, "pkg index", "Cannot sign index.json with an ed25519-pub key (use ed25519-priv)")
+                return 1
+            } else if key_len == 77 and _starts_lit(kp_s, key_len, "ed25519-priv:") == 1 {
+                if crypto.hex_decode(kp_s + 13, 32, _ed_seed.ptr) == 0 {
+                    _emit_err(want_json, "pkg index", "Invalid hex in ed25519-priv key file")
+                    return 1
+                }
+                crypto.ed25519_sign(ip_rd, in_n, _ed_seed.ptr, _ed_sig.ptr)
+                epfx = "ed25519:"
+                for k in 0..epfx.len { strata_common.wr_u8(sbuf + k, epfx[k]) }
+                crypto.hex_encode(_ed_sig.ptr, 64, sbuf + epfx.len)
+                strata_common.wr_u8(sbuf + epfx.len + 128, 10)
+                sig_out_len = epfx.len + 129
+            } else {
+                hsl = _hex_a[0..64]; hp_s = sys.slice_ptr(hsl)
+                _hmac_sha256_hex(ip_rd, in_n, kp_s, key_len, hp_s)
+                spfx = "hmac-sha256:"
+                for k in 0..spfx.len { strata_common.wr_u8(sbuf + k, spfx[k]) }
+                for k in 0..64 { strata_common.wr_u8(sbuf + spfx.len + k, strata_common.rd_u8(hp_s + k)) }
+                strata_common.wr_u8(sbuf + spfx.len + 64, 10)
+                sig_out_len = spfx.len + 65
+            }
+            if _write_file_atomic(sig_p, sbuf, sig_out_len) != 0 {
                 _emit_err(want_json, "pkg index", "Failed to write index.json.sig")
                 return 1
             }
@@ -1642,7 +1681,40 @@ fn _cmd_pkg(argv_ptr: i64, argc: i64) -> i64 {
         }
         return 0
     }
-    _emit_err(want_json, "pkg", "Unknown pkg subcommand (expected pack|unpack|inspect|index)")
+    if strata_common.cstr_eq(sub, "keygen") == 1 {
+        if argc < 4 { _emit_err(want_json, "pkg keygen", "Usage: strata pkg keygen <prefix> [--json]"); return 2 }
+        pfx_p = atomic.load(argv_ptr + 24); pfx_l = strata_common.cstr_len(pfx_p)
+        if pfx_l <= 0 or pfx_l > 4000 { _emit_err(want_json, "pkg keygen", "Invalid key prefix path"); return 2 }
+        for k in 0..4 {
+            rv = crypto.random_i64()
+            for b in 0..8 { _ed_seed[k * 8 + b] = (rv >> (b * 8)) & 255 }
+        }
+        crypto.ed25519_pubkey(_ed_seed.ptr, _ed_pk.ptr)
+        kp = sys.slice_ptr(_path_a[0..4096]); pp = sys.slice_ptr(_path_b[0..4096]); sb = sys.slice_ptr(_hmac_sig[0..256])
+        for k in 0..pfx_l { strata_common.wr_u8(kp + k, strata_common.rd_u8(pfx_p + k)); strata_common.wr_u8(pp + k, strata_common.rd_u8(pfx_p + k)) }
+        sk_ext = ".key"; pk_ext = ".pub"
+        for k in 0..4 { strata_common.wr_u8(kp + pfx_l + k, sk_ext[k]); strata_common.wr_u8(pp + pfx_l + k, pk_ext[k]) }
+        strata_common.wr_u8(kp + pfx_l + 4, 0); strata_common.wr_u8(pp + pfx_l + 4, 0)
+        ktag = "ed25519-priv:"; ptag = "ed25519-pub:"
+        for k in 0..ktag.len { strata_common.wr_u8(sb + k, ktag[k]) }
+        crypto.hex_encode(_ed_seed.ptr, 32, sb + ktag.len); strata_common.wr_u8(sb + ktag.len + 64, 10)
+        fd_k = sys.open(kp, 577, 384)
+        if fd_k < 0 { _emit_err(want_json, "pkg keygen", "Failed to create private key file"); return 1 }
+        strata_common.write_all(fd_k, sb, ktag.len + 65); sys.close(fd_k)
+        for k in 0..ptag.len { strata_common.wr_u8(sb + k, ptag[k]) }
+        crypto.hex_encode(_ed_pk.ptr, 32, sb + ptag.len); strata_common.wr_u8(sb + ptag.len + 64, 10)
+        if _write_file_atomic(pp, sb, ptag.len + 65) != 0 { _emit_err(want_json, "pkg keygen", "Failed to write public key file"); return 1 }
+        if want_json == 1 {
+            strata_common.j_begin_pretty("pkg keygen", 1)
+            strata_common.j_str(",\n  \"algorithm\": \"ed25519\",\n  \"private_key\": \""); _j_bytes(kp, pfx_l + 4)
+            strata_common.j_str("\",\n  \"public_key\": \""); _j_bytes(pp, pfx_l + 4); strata_common.j_str("\"\n}\n"); strata_common.j_flush(1)
+        } else {
+            strata_common.j_reset(); strata_common.j_str("Generated Ed25519 keypair: "); _j_raw_bytes(kp, pfx_l + 4)
+            strata_common.j_str(" (0600), "); _j_raw_bytes(pp, pfx_l + 4); strata_common.j_ch(10); strata_common.j_flush(1)
+        }
+        return 0
+    }
+    _emit_err(want_json, "pkg", "Unknown pkg subcommand (expected pack|unpack|inspect|index|keygen)")
     return 2
 }
 

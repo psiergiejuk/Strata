@@ -10,7 +10,7 @@ STRATA ships a pure-STRATA, zero-`libc`, zero-Python native package manager (`bu
 # 1. Pack a library directory into a deterministic .spkg archive
 ./strata pkg pack ./mathx -o dist/packages/mathx-1.2.0.spkg --desc "Fast integer math"
 
-# 2. Build a static registry index.json (optionally signed with HMAC-SHA256)
+# 2. Build a static registry index.json (optionally signed with Ed25519 or HMAC-SHA256)
 ./strata pkg index dist/packages -o dist/index.json \
     --base-url "https://packages.example.com/packages/" \
     --key-file ~/.config/strata/registry.key
@@ -143,7 +143,7 @@ Archive payloads are currently **uncompressed** raw bytes (compression is planne
 
 ---
 
-## Static Registry `index.json` & HMAC-SHA256 Signing
+## Static Registry `index.json` & Ed25519 / HMAC-SHA256 Signing
 
 `strata pkg index` emits `schema_version: "1.0"`:
 
@@ -167,10 +167,17 @@ Archive payloads are currently **uncompressed** raw bytes (compression is planne
 
 ### Optional Detached Signature (`index.json.sig`)
 
+Generate an **Ed25519 (RFC 8032)** keypair for public registries:
+
+```bash
+./strata pkg keygen ./registry_key
+# creates ./registry_key.key (0600, ed25519-priv:<64-hex>) and ./registry_key.pub (ed25519-pub:<64-hex>)
+```
+
 Pass `--key-file <file>` (or set `STRATA_INDEX_KEY_FILE=<file>`) to sign on `strata pkg index` and verify on `search`, `add`, `sync`, and `update`:
 
-- Algorithm: RFC 2104 **HMAC-SHA256** (computed natively over `std.sha256`; supports keys > 64 bytes via SHA-256 hashing).
-- File format: `<out>.sig` containing `hmac-sha256:<64-lower-hex>\n` (verifier also accepts bare 64-char hex, case-insensitive, compared in constant time).
+- **Asymmetric Ed25519 (recommended for public registries):** computed natively in `std.crypto` (zero-libc, constant-time, RFC 8032 §5.1.7 canonical `S < L` check). Sign with `ed25519-priv:<64-hex>` → emits `ed25519:<128-lower-hex>\n`. Verify with `ed25519-pub:<64-hex>` (or `ed25519-priv:`). Downgrade to `hmac-sha256:` is rejected when an Ed25519 key is configured, and signing with an `ed25519-pub:` key is rejected.
+- **Symmetric HMAC-SHA256 (internal/closed CI):** RFC 2104 HMAC-SHA256 over `std.sha256` (`hmac-sha256:<64-lower-hex>\n`, constant-time compare).
 - Trailing `\r`/`\n` in the key file are stripped automatically.
 
 ---
@@ -234,7 +241,7 @@ www/
 - `https://...` — `curl` via `execve` with `--proto =https --tlsv1.2` and strict URL validation.
 - `git` — `git clone` with `-c protocol.ext.allow=never`, `-c core.symlinks=false`, and `--` separator.
 - **Integrity:** every `.spkg` archive is verified twice (SHA-256 against `index.json`/`strata.lock` plus internal `.spkg` trailer SHA-256).
-- **Important note on HMAC-SHA256:** because HMAC is a symmetric MAC, anyone holding the shared key can both verify and forge signatures. It is ideal for private/team Alwaysdata registries; public community registries should pair HTTPS with future asymmetric **Ed25519** signatures.
+- **Asymmetric Ed25519 vs. HMAC-SHA256:** use `strata pkg keygen` + **Ed25519** (`ed25519-priv:` on the publisher, `ed25519-pub:` on clients) for public registries so verifiers cannot forge signatures. Symmetric **HMAC-SHA256** remains supported for closed/internal CI workflows.
 
 ---
 
@@ -254,7 +261,6 @@ Current verified static limits (zero heap allocations):
 | Max files per path/git tree hash | `512` | `tools/strata_pkg.core` |
 
 Planned future improvements (not yet implemented):
-- Asymmetric **Ed25519** registry index and package signatures for public registries.
 - Archive compression (e.g. deflate/zstd) inside `.spkg` v2.
 - Windows native backend for `strata-pkg` / `std.spkg`.
 - Built-in `strata pkg publish` (`scp`/`rsync` helper for Alwaysdata-style static hosts).

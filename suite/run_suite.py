@@ -35,7 +35,7 @@ def _cli_env() -> dict[str, str]:
 
 def _run_strata(*args: str, cwd: Path) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        [sys.executable, "-m", "strata.cli", *args],
+        [str(ROOT_DIR / "build" / "strata"), *args],
         cwd=cwd,
         env=_cli_env(),
         capture_output=True,
@@ -121,15 +121,20 @@ def run_project(proj_dir: Path) -> dict[str, Any]:
                     "checksum": rs_out,
                 }
 
+    tests_passed = t_json.get("passed", t_json.get("tests", {}).get("passed", 0))
+    muts = t_json.get("mutations", [])
+    wx_ok = v_json.get("wx_elf64", {}).get("passed", v_json.get("ok", False))
+    repro = v_json.get("reproducible", {}).get("passed", v_json.get("ok", False))
+    simd_v = v_json.get("simd", {}).get("vectorized", 0)
     return {
         "project": name,
         "checksum": results["strata"]["checksum"],
         "quality": {
-            "tests_passed": t_json["tests"]["passed"],
-            "mutations": t_json["mutations"],
-            "wx_ok": v_json["wx_elf64"]["passed"],
-            "reproducible": v_json["reproducible"]["passed"],
-            "simd_vectorized": v_json["simd"]["vectorized"],
+            "tests_passed": tests_passed,
+            "mutations": muts,
+            "wx_ok": wx_ok,
+            "reproducible": repro,
+            "simd_vectorized": simd_v,
         },
         "performance": results,
     }

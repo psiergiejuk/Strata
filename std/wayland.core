@@ -65,6 +65,7 @@ const WL_CLIP_OUT_LEN = 42
 const WL_CLIP_IS_URI = 43
 const WL_CLIP_MIME = 44
 const WL_CLIP_SER = 45
+const WL_ST_LEN = 46
 
 table _wl_st[46] {
     v: i64
@@ -194,7 +195,7 @@ fn _rx_str_eq(off: i64, expected: []u8) -> i64 {
     return 1
 }
 
-@no_alloc
+@target(linux) @no_alloc
 fn _tx_flush(fd: i64) -> i64 {
     n = _wl_st.v[11]
     if n <= 0 {
@@ -204,6 +205,24 @@ fn _tx_flush(fd: i64) -> i64 {
     _wl_st.v[11] = 0
     return w
 }
+
+@target(windows) @no_alloc
+fn _tx_flush(fd: i64) -> i64 = -1
+
+@target(windows) @no_alloc
+fn connect() -> i64 = -1
+
+@target(windows) @no_alloc
+fn create_shm_fd(byte_size: i64) -> i64 = -1
+
+@target(windows) @no_alloc
+fn send_create_pool(fd: i64, shm_id: i64, pool_id: i64, shm_fd: i64, byte_size: i64) -> i64 = -1
+
+@target(windows) @no_alloc
+fn poll_once(fd: i64) -> i64 = -1
+
+@target(windows) @no_alloc
+fn poll_wait(fd: i64) -> i64 = -1
 
 # --- Wire message builders ---
 
@@ -591,7 +610,7 @@ fn resolve_socket_path() -> i64 {
 /// Connects to the Linux Wayland compositor Unix domain socket. Returns fd >= 0 on success, or < 0.
 @target(linux) @must_close @no_alloc
 fn connect() -> i64 {
-    for i in 0..28 {
+    for i in 0..WL_ST_LEN {
         _wl_st.v[i] = 0
     }
     plen = resolve_socket_path()
@@ -810,7 +829,7 @@ fn process_events(fd: i64, nbytes: i64) -> i64 {
 }
 
 /// Reads and dispatches the next batch of events from the Wayland socket (blocks with 0% CPU when idle).
-@no_alloc
+@target(linux) @no_alloc
 fn poll_once(fd: i64) -> i64 {
     prev = _wl_st.v[15]
     if prev == 0 {
@@ -1438,7 +1457,7 @@ fn win_present(fb_ptr: i64, byte_size: i64) -> i64 {
 }
 
 /// Closes both the SHM fd and the Wayland display socket.
-@no_alloc
+@target(linux) @no_alloc
 fn win_close() {
     if _wl_st.v[WL_SHM_FD] >= 0 { file_close(_wl_st.v[WL_SHM_FD]) }
     if _wl_st.v[WL_FD] >= 0 { file_close(_wl_st.v[WL_FD]) }

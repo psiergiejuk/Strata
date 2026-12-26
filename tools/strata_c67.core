@@ -20,7 +20,7 @@ buf g_opath[4096]
 buf g_err[8192]
 buf g_body[65536]
 
-var g_src_len, g_p1_len, g_out_len, g_str_pos, g_err_len, g_err_cnt: i64
+var g_src_len, g_p1_len, g_out_len, g_str_pos, g_err_len, g_err_cnt, g_overflow: i64
 var g_target, g_check, g_json, g_has_out: i64
 var g_need_c7, g_need_arena, g_has_arena_imp, g_has_atomic_imp: i64
 var g_if_cnt, g_im_cnt, g_cls_cnt, g_fld_cnt, g_mth_cnt, g_var_cnt, g_with_cnt: i64
@@ -61,8 +61,17 @@ fn p_out() -> i64 = sys.slice_ptr(g_out[0..196608])
 fn p_str() -> i64 = sys.slice_ptr(g_str[0..65536])
 
 @no_alloc
+fn flag_overflow(msg: []u8) {
+    if g_overflow == 0 {
+        g_overflow = 1
+        record_err(7099, 0, msg)
+    }
+}
+
+@no_alloc
 fn intern(b: i64, pos: i64, len: i64) -> i64 {
-    if len <= 0 or g_str_pos + len > 65536 { return 0 }
+    if len <= 0 { return 0 }
+    if g_str_pos + len > 65536 { flag_overflow("strata-c67: string table overflow (64 KiB limit)"); return 0 }
     off = g_str_pos
     for i in 0..len { wr(p_str(), off + i, rd(b, pos + i)) }
     g_str_pos += len; return off
@@ -77,15 +86,27 @@ fn intern_trim(b: i64, pos: i64, len: i64) -> i64 {
 }
 
 @no_alloc
-fn p1_ch(c: i64) { if g_p1_len < 196608 { wr(p_p1(), g_p1_len, c); g_p1_len += 1 } }
+fn p1_ch(c: i64) {
+    if g_p1_len < 196608 { wr(p_p1(), g_p1_len, c); g_p1_len += 1 }
+    else { flag_overflow("strata-c67: pass1 buffer overflow (192 KiB limit)") }
+}
 @no_alloc
-fn p1_str(s: []u8) { g_p1_len = strata_c67_rt.ap_str(p_p1(), g_p1_len, 196608, s) }
+fn p1_str(s: []u8) {
+    if g_p1_len + s.len > 196608 { flag_overflow("strata-c67: pass1 buffer overflow (192 KiB limit)"); return }
+    g_p1_len = strata_c67_rt.ap_str(p_p1(), g_p1_len, 196608, s)
+}
 @no_alloc
 fn p1_span(b: i64, pos: i64, len: i64) { for i in 0..len { p1_ch(rd(b, pos + i)) } }
 @no_alloc
-fn o_ch(c: i64) { if g_out_len < 196608 { wr(p_out(), g_out_len, c); g_out_len += 1 } }
+fn o_ch(c: i64) {
+    if g_out_len < 196608 { wr(p_out(), g_out_len, c); g_out_len += 1 }
+    else { flag_overflow("strata-c67: output buffer overflow (192 KiB limit)") }
+}
 @no_alloc
-fn o_str(s: []u8) { g_out_len = strata_c67_rt.ap_str(p_out(), g_out_len, 196608, s) }
+fn o_str(s: []u8) {
+    if g_out_len + s.len > 196608 { flag_overflow("strata-c67: output buffer overflow (192 KiB limit)"); return }
+    g_out_len = strata_c67_rt.ap_str(p_out(), g_out_len, 196608, s)
+}
 @no_alloc
 fn o_nl() { o_ch(10) }
 @no_alloc
@@ -616,8 +637,10 @@ fn emit_rewritten_expr_chunk(b: i64, s: i64, e: i64, self_ci: i64) {
                         eqp = strata_c67_scan.skip_ws(b, me, e)
                         if eqp < e and rd(b, eqp) == 61 and (eqp + 1 >= e or rd(b, eqp + 1) != 61) {
                             o_str("_ = __mem_st64(self + "); o_int(fields.off_b[fi]); o_str(", ")
+                            if fields.is_weak[fi] == 1 { g_need_c7 = 1; o_str("__c7_weak_make(") }
                             re = strata_c67_scan.line_end(b, eqp + 1, e)
                             emit_rewritten_expr_chunk(b, strata_c67_scan.skip_ws(b, eqp + 1, re), re, self_ci)
+                            if fields.is_weak[fi] == 1 { o_ch(41) }
                             o_ch(41); p = re; continue
                         }
                         if fields.is_weak[fi] == 1 { o_str("__c7_weak_get(") }
@@ -652,8 +675,10 @@ fn emit_rewritten_expr_chunk(b: i64, s: i64, e: i64, self_ci: i64) {
                             if eqp < e and rd(b, eqp) == 61 and (eqp + 1 >= e or rd(b, eqp + 1) != 61) {
                                 o_str("_ = __mem_st64("); o_span(b, p, il); o_str(" + ")
                                 o_int(fields.off_b[fi]); o_str(", ")
+                                if fields.is_weak[fi] == 1 { g_need_c7 = 1; o_str("__c7_weak_make(") }
                                 re = strata_c67_scan.line_end(b, eqp + 1, e)
                                 emit_rewritten_expr_chunk(b, strata_c67_scan.skip_ws(b, eqp + 1, re), re, self_ci)
+                                if fields.is_weak[fi] == 1 { o_ch(41) }
                                 o_ch(41); p = re; continue
                             }
                             if fields.is_weak[fi] == 1 { o_str("__c7_weak_get(") }
@@ -741,8 +766,8 @@ fn emit_class_def(ci: i64) {
         if classes.has_init[ci] == 1 { o_str("    "); o_span(p_str(), no, nl); o_str("_init(self"); emit_init_call_args(ci); o_str(")\n") }
         o_str("    return self\n}\n")
         o_str("fn "); o_span(p_str(), no, nl); o_str("_retain(self: i64) -> i64 = __c7_aget(self)\n")
-        o_str("fn "); o_span(p_str(), no, nl); o_str("_release(pool: i64, self: i64, cnt_ptr: i64) -> i64 {\n    if self != 0 and atomic.load(self - 16) == 1 { "); o_span(p_str(), no, nl); o_str("_deinit(self) }\n    return __c7_aput(pool, self, cnt_ptr)\n}\n")
-        o_str("fn "); o_span(p_str(), no, nl); o_str("_auto_release(self: i64) -> i64 {\n    if self != 0 and atomic.load(self - 16) == 1 { "); o_span(p_str(), no, nl); o_str("_deinit(self) }\n    return __c7_aput_auto(sys.slice_ptr(__"); o_span(p_str(), no, nl); o_str("_dpool[0..8]), self, 0)\n}\n")
+        o_str("fn "); o_span(p_str(), no, nl); o_str("_release(pool: i64, self: i64, cnt_ptr: i64) -> i64 {\n    if self != 0 and (atomic.load(self - 16) & __C7_RC_MASK) == 1 { "); o_span(p_str(), no, nl); o_str("_deinit(self) }\n    return __c7_aput(pool, self, cnt_ptr)\n}\n")
+        o_str("fn "); o_span(p_str(), no, nl); o_str("_auto_release(self: i64) -> i64 {\n    if self != 0 and (atomic.load(self - 16) & __C7_RC_MASK) == 1 { "); o_span(p_str(), no, nl); o_str("_deinit(self) }\n    return __c7_aput_auto(sys.slice_ptr(__"); o_span(p_str(), no, nl); o_str("_dpool[0..8]), self, 0)\n}\n")
     }
     fs = classes.f_start[ci]; fe = fs + classes.f_cnt[ci]
     for fi in fs..fe {
@@ -1194,10 +1219,15 @@ fn run_pass2() {
             if strata_c67_scan.kw_at(b, cl, le, "class") == 1 { p = parse_class_decl(b, cl + 5, lim, 2, 0); continue }
         }
         if strata_c67_scan.kw_at(b, t, le, "class") == 1 { p = parse_class_decl(b, t + 5, lim, 0, 0); continue }
-        if strata_c67_scan.starts_lit(b, t, le, "@core(6)") == 1 { blen = strata_c67_rt.ap_line(pb, blen, 65536, "@core(5)") }
-        else {
-            for i in p..le { if blen < 65536 { wr(pb, blen, rd(b, i)); blen += 1 } }
-            if blen < 65536 { wr(pb, blen, 10); blen += 1 }
+        if strata_c67_scan.starts_lit(b, t, le, "@core(6)") == 1 {
+            if blen + 9 > 65536 { flag_overflow("strata-c67: body buffer overflow (64 KiB limit)") }
+            else { blen = strata_c67_rt.ap_line(pb, blen, 65536, "@core(5)") }
+        } else {
+            if blen + (le - p) + 1 > 65536 { flag_overflow("strata-c67: body buffer overflow (64 KiB limit)") }
+            else {
+                for i in p..le { wr(pb, blen, rd(b, i)); blen += 1 }
+                wr(pb, blen, 10); blen += 1
+            }
         }
         p = le + 1
     }
@@ -1206,6 +1236,7 @@ fn run_pass2() {
     if g_need_c7 == 1 and g_has_atomic_imp == 0 { o_str("import std.atomic\n") }
     g_out_len = strata_c67_rt.emit_c6_helpers(p_out(), g_out_len, 196608)
     if g_need_c7 == 1 { g_out_len = strata_c67_rt.emit_c7_helpers(p_out(), g_out_len, 196608) }
+    if g_out_len >= 196608 { flag_overflow("strata-c67: output buffer overflow (192 KiB limit)") }
     hp = 0; hd = 0
     loop hp < blen {
         hle = strata_c67_scan.line_end(pb, hp, blen); ht = strata_c67_scan.skip_ws(pb, hp, hle)
@@ -1233,6 +1264,12 @@ fn read_input(path: []u8) -> i64 {
     fd = sys.open(pz, 0, 0); if fd < 0 { return -1 }
     total = 0
     loop total < 131072 { r = sys.read(fd, p_src() + total, 131072 - total); if r <= 0 { break }; total += r }
+    if total == 131072 {
+        buf probe[1]
+        if sys.read(fd, sys.slice_ptr(probe[0..1]), 1) > 0 {
+            flag_overflow("strata-c67: input file exceeds 128 KiB limit")
+        }
+    }
     sys.close(fd); g_src_len = total; return 0
 }
 
@@ -1365,7 +1402,7 @@ loop ai < argc {
 if in_idx < 0 { strata_common.puts(2, "error: missing input .core file\n"); exit(2) }
 in_path = os.argv(in_idx)
 if read_input(in_path) != 0 { strata_common.puts(2, "error: cannot read input file\n"); exit(2) }
-run_pass1()
+if g_err_cnt == 0 { run_pass1() }
 if g_target == 6 {
     if g_json == 1 { emit_json_report(in_path) }
     else if g_err_cnt > 0 { strata_common.write_all(2, sys.slice_ptr(g_err[0..8192]), g_err_len); exit(1) }
@@ -1376,7 +1413,7 @@ if g_target == 6 {
     if g_err_cnt > 0 { exit(1) }
     exit(0)
 }
-run_pass2()
+if g_err_cnt == 0 { run_pass2() }
 if g_json == 1 { emit_json_report(in_path); if g_err_cnt > 0 { exit(1) }; exit(0) }
 if g_err_cnt > 0 { strata_common.write_all(2, sys.slice_ptr(g_err[0..8192]), g_err_len); exit(1) }
 if g_check == 0 {

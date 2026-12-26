@@ -21,6 +21,7 @@ buf _path_buf[512]
 buf _strata_bin[512]
 buf _exe_path[512]
 buf _tmp_file[64]
+buf _tmp_num[24]
 buf _argv_arr[64]
 buf _pipe_fds[16]
 buf _status_buf[16]
@@ -35,6 +36,7 @@ var _strata_len: i64
 var _sub_len: i64
 var _sub_rc: i64
 var _envp_ptr: i64
+var _tmp_seq: i64
 
 @no_alloc
 fn _init_strata_bin() {
@@ -177,12 +179,38 @@ fn _run_strata_cmd(sub: []u8, path_ptr: i64) -> i64 {
 }
 
 @no_alloc
+fn _put_dec_tmp(dst: i64, pos: i64, val: i64) -> i64 {
+    p = pos
+    if val <= 0 { strata_common.wr_u8(dst + p, 48); return p + 1 }
+    np = sys.slice_ptr(_tmp_num[0..24])
+    n = 0; v = val
+    loop v > 0 and n < 20 { strata_common.wr_u8(np + n, 48 + (v % 10)); v = v / 10; n += 1 }
+    loop n > 0 { n -= 1; strata_common.wr_u8(dst + p, strata_common.rd_u8(np + n)); p += 1 }
+    return p
+}
+
+@no_alloc
 fn _write_tmp_doc(src_ptr: i64, n: i64) -> i64 {
-    tf = "/tmp/.strata_lsp_buf.core"
+    pfx = "/tmp/.strata_lsp_"
+    sfx = ".core"
     tp = sys.slice_ptr(_tmp_file[0..64])
-    for i in 0..tf.len { _tmp_file[i] = tf[i] }
-    _tmp_file[tf.len] = 0
-    fd = sys.open(tp, 577, 420)
+    pid = sys.getpid()
+    fd = -1
+    tries = 0
+    loop tries < 8 {
+        _tmp_seq += 1
+        k = 0
+        for i in 0..pfx.len { strata_common.wr_u8(tp + k, pfx[i]); k += 1 }
+        k = _put_dec_tmp(tp, k, pid)
+        strata_common.wr_u8(tp + k, 95); k += 1
+        k = _put_dec_tmp(tp, k, _tmp_seq)
+        for i in 0..sfx.len { strata_common.wr_u8(tp + k, sfx[i]); k += 1 }
+        strata_common.wr_u8(tp + k, 0)
+        # O_WRONLY(1) | O_CREAT(64) | O_EXCL(128) | O_NOFOLLOW(131072) = 131265, mode 0600 = 384
+        fd = sys.open(tp, 131265, 384)
+        if fd >= 0 { break }
+        tries += 1
+    }
     if fd < 0 { return 0 }
     if n > 0 { strata_common.write_all(fd, src_ptr, n) }
     sys.close(fd)
@@ -722,6 +750,7 @@ loop 1 == 1 {
                     strata_lsp_ws.doc_put(sys.slice_ptr(_path_buf[0..512]), _path_len, sys.slice_ptr(_doc_text[0..131072]), tn)
                     if _write_tmp_doc(sys.slice_ptr(_doc_text[0..131072]), tn) == 1 {
                         _publish_diagnostics(sys.slice_ptr(_uri_buf[0..640]), _uri_len, sys.slice_ptr(_tmp_file[0..64]), 0)
+                        _ = sys.unlink(sys.slice_ptr(_tmp_file[0..64]))
                     }
                 }
             } else {

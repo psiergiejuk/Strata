@@ -332,5 +332,71 @@ if [ -x "$STRATA_BIN" ] && [ -x "$EXEC_BIN" ] && [ -x "$ROOT/build/strata-pack" 
     fi
 fi
 
+echo "=== [11/12] P0 regression: weak handle generation check prevents ABA / use-after-reuse ==="
+cat > "$TMP/c7_weak_aba.core" <<'EOF'
+@core(7)
+
+@shared class Node {
+    val: i64
+    weak ref: Node
+    fn init(self, v: i64) {
+        self.val = v
+        self.ref = 0
+    }
+}
+
+pool = __c7_pool_new(2, 24)
+saved_target = 0
+with holder = Node.arc_new(pool, 1) {
+    with target = Node.arc_new(pool, 42) {
+        saved_target = target
+        holder.ref = target
+        if holder.ref != target { exit(1) }
+    }
+    # target was released on `with` exit (slot returned to LIFO freelist with bumped generation)
+    if holder.ref != 0 { exit(2) }
+    # Reallocate from the 2-slot pool: guaranteed to reuse target's exact slot address!
+    with reused = Node.arc_new(pool, 99) {
+        if reused != saved_target { exit(3) }
+        # Stale weak handle MUST still resolve to 0 (generation mismatch), NOT `reused`!
+        if holder.ref != 0 { exit(4) }
+        # Assigning the new object refreshes the weak handle with the new generation
+        holder.ref = reused
+        if holder.ref != reused { exit(5) }
+    }
+    if holder.ref != 0 { exit(6) }
+}
+_ = __c7_pool_destroy(pool)
+exit(0)
+EOF
+if "$C67" "$TMP/c7_weak_aba.core" -o "$TMP/c7_weak_aba.c5.core" \
+    && "$CLEVEL" --max-core=5 "$TMP/c7_weak_aba.c5.core" >/dev/null \
+    && "$STRATAC" "$TMP/c7_weak_aba.c5.core" "$TMP/c7_weak_aba_bin" \
+    && "$TMP/c7_weak_aba_bin"; then
+    ok "Core 7 weak field generation check rejects reallocated slab slot (ABA-safe)"
+else
+    bad "Core 7 weak ABA / use-after-reuse regression test failed"
+fi
+
+echo "=== [12/12] P0 regression: strata-c67 rejects oversized input/buffer overflow (E7099) ==="
+{
+    printf '@core(6)\n'
+    # > 132 KB of valid comments to exceed the 128 KiB input buffer
+    i=0
+    while [ "$i" -lt 2200 ]; do
+        printf '# 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n'
+        i=$((i + 1))
+    done
+    printf 'exit(0)\n'
+} > "$TMP/c67_huge.core"
+rm -f "$TMP/c67_huge.out.core"
+if "$C67" "$TMP/c67_huge.core" -o "$TMP/c67_huge.out.core" 2>"$TMP/c67_huge.err"; then
+    bad "strata-c67 silently succeeded on >128 KiB input"
+elif grep -q '\[E7099\]' "$TMP/c67_huge.err" && [ ! -e "$TMP/c67_huge.out.core" ]; then
+    ok "strata-c67 fails cleanly with E7099 on buffer overflow and writes no truncated file"
+else
+    bad "strata-c67 overflow error/output unexpected: $(cat "$TMP/c67_huge.err")"
+fi
+
 echo "=== SUMMARY: $PASS passed, $FAIL failed ==="
 test "$FAIL" -eq 0

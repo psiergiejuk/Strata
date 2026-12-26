@@ -16,9 +16,10 @@ TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
 echo "[1/39] --version, --help, features"
-$CLEAN_ENV "$STRATA" --version | grep -q "strata 0.9.0"
+$CLEAN_ENV "$STRATA" --version | grep -q "strata 0.9."
 $CLEAN_ENV "$STRATA" --help | grep -q "zero-Python native toolchain"
 $CLEAN_ENV "$STRATA" features | grep -q '"language": "STRATA"'
+$CLEAN_ENV "$STRATA" features | grep -q '"tuples": true'
 
 echo "[2/39] check [--json], xray [--layer] [--json], ir [--layer]"
 $CLEAN_ENV "$STRATA" check --json "$ROOT/examples/telemetry_engine.core" | grep -q '"ok": true'

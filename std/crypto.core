@@ -1,6 +1,6 @@
 //! STRATA Standard Library: crypto
-//! Constant-time comparison, non-cryptographic hashes, and kernel CSPRNG (/dev/urandom).
-//! Note: For AEAD/Ed25519 production cryptography, prefer audited FFI bindings (see ROADMAP.md).
+//! Constant-time comparison, non-cryptographic hashes, kernel CSPRNG (/dev/urandom),
+//! pure-STRATA FIPS 180-4 SHA-512, and RFC 8032 Ed25519 asymmetric signatures.
 
 /// Constant-time byte-slice equality comparison (resistant to timing side-channels).
 /// Returns 1 if `a` and `b` have identical length and contents, else 0.
@@ -103,4 +103,649 @@ fn hex_val(c: i64) -> i64 {
         return c - 55
     }
     return -1
+}
+
+/// Encodes `nbytes` from `src_p` as `nbytes * 2` lowercase ASCII hex chars into `out_hex_p`.
+@no_alloc
+fn hex_encode(src_p: i64, nbytes: i64, out_hex_p: i64) {
+    i = 0
+    loop i < nbytes {
+        b = __mem_ld8(src_p + i) & 255
+        _ = __mem_st8(out_hex_p + i * 2, hex_nibble(b >> 4))
+        _ = __mem_st8(out_hex_p + i * 2 + 1, hex_nibble(b & 15))
+        i += 1
+    }
+}
+
+/// Decodes `nbytes * 2` ASCII hex chars from `hex_p` into `nbytes` at `out_p`. Returns 1 on success, 0 on invalid hex.
+@no_alloc
+fn hex_decode(hex_p: i64, nbytes: i64, out_p: i64) -> i64 {
+    i = 0
+    loop i < nbytes {
+        hi = hex_val(__mem_ld8(hex_p + i * 2) & 255)
+        lo = hex_val(__mem_ld8(hex_p + i * 2 + 1) & 255)
+        if hi < 0 or lo < 0 { return 0 }
+        _ = __mem_st8(out_p + i, (hi << 4) | lo)
+        i += 1
+    }
+    return 1
+}
+
+# =============================================================================
+# FIPS 180-4 SHA-512 (zero-libc, zero-alloc streaming)
+# =============================================================================
+
+table _s512_k[80] { v: i64 }
+table _s512_h[8] { v: i64 }
+table _s512_w[80] { v: i64 }
+buf _s512_blk[128]
+var _s512_ready, _s512_blen, _s512_tot: i64
+
+@pure @no_alloc
+fn _u64(hi: i64, lo: i64) -> i64 = (hi << 32) | (lo & 4294967295)
+
+@pure @no_alloc
+fn _ushr64(x: i64, k: i64) -> i64 = (x >> k) & ((1 << (64 - k)) - 1)
+
+@pure @no_alloc
+fn _rotr64(x: i64, k: i64) -> i64 = _ushr64(x, k) | (x << (64 - k))
+
+@no_alloc
+fn _s512_init_k() {
+    if _s512_ready == 1 { return }
+    _s512_k.v[0] = _u64(0x428a2f98, 0xd728ae22); _s512_k.v[1] = _u64(0x71374491, 0x23ef65cd)
+    _s512_k.v[2] = _u64(0xb5c0fbcf, 0xec4d3b2f); _s512_k.v[3] = _u64(0xe9b5dba5, 0x8189dbbc)
+    _s512_k.v[4] = _u64(0x3956c25b, 0xf348b538); _s512_k.v[5] = _u64(0x59f111f1, 0xb605d019)
+    _s512_k.v[6] = _u64(0x923f82a4, 0xaf194f9b); _s512_k.v[7] = _u64(0xab1c5ed5, 0xda6d8118)
+    _s512_k.v[8] = _u64(0xd807aa98, 0xa3030242); _s512_k.v[9] = _u64(0x12835b01, 0x45706fbe)
+    _s512_k.v[10] = _u64(0x243185be, 0x4ee4b28c); _s512_k.v[11] = _u64(0x550c7dc3, 0xd5ffb4e2)
+    _s512_k.v[12] = _u64(0x72be5d74, 0xf27b896f); _s512_k.v[13] = _u64(0x80deb1fe, 0x3b1696b1)
+    _s512_k.v[14] = _u64(0x9bdc06a7, 0x25c71235); _s512_k.v[15] = _u64(0xc19bf174, 0xcf692694)
+    _s512_k.v[16] = _u64(0xe49b69c1, 0x9ef14ad2); _s512_k.v[17] = _u64(0xefbe4786, 0x384f25e3)
+    _s512_k.v[18] = _u64(0x0fc19dc6, 0x8b8cd5b5); _s512_k.v[19] = _u64(0x240ca1cc, 0x77ac9c65)
+    _s512_k.v[20] = _u64(0x2de92c6f, 0x592b0275); _s512_k.v[21] = _u64(0x4a7484aa, 0x6ea6e483)
+    _s512_k.v[22] = _u64(0x5cb0a9dc, 0xbd41fbd4); _s512_k.v[23] = _u64(0x76f988da, 0x831153b5)
+    _s512_k.v[24] = _u64(0x983e5152, 0xee66dfab); _s512_k.v[25] = _u64(0xa831c66d, 0x2db43210)
+    _s512_k.v[26] = _u64(0xb00327c8, 0x98fb213f); _s512_k.v[27] = _u64(0xbf597fc7, 0xbeef0ee4)
+    _s512_k.v[28] = _u64(0xc6e00bf3, 0x3da88fc2); _s512_k.v[29] = _u64(0xd5a79147, 0x930aa725)
+    _s512_k.v[30] = _u64(0x06ca6351, 0xe003826f); _s512_k.v[31] = _u64(0x14292967, 0x0a0e6e70)
+    _s512_k.v[32] = _u64(0x27b70a85, 0x46d22ffc); _s512_k.v[33] = _u64(0x2e1b2138, 0x5c26c926)
+    _s512_k.v[34] = _u64(0x4d2c6dfc, 0x5ac42aed); _s512_k.v[35] = _u64(0x53380d13, 0x9d95b3df)
+    _s512_k.v[36] = _u64(0x650a7354, 0x8baf63de); _s512_k.v[37] = _u64(0x766a0abb, 0x3c77b2a8)
+    _s512_k.v[38] = _u64(0x81c2c92e, 0x47edaee6); _s512_k.v[39] = _u64(0x92722c85, 0x1482353b)
+    _s512_k.v[40] = _u64(0xa2bfe8a1, 0x4cf10364); _s512_k.v[41] = _u64(0xa81a664b, 0xbc423001)
+    _s512_k.v[42] = _u64(0xc24b8b70, 0xd0f89791); _s512_k.v[43] = _u64(0xc76c51a3, 0x0654be30)
+    _s512_k.v[44] = _u64(0xd192e819, 0xd6ef5218); _s512_k.v[45] = _u64(0xd6990624, 0x5565a910)
+    _s512_k.v[46] = _u64(0xf40e3585, 0x5771202a); _s512_k.v[47] = _u64(0x106aa070, 0x32bbd1b8)
+    _s512_k.v[48] = _u64(0x19a4c116, 0xb8d2d0c8); _s512_k.v[49] = _u64(0x1e376c08, 0x5141ab53)
+    _s512_k.v[50] = _u64(0x2748774c, 0xdf8eeb99); _s512_k.v[51] = _u64(0x34b0bcb5, 0xe19b48a8)
+    _s512_k.v[52] = _u64(0x391c0cb3, 0xc5c95a63); _s512_k.v[53] = _u64(0x4ed8aa4a, 0xe3418acb)
+    _s512_k.v[54] = _u64(0x5b9cca4f, 0x7763e373); _s512_k.v[55] = _u64(0x682e6ff3, 0xd6b2b8a3)
+    _s512_k.v[56] = _u64(0x748f82ee, 0x5defb2fc); _s512_k.v[57] = _u64(0x78a5636f, 0x43172f60)
+    _s512_k.v[58] = _u64(0x84c87814, 0xa1f0ab72); _s512_k.v[59] = _u64(0x8cc70208, 0x1a6439ec)
+    _s512_k.v[60] = _u64(0x90befffa, 0x23631e28); _s512_k.v[61] = _u64(0xa4506ceb, 0xde82bde9)
+    _s512_k.v[62] = _u64(0xbef9a3f7, 0xb2c67915); _s512_k.v[63] = _u64(0xc67178f2, 0xe372532b)
+    _s512_k.v[64] = _u64(0xca273ece, 0xea26619c); _s512_k.v[65] = _u64(0xd186b8c7, 0x21c0c207)
+    _s512_k.v[66] = _u64(0xeada7dd6, 0xcde0eb1e); _s512_k.v[67] = _u64(0xf57d4f7f, 0xee6ed178)
+    _s512_k.v[68] = _u64(0x06f067aa, 0x72176fba); _s512_k.v[69] = _u64(0x0a637dc5, 0xa2c898a6)
+    _s512_k.v[70] = _u64(0x113f9804, 0xbef90dae); _s512_k.v[71] = _u64(0x1b710b35, 0x131c471b)
+    _s512_k.v[72] = _u64(0x28db77f5, 0x23047d84); _s512_k.v[73] = _u64(0x32caab7b, 0x40c72493)
+    _s512_k.v[74] = _u64(0x3c9ebe0a, 0x15c9bebc); _s512_k.v[75] = _u64(0x431d67c4, 0x9c100d4c)
+    _s512_k.v[76] = _u64(0x4cc5d4be, 0xcb3e42b6); _s512_k.v[77] = _u64(0x597f299c, 0xfc657e2a)
+    _s512_k.v[78] = _u64(0x5fcb6fab, 0x3ad6faec); _s512_k.v[79] = _u64(0x6c44198c, 0x4a475817)
+    _s512_ready = 1
+}
+
+@no_alloc
+fn _s512_compress() {
+    i = 0
+    loop i < 16 {
+        o = i * 8
+        w = ((_s512_blk[o] & 255) << 56) | ((_s512_blk[o + 1] & 255) << 48)
+        w = w | ((_s512_blk[o + 2] & 255) << 40) | ((_s512_blk[o + 3] & 255) << 32)
+        w = w | ((_s512_blk[o + 4] & 255) << 24) | ((_s512_blk[o + 5] & 255) << 16)
+        w = w | ((_s512_blk[o + 6] & 255) << 8) | (_s512_blk[o + 7] & 255)
+        _s512_w.v[i] = w
+        i += 1
+    }
+    i = 16
+    loop i < 80 {
+        w15 = _s512_w.v[i - 15]
+        w2 = _s512_w.v[i - 2]
+        s0 = _rotr64(w15, 1) ^ _rotr64(w15, 8) ^ _ushr64(w15, 7)
+        s1 = _rotr64(w2, 19) ^ _rotr64(w2, 61) ^ _ushr64(w2, 6)
+        _s512_w.v[i] = _s512_w.v[i - 16] + s0 + _s512_w.v[i - 7] + s1
+        i += 1
+    }
+    a = _s512_h.v[0]; b = _s512_h.v[1]; c = _s512_h.v[2]; d = _s512_h.v[3]
+    e = _s512_h.v[4]; f = _s512_h.v[5]; g = _s512_h.v[6]; h = _s512_h.v[7]
+    i = 0
+    loop i < 80 {
+        S1 = _rotr64(e, 14) ^ _rotr64(e, 18) ^ _rotr64(e, 41)
+        ch = (e & f) ^ ((e ^ -1) & g)
+        t1 = h + S1 + ch + _s512_k.v[i] + _s512_w.v[i]
+        S0 = _rotr64(a, 28) ^ _rotr64(a, 34) ^ _rotr64(a, 39)
+        maj = (a & b) ^ (a & c) ^ (b & c)
+        t2 = S0 + maj
+        h = g; g = f; f = e; e = d + t1
+        d = c; c = b; b = a; a = t1 + t2
+        i += 1
+    }
+    _s512_h.v[0] += a; _s512_h.v[1] += b; _s512_h.v[2] += c; _s512_h.v[3] += d
+    _s512_h.v[4] += e; _s512_h.v[5] += f; _s512_h.v[6] += g; _s512_h.v[7] += h
+}
+
+/// Resets streaming SHA-512 state.
+@no_alloc
+fn sha512_reset() {
+    _s512_init_k()
+    _s512_h.v[0] = _u64(0x6a09e667, 0xf3bcc908); _s512_h.v[1] = _u64(0xbb67ae85, 0x84caa73b)
+    _s512_h.v[2] = _u64(0x3c6ef372, 0xfe94f82b); _s512_h.v[3] = _u64(0xa54ff53a, 0x5f1d36f1)
+    _s512_h.v[4] = _u64(0x510e527f, 0xade682d1); _s512_h.v[5] = _u64(0x9b05688c, 0x2b3e6c1f)
+    _s512_h.v[6] = _u64(0x1f83d9ab, 0xfb41bd6b); _s512_h.v[7] = _u64(0x5be0cd19, 0x137e2179)
+    _s512_blen = 0
+    _s512_tot = 0
+}
+
+/// Absorbs `len` bytes from `ptr` into streaming SHA-512 state.
+@no_alloc
+fn sha512_update_mem(ptr: i64, len: i64) {
+    i = 0
+    loop i < len {
+        _s512_blk[_s512_blen] = __mem_ld8(ptr + i) & 255
+        _s512_blen += 1
+        _s512_tot += 1
+        if _s512_blen == 128 {
+            _s512_compress()
+            _s512_blen = 0
+        }
+        i += 1
+    }
+}
+
+/// Finalizes SHA-512 and writes 64 digest bytes to `out64_p`.
+@no_alloc
+fn sha512_finish_mem(out64_p: i64) {
+    bit_len = _s512_tot * 8
+    _s512_blk[_s512_blen] = 128
+    _s512_blen += 1
+    if _s512_blen > 112 {
+        loop _s512_blen < 128 { _s512_blk[_s512_blen] = 0; _s512_blen += 1 }
+        _s512_compress()
+        _s512_blen = 0
+    }
+    loop _s512_blen < 120 { _s512_blk[_s512_blen] = 0; _s512_blen += 1 }
+    _s512_blk[120] = _ushr64(bit_len, 56) & 255
+    _s512_blk[121] = _ushr64(bit_len, 48) & 255
+    _s512_blk[122] = _ushr64(bit_len, 40) & 255
+    _s512_blk[123] = _ushr64(bit_len, 32) & 255
+    _s512_blk[124] = _ushr64(bit_len, 24) & 255
+    _s512_blk[125] = _ushr64(bit_len, 16) & 255
+    _s512_blk[126] = _ushr64(bit_len, 8) & 255
+    _s512_blk[127] = bit_len & 255
+    _s512_compress()
+    i = 0
+    loop i < 8 {
+        hv = _s512_h.v[i]
+        o = i * 8
+        _ = __mem_st8(out64_p + o, _ushr64(hv, 56) & 255)
+        _ = __mem_st8(out64_p + o + 1, _ushr64(hv, 48) & 255)
+        _ = __mem_st8(out64_p + o + 2, _ushr64(hv, 40) & 255)
+        _ = __mem_st8(out64_p + o + 3, _ushr64(hv, 32) & 255)
+        _ = __mem_st8(out64_p + o + 4, _ushr64(hv, 24) & 255)
+        _ = __mem_st8(out64_p + o + 5, _ushr64(hv, 16) & 255)
+        _ = __mem_st8(out64_p + o + 6, _ushr64(hv, 8) & 255)
+        _ = __mem_st8(out64_p + o + 7, hv & 255)
+        i += 1
+    }
+}
+
+/// Computes SHA-512 of `msg_p[0..msg_l]` into `out64_p[0..64]`.
+@no_alloc
+fn sha512_mem(msg_p: i64, msg_l: i64, out64_p: i64) {
+    sha512_reset()
+    sha512_update_mem(msg_p, msg_l)
+    sha512_finish_mem(out64_p)
+}
+
+# =============================================================================
+# RFC 8032 Ed25519 (pure-STRATA, zero-alloc, constant-time scalar mult)
+# =============================================================================
+# Flat field-element pool: each `gf` = 16 signed i64 limbs (16-bit radix).
+# Extended Edwards point P = (X, Y, Z, T) = 64 consecutive slots.
+
+const _ED_D = 0       # d = -121665/121666 mod p
+const _ED_D2 = 16     # 2*d mod p
+const _ED_I = 32      # sqrt(-1) mod p
+const _ED_BX = 48     # Base point Bx
+const _ED_BY = 64     # Base point By
+const _ED_S0 = 80     # Scratch gf slots for add/inv/pow2523/pack/unpack
+const _ED_S1 = 96
+const _ED_S2 = 112
+const _ED_S3 = 128
+const _ED_S4 = 144
+const _ED_S5 = 160
+const _ED_S6 = 176
+const _ED_S7 = 192
+const _ED_S8 = 208
+const _ED_S9 = 224
+const _ED_S10 = 240
+const _ED_P0 = 256    # Point 0 (64 slots: 256..319)
+const _ED_P1 = 320    # Point 1 (64 slots: 320..383)
+const _ED_P2 = 384    # Point 2 (64 slots: 384..447)
+const _ED_PQ = 448    # Point Q scratch for scalarmult (64 slots: 448..511)
+
+table _ed_pool[512] { v: i64 }
+table _ed_mul_t[32] { v: i64 }
+table _ed_mod_x[64] { v: i64 }
+table _ed_L[32] { v: i64 }
+buf _ed_b0[64]
+buf _ed_b1[64]
+buf _ed_b2[64]
+buf _ed_b3[64]
+var _ed_ready: i64
+
+@no_alloc
+fn _ed_init() {
+    if _ed_ready == 1 { return }
+    # D = 0x52036cee2b6ffe738cc740797779e89800700a4d4141d8ab75eb4dca135978a3
+    _ed_pool.v[_ED_D + 0] = 0x78a3; _ed_pool.v[_ED_D + 1] = 0x1359; _ed_pool.v[_ED_D + 2] = 0x4dca; _ed_pool.v[_ED_D + 3] = 0x75eb
+    _ed_pool.v[_ED_D + 4] = 0xd8ab; _ed_pool.v[_ED_D + 5] = 0x4141; _ed_pool.v[_ED_D + 6] = 0x0a4d; _ed_pool.v[_ED_D + 7] = 0x0070
+    _ed_pool.v[_ED_D + 8] = 0xe898; _ed_pool.v[_ED_D + 9] = 0x7779; _ed_pool.v[_ED_D + 10] = 0x4079; _ed_pool.v[_ED_D + 11] = 0x8cc7
+    _ed_pool.v[_ED_D + 12] = 0xfe73; _ed_pool.v[_ED_D + 13] = 0x2b6f; _ed_pool.v[_ED_D + 14] = 0x6cee; _ed_pool.v[_ED_D + 15] = 0x5203
+    # D2 = 2 * D mod p
+    _ed_pool.v[_ED_D2 + 0] = 0xf159; _ed_pool.v[_ED_D2 + 1] = 0x26b2; _ed_pool.v[_ED_D2 + 2] = 0x9b94; _ed_pool.v[_ED_D2 + 3] = 0xebd6
+    _ed_pool.v[_ED_D2 + 4] = 0xb156; _ed_pool.v[_ED_D2 + 5] = 0x8283; _ed_pool.v[_ED_D2 + 6] = 0x149a; _ed_pool.v[_ED_D2 + 7] = 0x00e0
+    _ed_pool.v[_ED_D2 + 8] = 0xd130; _ed_pool.v[_ED_D2 + 9] = 0xeef3; _ed_pool.v[_ED_D2 + 10] = 0x80f2; _ed_pool.v[_ED_D2 + 11] = 0x198e
+    _ed_pool.v[_ED_D2 + 12] = 0xfce7; _ed_pool.v[_ED_D2 + 13] = 0x56df; _ed_pool.v[_ED_D2 + 14] = 0xd9dc; _ed_pool.v[_ED_D2 + 15] = 0x2406
+    # I = sqrt(-1) mod p
+    _ed_pool.v[_ED_I + 0] = 0xa0b0; _ed_pool.v[_ED_I + 1] = 0x4a0e; _ed_pool.v[_ED_I + 2] = 0x1b27; _ed_pool.v[_ED_I + 3] = 0xc4ee
+    _ed_pool.v[_ED_I + 4] = 0xe478; _ed_pool.v[_ED_I + 5] = 0xad2f; _ed_pool.v[_ED_I + 6] = 0x1806; _ed_pool.v[_ED_I + 7] = 0x2f43
+    _ed_pool.v[_ED_I + 8] = 0xd7a7; _ed_pool.v[_ED_I + 9] = 0x3dfb; _ed_pool.v[_ED_I + 10] = 0x0099; _ed_pool.v[_ED_I + 11] = 0x2b4d
+    _ed_pool.v[_ED_I + 12] = 0xdf0b; _ed_pool.v[_ED_I + 13] = 0x4fc1; _ed_pool.v[_ED_I + 14] = 0x2480; _ed_pool.v[_ED_I + 15] = 0x2b83
+    # Base point X, Y
+    _ed_pool.v[_ED_BX + 0] = 0xd51a; _ed_pool.v[_ED_BX + 1] = 0x8f25; _ed_pool.v[_ED_BX + 2] = 0x2d60; _ed_pool.v[_ED_BX + 3] = 0xc956
+    _ed_pool.v[_ED_BX + 4] = 0xa7b2; _ed_pool.v[_ED_BX + 5] = 0x9525; _ed_pool.v[_ED_BX + 6] = 0xc760; _ed_pool.v[_ED_BX + 7] = 0x692c
+    _ed_pool.v[_ED_BX + 8] = 0xdc5c; _ed_pool.v[_ED_BX + 9] = 0xfdd6; _ed_pool.v[_ED_BX + 10] = 0xe231; _ed_pool.v[_ED_BX + 11] = 0xc0a4
+    _ed_pool.v[_ED_BX + 12] = 0x53fe; _ed_pool.v[_ED_BX + 13] = 0xcd6e; _ed_pool.v[_ED_BX + 14] = 0x36d3; _ed_pool.v[_ED_BX + 15] = 0x2169
+    _ed_pool.v[_ED_BY + 0] = 0x6658; _ed_pool.v[_ED_BY + 1] = 0x6666; _ed_pool.v[_ED_BY + 2] = 0x6666; _ed_pool.v[_ED_BY + 3] = 0x6666
+    _ed_pool.v[_ED_BY + 4] = 0x6666; _ed_pool.v[_ED_BY + 5] = 0x6666; _ed_pool.v[_ED_BY + 6] = 0x6666; _ed_pool.v[_ED_BY + 7] = 0x6666
+    _ed_pool.v[_ED_BY + 8] = 0x6666; _ed_pool.v[_ED_BY + 9] = 0x6666; _ed_pool.v[_ED_BY + 10] = 0x6666; _ed_pool.v[_ED_BY + 11] = 0x6666
+    _ed_pool.v[_ED_BY + 12] = 0x6666; _ed_pool.v[_ED_BY + 13] = 0x6666; _ed_pool.v[_ED_BY + 14] = 0x6666; _ed_pool.v[_ED_BY + 15] = 0x6666
+    # Group order L (32 bytes LE)
+    _ed_L.v[0] = 0xed; _ed_L.v[1] = 0xd3; _ed_L.v[2] = 0xf5; _ed_L.v[3] = 0x5c
+    _ed_L.v[4] = 0x1a; _ed_L.v[5] = 0x63; _ed_L.v[6] = 0x12; _ed_L.v[7] = 0x58
+    _ed_L.v[8] = 0xd6; _ed_L.v[9] = 0x9c; _ed_L.v[10] = 0xf7; _ed_L.v[11] = 0xa2
+    _ed_L.v[12] = 0xde; _ed_L.v[13] = 0xf9; _ed_L.v[14] = 0xde; _ed_L.v[15] = 0x14
+    i = 16; loop i < 31 { _ed_L.v[i] = 0; i += 1 }
+    _ed_L.v[31] = 0x10
+    _ed_ready = 1
+}
+
+@no_alloc
+fn _gf_zero(o: i64) { i = 0; loop i < 16 { _ed_pool.v[o + i] = 0; i += 1 } }
+@no_alloc
+fn _gf_set1(o: i64) { _gf_zero(o); _ed_pool.v[o] = 1 }
+@no_alloc
+fn _gf_copy(o: i64, a: i64) { i = 0; loop i < 16 { _ed_pool.v[o + i] = _ed_pool.v[a + i]; i += 1 } }
+@no_alloc
+fn _gf_add(o: i64, a: i64, b: i64) { i = 0; loop i < 16 { _ed_pool.v[o + i] = _ed_pool.v[a + i] + _ed_pool.v[b + i]; i += 1 } }
+@no_alloc
+fn _gf_sub(o: i64, a: i64, b: i64) { i = 0; loop i < 16 { _ed_pool.v[o + i] = _ed_pool.v[a + i] - _ed_pool.v[b + i]; i += 1 } }
+
+@no_alloc
+fn _gf_car(o: i64) {
+    i = 0
+    loop i < 16 {
+        _ed_pool.v[o + i] += 65536
+        c = _ed_pool.v[o + i] >> 16
+        if i < 15 { _ed_pool.v[o + i + 1] += c - 1 }
+        else { _ed_pool.v[o] += 38 * (c - 1) }
+        _ed_pool.v[o + i] -= c << 16
+        i += 1
+    }
+}
+
+@no_alloc
+fn _gf_sel(p: i64, q: i64, b: i64) {
+    c = 0 - b
+    i = 0
+    loop i < 16 {
+        t = c & (_ed_pool.v[p + i] ^ _ed_pool.v[q + i])
+        _ed_pool.v[p + i] = _ed_pool.v[p + i] ^ t
+        _ed_pool.v[q + i] = _ed_pool.v[q + i] ^ t
+        i += 1
+    }
+}
+
+@no_alloc
+fn _gf_mul(o: i64, a: i64, b: i64) {
+    i = 0; loop i < 31 { _ed_mul_t.v[i] = 0; i += 1 }
+    i = 0
+    loop i < 16 {
+        ai = _ed_pool.v[a + i]
+        j = 0; loop j < 16 { _ed_mul_t.v[i + j] += ai * _ed_pool.v[b + j]; j += 1 }
+        i += 1
+    }
+    i = 0; loop i < 15 { _ed_mul_t.v[i] += 38 * _ed_mul_t.v[i + 16]; i += 1 }
+    i = 0; loop i < 16 { _ed_pool.v[o + i] = _ed_mul_t.v[i]; i += 1 }
+    _gf_car(o)
+    _gf_car(o)
+}
+
+@no_alloc
+fn _gf_sq(o: i64, a: i64) { _gf_mul(o, a, a) }
+
+@no_alloc
+fn _gf_inv(o: i64, src: i64) {
+    _gf_copy(_ED_S9, src)
+    a = 253
+    loop a >= 0 {
+        _gf_sq(_ED_S9, _ED_S9)
+        if a != 2 and a != 4 { _gf_mul(_ED_S9, _ED_S9, src) }
+        a -= 1
+    }
+    _gf_copy(o, _ED_S9)
+}
+
+@no_alloc
+fn _gf_pow2523(o: i64, src: i64) {
+    _gf_copy(_ED_S9, src)
+    a = 250
+    loop a >= 0 {
+        _gf_sq(_ED_S9, _ED_S9)
+        if a != 1 { _gf_mul(_ED_S9, _ED_S9, src) }
+        a -= 1
+    }
+    _gf_copy(o, _ED_S9)
+}
+
+@no_alloc
+fn _gf_pack(out32_p: i64, n: i64) {
+    _gf_copy(_ED_S8, n)
+    _gf_car(_ED_S8); _gf_car(_ED_S8); _gf_car(_ED_S8)
+    j = 0
+    loop j < 2 {
+        _ed_pool.v[_ED_S10] = _ed_pool.v[_ED_S8] - 0xffed
+        i = 1
+        loop i < 15 {
+            _ed_pool.v[_ED_S10 + i] = _ed_pool.v[_ED_S8 + i] - 0xffff - ((_ed_pool.v[_ED_S10 + i - 1] >> 16) & 1)
+            _ed_pool.v[_ED_S10 + i - 1] = _ed_pool.v[_ED_S10 + i - 1] & 0xffff
+            i += 1
+        }
+        _ed_pool.v[_ED_S10 + 15] = _ed_pool.v[_ED_S8 + 15] - 0x7fff - ((_ed_pool.v[_ED_S10 + 14] >> 16) & 1)
+        b = (_ed_pool.v[_ED_S10 + 15] >> 16) & 1
+        _ed_pool.v[_ED_S10 + 14] = _ed_pool.v[_ED_S10 + 14] & 0xffff
+        _gf_sel(_ED_S8, _ED_S10, 1 - b)
+        j += 1
+    }
+    i = 0
+    loop i < 16 {
+        v = _ed_pool.v[_ED_S8 + i]
+        _ = __mem_st8(out32_p + 2 * i, v & 255)
+        _ = __mem_st8(out32_p + 2 * i + 1, (v >> 8) & 255)
+        i += 1
+    }
+}
+
+@no_alloc
+fn _gf_unpack(o: i64, in32_p: i64) {
+    i = 0
+    loop i < 16 {
+        lo = __mem_ld8(in32_p + 2 * i) & 255
+        hi = __mem_ld8(in32_p + 2 * i + 1) & 255
+        _ed_pool.v[o + i] = lo | (hi << 8)
+        i += 1
+    }
+    _ed_pool.v[o + 15] = _ed_pool.v[o + 15] & 0x7fff
+}
+
+@no_alloc
+fn _gf_neq(a: i64, b: i64) -> i64 {
+    p0 = _ed_b2.ptr
+    p1 = _ed_b2.ptr + 32
+    _gf_pack(p0, a)
+    _gf_pack(p1, b)
+    d = 0
+    i = 0; loop i < 32 { d = d | ((__mem_ld8(p0 + i) & 255) ^ (__mem_ld8(p1 + i) & 255)); i += 1 }
+    if d != 0 { return 1 }
+    return 0
+}
+
+@no_alloc
+fn _gf_par(a: i64) -> i64 {
+    p0 = _ed_b2.ptr
+    _gf_pack(p0, a)
+    return __mem_ld8(p0) & 1
+}
+
+@no_alloc
+fn _ed_add(p: i64, q: i64) {
+    _gf_sub(_ED_S0, p + 16, p)
+    _gf_sub(_ED_S7, q + 16, q)
+    _gf_mul(_ED_S0, _ED_S0, _ED_S7)
+    _gf_add(_ED_S1, p, p + 16)
+    _gf_add(_ED_S7, q, q + 16)
+    _gf_mul(_ED_S1, _ED_S1, _ED_S7)
+    _gf_mul(_ED_S2, p + 48, q + 48)
+    _gf_mul(_ED_S2, _ED_S2, _ED_D2)
+    _gf_mul(_ED_S3, p + 32, q + 32)
+    _gf_add(_ED_S3, _ED_S3, _ED_S3)
+    _gf_sub(_ED_S4, _ED_S1, _ED_S0)
+    _gf_sub(_ED_S5, _ED_S3, _ED_S2)
+    _gf_add(_ED_S6, _ED_S3, _ED_S2)
+    _gf_add(_ED_S7, _ED_S1, _ED_S0)
+    _gf_mul(p, _ED_S4, _ED_S5)
+    _gf_mul(p + 16, _ED_S6, _ED_S7)
+    _gf_mul(p + 48, _ED_S7, _ED_S4)
+    _gf_mul(p + 32, _ED_S5, _ED_S6)
+}
+
+@no_alloc
+fn _ed_cswap(p: i64, q: i64, b: i64) {
+    _gf_sel(p, q, b)
+    _gf_sel(p + 16, q + 16, b)
+    _gf_sel(p + 32, q + 32, b)
+    _gf_sel(p + 48, q + 48, b)
+}
+
+@no_alloc
+fn _ed_scalarmult(p: i64, q: i64, s32_p: i64) {
+    _gf_zero(p); _gf_set1(p + 16); _gf_set1(p + 32); _gf_zero(p + 48)
+    # Copy q into _ED_PQ so q is never clobbered
+    k = 0; loop k < 64 { _ed_pool.v[_ED_PQ + k] = _ed_pool.v[q + k]; k += 1 }
+    i = 255
+    loop i >= 0 {
+        b = ((__mem_ld8(s32_p + (i >> 3)) & 255) >> (i & 7)) & 1
+        _ed_cswap(p, _ED_PQ, b)
+        _ed_add(_ED_PQ, p)
+        _ed_add(p, p)
+        _ed_cswap(p, _ED_PQ, b)
+        i -= 1
+    }
+}
+
+@no_alloc
+fn _ed_scalarbase(p: i64, s32_p: i64) {
+    _gf_copy(_ED_P2, _ED_BX)
+    _gf_copy(_ED_P2 + 16, _ED_BY)
+    _gf_set1(_ED_P2 + 32)
+    _gf_mul(_ED_P2 + 48, _ED_BX, _ED_BY)
+    _ed_scalarmult(p, _ED_P2, s32_p)
+}
+
+@no_alloc
+fn _ed_pack(out32_p: i64, p: i64) {
+    _gf_inv(_ED_S0, p + 32)
+    _gf_mul(_ED_S1, p, _ED_S0)
+    _gf_mul(_ED_S2, p + 16, _ED_S0)
+    _gf_pack(out32_p, _ED_S2)
+    top = (__mem_ld8(out32_p + 31) & 255) ^ (_gf_par(_ED_S1) << 7)
+    _ = __mem_st8(out32_p + 31, top)
+}
+
+@no_alloc
+fn _ed_unpackneg(r: i64, p32_p: i64) -> i64 {
+    _gf_set1(r + 32)
+    _gf_unpack(r + 16, p32_p)
+    _gf_sq(_ED_S0, r + 16)          # num = y^2
+    _gf_mul(_ED_S1, _ED_S0, _ED_D)  # den = d*y^2
+    _gf_sub(_ED_S0, _ED_S0, r + 32) # num = y^2 - 1
+    _gf_add(_ED_S1, _ED_S1, r + 32) # den = d*y^2 + 1
+    _gf_sq(_ED_S2, _ED_S1)          # den2 = den^2
+    _gf_sq(_ED_S3, _ED_S2)          # den4 = den^4
+    _gf_mul(_ED_S4, _ED_S3, _ED_S2) # den6 = den^6
+    _gf_mul(_ED_S5, _ED_S4, _ED_S0) # t = den6 * num
+    _gf_mul(_ED_S5, _ED_S5, _ED_S1) # t = num * den^7
+    _gf_pow2523(_ED_S5, _ED_S5)
+    _gf_mul(_ED_S5, _ED_S5, _ED_S0)
+    _gf_mul(_ED_S5, _ED_S5, _ED_S1)
+    _gf_mul(_ED_S5, _ED_S5, _ED_S1)
+    _gf_mul(r, _ED_S5, _ED_S1)      # x = t * num * den^3
+    _gf_sq(_ED_S6, r)
+    _gf_mul(_ED_S6, _ED_S6, _ED_S1)
+    if _gf_neq(_ED_S6, _ED_S0) == 1 { _gf_mul(r, r, _ED_I) }
+    _gf_sq(_ED_S6, r)
+    _gf_mul(_ED_S6, _ED_S6, _ED_S1)
+    if _gf_neq(_ED_S6, _ED_S0) == 1 { return -1 }
+    if _gf_par(r) == ((__mem_ld8(p32_p + 31) & 255) >> 7) {
+        _gf_zero(_ED_S7)
+        _gf_sub(r, _ED_S7, r)
+    }
+    _gf_mul(r + 48, r, r + 16)
+    return 0
+}
+
+@no_alloc
+fn _ed_modL(out32_p: i64) {
+    i = 63
+    loop i >= 32 {
+        carry = 0
+        j = i - 32
+        k = i - 12
+        loop j < k {
+            _ed_mod_x.v[j] += carry - 16 * _ed_mod_x.v[i] * _ed_L.v[j - (i - 32)]
+            carry = (_ed_mod_x.v[j] + 128) >> 8
+            _ed_mod_x.v[j] -= carry * 256
+            j += 1
+        }
+        _ed_mod_x.v[j] += carry
+        _ed_mod_x.v[i] = 0
+        i -= 1
+    }
+    carry = 0
+    j = 0
+    loop j < 32 {
+        _ed_mod_x.v[j] += carry - (_ed_mod_x.v[31] >> 4) * _ed_L.v[j]
+        carry = _ed_mod_x.v[j] >> 8
+        _ed_mod_x.v[j] = _ed_mod_x.v[j] & 255
+        j += 1
+    }
+    j = 0; loop j < 32 { _ed_mod_x.v[j] -= carry * _ed_L.v[j]; j += 1 }
+    i = 0
+    loop i < 32 {
+        _ed_mod_x.v[i + 1] += _ed_mod_x.v[i] >> 8
+        _ = __mem_st8(out32_p + i, _ed_mod_x.v[i] & 255)
+        i += 1
+    }
+}
+
+@no_alloc
+fn _ed_reduce(h64_p: i64) {
+    i = 0; loop i < 64 { _ed_mod_x.v[i] = __mem_ld8(h64_p + i) & 255; i += 1 }
+    _ed_modL(h64_p)
+}
+
+/// Derives 32-byte Ed25519 public key (`pk32_p`) from 32-byte private seed (`seed32_p`).
+@no_alloc
+fn ed25519_pubkey(seed32_p: i64, pk32_p: i64) {
+    _ed_init()
+    az = _ed_b0.ptr
+    sha512_mem(seed32_p, 32, az)
+    _ = __mem_st8(az, (__mem_ld8(az) & 248))
+    _ = __mem_st8(az + 31, ((__mem_ld8(az + 31) & 127) | 64))
+    _ed_scalarbase(_ED_P0, az)
+    _ed_pack(pk32_p, _ED_P0)
+}
+
+/// Signs `msg_p[0..msg_l]` with 32-byte private seed `seed32_p`, writing 64-byte RFC 8032 signature to `sig64_p`.
+@no_alloc
+fn ed25519_sign(msg_p: i64, msg_l: i64, seed32_p: i64, sig64_p: i64) {
+    _ed_init()
+    az = _ed_b0.ptr
+    pk = _ed_b1.ptr
+    rh = _ed_b3.ptr
+    sha512_mem(seed32_p, 32, az)
+    _ = __mem_st8(az, (__mem_ld8(az) & 248))
+    _ = __mem_st8(az + 31, ((__mem_ld8(az + 31) & 127) | 64))
+    _ed_scalarbase(_ED_P0, az)
+    _ed_pack(pk, _ED_P0)
+    # r = SHA-512(az[32..64] || msg) mod L
+    sha512_reset()
+    sha512_update_mem(az + 32, 32)
+    sha512_update_mem(msg_p, msg_l)
+    sha512_finish_mem(rh)
+    _ed_reduce(rh)
+    # R = [r]B -> sig[0..32]
+    _ed_scalarbase(_ED_P0, rh)
+    _ed_pack(sig64_p, _ED_P0)
+    # h = SHA-512(R || pk || msg) mod L (stored in pk+32.. and reduced into _ed_b1+32? use _ed_b2)
+    kh = _ed_b2.ptr
+    sha512_reset()
+    sha512_update_mem(sig64_p, 32)
+    sha512_update_mem(pk, 32)
+    sha512_update_mem(msg_p, msg_l)
+    sha512_finish_mem(kh)
+    _ed_reduce(kh)
+    # S = (r + h * az[0..32]) mod L -> sig[32..64]
+    i = 0; loop i < 64 { _ed_mod_x.v[i] = 0; i += 1 }
+    i = 0; loop i < 32 { _ed_mod_x.v[i] = __mem_ld8(rh + i) & 255; i += 1 }
+    i = 0
+    loop i < 32 {
+        hi = __mem_ld8(kh + i) & 255
+        j = 0
+        loop j < 32 {
+            _ed_mod_x.v[i + j] += hi * (__mem_ld8(az + j) & 255)
+            j += 1
+        }
+        i += 1
+    }
+    _ed_modL(sig64_p + 32)
+}
+
+/// Verifies 64-byte RFC 8032 Ed25519 signature `sig64_p` over `msg_p[0..msg_l]` against 32-byte `pk32_p`.
+/// Returns 1 if valid, 0 if invalid.
+@no_alloc
+fn ed25519_verify(msg_p: i64, msg_l: i64, pk32_p: i64, sig64_p: i64) -> i64 {
+    _ed_init()
+    # RFC 8032 §5.1.7: reject non-canonical S >= L
+    lt = 0
+    gt = 0
+    k = 31
+    loop k >= 0 {
+        sb = __mem_ld8(sig64_p + 32 + k) & 255
+        lb = _ed_L.v[k]
+        if lt == 0 and gt == 0 {
+            if sb < lb { lt = 1 } else if sb > lb { gt = 1 }
+        }
+        k -= 1
+    }
+    if lt == 0 { return 0 }
+    if _ed_unpackneg(_ED_P0, pk32_p) != 0 { return 0 }
+    kh = _ed_b0.ptr
+    sha512_reset()
+    sha512_update_mem(sig64_p, 32)
+    sha512_update_mem(pk32_p, 32)
+    sha512_update_mem(msg_p, msg_l)
+    sha512_finish_mem(kh)
+    _ed_reduce(kh)
+    _ed_scalarmult(_ED_P1, _ED_P0, kh)
+    _ed_scalarbase(_ED_P0, sig64_p + 32)
+    _ed_add(_ED_P0, _ED_P1)
+    chk = _ed_b1.ptr
+    _ed_pack(chk, _ED_P0)
+    diff = 0
+    i = 0; loop i < 32 { diff = diff | ((__mem_ld8(chk + i) & 255) ^ (__mem_ld8(sig64_p + i) & 255)); i += 1 }
+    if diff == 0 { return 1 }
+    return 0
 }

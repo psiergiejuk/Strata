@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <strong>v0.9.19</strong> (2026-12-26) · <strong>117</strong> Core 8 blocks · <strong>67</strong> <code>std.*</code> modules · <code>111</code> test files / <code>392</code> tests · Windows PE32+ + Linux ELF64
+  <strong>v0.9.98</strong> (2026-12-26) · <strong>117</strong> Core 8 blocks · <strong>67</strong> <code>std.*</code> modules · <code>111</code> test files / <code>394</code> tests · Windows PE32+ + Linux ELF64
 </p>
 
 <p align="center">
@@ -49,26 +49,26 @@
 ## Benchmarks
 
 Benchmarks are split cleanly by layer so memory-model tradeoffs stay explicit:
-- **Part A — `STRATA Core 0–4`** *(native `0.9.0`, zero GC, zero ARC — static/arena; plus `Core 5` Tensor/Vulkan)*
+- **Part A — `STRATA Core 0–4`** *(native `0.9.98`, zero GC, zero ARC — static/arena; plus `Core 5` Tensor/Vulkan)*
 - **Part B — `STRATA Core 6` & `Core 7`** *(prototype `exp/core67/*` — `Core 6`: zero-GC OOP on arena + `deinit`; `Core 7`: slab ARC/Perceus, zero tracing GC/STW)*
 
 ---
 
-### Part A — `STRATA Core 0–4` (Zero GC, Zero ARC; Native `0.9.0`)
+### Part A — `STRATA Core 0–4` (Zero GC, Zero ARC; Native `0.9.98`)
 
 Default `gcc -O2` and `rustc -O` target baseline `x86_64` (SSE2), whereas STRATA emits runtime-dispatched **AVX2** for SoA queries. Both tables therefore include **`gcc -O3 -march=native`** and **`rustc -C opt-level=3 -C target-cpu=native`** for symmetric AVX2 comparison.
 
 #### A1. STRATA Performance Suite (`suite/performance/`, Wave 1 — `Core 3–4`)
 
-Measured on Linux `x86_64` (Intel Xeon AVX2) via `PYTHONPATH=src python3 suite/run_suite.py` (2 warmups + 7 measured runs, median wall time, identical checksums verified across all compilers; `gcc 14.2.0`, `rustc 1.85.1 -C strip=symbols`; C and Rust dynamically link `libc`, while STRATA emits static zero-`libc` ELF64; full report in [suite/reports/latest.json](suite/reports/latest.json)). Detected layers: `hash_table` = **`Core 4`**, other 4 = **`Core 3`**.
+Measured on Linux `x86_64` (`Intel Core i5-8265U` AVX2) via `python3 suite/run_suite.py` (2 warmups + 7 measured runs, median wall time, identical checksums verified across all compilers; `gcc 16.2.1`, `rustc 1.100.0 -C strip=symbols`; C and Rust dynamically link `libc`, while STRATA emits static zero-`libc` ELF64; full report in [suite/reports/latest.json](suite/reports/latest.json)). Detected layers: `hash_table` = **`Core 4`**, other 4 = **`Core 3`**.
 
-| Workload | STRATA (`Core 3–4`) | C (`-O0`) | C (`-O2`) | C (`-O3 -march=native`) | Rust (`-O`) | Rust (`opt=3 native`) | Size (STRATA / C `-O2` / Rust) |
+| Workload | STRATA (`Core 3–4`) | C (`-O0`) | C (`-O2`) | C (`-O3 -march=native`) | Rust (`-O`) | Rust (`opt=3 native`) | STRATA Size |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| **`hash_table`** (`Core 4`, open addressing + `Option<i64>`) | **5.43 ms** | 7.73 ms | 5.23 ms | 5.14 ms | 4.20 ms | 4.53 ms | **957 B** / 15.7 KB / 382.5 KB |
-| **`soa_vs_aos`** (`Core 3`, 2M rows, AVX2 `SIMD=2`) | **36.64 ms** | 41.75 ms | 37.07 ms | 34.45 ms | 36.67 ms | 36.03 ms | **1,065 B** / 15.7 KB / 386.5 KB |
-| **`memory_bw`** (`Core 3`, L1/L2/RAM throughput) | **9.01 ms** | 26.36 ms | 7.91 ms | 7.42 ms | 5.74 ms | 5.82 ms | **679 B** / 15.6 KB / 382.5 KB |
-| **`sorting`** (`Core 3`, 200K Heapsort) | **25.70 ms** | 51.15 ms | 15.50 ms | 23.29 ms | 26.47 ms | 26.37 ms | **1,019 B** / 15.6 KB / 386.5 KB |
-| **`matmul`** (`Core 3`, 192×192 tiled 16×16) | **10.80 ms** | 19.61 ms | 6.03 ms | 2.65 ms | 3.90 ms | 23.10 ms | **1,370 B** / 15.7 KB / 386.5 KB |
+| **`soa_vs_aos`** (`Core 3`, 2M rows, AVX2 `SIMD=2`) | **114.33 ms** | 147.67 ms | 120.94 ms | 118.16 ms | 122.07 ms | 119.45 ms | **1,248 B** |
+| **`memory_bw`** (`Core 3`, L1/L2/RAM throughput) | **35.46 ms** | 115.73 ms | 33.43 ms | 30.84 ms | 25.76 ms | 23.73 ms | **1,120 B** |
+| **`matmul`** (`Core 3`, 192×192 tiled 16×16) | **32.25 ms** | 77.87 ms | 25.48 ms | 12.22 ms | 21.30 ms | 79.83 ms | **2,080 B** |
+| **`sorting`** (`Core 3`, 200K Heapsort) | **126.11 ms** | 206.20 ms | 90.87 ms | 119.93 ms | 129.95 ms | 130.21 ms | **1,696 B** |
+| **`hash_table`** (`Core 4`, open addressing + `Option<i64>`) | **35.84 ms** | 35.18 ms | 22.15 ms | 23.14 ms | 23.05 ms | 22.00 ms | **1,696 B** |
 
 All 5 workloads pass `@mutate(100)` mutation testing, unconditional W^X, and bit-for-bit reproducible ELF64 verification.
 
@@ -403,7 +403,7 @@ make test-core-levels
 | **Compatibility Matrix** | Targets (`linux-x86_64`, `windows-x86_64`, `universal-x86_64`, `linux-arm64`, `android-arm64`, `esp32-c3`), features, all **67** stdlib modules, verification honesty & stability | [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md) |
 | **Architecture & Toolchain** | Strict onion (`Core 0..8`, planned `Level 9–10`; native lowering `Core 8 → Core 5 → Core 0`), 18-file compiler map, 12 core binaries (`+strata-core-level`, `strata-c67`, `strata-repl`) + 2 adapters (`strata-lsp`, `strata-mcp`), PE32+ `.rsrc`, `STRACAP`, REPL v4, Golden Rules G1–G9 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) |
 | **Language Tutorial** | 30-chapter step-by-step guide from `hello.core` to `std.net` v2, `.spkg`, `--icon`, seccomp, `std.tensor`, `--vulkan` & REPL v4 | [docs/TUTORIAL.md](docs/TUTORIAL.md) |
-| **Packages & Registry** | Pure-STRATA `.spkg` package manager (`strata-pkg`), SemVer 2.0.0 ranges, transitive resolution, HMAC-SHA256 index signing & cache | [docs/PACKAGES.md](docs/PACKAGES.md) |
+| **Packages & Registry** | Pure-STRATA `.spkg` package manager (`strata-pkg`), SemVer 2.0.0 ranges, transitive resolution, Ed25519 & HMAC-SHA256 index signing & cache | [docs/PACKAGES.md](docs/PACKAGES.md) |
 | **Core 0–7 Levels & Enforcer** | Strict onion diagram, `@core(N)` / `strata.toml` / `--max-core` rules, `E6000`–`E6010` / `E6900`, `strata-core-level`, 43 runnable examples + 6-layer `onion_app` & mutation report (Level 8 is not a `@core` layer: its checks live in `stratac` as `E8020`–`E8024` — see [docs/CORE8.md](docs/CORE8.md)) | [docs/CORE_LEVELS.md](docs/CORE_LEVELS.md) |
 | **Core 6 & Core 7 Prototype** | Two-layer Zero-GC OOP + Perceus ARC/slab/CoW/SSO design and 7-language `W1`–`W6` benchmarks | [docs/CORE6_CORE7.md](docs/CORE6_CORE7.md) |
 | **Core 4 & Core 5 Ergonomics** | Explicit arenas, `scope a { ... }`, nominal handles (`type Name = i64`), `for ... in`, static UFCS, top-level `?` vs Python/Java/Rust | [docs/CORE4_CORE5.md](docs/CORE4_CORE5.md) |
