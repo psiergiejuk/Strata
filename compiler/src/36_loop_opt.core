@@ -56,6 +56,29 @@ fn emit_sib_tbl_store_reg(rg: i64, op_t: i64) {
     }
 }
 
+fn emit_sib_tbl_store_reg_w(rg: i64, op_t: i64, ew: i64) {
+    if ew == 8 { emit_sib_tbl_store_reg(rg, op_t); return }
+    if ew == 4 {
+        if rg == 3 {
+            if op_t == 6 { emit_hex("890499") } else if op_t == 32 { emit_hex("010499") } else { emit_hex("290499") }
+            return
+        }
+        sib4 = 0x81 | ((rg - 8) << 3)
+        emit_u8(0x42)
+        if op_t == 6 { emit_u8(0x89) } else if op_t == 32 { emit_u8(0x01) } else { emit_u8(0x29) }
+        emit_u8(0x04); emit_u8(sib4)
+        return
+    }
+    if rg == 3 {
+        if op_t == 6 { emit_hex("880419") } else if op_t == 32 { emit_hex("000419") } else { emit_hex("280419") }
+        return
+    }
+    sib1 = 0x01 | ((rg - 8) << 3)
+    emit_u8(0x42)
+    if op_t == 6 { emit_u8(0x88) } else if op_t == 32 { emit_u8(0x00) } else { emit_u8(0x28) }
+    emit_u8(0x04); emit_u8(sib1)
+}
+
 fn emit_sib_tbl_store_rdx(op_t: i64) {
     if op_t == 32 {
         emit_hex("480104D1")
@@ -146,21 +169,26 @@ fn emit_tbl_col_store_stmt(tid: i64, cidx: i64, idx: i64) {
     coff = find_col_off(tid, tok.start[cidx], tok.length[cidx])
     ew_s = find_col_elem(tid, tok.start[cidx], tok.length[cidx])
     g_tok_i = cidx + 2
-    if ew_s == 8 {
-        trg = idx_reg_fast(g_tok_i)
-        if is_prom_reg(trg) == 1 {
-            g_tok_i += 2
-            op_t = peek_kind()
-            if op_t >= 32 and op_t <= 34 { adv() } else { eat(6) }
-            parse_expr()
-            emit_load_tbl_col_ptr(tid, coff, 1)
-            emit_sib_tbl_store_reg(trg, op_t)
-            return
+    trg = idx_reg_fast(g_tok_i)
+    if is_prom_reg(trg) == 1 {
+        g_tok_i += 2
+        op_t = peek_kind()
+        if op_t >= 32 and op_t <= 34 { adv() } else { eat(6) }
+        if ew_s != 8 {
+            if op_t == 34 {
+                diag_err(idx, "E8036", "compound `*=` on a narrow table column is not supported: read the cell, compute, assign")
+                parse_expr()
+                return
+            }
+            narrow_store_warn(ew_s)
         }
+        parse_expr()
+        emit_load_tbl_col_ptr(tid, coff, 1)
+        emit_sib_tbl_store_reg_w(trg, op_t, ew_s)
+        return
     }
     parse_expr()
     emit_bounds_check(tbls.rows[tid])
-    if ew_s == 4 { emit_hex("48C1E002") }
     emit_u8(0x50)
     eat(31)
     op_t = peek_kind()
@@ -173,16 +201,15 @@ fn emit_tbl_col_store_stmt(tid: i64, cidx: i64, idx: i64) {
         emit_sib_tbl_store_rdx(op_t)
         return
     }
-    emit_hex("4801D1")
     if ew_s == 1 {
-        if op_t == 6 { emit_hex("8801") }
-        else if op_t == 32 { emit_hex("0001") }
-        else if op_t == 33 { emit_hex("2801") }
+        if op_t == 6 { emit_hex("880411") }
+        else if op_t == 32 { emit_hex("000411") }
+        else if op_t == 33 { emit_hex("280411") }
         else { diag_err(idx, "E8036", "compound `*=` on a `u8` table column is not supported: read the cell, compute, assign (`t.c[i] = t.c[i] * k`)") }
     } else {
-        if op_t == 6 { emit_hex("8901") }
-        else if op_t == 32 { emit_hex("0101") }
-        else if op_t == 33 { emit_hex("2901") }
+        if op_t == 6 { emit_hex("890491") }
+        else if op_t == 32 { emit_hex("010491") }
+        else if op_t == 33 { emit_hex("290491") }
         else { diag_err(idx, "E8036", "compound `*=` on a `u32` table column is not supported: read the cell, compute, assign (`t.c[i] = t.c[i] * k`)") }
     }
 }
@@ -307,7 +334,57 @@ fn try_reg_incdec_assign(s: i64, l: i64, rhs_idx: i64, rg: i64) -> i64 {
     return 0
 }
 
-# --- 4: Fuzja cmp + jcc dla if / loop ---
+# --- 4: Fuzja cmp + jcc dla if / loop (z obsługą łańcuchów `and` / `or`) ---
+
+fn cj_push(pos: i64) {
+    lim_need("cj_stk", g_cj_top, 256)
+    cj_stk.pos[g_cj_top] = pos
+    g_cj_top += 1
+}
+
+fn patch_jfalse_from(base: i64, target: i64) {
+    for k in base..g_cj_top {
+        patch_rel32(cj_stk.pos[k], target)
+    }
+    g_cj_top = base
+}
+
+fn _is_cond_sep(tidx: i64) -> i64 {
+    k = tok.kind[tidx]
+    if k == 13 or k == 11 or k == 12 { return 1 }
+    if k == 1 {
+        if tok_is(tok.start[tidx], tok.length[tidx], "and") == 1 { return 1 }
+        if tok_is(tok.start[tidx], tok.length[tidx], "or") == 1 { return 1 }
+    }
+    return 0
+}
+
+# 0 = fallback parse_cond(), 1 = czysty łańcuch `and` / 1 człon, 2 = czysty łańcuch `or`
+fn scan_cond_shape(start_tok: i64) -> i64 {
+    k = start_tok
+    pd = 0
+    has_and = 0
+    or_cnt = 0
+    loop k < g_tok_cnt {
+        tk = tok.kind[k]
+        if tk == 12 { return 0 }
+        if pd == 0 and (tk == 13 or tk == 11) { break }
+        if tk == 4 or tk == 30 { pd += 1 }
+        else if tk == 5 or tk == 31 { pd -= 1 }
+        else if pd == 0 and tk == 1 {
+            ts = tok.start[k]; tl = tok.length[k]
+            if tok_is(ts, tl, "and") == 1 { has_and = 1 }
+            else if tok_is(ts, tl, "or") == 1 { or_cnt += 1 }
+            else if tok_is(ts, tl, "not") == 1 or tok_is(ts, tl, "if") == 1 or tok_is(ts, tl, "when") == 1 { return 0 }
+        }
+        k += 1
+    }
+    if pd != 0 { return 0 }
+    if has_and == 1 and or_cnt > 0 { return 0 }
+    if or_cnt >= 64 { return 0 }
+    if or_cnt > 0 { return 2 }
+    return 1
+}
 
 fn inv_jcc_for_cmp(k: i64) -> i64 {
     if k == 18 { return 0x85 }
@@ -326,13 +403,13 @@ fn scan_simple_cmp(start_tok: i64) -> i64 {
     loop k < g_tok_cnt {
         tk = tok.kind[k]
         if tk == 12 { return -1 }
-        if pd == 0 and (tk == 13 or tk == 11) { break }
+        if pd == 0 and _is_cond_sep(k) == 1 { break }
         if tk == 4 or tk == 30 { pd += 1 }
         else if tk == 5 or tk == 31 { pd -= 1 }
         else if tk == 3 or tk == 40 or tk == 37 { return -1 }
         else if tk == 1 {
             ts = tok.start[k]; tl = tok.length[k]
-            if tok_is(ts, tl, "and") == 1 or tok_is(ts, tl, "or") == 1 or tok_is(ts, tl, "not") == 1 or tok_is(ts, tl, "if") == 1 or tok_is(ts, tl, "when") == 1 {
+            if tok_is(ts, tl, "not") == 1 or tok_is(ts, tl, "if") == 1 or tok_is(ts, tl, "when") == 1 {
                 return -1
             }
             if k + 1 < g_tok_cnt and tok.kind[k + 1] == 4 { return -1 }
@@ -358,18 +435,19 @@ fn tok_reg_id(tidx: i64) -> i64 {
     return 0
 }
 
-fn parse_cond_jfalse() -> i64 {
+fn parse_cond_clause_jcc(want_true: i64) -> i64 {
     cpos = scan_simple_cmp(g_tok_i)
     if cpos < 0 {
-        parse_cond()
+        parse_cmp()
         emit_hex("4883F800")
+        if want_true == 1 { return emit_jcc(0x85) }
         return emit_jcc(0x84)
     }
     jcc_inv = inv_jcc_for_cmp(tok.kind[cpos])
-    # Fast path: rL <op> rR  lub  rL <op> imm32
+    if want_true == 1 { jcc_inv = jcc_inv ^ 1 }
+    # Fast path: rL <op> rR  |  rL <op> imm8/32  |  rL <op> [rbp + disp32]
     if cpos == g_tok_i + 1 {
-        end_k = tok.kind[cpos + 2]
-        if end_k == 13 or end_k == 11 {
+        if _is_cond_sep(cpos + 2) == 1 {
             rL = tok_reg_id(g_tok_i)
             if is_prom_reg(rL) == 1 {
                 rR = tok_reg_id(cpos + 1)
@@ -382,21 +460,29 @@ fn parse_cond_jfalse() -> i64 {
                     g_tok_i = cpos + 2
                     return emit_jcc(jcc_inv)
                 }
-                has_imm = 0
-                iv = 0
-                if tok.kind[cpos + 1] == 2 {
-                    iv = tok.ival[cpos + 1]; has_imm = 1
-                } else if tok.kind[cpos + 1] == 1 {
-                    cid = find_const_idx(tok.start[cpos + 1], tok.length[cpos + 1])
-                    if cid >= 0 { iv = consts.val[cid]; has_imm = 1 }
-                }
-                if has_imm == 1 and iv >= -2147483648 and iv <= 2147483647 {
-                    # cmp rL, imm32
+                if _single_tok_imm(cpos + 1) == 1 {
+                    iv = _single_tok_imm_val(cpos + 1)
                     rex_i = 0x48
                     if rL >= 8 { rex_i = 0x49 }
-                    emit_u8(rex_i); emit_u8(0x81); emit_u8(0xF8 | (rL & 7)); emit_u32(iv)
-                    g_tok_i = cpos + 2
-                    return emit_jcc(jcc_inv)
+                    if iv >= -128 and iv <= 127 {
+                        emit_u8(rex_i); emit_u8(0x83); emit_u8(0xF8 | (rL & 7)); emit_u8(iv & 255)
+                        g_tok_i = cpos + 2
+                        return emit_jcc(jcc_inv)
+                    }
+                    if iv >= -2147483648 and iv <= 2147483647 {
+                        emit_u8(rex_i); emit_u8(0x81); emit_u8(0xF8 | (rL & 7)); emit_u32(iv)
+                        g_tok_i = cpos + 2
+                        return emit_jcc(jcc_inv)
+                    }
+                } else if tok.kind[cpos + 1] == 1 {
+                    rs = tok.start[cpos + 1]; rl = tok.length[cpos + 1]
+                    sl_r = find_var_slot(rs, rl)
+                    if sl_r > 0 and find_svar_idx(rs, rl) < 0 {
+                        disp_r = 0 - sl_r * 8
+                        if rL == 3 { emit_hu32("483B9D", disp_r) } else { emit_for_reg_cmp_mem(rL, disp_r) }
+                        g_tok_i = cpos + 2
+                        return emit_jcc(jcc_inv)
+                    }
                 }
             }
         }
@@ -409,6 +495,52 @@ fn parse_cond_jfalse() -> i64 {
     emit_rcx_pop_rax()
     emit_hex("4839C8")
     return emit_jcc(jcc_inv)
+}
+
+fn parse_cond_jfalse_push() {
+    sh = scan_cond_shape(g_tok_i)
+    if sh == 0 {
+        parse_cond()
+        emit_hex("4883F800")
+        cj_push(emit_jcc(0x84))
+        return
+    }
+    if sh == 1 {
+        loop 1 == 1 {
+            cj_push(parse_cond_clause_jcc(0))
+            if peek_kind() == 1 and tok_is(tok.start[g_tok_i], tok.length[g_tok_i], "and") == 1 {
+                adv()
+                continue
+            }
+            break
+        }
+        return
+    }
+    or_n = 0
+    loop 1 == 1 {
+        p_try = g_tok_i
+        pd = 0
+        has_more = 0
+        loop p_try < g_tok_cnt {
+            tk = tok.kind[p_try]
+            if tk == 12 { break }
+            if pd == 0 and (tk == 13 or tk == 11) { break }
+            if tk == 4 or tk == 30 { pd += 1 }
+            else if tk == 5 or tk == 31 { pd -= 1 }
+            else if pd == 0 and tk == 1 and tok_is(tok.start[p_try], tok.length[p_try], "or") == 1 { has_more = 1; break }
+            p_try += 1
+        }
+        if has_more == 1 {
+            cj_or.pos[or_n] = parse_cond_clause_jcc(1)
+            or_n += 1
+            adv()
+            continue
+        }
+        cj_push(parse_cond_clause_jcc(0))
+        break
+    }
+    for oi in 0..or_n { patch_rel32(cj_or.pos[oi], g_code_len) }
+    g_push_pos = -1
 }
 
 # --- 5: Promocja gorących zmiennych lokalnych i64 do r12..r15 w loop / for ---
@@ -457,6 +589,7 @@ fn loop_reg_enter(start_tok: i64) -> i64 {
     for s0 in 1..(nloc + 1) {
         lreg_cnt.score[s0] = 0
         lreg_cnt.bad[s0] = 0
+        lreg_cnt.written[s0] = 0
     }
     # Zlicz wystąpienia zmiennych z [start_tok, end_tok)
     i = start_tok
@@ -491,10 +624,15 @@ fn loop_reg_enter(start_tok: i64) -> i64 {
                             if rk == 1 and tok.kind[i + 3] == 29 {
                                 if tok_is(tok.start[i + 2], tok.length[i + 2], "os") == 1 { lreg_cnt.bad[sl] = 1 }
                             }
+                            lreg_cnt.written[sl] = 1
                             lreg_cnt.score[sl] = lreg_cnt.score[sl] + 2
                         } else if nxt_k >= 32 and nxt_k <= 34 {
+                            lreg_cnt.written[sl] = 1
                             lreg_cnt.score[sl] = lreg_cnt.score[sl] + 3
                         } else {
+                            if (nxt_k == 15 and i + 3 < end_tok and tok.kind[i + 3] == 6) or (prev_k == 4 and nxt_k == 5 and i >= 2 and tok.kind[i - 2] == 1) {
+                                lreg_cnt.written[sl] = 1
+                            }
                             lreg_cnt.score[sl] = lreg_cnt.score[sl] + 1
                         }
                     }
@@ -526,31 +664,35 @@ fn loop_reg_enter(start_tok: i64) -> i64 {
             g_rbx_used = 1
         }
         vi = g_var_base + best_sl - 1
-        emit_for_reg_push(rg)
+        emit_for_reg_push1(rg)
         emit_for_reg_load_mem(rg, 0 - best_sl * 8)
         vars.reg[vi] = rg
         lreg_stk.v_idx[g_lreg_top] = vi
         lreg_stk.slot[g_lreg_top] = best_sl
         lreg_stk.rg[g_lreg_top] = rg
+        lreg_stk.written[g_lreg_top] = lreg_cnt.written[best_sl]
         g_lreg_top += 1
         if g_for_reg_dep + g_rbx_used > g_fn_for_reg_max {
             g_fn_for_reg_max = g_for_reg_dep + g_rbx_used
         }
         promoted += 1
     }
+    if (promoted & 1) == 1 { emit_hex("4883EC08") }
     return promoted
 }
 
 fn loop_reg_exit(n: i64) {
+    if (n & 1) == 1 { emit_hex("4883C408") }
     k = 0
     loop k < n and g_lreg_top > 0 {
         g_lreg_top -= 1
         vi = lreg_stk.v_idx[g_lreg_top]
         sl = lreg_stk.slot[g_lreg_top]
         rg = lreg_stk.rg[g_lreg_top]
+        wr = lreg_stk.written[g_lreg_top]
         vars.reg[vi] = 0
-        emit_for_reg_store_mem(0 - sl * 8, rg)
-        emit_for_reg_pop(rg)
+        if wr == 1 { emit_for_reg_store_mem(0 - sl * 8, rg) }
+        emit_for_reg_pop1(rg)
         if rg == 3 { g_rbx_used = 0 } else { g_for_reg_dep -= 1 }
         k += 1
     }
@@ -607,6 +749,25 @@ fn try_peep_binop(op: i64) -> i64 {
                     g_code_len = p
                     emit_hex("48994881E2"); emit_u32(iv - 1)
                     emit_hex("4801D048C1F8"); emit_u8(sh)
+                    g_push_pos = -1
+                    return 1
+                }
+            }
+        } else if op == 38 {
+            if iv == 1 { g_code_len = p; emit_hex("31C0"); g_push_pos = -1; return 1 }
+            if iv > 1 and iv <= 1073741824 {
+                sh = _pow2_shift(iv)
+                if sh > 0 and sh <= 30 {
+                    g_code_len = p
+                    # cqo; shr rdx, (64-sh); add rax, rdx; and rax, (iv-1); sub rax, rdx
+                    emit_hex("489948C1EA"); emit_u8(64 - sh)
+                    emit_hex("4801D0")
+                    if iv <= 128 {
+                        emit_hex("4883E0"); emit_u8(iv - 1)
+                    } else {
+                        emit_hex("4825"); emit_u32(iv - 1)
+                    }
+                    emit_hex("4829D0")
                     g_push_pos = -1
                     return 1
                 }
@@ -689,7 +850,7 @@ fn try_peep_binop(op: i64) -> i64 {
         if g_reloc_cnt > 0 and relocs.code_off[g_reloc_cnt - 1] == p + 4 {
             rex = code[p + 8]
             sib = code[p + 11]
-            if (rex == 0x4A or rex == 0x48) and code[p + 9] == 0x8B and code[p + 10] == 0x04 and (sib & 0xC7) == 0xC1 {
+            if (rex == 0x4A or (rex == 0x48 and sib == 0xD9)) and code[p + 9] == 0x8B and code[p + 10] == 0x04 and (sib & 0xC7) == 0xC1 {
                 if op == 7 or op == 8 or op == 9 or op == 24 or op == 25 or op == 26 {
                     for k in 0..7 { code[p + k] = code[p + 1 + k] }
                     relocs.code_off[g_reloc_cnt - 1] = p + 3
@@ -723,8 +884,16 @@ fn try_peep_rcx_pop() -> i64 {
         return 1
     }
     if g_reloc_cnt > 0 and relocs.code_off[g_reloc_cnt - 1] == p + 4 and code[p + 1] == 0x48 and code[p + 2] == 0x8D and code[p + 3] == 0x0D {
+        if g_code_len == p + 11 and code[p + 8] == 0x8B and code[p + 9] == 0x04 and code[p + 10] == 0x99 {
+            for k in 0..10 { code[p + k] = code[p + 1 + k] }
+            code[p + 8] = 0x0C
+            relocs.code_off[g_reloc_cnt - 1] = p + 3
+            g_code_len = p + 10
+            g_push_pos = -1
+            return 1
+        }
         if g_code_len == p + 12 {
-            if ((code[p + 8] == 0x4A or code[p + 8] == 0x48) and code[p + 9] == 0x8B and code[p + 10] == 0x04) or (code[p + 8] == 0x0F and code[p + 9] == 0xB6 and code[p + 10] == 0x04) {
+            if ((code[p + 8] == 0x4A or code[p + 8] == 0x48 or code[p + 8] == 0x42) and code[p + 9] == 0x8B and code[p + 10] == 0x04) or (code[p + 8] == 0x0F and code[p + 9] == 0xB6 and code[p + 10] == 0x04) {
                 for k in 0..11 { code[p + k] = code[p + 1 + k] }
                 code[p + 9] = 0x0C
                 relocs.code_off[g_reloc_cnt - 1] = p + 3

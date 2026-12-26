@@ -381,7 +381,11 @@ What that means in practice:
   `loop i < 2000 { buf t[64]; ... }` does not leak (799 920 KB → 4 KB of resident memory).
 - **Both are zero-filled** at the declaration point, like a fresh `mmap`.
 - **`buf` above 262144 B inside a function is rejected (E8037)** — a frame that large cannot be
-  trusted on a normal stack. Use a global `buf` or a `table` for the big ones.
+  trusted on a normal stack. Use a global `buf` or a `table` for the big ones. Since `v0.9.30` the
+  error goes through the regular diagnostic path, so it carries `file:line:col`, the code `E8037`,
+  a caret on the **buffer name** and a hint — and in machine mode it lands in the JSON `error` field
+  instead of being printed as loose text (before: `error: local buffer of 300000 B ...` with no
+  location, no code, and `{"code":"E1000","error":"compile error"}` in `--json`).
 - `--stack-budget` counts the frame bytes (`fns.frame_bytes`), so a deep call chain with big
   local buffers shows up there.
 - Local `buf` is still **not** visible at top level (`E2003`); top-level `buf` is a global.
@@ -476,6 +480,15 @@ Do **not** expect or generate:
 
 **`stratac` direct flags (before `<input.core> [output_bin]`):**
 `--check`, `--test`, `--bench`, `--xray`, `--ir`, `--layer <L>`, `-g`, `--windows`, `--arm64`, `--android`, `--rv32`, `--target linux-x86_64|windows-x86_64|linux-arm64|android-arm64|esp32-c3`, `--icon <file.ico>` / `--icon=<file.ico>`, `--json`, `--protect`, `--emit-seccomp`, `--stack-budget <N|Nk|Nm>` / `--stack-budget=<N|Nk|Nm>` (obie formy działają od `v0.9.27`; forma z `=` była wcześniej cicho ignorowana), `--vulkan` / `--link-dl`, `--coverage`, `--cov-out <p>`, `--tag <T>`, `--exclude-tag <T>`, `--filter <S>`, `--warn-unused`, `-I <dir>`, `--dep name=dir`, `--log-path=`, `--log-level=`, `--log-cmd=`, `--log-size=`, `--log-format=`.
+
+> **Machine mode (`--json`) contract (`v0.9.30`):** with `--json` (and `--ir`, which implies it) the
+> compiler writes **only JSON on stdout and nothing on stderr** — every diagnostic, warning and hint
+> travels inside the JSON. Three paths used to bypass this (`narrow_store_warn`, `emit_frame_buf`,
+> `_an_warn_global_write`); `scripts/test.sh` group `[35/36]` now asserts an empty stderr for all of
+> them, so a new loose `file_write(2, ...)` in a warning path fails the build instead of quietly
+> polluting a harness. Known remaining exceptions (hard aborts that still print text and `exit(2)`
+> without JSON): target rejects `linux-arm64`/`esp32-c3` and the compiler-limit abort
+> (`table ... is full`) — tracked, not forgotten.
 
 Structured diagnostics (`compiler/src/31_diag.core`): error codes `E1001` (syntax / unclosed delimiters), `E2001`–`E2006` (symbols, arity, types, imports), and `E2008` (scope nesting), with Levenshtein `"did you mean"` hints and JSON output (`code`, `file`, `line`, `col`, `error`, `snippet`, `hint`). See [TOOLS_REFERENCE.md](TOOLS_REFERENCE.md).
 

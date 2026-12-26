@@ -1,5 +1,56 @@
 # Changelog
 
+## v0.9.30 (nieopublikowane) — tryb maszynowy naprawdę cichy + E8037 z lokalizacją
+
+Runda „A3" z planu: ostrzeżenia i błędy, które omijały `diag_*` i pisały wprost na `fd 2`.
+
+### 1. Trzy ścieżki łamały kontrakt `--json`
+
+Zmierzone przed zmianą (`build/stratac` z `cc4825e`): w trybie `--json` na stderr lądowało
+**125 B**, **105 B** i **97 B** tekstu, których tam być nie powinno — bo każdy inny komunikat
+jest w tym trybie wyciszany, a dane idą do JSON-a na stdout.
+
+| ścieżka | co pisała na stderr | po zmianie |
+| --- | --- | --- |
+| `narrow_store_warn` (`32_decls.core`) | `warning: value 1000 does not fit a u8 column…` | cisza; ostrzeżenie zostaje w trybie tekstowym |
+| `_an_warn_global_write` (`75_analysis.core`) | `warning: [thread-race heuristic] …` | cisza |
+| `emit_frame_buf` (`10_emit_helpers.core`) | `error: local buffer of 300000 B …` | cisza; pełny błąd w JSON (`E8037`) |
+
+### 2. `E8037` przestał być komunikatem „znikąd"
+
+Dokumentacja (`LANGUAGE_REFERENCE` §12) od dawna obiecywała `E8037` dla lokalnego `buf` > 262144 B,
+ale kompilator drukował **goły tekst**: bez `plik:linia`, bez kodu, bez `hint`, a w `--json`
+dostawałeś `{"code": "E1000", "error": "compile error"}`. Teraz:
+
+```
+json_fbuf.core:2:9: error: local buffer of 300000 B does not fit a stack frame (max 262144 B) [E8037]
+      buf b[300000]
+          ^
+  hint: use a global `buf` or `table`, or split the function
+```
+
+Kursor stoi na **nazwie bufora** (wyszukanie tokenu o tym samym `start` co wpis w `bufs[]`), a JSON
+niesie `"code": "E8037"` razem z treścią.
+
+### 3. Bramka, nie tylko poprawka
+
+Nowa grupa `scripts/test.sh` `[35/36]` sprawdza **kontrakt trybu maszynowego** na trzech
+przypadkach: `--json` i `--ir` muszą mieć **pusty stderr** (i niepusty, poprawny JSON), tryb
+tekstowy musi nadal ostrzegać (`k=232` — zapis bez zmian), a `E8037` musi mieć lokalizację, kod
+i `hint`. Dzięki temu kolejne luźne `file_write(2, …)` w ścieżce ostrzeżeń wywalą build, zamiast
+cicho psuć strumień.
+
+### 4. Co zostaje (świadomie, nie po cichu)
+
+Audyt `file_write(2, …)` bez guardu `g_emit_suef` znalazł jeszcze **twarde aborty**, które w
+`--json` kończą się tekstem na stderr i **brakiem JSON-a na stdout** (`exit 2`): odrzucenia
+`linux-arm64` i `esp32-c3` (`a64_fail`, `rv_err`) oraz abort limitu kompilatora (`lim_fail`,
+`table ... is full`). To nie ostrzeżenia, więc wymagają decyzji o kodach błędów (E9xxx?) — pozycja
+na następną rundę, opisana w `LANGUAGE_REFERENCE` §15 i w notatkach.
+
+Bramki: GOLDEN **9/9**, `test.sh` **36/36**, `strata test --all` **384/384** (3 skipped);
+`build/stratac` 618 816 B (zapas do G7: 51 KB).
+
 ## v0.9.29 (nieopublikowane) — ratchety rozmiaru z realnym zapasem: szybszy kod > mniejsza binarka
 
 Runda **nie zmienia kompilatora** — zmienia politykę bramek, bo main był czerwony i dusił
