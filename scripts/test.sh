@@ -2747,7 +2747,7 @@ SA_HEAD="$(printf '%s\n' "$GOLDEN_OUT" | grep -oE 'zapas [0-9]+K' | head -1 | gr
 [ "$(grep -oE 'G7_STRATAC_KB=[0-9]+' "$ROOT/scripts/check_golden.sh" | head -1)" = "G7_STRATAC_KB=656" ]
 [ "$(grep -oE 'G7_STRATAC_KB=[0-9]+' "$ROOT/scripts/test.sh" | head -1)" = "G7_STRATAC_KB=656" ]
 
-echo "[35/36] v0.9.30: tryb maszynowy (--json/--ir) jest cichy na stderr"
+echo "[35/37] v0.9.30: tryb maszynowy (--json/--ir) jest cichy na stderr"
 # Bramka pilnuje kontraktu: w trybie maszynowym JEDYNYM wyjściem jest JSON na stdout. Wcześniej
 # trzy ścieżki pisały wprost na fd 2 (omijając `diag_*` z guardem `g_emit_suef`):
 #   - ostrzeżenie o zawężeniu stałej do kolumny `u8` (`narrow_store_warn`),
@@ -2810,7 +2810,97 @@ EOF
 "$STRATAC" "$TMP/json_gwrite.core" "$TMP/json_gwrite2.bin" 2>"$TMP/json_gwrite.txt"
 grep -q 'thread-race heuristic' "$TMP/json_gwrite.txt"
 
-echo "[36/36] Golden Rules gate (scripts/check_golden.sh)"
+echo "[36/37] v0.9.31: struktury zwracane z funkcji (sret) bez SIGSEGV"
+# Do v0.9.30 `fn make() -> Vec2` kompilowało się, ale `p = make()` nie rejestrowało `p` w `svars`,
+# a kalierz nie wysyłał ukrytego wskaźnika (sret) — `p.x` dawało E2003, a użycie `p` jako wartości
+# kończyło się SIGSEGV (callee pisał pod adres ze śmieci).
+cat > "$TMP/sret.core" <<'EOF'
+struct Vec2 { x: i64  y: i64 }
+struct V3 { x: i64  y: i64  z: i64 }
+fn make(a: i64, b: i64) -> Vec2 { return Vec2(a, b) }
+fn triple(a: i64) -> V3 { return V3(a, a + 1, a + 2) }
+fn Vec2.sum(self: Vec2) -> i64 = self.x + self.y
+p = make(3, 4)
+print("p={p.x},{p.y} s={p.sum()}")
+p = make(10, 20)
+print("p2={p.x},{p.y}")
+v = triple(5)
+print("v={v.x},{v.y},{v.z}")
+exit(0)
+EOF
+[ "$("$STRATA" run "$TMP/sret.core")" = "p=3,4 s=7
+p2=10,20
+v=5,6,7" ]
+# użycie zwrotki bez zmiennej: czytelny błąd, nie ciche złe kodowanie
+cat > "$TMP/sret_inline.core" <<'EOF'
+struct Vec2 { x: i64  y: i64 }
+fn make() -> Vec2 { return Vec2(3, 4) }
+print("v={make().x}")
+exit(0)
+EOF
+set +e
+"$STRATAC" "$TMP/sret_inline.core" "$TMP/sret_inline.bin" 2>"$TMP/sret_inline.err"
+SRET_RC=$?
+set -e
+[ "$SRET_RC" -ne 0 ]
+grep -q 'struct-returning call used as a value' "$TMP/sret_inline.err"
+grep -q 'E8025' "$TMP/sret_inline.err"
+# parametr struktury nadal odrzucany jawnie (to inna, nieobsługiwana połowa by-value)
+cat > "$TMP/sret_param.core" <<'EOF'
+struct Vec2 { x: i64  y: i64 }
+fn sum2(v: Vec2) -> i64 { return v.x + v.y }
+p = Vec2(3, 4)
+print("a={sum2(p)}")
+exit(0)
+EOF
+set +e
+"$STRATAC" "$TMP/sret_param.core" "$TMP/sret_param.bin" 2>"$TMP/sret_param.err"
+set -e
+grep -q 'struct-by-value parameters are not supported' "$TMP/sret_param.err"
+
+echo "[37/38] v0.9.32: agregaty ze stałą po prawej + t.avg()"
+# Dokumentacja od dawna obiecywała `tbl.count(col op rhs)` i `tbl.filter(col op rhs).sum(col2)`
+# oraz `tbl.avg(col)`, ale parser czytał wyłącznie kolumnę po prawej (stała -> E2003
+# „unknown table column '5'"), a `avg` nie miało żadnej implementacji (E2003 'avg').
+cat > "$TMP/agg.core" <<'EOF'
+table t[8] {
+    a: i64
+    b: i64
+}
+t.a[0] = 2
+t.b[0] = 10
+t.a[1] = 9
+t.b[1] = 20
+t.a[2] = 7
+t.b[2] = 30
+t.a[3] = -4
+t.b[3] = 40
+print("sum={t.sum(a)} avg={t.avg(b)}")
+print("cnt={t.count(b > 25)} eq={t.count(a == 7)} ne={t.count(a != 2)}")
+print("lt={t.count(a < 3)} le={t.count(a <= -4)} ge={t.count(a >= 7)}")
+print("filt={t.filter(b > 25).sum(a)} filt2={t.filter(a == 7).sum(b)}")
+exit(0)
+EOF
+[ "$("$STRATA" run "$TMP/agg.core")" = "sum=14 avg=12
+cnt=2 eq=1 ne=7
+lt=6 le=1 ge=2
+filt=3 filt2=30" ]
+# kolumna-kolumna musi działać jak dotąd (regresja)
+cat > "$TMP/agg_col.core" <<'EOF'
+table t[4] {
+    a: i64
+    b: i64
+}
+t.a[0] = 2
+t.b[0] = 10
+t.a[1] = 9
+t.b[1] = 3
+print("cnt={t.count(b > a)} sum={t.filter(b > a).sum(b)}")
+exit(0)
+EOF
+[ "$("$STRATA" run "$TMP/agg_col.core")" = "cnt=1 sum=10" ]
+
+echo "[38/38] Golden Rules gate (scripts/check_golden.sh)"
 "$ROOT/scripts/check_golden.sh"
 
-echo "PASS: all 36 zero-Python native test groups succeeded!"
+echo "PASS: all 38 zero-Python native test groups succeeded!"

@@ -766,6 +766,11 @@ fn emit_call(name_start: i64, name_len: i64) {
     g_req_mod = 0
     call_fid = find_fn_idx_exact(saved_req_mod, name_start, name_len)
     open_tok = g_tok_i
+    # v0.9.31 (struct-by-value): miejsce docelowe dla wywołania zwracającego strukturę przejmujemy
+    # na wejściu i od razu zerujemy global — inaczej struktura-zwrotka użyta *w argumencie*
+    # innego wywołania po cichu pisałaby do slotów zmiennej zewnętrznej.
+    dst_ret = g_ret_sid_dst_slot
+    g_ret_sid_dst_slot = 0
     adv()
     nargs = 0
     l_idx = 0
@@ -783,8 +788,8 @@ fn emit_call(name_start: i64, name_len: i64) {
                     # lea rax, [rip + ro_start]; push rax; mov rax, blen; push rax
                     emit_hex("488D05")
                     add_ro_reloc(ro_start)
-                    emit_hex("5048B8")
-                    emit_u64(blen)
+                    emit_u8(0x50)
+                    emit_mov_rax_imm(blen)
                     emit_u8(0x50)
                     nargs += 2
                 }
@@ -809,8 +814,8 @@ fn emit_call(name_start: i64, name_len: i64) {
                             g_tok_i = aidx + 1
                             emit_hex("488D05")
                             add_ro_reloc(const_arrs.ro_off[ca_arg])
-                            emit_hex("5048B8")
-                            emit_u64(const_arrs.size[ca_arg])
+                            emit_u8(0x50)
+                            emit_mov_rax_imm(const_arrs.size[ca_arg])
                             emit_u8(0x50)
                             nargs += 2
                         } else if find_buf_idx(tok.start[aidx], tok.length[aidx]) >= 0 {
@@ -821,8 +826,8 @@ fn emit_call(name_start: i64, name_len: i64) {
                             is_sl = 1
                             g_tok_i = aidx + 1
                             emit_load_buf_ptr_rax(b_arg)
-                            emit_hex("5048B8")
-                            emit_u64(bufs.size[b_arg])
+                            emit_u8(0x50)
+                            emit_mov_rax_imm(bufs.size[b_arg])
                             emit_u8(0x50)
                             nargs += 2
                         }
@@ -957,6 +962,20 @@ fn emit_call(name_start: i64, name_len: i64) {
                 break
             }
             ci -= 1
+        }
+    }
+    # v0.9.31: wywołanie funkcji zwracającej strukturę dostaje ukryty argument (sret) — adres
+    # slotów docelowych, pushowany **ostatni**, bo callee czyta go z `[rbp+16]`
+    # (patrz prolog `parse_fn`: `arg_shift = 8`). Do v0.9.30 kalierz nie wysyłał niczego:
+    # `p = make()` nie rejestrowało `p` w `svars`, a callee pisał pod śmieciowy adres.
+    if call_fid >= 0 and fns.ret_sid_p1[call_fid] > 0 {
+        if dst_ret <= 0 {
+            diag_err(open_tok, "E8025", "struct-returning call used as a value: assign it to a struct variable first (`p = f()`)")
+        } else {
+            emit_hex("488D85")
+            emit_u32(0 - dst_ret * 8)
+            emit_u8(0x50)
+            nargs += 1
         }
     }
     emit_u8(0xE8)
@@ -1176,8 +1195,7 @@ fn parse_primary() -> i64 {
     if k == 2 {
         val = tok.ival[idx]
         g_tok_i = idx + 1
-        emit_hex("48B8")
-        emit_u64(val)
+        emit_mov_rax_imm(val)
         g_expr_is_f64 = 0
         return 0
     }
@@ -1765,8 +1783,7 @@ fn parse_primary() -> i64 {
             b_idx = find_buf_idx(ns, nl)
             if b_idx >= 0 and tok.kind[g_tok_i + 1] == 1 and bufs.elem[b_idx] == 8 and tok_is(tok.start[g_tok_i + 1], tok.length[g_tok_i + 1], "len") == 1 {
                 g_tok_i += 2
-                emit_hex("48B8")
-                emit_u64(bufs.count[b_idx])
+                emit_mov_rax_imm(bufs.count[b_idx])
                 return 0
             }
             if b_idx >= 0 and tok.kind[g_tok_i + 1] == 1 and tok_is(tok.start[g_tok_i + 1], tok.length[g_tok_i + 1], "ptr") == 1 {
@@ -1778,8 +1795,7 @@ fn parse_primary() -> i64 {
             if ca_idx >= 0 and tok.kind[g_tok_i + 1] == 1 {
                 if tok_is(tok.start[g_tok_i + 1], tok.length[g_tok_i + 1], "len") == 1 {
                     g_tok_i += 2
-                    emit_hex("48B8")
-                    emit_u64(const_arrs.size[ca_idx])
+                    emit_mov_rax_imm(const_arrs.size[ca_idx])
                     return 0
                 }
                 if tok_is(tok.start[g_tok_i + 1], tok.length[g_tok_i + 1], "ptr") == 1 {
@@ -1797,8 +1813,7 @@ fn parse_primary() -> i64 {
                 e_found = find_enum_idx(ns, nl, tok.start[v_idx], tok.length[v_idx])
                 if e_found >= 0 {
                     g_tok_i = v_idx + 1
-                    emit_hex("48B8")
-                    emit_u64(enums.val[e_found])
+                    emit_mov_rax_imm(enums.val[e_found])
                     return 0
                 }
             }
@@ -1890,6 +1905,14 @@ fn parse_primary() -> i64 {
             bid = find_buf_idx(ns, nl)
             adv()
             if bid >= 0 {
+                if bufs.in_bss[bid] == 1 {
+                    bc_r = idx_const_fast(g_tok_i, bufs.count[bid])
+                    if bc_r >= 0 {
+                        g_tok_i += 2
+                        emit_bss_const_load(bufs.ro_off[bid] + bc_r * bufs.elem[bid], bufs.elem[bid])
+                        return 0
+                    }
+                }
                 brg = idx_reg_fast(g_tok_i)
                 if is_prom_reg(brg) == 1 {
                     g_tok_i += 2
@@ -1999,8 +2022,7 @@ fn parse_primary() -> i64 {
                 if mid_p > 0 {
                     cid_m = find_const_idx(fs, fl)
                     if cid_m >= 0 {
-                        emit_hex("48B8")
-                        emit_u64(consts.val[cid_m])
+                        emit_mov_rax_imm(consts.val[cid_m])
                         g_tok_i = fidx + 1
                         return 0
                     }
@@ -2033,6 +2055,21 @@ fn parse_primary() -> i64 {
             cs = tok.start[cidx]
             cl = tok.length[cidx]
             # tbl.sum(field)
+            # `t.avg(col)` (v0.9.32): dokumentacja obiecywała avg, ale nie było żadnej
+            # implementacji — `t.avg(a)` kończyło się `E2003 unknown table column 'avg'`.
+            # Dziś: ten sam kernel co `sum`, plus dzielenie całkowite przez liczbę wierszy.
+            is_avg = 0
+            if tok_is(cs, cl, "avg") == 1 and tok.kind[cidx + 1] == 4 {
+                is_avg = 1
+                g_tok_i = cidx + 2
+                f_i = g_tok_i
+                coff = find_col_off(tid, tok.start[f_i], tok.length[f_i])
+                if guard_wide_col(tid, tok.start[f_i], tok.length[f_i], g_tok_i) == 1 { return 0 }
+                g_tok_i = f_i + 1
+                eat(5)
+                emit_avg_sum_kernel(tid, coff)
+                return 0
+            }
             if tok_is(cs, cl, "sum") == 1 and tok.kind[cidx + 1] == 4 {
                 g_tok_i = cidx + 2
                 f_i = g_tok_i
@@ -2144,6 +2181,19 @@ fn parse_primary() -> i64 {
                 c1_off = find_col_off(tid, tok.start[f1], tok.length[f1])
                 opk = tok.kind[f1 + 1]
                 f2 = f1 + 2
+                # `t.count(col op K)` — stała po prawej (v0.9.32). Docs obiecywały `col op rhs`,
+                # a parser czytał wyłącznie kolumnę, więc `t.count(b > 5)` dawało
+                # `E2003 unknown table column '5'`.
+                kn_tok = f2
+                if tok.kind[kn_tok] == 8 { kn_tok += 1 }
+                if tok.kind[kn_tok] == 2 or tok.kind[kn_tok] == 3 {
+                    kv = tok.ival[kn_tok]
+                    if tok.kind[f2] == 8 { kv = 0 - kv }
+                    g_tok_i = kn_tok + 1
+                    eat(5)
+                    emit_tbl_count_const(tid, c1_off, opk, kv)
+                    return 0
+                }
                 c2_off = find_col_off(tid, tok.start[f2], tok.length[f2])
                 g_tok_i = f2 + 1
                 eat(5)
@@ -2269,6 +2319,30 @@ fn parse_primary() -> i64 {
                 c1_off = find_col_off(tid, tok.start[f1], tok.length[f1])
                 opk = tok.kind[f1 + 1]
                 f2 = f1 + 2
+                # `t.filter(col op K).sum(col2)` — stała po prawej (v0.9.32), patrz komentarz
+                # przy `count` wyżej i w `emit_tbl_filter_sum_const`.
+                kn2 = f2
+                if tok.kind[kn2] == 8 { kn2 += 1 }
+                if tok.kind[kn2] == 2 or tok.kind[kn2] == 3 {
+                    kv2 = tok.ival[kn2]
+                    if tok.kind[f2] == 8 { kv2 = 0 - kv2 }
+                    g_tok_i = kn2 + 1
+                    eat_req(5)
+                    eat_req(29)
+                    m3c = g_tok_i
+                    if tok.kind[m3c] != 1 or tok_is(tok.start[m3c], tok.length[m3c], "sum") == 0 or tok.kind[m3c + 1] != 4 {
+                        diag_err(m3c, "E1001", "filter() with a constant expects `.sum(field)`")
+                        return 0
+                    }
+                    g_tok_i = m3c + 2
+                    f3c = g_tok_i
+                    c3c_off = find_col_off(tid, tok.start[f3c], tok.length[f3c])
+                    if guard_wide_col(tid, tok.start[f3c], tok.length[f3c], f3c) == 1 { return 0 }
+                    g_tok_i = f3c + 1
+                    eat_req(5)
+                    emit_tbl_filter_sum_const(tid, c1_off, c3c_off, opk, kv2)
+                    return 0
+                }
                 c2_off = find_col_off(tid, tok.start[f2], tok.length[f2])
                 g_tok_i = f2 + 1
                 eat_req(5)
@@ -2336,6 +2410,14 @@ fn parse_primary() -> i64 {
             coff = find_col_off(tid, cs, cl)
             ew_l = find_col_elem(tid, cs, cl)
             g_tok_i = cidx + 2
+            if tbls.in_bss[tid] == 1 {
+                tc_r = idx_const_fast(g_tok_i, tbls.rows[tid])
+                if tc_r >= 0 {
+                    g_tok_i += 2
+                    emit_bss_const_load(tbls.ro_off[tid] + coff + tc_r * ew_l, ew_l)
+                    return 0
+                }
+            }
             trg = idx_reg_fast(g_tok_i)
             if is_prom_reg(trg) == 1 {
                 g_tok_i += 2
@@ -2352,8 +2434,7 @@ fn parse_primary() -> i64 {
         # Compile-time constant
         cid = find_const_idx(ns, nl)
         if cid >= 0 {
-            emit_hex("48B8")
-            emit_u64(consts.val[cid])
+            emit_mov_rax_imm(consts.val[cid])
             return 0
         }
         if find_var_slot(ns, nl) < 0 {

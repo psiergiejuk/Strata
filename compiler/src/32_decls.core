@@ -266,8 +266,7 @@ fn parse_var_decl() {
     }
     if init_val != 0 {
         for gi in start_gid..g_gvar_cnt {
-            emit_hex("48B8")
-            emit_u64(init_val)
+            emit_mov_rax_imm(init_val)
             emit_hex("488D0D")
             add_rw_reloc(gvars.rw_off[gi])
             emit_hex("488901")
@@ -329,9 +328,7 @@ fn emit_str_assign(s: i64, l: i64, rhs_idx: i64) -> i64 {
     emit_hex("488D05")
     add_ro_reloc(ro_start)
     emit_hu32("488985", 0 - dst_slot * 8)
-    # mov rax, byte_len; mov [rbp - (dst_slot+1)*8], rax
-    emit_hex("48B8")
-    emit_u64(byte_len)
+    emit_mov_rax_imm(byte_len)
     emit_hu32("488985", 0 - (dst_slot + 1) * 8)
     g_tok_i = rhs_idx + 1
     # Tylko operatory, które „ciągnęłyby" wyrażenie dalej; `;` lekser gubi, więc kolejna
@@ -749,8 +746,7 @@ fn try_load_mod_enum(mid_p: i64, es: i64, el: i64) -> i64 {
     e_m = find_enum_idx(es, el, tok.start[g_tok_i + 1], tok.length[g_tok_i + 1])
     if e_m < 0 { return 0 }
     g_tok_i = g_tok_i + 2
-    emit_hex("48B8")
-    emit_u64(enums.val[e_m])
+    emit_mov_rax_imm(enums.val[e_m])
     return 1
 }
 
@@ -954,6 +950,94 @@ fn emit_load_ptr_reg(is_bss: i64, off: i64, reg: i64) {
         emit_u8(0x8B)
         emit_u8((r << 3) | r)
     }
+}
+
+# --- Agregaty tabel ze STAŁĄ po prawej stronie (v0.9.32) -------------------------------
+# Do v0.9.31 kernel `count`/`filter` porównywał **kolumnę z kolumną** (docs obiecywały
+# `col op rhs`, więc `t.count(b > 5)` kończyło się `E2003 unknown table column '5'`).
+# Wersja ze stałą to zwykła pętla skalarna: AVX2 nie pomoże, bo stałej nie da się
+# „przemieścić" po kolumnie, a poprawność jest tu ważniejsza od szerokości wektora.
+# Mapowanie tokenów: 18 `==`, 19 `!=`, 20 `<`, 21 `<=`, 22 `>`, 23 `>=`.
+fn emit_tbl_cmp_skip_jcc(opk: i64) -> i64 {
+    if opk == 18 { return 0x85 }   # == -> jne skip
+    if opk == 19 { return 0x84 }   # != -> je skip
+    if opk == 20 { return 0x8D }   # <  -> jge skip
+    if opk == 21 { return 0x8F }   # <= -> jg skip
+    if opk == 22 { return 0x8E }   # >  -> jle skip
+    if opk == 23 { return 0x8C }   # >= -> jl skip
+    return 0
+}
+
+fn emit_tbl_loop_head(tid: i64, c1_off: i64, k: i64) -> i64 {
+    rows = tbls.rows[tid]
+    emit_hex("4831C0")                 # xor rax, rax  (akumulator)
+    if rows <= 0 { return -1 }
+    emit_load_tbl_ptr(tid, 8)          # r8 = baza tabeli
+    emit_hex("49BB")                   # movabs r11, k
+    emit_u64(k)
+    emit_hex("49BA")                   # movabs r10, rows
+    emit_u64(rows)
+    return g_code_len
+}
+
+# `t.count(col op K)` — pętla skalarna, wynik w `rax`.
+fn emit_tbl_count_const(tid: i64, c1_off: i64, opk: i64, k: i64) -> i64 {
+    l_start = emit_tbl_loop_head(tid, c1_off, k)
+    if l_start < 0 { return 0 }
+    skip_j = emit_tbl_cmp_skip_jcc(opk)
+    emit_hex("498B88")                 # mov rcx, [r8 + c1_off]
+    emit_u32(c1_off)
+    emit_hex("4C39D9")                 # cmp rcx, r11
+    p_skip = emit_jcc(skip_j)
+    emit_hex("4883C001")               # inc rax
+    patch_rel32(p_skip, g_code_len)
+    emit_hex("4983C0084983EA01")       # add r8, 8; sub r10, 1
+    p_back = emit_jcc(0x85)            # jnz
+    patch_rel32(p_back, l_start)
+    return 1
+}
+
+# `t.filter(col1 op K).sum(col2)` — pętla skalarna, suma w `rax`.
+fn emit_tbl_filter_sum_const(tid: i64, c1_off: i64, c2_off: i64, opk: i64, k: i64) -> i64 {
+    l_start = emit_tbl_loop_head(tid, c1_off, k)
+    if l_start < 0 { return 0 }
+    skip_j = emit_tbl_cmp_skip_jcc(opk)
+    emit_hex("498B88")                 # mov rcx, [r8 + c1_off]
+    emit_u32(c1_off)
+    emit_hex("4C39D9")                 # cmp rcx, r11
+    p_skip = emit_jcc(skip_j)
+    emit_hex("498B90")                 # mov rdx, [r8 + c2_off]
+    emit_u32(c2_off)
+    emit_hex("4801D0")                 # add rax, rdx
+    patch_rel32(p_skip, g_code_len)
+    emit_hex("4983C0084983EA01")       # add r8, 8; sub r10, 1
+    p_back = emit_jcc(0x85)
+    patch_rel32(p_back, l_start)
+    return 1
+}
+
+# `t.avg(col)` — suma w pętli skalarnej + dzielenie całkowite przez liczbę wierszy.
+# (Świadomie skalarna: `sum`/`min`/`max` mają ścieżki AVX2, ale `avg` jest nowe i pętla
+#  skalarna jest tu poprawna dla każdej szerokości wiersza — optymalizacja może przyjść później.)
+fn emit_avg_sum_kernel(tid: i64, coff: i64) -> i64 {
+    rows = tbls.rows[tid]
+    emit_hex("4831C0")                  # xor rax, rax
+    if rows <= 0 { return 0 }
+    emit_load_tbl_ptr(tid, 8)           # r8 = baza tabeli
+    emit_hex("49BA")                    # movabs r10, rows
+    emit_u64(rows)
+    l_sum = g_code_len
+    emit_hex("498B88")                  # mov rcx, [r8 + coff]
+    emit_u32(coff)
+    emit_hex("4801C8")                  # add rax, rcx
+    emit_hex("4983C0084983EA01")        # add r8, 8; sub r10, 1
+    p_back = emit_jcc(0x85)
+    patch_rel32(p_back, l_sum)
+    emit_hex("48B9")                    # movabs rcx, rows
+    emit_u64(rows)
+    emit_hex("4831D2")                  # xor rdx, rdx
+    emit_hex("48F7F1")                  # div rcx  -> iloraz w rax
+    return 1
 }
 
 fn emit_load_tbl_ptr(tid: i64, reg: i64) {

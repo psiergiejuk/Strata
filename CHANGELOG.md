@@ -1,5 +1,102 @@
 # Changelog
 
+## v0.9.32 (nieopublikowane) — agregaty tabel zgodne z dokumentacją: `avg`, `count`/`filter` ze stałą
+
+Dwie obietnice dokumentacji, które kod łamał od dawna.
+
+### 1. `t.avg(col)` nie istniało
+
+`LANGUAGE_REFERENCE` §9 wymieniało `tbl.avg(col)`, a komunikat `E8036` mówił
+„table aggregates (sum/min/max/avg) need 8-byte columns" — ale w `compiler/src` nie było ani
+jednego wystąpienia `avg`. Wywołanie kończyło się `E2003 unknown table column 'avg'`
+(parser brał `avg` za nazwę kolumny).
+
+Teraz `t.avg(col)` = suma / liczba wierszy (dzielenie całkowite, wszystkie wiersze tabeli,
+tak jak `sum`). Implementacja: pętla skalarna (`emit_avg_sum_kernel`) — AVX2 dla `sum`/`min`/`max`
+zostaje bez zmian; `avg` można później przyspieszyć bez zmiany semantyki.
+
+### 2. `count` / `filter` nie przyjmowały stałej po prawej
+
+Dokumentacja mówiła `tbl.count(col op rhs)` i `tbl.filter(col op rhs).sum(col2)`, a parser czytał
+**wyłącznie kolumnę** po prawej stronie operatora:
+
+```
+t.count(b > 5)          -> error: unknown table column '5'  [E2003]   (przed)
+t.filter(a > 5).sum(b)  -> error: unknown table column '5'  [E2003]   (przed)
+```
+
+Po zmianie oba warianty działają (pętla skalarna `emit_tbl_count_const` /
+`emit_tbl_filter_sum_const`), z **wszystkimi sześcioma operatorami** `== != < <= > >=` i ujemną
+stałą — bo dla stałej nie trzeba się ograniczać do trójki obsługiwanej przez kernel SIMD.
+Kolumna-kolumna działa jak dotąd (bez zmian w ścieżce AVX2).
+
+Zmierzone (`table t[8]`, `a = [2,9,7,-4,0,0,0,0]`, `b = [10,20,30,40,0,…]`):
+
+| wyrażenie | wynik |
+| --- | --- |
+| `t.sum(a)` / `t.avg(b)` | `14` / `12` |
+| `t.count(b > 25)` / `t.count(a == 7)` / `t.count(a != 2)` | `2` / `1` / `7` |
+| `t.count(a < 3)` / `t.count(a <= -4)` / `t.count(a >= 7)` | `6` / `1` / `2` |
+| `t.filter(b > 25).sum(a)` / `t.filter(a == 7).sum(b)` | `3` / `30` |
+
+### 3. W tej samej łatce: `v0.9.31` przeniesione na nowy `main`
+
+`v0.9.31` (zwracanie struktur, sret) powstało na `cc4825e`; `main` poszedł do `7eaa0b3`
+(wciela `v0.9.30` + optymalizacje pętli), więc łatka jest **rebasowana** i dostarczona od
+`7eaa0b3` — konflikty tylko w `CHANGELOG.md` i numeracji grup `scripts/test.sh`.
+
+Bramki: GOLDEN **9/9**, `test.sh` **38/38**, `strata test --all` **384/384** (3 skipped);
+`build/stratac` 623 312 B (609 KB, zapas do G7 **47 KB**).
+
+## v0.9.31 (nieopublikowane) — zwracanie struktur (sret): koniec z SIGSEGV
+
+Repro z przeglądu `main`: `fn make() -> Vec2` **kompilowało się i wywalało proces** (`rc=139`).
+
+```strata
+struct Vec2 { x: i64  y: i64 }
+fn len2(v: Vec2) -> i64 { return v.x * v.x + v.y * v.y }
+fn make() -> Vec2 { return Vec2(3, 4) }
+p = make()
+print("l={len2(p)}")
+```
+
+### Co było zepsute
+
+Callee **miał** ścieżkę sret (`fns.ret_sid_p1`, `g_fn_out_slot`, zapis pól przez
+`[rbp - out*8]`), ale **kalierz nie wysyłał ukrytego wskaźnika i nie rejestrował `p` w `svars`**:
+
+- `p = make()` — `p` nie było strukturą, więc `p.x` dawało `E2003 unknown struct, table, or module`;
+- a jeśli `p` trafiło do wyrażenia (`len2(p)`), szło jako „scalar" ze śmieciowego slotu, callee
+  pisał pod adres ze śmieci → **SIGSEGV w runtime** (najgorszy rodzaj błędu: kompilator milczał).
+
+### Co zrobione
+
+- kalierz, widząc `fns.ret_sid_p1[callee] > 0`, **pushuje adres slotów docelowych jako ostatni
+  argument** (callee czyta go z `[rbp+16]`, parametry przesunięte o 8 B — zgodnie z prologiem
+  `parse_fn`), a `nargs` rośnie, więc sprzątanie stosu zostaje poprawne;
+- `p = f(...)` alokuje `n` slotów pól, rejestruje `p` w `svars` (`sid` + `base_slot`) i przekazuje
+  `lea rax, [rbp - base*8]` jako `sret`; reasignacja (`p = make(10, 20)`) używa istniejących slotów;
+- miejsce docelowe jest przejmowane **na wejściu** do `emit_call` i natychmiast zerowane — inaczej
+  struktura-zwrotka użyta w argumencie innego wywołania pisałaby po cichu do slotów zmiennej
+  zewnętrznej;
+- użycie zwrotki bez zmiennej (`make().x`, `f(make())`) to twardy **E8025** z podpowiedzią, zamiast
+  cichego złego kodowania.
+
+Zmierzone (przed → po): `p.x` `E2003` → `3`; `len2(p)` SIGSEGV → `25`; `make(a, b)` z dwoma
+parametrami, 3-polowa struktura, reasignacja i metoda na zwróconej wartości (`p.sum()`) — wszystkie
+działają.
+
+### Czego nadal nie ma (jawnie, nie po cichu)
+
+**Struktura jako parametr** (`fn sum2(v: Vec2)`) pozostaje odrzucana komunikatem
+`struct-by-value parameters are not supported` — to druga połowa by-value (potrzebuje rozłożenia
+pól na osobne argumenty w ABI i syntetycznej zmiennej strukturalnej w kalii). Dopisane do
+`LANGUAGE_REFERENCE` §14 jako świadomy brak; jest na to osobny test w `[36/37]`.
+
+Bramki: GOLDEN **9/9**, `test.sh` **37/37**, `strata test --all` **384/384** (3 skipped);
+`build/stratac` 619 976 B (606 KB, zapas do G7 **50 KB** — podniesiony w `v0.9.29` ratchet właśnie
+na to pozwolił, bez niego ta zmiana zapaliłaby G7).
+
 ## v0.9.30 (nieopublikowane) — tryb maszynowy naprawdę cichy + E8037 z lokalizacją
 
 Runda „A3" z planu: ostrzeżenia i błędy, które omijały `diag_*` i pisały wprost na `fd 2`.
