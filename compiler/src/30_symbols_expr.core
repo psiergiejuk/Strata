@@ -2,21 +2,22 @@
 
 fn spans_eq(s1: i64, l1: i64, s2: i64, l2: i64) -> i64 {
     if l1 != l2 { return 0 }
-    for k in 0..l1 {
-        if src[s1 + k] != src[s2 + k] { return 0 }
-    }
-    return 1
+    if l1 == 0 { return 1 }
+    if src[s1] != src[s2] { return 0 }
+    return __mem_eq(src.ptr + s1, src.ptr + s2, l1)
 }
 
 fn tok_is(s: i64, l: i64, w: []u8) -> i64 {
     if l != w.len { return 0 }
-    for i in 0..w.len { if src[s + i] != w[i] { return 0 } }
-    return 1
+    if l == 0 { return 1 }
+    if src[s] != w[0] { return 0 }
+    return __mem_eq(src.ptr + s, w.ptr, l)
 }
 fn find_const_idx(s: i64, l: i64) -> i64 {
     cnt = g_const_cnt
+    b0 = src[s]
     for i in 0..cnt {
-        if spans_eq(consts.start[i], consts.length[i], s, l) == 1 { return i }
+        if consts.length[i] == l and src[consts.start[i]] == b0 and spans_eq(consts.start[i], l, s, l) == 1 { return i }
     }
     return -1
 }
@@ -24,7 +25,7 @@ fn find_const_idx(s: i64, l: i64) -> i64 {
 fn find_carr_idx(s: i64, l: i64) -> i64 {
     cnt = g_carr_cnt
     for i in 0..cnt {
-        if spans_eq(const_arrs.start[i], const_arrs.length[i], s, l) == 1 { return i }
+        if const_arrs.length[i] == l and spans_eq(const_arrs.start[i], l, s, l) == 1 { return i }
     }
     return -1
 }
@@ -32,7 +33,7 @@ fn find_carr_idx(s: i64, l: i64) -> i64 {
 fn find_fvar_idx(s: i64, l: i64) -> i64 {
     i = g_fvar_cnt - 1
     loop i >= 0 {
-        if spans_eq(fvars.start[i], fvars.length[i], s, l) == 1 { return i }
+        if fvars.length[i] == l and spans_eq(fvars.start[i], l, s, l) == 1 { return i }
         i -= 1
     }
     return -1
@@ -79,7 +80,7 @@ fn find_enum_idx(es: i64, el: i64, vs: i64, vl: i64) -> i64 {
 fn find_svar_idx(s: i64, l: i64) -> i64 {
     i = g_svar_cnt - 1
     loop i >= 0 {
-        if spans_eq(svars.start[i], svars.length[i], s, l) == 1 { return i }
+        if svars.length[i] == l and spans_eq(svars.start[i], l, s, l) == 1 { return i }
         i -= 1
     }
     return -1
@@ -88,7 +89,7 @@ fn find_svar_idx(s: i64, l: i64) -> i64 {
 fn find_slicevar_idx(s: i64, l: i64) -> i64 {
     i = g_slvar_cnt - 1
     loop i >= 0 {
-        if spans_eq(slicevars.start[i], slicevars.length[i], s, l) == 1 { return i }
+        if slicevars.length[i] == l and spans_eq(slicevars.start[i], l, s, l) == 1 { return i }
         i -= 1
     }
     return -1
@@ -111,16 +112,14 @@ fn find_sfield_offset(sid: i64, fs: i64, fl: i64) -> i64 {
 }
 
 fn find_buf_idx(s: i64, l: i64) -> i64 {
-    cnt = g_buf_cnt
-    # `buf` jest lokalny dla funkcji: dwie funkcje mogą mieć `buf tmp[8]` i `buf tmp[64]`.
-    # Wcześniej wygrywało pierwsze wystąpienie nazwy w pliku, więc druga funkcja dostawała
-    # slot i rozmiar pierwszej — ciche pisanie po cudzej ramce. Teraz szukamy najpierw
-    # deklaracji z bieżącej funkcji, a potem globalnych (fn_id == 0).
-    for i in 0..cnt {
-        if bufs.fn_id[i] == g_buf_scope and spans_eq(bufs.start[i], bufs.length[i], s, l) == 1 { return i }
+    cnt = g_buf_cnt; b0 = src[s]
+    if g_buf_scope != 0 {
+        for i in 0..cnt {
+            if bufs.length[i] == l and bufs.fn_id[i] == g_buf_scope and src[bufs.start[i]] == b0 and spans_eq(bufs.start[i], l, s, l) == 1 { return i }
+        }
     }
     for i in 0..cnt {
-        if bufs.fn_id[i] == 0 and spans_eq(bufs.start[i], bufs.length[i], s, l) == 1 { return i }
+        if bufs.length[i] == l and bufs.fn_id[i] == 0 and src[bufs.start[i]] == b0 and spans_eq(bufs.start[i], l, s, l) == 1 { return i }
     }
     return -1
 }
@@ -186,26 +185,25 @@ fn emit_bounds_check_slot(len_slot: i64) {
 }
 
 fn find_tbl_idx(s: i64, l: i64) -> i64 {
-    cnt = g_tbl_cnt
+    cnt = g_tbl_cnt; b0 = src[s]
     for i in 0..cnt {
-        if spans_eq(tbls.start[i], tbls.length[i], s, l) == 1 { return i }
+        if tbls.length[i] == l and src[tbls.start[i]] == b0 and spans_eq(tbls.start[i], l, s, l) == 1 { return i }
     }
     return -1
 }
 
 fn find_tbl_idx_mod(mid: i64, s: i64, l: i64) -> i64 {
-    cnt = g_tbl_cnt
+    cnt = g_tbl_cnt; b0 = src[s]
     for i in 0..cnt {
-        if tbls.mod_id[i] == mid and spans_eq(tbls.start[i], tbls.length[i], s, l) == 1 { return i }
+        if tbls.length[i] == l and tbls.mod_id[i] == mid and src[tbls.start[i]] == b0 and spans_eq(tbls.start[i], l, s, l) == 1 { return i }
     }
     return -1
 }
 
 fn find_col_off(tid: i64, cs: i64, cl: i64) -> i64 {
-    base = tbls.col_base[tid]
-    cnt = tbls.col_count[tid]
+    base = tbls.col_base[tid]; cnt = tbls.col_count[tid]
     for i in 0..cnt {
-        if spans_eq(tcols.start[base + i], tcols.length[base + i], cs, cl) == 1 { return tcols.col_off[base + i] }
+        if tcols.length[base + i] == cl and spans_eq(tcols.start[base + i], cl, cs, cl) == 1 { return tcols.col_off[base + i] }
     }
     diag_bad_col(tid, g_tok_i, cs, cl)
     return 0
@@ -226,27 +224,27 @@ fn alloc_anon_slots(n: i64) {
 
 
 fn find_var_slot(start: i64, length: i64) -> i64 {
-    base = g_var_base
+    base = g_var_base; b0 = src[start]
     i = g_var_cnt - 1
     loop i >= base {
-        if vars.length[i] == length and spans_eq(vars.start[i], vars.length[i], start, length) == 1 { return (i - base) + 1 }
+        if vars.length[i] == length and src[vars.start[i]] == b0 and spans_eq(vars.start[i], length, start, length) == 1 { return (i - base) + 1 }
         i -= 1
     }
     return -1
 }
 
 fn find_gvar_idx(s: i64, l: i64) -> i64 {
-    cnt = g_gvar_cnt
+    cnt = g_gvar_cnt; b0 = src[s]
     for i in 0..cnt {
-        if spans_eq(gvars.start[i], gvars.length[i], s, l) == 1 { return i }
+        if gvars.length[i] == l and src[gvars.start[i]] == b0 and spans_eq(gvars.start[i], l, s, l) == 1 { return i }
     }
     return -1
 }
 
 fn find_gvar_idx_mod(mid: i64, s: i64, l: i64) -> i64 {
-    cnt = g_gvar_cnt
+    cnt = g_gvar_cnt; b0 = src[s]
     for i in 0..cnt {
-        if gvars.mod_id[i] == mid and spans_eq(gvars.start[i], gvars.length[i], s, l) == 1 { return i }
+        if gvars.length[i] == l and gvars.mod_id[i] == mid and src[gvars.start[i]] == b0 and spans_eq(gvars.start[i], l, s, l) == 1 { return i }
     }
     return -1
 }
@@ -562,20 +560,20 @@ fn find_mod_id(s: i64, l: i64) -> i64 {
 }
 
 fn find_fn_idx_exact(req_mod: i64, ns: i64, nl: i64) -> i64 {
-    fc = g_fn_cnt
+    fc = g_fn_cnt; b0 = src[ns]
     if req_mod > 0 {
         target_m = req_mod - 1
         for f in 0..fc {
-            if fns.owner_sid_p1[f] == 0 and fns.mod_id[f] == target_m and spans_eq(fns.start[f], fns.length[f], ns, nl) == 1 { return f }
+            if fns.length[f] == nl and fns.owner_sid_p1[f] == 0 and fns.mod_id[f] == target_m and src[fns.start[f]] == b0 and spans_eq(fns.start[f], nl, ns, nl) == 1 { return f }
         }
     } else {
         cur_m = g_cur_mod
         for f in 0..fc {
-            if fns.owner_sid_p1[f] == 0 and fns.mod_id[f] == cur_m and spans_eq(fns.start[f], fns.length[f], ns, nl) == 1 { return f }
+            if fns.length[f] == nl and fns.owner_sid_p1[f] == 0 and fns.mod_id[f] == cur_m and src[fns.start[f]] == b0 and spans_eq(fns.start[f], nl, ns, nl) == 1 { return f }
         }
     }
     for f in 0..fc {
-        if fns.owner_sid_p1[f] == 0 and spans_eq(fns.start[f], fns.length[f], ns, nl) == 1 { return f }
+        if fns.length[f] == nl and fns.owner_sid_p1[f] == 0 and src[fns.start[f]] == b0 and spans_eq(fns.start[f], nl, ns, nl) == 1 { return f }
     }
     return -1
 }
