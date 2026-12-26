@@ -90,6 +90,23 @@ A `.core` file contains top-level declarations (`import`, `const`, `type`, `enum
   a slice *variable* first assigned a literal (`sl = "abc"  set1(sl)` still compiles and SIGSEGVs —
   that needs dataflow, not a token scan) and calls written as `mod.fn("abc")` across modules
   (modules compile separately, so the callee's body is not in this file). Pass a `buf`.
+- **A comparison is a *condition*, not a value — and that is now a compile error (`E8031`, since `v0.9.19`):**
+  `== != < > <= >=` are evaluated by `parse_cmp`, which only `if`/`loop` conditions, `print(...)` and
+  parenthesized subexpressions reach. In a value position (a `return`, `x = …`, or a `fn f() -> i64 = …`
+  body) the operator used to be **dropped silently**: `return a == 3` returned `a`, `x = a != 3` stored
+  `a`. Wrap the comparison in parentheses (or use an `if` expression) and it is a real `0`/`1`:
+  ```strata
+  fn is3(a: i64) -> i64 = (a == 3)          # 1 / 0 — correct
+  fn flag(v: i64) -> i64 = ((v & 32) != 0)  # mask -> 0/1, not the mask itself
+  fn slow(a: i64) -> i64 = a == 3           # error[E8031]: comparison is not evaluated in a value position
+  ```
+  `x = if a != 0 { 1 } else { 0 }` also works and needs no parentheses **inside** the condition
+  (`if (…) {` would be parsed as a call named `if`).
+- **`var x: []u8` is not a slice declaration (`E8032`, since `v0.9.19`):** empty brackets used to fall
+  into the `var a: [N]i64` branch (the missing index read as `0` → one 8-byte element), so the
+  initializer was swallowed and `s.len` was `1` while `s[0]` was `0` — without a diagnostic.
+  Declare slices by plain assignment instead: `s = b[0..3]` (a `[]u8` binding with a real `(ptr, len)`),
+  or use `buf b[N]` for storage.
 - **Global scalars:** `var counter: i64 = 10` or grouped `var a, b, c: i64` / `var x, y: i64 = 7` (stored in `.rwdata`, `PT_LOAD #2` `R+W`).
 
 > **Cross-module constants work since `v0.9.3`:** `net.POLLIN`, `wayland.KEY_ESC` and `blocks.MODE_SLUG`

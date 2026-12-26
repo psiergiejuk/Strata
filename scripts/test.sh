@@ -426,6 +426,56 @@ EOF
 printf 'fn main() -> i64 {\n    var a: [2]u8\n    return 0\n}\nexit(main())\n' > "$TMP/arr_bad.core"
 "$STRATA" check "$TMP/arr_bad.core" 2>&1 | grep -q 'E1005'
 
+# E8031 (v0.9.19): porównanie w kontekście WARTOŚCI. `parse_expr` startuje poniżej `parse_cmp`,
+# więc `return a == 3`, `x = a == 3` i `fn f() -> i64 = a == 3` kończyły się po cichu na lewym
+# operandzie (zwracały `3`). Teraz: twardy błąd z podpowiedzią, a nawiasy działają.
+cat > "$TMP/cmp_val_bad.core" <<'EOF'
+fn f(a: i64) -> i64 = a == 3
+fn main() -> i64 { return f(3) }
+exit(main())
+EOF
+"$STRATA" check "$TMP/cmp_val_bad.core" 2>&1 | grep -q 'E8031'
+printf 'fn f(a: i64) -> i64 {\n    r = a != 3\n    return r\n}\nexit(f(3))\n' > "$TMP/cmp_val_bad2.core"
+"$STRATA" check "$TMP/cmp_val_bad2.core" 2>&1 | grep -q 'E8031'
+printf 'fn f(s: []u8) -> i64 = s == "abc"\nexit(f("abc"))\n' > "$TMP/cmp_val_bad3.core"
+"$STRATA" check "$TMP/cmp_val_bad3.core" 2>&1 | grep -q 'E8031'
+# ...a w nawiasach (i w `if`/`print`) to samo porównanie jest poprawne i daje 0/1.
+cat > "$TMP/cmp_val_ok.core" <<'EOF'
+fn f(a: i64) -> i64 = (a == 3)
+fn g(a: i64) -> i64 {
+    r = ((a & 32) != 0)
+    return r
+}
+fn h(s: []u8) -> i64 = (s == "abc")
+fn main() -> i64 {
+    print(f(3))
+    print(f(4))
+    print(g(32))
+    print(h("abc"))
+    return 0
+}
+exit(main())
+EOF
+[ "$("$STRATA" run "$TMP/cmp_val_ok.core" | tr '\n' ' ')" = "1 0 1 1 " ]
+# E8032 (v0.9.19): `var x: []u8` to NIE deklaracja slice'a — puste nawiasy wpadały w gałąź
+# `var a: [N]i64` (ival nieistniejącego indeksu -> 1 element), więc inicjalizator był zjadany:
+# `.len` == 1, `s[0]` == 0, bez ostrzeżenia. Teraz jawny błąd; `var a: [N]i64` działa dalej.
+printf 'buf b[8]\nfn f() -> i64 {\n    var s: []u8 = b[0..3]\n    return s.len\n}\nexit(f())\n' > "$TMP/slice_var_bad.core"
+"$STRATA" check "$TMP/slice_var_bad.core" 2>&1 | grep -q 'E8032'
+cat > "$TMP/slice_var_ok.core" <<'EOF'
+buf b[8]
+fn f() -> i64 {
+    s = b[0..3]
+    return s.len
+}
+fn main() -> i64 {
+    print(f())
+    return 0
+}
+exit(main())
+EOF
+[ "$("$STRATA" run "$TMP/slice_var_ok.core")" = "3" ]
+
 echo "[9/22] dev status --json"
 (cd "$TMP/proj" && $CLEAN_ENV "$STRATA" dev status --json | grep -q '"engine":"native"')
 
