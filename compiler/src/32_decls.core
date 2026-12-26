@@ -49,6 +49,19 @@ fn parse_enum_decl() {
     }
 }
 
+# `parse_expr` w kontekście WARTOŚCI, z kontrolą końca wyrażenia.
+# Do 0.9.x `return a == 3`, `x = a == 3` i `fn f() -> i64 = a == 3` kończyły się po cichu na
+# lewym operandzie: `parse_expr` startuje od `parse_bitxor`, czyli PONIŻEJ poziomu porównań
+# (`parse_cmp`), i tylko warunki (`if`/`loop`), `print(...)` i nawiasy schodzą przez `parse_cmp`.
+# Zostawiony token porównania = wartość została ucięta, więc to twardy błąd, nie cisza.
+fn parse_value() {
+    parse_expr()
+    k = peek_kind()
+    if k >= 18 and k <= 23 {
+        diag_err(g_tok_i, "E8031", "comparison is not evaluated in a value position: write `(a == b)` (or use `if`); without parentheses the comparison is dropped and the left operand is used")
+    }
+}
+
 fn parse_var_decl() {
     adv()
     start_gid = g_gvar_cnt
@@ -73,6 +86,14 @@ fn parse_var_decl() {
     # zapis 8 B, a granica to liczba elementów N, nie liczba bajtów. Wcześniej taka deklaracja
     # była po cichu zwykłym skalarem i wywalała się dopiero przy `a[i] = v` (E2003).
     if peek_kind() == 16 and tok.kind[g_tok_i + 1] == 30 {
+        # `var x: []u8` / `[]i64` — puste nawiasy to NIE tablica o jednym elemencie. Do 0.9.x
+        # ta gałąź czytała `ival` nieistniejącego indeksu (0 -> 1 element), rejestrowała 8-bajtowy
+        # bufor i po cichu zjadała inicjalizator: `s.len` dawalo 1, `s[0]` dawalo 0, bez ostrzeżenia.
+        if tok.kind[g_tok_i + 2] == 31 {
+            diag_err(g_tok_i, "E8032", "`var x: []u8` is not a slice declaration (its initializer would be dropped): assign without `var` (`x = <slice>`) or use `buf b[N]`")
+            loop peek_kind() != 11 and peek_kind() != 12 { adv() }
+            return
+        }
         cnt_a = tok.ival[g_tok_i + 2]
         if cnt_a <= 0 { cnt_a = 1 }
         g_tok_i = g_tok_i + 4

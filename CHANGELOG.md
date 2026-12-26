@@ -1,5 +1,29 @@
 # Changelog
 
+## v0.9.19 (nieopublikowane) — `E8031`/`E8032`: koniec cichych błędów w kontekście wartości
+
+Analiza `std/` + `StrataCommander` (50 tys. linii) pokazała, że najdroższą cechą języka nie była
+architektura, a **jeden brak w gramatyce**: `parse_expr` startuje od `parse_bitxor`, czyli *poniżej*
+poziomu porównań (`parse_cmp`). Porównanie w kontekście wartości było więc **po cichu pomijane** —
+`return a == 3` zwracało `3`, `x = a != 3` wpisywało `3`, `fn f(s: []u8) -> i64 = s == "abc"`
+zwracało wskaźnik. Dlatego cały kod pisano w stylu `if … { x = 1 }` (448 wystąpień w dwóch repo).
+
+- **`E8031`** (`compiler/src/32_decls.core: parse_value`, wołane z `40_stmt_fn`): każde wyrażenie
+  w kontekście wartości (`return`, `x = …`, ciało `fn … = …`) sprawdza, czy nie został token
+  porównania; jeśli został — **błąd kompilacji z podpowiedzią**, nie cisza. Nawiasy
+  (`(a == b)`), `if`-wyrażenia, `print(...)` i warunki działają jak dotąd.
+- **`E8032`**: `var x: []u8` trafiało w gałąź `var a: [N]i64` (puste `[` `]` czytane jako indeks `0`
+  → jeden 8-bajtowy element), więc **inicjalizator był zjadany**: `s.len` == 1, `s[0]` == 0,
+  bez ostrzeżenia. Teraz jawny błąd z podpowiedzią (`s = <slice>` albo `buf b[N]`).
+- **`std/image.core:487`** (TGA loader) — realny bug tej klasy: `top_left = (desc & 0x20) != 0`
+  zapisywało `0`/`32` zamiast `0`/`1` (działało tylko dlatego, że `32` też jest „prawdą").
+  Poprawione na `((desc & 0x20) != 0)`.
+- **Testy:** `tests/test_value_compare.core` (8 przypadków) + 5 asercji diagnostycznych
+  w `scripts/test.sh` (E8031 ×3, E8032 + dwa kontrole „to samo w nawiasach daje 0/1").
+- **Zero zmian w kodzie użytkownika:** `stdlib`, kompilator i `StrataCommander` nie zawierały
+  ani jednego `var x: []u8` (0 wystąpień) i tylko jedno miejsce z porównaniem w wartości
+  (wspomniany `std/image.core:487`), więc bramki przechodzą bez migracji.
+
 ## v0.9.15 (nieopublikowane) — twarde limity tablic kompilatora (koniec cichej korupcji BSS)
 
 Zbudowanie StrataCommander (22 moduły) ujawniło najgroźniejszą klasę błędu w `stratac`:
