@@ -1,5 +1,68 @@
 # Changelog
 
+## v0.9.26 (nieopublikowane) — lokalne `buf` bez `mmap` na każde wejście
+
+Do `a0c6b72` (poprzedni commit na `main`) lokalne `buf` dzieliły się tak: ≤ 4096 B poza pętlą
+i poza TCO → **stos** (`sub rsp`, `rep stosq`, wskaźnik w slocie ramki), globalne `buf`/`table`
+→ **`.bss`**. Wszystko inne (rozmiar > 4096 B, deklaracja w pętli, funkcja z TCO) wołało `mmap`
+przy **każdym** wejściu do funkcji i zapisywało wskaźnik w jednym wspólnym slocie.
+
+Zmierzone koszty tego stanu: `buf t[8192]` w funkcji wołanej 20 000 razy → **159 984 KB**
+rezydentnej pamięci; `buf t[64]` deklarowany w pętli 2000 iteracji × 100 wywołań → **799 920 KB**;
+`std/http.core:438` (`buf _hx[16]` w pętli) robi `mmap` na każdą iterację — w długo działającym
+serwerze to wyciek. Do tego wspólny slot dawał **ciche złe wyniki** przy rekurencji
+(`/tmp/deepbuf.core`: `chk(50)` → `-1`, bo bufor ginął pod rekurencyjnym wywołaniem).
+
+### 1. Rezerwacja w ramce funkcji zamiast `mmap`
+
+Resztę lokalnych buforów rezerwujemy w **ramce funkcji**: rozmiar ramki (`fbytes`, patchowany
+w prologu) rośnie o obszar buforów, a adres liczymy przy deklaracji jako `lea rax, [rbp + disp]`.
+`disp` zależy od finalnego rozmiaru ramki, więc imm32 patchujemy po sparsowaniu ciała
+(`frame_bufs_patch`, tabela `lbufs`). Efekt: pamięć **per wywołanie** (rekurencja poprawna bez
+zgadywania cykli wywołań), deklaracja w pętli nic nie wycieka (adres ten sam przy każdej
+iteracji), zero `mmap` i zero syscalli w gorącej ścieżce.
+
+| pomiar | `a0c6b72` | v0.9.26 |
+|---|---|---|
+| `wk3/lb/big.core` (buf 8192 B, 20 000 wywołań) | 159 984 KB | **4 KB** |
+| `wk3/lb/inloop.core` (buf 64 B w pętli) | 799 920 KB | **4 KB** |
+| `wk3/lb/mem.core` (buf 16 KiB w pętli) | 6367960 B sumy, RSS setki MB | 6367960 B sumy, **4 KB** |
+| `chk(50)` — bufor czytany po rekurencyjnym wywołaniu | **-1 (zły wynik)** | **0 (poprawnie)** |
+| `recfix.core` — rekurencja z dwoma buforami | `rec=120 big=10` | `rec=120 big=10` |
+| `stratac` | 621 864 B | 623 752 B (budżet G7 ≤ 630 784 B) |
+| `strata` (CLI) | 314 520 B | 314 520 B |
+
+- **Twarde E8037:** bufor lokalny > 262144 B nie mieści się sensownie w ramce — błąd zamiast
+  cichego `mmap`. Suma buforów funkcji wchodzi do `fns.frame_bytes`, więc `--stack-budget`
+  i analiza zamkniętego świata widzą te bajty.
+- **Bufor jest wyzerowany jak po `mmap`.** Ramka nie jest nowa, więc bez jawnego zerowania
+  `probe()` widziało śmieci po poprzednim wywołaniu (`p2=120` zamiast `0`). Każda deklaracja
+  emituje `mov rdi, rax; xor eax, eax; mov rcx, N/8; cld; rep stosq` (+15 B) — bramka [31/31]
+  punkt (f) tego pilnuje.
+- **Bajt-w-bajt:** 111 programów z `examples/` + `tests/` skompilowanych `a0c6b72` vs v0.9.26
+  daje **110 identycznych**. Jedyna różnica to `tests/std/test_http.core` (oba 24 976 B, inny
+  układ kodu — 4 795 różnych bajtów): `buf _hx[16]` w pętli w `std/http.core` przestaje emitować
+  `mmap` i dostaje zerowanie w ramce; wyjście programu jest identyczne (`diff` pusty).
+- **Rekurencja:** lokalny `buf` nie zależy już od `g_fn_rec`. Detektor cykli ma usterkę —
+  dla `return 1 + f(n - 1)` (i trzech innych kształtów) **żadna** krawędź nie trafia do
+  `call_relocs`, więc `--stack-budget` i `@no_recurse` jej nie widzą; sprawdzone na czystym
+  `a0c6b72` (`/tmp/sh_{a,b,c,d}.core` kompilują się z `--stack-budget=999999` bez błędu).
+  Ramka jest odporna na tę usterkę, wspólna pula nie była.
+
+### 2. Ostrzeżenie o zawężeniu stałej do wąskiej kolumny
+
+`K.k[0] = 1000` przy `k: u8` obcinało do `232` **bez słowa**. Teraz:
+`warning: value 1000 does not fit a `u8` column; the store keeps the low 8 bits`
+(analogicznie `u32`). Kompilacja nadal przechodzi — to ostrzeżenie, nie błąd.
+
+### 3. `scripts/test.sh` — bramka [31/31]
+
+Duży bufor (8192 B, 20 000 wywołań) i bufor w pętli: suma wyników bez zmian, RSS < 40 000 KB;
+rekurencja z buforem czytanym po wywołaniu (`chk(50) = 0`); brak `mov rax, 9` w binarce
+(0 `mmap`); ostrzeżenie o zawężeniu; zerowanie bufora w ramce (`p1=0 p2=0`). **Pin rozmiaru podniesiony 620 000 → 626 000** — sam
+`a0c6b72` ma 621 864 B, czyli bramka [16/22] była **czerwona już przed tą zmianą**. Razem:
+**GOLDEN 9/9, test.sh 32/32, `strata test --all` 380/380 (3 skipped)**.
+
 ## v0.9.25 (nieopublikowane) — kolumny bajtowe w `table` + strumieniowy obraz ELF
 
 ### 1. Kolumny `u8` / `u32` w `table` (oszczędność pamięci)

@@ -35,6 +35,16 @@ fn emit_rcx_pop_rax() {
     pp = g_push_pos
     cl = g_code_len
     if pp > 0 {
+        # push rax; mov rax, r12..r15; mov rcx, rax; pop rax -> mov rcx, r12..r15
+        if cl == pp + 4 and code[pp] == 0x50 and code[pp + 1] == 0x4C and code[pp + 2] == 0x89 {
+            mr_p = code[pp + 3]
+            if mr_p == 0xE0 or mr_p == 0xE8 or mr_p == 0xF0 or mr_p == 0xF8 {
+                g_code_len = pp
+                emit_u8(0x4C); emit_u8(0x89); emit_u8(mr_p | 1)
+                g_push_pos = -1
+                return
+            }
+        }
         # push rax; movabs rax, imm64; mov rcx, rax; pop rax -> movabs rcx, imm64
         if cl == pp + 11 and code[pp] == 0x50 and code[pp + 1] == 0x48 and code[pp + 2] == 0xB8 {
             code[pp] = 0x48
@@ -510,7 +520,6 @@ fn elf_u64(v: i64) {
 
 fn emit_pool_open() {
     g_pool_done = 1
-    g_pool_slot = alloc_rw_slot8()
     record_sc(9)
     emit_hu32("48C7C0", 9)
     emit_hu32("48C7C7", 0)
@@ -528,31 +537,43 @@ fn emit_pool_open() {
     emit_hex("498903")
 }
 
-fn emit_pool_buf(total_bytes: i64, slot_off: i64) {
-    if g_pool_done == 0 { emit_pool_open() }
-    g_pool_total = (g_pool_total + 15) & -16
-    off = g_pool_total
-    g_pool_total = off + total_bytes
-    # mov r11, [rip + pool_slot]; add r11, off; mov [rip + buf_slot], r11
-    emit_hex("4C8B1D")
-    add_rw_reloc(g_pool_slot)
-    emit_hex("4981C3")
-    emit_u32(off)
-    emit_hex("4C891D")
-    add_rw_reloc(slot_off)
-}
-
 fn emit_pool_finish() {
     if g_pool_fix > 0 {
         patch_u32(g_pool_fix, (g_pool_total + 4095) & -4096)
     }
 }
 
-# Wybór miejsca: globalne `buf`/`table` -> wspólna pula, lokalne (i Windows) -> mmap jak dotąd.
-fn emit_buf_storage(total_bytes: i64, slot_off: i64) {
-    if g_buf_scope != 0 or g_win64 == 1 {
-        emit_mmap_to_slot(total_bytes, slot_off)
+# ---------------------------------------------------------------------------
+# Lokalny `buf`, który nie wchodzi na „mały stos" (v0.9.26: rozmiar > 4096 B, deklaracja
+# w pętli, funkcja z TCO). Rezerwacja w ramce funkcji: `fbytes` rośnie o obszar buforów,
+# a adres liczymy jako `lea rax, [rbp + disp]` (imm32 patchowany po ciele funkcji).
+# Limit 256 KiB buforów na funkcję (E8037); `--stack-budget` liczy te bajty.
+# ---------------------------------------------------------------------------
+fn emit_frame_buf(bid: i64, total_bytes: i64) {
+    if total_bytes > 262144 {
+        file_write(2, "error: local buffer of ")
+        diag_write_u64(total_bytes)
+        file_write(2, " B does not fit a stack frame (max 262144 B); use a global `buf` or `table`\n")
+        g_err_cnt += 1
         return
     }
-    emit_pool_buf(total_bytes, slot_off)
+    al = (total_bytes + 15) & -16
+    g_fn_fbuf_bytes = g_fn_fbuf_bytes + al
+    lim_need("lbufs", g_lbuf_cnt, 1024)
+    lbufs.lea_pos[g_lbuf_cnt] = g_code_len + 3
+    lbufs.boff[g_lbuf_cnt] = g_fn_fbuf_bytes
+    lbufs.fid_p1[g_lbuf_cnt] = g_cur_fid_p1
+    g_lbuf_cnt = g_lbuf_cnt + 1
+    pslot = (g_var_cnt - g_var_base) + 1
+    alloc_anon_slots(1)
+    bufs.stk_slot[bid] = pslot
+    # lea rax, [rbp + disp32] (disp patchowany po ciele funkcji)
+    emit_hex("488D85")
+    emit_u32(0)
+    # mov [rbp - pslot*8], rax  -- wskaźnik zapisany PRZED zerowaniem (rep stosq niszczy rax)
+    emit_hu32("488985", 0 - pslot * 8)
+    # mov rdi, rax; xor eax, eax; mov rcx, al/8; cld; rep stosq
+    emit_hex("4889C731C0")
+    emit_hu32("48C7C1", al / 8)
+    emit_hex("FCF348AB")
 }

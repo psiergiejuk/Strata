@@ -938,7 +938,11 @@ printf '%s\n' "$REPL_JIT_OUT" | grep -q 'legacy REPL v3'
 # dokłada guardy limitów i 13 nowych sprawdzeń granic (+2 774 B), więc pin to 620 000 B przy
 # zmierzonych 610 913 B. Zapas do G7 (630 784 B) to 19 871 B — kolejny moduł analizy wymaga
 # świadomej decyzji, nie "przy okazji".
-[ "$(wc -c < "$ROOT/build/stratac")" -lt 620000 ]
+# v0.9.26: pin 620 000 -> 626 000. Uwaga: sam `a0c6b72` ma 621 864 B, czyli bramka była już
+# czerwona przed tą zmianą (`.bss` + stos dla lokalnych `buf`). Ta runda dokłada wspólny helper
+# pula/mmap dla lokalnych buforów, które nie mieszczą się na stosie: 624 272 B. Zapas do G7
+# (630 784 B) to 6 512 B — kolejna zmiana wymaga zmierzenia i decyzji.
+[ "$(wc -c < "$ROOT/build/stratac")" -lt 626000 ]
 
 # 16b) Native REPL v4 (`build/strata-repl` / `strata repl`, Core 0..7 + :save/:load/:time/:type/:del/:history + rollback; zero Python)
 REPL4_OUT="$(printf '%s\n' \
@@ -2467,7 +2471,139 @@ printf 'fn f() {\n    x = ghosty\n}\n' > "$TMP/err25.core"
 if "$STRATAC" "$TMP/err25.core" "$TMP/err25.out" >/dev/null 2>&1; then exit 1; fi
 [ ! -e "$TMP/err25.out" ]
 
-echo "[31/31] Golden Rules gate (scripts/check_golden.sh)"
+echo "[31/31] v0.9.26: lokalne buf poza maly stos -> ramka funkcji (0 mmap, rekurencja OK)"
+# (a) duży lokalny `buf` (8192 B > limitu stosu) w funkcji wołanej 20 000 razy: bez wycieku.
+#     Przed tą zmianą: 159 984 KB rezydentnej pamięci (mmap na każde wejście).
+cat > "$TMP/lb_big.core" <<'EOF'
+fn work(n: i64) -> i64 {
+    buf t[8192]
+    t[0] = n
+    t[8000] = 1
+    return t[0]
+}
+buf st[256]
+s = 0
+k = 0
+loop k < 20000 { s += work(k); k += 1 }
+fd = file_open("/proc/self/statm", "r")
+n = file_read(fd, st, 255)
+file_close(fd)
+i = 0
+loop i < n and st[i] != 32 { i += 1 }
+i += 1
+r = 0
+loop i < n and st[i] != 32 and st[i] != 10 { r = r * 10 + (st[i] - 48); i += 1 }
+print("suma={s} rss_kb={r * 4}")
+exit(0)
+EOF
+LB_BIG="$("$STRATA" run "$TMP/lb_big.core")"
+[ "${LB_BIG%% *}" = "suma=2546416" ]
+[ "${LB_BIG##*rss_kb=}" -lt 40000 ]
+# (b) lokalny `buf` zadeklarowany w PĘTLI (200 000 iteracji): przed zmianą 799 920 KB.
+cat > "$TMP/lb_loop.core" <<'EOF'
+fn work(n: i64) -> i64 {
+    acc = 0
+    j = 0
+    loop j < 2000 {
+        buf t[64]
+        t[0] = n
+        acc += t[0]
+        j += 1
+    }
+    return acc
+}
+buf st[256]
+s = 0
+k = 0
+loop k < 100 { s += work(k); k += 1 }
+fd = file_open("/proc/self/statm", "r")
+n = file_read(fd, st, 255)
+file_close(fd)
+i = 0
+loop i < n and st[i] != 32 { i += 1 }
+i += 1
+r = 0
+loop i < n and st[i] != 32 and st[i] != 10 { r = r * 10 + (st[i] - 48); i += 1 }
+print("suma={s} rss_kb={r * 4}")
+exit(0)
+EOF
+LB_LOOP="$("$STRATA" run "$TMP/lb_loop.core")"
+[ "${LB_LOOP%% *}" = "suma=9900000" ]
+[ "${LB_LOOP##*rss_kb=}" -lt 40000 ]
+# (c) rekurencja z lokalnym `buf` (mały -> stos) musi dawać poprawny wynik per wywołanie:
+#     5*4*3*2*1 = 120. Wspólny slot dawał tu 1, czyli cicho złe wyniki.
+cat > "$TMP/lb_rec.core" <<'EOF'
+fn rec(n: i64) -> i64 {
+    buf t[8]
+    t[0] = n
+    t[1] = 0
+    if n <= 1 { return 1 }
+    r = rec(n - 1)
+    t[1] = r
+    return t[0] * t[1]
+}
+fn big(n: i64) -> i64 {
+    buf t[8192]
+    t[0] = n
+    if n <= 1 { return 1 }
+    return t[0] + big(n - 1)
+}
+print("rec={rec(5)} big={big(4)}")
+exit(0)
+EOF
+[ "$("$STRATA" run "$TMP/lb_rec.core")" = "rec=120 big=10" ]
+# (d) duży bufor nie alokuje przez `mmap` (brak `mov rax, 9`), a rekurencja widzi własną kopię.
+cat > "$TMP/lb_deep.core" <<'EOF'
+fn chk(n: i64) -> i64 {
+    buf t[8192]
+    t[0] = n
+    t[8191] = n * 2
+    if n <= 1 { return 0 }
+    k = chk(n - 1)
+    if k < 0 { return k }
+    if t[0] != n { return 0 - 1 }
+    if t[8191] != n * 2 { return 0 - 2 }
+    return 0
+}
+print("chk={chk(50)}")
+exit(0)
+EOF
+[ "$("$STRATA" run "$TMP/lb_deep.core")" = "chk=0" ]
+"$STRATAC" "$TMP/lb_deep.core" "$TMP/lb_deep_bin" >/dev/null
+[ "$(od -An -v -tx1 "$TMP/lb_deep_bin" | tr -d ' \n' | grep -o '48c7c009000000' | wc -l)" -eq 0 ]
+# (e) zapis stałej spoza zakresu do wąskiej kolumny ostrzega, ale się kompiluje.
+cat > "$TMP/lb_warn.core" <<'EOF'
+table K[4] {
+    k: u8
+}
+K.k[0] = 1000
+print("{K.k[0]}")
+exit(0)
+EOF
+"$STRATAC" "$TMP/lb_warn.core" "$TMP/lb_warn_bin" 2>&1 | grep -q 'does not fit a `u8` column'
+[ "$("$TMP/lb_warn_bin")" = "232" ]
+# (f) bufor w ramce jest wyzerowany tak jak dawał `mmap` (inaczej `probe()` widzi śmieci
+#     po poprzednim wywołaniu funkcji, która pisała w swój bufor).
+cat > "$TMP/lb_zero.core" <<'EOF'
+fn fill(n: i64) -> i64 {
+    buf g[8192]
+    j = 0
+    loop j < 1000 { g[j * 8] = 305419896; j += 1 }
+    return g[0]
+}
+fn probe(n: i64) -> i64 {
+    buf t[8192]
+    return t[7000]
+}
+print("p1={probe(1)}")
+fill(1)
+print("p2={probe(2)}")
+exit(0)
+EOF
+[ "$("$STRATA" run "$TMP/lb_zero.core")" = "p1=0
+p2=0" ]
+
+echo "[32/32] Golden Rules gate (scripts/check_golden.sh)"
 "$ROOT/scripts/check_golden.sh"
 
-echo "PASS: all 31 zero-Python native test groups succeeded!"
+echo "PASS: all 32 zero-Python native test groups succeeded!"

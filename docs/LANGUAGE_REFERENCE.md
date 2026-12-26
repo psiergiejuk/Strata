@@ -334,6 +334,38 @@ Rules that come with the narrow widths:
   (or loop manually) if you need aggregates.
 - The `table t[N] = [1, 2, 3]` shorthand always creates 8-byte elements (it has no column types).
 
+> **Since v0.9.26** a constant that does not fit the column is reported instead of being
+> truncated silently: `T.k[0] = 1000` on a `u8` column prints
+> `warning: value 1000 does not fit a `u8` column; the store keeps the low 8 bits` and stores 232.
+> It is a warning, not an error — the value is still the low N bits, exactly as before.
+
+### Contract: where a local `buf` lives (`v0.9.26`)
+
+`buf name[N]` inside a function body is **not** a global and **not** an arena — it is storage for
+the whole invocation. Where it is placed is a compiler decision; the language guarantees are:
+
+| declaration | storage | cost |
+|---|---|---|
+| `buf x[N]`, `N <= 4096`, outside a loop, function without TCO | **stack** (`sub rsp`, `rep stosq` zeroes it) | one `sub` per call |
+| same, but inside a loop, in a TCO function, or `N > 4096` (up to 262144 B) | **function frame** (`lea rax, [rbp - frame]`) | frame grows by `N`; **0 syscalls** |
+| global `buf` / `table` | `.bss` (a `PT_LOAD` segment with `memsz`) | 0 syscalls at run time |
+| Windows / ARM64 / RISC-V targets | unchanged (`mmap` at the declaration) | 1 syscall per call |
+
+What that means in practice:
+
+- **`buf` contents are private to the call.** Recursion is safe: every invocation sees its own
+  copy, and a buffer read *after* a recursive call still holds that invocation's data.
+  (Before `v0.9.26` the large / in-loop cases shared one slot, so `fn chk(n) { buf t[8192];
+  ...; k = chk(n-1); if t[0] != n { return -1 } }` returned `-1`.)
+- **A `buf` declared inside a loop is allocated once per call**, not once per iteration —
+  `loop i < 2000 { buf t[64]; ... }` does not leak (799 920 KB → 4 KB of resident memory).
+- **Both are zero-filled** at the declaration point, like a fresh `mmap`.
+- **`buf` above 262144 B inside a function is rejected (E8037)** — a frame that large cannot be
+  trusted on a normal stack. Use a global `buf` or a `table` for the big ones.
+- `--stack-budget` counts the frame bytes (`fns.frame_bytes`), so a deep call chain with big
+  local buffers shows up there.
+- Local `buf` is still **not** visible at top level (`E2003`); top-level `buf` is a global.
+
 ---
 
 ## 10. Built-In Testing & Mocking
