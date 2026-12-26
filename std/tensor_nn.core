@@ -443,20 +443,11 @@ fn _wr_u16(ptr: i64, idx: i64, val: i64) -> i64 {
 }
 
 fn _rd_u32(ptr: i64, idx: i64) -> i64 {
-    addr = ptr + idx * 4
-    base = addr & -8
-    sh = (addr & 7) * 8
-    return (__mem_ld64(base) >> sh) & 0xFFFFFFFF
+    return __mem_ld32(ptr + idx * 4)
 }
 
 fn _wr_u32(ptr: i64, idx: i64, val: i64) -> i64 {
-    addr = ptr + idx * 4
-    base = addr & -8
-    sh = (addr & 7) * 8
-    mask = 0xFFFFFFFF << sh
-    cur = __mem_ld64(base)
-    nxt = (cur & (0 - 1 - mask)) | ((val & 0xFFFFFFFF) << sh)
-    return __mem_st64(base, nxt)
+    return __mem_st32(ptr + idx * 4, val)
 }
 
 # Single-site wrappers for R50 AVX-512 builtins (emit code ONCE in .text, clean fallbacks)
@@ -464,11 +455,27 @@ fn _to_bf16_raw(dst: i64, src: i64, n: i64) -> i64 {
     if tensor_core._ctx_get(72) != 0 {
         return __f32_to_bf16(dst, src, n)
     }
-    i = 0; loop i < n {
-        bits = _rd_u32(src, i)
+    i = 0
+    lim4 = n - 4
+    loop i <= lim4 {
+        w0 = __mem_ld64(src + i * 4)
+        w1 = __mem_ld64(src + i * 4 + 8)
+        b0 = w0 & 0xFFFFFFFF
+        h0 = ((b0 + 0x7FFF + ((b0 >> 16) & 1)) >> 16) & 0xFFFF
+        b1 = (w0 >> 32) & 0xFFFFFFFF
+        h1 = ((b1 + 0x7FFF + ((b1 >> 16) & 1)) >> 16) & 0xFFFF
+        b2 = w1 & 0xFFFFFFFF
+        h2 = ((b2 + 0x7FFF + ((b2 >> 16) & 1)) >> 16) & 0xFFFF
+        b3 = (w1 >> 32) & 0xFFFFFFFF
+        h3 = ((b3 + 0x7FFF + ((b3 >> 16) & 1)) >> 16) & 0xFFFF
+        _z = __mem_st64(dst + i * 2, h0 | (h1 << 16) | (h2 << 32) | (h3 << 48))
+        i += 4
+    }
+    loop i < n {
+        bits = __mem_ld32(src + i * 4)
         bias = 0x7FFF + ((bits >> 16) & 1)
         _z = _wr_u16(dst, i, (bits + bias) >> 16)
-        i = i + 1
+        i += 1
     }
     return 0
 }
@@ -477,9 +484,21 @@ fn _from_bf16_raw(dst: i64, src: i64, n: i64) -> i64 {
     if tensor_core._ctx_get(72) != 0 {
         return __bf16_to_f32(dst, src, n)
     }
-    i = 0; loop i < n {
-        _z = _wr_u32(dst, i, _rd_u16(src, i) << 16)
-        i = i + 1
+    i = 0
+    lim4 = n - 4
+    loop i <= lim4 {
+        w = __mem_ld64(src + i * 2)
+        f0 = (w & 0xFFFF) << 16
+        f1 = ((w >> 16) & 0xFFFF) << 48
+        f2 = ((w >> 32) & 0xFFFF) << 16
+        f3 = ((w >> 48) & 0xFFFF) << 48
+        _z = __mem_st64(dst + i * 4, f0 | f1)
+        _z = __mem_st64(dst + i * 4 + 8, f2 | f3)
+        i += 4
+    }
+    loop i < n {
+        _z = __mem_st32(dst + i * 4, _rd_u16(src, i) << 16)
+        i += 1
     }
     return 0
 }
@@ -488,9 +507,27 @@ fn _to_fp16_raw(dst: i64, src: i64, n: i64) -> i64 {
     if tensor_core._ctx_get(72) != 0 {
         return __f32_to_fp16(dst, src, n)
     }
-    # Minimal IEEE-754 binary32 -> binary16 fallback (round-to-nearest-away)
-    i = 0; loop i < n {
-        b = _rd_u32(src, i)
+    # Minimal IEEE-754 binary32 -> binary16 fallback (2 elements per 32-bit store, zero RMW)
+    i = 0
+    lim2 = n - 2
+    loop i <= lim2 {
+        b0 = __mem_ld32(src + i * 4)
+        s0 = (b0 >> 16) & 0x8000
+        e0 = ((b0 >> 23) & 0xFF) - 112
+        h0 = s0
+        if e0 >= 31 { h0 = s0 | 0x7C00 }
+        else if e0 > 0 { h0 = s0 | (e0 << 10) | (((b0 & 0x7FFFFF) + 0x1000) >> 13) }
+        b1 = __mem_ld32(src + i * 4 + 4)
+        s1 = (b1 >> 16) & 0x8000
+        e1 = ((b1 >> 23) & 0xFF) - 112
+        h1 = s1
+        if e1 >= 31 { h1 = s1 | 0x7C00 }
+        else if e1 > 0 { h1 = s1 | (e1 << 10) | (((b1 & 0x7FFFFF) + 0x1000) >> 13) }
+        _z = __mem_st32(dst + i * 2, (h0 & 0xFFFF) | ((h1 & 0xFFFF) << 16))
+        i += 2
+    }
+    loop i < n {
+        b = __mem_ld32(src + i * 4)
         s = (b >> 16) & 0x8000
         e = ((b >> 23) & 0xFF) - 112
         m = b & 0x7FFFFF
@@ -501,7 +538,7 @@ fn _to_fp16_raw(dst: i64, src: i64, n: i64) -> i64 {
         } else {
             _z = _wr_u16(dst, i, s | (e << 10) | ((m + 0x1000) >> 13))
         }
-        i = i + 1
+        i += 1
     }
     return 0
 }
@@ -510,19 +547,39 @@ fn _from_fp16_raw(dst: i64, src: i64, n: i64) -> i64 {
     if tensor_core._ctx_get(72) != 0 {
         return __fp16_to_f32(dst, src, n)
     }
-    i = 0; loop i < n {
+    i = 0
+    lim2 = n - 2
+    loop i <= lim2 {
+        pair = __mem_ld32(src + i * 2)
+        h0 = pair & 0xFFFF
+        s0 = (h0 & 0x8000) << 16
+        e0 = (h0 >> 10) & 0x1F
+        f0 = s0
+        if e0 == 31 { f0 = s0 | 0x7F800000 | ((h0 & 0x3FF) << 13) }
+        else if e0 != 0 { f0 = s0 | ((e0 + 112) << 23) | ((h0 & 0x3FF) << 13) }
+        _z = __mem_st32(dst + i * 4, f0)
+        h1 = (pair >> 16) & 0xFFFF
+        s1 = (h1 & 0x8000) << 16
+        e1 = (h1 >> 10) & 0x1F
+        f1 = s1
+        if e1 == 31 { f1 = s1 | 0x7F800000 | ((h1 & 0x3FF) << 13) }
+        else if e1 != 0 { f1 = s1 | ((e1 + 112) << 23) | ((h1 & 0x3FF) << 13) }
+        _z = __mem_st32(dst + i * 4 + 4, f1)
+        i += 2
+    }
+    loop i < n {
         h = _rd_u16(src, i)
         s = (h & 0x8000) << 16
         e = (h >> 10) & 0x1F
         m = h & 0x3FF
         if e == 0 {
-            _z = _wr_u32(dst, i, s)
+            _z = __mem_st32(dst + i * 4, s)
         } else if e == 31 {
-            _z = _wr_u32(dst, i, s | 0x7F800000 | (m << 13))
+            _z = __mem_st32(dst + i * 4, s | 0x7F800000 | (m << 13))
         } else {
-            _z = _wr_u32(dst, i, s | ((e + 112) << 23) | (m << 13))
+            _z = __mem_st32(dst + i * 4, s | ((e + 112) << 23) | (m << 13))
         }
-        i = i + 1
+        i += 1
     }
     return 0
 }
@@ -959,17 +1016,9 @@ fn set4_f32(t: i64, n: i64, c: i64, h: i64, w: i64, val: f64) -> i64 {
 
 # ---- NN Layers (Conv2D via im2col + AVX-512 GEMM, LayerNorm, Dropout, Softmax, GELU) ----
 
-# Fast x86-64 span copy for f32 arrays (2 floats per 64-bit load/store; unaligned-safe)
+# Fast x86-64 span copy for f32 arrays (hardware rep movsb)
 fn _copy_f32_span(dst: i64, src: i64, count: i64) -> i64 {
-    pairs = count / 2
-    i = 0; loop i < pairs {
-        off = i * 8
-        _z = __mem_st64(dst + off, __mem_ld64(src + off))
-        i = i + 1
-    }
-    if (count & 1) != 0 {
-        _z = _wr_u32(dst, count - 1, _rd_u32(src, count - 1))
-    }
+    if count > 0 { _z = __mem_copy(dst, src, count * 4) }
     return 0
 }
 
