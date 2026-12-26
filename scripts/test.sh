@@ -220,7 +220,8 @@ printf '%s\n' "$DBG_OUT" | grep -q "sum = 42"
 # wszystko inne wpadało po cichu jako 0, a `var g = 5 + 3` dawało 5 (czytany był tylko pierwszy token).
 cat > "$TMP/var_bad1.core" <<'EOF'
 fn main() -> i64 {
-    var g: i64 = 5 + 3
+    x = 5
+    var g: i64 = x + 3
     print("g={g}\n")
     return 0
 }
@@ -2665,7 +2666,71 @@ grep -q 'while : ; do' Makefile
 grep -q 'stratac_n$$ROUND' Makefile
 ! grep -q 'compare build/stratac1 build/stratac.tmp' Makefile
 
-echo "[33/33] Golden Rules gate (scripts/check_golden.sh)"
+echo "[33/34] v0.9.28: pub enum/pub struct miedzy modulami + match jako wyrazenie"
+# (a) `pub enum` w innym module: `kinds.Kind.B` — wcześniej E2003 „unknown struct, table,
+#     or module 'kinds'" (member access nie znał kwalifikacji modułem dla enumów).
+cat > "$TMP/kinds.core" <<'EOF'
+pub enum Kind {
+    A
+    B
+}
+
+pub struct Point {
+    x: i64
+    y: i64
+}
+EOF
+cat > "$TMP/cm_enum.core" <<'EOF'
+import kinds
+
+k = kinds.Kind.B
+print("k={k}")
+exit(0)
+EOF
+[ "$("$STRATA" run "$TMP/cm_enum.core")" = "k=1" ]
+# (b) `pub struct` w innym module: konstrukcja i pola — wcześniej `p.x` dawało E2003,
+#     bo `p = kinds.Point(...)` nie rejestrowało zmiennej jako struktury.
+cat > "$TMP/cm_struct.core" <<'EOF'
+import kinds
+
+p = kinds.Point(3, 4)
+print("x={p.x} y={p.y}")
+exit(0)
+EOF
+[ "$("$STRATA" run "$TMP/cm_struct.core")" = "x=3 y=4" ]
+# (c) `match` jako wyrażenie: literały, alternatywy `|`, zakres `a..b`, `else`, oraz `return match`.
+cat > "$TMP/mexpr.core" <<'EOF'
+fn classify(n: i64) -> i64 {
+    r = match n {
+        case 0 { 100 }
+        case 1 | 2 | 3 { 200 }
+        case 10..20 { 300 }
+        else { 400 }
+    }
+    return r
+}
+fn via_return(n: i64) -> i64 {
+    return match n {
+        case 7 { 77 }
+        else { 0 }
+    }
+}
+print("a={classify(0)} b={classify(2)} c={classify(15)} d={classify(99)} e={via_return(7)} f={via_return(8)}")
+exit(0)
+EOF
+[ "$("$STRATA" run "$TMP/mexpr.core")" = "a=100 b=200 c=300 d=400 e=77 f=0" ]
+# (d) wzorce strukturalne w pozycji wyrażenia: czytelny komunikat, nie ciche złe kodowanie.
+cat > "$TMP/mexpr_bad.core" <<'EOF'
+r = match 1 {
+    Ok(v) { v }
+    else { 0 }
+}
+print("r={r}")
+exit(0)
+EOF
+"$STRATAC" "$TMP/mexpr_bad.core" "$TMP/mexpr_bad.bin" 2>&1 | grep -q 'use the statement form for structural patterns'
+
+echo "[34/34] Golden Rules gate (scripts/check_golden.sh)"
 "$ROOT/scripts/check_golden.sh"
 
-echo "PASS: all 33 zero-Python native test groups succeeded!"
+echo "PASS: all 34 zero-Python native test groups succeeded!"

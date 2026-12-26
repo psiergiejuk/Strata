@@ -1,5 +1,63 @@
 # Changelog
 
+## v0.9.28 (nieopublikowane) — `pub enum`/`pub struct` między modułami + `match` jako wyrażenie
+
+Dwie luki z `analiza/WERYFIKACJA-PLANU.md`, obie z gotowym repro.
+
+### 1. `pub enum` / `pub struct` z innego modułu
+
+```strata
+import kinds            # kinds.core: pub enum Kind { A  B }   pub struct Point { x: i64  y: i64 }
+
+k = kinds.Kind.B        # było: error: unknown struct, table, or module 'kinds' [E2003]
+p = kinds.Point(3, 4)   # konstrukcja przechodziła, ale `p.x` -> E2003
+```
+
+Tabele `enums[]` i `structs[]` są **płaskie** (bez `mod_id`), więc prefiks modułu jest czysto
+czytelnościowy — ale parser member accessu nie umiał go zjeść:
+
+- `mod.Enum.Variant` — nowa ścieżka `try_load_mod_enum` (32_decls, 1 linia w `parse_primary`):
+  jeśli prefiks jest znanym modułem, a `Enum.Variant` istnieje, emitowana jest wartość wariantu.
+- `p = mod.Struct(...)` — normalizacja przed ścieżką konstruktora: `mod .` jest pomijane, więc
+  działa istniejący kod (`svars`, sloty pól), a `p.x` / `p.y` czytają właściwe offsety.
+
+Zmierzone: `k=1`, `x=3 y=4`.
+
+### 2. `match` jako wyrażenie
+
+```strata
+r = match n {
+    case 0 { 100 }
+    case 1 | 2 | 3 { 200 }
+    case 10..20 { 300 }
+    else { 400 }
+}
+return match n { case 7 { 77 } else { 0 } }
+```
+
+Do `v0.9.27` oba warianty kończyły się `E2001 undeclared variable 'match'` — `match` istniał
+wyłącznie jako instrukcja. Teraz `emit_match_expr` (32_decls) wartościuje go:
+
+- podmiot idzie do slotu tymczasowego, każda gałąź zapisuje swoją wartość do slotu wyniku,
+  na końcu wartość wraca do `rax` — zero nowej konwencji ABI,
+- obsługiwane wzorce: literał liczbowy (także ujemny), alternatywy `|`, zakres `a..b`, `else`,
+- `x = match ...` oraz `return match ...` (slot tymczasowy + `mov rax, [slot]`),
+- **wzorce strukturalne** (`Ok/Err/Some/None`, stringi, warianty enuma, `x =>`) w pozycji
+  wyrażenia dają czytelny komunikat `use the statement form for structural patterns` zamiast
+  cichego złego kodowania — forma instrukcji obsługuje je jak dotąd.
+
+Poprawność skoków: każda alternatywa emituje `je <ciało>` + `jne <następna gałąź>`; oba cele są
+dokańczane po sparsowaniu wzorców (tabela `meq[]`). Pierwsza wersja („`jne` z każdej alternatywy
+celuje w następny test") dawała **ciche złe wyniki** dla `case 2 | 3`: trafienie w pierwszą
+alternatywę spadało do testu drugiej — złapane porównaniem czterech wariantów wzorca, nie testem
+jednego szczęśliwego przypadku.
+
+### 3. `scripts/test.sh` — grupa [33/34]
+
+`import` + `pub enum`/`pub struct` (wartość i pola), `match`-wyrażenie (literał, `|`, zakres,
+`else`, `return match`), komunikat dla wzorców strukturalnych. Razem: **GOLDEN 9/9,
+test.sh 34/34, `strata test --all` 380/380 (3 skipped)**; `stratac` 613 928 B.
+
 ## v0.9.27 (nieopublikowane) — `make bootstrap` zbieżny, kopia slice'a, `--stack-budget=N`
 
 ### 1. `make bootstrap` na świeżym klonie `0f31c96` **nie przechodził**

@@ -29,13 +29,11 @@ fn parse_enum_decl() {
         g_tok_i = vidx + 1
         if peek_kind() == 6 {
             adv()
-            if peek_kind() == 8 {
-                adv()
-                next_val = 0 - tok.ival[g_tok_i]
-            } else {
-                next_val = tok.ival[g_tok_i]
+            ev_tok = g_tok_i
+            next_val = eval_const_expr()
+            if g_ce_ok == 0 {
+                diag_err(ev_tok, "E1001", "enum value must be a constant integer expression")
             }
-            adv()
         }
         eid = g_enum_cnt
         enums.ename_s[eid] = es
@@ -82,6 +80,7 @@ fn parse_value() {
 fn parse_var_decl() {
     adv()
     start_gid = g_gvar_cnt
+    saved_rw = g_rw_len
     loop 1 == 1 {
         nidx = g_tok_i
         ns = tok.start[nidx]
@@ -120,6 +119,7 @@ fn parse_var_decl() {
                     return
                 }
                 g_gvar_cnt = start_gid
+                g_rw_len = saved_rw
                 rhs_i = ip + 1
                 # (a) literał napisu: mintuje rodata i sam zakłada parę slotów
                 if tok.kind[rhs_i] == 3 {
@@ -138,7 +138,6 @@ fn parse_var_decl() {
                     }
                     bid_v = find_buf_idx(tok.start[rhs_i], tok.length[rhs_i])
                     if has_range == 1 and bid_v >= 0 {
-                        sl = emit_bind_slicevar(ns, nl)
                         g_tok_i = rhs_i + 2
                         parse_expr()
                         emit_u8(0x50)
@@ -165,9 +164,15 @@ fn parse_var_decl() {
             return
         }
         # liczba elementów to stałe wyrażenie (`var a: [N * 2]i64`), v0.9.23
+        g_gvar_cnt = start_gid
+        g_rw_len = saved_rw
         g_tok_i = g_tok_i + 2
+        ca_tok = g_tok_i
         cnt_a = eval_const_expr()
-        if cnt_a <= 0 { cnt_a = 1 }
+        if g_ce_ok == 0 or cnt_a <= 0 {
+            diag_err(ca_tok, "E1001", "array size must be a positive constant integer expression")
+            cnt_a = 1
+        }
         eat_req(31)
         # opcjonalne `i64`/`u8` po `]`; inne typy odrzucamy jawnie
         if peek_kind() == 1 {
@@ -181,7 +186,7 @@ fn parse_var_decl() {
         if bid_a < 1024 {
             bufs.start[bid_a] = ns
             bufs.length[bid_a] = nl
-            bufs.ro_off[bid_a] = ro_off
+            bufs.ro_off[bid_a] = 0
             bufs.size[bid_a] = cnt_a * 8
             bufs.fn_id[bid_a] = g_buf_scope
             bufs.elem[bid_a] = 8
@@ -189,7 +194,7 @@ fn parse_var_decl() {
             bufs.stk_slot[bid_a] = 0
             bufs.in_bss[bid_a] = 0
             g_buf_cnt = bid_a + 1
-            emit_buf_storage_bid(bid_a, cnt_a * 8, ro_off)
+            emit_buf_storage_bid(bid_a, cnt_a * 8, -1)
         }
         # `var a: [N]i64` nie ma inicjalizatora — kończymy na końcu instrukcji.
         loop peek_kind() != 11 and peek_kind() != 12 { adv() }
@@ -234,43 +239,27 @@ fn parse_var_decl() {
     init_val = 0
     if peek_kind() == 6 {
         adv()
+        init_tok = g_tok_i
         init_ok = 1
-        if peek_kind() == 8 {
-            adv()
-            if peek_kind() == 40 {
-                # Flip sign bit without overflowing signed hex literal
-                init_val = tok.ival[g_tok_i] ^ (1 << 63)
-            } else if peek_kind() == 2 {
-                init_val = 0 - tok.ival[g_tok_i]
-            } else {
-                diag_var_init(g_tok_i)
-                init_ok = 0
-            }
-            adv()
-        } else if peek_kind() == 2 or peek_kind() == 40 {
+        if peek_kind() == 8 and tok.kind[g_tok_i + 1] == 40 {
+            init_val = tok.ival[g_tok_i + 1] ^ (1 << 63)
+            g_tok_i += 2
+        } else if peek_kind() == 40 {
             init_val = tok.ival[g_tok_i]
             adv()
-        } else if peek_kind() == 1 {
-            cid_v = find_const_idx(tok.start[g_tok_i], tok.length[g_tok_i])
-            if cid_v >= 0 {
-                init_val = consts.val[cid_v]
-            } else {
-                diag_var_init(g_tok_i)
+        } else {
+            init_val = eval_const_expr()
+            if g_ce_ok == 0 {
+                diag_var_init(init_tok)
                 init_ok = 0
             }
-            adv()
-        } else {
-            diag_var_init(g_tok_i)
-            init_ok = 0
         }
-        # Reszta wyrażenia po literale była wcześniej po cichu ignorowana: `var g = 5 + 3`
-        # dawało 5. Albo inicjalizator jest jednym tokenem, albo to błąd.
-        if init_ok == 1 and peek_kind() != 11 and peek_kind() != 12 {
+        if init_ok == 1 and peek_kind() != 11 and peek_kind() != 12 and peek_kind() != 14 {
             diag_var_init(g_tok_i)
             init_ok = 0
         }
         if init_ok == 0 {
-            loop peek_kind() != 11 and peek_kind() != 12 {
+            loop peek_kind() != 11 and peek_kind() != 12 and peek_kind() != 14 {
                 adv()
             }
         }
@@ -448,38 +437,58 @@ fn const_expr_end() -> i64 {
     return 0
 }
 
-fn cexpr_prim() -> i64 {
-    neg = 0
-    loop peek_kind() == 8 {
-        if neg == 0 { neg = 1 } else { neg = 0 }
-        adv()
+fn ce_find_enum(es: i64, el: i64, vs: i64, vl: i64) -> i64 {
+    for i in 0..g_enum_cnt {
+        if spans_eq(enums.ename_s[i], enums.ename_l[i], es, el) == 1 and spans_eq(enums.vname_s[i], enums.vname_l[i], vs, vl) == 1 {
+            return i
+        }
     }
+    return -1
+}
+
+fn cexpr_prim() -> i64 {
     k = peek_kind()
-    v = 0
-    if k == 2 or k == 40 {
-        v = tok.ival[g_tok_i]
-        adv()
-    } else if k == 4 {
+    if k == 4 {
         adv()
         v = cexpr_bor()
-        eat_req(5)
-    } else if k == 1 {
+        if peek_kind() == 5 { adv() } else { g_ce_ok = 0 }
+        return v
+    }
+    if k == 8 {
+        adv()
+        return 0 - cexpr_prim()
+    }
+    if k == 7 {
+        adv()
+        return cexpr_prim()
+    }
+    if k == 2 {
+        v = tok.ival[g_tok_i]
+        adv()
+        return v
+    }
+    if k == 1 {
         s = tok.start[g_tok_i]
         l = tok.length[g_tok_i]
-        ci = find_const_idx(s, l)
-        if ci >= 0 {
-            v = consts.val[ci]
-        } else if tok_is(s, l, "true") == 1 {
-            v = 1
-        } else if tok_is(s, l, "false") == 0 {
-            diag_const_expr(g_tok_i)
+        if tok_is(s, l, "true") == 1 { adv(); return 1 }
+        if tok_is(s, l, "false") == 1 { adv(); return 0 }
+        if tok.kind[g_tok_i + 1] == 29 and tok.kind[g_tok_i + 2] == 1 {
+            ms = tok.start[g_tok_i + 2]; ml = tok.length[g_tok_i + 2]
+            ei = ce_find_enum(s, l, ms, ml)
+            if ei >= 0 { g_tok_i += 3; return enums.val[ei] }
+            if find_mod_id(s, l) >= 0 {
+                ci_m = find_const_idx(ms, ml)
+                if ci_m >= 0 { g_tok_i += 3; return consts.val[ci_m] }
+            }
+            g_ce_ok = 0
+            g_tok_i += 3
+            return 0
         }
-        adv()
-    } else {
-        diag_const_expr(g_tok_i)
+        ci = find_const_idx(s, l)
+        if ci >= 0 { adv(); return consts.val[ci] }
     }
-    if neg == 1 { v = 0 - v }
-    return v
+    g_ce_ok = 0
+    return 0
 }
 
 fn cexpr_mul() -> i64 {
@@ -489,8 +498,9 @@ fn cexpr_mul() -> i64 {
         adv()
         r = cexpr_prim()
         if op == 9 { v = v * r }
-        if op == 10 and r != 0 { v = v / r }
-        if op == 38 and r != 0 { v = v - (v / r) * r }
+        else if r == 0 { g_ce_ok = 0; return 0 }
+        else if op == 10 { v = v / r }
+        else { v = v - (v / r) * r }
     }
     return v
 }
@@ -526,16 +536,94 @@ fn cexpr_band() -> i64 {
     return v
 }
 
-fn cexpr_bor() -> i64 {
+fn cexpr_bxor() -> i64 {
     v = cexpr_band()
-    loop peek_kind() == 25 {
+    loop peek_kind() == 26 {
         adv()
-        v = v | cexpr_band()
+        v = v ^ cexpr_band()
     }
     return v
 }
 
-fn eval_const_expr() -> i64 = cexpr_bor()
+fn cexpr_bor() -> i64 {
+    v = cexpr_bxor()
+    loop peek_kind() == 25 {
+        adv()
+        v = v | cexpr_bxor()
+    }
+    return v
+}
+
+fn eval_const_expr() -> i64 {
+    g_ce_ok = 1
+    return cexpr_bor()
+}
+
+# --- Krotki 2-elementowe (i64, i64) na ABI (rax, rdx) ---
+
+fn is_tuple_lit(tidx: i64) -> i64 {
+    if tok.kind[tidx] != 4 { return 0 }
+    k = tidx + 1
+    dep = 1
+    loop k < g_tok_cnt and dep > 0 {
+        tk = tok.kind[k]
+        if tk == 12 { return 0 }
+        if tk == 4 or tk == 30 or tk == 13 { dep += 1 }
+        else if tk == 5 or tk == 31 or tk == 14 { dep -= 1 }
+        else if tk == 15 and dep == 1 { return 1 }
+        k += 1
+    }
+    return 0
+}
+
+fn parse_pair_lit() {
+    eat_req(4)
+    parse_value()
+    emit_u8(0x50)
+    eat_req(15)
+    parse_value()
+    # rdx = second, rax = first
+    emit_hex("4889C258")
+    eat_req(5)
+}
+
+fn emit_store_ident_rax(s: i64, l: i64) {
+    if l == 1 and src[s] == 95 { return }
+    if find_var_slot(s, l) < 0 and find_gvar_rw(s, l) >= 0 {
+        grw = find_gvar_rw(s, l)
+        emit_hex("488D0D")
+        add_rw_reloc(grw)
+        emit_hex("488901")
+        return
+    }
+    slot = find_or_add_var(s, l)
+    emit_store_var_rax(slot)
+}
+
+fn emit_os_envp() {
+    if g_win64 == 1 {
+        emit_hex("4831C0")
+    } else {
+        emit_hex("488D05")
+        add_rw_reloc(16)
+        emit_hex("488B00")
+    }
+}
+
+fn parse_pair_assign(idx: i64) {
+    s1 = tok.start[idx]; l1 = tok.length[idx]
+    s2 = tok.start[idx + 2]; l2 = tok.length[idx + 2]
+    g_tok_i = idx + 4
+    if is_tuple_lit(g_tok_i) == 1 {
+        parse_pair_lit()
+    } else {
+        parse_expr()
+    }
+    emit_u8(0x52)
+    emit_store_ident_rax(s1, l1)
+    emit_u8(0x58)
+    emit_store_ident_rax(s2, l2)
+}
 
 # Agregaty tabel (`t.sum(c)`, `t.min(c)`, `t.max(c)`, `t.avg(c)`) idą ścieżką AVX2/skalarną dla
 # elementów 8-bajtowych. Dla kolumn `u8`/`u32` (v0.9.25) liczyłyby śmieci, więc jest twardy błąd
@@ -639,6 +727,143 @@ fn frame_bufs_patch(fbytes: i64, base: i64) -> i64 {
         return ((fbytes + g_fn_fbuf_bytes) + 15) & -16
     }
     return fbytes
+}
+
+# ---------------------------------------------------------------------------
+# `match` jako WYRAŻENIE (v0.9.28): `r = match x { case 1 { 10 } case 2 | 3 { 20 } else { 30 } }`.
+# Forma instrukcji zostaje bez zmian (`parse_match_stmt`); tutaj jest wariant wartościujący.
+# Obsługiwane wzorce w pozycji wyrażenia: literał liczbowy (także ujemny), alternatywy `|`,
+# zakres `a..b` i `else`. Wzorce strukturalne (Ok/Err/Some/None, stringi, warianty enuma, `x =>`)
+# zostają w formie instrukcji — przy nich zwracamy czytelny komunikat zamiast zgadywać.
+# Wynik ostatniej gałęzi ląduje w slocie `dst_slot`, więc nie ma osobnej konwencji ABI.
+# ---------------------------------------------------------------------------
+# Enum z innego modułu: `mod.Enum.Variant`. Tabela `enums[]` jest płaska (bez mod_id), więc
+# prefiks modułu służy tylko czytelności — ale trzeba go zjeść, inaczej `kinds.Kind.B` kończyło
+# się na E2003 „unknown struct, table, or module 'kinds'". 1 = obsłużone (rax = wartość).
+fn try_load_mod_enum(mid_p: i64, es: i64, el: i64) -> i64 {
+    if mid_p <= 0 or peek_kind() != 29 or tok.kind[g_tok_i + 1] != 1 { return 0 }
+    e_m = find_enum_idx(es, el, tok.start[g_tok_i + 1], tok.length[g_tok_i + 1])
+    if e_m < 0 { return 0 }
+    g_tok_i = g_tok_i + 2
+    emit_hex("48B8")
+    emit_u64(enums.val[e_m])
+    return 1
+}
+
+fn emit_match_expr(dst_slot: i64) -> i64 {
+    mtok = g_tok_i
+    adv()
+    sub_slot = (g_var_cnt - g_var_base) + 1
+    alloc_anon_slots(1)
+    parse_expr()
+    emit_store_var_rax(sub_slot)
+    skip_newlines()
+    if peek_kind() != 13 {
+        diag_err(mtok, "E2001", "`match` as an expression needs a `{ ... }` block of arms")
+        g_tok_i = mtok + 1
+        return 0
+    }
+    eat(13)
+    ends = g_mend_top
+    narm = 0
+    loop 1 == 1 {
+        skip_newlines()
+        if peek_kind() == 14 or peek_kind() == 12 { break }
+        if tok.kind[g_tok_i] != 1 {
+            diag_err(g_tok_i, "E2001", "every `match` arm must start with `case`, `else`, or a pattern")
+            return 0
+        }
+        if tok_is(tok.start[g_tok_i], tok.length[g_tok_i], "else") == 1 {
+            adv()
+            parse_match_arm_value(dst_slot)
+            narm += 1
+            break
+        }
+        if tok_is(tok.start[g_tok_i], tok.length[g_tok_i], "case") == 1 { adv() }
+        # wzorce: `lit`, `lit | lit | ...`, `a..b`; `je` celuje w ciało gałęzi (`kind` 0),
+        # `jne`/`jl` w test następnej gałęzi (`kind` 1) — oba dokańczane po sparsowaniu wzorców.
+        qbase = g_meq_cnt
+        loop 1 == 1 {
+            neg = 0
+            if peek_kind() == 8 { neg = 1; adv() }
+            if peek_kind() != 2 and peek_kind() != 3 {
+                diag_err(g_tok_i, "E2001", "`match` as an expression supports numeric literals, `a..b` ranges, `|` alternatives and `else`; use the statement form for structural patterns")
+                return 0
+            }
+            lo = tok.ival[g_tok_i]
+            if neg == 1 { lo = 0 - lo }
+            adv()
+            emit_hu32("488B85", 0 - sub_slot * 8)
+            emit_hex("483D")
+            emit_u32(lo)
+            if peek_kind() == 35 {
+                # zakres: `jl` -> inna gałąź, `cmp sub, hi; jle` -> ciało
+                meq.pos[g_meq_cnt] = emit_jcc(0x8C)
+                meq.kind[g_meq_cnt] = 1
+                g_meq_cnt += 1
+                adv()
+                hneg = 0
+                if peek_kind() == 8 { hneg = 1; adv() }
+                if peek_kind() != 2 and peek_kind() != 3 {
+                    diag_err(g_tok_i, "E2001", "a `match` range needs a numeric upper bound (`a..b`)")
+                    return 0
+                }
+                hi = tok.ival[g_tok_i]
+                if hneg == 1 { hi = 0 - hi }
+                adv()
+                emit_hu32("488B85", 0 - sub_slot * 8)
+                emit_hex("483D")
+                emit_u32(hi)
+                meq.pos[g_meq_cnt] = emit_jcc(0x8E)
+                meq.kind[g_meq_cnt] = 0
+                g_meq_cnt += 1
+            } else {
+                meq.pos[g_meq_cnt] = emit_jcc(0x84)
+                meq.kind[g_meq_cnt] = 0
+                g_meq_cnt += 1
+            }
+            if peek_kind() == 25 { adv() } else { break }
+        }
+        # żadna alternatywa nie pasuje -> następna gałąź (patch po ciele)
+        p_fail = emit_jmp()
+        body = g_code_len
+        for k in qbase..g_meq_cnt {
+            if meq.kind[k] == 0 { patch_rel32(meq.pos[k], body) }
+        }
+        parse_match_arm_value(dst_slot)
+        narm += 1
+        emit_u8(0xE9)
+        mends.patch_pos[g_mend_top] = g_code_len
+        g_mend_top += 1
+        emit_u32(0)
+        patch_rel32(p_fail, g_code_len)
+        for k in qbase..g_meq_cnt {
+            if meq.kind[k] == 1 { patch_rel32(meq.pos[k], g_code_len) }
+        }
+        g_meq_cnt = qbase
+    }
+    skip_newlines()
+    eat_req(14)
+    if narm == 0 {
+        diag_err(mtok, "E2001", "`match` as an expression needs at least one arm")
+        return 0
+    }
+    for k in ends..g_mend_top {
+        patch_rel32(mends.patch_pos[k], g_code_len)
+    }
+    g_mend_top = ends
+    emit_hu32("488B85", 0 - dst_slot * 8)
+    return 1
+}
+
+fn parse_match_arm_value(dst_slot: i64) {
+    skip_newlines()
+    eat_req(13)
+    skip_newlines()
+    parse_expr()
+    emit_store_var_rax(dst_slot)
+    skip_newlines()
+    eat_req(14)
 }
 
 # `q = p`, gdzie `p` jest zmienną slice: trzeba skopiować WSKAŹNIK I DŁUGOŚĆ i zarejestrować

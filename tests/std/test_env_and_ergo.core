@@ -1,0 +1,72 @@
+//! Unit tests for Paczka 1 ergonomics:
+//! - unified eval_const_expr (const, enum, buf, table, var [N]i64, var init)
+//! - 2-element tuples (i64, i64) on (rax, rdx) ABI
+//! - single-line slice copy before `}`
+//! - zero-syscall std.env (os.envp(), get_raw, get)
+
+import std.env
+
+enum Kind {
+    BASE = 4
+    STEP = 2 + 2
+}
+
+const A = 16
+const B = (A + Kind.BASE) * 2
+buf b_expr[A * B]
+table t_expr[B / 2] {
+    v: i64
+}
+var g_expr: i64 = (1 << 8) | 7
+
+fn minmax(a: i64, b: i64) -> (i64, i64) {
+    if a < b { return (a, b) }
+    return (b, a)
+}
+
+fn swap_pair(a: i64, b: i64) -> (i64, i64) = (b, a)
+
+test "eval_const_expr works in const, enum, buf, table, var" {
+    assert(B == 40)
+    assert(Kind.STEP == 4)
+    assert(g_expr == 263)
+    b_expr[0] = 42
+    b_expr[A * B - 1] = 99
+    assert(b_expr[0] == 42)
+    assert(b_expr[639] == 99)
+    t_expr.v[19] = 1234
+    assert(t_expr.v[19] == 1234)
+    var arr: [A + 1]i64
+    arr[0] = 7
+    arr[16] = 88
+    assert(arr[0] == 7 and arr[16] == 88)
+}
+
+test "2-tuples (i64, i64) return, unpack, swap, discard" {
+    lo, hi = minmax(9, 3)
+    assert(lo == 3 and hi == 9)
+    lo, hi = (hi, lo)
+    assert(lo == 9 and hi == 3)
+    x, y = swap_pair(10, 25)
+    assert(x == 25 and y == 10)
+    _, only_hi = minmax(2, 8)
+    assert(only_hi == 8)
+}
+
+test "single-line slice copy before closing brace" {
+    s = "abc"
+    t = "z"
+    if 1 == 1 { t = s }
+    assert(t.len == 3 and t[0] == 97 and t[2] == 99)
+}
+
+test "std.env reads process environment via kernel envp" {
+    ep = env.envp_ptr()
+    assert(ep != 0)
+    vp, vl = env.get_raw("PATH")
+    assert(vp != 0 and vl > 0)
+    p = env.get("PATH")
+    assert(p.len == vl)
+    miss = env.get("STRATA_NONEXISTENT_VAR_999")
+    assert(miss.len == 0)
+}

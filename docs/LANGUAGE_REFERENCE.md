@@ -216,6 +216,26 @@ A `.core` file contains top-level declarations (`import`, `const`, `type`, `enum
       None { print("none") }
   }
   ```
+- **`match` as an expression (since `v0.9.28`):** the statement form above stays, and a `match`
+  block may also stand where a value is expected — `r = match n { ... }` and `return match n { ... }`.
+  In expression position every arm body is a single expression `{ <expr> }`:
+  ```strata
+  r = match n {
+      case 0 { 100 }
+      case 1 | 2 | 3 { 200 }      # `|` alternatives
+      case 10..20 { 300 }         # inclusive range `a..b`
+      else { 400 }
+  }
+  ```
+  Supported patterns in expression position: numeric literals (negative too), `|` alternatives,
+  `a..b` ranges and `else`. Structural patterns (`Ok`/`Err`/`Some`/`None`, string literals, enum
+  variants, `x =>` bindings) are **statement-only** — using them here is a hard error pointing at
+  the statement form, never a silent miscompile.
+- **Cross-module `pub enum` / `pub struct` (since `v0.9.28`):** a type exported from another module
+  is reachable with its module prefix — `kinds.Kind.B` for an enum variant and
+  `p = kinds.Point(3, 4)` for a struct constructor; fields then read normally (`p.x`). The prefix is
+  documentation only (enums/structs live in one flat namespace), so `Kind.B` bare also still works
+  when the enum is in the current module.
 - **Cleanup (`defer`):** executes in LIFO order on every exit path from the enclosing function or scope (files, sockets, handles).
 - **Scoped arena rewind (`scope a { ... }`):** saves arena cursor `[a + 16]` on entry and resets LIFO on fall-through, nested scopes, early `return`, `break`/`continue`, and `?` (max nesting `< 32`). Under `-g`, freed bytes are poisoned with `0xDD` (0 B overhead in release) and escaping `[]u8` slices emit a compile-time warning.
 - **Return:** `return expr`, or bare `return` in void functions.
