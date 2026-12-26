@@ -1258,3 +1258,71 @@ fn parse_for_reg(disp: i64, v_idx_f: i64) {
     emit_for_reg_pop(rg)
     g_push_pos = -1
 }
+
+# ---- v0.9.33: casty `expr as Typ` ------------------------------------------------------------
+# Wartości f64 jeżdżą w GPR-ach jako bit-pattern IEEE-754, więc konwersje idą przez xmm0.
+fn emit_cast_to(at_tok: i64, ts: i64, tl: i64) -> i64 {
+    if tok_is(ts, tl, "i64") == 1 {
+        if g_expr_is_f64 == 1 {
+            emit_hex("66480F6EC0F2480F2CC0")   # movq xmm0, rax; cvttsd2si rax, xmm0
+            g_expr_is_f64 = 0
+        }
+        return 1
+    }
+    if tok_is(ts, tl, "f64") == 1 {
+        if g_expr_is_f64 == 0 {
+            emit_hex("66480F6EC0F20F2AC066480F7EC0")   # movq xmm0,rax; cvtsi2sd xmm0,xmm0; movq rax,xmm0
+            g_expr_is_f64 = 1
+        }
+        return 1
+    }
+    if tok_is(ts, tl, "u8") == 1 {
+        if g_expr_is_f64 == 1 {
+            emit_hex("66480F6EC0F2480F2CC0")   # najpierw f64 -> i64
+            g_expr_is_f64 = 0
+        }
+        emit_hex("0FB6C0")                    # movzx eax, al  — obcina do 8 bitów, zeruje górę
+        return 1
+    }
+    if tok_is(ts, tl, "u32") == 1 {
+        if g_expr_is_f64 == 1 {
+            emit_hex("66480F6EC0F2480F2CC0")
+            g_expr_is_f64 = 0
+        }
+        emit_hex("89C0")                      # mov eax, eax — obcina do 32 bitów, zeruje górę
+        return 1
+    }
+    return 0
+}
+
+# `{x as u8}` w interpolacji: `as` jest sam w sobie operatorem, więc musi wystarczyć jako
+# "dowód na wyrażenie" w find_interp_end (inaczej string zostaje literałem z klamrami).
+fn interp_has_as_kw(s_start: i64, j: i64, s_len: i64) -> i64 {
+    if j + 2 >= s_len { return 0 }
+    if src[s_start + j] != 97 or src[s_start + j + 1] != 115 { return 0 }
+    if j > 0 and is_ident_cont_ch(src[s_start + j - 1]) == 1 { return 0 }
+    if is_ident_cont_ch(src[s_start + j + 2]) == 1 { return 0 }
+    return 1
+}
+
+# `as` wiąże ciaśniej niż operatory binarne, a luźniej niż postfix (`p.x as u8`, `f(a) as i64`).
+fn parse_cast() {
+    parse_postfix()
+    loop peek_kind() == 1 and tok_is(tok.start[g_tok_i], tok.length[g_tok_i], "as") == 1 {
+        at_tok = g_tok_i
+        g_tok_i += 1
+        if tok.kind[g_tok_i] != 1 {
+            diag_err(at_tok, "E8026", "`as` needs a type name: i64, u8, u32, or f64")
+            return
+        }
+        if emit_cast_to(at_tok, tok.start[g_tok_i], tok.length[g_tok_i]) == 0 {
+            diag_err(at_tok, "E8026", "unsupported cast target: only i64, u8, u32, and f64 exist")
+            g_tok_i += 1
+            return
+        }
+        g_tok_i += 1
+        g_expr_nt_p1 = 0
+        g_expr_is_slice = 0
+        g_expr_from_scope = 0
+    }
+}

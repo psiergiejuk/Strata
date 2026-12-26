@@ -47,6 +47,7 @@ A `.core` file contains top-level declarations (`import`, `const`, `type`, `enum
 | Logical | `and`, `or` (short-circuit), `not` |
 | Assignment | `=`, `+=`, `-=`, `*=`, `/=`, `%=` |
 | Arrows & delimiters | `->`, `=>`, `..`, `(`, `)`, `{`, `}`, `[`, `]`, `,`, `:`, `.`, `?` |
+| Casts | `expr as T` — `T` ∈ `i64`, `u8`, `u32`, `f64` (postfix, binds tighter than `*`; unknown target is `E8026`) |
 
 ---
 
@@ -67,6 +68,35 @@ A `.core` file contains top-level declarations (`import`, `const`, `type`, `enum
 | `table name[N] { ... }` | Deterministic `mmap`/`munmap` arena | `@layout(SoA)` default (column stride 8 B, AVX2-eligible) or `@layout(AoS)` |
 | `table name[N] = [...]` | Static 1-column `v: i64` SoA table | Accessed via `name.v[i]`; supports hex, negative ints, multiline, trailing comma |
 | `buf name[N]` | Contiguous zero-initialized byte arena | `name.ptr` gives raw `i64` pointer; `name[i]` reads/writes `u8` |
+
+### Numeric Casts (`expr as T`, since `v0.9.33`)
+
+`as` is a **postfix** operator that binds tighter than every binary operator and looser than
+postfix forms, so `p.x as u8`, `f(a) as i64` and `255 as u8 * 2` (= `(255 as u8) * 2` = `510`)
+all mean what they look like. Before `v0.9.33` the word `as` was just an identifier in the token
+stream and every cast died on `E1001 unexpected token`.
+
+| Cast | Emitted code | Result |
+| --- | --- | --- |
+| `x as u8` | `movzx eax, al` | low 8 bits, upper bits **zeroed** (`300 as u8` → `44`, `-1 as u8` → `255`) |
+| `x as u32` | `mov eax, eax` | low 32 bits, upper 32 bits zeroed (`-1 as u32` → `4294967295`) |
+| `x as i64` (from `f64`) | `cvttsd2si` | truncation **toward zero** (`3.9` → `3`, `-2.7` → `-2`) |
+| `x as i64` (from integer) | nothing | identity — integers are already `i64` slots |
+| `x as f64` (from integer) | `cvtsi2sd` | IEEE-754 binary64 bit-pattern in the GPR (`as f64` is free on an `f64`) |
+
+Notes that save debugging time:
+
+- The only accepted targets are `i64`, `u8`, `u32` and `f64`; anything else (including `i8`,
+  `i16`, `u16`, `u64` and `[]u8`) is a hard `E8026` — narrow integer *types* are storage widths,
+  not cast targets.
+- A cast needs a type name: `x as` and `x as 7` are `E8026` too, not a silent no-op.
+- An unknown target consumes one token before the error, so `x as u16` reports **one** diagnostic
+  instead of an `E1001` cascade.
+- Casts work inside interpolation (`"{v as u8}"`, `"{9 as f64 / 2 as f64}"` → `4.500000`),
+  in call arguments, in `if` conditions and on table/`buf` elements (`b[0] as u8`).
+- `f64` values travel as bit-patterns in GPRs, so `print(1 as f64)` prints the **pattern**
+  (`4607182418800017408`), exactly like `print(1.5)` does today. Use interpolation to format:
+  `print("x={1 as f64}")` → `x=1.000000`. (Pre-existing `f64` printing behaviour, not a cast rule.)
 
 ### Constants & Globals
 - **Integer constant:** `const LIMIT = 1024` (must fit signed `i64`), and since `v0.9.23` the value is
@@ -178,6 +208,9 @@ A `.core` file contains top-level declarations (`import`, `const`, `type`, `enum
       else => 1
   }
   ```
+- **Casts in expressions (`v0.9.33`):** `x as u8`, `x as u32`, `x as i64`, `x as f64` — see
+  [Numeric Casts](#numeric-casts-expr-as-t-since-v0933). `as` needs no parentheses and is
+  understood by `print`/`fmt` interpolation (`"{v as u8}"`).
 - **Slice equality:** `s == "lit"`, `s != "lit"`, `"lit" == s` work directly on `[]u8` slice variables and parameters.
 - **Raw slice construction:** `slice_from_raw(ptr, len) -> []u8`.
 - **`print(...)` interpolation:** automatically appends `\n` (omit trailing `\n`). `{expr}` interpolates integers, `f64`, `[]u8`, calls, comparisons, and bitwise ops while preserving JSON braces (`{"k":1}`).
@@ -495,7 +528,8 @@ Do **not** expect or generate:
 - `closures` / lambdas / function pointers as first-class values
 - `async` / `await`
 - Garbage collection or implicit `malloc`
-- `table.count` with `>=`, `<=`, or `!=`
+- cast targets other than `i64` / `u8` / `u32` / `f64` (no `i8`, `i16`, `u16`, `u64`, no pointer/
+  `[]u8` casts — use `slice_from_raw(p, n)`), `E8026`
 - `scope arena(N) as a { ... }` or `with arena { ... }` (use explicit `a = arena.new(N)`, `scope a { ... }`, `arena.destroy(a)`)
 - Variable try syntax (`m?`) or mixing `Option<T>` and `Result<T, E>` in one function
 

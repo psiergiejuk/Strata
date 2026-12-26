@@ -146,6 +146,50 @@ run_diag_bundle() {
     fi
 }
 
+# Klasyfikacja awarii stage1 (v0.9.33): stary seed nie mówi „jestem za stary", tylko sypie
+# kaskadą fałszywych `undeclared variable` — kompilatory sprzed v0.9.15 nie mają guardów tabel
+# i po cichu rozjeżdżają pamięć. Zmierzone: 453 772 B źródła przechodzi, 462 253 B już nie.
+# 0 = brak diagnozy, 2 = seed nie umie skompilować nawet 3 linii, 3 = seed za stary na to źródło.
+classify_seed_failure() {
+    seed="$1"
+    src="$2"
+    err_log="$3"
+    smoke_src="$LOG_DIR/seed_smoke.core"
+    printf 'fn smoke_fn() -> i64 { return 1 }\nprint("smoke={smoke_fn()}")\nexit(0)\n' > "$smoke_src"
+    if ! "$seed" "$smoke_src" "$LOG_DIR/seed_smoke.bin" >"$LOG_DIR/seed_smoke.out" 2>"$LOG_DIR/seed_smoke.err"; then
+        {
+            echo ""
+            echo "=================================================================="
+            echo "error: SEED BINARY IS UNUSABLE — $seed cannot compile a 3-line program."
+            echo "       seed: $(file_size "$seed") B  sha256=$(file_sha256 "$seed")"
+            echo "       Rebuild or restore the compiler seed; nothing else can be diagnosed."
+            echo "=================================================================="
+        } >&2
+        return 2
+    fi
+    if grep -q "undeclared variable" "$err_log" 2>/dev/null; then
+        {
+            echo ""
+            echo "=================================================================="
+            echo "error: STALE SEED — $seed cannot compile the current source."
+            echo "       seed:   $(file_size "$seed") B  sha256=$(file_sha256 "$seed")"
+            echo "       source: $(file_size "$src") B  sha256=$(file_sha256 "$src")"
+            echo ""
+            echo "       This is the seed's capacity, not a bug in the source: pre-v0.9.15 seeds"
+            echo "       overflow their tables on sources above ~460 KB and then report a cascade"
+            echo "       of bogus 'undeclared variable' errors. The same source compiles fine with"
+            echo "       a compiler built one round earlier."
+            echo ""
+            echo "       Fix: refresh the seed with a newer build, e.g."
+            echo "           ./build/stratac   ->   bin/stratac"
+            echo "       (or 'make promote RELEASE=1' when cutting a release)."
+            echo "=================================================================="
+        } >&2
+        return 3
+    fi
+    return 0
+}
+
 cmd="${1:-}"
 shift || true
 
@@ -191,6 +235,13 @@ case "$cmd" in
 
         if [ "$rc" -ne 0 ]; then
             run_diag_bundle "$stage" "$compiler" "$src" "$out" "$rc" "$elapsed" "$out_log" "$err_log"
+            if [ "$stage" = "stage1" ]; then
+                set +e
+                classify_seed_failure "$compiler" "$src" "$err_log"
+                cls=$?
+                set -e
+                if [ "$cls" -eq 2 ] || [ "$cls" -eq 3 ]; then exit 3; fi
+            fi
             exit "$rc"
         fi
         if [ ! -s "$out" ]; then
@@ -209,6 +260,32 @@ case "$cmd" in
             fi
         fi
         printf '  [OK] %-14s %7s B  sha256=%.12s  (%ss)\n' "$stage" "$(file_size "$out")" "$(file_sha256 "$out")" "$elapsed"
+        ;;
+
+    seedcheck)
+        # `bootstrap_diag.sh seedcheck <seed> <src>` — preflight seeda bez bootstrapu (używa test.sh):
+        # najpierw realnie kompiluje <src> seedem, potem klasyfikuje porażkę (2 = seed martwy,
+        # 3 = seed przestarzały / za mały na dzisiejsze źródło, 1 = inna przyczyna).
+        seed_c="$1"
+        src_c="$2"
+        set +e
+        "$seed_c" "$src_c" "$LOG_DIR/seedcheck.bin" >"$LOG_DIR/seedcheck.out" 2>"$LOG_DIR/seedcheck.err"
+        sc_rc=$?
+        set -e
+        rm -f "$LOG_DIR/seedcheck.bin"
+        if [ "$sc_rc" -eq 0 ]; then
+            echo "seed check: $seed_c compiled $src_c — the seed is current"
+            exit 0
+        fi
+        set +e
+        classify_seed_failure "$seed_c" "$src_c" "$LOG_DIR/seedcheck.err"
+        cls_c=$?
+        set -e
+        case "$cls_c" in
+            2) exit 2 ;;
+            3) exit 3 ;;
+            *) echo "seed check: $seed_c failed (rc=$sc_rc) but is not a stale seed — see $LOG_DIR/seedcheck.err" >&2 ; exit 1 ;;
+        esac
         ;;
 
     compare)
@@ -238,7 +315,7 @@ case "$cmd" in
         ;;
 
     *)
-        echo "usage: $0 {probe|stage|compare|clean} ..." >&2
+        echo "usage: $0 {probe|stage|compare|seedcheck|clean} ..." >&2
         exit 2
         ;;
 esac

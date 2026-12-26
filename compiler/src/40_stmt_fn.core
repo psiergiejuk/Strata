@@ -1746,7 +1746,7 @@ fn find_interp_end(s_start: i64, s_len: i64, pos: i64) -> i64 {
         } else if ch == 125 {
             depth -= 1
             if depth == 0 { break }
-        } else if ch == 43 or ch == 45 or ch == 42 or ch == 47 or ch == 37 or ch == 40 or ch == 91 or ch == 46 or ch == 61 or ch == 33 or ch == 60 or ch == 62 or ch == 38 or ch == 124 or ch == 94 {
+        } else if ch == 43 or ch == 45 or ch == 42 or ch == 47 or ch == 37 or ch == 40 or ch == 91 or ch == 46 or ch == 61 or ch == 33 or ch == 60 or ch == 62 or ch == 38 or ch == 124 or ch == 94 or interp_has_as_kw(s_start, j, s_len) == 1 {
             has_expr_tok = 1
         }
         j += 1
@@ -2273,6 +2273,7 @@ fn parse_guard() {
 fn parse_if() {
     if_ln = cov_tok_line(tok.start[g_tok_i])
     adv()
+    if try_if_cmov() == 1 { return }
     cj_b = g_cj_top
     parse_cond_jfalse_push()
     cov_emit_branch(if_ln, 1)
@@ -2767,14 +2768,31 @@ fn parse_fn() {
             g_tco_loop_off = g_code_len
         }
     }
+    if g_tco_active == 0 and is_clone == 0 and g_bounds_chk == 0 and g_in_test == 0 and g_mock_cnt == 0 and nparams >= 1 and nparams <= 4 and g_fn_ret_sl == 0 and g_fn_ret_sid_p1 == 0 and g_fn_ret_pair == 0 and g_slvar_cnt == saved_slv and g_fvar_cnt == saved_fv and g_svar_cnt == saved_sv and peek_kind() == 13 {
+        if scan_fn_has_direct_tco(ns, nl) == 1 {
+            g_tco_ns = ns
+            g_tco_nl = nl
+            g_tco_acc_disp = nparams
+            g_tco_active = 2
+            g_tco_loop_off = g_code_len
+        }
+    }
 
     is_expr_fn = 0
     if peek_kind() == 6 {
         adv()
+        expr_fn_tok = g_tok_i
         is_expr_fn = 1
         if g_fn_ret_pair == 1 and is_tuple_lit(g_tok_i) == 1 { parse_pair_lit() } else { parse_value() }
+        if is_clone == 0 and g_fn_ret_sl == 0 and g_fn_ret_sid_p1 == 0 and g_fn_ret_pair == 0 and g_fn_ret_nt_p1 == 0 and g_slvar_cnt == saved_slv and g_fvar_cnt == saved_fv and g_svar_cnt == saved_sv {
+            mark_fn_inlineable(fid, expr_fn_tok, g_tok_i, nparams)
+        }
     } else {
+        body_fn_tok = g_tok_i
         parse_block()
+        if is_clone == 0 and g_fn_ret_sl == 0 and g_fn_ret_sid_p1 == 0 and g_fn_ret_pair == 0 and g_fn_ret_nt_p1 == 0 and g_slvar_cnt == saved_slv and g_fvar_cnt == saved_fv and g_svar_cnt == saved_sv {
+            mark_block_fn_inlineable(fid, body_fn_tok, nparams)
+        }
     }
 
     nloc = g_var_cnt - g_var_base
@@ -3469,6 +3487,9 @@ fn parse_stmt() -> i64 {
             emit_hex("4889EC5DC3")
             return 0
         }
+        if handled_sl == 0 and g_tco_active == 2 and g_defer_cnt == g_defer_base and g_scope_cnt == g_scope_base {
+            if try_emit_direct_tco() == 1 { return 0 }
+        }
         if handled_sl == 0 {
             if peek_kind() == 11 or peek_kind() == 14 or peek_kind() == 12 {
                 emit_hu32("48C7C0", 0)
@@ -3489,6 +3510,7 @@ fn parse_stmt() -> i64 {
             emit_defers()
             emit_hex("5A58")
         }
+        emit_lreg_restore_for_ret()
         emit_hex("4889EC5DC3")
         return 0
     }

@@ -28,9 +28,22 @@ cd Strata
 # 3-stage self-hosted fixed-point build (seed -> stratac0 -> stratac1 -> stratac.tmp, bit-exact cmp)
 make bootstrap
 
-# Verify all 29 zero-Python native test groups + Golden Rules (9/9)
+# Verify all 39 zero-Python native test groups + Golden Rules (9/9)
 ./scripts/test.sh
 ```
+
+**If `make bootstrap` dies on a cascade of `undeclared variable` errors, the seed is stale, not the
+source.** Check that first — it costs one second instead of a 3 000-line log:
+
+```bash
+# preflight: can bin/stratac still compile today's source? (exit 0 = yes, 3 = stale, 2 = dead)
+sh scripts/bootstrap_diag.sh seedcheck bin/stratac build/stratac_all.core
+```
+
+`exit 3` prints `error: STALE SEED — … cannot compile the current source` with the sizes and
+SHA-256 of both the seed and the source plus the fix (`./build/stratac` → `bin/stratac`);
+`exit 2` prints `error: SEED BINARY IS UNUSABLE` when the seed cannot compile even a three-line
+program. During `make bootstrap` the same classification runs automatically when `stage1` fails.
 
 After bootstrapping, `build/` holds all 9 zero-`libc` W^X binaries:
 

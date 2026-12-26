@@ -1,0 +1,82 @@
+//! v0.9.33: casty `expr as Typ` — `i64`, `u8`, `u32`, `f64`.
+//!
+//! Do `v0.9.33` `x as u8` kończyło się `E1001 unexpected token`: słowo `as` było tylko
+//! identyfikatorem w strumieniu tokenów. Teraz `as` jest postfiksowym operatorem o
+//! pierwszeństwie między postfiksem a `*`:
+//!
+//!   `p.x as u8`      → `(p.x) as u8`
+//!   `f(a) as i64`    → `(f(a)) as i64`
+//!   `255 as u8 * 2`  → `(255 as u8) * 2`   (nie `255 as (u8 * 2)`)
+//!
+//! Semantyka: `u8`/`u32` obcinają do 8/32 bitów i ZERUJĄ górę (`movzx eax, al` / `mov eax, eax`),
+//! `f64`→`i64` obcina w stronę zera (`cvttsd2si`), `i64`→`f64` to `cvtsi2sd`. Wartości `f64`
+//! jeżdżą w GPR-ach jako bit-pattern, więc konwersja przechodzi przez `xmm0`.
+
+fn id8(x: i64) -> i64 = x as u8
+
+@tag("lang")
+test "as u8 obcina do 8 bitów i zeruje górę" {
+    assert(300 as u8 == 44)
+    assert(0xFF as u8 == 255)
+    assert(1000 as u8 == 232)
+    assert((0 - 1) as u8 == 255)
+}
+
+@tag("lang")
+test "as u32 obcina do 32 bitów i zeruje górę" {
+    assert(4294967298 as u32 == 2)
+    assert((0 - 1) as u32 == 4294967295)
+    assert(7 as u32 == 7)
+}
+
+@tag("lang")
+test "as i64 obcina f64 w stronę zera" {
+    assert(3.9 as i64 == 3)
+    assert((0.0 - 2.7) as i64 == -2)
+    assert((1.5 + 2.25) as i64 == 3)
+}
+
+@tag("lang")
+test "as f64 i z powrotem do i64" {
+    x = 3 as f64
+    assert(x as i64 == 3)
+    assert((7 as f64 + 0.5) as i64 == 7)
+    assert((7 as f64 + 0.5) as i64 * 2 == 14)
+    assert((9 as f64 / 2 as f64) as i64 == 4)
+}
+
+@tag("lang")
+test "as wiaze ciasniej niz operatory binarne" {
+    assert(255 as u8 * 2 == 510)
+    assert(2 + 300 as u8 == 46)
+    assert(300 as u8 + (0 - 1) as u8 == 299)
+}
+
+@tag("lang")
+test "as wiaze luzniej niz postfix i nawiasy" {
+    assert((300 as u8) as i64 == 44)
+    buf b[4]
+    b[0] = 300
+    assert(b[0] as u8 == 44)
+    assert((b[0] as u8) as i64 == 44)
+}
+
+@tag("lang")
+test "as dziala w argumencie wywolania i w warunku if" {
+    assert(id8(300) == 44)
+    assert(id8(5) == 5)
+    if 300 as u8 == 44 {
+        assert(1 == 1)
+    } else {
+        assert(1 == 0)
+    }
+}
+
+@tag("lang")
+test "podwojny cast i cast zmiennej" {
+    v = 300
+    assert(v as u8 == 44)
+    assert(v as u32 == 300)
+    v = v as u8
+    assert(v == 44)
+}
