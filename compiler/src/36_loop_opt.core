@@ -80,47 +80,33 @@ fn emit_mov_rax_imm(v: i64) {
 }
 
 fn emit_sib_tbl_store_reg(rg: i64, op_t: i64) {
-    if rg == 3 {
-        if op_t == 32 { emit_hex("480104D9") }
-        else if op_t == 33 { emit_hex("482904D9") }
-        else if op_t == 34 { emit_hex("480FAF04D9488904D9") }
-        else { emit_hex("488904D9") }
-        return
-    }
-    sib = 0xC1 | ((rg - 8) << 3)
+    rex = 0x48
+    if rg >= 8 { rex = 0x4A }
+    sib = 0xC1 | ((rg & 7) << 3)
     if op_t == 32 {
-        emit_u8(0x4A); emit_u8(0x01); emit_u8(0x04); emit_u8(sib)
+        emit_u8(rex); emit_u8(0x01); emit_u8(0x04); emit_u8(sib)
     } else if op_t == 33 {
-        emit_u8(0x4A); emit_u8(0x29); emit_u8(0x04); emit_u8(sib)
+        emit_u8(rex); emit_u8(0x29); emit_u8(0x04); emit_u8(sib)
     } else if op_t == 34 {
-        emit_u8(0x4A); emit_u8(0x0F); emit_u8(0xAF); emit_u8(0x04); emit_u8(sib)
-        emit_u8(0x4A); emit_u8(0x89); emit_u8(0x04); emit_u8(sib)
+        emit_u8(rex); emit_u8(0x0F); emit_u8(0xAF); emit_u8(0x04); emit_u8(sib)
+        emit_u8(rex); emit_u8(0x89); emit_u8(0x04); emit_u8(sib)
     } else {
-        emit_u8(0x4A); emit_u8(0x89); emit_u8(0x04); emit_u8(sib)
+        emit_u8(rex); emit_u8(0x89); emit_u8(0x04); emit_u8(sib)
     }
 }
 
 fn emit_sib_tbl_store_reg_w(rg: i64, op_t: i64, ew: i64) {
     if ew == 8 { emit_sib_tbl_store_reg(rg, op_t); return }
+    r = rg & 7
     if ew == 4 {
-        if rg == 3 {
-            if op_t == 6 { emit_hex("890499") } else if op_t == 32 { emit_hex("010499") } else { emit_hex("290499") }
-            return
-        }
-        sib4 = 0x81 | ((rg - 8) << 3)
-        emit_u8(0x42)
+        if rg >= 8 { emit_u8(0x42) }
         if op_t == 6 { emit_u8(0x89) } else if op_t == 32 { emit_u8(0x01) } else { emit_u8(0x29) }
-        emit_u8(0x04); emit_u8(sib4)
+        emit_u8(0x04); emit_u8(0x81 | (r << 3))
         return
     }
-    if rg == 3 {
-        if op_t == 6 { emit_hex("880419") } else if op_t == 32 { emit_hex("000419") } else { emit_hex("280419") }
-        return
-    }
-    sib1 = 0x01 | ((rg - 8) << 3)
-    emit_u8(0x42)
+    if rg >= 8 { emit_u8(0x42) }
     if op_t == 6 { emit_u8(0x88) } else if op_t == 32 { emit_u8(0x00) } else { emit_u8(0x28) }
-    emit_u8(0x04); emit_u8(sib1)
+    emit_u8(0x04); emit_u8(0x01 | (r << 3))
 }
 
 fn emit_sib_tbl_store_rdx(op_t: i64) {
@@ -136,21 +122,16 @@ fn emit_sib_tbl_store_rdx(op_t: i64) {
 }
 
 fn emit_sib_tbl_load_reg(rg: i64, ew: i64) {
-    if rg == 3 {
-        if ew == 1 { emit_hex("0FB60419") }
-        else if ew == 4 { emit_hex("8B0499") }
-        else { emit_hex("488B04D9") }
-        return
-    }
+    r = rg & 7
     if ew == 1 {
-        sib1 = 0x01 | ((rg - 8) << 3)
-        emit_u8(0x42); emit_u8(0x0F); emit_u8(0xB6); emit_u8(0x04); emit_u8(sib1)
+        if rg >= 8 { emit_u8(0x42) }
+        emit_u8(0x0F); emit_u8(0xB6); emit_u8(0x04); emit_u8(0x01 | (r << 3))
     } else if ew == 4 {
-        sib4 = 0x81 | ((rg - 8) << 3)
-        emit_u8(0x42); emit_u8(0x8B); emit_u8(0x04); emit_u8(sib4)
+        if rg >= 8 { emit_u8(0x42) }
+        emit_u8(0x8B); emit_u8(0x04); emit_u8(0x81 | (r << 3))
     } else {
-        sib8 = 0xC1 | ((rg - 8) << 3)
-        emit_u8(0x4A); emit_u8(0x8B); emit_u8(0x04); emit_u8(sib8)
+        if rg >= 8 { emit_u8(0x4A) } else { emit_u8(0x48) }
+        emit_u8(0x8B); emit_u8(0x04); emit_u8(0xC1 | (r << 3))
     }
 }
 
@@ -170,51 +151,39 @@ fn try_tbl_load_reg_off(tid: i64, coff: i64, ew: i64) -> i64 {
     if disp == 0 or disp < -128 or disp > 127 { return 0 }
     g_tok_i = t0 + 4
     emit_load_tbl_col_ptr(tid, coff, 1)
-    if rg == 3 {
-        if ew == 1 { emit_hex("0FB64419") }
-        else if ew == 4 { emit_hex("8B4499") }
-        else { emit_hex("488B44D9") }
-        emit_u8(disp & 255)
-        return 1
-    }
+    r = rg & 7
     if ew == 1 {
-        sib1 = 0x01 | ((rg - 8) << 3)
-        emit_u8(0x42); emit_u8(0x0F); emit_u8(0xB6); emit_u8(0x44); emit_u8(sib1); emit_u8(disp & 255)
+        if rg >= 8 { emit_u8(0x42) }
+        emit_u8(0x0F); emit_u8(0xB6); emit_u8(0x44); emit_u8(0x01 | (r << 3)); emit_u8(disp & 255)
     } else if ew == 4 {
-        sib4 = 0x81 | ((rg - 8) << 3)
-        emit_u8(0x42); emit_u8(0x8B); emit_u8(0x44); emit_u8(sib4); emit_u8(disp & 255)
+        if rg >= 8 { emit_u8(0x42) }
+        emit_u8(0x8B); emit_u8(0x44); emit_u8(0x81 | (r << 3)); emit_u8(disp & 255)
     } else {
-        sib8 = 0xC1 | ((rg - 8) << 3)
-        emit_u8(0x4A); emit_u8(0x8B); emit_u8(0x44); emit_u8(sib8); emit_u8(disp & 255)
+        if rg >= 8 { emit_u8(0x4A) } else { emit_u8(0x48) }
+        emit_u8(0x8B); emit_u8(0x44); emit_u8(0xC1 | (r << 3)); emit_u8(disp & 255)
     }
     return 1
 }
 
 fn emit_sib_buf_store_reg(rg: i64, elem: i64) {
-    if rg == 3 {
-        if elem == 8 { emit_hex("488904D9") } else { emit_hex("880419") }
-        return
-    }
+    r = rg & 7
     if elem == 8 {
-        sib8 = 0xC1 | ((rg - 8) << 3)
-        emit_u8(0x4A); emit_u8(0x89); emit_u8(0x04); emit_u8(sib8)
+        if rg >= 8 { emit_u8(0x4A) } else { emit_u8(0x48) }
+        emit_u8(0x89); emit_u8(0x04); emit_u8(0xC1 | (r << 3))
     } else {
-        sib1 = 0x01 | ((rg - 8) << 3)
-        emit_u8(0x42); emit_u8(0x88); emit_u8(0x04); emit_u8(sib1)
+        if rg >= 8 { emit_u8(0x42) }
+        emit_u8(0x88); emit_u8(0x04); emit_u8(0x01 | (r << 3))
     }
 }
 
 fn emit_sib_buf_load_reg(rg: i64, elem: i64) {
-    if rg == 3 {
-        if elem == 8 { emit_hex("488B04D9") } else { emit_hex("0FB60419") }
-        return
-    }
+    r = rg & 7
     if elem == 8 {
-        sib8 = 0xC1 | ((rg - 8) << 3)
-        emit_u8(0x4A); emit_u8(0x8B); emit_u8(0x04); emit_u8(sib8)
+        if rg >= 8 { emit_u8(0x4A) } else { emit_u8(0x48) }
+        emit_u8(0x8B); emit_u8(0x04); emit_u8(0xC1 | (r << 3))
     } else {
-        sib1 = 0x01 | ((rg - 8) << 3)
-        emit_u8(0x42); emit_u8(0x0F); emit_u8(0xB6); emit_u8(0x04); emit_u8(sib1)
+        if rg >= 8 { emit_u8(0x42) }
+        emit_u8(0x0F); emit_u8(0xB6); emit_u8(0x04); emit_u8(0x01 | (r << 3))
     }
 }
 
@@ -411,13 +380,13 @@ fn emit_store_var_rax(slot: i64) {
 }
 
 fn emit_for_reg_load_mem(rg: i64, disp: i64) {
-    if rg == 3 { emit_hu32("488B9D", disp); return }
-    emit_u8(0x4C); emit_u8(0x8B); emit_u8(0x85 | ((rg - 8) << 3)); emit_u32(disp)
+    if rg >= 8 { emit_u8(0x4C) } else { emit_u8(0x48) }
+    emit_u8(0x8B); emit_u8(0x85 | ((rg & 7) << 3)); emit_u32(disp)
 }
 
 fn emit_reg_dec(rg: i64) {
-    if rg == 3 { emit_hex("48FFCB"); return }
-    emit_u8(0x49); emit_u8(0xFF); emit_u8(0xC8 + (rg - 8))
+    if rg >= 8 { emit_u8(0x49) } else { emit_u8(0x48) }
+    emit_u8(0xFF); emit_u8(0xC8 | (rg & 7))
 }
 
 fn emit_reg_addsub_reg(dst: i64, src_r: i64, is_sub: i64) {
@@ -480,39 +449,38 @@ fn emit_reg_compound(rg: i64, op: i64, rhs_tok: i64) {
     }
     g_tok_i = rhs_tok
     parse_expr()
-    if rg == 3 {
-        if op == 32 { emit_hex("4801C3") }
-        else if op == 33 { emit_hex("4829C3") }
-        else { emit_hex("480FAFD8") }
-        return
-    }
+    r = rg & 7
     if op == 32 {
-        emit_u8(0x49); emit_u8(0x01); emit_u8(0xC0 + (rg - 8))
+        if rg >= 8 { emit_u8(0x49) } else { emit_u8(0x48) }
+        emit_u8(0x01); emit_u8(0xC0 | r)
     } else if op == 33 {
-        emit_u8(0x49); emit_u8(0x29); emit_u8(0xC0 + (rg - 8))
+        if rg >= 8 { emit_u8(0x49) } else { emit_u8(0x48) }
+        emit_u8(0x29); emit_u8(0xC0 | r)
     } else {
-        emit_u8(0x4C); emit_u8(0x0F); emit_u8(0xAF); emit_u8(0xC0 | ((rg - 8) << 3))
+        if rg >= 8 { emit_u8(0x4C) } else { emit_u8(0x48) }
+        emit_u8(0x0F); emit_u8(0xAF); emit_u8(0xC0 | (r << 3))
     }
 }
 
 fn emit_mov_reg_imm(rg: i64, iv: i64) {
+    r = rg & 7
     if iv == 0 {
-        if rg == 3 { emit_hex("31DB") }
-        else { r = rg - 8; emit_u8(0x45); emit_u8(0x31); emit_u8(0xC0 | (r << 3) | r) }
+        if rg >= 8 { emit_u8(0x45) }
+        emit_u8(0x31); emit_u8(0xC0 | (r << 3) | r)
         return
     }
     if iv > 0 and iv <= 4294967295 {
-        if rg == 3 { emit_u8(0xBB); emit_u32(iv) }
-        else { emit_u8(0x41); emit_u8(0xB8 + (rg - 8)); emit_u32(iv) }
+        if rg >= 8 { emit_u8(0x41) }
+        emit_u8(0xB8 + r); emit_u32(iv)
         return
     }
     if iv >= -2147483648 and iv < 0 {
-        if rg == 3 { emit_hex("48C7C3"); emit_u32(iv) }
-        else { emit_u8(0x49); emit_u8(0xC7); emit_u8(0xC0 + (rg - 8)); emit_u32(iv) }
+        if rg >= 8 { emit_u8(0x49) } else { emit_u8(0x48) }
+        emit_u8(0xC7); emit_u8(0xC0 | r); emit_u32(iv)
         return
     }
-    if rg == 3 { emit_hex("48BB"); emit_u64(iv) }
-    else { emit_u8(0x49); emit_u8(0xB8 + (rg - 8)); emit_u64(iv) }
+    if rg >= 8 { emit_u8(0x49) } else { emit_u8(0x48) }
+    emit_u8(0xB8 + r); emit_u64(iv)
 }
 
 fn emit_mov_reg_reg(dst: i64, src_r: i64) {
@@ -771,8 +739,9 @@ fn parse_cond_clause_jcc(want_true: i64) -> i64 {
                 if _single_tok_imm(cpos + 1) == 1 {
                     iv = _single_tok_imm_val(cpos + 1)
                     if iv == 0 {
-                        if rL == 3 { emit_hex("4885DB") }
-                        else { r0 = rL - 8; emit_u8(0x4D); emit_u8(0x85); emit_u8(0xC0 | (r0 << 3) | r0) }
+                        r0 = rL & 7
+                        if rL >= 8 { emit_u8(0x4D) } else { emit_u8(0x48) }
+                        emit_u8(0x85); emit_u8(0xC0 | (r0 << 3) | r0)
                         g_tok_i = cpos + 2
                         return emit_jcc(jcc_inv)
                     }
@@ -793,7 +762,7 @@ fn parse_cond_clause_jcc(want_true: i64) -> i64 {
                     sl_r = find_var_slot(rs, rl)
                     if sl_r > 0 and find_svar_idx(rs, rl) < 0 {
                         disp_r = 0 - sl_r * 8
-                        if rL == 3 { emit_hu32("483B9D", disp_r) } else { emit_for_reg_cmp_mem(rL, disp_r) }
+                        emit_for_reg_cmp_mem(rL, disp_r)
                         g_tok_i = cpos + 2
                         return emit_jcc(jcc_inv)
                     }
@@ -980,7 +949,8 @@ fn emit_lreg_restore_for_ret() {
 }
 
 fn loop_reg_enter(start_tok: i64) -> i64 {
-    if g_bounds_chk == 1 or g_win64 == 1 or (g_for_reg_dep >= 4 and g_rbx_used != 0) { return 0 }
+    if g_bounds_chk == 1 or g_win64 == 1 { return 0 }
+    if g_for_reg_dep >= 4 and g_rbx_used != 0 and g_sdi_used == 3 { return 0 }
     nloc = g_var_cnt - g_var_base
     if nloc <= 0 { return 0 }
     if nloc > 255 { nloc = 255 }
@@ -1001,24 +971,33 @@ fn loop_reg_enter(start_tok: i64) -> i64 {
     d = 1
     has_call = 0
     has_ret = 0
+    has_sdi_bad = 0
+    if g_cov_mode == 1 { has_sdi_bad = 1 }
     loop end_tok < g_tok_cnt and d > 0 {
         tk = tok.kind[end_tok]
         if tk == 12 { return 0 }
         if tk == 13 { d += 1 }
         else if tk == 14 { d -= 1 }
         else if tk == 37 { return 0 }
+        else if tk == 3 or tk == 40 { has_sdi_bad = 1 }
         else if tk == 1 {
-            if end_tok + 1 < g_tok_cnt and tok.kind[end_tok + 1] == 4 { has_call = 1 }
             ts = tok.start[end_tok]; tl = tok.length[end_tok]
+            if end_tok + 1 < g_tok_cnt and tok.kind[end_tok + 1] == 4 {
+                if _is_guaranteed_inline_call(end_tok) == 0 { has_call = 1 }
+            }
             if tok_is(ts, tl, "return") == 1 {
                 has_ret = 1
             } else if tok_is(ts, tl, "core1") == 1 or tok_is(ts, tl, "fn") == 1 or tok_is(ts, tl, "block") == 1 or tok_is(ts, tl, "defer") == 1 or tok_is(ts, tl, "with") == 1 or tok_is(ts, tl, "scope") == 1 or tok_is(ts, tl, "loop") == 1 or tok_is(ts, tl, "for") == 1 {
                 return 0
+            } else if tok_is(ts, tl, "match") == 1 or tok_is(ts, tl, "buf") == 1 or tok_is(ts, tl, "table") == 1 or tok_is(ts, tl, "var") == 1 or tok_is(ts, tl, "print") == 1 or tok_is(ts, tl, "fmt") == 1 or tok_is(ts, tl, "os") == 1 or find_slicevar_slot(ts, tl) >= 0 {
+                has_sdi_bad = 1
             }
         }
         end_tok += 1
     }
     if d != 0 { return 0 }
+    allow_sdi = 0
+    if has_call == 0 and has_sdi_bad == 0 { allow_sdi = 1 }
     if has_ret == 1 {
         if g_in_fn == 0 or g_for_reg_dep > 0 or g_tco_active != 0 or g_defer_cnt > g_defer_base or g_scope_cnt > g_scope_base {
             return 0
@@ -1115,11 +1094,12 @@ fn loop_reg_enter(start_tok: i64) -> i64 {
         i += 1
     }
 
-    # Wybierz do (4 - g_for_reg_dep) + opcjonalnie 5. slot w rbx (gdy has_call == 0) najlepszych kandydatów
+    # Wybierz do 4 (r12..r15) + rbx (has_call == 0) + rsi/rdi (allow_sdi == 1, caller-saved, 0 push/pop)
     promoted = 0
+    push_cnt = 0
     use_frame_save = 0
     if g_in_fn == 1 { use_frame_save = 1 }
-    loop (g_for_reg_dep < 4 or (has_call == 0 and g_rbx_used == 0)) and g_lreg_top < 8 {
+    loop (g_for_reg_dep < 4 or (has_call == 0 and g_rbx_used == 0) or (allow_sdi == 1 and g_sdi_used != 3)) and g_lreg_top < 8 {
         best_sl = -1
         best_sc = 0
         for s1 in 1..(nloc + 1) {
@@ -1131,21 +1111,33 @@ fn loop_reg_enter(start_tok: i64) -> i64 {
         if best_sl < 0 { break }
         lreg_cnt.bad[best_sl] = 1
         rg = 0
+        is_cs = 0
         if g_for_reg_dep < 4 {
             rg = 12 + g_for_reg_dep
             g_for_reg_dep += 1
-        } else {
+        } else if has_call == 0 and g_rbx_used == 0 {
             rg = 3
             g_rbx_used = 1
+        } else if allow_sdi == 1 and (g_sdi_used & 1) == 0 {
+            rg = 6
+            g_sdi_used = g_sdi_used | 1
+            is_cs = 1
+        } else {
+            rg = 7
+            g_sdi_used = g_sdi_used | 2
+            is_cs = 1
         }
         vi = g_var_base + best_sl - 1
         ss = 0
-        if use_frame_save == 1 {
+        if is_cs == 1 {
+            ss = -1
+        } else if use_frame_save == 1 {
             ss = (g_var_cnt - g_var_base) + 1
             alloc_anon_slots(1)
             emit_for_reg_store_mem(0 - ss * 8, rg)
         } else {
             emit_for_reg_push1(rg)
+            push_cnt += 1
         }
         emit_for_reg_load_mem(rg, 0 - best_sl * 8)
         vars.reg[vi] = rg
@@ -1160,15 +1152,19 @@ fn loop_reg_enter(start_tok: i64) -> i64 {
         }
         promoted += 1
     }
-    if use_frame_save == 0 and (promoted & 1) == 1 { emit_hex("4883EC08") }
+    if use_frame_save == 0 and (push_cnt & 1) == 1 { emit_hex("4883EC08") }
     return promoted
 }
 
 fn loop_reg_exit(n: i64) {
     if n <= 0 { return }
-    used_push = 0
-    if g_lreg_top > 0 and lreg_stk.save_slot[g_lreg_top - 1] == 0 { used_push = 1 }
-    if used_push == 1 and (n & 1) == 1 { emit_hex("4883C408") }
+    push_cnt = 0
+    pk = 0
+    loop pk < n and g_lreg_top - 1 - pk >= 0 {
+        if lreg_stk.save_slot[g_lreg_top - 1 - pk] == 0 { push_cnt += 1 }
+        pk += 1
+    }
+    if (push_cnt & 1) == 1 { emit_hex("4883C408") }
     k = 0
     loop k < n and g_lreg_top > 0 {
         g_lreg_top -= 1
@@ -1181,10 +1177,13 @@ fn loop_reg_exit(n: i64) {
         if wr == 1 { emit_for_reg_store_mem(0 - sl * 8, rg) }
         if ss > 0 {
             emit_for_reg_load_mem(rg, 0 - ss * 8)
-        } else {
+        } else if ss == 0 {
             emit_for_reg_pop1(rg)
         }
-        if rg == 3 { g_rbx_used = 0 } else { g_for_reg_dep -= 1 }
+        if rg == 3 { g_rbx_used = 0 }
+        else if rg == 6 { g_sdi_used = g_sdi_used & 2 }
+        else if rg == 7 { g_sdi_used = g_sdi_used & 1 }
+        else { g_for_reg_dep -= 1 }
         k += 1
     }
     g_push_pos = -1
@@ -1315,11 +1314,13 @@ fn try_peep_binop(op: i64) -> i64 {
         return 0
     }
 
-    # 2) RHS = mov rax, r12..r15 / rbx (3 B)
+    # 2) RHS = mov rax, r12..r15 / rbx / rsi / rdi (3 B)
     if g_code_len == p + 4 {
         rg = 0
-        if code[p + 1] == 0x48 and code[p + 2] == 0x89 and code[p + 3] == 0xD8 {
-            rg = 3
+        if code[p + 1] == 0x48 and code[p + 2] == 0x89 {
+            if code[p + 3] == 0xD8 { rg = 3 }
+            else if code[p + 3] == 0xF0 { rg = 6 }
+            else if code[p + 3] == 0xF8 { rg = 7 }
         } else if code[p + 1] == 0x4C and code[p + 2] == 0x89 {
             mr = code[p + 3]
             if mr == 0xE0 or mr == 0xE8 or mr == 0xF0 or mr == 0xF8 {
@@ -1329,18 +1330,7 @@ fn try_peep_binop(op: i64) -> i64 {
         if is_prom_reg(rg) == 1 {
             if op == 7 or op == 8 or op == 9 or op == 24 or op == 25 or op == 26 {
                 g_code_len = p
-                if op == 9 {
-                    if rg == 3 { emit_hex("480FAFC3") }
-                    else { emit_u8(0x49); emit_u8(0x0F); emit_u8(0xAF); emit_u8(0xC0 + (rg - 8)) }
-                } else {
-                    opc = 0x01
-                    if op == 8 { opc = 0x29 }
-                    else if op == 24 { opc = 0x21 }
-                    else if op == 25 { opc = 0x09 }
-                    else if op == 26 { opc = 0x31 }
-                    if rg == 3 { emit_u8(0x48); emit_u8(opc); emit_u8(0xD8) }
-                    else { emit_u8(0x4C); emit_u8(opc); emit_u8(0xC0 | ((rg - 8) << 3)) }
-                }
+                emit_alu_rax_reg(op, rg)
                 g_push_pos = -1
                 return 1
             }
@@ -1399,7 +1389,7 @@ fn try_peep_binop(op: i64) -> i64 {
         if g_reloc_cnt > 0 and relocs.code_off[g_reloc_cnt - 1] == p + 4 {
             rex = code[p + 8]
             sib = code[p + 11]
-            if (rex == 0x4A or (rex == 0x48 and sib == 0xD9)) and code[p + 9] == 0x8B and code[p + 10] == 0x04 and (sib & 0xC7) == 0xC1 {
+            if (rex == 0x4A or (rex == 0x48 and (sib == 0xD9 or sib == 0xF1 or sib == 0xF9))) and code[p + 9] == 0x8B and code[p + 10] == 0x04 and (sib & 0xC7) == 0xC1 {
                 if op == 7 or op == 8 or op == 9 or op == 24 or op == 25 or op == 26 {
                     for k in 0..7 { code[p + k] = code[p + 1 + k] }
                     relocs.code_off[g_reloc_cnt - 1] = p + 3
@@ -1427,7 +1417,7 @@ fn try_peep_binop(op: i64) -> i64 {
             rex = code[p + 8]
             sib = code[p + 11]
             disp8 = code[p + 12]
-            if (rex == 0x4A or (rex == 0x48 and sib == 0xD9)) and code[p + 9] == 0x8B and code[p + 10] == 0x44 and (sib & 0xC7) == 0xC1 {
+            if (rex == 0x4A or (rex == 0x48 and (sib == 0xD9 or sib == 0xF1 or sib == 0xF9))) and code[p + 9] == 0x8B and code[p + 10] == 0x44 and (sib & 0xC7) == 0xC1 {
                 if op == 7 or op == 8 or op == 9 or op == 24 or op == 25 or op == 26 {
                     for k in 0..7 { code[p + k] = code[p + 1 + k] }
                     relocs.code_off[g_reloc_cnt - 1] = p + 3
@@ -1486,14 +1476,17 @@ fn try_peep_rcx_pop() -> i64 {
         code[p + 2] = 0; code[p + 3] = 0; code[p + 4] = 0; code[p + 5] = 0
         relocs.code_off[g_reloc_cnt - 1] = p + 2; g_code_len = p + 6; g_push_pos = -1; return 1
     }
-    if g_code_len == p + 4 and code[p + 1] == 0x48 and code[p + 2] == 0x89 and code[p + 3] == 0xD8 {
-        g_code_len = p
-        emit_hex("4889D9")
-        g_push_pos = -1
-        return 1
+    if g_code_len == p + 4 and code[p + 1] == 0x48 and code[p + 2] == 0x89 {
+        mr_r = code[p + 3]
+        if mr_r == 0xD8 or mr_r == 0xF0 or mr_r == 0xF8 {
+            g_code_len = p
+            emit_u8(0x48); emit_u8(0x89); emit_u8(mr_r | 1)
+            g_push_pos = -1
+            return 1
+        }
     }
     if g_reloc_cnt > 0 and relocs.code_off[g_reloc_cnt - 1] == p + 4 and code[p + 1] == 0x48 and code[p + 2] == 0x8D and code[p + 3] == 0x0D {
-        if g_code_len == p + 11 and code[p + 8] == 0x8B and code[p + 9] == 0x04 and code[p + 10] == 0x99 {
+        if g_code_len == p + 11 and code[p + 8] == 0x8B and code[p + 9] == 0x04 and (code[p + 10] == 0x99 or code[p + 10] == 0xB1 or code[p + 10] == 0xB9) {
             for k in 0..10 { code[p + k] = code[p + 1 + k] }
             code[p + 8] = 0x0C
             relocs.code_off[g_reloc_cnt - 1] = p + 3

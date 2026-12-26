@@ -227,11 +227,10 @@ fn alloc_anon_slots(n: i64) {
 
 fn find_var_slot(start: i64, length: i64) -> i64 {
     base = g_var_base
-    cnt = g_var_cnt
-    i = base
-    loop i < cnt {
-        if spans_eq(vars.start[i], vars.length[i], start, length) == 1 { return (i - base) + 1 }
-        i += 1
+    i = g_var_cnt - 1
+    loop i >= base {
+        if vars.length[i] == length and spans_eq(vars.start[i], vars.length[i], start, length) == 1 { return (i - base) + 1 }
+        i -= 1
     }
     return -1
 }
@@ -1549,6 +1548,7 @@ fn parse_primary() -> i64 {
             g_expr_is_f64 = 0
             return 0
         }
+        if try_emit_mem_intrinsic(ns, nl) == 1 { g_expr_is_f64 = 0; return 0 }
         if tok_is(ns, nl, "__mem_st64") == 1 and peek_kind() == 4 {
             adv()
             parse_expr()
@@ -2484,10 +2484,21 @@ fn parse_mul() {
         op = peek_kind()
         adv()
         tag_clear()
-        emit_push_rax_mark()
+        lhs_rg = try_take_lhs_comm_reg(op, lhs_f)
+        if lhs_rg == 0 { emit_push_rax_mark() }
         parse_cast()
         rhs_f = g_expr_is_f64
-        if (lhs_f == 1 or rhs_f == 1) and (op == 9 or op == 10) {
+        if lhs_rg != 0 {
+            if rhs_f == 1 {
+                emit_mov_rcx_reg(lhs_rg)
+                emit_sse2_binop(op, 1, 0)
+                lhs_f = 1
+            } else {
+                emit_alu_rax_reg(op, lhs_rg)
+                g_expr_is_f64 = 0
+                lhs_f = 0
+            }
+        } else if (lhs_f == 1 or rhs_f == 1) and (op == 9 or op == 10) {
             emit_rcx_pop_rax()
             emit_sse2_binop(op, lhs_f, rhs_f)
             lhs_f = 1
@@ -2543,10 +2554,20 @@ fn parse_add() {
             }
         }
         if fast == 0 {
-            emit_push_rax_mark()
+            lhs_rg = try_take_lhs_comm_reg(op, lhs_f)
+            if lhs_rg == 0 { emit_push_rax_mark() }
             parse_mul()
             rhs_f = g_expr_is_f64
-            if lhs_f == 1 or rhs_f == 1 {
+            if lhs_rg != 0 {
+                if rhs_f == 1 {
+                    emit_mov_rcx_reg(lhs_rg)
+                    emit_sse2_binop(op, 1, 0)
+                    lhs_f = 1
+                } else {
+                    emit_alu_rax_reg(op, lhs_rg)
+                    lhs_f = 0
+                }
+            } else if lhs_f == 1 or rhs_f == 1 {
                 emit_rcx_pop_rax()
                 emit_sse2_binop(op, lhs_f, rhs_f)
                 lhs_f = 1
@@ -2600,9 +2621,12 @@ fn parse_bitand() {
     loop peek_kind() == 24 {
         adv()
         tag_clear()
-        emit_push_rax_mark()
+        lhs_rg = try_take_lhs_comm_reg(24, 0)
+        if lhs_rg == 0 { emit_push_rax_mark() }
         parse_shift()
-        if try_peep_binop(24) == 0 {
+        if lhs_rg != 0 {
+            emit_alu_rax_reg(24, lhs_rg)
+        } else if try_peep_binop(24) == 0 {
             emit_rcx_pop_rax()
             emit_hex("4821C8")
         }
@@ -2620,9 +2644,12 @@ fn parse_bitxor() {
     loop peek_kind() == 26 {
         adv()
         tag_clear()
-        emit_push_rax_mark()
+        lhs_rg = try_take_lhs_comm_reg(26, 0)
+        if lhs_rg == 0 { emit_push_rax_mark() }
         parse_bitand()
-        if try_peep_binop(26) == 0 {
+        if lhs_rg != 0 {
+            emit_alu_rax_reg(26, lhs_rg)
+        } else if try_peep_binop(26) == 0 {
             emit_rcx_pop_rax()
             emit_hex("4831C8")
         }
