@@ -1,5 +1,34 @@
 # Changelog
 
+## v0.9.21 (nieopublikowane) — `P0.2` slice jako wartość + `P1` API `*_bytes` w `std`
+
+Slice przestaje być obywatelem drugiej kategorii: `var s: []T = …` deklaruje prawdziwą parę
+`(ptr,len)`, slice można przypisać i porównać, a `.ptr` nie zwraca już po cichu długości.
+Do `std` wchodzi publiczne API `*_bytes`, więc aplikacje nie muszą pisać własnych `_eq_cstr`.
+
+- **`compiler/src/32_decls.core`** — `parse_var_decl`: `var s: []T = <inicjalizator>` obsługuje
+  literał napisu (mintowany do rodata), podslice bufora (`b[1..4]`), dowolne wyrażenie dające parę
+  `(ptr,len)` oraz kopię innego slice'a (`var s: []u8 = t`). Bez inicjalizatora nadal `E8032`.
+  Nowe pomocniki: `parse_range_slice()` (podslices w kontekście wartości), `load_slicevar_value()`
+  (bare slice jako wartość) i `parse_postfix()` (przeniesiony tu z `30_symbols_expr.core`).
+- **`compiler/src/30_symbols_expr.core`** — slice jako wartość wyrażenia (`x = t`, `s = t`,
+  `x = <slice>` w argumencie), `b[a..b]` w kontekście wartości zwraca parę, a `s.len`/`s.ptr` na
+  slicevarze sprawdzają **nazwę pola** — wcześniej każdy `s.<cokolwiek>` zwracał długość, więc
+  `s.ptr` było po cichu równe `s.len` (cicho zła wartość, bez diagnostyki).
+- **`compiler/src/40_stmt_fn.core`** — `s = t` (slice → slice) idzie ścieżką slice'ową i kopiuje oba sloty.
+- **`std/mem.core`** — `eq_bytes(a,b,n)`, `copy_bytes(dst,src,n)`, `find_byte(p,n,ch)`.
+- **`std/string.core`** — `eq_bytes(ptr,n,s)`, `find_byte(ptr,n,ch)`, `contains_bytes(ptr,n,needle)`,
+  `trim_bytes(ptr,n)` → `(offset << 40) | length`. Zero importów (nadal „pure, zero-import").
+- **Testy:** nowe `tests/test_slice_decl.core` (6 przypadków) i `tests/test_bytes_api.core`
+  (6 przypadków); `scripts/test.sh` dostaje behawioralną asercję `var`-slice (`6 4 6 6`) zamiast
+  asercji `E8032` na inicjalizatorze.
+- **Migracja konsumenta:** StrataCommander — `_eq_cstr`/`_c_len`/`_ut_has`/`_ap_trim` to teraz
+  jednolinijkowe wywołania `std`; binarka 926 452 → **925 235 B** (−1 217 B), wszystkie 5 self-testów
+  (r45/ui/mouse/ops/r44) PASS.
+- **Pin pokrycia `test_dev.core` 307/105 → 306/103** — z dowodem, że to artefakt unii pokrycia,
+  nie regresja: dodanie **jednej** 4-linijkowej funkcji do `std/string.core` daje 306/103,
+  dodanie **dwóch** daje z powrotem 307/105, bez zmiany ani jednej asercji.
+
 ## v0.9.20 (nieopublikowane) — `P0.1`/`P0.3`: porównania i postfiks w kontekście wartości
 
 Domknięcie tego, co `v0.9.19` tylko zagrodziła błędem. `parse_value` (kontekst wartości) idzie teraz

@@ -107,11 +107,28 @@ A `.core` file contains top-level declarations (`import`, `const`, `type`, `enum
   instead of a wrong value.
 - **`and` / `or` / `not` as values (`v0.9.20`):** `x = a > 1 and b < 2` stores `0`/`1`. Normalization
   happens only when the expression actually contains `and`/`or`, so plain `x = a + 4` stays `7`.
-- **`var x: []u8` is not a slice declaration (`E8032`, since `v0.9.19`):** empty brackets used to fall
-  into the `var a: [N]i64` branch (the missing index read as `0` → one 8-byte element), so the
-  initializer was swallowed and `s.len` was `1` while `s[0]` was `0` — without a diagnostic.
-  Declare slices by plain assignment instead: `s = b[0..3]` (a `[]u8` binding with a real `(ptr, len)`),
-  or use `buf b[N]` for storage.
+- **`var s: []T = …` is a real slice declaration (`v0.9.21`; `v0.9.19` made it `E8032`):** the pair
+  `(ptr, len)` lives in two frame slots, exactly like the plain `s = <slice>` binding, so `.len`,
+  `.ptr`, `s[i]` and passing it to a `[]u8` parameter all work. Accepted initializers:
+  ```strata
+  var s: []u8 = "abcdef"                 # literal (minted into rodata)
+  var s: []u8 = b[1..4]                  # buffer sub-slice
+  var s: []u8 = slice_from_raw(p, n)     # any expression producing a (ptr, len) pair
+  var s: []u8 = t                        # copy of another slice variable
+  var st: []i64 = b[0..4]                # element type is carried, `.len` counts elements
+  ```
+  Without an initializer (`var s: []u8` alone) it is still `E8032` — an unbound pair would be a
+  silent zero-length slice, and the old `var a: [N]i64` branch used to eat it.
+- **Slices are values, not only arguments (`v0.9.21`):** `x = t`, `s = t` and `t.ptr` now work.
+  Before, a bare slice variable in a value position was `E2001 undeclared variable`, and
+  `t.<anything>` returned the *length* — so `t.ptr` silently equalled `t.len`. Ranges in value
+  position (`b[1..4].len`) also return the sub-slice instead of the byte at the start index.
+- **`std.*` byte API (`v0.9.21`):** text kept as a raw `(ptr, len)` pair no longer needs private
+  loops in each app — `mem.eq_bytes(a, b, n)`, `mem.copy_bytes(dst, src, n)`, `mem.find_byte(p, n,
+  ch)`, `string.eq_bytes(ptr, n, "GET")`, `string.find_byte(ptr, n, ch)`,
+  `string.contains_bytes(ptr, n, needle)` and `string.trim_bytes(ptr, n)` (returns
+  `(offset << 40) | length`). StrataCommander dropped four local helpers (`_eq_cstr`, `_c_len`,
+  `_ut_has`, `_ap_trim`) and 1.2 KB of code as a result.
 - **Global scalars:** `var counter: i64 = 10` or grouped `var a, b, c: i64` / `var x, y: i64 = 7` (stored in `.rwdata`, `PT_LOAD #2` `R+W`).
 
 > **Cross-module constants work since `v0.9.3`:** `net.POLLIN`, `wayland.KEY_ESC` and `blocks.MODE_SLUG`

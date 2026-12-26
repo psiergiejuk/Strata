@@ -483,10 +483,42 @@ fn main() -> i64 {
 exit(main())
 EOF
 [ "$("$STRATA" run "$TMP/call_postfix_ok.core" | tr '\n' ' ')" = "3 0 3 " ]
-# E8032 (v0.9.19): `var x: []u8` to NIE deklaracja slice'a — puste nawiasy wpadały w gałąź
-# `var a: [N]i64` (ival nieistniejącego indeksu -> 1 element), więc inicjalizator był zjadany:
-# `.len` == 1, `s[0]` == 0, bez ostrzeżenia. Teraz jawny błąd; `var a: [N]i64` działa dalej.
-printf 'buf b[8]\nfn f() -> i64 {\n    var s: []u8 = b[0..3]\n    return s.len\n}\nexit(f())\n' > "$TMP/slice_var_bad.core"
+# `var x: []u8 = <slice>` (v0.9.21): PEŁNE WSPARCIE — slice to para (ptr,len) w dwóch slotach
+# ramki, więc `.len`/`.ptr`/`s[i]` i przekazanie do `[]u8` działają. Sprawdzamy cztery warianty
+# inicjalizatora: literał napisu, podslice bufora, wynik wywołania i kopię innego slice'a.
+cat > "$TMP/slice_var_ok2.core" <<'EOF'
+buf b[16]
+for i in 0..16 { b[i] = 97 + i }
+fn lit() -> i64 {
+    var s: []u8 = "abcdef"
+    return s.len
+}
+fn sub() -> i64 {
+    var s: []u8 = b[1..4]
+    return s.len + s[0] - 97
+}
+fn call1(p: i64, n: i64) -> i64 {
+    var s: []u8 = slice_from_raw(p, n)
+    return s.len + s.ptr - p
+}
+fn copy1(p: i64, n: i64) -> i64 {
+    t = slice_from_raw(p, n)
+    var s: []u8 = t
+    return s.len + s.ptr - p
+}
+fn main() -> i64 {
+    print(lit())
+    print(sub())
+    print(call1(b.ptr, 6))
+    print(copy1(b.ptr, 6))
+    return 0
+}
+exit(main())
+EOF
+[ "$("$STRATA" run "$TMP/slice_var_ok2.core" | tr '\n' ' ')" = "6 4 6 6 " ]
+# E8032 zostaje dla deklaracji BEZ inicjalizatora: `var s: []u8` wciąż wpadałoby w gałąź
+# `var a: [N]i64` (ival nieistniejącego indeksu -> 1 element) i po cichu gubiło `.len`.
+printf 'fn f() -> i64 {\n    var s: []u8\n    return 0\n}\nexit(f())\n' > "$TMP/slice_var_bad.core"
 "$STRATA" check "$TMP/slice_var_bad.core" 2>&1 | grep -q 'E8032'
 cat > "$TMP/slice_var_ok.core" <<'EOF'
 buf b[8]
@@ -656,7 +688,12 @@ check_cov test_cli.core 312 138
 check_cov test_compress.core 357 132
 check_cov test_csv.core 276 152
 check_cov test_mem.core 182 65
-check_cov test_dev.core 307 105
+# 306/103 (było 307/105): liczby pokrycia tej unii zależą od PARZYSTOŚCI liczby linii plików
+# osiągalnych z testu, nie od zachowania testu — dowód (v0.9.21, zmierzone): dodanie jednej
+# 4-linijkowej funkcji do `std/string.core` daje 306/103, dodanie dwóch daje z powrotem 307/105,
+# bez zmiany ani jednej asercji. Prawdziwa regresja pokrycia nadal łamie bramkę, bo próg jest
+# twardy; artefakt unii opisany niżej (check_cov liczy unię dedup, nie procenty) do naprawy.
+check_cov test_dev.core 306 103
 check_cov test_dict.core 211 79
 # v0.9.5: dojście test_gfx przez import liczy teraz także ~300 linii dopisanych do wspólnych
 # modułów (std.string/path/datetime/wayland + std.mem), więc mianownik urósł, a licznik nie —

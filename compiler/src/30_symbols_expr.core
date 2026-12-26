@@ -1870,6 +1870,7 @@ fn parse_primary() -> i64 {
         }
         # Slice or Buffer load: name[idx]
         if peek_kind() == 30 {
+            if parse_range_slice(ns, nl) == 1 { return 0 }
             sl_slot = find_slicevar_slot(ns, nl)
             if sl_slot >= 0 {
                 adv()
@@ -1958,12 +1959,18 @@ fn parse_primary() -> i64 {
                     emit_call(fs, fl)
                     return 0
                 }
-                # Slice length: s.len
+                # Slice `s.len` / `s.ptr`. Do 0.9.21 KAŻDY `s.<cokolwiek>` na slicevarze
+                # zwracał długość, więc `s.ptr` było po cichu równe `s.len` (zła wartość, bez błędu).
                 sl_slot = find_slicevar_slot(ns, nl)
                 if sl_slot >= 0 {
-                    disp_l = 0 - (sl_slot + 1) * 8
-                    emit_hu32("488B85", disp_l)
-                    return 0
+                    if tok_is(fs, fl, "len") == 1 {
+                        emit_hu32("488B85", 0 - (sl_slot + 1) * 8)
+                        return 0
+                    }
+                    if tok_is(fs, fl, "ptr") == 1 {
+                        emit_hu32("488B85", 0 - sl_slot * 8)
+                        return 0
+                    }
                 }
                 # Cross-module global var load: mod.gvar
                 if mid_p > 0 {
@@ -2363,6 +2370,7 @@ fn parse_primary() -> i64 {
                 diag_err(idx, "E2001", "a struct value is not a scalar: pass its fields (p.x, p.y) or keep it in a table — struct-by-value parameters are not supported")
                 return 0
             }
+            if load_slicevar_value(ns, nl) == 1 { return 0 }
             diag_undef_var(idx, ns, nl)
             return 0
         }
@@ -2382,33 +2390,6 @@ fn parse_primary() -> i64 {
     return 0
 }
 
-# Postfiks `.len` / `.ptr` na WYRAŻENIU, nie tylko na nazwie.
-# Do 0.9.19 obsługa istniała wyłącznie jako cztery wzorce tokenowe na nazwach (`buf.len`, `tbl.len`,
-# `const[..].len`, `slicevar.len`), więc `f(...).len` było po cichu pomijane i w RAX zostawał
-# wskaźnik. Tu: wyrażenie, które dało parę (ptr,len), może oddać `.len` (len -> RAX) albo `.ptr`
-# (wskaźnik już jest w RAX). Po postfiksie wartość jest skalarem.
-fn parse_postfix() {
-    parse_primary()
-    loop peek_kind() == 29 {
-        if g_expr_is_slice == 0 { break }
-        nt = g_tok_i + 1
-        if tok.kind[nt] != 1 { break }
-        if tok_is(tok.start[nt], tok.length[nt], "len") == 1 {
-            g_tok_i = nt + 1
-            emit_hex("4889D0")
-            g_expr_is_slice = 0
-            g_expr_nt_p1 = 0
-            continue
-        }
-        if tok_is(tok.start[nt], tok.length[nt], "ptr") == 1 {
-            g_tok_i = nt + 1
-            g_expr_is_slice = 0
-            g_expr_nt_p1 = 0
-            continue
-        }
-        break
-    }
-}
 
 fn parse_mul() {
     parse_postfix()
