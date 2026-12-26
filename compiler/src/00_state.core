@@ -93,7 +93,7 @@ var g_test_mode, g_tf_slot, g_tot_tf_slot, g_struct_cnt, g_sfield_cnt, g_svar_cn
 # v0.9.24: jedna statyczna pula mmap dla WSZYSTKICH globalnych `buf`/`table` (było: mmap na
 # każdą deklarację — StrataCommander ma 186). `g_pool_done` = pula otwarta, `g_pool_fix` =
 # pozycja imm32 z rozmiarem (patchowana po sparsowaniu całości), `g_pool_total` = zużyte bajty.
-var g_pool_slot, g_pool_fix, g_pool_total, g_pool_done: i64
+var g_pool_slot, g_pool_fix, g_pool_total, g_pool_done, g_lbuf_cnt, g_lbuf_base, g_fn_fbuf_bytes: i64
 var g_defer_cnt, g_defer_base, g_mock_cnt, g_slvar_cnt, g_bounds_chk, g_oob_msg_p1: i64
 var g_dbg_ln_cnt, g_dbg_last_ln, g_dbg_last_off: i64
 var g_scope_cnt, g_scope_base: i64
@@ -124,7 +124,7 @@ var g_cur_fid_p1, g_fn_sc_cnt, g_next_no_recurse, g_emit_seccomp, g_stack_budget
 # są wkompilowywane w `main` i muszą mieć własny zakres, inaczej ich buf-y się kłócą.
 var g_buf_scope, g_test_seq, g_rw_cnt, g_rw_call_cnt: i64
 var g_stack_max_bytes, g_stack_unbounded, g_main_frame_bytes, g_cap_bits, g_sc_rec_cnt: i64
-var g_bss_len, g_fn_stk_buf_bytes: i64
+var g_bss_len, g_fn_stk_buf_bytes, g_for_reg_dep, g_fn_for_reg_max, g_lreg_top: i64
 var g_sc_tramp_jmp_p1, g_sc_ret_off: i64
 var g_icon_len, g_icon_cnt, g_icon_path_len: i64
 # Core 8 (superblocks): @rate wiring classes, `|>` short-circuit jump list, last call fid.
@@ -287,6 +287,7 @@ table vars[4096] {
     # Klasa @rate wartości trzymanej w zmiennej (-1 = brak deklaracji). Bez tego
     # `t = fast(v)?` gubiło klasę i `t |> slow` omijało E8020.
     cls: i64
+    reg: i64
 }
 
 # RIP-relative .rodata / .rwdata relocations (is_rw: 0=rodata, 1=rwdata)
@@ -351,6 +352,17 @@ table lstack[64] {
     start_off: i64
 }
 
+table lreg_stk[8] {
+    v_idx: i64
+    slot: i64
+    rg: i64
+}
+
+table lreg_cnt[256] {
+    score: i64
+    bad: i64
+}
+
 table breaks[4096] {
     depth: i64
     patch_pos: i64
@@ -366,6 +378,16 @@ table bufs[1024] {
     elem: i64    # 1 = `buf` (bajty), 8 = `var a: [N]i64` (elementy 64-bitowe)
     count: i64   # liczba elementów (dla elem=8 = N, dla buf = size)
     stk_slot: i64
+    in_bss: i64
+}
+
+# Lokalne `buf`, które nie weszły na „mały stos" (v0.9.26+): rezerwacja w ramce funkcji.
+# `lea_pos` = imm32 w `lea rax, [rbp + disp]` (patchowany po poznaniu rozmiaru ramki),
+# `boff` = offset bufora w obszarze buforów funkcji, `fid_p1` = funkcja.
+table lbufs[1024] {
+    lea_pos: i64
+    boff: i64
+    fid_p1: i64
 }
 
 # Global SoA table descriptors & columns
@@ -377,6 +399,7 @@ table tbls[512] {
     col_base: i64
     col_count: i64
     mod_id: i64
+    in_bss: i64
 }
 
 table tcols[4096] {

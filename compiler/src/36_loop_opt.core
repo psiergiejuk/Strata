@@ -1,0 +1,456 @@
+# --- Local Loop & Addressing Optimizations (x86-64, zero IR, strictly intra-function) ---
+#   1) Direct .bss column folding (tbl.col[idx] -> lea rcx, [rip+bss+coff] + SIB)
+#   2) Fast SIB loads/stores for table (u8/u32/i64) and buf (with r12..r15 index fast path)
+#   3) cmp + jcc fusion in if/loop (incl. cmp rN, rM and cmp rN, imm32)
+#   4) Hot local i64 promotion to callee-saved r12..r15 in safe loop/for bodies
+
+# --- 1 & 2: Direct .bss column pointer + SIB addressing ---
+
+fn emit_load_tbl_col_ptr(tid: i64, coff: i64, reg: i64) {
+    if tbls.in_bss[tid] == 1 {
+        emit_load_ptr_reg(1, tbls.ro_off[tid] + coff, reg)
+        return
+    }
+    emit_load_ptr_reg(0, tbls.ro_off[tid], reg)
+    if coff > 0 {
+        # mov r11, coff; add reg, r11
+        emit_hex("49BB")
+        emit_u64(coff)
+        if reg >= 8 { emit_u8(0x4D) } else { emit_u8(0x4C) }
+        emit_u8(0x01)
+        emit_u8(0xD8 | (reg & 7))
+    }
+}
+
+# Zwraca numer rejestru (12..15), jeśli [idx_tok] to prosty indeks `rN]` bez sprawdzania granic.
+fn idx_reg_fast(idx_tok: i64) -> i64 {
+    if g_bounds_chk == 1 { return 0 }
+    if tok.kind[idx_tok] == 1 and tok.kind[idx_tok + 1] == 31 {
+        sl = find_var_slot(tok.start[idx_tok], tok.length[idx_tok])
+        if sl > 0 {
+            rg = vars.reg[g_var_base + sl - 1]
+            if rg >= 12 and rg <= 15 { return rg }
+        }
+    }
+    return 0
+}
+
+fn emit_sib_tbl_store_reg(rg: i64, op_t: i64) {
+    sib = 0xC1 | ((rg - 8) << 3)
+    if op_t == 32 {
+        emit_u8(0x4A); emit_u8(0x01); emit_u8(0x04); emit_u8(sib)
+    } else if op_t == 33 {
+        emit_u8(0x4A); emit_u8(0x29); emit_u8(0x04); emit_u8(sib)
+    } else if op_t == 34 {
+        emit_u8(0x4A); emit_u8(0x0F); emit_u8(0xAF); emit_u8(0x04); emit_u8(sib)
+        emit_u8(0x4A); emit_u8(0x89); emit_u8(0x04); emit_u8(sib)
+    } else {
+        emit_u8(0x4A); emit_u8(0x89); emit_u8(0x04); emit_u8(sib)
+    }
+}
+
+fn emit_sib_tbl_store_rdx(op_t: i64) {
+    if op_t == 32 {
+        emit_hex("480104D1")
+    } else if op_t == 33 {
+        emit_hex("482904D1")
+    } else if op_t == 34 {
+        emit_hex("480FAF04D1488904D1")
+    } else {
+        emit_hex("488904D1")
+    }
+}
+
+fn emit_sib_tbl_load_reg(rg: i64, ew: i64) {
+    if ew == 1 {
+        sib1 = 0x01 | ((rg - 8) << 3)
+        emit_u8(0x42); emit_u8(0x0F); emit_u8(0xB6); emit_u8(0x04); emit_u8(sib1)
+    } else if ew == 4 {
+        sib4 = 0x81 | ((rg - 8) << 3)
+        emit_u8(0x42); emit_u8(0x8B); emit_u8(0x04); emit_u8(sib4)
+    } else {
+        sib8 = 0xC1 | ((rg - 8) << 3)
+        emit_u8(0x4A); emit_u8(0x8B); emit_u8(0x04); emit_u8(sib8)
+    }
+}
+
+fn emit_sib_buf_store_reg(rg: i64, elem: i64) {
+    if elem == 8 {
+        sib8 = 0xC1 | ((rg - 8) << 3)
+        emit_u8(0x4A); emit_u8(0x89); emit_u8(0x04); emit_u8(sib8)
+    } else {
+        sib1 = 0x01 | ((rg - 8) << 3)
+        emit_u8(0x42); emit_u8(0x88); emit_u8(0x04); emit_u8(sib1)
+    }
+}
+
+fn emit_sib_buf_load_reg(rg: i64, elem: i64) {
+    if elem == 8 {
+        sib8 = 0xC1 | ((rg - 8) << 3)
+        emit_u8(0x4A); emit_u8(0x8B); emit_u8(0x04); emit_u8(sib8)
+    } else {
+        sib1 = 0x01 | ((rg - 8) << 3)
+        emit_u8(0x42); emit_u8(0x0F); emit_u8(0xB6); emit_u8(0x04); emit_u8(sib1)
+    }
+}
+
+fn emit_buf_store_stmt(bid: i64, idx: i64) {
+    is_arr_w = bufs.elem[bid]
+    g_tok_i = idx + 2
+    brg = idx_reg_fast(g_tok_i)
+    if brg >= 12 {
+        g_tok_i += 2
+        eat(6)
+        parse_expr()
+        emit_load_buf_ptr_rcx(bid)
+        emit_sib_buf_store_reg(brg, is_arr_w)
+        return
+    }
+    parse_expr()
+    if is_arr_w == 8 { emit_bounds_check(bufs.count[bid]) } else { emit_bounds_check(bufs.size[bid]) }
+    emit_u8(0x50)
+    eat(31)
+    eat(6)
+    parse_expr()
+    emit_u8(0x5A)
+    emit_load_buf_ptr_rcx(bid)
+    if is_arr_w == 8 {
+        emit_hex("488904D1")
+    } else {
+        emit_hex("880411")
+    }
+}
+
+fn emit_tbl_col_store_stmt(tid: i64, cidx: i64, idx: i64) {
+    coff = find_col_off(tid, tok.start[cidx], tok.length[cidx])
+    ew_s = find_col_elem(tid, tok.start[cidx], tok.length[cidx])
+    g_tok_i = cidx + 2
+    if ew_s == 8 {
+        trg = idx_reg_fast(g_tok_i)
+        if trg >= 12 {
+            g_tok_i += 2
+            op_t = peek_kind()
+            if op_t >= 32 and op_t <= 34 { adv() } else { eat(6) }
+            parse_expr()
+            emit_load_tbl_col_ptr(tid, coff, 1)
+            emit_sib_tbl_store_reg(trg, op_t)
+            return
+        }
+    }
+    parse_expr()
+    emit_bounds_check(tbls.rows[tid])
+    if ew_s == 4 { emit_hex("48C1E002") }
+    emit_u8(0x50)
+    eat(31)
+    op_t = peek_kind()
+    if op_t >= 32 and op_t <= 34 { adv() } else { eat(6) }
+    if ew_s != 8 { narrow_store_warn(ew_s) }
+    parse_expr()
+    emit_u8(0x5A)
+    emit_load_tbl_col_ptr(tid, coff, 1)
+    if ew_s == 8 {
+        emit_sib_tbl_store_rdx(op_t)
+        return
+    }
+    emit_hex("4801D1")
+    if ew_s == 1 {
+        if op_t == 6 { emit_hex("8801") }
+        else if op_t == 32 { emit_hex("0001") }
+        else if op_t == 33 { emit_hex("2801") }
+        else { diag_err(idx, "E8036", "compound `*=` on a `u8` table column is not supported: read the cell, compute, assign (`t.c[i] = t.c[i] * k`)") }
+    } else {
+        if op_t == 6 { emit_hex("8901") }
+        else if op_t == 32 { emit_hex("0101") }
+        else if op_t == 33 { emit_hex("2901") }
+        else { diag_err(idx, "E8036", "compound `*=` on a `u32` table column is not supported: read the cell, compute, assign (`t.c[i] = t.c[i] * k`)") }
+    }
+}
+
+# --- 3: Operacje na zmiennych w rejestrach r12..r15 ---
+
+fn emit_store_var_rax(slot: i64) {
+    rg = vars.reg[g_var_base + slot - 1]
+    if rg >= 12 and rg <= 15 {
+        emit_for_reg_from_rax(rg)
+    } else {
+        emit_hu32("488985", 0 - slot * 8)
+    }
+}
+
+fn emit_for_reg_load_mem(rg: i64, disp: i64) {
+    emit_u8(0x4C); emit_u8(0x8B); emit_u8(0x85 | ((rg - 8) << 3)); emit_u32(disp)
+}
+
+fn emit_reg_dec(rg: i64) {
+    emit_u8(0x49); emit_u8(0xFF); emit_u8(0xC8 + (rg - 8))
+}
+
+fn emit_reg_compound(rg: i64, op: i64, rhs_tok: i64) {
+    # Fast path: v += 1 / v -= 1 -> inc/dec rN (3 bajty)
+    if (op == 32 or op == 33) and tok.kind[rhs_tok] == 2 and tok.ival[rhs_tok] == 1 {
+        nk = tok.kind[rhs_tok + 1]
+        if nk == 11 or nk == 14 or nk == 12 {
+            g_tok_i = rhs_tok + 1
+            if op == 32 { emit_for_reg_inc(rg) } else { emit_reg_dec(rg) }
+            return
+        }
+    }
+    g_tok_i = rhs_tok
+    parse_expr()
+    if op == 32 {
+        emit_u8(0x49); emit_u8(0x01); emit_u8(0xC0 + (rg - 8))
+    } else if op == 33 {
+        emit_u8(0x49); emit_u8(0x29); emit_u8(0xC0 + (rg - 8))
+    } else {
+        emit_u8(0x4C); emit_u8(0x0F); emit_u8(0xAF); emit_u8(0xC0 | ((rg - 8) << 3))
+    }
+}
+
+# Fast path dla ręcznych inkrementacji w stylu `i = i + 1` / `i = i - 1` (zwraca 1 gdy obsłużono).
+fn try_reg_incdec_assign(s: i64, l: i64, rhs_idx: i64, rg: i64) -> i64 {
+    if tok.kind[rhs_idx] != 1 { return 0 }
+    if spans_eq(tok.start[rhs_idx], tok.length[rhs_idx], s, l) == 0 { return 0 }
+    op = tok.kind[rhs_idx + 1]
+    if op != 7 and op != 8 { return 0 }
+    if tok.kind[rhs_idx + 2] != 2 or tok.ival[rhs_idx + 2] != 1 { return 0 }
+    nk = tok.kind[rhs_idx + 3]
+    if nk != 11 and nk != 14 and nk != 12 { return 0 }
+    g_tok_i = rhs_idx + 3
+    if op == 7 { emit_for_reg_inc(rg) } else { emit_reg_dec(rg) }
+    return 1
+}
+
+# --- 4: Fuzja cmp + jcc dla if / loop ---
+
+fn inv_jcc_for_cmp(k: i64) -> i64 {
+    if k == 18 { return 0x85 }
+    if k == 19 { return 0x84 }
+    if k == 20 { return 0x8D }
+    if k == 21 { return 0x8F }
+    if k == 22 { return 0x8E }
+    return 0x8C
+}
+
+fn scan_simple_cmp(start_tok: i64) -> i64 {
+    k = start_tok
+    pd = 0
+    cmp_pos = -1
+    cmp_cnt = 0
+    loop k < g_tok_cnt {
+        tk = tok.kind[k]
+        if tk == 12 { return -1 }
+        if pd == 0 and (tk == 13 or tk == 11) { break }
+        if tk == 4 or tk == 30 { pd += 1 }
+        else if tk == 5 or tk == 31 { pd -= 1 }
+        else if tk == 3 or tk == 40 or tk == 37 { return -1 }
+        else if tk == 1 {
+            ts = tok.start[k]; tl = tok.length[k]
+            if tok_is(ts, tl, "and") == 1 or tok_is(ts, tl, "or") == 1 or tok_is(ts, tl, "not") == 1 or tok_is(ts, tl, "if") == 1 or tok_is(ts, tl, "when") == 1 {
+                return -1
+            }
+            if k + 1 < g_tok_cnt and tok.kind[k + 1] == 4 { return -1 }
+            if find_fvar_idx(ts, tl) >= 0 or find_fgvar_idx(-1, ts, tl) >= 0 or find_slicevar_slot(ts, tl) >= 0 {
+                return -1
+            }
+        } else if pd == 0 and tk >= 18 and tk <= 23 {
+            cmp_pos = k
+            cmp_cnt += 1
+        }
+        k += 1
+    }
+    if cmp_cnt != 1 or cmp_pos <= start_tok or cmp_pos + 1 >= k { return -1 }
+    return cmp_pos
+}
+
+fn tok_reg_id(tidx: i64) -> i64 {
+    if tok.kind[tidx] != 1 { return 0 }
+    sl = find_var_slot(tok.start[tidx], tok.length[tidx])
+    if sl <= 0 { return 0 }
+    rg = vars.reg[g_var_base + sl - 1]
+    if rg >= 12 and rg <= 15 { return rg }
+    return 0
+}
+
+fn parse_cond_jfalse() -> i64 {
+    cpos = scan_simple_cmp(g_tok_i)
+    if cpos < 0 {
+        parse_cond()
+        emit_hex("4883F800")
+        return emit_jcc(0x84)
+    }
+    jcc_inv = inv_jcc_for_cmp(tok.kind[cpos])
+    # Fast path: rL <op> rR  lub  rL <op> imm32
+    if cpos == g_tok_i + 1 {
+        end_k = tok.kind[cpos + 2]
+        if end_k == 13 or end_k == 11 {
+            rL = tok_reg_id(g_tok_i)
+            if rL >= 12 {
+                rR = tok_reg_id(cpos + 1)
+                if rR >= 12 {
+                    # cmp rL, rR
+                    emit_u8(0x4D); emit_u8(0x39); emit_u8(0xC0 | ((rR - 8) << 3) | (rL - 8))
+                    g_tok_i = cpos + 2
+                    return emit_jcc(jcc_inv)
+                }
+                has_imm = 0
+                iv = 0
+                if tok.kind[cpos + 1] == 2 {
+                    iv = tok.ival[cpos + 1]; has_imm = 1
+                } else if tok.kind[cpos + 1] == 1 {
+                    cid = find_const_idx(tok.start[cpos + 1], tok.length[cpos + 1])
+                    if cid >= 0 { iv = consts.val[cid]; has_imm = 1 }
+                }
+                if has_imm == 1 and iv >= -2147483648 and iv <= 2147483647 {
+                    # cmp rL, imm32
+                    emit_u8(0x49); emit_u8(0x81); emit_u8(0xF8 | (rL - 8)); emit_u32(iv)
+                    g_tok_i = cpos + 2
+                    return emit_jcc(jcc_inv)
+                }
+            }
+        }
+    }
+    # Ogólne porównanie całkowite bez materializacji 0/1: cmp rax, rcx; jcc_inv
+    parse_expr()
+    emit_push_rax_mark()
+    adv()
+    parse_expr()
+    emit_rcx_pop_rax()
+    emit_hex("4839C8")
+    return emit_jcc(jcc_inv)
+}
+
+# --- 5: Promocja gorących zmiennych lokalnych i64 do r12..r15 w loop / for ---
+
+fn loop_reg_enter(start_tok: i64) -> i64 {
+    if g_bounds_chk == 1 or g_win64 == 1 or g_for_reg_dep >= 4 { return 0 }
+    nloc = g_var_cnt - g_var_base
+    if nloc <= 0 { return 0 }
+    if nloc > 255 { nloc = 255 }
+    # Znajdź '{' otwierające ciało pętli
+    k = start_tok
+    pd = 0
+    loop k < g_tok_cnt {
+        tk = tok.kind[k]
+        if tk == 12 { return 0 }
+        if tk == 4 or tk == 30 { pd += 1 }
+        else if tk == 5 or tk == 31 { pd -= 1 }
+        else if tk == 13 and pd == 0 { break }
+        k += 1
+    }
+    if k >= g_tok_cnt or tok.kind[k] != 13 { return 0 }
+    # Znajdź zamykające '}' i sprawdź bezpieczeństwo (brak return/?/core1/defer/scope/f64)
+    end_tok = k + 1
+    d = 1
+    has_f64 = 0
+    loop end_tok < g_tok_cnt and d > 0 {
+        tk = tok.kind[end_tok]
+        if tk == 12 { return 0 }
+        if tk == 13 { d += 1 }
+        else if tk == 14 { d -= 1 }
+        else if tk == 37 { return 0 }
+        else if tk == 40 { has_f64 = 1 }
+        else if tk == 1 {
+            ts = tok.start[end_tok]; tl = tok.length[end_tok]
+            if tok_is(ts, tl, "return") == 1 or tok_is(ts, tl, "core1") == 1 or tok_is(ts, tl, "fn") == 1 or tok_is(ts, tl, "block") == 1 or tok_is(ts, tl, "defer") == 1 or tok_is(ts, tl, "with") == 1 or tok_is(ts, tl, "scope") == 1 or tok_is(ts, tl, "loop") == 1 or tok_is(ts, tl, "for") == 1 {
+                return 0
+            }
+            if tok_is(ts, tl, "f64") == 1 { has_f64 = 1 }
+        }
+        end_tok += 1
+    }
+    if d != 0 or has_f64 == 1 { return 0 }
+
+    for s0 in 1..(nloc + 1) {
+        lreg_cnt.score[s0] = 0
+        lreg_cnt.bad[s0] = 0
+    }
+    # Zlicz wystąpienia zmiennych z [start_tok, end_tok)
+    i = start_tok
+    loop i < end_tok {
+        if tok.kind[i] == 1 {
+            ts = tok.start[i]; tl = tok.length[i]
+            prev_k = 0
+            if i > 0 { prev_k = tok.kind[i - 1] }
+            nxt_k = tok.kind[i + 1]
+            # Pomiń pola po '.', nazwy wywołań, indeksowane buf/slice i prefiksy mod./tbl./st.
+            if prev_k != 29 and nxt_k != 4 and nxt_k != 30 and nxt_k != 29 {
+                sl = find_var_slot(ts, tl)
+                if sl > 0 and sl <= nloc {
+                    vi = g_var_base + sl - 1
+                    if vars.reg[vi] != 0 or vars.tagged[vi] != 0 or vars.tag_sl[vi] != 0 or find_fvar_idx(ts, tl) >= 0 or find_slicevar_slot(ts, tl) >= 0 or find_svar_idx(ts, tl) >= 0 {
+                        lreg_cnt.bad[sl] = 1
+                    } else {
+                        # Wyklucz zmienne iteracyjne wewnętrznych `for` oraz przypisania napisów/konstr.
+                        if i > 0 and tok.kind[i - 1] == 1 and tok_is(tok.start[i - 1], tok.length[i - 1], "for") == 1 {
+                            lreg_cnt.bad[sl] = 1
+                        }
+                        if nxt_k == 6 {
+                            rk = tok.kind[i + 2]
+                            if rk == 3 or rk == 40 { lreg_cnt.bad[sl] = 1 }
+                            if rk == 1 and find_slicevar_slot(tok.start[i + 2], tok.length[i + 2]) >= 0 { lreg_cnt.bad[sl] = 1 }
+                            if rk == 1 and tok.kind[i + 3] == 4 {
+                                rts = tok.start[i + 2]; rtl = tok.length[i + 2]
+                                if find_struct_idx(rts, rtl) >= 0 or find_fn_ret_slice(0, rts, rtl) == 1 or tok_is(rts, rtl, "Ok") == 1 or tok_is(rts, rtl, "Err") == 1 or tok_is(rts, rtl, "Some") == 1 or tok_is(rts, rtl, "None") == 1 or tok_is(rts, rtl, "slice_from_raw") == 1 {
+                                    lreg_cnt.bad[sl] = 1
+                                }
+                            }
+                            if rk == 1 and tok.kind[i + 3] == 29 {
+                                if tok_is(tok.start[i + 2], tok.length[i + 2], "os") == 1 { lreg_cnt.bad[sl] = 1 }
+                            }
+                            lreg_cnt.score[sl] += 2
+                        } else if nxt_k >= 32 and nxt_k <= 34 {
+                            lreg_cnt.score[sl] += 3
+                        } else {
+                            lreg_cnt.score[sl] += 1
+                        }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+
+    # Wybierz do (4 - g_for_reg_dep) najlepszych kandydatów z wynikiem >= 2
+    promoted = 0
+    loop g_for_reg_dep < 4 and g_lreg_top < 8 {
+        best_sl = -1
+        best_sc = 1
+        for s1 in 1..(nloc + 1) {
+            if lreg_cnt.bad[s1] == 0 and lreg_cnt.score[s1] > best_sc {
+                best_sc = lreg_cnt.score[s1]
+                best_sl = s1
+            }
+        }
+        if best_sl < 0 { break }
+        lreg_cnt.bad[best_sl] = 1
+        rg = 12 + g_for_reg_dep
+        vi = g_var_base + best_sl - 1
+        emit_for_reg_push(rg)
+        emit_for_reg_load_mem(rg, 0 - best_sl * 8)
+        vars.reg[vi] = rg
+        lreg_stk.v_idx[g_lreg_top] = vi
+        lreg_stk.slot[g_lreg_top] = best_sl
+        lreg_stk.rg[g_lreg_top] = rg
+        g_lreg_top += 1
+        g_for_reg_dep += 1
+        if g_for_reg_dep > g_fn_for_reg_max { g_fn_for_reg_max = g_for_reg_dep }
+        promoted += 1
+    }
+    return promoted
+}
+
+fn loop_reg_exit(n: i64) {
+    k = 0
+    loop k < n and g_lreg_top > 0 {
+        g_lreg_top -= 1
+        vi = lreg_stk.v_idx[g_lreg_top]
+        sl = lreg_stk.slot[g_lreg_top]
+        rg = lreg_stk.rg[g_lreg_top]
+        vars.reg[vi] = 0
+        emit_for_reg_store_mem(0 - sl * 8, rg)
+        emit_for_reg_pop(rg)
+        g_for_reg_dep -= 1
+        k += 1
+    }
+    if n > 0 { g_push_pos = -1 }
+}

@@ -187,6 +187,7 @@ fn parse_var_decl() {
             bufs.elem[bid_a] = 8
             bufs.count[bid_a] = cnt_a
             bufs.stk_slot[bid_a] = 0
+            bufs.in_bss[bid_a] = 0
             g_buf_cnt = bid_a + 1
             emit_buf_storage_bid(bid_a, cnt_a * 8, ro_off)
         }
@@ -547,6 +548,27 @@ fn guard_wide_col(tid: i64, cs: i64, cl: i64, tidx: i64) -> i64 {
     return 0
 }
 
+# Ostrzeżenie, gdy stała w zapisie nie mieści się w wąskiej kolumnie: `t.k[0] = 1000`
+# w kolumnie `u8` zapisze 232 — do v0.9.26 działo się to bez słowa.
+fn narrow_store_warn(ew: i64) {
+    if ew == 8 or tok.kind[g_tok_i] != 2 { return }
+    v = tok.ival[g_tok_i]
+    lim = 255
+    if ew == 4 { lim = 4294967295 }
+    if v > lim {
+        diag_compute_loc(tok.start[g_tok_i])
+        if g_in_path_len > 0 { file_write_buf(2, g_in_path, g_in_path_len) } else { file_write(2, "stratac") }
+        file_write(2, ":")
+        diag_write_u64(g_dl_line)
+        file_write(2, ":")
+        diag_write_u64(g_dl_col)
+        file_write(2, ": warning: value ")
+        diag_write_u64(v)
+        if ew == 4 { file_write(2, " does not fit a `u32` column; the store keeps the low 32 bits\n") }
+        else { file_write(2, " does not fit a `u8` column; the store keeps the low 8 bits\n") }
+    }
+}
+
 fn find_col_elem(tid: i64, cs: i64, cl: i64) -> i64 {
     base = tbls.col_base[tid]
     cnt = tbls.col_count[tid]
@@ -559,26 +581,17 @@ fn find_col_elem(tid: i64, cs: i64, cl: i64) -> i64 {
 # Odczyt `t.kolumna[i]` dla kolumn o dowolnej szerokości (v0.9.25): `u8` -> bez
 # przesunięcia i `movzx`, `u32` -> shl 2 i `mov eax`, reszta -> shl 3 i `mov rax`.
 # `rax` = indeks wiersza, wynik w `rax`.
-fn emit_table_col_load(ro_off: i64, coff: i64, ew: i64) {
-    if ew == 4 { emit_hex("48C1E002") }
-    if ew == 8 { emit_hex("48C1E003") }
-    if coff > 0 {
-        # movabs rcx, coff; add rax, rcx
-        emit_hex("48B9")
-        emit_u64(coff)
-        emit_hex("4801C8")
-    }
-    emit_hex("488D0D")
-    add_rw_reloc(ro_off)
-    emit_hex("488B094801C1")
+fn emit_table_col_load(tid: i64, coff: i64, ew: i64) {
+    emit_load_tbl_col_ptr(tid, coff, 1)
     if ew == 1 {
-        # movzx rax, byte [rcx]
-        emit_hex("480FB601")
+        # movzx eax, byte [rcx + rax]
+        emit_hex("0FB60401")
     } else if ew == 4 {
-        # mov eax, [rcx] (zero-extend do 64 bitów)
-        emit_hex("8B01")
+        # mov eax, [rcx + rax*4]
+        emit_hex("8B0481")
     } else {
-        emit_hex("488B01")
+        # mov rax, [rcx + rax*8]
+        emit_hex("488B04C1")
     }
 }
 
@@ -603,23 +616,34 @@ fn add_bss_reloc(bss_off: i64) {
     emit_u32(0)
 }
 
-fn emit_global_storage_to_slot(sz: i64, ro_off: i64) {
-    # Statyczny ELF64 (bez Windows i bez --vulkan z fixed GOT 0x600000), limit 1 GiB dla rel32.
-    if g_win64 == 0 and g_link_dl == 0 and sz > 0 and g_bss_len + sz + 64 <= 1073741824 {
-        boff = alloc_bss_bytes(sz)
-        # lea rax, [rip + bss_off]; lea rcx, [rip + ro_off]; mov [rcx], rax
-        emit_hex("488D05")
-        add_bss_reloc(boff)
-        emit_hex("488D0D")
-        add_rw_reloc(ro_off)
-        emit_hex("488901")
+fn emit_table_storage(tid: i64, sz: i64) {
+    # Bezpośrednie .bss w statycznym ELF64: zero slotu .rwdata, zero kodu startowego, zero indirekcji.
+    if g_in_fn == 0 and g_loop_dep == 0 and g_win64 == 0 and g_link_dl == 0 and sz > 0 and g_bss_len + sz + 64 <= 1073741824 {
+        tbls.ro_off[tid] = alloc_bss_bytes(sz)
+        tbls.in_bss[tid] = 1
         return
     }
+    ro_off = alloc_rw_slot8()
+    tbls.ro_off[tid] = ro_off
+    tbls.in_bss[tid] = 0
     emit_mmap_to_slot(sz, ro_off)
+}
+
+# Po ciele funkcji znamy finalny rozmiar ramki: patchujemy `lea rax, [rbp + disp]` wszystkich
+# lokalnych buforów z obszaru ramki i powiększamy samą ramkę o ten obszar.
+fn frame_bufs_patch(fbytes: i64, base: i64) -> i64 {
+    if g_lbuf_cnt > base {
+        for q in base..g_lbuf_cnt {
+            patch_u32(lbufs.lea_pos[q], 0 - (fbytes + lbufs.boff[q]))
+        }
+        return ((fbytes + g_fn_fbuf_bytes) + 15) & -16
+    }
+    return fbytes
 }
 
 fn emit_buf_storage_bid(bid: i64, sz: i64, ro_off: i64) {
     bufs.stk_slot[bid] = 0
+    bufs.in_bss[bid] = 0
     # Mały lokalny buf poza pętlą i poza TCO -> stos (własna kopia dla rekurencji, 0 mmap, 0 wycieków).
     if g_in_fn == 1 and g_loop_dep == 0 and g_tco_active == 0 and sz > 0 and sz <= 4096 {
         al = (sz + 15) & -16
@@ -637,11 +661,40 @@ fn emit_buf_storage_bid(bid: i64, sz: i64, ro_off: i64) {
             return
         }
     }
-    if g_in_fn == 0 {
-        emit_global_storage_to_slot(sz, ro_off)
+    if g_in_fn == 0 and g_loop_dep == 0 and g_win64 == 0 and g_link_dl == 0 and sz > 0 and g_bss_len + sz + 64 <= 1073741824 {
+        bufs.ro_off[bid] = alloc_bss_bytes(sz)
+        bufs.in_bss[bid] = 1
         return
     }
-    emit_mmap_to_slot(sz, ro_off)
+    if g_in_fn == 1 and g_win64 == 0 {
+        emit_frame_buf(bid, sz)
+        return
+    }
+    slot_off = ro_off
+    if slot_off < 0 { slot_off = alloc_rw_slot8() }
+    bufs.ro_off[bid] = slot_off
+    emit_mmap_to_slot(sz, slot_off)
+}
+
+# Ładuje adres bazowy buf/table do rejestru reg (0=rax,1=rcx,2=rdx,3=rbx,6=rsi,7=rdi,8=r8..11=r11).
+# Dla in_bss == 1 emituje wyłącznie `lea reg, [rip + bss_off]` (0 odczytów RAM).
+fn emit_load_ptr_reg(is_bss: i64, off: i64, reg: i64) {
+    r = reg & 7
+    if reg >= 8 { emit_u8(0x4C) } else { emit_u8(0x48) }
+    emit_u8(0x8D)
+    emit_u8((r << 3) | 5)
+    if is_bss == 1 {
+        add_bss_reloc(off)
+    } else {
+        add_rw_reloc(off)
+        if reg >= 8 { emit_u8(0x4D) } else { emit_u8(0x48) }
+        emit_u8(0x8B)
+        emit_u8((r << 3) | r)
+    }
+}
+
+fn emit_load_tbl_ptr(tid: i64, reg: i64) {
+    emit_load_ptr_reg(tbls.in_bss[tid], tbls.ro_off[tid], reg)
 }
 
 fn emit_load_buf_ptr_rax(bid: i64) {
@@ -649,9 +702,7 @@ fn emit_load_buf_ptr_rax(bid: i64) {
     if sl > 0 {
         emit_hu32("488B85", 0 - sl * 8)
     } else {
-        emit_hex("488D05")
-        add_rw_reloc(bufs.ro_off[bid])
-        emit_hex("488B00")
+        emit_load_ptr_reg(bufs.in_bss[bid], bufs.ro_off[bid], 0)
     }
 }
 
@@ -660,9 +711,7 @@ fn emit_load_buf_ptr_rcx(bid: i64) {
     if sl > 0 {
         emit_hu32("488B8D", 0 - sl * 8)
     } else {
-        emit_hex("488D0D")
-        add_rw_reloc(bufs.ro_off[bid])
-        emit_hex("488B09")
+        emit_load_ptr_reg(bufs.in_bss[bid], bufs.ro_off[bid], 1)
     }
 }
 
@@ -674,4 +723,135 @@ fn pad_rodata_for_bss() {
             g_ro_len += 1
         }
     }
+}
+
+# --- Rejestry callee-saved r12..r15 dla liczników `for i in lo..hi` ---
+
+fn emit_load_var_rax(slot: i64) {
+    rg = vars.reg[g_var_base + slot - 1]
+    if rg >= 12 and rg <= 15 {
+        emit_u8(0x4C)
+        emit_u8(0x89)
+        emit_u8(0xC0 | ((rg - 8) << 3))
+    } else {
+        emit_hu32("488B85", 0 - slot * 8)
+    }
+}
+
+fn emit_for_reg_push(rg: i64) {
+    # Podwójny push utrzymuje 16-bajtowe wyrównanie stosu (4 bajty kodu).
+    op = 0x50 + (rg - 8)
+    emit_u8(0x41); emit_u8(op); emit_u8(0x41); emit_u8(op)
+}
+
+fn emit_for_reg_pop(rg: i64) {
+    op = 0x58 + (rg - 8)
+    emit_u8(0x41); emit_u8(op); emit_u8(0x41); emit_u8(op)
+}
+
+fn emit_for_reg_from_rax(rg: i64) {
+    emit_u8(0x49); emit_u8(0x89); emit_u8(0xC0 + (rg - 8))
+}
+
+fn emit_for_reg_inc(rg: i64) {
+    emit_u8(0x49); emit_u8(0xFF); emit_u8(0xC0 + (rg - 8))
+}
+
+fn emit_for_reg_cmp_mem(rg: i64, disp: i64) {
+    emit_u8(0x4C); emit_u8(0x3B); emit_u8(0x85 | ((rg - 8) << 3)); emit_u32(disp)
+}
+
+fn emit_for_reg_store_mem(disp: i64, rg: i64) {
+    emit_u8(0x4C); emit_u8(0x89); emit_u8(0x85 | ((rg - 8) << 3)); emit_u32(disp)
+}
+
+# Bezpieczny skaner: pozwala na rejestr r12..r15 TYLKO gdy ciało pętli nie ma
+# wczesnego wyjścia z funkcji (`return`, `?`), `core1`, zagnieżdżonej `fn`/`defer`/`with`
+# ani modyfikacji samego licznika `vs, vl`. Wyłączone w `-g` i na Windows.
+fn scan_for_reg_ok(start_tok: i64, vs: i64, vl: i64) -> i64 {
+    if g_bounds_chk == 1 or g_win64 == 1 or g_for_reg_dep >= 4 { return 0 }
+    k = start_tok
+    pd = 0
+    loop k < g_tok_cnt {
+        tk = tok.kind[k]
+        if tk == 12 { return 0 }
+        if tk == 4 or tk == 30 { pd += 1 }
+        else if tk == 5 or tk == 31 { pd -= 1 }
+        else if tk == 1 and pd == 0 {
+            if tok_is(tok.start[k], tok.length[k], "if") == 1 or tok_is(tok.start[k], tok.length[k], "when") == 1 { return 0 }
+        } else if tk == 13 and pd == 0 {
+            break
+        }
+        k += 1
+    }
+    if k >= g_tok_cnt or tok.kind[k] != 13 { return 0 }
+    i = k + 1
+    d = 1
+    loop i < g_tok_cnt and d > 0 {
+        tk = tok.kind[i]
+        if tk == 12 { return 0 }
+        if tk == 13 { d += 1 }
+        else if tk == 14 { d -= 1 }
+        else if tk == 37 { return 0 }
+        else if tk == 1 {
+            ts = tok.start[i]
+            tl = tok.length[i]
+            if tok_is(ts, tl, "return") == 1 or tok_is(ts, tl, "core1") == 1 or tok_is(ts, tl, "fn") == 1 or tok_is(ts, tl, "block") == 1 or tok_is(ts, tl, "defer") == 1 or tok_is(ts, tl, "with") == 1 {
+                return 0
+            }
+            if tok_is(ts, tl, "for") == 1 and i + 1 < g_tok_cnt and spans_eq(tok.start[i + 1], tok.length[i + 1], vs, vl) == 1 {
+                return 0
+            }
+            if spans_eq(ts, tl, vs, vl) == 1 and i + 1 < g_tok_cnt {
+                nk = tok.kind[i + 1]
+                if nk == 6 or (nk >= 32 and nk <= 34) { return 0 }
+            }
+        }
+        i += 1
+    }
+    if d != 0 { return 0 }
+    return 1
+}
+
+fn parse_for_reg(disp: i64, v_idx_f: i64) {
+    rg = 12 + g_for_reg_dep
+    end_slot = (g_var_cnt - g_var_base) + 1
+    alloc_anon_slots(1)
+    end_disp = 0 - end_slot * 8
+    emit_for_reg_push(rg)
+    parse_expr()
+    emit_u8(0x50)
+    eat(35)
+    parse_expr()
+    emit_hu32("488985", end_disp)
+    emit_u8(0x58)
+    emit_for_reg_from_rax(rg)
+    emit_for_reg_cmp_mem(rg, end_disp)
+    p_end1 = emit_jcc(0x8D)
+    vars.reg[v_idx_f] = rg
+    g_for_reg_dep += 1
+    if g_for_reg_dep > g_fn_for_reg_max { g_fn_for_reg_max = g_for_reg_dep }
+    n_prom = loop_reg_enter(g_tok_i)
+    p_body = emit_jmp()
+    g_push_pos = -1
+    loop_step = g_code_len
+    emit_for_reg_inc(rg)
+    emit_for_reg_cmp_mem(rg, end_disp)
+    p_end2 = emit_jcc(0x8D)
+    g_push_pos = -1
+    patch_rel32(p_body, g_code_len)
+    depth = g_loop_dep
+    lstack.start_off[depth] = loop_step
+    g_loop_dep = depth + 1
+    parse_block()
+    g_loop_dep = depth
+    g_push_pos = -1
+    emit_for_finish(loop_step, p_end2, -1, depth)
+    loop_reg_exit(n_prom)
+    patch_rel32(p_end1, g_code_len)
+    vars.reg[v_idx_f] = 0
+    g_for_reg_dep -= 1
+    emit_for_reg_store_mem(disp, rg)
+    emit_for_reg_pop(rg)
+    g_push_pos = -1
 }
