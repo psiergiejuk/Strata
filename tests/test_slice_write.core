@@ -1,0 +1,118 @@
+//! Testy zapisu przez slice (`v0.9.22`): `d[i] = v` dla parametru `[]u8` / `[]i64`, w pętlach,
+//! w wywołaniach zagnieżdżonych i na podslice'ach — plus nowe warianty slice'owe w `std`:
+//! `mem.copy_slice`, `mem.fill_slice`, `string.copy_slice`, `string.to_upper_slice`,
+//! `string.to_lower_slice`.
+//!
+//! Po co osobny plik: dokumentacja `std/mem.core` twierdziła do `v0.9.21`, że slice przekazany
+//! jako argument jest tylko do odczytu (`d[i] = v` → `E2003`). To już nieprawda — te testy są
+//! dowodem, że zapis działa, i pilnują, żeby nie zniknął.
+
+import std.mem
+import std.string
+
+buf B[64]
+
+@tag("lang")
+test "zapis do parametru []u8 i odczyt tej samej komórki" {
+    seed()
+    assert(set_first(B[0..8]) == 90)
+    assert(B[0] == 90)
+}
+
+@tag("lang")
+test "zapis w pętli po całym slice (fill_slice i pętla lokalna)" {
+    seed()
+    assert(mem.fill_slice(B[0..4], 88) == 4)
+    assert(B[0] == 88)
+    assert(B[3] == 88)
+    assert(B[4] != 88)
+    assert(fill_loop(B[8..12], 66) == 4)
+    assert(B[8] == 66)
+    assert(B[11] == 66)
+}
+
+@tag("lang")
+test "kopiowanie bajtów między slice'ami (mem.copy_slice i pętla)" {
+    seed()
+    assert(mem.copy_slice(B[16..20], B[0..4]) == 4)
+    assert(string.eq(B[16..20], B[0..4]) == 1)
+    assert(copy_loop(B[24..28], B[16..20]) == 4)
+    assert(string.eq(B[24..28], B[16..20]) == 1)
+}
+
+@tag("lang")
+test "zapis przez parametr przekazany dalej (dwa poziomy)" {
+    seed()
+    assert(nested(B[32..36]) == 4)
+    assert(B[32] == 66)
+    assert(B[35] == 66)
+}
+
+@tag("lang")
+test "zapis do slice parametru []i64" {
+    seed()
+    assert(set_i64(B[40..44]) == 77)
+    assert(read_i64(B[40..44]) == 77)
+}
+
+@tag("lang")
+test "string.to_upper_slice / to_lower_slice w miejscu" {
+    seed()
+    for i in 0..6 { B[48 + i] = 97 + i }
+    assert(string.to_upper_slice(B[48..54]) == 6)
+    assert(string.eq(B[48..54], "ABCDEF") == 1)
+    assert(string.to_lower_slice(B[48..54]) == 6)
+    assert(string.eq(B[48..54], "abcdef") == 1)
+}
+
+@tag("lang")
+test "zapis przez zmienną slice'ową i przez literał długości" {
+    seed()
+    assert(var_write(B[56..64]) == 99)
+    assert(B[58] == 99)
+    assert(len_after_write(B[56..64]) == 8)
+}
+
+// --- programy testowe ---
+
+fn seed() -> i64 {
+    for i in 0..64 { B[i] = 65 + (i % 26) }
+    return 0
+}
+
+fn set_first(d: []u8) -> i64 {
+    d[0] = 90
+    return d[0]
+}
+
+fn fill_loop(d: []u8, v: i64) -> i64 {
+    for i in 0..d.len { d[i] = v }
+    return d.len
+}
+
+fn copy_loop(dst: []u8, src: []u8) -> i64 {
+    n = src.len
+    if dst.len < n { n = dst.len }
+    for i in 0..n { dst[i] = src[i] }
+    return n
+}
+
+fn nested(d: []u8) -> i64 = fill_loop(d, 66)
+
+fn set_i64(st: []i64) -> i64 {
+    st[0] = 77
+    return st[0]
+}
+
+fn read_i64(st: []i64) -> i64 = st[0]
+
+fn var_write(d: []u8) -> i64 {
+    s = d[0..4]
+    s[2] = 99
+    return s[2]
+}
+
+fn len_after_write(d: []u8) -> i64 {
+    d[0] = 120
+    return d.len
+}

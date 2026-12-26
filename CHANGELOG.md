@@ -1,5 +1,26 @@
 # Changelog
 
+## v0.9.22 (nieopublikowane) — zapis przez slice + warianty slice'owe w `std`
+
+Runda porządkująca: sprawdzenie i **odkręcenie nieprawdziwej dokumentacji**. `std/mem.core`
+twierdził, że slice przekazany jako argument jest tylko do odczytu (`d[i] = v` → `E2003`), i na tej
+podstawie każde mutujące API miało sygnaturę `(dst: i64, cap: i64)`. Zmierzone: zapis działa
+(co najmniej od `v0.9.21`) — w pętli, w `[]i64`, dwa poziomy wywołań, przez zmienną slice'ową.
+
+- **`std/mem.core`** — notka nagłówkowa poprawiona (kontrakt `(dst, cap)` zostaje **dla surowych
+  wskaźników**: arena, `os.argv`), plus nowe `copy_slice(dst: []u8, src: []u8)` i
+  `fill_slice(dst: []u8, v)`.
+- **`std/string.core`** — nowe `copy_slice(dst, src)`, `to_upper_slice(s)`, `to_lower_slice(s)`
+  (w miejscu).
+- **`tests/test_slice_write.core`** (nowy, 7 przypadków) — dowód, że zapis przez `[]u8`/`[]i64`
+  działa i nie zniknie; `scripts/test.sh` dostaje behawioralny blok `slice_write_ok.core`
+  (`90 4 88 4 3 3 65 77`).
+- **Migracja konsumenta:** StrataCommander — `_ut_copy_into` przyjmuje teraz `[]u8` i jest
+  jednolinijkowym `string.copy_slice` (call-site'y: `_ut_a[0..1024]` zamiast `_ut_a.ptr`),
+  `_ut_cstr_eq` → `string.eq_bytes`. Binarka 926 117 → **926 408 B** (+291 B: para slotów na
+  argument slice'owy), wszystkie 5 self-testów PASS.
+- **Bramki:** GOLDEN 9/9, `scripts/test.sh` 29/29, `strata test --all` **375/375** w 108 plikach.
+
 ## v0.9.21 (nieopublikowane) — `P0.2` slice jako wartość + `P1` API `*_bytes` w `std`
 
 Slice przestaje być obywatelem drugiej kategorii: `var s: []T = …` deklaruje prawdziwą parę

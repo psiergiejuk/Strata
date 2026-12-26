@@ -516,6 +516,39 @@ fn main() -> i64 {
 exit(main())
 EOF
 [ "$("$STRATA" run "$TMP/slice_var_ok2.core" | tr '\n' ' ')" = "6 4 6 6 " ]
+# Zapis przez slice (v0.9.22): `d[i] = v` na parametrze `[]u8`, podslice, pętla po `d.len`,
+# `[]i64` oraz warianty slice'owe z `std` (`mem.copy_slice`, `mem.fill_slice`,
+# `string.copy_slice`, `string.to_upper_slice`). Notka w `std/mem` twierdziła do 0.9.21, że to
+# jest `E2003` — ten blok jest dowodem, że nie jest, i pilnuje, żeby nie wróciło.
+cat > "$TMP/slice_write_ok.core" <<'EOF'
+import std.mem
+import std.string
+buf B[32]
+for i in 0..32 { B[i] = 65 + (i % 26) }
+fn set1(d: []u8) -> i64 {
+    d[0] = 90
+    return d[0]
+}
+fn fill(d: []u8, v: i64) -> i64 = mem.fill_slice(d, v)
+fn upper(d: []u8) -> i64 = string.to_upper_slice(d)
+fn i64w(st: []i64) -> i64 {
+    st[0] = 77
+    return st[0]
+}
+fn main() -> i64 {
+    print(set1(B[0..4]))
+    print(fill(B[4..8], 88))
+    print(B[7])
+    print(mem.copy_slice(B[8..12], B[0..4]))
+    print(mem.fill_slice(B[12..15], 97))
+    print(upper(B[12..15]))
+    print(B[12])
+    print(i64w(B[16..20]))
+    return 0
+}
+exit(main())
+EOF
+[ "$("$STRATA" run "$TMP/slice_write_ok.core" | tr '\n' ' ')" = "90 4 88 4 3 3 65 77 " ]
 # E8032 zostaje dla deklaracji BEZ inicjalizatora: `var s: []u8` wciąż wpadałoby w gałąź
 # `var a: [N]i64` (ival nieistniejącego indeksu -> 1 element) i po cichu gubiło `.len`.
 printf 'fn f() -> i64 {\n    var s: []u8\n    return 0\n}\nexit(f())\n' > "$TMP/slice_var_bad.core"
