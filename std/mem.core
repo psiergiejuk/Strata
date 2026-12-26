@@ -3,11 +3,11 @@
 //! a `std.string` (semantyka tekstowa): kopiowanie, porównywanie, zerowanie, mało- i wielobajtowe
 //! odczyty/zapisy little-endian oraz operacje na stringach C.
 //!
-//! Dlaczego `dst: i64` + `cap: i64`, a nie `dst: []u8`: w obecnej wersji języka slice przekazany
-//! jako argument jest **tylko do odczytu** (`d[i] = v` → `E2003 unknown buffer 'd'`, bo sklep do
-//! pamięci działa wyłącznie na lokalnym `buf`). Zapis musi więc iść przez surowy wskaźnik, tak jak
-//! w `std.string.to_lower_into`. Gdy język to poluzuje (runda A), sygnatury dostaną wariant
-//! slice'owy, a te zostaną jako cienkie aliasy — kontrakt `(dst, cap)` się nie zmieni.
+//! Sygnatury `dst: i64` + `cap: i64` (obok slice'owych) są dziś **dla surowych wskaźników**:
+//! pamięci z `arena`/`sys.mmap`, buforów `os.argv` itp., gdzie nie ma pary `(ptr,len)`.
+//! Slice przekazany jako argument JEST zapisywalny (`d[i] = v` działa od `v0.9.21` — sprawdzone
+//! w `tests/test_slice_write.core`); starsza wersja tej notki twierdziła inaczej (`E2003`) i to
+//! już nie jest prawda. Warianty slice'owe: `copy_slice`, `fill_slice`, `zero_slice`.
 //!
 //! Każda funkcja jest jawna co do bajtów: żadnej alokacji, żadnego `free`, żadnego growth.
 
@@ -232,4 +232,31 @@ fn find_byte(p: i64, n: i64, ch: i64) -> i64 {
         if _rd8(p + i) == target { return i }
     }
     return -1
+}
+
+// ---------------------------------------------------------------------------
+// Warianty slice'owe (v0.9.22): `dst: []u8` zamiast `(dst, cap)` tam, gdzie wołający
+// ma bufor albo podslice. Zapis przez slice-parametr działa (`d[i] = v`), więc te
+// funkcje są jedyną wersją, której potrzebuje zwykły kod aplikacji.
+// ---------------------------------------------------------------------------
+
+/// `memcpy` na slice'ach: kopiuje `min(dst.len, src.len)` bajtów, zwraca tę liczbę.
+@no_alloc
+fn copy_slice(dst: []u8, src: []u8) -> i64 {
+    n = src.len
+    if dst.len < n { n = dst.len }
+    for i in 0..n {
+        dst[i] = src[i]
+    }
+    return n
+}
+
+/// Wypełnia slice bajtem `v` (maskowane do 0..255), zwraca `dst.len`.
+@no_alloc
+fn fill_slice(dst: []u8, v: i64) -> i64 {
+    b = v & 255
+    for i in 0..dst.len {
+        dst[i] = b
+    }
+    return dst.len
 }

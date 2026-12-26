@@ -123,6 +123,18 @@ A `.core` file contains top-level declarations (`import`, `const`, `type`, `enum
   Before, a bare slice variable in a value position was `E2001 undeclared variable`, and
   `t.<anything>` returned the *length* — so `t.ptr` silently equalled `t.len`. Ranges in value
   position (`b[1..4].len`) also return the sub-slice instead of the byte at the start index.
+- **A `[]u8` parameter is writable (`v0.9.22` — it always was, the docs were wrong):** `d[i] = v`
+  inside the callee writes through to the caller's buffer, including inside loops over `d.len`,
+  through two levels of calls, for `[]i64` element types, and for a `s = d[0..4]` slice variable:
+  ```strata
+  fn fill(d: []u8, v: i64) -> i64 { for i in 0..d.len { d[i] = v }  return d.len }
+  fill(B[0..4], 88)          # B[0..3] == 88
+  ```
+  `std/mem.core` used to document this as `E2003 unknown buffer 'd'` and therefore exposed every
+  mutating helper as `(dst: i64, cap: i64)`. That note was stale; the pointer signatures are now
+  kept only for raw pointers (arena memory, `os.argv`), and slice-native variants exist:
+  `mem.copy_slice(dst, src)`, `mem.fill_slice(dst, v)`, `mem.zero_slice(dst)`,
+  `string.copy_slice(dst, src)`, `string.to_upper_slice(s)`, `string.to_lower_slice(s)`.
 - **`std.*` byte API (`v0.9.21`):** text kept as a raw `(ptr, len)` pair no longer needs private
   loops in each app — `mem.eq_bytes(a, b, n)`, `mem.copy_bytes(dst, src, n)`, `mem.find_byte(p, n,
   ch)`, `string.eq_bytes(ptr, n, "GET")`, `string.find_byte(ptr, n, ch)`,
