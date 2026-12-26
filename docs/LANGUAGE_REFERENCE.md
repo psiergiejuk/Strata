@@ -90,18 +90,23 @@ A `.core` file contains top-level declarations (`import`, `const`, `type`, `enum
   a slice *variable* first assigned a literal (`sl = "abc"  set1(sl)` still compiles and SIGSEGVs —
   that needs dataflow, not a token scan) and calls written as `mod.fn("abc")` across modules
   (modules compile separately, so the callee's body is not in this file). Pass a `buf`.
-- **A comparison is a *condition*, not a value — and that is now a compile error (`E8031`, since `v0.9.19`):**
-  `== != < > <= >=` are evaluated by `parse_cmp`, which only `if`/`loop` conditions, `print(...)` and
-  parenthesized subexpressions reach. In a value position (a `return`, `x = …`, or a `fn f() -> i64 = …`
-  body) the operator used to be **dropped silently**: `return a == 3` returned `a`, `x = a != 3` stored
-  `a`. Wrap the comparison in parentheses (or use an `if` expression) and it is a real `0`/`1`:
+- **A comparison is a value too (`v0.9.20`; before that it was silently dropped):** every value
+  context (`return`, `x = …`, a `fn f() -> i64 = …` body, a call argument) now parses the full
+  expression ladder, so `== != < > <= >=` produce a real `0`/`1`:
   ```strata
-  fn is3(a: i64) -> i64 = (a == 3)          # 1 / 0 — correct
-  fn flag(v: i64) -> i64 = ((v & 32) != 0)  # mask -> 0/1, not the mask itself
-  fn slow(a: i64) -> i64 = a == 3           # error[E8031]: comparison is not evaluated in a value position
+  fn is3(a: i64) -> i64 = a == 3          # 1 / 0
+  x = v >= 1 and v <= 5                   # 0 / 1 (and/or are normalized, not raw operands)
+  fn flag(v: i64) -> i64 = ((v & 32) != 0)  # 0/1, not the mask
+  take(a == 3)                            # works since v0.9.20 (was E1001 "expected ')'")
+  f(s).len                                # postfix on a call result (was silently ignored)
   ```
-  `x = if a != 0 { 1 } else { 0 }` also works and needs no parentheses **inside** the condition
-  (`if (…) {` would be parsed as a call named `if`).
+  Until `v0.9.19` the comparison was **dropped silently** in those positions — `return a == 3`
+  returned `a`, `x = a != 3` stored `a`, and `f(s).len` left the pointer in `RAX`. `E8031` remains as
+  a guard rail: if a value expression still ends with an unconsumed comparison operator (e.g. a
+  chained `a == b == c`, which the grammar does not associatively chain), it is a hard error
+  instead of a wrong value.
+- **`and` / `or` / `not` as values (`v0.9.20`):** `x = a > 1 and b < 2` stores `0`/`1`. Normalization
+  happens only when the expression actually contains `and`/`or`, so plain `x = a + 4` stays `7`.
 - **`var x: []u8` is not a slice declaration (`E8032`, since `v0.9.19`):** empty brackets used to fall
   into the `var a: [N]i64` branch (the missing index read as `0` → one 8-byte element), so the
   initializer was swallowed and `s.len` was `1` while `s[0]` was `0` — without a diagnostic.

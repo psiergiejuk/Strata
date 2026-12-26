@@ -426,37 +426,63 @@ EOF
 printf 'fn main() -> i64 {\n    var a: [2]u8\n    return 0\n}\nexit(main())\n' > "$TMP/arr_bad.core"
 "$STRATA" check "$TMP/arr_bad.core" 2>&1 | grep -q 'E1005'
 
-# E8031 (v0.9.19): porównanie w kontekście WARTOŚCI. `parse_expr` startuje poniżej `parse_cmp`,
-# więc `return a == 3`, `x = a == 3` i `fn f() -> i64 = a == 3` kończyły się po cichu na lewym
-# operandzie (zwracały `3`). Teraz: twardy błąd z podpowiedzią, a nawiasy działają.
-cat > "$TMP/cmp_val_bad.core" <<'EOF'
+# v0.9.19/20: kontekst wartości. `parse_value` idzie teraz pełną drabiną (`parse_cond`), więc
+# `return a == 3`, `x = a != 3`, `fn f() -> i64 = a == 3` i argument `take(a == 3)` dają 0/1.
+# Przed v0.9.19 porównanie było po cichu pomijane (zwracało lewy operand), a `and`/`or` w wartości
+# nie były w ogóle parsowane.
+cat > "$TMP/cmp_val_ok1.core" <<'EOF'
 fn f(a: i64) -> i64 = a == 3
-fn main() -> i64 { return f(3) }
-exit(main())
-EOF
-"$STRATA" check "$TMP/cmp_val_bad.core" 2>&1 | grep -q 'E8031'
-printf 'fn f(a: i64) -> i64 {\n    r = a != 3\n    return r\n}\nexit(f(3))\n' > "$TMP/cmp_val_bad2.core"
-"$STRATA" check "$TMP/cmp_val_bad2.core" 2>&1 | grep -q 'E8031'
-printf 'fn f(s: []u8) -> i64 = s == "abc"\nexit(f("abc"))\n' > "$TMP/cmp_val_bad3.core"
-"$STRATA" check "$TMP/cmp_val_bad3.core" 2>&1 | grep -q 'E8031'
-# ...a w nawiasach (i w `if`/`print`) to samo porównanie jest poprawne i daje 0/1.
-cat > "$TMP/cmp_val_ok.core" <<'EOF'
-fn f(a: i64) -> i64 = (a == 3)
 fn g(a: i64) -> i64 {
-    r = ((a & 32) != 0)
+    r = a != 3
     return r
 }
-fn h(s: []u8) -> i64 = (s == "abc")
+fn h(s: []u8) -> i64 = s == "abc"
 fn main() -> i64 {
     print(f(3))
     print(f(4))
-    print(g(32))
+    print(g(3))
     print(h("abc"))
     return 0
 }
 exit(main())
 EOF
-[ "$("$STRATA" run "$TMP/cmp_val_ok.core" | tr '\n' ' ')" = "1 0 1 1 " ]
+[ "$("$STRATA" run "$TMP/cmp_val_ok1.core" | tr '\n' ' ')" = "1 0 0 1 " ]
+# porównanie jako ARGUMENT wywołania (wcześniej twarde E1001 "expected ')'")
+printf 'fn take(x: i64) -> i64 { return x }\nfn f(a: i64) -> i64 { return take(a == 3) }\nfn main() -> i64 { print(f(3))  return 0 }\nexit(main())\n' > "$TMP/cmp_arg_ok.core"
+[ "$("$STRATA" run "$TMP/cmp_arg_ok.core")" = "1" ]
+# `and`/`or` jako wartość: 0/1 (normalizacja), a nie surowy operand
+cat > "$TMP/bool_val_ok.core" <<'EOF'
+fn f(a: i64) -> i64 {
+    x = a >= 1 and a <= 5
+    return x
+}
+fn main() -> i64 {
+    print(f(3))
+    print(f(9))
+    return 0
+}
+exit(main())
+EOF
+[ "$("$STRATA" run "$TMP/bool_val_ok.core" | tr '\n' ' ')" = "1 0 " ]
+# ...i `x = 7` NIE jest normalizowane do 1 (normalizacja tylko gdy było and/or)
+printf 'fn f(a: i64) -> i64 {\n    v = a + 4\n    return v\n}\nfn main() -> i64 { print(f(3))  return 0 }\nexit(main())\n' > "$TMP/plain_val_ok.core"
+[ "$("$STRATA" run "$TMP/plain_val_ok.core")" = "7" ]
+# `.len` / `.ptr` na WYNIKU wywołania (wcześniej postfiks po cichu pomijany — zostawał wskaźnik)
+cat > "$TMP/call_postfix_ok.core" <<'EOF'
+import std.mem
+import std.string
+buf b[16]
+fn main() -> i64 {
+    b[0] = 97
+    t = string.trim(slice_from_raw(b.ptr, 3))
+    print(string.trim(slice_from_raw(b.ptr, 3)).len)
+    print(string.trim(slice_from_raw(b.ptr, 3)).ptr - b.ptr)
+    print(t.len)
+    return 0
+}
+exit(main())
+EOF
+[ "$("$STRATA" run "$TMP/call_postfix_ok.core" | tr '\n' ' ')" = "3 0 3 " ]
 # E8032 (v0.9.19): `var x: []u8` to NIE deklaracja slice'a — puste nawiasy wpadały w gałąź
 # `var a: [N]i64` (ival nieistniejącego indeksu -> 1 element), więc inicjalizator był zjadany:
 # `.len` == 1, `s[0]` == 0, bez ostrzeżenia. Teraz jawny błąd; `var a: [N]i64` działa dalej.

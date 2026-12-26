@@ -49,16 +49,33 @@ fn parse_enum_decl() {
     }
 }
 
-# `parse_expr` w kontekście WARTOŚCI, z kontrolą końca wyrażenia.
+# Wyrażenie w kontekście WARTOŚCI: pełna drabina (`parse_cond`), z kontrolą końca wyrażenia.
 # Do 0.9.x `return a == 3`, `x = a == 3` i `fn f() -> i64 = a == 3` kończyły się po cichu na
 # lewym operandzie: `parse_expr` startuje od `parse_bitxor`, czyli PONIŻEJ poziomu porównań
 # (`parse_cmp`), i tylko warunki (`if`/`loop`), `print(...)` i nawiasy schodzą przez `parse_cmp`.
 # Zostawiony token porównania = wartość została ucięta, więc to twardy błąd, nie cisza.
 fn parse_value() {
-    parse_expr()
+    vstart = g_tok_i
+    parse_cond()
+    # bool jako wartość: `x = a > 1 and b < 2`. `parse_cond` zostawia w RAX ostatni operand
+    # (dowolną wartość niezerową), a w kontekście wartości potrzebne jest 0/1 — normalizujemy
+    # TYLKO wtedy, gdy w wyrażeniu naprawdę było `and`/`or`; inaczej `x = 5` zamieniłoby się w 1.
+    had_bool = 0
+    for ti in vstart..g_tok_i {
+        if tok.kind[ti] == 1 {
+            if tok_is(tok.start[ti], tok.length[ti], "and") == 1 { had_bool = 1 }
+            if tok_is(tok.start[ti], tok.length[ti], "or") == 1 { had_bool = 1 }
+        }
+    }
+    if had_bool == 1 {
+        # cmp rax, 0; setne al; movzx rax, al
+        emit_hex("4883F8000F95C0480FB6C0")
+        g_expr_is_slice = 0
+        g_expr_is_f64 = 0
+    }
     k = peek_kind()
     if k >= 18 and k <= 23 {
-        diag_err(g_tok_i, "E8031", "comparison is not evaluated in a value position: write `(a == b)` (or use `if`); without parentheses the comparison is dropped and the left operand is used")
+        diag_err(g_tok_i, "E8031", "comparison is not evaluated as a value here: write `(a == b)`; without parentheses the comparison is dropped and the left operand is used")
     }
 }
 

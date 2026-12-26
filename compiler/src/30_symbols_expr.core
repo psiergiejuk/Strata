@@ -901,7 +901,7 @@ fn emit_call(name_start: i64, name_len: i64) {
             if is_sl == 0 {
                 exp_nt = find_fn_param_nt(call_fid, l_idx)
                 exp_sl = find_fn_param_slice(call_fid, l_idx)
-                parse_expr()
+                parse_value()
                 if exp_nt > 0 and g_expr_nt_p1 > 0 and g_expr_nt_p1 != exp_nt {
                     emit_nt_mismatch(aidx, exp_nt, g_expr_nt_p1, name_start, name_len)
                 }
@@ -1849,6 +1849,16 @@ fn parse_primary() -> i64 {
                 }
             }
         }
+        # `if`/`when` jako WYRAŻENIE — sprawdzane PRZED gałęzią wywołania: `x = if (a & 32) != 0 { … }`
+        # wygląda dla parsera jak wywołanie funkcji o nazwie `if` (E2002 undefined function 'if').
+        if tok_is(ns, nl, "if") == 1 {
+            parse_if_expr()
+            return 0
+        }
+        if tok_is(ns, nl, "when") == 1 {
+            parse_when_expr()
+            return 0
+        }
         # Function call
         if peek_kind() == 4 {
             emit_call(ns, nl)
@@ -2329,14 +2339,6 @@ fn parse_primary() -> i64 {
             return 0
         }
         # Compile-time constant
-        if tok_is(ns, nl, "if") == 1 {
-            parse_if_expr()
-            return 0
-        }
-        if tok_is(ns, nl, "when") == 1 {
-            parse_when_expr()
-            return 0
-        }
         cid = find_const_idx(ns, nl)
         if cid >= 0 {
             emit_hex("48B8")
@@ -2380,15 +2382,43 @@ fn parse_primary() -> i64 {
     return 0
 }
 
-fn parse_mul() {
+# Postfiks `.len` / `.ptr` na WYRAŻENIU, nie tylko na nazwie.
+# Do 0.9.19 obsługa istniała wyłącznie jako cztery wzorce tokenowe na nazwach (`buf.len`, `tbl.len`,
+# `const[..].len`, `slicevar.len`), więc `f(...).len` było po cichu pomijane i w RAX zostawał
+# wskaźnik. Tu: wyrażenie, które dało parę (ptr,len), może oddać `.len` (len -> RAX) albo `.ptr`
+# (wskaźnik już jest w RAX). Po postfiksie wartość jest skalarem.
+fn parse_postfix() {
     parse_primary()
+    loop peek_kind() == 29 {
+        if g_expr_is_slice == 0 { break }
+        nt = g_tok_i + 1
+        if tok.kind[nt] != 1 { break }
+        if tok_is(tok.start[nt], tok.length[nt], "len") == 1 {
+            g_tok_i = nt + 1
+            emit_hex("4889D0")
+            g_expr_is_slice = 0
+            g_expr_nt_p1 = 0
+            continue
+        }
+        if tok_is(tok.start[nt], tok.length[nt], "ptr") == 1 {
+            g_tok_i = nt + 1
+            g_expr_is_slice = 0
+            g_expr_nt_p1 = 0
+            continue
+        }
+        break
+    }
+}
+
+fn parse_mul() {
+    parse_postfix()
     lhs_f = g_expr_is_f64
     loop peek_kind() == 9 or peek_kind() == 10 or peek_kind() == 38 {
         op = peek_kind()
         adv()
         tag_clear()
         emit_push_rax_mark()
-        parse_primary()
+        parse_postfix()
         rhs_f = g_expr_is_f64
         emit_rcx_pop_rax()
         if (lhs_f == 1 or rhs_f == 1) and (op == 9 or op == 10) {
