@@ -573,8 +573,7 @@ fn main() -> i64 {
 exit(main())
 EOF
 [ "$("$STRATA" run "$TMP/const_expr_ok.core" | tr '\n' ' ')" = "7 5 8 493 20 " ]
-# Statyczna pula `buf`/`table` (v0.9.24): 20 globalnych buforów ma dawać DOKŁADNIE JEDNO `mmap`
-# w binarce (było: jedno na deklarację — StrataCommander miał 186 syscalli na samo uruchomienie).
+# Globalne `buf`/`table` w statycznym ELF64 trafiają do `.bss` (0 `mmap` zamiast 1/N).
 # Liczymy wzorzec `mov rax, 9` (0x48 0xC7 0xC0 09 00 00 00) w binarnym pliku.
 : > "$TMP/pool_ok.core"
 i=0
@@ -597,7 +596,7 @@ exit(main())
 EOF
 "$STRATA" build "$TMP/pool_ok.core" -o "$TMP/pool_ok.bin" 2>/dev/null
 [ "$("$TMP/pool_ok.bin" | tr '\n' ' ')" = "12 " ]
-[ "$(od -An -v -tx1 "$TMP/pool_ok.bin" | tr -d ' \n' | grep -o '48c7c009000000' | wc -l)" = "1" ]
+[ "$(od -An -v -tx1 "$TMP/pool_ok.bin" | tr -d ' \n' | grep -o '48c7c009000000' | wc -l)" = "0" ]
 # E8034: cokolwiek niepoliczalnego w stałej deklaracji to TWARDY błąd (wcześniej ciche 6/0).
 printf 'const C = 2 * ghost\nprint(C)\n' > "$TMP/const_bad.core"
 "$STRATA" check "$TMP/const_bad.core" 2>&1 | grep -q 'E8034'
@@ -2432,7 +2431,43 @@ fi
 printf '@core(5)\nblock c8_nor2(v: i64) -> i64 {\n    fn h(x: i64) -> i64 { return x }\n    return h(v)\n}\nexit(0)\n' > "$TMP/c8_nested_bad.core"
 "$STRATA" check "$TMP/c8_nested_bad.core" 2>&1 | grep -q 'E8024'
 
-echo "[29/29] Golden Rules gate (scripts/check_golden.sh)"
+echo "[30/30] v0.9.25: kolumny bajtowe (u8/u32) + strumieniowy ELF (flush ponad okno bufora)"
+# (a) kolumny bajtowe: `u8` = 1 B, `u32` = 4 B, `i64` = 8 B — odczyt, zapis i `+=`.
+cat > "$TMP/tb.core" <<'EOF'
+table T[3] {
+    k: u8
+    v: u32
+    w: i64
+}
+T.k[0] = 65; T.k[1] = 72; T.k[2] = 200
+T.v[0] = 1; T.v[1] = 1000; T.v[2] = 100000
+T.w[0] = 7; T.w[1] = 77; T.w[2] = 0
+T.k[1] += 27
+print("{T.k[0]} {T.k[1]} {T.k[2]} {T.v[1]} {T.v[2]} {T.w[1]}")
+exit(0)
+EOF
+[ "$("$STRATA" run "$TMP/tb.core")" = "65 99 200 1000 100000 77" ]
+# (b) agregat AVX2 na kolumnie 1-bajtowej to twardy błąd, nie ciche śmieci.
+cat > "$TMP/tb_agg.core" <<'EOF'
+table K[4] {
+    k: u8
+}
+K.k[0] = 1
+s = K.sum(k)
+exit(0)
+EOF
+"$STRATAC" "$TMP/tb_agg.core" "$TMP/tb_agg" 2>&1 | grep -q 'E8036'
+# (c) obraz większy niż okno bufora (262144 B) wymaga zrzutu na dysk + backpatchu nagłówka.
+"$STRATAC" "$ROOT/examples/strata_hop.core" "$TMP/hop_stream" >/dev/null
+[ "$(wc -c < "$TMP/hop_stream")" -gt 262144 ]
+"$STRATAC" "$ROOT/examples/strata_hop.core" "$TMP/hop_stream2" >/dev/null
+cmp -s "$TMP/hop_stream" "$TMP/hop_stream2"
+# ... a błąd kompilacji nie zostawia po sobie pustego pliku wyjściowego.
+printf 'fn f() {\n    x = ghosty\n}\n' > "$TMP/err25.core"
+if "$STRATAC" "$TMP/err25.core" "$TMP/err25.out" >/dev/null 2>&1; then exit 1; fi
+[ ! -e "$TMP/err25.out" ]
+
+echo "[31/31] Golden Rules gate (scripts/check_golden.sh)"
 "$ROOT/scripts/check_golden.sh"
 
-echo "PASS: all 29 zero-Python native test groups succeeded!"
+echo "PASS: all 31 zero-Python native test groups succeeded!"

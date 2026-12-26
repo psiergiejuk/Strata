@@ -1,5 +1,58 @@
 # Changelog
 
+## v0.9.25 (nieopublikowane) — kolumny bajtowe w `table` + strumieniowy obraz ELF
+
+### 1. Kolumny `u8` / `u32` w `table` (oszczędność pamięci)
+
+Kolumna `u8` zajmuje teraz **1 B** na wiersz, `u32` — **4 B**; każda inna — 8 B.
+Offsety kolumn są pakowane kumulacyjnie (`col_off = suma rows*elem`). Odczyt: `movzx rax, byte [rcx]`
+(`u8`) i `mov eax, [rcx]` (`u32`); zapis: `mov [rcx], al` / `mov [rcx], eax`; `+=`/`-=` na `u8`
+to `add [rcx], al` / `sub [rcx], al`.
+
+- **Twarde E8036:** agregaty (`sum/min/max/avg`, `filter(...).sum(...)`) na kolumnie `u8`/`u32`
+  liczyłyby śmieci ścieżką 8-bajtowych kernelów AVX2 — teraz są odrzucane z czytelnym błędem
+  zamiast cicho zwracać złą liczbę. `*=` na kolumnie wąskiej też jest E8036.
+- Zapis do komórki `u8` **obcina** do bajtu (tak jak każde inne `u8`), bez cichego poszerzania do 8 B.
+- Skrót `table t[N] = [1, 2, 3]` zachowuje 8-bajtowe elementy (nie ma typów kolumn) — złapane
+  bramką bajt-w-bajt: bez tego kolumny skrótu dostawały szerokość 0 i `core2_lut_crc`/`core2_fsm`
+  liczyły złe sumy.
+
+### 2. Strumieniowy obraz wyjściowy (koniec sufitu 2 MB)
+
+Do `v0.9.24` cały obraz (ELF64/PE32+/ARM64/ESP32) leżał w `buf elf[2097152]` i szedł na dysk
+jednym `file_write_buf` po zbudowaniu — obraz ≥ 2 MB kończył się błędem
+`output exceeds 2 MB buffer`. Teraz bufor jest **oknem 262144 B**: nadmiar leci na dysk na bieżąco
+(`elf_flush()`), a `g_elf_len` pozostaje *logicznym* rozmiarem obrazu, więc offsety w emiterach się
+nie zmieniły. Backpatch nagłówka w obszar już zrzucony idzie przez `lseek` na dysk
+(`core1 fn elf_lseek`, syscall 8 — kompilator nie ma `std.sys`), w trybie `check` (brak pliku)
+zrzut jest odrzucany, a licznik bajtów zostaje poprawny.
+
+| pomiar | przed (v0.9.24) | po (v0.9.25) |
+|---|---|---|
+| okno obrazu w `stratac` | `elf[2097152]` | **`elf[262144]`** |
+| pula `mmap` kompilatora (suma `buf`) | 6 104 872 B | **4 269 872 B** (−1 835 000) |
+| `stratac` | 615 853 B | **619 077 B** (+3 224, budżet G7 ≤ 630 784 B) |
+| `strata` (CLI) | 314 996 B | 314 996 B (bez zmian) |
+
+- **Bajt-w-bajt:** 65 programów z `examples/` + `tests/fixtures/` skompilowanych `eca945d` vs
+  `v0.9.25` daje identyczne sha256 — poza `types_f64.core`, który ma kolumnę `active: u8`
+  (to właśnie zysk z punktu 1). To samo dla `--arm64` i `--windows`.
+- **Test strumienia:** okno zmniejszone do 4096 B (≈85 zrzutów + backpatch nagłówka na dysk dla
+  binarki 347 KB) daje **te same** binarki, co okno 262144 B — dowód, że zrzuty i `lseek`-patch
+  nie zmieniają ani jednego bajtu wyjścia. Bramka w `scripts/test.sh` [30/30] wymusza obraz
+  > okno (`examples/strata_hop.core` = 347 382 B) i determinizm dwóch buildów.
+- **Plik wyjściowy powstaje leniwie** (przy pierwszym zrzucie / na końcu): błąd kompilacji nie
+  zostawia już po sobie pustego pliku. Bramka [30/30] tego pilnuje — pierwotna wersja otwierała
+  plik przed budową i `strata run` zdążył wyzerować `examples/telemetry_engine.core`.
+- Sufit obrazu nie jest już stałą 2 MB; realnym ograniczeniem pozostają bufory segmentów
+  (`code`/`rodata` po 1 MB), więc obrazu > 2 MB nie da się dziś jeszcze zbudować — to osobna pozycja.
+
+### 3. `scripts/test.sh` — dwie nowe bramki
+
+[30/30] kolumny bajtowe (`u8`/`u32` odczyt, zapis, `+=`, E8036 na `sum`), strumieniowy ELF
+(obraz > okno, determinizm, brak pliku po błędzie). Razem: **GOLDEN 9/9, test.sh 31/31,
+`strata test --all` 380/380**.
+
 ## v0.9.24 (nieopublikowane) — jedna statyczna pula dla `buf`/`table`
 
 Do `v0.9.23` **każda** deklaracja `buf`/`table` emitowała własne wywołanie `mmap`. Zmierzone:

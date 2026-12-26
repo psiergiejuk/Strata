@@ -87,10 +87,6 @@ fn build_elf64_dl() -> i64 {
     seg1_size = 0x1000 + code_len + ro_len
     rw_vaddr = 0x400000 + seg1_size + 0x1000
     dl_foff = align_up(seg1_size + rw_len, 0x1000)
-    if dl_foff + 0x1000 + 72 > 2097152 {
-        print("error: binary exceeds 2MB output buffer")
-        return -1
-    }
     dl_pad = dl_foff - (seg1_size + rw_len)
     dl_va = 0x600000
     dyn_va = dl_va + 0x20
@@ -182,13 +178,13 @@ fn build_elf64_dl() -> i64 {
 }
 
 fn elf_put_u16_at(p: i64, v: i64) {
-    elf[p] = v & 0xFF
-    elf[p + 1] = (v >> 8) & 0xFF
+    elf_set_at(p, v & 0xFF)
+    elf_set_at(p + 1, (v >> 8) & 0xFF)
 }
 
 fn elf_put_u32_at(p: i64, v: i64) {
-    elf[p] = v & 0xFF; elf[p + 1] = (v >> 8) & 0xFF
-    elf[p + 2] = (v >> 16) & 0xFF; elf[p + 3] = (v >> 24) & 0xFF
+    elf_set_at(p, v & 0xFF); elf_set_at(p + 1, (v >> 8) & 0xFF)
+    elf_set_at(p + 2, (v >> 16) & 0xFF); elf_set_at(p + 3, (v >> 24) & 0xFF)
 }
 
 fn elf_put_u64_at(p: i64, v: i64) {
@@ -225,8 +221,6 @@ fn _elf_shdr(nm: i64, ty: i64, fl: i64, ad: i64, off: i64, sz: i64, lk: i64, inf
 }
 
 fn emit_elf64_debug(code_len: i64) {
-    # Guard against overflowing the 2MB output buffer (incl. 72B STRACAP trailer).
-    if g_elf_len + 65536 > 2097152 { return }
     fc = g_fn_cnt
     # 1) .strtab: \0 + file + _start + fn names
     str_off = g_elf_len
@@ -328,10 +322,6 @@ fn build_elf64() -> i64 {
     rw_len = g_rw_len
     seg1_size = 176 + code_len + ro_len
     total_size = seg1_size + rw_len
-    if total_size + 72 > 2097152 {
-        file_write(2, "stratac: error: ELF64 output exceeds 2 MB buffer\n")
-        return -1
-    }
 
     # ELF64 File Header (64 bytes), e_phnum = 2, e_entry = 0x4000B0 (64 + 2*56 = 176)
     elf_u8(0x7F)
@@ -369,13 +359,17 @@ fn build_elf64() -> i64 {
 
     # PT_LOAD #2: strictly R+W (PF_R | PF_W = 6) for .rwdata, mapped +0x1000 higher in vaddr
     rw_vaddr = 0x400000 + seg1_size + 0x1000
+    rw_memsz = rw_len
+    if g_bss_len > 0 {
+        rw_memsz = align_up(rw_len, 64) + g_bss_len
+    }
     elf_u32(1)
     elf_u32(6)
     elf_u64(seg1_size)
     elf_u64(rw_vaddr)
     elf_u64(rw_vaddr)
     elf_u64(rw_len)
-    elf_u64(rw_len)
+    elf_u64(rw_memsz)
     elf_u64(0x1000)
 
     for i in 0..code_len {
@@ -642,10 +636,6 @@ fn build_pe64() -> i64 {
     reloc_foff = total_size
     img_size = reloc_rva + 0x1000
     total_size = reloc_foff + reloc_raw
-    if total_size > 2097152 {
-        file_write(2, "stratac: PE32+ output exceeds 2 MB buffer\n")
-        exit(2)
-    }
 
     # Patch all RIP-relative relocations in code[] against PE32+ RVAs
     rc = g_reloc_cnt

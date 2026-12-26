@@ -136,8 +136,8 @@ fn parse_var_decl() {
                         if tok.kind[scan] == 35 { has_range = 1 }
                         scan += 1
                     }
-                    bro = find_buf_ro_off(tok.start[rhs_i], tok.length[rhs_i])
-                    if has_range == 1 and bro >= 0 {
+                    bid_v = find_buf_idx(tok.start[rhs_i], tok.length[rhs_i])
+                    if has_range == 1 and bid_v >= 0 {
                         sl = emit_bind_slicevar(ns, nl)
                         g_tok_i = rhs_i + 2
                         parse_expr()
@@ -145,11 +145,10 @@ fn parse_var_decl() {
                         eat(35)
                         parse_expr()
                         eat(31)
-                        # pop rcx (a); sub rax,rcx; store len; lea rax,[rip+off]; add rax,rcx; store ptr
+                        # pop rcx (a); sub rax,rcx; store len; load base; add rax,rcx; store ptr
                         emit_hu32("594829C8488985", 0 - (sl + 1) * 8)
-                        emit_hex("488D05")
-                        add_rw_reloc(bro)
-                        emit_hu32("488B004801C8488985", 0 - sl * 8)
+                        emit_load_buf_ptr_rax(bid_v)
+                        emit_hu32("4801C8488985", 0 - sl * 8)
                         loop peek_kind() != 11 and peek_kind() != 12 { adv() }
                         return
                     }
@@ -187,8 +186,9 @@ fn parse_var_decl() {
             bufs.fn_id[bid_a] = g_buf_scope
             bufs.elem[bid_a] = 8
             bufs.count[bid_a] = cnt_a
+            bufs.stk_slot[bid_a] = 0
             g_buf_cnt = bid_a + 1
-            emit_buf_storage(cnt_a * 8, ro_off)
+            emit_buf_storage_bid(bid_a, cnt_a * 8, ro_off)
         }
         # `var a: [N]i64` nie ma inicjalizatora — kończymy na końcu instrukcji.
         loop peek_kind() != 11 and peek_kind() != 12 { adv() }
@@ -392,9 +392,9 @@ fn parse_range_slice(ns: i64, nl: i64) -> i64 {
         scan_r += 1
     }
     if has_r == 0 { return 0 }
-    bro_r = find_buf_ro_off(ns, nl)
+    bid_r = find_buf_idx(ns, nl)
     sl_r = find_slicevar_slot(ns, nl)
-    if bro_r < 0 and sl_r < 0 { return 0 }
+    if bid_r < 0 and sl_r < 0 { return 0 }
     adv()
     parse_expr()
     emit_u8(0x50)
@@ -403,10 +403,8 @@ fn parse_range_slice(ns: i64, nl: i64) -> i64 {
     eat(31)
     # pop rcx (a); sub rax, rcx (len = b - a); mov rdx, rax; <base>; add rax, rcx (ptr = base + a)
     emit_hex("594829C84889C2")
-    if bro_r >= 0 {
-        emit_hex("488D05")
-        add_rw_reloc(bro_r)
-        emit_hex("488B00")
+    if bid_r >= 0 {
+        emit_load_buf_ptr_rax(bid_r)
     } else {
         emit_hu32("488B85", 0 - sl_r * 8)
     }
@@ -537,3 +535,143 @@ fn cexpr_bor() -> i64 {
 }
 
 fn eval_const_expr() -> i64 = cexpr_bor()
+
+# Agregaty tabel (`t.sum(c)`, `t.min(c)`, `t.max(c)`, `t.avg(c)`) idą ścieżką AVX2/skalarną dla
+# elementów 8-bajtowych. Dla kolumn `u8`/`u32` (v0.9.25) liczyłyby śmieci, więc jest twardy błąd
+# zamiast cichej złej liczby. Odczyt/zapis `t.c[i]` na wąskich kolumnach działa normalnie.
+fn guard_wide_col(tid: i64, cs: i64, cl: i64, tidx: i64) -> i64 {
+    if find_col_elem(tid, cs, cl) != 8 {
+        diag_err(tidx, "E8036", "table aggregates (sum/min/max/avg) need 8-byte columns; `u8`/`u32` columns support only `t.c[i]` read and write")
+        return 1
+    }
+    return 0
+}
+
+fn find_col_elem(tid: i64, cs: i64, cl: i64) -> i64 {
+    base = tbls.col_base[tid]
+    cnt = tbls.col_count[tid]
+    for i in 0..cnt {
+        if spans_eq(tcols.start[base + i], tcols.length[base + i], cs, cl) == 1 { return tcols.elem[base + i] }
+    }
+    return 8
+}
+
+# Odczyt `t.kolumna[i]` dla kolumn o dowolnej szerokości (v0.9.25): `u8` -> bez
+# przesunięcia i `movzx`, `u32` -> shl 2 i `mov eax`, reszta -> shl 3 i `mov rax`.
+# `rax` = indeks wiersza, wynik w `rax`.
+fn emit_table_col_load(ro_off: i64, coff: i64, ew: i64) {
+    if ew == 4 { emit_hex("48C1E002") }
+    if ew == 8 { emit_hex("48C1E003") }
+    if coff > 0 {
+        # movabs rcx, coff; add rax, rcx
+        emit_hex("48B9")
+        emit_u64(coff)
+        emit_hex("4801C8")
+    }
+    emit_hex("488D0D")
+    add_rw_reloc(ro_off)
+    emit_hex("488B094801C1")
+    if ew == 1 {
+        # movzx rax, byte [rcx]
+        emit_hex("480FB601")
+    } else if ew == 4 {
+        # mov eax, [rcx] (zero-extend do 64 bitów)
+        emit_hex("8B01")
+    } else {
+        emit_hex("488B01")
+    }
+}
+
+# --- .bss storage dla globalnych buf/table + stos dla małych lokalnych buf ---
+
+fn alloc_bss_bytes(sz: i64) -> i64 {
+    n = sz
+    if n < 8 { n = 8 }
+    off = (g_bss_len + 63) & -64
+    al = (n + 63) & -64
+    g_bss_len = off + al
+    return off
+}
+
+fn add_bss_reloc(bss_off: i64) {
+    lim_need("relocs", g_reloc_cnt, 65536)
+    r = g_reloc_cnt
+    relocs.code_off[r] = g_code_len
+    relocs.ro_off[r] = bss_off
+    relocs.is_rw[r] = 6
+    g_reloc_cnt = r + 1
+    emit_u32(0)
+}
+
+fn emit_global_storage_to_slot(sz: i64, ro_off: i64) {
+    # Statyczny ELF64 (bez Windows i bez --vulkan z fixed GOT 0x600000), limit 1 GiB dla rel32.
+    if g_win64 == 0 and g_link_dl == 0 and sz > 0 and g_bss_len + sz + 64 <= 1073741824 {
+        boff = alloc_bss_bytes(sz)
+        # lea rax, [rip + bss_off]; lea rcx, [rip + ro_off]; mov [rcx], rax
+        emit_hex("488D05")
+        add_bss_reloc(boff)
+        emit_hex("488D0D")
+        add_rw_reloc(ro_off)
+        emit_hex("488901")
+        return
+    }
+    emit_mmap_to_slot(sz, ro_off)
+}
+
+fn emit_buf_storage_bid(bid: i64, sz: i64, ro_off: i64) {
+    bufs.stk_slot[bid] = 0
+    # Mały lokalny buf poza pętlą i poza TCO -> stos (własna kopia dla rekurencji, 0 mmap, 0 wycieków).
+    if g_in_fn == 1 and g_loop_dep == 0 and g_tco_active == 0 and sz > 0 and sz <= 4096 {
+        al = (sz + 15) & -16
+        if g_fn_stk_buf_bytes + al <= 4096 {
+            pslot = (g_var_cnt - g_var_base) + 1
+            alloc_anon_slots(1)
+            bufs.stk_slot[bid] = pslot
+            g_fn_stk_buf_bytes += al
+            # sub rsp, al; mov rdi, rsp; xor eax, eax; mov rcx, al/8; cld; rep stosq; mov [rbp-pslot*8], rsp
+            emit_hu32("4881EC", al)
+            emit_hex("4889E731C0")
+            emit_hu32("48C7C1", al / 8)
+            emit_hex("FCF348AB")
+            emit_hu32("4889A5", 0 - pslot * 8)
+            return
+        }
+    }
+    if g_in_fn == 0 {
+        emit_global_storage_to_slot(sz, ro_off)
+        return
+    }
+    emit_mmap_to_slot(sz, ro_off)
+}
+
+fn emit_load_buf_ptr_rax(bid: i64) {
+    sl = bufs.stk_slot[bid]
+    if sl > 0 {
+        emit_hu32("488B85", 0 - sl * 8)
+    } else {
+        emit_hex("488D05")
+        add_rw_reloc(bufs.ro_off[bid])
+        emit_hex("488B00")
+    }
+}
+
+fn emit_load_buf_ptr_rcx(bid: i64) {
+    sl = bufs.stk_slot[bid]
+    if sl > 0 {
+        emit_hu32("488B8D", 0 - sl * 8)
+    } else {
+        emit_hex("488D0D")
+        add_rw_reloc(bufs.ro_off[bid])
+        emit_hex("488B09")
+    }
+}
+
+fn pad_rodata_for_bss() {
+    if g_win64 == 0 and g_link_dl == 0 and g_bss_len > 0 {
+        loop ((176 + g_code_len + g_ro_len) & 63) != 0 {
+            lim_need("rodata", g_ro_len + 1, 1048576)
+            rodata[g_ro_len] = 0
+            g_ro_len += 1
+        }
+    }
+}
