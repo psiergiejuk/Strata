@@ -150,6 +150,7 @@ fn try_tbl_load_reg_off(tid: i64, coff: i64, ew: i64) -> i64 {
     disp = iv * ew
     if disp == 0 or disp < -128 or disp > 127 { return 0 }
     g_tok_i = t0 + 4
+    if tbls.in_bss[tid] == 1 { emit_abs_bss_tbl_load_reg(tbls.ro_off[tid] + coff + disp, rg, ew); return 1 }
     emit_load_tbl_col_ptr(tid, coff, 1)
     r = rg & 7
     if ew == 1 {
@@ -272,21 +273,14 @@ fn emit_tbl_col_store_stmt(tid: i64, cidx: i64, idx: i64) {
             rM_s = tok_reg_id(g_tok_i)
             if is_prom_reg(rM_s) == 1 {
                 g_tok_i += 1
-                emit_load_tbl_col_ptr(tid, coff, 1)
-                rex_sm = 0x48
-                if rM_s >= 8 { rex_sm = rex_sm | 4 }
-                if trg >= 8 { rex_sm = rex_sm | 2 }
-                emit_u8(rex_sm); emit_u8(0x89); emit_u8(0x04 | ((rM_s & 7) << 3)); emit_u8(0xC1 | ((trg & 7) << 3))
+                emit_tbl_store_reg_from_reg(tid, coff, trg, rM_s)
                 return
             }
             if _single_tok_imm(g_tok_i) == 1 {
                 iv_s = _single_tok_imm_val(g_tok_i)
                 if iv_s >= -2147483648 and iv_s <= 2147483647 {
                     g_tok_i += 1
-                    emit_load_tbl_col_ptr(tid, coff, 1)
-                    rex_si = 0x48
-                    if trg >= 8 { rex_si = 0x4A }
-                    emit_u8(rex_si); emit_u8(0xC7); emit_u8(0x04); emit_u8(0xC1 | ((trg & 7) << 3)); emit_u32(iv_s)
+                    emit_tbl_store_reg_imm(tid, coff, trg, iv_s)
                     return
                 }
             }
@@ -312,6 +306,7 @@ fn emit_tbl_col_store_stmt(tid: i64, cidx: i64, idx: i64) {
                 if op_o >= 32 and op_o <= 34 { adv() } else { eat(6) }
                 if op_o != 34 {
                     parse_expr()
+                    if tbls.in_bss[tid] == 1 { emit_abs_bss_tbl_store_reg(tbls.ro_off[tid] + coff + disp_o, trg_o, op_o, 8); return }
                     emit_load_tbl_col_ptr(tid, coff, 1)
                     rex_o = 0x48
                     if trg_o >= 8 { rex_o = 0x4A }
