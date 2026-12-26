@@ -1,5 +1,28 @@
 # Changelog
 
+## v0.9.20 (nieopublikowane) — `P0.1`/`P0.3`: porównania i postfiks w kontekście wartości
+
+Domknięcie tego, co `v0.9.19` tylko zagrodziła błędem. `parse_value` (kontekst wartości) idzie teraz
+**pełną drabiną wyrażeń** (`parse_cond`) zamiast zatrzymywać się na `parse_bitxor`, a postfiks
+`.len`/`.ptr` działa na **wyniku wyrażenia**, nie tylko na nazwie.
+
+- **`compiler/src/32_decls.core`** — `parse_value()` = `parse_cond()` + normalizacja bool-as-value
+  (`cmp rax,0; setne al; movzx rax,al`, **tylko** gdy w wyrażeniu było `and`/`or`) + zachowana
+  asercja `E8031` na niezkonsumowany operator.
+- **`compiler/src/30_symbols_expr.core`** — nowe `parse_postfix()`: po `parse_primary()` wyrażenie
+  będące parą `(ptr,len)` może oddać `.len` (`mov rax, rdx`) albo `.ptr` (wskaźnik już w `RAX`).
+  `parse_mul` woła `parse_postfix()` dla obu operandów, więc `f(...).len` działa w całym języku.
+  Argumenty wywołań idą przez `parse_value()`, więc `take(a == 3)` przestaje być `E1001`.
+- **Co przestało być błędem, a stało się poprawne:** `fn f(a: i64) -> i64 = a == 3` → `1`,
+  `r = a != 3` → `0`, `fn h(s: []u8) -> i64 = s == "abc"` → `1`, `x = a >= 1 and a <= 5` → `0/1`,
+  `take(a == 3)` → `1`, `string.trim(...).len` → `3`, `string.trim(...).ptr - p` → `0`.
+- **`30_symbols_expr.core`** — `if`/`when` jako wyrażenie są teraz rozpoznawane **przed** gałęzią
+  wywołania, więc `x = if (a & 32) != 0 { 1 } else { 0 }` przestaje być `E2002 undefined function 'if'`
+  (kolejność sprawdzeń, bez wzrostu pliku — G5 ratchet pozostał zielony).
+- **Testy:** `tests/test_value_compare.core` rośnie do **14** przypadków (6 nowych dla `v0.9.20`),
+  `scripts/test.sh` dostaje 5 asercji behawioralnych (wartości `1 0 0 1`, `1 0`, `3 0 3`, `7`).
+- **Bramki:** GOLDEN 9/9, `scripts/test.sh` 29/29 grup, `strata test --all` — bez regresji.
+
 ## v0.9.19 (nieopublikowane) — `E8031`/`E8032`: koniec cichych błędów w kontekście wartości
 
 Analiza `std/` + `StrataCommander` (50 tys. linii) pokazała, że najdroższą cechą języka nie była

@@ -1,4 +1,4 @@
-//! Testy językowe: porównanie jako WARTOŚĆ (`v0.9.19`, E8031) i `var x: []T` (E8032).
+//! Testy językowe: porównanie jako WARTOŚĆ (`v0.9.19`/`v0.9.20`) i `var x: []T` (E8032).
 //!
 //! Do `v0.9.19` `parse_expr` startowało od `parse_bitxor`, czyli PONIŻEJ poziomu porównań
 //! (`parse_cmp`). Skutek: `return a == 3`, `x = a == 3` i `fn f() -> i64 = a == 3` kończyły się
@@ -71,7 +71,109 @@ test "string.eq jako wartość (bez nawiasów, bo to zwykłe wywołanie)" {
     assert(string.eq("abc", "abd") == 0)
 }
 
+@tag("lang")
+test "v0.9.20: porównanie bez nawiasów w ciele jednolinijkowym, w return i w przypisaniu" {
+    assert(noparen_oneliner(3) == 1)
+    assert(noparen_oneliner(4) == 0)
+    assert(noparen_return(3) == 1)
+    assert(noparen_assign(3) == 0)
+    assert(noparen_slice("abc") == 1)
+    assert(noparen_slice("abd") == 0)
+}
+
+@tag("lang")
+test "v0.9.20: porównanie jako ARGUMENT wywołania (wcześniej E1001)" {
+    assert(arg_cmp(3) == 1)
+    assert(arg_cmp(5) == 0)
+}
+
+@tag("lang")
+test "v0.9.20: and/or jako wartość dają 0/1, nie surowy operand" {
+    assert(band_value(3) == 1)
+    assert(band_value(9) == 0)
+    assert(bor_value(3) == 0)
+    assert(bor_value(9) == 1)
+}
+
+@tag("lang")
+test "v0.9.20: zwykła wartość nie jest normalizowana do 0/1" {
+    assert(plain_value(3) == 7)
+    assert(plain_value(0) == 4)
+}
+
+@tag("lang")
+test "v0.9.20: .len i .ptr na wyniku wywołania" {
+    buf b[16]
+    b[0] = 120
+    b[1] = 121
+    b[2] = 122
+    assert(call_len(b.ptr, 3) == 3)
+    assert(call_ptr_delta(b.ptr, 3) == 0)
+    assert(call_chain_len(b.ptr, 3) == 3)
+}
+
+
+@tag("lang")
+test "v0.9.20: if-wyrażenie z nawiasem w warunku (wcześniej E2002 undefined function 'if')" {
+    assert(ifx_paren(32) == 1)
+    assert(ifx_paren(0) == 0)
+    assert(ifx_paren_or(3) == 1)
+    assert(ifx_paren_or(9) == 0)
+}
+
+
 # --- funkcje pomocnicze (po deklaracjach buf/var) ---
+
+fn ifx_paren(desc: i64) -> i64 {
+    x = if (desc & 0x20) != 0 { 1 } else { 0 }
+    return x
+}
+
+fn ifx_paren_or(a: i64) -> i64 {
+    x = if (a >= 1) and (a <= 5) { 1 } else { 0 }
+    return x
+}
+
+fn noparen_oneliner(a: i64) -> i64 = a == 3
+
+fn noparen_return(a: i64) -> i64 {
+    return a == 3
+}
+
+fn noparen_assign(a: i64) -> i64 {
+    r = a != 3
+    return r
+}
+
+fn noparen_slice(s: []u8) -> i64 = s == "abc"
+
+fn take_one(x: i64) -> i64 { return x }
+
+fn arg_cmp(a: i64) -> i64 { return take_one(a == 3) }
+
+fn band_value(a: i64) -> i64 {
+    x = a >= 1 and a <= 5
+    return x
+}
+
+fn bor_value(a: i64) -> i64 {
+    x = a < 1 or a > 4
+    return x
+}
+
+fn plain_value(a: i64) -> i64 {
+    v = a + 4
+    return v
+}
+
+fn call_len(p: i64, n: i64) -> i64 = string.trim(slice_from_raw(p, n)).len
+
+fn call_ptr_delta(p: i64, n: i64) -> i64 = string.trim(slice_from_raw(p, n)).ptr - p
+
+fn call_chain_len(p: i64, n: i64) -> i64 {
+    h = string.trim(slice_from_raw(p, n))
+    return h.len
+}
 
 fn eq3(a: i64) -> i64 = (a == 3)
 
