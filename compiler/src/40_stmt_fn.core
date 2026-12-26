@@ -2277,7 +2277,8 @@ fn parse_guard() {
 fn parse_if() {
     if_ln = cov_tok_line(tok.start[g_tok_i])
     adv()
-    p_else = parse_cond_jfalse()
+    cj_b = g_cj_top
+    parse_cond_jfalse_push()
     cov_emit_branch(if_ln, 1)
     parse_block()
 
@@ -2286,7 +2287,7 @@ fn parse_if() {
     idx = g_tok_i
     if tok.kind[idx] == 1 and tok_is(tok.start[idx], tok.length[idx], "else") == 1 {
         p_end = emit_jmp()
-        patch_rel32(p_else, g_code_len)
+        patch_jfalse_from(cj_b, g_code_len)
         cov_emit_branch(if_ln, 2)
         g_tok_i = idx + 1
         nxt = g_tok_i
@@ -2298,7 +2299,7 @@ fn parse_if() {
         patch_rel32(p_end, g_code_len)
     } else {
         g_tok_i = saved_if_i
-        patch_rel32(p_else, g_code_len)
+        patch_jfalse_from(cj_b, g_code_len)
         cov_emit_branch(if_ln, 2)
     }
 }
@@ -2310,11 +2311,11 @@ fn parse_loop() {
     g_push_pos = -1
     loop_start = g_code_len
     has_cond = 1
-    p_end = 0
+    cj_b = g_cj_top
     if peek_kind() == 13 {
         has_cond = 0
     } else {
-        p_end = parse_cond_jfalse()
+        parse_cond_jfalse_push()
     }
 
     depth = g_loop_dep
@@ -2329,7 +2330,7 @@ fn parse_loop() {
 
     loop_end = g_code_len
     if has_cond == 1 {
-        patch_rel32(p_end, loop_end)
+        patch_jfalse_from(cj_b, loop_end)
     }
     cov_emit_branch(lp_ln, 6)
 

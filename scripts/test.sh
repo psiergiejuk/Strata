@@ -2747,7 +2747,70 @@ SA_HEAD="$(printf '%s\n' "$GOLDEN_OUT" | grep -oE 'zapas [0-9]+K' | head -1 | gr
 [ "$(grep -oE 'G7_STRATAC_KB=[0-9]+' "$ROOT/scripts/check_golden.sh" | head -1)" = "G7_STRATAC_KB=656" ]
 [ "$(grep -oE 'G7_STRATAC_KB=[0-9]+' "$ROOT/scripts/test.sh" | head -1)" = "G7_STRATAC_KB=656" ]
 
-echo "[35/35] Golden Rules gate (scripts/check_golden.sh)"
+echo "[35/36] v0.9.30: tryb maszynowy (--json/--ir) jest cichy na stderr"
+# Bramka pilnuje kontraktu: w trybie maszynowym JEDYNYM wyjściem jest JSON na stdout. Wcześniej
+# trzy ścieżki pisały wprost na fd 2 (omijając `diag_*` z guardem `g_emit_suef`):
+#   - ostrzeżenie o zawężeniu stałej do kolumny `u8` (`narrow_store_warn`),
+#   - błąd lokalnego `buf` > 262144 B (`emit_frame_buf`) — dodatkowo bez `plik:linia` i bez E8037,
+#   - heurystyka wyścigu dla `thread_spawn` (`_an_warn_global_write`).
+cat > "$TMP/json_narrow.core" <<'EOF'
+table t[4] { k: u8 }
+t.k[0] = 1000
+print("k={t.k[0]}")
+exit(0)
+EOF
+"$STRATAC" --json "$TMP/json_narrow.core" "$TMP/json_narrow.bin" >"$TMP/json_narrow.out" 2>"$TMP/json_narrow.err"
+[ ! -s "$TMP/json_narrow.err" ]
+grep -q '"ok": true' "$TMP/json_narrow.out"
+# ...a ostrzeżenie nadal istnieje w trybie tekstowym i zapis nadal obcina do 232
+"$STRATAC" "$TMP/json_narrow.core" "$TMP/json_narrow2.bin" 2>"$TMP/json_narrow.txt"
+grep -q 'does not fit a .u8. column' "$TMP/json_narrow.txt"
+[ "$("$TMP/json_narrow2.bin")" = "k=232" ]
+"$STRATAC" --ir "$TMP/json_narrow.core" >/dev/null 2>"$TMP/json_narrow_ir.err" || true
+[ ! -s "$TMP/json_narrow_ir.err" ]
+cat > "$TMP/json_fbuf.core" <<'EOF'
+fn f() -> i64 {
+    buf b[300000]
+    b[0] = 1
+    return b[0]
+}
+print("v={f()}")
+exit(0)
+EOF
+set +e
+"$STRATAC" --json "$TMP/json_fbuf.core" "$TMP/json_fbuf.bin" >"$TMP/json_fbuf.out" 2>"$TMP/json_fbuf.err"
+FB_RC=$?
+set -e
+[ "$FB_RC" -ne 0 ]
+[ ! -s "$TMP/json_fbuf.err" ]
+grep -q '"code": "E8037"' "$TMP/json_fbuf.out"
+grep -q 'does not fit a stack frame' "$TMP/json_fbuf.out"
+# błąd ma teraz lokalizację, kod i `hint` (wcześniej: goły tekst bez pliku i linii)
+set +e
+"$STRATAC" "$TMP/json_fbuf.core" "$TMP/json_fbuf2.bin" 2>"$TMP/json_fbuf.txt"
+set -e
+grep -qE 'json_fbuf\.core:2:[0-9]+: error: local buffer of 300000 B' "$TMP/json_fbuf.txt"
+# kursor ma stać na NAZWIE bufora (`b`), nie na końcu deklaracji
+grep -qE 'json_fbuf\.core:2:9: error: local buffer' "$TMP/json_fbuf.txt"
+grep -q 'E8037' "$TMP/json_fbuf.txt"
+grep -q 'hint: use a global' "$TMP/json_fbuf.txt"
+cat > "$TMP/json_gwrite.core" <<'EOF'
+buf gbuf[64]
+fn worker(n: i64) -> i64 {
+    gbuf[0] = n
+    return n
+}
+t = thread_spawn(worker, 7)
+r = thread_join(t)
+print("w={gbuf[0]} r={r}")
+exit(0)
+EOF
+"$STRATAC" --json "$TMP/json_gwrite.core" "$TMP/json_gwrite.bin" >/dev/null 2>"$TMP/json_gwrite.err"
+[ ! -s "$TMP/json_gwrite.err" ]
+"$STRATAC" "$TMP/json_gwrite.core" "$TMP/json_gwrite2.bin" 2>"$TMP/json_gwrite.txt"
+grep -q 'thread-race heuristic' "$TMP/json_gwrite.txt"
+
+echo "[36/36] Golden Rules gate (scripts/check_golden.sh)"
 "$ROOT/scripts/check_golden.sh"
 
-echo "PASS: all 35 zero-Python native test groups succeeded!"
+echo "PASS: all 36 zero-Python native test groups succeeded!"

@@ -639,6 +639,10 @@ fn guard_wide_col(tid: i64, cs: i64, cl: i64, tidx: i64) -> i64 {
 # Ostrzeżenie, gdy stała w zapisie nie mieści się w wąskiej kolumnie: `t.k[0] = 1000`
 # w kolumnie `u8` zapisze 232 — do v0.9.26 działo się to bez słowa.
 fn narrow_store_warn(ew: i64) {
+    # v0.9.30 (A3): ostrzeżenie pisało wprost na stderr **także w trybie maszynowym** (`--json`,
+    # `--ir`, `--test`), gdzie każdy inny komunikat jest wyciszany — konsument JSON-a dostawał
+    # tekst na stderr albo (w niektórych przepływach) tracił poprawność strumienia.
+    if g_emit_suef == 1 { return }
     if ew == 8 or tok.kind[g_tok_i] != 2 { return }
     v = tok.ival[g_tok_i]
     lim = 255
@@ -1002,23 +1006,30 @@ fn emit_load_var_rax(slot: i64) {
     }
 }
 
-fn emit_for_reg_push(rg: i64) {
+fn emit_for_reg_push1(rg: i64) {
     if rg == 3 {
-        emit_hex("5353")
+        emit_u8(0x53)
         return
     }
-    # Podwójny push utrzymuje 16-bajtowe wyrównanie stosu (4 bajty kodu).
-    op = 0x50 + (rg - 8)
-    emit_u8(0x41); emit_u8(op); emit_u8(0x41); emit_u8(op)
+    emit_u8(0x41); emit_u8(0x50 + (rg - 8))
+}
+
+fn emit_for_reg_pop1(rg: i64) {
+    if rg == 3 {
+        emit_u8(0x5B)
+        return
+    }
+    emit_u8(0x41); emit_u8(0x58 + (rg - 8))
+}
+
+fn emit_for_reg_push(rg: i64) {
+    emit_for_reg_push1(rg)
+    emit_hex("4883EC08")
 }
 
 fn emit_for_reg_pop(rg: i64) {
-    if rg == 3 {
-        emit_hex("5B5B")
-        return
-    }
-    op = 0x58 + (rg - 8)
-    emit_u8(0x41); emit_u8(op); emit_u8(0x41); emit_u8(op)
+    emit_hex("4883C408")
+    emit_for_reg_pop1(rg)
 }
 
 fn emit_for_reg_from_rax(rg: i64) {
@@ -1039,6 +1050,14 @@ fn emit_for_reg_inc(rg: i64) {
 
 fn emit_for_reg_cmp_mem(rg: i64, disp: i64) {
     emit_u8(0x4C); emit_u8(0x3B); emit_u8(0x85 | ((rg - 8) << 3)); emit_u32(disp)
+}
+
+fn emit_for_reg_cmp_imm(rg: i64, iv: i64) {
+    if iv >= -128 and iv <= 127 {
+        emit_u8(0x49); emit_u8(0x83); emit_u8(0xF8 | (rg - 8)); emit_u8(iv & 255)
+    } else {
+        emit_u8(0x49); emit_u8(0x81); emit_u8(0xF8 | (rg - 8)); emit_u32(iv)
+    }
 }
 
 fn emit_for_reg_store_mem(disp: i64, rg: i64) {
@@ -1099,18 +1118,34 @@ fn scan_for_reg_ok(start_tok: i64, vs: i64, vl: i64) -> i64 {
 
 fn parse_for_reg(disp: i64, v_idx_f: i64) {
     rg = 12 + g_for_reg_dep
-    end_slot = (g_var_cnt - g_var_base) + 1
-    alloc_anon_slots(1)
-    end_disp = 0 - end_slot * 8
     emit_for_reg_push(rg)
     parse_expr()
-    emit_u8(0x50)
     eat(35)
-    parse_expr()
-    emit_hu32("488985", end_disp)
-    emit_u8(0x58)
-    emit_for_reg_from_rax(rg)
-    emit_for_reg_cmp_mem(rg, end_disp)
+    hi_is_const = 0
+    hi_val = 0
+    end_disp = 0
+    if _single_tok_imm(g_tok_i) == 1 and (tok.kind[g_tok_i + 1] == 13 or tok.kind[g_tok_i + 1] == 11) {
+        hv = _single_tok_imm_val(g_tok_i)
+        if hv >= -2147483648 and hv <= 2147483647 {
+            hi_is_const = 1
+            hi_val = hv
+            adv()
+        }
+    }
+    if hi_is_const == 1 {
+        emit_for_reg_from_rax(rg)
+        emit_for_reg_cmp_imm(rg, hi_val)
+    } else {
+        end_slot = (g_var_cnt - g_var_base) + 1
+        alloc_anon_slots(1)
+        end_disp = 0 - end_slot * 8
+        emit_u8(0x50)
+        parse_expr()
+        emit_hu32("488985", end_disp)
+        emit_u8(0x58)
+        emit_for_reg_from_rax(rg)
+        emit_for_reg_cmp_mem(rg, end_disp)
+    }
     p_end1 = emit_jcc(0x8D)
     vars.reg[v_idx_f] = rg
     g_for_reg_dep += 1
@@ -1120,7 +1155,7 @@ fn parse_for_reg(disp: i64, v_idx_f: i64) {
     g_push_pos = -1
     loop_step = g_code_len
     emit_for_reg_inc(rg)
-    emit_for_reg_cmp_mem(rg, end_disp)
+    if hi_is_const == 1 { emit_for_reg_cmp_imm(rg, hi_val) } else { emit_for_reg_cmp_mem(rg, end_disp) }
     p_end2 = emit_jcc(0x8D)
     g_push_pos = -1
     patch_rel32(p_body, g_code_len)

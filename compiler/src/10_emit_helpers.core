@@ -552,10 +552,29 @@ fn emit_pool_finish() {
 # ---------------------------------------------------------------------------
 fn emit_frame_buf(bid: i64, total_bytes: i64) {
     if total_bytes > 262144 {
-        file_write(2, "error: local buffer of ")
-        diag_write_u64(total_bytes)
-        file_write(2, " B does not fit a stack frame (max 262144 B); use a global `buf` or `table`\n")
-        g_err_cnt += 1
+        # v0.9.30: to był jedyny komunikat o błędzie pisany wprost na stderr — bez `plik:linia`,
+        # bez kodu (choć dokumentacja obiecuje E8037 w LANGUAGE_REFERENCE §12) i bez JSON-a, więc
+        # w `--json` dostawałeś `{"code":"E1000","error":"compile error"}` plus tekst na stderr.
+        # Teraz idzie standardową ścieżką `diag_*`: lokalizacja, kod E8037, JSON w trybie maszynowym.
+        dm_clear()
+        dh_clear()
+        dc_set("E8037")
+        dm_str("local buffer of ")
+        dm_u64(total_bytes)
+        dm_str(" B does not fit a stack frame (max 262144 B)")
+        dh_str("use a global `buf` or `table`, or split the function")
+        # Kursor ma wskazać **nazwę bufora**, nie koniec deklaracji: szukamy wstecz tokenu
+        # identyfikatora o tym samym `start` co wpis w `bufs[]`.
+        tid = g_tok_i
+        tprobe = g_tok_i
+        loop tprobe > 0 {
+            if tok.kind[tprobe] == 1 and tok.start[tprobe] == bufs.start[bid] {
+                tid = tprobe
+                break
+            }
+            tprobe -= 1
+        }
+        diag_emit_cur(tid)
         return
     }
     al = (total_bytes + 15) & -16
