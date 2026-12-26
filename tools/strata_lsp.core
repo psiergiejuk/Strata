@@ -1,4 +1,4 @@
-//! STRATA Native LSP Server v0.9.0 (zero-Python, zero-libc, JSON-RPC 2.0 over stdio).
+//! STRATA Native LSP Server v0.9.98 (zero-Python, zero-libc, JSON-RPC 2.0 over stdio).
 //! Full IDE support: diagnostics (+ error codes & hints), hover, completion (std.* + local + @attrs),
 //! signatureHelp, definition, references, workspace/symbol, documentSymbol, documentHighlight,
 //! rename (with prepareRename), codeAction (quickfix hints), formatting, foldingRange, semanticTokens.
@@ -150,6 +150,19 @@ fn _run_strata_cmd(sub: []u8, path_ptr: i64) -> i64 {
         sys.dup2(wfd, 1)
         sys.dup2(wfd, 2)
         sys.close(wfd)
+        if _path_len > 0 {
+            pp = sys.slice_ptr(_path_buf[0..512])
+            ls = -1
+            for k in 0.._path_len {
+                if strata_common.rd_u8(pp + k) == 47 { ls = k }
+            }
+            if ls > 0 {
+                dp = sys.slice_ptr(_str_tmp2[0..512])
+                for k in 0..ls { strata_common.wr_u8(dp + k, strata_common.rd_u8(pp + k)) }
+                strata_common.wr_u8(dp + ls, 0)
+                _ = sys.chdir(dp)
+            }
+        }
         av = sys.slice_ptr(_argv_arr[0..64])
         fl = "--json"
         atomic.store(av, sys.slice_ptr(_strata_bin[0..512]))
@@ -717,7 +730,7 @@ fn _handle_initialize(mp: i64, mlen: i64) {
     strata_lsp_io.o_str("\"documentFormattingProvider\":true,")
     strata_lsp_io.o_str("\"foldingRangeProvider\":true,")
     strata_lsp_io.o_str("\"semanticTokensProvider\":{\"legend\":{\"tokenTypes\":[\"namespace\",\"type\",\"struct\",\"enum\",\"function\",\"method\",\"variable\",\"parameter\",\"keyword\",\"comment\",\"string\",\"number\",\"macro\",\"operator\"],\"tokenModifiers\":[]},\"full\":true}")
-    strata_lsp_io.o_str("},\"serverInfo\":{\"name\":\"strata-lsp\",\"version\":\"0.9.0\"}}}")
+    strata_lsp_io.o_str("},\"serverInfo\":{\"name\":\"strata-lsp\",\"version\":\"0.9.98\"}}}")
     strata_lsp_io.o_flush_lsp(1)
 }
 

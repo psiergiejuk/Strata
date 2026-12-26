@@ -8,7 +8,7 @@ import std.sys
 import strata_common
 
 # Static buffers (zero heap, zero disk bloat)
-buf _pt_elf[2097152]
+buf _pt_elf[4194304]
 buf _pt_strtab[131072]
 buf _pt_src[131072]
 buf _pt_src_path[512]
@@ -54,7 +54,7 @@ var g_pt_elf_len, g_pt_str_len, g_pt_sym_cnt, g_pt_ln_cnt: i64
 var g_pt_map_cnt, g_pt_has_map, g_pt_src_len, g_pt_src_lnc, g_pt_src_plen, g_pt_map_slen: i64
 var g_pt_pid, g_pt_alive, g_pt_last_bp, g_pt_stopped_sig, g_pt_hex_ready: i64
 
-@no_alloc fn _p_elf() -> i64 = sys.slice_ptr(_pt_elf[0..2097152])
+@no_alloc fn _p_elf() -> i64 = sys.slice_ptr(_pt_elf[0..4194304])
 @no_alloc fn _p_str() -> i64 = sys.slice_ptr(_pt_strtab[0..131072])
 @no_alloc fn _p_src() -> i64 = sys.slice_ptr(_pt_src[0..131072])
 @no_alloc fn _p_spath() -> i64 = sys.slice_ptr(_pt_src_path[0..512])
@@ -363,7 +363,7 @@ fn _load_elf(bin_path: []u8) -> i64 {
     fd = sys.open(sys.slice_ptr(bin_path), 0, 0)
     if fd < 0 { _puts(2, "error: cannot open ELF64 binary\n"); return -1 }
     ep = _p_elf(); tot = 0
-    loop tot < 2097152 { r = sys.read(fd, ep + tot, 2097152 - tot); if r <= 0 { break }; tot += r }
+    loop tot < 4194304 { r = sys.read(fd, ep + tot, 4194304 - tot); if r <= 0 { break }; tot += r }
     sys.close(fd)
     g_pt_elf_len = tot
     if tot < 64 or strata_common.rd_u8(ep) != 127 or strata_common.rd_u8(ep + 4) != 2 {
@@ -699,10 +699,15 @@ pub fn run_ptrace(bin_path: []u8, map_path: []u8, src_path: []u8, envp_ptr: i64)
                 _put_hex(1, rip); _puts(1, " "); _put_loc(rip); _puts(1, "\n")
             }
         } else if _cstr_eq_span(cp, cl, "s") == 1 or _cstr_eq_span(cp, cl, "n") == 1 or _cstr_eq_span(cp, cl, "step") == 1 or _cstr_eq_span(cp, cl, "next") == 1 {
+            is_next = 0
+            if _cstr_eq_span(cp, cl, "n") == 1 or _cstr_eq_span(cp, cl, "next") == 1 { is_next = 1 }
             _ = sys.ptrace(12, g_pt_pid, 0, _p_regs())
             start_ln = _find_line_by_addr(atomic.load(_p_regs() + 128))
+            start_rsp = atomic.load(_p_regs() + 152)
             steps = 0
-            loop g_pt_alive == 1 and steps < 2000 {
+            max_steps = 2000
+            if is_next == 1 { max_steps = 50000 }
+            loop g_pt_alive == 1 and steps < max_steps {
                 _step_past_bp_if_needed()
                 _ = sys.ptrace(9, g_pt_pid, 0, 0)
                 _ = sys.wait4(g_pt_pid, _p_st(), 0, 0)
@@ -710,8 +715,9 @@ pub fn run_ptrace(bin_path: []u8, map_path: []u8, src_path: []u8, envp_ptr: i64)
                 if g_pt_last_bp >= 0 { break }
                 _ = sys.ptrace(12, g_pt_pid, 0, _p_regs())
                 cur_rip = atomic.load(_p_regs() + 128)
+                cur_rsp = atomic.load(_p_regs() + 152)
                 cur_ln = _find_line_by_addr(cur_rip)
-                if cur_ln > 0 and cur_ln != start_ln {
+                if cur_ln > 0 and cur_ln != start_ln and (is_next == 0 or cur_rsp >= start_rsp) {
                     _put_loc(cur_rip); _puts(1, "\n")
                     _show_src(_map_c5_to_orig(cur_ln))
                     break

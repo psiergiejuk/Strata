@@ -112,11 +112,14 @@ soa class Particle {
 buf vmem[32]
 vp = 0
 Vec2_set_x(vmem_ptr, 3)
-i0 = Particle_push(10, 20)
-i1 = Particle_push(30, 40)
+i0 = Particle_push(100000, -200000)
+i1 = Particle_push(300000, 400000)
 if i0 != 0 or i1 != 1 { exit(20) }
 if Particle_count() != 2 { exit(21) }
-if Particle_get_px(0) + Particle_get_py(1) != 50 { exit(22) }
+if Particle_get_px(0) + Particle_get_py(1) != 500000 { exit(22) }
+if Particle_get_py(0) != -200000 { exit(23) }
+Particle_set_px(1, 123456789)
+if Particle_get_px(1) != 123456789 { exit(24) }
 exit(0)
 EOF
 # Use real buf pointer via std.sys.slice_ptr

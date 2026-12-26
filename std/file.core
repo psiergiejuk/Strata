@@ -164,6 +164,13 @@ fn read_all(path: []u8, dst: i64, cap: i64) -> i64 {
 /// tu zostają w jądrze — dla dużych plików to brak podwójnego kopiowania i mniej pracy CPU.
 @target(linux) @no_alloc
 fn copy_fast(src: []u8, dst: []u8) -> i64 {
+    if src.len == dst.len {
+        same = 1
+        for i in 0..src.len {
+            if src[i] != dst[i] { same = 0; break }
+        }
+        if same == 1 { return -1 }
+    }
     in_fd = sys.open(_file_cstr(src), 0, 0)
     if in_fd < 0 { return -1 }
     out_fd = sys.open(_file_cstr(dst), 577, 420)
@@ -173,11 +180,14 @@ fn copy_fast(src: []u8, dst: []u8) -> i64 {
     }
     total = 0
     moved_in_kernel = 1
+    had_err = 0
     loop 1 == 1 {
         n = sys.copy_file_range(in_fd, 0, out_fd, 0, 1048576, 0)
         if n < 0 {
             if n == -95 or n == -38 or n == -18 or n == -22 {
                 moved_in_kernel = 0
+            } else {
+                had_err = 1
             }
             break
         }
@@ -186,6 +196,7 @@ fn copy_fast(src: []u8, dst: []u8) -> i64 {
     }
     sys.close(in_fd)
     sys.close(out_fd)
+    if had_err == 1 { return -1 }
     if moved_in_kernel == 0 {
         return copy_file(src, dst)
     }

@@ -704,6 +704,7 @@ fn _print_help(fd: i64) {
     _puts(fd, "  test [file|dir|--all] [--coverage] [--mutate] [--full] [--tag T] [--exclude-tag T] [--filter S] [--json]\n")
     _puts(fd, "  fuzz <file> --fn <name> [--iters N] [--seed S] [--max-len L] [--out-crash P] [--json]\n")
     _puts(fd, "  check [file] [--warn-unused] [--stack-budget N] [--json]\n")
+    _puts(fd, "  core-level [file] [--max-core=N] [--check-imports] [--json]\n")
     _puts(fd, "  verify [file|bin|suef] [--max-stack N] [--allow-caps C] [--require-seccomp] [--json]\n")
     _puts(fd, "  xray [file] [--layer L] [--json]\n")
     _puts(fd, "  ir [file] [--layer L]\n")
@@ -721,7 +722,7 @@ fn _print_help(fd: i64) {
     _puts(fd, "  list | tree [--json]\n")
     _puts(fd, "  cache [path|list|clean] [--json]\n")
     _puts(fd, "  search [query] [--registry URL] [--key-file F] [--json]\n")
-    _puts(fd, "  pkg <pack|unpack|inspect|index> ...\n")
+    _puts(fd, "  pkg <pack|unpack|inspect|index|keygen> ...\n")
     _puts(fd, "  clean [--json]\n")
     _puts(fd, "  sign / verify-sig / inspect / exec / repl [--jit] [file.core] (REPL v4: TTY, Core 0..7, :save/:load/:time/:type/:del) / log / dev / features\n")
     _puts(fd, "  --version | -v | --help | -h\n")
@@ -1303,7 +1304,7 @@ if argc == 2 {
     }
     if strata_common.str_eq(cmd, "features") == 1 {
         _puts(1, "{\n  \"schema_version\": \"1.0\",\n  \"language\": \"STRATA\",\n  \"version\": \"0.9.98\",\n  \"target\": \"linux-x86_64\",\n  \"targets\": [\n    \"linux-x86_64\",\n    \"windows-x86_64\",\n    \"universal-x86_64\",\n    \"linux-arm64\",\n    \"android-arm64\",\n    \"esp32-c3\",\n    \"all\"\n  ],\n  \"profiles\": [\n    \"debug\",\n    \"release\",\n    \"hardened\"\n  ],\n  \"abi\": \"internal-gpr-with-rax-rdx-fat-return\",\n")
-        _puts(1, "  \"commands\": [\n    \"check\",\n    \"verify\",\n    \"build\",\n    \"run\",\n    \"test\",\n    \"mutate\",\n    \"core-level\",\n    \"bench\",\n    \"xray\",\n    \"ir\",\n    \"doc\",\n    \"debug\",\n    \"new\",\n    \"clean\",\n    \"fetch\",\n    \"sync\",\n    \"update\",\n    \"add\",\n    \"remove\",\n    \"list\",\n    \"tree\",\n    \"cache\",\n    \"search\",\n    \"pkg\",\n    \"features\",\n    \"sign\",\n    \"verify-sig\",\n    \"inspect\",\n    \"exec\",\n    \"repl\",\n    \"log\",\n    \"dev\"\n  ],\n")
+        _puts(1, "  \"commands\": [\n    \"check\",\n    \"verify\",\n    \"build\",\n    \"run\",\n    \"test\",\n    \"fuzz\",\n    \"mutate\",\n    \"core-level\",\n    \"bench\",\n    \"xray\",\n    \"ir\",\n    \"doc\",\n    \"debug\",\n    \"new\",\n    \"project\",\n    \"clean\",\n    \"fetch\",\n    \"sync\",\n    \"update\",\n    \"add\",\n    \"remove\",\n    \"list\",\n    \"tree\",\n    \"cache\",\n    \"search\",\n    \"pkg\",\n    \"features\",\n    \"sign\",\n    \"verify-sig\",\n    \"inspect\",\n    \"exec\",\n    \"repl\",\n    \"log\",\n    \"dev\"\n  ],\n")
         _puts(1, "  \"features\": {\n    \"layers_core4_to_core0\": true,\n    \"zero_libc_elf64\": true,\n    \"windows_pe64_cross_compile\": true,\n    \"universal_suef_v1\": true,\n    \"ui_toolkit\": true,\n    \"native_wayland_gui\": true,\n    \"native_win32_gui\": true,\n    \"os_threads\": true,\n    \"hardware_atomics\": true,\n    \"shared_memory_ipc\": true,\n    \"subprocess_run\": true,\n    \"mutation_testing\": true,\n    \"wx_elf64\": true,\n    \"self_hosted_stage2\": true,\n")
         _puts(1, "    \"struct_sroa\": true,\n    \"enums\": true,\n    \"result_type\": true,\n    \"try_operator\": true,\n    \"must_use_result\": true,\n    \"debug_error_return_trace\": true,\n    \"xray_error_flow\": true,\n    \"table_soa\": true,\n    \"table_aos\": true,\n    \"simd_avx2\": true,\n    \"soa_min_max\": true,\n    \"soa_fusion\": true,\n    \"slices_u8\": true,\n    \"defer\": true,\n    \"string_interpolation\": true,\n")
         _puts(1, "    \"effect_no_alloc\": true,\n    \"effect_no_io\": true,\n    \"effect_no_syscall\": true,\n    \"effect_pure\": true,\n    \"compile_time_tests_and_mocks\": true,\n    \"doc_comments_and_doctests\": true,\n    \"inline_core1_asm\": true,\n    \"generics\": false,\n    \"option_type\": true,\n    \"project_manifest_toml\": true,\n    \"package_dependencies_toml\": true,\n    \"target_conditional_compilation\": true,\n    \"extern_dll_imports\": true,\n")
@@ -1841,9 +1842,12 @@ if strata_common.str_eq(cmd, "dev") == 1 {
             _puts(2, "error: strata dev check requires a .core file or strata.toml entry\n")
             exit(1)
         }
+        d_lo = strata_cli_c67.maybe_lower(c67_bin, d_target, envp_ptr)
+        if d_lo == 0 { exit(1) }
         psl = _dev_pipe[0..16]
         pp = sys.slice_ptr(psl)
         if sys.pipe(pp) != 0 {
+            strata_cli_c67.cleanup(d_lo, d_target)
             _puts(2, "error: pipe failed\n")
             exit(1)
         }
@@ -1855,7 +1859,13 @@ if strata_common.str_eq(cmd, "dev") == 1 {
             sys.dup2(wr_fd, 1)
             sys.dup2(wr_fd, 2)
             sys.close(wr_fd)
-            av = _argv3(stratac_bin, fl_check, d_target)
+            _align8_pool()
+            av = _pool_cur()
+            _wr_u64_pool(stratac_bin)
+            _wr_u64_pool(fl_check)
+            if d_lo != d_target { _wr_u64_pool(strata_cli_c67.flag_inc()); _wr_u64_pool(strata_cli_c67.src_dir(d_target)) }
+            _wr_u64_pool(d_lo)
+            _wr_u64_pool(0)
             sys.execve(stratac_bin, av, envp_ptr)
             exit(127)
         }
@@ -1874,6 +1884,7 @@ if strata_common.str_eq(cmd, "dev") == 1 {
         ssl = _dev_st[0..16]
         sp = sys.slice_ptr(ssl)
         sys.wait4(cpid, sp, 0, 0)
+        strata_cli_c67.cleanup(d_lo, d_target)
         rc = (_dev_rd32(sp) >> 8) & 255
         strata_common.j_reset()
         if d_json == 1 {
@@ -2734,6 +2745,8 @@ if (strata_common.str_eq(cmd, "verify") == 1 or strata_common.str_eq(cmd, "bench
     }
     if vb_src != 0 and sys.access(vb_src, 0) == 0 {
             if strata_common.str_eq(cmd, "bench") == 1 {
+                vb_lo = strata_cli_c67.maybe_lower(c67_bin, vb_src, envp_ptr)
+                if vb_lo == 0 { exit(1) }
                 b_tmp = _pool_cur()
                 _pb_str("/tmp/strata_bench_")
                 _pb_int(sys.getpid())
@@ -2743,15 +2756,18 @@ if (strata_common.str_eq(cmd, "verify") == 1 or strata_common.str_eq(cmd, "bench
                 _wr_u64_pool(stratac_bin)
                 _wr_u64_pool(fl_bench)
                 _emit_dep_flags(fl_dep)
-                _wr_u64_pool(vb_src)
+                if vb_lo != vb_src { _wr_u64_pool(strata_cli_c67.flag_inc()); _wr_u64_pool(strata_cli_c67.src_dir(vb_src)) }
+                _wr_u64_pool(vb_lo)
                 _wr_u64_pool(b_tmp)
                 _wr_u64_pool(0)
                 brc = _spawn_argv(stratac_bin, avb, envp_ptr)
                 if brc != 0 {
                     sys.unlink(b_tmp)
-                    if vb_json == 1 { _emit_compile_diag_json(stratac_bin, fl_check, fl_json, fl_dep, vb_src, envp_ptr, "bench", "E1001") }
+                    if vb_json == 1 { _emit_compile_diag_json(stratac_bin, fl_check, fl_json, fl_dep, vb_lo, envp_ptr, "bench", "E1001") }
+                    strata_cli_c67.cleanup(vb_lo, vb_src)
                     exit(brc)
                 }
+                strata_cli_c67.cleanup(vb_lo, vb_src)
                 _align8_pool()
                 avr = _pool_cur()
                 _wr_u64_pool(b_tmp)
@@ -2887,6 +2903,8 @@ if (strata_common.str_eq(cmd, "verify") == 1 or strata_common.str_eq(cmd, "bench
             }
 
             # verify [--json]: 2x reproducible compile + W^X PT_LOAD + SHA-256 + check --json + --test
+            vb_lo = strata_cli_c67.maybe_lower(c67_bin, vb_src, envp_ptr)
+            if vb_lo == 0 { exit(1) }
             v1_tmp = _pool_cur()
             _pb_str("/tmp/strata_ver1_")
             _pb_int(sys.getpid())
@@ -2904,13 +2922,15 @@ if (strata_common.str_eq(cmd, "verify") == 1 or strata_common.str_eq(cmd, "bench
             av1 = _pool_cur()
             _wr_u64_pool(stratac_bin)
             _emit_dep_flags(fl_dep)
-            _wr_u64_pool(vb_src)
+            if vb_lo != vb_src { _wr_u64_pool(strata_cli_c67.flag_inc()); _wr_u64_pool(strata_cli_c67.src_dir(vb_src)) }
+            _wr_u64_pool(vb_lo)
             _wr_u64_pool(v1_tmp)
             _wr_u64_pool(0)
             rc1 = _spawn_argv(stratac_bin, av1, envp_ptr)
             if rc1 != 0 {
                 sys.unlink(v1_tmp)
-                if vb_json == 1 { _emit_compile_diag_json(stratac_bin, fl_check, fl_json, fl_dep, vb_src, envp_ptr, "verify", "E1001") }
+                if vb_json == 1 { _emit_compile_diag_json(stratac_bin, fl_check, fl_json, fl_dep, vb_lo, envp_ptr, "verify", "E1001") }
+                strata_cli_c67.cleanup(vb_lo, vb_src)
                 exit(rc1)
             }
 
@@ -2918,13 +2938,15 @@ if (strata_common.str_eq(cmd, "verify") == 1 or strata_common.str_eq(cmd, "bench
             av2 = _pool_cur()
             _wr_u64_pool(stratac_bin)
             _emit_dep_flags(fl_dep)
-            _wr_u64_pool(vb_src)
+            if vb_lo != vb_src { _wr_u64_pool(strata_cli_c67.flag_inc()); _wr_u64_pool(strata_cli_c67.src_dir(vb_src)) }
+            _wr_u64_pool(vb_lo)
             _wr_u64_pool(v2_tmp)
             _wr_u64_pool(0)
             rc2 = _spawn_argv(stratac_bin, av2, envp_ptr)
             if rc2 != 0 {
                 sys.unlink(v1_tmp)
                 sys.unlink(v2_tmp)
+                strata_cli_c67.cleanup(vb_lo, vb_src)
                 exit(rc2)
             }
 
@@ -2933,6 +2955,7 @@ if (strata_common.str_eq(cmd, "verify") == 1 or strata_common.str_eq(cmd, "bench
             sys.unlink(v1_tmp)
             sys.unlink(v2_tmp)
             if ok_read == 0 {
+                strata_cli_c67.cleanup(vb_lo, vb_src)
                 _puts(2, "error: failed to read compiled binaries for verification\n")
                 exit(1)
             }
@@ -2944,7 +2967,8 @@ if (strata_common.str_eq(cmd, "verify") == 1 or strata_common.str_eq(cmd, "bench
             _wr_u64_pool(fl_check)
             _wr_u64_pool(fl_json)
             _emit_dep_flags(fl_dep)
-            _wr_u64_pool(vb_src)
+            if vb_lo != vb_src { _wr_u64_pool(strata_cli_c67.flag_inc()); _wr_u64_pool(strata_cli_c67.src_dir(vb_src)) }
+            _wr_u64_pool(vb_lo)
             _wr_u64_pool(0)
             _spawn_capture_stdout(stratac_bin, avc, envp_ptr)
             simd_vec = _json_extract_int("simd_vectorized")
@@ -2955,10 +2979,12 @@ if (strata_common.str_eq(cmd, "verify") == 1 or strata_common.str_eq(cmd, "bench
             _wr_u64_pool(stratac_bin)
             _wr_u64_pool(fl_test)
             _emit_dep_flags(fl_dep)
-            _wr_u64_pool(vb_src)
+            if vb_lo != vb_src { _wr_u64_pool(strata_cli_c67.flag_inc()); _wr_u64_pool(strata_cli_c67.src_dir(vb_src)) }
+            _wr_u64_pool(vb_lo)
             _wr_u64_pool(vt_tmp)
             _wr_u64_pool(0)
             trc = _spawn_argv(stratac_bin, avt, envp_ptr)
+            strata_cli_c67.cleanup(vb_lo, vb_src)
             tests_ok = 0
             pass_cnt = 0
             if trc == 0 {
@@ -3043,6 +3069,8 @@ if (strata_common.str_eq(cmd, "verify") == 1 or strata_common.str_eq(cmd, "bench
 # 0d) mutate -> native build/strata-mutate (zero Python, default when built)
 if strata_common.str_eq(cmd, "mutate") == 1 and sys.access(mutate_bin, 1) == 0 and sys.access(stratac_bin, 1) == 0 {
     m_has_src = 0
+    m_src_orig = 0
+    m_src_lo = 0
     m_i = 2
     loop m_i < argc {
         mp = rd_u64(argv_ptr + m_i * 8)
@@ -3052,8 +3080,19 @@ if strata_common.str_eq(cmd, "mutate") == 1 and sys.access(mutate_bin, 1) == 0 a
             # handled by strata-mutate
         } else if strata_common.rd_u8(mp) != 45 {
             m_has_src = 1
+            m_src_orig = mp
         }
         m_i += 1
+    }
+    if m_has_src == 0 and _load_toml() == 1 and t_entry_len > 0 {
+        me = _pool_cur()
+        for j in 0..t_entry_len { _pb_ch(_t_entry[j]) }
+        _pb_ch(0)
+        m_src_orig = me
+    }
+    if m_src_orig != 0 {
+        m_src_lo = strata_cli_c67.maybe_lower(c67_bin, m_src_orig, envp_ptr)
+        if m_src_lo == 0 { exit(1) }
     }
     _align8_pool()
     avm = _pool_cur()
@@ -3063,22 +3102,15 @@ if strata_common.str_eq(cmd, "mutate") == 1 and sys.access(mutate_bin, 1) == 0 a
     loop m_i < argc {
         mp = rd_u64(argv_ptr + m_i * 8)
         if _cstr_eq(mp, "--native") == 0 {
-            _wr_u64_pool(mp)
+            if mp == m_src_orig and m_src_lo != 0 { _wr_u64_pool(m_src_lo) } else { _wr_u64_pool(mp) }
         }
         m_i += 1
     }
-    if m_has_src == 0 and _load_toml() == 1 and t_entry_len > 0 {
-        me = _pool_cur()
-        for j in 0..t_entry_len {
-            _pb_ch(_t_entry[j])
-        }
-        _pb_ch(0)
-        _align8_pool()
-        _wr_u64_pool(me)
-    }
+    if m_has_src == 0 and m_src_lo != 0 { _wr_u64_pool(m_src_lo) }
     _wr_u64_pool(0)
-    sys.execve(mutate_bin, avm, envp_ptr)
-    exit(127)
+    mrc = _spawn_argv(mutate_bin, avm, envp_ptr)
+    if m_src_orig != 0 { strata_cli_c67.cleanup(m_src_lo, m_src_orig) }
+    exit(mrc)
 }
 
 # 0e) fetch -> native build/strata-fetch (path + git deps, zero Python fallback)
@@ -4484,6 +4516,7 @@ if is_brt == 1 and sys.access(stratac_bin, 1) == 0 {
                 if bl_src != src_p {
                     _wr_u64_pool(strata_cli_c67.flag_inc()); _wr_u64_pool(strata_cli_c67.src_dir(src_p))
                 }
+                _emit_dep_flags(fl_dep)
                 _wr_u64_pool(bl_src)
                 _wr_u64_pool(lin_tmp)
                 _wr_u64_pool(0)
@@ -4504,6 +4537,7 @@ if is_brt == 1 and sys.access(stratac_bin, 1) == 0 {
                 if bl_src != src_p {
                     _wr_u64_pool(strata_cli_c67.flag_inc()); _wr_u64_pool(strata_cli_c67.src_dir(src_p))
                 }
+                _emit_dep_flags(fl_dep)
                 _wr_u64_pool(bl_src)
                 _wr_u64_pool(win_tmp)
                 _wr_u64_pool(0)

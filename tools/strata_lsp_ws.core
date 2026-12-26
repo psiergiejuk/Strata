@@ -282,52 +282,78 @@ fn _skip_dir_name(nm: i64, nl: i64) -> i64 {
     return 0
 }
 
+buf _ws_dstack[8192]
+table _ws_dslot[32] { off: i64, len: i64, dep: i64 }
+
 @no_alloc
 fn _walk_dir_action(dir_p: i64, dir_l: i64, depth: i64, mode: i64, q_p: i64, q_l: i64, skip_p: i64, skip_l: i64) {
-    # mode: 0 = workspace/symbol, 1 = references
-    if depth > 3 or _scan_files >= 300 or strata_lsp_io.o_len() >= 240000 { return }
-    fd = sys.open(dir_p, 65536, 0)
-    if fd < 0 { return }
-    db = sys.slice_ptr(_dir_buf[0..32768])
-    tot = 0
-    loop tot < 30000 {
-        nr = sys.getdents64(fd, db + tot, 32000 - tot)
-        if nr <= 0 { break }
-        tot += nr
-    }
-    sys.close(fd)
-    if tot <= 0 { return }
-    off = 0
-    loop off < tot and _scan_files < 300 and strata_lsp_io.o_len() < 240000 {
-        reclen = _read_rd_u16(db + off + 16)
-        if reclen <= 0 { break }
-        dtype = strata_common.rd_u8(db + off + 18)
-        nm = db + off + 19
-        nl = strata_common.cstr_len(nm)
-        if _skip_dir_name(nm, nl) == 0 and dir_l + nl + 2 < 508 {
-            if (dtype == 8 or dtype == 0) and nl > 5 and strata_common.cstr_ends_with(nm, ".core") == 1 {
-                fp = sys.slice_ptr(_scan_path[0..512])
-                strata_lsp_io.copy_bytes(fp, dir_p, dir_l)
-                strata_common.wr_u8(fp + dir_l, 47)
-                strata_lsp_io.copy_bytes(fp + dir_l + 1, nm, nl)
-                strata_common.wr_u8(fp + dir_l + 1 + nl, 0)
-                fl = dir_l + 1 + nl
-                if mode == 1 and skip_l > 0 and strata_lsp_io.span_eq_span(fp, 0, fl, skip_p, 0, skip_l) == 1 {
-                    # Already scanned from active in-memory doc
-                } else {
-                    bl = read_file_to(fp, sys.slice_ptr(_mod_buf[0..131072]), 131072)
-                    if bl > 0 {
-                        _scan_files += 1
-                        if mode == 0 {
-                            _scan_first = strata_lsp_sym.emit_ws_symbols_in_buf(sys.slice_ptr(_mod_buf[0..131072]), bl, fp, fl, q_p, q_l, _scan_first)
-                        } else {
-                            _scan_first = strata_lsp_sym.emit_sym_hits(sys.slice_ptr(_mod_buf[0..131072]), bl, q_p, q_l, 1, fp, fl, 0, 0, _scan_first)
+    # mode: 0 = workspace/symbol, 1 = references; iterative DFS up to depth 3
+    if depth > 3 or dir_l <= 0 or dir_l >= 500 or _scan_files >= 300 or strata_lsp_io.o_len() >= 240000 { return }
+    dsp = sys.slice_ptr(_ws_dstack[0..8192])
+    strata_lsp_io.copy_bytes(dsp, dir_p, dir_l)
+    strata_common.wr_u8(dsp + dir_l, 0)
+    _ws_dslot.off[0] = 0; _ws_dslot.len[0] = dir_l; _ws_dslot.dep[0] = depth
+    sp = 1
+    dpos = dir_l + 1
+    loop sp > 0 and _scan_files < 300 and strata_lsp_io.o_len() < 240000 {
+        sp -= 1
+        cur_off = _ws_dslot.off[sp]
+        cur_l = _ws_dslot.len[sp]
+        cur_dep = _ws_dslot.dep[sp]
+        cur_p = dsp + cur_off
+        fd = sys.open(cur_p, 65536, 0)
+        if fd < 0 { continue }
+        db = sys.slice_ptr(_dir_buf[0..32768])
+        tot = 0
+        loop tot < 30000 {
+            nr = sys.getdents64(fd, db + tot, 32000 - tot)
+            if nr <= 0 { break }
+            tot += nr
+        }
+        sys.close(fd)
+        if tot <= 0 { continue }
+        off = 0
+        loop off < tot and _scan_files < 300 and strata_lsp_io.o_len() < 240000 {
+            reclen = _read_rd_u16(db + off + 16)
+            if reclen <= 0 { break }
+            dtype = strata_common.rd_u8(db + off + 18)
+            nm = db + off + 19
+            nl = strata_common.cstr_len(nm)
+            if _skip_dir_name(nm, nl) == 0 and cur_l + nl + 2 < 508 {
+                if dtype == 4 and cur_dep < 3 and sp < 32 and dpos + cur_l + nl + 2 < 8190 {
+                    strata_lsp_io.copy_bytes(dsp + dpos, cur_p, cur_l)
+                    strata_common.wr_u8(dsp + dpos + cur_l, 47)
+                    strata_lsp_io.copy_bytes(dsp + dpos + cur_l + 1, nm, nl)
+                    strata_common.wr_u8(dsp + dpos + cur_l + 1 + nl, 0)
+                    _ws_dslot.off[sp] = dpos
+                    _ws_dslot.len[sp] = cur_l + 1 + nl
+                    _ws_dslot.dep[sp] = cur_dep + 1
+                    sp += 1
+                    dpos += cur_l + nl + 2
+                } else if (dtype == 8 or dtype == 0) and nl > 5 and strata_common.cstr_ends_with(nm, ".core") == 1 {
+                    fp = sys.slice_ptr(_scan_path[0..512])
+                    strata_lsp_io.copy_bytes(fp, cur_p, cur_l)
+                    strata_common.wr_u8(fp + cur_l, 47)
+                    strata_lsp_io.copy_bytes(fp + cur_l + 1, nm, nl)
+                    strata_common.wr_u8(fp + cur_l + 1 + nl, 0)
+                    fl = cur_l + 1 + nl
+                    if mode == 1 and skip_l > 0 and strata_lsp_io.span_eq_span(fp, 0, fl, skip_p, 0, skip_l) == 1 {
+                        # Already scanned from active in-memory doc
+                    } else {
+                        bl = read_file_to(fp, sys.slice_ptr(_mod_buf[0..131072]), 131072)
+                        if bl > 0 {
+                            _scan_files += 1
+                            if mode == 0 {
+                                _scan_first = strata_lsp_sym.emit_ws_symbols_in_buf(sys.slice_ptr(_mod_buf[0..131072]), bl, fp, fl, q_p, q_l, _scan_first)
+                            } else {
+                                _scan_first = strata_lsp_sym.emit_sym_hits(sys.slice_ptr(_mod_buf[0..131072]), bl, q_p, q_l, 1, fp, fl, 0, 0, _scan_first)
+                            }
                         }
                     }
                 }
             }
+            off += reclen
         }
-        off += reclen
     }
 }
 

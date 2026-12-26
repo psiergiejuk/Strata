@@ -311,9 +311,9 @@ fn _tty_enter() {
     op = _bp(_orig_tios[0..128])
     rp = _bp(_raw_tios[0..128])
     _copy(rp, op, 60)
-    # Disable ECHO (0x08) and ICANON (0x02) in c_lflag (u32 at offset 12); keep ISIG & OPOST
+    # Disable ISIG (0x01), ICANON (0x02), ECHO (0x08) in c_lflag (u32 at offset 12); handle Ctrl+C cleanly
     lf = fs.rd_u32(rp + 12)
-    lf = lf & (0 - 11)
+    lf = lf & (0 - 12)
     strata_common.wr_u8(rp + 12, lf & 255)
     strata_common.wr_u8(rp + 13, (lf / 256) & 255)
     strata_common.wr_u8(rp + 14, (lf / 65536) & 255)
@@ -504,6 +504,12 @@ fn _read_line_tty(prompt: []u8, dst: i64) -> i64 {
             strata_common.wr_u8(dst + ln, 0)
             return ln
         }
+        if c == 3 {  # Ctrl+C: restore TTY cleanly and cancel current line
+            _tty_leave()
+            strata_common.puts(1, "^C\n")
+            strata_common.wr_u8(dst, 0)
+            return 0
+        }
         if c == 4 {  # Ctrl+D
             if ln == 0 {
                 _tty_leave()
@@ -641,19 +647,27 @@ fn _brace_delta(p: i64, l: i64) -> i64 {
     d = 0
     in_s = 0
     in_c = 0
-    for i in 0..l {
+    i = 0
+    loop i < l {
         c = strata_common.rd_u8(p + i)
-        if in_c == 1 { if c == 10 { in_c = 0 }; continue }
+        if in_c == 1 { if c == 10 { in_c = 0 }; i += 1; continue }
         if in_s == 1 {
-            if c == 92 and i + 1 < l { continue }
-            if c == 34 and (i == 0 or strata_common.rd_u8(p + i - 1) != 92) { in_s = 0 }
-            continue
+            if c == 92 { i += 2; continue }
+            if c == 34 { in_s = 0 }
+            i += 1; continue
         }
-        if c == 35 { in_c = 1; continue }
-        if c == 47 and i + 1 < l and strata_common.rd_u8(p + i + 1) == 47 { in_c = 1; continue }
-        if c == 34 { in_s = 1; continue }
+        if in_s == 2 {
+            if c == 92 { i += 2; continue }
+            if c == 39 { in_s = 0 }
+            i += 1; continue
+        }
+        if c == 35 { in_c = 1; i += 1; continue }
+        if c == 47 and i + 1 < l and strata_common.rd_u8(p + i + 1) == 47 { in_c = 1; i += 2; continue }
+        if c == 34 { in_s = 1; i += 1; continue }
+        if c == 39 { in_s = 2; i += 1; continue }
         if c == 123 { d += 1 }
         if c == 125 { d -= 1 }
+        i += 1
     }
     return d
 }

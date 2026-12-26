@@ -686,10 +686,12 @@ fn _dp_spawn_new(sid_ptr: i64, sid_len: i64, bin_p: i64, bin_l: i64, prev_p: i64
         sys.execve(bin_p, av, env_p)
         exit(127)
     }
-    # Give child 25ms to enter _start prologue (and run prctl(PR_SET_DUMPABLE,0) if --protect).
-    time.sleep_ms(25)
-    alive = _dp_read_proc(cpid)
-    if alive == 1 and g_dp_st_ch != 90 and g_dp_st_ch != 88 {
+    # Poll child up to ~100ms for _start prologue / prctl(PR_SET_DUMPABLE,0) under load.
+    alive = 0
+    for poll_i in 0..10 {
+        time.sleep_ms(10)
+        alive = _dp_read_proc(cpid)
+        if alive == 0 or g_dp_st_ch == 90 or g_dp_st_ch == 88 { break }
         if _dp_is_dumpable(cpid) == 0 {
             sys.kill(0 - cpid, 9)
             sys.wait4(cpid, _dp_bptr(11), 0, 0)
@@ -697,6 +699,7 @@ fn _dp_spawn_new(sid_ptr: i64, sid_len: i64, bin_p: i64, bin_l: i64, prev_p: i64
             _dp_emit_err("proc.start", "E_PROD_BINARY", "target is non-dumpable (--protect / PR_SET_DUMPABLE=0); attach denied")
             return 1
         }
+        if poll_i >= 3 and g_dp_cur_ticks > 0 { break }
     }
     now_s = time.unix()
     if _dp_save_session(sid_ptr, sid_len, cpid, cpid, g_dp_cur_ticks, now_s, bin_p, bin_l, prev_p, prev_l, prof_p, prof_l) != 0 {

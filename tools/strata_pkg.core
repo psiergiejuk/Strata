@@ -1255,15 +1255,12 @@ fn _hash_tree(dir_p: i64, out_hex64: i64) -> i64 {
         if fp_pos > 0 and strata_common.rd_u8(pp + fp_pos - 1) != 47 { strata_common.wr_u8(pp + fp_pos, 47); fp_pos += 1 }
         for k in 0..rl { strata_common.wr_u8(pp + fp_pos + k, _relpool_d[ro + k]) }
         strata_common.wr_u8(pp + fp_pos + rl, 0)
-        fd = sys.open(pp, 0, 0)
-        if fd < 0 { return -1 }
-        loop 1 == 1 {
-            nr = sys.read(fd, fp, 16384)
-            if nr <= 0 { break }
-            for k in 0..nr { _d_sha_byte(strata_common.rd_u8(fp + k)) }
-        }
+        st_p = sys.slice_ptr(_lstat_b[0..144]); if sys.lstat(pp, st_p) < 0 { return -1 }
+        fsize = __mem_ld64(st_p + 48); buf _fsd[24]; nd = 0
+        if fsize == 0 { _d_sha_byte(48) } else { nv = fsize; loop nv > 0 { _fsd[nd] = 48 + (nv % 10); nd += 1; nv = nv / 10 }; loop nd > 0 { nd -= 1; _d_sha_byte(_fsd[nd]) } }
+        _d_sha_byte(0); fd = sys.open(pp, 0, 0); if fd < 0 { return -1 }
+        loop 1 == 1 { nr = sys.read(fd, fp, 16384); if nr <= 0 { break }; for k in 0..nr { _d_sha_byte(strata_common.rd_u8(fp + k)) } }
         sys.close(fd)
-        _d_sha_byte(0)
     }
     tsl = _tail_d[0..64]
     sha256.finish_mem(sys.slice_ptr(tsl), g_sha_tpos, g_sha_prefix)
@@ -2108,6 +2105,10 @@ fn _sync_git_dep(di: i64, dpp: i64) -> i64 {
         _argv_set(6, _sp_cstr("--quiet")); _argv_set(7, _sp_cstr("--"))
         _argv_set(8, _sp_bytes(gs, gl)); _argv_set(9, dp); _argv_set(10, 0)
         if _run_cmd_quiet(git_p) != 0 { return -1 }
+    } else {
+        g_epool_pos = 0
+        _argv_set(0, git_p); _argv_set(1, _sp_cstr("-C")); _argv_set(2, dp); _argv_set(3, _sp_cstr("fetch")); _argv_set(4, _sp_cstr("--quiet")); _argv_set(5, 0)
+        _ = _run_cmd_quiet(git_p)
     }
     if rl > 0 {
         g_epool_pos = 0

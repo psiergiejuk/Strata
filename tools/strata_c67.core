@@ -18,7 +18,7 @@ buf g_str[65536]
 buf g_path[4096]
 buf g_opath[4096]
 buf g_err[8192]
-buf g_body[65536]
+buf g_body[131072]
 
 var g_src_len, g_p1_len, g_out_len, g_str_pos, g_err_len, g_err_cnt, g_overflow: i64
 var g_target, g_check, g_json, g_has_out: i64
@@ -724,17 +724,17 @@ fn emit_class_def(ci: i64) {
     o_str("const "); o_span(p_str(), no, nl); o_str("_SIZE = "); o_int((1 + classes.f_cnt[ci]) * 8); o_nl()
     if k == 2 {
         fs = classes.f_start[ci]; fe = fs + classes.f_cnt[ci]
-        for fi in fs..fe { o_str("buf "); o_span(p_str(), no, nl); o_ch(95); o_span(p_str(), fields.n_off[fi], fields.n_len[fi]); o_str("[1024]\n") }
+        for fi in fs..fe { o_str("table "); o_span(p_str(), no, nl); o_ch(95); o_span(p_str(), fields.n_off[fi], fields.n_len[fi]); o_str("[1024] { v: i64 }\n") }
         o_str("var "); o_span(p_str(), no, nl); o_str("_len: i64 = 0\n")
         o_str("fn "); o_span(p_str(), no, nl); o_str("_count() -> i64 = "); o_span(p_str(), no, nl); o_str("_len\n")
         o_str("fn "); o_span(p_str(), no, nl); o_str("_push(")
         for fi in fs..fe { if fi > fs { o_str(", ") }; o_span(p_str(), fields.n_off[fi], fields.n_len[fi]); o_str(": i64") }
         o_str(") -> i64 {\n    if "); o_span(p_str(), no, nl); o_str("_len >= 1024 { return -1 }\n    idx = "); o_span(p_str(), no, nl); o_str("_len\n")
-        for fi in fs..fe { o_str("    "); o_span(p_str(), no, nl); o_ch(95); o_span(p_str(), fields.n_off[fi], fields.n_len[fi]); o_str("[idx] = "); o_span(p_str(), fields.n_off[fi], fields.n_len[fi]); o_nl() }
+        for fi in fs..fe { o_str("    "); o_span(p_str(), no, nl); o_ch(95); o_span(p_str(), fields.n_off[fi], fields.n_len[fi]); o_str(".v[idx] = "); o_span(p_str(), fields.n_off[fi], fields.n_len[fi]); o_nl() }
         o_str("    "); o_span(p_str(), no, nl); o_str("_len += 1\n    return idx\n}\n")
         for fi in fs..fe {
-            o_str("fn "); o_span(p_str(), no, nl); o_str("_get_"); o_span(p_str(), fields.n_off[fi], fields.n_len[fi]); o_str("(idx: i64) -> i64 = "); o_span(p_str(), no, nl); o_ch(95); o_span(p_str(), fields.n_off[fi], fields.n_len[fi]); o_str("[idx]\n")
-            o_str("fn "); o_span(p_str(), no, nl); o_str("_set_"); o_span(p_str(), fields.n_off[fi], fields.n_len[fi]); o_str("(idx: i64, v: i64) { "); o_span(p_str(), no, nl); o_ch(95); o_span(p_str(), fields.n_off[fi], fields.n_len[fi]); o_str("[idx] = v }\n")
+            o_str("fn "); o_span(p_str(), no, nl); o_str("_get_"); o_span(p_str(), fields.n_off[fi], fields.n_len[fi]); o_str("(idx: i64) -> i64 = "); o_span(p_str(), no, nl); o_ch(95); o_span(p_str(), fields.n_off[fi], fields.n_len[fi]); o_str(".v[idx]\n")
+            o_str("fn "); o_span(p_str(), no, nl); o_str("_set_"); o_span(p_str(), fields.n_off[fi], fields.n_len[fi]); o_str("(idx: i64, v: i64) { "); o_span(p_str(), no, nl); o_ch(95); o_span(p_str(), fields.n_off[fi], fields.n_len[fi]); o_str(".v[idx] = v }\n")
         }
         return
     }
@@ -766,8 +766,8 @@ fn emit_class_def(ci: i64) {
         if classes.has_init[ci] == 1 { o_str("    "); o_span(p_str(), no, nl); o_str("_init(self"); emit_init_call_args(ci); o_str(")\n") }
         o_str("    return self\n}\n")
         o_str("fn "); o_span(p_str(), no, nl); o_str("_retain(self: i64) -> i64 = __c7_aget(self)\n")
-        o_str("fn "); o_span(p_str(), no, nl); o_str("_release(pool: i64, self: i64, cnt_ptr: i64) -> i64 {\n    if self != 0 and (atomic.load(self - 16) & __C7_RC_MASK) == 1 { "); o_span(p_str(), no, nl); o_str("_deinit(self) }\n    return __c7_aput(pool, self, cnt_ptr)\n}\n")
-        o_str("fn "); o_span(p_str(), no, nl); o_str("_auto_release(self: i64) -> i64 {\n    if self != 0 and (atomic.load(self - 16) & __C7_RC_MASK) == 1 { "); o_span(p_str(), no, nl); o_str("_deinit(self) }\n    return __c7_aput_auto(sys.slice_ptr(__"); o_span(p_str(), no, nl); o_str("_dpool[0..8]), self, 0)\n}\n")
+        o_str("fn "); o_span(p_str(), no, nl); o_str("_release(pool: i64, self: i64, cnt_ptr: i64) -> i64 {\n    st = __c7_aput_dec(self)\n    if st <= 0 { return st }\n    "); o_span(p_str(), no, nl); o_str("_deinit(self)\n    return __c7_aput_free(pool, self, cnt_ptr)\n}\n")
+        o_str("fn "); o_span(p_str(), no, nl); o_str("_auto_release(self: i64) -> i64 {\n    st = __c7_aput_dec(self)\n    if st <= 0 { return st }\n    "); o_span(p_str(), no, nl); o_str("_deinit(self)\n    return __c7_aput_free_auto(sys.slice_ptr(__"); o_span(p_str(), no, nl); o_str("_dpool[0..8]), self, 0)\n}\n")
     }
     fs = classes.f_start[ci]; fe = fs + classes.f_cnt[ci]
     for fi in fs..fe {
@@ -1202,7 +1202,7 @@ fn emit_body(b: i64, lim: i64) {
 
 # ---- Pass 2: collect decls into tables & copy non-decl source to g_body ----
 fn run_pass2() {
-    b = p_p1(); lim = g_p1_len; pb = sys.slice_ptr(g_body[0..65536]); blen = 0; p = 0
+    b = p_p1(); lim = g_p1_len; pb = sys.slice_ptr(g_body[0..131072]); blen = 0; p = 0
     loop p < lim {
         le = strata_c67_scan.line_end(b, p, lim); t = strata_c67_scan.skip_ws(b, p, le)
         if strata_c67_scan.kw_at(b, t, le, "interface") == 1 { p = parse_iface_decl(b, t, lim); continue }
@@ -1220,10 +1220,10 @@ fn run_pass2() {
         }
         if strata_c67_scan.kw_at(b, t, le, "class") == 1 { p = parse_class_decl(b, t + 5, lim, 0, 0); continue }
         if strata_c67_scan.starts_lit(b, t, le, "@core(6)") == 1 {
-            if blen + 9 > 65536 { flag_overflow("strata-c67: body buffer overflow (64 KiB limit)") }
-            else { blen = strata_c67_rt.ap_line(pb, blen, 65536, "@core(5)") }
+            if blen + 9 > 131072 { flag_overflow("strata-c67: body buffer overflow (128 KiB limit)") }
+            else { blen = strata_c67_rt.ap_line(pb, blen, 131072, "@core(5)") }
         } else {
-            if blen + (le - p) + 1 > 65536 { flag_overflow("strata-c67: body buffer overflow (64 KiB limit)") }
+            if blen + (le - p) + 1 > 131072 { flag_overflow("strata-c67: body buffer overflow (128 KiB limit)") }
             else {
                 for i in p..le { wr(pb, blen, rd(b, i)); blen += 1 }
                 wr(pb, blen, 10); blen += 1

@@ -499,12 +499,16 @@ fn _process_line_segments(base: i64, out_n: i64, line: i64, record: i64, dir_len
     }
 }
 
+buf _saved_dir_buf[4096]
+
 @no_alloc
 fn _scan_dep_bfs(start_ptr: i64, start_len: i64) -> i64 {
     saved_cap = g_file_cap
     saved_eff = g_eff_core
     saved_bd = g_brace_depth
     saved_ng = g_has_non_goal
+    saved_dl = g_dir_len
+    for i in 0..saved_dl { _saved_dir_buf[i] = _dir_buf[i] }
     g_q_head = 0; g_q_tail = 0; g_q_pos = 0
     g_vis_cnt = 0; g_vis_pos = 0
     max_layer = 0; g_dep_trunc = 0; g_dep_q_overflow = 0
@@ -522,6 +526,7 @@ fn _scan_dep_bfs(start_ptr: i64, start_len: i64) -> i64 {
         if dn == -2 { g_dep_trunc = 1; break }
         if dn <= 0 { continue }
 
+        dep_dl = _extract_dir(qb + qoff, qlen)
         g_file_cap = -1; g_eff_core = 0; g_brace_depth = 0
         pos = 0; ln = 1
         loop pos < dn {
@@ -535,7 +540,7 @@ fn _scan_dep_bfs(start_ptr: i64, start_len: i64) -> i64 {
                 res = strata_core_level_patterns.sanitize_chunk_into(dep_b + cpos, clen, dlb, cflags)
                 out_n = res & 65535
                 cflags = res >> 16
-                if out_n > 0 { _process_line_segments(dlb, out_n, ln, 0, g_dir_len, 1) }
+                if out_n > 0 { _process_line_segments(dlb, out_n, ln, 0, dep_dl, 1) }
                 cpos += clen
             }
             pos = le + 1
@@ -546,6 +551,8 @@ fn _scan_dep_bfs(start_ptr: i64, start_len: i64) -> i64 {
         if cur_l > max_layer { max_layer = cur_l }
     }
 
+    for i in 0..saved_dl { _dir_buf[i] = _saved_dir_buf[i] }
+    g_dir_len = saved_dl
     g_file_cap = saved_cap
     g_eff_core = saved_eff
     g_brace_depth = saved_bd
