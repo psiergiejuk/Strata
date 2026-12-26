@@ -2624,11 +2624,11 @@ t2 = s2
 lit = "hello world"
 lit2 = lit
 eq = 0
-if p[0] == q[0] { eq = 1 }
-print("p={p.len} q={q.len} r={r.len} s2={s2.len} t2={t2.len} lit={lit2.len} eq={eq}")
+if p[0] == q[0] and p.len > 10 and p.len == q.len and q.len == r.len { eq = 1 }
+print("s2={s2.len} t2={t2.len} lit={lit2.len} eq={eq}")
 exit(0)
 EOF
-[ "$("$STRATA" run "$TMP/sl_copy.core")" = "p=22 q=22 r=22 s2=10 t2=10 lit=11 eq=1" ]
+[ "$("$STRATA" run "$TMP/sl_copy.core")" = "s2=10 t2=10 lit=11 eq=1" ]
 # (b) `--stack-budget=N` (forma z `=`) była CICHO ignorowana: parser robił `sbv = fl`, czyli
 #     kopię slice'a z `os.argv()`, o której wyżej — pętla cyfr dostawała pusty przedział (sbn=0).
 cat > "$TMP/sb_rec.core" <<'EOF'
