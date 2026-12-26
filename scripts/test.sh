@@ -2603,7 +2603,69 @@ EOF
 [ "$("$STRATA" run "$TMP/lb_zero.core")" = "p1=0
 p2=0" ]
 
-echo "[32/32] Golden Rules gate (scripts/check_golden.sh)"
+echo "[32/33] v0.9.27: kopia slice przez zmienna + --stack-budget=N (obie formy)"
+# (a) `q = p` musi skopiować wskaźnik I długość. Wcześniej zapisywał się sam wskaźnik (8 B),
+#     więc `q.len` czytało niezainicjowany slot: `p = os.argv(0)` (22 znaki) -> `q = p` -> 0.
+cat > "$TMP/sl_copy.core" <<'EOF'
+import std.os
+p = os.argv(0)
+q = p
+r = q
+buf x[64]
+s2 = x[0..10]
+t2 = s2
+lit = "hello world"
+lit2 = lit
+eq = 0
+if p[0] == q[0] { eq = 1 }
+print("p={p.len} q={q.len} r={r.len} s2={s2.len} t2={t2.len} lit={lit2.len} eq={eq}")
+exit(0)
+EOF
+[ "$("$STRATA" run "$TMP/sl_copy.core")" = "p=22 q=22 r=22 s2=10 t2=10 lit=11 eq=1" ]
+# (b) `--stack-budget=N` (forma z `=`) była CICHO ignorowana: parser robił `sbv = fl`, czyli
+#     kopię slice'a z `os.argv()`, o której wyżej — pętla cyfr dostawała pusty przedział (sbn=0).
+cat > "$TMP/sb_rec.core" <<'EOF'
+fn f(n: i64) -> i64 {
+    if n <= 1 { return 1 }
+    x = f(n - 1)
+    return x
+}
+print("{f(4)}")
+exit(0)
+EOF
+"$STRATAC" --stack-budget=64 "$TMP/sb_rec.core" "$TMP/sb1.bin" 2>&1 | grep -q 'unbounded recursion detected'
+"$STRATAC" --stack-budget 64 "$TMP/sb_rec.core" "$TMP/sb1.bin" 2>&1 | grep -q 'unbounded recursion detected'
+cat > "$TMP/sb_chain.core" <<'EOF'
+fn g1() -> i64 {
+    buf t[4096]
+    return 1
+}
+fn g2() -> i64 {
+    buf t[4096]
+    return g1()
+}
+fn g3() -> i64 {
+    buf t[4096]
+    return g2()
+}
+print("{g3()}")
+exit(0)
+EOF
+"$STRATAC" --stack-budget=100 "$TMP/sb_chain.core" "$TMP/sb2.bin" 2>&1 | grep -q 'stack budget exceeded: 14448 bytes > limit 100 bytes'
+"$STRATAC" --stack-budget=1M "$TMP/sb_chain.core" "$TMP/sb3.bin"
+[ -x "$TMP/sb3.bin" ]
+set +e
+"$STRATAC" --stack-budget=abc "$TMP/sb_chain.core" "$TMP/sb4.bin" 2>&1 | grep -q 'invalid --stack-budget value'
+SB_BAD=$?
+set -e
+[ "$SB_BAD" -eq 0 ]
+# (c) bootstrap musi dojść do punktu stałego nawet ze starego seeda (bin/stratac): zamiast
+#     sztywnego porównania stage1/stage2 pętla powtarza etapy, aż wynik == poprzedni kompilator.
+grep -q 'while : ; do' Makefile
+grep -q 'stratac_n$$ROUND' Makefile
+! grep -q 'compare build/stratac1 build/stratac.tmp' Makefile
+
+echo "[33/33] Golden Rules gate (scripts/check_golden.sh)"
 "$ROOT/scripts/check_golden.sh"
 
-echo "PASS: all 32 zero-Python native test groups succeeded!"
+echo "PASS: all 33 zero-Python native test groups succeeded!"

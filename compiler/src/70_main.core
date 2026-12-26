@@ -43,6 +43,28 @@ fn parse_log_size_arg(s: []u8, off: i64) -> i64 {
     return val
 }
 
+# Rozmiar z argumentu CLI: liczba z opcjonalnym `k`/`K` (KiB) albo `m`/`M` (MiB) na końcu.
+# Slice jest PARAMETREM, bo przypisanie `x = y` dla slice'a z `os.argv()` gubiło długość
+# (`b = os.argv(0); c = b; c.len` -> 0) i forma `--stack-budget=N` była cicho ignorowana.
+# -1 = wartość nieprawidłowa.
+fn parse_size_arg(s: []u8, off: i64) -> i64 {
+    val = 0
+    i = off
+    loop i < s.len {
+        c = s[i]
+        if c >= 48 and c <= 57 {
+            val = val * 10 + (c - 48)
+        } else {
+            if (c == 107 or c == 75) and i + 1 == s.len { return val * 1024 }
+            if (c == 109 or c == 77) and i + 1 == s.len { return val * 1048576 }
+            return 0 - 1
+        }
+        i += 1
+    }
+    if i == off { return 0 - 1 }
+    return val
+}
+
 g_opt_log_cmd = -1
 g_opt_log_size = 65536
 
@@ -173,31 +195,20 @@ loop ai < argc_n {
             load_and_validate_icon(icv)
         }
     } else if fl == "--stack-budget" or (fl.len > 15 and fl[0] == 45 and fl[1] == 45 and fl[2] == 115 and fl[3] == 116 and fl[4] == 97 and fl[5] == 99 and fl[6] == 107 and fl[7] == 45 and fl[8] == 98 and fl[9] == 117 and fl[10] == 100 and fl[11] == 103 and fl[12] == 101 and fl[13] == 116 and fl[14] == 61) {
-        sb_off = 0
+        sbn = -1
         if fl.len == 14 {
             ai += 1
             if ai >= argc_n {
                 print("stratac: missing value for --stack-budget")
                 exit(2)
             }
-            sbv = os.argv(ai)
+            sbn = parse_size_arg(os.argv(ai), 0)
         } else {
-            sbv = fl
-            sb_off = 15
+            sbn = parse_size_arg(fl, 15)
         }
-        sbn = 0
-        for sbi in sb_off..sbv.len {
-            ch = sbv[sbi]
-            if ch >= 48 and ch <= 57 {
-                sbn = sbn * 10 + (ch - 48)
-            } else if (ch == 107 or ch == 75) and sbi + 1 == sbv.len {
-                sbn = sbn * 1024
-            } else if (ch == 109 or ch == 77) and sbi + 1 == sbv.len {
-                sbn = sbn * 1048576
-            } else {
-                print("stratac: invalid --stack-budget value")
-                exit(2)
-            }
+        if sbn < 0 {
+            print("stratac: invalid --stack-budget value")
+            exit(2)
         }
         g_stack_budget = sbn
     } else if fl.len == 13 and fl[1] == 45 and fl[2] == 119 and fl[3] == 97 and fl[4] == 114 and fl[5] == 110 and fl[6] == 45 and fl[7] == 117 and fl[8] == 110 and fl[9] == 117 and fl[10] == 115 and fl[11] == 101 and fl[12] == 100 {

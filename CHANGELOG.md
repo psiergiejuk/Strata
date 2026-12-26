@@ -1,5 +1,60 @@
 # Changelog
 
+## v0.9.27 (nieopublikowane) — `make bootstrap` zbieżny, kopia slice'a, `--stack-budget=N`
+
+### 1. `make bootstrap` na świeżym klonie `0f31c96` **nie przechodził**
+
+Seed w `bin/stratac` jest starszy niż źródło, więc etapy nie kończyły się w dwóch rundach:
+
+```
+stage0 (z bin/stratac) 651 534 B -> stage1 601 816 B -> stage2 598 616 B -> stage3 598 616 B
+```
+
+Bramka porównywała `stage1` z `stage2` i przerywała build, choć kompilator **jest** deterministyczny
+i osiąga punkt stały — o jedną rundę dalej (`stage2 == stage3`, sprawdzone). Teraz `bootstrap`
+powtarza etapy, aż wynik będzie **identyczny z poprzednim kompilatorem** (limit 6 rund, każda
+logowana do `build/bootstrap_logs`), i wypisuje, po ilu rundach zbiegł:
+
+```
+bootstrap: fixed point reached after 4 stage(s) (599 960 B)
+```
+
+Po pierwszym buildzie (seed = `build/stratac`) wystarcza 1 runda. Bramka [32/33] pilnuje, że
+pętla istnieje i że nie wróciło sztywne porównanie `stage1`/`stage2`.
+
+### 2. `q = p` dla slice'a gubiło długość
+
+Przypisanie slice'a przez zmienną wpadało w ogólne przypisanie wyrażenia i zapisywało 8 bajtów —
+sam wskaźnik. `q.len` czytało niezainicjowany slot: `p = os.argv(0)` (22 znaki) → `q = p` →
+`q.len` = **0**. Podslices (`q = p[a..b]`) i `q = buf[a..b]` miały własne ścieżki, więc luka
+dotyczyła wyłącznie kopii całego slice'a. Teraz `try_assign_slice_copy` kopiuje wskaźnik **i**
+długość i rejestruje `q` w `slicevars` (razem z `from_scope`/`scope_dep` źródła, żeby ostrzeżenia
+o ucieczce z `scope arena` dalej działały).
+
+### 3. `--stack-budget=N` (forma z `=`) była cicho ignorowana
+
+Parser flag robił `sbv = fl` — kopię slice'a z `os.argv()`, czyli dokładnie błąd (2) — więc pętla
+cyfr dostawała pusty przedział, `sbn` zostawało 0 i **budżet stosu nie był egzekwowany**.
+Działała tylko forma dwuargumentowa. Teraz wartość parsuje `parse_size_arg(s, off)` przyjmujący
+slice jako **parametr** (naruszenie długości nie ma jak wystąpić), a `--stack-budget=abc` daje
+`stratac: invalid --stack-budget value` (exit 2) zamiast ciszy.
+
+Zmierzone po naprawie:
+
+| wywołanie | wynik |
+|---|---|
+| `--stack-budget=64` na `fn f` wołającej siebie (`x = f(n-1)`) | `error: stack budget exceeded (unbounded recursion detected)` |
+| `--stack-budget 64` (to samo) | identycznie |
+| `--stack-budget=100` na `g3→g2→g1` (3 × `buf[4096]`) | `error: stack budget exceeded: 14448 bytes > limit 100 bytes` |
+| `--stack-budget=1M` (ten sam łańcuch) | kompiluje się |
+| `--stack-budget=abc` | `invalid --stack-budget value`, exit 2 |
+
+### 4. `scripts/test.sh` — grupa [32/33]
+
+Kopia slice'a (`p=q=r`, `s2=buf[a..b]`, literał) i `--stack-budget` w obu formach (unbounded,
+konkretne bajty, wartość nieprawidłowa), plus bramka pętli bootstrapu.
+Razem: **GOLDEN 9/9, test.sh 33/33, `strata test --all` 380/380 (3 skipped)**.
+
 ## v0.9.26 (nieopublikowane) — lokalne `buf` bez `mmap` na każde wejście
 
 Do `a0c6b72` (poprzedni commit na `main`) lokalne `buf` dzieliły się tak: ≤ 4096 B poza pętlą
