@@ -1,5 +1,67 @@
 # Changelog
 
+## v0.9.33 (nieopublikowane) — casty `as`, twarde aborty w JSON, preflight seeda
+
+### 1. Casty `expr as T` (wcześniej `E1001 unexpected token`)
+
+Słowo `as` było zwykłym identyfikatorem w strumieniu tokenów, więc każda próba castu kończyła się
+`E1001`. Teraz `as` jest postfixowym operatorem o pierwszeństwie między postfiksem a `*`:
+
+| cast | kod | wynik |
+| --- | --- | --- |
+| `x as u8` | `movzx eax, al` | `300 as u8` → `44`, `-1 as u8` → `255` |
+| `x as u32` | `mov eax, eax` | `-1 as u32` → `4294967295`, `4294967298 as u32` → `2` |
+| `f64 as i64` | `cvttsd2si` | `3.9` → `3`, `-2.7` → `-2` (obcięcie w stronę zera) |
+| `i64 as f64` | `cvtsi2sd` | bit-pattern IEEE-754 w GPR (`print("x={1 as f64}")` → `x=1.000000`) |
+
+- `255 as u8 * 2` = `510`, `2 + 300 as u8` = `46`, `(300 as u8) as i64` = `44`.
+- Działa na polach struktur, elementach `buf`/tabel, w argumentach wywołań, w warunkach `if`
+  oraz w interpolacji `"{v as u8}"` / `"{9 as f64 / 2 as f64}"` → `4.500000`
+  (`find_interp_end` rozpoznaje `as` jako operator).
+- Nowy błąd `E8026`: nieznany albo brakujący cel castu (`x as u16`, `x as`, `x as 7`).
+  Nieznany cel zjada token, więc nie ma kaskady `E1001`.
+- Nowy plik testów `tests/test_casts.core` (8 grup).
+
+### 2. Twarde aborty są diagnostyką, nie ciszą (`E9001`–`E9004`)
+
+Cztery ścieżki, które zabijały kompilator komunikatem nie do odczytania dla maszyny (a pod
+`--json` **niczym** — 0 bajtów na stdout), przechodzą teraz przez `diag_*` z kodem, lokalizacją
+i hintem. `diag_flush_and_exit()` domyka obiekt JSON przed `exit`.
+
+| kod | ścieżka | exit | przed → po (`--json`, stdout) |
+| --- | --- | --- | --- |
+| `E9001` | `linux-arm64` poza podzbiorem | 2 | 0 B → **402 B** (`line 5`, `col 9`) |
+| `E9002` | `esp32-c3` (RV32) | 2 | 0 B → **400 B** (`line 2`, `col 5`) |
+| `E9003` | `windows-x86_64`, builtin syscall-only | 2 | 0 B → JSON |
+| `E9004` | pełna tabela kompilatora (`lim_need`) | 1 | 0 B → **425 B** (`line 32769`) |
+
+Zachowane frazy, na których opierają się logi: `is not implemented on this target` oraz
+``compiler limit: table `X` is full (N/M``. W trybie maszynowym stderr jest **pusty** — także
+ostrzeżenie `EXPERIMENTAL` dla ARM64 jest wyciszone (`g_emit_suef`).
+
+### 3. Preflight seeda — `STALE SEED` zamiast kaskady `undeclared variable`
+
+`make bootstrap` na źródle większym niż pojemność seeda kończył się 2 000 linii
+`undeclared variable` (objaw przepełnionych tabel seeda, nie błąd źródła). Nowy
+`scripts/bootstrap_diag.sh`:
+
+```bash
+sh scripts/bootstrap_diag.sh seedcheck bin/stratac build/stratac_all.core
+# exit 0 = seed jest aktualny, 3 = STALE SEED, 2 = SEED BINARY IS UNUSABLE
+```
+
+- `classify_seed_failure()` robi smoke-test 3-liniowym programem (martwy seed → `exit 2`) i
+  sprawdza log etapu pod kątem `undeclared variable` (przestarzały seed → `exit 3`); komunikat
+  podaje rozmiary i SHA-256 seeda i źródła oraz fix (`./build/stratac` → `bin/stratac`).
+- Ta sama klasyfikacja odpala się automatycznie, gdy padnie `stage1` w `make bootstrap`.
+- `scripts/test.sh`: nowa grupa 37 (`E9001/E9002/E9004` + cisza na stderr) i 38 (`seedcheck`
+  na syntetycznym stalym/martwym seedzie, casty + `E8026`).
+
+### Bramki
+
+`make bootstrap` → fixed point 2 etapy, `build/stratac` **567 312 B**; GOLDEN **9/9**;
+`scripts/test.sh` **39/39**; `strata test --all` **392/392** (111 plików, 3 pominięte).
+
 ## v0.9.32 (nieopublikowane) — agregaty tabel zgodne z dokumentacją: `avg`, `count`/`filter` ze stałą
 
 Dwie obietnice dokumentacji, które kod łamał od dawna.

@@ -15,7 +15,7 @@ Legend:
 
 | Target | Arch / Format | W^X | Zero `libc` | Status & Verification |
 | --- | --- | --- | --- | --- |
-| **`linux-x86_64`** | x86-64 / ELF64 (`PT_LOAD` RX + RW) | Yes | Yes (default) | **Primary target.** Verified live across all 28 `scripts/test.sh` groups, **99** test files (`265` passed, `0` failed, `3` skipped), `suite/`, `tests/test_core_levels.sh`, `tests/test_c67.sh`, and self-hosted Stage 2 fixed point. Optional `--vulkan` links `libvulkan.so.1` dynamically. |
+| **`linux-x86_64`** | x86-64 / ELF64 (`PT_LOAD` RX + RW) | Yes | Yes (default) | **Primary target.** Verified live across all 39 `scripts/test.sh` groups, **111** test files (`392` passed, `0` failed, `3` skipped), `suite/`, `tests/test_core_levels.sh`, `tests/test_c67.sh`, and self-hosted Stage 2 fixed point. Optional `--vulkan` links `libvulkan.so.1` dynamically. |
 | **`windows-x86_64`** | x86-64 / PE32+ (`.text`/`.rdata`/`.data` + optional `.rsrc`) | Yes | Yes (`KERNEL32`/`USER32`/`GDI32` only) | **Cross-compiled natively** (zero LLVM/MinGW). Verified structurally (`file(1)`, MZ/PE32+/W^X/IAT/`.rsrc` parser checks). Not executed live on Windows Explorer in the Linux CI sandbox. |
 | **`universal-x86_64`** | SUEF v1 (PE32+ outer + ELF64 overlay + SHA-256 TOC) | Yes | Yes | **Verified live** on Linux (`strata-pack`, `strata-exec`, `inspect`, `sign`/`verify-sig`, `exec`, `--icon` `.rsrc`). Windows side uses the PE32+ outer header directly. |
 | **`linux-arm64`** | AArch64 / ELF64 (`EM_AARCH64=183`, 64 KB align) | Yes | Yes | **Experimental subset** — every ARM64 compile prints an `EXPERIMENTAL` warning on stderr, and anything the subset cannot lower is a **hard error with exit `2`**, never a silent no-op (see [§1.1](#11-linux-arm64-what-the-experimental-subset-refuses)). Supports functions (recursion, ≤8 params, 32 locals), control flow, scalar ops, `print`, `exit`. Verified by ELF64/W^X header checks and independent A64 simulator (**no `qemu-aarch64` in CI/sandbox**). |
@@ -47,6 +47,11 @@ twin and its `?` version produced *byte-identical* binaries.)
 | unknown function call | **Error** (exit `2`) |
 | functions, recursion, `if`/`loop`, scalar + `f64` math, `print`, `exit` | **Supported** (Core 0–4, validated by header/simulator checks) |
 
+Every ARM64 refusal is also machine-readable: with `--json` the diagnostic goes to **stdout** as one
+JSON object (`"code": "E9001"`, `file`/`line`/`col`, `error`, `snippet`, `hint`) and the process exits
+`2` with an **empty stderr** — the `EXPERIMENTAL` warning is suppressed in machine mode too
+(`v0.9.33`).
+
 Detect it programmatically: `strata features` reports `"linux_arm64_aapcs64_experimental": true`.
 Use `linux-x86_64` / `windows-x86_64` for anything production; treat `linux-arm64` output as
 "structurally verified only" (`android-arm64` builds on the same encoder and carries the same caveat).
@@ -74,6 +79,25 @@ The rule is the same as for ARM64: a construct either gets a correct PE32+ lower
 degradation, or a **hard error** — never a Linux `syscall` byte pair (`0F 05`) smuggled into a `.exe`
 (that used to happen for `print(f64)` ×5, `print([]u8)` ×3 and `expect`; `scripts/test.sh` group 10 now
 pins `0F 05` count = 0 for all three).
+
+
+### 1.3 Hard aborts are diagnostics, not silence (`E9001`–`E9004`, `v0.9.33`)
+
+A construct the compiler cannot lower used to kill the process with a bare message that machine
+consumers could not read — and, with `--json`, with **nothing at all on stdout** (0 bytes). Since
+`v0.9.33` all four hard aborts go through the same `diag_*` path as ordinary errors: location
+(`file:line:col`), one-line message, `hint`, and a complete JSON object under `--json`.
+
+| Code | Abort | Exit | Text mode | `--json` stdout |
+| --- | --- | --- | --- | --- |
+| `E9001` | `linux-arm64`: construct outside the experimental subset | `2` | `error: linux-arm64: unsupported statement [E9001]` + hint | JSON object, stderr **0 B** |
+| `E9002` | `esp32-c3` (RV32): undefined identifier in a bare-metal program | `2` | `error: stratac --rv32: … [E9002]` + hint | JSON object, stderr **0 B** |
+| `E9003` | `windows-x86_64`: Linux-syscall-only builtin (`file_*`, `sleep_ms`, `time.*`) | `2` | `error: <fn> is not implemented on this target [E9003]` | JSON object, stderr **0 B** |
+| `E9004` | compiler table full (`lim_need`, e.g. `relocs`, `bufs`, `gvars`, `rodata`) | `1` | ``error: compiler limit: table `X` is full (N/M entries in one compilation) [E9004]`` | JSON object, stderr **0 B** |
+
+`E9004` keeps the historical phrase ``table `X` is full`` so existing log greps keep working; the
+`hint` tells you whether to raise the table in `compiler/src/00_state.core` or split the program into
+`import` modules.
 
 ---
 

@@ -297,12 +297,17 @@ fn a64_emit_ret() {
 }
 
 fn a64_fail(idx: i64, msg: []u8) {
-    diag_begin(idx)
-    file_write(2, "linux-arm64: ")
-    file_write(2, msg)
-    file_write(2, "\n")
-    diag_end()
-    exit(2)
+    # v0.9.33: odrzucenie celu idzie standardową ścieżką `diag_*` — z lokalizacją, kodem E9001
+    # i JSON-em w trybie maszynowym. Wcześniej był to goły tekst na stderr + `exit(2)`, więc
+    # `--json` dostawał **pusty stdout** i nie miał pojęcia, co się stało.
+    dm_clear()
+    dh_clear()
+    dc_set("E9001")
+    dm_str("linux-arm64: ")
+    dm_str(msg)
+    dh_str("the ARM64 back-end is an experimental subset — use linux-x86_64 (docs/COMPATIBILITY.md)")
+    diag_emit_cur(idx)
+    diag_flush_and_exit(2)
 }
 
 # Built-in print_i64(x0) helper -> stdout via Linux ARM64 write(64)

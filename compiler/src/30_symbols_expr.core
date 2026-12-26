@@ -771,6 +771,7 @@ fn emit_call(name_start: i64, name_len: i64) {
     # innego wywołania po cichu pisałaby do slotów zmiennej zewnętrznej.
     dst_ret = g_ret_sid_dst_slot
     g_ret_sid_dst_slot = 0
+    if dst_ret == 0 and try_inline_expr_call(call_fid, open_tok) == 1 { return }
     adv()
     nargs = 0
     l_idx = 0
@@ -2425,6 +2426,7 @@ fn parse_primary() -> i64 {
                 emit_sib_tbl_load_reg(trg, ew_l)
                 return 0
             }
+            if try_tbl_load_reg_off(tid, coff, ew_l) == 1 { return 0 }
             parse_expr()
             eat(31)
             emit_bounds_check(tbls.rows[tid])
@@ -2476,14 +2478,14 @@ fn parse_primary() -> i64 {
 
 
 fn parse_mul() {
-    parse_postfix()
+    parse_cast()
     lhs_f = g_expr_is_f64
     loop peek_kind() == 9 or peek_kind() == 10 or peek_kind() == 38 {
         op = peek_kind()
         adv()
         tag_clear()
         emit_push_rax_mark()
-        parse_postfix()
+        parse_cast()
         rhs_f = g_expr_is_f64
         if (lhs_f == 1 or rhs_f == 1) and (op == 9 or op == 10) {
             emit_rcx_pop_rax()
