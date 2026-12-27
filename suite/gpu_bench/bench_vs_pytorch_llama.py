@@ -205,6 +205,7 @@ def run_llama(build_llama: bool):
         "cmake", "-S", repo, "-B", bdir, "-DCMAKE_BUILD_TYPE=Release",
         "-DLLAMA_BUILD_TESTS=OFF", "-DLLAMA_BUILD_EXAMPLES=OFF", "-DBUILD_SHARED_LIBS=OFF",
     ]
+    cuda_drv_lib = None
     if has_nvcc:
         cmake_args += [
             "-DGGML_CUDA=ON",
@@ -218,6 +219,7 @@ def run_llama(build_llama: bool):
             "/usr/local/cuda/targets/x86_64-linux/lib/stubs/libcuda.so",
         ]:
             if os.path.exists(cand):
+                cuda_drv_lib = cand
                 cmake_args.append(f"-DCUDA_cuda_driver_LIBRARY={cand}")
                 break
     subprocess.run(cmake_args, check=True)
@@ -237,7 +239,8 @@ def run_llama(build_llama: bool):
     cxx = ["g++", "-O3", "-std=c++17", src, "-o", exe] + inc + ["-Wl,--start-group"] + libs + ["-Wl,--end-group", "-lpthread", "-lm", "-ldl"]
     if has_nvcc:
         cxx.insert(1, "-DGGML_USE_CUDA")
-        cxx += ["-L/usr/local/cuda/lib64", "-L/usr/local/cuda/lib64/stubs", "-lcudart", "-lcublas", "-lcuda"]
+        cxx += ["-L/usr/local/cuda/lib64", "-lcudart", "-lcublas"]
+        cxx.append(cuda_drv_lib if cuda_drv_lib else "-lcuda")
     subprocess.run(cxx, check=True)
     p = subprocess.run([exe], capture_output=True, text=True, check=True)
     print(p.stdout, end="")
