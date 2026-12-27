@@ -693,6 +693,80 @@ fn _j_sha256_hex(nibbles: i64) {
     }
 }
 
+# Per-command help: `strata <cmd> --help` used to fall through to
+# "error: unknown command or missing source file", which is a dead end for a
+# toolchain with 32 commands and dozens of flags.
+@no_alloc
+fn _print_cmd_help(c: []u8) {
+    _puts(1, "Usage: strata ")
+    _puts(1, c)
+    _puts(1, " ...\n")
+    if strata_common.str_eq(c, "build") == 1 {
+        _puts(1, "  build [file] [-o out] [--target T] [--profile P] [--icon app.ico] [--protect] [--emit-seccomp] [--stack-budget N] [-g] [--json]\n")
+        _puts(1, "  targets: linux-x86_64 | windows-x86_64 | universal-x86_64 | linux-arm64 | android-arm64 | esp32-c3 | all\n")
+        _puts(1, "  profiles: debug (-g) | release (default) | hardened (--protect + --emit-seccomp, no debug info)\n")
+    } else if strata_common.str_eq(c, "run") == 1 {
+        _puts(1, "  run [file] [--protect] [--emit-seccomp] [--stack-budget N] [-g] [--json]\n")
+        _puts(1, "  note: STRATA has no implicit main() - top-level statements are the entry point\n")
+    } else if strata_common.str_eq(c, "test") == 1 {
+        _puts(1, "  test [file|dir|--all] [--coverage] [--mutate] [--full] [--tag T] [--exclude-tag T] [--filter S] [--json]\n")
+        _puts(1, "  note: assertions are call-like: assert(expr)\n")
+    } else if strata_common.str_eq(c, "check") == 1 {
+        _puts(1, "  check [file] [--warn-unused] [--stack-budget N] [--json]\n")
+    } else if strata_common.str_eq(c, "verify") == 1 {
+        _puts(1, "  verify [file|bin|suef] [--max-stack N] [--allow-caps C] [--require-seccomp] [--json]\n")
+    } else if strata_common.str_eq(c, "xray") == 1 {
+        _puts(1, "  xray [file] [--layer L] [--json]\n")
+    } else if strata_common.str_eq(c, "ir") == 1 {
+        _puts(1, "  ir [file] [--layer L]\n")
+    } else if strata_common.str_eq(c, "core-level") == 1 {
+        _puts(1, "  core-level [file] [--max-core=N] [--check-imports] [--json]\n")
+    } else if strata_common.str_eq(c, "mutate") == 1 {
+        _puts(1, "  mutate [file] [--json]\n")
+    } else if strata_common.str_eq(c, "bench") == 1 {
+        _puts(1, "  bench [file] [--json]\n")
+    } else if strata_common.str_eq(c, "fuzz") == 1 {
+        _puts(1, "  fuzz <file> --fn <name> [--iters N] [--seed S] [--max-len L] [--out-crash P] [--json]\n")
+    } else if strata_common.str_eq(c, "new") == 1 {
+        _puts(1, "  new <dir> [--json]\n")
+    } else if strata_common.str_eq(c, "exec") == 1 {
+        _puts(1, "  exec <binary.exe> [args...] [--json]   (SUEF v1: verify SHA-256 + W^X, then exec from RAM)\n")
+    } else if strata_common.str_eq(c, "inspect") == 1 {
+        _puts(1, "  inspect <bin|suef> [--json]\n")
+    } else if strata_common.str_eq(c, "sign") == 1 {
+        _puts(1, "  sign <binary> [key] [--json]          (HMAC-SHA256, or ed25519-priv:<hex> for asymmetric keys)\n")
+    } else if strata_common.str_eq(c, "verify-sig") == 1 {
+        _puts(1, "  verify-sig <binary> <sig> [key] [--json]\n")
+    } else if strata_common.str_eq(c, "fetch") == 1 {
+        _puts(1, "  fetch [--json]\n")
+    } else if strata_common.str_eq(c, "sync") == 1 {
+        _puts(1, "  sync [--frozen] [--offline] [--registry URL] [--key-file F] [--json]\n")
+    } else if strata_common.str_eq(c, "add") == 1 {
+        _puts(1, "  add <name>[@<req>] [--path P | --git URL [--rev R] | --registry URL] [--key-file F] [--no-verify] [--json]\n")
+    } else if strata_common.str_eq(c, "update") == 1 {
+        _puts(1, "  update [pkg] [--registry URL] [--key-file F] [--json]\n")
+    } else if strata_common.str_eq(c, "pkg") == 1 {
+        _puts(1, "  pkg <index|pack|unpack|search> [args] [--json]\n")
+    } else if strata_common.str_eq(c, "doc") == 1 {
+        _puts(1, "  doc [file] [-o out.md]\n")
+    } else if strata_common.str_eq(c, "debug") == 1 {
+        _puts(1, "  debug [file] [--profile observe|mutate] [--json]\n")
+    } else if strata_common.str_eq(c, "repl") == 1 {
+        _puts(1, "  repl [--jit] [file]\n")
+    } else if strata_common.str_eq(c, "log") == 1 {
+        _puts(1, "  log [dump|clear|--json]\n")
+    } else if strata_common.str_eq(c, "dev") == 1 {
+        _puts(1, "  dev [watch|run] [args]\n")
+    } else {
+        _puts(1, "  (no per-command summary for '")
+        _puts(1, c)
+        _puts(1, "')\n")
+        _print_help(1)
+        return
+    }
+    _puts(1, "\nCommand list: strata --help     Full reference: docs/TOOLS_REFERENCE.md\n")
+}
+
 @no_alloc
 fn _print_help(fd: i64) {
     _puts(fd, "STRATA 0.9.98 — zero-Python native toolchain\n")
@@ -1291,6 +1365,15 @@ fl_win = _intern_str("--windows")
 fl_arm64 = _intern_str("--arm64"); fl_and = _intern_str("--android"); fl_rv32 = _intern_str("--rv32")
 fl_pack = _intern_str("pack")
 fl_cmd = _intern_str(cmd)
+
+# `strata <cmd> --help` / `-h` -> per-command usage instead of the generic
+# "unknown command or missing source file" dead end.
+if argc >= 3 {
+    if strata_common.str_eq(os.argv(2), "--help") == 1 or strata_common.str_eq(os.argv(2), "-h") == 1 {
+        _print_cmd_help(cmd)
+        exit(0)
+    }
+}
 
 # 0) --version / -v / --help / features -> zero-Python fast paths
 if argc == 2 {
@@ -4442,8 +4525,12 @@ if is_brt == 1 and sys.access(stratac_bin, 1) == 0 {
             if _cstr_eq(prof_p, "debug") == 1 {
                 want_debug = 1
             } else if _cstr_eq(prof_p, "hardened") == 1 {
-                want_debug = 1
+                # 0.9.98+: "hardened" used to enable DEBUG INFO plus string obfuscation only,
+                # which is the opposite of hardened. Now: obfuscation + a seccomp allowlist
+                # built from the reachable syscalls, and never debug info.
                 want_protect = 1
+                want_seccomp = 1
+                want_debug = 0
             } else if _cstr_eq(prof_p, "release") == 0 {
                 _puts(2, "error: unknown --profile (expected debug|release|hardened)\n")
                 exit(2)

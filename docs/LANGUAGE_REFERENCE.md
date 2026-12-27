@@ -18,6 +18,8 @@ Core 4 (Ergonomics, UFCS, Tests, Contracts)
 
 A `.core` file contains top-level declarations (`import`, `const`, `type`, `enum`, `struct`, `table`, `buf`, `var`, `fn`, `pub fn`, `core1 fn`, `extern`, `test`, `gui_test`) and optional executable top-level statements. There is no mandatory `main()` wrapper. If execution falls off the end of top-level code without calling `exit(code)`, the compiler emits an implicit `exit(0)`.
 
+> **`fn main()` is never called for you (`v0.9.99`):** a declaration named `main` is an ordinary function. Since there is no implicit entry point, declaring `fn main` and nothing else produces a program that executes no code and exits `0`. The compiler now emits `warning: fn 'main' is declared but never called … [W1001]` so this cannot go unnoticed.
+
 ---
 
 ## 2. Lexical Structure
@@ -339,6 +341,18 @@ s = p.sum()           # or Point.sum(p)
 ---
 
 ## 8. Contracts, Attributes & Low-Level Descent
+
+> **Unknown annotations are rejected (`v0.9.99`):** an attribute name the compiler does not know
+> used to be skipped in silence, so a typo such as `@no_aloc` or `@puure` compiled exactly like the
+> real contract (no diagnostic, no effect). `parse_stmt` now emits `E1006 unknown annotation '@…'`
+> with the hint listing the supported set. Note that `@no_alloc` / `@no_io` / `@no_syscall` /
+> `@must_close` are still **declared-only** (see the table below) — rejecting unknown names does not
+> make the known ones enforced.
+
+> **`assert` is call-like (`v0.9.99`):** write `assert(expr)`, not `assert expr`. The parenthesis-free
+> form used to be parsed by swallowing the next token, which produced `expected ')', got ','` pointing
+> at a comma inside an unrelated call, plus a wrong "unclosed `(`" hint. It now reports
+> `E1001 assert requires parentheses: write assert(expr)`.
 
 | Attribute / Construct | Effect |
 | --- | --- |

@@ -3057,6 +3057,20 @@ fn parse_stmt() -> i64 {
         # Handle @target(linux|windows), @no_recurse; skip other annotations
         an_s = tok.start[idx + 1]
         an_l = tok.length[idx + 1]
+        # Annotations used to be swallowed without any check (see 39_parse_guards.core).
+        if attr_is_known(an_s, an_l) == 0 {
+            dm_clear()
+            dh_clear()
+            dc_set("E1006")
+            dm_str("unknown annotation '@")
+            dm_span(an_s, an_l)
+            dm_str("' is rejected (it used to be silently ignored)")
+            dh_str("supported: @target @no_recurse @no_alloc @no_io @no_syscall @pure @must_close @must_use @core @layout @rate @tag @mutate @skip @shared @no_rc @arch (see docs/LANGUAGE_REFERENCE.md)")
+            diag_emit_cur(idx)
+            g_tok_i = idx + 1
+            skip_top_stmt()
+            return 0
+        }
         if tok_is(an_s, an_l, "no_recurse") == 1 {
             g_next_no_recurse = 1
         }
@@ -3342,6 +3356,15 @@ fn parse_stmt() -> i64 {
         return 0
     }
     if tok_is(s, l, "assert") == 1 {
+        # `assert` is a call-like statement: `assert(expr)`. Without the parenthesis the
+        # parser used to consume the next token and then blame a comma inside a *different*
+        # call ("expected ')', got ','" + a wrong 'unclosed (' hint). Diagnose it directly.
+        if tok.kind[idx + 1] != 4 {
+            diag_err(idx, "E1001", "assert requires parentheses: write assert(expr)")
+            g_tok_i = idx + 1
+            skip_top_stmt()
+            return 0
+        }
         g_tok_i = idx + 2
         parse_cond()
         eat(5)
@@ -4524,6 +4547,9 @@ fn emit_seccomp_trampoline() {
 }
 
 fn compile_program() {
+    # All tokens are lexed by now (top level + imported modules): warn when a `fn main`
+    # is declared but nothing ever calls it, since such a program silently does nothing.
+    if g_warned_main == 0 { warn_if_main_is_never_called(0, g_tok_cnt) }
     # Reserve rwdata[0..7] = __argc, rwdata[8..15] = __argv, rwdata[16..23] = __envp
     alloc_rw_slot8()
     alloc_rw_slot8()

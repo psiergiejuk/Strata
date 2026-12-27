@@ -15,13 +15,13 @@ fi
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
-echo "[1/39] --version, --help, features"
+echo "[1/40] --version, --help, features"
 $CLEAN_ENV "$STRATA" --version | grep -q "strata 0.9."
 $CLEAN_ENV "$STRATA" --help | grep -q "zero-Python native toolchain"
 $CLEAN_ENV "$STRATA" features | grep -q '"language": "STRATA"'
 $CLEAN_ENV "$STRATA" features | grep -q '"tuples": true'
 
-echo "[2/39] check [--json], xray [--layer] [--json], ir [--layer]"
+echo "[2/40] check [--json], xray [--layer] [--json], ir [--layer]"
 $CLEAN_ENV "$STRATA" check --json "$ROOT/examples/telemetry_engine.core" | grep -q '"ok": true'
 $CLEAN_ENV "$STRATA" xray --json "$ROOT/examples/telemetry_engine.core" | grep -q '"command": "xray"'
 $CLEAN_ENV "$STRATA" xray --layer core1 "$ROOT/examples/telemetry_engine.core" | grep -q 'STRATA LAYER (core1'
@@ -151,7 +151,7 @@ print("R26_PCMP_OK")
 EOF
 $CLEAN_ENV "$STRATA" run "$TMP/r26_pcmp.core" | grep -q 'R26_PCMP_OK'
 
-echo "[3/39] build [--json] [--protect], run [--json], test [--json], bench [--json]"
+echo "[3/40] build [--json] [--protect], run [--json], test [--json], bench [--json]"
 $CLEAN_ENV "$STRATA" build --json "$ROOT/examples/hello.core" -o "$TMP/hello" | grep -q '"ok":true'
 [ "$("$TMP/hello")" = "Hello, STRATA!" ]
 $CLEAN_ENV "$STRATA" build --protect "$ROOT/examples/hello.core" -o "$TMP/hello_prot"
@@ -174,19 +174,19 @@ grep -q 'refusing to use' "$TMP/dash_o.err"
 [ ! -e "$ROOT/-o" ]
 [ ! -e "./-o" ]
 
-echo "[4/39] verify [--json] (W^X zero RWX + reproducible SHA-256)"
+echo "[4/40] verify [--json] (W^X zero RWX + reproducible SHA-256)"
 VER_JSON="$($CLEAN_ENV "$STRATA" verify --json "$ROOT/examples/hello.core")"
 printf '%s\n' "$VER_JSON" | grep -q '"passed": true'
 printf '%s\n' "$VER_JSON" | grep -q '"rwx_segments": 0'
 printf '%s\n' "$VER_JSON" | grep -q '"reproducible": {"passed": true'
 
-echo "[5/39] new [--json], project [--json], clean"
+echo "[5/40] new [--json], project [--json], clean"
 $CLEAN_ENV "$STRATA" new "$TMP/proj" --json | grep -q '"engine":"native"'
 (cd "$TMP/proj" && $CLEAN_ENV "$STRATA" project --json | grep -q '"name":"proj"')
 (cd "$TMP/proj" && $CLEAN_ENV "$STRATA" build && [ -x build/proj ])
 (cd "$TMP/proj" && $CLEAN_ENV "$STRATA" clean)
 
-echo "[6/39] path + git fetch [--json] + --dep build/run"
+echo "[6/40] path + git fetch [--json] + --dep build/run"
 mkdir -p "$TMP/mylib" "$TMP/depapp"
 printf 'pub fn triple(x: i64) -> i64 { return x * 3 }\n' > "$TMP/mylib/lib.core"
 printf '[project]\nname = "depapp"\nentry = "main.core"\n\n[dependencies]\nmylib = { path = "../mylib" }\n' > "$TMP/depapp/strata.toml"
@@ -204,11 +204,11 @@ printf 'import glib\nprint(glib.seven() * 6)\n' > "$TMP/gapp/main.core"
 (cd "$TMP/gapp" && $CLEAN_ENV "$STRATA" fetch --json | grep -q '"source": "git"')
 [ "$(cd "$TMP/gapp" && $CLEAN_ENV "$STRATA" run)" = "42" ]
 
-echo "[7/39] doc [-o]"
+echo "[7/40] doc [-o]"
 $CLEAN_ENV "$STRATA" doc "$ROOT/examples/hello.core" -o "$TMP/doc.md"
 grep -q "hello.core" "$TMP/doc.md"
 
-echo "[8/39] debug"
+echo "[8/40] debug"
 printf 'fn add(a: i64, b: i64) -> i64 {\n  sum = a + b\n  return sum\n}\nx = 10\ny = add(x, 32)\nexit(y)\n' > "$TMP/dbg.core"
 set +e
 DBG_OUT="$(printf 'b 3\nc\nbt\np sum\nc\n' | $CLEAN_ENV "$STRATA" debug --interp "$TMP/dbg.core")"
@@ -623,10 +623,10 @@ exit(main())
 EOF
 [ "$("$STRATA" run "$TMP/slice_var_ok.core")" = "3" ]
 
-echo "[9/39] dev status --json"
+echo "[9/40] dev status --json"
 (cd "$TMP/proj" && $CLEAN_ENV "$STRATA" dev status --json | grep -q '"engine":"native"')
 
-echo "[10/39] Windows PE32+ cross-compile (--protect + --icon .rsrc + MZ header)"
+echo "[10/40] Windows PE32+ cross-compile (--protect + --icon .rsrc + MZ header)"
 $CLEAN_ENV "$STRATA" build --target windows-x86_64 --protect "$ROOT/examples/hello.core" -o "$TMP/hello_prot.exe"
 [ "$(dd if="$TMP/hello_prot.exe" bs=1 count=2 2>/dev/null)" = "MZ" ]
 ! grep -aFq "Hello, STRATA!" "$TMP/hello_prot.exe"
@@ -694,7 +694,7 @@ if $CLEAN_ENV "$STRATA" build --target windows-x86_64 --icon "$TMP/bad.ico" "$RO
   exit 1
 fi
 
-echo "[11/39] SUEF v1 universal-x86_64: build --json, inspect, sign, verify-sig (incl. tamper check), exec"
+echo "[11/40] SUEF v1 universal-x86_64: build --json, inspect, sign, verify-sig (incl. tamper check), exec"
 UNIV_JSON="$($CLEAN_ENV "$STRATA" build --json --target universal-x86_64 "$ROOT/examples/hello.core" -o "$TMP/hello_univ.exe")"
 printf '%s\n' "$UNIV_JSON" | grep -q '"command":"build"'
 printf '%s\n' "$UNIV_JSON" | grep -q '"artifacts":'
@@ -710,12 +710,12 @@ TAMP_RC=$?
 set -e
 [ "$TAMP_RC" -ne 0 ]
 
-echo "[12/39] mutate --json (native build/strata-mutate)"
+echo "[12/40] mutate --json (native build/strata-mutate)"
 MUT_JSON="$($CLEAN_ENV "$STRATA" mutate --json "$ROOT/examples/ipc_demo.core")"
 printf '%s\n' "$MUT_JSON" | grep -q '"ok": true'
 printf '%s\n' "$MUT_JSON" | grep -q '"mutation_score": 100.0'
 
-echo "[13/39] tests/native_smoke.core + 14 E2E programs (tests/e2e/programs/*.core)"
+echo "[13/40] tests/native_smoke.core + 14 E2E programs (tests/e2e/programs/*.core)"
 $CLEAN_ENV "$STRATA" test "$ROOT/tests/native_smoke.core" | grep -q "PASS Core 4 guard and when expressions"
 check_e2e() {
     f="$1"; want_rc="$2"; want_out="${3:-}"
@@ -745,7 +745,7 @@ check_e2e table_simd.core   24
 check_e2e table_soa.core    24
 check_e2e vars_complex.core  7
 
-echo "[14/39] strata test --all (99 files, X/Y tests passed, deduplicated union cov, 0 untested std, gui_test) + --full + @tag/@skip/--filter"
+echo "[14/40] strata test --all (99 files, X/Y tests passed, deduplicated union cov, 0 untested std, gui_test) + --full + @tag/@skip/--filter"
 COV_ALL_OUT="$(cd "$ROOT" && $CLEAN_ENV "$STRATA" test --coverage --all)"
 # Liczby plików/testów to PROGI, nie piny: dopisanie testu nie może łamać bramki,
 # a regresja (jakikolwiek `failed`) musi. Wcześniej pin brzmiał „304/304”.
@@ -843,7 +843,7 @@ printf '%s\n' "$FULL_J" | grep -q '"missed":\["L3:else"\]'
 printf '%s\n' "$FULL_J" | grep -q '"survived": 1'
 printf '%s\n' "$FULL_J" | grep -q '"mutants_tested": 1'
 
-echo "[15/39] Full linux-arm64 (EM_AARCH64=183) W^X 3-segment ELF64 + Core 0-4 + f64 + import std.math + honest reject"
+echo "[15/40] Full linux-arm64 (EM_AARCH64=183) W^X 3-segment ELF64 + Core 0-4 + f64 + import std.math + honest reject"
 # 15) Full linux-arm64 (EM_AARCH64=183) W^X 3-segment ELF64 cross-emitter check
 # (Header, W^X segment flags R-X/R--/RW-, Core 0-4 compilation, and honest reject on unknown fn.)
 $CLEAN_ENV "$STRATA" build --target linux-arm64 "$ROOT/examples/hello.core" -o "$TMP/hello_arm64.elf" --json | grep -q '"target":"linux-arm64"'
@@ -924,7 +924,7 @@ readelf -lW "$TMP/hello_android.elf" | grep -qE '^[[:space:]]*LOAD[[:space:]].*0
 readelf -n "$TMP/hello_android.elf" | grep -q 'Android'
 $CLEAN_ENV "$ROOT/scripts/android_build.sh" "$TMP/arm64_math.core" "$TMP/arm64_math_android.elf" | grep -q 'OK android-arm64'
 
-echo "[16/39] REPL v4 (strata repl / build/strata-repl) + usuniety legacy REPL v3 (uczciwy blad)"
+echo "[16/40] REPL v4 (strata repl / build/strata-repl) + usuniety legacy REPL v3 (uczciwy blad)"
 # 16) Legacy in-memory REPL v3 (`stratac --repl`, `strata repl --jit`) usunięty w v0.9.1:
 # zastępuje go REPL v4 z `build/strata-repl`; oba wejścia muszą teraz odmówić UCZCIWIE,
 # a nie po cichu wpadać w inny tryb (wcześniej `--jit` robił fallback do `stratac --repl`).
@@ -1040,7 +1040,7 @@ test -s "$TMP/repl_v4_saved.core"
 REPL4_BIG="$(printf ':load %s/repl_v4_big.core\n:quit\n' "$TMP" | $CLEAN_ENV "$STRATA" repl)"
 printf '%s\n' "$REPL4_BIG" | grep -q '=> 7331 '
 
-echo "[17/39] Zero-heap fmt(...) + multi-pattern int/str match + std.wayland window helpers"
+echo "[17/40] Zero-heap fmt(...) + multi-pattern int/str match + std.wayland window helpers"
 # 17) Round 32-34: zero-heap fmt(dst, cap, "...{expr}...") + multi-pattern int/string match + std.wayland win_* helpers
 cat > "$TMP/r33_test.core" << 'R33EOF'
 import std.sys
@@ -1098,7 +1098,7 @@ exit(0)
 R34EOF
 $CLEAN_ENV "$STRATA" check "$TMP/r34_wl.core" >/dev/null
 
-echo "[18/39] Core 4 ergonomics: unwrap_or/unwrap_err/expect + slice == \"lit\" + flist/strlist/strbuf"
+echo "[18/40] Core 4 ergonomics: unwrap_or/unwrap_err/expect + slice == \"lit\" + flist/strlist/strbuf"
 cat > "$TMP/r37_erg.core" << 'R37EOF'
 fn maybe_val(ok: i64, v: i64) -> Result[i64, i64] {
     if ok == 1 { return Ok(v) }
@@ -1142,7 +1142,7 @@ set -e
 test "$R37_PRC" -eq 101
 test "$R37_PERR" = "PANIC: boom test"
 
-echo "[19/39] Core 5a ergonomics: slice_from_raw, strlist.get/strbuf.slice, for-in collections/text, scope arena"
+echo "[19/40] Core 5a ergonomics: slice_from_raw, strlist.get/strbuf.slice, for-in collections/text, scope arena"
 cat > "$TMP/r38_core5a.core" << 'R38EOF'
 import std.arena
 import std.list
@@ -1249,7 +1249,7 @@ R38EOF
 $CLEAN_ENV "$ROOT/build/stratac" "$TMP/r38_core5a.core" "$TMP/r38_core5a"
 $CLEAN_ENV "$TMP/r38_core5a"
 
-echo "[20/39] Core 5b ergonomics: static UFCS Level A (Point/Vec3 value-lowering) + top-level ? + scope/defer ?"
+echo "[20/40] Core 5b ergonomics: static UFCS Level A (Point/Vec3 value-lowering) + top-level ? + scope/defer ?"
 cat > "$TMP/r39_core5b.core" << 'R39EOF'
 import std.arena
 
@@ -1339,7 +1339,7 @@ $CLEAN_ENV "$TMP/r39_none"; R39_NONE_RC=$?
 set -e
 test "$R39_NONE_RC" -eq 1
 
-echo "[21/39] Round 41 hardening: break/continue scope unwind, UFCS []u8 ret, negative len clamp, strict method errors, features JSON"
+echo "[21/40] Round 41 hardening: break/continue scope unwind, UFCS []u8 ret, negative len clamp, strict method errors, features JSON"
 cat > "$TMP/r41_hard.core" << 'R41EOF'
 import std.arena
 import std.strbuf
@@ -1441,7 +1441,7 @@ printf '%s' "$FEAT_OUT" | grep -q '"std.spirv"'
 printf '%s' "$FEAT_OUT" | grep -q '"std.tensor"'
 printf '%s' "$FEAT_OUT" | grep -q '"std.vulkan"'
 
-echo "[22/39] Round 45 ergonomics & safety: single-line struct, print/fmt interp, nominal handles, -g scope poison, slice-escape warnings"
+echo "[22/40] Round 45 ergonomics & safety: single-line struct, print/fmt interp, nominal handles, -g scope poison, slice-escape warnings"
 cat > "$TMP/r45_pos.core" << 'R45EOF'
 import std.arena
 import std.list
@@ -1627,7 +1627,7 @@ R45_ESC_ERR="$($CLEAN_ENV "$ROOT/build/stratac" "$TMP/r45_esc.core" "$TMP/r45_es
 printf '%s' "$R45_ESC_ERR" | grep -q "warning: slice 's' backed by scope arena may dangle after return"
 printf '%s' "$R45_ESC_ERR" | grep -q "warning: slice 'saved' backed by scope arena escapes into outer variable"
 
-echo "[23/39] Round 46: static stack budget + @no_recurse + syscall/cap map + STRACAP trailer + --emit-seccomp + strata fuzz"
+echo "[23/40] Round 46: static stack budget + @no_recurse + syscall/cap map + STRACAP trailer + --emit-seccomp + strata fuzz"
 cat > "$TMP/r46_simple.core" << 'R46SEOF'
 fn leaf(x: i64) -> i64 { return x + 1 }
 fn mid(x: i64) -> i64 { return leaf(x) * 2 }
@@ -1754,7 +1754,7 @@ test "$R46_FZ_RC" -eq 1
 test -s "$TMP/r46_crash.bin"
 grep -q '"crash":true' "$TMP/r46_fz_bug.json"
 
-echo "[24/39] Round 47: slice -g bounds check, bare loop, fmt sub-slice, equals-form stack budget, examples --check, strata verify policy engine"
+echo "[24/40] Round 47: slice -g bounds check, bare loop, fmt sub-slice, equals-form stack budget, examples --check, strata verify policy engine"
 "$STRATAC" --check examples/file_io.core
 "$STRATAC" --check examples/types_f64.core
 
@@ -1824,7 +1824,7 @@ grep -q '"policy_ok": false' "$TMP/r47_ver_ns.json"
 grep -q '"ok": true' "$TMP/r47_ver_suef.json"
 grep -q '"policy_ok": true' "$TMP/r47_ver_suef.json"
 
-echo "[25/39] Round 48-51: std.tensor AVX-512 + AVX2+FMA f32, nominal handles, layers, Transformer, Windows guard"
+echo "[25/40] Round 48-51: std.tensor AVX-512 + AVX2+FMA f32, nominal handles, layers, Transformer, Windows guard"
 R49_T_OUT="$("$STRATA" test "$ROOT/tests/std/test_tensor.core" --coverage)"
 printf '%s\n' "$R49_T_OUT" | grep -q "PASS tensor 2-layer MLP learns XOR"
 printf '%s\n' "$R49_T_OUT" | grep -q "PASS tensor AVX-512 f64 exp + packed f32 kernels & autograd MLP"
@@ -1865,7 +1865,7 @@ R48W
 "$STRATAC" --target windows-x86_64 "$TMP/r48_win_t.core" "$TMP/r48_win_t.exe"
 test -s "$TMP/r48_win_t.exe"
 
-echo "[26/39] Round 52: pure-Strata SPIR-V 1.3 + opt-in --vulkan compute + static zero-libc invariant"
+echo "[26/40] Round 52: pure-Strata SPIR-V 1.3 + opt-in --vulkan compute + static zero-libc invariant"
 "$STRATA" test "$ROOT/tests/std/test_vulkan.core" | grep -q "PASS spirv 1.3 emitter"
 if [ -e /usr/lib/x86_64-linux-gnu/libvulkan.so.1 ] || [ -e /lib/x86_64-linux-gnu/libvulkan.so.1 ] || [ -e /lib64/libvulkan.so.1 ] || [ -e /usr/lib64/libvulkan.so.1 ]; then
     R52_OUT="$("$STRATA" test --vulkan "$ROOT/tests/std/test_vulkan.core")"
@@ -1880,7 +1880,7 @@ fi
 ! readelf -l "$STRATAC" | grep -q "INTERP"
 
 
-echo "[27/39] Round 53-54: native .spkg package manager + static registry + strata sync/update/add/remove/list/tree/cache/search"
+echo "[27/40] Round 53-54: native .spkg package manager + static registry + strata sync/update/add/remove/list/tree/cache/search"
 "$STRATA" test --coverage "$ROOT/tests/std/test_spkg.core" | grep -q "PASS spkg pack is deterministic"
 mkdir -p "$TMP/reg/packages" "$TMP/pkg_v1" "$TMP/pkg_v2" "$TMP/pkg_app"
 printf '[project]\nname = "mathx"\nversion = "1.0.0"\n' > "$TMP/pkg_v1/strata.toml"
@@ -2229,7 +2229,7 @@ exit(0)
 EOF
 printf 'c\nq\n' | "$STRATA" debug "$TMP/dbg_crash.core" | grep -q 'CRASH: SIGFPE .* boom'
 
-echo "[28/39] Core 8: block/@rate/|> pipeline operator + E8020/E8021/E8024 rejects, tag propagation and match arms"
+echo "[28/40] Core 8: block/@rate/|> pipeline operator + E8020/E8021/E8024 rejects, tag propagation and match arms"
 cat > "$TMP/c8_pipe.core" <<'EOF'
 @rate(in: R1, out: R100)
 block c8_fan(v: i64) -> Outcome[i64] { return Ok(v + 1) }
@@ -2443,7 +2443,7 @@ fi
 printf '@core(5)\nblock c8_nor2(v: i64) -> i64 {\n    fn h(x: i64) -> i64 { return x }\n    return h(v)\n}\nexit(0)\n' > "$TMP/c8_nested_bad.core"
 "$STRATA" check "$TMP/c8_nested_bad.core" 2>&1 | grep -q 'E8024'
 
-echo "[29/39] v0.9.25: kolumny bajtowe (u8/u32) + strumieniowy ELF (flush ponad okno bufora)"
+echo "[29/40] v0.9.25: kolumny bajtowe (u8/u32) + strumieniowy ELF (flush ponad okno bufora)"
 # (a) kolumny bajtowe: `u8` = 1 B, `u32` = 4 B, `i64` = 8 B — odczyt, zapis i `+=`.
 cat > "$TMP/tb.core" <<'EOF'
 table T[3] {
@@ -2479,7 +2479,7 @@ printf 'fn f() {\n    x = ghosty\n}\n' > "$TMP/err25.core"
 if "$STRATAC" "$TMP/err25.core" "$TMP/err25.out" >/dev/null 2>&1; then exit 1; fi
 [ ! -e "$TMP/err25.out" ]
 
-echo "[30/39] v0.9.26: lokalne buf poza maly stos -> ramka funkcji (0 mmap, rekurencja OK)"
+echo "[30/40] v0.9.26: lokalne buf poza maly stos -> ramka funkcji (0 mmap, rekurencja OK)"
 # (a) duży lokalny `buf` (8192 B > limitu stosu) w funkcji wołanej 20 000 razy: bez wycieku.
 #     Przed tą zmianą: 159 984 KB rezydentnej pamięci (mmap na każde wejście).
 cat > "$TMP/lb_big.core" <<'EOF'
@@ -2611,7 +2611,7 @@ EOF
 [ "$("$STRATA" run "$TMP/lb_zero.core")" = "p1=0
 p2=0" ]
 
-echo "[31/39] v0.9.27: kopia slice przez zmienna + --stack-budget=N (obie formy)"
+echo "[31/40] v0.9.27: kopia slice przez zmienna + --stack-budget=N (obie formy)"
 # (a) `q = p` musi skopiować wskaźnik I długość. Wcześniej zapisywał się sam wskaźnik (8 B),
 #     więc `q.len` czytało niezainicjowany slot: `p = os.argv(0)` (22 znaki) -> `q = p` -> 0.
 cat > "$TMP/sl_copy.core" <<'EOF'
@@ -2673,7 +2673,7 @@ grep -q 'while : ; do' Makefile
 grep -q 'stratac_n$$ROUND' Makefile
 ! grep -q 'compare build/stratac1 build/stratac.tmp' Makefile
 
-echo "[32/39] v0.9.28: pub enum/pub struct miedzy modulami + match jako wyrazenie"
+echo "[32/40] v0.9.28: pub enum/pub struct miedzy modulami + match jako wyrazenie"
 # (a) `pub enum` w innym module: `kinds.Kind.B` — wcześniej E2003 „unknown struct, table,
 #     or module 'kinds'" (member access nie znał kwalifikacji modułem dla enumów).
 cat > "$TMP/kinds.core" <<'EOF'
@@ -2737,7 +2737,7 @@ exit(0)
 EOF
 "$STRATAC" "$TMP/mexpr_bad.core" "$TMP/mexpr_bad.bin" 2>&1 | grep -q 'use the statement form for structural patterns'
 
-echo "[33/39] v0.9.29: ratchet rozmiaru ma zapas (polityka szybszy-kod > mniejsza-binarka)"
+echo "[33/40] v0.9.29: ratchet rozmiaru ma zapas (polityka szybszy-kod > mniejsza-binarka)"
 # G7 nie jest już tylko sufitem: budżet musi mieć realną rezerwę na optymalizacje. Bramka sprawdza
 # (a) że `check_golden.sh` w ogóle raportuje zapas, (b) że zapas `stratac` wynosi >= 16 KB,
 # (c) że budżet w `test.sh` i w `check_golden.sh` to ta sama liczba (rozjazd = cicha zmiana limitu).
@@ -2749,7 +2749,7 @@ SA_HEAD="$(printf '%s\n' "$GOLDEN_OUT" | grep -oE 'zapas [0-9]+K' | head -1 | gr
 [ "$(grep -oE 'G7_STRATAC_KB=[0-9]+' "$ROOT/scripts/check_golden.sh" | head -1)" = "G7_STRATAC_KB=656" ]
 [ "$(grep -oE 'G7_STRATAC_KB=[0-9]+' "$ROOT/scripts/test.sh" | head -1)" = "G7_STRATAC_KB=656" ]
 
-echo "[34/39] v0.9.30: tryb maszynowy (--json/--ir) jest cichy na stderr"
+echo "[34/40] v0.9.30: tryb maszynowy (--json/--ir) jest cichy na stderr"
 # Bramka pilnuje kontraktu: w trybie maszynowym JEDYNYM wyjściem jest JSON na stdout. Wcześniej
 # trzy ścieżki pisały wprost na fd 2 (omijając `diag_*` z guardem `g_emit_suef`):
 #   - ostrzeżenie o zawężeniu stałej do kolumny `u8` (`narrow_store_warn`),
@@ -2812,7 +2812,7 @@ EOF
 "$STRATAC" "$TMP/json_gwrite.core" "$TMP/json_gwrite2.bin" 2>"$TMP/json_gwrite.txt"
 grep -q 'thread-race heuristic' "$TMP/json_gwrite.txt"
 
-echo "[35/39] v0.9.31: struktury zwracane z funkcji (sret) bez SIGSEGV"
+echo "[35/40] v0.9.31: struktury zwracane z funkcji (sret) bez SIGSEGV"
 # Do v0.9.30 `fn make() -> Vec2` kompilowało się, ale `p = make()` nie rejestrowało `p` w `svars`,
 # a kalierz nie wysyłał ukrytego wskaźnika (sret) — `p.x` dawało E2003, a użycie `p` jako wartości
 # kończyło się SIGSEGV (callee pisał pod adres ze śmieci).
@@ -2860,7 +2860,7 @@ set +e
 set -e
 grep -q 'struct-by-value parameters are not supported' "$TMP/sret_param.err"
 
-echo "[36/39] v0.9.32: agregaty ze stałą po prawej + t.avg()"
+echo "[36/40] v0.9.32: agregaty ze stałą po prawej + t.avg()"
 # Dokumentacja od dawna obiecywała `tbl.count(col op rhs)` i `tbl.filter(col op rhs).sum(col2)`
 # oraz `tbl.avg(col)`, ale parser czytał wyłącznie kolumnę po prawej (stała -> E2003
 # „unknown table column '5'"), a `avg` nie miało żadnej implementacji (E2003 'avg').
@@ -2902,7 +2902,7 @@ exit(0)
 EOF
 [ "$("$STRATA" run "$TMP/agg_col.core")" = "cnt=1 sum=10" ]
 
-echo "[37/39] hard aborts (E9001-E9004) emit JSON on stdout and stay silent on stderr"
+echo "[37/40] hard aborts (E9001-E9004) emit JSON on stdout and stay silent on stderr"
 cat > "$TMP/a64_buf.core" << 'EOF'
 fn work(n: i64) -> i64 {
     buf b[64]
@@ -2961,7 +2961,7 @@ set -e
 printf '%s\n' "$A64_TXT" | grep -q 'error: linux-arm64: unsupported statement \[E9001\]'
 printf '%s\n' "$A64_TXT" | grep -q 'hint: the ARM64 back-end is an experimental subset'
 
-echo "[38/39] preflight seeda (seedcheck) i casty 'as' (E8026)"
+echo "[38/40] preflight seeda (seedcheck) i casty 'as' (E8026)"
 cat > "$TMP/stale_seed" << 'EOF'
 #!/bin/sh
 case "$1" in
@@ -3014,7 +3014,47 @@ set -e
 [ "$CAST_RC2" -ne 0 ]
 printf '%s\n' "$CAST_ERR2" | grep -q 'needs a type name: i64, u8, u32, or f64 \[E8026\]'
 
-echo "[39/39] Golden Rules gate (scripts/check_golden.sh)"
+echo "[39/40] Golden Rules gate (scripts/check_golden.sh)"
 "$ROOT/scripts/check_golden.sh"
 
-echo "PASS: all 39 zero-Python native test groups succeeded!"
+echo "[40/40] No silent acceptance & first-contact diagnostics (E1006, W1001, E1001, per-command --help)"
+# (a) an unknown annotation must be rejected, not swallowed (it used to compile as if written)
+printf '@no_such_annotation\nprint("x")\nexit(0)\n' > "$TMP/unknown_attr.core"
+set +e
+ATTR_OUT="$($CLEAN_ENV "$STRATA" run "$TMP/unknown_attr.core" 2>&1)"
+ATTR_RC=$?
+set -e
+[ "$ATTR_RC" -ne 0 ]
+printf '%s\n' "$ATTR_OUT" | grep -q 'unknown annotation'
+printf '%s\n' "$ATTR_OUT" | grep -q 'E1006'
+# (b) junk statements must never be reported as "ok": true
+printf 'foo bar baz\nexit(0)\n' > "$TMP/junk.core"
+set +e
+JUNK_OUT="$($CLEAN_ENV "$STRATA" check --json "$TMP/junk.core" 2>&1)"
+JUNK_RC=$?
+set -e
+[ "$JUNK_RC" -ne 0 ]
+printf '%s\n' "$JUNK_OUT" | grep -q '"ok": false'
+# (c) `fn main` without a call is a warning, not silence
+printf 'fn main() -> i32 {\n    return 0\n}\n' > "$TMP/unused_main.core"
+MAIN_OUT="$($CLEAN_ENV "$STRATA" run "$TMP/unused_main.core" 2>&1 || true)"
+printf '%s\n' "$MAIN_OUT" | grep -q 'never called'
+printf '%s\n' "$MAIN_OUT" | grep -q 'W1001'
+# (d) parenthesis-free assert gets an actionable message instead of a wrong caret
+printf 'fn f() -> i64 {\n    return 1\n}\ntest "t" {\n    assert f() == 1\n}\n' > "$TMP/assert_parens.core"
+set +e
+ASSERT_OUT="$($CLEAN_ENV "$STRATA" test "$TMP/assert_parens.core" 2>&1)"
+ASSERT_RC=$?
+set -e
+[ "$ASSERT_RC" -ne 0 ]
+printf '%s\n' "$ASSERT_OUT" | grep -q 'assert requires parentheses'
+# (e) per-command help exists and does not dead-end in "unknown command"
+"$STRATA" build --help | grep -q 'Usage: strata build'
+"$STRATA" test --help | grep -q 'assert(expr)'
+"$STRATA" run -h | grep -q 'no implicit main'
+# (f) --profile hardened really hardens: seccomp allowlist present, no debug info
+printf 'print("h")\nexit(0)\n' > "$TMP/hardened.core"
+$CLEAN_ENV "$STRATA" build --profile hardened "$TMP/hardened.core" -o "$TMP/hardened.bin"
+"$STRATA" verify "$TMP/hardened.bin" | grep -q 'seccomp=true'
+
+echo "PASS: all 40 zero-Python native test groups succeeded!"

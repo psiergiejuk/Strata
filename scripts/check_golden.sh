@@ -131,7 +131,11 @@ function file_limit(p) {
     # inline, szybszy kod) kosztem większego źródła i binarki, patrz komentarz przy G7. Plik ma 4646
     # linii, zapas 114. To nadal NIE zaproszenie do wzrostu bez powodu: przy okazji każdej większej
     # zmiany w tym pliku `parse_buf_decl` i parsing tablic `const` powinny wyjść do osobnego modułu.
-    if (p == "compiler/src/40_stmt_fn.core") return 4760
+    # 4790 (było 4760): v0.9.99 dodaje 14 linii w parse_stmt (E1006 wołanie, guard `assert(`,
+    # hook W1001). Sama logika obu strażników siedzi w nowym, małym `39_parse_guards.core`,
+    # więc wzrost jest minimalny — a kolejna większa zmiana tutaj nadal powinna wynieść
+    # `parse_buf_decl` i parsing tablic `const` do osobnego modułu.
+    if (p == "compiler/src/40_stmt_fn.core") return 4790
     # 3160 (było 3060): +100 zapasu na optymalizacje w ścieżce wyrażeń (v0.9.29).
     # 3060: Core 8 pipeline lowering lives here: rate_class, pipe_step and the parse_expr chain
     # hook, plus tag_clear/g_last_tagged and the per-operator tag resets. v0.9.2 adds the

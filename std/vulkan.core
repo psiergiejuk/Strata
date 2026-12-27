@@ -19,7 +19,8 @@ buf _vk_fn[256]
 #   0=ready, 8=dl_handle, 16=instance, 24=phys_dev, 32=device, 40=queue,
 #   48=qfam_idx, 56=dev_type, 64=cmd_pool, 72=cmd_buf, 80=fence,
 #   88=desc_set_layout, 96=pipe_layout, 104=desc_pool, 112=desc_set,
-#   120=mem_host_idx
+#   120=mem_host_idx, 128..199=scratch(3x24B: buf,mem,cap),
+#   200..223=scratch_mapped_ptr(3x8B), 224=libc_memcpy, 232=desc_dirty
 buf _vk_st[256]
 # Device name buffer
 buf _vk_name[264]
@@ -101,6 +102,20 @@ fn _copy_bytes(dst: i64, src: i64, nbytes: i64) -> i64 {
         _z = _wr_u8(dst, i, _rd_u8(src, i))
     }
     return 0
+}
+
+fn _fast_copy(dst: i64, src: i64, nbytes: i64) -> i64 {
+    if nbytes <= 0 { return 0 }
+    mc = _ld(_sp(), 224)
+    if mc != 0 {
+        ap = _ap()
+        _z = _st(ap, 0, dst)
+        _z = _st(ap, 8, src)
+        _z = _st(ap, 16, nbytes)
+        _z = __ccall_arr(mc, ap, 3)
+        return 0
+    }
+    return _copy_bytes(dst, src, nbytes)
 }
 
 fn _cstr(s: []u8) -> i64 {
@@ -226,14 +241,27 @@ fn _find_host_mem_type(type_bits: i64) -> i64 {
     msl = _vk_memprops[0..560]
     mp = sys.slice_ptr(msl)
     cnt = _rd_u32(mp, 0)
-    # Require HOST_VISIBLE (0x2) | HOST_COHERENT (0x4) = 0x6
+    # Require HOST_VISIBLE (0x2) | HOST_COHERENT (0x4) = 0x6.
+    # Strongly prefer HOST_CACHED (0x8) + DEVICE_LOCAL (0x1) to avoid
+    # catastrophic CPU readback stalls on Write-Combining (WC) memory.
+    best_idx = -1
+    best_score = 0
     for i in 0..cnt {
         if ((type_bits >> i) & 1) != 0 {
             flags = _rd_u32(mp, 1 + i * 2)
-            if (flags & 6) == 6 { return i }
+            if (flags & 6) == 6 {
+                score = 1
+                if (flags & 9) == 9 { score = 4 }
+                else if (flags & 8) == 8 { score = 3 }
+                else if (flags & 1) == 1 { score = 2 }
+                if score > best_score {
+                    best_score = score
+                    best_idx = i
+                }
+            }
         }
     }
-    return -1
+    return best_idx
 }
 
 fn _create_pipeline(slot: i64, spv_ptr: i64, spv_bytes: i64) -> i64 {
@@ -508,6 +536,9 @@ fn init() -> i64 {
     mm_nb = spirv.emit_matmul_f32(spv_p)
     if _create_pipeline(7, spv_p, mm_nb) != 0 { return _init_fail() }
 
+    # Resolve glibc memcpy (already linked via --vulkan) for fast host<->GPU copies
+    _z = _st(_sp(), 224, __dl_sym(0, _cstr("memcpy")))
+    _z = _st(_sp(), 232, 1)
     _z = _st(_sp(), 0, 1)
     return 1
 }
@@ -560,15 +591,23 @@ fn _alloc_buf(nbytes: i64, out_buf_off: i64, out_mem_off: i64) -> i64 {
 
 # Persistent 3-slot device scratch buffer cache in _vk_st[128..200]:
 #   slot k (0=A, 1=B, 2=C): +0=buf, +8=mem, +16=cap_bytes.
+#   persistently mapped pointer in _vk_st[200 + k * 8].
 fn _ensure_scratch(slot: i64, nbytes: i64) -> i64 {
     sz = nbytes
     if sz < 4 { sz = 4 }
     sp = _sp()
+    dev = _ld(sp, 32)
     off = 128 + slot * 24
+    moff = 200 + slot * 8
     cur_b = _ld(sp, off)
     cur_m = _ld(sp, off + 8)
     cur_c = _ld(sp, off + 16)
-    if cur_b != 0 and cur_m != 0 and cur_c >= sz { return 0 }
+    cur_p = _ld(sp, moff)
+    if cur_b != 0 and cur_m != 0 and cur_p != 0 and cur_c >= sz { return 0 }
+    if cur_p != 0 and cur_m != 0 {
+        _z = _call2(_FN_UM, dev, cur_m)
+        _z = _st(sp, moff, 0)
+    }
     if cur_b != 0 or cur_m != 0 {
         _free_buf(cur_b, cur_m)
         _z = _st(sp, off, 0)
@@ -577,63 +616,68 @@ fn _ensure_scratch(slot: i64, nbytes: i64) -> i64 {
     }
     if _alloc_buf(sz, 0, 24) != 0 { return -1 }
     tp = _tp()
-    _z = _st(sp, off, _ld(tp + 512, 0))
-    _z = _st(sp, off + 8, _ld(tp + 512, 24))
+    op = _op()
+    nb = _ld(tp + 512, 0)
+    nm = _ld(tp + 512, 24)
+    if (_call6(_FN_MM, dev, nm, 0, sz, 0, op) & 0xFFFFFFFF) != 0 {
+        _free_buf(nb, nm)
+        return -1
+    }
+    _z = _st(sp, off, nb)
+    _z = _st(sp, off + 8, nm)
     _z = _st(sp, off + 16, sz)
+    _z = _st(sp, moff, _ld(op, 0))
+    _z = _st(sp, 232, 1)
     return 0
 }
 
-fn _upload(mem: i64, src_ptr: i64, nbytes: i64) -> i64 {
+fn _upload(slot: i64, src_ptr: i64, nbytes: i64) -> i64 {
     if src_ptr == 0 or nbytes <= 0 { return 0 }
-    dev = _ld(_sp(), 32)
-    op = _op()
-    if (_call6(_FN_MM, dev, mem, 0, nbytes, 0, op) & 0xFFFFFFFF) != 0 { return -1 }
-    mp = _ld(op, 0)
-    _copy_bytes(mp, src_ptr, nbytes)
-    _z = _call2(_FN_UM, dev, mem)
-    return 0
+    mp = _ld(_sp(), 200 + slot * 8)
+    if mp == 0 { return -1 }
+    return _fast_copy(mp, src_ptr, nbytes)
 }
 
-fn _download(mem: i64, dst_ptr: i64, nbytes: i64) -> i64 {
+fn _download(slot: i64, dst_ptr: i64, nbytes: i64) -> i64 {
     if dst_ptr == 0 or nbytes <= 0 { return 0 }
-    dev = _ld(_sp(), 32)
-    op = _op()
-    if (_call6(_FN_MM, dev, mem, 0, nbytes, 0, op) & 0xFFFFFFFF) != 0 { return -1 }
-    mp = _ld(op, 0)
-    _copy_bytes(dst_ptr, mp, nbytes)
-    _z = _call2(_FN_UM, dev, mem)
-    return 0
+    mp = _ld(_sp(), 200 + slot * 8)
+    if mp == 0 { return -1 }
+    return _fast_copy(dst_ptr, mp, nbytes)
 }
 
 fn _dispatch(pipe_slot: i64, bA: i64, bB: i64, bC: i64, szA: i64, szB: i64, szC: i64, pc_ptr: i64, pc_sz: i64, gx: i64, gy: i64) -> i64 {
-    dev = _ld(_sp(), 32)
-    dset = _ld(_sp(), 112)
-    playout = _ld(_sp(), 96)
-    cb = _ld(_sp(), 72)
-    fence = _ld(_sp(), 80)
-    q = _ld(_sp(), 40)
+    sp = _sp()
+    dev = _ld(sp, 32)
+    dset = _ld(sp, 112)
+    playout = _ld(sp, 96)
+    cb = _ld(sp, 72)
+    fence = _ld(sp, 80)
+    q = _ld(sp, 40)
     pipe = _ld(_pp(), pipe_slot * 8)
 
-    # Update descriptor set (3 storage buffers)
-    bisl = _vk_bufinfo[0..96]
-    bi = sys.slice_ptr(bisl)
-    _z = _st(bi, 0, bA);  _z = _st(bi, 8, 0);  _z = _st(bi, 16, szA)
-    _z = _st(bi, 24, bB); _z = _st(bi, 32, 0); _z = _st(bi, 40, szB)
-    _z = _st(bi, 48, bC); _z = _st(bi, 56, 0); _z = _st(bi, 64, szC)
+    # Update descriptor set only when scratch buffer handles changed (VK_WHOLE_SIZE = -1)
+    if _ld(sp, 232) != 0 {
+        bisl = _vk_bufinfo[0..96]
+        bi = sys.slice_ptr(bisl)
+        _z = _st(bi, 0, bA);  _z = _st(bi, 8, 0);  _z = _st(bi, 16, -1)
+        _z = _st(bi, 24, bB); _z = _st(bi, 32, 0); _z = _st(bi, 40, -1)
+        _z = _st(bi, 48, bC); _z = _st(bi, 56, 0); _z = _st(bi, 64, -1)
 
-    wsl = _vk_writes[0..256]
-    wr = sys.slice_ptr(wsl)
-    _zero_bytes(wr, 192)
-    for k in 0..3 {
-        off = k * 64
-        _z = _wr_u32(wr + off, 0, 35) # WRITE_DESCRIPTOR_SET
-        _z = _st(wr + off, 16, dset)
-        _z = _wr_u32(wr + off, 6, k)  # dstBinding at 24
-        _z = _wr_u32(wr + off, 8, 1)  # descriptorCount at 32
-        _z = _wr_u32(wr + off, 9, 7)  # STORAGE_BUFFER at 36
-        _z = _st(wr + off, 48, bi + k * 24)
+        wsl = _vk_writes[0..256]
+        wr = sys.slice_ptr(wsl)
+        _zero_bytes(wr, 192)
+        for k in 0..3 {
+            off = k * 64
+            _z = _wr_u32(wr + off, 0, 35) # WRITE_DESCRIPTOR_SET
+            _z = _st(wr + off, 16, dset)
+            _z = _wr_u32(wr + off, 6, k)  # dstBinding at 24
+            _z = _wr_u32(wr + off, 8, 1)  # descriptorCount at 32
+            _z = _wr_u32(wr + off, 9, 7)  # STORAGE_BUFFER at 36
+            _z = _st(wr + off, 48, bi + k * 24)
+        }
+        _z = _call5(_FN_UDS, dev, 3, wr, 0, 0)
+        _z = _st(sp, 232, 0)
     }
-    _z = _call5(_FN_UDS, dev, 3, wr, 0, 0)
 
     # Record & submit command buffer
     tp = _tp()
@@ -700,13 +744,13 @@ fn ewise_f32(op: i64, a_ptr: i64, b_ptr: i64, out_ptr: i64, n: i64, alpha: f64) 
     if _ensure_scratch(0, nb) != 0 { return -1 }
     if _ensure_scratch(1, nb) != 0 { return -1 }
     if _ensure_scratch(2, nb) != 0 { return -1 }
-    bA = _ld(sp, 128); mA = _ld(sp, 136)
-    bB = _ld(sp, 152); mB = _ld(sp, 160)
-    bC = _ld(sp, 176); mC = _ld(sp, 184)
+    bA = _ld(sp, 128)
+    bB = _ld(sp, 152)
+    bC = _ld(sp, 176)
 
-    if _upload(mA, a_ptr, nb) != 0 { return -1 }
+    if _upload(0, a_ptr, nb) != 0 { return -1 }
     if b_ptr != 0 and op >= 0 and op <= 3 {
-        if _upload(mB, b_ptr, nb) != 0 { return -1 }
+        if _upload(1, b_ptr, nb) != 0 { return -1 }
     }
 
     # Push constants {u32 n, f32 alpha} (at tp+600)
@@ -714,7 +758,7 @@ fn ewise_f32(op: i64, a_ptr: i64, b_ptr: i64, out_ptr: i64, n: i64, alpha: f64) 
     _z = __f32_set_at(tp + 600, 1, f64_bits(alpha))
     gx = (n + 63) / 64
     rc = _dispatch(op, bA, bB, bC, nb, nb, nb, tp + 600, 8, gx, 1)
-    if rc == 0 and _download(mC, out_ptr, nb) != 0 { return -1 }
+    if rc == 0 and _download(2, out_ptr, nb) != 0 { return -1 }
     return rc
 }
 
@@ -737,20 +781,20 @@ fn matmul_f32(a_ptr: i64, b_ptr: i64, out_ptr: i64, m: i64, n: i64, k: i64) -> i
     if _ensure_scratch(0, szA) != 0 { return -1 }
     if _ensure_scratch(1, szB) != 0 { return -1 }
     if _ensure_scratch(2, szC) != 0 { return -1 }
-    bA = _ld(sp, 128); mA = _ld(sp, 136)
-    bB = _ld(sp, 152); mB = _ld(sp, 160)
-    bC = _ld(sp, 176); mC = _ld(sp, 184)
+    bA = _ld(sp, 128)
+    bB = _ld(sp, 152)
+    bC = _ld(sp, 176)
 
-    if _upload(mA, a_ptr, szA) != 0 { return -1 }
-    if _upload(mB, b_ptr, szB) != 0 { return -1 }
+    if _upload(0, a_ptr, szA) != 0 { return -1 }
+    if _upload(1, b_ptr, szB) != 0 { return -1 }
 
     _z = _wr_u32(tp + 600, 0, m)
     _z = _wr_u32(tp + 600, 1, n)
     _z = _wr_u32(tp + 600, 2, k)
-    gx = (n + 15) / 16
-    gy = (m + 15) / 16
+    gx = (n + 63) / 64
+    gy = (m + 63) / 64
     rc = _dispatch(7, bA, bB, bC, szA, szB, szC, tp + 600, 12, gx, gy)
-    if rc == 0 and _download(mC, out_ptr, szC) != 0 { return -1 }
+    if rc == 0 and _download(2, out_ptr, szC) != 0 { return -1 }
     return rc
 }
 
@@ -760,12 +804,16 @@ fn _teardown_handles() {
     if dev != 0 {
         for s in 0..3 {
             off = 128 + s * 24
+            moff = 200 + s * 8
             sb = _ld(sp, off)
             sm = _ld(sp, off + 8)
+            mp = _ld(sp, moff)
+            if mp != 0 and sm != 0 { _z = _call2(_FN_UM, dev, sm) }
             if sb != 0 or sm != 0 { _free_buf(sb, sm) }
             _z = _st(sp, off, 0)
             _z = _st(sp, off + 8, 0)
             _z = _st(sp, off + 16, 0)
+            _z = _st(sp, moff, 0)
         }
         for i in 0..8 {
             p = _ld(_pp(), i * 8)

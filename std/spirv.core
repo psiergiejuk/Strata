@@ -38,6 +38,20 @@ const _SC_STORAGE = 12
 
 # Emitter state: [0]=dst_ptr, [8]=word_pos, [16]=next_id (not re-entrant)
 buf _spv_st[24]
+# Scratch table for register-tiled matmul SPIR-V IDs (48 x 8 = 384 bytes)
+#   0..127:   v_c[0..15] accumulator var IDs
+#   128..159: as_r[0..3] shared-A row base IDs
+#   160..191: bs_c[0..3] shared-B col offset IDs
+#   192..223: a_v[0..3]  loaded A f32 IDs
+#   224..255: b_v[0..3]  loaded B f32 IDs
+#   256..287: rc_off[0..3] u32 const IDs (0, 16, 32, 48)
+#   288..319: as_off[0..3] u32 const IDs (0, 256, 512, 768)
+buf _spv_mm[384]
+
+fn _spv_mmp() -> i64 {
+    sl = _spv_mm[0..384]
+    return sys.slice_ptr(sl)
+}
 
 fn _spv_state() -> i64 {
     sl = _spv_st[0..24]
@@ -467,6 +481,8 @@ fn emit_ui_sdf_frag(dst_ptr: i64) -> i64 {
 # LocalSize(16, 16, 1), bindings 0/1/2 = A/B/C, push = {u32 M, u32 N, u32 K}
 fn emit_matmul_f32(dst_ptr: i64) -> i64 {
     _begin(dst_ptr)
+    mmp = _spv_mmp()
+    id_ext = _id()
     id_main = _id()
     id_void = _id(); id_fnty = _id(); id_bool = _id()
     id_u32 = _id(); id_f32 = _id(); id_v3u = _id()
@@ -477,22 +493,35 @@ fn emit_matmul_f32(dst_ptr: i64) -> i64 {
     id_p_pc = _id(); id_p_pc_u = _id()
     id_p_wg = _id(); id_p_wg_f = _id()
     id_p_fn_u = _id(); id_p_fn_f = _id()
-    id_gid = _id(); id_lid = _id()
+    id_wgid = _id(); id_lid = _id()
     id_bA = _id(); id_bB = _id(); id_bC = _id(); id_pc = _id()
     id_As = _id(); id_Bs = _id()
-    id_c0u = _id(); id_c1u = _id(); id_c2u = _id(); id_c15u = _id(); id_c16u = _id(); id_c256u = _id()
+    id_c0u = _id(); id_c1u = _id(); id_c2u = _id(); id_c15u = _id()
+    id_c16u = _id(); id_c32u = _id(); id_c48u = _id(); id_c64u = _id()
+    id_c256u = _id(); id_c512u = _id(); id_c768u = _id(); id_c1024u = _id()
     id_c0f = _id()
     id_sc_wg = _id(); id_sem_ar = _id()
 
+    # Save offset constant IDs for loops
+    _z = __mem_st64(mmp + 256, id_c0u)
+    _z = __mem_st64(mmp + 264, id_c16u)
+    _z = __mem_st64(mmp + 272, id_c32u)
+    _z = __mem_st64(mmp + 280, id_c48u)
+    _z = __mem_st64(mmp + 288, id_c0u)
+    _z = __mem_st64(mmp + 296, id_c256u)
+    _z = __mem_st64(mmp + 304, id_c512u)
+    _z = __mem_st64(mmp + 312, id_c768u)
+
     _op(2, 17); _w(1) # OpCapability Shader
+    _op(6, 11); _w(id_ext); _w(0x4C534C47); _w(0x6474732E); _w(0x3035342E); _w(0) # "GLSL.std.450\0"
     _op(3, 14); _w(0); _w(1) # Logical GLSL450
-    _op(7, 15); _w(5); _w(id_main); _w(0x6E69616D); _w(0); _w(id_gid); _w(id_lid)
-    _op(6, 16); _w(id_main); _w(17); _w(16); _w(16); _w(1) # LocalSize 16,16,1
+    _op(7, 15); _w(5); _w(id_main); _w(0x6E69616D); _w(0); _w(id_wgid); _w(id_lid)
+    _op(6, 16); _w(id_main); _w(17); _w(16); _w(16); _w(1) # LocalSize 16,16,1 (64x64 tile, 4x4/thread)
 
     # Decorations
-    _op(4, 71); _w(id_gid); _w(11); _w(28) # GlobalInvocationId
-    _op(4, 71); _w(id_lid); _w(11); _w(27) # LocalInvocationId
-    _op(4, 71); _w(id_rta); _w(6); _w(4)   # ArrayStride 4
+    _op(4, 71); _w(id_wgid); _w(11); _w(26) # BuiltIn WorkgroupId
+    _op(4, 71); _w(id_lid); _w(11); _w(27)  # BuiltIn LocalInvocationId
+    _op(4, 71); _w(id_rta); _w(6); _w(4)    # ArrayStride 4
     _op(3, 71); _w(id_bufs); _w(2)
     _op(5, 72); _w(id_bufs); _w(0); _w(35); _w(0)
     _op(3, 71); _w(id_push); _w(2)
@@ -520,12 +549,18 @@ fn emit_matmul_f32(dst_ptr: i64) -> i64 {
     _op(4, 43); _w(id_u32); _w(id_c2u); _w(2)
     _op(4, 43); _w(id_u32); _w(id_c15u); _w(15)
     _op(4, 43); _w(id_u32); _w(id_c16u); _w(16)
+    _op(4, 43); _w(id_u32); _w(id_c32u); _w(32)
+    _op(4, 43); _w(id_u32); _w(id_c48u); _w(48)
+    _op(4, 43); _w(id_u32); _w(id_c64u); _w(64)
     _op(4, 43); _w(id_u32); _w(id_c256u); _w(256)
+    _op(4, 43); _w(id_u32); _w(id_c512u); _w(512)
+    _op(4, 43); _w(id_u32); _w(id_c768u); _w(768)
+    _op(4, 43); _w(id_u32); _w(id_c1024u); _w(1024)
     _op(4, 43); _w(id_f32); _w(id_c0f); _w(0)
     _op(4, 43); _w(id_u32); _w(id_sc_wg); _w(2)
     _op(4, 43); _w(id_u32); _w(id_sem_ar); _w(264) # AcquireRelease (0x8) | WorkgroupMemory (0x100)
 
-    _op(4, 28); _w(id_sharr); _w(id_f32); _w(id_c256u) # float[256]
+    _op(4, 28); _w(id_sharr); _w(id_f32); _w(id_c1024u) # float[1024] = 4 KB
 
     _op(4, 32); _w(id_p_in_v3); _w(_SC_INPUT); _w(id_v3u)
     _op(4, 32); _w(id_p_in_u); _w(_SC_INPUT); _w(id_u32)
@@ -539,7 +574,7 @@ fn emit_matmul_f32(dst_ptr: i64) -> i64 {
     _op(4, 32); _w(id_p_fn_f); _w(_SC_FUNCTION); _w(id_f32)
 
     # Module vars
-    _op(4, 59); _w(id_p_in_v3); _w(id_gid); _w(_SC_INPUT)
+    _op(4, 59); _w(id_p_in_v3); _w(id_wgid); _w(_SC_INPUT)
     _op(4, 59); _w(id_p_in_v3); _w(id_lid); _w(_SC_INPUT)
     _op(4, 59); _w(id_p_sb); _w(id_bA); _w(_SC_STORAGE)
     _op(4, 59); _w(id_p_sb); _w(id_bB); _w(_SC_STORAGE)
@@ -550,42 +585,59 @@ fn emit_matmul_f32(dst_ptr: i64) -> i64 {
 
     lbl_entry = _id()
     lbl_t_hdr = _id(); lbl_t_body = _id(); lbl_t_cont = _id(); lbl_t_end = _id()
-    lbl_a_in = _id(); lbl_a_out = _id(); lbl_a_m = _id()
-    lbl_b_in = _id(); lbl_b_out = _id(); lbl_b_m = _id()
     lbl_k_hdr = _id(); lbl_k_body = _id(); lbl_k_cont = _id(); lbl_k_end = _id()
-    lbl_st_in = _id(); lbl_st_end = _id()
 
     _op(5, 54); _w(id_void); _w(id_main); _w(0); _w(id_fnty)
     _op(2, 248); _w(lbl_entry)
 
-    # Function variables (must be declared in entry block!)
-    v_acc = _id(); v_t = _id(); v_k = _id()
-    _op(4, 59); _w(id_p_fn_f); _w(v_acc); _w(_SC_FUNCTION)
+    # Function variables (16 accumulators + t + k + p) — all declared in entry block!
+    for i in 0..16 {
+        vc = _id()
+        _z = __mem_st64(mmp + i * 8, vc)
+        _op(4, 59); _w(id_p_fn_f); _w(vc); _w(_SC_FUNCTION)
+    }
+    v_t = _id(); v_k = _id(); v_p = _id()
     _op(4, 59); _w(id_p_fn_u); _w(v_t); _w(_SC_FUNCTION)
     _op(4, 59); _w(id_p_fn_u); _w(v_k); _w(_SC_FUNCTION)
-    _op(3, 62); _w(v_acc); _w(id_c0f)
+    _op(4, 59); _w(id_p_fn_u); _w(v_p); _w(_SC_FUNCTION)
+    for i in 0..16 {
+        _op(3, 62); _w(__mem_ld64(mmp + i * 8)); _w(id_c0f)
+    }
     _op(3, 62); _w(v_t); _w(id_c0u)
 
-    # col = gid.x, row = gid.y, tx = lid.x, ty = lid.y
-    p_gx = _id(); col = _id(); p_gy = _id(); row = _id()
+    # wg_x, wg_y, tx, ty, M, N, K
+    p_wx = _id(); wg_x = _id(); p_wy = _id(); wg_y = _id()
     p_lx = _id(); tx = _id(); p_ly = _id(); ty = _id()
     p_M = _id(); m_val = _id(); p_N = _id(); n_val = _id(); p_K = _id(); k_val = _id()
-    k15 = _id(); n_tiles = _id(); sh_idx = _id(); ty16 = _id()
-    _op(5, 65); _w(id_p_in_u); _w(p_gx); _w(id_gid); _w(id_c0u)
-    _op(4, 61); _w(id_u32); _w(col); _w(p_gx)
-    _op(5, 65); _w(id_p_in_u); _w(p_gy); _w(id_gid); _w(id_c1u)
-    _op(4, 61); _w(id_u32); _w(row); _w(p_gy)
-    _op(5, 65); _w(id_p_in_u); _w(p_lx); _w(id_lid); _w(id_c0u)
-    _op(4, 61); _w(id_u32); _w(tx); _w(p_lx)
-    _op(5, 65); _w(id_p_in_u); _w(p_ly); _w(id_lid); _w(id_c1u)
-    _op(4, 61); _w(id_u32); _w(ty); _w(p_ly)
+    _op(5, 65); _w(id_p_in_u); _w(p_wx); _w(id_wgid); _w(id_c0u); _op(4, 61); _w(id_u32); _w(wg_x); _w(p_wx)
+    _op(5, 65); _w(id_p_in_u); _w(p_wy); _w(id_wgid); _w(id_c1u); _op(4, 61); _w(id_u32); _w(wg_y); _w(p_wy)
+    _op(5, 65); _w(id_p_in_u); _w(p_lx); _w(id_lid); _w(id_c0u); _op(4, 61); _w(id_u32); _w(tx); _w(p_lx)
+    _op(5, 65); _w(id_p_in_u); _w(p_ly); _w(id_lid); _w(id_c1u); _op(4, 61); _w(id_u32); _w(ty); _w(p_ly)
     _op(5, 65); _w(id_p_pc_u); _w(p_M); _w(id_pc); _w(id_c0u); _op(4, 61); _w(id_u32); _w(m_val); _w(p_M)
     _op(5, 65); _w(id_p_pc_u); _w(p_N); _w(id_pc); _w(id_c1u); _op(4, 61); _w(id_u32); _w(n_val); _w(p_N)
     _op(5, 65); _w(id_p_pc_u); _w(p_K); _w(id_pc); _w(id_c2u); _op(4, 61); _w(id_u32); _w(k_val); _w(p_K)
+
+    k15 = _id(); n_tiles = _id(); wg_row = _id(); wg_col = _id()
+    base_row = _id(); base_col = _id(); ty16 = _id(); ty64 = _id(); ty16_tx = _id(); ty64_tx = _id()
     _op(5, 128); _w(id_u32); _w(k15); _w(k_val); _w(id_c15u)
     _op(5, 134); _w(id_u32); _w(n_tiles); _w(k15); _w(id_c16u) # (K+15)/16
+    _op(5, 132); _w(id_u32); _w(wg_row); _w(wg_y); _w(id_c64u)
+    _op(5, 132); _w(id_u32); _w(wg_col); _w(wg_x); _w(id_c64u)
+    _op(5, 128); _w(id_u32); _w(base_row); _w(wg_row); _w(ty)
+    _op(5, 128); _w(id_u32); _w(base_col); _w(wg_col); _w(tx)
     _op(5, 132); _w(id_u32); _w(ty16); _w(ty); _w(id_c16u)
-    _op(5, 128); _w(id_u32); _w(sh_idx); _w(ty16); _w(tx)
+    _op(5, 132); _w(id_u32); _w(ty64); _w(ty); _w(id_c64u)
+    _op(5, 128); _w(id_u32); _w(ty16_tx); _w(ty16); _w(tx)
+    _op(5, 128); _w(id_u32); _w(ty64_tx); _w(ty64); _w(tx)
+
+    # Precompute 4 shared-A row bases (ty*16 + r*256) and 4 shared-B col offsets (tx + c*16)
+    for i in 0..4 {
+        ar = _id(); bc = _id()
+        _op(5, 128); _w(id_u32); _w(ar); _w(ty16); _w(__mem_ld64(mmp + 288 + i * 8))
+        _op(5, 128); _w(id_u32); _w(bc); _w(tx); _w(__mem_ld64(mmp + 256 + i * 8))
+        _z = __mem_st64(mmp + 128 + i * 8, ar)
+        _z = __mem_st64(mmp + 160 + i * 8, bc)
+    }
     _op(2, 249); _w(lbl_t_hdr)
 
     # for (t = 0; t < n_tiles; t++)
@@ -597,62 +649,89 @@ fn emit_matmul_f32(dst_ptr: i64) -> i64 {
     _op(4, 250); _w(t_cond); _w(lbl_t_body); _w(lbl_t_end)
 
     _op(2, 248); _w(lbl_t_body)
-    t16 = _id(); ak = _id(); br = _id()
+    t16 = _id(); a_col = _id(); b_row = _id(); ak_ok = _id(); br_ok = _id(); br_n = _id()
     _op(5, 132); _w(id_u32); _w(t16); _w(t_val); _w(id_c16u)
-    _op(5, 128); _w(id_u32); _w(ak); _w(t16); _w(tx) # a_col = t*16 + tx
-    _op(5, 128); _w(id_u32); _w(br); _w(t16); _w(ty) # b_row = t*16 + ty
+    _op(5, 128); _w(id_u32); _w(a_col); _w(t16); _w(tx)
+    _op(5, 128); _w(id_u32); _w(b_row); _w(t16); _w(ty)
+    _op(5, 176); _w(id_bool); _w(ak_ok); _w(a_col); _w(k_val)
+    _op(5, 176); _w(id_bool); _w(br_ok); _w(b_row); _w(k_val)
+    _op(5, 132); _w(id_u32); _w(br_n); _w(b_row); _w(n_val)
 
-    # Load As[sh_idx] = (row < M && ak < K) ? A[row*K + ak] : 0
-    rm = _id(); akk = _id(); a_ok = _id(); p_as = _id()
-    _op(5, 176); _w(id_bool); _w(rm); _w(row); _w(m_val)
-    _op(5, 176); _w(id_bool); _w(akk); _w(ak); _w(k_val)
-    _op(5, 167); _w(id_bool); _w(a_ok); _w(rm); _w(akk) # OpLogicalAnd
-    _op(5, 65); _w(id_p_wg_f); _w(p_as); _w(id_As); _w(sh_idx)
-    _op(3, 247); _w(lbl_a_m); _w(0)
-    _op(4, 250); _w(a_ok); _w(lbl_a_in); _w(lbl_a_out)
+    # Cooperative load loop (p = 0..3): loads 4 elements of As[64x16] and 4 of Bs[16x64]
+    lbl_p_hdr = _id(); lbl_p_body = _id(); lbl_p_cont = _id(); lbl_p_end = _id()
+    _op(3, 62); _w(v_p); _w(id_c0u)
+    _op(2, 249); _w(lbl_p_hdr)
 
-    _op(2, 248); _w(lbl_a_in)
+    _op(2, 248); _w(lbl_p_hdr)
+    pv = _id(); p_cond = _id()
+    _op(4, 61); _w(id_u32); _w(pv); _w(v_p)
+    _op(5, 176); _w(id_bool); _w(p_cond); _w(pv); _w(id_c64u) # p steps by 16: 0, 16, 32, 48
+    _op(4, 246); _w(lbl_p_end); _w(lbl_p_cont); _w(0)
+    _op(4, 250); _w(p_cond); _w(lbl_p_body); _w(lbl_p_end)
+
+    _op(2, 248); _w(lbl_p_body)
+    p256 = _id(); gr = _id(); rm = _id(); a_ok = _id(); as_i = _id(); p_as = _id()
+    la_in = _id(); la_out = _id(); la_m = _id()
+    _op(5, 132); _w(id_u32); _w(p256); _w(pv); _w(id_c16u) # pv*16 = 0, 256, 512, 768
+    _op(5, 128); _w(id_u32); _w(gr); _w(base_row); _w(pv)
+    _op(5, 176); _w(id_bool); _w(rm); _w(gr); _w(m_val)
+    _op(5, 167); _w(id_bool); _w(a_ok); _w(rm); _w(ak_ok)
+    _op(5, 128); _w(id_u32); _w(as_i); _w(ty16_tx); _w(p256)
+    _op(5, 65); _w(id_p_wg_f); _w(p_as); _w(id_As); _w(as_i)
+    _op(3, 247); _w(la_m); _w(0)
+    _op(4, 250); _w(a_ok); _w(la_in); _w(la_out)
+
+    _op(2, 248); _w(la_in)
     rk = _id(); ai = _id(); pa = _id(); av = _id()
-    _op(5, 132); _w(id_u32); _w(rk); _w(row); _w(k_val)
-    _op(5, 128); _w(id_u32); _w(ai); _w(rk); _w(ak)
+    _op(5, 132); _w(id_u32); _w(rk); _w(gr); _w(k_val)
+    _op(5, 128); _w(id_u32); _w(ai); _w(rk); _w(a_col)
     _op(6, 65); _w(id_p_sb_f); _w(pa); _w(id_bA); _w(id_c0u); _w(ai)
     _op(4, 61); _w(id_f32); _w(av); _w(pa)
     _op(3, 62); _w(p_as); _w(av)
-    _op(2, 249); _w(lbl_a_m)
+    _op(2, 249); _w(la_m)
 
-    _op(2, 248); _w(lbl_a_out)
+    _op(2, 248); _w(la_out)
     _op(3, 62); _w(p_as); _w(id_c0f)
-    _op(2, 249); _w(lbl_a_m)
+    _op(2, 249); _w(la_m)
 
-    _op(2, 248); _w(lbl_a_m)
-    # Load Bs[sh_idx] = (br < K && col < N) ? B[br*N + col] : 0
-    brk = _id(); cn = _id(); b_ok = _id(); p_bs = _id()
-    _op(5, 176); _w(id_bool); _w(brk); _w(br); _w(k_val)
-    _op(5, 176); _w(id_bool); _w(cn); _w(col); _w(n_val)
-    _op(5, 167); _w(id_bool); _w(b_ok); _w(brk); _w(cn)
-    _op(5, 65); _w(id_p_wg_f); _w(p_bs); _w(id_Bs); _w(sh_idx)
-    _op(3, 247); _w(lbl_b_m); _w(0)
-    _op(4, 250); _w(b_ok); _w(lbl_b_in); _w(lbl_b_out)
+    _op(2, 248); _w(la_m)
+    gc = _id(); cn = _id(); b_ok = _id(); bs_i = _id(); p_bs = _id()
+    lb_in = _id(); lb_out = _id(); lb_m = _id()
+    _op(5, 128); _w(id_u32); _w(gc); _w(base_col); _w(pv)
+    _op(5, 176); _w(id_bool); _w(cn); _w(gc); _w(n_val)
+    _op(5, 167); _w(id_bool); _w(b_ok); _w(br_ok); _w(cn)
+    _op(5, 128); _w(id_u32); _w(bs_i); _w(ty64_tx); _w(pv)
+    _op(5, 65); _w(id_p_wg_f); _w(p_bs); _w(id_Bs); _w(bs_i)
+    _op(3, 247); _w(lb_m); _w(0)
+    _op(4, 250); _w(b_ok); _w(lb_in); _w(lb_out)
 
-    _op(2, 248); _w(lbl_b_in)
-    bn = _id(); bi = _id(); pb = _id(); bv = _id()
-    _op(5, 132); _w(id_u32); _w(bn); _w(br); _w(n_val)
-    _op(5, 128); _w(id_u32); _w(bi); _w(bn); _w(col)
+    _op(2, 248); _w(lb_in)
+    bi = _id(); pb = _id(); bv = _id()
+    _op(5, 128); _w(id_u32); _w(bi); _w(br_n); _w(gc)
     _op(6, 65); _w(id_p_sb_f); _w(pb); _w(id_bB); _w(id_c0u); _w(bi)
     _op(4, 61); _w(id_f32); _w(bv); _w(pb)
     _op(3, 62); _w(p_bs); _w(bv)
-    _op(2, 249); _w(lbl_b_m)
+    _op(2, 249); _w(lb_m)
 
-    _op(2, 248); _w(lbl_b_out)
+    _op(2, 248); _w(lb_out)
     _op(3, 62); _w(p_bs); _w(id_c0f)
-    _op(2, 249); _w(lbl_b_m)
+    _op(2, 249); _w(lb_m)
 
-    _op(2, 248); _w(lbl_b_m)
+    _op(2, 248); _w(lb_m)
+    _op(2, 249); _w(lbl_p_cont)
+
+    _op(2, 248); _w(lbl_p_cont)
+    pn = _id()
+    _op(5, 128); _w(id_u32); _w(pn); _w(pv); _w(id_c16u)
+    _op(3, 62); _w(v_p); _w(pn)
+    _op(2, 249); _w(lbl_p_hdr)
+
+    _op(2, 248); _w(lbl_p_end)
     _op(4, 224); _w(id_sc_wg); _w(id_sc_wg); _w(id_sem_ar) # barrier()
     _op(3, 62); _w(v_k); _w(id_c0u)
     _op(2, 249); _w(lbl_k_hdr)
 
-    # for (k = 0; k < 16; k++) acc += As[ty*16+k] * Bs[k*16+tx]
+    # for (k = 0; k < 16; k++): 4+4 SLM loads -> 16 FMAs (2.0 FMA/load)
     _op(2, 248); _w(lbl_k_hdr)
     kv = _id(); kc = _id()
     _op(4, 61); _w(id_u32); _w(kv); _w(v_k)
@@ -661,17 +740,34 @@ fn emit_matmul_f32(dst_ptr: i64) -> i64 {
     _op(4, 250); _w(kc); _w(lbl_k_body); _w(lbl_k_end)
 
     _op(2, 248); _w(lbl_k_body)
-    ai_s = _id(); k16 = _id(); bi_s = _id()
-    pas2 = _id(); vas2 = _id(); pbs2 = _id(); vbs2 = _id(); prod = _id(); ac = _id(); nac = _id()
-    _op(5, 128); _w(id_u32); _w(ai_s); _w(ty16); _w(kv)
-    _op(5, 132); _w(id_u32); _w(k16); _w(kv); _w(id_c16u)
-    _op(5, 128); _w(id_u32); _w(bi_s); _w(k16); _w(tx)
-    _op(5, 65); _w(id_p_wg_f); _w(pas2); _w(id_As); _w(ai_s); _op(4, 61); _w(id_f32); _w(vas2); _w(pas2)
-    _op(5, 65); _w(id_p_wg_f); _w(pbs2); _w(id_Bs); _w(bi_s); _op(4, 61); _w(id_f32); _w(vbs2); _w(pbs2)
-    _op(5, 133); _w(id_f32); _w(prod); _w(vas2); _w(vbs2)
-    _op(4, 61); _w(id_f32); _w(ac); _w(v_acc)
-    _op(5, 129); _w(id_f32); _w(nac); _w(ac); _w(prod)
-    _op(3, 62); _w(v_acc); _w(nac)
+    k64 = _id()
+    _op(5, 132); _w(id_u32); _w(k64); _w(kv); _w(id_c64u)
+    for r in 0..4 {
+        ai_s = _id(); pas = _id(); vas = _id()
+        _op(5, 128); _w(id_u32); _w(ai_s); _w(__mem_ld64(mmp + 128 + r * 8)); _w(kv)
+        _op(5, 65); _w(id_p_wg_f); _w(pas); _w(id_As); _w(ai_s)
+        _op(4, 61); _w(id_f32); _w(vas); _w(pas)
+        _z = __mem_st64(mmp + 192 + r * 8, vas)
+    }
+    for c in 0..4 {
+        bi_s = _id(); pbs = _id(); vbs = _id()
+        _op(5, 128); _w(id_u32); _w(bi_s); _w(k64); _w(__mem_ld64(mmp + 160 + c * 8))
+        _op(5, 65); _w(id_p_wg_f); _w(pbs); _w(id_Bs); _w(bi_s)
+        _op(4, 61); _w(id_f32); _w(vbs); _w(pbs)
+        _z = __mem_st64(mmp + 224 + c * 8, vbs)
+    }
+    for r in 0..4 {
+        av = __mem_ld64(mmp + 192 + r * 8)
+        for c in 0..4 {
+            bv = __mem_ld64(mmp + 224 + c * 8)
+            vc = __mem_ld64(mmp + (r * 4 + c) * 8)
+            ac = _id(); nac = _id()
+            _op(4, 61); _w(id_f32); _w(ac); _w(vc)
+            # GLSL.std.450 Fma = 50: av * bv + ac
+            _op(8, 12); _w(id_f32); _w(nac); _w(id_ext); _w(50); _w(av); _w(bv); _w(ac)
+            _op(3, 62); _w(vc); _w(nac)
+        }
+    }
     _op(2, 249); _w(lbl_k_cont)
 
     _op(2, 248); _w(lbl_k_cont)
@@ -690,24 +786,39 @@ fn emit_matmul_f32(dst_ptr: i64) -> i64 {
     _op(3, 62); _w(v_t); _w(tn)
     _op(2, 249); _w(lbl_t_hdr)
 
+    # Store 4x4 register tile to C (coalesced along tx)
     _op(2, 248); _w(lbl_t_end)
-    rm2 = _id(); cn2 = _id(); st_ok = _id()
-    _op(5, 176); _w(id_bool); _w(rm2); _w(row); _w(m_val)
-    _op(5, 176); _w(id_bool); _w(cn2); _w(col); _w(n_val)
-    _op(5, 167); _w(id_bool); _w(st_ok); _w(rm2); _w(cn2)
-    _op(3, 247); _w(lbl_st_end); _w(0)
-    _op(4, 250); _w(st_ok); _w(lbl_st_in); _w(lbl_st_end)
+    for r in 0..4 {
+        gr = _id(); rm = _id(); l_rin = _id(); l_rend = _id()
+        _op(5, 128); _w(id_u32); _w(gr); _w(base_row); _w(__mem_ld64(mmp + 256 + r * 8))
+        _op(5, 176); _w(id_bool); _w(rm); _w(gr); _w(m_val)
+        _op(3, 247); _w(l_rend); _w(0)
+        _op(4, 250); _w(rm); _w(l_rin); _w(l_rend)
 
-    _op(2, 248); _w(lbl_st_in)
-    rn = _id(); ci = _id(); pc = _id(); fac = _id()
-    _op(5, 132); _w(id_u32); _w(rn); _w(row); _w(n_val)
-    _op(5, 128); _w(id_u32); _w(ci); _w(rn); _w(col)
-    _op(6, 65); _w(id_p_sb_f); _w(pc); _w(id_bC); _w(id_c0u); _w(ci)
-    _op(4, 61); _w(id_f32); _w(fac); _w(v_acc)
-    _op(3, 62); _w(pc); _w(fac)
-    _op(2, 249); _w(lbl_st_end)
+        _op(2, 248); _w(l_rin)
+        rn = _id()
+        _op(5, 132); _w(id_u32); _w(rn); _w(gr); _w(n_val)
+        for c in 0..4 {
+            gc = _id(); cn = _id(); l_cin = _id(); l_cend = _id()
+            _op(5, 128); _w(id_u32); _w(gc); _w(base_col); _w(__mem_ld64(mmp + 256 + c * 8))
+            _op(5, 176); _w(id_bool); _w(cn); _w(gc); _w(n_val)
+            _op(3, 247); _w(l_cend); _w(0)
+            _op(4, 250); _w(cn); _w(l_cin); _w(l_cend)
 
-    _op(2, 248); _w(lbl_st_end)
+            _op(2, 248); _w(l_cin)
+            ci = _id(); pc = _id(); fac = _id()
+            _op(5, 128); _w(id_u32); _w(ci); _w(rn); _w(gc)
+            _op(6, 65); _w(id_p_sb_f); _w(pc); _w(id_bC); _w(id_c0u); _w(ci)
+            _op(4, 61); _w(id_f32); _w(fac); _w(__mem_ld64(mmp + (r * 4 + c) * 8))
+            _op(3, 62); _w(pc); _w(fac)
+            _op(2, 249); _w(l_cend)
+
+            _op(2, 248); _w(l_cend)
+        }
+        _op(2, 249); _w(l_rend)
+        _op(2, 248); _w(l_rend)
+    }
+
     _op(1, 253)
     _op(1, 56)
     return _finish()

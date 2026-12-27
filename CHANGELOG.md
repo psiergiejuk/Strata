@@ -1,5 +1,51 @@
 # Changelog
 
+## v0.9.99 (nieopublikowane) — brak cichej akceptacji, diagnostyka pierwszego kontaktu, uczciwy `hardened`
+
+### 1. Nieznane adnotacje są odrzucane (`E1006`)
+
+`parse_stmt` zjadał każdą adnotację, której nie rozpoznawał. Literówka `@no_aloc` albo wymyślone
+`@cokolwiek` kompilowały się tak, jakby kontrakt został zapisany — bez diagnostyki i bez efektu.
+Teraz: `error: unknown annotation '@x' is rejected [E1006]` + hint z listą wspieranych adnotacji.
+
+### 2. `fn main` bez wywołania ostrzega (`W1001`)
+
+STRATA nie ma ukrytego punktu wejścia — kod na najwyższym poziomie to program. Plik zawierający
+wyłącznie `fn main` wykonywał zero instrukcji i kończył się `exit 0`. Teraz kompilator skanuje tokeny
+i wypisuje `warning: fn 'main' is declared but never called … [W1001]`.
+
+### 3. `assert expr` → konkretny komunikat
+
+Forma bez nawiasów była parsowana przez połknięcie następnego tokenu, co dawało
+`expected ')', got ','` ze wskazaniem przecinka w **innym, poprawnym** wywołaniu i błędny hint
+`unclosed '('`. Teraz: `E1001 assert requires parentheses: write assert(expr)`.
+
+### 4. `strata <komenda> --help`
+
+32 komendy i dziesiątki flag nie miały pomocy na miejscu: `strata build --help` kończyło się
+`error: unknown command or missing source file`. Teraz każda komenda wypisuje swoją składnię
+(+ `-h`), a nieznana komenda spada na pełną listę.
+
+### 5. `--profile hardened` naprawdę utwardza
+
+Profil `hardened` ustawiał `-g` **i** obfuskację stringów — czyli dokładał symbole debugowania,
+a nie odejmował powierzchni ataku. Teraz: `--protect` + `--emit-seccomp`, bez debug info, i **fail
+closed** (jeśli seccomp nie da się wyrazić statycznie, build jest odrzucany).
+
+### 6. Koniec cichego spadania na stary seed
+
+`./strata` bez `build/` uruchamiał po cichu `bin/strata` (w tym drzewie: 0.9.0 przy źródłach 0.9.98).
+Teraz wypisuje ostrzeżenie z obiema wersjami i wskazuje `make bootstrap`. `install.sh` mówi wprost,
+że instaluje **tylko** `stratac` (bez `strata`, `std/*.core` i narzędzi projektowych) oraz że
+`SHA256SUMS.txt` z tego samego origin dowodzi integralności, a nie autorstwa.
+
+### 7. Nowa grupa testów `[40/40]` + `SECURITY.md`
+
+`scripts/test.sh` dostaje 10 asercji regresyjnych (E1006, brak `"ok": true` dla śmieci, W1001,
+komunikat `assert`, per-command help, `seccomp=true` w `hardened`). Do repo wchodzi `SECURITY.md`
+z polityką zgłaszania i jawnym modelem zagrożeń (run bez sandboxa, integralność vs autentyczność
+SUEF, HMAC vs Ed25519, `binfmt_misc`, rejestr, `--protect`).
+
 ## v0.9.33 (nieopublikowane) — casty `as`, twarde aborty w JSON, preflight seeda
 
 ### 1. Casty `expr as T` (wcześniej `E1001 unexpected token`)

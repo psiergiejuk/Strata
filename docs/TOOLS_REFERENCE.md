@@ -131,6 +131,11 @@ strata dev proc restart <session> [--last-build] [--json]
 strata dev proc detach <session> [--json]
 strata dev proc dump <session> [--json]
 ```
+- **Profiles (`v0.9.99`):** `--profile debug` = `-g`; `--profile release` (default) = stripped;
+  `--profile hardened` = `--protect` **plus** `--emit-seccomp` and **no** debug info. Before this
+  change `hardened` enabled `-g` and string obfuscation only, i.e. it added symbols instead of
+  removing attack surface. `hardened` fails closed: if the reachable syscall set cannot be expressed
+  as a static seccomp allowlist (dynamic syscalls in `core1`), the build is rejected.
 - **Safety:** `attach` verifies PID start ticks and refuses non-dumpable targets (`--protect` / `PR_SET_DUMPABLE=0` → `E_PROD_BINARY`). Sessions attached with `--profile observe` block mutating signals (`E_FORBIDDEN_PROFILE`). Subsequent ops always take `<session>`, never a raw PID.
 - **Error codes:** `E_BAD_ARGS`, `E_BAD_PID`, `E_BAD_SESSION`, `E_NO_SESSION`, `E_NO_PROCESS`, `E_PROD_BINARY`, `E_FORBIDDEN_PROFILE`, `E_EXITED`, `E_BAD_OP`, `E_KILL_FAILED`.
 
@@ -225,6 +230,7 @@ Zero-`libc` interactive source-level debugger supporting functions with recursio
 ## 8. Build, Run & Project Flags Summary
 
 ```bash
+strata <command> --help        # per-command usage (v0.9.99; also -h)
 strata build [file] [-o out] [--target T] [--profile P] [--icon app.ico] \
     [--protect] [--emit-seccomp] [--stack-budget N] [--vulkan] [-g] [--log-*] [--json]
 strata run [file] [--protect] [--emit-seccomp] [--stack-budget N] [--vulkan] [-g] [--log-*] [--json]
