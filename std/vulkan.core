@@ -30,8 +30,8 @@ buf _vk_dsets[512]
 buf _vk_bufs[2048]
 # Buffer pool metadata (64 slots x 16 bytes = 1024 bytes): +0=state (0=empty,1=active,2=pooled), +8=mem_mode
 buf _vk_bmeta[1024]
-# Pool & VRAM pressure stats (64 bytes): +0=used, +8=pooled, +16=peak, +24=limit, +32=hits, +40=misses
-buf _vk_pstat[64]
+# Pool & VRAM pressure stats (80 bytes): +0=used, +8=pooled, +16=peak, +24=limit, +32=hits, +40=misses, +48=async_inflight, +56=matmul_variant, +64=submit_count
+buf _vk_pstat[80]
 # Dedicated host-visible staging buffer for DEVICE_LOCAL VRAM transfers (32 bytes: buf, mem, cap, mapped_ptr)
 buf _vk_stg[32]
 # Device name buffer
@@ -62,7 +62,7 @@ fn _mp() -> i64 { s = _vk_smods[0..88]; return sys.slice_ptr(s) }
 fn _dsp() -> i64 { s = _vk_dsets[0..512]; return sys.slice_ptr(s) }
 fn _bp() -> i64 { s = _vk_bufs[0..2048]; return sys.slice_ptr(s) }
 fn _bmp() -> i64 { s = _vk_bmeta[0..1024]; return sys.slice_ptr(s) }
-fn _psp() -> i64 { s = _vk_pstat[0..64]; return sys.slice_ptr(s) }
+fn _psp() -> i64 { s = _vk_pstat[0..80]; return sys.slice_ptr(s) }
 fn _stgp() -> i64 { s = _vk_stg[0..32]; return sys.slice_ptr(s) }
 
 fn _ld(base: i64, off: i64) -> i64 { return __mem_ld64(base + off) }
@@ -1127,6 +1127,7 @@ fn buf_is_device_only(h: i64) -> i64 {
 fn buf_free(h: i64) -> i64 {
     if available() == 0 { return -1 }
     if h < 1 or h > 64 { return -1 }
+    if _ld(_sp(), 240) == 2 { _z = batch_submit() }
     idx = h - 1
     bmp = _bmp()
     if _ld(bmp, idx * 16) != 1 { return 0 }
@@ -1159,7 +1160,7 @@ fn buf_size(h: i64) -> i64 {
 
 fn buf_upload(h: i64, src_ptr: i64, nbytes: i64) -> i64 {
     if src_ptr == 0 or nbytes <= 0 { return 0 }
-    if _ld(_psp(), 48) != 0 { _z = batch_wait() }
+    _z = flush()
     off = _buf_slot(h)
     if off < 0 { return -1 }
     bp = _bp()
@@ -1177,7 +1178,7 @@ fn buf_upload(h: i64, src_ptr: i64, nbytes: i64) -> i64 {
 
 fn buf_download(h: i64, dst_ptr: i64, nbytes: i64) -> i64 {
     if dst_ptr == 0 or nbytes <= 0 { return 0 }
-    if _ld(_psp(), 48) != 0 { _z = batch_wait() }
+    _z = flush()
     off = _buf_slot(h)
     if off < 0 { return -1 }
     bp = _bp()
@@ -1218,25 +1219,11 @@ fn _update_dset(dset: i64, bA: i64, bB: i64, bC: i64) -> i64 {
 }
 
 fn _cmd_compute_barrier(cb: i64) -> i64 {
-    tp = _tp()
-    ap = _ap()
-    # VkMemoryBarrier at tp+256 (24B): sType=46, srcAccess=SHADER_WRITE(0x40), dstAccess=READ|WRITE(0x60)
-    _zero_bytes(tp + 256, 24)
-    _z = _wr_u32(tp + 256, 0, 46)
-    _z = _wr_u32(tp + 256, 4, 0x40)
-    _z = _wr_u32(tp + 256, 5, 0x60)
-    _z = _st(ap, 0, cb)
-    _z = _st(ap, 8, 0x800)   # VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
-    _z = _st(ap, 16, 0x800)  # VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
-    _z = _st(ap, 24, 0)
-    _z = _st(ap, 32, 1)
-    _z = _st(ap, 40, tp + 256)
-    _z = _st(ap, 48, 0)
-    _z = _st(ap, 56, 0)
-    _z = _st(ap, 64, 0)
-    _z = _st(ap, 72, 0)
-    _z = _call_f2(_F2_CPB, 10)
-    return 0
+    tp = _tp(); ap = _ap(); _zero_bytes(tp + 256, 24)
+    _z = _wr_u32(tp + 256, 0, 46); _z = _wr_u32(tp + 256, 4, 0x40); _z = _wr_u32(tp + 256, 5, 0x60)
+    _z = _st(ap, 0, cb); _z = _st(ap, 8, 0x800); _z = _st(ap, 16, 0x800); _z = _st(ap, 24, 0); _z = _st(ap, 32, 1)
+    _z = _st(ap, 40, tp + 256); _z = _st(ap, 48, 0); _z = _st(ap, 56, 0); _z = _st(ap, 64, 0); _z = _st(ap, 72, 0)
+    _z = _call_f2(_F2_CPB, 10); return 0
 }
 
 fn _cmd_record_op(cb: i64, pipe_slot: i64, dset: i64, pc_ptr: i64, pc_sz: i64, gx: i64, gy: i64) -> i64 {
@@ -1264,11 +1251,29 @@ fn _cmd_record_op(cb: i64, pipe_slot: i64, dset: i64, pc_ptr: i64, pc_sz: i64, g
     return 0
 }
 
+fn set_lazy_flush(enable: i64) -> i64 {
+    if available() == 0 { return -1 }
+    v = 0; if enable != 0 { v = 1 }
+    if v == 0 and _ld(_sp(), 240) == 2 { _z = batch_submit() }
+    _z = _st(_sp(), 232, v); return 0
+}
+fn lazy_flush() -> i64 { return _ld(_sp(), 232) }
+fn submit_count() -> i64 { return _ld(_psp(), 64) }
+fn reset_submit_count() -> i64 { _z = _st(_psp(), 64, 0); return 0 }
+fn flush() -> i64 {
+    if available() == 0 { return 0 }
+    if _ld(_sp(), 240) == 2 { return batch_submit() }
+    if _ld(_psp(), 48) != 0 { return batch_wait() }
+    return 0
+}
+
 fn batch_begin() -> i64 {
     if available() == 0 { return -1 }
     if _ld(_psp(), 48) != 0 { _z = batch_wait() }
     sp = _sp()
-    if _ld(sp, 240) != 0 { return 0 }
+    ba = _ld(sp, 240)
+    if ba == 2 { _z = _st(sp, 240, 1); return 0 }
+    if ba != 0 { return 0 }
     cb = _ld(sp, 72)
     tp = _tp()
     ap = _ap()
@@ -1306,6 +1311,7 @@ fn batch_submit_async() -> i64 {
     _z = _st(ap, 0, q); _z = _st(ap, 8, 1); _z = _st(ap, 16, tp); _z = _st(ap, 24, fence)
     if (_call_f2(_F2_QS, 4) & 0xFFFFFFFF) != 0 { return -1 }
     _z = _st(_psp(), 48, 1)
+    _z = _st(_psp(), 64, _ld(_psp(), 64) + 1)
     return 1
 }
 
@@ -1343,29 +1349,25 @@ fn batch_submit() -> i64 {
 }
 
 fn _dispatch_buf(pipe_slot: i64, bA: i64, bB: i64, bC: i64, pc_ptr: i64, pc_sz: i64, gx: i64, gy: i64) -> i64 {
-    sp = _sp()
-    cb = _ld(sp, 72)
-    dsp = _dsp()
-    if _ld(sp, 240) != 0 {
+    sp = _sp(); cb = _ld(sp, 72); dsp = _dsp(); ba = _ld(sp, 240)
+    if ba == 0 and _ld(sp, 232) != 0 {
+        if batch_begin() != 0 { return -1 }
+        _z = _st(sp, 240, 2); ba = 2
+    }
+    if ba != 0 {
         cnt = _ld(sp, 248)
         if cnt >= 63 {
-            if batch_submit() != 0 { return -1 }
-            if batch_begin() != 0 { return -1 }
-            cnt = 0
+            if batch_submit() != 0 or batch_begin() != 0 { return -1 }
+            _z = _st(sp, 240, ba); cnt = 0
         }
-        dset = _ld(dsp, (1 + cnt) * 8)
-        _z = _update_dset(dset, bA, bB, bC)
+        dset = _ld(dsp, (1 + cnt) * 8); _z = _update_dset(dset, bA, bB, bC)
         if cnt > 0 { _z = _cmd_compute_barrier(cb) }
-        _z = _cmd_record_op(cb, pipe_slot, dset, pc_ptr, pc_sz, gx, gy)
-        _z = _st(sp, 248, cnt + 1)
+        _z = _cmd_record_op(cb, pipe_slot, dset, pc_ptr, pc_sz, gx, gy); _z = _st(sp, 248, cnt + 1)
         return 0
     }
-    # Immediate single GPU-resident dispatch (zero host<->GPU copy)
     if batch_begin() != 0 { return -1 }
-    dset = _ld(dsp, 8)
-    _z = _update_dset(dset, bA, bB, bC)
-    _z = _cmd_record_op(cb, pipe_slot, dset, pc_ptr, pc_sz, gx, gy)
-    _z = _st(sp, 248, 1)
+    dset = _ld(dsp, 8); _z = _update_dset(dset, bA, bB, bC)
+    _z = _cmd_record_op(cb, pipe_slot, dset, pc_ptr, pc_sz, gx, gy); _z = _st(sp, 248, 1)
     return batch_submit()
 }
 
@@ -1531,7 +1533,7 @@ fn _teardown_handles() {
     if h != 0 { _z = __dl_close(h) }
     _zero_bytes(sp, 256)
     _zero_bytes(_bmp(), 1024)
-    _zero_bytes(_psp(), 64)
+    _zero_bytes(_psp(), 80)
 }
 
 fn _init_fail() -> i64 {
@@ -1541,6 +1543,7 @@ fn _init_fail() -> i64 {
 
 fn shutdown() -> i64 {
     if available() == 0 { return 0 }
+    _z = flush()
     _teardown_handles()
     return 0
 }

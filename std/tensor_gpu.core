@@ -183,6 +183,37 @@ fn batch_submit() -> i64 {
     return vulkan.batch_submit()
 }
 
+/// Flushes any pending lazy-batched GPU commands and waits for GPU completion.
+fn sync() -> i64 {
+    if _is_cu() == 1 { return cuda.stream_sync() }
+    return vulkan.flush()
+}
+
+/// Enables (1) or disables (0) automatic lazy-flush batching (default: enabled).
+/// When enabled, chained GPU ops record into a single submit and flush automatically on `to_cpu()` / `sync()`.
+fn set_lazy_flush(enable: i64) -> i64 {
+    if _is_cu() == 1 { return 0 }
+    return vulkan.set_lazy_flush(enable)
+}
+
+/// Returns 1 if automatic lazy-flush batching is active.
+fn lazy_flush() -> i64 {
+    if _is_cu() == 1 { return 1 }
+    return vulkan.lazy_flush()
+}
+
+/// Returns total GPU queue submits / stream syncs executed since init or reset.
+fn submit_count() -> i64 {
+    if _is_cu() == 1 { return cuda.submit_count() }
+    return vulkan.submit_count()
+}
+
+/// Resets the GPU submit counter to 0.
+fn reset_submit_count() -> i64 {
+    if _is_cu() == 1 { return cuda.reset_submit_count() }
+    return vulkan.reset_submit_count()
+}
+
 /// Submits the recorded GPU batch asynchronously (CPU continues immediately).
 fn batch_submit_async() -> GpuEvent {
     if _is_cu() == 1 { return cuda.event_record_async() }
@@ -372,6 +403,15 @@ fn matmul_relu_into(out: GpuTensor, a: GpuTensor, b: GpuTensor) -> i64 { return 
 /// Fused GPU GEMM + GELU in a single kernel: `out = gelu(a @ b)`.
 fn matmul_gelu_into(out: GpuTensor, a: GpuTensor, b: GpuTensor) -> i64 { return _matmul_ep_into(out, a, b, 2) }
 
+/// Fused GPU GEMM + Residual in a single kernel: `out = a @ b + out` (0 extra VRAM pass).
+fn matmul_add_into(out: GpuTensor, a: GpuTensor, b: GpuTensor) -> i64 { return _matmul_ep_into(out, a, b, 3) }
+
+/// Fused GPU GEMM + Residual + ReLU in a single kernel: `out = relu(a @ b + out)`.
+fn matmul_add_relu_into(out: GpuTensor, a: GpuTensor, b: GpuTensor) -> i64 { return _matmul_ep_into(out, a, b, 4) }
+
+/// Fused GPU GEMM + Residual + GELU in a single kernel: `out = gelu(a @ b + out)`.
+fn matmul_add_gelu_into(out: GpuTensor, a: GpuTensor, b: GpuTensor) -> i64 { return _matmul_ep_into(out, a, b, 5) }
+
 /// Allocates `out = [a.rows, b.cols]` on GPU and computes `a @ b`.
 fn matmul(a: GpuTensor, b: GpuTensor) -> GpuTensor {
     out = empty(rows(a), cols(b))
@@ -496,6 +536,27 @@ fn softmax_causal_into(out: GpuTensor, a: GpuTensor) -> i64 { return _rowop_into
 fn layernorm_into(out: GpuTensor, a: GpuTensor, gamma_beta: GpuTensor, eps: f64) -> i64 {
     op = 3; if gamma_beta != 0 { op = 4 }
     return _rowop_into(op, out, a, gamma_beta, eps)
+}
+
+/// Fused GPU Residual + LayerNorm in a single kernel: `out = LayerNorm(a + residual, eps)` (0 extra VRAM pass).
+fn residual_layernorm_into(out: GpuTensor, a: GpuTensor, residual: GpuTensor, eps: f64) -> i64 {
+    oa = _gt_off(a); ob = _gt_off(residual); oc = _gt_off(out)
+    if oa < 0 or ob < 0 or oc < 0 { return -1 }
+    mp = _gtp()
+    ba = __mem_ld64(mp + oa); ra = __mem_ld64(mp + oa + 8); ca = __mem_ld64(mp + oa + 16)
+    bb = __mem_ld64(mp + ob); rb = __mem_ld64(mp + ob + 8); cb = __mem_ld64(mp + ob + 16)
+    bc = __mem_ld64(mp + oc); rc = __mem_ld64(mp + oc + 8); cc = __mem_ld64(mp + oc + 16)
+    if ra != rb or ca != cb or ra != rc or ca != cc { return -1 }
+    if _is_cu() == 1 { return cuda.rowop_buf(8, ba, bb, bc, ra, ca, eps) }
+    return vulkan.rowop_buf(8, ba, bb, bc, ra, ca, eps)
+}
+
+/// Allocates and returns fused `LayerNorm(a + residual, eps)` on GPU (1 kernel, 0 extra VRAM pass).
+fn residual_layernorm(a: GpuTensor, residual: GpuTensor, eps: f64) -> GpuTensor {
+    out = empty(rows(a), cols(a))
+    if out == 0 { return 0 }
+    if residual_layernorm_into(out, a, residual, eps) != 0 { _z = release(out); return 0 }
+    return out
 }
 
 fn add_bias(a: GpuTensor, bias: GpuTensor) -> GpuTensor {
@@ -669,6 +730,7 @@ fn _measure_variant_us(variant: i64, ga: GpuTensor, gb: GpuTensor, gc: GpuTensor
     for r in 0..3 {
         if vulkan.matmul_buf_ep_v(ba, bb, bc, n, n, n, 0, variant) != 0 { return 999999999 }
     }
+    _z = vulkan.flush()
     t1 = time.monotonic_ns()
     us = (t1 - t0) / 3000
     if us <= 0 { us = 1 }
@@ -680,7 +742,13 @@ fn _measure_variant_us(variant: i64, ga: GpuTensor, gb: GpuTensor, gc: GpuTensor
 /// Returns selected variant (`0` or `1`), or `-1` if GPU is unavailable.
 fn autotune(cache_path: []u8) -> i64 {
     if available() == 0 { return -1 }
-    if _is_cu() == 1 { _z = set_gpu_threshold(4194304); return 0 }
+    if _is_cu() == 1 {
+        _z = __mem_st64(_gttp(), 0)
+        _z = __mem_st64(_gttp() + 8, 1)
+        _z = __mem_st64(_gttp() + 16, 1)
+        _z = set_gpu_threshold(4194304)
+        return 0
+    }
     dh = device_hash()
     tp = _gttp()
     _z = __mem_st64(tp + 24, dh)

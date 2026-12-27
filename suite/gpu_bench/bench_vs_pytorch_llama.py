@@ -117,6 +117,7 @@ def run_pytorch():
 GGML_BENCH_CPP = r"""
 #include "ggml.h"
 #include "ggml-backend.h"
+#include "ggml-cpu.h"
 #ifdef GGML_USE_CUDA
 #include "ggml-cuda.h"
 #endif
@@ -236,7 +237,7 @@ def run_llama(build_llama: bool):
     cxx = ["g++", "-O3", "-std=c++17", src, "-o", exe] + inc + ["-Wl,--start-group"] + libs + ["-Wl,--end-group", "-lpthread", "-lm", "-ldl"]
     if has_nvcc:
         cxx.insert(1, "-DGGML_USE_CUDA")
-        cxx += ["-L/usr/local/cuda/lib64", "-lcudart", "-lcublas", "-lcuda"]
+        cxx += ["-L/usr/local/cuda/lib64", "-L/usr/local/cuda/lib64/stubs", "-lcudart", "-lcublas", "-lcuda"]
     subprocess.run(cxx, check=True)
     p = subprocess.run([exe], capture_output=True, text=True, check=True)
     print(p.stdout, end="")
