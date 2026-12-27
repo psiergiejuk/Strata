@@ -205,11 +205,16 @@ def run_llama(build_llama: bool):
         "-DLLAMA_BUILD_TESTS=OFF", "-DLLAMA_BUILD_EXAMPLES=OFF", "-DBUILD_SHARED_LIBS=OFF",
     ]
     if has_nvcc:
-        cmake_args += [
-            "-DGGML_CUDA=ON",
-            "-DCMAKE_LIBRARY_PATH=/usr/local/cuda/lib64/stubs",
-            "-DCUDA_CUDA_LIBRARY=/usr/local/cuda/lib64/stubs/libcuda.so",
-        ]
+        cmake_args.append("-DGGML_CUDA=ON")
+        for cand in [
+            "/usr/local/nvidia/lib64/libcuda.so.1",
+            "/usr/lib/x86_64-linux-gnu/libcuda.so.1",
+            "/usr/local/cuda/lib64/stubs/libcuda.so",
+            "/usr/local/cuda/targets/x86_64-linux/lib/stubs/libcuda.so",
+        ]:
+            if os.path.exists(cand):
+                cmake_args.append(f"-DCUDA_cuda_driver_LIBRARY={cand}")
+                break
     subprocess.run(cmake_args, check=True)
     subprocess.run(["cmake", "--build", bdir, "--target", "ggml", "-j"], check=True)
 
