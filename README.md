@@ -64,23 +64,23 @@ Measured on Linux `x86_64` (`Intel Core i5-8265U` AVX2) via `python3 suite/run_s
 
 | Workload | STRATA (`Core 3–4`) | C (`-O0`) | C (`-O2`) | C (`-O3 -march=native`) | Rust (`-O`) | Rust (`opt=3 native`) | STRATA Size |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| **`soa_vs_aos`** (`Core 3`, 2M rows, AVX2 `SIMD=2`) | **55.19 ms** | 61.44 ms | 77.42 ms | 48.83 ms | 58.16 ms | 57.25 ms | **1,248 B** |
-| **`memory_bw`** (`Core 3`, L1/L2/RAM throughput) | **16.56 ms** | 69.35 ms | 28.28 ms | 26.62 ms | 22.24 ms | 16.61 ms | **1,120 B** |
-| **`matmul`** (`Core 3`, 192×192 tiled 16×16) | **21.33 ms** | 56.41 ms | 22.16 ms | 10.52 ms | 9.51 ms | 38.20 ms | **2,080 B** |
-| **`sorting`** (`Core 3`, 200K Heapsort) | **55.41 ms** | 108.99 ms | 49.56 ms | 50.43 ms | 63.76 ms | 60.04 ms | **1,696 B** |
-| **`hash_table`** (`Core 4`, open addressing + `Option<i64>`) | **30.63 ms** | 25.40 ms | 17.82 ms | 20.67 ms | 10.74 ms | 11.70 ms | **1,696 B** |
+| **`soa_vs_aos`** (`Core 3`, 2M rows, AVX2 `SIMD=2`) | **48.91 ms** | 65.62 ms | 51.70 ms | 50.32 ms | 52.11 ms | 52.10 ms | **1,248 B** |
+| **`memory_bw`** (`Core 3`, L1/L2/RAM, AVX2 `SIMD=1`) | **10.83 ms** | 51.31 ms | 15.13 ms | 13.22 ms | 12.23 ms | 10.37 ms | **1,440 B** |
+| **`matmul`** (`Core 3`, 192×192 tiled, AVX2 `SIMD=1`) | **8.77 ms** | 34.88 ms | 10.95 ms | 5.43 ms | 9.26 ms | 34.12 ms | **2,336 B** |
+| **`sorting`** (`Core 3`, 200K Heapsort) | **62.79 ms** | 90.48 ms | 39.76 ms | 52.48 ms | 56.81 ms | 58.39 ms | **1,632 B** |
+| **`hash_table`** (`Core 4`, open addressing + `Option<i64>`) | **11.33 ms** | 16.71 ms | 10.02 ms | 10.00 ms | 9.19 ms | 9.37 ms | **1,440 B** |
 
 All 5 workloads pass `@mutate(100)` mutation testing, unconditional W^X, and bit-for-bit reproducible ELF64 verification.
 
 #### A2. Core Micro-Benchmarks (`benchmarks/run_benchmarks.py` — `Core 2`)
 
-STRATA, C, and Rust measured on the same Linux `x86_64` host (2 warmups + 7 runs, median, `gcc 14.2.0`, `rustc 1.85.1`). Java, Node.js, and Python 3.13 reference figures are retained from the earlier baseline run:
+Measured on the same Linux `x86_64` host (`gcc 16.2.1`, `rustc 1.100.0`, OpenJDK, Node.js, Python 3.14; 3-run medians, identical exit codes verified across all languages):
 
-| Benchmark | STRATA (`Core 2`) | C (`-O2`) | C (`-O3 -march=native`) | Rust (`-O`) | Rust (`opt=3 native`) | Java 21 | Node 20 | Python 3.13 | STRATA Size |
+| Benchmark | STRATA (`Core 2`) | C (`-O2`) | C (`-O3 -march=native`) | Rust (`-O`) | Rust (`opt=3 native`) | Java (OpenJDK) | Node.js (V8) | Python 3.14 | STRATA Size |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **SoA Table** (`10M` rows, AVX2) | **87.7 ms** | 83.1 ms | 87.6 ms | 81.2 ms | 87.5 ms | 193.4 ms | 149.0 ms | 2896.1 ms | **509 B** |
-| **File I/O** (`50K` writes + `1.6 MB` copy) | **17.4 ms** | 18.2 ms | 18.7 ms | 20.1 ms | 20.4 ms | 74.9 ms | 66.6 ms | 44.7 ms | **615 B** |
-| **Recursive `fib(35)`** | **19.2 ms** | 19.9 ms | 19.3 ms | 28.0 ms | 27.4 ms | 91.2 ms | 121.1 ms | 1313.9 ms | **535 B** |
+| **SoA Table** (`10M` rows, 160 MB) | **134.5 ms** | 136.5 ms | 120.7 ms | 129.1 ms | 120.6 ms | 252.2 ms | 417.6 ms | 5964.6 ms | **544 B** |
+| **File I/O** (`50K` writes + `1.6 MB` copy) | **30.6 ms** | 32.9 ms | 32.3 ms | 34.5 ms | 33.8 ms | 141.3 ms | 295.8 ms | 92.5 ms | **900 B** |
+| **Recursive `fib(35)`** | **125.6 ms** | 35.1 ms | 37.7 ms | 50.3 ms | 52.9 ms | 137.6 ms | 485.7 ms | 2678.4 ms | **520 B** |
 
 #### A3. Tensor, Autograd & Opt-In Vulkan Compute (`examples/tensor_bench.core`, `examples/vulkan_bench.core` — `Core 5`, zero GC / zero ARC)
 
@@ -125,18 +125,6 @@ Measured on `10×` `build/stratac_all.core` (`~5.09 MB`, identical CRC-32 `16445
 | **LZ4 Compress** | **69 ms** | **~74 MB/s** | `4.35×` faster than system `gzip -c` (`300.3 ms`) |
 | **CRC-32 (IEEE)** | **42 ms** | **~121 MB/s** | Python C `zlib.crc32` (PCLMULQDQ): `0.6 ms` |
 | **GZIP Decompress (DEFLATE + CRC-32)** | **104 ms** | **~49 MB/s** | System `gzip -dc`: `36.5 ms` (`2.85×`) · C `zlib` in-mem: `15.1 ms` |
-
-#### A5. 6-Language Performance Comparison (`suite/performance/`, `i5-8265U` 15 W)
-
-Same 5 workloads measured side-by-side across STRATA, C, Rust, Go, Node.js, and Python (5-run medians, identical checksums verified across all 6 languages):
-
-| Workload | **STRATA** | C (`-O0`) | C (`-O2`) | C (`-O3n`) | Rust (`-O`) | Go | Node.js | Python |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| **`soa_vs_aos`** | **58.69 ms** | 71.11 ms | 63.19 ms | 59.19 ms | 60.64 ms | 66.27 ms | 283.1 ms | 357.0 ms |
-| **`memory_bw`** | **18.83 ms** | 45.15 ms | 17.22 ms | 16.58 ms | 14.49 ms | 23.36 ms | 256.6 ms | 878.0 ms |
-| **`matmul`** | **20.88 ms** | 50.02 ms | 16.84 ms | 9.45 ms | 17.04 ms | 36.25 ms | 309.1 ms | 2960.0 ms |
-| **`sorting`** | **74.05 ms** | 94.77 ms | 38.79 ms | 49.43 ms | 74.11 ms | 50.03 ms | 297.5 ms | 1927.8 ms |
-| **`hash_table`** | **38.07 ms** | 37.42 ms | 9.63 ms | 9.53 ms | 20.20 ms | 29.05 ms | 248.6 ms | 388.3 ms |
 
 ---
 

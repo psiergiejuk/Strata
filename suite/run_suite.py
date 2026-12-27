@@ -75,34 +75,23 @@ def run_project(proj_dir: Path) -> dict[str, Any]:
         raise RuntimeError(f"[{name}] strata verify failed:\n{v_res.stdout}\n{v_res.stderr}")
     v_json = json.loads(v_res.stdout)
 
-    # 2. Build STRATA + reference C/Rust in temp dir
+    # 2. Build STRATA + reference C/Rust in temp dir, then measure interleaved (round-robin)
+    # so every compiler sees the same CPU turbo/thermal state.
     results: dict[str, dict[str, Any]] = {}
     with tempfile.TemporaryDirectory() as tmp_s:
         tmp = Path(tmp_s)
+        bins: list[tuple[str, Path]] = []
         s_bin = tmp / f"{name}_strata"
         b_res = _run_strata("build", "--json", "-o", str(s_bin), cwd=proj_dir)
         assert b_res.returncode == 0, b_res.stdout + b_res.stderr
-        s_out, s_med, s_p95 = _measure([str(s_bin)])
-        results["strata"] = {
-            "median_ms": s_med,
-            "p95_ms": s_p95,
-            "bytes": s_bin.stat().st_size,
-            "checksum": s_out,
-        }
+        bins.append(("strata", s_bin))
 
         ref_c = proj_dir / "ref.c"
         if ref_c.exists() and shutil.which("gcc"):
             for opt, flags in (("O0", ["-O0"]), ("O2", ["-O2"]), ("O3_native", ["-O3", "-march=native"])):
                 c_bin = tmp / f"{name}_c_{opt}"
                 subprocess.run(["gcc", *flags, str(ref_c), "-o", str(c_bin)], check=True)
-                c_out, c_med, c_p95 = _measure([str(c_bin)])
-                assert c_out == s_out, f"[{name}] C -{opt} checksum mismatch: {c_out} != {s_out}"
-                results[f"c_{opt}"] = {
-                    "median_ms": c_med,
-                    "p95_ms": c_p95,
-                    "bytes": c_bin.stat().st_size,
-                    "checksum": c_out,
-                }
+                bins.append((f"c_{opt}", c_bin))
 
         ref_rs = proj_dir / "ref.rs"
         if ref_rs.exists() and shutil.which("rustc"):
@@ -112,14 +101,35 @@ def run_project(proj_dir: Path) -> dict[str, Any]:
             ):
                 rs_bin = tmp / f"{name}_{rkey}"
                 subprocess.run(["rustc", *rflags, "-C", "strip=symbols", str(ref_rs), "-o", str(rs_bin)], check=True)
-                rs_out, rs_med, rs_p95 = _measure([str(rs_bin)])
-                assert rs_out == s_out, f"[{name}] Rust {rkey} checksum mismatch: {rs_out} != {s_out}"
-                results[rkey] = {
-                    "median_ms": rs_med,
-                    "p95_ms": rs_p95,
-                    "bytes": rs_bin.stat().st_size,
-                    "checksum": rs_out,
-                }
+                bins.append((rkey, rs_bin))
+
+        outs: dict[str, str] = {}
+        times_map: dict[str, list[float]] = {k: [] for k, _ in bins}
+        for r in range(9):
+            for k, bp in bins:
+                t0 = time.perf_counter()
+                proc = subprocess.run([str(bp)], capture_output=True, text=True, check=True)
+                dt = (time.perf_counter() - t0) * 1000.0
+                out = proc.stdout.strip()
+                if k not in outs:
+                    outs[k] = out
+                else:
+                    assert out == outs[k], f"[{name}] {k} non-deterministic output: {out} != {outs[k]}"
+                if r >= 2:
+                    times_map[k].append(dt)
+
+        s_out = outs["strata"]
+        for k, bp in bins:
+            assert outs[k] == s_out, f"[{name}] {k} checksum mismatch: {outs[k]} != {s_out}"
+            ts = sorted(times_map[k])
+            med = round(statistics.median(ts), 2)
+            p95 = round(ts[min(len(ts) - 1, int(len(ts) * 0.95))], 2)
+            results[k] = {
+                "median_ms": med,
+                "p95_ms": p95,
+                "bytes": bp.stat().st_size,
+                "checksum": outs[k],
+            }
 
     tests_passed = t_json.get("passed", t_json.get("tests", {}).get("passed", 0))
     muts = t_json.get("mutations", [])

@@ -770,10 +770,7 @@ fn try_load_mod_enum(mid_p: i64, es: i64, el: i64) -> i64 {
 fn emit_match_expr(dst_slot: i64) -> i64 {
     mtok = g_tok_i
     adv()
-    sub_slot = (g_var_cnt - g_var_base) + 1
-    alloc_anon_slots(1)
     parse_expr()
-    emit_store_var_rax(sub_slot)
     skip_newlines()
     if peek_kind() != 13 {
         diag_err(mtok, "E2001", "`match` as an expression needs a `{ ... }` block of arms")
@@ -797,8 +794,8 @@ fn emit_match_expr(dst_slot: i64) -> i64 {
             break
         }
         if tok_is(tok.start[g_tok_i], tok.length[g_tok_i], "case") == 1 { adv() }
-        # wzorce: `lit`, `lit | lit | ...`, `a..b`; `je` celuje w ciało gałęzi (`kind` 0),
-        # `jne`/`jl` w test następnej gałęzi (`kind` 1) — oba dokańczane po sparsowaniu wzorców.
+        # wzorce: `lit`, `lit | lit | ...`, `a..b`; `rax` trzyma scrutinee przez wszystkie testy
+        # (cmp rax, imm nie niszczy rax; ciało gałęzi skacze do `ends`, więc kolejna gałąź widzi czyste rax).
         qbase = g_meq_cnt
         loop 1 == 1 {
             neg = 0
@@ -810,11 +807,13 @@ fn emit_match_expr(dst_slot: i64) -> i64 {
             lo = tok.ival[g_tok_i]
             if neg == 1 { lo = 0 - lo }
             adv()
-            emit_hu32("488B85", 0 - sub_slot * 8)
-            emit_hex("483D")
-            emit_u32(lo)
+            if lo >= -128 and lo <= 127 {
+                emit_hex("4883F8"); emit_u8(lo & 255)
+            } else {
+                emit_hex("483D"); emit_u32(lo)
+            }
             if peek_kind() == 35 {
-                # zakres: `jl` -> inna gałąź, `cmp sub, hi; jle` -> ciało
+                # zakres: `jl` -> inna gałąź, `cmp rax, hi; jle` -> ciało
                 meq.pos[g_meq_cnt] = emit_jcc(0x8C)
                 meq.kind[g_meq_cnt] = 1
                 g_meq_cnt += 1
@@ -828,9 +827,11 @@ fn emit_match_expr(dst_slot: i64) -> i64 {
                 hi = tok.ival[g_tok_i]
                 if hneg == 1 { hi = 0 - hi }
                 adv()
-                emit_hu32("488B85", 0 - sub_slot * 8)
-                emit_hex("483D")
-                emit_u32(hi)
+                if hi >= -128 and hi <= 127 {
+                    emit_hex("4883F8"); emit_u8(hi & 255)
+                } else {
+                    emit_hex("483D"); emit_u32(hi)
+                }
                 meq.pos[g_meq_cnt] = emit_jcc(0x8E)
                 meq.kind[g_meq_cnt] = 0
                 g_meq_cnt += 1
@@ -849,10 +850,13 @@ fn emit_match_expr(dst_slot: i64) -> i64 {
         }
         parse_match_arm_value(dst_slot)
         narm += 1
-        emit_u8(0xE9)
-        mends.patch_pos[g_mend_top] = g_code_len
-        g_mend_top += 1
-        emit_u32(0)
+        skip_newlines()
+        if peek_kind() != 14 and peek_kind() != 12 {
+            emit_u8(0xE9)
+            mends.patch_pos[g_mend_top] = g_code_len
+            g_mend_top += 1
+            emit_u32(0)
+        }
         patch_rel32(p_fail, g_code_len)
         for k in qbase..g_meq_cnt {
             if meq.kind[k] == 1 { patch_rel32(meq.pos[k], g_code_len) }

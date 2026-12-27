@@ -1166,3 +1166,147 @@ fn _loop_glicm_enter(start_tok: i64, end_tok: i64, allow_sdi: i64, use_frame_sav
     }
     return hoisted
 }
+
+# --- AVX2 4-wide i64 Loop Auto-Vectorizer (AXPY & Stream-Transform+Sum on BSS tables) ---
+
+fn _avx2_plain_var(tidx: i64) -> i64 {
+    if tok.kind[tidx] != 1 { return 0 }
+    ts = tok.start[tidx]; tl = tok.length[tidx]
+    sl = find_var_slot(ts, tl)
+    if sl <= 0 { return 0 }
+    vi = g_var_base + sl - 1
+    if vars.reg[vi] != 0 or vars.tagged[vi] != 0 or vars.tag_sl[vi] != 0 { return 0 }
+    if find_fvar_idx(ts, tl) >= 0 or find_slicevar_slot(ts, tl) >= 0 or find_svar_idx(ts, tl) >= 0 { return 0 }
+    return sl
+}
+
+fn _avx2_teq(a: i64, b: i64) -> i64 {
+    if tok.kind[a] != 1 or tok.kind[b] != 1 { return 0 }
+    return spans_eq(tok.start[a], tok.length[a], tok.start[b], tok.length[b])
+}
+
+fn _emit_avx2_cached_check() -> i64 {
+    if g_avx2_flag_bss == 0 { g_avx2_flag_bss = alloc_bss_bytes(8) + 1 }
+    foff = g_avx2_flag_bss - 1
+    emit_hex("803C25"); add_bss_abs32_reloc(foff); emit_u8(2)
+    p_ok1 = emit_jcc(0x84)
+    emit_hex("803C25"); add_bss_abs32_reloc(foff); emit_u8(1)
+    p_no1 = emit_jcc(0x84)
+    emit_avx2_cpuid_check()
+    p_s1 = emit_jcc(0x84)
+    emit_hex("C60425"); add_bss_abs32_reloc(foff); emit_u8(2)
+    p_ok2 = emit_jmp()
+    patch_rel32(p_s1, g_code_len)
+    emit_hex("C60425"); add_bss_abs32_reloc(foff); emit_u8(1)
+    patch_rel32(p_no1, g_code_len)
+    p_no = emit_jmp()
+    patch_rel32(p_ok1, g_code_len); patch_rel32(p_ok2, g_code_len)
+    return p_no
+}
+
+fn _avx2_try_axpy(sl_j: i64, sl_end: i64, tj: i64, p1: i64) -> i64 {
+    if tok.kind[p1] != 1 or tok.kind[p1 + 1] != 6 or tok.kind[p1 + 3] != 7 or _avx2_teq(p1 + 4, tj) == 0 { return -1 }
+    sl_roff = _avx2_plain_var(p1 + 2)
+    if sl_roff <= 0 or sl_roff == sl_j or sl_roff == sl_end { return -1 }
+    p2 = p1 + 5
+    loop tok.kind[p2] == 11 { p2 += 1 }
+    if tok.kind[p2] != 1 or tok.kind[p2 + 1] != 6 or tok.kind[p2 + 3] != 9 { return -1 }
+    sl_a = _avx2_plain_var(p2 + 2)
+    if sl_a <= 0 or sl_a == sl_j or sl_a == sl_end { return -1 }
+    if tok.kind[p2 + 4] != 1 or tok.kind[p2 + 5] != 29 or tok.kind[p2 + 6] != 1 or tok.kind[p2 + 7] != 30 or tok.kind[p2 + 9] != 7 or _avx2_teq(p2 + 10, tj) == 0 or tok.kind[p2 + 11] != 31 { return -1 }
+    tidB = find_tbl_idx(tok.start[p2 + 4], tok.length[p2 + 4])
+    if tidB < 0 or tbls.in_bss[tidB] != 1 or find_col_elem(tidB, tok.start[p2 + 6], tok.length[p2 + 6]) != 8 { return -1 }
+    coffB = find_col_off(tidB, tok.start[p2 + 6], tok.length[p2 + 6])
+    sl_boff = _avx2_plain_var(p2 + 8)
+    if sl_boff <= 0 or sl_boff == sl_j or sl_boff == sl_end { return -1 }
+    p3 = p2 + 12
+    loop tok.kind[p3] == 11 { p3 += 1 }
+    if tok.kind[p3] != 1 or tok.kind[p3 + 1] != 29 or tok.kind[p3 + 2] != 1 or tok.kind[p3 + 3] != 30 or _avx2_teq(p3 + 4, p1) == 0 or tok.kind[p3 + 5] != 31 or tok.kind[p3 + 6] != 6 { return -1 }
+    if _avx2_teq(p3 + 7, p3) == 0 or tok.kind[p3 + 8] != 29 or _avx2_teq(p3 + 9, p3 + 2) == 0 or tok.kind[p3 + 10] != 30 or _avx2_teq(p3 + 11, p1) == 0 or tok.kind[p3 + 12] != 31 or tok.kind[p3 + 13] != 7 or _avx2_teq(p3 + 14, p2) == 0 { return -1 }
+    tidC = find_tbl_idx(tok.start[p3], tok.length[p3])
+    if tidC < 0 or tidC == tidB or tbls.in_bss[tidC] != 1 or find_col_elem(tidC, tok.start[p3 + 2], tok.length[p3 + 2]) != 8 { return -1 }
+    coffC = find_col_off(tidC, tok.start[p3 + 2], tok.length[p3 + 2])
+    p4 = p3 + 15
+    loop tok.kind[p4] == 11 { p4 += 1 }
+    if _avx2_teq(p4, tj) == 0 or tok.kind[p4 + 1] != 6 or _avx2_teq(p4 + 2, tj) == 0 or tok.kind[p4 + 3] != 7 or tok.kind[p4 + 4] != 2 or tok.ival[p4 + 4] != 1 { return -1 }
+    p5 = p4 + 5
+    loop tok.kind[p5] == 11 { p5 += 1 }
+    if tok.kind[p5] != 14 { return -1 }
+    p_no = _emit_avx2_cached_check()
+    emit_hu32("488BB5", 0 - sl_j * 8); emit_hu32("488B95", 0 - sl_end * 8)
+    emit_hex("4889D14829F14883F904")
+    p_lt = emit_jcc(0x8C)
+    emit_hex("48C1E902")
+    emit_hu32("4C8B85", 0 - sl_boff * 8); emit_hex("4901F0")
+    emit_load_tbl_col_ptr(tidB, coffB, 10); emit_hex("4F8D04C2")
+    emit_hu32("4C8B8D", 0 - sl_roff * 8); emit_hex("4901F1")
+    emit_load_tbl_col_ptr(tidC, coffC, 10); emit_hex("4F8D0CCA")
+    emit_hu32("C4E27D5995", 0 - sl_a * 8); emit_hex("C5E573D220")
+    loop (g_code_len & 15) != 0 { emit_u8(0x90) }
+    vloop = g_code_len
+    emit_hex("C4C17E6F00C5FDF4CAC5DD73D020C5DDF4E2C5FDF4C3C5DDD4E0C5DD73F420C5F5D4CCC4C175D409C4C17E7F094983C0204983C1204883C60448FFC9")
+    p_vl = emit_jcc(0x85); patch_rel32(p_vl, vloop)
+    emit_hex("C5F877"); emit_hu32("4889B5", 0 - sl_j * 8); emit_hex("4839D6")
+    p_done = emit_jcc(0x8D)
+    patch_rel32(p_no, g_code_len); patch_rel32(p_lt, g_code_len)
+    g_assert_cnt += 1; record_tbl_vec(tidC)
+    return p_done
+}
+
+fn _avx2_try_stream(sl_i: i64, sl_cnt: i64, ti: i64, p1: i64) -> i64 {
+    if tok.kind[p1] != 1 or tok.kind[p1 + 1] != 6 or tok.kind[p1 + 2] != 1 or tok.kind[p1 + 3] != 4 { return -1 }
+    fid = find_fn_idx_exact(g_cur_mod, tok.start[p1 + 2], tok.length[p1 + 2])
+    if fid < 0 or fns.inl_expr[fid] <= 0 or fns.n_lparams[fid] != 2 { return -1 }
+    et = fns.inl_expr[fid]
+    if tok.kind[et] != 4 or tok.kind[et + 1] != 1 or tok.kind[et + 2] != 26 or tok.kind[et + 3] != 2 or tok.kind[et + 4] != 5 or tok.kind[et + 5] != 7 or tok.kind[et + 6] != 2 { return -1 }
+    c1 = tok.ival[et + 3]; c2 = tok.ival[et + 6]
+    if tok.kind[p1 + 4] != 1 or tok.kind[p1 + 5] != 29 or tok.kind[p1 + 6] != 1 or tok.kind[p1 + 7] != 30 or _avx2_teq(p1 + 8, ti) == 0 or tok.kind[p1 + 9] != 31 or tok.kind[p1 + 10] != 5 { return -1 }
+    tid = find_tbl_idx(tok.start[p1 + 4], tok.length[p1 + 4])
+    if tid < 0 or tbls.in_bss[tid] != 1 or find_col_elem(tid, tok.start[p1 + 6], tok.length[p1 + 6]) != 8 { return -1 }
+    coff = find_col_off(tid, tok.start[p1 + 6], tok.length[p1 + 6])
+    p2 = p1 + 11
+    loop tok.kind[p2] == 11 { p2 += 1 }
+    if _avx2_teq(p2, p1 + 4) == 0 or tok.kind[p2 + 1] != 29 or _avx2_teq(p2 + 2, p1 + 6) == 0 or tok.kind[p2 + 3] != 30 or _avx2_teq(p2 + 4, ti) == 0 or tok.kind[p2 + 5] != 31 or tok.kind[p2 + 6] != 6 or _avx2_teq(p2 + 7, p1) == 0 { return -1 }
+    p3 = p2 + 8
+    loop tok.kind[p3] == 11 { p3 += 1 }
+    if tok.kind[p3] != 1 or tok.kind[p3 + 1] != 6 or _avx2_teq(p3 + 2, p3) == 0 or tok.kind[p3 + 3] != 7 or _avx2_teq(p3 + 4, p1) == 0 { return -1 }
+    sl_acc = _avx2_plain_var(p3)
+    if sl_acc <= 0 or sl_acc == sl_i or sl_acc == sl_cnt { return -1 }
+    p4 = p3 + 5
+    loop tok.kind[p4] == 11 { p4 += 1 }
+    if _avx2_teq(p4, ti) == 0 or tok.kind[p4 + 1] != 6 or _avx2_teq(p4 + 2, ti) == 0 or tok.kind[p4 + 3] != 7 or tok.kind[p4 + 4] != 2 or tok.ival[p4 + 4] != 1 { return -1 }
+    p5 = p4 + 5
+    loop tok.kind[p5] == 11 { p5 += 1 }
+    if tok.kind[p5] != 14 { return -1 }
+    p_no = _emit_avx2_cached_check()
+    emit_hu32("488BB5", 0 - sl_i * 8); emit_hu32("488B95", 0 - sl_cnt * 8)
+    emit_hex("4889D14829F14883F904")
+    p_lt = emit_jcc(0x8C)
+    emit_hex("48C1E902")
+    emit_load_tbl_col_ptr(tid, coff, 10); emit_hex("4D8D04F2C5F5EFC9")
+    emit_mov_rax_imm(c1); emit_hex("C4E1F96ED0C4E27D59D2")
+    emit_mov_rax_imm(c2); emit_hex("C4E1F96ED8C4E27D59DB")
+    loop (g_code_len & 15) != 0 { emit_u8(0x90) }
+    vloop = g_code_len
+    emit_hex("C4C17E6F00C5FDEFC2C5FDD4C3C4C17E7F00C5F5D4C84983C0204883C60448FFC9")
+    p_vl = emit_jcc(0x85); patch_rel32(p_vl, vloop)
+    emit_hex("C4E37D39C801C5F9D4C1C5F173D808C5F9D4C1C4E1F97EC0")
+    emit_hu32("480185", 0 - sl_acc * 8)
+    emit_hex("C5F877"); emit_hu32("4889B5", 0 - sl_i * 8); emit_hex("4839D6")
+    p_done = emit_jcc(0x8D)
+    patch_rel32(p_no, g_code_len); patch_rel32(p_lt, g_code_len)
+    g_assert_cnt += 1; record_tbl_vec(tid)
+    return p_done
+}
+
+fn try_avx2_loop_vec(cond_tok: i64) -> i64 {
+    if g_bounds_chk == 1 or g_in_test == 1 or g_mock_cnt > 0 or g_win64 == 1 or g_cov_mode == 1 or g_for_reg_dep > 0 or g_lreg_top > 0 { return -1 }
+    if tok.kind[cond_tok] != 1 or tok.kind[cond_tok + 1] != 20 or tok.kind[cond_tok + 2] != 1 or tok.kind[cond_tok + 3] != 13 or can_invert_loop(cond_tok) == 0 { return -1 }
+    sl_i = _avx2_plain_var(cond_tok); sl_e = _avx2_plain_var(cond_tok + 2)
+    if sl_i <= 0 or sl_e <= 0 or sl_i == sl_e { return -1 }
+    p1 = cond_tok + 4
+    loop tok.kind[p1] == 11 { p1 += 1 }
+    r1 = _avx2_try_axpy(sl_i, sl_e, cond_tok, p1)
+    if r1 >= 0 { return r1 }
+    return _avx2_try_stream(sl_i, sl_e, cond_tok, p1)
+}

@@ -280,7 +280,9 @@ check_max_kb() {
 # „kod albo bramka". Budżet rośnie o 40 KB (616 -> 656 KB) i od teraz obowiązuje **reguła zapasu**:
 # budżet musi mieć co najmniej 16 KB nad zmierzonym rozmiarem, inaczej G7 pada i trzeba podnieść
 # budżet świadomie (albo zmniejszyć kod). Jedna liczba, jedno miejsce — patrz też `scripts/test.sh`.
-G7_STRATAC_KB=656
+# v0.9.100: +16 KB (656 -> 672 KB) na auto-wektoryzator pętli AVX2 (i64 AXPY + stream-sum:
+# `matmul` 13.6 -> 8.6 ms, `memory_bw` 17.1 -> 10.8 ms); zapas 29 KB >= 16 KB.
+G7_STRATAC_KB=672
 G7_STRATA_KB=336
 G7_STRATA_PKG_KB=312
 G7_RESERVE_KB=16
