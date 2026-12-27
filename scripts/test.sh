@@ -1873,7 +1873,7 @@ if [ -e /usr/lib/x86_64-linux-gnu/libvulkan.so.1 ] || [ -e /lib/x86_64-linux-gnu
         echo "  (no Vulkan ICD present; graceful fallback verified)"
     else
         printf '%s\n' "$R52_OUT" | grep -q "PASS vulkan 7/7 SPIR-V 1.3 elementwise kernels"
-        printf '%s\n' "$R52_OUT" | grep -q "PASS vulkan tiled 16x16 Workgroup shared-mem GEMM (128x128x128)"
+        printf '%s\n' "$R52_OUT" | grep -q "PASS vulkan tiled 64x64 (8x4 vec4 reg-tiled) GEMM (128x128x128)"
     fi
 fi
 # Ensure default static builds remain PT_INTERP-free / zero-libc

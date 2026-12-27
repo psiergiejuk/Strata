@@ -158,7 +158,7 @@ consumers could not read — and, with `--json`, with **nothing at all on stdout
 | `vulkan` | Yes (opt-in `--vulkan` + ICD) | No | Verified live on Intel UHD Graphics 620 / Mesa ANV; static fallback without `--vulkan` |
 | `spkg` | Yes | No (uses `std.fs`/`std.sys`) | Streaming `.spkg` archive, SemVer 2.0.0, SHA-256 |
 
-*None of the 67 `std.*` modules support experimental `linux-arm64` yet (since `import` is rejected by the ARM64 subset).*
+*None of the 68 `std.*` modules support experimental `linux-arm64` yet (since `import` is rejected by the ARM64 subset).*
 
 ---
 
@@ -200,7 +200,7 @@ All commands run natively via `build/strata` with zero Python:
 | CLI JSON protocol | `schema_version: "1.0"` | Unified JSON across CLI commands with stable error codes (`E1001`–`E9004`) |
 | Universal binary | `SUEF v1` | PE32+ outer header with `STRATA\x01\x00` at `0x40`, SHA-256 slice table |
 | Package archive / lockfile | `STRSPKG\x01` / `strata.lock` `2.0` | Deterministic packing, traversal protection, SemVer 2.0.0, optional HMAC-SHA256 index `.sig` |
-| Golden Rules gate | `scripts/check_golden.sh` G1–G9 | Zero Python, zero `libc`/W^X (14 binaries incl. `strata-core-level`, `strata-c67`, `strata-repl`), `features` sync (67 modules, `0 E6010`), no `malloc`/`free`/`extern "C"` in `std/`, size ratchets, shared helpers, budgets (`stratac<=656K`, zapas >= 16K), doc link integrity |
+| Golden Rules gate | `scripts/check_golden.sh` G1–G9 | Zero Python, zero `libc`/W^X (14 binaries incl. `strata-core-level`, `strata-c67`, `strata-repl`), `features` sync (68 modules, `0 E6010`), no `malloc`/`free`/`extern "C"` in `std/`, size ratchets, shared helpers, budgets (`stratac<=656K`, zapas >= 16K), doc link integrity |
 | IDE / Agent adapters | `strata-lsp` `0.9.98` / `strata-mcp` `0.9.98` | JSON-RPC 2.0 LSP (diagnostics + hints + live `strata-core-level` `E6000`–`E6010`/`E6900`, `documentSymbol`, `hover`) and MCP `2024-11-05` (`strata_features`/`check`/`xray`/`test`, opt-in `strata_build`) |
 
 ---
