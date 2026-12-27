@@ -936,11 +936,14 @@ fn emit_lreg_restore_for_ret() {
     }
 }
 
+var g_glicm_top = 0
+var g_lreg_pcnt = 0
+
 fn loop_reg_enter(start_tok: i64) -> i64 {
     if g_bounds_chk == 1 or g_win64 == 1 { return 0 }
     if g_for_reg_dep >= 4 and g_rbx_used != 0 and g_sdi_used == 3 { return 0 }
     nloc = g_var_cnt - g_var_base
-    if nloc <= 0 { return 0 }
+    if nloc < 0 { nloc = 0 }
     if nloc > 255 { nloc = 255 }
     # Znajdź '{' otwierające ciało pętli
     k = start_tok
@@ -1085,7 +1088,7 @@ fn loop_reg_enter(start_tok: i64) -> i64 {
 
     # Wybierz do 4 (r12..r15) + rbx (has_call == 0) + rsi/rdi (allow_sdi == 1, caller-saved, 0 push/pop)
     promoted = 0
-    push_cnt = 0
+    g_lreg_pcnt = 0
     use_frame_save = 0
     if g_in_fn == 1 { use_frame_save = 1 }
     loop (g_for_reg_dep < 4 or (has_call == 0 and g_rbx_used == 0) or (allow_sdi == 1 and g_sdi_used != 3)) and g_lreg_top < 8 {
@@ -1126,7 +1129,7 @@ fn loop_reg_enter(start_tok: i64) -> i64 {
             emit_for_reg_store_mem(0 - ss * 8, rg)
         } else {
             emit_for_reg_push1(rg)
-            push_cnt += 1
+            g_lreg_pcnt += 1
         }
         if best_sl <= pre_nloc {
             emit_for_reg_load_mem(rg, 0 - best_sl * 8)
@@ -1147,7 +1150,10 @@ fn loop_reg_enter(start_tok: i64) -> i64 {
         }
         promoted += 1
     }
-    if use_frame_save == 0 and (push_cnt & 1) == 1 { emit_hex("4883EC08") }
+    if has_call == 0 {
+        promoted += _loop_glicm_enter(start_tok, end_tok, allow_sdi, use_frame_save)
+    }
+    if use_frame_save == 0 and (g_lreg_pcnt & 1) == 1 { emit_hex("4883EC08") }
     return promoted
 }
 
@@ -1168,8 +1174,12 @@ fn loop_reg_exit(n: i64) {
         rg = lreg_stk.rg[g_lreg_top]
         wr = lreg_stk.written[g_lreg_top]
         ss = lreg_stk.save_slot[g_lreg_top]
-        vars.reg[vi] = 0
-        if wr == 1 { emit_for_reg_store_mem(0 - sl * 8, rg) }
+        if vi < 0 {
+            if g_glicm_top > 0 { g_glicm_top -= 1 }
+        } else {
+            vars.reg[vi] = 0
+            if wr == 1 { emit_for_reg_store_mem(0 - sl * 8, rg) }
+        }
         if ss > 0 {
             emit_for_reg_load_mem(rg, 0 - ss * 8)
         } else if ss == 0 {
