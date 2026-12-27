@@ -72,6 +72,16 @@ core1 fn munmap(addr: i64, length: i64) -> i64 clobbers(rax, rcx, r11) {
     ret
 }
 
+/// Linux syscall `msync(addr, length, flags)` (nr 26); flushes mmap'd pages (MS_ASYNC=1, MS_SYNC=4).
+/// Wymagane, żeby zapis przez `mmap` trafił na dysk przed zwolnieniem blokady.
+@target(linux)
+@arch(x86_64)
+core1 fn msync(addr: i64, length: i64, flags: i64) -> i64 clobbers(rax, rcx, r11) {
+    rax = 26
+    syscall
+    ret
+}
+
 /// Linux syscall `access(path_ptr, mode)` (nr 21); returns 0 if accessible or negative errno.
 @target(linux)
 @arch(x86_64)
@@ -260,6 +270,25 @@ core1 fn futex(uaddr: i64, op: i64, val: i64, timeout_ptr: i64) -> i64 clobbers(
 @arch(x86_64)
 core1 fn getdents64(fd: i64, buf_ptr: i64, count: i64) -> i64 clobbers(rax, rcx, r11) {
     rax = 217
+    syscall
+    ret
+}
+
+/// Linux syscall `fsync(fd)` (nr 74); flushes file data and metadata to disk.
+/// Bez tego commitu transakcji nie można nazwać trwałym.
+@target(linux)
+@arch(x86_64)
+core1 fn fsync(fd: i64) -> i64 clobbers(rax, rcx, r11) {
+    rax = 74
+    syscall
+    ret
+}
+
+/// Linux syscall `fdatasync(fd)` (nr 75); flushes data only (bez metadata, gdy nie trzeba).
+@target(linux)
+@arch(x86_64)
+core1 fn fdatasync(fd: i64) -> i64 clobbers(rax, rcx, r11) {
+    rax = 75
     syscall
     ret
 }
@@ -474,6 +503,16 @@ core1 fn epoll_ctl(epfd: i64, op: i64, fd: i64, event_ptr: i64) -> i64 clobbers(
 core1 fn epoll_wait(epfd: i64, events_ptr: i64, maxevents: i64, timeout_ms: i64) -> i64 clobbers(rax, rcx, r10, r11) {
     r10 = rcx
     rax = 232
+    syscall
+    ret
+}
+
+/// Linux syscall `pread64(fd, buf_ptr, count, offset)` (nr 17); positional read without changing offset.
+@target(linux)
+@arch(x86_64)
+core1 fn pread64(fd: i64, buf_ptr: i64, count: i64, offset: i64) -> i64 clobbers(rax, rcx, r10, r11) {
+    r10 = rcx
+    rax = 17
     syscall
     ret
 }
