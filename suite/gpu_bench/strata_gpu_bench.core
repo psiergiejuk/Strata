@@ -1,0 +1,106 @@
+//! STRATA GPU Benchmark — 512x512 & 1024x1024 f32 (CUDA on NVIDIA / Vulkan on Intel/AMD)
+//! All operations execute 100% resident in GPU VRAM (zero H2D/D2H inside the timing loop).
+//! Run on Kaggle Tesla T4:  ./build/strata run --cuda suite/gpu_bench/strata_gpu_bench.core
+//! Run on Intel/AMD Vulkan: ./build/strata run --vulkan suite/gpu_bench/strata_gpu_bench.core
+
+import std.tensor
+import std.tensor_gpu
+import std.time
+
+fn _bench_size(n: i64, iters: i64) -> i64 {
+    mk = tensor.ctx_mark()
+    tA = tensor.from_f64_to_f32(tensor.rand_uniform_2d(n, n, 11, 0.5))
+    tB = tensor.from_f64_to_f32(tensor.rand_uniform_2d(n, n, 22, 0.5))
+    tW2 = tensor.from_f64_to_f32(tensor.rand_uniform_2d(n, n, 33, 0.5))
+
+    gA = tensor_gpu.from_cpu(tA)
+    gB = tensor_gpu.from_cpu(tB)
+    gW2 = tensor_gpu.from_cpu(tW2)
+    gC = tensor_gpu.empty(n, n)
+    gH = tensor_gpu.empty(n, n)
+    gY = tensor_gpu.empty(n, n)
+    gOut = tensor_gpu.empty(n, n)
+
+    # Warmup (JIT / shader cache / GPU clocks)
+    _z = tensor_gpu.batch_begin()
+    _z = tensor_gpu.matmul_into(gC, gA, gB)
+    _z = tensor_gpu.matmul_gelu_into(gH, gA, gB)
+    _z = tensor_gpu.softmax_into(gY, gC)
+    _z = tensor_gpu.layernorm_into(gY, gA, 0, 1e-5)
+    _z = tensor_gpu.batch_submit()
+
+    # 1) GEMM: C = A @ B
+    t0 = time.monotonic_ns()
+    _z = tensor_gpu.batch_begin()
+    for _i in 0..iters {
+        _z = tensor_gpu.matmul_into(gC, gA, gB)
+    }
+    _z = tensor_gpu.batch_submit()
+    us_gemm = (time.monotonic_ns() - t0) / (iters * 1000)
+
+    # 2) Fused GEMM+GELU: H = gelu(A @ B)
+    t0 = time.monotonic_ns()
+    _z = tensor_gpu.batch_begin()
+    for _i in 0..iters {
+        _z = tensor_gpu.matmul_gelu_into(gH, gA, gB)
+    }
+    _z = tensor_gpu.batch_submit()
+    us_fgelu = (time.monotonic_ns() - t0) / (iters * 1000)
+
+    # 3) Softmax (row-wise N x N)
+    t0 = time.monotonic_ns()
+    _z = tensor_gpu.batch_begin()
+    for _i in 0..iters {
+        _z = tensor_gpu.softmax_into(gY, gC)
+    }
+    _z = tensor_gpu.batch_submit()
+    us_sm = (time.monotonic_ns() - t0) / (iters * 1000)
+
+    # 4) LayerNorm (row-wise N x N)
+    t0 = time.monotonic_ns()
+    _z = tensor_gpu.batch_begin()
+    for _i in 0..iters {
+        _z = tensor_gpu.layernorm_into(gY, gA, 0, 1e-5)
+    }
+    _z = tensor_gpu.batch_submit()
+    us_ln = (time.monotonic_ns() - t0) / (iters * 1000)
+
+    # 5) Full FFN Block (100% VRAM, batched): LN -> Fused GEMM+GELU -> GEMM -> Softmax
+    t0 = time.monotonic_ns()
+    _z = tensor_gpu.batch_begin()
+    for _i in 0..iters {
+        _z = tensor_gpu.layernorm_into(gY, gA, 0, 1e-5)
+        _z = tensor_gpu.matmul_gelu_into(gH, gY, gB)
+        _z = tensor_gpu.matmul_into(gC, gH, gW2)
+        _z = tensor_gpu.softmax_into(gOut, gC)
+    }
+    _z = tensor_gpu.batch_submit()
+    us_ffn = (time.monotonic_ns() - t0) / (iters * 1000)
+
+    # GFLOP/s for GEMM = 2*N^3 / (us * 1e-6) / 1e9 = 2*N^3 / (us * 1000)
+    flops = 2 * n * n * n
+    gflops_x10 = 0
+    if us_gemm > 0 { gflops_x10 = (flops / us_gemm) / 100 }
+    gf_int = gflops_x10 / 10
+    gf_dec = gflops_x10 % 10
+
+    print("STRATA_GPU_RESULT size={n} gemm_us={us_gemm} fgelu_us={us_fgelu} softmax_us={us_sm} layernorm_us={us_ln} ffn_us={us_ffn} gemm_gflops={gf_int}.{gf_dec}")
+
+    _z = tensor_gpu.release(gOut); _z = tensor_gpu.release(gY); _z = tensor_gpu.release(gH); _z = tensor_gpu.release(gC)
+    _z = tensor_gpu.release(gW2); _z = tensor_gpu.release(gB); _z = tensor_gpu.release(gA)
+    _z = tensor.ctx_reset(mk)
+    return 0
+}
+
+_z = tensor.ctx_new(64 * 1024 * 1024)
+if tensor_gpu.init() == 0 {
+    print("STRATA_GPU_UNAVAILABLE (run with --cuda on NVIDIA or --vulkan on Intel/AMD)")
+    tensor.ctx_destroy()
+    exit(1)
+}
+_z = tensor_gpu.print_runtime_info()
+print("--- STRATA GPU f32 Benchmark (100% VRAM resident) ---")
+_z = _bench_size(512, 10)
+_z = _bench_size(1024, 3)
+_z = tensor_gpu.shutdown()
+tensor.ctx_destroy()

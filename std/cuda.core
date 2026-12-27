@@ -1,0 +1,618 @@
+//! std.cuda — Opt-In Pure-STRATA NVIDIA CUDA Driver API Runtime (`--cuda` / `--link-dl`).
+//!
+//! Calls `libcuda.so.1` directly in-process via `__dl_open`/`__dl_sym`/`__ccall_arr`
+//! and JIT-compiles embedded PTX 6.5 kernels via `cuModuleLoadData` (zero `nvcc`,
+//! zero CUDA Toolkit, zero `cuda.h`, zero C wrapper — works out-of-the-box on
+//! Kaggle / Colab NVIDIA Tesla T4, P100, V100, L4, A100, H100).
+//!
+//! When compiled without `--cuda` or when no NVIDIA GPU / `libcuda.so.1` is present,
+//! `init()` returns 0 cleanly so callers fall back to Vulkan or CPU AVX-512 / AVX2+FMA.
+
+import std.sys
+
+# CUDA Driver API function slots (24 x 8 = 192 B)
+buf _cu_fn[192]
+# Runtime state (16 x 8 = 128 B):
+#   0=ready, 8=dl_handle, 16=cu_dev, 24=cu_ctx, 32=cu_mod, 40=cu_stream,
+#   48=cu_event, 56=fn_ewise, 64=fn_matmul, 72=fn_rowop, 80=sm_count,
+#   88=cc_major, 96=cc_minor, 104=async_pending, 112=vram_mb, 120=dev_idx
+buf _cu_st[128]
+# User VRAM buffer table (64 slots x 16 B = 1024 B): +0=CUdeviceptr, +8=size
+buf _cu_bufs[1024]
+# Pool metadata (64 slots x 8 B = 512 B): 0=empty, 1=active, 2=pooled
+buf _cu_bmeta[512]
+# Pool stats (64 B): +0=used, +8=pooled, +16=peak, +24=limit, +32=hits, +40=misses
+buf _cu_pstat[64]
+# Scratch buffers for __ccall_arr, kernelParams, C strings, device name, and PTX assembly
+buf _cu_args[128]
+buf _cu_kvals[128]
+buf _cu_kptrs[128]
+buf _cu_str[128]
+buf _cu_name[264]
+buf _cu_out[32]
+buf _cu_ptx[16384]
+
+fn _fp() -> i64 { s = _cu_fn[0..192]; return sys.slice_ptr(s) }
+fn _sp() -> i64 { s = _cu_st[0..128]; return sys.slice_ptr(s) }
+fn _bp() -> i64 { s = _cu_bufs[0..1024]; return sys.slice_ptr(s) }
+fn _bmp() -> i64 { s = _cu_bmeta[0..512]; return sys.slice_ptr(s) }
+fn _psp() -> i64 { s = _cu_pstat[0..64]; return sys.slice_ptr(s) }
+fn _ap() -> i64 { s = _cu_args[0..128]; return sys.slice_ptr(s) }
+fn _kvp() -> i64 { s = _cu_kvals[0..128]; return sys.slice_ptr(s) }
+fn _kpp() -> i64 { s = _cu_kptrs[0..128]; return sys.slice_ptr(s) }
+fn _np() -> i64 { s = _cu_name[0..264]; return sys.slice_ptr(s) }
+fn _op() -> i64 { s = _cu_out[0..32]; return sys.slice_ptr(s) }
+fn _ptxp() -> i64 { s = _cu_ptx[0..16384]; return sys.slice_ptr(s) }
+
+fn _ld(p: i64, off: i64) -> i64 { return __mem_ld64(p + off) }
+fn _st(p: i64, off: i64, v: i64) -> i64 { return __mem_st64(p + off, v) }
+
+fn _cstr(src: []u8) -> i64 {
+    dst = sys.slice_ptr(_cu_str[0..128])
+    n = src.len
+    if n > 120 { n = 120 }
+    sp = sys.slice_ptr(src)
+    for i in 0..n {
+        w = __mem_ld64(sp + (i & -8))
+        _z = __mem_st8(dst + i, (w >> ((i & 7) * 8)) & 0xFF)
+    }
+    _z = __mem_st8(dst + n, 0)
+    return dst
+}
+
+fn _sym(h: i64, slot: i64, name: []u8) -> i64 {
+    p = __dl_sym(h, _cstr(name))
+    _z = _st(_fp(), slot * 8, p)
+    return p
+}
+
+fn _call(slot: i64, nargs: i64) -> i64 {
+    return __ccall_arr(_ld(_fp(), slot * 8), _ap(), nargs) & 0xFFFFFFFF
+}
+
+fn _call1(slot: i64, a0: i64) -> i64 {
+    _z = _st(_ap(), 0, a0); return _call(slot, 1)
+}
+fn _call2(slot: i64, a0: i64, a1: i64) -> i64 {
+    ap = _ap(); _z = _st(ap, 0, a0); _z = _st(ap, 8, a1); return _call(slot, 2)
+}
+fn _call3(slot: i64, a0: i64, a1: i64, a2: i64) -> i64 {
+    ap = _ap(); _z = _st(ap, 0, a0); _z = _st(ap, 8, a1); _z = _st(ap, 16, a2); return _call(slot, 3)
+}
+
+const _CU_INIT   = 0   # cuInit
+const _CU_DGCNT  = 1   # cuDeviceGetCount
+const _CU_DGET   = 2   # cuDeviceGet
+const _CU_DNAME  = 3   # cuDeviceGetName
+const _CU_DATTR  = 4   # cuDeviceGetAttribute
+const _CU_CCRT   = 5   # cuCtxCreate_v2
+const _CU_CDST   = 6   # cuCtxDestroy_v2
+const _CU_CSYNC  = 7   # cuCtxSynchronize
+const _CU_MALLOC = 8   # cuMemAlloc_v2
+const _CU_MFREE  = 9   # cuMemFree_v2
+const _CU_HTOD   = 10  # cuMemcpyHtoD_v2
+const _CU_DTOH   = 11  # cuMemcpyDtoH_v2
+const _CU_MLOAD  = 12  # cuModuleLoadData
+const _CU_MUNLD  = 13  # cuModuleUnload
+const _CU_MGFN   = 14  # cuModuleGetFunction
+const _CU_LAUNCH = 15  # cuLaunchKernel
+const _CU_SCRT   = 16  # cuStreamCreate
+const _CU_SDST   = 17  # cuStreamDestroy_v2
+const _CU_SSYNC  = 18  # cuStreamSynchronize
+const _CU_ECRT   = 19  # cuEventCreate
+const _CU_EDST   = 20  # cuEventDestroy_v2
+const _CU_EREC   = 21  # cuEventRecord
+const _CU_EQRY   = 22  # cuEventQuery
+const _CU_ESYNC  = 23  # cuEventSynchronize
+
+# Append string chunk to PTX staging buffer
+fn _ptx_app(pos: i64, s: []u8) -> i64 {
+    dst = _ptxp()
+    src = sys.slice_ptr(s)
+    n = s.len
+    for i in 0..n {
+        w = __mem_ld64(src + (i & -8))
+        _z = __mem_st8(dst + pos + i, (w >> ((i & 7) * 8)) & 0xFF)
+    }
+    _z = __mem_st8(dst + pos + n, 0)
+    return pos + n
+}
+
+/// Emits PTX 6.5 compute module (sm_60+: Pascal/Turing T4/Ampere/Ada/Hopper).
+/// Contains: strata_ewise_f32 (0..6), strata_matmul_f32 (16x16 tiled + ep 0/1/2),
+/// and strata_rowop_f32 (64-thread WG coalesced: bias/softmax/causal/ln/tr/relu_b/sgd).
+fn emit_ptx_module() -> i64 {
+    p = 0
+    p = _ptx_app(p, ".version 6.5\n.target sm_60\n.address_size 64\n")
+    # --- Kernel 1: strata_ewise_f32(A, B, C, n, op, alpha) ---
+    p = _ptx_app(p, ".visible .entry strata_ewise_f32(\n")
+    p = _ptx_app(p, " .param .u64 pA, .param .u64 pB, .param .u64 pC,\n")
+    p = _ptx_app(p, " .param .u32 pn, .param .u32 pop, .param .f32 pal) {\n")
+    p = _ptx_app(p, " .reg .pred %p<6>; .reg .u32 %r<10>; .reg .u64 %rd<10>; .reg .f32 %f<16>;\n")
+    p = _ptx_app(p, " mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x;\n")
+    p = _ptx_app(p, " mad.lo.u32 %r3, %r0, %r1, %r2; ld.param.u32 %r4, [pn];\n")
+    p = _ptx_app(p, " setp.ge.u32 %p0, %r3, %r4; @%p0 bra EW_END;\n")
+    p = _ptx_app(p, " ld.param.u64 %rd0, [pA]; ld.param.u64 %rd1, [pB]; ld.param.u64 %rd2, [pC];\n")
+    p = _ptx_app(p, " ld.param.u32 %r5, [pop]; ld.param.f32 %f10, [pal];\n")
+    p = _ptx_app(p, " mul.wide.u32 %rd3, %r3, 4; add.u64 %rd4, %rd0, %rd3; ld.global.f32 %f0, [%rd4];\n")
+    p = _ptx_app(p, " add.u64 %rd5, %rd1, %rd3; add.u64 %rd6, %rd2, %rd3;\n")
+    p = _ptx_app(p, " setp.gt.u32 %p1, %r5, 3; @%p1 bra EW_UN;\n")
+    p = _ptx_app(p, " ld.global.f32 %f1, [%rd5];\n")
+    p = _ptx_app(p, " setp.eq.u32 %p2, %r5, 0; @%p2 add.f32 %f2, %f0, %f1; @%p2 bra EW_ST;\n")
+    p = _ptx_app(p, " setp.eq.u32 %p2, %r5, 1; @%p2 sub.f32 %f2, %f0, %f1; @%p2 bra EW_ST;\n")
+    p = _ptx_app(p, " setp.eq.u32 %p2, %r5, 2; @%p2 mul.f32 %f2, %f0, %f1; @%p2 bra EW_ST;\n")
+    p = _ptx_app(p, " div.rn.f32 %f2, %f0, %f1; bra EW_ST;\n")
+    p = _ptx_app(p, "EW_UN:\n")
+    p = _ptx_app(p, " setp.eq.u32 %p2, %r5, 4; @%p2 max.f32 %f2, %f0, 0f00000000; @%p2 bra EW_ST;\n")
+    p = _ptx_app(p, " setp.eq.u32 %p2, %r5, 5; @%p2 mul.f32 %f2, %f0, %f10; @%p2 bra EW_ST;\n")
+    # GELU: 0.5*x*(1 + tanh(0.79788456*(x + 0.044715*x^3))), tanh(u)=1 - 2/(1 + exp(2u))
+    p = _ptx_app(p, " mul.f32 %f3, %f0, %f0; mul.f32 %f3, %f3, %f0;\n")
+    p = _ptx_app(p, " fma.rn.f32 %f4, %f3, 0f3D372713, %f0; mul.f32 %f4, %f4, 0f3F4C422A;\n")
+    p = _ptx_app(p, " mul.f32 %f5, %f4, 0f4038AA3B; ex2.approx.f32 %f6, %f5;\n") # 2*log2(e) = 2.885390 = 0x4038AA3B
+    p = _ptx_app(p, " add.f32 %f7, %f6, 0f3F800000; div.rn.f32 %f8, 0f40000000, %f7;\n")
+    p = _ptx_app(p, " sub.f32 %f9, 0f40000000, %f8; mul.f32 %f2, %f0, 0f3F000000; mul.f32 %f2, %f2, %f9;\n")
+    p = _ptx_app(p, "EW_ST: st.global.f32 [%rd6], %f2;\n")
+    p = _ptx_app(p, "EW_END: ret; }\n")
+
+    # --- Kernel 2: strata_matmul_f32(A, B, C, M, N, K, ep) (16x16 shared-mem tiled) ---
+    p = _ptx_app(p, ".visible .entry strata_matmul_f32(\n")
+    p = _ptx_app(p, " .param .u64 pA, .param .u64 pB, .param .u64 pC,\n")
+    p = _ptx_app(p, " .param .u32 pM, .param .u32 pN, .param .u32 pK, .param .u32 pEP) {\n")
+    p = _ptx_app(p, " .shared .align 4 .f32 As[256]; .shared .align 4 .f32 Bs[256];\n")
+    p = _ptx_app(p, " .reg .pred %p<8>; .reg .u32 %r<24>; .reg .u64 %rd<16>; .reg .f32 %f<16>;\n")
+    p = _ptx_app(p, " ld.param.u64 %rd0, [pA]; ld.param.u64 %rd1, [pB]; ld.param.u64 %rd2, [pC];\n")
+    p = _ptx_app(p, " ld.param.u32 %r0, [pM]; ld.param.u32 %r1, [pN]; ld.param.u32 %r2, [pK]; ld.param.u32 %r3, [pEP];\n")
+    p = _ptx_app(p, " mov.u32 %r4, %tid.x; mov.u32 %r5, %tid.y; mov.u32 %r6, %ctaid.x; mov.u32 %r7, %ctaid.y;\n")
+    p = _ptx_app(p, " mad.lo.u32 %r8, %r6, 16, %r4; mad.lo.u32 %r9, %r7, 16, %r5;\n") # col=%r8, row=%r9
+    p = _ptx_app(p, " mad.lo.u32 %r10, %r5, 16, %r4; mov.f32 %f0, 0f00000000; mov.u32 %r11, 0;\n") # lidx=%r10, acc=%f0, t=%r11
+    p = _ptx_app(p, " mov.u64 %rd10, As; mov.u64 %rd11, Bs;\n")
+    p = _ptx_app(p, " mul.wide.u32 %rd12, %r10, 4; add.u64 %rd13, %rd10, %rd12; add.u64 %rd14, %rd11, %rd12;\n")
+    p = _ptx_app(p, "MM_T: setp.ge.u32 %p0, %r11, %r2; @%p0 bra MM_DONE;\n")
+    p = _ptx_app(p, " add.u32 %r12, %r11, %r4; setp.lt.u32 %p1, %r9, %r0; setp.lt.u32 %p2, %r12, %r2; and.pred %p1, %p1, %p2;\n")
+    p = _ptx_app(p, " mov.f32 %f1, 0f00000000; @%p1 mad.lo.u32 %r13, %r9, %r2, %r12; @%p1 mul.wide.u32 %rd3, %r13, 4;\n")
+    p = _ptx_app(p, " @%p1 add.u64 %rd4, %rd0, %rd3; @%p1 ld.global.f32 %f1, [%rd4]; st.shared.f32 [%rd13], %f1;\n")
+    p = _ptx_app(p, " add.u32 %r14, %r11, %r5; setp.lt.u32 %p3, %r14, %r2; setp.lt.u32 %p4, %r8, %r1; and.pred %p3, %p3, %p4;\n")
+    p = _ptx_app(p, " mov.f32 %f2, 0f00000000; @%p3 mad.lo.u32 %r15, %r14, %r1, %r8; @%p3 mul.wide.u32 %rd5, %r15, 4;\n")
+    p = _ptx_app(p, " @%p3 add.u64 %rd6, %rd1, %rd5; @%p3 ld.global.f32 %f2, [%rd6]; st.shared.f32 [%rd14], %f2;\n")
+    p = _ptx_app(p, " bar.sync 0; mov.u32 %r16, 0;\n")
+    p = _ptx_app(p, "MM_K: setp.ge.u32 %p5, %r16, 16; @%p5 bra MM_KE;\n")
+    p = _ptx_app(p, " mad.lo.u32 %r17, %r5, 16, %r16; mul.wide.u32 %rd7, %r17, 4; add.u64 %rd7, %rd10, %rd7; ld.shared.f32 %f3, [%rd7];\n")
+    p = _ptx_app(p, " mad.lo.u32 %r18, %r16, 16, %r4; mul.wide.u32 %rd8, %r18, 4; add.u64 %rd8, %rd11, %rd8; ld.shared.f32 %f4, [%rd8];\n")
+    p = _ptx_app(p, " fma.rn.f32 %f0, %f3, %f4, %f0; add.u32 %r16, %r16, 1; bra MM_K;\n")
+    p = _ptx_app(p, "MM_KE: bar.sync 0; add.u32 %r11, %r11, 16; bra MM_T;\n")
+    p = _ptx_app(p, "MM_DONE: setp.lt.u32 %p6, %r9, %r0; setp.lt.u32 %p7, %r8, %r1; and.pred %p6, %p6, %p7; @!%p6 bra MM_RET;\n")
+    p = _ptx_app(p, " setp.eq.u32 %p7, %r3, 1; @%p7 max.f32 %f0, %f0, 0f00000000;\n")
+    p = _ptx_app(p, " setp.eq.u32 %p7, %r3, 2; @!%p7 bra MM_ST;\n")
+    p = _ptx_app(p, " mul.f32 %f5, %f0, %f0; mul.f32 %f5, %f5, %f0; fma.rn.f32 %f6, %f5, 0f3D372713, %f0;\n")
+    p = _ptx_app(p, " mul.f32 %f6, %f6, 0f3F4C422A; mul.f32 %f7, %f6, 0f4038AA3B; ex2.approx.f32 %f8, %f7;\n")
+    p = _ptx_app(p, " add.f32 %f9, %f8, 0f3F800000; div.rn.f32 %f10, 0f40000000, %f9; sub.f32 %f11, 0f40000000, %f10;\n")
+    p = _ptx_app(p, " mul.f32 %f0, %f0, 0f3F000000; mul.f32 %f0, %f0, %f11;\n")
+    p = _ptx_app(p, "MM_ST: mad.lo.u32 %r19, %r9, %r1, %r8; mul.wide.u32 %rd9, %r19, 4; add.u64 %rd9, %rd2, %rd9; st.global.f32 [%rd9], %f0;\n")
+    p = _ptx_app(p, "MM_RET: ret; }\n")
+
+    # --- Kernel 3: strata_rowop_f32(A, B, C, rows, cols, op, eps) (64 threads/row, WG shared reduce) ---
+    p = _ptx_app(p, ".visible .entry strata_rowop_f32(\n")
+    p = _ptx_app(p, " .param .u64 pA, .param .u64 pB, .param .u64 pC,\n")
+    p = _ptx_app(p, " .param .u32 pR, .param .u32 pCo, .param .u32 pOp, .param .f32 pEps) {\n")
+    p = _ptx_app(p, " .shared .align 4 .f32 sh[64];\n")
+    p = _ptx_app(p, " .reg .pred %p<8>; .reg .u32 %r<16>; .reg .u64 %rd<14>; .reg .f32 %f<14>;\n")
+    p = _ptx_app(p, " mov.u32 %r0, %ctaid.x; mov.u32 %r1, %tid.x;\n") # row=%r0, lid=%r1
+    p = _ptx_app(p, " ld.param.u32 %r2, [pR]; ld.param.u32 %r3, [pCo]; ld.param.u32 %r4, [pOp]; ld.param.f32 %f10, [pEps];\n")
+    p = _ptx_app(p, " setp.ge.u32 %p0, %r0, %r2; @%p0 bra RO_END;\n")
+    p = _ptx_app(p, " ld.param.u64 %rd0, [pA]; ld.param.u64 %rd1, [pB]; ld.param.u64 %rd2, [pC];\n")
+    p = _ptx_app(p, " mul.lo.u32 %r5, %r0, %r3; mov.u64 %rd10, sh; mul.wide.u32 %rd11, %r1, 4; add.u64 %rd12, %rd10, %rd11;\n")
+    # op == 0: add_bias
+    p = _ptx_app(p, " setp.ne.u32 %p1, %r4, 0; @%p1 bra RO_CHKSM;\n")
+    p = _ptx_app(p, " mov.u32 %r6, %r1;\n")
+    p = _ptx_app(p, "RO_B0: setp.ge.u32 %p2, %r6, %r3; @%p2 bra RO_END;\n")
+    p = _ptx_app(p, " add.u32 %r7, %r5, %r6; mul.wide.u32 %rd3, %r7, 4; mul.wide.u32 %rd4, %r6, 4;\n")
+    p = _ptx_app(p, " add.u64 %rd5, %rd0, %rd3; add.u64 %rd6, %rd1, %rd4; add.u64 %rd7, %rd2, %rd3;\n")
+    p = _ptx_app(p, " ld.global.f32 %f0, [%rd5]; ld.global.f32 %f1, [%rd6]; add.f32 %f2, %f0, %f1; st.global.f32 [%rd7], %f2;\n")
+    p = _ptx_app(p, " add.u32 %r6, %r6, 64; bra RO_B0;\n")
+    # op == 1 or 2: softmax / softmax_causal
+    p = _ptx_app(p, "RO_CHKSM: setp.ge.u32 %p1, %r4, 3; @%p1 bra RO_CHKLN;\n")
+    p = _ptx_app(p, " mov.u32 %r8, %r3; setp.eq.u32 %p2, %r4, 2; @%p2 add.u32 %r9, %r0, 1; @%p2 min.u32 %r8, %r8, %r9;\n")
+    p = _ptx_app(p, " mov.f32 %f0, 0fF1800000; mov.u32 %r6, %r1;\n") # -1e30 approx
+    p = _ptx_app(p, "RO_SM1: setp.ge.u32 %p2, %r6, %r8; @%p2 bra RO_SM1R;\n")
+    p = _ptx_app(p, " add.u32 %r7, %r5, %r6; mul.wide.u32 %rd3, %r7, 4; add.u64 %rd5, %rd0, %rd3; ld.global.f32 %f1, [%rd5];\n")
+    p = _ptx_app(p, " max.f32 %f0, %f0, %f1; add.u32 %r6, %r6, 64; bra RO_SM1;\n")
+    p = _ptx_app(p, "RO_SM1R: st.shared.f32 [%rd12], %f0; bar.sync 0; mov.u32 %r9, 32;\n")
+    p = _ptx_app(p, "RO_RMX: setp.eq.u32 %p2, %r9, 0; @%p2 bra RO_SM2S;\n")
+    p = _ptx_app(p, " setp.lt.u32 %p3, %r1, %r9; @!%p3 bra RO_RMXN;\n")
+    p = _ptx_app(p, " add.u32 %r10, %r1, %r9; mul.wide.u32 %rd8, %r10, 4; add.u64 %rd8, %rd10, %rd8;\n")
+    p = _ptx_app(p, " ld.shared.f32 %f1, [%rd12]; ld.shared.f32 %f2, [%rd8]; max.f32 %f1, %f1, %f2; st.shared.f32 [%rd12], %f1;\n")
+    p = _ptx_app(p, "RO_RMXN: bar.sync 0; shr.u32 %r9, %r9, 1; bra RO_RMX;\n")
+    p = _ptx_app(p, "RO_SM2S: ld.shared.f32 %f3, [%rd10]; bar.sync 0; mov.f32 %f4, 0f00000000; mov.u32 %r6, %r1;\n")
+    p = _ptx_app(p, "RO_SM2: setp.ge.u32 %p2, %r6, %r3; @%p2 bra RO_SM2R;\n")
+    p = _ptx_app(p, " add.u32 %r7, %r5, %r6; mul.wide.u32 %rd3, %r7, 4; add.u64 %rd5, %rd0, %rd3; add.u64 %rd7, %rd2, %rd3;\n")
+    p = _ptx_app(p, " setp.lt.u32 %p3, %r6, %r8; mov.f32 %f5, 0f00000000; @!%p3 bra RO_SM2W;\n")
+    p = _ptx_app(p, " ld.global.f32 %f1, [%rd5]; sub.f32 %f1, %f1, %f3; mul.f32 %f1, %f1, 0f3FB8AA3B; ex2.approx.f32 %f5, %f1;\n")
+    p = _ptx_app(p, " add.f32 %f4, %f4, %f5;\n")
+    p = _ptx_app(p, "RO_SM2W: st.global.f32 [%rd7], %f5; add.u32 %r6, %r6, 64; bra RO_SM2;\n")
+    p = _ptx_app(p, "RO_SM2R: st.shared.f32 [%rd12], %f4; bar.sync 0; mov.u32 %r9, 32;\n")
+    p = _ptx_app(p, "RO_RSM: setp.eq.u32 %p2, %r9, 0; @%p2 bra RO_SM3S;\n")
+    p = _ptx_app(p, " setp.lt.u32 %p3, %r1, %r9; @!%p3 bra RO_RSMN;\n")
+    p = _ptx_app(p, " add.u32 %r10, %r1, %r9; mul.wide.u32 %rd8, %r10, 4; add.u64 %rd8, %rd10, %rd8;\n")
+    p = _ptx_app(p, " ld.shared.f32 %f1, [%rd12]; ld.shared.f32 %f2, [%rd8]; add.f32 %f1, %f1, %f2; st.shared.f32 [%rd12], %f1;\n")
+    p = _ptx_app(p, "RO_RSMN: bar.sync 0; shr.u32 %r9, %r9, 1; bra RO_RSM;\n")
+    p = _ptx_app(p, "RO_SM3S: ld.shared.f32 %f6, [%rd10]; div.rn.f32 %f7, 0f3F800000, %f6; mov.u32 %r6, %r1;\n")
+    p = _ptx_app(p, "RO_SM3: setp.ge.u32 %p2, %r6, %r3; @%p2 bra RO_END;\n")
+    p = _ptx_app(p, " add.u32 %r7, %r5, %r6; mul.wide.u32 %rd3, %r7, 4; add.u64 %rd7, %rd2, %rd3;\n")
+    p = _ptx_app(p, " ld.global.f32 %f1, [%rd7]; mul.f32 %f1, %f1, %f7; st.global.f32 [%rd7], %f1; add.u32 %r6, %r6, 64; bra RO_SM3;\n")
+    # op == 3 or 4: layernorm / layernorm_affine
+    p = _ptx_app(p, "RO_CHKLN: setp.ge.u32 %p1, %r4, 5; @%p1 bra RO_BWD;\n")
+    p = _ptx_app(p, " cvt.rn.f32.u32 %f11, %r3; mov.f32 %f0, 0f00000000; mov.u32 %r6, %r1;\n")
+    p = _ptx_app(p, "RO_LN1: setp.ge.u32 %p2, %r6, %r3; @%p2 bra RO_LN1R;\n")
+    p = _ptx_app(p, " add.u32 %r7, %r5, %r6; mul.wide.u32 %rd3, %r7, 4; add.u64 %rd5, %rd0, %rd3; ld.global.f32 %f1, [%rd5];\n")
+    p = _ptx_app(p, " add.f32 %f0, %f0, %f1; add.u32 %r6, %r6, 64; bra RO_LN1;\n")
+    p = _ptx_app(p, "RO_LN1R: st.shared.f32 [%rd12], %f0; bar.sync 0; mov.u32 %r9, 32;\n")
+    p = _ptx_app(p, "RO_RL1: setp.eq.u32 %p2, %r9, 0; @%p2 bra RO_LN2S;\n")
+    p = _ptx_app(p, " setp.lt.u32 %p3, %r1, %r9; @!%p3 bra RO_RL1N;\n")
+    p = _ptx_app(p, " add.u32 %r10, %r1, %r9; mul.wide.u32 %rd8, %r10, 4; add.u64 %rd8, %rd10, %rd8;\n")
+    p = _ptx_app(p, " ld.shared.f32 %f1, [%rd12]; ld.shared.f32 %f2, [%rd8]; add.f32 %f1, %f1, %f2; st.shared.f32 [%rd12], %f1;\n")
+    p = _ptx_app(p, "RO_RL1N: bar.sync 0; shr.u32 %r9, %r9, 1; bra RO_RL1;\n")
+    p = _ptx_app(p, "RO_LN2S: ld.shared.f32 %f3, [%rd10]; bar.sync 0; div.rn.f32 %f3, %f3, %f11; mov.f32 %f4, 0f00000000; mov.u32 %r6, %r1;\n")
+    p = _ptx_app(p, "RO_LN2: setp.ge.u32 %p2, %r6, %r3; @%p2 bra RO_LN2R;\n")
+    p = _ptx_app(p, " add.u32 %r7, %r5, %r6; mul.wide.u32 %rd3, %r7, 4; add.u64 %rd5, %rd0, %rd3; ld.global.f32 %f1, [%rd5];\n")
+    p = _ptx_app(p, " sub.f32 %f2, %f1, %f3; fma.rn.f32 %f4, %f2, %f2, %f4; add.u32 %r6, %r6, 64; bra RO_LN2;\n")
+    p = _ptx_app(p, "RO_LN2R: st.shared.f32 [%rd12], %f4; bar.sync 0; mov.u32 %r9, 32;\n")
+    p = _ptx_app(p, "RO_RL2: setp.eq.u32 %p2, %r9, 0; @%p2 bra RO_LN3S;\n")
+    p = _ptx_app(p, " setp.lt.u32 %p3, %r1, %r9; @!%p3 bra RO_RL2N;\n")
+    p = _ptx_app(p, " add.u32 %r10, %r1, %r9; mul.wide.u32 %rd8, %r10, 4; add.u64 %rd8, %rd10, %rd8;\n")
+    p = _ptx_app(p, " ld.shared.f32 %f1, [%rd12]; ld.shared.f32 %f2, [%rd8]; add.f32 %f1, %f1, %f2; st.shared.f32 [%rd12], %f1;\n")
+    p = _ptx_app(p, "RO_RL2N: bar.sync 0; shr.u32 %r9, %r9, 1; bra RO_RL2;\n")
+    p = _ptx_app(p, "RO_LN3S: ld.shared.f32 %f5, [%rd10]; div.rn.f32 %f5, %f5, %f11; add.f32 %f5, %f5, %f10; rsqrt.approx.f32 %f6, %f5; mov.u32 %r6, %r1;\n")
+    p = _ptx_app(p, "RO_LN3: setp.ge.u32 %p2, %r6, %r3; @%p2 bra RO_END;\n")
+    p = _ptx_app(p, " add.u32 %r7, %r5, %r6; mul.wide.u32 %rd3, %r7, 4; add.u64 %rd5, %rd0, %rd3; add.u64 %rd7, %rd2, %rd3;\n")
+    p = _ptx_app(p, " ld.global.f32 %f1, [%rd5]; sub.f32 %f1, %f1, %f3; mul.f32 %f7, %f1, %f6;\n")
+    p = _ptx_app(p, " setp.eq.u32 %p4, %r4, 4; @!%p4 bra RO_LN3W;\n")
+    p = _ptx_app(p, " mul.wide.u32 %rd4, %r6, 4; add.u64 %rd6, %rd1, %rd4; ld.global.f32 %f8, [%rd6];\n")
+    p = _ptx_app(p, " add.u32 %r11, %r3, %r6; mul.wide.u32 %rd9, %r11, 4; add.u64 %rd9, %rd1, %rd9; ld.global.f32 %f9, [%rd9];\n")
+    p = _ptx_app(p, " fma.rn.f32 %f7, %f7, %f8, %f9;\n")
+    p = _ptx_app(p, "RO_LN3W: st.global.f32 [%rd7], %f7; add.u32 %r6, %r6, 64; bra RO_LN3;\n")
+    # op == 5 (transpose), 6 (relu_bwd), 7 (sgd_step)
+    p = _ptx_app(p, "RO_BWD: mov.u32 %r6, %r1;\n")
+    p = _ptx_app(p, "RO_BW0: setp.ge.u32 %p2, %r6, %r3; @%p2 bra RO_END;\n")
+    p = _ptx_app(p, " add.u32 %r7, %r5, %r6; mul.wide.u32 %rd3, %r7, 4; add.u64 %rd5, %rd0, %rd3; ld.global.f32 %f0, [%rd5];\n")
+    p = _ptx_app(p, " setp.ne.u32 %p3, %r4, 5; @%p3 bra RO_BW67;\n")
+    p = _ptx_app(p, " mad.lo.u32 %r8, %r6, %r2, %r0; mul.wide.u32 %rd4, %r8, 4; add.u64 %rd7, %rd2, %rd4; st.global.f32 [%rd7], %f0;\n")
+    p = _ptx_app(p, " add.u32 %r6, %r6, 64; bra RO_BW0;\n")
+    p = _ptx_app(p, "RO_BW67: add.u64 %rd6, %rd1, %rd3; add.u64 %rd7, %rd2, %rd3; ld.global.f32 %f1, [%rd6];\n")
+    p = _ptx_app(p, " setp.eq.u32 %p4, %r4, 6; @!%p4 bra RO_BW7;\n")
+    p = _ptx_app(p, " setp.gt.f32 %p5, %f0, 0f00000000; selp.f32 %f2, %f1, 0f00000000, %p5; st.global.f32 [%rd7], %f2;\n")
+    p = _ptx_app(p, " add.u32 %r6, %r6, 64; bra RO_BW0;\n")
+    p = _ptx_app(p, "RO_BW7: mul.f32 %f3, %f10, %f1; sub.f32 %f2, %f0, %f3; st.global.f32 [%rd7], %f2;\n")
+    p = _ptx_app(p, " add.u32 %r6, %r6, 64; bra RO_BW0;\n")
+    p = _ptx_app(p, "RO_END: ret; }\n")
+    return p
+}
+
+fn available() -> i64 { return _ld(_sp(), 0) }
+fn sm_count() -> i64 { if available() == 0 { return 0 }; return _ld(_sp(), 80) }
+fn cc_major() -> i64 { if available() == 0 { return 0 }; return _ld(_sp(), 88) }
+fn cc_minor() -> i64 { if available() == 0 { return 0 }; return _ld(_sp(), 96) }
+
+fn device_name(dst_ptr: i64, max_len: i64) -> i64 {
+    if available() == 0 or dst_ptr == 0 or max_len <= 0 { return 0 }
+    src = _np()
+    i = 0
+    loop i < max_len - 1 {
+        w = __mem_ld64(src + (i & -8))
+        ch = (w >> ((i & 7) * 8)) & 0xFF
+        if ch == 0 { _z = __mem_st8(dst_ptr + i, 0); return i }
+        _z = __mem_st8(dst_ptr + i, ch)
+        i = i + 1
+    }
+    _z = __mem_st8(dst_ptr + i, 0)
+    return i
+}
+
+fn _init_fail() -> i64 {
+    sp = _sp()
+    ev = _ld(sp, 48); if ev != 0 { _z = _call1(_CU_EDST, ev); _z = _st(sp, 48, 0) }
+    st = _ld(sp, 40); if st != 0 { _z = _call1(_CU_SDST, st); _z = _st(sp, 40, 0) }
+    md = _ld(sp, 32); if md != 0 { _z = _call1(_CU_MUNLD, md); _z = _st(sp, 32, 0) }
+    cx = _ld(sp, 24); if cx != 0 { _z = _call1(_CU_CDST, cx); _z = _st(sp, 24, 0) }
+    h = _ld(sp, 8); if h != 0 { _z = __dl_close(h); _z = _st(sp, 8, 0) }
+    _z = _st(sp, 0, 0)
+    return 0
+}
+
+/// Initializes NVIDIA CUDA Driver API (`libcuda.so.1`) and JIT-compiles PTX 6.5 kernels.
+/// Returns 1 if an NVIDIA GPU is ready, 0 otherwise.
+fn init() -> i64 {
+    if available() == 1 { return 1 }
+    h = __dl_open(_cstr("libcuda.so.1"))
+    if h == 0 { h = __dl_open(_cstr("libcuda.so")) }
+    if h == 0 { return 0 }
+    _z = _st(_sp(), 8, h)
+    ok = 1
+    if _sym(h, _CU_INIT, "cuInit") == 0 { ok = 0 }
+    if _sym(h, _CU_DGCNT, "cuDeviceGetCount") == 0 { ok = 0 }
+    if _sym(h, _CU_DGET, "cuDeviceGet") == 0 { ok = 0 }
+    if _sym(h, _CU_DNAME, "cuDeviceGetName") == 0 { ok = 0 }
+    if _sym(h, _CU_DATTR, "cuDeviceGetAttribute") == 0 { ok = 0 }
+    if _sym(h, _CU_CCRT, "cuCtxCreate_v2") == 0 { ok = 0 }
+    if _sym(h, _CU_CDST, "cuCtxDestroy_v2") == 0 { ok = 0 }
+    if _sym(h, _CU_CSYNC, "cuCtxSynchronize") == 0 { ok = 0 }
+    if _sym(h, _CU_MALLOC, "cuMemAlloc_v2") == 0 { ok = 0 }
+    if _sym(h, _CU_MFREE, "cuMemFree_v2") == 0 { ok = 0 }
+    if _sym(h, _CU_HTOD, "cuMemcpyHtoD_v2") == 0 { ok = 0 }
+    if _sym(h, _CU_DTOH, "cuMemcpyDtoH_v2") == 0 { ok = 0 }
+    if _sym(h, _CU_MLOAD, "cuModuleLoadData") == 0 { ok = 0 }
+    if _sym(h, _CU_MUNLD, "cuModuleUnload") == 0 { ok = 0 }
+    if _sym(h, _CU_MGFN, "cuModuleGetFunction") == 0 { ok = 0 }
+    if _sym(h, _CU_LAUNCH, "cuLaunchKernel") == 0 { ok = 0 }
+    if _sym(h, _CU_SCRT, "cuStreamCreate") == 0 { ok = 0 }
+    if _sym(h, _CU_SDST, "cuStreamDestroy_v2") == 0 { ok = 0 }
+    if _sym(h, _CU_SSYNC, "cuStreamSynchronize") == 0 { ok = 0 }
+    if _sym(h, _CU_ECRT, "cuEventCreate") == 0 { ok = 0 }
+    if _sym(h, _CU_EDST, "cuEventDestroy_v2") == 0 { ok = 0 }
+    if _sym(h, _CU_EREC, "cuEventRecord") == 0 { ok = 0 }
+    if _sym(h, _CU_EQRY, "cuEventQuery") == 0 { ok = 0 }
+    if _sym(h, _CU_ESYNC, "cuEventSynchronize") == 0 { ok = 0 }
+    if ok == 0 { return _init_fail() }
+
+    if _call1(_CU_INIT, 0) != 0 { return _init_fail() }
+    op = _op()
+    _z = _st(op, 0, 0)
+    if _call1(_CU_DGCNT, op) != 0 { return _init_fail() }
+    cnt = _ld(op, 0) & 0xFFFFFFFF
+    if cnt <= 0 { return _init_fail() }
+    if cnt > 8 { cnt = 8 }
+
+    # Pick NVIDIA GPU with highest SM count (attr 16 = MULTIPROCESSOR_COUNT)
+    best_dev = 0; best_sm = -1; best_maj = 0; best_min = 0
+    for i in 0..cnt {
+        _z = _st(op, 0, 0)
+        if _call2(_CU_DGET, op, i) == 0 {
+            d = _ld(op, 0) & 0xFFFFFFFF
+            _z = _st(op, 8, 0); _z = _call3(_CU_DATTR, op + 8, 16, d)
+            sm = _ld(op, 8) & 0xFFFFFFFF
+            if sm > best_sm {
+                best_sm = sm; best_dev = d
+                _z = _st(op, 8, 0); _z = _call3(_CU_DATTR, op + 8, 75, d); best_maj = _ld(op, 8) & 0xFFFFFFFF
+                _z = _st(op, 8, 0); _z = _call3(_CU_DATTR, op + 8, 76, d); best_min = _ld(op, 8) & 0xFFFFFFFF
+            }
+        }
+    }
+    sp = _sp()
+    _z = _st(sp, 16, best_dev); _z = _st(sp, 80, best_sm)
+    _z = _st(sp, 88, best_maj); _z = _st(sp, 96, best_min)
+    _z = _call3(_CU_DNAME, _np(), 255, best_dev)
+
+    # Create CUDA context, stream, event & JIT-compile embedded PTX 6.5 module
+    _z = _st(op, 0, 0)
+    if _call3(_CU_CCRT, op, 0, best_dev) != 0 { return _init_fail() }
+    _z = _st(sp, 24, _ld(op, 0))
+    _z = _st(op, 0, 0)
+    if _call2(_CU_SCRT, op, 0) != 0 { return _init_fail() }
+    _z = _st(sp, 40, _ld(op, 0))
+    _z = _st(op, 0, 0)
+    if _call2(_CU_ECRT, op, 2) != 0 { return _init_fail() } # CU_EVENT_DISABLE_TIMING = 2
+    _z = _st(sp, 48, _ld(op, 0))
+
+    _z = emit_ptx_module()
+    _z = _st(op, 0, 0)
+    if _call2(_CU_MLOAD, op, _ptxp()) != 0 { return _init_fail() }
+    md = _ld(op, 0)
+    _z = _st(sp, 32, md)
+
+    _z = _st(op, 0, 0)
+    if _call3(_CU_MGFN, op, md, _cstr("strata_ewise_f32")) != 0 { return _init_fail() }
+    _z = _st(sp, 56, _ld(op, 0))
+    _z = _st(op, 0, 0)
+    if _call3(_CU_MGFN, op, md, _cstr("strata_matmul_f32")) != 0 { return _init_fail() }
+    _z = _st(sp, 64, _ld(op, 0))
+    _z = _st(op, 0, 0)
+    if _call3(_CU_MGFN, op, md, _cstr("strata_rowop_f32")) != 0 { return _init_fail() }
+    _z = _st(sp, 72, _ld(op, 0))
+
+    _z = _st(sp, 0, 1)
+    return 1
+}
+
+# --- VRAM Buffer Pool & Memory Pressure ---
+fn mem_used() -> i64 { return _ld(_psp(), 0) }
+fn mem_pooled() -> i64 { return _ld(_psp(), 8) }
+fn mem_peak() -> i64 { return _ld(_psp(), 16) }
+fn mem_limit() -> i64 { return _ld(_psp(), 24) }
+fn pool_hits() -> i64 { return _ld(_psp(), 32) }
+fn pool_misses() -> i64 { return _ld(_psp(), 40) }
+fn set_mem_limit(limit_bytes: i64) -> i64 {
+    if limit_bytes < 0 { return -1 }
+    _z = _st(_psp(), 24, limit_bytes)
+    return 0
+}
+
+fn _buf_slot(h: i64) -> i64 {
+    if h < 1 or h > 64 { return -1 }
+    if _ld(_bmp(), (h - 1) * 8) != 1 { return -1 }
+    return (h - 1) * 16
+}
+
+fn pool_trim() -> i64 {
+    if available() == 0 { return 0 }
+    bp = _bp(); bmp = _bmp(); ps = _psp()
+    reclaimed = 0
+    for i in 0..64 {
+        if _ld(bmp, i * 8) == 2 {
+            dp = _ld(bp, i * 16); sz = _ld(bp, i * 16 + 8)
+            if dp != 0 { _z = _call1(_CU_MFREE, dp) }
+            _z = _st(bp, i * 16, 0); _z = _st(bp, i * 16 + 8, 0); _z = _st(bmp, i * 8, 0)
+            reclaimed = reclaimed + sz
+        }
+    }
+    _z = _st(ps, 8, 0)
+    return reclaimed
+}
+
+fn buf_alloc(nbytes: i64) -> i64 {
+    if available() == 0 or nbytes <= 0 { return 0 }
+    asz = (nbytes + 63) & -64
+    bp = _bp(); bmp = _bmp(); ps = _psp()
+    lim = _ld(ps, 24)
+    # 1) Best-fit reuse from VRAM pool
+    best = -1; best_sz = 0
+    for i in 0..64 {
+        if _ld(bmp, i * 8) == 2 {
+            csz = _ld(bp, i * 16 + 8)
+            if csz >= asz and csz <= asz * 2 {
+                if best < 0 or csz < best_sz { best = i; best_sz = csz }
+            }
+        }
+    }
+    if best >= 0 {
+        if lim > 0 and _ld(ps, 0) + best_sz > lim { return 0 }
+        _z = _st(bmp, best * 8, 1)
+        used = _ld(ps, 0) + best_sz
+        _z = _st(ps, 0, used); _z = _st(ps, 8, _ld(ps, 8) - best_sz)
+        if used > _ld(ps, 16) { _z = _st(ps, 16, used) }
+        _z = _st(ps, 32, _ld(ps, 32) + 1)
+        return best + 1
+    }
+    if lim > 0 and _ld(ps, 0) + asz > lim {
+        _z = pool_trim()
+        if _ld(ps, 0) + asz > lim { return 0 }
+    }
+    slot = -1
+    for i in 0..64 { if slot < 0 and _ld(bmp, i * 8) == 0 { slot = i } }
+    if slot < 0 { _z = pool_trim(); for i in 0..64 { if slot < 0 and _ld(bmp, i * 8) == 0 { slot = i } } }
+    if slot < 0 { return 0 }
+    op = _op(); _z = _st(op, 0, 0)
+    if _call2(_CU_MALLOC, op, asz) != 0 { return 0 }
+    _z = _st(bp, slot * 16, _ld(op, 0)); _z = _st(bp, slot * 16 + 8, asz); _z = _st(bmp, slot * 8, 1)
+    used = _ld(ps, 0) + asz
+    _z = _st(ps, 0, used)
+    if used > _ld(ps, 16) { _z = _st(ps, 16, used) }
+    _z = _st(ps, 40, _ld(ps, 40) + 1)
+    return slot + 1
+}
+
+fn buf_free(h: i64) -> i64 {
+    off = _buf_slot(h)
+    if off < 0 { return -1 }
+    sz = _ld(_bp(), off + 8)
+    _z = _st(_bmp(), (h - 1) * 8, 2)
+    ps = _psp()
+    _z = _st(ps, 0, _ld(ps, 0) - sz); _z = _st(ps, 8, _ld(ps, 8) + sz)
+    return 0
+}
+
+fn buf_upload(h: i64, src_ptr: i64, nbytes: i64) -> i64 {
+    off = _buf_slot(h)
+    if off < 0 or src_ptr == 0 or nbytes <= 0 { return -1 }
+    if _call3(_CU_HTOD, _ld(_bp(), off), src_ptr, nbytes) != 0 { return -1 }
+    return 0
+}
+
+fn buf_download(h: i64, dst_ptr: i64, nbytes: i64) -> i64 {
+    off = _buf_slot(h)
+    if off < 0 or dst_ptr == 0 or nbytes <= 0 { return -1 }
+    if _ld(_sp(), 104) != 0 { _z = stream_sync() }
+    if _call3(_CU_DTOH, dst_ptr, _ld(_bp(), off), nbytes) != 0 { return -1 }
+    return 0
+}
+
+# --- Stream / Async Event Synchronization ---
+fn stream_sync() -> i64 {
+    if available() == 0 { return -1 }
+    rc = _call1(_CU_SSYNC, _ld(_sp(), 40))
+    _z = _st(_sp(), 104, 0)
+    if rc != 0 { return -1 }
+    return 0
+}
+
+fn event_record_async() -> i64 {
+    if available() == 0 { return -1 }
+    sp = _sp()
+    if _call2(_CU_EREC, _ld(sp, 48), _ld(sp, 40)) != 0 { return -1 }
+    _z = _st(sp, 104, 1)
+    return 1
+}
+
+fn event_ready() -> i64 {
+    if available() == 0 { return 1 }
+    if _ld(_sp(), 104) == 0 { return 1 }
+    if _call1(_CU_EQRY, _ld(_sp(), 48)) == 0 { _z = _st(_sp(), 104, 0); return 1 }
+    return 0
+}
+
+fn event_wait() -> i64 {
+    if available() == 0 { return 0 }
+    if _ld(_sp(), 104) == 0 { return 0 }
+    rc = _call1(_CU_ESYNC, _ld(_sp(), 48))
+    _z = _st(_sp(), 104, 0)
+    if rc != 0 { return -1 }
+    return 0
+}
+
+fn _launch(fn_ptr: i64, gx: i64, gy: i64, bx: i64, by: i64) -> i64 {
+    ap = _ap()
+    _z = _st(ap, 0, fn_ptr)
+    _z = _st(ap, 8, gx); _z = _st(ap, 16, gy); _z = _st(ap, 24, 1)
+    _z = _st(ap, 32, bx); _z = _st(ap, 40, by); _z = _st(ap, 48, 1)
+    _z = _st(ap, 56, 0); _z = _st(ap, 64, _ld(_sp(), 40))
+    _z = _st(ap, 72, _kpp()); _z = _st(ap, 80, 0)
+    if _call(_CU_LAUNCH, 11) != 0 { return -1 }
+    return 0
+}
+
+fn ewise_buf(op: i64, hA: i64, hB: i64, hC: i64, n: i64, alpha: f64) -> i64 {
+    if available() == 0 { return -1 }
+    if n <= 0 { return 0 }
+    oA = _buf_slot(hA); oC = _buf_slot(hC)
+    if oA < 0 or oC < 0 { return -1 }
+    bp = _bp(); dA = _ld(bp, oA); dC = _ld(bp, oC); dB = dA
+    if hB != 0 { oB = _buf_slot(hB); if oB < 0 { return -1 }; dB = _ld(bp, oB) }
+    kv = _kvp(); kp = _kpp()
+    _z = _st(kv, 0, dA); _z = _st(kv, 8, dB); _z = _st(kv, 16, dC)
+    _z = _st(kv, 24, n); _z = _st(kv, 32, op); _z = __f32_set_at(kv + 40, 0, f64_bits(alpha))
+    for i in 0..6 { _z = _st(kp, i * 8, kv + i * 8) }
+    return _launch(_ld(_sp(), 56), (n + 255) / 256, 1, 256, 1)
+}
+
+fn matmul_buf_ep(hA: i64, hB: i64, hC: i64, m: i64, n: i64, k: i64, ep: i64) -> i64 {
+    if available() == 0 { return -1 }
+    if m <= 0 or n <= 0 or k <= 0 { return 0 }
+    oA = _buf_slot(hA); oB = _buf_slot(hB); oC = _buf_slot(hC)
+    if oA < 0 or oB < 0 or oC < 0 { return -1 }
+    bp = _bp(); kv = _kvp(); kp = _kpp()
+    _z = _st(kv, 0, _ld(bp, oA)); _z = _st(kv, 8, _ld(bp, oB)); _z = _st(kv, 16, _ld(bp, oC))
+    _z = _st(kv, 24, m); _z = _st(kv, 32, n); _z = _st(kv, 40, k); _z = _st(kv, 48, ep)
+    for i in 0..7 { _z = _st(kp, i * 8, kv + i * 8) }
+    return _launch(_ld(_sp(), 64), (n + 15) / 16, (m + 15) / 16, 16, 16)
+}
+
+fn rowop_buf(op: i64, hA: i64, hB: i64, hC: i64, rows: i64, cols: i64, eps: f64) -> i64 {
+    if available() == 0 { return -1 }
+    if rows <= 0 or cols <= 0 { return 0 }
+    oA = _buf_slot(hA); oC = _buf_slot(hC)
+    if oA < 0 or oC < 0 { return -1 }
+    bp = _bp(); dA = _ld(bp, oA); dC = _ld(bp, oC); dB = dA
+    if hB != 0 { oB = _buf_slot(hB); if oB < 0 { return -1 }; dB = _ld(bp, oB) }
+    kv = _kvp(); kp = _kpp()
+    _z = _st(kv, 0, dA); _z = _st(kv, 8, dB); _z = _st(kv, 16, dC)
+    _z = _st(kv, 24, rows); _z = _st(kv, 32, cols); _z = _st(kv, 40, op)
+    _z = __f32_set_at(kv + 48, 0, f64_bits(eps))
+    for i in 0..7 { _z = _st(kp, i * 8, kv + i * 8) }
+    return _launch(_ld(_sp(), 72), rows, 1, 64, 1)
+}
+
+fn shutdown() -> i64 {
+    if available() == 0 { return 0 }
+    _z = stream_sync()
+    bp = _bp(); bmp = _bmp()
+    for i in 0..64 {
+        st = _ld(bmp, i * 8)
+        if st != 0 {
+            dp = _ld(bp, i * 16)
+            if dp != 0 { _z = _call1(_CU_MFREE, dp) }
+            _z = _st(bp, i * 16, 0); _z = _st(bp, i * 16 + 8, 0); _z = _st(bmp, i * 8, 0)
+        }
+    }
+    ps = _psp()
+    _z = _st(ps, 0, 0); _z = _st(ps, 8, 0); _z = _st(ps, 16, 0); _z = _st(ps, 32, 0); _z = _st(ps, 40, 0)
+    _z = _init_fail()
+    return 0
+}

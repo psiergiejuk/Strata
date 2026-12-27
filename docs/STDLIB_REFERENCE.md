@@ -1,6 +1,6 @@
-# STRATA Standard Library Reference (68 Modules)
+# STRATA Standard Library Reference (69 Modules)
 
-Complete reference for all **68** `std.*` modules (`68/68` pass `strata core-level --check-imports` with zero `E6010` / `E6900`). Every module is opt-in and **tree-shaken to 0 bytes** when unused. Zero `extern "C"`, zero `malloc()`, zero `free()` (enforced by Golden Rule G4).
+Complete reference for all **69** `std.*` modules (`69/69` pass `strata core-level --check-imports` with zero `E6010` / `E6900`). Every module is opt-in and **tree-shaken to 0 bytes** when unused. Zero `extern "C"`, zero `malloc()`, zero `free()` (enforced by Golden Rule G4).
 
 Import syntax: `import std.<name>` — called via `<name>.<fn>(...)`.
 
@@ -276,6 +276,10 @@ Zero-libc networking with a **32-slot lock-free `atomic.cas` scratch pool** for 
 - Instanced textured/rotated sprite emitters (`0 VBO`, `TRIANGLE_STRIP`, `set=0 binding=0` `64 B/sprite` w/ `angle_rad` rotation & `flags` `bit0=flip_x`/`bit1=flip_y`, `set=0 binding=1` `OpTypeSampledImage` 2D): `emit_sprite_uv_vert(dst_ptr: i64) -> i64` (`2,932 B`), `emit_sprite_uv_frag(dst_ptr: i64) -> i64` (`540 B`).
 
 ### `std.vulkan` (`1,546` L) — Opt-In Vulkan Compute Runtime (`--vulkan`)
+
+### `std.cuda` (`618` L) — Opt-In NVIDIA CUDA Driver API Runtime (`--cuda`, PTX 6.5 JIT)
+- Direct in-process `libcuda.so.1` via `__dl_open`/`__dl_sym`/`__ccall_arr` (zero `nvcc`, zero CUDA Toolkit, zero `cuda.h` — runs out-of-the-box on Kaggle/Colab Tesla T4, P100, V100, L4, A100, H100).
+- Embedded PTX 6.5 compute kernels (`ewise_f32` 0..6, 16x16 tiled `matmul_f32` + ReLU/GELU epilogue, 64-thread WG-coalesced `rowop_f32` for `add_bias`/`softmax`/`softmax_causal`/`layernorm`/`transpose`/`relu_backward`/`sgd_step`), VRAM memory pool + pressure limits, and async `CUstream`/`CUevent` synchronization. Auto-detected first by `std.tensor_gpu.init()`.
 - `available()`, `device_type()`, `device_name(dst_ptr, max_len)`, `init()`, `ewise_f32(op, a_ptr, b_ptr, out_ptr, n, alpha)`, `add_f32`, `sub_f32`, `mul_f32`, `div_f32`, `relu_f32`, `scale_f32`, `gelu_f32`, `matmul_f32(a_ptr, b_ptr, out_ptr, m, n, k)`, `shutdown()`.
 
 ---

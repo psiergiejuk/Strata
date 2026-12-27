@@ -1,0 +1,57 @@
+//! Tests for std.cuda (Pure-STRATA NVIDIA CUDA Driver API + PTX 6.5 JIT).
+//!
+//! Runs in both static/no-NVIDIA mode (verifies PTX emission & graceful fallback)
+//! and live `--cuda` mode on NVIDIA GPUs (e.g. Kaggle/Colab Tesla T4).
+
+import std.cuda
+import std.tensor
+
+fn _abs_f(x: f64) -> f64 { if x < 0.0 { return 0.0 - x }; return x }
+
+@tag("std")
+test "cuda PTX 6.5 emitter and runtime lifecycle (live when --cuda + NVIDIA GPU)" {
+    ptx_len = cuda.emit_ptx_module()
+    assert(ptx_len > 3000)
+
+    ok = cuda.init()
+    if ok != 1 {
+        assert(cuda.available() == 0)
+        assert(cuda.sm_count() == 0 and cuda.cc_major() == 0 and cuda.cc_minor() == 0)
+        assert(cuda.buf_alloc(256) == 0 and cuda.buf_free(0) == -1)
+        assert(cuda.mem_used() == 0 and cuda.mem_pooled() == 0 and cuda.pool_trim() == 0)
+        assert(cuda.set_mem_limit(1048576) == 0 and cuda.mem_limit() == 1048576)
+        assert(cuda.set_mem_limit(0) == 0 and cuda.mem_limit() == 0)
+        assert(cuda.ewise_buf(0, 0, 0, 0, 16, 0.0) == -1)
+        assert(cuda.matmul_buf_ep(0, 0, 0, 4, 4, 4, 0) == -1)
+        assert(cuda.rowop_buf(0, 0, 0, 0, 4, 4, 0.0) == -1)
+        assert(cuda.event_ready() == 1 and cuda.event_wait() == 0)
+        assert(cuda.shutdown() == 0)
+        print("SKIP cuda unavailable (static build or no NVIDIA libcuda.so.1)")
+    } else {
+        _ctx = tensor.ctx_new(8 * 1024 * 1024)
+        a = tensor.from_f64_to_f32(tensor.rand_uniform_2d(32, 48, 11, 0.5))
+        b = tensor.from_f64_to_f32(tensor.rand_uniform_2d(48, 24, 22, 0.3))
+        c_ref = tensor.gelu_f32(tensor.matmul_f32(a, b))
+
+        ha = cuda.buf_alloc(32 * 48 * 4)
+        hb = cuda.buf_alloc(48 * 24 * 4)
+        hc = cuda.buf_alloc(32 * 24 * 4)
+        assert(ha > 0 and hb > 0 and hc > 0)
+        assert(cuda.buf_upload(ha, tensor.data_ptr(a), 32 * 48 * 4) == 0)
+        assert(cuda.buf_upload(hb, tensor.data_ptr(b), 48 * 24 * 4) == 0)
+        assert(cuda.matmul_buf_ep(ha, hb, hc, 32, 24, 48, 2) == 0)
+        assert(cuda.event_record_async() == 1)
+        assert(cuda.event_wait() == 0)
+        c_gpu = tensor.empty_f32_2d(32, 24)
+        assert(cuda.buf_download(hc, tensor.data_ptr(c_gpu), 32 * 24 * 4) == 0)
+        for i in 0..(32 * 24) {
+            assert(_abs_f(tensor.get_f32(c_gpu, i) - tensor.get_f32(c_ref, i)) < 1e-3)
+        }
+        assert(cuda.buf_free(hc) == 0 and cuda.buf_free(hb) == 0 and cuda.buf_free(ha) == 0)
+        assert(cuda.shutdown() == 0)
+        tensor.ctx_destroy()
+        print("PASS cuda live NVIDIA GPU (SM={cuda.sm_count()}, CC={cuda.cc_major()}.{cuda.cc_minor()})")
+    }
+}
+
+exit(0)

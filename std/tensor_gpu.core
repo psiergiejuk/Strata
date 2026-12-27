@@ -12,6 +12,7 @@
 import std.sys
 import std.time
 import std.vulkan
+import std.cuda
 
 type GpuTensor = i64
 type GpuTensorFP16 = i64
@@ -45,11 +46,17 @@ buf _gt_gstat[32]
 # Per-node runtime GpuTensor handles (32 x i64) & use_count (32 x i64)
 buf _gt_gbuf[256]
 buf _gt_guse[256]
+# Active backend: 0=none, 1=Vulkan, 2=CUDA
+buf _gt_bk[8]
 
 fn _gtp() -> i64 {
     sl = _gt_meta[0..2048]
     return sys.slice_ptr(sl)
 }
+
+fn _bkp() -> i64 { sl = _gt_bk[0..8]; return sys.slice_ptr(sl) }
+fn backend() -> i64 { return __mem_ld64(_bkp()) }
+fn _is_cu() -> i64 { if __mem_ld64(_bkp()) == 2 { return 1 }; return 0 }
 
 fn _gtdp() -> i64 {
     sl = _gt_disp[0..32]
@@ -66,25 +73,62 @@ fn _gt_off(g: i64) -> i64 {
     return (g - 1) * 32
 }
 
-/// Initializes the Vulkan compute backend. Returns 1 if GPU is ready, 0 otherwise.
-fn init() -> i64 { return vulkan.init() }
+/// Explicitly initializes the NVIDIA CUDA backend (`libcuda.so.1` + PTX 6.5 JIT).
+fn init_cuda() -> i64 {
+    if cuda.init() == 1 { _z = __mem_st64(_bkp(), 2); return 1 }
+    return 0
+}
 
-/// Returns 1 if Vulkan GPU backend is active.
-fn available() -> i64 { return vulkan.available() }
+/// Explicitly initializes the Vulkan compute backend (`libvulkan.so.1` + SPIR-V 1.3).
+fn init_vulkan() -> i64 {
+    if vulkan.init() == 1 { _z = __mem_st64(_bkp(), 1); return 1 }
+    return 0
+}
+
+/// Auto-initializes GPU compute backend: tries NVIDIA CUDA first (e.g. Kaggle T4), then Vulkan.
+fn init() -> i64 {
+    if backend() != 0 { return 1 }
+    if init_cuda() == 1 { return 1 }
+    if init_vulkan() == 1 { return 1 }
+    return 0
+}
+
+/// Returns 1 if any GPU backend (CUDA or Vulkan) is active.
+fn available() -> i64 {
+    if _is_cu() == 1 { return cuda.available() }
+    return vulkan.available()
+}
 
 /// Returns PCI vendor ID of active GPU (0x10DE=NVIDIA, 0x1002=AMD, 0x8086=Intel, 0x10005=llvmpipe).
-fn vendor_id() -> i64 { return vulkan.vendor_id() }
+fn vendor_id() -> i64 {
+    if _is_cu() == 1 { return 0x10DE }
+    return vulkan.vendor_id()
+}
 
-/// Returns 1 if active Vulkan device is software CPU emulation (e.g. llvmpipe), 0 for hardware GPU.
-fn is_software() -> i64 { return vulkan.is_software() }
+/// Returns 1 if active GPU is software CPU emulation (e.g. llvmpipe), 0 for hardware GPU.
+fn is_software() -> i64 {
+    if _is_cu() == 1 { return 0 }
+    return vulkan.is_software()
+}
 
-/// Prints structured Vulkan runtime summary (Backend, Device, Device Type, Driver, Execution mode).
+/// Prints structured GPU runtime summary (Backend, Device, Device Type, Driver, Execution mode).
 fn print_runtime_info() -> i64 {
-    if vulkan.available() == 0 {
-        print("STRATA Vulkan Runtime\nBackend: CPU_ONLY (Vulkan unavailable)\nExecution: CPU")
+    if available() == 0 {
+        print("STRATA GPU Runtime\nBackend: CPU_ONLY (no CUDA/Vulkan GPU)\nExecution: CPU")
         return 0
     }
     np = sys.slice_ptr(_gt_tbuf[0..264])
+    if _is_cu() == 1 {
+        nlen = cuda.device_name(np, 256)
+        dname = slice_from_raw(np, nlen)
+        print("STRATA GPU Runtime")
+        print("Backend: CUDA (PTX 6.5 JIT)")
+        print("Device: {dname}")
+        print("Device Type: DISCRETE_GPU (SM={cuda.sm_count()}, CC={cuda.cc_major()}.{cuda.cc_minor()})")
+        print("Driver: NVIDIA")
+        print("Execution: HARDWARE")
+        return 1
+    }
     nlen = vulkan.device_name(np, 256)
     dname = slice_from_raw(np, nlen)
     dt = vulkan.device_type()
@@ -107,64 +151,87 @@ fn print_runtime_info() -> i64 {
     return 1
 }
 
-/// Frees all live `GpuTensor` handles and shuts down Vulkan.
+/// Frees all live `GpuTensor` handles and shuts down the active GPU backend.
 fn shutdown() -> i64 {
+    cu = _is_cu()
     mp = _gtp()
     for i in 0..64 {
         off = i * 32
         bh = __mem_ld64(mp + off)
         if bh != 0 {
-            _z = vulkan.buf_free(bh)
+            if cu == 1 { _z = cuda.buf_free(bh) } else { _z = vulkan.buf_free(bh) }
             _z = __mem_st64(mp + off, 0)
             _z = __mem_st64(mp + off + 8, 0)
             _z = __mem_st64(mp + off + 16, 0)
             _z = __mem_st64(mp + off + 24, 0)
         }
     }
+    _z = __mem_st64(_bkp(), 0)
+    if cu == 1 { return cuda.shutdown() }
     return vulkan.shutdown()
 }
 
 /// Begins a batched GPU command sequence (no CPU wait between ops until `batch_submit()`).
-fn batch_begin() -> i64 { return vulkan.batch_begin() }
+fn batch_begin() -> i64 {
+    if _is_cu() == 1 { return 0 }
+    return vulkan.batch_begin()
+}
 
 /// Submits the recorded GPU batch and waits for completion.
-fn batch_submit() -> i64 { return vulkan.batch_submit() }
+fn batch_submit() -> i64 {
+    if _is_cu() == 1 { return cuda.stream_sync() }
+    return vulkan.batch_submit()
+}
 
 /// Submits the recorded GPU batch asynchronously (CPU continues immediately).
-fn batch_submit_async() -> GpuEvent { return vulkan.batch_submit_async() }
+fn batch_submit_async() -> GpuEvent {
+    if _is_cu() == 1 { return cuda.event_record_async() }
+    return vulkan.batch_submit_async()
+}
 
 /// Non-blocking poll: returns 1 if async GPU batch `e` completed, 0 if still running.
-fn event_ready(e: GpuEvent) -> i64 { if e <= 0 { return 1 }; return vulkan.batch_ready() }
+fn event_ready(e: GpuEvent) -> i64 {
+    if e <= 0 { return 1 }
+    if _is_cu() == 1 { return cuda.event_ready() }
+    return vulkan.batch_ready()
+}
 
 /// Waits for async GPU batch `e` to complete.
-fn event_wait(e: GpuEvent) -> i64 { if e <= 0 { return 0 }; return vulkan.batch_wait() }
+fn event_wait(e: GpuEvent) -> i64 {
+    if e <= 0 { return 0 }
+    if _is_cu() == 1 { return cuda.event_wait() }
+    return vulkan.batch_wait()
+}
 
 /// Returns active (checked-out) GPU buffer bytes.
-fn mem_used() -> i64 { return vulkan.mem_used() }
+fn mem_used() -> i64 { if _is_cu() == 1 { return cuda.mem_used() }; return vulkan.mem_used() }
 
 /// Returns bytes currently cached in the GPU buffer reuse pool.
-fn mem_pooled() -> i64 { return vulkan.mem_pooled() }
+fn mem_pooled() -> i64 { if _is_cu() == 1 { return cuda.mem_pooled() }; return vulkan.mem_pooled() }
 
 /// Returns peak active GPU buffer bytes observed since init.
-fn mem_peak() -> i64 { return vulkan.mem_peak() }
+fn mem_peak() -> i64 { if _is_cu() == 1 { return cuda.mem_peak() }; return vulkan.mem_peak() }
 
 /// Returns configured GPU memory limit in bytes (0 = unlimited).
-fn mem_limit() -> i64 { return vulkan.mem_limit() }
+fn mem_limit() -> i64 { if _is_cu() == 1 { return cuda.mem_limit() }; return vulkan.mem_limit() }
 
 /// Sets a hard GPU memory pressure limit in bytes (0 = unlimited).
-fn set_mem_limit(limit_bytes: i64) -> i64 { return vulkan.set_mem_limit(limit_bytes) }
+fn set_mem_limit(limit_bytes: i64) -> i64 {
+    if _is_cu() == 1 { return cuda.set_mem_limit(limit_bytes) }
+    return vulkan.set_mem_limit(limit_bytes)
+}
 
 /// Releases all cached unused buffers in the GPU pool; returns bytes reclaimed.
-fn pool_trim() -> i64 { return vulkan.pool_trim() }
+fn pool_trim() -> i64 { if _is_cu() == 1 { return cuda.pool_trim() }; return vulkan.pool_trim() }
 
 /// Returns the number of GPU allocations served from the reuse pool (0 driver allocs).
-fn pool_hits() -> i64 { return vulkan.pool_hits() }
+fn pool_hits() -> i64 { if _is_cu() == 1 { return cuda.pool_hits() }; return vulkan.pool_hits() }
 
-/// Returns the number of fresh Vulkan buffer allocations.
-fn pool_misses() -> i64 { return vulkan.pool_misses() }
+/// Returns the number of fresh GPU buffer allocations.
+fn pool_misses() -> i64 { if _is_cu() == 1 { return cuda.pool_misses() }; return vulkan.pool_misses() }
 
 fn _alloc_slot(r: i64, c: i64, force_vram: i64) -> GpuTensor {
-    if vulkan.available() == 0 { return 0 }
+    if available() == 0 { return 0 }
     if r <= 0 or c <= 0 { return 0 }
     mp = _gtp()
     slot = -1
@@ -174,8 +241,11 @@ fn _alloc_slot(r: i64, c: i64, force_vram: i64) -> GpuTensor {
     if slot < 0 { return 0 }
     n = r * c
     bh = 0
-    if force_vram != 0 { bh = vulkan.buf_alloc_device(n * 4) }
-    else { bh = vulkan.buf_alloc(n * 4) }
+    if _is_cu() == 1 { bh = cuda.buf_alloc(n * 4) }
+    else {
+        if force_vram != 0 { bh = vulkan.buf_alloc_device(n * 4) }
+        else { bh = vulkan.buf_alloc(n * 4) }
+    }
     if bh <= 0 { return 0 }
     off = slot * 32
     _z = __mem_st64(mp + off, bh)
@@ -193,14 +263,14 @@ fn empty_vram(r: i64, c: i64) -> GpuTensor { return _alloc_slot(r, c, 1) }
 
 /// Uploads raw f32 host memory `[r, c]` to a new GPU-resident `GpuTensor`.
 fn from_ptr(src_ptr: i64, r: i64, c: i64) -> GpuTensor {
-    if vulkan.available() == 0 or src_ptr == 0 or r <= 0 or c <= 0 { return 0 }
+    if available() == 0 or src_ptr == 0 or r <= 0 or c <= 0 { return 0 }
     g = empty(r, c)
     if g == 0 { return 0 }
     bh = __mem_ld64(_gtp() + _gt_off(g))
-    if vulkan.buf_upload(bh, src_ptr, r * c * 4) != 0 {
-        _z = release(g)
-        return 0
-    }
+    rc = 0
+    if _is_cu() == 1 { rc = cuda.buf_upload(bh, src_ptr, r * c * 4) }
+    else { rc = vulkan.buf_upload(bh, src_ptr, r * c * 4) }
+    if rc != 0 { _z = release(g); return 0 }
     return g
 }
 
@@ -212,11 +282,12 @@ fn to_ptr(dst_ptr: i64, g: GpuTensor) -> i64 {
     bh = __mem_ld64(mp + off)
     n = __mem_ld64(mp + off + 24)
     if bh == 0 or n <= 0 { return -1 }
+    if _is_cu() == 1 { return cuda.buf_download(bh, dst_ptr, n * 4) }
     return vulkan.buf_download(bh, dst_ptr, n * 4)
 }
 
 fn _upload_tensor(t: i64, force_vram: i64) -> GpuTensor {
-    if vulkan.available() == 0 or t == 0 { return 0 }
+    if available() == 0 or t == 0 { return 0 }
     n = __mem_ld64(t + _GT_T_NUMEL)
     if n <= 0 { return 0 }
     nd = __mem_ld64(t + _GT_T_NDIM)
@@ -227,10 +298,10 @@ fn _upload_tensor(t: i64, force_vram: i64) -> GpuTensor {
     g = _alloc_slot(r, c, force_vram)
     if g == 0 { return 0 }
     bh = __mem_ld64(_gtp() + _gt_off(g))
-    if vulkan.buf_upload(bh, __mem_ld64(t + _GT_T_DATA), n * 4) != 0 {
-        _z = release(g)
-        return 0
-    }
+    rc = 0
+    if _is_cu() == 1 { rc = cuda.buf_upload(bh, __mem_ld64(t + _GT_T_DATA), n * 4) }
+    else { rc = vulkan.buf_upload(bh, __mem_ld64(t + _GT_T_DATA), n * 4) }
+    if rc != 0 { _z = release(g); return 0 }
     return g
 }
 
@@ -248,6 +319,7 @@ fn to_cpu_into(dst: i64, g: GpuTensor) -> i64 {
     bh = __mem_ld64(mp + off)
     n = __mem_ld64(mp + off + 24)
     if bh == 0 or __mem_ld64(dst + _GT_T_NUMEL) < n { return -1 }
+    if _is_cu() == 1 { return cuda.buf_download(bh, __mem_ld64(dst + _GT_T_DATA), n * 4) }
     return vulkan.buf_download(bh, __mem_ld64(dst + _GT_T_DATA), n * 4)
 }
 
@@ -256,7 +328,9 @@ fn _release_raw(g: i64) -> i64 {
     if off < 0 { return -1 }
     mp = _gtp()
     bh = __mem_ld64(mp + off)
-    if bh != 0 { _z = vulkan.buf_free(bh) }
+    if bh != 0 {
+        if _is_cu() == 1 { _z = cuda.buf_free(bh) } else { _z = vulkan.buf_free(bh) }
+    }
     _z = __mem_st64(mp + off, 0)
     _z = __mem_st64(mp + off + 8, 0)
     _z = __mem_st64(mp + off + 16, 0)
@@ -270,7 +344,11 @@ fn release(g: GpuTensor) -> i64 { return _release_raw(g) }
 fn rows(g: GpuTensor) -> i64 { off = _gt_off(g); if off < 0 { return 0 }; return __mem_ld64(_gtp() + off + 8) }
 fn cols(g: GpuTensor) -> i64 { off = _gt_off(g); if off < 0 { return 0 }; return __mem_ld64(_gtp() + off + 16) }
 fn numel(g: GpuTensor) -> i64 { off = _gt_off(g); if off < 0 { return 0 }; return __mem_ld64(_gtp() + off + 24) }
-fn is_vram_only(g: GpuTensor) -> i64 { off = _gt_off(g); if off < 0 { return 0 }; return vulkan.buf_is_device_only(__mem_ld64(_gtp() + off)) }
+fn is_vram_only(g: GpuTensor) -> i64 {
+    off = _gt_off(g); if off < 0 { return 0 }
+    if _is_cu() == 1 { return 1 }
+    return vulkan.buf_is_device_only(__mem_ld64(_gtp() + off))
+}
 
 fn _matmul_ep_into(out: GpuTensor, a: GpuTensor, b: GpuTensor, ep: i64) -> i64 {
     oa = _gt_off(a); ob = _gt_off(b); oc = _gt_off(out)
@@ -281,6 +359,7 @@ fn _matmul_ep_into(out: GpuTensor, a: GpuTensor, b: GpuTensor, ep: i64) -> i64 {
     bc = __mem_ld64(mp + oc); cm = __mem_ld64(mp + oc + 8); cn = __mem_ld64(mp + oc + 16)
     if ba == 0 or bb == 0 or bc == 0 { return -1 }
     if k != bk or cm != m or cn != n { return -1 }
+    if _is_cu() == 1 { return cuda.matmul_buf_ep(ba, bb, bc, m, n, k, ep) }
     return vulkan.matmul_buf_ep(ba, bb, bc, m, n, k, ep)
 }
 
@@ -326,6 +405,7 @@ fn _ewise_bin_into(op: i64, out: GpuTensor, a: GpuTensor, b: GpuTensor) -> i64 {
     bc = __mem_ld64(mp + oc); nc = __mem_ld64(mp + oc + 24)
     if ba == 0 or bb == 0 or bc == 0 { return -1 }
     if na != nb or na != nc { return -1 }
+    if _is_cu() == 1 { return cuda.ewise_buf(op, ba, bb, bc, na, 0.0) }
     return vulkan.ewise_buf(op, ba, bb, bc, na, 0.0)
 }
 
@@ -336,6 +416,7 @@ fn _ewise_un_into(op: i64, out: GpuTensor, a: GpuTensor, alpha: f64) -> i64 {
     ba = __mem_ld64(mp + oa); na = __mem_ld64(mp + oa + 24)
     bc = __mem_ld64(mp + oc); nc = __mem_ld64(mp + oc + 24)
     if ba == 0 or bc == 0 or na != nc { return -1 }
+    if _is_cu() == 1 { return cuda.ewise_buf(op, ba, 0, bc, na, alpha) }
     return vulkan.ewise_buf(op, ba, 0, bc, na, alpha)
 }
 
@@ -398,6 +479,7 @@ fn _rowop_into(op: i64, out: GpuTensor, a: GpuTensor, b: GpuTensor, eps: f64) ->
     } else {
         if op == 0 or op == 4 { return -1 }
     }
+    if _is_cu() == 1 { return cuda.rowop_buf(op, ba, bb, bc, r, c, eps) }
     return vulkan.rowop_buf(op, ba, bb, bc, r, c, eps)
 }
 
@@ -473,26 +555,26 @@ fn set_ewise_threshold(min_elems: i64) -> i64 {
 
 /// Returns 1 if an `[m, k] @ [k, n]` GEMM should run on GPU given availability, hardware check, FLOPs threshold, and VRAM limit.
 fn should_use_gpu_matmul(m: i64, n: i64, k: i64) -> i64 {
-    if vulkan.available() == 0 or vulkan.is_software() != 0 or m <= 0 or n <= 0 or k <= 0 { return 0 }
+    if available() == 0 or is_software() != 0 or m <= 0 or n <= 0 or k <= 0 { return 0 }
     flops = 2 * m * n * k
     if flops < gpu_threshold() { return 0 }
-    lim = vulkan.mem_limit()
+    lim = mem_limit()
     if lim > 0 {
         need = (m * k + k * n + m * n) * 4
-        if vulkan.mem_used() + need > lim { return 0 }
+        if mem_used() + need > lim { return 0 }
     }
     return 1
 }
 
 /// Returns 1 if an `n`-element elementwise op should run on GPU (never auto-dispatches to software llvmpipe).
 fn should_use_gpu_ewise(n: i64) -> i64 {
-    if vulkan.available() == 0 or vulkan.is_software() != 0 or n <= 0 { return 0 }
+    if available() == 0 or is_software() != 0 or n <= 0 { return 0 }
     th = __mem_ld64(_gtdp() + 8)
     if th <= 0 { th = 65536 }
     if n < th { return 0 }
-    lim = vulkan.mem_limit()
+    lim = mem_limit()
     if lim > 0 {
-        if vulkan.mem_used() + n * 8 > lim { return 0 }
+        if mem_used() + n * 8 > lim { return 0 }
     }
     return 1
 }
@@ -546,9 +628,11 @@ fn matmul_variant() -> i64 { return vulkan.matmul_variant() }
 
 /// Returns 64-bit FNV-1a fingerprint of the active GPU device (name + type + kernel ABI).
 fn device_hash() -> i64 {
-    if vulkan.available() == 0 { return 0 }
+    if available() == 0 { return 0 }
     np = sys.slice_ptr(_gt_tbuf[0..264])
-    nlen = vulkan.device_name(np, 256)
+    nlen = 0
+    if _is_cu() == 1 { nlen = cuda.device_name(np, 256) }
+    else { nlen = vulkan.device_name(np, 256) }
     h = 1469598103934665603
     for i in 0..nlen {
         b = __mem_ld64(np + (i & -8))
@@ -556,7 +640,8 @@ fn device_hash() -> i64 {
         ch = (b >> sh) & 0xFF
         h = (h ^ ch) * 1099511628211
     }
-    h = (h ^ vulkan.device_type()) * 1099511628211
+    if _is_cu() == 1 { h = (h ^ 2) * 1099511628211 }
+    else { h = (h ^ vulkan.device_type()) * 1099511628211 }
     h = (h ^ 1) * 1099511628211 # kernel ABI v1
     return h
 }
@@ -594,7 +679,8 @@ fn _measure_variant_us(variant: i64, ga: GpuTensor, gb: GpuTensor, gc: GpuTensor
 /// calibrates the CPU/GPU FLOPs threshold, and caches the result at `cache_path` (if non-empty).
 /// Returns selected variant (`0` or `1`), or `-1` if GPU is unavailable.
 fn autotune(cache_path: []u8) -> i64 {
-    if vulkan.available() == 0 { return -1 }
+    if available() == 0 { return -1 }
+    if _is_cu() == 1 { _z = set_gpu_threshold(4194304); return 0 }
     dh = device_hash()
     tp = _gttp()
     _z = __mem_st64(tp + 24, dh)
@@ -798,6 +884,7 @@ fn transpose_into(out: GpuTensor, a: GpuTensor) -> i64 {
     ba = __mem_ld64(mp + oa); r = __mem_ld64(mp + oa + 8); c = __mem_ld64(mp + oa + 16)
     bc = __mem_ld64(mp + oc); cr = __mem_ld64(mp + oc + 8); cc = __mem_ld64(mp + oc + 16)
     if ba == 0 or bc == 0 or cr != c or cc != r { return -1 }
+    if _is_cu() == 1 { return cuda.rowop_buf(5, ba, 0, bc, r, c, 0.0) }
     return vulkan.rowop_buf(5, ba, 0, bc, r, c, 0.0)
 }
 
@@ -818,6 +905,7 @@ fn relu_backward_into(grad_in: GpuTensor, pre_act: GpuTensor, grad_out: GpuTenso
     bb = __mem_ld64(mp + ob); br = __mem_ld64(mp + ob + 8); bc0 = __mem_ld64(mp + ob + 16)
     bc = __mem_ld64(mp + oc); cr = __mem_ld64(mp + oc + 8); cc = __mem_ld64(mp + oc + 16)
     if ba == 0 or bb == 0 or bc == 0 or r != br or c != bc0 or r != cr or c != cc { return -1 }
+    if _is_cu() == 1 { return cuda.rowop_buf(6, ba, bb, bc, r, c, 0.0) }
     return vulkan.rowop_buf(6, ba, bb, bc, r, c, 0.0)
 }
 
@@ -829,6 +917,7 @@ fn sgd_step(param: GpuTensor, grad: GpuTensor, lr: f64) -> i64 {
     ba = __mem_ld64(mp + oa); r = __mem_ld64(mp + oa + 8); c = __mem_ld64(mp + oa + 16)
     bb = __mem_ld64(mp + ob); br = __mem_ld64(mp + ob + 8); bc0 = __mem_ld64(mp + ob + 16)
     if ba == 0 or bb == 0 or r != br or c != bc0 { return -1 }
+    if _is_cu() == 1 { return cuda.rowop_buf(7, ba, bb, ba, r, c, lr) }
     return vulkan.rowop_buf(7, ba, bb, ba, r, c, lr)
 }
 
@@ -966,7 +1055,7 @@ fn graph_layernorm(a: GpuNode, gamma_beta: GpuNode, eps: f64) -> GpuNode {
 /// Compiles (DCE + Auto-Fusion + Liveness Buffer Reuse) and executes the graph in 1 GPU batch.
 /// Returns a newly allocated output `GpuTensor` (caller releases it); inputs remain untouched.
 fn graph_run(out_node: GpuNode) -> GpuTensor {
-    if vulkan.available() == 0 { return 0 }
+    if available() == 0 { return 0 }
     gs = _gsp()
     cnt = __mem_ld64(gs)
     if out_node < 1 or out_node > cnt { return 0 }
