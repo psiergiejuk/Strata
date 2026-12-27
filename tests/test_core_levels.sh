@@ -439,7 +439,7 @@ expect_err "rev_A13_long_line_weak" E6007 --no-toml --max-core=2 "$TMP/rev_long_
 mkdir -p "$TMP/rev_bdep"
 {
     ri=0
-    while [ "$ri" -lt 2000 ]; do echo "# dep pad ${ri} xxxxxxxxxxxxxxxxxxxxxxxxx"; ri=$((ri + 1)); done
+    while [ "$ri" -lt 3500 ]; do echo "# dep pad ${ri} xxxxxxxxxxxxxxxxxxxxxxxxx"; ri=$((ri + 1)); done
     echo "weak hidden_dep = 0"
 } > "$TMP/rev_bdep/big_dep.core"
 printf '@core(4)\nimport big_dep\n' > "$TMP/rev_bdep/use_big_dep.core"
