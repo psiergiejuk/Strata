@@ -239,7 +239,7 @@ def run_llama(build_llama: bool):
     cxx = ["g++", "-O3", "-std=c++17", src, "-o", exe] + inc + ["-Wl,--start-group"] + libs + ["-Wl,--end-group", "-lpthread", "-lm", "-ldl"]
     if has_nvcc:
         cxx.insert(1, "-DGGML_USE_CUDA")
-        cxx += ["-L/usr/local/cuda/lib64", "-lcudart", "-lcublas"]
+        cxx += ["-L/usr/local/cuda/lib64", "-lcudart", "-lcublas", "-lcublasLt"]
         cxx.append(cuda_drv_lib if cuda_drv_lib else "-lcuda")
     subprocess.run(cxx, check=True)
     p = subprocess.run([exe], capture_output=True, text=True, check=True)
