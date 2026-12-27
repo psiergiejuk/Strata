@@ -412,6 +412,60 @@ fn matmul_add_relu_into(out: GpuTensor, a: GpuTensor, b: GpuTensor) -> i64 { ret
 /// Fused GPU GEMM + Residual + GELU in a single kernel: `out = gelu(a @ b + out)`.
 fn matmul_add_gelu_into(out: GpuTensor, a: GpuTensor, b: GpuTensor) -> i64 { return _matmul_ep_into(out, a, b, 5) }
 
+/// GPU BLAS GEMM-NT: `out = a @ b^T` where `a=[M,K], b=[N,K], out=[M,N]` (zero-copy on CUDA).
+fn matmul_nt_into(out: GpuTensor, a: GpuTensor, b: GpuTensor) -> i64 {
+    oa = _gt_off(a); ob = _gt_off(b); oc = _gt_off(out)
+    if oa < 0 or ob < 0 or oc < 0 { return -1 }
+    mp = _gtp()
+    ba = __mem_ld64(mp + oa); m = __mem_ld64(mp + oa + 8); k = __mem_ld64(mp + oa + 16)
+    bb = __mem_ld64(mp + ob); n = __mem_ld64(mp + ob + 8); bk = __mem_ld64(mp + ob + 16)
+    bc = __mem_ld64(mp + oc); cm = __mem_ld64(mp + oc + 8); cn = __mem_ld64(mp + oc + 16)
+    if ba == 0 or bb == 0 or bc == 0 or k != bk or cm != m or cn != n { return -1 }
+    if _is_cu() == 1 { return cuda.matmul_buf_ep(ba, bb, bc, m, n, k, 8) }
+    bt = transpose(b)
+    if bt == 0 { return -1 }
+    rc = matmul_into(out, a, bt)
+    _z = release(bt)
+    return rc
+}
+
+/// GPU BLAS Batched GEMM: `out[b] = a[b] @ b[b]` (`a=[B*M,K], b=[B*K,N], out=[B*M,N]`; 1 launch via grid.z on CUDA).
+fn batched_matmul_into(out: GpuTensor, a: GpuTensor, b: GpuTensor, batch: i64, m: i64, n: i64, k: i64) -> i64 {
+    oa = _gt_off(a); ob = _gt_off(b); oc = _gt_off(out)
+    if oa < 0 or ob < 0 or oc < 0 or batch <= 0 or m <= 0 or n <= 0 or k <= 0 { return -1 }
+    mp = _gtp()
+    ba = __mem_ld64(mp + oa); bb = __mem_ld64(mp + ob); bc = __mem_ld64(mp + oc)
+    if __mem_ld64(mp + oa + 24) < batch * m * k or __mem_ld64(mp + ob + 24) < batch * k * n or __mem_ld64(mp + oc + 24) < batch * m * n { return -1 }
+    if _is_cu() == 1 { return cuda.matmul_batched_ep(ba, bb, bc, batch, m, n, k, 0) }
+    if batch == 1 { return vulkan.matmul_buf_ep(ba, bb, bc, m, n, k, 0) }
+    return -1
+}
+
+/// GPU BLAS Batched GEMM-NT (Multi-Head Attention `Q @ K^T`): `out[b] = a[b] @ b[b]^T` in 1 launch on CUDA.
+fn batched_matmul_nt_into(out: GpuTensor, a: GpuTensor, b: GpuTensor, batch: i64, m: i64, n: i64, k: i64) -> i64 {
+    oa = _gt_off(a); ob = _gt_off(b); oc = _gt_off(out)
+    if oa < 0 or ob < 0 or oc < 0 or batch <= 0 or m <= 0 or n <= 0 or k <= 0 { return -1 }
+    mp = _gtp()
+    ba = __mem_ld64(mp + oa); bb = __mem_ld64(mp + ob); bc = __mem_ld64(mp + oc)
+    if __mem_ld64(mp + oa + 24) < batch * m * k or __mem_ld64(mp + ob + 24) < batch * n * k or __mem_ld64(mp + oc + 24) < batch * m * n { return -1 }
+    if _is_cu() == 1 { return cuda.matmul_batched_ep(ba, bb, bc, batch, m, n, k, 8) }
+    if batch == 1 { return matmul_nt_into(out, a, b) }
+    return -1
+}
+
+/// GPU BLAS Level-2 GEMV: `out[M] = a[M, K] @ x[K]` (warp-shuffle parallel on CUDA, matmul on Vulkan).
+fn gemv_into(out: GpuTensor, a: GpuTensor, x: GpuTensor) -> i64 {
+    oa = _gt_off(a); ox = _gt_off(x); oc = _gt_off(out)
+    if oa < 0 or ox < 0 or oc < 0 { return -1 }
+    mp = _gtp()
+    ba = __mem_ld64(mp + oa); m = __mem_ld64(mp + oa + 8); k = __mem_ld64(mp + oa + 16)
+    bx = __mem_ld64(mp + ox); nx = __mem_ld64(mp + ox + 24)
+    bc = __mem_ld64(mp + oc); nc = __mem_ld64(mp + oc + 24)
+    if ba == 0 or bx == 0 or bc == 0 or nx != k or nc != m { return -1 }
+    if _is_cu() == 1 { return cuda.rowop_buf(9, ba, bx, bc, m, k, 0.0) }
+    return vulkan.matmul_buf_ep(ba, bx, bc, m, 1, k, 0)
+}
+
 /// Allocates `out = [a.rows, b.cols]` on GPU and computes `a @ b`.
 fn matmul(a: GpuTensor, b: GpuTensor) -> GpuTensor {
     out = empty(rows(a), cols(b))

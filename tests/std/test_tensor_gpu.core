@@ -426,6 +426,37 @@ test "tensor_gpu lifecycle, batched MLP chain, and DEVICE_LOCAL VRAM staging" {
         _z = tensor_gpu.release(gfb); _z = tensor_gpu.release(gfa)
         print("PASS tensor_gpu lazy-flush (4 ops -> 1 submit) + fused GEMM+Residual/ReLU/GELU + Residual+LayerNorm")
 
+        # 13) Pure-STRATA GPU BLAS: matmul_nt (A @ B^T zero-copy), gemv (A @ x), batched_matmul_nt (MHA Q @ K^T)
+        ba_c = tensor.from_f64_to_f32(tensor.rand_uniform_2d(16, 24, 101, 0.4))
+        bb_c = tensor.from_f64_to_f32(tensor.rand_uniform_2d(12, 24, 103, 0.4))
+        bx_c = tensor.from_f64_to_f32(tensor.rand_uniform_2d(24, 1, 107, 0.4))
+        gba = tensor_gpu.from_cpu(ba_c); gbb = tensor_gpu.from_cpu(bb_c); gbx = tensor_gpu.from_cpu(bx_c)
+        gb_nt = tensor_gpu.empty(16, 12); gb_mv = tensor_gpu.empty(16, 1)
+        assert(tensor_gpu.matmul_nt_into(gb_nt, gba, gbb) == 0)
+        assert(tensor_gpu.gemv_into(gb_mv, gba, gbx) == 0)
+        nt_out = tensor.empty_f32_2d(16, 12); assert(tensor_gpu.to_cpu_into(nt_out, gb_nt) == 0)
+        mv_out = tensor.empty_f32_2d(16, 1); assert(tensor_gpu.to_cpu_into(mv_out, gb_mv) == 0)
+        nt_ref = tensor.matmul_f32(ba_c, tensor.transpose_f32_2d(bb_c))
+        mv_ref = tensor.matmul_f32(ba_c, bx_c)
+        assert(_close(nt_out, nt_ref, 16 * 12, 1e-3) == 1)
+        assert(_close(mv_out, mv_ref, 16, 1e-3) == 1)
+        if tensor_gpu.backend() == 2 {
+            # Batched Multi-Head Attention Q @ K^T (4 heads x 16x16 in 1 grid.z launch!)
+            bq_c = tensor.from_f64_to_f32(tensor.rand_uniform_2d(64, 16, 109, 0.4))
+            bk_c = tensor.from_f64_to_f32(tensor.rand_uniform_2d(64, 16, 113, 0.4))
+            gbq = tensor_gpu.from_cpu(bq_c); gbk = tensor_gpu.from_cpu(bk_c); gbo = tensor_gpu.empty(64, 16)
+            assert(tensor_gpu.batched_matmul_nt_into(gbo, gbq, gbk, 4, 16, 16, 16) == 0)
+            bo_out = tensor.empty_f32_2d(64, 16); assert(tensor_gpu.to_cpu_into(bo_out, gbo) == 0)
+            # Spot-check head 3 (offset 48*16) dot product
+            acc3 = 0.0
+            for kk in 0..16 { acc3 = acc3 + tensor.get_f32(bq_c, 48 * 16 + kk) * tensor.get_f32(bk_c, 48 * 16 + kk) }
+            assert(_abs_f(tensor.get_f32(bo_out, 48 * 16) - acc3) < 1e-3)
+            _z = tensor_gpu.release(gbo); _z = tensor_gpu.release(gbk); _z = tensor_gpu.release(gbq)
+        }
+        _z = tensor_gpu.release(gb_mv); _z = tensor_gpu.release(gb_nt)
+        _z = tensor_gpu.release(gbx); _z = tensor_gpu.release(gbb); _z = tensor_gpu.release(gba)
+        print("PASS tensor_gpu Pure-STRATA BLAS (matmul_nt, gemv, batched_matmul_nt)")
+
         assert(tensor_gpu.shutdown() == 0)
         assert(tensor_gpu.mem_used() == 0 and tensor_gpu.mem_pooled() == 0)
         tensor.ctx_destroy()
