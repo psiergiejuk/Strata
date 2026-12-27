@@ -249,11 +249,11 @@ const _F2_CPB = 12        # vkCmdPipelineBarrier
 const _F2_CCB = 13        # vkCmdCopyBuffer
 const _F2_GFS = 14        # vkGetFenceStatus
 
-fn _dev_priority(dtype: i64) -> i64 {
-    if dtype == 2 { return 4 } # DISCRETE_GPU
-    if dtype == 1 { return 3 } # INTEGRATED_GPU
+fn _dev_priority(dtype: i64, vid: i64) -> i64 {
+    if dtype == 2 { if vid == 0x10DE { return 7 }; if vid == 0x1002 { return 6 }; return 5 } # DISCRETE_GPU
+    if dtype == 1 { if vid == 0x8086 { return 4 }; return 3 } # INTEGRATED_GPU
     if dtype == 3 { return 2 } # VIRTUAL_GPU
-    if dtype == 4 { return 1 } # CPU (Lavapipe)
+    if dtype == 4 { return 1 } # CPU (llvmpipe fallback only)
     return 0
 }
 
@@ -350,6 +350,8 @@ fn _create_pipeline(slot: i64, spv_ptr: i64, spv_bytes: i64) -> i64 {
 
 fn available() -> i64 { return _ld(_sp(), 0) }
 fn device_type() -> i64 { return _ld(_sp(), 56) }
+fn vendor_id() -> i64 { if available() == 0 { return 0 }; return _ld(_np(), 256) }
+fn is_software() -> i64 { if available() != 0 and device_type() == 4 { return 1 }; return 0 }
 
 fn device_name(dst_ptr: i64, max_len: i64) -> i64 {
     if available() == 0 { return 0 }
@@ -431,7 +433,7 @@ fn init() -> i64 {
     _z = _wr_u32(tp + 128, 6, 1)
     _z = _st(tp + 128, 32, _cstr("strata"))
     _z = _wr_u32(tp + 128, 10, 1)
-    _z = _wr_u32(tp + 128, 12, 0x00401000) # Vulkan 1.1
+    _z = _wr_u32(tp + 128, 11, 0x00401000) # apiVersion at byte 44 = VK_API_VERSION_1_1
     _z = _wr_u32(tp, 0, 1) # INSTANCE_CREATE_INFO
     _z = _st(tp, 24, tp + 128)
     if (_call3(_FN_CI, tp, 0, op) & 0xFFFFFFFF) != 0 { return _init_fail() }
@@ -458,8 +460,9 @@ fn init() -> i64 {
         pd = _ld(devs, i * 8)
         _zero_bytes(tp, 1024)
         _z = _call2(_FN_GPDP, pd, tp)
+        vid = _rd_u32(tp, 2) # vendorID at byte 8
         dt = _rd_u32(tp, 4) # deviceType at byte 16
-        prio = _dev_priority(dt)
+        prio = _dev_priority(dt, vid)
         if prio > best_prio {
             # Find compute queue family (queueFlags & 2 != 0)
             _z = _wr_u32(op, 0, 0)
@@ -488,10 +491,11 @@ fn init() -> i64 {
     _z = _st(_sp(), 56, best_type)
     _z = _st(_sp(), 48, best_qfam)
 
-    # Save device name & memory properties
+    # Save device name, vendorID & memory properties
     _zero_bytes(tp, 1024)
     _z = _call2(_FN_GPDP, best_dev, tp)
     _copy_bytes(_np(), tp + 20, 256)
+    _z = _st(_np(), 256, _rd_u32(tp, 2))
     msl = _vk_memprops[0..560]
     _z = _call2(_FN_GPDMP, best_dev, sys.slice_ptr(msl))
 
@@ -1438,7 +1442,7 @@ fn rowop_buf(op: i64, hA: i64, hB: i64, hC: i64, rows: i64, cols: i64, eps: f64)
     tp = _tp()
     _z = _wr_u32(tp + 600, 0, rows); _z = _wr_u32(tp + 600, 1, cols)
     _z = _wr_u32(tp + 600, 2, op); _z = __f32_set_at(tp + 600, 3, f64_bits(eps))
-    return _dispatch_buf(8, bA, bB, bC, tp + 600, 16, (rows + 63) / 64, 1)
+    return _dispatch_buf(8, bA, bB, bC, tp + 600, 16, rows, 1)
 }
 
 fn add_bias_buf(hA: i64, hBias: i64, hC: i64, rows: i64, cols: i64) -> i64 { return rowop_buf(0, hA, hBias, hC, rows, cols, 0.0) }

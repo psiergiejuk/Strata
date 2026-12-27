@@ -1187,11 +1187,52 @@ fn dropout_f32(x: i64, p: f64, training: i64, seed: i64) -> i64 {
     return out
 }
 
+fn _sm_tramp(j: i64) -> i64 {
+    return _softmax_rows_exec(tensor_core._rd(j, 0), tensor_core._rd(j, 8), tensor_core._rd(j, 16), tensor_core._rd(j, 24), 0)
+}
+
+fn _gelu_tramp(j: i64) -> i64 {
+    return _gelu_f32_exec(tensor_core._rd(j, 0), tensor_core._rd(j, 8), tensor_core._rd(j, 16))
+}
+
 fn softmax_f32(x: i64) -> i64 {
     rows = tensor_core._rd(x, T_OFF_S0)
     cols = tensor_core._rd(x, T_OFF_S1)
     out = empty_f32_2d(rows, cols)
-    _softmax_rows_exec(tensor_core._rd(out, T_OFF_DATA), tensor_core._rd(x, T_OFF_DATA), rows, cols, 0)
+    dp = tensor_core._rd(out, T_OFF_DATA)
+    sp = tensor_core._rd(x, T_OFF_DATA)
+    nth = tensor_core._ctx_get(24)
+    if nth > 16 { nth = 16 }
+    if nth >= 2 and rows >= 32 and rows * cols >= 65536 {
+        t_cnt = nth
+        if rows / 16 < t_cnt { t_cnt = rows / 16 }
+        if t_cnt >= 2 {
+            thp = tensor_core._th_ptr()
+            t = 0; loop t < t_cnt {
+                r0 = (t * rows) / t_cnt
+                r1 = ((t + 1) * rows) / t_cnt
+                jp = tensor_core._job_ptr(t)
+                tensor_core._wr(jp, 0, dp + r0 * cols * 4)
+                tensor_core._wr(jp, 8, sp + r0 * cols * 4)
+                tensor_core._wr(jp, 16, r1 - r0)
+                tensor_core._wr(jp, 24, cols)
+                t = t + 1
+            }
+            t = 1; loop t < t_cnt {
+                tensor_core._wr(thp, t * 8, thread_spawn(_sm_tramp, tensor_core._job_ptr(t)))
+                t = t + 1
+            }
+            _z = _sm_tramp(tensor_core._job_ptr(0))
+            t = 1; loop t < t_cnt {
+                th = tensor_core._rd(thp, t * 8)
+                if th == 0 { _z = _sm_tramp(tensor_core._job_ptr(t)) }
+                else { _z = thread_join(th) }
+                t = t + 1
+            }
+            return out
+        }
+    }
+    _softmax_rows_exec(dp, sp, rows, cols, 0)
     return out
 }
 
@@ -1205,7 +1246,42 @@ fn softmax_causal_f32(x: i64) -> i64 {
 
 fn gelu_f32(x: i64) -> i64 {
     out = empty_f32_2d(tensor_core._rd(x, T_OFF_S0), tensor_core._rd(x, T_OFF_S1))
-    _gelu_f32_exec(tensor_core._rd(out, T_OFF_DATA), tensor_core._rd(x, T_OFF_DATA), tensor_core._rd(x, T_OFF_NUMEL))
+    dp = tensor_core._rd(out, T_OFF_DATA)
+    sp = tensor_core._rd(x, T_OFF_DATA)
+    n = tensor_core._rd(x, T_OFF_NUMEL)
+    nth = tensor_core._ctx_get(24)
+    if nth > 16 { nth = 16 }
+    if nth >= 2 and n >= 65536 {
+        t_cnt = nth
+        if n / 16384 < t_cnt { t_cnt = n / 16384 }
+        if t_cnt >= 2 {
+            thp = tensor_core._th_ptr()
+            t = 0; loop t < t_cnt {
+                i0 = ((t * n) / t_cnt) & -16
+                if t == 0 { i0 = 0 }
+                i1 = (((t + 1) * n) / t_cnt) & -16
+                if t == t_cnt - 1 { i1 = n }
+                jp = tensor_core._job_ptr(t)
+                tensor_core._wr(jp, 0, dp + i0 * 4)
+                tensor_core._wr(jp, 8, sp + i0 * 4)
+                tensor_core._wr(jp, 16, i1 - i0)
+                t = t + 1
+            }
+            t = 1; loop t < t_cnt {
+                tensor_core._wr(thp, t * 8, thread_spawn(_gelu_tramp, tensor_core._job_ptr(t)))
+                t = t + 1
+            }
+            _z = _gelu_tramp(tensor_core._job_ptr(0))
+            t = 1; loop t < t_cnt {
+                th = tensor_core._rd(thp, t * 8)
+                if th == 0 { _z = _gelu_tramp(tensor_core._job_ptr(t)) }
+                else { _z = thread_join(th) }
+                t = t + 1
+            }
+            return out
+        }
+    }
+    _gelu_f32_exec(dp, sp, n)
     return out
 }
 

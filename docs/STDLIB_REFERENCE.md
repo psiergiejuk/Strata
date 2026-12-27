@@ -268,14 +268,14 @@ Zero-libc networking with a **32-slot lock-free `atomic.cas` scratch pool** for 
 - **`f32` (`TensorF32`), `bf16` & `fp16`:** `is_f32`, `zeros_f32_2d`, `empty_f32_2d`, `full_f32_2d`, `zeros_f32_4d`, `empty_f32_4d`, `from_f64_to_f32`, `to_f64`, `get_f32`, `set_f32`, `get2_f32`, `set2_f32`, `get4_f32`, `set4_f32`, `set_requires_grad_f32`, `get_grad_f32`, `get_grad2_f32`, `transpose_copy_f32_raw`, `transpose_f32_2d`, `dot_f32`, `gemm_f32_raw`, `matmul_f32_into`, `matmul_f32`, `add_f32`, `sub_f32`, `mul_f32`, `relu_f32`, `exp_f32`, `scale_f32`, `add_bias_f32`, `linear_relu_f32`, `softmax_ce_loss_f32`, `sgd_step_f32`, `is_bf16`, `is_fp16`, `elem_bytes`, `storage_bytes`, `to_bf16`, `bf16_to_f32`, `to_fp16`, `fp16_to_f32`.
 - **NN layers & checkpoints (`.stw` w/ FNV-1a):** `save_checkpoint`, `load_checkpoint`, `save_tensor`, `load_tensor`, `conv2d_f32`, `layernorm_f32`, `dropout_f32`, `softmax_f32`, `softmax_causal_f32`, `gelu_f32`, `linear_f32`, `multi_head_attention_f32`, `transformer_block_f32`.
 
-### `std.spirv` (`1,534` L) — Pure-STRATA SPIR-V 1.3 Compute & Graphics Shader Emitter
+### `std.spirv` (`1,543` L) — Pure-STRATA SPIR-V 1.3 Compute & Graphics Shader Emitter
 - Ops: `SPV_OP_ADD` (`0`), `SPV_OP_SUB` (`1`), `SPV_OP_MUL` (`2`), `SPV_OP_DIV` (`3`), `SPV_OP_RELU` (`4`), `SPV_OP_SCALE` (`5`), `SPV_OP_GELU` (`6`).
 - Compute emitters: `emit_ewise_f32(dst_ptr: i64, op: i64) -> i64`, `emit_matmul_f32(dst_ptr: i64) -> i64`.
 - Single-quad UI SDF emitters: `emit_ui_vert(dst_ptr: i64) -> i64` (`752 B`), `emit_ui_sdf_frag(dst_ptr: i64) -> i64` (`2,064 B`, push `32 B`).
 - Instanced 2D SDF batch emitters (`0 VBO`, `TRIANGLE_STRIP`, 4 verts/widget, push `8 B [res_x, res_y]`, `set=0 binding=0` `64 B/widget`): `emit_ui_batch_vert(dst_ptr: i64) -> i64` (`1,744 B`), `emit_ui_batch_frag(dst_ptr: i64) -> i64` (`2,340 B`).
 - Instanced textured/rotated sprite emitters (`0 VBO`, `TRIANGLE_STRIP`, `set=0 binding=0` `64 B/sprite` w/ `angle_rad` rotation & `flags` `bit0=flip_x`/`bit1=flip_y`, `set=0 binding=1` `OpTypeSampledImage` 2D): `emit_sprite_uv_vert(dst_ptr: i64) -> i64` (`2,932 B`), `emit_sprite_uv_frag(dst_ptr: i64) -> i64` (`540 B`).
 
-### `std.vulkan` (`1,542` L) — Opt-In Vulkan Compute Runtime (`--vulkan`)
+### `std.vulkan` (`1,546` L) — Opt-In Vulkan Compute Runtime (`--vulkan`)
 - `available()`, `device_type()`, `device_name(dst_ptr, max_len)`, `init()`, `ewise_f32(op, a_ptr, b_ptr, out_ptr, n, alpha)`, `add_f32`, `sub_f32`, `mul_f32`, `div_f32`, `relu_f32`, `scale_f32`, `gelu_f32`, `matmul_f32(a_ptr, b_ptr, out_ptr, m, n, k)`, `shutdown()`.
 
 ---

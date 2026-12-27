@@ -72,6 +72,41 @@ fn init() -> i64 { return vulkan.init() }
 /// Returns 1 if Vulkan GPU backend is active.
 fn available() -> i64 { return vulkan.available() }
 
+/// Returns PCI vendor ID of active GPU (0x10DE=NVIDIA, 0x1002=AMD, 0x8086=Intel, 0x10005=llvmpipe).
+fn vendor_id() -> i64 { return vulkan.vendor_id() }
+
+/// Returns 1 if active Vulkan device is software CPU emulation (e.g. llvmpipe), 0 for hardware GPU.
+fn is_software() -> i64 { return vulkan.is_software() }
+
+/// Prints structured Vulkan runtime summary (Backend, Device, Device Type, Driver, Execution mode).
+fn print_runtime_info() -> i64 {
+    if vulkan.available() == 0 {
+        print("STRATA Vulkan Runtime\nBackend: CPU_ONLY (Vulkan unavailable)\nExecution: CPU")
+        return 0
+    }
+    np = sys.slice_ptr(_gt_tbuf[0..264])
+    nlen = vulkan.device_name(np, 256)
+    dname = slice_from_raw(np, nlen)
+    dt = vulkan.device_type()
+    vid = vulkan.vendor_id()
+    print("STRATA Vulkan Runtime")
+    print("Backend: Vulkan")
+    print("Device: {dname}")
+    if dt == 2 { print("Device Type: DISCRETE_GPU") }
+    else { if dt == 1 { print("Device Type: INTEGRATED_GPU") }
+    else { if dt == 3 { print("Device Type: VIRTUAL_GPU") }
+    else { if dt == 4 { print("Device Type: CPU_FALLBACK") }
+    else { print("Device Type: OTHER") } } } }
+    if vid == 0x10DE { print("Driver: NVIDIA") }
+    else { if vid == 0x1002 { print("Driver: AMD") }
+    else { if vid == 0x8086 { print("Driver: Intel") }
+    else { if dt == 4 { print("Driver: Software (llvmpipe)") }
+    else { print("Driver: Other (0x{vid})") } } } }
+    if dt == 4 { print("Execution: SOFTWARE_FALLBACK") }
+    else { print("Execution: HARDWARE") }
+    return 1
+}
+
 /// Frees all live `GpuTensor` handles and shuts down Vulkan.
 fn shutdown() -> i64 {
     mp = _gtp()
@@ -436,9 +471,9 @@ fn set_ewise_threshold(min_elems: i64) -> i64 {
     return 0
 }
 
-/// Returns 1 if an `[m, k] @ [k, n]` GEMM should run on GPU given availability, FLOPs threshold, and VRAM limit.
+/// Returns 1 if an `[m, k] @ [k, n]` GEMM should run on GPU given availability, hardware check, FLOPs threshold, and VRAM limit.
 fn should_use_gpu_matmul(m: i64, n: i64, k: i64) -> i64 {
-    if vulkan.available() == 0 or m <= 0 or n <= 0 or k <= 0 { return 0 }
+    if vulkan.available() == 0 or vulkan.is_software() != 0 or m <= 0 or n <= 0 or k <= 0 { return 0 }
     flops = 2 * m * n * k
     if flops < gpu_threshold() { return 0 }
     lim = vulkan.mem_limit()
@@ -449,9 +484,9 @@ fn should_use_gpu_matmul(m: i64, n: i64, k: i64) -> i64 {
     return 1
 }
 
-/// Returns 1 if an `n`-element elementwise op should run on GPU.
+/// Returns 1 if an `n`-element elementwise op should run on GPU (never auto-dispatches to software llvmpipe).
 fn should_use_gpu_ewise(n: i64) -> i64 {
-    if vulkan.available() == 0 or n <= 0 { return 0 }
+    if vulkan.available() == 0 or vulkan.is_software() != 0 or n <= 0 { return 0 }
     th = __mem_ld64(_gtdp() + 8)
     if th <= 0 { th = 65536 }
     if n < th { return 0 }
