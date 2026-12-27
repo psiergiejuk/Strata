@@ -975,14 +975,36 @@ fn i8_to_f32(g8: GpuTensorI8, scale: f64) -> GpuTensor {
     return out
 }
 
-/// Mixed-precision GEMM on GPU: FP16 inputs -> FP32 accumulation -> FP32 output (pooled scratch, 0 CPU copy).
-fn matmul_fp16(a16: GpuTensorFP16, b16: GpuTensorFP16) -> GpuTensor {
+/// Mixed-precision GEMM on GPU: FP16 inputs -> FP32 accumulation -> FP32 output.
+/// Uses hardware Tensor Cores (`mma.sync.m16n8k8`) on CUDA sm_75+ for even shapes >= 16!
+fn matmul_fp16_into(out: GpuTensor, a16: GpuTensorFP16, b16: GpuTensorFP16) -> i64 {
+    oa = _gt_off(a16); ob = _gt_off(b16); oc = _gt_off(out)
+    if oa < 0 or ob < 0 or oc < 0 { return -1 }
+    mp = _gtp()
+    ba = __mem_ld64(mp + oa); m = __mem_ld64(mp + oa + 8); k = __mem_ld64(mp + oa + 16)
+    bb = __mem_ld64(mp + ob); bk = __mem_ld64(mp + ob + 8); n = __mem_ld64(mp + ob + 16)
+    bc = __mem_ld64(mp + oc); cm = __mem_ld64(mp + oc + 8); cn = __mem_ld64(mp + oc + 16)
+    if ba == 0 or bb == 0 or bc == 0 or k != bk or cm != m or cn != n { return -1 }
+    if _is_cu() == 1 and cuda.has_tensor_cores() == 1 and m >= 16 and n >= 16 and k >= 16 and (m & 1) == 0 and (n & 1) == 0 and (k & 1) == 0 {
+        return cuda.matmul_fp16_mma(ba, bb, bc, m, n, k)
+    }
     af = fp16_to_f32(a16)
-    if af == 0 { return 0 }
+    if af == 0 { return -1 }
     bf = fp16_to_f32(b16)
-    if bf == 0 { _z = release(af); return 0 }
-    out = matmul(af, bf)
+    if bf == 0 { _z = release(af); return -1 }
+    rc = matmul_into(out, af, bf)
     _z = release(bf); _z = release(af)
+    return rc
+}
+
+/// Mixed-precision GEMM on GPU: FP16 inputs -> FP32 accumulation -> FP32 output (Tensor Cores on sm_75+).
+fn matmul_fp16(a16: GpuTensorFP16, b16: GpuTensorFP16) -> GpuTensor {
+    oa = _gt_off(a16); ob = _gt_off(b16)
+    if oa < 0 or ob < 0 { return 0 }
+    mp = _gtp()
+    out = empty(__mem_ld64(mp + oa + 8), __mem_ld64(mp + ob + 16))
+    if out == 0 { return 0 }
+    if matmul_fp16_into(out, a16, b16) != 0 { _z = release(out); return 0 }
     return out
 }
 

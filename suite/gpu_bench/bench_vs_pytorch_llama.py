@@ -43,7 +43,9 @@ def run_strata():
                 "softmax_ms": float(kv["softmax_us"]) / 1000.0,
                 "layernorm_ms": float(kv["layernorm_us"]) / 1000.0,
                 "ffn_ms": float(kv["ffn_us"]) / 1000.0,
+                "fp16_ms": float(kv.get("fp16_us", 0.0)) / 1000.0,
                 "gflops": float(kv["gemm_gflops"]),
+                "fp16_gflops": float(kv.get("fp16_gflops", 0.0)),
             }
     return results
 
@@ -98,6 +100,10 @@ def run_pytorch():
                 dim=-1,
             )
         )
+        A16 = A.half() if use_cuda else A
+        B16 = B.half() if use_cuda else B
+        fp16_ms = bench(lambda: A16 @ B16) if use_cuda else 0.0
+        fp16_gflops = ((2.0 * n * n * n) / (fp16_ms * 1e-3) / 1e9) if fp16_ms > 0 else 0.0
         gflops = (2.0 * n * n * n) / (gemm_ms * 1e-3) / 1e9
         results[n] = {
             "gemm_ms": gemm_ms,
@@ -105,10 +111,13 @@ def run_pytorch():
             "softmax_ms": sm_ms,
             "layernorm_ms": ln_ms,
             "ffn_ms": ffn_ms,
+            "fp16_ms": fp16_ms,
             "gflops": gflops,
+            "fp16_gflops": fp16_gflops,
         }
         print(
             f"PYTORCH_RESULT size={n} gemm={gemm_ms:.3f}ms ({gflops:.1f} GFLOP/s) "
+            f"fp16={fp16_ms:.3f}ms ({fp16_gflops:.1f} GFLOP/s) "
             f"fgelu={fgelu_ms:.3f}ms softmax={sm_ms:.3f}ms layernorm={ln_ms:.3f}ms ffn={ffn_ms:.3f}ms"
         )
     return results, f"PyTorch ({'CUDA' if use_cuda else 'CPU'})"
@@ -282,7 +291,10 @@ def print_table(strata_res, torch_res, torch_label, llama_res, llama_label):
         sg = f"{strata_res[n]['gflops']:.1f} GFLOP/s" if n in strata_res else "—"
         tg = f"{torch_res[n]['gflops']:.1f} GFLOP/s" if n in torch_res else "—"
         lg = f"{llama_res[n]['gflops']:.1f} GFLOP/s" if n in llama_res else "—"
-        print(f"| **GEMM throughput** | **{sg}** | **{tg}** | **{lg}** |")
+        print(f"| **FP32 GEMM throughput** | **{sg}** | **{tg}** | **{lg}** |")
+        s16 = f"{strata_res[n]['fp16_ms']:.3f} ms ({strata_res[n]['fp16_gflops']:.1f} GF/s)" if n in strata_res and strata_res[n].get("fp16_ms", 0) > 0 else "—"
+        t16 = f"{torch_res[n]['fp16_ms']:.3f} ms ({torch_res[n]['fp16_gflops']:.1f} GF/s)" if n in torch_res and torch_res[n].get("fp16_ms", 0) > 0 else "—"
+        print(f"| **FP16 Tensor Core GEMM** | **{s16}** | **{t16}** | — |")
 
 
 def main():

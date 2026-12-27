@@ -20,6 +20,8 @@ fn _bench_size(n: i64, iters: i64) -> i64 {
     gH = tensor_gpu.empty(n, n)
     gY = tensor_gpu.empty(n, n)
     gOut = tensor_gpu.empty(n, n)
+    gA16 = tensor_gpu.to_fp16(gA)
+    gB16 = tensor_gpu.to_fp16(gB)
 
     # Warmup (JIT / shader cache / GPU clocks)
     _z = tensor_gpu.batch_begin()
@@ -27,6 +29,7 @@ fn _bench_size(n: i64, iters: i64) -> i64 {
     _z = tensor_gpu.matmul_gelu_into(gH, gA, gB)
     _z = tensor_gpu.softmax_into(gY, gC)
     _z = tensor_gpu.layernorm_into(gY, gA, 0, 1e-5)
+    _z = tensor_gpu.matmul_fp16_into(gC, gA16, gB16)
     _z = tensor_gpu.batch_submit()
 
     # 1) GEMM: C = A @ B
@@ -77,15 +80,29 @@ fn _bench_size(n: i64, iters: i64) -> i64 {
     _z = tensor_gpu.batch_submit()
     us_ffn = (time.monotonic_ns() - t0) / (iters * 1000)
 
+    # 6) Hardware Tensor Core FP16->FP32 GEMM (mma.sync on sm_75+)
+    t0 = time.monotonic_ns()
+    _z = tensor_gpu.batch_begin()
+    for _i in 0..iters {
+        _z = tensor_gpu.matmul_fp16_into(gC, gA16, gB16)
+    }
+    _z = tensor_gpu.batch_submit()
+    us_fp16 = (time.monotonic_ns() - t0) / (iters * 1000)
+
     # GFLOP/s for GEMM = 2*N^3 / (us * 1e-6) / 1e9 = 2*N^3 / (us * 1000)
     flops = 2 * n * n * n
     gflops_x10 = 0
     if us_gemm > 0 { gflops_x10 = (flops / us_gemm) / 100 }
     gf_int = gflops_x10 / 10
     gf_dec = gflops_x10 % 10
+    gf16_x10 = 0
+    if us_fp16 > 0 { gf16_x10 = (flops / us_fp16) / 100 }
+    gf16_int = gf16_x10 / 10
+    gf16_dec = gf16_x10 % 10
 
-    print("STRATA_GPU_RESULT size={n} gemm_us={us_gemm} fgelu_us={us_fgelu} softmax_us={us_sm} layernorm_us={us_ln} ffn_us={us_ffn} gemm_gflops={gf_int}.{gf_dec}")
+    print("STRATA_GPU_RESULT size={n} gemm_us={us_gemm} fgelu_us={us_fgelu} softmax_us={us_sm} layernorm_us={us_ln} ffn_us={us_ffn} fp16_us={us_fp16} gemm_gflops={gf_int}.{gf_dec} fp16_gflops={gf16_int}.{gf16_dec}")
 
+    _z = tensor_gpu.release_fp16(gB16); _z = tensor_gpu.release_fp16(gA16)
     _z = tensor_gpu.release(gOut); _z = tensor_gpu.release(gY); _z = tensor_gpu.release(gH); _z = tensor_gpu.release(gC)
     _z = tensor_gpu.release(gW2); _z = tensor_gpu.release(gB); _z = tensor_gpu.release(gA)
     _z = tensor.ctx_reset(mk)
