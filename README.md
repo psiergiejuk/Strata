@@ -98,16 +98,30 @@ Every STRATA layer compiles down to the same zero-`libc` W^X native binary; high
 | **`Core 7`** | Deterministic ARC | `@shared class`, slab ARC + Perceus reuse, `weak`, `borrow`, `@no_rc`, `fused` | Slab ARC (`0` tracing GC / `0` STW) | `1.0–1.4×` (`@no_rc`/`fused`/Perceus, `~16 KB`) | [core7_packet_fused.core](examples/c67/core7_packet_fused.core) · [core7_shared_arc.core](examples/c67/core7_shared_arc.core) · [core7_perceus_reuse.core](examples/levels/core7_perceus_reuse.core) |
 | **`Core 8`** | Dataflow Pipelines | `block`, `@rate(in:, out:)`, `\|>`, `Outcome` (`Ok`/`Buffered`/`Dropped`) | Zero-alloc static pipeline lowering | `1.0×` (lowered directly by `stratac`) | [log_audit_pipeline.core](examples/log_audit_pipeline.core) · [log_rate_budget_demo.core](examples/log_rate_budget_demo.core) |
 
-#### A3. Tensor, Autograd & Opt-In Vulkan Compute (`examples/tensor_bench.core`, `examples/vulkan_bench.core` — `Core 5`, zero GC / zero ARC)
+#### A3. Tensor, Autograd & Opt-In GPU Compute (`--cuda` PTX JIT + `--vulkan` SPIR-V 1.3 — `Core 5`, zero GC / zero ARC)
 
-Measured on Linux `x86_64` (15 W **Intel Core i5-8265U**, `avx2_fma=1, avx512=0` + **Intel UHD Graphics 620** via Mesa ANV; `./strata run examples/tensor_bench.core` & `./strata run --vulkan examples/vulkan_bench.core`, `163 KB` static zero-`libc` ELF64):
+**1) NVIDIA Tesla T4 GPU (`--cuda` pure-STRATA PTX 7.0 JIT — zero `nvcc`, zero `<cuda.h>`, zero cuBLAS, zero C/C++)** vs **PyTorch 2.11.0+cu130** vs **`llama.cpp` (`ggml` CUDA)** — 100% VRAM-resident, measured on Kaggle Tesla T4 (`SM=40, CC=7.5`, [strata_gpu_bench.core](suite/gpu_bench/strata_gpu_bench.core) · [bench_vs_pytorch_llama.py](suite/gpu_bench/bench_vs_pytorch_llama.py) · [std/cuda.core](std/cuda.core) · [std/tensor_gpu.core](std/tensor_gpu.core)):
+
+| Workload (`f32`, 100% VRAM) | **STRATA CUDA** (PTX JIT) | PyTorch 2.11 (`CUDA`) | `llama.cpp` (`CUDA`) | STRATA Highlights |
+|---|---:|---:|---:|---|
+| **`512×512` LayerNorm** | **`0.013 ms`** | `0.022 ms` | `0.019 ms` | **`#1` — `1.69×` vs PyTorch, `1.46×` vs `llama.cpp`** (`shfl.sync.bfly`) |
+| **`512×512` Softmax** | **`0.012 ms`** | `0.012 ms` | `0.038 ms` | **`#1` (tied PyTorch), `3.17×` faster than `llama.cpp`** |
+| **`512×512` GEMM** | **`0.312 ms`** (`860.3 GFLOP/s`) | `0.112 ms` (`2401.8 GF/s`) | `0.349 ms` (`770.0 GF/s`) | **`1.12×` faster than `llama.cpp` CUDA** (`64×64` reg-tiled PTX) |
+| **`512×512` Fused GEMM+GELU** | **`0.264 ms`** | `0.127 ms` | `0.171 ms` | Single-kernel epilogue fusion (0 extra VRAM pass) |
+| **`512×512` Full FFN Block (4 ops)** | **`0.539 ms`** | `0.259 ms` | `0.317 ms` | `LN → Fused GEMM+GELU → GEMM → Softmax`, 1 lazy submit |
+| **`1024×1024` LayerNorm** | **`0.057 ms`** | `0.055 ms` | `0.133 ms` | **Parity with PyTorch, `2.33×` faster than `llama.cpp`** |
+| **`1024×1024` Softmax** | **`0.064 ms`** | `0.043 ms` | `0.160 ms` | **`2.50×` faster than `llama.cpp` CUDA** |
+| **`1024×1024` GEMM** | **`1.656 ms`** (`1,296.7 GFLOP/s`) | `0.695 ms` (`3089.2 GF/s`) | `0.767 ms` (`2800.8 GF/s`) | **`1.30 TFLOP/s`** in pure-STRATA PTX (`ld.shared.v4` + 4× unroll) |
+| **`1024×1024` Full FFN Block (4 ops)** | **`3.421 ms`** | `1.503 ms` | `1.827 ms` | Zero `nvcc` / zero cuBLAS / zero host copies |
+
+**2) Laptop CPU (`AVX2+FMA`) & Integrated GPU (`--vulkan` SPIR-V 1.3)** — measured on Linux `x86_64` (15 W **Intel Core i5-8265U** + **Intel UHD Graphics 620** via Mesa ANV; [tensor_bench.core](examples/tensor_bench.core) · [vulkan_bench.core](examples/vulkan_bench.core) · [tensor_gpu_suite.core](examples/tensor_gpu_suite.core), `163 KB` static zero-`libc` ELF64):
 
 | Workload | STRATA CPU (`f64` AVX2+FMA) | STRATA CPU (`f32` AVX2+FMA) | STRATA GPU (`f32` Vulkan + SPIR-V 1.3) | Notes |
 |---|---:|---:|---:|---|
 | **GEMM `128×128×128`** (2T) | **18.18–23.55 GFLOP/s** | **51.82 GFLOP/s** | **21.05 GFLOP/s** *(copy: 8.93)* | GPU-resident batched (`std.tensor_gpu`) |
-| **GEMM `256×256×256`** (2T) | **28.99 GFLOP/s** | **76.92 GFLOP/s** | **35.17 GFLOP/s** *(copy: 25.84)* | `HOST_CACHED` + persistent mapping (`DEVICE_LOCAL` VRAM on dGPU) |
-| **GEMM `512×512×512`** (2T) | **21.71 GFLOP/s** | **92.84 GFLOP/s** | **85.44–92.85 GFLOP/s** *(copy: 45.27)* | `64×64` (`8×4 vec4`) register-tiled SPIR-V 1.3 |
-| **GEMM `1024×1024×1024`** (2T / 4T) | **21.89 GFLOP/s** | **95.18 / 173.56 GFLOP/s** *(up to 16T)* | **158.51 GFLOP/s** *(copy: 137.16)* | **`set_threads(1..16)`** (`4T`: `173.56 GF/s`); GPU **`158.51 GF/s`** on Intel UHD 620 |
+| **GEMM `256×256×256`** (2T) | **28.99 GFLOP/s** | **76.92 GFLOP/s** | **`361 µs`** *(lazy-flush; `3.55×` speedup)* | `HOST_CACHED` + persistent mapping (`DEVICE_LOCAL` VRAM on dGPU) |
+| **GEMM `512×512×512`** (2T / 4T) | **21.71 GFLOP/s** | **92.84 / 147.0 GFLOP/s** | **145.7 GFLOP/s** (`1.842 ms`) | `64×64` (`8×4 vec4`) SPIR-V 1.3; `Fused GEMM+GELU` **`1.796 ms`** (tied PyTorch 4T) |
+| **GEMM `1024×1024×1024`** (2T / 4T) | **21.89 GFLOP/s** | **95.18 / 173.56 GFLOP/s** *(up to 16T)* | **158.6 GFLOP/s** (`13.535 ms`) | **`set_threads(1..16)`** (`4T`: `173.56 GF/s`); GPU **`~80%` of UHD 620 peak** |
 | **ADD / GELU `1M × 10`** | — | **10.57 ms / 16.24 ms** | **8.15 ms / 4.96 ms** *(batched `vec4`)* | `vec4` SPIR-V 1.3 compute (`GELU` **`3.3×` faster than CPU**) |
 | **DOT `1M × 20`** | **19.9 ms** | **8.6 ms** | — | ~10.2 GB/s (`f32`) / ~8.0 GB/s (`f64`) |
 | **MLP `32→64→10` (`batch=32`, 500 steps + autograd)** | **51.1 ms** | **20.7 ms** | — | ~41 µs/step (`f32`), zero GC (`Core 0–5`) |
@@ -115,7 +129,7 @@ Measured on Linux `x86_64` (15 W **Intel Core i5-8265U**, `avx2_fma=1, avx512=0`
 | **Pre-LN Transformer `S=128 D=256 H=8` (`×10`)** | — | **35.3 ms** | — | ~3.5 ms/block (causal MHA + GELU) |
 | **BF16 / FP16 round-trip (`1M × 10`)** | — | **46.9 ms / 125.8 ms** | — | Packed 64-bit / 32-bit quantize/dequantize |
 
-**Head-to-head vs NumPy 2.5.4 (OpenBLAS) & C `gcc -O3 -march=native -ffast-math`** (same host, matched thread counts):
+**3) Head-to-head CPU vs NumPy 2.5.4 (OpenBLAS) & C `gcc -O3 -march=native -ffast-math`** (same host, matched thread counts):
 
 | Workload | STRATA `std.tensor` (`163 KB` static) | NumPy 2.5.4 (OpenBLAS) | C `-O3 -march=native` | STRATA vs NumPy |
 |---|---:|---:|---:|---:|
@@ -129,7 +143,7 @@ Measured on Linux `x86_64` (15 W **Intel Core i5-8265U**, `avx2_fma=1, avx512=0`
 | **MLP `f32` (`32→64→10`, b=32, 500 steps)** | **20.7 ms** | 44.2 ms | — | **`2.1×` faster** |
 | **DOT `f64` / `f32` (`1M × 20`)** | **19.9 ms / 8.6 ms** | 27.6 ms / 9.4 ms | — | **`1.39×` / `1.09×` faster** |
 
-*(Default builds remain 100% static and `PT_INTERP`-free; pass `--vulkan` to opt into dynamic `libvulkan.so.1` compute dispatch.)*
+*(Default builds remain 100% static and `PT_INTERP`-free; pass `--cuda` for NVIDIA `libcuda.so.1` PTX JIT or `--vulkan` for `libvulkan.so.1` SPIR-V 1.3 compute dispatch — `std.tensor_gpu.init()` auto-selects CUDA first, then Vulkan, then CPU.)*
 
 #### A4. Zero-libc Compression (`std.compress` vs System `gzip` & C `zlib`)
 
