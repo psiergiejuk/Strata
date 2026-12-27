@@ -30,7 +30,7 @@ buf _cu_kptrs[128]
 buf _cu_str[128]
 buf _cu_name[264]
 buf _cu_out[32]
-buf _cu_ptx[24576]
+buf _cu_ptx[32768]
 
 fn _fp() -> i64 { s = _cu_fn[0..192]; return sys.slice_ptr(s) }
 fn _sp() -> i64 { s = _cu_st[0..128]; return sys.slice_ptr(s) }
@@ -42,7 +42,7 @@ fn _kvp() -> i64 { s = _cu_kvals[0..128]; return sys.slice_ptr(s) }
 fn _kpp() -> i64 { s = _cu_kptrs[0..128]; return sys.slice_ptr(s) }
 fn _np() -> i64 { s = _cu_name[0..264]; return sys.slice_ptr(s) }
 fn _op() -> i64 { s = _cu_out[0..32]; return sys.slice_ptr(s) }
-fn _ptxp() -> i64 { s = _cu_ptx[0..24576]; return sys.slice_ptr(s) }
+fn _ptxp() -> i64 { s = _cu_ptx[0..32768]; return sys.slice_ptr(s) }
 
 fn _ld(p: i64, off: i64) -> i64 { return __mem_ld64(p + off) }
 fn _st(p: i64, off: i64, v: i64) -> i64 { return __mem_st64(p + off, v) }
@@ -128,9 +128,7 @@ fn _ptx_kstep(p: i64, off: []u8) -> i64 {
     return p
 }
 
-fn _ptx_wred(p: i64, src: []u8, dst: []u8, is_max: i64) -> i64 {
-    op = "add.f32 "
-    if is_max != 0 { op = "max.f32 " }
+fn _ptx_wred(p: i64, src: []u8, dst: []u8, op: []u8) -> i64 {
     p = _ptx_app(p, " mov.b32 %b0, "); p = _ptx_app(p, src); p = _ptx_app(p, "; shfl.sync.bfly.b32 %b1, %b0, 16, 0x1f, 0xffffffff; mov.b32 %f13, %b1; "); p = _ptx_app(p, op); p = _ptx_app(p, src); p = _ptx_app(p, ", "); p = _ptx_app(p, src); p = _ptx_app(p, ", %f13;\n")
     p = _ptx_app(p, " mov.b32 %b0, "); p = _ptx_app(p, src); p = _ptx_app(p, "; shfl.sync.bfly.b32 %b1, %b0, 8, 0x1f, 0xffffffff; mov.b32 %f13, %b1; "); p = _ptx_app(p, op); p = _ptx_app(p, src); p = _ptx_app(p, ", "); p = _ptx_app(p, src); p = _ptx_app(p, ", %f13;\n")
     p = _ptx_app(p, " mov.b32 %b0, "); p = _ptx_app(p, src); p = _ptx_app(p, "; shfl.sync.bfly.b32 %b1, %b0, 4, 0x1f, 0xffffffff; mov.b32 %f13, %b1; "); p = _ptx_app(p, op); p = _ptx_app(p, src); p = _ptx_app(p, ", "); p = _ptx_app(p, src); p = _ptx_app(p, ", %f13;\n")
@@ -214,7 +212,7 @@ fn emit_ptx_module() -> i64 {
     p = _ptx_app(p, " ld.param.u32 %r0, [pM]; ld.param.u32 %r1, [pN]; ld.param.u32 %r2, [pK]; ld.param.u32 %r3, [pEP];\n")
     p = _ptx_app(p, " mov.u32 %r4, %tid.x; mov.u32 %r5, %tid.y; mov.u32 %r6, %ctaid.x; mov.u32 %r7, %ctaid.y;\n")
     p = _ptx_app(p, " mad.lo.u32 %r22, %r7, 64, %r5; mad.lo.u32 %r23, %r6, 64, %r4;\n")
-    p = _ptx_app(p, " shl.b32 %r10, %r4, 2; mad.lo.u32 %r8, %r6, 64, %r10; shl.b32 %r10, %r5, 2; mad.lo.u32 %r9, %r7, 64, %r10;\n")
+    p = _ptx_app(p, " mul.lo.u32 %r10, %r4, 4; mad.lo.u32 %r8, %r6, 64, %r10; mul.lo.u32 %r10, %r5, 4; mad.lo.u32 %r9, %r7, 64, %r10;\n")
     p = _ptx_app(p, " mov.f32 %f0, 0f00000000; mov.f32 %f1, 0f00000000; mov.f32 %f2, 0f00000000; mov.f32 %f3, 0f00000000;\n")
     p = _ptx_app(p, " mov.f32 %f4, 0f00000000; mov.f32 %f5, 0f00000000; mov.f32 %f6, 0f00000000; mov.f32 %f7, 0f00000000;\n")
     p = _ptx_app(p, " mov.f32 %f8, 0f00000000; mov.f32 %f9, 0f00000000; mov.f32 %f10, 0f00000000; mov.f32 %f11, 0f00000000;\n")
@@ -279,7 +277,7 @@ fn emit_ptx_module() -> i64 {
     p = _ptx_app(p, " add.u32 %r7, %r5, %r6; mul.wide.u32 %rd3, %r7, 4; add.u64 %rd5, %rd0, %rd3; ld.global.f32 %f1, [%rd5];\n")
     p = _ptx_app(p, " max.f32 %f0, %f0, %f1; add.u32 %r6, %r6, 64; bra RO_SM1;\n")
     p = _ptx_app(p, "RO_SM1R:\n")
-    p = _ptx_wred(p, "%f0", "%f3", 1)
+    p = _ptx_wred(p, "%f0", "%f3", "max.f32 ")
     p = _ptx_app(p, " mov.f32 %f4, 0f00000000; mov.u32 %r6, %r1;\n")
     p = _ptx_app(p, "RO_SM2: setp.ge.u32 %p2, %r6, %r3; @%p2 bra RO_SM2R;\n")
     p = _ptx_app(p, " add.u32 %r7, %r5, %r6; mul.wide.u32 %rd3, %r7, 4; add.u64 %rd5, %rd0, %rd3; add.u64 %rd7, %rd2, %rd3;\n")
@@ -288,7 +286,7 @@ fn emit_ptx_module() -> i64 {
     p = _ptx_app(p, " add.f32 %f4, %f4, %f5;\n")
     p = _ptx_app(p, "RO_SM2W: st.global.f32 [%rd7], %f5; add.u32 %r6, %r6, 64; bra RO_SM2;\n")
     p = _ptx_app(p, "RO_SM2R:\n")
-    p = _ptx_wred(p, "%f4", "%f6", 0)
+    p = _ptx_wred(p, "%f4", "%f6", "add.f32 ")
     p = _ptx_app(p, " div.rn.f32 %f7, 0f3F800000, %f6; mov.u32 %r6, %r1;\n")
     p = _ptx_app(p, "RO_SM3: setp.ge.u32 %p2, %r6, %r3; @%p2 bra RO_END;\n")
     p = _ptx_app(p, " add.u32 %r7, %r5, %r6; mul.wide.u32 %rd3, %r7, 4; add.u64 %rd7, %rd2, %rd3;\n")
@@ -301,14 +299,14 @@ fn emit_ptx_module() -> i64 {
     p = _ptx_app(p, " @%p7 add.u64 %rd6, %rd1, %rd3; @%p7 ld.global.f32 %f12, [%rd6]; @%p7 add.f32 %f1, %f1, %f12;\n")
     p = _ptx_app(p, " add.f32 %f0, %f0, %f1; add.u32 %r6, %r6, 64; bra RO_LN1;\n")
     p = _ptx_app(p, "RO_LN1R:\n")
-    p = _ptx_wred(p, "%f0", "%f3", 0)
+    p = _ptx_wred(p, "%f0", "%f3", "add.f32 ")
     p = _ptx_app(p, " div.rn.f32 %f3, %f3, %f11; mov.f32 %f4, 0f00000000; mov.u32 %r6, %r1;\n")
     p = _ptx_app(p, "RO_LN2: setp.ge.u32 %p2, %r6, %r3; @%p2 bra RO_LN2R;\n")
     p = _ptx_app(p, " add.u32 %r7, %r5, %r6; mul.wide.u32 %rd3, %r7, 4; add.u64 %rd5, %rd0, %rd3; ld.global.f32 %f1, [%rd5];\n")
     p = _ptx_app(p, " @%p7 add.u64 %rd6, %rd1, %rd3; @%p7 ld.global.f32 %f12, [%rd6]; @%p7 add.f32 %f1, %f1, %f12;\n")
     p = _ptx_app(p, " sub.f32 %f2, %f1, %f3; fma.rn.f32 %f4, %f2, %f2, %f4; add.u32 %r6, %r6, 64; bra RO_LN2;\n")
     p = _ptx_app(p, "RO_LN2R:\n")
-    p = _ptx_wred(p, "%f4", "%f5", 0)
+    p = _ptx_wred(p, "%f4", "%f5", "add.f32 ")
     p = _ptx_app(p, " div.rn.f32 %f5, %f5, %f11; add.f32 %f5, %f5, %f10; rsqrt.approx.f32 %f6, %f5; mov.u32 %r6, %r1;\n")
     p = _ptx_app(p, "RO_LN3: setp.ge.u32 %p2, %r6, %r3; @%p2 bra RO_END;\n")
     p = _ptx_app(p, " add.u32 %r7, %r5, %r6; mul.wide.u32 %rd3, %r7, 4; add.u64 %rd5, %rd0, %rd3; add.u64 %rd7, %rd2, %rd3;\n")

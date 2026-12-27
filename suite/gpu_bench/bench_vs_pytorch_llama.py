@@ -236,10 +236,12 @@ def run_llama(build_llama: bool):
         for fn in files:
             if fn.startswith("libggml") and fn.endswith(".a"):
                 libs.append(os.path.join(root_d, fn))
-    cxx = ["g++", "-O3", "-std=c++17", src, "-o", exe] + inc + ["-Wl,--start-group"] + libs + ["-Wl,--end-group", "-lpthread", "-lm", "-ldl"]
+    cxx = ["g++", "-O3", "-fopenmp", "-std=c++17", src, "-o", exe] + inc + ["-Wl,--start-group"] + libs + ["-Wl,--end-group", "-lpthread", "-lm", "-ldl"]
     if has_nvcc:
         cxx.insert(1, "-DGGML_USE_CUDA")
         cxx += ["-L/usr/local/cuda/lib64", "-lcudart", "-lcublas", "-lcublasLt"]
+        if os.path.exists("/usr/lib/x86_64-linux-gnu/libnccl.so"):
+            cxx.append("-lnccl")
         cxx.append(cuda_drv_lib if cuda_drv_lib else "-lcuda")
     subprocess.run(cxx, check=True)
     p = subprocess.run([exe], capture_output=True, text=True, check=True)
