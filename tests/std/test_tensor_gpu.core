@@ -1,0 +1,78 @@
+//! Tests for std.tensor_gpu (GpuTensor high-level API + DEVICE_LOCAL VRAM staging path).
+//!
+//! Runs in both static mode (verifies graceful unavailable fallback) and `--vulkan` mode
+//! (verifies live GPU-resident GpuTensor ops, batched 2-layer MLP chain, and pure
+//! DEVICE_LOCAL VRAM staging via vkCmdCopyBuffer against CPU std.tensor reference).
+
+import std.tensor
+import std.tensor_gpu
+
+fn _abs_f(x: f64) -> f64 {
+    if x < 0.0 { return 0.0 - x }
+    return x
+}
+
+fn _close(a: tensor.TensorF32, b: tensor.TensorF32, n: i64, tol: f64) -> i64 {
+    for i in 0..n {
+        if _abs_f(tensor.get_f32(a, i) - tensor.get_f32(b, i)) > tol { return 0 }
+    }
+    return 1
+}
+
+test "tensor_gpu lifecycle, batched MLP chain, and DEVICE_LOCAL VRAM staging" {
+    ok = tensor_gpu.init()
+    if ok != 1 {
+        assert(tensor_gpu.available() == 0)
+        assert(tensor_gpu.empty(4, 4) == 0)
+        assert(tensor_gpu.batch_begin() == -1)
+        assert(tensor_gpu.shutdown() == 0)
+        print("SKIP tensor_gpu unavailable (static build or no Vulkan ICD)")
+    } else {
+        _ctx = tensor.ctx_new(16 * 1024 * 1024)
+
+        # 1) High-level GpuTensor batched 2-layer MLP: y = scale(gelu(x @ w1) @ w2, 0.25)
+        x_cpu = tensor.from_f64_to_f32(tensor.rand_uniform_2d(32, 64, 11, 0.5))
+        w1_cpu = tensor.from_f64_to_f32(tensor.rand_uniform_2d(64, 48, 22, 0.3))
+        w2_cpu = tensor.from_f64_to_f32(tensor.rand_uniform_2d(48, 16, 33, 0.3))
+
+        gx = tensor_gpu.from_cpu(x_cpu)
+        gw1 = tensor_gpu.from_cpu(w1_cpu)
+        gw2 = tensor_gpu.from_cpu(w2_cpu)
+        gh = tensor_gpu.empty(32, 48)
+        gy = tensor_gpu.empty(32, 16)
+        assert(gx > 0 and gw1 > 0 and gw2 > 0 and gh > 0 and gy > 0)
+        assert(tensor_gpu.rows(gx) == 32 and tensor_gpu.cols(gx) == 64 and tensor_gpu.numel(gx) == 2048)
+
+        assert(tensor_gpu.batch_begin() == 0)
+        assert(tensor_gpu.matmul_into(gh, gx, gw1) == 0)
+        assert(tensor_gpu.gelu_into(gh, gh) == 0)
+        assert(tensor_gpu.matmul_into(gy, gh, gw2) == 0)
+        assert(tensor_gpu.scale_into(gy, gy, 0.25) == 0)
+        assert(tensor_gpu.batch_submit() == 0)
+
+        y_gpu = tensor_gpu.to_cpu(gy)
+        assert(y_gpu != 0)
+        h_ref = tensor.gelu_f32(tensor.matmul_f32(x_cpu, w1_cpu))
+        y_ref = tensor.scale_f32(tensor.matmul_f32(h_ref, w2_cpu), 0.25)
+        assert(_close(y_gpu, y_ref, 32 * 16, 1e-3) == 1)
+        print("PASS tensor_gpu batched 2-layer MLP (matmul -> gelu -> matmul -> scale)")
+
+        # 2) Explicit DEVICE_LOCAL-only VRAM + vkCmdCopyBuffer staging path
+        vx = tensor_gpu.from_cpu_vram(x_cpu)
+        vw1 = tensor_gpu.from_cpu_vram(w1_cpu)
+        vh = tensor_gpu.empty_vram(32, 48)
+        assert(vx > 0 and vw1 > 0 and vh > 0)
+        assert(tensor_gpu.matmul_into(vh, vx, vw1) == 0)
+        assert(tensor_gpu.gelu_into(vh, vh) == 0)
+        h_vram = tensor_gpu.to_cpu(vh)
+        assert(h_vram != 0)
+        assert(_close(h_vram, h_ref, 32 * 48, 1e-3) == 1)
+        print("PASS tensor_gpu DEVICE_LOCAL VRAM + vkCmdCopyBuffer staging (is_vram_only={tensor_gpu.is_vram_only(vx)})")
+
+        # 3) Shape mismatch rejection
+        assert(tensor_gpu.matmul_into(gy, gx, gw1) == -1)
+
+        assert(tensor_gpu.shutdown() == 0)
+        tensor.ctx_destroy()
+    }
+}

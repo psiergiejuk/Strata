@@ -88,10 +88,11 @@ Measured on Linux `x86_64` (15 W **Intel Core i5-8265U**, `avx2_fma=1, avx512=0`
 
 | Workload | STRATA CPU (`f64` AVX2+FMA) | STRATA CPU (`f32` AVX2+FMA) | STRATA GPU (`f32` Vulkan + SPIR-V 1.3) | Notes |
 |---|---:|---:|---:|---|
-| **GEMM `128×128×128`** (2T) | **18.18–23.55 GFLOP/s** | **51.82 GFLOP/s** | **3.92 GFLOP/s** | 1T `f32`: 51.74 GFLOP/s |
-| **GEMM `256×256×256`** (2T) | **28.99 GFLOP/s** | **76.92 GFLOP/s** | **6.11 GFLOP/s** | GPU includes per-call host staging |
-| **GEMM `512×512×512`** (2T) | **21.71 GFLOP/s** | **92.84 GFLOP/s** | **20.62 GFLOP/s** | 16×16 shared-mem SPIR-V tile |
-| **GEMM `1024×1024×1024`** (2T) | **21.89 GFLOP/s** | **95.18 GFLOP/s** | **16.78 GFLOP/s** | `2048×2048` CPU `f32`: **88.02–92.18 GFLOP/s** |
+| **GEMM `128×128×128`** (2T) | **18.18–23.55 GFLOP/s** | **51.82 GFLOP/s** | **21.05 GFLOP/s** *(copy: 8.93)* | GPU-resident batched (`std.tensor_gpu`) |
+| **GEMM `256×256×256`** (2T) | **28.99 GFLOP/s** | **76.92 GFLOP/s** | **35.17 GFLOP/s** *(copy: 25.84)* | `HOST_CACHED` + persistent mapping (`DEVICE_LOCAL` VRAM on dGPU) |
+| **GEMM `512×512×512`** (2T) | **21.71 GFLOP/s** | **92.84 GFLOP/s** | **92.85 GFLOP/s** *(copy: 45.27)* | `64×64` (`8×4 vec4`) register-tiled SPIR-V 1.3 |
+| **GEMM `1024×1024×1024`** (2T) | **21.89 GFLOP/s** | **95.18 GFLOP/s** | **155.82 GFLOP/s** *(copy: 129.19)* | **`1.64×` faster than CPU `f32`** on Intel UHD 620 iGPU |
+| **ADD / GELU `1M × 10`** | — | **7.2–10.6 ms / 8.9–11.4 ms** | **8.97 ms / 6.23 ms** *(batched `vec4`)* | `vec4` SPIR-V 1.3 compute (`LocalSize 128`, 512 elems/wg) |
 | **DOT `1M × 20`** | **19.9 ms** | **8.6 ms** | — | ~10.2 GB/s (`f32`) / ~8.0 GB/s (`f64`) |
 | **MLP `32→64→10` (`batch=32`, 500 steps + autograd)** | **51.1 ms** | **20.7 ms** | — | ~41 µs/step (`f32`), zero GC (`Core 0–5`) |
 | **Conv2D `4×16×32×32→32 k3` (`×5`)** | — | **6.9 ms** | — | ~1.37 ms/batch (im2col + GEMM) |

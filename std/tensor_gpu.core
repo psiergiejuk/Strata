@@ -1,0 +1,250 @@
+//! std.tensor_gpu — Opt-in GPU-resident f32 tensor layer bridging `std.tensor` and `std.vulkan`.
+//!
+//! Zero overhead for CPU-only `std.tensor` binaries (strict Core 4 onion preserved).
+//! Features:
+//! - Nominal `GpuTensor` handle (64 live GPU tensors, 0 = invalid)
+//! - Automatic `DEVICE_LOCAL` VRAM + staging copy on discrete GPUs, zero-copy
+//!   `HOST_CACHED | DEVICE_LOCAL` on integrated GPUs
+//! - Shape-checked `matmul`, `add`, `sub`, `mul`, `div`, `relu`, `scale`, `gelu`,
+//!   plus `batch_begin()` / `batch_submit()` for multi-layer GPU pipelines without
+//!   per-op CPU<->GPU round-trips.
+
+import std.sys
+import std.tensor
+import std.vulkan
+
+type GpuTensor = i64
+
+# 64 slots x 32 bytes = 2048 bytes:
+#   handle g in 1..64 -> slot (g-1)*32: +0=vk_buf, +8=rows, +16=cols, +24=numel
+buf _gt_meta[2048]
+
+fn _gtp() -> i64 {
+    sl = _gt_meta[0..2048]
+    return sys.slice_ptr(sl)
+}
+
+fn _gt_off(g: GpuTensor) -> i64 {
+    if g < 1 or g > 64 { return -1 }
+    return (g - 1) * 32
+}
+
+/// Initializes the Vulkan compute backend. Returns 1 if GPU is ready, 0 otherwise.
+fn init() -> i64 { return vulkan.init() }
+
+/// Returns 1 if Vulkan GPU backend is active.
+fn available() -> i64 { return vulkan.available() }
+
+/// Frees all live `GpuTensor` handles and shuts down Vulkan.
+fn shutdown() -> i64 {
+    mp = _gtp()
+    for i in 0..64 {
+        off = i * 32
+        bh = __mem_ld64(mp + off)
+        if bh != 0 {
+            _z = vulkan.buf_free(bh)
+            _z = __mem_st64(mp + off, 0)
+            _z = __mem_st64(mp + off + 8, 0)
+            _z = __mem_st64(mp + off + 16, 0)
+            _z = __mem_st64(mp + off + 24, 0)
+        }
+    }
+    return vulkan.shutdown()
+}
+
+/// Begins a batched GPU command sequence (no CPU wait between ops until `batch_submit()`).
+fn batch_begin() -> i64 { return vulkan.batch_begin() }
+
+/// Submits the recorded GPU batch and waits for completion.
+fn batch_submit() -> i64 { return vulkan.batch_submit() }
+
+fn _alloc_slot(r: i64, c: i64, force_vram: i64) -> GpuTensor {
+    if vulkan.available() == 0 { return 0 }
+    if r <= 0 or c <= 0 { return 0 }
+    mp = _gtp()
+    slot = -1
+    for i in 0..64 {
+        if slot < 0 and __mem_ld64(mp + i * 32) == 0 { slot = i }
+    }
+    if slot < 0 { return 0 }
+    n = r * c
+    bh = 0
+    if force_vram != 0 { bh = vulkan.buf_alloc_device(n * 4) }
+    else { bh = vulkan.buf_alloc(n * 4) }
+    if bh <= 0 { return 0 }
+    off = slot * 32
+    _z = __mem_st64(mp + off, bh)
+    _z = __mem_st64(mp + off + 8, r)
+    _z = __mem_st64(mp + off + 16, c)
+    _z = __mem_st64(mp + off + 24, n)
+    return slot + 1
+}
+
+/// Allocates an uninitialized GPU-resident 2D f32 tensor `[r, c]`.
+fn empty(r: i64, c: i64) -> GpuTensor { return _alloc_slot(r, c, 0) }
+
+/// Explicitly allocates a pure `DEVICE_LOCAL` VRAM 2D f32 tensor `[r, c]` (staged transfers).
+fn empty_vram(r: i64, c: i64) -> GpuTensor { return _alloc_slot(r, c, 1) }
+
+/// Uploads a CPU `tensor.TensorF32` (1D or 2D) to a new GPU-resident `GpuTensor`.
+fn from_cpu(t: tensor.TensorF32) -> GpuTensor {
+    if vulkan.available() == 0 or t == 0 { return 0 }
+    n = tensor.numel(t)
+    if n <= 0 { return 0 }
+    r = tensor.shape(t, 0)
+    c = 1
+    if tensor.ndim(t) >= 2 { c = tensor.shape(t, 1) }
+    if r * c != n { r = 1; c = n }
+    g = empty(r, c)
+    if g == 0 { return 0 }
+    bh = __mem_ld64(_gtp() + _gt_off(g))
+    if vulkan.buf_upload(bh, tensor.data_ptr(t), n * 4) != 0 {
+        _z = free(g)
+        return 0
+    }
+    return g
+}
+
+/// Uploads a CPU `tensor.TensorF32` explicitly into pure `DEVICE_LOCAL` VRAM.
+fn from_cpu_vram(t: tensor.TensorF32) -> GpuTensor {
+    if vulkan.available() == 0 or t == 0 { return 0 }
+    n = tensor.numel(t)
+    if n <= 0 { return 0 }
+    r = tensor.shape(t, 0)
+    c = 1
+    if tensor.ndim(t) >= 2 { c = tensor.shape(t, 1) }
+    if r * c != n { r = 1; c = n }
+    g = empty_vram(r, c)
+    if g == 0 { return 0 }
+    bh = __mem_ld64(_gtp() + _gt_off(g))
+    if vulkan.buf_upload(bh, tensor.data_ptr(t), n * 4) != 0 {
+        _z = free(g)
+        return 0
+    }
+    return g
+}
+
+/// Downloads a `GpuTensor` into an existing CPU `tensor.TensorF32`.
+fn to_cpu_into(dst: tensor.TensorF32, g: GpuTensor) -> i64 {
+    off = _gt_off(g)
+    if off < 0 or dst == 0 { return -1 }
+    mp = _gtp()
+    bh = __mem_ld64(mp + off)
+    n = __mem_ld64(mp + off + 24)
+    if bh == 0 or tensor.numel(dst) < n { return -1 }
+    return vulkan.buf_download(bh, tensor.data_ptr(dst), n * 4)
+}
+
+/// Downloads a `GpuTensor` into a newly allocated CPU `tensor.TensorF32`.
+fn to_cpu(g: GpuTensor) -> tensor.TensorF32 {
+    off = _gt_off(g)
+    if off < 0 { return 0 }
+    mp = _gtp()
+    bh = __mem_ld64(mp + off)
+    r = __mem_ld64(mp + off + 8)
+    c = __mem_ld64(mp + off + 16)
+    n = __mem_ld64(mp + off + 24)
+    if bh == 0 or n <= 0 { return 0 }
+    out = tensor.empty_f32_2d(r, c)
+    if out == 0 { return 0 }
+    if vulkan.buf_download(bh, tensor.data_ptr(out), n * 4) != 0 { return 0 }
+    return out
+}
+
+/// Frees a GPU-resident `GpuTensor`.
+fn free(g: GpuTensor) -> i64 {
+    off = _gt_off(g)
+    if off < 0 { return -1 }
+    mp = _gtp()
+    bh = __mem_ld64(mp + off)
+    if bh != 0 { _z = vulkan.buf_free(bh) }
+    _z = __mem_st64(mp + off, 0)
+    _z = __mem_st64(mp + off + 8, 0)
+    _z = __mem_st64(mp + off + 16, 0)
+    _z = __mem_st64(mp + off + 24, 0)
+    return 0
+}
+
+fn rows(g: GpuTensor) -> i64 { off = _gt_off(g); if off < 0 { return 0 }; return __mem_ld64(_gtp() + off + 8) }
+fn cols(g: GpuTensor) -> i64 { off = _gt_off(g); if off < 0 { return 0 }; return __mem_ld64(_gtp() + off + 16) }
+fn numel(g: GpuTensor) -> i64 { off = _gt_off(g); if off < 0 { return 0 }; return __mem_ld64(_gtp() + off + 24) }
+fn is_vram_only(g: GpuTensor) -> i64 { off = _gt_off(g); if off < 0 { return 0 }; return vulkan.buf_is_device_only(__mem_ld64(_gtp() + off)) }
+
+/// Shape-checked GPU GEMM: `out = a @ b`.
+fn matmul_into(out: GpuTensor, a: GpuTensor, b: GpuTensor) -> i64 {
+    oa = _gt_off(a); ob = _gt_off(b); oc = _gt_off(out)
+    if oa < 0 or ob < 0 or oc < 0 { return -1 }
+    mp = _gtp()
+    ba = __mem_ld64(mp + oa); m = __mem_ld64(mp + oa + 8); k = __mem_ld64(mp + oa + 16)
+    bb = __mem_ld64(mp + ob); bk = __mem_ld64(mp + ob + 8); n = __mem_ld64(mp + ob + 16)
+    bc = __mem_ld64(mp + oc); cm = __mem_ld64(mp + oc + 8); cn = __mem_ld64(mp + oc + 16)
+    if ba == 0 or bb == 0 or bc == 0 { return -1 }
+    if k != bk or cm != m or cn != n { return -1 }
+    return vulkan.matmul_buf(ba, bb, bc, m, n, k)
+}
+
+/// Allocates `out = [a.rows, b.cols]` on GPU and computes `a @ b`.
+fn matmul(a: GpuTensor, b: GpuTensor) -> GpuTensor {
+    out = empty(rows(a), cols(b))
+    if out == 0 { return 0 }
+    if matmul_into(out, a, b) != 0 { _z = free(out); return 0 }
+    return out
+}
+
+fn _ewise_bin_into(op: i64, out: GpuTensor, a: GpuTensor, b: GpuTensor) -> i64 {
+    oa = _gt_off(a); ob = _gt_off(b); oc = _gt_off(out)
+    if oa < 0 or ob < 0 or oc < 0 { return -1 }
+    mp = _gtp()
+    ba = __mem_ld64(mp + oa); na = __mem_ld64(mp + oa + 24)
+    bb = __mem_ld64(mp + ob); nb = __mem_ld64(mp + ob + 24)
+    bc = __mem_ld64(mp + oc); nc = __mem_ld64(mp + oc + 24)
+    if ba == 0 or bb == 0 or bc == 0 { return -1 }
+    if na != nb or na != nc { return -1 }
+    return vulkan.ewise_buf(op, ba, bb, bc, na, 0.0)
+}
+
+fn _ewise_un_into(op: i64, out: GpuTensor, a: GpuTensor, alpha: f64) -> i64 {
+    oa = _gt_off(a); oc = _gt_off(out)
+    if oa < 0 or oc < 0 { return -1 }
+    mp = _gtp()
+    ba = __mem_ld64(mp + oa); na = __mem_ld64(mp + oa + 24)
+    bc = __mem_ld64(mp + oc); nc = __mem_ld64(mp + oc + 24)
+    if ba == 0 or bc == 0 or na != nc { return -1 }
+    return vulkan.ewise_buf(op, ba, 0, bc, na, alpha)
+}
+
+fn add_into(out: GpuTensor, a: GpuTensor, b: GpuTensor) -> i64 { return _ewise_bin_into(0, out, a, b) }
+fn sub_into(out: GpuTensor, a: GpuTensor, b: GpuTensor) -> i64 { return _ewise_bin_into(1, out, a, b) }
+fn mul_into(out: GpuTensor, a: GpuTensor, b: GpuTensor) -> i64 { return _ewise_bin_into(2, out, a, b) }
+fn div_into(out: GpuTensor, a: GpuTensor, b: GpuTensor) -> i64 { return _ewise_bin_into(3, out, a, b) }
+fn relu_into(out: GpuTensor, a: GpuTensor) -> i64 { return _ewise_un_into(4, out, a, 0.0) }
+fn scale_into(out: GpuTensor, a: GpuTensor, alpha: f64) -> i64 { return _ewise_un_into(5, out, a, alpha) }
+fn gelu_into(out: GpuTensor, a: GpuTensor) -> i64 { return _ewise_un_into(6, out, a, 0.0) }
+
+fn add(a: GpuTensor, b: GpuTensor) -> GpuTensor {
+    out = empty(rows(a), cols(a))
+    if out == 0 { return 0 }
+    if add_into(out, a, b) != 0 { _z = free(out); return 0 }
+    return out
+}
+
+fn relu(a: GpuTensor) -> GpuTensor {
+    out = empty(rows(a), cols(a))
+    if out == 0 { return 0 }
+    if relu_into(out, a) != 0 { _z = free(out); return 0 }
+    return out
+}
+
+fn gelu(a: GpuTensor) -> GpuTensor {
+    out = empty(rows(a), cols(a))
+    if out == 0 { return 0 }
+    if gelu_into(out, a) != 0 { _z = free(out); return 0 }
+    return out
+}
+
+fn scale(a: GpuTensor, alpha: f64) -> GpuTensor {
+    out = empty(rows(a), cols(a))
+    if out == 0 { return 0 }
+    if scale_into(out, a, alpha) != 0 { _z = free(out); return 0 }
+    return out
+}
