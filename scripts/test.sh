@@ -751,8 +751,30 @@ COV_ALL_OUT="$(cd "$ROOT" && $CLEAN_ENV "$STRATA" test --coverage --all)"
 # a regresja (jakikolwiek `failed`) musi. Wcześniej pin brzmiał „304/304”.
 printf '%s\n' "$COV_ALL_OUT" | grep -q "Summary: .* passed, 0 failed (" || { echo "FAIL: $COV_ALL_OUT" | tail -1; echo "FAIL: strata test --all nie ma czystego podsumowania"; exit 1; }
 printf '%s\n' "$COV_ALL_OUT" | sed -n 's/.*Summary: [0-9]* passed, 0 failed ([0-9]* files, \([0-9]*\)\/\([0-9]*\) tests passed.*/\1 \2/p' | awk '{ if ($1 != $2) { printf "FAIL: nie wszystkie testy przeszly: %d/%d\n", $1, $2; exit 1 } if ($1 < 304) { printf "FAIL: testow ubyło: %d < 304\n", $1; exit 1 } }'
-printf '%s\n' "$COV_ALL_OUT" | sed -n 's/^Coverage: \([0-9]*\)\/\([0-9]*\) lines .*/\1 \2/p' | awk '{ if ($2 > 0 && $1 * 100 / $2 < 80) { printf "FAIL: pokrycie linii %d/%d = %.1f%% < 80%%\n", $1, $2, $1*100/$2; exit 1 } }'
-printf '%s\n' "$COV_ALL_OUT" | sed -n 's/^Branches: \([0-9]*\)\/\([0-9]*\) .*/\1 \2/p' | awk '{ if ($2 > 0 && $1 * 100 / $2 < 65) { printf "FAIL: pokrycie galezi %d/%d = %.1f%% < 65%%\n", $1, $2, $1*100/$2; exit 1 } }'
+# --- Agregat pokrycia: LICZNIKI, nie procenty. ---
+# Mianownik (`Coverage: x/16384`) to unia pokrycia licząca linie OSIĄGALNE Z IMPORTÓW,
+# a jej tablica jest sufitowana (16384 = 4 x 4096), więc każdy nowy moduł `std/` wypycha
+# z niej starsze linie. Skutek, zmierzony na `141e4e1..e6c7e69`:
+#   776b370 (wprowadzenie bramki)  13462/16384 = 82.1%  galezie 6699/9976  = 67.1%
+#   141e4e1 (v0.9.98)              12990/16384 = 79.2%  galezie 7228/11040 = 65.4%
+#   e6c7e69 (v0.9.98 + fix testow) 13018/16384 = 79.4%  galezie 7257/11040 = 65.7%
+# przy ZEROWEJ regresji testow: 0.9.98 dodało +4239 linii w `std/` (vulkan +726, crypto +647,
+# spirv +536, blocks +504, text_input +456, mem +264), a ścieżka "live" Vulkan/SPIR-V jest
+# w `strata test` NIEOSIĄGALNA (build statyczny: `vulkan.init()` zawsze 0), więc ~1.5k linii
+# nie da się pokryć żadnym testem. Procent mierzył więc skład tablicy, nie jakość testów.
+# To ta sama pułapka, którą v0.9.10 usunęła z pinów per-plik ("procenty karały każdy wzrost
+# wspólnych modułów") — agregat został wtedy procentowy i właśnie się zemścił.
+# Ratchet: pokryte linie/galezie nie mogą SPADĆ. Progi 1% pod zmierzonym minimum (CI: 13015/7257),
+# żeby różnice hostów (skipy wayland/net: 12 linii) nie robiły fałszywego alarmu.
+COV_LINES_MIN=12900
+COV_BRANCHES_MIN=7200
+COV_AGG_L="$(printf '%s\n' "$COV_ALL_OUT" | sed -n 's/^Coverage: \([0-9]*\)\/\([0-9]*\) lines .*/\1 \2/p')"
+COV_AGG_B="$(printf '%s\n' "$COV_ALL_OUT" | sed -n 's/^Branches: \([0-9]*\)\/\([0-9]*\) .*/\1 \2/p')"
+[ -n "$COV_AGG_L" ] || { echo "FAIL: brak wiersza 'Coverage:' w raporcie"; exit 1; }
+printf '%s\n' "$COV_AGG_L" | awk -v m="$COV_LINES_MIN" '{ printf "pokrycie linii: %d/%d (%.1f%%) prog >= %d\n", $1, $2, $1*100/$2, m }'
+printf '%s\n' "$COV_AGG_L" | awk -v m="$COV_LINES_MIN" '{ if ($1 + 0 < m + 0) { printf "FAIL: pokryte linie %d < prog %d (regresja pokrycia)\n", $1, m; exit 1 } }'
+printf '%s\n' "$COV_AGG_B" | awk -v m="$COV_BRANCHES_MIN" '{ printf "pokrycie galezi: %d/%d (%.1f%%) prog >= %d\n", $1, $2, $1*100/$2, m }'
+printf '%s\n' "$COV_AGG_B" | awk -v m="$COV_BRANCHES_MIN" '{ if ($1 + 0 < m + 0) { printf "FAIL: pokryte galezie %d < prog %d (regresja pokrycia)\n", $1, m; exit 1 } }'
 printf '%s\n' "$COV_ALL_OUT" | grep -q "Untested std modules (0)"
 # Piny pokrycia: PROGI minimalne zamiast dokładnych ułamków. Wcześniej 26 miejsc pinowało
 # „(2054/3296 lines 62.3%, 624/1626 br 38.3%)", więc każda poprawka w dowolnym module std/

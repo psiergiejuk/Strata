@@ -230,31 +230,41 @@ fn gemm_f32_raw(c_ptr: i64, a_ptr: i64, b_ptr: i64, m: i64, n: i64, k: i64, mode
         a_rs = 4
         a_ks = m * 4
     }
-    pk0 = tensor_core._pk0_ptr()
-    pk1 = tensor_core._pk1_ptr()
     nth = tensor_core._ctx_get(24)
+    if nth > 16 { nth = 16 }
     work = m * n * k
     if nth >= 2 and m >= 16 and work >= 8000000 {
-        mid = ((m / 2) + 7) & -8
-        if mid >= m { mid = m / 2 }
-        j0 = tensor_core._j0_ptr()
-        j1 = tensor_core._j1_ptr()
-        tensor_core._fill_job(j0, c_ptr, a_ptr, b_ptr, 0, mid, n, k, a_rs, a_ks, mode, pk0)
-        tensor_core._fill_job(j1, c_ptr, a_ptr, b_ptr, mid, m, n, k, a_rs, a_ks, mode, pk1)
-        th = thread_spawn(_gemm_f32_tramp, j1)
-        # thread_spawn returns 0 when there is no thread support (windows-x86_64) or the clone
-        # failed: running only j0 would leave rows [mid, m) of C uncomputed.
-        if th == 0 {
-            _z = tensor_core._gemm_f32_exec(j0)
-            _z = tensor_core._gemm_f32_exec(j1)
-        } else {
-            _z = tensor_core._gemm_f32_exec(j0)
-            _z = thread_join(th)
+        t_cnt = nth
+        if m / 8 < t_cnt { t_cnt = m / 8 }
+        if t_cnt >= 2 {
+            thp = tensor_core._th_ptr()
+            t = 0
+            loop t < t_cnt {
+                r0 = ((t * m) / t_cnt) & -8
+                if t == 0 { r0 = 0 }
+                r1 = (((t + 1) * m) / t_cnt) & -8
+                if t == t_cnt - 1 { r1 = m }
+                tensor_core._fill_job(tensor_core._job_ptr(t), c_ptr, a_ptr, b_ptr, r0, r1, n, k, a_rs, a_ks, mode, tensor_core._pk_ptr(t))
+                t = t + 1
+            }
+            t = 1
+            loop t < t_cnt {
+                tensor_core._wr(thp, t * 8, thread_spawn(_gemm_f32_tramp, tensor_core._job_ptr(t)))
+                t = t + 1
+            }
+            _z = tensor_core._gemm_f32_exec(tensor_core._job_ptr(0))
+            t = 1
+            loop t < t_cnt {
+                th = tensor_core._rd(thp, t * 8)
+                if th == 0 { _z = tensor_core._gemm_f32_exec(tensor_core._job_ptr(t)) }
+                else { _z = thread_join(th) }
+                t = t + 1
+            }
+            return 0
         }
-        return 0
     }
     ja = tensor_core._ja_ptr()
-    tensor_core._fill_job(ja, c_ptr, a_ptr, b_ptr, 0, m, n, k, a_rs, a_ks, mode, pk0)
+    tensor_core._fill_job(ja, c_ptr, a_ptr, b_ptr, 0, m, n, k, a_rs, a_ks, mode, tensor_core._pk_ptr(0))
     tensor_core._gemm_f32_exec(ja)
     return 0
 }

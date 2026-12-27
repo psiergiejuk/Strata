@@ -65,21 +65,22 @@ const EW_AXPY = 7
 const EW_ZERO = 8
 const EW_EXP = 9
 
-# Thread job descriptor buffers (96 bytes: c, a, b, r0, r1, n, k, a_rs, a_ks, mode, pack_b_ptr)
-buf _tjob0[96]
-buf _tjob1[96]
-buf _tjob_aux[96]
+const MAX_THREADS = 16
 
-# Packed B scratch buffers in .bss (256 KiB per thread, zero disk bloat, race-free!)
-buf _pack_b0[262144]
-buf _pack_b1[262144]
+# Thread job descriptor buffers (16 x 96 = 1536 bytes: c, a, b, r0, r1, n, k, a_rs, a_ks, mode, pack_b_ptr)
+buf _tjobs[1536]
+buf _tjob_aux[96]
+buf _th_handles[128]
+
+# Packed B scratch buffers in .bss (16 x 256 KiB = 4 MiB .bss, zero disk bloat, demand-paged, race-free!)
+buf _pack_bs[4194304]
 
 # Module-level state (single active context, zero-malloc)
 buf _tctx[80]
 # _tctx[0]  = arena handle
 # _tctx[8]  = tape buffer ptr
 # _tctx[16] = tape_len
-# _tctx[24] = num_threads (1 or 2)
+# _tctx[24] = num_threads (1..16)
 # _tctx[32] = no_grad flag (0 or 1)
 # _tctx[40] = param list ptr (MAX_PARAMS * 8)
 # _tctx[48] = param_cnt
@@ -477,8 +478,18 @@ fn ctx_destroy() -> i64 {
     return 0
 }
 
-fn _arena_alloc_fast(size: i64) -> i64 {
+fn _require_ctx() -> i64 {
     a = _ctx_get(0)
+    if a == 0 {
+        msg = "error: std.tensor context not initialized - call tensor.ctx_new(cap_bytes) first\n"
+        _z = sys.write(2, msg.ptr, msg.len)
+        exit(1)
+    }
+    return a
+}
+
+fn _arena_alloc_fast(size: i64) -> i64 {
+    a = _require_ctx()
     aligned = (size + 7) & -8
     c = __mem_ld64(a + 8)
     cur = __mem_ld64(a + 16)
@@ -488,11 +499,11 @@ fn _arena_alloc_fast(size: i64) -> i64 {
 }
 
 fn ctx_mark() -> i64 {
-    return __mem_ld64(_ctx_get(0) + 16)
+    return __mem_ld64(_require_ctx() + 16)
 }
 
 fn ctx_reset(saved: i64) -> i64 {
-    return __mem_st64(_ctx_get(0) + 16, saved)
+    return __mem_st64(_require_ctx() + 16, saved)
 }
 
 fn ctx_tape_mark() -> i64 {
@@ -505,12 +516,11 @@ fn ctx_tape_reset(mark: i64) -> i64 {
 }
 
 fn set_threads(n: i64) -> i64 {
-    if n <= 1 {
-        _ctx_set(24, 1)
-        return 1
-    }
-    _ctx_set(24, 2)
-    return 2
+    t = n
+    if t < 1 { t = 1 }
+    if t > MAX_THREADS { t = MAX_THREADS }
+    _ctx_set(24, t)
+    return t
 }
 
 fn get_threads() -> i64 {
@@ -852,31 +862,41 @@ fn gemm_raw(c_ptr: i64, a_ptr: i64, b_ptr: i64, m: i64, n: i64, k: i64, mode: i6
         a_rs = 8
         a_ks = m * 8
     }
-    pk0 = sys.slice_ptr(_pack_b0[0..262144])
-    pk1 = sys.slice_ptr(_pack_b1[0..262144])
     nth = _ctx_get(24)
+    if nth > MAX_THREADS { nth = MAX_THREADS }
     work = m * n * k
     if nth >= 2 and m >= 16 and work >= 8000000 {
-        mid = ((m / 2) + 7) & -8
-        if mid >= m { mid = m / 2 }
-        j0 = sys.slice_ptr(_tjob0[0..96])
-        j1 = sys.slice_ptr(_tjob1[0..96])
-        _fill_job(j0, c_ptr, a_ptr, b_ptr, 0, mid, n, k, a_rs, a_ks, mode, pk0)
-        _fill_job(j1, c_ptr, a_ptr, b_ptr, mid, m, n, k, a_rs, a_ks, mode, pk1)
-        th = thread_spawn(_gemm_tile_exec, j1)
-        # thread_spawn returns 0 when there is no thread support (windows-x86_64) or the
-        # clone failed: running only j0 would leave rows [mid, m) of C uncomputed.
-        if th == 0 {
-            _z = _gemm_tile_exec(j0)
-            _z = _gemm_tile_exec(j1)
-        } else {
-            _z = _gemm_tile_exec(j0)
-            _z = thread_join(th)
+        t_cnt = nth
+        if m / 8 < t_cnt { t_cnt = m / 8 }
+        if t_cnt >= 2 {
+            thp = _th_ptr()
+            t = 0
+            loop t < t_cnt {
+                r0 = ((t * m) / t_cnt) & -8
+                if t == 0 { r0 = 0 }
+                r1 = (((t + 1) * m) / t_cnt) & -8
+                if t == t_cnt - 1 { r1 = m }
+                _fill_job(_job_ptr(t), c_ptr, a_ptr, b_ptr, r0, r1, n, k, a_rs, a_ks, mode, _pk_ptr(t))
+                t = t + 1
+            }
+            t = 1
+            loop t < t_cnt {
+                _wr(thp, t * 8, thread_spawn(_gemm_tile_exec, _job_ptr(t)))
+                t = t + 1
+            }
+            _z = _gemm_tile_exec(_job_ptr(0))
+            t = 1
+            loop t < t_cnt {
+                th = _rd(thp, t * 8)
+                if th == 0 { _z = _gemm_tile_exec(_job_ptr(t)) }
+                else { _z = thread_join(th) }
+                t = t + 1
+            }
+            return 0
         }
-        return 0
     }
     ja = sys.slice_ptr(_tjob_aux[0..96])
-    _fill_job(ja, c_ptr, a_ptr, b_ptr, 0, m, n, k, a_rs, a_ks, mode, pk0)
+    _fill_job(ja, c_ptr, a_ptr, b_ptr, 0, m, n, k, a_rs, a_ks, mode, _pk_ptr(0))
     _gemm_tile_exec(ja)
     return 0
 }
@@ -1236,11 +1256,14 @@ fn softmax_ce_loss(logits: i64, target: i64) -> i64 {
 
 # ---- Reverse-Mode Autograd Engine ----
 
-fn _j0_ptr() -> i64 = sys.slice_ptr(_tjob0[0..96])
-fn _j1_ptr() -> i64 = sys.slice_ptr(_tjob1[0..96])
+fn _job_ptr(tid: i64) -> i64 = sys.slice_ptr(_tjobs[0..1536]) + tid * 96
+fn _pk_ptr(tid: i64) -> i64 = sys.slice_ptr(_pack_bs[0..4194304]) + tid * 262144
+fn _th_ptr() -> i64 = sys.slice_ptr(_th_handles[0..128])
+fn _j0_ptr() -> i64 = _job_ptr(0)
+fn _j1_ptr() -> i64 = _job_ptr(1)
 fn _ja_ptr() -> i64 = sys.slice_ptr(_tjob_aux[0..96])
-fn _pk0_ptr() -> i64 = sys.slice_ptr(_pack_b0[0..262144])
-fn _pk1_ptr() -> i64 = sys.slice_ptr(_pack_b1[0..262144])
+fn _pk0_ptr() -> i64 = _pk_ptr(0)
+fn _pk1_ptr() -> i64 = _pk_ptr(1)
 
 fn backward_f64_step(op: i64, out: i64, a: i64, b: i64, c: i64, go: i64) -> i64 {
         if op == OP_ADD {
