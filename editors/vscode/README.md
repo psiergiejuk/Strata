@@ -4,7 +4,7 @@ Full zero-dependency VSCode extension powered by the native zero-Python **`strat
 
 ## Features
 
-- **Native LSP (`strata-lsp` `0.9.98`):**
+- **Native LSP (`strata-lsp` `0.9.100`):**
   - Live diagnostics with error codes (`E1001`, `E2001`–`E2008`, plus live `strata-core-level` `E6000`–`E6010` / `E6900`) & typo hints
   - One-click **Quick Fixes** (`did you mean 'X'?`)
   - **Hover** docs (local `fn`/`struct`/`enum`/`type`, all 68 `std.*` modules via `///` comments, built-ins, `@attributes`)
@@ -28,12 +28,12 @@ Full zero-dependency VSCode extension powered by the native zero-Python **`strat
 ### Option 1: Install `.vsix`
 ```bash
 ./editors/vscode/build_vsix.sh
-code --install-extension editors/vscode/strata-lang-0.9.98.vsix
+code --install-extension editors/vscode/strata-lang-0.9.100.vsix
 ```
 
 ### Option 2: Dev symlink
 ```bash
-ln -s "$(pwd)/editors/vscode" ~/.vscode/extensions/strata.strata-lang-0.9.98
+ln -s "$(pwd)/editors/vscode" ~/.vscode/extensions/strata.strata-lang-0.9.100
 ```
 
 Make sure `build/strata` and `build/strata-lsp` exist (`make bootstrap`), or set `strata.lsp.path` and `strata.cli.path` in VSCode settings.

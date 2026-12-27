@@ -1,4 +1,4 @@
-# STRATA Tools & Observability Reference (`0.9.98`)
+# STRATA Tools & Observability Reference (`0.9.100`)
 
 Complete reference for all **34** native zero-Python CLI commands (incl. `core-level`, `fuzz`, `project` alias; the 8 package commands `sync`/`update`/`add`/`remove`/`list`/`tree`/`cache`/`search` are covered in [PACKAGES.md](PACKAGES.md)), the **Flight Recorder (`std.log` + `strata log`)**, **DevSystem & Process Control Center (`strata dev`)**, **`strata core-level`**, **`strata test`**, **`strata xray` / `ir`**, **`strata verify`**, **`strata fuzz`**, **`strata mutate`**, and **`strata debug`**.
 
@@ -29,7 +29,7 @@ strata test [file|dir|--all] [--coverage|--cov] [--mutate] [--full] \
 
 | Flag | Behavior |
 | --- | --- |
-| `file` / `dir` / `--all` | Run one `.core` file, a directory tree, or the entire workspace (`111` files / `394` tests passed, `3` skipped on `0.9.98`) |
+| `file` / `dir` / `--all` | Run one `.core` file, a directory tree, or the entire workspace (`112` files / `395` tests passed, `4` skipped on `0.9.100`) |
 | `--coverage` / `--cov` | Line & branch coverage with deduplicated union across `--all` (reports `0/0 lines (n/a)` / `null` for files with no functions) |
 | `--mutate` | Runs mutation testing via `build/strata-mutate` (honoring `@mutate(N)` annotations) |
 | `--full` | Shorthand for `--coverage --mutate` |

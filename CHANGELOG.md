@@ -6,6 +6,18 @@
 > between the `v0.9.19` tag and `v0.9.98` (`git log v0.9.19..v0.9.98`); per-version prose for the skipped
 > numbers does not exist and will not be invented here.
 
+## v0.9.100 — 2026-12-27 — Vulkan `vec4` GPU compute (`6×–8.6×`), `std.tensor_gpu`, 16-thread CPU GEMM & loop LICM
+
+- **Vulkan & SPIR-V 1.3 compute (`std.vulkan`, `std.spirv`):**
+  - `emit_matmul_f32`: upgraded from naive `16×16` to **`64×64` (`8×4 vec4` register-tiled, `LocalSize 16×8`, unrolled K-loop + branchless `As` fast-path)** — Intel UHD 620 jumped from `25.9` to **`158.51 GFLOP/s`** (`6.1×` faster).
+  - `emit_ewise_f32`: vectorized to **`vec4`** (`LocalSize 128`, 512 elements/workgroup) — `GELU 1M × 10` dropped from `42.9 ms` to **`4.96 ms`** (`8.6×` faster, `3.3×` faster than CPU), `ADD 1M × 10` from `58.8 ms` to **`8.15 ms`** (`7.2×`).
+  - Prefer `HOST_CACHED | DEVICE_LOCAL` memory (avoiding WC readback stalls), persistent scratch mapping + `libc` `memcpy`, cached descriptor sets, **GPU-resident buffers + command batching** (`buf_alloc`, `batch_begin`/`batch_submit`, `*_buf`), and automatic **`DEVICE_LOCAL` VRAM + `vkCmdCopyBuffer` staging** on discrete GPUs.
+- **New stdlib module (`68` total): `std.tensor_gpu`** — opt-in nominal `GpuTensor` bridge between `std.tensor` and `std.vulkan` (`from_cpu`, `from_cpu_vram`, `to_cpu_into`, `batch_begin`/`batch_submit`, shape-checked `matmul`/`add`/`relu`/`scale`/`gelu`), zero overhead for CPU-only builds.
+- **CPU `std.tensor` (`std.tensor_core`, `std.tensor_nn`):**
+  - Raised `tensor.set_threads(n)` cap from `2` to **`16`** (`1..16` row-split GEMM with inline spawn-failure fallback; `4T` reaches **`173.56 GFLOP/s`** on `1024³` `f32`).
+  - Added portable `@target(linux|windows)` `_require_ctx()` guard so forgetting `tensor.ctx_new()` exits cleanly (`rc=1`) with an actionable error instead of SIGSEGV (`rc=139`).
+- **Compiler (`stratac`):** safe global-`var` LICM in call-free `loop` bodies (both inside functions and at top-level), plus `strata-core-level` dependency scan buffer raised to `128 KiB` for `std/spirv.core`.
+
 ## v0.9.99 (nieopublikowane) — brak cichej akceptacji, diagnostyka pierwszego kontaktu, uczciwy `hardened`
 
 ### 1. Nieznane adnotacje są odrzucane (`E1006`)

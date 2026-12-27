@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <strong>v0.9.98</strong> (2026-12-26) · <strong>117</strong> Core 8 blocks · <strong>68</strong> <code>std.*</code> modules · <code>112</code> test files / <code>395</code> tests · Windows PE32+ + Linux ELF64
+  <strong>v0.9.100</strong> (2026-12-27) · <strong>117</strong> Core 8 blocks · <strong>68</strong> <code>std.*</code> modules · <code>112</code> test files / <code>395</code> tests · Windows PE32+ + Linux ELF64
 </p>
 
 <p align="center">
@@ -49,12 +49,12 @@
 ## Benchmarks
 
 Benchmarks are split cleanly by layer so memory-model tradeoffs stay explicit:
-- **Part A — `STRATA Core 0–4`** *(native `0.9.98`, zero GC, zero ARC — static/arena; plus `Core 5` Tensor/Vulkan)*
+- **Part A — `STRATA Core 0–4`** *(native `0.9.100`, zero GC, zero ARC — static/arena; plus `Core 5` Tensor/Vulkan)*
 - **Part B — `STRATA Core 6` & `Core 7`** *(prototype `exp/core67/*` — `Core 6`: zero-GC OOP on arena + `deinit`; `Core 7`: slab ARC/Perceus, zero tracing GC/STW)*
 
 ---
 
-### Part A — `STRATA Core 0–4` (Zero GC, Zero ARC; Native `0.9.98`)
+### Part A — `STRATA Core 0–4` (Zero GC, Zero ARC; Native `0.9.100`)
 
 Default `gcc -O2` and `rustc -O` target baseline `x86_64` (SSE2), whereas STRATA emits runtime-dispatched **AVX2** for SoA queries. Both tables therefore include **`gcc -O3 -march=native`** and **`rustc -C opt-level=3 -C target-cpu=native`** for symmetric AVX2 comparison.
 
