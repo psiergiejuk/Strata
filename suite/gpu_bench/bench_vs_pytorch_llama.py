@@ -102,6 +102,10 @@ def run_pytorch():
         )
         A16 = A.half() if use_cuda else A
         B16 = B.half() if use_cuda else B
+        if use_cuda:
+            for _ in range(3):
+                _ = A16 @ B16
+            sync()
         fp16_ms = bench(lambda: A16 @ B16) if use_cuda else 0.0
         fp16_gflops = ((2.0 * n * n * n) / (fp16_ms * 1e-3) / 1e9) if fp16_ms > 0 else 0.0
         gflops = (2.0 * n * n * n) / (gemm_ms * 1e-3) / 1e9

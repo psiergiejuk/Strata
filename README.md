@@ -102,17 +102,19 @@ Every STRATA layer compiles down to the same zero-`libc` W^X native binary; high
 
 **1) NVIDIA Tesla T4 GPU (`--cuda` pure-STRATA PTX 7.0 JIT — zero `nvcc`, zero `<cuda.h>`, zero cuBLAS, zero C/C++)** vs **PyTorch 2.11.0+cu130** vs **`llama.cpp` (`ggml` CUDA)** — 100% VRAM-resident, measured on Kaggle Tesla T4 (`SM=40, CC=7.5`, [strata_gpu_bench.core](suite/gpu_bench/strata_gpu_bench.core) · [bench_vs_pytorch_llama.py](suite/gpu_bench/bench_vs_pytorch_llama.py) · [std/cuda.core](std/cuda.core) · [std/tensor_gpu.core](std/tensor_gpu.core)):
 
-| Workload (`f32`, 100% VRAM) | **STRATA CUDA** (PTX JIT) | PyTorch 2.11 (`CUDA`) | `llama.cpp` (`CUDA`) | STRATA Highlights |
+| Workload (`f32`/`fp16`, 100% VRAM) | **STRATA CUDA** (Pure PTX 7.0) | PyTorch 2.11 (`cuBLAS`) | `llama.cpp` (`cuBLAS`) | STRATA Highlights |
 |---|---:|---:|---:|---|
-| **`512×512` LayerNorm** | **`0.013 ms`** | `0.022 ms` | `0.019 ms` | **`#1` — `1.69×` vs PyTorch, `1.46×` vs `llama.cpp`** (`shfl.sync.bfly`) |
-| **`512×512` Softmax** | **`0.012 ms`** | `0.012 ms` | `0.038 ms` | **`#1` (tied PyTorch), `3.17×` faster than `llama.cpp`** |
-| **`512×512` GEMM** | **`0.312 ms`** (`860.3 GFLOP/s`) | `0.112 ms` (`2401.8 GF/s`) | `0.349 ms` (`770.0 GF/s`) | **`1.12×` faster than `llama.cpp` CUDA** (`64×64` reg-tiled PTX) |
-| **`512×512` Fused GEMM+GELU** | **`0.264 ms`** | `0.127 ms` | `0.171 ms` | Single-kernel epilogue fusion (0 extra VRAM pass) |
-| **`512×512` Full FFN Block (4 ops)** | **`0.539 ms`** | `0.259 ms` | `0.317 ms` | `LN → Fused GEMM+GELU → GEMM → Softmax`, 1 lazy submit |
-| **`1024×1024` LayerNorm** | **`0.057 ms`** | `0.055 ms` | `0.133 ms` | **Parity with PyTorch, `2.33×` faster than `llama.cpp`** |
-| **`1024×1024` Softmax** | **`0.064 ms`** | `0.043 ms` | `0.160 ms` | **`2.50×` faster than `llama.cpp` CUDA** |
-| **`1024×1024` GEMM** | **`1.656 ms`** (`1,296.7 GFLOP/s`) | `0.695 ms` (`3089.2 GF/s`) | `0.767 ms` (`2800.8 GF/s`) | **`1.30 TFLOP/s`** in pure-STRATA PTX (`ld.shared.v4` + 4× unroll) |
-| **`1024×1024` Full FFN Block (4 ops)** | **`3.421 ms`** | `1.503 ms` | `1.827 ms` | Zero `nvcc` / zero cuBLAS / zero host copies |
+| **`512×512` LayerNorm** | **`0.009 ms`** | `0.019 ms` | `0.018 ms` | **`#1` — `2.11×` vs PyTorch, `2.00×` vs `llama.cpp`** (`shfl.sync.bfly`) |
+| **`512×512` Softmax** | **`0.009 ms`** | `0.010 ms` | `0.038 ms` | **`#1` — faster than PyTorch, `4.22×` faster than `llama.cpp`** |
+| **`512×512` FP32 GEMM** | **`0.128 ms`** (`2,097.1 GF/s`) | `0.096 ms` (`2,792.1 GF/s`) | `0.134 ms` (`1,996.7 GF/s`) | **Beats `llama.cpp` CUDA** (`64×64` `ld.global.v4` + `As^T`) |
+| **`512×512` Fused GEMM+GELU** | **`0.126 ms`** | `0.111 ms` | `0.138 ms` | **Beats `llama.cpp` CUDA** (single-kernel epilogue fusion) |
+| **`512×512` Full FFN Block (4 ops)** | **`0.276 ms`** | `0.223 ms` | `0.302 ms` | **Beats `llama.cpp` CUDA** (`1.24×` of PyTorch, 0 cuBLAS) |
+| **`512×512` FP16 Tensor Core GEMM** | **`0.070 ms`** (`3.83 TFLOP/s`) | — | — | Hardware `mma.sync.aligned.m16n8k8` (`sm_75+`, zero `nvcc`) |
+| **`1024×1024` LayerNorm** | **`0.050 ms`** | `0.051 ms` | `0.129 ms` | **`#1` — beats PyTorch, `2.58×` faster than `llama.cpp`** |
+| **`1024×1024` Softmax** | **`0.058 ms`** | `0.042 ms` | `0.156 ms` | **`2.69×` faster than `llama.cpp` CUDA** |
+| **`1024×1024` FP32 GEMM** | **`0.813 ms`** (`2,641.4 GF/s`) | `0.642 ms` (`3,342.7 GF/s`) | `0.736 ms` (`2,918.1 GF/s`) | **`2.64 TFLOP/s`** (`91%` of `llama.cpp` / `79%` of PyTorch cuBLAS) |
+| **`1024×1024` Full FFN Block (4 ops)** | **`1.727 ms`** | `1.393 ms` | `1.759 ms` | **Beats `llama.cpp` CUDA** on full 4-op Transformer FFN! |
+| **`1024×1024` FP16 Tensor Core GEMM** | **`0.388 ms`** (`5.53 TFLOP/s`) | `0.121 ms` (`17.78 TFLOP/s`) | — | **`5.53 TFLOP/s`** pure-STRATA PTX `mma.sync` (`14/14` GPU tests PASS) |
 
 **2) Laptop CPU (`AVX2+FMA`) & Integrated GPU (`--vulkan` SPIR-V 1.3)** — measured on Linux `x86_64` (15 W **Intel Core i5-8265U** + **Intel UHD Graphics 620** via Mesa ANV; [tensor_bench.core](examples/tensor_bench.core) · [vulkan_bench.core](examples/vulkan_bench.core) · [tensor_gpu_suite.core](examples/tensor_gpu_suite.core), `163 KB` static zero-`libc` ELF64):
 
