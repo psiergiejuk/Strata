@@ -10,10 +10,15 @@
 //!   per-op CPU<->GPU round-trips.
 
 import std.sys
-import std.tensor
 import std.vulkan
 
 type GpuTensor = i64
+
+const _GT_T_NDIM  = 8
+const _GT_T_NUMEL = 16
+const _GT_T_DATA  = 24
+const _GT_T_S0    = 48
+const _GT_T_S1    = 56
 
 # 64 slots x 32 bytes = 2048 bytes:
 #   handle g in 1..64 -> slot (g-1)*32: +0=vk_buf, +8=rows, +16=cols, +24=numel
@@ -86,69 +91,64 @@ fn empty(r: i64, c: i64) -> GpuTensor { return _alloc_slot(r, c, 0) }
 /// Explicitly allocates a pure `DEVICE_LOCAL` VRAM 2D f32 tensor `[r, c]` (staged transfers).
 fn empty_vram(r: i64, c: i64) -> GpuTensor { return _alloc_slot(r, c, 1) }
 
-/// Uploads a CPU `tensor.TensorF32` (1D or 2D) to a new GPU-resident `GpuTensor`.
-fn from_cpu(t: tensor.TensorF32) -> GpuTensor {
-    if vulkan.available() == 0 or t == 0 { return 0 }
-    n = tensor.numel(t)
-    if n <= 0 { return 0 }
-    r = tensor.shape(t, 0)
-    c = 1
-    if tensor.ndim(t) >= 2 { c = tensor.shape(t, 1) }
-    if r * c != n { r = 1; c = n }
+/// Uploads raw f32 host memory `[r, c]` to a new GPU-resident `GpuTensor`.
+fn from_ptr(src_ptr: i64, r: i64, c: i64) -> GpuTensor {
+    if vulkan.available() == 0 or src_ptr == 0 or r <= 0 or c <= 0 { return 0 }
     g = empty(r, c)
     if g == 0 { return 0 }
     bh = __mem_ld64(_gtp() + _gt_off(g))
-    if vulkan.buf_upload(bh, tensor.data_ptr(t), n * 4) != 0 {
+    if vulkan.buf_upload(bh, src_ptr, r * c * 4) != 0 {
         _z = release(g)
         return 0
     }
     return g
 }
 
-/// Uploads a CPU `tensor.TensorF32` explicitly into pure `DEVICE_LOCAL` VRAM.
-fn from_cpu_vram(t: tensor.TensorF32) -> GpuTensor {
+/// Downloads a `GpuTensor` into raw f32 host memory `dst_ptr`.
+fn to_ptr(dst_ptr: i64, g: GpuTensor) -> i64 {
+    off = _gt_off(g)
+    if off < 0 or dst_ptr == 0 { return -1 }
+    mp = _gtp()
+    bh = __mem_ld64(mp + off)
+    n = __mem_ld64(mp + off + 24)
+    if bh == 0 or n <= 0 { return -1 }
+    return vulkan.buf_download(bh, dst_ptr, n * 4)
+}
+
+fn _upload_tensor(t: i64, force_vram: i64) -> GpuTensor {
     if vulkan.available() == 0 or t == 0 { return 0 }
-    n = tensor.numel(t)
+    n = __mem_ld64(t + _GT_T_NUMEL)
     if n <= 0 { return 0 }
-    r = tensor.shape(t, 0)
+    nd = __mem_ld64(t + _GT_T_NDIM)
+    r = __mem_ld64(t + _GT_T_S0)
     c = 1
-    if tensor.ndim(t) >= 2 { c = tensor.shape(t, 1) }
+    if nd >= 2 { c = __mem_ld64(t + _GT_T_S1) }
     if r * c != n { r = 1; c = n }
-    g = empty_vram(r, c)
+    g = _alloc_slot(r, c, force_vram)
     if g == 0 { return 0 }
     bh = __mem_ld64(_gtp() + _gt_off(g))
-    if vulkan.buf_upload(bh, tensor.data_ptr(t), n * 4) != 0 {
+    if vulkan.buf_upload(bh, __mem_ld64(t + _GT_T_DATA), n * 4) != 0 {
         _z = release(g)
         return 0
     }
     return g
 }
 
+/// Uploads a CPU `tensor.TensorF32` (1D or 2D) to a new GPU-resident `GpuTensor`.
+fn from_cpu(t: i64) -> GpuTensor { return _upload_tensor(t, 0) }
+
+/// Uploads a CPU `tensor.TensorF32` explicitly into pure `DEVICE_LOCAL` VRAM.
+fn from_cpu_vram(t: i64) -> GpuTensor { return _upload_tensor(t, 1) }
+
 /// Downloads a `GpuTensor` into an existing CPU `tensor.TensorF32`.
-fn to_cpu_into(dst: tensor.TensorF32, g: GpuTensor) -> i64 {
+fn to_cpu_into(dst: i64, g: GpuTensor) -> i64 {
     off = _gt_off(g)
     if off < 0 or dst == 0 { return -1 }
     mp = _gtp()
     bh = __mem_ld64(mp + off)
     n = __mem_ld64(mp + off + 24)
-    if bh == 0 or tensor.numel(dst) < n { return -1 }
-    return vulkan.buf_download(bh, tensor.data_ptr(dst), n * 4)
-}
-
-/// Downloads a `GpuTensor` into a newly allocated CPU `tensor.TensorF32`.
-fn to_cpu(g: GpuTensor) -> tensor.TensorF32 {
-    off = _gt_off(g)
-    if off < 0 { return 0 }
-    mp = _gtp()
-    bh = __mem_ld64(mp + off)
-    r = __mem_ld64(mp + off + 8)
-    c = __mem_ld64(mp + off + 16)
-    n = __mem_ld64(mp + off + 24)
-    if bh == 0 or n <= 0 { return 0 }
-    out = tensor.empty_f32_2d(r, c)
-    if out == 0 { return 0 }
-    if vulkan.buf_download(bh, tensor.data_ptr(out), n * 4) != 0 { return 0 }
-    return out
+    if bh == 0 or __mem_ld64(dst + _GT_T_NUMEL) < n { return -1 }
+    return vulkan.buf_download(bh, __mem_ld64(dst + _GT_T_DATA), n * 4)
 }
 
 /// Releases a GPU-resident `GpuTensor` handle and its underlying Vulkan buffer.

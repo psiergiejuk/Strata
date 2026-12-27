@@ -4,8 +4,8 @@
 //! (verifies live GPU-resident GpuTensor ops, batched 2-layer MLP chain, and pure
 //! DEVICE_LOCAL VRAM staging via vkCmdCopyBuffer against CPU std.tensor reference).
 
-import std.tensor
 import std.tensor_gpu
+import std.tensor
 
 fn _abs_f(x: f64) -> f64 {
     if x < 0.0 { return 0.0 - x }
@@ -50,8 +50,8 @@ test "tensor_gpu lifecycle, batched MLP chain, and DEVICE_LOCAL VRAM staging" {
         assert(tensor_gpu.scale_into(gy, gy, 0.25) == 0)
         assert(tensor_gpu.batch_submit() == 0)
 
-        y_gpu = tensor_gpu.to_cpu(gy)
-        assert(y_gpu != 0)
+        y_gpu = tensor.empty_f32_2d(32, 16)
+        assert(tensor_gpu.to_cpu_into(y_gpu, gy) == 0)
         h_ref = tensor.gelu_f32(tensor.matmul_f32(x_cpu, w1_cpu))
         y_ref = tensor.scale_f32(tensor.matmul_f32(h_ref, w2_cpu), 0.25)
         assert(_close(y_gpu, y_ref, 32 * 16, 1e-3) == 1)
@@ -64,8 +64,8 @@ test "tensor_gpu lifecycle, batched MLP chain, and DEVICE_LOCAL VRAM staging" {
         assert(vx > 0 and vw1 > 0 and vh > 0)
         assert(tensor_gpu.matmul_into(vh, vx, vw1) == 0)
         assert(tensor_gpu.gelu_into(vh, vh) == 0)
-        h_vram = tensor_gpu.to_cpu(vh)
-        assert(h_vram != 0)
+        h_vram = tensor.empty_f32_2d(32, 48)
+        assert(tensor_gpu.to_cpu_into(h_vram, vh) == 0)
         assert(_close(h_vram, h_ref, 32 * 48, 1e-3) == 1)
         print("PASS tensor_gpu DEVICE_LOCAL VRAM + vkCmdCopyBuffer staging (is_vram_only={tensor_gpu.is_vram_only(vx)})")
 
