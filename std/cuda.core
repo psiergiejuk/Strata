@@ -12,11 +12,12 @@ import std.sys
 
 # CUDA Driver API function slots (24 x 8 = 192 B)
 buf _cu_fn[192]
-# Runtime state (16 x 8 = 128 B):
+# Runtime state (18 x 8 = 144 B):
 #   0=ready, 8=dl_handle, 16=cu_dev, 24=cu_ctx, 32=cu_mod, 40=cu_stream,
 #   48=cu_event, 56=fn_ewise, 64=fn_matmul, 72=fn_rowop, 80=sm_count,
-#   88=cc_major, 96=cc_minor, 104=async_pending, 112=vram_mb, 120=dev_idx
-buf _cu_st[128]
+#   88=cc_major, 96=cc_minor, 104=async_pending, 112=last_stage, 120=last_err,
+#   128=fn_quant, 136=matmul_variant
+buf _cu_st[144]
 # User VRAM buffer table (64 slots x 16 B = 1024 B): +0=CUdeviceptr, +8=size
 buf _cu_bufs[1024]
 # Pool metadata (64 slots x 8 B = 512 B): 0=empty, 1=active, 2=pooled
@@ -33,7 +34,7 @@ buf _cu_out[32]
 buf _cu_ptx[32768]
 
 fn _fp() -> i64 { s = _cu_fn[0..192]; return sys.slice_ptr(s) }
-fn _sp() -> i64 { s = _cu_st[0..128]; return sys.slice_ptr(s) }
+fn _sp() -> i64 { s = _cu_st[0..144]; return sys.slice_ptr(s) }
 fn _bp() -> i64 { s = _cu_bufs[0..1024]; return sys.slice_ptr(s) }
 fn _bmp() -> i64 { s = _cu_bmeta[0..512]; return sys.slice_ptr(s) }
 fn _psp() -> i64 { s = _cu_pstat[0..64]; return sys.slice_ptr(s) }
@@ -331,6 +332,40 @@ fn emit_ptx_module() -> i64 {
     p = _ptx_app(p, "RO_BW7: mul.f32 %f3, %f10, %f1; sub.f32 %f2, %f0, %f3; st.global.f32 [%rd7], %f2;\n")
     p = _ptx_app(p, " add.u32 %r6, %r6, 64; bra RO_BW0;\n")
     p = _ptx_app(p, "RO_END: ret; }\n")
+
+    # --- Kernel 4: strata_quant_f32(A, C, n, op, scale) (0=f32->fp16, 1=fp16->f32, 2=f32->i8, 3=i8->f32) ---
+    p = _ptx_app(p, ".visible .entry strata_quant_f32(\n")
+    p = _ptx_app(p, " .param .u64 pA, .param .u64 pC, .param .u32 pn, .param .u32 pop, .param .f32 psc) {\n")
+    p = _ptx_app(p, " .reg .pred %p<6>; .reg .u32 %r<14>; .reg .s32 %s<4>; .reg .b16 %h<4>; .reg .b32 %b<4>; .reg .u64 %rd<10>; .reg .f32 %f<8>;\n")
+    p = _ptx_app(p, " mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x; mad.lo.u32 %r3, %r0, %r1, %r2;\n")
+    p = _ptx_app(p, " ld.param.u64 %rd0, [pA]; ld.param.u64 %rd1, [pC]; ld.param.u32 %r4, [pn]; ld.param.u32 %r5, [pop]; ld.param.f32 %f6, [psc];\n")
+    p = _ptx_app(p, " setp.ge.u32 %p0, %r5, 2; @%p0 bra Q_I8;\n")
+    p = _ptx_app(p, " mul.lo.u32 %r6, %r3, 2; setp.ge.u32 %p1, %r6, %r4; @%p1 bra Q_END;\n")
+    p = _ptx_app(p, " add.u32 %r7, %r6, 1; setp.lt.u32 %p2, %r7, %r4; mul.wide.u32 %rd2, %r3, 4; mul.wide.u32 %rd3, %r6, 4;\n")
+    p = _ptx_app(p, " setp.ne.u32 %p3, %r5, 0; @%p3 bra Q_F16D;\n")
+    p = _ptx_app(p, " add.u64 %rd4, %rd0, %rd3; ld.global.f32 %f0, [%rd4]; mov.f32 %f1, 0f00000000; @%p2 ld.global.f32 %f1, [%rd4+4];\n")
+    p = _ptx_app(p, " cvt.rn.f16.f32 %h0, %f0; cvt.rn.f16.f32 %h1, %f1; mov.b32 %b0, {%h0, %h1};\n")
+    p = _ptx_app(p, " add.u64 %rd5, %rd1, %rd2; st.global.b32 [%rd5], %b0; bra Q_END;\n")
+    p = _ptx_app(p, "Q_F16D: add.u64 %rd4, %rd0, %rd2; ld.global.b32 %b0, [%rd4]; mov.b32 {%h0, %h1}, %b0;\n")
+    p = _ptx_app(p, " cvt.f32.f16 %f0, %h0; cvt.f32.f16 %f1, %h1; add.u64 %rd5, %rd1, %rd3;\n")
+    p = _ptx_app(p, " st.global.f32 [%rd5], %f0; @%p2 st.global.f32 [%rd5+4], %f1; bra Q_END;\n")
+    p = _ptx_app(p, "Q_I8: mul.lo.u32 %r6, %r3, 4; setp.ge.u32 %p1, %r6, %r4; @%p1 bra Q_END;\n")
+    p = _ptx_app(p, " mul.wide.u32 %rd2, %r3, 4; setp.ne.u32 %p3, %r5, 2; @%p3 bra Q_I8D;\n")
+    p = _ptx_app(p, " mov.b32 %b2, 0; mov.u32 %r9, 0;\n")
+    p = _ptx_app(p, "Q_I8L: setp.ge.u32 %p2, %r9, 4; @%p2 bra Q_I8W;\n")
+    p = _ptx_app(p, " add.u32 %r7, %r6, %r9; setp.lt.u32 %p4, %r7, %r4; mov.f32 %f0, 0f00000000;\n")
+    p = _ptx_app(p, " @%p4 mul.wide.u32 %rd3, %r7, 4; @%p4 add.u64 %rd4, %rd0, %rd3; @%p4 ld.global.f32 %f0, [%rd4];\n")
+    p = _ptx_app(p, " mul.f32 %f0, %f0, %f6; min.f32 %f0, %f0, 0f3F800000; max.f32 %f0, %f0, 0fBF800000; mul.f32 %f0, %f0, 0f42FE0000;\n")
+    p = _ptx_app(p, " cvt.rni.s32.f32 %s0, %f0; mov.b32 %b0, %s0; and.b32 %b0, %b0, 255; mul.lo.u32 %r11, %r9, 8;\n")
+    p = _ptx_app(p, " shl.b32 %b0, %b0, %r11; or.b32 %b2, %b2, %b0; add.u32 %r9, %r9, 1; bra Q_I8L;\n")
+    p = _ptx_app(p, "Q_I8W: add.u64 %rd5, %rd1, %rd2; st.global.b32 [%rd5], %b2; bra Q_END;\n")
+    p = _ptx_app(p, "Q_I8D: add.u64 %rd4, %rd0, %rd2; ld.global.b32 %b2, [%rd4]; mul.f32 %f7, %f6, 0f3C010204; mov.u32 %r9, 0;\n")
+    p = _ptx_app(p, "Q_I8DL: setp.ge.u32 %p2, %r9, 4; @%p2 bra Q_END;\n")
+    p = _ptx_app(p, " add.u32 %r7, %r6, %r9; setp.ge.u32 %p4, %r7, %r4; @%p4 bra Q_END;\n")
+    p = _ptx_app(p, " mul.lo.u32 %r11, %r9, 8; sub.u32 %r12, 24, %r11; shl.b32 %b0, %b2, %r12; mov.b32 %s0, %b0; shr.s32 %s0, %s0, 24;\n")
+    p = _ptx_app(p, " cvt.rn.f32.s32 %f0, %s0; mul.f32 %f0, %f0, %f7; mul.wide.u32 %rd3, %r7, 4; add.u64 %rd5, %rd1, %rd3; st.global.f32 [%rd5], %f0;\n")
+    p = _ptx_app(p, " add.u32 %r9, %r9, 1; bra Q_I8DL;\n")
+    p = _ptx_app(p, "Q_END: ret; }\n")
     return p
 }
 
@@ -475,6 +510,10 @@ fn init() -> i64 {
     rc = _call3(_CU_MGFN, op, md, _cstr("strata_rowop_f32"))
     if rc != 0 { return _fail(12, rc) }
     _z = _st(sp, 72, _ld(op, 0))
+    _z = _st(op, 0, 0)
+    rc = _call3(_CU_MGFN, op, md, _cstr("strata_quant_f32"))
+    if rc != 0 { return _fail(13, rc) }
+    _z = _st(sp, 128, _ld(op, 0))
 
     _z = _st(sp, 0, 1)
     return 1
@@ -673,6 +712,27 @@ fn rowop_buf(op: i64, hA: i64, hB: i64, hC: i64, rows: i64, cols: i64, eps: f64)
     _z = __f32_set_at(kv + 48, 0, f64_bits(eps))
     for i in 0..7 { _z = _st(kp, i * 8, kv + i * 8) }
     return _launch(_ld(_sp(), 72), rows, 1, 64, 1)
+}
+
+fn set_matmul_variant(v: i64) -> i64 {
+    if v != 0 and v != 1 { return -1 }
+    _z = _st(_sp(), 136, v)
+    return 0
+}
+fn matmul_variant() -> i64 { return _ld(_sp(), 136) }
+
+fn quant_buf(op: i64, hA: i64, hC: i64, n: i64, scale: f64) -> i64 {
+    if available() == 0 { return -1 }
+    if n <= 0 { return 0 }
+    oA = _buf_slot(hA); oC = _buf_slot(hC)
+    if oA < 0 or oC < 0 { return -1 }
+    bp = _bp(); kv = _kvp(); kp = _kpp()
+    _z = _st(kv, 0, _ld(bp, oA)); _z = _st(kv, 8, _ld(bp, oC))
+    _z = _st(kv, 16, n); _z = _st(kv, 24, op); _z = __f32_set_at(kv + 32, 0, f64_bits(scale))
+    for i in 0..5 { _z = _st(kp, i * 8, kv + i * 8) }
+    ng = (n + 1) / 2
+    if op >= 2 { ng = (n + 3) / 4 }
+    return _launch(_ld(_sp(), 128), (ng + 127) / 128, 1, 128, 1)
 }
 
 fn shutdown() -> i64 {

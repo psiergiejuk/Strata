@@ -122,7 +122,7 @@ fn print_runtime_info() -> i64 {
         nlen = cuda.device_name(np, 256)
         dname = slice_from_raw(np, nlen)
         print("STRATA GPU Runtime")
-        print("Backend: CUDA (PTX 6.5 JIT)")
+        print("Backend: CUDA (PTX 7.0 JIT)")
         print("Device: {dname}")
         print("Device Type: DISCRETE_GPU (SM={cuda.sm_count()}, CC={cuda.cc_major()}.{cuda.cc_minor()})")
         print("Driver: NVIDIA")
@@ -682,10 +682,16 @@ fn gpu_dispatch_count() -> i64 { return __mem_ld64(_gtdp() + 24) }
 const _GT_TUNE_MAGIC = 0x313030454E555453 # "STUNE001"
 
 /// Selects GEMM kernel variant (`0` = 64x64 reg-tiled vec4, `1` = 16x16 shared-mem tiled).
-fn set_matmul_variant(v: i64) -> i64 { return vulkan.set_matmul_variant(v) }
+fn set_matmul_variant(v: i64) -> i64 {
+    if _is_cu() == 1 { return cuda.set_matmul_variant(v) }
+    return vulkan.set_matmul_variant(v)
+}
 
 /// Returns currently active GEMM kernel variant (`0` or `1`).
-fn matmul_variant() -> i64 { return vulkan.matmul_variant() }
+fn matmul_variant() -> i64 {
+    if _is_cu() == 1 { return cuda.matmul_variant() }
+    return vulkan.matmul_variant()
+}
 
 /// Returns 64-bit FNV-1a fingerprint of the active GPU device (name + type + kernel ABI).
 fn device_hash() -> i64 {
@@ -725,6 +731,19 @@ fn _measure_variant_us(variant: i64, ga: GpuTensor, gb: GpuTensor, gc: GpuTensor
     oa = _gt_off(ga); ob = _gt_off(gb); oc = _gt_off(gc)
     mp = _gtp()
     ba = __mem_ld64(mp + oa); bb = __mem_ld64(mp + ob); bc = __mem_ld64(mp + oc)
+    if _is_cu() == 1 {
+        if cuda.matmul_buf_ep(ba, bb, bc, n, n, n, 0) != 0 { return 999999999 }
+        _z = cuda.stream_sync()
+        t0 = time.monotonic_ns()
+        for r in 0..3 {
+            if cuda.matmul_buf_ep(ba, bb, bc, n, n, n, 0) != 0 { return 999999999 }
+        }
+        _z = cuda.stream_sync()
+        t1 = time.monotonic_ns()
+        us = (t1 - t0) / 3000
+        if us <= 0 { us = 1 }
+        return us
+    }
     if vulkan.matmul_buf_ep_v(ba, bb, bc, n, n, n, 0, variant) != 0 { return 999999999 }
     t0 = time.monotonic_ns()
     for r in 0..3 {
@@ -742,13 +761,6 @@ fn _measure_variant_us(variant: i64, ga: GpuTensor, gb: GpuTensor, gc: GpuTensor
 /// Returns selected variant (`0` or `1`), or `-1` if GPU is unavailable.
 fn autotune(cache_path: []u8) -> i64 {
     if available() == 0 { return -1 }
-    if _is_cu() == 1 {
-        _z = __mem_st64(_gttp(), 0)
-        _z = __mem_st64(_gttp() + 8, 1)
-        _z = __mem_st64(_gttp() + 16, 1)
-        _z = set_gpu_threshold(4194304)
-        return 0
-    }
     dh = device_hash()
     tp = _gttp()
     _z = __mem_st64(tp + 24, dh)
@@ -762,7 +774,7 @@ fn autotune(cache_path: []u8) -> i64 {
             if nr == 48 and __mem_ld64(cb) == _GT_TUNE_MAGIC and __mem_ld64(cb + 8) == dh {
                 bv = __mem_ld64(cb + 16)
                 if bv == 0 or bv == 1 {
-                    _z = vulkan.set_matmul_variant(bv)
+                    _z = set_matmul_variant(bv)
                     _z = set_gpu_threshold(__mem_ld64(cb + 40))
                     _z = __mem_st64(tp, 1)
                     _z = __mem_st64(tp + 8, __mem_ld64(cb + 24))
@@ -789,7 +801,7 @@ fn autotune(cache_path: []u8) -> i64 {
     best = 0
     best_us = t0_us
     if t1_us < t0_us { best = 1; best_us = t1_us }
-    _z = vulkan.set_matmul_variant(best)
+    _z = set_matmul_variant(best)
     # Calibrate auto-dispatch threshold based on measured 256^3 GPU latency
     cal_flops = 16777216
     if best_us <= 600 { cal_flops = 4194304 }
@@ -830,14 +842,15 @@ fn autotune_time_us(v: i64) -> i64 {
 # ---------------------------------------------------------------------------
 
 fn _alloc_packed_slot(r: i64, c: i64, nbytes: i64) -> i64 {
-    if vulkan.available() == 0 or r <= 0 or c <= 0 or nbytes <= 0 { return 0 }
+    if available() == 0 or r <= 0 or c <= 0 or nbytes <= 0 { return 0 }
     mp = _gtp()
     slot = -1
     for i in 0..64 {
         if slot < 0 and __mem_ld64(mp + i * 32) == 0 { slot = i }
     }
     if slot < 0 { return 0 }
-    bh = vulkan.buf_alloc(nbytes)
+    bh = 0
+    if _is_cu() == 1 { bh = cuda.buf_alloc(nbytes) } else { bh = vulkan.buf_alloc(nbytes) }
     if bh <= 0 { return 0 }
     off = slot * 32
     _z = __mem_st64(mp + off, bh)
@@ -845,6 +858,11 @@ fn _alloc_packed_slot(r: i64, c: i64, nbytes: i64) -> i64 {
     _z = __mem_st64(mp + off + 16, c)
     _z = __mem_st64(mp + off + 24, r * c)
     return slot + 1
+}
+
+fn _quant_op(op: i64, bh: i64, obh: i64, n: i64, scale: f64) -> i64 {
+    if _is_cu() == 1 { return cuda.quant_buf(op, bh, obh, n, scale) }
+    return vulkan.quant_buf(op, bh, obh, n, scale)
 }
 
 /// Quantizes `GpuTensor` (f32) to packed IEEE-754 FP16 on GPU (2x less VRAM, zero CPU copy).
@@ -857,7 +875,7 @@ fn to_fp16(g: GpuTensor) -> GpuTensorFP16 {
     out = _alloc_packed_slot(r, c, ((n + 1) / 2) * 4)
     if out == 0 { return 0 }
     obh = __mem_ld64(mp + _gt_off(out))
-    if vulkan.quant_buf(0, bh, obh, n, 1.0) != 0 { _z = release(out); return 0 }
+    if _quant_op(0, bh, obh, n, 1.0) != 0 { _z = release(out); return 0 }
     return out
 }
 
@@ -871,7 +889,7 @@ fn fp16_to_f32(g16: GpuTensorFP16) -> GpuTensor {
     out = empty(r, c)
     if out == 0 { return 0 }
     obh = __mem_ld64(mp + _gt_off(out))
-    if vulkan.quant_buf(1, bh, obh, n, 1.0) != 0 { _z = release(out); return 0 }
+    if _quant_op(1, bh, obh, n, 1.0) != 0 { _z = release(out); return 0 }
     return out
 }
 
@@ -885,7 +903,7 @@ fn to_i8(g: GpuTensor, scale: f64) -> GpuTensorI8 {
     out = _alloc_packed_slot(r, c, ((n + 3) / 4) * 4)
     if out == 0 { return 0 }
     obh = __mem_ld64(mp + _gt_off(out))
-    if vulkan.quant_buf(2, bh, obh, n, 1.0 / scale) != 0 { _z = release(out); return 0 }
+    if _quant_op(2, bh, obh, n, 1.0 / scale) != 0 { _z = release(out); return 0 }
     return out
 }
 
@@ -899,7 +917,7 @@ fn i8_to_f32(g8: GpuTensorI8, scale: f64) -> GpuTensor {
     out = empty(r, c)
     if out == 0 { return 0 }
     obh = __mem_ld64(mp + _gt_off(out))
-    if vulkan.quant_buf(3, bh, obh, n, scale) != 0 { _z = release(out); return 0 }
+    if _quant_op(3, bh, obh, n, scale) != 0 { _z = release(out); return 0 }
     return out
 }
 
