@@ -160,6 +160,8 @@ function fn_limit(name) {
     if (name == "parse_primary") return 1370
     # 1260 (było 1190): 1158 linii + zapas na optymalizacje rozwijania pętli (v0.9.29).
     if (name == "parse_stmt") return 1260
+    # 566: std/spirv.core emit_matmul_f32 ma 514 linii + ~10% zapasu.
+    if (name == "emit_matmul_f32") return 566
     # 340 (było 320): `parse_fn` ma 309 linii, `lex_range` 305 — 11 linii zapasu to za mało,
     # żeby cokolwiek zoptymalizować bez fałszywego alarmu (v0.9.29).
     return 340
