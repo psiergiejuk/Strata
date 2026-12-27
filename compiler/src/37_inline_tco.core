@@ -358,15 +358,19 @@ fn try_inline_expr_call(call_fid: i64, open_tok: i64) -> i64 {
             parse_value()
             tmp_vc = g_var_cnt
             alloc_anon_slots(1)
-            emit_hu32("488985", 0 - (g_var_cnt - g_var_base) * 8)
             vars.start[tmp_vc] = tok.start[p1]
             vars.length[tmp_vc] = tok.length[p1]
-            vars.reg[tmp_vc] = 0
             vars.nt_p1[tmp_vc] = 0
             vars.tagged[tmp_vc] = 0
             vars.tag_sl[tmp_vc] = 0
             loop peek_kind() == 11 { adv() }
             adv()
+            if _inl_param_first_once(g_tok_i, tok.start[p1], tok.length[p1]) == 1 {
+                vars.reg[tmp_vc] = 16
+            } else {
+                vars.reg[tmp_vc] = 0
+                emit_store_var_rax(g_var_cnt - g_var_base)
+            }
             g_push_pos = -1
             parse_value()
         } else {
@@ -948,6 +952,35 @@ fn emit_cmp_tbl_cell_imm(tid_c: i64, coff_c: i64, rI_c: i64, iv_c: i64) {
     }
 }
 
+fn emit_cmp_tbl_cell_u8_imm(tid_c: i64, coff_b: i64, rI_c: i64, iv_b: i64) {
+    if rI_c >= 8 { emit_u8(0x42) }
+    emit_u8(0x80); emit_u8(0x3C); emit_u8(0x05 | ((rI_c & 7) << 3))
+    add_bss_abs32_reloc(tbls.ro_off[tid_c] + coff_b)
+    emit_u8(iv_b)
+}
+
+fn emit_store_var_rax(slot: i64) {
+    rg = vars.reg[g_var_base + slot - 1]
+    if is_prom_reg(rg) == 1 {
+        emit_for_reg_from_rax(rg)
+    } else {
+        emit_hu32("488985", 0 - slot * 8)
+        if g_bounds_chk == 0 {
+            g_last_sreg_pos = g_code_len
+            g_last_sreg_id = 0 - slot
+        }
+    }
+}
+
+fn emit_for_reg_load_mem(rg: i64, disp: i64) {
+    if g_bounds_chk == 0 and g_last_sreg_pos == g_code_len and g_last_sreg_id < 0 and disp == g_last_sreg_id * 8 {
+        emit_for_reg_from_rax(rg)
+        return
+    }
+    if rg >= 8 { emit_u8(0x4C) } else { emit_u8(0x48) }
+    emit_u8(0x8B); emit_u8(0x85 | ((rg & 7) << 3)); emit_u32(disp)
+}
+
 # --- O(1) tablice haszujące dla find_fn_idx_exact i find_gvar_idx (czas kompilacji) ---
 
 fn _span_hash(s: i64, l: i64) -> i64 {
@@ -1087,7 +1120,7 @@ fn _loop_glicm_enter(start_tok: i64, end_tok: i64, allow_sdi: i64, use_frame_sav
     for c1 in 0..nc {
         if hoisted >= 2 or g_lreg_top >= 8 or g_glicm_top >= 8 { break }
         if glicm_cand.bad[c1] != 0 { continue }
-        if g_for_reg_dep >= 4 and g_rbx_used != 0 and (allow_sdi == 0 or g_sdi_used == 3) { break }
+        if g_for_reg_dep >= 4 and g_rbx_used != 0 and (allow_sdi == 0 or g_sdi_used == 7) { break }
         gi = glicm_cand.gi[c1]
         rg = 0
         is_cs = 0
@@ -1095,6 +1128,8 @@ fn _loop_glicm_enter(start_tok: i64, end_tok: i64, allow_sdi: i64, use_frame_sav
             rg = 6; g_sdi_used = g_sdi_used | 1; is_cs = 1
         } else if allow_sdi == 1 and (g_sdi_used & 2) == 0 {
             rg = 7; g_sdi_used = g_sdi_used | 2; is_cs = 1
+        } else if allow_sdi == 1 and (g_sdi_used & 4) == 0 {
+            rg = 8; g_sdi_used = g_sdi_used | 4; is_cs = 1
         } else if g_for_reg_dep < 4 {
             rg = 12 + g_for_reg_dep; g_for_reg_dep += 1
         } else {

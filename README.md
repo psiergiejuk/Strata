@@ -64,11 +64,11 @@ Measured on Linux `x86_64` (`Intel Core i5-8265U` AVX2) via `python3 suite/run_s
 
 | Workload | STRATA (`Core 3–4`) | C (`-O0`) | C (`-O2`) | C (`-O3 -march=native`) | Rust (`-O`) | Rust (`opt=3 native`) | STRATA Size |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| **`soa_vs_aos`** (`Core 3`, 2M rows, AVX2 `SIMD=2`) | **114.33 ms** | 147.67 ms | 120.94 ms | 118.16 ms | 122.07 ms | 119.45 ms | **1,248 B** |
-| **`memory_bw`** (`Core 3`, L1/L2/RAM throughput) | **35.46 ms** | 115.73 ms | 33.43 ms | 30.84 ms | 25.76 ms | 23.73 ms | **1,120 B** |
-| **`matmul`** (`Core 3`, 192×192 tiled 16×16) | **32.25 ms** | 77.87 ms | 25.48 ms | 12.22 ms | 21.30 ms | 79.83 ms | **2,080 B** |
-| **`sorting`** (`Core 3`, 200K Heapsort) | **126.11 ms** | 206.20 ms | 90.87 ms | 119.93 ms | 129.95 ms | 130.21 ms | **1,696 B** |
-| **`hash_table`** (`Core 4`, open addressing + `Option<i64>`) | **35.84 ms** | 35.18 ms | 22.15 ms | 23.14 ms | 23.05 ms | 22.00 ms | **1,696 B** |
+| **`soa_vs_aos`** (`Core 3`, 2M rows, AVX2 `SIMD=2`) | **55.19 ms** | 61.44 ms | 77.42 ms | 48.83 ms | 58.16 ms | 57.25 ms | **1,248 B** |
+| **`memory_bw`** (`Core 3`, L1/L2/RAM throughput) | **16.56 ms** | 69.35 ms | 28.28 ms | 26.62 ms | 22.24 ms | 16.61 ms | **1,120 B** |
+| **`matmul`** (`Core 3`, 192×192 tiled 16×16) | **21.33 ms** | 56.41 ms | 22.16 ms | 10.52 ms | 9.51 ms | 38.20 ms | **2,080 B** |
+| **`sorting`** (`Core 3`, 200K Heapsort) | **55.41 ms** | 108.99 ms | 49.56 ms | 50.43 ms | 63.76 ms | 60.04 ms | **1,696 B** |
+| **`hash_table`** (`Core 4`, open addressing + `Option<i64>`) | **30.63 ms** | 25.40 ms | 17.82 ms | 20.67 ms | 10.74 ms | 11.70 ms | **1,696 B** |
 
 All 5 workloads pass `@mutate(100)` mutation testing, unconditional W^X, and bit-for-bit reproducible ELF64 verification.
 

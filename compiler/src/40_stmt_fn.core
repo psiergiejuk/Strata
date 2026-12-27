@@ -432,15 +432,6 @@ fn parse_match_stmt() {
             emit_hex("4831D2")
         }
     }
-    val_slot = (g_var_cnt - g_var_base) + 1
-    alloc_anon_slots(2)
-    tag_slot = val_slot + 1
-    disp = 0 - val_slot * 8
-    tag_disp = 0 - tag_slot * 8
-    # mov [rbp + disp], rax; mov [rbp + tag_disp], rdx
-    emit_hu32("488985", disp)
-    emit_hu32("488995", tag_disp)
-
     skip_newlines()
     eat(13)
     skip_newlines()
@@ -457,7 +448,10 @@ fn parse_match_stmt() {
         # Ok/Some = tag 0, Err/None = catch-all non-zero, Buffered = tag 1, Dropped = tag 2.
         # `Err`/`None` stay catch-alls so an Ok/Err match over a Core 8 Outcome still sees
         # Buffered and Dropped instead of silently falling through.
+        # Keep (rax=val, rdx=tag) live across tag checks without spilling to the stack:
+        # failed tag checks branch straight to the next arm without clobbering rax or rdx.
         end_base = g_mend_top
+        seen_zero = 0
         loop peek_kind() != 14 and peek_kind() != 12 {
             skip_newlines()
             if peek_kind() == 14 or peek_kind() == 12 { break }
@@ -490,26 +484,37 @@ fn parse_match_stmt() {
                 eat(5)
                 is_pay = 1
             }
-            # mov rax, [rbp + tag_disp]; cmp rax, arm_tag; jne .next (catch-all: jne on 0)
-            emit_hu32("488B85", tag_disp)
-            emit_hex("4883F8")
-            emit_u8(arm_tag)
-            if is_catch == 1 {
-                p_next = emit_jcc(0x84)
+            p_next = -1
+            if is_catch == 1 and seen_zero == 1 {
+                # Previous Ok/Some arm already proved rdx != 0.
+            } else if arm_tag == 0 {
+                # test rdx, rdx
+                emit_hex("4885D2")
+                if is_catch == 1 {
+                    p_next = emit_jcc(0x84)
+                } else {
+                    p_next = emit_jcc(0x85)
+                }
             } else {
+                # cmp rdx, arm_tag
+                emit_hex("4883FA")
+                emit_u8(arm_tag)
                 p_next = emit_jcc(0x85)
             }
+            if arm_tag == 0 and is_catch == 0 { seen_zero = 1 }
             if is_pay == 1 {
                 vslot = find_or_add_var(vs, vl)
-                emit_hu32("488B85", disp)
                 emit_store_var_rax(vslot)
             }
             parse_block()
-            emit_u8(0xE9)
-            mends.patch_pos[g_mend_top] = g_code_len
-            g_mend_top += 1
-            emit_u32(0)
-            patch_rel32(p_next, g_code_len)
+            skip_newlines()
+            if peek_kind() != 14 and peek_kind() != 12 {
+                emit_u8(0xE9)
+                mends.patch_pos[g_mend_top] = g_code_len
+                g_mend_top += 1
+                emit_u32(0)
+            }
+            if p_next >= 0 { patch_rel32(p_next, g_code_len) }
         }
         eat(14)
         for k in end_base..g_mend_top {
@@ -518,6 +523,14 @@ fn parse_match_stmt() {
         g_mend_top = end_base
         return
     }
+    val_slot = (g_var_cnt - g_var_base) + 1
+    alloc_anon_slots(2)
+    tag_slot = val_slot + 1
+    disp = 0 - val_slot * 8
+    tag_disp = 0 - tag_slot * 8
+    # mov [rbp + disp], rax; mov [rbp + tag_disp], rdx
+    emit_hu32("488985", disp)
+    emit_hu32("488995", tag_disp)
     mend_base = g_mend_top
     loop peek_kind() != 14 and peek_kind() != 12 {
         skip_newlines()
