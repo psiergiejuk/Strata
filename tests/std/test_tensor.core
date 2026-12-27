@@ -692,4 +692,58 @@ test "tensor R9 threaded 2-way GEMM split computes every row (spawn-failure fall
     tensor.ctx_destroy()
 }
 
+@tag("std")
+test "tensor zero-copy TensorView (transpose, slice, strides, contiguous)" {
+    assert(tensor.ctx_new(4 * 1024 * 1024) > 0)
+    # f32 3x4 matrix: val(r, c) = r * 10 + c + 1
+    tv_a = tensor.empty_f32_2d(3, 4)
+    for tv_r in 0..3 {
+        for tv_c in 0..4 {
+            _z = tensor.set2_f32(tv_a, tv_r, tv_c, f64(tv_r * 10 + tv_c + 1))
+        }
+    }
+    tv0 = tensor.view_2d(tv_a)
+    assert(tv0 > 0)
+    assert(tensor.view_rows(tv0) == 3 and tensor.view_cols(tv0) == 4)
+    assert(tensor.view_stride_r(tv0) == 4 and tensor.view_stride_c(tv0) == 1)
+    assert(tensor.view_is_contiguous(tv0) == 1)
+    assert(i64(tensor.view_get(tv0, 2, 3)) == 24)
+
+    # Zero-copy transpose: 4x3 with stride_r=1, stride_c=4, non-contiguous
+    tvt = tensor.view_transpose(tv0)
+    assert(tvt > 0 and tensor.view_rows(tvt) == 4 and tensor.view_cols(tvt) == 3)
+    assert(tensor.view_stride_r(tvt) == 1 and tensor.view_stride_c(tvt) == 4)
+    assert(tensor.view_is_contiguous(tvt) == 0)
+    assert(i64(tensor.view_get(tvt, 3, 2)) == 24)
+    assert(i64(tensor.view_get(tvt, 1, 2)) == 22)
+
+    # Zero-copy 2D sub-slice [1..3, 1..4] -> 2x3 (non-contiguous since stride_r=4 != 3)
+    tvs = tensor.view_slice_2d(tv0, 1, 3, 1, 4)
+    assert(tvs > 0 and tensor.view_rows(tvs) == 2 and tensor.view_cols(tvs) == 3)
+    assert(tensor.view_is_contiguous(tvs) == 0)
+    assert(i64(tensor.view_get(tvs, 0, 0)) == 12)
+    assert(i64(tensor.view_get(tvs, 1, 2)) == 24)
+
+    # Zero-copy mutability: writing through sliced view updates underlying tensor `tv_a`
+    assert(tensor.view_set(tvs, 1, 2, 99.0) == 0)
+    assert(i64(tensor.get2_f32(tv_a, 2, 3)) == 99)
+    assert(i64(tensor.view_get(tvt, 3, 2)) == 99)
+
+    # Materialize non-contiguous transposed view into contiguous TensorF32 & f64 Tensor
+    tv_ct = tensor.view_contiguous_f32(tvt)
+    assert(tv_ct > 0 and tensor.shape(tv_ct, 0) == 4 and tensor.shape(tv_ct, 1) == 3)
+    assert(i64(tensor.get2_f32(tv_ct, 3, 2)) == 99)
+    assert(i64(tensor.get2_f32(tv_ct, 0, 1)) == 11)
+
+    tv_cf64 = tensor.view_contiguous(tvs)
+    assert(tv_cf64 > 0 and tensor.shape(tv_cf64, 0) == 2 and tensor.shape(tv_cf64, 1) == 3)
+    assert(i64(tensor.get2(tv_cf64, 0, 0)) == 12 and i64(tensor.get2(tv_cf64, 1, 2)) == 99)
+
+    # Out-of-bounds slice & invalid handle checks
+    assert(tensor.view_slice_2d(tv0, 2, 1, 0, 2) == 0)
+    assert(tensor.view_slice_2d(tv0, 0, 4, 0, 2) == 0)
+    assert(tensor.view_2d(0) == 0 and tensor.view_rows(0) == 0)
+    tensor.ctx_destroy()
+}
+
 exit(0)

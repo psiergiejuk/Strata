@@ -258,7 +258,7 @@ Zero-libc networking with a **32-slot lock-free `atomic.cas` scratch pool** for 
 - Cursor & selection: `ti_reset`, `ti_clear`, `ti_set`, `ti_has_sel`, `ti_sel_start`, `ti_sel_end`, `ti_select_all`, `ti_del_sel`, `ti_move`, `ti_move_word`, `ti_home`, `ti_end`.
 - Editing & clipboard: `ti_insert_ch`, `ti_insert_mem`, `ti_backspace`, `ti_delete`, `ti_clear_to_end`, `ti_del_word_back`, `ti_clip_set`, `ti_copy`, `ti_cut`, `ti_paste`, `ti_handle_key`.
 
-### `std.tensor` (`286` L), `std.tensor_core` (`1,488` L) & `std.tensor_nn` (`1,340` L) — Zero-GC Tensors, Autograd & Transformer
+### `std.tensor` (`445` L), `std.tensor_core` (`1,488` L) & `std.tensor_nn` (`1,340` L) — Zero-GC Tensors, Autograd & Transformer
 - Internal splits (`@core(4)` facade in `std.tensor`): `std.tensor_core` implements aligned arena buffers, CPUID dispatch, `f64` ops & autograd tape; `std.tensor_nn` implements `f32`/`bf16`/`fp16` kernels, `Conv2D`, `LayerNorm`, `Dropout`, `GELU`, `MHA`, `Transformer`, and `.stw` checkpoint I/O. Prefer `import std.tensor` for nominal types and the full API.
 - **Nominal handle types:** `Tensor = i64`, `TensorF32 = i64`, `TensorBF16 = i64`, `TensorFP16 = i64`, `AdamState = i64`.
 - **Context & dispatch:** `ctx_new(cap_bytes)`, `ctx_destroy()`, `ctx_mark()`, `ctx_reset(saved)`, `ctx_tape_mark()`, `ctx_tape_reset(mark)`, `has_avx2_fma()`, `has_avx512()`, `set_simd_mode(mode)`, `set_threads(n)`, `get_threads()`, `set_no_grad(flag)`, `tape_len()`.
@@ -275,7 +275,7 @@ Zero-libc networking with a **32-slot lock-free `atomic.cas` scratch pool** for 
 - Instanced 2D SDF batch emitters (`0 VBO`, `TRIANGLE_STRIP`, 4 verts/widget, push `8 B [res_x, res_y]`, `set=0 binding=0` `64 B/widget`): `emit_ui_batch_vert(dst_ptr: i64) -> i64` (`1,744 B`), `emit_ui_batch_frag(dst_ptr: i64) -> i64` (`2,340 B`).
 - Instanced textured/rotated sprite emitters (`0 VBO`, `TRIANGLE_STRIP`, `set=0 binding=0` `64 B/sprite` w/ `angle_rad` rotation & `flags` `bit0=flip_x`/`bit1=flip_y`, `set=0 binding=1` `OpTypeSampledImage` 2D): `emit_sprite_uv_vert(dst_ptr: i64) -> i64` (`2,932 B`), `emit_sprite_uv_frag(dst_ptr: i64) -> i64` (`540 B`).
 
-### `std.vulkan` (`1,350` L) — Opt-In Vulkan Compute Runtime (`--vulkan`)
+### `std.vulkan` (`1,485` L) — Opt-In Vulkan Compute Runtime (`--vulkan`)
 - `available()`, `device_type()`, `device_name(dst_ptr, max_len)`, `init()`, `ewise_f32(op, a_ptr, b_ptr, out_ptr, n, alpha)`, `add_f32`, `sub_f32`, `mul_f32`, `div_f32`, `relu_f32`, `scale_f32`, `gelu_f32`, `matmul_f32(a_ptr, b_ptr, out_ptr, m, n, k)`, `shutdown()`.
 
 ---

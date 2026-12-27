@@ -28,6 +28,10 @@ buf _vk_dsets[512]
 # User GPU-resident buffer table (64 slots x 32 bytes = 2048 bytes):
 #   handle h in 1..64 -> slot (h-1)*32: +0=buf, +8=mem, +16=size, +24=mapped_ptr (0 if DEVICE_LOCAL VRAM)
 buf _vk_bufs[2048]
+# Buffer pool metadata (64 slots x 16 bytes = 1024 bytes): +0=state (0=empty,1=active,2=pooled), +8=mem_mode
+buf _vk_bmeta[1024]
+# Pool & VRAM pressure stats (64 bytes): +0=used, +8=pooled, +16=peak, +24=limit, +32=hits, +40=misses
+buf _vk_pstat[64]
 # Dedicated host-visible staging buffer for DEVICE_LOCAL VRAM transfers (32 bytes: buf, mem, cap, mapped_ptr)
 buf _vk_stg[32]
 # Device name buffer
@@ -57,6 +61,8 @@ fn _pp() -> i64 { s = _vk_pipes[0..64]; return sys.slice_ptr(s) }
 fn _mp() -> i64 { s = _vk_smods[0..64]; return sys.slice_ptr(s) }
 fn _dsp() -> i64 { s = _vk_dsets[0..512]; return sys.slice_ptr(s) }
 fn _bp() -> i64 { s = _vk_bufs[0..2048]; return sys.slice_ptr(s) }
+fn _bmp() -> i64 { s = _vk_bmeta[0..1024]; return sys.slice_ptr(s) }
+fn _psp() -> i64 { s = _vk_pstat[0..64]; return sys.slice_ptr(s) }
 fn _stgp() -> i64 { s = _vk_stg[0..32]; return sys.slice_ptr(s) }
 
 fn _ld(base: i64, off: i64) -> i64 { return __mem_ld64(base + off) }
@@ -241,6 +247,7 @@ const _F2_WFF = 10        # vkWaitForFences
 const _F2_QS = 11         # vkQueueSubmit
 const _F2_CPB = 12        # vkCmdPipelineBarrier
 const _F2_CCB = 13        # vkCmdCopyBuffer
+const _F2_GFS = 14        # vkGetFenceStatus
 
 fn _dev_priority(dtype: i64) -> i64 {
     if dtype == 2 { return 4 } # DISCRETE_GPU
@@ -409,6 +416,7 @@ fn init() -> i64 {
     if _sym2(h, _F2_QS, "vkQueueSubmit") == 0 { ok = 0 }
     if _sym2(h, _F2_CPB, "vkCmdPipelineBarrier") == 0 { ok = 0 }
     if _sym2(h, _F2_CCB, "vkCmdCopyBuffer") == 0 { ok = 0 }
+    if _sym2(h, _F2_GFS, "vkGetFenceStatus") == 0 { ok = 0 }
     if ok == 0 {
         _z = __dl_close(h)
         return 0
@@ -543,12 +551,12 @@ fn init() -> i64 {
     dsl = _ld(op, 0)
     _z = _st(_sp(), 88, dsl)
 
-    # PipelineLayout: 1 desc set layout + 12-byte push constant range (COMPUTE)
+    # PipelineLayout: 1 desc set layout + 16-byte push constant range (COMPUTE)
     _zero_bytes(tp, 128)
     _z = _st(tp + 64, 0, dsl)
     _z = _wr_u32(tp + 80, 0, 32) # COMPUTE_BIT
     _z = _wr_u32(tp + 80, 1, 0)  # offset
-    _z = _wr_u32(tp + 80, 2, 12) # size = 12 bytes
+    _z = _wr_u32(tp + 80, 2, 16) # size = 16 bytes (M, N, K, epilogue)
     _z = _wr_u32(tp, 0, 30)
     _z = _wr_u32(tp, 5, 1)
     _z = _st(tp, 24, tp + 64)
@@ -859,9 +867,10 @@ fn matmul_f32(a_ptr: i64, b_ptr: i64, out_ptr: i64, m: i64, n: i64, k: i64) -> i
     _z = _wr_u32(tp + 600, 0, m)
     _z = _wr_u32(tp + 600, 1, n)
     _z = _wr_u32(tp + 600, 2, k)
+    _z = _wr_u32(tp + 600, 3, 0)
     gx = (n + 63) / 64
     gy = (m + 63) / 64
-    rc = _dispatch(7, bA, bB, bC, szA, szB, szC, tp + 600, 12, gx, gy)
+    rc = _dispatch(7, bA, bB, bC, szA, szB, szC, tp + 600, 16, gx, gy)
     if rc == 0 and _download(2, out_ptr, szC) != 0 { return -1 }
     return rc
 }
@@ -870,6 +879,7 @@ fn matmul_f32(a_ptr: i64, b_ptr: i64, out_ptr: i64, m: i64, n: i64, k: i64) -> i
 
 fn _buf_slot(h: i64) -> i64 {
     if h < 1 or h > 64 { return -1 }
+    if _ld(_bmp(), (h - 1) * 16) != 1 { return -1 }
     return (h - 1) * 32
 }
 
@@ -954,14 +964,108 @@ fn _staging_copy(src_buf: i64, dst_buf: i64, nbytes: i64) -> i64 {
     return 0
 }
 
+fn mem_used() -> i64 { return _ld(_psp(), 0) }
+fn mem_pooled() -> i64 { return _ld(_psp(), 8) }
+fn mem_peak() -> i64 { return _ld(_psp(), 16) }
+fn mem_limit() -> i64 { return _ld(_psp(), 24) }
+fn pool_hits() -> i64 { return _ld(_psp(), 32) }
+fn pool_misses() -> i64 { return _ld(_psp(), 40) }
+
+fn _evict_slot(idx: i64) -> i64 {
+    bp = _bp()
+    bmp = _bmp()
+    off = idx * 32
+    sb = _ld(bp, off)
+    sm = _ld(bp, off + 8)
+    cap = _ld(bp, off + 16)
+    mp = _ld(bp, off + 24)
+    dev = _ld(_sp(), 32)
+    if dev != 0 {
+        if mp != 0 and sm != 0 { _z = _call2(_FN_UM, dev, sm) }
+        if sb != 0 or sm != 0 { _free_buf(sb, sm) }
+    }
+    _z = _st(bp, off, 0); _z = _st(bp, off + 8, 0)
+    _z = _st(bp, off + 16, 0); _z = _st(bp, off + 24, 0)
+    _z = _st(bmp, idx * 16, 0); _z = _st(bmp, idx * 16 + 8, 0)
+    return cap
+}
+
+# Destroys all pooled (unused) GPU buffers and returns total bytes reclaimed.
+fn pool_trim() -> i64 {
+    bmp = _bmp()
+    psp = _psp()
+    freed = 0
+    for i in 0..64 {
+        if _ld(bmp, i * 16) == 2 {
+            freed = freed + _evict_slot(i)
+        }
+    }
+    p = _ld(psp, 8) - freed
+    if p < 0 { p = 0 }
+    _z = _st(psp, 8, p)
+    return freed
+}
+
+# Sets hard VRAM/GPU memory limit in bytes (0 = unlimited). Immediately trims pool if over limit.
+fn set_mem_limit(limit_bytes: i64) -> i64 {
+    lim = limit_bytes
+    if lim < 0 { lim = 0 }
+    psp = _psp()
+    _z = _st(psp, 24, lim)
+    if lim > 0 and (_ld(psp, 0) + _ld(psp, 8)) > lim { _z = pool_trim() }
+    return 0
+}
+
 fn _buf_alloc_mode(nbytes: i64, mem_mode: i64) -> i64 {
     if available() == 0 { return 0 }
     sz = nbytes
-    if sz < 4 { sz = 4 }
+    if sz < 64 { sz = 64 }
+    sz = (sz + 63) & -64
     bp = _bp()
+    bmp = _bmp()
+    psp = _psp()
+    # 1) Best-fit reuse from memory pool (0 Vulkan driver allocations)
+    best = -1
+    best_cap = 0
+    max_cap = sz * 2
+    if max_cap < sz + 4096 { max_cap = sz + 4096 }
+    for i in 0..64 {
+        if _ld(bmp, i * 16) == 2 and _ld(bmp, i * 16 + 8) == mem_mode {
+            cap = _ld(bp, i * 32 + 16)
+            if cap >= sz and cap <= max_cap {
+                if best < 0 or cap < best_cap {
+                    best = i
+                    best_cap = cap
+                }
+            }
+        }
+    }
+    if best >= 0 {
+        _z = _st(bmp, best * 16, 1)
+        np = _ld(psp, 8) - best_cap
+        if np < 0 { np = 0 }
+        nu = _ld(psp, 0) + best_cap
+        _z = _st(psp, 8, np)
+        _z = _st(psp, 0, nu)
+        if nu > _ld(psp, 16) { _z = _st(psp, 16, nu) }
+        _z = _st(psp, 32, _ld(psp, 32) + 1)
+        return best + 1
+    }
+    # 2) Memory pressure check + pool eviction before fresh allocation
+    lim = _ld(psp, 24)
+    if lim > 0 {
+        if _ld(psp, 0) + sz > lim { return 0 }
+        if _ld(psp, 0) + _ld(psp, 8) + sz > lim { _z = pool_trim() }
+    }
     slot = -1
     for i in 0..64 {
-        if slot < 0 and _ld(bp, i * 32) == 0 { slot = i }
+        if slot < 0 and _ld(bmp, i * 16) == 0 { slot = i }
+    }
+    if slot < 0 {
+        _z = pool_trim()
+        for i in 0..64 {
+            if slot < 0 and _ld(bmp, i * 16) == 0 { slot = i }
+        }
     }
     if slot < 0 { return 0 }
     # STORAGE_BUFFER (0x80) | TRANSFER_SRC (0x01) | TRANSFER_DST (0x02) = 0x83 (131)
@@ -985,6 +1089,12 @@ fn _buf_alloc_mode(nbytes: i64, mem_mode: i64) -> i64 {
     _z = _st(bp, off + 8, nm)
     _z = _st(bp, off + 16, sz)
     _z = _st(bp, off + 24, mptr)
+    _z = _st(bmp, slot * 16, 1)
+    _z = _st(bmp, slot * 16 + 8, mem_mode)
+    nu = _ld(psp, 0) + sz
+    _z = _st(psp, 0, nu)
+    if nu > _ld(psp, 16) { _z = _st(psp, 16, nu) }
+    _z = _st(psp, 40, _ld(psp, 40) + 1)
     return slot + 1
 }
 
@@ -1006,20 +1116,22 @@ fn buf_is_device_only(h: i64) -> i64 {
 
 fn buf_free(h: i64) -> i64 {
     if available() == 0 { return -1 }
-    off = _buf_slot(h)
-    if off < 0 { return -1 }
-    bp = _bp()
-    sb = _ld(bp, off)
-    sm = _ld(bp, off + 8)
-    mp = _ld(bp, off + 24)
-    if sb == 0 and sm == 0 { return 0 }
-    dev = _ld(_sp(), 32)
-    if mp != 0 and sm != 0 { _z = _call2(_FN_UM, dev, sm) }
-    _free_buf(sb, sm)
-    _z = _st(bp, off, 0)
-    _z = _st(bp, off + 8, 0)
-    _z = _st(bp, off + 16, 0)
-    _z = _st(bp, off + 24, 0)
+    if h < 1 or h > 64 { return -1 }
+    idx = h - 1
+    bmp = _bmp()
+    if _ld(bmp, idx * 16) != 1 { return 0 }
+    cap = _ld(_bp(), idx * 32 + 16)
+    psp = _psp()
+    nu = _ld(psp, 0) - cap
+    if nu < 0 { nu = 0 }
+    _z = _st(psp, 0, nu)
+    lim = _ld(psp, 24)
+    if lim > 0 and (nu + _ld(psp, 8) + cap) > lim {
+        _z = _evict_slot(idx)
+        return 0
+    }
+    _z = _st(bmp, idx * 16, 2)
+    _z = _st(psp, 8, _ld(psp, 8) + cap)
     return 0
 }
 
@@ -1037,6 +1149,7 @@ fn buf_size(h: i64) -> i64 {
 
 fn buf_upload(h: i64, src_ptr: i64, nbytes: i64) -> i64 {
     if src_ptr == 0 or nbytes <= 0 { return 0 }
+    if _ld(_psp(), 48) != 0 { _z = batch_wait() }
     off = _buf_slot(h)
     if off < 0 { return -1 }
     bp = _bp()
@@ -1054,6 +1167,7 @@ fn buf_upload(h: i64, src_ptr: i64, nbytes: i64) -> i64 {
 
 fn buf_download(h: i64, dst_ptr: i64, nbytes: i64) -> i64 {
     if dst_ptr == 0 or nbytes <= 0 { return 0 }
+    if _ld(_psp(), 48) != 0 { _z = batch_wait() }
     off = _buf_slot(h)
     if off < 0 { return -1 }
     bp = _bp()
@@ -1142,6 +1256,7 @@ fn _cmd_record_op(cb: i64, pipe_slot: i64, dset: i64, pc_ptr: i64, pc_sz: i64, g
 
 fn batch_begin() -> i64 {
     if available() == 0 { return -1 }
+    if _ld(_psp(), 48) != 0 { _z = batch_wait() }
     sp = _sp()
     if _ld(sp, 240) != 0 { return 0 }
     cb = _ld(sp, 72)
@@ -1159,41 +1274,62 @@ fn batch_begin() -> i64 {
     return 0
 }
 
-fn batch_submit() -> i64 {
+# Submits the recorded batch asynchronously without blocking the CPU.
+# Returns 1 if GPU work is in-flight, 0 if batch was empty, -1 on error.
+fn batch_submit_async() -> i64 {
     if available() == 0 { return -1 }
     sp = _sp()
     if _ld(sp, 240) == 0 { return 0 }
     cnt = _ld(sp, 248)
-    dev = _ld(sp, 32)
-    cb = _ld(sp, 72)
-    fence = _ld(sp, 80)
-    q = _ld(sp, 40)
-    tp = _tp()
-    ap = _ap()
-
-    _z = _st(sp, 240, 0)
-    _z = _st(sp, 248, 0)
-
+    dev = _ld(sp, 32); cb = _ld(sp, 72); fence = _ld(sp, 80); q = _ld(sp, 40)
+    tp = _tp(); ap = _ap()
+    _z = _st(sp, 240, 0); _z = _st(sp, 248, 0)
     _z = _st(ap, 0, cb)
     if (_call_f2(_F2_ECB, 1) & 0xFFFFFFFF) != 0 { return -1 }
     if cnt <= 0 { return 0 }
-
     _z = _st(tp + 128, 0, fence)
     _z = _st(ap, 0, dev); _z = _st(ap, 8, 1); _z = _st(ap, 16, tp + 128)
     _z = _call_f2(_F2_RF, 3)
-
     _zero_bytes(tp, 72)
-    _z = _wr_u32(tp, 0, 4) # SUBMIT_INFO
-    _z = _wr_u32(tp, 10, 1)
-    _z = _st(tp + 80, 0, cb)
-    _z = _st(tp, 48, tp + 80)
+    _z = _wr_u32(tp, 0, 4); _z = _wr_u32(tp, 10, 1)
+    _z = _st(tp + 80, 0, cb); _z = _st(tp, 48, tp + 80)
     _z = _st(ap, 0, q); _z = _st(ap, 8, 1); _z = _st(ap, 16, tp); _z = _st(ap, 24, fence)
     if (_call_f2(_F2_QS, 4) & 0xFFFFFFFF) != 0 { return -1 }
+    _z = _st(_psp(), 48, 1)
+    return 1
+}
 
-    _z = _st(ap, 0, dev); _z = _st(ap, 8, 1); _z = _st(ap, 16, tp + 128)
+# Non-blocking poll on in-flight async GPU batch. Returns 1 if finished, 0 if still running.
+fn batch_ready() -> i64 {
+    if available() == 0 { return 1 }
+    psp = _psp()
+    if _ld(psp, 48) == 0 { return 1 }
+    sp = _sp(); ap = _ap()
+    _z = _st(ap, 0, _ld(sp, 32)); _z = _st(ap, 8, _ld(sp, 80))
+    rc = _call_f2(_F2_GFS, 2) & 0xFFFFFFFF
+    if rc == 0 { _z = _st(psp, 48, 0); return 1 }
+    return 0
+}
+
+# Blocks until the in-flight async GPU batch completes.
+fn batch_wait() -> i64 {
+    if available() == 0 { return -1 }
+    psp = _psp()
+    if _ld(psp, 48) == 0 { return 0 }
+    sp = _sp(); tp = _tp(); ap = _ap()
+    _z = _st(tp + 128, 0, _ld(sp, 80))
+    _z = _st(ap, 0, _ld(sp, 32)); _z = _st(ap, 8, 1); _z = _st(ap, 16, tp + 128)
     _z = _st(ap, 24, 1); _z = _st(ap, 32, -1)
+    _z = _st(psp, 48, 0)
     if (_call_f2(_F2_WFF, 5) & 0xFFFFFFFF) != 0 { return -1 }
     return 0
+}
+
+fn batch_submit() -> i64 {
+    e = batch_submit_async()
+    if e < 0 { return -1 }
+    if e == 0 { return 0 }
+    return batch_wait()
 }
 
 fn _dispatch_buf(pipe_slot: i64, bA: i64, bB: i64, bC: i64, pc_ptr: i64, pc_sz: i64, gx: i64, gy: i64) -> i64 {
@@ -1254,26 +1390,23 @@ fn relu_buf(hA: i64, hC: i64, n: i64) -> i64 { return ewise_buf(4, hA, 0, hC, n,
 fn scale_buf(hA: i64, alpha: f64, hC: i64, n: i64) -> i64 { return ewise_buf(5, hA, 0, hC, n, alpha) }
 fn gelu_buf(hA: i64, hC: i64, n: i64) -> i64 { return ewise_buf(6, hA, 0, hC, n, 0.0) }
 
-fn matmul_buf(hA: i64, hB: i64, hC: i64, m: i64, n: i64, k: i64) -> i64 {
+fn matmul_buf_ep(hA: i64, hB: i64, hC: i64, m: i64, n: i64, k: i64, ep: i64) -> i64 {
     if available() == 0 { return -1 }
     if m <= 0 or k <= 0 or n <= 0 { return 0 }
-    oA = _buf_slot(hA)
-    oB = _buf_slot(hB)
-    oC = _buf_slot(hC)
+    oA = _buf_slot(hA); oB = _buf_slot(hB); oC = _buf_slot(hC)
     if oA < 0 or oB < 0 or oC < 0 { return -1 }
     bp = _bp()
-    bA = _ld(bp, oA)
-    bB = _ld(bp, oB)
-    bC = _ld(bp, oC)
+    bA = _ld(bp, oA); bB = _ld(bp, oB); bC = _ld(bp, oC)
     if bA == 0 or bB == 0 or bC == 0 { return -1 }
     tp = _tp()
-    _z = _wr_u32(tp + 600, 0, m)
-    _z = _wr_u32(tp + 600, 1, n)
-    _z = _wr_u32(tp + 600, 2, k)
-    gx = (n + 63) / 64
-    gy = (m + 63) / 64
-    return _dispatch_buf(7, bA, bB, bC, tp + 600, 12, gx, gy)
+    _z = _wr_u32(tp + 600, 0, m); _z = _wr_u32(tp + 600, 1, n)
+    _z = _wr_u32(tp + 600, 2, k); _z = _wr_u32(tp + 600, 3, ep)
+    return _dispatch_buf(7, bA, bB, bC, tp + 600, 16, (n + 63) / 64, (m + 63) / 64)
 }
+
+fn matmul_buf(hA: i64, hB: i64, hC: i64, m: i64, n: i64, k: i64) -> i64 { return matmul_buf_ep(hA, hB, hC, m, n, k, 0) }
+fn matmul_relu_buf(hA: i64, hB: i64, hC: i64, m: i64, n: i64, k: i64) -> i64 { return matmul_buf_ep(hA, hB, hC, m, n, k, 1) }
+fn matmul_gelu_buf(hA: i64, hB: i64, hC: i64, m: i64, n: i64, k: i64) -> i64 { return matmul_buf_ep(hA, hB, hC, m, n, k, 2) }
 
 fn _teardown_handles() {
     sp = _sp()
@@ -1336,6 +1469,8 @@ fn _teardown_handles() {
     h = _ld(sp, 8)
     if h != 0 { _z = __dl_close(h) }
     _zero_bytes(sp, 256)
+    _zero_bytes(_bmp(), 1024)
+    _zero_bytes(_psp(), 64)
 }
 
 fn _init_fail() -> i64 {

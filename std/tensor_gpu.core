@@ -13,6 +13,7 @@ import std.sys
 import std.vulkan
 
 type GpuTensor = i64
+type GpuEvent = i64
 
 const _GT_T_NDIM  = 8
 const _GT_T_NUMEL = 16
@@ -23,9 +24,18 @@ const _GT_T_S1    = 56
 # 64 slots x 32 bytes = 2048 bytes:
 #   handle g in 1..64 -> slot (g-1)*32: +0=vk_buf, +8=rows, +16=cols, +24=numel
 buf _gt_meta[2048]
+# Dispatcher state (4 x i64 = 32 B):
+#   +0=min_flops (0 => default 16777216), +8=min_ewise (0 => default 65536),
+#   +16=last_device (0=CPU, 1=GPU), +24=gpu_dispatches
+buf _gt_disp[32]
 
 fn _gtp() -> i64 {
     sl = _gt_meta[0..2048]
+    return sys.slice_ptr(sl)
+}
+
+fn _gtdp() -> i64 {
+    sl = _gt_disp[0..32]
     return sys.slice_ptr(sl)
 }
 
@@ -62,6 +72,39 @@ fn batch_begin() -> i64 { return vulkan.batch_begin() }
 
 /// Submits the recorded GPU batch and waits for completion.
 fn batch_submit() -> i64 { return vulkan.batch_submit() }
+
+/// Submits the recorded GPU batch asynchronously (CPU continues immediately).
+fn batch_submit_async() -> GpuEvent { return vulkan.batch_submit_async() }
+
+/// Non-blocking poll: returns 1 if async GPU batch `e` completed, 0 if still running.
+fn event_ready(e: GpuEvent) -> i64 { if e <= 0 { return 1 }; return vulkan.batch_ready() }
+
+/// Waits for async GPU batch `e` to complete.
+fn event_wait(e: GpuEvent) -> i64 { if e <= 0 { return 0 }; return vulkan.batch_wait() }
+
+/// Returns active (checked-out) GPU buffer bytes.
+fn mem_used() -> i64 { return vulkan.mem_used() }
+
+/// Returns bytes currently cached in the GPU buffer reuse pool.
+fn mem_pooled() -> i64 { return vulkan.mem_pooled() }
+
+/// Returns peak active GPU buffer bytes observed since init.
+fn mem_peak() -> i64 { return vulkan.mem_peak() }
+
+/// Returns configured GPU memory limit in bytes (0 = unlimited).
+fn mem_limit() -> i64 { return vulkan.mem_limit() }
+
+/// Sets a hard GPU memory pressure limit in bytes (0 = unlimited).
+fn set_mem_limit(limit_bytes: i64) -> i64 { return vulkan.set_mem_limit(limit_bytes) }
+
+/// Releases all cached unused buffers in the GPU pool; returns bytes reclaimed.
+fn pool_trim() -> i64 { return vulkan.pool_trim() }
+
+/// Returns the number of GPU allocations served from the reuse pool (0 driver allocs).
+fn pool_hits() -> i64 { return vulkan.pool_hits() }
+
+/// Returns the number of fresh Vulkan buffer allocations.
+fn pool_misses() -> i64 { return vulkan.pool_misses() }
 
 fn _alloc_slot(r: i64, c: i64, force_vram: i64) -> GpuTensor {
     if vulkan.available() == 0 { return 0 }
@@ -170,8 +213,7 @@ fn cols(g: GpuTensor) -> i64 { off = _gt_off(g); if off < 0 { return 0 }; return
 fn numel(g: GpuTensor) -> i64 { off = _gt_off(g); if off < 0 { return 0 }; return __mem_ld64(_gtp() + off + 24) }
 fn is_vram_only(g: GpuTensor) -> i64 { off = _gt_off(g); if off < 0 { return 0 }; return vulkan.buf_is_device_only(__mem_ld64(_gtp() + off)) }
 
-/// Shape-checked GPU GEMM: `out = a @ b`.
-fn matmul_into(out: GpuTensor, a: GpuTensor, b: GpuTensor) -> i64 {
+fn _matmul_ep_into(out: GpuTensor, a: GpuTensor, b: GpuTensor, ep: i64) -> i64 {
     oa = _gt_off(a); ob = _gt_off(b); oc = _gt_off(out)
     if oa < 0 or ob < 0 or oc < 0 { return -1 }
     mp = _gtp()
@@ -180,14 +222,39 @@ fn matmul_into(out: GpuTensor, a: GpuTensor, b: GpuTensor) -> i64 {
     bc = __mem_ld64(mp + oc); cm = __mem_ld64(mp + oc + 8); cn = __mem_ld64(mp + oc + 16)
     if ba == 0 or bb == 0 or bc == 0 { return -1 }
     if k != bk or cm != m or cn != n { return -1 }
-    return vulkan.matmul_buf(ba, bb, bc, m, n, k)
+    return vulkan.matmul_buf_ep(ba, bb, bc, m, n, k, ep)
 }
+
+/// Shape-checked GPU GEMM: `out = a @ b`.
+fn matmul_into(out: GpuTensor, a: GpuTensor, b: GpuTensor) -> i64 { return _matmul_ep_into(out, a, b, 0) }
+
+/// Fused GPU GEMM + ReLU in a single kernel: `out = relu(a @ b)`.
+fn matmul_relu_into(out: GpuTensor, a: GpuTensor, b: GpuTensor) -> i64 { return _matmul_ep_into(out, a, b, 1) }
+
+/// Fused GPU GEMM + GELU in a single kernel: `out = gelu(a @ b)`.
+fn matmul_gelu_into(out: GpuTensor, a: GpuTensor, b: GpuTensor) -> i64 { return _matmul_ep_into(out, a, b, 2) }
 
 /// Allocates `out = [a.rows, b.cols]` on GPU and computes `a @ b`.
 fn matmul(a: GpuTensor, b: GpuTensor) -> GpuTensor {
     out = empty(rows(a), cols(b))
     if out == 0 { return 0 }
     if matmul_into(out, a, b) != 0 { _z = release(out); return 0 }
+    return out
+}
+
+/// Allocates and returns fused `relu(a @ b)` on GPU (1 kernel, 0 extra VRAM pass).
+fn matmul_relu(a: GpuTensor, b: GpuTensor) -> GpuTensor {
+    out = empty(rows(a), cols(b))
+    if out == 0 { return 0 }
+    if matmul_relu_into(out, a, b) != 0 { _z = release(out); return 0 }
+    return out
+}
+
+/// Allocates and returns fused `gelu(a @ b)` on GPU (1 kernel, 0 extra VRAM pass).
+fn matmul_gelu(a: GpuTensor, b: GpuTensor) -> GpuTensor {
+    out = empty(rows(a), cols(b))
+    if out == 0 { return 0 }
+    if matmul_gelu_into(out, a, b) != 0 { _z = release(out); return 0 }
     return out
 }
 
@@ -248,3 +315,91 @@ fn scale(a: GpuTensor, alpha: f64) -> GpuTensor {
     if scale_into(out, a, alpha) != 0 { _z = release(out); return 0 }
     return out
 }
+
+# ---------------------------------------------------------------------------
+# Smart CPU/GPU Auto-Dispatcher (size, availability, VRAM pressure aware)
+# ---------------------------------------------------------------------------
+
+/// Sets the minimum FLOPs threshold (`2*M*N*K`) for auto-dispatching GEMM to GPU (`<= 0` resets default 16M).
+fn set_gpu_threshold(min_flops: i64) -> i64 {
+    v = min_flops
+    if v < 0 { v = 0 }
+    _z = __mem_st64(_gtdp(), v)
+    return 0
+}
+
+/// Returns the active FLOPs threshold for auto-dispatching GEMM to GPU.
+fn gpu_threshold() -> i64 {
+    v = __mem_ld64(_gtdp())
+    if v <= 0 { return 16777216 }
+    return v
+}
+
+/// Sets the minimum element count for auto-dispatching elementwise ops to GPU (`<= 0` resets default 65536).
+fn set_ewise_threshold(min_elems: i64) -> i64 {
+    v = min_elems
+    if v < 0 { v = 0 }
+    _z = __mem_st64(_gtdp() + 8, v)
+    return 0
+}
+
+/// Returns 1 if an `[m, k] @ [k, n]` GEMM should run on GPU given availability, FLOPs threshold, and VRAM limit.
+fn should_use_gpu_matmul(m: i64, n: i64, k: i64) -> i64 {
+    if vulkan.available() == 0 or m <= 0 or n <= 0 or k <= 0 { return 0 }
+    flops = 2 * m * n * k
+    if flops < gpu_threshold() { return 0 }
+    lim = vulkan.mem_limit()
+    if lim > 0 {
+        need = (m * k + k * n + m * n) * 4
+        if vulkan.mem_used() + need > lim { return 0 }
+    }
+    return 1
+}
+
+/// Returns 1 if an `n`-element elementwise op should run on GPU.
+fn should_use_gpu_ewise(n: i64) -> i64 {
+    if vulkan.available() == 0 or n <= 0 { return 0 }
+    th = __mem_ld64(_gtdp() + 8)
+    if th <= 0 { th = 65536 }
+    if n < th { return 0 }
+    lim = vulkan.mem_limit()
+    if lim > 0 {
+        if vulkan.mem_used() + n * 8 > lim { return 0 }
+    }
+    return 1
+}
+
+/// Attempts pooled GPU GEMM (`epilogue`: 0=none, 1=ReLU, 2=GELU) for CPU `TensorF32` handles.
+/// Returns 1 if executed on GPU (output written to `out_cpu`), or 0 if caller should run on CPU.
+fn try_gpu_matmul_into(out_cpu: i64, a_cpu: i64, b_cpu: i64, epilogue: i64) -> i64 {
+    dp = _gtdp()
+    _z = __mem_st64(dp + 16, 0)
+    if out_cpu == 0 or a_cpu == 0 or b_cpu == 0 { return 0 }
+    m = __mem_ld64(a_cpu + _GT_T_S0)
+    k = __mem_ld64(a_cpu + _GT_T_S1)
+    bk = __mem_ld64(b_cpu + _GT_T_S0)
+    n = __mem_ld64(b_cpu + _GT_T_S1)
+    if k != bk or __mem_ld64(out_cpu + _GT_T_S0) != m or __mem_ld64(out_cpu + _GT_T_S1) != n { return 0 }
+    if should_use_gpu_matmul(m, n, k) == 0 { return 0 }
+    ga = from_cpu(a_cpu)
+    if ga == 0 { return 0 }
+    gb = from_cpu(b_cpu)
+    if gb == 0 { _z = release(ga); return 0 }
+    gc = empty(m, n)
+    if gc == 0 { _z = release(gb); _z = release(ga); return 0 }
+    rc = _matmul_ep_into(gc, ga, gb, epilogue)
+    if rc == 0 { rc = to_cpu_into(out_cpu, gc) }
+    _z = release(gc)
+    _z = release(gb)
+    _z = release(ga)
+    if rc != 0 { return 0 }
+    _z = __mem_st64(dp + 16, 1)
+    _z = __mem_st64(dp + 24, __mem_ld64(dp + 24) + 1)
+    return 1
+}
+
+/// Returns last auto-dispatch target: 0 = CPU, 1 = GPU.
+fn last_dispatch_device() -> i64 { return __mem_ld64(_gtdp() + 16) }
+
+/// Returns total number of operations dispatched to GPU via `try_gpu_matmul_into`.
+fn gpu_dispatch_count() -> i64 { return __mem_ld64(_gtdp() + 24) }

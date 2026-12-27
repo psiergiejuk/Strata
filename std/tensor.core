@@ -20,6 +20,7 @@
 //!   is NOT re-entrant for concurrent `matmul` / `ctx_*` calls from multiple user threads.
 
 @core(4)
+import std.sys
 import std.tensor_core
 import std.tensor_nn
 
@@ -28,6 +29,7 @@ type TensorF32 = i64
 type TensorBF16 = i64
 type TensorFP16 = i64
 type AdamState = i64
+type TensorView = i64
 
 /// Accurate exp(x) via base-2 range reduction and degree-7 minimax polynomial.
 fn m_exp(x: f64) -> f64 = tensor_core.m_exp(x)
@@ -284,3 +286,160 @@ fn multi_head_attention_f32(x: TensorF32, wq: TensorF32, wk: TensorF32, wv: Tens
 /// Pre-LN Transformer block; `weights_ptr` points to 12 tensor handles.
 fn transformer_block_f32(x: TensorF32, weights_ptr: i64, n_heads: i64, causal: i64) -> TensorF32 = tensor_nn.transformer_block_f32(x, weights_ptr, n_heads, causal)
 fn _t_cstr(p: []u8) -> i64 = tensor_nn._t_cstr(p)
+
+# ---------------------------------------------------------------------------
+# Zero-copy strided TensorView (64-slot ring, 48 B/slot: data, r, c, sr, sc, is_f32)
+# ---------------------------------------------------------------------------
+buf _tv_meta[3072]
+buf _tv_next[8]
+
+fn _tvp() -> i64 { sl = _tv_meta[0..3072]; return sys.slice_ptr(sl) }
+fn _tvnp() -> i64 { sl = _tv_next[0..8]; return sys.slice_ptr(sl) }
+
+fn _tv_alloc(dp: i64, r: i64, c: i64, sr: i64, sc: i64, f32_flag: i64) -> TensorView {
+    if dp == 0 or r <= 0 or c <= 0 { return 0 }
+    np = _tvnp()
+    idx = tensor_core._rd(np, 0)
+    slot = idx % 64
+    _z = tensor_core._wr(np, 0, idx + 1)
+    off = slot * 48
+    mp = _tvp()
+    _z = tensor_core._wr(mp, off, dp)
+    _z = tensor_core._wr(mp, off + 8, r)
+    _z = tensor_core._wr(mp, off + 16, c)
+    _z = tensor_core._wr(mp, off + 24, sr)
+    _z = tensor_core._wr(mp, off + 32, sc)
+    _z = tensor_core._wr(mp, off + 40, f32_flag)
+    return slot + 1
+}
+
+fn _tv_off(v: TensorView) -> i64 {
+    if v < 1 or v > 64 { return -1 }
+    return (v - 1) * 48
+}
+
+/// Creates a zero-copy 2D strided view over a 2D `Tensor` (f64) or `TensorF32` (f32).
+fn view_2d(t: i64) -> TensorView {
+    if t == 0 { return 0 }
+    r = tensor_core.shape(t, 0)
+    c = tensor_core.shape(t, 1)
+    if r <= 0 or c <= 0 { return 0 }
+    sr = tensor_core.stride(t, 0)
+    sc = tensor_core.stride(t, 1)
+    return _tv_alloc(tensor_core.data_ptr(t), r, c, sr, sc, tensor_nn.is_f32(t))
+}
+
+/// Returns a zero-copy transposed view of `v` (O(1), swaps shape and strides).
+fn view_transpose(v: TensorView) -> TensorView {
+    off = _tv_off(v)
+    if off < 0 { return 0 }
+    mp = _tvp()
+    return _tv_alloc(tensor_core._rd(mp, off), tensor_core._rd(mp, off + 16), tensor_core._rd(mp, off + 8), tensor_core._rd(mp, off + 32), tensor_core._rd(mp, off + 24), tensor_core._rd(mp, off + 40))
+}
+
+/// Returns a zero-copy 2D sub-slice `[r0..r1, c0..c1]` of `v` (O(1), no data copy).
+fn view_slice_2d(v: TensorView, r0: i64, r1: i64, c0: i64, c1: i64) -> TensorView {
+    off = _tv_off(v)
+    if off < 0 { return 0 }
+    mp = _tvp()
+    r = tensor_core._rd(mp, off + 8)
+    c = tensor_core._rd(mp, off + 16)
+    if r0 < 0 or c0 < 0 or r1 <= r0 or c1 <= c0 or r1 > r or c1 > c { return 0 }
+    sr = tensor_core._rd(mp, off + 24)
+    sc = tensor_core._rd(mp, off + 32)
+    f32_flag = tensor_core._rd(mp, off + 40)
+    eb = 8
+    if f32_flag != 0 { eb = 4 }
+    base = tensor_core._rd(mp, off) + (r0 * sr + c0 * sc) * eb
+    return _tv_alloc(base, r1 - r0, c1 - c0, sr, sc, f32_flag)
+}
+
+/// Returns number of rows in `TensorView` `v`.
+fn view_rows(v: TensorView) -> i64 { off = _tv_off(v); if off < 0 { return 0 }; return tensor_core._rd(_tvp(), off + 8) }
+/// Returns number of columns in `TensorView` `v`.
+fn view_cols(v: TensorView) -> i64 { off = _tv_off(v); if off < 0 { return 0 }; return tensor_core._rd(_tvp(), off + 16) }
+/// Returns row stride (in elements) of `TensorView` `v`.
+fn view_stride_r(v: TensorView) -> i64 { off = _tv_off(v); if off < 0 { return 0 }; return tensor_core._rd(_tvp(), off + 24) }
+/// Returns column stride (in elements) of `TensorView` `v`.
+fn view_stride_c(v: TensorView) -> i64 { off = _tv_off(v); if off < 0 { return 0 }; return tensor_core._rd(_tvp(), off + 32) }
+
+/// Returns 1 if `TensorView` `v` is contiguous row-major, 0 otherwise.
+fn view_is_contiguous(v: TensorView) -> i64 {
+    off = _tv_off(v)
+    if off < 0 { return 0 }
+    mp = _tvp()
+    r = tensor_core._rd(mp, off + 8)
+    c = tensor_core._rd(mp, off + 16)
+    sr = tensor_core._rd(mp, off + 24)
+    sc = tensor_core._rd(mp, off + 32)
+    if sc != 1 { return 0 }
+    if r <= 1 or sr == c { return 1 }
+    return 0
+}
+
+/// Reads element `(r, c)` from `TensorView` `v` respecting strides.
+fn view_get(v: TensorView, r: i64, c: i64) -> f64 {
+    off = _tv_off(v)
+    if off < 0 { return 0.0 }
+    mp = _tvp()
+    dp = tensor_core._rd(mp, off)
+    idx = r * tensor_core._rd(mp, off + 24) + c * tensor_core._rd(mp, off + 32)
+    if tensor_core._rd(mp, off + 40) != 0 { return tensor_core._ld32(dp, idx) }
+    return f64_from_bits(tensor_core._rd(dp, idx * 8))
+}
+
+/// Writes `val` to element `(r, c)` of `TensorView` `v` in-place (zero-copy).
+fn view_set(v: TensorView, r: i64, c: i64, val: f64) -> i64 {
+    off = _tv_off(v)
+    if off < 0 { return -1 }
+    mp = _tvp()
+    dp = tensor_core._rd(mp, off)
+    idx = r * tensor_core._rd(mp, off + 24) + c * tensor_core._rd(mp, off + 32)
+    if tensor_core._rd(mp, off + 40) != 0 { return tensor_core._st32(dp, idx, f64_bits(val)) }
+    _z = tensor_core._wr(dp, idx * 8, f64_bits(val))
+    return 0
+}
+
+/// Materializes `TensorView` `v` into a fresh contiguous row-major `TensorF32`.
+fn view_contiguous_f32(v: TensorView) -> TensorF32 {
+    off = _tv_off(v)
+    if off < 0 { return 0 }
+    mp = _tvp()
+    r = tensor_core._rd(mp, off + 8)
+    c = tensor_core._rd(mp, off + 16)
+    out = tensor_nn.empty_f32_2d(r, c)
+    if out == 0 { return 0 }
+    out_dp = tensor_core.data_ptr(out)
+    i = 0
+    loop i < r {
+        j = 0
+        loop j < c {
+            _z = tensor_core._st32(out_dp, i * c + j, f64_bits(view_get(v, i, j)))
+            j = j + 1
+        }
+        i = i + 1
+    }
+    return out
+}
+
+/// Materializes `TensorView` `v` into a fresh contiguous row-major f64 `Tensor`.
+fn view_contiguous(v: TensorView) -> Tensor {
+    off = _tv_off(v)
+    if off < 0 { return 0 }
+    mp = _tvp()
+    r = tensor_core._rd(mp, off + 8)
+    c = tensor_core._rd(mp, off + 16)
+    out = tensor_core.empty_2d(r, c)
+    if out == 0 { return 0 }
+    out_dp = tensor_core.data_ptr(out)
+    i = 0
+    loop i < r {
+        j = 0
+        loop j < c {
+            _z = tensor_core._wr(out_dp, (i * c + j) * 8, f64_bits(view_get(v, i, j)))
+            j = j + 1
+        }
+        i = i + 1
+    }
+    return out
+}

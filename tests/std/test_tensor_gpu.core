@@ -35,13 +35,30 @@ test "tensor_gpu lifecycle, batched MLP chain, and DEVICE_LOCAL VRAM staging" {
         assert(tensor_gpu.is_vram_only(0) == 0)
         assert(tensor_gpu.batch_begin() == -1)
         assert(tensor_gpu.batch_submit() == -1)
+        assert(tensor_gpu.batch_submit_async() == -1)
+        assert(tensor_gpu.event_ready(0) == 1 and tensor_gpu.event_wait(0) == 0)
         assert(tensor_gpu.matmul(0, 0) == 0 and tensor_gpu.matmul_into(0, 0, 0) == -1)
+        assert(tensor_gpu.matmul_relu(0, 0) == 0 and tensor_gpu.matmul_relu_into(0, 0, 0) == -1)
+        assert(tensor_gpu.matmul_gelu(0, 0) == 0 and tensor_gpu.matmul_gelu_into(0, 0, 0) == -1)
         assert(tensor_gpu.add(0, 0) == 0 and tensor_gpu.add_into(0, 0, 0) == -1)
         assert(tensor_gpu.sub_into(0, 0, 0) == -1 and tensor_gpu.mul_into(0, 0, 0) == -1)
         assert(tensor_gpu.div_into(0, 0, 0) == -1)
         assert(tensor_gpu.relu(0) == 0 and tensor_gpu.relu_into(0, 0) == -1)
         assert(tensor_gpu.scale(0, 1.0) == 0 and tensor_gpu.scale_into(0, 0, 1.0) == -1)
         assert(tensor_gpu.gelu(0) == 0 and tensor_gpu.gelu_into(0, 0) == -1)
+        assert(tensor_gpu.mem_used() == 0 and tensor_gpu.mem_pooled() == 0 and tensor_gpu.mem_peak() == 0)
+        assert(tensor_gpu.pool_hits() == 0 and tensor_gpu.pool_misses() == 0)
+        assert(tensor_gpu.set_mem_limit(1048576) == 0 and tensor_gpu.mem_limit() == 1048576)
+        assert(tensor_gpu.set_mem_limit(0) == 0 and tensor_gpu.mem_limit() == 0)
+        assert(tensor_gpu.pool_trim() == 0)
+        assert(tensor_gpu.gpu_threshold() == 16777216)
+        assert(tensor_gpu.set_gpu_threshold(4096) == 0 and tensor_gpu.gpu_threshold() == 4096)
+        assert(tensor_gpu.set_gpu_threshold(0) == 0 and tensor_gpu.gpu_threshold() == 16777216)
+        assert(tensor_gpu.set_ewise_threshold(1024) == 0 and tensor_gpu.set_ewise_threshold(0) == 0)
+        assert(tensor_gpu.should_use_gpu_matmul(256, 256, 256) == 0)
+        assert(tensor_gpu.should_use_gpu_ewise(1000000) == 0)
+        assert(tensor_gpu.try_gpu_matmul_into(0, 0, 0, 0) == 0)
+        assert(tensor_gpu.last_dispatch_device() == 0 and tensor_gpu.gpu_dispatch_count() == 0)
         assert(tensor_gpu.shutdown() == 0)
         print("SKIP tensor_gpu unavailable (static build or no Vulkan ICD)")
     } else {
@@ -89,7 +106,74 @@ test "tensor_gpu lifecycle, batched MLP chain, and DEVICE_LOCAL VRAM staging" {
         # 3) Shape mismatch rejection
         assert(tensor_gpu.matmul_into(gy, gx, gw1) == -1)
 
+        # 4) GPU memory pool reuse, VRAM stats, pool_trim(), and memory pressure limit
+        assert(tensor_gpu.mem_used() > 0 and tensor_gpu.mem_peak() >= tensor_gpu.mem_used())
+        used_before = tensor_gpu.mem_used()
+        hits_before = tensor_gpu.pool_hits()
+        assert(tensor_gpu.release(gy) == 0)
+        assert(tensor_gpu.mem_used() < used_before and tensor_gpu.mem_pooled() > 0)
+        gy2 = tensor_gpu.empty(32, 16)
+        assert(gy2 > 0 and tensor_gpu.pool_hits() == hits_before + 1)
+        assert(tensor_gpu.release(gy2) == 0)
+        trimmed = tensor_gpu.pool_trim()
+        assert(trimmed > 0 and tensor_gpu.mem_pooled() == 0)
+
+        # Hard memory pressure cap: disallow allocation exceeding limit, then restore unlimited
+        cap_now = tensor_gpu.mem_used() + 1024
+        assert(tensor_gpu.set_mem_limit(cap_now) == 0 and tensor_gpu.mem_limit() == cap_now)
+        oom = tensor_gpu.empty(256, 256)
+        assert(oom == 0)
+        assert(tensor_gpu.set_mem_limit(0) == 0)
+        print("PASS tensor_gpu memory pool (hits={tensor_gpu.pool_hits()}, misses={tensor_gpu.pool_misses()}, peak={tensor_gpu.mem_peak()} B)")
+
+        # 5) Fused GEMM epilogue (ReLU & GELU in 1 kernel) + Async VkFence submit/poll/wait
+        assert(tensor_gpu.batch_begin() == 0)
+        assert(tensor_gpu.matmul_gelu_into(gh, gx, gw1) == 0)
+        ev = tensor_gpu.batch_submit_async()
+        assert(ev == 1)
+        # CPU does independent work while GPU runs fused GEMM+GELU
+        cpu_work = 0
+        for wi in 0..1000 { cpu_work = cpu_work + wi }
+        assert(cpu_work == 499500)
+        assert(tensor_gpu.event_wait(ev) == 0)
+        assert(tensor_gpu.event_ready(ev) == 1)
+        h_fused = tensor.empty_f32_2d(32, 48)
+        assert(tensor_gpu.to_cpu_into(h_fused, gh) == 0)
+        assert(_close(h_fused, h_ref, 32 * 48, 1e-3) == 1)
+
+        gr = tensor_gpu.matmul_relu(gx, gw1)
+        assert(gr > 0)
+        r_gpu = tensor.empty_f32_2d(32, 48)
+        assert(tensor_gpu.to_cpu_into(r_gpu, gr) == 0)
+        r_ref = tensor.relu_f32(tensor.matmul_f32(x_cpu, w1_cpu))
+        assert(_close(r_gpu, r_ref, 32 * 48, 1e-3) == 1)
+        assert(tensor_gpu.release(gr) == 0)
+        print("PASS tensor_gpu fused GEMM+ReLU/GELU + async VkFence event")
+
+        # 6) Smart CPU/GPU Auto-Dispatcher (size threshold + VRAM pressure fallback + fused epilogue)
+        # Small 32x48x64 (196,608 FLOPs) < default 16M FLOPs -> stays on CPU
+        assert(tensor_gpu.should_use_gpu_matmul(32, 48, 64) == 0)
+        # Large 256x256x256 (33.5M FLOPs) >= default 16M FLOPs -> picks GPU
+        assert(tensor_gpu.should_use_gpu_matmul(256, 256, 256) == 1)
+        assert(tensor_gpu.should_use_gpu_ewise(1024) == 0)
+        assert(tensor_gpu.should_use_gpu_ewise(131072) == 1)
+
+        # VRAM pressure aware: tight cap forces graceful CPU fallback instead of OOM
+        assert(tensor_gpu.set_mem_limit(tensor_gpu.mem_used() + 512) == 0)
+        assert(tensor_gpu.should_use_gpu_matmul(256, 256, 256) == 0)
+        assert(tensor_gpu.set_mem_limit(0) == 0)
+
+        # Lower threshold and verify pooled GPU auto-dispatch (epilogue=2 GELU) matches CPU ref
+        assert(tensor_gpu.set_gpu_threshold(65536) == 0)
+        h_auto = tensor.empty_f32_2d(32, 48)
+        used_pre = tensor_gpu.try_gpu_matmul_into(h_auto, x_cpu, w1_cpu, 2)
+        assert(used_pre == 1 and tensor_gpu.last_dispatch_device() == 1 and tensor_gpu.gpu_dispatch_count() == 1)
+        assert(_close(h_auto, h_ref, 32 * 48, 1e-3) == 1)
+        assert(tensor_gpu.set_gpu_threshold(0) == 0)
+        print("PASS tensor_gpu smart CPU/GPU auto-dispatcher (dispatches={tensor_gpu.gpu_dispatch_count()})")
+
         assert(tensor_gpu.shutdown() == 0)
+        assert(tensor_gpu.mem_used() == 0 and tensor_gpu.mem_pooled() == 0)
         tensor.ctx_destroy()
     }
 }
