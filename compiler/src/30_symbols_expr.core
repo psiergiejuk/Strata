@@ -1880,6 +1880,7 @@ fn parse_primary() -> i64 {
                     if bc_r >= 0 {
                         g_tok_i += 2
                         emit_bss_const_load(bufs.ro_off[bid] + bc_r * bufs.elem[bid], bufs.elem[bid])
+                        if bufs.is_f64[bid] == 1 { g_expr_is_f64 = 1 }
                         return 0
                     }
                 }
@@ -1888,6 +1889,7 @@ fn parse_primary() -> i64 {
                     g_tok_i += 2
                     emit_load_buf_ptr_rcx(bid)
                     emit_sib_buf_load_reg(brg, bufs.elem[bid])
+                    if bufs.is_f64[bid] == 1 { g_expr_is_f64 = 1 }
                     return 0
                 }
                 parse_expr()
@@ -1896,6 +1898,10 @@ fn parse_primary() -> i64 {
                     emit_bounds_check(bufs.count[bid])
                     emit_load_buf_ptr_rcx(bid)
                     emit_hex("488B04C1")
+                    # `var a: [N]f64`: w RAX leży bit-wzorzec IEEE-754, a nie liczba całkowita.
+                    # Bez tej flagi dalsza arytmetyka robiła `cvtsi2sd` na bitach 1.5
+                    # (= 4609434218613702656) i dawała NaN/śmieci.
+                    if bufs.is_f64[bid] == 1 { g_expr_is_f64 = 1 }
                     return 0
                 }
                 emit_bounds_check(bufs.size[bid])
