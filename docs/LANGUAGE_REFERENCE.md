@@ -469,6 +469,12 @@ Strictly Core 4 only — type-checked in all builds, lowered only under `--test`
 
 - `test "description" { ... }`
 - `gui_test "description" { ... }` (executed with `--tag gui`)
+- `benchmark "description" { ... }` (run by `strata bench <file>` / `stratac --bench`, reports
+  `BENCH <name>: <ns> ns (<iters> iters)`; never emitted into a production binary)
+- `benchmark "description" { ... }` (run by `strata bench <file>` / `stratac --bench`, reports
+  `BENCH <name>: <ns> ns (<iters> iters)`; never emitted into a production binary)
+- `benchmark "description" { ... }` (run by `strata bench <file>` / `stratac --bench`, reports
+  `BENCH <name>: <ns> ns (<iters> iters)`; never emitted into a production binary)
 - `assert(cond)`
 - `with mock orig_fn = fake_fn { ... }` (static compile-time DI override scoped to block)
 - `@tag("std")` / `@skip("reason")` / `@mutate(100)`
@@ -546,6 +552,18 @@ Do **not** expect or generate:
   `[]u8` casts — use `slice_from_raw(p, n)`), `E8026`
 - `scope arena(N) as a { ... }` or `with arena { ... }` (use explicit `a = arena.new(N)`, `scope a { ... }`, `arena.destroy(a)`)
 - Variable try syntax (`m?`) or mixing `Option<T>` and `Result<T, E>` in one function
+- `let` / local `const` bindings inside a function body (`let x: i64 = 1` is `E1001`; use
+  `x = 1` for a frame slot or `var x: i64 = 1` for an explicit declaration)
+- exceptions (`try`/`catch`), `class ... extends ...` inheritance and runtime `eval()`: rejected
+  as non-goals — the parser stops with `E1001`/`E2002`, and `strata core-level` reports `E6900`
+- `let` / local `const` bindings inside a function body (`let x: i64 = 1` is `E1001`; use
+  `x = 1` for a frame slot or `var x: i64 = 1` for an explicit declaration)
+- exceptions (`try`/`catch`), `class ... extends ...` inheritance and runtime `eval()`: rejected
+  as non-goals — the parser stops with `E1001`/`E2002`, and `strata core-level` reports `E6900`
+- `let` / local `const` bindings inside a function body (`let x: i64 = 1` is `E1001`; use
+  `x = 1` for a frame slot or `var x: i64 = 1` for an explicit declaration)
+- exceptions (`try`/`catch`), `class ... extends ...` inheritance and runtime `eval()`: rejected
+  as non-goals — the parser stops with `E1001`/`E2002`, and `strata core-level` reports `E6900`
 
 ---
 
@@ -565,8 +583,8 @@ Do **not** expect or generate:
 
 Structured diagnostics (`compiler/src/31_diag.core`): error codes `E1001` (syntax / unclosed delimiters), `E2001`–`E2006` (symbols, arity, types, imports), and `E2008` (scope nesting), with Levenshtein `"did you mean"` hints and JSON output (`code`, `file`, `line`, `col`, `error`, `snippet`, `hint`). See [TOOLS_REFERENCE.md](TOOLS_REFERENCE.md).
 
-**`strata` subcommands (31 commands + `project` alias):**
-`check`, `verify`, `build`, `run`, `test`, `mutate`, `bench`, `xray`, `ir`, `doc`, `debug`, `new`, `clean`, `fetch`, `sync`, `update`, `add`, `remove`, `list`, `tree`, `cache`, `search`, `pkg`, `features`, `sign`, `verify-sig`, `inspect`, `exec`, `repl`, `log`, `dev`.
+**`strata` subcommands (34 commands incl. `core-level`, `fuzz` and the `project` alias):**
+`check`, `verify`, `build`, `run`, `test`, `mutate`, `bench`, `xray`, `ir`, `doc`, `debug`, `new`, `clean`, `fetch`, `sync`, `update`, `add`, `remove`, `list`, `tree`, `cache`, `search`, `pkg`, `features`, `sign`, `verify-sig`, `inspect`, `exec`, `repl`, `log`, `dev`, `core-level`, `fuzz`, `project`.
 - **Writing through a `[]u8` parameter (since `v0.9.9`):** `d[i] = val` inside a function works when `d` is a
   `[]u8` parameter or local — the store goes through the slice pointer with a runtime bound taken from `len`
   (`-g` turns the bound into a `PANIC: index out of bounds`; without `-g` it is unchecked, like `buf[i]`).

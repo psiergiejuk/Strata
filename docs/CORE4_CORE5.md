@@ -183,6 +183,8 @@ let dsum: i64 = scores.iter().map(|(k, v)| k * 1000 + v).sum();
 
 **STRATA Core 4 / Core 5:**
 ```core
+import std.string
+
 fn load_port(raw: []u8) -> Result[i64, i64] {
     if raw == "" { return Err(1) }
     p = string.parse_i64(raw)

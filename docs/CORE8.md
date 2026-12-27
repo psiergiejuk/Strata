@@ -63,8 +63,9 @@ struct Ctx {
 
 Rules enforced by the compiler:
 
-* **E8022** — a block may not `destroy`/`reset` `ctx.arena`, nor store a pointer derived from it
-  into persistent state.
+* **E8022** *(design — **not implemented**; the table in §14 marks it `phase 4`, the compiler does
+  not check it yet)* — a block may not `destroy`/`reset` `ctx.arena`, nor store a pointer derived
+  from it into persistent state. Write code as if it were enforced, but do not expect a diagnostic.
 * A block **may** allocate from `ctx.arena`; the allocation dies when the caller's scope ends.
   Therefore anything that must outlive the request (batches, caches, counters) lives in the
   block's **own** arena, created in `init` and released in `deinit` (§6). This is the single most

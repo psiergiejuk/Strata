@@ -1,6 +1,6 @@
-# STRATA Tools & Observability Reference (`0.9.0`)
+# STRATA Tools & Observability Reference (`0.9.98`)
 
-Complete reference for all **32** native zero-Python CLI commands (incl. `core-level` + `project` alias), the **Flight Recorder (`std.log` + `strata log`)**, **DevSystem & Process Control Center (`strata dev`)**, **`strata core-level`**, **`strata test`**, **`strata xray` / `ir`**, **`strata verify`**, **`strata fuzz`**, **`strata mutate`**, and **`strata debug`**.
+Complete reference for all **34** native zero-Python CLI commands (incl. `core-level`, `fuzz`, `project` alias; the 8 package commands `sync`/`update`/`add`/`remove`/`list`/`tree`/`cache`/`search` are covered in [PACKAGES.md](PACKAGES.md)), the **Flight Recorder (`std.log` + `strata log`)**, **DevSystem & Process Control Center (`strata dev`)**, **`strata core-level`**, **`strata test`**, **`strata xray` / `ir`**, **`strata verify`**, **`strata fuzz`**, **`strata mutate`**, and **`strata debug`**.
 
 Every command runs natively via `build/strata` (behind `./strata`), its **11 companion core binaries** (incl. `strata-core-level`, `strata-c67`, `strata-repl`), and **2 standalone editor/agent adapters** (`strata-lsp`, `strata-mcp`) — **14 zero-Python binaries** built by `make bootstrap`. Run `./strata features` for machine-readable capabilities. Runnable `Core 6/7` class-syntax demos live in `examples/c67/`.
 
@@ -29,7 +29,7 @@ strata test [file|dir|--all] [--coverage|--cov] [--mutate] [--full] \
 
 | Flag | Behavior |
 | --- | --- |
-| `file` / `dir` / `--all` | Run one `.core` file, a directory tree, or the entire workspace (`91` files / `244` tests passed, `3` skipped in `0.9.0` baseline) |
+| `file` / `dir` / `--all` | Run one `.core` file, a directory tree, or the entire workspace (`111` files / `394` tests passed, `3` skipped on `0.9.98`) |
 | `--coverage` / `--cov` | Line & branch coverage with deduplicated union across `--all` (reports `0/0 lines (n/a)` / `null` for files with no functions) |
 | `--mutate` | Runs mutation testing via `build/strata-mutate` (honoring `@mutate(N)` annotations) |
 | `--full` | Shorthand for `--coverage --mutate` |
@@ -181,10 +181,18 @@ Generates and runs a coverage-guided fuzz harness calling `<name>` (`--fn` is **
 
 ### `strata sign` / `strata verify-sig`
 ```bash
-strata sign <binary> [key]
-strata verify-sig <binary> [key]
+strata sign <binary> [key] [--key <key>] [--json]
+strata verify-sig <binary> [key] [--key <key>] [--json]
 ```
-Computes/verifies symmetric **HMAC-SHA256** (RFC 4231) detached signatures for trusted CI pipelines sharing a secret key (not asymmetric Ed25519 signing).
+Computes/verifies symmetric **HMAC-SHA256** (RFC 4231) detached signatures (`<binary>.sig`) for trusted CI pipelines sharing a secret key (not asymmetric Ed25519 signing — see `strata pkg keygen` and [PACKAGES.md](PACKAGES.md) for Ed25519 registry signatures).
+
+| Form | Behavior |
+| --- | --- |
+| `<binary>` only | signs/verifies with the **built-in default key** (`strata-default-signing-key`, a constant in `tools/strata_cli.core`) — integrity check against accidental modification only |
+| `<binary> <key>` or `<binary> --key <key>` | both forms are equivalent and select a real secret; before `v0.9.99` the positional key was swallowed and `strata sign app.bin secret` failed with `cannot open binary` |
+| `--json` | one JSON object on stdout (`{"ok":true,"command":"sign",...}`), errors as `{"ok":false,...,"error":"..."}` |
+
+Signing proves **integrity** (the file is unchanged), not **authenticity** unless you pass your own `--key`; anyone with the repository knows the default key.
 
 ### `strata inspect` / `strata exec`
 ```bash
@@ -273,7 +281,7 @@ strata core-level [--explain-core] [--check-imports] [--max-core=0..7] [--no-tom
 build/strata-lsp [--stdio] [path/to/strata]
 ```
 - `serverInfo`: `{"name":"strata-lsp","version":"0.9.0"}`; `tools/strata_lsp.core` + `strata_lsp_io.core`, `strata_lsp_sym.core`, `strata_lsp_ws.core` (256 KiB streaming output, 8-slot open-document cache).
-- **14 LSP capabilities:** `textDocumentSync` (`openClose`, full sync, `save` + `didClose` clear), `publishDiagnostics` (token range, `code`, `(hint: ...)`, **plus live `source: "strata-core-level"` diagnostics for `E6000`–`E6010` / `E6900`**), `codeAction` (one-click `"Replace with '...'"` quick fixes), `hover` (local + 64 `std.*` `///` docs + `@attrs` + built-ins), `completion` (`.` and `@` triggers), `signatureHelp` (`(`, `,`), `definition` (local, `std/*.core`, `import`), `references`, `workspace/symbol`, `documentSymbol`, `documentHighlight`, `rename` (`prepareProvider`), `formatting`, `foldingRange`, `semanticTokens/full` (14 token types).
+- **14 LSP capabilities:** `textDocumentSync` (`openClose`, full sync, `save` + `didClose` clear), `publishDiagnostics` (token range, `code`, `(hint: ...)`, **plus live `source: "strata-core-level"` diagnostics for `E6000`–`E6010` / `E6900`**), `codeAction` (one-click `"Replace with '...'"` quick fixes), `hover` (local + 67 `std.*` `///` docs + `@attrs` + built-ins), `completion` (`.` and `@` triggers), `signatureHelp` (`(`, `,`), `definition` (local, `std/*.core`, `import`), `references`, `workspace/symbol`, `documentSymbol`, `documentHighlight`, `rename` (`prepareProvider`), `formatting`, `foldingRange`, `semanticTokens/full` (14 token types).
 - **Editor plugins:** full zero-dependency **VSCode extension** ([`editors/vscode/`](../editors/vscode/), `build_vsix.sh` → `.vsix`, Test Explorer, CodeLens, 19 commands, tasks, 27 snippets) and **Vim 8/9 + Neovim 0.9–0.11 plugin** ([`editors/vim/`](../editors/vim/), native Lua LSP, `vim-lsp`/`yegappan/lsp`/`ALE` bridges, `:compiler strata`, indent, folding, 20 snippets). See [`editors/README.md`](../editors/README.md).
 
 ### `build/strata-mcp` (Model Context Protocol, `2024-11-05`)

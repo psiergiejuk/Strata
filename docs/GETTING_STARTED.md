@@ -28,7 +28,7 @@ cd Strata
 # 3-stage self-hosted fixed-point build (seed -> stratac0 -> stratac1 -> stratac.tmp, bit-exact cmp)
 make bootstrap
 
-# Verify all 39 zero-Python native test groups + Golden Rules (9/9)
+# Verify all 41 zero-Python native test groups + Golden Rules (9/9)
 ./scripts/test.sh
 ```
 
@@ -183,7 +183,7 @@ Run tests, coverage, mutation analysis, and workspace-wide checks:
 ./strata test my_app.core
 ./strata test --coverage --json my_app.core
 ./strata test --full my_app.core              # coverage + branches + @mutate
-./strata test --all --coverage                # full workspace (99 files, 265/265 passed, 3 skipped)
+./strata test --all --coverage                # full workspace (111 files, 394/394 passed, 3 skipped)
 ./strata core-level --check-imports -I . my_app.core
 ./strata test --tag gui tests/std/test_gfx.core
 ./strata test --exclude-tag integration --filter boundary tests/mutation_smoke.core
@@ -284,7 +284,7 @@ Enable optional GPU compute (links `libvulkan.so.1`; default builds stay 100% st
 
 - Walk through hands-on examples in [TUTORIAL.md](TUTORIAL.md)
 - Look up exact syntax, types, and limits in [LANGUAGE_REFERENCE.md](LANGUAGE_REFERENCE.md)
-- Browse all 64 modules in [STDLIB_REFERENCE.md](STDLIB_REFERENCE.md)
+- Browse all 67 modules in [STDLIB_REFERENCE.md](STDLIB_REFERENCE.md)
 - Check Core 0–7 strict onion rules and `strata core-level` in [CORE_LEVELS.md](CORE_LEVELS.md)
 - Look up every CLI tool (`test`, `log`, `dev`, `xray`, `ir`, `verify`, `fuzz`, `mutate`, `debug`) in [TOOLS_REFERENCE.md](TOOLS_REFERENCE.md)
 - Check target & feature support in [COMPATIBILITY.md](COMPATIBILITY.md)

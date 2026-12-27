@@ -1,5 +1,11 @@
 # Changelog
 
+> **Numbering note (2026-12-26):** the project moved from `v0.9.33` (last entry written for that number) to
+> **`0.9.98`** without publishing intermediate versions — git tags jump from `v0.9.19` straight to `v0.9.98`
+> and `v0.9.34`–`v0.9.97` never existed. The entry below was written **backwards** from the five commits
+> between the `v0.9.19` tag and `v0.9.98` (`git log v0.9.19..v0.9.98`); per-version prose for the skipped
+> numbers does not exist and will not be invented here.
+
 ## v0.9.99 (nieopublikowane) — brak cichej akceptacji, diagnostyka pierwszego kontaktu, uczciwy `hardened`
 
 ### 1. Nieznane adnotacje są odrzucane (`E1006`)
@@ -45,6 +51,50 @@ Teraz wypisuje ostrzeżenie z obiema wersjami i wskazuje `make bootstrap`. `inst
 komunikat `assert`, per-command help, `seccomp=true` w `hardened`). Do repo wchodzi `SECURITY.md`
 z polityką zgłaszania i jawnym modelem zagrożeń (run bez sandboxa, integralność vs autentyczność
 SUEF, HMAC vs Ed25519, `binfmt_misc`, rejestr, `--protect`).
+
+### 7. Dokumentacja mówi to, co robi kod (audyt `*.md`, 29 plików)
+
+Audyt wszystkich plików `.md` (`/home/user/analiza/STRATA-DOKUMENTACJA-REVIEW.md`) wykazał, że dokumentacja
+nie kłamie o architekturze, ale **wszystkie liczby i wersje były nieaktualne**. Poprawione w tym patchu:
+
+- **Liczby zgodne z `features`/drzewem:** 32 → **34** komend (`AGENTS.md`, `TOOLS_REFERENCE.md`,
+  `ARCHITECTURE.md`, `LANGUAGE_REFERENCE.md`), 16/18 → **21** plików `compiler/src/`, 61/64 → **67** modułów,
+  9/10/12 → **12 core + 2 adapters = 14** binarek, `99 files, 265/265` → **`111` files, `394/394`, 3 skipped**,
+  39 → **41** grup testowych, tabela linii kompilatora i 57 nagłówków `### std.X (N L)` przeliczona
+  z drzewa.
+- **Kody błędów:** `E1001`–`E4001` → realny zakres **`E1001`–`E9004`** (E4001 nie istnieje); `E8022` w
+  `CORE8.md` oznaczone jako **design/phase 4, nieegzekwowane**.
+- **`strata sign` / `verify-sig`:** klucz pozycyjny naprawiony (był połykany — `strata sign app.bin secret`
+  kończyło się `cannot open binary`), `--key` udokumentowany, jawnie opisany wbudowany klucz domyślny.
+- **`strata build --json` + `E9003`:** udokumentowana realna luka (stderr zamiast ciszy, generyczny kod
+  `E1001`) zamiast nieprawdziwego „stderr 0 B".
+- **Nowy strażnik `scripts/docs_doctor.sh`** (grupa `[41/41]`): liczby w dokumentacji muszą zgadzać się z
+  `./strata features`, tabela plików kompilatora z `wc -l`, kody `E*` musiały istnieć w kodzie, każdy blok
+  ```` ```strata ```` / ```` ```core ```` z `exit(` (19 sztuk) musi się kompilować, wersja edytora musi równać się wersji projektu.
+- `CHANGELOG.md`: wpis `v0.9.98` odtworzony z `git log` (numery `0.9.34`–`0.9.97` nigdy nie istniały).
+
+## v0.9.98 — 2026-12-26 — pre-1.0 hardening (entry reconstructed from `git log`)
+
+### Compiler & language
+- `compiler/src/05_limits.core`: hard limits (`fns`, `tok`, …) are checked **before every write** instead of
+  corrupting neighbouring static tables (measured on a 22-module / 12 417-line program that broke both).
+- `compiler/src/32_decls.core`, `36_loop_opt.core`, `37_inline_tco.core`: declaration, loop-addressing and
+  leaf-inlining / direct-TCO fixes (`74da2a7`) on top of the Core 4/5 ergonomics line.
+- Structured diagnostics stay `E1001`, `E2001`–`E2006`, `E2008`, `E2009`; machine mode (`--json`) writes only
+  JSON on stdout and nothing on stderr.
+
+### Core 6/7 and packages
+- Pure-STRATA **Ed25519** registry signing in `std.crypto` + `strata pkg keygen` (`ed25519-priv:` /
+  `ed25519-pub:`, canonical `S < L` check, HMAC downgrade rejected); `strata_c67` gained `E7099` overflow and
+  weak-ABA coverage plus transparent CLI/`universal-x86_64` lowering.
+
+### Toolchain, docs, benchmarks
+- `chore(bin)`: 9 verified release binaries promoted into `bin/` (still reporting `0.9.0` — the frozen seed).
+- `docs`: synced to `0.9.19` + **67** `std.*` modules (`std.env`, `std.text_input`), `111` files / `392` tests.
+- `1ec720a`: full audit hardening across `strata_cli`, `core-level`, `debug`/`debug_ptrace`, `dev`, `lsp`
+  (`_ws` streaming), `mcp`, `mutate`, `pkg`, `repl` (ARC TOCTOU, SoA `i64`, fetch/pkg SHA-256 parity,
+  syscalls, UUIDv7, XML/Vulkan/Wayland).
+
 
 ## v0.9.33 (nieopublikowane) — casty `as`, twarde aborty w JSON, preflight seeda
 

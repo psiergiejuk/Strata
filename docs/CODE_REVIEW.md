@@ -2,6 +2,10 @@
 
 Snapshot reviewed: `origin/main` **`a240979`** (`2026-12-23`), with P0/P1 fixes applied across bootstrap CI, Android Vulkan, `std.spirv`, `std.particles`, `examples/strata_hop.core`, and documentation (`58` `std/*.core` modules, `56` `tests/std/test_*.core` suites).
 
+> **This is a historical snapshot, not the current state.** It is kept as the record of that review; the tree has moved well past it. On `0.9.98` the counts are **67** `std/*.core` modules and **111** `tests/std/test_*.core` + `tests/test_*.sh` files (**394** tests, 3 skipped), the CLI has **34** commands, and `compiler/src/` holds **21** files. For the live numbers always run `./strata features` and
+> `./strata test --all`; `scripts/docs_doctor.sh` (run as `scripts/test.sh` group `[41/41]`) fails the
+> build when a document disagrees with them.
+
 ---
 
 ## 1. Bugs Found & Fixed in This Review

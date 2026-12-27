@@ -34,7 +34,7 @@ fn bench_gemm_cmp(m: i64, n: i64, k: i64, reps: i64, gpu_ok: i64) -> i64 {
         pa = tensor.data_ptr(a)
         pb = tensor.data_ptr(b)
         pc = tensor.data_ptr(c_gpu)
-        # Warmup + measure GPU Vulkan SPIR-V 16x16 tiled GEMM
+        # Warmup + measure GPU Vulkan SPIR-V 64x64 register-tiled GEMM (copy per call)
         _z = vulkan.matmul_f32(pa, pb, pc, m, n, k)
         g0 = time.monotonic_ns()
         for r in 0..reps {
@@ -43,7 +43,27 @@ fn bench_gemm_cmp(m: i64, n: i64, k: i64, reps: i64, gpu_ok: i64) -> i64 {
         g1 = time.monotonic_ns()
         gpu_us = (g1 - g0) / 1000
         gpu_gf = flops / f64(g1 - g0)
-        print("GEMM f32 {m}x{n}x{k} x{reps}: CPU(2T)={cpu_us} us ({i64(cpu_gf * 100.0)}/100 GFLOP/s) | GPU(Vulkan)={gpu_us} us ({i64(gpu_gf * 100.0)}/100 GFLOP/s)")
+
+        # Warmup + measure GPU-resident batched GEMM (zero per-call host copy/fence)
+        hA = vulkan.buf_alloc(m * k * 4)
+        hB = vulkan.buf_alloc(k * n * 4)
+        hC = vulkan.buf_alloc(m * n * 4)
+        _z = vulkan.buf_upload(hA, pa, m * k * 4)
+        _z = vulkan.buf_upload(hB, pb, k * n * 4)
+        _z = vulkan.matmul_buf(hA, hB, hC, m, n, k)
+        b0 = time.monotonic_ns()
+        _z = vulkan.batch_begin()
+        for r in 0..reps {
+            _z = vulkan.matmul_buf(hA, hB, hC, m, n, k)
+        }
+        _z = vulkan.batch_submit()
+        b1 = time.monotonic_ns()
+        _z = vulkan.buf_free(hA)
+        _z = vulkan.buf_free(hB)
+        _z = vulkan.buf_free(hC)
+        bat_us = (b1 - b0) / 1000
+        bat_gf = flops / f64(b1 - b0)
+        print("GEMM f32 {m}x{n}x{k} x{reps}: CPU(2T)={cpu_us} us ({i64(cpu_gf * 100.0)}/100 GFLOP/s) | GPU(copy)={gpu_us} us ({i64(gpu_gf * 100.0)}/100 GFLOP/s) | GPU(batched)={bat_us} us ({i64(bat_gf * 100.0)}/100 GFLOP/s)")
     } else {
         print("GEMM f32 {m}x{n}x{k} x{reps}: CPU(2T)={cpu_us} us ({i64(cpu_gf * 100.0)}/100 GFLOP/s) | GPU=unavailable")
     }
@@ -94,8 +114,34 @@ fn bench_ewise_cmp(n: i64, reps: i64, gpu_ok: i64) -> i64 {
         for r in 0..reps { _z = vulkan.gelu_f32(pa, pc, n) }
         g3 = time.monotonic_ns()
         gpu_gelu_us = (g3 - g2) / 1000
-        print("ADD  f32 n={n} x{reps}: CPU={cpu_add_us} us | GPU(Vulkan)={gpu_add_us} us")
-        print("GELU f32 n={n} x{reps}: CPU={cpu_gelu_us} us | GPU(Vulkan)={gpu_gelu_us} us")
+
+        # GPU-resident batched ADD & GELU (zero per-call copy/fence)
+        hA = vulkan.buf_alloc(n * 4)
+        hB = vulkan.buf_alloc(n * 4)
+        hC = vulkan.buf_alloc(n * 4)
+        _z = vulkan.buf_upload(hA, pa, n * 4)
+        _z = vulkan.buf_upload(hB, pb, n * 4)
+        _z = vulkan.add_buf(hA, hB, hC, n)
+        ba0 = time.monotonic_ns()
+        _z = vulkan.batch_begin()
+        for r in 0..reps { _z = vulkan.add_buf(hA, hB, hC, n) }
+        _z = vulkan.batch_submit()
+        ba1 = time.monotonic_ns()
+        bat_add_us = (ba1 - ba0) / 1000
+
+        _z = vulkan.gelu_buf(hA, hC, n)
+        bg0 = time.monotonic_ns()
+        _z = vulkan.batch_begin()
+        for r in 0..reps { _z = vulkan.gelu_buf(hA, hC, n) }
+        _z = vulkan.batch_submit()
+        bg1 = time.monotonic_ns()
+        bat_gelu_us = (bg1 - bg0) / 1000
+        _z = vulkan.buf_free(hA)
+        _z = vulkan.buf_free(hB)
+        _z = vulkan.buf_free(hC)
+
+        print("ADD  f32 n={n} x{reps}: CPU={cpu_add_us} us | GPU(copy)={gpu_add_us} us | GPU(batched)={bat_add_us} us")
+        print("GELU f32 n={n} x{reps}: CPU={cpu_gelu_us} us | GPU(copy)={gpu_gelu_us} us | GPU(batched)={bat_gelu_us} us")
     } else {
         print("ADD  f32 n={n} x{reps}: CPU={cpu_add_us} us | GPU=unavailable")
         print("GELU f32 n={n} x{reps}: CPU={cpu_gelu_us} us | GPU=unavailable")

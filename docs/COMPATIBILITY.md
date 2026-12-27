@@ -92,7 +92,7 @@ consumers could not read — and, with `--json`, with **nothing at all on stdout
 | --- | --- | --- | --- | --- |
 | `E9001` | `linux-arm64`: construct outside the experimental subset | `2` | `error: linux-arm64: unsupported statement [E9001]` + hint | JSON object, stderr **0 B** |
 | `E9002` | `esp32-c3` (RV32): undefined identifier in a bare-metal program | `2` | `error: stratac --rv32: … [E9002]` + hint | JSON object, stderr **0 B** |
-| `E9003` | `windows-x86_64`: Linux-syscall-only builtin (`file_*`, `sleep_ms`, `time.*`) | `2` | `error: <fn> is not implemented on this target [E9003]` | JSON object, stderr **0 B** |
+| `E9003` | `windows-x86_64`: Linux-syscall-only builtin (`file_*`, `sleep_ms`, `time.*`) | `2` | `error: <fn> is not implemented on this target [E9003]` | `stratac --json`: JSON object, stderr **0 B**. **Known gap in the `strata build --json` wrapper:** the rejection happens at *emission* time, so the CLI forwards `stratac`'s human diagnostic on stderr (`~212 B`) and reports the generic `"code":"E1001"` — tracked in [ROADMAP.md](ROADMAP.md) |
 | `E9004` | compiler table full (`lim_need`, e.g. `relocs`, `bufs`, `gvars`, `rodata`) | `1` | ``error: compiler limit: table `X` is full (N/M entries in one compilation) [E9004]`` | JSON object, stderr **0 B** |
 
 `E9004` keeps the historical phrase ``table `X` is full`` so existing log greps keep working; the
@@ -197,11 +197,11 @@ All commands run natively via `build/strata` with zero Python:
 | Format / Contract | Version | Guaranteed Invariants |
 | --- | --- | --- |
 | Core 2 ABI & execution | `v1.1` (frozen) | `(rax, rdx)` fat returns, unconditional W^X, effect contracts ([CORE2_CONTRACT.md](CORE2_CONTRACT.md)) |
-| CLI JSON protocol | `schema_version: "1.0"` | Unified JSON across CLI commands with stable error codes (`E1001`–`E4001`) |
+| CLI JSON protocol | `schema_version: "1.0"` | Unified JSON across CLI commands with stable error codes (`E1001`–`E9004`) |
 | Universal binary | `SUEF v1` | PE32+ outer header with `STRATA\x01\x00` at `0x40`, SHA-256 slice table |
 | Package archive / lockfile | `STRSPKG\x01` / `strata.lock` `2.0` | Deterministic packing, traversal protection, SemVer 2.0.0, optional HMAC-SHA256 index `.sig` |
-| Golden Rules gate | `scripts/check_golden.sh` G1–G9 | Zero Python, zero `libc`/W^X (14 binaries incl. `strata-core-level`, `strata-c67`, `strata-repl`), `features` sync (64 modules, `0 E6010`), no `malloc`/`free`/`extern "C"` in `std/`, size ratchets, shared helpers, budgets (`stratac<=656K`, zapas >= 16K), doc link integrity |
-| IDE / Agent adapters | `strata-lsp` `0.9.0` / `strata-mcp` `0.9.0` | JSON-RPC 2.0 LSP (diagnostics + hints + live `strata-core-level` `E6000`–`E6010`/`E6900`, `documentSymbol`, `hover`) and MCP `2024-11-05` (`strata_features`/`check`/`xray`/`test`, opt-in `strata_build`) |
+| Golden Rules gate | `scripts/check_golden.sh` G1–G9 | Zero Python, zero `libc`/W^X (14 binaries incl. `strata-core-level`, `strata-c67`, `strata-repl`), `features` sync (67 modules, `0 E6010`), no `malloc`/`free`/`extern "C"` in `std/`, size ratchets, shared helpers, budgets (`stratac<=656K`, zapas >= 16K), doc link integrity |
+| IDE / Agent adapters | `strata-lsp` `0.9.98` / `strata-mcp` `0.9.98` | JSON-RPC 2.0 LSP (diagnostics + hints + live `strata-core-level` `E6000`–`E6010`/`E6900`, `documentSymbol`, `hover`) and MCP `2024-11-05` (`strata_features`/`check`/`xray`/`test`, opt-in `strata_build`) |
 
 ---
 

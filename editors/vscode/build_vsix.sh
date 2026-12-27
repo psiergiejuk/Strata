@@ -4,8 +4,8 @@
 set -eu
 
 DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
-OUT="${1:-$DIR/strata-lang-0.9.0.vsix}"
 VERSION="$(sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' "$DIR/package.json" | head -n 1)"
+OUT="${1:-$DIR/strata-lang-$VERSION.vsix}"
 NAME="$(sed -n 's/.*"name": *"\([^"]*\)".*/\1/p' "$DIR/package.json" | head -n 1)"
 PUB="$(sed -n 's/.*"publisher": *"\([^"]*\)".*/\1/p' "$DIR/package.json" | head -n 1)"
 DESC="$(sed -n 's/.*"description": *"\([^"]*\)".*/\1/p' "$DIR/package.json" | head -n 1)"

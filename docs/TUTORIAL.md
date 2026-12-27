@@ -47,7 +47,7 @@ x = 10
 x += 5
 x *= 2
 mask = (0x1234 >> 8) & 0xFF
-pi: f64 = 3.14159
+var var var pi: f64 = 3.14159
 
 print(x)
 print(mask)
@@ -497,7 +497,7 @@ debug = false
 min_mutate_score = 100
 ```
 
-Every CLI command (`check`, `build`, `test`, `verify`, `mutate`, `bench`, `xray`, `inspect`, `sign`, `verify-sig`, `clean`) supports `--json` and emits the unified **STRATA JSON Protocol** (`schema_version: "1.0"`, `ok`, `command`, and stable error codes `E1001`–`E4001`).
+Every CLI command (`check`, `build`, `test`, `verify`, `mutate`, `bench`, `xray`, `inspect`, `sign`, `verify-sig`, `clean`) supports `--json` and emits the unified **STRATA JSON Protocol** (`schema_version: "1.0"`, `ok`, `command`, and stable error codes `E1001`–`E9004`).
 
 ---
 
@@ -727,7 +727,7 @@ STRATA keeps zero GC, zero hidden allocations, and an unchanged Core 0–2 ancho
 - **Static table initializers:** `table k[4] = [0x428a2f98, -7, 0, 123456]` creates a 1-column `v: i64` SoA table (accessed as `k.v[i]`); supports multi-line lists, optional trailing comma, hex/negative integers, and preserves values in imported modules and `strata test`.
 - **Hardware-friendly control flow (`guard` / `when`):** `guard cond else { return -1 }` (early-exit desugar) and `when { cond => expr, ..., else => expr }` (multi-branch expression, 0 B overhead in Core 0–2).
 - **Zero-libc stdlib batteries:** `std.sys` (Linux x86-64 `core1` syscalls), `std.sync` (`Mutex`, `Once`, `WaitGroup`, `RwLock`, `Semaphore`, `Condvar`, `Barrier`), `std.channel` (bounded MPMC ring buffer), `std.fs`, `std.io` (`BufReader`/`BufWriter`), `std.codec` (endian/hex/Base64/UTF-8), `std.log` (thread-safe JSONL/text/syslog Flight Recorder + shared `*.ring` + `strata log tail`), `std.toml`, `std.json_scan`, and `std.sha256` — 0 B overhead when unused.
-- **Zero-Python native toolchain (`build/` + `make bootstrap` — 9 core binaries + 2 adapters):** `strata` (`./strata` launcher), `stratac` (self-hosted compiler with diamond-import deduplication, W^X `--protect`, `--icon`, and `--log-*` build flags), `strata-pkg` (`.spkg` package manager), `strata-exec`, `strata-pack`, `strata-doc`, `strata-mutate`, `strata-fetch`, and `strata-debug`, plus editor/agent adapters **`strata-lsp`** and **`strata-mcp`** (shared `tools/strata_common.core` & `std/sha256.core`). Official frozen seed binaries live in `bin/` (no Python runtime required).
+- **Zero-Python native toolchain (`build/` + `make bootstrap` — 12 core binaries + 2 adapters = 14 binaries):** `strata` (`./strata` launcher), `stratac` (self-hosted compiler with diamond-import deduplication, W^X `--protect`, `--icon`, and `--log-*` build flags), `strata-core-level` (Core 0–7 enforcer), `strata-c67` (Core 6/7 lowering), `strata-repl` (REPL v4), `strata-pkg` (`.spkg` package manager), `strata-exec`, `strata-pack`, `strata-doc`, `strata-mutate`, `strata-fetch`, and `strata-debug`, plus editor/agent adapters **`strata-lsp`** and **`strata-mcp`** (shared `tools/strata_common.core` & `std/sha256.core`). Official frozen seed binaries live in `bin/` (no Python runtime required).
 
 ```strata
 import std.sys

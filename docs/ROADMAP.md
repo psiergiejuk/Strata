@@ -62,7 +62,7 @@ Before adding any new feature to STRATA, ask:
   - [x] `tools/strata_exec.core` (pure-STRATA SUEF v1 loader `memfd_create`+`execveat` & JSON `--inspect`, **50.6× faster** than Python, FIPS 180-4 SHA-256)
   - [x] `tools/strata_pack.core` (pure-STRATA streaming SUEF v1 packer byte-identical to Python + RFC 4231 HMAC-SHA256 `sign`/`verify-sig`)
   - [x] `compiler/src/*.core` (`build/stratac_all.core`): `core1 fn`, W^X Windows PE32+ (`--target windows-x86_64`), SHM IPC + OS threads + time intrinsics, `enum`, zero-cost `Result<T, E>` + `?`, and `--json` (compiles itself bit-for-bit, all `tools/*.core`, and `examples/ipc_demo.core` with zero Python)
-- [x] **Unified STRATA JSON Protocol (`schema_version: "1.0"`, `ok`, stable error codes `E1001`–`E4001`)** across all CLI commands (`check`, `build`, `test`, `verify`, `mutate`, `bench`, `xray`, `inspect`, `sign`, `verify-sig`) + `defer` inside `test "..."` blocks
+- [x] **Unified STRATA JSON Protocol (`schema_version: "1.0"`, `ok`, stable error codes `E1001`–`E9004`)** across all CLI commands (`check`, `build`, `test`, `verify`, `mutate`, `bench`, `xray`, `inspect`, `sign`, `verify-sig`) + `defer` inside `test "..."` blocks
 - [x] **First-Class Language-Level Mutation Testing**:
   - [x] `@mutate` / `@mutate(N)` function contracts enforced automatically during `strata test` + whole-file `strata mutate [--json]` (0 bytes in production)
 - [x] Standard library expansion:
@@ -109,11 +109,18 @@ Before adding any new feature to STRATA, ask:
 - [ ] Hardware security hardening: Intel CET (`endbr64` landing pads) alongside unconditional W^X / `NX_COMPAT`
 - [ ] STRATA Shield v2: `@protect("vm")` Core 2 bytecode micro-VM for selected commercial functions (100% W^X)
 - [ ] Quality Engine v2: `property "..."` (deterministic PRNG + shrinking) and `fuzz "..."`
-- [ ] Thin MCP Server & LSP wrapping `strata check --json`, `strata features`, and `strata xray`
+- [x] Thin MCP Server & LSP wrapping `strata check --json`, `strata features`, and `strata xray`
+  (shipped: `build/strata-mcp`, `build/strata-lsp` — 14 LSP capabilities, see
+  [TOOLS_REFERENCE.md](TOOLS_REFERENCE.md) §9)
 - [x] Full self-hosted bootstrap: Stage 0 Python archived to git tag `legacy-python-stage0`, official **12 core + 2 adapter = 14-binary** zero-Python toolchain (`make bootstrap` / `make promote`; G2 verifies all 14)
 - [x] Strict-onion `Core 0..7` classifier & enforcer (`docs/CORE_LEVELS.md`, `fbdc4cb`): modular `build/strata-core-level` (`_patterns`, `_rules`), `strata core-level` CLI (`32` commands), live `strata-lsp` diagnostics (`E6000`–`E6010`/`E6900`), `make test-core-levels` CI gate (`287` assertions, `96/100` mutants, `20/20` meta-mutants), `43` runnable examples + 6-layer `onion_app`, `std.arena.alloc_local`, `core1 fn +=`, `61/61 std/*.core` clean under `--check-imports`, ABA-safe tagged freelist (`arc_alloc`/`arc_release`) & `sso_hash_full` in `exp/core67/`
 - [x] Standalone `Core 7 → Core 6 → Core 5` lowering pass (`tools/strata_c67.core` + `strata_c67_scan.core` + `strata_c67_rt.core` → `build/strata-c67`, `make test-c67` `11/11`, transparent CLI auto-lowering via `tools/strata_cli_c67.core`): lowers `class`, `value class`, `soa class`, `interface` (with `E6702`), LIFO `with` RAII, `??`, `@shared` lazy auto-ARC + explicit-pool slab ARC, `weak`, `borrow`, `@no_rc` (`E7001`), and `fused` zero-alloc pipelines to strict `Core 5` without exceeding G7 `stratac <= 656K`
 - [x] Native ELF64 `-g` `.symtab` + DWARF v4 `.debug_line` + Linux `ptrace` debugger (`tools/strata_debug_ptrace.core`, Core 6/7 `--linemap`, automatic crash reports) & `std.log` file rotation/tags (`open_file`, `strata log stats/clear/tail --tag --level --grep`)
 - [ ] Direct in-`compiler/src/` `Core 6/7` lowering + open `.rodata` `vtable` + automatic method/RC inlining + CoW/SSO sugar (requires raising G7 beyond `stratac <= 656K`)
 - [x] Pure-STRATA `.spkg` package manager & Alwaysdata-ready static registry (`docs/PACKAGES.md`): `std.spkg`, `strata-pkg`, SemVer 2.0.0 ranges, BFS transitive deps with cycle/conflict checks, HMAC-SHA256 `index.json.sig`, `sync`/`update`/`add`/`remove`/`list`/`tree`/`cache`/`search`/`pkg`
-- [ ] Package Manager v2: Ed25519 asymmetric registry signing, `.spkg` payload compression, Windows backend, `strata pkg publish` (`scp`/`rsync`), consolidation of `tools/strata_fetch.core` into `tools/strata_pkg.core`
+- [x] Package Manager v2: **Ed25519 asymmetric registry signing** (shipped: `strata pkg keygen`,
+  `ed25519-priv:`/`ed25519-pub:` signatures computed in pure `std.crypto`, downgrade to HMAC rejected —
+  see [PACKAGES.md](PACKAGES.md))
+- [ ] Package Manager v2, remaining: `.spkg` payload compression, Windows backend,
+  `strata pkg publish` (`scp`/`rsync`), consolidation of `tools/strata_fetch.core` into
+  `tools/strata_pkg.core`
