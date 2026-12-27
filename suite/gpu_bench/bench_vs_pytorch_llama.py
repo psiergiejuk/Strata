@@ -205,7 +205,11 @@ def run_llama(build_llama: bool):
         "-DLLAMA_BUILD_TESTS=OFF", "-DLLAMA_BUILD_EXAMPLES=OFF", "-DBUILD_SHARED_LIBS=OFF",
     ]
     if has_nvcc:
-        cmake_args.append("-DGGML_CUDA=ON")
+        cmake_args += [
+            "-DGGML_CUDA=ON",
+            "-DCMAKE_LIBRARY_PATH=/usr/local/cuda/lib64/stubs",
+            "-DCUDA_CUDA_LIBRARY=/usr/local/cuda/lib64/stubs/libcuda.so",
+        ]
     subprocess.run(cmake_args, check=True)
     subprocess.run(["cmake", "--build", bdir, "--target", "ggml", "-j"], check=True)
 

@@ -118,12 +118,21 @@ fn _ptx_app(pos: i64, s: []u8) -> i64 {
     return pos + n
 }
 
-/// Emits PTX 6.5 compute module (sm_60+: Pascal/Turing T4/Ampere/Ada/Hopper).
+/// Emits PTX compute module (defaults to PTX 7.0 / sm_75 for CUDA 11/12/13 Turing+ T4/A100/L4/H100;
+/// drops to PTX 6.5 / sm_60 or sm_70 automatically if running on Pascal/Volta).
 /// Contains: strata_ewise_f32 (0..6), strata_matmul_f32 (16x16 tiled + ep 0/1/2),
 /// and strata_rowop_f32 (64-thread WG coalesced: bias/softmax/causal/ln/tr/relu_b/sgd).
 fn emit_ptx_module() -> i64 {
     p = 0
-    p = _ptx_app(p, ".version 6.5\n.target sm_60\n.address_size 64\n")
+    maj = _ld(_sp(), 88)
+    min = _ld(_sp(), 96)
+    if maj == 6 {
+        p = _ptx_app(p, ".version 6.5\n.target sm_60\n.address_size 64\n")
+    } else if maj == 7 and min == 0 {
+        p = _ptx_app(p, ".version 6.5\n.target sm_70\n.address_size 64\n")
+    } else {
+        p = _ptx_app(p, ".version 7.0\n.target sm_75\n.address_size 64\n")
+    }
     # --- Kernel 1: strata_ewise_f32(A, B, C, n, op, alpha) ---
     p = _ptx_app(p, ".visible .entry strata_ewise_f32(\n")
     p = _ptx_app(p, " .param .u64 pA, .param .u64 pB, .param .u64 pC,\n")
@@ -291,6 +300,15 @@ fn available() -> i64 { return _ld(_sp(), 0) }
 fn sm_count() -> i64 { if available() == 0 { return 0 }; return _ld(_sp(), 80) }
 fn cc_major() -> i64 { if available() == 0 { return 0 }; return _ld(_sp(), 88) }
 fn cc_minor() -> i64 { if available() == 0 { return 0 }; return _ld(_sp(), 96) }
+fn last_stage() -> i64 { return _ld(_sp(), 112) }
+fn last_err() -> i64 { return _ld(_sp(), 120) }
+
+fn _fail(stage: i64, err: i64) -> i64 {
+    sp = _sp()
+    _z = _st(sp, 112, stage)
+    _z = _st(sp, 120, err)
+    return _init_fail()
+}
 
 fn device_name(dst_ptr: i64, max_len: i64) -> i64 {
     if available() == 0 or dst_ptr == 0 or max_len <= 0 { return 0 }
@@ -322,10 +340,13 @@ fn _init_fail() -> i64 {
 /// Returns 1 if an NVIDIA GPU is ready, 0 otherwise.
 fn init() -> i64 {
     if available() == 1 { return 1 }
+    sp = _sp()
+    _z = _st(sp, 112, 0); _z = _st(sp, 120, 0)
     h = __dl_open(_cstr("libcuda.so.1"))
+    if h == 0 { h = __dl_open(_cstr("/usr/lib/x86_64-linux-gnu/libcuda.so.1")) }
     if h == 0 { h = __dl_open(_cstr("libcuda.so")) }
-    if h == 0 { return 0 }
-    _z = _st(_sp(), 8, h)
+    if h == 0 { _z = _st(sp, 112, 1); return 0 }
+    _z = _st(sp, 8, h)
     ok = 1
     if _sym(h, _CU_INIT, "cuInit") == 0 { ok = 0 }
     if _sym(h, _CU_DGCNT, "cuDeviceGetCount") == 0 { ok = 0 }
@@ -351,14 +372,16 @@ fn init() -> i64 {
     if _sym(h, _CU_EREC, "cuEventRecord") == 0 { ok = 0 }
     if _sym(h, _CU_EQRY, "cuEventQuery") == 0 { ok = 0 }
     if _sym(h, _CU_ESYNC, "cuEventSynchronize") == 0 { ok = 0 }
-    if ok == 0 { return _init_fail() }
+    if ok == 0 { return _fail(2, 0) }
 
-    if _call1(_CU_INIT, 0) != 0 { return _init_fail() }
+    rc = _call1(_CU_INIT, 0)
+    if rc != 0 { return _fail(3, rc) }
     op = _op()
     _z = _st(op, 0, 0)
-    if _call1(_CU_DGCNT, op) != 0 { return _init_fail() }
+    rc = _call1(_CU_DGCNT, op)
+    if rc != 0 { return _fail(4, rc) }
     cnt = _ld(op, 0) & 0xFFFFFFFF
-    if cnt <= 0 { return _init_fail() }
+    if cnt <= 0 { return _fail(5, cnt) }
     if cnt > 8 { cnt = 8 }
 
     # Pick NVIDIA GPU with highest SM count (attr 16 = MULTIPROCESSOR_COUNT)
@@ -376,36 +399,42 @@ fn init() -> i64 {
             }
         }
     }
-    sp = _sp()
     _z = _st(sp, 16, best_dev); _z = _st(sp, 80, best_sm)
     _z = _st(sp, 88, best_maj); _z = _st(sp, 96, best_min)
     _z = _call3(_CU_DNAME, _np(), 255, best_dev)
 
-    # Create CUDA context, stream, event & JIT-compile embedded PTX 6.5 module
+    # Create CUDA context, stream, event & JIT-compile embedded PTX module
     _z = _st(op, 0, 0)
-    if _call3(_CU_CCRT, op, 0, best_dev) != 0 { return _init_fail() }
+    rc = _call3(_CU_CCRT, op, 0, best_dev)
+    if rc != 0 { return _fail(6, rc) }
     _z = _st(sp, 24, _ld(op, 0))
     _z = _st(op, 0, 0)
-    if _call2(_CU_SCRT, op, 0) != 0 { return _init_fail() }
+    rc = _call2(_CU_SCRT, op, 0)
+    if rc != 0 { return _fail(7, rc) }
     _z = _st(sp, 40, _ld(op, 0))
     _z = _st(op, 0, 0)
-    if _call2(_CU_ECRT, op, 2) != 0 { return _init_fail() } # CU_EVENT_DISABLE_TIMING = 2
+    rc = _call2(_CU_ECRT, op, 2)
+    if rc != 0 { return _fail(8, rc) }
     _z = _st(sp, 48, _ld(op, 0))
 
     _z = emit_ptx_module()
     _z = _st(op, 0, 0)
-    if _call2(_CU_MLOAD, op, _ptxp()) != 0 { return _init_fail() }
+    rc = _call2(_CU_MLOAD, op, _ptxp())
+    if rc != 0 { return _fail(9, rc) }
     md = _ld(op, 0)
     _z = _st(sp, 32, md)
 
     _z = _st(op, 0, 0)
-    if _call3(_CU_MGFN, op, md, _cstr("strata_ewise_f32")) != 0 { return _init_fail() }
+    rc = _call3(_CU_MGFN, op, md, _cstr("strata_ewise_f32"))
+    if rc != 0 { return _fail(10, rc) }
     _z = _st(sp, 56, _ld(op, 0))
     _z = _st(op, 0, 0)
-    if _call3(_CU_MGFN, op, md, _cstr("strata_matmul_f32")) != 0 { return _init_fail() }
+    rc = _call3(_CU_MGFN, op, md, _cstr("strata_matmul_f32"))
+    if rc != 0 { return _fail(11, rc) }
     _z = _st(sp, 64, _ld(op, 0))
     _z = _st(op, 0, 0)
-    if _call3(_CU_MGFN, op, md, _cstr("strata_rowop_f32")) != 0 { return _init_fail() }
+    rc = _call3(_CU_MGFN, op, md, _cstr("strata_rowop_f32"))
+    if rc != 0 { return _fail(12, rc) }
     _z = _st(sp, 72, _ld(op, 0))
 
     _z = _st(sp, 0, 1)
