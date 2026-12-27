@@ -10,10 +10,14 @@
 //!   per-op CPU<->GPU round-trips.
 
 import std.sys
+import std.time
 import std.vulkan
 
 type GpuTensor = i64
+type GpuTensorFP16 = i64
+type GpuTensorI8 = i64
 type GpuEvent = i64
+type GpuNode = i64
 
 const _GT_T_NDIM  = 8
 const _GT_T_NUMEL = 16
@@ -28,6 +32,19 @@ buf _gt_meta[2048]
 #   +0=min_flops (0 => default 16777216), +8=min_ewise (0 => default 65536),
 #   +16=last_device (0=CPU, 1=GPU), +24=gpu_dispatches
 buf _gt_disp[32]
+# Autotuner state (5 x i64 = 40 B): +0=from_cache, +8=t_v0_us, +16=t_v1_us, +24=dev_hash, +32=tuned
+buf _gt_tune[40]
+buf _gt_tbuf[264]
+buf _gt_cpath[256]
+buf _gt_cbuf[48]
+# Tensor Graph Compiler state: 32 nodes x 64 B = 2048 B
+#   +0=op, +8=in0, +16=in1, +24=rows, +32=cols, +40=aux(f64_bits or handle), +48=flags(1=alive,2=fused), +56=last_use
+buf _gt_graph[2048]
+# Graph stats (4 x i64): +0=node_count, +8=fused_count, +16=dce_count, +24=reused_count
+buf _gt_gstat[32]
+# Per-node runtime GpuTensor handles (32 x i64) & use_count (32 x i64)
+buf _gt_gbuf[256]
+buf _gt_guse[256]
 
 fn _gtp() -> i64 {
     sl = _gt_meta[0..2048]
@@ -39,7 +56,12 @@ fn _gtdp() -> i64 {
     return sys.slice_ptr(sl)
 }
 
-fn _gt_off(g: GpuTensor) -> i64 {
+fn _gttp() -> i64 {
+    sl = _gt_tune[0..40]
+    return sys.slice_ptr(sl)
+}
+
+fn _gt_off(g: i64) -> i64 {
     if g < 1 or g > 64 { return -1 }
     return (g - 1) * 32
 }
@@ -194,8 +216,7 @@ fn to_cpu_into(dst: i64, g: GpuTensor) -> i64 {
     return vulkan.buf_download(bh, __mem_ld64(dst + _GT_T_DATA), n * 4)
 }
 
-/// Releases a GPU-resident `GpuTensor` handle and its underlying Vulkan buffer.
-fn release(g: GpuTensor) -> i64 {
+fn _release_raw(g: i64) -> i64 {
     off = _gt_off(g)
     if off < 0 { return -1 }
     mp = _gtp()
@@ -207,6 +228,9 @@ fn release(g: GpuTensor) -> i64 {
     _z = __mem_st64(mp + off + 24, 0)
     return 0
 }
+
+/// Releases a GPU-resident `GpuTensor` handle and its underlying Vulkan buffer.
+fn release(g: GpuTensor) -> i64 { return _release_raw(g) }
 
 fn rows(g: GpuTensor) -> i64 { off = _gt_off(g); if off < 0 { return 0 }; return __mem_ld64(_gtp() + off + 8) }
 fn cols(g: GpuTensor) -> i64 { off = _gt_off(g); if off < 0 { return 0 }; return __mem_ld64(_gtp() + off + 16) }
@@ -317,6 +341,75 @@ fn scale(a: GpuTensor, alpha: f64) -> GpuTensor {
 }
 
 # ---------------------------------------------------------------------------
+# GPU-resident Row-Wise NN Ops (add_bias, softmax, softmax_causal, layernorm)
+# ---------------------------------------------------------------------------
+
+fn _rowop_into(op: i64, out: GpuTensor, a: GpuTensor, b: GpuTensor, eps: f64) -> i64 {
+    oa = _gt_off(a); oc = _gt_off(out)
+    if oa < 0 or oc < 0 { return -1 }
+    mp = _gtp()
+    ba = __mem_ld64(mp + oa); r = __mem_ld64(mp + oa + 8); c = __mem_ld64(mp + oa + 16)
+    bc = __mem_ld64(mp + oc); cr = __mem_ld64(mp + oc + 8); cc = __mem_ld64(mp + oc + 16)
+    if ba == 0 or bc == 0 or r != cr or c != cc { return -1 }
+    bb = 0
+    if b != 0 {
+        ob = _gt_off(b)
+        if ob < 0 { return -1 }
+        bb = __mem_ld64(mp + ob)
+        bn = __mem_ld64(mp + ob + 24)
+        if bb == 0 { return -1 }
+        if op == 0 and bn < c { return -1 }
+        if op == 4 and bn < c * 2 { return -1 }
+    } else {
+        if op == 0 or op == 4 { return -1 }
+    }
+    return vulkan.rowop_buf(op, ba, bb, bc, r, c, eps)
+}
+
+/// Broadcasts row bias `bias` (`[1, cols]`) across `a` (`[rows, cols]`) into `out` on GPU.
+fn add_bias_into(out: GpuTensor, a: GpuTensor, bias: GpuTensor) -> i64 { return _rowop_into(0, out, a, bias, 0.0) }
+
+/// Numerically stable row-wise softmax on GPU: `out = softmax(a)`.
+fn softmax_into(out: GpuTensor, a: GpuTensor) -> i64 { return _rowop_into(1, out, a, 0, 0.0) }
+
+/// Causal-masked row-wise softmax on GPU for autoregressive Attention (`c > r => 0`).
+fn softmax_causal_into(out: GpuTensor, a: GpuTensor) -> i64 { return _rowop_into(2, out, a, 0, 0.0) }
+
+/// Row-wise LayerNorm on GPU (`gamma_beta == 0` for pure norm, or packed `[gamma(C), beta(C)]`).
+fn layernorm_into(out: GpuTensor, a: GpuTensor, gamma_beta: GpuTensor, eps: f64) -> i64 {
+    op = 3; if gamma_beta != 0 { op = 4 }
+    return _rowop_into(op, out, a, gamma_beta, eps)
+}
+
+fn add_bias(a: GpuTensor, bias: GpuTensor) -> GpuTensor {
+    out = empty(rows(a), cols(a))
+    if out == 0 { return 0 }
+    if add_bias_into(out, a, bias) != 0 { _z = release(out); return 0 }
+    return out
+}
+
+fn softmax(a: GpuTensor) -> GpuTensor {
+    out = empty(rows(a), cols(a))
+    if out == 0 { return 0 }
+    if softmax_into(out, a) != 0 { _z = release(out); return 0 }
+    return out
+}
+
+fn softmax_causal(a: GpuTensor) -> GpuTensor {
+    out = empty(rows(a), cols(a))
+    if out == 0 { return 0 }
+    if softmax_causal_into(out, a) != 0 { _z = release(out); return 0 }
+    return out
+}
+
+fn layernorm(a: GpuTensor, gamma_beta: GpuTensor, eps: f64) -> GpuTensor {
+    out = empty(rows(a), cols(a))
+    if out == 0 { return 0 }
+    if layernorm_into(out, a, gamma_beta, eps) != 0 { _z = release(out); return 0 }
+    return out
+}
+
+# ---------------------------------------------------------------------------
 # Smart CPU/GPU Auto-Dispatcher (size, availability, VRAM pressure aware)
 # ---------------------------------------------------------------------------
 
@@ -403,3 +496,587 @@ fn last_dispatch_device() -> i64 { return __mem_ld64(_gtdp() + 16) }
 
 /// Returns total number of operations dispatched to GPU via `try_gpu_matmul_into`.
 fn gpu_dispatch_count() -> i64 { return __mem_ld64(_gtdp() + 24) }
+
+# ---------------------------------------------------------------------------
+# GPU Kernel Autotuner + Persistent Device Cache + Threshold Calibration
+# ---------------------------------------------------------------------------
+
+const _GT_TUNE_MAGIC = 0x313030454E555453 # "STUNE001"
+
+/// Selects GEMM kernel variant (`0` = 64x64 reg-tiled vec4, `1` = 16x16 shared-mem tiled).
+fn set_matmul_variant(v: i64) -> i64 { return vulkan.set_matmul_variant(v) }
+
+/// Returns currently active GEMM kernel variant (`0` or `1`).
+fn matmul_variant() -> i64 { return vulkan.matmul_variant() }
+
+/// Returns 64-bit FNV-1a fingerprint of the active GPU device (name + type + kernel ABI).
+fn device_hash() -> i64 {
+    if vulkan.available() == 0 { return 0 }
+    np = sys.slice_ptr(_gt_tbuf[0..264])
+    nlen = vulkan.device_name(np, 256)
+    h = 1469598103934665603
+    for i in 0..nlen {
+        b = __mem_ld64(np + (i & -8))
+        sh = (i & 7) * 8
+        ch = (b >> sh) & 0xFF
+        h = (h ^ ch) * 1099511628211
+    }
+    h = (h ^ vulkan.device_type()) * 1099511628211
+    h = (h ^ 1) * 1099511628211 # kernel ABI v1
+    return h
+}
+
+fn _copy_cpath(path: []u8) -> i64 {
+    n = path.len
+    if n <= 0 or n >= 255 { return 0 }
+    dst = sys.slice_ptr(_gt_cpath[0..256])
+    src = sys.slice_ptr(path)
+    for i in 0..n {
+        w = __mem_ld64(src + (i & -8))
+        ch = (w >> ((i & 7) * 8)) & 0xFF
+        _z = __mem_st8(dst + i, ch)
+    }
+    _z = __mem_st8(dst + n, 0)
+    return dst
+}
+
+fn _measure_variant_us(variant: i64, ga: GpuTensor, gb: GpuTensor, gc: GpuTensor, n: i64) -> i64 {
+    oa = _gt_off(ga); ob = _gt_off(gb); oc = _gt_off(gc)
+    mp = _gtp()
+    ba = __mem_ld64(mp + oa); bb = __mem_ld64(mp + ob); bc = __mem_ld64(mp + oc)
+    if vulkan.matmul_buf_ep_v(ba, bb, bc, n, n, n, 0, variant) != 0 { return 999999999 }
+    t0 = time.monotonic_ns()
+    for r in 0..3 {
+        if vulkan.matmul_buf_ep_v(ba, bb, bc, n, n, n, 0, variant) != 0 { return 999999999 }
+    }
+    t1 = time.monotonic_ns()
+    us = (t1 - t0) / 3000
+    if us <= 0 { us = 1 }
+    return us
+}
+
+/// Autotunes GEMM kernel variant (`0`=64x64 reg-tiled vs `1`=16x16 tiled) for the active GPU,
+/// calibrates the CPU/GPU FLOPs threshold, and caches the result at `cache_path` (if non-empty).
+/// Returns selected variant (`0` or `1`), or `-1` if GPU is unavailable.
+fn autotune(cache_path: []u8) -> i64 {
+    if vulkan.available() == 0 { return -1 }
+    dh = device_hash()
+    tp = _gttp()
+    _z = __mem_st64(tp + 24, dh)
+    cp = _copy_cpath(cache_path)
+    cb = sys.slice_ptr(_gt_cbuf[0..48])
+    if cp != 0 {
+        fd = sys.open(cp, 0, 0)
+        if fd >= 0 {
+            nr = sys.read(fd, cb, 48)
+            _z = sys.close(fd)
+            if nr == 48 and __mem_ld64(cb) == _GT_TUNE_MAGIC and __mem_ld64(cb + 8) == dh {
+                bv = __mem_ld64(cb + 16)
+                if bv == 0 or bv == 1 {
+                    _z = vulkan.set_matmul_variant(bv)
+                    _z = set_gpu_threshold(__mem_ld64(cb + 40))
+                    _z = __mem_st64(tp, 1)
+                    _z = __mem_st64(tp + 8, __mem_ld64(cb + 24))
+                    _z = __mem_st64(tp + 16, __mem_ld64(cb + 32))
+                    _z = __mem_st64(tp + 32, 1)
+                    return bv
+                }
+            }
+        }
+    }
+    # Cache miss: benchmark both variants on 256x256x256 (33.5M FLOPs) using pooled GPU buffers
+    ga = empty(256, 256)
+    gb = empty(256, 256)
+    gc = empty(256, 256)
+    if ga == 0 or gb == 0 or gc == 0 {
+        if gc != 0 { _z = release(gc) }
+        if gb != 0 { _z = release(gb) }
+        if ga != 0 { _z = release(ga) }
+        return -1
+    }
+    t0_us = _measure_variant_us(0, ga, gb, gc, 256)
+    t1_us = _measure_variant_us(1, ga, gb, gc, 256)
+    _z = release(gc); _z = release(gb); _z = release(ga)
+    best = 0
+    best_us = t0_us
+    if t1_us < t0_us { best = 1; best_us = t1_us }
+    _z = vulkan.set_matmul_variant(best)
+    # Calibrate auto-dispatch threshold based on measured 256^3 GPU latency
+    cal_flops = 16777216
+    if best_us <= 600 { cal_flops = 4194304 }
+    else { if best_us <= 1800 { cal_flops = 16777216 } else { cal_flops = 33554432 } }
+    _z = set_gpu_threshold(cal_flops)
+    _z = __mem_st64(tp, 0)
+    _z = __mem_st64(tp + 8, t0_us)
+    _z = __mem_st64(tp + 16, t1_us)
+    _z = __mem_st64(tp + 32, 1)
+    if cp != 0 {
+        _z = __mem_st64(cb, _GT_TUNE_MAGIC)
+        _z = __mem_st64(cb + 8, dh)
+        _z = __mem_st64(cb + 16, best)
+        _z = __mem_st64(cb + 24, t0_us)
+        _z = __mem_st64(cb + 32, t1_us)
+        _z = __mem_st64(cb + 40, cal_flops)
+        fd = sys.open(cp, 577, 420) # O_WRONLY | O_CREAT | O_TRUNC, 0644
+        if fd >= 0 {
+            _z = sys.write(fd, cb, 48)
+            _z = sys.close(fd)
+        }
+    }
+    return best
+}
+
+/// Returns 1 if the last `autotune()` call was served from disk cache, 0 if freshly measured.
+fn autotune_from_cache() -> i64 { return __mem_ld64(_gttp()) }
+
+/// Returns measured 256x256x256 GPU latency in microseconds for GEMM variant `v` (`0` or `1`).
+fn autotune_time_us(v: i64) -> i64 {
+    if v == 0 { return __mem_ld64(_gttp() + 8) }
+    if v == 1 { return __mem_ld64(_gttp() + 16) }
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# Mixed-Precision GPU Storage (FP16 2x & INT8 4x VRAM savings) + FP32 Accum GEMM
+# ---------------------------------------------------------------------------
+
+fn _alloc_packed_slot(r: i64, c: i64, nbytes: i64) -> i64 {
+    if vulkan.available() == 0 or r <= 0 or c <= 0 or nbytes <= 0 { return 0 }
+    mp = _gtp()
+    slot = -1
+    for i in 0..64 {
+        if slot < 0 and __mem_ld64(mp + i * 32) == 0 { slot = i }
+    }
+    if slot < 0 { return 0 }
+    bh = vulkan.buf_alloc(nbytes)
+    if bh <= 0 { return 0 }
+    off = slot * 32
+    _z = __mem_st64(mp + off, bh)
+    _z = __mem_st64(mp + off + 8, r)
+    _z = __mem_st64(mp + off + 16, c)
+    _z = __mem_st64(mp + off + 24, r * c)
+    return slot + 1
+}
+
+/// Quantizes `GpuTensor` (f32) to packed IEEE-754 FP16 on GPU (2x less VRAM, zero CPU copy).
+fn to_fp16(g: GpuTensor) -> GpuTensorFP16 {
+    off = _gt_off(g)
+    if off < 0 { return 0 }
+    mp = _gtp()
+    bh = __mem_ld64(mp + off); r = __mem_ld64(mp + off + 8); c = __mem_ld64(mp + off + 16); n = __mem_ld64(mp + off + 24)
+    if bh == 0 or n <= 0 { return 0 }
+    out = _alloc_packed_slot(r, c, ((n + 1) / 2) * 4)
+    if out == 0 { return 0 }
+    obh = __mem_ld64(mp + _gt_off(out))
+    if vulkan.quant_buf(0, bh, obh, n, 1.0) != 0 { _z = release(out); return 0 }
+    return out
+}
+
+/// Widens packed `GpuTensorFP16` back to `GpuTensor` (f32) directly on GPU.
+fn fp16_to_f32(g16: GpuTensorFP16) -> GpuTensor {
+    off = _gt_off(g16)
+    if off < 0 { return 0 }
+    mp = _gtp()
+    bh = __mem_ld64(mp + off); r = __mem_ld64(mp + off + 8); c = __mem_ld64(mp + off + 16); n = __mem_ld64(mp + off + 24)
+    if bh == 0 or n <= 0 { return 0 }
+    out = empty(r, c)
+    if out == 0 { return 0 }
+    obh = __mem_ld64(mp + _gt_off(out))
+    if vulkan.quant_buf(1, bh, obh, n, 1.0) != 0 { _z = release(out); return 0 }
+    return out
+}
+
+/// Quantizes `GpuTensor` (f32) to packed symmetric INT8 (`[-scale, scale]`) on GPU (4x less VRAM).
+fn to_i8(g: GpuTensor, scale: f64) -> GpuTensorI8 {
+    off = _gt_off(g)
+    if off < 0 or scale <= 0.0 { return 0 }
+    mp = _gtp()
+    bh = __mem_ld64(mp + off); r = __mem_ld64(mp + off + 8); c = __mem_ld64(mp + off + 16); n = __mem_ld64(mp + off + 24)
+    if bh == 0 or n <= 0 { return 0 }
+    out = _alloc_packed_slot(r, c, ((n + 3) / 4) * 4)
+    if out == 0 { return 0 }
+    obh = __mem_ld64(mp + _gt_off(out))
+    if vulkan.quant_buf(2, bh, obh, n, 1.0 / scale) != 0 { _z = release(out); return 0 }
+    return out
+}
+
+/// Dequantizes packed `GpuTensorI8` back to `GpuTensor` (f32) with `scale` directly on GPU.
+fn i8_to_f32(g8: GpuTensorI8, scale: f64) -> GpuTensor {
+    off = _gt_off(g8)
+    if off < 0 or scale <= 0.0 { return 0 }
+    mp = _gtp()
+    bh = __mem_ld64(mp + off); r = __mem_ld64(mp + off + 8); c = __mem_ld64(mp + off + 16); n = __mem_ld64(mp + off + 24)
+    if bh == 0 or n <= 0 { return 0 }
+    out = empty(r, c)
+    if out == 0 { return 0 }
+    obh = __mem_ld64(mp + _gt_off(out))
+    if vulkan.quant_buf(3, bh, obh, n, scale) != 0 { _z = release(out); return 0 }
+    return out
+}
+
+/// Mixed-precision GEMM on GPU: FP16 inputs -> FP32 accumulation -> FP32 output (pooled scratch, 0 CPU copy).
+fn matmul_fp16(a16: GpuTensorFP16, b16: GpuTensorFP16) -> GpuTensor {
+    af = fp16_to_f32(a16)
+    if af == 0 { return 0 }
+    bf = fp16_to_f32(b16)
+    if bf == 0 { _z = release(af); return 0 }
+    out = matmul(af, bf)
+    _z = release(bf); _z = release(af)
+    return out
+}
+
+/// Mixed-precision GEMM on GPU: FP16 inputs -> FP32 accumulation -> FP16 output.
+fn matmul_fp16_out16(a16: GpuTensorFP16, b16: GpuTensorFP16) -> GpuTensorFP16 {
+    c32 = matmul_fp16(a16, b16)
+    if c32 == 0 { return 0 }
+    c16 = to_fp16(c32)
+    _z = release(c32)
+    return c16
+}
+
+/// Mixed-precision GEMM on GPU: INT8 inputs (`scale_a`, `scale_b`) -> FP32 accumulation -> FP32 output.
+fn matmul_i8(a8: GpuTensorI8, scale_a: f64, b8: GpuTensorI8, scale_b: f64) -> GpuTensor {
+    af = i8_to_f32(a8, scale_a)
+    if af == 0 { return 0 }
+    bf = i8_to_f32(b8, scale_b)
+    if bf == 0 { _z = release(af); return 0 }
+    out = matmul(af, bf)
+    _z = release(bf); _z = release(af)
+    return out
+}
+
+/// Releases a `GpuTensorFP16` handle back to the VRAM pool.
+fn release_fp16(g16: GpuTensorFP16) -> i64 { return _release_raw(g16) }
+
+/// Releases a `GpuTensorI8` handle back to the VRAM pool.
+fn release_i8(g8: GpuTensorI8) -> i64 { return _release_raw(g8) }
+
+# ---------------------------------------------------------------------------
+# GPU Autograd & In-VRAM Training Primitives (transpose, relu_bwd, sgd_step)
+# ---------------------------------------------------------------------------
+
+/// Transposes 2D `a` (`[R, C]`) into `out` (`[C, R]`) directly in VRAM.
+fn transpose_into(out: GpuTensor, a: GpuTensor) -> i64 {
+    oa = _gt_off(a); oc = _gt_off(out)
+    if oa < 0 or oc < 0 { return -1 }
+    mp = _gtp()
+    ba = __mem_ld64(mp + oa); r = __mem_ld64(mp + oa + 8); c = __mem_ld64(mp + oa + 16)
+    bc = __mem_ld64(mp + oc); cr = __mem_ld64(mp + oc + 8); cc = __mem_ld64(mp + oc + 16)
+    if ba == 0 or bc == 0 or cr != c or cc != r { return -1 }
+    return vulkan.rowop_buf(5, ba, 0, bc, r, c, 0.0)
+}
+
+/// Allocates and returns 2D transpose of `a` directly in VRAM.
+fn transpose(a: GpuTensor) -> GpuTensor {
+    out = empty(cols(a), rows(a))
+    if out == 0 { return 0 }
+    if transpose_into(out, a) != 0 { _z = release(out); return 0 }
+    return out
+}
+
+/// ReLU backward pass in VRAM: `grad_in = (pre_act > 0) ? grad_out : 0`.
+fn relu_backward_into(grad_in: GpuTensor, pre_act: GpuTensor, grad_out: GpuTensor) -> i64 {
+    oa = _gt_off(pre_act); ob = _gt_off(grad_out); oc = _gt_off(grad_in)
+    if oa < 0 or ob < 0 or oc < 0 { return -1 }
+    mp = _gtp()
+    ba = __mem_ld64(mp + oa); r = __mem_ld64(mp + oa + 8); c = __mem_ld64(mp + oa + 16)
+    bb = __mem_ld64(mp + ob); br = __mem_ld64(mp + ob + 8); bc0 = __mem_ld64(mp + ob + 16)
+    bc = __mem_ld64(mp + oc); cr = __mem_ld64(mp + oc + 8); cc = __mem_ld64(mp + oc + 16)
+    if ba == 0 or bb == 0 or bc == 0 or r != br or c != bc0 or r != cr or c != cc { return -1 }
+    return vulkan.rowop_buf(6, ba, bb, bc, r, c, 0.0)
+}
+
+/// In-place SGD parameter update in VRAM: `param -= lr * grad` (0 allocs, 0 CPU copy).
+fn sgd_step(param: GpuTensor, grad: GpuTensor, lr: f64) -> i64 {
+    oa = _gt_off(param); ob = _gt_off(grad)
+    if oa < 0 or ob < 0 { return -1 }
+    mp = _gtp()
+    ba = __mem_ld64(mp + oa); r = __mem_ld64(mp + oa + 8); c = __mem_ld64(mp + oa + 16)
+    bb = __mem_ld64(mp + ob); br = __mem_ld64(mp + ob + 8); bc0 = __mem_ld64(mp + ob + 16)
+    if ba == 0 or bb == 0 or r != br or c != bc0 { return -1 }
+    return vulkan.rowop_buf(7, ba, bb, ba, r, c, lr)
+}
+
+/// Computes MSE loss gradient directly in VRAM: `grad_pred = (2.0 / N) * (pred - target)`.
+fn mse_grad_into(grad_pred: GpuTensor, pred: GpuTensor, target: GpuTensor) -> i64 {
+    n = numel(pred)
+    if n <= 0 { return -1 }
+    if sub_into(grad_pred, pred, target) != 0 { return -1 }
+    return scale_into(grad_pred, grad_pred, 2.0 / f64(n))
+}
+
+/// Linear layer backward in VRAM: `grad_x = grad_y @ w^T` (if != 0), `grad_w = x^T @ grad_y` (if != 0).
+fn linear_backward_into(grad_x: GpuTensor, grad_w: GpuTensor, x: GpuTensor, w: GpuTensor, grad_y: GpuTensor) -> i64 {
+    if grad_x != 0 {
+        wt = transpose(w)
+        if wt == 0 { return -1 }
+        rc = matmul_into(grad_x, grad_y, wt)
+        _z = release(wt)
+        if rc != 0 { return -1 }
+    }
+    if grad_w != 0 {
+        xt = transpose(x)
+        if xt == 0 { return -1 }
+        rc = matmul_into(grad_w, xt, grad_y)
+        _z = release(xt)
+        if rc != 0 { return -1 }
+    }
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# Lightweight Tensor Graph Compiler (DAG, DCE, Auto-Fusion, Buffer Lifetime)
+# ---------------------------------------------------------------------------
+
+const _GN_INPUT = 0
+const _GN_MATMUL = 1
+const _GN_RELU = 2
+const _GN_GELU = 3
+const _GN_ADD = 4
+const _GN_SCALE = 5
+const _GN_BIAS = 6
+const _GN_SOFTMAX = 7
+const _GN_LAYERNORM = 8
+const _GN_MM_RELU = 9
+const _GN_MM_GELU = 10
+
+fn _gp() -> i64 { s = _gt_graph[0..2048]; return sys.slice_ptr(s) }
+fn _gsp() -> i64 { s = _gt_gstat[0..32]; return sys.slice_ptr(s) }
+fn _gbp() -> i64 { s = _gt_gbuf[0..256]; return sys.slice_ptr(s) }
+fn _gup() -> i64 { s = _gt_guse[0..256]; return sys.slice_ptr(s) }
+
+/// Starts recording a new lazy GPU computation graph (resets up to 32 DAG nodes).
+fn graph_begin() -> i64 {
+    gs = _gsp()
+    _z = __mem_st64(gs, 0); _z = __mem_st64(gs + 8, 0)
+    _z = __mem_st64(gs + 16, 0); _z = __mem_st64(gs + 24, 0)
+    return 0
+}
+
+fn _gadd(op: i64, in0: i64, in1: i64, r: i64, c: i64, aux: i64) -> GpuNode {
+    gs = _gsp()
+    cnt = __mem_ld64(gs)
+    if cnt < 0 or cnt >= 32 or r <= 0 or c <= 0 { return 0 }
+    off = cnt * 64
+    gp = _gp()
+    _z = __mem_st64(gp + off, op)
+    _z = __mem_st64(gp + off + 8, in0)
+    _z = __mem_st64(gp + off + 16, in1)
+    _z = __mem_st64(gp + off + 24, r)
+    _z = __mem_st64(gp + off + 32, c)
+    _z = __mem_st64(gp + off + 40, aux)
+    _z = __mem_st64(gp + off + 48, 0)
+    _z = __mem_st64(gp + off + 56, -1)
+    _z = __mem_st64(gs, cnt + 1)
+    return cnt + 1
+}
+
+fn _g_ok(n: GpuNode) -> i64 {
+    cnt = __mem_ld64(_gsp())
+    if n < 1 or n > cnt { return -1 }
+    return (n - 1) * 64
+}
+
+fn graph_input(g: GpuTensor) -> GpuNode {
+    if _gt_off(g) < 0 { return 0 }
+    return _gadd(_GN_INPUT, 0, 0, rows(g), cols(g), g)
+}
+
+fn graph_matmul(a: GpuNode, b: GpuNode) -> GpuNode {
+    oa = _g_ok(a); ob = _g_ok(b)
+    if oa < 0 or ob < 0 { return 0 }
+    gp = _gp()
+    if __mem_ld64(gp + oa + 32) != __mem_ld64(gp + ob + 24) { return 0 }
+    return _gadd(_GN_MATMUL, a, b, __mem_ld64(gp + oa + 24), __mem_ld64(gp + ob + 32), 0)
+}
+
+fn graph_relu(a: GpuNode) -> GpuNode {
+    oa = _g_ok(a); if oa < 0 { return 0 }; gp = _gp()
+    return _gadd(_GN_RELU, a, 0, __mem_ld64(gp + oa + 24), __mem_ld64(gp + oa + 32), 0)
+}
+
+fn graph_gelu(a: GpuNode) -> GpuNode {
+    oa = _g_ok(a); if oa < 0 { return 0 }; gp = _gp()
+    return _gadd(_GN_GELU, a, 0, __mem_ld64(gp + oa + 24), __mem_ld64(gp + oa + 32), 0)
+}
+
+fn graph_add(a: GpuNode, b: GpuNode) -> GpuNode {
+    oa = _g_ok(a); ob = _g_ok(b); if oa < 0 or ob < 0 { return 0 }; gp = _gp()
+    r = __mem_ld64(gp + oa + 24); c = __mem_ld64(gp + oa + 32)
+    if r != __mem_ld64(gp + ob + 24) or c != __mem_ld64(gp + ob + 32) { return 0 }
+    return _gadd(_GN_ADD, a, b, r, c, 0)
+}
+
+fn graph_scale(a: GpuNode, alpha: f64) -> GpuNode {
+    oa = _g_ok(a); if oa < 0 { return 0 }; gp = _gp()
+    return _gadd(_GN_SCALE, a, 0, __mem_ld64(gp + oa + 24), __mem_ld64(gp + oa + 32), f64_bits(alpha))
+}
+
+fn graph_add_bias(a: GpuNode, bias: GpuNode) -> GpuNode {
+    oa = _g_ok(a); ob = _g_ok(bias); if oa < 0 or ob < 0 { return 0 }; gp = _gp()
+    return _gadd(_GN_BIAS, a, bias, __mem_ld64(gp + oa + 24), __mem_ld64(gp + oa + 32), 0)
+}
+
+fn graph_softmax(a: GpuNode) -> GpuNode {
+    oa = _g_ok(a); if oa < 0 { return 0 }; gp = _gp()
+    return _gadd(_GN_SOFTMAX, a, 0, __mem_ld64(gp + oa + 24), __mem_ld64(gp + oa + 32), 0)
+}
+
+fn graph_layernorm(a: GpuNode, gamma_beta: GpuNode, eps: f64) -> GpuNode {
+    oa = _g_ok(a); if oa < 0 { return 0 }; gp = _gp()
+    if gamma_beta != 0 and _g_ok(gamma_beta) < 0 { return 0 }
+    return _gadd(_GN_LAYERNORM, a, gamma_beta, __mem_ld64(gp + oa + 24), __mem_ld64(gp + oa + 32), f64_bits(eps))
+}
+
+/// Compiles (DCE + Auto-Fusion + Liveness Buffer Reuse) and executes the graph in 1 GPU batch.
+/// Returns a newly allocated output `GpuTensor` (caller releases it); inputs remain untouched.
+fn graph_run(out_node: GpuNode) -> GpuTensor {
+    if vulkan.available() == 0 { return 0 }
+    gs = _gsp()
+    cnt = __mem_ld64(gs)
+    if out_node < 1 or out_node > cnt { return 0 }
+    gp = _gp(); gbp = _gbp(); gup = _gup()
+    for i in 0..cnt {
+        _z = __mem_st64(gp + i * 64 + 48, 0)
+        _z = __mem_st64(gp + i * 64 + 56, -1)
+        _z = __mem_st64(gbp + i * 8, 0)
+        _z = __mem_st64(gup + i * 8, 0)
+    }
+
+    # Pass 1: Dead-Code Elimination (backward reachability from out_node)
+    _z = __mem_st64(gp + (out_node - 1) * 64 + 48, 1)
+    idx = out_node - 1
+    loop idx >= 0 {
+        off = idx * 64
+        if __mem_ld64(gp + off + 48) == 1 {
+            i0 = __mem_ld64(gp + off + 8)
+            i1 = __mem_ld64(gp + off + 16)
+            if i0 > 0 { _z = __mem_st64(gp + (i0 - 1) * 64 + 48, 1) }
+            if i1 > 0 { _z = __mem_st64(gp + (i1 - 1) * 64 + 48, 1) }
+        }
+        idx = idx - 1
+    }
+    dce = 0
+    for i in 0..cnt {
+        off = i * 64
+        if __mem_ld64(gp + off + 48) == 0 and __mem_ld64(gp + off) != _GN_INPUT { dce = dce + 1 }
+    }
+
+    # Pass 2: Use-count & Automatic Epilogue Fusion (MATMUL -> RELU/GELU when use_count == 1)
+    for i in 0..cnt {
+        off = i * 64
+        if __mem_ld64(gp + off + 48) == 1 {
+            i0 = __mem_ld64(gp + off + 8); i1 = __mem_ld64(gp + off + 16)
+            if i0 > 0 { _z = __mem_st64(gup + (i0 - 1) * 8, __mem_ld64(gup + (i0 - 1) * 8) + 1) }
+            if i1 > 0 { _z = __mem_st64(gup + (i1 - 1) * 8, __mem_ld64(gup + (i1 - 1) * 8) + 1) }
+        }
+    }
+    fused = 0
+    for i in 0..cnt {
+        off = i * 64
+        if __mem_ld64(gp + off + 48) == 1 {
+            op = __mem_ld64(gp + off)
+            if op == _GN_RELU or op == _GN_GELU {
+                p = __mem_ld64(gp + off + 8)
+                if p > 0 {
+                    po = (p - 1) * 64
+                    if __mem_ld64(gp + po) == _GN_MATMUL and __mem_ld64(gup + (p - 1) * 8) == 1 {
+                        fop = _GN_MM_RELU; if op == _GN_GELU { fop = _GN_MM_GELU }
+                        _z = __mem_st64(gp + off, fop)
+                        _z = __mem_st64(gp + off + 8, __mem_ld64(gp + po + 8))
+                        _z = __mem_st64(gp + off + 16, __mem_ld64(gp + po + 16))
+                        _z = __mem_st64(gp + po + 48, 2) # fused out
+                        fused = fused + 1
+                    }
+                }
+            }
+        }
+    }
+
+    # Pass 3: Liveness analysis (last_use per live node for early VRAM pool recycling)
+    for i in 0..cnt {
+        off = i * 64
+        if __mem_ld64(gp + off + 48) == 1 {
+            i0 = __mem_ld64(gp + off + 8); i1 = __mem_ld64(gp + off + 16)
+            if i0 > 0 { _z = __mem_st64(gp + (i0 - 1) * 64 + 56, i) }
+            if i1 > 0 { _z = __mem_st64(gp + (i1 - 1) * 64 + 56, i) }
+        }
+    }
+
+    # Pass 4: Single-batch GPU execution with immediate dead-buffer recycling to VRAM pool
+    if batch_begin() != 0 { return 0 }
+    reused = 0
+    ok = 1
+    for i in 0..cnt {
+        off = i * 64
+        if ok == 1 and __mem_ld64(gp + off + 48) == 1 {
+            op = __mem_ld64(gp + off)
+            if op == _GN_INPUT {
+                _z = __mem_st64(gbp + i * 8, __mem_ld64(gp + off + 40))
+            } else {
+                r = __mem_ld64(gp + off + 24); c = __mem_ld64(gp + off + 32)
+                gout = empty(r, c)
+                if gout == 0 { ok = 0 }
+                else {
+                    _z = __mem_st64(gbp + i * 8, gout)
+                    i0 = __mem_ld64(gp + off + 8); i1 = __mem_ld64(gp + off + 16)
+                    g0 = 0; g1 = 0
+                    if i0 > 0 { g0 = __mem_ld64(gbp + (i0 - 1) * 8) }
+                    if i1 > 0 { g1 = __mem_ld64(gbp + (i1 - 1) * 8) }
+                    aux = __mem_ld64(gp + off + 40)
+                    rc = -1
+                    if op == _GN_MATMUL { rc = matmul_into(gout, g0, g1) }
+                    if op == _GN_MM_RELU { rc = matmul_relu_into(gout, g0, g1) }
+                    if op == _GN_MM_GELU { rc = matmul_gelu_into(gout, g0, g1) }
+                    if op == _GN_RELU { rc = relu_into(gout, g0) }
+                    if op == _GN_GELU { rc = gelu_into(gout, g0) }
+                    if op == _GN_ADD { rc = add_into(gout, g0, g1) }
+                    if op == _GN_SCALE { rc = scale_into(gout, g0, f64_from_bits(aux)) }
+                    if op == _GN_BIAS { rc = add_bias_into(gout, g0, g1) }
+                    if op == _GN_SOFTMAX { rc = softmax_into(gout, g0) }
+                    if op == _GN_LAYERNORM { rc = layernorm_into(gout, g0, g1, f64_from_bits(aux)) }
+                    if rc != 0 { ok = 0 }
+                    # Recycle temporary buffers whose lifetime ended at step `i`
+                    for k in 0..i {
+                        koff = k * 64
+                        if __mem_ld64(gp + koff) != _GN_INPUT and (k + 1) != out_node {
+                            if __mem_ld64(gp + koff + 56) == i {
+                                kg = __mem_ld64(gbp + k * 8)
+                                if kg != 0 {
+                                    _z = release(kg)
+                                    _z = __mem_st64(gbp + k * 8, 0)
+                                    reused = reused + 1
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if batch_submit() != 0 { ok = 0 }
+    res = __mem_ld64(gbp + (out_node - 1) * 8)
+    for k in 0..cnt {
+        if __mem_ld64(gp + k * 64) != _GN_INPUT and (k + 1) != out_node {
+            kg = __mem_ld64(gbp + k * 8)
+            if kg != 0 { _z = release(kg); _z = __mem_st64(gbp + k * 8, 0) }
+        }
+    }
+    if ok == 0 {
+        if res != 0 and __mem_ld64(gp + (out_node - 1) * 64) != _GN_INPUT { _z = release(res) }
+        return 0
+    }
+    _z = __mem_st64(gs + 8, fused)
+    _z = __mem_st64(gs + 16, dce)
+    _z = __mem_st64(gs + 24, reused)
+    return res
+}
+
+/// Returns number of `MATMUL -> RELU/GELU` fusions performed by the last `graph_run`.
+fn graph_fused_count() -> i64 { return __mem_ld64(_gsp() + 8) }
+
+/// Returns number of dead (unreachable) nodes eliminated by the last `graph_run`.
+fn graph_dce_count() -> i64 { return __mem_ld64(_gsp() + 16) }
+
+/// Returns number of temporary VRAM buffers recycled early during the last `graph_run`.
+fn graph_reused_count() -> i64 { return __mem_ld64(_gsp() + 24) }

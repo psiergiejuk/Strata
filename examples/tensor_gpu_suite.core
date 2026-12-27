@@ -1,0 +1,129 @@
+//! examples/tensor_gpu_suite.core — Comprehensive Tensor/GPU Lifecycle Benchmark Suite.
+//!
+//! Run live on Vulkan GPU:   ./strata run --vulkan examples/tensor_gpu_suite.core
+//! Run CPU-only (static):    ./strata run examples/tensor_gpu_suite.core
+//! Run as smoke test:        ./strata test --vulkan examples/tensor_gpu_suite.core
+
+import std.tensor
+import std.tensor_gpu
+import std.time
+
+fn run_suite() -> i64 {
+    assert(tensor.ctx_new(64 * 1024 * 1024) > 0)
+    gpu_ok = tensor_gpu.init()
+    print("=== STRATA Tensor/GPU Benchmark Suite ===")
+
+    # 1) Zero-copy TensorView vs physical transpose (256x256 f32)
+    mk0 = tensor.ctx_mark()
+    src = tensor.from_f64_to_f32(tensor.rand_uniform_2d(256, 256, 7, 1.0))
+    t0 = time.monotonic_ns()
+    acc = 0.0
+    for i in 0..500 {
+        v0 = tensor.view_2d(src)
+        vt = tensor.view_transpose(v0)
+        vs = tensor.view_slice_2d(vt, 32, 160, 32, 160)
+        acc = acc + tensor.view_get(vs, 0, 0)
+    }
+    t1 = time.monotonic_ns()
+    view_us = (t1 - t0) / 1000
+    t0 = time.monotonic_ns()
+    for i in 0..20 {
+        mkc = tensor.ctx_mark()
+        cp = tensor.transpose_f32_2d(src)
+        acc = acc + tensor.get2_f32(cp, 32, 32)
+        _z = tensor.ctx_reset(mkc)
+    }
+    t1 = time.monotonic_ns()
+    copy_us = (t1 - t0) / 20000
+    if acc == 987654321.0 { print("never") }
+    print("[View]  TensorView 500x={view_us}us | physical transpose_f32_2d={copy_us}us/op")
+    _z = tensor.ctx_reset(mk0)
+
+    if gpu_ok != 1 {
+        # CPU-only benchmark summary (static zero-libc build or no Vulkan ICD)
+        a = tensor.from_f64_to_f32(tensor.rand_uniform_2d(256, 256, 11, 0.5))
+        b = tensor.from_f64_to_f32(tensor.rand_uniform_2d(256, 256, 22, 0.5))
+        c = tensor.empty_f32_2d(256, 256)
+        _z = tensor.matmul_f32_into(c, a, b)
+        t0 = time.monotonic_ns()
+        for r in 0..3 { _z = tensor.matmul_f32_into(c, a, b) }
+        t1 = time.monotonic_ns()
+        cpu_us = (t1 - t0) / 3000
+        print("[CPU]   256x256 f32 GEMM={cpu_us}us (build with --vulkan for GPU suite)")
+        tensor.ctx_destroy()
+        return 0
+    }
+
+    # 2) Autotuner
+    best_v = tensor_gpu.autotune("")
+    print("[Tune]  best=v{best_v} (v0_64x64={tensor_gpu.autotune_time_us(0)}us, v1_16x16={tensor_gpu.autotune_time_us(1)}us, thresh={tensor_gpu.gpu_threshold()})")
+
+    # 3) Memory Pool (50x 256x256 f32)
+    w0 = tensor_gpu.empty(256, 256); _z = tensor_gpu.release(w0)
+    t0 = time.monotonic_ns()
+    for i in 0..50 { g = tensor_gpu.empty(256, 256); _z = tensor_gpu.release(g) }
+    t1 = time.monotonic_ns()
+    pool_us = (t1 - t0) / 1000
+    print("[Pool]  50x 256KB alloc+release={pool_us}us (hits={tensor_gpu.pool_hits()}, peak={tensor_gpu.mem_peak()} B)")
+
+    # 4) GEMM, Fused GEMM+ReLU/GELU, Softmax, LayerNorm, Transpose (256x256 f32 in VRAM)
+    n = 256
+    a = tensor.from_f64_to_f32(tensor.rand_uniform_2d(n, n, 11, 0.5))
+    b = tensor.from_f64_to_f32(tensor.rand_uniform_2d(n, n, 22, 0.5))
+    ga = tensor_gpu.from_cpu(a); gb = tensor_gpu.from_cpu(b); gc = tensor_gpu.empty(n, n)
+    _z = tensor_gpu.matmul_gelu_into(gc, ga, gb)
+
+    t0 = time.monotonic_ns()
+    for r in 0..5 { _z = tensor_gpu.matmul_into(gc, ga, gb) }
+    t1 = time.monotonic_ns()
+    gemm_us = (t1 - t0) / 5000
+
+    t0 = time.monotonic_ns()
+    for r in 0..5 { _z = tensor_gpu.matmul_gelu_into(gc, ga, gb) }
+    t1 = time.monotonic_ns()
+    fgelu_us = (t1 - t0) / 5000
+
+    t0 = time.monotonic_ns()
+    for r in 0..5 { _z = tensor_gpu.softmax_into(gc, ga) }
+    t1 = time.monotonic_ns()
+    sm_us = (t1 - t0) / 5000
+
+    t0 = time.monotonic_ns()
+    for r in 0..5 { _z = tensor_gpu.layernorm_into(gc, ga, 0, 1e-5) }
+    t1 = time.monotonic_ns()
+    ln_us = (t1 - t0) / 5000
+
+    t0 = time.monotonic_ns()
+    for r in 0..5 { _z = tensor_gpu.transpose_into(gc, ga) }
+    t1 = time.monotonic_ns()
+    tr_us = (t1 - t0) / 5000
+    print("[Ops]   256x256: GEMM={gemm_us}us | FusedGEMM+GELU={fgelu_us}us | Softmax={sm_us}us | LayerNorm={ln_us}us | Transpose={tr_us}us")
+
+    # 5) Mixed-Precision FP16 (2x VRAM) & INT8 (4x VRAM)
+    t0 = time.monotonic_ns()
+    a16 = tensor_gpu.to_fp16(ga); b16 = tensor_gpu.to_fp16(gb)
+    c16 = tensor_gpu.matmul_fp16_out16(a16, b16)
+    t1 = time.monotonic_ns()
+    fp16_us = (t1 - t0) / 1000
+    _z = tensor_gpu.release_fp16(c16); _z = tensor_gpu.release_fp16(b16); _z = tensor_gpu.release_fp16(a16)
+
+    t0 = time.monotonic_ns()
+    a8 = tensor_gpu.to_i8(ga, 0.5); b8 = tensor_gpu.to_i8(gb, 0.5)
+    c8 = tensor_gpu.matmul_i8(a8, 0.5, b8, 0.5)
+    t1 = time.monotonic_ns()
+    i8_us = (t1 - t0) / 1000
+    _z = tensor_gpu.release(c8); _z = tensor_gpu.release_i8(b8); _z = tensor_gpu.release_i8(a8)
+    _z = tensor_gpu.release(gc); _z = tensor_gpu.release(gb); _z = tensor_gpu.release(ga)
+    print("[Mixed] 256x256: FP16_GEMM={fp16_us}us (2x less VRAM) | INT8_GEMM={i8_us}us (4x less VRAM)")
+
+    _z = tensor_gpu.shutdown()
+    tensor.ctx_destroy()
+    return 0
+}
+
+test "tensor_gpu_suite smoke" {
+    assert(run_suite() == 0)
+}
+
+_z = run_suite()
+exit(0)

@@ -36,10 +36,10 @@ buf _vk_pstat[64]
 buf _vk_stg[32]
 # Device name buffer
 buf _vk_name[264]
-# Cached compute pipelines (8 x 8 = 64 bytes: 0..6=ewise ops, 7=matmul_f32)
-buf _vk_pipes[64]
-# Cached shader modules (8 x 8 = 64 bytes)
-buf _vk_smods[64]
+# Cached compute pipelines (11 x 8 = 88 bytes: 0..6=ewise, 7=matmul_64, 8=rowop, 9=matmul_16, 10=quant)
+buf _vk_pipes[88]
+# Cached shader modules (11 x 8 = 88 bytes)
+buf _vk_smods[88]
 # Scratch buffers for C structs, strings, and __ccall_arr args
 buf _vk_args[128]
 buf _vk_str[128]
@@ -57,8 +57,8 @@ fn _ap() -> i64 { s = _vk_args[0..128]; return sys.slice_ptr(s) }
 fn _tp() -> i64 { s = _vk_tmp[0..1088]; return sys.slice_ptr(s) }
 fn _op() -> i64 { s = _vk_out[0..32]; return sys.slice_ptr(s) }
 fn _np() -> i64 { s = _vk_name[0..264]; return sys.slice_ptr(s) }
-fn _pp() -> i64 { s = _vk_pipes[0..64]; return sys.slice_ptr(s) }
-fn _mp() -> i64 { s = _vk_smods[0..64]; return sys.slice_ptr(s) }
+fn _pp() -> i64 { s = _vk_pipes[0..88]; return sys.slice_ptr(s) }
+fn _mp() -> i64 { s = _vk_smods[0..88]; return sys.slice_ptr(s) }
 fn _dsp() -> i64 { s = _vk_dsets[0..512]; return sys.slice_ptr(s) }
 fn _bp() -> i64 { s = _vk_bufs[0..2048]; return sys.slice_ptr(s) }
 fn _bmp() -> i64 { s = _vk_bmeta[0..1024]; return sys.slice_ptr(s) }
@@ -599,6 +599,12 @@ fn init() -> i64 {
     }
     mm_nb = spirv.emit_matmul_f32(spv_p)
     if _create_pipeline(7, spv_p, mm_nb) != 0 { return _init_fail() }
+    ro_nb = spirv.emit_rowop_f32(spv_p)
+    if _create_pipeline(8, spv_p, ro_nb) != 0 { return _init_fail() }
+    m16_nb = spirv.emit_matmul_f32_t16(spv_p)
+    if _create_pipeline(9, spv_p, m16_nb) != 0 { return _init_fail() }
+    q_nb = spirv.emit_quant_f32(spv_p)
+    if _create_pipeline(10, spv_p, q_nb) != 0 { return _init_fail() }
 
     # Resolve glibc memcpy (already linked via --vulkan) for fast host<->GPU copies
     _z = _st(_sp(), 224, __dl_sym(0, _cstr("memcpy")))
@@ -1390,7 +1396,14 @@ fn relu_buf(hA: i64, hC: i64, n: i64) -> i64 { return ewise_buf(4, hA, 0, hC, n,
 fn scale_buf(hA: i64, alpha: f64, hC: i64, n: i64) -> i64 { return ewise_buf(5, hA, 0, hC, n, alpha) }
 fn gelu_buf(hA: i64, hC: i64, n: i64) -> i64 { return ewise_buf(6, hA, 0, hC, n, 0.0) }
 
-fn matmul_buf_ep(hA: i64, hB: i64, hC: i64, m: i64, n: i64, k: i64, ep: i64) -> i64 {
+fn set_matmul_variant(v: i64) -> i64 {
+    if v != 0 and v != 1 { return -1 }
+    _z = _st(_psp(), 56, v)
+    return 0
+}
+fn matmul_variant() -> i64 { return _ld(_psp(), 56) }
+
+fn matmul_buf_ep_v(hA: i64, hB: i64, hC: i64, m: i64, n: i64, k: i64, ep: i64, variant: i64) -> i64 {
     if available() == 0 { return -1 }
     if m <= 0 or k <= 0 or n <= 0 { return 0 }
     oA = _buf_slot(hA); oB = _buf_slot(hB); oC = _buf_slot(hC)
@@ -1401,12 +1414,56 @@ fn matmul_buf_ep(hA: i64, hB: i64, hC: i64, m: i64, n: i64, k: i64, ep: i64) -> 
     tp = _tp()
     _z = _wr_u32(tp + 600, 0, m); _z = _wr_u32(tp + 600, 1, n)
     _z = _wr_u32(tp + 600, 2, k); _z = _wr_u32(tp + 600, 3, ep)
+    if variant == 1 { return _dispatch_buf(9, bA, bB, bC, tp + 600, 16, (n + 15) / 16, (m + 15) / 16) }
     return _dispatch_buf(7, bA, bB, bC, tp + 600, 16, (n + 63) / 64, (m + 63) / 64)
+}
+
+fn matmul_buf_ep(hA: i64, hB: i64, hC: i64, m: i64, n: i64, k: i64, ep: i64) -> i64 {
+    return matmul_buf_ep_v(hA, hB, hC, m, n, k, ep, matmul_variant())
 }
 
 fn matmul_buf(hA: i64, hB: i64, hC: i64, m: i64, n: i64, k: i64) -> i64 { return matmul_buf_ep(hA, hB, hC, m, n, k, 0) }
 fn matmul_relu_buf(hA: i64, hB: i64, hC: i64, m: i64, n: i64, k: i64) -> i64 { return matmul_buf_ep(hA, hB, hC, m, n, k, 1) }
 fn matmul_gelu_buf(hA: i64, hB: i64, hC: i64, m: i64, n: i64, k: i64) -> i64 { return matmul_buf_ep(hA, hB, hC, m, n, k, 2) }
+
+fn rowop_buf(op: i64, hA: i64, hB: i64, hC: i64, rows: i64, cols: i64, eps: f64) -> i64 {
+    if available() == 0 { return -1 }
+    if rows <= 0 or cols <= 0 { return 0 }
+    oA = _buf_slot(hA); oC = _buf_slot(hC)
+    if oA < 0 or oC < 0 { return -1 }
+    bp = _bp()
+    bA = _ld(bp, oA); bC = _ld(bp, oC); bB = bA
+    if hB != 0 { oB = _buf_slot(hB); if oB < 0 { return -1 }; bB = _ld(bp, oB) }
+    if bA == 0 or bB == 0 or bC == 0 { return -1 }
+    tp = _tp()
+    _z = _wr_u32(tp + 600, 0, rows); _z = _wr_u32(tp + 600, 1, cols)
+    _z = _wr_u32(tp + 600, 2, op); _z = __f32_set_at(tp + 600, 3, f64_bits(eps))
+    return _dispatch_buf(8, bA, bB, bC, tp + 600, 16, (rows + 63) / 64, 1)
+}
+
+fn add_bias_buf(hA: i64, hBias: i64, hC: i64, rows: i64, cols: i64) -> i64 { return rowop_buf(0, hA, hBias, hC, rows, cols, 0.0) }
+fn softmax_buf(hA: i64, hC: i64, rows: i64, cols: i64) -> i64 { return rowop_buf(1, hA, 0, hC, rows, cols, 0.0) }
+fn softmax_causal_buf(hA: i64, hC: i64, rows: i64, cols: i64) -> i64 { return rowop_buf(2, hA, 0, hC, rows, cols, 0.0) }
+fn layernorm_buf(hA: i64, hGB: i64, hC: i64, rows: i64, cols: i64, eps: f64) -> i64 {
+    op = 3; if hGB != 0 { op = 4 }
+    return rowop_buf(op, hA, hGB, hC, rows, cols, eps)
+}
+
+fn quant_buf(op: i64, hA: i64, hC: i64, n: i64, scale: f64) -> i64 {
+    if available() == 0 { return -1 }
+    if n <= 0 { return 0 }
+    oA = _buf_slot(hA); oC = _buf_slot(hC)
+    if oA < 0 or oC < 0 { return -1 }
+    bp = _bp()
+    bA = _ld(bp, oA); bC = _ld(bp, oC)
+    if bA == 0 or bC == 0 { return -1 }
+    tp = _tp()
+    _z = _wr_u32(tp + 600, 0, n); _z = _wr_u32(tp + 600, 1, op)
+    _z = __f32_set_at(tp + 600, 2, f64_bits(scale)); _z = _wr_u32(tp + 600, 3, 0)
+    nw = (n + 1) / 2
+    if op >= 2 { nw = (n + 3) / 4 }
+    return _dispatch_buf(10, bA, bA, bC, tp + 600, 16, (nw + 127) / 128, 1)
+}
 
 fn _teardown_handles() {
     sp = _sp()
@@ -1445,7 +1502,7 @@ fn _teardown_handles() {
             _z = _st(sp, off + 16, 0)
             _z = _st(sp, moff, 0)
         }
-        for i in 0..8 {
+        for i in 0..11 {
             p = _ld(_pp(), i * 8)
             if p != 0 { _z = _call3(_FN_DP, dev, p, 0); _z = _st(_pp(), i * 8, 0) }
             sm = _ld(_mp(), i * 8)

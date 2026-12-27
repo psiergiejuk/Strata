@@ -46,6 +46,10 @@ test "tensor_gpu lifecycle, batched MLP chain, and DEVICE_LOCAL VRAM staging" {
         assert(tensor_gpu.relu(0) == 0 and tensor_gpu.relu_into(0, 0) == -1)
         assert(tensor_gpu.scale(0, 1.0) == 0 and tensor_gpu.scale_into(0, 0, 1.0) == -1)
         assert(tensor_gpu.gelu(0) == 0 and tensor_gpu.gelu_into(0, 0) == -1)
+        assert(tensor_gpu.add_bias(0, 0) == 0 and tensor_gpu.add_bias_into(0, 0, 0) == -1)
+        assert(tensor_gpu.softmax(0) == 0 and tensor_gpu.softmax_into(0, 0) == -1)
+        assert(tensor_gpu.softmax_causal(0) == 0 and tensor_gpu.softmax_causal_into(0, 0) == -1)
+        assert(tensor_gpu.layernorm(0, 0, 1e-5) == 0 and tensor_gpu.layernorm_into(0, 0, 0, 1e-5) == -1)
         assert(tensor_gpu.mem_used() == 0 and tensor_gpu.mem_pooled() == 0 and tensor_gpu.mem_peak() == 0)
         assert(tensor_gpu.pool_hits() == 0 and tensor_gpu.pool_misses() == 0)
         assert(tensor_gpu.set_mem_limit(1048576) == 0 and tensor_gpu.mem_limit() == 1048576)
@@ -59,6 +63,18 @@ test "tensor_gpu lifecycle, batched MLP chain, and DEVICE_LOCAL VRAM staging" {
         assert(tensor_gpu.should_use_gpu_ewise(1000000) == 0)
         assert(tensor_gpu.try_gpu_matmul_into(0, 0, 0, 0) == 0)
         assert(tensor_gpu.last_dispatch_device() == 0 and tensor_gpu.gpu_dispatch_count() == 0)
+        assert(tensor_gpu.device_hash() == 0 and tensor_gpu.autotune("") == -1)
+        assert(tensor_gpu.autotune_from_cache() == 0 and tensor_gpu.autotune_time_us(0) == 0)
+        assert(tensor_gpu.to_fp16(0) == 0 and tensor_gpu.fp16_to_f32(0) == 0)
+        assert(tensor_gpu.to_i8(0, 1.0) == 0 and tensor_gpu.i8_to_f32(0, 1.0) == 0)
+        assert(tensor_gpu.matmul_fp16(0, 0) == 0 and tensor_gpu.matmul_fp16_out16(0, 0) == 0)
+        assert(tensor_gpu.matmul_i8(0, 1.0, 0, 1.0) == 0)
+        assert(tensor_gpu.release_fp16(0) == -1 and tensor_gpu.release_i8(0) == -1)
+        assert(tensor_gpu.transpose(0) == 0 and tensor_gpu.transpose_into(0, 0) == -1)
+        assert(tensor_gpu.relu_backward_into(0, 0, 0) == -1 and tensor_gpu.sgd_step(0, 0, 0.1) == -1)
+        assert(tensor_gpu.mse_grad_into(0, 0, 0) == -1 and tensor_gpu.linear_backward_into(0, 0, 0, 0, 0) == 0)
+        assert(tensor_gpu.graph_begin() == 0 and tensor_gpu.graph_run(0) == 0)
+        assert(tensor_gpu.graph_fused_count() == 0 and tensor_gpu.graph_dce_count() == 0 and tensor_gpu.graph_reused_count() == 0)
         assert(tensor_gpu.shutdown() == 0)
         print("SKIP tensor_gpu unavailable (static build or no Vulkan ICD)")
     } else {
@@ -171,6 +187,203 @@ test "tensor_gpu lifecycle, batched MLP chain, and DEVICE_LOCAL VRAM staging" {
         assert(_close(h_auto, h_ref, 32 * 48, 1e-3) == 1)
         assert(tensor_gpu.set_gpu_threshold(0) == 0)
         print("PASS tensor_gpu smart CPU/GPU auto-dispatcher (dispatches={tensor_gpu.gpu_dispatch_count()})")
+
+        # 7) GPU-resident row-wise NN ops: add_bias, softmax, softmax_causal, layernorm (pure + affine)
+        b_cpu = tensor.from_f64_to_f32(tensor.rand_uniform_2d(1, 48, 44, 0.25))
+        gbias = tensor_gpu.from_cpu(b_cpu)
+        assert(gbias > 0)
+
+        # add_bias on GPU vs CPU
+        gh_b = tensor_gpu.add_bias(gh, gbias)
+        assert(gh_b > 0)
+        hb_gpu = tensor.empty_f32_2d(32, 48)
+        assert(tensor_gpu.to_cpu_into(hb_gpu, gh_b) == 0)
+        hb_ref = tensor.add_bias_f32(h_ref, b_cpu)
+        assert(_close(hb_gpu, hb_ref, 32 * 48, 1e-3) == 1)
+
+        # softmax on GPU vs CPU
+        gsm = tensor_gpu.softmax(gh_b)
+        assert(gsm > 0)
+        sm_gpu = tensor.empty_f32_2d(32, 48)
+        assert(tensor_gpu.to_cpu_into(sm_gpu, gsm) == 0)
+        sm_ref = tensor.softmax_f32(hb_ref)
+        assert(_close(sm_gpu, sm_ref, 32 * 48, 1e-3) == 1)
+
+        # causal softmax on square 16x16 attention scores vs CPU
+        sc_cpu = tensor.from_f64_to_f32(tensor.rand_uniform_2d(16, 16, 55, 1.0))
+        gsc = tensor_gpu.from_cpu(sc_cpu)
+        gsc_out = tensor_gpu.softmax_causal(gsc)
+        assert(gsc_out > 0)
+        sc_gpu = tensor.empty_f32_2d(16, 16)
+        assert(tensor_gpu.to_cpu_into(sc_gpu, gsc_out) == 0)
+        sc_ref = tensor.softmax_causal_f32(sc_cpu)
+        assert(_close(sc_gpu, sc_ref, 16 * 16, 1e-3) == 1)
+
+        # pure layernorm on GPU vs CPU
+        gln = tensor_gpu.layernorm(gh_b, 0, 1e-5)
+        assert(gln > 0)
+        ln_gpu = tensor.empty_f32_2d(32, 48)
+        assert(tensor_gpu.to_cpu_into(ln_gpu, gln) == 0)
+        ln_ref = tensor.layernorm_f32(hb_ref, 0, 0, 1e-5)
+        assert(_close(ln_gpu, ln_ref, 32 * 48, 1e-3) == 1)
+
+        # affine layernorm (packed [gamma(48), beta(48)]) on GPU vs CPU
+        gam_cpu = tensor.from_f64_to_f32(tensor.rand_uniform_2d(1, 48, 66, 0.5))
+        bet_cpu = tensor.from_f64_to_f32(tensor.rand_uniform_2d(1, 48, 77, 0.2))
+        gb_pack = tensor.empty_f32_2d(1, 96)
+        for ci in 0..48 {
+            _z = tensor.set_f32(gb_pack, ci, tensor.get_f32(gam_cpu, ci))
+            _z = tensor.set_f32(gb_pack, 48 + ci, tensor.get_f32(bet_cpu, ci))
+        }
+        ggb = tensor_gpu.from_cpu(gb_pack)
+        glna = tensor_gpu.layernorm(gh_b, ggb, 1e-5)
+        assert(glna > 0)
+        lna_gpu = tensor.empty_f32_2d(32, 48)
+        assert(tensor_gpu.to_cpu_into(lna_gpu, glna) == 0)
+        lna_ref = tensor.layernorm_f32(hb_ref, gam_cpu, bet_cpu, 1e-5)
+        assert(_close(lna_gpu, lna_ref, 32 * 48, 1e-3) == 1)
+
+        _z = tensor_gpu.release(glna); _z = tensor_gpu.release(ggb); _z = tensor_gpu.release(gln)
+        _z = tensor_gpu.release(gsc_out); _z = tensor_gpu.release(gsc); _z = tensor_gpu.release(gsm)
+        _z = tensor_gpu.release(gh_b); _z = tensor_gpu.release(gbias)
+        print("PASS tensor_gpu row-wise NN ops (add_bias, softmax, softmax_causal, layernorm pure+affine)")
+
+        # 8) GPU Kernel Autotuner (64x64 reg-tiled vs 16x16 shared-mem tiled) + persistent device cache
+        assert(tensor_gpu.device_hash() != 0)
+        # Verify variant 1 (16x16 tiled) fused GEMM+GELU matches CPU reference
+        assert(tensor_gpu.set_matmul_variant(1) == 0 and tensor_gpu.matmul_variant() == 1)
+        assert(tensor_gpu.matmul_gelu_into(gh, gx, gw1) == 0)
+        h_v1 = tensor.empty_f32_2d(32, 48)
+        assert(tensor_gpu.to_cpu_into(h_v1, gh) == 0)
+        assert(_close(h_v1, h_ref, 32 * 48, 1e-3) == 1)
+
+        # Fresh autotune (cache miss -> measure both -> write cache) then cache hit
+        cache_p = "/tmp/strata_gpu_tune_ut.bin"
+        best_v = tensor_gpu.autotune("")
+        assert((best_v == 0 or best_v == 1) and tensor_gpu.autotune_from_cache() == 0)
+        assert(tensor_gpu.autotune_time_us(0) > 0 and tensor_gpu.autotune_time_us(1) > 0)
+        t0_m = tensor_gpu.autotune_time_us(0)
+        t1_m = tensor_gpu.autotune_time_us(1)
+        best_w = tensor_gpu.autotune(cache_p)
+        assert(best_w == 0 or best_w == 1)
+        best_c = tensor_gpu.autotune(cache_p)
+        assert(best_c == best_w and tensor_gpu.autotune_from_cache() == 1)
+        print("PASS tensor_gpu autotuner (best=v{best_c}, v0_64x64={t0_m}us, v1_16x16={t1_m}us, threshold={tensor_gpu.gpu_threshold()})")
+
+        # 9) Mixed-precision GPU (FP16 2x & INT8 4x VRAM savings + FP32 accum) & odd-shape numerical stability
+        # Non-tile-multiple 13x19 @ 19x17 (247 & 323 & 221 elems: indivisible by 2, 4, 16, 64!)
+        oa = tensor.from_f64_to_f32(tensor.rand_uniform_2d(13, 19, 81, 0.5))
+        ob = tensor.from_f64_to_f32(tensor.rand_uniform_2d(19, 17, 82, 0.5))
+        oc_ref = tensor.matmul_f32(oa, ob)
+        goa = tensor_gpu.from_cpu(oa)
+        gob = tensor_gpu.from_cpu(ob)
+
+        # Verify odd-shape FP32 GEMM on both v0 (64x64) and v1 (16x16)
+        assert(tensor_gpu.set_matmul_variant(0) == 0)
+        goc0 = tensor_gpu.matmul(goa, gob)
+        oc0 = tensor.empty_f32_2d(13, 17)
+        assert(tensor_gpu.to_cpu_into(oc0, goc0) == 0 and _close(oc0, oc_ref, 13 * 17, 1e-4) == 1)
+        assert(tensor_gpu.set_matmul_variant(1) == 0)
+        goc1 = tensor_gpu.matmul(goa, gob)
+        oc1 = tensor.empty_f32_2d(13, 17)
+        assert(tensor_gpu.to_cpu_into(oc1, goc1) == 0 and _close(oc1, oc_ref, 13 * 17, 1e-4) == 1)
+        assert(tensor_gpu.set_matmul_variant(best_c) == 0)
+        _z = tensor_gpu.release(goc1); _z = tensor_gpu.release(goc0)
+
+        # FP16 round-trip & FP16->FP32-accum->FP16 GEMM (odd 13x19 @ 19x17)
+        a16 = tensor_gpu.to_fp16(goa)
+        b16 = tensor_gpu.to_fp16(gob)
+        assert(a16 > 0 and b16 > 0)
+        c16 = tensor_gpu.matmul_fp16_out16(a16, b16)
+        assert(c16 > 0)
+        c16_f32 = tensor_gpu.fp16_to_f32(c16)
+        oc16 = tensor.empty_f32_2d(13, 17)
+        assert(tensor_gpu.to_cpu_into(oc16, c16_f32) == 0 and _close(oc16, oc_ref, 13 * 17, 1e-2) == 1)
+        _z = tensor_gpu.release(c16_f32); _z = tensor_gpu.release_fp16(c16)
+        _z = tensor_gpu.release_fp16(b16); _z = tensor_gpu.release_fp16(a16)
+
+        # INT8 round-trip & INT8->FP32-accum GEMM (4x VRAM savings, odd 13x19 @ 19x17)
+        a8 = tensor_gpu.to_i8(goa, 0.5)
+        b8 = tensor_gpu.to_i8(gob, 0.5)
+        assert(a8 > 0 and b8 > 0)
+        c8_f32 = tensor_gpu.matmul_i8(a8, 0.5, b8, 0.5)
+        assert(c8_f32 > 0)
+        oc8 = tensor.empty_f32_2d(13, 17)
+        assert(tensor_gpu.to_cpu_into(oc8, c8_f32) == 0 and _close(oc8, oc_ref, 13 * 17, 0.08) == 1)
+        _z = tensor_gpu.release(c8_f32); _z = tensor_gpu.release_i8(b8); _z = tensor_gpu.release_i8(a8)
+        _z = tensor_gpu.release(gob); _z = tensor_gpu.release(goa)
+        print("PASS tensor_gpu mixed-precision FP16/INT8 + odd-shape 13x19x17 numerical stability")
+
+        # 10) Full GPU-resident training loop (2-layer MLP: forward -> MSE grad -> backward -> SGD in 100% VRAM!)
+        tx_cpu = tensor.from_f64_to_f32(tensor.rand_uniform_2d(16, 8, 91, 1.0))
+        tw_true = tensor.from_f64_to_f32(tensor.rand_uniform_2d(8, 4, 92, 0.5))
+        ty_cpu = tensor.matmul_f32(tx_cpu, tw_true)
+        tw1_cpu = tensor.from_f64_to_f32(tensor.rand_uniform_2d(8, 16, 93, 0.4))
+        tw2_cpu = tensor.from_f64_to_f32(tensor.rand_uniform_2d(16, 4, 94, 0.4))
+
+        gtx = tensor_gpu.from_cpu(tx_cpu); gty = tensor_gpu.from_cpu(ty_cpu)
+        gtw1 = tensor_gpu.from_cpu(tw1_cpu); gtw2 = tensor_gpu.from_cpu(tw2_cpu)
+        gtz1 = tensor_gpu.empty(16, 16); gth1 = tensor_gpu.empty(16, 16); gtp = tensor_gpu.empty(16, 4)
+        gtgp = tensor_gpu.empty(16, 4); gtgw2 = tensor_gpu.empty(16, 4); gtgh1 = tensor_gpu.empty(16, 16)
+        gtgz1 = tensor_gpu.empty(16, 16); gtgw1 = tensor_gpu.empty(8, 16)
+
+        pred_buf = tensor.empty_f32_2d(16, 4)
+        loss_init = 0.0
+        loss_end = 0.0
+        for step in 0..40 {
+            assert(tensor_gpu.matmul_into(gtz1, gtx, gtw1) == 0)
+            assert(tensor_gpu.relu_into(gth1, gtz1) == 0)
+            assert(tensor_gpu.matmul_into(gtp, gth1, gtw2) == 0)
+            if step == 0 or step == 39 {
+                assert(tensor_gpu.to_cpu_into(pred_buf, gtp) == 0)
+                acc_l = 0.0
+                for li in 0..64 {
+                    d = tensor.get_f32(pred_buf, li) - tensor.get_f32(ty_cpu, li)
+                    acc_l = acc_l + d * d
+                }
+                if step == 0 { loss_init = acc_l / 64.0 } else { loss_end = acc_l / 64.0 }
+            }
+            assert(tensor_gpu.mse_grad_into(gtgp, gtp, gty) == 0)
+            assert(tensor_gpu.linear_backward_into(gtgh1, gtgw2, gth1, gtw2, gtgp) == 0)
+            assert(tensor_gpu.relu_backward_into(gtgz1, gtz1, gtgh1) == 0)
+            assert(tensor_gpu.linear_backward_into(0, gtgw1, gtx, gtw1, gtgz1) == 0)
+            assert(tensor_gpu.sgd_step(gtw2, gtgw2, 0.2) == 0)
+            assert(tensor_gpu.sgd_step(gtw1, gtgw1, 0.2) == 0)
+        }
+        assert(loss_end < loss_init * 0.25)
+        _z = tensor_gpu.release(gtgw1); _z = tensor_gpu.release(gtgz1); _z = tensor_gpu.release(gtgh1)
+        _z = tensor_gpu.release(gtgw2); _z = tensor_gpu.release(gtgp); _z = tensor_gpu.release(gtp)
+        _z = tensor_gpu.release(gth1); _z = tensor_gpu.release(gtz1); _z = tensor_gpu.release(gtw2)
+        _z = tensor_gpu.release(gtw1); _z = tensor_gpu.release(gty); _z = tensor_gpu.release(gtx)
+        print("PASS tensor_gpu 100% VRAM MLP training (40 SGD steps: loss {loss_init} -> {loss_end})")
+
+        # 11) Lightweight Tensor Graph Compiler (DAG + DCE + Auto-Fusion + Liveness Buffer Reuse)
+        assert(tensor_gpu.graph_begin() == 0)
+        nx = tensor_gpu.graph_input(gx)
+        nw1 = tensor_gpu.graph_input(gw1)
+        nw2 = tensor_gpu.graph_input(gw2)
+        # Live chain: y = scale(relu(gelu(x @ w1) @ w2), 0.25) -> 2 auto-fusions (MM+GELU, MM+RELU)!
+        n_mm1 = tensor_gpu.graph_matmul(nx, nw1)
+        n_h1 = tensor_gpu.graph_gelu(n_mm1)
+        n_mm2 = tensor_gpu.graph_matmul(n_h1, nw2)
+        n_h2 = tensor_gpu.graph_relu(n_mm2)
+        n_out = tensor_gpu.graph_scale(n_h2, 0.25)
+        # Dead branch (unreachable from n_out -> eliminated by DCE with 0 GPU ops!)
+        n_dead1 = tensor_gpu.graph_matmul(nx, nw1)
+        n_dead2 = tensor_gpu.graph_softmax(n_dead1)
+        assert(n_dead2 > 0)
+
+        g_dag = tensor_gpu.graph_run(n_out)
+        assert(g_dag > 0)
+        assert(tensor_gpu.graph_fused_count() == 2)
+        assert(tensor_gpu.graph_dce_count() == 2)
+        assert(tensor_gpu.graph_reused_count() >= 2)
+        dag_gpu = tensor.empty_f32_2d(32, 16)
+        assert(tensor_gpu.to_cpu_into(dag_gpu, g_dag) == 0)
+        dag_ref = tensor.scale_f32(tensor.relu_f32(tensor.matmul_f32(h_ref, w2_cpu)), 0.25)
+        assert(_close(dag_gpu, dag_ref, 32 * 16, 1e-3) == 1)
+        _z = tensor_gpu.release(g_dag)
+        print("PASS tensor_gpu Graph Compiler (fused={tensor_gpu.graph_fused_count()}, dce={tensor_gpu.graph_dce_count()}, reused={tensor_gpu.graph_reused_count()})")
 
         assert(tensor_gpu.shutdown() == 0)
         assert(tensor_gpu.mem_used() == 0 and tensor_gpu.mem_pooled() == 0)
