@@ -62,13 +62,13 @@ Default `gcc -O2` and `rustc -O` target baseline `x86_64` (SSE2), whereas STRATA
 
 Measured on Linux `x86_64` (`Intel Core i5-8265U` AVX2) via `python3 suite/run_suite.py` (2 warmups + 7 measured runs, median wall time, identical checksums verified across all compilers; `gcc 16.2.1`, `rustc 1.100.0 -C strip=symbols`; C and Rust dynamically link `libc`, while STRATA emits static zero-`libc` ELF64; full report in [suite/reports/latest.json](suite/reports/latest.json)). Detected layers: `hash_table` = **`Core 4`**, other 4 = **`Core 3`**.
 
-| Workload | STRATA (`Core 3–4`) | C (`-O0`) | C (`-O2`) | C (`-O3 -march=native`) | Rust (`-O`) | Rust (`opt=3 native`) | STRATA Size |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| **`soa_vs_aos`** (`Core 3`, 2M rows, AVX2 `SIMD=2`) | **48.91 ms** | 65.62 ms | 51.70 ms | 50.32 ms | 52.11 ms | 52.10 ms | **1,248 B** |
-| **`memory_bw`** (`Core 3`, L1/L2/RAM, AVX2 `SIMD=1`) | **10.83 ms** | 51.31 ms | 15.13 ms | 13.22 ms | 12.23 ms | 10.37 ms | **1,440 B** |
-| **`matmul`** (`Core 3`, 192×192 tiled, AVX2 `SIMD=1`) | **8.77 ms** | 34.88 ms | 10.95 ms | 5.43 ms | 9.26 ms | 34.12 ms | **2,336 B** |
-| **`sorting`** (`Core 3`, 200K Heapsort) | **62.79 ms** | 90.48 ms | 39.76 ms | 52.48 ms | 56.81 ms | 58.39 ms | **1,632 B** |
-| **`hash_table`** (`Core 4`, open addressing + `Option<i64>`) | **11.33 ms** | 16.71 ms | 10.02 ms | 10.00 ms | 9.19 ms | 9.37 ms | **1,440 B** |
+| Workload | Sources | STRATA (`Core 3–4`) | C (`-O0`) | C (`-O2`) | C (`-O3 -march=native`) | Rust (`-O`) | Rust (`opt=3 native`) | STRATA Size |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| **`soa_vs_aos`** (`Core 3`, 2M rows, AVX2 `SIMD=2`) | [main.core](suite/performance/soa_vs_aos/main.core) · [ref.c](suite/performance/soa_vs_aos/ref.c) · [ref.rs](suite/performance/soa_vs_aos/ref.rs) | **48.91 ms** | 65.62 ms | 51.70 ms | 50.32 ms | 52.11 ms | 52.10 ms | **1,248 B** |
+| **`memory_bw`** (`Core 3`, L1/L2/RAM, AVX2 `SIMD=1`) | [main.core](suite/performance/memory_bw/main.core) · [ref.c](suite/performance/memory_bw/ref.c) · [ref.rs](suite/performance/memory_bw/ref.rs) | **10.83 ms** | 51.31 ms | 15.13 ms | 13.22 ms | 12.23 ms | 10.37 ms | **1,440 B** |
+| **`matmul`** (`Core 3`, 192×192 tiled, AVX2 `SIMD=1`) | [main.core](suite/performance/matmul/main.core) · [ref.c](suite/performance/matmul/ref.c) · [ref.rs](suite/performance/matmul/ref.rs) | **8.77 ms** | 34.88 ms | 10.95 ms | 5.43 ms | 9.26 ms | 34.12 ms | **2,336 B** |
+| **`sorting`** (`Core 3`, 200K Heapsort) | [main.core](suite/performance/sorting/main.core) · [ref.c](suite/performance/sorting/ref.c) · [ref.rs](suite/performance/sorting/ref.rs) | **62.79 ms** | 90.48 ms | 39.76 ms | 52.48 ms | 56.81 ms | 58.39 ms | **1,632 B** |
+| **`hash_table`** (`Core 4`, open addressing + `Option<i64>`) | [main.core](suite/performance/hash_table/main.core) · [ref.c](suite/performance/hash_table/ref.c) · [ref.rs](suite/performance/hash_table/ref.rs) | **11.33 ms** | 16.71 ms | 10.02 ms | 10.00 ms | 9.19 ms | 9.37 ms | **1,440 B** |
 
 All 5 workloads pass `@mutate(100)` mutation testing, unconditional W^X, and bit-for-bit reproducible ELF64 verification.
 
@@ -76,11 +76,27 @@ All 5 workloads pass `@mutate(100)` mutation testing, unconditional W^X, and bit
 
 Measured on the same Linux `x86_64` host (`gcc 16.2.1`, `rustc 1.100.0`, OpenJDK, Node.js, Python 3.14; 3-run medians, identical exit codes verified across all languages):
 
-| Benchmark | STRATA (`Core 2`) | C (`-O2`) | C (`-O3 -march=native`) | Rust (`-O`) | Rust (`opt=3 native`) | Java (OpenJDK) | Node.js (V8) | Python 3.14 | STRATA Size |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **SoA Table** (`10M` rows, 160 MB) | **134.5 ms** | 136.5 ms | 120.7 ms | 129.1 ms | 120.6 ms | 252.2 ms | 417.6 ms | 5964.6 ms | **544 B** |
-| **File I/O** (`50K` writes + `1.6 MB` copy) | **30.6 ms** | 32.9 ms | 32.3 ms | 34.5 ms | 33.8 ms | 141.3 ms | 295.8 ms | 92.5 ms | **900 B** |
-| **Recursive `fib(35)`** | **125.6 ms** | 35.1 ms | 37.7 ms | 50.3 ms | 52.9 ms | 137.6 ms | 485.7 ms | 2678.4 ms | **520 B** |
+| Benchmark | Sources | STRATA (`Core 2`) | C (`-O2`) | C (`-O3 -march=native`) | Rust (`-O`) | Rust (`opt=3 native`) | Java (OpenJDK) | Node.js (V8) | Python 3.14 | STRATA Size |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **SoA Table** (`10M` rows, 160 MB) | [soa_table.core](benchmarks/soa_table.core) · [soa_table.c](benchmarks/soa_table.c) · [soa_table.rs](benchmarks/soa_table.rs) | **134.5 ms** | 136.5 ms | 120.7 ms | 129.1 ms | 120.6 ms | 252.2 ms | 417.6 ms | 5964.6 ms | **544 B** |
+| **File I/O** (`50K` writes + `1.6 MB` copy) | [file_io.core](benchmarks/file_io.core) · [file_io.c](benchmarks/file_io.c) · [file_io.rs](benchmarks/file_io.rs) | **30.6 ms** | 32.9 ms | 32.3 ms | 34.5 ms | 33.8 ms | 141.3 ms | 295.8 ms | 92.5 ms | **900 B** |
+| **Recursive `fib(35)`** | [fib35.core](benchmarks/fib35.core) · [fib35.c](benchmarks/fib35.c) · [fib35.rs](benchmarks/fib35.rs) | **125.6 ms** | 35.1 ms | 37.7 ms | 50.3 ms | 52.9 ms | 137.6 ms | 485.7 ms | 2678.4 ms | **520 B** |
+
+#### A2b. Core 0–8 Layer Comparison (Memory, Cost & Verified Runnable Files)
+
+Every STRATA layer compiles down to the same zero-`libc` W^X native binary; higher layers add ergonomics and structure without introducing a tracing GC:
+
+| Layer | Name | Key Features | Memory Model | Typical Overhead vs `Core 2` | Verified Runnable Files |
+|---|---|---|---|---|---|
+| **`Core 0`** | Raw Substrate | Straight-line arithmetic, `file_write`, `exit` (0 functions/loops/branches) | Immediate / stack (`~500 B` ELF64) | `1.00×` (minimal binary) | [core0_raw.core](examples/levels/core0_raw.core) · [core0_const_exit.core](examples/levels/core0_const_exit.core) |
+| **`Core 1`** | Structured Assembly | `core1 fn`, `@arch`, explicit registers (`rdi/rsi/rdx/rcx`), `syscall`, `mfence` | Raw static / stack | `1.00×` (hardware floor) | [core1_asm.core](examples/levels/core1_asm.core) · [core1_mfence_imm.core](examples/levels/core1_mfence_imm.core) |
+| **`Core 2`** | Portable Anchor | `fn`, `loop`, `for`, `table` SoA, `buf`, `struct`, `enum` | Static `.bss` / stack (`0` heap) | `1.00×` (`1–2 KB` bin) | [soa_table.core](benchmarks/soa_table.core) · [fib35.core](benchmarks/fib35.core) · [core2_imperative.core](examples/levels/core2_imperative.core) |
+| **`Core 3`** | Contracts & Tests | `test`, `assert`, `@mutate(100)`, `@pure`, `@no_alloc`, `defer` | Static `.bss` / stack (`0 B` test cost) | `1.00×` (`0 B` in prod) | [matmul/main.core](suite/performance/matmul/main.core) · [memory_bw/main.core](suite/performance/memory_bw/main.core) · [soa_vs_aos/main.core](suite/performance/soa_vs_aos/main.core) · [sorting/main.core](suite/performance/sorting/main.core) |
+| **`Core 4`** | Arenas & Typed Errors | `Option<T>`, `Result<T, E>`, `?`, `std.arena`, `std.list`/`dict` | Explicit arenas (`mmap` + `defer`) | `1.04×` (`table`+`Option`), `1.4×` (`arena.ld64`) | [hash_table/main.core](suite/performance/hash_table/main.core) · [core4_arena.core](examples/levels/core4_arena.core) · [core4_arena_collections.core](examples/levels/core4_arena_collections.core) |
+| **`Core 5`** | Ergonomics | `scope`, UFCS, `for-in`, `fmt`, `std.tensor`, `std.ui` | Scoped arenas (`-g` `0xDD` poison) | `1.0×` (0 B when unused) | [ergonomics_demo.core](examples/ergonomics_demo.core) · [tensor_bench.core](examples/tensor_bench.core) · [core5_ergonomics.core](examples/levels/core5_ergonomics.core) |
+| **`Core 6`** | Zero-GC OOP | `class`, `value class`, `soa class`, `interface`, `with`, `deinit` | Explicit arena (`alloc_local`, 0 `mfence`) | `1.0–1.1×` (`soa class` / inline setters) | [core6_classes.core](examples/c67/core6_classes.core) · [core6_value_soa.core](examples/c67/core6_value_soa.core) · [core6_oop.core](examples/levels/core6_oop.core) |
+| **`Core 7`** | Deterministic ARC | `@shared class`, slab ARC + Perceus reuse, `weak`, `borrow`, `@no_rc`, `fused` | Slab ARC (`0` tracing GC / `0` STW) | `1.0–1.4×` (`@no_rc`/`fused`/Perceus, `~16 KB`) | [core7_packet_fused.core](examples/c67/core7_packet_fused.core) · [core7_shared_arc.core](examples/c67/core7_shared_arc.core) · [core7_perceus_reuse.core](examples/levels/core7_perceus_reuse.core) |
+| **`Core 8`** | Dataflow Pipelines | `block`, `@rate(in:, out:)`, `\|>`, `Outcome` (`Ok`/`Buffered`/`Dropped`) | Zero-alloc static pipeline lowering | `1.0×` (lowered directly by `stratac`) | [log_audit_pipeline.core](examples/log_audit_pipeline.core) · [log_rate_budget_demo.core](examples/log_rate_budget_demo.core) |
 
 #### A3. Tensor, Autograd & Opt-In Vulkan Compute (`examples/tensor_bench.core`, `examples/vulkan_bench.core` — `Core 5`, zero GC / zero ARC)
 
@@ -209,15 +225,18 @@ Every `.core` file uses the **same extension** inside a **strict onion** — lay
 <details>
 <summary><b>Code Examples per Level (<code>Core 0</code> – <code>Core 8</code>; full Core 8 pipelines → <code>examples/level8/</code>, <a href="docs/CORE8.md">docs/CORE8.md</a>)</b></summary>
 
-**Core 0 — raw substrate** *(straight-line machine code: no functions, branches, loops, or stdlib — ~500 B static ELF64)*
+**Core 0 — raw substrate** *(straight-line x86-64 machine code: FNV-1a hash + `file_write`, 0 functions, 0 branches, 0 loops, 0 `libc` — ~500 B static ELF64)*
 ```core
 @core(0)
-file_write(1, "STRATA Core 0: raw substrate\n")
-code = (6 * 7) - 42
-exit(code)
+file_write(1, "STRATA Core 0: straight-line FNV-1a(\"ST\")\n")
+seed = 2166136261
+h1 = (seed ^ 83) * 16777619
+h2 = (h1 ^ 84) * 16777619
+tag = h2 & 255
+exit(tag - 194)
 ```
 
-**Core 1 — hardware & direct OS syscalls** *(`core1 fn`, `@arch`, explicit registers, `syscall`, `mfence`, `clobbers`)*
+**Core 1 — hardware & direct OS syscalls** *(`core1 fn`, `@arch`, explicit 4-register arithmetic, direct Linux `getpid` `syscall`, `mfence`, `clobbers`)*
 ```core
 @core(1)
 @arch(x86_64)
@@ -228,15 +247,19 @@ core1 fn sys_getpid() -> i64 clobbers(rax, rcx, r11) {
 }
 
 @arch(x86_64)
-core1 fn add_fenced(a: i64, b: i64) -> i64 clobbers(rax) {
+core1 fn sum4_fenced(a: i64, b: i64, c: i64, d: i64) -> i64 clobbers(rax) {
     mfence
     rax = rdi
     rax += rsi
+    rax += rdx
+    rax += rcx
     ret
 }
 
+file_write(1, "STRATA Core 1: direct Linux syscall + fenced 4-reg sum\n")
 pid = sys_getpid()
-exit(add_fenced(pid, 0) - pid)
+total = sum4_fenced(pid, 10, 20, 12)
+exit(total - pid - 42)
 ```
 
 **Core 2 — imperative**
