@@ -146,6 +146,28 @@ Every STRATA layer compiles down to the same zero-`libc` W^X native binary; high
 | **MLP `f32` (`32→64→10`, b=32, 500 steps)** | **20.7 ms** | 44.2 ms | — | **`2.1×` faster** |
 | **DOT `f64` / `f32` (`1M × 20`)** | **19.9 ms / 8.6 ms** | 27.6 ms / 9.4 ms | — | **`1.39×` / `1.09×` faster** |
 
+**4) Head-to-head Local ML Stack: STRATA (Vulkan + CPU 4T) vs `llama.cpp` (`ggml` 4T) vs PyTorch 2.16 vs TensorFlow 2.22 vs NumPy 2.5.5** — sequential runs on the same laptop (**Intel Core i5-8265U 4C/8T** + **Intel UHD Graphics 620**, all CPU engines at **4 threads**, `llama.cpp` built with `-O3 -march=native` + `llamafile/sgemm` + OpenMP):
+
+*Table 4a — `512×512 f32` (lower ms is better):*
+
+| Op | **STRATA GPU (Vulkan)** | **STRATA CPU (4T)** | `llama.cpp` (4T) | PyTorch 2.16 (4T) | TensorFlow 2.22 (4T) | NumPy 2.5.5 |
+|---|---:|---:|---:|---:|---:|---:|
+| **GEMM** | `1.695 ms` (`158.3 GF/s`) | `1.982 ms` (`135.4 GF/s`) | `4.974 ms` (`54.0 GF/s`) | **`1.470 ms` (`182.6 GF/s`)** | `5.965 ms` (`45.0 GF/s`) | `2.926 ms` (`91.7 GF/s`) |
+| **GEMM+GELU** | **`1.730 ms`** | `2.090 ms` | `4.223 ms` | `2.044 ms` | `18.854 ms` | — |
+| **Softmax** | **`0.195 ms`** | `0.332 ms` | `0.601 ms` | `0.495 ms` | `2.026 ms` | — |
+| **LayerNorm** | `0.203 ms` | **`0.164 ms`** | `0.395 ms` | `0.256 ms` | `14.116 ms` | — |
+| **Full FFN (4 ops)** | **`3.861 ms`** | `5.391 ms` | `4.996 ms` | `5.306 ms` | `37.965 ms` | — |
+
+*Table 4b — `1024×1024 f32` (lower ms is better):*
+
+| Op | **STRATA GPU (Vulkan)** | **STRATA CPU (4T)** | `llama.cpp` (4T) | PyTorch 2.16 (4T) | TensorFlow 2.22 (4T) | NumPy 2.5.5 |
+|---|---:|---:|---:|---:|---:|---:|
+| **GEMM** | **`12.960 ms` (`165.7 GF/s`)** | `15.288 ms` (`140.4 GF/s`) | `13.767 ms` (`156.0 GF/s`) | `14.117 ms` (`152.1 GF/s`) | `21.978 ms` (`97.7 GF/s`) | `17.996 ms` (`119.3 GF/s`) |
+| **GEMM+GELU** | **`13.718 ms`** | `15.924 ms` | `14.597 ms` | `22.024 ms` | `31.705 ms` | — |
+| **Softmax** | **`0.582 ms`** | `1.112 ms` | `1.023 ms` | `1.192 ms` | `2.045 ms` | — |
+| **LayerNorm** | `0.581 ms` | **`0.567 ms`** | `0.734 ms` | `0.683 ms` | `11.364 ms` | — |
+| **Full FFN (4 ops)** | **`27.892 ms`** | `37.627 ms` | `29.873 ms` | `43.092 ms` | `63.225 ms` | — |
+
 *(Default builds remain 100% static and `PT_INTERP`-free; pass `--cuda` for NVIDIA `libcuda.so.1` PTX JIT or `--vulkan` for `libvulkan.so.1` SPIR-V 1.3 compute dispatch — `std.tensor_gpu.init()` auto-selects CUDA first, then Vulkan, then CPU.)*
 
 **TPU / XLA (`std.xla`, StableHLO):** a TPU has no public ISA and no kernels, so there is no PTX to emit — the only backend is a **StableHLO** graph compiled by XLA. [`std/xla.core`](std/xla.core) emits those modules for the same six benchmark operations, and [`suite/tpu_bench/tpu_run.py`](suite/tpu_bench/tpu_run.py) compiles/runs them through PJRT (TPU, GPU or CPU — same code path as `jax.jit`). Every operation ships as an `_f32` **and** a `_bf16` variant (the MXU only executes bf16/int8, so `f32` is always an emulated path) at `512²`/`1024²`/`2048²`, and each run prints `STRATA_TPU_RESULT` next to a `JAX_TPU_RESULT` baseline. That comparison is **% of peak**, not kernels: on TPU all the tiling/scheduling is XLA's. See [suite/tpu_bench/README.md](suite/tpu_bench/README.md).
