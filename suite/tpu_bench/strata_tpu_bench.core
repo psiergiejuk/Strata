@@ -1,0 +1,32 @@
+//! STRATA TPU benchmark — emituje moduły **StableHLO** dla 512² i 1024².
+//!
+//! Sam nie liczy nic na TPU: wypisuje tekst modułów (separator `@@@`), a `suite/tpu_bench/tpu_run.py`
+//! kompiluje je przez PJRT/XLA i mierzy. Ten sam podział jak przy CUDA (tam: PTX → `libcuda.so`).
+//!
+//!   ./build/strata run suite/tpu_bench/strata_tpu_bench.core > /tmp/modules.txt
+//!   python3 suite/tpu_bench/tpu_run.py --modules /tmp/modules.txt
+
+import std.sys
+import std.xla
+
+fn dump(len: i64) -> i64 {
+    print("@@@")
+    _z = sys.write(1, xla.text(), len)
+    print("")
+    return 0
+}
+
+print("--- STRATA TPU/StableHLO modules ---")
+
+for s in 0..2 {
+    n = 512
+    if s == 1 { n = 1024 }
+    _z = dump(xla.gemm_f32(n))
+    _z = dump(xla.gemm_bf16(n))
+    _z = dump(xla.gelu_gemm_f32(n))
+    _z = dump(xla.softmax_f32(n))
+    _z = dump(xla.layernorm_f32(n))
+    _z = dump(xla.ffn_f32(n))
+}
+
+print("--- end ---")

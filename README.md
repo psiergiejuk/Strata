@@ -147,6 +147,8 @@ Every STRATA layer compiles down to the same zero-`libc` W^X native binary; high
 
 *(Default builds remain 100% static and `PT_INTERP`-free; pass `--cuda` for NVIDIA `libcuda.so.1` PTX JIT or `--vulkan` for `libvulkan.so.1` SPIR-V 1.3 compute dispatch — `std.tensor_gpu.init()` auto-selects CUDA first, then Vulkan, then CPU.)*
 
+**TPU / XLA (`std.xla`, StableHLO):** a TPU has no public ISA and no kernels, so there is no PTX to emit — the only backend is a **StableHLO** graph compiled by XLA. [`std/xla.core`](std/xla.core) emits those modules for the same six benchmark operations, and [`suite/tpu_bench/tpu_run.py`](suite/tpu_bench/tpu_run.py) compiles/runs them through PJRT (TPU, GPU or CPU — same code path as `jax.jit`) and prints `STRATA_TPU_RESULT` next to a `JAX_TPU_RESULT` baseline. That comparison is **% of peak**, not kernels: on TPU all the tiling/scheduling is XLA's. See [suite/tpu_bench/README.md](suite/tpu_bench/README.md).
+
 #### A4. Zero-libc Compression (`std.compress` vs System `gzip` & C `zlib`)
 
 Measured on `10×` `build/stratac_all.core` (`~5.09 MB`, identical CRC-32 `1644522257`, zero `libc`, hardware `__mem_ld8/32/64` + `rep movsb`):
