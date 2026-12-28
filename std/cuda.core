@@ -128,18 +128,35 @@ fn _ptx_app(pos: i64, s: []u8) -> i64 {
     return pos + n
 }
 
-fn _ptx_mma_kstep(p: i64) -> i64 {
-    p = _ptx_app(p, " ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%ba0,%ba1,%ba2,%ba3}, [%rd7];\n")
-    p = _ptx_app(p, " ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%bb0,%bb1,%bb2,%bb3}, [%rd8];\n")
-    p = _ptx_app(p, " mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%f0,%f1,%f2,%f3}, {%ba0,%ba1}, {%bb0}, {%f0,%f1,%f2,%f3};\n")
-    p = _ptx_app(p, " mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%f4,%f5,%f6,%f7}, {%ba0,%ba1}, {%bb1}, {%f4,%f5,%f6,%f7};\n")
-    p = _ptx_app(p, " mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%f8,%f9,%f10,%f11}, {%ba0,%ba1}, {%bb2}, {%f8,%f9,%f10,%f11};\n")
-    p = _ptx_app(p, " mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%f12,%f13,%f14,%f15}, {%ba0,%ba1}, {%bb3}, {%f12,%f13,%f14,%f15};\n")
-    p = _ptx_app(p, " mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%f16,%f17,%f18,%f19}, {%ba2,%ba3}, {%bb0}, {%f16,%f17,%f18,%f19};\n")
-    p = _ptx_app(p, " mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%f20,%f21,%f22,%f23}, {%ba2,%ba3}, {%bb1}, {%f20,%f21,%f22,%f23};\n")
-    p = _ptx_app(p, " mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%f24,%f25,%f26,%f27}, {%ba2,%ba3}, {%bb2}, {%f24,%f25,%f26,%f27};\n")
-    p = _ptx_app(p, " mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%f28,%f29,%f30,%f31}, {%ba2,%ba3}, {%bb3}, {%f28,%f29,%f30,%f31};\n")
+fn _ptx_mma_kstep_b(p: i64, bk: i64) -> i64 {
+    if bk == 0 {
+        p = _ptx_app(p, " mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%f0,%f1,%f2,%f3}, {%ba0,%ba1}, {%bb0}, {%f0,%f1,%f2,%f3}; mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%f4,%f5,%f6,%f7}, {%ba0,%ba1}, {%bb1}, {%f4,%f5,%f6,%f7};\n")
+        p = _ptx_app(p, " mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%f8,%f9,%f10,%f11}, {%ba0,%ba1}, {%bb2}, {%f8,%f9,%f10,%f11}; mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%f12,%f13,%f14,%f15}, {%ba0,%ba1}, {%bb3}, {%f12,%f13,%f14,%f15};\n")
+        p = _ptx_app(p, " mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%f16,%f17,%f18,%f19}, {%ba2,%ba3}, {%bb0}, {%f16,%f17,%f18,%f19}; mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%f20,%f21,%f22,%f23}, {%ba2,%ba3}, {%bb1}, {%f20,%f21,%f22,%f23};\n")
+        p = _ptx_app(p, " mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%f24,%f25,%f26,%f27}, {%ba2,%ba3}, {%bb2}, {%f24,%f25,%f26,%f27}; mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%f28,%f29,%f30,%f31}, {%ba2,%ba3}, {%bb3}, {%f28,%f29,%f30,%f31};\n")
+    } else {
+        p = _ptx_app(p, " mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%f0,%f1,%f2,%f3}, {%ba4,%ba5}, {%bb4}, {%f0,%f1,%f2,%f3}; mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%f4,%f5,%f6,%f7}, {%ba4,%ba5}, {%bb5}, {%f4,%f5,%f6,%f7};\n")
+        p = _ptx_app(p, " mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%f8,%f9,%f10,%f11}, {%ba4,%ba5}, {%bb6}, {%f8,%f9,%f10,%f11}; mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%f12,%f13,%f14,%f15}, {%ba4,%ba5}, {%bb7}, {%f12,%f13,%f14,%f15};\n")
+        p = _ptx_app(p, " mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%f16,%f17,%f18,%f19}, {%ba6,%ba7}, {%bb4}, {%f16,%f17,%f18,%f19}; mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%f20,%f21,%f22,%f23}, {%ba6,%ba7}, {%bb5}, {%f20,%f21,%f22,%f23};\n")
+        p = _ptx_app(p, " mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%f24,%f25,%f26,%f27}, {%ba6,%ba7}, {%bb6}, {%f24,%f25,%f26,%f27}; mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%f28,%f29,%f30,%f31}, {%ba6,%ba7}, {%bb7}, {%f28,%f29,%f30,%f31};\n")
+    }
     return p
+}
+
+fn _ptx_mma_kstep(p: i64) -> i64 {
+    p = _ptx_app(p, " ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%ba0,%ba1,%ba2,%ba3}, [%rd7]; ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%bb0,%bb1,%bb2,%bb3}, [%rd8];\n")
+    return _ptx_mma_kstep_b(p, 0)
+}
+
+fn _ptx_mma_pipe4(p: i64) -> i64 {
+    p = _ptx_app(p, " ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%ba0,%ba1,%ba2,%ba3}, [%rd7]; ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%bb0,%bb1,%bb2,%bb3}, [%rd8];\n")
+    p = _ptx_app(p, " ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%ba4,%ba5,%ba6,%ba7}, [%rd7+16]; ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%bb4,%bb5,%bb6,%bb7}, [%rd8+1152];\n")
+    p = _ptx_mma_kstep_b(p, 0)
+    p = _ptx_app(p, " ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%ba0,%ba1,%ba2,%ba3}, [%rd7+32]; ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%bb0,%bb1,%bb2,%bb3}, [%rd8+2304];\n")
+    p = _ptx_mma_kstep_b(p, 1)
+    p = _ptx_app(p, " ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%ba4,%ba5,%ba6,%ba7}, [%rd7+48]; ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%bb4,%bb5,%bb6,%bb7}, [%rd8+3456];\n")
+    p = _ptx_mma_kstep_b(p, 0)
+    return _ptx_mma_kstep_b(p, 1)
 }
 
 fn _ptx_mma_st(p: i64, rm: []u8, cn: []u8, f0: []u8, f1: []u8, f2: []u8, f3: []u8, lbl: []u8) -> i64 {
@@ -702,7 +719,7 @@ fn _emit_ptx_mma(p: i64) -> i64 {
     p = _ptx_app(p, " .param .u64 pA, .param .u64 pB, .param .u64 pC, .param .u32 pM, .param .u32 pN, .param .u32 pK) {\n")
     # Double-buffered smem: 2 x (As[128x40 f16 = 10240 B] + Bs[32x72 f16 = 4608 B]) = 29696 B (0 bank conflicts, 2 blocks/SM = 50% occ on T4)
     p = _ptx_app(p, " .shared .align 16 .b32 Sm[7424];\n")
-    p = _ptx_app(p, " .reg .pred %p<12>; .reg .u32 %r<32>; .reg .b16 %h<4>; .reg .b32 %ba<4>, %bb<4>, %bt<4>, %bu<4>, %bv<4>; .reg .u64 %rd<24>; .reg .f32 %f<32>;\n")
+    p = _ptx_app(p, " .reg .pred %p<12>; .reg .u32 %r<32>; .reg .b16 %h<4>; .reg .b32 %ba<8>, %bb<8>, %bt<4>, %bu<4>, %bv<4>; .reg .u64 %rd<24>; .reg .f32 %f<32>;\n")
     p = _ptx_app(p, " ld.param.u64 %rd0, [pA]; ld.param.u64 %rd1, [pB]; ld.param.u64 %rd2, [pC];\n")
     p = _ptx_app(p, " ld.param.u32 %r0, [pM]; ld.param.u32 %r1, [pN]; ld.param.u32 %r2, [pK];\n")
     p = _ptx_app(p, " mov.u32 %r3, %tid.x; mov.u32 %r4, %tid.y; mov.u32 %r5, %ctaid.x; mov.u32 %r6, %ctaid.y;\n")
@@ -717,14 +734,10 @@ fn _emit_ptx_mma(p: i64) -> i64 {
     p = _ptx_app(p, " mad.lo.u32 %r14, %r6, 128, %r12; add.u32 %r14, %r14, %r10;\n")
     p = _ptx_app(p, " mul.lo.u32 %r15, %r11, 2; add.u32 %r15, %r15, %r13; mad.lo.u32 %r15, %r5, 64, %r15;\n")
     # Zero all 32 f32 accumulators (%f0..%f31)
-    p = _ptx_app(p, " mov.f32 %f0,0f00000000; mov.f32 %f1,0f00000000; mov.f32 %f2,0f00000000; mov.f32 %f3,0f00000000;\n")
-    p = _ptx_app(p, " mov.f32 %f4,0f00000000; mov.f32 %f5,0f00000000; mov.f32 %f6,0f00000000; mov.f32 %f7,0f00000000;\n")
-    p = _ptx_app(p, " mov.f32 %f8,0f00000000; mov.f32 %f9,0f00000000; mov.f32 %f10,0f00000000; mov.f32 %f11,0f00000000;\n")
-    p = _ptx_app(p, " mov.f32 %f12,0f00000000; mov.f32 %f13,0f00000000; mov.f32 %f14,0f00000000; mov.f32 %f15,0f00000000;\n")
-    p = _ptx_app(p, " mov.f32 %f16,0f00000000; mov.f32 %f17,0f00000000; mov.f32 %f18,0f00000000; mov.f32 %f19,0f00000000;\n")
-    p = _ptx_app(p, " mov.f32 %f20,0f00000000; mov.f32 %f21,0f00000000; mov.f32 %f22,0f00000000; mov.f32 %f23,0f00000000;\n")
-    p = _ptx_app(p, " mov.f32 %f24,0f00000000; mov.f32 %f25,0f00000000; mov.f32 %f26,0f00000000; mov.f32 %f27,0f00000000;\n")
-    p = _ptx_app(p, " mov.f32 %f28,0f00000000; mov.f32 %f29,0f00000000; mov.f32 %f30,0f00000000; mov.f32 %f31,0f00000000;\n")
+    p = _ptx_app(p, " mov.f32 %f0,0f00000000; mov.f32 %f1,0f00000000; mov.f32 %f2,0f00000000; mov.f32 %f3,0f00000000; mov.f32 %f4,0f00000000; mov.f32 %f5,0f00000000; mov.f32 %f6,0f00000000; mov.f32 %f7,0f00000000;\n")
+    p = _ptx_app(p, " mov.f32 %f8,0f00000000; mov.f32 %f9,0f00000000; mov.f32 %f10,0f00000000; mov.f32 %f11,0f00000000; mov.f32 %f12,0f00000000; mov.f32 %f13,0f00000000; mov.f32 %f14,0f00000000; mov.f32 %f15,0f00000000;\n")
+    p = _ptx_app(p, " mov.f32 %f16,0f00000000; mov.f32 %f17,0f00000000; mov.f32 %f18,0f00000000; mov.f32 %f19,0f00000000; mov.f32 %f20,0f00000000; mov.f32 %f21,0f00000000; mov.f32 %f22,0f00000000; mov.f32 %f23,0f00000000;\n")
+    p = _ptx_app(p, " mov.f32 %f24,0f00000000; mov.f32 %f25,0f00000000; mov.f32 %f26,0f00000000; mov.f32 %f27,0f00000000; mov.f32 %f28,0f00000000; mov.f32 %f29,0f00000000; mov.f32 %f30,0f00000000; mov.f32 %f31,0f00000000;\n")
     # Shared buffer bases: (%rd10,%rd11)=buf0 (As0,Bs0), (%rd12,%rd13)=buf1 (As1,Bs1)
     p = _ptx_app(p, " mov.u64 %rd10, Sm; add.u64 %rd11, %rd10, 10240;\n")
     p = _ptx_app(p, " add.u64 %rd12, %rd10, 14848; add.u64 %rd13, %rd11, 14848;\n")
@@ -758,28 +771,19 @@ fn _emit_ptx_mma(p: i64) -> i64 {
     p = _ptx_app(p, " add.u64 %rd21, %rd18, %rd20; ld.global.nc.v4.b32 {%bu0,%bu1,%bu2,%bu3}, [%rd21];\n")
     p = _ptx_app(p, " ld.global.nc.v4.b32 {%bv0,%bv1,%bv2,%bv3}, [%rd19];\n")
     p = _ptx_app(p, " add.u64 %rd7, %rd10, %rd16; add.u64 %rd8, %rd11, %rd17;\n")
-    p = _ptx_mma_kstep(p)
-    p = _ptx_app(p, " add.u64 %rd7, %rd7, 16; add.u64 %rd8, %rd8, 1152;\n")
-    p = _ptx_mma_kstep(p)
-    p = _ptx_app(p, " add.u64 %rd7, %rd7, 16; add.u64 %rd8, %rd8, 1152;\n")
-    p = _ptx_mma_kstep(p)
-    p = _ptx_app(p, " add.u64 %rd7, %rd7, 16; add.u64 %rd8, %rd8, 1152;\n")
-    p = _ptx_mma_kstep(p)
+    p = _ptx_mma_pipe4(p)
     p = _ptx_app(p, " add.u64 %rd5, %rd12, %rd14; st.shared.v4.b32 [%rd5], {%bt0,%bt1,%bt2,%bt3}; st.shared.v4.b32 [%rd5+5120], {%bu0,%bu1,%bu2,%bu3};\n")
-    p = _ptx_app(p, " add.u64 %rd5, %rd13, %rd15; st.shared.v4.b32 [%rd5], {%bv0,%bv1,%bv2,%bv3};\n")
-    p = _ptx_app(p, " bar.sync 0;\n")
-    p = _ptx_app(p, " mov.u64 %rd3, %rd10; mov.u64 %rd10, %rd12; mov.u64 %rd12, %rd3;\n")
-    p = _ptx_app(p, " mov.u64 %rd3, %rd11; mov.u64 %rd11, %rd13; mov.u64 %rd13, %rd3;\n")
+    p = _ptx_app(p, " add.u64 %rd5, %rd13, %rd15; st.shared.v4.b32 [%rd5], {%bv0,%bv1,%bv2,%bv3}; bar.sync 0;\n")
+    p = _ptx_app(p, " mov.u64 %rd3, %rd10; mov.u64 %rd10, %rd12; mov.u64 %rd12, %rd3; mov.u64 %rd3, %rd11; mov.u64 %rd11, %rd13; mov.u64 %rd13, %rd3;\n")
     p = _ptx_app(p, " add.u64 %rd18, %rd18, 64; add.u64 %rd19, %rd19, %rd6; add.u32 %r16, %r16, 32; bra TCF_L;\n")
     p = _ptx_app(p, "TCF_E: add.u64 %rd7, %rd10, %rd16; add.u64 %rd8, %rd11, %rd17;\n")
-    p = _ptx_mma_kstep(p)
-    p = _ptx_app(p, " add.u64 %rd7, %rd7, 16; add.u64 %rd8, %rd8, 1152;\n")
-    p = _ptx_mma_kstep(p)
-    p = _ptx_app(p, " add.u64 %rd7, %rd7, 16; add.u64 %rd8, %rd8, 1152;\n")
-    p = _ptx_mma_kstep(p)
-    p = _ptx_app(p, " add.u64 %rd7, %rd7, 16; add.u64 %rd8, %rd8, 1152;\n")
-    p = _ptx_mma_kstep(p)
-    p = _ptx_app(p, " bra TC_DONE;\n")
+    p = _ptx_mma_pipe4(p)
+    # Branchless vectorized v2 epilogue (interior tile guaranteed in-bounds & 8B-aligned!)
+    p = _ptx_app(p, " mad.lo.u32 %r19, %r14, %r1, %r15; mul.wide.u32 %rd9, %r19, 4; add.u64 %rd9, %rd2, %rd9; mul.wide.u32 %rd4, %r1, 32;\n")
+    p = _ptx_app(p, " st.global.v2.f32 [%rd9+0], {%f0,%f1}; st.global.v2.f32 [%rd9+32], {%f4,%f5}; st.global.v2.f32 [%rd9+64], {%f8,%f9}; st.global.v2.f32 [%rd9+96], {%f12,%f13}; add.u64 %rd9, %rd9, %rd4;\n")
+    p = _ptx_app(p, " st.global.v2.f32 [%rd9+0], {%f2,%f3}; st.global.v2.f32 [%rd9+32], {%f6,%f7}; st.global.v2.f32 [%rd9+64], {%f10,%f11}; st.global.v2.f32 [%rd9+96], {%f14,%f15}; add.u64 %rd9, %rd9, %rd4;\n")
+    p = _ptx_app(p, " st.global.v2.f32 [%rd9+0], {%f16,%f17}; st.global.v2.f32 [%rd9+32], {%f20,%f21}; st.global.v2.f32 [%rd9+64], {%f24,%f25}; st.global.v2.f32 [%rd9+96], {%f28,%f29}; add.u64 %rd9, %rd9, %rd4;\n")
+    p = _ptx_app(p, " st.global.v2.f32 [%rd9+0], {%f18,%f19}; st.global.v2.f32 [%rd9+32], {%f22,%f23}; st.global.v2.f32 [%rd9+64], {%f26,%f27}; st.global.v2.f32 [%rd9+96], {%f30,%f31}; ret;\n")
     # --- General/boundary path (odd M, N, K) ---
     p = _ptx_app(p, "TCG: mov.u32 %r16, 0;\n")
     p = _ptx_app(p, "TCG_T: setp.ge.u32 %p0, %r16, %r2; @%p0 bra TC_DONE;\n")
@@ -802,14 +806,10 @@ fn _emit_ptx_mma(p: i64) -> i64 {
     p = _ptx_app(p, "TCG_ME: bar.sync 0; add.u32 %r16, %r16, 32; bra TCG_T;\n")
     # Store 8 MMA tiles (32 f32 outputs per lane)
     p = _ptx_app(p, "TC_DONE:\n")
-    p = _ptx_mma_st(p, "0", "0", "%f0", "%f1", "%f2", "%f3", "T00")
-    p = _ptx_mma_st(p, "0", "8", "%f4", "%f5", "%f6", "%f7", "T01")
-    p = _ptx_mma_st(p, "0", "16", "%f8", "%f9", "%f10", "%f11", "T02")
-    p = _ptx_mma_st(p, "0", "24", "%f12", "%f13", "%f14", "%f15", "T03")
-    p = _ptx_mma_st(p, "16", "0", "%f16", "%f17", "%f18", "%f19", "T10")
-    p = _ptx_mma_st(p, "16", "8", "%f20", "%f21", "%f22", "%f23", "T11")
-    p = _ptx_mma_st(p, "16", "16", "%f24", "%f25", "%f26", "%f27", "T12")
-    p = _ptx_mma_st(p, "16", "24", "%f28", "%f29", "%f30", "%f31", "T13")
+    p = _ptx_mma_st(p, "0", "0", "%f0", "%f1", "%f2", "%f3", "T00"); p = _ptx_mma_st(p, "0", "8", "%f4", "%f5", "%f6", "%f7", "T01")
+    p = _ptx_mma_st(p, "0", "16", "%f8", "%f9", "%f10", "%f11", "T02"); p = _ptx_mma_st(p, "0", "24", "%f12", "%f13", "%f14", "%f15", "T03")
+    p = _ptx_mma_st(p, "16", "0", "%f16", "%f17", "%f18", "%f19", "T10"); p = _ptx_mma_st(p, "16", "8", "%f20", "%f21", "%f22", "%f23", "T11")
+    p = _ptx_mma_st(p, "16", "16", "%f24", "%f25", "%f26", "%f27", "T12"); p = _ptx_mma_st(p, "16", "24", "%f28", "%f29", "%f30", "%f31", "T13")
     p = _ptx_app(p, " ret; }\n")
     return p
 }
