@@ -128,6 +128,12 @@ fn _ptx_app(pos: i64, s: []u8) -> i64 {
     return pos + n
 }
 
+fn _ptx_swizzle2d(p: i64, rx: []u8, ry: []u8) -> i64 {
+    p = _ptx_app(p, " mov.u32 %r26, %nctaid.x; mov.u32 %r27, %nctaid.y; mad.lo.u32 %r28, "); p = _ptx_app(p, ry); p = _ptx_app(p, ", %r26, "); p = _ptx_app(p, rx)
+    p = _ptx_app(p, "; mul.lo.u32 %r29, %r26, 4; div.u32 %r26, %r28, %r29; rem.u32 %r28, %r28, %r29; mul.lo.u32 %r26, %r26, 4; sub.u32 %r27, %r27, %r26; min.u32 %r27, %r27, 4; div.u32 ")
+    p = _ptx_app(p, rx); p = _ptx_app(p, ", %r28, %r27; rem.u32 %r29, %r28, %r27; add.u32 "); p = _ptx_app(p, ry); return _ptx_app(p, ", %r26, %r29;\n")
+}
+
 fn _ptx_mma_kstep_b(p: i64, bk: i64) -> i64 {
     if bk == 0 {
         p = _ptx_app(p, " mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%f0,%f1,%f2,%f3}, {%ba0,%ba1}, {%bb0}, {%f0,%f1,%f2,%f3}; mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%f4,%f5,%f6,%f7}, {%ba0,%ba1}, {%bb1}, {%f4,%f5,%f6,%f7};\n")
@@ -299,9 +305,7 @@ fn _emit_ptx_ewise(p: i64) -> i64 {
 fn _emit_ptx_matmul(p: i64) -> i64 {
     # --- Kernel 2: strata_matmul_f32 (pipelined 128x128 K=8, 8x8/thread, 16.25 KB double-buffered smem,
     #     0-way bank conflicts on As[8][132] + Bs[8][128] split-col, 1 bar.sync/tile, batched grid.z, NT as ep&8) ---
-    p = _ptx_app(p, ".visible .entry strata_matmul_f32(\n")
-    p = _ptx_app(p, " .param .u64 pA, .param .u64 pB, .param .u64 pC,\n")
-    p = _ptx_app(p, " .param .u32 pM, .param .u32 pN, .param .u32 pK, .param .u32 pEP) {\n")
+    p = _ptx_app(p, ".visible .entry strata_matmul_f32(\n .param .u64 pA, .param .u64 pB, .param .u64 pC,\n .param .u32 pM, .param .u32 pN, .param .u32 pK, .param .u32 pEP) {\n")
     p = _ptx_app(p, " .shared .align 16 .f32 Sm[4160];\n")
     p = _ptx_app(p, " .reg .pred %p<10>; .reg .u32 %r<36>; .reg .b32 %b<4>; .reg .u64 %rd<26>; .reg .f32 %f<88>;\n")
     p = _ptx_app(p, " ld.param.u64 %rd0, [pA]; ld.param.u64 %rd1, [pB]; ld.param.u64 %rd2, [pC];\n")
@@ -311,28 +315,21 @@ fn _emit_ptx_matmul(p: i64) -> i64 {
     p = _ptx_app(p, " mul.lo.u32 %r20, %r2, %r1; mul.wide.u32 %rd3, %r20, %r21; mul.lo.u64 %rd3, %rd3, 4; add.u64 %rd1, %rd1, %rd3;\n")
     p = _ptx_app(p, " mul.lo.u32 %r20, %r0, %r1; mul.wide.u32 %rd3, %r20, %r21; mul.lo.u64 %rd3, %rd3, 4; add.u64 %rd2, %rd2, %rd3;\n")
     p = _ptx_app(p, "MM_NB: mov.u32 %r4, %tid.x; mov.u32 %r5, %tid.y; mov.u32 %r6, %ctaid.x; mov.u32 %r7, %ctaid.y;\n")
+    p = _ptx_swizzle2d(p, "%r6", "%r7")
     p = _ptx_app(p, " setp.ge.u32 %p7, %r3, 8; @%p7 sub.u32 %r3, %r3, 8;\n")
     p = _ptx_app(p, " mul.lo.u32 %r26, %r6, 128; mul.lo.u32 %r23, %r4, 4; add.u32 %r8, %r26, %r23;\n")
     p = _ptx_app(p, " mul.lo.u32 %r9, %r7, 128; mad.lo.u32 %r22, %r5, 8, %r9;\n")
     p = _ptx_app(p, " mad.lo.u32 %r10, %r5, 16, %r4; shr.u32 %r11, %r10, 1;\n")
     p = _ptx_app(p, " mov.b32 %b0, %r10; and.b32 %b0, %b0, 1; mov.b32 %r12, %b0; mul.lo.u32 %r12, %r12, 4;\n")
     p = _ptx_app(p, " shr.u32 %r24, %r10, 5; mov.b32 %b0, %r10; and.b32 %b0, %b0, 31; mov.b32 %r25, %b0; mul.lo.u32 %r25, %r25, 4;\n")
-    p = _ptx_app(p, " mov.f32 %f0,0f00000000; mov.f32 %f1,0f00000000; mov.f32 %f2,0f00000000; mov.f32 %f3,0f00000000;\n")
-    p = _ptx_app(p, " mov.f32 %f4,0f00000000; mov.f32 %f5,0f00000000; mov.f32 %f6,0f00000000; mov.f32 %f7,0f00000000;\n")
-    p = _ptx_app(p, " mov.f32 %f8,0f00000000; mov.f32 %f9,0f00000000; mov.f32 %f10,0f00000000; mov.f32 %f11,0f00000000;\n")
-    p = _ptx_app(p, " mov.f32 %f12,0f00000000; mov.f32 %f13,0f00000000; mov.f32 %f14,0f00000000; mov.f32 %f15,0f00000000;\n")
-    p = _ptx_app(p, " mov.f32 %f16,0f00000000; mov.f32 %f17,0f00000000; mov.f32 %f18,0f00000000; mov.f32 %f19,0f00000000;\n")
-    p = _ptx_app(p, " mov.f32 %f20,0f00000000; mov.f32 %f21,0f00000000; mov.f32 %f22,0f00000000; mov.f32 %f23,0f00000000;\n")
-    p = _ptx_app(p, " mov.f32 %f24,0f00000000; mov.f32 %f25,0f00000000; mov.f32 %f26,0f00000000; mov.f32 %f27,0f00000000;\n")
-    p = _ptx_app(p, " mov.f32 %f28,0f00000000; mov.f32 %f29,0f00000000; mov.f32 %f30,0f00000000; mov.f32 %f31,0f00000000;\n")
-    p = _ptx_app(p, " mov.f32 %f32,0f00000000; mov.f32 %f33,0f00000000; mov.f32 %f34,0f00000000; mov.f32 %f35,0f00000000;\n")
-    p = _ptx_app(p, " mov.f32 %f36,0f00000000; mov.f32 %f37,0f00000000; mov.f32 %f38,0f00000000; mov.f32 %f39,0f00000000;\n")
-    p = _ptx_app(p, " mov.f32 %f40,0f00000000; mov.f32 %f41,0f00000000; mov.f32 %f42,0f00000000; mov.f32 %f43,0f00000000;\n")
-    p = _ptx_app(p, " mov.f32 %f44,0f00000000; mov.f32 %f45,0f00000000; mov.f32 %f46,0f00000000; mov.f32 %f47,0f00000000;\n")
-    p = _ptx_app(p, " mov.f32 %f48,0f00000000; mov.f32 %f49,0f00000000; mov.f32 %f50,0f00000000; mov.f32 %f51,0f00000000;\n")
-    p = _ptx_app(p, " mov.f32 %f52,0f00000000; mov.f32 %f53,0f00000000; mov.f32 %f54,0f00000000; mov.f32 %f55,0f00000000;\n")
-    p = _ptx_app(p, " mov.f32 %f56,0f00000000; mov.f32 %f57,0f00000000; mov.f32 %f58,0f00000000; mov.f32 %f59,0f00000000;\n")
-    p = _ptx_app(p, " mov.f32 %f60,0f00000000; mov.f32 %f61,0f00000000; mov.f32 %f62,0f00000000; mov.f32 %f63,0f00000000;\n")
+    p = _ptx_app(p, " mov.f32 %f0,0f00000000; mov.f32 %f1,0f00000000; mov.f32 %f2,0f00000000; mov.f32 %f3,0f00000000; mov.f32 %f4,0f00000000; mov.f32 %f5,0f00000000; mov.f32 %f6,0f00000000; mov.f32 %f7,0f00000000;\n")
+    p = _ptx_app(p, " mov.f32 %f8,0f00000000; mov.f32 %f9,0f00000000; mov.f32 %f10,0f00000000; mov.f32 %f11,0f00000000; mov.f32 %f12,0f00000000; mov.f32 %f13,0f00000000; mov.f32 %f14,0f00000000; mov.f32 %f15,0f00000000;\n")
+    p = _ptx_app(p, " mov.f32 %f16,0f00000000; mov.f32 %f17,0f00000000; mov.f32 %f18,0f00000000; mov.f32 %f19,0f00000000; mov.f32 %f20,0f00000000; mov.f32 %f21,0f00000000; mov.f32 %f22,0f00000000; mov.f32 %f23,0f00000000;\n")
+    p = _ptx_app(p, " mov.f32 %f24,0f00000000; mov.f32 %f25,0f00000000; mov.f32 %f26,0f00000000; mov.f32 %f27,0f00000000; mov.f32 %f28,0f00000000; mov.f32 %f29,0f00000000; mov.f32 %f30,0f00000000; mov.f32 %f31,0f00000000;\n")
+    p = _ptx_app(p, " mov.f32 %f32,0f00000000; mov.f32 %f33,0f00000000; mov.f32 %f34,0f00000000; mov.f32 %f35,0f00000000; mov.f32 %f36,0f00000000; mov.f32 %f37,0f00000000; mov.f32 %f38,0f00000000; mov.f32 %f39,0f00000000;\n")
+    p = _ptx_app(p, " mov.f32 %f40,0f00000000; mov.f32 %f41,0f00000000; mov.f32 %f42,0f00000000; mov.f32 %f43,0f00000000; mov.f32 %f44,0f00000000; mov.f32 %f45,0f00000000; mov.f32 %f46,0f00000000; mov.f32 %f47,0f00000000;\n")
+    p = _ptx_app(p, " mov.f32 %f48,0f00000000; mov.f32 %f49,0f00000000; mov.f32 %f50,0f00000000; mov.f32 %f51,0f00000000; mov.f32 %f52,0f00000000; mov.f32 %f53,0f00000000; mov.f32 %f54,0f00000000; mov.f32 %f55,0f00000000;\n")
+    p = _ptx_app(p, " mov.f32 %f56,0f00000000; mov.f32 %f57,0f00000000; mov.f32 %f58,0f00000000; mov.f32 %f59,0f00000000; mov.f32 %f60,0f00000000; mov.f32 %f61,0f00000000; mov.f32 %f62,0f00000000; mov.f32 %f63,0f00000000;\n")
     p = _ptx_app(p, " add.u32 %r20, %r26, 128; setp.le.u32 %p5, %r20, %r1;\n")
     p = _ptx_app(p, " add.u32 %r20, %r9, 128; setp.le.u32 %p0, %r20, %r0; and.pred %p5, %p5, %p0;\n")
     p = _ptx_app(p, " setp.gt.u32 %p0, %r2, 0; and.pred %p5, %p5, %p0;\n")
@@ -723,6 +720,7 @@ fn _emit_ptx_mma(p: i64) -> i64 {
     p = _ptx_app(p, " ld.param.u64 %rd0, [pA]; ld.param.u64 %rd1, [pB]; ld.param.u64 %rd2, [pC];\n")
     p = _ptx_app(p, " ld.param.u32 %r0, [pM]; ld.param.u32 %r1, [pN]; ld.param.u32 %r2, [pK];\n")
     p = _ptx_app(p, " mov.u32 %r3, %tid.x; mov.u32 %r4, %tid.y; mov.u32 %r5, %ctaid.x; mov.u32 %r6, %ctaid.y;\n")
+    p = _ptx_swizzle2d(p, "%r5", "%r6")
     # lid=%r7 (0..255), ar=%r24 (lid>>2, 0..63), ak=%r25 ((lid&3)*8, 0..24), br=%r8 (lid>>3, 0..31), bc=%r9 ((lid&7)*8, 0..56)
     p = _ptx_app(p, " mad.lo.u32 %r7, %r4, 32, %r3; shr.u32 %r24, %r7, 2;\n")
     p = _ptx_app(p, " mov.b32 %bt0, %r7; and.b32 %bt0, %bt0, 3; mov.b32 %r25, %bt0; mul.lo.u32 %r25, %r25, 8;\n")
@@ -836,6 +834,7 @@ fn _emit_ptx_mma_lg(p: i64) -> i64 {
     p = _ptx_app(p, " .reg .pred %p<12>; .reg .u32 %r<32>; .reg .b32 %ba<4>, %bb<4>, %bc<4>, %bt<4>, %bu<4>, %bv<4>, %bw<4>; .reg .u64 %rd<26>; .reg .f32 %f<64>;\n")
     p = _ptx_app(p, " ld.param.u64 %rd0, [pA]; ld.param.u64 %rd1, [pB]; ld.param.u64 %rd2, [pC]; ld.param.u32 %r0, [pM]; ld.param.u32 %r1, [pN]; ld.param.u32 %r2, [pK];\n")
     p = _ptx_app(p, " mov.u32 %r3, %tid.x; mov.u32 %r4, %tid.y; mov.u32 %r5, %ctaid.x; mov.u32 %r6, %ctaid.y;\n")
+    p = _ptx_swizzle2d(p, "%r5", "%r6")
     p = _ptx_app(p, " mad.lo.u32 %r7, %r4, 32, %r3; shr.u32 %r24, %r7, 2; mov.b32 %bt0, %r7; and.b32 %bt0, %bt0, 3; mov.b32 %r25, %bt0; mul.lo.u32 %r25, %r25, 8;\n")
     p = _ptx_app(p, " shr.u32 %r8, %r7, 4; mov.b32 %bt0, %r7; and.b32 %bt0, %bt0, 15; mov.b32 %r9, %bt0; mul.lo.u32 %r9, %r9, 8;\n")
     p = _ptx_app(p, " shr.u32 %r10, %r3, 2; mov.b32 %bt0, %r3; and.b32 %bt0, %bt0, 3; mov.b32 %r11, %bt0; shr.u32 %r12, %r4, 1; mul.lo.u32 %r12, %r12, 32;\n")
