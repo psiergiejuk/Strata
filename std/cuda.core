@@ -31,7 +31,7 @@ buf _cu_kptrs[128]
 buf _cu_str[128]
 buf _cu_name[264]
 buf _cu_out[32]
-buf _cu_ptx[49152]
+buf _cu_ptx[65536]
 
 fn _fp() -> i64 { s = _cu_fn[0..192]; return sys.slice_ptr(s) }
 fn _sp() -> i64 { s = _cu_st[0..160]; return sys.slice_ptr(s) }
@@ -43,7 +43,7 @@ fn _kvp() -> i64 { s = _cu_kvals[0..128]; return sys.slice_ptr(s) }
 fn _kpp() -> i64 { s = _cu_kptrs[0..128]; return sys.slice_ptr(s) }
 fn _np() -> i64 { s = _cu_name[0..264]; return sys.slice_ptr(s) }
 fn _op() -> i64 { s = _cu_out[0..32]; return sys.slice_ptr(s) }
-fn _ptxp() -> i64 { s = _cu_ptx[0..49152]; return sys.slice_ptr(s) }
+fn _ptxp() -> i64 { s = _cu_ptx[0..65536]; return sys.slice_ptr(s) }
 
 fn _ld(p: i64, off: i64) -> i64 { return __mem_ld64(p + off) }
 fn _st(p: i64, off: i64, v: i64) -> i64 { return __mem_st64(p + off, v) }
@@ -250,12 +250,21 @@ fn emit_ptx_module() -> i64 {
     p = _ptx_app(p, " mad.lo.u32 %r22, %r5, 8, %r9;\n")
     p = _ptx_app(p, " mad.lo.u32 %r25, %r5, 64, %r23;\n")
     p = _ptx_app(p, " mad.lo.u32 %r10, %r5, 16, %r4; shr.u32 %r11, %r10, 2;\n")
-    p = _ptx_app(p, " mov.b32 %b0, %r10; and.b32 %b0, %b0, 3; mov.u32 %r12, %b0; mul.lo.u32 %r12, %r12, 4;\n")
+    p = _ptx_app(p, " mov.b32 %b0, %r10; and.b32 %b0, %b0, 3; mov.b32 %r12, %b0; mul.lo.u32 %r12, %r12, 4;\n")
+    p = _ptx_app(p, " mov.f32 %f0, 0f00000000; mov.f32 %f1, 0f00000000; mov.f32 %f2, 0f00000000; mov.f32 %f3, 0f00000000;\n")
+    p = _ptx_app(p, " mov.f32 %f4, 0f00000000; mov.f32 %f5, 0f00000000; mov.f32 %f6, 0f00000000; mov.f32 %f7, 0f00000000;\n")
+    p = _ptx_app(p, " mov.f32 %f8, 0f00000000; mov.f32 %f9, 0f00000000; mov.f32 %f10, 0f00000000; mov.f32 %f11, 0f00000000;\n")
+    p = _ptx_app(p, " mov.f32 %f12, 0f00000000; mov.f32 %f13, 0f00000000; mov.f32 %f14, 0f00000000; mov.f32 %f15, 0f00000000;\n")
+    p = _ptx_app(p, " mov.f32 %f16, 0f00000000; mov.f32 %f17, 0f00000000; mov.f32 %f18, 0f00000000; mov.f32 %f19, 0f00000000;\n")
+    p = _ptx_app(p, " mov.f32 %f20, 0f00000000; mov.f32 %f21, 0f00000000; mov.f32 %f22, 0f00000000; mov.f32 %f23, 0f00000000;\n")
+    p = _ptx_app(p, " mov.f32 %f24, 0f00000000; mov.f32 %f25, 0f00000000; mov.f32 %f26, 0f00000000; mov.f32 %f27, 0f00000000;\n")
+    p = _ptx_app(p, " mov.f32 %f28, 0f00000000; mov.f32 %f29, 0f00000000; mov.f32 %f30, 0f00000000; mov.f32 %f31, 0f00000000;\n")
     p = _ptx_app(p, " mul.lo.u32 %r20, %r6, 64; add.u32 %r20, %r20, 64; setp.le.u32 %p5, %r20, %r1;\n")
     p = _ptx_app(p, " mul.lo.u32 %r20, %r7, 128; add.u32 %r20, %r20, 128; setp.le.u32 %p0, %r20, %r0;\n")
     p = _ptx_app(p, " and.pred %p5, %p5, %p0;\n")
-    p = _ptx_app(p, " mov.u32 %r20, %r2; and.b32 %r20, %r20, 15; setp.eq.u32 %p0, %r20, 0; and.pred %p5, %p5, %p0;\n")
-    p = _ptx_app(p, " mov.u32 %r20, %r1; and.b32 %r20, %r20, 3; setp.eq.u32 %p0, %r20, 0; and.pred %p5, %p5, %p0;\n")
+    p = _ptx_app(p, " setp.gt.u32 %p0, %r2, 0; and.pred %p5, %p5, %p0;\n")
+    p = _ptx_app(p, " mov.b32 %b0, %r2; and.b32 %b0, %b0, 15; mov.b32 %r20, %b0; setp.eq.u32 %p0, %r20, 0; and.pred %p5, %p5, %p0;\n")
+    p = _ptx_app(p, " mov.b32 %b0, %r1; and.b32 %b0, %b0, 3; mov.b32 %r20, %b0; setp.eq.u32 %p0, %r20, 0; and.pred %p5, %p5, %p0;\n")
     p = _ptx_app(p, " not.pred %p0, %p7; and.pred %p5, %p5, %p0;\n")
     p = _ptx_app(p, " @!%p5 bra MM_GEN;\n")
     p = _ptx_app(p, "MMF: add.u32 %r20, %r9, %r11; mad.lo.u32 %r20, %r20, %r2, %r12; mul.wide.u32 %rd16, %r20, 4; add.u64 %rd16, %rd0, %rd16;\n")
@@ -343,7 +352,7 @@ fn emit_ptx_module() -> i64 {
     p = _ptx_app(p, "MMG_T: setp.ge.u32 %p0, %r13, %r2; @%p0 bra MM_DONE;\n")
     p = _ptx_app(p, " mov.u32 %r14, 0;\n")
     p = _ptx_app(p, "MMG_LA: shr.u32 %r15, %r14, 2; mad.lo.u32 %r15, %r15, 64, %r11; add.u32 %r15, %r15, %r9;\n")
-    p = _ptx_app(p, " mov.b32 %b0, %r14; and.b32 %b0, %b0, 3; mov.u32 %r16, %b0; add.u32 %r16, %r16, %r12; add.u32 %r17, %r16, %r13;\n")
+    p = _ptx_app(p, " mov.b32 %b0, %r14; and.b32 %b0, %b0, 3; mov.b32 %r16, %b0; add.u32 %r16, %r16, %r12; add.u32 %r17, %r16, %r13;\n")
     p = _ptx_app(p, " setp.lt.u32 %p1, %r15, %r0; setp.lt.u32 %p2, %r17, %r2; and.pred %p1, %p1, %p2;\n")
     p = _ptx_app(p, " mov.f32 %f32, 0f00000000;\n")
     p = _ptx_app(p, " mad.lo.u32 %r20, %r15, %r2, %r17; mul.wide.u32 %rd23, %r20, 4; add.u64 %rd23, %rd0, %rd23;\n")
@@ -998,6 +1007,7 @@ fn emit_ptx_module() -> i64 {
         # %rd18 = Bt + r8*144 + r9*16 (adres zapisu v4), %p9 = kafel wewnętrzny i K%16==0
         p = _ptx_app(p, " add.u32 %r26, %r5, 1; mul.lo.u32 %r26, %r26, 64; setp.le.u32 %p9, %r26, %r1;\n")
         p = _ptx_app(p, " mov.b32 %bt0, %r2; and.b32 %bt0, %bt0, 15; mov.b32 %r27, %bt0; setp.eq.u32 %p0, %r27, 0; and.pred %p9, %p9, %p0;\n")
+        p = _ptx_app(p, " mov.b32 %bt0, %r1; and.b32 %bt0, %bt0, 7; mov.b32 %r27, %bt0; setp.eq.u32 %p0, %r27, 0; and.pred %p9, %p9, %p0;\n")
         p = _ptx_app(p, " mul.lo.u32 %r26, %r5, 64; mul.wide.u32 %rd5, %r26, 2; add.u64 %rd17, %rd1, %rd5;\n")
         p = _ptx_app(p, " mov.u64 %rd18, Bt; mul.lo.u32 %r26, %r8, 144; mul.lo.u32 %r27, %r9, 16; add.u32 %r26, %r26, %r27; cvt.u64.u32 %rd5, %r26; add.u64 %rd18, %rd18, %rd5;\n")
         p = _ptx_app(p, " mov.u32 %r16, 0;\n") # t = 0..K step 16
@@ -1018,7 +1028,7 @@ fn emit_ptx_module() -> i64 {
         p = _ptx_app(p, " st.shared.v4.b32 [%rd18], {%bt0,%bt1,%bt2,%bt3}; bar.sync 0;\n")
         p = _ptx_app(p, " mul.lo.u32 %r26, %r9, 288; mad.lo.u32 %r26, %r8, 2, %r26; cvt.u64.u32 %rd5, %r26; mov.u64 %rd19, Bt; add.u64 %rd19, %rd19, %rd5; mov.u32 %r18, 0;\n")
         p = _ptx_app(p, "TC_BF: setp.ge.u32 %p1, %r18, 4; @%p1 bra TC_MMA;\n")
-        p = _ptx_app(p, " ld.shared.u16 %h0, [%rd19]; ld.shared.u16 %h1, [%rd19+144]; mov.b32 %bt0, {%h0,%h1};\n")
+        p = _ptx_app(p, " ld.shared.b16 %h0, [%rd19]; ld.shared.b16 %h1, [%rd19+144]; mov.b32 %bt0, {%h0,%h1};\n")
         p = _ptx_app(p, " mul.wide.u32 %rd5, %r18, 512; add.u64 %rd5, %rd14, %rd5; st.shared.b32 [%rd5], %bt0; add.u64 %rd19, %rd19, 32; add.u32 %r18, %r18, 1; bra TC_BF;\n")
         # Load Bs[64 x 8 b32] (col-major: packs B[k0, col] & B[k0+1, col] into 1 b32!)
         # Ścieżka wolna/przeglądowa: brzegi kafelka (N nie jest wielokrotnością 64) i K%16 != 0.
