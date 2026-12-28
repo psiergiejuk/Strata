@@ -104,17 +104,18 @@ Every STRATA layer compiles down to the same zero-`libc` W^X native binary; high
 
 | Workload (`f32`/`fp16`, 100% VRAM) | **STRATA CUDA** (Pure PTX 7.0) | PyTorch 2.11 (`cuBLAS`) | `llama.cpp` (`cuBLAS`) | STRATA Highlights |
 |---|---:|---:|---:|---|
-| **`512×512` LayerNorm** | **`0.009 ms`** | `0.022 ms` | `0.020 ms` | **`#1` — `2.44×` vs PyTorch, `2.22×` vs `llama.cpp`** (`shfl.sync.bfly`) |
-| **`512×512` Softmax** | **`0.009 ms`** | `0.011 ms` | `0.040 ms` | **`#1` — `1.22×` vs PyTorch, `4.44×` vs `llama.cpp`** |
-| **`512×512` FP32 GEMM** | **`0.091 ms`** (`2,949.8 GF/s`) | `0.096 ms` (`2,786.6 GF/s`) | `0.145 ms` (`1,853.9 GF/s`) | **`#1` — beats PyTorch cuBLAS & `llama.cpp`** (`128×64` double-buffered `ld.global.nc.v4`) |
-| **`512×512` Fused GEMM+GELU** | **`0.091 ms`** | `0.115 ms` | `0.148 ms` | **`#1` — `1.26×` vs PyTorch, `1.63×` vs `llama.cpp`** (epilogue fusion) |
-| **`512×512` Full FFN Block (4 ops)** | **`0.208 ms`** | `0.225 ms` | `0.326 ms` | **`#1` — beats PyTorch (`1.08×`) & `llama.cpp` (`1.57×`)**, 0 cuBLAS |
-| **`512×512` FP16 Tensor Core GEMM** | **`0.031 ms`** (`8.66 TFLOP/s`) | `0.027 ms` (`9.82 TFLOP/s`) | — | **`8.66 TFLOP/s`** (`88%` of PyTorch cuBLAS, `ldmatrix.x4[.trans]` + `mma.sync`) |
-| **`1024×1024` LayerNorm** | **`0.049 ms`** | `0.049 ms` | `0.139 ms` | **Ties PyTorch `#1`**, `2.84×` faster than `llama.cpp` |
-| **`1024×1024` Softmax** | **`0.057 ms`** | `0.042 ms` | `0.169 ms` | **`2.96×` faster than `llama.cpp` CUDA** |
-| **`1024×1024` FP32 GEMM** | **`0.682 ms`** (`3,148.8 GF/s`) | `0.595 ms` (`3,609.0 GF/s`) | `0.799 ms` (`2,689.1 GF/s`) | **`3.15 TFLOP/s`** — **beats `llama.cpp` (`1.17×`)**, `87%` of PyTorch cuBLAS |
-| **`1024×1024` Full FFN Block (4 ops)** | **`1.461 ms`** | `1.300 ms` | `1.907 ms` | **Beats `llama.cpp` CUDA (`1.31×`)** on full 4-op Transformer FFN! |
-| **`1024×1024` FP16 Tensor Core GEMM** | **`0.189 ms`** (`11.36 TFLOP/s`) | `0.105 ms` (`20.36 TFLOP/s`) | — | **`11.36 TFLOP/s`** pure-STRATA PTX `ldmatrix` + `mma.sync` (`14/14` GPU tests PASS) |
+| **`512×512` LayerNorm** | **`0.006 ms`** | `0.020 ms` | `0.019 ms` | **`#1` — `3.33×` vs PyTorch, `3.17×` vs `llama.cpp`** (`v4`+smem + `shfl.sync`) |
+| **`512×512` Softmax** | **`0.006 ms`** | `0.012 ms` | `0.044 ms` | **`#1` — `2.00×` vs PyTorch, `7.33×` vs `llama.cpp`** (single-pass `v4`+smem) |
+| **`512×512` FP32 GEMM** | **`0.084 ms`** (`3,195.6 GF/s`) | `0.093 ms` (`2,890.4 GF/s`) | `0.167 ms` (`1,611.1 GF/s`) | **`#1` — `1.11×` vs PyTorch cuBLAS, `1.99×` vs `llama.cpp`** (`128×64` double-buffered) |
+| **`512×512` Fused GEMM+GELU** | **`0.084 ms`** | `0.113 ms` | `0.166 ms` | **`#1` — `1.35×` vs PyTorch, `1.98×` vs `llama.cpp`** (epilogue fusion) |
+| **`512×512` Full FFN Block (4 ops)** | **`0.191 ms`** | `0.217 ms` | `0.366 ms` | **`#1` — `1.14×` vs PyTorch, `1.92×` vs `llama.cpp`**, 0 cuBLAS |
+| **`512×512` FP16 Tensor Core GEMM** | **`0.024 ms`** (`11.18 TFLOP/s`) | `0.036 ms` (`7.43 TFLOP/s`) | — | **`#1` — `1.50×` faster than PyTorch cuBLAS** (`128×64×32` `ldmatrix.x4` + `mma.sync`) |
+| **`1024×1024` LayerNorm** | **`0.037 ms`** | `0.049 ms` | `0.124 ms` | **`#1` — `1.32×` vs PyTorch, `3.35×` vs `llama.cpp`** |
+| **`1024×1024` Softmax** | **`0.037 ms`** | `0.043 ms` | `0.146 ms` | **`#1` — `1.16×` vs PyTorch, `3.95×` vs `llama.cpp`** |
+| **`1024×1024` FP32 GEMM** | **`0.617 ms`** (`3,480.5 GF/s`) | `0.579 ms` (`3,710.5 GF/s`) | `0.918 ms` (`2,338.1 GF/s`) | **`3.48 TFLOP/s`** — **`1.49×` vs `llama.cpp`**, **`94%`** of PyTorch cuBLAS |
+| **`1024×1024` Fused GEMM+GELU** | **`0.611 ms`** | `0.610 ms` | `0.719 ms` | **Matches PyTorch cuBLAS (`99.8%`)**, `1.18×` faster than `llama.cpp` |
+| **`1024×1024` Full FFN Block (4 ops)** | **`1.283 ms`** | `1.259 ms` | `1.634 ms` | **`98.1%` of PyTorch**, **`1.27×` faster than `llama.cpp` CUDA** |
+| **`1024×1024` FP16 Tensor Core GEMM** | **`0.138 ms`** (`15.56 TFLOP/s`) | `0.102 ms` (`21.06 TFLOP/s`) | — | **`15.56 TFLOP/s`** pure-STRATA PTX `ldmatrix` + `mma.sync` (`14/14` GPU tests PASS) |
 
 **2) Laptop CPU (`AVX2+FMA`) & Integrated GPU (`--vulkan` SPIR-V 1.3)** — measured on Linux `x86_64` (15 W **Intel Core i5-8265U** + **Intel UHD Graphics 620** via Mesa ANV; [tensor_bench.core](examples/tensor_bench.core) · [vulkan_bench.core](examples/vulkan_bench.core) · [tensor_gpu_suite.core](examples/tensor_gpu_suite.core), `163 KB` static zero-`libc` ELF64):
 
