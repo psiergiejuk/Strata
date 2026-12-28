@@ -17,8 +17,8 @@ buf _cu_fn[232]
 #   48=cu_event, 56=fn_ewise, 64=fn_matmul, 72=fn_rowop, 80=sm_count,
 #   88=cc_major, 96=cc_minor, 104=async_pending, 112=last_stage, 120=last_err,
 #   128=fn_quant, 136=matmul_variant, 144=fn_mma, 152=fn_splitk, 160=fn_splitk_red, 168=fn_matmul_s,
-#   176=cu_stream_xfer, 184=cu_ev_xfer
-buf _cu_st[200]
+#   176=cu_stream_xfer, 184=cu_ev_xfer, 192=fn_mma_lg
+buf _cu_st[208]
 # User VRAM buffer table (64 slots x 16 B = 1024 B): +0=CUdeviceptr, +8=size
 buf _cu_bufs[1024]
 # Pool metadata (64 slots x 8 B = 512 B): 0=empty, 1=active, 2=pooled
@@ -32,10 +32,10 @@ buf _cu_kptrs[128]
 buf _cu_str[128]
 buf _cu_name[264]
 buf _cu_out[32]
-buf _cu_ptx[163840]
+buf _cu_ptx[196608]
 
 fn _fp() -> i64 { s = _cu_fn[0..232]; return sys.slice_ptr(s) }
-fn _sp() -> i64 { s = _cu_st[0..200]; return sys.slice_ptr(s) }
+fn _sp() -> i64 { s = _cu_st[0..208]; return sys.slice_ptr(s) }
 fn _bp() -> i64 { s = _cu_bufs[0..1024]; return sys.slice_ptr(s) }
 fn _bmp() -> i64 { s = _cu_bmeta[0..512]; return sys.slice_ptr(s) }
 fn _psp() -> i64 { s = _cu_pstat[0..64]; return sys.slice_ptr(s) }
@@ -44,7 +44,7 @@ fn _kvp() -> i64 { s = _cu_kvals[0..128]; return sys.slice_ptr(s) }
 fn _kpp() -> i64 { s = _cu_kptrs[0..128]; return sys.slice_ptr(s) }
 fn _np() -> i64 { s = _cu_name[0..264]; return sys.slice_ptr(s) }
 fn _op() -> i64 { s = _cu_out[0..32]; return sys.slice_ptr(s) }
-fn _ptxp() -> i64 { s = _cu_ptx[0..163840]; return sys.slice_ptr(s) }
+fn _ptxp() -> i64 { s = _cu_ptx[0..196608]; return sys.slice_ptr(s) }
 
 fn _ld(p: i64, off: i64) -> i64 { return __mem_ld64(p + off) }
 fn _st(p: i64, off: i64, v: i64) -> i64 { return __mem_st64(p + off, v) }
@@ -814,6 +814,83 @@ fn _emit_ptx_mma(p: i64) -> i64 {
     return p
 }
 
+fn _ptx_mma_kstep_lg(p: i64) -> i64 {
+    p = _ptx_app(p, " ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%ba0,%ba1,%ba2,%ba3}, [%rd7];\n")
+    p = _ptx_app(p, " ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%bb0,%bb1,%bb2,%bb3}, [%rd8];\n")
+    p = _ptx_app(p, " ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%bc0,%bc1,%bc2,%bc3}, [%rd8+64];\n")
+    p = _ptx_app(p, " mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%f0,%f1,%f2,%f3}, {%ba0,%ba1}, {%bb0}, {%f0,%f1,%f2,%f3}; mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%f4,%f5,%f6,%f7}, {%ba0,%ba1}, {%bb1}, {%f4,%f5,%f6,%f7};\n")
+    p = _ptx_app(p, " mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%f8,%f9,%f10,%f11}, {%ba0,%ba1}, {%bb2}, {%f8,%f9,%f10,%f11}; mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%f12,%f13,%f14,%f15}, {%ba0,%ba1}, {%bb3}, {%f12,%f13,%f14,%f15};\n")
+    p = _ptx_app(p, " mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%f16,%f17,%f18,%f19}, {%ba2,%ba3}, {%bb0}, {%f16,%f17,%f18,%f19}; mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%f20,%f21,%f22,%f23}, {%ba2,%ba3}, {%bb1}, {%f20,%f21,%f22,%f23};\n")
+    p = _ptx_app(p, " mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%f24,%f25,%f26,%f27}, {%ba2,%ba3}, {%bb2}, {%f24,%f25,%f26,%f27}; mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%f28,%f29,%f30,%f31}, {%ba2,%ba3}, {%bb3}, {%f28,%f29,%f30,%f31};\n")
+    p = _ptx_app(p, " mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%f32,%f33,%f34,%f35}, {%ba0,%ba1}, {%bc0}, {%f32,%f33,%f34,%f35}; mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%f36,%f37,%f38,%f39}, {%ba0,%ba1}, {%bc1}, {%f36,%f37,%f38,%f39};\n")
+    p = _ptx_app(p, " mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%f40,%f41,%f42,%f43}, {%ba0,%ba1}, {%bc2}, {%f40,%f41,%f42,%f43}; mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%f44,%f45,%f46,%f47}, {%ba0,%ba1}, {%bc3}, {%f44,%f45,%f46,%f47};\n")
+    p = _ptx_app(p, " mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%f48,%f49,%f50,%f51}, {%ba2,%ba3}, {%bc0}, {%f48,%f49,%f50,%f51}; mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%f52,%f53,%f54,%f55}, {%ba2,%ba3}, {%bc1}, {%f52,%f53,%f54,%f55};\n")
+    p = _ptx_app(p, " mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%f56,%f57,%f58,%f59}, {%ba2,%ba3}, {%bc2}, {%f56,%f57,%f58,%f59}; mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%f60,%f61,%f62,%f63}, {%ba2,%ba3}, {%bc3}, {%f60,%f61,%f62,%f63};\n")
+    return p
+}
+
+fn _emit_ptx_mma_lg(p: i64) -> i64 {
+    # --- Kernel 5b: strata_mma_f16_f32_lg (128x128x32, 8 warps 32x64/warp, 64 acc/lane, 37 KB double-buf smem) ---
+    p = _ptx_app(p, ".visible .entry strata_mma_f16_f32_lg(\n .param .u64 pA, .param .u64 pB, .param .u64 pC, .param .u32 pM, .param .u32 pN, .param .u32 pK) {\n")
+    p = _ptx_app(p, " .shared .align 16 .b32 Sm[9472];\n")
+    p = _ptx_app(p, " .reg .pred %p<12>; .reg .u32 %r<32>; .reg .b32 %ba<4>, %bb<4>, %bc<4>, %bt<4>, %bu<4>, %bv<4>, %bw<4>; .reg .u64 %rd<26>; .reg .f32 %f<64>;\n")
+    p = _ptx_app(p, " ld.param.u64 %rd0, [pA]; ld.param.u64 %rd1, [pB]; ld.param.u64 %rd2, [pC]; ld.param.u32 %r0, [pM]; ld.param.u32 %r1, [pN]; ld.param.u32 %r2, [pK];\n")
+    p = _ptx_app(p, " mov.u32 %r3, %tid.x; mov.u32 %r4, %tid.y; mov.u32 %r5, %ctaid.x; mov.u32 %r6, %ctaid.y;\n")
+    p = _ptx_app(p, " mad.lo.u32 %r7, %r4, 32, %r3; shr.u32 %r24, %r7, 2; mov.b32 %bt0, %r7; and.b32 %bt0, %bt0, 3; mov.b32 %r25, %bt0; mul.lo.u32 %r25, %r25, 8;\n")
+    p = _ptx_app(p, " shr.u32 %r8, %r7, 4; mov.b32 %bt0, %r7; and.b32 %bt0, %bt0, 15; mov.b32 %r9, %bt0; mul.lo.u32 %r9, %r9, 8;\n")
+    p = _ptx_app(p, " shr.u32 %r10, %r3, 2; mov.b32 %bt0, %r3; and.b32 %bt0, %bt0, 3; mov.b32 %r11, %bt0; shr.u32 %r12, %r4, 1; mul.lo.u32 %r12, %r12, 32;\n")
+    p = _ptx_app(p, " mov.b32 %bt0, %r4; and.b32 %bt0, %bt0, 1; mov.b32 %r13, %bt0; mul.lo.u32 %r13, %r13, 64;\n")
+    p = _ptx_app(p, " mad.lo.u32 %r14, %r6, 128, %r12; add.u32 %r14, %r14, %r10; mul.lo.u32 %r15, %r11, 2; add.u32 %r15, %r15, %r13; mad.lo.u32 %r15, %r5, 128, %r15;\n")
+    p = _ptx_app(p, " mov.f32 %f0,0f00000000; mov.f32 %f1,0f00000000; mov.f32 %f2,0f00000000; mov.f32 %f3,0f00000000; mov.f32 %f4,0f00000000; mov.f32 %f5,0f00000000; mov.f32 %f6,0f00000000; mov.f32 %f7,0f00000000;\n")
+    p = _ptx_app(p, " mov.f32 %f8,0f00000000; mov.f32 %f9,0f00000000; mov.f32 %f10,0f00000000; mov.f32 %f11,0f00000000; mov.f32 %f12,0f00000000; mov.f32 %f13,0f00000000; mov.f32 %f14,0f00000000; mov.f32 %f15,0f00000000;\n")
+    p = _ptx_app(p, " mov.f32 %f16,0f00000000; mov.f32 %f17,0f00000000; mov.f32 %f18,0f00000000; mov.f32 %f19,0f00000000; mov.f32 %f20,0f00000000; mov.f32 %f21,0f00000000; mov.f32 %f22,0f00000000; mov.f32 %f23,0f00000000;\n")
+    p = _ptx_app(p, " mov.f32 %f24,0f00000000; mov.f32 %f25,0f00000000; mov.f32 %f26,0f00000000; mov.f32 %f27,0f00000000; mov.f32 %f28,0f00000000; mov.f32 %f29,0f00000000; mov.f32 %f30,0f00000000; mov.f32 %f31,0f00000000;\n")
+    p = _ptx_app(p, " mov.f32 %f32,0f00000000; mov.f32 %f33,0f00000000; mov.f32 %f34,0f00000000; mov.f32 %f35,0f00000000; mov.f32 %f36,0f00000000; mov.f32 %f37,0f00000000; mov.f32 %f38,0f00000000; mov.f32 %f39,0f00000000;\n")
+    p = _ptx_app(p, " mov.f32 %f40,0f00000000; mov.f32 %f41,0f00000000; mov.f32 %f42,0f00000000; mov.f32 %f43,0f00000000; mov.f32 %f44,0f00000000; mov.f32 %f45,0f00000000; mov.f32 %f46,0f00000000; mov.f32 %f47,0f00000000;\n")
+    p = _ptx_app(p, " mov.f32 %f48,0f00000000; mov.f32 %f49,0f00000000; mov.f32 %f50,0f00000000; mov.f32 %f51,0f00000000; mov.f32 %f52,0f00000000; mov.f32 %f53,0f00000000; mov.f32 %f54,0f00000000; mov.f32 %f55,0f00000000;\n")
+    p = _ptx_app(p, " mov.f32 %f56,0f00000000; mov.f32 %f57,0f00000000; mov.f32 %f58,0f00000000; mov.f32 %f59,0f00000000; mov.f32 %f60,0f00000000; mov.f32 %f61,0f00000000; mov.f32 %f62,0f00000000; mov.f32 %f63,0f00000000;\n")
+    p = _ptx_app(p, " mov.u64 %rd10, Sm; add.u64 %rd11, %rd10, 10240; add.u64 %rd12, %rd10, 18944; add.u64 %rd13, %rd11, 18944;\n")
+    p = _ptx_app(p, " mul.lo.u32 %r26, %r24, 80; mad.lo.u32 %r26, %r25, 2, %r26; cvt.u64.u32 %rd14, %r26;\n")
+    p = _ptx_app(p, " mul.lo.u32 %r26, %r8, 272; mad.lo.u32 %r26, %r9, 2, %r26; cvt.u64.u32 %rd15, %r26;\n")
+    p = _ptx_app(p, " add.u32 %r26, %r12, %r3; mul.lo.u32 %r26, %r26, 80; cvt.u64.u32 %rd16, %r26;\n")
+    p = _ptx_app(p, " mov.b32 %bt0, %r3; and.b32 %bt0, %bt0, 7; mov.b32 %r26, %bt0; mul.lo.u32 %r26, %r26, 272;\n")
+    p = _ptx_app(p, " shr.u32 %r27, %r3, 3; mul.lo.u32 %r27, %r27, 8; add.u32 %r27, %r13, %r27; mad.lo.u32 %r26, %r27, 2, %r26; cvt.u64.u32 %rd17, %r26;\n")
+    p = _ptx_app(p, " mad.lo.u32 %r26, %r6, 128, %r24; mad.lo.u32 %r26, %r26, %r2, %r25; mul.wide.u32 %rd18, %r26, 2; add.u64 %rd18, %rd0, %rd18; mul.wide.u32 %rd20, %r2, 128;\n")
+    p = _ptx_app(p, " mad.lo.u32 %r26, %r5, 128, %r9; mad.lo.u32 %r26, %r8, %r1, %r26; mul.wide.u32 %rd19, %r26, 2; add.u64 %rd19, %rd1, %rd19; mul.wide.u32 %rd22, %r1, 32; mul.wide.u32 %rd6, %r1, 64;\n")
+    p = _ptx_app(p, " ld.global.nc.v4.b32 {%bt0,%bt1,%bt2,%bt3}, [%rd18]; add.u64 %rd21, %rd18, %rd20; ld.global.nc.v4.b32 {%bu0,%bu1,%bu2,%bu3}, [%rd21];\n")
+    p = _ptx_app(p, " ld.global.nc.v4.b32 {%bv0,%bv1,%bv2,%bv3}, [%rd19]; add.u64 %rd23, %rd19, %rd22; ld.global.nc.v4.b32 {%bw0,%bw1,%bw2,%bw3}, [%rd23];\n")
+    p = _ptx_app(p, " add.u64 %rd5, %rd10, %rd14; st.shared.v4.b32 [%rd5], {%bt0,%bt1,%bt2,%bt3}; st.shared.v4.b32 [%rd5+5120], {%bu0,%bu1,%bu2,%bu3};\n")
+    p = _ptx_app(p, " add.u64 %rd5, %rd11, %rd15; st.shared.v4.b32 [%rd5], {%bv0,%bv1,%bv2,%bv3}; st.shared.v4.b32 [%rd5+4352], {%bw0,%bw1,%bw2,%bw3};\n")
+    p = _ptx_app(p, " add.u64 %rd18, %rd18, 64; add.u64 %rd19, %rd19, %rd6; bar.sync 0; mov.u32 %r16, 32;\n")
+    p = _ptx_app(p, "TL_L: setp.ge.u32 %p0, %r16, %r2; @%p0 bra TL_E;\n")
+    p = _ptx_app(p, " ld.global.nc.v4.b32 {%bt0,%bt1,%bt2,%bt3}, [%rd18]; add.u64 %rd21, %rd18, %rd20; ld.global.nc.v4.b32 {%bu0,%bu1,%bu2,%bu3}, [%rd21];\n")
+    p = _ptx_app(p, " ld.global.nc.v4.b32 {%bv0,%bv1,%bv2,%bv3}, [%rd19]; add.u64 %rd23, %rd19, %rd22; ld.global.nc.v4.b32 {%bw0,%bw1,%bw2,%bw3}, [%rd23];\n")
+    p = _ptx_app(p, " add.u64 %rd7, %rd10, %rd16; add.u64 %rd8, %rd11, %rd17;\n")
+    p = _ptx_mma_kstep_lg(p); p = _ptx_app(p, " add.u64 %rd7, %rd7, 16; add.u64 %rd8, %rd8, 2176;\n")
+    p = _ptx_mma_kstep_lg(p); p = _ptx_app(p, " add.u64 %rd7, %rd7, 16; add.u64 %rd8, %rd8, 2176;\n")
+    p = _ptx_mma_kstep_lg(p); p = _ptx_app(p, " add.u64 %rd7, %rd7, 16; add.u64 %rd8, %rd8, 2176;\n")
+    p = _ptx_mma_kstep_lg(p)
+    p = _ptx_app(p, " add.u64 %rd5, %rd12, %rd14; st.shared.v4.b32 [%rd5], {%bt0,%bt1,%bt2,%bt3}; st.shared.v4.b32 [%rd5+5120], {%bu0,%bu1,%bu2,%bu3};\n")
+    p = _ptx_app(p, " add.u64 %rd5, %rd13, %rd15; st.shared.v4.b32 [%rd5], {%bv0,%bv1,%bv2,%bv3}; st.shared.v4.b32 [%rd5+4352], {%bw0,%bw1,%bw2,%bw3}; bar.sync 0;\n")
+    p = _ptx_app(p, " mov.u64 %rd3, %rd10; mov.u64 %rd10, %rd12; mov.u64 %rd12, %rd3; mov.u64 %rd3, %rd11; mov.u64 %rd11, %rd13; mov.u64 %rd13, %rd3;\n")
+    p = _ptx_app(p, " add.u64 %rd18, %rd18, 64; add.u64 %rd19, %rd19, %rd6; add.u32 %r16, %r16, 32; bra TL_L;\n")
+    p = _ptx_app(p, "TL_E: add.u64 %rd7, %rd10, %rd16; add.u64 %rd8, %rd11, %rd17;\n")
+    p = _ptx_mma_kstep_lg(p); p = _ptx_app(p, " add.u64 %rd7, %rd7, 16; add.u64 %rd8, %rd8, 2176;\n")
+    p = _ptx_mma_kstep_lg(p); p = _ptx_app(p, " add.u64 %rd7, %rd7, 16; add.u64 %rd8, %rd8, 2176;\n")
+    p = _ptx_mma_kstep_lg(p); p = _ptx_app(p, " add.u64 %rd7, %rd7, 16; add.u64 %rd8, %rd8, 2176;\n")
+    p = _ptx_mma_kstep_lg(p)
+    p = _ptx_mma_st(p, "0", "0", "%f0", "%f1", "%f2", "%f3", "L00"); p = _ptx_mma_st(p, "0", "8", "%f4", "%f5", "%f6", "%f7", "L01")
+    p = _ptx_mma_st(p, "0", "16", "%f8", "%f9", "%f10", "%f11", "L02"); p = _ptx_mma_st(p, "0", "24", "%f12", "%f13", "%f14", "%f15", "L03")
+    p = _ptx_mma_st(p, "16", "0", "%f16", "%f17", "%f18", "%f19", "L10"); p = _ptx_mma_st(p, "16", "8", "%f20", "%f21", "%f22", "%f23", "L11")
+    p = _ptx_mma_st(p, "16", "16", "%f24", "%f25", "%f26", "%f27", "L12"); p = _ptx_mma_st(p, "16", "24", "%f28", "%f29", "%f30", "%f31", "L13")
+    p = _ptx_mma_st(p, "0", "32", "%f32", "%f33", "%f34", "%f35", "L04"); p = _ptx_mma_st(p, "0", "40", "%f36", "%f37", "%f38", "%f39", "L05")
+    p = _ptx_mma_st(p, "0", "48", "%f40", "%f41", "%f42", "%f43", "L06"); p = _ptx_mma_st(p, "0", "56", "%f44", "%f45", "%f46", "%f47", "L07")
+    p = _ptx_mma_st(p, "16", "32", "%f48", "%f49", "%f50", "%f51", "L14"); p = _ptx_mma_st(p, "16", "40", "%f52", "%f53", "%f54", "%f55", "L15")
+    p = _ptx_mma_st(p, "16", "48", "%f56", "%f57", "%f58", "%f59", "L16"); p = _ptx_mma_st(p, "16", "56", "%f60", "%f61", "%f62", "%f63", "L17")
+    p = _ptx_app(p, " ret; }\n")
+    return p
+}
+
 fn _emit_ptx_splitk(p: i64) -> i64 {
     # --- Kernel 6: strata_splitk_f32(A, B, P, M, N, K, S) — deterministic Split-K partial GEMM (16x16xS) ---
     p = _ptx_app(p, ".visible .entry strata_splitk_f32(\n")
@@ -884,7 +961,7 @@ fn emit_ptx_module() -> i64 {
     p = _emit_ptx_rowop(p)
     p = _emit_ptx_quant(p)
     p = _emit_ptx_splitk(p)
-    if maj != 6 and (maj != 7 or min != 0) { p = _emit_ptx_mma(p) }
+    if maj != 6 and (maj != 7 or min != 0) { p = _emit_ptx_mma(p); p = _emit_ptx_mma_lg(p) }
     return p
 }
 
@@ -1111,12 +1188,12 @@ fn init() -> i64 {
     if _call3(_CU_MGFN, op, md, _cstr("strata_splitk_f32")) == 0 { _z = _st(sp, 152, _ld(op, 0)) }
     _z = _st(op, 0, 0)
     if _call3(_CU_MGFN, op, md, _cstr("strata_splitk_red")) == 0 { _z = _st(sp, 160, _ld(op, 0)) }
-    _z = _st(sp, 144, 0)
+    _z = _st(sp, 144, 0); _z = _st(sp, 192, 0)
     if best_maj > 7 or (best_maj == 7 and best_min >= 5) {
         _z = _st(op, 0, 0)
-        if _call3(_CU_MGFN, op, md, _cstr("strata_mma_f16_f32")) == 0 {
-            _z = _st(sp, 144, _ld(op, 0))
-        }
+        if _call3(_CU_MGFN, op, md, _cstr("strata_mma_f16_f32")) == 0 { _z = _st(sp, 144, _ld(op, 0)) }
+        _z = _st(op, 0, 0)
+        if _call3(_CU_MGFN, op, md, _cstr("strata_mma_f16_f32_lg")) == 0 { _z = _st(sp, 192, _ld(op, 0)) }
     }
 
     _z = _st(sp, 0, 1)
@@ -1447,6 +1524,10 @@ fn matmul_fp16_mma(hA: i64, hB: i64, hC: i64, m: i64, n: i64, k: i64) -> i64 {
     _z = _st(kv, 0, _ld(bp, oA)); _z = _st(kv, 8, _ld(bp, oB)); _z = _st(kv, 16, _ld(bp, oC))
     _z = _st(kv, 24, m); _z = _st(kv, 32, n); _z = _st(kv, 40, k)
     for i in 0..6 { _z = _st(kp, i * 8, kv + i * 8) }
+    if m >= 1024 and n >= 1024 and (m & 127) == 0 and (n & 127) == 0 and (k & 31) == 0 {
+        fn_lg = _ld(_sp(), 192)
+        if fn_lg != 0 { return _launch(fn_lg, n / 128, m / 128, 32, 8) }
+    }
     return _launch(fn_mma, (n + 63) / 64, (m + 127) / 128, 32, 8)
 }
 
