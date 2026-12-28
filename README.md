@@ -122,6 +122,8 @@ Every STRATA layer compiles down to the same zero-`libc` W^X native binary; high
 | **`1024×1024` GEMV (`M=1`) / Narrow (`M=8`)** | **`0.012 ms` / `0.058 ms`** | — | — | LLM decode: **`~349 GB/s`** effective `GEMV` + deterministic `Split-K` |
 | **`1024×1024` Pinned H2D Upload (4 MB)** | **`0.342 ms`** | — | — | `cuMemAllocHost` + `cuMemcpyHtoDAsync` (`~12.3 GB/s` PCIe) |
 | **`1024×1024` FP16 Tensor Core GEMM** | **`0.138 ms`** (`15.56 TFLOP/s`) | `0.102 ms` (`21.06 TFLOP/s`) | — | **`15.56 TFLOP/s`** pure-STRATA PTX `ldmatrix` + `mma.sync` (`14/14` GPU tests + determinism PASS) |
+| **`datapipe` 4-Slot Dual-Stream (`256²`/`512²`/`1024²`)** | **`2.65×` / `2.53×` / `2.38×`** | — | — | 2 persistent CPU workers + `cu_stream_xfer` PCIe overlap ([datapipe_bench.core](examples/datapipe_bench.core), `max_err=0.0`) |
+| **`rcache` GPU Residency Cache (`256²`/`512²`/`1024²`)** | **`1.66×` / `1.76×` / `1.48×`** | — | — | LRU + `in_flight` execution-safety pin, **`76 MB`** PCIe saved ([rcache_bench.core](examples/rcache_bench.core), `max_err=0.0`) |
 
 **2) Laptop CPU (`AVX2+FMA`) & Integrated GPU (`--vulkan` SPIR-V 1.3)** — measured on Linux `x86_64` (15 W **Intel Core i5-8265U** + **Intel UHD Graphics 620** via Mesa ANV; [tensor_bench.core](examples/tensor_bench.core) · [vulkan_bench.core](examples/vulkan_bench.core) · [tensor_gpu_suite.core](examples/tensor_gpu_suite.core), `163 KB` static zero-`libc` ELF64):
 
