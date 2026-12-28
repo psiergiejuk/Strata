@@ -6,6 +6,21 @@
 > between the `v0.9.19` tag and `v0.9.98` (`git log v0.9.19..v0.9.98`); per-version prose for the skipped
 > numbers does not exist and will not be invented here.
 
+## Unreleased
+
+- **CUDA Tensor Core `strata_mma_f16_f32` — coalesced B operand (2026-12-20):** operand B was loaded with
+  two `ld.global.b16` per MMA fragment pair, strided by `N*2` bytes, so every 2-byte load pulled its own
+  32-byte sector — **16× read amplification** (32 KB fetched per 2 KB of tile; 570 MB instead of ~67 MB at
+  `1024³`), which alone put the kernel at the T4 L2 ceiling (`~1.47 TB/s`) and left the Tensor Cores idle
+  ~90% of the loop (`5.53 TFLOP/s` = 8.5% of peak). B is now fetched with a single **`ld.global.v4.b32` per
+  thread (8 `fp16` along the columns, fully coalesced)** into a new padded staging buffer `Bt[576]`
+  (`[k][col]`, row stride 72 `fp16`), then repacked from shared memory into the fragment layout `Bs[col][kpair]`
+  that `mma.sync` needs — the MMA/register path is untouched, the edge-tile path (`N % 64 != 0` or `K % 16 != 0`)
+  keeps the old scalar loop. `ptxas -arch=sm_75`: 64 registers, 6400 B shared, no spills (occupancy unchanged).
+- **GPU benchmark noise:** `suite/gpu_bench/strata_gpu_bench.core` now runs **20 / 10** iterations at 512²/1024²
+  (was `10 / 3`), matching the PyTorch/llama.cpp runner; `batch_submit()` synchronises after every iteration,
+  so 3 iterations at `1024³` had >10% run-to-run spread.
+
 ## v0.9.100 — 2026-12-27 — Vulkan `vec4` GPU compute (`6×–8.6×`), `std.tensor_gpu`, 16-thread CPU GEMM & loop LICM
 
 - **Vulkan & SPIR-V 1.3 compute (`std.vulkan`, `std.spirv`):**
