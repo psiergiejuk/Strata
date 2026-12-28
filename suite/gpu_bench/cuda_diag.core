@@ -1,0 +1,70 @@
+//! STRATA CUDA bring-up diagnostics — answers "why is `strata run --cuda` not using the GPU?"
+//!
+//! Prints: cuda.init() result, the bring-up stage it stopped at (1..13) with the driver error code,
+//! the likely cause, and — only when the GPU really is live — device name / SM count / CC and a
+//! 512x512 f32 GEMM throughput so the number can be compared with the bench table directly.
+//!
+//! Run:  ./build/strata run --cuda suite/gpu_bench/cuda_diag.core
+//!       ./build/strata run --vulkan suite/gpu_bench/cuda_diag.core   (CUDA is expected to fail here)
+
+import std.cuda
+import std.sys
+import std.time
+
+buf _dg_name[264]
+
+print("STRATA CUDA diagnostics")
+ok = cuda.init()
+print("cuda.init() = {ok}")
+if ok != 1 {
+    _z = cuda.diag_print()
+    print("--- what to check (in this order) ---")
+    print("1) nvidia-smi                                   -- does this process see a GPU at all?")
+    print("2) ldconfig -p | grep libcuda                    -- is the driver on the loader path?")
+    print("3) echo $NVIDIA_VISIBLE_DEVICES $CUDA_VISIBLE_DEVICES   -- is the GPU masked out?")
+    print("4) python3 -c 'import torch; print(torch.cuda.get_device_name(0))'   -- does another client see it?")
+    print("CUDA_DIAG_RESULT available=0 stage={cuda.last_stage()} err={cuda.last_err()}")
+    exit(1)
+}
+
+np = sys.slice_ptr(_dg_name[0..264])
+nlen = cuda.device_name(np, 255)
+dname = slice_from_raw(np, nlen)
+print("CUDA_DIAG_RESULT available=1 device={dname} sm={cuda.sm_count()} cc={cuda.cc_major()}.{cuda.cc_minor()} tensor_cores={cuda.has_tensor_cores()}")
+
+# 512x512 f32 GEMM straight through the driver API (no tensor layer, no copy in the timing loop)
+n = 512
+nbytes = n * n * 4
+ha = cuda.buf_alloc(nbytes)
+hb = cuda.buf_alloc(nbytes)
+hc = cuda.buf_alloc(nbytes)
+if ha == 0 or hb == 0 or hc == 0 {
+    _z = cuda.diag_print()
+    print("CUDA_DIAG: buf_alloc failed (VRAM exhausted or context lost)")
+    _z = cuda.shutdown()
+    exit(1)
+}
+_z = cuda.matmul_buf_ep(ha, hb, hc, n, n, n, 0)
+_z = cuda.event_record_async()
+_z = cuda.event_wait()
+
+iters = 20
+t0 = time.monotonic_ns()
+for _i in 0..iters {
+    _z = cuda.matmul_buf_ep(ha, hb, hc, n, n, n, 0)
+}
+_z = cuda.event_record_async()
+_z = cuda.event_wait()
+us = (time.monotonic_ns() - t0) / (iters * 1000)
+flops = 2 * n * n * n
+gflops_x10 = 0
+if us > 0 { gflops_x10 = (flops / us) / 100 }
+gf_int = gflops_x10 / 10
+gf_dec = gflops_x10 % 10
+print("CUDA_DIAG_RESULT gemm_512_us={us} gemm_gflops={gf_int}.{gf_dec}")
+print("(reference on a T4: PyTorch 0.134 ms / 2002 GFLOP/s; anything near 30 000 us means llvmpipe, not CUDA)")
+
+_z = cuda.buf_free(hc)
+_z = cuda.buf_free(hb)
+_z = cuda.buf_free(ha)
+_z = cuda.shutdown()
