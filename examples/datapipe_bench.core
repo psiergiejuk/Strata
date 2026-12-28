@@ -200,33 +200,72 @@ fn run_experiment(n: i64, n_batches: i64) -> i64 {
     assert(prod_th != 0)
 
     gpu_wait_ns = 0
-    for b in 0..n_batches {
-        slot = b % n_slots
+    if use_pinned == 1 and n_batches > 0 {
+        # True 3-stage CUDA Dual-Stream pipeline:
+        #   Stage A (Compute Stream): matmul_gelu(batch b)
+        #   Stage B (Copy Stream):    upload_ptr_overlap(batch b+1) IN PARALLEL with Stage A!
+        #   Stage C (CPU Producer):   2 threads prepare batch b+2 IN PARALLEL with Stage A & B!
         tw = time.monotonic_ns()
-        sp_m = _st_ptr(slot)
-        mv = atomic.load(sp_m)
-        loop mv != SLOT_READY {
-            mv = atomic.load(sp_m)
-        }
+        sp0 = _st_ptr(0); mv = atomic.load(sp0)
+        loop mv != SLOT_READY { mv = atomic.load(sp0) }
         gpu_wait_ns = gpu_wait_ns + (time.monotonic_ns() - tw)
-        atomic.store(_st_ptr(slot), SLOT_IN_USE)
+        atomic.store(sp0, SLOT_IN_USE)
+        _z = tensor_gpu.upload_ptr_into(gX0, atomic.load(_hp_ptr(0)), 2)
 
-        hptr = atomic.load(_hp_ptr(slot))
-        gXc = gX0; gYc = gY0
-        if slot == 1 { gXc = gX1; gYc = gY1 }
-        if slot == 2 { gXc = gX2; gYc = gY2 }
+        for b in 0..n_batches {
+            cur = b % n_slots
+            gXc = gX0; gYc = gY0
+            if cur == 1 { gXc = gX1; gYc = gY1 }
+            if cur == 2 { gXc = gX2; gYc = gY2 }
 
-        # Dual-stream H2D upload (Copy Stream on CUDA) + GPU-side wait + GEMM+GELU on resident W.
-        # While GPU computes batch b, 2 CPU producer threads prepare batches b+1 & b+2 in parallel!
-        dma_mode = 0
-        if use_pinned == 1 { dma_mode = 2 }
-        _z = tensor_gpu.upload_ptr_into(gXc, hptr, dma_mode)
-        if dma_mode == 2 { _z = tensor_gpu.wait_upload_overlap() }
-        _z = tensor_gpu.matmul_gelu_into(gYc, gXc, gW_res)
-        ev = tensor_gpu.batch_submit_async()
-        _z = tensor_gpu.event_wait(ev)
-        _z = tensor_gpu.to_ptr(h_seq_out, gYc)
-        atomic.store(_st_ptr(slot), SLOT_FREE)
+            # Stage A: Compute Stream waits on Copy Stream's event in hardware, then runs GEMM+GELU
+            _z = tensor_gpu.wait_upload_overlap()
+            _z = tensor_gpu.matmul_gelu_into(gYc, gXc, gW_res)
+            ev = tensor_gpu.batch_submit_async()
+
+            # Stage B: While GPU computes batch b, Copy Stream starts PCIe H2D DMA for batch b+1!
+            if b + 1 < n_batches {
+                nxt = (b + 1) % n_slots
+                tw = time.monotonic_ns()
+                spn = _st_ptr(nxt); mvn = atomic.load(spn)
+                loop mvn != SLOT_READY { mvn = atomic.load(spn) }
+                gpu_wait_ns = gpu_wait_ns + (time.monotonic_ns() - tw)
+                atomic.store(spn, SLOT_IN_USE)
+                gXn = gX0
+                if nxt == 1 { gXn = gX1 }
+                if nxt == 2 { gXn = gX2 }
+                _z = tensor_gpu.upload_ptr_into(gXn, atomic.load(_hp_ptr(nxt)), 2)
+            }
+
+            # Stage C: Retire batch b and release slot cur back to CPU producer
+            _z = tensor_gpu.event_wait(ev)
+            _z = tensor_gpu.to_ptr(h_seq_out, gYc)
+            atomic.store(_st_ptr(cur), SLOT_FREE)
+        }
+    } else {
+        for b in 0..n_batches {
+            slot = b % n_slots
+            tw = time.monotonic_ns()
+            sp_m = _st_ptr(slot)
+            mv = atomic.load(sp_m)
+            loop mv != SLOT_READY {
+                mv = atomic.load(sp_m)
+            }
+            gpu_wait_ns = gpu_wait_ns + (time.monotonic_ns() - tw)
+            atomic.store(_st_ptr(slot), SLOT_IN_USE)
+
+            hptr = atomic.load(_hp_ptr(slot))
+            gXc = gX0; gYc = gY0
+            if slot == 1 { gXc = gX1; gYc = gY1 }
+            if slot == 2 { gXc = gX2; gYc = gY2 }
+
+            _z = tensor_gpu.upload_ptr_into(gXc, hptr, 0)
+            _z = tensor_gpu.matmul_gelu_into(gYc, gXc, gW_res)
+            ev = tensor_gpu.batch_submit_async()
+            _z = tensor_gpu.event_wait(ev)
+            _z = tensor_gpu.to_ptr(h_seq_out, gYc)
+            atomic.store(_st_ptr(slot), SLOT_FREE)
+        }
     }
     _z = thread_join(prod_th)
     pipe_us = (time.monotonic_ns() - t0) / 1000
