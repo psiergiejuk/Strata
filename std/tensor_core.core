@@ -1176,36 +1176,77 @@ fn argmax(a: i64) -> i64 {
     return best_i
 }
 
-/// Row-wise numerically stable softmax (bulk AVX-512 exp!)
+/// Wiersze [r0, r1) stabilnego softmaxa f64: max → odjęcie → exp → suma → skala.
+/// Każdy wiersz liczy własne max i sumę w tej samej kolejności co wersja szeregowa,
+/// więc wynik jest **bajt w bajt** ten sam (podział na wiersze nie zmienia kolejności
+/// sumowania). Wzorzec jobów/`thread_spawn` ten sam co `tensor_nn._softmax_rows_exec`.
+fn _sm64_rows_exec(dp: i64, sp: i64, rows: i64, cols: i64) -> i64 {
+    r = 0; loop r < rows {
+        row_a = sp + r * cols * 8
+        row_o = dp + r * cols * 8
+        mx = f64_from_bits(_rd(row_a, 0))
+        c = 1; loop c < cols {
+            v = f64_from_bits(_rd(row_a, c * 8))
+            if v > mx { mx = v }
+            c = c + 1
+        }
+        c = 0; loop c < cols {
+            _wr(row_o, c * 8, f64_bits(f64_from_bits(_rd(row_a, c * 8)) - mx))
+            c = c + 1
+        }
+        _z = _ewise(EW_EXP, row_o, row_o, 0, cols)
+        ss = 0.0
+        c = 0; loop c < cols { ss = ss + f64_from_bits(_rd(row_o, c * 8)); c = c + 1 }
+        _z = _ewise(EW_SCALE, row_o, row_o, f64_bits(1.0 / ss), cols)
+        r = r + 1
+    }
+    return 0
+}
+
+fn _sm64_tramp(j: i64) -> i64 {
+    return _sm64_rows_exec(_rd(j, 0), _rd(j, 8), _rd(j, 16), _rd(j, 24))
+}
+
+/// Row-wise numerically stable softmax (bulk AVX-512 exp!).
+/// Duże macierze idą wierszami na `get_threads()` wątków (jak `softmax_f32`),
+/// małe zostają szeregowe — wynik w obu wariantach jest identyczny.
 fn softmax(a: i64) -> i64 {
     m = _rd(a, T_OFF_S0)
     n = _rd(a, T_OFF_S1)
     out = empty_2d(m, n)
     ap = _rd(a, T_OFF_DATA)
     op = _rd(out, T_OFF_DATA)
-    r = 0; loop r < m {
-        row_a = ap + r * n * 8
-        row_o = op + r * n * 8
-        mx = f64_from_bits(_rd(row_a, 0))
-        c = 1; loop c < n {
-            v = f64_from_bits(_rd(row_a, c * 8))
-            if v > mx { mx = v }
-            c = c + 1
+    nth = _ctx_get(24)
+    if nth > MAX_THREADS { nth = MAX_THREADS }
+    if nth >= 2 and m >= 32 and m * n >= 65536 {
+        t_cnt = nth
+        if m / 16 < t_cnt { t_cnt = m / 16 }
+        if t_cnt >= 2 {
+            thp = _th_ptr()
+            t = 0; loop t < t_cnt {
+                r0 = (t * m) / t_cnt
+                r1 = ((t + 1) * m) / t_cnt
+                jp = _job_ptr(t)
+                _wr(jp, 0, op + r0 * n * 8)
+                _wr(jp, 8, ap + r0 * n * 8)
+                _wr(jp, 16, r1 - r0)
+                _wr(jp, 24, n)
+                t = t + 1
+            }
+            t = 1; loop t < t_cnt {
+                _wr(thp, t * 8, thread_spawn(_sm64_tramp, _job_ptr(t)))
+                t = t + 1
+            }
+            _z = _sm64_tramp(_job_ptr(0))
+            t = 1; loop t < t_cnt {
+                th = _rd(thp, t * 8)
+                if th == 0 { _z = _sm64_tramp(_job_ptr(t)) } else { _z = thread_join(th) }
+                t = t + 1
+            }
+            return out
         }
-        c = 0; loop c < n {
-            _wr(row_o, c * 8, f64_bits(f64_from_bits(_rd(row_a, c * 8)) - mx))
-            c = c + 1
-        }
-        r = r + 1
     }
-    _ewise(EW_EXP, op, op, 0, m * n)
-    r = 0; loop r < m {
-        row_o = op + r * n * 8
-        ss = 0.0
-        c = 0; loop c < n { ss = ss + f64_from_bits(_rd(row_o, c * 8)); c = c + 1 }
-        _ewise(EW_SCALE, row_o, row_o, f64_bits(1.0 / ss), n)
-        r = r + 1
-    }
+    _z = _sm64_rows_exec(op, ap, m, n)
     return out
 }
 

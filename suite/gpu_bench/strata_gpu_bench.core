@@ -103,6 +103,41 @@ fn _bench_size(n: i64, iters: i64) -> i64 {
     _z = tensor_gpu.batch_submit()
     us_ewise = (time.monotonic_ns() - t0) / (iters * 1000)
 
+    # 9) GEMV `[N,K] @ [K]` (M=1) — kształt dekodowania LLM: 1 wektor, cała macierz wag.
+    #    Wcześniej ten przypadek nie był mierzony, więc nie było czym ocenić ścieżki
+    #    `gemv_into` / `rowop op 9` (warp-shuffle), mimo że to 90% kroków inferencji.
+    gX = tensor_gpu.from_cpu(tensor.from_f64_to_f32(tensor.rand_uniform_2d(1, n, 44, 0.5)))
+    gV = tensor_gpu.empty(n, 1)
+    _z = tensor_gpu.batch_begin()
+    for _w3 in 0..w_iters {
+        _z = tensor_gpu.gemv_into(gV, gA, gX)
+    }
+    _z = tensor_gpu.batch_submit()
+    t0 = time.monotonic_ns()
+    _z = tensor_gpu.batch_begin()
+    for _i in 0..iters {
+        _z = tensor_gpu.gemv_into(gV, gA, gX)
+    }
+    _z = tensor_gpu.batch_submit()
+    us_gemv = (time.monotonic_ns() - t0) / (iters * 1000)
+
+    # 10) Wąski GEMM (M=8) — sprawdza, czy plan kafla ma sens przy małej liczbie
+    #     wierszy (kafel 128x128 daje wtedy 1 blok w osi Y).
+    gA8 = tensor_gpu.from_cpu(tensor.from_f64_to_f32(tensor.rand_uniform_2d(8, n, 55, 0.5)))
+    gO8 = tensor_gpu.empty(8, n)
+    _z = tensor_gpu.batch_begin()
+    for _w3 in 0..w_iters {
+        _z = tensor_gpu.matmul_into(gO8, gA8, gB)
+    }
+    _z = tensor_gpu.batch_submit()
+    t0 = time.monotonic_ns()
+    _z = tensor_gpu.batch_begin()
+    for _i in 0..iters {
+        _z = tensor_gpu.matmul_into(gO8, gA8, gB)
+    }
+    _z = tensor_gpu.batch_submit()
+    us_m8 = (time.monotonic_ns() - t0) / (iters * 1000)
+
     # 8) H2D upload (pinned async DMA on CUDA when available, else standard from_cpu)
     nbytes = n * n * 4
     us_up = 0
@@ -134,8 +169,9 @@ fn _bench_size(n: i64, iters: i64) -> i64 {
     gf16_int = gf16_x10 / 10
     gf16_dec = gf16_x10 % 10
 
-    print("STRATA_GPU_RESULT size={n} gemm_us={us_gemm} fgelu_us={us_fgelu} softmax_us={us_sm} layernorm_us={us_ln} ffn_us={us_ffn} fp16_us={us_fp16} ewise_us={us_ewise} upload_us={us_up} gemm_gflops={gf_int}.{gf_dec} fp16_gflops={gf16_int}.{gf16_dec}")
+    print("STRATA_GPU_RESULT size={n} gemm_us={us_gemm} fgelu_us={us_fgelu} softmax_us={us_sm} layernorm_us={us_ln} ffn_us={us_ffn} fp16_us={us_fp16} ewise_us={us_ewise} upload_us={us_up} gemm_gflops={gf_int}.{gf_dec} fp16_gflops={gf16_int}.{gf16_dec} gemv_us={us_gemv} gemm_m8_us={us_m8}")
 
+    _z = tensor_gpu.release(gO8); _z = tensor_gpu.release(gA8); _z = tensor_gpu.release(gV); _z = tensor_gpu.release(gX)
     _z = tensor_gpu.release_fp16(gB16); _z = tensor_gpu.release_fp16(gA16)
     _z = tensor_gpu.release(gOut); _z = tensor_gpu.release(gY); _z = tensor_gpu.release(gH); _z = tensor_gpu.release(gC)
     _z = tensor_gpu.release(gW2); _z = tensor_gpu.release(gB); _z = tensor_gpu.release(gA)

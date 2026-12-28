@@ -1,0 +1,53 @@
+//! Softmax f64: podział na wiersze między wątki musi dawać wynik **bajt w bajt**
+//! ten sam co wersja szeregowa (każdy wiersz liczy własne max/sumę w tej samej
+//! kolejności; podział zmienia tylko to, kto liczy który wiersz).
+
+import std.tensor
+import std.tensor_core
+
+fn _abs64(x: f64) -> f64 { if x < 0.0 { return 0.0 - x }; return x }
+
+fn _hash_softmax(threads: i64, rows: i64, cols: i64, seed: i64) -> i64 {
+    _z = tensor_core.set_threads(threads)
+    t = tensor.rand_uniform_2d(rows, cols, seed, 4.0)
+    s = tensor.softmax(t)
+    h = 1469598103934665603
+    n = rows * cols
+    i = 0
+    loop i < n {
+        h = (h ^ f64_bits(tensor.get(s, i))) * 1099511628211
+        i = i + 1
+    }
+    return h
+}
+
+@tag("std")
+test "softmax f64: row-split threads == serial (bit-exact)" {
+    ctx = tensor.ctx_new(32 * 1024 * 1024)
+    # 256x256 przekracza progi włączające wątki (m >= 32, m*n >= 65536)
+    a = _hash_softmax(1, 256, 256, 7)
+    b = _hash_softmax(2, 256, 256, 7)
+    c = _hash_softmax(4, 256, 256, 7)
+    assert(a == b)
+    assert(a == c)
+    # mały tensor: próg nie pozwala dzielić, wynik nadal ten sam
+    d = _hash_softmax(1, 64, 128, 9)
+    e = _hash_softmax(4, 64, 128, 9)
+    assert(d == e)
+    # wartości muszą być gęstością prawdopodobieństwa (suma wiersza = 1)
+    _z = tensor_core.set_threads(2)
+    t = tensor.rand_uniform_2d(64, 64, 13, 2.0)
+    s = tensor.softmax(t)
+    r = 3
+    ss = 0.0
+    c2 = 0
+    loop c2 < 64 {
+        ss = ss + tensor.get(s, r * 64 + c2)
+        c2 = c2 + 1
+    }
+    assert(_abs64(ss - 1.0) < 1e-12)
+    _z = tensor_core.set_threads(1)
+    tensor.ctx_destroy()
+}
+
+exit(0)

@@ -8,6 +8,29 @@
 
 ## Unreleased
 
+- **`tensor_core.softmax` (f64) liczy wiersze na `get_threads()` wątkach — wynik bajt w bajt ten sam
+  (2026-12-20):** ścieżka f32 (`tensor_nn.softmax_f32`/`layernorm_f32`/`gelu_f32`) miała podział pracy na
+  wątki, ale wariant f64 w `tensor_core` był szeregowy: max, odejmowanie, suma i skala szły jednym rdzeniem,
+  mimo że `set_threads()`/`GET_THREADS` było już ustawione. Teraz `_sm64_rows_exec` + `_sm64_tramp` robią to
+  samo per wiersz na `get_threads()` wątkach (ten sam wzorzec jobów co `tensor_nn._softmax_rows_exec`,
+  z fallbackiem `thread_join` → inline, gdy `thread_spawn` zwróci 0). **Bezpieczeństwo:** każdy wiersz liczy
+  własne max/sumę w niezmienionej kolejności, a dzielenie idzie po wierszach — wynik jest **bajt w bajt**
+  identyczny z wersją szeregową (sprawdzone hashem FNV po `f64_bits` starego i nowego drzewa: te same
+  wartości dla 512×512, 1024×1024 i 2048×512). Zmierzone na 2 rdzeniach: `1024×1024` 12,6 ms → 6,8 ms
+  (**1,84×**), `2048×512` 12,1 ms → 7,2 ms (**1,68×**), `512×512` 2,6 ms → 1,7 ms (**1,51×**).
+- **Bench GPU mierzy wreszcie kształty dekodowania:** `STRATA_GPU_RESULT` ma nowe pola `gemv_us` (`[N,K] @ [K]`,
+  M=1) i `gemm_m8_us` (GEMM z M=8). Wcześniej bench mierzył tylko kwadratowe GEMM 512/1024, więc ścieżka
+  `gemv_into` → `rowop op 9` (warp-shuffle GEMV) — czyli to, co robi 90% kroków inferencji — nie miała żadnej
+  metryki. Pola są dopisane na końcu linii, więc parser `bench_vs_pytorch_llama.py` (regex po kluczach)
+  działa bez zmian.
+- **Nowa bramka determinizmu CUDA (`tests/std/test_cuda_determinism.core`):** trzy ścieżki GEMM (kafel 128×128
+  f32, Tensor Core fp16, deterministyczny Split-K) liczone dwa razy muszą dać **identyczny** bufor, a wynik
+  musi się zgadzać z CPU w granicach błędu (1e-2 f32, 5e-2 fp16). To jest test, którego brakowało przy
+  zmianach kafli/potoku — bez niego regresja „inna kolejność sumowania” przechodzi cicho. Bez GPU kończy się
+  `SKIP cuda unavailable`, tak jak `tests/std/test_cuda.core`.
+- **Test bit-exact dla softmaxa f64 (`tests/std/test_tensor_softmax64.core`):** hash wyjścia przy
+  `set_threads(1|2|4)` musi być ten sam; dodatkowo suma wiersza = 1.
+
 - **PE32+ file I/O: `file_open`/`file_read`/`file_write`/`file_write_buf`/`file_close`/`file_read_to` na
   `windows-x86_64` (2026-12-20):** te builtiny odpowiadały `E9003 *is not implemented on this target*` — jedyne
   wyjście to `linux-x86_64`. Teraz schodzą do KERNEL32 przez **ten sam dynamiczny IAT** co `extern`

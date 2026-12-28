@@ -148,6 +148,12 @@ function file_limit(p) {
     # albo 65. modułu `std.*` + zmian w manifeście features. Plik ma 1550 linii.
     if (p == "std/blocks.core") return 1650
     if (p == "tools/strata_pkg.core") return 2760
+    # 1600 (było 1550): `tensor_core.softmax` (f64) dostał podział wierszy na wątki
+    # (`_sm64_rows_exec`/`_sm64_tramp` + blok jobów) — 41 linii za 1,5–1,8× na CPU.
+    # Plik ma 1591 linii, zapas 9. To NIE zaproszenie do wzrostu: przy następnej
+    # większej zmianie operacje wierszowe f64 (softmax, mse_loss) powinny wyjść do
+    # własnego modułu `std/tensor_row64.core`, tak jak f32 siedzi w `tensor_nn`.
+    if (p == "std/tensor_core.core") return 1600
     # 1550 (było 1500): zapas dla modułów `std/*` stojących pod sufitem (tensor_core 1495,
     # wayland 1493, image 1477) — v0.9.29.
     return 1550

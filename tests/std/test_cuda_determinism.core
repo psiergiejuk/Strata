@@ -1,0 +1,103 @@
+//! CUDA: powtarzalność wyników między uruchomieniami (bajt w bajt) dla trzech
+//! ścieżek GEMM — 128x128 f32, Tensor Core fp16 i deterministyczny Split-K.
+//! To jest bramka, która ma łapać każdą przyszłą zmianę kafli/potoku: zmiana
+//! kolejności sumowania jest dozwolona tylko wtedy, gdy test tolerancyjny niżej
+//! dalej przechodzi, a powtarzalność zostaje.
+//!
+//! Bez GPU test kończy się SKIP (jak tests/std/test_cuda.core).
+
+import std.cuda
+import std.tensor
+
+fn _same_f32(p: i64, q: i64, n: i64) -> i64 {
+    i = 0
+    loop i < n {
+        if tensor.get_f32(p, i) != tensor.get_f32(q, i) { return 0 }
+        i = i + 1
+    }
+    return 1
+}
+
+fn _abs_f(x: f64) -> f64 { if x < 0.0 { return 0.0 - x }; return x }
+
+@tag("std")
+test "cuda GEMM paths are deterministic across runs (fp32 / TC fp16 / Split-K)" {
+    _z = cuda.emit_ptx_module()
+    if cuda.init() != 1 {
+        print("SKIP cuda unavailable (stage={cuda.last_stage()}, err={cuda.last_err()})")
+        assert(cuda.available() == 0)
+    } else {
+        tensor.ctx_new(16 * 1024 * 1024)
+        m = 128; n = 96; k = 160
+        a = tensor.from_f64_to_f32(tensor.rand_uniform_2d(m, k, 11, 0.5))
+        b = tensor.from_f64_to_f32(tensor.rand_uniform_2d(k, n, 22, 0.5))
+        c_ref = tensor.matmul_f32(a, b)
+
+        ha = cuda.buf_alloc(m * k * 4)
+        hb = cuda.buf_alloc(k * n * 4)
+        hc = cuda.buf_alloc(m * n * 4)
+        assert(ha > 0 and hb > 0 and hc > 0)
+        assert(cuda.buf_upload(ha, tensor.data_ptr(a), m * k * 4) == 0)
+        assert(cuda.buf_upload(hb, tensor.data_ptr(b), k * n * 4) == 0)
+
+        # 1) f32 GEMM (kafel 128x128) — dwa przebiegi muszą dać ten sam bufor
+        g1 = tensor.empty_f32_2d(m, n)
+        g2 = tensor.empty_f32_2d(m, n)
+        assert(cuda.matmul_buf_ep(ha, hb, hc, m, n, k, 0) == 0)
+        assert(cuda.stream_sync() == 0)
+        assert(cuda.buf_download(hc, tensor.data_ptr(g1), m * n * 4) == 0)
+        assert(cuda.matmul_buf_ep(ha, hb, hc, m, n, k, 0) == 0)
+        assert(cuda.stream_sync() == 0)
+        assert(cuda.buf_download(hc, tensor.data_ptr(g2), m * n * 4) == 0)
+        assert(_same_f32(g1, g2, m * n) == 1)
+        # ... i muszą się zgadzać z CPU w granicach błędu f32
+        for i in 0..(m * n) {
+            assert(_abs_f(tensor.get_f32(g1, i) - tensor.get_f32(c_ref, i)) < 1e-2)
+        }
+
+        # 2) deterministyczny Split-K — ten sam wynik co przebieg + zgodność z CPU
+        g3 = tensor.empty_f32_2d(m, n)
+        g4 = tensor.empty_f32_2d(m, n)
+        assert(cuda.matmul_splitk(ha, hb, hc, m, n, k, 8, 0) == 0)
+        assert(cuda.stream_sync() == 0)
+        assert(cuda.buf_download(hc, tensor.data_ptr(g3), m * n * 4) == 0)
+        assert(cuda.matmul_splitk(ha, hb, hc, m, n, k, 8, 0) == 0)
+        assert(cuda.stream_sync() == 0)
+        assert(cuda.buf_download(hc, tensor.data_ptr(g4), m * n * 4) == 0)
+        assert(_same_f32(g3, g4, m * n) == 1)
+        for i in 0..(m * n) {
+            assert(_abs_f(tensor.get_f32(g3, i) - tensor.get_f32(c_ref, i)) < 1e-2)
+        }
+
+        # 3) Tensor Core fp16 — powtarzalność i zgodność z f32 w granicach fp16
+        if cuda.has_tensor_cores() == 1 {
+            a16 = tensor.to_fp16(a)
+            b16 = tensor.to_fp16(b)
+            ha16 = cuda.buf_alloc(m * k * 2)
+            hb16 = cuda.buf_alloc(k * n * 2)
+            assert(ha16 > 0 and hb16 > 0)
+            assert(cuda.buf_upload(ha16, tensor.data_ptr(a16), m * k * 2) == 0)
+            assert(cuda.buf_upload(hb16, tensor.data_ptr(b16), k * n * 2) == 0)
+            g5 = tensor.empty_f32_2d(m, n)
+            g6 = tensor.empty_f32_2d(m, n)
+            assert(cuda.matmul_fp16_mma(ha16, hb16, hc, m, n, k) == 0)
+            assert(cuda.stream_sync() == 0)
+            assert(cuda.buf_download(hc, tensor.data_ptr(g5), m * n * 4) == 0)
+            assert(cuda.matmul_fp16_mma(ha16, hb16, hc, m, n, k) == 0)
+            assert(cuda.stream_sync() == 0)
+            assert(cuda.buf_download(hc, tensor.data_ptr(g6), m * n * 4) == 0)
+            assert(_same_f32(g5, g6, m * n) == 1)
+            for i in 0..(m * n) {
+                assert(_abs_f(tensor.get_f32(g5, i) - tensor.get_f32(c_ref, i)) < 5e-2)
+            }
+            assert(cuda.buf_free(hb16) == 0 and cuda.buf_free(ha16) == 0)
+        }
+
+        assert(cuda.buf_free(hc) == 0 and cuda.buf_free(hb) == 0 and cuda.buf_free(ha) == 0)
+        assert(cuda.shutdown() == 0)
+        tensor.ctx_destroy()
+        print("PASS cuda determinism (sm={cuda.sm_count()}, tc={cuda.has_tensor_cores()})")
+    }
+}
+
+exit(0)
