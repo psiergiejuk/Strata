@@ -438,6 +438,16 @@ fn m_sigmoid(x: f64) -> f64 {
 
 # ---- Context & Arena Management ----
 
+buf _t_cpu_buf[32]
+@target(linux) fn _def_threads() -> i64 {
+    fd = file_open("/sys/devices/system/cpu/online", "r"); if fd < 0 { return 2 }
+    n = file_read(fd, _t_cpu_buf, 31); file_close(fd); if n <= 0 { return 2 }
+    hi = 0; dash = 0
+    for i in 0..n { ch = _t_cpu_buf[i]; if ch == 45 { dash = 1; hi = 0 } else if ch >= 48 and ch <= 57 { hi = hi * 10 + (ch - 48) } else if dash == 1 { break } }
+    t = (hi + 1) / 2; if t < 2 { t = 2 }; if t > MAX_THREADS { t = MAX_THREADS }; return t
+}
+@target(windows) fn _def_threads() -> i64 { return 2 }
+
 @must_close
 fn ctx_new(cap_bytes: i64) -> i64 {
     a = arena.new(cap_bytes)
@@ -447,7 +457,7 @@ fn ctx_new(cap_bytes: i64) -> i64 {
     param_ptr = arena.alloc_zeroed(a, MAX_PARAMS * 8)
     _ctx_set(8, tape_ptr)
     _ctx_set(16, 0)
-    _ctx_set(24, 2)
+    _ctx_set(24, _def_threads())
     _ctx_set(32, 0)
     _ctx_set(40, param_ptr)
     _ctx_set(48, 0)

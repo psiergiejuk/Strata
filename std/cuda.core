@@ -12,12 +12,12 @@ import std.sys
 
 # CUDA Driver API function slots (28 x 8 = 224 B)
 buf _cu_fn[224]
-# Runtime state (20 x 8 = 160 B):
+# Runtime state (22 x 8 = 176 B):
 #   0=ready, 8=dl_handle, 16=cu_dev, 24=cu_ctx, 32=cu_mod, 40=cu_stream,
 #   48=cu_event, 56=fn_ewise, 64=fn_matmul, 72=fn_rowop, 80=sm_count,
 #   88=cc_major, 96=cc_minor, 104=async_pending, 112=last_stage, 120=last_err,
-#   128=fn_quant, 136=matmul_variant, 144=fn_mma
-buf _cu_st[160]
+#   128=fn_quant, 136=matmul_variant, 144=fn_mma, 152=fn_splitk, 160=fn_splitk_red
+buf _cu_st[176]
 # User VRAM buffer table (64 slots x 16 B = 1024 B): +0=CUdeviceptr, +8=size
 buf _cu_bufs[1024]
 # Pool metadata (64 slots x 8 B = 512 B): 0=empty, 1=active, 2=pooled
@@ -34,7 +34,7 @@ buf _cu_out[32]
 buf _cu_ptx[98304]
 
 fn _fp() -> i64 { s = _cu_fn[0..224]; return sys.slice_ptr(s) }
-fn _sp() -> i64 { s = _cu_st[0..160]; return sys.slice_ptr(s) }
+fn _sp() -> i64 { s = _cu_st[0..176]; return sys.slice_ptr(s) }
 fn _bp() -> i64 { s = _cu_bufs[0..1024]; return sys.slice_ptr(s) }
 fn _bmp() -> i64 { s = _cu_bmeta[0..512]; return sys.slice_ptr(s) }
 fn _psp() -> i64 { s = _cu_pstat[0..64]; return sys.slice_ptr(s) }
@@ -244,7 +244,7 @@ fn _emit_ptx_matmul(p: i64) -> i64 {
     p = _ptx_app(p, ".visible .entry strata_matmul_f32(\n")
     p = _ptx_app(p, " .param .u64 pA, .param .u64 pB, .param .u64 pC,\n")
     p = _ptx_app(p, " .param .u32 pM, .param .u32 pN, .param .u32 pK, .param .u32 pEP) {\n")
-    p = _ptx_app(p, " .shared .align 16 .f32 Sm[6144];\n")
+    p = _ptx_app(p, " .shared .align 16 .f32 Sm[6272];\n")
     p = _ptx_app(p, " .reg .pred %p<10>; .reg .u32 %r<36>; .reg .b32 %b<4>; .reg .u64 %rd<26>; .reg .f32 %f<56>;\n")
     p = _ptx_app(p, " ld.param.u64 %rd0, [pA]; ld.param.u64 %rd1, [pB]; ld.param.u64 %rd2, [pC];\n")
     p = _ptx_app(p, " ld.param.u32 %r0, [pM]; ld.param.u32 %r1, [pN]; ld.param.u32 %r2, [pK]; ld.param.u32 %r3, [pEP];\n")
@@ -281,22 +281,22 @@ fn _emit_ptx_matmul(p: i64) -> i64 {
     p = _ptx_app(p, " mul.wide.u32 %rd24, %r1, 64;\n")
     p = _ptx_app(p, " mad.lo.u32 %r20, %r5, %r1, %r8; mul.wide.u32 %rd17, %r20, 4; add.u64 %rd17, %rd1, %rd17;\n")
     p = _ptx_app(p, " mov.u64 %rd10, Sm; mov.u64 %rd19, %rd10;\n")
-    p = _ptx_app(p, " add.u64 %rd11, %rd10, 8192; mov.u64 %rd20, %rd11;\n")
-    p = _ptx_app(p, " add.u64 %rd21, %rd19, 12288; add.u64 %rd22, %rd20, 12288;\n")
+    p = _ptx_app(p, " add.u64 %rd11, %rd10, 8448; mov.u64 %rd20, %rd11;\n")
+    p = _ptx_app(p, " add.u64 %rd21, %rd19, 12544; add.u64 %rd22, %rd20, 12544;\n")
     p = _ptx_app(p, " shr.u32 %r18, %r2, 4;\n")
     p = _ptx_app(p, " ld.global.nc.v4.f32 {%f32,%f33,%f34,%f35}, [%rd16];\n")
     p = _ptx_app(p, " add.u64 %rd23, %rd16, %rd18; ld.global.nc.v4.f32 {%f36,%f37,%f38,%f39}, [%rd23];\n")
     p = _ptx_app(p, " ld.global.nc.v4.f32 {%f40,%f41,%f42,%f43}, [%rd17];\n")
-    p = _ptx_app(p, " mad.lo.u32 %r20, %r12, 128, %r11; mul.lo.u32 %r20, %r20, 4; mul.wide.u32 %rd23, %r20, 1;\n")
+    p = _ptx_app(p, " mad.lo.u32 %r20, %r12, 132, %r11; mul.lo.u32 %r20, %r20, 4; mul.wide.u32 %rd23, %r20, 1;\n")
     p = _ptx_app(p, " add.u64 %rd23, %rd19, %rd23;\n")
     p = _ptx_app(p, " st.shared.f32 [%rd23+0], %f32;\n")
-    p = _ptx_app(p, " st.shared.f32 [%rd23+512], %f33;\n")
-    p = _ptx_app(p, " st.shared.f32 [%rd23+1024], %f34;\n")
-    p = _ptx_app(p, " st.shared.f32 [%rd23+1536], %f35;\n")
+    p = _ptx_app(p, " st.shared.f32 [%rd23+528], %f33;\n")
+    p = _ptx_app(p, " st.shared.f32 [%rd23+1056], %f34;\n")
+    p = _ptx_app(p, " st.shared.f32 [%rd23+1584], %f35;\n")
     p = _ptx_app(p, " st.shared.f32 [%rd23+256], %f36;\n")
-    p = _ptx_app(p, " st.shared.f32 [%rd23+768], %f37;\n")
-    p = _ptx_app(p, " st.shared.f32 [%rd23+1280], %f38;\n")
-    p = _ptx_app(p, " st.shared.f32 [%rd23+1792], %f39;\n")
+    p = _ptx_app(p, " st.shared.f32 [%rd23+784], %f37;\n")
+    p = _ptx_app(p, " st.shared.f32 [%rd23+1312], %f38;\n")
+    p = _ptx_app(p, " st.shared.f32 [%rd23+1840], %f39;\n")
     p = _ptx_app(p, " mul.wide.u32 %rd23, %r25, 4; add.u64 %rd23, %rd20, %rd23;\n")
     p = _ptx_app(p, " st.shared.v4.f32 [%rd23], {%f40,%f41,%f42,%f43};\n")
     p = _ptx_app(p, " add.u64 %rd16, %rd16, 64; add.u64 %rd17, %rd17, %rd24;\n")
@@ -319,18 +319,18 @@ fn _emit_ptx_matmul(p: i64) -> i64 {
     p = _ptx_app(p, " fma.rn.f32 %f20,%f49,%f52,%f20; fma.rn.f32 %f21,%f49,%f53,%f21; fma.rn.f32 %f22,%f49,%f54,%f22; fma.rn.f32 %f23,%f49,%f55,%f23;\n")
     p = _ptx_app(p, " fma.rn.f32 %f24,%f50,%f52,%f24; fma.rn.f32 %f25,%f50,%f53,%f25; fma.rn.f32 %f26,%f50,%f54,%f26; fma.rn.f32 %f27,%f50,%f55,%f27;\n")
     p = _ptx_app(p, " fma.rn.f32 %f28,%f51,%f52,%f28; fma.rn.f32 %f29,%f51,%f53,%f29; fma.rn.f32 %f30,%f51,%f54,%f30; fma.rn.f32 %f31,%f51,%f55,%f31;\n")
-    p = _ptx_app(p, " add.u64 %rd7, %rd7, 512; add.u64 %rd8, %rd8, 256;\n")
+    p = _ptx_app(p, " add.u64 %rd7, %rd7, 528; add.u64 %rd8, %rd8, 256;\n")
     p = _ptx_app(p, " add.u32 %r16, %r16, 1; setp.lt.u32 %p0, %r16, 16; @%p0 bra MMF_KC0;\n")
-    p = _ptx_app(p, " mad.lo.u32 %r20, %r12, 128, %r11; mul.lo.u32 %r20, %r20, 4; mul.wide.u32 %rd23, %r20, 1;\n")
+    p = _ptx_app(p, " mad.lo.u32 %r20, %r12, 132, %r11; mul.lo.u32 %r20, %r20, 4; mul.wide.u32 %rd23, %r20, 1;\n")
     p = _ptx_app(p, " add.u64 %rd23, %rd21, %rd23;\n")
     p = _ptx_app(p, " st.shared.f32 [%rd23+0], %f32;\n")
-    p = _ptx_app(p, " st.shared.f32 [%rd23+512], %f33;\n")
-    p = _ptx_app(p, " st.shared.f32 [%rd23+1024], %f34;\n")
-    p = _ptx_app(p, " st.shared.f32 [%rd23+1536], %f35;\n")
+    p = _ptx_app(p, " st.shared.f32 [%rd23+528], %f33;\n")
+    p = _ptx_app(p, " st.shared.f32 [%rd23+1056], %f34;\n")
+    p = _ptx_app(p, " st.shared.f32 [%rd23+1584], %f35;\n")
     p = _ptx_app(p, " st.shared.f32 [%rd23+256], %f36;\n")
-    p = _ptx_app(p, " st.shared.f32 [%rd23+768], %f37;\n")
-    p = _ptx_app(p, " st.shared.f32 [%rd23+1280], %f38;\n")
-    p = _ptx_app(p, " st.shared.f32 [%rd23+1792], %f39;\n")
+    p = _ptx_app(p, " st.shared.f32 [%rd23+784], %f37;\n")
+    p = _ptx_app(p, " st.shared.f32 [%rd23+1312], %f38;\n")
+    p = _ptx_app(p, " st.shared.f32 [%rd23+1840], %f39;\n")
     p = _ptx_app(p, " mul.wide.u32 %rd23, %r25, 4; add.u64 %rd23, %rd22, %rd23;\n")
     p = _ptx_app(p, " st.shared.v4.f32 [%rd23], {%f40,%f41,%f42,%f43};\n")
     p = _ptx_app(p, " bar.sync 0;\n")
@@ -353,10 +353,10 @@ fn _emit_ptx_matmul(p: i64) -> i64 {
     p = _ptx_app(p, " fma.rn.f32 %f20,%f49,%f52,%f20; fma.rn.f32 %f21,%f49,%f53,%f21; fma.rn.f32 %f22,%f49,%f54,%f22; fma.rn.f32 %f23,%f49,%f55,%f23;\n")
     p = _ptx_app(p, " fma.rn.f32 %f24,%f50,%f52,%f24; fma.rn.f32 %f25,%f50,%f53,%f25; fma.rn.f32 %f26,%f50,%f54,%f26; fma.rn.f32 %f27,%f50,%f55,%f27;\n")
     p = _ptx_app(p, " fma.rn.f32 %f28,%f51,%f52,%f28; fma.rn.f32 %f29,%f51,%f53,%f29; fma.rn.f32 %f30,%f51,%f54,%f30; fma.rn.f32 %f31,%f51,%f55,%f31;\n")
-    p = _ptx_app(p, " add.u64 %rd7, %rd7, 512; add.u64 %rd8, %rd8, 256;\n")
+    p = _ptx_app(p, " add.u64 %rd7, %rd7, 528; add.u64 %rd8, %rd8, 256;\n")
     p = _ptx_app(p, " add.u32 %r16, %r16, 1; setp.lt.u32 %p0, %r16, 16; @%p0 bra MMF_KC1;\n")
     p = _ptx_app(p, " bra MM_DONE;\n")
-    p = _ptx_app(p, "MM_GEN: mov.u64 %rd10, Sm; mov.u64 %rd19, %rd10; mov.u64 %rd11, %rd10; add.u64 %rd11, %rd11, 8192; mov.u64 %rd20, %rd11;\n")
+    p = _ptx_app(p, "MM_GEN: mov.u64 %rd10, Sm; mov.u64 %rd19, %rd10; mov.u64 %rd11, %rd10; add.u64 %rd11, %rd11, 8448; mov.u64 %rd20, %rd11;\n")
     p = _ptx_app(p, " mov.u32 %r13, 0;\n")
     p = _ptx_app(p, "MMG_T: setp.ge.u32 %p0, %r13, %r2; @%p0 bra MM_DONE;\n")
     p = _ptx_app(p, " mov.u32 %r14, 0;\n")
@@ -368,7 +368,7 @@ fn _emit_ptx_matmul(p: i64) -> i64 {
     p = _ptx_app(p, " @%p1 ld.global.f32 %f32, [%rd23];\n")
     p = _ptx_app(p, " mov.u32 %r18, %r16;\n")
     p = _ptx_app(p, " shr.u32 %r21, %r14, 2; mad.lo.u32 %r21, %r21, 64, %r11;\n")
-    p = _ptx_app(p, " mad.lo.u32 %r20, %r18, 128, %r21; mul.lo.u32 %r20, %r20, 4;\n")
+    p = _ptx_app(p, " mad.lo.u32 %r20, %r18, 132, %r21; mul.lo.u32 %r20, %r20, 4;\n")
     p = _ptx_app(p, " mul.wide.u32 %rd23, %r20, 1; add.u64 %rd23, %rd19, %rd23;\n")
     p = _ptx_app(p, " st.shared.f32 [%rd23], %f32;\n")
     p = _ptx_app(p, " add.u32 %r14, %r14, 1; setp.lt.u32 %p0, %r14, 8; @%p0 bra MMG_LA;\n")
@@ -398,7 +398,7 @@ fn _emit_ptx_matmul(p: i64) -> i64 {
     p = _ptx_app(p, " fma.rn.f32 %f20,%f49,%f52,%f20; fma.rn.f32 %f21,%f49,%f53,%f21; fma.rn.f32 %f22,%f49,%f54,%f22; fma.rn.f32 %f23,%f49,%f55,%f23;\n")
     p = _ptx_app(p, " fma.rn.f32 %f24,%f50,%f52,%f24; fma.rn.f32 %f25,%f50,%f53,%f25; fma.rn.f32 %f26,%f50,%f54,%f26; fma.rn.f32 %f27,%f50,%f55,%f27;\n")
     p = _ptx_app(p, " fma.rn.f32 %f28,%f51,%f52,%f28; fma.rn.f32 %f29,%f51,%f53,%f29; fma.rn.f32 %f30,%f51,%f54,%f30; fma.rn.f32 %f31,%f51,%f55,%f31;\n")
-    p = _ptx_app(p, " add.u64 %rd7, %rd7, 512; add.u64 %rd8, %rd8, 256;\n")
+    p = _ptx_app(p, " add.u64 %rd7, %rd7, 528; add.u64 %rd8, %rd8, 256;\n")
     p = _ptx_app(p, " add.u32 %r16, %r16, 1; setp.lt.u32 %p0, %r16, 16; @%p0 bra MMF_KCG;\n")
     p = _ptx_app(p, " bar.sync 0; add.u32 %r13, %r13, 16; bra MMG_T;\n")
     p = _ptx_app(p, "MM_DONE: setp.ge.u32 %p2, %r3, 3; @%p2 sub.u32 %r3, %r3, 3;\n")
@@ -761,6 +761,55 @@ fn _emit_ptx_mma(p: i64) -> i64 {
     return p
 }
 
+fn _emit_ptx_splitk(p: i64) -> i64 {
+    # --- Kernel 6: strata_splitk_f32(A, B, P, M, N, K, S) — deterministic Split-K partial GEMM (16x16xS) ---
+    p = _ptx_app(p, ".visible .entry strata_splitk_f32(\n")
+    p = _ptx_app(p, " .param .u64 pA, .param .u64 pB, .param .u64 pP,\n")
+    p = _ptx_app(p, " .param .u32 pM, .param .u32 pN, .param .u32 pK, .param .u32 pS) {\n")
+    p = _ptx_app(p, " .reg .pred %p<4>; .reg .u32 %r<16>; .reg .u64 %rd<10>; .reg .f32 %f<4>;\n")
+    p = _ptx_app(p, " ld.param.u64 %rd0, [pA]; ld.param.u64 %rd1, [pB]; ld.param.u64 %rd2, [pP];\n")
+    p = _ptx_app(p, " ld.param.u32 %r0, [pM]; ld.param.u32 %r1, [pN]; ld.param.u32 %r2, [pK]; ld.param.u32 %r3, [pS];\n")
+    p = _ptx_app(p, " mov.u32 %r4, %ctaid.y; mov.u32 %r5, %tid.y; mad.lo.u32 %r6, %r4, 16, %r5;\n")
+    p = _ptx_app(p, " mov.u32 %r4, %ctaid.x; mov.u32 %r5, %tid.x; mad.lo.u32 %r7, %r4, 16, %r5;\n")
+    p = _ptx_app(p, " setp.ge.u32 %p0, %r6, %r0; setp.ge.u32 %p1, %r7, %r1; or.pred %p0, %p0, %p1; @%p0 bra SK_END;\n")
+    p = _ptx_app(p, " mov.u32 %r8, %ctaid.z;\n")
+    p = _ptx_app(p, " mul.lo.u32 %r9, %r8, %r2; div.u32 %r9, %r9, %r3;\n")
+    p = _ptx_app(p, " add.u32 %r10, %r8, 1; mul.lo.u32 %r10, %r10, %r2; div.u32 %r10, %r10, %r3;\n")
+    p = _ptx_app(p, " mov.f32 %f0, 0f00000000; mad.lo.u32 %r11, %r6, %r2, %r9;\n")
+    p = _ptx_app(p, " mul.wide.u32 %rd3, %r11, 4; add.u64 %rd3, %rd0, %rd3;\n")
+    p = _ptx_app(p, " mad.lo.u32 %r12, %r9, %r1, %r7; mul.wide.u32 %rd4, %r12, 4; add.u64 %rd4, %rd1, %rd4;\n")
+    p = _ptx_app(p, " mul.wide.u32 %rd5, %r1, 4;\n")
+    p = _ptx_app(p, "SK_L: setp.ge.u32 %p0, %r9, %r10; @%p0 bra SK_ST;\n")
+    p = _ptx_app(p, " ld.global.nc.f32 %f1, [%rd3]; ld.global.nc.f32 %f2, [%rd4]; fma.rn.f32 %f0, %f1, %f2, %f0;\n")
+    p = _ptx_app(p, " add.u64 %rd3, %rd3, 4; add.u64 %rd4, %rd4, %rd5; add.u32 %r9, %r9, 1; bra SK_L;\n")
+    p = _ptx_app(p, "SK_ST: mul.lo.u32 %r13, %r0, %r1; mul.lo.u32 %r13, %r13, %r8; mad.lo.u32 %r14, %r6, %r1, %r7;\n")
+    p = _ptx_app(p, " add.u32 %r13, %r13, %r14; mul.wide.u32 %rd6, %r13, 4; add.u64 %rd6, %rd2, %rd6; st.global.f32 [%rd6], %f0;\n")
+    p = _ptx_app(p, "SK_END: ret; }\n")
+    # --- Kernel 7: strata_splitk_red(P, C, total, S, ep) — deterministic ordered reduction + epilogue ---
+    p = _ptx_app(p, ".visible .entry strata_splitk_red(\n")
+    p = _ptx_app(p, " .param .u64 pP, .param .u64 pC, .param .u32 pTot, .param .u32 pS, .param .u32 pEP) {\n")
+    p = _ptx_app(p, " .reg .pred %p<6>; .reg .u32 %r<10>; .reg .u64 %rd<8>; .reg .f32 %f<8>;\n")
+    p = _ptx_app(p, " mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x; mad.lo.u32 %r3, %r0, %r1, %r2;\n")
+    p = _ptx_app(p, " ld.param.u32 %r4, [pTot]; setp.ge.u32 %p0, %r3, %r4; @%p0 bra SR_END;\n")
+    p = _ptx_app(p, " ld.param.u64 %rd0, [pP]; ld.param.u64 %rd1, [pC]; ld.param.u32 %r5, [pS]; ld.param.u32 %r6, [pEP];\n")
+    p = _ptx_app(p, " mul.wide.u32 %rd2, %r3, 4; add.u64 %rd3, %rd0, %rd2; mul.wide.u32 %rd4, %r4, 4;\n")
+    p = _ptx_app(p, " mov.f32 %f0, 0f00000000; mov.u32 %r7, 0;\n")
+    p = _ptx_app(p, "SR_L: setp.ge.u32 %p0, %r7, %r5; @%p0 bra SR_EP;\n")
+    p = _ptx_app(p, " ld.global.nc.f32 %f1, [%rd3]; add.f32 %f0, %f0, %f1; add.u64 %rd3, %rd3, %rd4; add.u32 %r7, %r7, 1; bra SR_L;\n")
+    p = _ptx_app(p, "SR_EP: add.u64 %rd5, %rd1, %rd2;\n")
+    p = _ptx_app(p, " setp.ge.u32 %p2, %r6, 3; @%p2 sub.u32 %r6, %r6, 3;\n")
+    p = _ptx_app(p, " @%p2 ld.global.f32 %f1, [%rd5]; @%p2 add.f32 %f0, %f0, %f1;\n")
+    p = _ptx_app(p, " setp.eq.u32 %p3, %r6, 1; @%p3 max.f32 %f0, %f0, 0f00000000;\n")
+    p = _ptx_app(p, " setp.eq.u32 %p4, %r6, 2; @!%p4 bra SR_ST;\n")
+    p = _ptx_app(p, " mul.f32 %f1, %f0, %f0; mul.f32 %f1, %f1, %f0; fma.rn.f32 %f2, %f1, 0f3D372713, %f0;\n")
+    p = _ptx_app(p, " mul.f32 %f2, %f2, 0f3F4C422A; mul.f32 %f3, %f2, 0f4038AA3B; ex2.approx.f32 %f3, %f3;\n")
+    p = _ptx_app(p, " add.f32 %f3, %f3, 0f3F800000; div.rn.f32 %f3, 0f40000000, %f3; sub.f32 %f3, 0f40000000, %f3;\n")
+    p = _ptx_app(p, " mul.f32 %f0, %f0, 0f3F000000; mul.f32 %f0, %f0, %f3;\n")
+    p = _ptx_app(p, "SR_ST: st.global.f32 [%rd5], %f0;\n")
+    p = _ptx_app(p, "SR_END: ret; }\n")
+    return p
+}
+
 /// Emits PTX compute module (defaults to PTX 7.0 / sm_75 for CUDA 11/12/13 Turing+ T4/A100/L4/H100;
 /// drops to PTX 6.5 / sm_60 or sm_70 automatically if running on Pascal/Volta).
 /// Contains: strata_ewise_f32 (0..6), strata_matmul_f32 (16x16 tiled + ep 0/1/2),
@@ -780,6 +829,7 @@ fn emit_ptx_module() -> i64 {
     p = _emit_ptx_matmul(p)
     p = _emit_ptx_rowop(p)
     p = _emit_ptx_quant(p)
+    p = _emit_ptx_splitk(p)
     if maj != 6 and (maj != 7 or min != 0) { p = _emit_ptx_mma(p) }
     return p
 }
@@ -994,6 +1044,11 @@ fn init() -> i64 {
     rc = _call3(_CU_MGFN, op, md, _cstr("strata_quant_f32"))
     if rc != 0 { return _fail(13, rc) }
     _z = _st(sp, 128, _ld(op, 0))
+    _z = _st(sp, 152, 0); _z = _st(sp, 160, 0)
+    _z = _st(op, 0, 0)
+    if _call3(_CU_MGFN, op, md, _cstr("strata_splitk_f32")) == 0 { _z = _st(sp, 152, _ld(op, 0)) }
+    _z = _st(op, 0, 0)
+    if _call3(_CU_MGFN, op, md, _cstr("strata_splitk_red")) == 0 { _z = _st(sp, 160, _ld(op, 0)) }
     _z = _st(sp, 144, 0)
     if best_maj > 7 or (best_maj == 7 and best_min >= 5) {
         _z = _st(op, 0, 0)
@@ -1222,7 +1277,35 @@ fn matmul_batched_ep(hA: i64, hB: i64, hC: i64, batch: i64, m: i64, n: i64, k: i
     return _launch_z(_ld(_sp(), 64), (n + 63) / 64, (m + 127) / 128, batch, 16, 16)
 }
 
+fn matmul_splitk(hA: i64, hB: i64, hC: i64, m: i64, n: i64, k: i64, splits: i64, ep: i64) -> i64 {
+    if available() == 0 { return -1 }
+    f1 = _ld(_sp(), 152); f2 = _ld(_sp(), 160)
+    if f1 == 0 or f2 == 0 or splits < 2 { return matmul_batched_ep(hA, hB, hC, 1, m, n, k, ep) }
+    oA = _buf_slot(hA); oB = _buf_slot(hB); oC = _buf_slot(hC)
+    if oA < 0 or oB < 0 or oC < 0 { return -1 }
+    tot = m * n
+    hP = buf_alloc(splits * tot * 4)
+    if hP <= 0 { return matmul_batched_ep(hA, hB, hC, 1, m, n, k, ep) }
+    oP = _buf_slot(hP)
+    bp = _bp(); kv = _kvp(); kp = _kpp()
+    _z = _st(kv, 0, _ld(bp, oA)); _z = _st(kv, 8, _ld(bp, oB)); _z = _st(kv, 16, _ld(bp, oP))
+    _z = _st(kv, 24, m); _z = _st(kv, 32, n); _z = _st(kv, 40, k); _z = _st(kv, 48, splits)
+    for i in 0..7 { _z = _st(kp, i * 8, kv + i * 8) }
+    rc = _launch_z(f1, (n + 15) / 16, (m + 15) / 16, splits, 16, 16)
+    if rc == 0 {
+        _z = _st(kv, 0, _ld(bp, oP)); _z = _st(kv, 8, _ld(bp, oC))
+        _z = _st(kv, 16, tot); _z = _st(kv, 24, splits); _z = _st(kv, 32, ep)
+        for i in 0..5 { _z = _st(kp, i * 8, kv + i * 8) }
+        rc = _launch(f2, (tot + 255) / 256, 1, 256, 1)
+    }
+    _z = buf_free(hP)
+    return rc
+}
+
 fn matmul_buf_ep(hA: i64, hB: i64, hC: i64, m: i64, n: i64, k: i64, ep: i64) -> i64 {
+    if ep < 8 and m > 0 and m <= 32 and k >= 512 and m * n <= 131072 {
+        return matmul_splitk(hA, hB, hC, m, n, k, 8, ep)
+    }
     return matmul_batched_ep(hA, hB, hC, 1, m, n, k, ep)
 }
 

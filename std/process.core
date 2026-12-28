@@ -17,6 +17,24 @@ core1 fn pid() -> i64 clobbers(rax, rcx, r11) {
 extern "KERNEL32.dll" fn GetCurrentProcessId() -> i64
 
 @target(windows)
+extern "KERNEL32.dll" fn CreateProcessA(app: i64, cmd: i64, pa: i64, ta: i64, inh: i64, flags: i64, env: i64, cwd: i64, si: i64, pi: i64) -> i64
+
+@target(windows)
+extern "KERNEL32.dll" fn OpenProcess(access: i64, inh: i64, pid: i64) -> i64
+
+@target(windows)
+extern "KERNEL32.dll" fn TerminateProcess(h: i64, code: i64) -> i64
+
+@target(windows)
+extern "KERNEL32.dll" fn WaitForSingleObject(h: i64, ms: i64) -> i64
+
+@target(windows)
+extern "KERNEL32.dll" fn GetExitCodeProcess(h: i64, out_code: i64) -> i64
+
+@target(windows)
+extern "KERNEL32.dll" fn CloseHandle(h: i64) -> i64
+
+@target(windows)
 fn pid() -> i64 {
     return GetCurrentProcessId()
 }
@@ -61,6 +79,12 @@ buf _proc_argv[32]
 buf _proc_env[16]
 buf _proc_pipe[16]
 buf _proc_drain[256]
+@target(windows)
+buf _win_si[104]
+@target(windows)
+buf _win_pi[24]
+@target(windows)
+buf _win_ec[8]
 
 @no_alloc
 fn _rd_u32_p(b_off: i64) -> i64 {
@@ -96,7 +120,35 @@ core1 fn _sys_wait4(pid: i64, status_ptr: i64, opts: i64, rusage: i64) -> i64 cl
     ret
 }
 
-/// Waits for child process `pid` (Linux multiprocessing) and returns its exit code (0..255).
+@target(linux)
+@arch(x86_64)
+core1 fn _sys_kill(pid: i64, sig: i64) -> i64 clobbers(rax, rcx, r11) {
+    rax = 62
+    syscall
+    ret
+}
+
+/// Terminates process `pid` (Linux: `SIGTERM` via sys_kill=62; Windows: `OpenProcess` + `TerminateProcess`).
+/// Returns 0 on success, negative on error.
+@target(linux)
+@no_alloc
+fn kill(pid: i64) -> i64 {
+    return _sys_kill(pid, 15)
+}
+
+@target(windows)
+@no_alloc
+fn kill(pid: i64) -> i64 {
+    h = OpenProcess(1, 0, pid)
+    if h == 0 { return -1 }
+    ok = TerminateProcess(h, 1)
+    _z = CloseHandle(h)
+    if ok == 0 { return -1 }
+    return 0
+}
+
+/// Waits for child process `pid` and returns its exit code.
+@target(linux)
 @no_alloc
 fn wait(pid: i64) -> i64 {
     for i in 0..8 {
@@ -113,6 +165,40 @@ fn wait(pid: i64) -> i64 {
         return 128 + sig
     }
     return _proc_status[1]
+}
+
+@target(windows)
+@no_alloc
+fn wait(pid: i64) -> i64 {
+    h = OpenProcess(1052672, 0, pid)
+    if h == 0 { return -1 }
+    _z = WaitForSingleObject(h, 4294967295)
+    for i in 0..8 { _win_ec[i] = 0 }
+    ok = GetExitCodeProcess(h, _win_ec.ptr)
+    _z = CloseHandle(h)
+    if ok == 0 { return -1 }
+    return _win_ec[0] | (_win_ec[1] << 8) | (_win_ec[2] << 16) | (_win_ec[3] << 24)
+}
+
+/// Starts `cmd` detached on Windows (`DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP`); returns PID or -1.
+@target(windows)
+@no_alloc
+fn spawn_detached(cmd: []u8) -> i64 {
+    n = cmd.len
+    if n > 1023 { n = 1023 }
+    for i in 0..n { _proc_cmd[i] = cmd[i] }
+    _proc_cmd[n] = 0
+    for i in 0..104 { _win_si[i] = 0 }
+    _win_si[0] = 104
+    for i in 0..24 { _win_pi[i] = 0 }
+    ok = CreateProcessA(0, _proc_cmd.ptr, 0, 0, 0, 520, 0, 0, _win_si.ptr, _win_pi.ptr)
+    if ok == 0 { return -1 }
+    hp = __mem_ld64(_win_pi.ptr)
+    ht = __mem_ld64(_win_pi.ptr + 8)
+    cpid = _win_pi[16] | (_win_pi[17] << 8) | (_win_pi[18] << 16) | (_win_pi[19] << 24)
+    if ht != 0 { _z = CloseHandle(ht) }
+    if hp != 0 { _z = CloseHandle(hp) }
+    return cpid
 }
 
 /// Runs a subprocess command and waits for it to finish, returning its exit code.
