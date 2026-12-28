@@ -8,6 +8,17 @@
 
 ## Unreleased
 
+- **GPU bench refuses to report a software-fallback run as if it were a GPU run (2026-12-20):** a Kaggle session
+  produced a full comparison table in which "STRATA GPU" was 32.8 ms vs PyTorch's 0.134 ms at `512³` — because
+  `strata run` had silently selected **Vulkan on llvmpipe** (`Execution: SOFTWARE_FALLBACK`, `Device Type:
+  CPU_FALLBACK`, ~8 GFLOP/s), a software rasteriser, while PyTorch/llama.cpp used the real T4 in the same process.
+  The same run also looked like a CUDA regression (`FAIL … DEVICE_LOCAL staging`, `is_vram_only=0`, autotuner
+  `v0_64x64=7160us`) when it was the same missing driver: without one there is no VRAM-only path. Nothing in the
+  output said "these columns are not comparable". The runner now parses the runtime banner
+  (`Backend`/`Device`/`Device Type`/`Execution`) and, unless the run is CUDA + `HARDWARE`, prints a loud block
+  explaining why the numbers are meaningless, how to check the driver (`nvidia-smi`,
+  `ldconfig -p | grep libcuda`), whether `STRATA_GPU`/`VK_ICD_FILENAMES` force Vulkan, and leaves the STRATA column
+  empty (`—`) instead of wrong. `--allow-software` keeps the numbers for deliberate software-fallback work.
 - **CUDA f32 GEMM: software pipelining in `strata_matmul_f32` (2026-12-20):** the 64×64 kernel did
   `load → bar.sync → compute → bar.sync` per 16-deep K-tile, so every tile paid the full global-memory latency
   twice; measured on a T4 that left it at `2 047 GFLOP/s` (25% of FP32 peak) while the *same* kernel needed only

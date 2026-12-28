@@ -37,7 +37,84 @@ def strata_exe():
     return None
 
 
-def run_strata():
+def parse_runtime(stdout):
+    """Wyciągnij z banera runtime STRATA to, co decyduje o sensowności liczb.
+
+    Baner wygląda tak (CUDA):
+        STRATA GPU Runtime / Backend: CUDA (PTX 7.0 JIT) / Device: Tesla T4
+        Device Type: DISCRETE_GPU (SM=40, CC=7.5) / Execution: HARDWARE
+    a przy braku CUDA potrafi po cichu wybrać Vulkan na llvmpipe:
+        STRATA Vulkan Runtime / Backend: Vulkan / Device: llvmpipe (LLVM 20.1.2, 256 bits)
+        Device Type: CPU_FALLBACK / Execution: SOFTWARE_FALLBACK
+    """
+    info = {"runtime": None, "backend": None, "device": None, "device_type": None,
+            "execution": None, "seen": False}
+    for line in stdout.splitlines():
+        line = line.strip()
+        m = re.match(r"^(STRATA \w+ Runtime)$", line)
+        if m:
+            info["runtime"] = m.group(1)
+            info["seen"] = True
+            continue
+        for key, pat in (("backend", r"^Backend:\s*(.+)$"), ("device", r"^Device:\s*(.+)$"),
+                         ("device_type", r"^Device Type:\s*(.+)$"), ("execution", r"^Execution:\s*(.+)$")):
+            m = re.match(pat, line)
+            if m:
+                info[key] = m.group(1).strip()
+    return info
+
+
+def check_runtime(info, allow_software):
+    """Czy liczby z tego przebiegu wolno włożyć do tabeli? Zwraca True/False.
+
+    Sens jest jeden: kolumna STRATA ma być mierzona na tym samym sprzęcie co kolumny PyTorch/llama.cpp.
+    Vulkan na llvmpipe (SOFTWARE_FALLBACK) daje ~8 GFLOP/s i wygląda jak katastrofa wydajności,
+    a jest tylko software'owym rasteryzerem — takie liczby nie mogą wejść do tabeli po cichu.
+    """
+    ok = True
+    notes = []
+    if not info["seen"]:
+        notes.append("nie znalazłem banera runtime (STRATA ... Runtime) w wyjściu")
+        ok = False
+    backend = (info["backend"] or "").upper()
+    execution = (info["execution"] or "").upper()
+    dtype = (info["device_type"] or "").upper()
+    if not backend.startswith("CUDA"):
+        notes.append(f"backend to „{info['backend'] or '?'}”, nie CUDA")
+        ok = False
+    if execution != "HARDWARE":
+        notes.append(f"tryb wykonania to „{info['execution'] or '?'}”, nie HARDWARE")
+        ok = False
+    if "SOFTWARE" in dtype or "CPU" in dtype:
+        notes.append(f"Device Type to „{info['device_type']}”")
+        ok = False
+    if ok:
+        return True
+    print("[STRATA] " + "=" * 72, file=sys.stderr)
+    print("[STRATA] UWAGA: ten przebieg NIE jest na CUDA — liczby są nieporównywalne:", file=sys.stderr)
+    for n in notes:
+        print(f"[STRATA]   - {n}", file=sys.stderr)
+    print("[STRATA]   Runtime: %s | Backend: %s | Device: %s | Device Type: %s | Execution: %s"
+          % (info["runtime"], info["backend"], info["device"], info["device_type"], info["execution"]),
+          file=sys.stderr)
+    if allow_software:
+        print("[STRATA] --allow-software: zostawiam liczby w tabeli, ale oznaczam je jako software.",
+              file=sys.stderr)
+        print("[STRATA] " + "=" * 72, file=sys.stderr)
+        return True
+    print("[STRATA] Kolumna STRATA zostanie pominięta (—). Co sprawdzić:", file=sys.stderr)
+    print("[STRATA]   1) czy polecenie ma `--cuda` (ten skrypt je dodaje: strata run --cuda …)",
+          file=sys.stderr)
+    print("[STRATA]   2) czy proces widzi sterownik: `nvidia-smi` oraz `ldconfig -p | grep libcuda`",
+          file=sys.stderr)
+    print("[STRATA]   3) czy `STRATA_GPU`/`VK_ICD_FILENAMES` nie wymuszają Vulkanu", file=sys.stderr)
+    print("[STRATA]   4) świeży toolchain: `make bootstrap`", file=sys.stderr)
+    print("[STRATA] Liczby z softwarowego fallbacku można obejrzeć: `--allow-software`.", file=sys.stderr)
+    print("[STRATA] " + "=" * 72, file=sys.stderr)
+    return False
+
+
+def run_strata(allow_software=False):
     exe = strata_exe()
     if not exe:
         return {}
@@ -46,6 +123,8 @@ def run_strata():
     print(p.stdout, end="")
     if p.returncode != 0:
         print(p.stderr, file=sys.stderr)
+        return {}
+    if not check_runtime(parse_runtime(p.stdout), allow_software):
         return {}
     results = {}
     for line in p.stdout.splitlines():
@@ -319,8 +398,10 @@ def print_table(strata_res, torch_res, torch_label, llama_res, llama_label):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--build-llama", action="store_true", help="Clone & build llama.cpp ggml in /tmp")
+    ap.add_argument("--allow-software", action="store_true",
+                     help="nie odrzucaj liczb STRATA z fallbacku software (Vulkan/llvmpipe)")
     args = ap.parse_args()
-    s_res = run_strata()
+    s_res = run_strata(args.allow_software)
     t_res, t_lbl = run_pytorch()
     l_res, l_lbl = run_llama(args.build_llama)
     print_table(s_res, t_res, t_lbl, l_res, l_lbl)
