@@ -25,10 +25,10 @@ const SLOT_PREPARING = 1
 const SLOT_READY     = 2
 const SLOT_IN_USE    = 3
 
-# Shared lock-free pipeline control block (all 64-bit aligned):
+# Shared lock-free 4-slot pipeline control block (all 64-bit aligned):
 #   _dp_state[0..3]: atomic slot state (0=FREE, 1=PREPARING, 2=READY, 3=IN_USE)
 #   _dp_hptr[0..3]:  host f32 buffer pointer per slot (pinned on CUDA, arena on Vulkan)
-#   _dp_cfg[0..7]:   0=n_batches, 1=n_slots, 2=m, 3=k, 4=cpu_prep_ns, 5=stop_flag
+#   _dp_cfg[0..7]:   0=n_batches, 1=n_slots, 2=m, 3=k, 4=w0_prep_ns, 5=stop_flag, 6=w1_prep_ns
 buf _dp_state[32]
 buf _dp_hptr[32]
 buf _dp_cfg[64]
@@ -62,25 +62,19 @@ fn _prepare_batch_f32(dst_f32: i64, batch_idx: i64, rows: i64, cols: i64) -> i64
     return _prepare_rows_f32(dst_f32, batch_idx, 0, rows, cols)
 }
 
-# Helper worker for second half of rows (2-thread parallel CPU data prep inside producer)
-buf _dp_w2[32]
-fn _w2_ptr(i: i64) -> i64 { s = _dp_w2[0..32]; return sys.slice_ptr(s) + i * 8 }
-fn _prep_worker_hi(arg: i64) -> i64 {
-    return _prepare_rows_f32(atomic.load(_w2_ptr(0)), atomic.load(_w2_ptr(1)), atomic.load(_w2_ptr(2)), atomic.load(_w2_ptr(3)), arg)
-}
-
-# Background CPU Producer Thread: fills FREE slots ahead of GPU using 2 parallel CPU prep threads!
-fn _producer_thread(arg: i64) -> i64 {
+# Persistent CPU Producer Worker (spawned ONCE, 0 thread_spawn in hot loop!):
+#   worker 0 prepares even batches (0, 2, 4, ...) -> even slots (0, 2)
+#   worker 1 prepares odd  batches (1, 3, 5, ...) -> odd  slots (1, 3)
+# Zero lock contention between workers; strict execution-safety via atomic SLOT_FREE.
+fn _producer_worker(wid: i64) -> i64 {
     n_batches = atomic.load(_cfg_ptr(0))
-    n_slots   = atomic.load(_cfg_ptr(1))
     m         = atomic.load(_cfg_ptr(2))
     k         = atomic.load(_cfg_ptr(3))
-    mid       = m / 2
     prep_ns   = 0
 
-    b = 0
+    b = wid
     loop b < n_batches {
-        slot = b % n_slots
+        slot = b & 3
         sp_p = _st_ptr(slot)
         st_v = atomic.load(sp_p)
         loop st_v != SLOT_FREE {
@@ -90,22 +84,12 @@ fn _producer_thread(arg: i64) -> i64 {
         atomic.store(sp_p, SLOT_PREPARING)
         hptr = atomic.load(_hp_ptr(slot))
         t0 = time.monotonic_ns()
-        if m >= 256 {
-            atomic.store(_w2_ptr(0), hptr)
-            atomic.store(_w2_ptr(1), b)
-            atomic.store(_w2_ptr(2), mid)
-            atomic.store(_w2_ptr(3), m)
-            wth = thread_spawn(_prep_worker_hi, k)
-            _z = _prepare_rows_f32(hptr, b, 0, mid, k)
-            if wth != 0 { _z = thread_join(wth) } else { _z = _prepare_rows_f32(hptr, b, mid, m, k) }
-        } else {
-            _z = _prepare_rows_f32(hptr, b, 0, m, k)
-        }
+        _z = _prepare_rows_f32(hptr, b, 0, m, k)
         prep_ns = prep_ns + (time.monotonic_ns() - t0)
         atomic.store(sp_p, SLOT_READY)
-        b = b + 1
+        b = b + 2
     }
-    atomic.store(_cfg_ptr(4), prep_ns)
+    if wid == 0 { atomic.store(_cfg_ptr(4), prep_ns) } else { atomic.store(_cfg_ptr(6), prep_ns) }
     return 0
 }
 
@@ -117,17 +101,17 @@ fn run_experiment(n: i64, n_batches: i64) -> i64 {
     w_cpu = tensor.from_f64_to_f32(tensor.rand_uniform_2d(n, n, 777, 0.25))
     w_ptr = tensor.data_ptr(w_cpu)
 
-    # Host arena for naive/seq/verify buffers (zero GC, zero malloc)
-    ha = arena.new(nbytes * 6 + 65536)
+    # Host arena for naive/seq/verify + 4 slot buffers (zero GC, zero malloc)
+    ha = arena.new(nbytes * 7 + 65536)
     assert(arena.is_valid(ha) == 1)
     h_seq_in  = arena.alloc(ha, nbytes)
     h_seq_out = arena.alloc(ha, nbytes)
     h_ref_out = arena.alloc(ha, nbytes)
 
-    # 3 host slot buffers: use pinned RAM on CUDA for true async DMA, arena on Vulkan
+    # 4 host slot buffers: pinned RAM on CUDA for true async DMA, arena on Vulkan
     use_pinned = 0
     if cuda.available() == 1 { use_pinned = 1 }
-    for s in 0..3 {
+    for s in 0..4 {
         p = 0
         if use_pinned == 1 { p = cuda.host_alloc_pinned(nbytes) }
         if p == 0 {
@@ -178,33 +162,35 @@ fn run_experiment(n: i64, n_batches: i64) -> i64 {
     _z = tensor_gpu.release(gY_pers)
     _z = tensor_gpu.release(gX_pers)
 
-    # --- 3) STRATA `datapipe` (Triple-Buffered Async Prefetch + Persistent Pool + Resident W) ---
-    n_slots = 3
-    for s in 0..3 { atomic.store(_st_ptr(s), SLOT_FREE) }
+    # --- 3) STRATA `datapipe` (4-Slot Ring + 2 Persistent CPU Workers + CUDA Dual-Stream + Resident W) ---
+    n_slots = 4
+    for s in 0..4 { atomic.store(_st_ptr(s), SLOT_FREE) }
     atomic.store(_cfg_ptr(0), n_batches)
     atomic.store(_cfg_ptr(1), n_slots)
     atomic.store(_cfg_ptr(2), n)
     atomic.store(_cfg_ptr(3), n)
     atomic.store(_cfg_ptr(4), 0)
     atomic.store(_cfg_ptr(5), 0)
+    atomic.store(_cfg_ptr(6), 0)
 
-    # Pre-allocate 3 persistent VRAM input slots + 3 output slots (0 allocs in hot loop!)
-    gX0 = tensor_gpu.empty(n, n); gX1 = tensor_gpu.empty(n, n); gX2 = tensor_gpu.empty(n, n)
-    gY0 = tensor_gpu.empty(n, n); gY1 = tensor_gpu.empty(n, n); gY2 = tensor_gpu.empty(n, n)
+    # Pre-allocate 4 persistent VRAM input + output slots (0 allocs & 0 thread_spawn in hot loop!)
+    gX0 = tensor_gpu.empty(n, n); gX1 = tensor_gpu.empty(n, n); gX2 = tensor_gpu.empty(n, n); gX3 = tensor_gpu.empty(n, n)
+    gY0 = tensor_gpu.empty(n, n); gY1 = tensor_gpu.empty(n, n); gY2 = tensor_gpu.empty(n, n); gY3 = tensor_gpu.empty(n, n)
 
     prev_lazy = tensor_gpu.lazy_flush()
     _z = tensor_gpu.set_lazy_flush(1)
 
     t0 = time.monotonic_ns()
-    prod_th = thread_spawn(_producer_thread, 0)
-    assert(prod_th != 0)
+    w0_th = thread_spawn(_producer_worker, 0)
+    w1_th = thread_spawn(_producer_worker, 1)
+    assert(w0_th != 0 and w1_th != 0)
 
     gpu_wait_ns = 0
     if use_pinned == 1 and n_batches > 0 {
-        # True 3-stage CUDA Dual-Stream pipeline:
+        # True 3-stage CUDA Dual-Stream pipeline (4 slots, 2 persistent CPU workers):
         #   Stage A (Compute Stream): matmul_gelu(batch b)
         #   Stage B (Copy Stream):    upload_ptr_overlap(batch b+1) IN PARALLEL with Stage A!
-        #   Stage C (CPU Producer):   2 threads prepare batch b+2 IN PARALLEL with Stage A & B!
+        #   Stage C (2 CPU Workers):  prepare batches b+2 & b+3 IN PARALLEL with Stage A & B!
         tw = time.monotonic_ns()
         sp0 = _st_ptr(0); mv = atomic.load(sp0)
         loop mv != SLOT_READY { mv = atomic.load(sp0) }
@@ -213,10 +199,11 @@ fn run_experiment(n: i64, n_batches: i64) -> i64 {
         _z = tensor_gpu.upload_ptr_into(gX0, atomic.load(_hp_ptr(0)), 2)
 
         for b in 0..n_batches {
-            cur = b % n_slots
+            cur = b & 3
             gXc = gX0; gYc = gY0
             if cur == 1 { gXc = gX1; gYc = gY1 }
             if cur == 2 { gXc = gX2; gYc = gY2 }
+            if cur == 3 { gXc = gX3; gYc = gY3 }
 
             # Stage A: Compute Stream waits on Copy Stream's event in hardware, then runs GEMM+GELU
             _z = tensor_gpu.wait_upload_overlap()
@@ -225,7 +212,7 @@ fn run_experiment(n: i64, n_batches: i64) -> i64 {
 
             # Stage B: While GPU computes batch b, Copy Stream starts PCIe H2D DMA for batch b+1!
             if b + 1 < n_batches {
-                nxt = (b + 1) % n_slots
+                nxt = (b + 1) & 3
                 tw = time.monotonic_ns()
                 spn = _st_ptr(nxt); mvn = atomic.load(spn)
                 loop mvn != SLOT_READY { mvn = atomic.load(spn) }
@@ -234,17 +221,18 @@ fn run_experiment(n: i64, n_batches: i64) -> i64 {
                 gXn = gX0
                 if nxt == 1 { gXn = gX1 }
                 if nxt == 2 { gXn = gX2 }
+                if nxt == 3 { gXn = gX3 }
                 _z = tensor_gpu.upload_ptr_into(gXn, atomic.load(_hp_ptr(nxt)), 2)
             }
 
-            # Stage C: Retire batch b and release slot cur back to CPU producer
+            # Stage C: Retire batch b and release slot cur back to persistent CPU worker
             _z = tensor_gpu.event_wait(ev)
             _z = tensor_gpu.to_ptr(h_seq_out, gYc)
             atomic.store(_st_ptr(cur), SLOT_FREE)
         }
     } else {
         for b in 0..n_batches {
-            slot = b % n_slots
+            slot = b & 3
             tw = time.monotonic_ns()
             sp_m = _st_ptr(slot)
             mv = atomic.load(sp_m)
@@ -258,6 +246,7 @@ fn run_experiment(n: i64, n_batches: i64) -> i64 {
             gXc = gX0; gYc = gY0
             if slot == 1 { gXc = gX1; gYc = gY1 }
             if slot == 2 { gXc = gX2; gYc = gY2 }
+            if slot == 3 { gXc = gX3; gYc = gY3 }
 
             _z = tensor_gpu.upload_ptr_into(gXc, hptr, 0)
             _z = tensor_gpu.matmul_gelu_into(gYc, gXc, gW_res)
@@ -267,10 +256,13 @@ fn run_experiment(n: i64, n_batches: i64) -> i64 {
             atomic.store(_st_ptr(slot), SLOT_FREE)
         }
     }
-    _z = thread_join(prod_th)
+    _z = thread_join(w0_th)
+    _z = thread_join(w1_th)
     pipe_us = (time.monotonic_ns() - t0) / 1000
     gpu_wait_us = gpu_wait_ns / 1000
-    cpu_prep_us = atomic.load(_cfg_ptr(4)) / 1000
+    p0 = atomic.load(_cfg_ptr(4)); p1 = atomic.load(_cfg_ptr(6))
+    cpu_prep_us = p0 / 1000
+    if p1 > p0 { cpu_prep_us = p1 / 1000 }
 
     _z = tensor_gpu.set_lazy_flush(prev_lazy)
 
@@ -292,11 +284,11 @@ fn run_experiment(n: i64, n_batches: i64) -> i64 {
     print("  Speedup: {sp_naive / 100}.{sp_naive % 100}x vs Naive | {sp_seq / 100}.{sp_seq % 100}x vs Resident-Seq")
 
     # Cleanup
-    _z = tensor_gpu.release(gY2); _z = tensor_gpu.release(gY1); _z = tensor_gpu.release(gY0)
-    _z = tensor_gpu.release(gX2); _z = tensor_gpu.release(gX1); _z = tensor_gpu.release(gX0)
+    _z = tensor_gpu.release(gY3); _z = tensor_gpu.release(gY2); _z = tensor_gpu.release(gY1); _z = tensor_gpu.release(gY0)
+    _z = tensor_gpu.release(gX3); _z = tensor_gpu.release(gX2); _z = tensor_gpu.release(gX1); _z = tensor_gpu.release(gX0)
     _z = tensor_gpu.release(gW_res)
     if use_pinned == 1 {
-        for s in 0..3 { _z = cuda.host_free_pinned(atomic.load(_hp_ptr(s))) }
+        for s in 0..4 { _z = cuda.host_free_pinned(atomic.load(_hp_ptr(s))) }
     }
     arena.destroy(ha)
     return 0
