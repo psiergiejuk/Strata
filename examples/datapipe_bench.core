@@ -37,47 +37,72 @@ fn _st_ptr(slot: i64) -> i64 { s = _dp_state[0..32]; return sys.slice_ptr(s) + s
 fn _hp_ptr(slot: i64) -> i64 { s = _dp_hptr[0..32];  return sys.slice_ptr(s) + slot * 8 }
 fn _cfg_ptr(idx: i64) -> i64 { s = _dp_cfg[0..64];   return sys.slice_ptr(s) + idx * 8 }
 
-# Realistic CPU data preparation: deterministic LCG byte/int generation -> normalize -> f32 pack.
-# Represents tokenization/decompression/uint8->f32 normalization that normally stalls the GPU.
-fn _prepare_batch_f32(dst_f32: i64, batch_idx: i64, numel: i64) -> i64 {
-    st = (batch_idx + 1) * 1103515245 + 12345
+# Per-row deterministic CPU data prep (bit-exact regardless of thread count!):
+# Converts synthetic uint8 stream -> normalized f32 into rows [r0, r1).
+fn _prepare_rows_f32(dst_f32: i64, batch_idx: i64, r0: i64, r1: i64, cols: i64) -> i64 {
     inv = 1.0 / 255.0
-    i = 0
-    loop i < numel {
-        st = (st * 1664525 + 1013904223) & 2147483647
-        b = (st >> 16) & 255
-        val = (f64(b) * inv - 0.5) * 0.5
-        _z = __f32_set_at(dst_f32, i, f64_bits(val))
-        i = i + 1
+    r = r0
+    loop r < r1 {
+        st = ((batch_idx + 1) * 1000003 + r * 65537 + 12345) & 2147483647
+        base = r * cols
+        c = 0
+        loop c < cols {
+            st = (st * 1664525 + 1013904223) & 2147483647
+            b = (st >> 16) & 255
+            val = (f64(b) * inv - 0.5) * 0.5
+            _z = __f32_set_at(dst_f32, base + c, f64_bits(val))
+            c = c + 1
+        }
+        r = r + 1
     }
     return 0
 }
 
-# Background CPU Producer Thread: fills FREE slots ahead of the GPU without blocking compute.
+fn _prepare_batch_f32(dst_f32: i64, batch_idx: i64, rows: i64, cols: i64) -> i64 {
+    return _prepare_rows_f32(dst_f32, batch_idx, 0, rows, cols)
+}
+
+# Helper worker for second half of rows (2-thread parallel CPU data prep inside producer)
+buf _dp_w2[32]
+fn _w2_ptr(i: i64) -> i64 { s = _dp_w2[0..32]; return sys.slice_ptr(s) + i * 8 }
+fn _prep_worker_hi(arg: i64) -> i64 {
+    return _prepare_rows_f32(atomic.load(_w2_ptr(0)), atomic.load(_w2_ptr(1)), atomic.load(_w2_ptr(2)), atomic.load(_w2_ptr(3)), arg)
+}
+
+# Background CPU Producer Thread: fills FREE slots ahead of GPU using 2 parallel CPU prep threads!
 fn _producer_thread(arg: i64) -> i64 {
     n_batches = atomic.load(_cfg_ptr(0))
     n_slots   = atomic.load(_cfg_ptr(1))
     m         = atomic.load(_cfg_ptr(2))
     k         = atomic.load(_cfg_ptr(3))
-    numel     = m * k
+    mid       = m / 2
     prep_ns   = 0
 
     b = 0
     loop b < n_batches {
         slot = b % n_slots
-        # Spin until GPU releases this slot (execution-safety fence guarantees GPU is done)
         sp_p = _st_ptr(slot)
         st_v = atomic.load(sp_p)
         loop st_v != SLOT_FREE {
             if atomic.load(_cfg_ptr(5)) != 0 { return 0 }
             st_v = atomic.load(sp_p)
         }
-        atomic.store(_st_ptr(slot), SLOT_PREPARING)
+        atomic.store(sp_p, SLOT_PREPARING)
         hptr = atomic.load(_hp_ptr(slot))
         t0 = time.monotonic_ns()
-        _z = _prepare_batch_f32(hptr, b, numel)
+        if m >= 256 {
+            atomic.store(_w2_ptr(0), hptr)
+            atomic.store(_w2_ptr(1), b)
+            atomic.store(_w2_ptr(2), mid)
+            atomic.store(_w2_ptr(3), m)
+            wth = thread_spawn(_prep_worker_hi, k)
+            _z = _prepare_rows_f32(hptr, b, 0, mid, k)
+            if wth != 0 { _z = thread_join(wth) } else { _z = _prepare_rows_f32(hptr, b, mid, m, k) }
+        } else {
+            _z = _prepare_rows_f32(hptr, b, 0, m, k)
+        }
         prep_ns = prep_ns + (time.monotonic_ns() - t0)
-        atomic.store(_st_ptr(slot), SLOT_READY)
+        atomic.store(sp_p, SLOT_READY)
         b = b + 1
     }
     atomic.store(_cfg_ptr(4), prep_ns)
@@ -116,7 +141,7 @@ fn run_experiment(n: i64, n_batches: i64) -> i64 {
     # --- 1) Naive Sequential: alloc + upload X & W every batch + sync + free ---
     t0 = time.monotonic_ns()
     for b in 0..n_batches {
-        _z = _prepare_batch_f32(h_seq_in, b, numel)
+        _z = _prepare_batch_f32(h_seq_in, b, n, n)
         gX = tensor_gpu.from_ptr(h_seq_in, n, n)
         gW = tensor_gpu.from_ptr(w_ptr, n, n)
         gY = tensor_gpu.empty(n, n)
@@ -141,7 +166,7 @@ fn run_experiment(n: i64, n_batches: i64) -> i64 {
     cpu_seq_ns = 0
     for b in 0..n_batches {
         tp = time.monotonic_ns()
-        _z = _prepare_batch_f32(h_seq_in, b, numel)
+        _z = _prepare_batch_f32(h_seq_in, b, n, n)
         cpu_seq_ns = cpu_seq_ns + (time.monotonic_ns() - tp)
         _z = tensor_gpu.upload_ptr_into(gX_pers, h_seq_in, 0)
         _z = tensor_gpu.matmul_gelu_into(gY_pers, gX_pers, gW_res)
@@ -191,9 +216,12 @@ fn run_experiment(n: i64, n_batches: i64) -> i64 {
         if slot == 1 { gXc = gX1; gYc = gY1 }
         if slot == 2 { gXc = gX2; gYc = gY2 }
 
-        # Async H2D upload (pinned DMA on CUDA) + GEMM+GELU on resident W.
-        # While GPU computes batch b, CPU producer thread prepares batches b+1 & b+2 in parallel!
-        _z = tensor_gpu.upload_ptr_into(gXc, hptr, use_pinned)
+        # Dual-stream H2D upload (Copy Stream on CUDA) + GPU-side wait + GEMM+GELU on resident W.
+        # While GPU computes batch b, 2 CPU producer threads prepare batches b+1 & b+2 in parallel!
+        dma_mode = 0
+        if use_pinned == 1 { dma_mode = 2 }
+        _z = tensor_gpu.upload_ptr_into(gXc, hptr, dma_mode)
+        if dma_mode == 2 { _z = tensor_gpu.wait_upload_overlap() }
         _z = tensor_gpu.matmul_gelu_into(gYc, gXc, gW_res)
         ev = tensor_gpu.batch_submit_async()
         _z = tensor_gpu.event_wait(ev)

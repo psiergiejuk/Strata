@@ -329,15 +329,20 @@ fn to_ptr(dst_ptr: i64, g: GpuTensor) -> i64 {
 fn upload_ptr_into(g: GpuTensor, src_ptr: i64, async_dma: i64) -> i64 {
     off = _gt_off(g)
     if off < 0 or src_ptr == 0 { return -1 }
-    mp = _gtp()
-    bh = __mem_ld64(mp + off)
-    n = __mem_ld64(mp + off + 24)
+    mp = _gtp(); bh = __mem_ld64(mp + off); n = __mem_ld64(mp + off + 24)
     if bh == 0 or n <= 0 { return -1 }
     if _is_cu() == 1 {
+        if async_dma == 2 { return cuda.buf_upload_overlap(bh, src_ptr, n * 4) }
         if async_dma != 0 { return cuda.buf_upload_async(bh, src_ptr, n * 4) }
         return cuda.buf_upload(bh, src_ptr, n * 4)
     }
     return vulkan.buf_upload(bh, src_ptr, n * 4)
+}
+
+/// GPU-side wait for dual-stream overlap upload (`async_dma == 2`) before next compute kernel.
+fn wait_upload_overlap() -> i64 {
+    if _is_cu() == 1 { return cuda.stream_wait_xfer() }
+    return 0
 }
 
 fn _upload_tensor(t: i64, force_vram: i64) -> GpuTensor {
