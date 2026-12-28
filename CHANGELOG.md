@@ -8,6 +8,21 @@
 
 ## Unreleased
 
+- **CUDA bring-up is now diagnosable: `std.cuda.diag_print()` + `suite/gpu_bench/cuda_diag.core` (2026-12-20):**
+  a Kaggle run with a live T4 still measured `STRATA GPU = 32.8 ms` at `512³` — because `std.tensor_gpu.init()`
+  tries `cuda.init()` first and falls back to Vulkan, and on that box CUDA bring-up failed for a reason nothing
+  printed (`init()` only ever returned `0`; the state `last_stage()`/`last_err()` existed since the module was
+  written and no caller read them). `diag_print()` turns that state into one machine-readable line
+  (`CUDA_DIAG stage=N err=CODE`) plus the likely cause for each of the 13 bring-up stages (1 = no `libcuda.so.1`,
+  5 = driver reports 0 devices, 9 = the driver JIT **rejected the embedded PTX**, …) and for the driver error codes
+  that actually happen (100 `NO_DEVICE`, 209 `NO_BINARY_FOR_GPU`, 218 `INVALID_PTX`, 222 `UNSUPPORTED_PTX_VERSION`,
+  801, 802). `suite/gpu_bench/cuda_diag.core` is a standalone probe: it prints the stage/err, the four things worth
+  checking, and — only when the GPU really is live — device name, SM count, CC and a 512² GEMM throughput to compare
+  against the bench table. The loader also tries `/usr/local/cuda/lib64`, `/usr/local/cuda/compat`, `/usr/lib64`
+  and `/usr/lib/wsl/lib` in addition to the four original paths (containers ship the driver outside the loader path).
+  `strata_gpu_bench.core` prints the diagnosis before the runtime banner, `bench_vs_pytorch_llama.py` repeats it in
+  its "this was not CUDA" block, and `test_cuda.core` now asserts `last_stage() >= 1` on a failed init so a silent
+  `0` cannot come back.
 - **GPU bench refuses to report a software-fallback run as if it were a GPU run (2026-12-20):** a Kaggle session
   produced a full comparison table in which "STRATA GPU" was 32.8 ms vs PyTorch's 0.134 ms at `512³` — because
   `strata run` had silently selected **Vulkan on llvmpipe** (`Execution: SOFTWARE_FALLBACK`, `Device Type:

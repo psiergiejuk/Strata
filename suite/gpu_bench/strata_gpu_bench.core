@@ -3,6 +3,7 @@
 //! Run on Kaggle Tesla T4:  ./build/strata run --cuda suite/gpu_bench/strata_gpu_bench.core
 //! Run on Intel/AMD Vulkan: ./build/strata run --vulkan suite/gpu_bench/strata_gpu_bench.core
 
+import std.cuda
 import std.tensor
 import std.tensor_gpu
 import std.time
@@ -110,7 +111,11 @@ fn _bench_size(n: i64, iters: i64) -> i64 {
 }
 
 _z = tensor.ctx_new(64 * 1024 * 1024)
-if tensor_gpu.init() == 0 {
+_z = tensor_gpu.init()
+# CUDA is tried first and silently falls back to Vulkan. If it failed, say why *before* the banner
+# shows a backend that is not the one the numbers are meant to measure.
+if cuda.available() == 0 { _z = cuda.diag_print() }
+if tensor_gpu.available() == 0 {
     print("STRATA_GPU_UNAVAILABLE (run with --cuda on NVIDIA or --vulkan on Intel/AMD)")
     tensor.ctx_destroy()
     exit(1)

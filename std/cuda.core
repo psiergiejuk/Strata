@@ -1056,6 +1056,62 @@ fn cc_minor() -> i64 { if available() == 0 { return 0 }; return _ld(_sp(), 96) }
 fn last_stage() -> i64 { return _ld(_sp(), 112) }
 fn last_err() -> i64 { return _ld(_sp(), 120) }
 
+/// Prints why `init()` did not reach a working context: which of the 13 bring-up stages it stopped
+/// at, plus the driver error code and the most likely cause. Stage 0 = `init()` was never called.
+/// Machine-readable first line (`CUDA_DIAG stage=N err=CODE`), then human-readable hints.
+/// This is the difference between "the GPU is slow" and "there is no GPU": a run that falls back to
+/// Vulkan/llvmpipe silently looks like a 250x regression on the same box where PyTorch uses the T4.
+fn diag_print() -> i64 {
+    sp = _sp()
+    st = _ld(sp, 112); er = _ld(sp, 120)
+    print("CUDA_DIAG stage={st} err={er}")
+    if st == 0 {
+        print("CUDA_DIAG: cuda.init() was never called — a build without --cuda cannot load libcuda at all")
+    } else if st == 1 {
+        print("CUDA_DIAG: libcuda.so.1 not found anywhere (ld.so default path, /usr/local/nvidia/lib64, /usr/lib/x86_64-linux-gnu, /usr/local/cuda/lib64, /usr/local/cuda/compat, /usr/lib64, /usr/lib/wsl/lib, libcuda.so)")
+    } else if st == 2 {
+        print("CUDA_DIAG: libcuda.so.1 opened but a required cu* symbol is missing (stub or pre-3.2 driver)")
+    } else if st == 3 {
+        print("CUDA_DIAG: cuInit() failed — driver loaded, but it cannot bring the GPU up")
+    } else if st == 4 {
+        print("CUDA_DIAG: cuDeviceGetCount() failed")
+    } else if st == 5 {
+        print("CUDA_DIAG: driver reports 0 devices — GPU not assigned to this process (NVIDIA_VISIBLE_DEVICES / MIG / --gpus)")
+    } else if st == 6 {
+        print("CUDA_DIAG: cuCtxCreate_v2() failed")
+    } else if st == 7 {
+        print("CUDA_DIAG: cuStreamCreate() failed")
+    } else if st == 8 {
+        print("CUDA_DIAG: cuEventCreate() failed")
+    } else if st == 9 {
+        print("CUDA_DIAG: cuModuleLoadData() rejected the embedded PTX — the driver JIT refused the kernel module")
+    } else if st == 10 {
+        print("CUDA_DIAG: cuModuleGetFunction(strata_ewise_f32) failed")
+    } else if st == 11 {
+        print("CUDA_DIAG: cuModuleGetFunction(strata_matmul_f32) failed")
+    } else if st == 12 {
+        print("CUDA_DIAG: cuModuleGetFunction(strata_rowop_f32) failed")
+    } else if st == 13 {
+        print("CUDA_DIAG: cuModuleGetFunction(strata_quant_f32) failed")
+    }
+    if er == 100 {
+        print("CUDA_DIAG: err 100 CUDA_ERROR_NO_DEVICE — driver fine, no GPU in this container")
+    } else if er == 101 {
+        print("CUDA_DIAG: err 101 CUDA_ERROR_INVALID_DEVICE")
+    } else if er == 209 {
+        print("CUDA_DIAG: err 209 CUDA_ERROR_NO_BINARY_FOR_GPU — module was built for a different SM (needs sm_75 on a T4)")
+    } else if er == 218 {
+        print("CUDA_DIAG: err 218 CUDA_ERROR_INVALID_PTX — malformed/rejected PTX in the embedded module")
+    } else if er == 222 {
+        print("CUDA_DIAG: err 222 CUDA_ERROR_UNSUPPORTED_PTX_VERSION — driver older than the PTX version header")
+    } else if er == 801 {
+        print("CUDA_DIAG: err 801 CUDA_ERROR_NOT_SUPPORTED — feature not supported on this device/driver")
+    } else if er == 802 {
+        print("CUDA_DIAG: err 802 CUDA_ERROR_SYSTEM_DRIVER_MISMATCH — userspace library and kernel driver disagree")
+    }
+    return st + er
+}
+
 fn _fail(stage: i64, err: i64) -> i64 {
     sp = _sp()
     _z = _st(sp, 112, stage)
@@ -1098,6 +1154,11 @@ fn init() -> i64 {
     h = __dl_open(_cstr("libcuda.so.1"), 2)
     if h == 0 { h = __dl_open(_cstr("/usr/local/nvidia/lib64/libcuda.so.1"), 2) }
     if h == 0 { h = __dl_open(_cstr("/usr/lib/x86_64-linux-gnu/libcuda.so.1"), 2) }
+    # Containers that ship the driver outside the loader path (Kaggle/Colab toolkits, WSL, CUDA compat).
+    if h == 0 { h = __dl_open(_cstr("/usr/local/cuda/lib64/libcuda.so.1"), 2) }
+    if h == 0 { h = __dl_open(_cstr("/usr/local/cuda/compat/libcuda.so.1"), 2) }
+    if h == 0 { h = __dl_open(_cstr("/usr/lib64/libcuda.so.1"), 2) }
+    if h == 0 { h = __dl_open(_cstr("/usr/lib/wsl/lib/libcuda.so.1"), 2) }
     if h == 0 { h = __dl_open(_cstr("libcuda.so"), 2) }
     if h == 0 { _z = _st(sp, 112, 1); return 0 }
     _z = _st(sp, 8, h)

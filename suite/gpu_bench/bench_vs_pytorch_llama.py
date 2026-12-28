@@ -48,9 +48,12 @@ def parse_runtime(stdout):
         Device Type: CPU_FALLBACK / Execution: SOFTWARE_FALLBACK
     """
     info = {"runtime": None, "backend": None, "device": None, "device_type": None,
-            "execution": None, "seen": False}
+            "execution": None, "seen": False, "diag": []}
     for line in stdout.splitlines():
         line = line.strip()
+        if line.startswith("CUDA_DIAG"):
+            info["diag"].append(line)
+            continue
         m = re.match(r"^(STRATA \w+ Runtime)$", line)
         if m:
             info["runtime"] = m.group(1)
@@ -102,6 +105,13 @@ def check_runtime(info, allow_software):
               file=sys.stderr)
         print("[STRATA] " + "=" * 72, file=sys.stderr)
         return True
+    if info["diag"]:
+        print("[STRATA] Strata sama mówi, gdzie utknął CUDA:", file=sys.stderr)
+        for d in info["diag"][:4]:
+            print(f"[STRATA]   {d}", file=sys.stderr)
+    else:
+        print("[STRATA] (uruchom `strata run --cuda suite/gpu_bench/cuda_diag.core` — wypisze etap initu)",
+              file=sys.stderr)
     print("[STRATA] Kolumna STRATA zostanie pominięta (—). Co sprawdzić:", file=sys.stderr)
     print("[STRATA]   1) czy polecenie ma `--cuda` (ten skrypt je dodaje: strata run --cuda …)",
           file=sys.stderr)
@@ -109,6 +119,7 @@ def check_runtime(info, allow_software):
           file=sys.stderr)
     print("[STRATA]   3) czy `STRATA_GPU`/`VK_ICD_FILENAMES` nie wymuszają Vulkanu", file=sys.stderr)
     print("[STRATA]   4) świeży toolchain: `make bootstrap`", file=sys.stderr)
+    print("[STRATA]   5) `strata run --cuda suite/gpu_bench/cuda_diag.core` — etap initu + kod błędu", file=sys.stderr)
     print("[STRATA] Liczby z softwarowego fallbacku można obejrzeć: `--allow-software`.", file=sys.stderr)
     print("[STRATA] " + "=" * 72, file=sys.stderr)
     return False
