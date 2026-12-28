@@ -16,8 +16,8 @@ buf _cu_fn[224]
 #   0=ready, 8=dl_handle, 16=cu_dev, 24=cu_ctx, 32=cu_mod, 40=cu_stream,
 #   48=cu_event, 56=fn_ewise, 64=fn_matmul, 72=fn_rowop, 80=sm_count,
 #   88=cc_major, 96=cc_minor, 104=async_pending, 112=last_stage, 120=last_err,
-#   128=fn_quant, 136=matmul_variant, 144=fn_mma, 152=fn_splitk, 160=fn_splitk_red
-buf _cu_st[176]
+#   128=fn_quant, 136=matmul_variant, 144=fn_mma, 152=fn_splitk, 160=fn_splitk_red, 168=fn_matmul_s
+buf _cu_st[184]
 # User VRAM buffer table (64 slots x 16 B = 1024 B): +0=CUdeviceptr, +8=size
 buf _cu_bufs[1024]
 # Pool metadata (64 slots x 8 B = 512 B): 0=empty, 1=active, 2=pooled
@@ -31,10 +31,10 @@ buf _cu_kptrs[128]
 buf _cu_str[128]
 buf _cu_name[264]
 buf _cu_out[32]
-buf _cu_ptx[131072]
+buf _cu_ptx[163840]
 
 fn _fp() -> i64 { s = _cu_fn[0..224]; return sys.slice_ptr(s) }
-fn _sp() -> i64 { s = _cu_st[0..176]; return sys.slice_ptr(s) }
+fn _sp() -> i64 { s = _cu_st[0..184]; return sys.slice_ptr(s) }
 fn _bp() -> i64 { s = _cu_bufs[0..1024]; return sys.slice_ptr(s) }
 fn _bmp() -> i64 { s = _cu_bmeta[0..512]; return sys.slice_ptr(s) }
 fn _psp() -> i64 { s = _cu_pstat[0..64]; return sys.slice_ptr(s) }
@@ -43,7 +43,7 @@ fn _kvp() -> i64 { s = _cu_kvals[0..128]; return sys.slice_ptr(s) }
 fn _kpp() -> i64 { s = _cu_kptrs[0..128]; return sys.slice_ptr(s) }
 fn _np() -> i64 { s = _cu_name[0..264]; return sys.slice_ptr(s) }
 fn _op() -> i64 { s = _cu_out[0..32]; return sys.slice_ptr(s) }
-fn _ptxp() -> i64 { s = _cu_ptx[0..131072]; return sys.slice_ptr(s) }
+fn _ptxp() -> i64 { s = _cu_ptx[0..163840]; return sys.slice_ptr(s) }
 
 fn _ld(p: i64, off: i64) -> i64 { return __mem_ld64(p + off) }
 fn _st(p: i64, off: i64, v: i64) -> i64 { return __mem_st64(p + off, v) }
@@ -384,6 +384,109 @@ fn _emit_ptx_matmul(p: i64) -> i64 {
     p = _ptx_mm128_st4(p, "5", "%f40", "%f41", "%f42", "%f43", 0, "M5"); p = _ptx_mm128_st4(p, "5", "%f44", "%f45", "%f46", "%f47", 1, "M5")
     p = _ptx_mm128_st4(p, "6", "%f48", "%f49", "%f50", "%f51", 0, "M6"); p = _ptx_mm128_st4(p, "6", "%f52", "%f53", "%f54", "%f55", 1, "M6")
     p = _ptx_mm128_st4(p, "7", "%f56", "%f57", "%f58", "%f59", 0, "M7"); p = _ptx_mm128_st4(p, "7", "%f60", "%f61", "%f62", "%f63", 1, "M7")
+    p = _ptx_app(p, " ret; }\n")
+    return p
+}
+
+fn _ptx_mm_fma4(p: i64) -> i64 {
+    p = _ptx_app(p, " ld.shared.v4.f32 {%f44,%f45,%f46,%f47}, [%rd7]; ld.shared.v4.f32 {%f48,%f49,%f50,%f51}, [%rd7+16]; ld.shared.v4.f32 {%f52,%f53,%f54,%f55}, [%rd8];\n")
+    p = _ptx_app(p, " fma.rn.f32 %f0,%f44,%f52,%f0; fma.rn.f32 %f1,%f44,%f53,%f1; fma.rn.f32 %f2,%f44,%f54,%f2; fma.rn.f32 %f3,%f44,%f55,%f3;\n")
+    p = _ptx_app(p, " fma.rn.f32 %f4,%f45,%f52,%f4; fma.rn.f32 %f5,%f45,%f53,%f5; fma.rn.f32 %f6,%f45,%f54,%f6; fma.rn.f32 %f7,%f45,%f55,%f7;\n")
+    p = _ptx_app(p, " fma.rn.f32 %f8,%f46,%f52,%f8; fma.rn.f32 %f9,%f46,%f53,%f9; fma.rn.f32 %f10,%f46,%f54,%f10; fma.rn.f32 %f11,%f46,%f55,%f11;\n")
+    p = _ptx_app(p, " fma.rn.f32 %f12,%f47,%f52,%f12; fma.rn.f32 %f13,%f47,%f53,%f13; fma.rn.f32 %f14,%f47,%f54,%f14; fma.rn.f32 %f15,%f47,%f55,%f15;\n")
+    p = _ptx_app(p, " fma.rn.f32 %f16,%f48,%f52,%f16; fma.rn.f32 %f17,%f48,%f53,%f17; fma.rn.f32 %f18,%f48,%f54,%f18; fma.rn.f32 %f19,%f48,%f55,%f19;\n")
+    p = _ptx_app(p, " fma.rn.f32 %f20,%f49,%f52,%f20; fma.rn.f32 %f21,%f49,%f53,%f21; fma.rn.f32 %f22,%f49,%f54,%f22; fma.rn.f32 %f23,%f49,%f55,%f23;\n")
+    p = _ptx_app(p, " fma.rn.f32 %f24,%f50,%f52,%f24; fma.rn.f32 %f25,%f50,%f53,%f25; fma.rn.f32 %f26,%f50,%f54,%f26; fma.rn.f32 %f27,%f50,%f55,%f27;\n")
+    p = _ptx_app(p, " fma.rn.f32 %f28,%f51,%f52,%f28; fma.rn.f32 %f29,%f51,%f53,%f29; fma.rn.f32 %f30,%f51,%f54,%f30; fma.rn.f32 %f31,%f51,%f55,%f31;\n")
+    return p
+}
+
+fn _emit_ptx_matmul_s(p: i64) -> i64 {
+    # --- Kernel 2b: strata_matmul_f32_s (128x64 K=16, 8x4/thread — high SM utilization on M/N < 1024) ---
+    p = _ptx_app(p, ".visible .entry strata_matmul_f32_s(\n")
+    p = _ptx_app(p, " .param .u64 pA, .param .u64 pB, .param .u64 pC, .param .u32 pM, .param .u32 pN, .param .u32 pK, .param .u32 pEP) {\n")
+    p = _ptx_app(p, " .shared .align 16 .f32 Sm[6144];\n")
+    p = _ptx_app(p, " .reg .pred %p<10>; .reg .u32 %r<36>; .reg .b32 %b<4>; .reg .u64 %rd<26>; .reg .f32 %f<68>;\n")
+    p = _ptx_app(p, " ld.param.u64 %rd0, [pA]; ld.param.u64 %rd1, [pB]; ld.param.u64 %rd2, [pC];\n")
+    p = _ptx_app(p, " ld.param.u32 %r0, [pM]; ld.param.u32 %r1, [pN]; ld.param.u32 %r2, [pK]; ld.param.u32 %r3, [pEP];\n")
+    p = _ptx_app(p, " mov.u32 %r21, %ctaid.z; setp.eq.u32 %p0, %r21, 0; @%p0 bra MS_NB;\n")
+    p = _ptx_app(p, " mul.lo.u32 %r20, %r0, %r2; mul.wide.u32 %rd3, %r20, %r21; mul.lo.u64 %rd3, %rd3, 4; add.u64 %rd0, %rd0, %rd3;\n")
+    p = _ptx_app(p, " mul.lo.u32 %r20, %r2, %r1; mul.wide.u32 %rd3, %r20, %r21; mul.lo.u64 %rd3, %rd3, 4; add.u64 %rd1, %rd1, %rd3;\n")
+    p = _ptx_app(p, " mul.lo.u32 %r20, %r0, %r1; mul.wide.u32 %rd3, %r20, %r21; mul.lo.u64 %rd3, %rd3, 4; add.u64 %rd2, %rd2, %rd3;\n")
+    p = _ptx_app(p, "MS_NB: mov.u32 %r4, %tid.x; mov.u32 %r5, %tid.y; mov.u32 %r6, %ctaid.x; mov.u32 %r7, %ctaid.y;\n")
+    p = _ptx_app(p, " setp.ge.u32 %p7, %r3, 8; @%p7 sub.u32 %r3, %r3, 8;\n")
+    p = _ptx_app(p, " mul.lo.u32 %r23, %r4, 4; mad.lo.u32 %r8, %r6, 64, %r23; mul.lo.u32 %r9, %r7, 128; mad.lo.u32 %r22, %r5, 8, %r9;\n")
+    p = _ptx_app(p, " mad.lo.u32 %r25, %r5, 64, %r23; mad.lo.u32 %r10, %r5, 16, %r4; shr.u32 %r11, %r10, 2;\n")
+    p = _ptx_app(p, " mov.b32 %b0, %r10; and.b32 %b0, %b0, 3; mov.b32 %r12, %b0; mul.lo.u32 %r12, %r12, 4;\n")
+    p = _ptx_app(p, " mov.f32 %f0,0f00000000; mov.f32 %f1,0f00000000; mov.f32 %f2,0f00000000; mov.f32 %f3,0f00000000;\n")
+    p = _ptx_app(p, " mov.f32 %f4,0f00000000; mov.f32 %f5,0f00000000; mov.f32 %f6,0f00000000; mov.f32 %f7,0f00000000;\n")
+    p = _ptx_app(p, " mov.f32 %f8,0f00000000; mov.f32 %f9,0f00000000; mov.f32 %f10,0f00000000; mov.f32 %f11,0f00000000;\n")
+    p = _ptx_app(p, " mov.f32 %f12,0f00000000; mov.f32 %f13,0f00000000; mov.f32 %f14,0f00000000; mov.f32 %f15,0f00000000;\n")
+    p = _ptx_app(p, " mov.f32 %f16,0f00000000; mov.f32 %f17,0f00000000; mov.f32 %f18,0f00000000; mov.f32 %f19,0f00000000;\n")
+    p = _ptx_app(p, " mov.f32 %f20,0f00000000; mov.f32 %f21,0f00000000; mov.f32 %f22,0f00000000; mov.f32 %f23,0f00000000;\n")
+    p = _ptx_app(p, " mov.f32 %f24,0f00000000; mov.f32 %f25,0f00000000; mov.f32 %f26,0f00000000; mov.f32 %f27,0f00000000;\n")
+    p = _ptx_app(p, " mov.f32 %f28,0f00000000; mov.f32 %f29,0f00000000; mov.f32 %f30,0f00000000; mov.f32 %f31,0f00000000;\n")
+    p = _ptx_app(p, " mul.lo.u32 %r20, %r6, 64; add.u32 %r20, %r20, 64; setp.le.u32 %p5, %r20, %r1;\n")
+    p = _ptx_app(p, " add.u32 %r20, %r9, 128; setp.le.u32 %p0, %r20, %r0; and.pred %p5, %p5, %p0;\n")
+    p = _ptx_app(p, " setp.gt.u32 %p0, %r2, 0; and.pred %p5, %p5, %p0;\n")
+    p = _ptx_app(p, " mov.b32 %b0, %r2; and.b32 %b0, %b0, 15; mov.b32 %r20, %b0; setp.eq.u32 %p0, %r20, 0; and.pred %p5, %p5, %p0;\n")
+    p = _ptx_app(p, " mov.b32 %b0, %r1; and.b32 %b0, %b0, 3; mov.b32 %r20, %b0; setp.eq.u32 %p0, %r20, 0; and.pred %p5, %p5, %p0;\n")
+    p = _ptx_app(p, " not.pred %p0, %p7; and.pred %p5, %p5, %p0; @!%p5 bra MS_GEN;\n")
+    p = _ptx_app(p, " add.u32 %r20, %r9, %r11; mad.lo.u32 %r20, %r20, %r2, %r12; mul.wide.u32 %rd16, %r20, 4; add.u64 %rd16, %rd0, %rd16;\n")
+    p = _ptx_app(p, " mul.wide.u32 %rd18, %r2, 256; mul.wide.u32 %rd24, %r1, 64;\n")
+    p = _ptx_app(p, " mad.lo.u32 %r20, %r5, %r1, %r8; mul.wide.u32 %rd17, %r20, 4; add.u64 %rd17, %rd1, %rd17;\n")
+    p = _ptx_app(p, " mov.u64 %rd10, Sm; mov.u64 %rd19, %rd10; add.u64 %rd11, %rd10, 8192; mov.u64 %rd20, %rd11;\n")
+    p = _ptx_app(p, " add.u64 %rd21, %rd19, 12288; add.u64 %rd22, %rd20, 12288; shr.u32 %r18, %r2, 4;\n")
+    p = _ptx_app(p, " ld.global.nc.v4.f32 {%f32,%f33,%f34,%f35}, [%rd16]; add.u64 %rd23, %rd16, %rd18; ld.global.nc.v4.f32 {%f36,%f37,%f38,%f39}, [%rd23];\n")
+    p = _ptx_app(p, " ld.global.nc.v4.f32 {%f40,%f41,%f42,%f43}, [%rd17];\n")
+    p = _ptx_app(p, " mad.lo.u32 %r20, %r12, 128, %r11; mul.wide.u32 %rd23, %r20, 4; add.u64 %rd23, %rd19, %rd23;\n")
+    p = _ptx_app(p, " st.shared.f32 [%rd23+0], %f32; st.shared.f32 [%rd23+512], %f33; st.shared.f32 [%rd23+1024], %f34; st.shared.f32 [%rd23+1536], %f35;\n")
+    p = _ptx_app(p, " st.shared.f32 [%rd23+256], %f36; st.shared.f32 [%rd23+768], %f37; st.shared.f32 [%rd23+1280], %f38; st.shared.f32 [%rd23+1792], %f39;\n")
+    p = _ptx_app(p, " mul.wide.u32 %rd23, %r25, 4; add.u64 %rd23, %rd20, %rd23; st.shared.v4.f32 [%rd23], {%f40,%f41,%f42,%f43};\n")
+    p = _ptx_app(p, " add.u64 %rd16, %rd16, 64; add.u64 %rd17, %rd17, %rd24; bar.sync 0; mov.u32 %r19, 1;\n")
+    p = _ptx_app(p, "MSF_L: setp.ge.u32 %p0, %r19, %r18; @%p0 bra MSF_E;\n")
+    p = _ptx_app(p, " ld.global.nc.v4.f32 {%f32,%f33,%f34,%f35}, [%rd16]; add.u64 %rd23, %rd16, %rd18; ld.global.nc.v4.f32 {%f36,%f37,%f38,%f39}, [%rd23];\n")
+    p = _ptx_app(p, " ld.global.nc.v4.f32 {%f40,%f41,%f42,%f43}, [%rd17];\n")
+    p = _ptx_app(p, " mul.wide.u32 %rd23, %r5, 32; add.u64 %rd7, %rd19, %rd23; mul.wide.u32 %rd23, %r23, 4; add.u64 %rd8, %rd20, %rd23; mov.u32 %r16, 0;\n")
+    p = _ptx_app(p, "MSF_KC0:\n")
+    p = _ptx_mm_fma4(p)
+    p = _ptx_app(p, " add.u64 %rd7, %rd7, 512; add.u64 %rd8, %rd8, 256; add.u32 %r16, %r16, 1; setp.lt.u32 %p0, %r16, 16; @%p0 bra MSF_KC0;\n")
+    p = _ptx_app(p, " mad.lo.u32 %r20, %r12, 128, %r11; mul.wide.u32 %rd23, %r20, 4; add.u64 %rd23, %rd21, %rd23;\n")
+    p = _ptx_app(p, " st.shared.f32 [%rd23+0], %f32; st.shared.f32 [%rd23+512], %f33; st.shared.f32 [%rd23+1024], %f34; st.shared.f32 [%rd23+1536], %f35;\n")
+    p = _ptx_app(p, " st.shared.f32 [%rd23+256], %f36; st.shared.f32 [%rd23+768], %f37; st.shared.f32 [%rd23+1280], %f38; st.shared.f32 [%rd23+1792], %f39;\n")
+    p = _ptx_app(p, " mul.wide.u32 %rd23, %r25, 4; add.u64 %rd23, %rd22, %rd23; st.shared.v4.f32 [%rd23], {%f40,%f41,%f42,%f43}; bar.sync 0;\n")
+    p = _ptx_app(p, " mov.u64 %rd3, %rd19; mov.u64 %rd19, %rd21; mov.u64 %rd21, %rd3; mov.u64 %rd3, %rd20; mov.u64 %rd20, %rd22; mov.u64 %rd22, %rd3;\n")
+    p = _ptx_app(p, " add.u64 %rd16, %rd16, 64; add.u64 %rd17, %rd17, %rd24; add.u32 %r19, %r19, 1; bra MSF_L;\n")
+    p = _ptx_app(p, "MSF_E: mul.wide.u32 %rd23, %r5, 32; add.u64 %rd7, %rd19, %rd23; mul.wide.u32 %rd23, %r23, 4; add.u64 %rd8, %rd20, %rd23; mov.u32 %r16, 0;\n")
+    p = _ptx_app(p, "MSF_KC1:\n")
+    p = _ptx_mm_fma4(p)
+    p = _ptx_app(p, " add.u64 %rd7, %rd7, 512; add.u64 %rd8, %rd8, 256; add.u32 %r16, %r16, 1; setp.lt.u32 %p0, %r16, 16; @%p0 bra MSF_KC1; bra MS_DONE;\n")
+    p = _ptx_app(p, "MS_GEN: mov.u64 %rd10, Sm; mov.u64 %rd19, %rd10; add.u64 %rd11, %rd10, 8192; mov.u64 %rd20, %rd11; mov.u32 %r13, 0;\n")
+    p = _ptx_app(p, "MSG_T: setp.ge.u32 %p0, %r13, %r2; @%p0 bra MS_DONE; mov.u32 %r14, 0;\n")
+    p = _ptx_app(p, "MSG_LA: shr.u32 %r15, %r14, 2; mad.lo.u32 %r15, %r15, 64, %r11; add.u32 %r15, %r15, %r9;\n")
+    p = _ptx_app(p, " mov.b32 %b0, %r14; and.b32 %b0, %b0, 3; mov.b32 %r16, %b0; add.u32 %r16, %r16, %r12; add.u32 %r17, %r16, %r13;\n")
+    p = _ptx_app(p, " setp.lt.u32 %p1, %r15, %r0; setp.lt.u32 %p2, %r17, %r2; and.pred %p1, %p1, %p2; mov.f32 %f32, 0f00000000;\n")
+    p = _ptx_app(p, " mad.lo.u32 %r20, %r15, %r2, %r17; mul.wide.u32 %rd23, %r20, 4; add.u64 %rd23, %rd0, %rd23; @%p1 ld.global.f32 %f32, [%rd23];\n")
+    p = _ptx_app(p, " shr.u32 %r21, %r14, 2; mad.lo.u32 %r21, %r21, 64, %r11; mad.lo.u32 %r20, %r16, 128, %r21; mul.wide.u32 %rd23, %r20, 4; add.u64 %rd23, %rd19, %rd23; st.shared.f32 [%rd23], %f32;\n")
+    p = _ptx_app(p, " add.u32 %r14, %r14, 1; setp.lt.u32 %p0, %r14, 8; @%p0 bra MSG_LA; mov.u32 %r14, 0;\n")
+    p = _ptx_app(p, "MSG_LB: add.u32 %r15, %r13, %r5; add.u32 %r16, %r8, %r14; setp.lt.u32 %p1, %r15, %r2; setp.lt.u32 %p2, %r16, %r1; and.pred %p1, %p1, %p2; mov.f32 %f40, 0f00000000;\n")
+    p = _ptx_app(p, " @!%p7 mad.lo.u32 %r20, %r15, %r1, %r16; @%p7 mad.lo.u32 %r20, %r16, %r2, %r15; mul.wide.u32 %rd23, %r20, 4; add.u64 %rd23, %rd1, %rd23; @%p1 ld.global.f32 %f40, [%rd23];\n")
+    p = _ptx_app(p, " add.u32 %r21, %r25, %r14; mul.wide.u32 %rd23, %r21, 4; add.u64 %rd23, %rd20, %rd23; st.shared.f32 [%rd23], %f40;\n")
+    p = _ptx_app(p, " add.u32 %r14, %r14, 1; setp.lt.u32 %p0, %r14, 4; @%p0 bra MSG_LB;\n")
+    p = _ptx_app(p, " bar.sync 0; mul.wide.u32 %rd23, %r5, 32; add.u64 %rd7, %rd19, %rd23; mul.wide.u32 %rd23, %r23, 4; add.u64 %rd8, %rd20, %rd23; mov.u32 %r16, 0;\n")
+    p = _ptx_app(p, "MSF_KCG:\n")
+    p = _ptx_mm_fma4(p)
+    p = _ptx_app(p, " add.u64 %rd7, %rd7, 512; add.u64 %rd8, %rd8, 256; add.u32 %r16, %r16, 1; setp.lt.u32 %p0, %r16, 16; @%p0 bra MSF_KCG;\n")
+    p = _ptx_app(p, " bar.sync 0; add.u32 %r13, %r13, 16; bra MSG_T;\n")
+    p = _ptx_app(p, "MS_DONE: setp.ge.u32 %p2, %r3, 3; @%p2 sub.u32 %r3, %r3, 3; setp.eq.u32 %p3, %r3, 1; setp.eq.u32 %p4, %r3, 2;\n")
+    p = _ptx_mm128_st4(p, "0", "%f0", "%f1", "%f2", "%f3", 0, "MS0")
+    p = _ptx_mm128_st4(p, "1", "%f4", "%f5", "%f6", "%f7", 0, "MS1")
+    p = _ptx_mm128_st4(p, "2", "%f8", "%f9", "%f10", "%f11", 0, "MS2")
+    p = _ptx_mm128_st4(p, "3", "%f12", "%f13", "%f14", "%f15", 0, "MS3")
+    p = _ptx_mm128_st4(p, "4", "%f16", "%f17", "%f18", "%f19", 0, "MS4")
+    p = _ptx_mm128_st4(p, "5", "%f20", "%f21", "%f22", "%f23", 0, "MS5")
+    p = _ptx_mm128_st4(p, "6", "%f24", "%f25", "%f26", "%f27", 0, "MS6")
+    p = _ptx_mm128_st4(p, "7", "%f28", "%f29", "%f30", "%f31", 0, "MS7")
     p = _ptx_app(p, " ret; }\n")
     return p
 }
@@ -775,6 +878,7 @@ fn emit_ptx_module() -> i64 {
     }
     p = _emit_ptx_ewise(p)
     p = _emit_ptx_matmul(p)
+    p = _emit_ptx_matmul_s(p)
     p = _emit_ptx_rowop(p)
     p = _emit_ptx_quant(p)
     p = _emit_ptx_splitk(p)
@@ -992,7 +1096,9 @@ fn init() -> i64 {
     rc = _call3(_CU_MGFN, op, md, _cstr("strata_quant_f32"))
     if rc != 0 { return _fail(13, rc) }
     _z = _st(sp, 128, _ld(op, 0))
-    _z = _st(sp, 152, 0); _z = _st(sp, 160, 0)
+    _z = _st(sp, 152, 0); _z = _st(sp, 160, 0); _z = _st(sp, 168, 0)
+    _z = _st(op, 0, 0)
+    if _call3(_CU_MGFN, op, md, _cstr("strata_matmul_f32_s")) == 0 { _z = _st(sp, 168, _ld(op, 0)) }
     _z = _st(op, 0, 0)
     if _call3(_CU_MGFN, op, md, _cstr("strata_splitk_f32")) == 0 { _z = _st(sp, 152, _ld(op, 0)) }
     _z = _st(op, 0, 0)
@@ -1222,6 +1328,13 @@ fn matmul_batched_ep(hA: i64, hB: i64, hC: i64, batch: i64, m: i64, n: i64, k: i
     _z = _st(kv, 0, _ld(bp, oA)); _z = _st(kv, 8, _ld(bp, oB)); _z = _st(kv, 16, _ld(bp, oC))
     _z = _st(kv, 24, m); _z = _st(kv, 32, n); _z = _st(kv, 40, k); _z = _st(kv, 48, ep)
     for i in 0..7 { _z = _st(kp, i * 8, kv + i * 8) }
+    if m >= 1024 and n >= 1024 {
+        return _launch_z(_ld(_sp(), 64), (n + 127) / 128, (m + 127) / 128, batch, 16, 16)
+    }
+    f_s = _ld(_sp(), 168)
+    if f_s != 0 {
+        return _launch_z(f_s, (n + 63) / 64, (m + 127) / 128, batch, 16, 16)
+    }
     return _launch_z(_ld(_sp(), 64), (n + 127) / 128, (m + 127) / 128, batch, 16, 16)
 }
 

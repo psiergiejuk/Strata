@@ -46,6 +46,12 @@ buf _gt_gstat[32]
 # Per-node runtime GpuTensor handles (32 x i64) & use_count (32 x i64)
 buf _gt_gbuf[256]
 buf _gt_guse[256]
+# GPU Tensor Residency Cache (16 slots x 64 B = 1024 B):
+#   +0=cpu_ptr, +8=numel, +16=gpu_h, +24=bytes, +32=last_tick, +40=in_flight, +48=version, +56=rows
+buf _gt_rcache[1024]
+# Residency Cache state (8 x i64 = 64 B):
+#   +0=budget, +8=used, +16=tick, +24=hits, +32=misses, +40=evictions, +48=bytes_saved
+buf _gt_rcst[64]
 # Active backend: 0=none, 1=Vulkan, 2=CUDA
 buf _gt_bk[8]
 
@@ -153,6 +159,7 @@ fn print_runtime_info() -> i64 {
 
 /// Frees all live `GpuTensor` handles and shuts down the active GPU backend.
 fn shutdown() -> i64 {
+    _z = rcache_clear()
     cu = _is_cu()
     mp = _gtp()
     for i in 0..64 {
@@ -315,6 +322,22 @@ fn to_ptr(dst_ptr: i64, g: GpuTensor) -> i64 {
     if bh == 0 or n <= 0 { return -1 }
     if _is_cu() == 1 { return cuda.buf_download(bh, dst_ptr, n * 4) }
     return vulkan.buf_download(bh, dst_ptr, n * 4)
+}
+
+/// Uploads raw f32 host memory `src_ptr` into an existing persistent `GpuTensor` (0 VRAM allocs).
+/// Uses async pinned DMA (`cuda.buf_upload_async`) on CUDA when `async_dma != 0`.
+fn upload_ptr_into(g: GpuTensor, src_ptr: i64, async_dma: i64) -> i64 {
+    off = _gt_off(g)
+    if off < 0 or src_ptr == 0 { return -1 }
+    mp = _gtp()
+    bh = __mem_ld64(mp + off)
+    n = __mem_ld64(mp + off + 24)
+    if bh == 0 or n <= 0 { return -1 }
+    if _is_cu() == 1 {
+        if async_dma != 0 { return cuda.buf_upload_async(bh, src_ptr, n * 4) }
+        return cuda.buf_upload(bh, src_ptr, n * 4)
+    }
+    return vulkan.buf_upload(bh, src_ptr, n * 4)
 }
 
 fn _upload_tensor(t: i64, force_vram: i64) -> GpuTensor {
@@ -1366,3 +1389,132 @@ fn graph_dce_count() -> i64 { return __mem_ld64(_gsp() + 16) }
 
 /// Returns number of temporary VRAM buffers recycled early during the last `graph_run`.
 fn graph_reused_count() -> i64 { return __mem_ld64(_gsp() + 24) }
+
+# ---------------------------------------------------------------------------
+# GPU Tensor Residency Cache (LRU + Execution-Safety Pinning + Telemetry)
+# ---------------------------------------------------------------------------
+fn _rcp() -> i64 { s = _gt_rcache[0..1024]; return sys.slice_ptr(s) }
+fn _rcsp() -> i64 { s = _gt_rcst[0..64]; return sys.slice_ptr(s) }
+
+fn rcache_set_budget(max_bytes: i64) -> i64 {
+    if max_bytes < 0 { return -1 }
+    _z = __mem_st64(_rcsp(), max_bytes); return 0
+}
+fn _rc_evict_one() -> i64 {
+    rp = _rcp(); sp = _rcsp(); best = -1; best_tk = 9223372036854775807
+    for i in 0..16 {
+        off = i * 64
+        if __mem_ld64(rp + off) != 0 and __mem_ld64(rp + off + 40) == 0 {
+            tk = __mem_ld64(rp + off + 32)
+            if tk < best_tk { best_tk = tk; best = i }
+        }
+    }
+    if best < 0 { return 0 }
+    off = best * 64; gh = __mem_ld64(rp + off + 16); nb = __mem_ld64(rp + off + 24)
+    if gh != 0 { _z = release(gh) }
+    for j in 0..8 { if j != 6 { _z = __mem_st64(rp + off + j * 8, 0) } }
+    u = __mem_ld64(sp + 8) - nb; if u < 0 { u = 0 }
+    _z = __mem_st64(sp + 8, u); _z = __mem_st64(sp + 40, __mem_ld64(sp + 40) + 1)
+    return 1
+}
+/// Returns resident `GpuTensor` for CPU `TensorF32` (HIT = 0 B copied; MISS = upload + LRU).
+fn rcache_get(cpu_t: i64) -> GpuTensor {
+    if available() == 0 or cpu_t == 0 { return 0 }
+    ptr = __mem_ld64(cpu_t + _GT_T_DATA); r = __mem_ld64(cpu_t + _GT_T_S0)
+    c = __mem_ld64(cpu_t + _GT_T_S1); n = __mem_ld64(cpu_t + _GT_T_NUMEL)
+    if ptr == 0 or r <= 0 or c <= 0 or n < r * c { return 0 }
+    nb = r * c * 4; rp = _rcp(); sp = _rcsp()
+    tk = __mem_ld64(sp + 16) + 1; _z = __mem_st64(sp + 16, tk); free_slot = -1
+    for i in 0..16 {
+        off = i * 64; cp = __mem_ld64(rp + off)
+        if cp == ptr and __mem_ld64(rp + off + 8) == r * c and __mem_ld64(rp + off + 56) == r {
+            _z = __mem_st64(rp + off + 32, tk)
+            _z = __mem_st64(sp + 24, __mem_ld64(sp + 24) + 1)
+            _z = __mem_st64(sp + 48, __mem_ld64(sp + 48) + nb)
+            return __mem_ld64(rp + off + 16)
+        }
+        if cp == 0 and free_slot < 0 { free_slot = i }
+    }
+    bud = __mem_ld64(sp); if bud <= 0 { bud = 268435456 }
+    loop __mem_ld64(sp + 8) + nb > bud { if _rc_evict_one() == 0 { return 0 } }
+    if free_slot < 0 {
+        if _rc_evict_one() == 0 { return 0 }
+        for i in 0..16 { if __mem_ld64(rp + i * 64) == 0 and free_slot < 0 { free_slot = i } }
+    }
+    if free_slot < 0 { return 0 }
+    g = from_ptr(ptr, r, c); if g == 0 { return 0 }
+    off = free_slot * 64
+    _z = __mem_st64(rp + off, ptr); _z = __mem_st64(rp + off + 8, r * c)
+    _z = __mem_st64(rp + off + 16, g); _z = __mem_st64(rp + off + 24, nb)
+    _z = __mem_st64(rp + off + 32, tk); _z = __mem_st64(rp + off + 40, 0)
+    _z = __mem_st64(rp + off + 48, __mem_ld64(rp + off + 48) + 1); _z = __mem_st64(rp + off + 56, r)
+    _z = __mem_st64(sp + 8, __mem_ld64(sp + 8) + nb); _z = __mem_st64(sp + 32, __mem_ld64(sp + 32) + 1)
+    return g
+}
+fn rcache_pin(g: GpuTensor) -> i64 {
+    rp = _rcp()
+    for i in 0..16 {
+        off = i * 64
+        if __mem_ld64(rp + off) != 0 and __mem_ld64(rp + off + 16) == g {
+            _z = __mem_st64(rp + off + 40, __mem_ld64(rp + off + 40) + 1); return 0
+        }
+    }
+    return -1
+}
+fn rcache_unpin(g: GpuTensor) -> i64 {
+    rp = _rcp()
+    for i in 0..16 {
+        off = i * 64
+        if __mem_ld64(rp + off) != 0 and __mem_ld64(rp + off + 16) == g {
+            c = __mem_ld64(rp + off + 40) - 1; if c < 0 { c = 0 }
+            _z = __mem_st64(rp + off + 40, c); return 0
+        }
+    }
+    return -1
+}
+fn rcache_invalidate(cpu_t: i64) -> i64 {
+    if cpu_t == 0 { return -1 }
+    ptr = __mem_ld64(cpu_t + _GT_T_DATA); rp = _rcp(); sp = _rcsp()
+    for i in 0..16 {
+        off = i * 64
+        if __mem_ld64(rp + off) == ptr and ptr != 0 {
+            if __mem_ld64(rp + off + 40) != 0 { return -1 }
+            gh = __mem_ld64(rp + off + 16); nb = __mem_ld64(rp + off + 24)
+            if gh != 0 { _z = release(gh) }
+            _z = __mem_st64(rp + off, 0); _z = __mem_st64(rp + off + 16, 0); _z = __mem_st64(rp + off + 24, 0)
+            u = __mem_ld64(sp + 8) - nb; if u < 0 { u = 0 }; _z = __mem_st64(sp + 8, u)
+            return 0
+        }
+    }
+    return 0
+}
+fn rcache_clear() -> i64 {
+    rp = _rcp(); sp = _rcsp()
+    for i in 0..16 {
+        off = i * 64
+        if __mem_ld64(rp + off) != 0 and __mem_ld64(rp + off + 40) == 0 {
+            gh = __mem_ld64(rp + off + 16); if gh != 0 { _z = release(gh) }
+            for j in 0..8 { if j != 6 { _z = __mem_st64(rp + off + j * 8, 0) } }
+        }
+    }
+    _z = __mem_st64(sp + 8, 0); return 0
+}
+/// Residency-cached GPU GEMM: keeps A & B resident in VRAM, pinned until GPU completes.
+fn rcache_matmul_into(out_cpu: i64, a_cpu: i64, b_cpu: i64, ep: i64) -> i64 {
+    if available() == 0 or out_cpu == 0 or a_cpu == 0 or b_cpu == 0 { return 0 }
+    m = __mem_ld64(a_cpu + _GT_T_S0); n = __mem_ld64(b_cpu + _GT_T_S1)
+    ga = rcache_get(a_cpu); if ga == 0 { return 0 }; _z = rcache_pin(ga)
+    gb = rcache_get(b_cpu); if gb == 0 { _z = rcache_unpin(ga); return 0 }; _z = rcache_pin(gb)
+    gc = empty(m, n)
+    if gc == 0 { _z = rcache_unpin(gb); _z = rcache_unpin(ga); return 0 }
+    rc = _matmul_ep_into(gc, ga, gb, ep)
+    if rc == 0 { _z = sync(); rc = to_ptr(__mem_ld64(out_cpu + _GT_T_DATA), gc) }
+    _z = release(gc); _z = rcache_unpin(gb); _z = rcache_unpin(ga)
+    if rc != 0 { return 0 }; return 1
+}
+
+fn rcache_hits() -> i64 { return __mem_ld64(_rcsp() + 24) }
+fn rcache_misses() -> i64 { return __mem_ld64(_rcsp() + 32) }
+fn rcache_evictions() -> i64 { return __mem_ld64(_rcsp() + 40) }
+fn rcache_bytes_saved() -> i64 { return __mem_ld64(_rcsp() + 48) }
+fn rcache_used_bytes() -> i64 { return __mem_ld64(_rcsp() + 8) }

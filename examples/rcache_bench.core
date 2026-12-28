@@ -1,0 +1,122 @@
+//! STRATA GPU Tensor Residency Cache (4b) — Benchmark & Execution-Safety Verification
+//!
+//! Workload: repeated A x B0, A x B1, A x B2, A x B3 (e.g. multi-projection / shared weights).
+//! Compares:
+//!   1) Uncached host->GPU (`try_gpu_matmul_into`: re-uploads A & B every call)
+//!   2) Residency-cached (`rcache_matmul_into`: A & B stay resident in VRAM, pinned while in-flight)
+//! Also verifies LRU eviction under tight VRAM budget + execution-safety pinning (in-flight cannot be evicted).
+//!
+//! Run with:
+//!   ./strata run --vulkan examples/rcache_bench.core
+//!   ./strata run --cuda   examples/rcache_bench.core
+
+import std.time
+import std.tensor
+import std.tensor_gpu
+
+fn _abs_f(x: f64) -> f64 { if x < 0.0 { return 0.0 - x }; return x }
+
+fn verify_lru_and_pin() -> i64 {
+    t0 = tensor.from_f64_to_f32(tensor.rand_uniform_2d(64, 64, 1, 0.25))
+    t1 = tensor.from_f64_to_f32(tensor.rand_uniform_2d(64, 64, 2, 0.25))
+    t2 = tensor.from_f64_to_f32(tensor.rand_uniform_2d(64, 64, 3, 0.25))
+    # Budget = 2 tensors (32768 B): 3rd insert must evict LRU unpinned slot
+    _z = tensor_gpu.rcache_clear()
+    _z = tensor_gpu.rcache_set_budget(64 * 64 * 4 * 2)
+    g0 = tensor_gpu.rcache_get(t0)
+    g1 = tensor_gpu.rcache_get(t1)
+    assert(g0 > 0 and g1 > 0)
+    # Pin g0 (simulating in-flight GPU kernel reading g0): invalidate must fail, LRU must evict g1 instead!
+    assert(tensor_gpu.rcache_pin(g0) == 0)
+    assert(tensor_gpu.rcache_invalidate(t0) == -1)
+    ev_before = tensor_gpu.rcache_evictions()
+    g2 = tensor_gpu.rcache_get(t2)
+    assert(g2 > 0 and tensor_gpu.rcache_evictions() == ev_before + 1)
+    # g0 must STILL be a cache HIT because it was pinned!
+    h_before = tensor_gpu.rcache_hits()
+    assert(tensor_gpu.rcache_get(t0) == g0 and tensor_gpu.rcache_hits() == h_before + 1)
+    # Unpin g0 -> now invalidate succeeds cleanly
+    assert(tensor_gpu.rcache_unpin(g0) == 0)
+    assert(tensor_gpu.rcache_invalidate(t0) == 0)
+    _z = tensor_gpu.rcache_clear()
+    _z = tensor_gpu.rcache_set_budget(0)
+    print("PASS rcache LRU eviction + execution-safety pinning")
+    return 0
+}
+
+fn bench_rcache(n: i64, rounds: i64) -> i64 {
+    a  = tensor.from_f64_to_f32(tensor.rand_uniform_2d(n, n, 10, 0.25))
+    b0 = tensor.from_f64_to_f32(tensor.rand_uniform_2d(n, n, 20, 0.25))
+    b1 = tensor.from_f64_to_f32(tensor.rand_uniform_2d(n, n, 30, 0.25))
+    b2 = tensor.from_f64_to_f32(tensor.rand_uniform_2d(n, n, 40, 0.25))
+    b3 = tensor.from_f64_to_f32(tensor.rand_uniform_2d(n, n, 50, 0.25))
+    out_u = tensor.empty_f32_2d(n, n)
+    out_c = tensor.empty_f32_2d(n, n)
+
+    # Warmup
+    _z = tensor_gpu.try_gpu_matmul_into(out_u, a, b0, 0)
+    _z = tensor_gpu.rcache_clear()
+
+    # 1) Uncached: A x B0, A x B1, A x B2, A x B3 x rounds
+    t0 = time.monotonic_ns()
+    for r in 0..rounds {
+        _z = tensor_gpu.try_gpu_matmul_into(out_u, a, b0, 0)
+        _z = tensor_gpu.try_gpu_matmul_into(out_u, a, b1, 0)
+        _z = tensor_gpu.try_gpu_matmul_into(out_u, a, b2, 0)
+        _z = tensor_gpu.try_gpu_matmul_into(out_u, a, b3, 0)
+    }
+    uncached_us = (time.monotonic_ns() - t0) / 1000
+
+    # 2) Residency-cached: A uploaded once, B0..B3 uploaded once, then 100% VRAM hits!
+    h0 = tensor_gpu.rcache_hits()
+    m0 = tensor_gpu.rcache_misses()
+    s0 = tensor_gpu.rcache_bytes_saved()
+    t0 = time.monotonic_ns()
+    for r in 0..rounds {
+        assert(tensor_gpu.rcache_matmul_into(out_c, a, b0, 0) == 1)
+        assert(tensor_gpu.rcache_matmul_into(out_c, a, b1, 0) == 1)
+        assert(tensor_gpu.rcache_matmul_into(out_c, a, b2, 0) == 1)
+        assert(tensor_gpu.rcache_matmul_into(out_c, a, b3, 0) == 1)
+    }
+    cached_us = (time.monotonic_ns() - t0) / 1000
+
+    hits = tensor_gpu.rcache_hits() - h0
+    misses = tensor_gpu.rcache_misses() - m0
+    saved_mb = (tensor_gpu.rcache_bytes_saved() - s0) / (1024 * 1024)
+
+    # Verify numerical match on last output (A x B3)
+    max_err = 0.0
+    for i in 0..(n * n) {
+        d = _abs_f(tensor.get_f32(out_u, i) - tensor.get_f32(out_c, i))
+        if d > max_err { max_err = d }
+    }
+    assert(max_err < 1e-4)
+
+    sp = (uncached_us * 100) / cached_us
+    sp_d = sp % 100
+    print("=== rcache {n}x{n} ({rounds * 4} GEMMs: A x B0..B3) ===")
+    print("  Uncached GPU:  {uncached_us} us  ({uncached_us / (rounds * 4)} us/op)")
+    print("  Residency GPU: {cached_us} us  ({cached_us / (rounds * 4)} us/op)  [hits={hits}, misses={misses}, saved={saved_mb} MB]")
+    if sp_d < 10 {
+        print("  Speedup: {sp / 100}.0{sp_d}x  (max_err={max_err})")
+    } else {
+        print("  Speedup: {sp / 100}.{sp_d}x  (max_err={max_err})")
+    }
+    _z = tensor_gpu.rcache_clear()
+    return 0
+}
+
+assert(tensor.ctx_new(128 * 1024 * 1024) > 0)
+if tensor_gpu.init() != 1 {
+    print("SKIP rcache_bench: no GPU backend available")
+    tensor.ctx_destroy()
+    exit(0)
+}
+_z = verify_lru_and_pin()
+_z = bench_rcache(256, 4)
+_z = bench_rcache(512, 4)
+_z = bench_rcache(1024, 3)
+assert(tensor_gpu.shutdown() == 0)
+assert(tensor_gpu.mem_used() == 0)
+tensor.ctx_destroy()
+exit(0)
