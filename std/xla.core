@@ -5,9 +5,18 @@
 //! to, co `std.cuda` robi z PTX: buduje tekst w buforze, który driver (`suite/tpu_bench/tpu_run.py`)
 //! kompiluje przez PJRT (`backend_compile_and_load`) i uruchamia — na CPU, GPU albo TPU, ten sam kod.
 //!
+//! Każdy builder występuje w dwóch wariantach: `is16 = 0` → `f32`, `is16 = 1` → `bf16`.
+//! **Na TPU to jest właśnie ta optymalizacja:** MXU liczy wyłącznie bf16/int8, więc f32 to zawsze
+//! ścieżka emulowana. Dlatego:
+//!   - GEMM / GELU-GEMM / FFN w bf16 → natywny MXU,
+//!   - softmax / layernorm w bf16 → **I/O bf16 (2× mniej ruchu), ale redukcje i `exp` w f32**
+//!     (akumulacja 1024 elementów w bf16, przy 8-bitowej mantysie, nie ma sensu numerycznie;
+//!      tak samo robią kernele TPU).
+//!
 //! Składnia szablonów (patrz `_tmpl`):
 //!   `@` → `tensor<NxNxD>`   (macierz N×N typu D)
 //!   `#` → `tensor<NxD>`     (wektor N typu D — wyniki redukcji)
+//!   `?` → `tensor<D>`       (skalar typu D — init redukcji)
 //!   `$` → `N`               (liczba, np. w `dense<$>`)
 //!
 //! Każdy builder zwraca długość tekstu w buforze; wskaźnik to `text()`.
@@ -32,7 +41,7 @@ fn _i(p: i64, v: i64) -> i64 {
     return fmt.put_i64(text(), 32768, p, v)
 }
 
-/// Dopisuje szablon, rozwijając `@` (N×N×D), `#` (N×D) i `$` (samo N).
+/// Dopisuje szablon, rozwijając `@` (N×N×D), `#` (N×D), `?` (D) i `$` (samo N).
 @no_alloc
 fn _tmpl(p: i64, t: []u8, n: i64, d: []u8) -> i64 {
     dst = text()
@@ -50,6 +59,10 @@ fn _tmpl(p: i64, t: []u8, n: i64, d: []u8) -> i64 {
             p = _w(p, "tensor<")
             p = _i(p, n)
             p = _w(p, "x")
+            p = _w(p, d)
+            p = _w(p, ">")
+        } else if ch == 63 {
+            p = _w(p, "tensor<")
             p = _w(p, d)
             p = _w(p, ">")
         } else if ch == 36 {
@@ -71,140 +84,190 @@ fn _open(p: i64, name: []u8) -> i64 {
     return p
 }
 
-// ---------------------------------------------------------------- 1) GEMM f32
-/// `C = A @ B` (f32).
-fn gemm_f32(n: i64) -> i64 {
-    p = _open(0, "gemm_f32")
-    p = _tmpl(p, "%a: @, %b: @) -> @ {\n", n, "f32")
-    p = _tmpl(p, "    %0 = stablehlo.dot_general %a, %b, contracting_dims = [1] x [0] : (@, @) -> @\n", n, "f32")
-    p = _tmpl(p, "    return %0 : @\n  }\n}\n", n, "f32")
+// ---------------------------------------------------------------- 1) GEMM
+/// `C = A @ B` w `f32` (`is16 == 0`) albo `bf16` (natywny MXU).
+fn gemm(n: i64, name: []u8, is16: i64) -> i64 {
+    dt = "f32"
+    if is16 == 1 { dt = "bf16" }
+    p = _open(0, name)
+    p = _tmpl(p, "%a: @, %b: @) -> @ {\n", n, dt)
+    p = _tmpl(p, "    %0 = stablehlo.dot_general %a, %b, contracting_dims = [1] x [0] : (@, @) -> @\n", n, dt)
+    p = _tmpl(p, "    return %0 : @\n  }\n}\n", n, dt)
     return p
 }
 
-// ------------------------------------------------------- 2) GEMM bf16 (MXU)
-/// `A(bf16) @ B(bf16) -> bf16` — natywna ścieżka MXU na TPU (konwersja z f32 w grafie).
-fn gemm_bf16(n: i64) -> i64 {
-    p = _open(0, "gemm_bf16")
-    p = _tmpl(p, "%a: @, %b: @) -> ", n, "f32")
-    p = _tmpl(p, "@ {\n", n, "bf16")
-    p = _tmpl(p, "    %a16 = stablehlo.convert %a : (@) -> ", n, "f32")
-    p = _tmpl(p, "@\n", n, "bf16")
-    p = _tmpl(p, "    %b16 = stablehlo.convert %b : (@) -> ", n, "f32")
-    p = _tmpl(p, "@\n", n, "bf16")
-    p = _tmpl(p, "    %0 = stablehlo.dot_general %a16, %b16, contracting_dims = [1] x [0] : (@, @) -> @\n", n, "bf16")
-    p = _tmpl(p, "    return %0 : @\n  }\n}\n", n, "bf16")
-    return p
-}
-
-// ------------------------------------------------------------ 3) GELU(GEMM)
+// ------------------------------------------------------------ 2) GELU(GEMM)
 /// `gelu(A @ B)` — GELU w wersji tanh (`0.5x(1+tanh(√(2/π)(x+0.044715x³)))`).
-fn gelu_gemm_f32(n: i64) -> i64 {
-    p = _open(0, "gelu_gemm_f32")
-    p = _tmpl(p, "%a: @, %b: @) -> @ {\n", n, "f32")
-    p = _tmpl(p, "    %c1 = stablehlo.constant dense<4.471500e-02> : @\n", n, "f32")
-    p = _tmpl(p, "    %c2 = stablehlo.constant dense<7.978846e-01> : @\n", n, "f32")
-    p = _tmpl(p, "    %c3 = stablehlo.constant dense<5.000000e-01> : @\n", n, "f32")
-    p = _tmpl(p, "    %c4 = stablehlo.constant dense<1.000000e+00> : @\n", n, "f32")
-    p = _tmpl(p, "    %0 = stablehlo.dot_general %a, %b, contracting_dims = [1] x [0] : (@, @) -> @\n", n, "f32")
-    p = _tmpl(p, "    %1 = stablehlo.multiply %0, %0 : @\n", n, "f32")
-    p = _tmpl(p, "    %2 = stablehlo.multiply %1, %0 : @\n", n, "f32")
-    p = _tmpl(p, "    %3 = stablehlo.multiply %c1, %2 : @\n", n, "f32")
-    p = _tmpl(p, "    %4 = stablehlo.add %0, %3 : @\n", n, "f32")
-    p = _tmpl(p, "    %5 = stablehlo.multiply %c2, %4 : @\n", n, "f32")
-    p = _tmpl(p, "    %6 = stablehlo.tanh %5 : @\n", n, "f32")
-    p = _tmpl(p, "    %7 = stablehlo.add %c4, %6 : @\n", n, "f32")
-    p = _tmpl(p, "    %8 = stablehlo.multiply %c3, %0 : @\n", n, "f32")
-    p = _tmpl(p, "    %9 = stablehlo.multiply %8, %7 : @\n", n, "f32")
-    p = _tmpl(p, "    return %9 : @\n  }\n}\n", n, "f32")
+fn gelu_gemm(n: i64, name: []u8, is16: i64) -> i64 {
+    dt = "f32"
+    if is16 == 1 { dt = "bf16" }
+    p = _open(0, name)
+    p = _tmpl(p, "%a: @, %b: @) -> @ {\n", n, dt)
+    p = _tmpl(p, "    %c1 = stablehlo.constant dense<4.471500e-02> : @\n", n, dt)
+    p = _tmpl(p, "    %c2 = stablehlo.constant dense<7.978846e-01> : @\n", n, dt)
+    p = _tmpl(p, "    %c3 = stablehlo.constant dense<5.000000e-01> : @\n", n, dt)
+    p = _tmpl(p, "    %c4 = stablehlo.constant dense<1.000000e+00> : @\n", n, dt)
+    p = _tmpl(p, "    %0 = stablehlo.dot_general %a, %b, contracting_dims = [1] x [0] : (@, @) -> @\n", n, dt)
+    p = _tmpl(p, "    %1 = stablehlo.multiply %0, %0 : @\n", n, dt)
+    p = _tmpl(p, "    %2 = stablehlo.multiply %1, %0 : @\n", n, dt)
+    p = _tmpl(p, "    %3 = stablehlo.multiply %c1, %2 : @\n", n, dt)
+    p = _tmpl(p, "    %4 = stablehlo.add %0, %3 : @\n", n, dt)
+    p = _tmpl(p, "    %5 = stablehlo.multiply %c2, %4 : @\n", n, dt)
+    p = _tmpl(p, "    %6 = stablehlo.tanh %5 : @\n", n, dt)
+    p = _tmpl(p, "    %7 = stablehlo.add %c4, %6 : @\n", n, dt)
+    p = _tmpl(p, "    %8 = stablehlo.multiply %c3, %0 : @\n", n, dt)
+    p = _tmpl(p, "    %9 = stablehlo.multiply %8, %7 : @\n", n, dt)
+    p = _tmpl(p, "    return %9 : @\n  }\n}\n", n, dt)
     return p
 }
 
-// --------------------------------------------------------------- 4) softmax
-/// Softmax po wierszach: max → exp → sum → div (stabilny numerycznie, jak w `std.tensor_gpu`).
-fn softmax_f32(n: i64) -> i64 {
-    p = _open(0, "softmax_f32")
-    p = _tmpl(p, "%a: @) -> @ {\n", n, "f32")
-    p = _w(p, "    %ninf = stablehlo.constant dense<0xFF800000> : tensor<f32>\n")
-    p = _w(p, "    %zero = stablehlo.constant dense<0.000000e+00> : tensor<f32>\n")
-    p = _tmpl(p, "    %mx = stablehlo.reduce(%a init: %ninf) applies stablehlo.maximum across dimensions = [1] : (@, tensor<f32>) -> #\n", n, "f32")
+// --------------------------------------------------------------- 3) softmax
+/// Softmax po wierszach: max → exp → sum → div (stabilny numerycznie).
+/// `is16 == 1`: I/O bf16 (połowa ruchu), ale cała matematyka w f32.
+fn softmax(n: i64, name: []u8, is16: i64) -> i64 {
+    p = _open(0, name)
+    if is16 == 1 {
+        p = _tmpl(p, "%a: @) -> @ {\n", n, "bf16")
+        p = _w(p, "    %ninf = stablehlo.constant dense<0xFF800000> : tensor<f32>\n")
+        p = _w(p, "    %zero = stablehlo.constant dense<0.000000e+00> : tensor<f32>\n")
+        p = _tmpl(p, "    %x = stablehlo.convert %a : (@) -> ", n, "bf16")
+        p = _tmpl(p, "@\n", n, "f32")
+    } else {
+        p = _tmpl(p, "%a: @) -> @ {\n", n, "f32")
+        p = _w(p, "    %ninf = stablehlo.constant dense<0xFF800000> : tensor<f32>\n")
+        p = _w(p, "    %zero = stablehlo.constant dense<0.000000e+00> : tensor<f32>\n")
+        p = _tmpl(p, "    %x = stablehlo.convert %a : (@) -> ", n, "f32")
+        p = _tmpl(p, "@\n", n, "f32")
+    }
+    p = _tmpl(p, "    %mx = stablehlo.reduce(%x init: %ninf) applies stablehlo.maximum across dimensions = [1] : (@, ?) -> #\n", n, "f32")
     p = _tmpl(p, "    %mxb = stablehlo.broadcast_in_dim %mx, dims = [0] : (#) -> @\n", n, "f32")
-    p = _tmpl(p, "    %1 = stablehlo.subtract %a, %mxb : @\n", n, "f32")
+    p = _tmpl(p, "    %1 = stablehlo.subtract %x, %mxb : @\n", n, "f32")
     p = _tmpl(p, "    %2 = stablehlo.exponential %1 : @\n", n, "f32")
-    p = _tmpl(p, "    %sm = stablehlo.reduce(%2 init: %zero) applies stablehlo.add across dimensions = [1] : (@, tensor<f32>) -> #\n", n, "f32")
+    p = _tmpl(p, "    %sm = stablehlo.reduce(%2 init: %zero) applies stablehlo.add across dimensions = [1] : (@, ?) -> #\n", n, "f32")
     p = _tmpl(p, "    %smb = stablehlo.broadcast_in_dim %sm, dims = [0] : (#) -> @\n", n, "f32")
     p = _tmpl(p, "    %3 = stablehlo.divide %2, %smb : @\n", n, "f32")
-    p = _tmpl(p, "    return %3 : @\n  }\n}\n", n, "f32")
+    if is16 == 1 {
+        p = _tmpl(p, "    %out = stablehlo.convert %3 : (@) -> ", n, "f32")
+        p = _tmpl(p, "@\n", n, "bf16")
+        p = _tmpl(p, "    return %out : @\n  }\n}\n", n, "bf16")
+    } else {
+        p = _tmpl(p, "    return %3 : @\n  }\n}\n", n, "f32")
+    }
     return p
 }
 
-// -------------------------------------------------------------- 5) layernorm
+// -------------------------------------------------------------- 4) layernorm
 /// LayerNorm po wierszach (bez gamma/beta, jak `layernorm_into(..., gamma_beta == 0)` na GPU).
-fn layernorm_f32(n: i64) -> i64 {
-    p = _open(0, "layernorm_f32")
-    p = _tmpl(p, "%a: @) -> @ {\n", n, "f32")
+/// `is16 == 1`: I/O bf16, matematyka w f32 (jak w `softmax`).
+fn layernorm(n: i64, name: []u8, is16: i64) -> i64 {
+    p = _open(0, name)
+    if is16 == 1 {
+        p = _tmpl(p, "%a: @) -> @ {\n", n, "bf16")
+        p = _tmpl(p, "    %x = stablehlo.convert %a : (@) -> ", n, "bf16")
+    } else {
+        p = _tmpl(p, "%a: @) -> @ {\n", n, "f32")
+        p = _tmpl(p, "    %x = stablehlo.convert %a : (@) -> ", n, "f32")
+    }
+    p = _tmpl(p, "@\n", n, "f32")
     p = _w(p, "    %zero = stablehlo.constant dense<0.000000e+00> : tensor<f32>\n")
-    p = _tmpl(p, "    %eps = stablehlo.constant dense<1.000000e-05> : @\n", n, "f32")
     p = _tmpl(p, "    %cn = stablehlo.constant dense<$.000000> : @\n", n, "f32")
-    p = _tmpl(p, "    %mu = stablehlo.reduce(%a init: %zero) applies stablehlo.add across dimensions = [1] : (@, tensor<f32>) -> #\n", n, "f32")
+    p = _tmpl(p, "    %eps = stablehlo.constant dense<1.000000e-05> : @\n", n, "f32")
+    p = _tmpl(p, "    %mu = stablehlo.reduce(%x init: %zero) applies stablehlo.add across dimensions = [1] : (@, ?) -> #\n", n, "f32")
     p = _tmpl(p, "    %mub = stablehlo.broadcast_in_dim %mu, dims = [0] : (#) -> @\n", n, "f32")
     p = _tmpl(p, "    %cm = stablehlo.divide %mub, %cn : @\n", n, "f32")
-    p = _tmpl(p, "    %1 = stablehlo.subtract %a, %cm : @\n", n, "f32")
+    p = _tmpl(p, "    %1 = stablehlo.subtract %x, %cm : @\n", n, "f32")
     p = _tmpl(p, "    %2 = stablehlo.multiply %1, %1 : @\n", n, "f32")
-    p = _tmpl(p, "    %vr = stablehlo.reduce(%2 init: %zero) applies stablehlo.add across dimensions = [1] : (@, tensor<f32>) -> #\n", n, "f32")
+    p = _tmpl(p, "    %vr = stablehlo.reduce(%2 init: %zero) applies stablehlo.add across dimensions = [1] : (@, ?) -> #\n", n, "f32")
     p = _tmpl(p, "    %vrb = stablehlo.broadcast_in_dim %vr, dims = [0] : (#) -> @\n", n, "f32")
     p = _tmpl(p, "    %cmv = stablehlo.divide %vrb, %cn : @\n", n, "f32")
     p = _tmpl(p, "    %3 = stablehlo.add %cmv, %eps : @\n", n, "f32")
     p = _tmpl(p, "    %4 = stablehlo.rsqrt %3 : @\n", n, "f32")
     p = _tmpl(p, "    %5 = stablehlo.multiply %1, %4 : @\n", n, "f32")
-    p = _tmpl(p, "    return %5 : @\n  }\n}\n", n, "f32")
+    if is16 == 1 {
+        p = _tmpl(p, "    %out = stablehlo.convert %5 : (@) -> ", n, "f32")
+        p = _tmpl(p, "@\n", n, "bf16")
+        p = _tmpl(p, "    return %out : @\n  }\n}\n", n, "bf16")
+    } else {
+        p = _tmpl(p, "    return %5 : @\n  }\n}\n", n, "f32")
+    }
     return p
 }
 
-// ------------------------------------------------------------------- 6) FFN
+// ------------------------------------------------------------------- 5) FFN
 /// Cały blok FFN jak w benchmarku GPU: LN → GELU(W1·x) → W2·h → softmax.
-fn ffn_f32(n: i64) -> i64 {
-    p = _open(0, "ffn_f32")
-    p = _tmpl(p, "%a: @, %b: @, %w2: @) -> @ {\n", n, "f32")
+/// `is16 == 1`: bf16 na wejściu/wyjściu i w GELU (MXU), redukcje LN/softmax w f32.
+fn ffn(n: i64, name: []u8, is16: i64) -> i64 {
+    p = _open(0, name)
+    dt = "f32"
+    if is16 == 1 {
+        dt = "bf16"
+        p = _tmpl(p, "%a: @, %b: @, %w2: @) -> @ {\n", n, "bf16")
+        p = _tmpl(p, "    %a32 = stablehlo.convert %a : (@) -> ", n, "bf16")
+    } else {
+        p = _tmpl(p, "%a: @, %b: @, %w2: @) -> @ {\n", n, "f32")
+        p = _tmpl(p, "    %a32 = stablehlo.convert %a : (@) -> ", n, "f32")
+    }
+    p = _tmpl(p, "@\n", n, "f32")
     p = _w(p, "    %zero = stablehlo.constant dense<0.000000e+00> : tensor<f32>\n")
-    p = _tmpl(p, "    %eps = stablehlo.constant dense<1.000000e-05> : @\n", n, "f32")
-    p = _tmpl(p, "    %cn = stablehlo.constant dense<$.000000> : @\n", n, "f32")
-    p = _tmpl(p, "    %c1 = stablehlo.constant dense<4.471500e-02> : @\n", n, "f32")
-    p = _tmpl(p, "    %c2 = stablehlo.constant dense<7.978846e-01> : @\n", n, "f32")
-    p = _tmpl(p, "    %c3 = stablehlo.constant dense<5.000000e-01> : @\n", n, "f32")
-    p = _tmpl(p, "    %c4 = stablehlo.constant dense<1.000000e+00> : @\n", n, "f32")
     p = _w(p, "    %ninf = stablehlo.constant dense<0xFF800000> : tensor<f32>\n")
-    # --- LayerNorm
-    p = _tmpl(p, "    %mu = stablehlo.reduce(%a init: %zero) applies stablehlo.add across dimensions = [1] : (@, tensor<f32>) -> #\n", n, "f32")
+    p = _tmpl(p, "    %cn = stablehlo.constant dense<$.000000> : @\n", n, "f32")
+    p = _tmpl(p, "    %eps = stablehlo.constant dense<1.000000e-05> : @\n", n, "f32")
+    p = _tmpl(p, "    %c1 = stablehlo.constant dense<4.471500e-02> : @\n", n, dt)
+    p = _tmpl(p, "    %c2 = stablehlo.constant dense<7.978846e-01> : @\n", n, dt)
+    p = _tmpl(p, "    %c3 = stablehlo.constant dense<5.000000e-01> : @\n", n, dt)
+    p = _tmpl(p, "    %c4 = stablehlo.constant dense<1.000000e+00> : @\n", n, dt)
+    # --- LayerNorm (f32)
+    p = _tmpl(p, "    %mu = stablehlo.reduce(%a32 init: %zero) applies stablehlo.add across dimensions = [1] : (@, ?) -> #\n", n, "f32")
     p = _tmpl(p, "    %mub = stablehlo.broadcast_in_dim %mu, dims = [0] : (#) -> @\n", n, "f32")
     p = _tmpl(p, "    %cm = stablehlo.divide %mub, %cn : @\n", n, "f32")
-    p = _tmpl(p, "    %1 = stablehlo.subtract %a, %cm : @\n", n, "f32")
+    p = _tmpl(p, "    %1 = stablehlo.subtract %a32, %cm : @\n", n, "f32")
     p = _tmpl(p, "    %2 = stablehlo.multiply %1, %1 : @\n", n, "f32")
-    p = _tmpl(p, "    %vr = stablehlo.reduce(%2 init: %zero) applies stablehlo.add across dimensions = [1] : (@, tensor<f32>) -> #\n", n, "f32")
+    p = _tmpl(p, "    %vr = stablehlo.reduce(%2 init: %zero) applies stablehlo.add across dimensions = [1] : (@, ?) -> #\n", n, "f32")
     p = _tmpl(p, "    %vrb = stablehlo.broadcast_in_dim %vr, dims = [0] : (#) -> @\n", n, "f32")
     p = _tmpl(p, "    %cmv = stablehlo.divide %vrb, %cn : @\n", n, "f32")
     p = _tmpl(p, "    %3 = stablehlo.add %cmv, %eps : @\n", n, "f32")
     p = _tmpl(p, "    %4 = stablehlo.rsqrt %3 : @\n", n, "f32")
-    p = _tmpl(p, "    %y = stablehlo.multiply %1, %4 : @\n", n, "f32")
-    # --- GELU(y @ b)
-    p = _tmpl(p, "    %g = stablehlo.dot_general %y, %b, contracting_dims = [1] x [0] : (@, @) -> @\n", n, "f32")
-    p = _tmpl(p, "    %t1 = stablehlo.multiply %g, %g : @\n", n, "f32")
-    p = _tmpl(p, "    %t2 = stablehlo.multiply %t1, %g : @\n", n, "f32")
-    p = _tmpl(p, "    %t3 = stablehlo.multiply %c1, %t2 : @\n", n, "f32")
-    p = _tmpl(p, "    %t4 = stablehlo.add %g, %t3 : @\n", n, "f32")
-    p = _tmpl(p, "    %t5 = stablehlo.multiply %c2, %t4 : @\n", n, "f32")
-    p = _tmpl(p, "    %t6 = stablehlo.tanh %t5 : @\n", n, "f32")
-    p = _tmpl(p, "    %t7 = stablehlo.add %c4, %t6 : @\n", n, "f32")
-    p = _tmpl(p, "    %t8 = stablehlo.multiply %c3, %g : @\n", n, "f32")
-    p = _tmpl(p, "    %hh = stablehlo.multiply %t8, %t7 : @\n", n, "f32")
-    # --- druga macierz i softmax
-    p = _tmpl(p, "    %c = stablehlo.dot_general %hh, %w2, contracting_dims = [1] x [0] : (@, @) -> @\n", n, "f32")
-    p = _tmpl(p, "    %mx = stablehlo.reduce(%c init: %ninf) applies stablehlo.maximum across dimensions = [1] : (@, tensor<f32>) -> #\n", n, "f32")
+    p = _tmpl(p, "    %5 = stablehlo.multiply %1, %4 : @\n", n, "f32")
+    if is16 == 1 {
+        p = _tmpl(p, "    %y = stablehlo.convert %5 : (@) -> ", n, "f32")
+        p = _tmpl(p, "@\n", n, "bf16")
+    } else {
+        p = _tmpl(p, "    %y = stablehlo.convert %5 : (@) -> ", n, "f32")
+        p = _tmpl(p, "@\n", n, "f32")
+    }
+    # --- GELU(y @ b) w typie dt
+    p = _tmpl(p, "    %g = stablehlo.dot_general %y, %b, contracting_dims = [1] x [0] : (@, @) -> @\n", n, dt)
+    p = _tmpl(p, "    %t1 = stablehlo.multiply %g, %g : @\n", n, dt)
+    p = _tmpl(p, "    %t2 = stablehlo.multiply %t1, %g : @\n", n, dt)
+    p = _tmpl(p, "    %t3 = stablehlo.multiply %c1, %t2 : @\n", n, dt)
+    p = _tmpl(p, "    %t4 = stablehlo.add %g, %t3 : @\n", n, dt)
+    p = _tmpl(p, "    %t5 = stablehlo.multiply %c2, %t4 : @\n", n, dt)
+    p = _tmpl(p, "    %t6 = stablehlo.tanh %t5 : @\n", n, dt)
+    p = _tmpl(p, "    %t7 = stablehlo.add %c4, %t6 : @\n", n, dt)
+    p = _tmpl(p, "    %t8 = stablehlo.multiply %c3, %g : @\n", n, dt)
+    p = _tmpl(p, "    %hh = stablehlo.multiply %t8, %t7 : @\n", n, dt)
+    # --- druga macierz (dt) i softmax (f32)
+    p = _tmpl(p, "    %c = stablehlo.dot_general %hh, %w2, contracting_dims = [1] x [0] : (@, @) -> @\n", n, dt)
+    if is16 == 1 {
+        p = _tmpl(p, "    %c32 = stablehlo.convert %c : (@) -> ", n, "bf16")
+        p = _tmpl(p, "@\n", n, "f32")
+    } else {
+        p = _tmpl(p, "    %c32 = stablehlo.convert %c : (@) -> ", n, "f32")
+        p = _tmpl(p, "@\n", n, "f32")
+    }
+    p = _tmpl(p, "    %mx = stablehlo.reduce(%c32 init: %ninf) applies stablehlo.maximum across dimensions = [1] : (@, ?) -> #\n", n, "f32")
     p = _tmpl(p, "    %mxb = stablehlo.broadcast_in_dim %mx, dims = [0] : (#) -> @\n", n, "f32")
-    p = _tmpl(p, "    %s1 = stablehlo.subtract %c, %mxb : @\n", n, "f32")
+    p = _tmpl(p, "    %s1 = stablehlo.subtract %c32, %mxb : @\n", n, "f32")
     p = _tmpl(p, "    %e = stablehlo.exponential %s1 : @\n", n, "f32")
-    p = _tmpl(p, "    %sm = stablehlo.reduce(%e init: %zero) applies stablehlo.add across dimensions = [1] : (@, tensor<f32>) -> #\n", n, "f32")
+    p = _tmpl(p, "    %sm = stablehlo.reduce(%e init: %zero) applies stablehlo.add across dimensions = [1] : (@, ?) -> #\n", n, "f32")
     p = _tmpl(p, "    %smb = stablehlo.broadcast_in_dim %sm, dims = [0] : (#) -> @\n", n, "f32")
-    p = _tmpl(p, "    %out = stablehlo.divide %e, %smb : @\n", n, "f32")
-    p = _tmpl(p, "    return %out : @\n  }\n}\n", n, "f32")
+    p = _tmpl(p, "    %out32 = stablehlo.divide %e, %smb : @\n", n, "f32")
+    if is16 == 1 {
+        p = _tmpl(p, "    %out = stablehlo.convert %out32 : (@) -> ", n, "f32")
+        p = _tmpl(p, "@\n", n, "bf16")
+        p = _tmpl(p, "    return %out : @\n  }\n}\n", n, "bf16")
+    } else {
+        p = _tmpl(p, "    return %out32 : @\n  }\n}\n", n, "f32")
+    }
     return p
 }

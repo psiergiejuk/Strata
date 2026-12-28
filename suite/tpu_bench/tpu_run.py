@@ -61,7 +61,10 @@ def parse_modules(text: str):
             if dim.isdigit():
                 n = int(dim)
                 break
-        out.append({"name": name, "n": n, "nargs": nargs, "text": body})
+        dt = "f32"
+        if name.endswith("_bf16"):
+            dt = "bf16"
+        out.append({"name": name, "n": n, "nargs": nargs, "dtype": dt, "text": body})
     return out
 
 
@@ -94,7 +97,17 @@ def time_executable(exe, args, iters, warmup=3):
     return (time.perf_counter() - t0) * 1e6 / iters, res
 
 
+def tobf(x):
+    """Zaokrąglenie do bf16 (jak `stablehlo.convert`), trzymane w f32."""
+    u = np.asarray(x, dtype=np.float32).view(np.uint32)
+    return ((u + 0x8000) & 0xFFFF0000).view(np.float32)
+
+
 def numpy_ref(name, n, args):
+    """Referencja numpy dla modułu; dla `_bf16` emuluje zaokrąglanie po KAŻDEJ operacji."""
+    is16 = name.endswith("_bf16")
+    base = name[:-5] if is16 else name[:-4]
+    R = tobf if is16 else (lambda x: x)
     a, b, w2 = (list(args) + [None, None, None])[:3]
 
     def ln(x):
@@ -107,26 +120,29 @@ def numpy_ref(name, n, args):
         return e / e.sum(axis=1, keepdims=True)
 
     def gelu(x):
-        return 0.5 * x * (1.0 + np.tanh(0.7978845608 * (x + 0.044715 * x ** 3)))
+        t1 = R(x * x)
+        t2 = R(t1 * x)
+        t3 = R(np.float32(4.471500e-02) * t2)
+        t4 = R(x + t3)
+        t5 = R(np.float32(7.978846e-01) * t4)
+        t6 = R(np.tanh(t5))
+        t7 = R(np.float32(1.0) + t6)
+        t8 = R(np.float32(0.5) * x)
+        return R(t8 * t7)
 
-    b32 = lambda t: t.astype(np.float32)
-    if name == "gemm_f32":
-        return a @ b, 1e-3
-    if name == "gemm_bf16":
-        # referencja: mnożenie po konwersji do bf16 (jak w grafie)
-        def tobf(x):
-            u = x.astype(np.float32).view(np.uint32)
-            r = ((u + 0x8000) & 0xFFFF0000).view(np.float32)
-            return r
-        return tobf(tobf(a) @ tobf(b)), None
-    if name == "gelu_gemm_f32":
-        return gelu(a @ b), 1e-3
-    if name == "softmax_f32":
-        return sm(a), 1e-5
-    if name == "layernorm_f32":
-        return ln(a), 1e-4
-    if name == "ffn_f32":
-        return sm(gelu(ln(a) @ b) @ w2), 1e-3
+    if base == "gemm":
+        return R(np.matmul(R(a), R(b))), (1e-2 if is16 else 1e-3)
+    if base == "gelu_gemm":
+        return gelu(R(np.matmul(R(a), R(b)))), (1e-2 if is16 else 1e-3)
+    if base == "softmax":
+        return R(sm(R(a))), (1e-2 if is16 else 1e-5)
+    if base == "layernorm":
+        return R(ln(R(a))), (1e-2 if is16 else 1e-4)
+    if base == "ffn":
+        y = R(ln(R(a)))
+        h = gelu(R(np.matmul(y, R(b))))
+        c = R(np.matmul(h, R(w2)))
+        return R(sm(c)), (1e-2 if is16 else 1e-3)
     raise SystemExit("nieznany moduł: " + name)
 
 
@@ -143,13 +159,25 @@ def jax_baseline(name, n, iters):
     def gelu(x):
         return 0.5 * x * (1.0 + jnp.tanh(0.7978845608 * (x + 0.044715 * x ** 3)))
 
+    B = jnp.bfloat16
+    F = jnp.float32
+
+    def ffn_bf16(a, b, w2):
+        y = ln(a.astype(F)).astype(B)
+        h = gelu(y @ b)
+        return jax.nn.softmax((h @ w2).astype(F), axis=1).astype(B)
+
     fns = {
         "gemm_f32": (lambda a, b: a @ b, 2),
-        "gemm_bf16": (lambda a, b: (a.astype(jnp.bfloat16) @ b.astype(jnp.bfloat16)), 2),
+        "gemm_bf16": (lambda a, b: a @ b, 2),
         "gelu_gemm_f32": (lambda a, b: gelu(a @ b), 2),
+        "gelu_gemm_bf16": (lambda a, b: gelu(a @ b), 2),
         "softmax_f32": (lambda a: jax.nn.softmax(a, axis=1), 1),
+        "softmax_bf16": (lambda a: jax.nn.softmax(a.astype(F), axis=1).astype(B), 1),
         "layernorm_f32": (lambda a: ln(a), 1),
+        "layernorm_bf16": (lambda a: ln(a.astype(F)).astype(B), 1),
         "ffn_f32": (lambda a, b, w2: jax.nn.softmax(gelu(ln(a) @ b) @ w2, axis=1), 3),
+        "ffn_bf16": (ffn_bf16, 3),
     }
     if name not in fns:
         return None
@@ -165,9 +193,10 @@ def main():
     ap.add_argument("--selftest", action="store_true", help="sprawdź wyniki względem numpy")
     ap.add_argument("--jax-baseline", dest="jax_baseline", action="store_true", default=True)
     ap.add_argument("--no-jax-baseline", dest="jax_baseline", action="store_false")
-    ap.add_argument("--sizes", default="512,1024")
+    ap.add_argument("--sizes", default="512,1024,2048")
     ap.add_argument("--iters-512", type=int, default=20)
     ap.add_argument("--iters-1024", type=int, default=10)
+    ap.add_argument("--iters-2048", type=int, default=5)
     ap.add_argument("--seed", type=int, default=11)
     ap.add_argument("--save-dir", default=None, help="zapisz wyemitowane moduły .mlir do katalogu")
     args = ap.parse_args()
@@ -206,21 +235,32 @@ def main():
     rng = np.random.default_rng(args.seed)
     data = {}
     for n in sizes:
-        data[n] = [rng.random((n, n), dtype=np.float32) * 0.5 for _ in range(3)]
+        sc = 0.5 / np.sqrt(float(n))
+        data[n] = [(rng.standard_normal((n, n)) * sc).astype(np.float32) for _ in range(3)]
+    import jax.numpy as _jnp
+
+    def inputs_for(n, m):
+        """Wejścia w typie modułu — konwersja poza pomiarem (jak `to_fp16` w benczu CUDA)."""
+        base = data[n][: m["nargs"]]
+        if m.get("dtype") == "bf16":
+            return [np.asarray(_jnp.asarray(x).astype(_jnp.bfloat16)) for x in base]
+        return base
 
     for m in mods:
         n, name = m["n"], m["name"]
         if n not in sizes:
             continue
-        iters = args.iters_512 if n <= 512 else args.iters_1024
-        ins = data[n][: m["nargs"]]
+        iters = args.iters_512 if n <= 512 else (args.iters_1024 if n <= 1024 else args.iters_2048)
+        ins = inputs_for(n, m)
         try:
             backend, exe = build_executable(m["text"])
         except Exception as e:
             print("STRATA_TPU_FAIL size=%d op=%s err=%s" % (n, name, str(e)[:200].replace("\n", " ")))
             continue
         us, res = time_executable(exe, ins, iters)
-        tflops = (2.0 * n ** 3) / (us * 1e-6) / 1e12 if name.startswith("gemm") or name in ("gelu_gemm_f32", "ffn_f32") else 0.0
+        base = name[:-5] if name.endswith("_bf16") else name[:-4]
+        is_gemm_like = base in ("gemm", "gelu_gemm", "ffn")
+        tflops = (2.0 * n ** 3) / (us * 1e-6) / 1e12 if is_gemm_like else 0.0
         extra = ""
         if args.selftest:
             ref, tol = numpy_ref(name, n, ins)
@@ -231,17 +271,17 @@ def main():
             ok = "OK" if (tol is None or err < tol * scale) else "ROZJAZD"
             extra = " check=%s maxerr=%.3e" % (ok, err)
         pct = ""
-        if peak and tflops:
+        if peak and tflops and m.get("dtype") == "bf16":
             pct = " pct_peak=%.1f" % (100.0 * tflops / peak)
-        print("STRATA_TPU_RESULT size=%d op=%s iters=%d us=%.1f tflops=%.3f%s%s" % (
-            n, name, iters, us, tflops, pct, extra))
+        print("STRATA_TPU_RESULT size=%d op=%s dtype=%s iters=%d us=%.1f tflops=%.3f%s%s" % (
+            n, name, m.get("dtype", "f32"), iters, us, tflops, pct, extra))
 
         if args.jax_baseline:
             got = jax_baseline(name, n, iters)
             if got:
                 fn, k = got
                 jit = jax.jit(fn)
-                dargs = [jnp.asarray(x) for x in data[n][:k]]
+                dargs = [jnp.asarray(x) for x in inputs_for(n, {"nargs": k, "dtype": m.get("dtype")})]
                 for _ in range(3):
                     jax.block_until_ready(jit(*dargs))
                 t0 = time.perf_counter()
@@ -249,10 +289,10 @@ def main():
                     r = jit(*dargs)
                 jax.block_until_ready(r)
                 jus = (time.perf_counter() - t0) * 1e6 / iters
-                jtf = (2.0 * n ** 3) / (jus * 1e-6) / 1e12 if (name.startswith("gemm") or name in ("gelu_gemm_f32", "ffn_f32")) else 0.0
-                jpct = (" pct_peak=%.1f" % (100.0 * jtf / peak)) if (peak and jtf) else ""
-                print("JAX_TPU_RESULT size=%d op=%s iters=%d us=%.1f tflops=%.3f%s" % (
-                    n, name, iters, jus, jtf, jpct))
+                jtf = (2.0 * n ** 3) / (jus * 1e-6) / 1e12 if is_gemm_like else 0.0
+                jpct = (" pct_peak=%.1f" % (100.0 * jtf / peak)) if (peak and jtf and m.get("dtype") == "bf16") else ""
+                print("JAX_TPU_RESULT size=%d op=%s dtype=%s iters=%d us=%.1f tflops=%.3f%s" % (
+                    n, name, m.get("dtype", "f32"), iters, jus, jtf, jpct))
 
     print("# koniec")
 

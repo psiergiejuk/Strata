@@ -5,18 +5,18 @@ Jedyny sposób, żeby „policzyć coś na TPU", to podać graf w **StableHLO** 
 kafelkowanie, scheduling i mapowanie na MXU. Ten katalog robi dokładnie to:
 
 ```
-std/xla.core                        emituje moduły StableHLO (tekst MLIR) — jak std/cuda.core emituje PTX
-suite/tpu_bench/strata_tpu_bench.core   driver: wypisuje moduły dla 512² i 1024² (separator @@@)
-suite/tpu_bench/tpu_run.py          kompiluje je przez PJRT (jax._src.compiler.backend_compile_and_load)
-                                    i mierzy — na CPU, GPU i TPU tym samym kodem
+std/xla.core                            emituje moduły StableHLO (tekst MLIR) — jak std/cuda.core emituje PTX
+suite/tpu_bench/strata_tpu_bench.core   driver: wypisuje moduły dla 512²/1024²/2048², f32 i bf16 (separator @@@)
+suite/tpu_bench/tpu_run.py              kompiluje je przez PJRT (jax._src.compiler.backend_compile_and_load)
+                                        i mierzy — na CPU, GPU i TPU tym samym kodem
 ```
 
 ## Uruchomienie
 
-**Na Kaggle (Accelerator: `TPU v5e-8`, wymaga weryfikacji tożsamości):**
+**Na Kaggle (Accelerator: `TPU v5e-8`, wymaga weryfikacji tożsamości, 20 h/tydz. — osobna pula niż GPU):**
 
 ```bash
-./build/strata run suite/tpu_bench/strata_tpu_bench.core > /tmp/modules.txt   # same moduły .mlir
+./build/strata run suite/tpu_bench/strata_tpu_bench.core > /tmp/modules.txt   # 30 modułów .mlir
 python3 suite/tpu_bench/tpu_run.py --modules /tmp/modules.txt --selftest
 ```
 
@@ -26,44 +26,62 @@ albo jednym strzałem (runner sam woła toolchain):
 python3 suite/tpu_bench/tpu_run.py --strata ./build/strata --selftest
 ```
 
-**Lokalnie bez akceleratora** (sensowne tylko jako test poprawności — dostaniesz backend `cpu`):
+Szybki przebieg na jednym rozmiarze (oszczędza czas sesji):
+
+```bash
+python3 suite/tpu_bench/tpu_run.py --strata ./build/strata --sizes 512,1024 --iters-512 20 --iters-1024 10
+```
+
+**Lokalnie bez akceleratora** (tylko test poprawności — backend `cpu`):
 
 ```bash
 python3 -m pip install -q "jax[cpu]"
 python3 suite/tpu_bench/tpu_run.py --strata ./build/strata --selftest --sizes 512 --iters-512 3
 ```
 
-## Co ten benchmark mierzy (a czego nie)
+## Jedenasta poprawka: bf16 to na TPU **optymalizacja**, nie kosmetyka
 
-Mierzy: **ile wyciąga XLA z grafu wyemitowanego przez STRATA** — czyli „górny pułap" tego, co da się
-osiągnąć na TPU bez pisania kerneli, plus kolumna `JAX_TPU_RESULT` z równoważnego programu w JAX
-(czyli uczciwy baseline „tej samej treści, innego frontendu").
+Każda operacja występuje w dwóch wariantach. To nie jest „ten sam benchmark w innym typie":
 
-Nie mierzy: wydajności naszego kodu. Na TPU **całą robotę robi XLA** — nie ma tam naszych kafelków,
-potoku, `ldmatrix`, ani niczego, co diagnozowaliśmy w `strata_mma_f16_f32`. Jeżeli `STRATA_TPU_RESULT`
-i `JAX_TPU_RESULT` wychodzą zbliżone, to jest to **poprawny wynik**, a nie błąd pomiaru.
-
-Liczby z T4 nie są porównywalne 1:1: tam mierzymy ręcznie pisane kernele CUDA na 65 TFLOP/s FP16 TC,
-tu graf XLA na ~197 TFLOP/s bf16/MXU (v5e, na chip). Porównywać można tylko **procent szczytu**.
-
-## Czego się spodziewać
-
-| wiersz | co robi TPU | uwaga |
+| wariant | co robi XLA | sens |
 |---|---|---|
-| `gemm_bf16` | natywna ścieżka MXU | tu TPU jest najmocniejsze; oczekuj dziesiątek % szczytu |
-| `gemm_f32` | **brak f32 na MXU** — XLA emuluje (bf16×3 / VPU) | wynik będzie *gorszy niż bf16*, i to jest sprzęt, nie nasz błąd |
-| `softmax`, `layernorm` | VPU + redukcje po wierszach | wąskie gardło pasma, nie mocy — jak na GPU, ale inne proporcje |
-| `ffn_f32` | LN → GEMM → GELU → GEMM → softmax | dominują dwa GEMM-y; `tanh` jest drogi na VPU |
+| `*_f32` | f32 **nie ma ścieżki MXU** na v5e (MXU = bf16/int8) → emulacja (bf16×3) albo VPU | punkt odniesienia „jak wygląda naiwny port" |
+| `gemm_bf16`, `gelu_gemm_bf16` | natywny MXU, akumulacja f32 wewnątrz | pełna prędkość TPU |
+| `softmax_bf16`, `layernorm_bf16` | **I/O bf16 (2× mniej ruchu) + matematyka w f32** | redukcja 1024 elementów w bf16 (8-bitowa mantysa) nie ma sensu numerycznie; tak samo robią kernele TPU |
+| `ffn_bf16` | LN/softmax w f32, oba GEMM-y i GELU w bf16 | hybryda, którą realnie pisze się na TPU |
 
-Żeby zobaczyć MXU w pełnej formie, uruchom z `--sizes 2048` (zmień też `_bench_size` w
-`strata_tpu_bench.core`), gdzie macierze przestają się mieścić w L2 — tam kafelkowanie XLA zaczyna
-odgrywać rolę, której przy 512²/1024² jeszcze nie widać.
+Mieszanie typów jest celowe: **im więcej bf16, tym więcej MXU, ale nie kosztem redukcji**. Runner liczy
+`pct_peak` tylko dla wariantów bf16 (197 TFLOP/s/chip na v5e) — porównywanie f32 z peakiem bf16 myli.
 
-## Ograniczenia implementacji
+## Dane wejściowe (i dlaczego to ma znaczenie dla `--selftest`)
 
-- `jax._src.compiler.backend_compile_and_load` jest **prywatnym** API JAX-a (to ta sama ścieżka, której
-  używa `jax.jit`). Jeśli w przyszłej wersji JAX-a zniknie, runner wypisze `STRATA_TPU_FAIL` per moduł
-  i nadal policzy kolumnę `JAX_TPU_RESULT` (czyli porównanie przetrwa, straci tylko „moduły z STRATA").
-- Moduły są wyłącznie **jedno-urządzeniowe**. `TPU v5e-8` ma 8 chipów; skalowanie na wiele chipów
-  (`shard_map`, kolektywy, `psum`) to osobny temat i osobne pomiary.
-- Wszystkie kształty są **statyczne** (XLA nie lubi dynamicznych): 512 i 1024 są zaszyte w module.
+Wejścia są **centrowane i skalowane `σ = 0.5/√n`**, czyli jak realne wagi. Przy jednostajnych dodatnich
+macierzach logity drugiego GEMM w FFN rosną do ±10³, softmax staje się *one-hot* i w bf16 zmienia się
+**argmax** — wynikowy błąd ~0.19 nie jest wtedy błędem modułu, tylko uwarunkowaniem zadania. Dla gęstych
+GEMM rozkład danych nie wpływa na czas, więc pomiary zostają porównywalne, a testy numeryczne — sensowne.
+
+## Czego ten benchmark mierzy (a czego nie)
+
+Mierzy: **ile wyciąga XLA z grafu wyemitowanego przez STRATA** — czyli górny pułap tego, co da się osiągnąć
+na TPU bez pisania kerneli — plus kolumnę `JAX_TPU_RESULT` z równoważnego programu w JAX.
+
+Nie mierzy: wydajności naszego kodu. Na TPU **całą robotę robi XLA**: nie ma tam naszych kafelków, potoku
+ani `ldmatrix`. Jeżeli `STRATA_TPU_RESULT` i `JAX_TPU_RESULT` wyjdą blisko siebie — **to jest poprawny
+wynik eksperymentu, nie błąd pomiaru**. Między sprzętami porównuj tylko **procent szczytu**.
+
+## Czego nie ma (świadomie)
+
+- **Wiele chipów.** `TPU v5e-8` ma 8 chipów, ale nasze moduły są jedno-urządzeniowe. Skalowanie wymaga
+  partycjonowania SPMD — adnotacji `sdy.sharding` w module albo `in_shardings` po stronie JAX-a — czyli
+  innego projektu niż „wygeneruj tekst HLO". Kandydat na osobny krok (da się testować na CPU z
+  `XLA_FLAGS=--xla_force_host_platform_device_count=8`).
+- **Dynamicznych kształtów.** XLA wymaga statycznych; 512/1024/2048 są wypisane w driverze.
+- Stabilnego API: `jax._src.compiler.backend_compile_and_load` jest prywatne (to ta sama ścieżka, której
+  używa `jax.jit`). Jeśli zniknie, runner wypisze `STRATA_TPU_FAIL` per moduł i nadal policzy `JAX_TPU_RESULT`.
+
+## Stan weryfikacji
+
+Wszystkie 30 modułów (3 rozmiary × 10 operacji) kompiluje się i przechodzi `--selftest` na backendzie **CPU**
+(błędy w granicach zaokrągleń: f32 `1e-8…1e-7`, bf16 `1e-5…1e-2` przy wartościach rzędu 1). Brakuje
+wyłącznie przebiegu na samym TPU — ten sam plik `tpu_run.py` bez zmian, bo `backend_compile_and_load`
+przyjmuje moduł MLIR i wybiera backend z PJRT.

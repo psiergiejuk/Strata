@@ -1,10 +1,13 @@
-//! STRATA TPU benchmark — emituje moduły **StableHLO** dla 512² i 1024².
+//! STRATA TPU benchmark — emituje moduły **StableHLO** dla 512², 1024² i 2048² w f32 i bf16.
 //!
 //! Sam nie liczy nic na TPU: wypisuje tekst modułów (separator `@@@`), a `suite/tpu_bench/tpu_run.py`
 //! kompiluje je przez PJRT/XLA i mierzy. Ten sam podział jak przy CUDA (tam: PTX → `libcuda.so`).
 //!
 //!   ./build/strata run suite/tpu_bench/strata_tpu_bench.core > /tmp/modules.txt
-//!   python3 suite/tpu_bench/tpu_run.py --modules /tmp/modules.txt
+//!   python3 suite/tpu_bench/tpu_run.py --modules /tmp/modules.txt --selftest
+//!
+//! Warianty `_bf16` to nie „ta sama robota w innym typie": na TPU MXU liczy wyłącznie bf16/int8,
+//! więc f32 jest zawsze ścieżką emulowaną. `_bf16` = natywna ścieżka sprzętowa.
 
 import std.sys
 import std.xla
@@ -18,15 +21,20 @@ fn dump(len: i64) -> i64 {
 
 print("--- STRATA TPU/StableHLO modules ---")
 
-for s in 0..2 {
+for s in 0..3 {
     n = 512
     if s == 1 { n = 1024 }
-    _z = dump(xla.gemm_f32(n))
-    _z = dump(xla.gemm_bf16(n))
-    _z = dump(xla.gelu_gemm_f32(n))
-    _z = dump(xla.softmax_f32(n))
-    _z = dump(xla.layernorm_f32(n))
-    _z = dump(xla.ffn_f32(n))
+    if s == 2 { n = 2048 }
+    _z = dump(xla.gemm(n, "gemm_f32", 0))
+    _z = dump(xla.gemm(n, "gemm_bf16", 1))
+    _z = dump(xla.gelu_gemm(n, "gelu_gemm_f32", 0))
+    _z = dump(xla.gelu_gemm(n, "gelu_gemm_bf16", 1))
+    _z = dump(xla.softmax(n, "softmax_f32", 0))
+    _z = dump(xla.softmax(n, "softmax_bf16", 1))
+    _z = dump(xla.layernorm(n, "layernorm_f32", 0))
+    _z = dump(xla.layernorm(n, "layernorm_bf16", 1))
+    _z = dump(xla.ffn(n, "ffn_f32", 0))
+    _z = dump(xla.ffn(n, "ffn_bf16", 1))
 }
 
 print("--- end ---")

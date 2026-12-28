@@ -8,6 +8,21 @@
 
 ## Unreleased
 
+- **TPU backend (`std.xla`, StableHLO → XLA) + `suite/tpu_bench` (2026-12-20):** TPU has no public ISA and no
+  writable kernels, so "a TPU backend" can only be a **graph** backend. `std/xla.core` emits StableHLO text modules
+  for `512²`/`1024²`/`2048²` — every op as `*_f32` **and** `*_bf16` (10 modules per size), because on v5e the MXU
+  only executes bf16/int8 and `f32` is always an emulated path. Deliberate type split: `gemm`/`gelu_gemm`/`ffn` run
+  their GEMMs (and GELU) on the MXU in bf16, while `softmax`/`layernorm` keep **bf16 I/O (half the HBM traffic) but
+  f32 reductions and `exp`** — accumulating 1024 elements in an 8-bit mantissa is numerically pointless, and TPU
+  kernels do the same. `suite/tpu_bench/tpu_run.py` compiles those modules with XLA
+  (`jax._src.compiler.backend_compile_and_load` — the path `jax.jit` uses, so TPU/GPU/CPU all work) and benchmarks
+  them like the GPU runner (3 warmups, 20/10/5 iterations, one sync), self-checking every result against NumPy.
+  A parallel `JAX_TPU_RESULT` column gives the same program written directly in JAX, so the comparison stays honest:
+  on TPU XLA does all the scheduling, so both numbers should land close to each other and the meaningful figure is
+  **% of peak**. Benchmark inputs are centred and scaled `σ = 0.5/√n` (like real weights) — with uniform-positive
+  data the second FFN GEMM produced logits of ±10³, softmax degenerated to one-hot and in bf16 the argmax flipped,
+  i.e. a ~0.19 "mismatch" that was a property of the test data rather than of the module. Verified here: all 30
+  modules compile and pass `--selftest` on the CPU backend (f32 `1e-8…1e-9`, bf16 `1e-4…1e-2` on values of order 1).
 - **CUDA Tensor Core `strata_mma_f16_f32` — coalesced B operand (2026-12-20):** operand B was loaded with
   two `ld.global.b16` per MMA fragment pair, strided by `N*2` bytes, so every 2-byte load pulled its own
   32-byte sector — **16× read amplification** (32 KB fetched per 2 KB of tile; 570 MB instead of ~67 MB at
