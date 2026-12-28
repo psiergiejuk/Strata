@@ -94,6 +94,35 @@ fn _bench_size(n: i64, iters: i64) -> i64 {
     _z = tensor_gpu.batch_submit()
     us_fp16 = (time.monotonic_ns() - t0) / (iters * 1000)
 
+    # 7) Elementwise v4 add (N x N)
+    t0 = time.monotonic_ns()
+    _z = tensor_gpu.batch_begin()
+    for _i in 0..iters {
+        _z = tensor_gpu.add_into(gC, gA, gB)
+    }
+    _z = tensor_gpu.batch_submit()
+    us_ewise = (time.monotonic_ns() - t0) / (iters * 1000)
+
+    # 8) H2D upload (pinned async DMA on CUDA when available, else standard from_cpu)
+    nbytes = n * n * 4
+    us_up = 0
+    if cuda.available() == 1 {
+        pin = cuda.host_alloc_pinned(nbytes)
+        hb = cuda.buf_alloc(nbytes)
+        if pin != 0 and hb > 0 {
+            _z = cuda.buf_upload_async(hb, pin, nbytes)
+            _z = cuda.stream_sync()
+            t0 = time.monotonic_ns()
+            for _i in 0..iters {
+                _z = cuda.buf_upload_async(hb, pin, nbytes)
+            }
+            _z = cuda.stream_sync()
+            us_up = (time.monotonic_ns() - t0) / (iters * 1000)
+        }
+        if hb > 0 { _z = cuda.buf_free(hb) }
+        if pin != 0 { _z = cuda.host_free_pinned(pin) }
+    }
+
     # GFLOP/s for GEMM = 2*N^3 / (us * 1e-6) / 1e9 = 2*N^3 / (us * 1000)
     flops = 2 * n * n * n
     gflops_x10 = 0
@@ -105,7 +134,7 @@ fn _bench_size(n: i64, iters: i64) -> i64 {
     gf16_int = gf16_x10 / 10
     gf16_dec = gf16_x10 % 10
 
-    print("STRATA_GPU_RESULT size={n} gemm_us={us_gemm} fgelu_us={us_fgelu} softmax_us={us_sm} layernorm_us={us_ln} ffn_us={us_ffn} fp16_us={us_fp16} gemm_gflops={gf_int}.{gf_dec} fp16_gflops={gf16_int}.{gf16_dec}")
+    print("STRATA_GPU_RESULT size={n} gemm_us={us_gemm} fgelu_us={us_fgelu} softmax_us={us_sm} layernorm_us={us_ln} ffn_us={us_ffn} fp16_us={us_fp16} ewise_us={us_ewise} upload_us={us_up} gemm_gflops={gf_int}.{gf_dec} fp16_gflops={gf16_int}.{gf16_dec}")
 
     _z = tensor_gpu.release_fp16(gB16); _z = tensor_gpu.release_fp16(gA16)
     _z = tensor_gpu.release(gOut); _z = tensor_gpu.release(gY); _z = tensor_gpu.release(gH); _z = tensor_gpu.release(gC)

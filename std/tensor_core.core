@@ -213,19 +213,32 @@ fn _gemm_f32_exec(job: i64) -> i64 {
     mode = _rd(job, 72)
     r = r0
     loop r < r1 {
-        c = 0
-        loop c < n {
-            acc = 0.0
-            if mode != 0 { acc = _ld32(cp, r * n + c) }
-            p = 0
-            loop p < k {
-                av = _ld32(ap + r * ars + p * aks, 0)
-                bv = _ld32(bp, p * n + c)
-                acc = acc + av * bv
-                p = p + 1
+        crow = r * n
+        if mode == 0 {
+            c = 0
+            loop c < n {
+                _z = _st32(cp, crow + c, 0)
+                c = c + 1
             }
-            _z = _st32(cp, r * n + c, f64_bits(acc))
-            c = c + 1
+        }
+        arow = ap + r * ars
+        p = 0
+        loop p < k {
+            av = _ld32(arow + p * aks, 0)
+            brow = p * n
+            c = 0
+            loop c + 4 <= n {
+                _z = _st32(cp, crow + c, f64_bits(_ld32(cp, crow + c) + av * _ld32(bp, brow + c)))
+                _z = _st32(cp, crow + c + 1, f64_bits(_ld32(cp, crow + c + 1) + av * _ld32(bp, brow + c + 1)))
+                _z = _st32(cp, crow + c + 2, f64_bits(_ld32(cp, crow + c + 2) + av * _ld32(bp, brow + c + 2)))
+                _z = _st32(cp, crow + c + 3, f64_bits(_ld32(cp, crow + c + 3) + av * _ld32(bp, brow + c + 3)))
+                c = c + 4
+            }
+            loop c < n {
+                _z = _st32(cp, crow + c, f64_bits(_ld32(cp, crow + c) + av * _ld32(bp, brow + c)))
+                c = c + 1
+            }
+            p = p + 1
         }
         r = r + 1
     }
