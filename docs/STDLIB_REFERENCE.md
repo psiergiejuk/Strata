@@ -1,6 +1,6 @@
-# STRATA Standard Library Reference (69 Modules)
+# STRATA Standard Library Reference (70 Modules)
 
-Complete reference for all **69** `std.*` modules (`69/69` pass `strata core-level --check-imports` with zero `E6010` / `E6900`). Every module is opt-in and **tree-shaken to 0 bytes** when unused. Zero `extern "C"`, zero `malloc()`, zero `free()` (enforced by Golden Rule G4).
+Complete reference for all **70** `std.*` modules (`70/70` pass `strata core-level --check-imports` with zero `E6010` / `E6900`). Every module is opt-in and **tree-shaken to 0 bytes** when unused. Zero `extern "C"`, zero `malloc()`, zero `free()` (enforced by Golden Rule G4).
 
 Import syntax: `import std.<name>` — called via `<name>.<fn>(...)`.
 
@@ -16,7 +16,7 @@ Import syntax: `import std.<name>` — called via `<name>.<fn>(...)`.
 | **Concurrency & IPC** | `atomic`, `sync`, `channel`, `ipc` |
 | **Networking** | `net` (v2), `http` |
 | **Crypto, Integrity & Packages** | `crypto`, `sha256`, `spkg`, `uuid`, `rand`, `bits` |
-| **Graphics, Media, GUI & Compute** | `gfx`, `wayland`, `ui`, `text_input`, `image`, `png`, `audio`, `tensor`, `spirv`, `vulkan` |
+| **Graphics, Media, GUI & Compute** | `gfx`, `wayland`, `ui`, `text_input`, `image`, `png`, `audio`, `tensor`, `spirv`, `vulkan`, `cuda`, `xla` |
 | **2D Games, Math & Geometry** | `game`, `physics2d`, `particles`, `tween`, `vec`, `math` |
 | **Observability** | `log`, `dev` |
 | **Core 8 Blocks** | `blocks` |
@@ -149,7 +149,7 @@ why this note used to say otherwise.)*
 ### `std.env` (`43` L) — Zero-Syscall Process Environment (`envp`)
 - `envp_ptr() -> i64`, `get_raw(key: []u8) -> (i64, i64)`, `get(key: []u8) -> []u8`. Safe under `--protect` (`PR_SET_DUMPABLE=0`) and `--emit-seccomp` (reads kernel `envp` directly, no `/proc/self/environ`).
 
-### `std.file` (`205` L) — Slice-Path File Utilities
+### `std.file` (`287` L) — Slice-Path File Utilities
 - `exists(p: []u8) -> i64`, `is_dir(p: []u8) -> i64`, `is_reg(p: []u8) -> i64`, `file_size(p: []u8) -> i64`, `stat_mtime(p: []u8) -> i64`, `mkdir_p(p: []u8, mode: i64) -> i64`, `unlink(p: []u8) -> i64`, `can_read(p: []u8) -> i64`, `write_text(p: []u8, data: []u8) -> i64`, `append_text(p: []u8, data: []u8) -> i64`, `write_exec(p: []u8, data: []u8) -> i64`, `copy_file(src_path: []u8, dst_path: []u8) -> i64`, `read_cstr(path_ptr: i64, dst: i64, cap: i64) -> i64`, `read_all(path: []u8, dst: i64, cap: i64) -> i64`.
 - `copy_fast(src: []u8, dst: []u8) -> i64` — `copy_file_range` in 1 MiB chunks, falling back to `copy_file` on `EOPNOTSUPP`/`ENOSYS`/`EXDEV`/`EINVAL`; data never enters user space on the fast path.
 
@@ -167,7 +167,7 @@ why this note used to say otherwise.)*
 - Cross-target: `pid() -> i64`, `run(cmd: []u8) -> i64`.
 - Linux: `ppid()`, `uid()`, `euid()`, `gid()`, `fork()`, `wait(pid: i64) -> i64`, `spawn_detached(cmd: []u8) -> i64`, `run_capture(cmd: []u8, dst: i64, cap: i64) -> i64`.
 
-### `std.time` (`25` L)
+### `std.time` (`54` L)
 - `unix() -> i64`, `monotonic_ns() -> i64`, `monotonic_ms() -> i64`, `sleep_ms(ms: i64) -> i64`.
 
 ### `std.datetime` (`189` L) — Pure UTC Calendar Conversion
@@ -277,7 +277,7 @@ Zero-libc networking with a **32-slot lock-free `atomic.cas` scratch pool** for 
 
 ### `std.vulkan` (`1,549` L) — Opt-In Vulkan Compute Runtime (`--vulkan`)
 
-### `std.cuda` (`913` L) — Opt-In NVIDIA CUDA Driver API Runtime (`--cuda`, PTX 7.0 / `sm_75` JIT)
+### `std.cuda` (`1,380` L) — Opt-In NVIDIA CUDA Driver API Runtime (`--cuda`, PTX 7.0 / `sm_75` JIT)
 - Direct in-process `libcuda.so.1` via `__dl_open`/`__dl_sym`/`__ccall_arr` (zero `nvcc`, zero CUDA Toolkit, zero `cuda.h` — runs out-of-the-box on Kaggle/Colab Tesla T4, P100, V100, L4, A100, H100).
 - Embedded PTX 6.5 compute kernels (`ewise_f32` 0..6, 16x16 tiled `matmul_f32` + ReLU/GELU epilogue, 64-thread WG-coalesced `rowop_f32` for `add_bias`/`softmax`/`softmax_causal`/`layernorm`/`transpose`/`relu_backward`/`sgd_step`), VRAM memory pool + pressure limits, and async `CUstream`/`CUevent` synchronization. Auto-detected first by `std.tensor_gpu.init()`.
 - `available()`, `device_type()`, `device_name(dst_ptr, max_len)`, `init()`, `ewise_f32(op, a_ptr, b_ptr, out_ptr, n, alpha)`, `add_f32`, `sub_f32`, `mul_f32`, `div_f32`, `relu_f32`, `scale_f32`, `gelu_f32`, `matmul_f32(a_ptr, b_ptr, out_ptr, m, n, k)`, `shutdown()`.

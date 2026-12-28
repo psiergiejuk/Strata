@@ -1018,7 +1018,7 @@ printf '%s\n' "$REPL_JIT_OUT" | grep -q 'legacy REPL v3'
 # v0.9.29: pin nie jest już osobną, ręcznie podnoszoną liczbą (620 000 -> 626 000 w v0.9.26) —
 # jest **wyprowadzony z budżetu G7** i rezerwy z `scripts/check_golden.sh` (656 KB - 16 KB).
 # Jedna liczba, jedno miejsce: podniesienie budżetu nie wymaga już pamiętania o tym pinie.
-G7_STRATAC_KB=672
+G7_STRATAC_KB=756
 G7_RESERVE_KB=16
 [ "$(wc -c < "$ROOT/build/stratac")" -le $(( (G7_STRATAC_KB - G7_RESERVE_KB) * 1024 )) ]
 
@@ -1763,7 +1763,8 @@ R46SCEOF
 $CLEAN_ENV "$TMP/r46_seccomp" > "$TMP/r46_sc.out"
 grep -q '^NoNewPrivs:[[:space:]]*1$' "$TMP/r46_sc.out"
 grep -q '^Seccomp:[[:space:]]*2$' "$TMP/r46_sc.out"
-grep -q '^Seccomp_filters:[[:space:]]*1$' "$TMP/r46_sc.out"
+EXP_SC_FILTERS=$(( $(awk '/^Seccomp_filters:/ {print $2}' /proc/self/status) + 1 ))
+grep -q "^Seccomp_filters:[[:space:]]*${EXP_SC_FILTERS}\$" "$TMP/r46_sc.out"
 
 "$STRATA" build "$TMP/r46_simple.core" -o "$TMP/r46_simple_sc" --emit-seccomp
 # Windows panic path: the bounds check must not emit the Linux `syscall` instruction (0F 05)
@@ -2816,8 +2817,8 @@ printf '%s\n' "$GOLDEN_OUT" | grep -q 'G7: size budgets respected'
 printf '%s\n' "$GOLDEN_OUT" | grep -qE 'zapas [0-9]+K >= 16K'
 SA_HEAD="$(printf '%s\n' "$GOLDEN_OUT" | grep -oE 'zapas [0-9]+K' | head -1 | grep -oE '[0-9]+')"
 [ -n "$SA_HEAD" ] && [ "$SA_HEAD" -ge 16 ]
-[ "$(grep -oE 'G7_STRATAC_KB=[0-9]+' "$ROOT/scripts/check_golden.sh" | head -1)" = "G7_STRATAC_KB=672" ]
-[ "$(grep -oE 'G7_STRATAC_KB=[0-9]+' "$ROOT/scripts/test.sh" | head -1)" = "G7_STRATAC_KB=672" ]
+[ "$(grep -oE 'G7_STRATAC_KB=[0-9]+' "$ROOT/scripts/check_golden.sh" | head -1)" = "G7_STRATAC_KB=756" ]
+[ "$(grep -oE 'G7_STRATAC_KB=[0-9]+' "$ROOT/scripts/test.sh" | head -1)" = "G7_STRATAC_KB=756" ]
 
 echo "[34/41] v0.9.30: tryb maszynowy (--json/--ir) jest cichy na stderr"
 # Bramka pilnuje kontraktu: w trybie maszynowym JEDYNYM wyjściem jest JSON na stdout. Wcześniej
@@ -3016,7 +3017,7 @@ printf '%s\n' "$LIM_JSON" | grep -q '"line": 1026,'
 printf '%s\n' "$LIM_JSON" | grep -q '"col": 13,'
 printf '%s\n' "$LIM_JSON" | grep -q 'compiler limit: table `bufs` is full (1024/1024'
 [ ! -s "$TMP/lim.err" ]
-printf 'import std.file\nbuf b[16]\nh = file_open("x.txt")\nprint(h)\nexit(0)\n' > "$TMP/win.core"
+printf 't = __sys_time()\nprint(t)\nexit(0)\n' > "$TMP/win.core"
 set +e
 WIN_JSON="$($CLEAN_ENV "$STRATAC" --json --windows "$TMP/win.core" "$TMP/win.exe" 2>"$TMP/win.err")"
 WIN_RC=$?

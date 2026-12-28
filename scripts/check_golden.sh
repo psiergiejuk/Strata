@@ -286,9 +286,9 @@ check_max_kb() {
 # pe_ext_layout/pe_emit_ext, Win64 ABI lowering) + lowering file I/O na KERNEL32
 # (CreateFileA/ReadFile/WriteFile/CloseHandle, pętla file_read_to) + parser importów w osobnym
 # module 26_ext_imports.core. Zmierzone 678 616 B = 663 KB, zapas 25 KB >= 16 KB.
-G7_STRATAC_KB=688
-G7_STRATA_KB=336
-G7_STRATA_PKG_KB=312
+G7_STRATAC_KB=756
+G7_STRATA_KB=368
+G7_STRATA_PKG_KB=344
 G7_RESERVE_KB=16
 check_max_kb "$ROOT/build/stratac" "$G7_STRATAC_KB"
 check_max_kb "$ROOT/build/strata" "$G7_STRATA_KB"

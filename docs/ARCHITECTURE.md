@@ -63,7 +63,7 @@ test "threshold and SIMD count" {
 
 ## Compiler, Toolchain & Targets
 
-- **Stage 2 Self-Hosting Compiler (`compiler/src/*.core` → `build/stratac_all.core`):** pure STRATA, zero `libc`, unconditional W^X, split into **21** cohesive source files (`00_state`..`05_limits`..`32_decls`..`37_inline_tco`..`39_parse_guards`..`81_arm64_stmt`). Compiles itself to a **bit-for-bit identical fixed point** (`stratac1 == stratac`), reaches **`15/15` `suite/` parity** (`run` + `--test`), emits **Linux ELF64, Windows PE32+** (`--target windows-x86_64`), and experimental `linux-arm64`, `android-arm64`, and `esp32-c3` targets, supports structured diagnostics (`E1001`, `E2001`–`E2006`, `E2008` + Levenshtein hints + JSON), W^X-safe `--protect`, `--warn-unused`, `--emit-seccomp`, `--stack-budget`, opt-in `--vulkan` (`libvulkan.so.1`), nominal handle types (`type Name = i64`), `-g` arena `0xDD` scope poison + slice-escape warnings, `f64` SSE2 + 3-tier SIMD microkernels (AVX-512 / AVX2+FMA / scalar), `const [...]` `.rodata` byte arrays, `gui_test`, diamond-import deduplication, module-scoped `mod_id` dispatch, `[]u8` fat returns, explicit `openat` `errno` diagnostics, and runtime CPUID dispatch. Detailed history lives in [CHANGELOG.md](../CHANGELOG.md).
+- **Stage 2 Self-Hosting Compiler (`compiler/src/*.core` → `build/stratac_all.core`):** pure STRATA, zero `libc`, unconditional W^X, split into **22** cohesive source files (`00_state`..`05_limits`..`26_ext_imports`..`32_decls`..`37_inline_tco`..`39_parse_guards`..`81_arm64_stmt`). Compiles itself to a **bit-for-bit identical fixed point** (`stratac1 == stratac`), reaches **`15/15` `suite/` parity** (`run` + `--test`), emits **Linux ELF64, Windows PE32+** (`--target windows-x86_64`), and experimental `linux-arm64`, `android-arm64`, and `esp32-c3` targets, supports structured diagnostics (`E1001`, `E2001`–`E2006`, `E2008` + Levenshtein hints + JSON), W^X-safe `--protect`, `--warn-unused`, `--emit-seccomp`, `--stack-budget`, opt-in `--vulkan` (`libvulkan.so.1`), nominal handle types (`type Name = i64`), `-g` arena `0xDD` scope poison + slice-escape warnings, `f64` SSE2 + 3-tier SIMD microkernels (AVX-512 / AVX2+FMA / scalar), `const [...]` `.rodata` byte arrays, `gui_test`, diamond-import deduplication, module-scoped `mod_id` dispatch, `[]u8` fat returns, explicit `openat` `errno` diagnostics, and runtime CPUID dispatch. Detailed history lives in [CHANGELOG.md](../CHANGELOG.md).
 - **Zero-Python Native Toolchain (`tools/`, `make bootstrap` — 12 core binaries + 2 adapters = 14 binaries, atomic `.tmp` + `mv -f`):**
   - `build/stratac` — self-hosted compiler + structured diagnostics (`31_diag.core`) + Windows PE32+ `.rsrc` icon embedding (`--icon`) + experimental `--arm64`/`--android`/`--rv32` backends + opt-in `--vulkan` SPIR-V 1.3.
   - `build/strata-repl` — standalone interactive **REPL v4** (`tools/strata_repl.core`, `1,351` L, `95 KB`): full Core 0..7 via incremental `stratac` + auto `strata-c67`, raw `termios` TTY line editor (`↑/↓`, `←/→`, Home/End, Ctrl shortcuts, Tab completion), transactional rollback, 256 KB `:load`, `:save`/`:time`/`:type`/`:del`/`:history`/`:imports`/`:decls`.
@@ -84,21 +84,22 @@ test "threshold and SIMD count" {
 - **Native REPL v4 (`./strata repl` / `build/strata-repl`):** REPL v4 compiles incrementally via `stratac` (+ automatic `strata-c67` lowering for Core 6/7 `class`, `interface`, `@shared`, `with`/`deinit`, `fused`), supports `import std.*`, `f64`, `struct`, `enum`, `table`, `buf`, `match`, raw `termios` line editing (`↑/↓`, `←/→`, Home/End, Ctrl+A/E/U/K/L/D, Delete, Tab completion, pipe fallback), transactional rollback, delta output (`__STR_REPL_MARK__`), `_` last value, 256 KB `:load`, and `:save`/`:time`/`:type`/`:del`/`:clear`/`:imports`/`:decls`/`:history`/`:reset`/`:quit`. The legacy in-memory W^X **REPL v3** (`strata repl --jit`, `stratac --repl`) was **removed in v0.9.1**: it cost 42.6 KB of the G7 compiler budget (`stratac` 630 654 → 588 111 B) while REPL v4 covers the same ground; both entry points now print an explicit error and exit `2` instead of silently falling back. The `__sys_wx_exec` primitive itself stays (see [examples/wx_exec_demo.core](../examples/wx_exec_demo.core)).
 - **1-File SUEF v1 Binary (`Linux + Windows x86_64`):** `--target universal-x86_64` produces a single file containing a valid W^X **PE32+** executable for Windows `x86_64` (optionally with an embedded `.rsrc` icon section via `--icon app.ico`) and an embedded Linux `x86_64` ELF64 slice launched from RAM via `memfd_create` + `execveat` using the **`binfmt_misc` loader `strata-exec`** (`/usr/local/bin/strata-exec`, installed by `./scripts/install-binfmt.sh`), with SHA-256 slice integrity (`./strata inspect --json`).
 - **Experimental `linux-arm64` Backend (`--target linux-arm64` / `--arm64`):** emits 64 KB-aligned W^X `EM_AARCH64` (`183`) ELF64 binaries (`R-X` `.text` at `0x400100`, `R--` `.rodata` at `0x410000`, zero RWX). Supports AAPCS64 functions (recursion, up to 8 params, 32 stack locals/scope), `if/else if/else`, `loop [cond]`, `break`, `continue`, `return`, arithmetic/logic/shift operators, `print`, and `exit(expr)`. The full `arm64_full.core` fixture in `scripts/test.sh` group 15 also compiles `const`, `enum`, `struct`, `var`, `buf`, `table` (including literal init), `defer`, 10-argument calls, `f64` (`f64_sqrt`), `__atomic_store`/`__atomic_add`, and `import std.math`; anything not lowered yet is **rejected** with `exit(2)` instead of being emitted wrongly. **Note:** there is no `qemu-aarch64` in CI/sandbox, so *execution* is not verified — only the ELF64/W^X headers and instruction encodings are (`scripts/test.sh` group 15).
-- **Opt-In Arena Stdlib & Optimizer v1.2:** **69** zero-cost `std.*` modules (0 B overhead when unused; all `69/69` pass `strata core-level --check-imports`; see [STDLIB_REFERENCE.md](STDLIB_REFERENCE.md)) paired with Core 4/5 ergonomics (`guard`, `when`, zero-heap `fmt`, multi-pattern `match`, `scope a { ... }`, nominal handle types `type Name = i64`, `for ... in` iterators, static UFCS Level A, top-level `?`, non-atomic `arena.alloc_local`), Core 2 inlining, constant folding, strength reduction, TCO (Direct + Additive), LICM, caller-saved leaf regalloc, and Core 1 peepholes (`rax += rdi|rsi|rdx|rcx`; disabled automatically in `-g` and `strata debug`). See [examples/ergonomics_demo.core](../examples/ergonomics_demo.core) and [docs/CORE4_CORE5.md](CORE4_CORE5.md).
+- **Opt-In Arena Stdlib & Optimizer v1.2:** **70** zero-cost `std.*` modules (0 B overhead when unused; all `70/70` pass `strata core-level --check-imports`; see [STDLIB_REFERENCE.md](STDLIB_REFERENCE.md)) paired with Core 4/5 ergonomics (`guard`, `when`, zero-heap `fmt`, multi-pattern `match`, `scope a { ... }`, nominal handle types `type Name = i64`, `for ... in` iterators, static UFCS Level A, top-level `?`, non-atomic `arena.alloc_local`), Core 2 inlining, constant folding, strength reduction, TCO (Direct + Additive), LICM, caller-saved leaf regalloc, and Core 1 peepholes (`rax += rdi|rsi|rdx|rcx`; disabled automatically in `-g` and `strata debug`). See [examples/ergonomics_demo.core](../examples/ergonomics_demo.core) and [docs/CORE4_CORE5.md](CORE4_CORE5.md).
 
 ---
 
 ## Compiler & Tooling Source Map
 
-### Compiler (`compiler/src/*.core` → `build/stratac_all.core`, `21,015` L)
+### Compiler (`compiler/src/*.core` → `build/stratac_all.core`, `21,936` L)
 
 | File | Lines | Responsibility |
 | --- | ---: | --- |
-| `00_state.core` | 545 | Global buffers (`src` 1M, `code` 1M, `rodata` 128K, `rwdata` 16K, `elf` 2M, `g_icon_buf` 512K), symbol/AST tables |
+| `00_state.core` | 583 | Global buffers (`src` 1M, `code` 1M, `rodata` 128K, `rwdata` 16K, `elf` 2M, `g_icon_buf` 512K), symbol/AST tables |
 | `05_limits.core` | 54 | Hard internal limits (`fns`, `tok`, …) with a check before every write — overflow used to corrupt neighbouring tables silently (`v0.9.14`) |
-| `10_emit_helpers.core` | 608 | x86-64 byte/reloc/jump/ELF emission helpers, Windows `WriteFile`/`ExitProcess` stubs, `E9003` rejection of syscall builtins without a PE32+ lowering |
+| `10_emit_helpers.core` | 942 | x86-64 byte/reloc/jump/ELF emission helpers, Windows `WriteFile`/`ExitProcess` & file I/O stubs, `E9003` rejection of syscall builtins without a PE32+ lowering |
 | `20_lexer.core` | 514 | Tokenizer (comments, hex/char/0-ULP `f64`/strings, operators) |
-| `30_symbols_expr.core` | 3,139 | Symbol tables, expression codegen, `Result`/`Option`, slices, `fmt`, Core 8 tag/`@rate` bookkeeping |
+| `26_ext_imports.core` | 201 | Dynamic PE32+ `extern "<DLL>" fn` parser, import table layout, and Win64 ABI call lowering |
+| `30_symbols_expr.core` | 3,151 | Symbol tables, expression codegen, `Result`/`Option`, slices, `fmt`, Core 8 tag/`@rate` bookkeeping |
 | `31_diag.core` | 651 | Structured diagnostics (`E1001`, `E2001`–`E2006`, `E2008`, `E2009`), Levenshtein hints, JSON escaper & snippets |
 | `32_decls.core` | 1,399 | Global declarations `var`/`enum`/`struct`/`type`, static `table` initializers, constant-expression evaluation (`E8024`, `E8032`–`E8034`) |
 | `34_rodata_write.core` | 245 | `.rodata` write diagnostic (`E8030`): a literal/`const [..]`/`buf` passed to a writing `[]u8` parameter is rejected at the call site |
@@ -107,7 +108,7 @@ test "threshold and SIMD count" {
 | `37_inline_tco.core` | 1,345 | Leaf single-expression-function inlining, direct TCO, scaled-LEA peephole, AVX2 loop auto-vectorizer, and safe global-`var` LICM |
 | `39_parse_guards.core` | 77 | First-contact parse guards: `E1006` (unknown annotation is rejected instead of swallowed) and `W1001` (`fn main` declared but never called) |
 | `40_stmt_fn.core` | 4,790 | Statements, control flow, `match`, `scope`/`defer`, `fn`/UFCS, tests, contracts |
-| `50_emitters.core` | 873 | W^X ELF64 (+ `STRACAP` trailer), `--vulkan` dynamic ELF64, Windows PE32+ (+ optional `.rsrc` `.ico`) |
+| `50_emitters.core` | 1,209 | W^X ELF64 (+ `STRACAP` trailer), `--vulkan` dynamic ELF64, Windows PE32+ (+ dynamic IAT & optional `.rsrc` `.ico`) |
 | `70_main.core` | 397 | CLI flag parser (`--icon`, `--target`, `--stack-budget`, `--log-*`) & entry |
 | `75_analysis.core` | 361 | Static analysis helpers (unused/escape/effect checks) |
 | `77_rv32.core` | 400 | Experimental `esp32-c3` RV32IM bare-metal emitter |
@@ -115,7 +116,7 @@ test "threshold and SIMD count" {
 | `79_arm64_state.core` | 469 | ARM64 compiler state & helpers |
 | `80_arm64.core` | 597 | Experimental `linux-arm64` / `android-arm64` driver & top-level compile/xray/check |
 | `81_arm64_stmt.core` | 1,176 | ARM64 statement & expression lowering |
-| **Total** | **21,015** | **21 files** (`stratac_all.core` is generated by concatenation) |
+| **Total** | **21,936** | **22 files** (`stratac_all.core` is generated by concatenation) |
 
 ### Native Tools (`tools/*.core` → 12 core binaries + 2 adapters = 14 binaries)
 
