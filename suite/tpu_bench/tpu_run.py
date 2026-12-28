@@ -20,6 +20,7 @@ Co robi:
      z równoważnego programu w JAX (czyli „kolumna PyTorch" dla TPU).
 """
 import argparse
+import os
 import subprocess
 import sys
 import time
@@ -185,6 +186,28 @@ def jax_baseline(name, n, iters):
     return fn, k
 
 
+def resolve_strata(exe: str, do_bootstrap: bool) -> str:
+    """Znajdź działający toolchain: `--strata` → `./bin/strata` (jest w repo) → `make bootstrap`."""
+    if os.path.isfile(exe) and os.access(exe, os.X_OK):
+        return exe
+    fallback = "./bin/strata"
+    if do_bootstrap:
+        print("# %s nie istnieje — wołam `make bootstrap` (to trwa kilka minut)" % exe, flush=True)
+        p = subprocess.run(["make", "bootstrap"], capture_output=True, text=True)
+        if p.returncode == 0 and os.path.isfile(exe) and os.access(exe, os.X_OK):
+            return exe
+        sys.exit("make bootstrap nie zbudował %s (rc=%d):\n%s\n%s"
+                 % (exe, p.returncode, p.stdout[-1200:], p.stderr[-1200:]))
+    if os.path.isfile(fallback) and os.access(fallback, os.X_OK):
+        print("# UWAGA: %s nie istnieje — używam toolchainu z repo: %s" % (exe, fallback), flush=True)
+        return fallback
+    sys.exit("brak toolchainu STRATA: %s nie istnieje, a ./bin/strata nie jest wykonywalny.\n"
+             "  Zbuduj go raz:              make bootstrap\n"
+             "  albo pozwól runnerowi:      --bootstrap\n"
+             "(`bin/stratac` i `bin/strata` są w repo, więc do samej emisji modułów bootstrap nie jest\n"
+             " potrzebny — bywa potrzebny do pełnego toolchainu i najświeższych poprawek.)" % exe)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--strata", default="./build/strata", help="ścieżka do toolchainu STRATA")
@@ -199,6 +222,8 @@ def main():
     ap.add_argument("--iters-2048", type=int, default=5)
     ap.add_argument("--seed", type=int, default=11)
     ap.add_argument("--save-dir", default=None, help="zapisz wyemitowane moduły .mlir do katalogu")
+    ap.add_argument("--bootstrap", action="store_true",
+                    help="jeśli brak toolchainu: woła `make bootstrap` (zamiast użyć bin/strata lub paść)")
     args = ap.parse_args()
 
     import jax
@@ -211,18 +236,30 @@ def main():
     print("# backend: %s | device: %s | urządzeń: %d | szczyt bf16/chip: %s" % (
         jax.default_backend(), kind, len(jax.devices()),
         ("%.0f TFLOP/s" % peak) if peak else "nieznany (brak w tabeli)"))
+    if jax.default_backend() != "tpu":
+        print("# UWAGA: backend to „%s”, nie TPU — to liczby XLA na %s, nie na MXU; kolumna pct_peak będzie pusta.\n"
+              "# Na Kaggle: Settings → Accelerator → TPU v5e-8 (osobna pula od GPU)."
+              % (jax.default_backend(), kind))
 
     if args.modules:
+        if not os.path.isfile(args.modules):
+            sys.exit("brak pliku z modułami: %s" % args.modules)
         text = open(args.modules, encoding="utf-8").read()
     else:
-        out = subprocess.run([args.strata, "run", args.gen], capture_output=True, text=True)
+        exe = resolve_strata(args.strata, args.bootstrap)
+        if not os.path.isfile(args.gen):
+            sys.exit("brak programu do emisji: %s (podaj inny przez --gen)" % args.gen)
+        out = subprocess.run([exe, "run", args.gen], capture_output=True, text=True)
         if out.returncode != 0:
-            sys.exit("STRATA padła: " + out.stderr[:500])
+            sys.exit("STRATA padła (`%s run %s`):\n%s" % (exe, args.gen, out.stderr[:800]))
         text = out.stdout
 
     mods = parse_modules(text)
+    if not mods:
+        sys.exit("nie wyemitowano żadnego modułu z %s — sprawdź, czy `%s run %s` wypisuje sekcje\n"
+                 "rozpoczynające się od `module @` (separator @@@), albo podaj gotowy plik przez --modules."
+                 % (args.gen, args.strata, args.gen))
     if args.save_dir:
-        import os
         os.makedirs(args.save_dir, exist_ok=True)
         for m in mods:
             path = os.path.join(args.save_dir, "%s_%d.mlir" % (m["name"], m["n"]))

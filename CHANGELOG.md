@@ -8,6 +8,15 @@
 
 ## Unreleased
 
+- **Fresh-clone trap: `build/strata` was required to measure anything (2026-12-20):** on a fresh Kaggle clone the
+  first run of both benchmarks printed `STRATA GPU —` in every row and `modułów: 0` in the TPU runner, because
+  `suite/gpu_bench/bench_vs_pytorch_llama.py` and `suite/tpu_bench/tpu_run.py` insisted on `build/strata` — but
+  `bin/strata` and `bin/stratac` ship in the repo and emit all 30 StableHLO modules fine (checked), so the whole
+  measurement was lost for nothing. The TPU runner now resolves the toolchain in order `--strata` → `bin/strata`
+  (repo) → `--bootstrap` → else a real error with both commands, errors out loudly on zero modules or a missing
+  `--modules` file instead of printing `koniec`, and states plainly when the backend is not TPU (`cpu`/`gpu`) so
+  those numbers are never mistaken for MXU results. The GPU comparison runner falls back to `bin/strata` the same
+  way, and a new `suite/tpu_bench/kaggle_run.sh` does toolchain + emission + measurement in one command.
 - **TPU backend (`std.xla`, StableHLO → XLA) + `suite/tpu_bench` (2026-12-20):** TPU has no public ISA and no
   writable kernels, so "a TPU backend" can only be a **graph** backend. `std/xla.core` emits StableHLO text modules
   for `512²`/`1024²`/`2048²` — every op as `*_f32` **and** `*_bf16` (10 modules per size), because on v5e the MXU

@@ -22,11 +22,26 @@ STRATA_BIN = os.path.join(ROOT, "build", "strata")
 BENCH_CORE = os.path.join(ROOT, "suite", "gpu_bench", "strata_gpu_bench.core")
 
 
+def strata_exe():
+    """`build/strata`, a jeśli go nie ma — toolchain z repo (`bin/strata`), żeby kolumna STRATA nie
+    wychodziła pusta tylko dlatego, że nikt nie zrobił `make bootstrap` na świeżym klonie."""
+    if os.path.exists(STRATA_BIN) and os.access(STRATA_BIN, os.X_OK):
+        return STRATA_BIN
+    fallback = os.path.join(ROOT, "bin", "strata")
+    if os.path.exists(fallback) and os.access(fallback, os.X_OK):
+        print(f"[STRATA] {STRATA_BIN} brak — używam toolchainu z repo: {fallback} "
+              f"(pełny toolchain: make bootstrap)", flush=True)
+        return fallback
+    print(f"ERROR: {STRATA_BIN} not found and {fallback} is not executable. Run 'make bootstrap' first.",
+          file=sys.stderr)
+    return None
+
+
 def run_strata():
-    if not os.path.exists(STRATA_BIN):
-        print(f"ERROR: {STRATA_BIN} not found. Run 'make bootstrap' first.", file=sys.stderr)
+    exe = strata_exe()
+    if not exe:
         return {}
-    cmd = [STRATA_BIN, "run", "--cuda", BENCH_CORE]
+    cmd = [exe, "run", "--cuda", BENCH_CORE]
     p = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
     print(p.stdout, end="")
     if p.returncode != 0:

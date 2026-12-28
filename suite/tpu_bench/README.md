@@ -32,12 +32,30 @@ Szybki przebieg na jednym rozmiarze (oszczędza czas sesji):
 python3 suite/tpu_bench/tpu_run.py --strata ./build/strata --sizes 512,1024 --iters-512 20 --iters-1024 10
 ```
 
+**`build/strata` nie istnieje?** Na świeżym klonie to normalne — i **nie trzeba `make bootstrap`, żeby
+wyemitować moduły**: `bin/strata` i `bin/stratac` są w repo. Runner znajduje toolchain sam (kolejność:
+`--strata` → `bin/strata` → `--bootstrap` → `make bootstrap`) i wypisuje, czego użył. Pusta kolumna
+„STRATA" w tabeli GPU i `modułów: 0` to prawie zawsze dokładnie ten przypadek.
+
+Jednym strzałem (toolchain + emisja + pomiar):
+
+```bash
+sh suite/tpu_bench/kaggle_run.sh --selftest                            # 512, 1024, 2048
+sh suite/tpu_bench/kaggle_run.sh --selftest --sizes 512,1024 --iters-512 20 --iters-1024 10
+```
+
 **Lokalnie bez akceleratora** (tylko test poprawności — backend `cpu`):
 
 ```bash
 python3 -m pip install -q "jax[cpu]"
 python3 suite/tpu_bench/tpu_run.py --strata ./build/strata --selftest --sizes 512 --iters-512 3
 ```
+
+## Co runner mówi o sprzęcie
+
+Pierwsze trzy linie wyjścia to `backend`, `device` i szczyt bf16. Jeśli backend to `cpu` albo `gpu`, runner
+wypisuje wprost, że **to nie są liczby z TPU** (i że `pct_peak` zostanie pusty) — na Kaggle zmień
+*Settings → Accelerator* na **TPU v5e-8**; pula TPU jest osobna od GPU, więc sesja z T4 nie policzy TPU.
 
 ## Jedenasta poprawka: bf16 to na TPU **optymalizacja**, nie kosmetyka
 
