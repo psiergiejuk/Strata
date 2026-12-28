@@ -1,0 +1,135 @@
+# =============================================================================
+# STRATA Hardware Orchestrator (SHO) Benchmark — CPU Preparation Cache + rcache
+# =============================================================================
+# Compares:
+#   1) Naive: CPU z-score normalize + fresh GPU upload + GEMM every iteration
+#   2) STRATA sho: CPU Preparation Cache (64B-aligned pinned RAM) + GPU Residency
+#                  Cache (rcache) across repeated A x B0..B3 inference/training steps
+# =============================================================================
+
+import std.sho
+import std.tensor_gpu
+import std.arena
+import std.math
+import std.time
+
+fn _abs_f(x: f64) -> f64 { if x < 0.0 { return 0.0 - x }; return x }
+
+fn _cpu_normalize_f32(dst: i64, src: i64, n: i64) -> i64 {
+    sum = 0.0
+    for i in 0..n { sum = sum + f64_from_bits(__f32_get_at(src, i)) }
+    inv_n = 1.0 / (n * 1.0)
+    mean = sum * inv_n
+    vsum = 0.0
+    for i in 0..n {
+        d = f64_from_bits(__f32_get_at(src, i)) - mean
+        vsum = vsum + d * d
+    }
+    inv_std = 1.0 / math.sqrt(vsum * inv_n + 0.00001)
+    for i in 0..n {
+        x = (f64_from_bits(__f32_get_at(src, i)) - mean) * inv_std
+        _z = __f32_set_at(dst, i, f64_bits(x))
+    }
+    return 0
+}
+
+fn bench_size(n: i64, iters: i64) -> i64 {
+    numel = n * n
+    nbytes = numel * 4
+    a = arena.new(nbytes * 8 + 65536)
+    assert(arena.is_valid(a) == 1)
+
+    pA = arena.alloc(a, nbytes)
+    pB0 = arena.alloc(a, nbytes)
+    pB1 = arena.alloc(a, nbytes)
+    pB2 = arena.alloc(a, nbytes)
+    pB3 = arena.alloc(a, nbytes)
+    pTmp = arena.alloc(a, nbytes)
+    pOutNaive = arena.alloc(a, nbytes)
+    pOutSho = arena.alloc(a, nbytes)
+
+    for i in 0..numel {
+        _z = __f32_set_at(pA, i, f64_bits(((i % 13) - 6) * 0.1))
+        _z = __f32_set_at(pB0, i, f64_bits(((i % 7) - 3) * 0.1))
+        _z = __f32_set_at(pB1, i, f64_bits(((i % 11) - 5) * 0.1))
+        _z = __f32_set_at(pB2, i, f64_bits(((i % 5) - 2) * 0.1))
+        _z = __f32_set_at(pB3, i, f64_bits(((i % 9) - 4) * 0.1))
+    }
+
+    # Warmup
+    _z = sho.matmul_prepared_into(pOutSho, pA, 1, sho.PREP_NORMALIZE, pB0, 1, sho.PREP_IDENTITY, n, n, n, 0.00001, 0.0, 0)
+    _z = sho.prep_clear()
+    _z = sho.prep_reset_stats()
+    _z = tensor_gpu.rcache_clear()
+
+    # 1) Naive: normalize A on CPU + upload A & Bk + GEMM + download every op
+    t0 = time.monotonic_ns()
+    for it in 0..iters {
+        k = it & 3
+        pB = pB0
+        if k == 1 { pB = pB1 }
+        if k == 2 { pB = pB2 }
+        if k == 3 { pB = pB3 }
+        _z = _cpu_normalize_f32(pTmp, pA, numel)
+        gA = tensor_gpu.from_ptr(pTmp, n, n)
+        gB = tensor_gpu.from_ptr(pB, n, n)
+        gC = tensor_gpu.empty(n, n)
+        _z = tensor_gpu.matmul_into(gC, gA, gB)
+        _z = tensor_gpu.sync()
+        _z = tensor_gpu.to_ptr(pOutNaive, gC)
+        _z = tensor_gpu.release(gC)
+        _z = tensor_gpu.release(gB)
+        _z = tensor_gpu.release(gA)
+    }
+    naive_us = (time.monotonic_ns() - t0) / 1000
+
+    # 2) STRATA sho: CPU Preparation Cache (pinned RAM) + GPU Residency Cache
+    t1 = time.monotonic_ns()
+    for it in 0..iters {
+        k = it & 3
+        pB = pB0
+        if k == 1 { pB = pB1 }
+        if k == 2 { pB = pB2 }
+        if k == 3 { pB = pB3 }
+        rc = sho.matmul_prepared_into(pOutSho, pA, 1, sho.PREP_NORMALIZE, pB, 1, sho.PREP_IDENTITY, n, n, n, 0.00001, 0.0, 0)
+        assert(rc == 1)
+    }
+    sho_us = (time.monotonic_ns() - t1) / 1000
+
+    max_err = 0.0
+    for i in 0..numel {
+        e = _abs_f(f64_from_bits(__f32_get_at(pOutNaive, i)) - f64_from_bits(__f32_get_at(pOutSho, i)))
+        if e > max_err { max_err = e }
+    }
+    sp100 = (naive_us * 100) / sho_us
+    sp_int = sp100 / 100
+    sp_frac = sp100 % 100
+    err_ok = 0
+    if max_err < 0.000001 { err_ok = 1 }
+    ph = sho.prep_hits()
+    pm = sho.prep_misses()
+    ps_mb = sho.prep_bytes_saved() / 1048576
+    print("=== sho PrepCache+rcache {n}x{n} ({iters} GEMMs: norm(A) x B0..B3) ===")
+    print("  Naive (CPU norm + upload/op): {naive_us} us  ({naive_us / iters} us/op)")
+    print("  STRATA sho (Prep+Residency):  {sho_us} us  ({sho_us / iters} us/op)  [prep_hits={ph}, misses={pm}, prep_saved={ps_mb} MB]")
+    if sp_frac < 10 {
+        print("  Speedup: {sp_int}.0{sp_frac}x  (max_err_zero={err_ok})")
+    } else {
+        print("  Speedup: {sp_int}.{sp_frac}x  (max_err_zero={err_ok})")
+    }
+
+    _z = sho.prep_clear()
+    _z = tensor_gpu.rcache_clear()
+    arena.destroy(a)
+    return 0
+}
+
+if tensor_gpu.init() == 0 {
+    print("No GPU backend available (run with --vulkan or --cuda).")
+    exit(0)
+}
+_z = bench_size(256, 16)
+_z = bench_size(512, 16)
+_z = bench_size(1024, 12)
+_z = tensor_gpu.shutdown()
+exit(0)

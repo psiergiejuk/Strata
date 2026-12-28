@@ -1,6 +1,6 @@
-# STRATA Standard Library Reference (70 Modules)
+# STRATA Standard Library Reference (71 Modules)
 
-Complete reference for all **70** `std.*` modules (`70/70` pass `strata core-level --check-imports` with zero `E6010` / `E6900`). Every module is opt-in and **tree-shaken to 0 bytes** when unused. Zero `extern "C"`, zero `malloc()`, zero `free()` (enforced by Golden Rule G4).
+Complete reference for all **71** `std.*` modules (`71/71` pass `strata core-level --check-imports` with zero `E6010` / `E6900`). Every module is opt-in and **tree-shaken to 0 bytes** when unused. Zero `extern "C"`, zero `malloc()`, zero `free()` (enforced by Golden Rule G4).
 
 Import syntax: `import std.<name>` — called via `<name>.<fn>(...)`.
 
@@ -277,7 +277,13 @@ Zero-libc networking with a **32-slot lock-free `atomic.cas` scratch pool** for 
 
 ### `std.vulkan` (`1,549` L) — Opt-In Vulkan Compute Runtime (`--vulkan`)
 
-### `std.cuda` (`1,549` L) — Opt-In NVIDIA CUDA Driver API Runtime (`--cuda`, PTX 7.0 / `sm_75` JIT)
+### `std.sho` (`405` L) — STRATA Hardware Orchestrator (CPU Preparation Cache + GPU Residency Coherence)
+- **Prep kinds:** `PREP_IDENTITY` (64B-aligned pinned copy), `PREP_NORMALIZE` (z-score), `PREP_SCALE_BIAS` (`x*p0+p1`), `PREP_TRANSPOSE` (16×16 L1-blocked), `PREP_PACK_FP16` (IEEE-754 f32→f16 bit-packing)
+- **Cache & safety:** `prep_set_budget`, `prep_get`, `prep_pin`, `prep_unpin`, `prep_is_cuda_pinned`, `prep_invalidate`, `prep_clear`, `prep_reset_stats`
+- **Unified GPU GEMM:** `matmul_prepared_into` (CPU Prep Cache + `std.tensor_gpu` Residency Cache with automatic RAM↔VRAM version invalidation)
+- **Telemetry:** `prep_hits`, `prep_misses`, `prep_evictions`, `prep_bytes_saved`, `prep_used_bytes`, `prep_reuses`
+
+### `std.cuda` (`1,548` L) — Opt-In NVIDIA CUDA Driver API Runtime (`--cuda`, PTX 7.0 / `sm_75` JIT)
 - Direct in-process `libcuda.so.1` via `__dl_open`/`__dl_sym`/`__ccall_arr` (zero `nvcc`, zero CUDA Toolkit, zero `cuda.h` — runs out-of-the-box on Kaggle/Colab Tesla T4, P100, V100, L4, A100, H100).
 - Embedded PTX 6.5 compute kernels (`ewise_f32` 0..6, 16x16 tiled `matmul_f32` + ReLU/GELU epilogue, 64-thread WG-coalesced `rowop_f32` for `add_bias`/`softmax`/`softmax_causal`/`layernorm`/`transpose`/`relu_backward`/`sgd_step`), VRAM memory pool + pressure limits, and async `CUstream`/`CUevent` synchronization. Auto-detected first by `std.tensor_gpu.init()`.
 - `available()`, `device_type()`, `device_name(dst_ptr, max_len)`, `init()`, `ewise_f32(op, a_ptr, b_ptr, out_ptr, n, alpha)`, `add_f32`, `sub_f32`, `mul_f32`, `div_f32`, `relu_f32`, `scale_f32`, `gelu_f32`, `matmul_f32(a_ptr, b_ptr, out_ptr, m, n, k)`, `shutdown()`.

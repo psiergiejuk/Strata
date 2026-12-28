@@ -1,0 +1,164 @@
+import std.sho
+import std.arena
+import std.tensor_gpu
+
+fn _abs_f(x: f64) -> f64 { if x < 0.0 { return 0.0 - x }; return x }
+
+test "sho CPU Preparation Cache: identity, scale_bias, normalize, transpose, fp16, versioning & LRU" {
+    _z = sho.prep_clear()
+    _z = sho.prep_reset_stats()
+    _z = sho.prep_set_budget(134217728)
+
+    a = arena.new(65536)
+    assert(arena.is_valid(a) == 1)
+
+    # 1) PREP_IDENTITY + cache hit + 64B cache-line alignment
+    p_id = arena.alloc(a, 64)
+    for i in 0..16 { _z = __f32_set_at(p_id, i, f64_bits((i + 1) * 1.0)) }
+    d0 = sho.prep_get(p_id, 4, 4, 1, sho.PREP_IDENTITY, 0.0, 0.0)
+    assert(d0 != 0)
+    assert((d0 & 63) == 0)
+    assert(sho.prep_misses() == 1)
+    assert(sho.prep_hits() == 0)
+    for i in 0..16 {
+        v = f64_from_bits(__f32_get_at(d0, i))
+        assert(_abs_f(v - (i + 1) * 1.0) < 0.0001)
+    }
+    # Second call with same version -> HIT, same pointer, 0 recompute
+    d0_hit = sho.prep_get(p_id, 4, 4, 1, sho.PREP_IDENTITY, 0.0, 0.0)
+    assert(d0_hit == d0)
+    assert(sho.prep_hits() == 1)
+    assert(sho.prep_bytes_saved() >= 64)
+
+    # 2) Version bump -> in-place reuse of the SAME buffer with updated values
+    _z = __f32_set_at(p_id, 0, f64_bits(99.0))
+    d0_v2 = sho.prep_get(p_id, 4, 4, 2, sho.PREP_IDENTITY, 0.0, 0.0)
+    assert(d0_v2 == d0)
+    assert(sho.prep_reuses() == 1)
+    assert(_abs_f(f64_from_bits(__f32_get_at(d0_v2, 0)) - 99.0) < 0.0001)
+
+    # 3) PREP_SCALE_BIAS (x * 2.5 - 1.0)
+    d_sb = sho.prep_get(p_id, 4, 4, 2, sho.PREP_SCALE_BIAS, 2.5, -1.0)
+    assert(d_sb != 0)
+    assert(d_sb != d0)
+    assert(_abs_f(f64_from_bits(__f32_get_at(d_sb, 0)) - (99.0 * 2.5 - 1.0)) < 0.001)
+    assert(_abs_f(f64_from_bits(__f32_get_at(d_sb, 1)) - (2.0 * 2.5 - 1.0)) < 0.001)
+
+    # 4) PREP_NORMALIZE (z-score: mean ~ 0, std ~ 1)
+    p_nm = arena.alloc(a, 64)
+    for i in 0..8 { _z = __f32_set_at(p_nm, i, f64_bits((i + 1) * 2.0)) }
+    d_nm = sho.prep_get(p_nm, 2, 4, 1, sho.PREP_NORMALIZE, 0.00001, 0.0)
+    assert(d_nm != 0)
+    sum = 0.0; sq = 0.0
+    for i in 0..8 {
+        v = f64_from_bits(__f32_get_at(d_nm, i))
+        sum = sum + v; sq = sq + v * v
+    }
+    assert(_abs_f(sum / 8.0) < 0.001)
+    assert(_abs_f(sq / 8.0 - 1.0) < 0.01)
+
+    # 5) PREP_TRANSPOSE (non-square 19 x 23 -> 23 x 19, 16x16 cache-blocked)
+    p_tr = arena.alloc(a, 19 * 23 * 4)
+    for r in 0..19 {
+        for c in 0..23 {
+            _z = __f32_set_at(p_tr, r * 23 + c, f64_bits((r * 100 + c) * 1.0))
+        }
+    }
+    d_tr = sho.prep_get(p_tr, 19, 23, 1, sho.PREP_TRANSPOSE, 0.0, 0.0)
+    assert(d_tr != 0)
+    for r in 0..19 {
+        for c in 0..23 {
+            v = f64_from_bits(__f32_get_at(d_tr, c * 19 + r))
+            assert(_abs_f(v - (r * 100 + c) * 1.0) < 0.001)
+        }
+    }
+
+    # 6) PREP_PACK_FP16 (exact IEEE-754 half-precision bit patterns)
+    p_fp = arena.alloc(a, 32)
+    _z = __f32_set_at(p_fp, 0, f64_bits(0.0))
+    _z = __f32_set_at(p_fp, 1, f64_bits(1.0))
+    _z = __f32_set_at(p_fp, 2, f64_bits(-2.0))
+    _z = __f32_set_at(p_fp, 3, f64_bits(0.5))
+    _z = __f32_set_at(p_fp, 4, f64_bits(3.5))
+    d_fp = sho.prep_get(p_fp, 1, 5, 1, sho.PREP_PACK_FP16, 0.0, 0.0)
+    assert(d_fp != 0)
+    w0 = __mem_ld32(d_fp) & 0xFFFFFFFF
+    w1 = __mem_ld32(d_fp + 4) & 0xFFFFFFFF
+    w2 = __mem_ld32(d_fp + 8) & 0xFFFF
+    assert((w0 & 0xFFFF) == 0x0000)
+    assert(((w0 >> 16) & 0xFFFF) == 0x3C00)
+    assert((w1 & 0xFFFF) == 0xC000)
+    assert(((w1 >> 16) & 0xFFFF) == 0x3800)
+    assert(w2 == 0x4300)
+
+    # 7) LRU eviction + execution-safety pinning
+    _z = sho.prep_clear()
+    _z = sho.prep_reset_stats()
+    _z = sho.prep_set_budget(8192)
+    p1 = arena.alloc(a, 256); p2 = arena.alloc(a, 256); p3 = arena.alloc(a, 256)
+    _z = __f32_set_at(p1, 0, f64_bits(1.0)); _z = __f32_set_at(p2, 0, f64_bits(2.0)); _z = __f32_set_at(p3, 0, f64_bits(3.0))
+    b1 = sho.prep_get(p1, 8, 8, 1, sho.PREP_IDENTITY, 0.0, 0.0)
+    _z = sho.prep_pin(b1)
+    b2 = sho.prep_get(p2, 8, 8, 1, sho.PREP_IDENTITY, 0.0, 0.0)
+    # Budget is 8192 (2 pages). Inserting p3 must evict unpinned b2, NOT pinned b1!
+    b3 = sho.prep_get(p3, 8, 8, 1, sho.PREP_IDENTITY, 0.0, 0.0)
+    assert(b3 != 0)
+    assert(sho.prep_evictions() == 1)
+    # b1 must still be a HIT!
+    assert(sho.prep_get(p1, 8, 8, 1, sho.PREP_IDENTITY, 0.0, 0.0) == b1)
+    assert(sho.prep_hits() == 1)
+    _z = sho.prep_unpin(b1)
+    _z = sho.prep_clear()
+    arena.destroy(a)
+    print("PASS sho CPU Preparation Cache (identity/scale_bias/normalize/transpose/fp16/versioning/LRU)")
+}
+
+test "sho unified CPU Prep Cache + GPU Residency Cache coherence" {
+    if tensor_gpu.init() == 0 {
+        print("SKIP sho GPU test (no GPU backend)")
+    } else {
+        _z = sho.prep_clear()
+        _z = sho.prep_reset_stats()
+        _z = tensor_gpu.rcache_clear()
+        _z = sho.prep_set_budget(134217728)
+
+        n = 32
+        a = arena.new(n * n * 4 * 6 + 4096)
+        pa = arena.alloc(a, n * n * 4)
+        pb = arena.alloc(a, n * n * 4)
+        pc1 = arena.alloc(a, n * n * 4)
+        pc2 = arena.alloc(a, n * n * 4)
+        for i in 0..(n * n) {
+            _z = __f32_set_at(pa, i, f64_bits(((i % 7) - 3) * 0.25))
+            _z = __f32_set_at(pb, i, f64_bits(((i % 5) - 2) * 0.25))
+        }
+
+        # First call: MISS in prep + MISS in rcache
+        rc1 = sho.matmul_prepared_into(pc1, pa, 1, sho.PREP_NORMALIZE, pb, 1, sho.PREP_IDENTITY, n, n, n, 0.00001, 0.0, 0)
+        assert(rc1 == 1)
+        # Second call with same versions: HIT in BOTH prep cache AND rcache, bit-identical output!
+        rc2 = sho.matmul_prepared_into(pc2, pa, 1, sho.PREP_NORMALIZE, pb, 1, sho.PREP_IDENTITY, n, n, n, 0.00001, 0.0, 0)
+        assert(rc2 == 1)
+        assert(sho.prep_hits() >= 2)
+        for i in 0..(n * n) {
+            assert(_abs_f(f64_from_bits(__f32_get_at(pc1, i)) - f64_from_bits(__f32_get_at(pc2, i))) < 0.00001)
+        }
+
+        # Mutate A and bump version 1 -> 2: MUST invalidate stale VRAM copy and produce new result!
+        for i in 0..(n * n) { _z = __f32_set_at(pa, i, f64_bits(((i % 11) - 5) * 0.5)) }
+        rc3 = sho.matmul_prepared_into(pc2, pa, 2, sho.PREP_NORMALIZE, pb, 1, sho.PREP_IDENTITY, n, n, n, 0.00001, 0.0, 0)
+        assert(rc3 == 1)
+        diff = 0.0
+        for i in 0..(n * n) {
+            d = _abs_f(f64_from_bits(__f32_get_at(pc1, i)) - f64_from_bits(__f32_get_at(pc2, i)))
+            if d > diff { diff = d }
+        }
+        assert(diff > 0.01)
+
+        _z = sho.prep_clear()
+        _z = tensor_gpu.rcache_clear()
+        arena.destroy(a)
+        _z = tensor_gpu.shutdown()
+        print("PASS sho unified CPU Prep Cache + GPU Residency Cache coherence")
+    }
+}

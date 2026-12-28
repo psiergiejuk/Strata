@@ -1,0 +1,405 @@
+# =============================================================================
+# std.sho — STRATA Hardware Orchestrator (CPU Preparation Cache + GPU Residency)
+# =============================================================================
+# Zero-GC, zero-libc host-side orchestration layer that eliminates redundant
+# CPU data preparation (normalization, affine scaling, cache-blocked transpose,
+# FP32->FP16 packing) and keeps prepared buffers in 64B-aligned pinned RAM
+# (cuMemAllocHost on CUDA, page-aligned mmap on CPU/Vulkan) with automatic
+# RAM<->VRAM version coherence against std.tensor_gpu's Residency Cache.
+# =============================================================================
+
+import std.sys
+import std.math
+import std.cuda
+import std.tensor_gpu
+
+const PREP_IDENTITY   = 0
+const PREP_NORMALIZE  = 1
+const PREP_SCALE_BIAS = 2
+const PREP_TRANSPOSE  = 3
+const PREP_PACK_FP16  = 4
+
+# 16 slots x 64 bytes (1 CPU cache line per slot, zero false sharing):
+#   +0: src_ptr (0 = free)     +8: numel              +16: version        +24: kind
+#  +32: dst_ptr               +40: cap_bytes          +48: lru_tick       +56: pin_count | (is_cuda_pinned << 32)
+buf _sho_slots[1024]
+# 8 x i64 stats:
+#   +0: budget_bytes  +8: used_bytes  +16: tick  +24: hits  +32: misses  +40: evictions  +48: bytes_saved  +56: reuses
+buf _sho_st[64]
+# Scratch TensorF32 descriptors (3 x 64B + 8B flag slot) matching std.tensor_gpu:
+#   +8=ndim, +16=numel, +24=data, +48=s0, +56=s1
+buf _sho_tdesc[256]
+
+fn _slp() -> i64 { s = _sho_slots[0..1024]; return sys.slice_ptr(s) }
+fn _stp() -> i64 { s = _sho_st[0..64]; return sys.slice_ptr(s) }
+fn _tdp() -> i64 { s = _sho_tdesc[0..256]; return sys.slice_ptr(s) }
+
+fn _alloc_host(nbytes: i64, out_cuda_flag_ptr: i64) -> i64 {
+    asz = (nbytes + 4095) & -4096
+    if asz <= 0 { asz = 4096 }
+    if cuda.available() == 1 {
+        p = cuda.host_alloc_pinned(asz)
+        if p != 0 {
+            _z = __mem_st64(out_cuda_flag_ptr, 1)
+            return p
+        }
+    }
+    _z = __mem_st64(out_cuda_flag_ptr, 0)
+    p = sys.mmap(0, asz, 3, 34, -1, 0)
+    if p < 0 or p == -1 { return 0 }
+    return p
+}
+
+fn _free_host(ptr: i64, cap: i64, is_cuda: i64) -> i64 {
+    if ptr == 0 or cap <= 0 { return 0 }
+    if is_cuda != 0 { return cuda.host_free_pinned(ptr) }
+    return sys.munmap(ptr, cap)
+}
+
+fn _rc_inval_ptr(ptr: i64) -> i64 {
+    if ptr == 0 or tensor_gpu.available() == 0 { return 0 }
+    td = _tdp()
+    _z = __mem_st64(td + 24, ptr)
+    return tensor_gpu.rcache_invalidate(td)
+}
+
+fn _f32_bits_to_f16(u: i64) -> i64 {
+    sign = (u >> 16) & 0x8000
+    exp = (u >> 23) & 0xFF
+    mant = u & 0x7FFFFF
+    if exp == 255 {
+        if mant != 0 { return sign | 0x7E00 }
+        return sign | 0x7C00
+    }
+    e = exp - 112
+    if e <= 0 { return sign }
+    if e >= 31 { return sign | 0x7C00 }
+    r = (mant + 0x1000) >> 13
+    if r >= 0x400 {
+        e = e + 1
+        r = 0
+        if e >= 31 { return sign | 0x7C00 }
+    }
+    return sign | (e << 10) | r
+}
+
+fn _prep_bytes_for(numel: i64, kind: i64) -> i64 {
+    if kind == PREP_PACK_FP16 { return ((numel * 2) + 63) & -64 }
+    return ((numel * 4) + 63) & -64
+}
+
+fn _run_prep(dst: i64, src: i64, rows: i64, cols: i64, kind: i64, p0: f64, p1: f64) -> i64 {
+    n = rows * cols
+    if kind == PREP_IDENTITY {
+        # Copy 8 bytes (2 x f32) at a time for sequential L1/RAM bandwidth
+        n8 = n / 2
+        for i in 0..n8 {
+            _z = __mem_st64(dst + i * 8, __mem_ld64(src + i * 8))
+        }
+        if (n & 1) != 0 {
+            _z = __f32_set_at(dst, n - 1, __f32_get_at(src, n - 1))
+        }
+        return 0
+    }
+    if kind == PREP_SCALE_BIAS {
+        for i in 0..n {
+            v = f64_from_bits(__f32_get_at(src, i))
+            _z = __f32_set_at(dst, i, f64_bits(v * p0 + p1))
+        }
+        return 0
+    }
+    if kind == PREP_NORMALIZE {
+        # Two-pass z-score normalization: (x - mean) / sqrt(var + eps), eps = p0 (default 1e-5)
+        eps = p0
+        if eps <= 0.0 { eps = 0.00001 }
+        sum = 0.0
+        for i in 0..n { sum = sum + f64_from_bits(__f32_get_at(src, i)) }
+        inv_n = 1.0 / (n * 1.0)
+        mean = sum * inv_n
+        vsum = 0.0
+        for i in 0..n {
+            d = f64_from_bits(__f32_get_at(src, i)) - mean
+            vsum = vsum + d * d
+        }
+        inv_std = 1.0 / math.sqrt(vsum * inv_n + eps)
+        for i in 0..n {
+            x = (f64_from_bits(__f32_get_at(src, i)) - mean) * inv_std
+            _z = __f32_set_at(dst, i, f64_bits(x))
+        }
+        return 0
+    }
+    if kind == PREP_TRANSPOSE {
+        # 16x16 L1 cache-blocked transpose: src[rows x cols] -> dst[cols x rows]
+        r0 = 0
+        loop r0 < rows {
+            rmax = r0 + 16; if rmax > rows { rmax = rows }
+            c0 = 0
+            loop c0 < cols {
+                cmax = c0 + 16; if cmax > cols { cmax = cols }
+                r = r0
+                loop r < rmax {
+                    c = c0
+                    loop c < cmax {
+                        _z = __f32_set_at(dst, c * rows + r, __f32_get_at(src, r * cols + c))
+                        c = c + 1
+                    }
+                    r = r + 1
+                }
+                c0 = c0 + 16
+            }
+            r0 = r0 + 16
+        }
+        return 0
+    }
+    if kind == PREP_PACK_FP16 {
+        # Pack pairs of f32 -> u32 (2 x fp16) into pinned buffer ready for Tensor Cores
+        pairs = n / 2
+        for i in 0..pairs {
+            b0 = __mem_ld32(src + i * 8) & 0xFFFFFFFF
+            b1 = __mem_ld32(src + i * 8 + 4) & 0xFFFFFFFF
+            h0 = _f32_bits_to_f16(b0)
+            h1 = _f32_bits_to_f16(b1)
+            _z = __mem_st32(dst + i * 4, h0 | (h1 << 16))
+        }
+        if (n & 1) != 0 {
+            b0 = __mem_ld32(src + (n - 1) * 4) & 0xFFFFFFFF
+            h0 = _f32_bits_to_f16(b0)
+            _z = __mem_st8(dst + (n - 1) * 2, h0 & 0xFF)
+            _z = __mem_st8(dst + (n - 1) * 2 + 1, (h0 >> 8) & 0xFF)
+        }
+        return 0
+    }
+    return -1
+}
+
+fn prep_set_budget(max_bytes: i64) -> i64 {
+    if max_bytes < 0 { return -1 }
+    _z = __mem_st64(_stp(), max_bytes)
+    return 0
+}
+
+fn _prep_evict_one() -> i64 {
+    sp = _slp(); st = _stp()
+    best = -1; best_tk = 9223372036854775807
+    for i in 0..16 {
+        off = i * 64
+        if __mem_ld64(sp + off) != 0 {
+            pf = __mem_ld64(sp + off + 56)
+            if (pf & 0xFFFFFFFF) == 0 {
+                tk = __mem_ld64(sp + off + 48)
+                if tk < best_tk { best_tk = tk; best = i }
+            }
+        }
+    }
+    if best < 0 { return 0 }
+    off = best * 64
+    dp = __mem_ld64(sp + off + 32)
+    cap = __mem_ld64(sp + off + 40)
+    is_cu = (__mem_ld64(sp + off + 56) >> 32) & 1
+    _z = _rc_inval_ptr(dp)
+    _z = _free_host(dp, cap, is_cu)
+    for j in 0..8 { _z = __mem_st64(sp + off + j * 8, 0) }
+    u = __mem_ld64(st + 8) - cap; if u < 0 { u = 0 }
+    _z = __mem_st64(st + 8, u)
+    _z = __mem_st64(st + 40, __mem_ld64(st + 40) + 1)
+    return 1
+}
+
+/// Returns a 64B-aligned (CUDA-pinned when available) prepared host buffer for `(src_ptr, numel, version, kind)`.
+/// HIT (same src_ptr, numel, kind, version) = 0 CPU prep work, 0 alloc.
+/// Stale version with matching capacity = in-place recompute (0 alloc, invalidates stale VRAM copy).
+fn prep_get(src_ptr: i64, rows: i64, cols: i64, version: i64, kind: i64, p0: f64, p1: f64) -> i64 {
+    if src_ptr == 0 or rows <= 0 or cols <= 0 { return 0 }
+    if kind < 0 or kind > 4 { return 0 }
+    n = rows * cols
+    nb = _prep_bytes_for(n, kind)
+    asz = (nb + 4095) & -4096
+    sp = _slp(); st = _stp()
+    tk = __mem_ld64(st + 16) + 1; _z = __mem_st64(st + 16, tk)
+
+    free_slot = -1
+    stale_slot = -1
+    for i in 0..16 {
+        off = i * 64
+        s0 = __mem_ld64(sp + off)
+        if s0 == src_ptr and __mem_ld64(sp + off + 8) == n and __mem_ld64(sp + off + 24) == kind {
+            if __mem_ld64(sp + off + 16) == version {
+                _z = __mem_st64(sp + off + 48, tk)
+                _z = __mem_st64(st + 24, __mem_ld64(st + 24) + 1)
+                _z = __mem_st64(st + 48, __mem_ld64(st + 48) + nb)
+                return __mem_ld64(sp + off + 32)
+            }
+            stale_slot = i
+        }
+        if s0 == 0 and free_slot < 0 { free_slot = i }
+    }
+
+    # Stale version on same (src_ptr, numel, kind): reuse existing pinned buffer in-place if unpinned!
+    if stale_slot >= 0 {
+        off = stale_slot * 64
+        pf = __mem_ld64(sp + off + 56)
+        if (pf & 0xFFFFFFFF) == 0 and __mem_ld64(sp + off + 40) >= asz {
+            dp = __mem_ld64(sp + off + 32)
+            _z = _rc_inval_ptr(dp)
+            _z = _run_prep(dp, src_ptr, rows, cols, kind, p0, p1)
+            _z = __mem_st64(sp + off + 16, version)
+            _z = __mem_st64(sp + off + 48, tk)
+            _z = __mem_st64(st + 32, __mem_ld64(st + 32) + 1)
+            _z = __mem_st64(st + 56, __mem_ld64(st + 56) + 1)
+            return dp
+        }
+    }
+
+    bud = __mem_ld64(st); if bud <= 0 { bud = 134217728 }
+    loop __mem_ld64(st + 8) + asz > bud {
+        if _prep_evict_one() == 0 { return 0 }
+    }
+    if free_slot < 0 {
+        if _prep_evict_one() == 0 { return 0 }
+        for i in 0..16 { if __mem_ld64(sp + i * 64) == 0 and free_slot < 0 { free_slot = i } }
+    }
+    if free_slot < 0 { return 0 }
+
+    flag_slot = _tdp() + 248
+    dp = _alloc_host(asz, flag_slot)
+    if dp == 0 { return 0 }
+    is_cu = __mem_ld64(flag_slot)
+    _z = _run_prep(dp, src_ptr, rows, cols, kind, p0, p1)
+
+    off = free_slot * 64
+    _z = __mem_st64(sp + off, src_ptr)
+    _z = __mem_st64(sp + off + 8, n)
+    _z = __mem_st64(sp + off + 16, version)
+    _z = __mem_st64(sp + off + 24, kind)
+    _z = __mem_st64(sp + off + 32, dp)
+    _z = __mem_st64(sp + off + 40, asz)
+    _z = __mem_st64(sp + off + 48, tk)
+    _z = __mem_st64(sp + off + 56, is_cu << 32)
+    _z = __mem_st64(st + 8, __mem_ld64(st + 8) + asz)
+    _z = __mem_st64(st + 32, __mem_ld64(st + 32) + 1)
+    return dp
+}
+
+fn prep_pin(dst_ptr: i64) -> i64 {
+    if dst_ptr == 0 { return -1 }
+    sp = _slp()
+    for i in 0..16 {
+        off = i * 64
+        if __mem_ld64(sp + off) != 0 and __mem_ld64(sp + off + 32) == dst_ptr {
+            pf = __mem_ld64(sp + off + 56)
+            _z = __mem_st64(sp + off + 56, pf + 1)
+            return 0
+        }
+    }
+    return -1
+}
+
+fn prep_unpin(dst_ptr: i64) -> i64 {
+    if dst_ptr == 0 { return -1 }
+    sp = _slp()
+    for i in 0..16 {
+        off = i * 64
+        if __mem_ld64(sp + off) != 0 and __mem_ld64(sp + off + 32) == dst_ptr {
+            pf = __mem_ld64(sp + off + 56)
+            cnt = pf & 0xFFFFFFFF
+            if cnt > 0 { _z = __mem_st64(sp + off + 56, pf - 1) }
+            return 0
+        }
+    }
+    return -1
+}
+
+fn prep_is_cuda_pinned(dst_ptr: i64) -> i64 {
+    if dst_ptr == 0 { return 0 }
+    sp = _slp()
+    for i in 0..16 {
+        off = i * 64
+        if __mem_ld64(sp + off) != 0 and __mem_ld64(sp + off + 32) == dst_ptr {
+            return (__mem_ld64(sp + off + 56) >> 32) & 1
+        }
+    }
+    return 0
+}
+
+fn prep_invalidate(src_ptr: i64) -> i64 {
+    if src_ptr == 0 { return 0 }
+    sp = _slp(); st = _stp(); removed = 0
+    for i in 0..16 {
+        off = i * 64
+        if __mem_ld64(sp + off) == src_ptr {
+            pf = __mem_ld64(sp + off + 56)
+            if (pf & 0xFFFFFFFF) == 0 {
+                dp = __mem_ld64(sp + off + 32)
+                cap = __mem_ld64(sp + off + 40)
+                is_cu = (pf >> 32) & 1
+                _z = _rc_inval_ptr(dp)
+                _z = _free_host(dp, cap, is_cu)
+                for j in 0..8 { _z = __mem_st64(sp + off + j * 8, 0) }
+                u = __mem_ld64(st + 8) - cap; if u < 0 { u = 0 }
+                _z = __mem_st64(st + 8, u)
+                removed = removed + 1
+            }
+        }
+    }
+    return removed
+}
+
+fn prep_clear() -> i64 {
+    sp = _slp(); st = _stp()
+    for i in 0..16 {
+        off = i * 64
+        if __mem_ld64(sp + off) != 0 {
+            pf = __mem_ld64(sp + off + 56)
+            if (pf & 0xFFFFFFFF) == 0 {
+                dp = __mem_ld64(sp + off + 32)
+                cap = __mem_ld64(sp + off + 40)
+                is_cu = (pf >> 32) & 1
+                _z = _rc_inval_ptr(dp)
+                _z = _free_host(dp, cap, is_cu)
+                for j in 0..8 { _z = __mem_st64(sp + off + j * 8, 0) }
+            }
+        }
+    }
+    _z = __mem_st64(st + 8, 0)
+    return 0
+}
+
+fn prep_reset_stats() -> i64 {
+    st = _stp()
+    _z = __mem_st64(st + 24, 0)
+    _z = __mem_st64(st + 32, 0)
+    _z = __mem_st64(st + 40, 0)
+    _z = __mem_st64(st + 48, 0)
+    _z = __mem_st64(st + 56, 0)
+    return 0
+}
+
+/// Unified CPU Preparation Cache + GPU Residency Cache GEMM:
+/// Prepares A & B in pinned RAM (HIT = 0 CPU work), then executes via `tensor_gpu.rcache_matmul_into`
+/// (VRAM HIT = 0 PCIe transfer) with full RAM<->VRAM version coherence.
+fn matmul_prepared_into(out_ptr: i64, a_ptr: i64, a_ver: i64, a_kind: i64, b_ptr: i64, b_ver: i64, b_kind: i64, m: i64, n: i64, k: i64, p0: f64, p1: f64, ep: i64) -> i64 {
+    if tensor_gpu.available() == 0 or out_ptr == 0 or a_ptr == 0 or b_ptr == 0 { return 0 }
+    if a_kind == PREP_PACK_FP16 or b_kind == PREP_PACK_FP16 { return 0 }
+    pa = prep_get(a_ptr, m, k, a_ver, a_kind, p0, p1)
+    if pa == 0 { return 0 }
+    _z = prep_pin(pa)
+    pb = prep_get(b_ptr, k, n, b_ver, b_kind, p0, p1)
+    if pb == 0 { _z = prep_unpin(pa); return 0 }
+    _z = prep_pin(pb)
+    # Build lightweight TensorF32 views (+8=ndim, +16=numel, +24=data, +48=s0, +56=s1) for rcache_matmul_into
+    td = _tdp()
+    _z = __mem_st64(td + 8, 2); _z = __mem_st64(td + 16, m * k); _z = __mem_st64(td + 24, pa); _z = __mem_st64(td + 48, m); _z = __mem_st64(td + 56, k)
+    _z = __mem_st64(td + 72, 2); _z = __mem_st64(td + 80, k * n); _z = __mem_st64(td + 88, pb); _z = __mem_st64(td + 112, k); _z = __mem_st64(td + 120, n)
+    _z = __mem_st64(td + 136, 2); _z = __mem_st64(td + 144, m * n); _z = __mem_st64(td + 152, out_ptr); _z = __mem_st64(td + 176, m); _z = __mem_st64(td + 184, n)
+    rc = tensor_gpu.rcache_matmul_into(td + 128, td + 0, td + 64, ep)
+    _z = prep_unpin(pb)
+    _z = prep_unpin(pa)
+    return rc
+}
+
+fn prep_hits() -> i64 { return __mem_ld64(_stp() + 24) }
+fn prep_misses() -> i64 { return __mem_ld64(_stp() + 32) }
+fn prep_evictions() -> i64 { return __mem_ld64(_stp() + 40) }
+fn prep_bytes_saved() -> i64 { return __mem_ld64(_stp() + 48) }
+fn prep_used_bytes() -> i64 { return __mem_ld64(_stp() + 8) }
+fn prep_reuses() -> i64 { return __mem_ld64(_stp() + 56) }
