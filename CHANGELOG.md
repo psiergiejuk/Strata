@@ -8,6 +8,19 @@
 
 ## Unreleased
 
+- **CUDA f32 GEMM: software pipelining in `strata_matmul_f32` (2026-12-20):** the 64×64 kernel did
+  `load → bar.sync → compute → bar.sync` per 16-deep K-tile, so every tile paid the full global-memory latency
+  twice; measured on a T4 that left it at `2 047 GFLOP/s` (25% of FP32 peak) while the *same* kernel needed only
+  122 GB/s of the 320 GB/s available — i.e. latency-bound, not bandwidth-bound. The kernel now prefetches the next
+  tile into **registers** (one `ld.global.v4.f32` for A, one for B — no `cp.async`, which sm_75 lacks) while
+  computing the current one from shared memory, uses a **double-buffered** `Sm[2×12 KB]`, and needs **one
+  `bar.sync` per tile** instead of two (the prefetch buffer is never the one being read). The tile also grew from
+  64×64/4×4-per-thread to **128×64/8×4** (same 256 threads), which halves the shared-memory traffic per FMA
+  (3 `ld.shared.v4` per 32 FMAs instead of 2 per 16) and halves the HBM traffic at `1024³` (a 128-row tile
+  amortises each block's A panel over twice the output rows: 128 MB → 64 MB); the host grid is now
+  `(m + 127) / 128`. Edge tiles, arbitrary K and the `B^T` (NT) case keep a bounds-checked generic path written
+  with the *same* index arithmetic. `ptxas -arch=sm_75`: 79 registers, 24 576 B shared, **0 spills**, 2 blocks/SM
+  (was 66 registers, 8 192 B, 3 blocks/SM — occupancy traded for half the traffic).
 - **Fresh-clone trap: `build/strata` was required to measure anything (2026-12-20):** on a fresh Kaggle clone the
   first run of both benchmarks printed `STRATA GPU —` in every row and `modułów: 0` in the TPU runner, because
   `suite/gpu_bench/bench_vs_pytorch_llama.py` and `suite/tpu_bench/tpu_run.py` insisted on `build/strata` — but
