@@ -24,9 +24,13 @@ fn _bench_size(n: i64, iters: i64) -> i64 {
     gA16 = tensor_gpu.to_fp16(gA)
     gB16 = tensor_gpu.to_fp16(gB)
 
-    # Warmup (JIT / shader cache / GPU clocks)
+    # Warmup (JIT / shader cache / GPU boost clocks P8->P0 on discrete GPUs like Tesla T4)
+    w_iters = 1
+    if tensor_gpu.is_software() == 0 { w_iters = 32 }
     _z = tensor_gpu.batch_begin()
-    _z = tensor_gpu.matmul_into(gC, gA, gB)
+    for _w in 0..w_iters {
+        _z = tensor_gpu.matmul_into(gC, gA, gB)
+    }
     _z = tensor_gpu.matmul_gelu_into(gH, gA, gB)
     _z = tensor_gpu.softmax_into(gY, gC)
     _z = tensor_gpu.layernorm_into(gY, gA, 0, 1e-5)
