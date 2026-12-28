@@ -1141,19 +1141,43 @@ fn layernorm_f32(x: i64, gamma: i64, beta: i64, eps: f64) -> i64 {
     rows = tensor_core._rd(x, T_OFF_S0)
     cols = tensor_core._rd(x, T_OFF_S1)
     out = empty_f32_2d(rows, cols)
+    dp = tensor_core._rd(out, T_OFF_DATA)
+    sp = tensor_core._rd(x, T_OFF_DATA)
     gp = 0
     bp = 0
     if gamma != 0 { gp = tensor_core._rd(gamma, T_OFF_DATA) }
     if beta != 0 { bp = tensor_core._rd(beta, T_OFF_DATA) }
+    eb = f64_bits(eps)
+    nth = tensor_core._ctx_get(24)
+    if nth > 16 { nth = 16 }
+    if nth >= 2 and rows >= 32 and rows * cols >= 65536 {
+        t_cnt = nth
+        if rows / 16 < t_cnt { t_cnt = rows / 16 }
+        if t_cnt >= 2 {
+            thp = tensor_core._th_ptr()
+            t = 0; loop t < t_cnt {
+                r0 = (t * rows) / t_cnt; r1 = ((t + 1) * rows) / t_cnt
+                jp = tensor_core._job_ptr(t)
+                tensor_core._wr(jp, 0, dp + r0 * cols * 4); tensor_core._wr(jp, 8, sp + r0 * cols * 4)
+                tensor_core._wr(jp, 16, gp); tensor_core._wr(jp, 24, bp)
+                tensor_core._wr(jp, 32, r1 - r0); tensor_core._wr(jp, 40, cols); tensor_core._wr(jp, 48, eb)
+                t = t + 1
+            }
+            t = 1; loop t < t_cnt { tensor_core._wr(thp, t * 8, thread_spawn(_layernorm_exec, tensor_core._job_ptr(t))); t = t + 1 }
+            _z = _layernorm_exec(tensor_core._job_ptr(0))
+            t = 1; loop t < t_cnt {
+                th = tensor_core._rd(thp, t * 8)
+                if th == 0 { _z = _layernorm_exec(tensor_core._job_ptr(t)) } else { _z = thread_join(th) }
+                t = t + 1
+            }
+            return out
+        }
+    }
     job_sl = _ln_job[0..56]
     job = sys.slice_ptr(job_sl)
-    tensor_core._wr(job, 0, tensor_core._rd(out, T_OFF_DATA))
-    tensor_core._wr(job, 8, tensor_core._rd(x, T_OFF_DATA))
-    tensor_core._wr(job, 16, gp)
-    tensor_core._wr(job, 24, bp)
-    tensor_core._wr(job, 32, rows)
-    tensor_core._wr(job, 40, cols)
-    tensor_core._wr(job, 48, f64_bits(eps))
+    tensor_core._wr(job, 0, dp); tensor_core._wr(job, 8, sp)
+    tensor_core._wr(job, 16, gp); tensor_core._wr(job, 24, bp)
+    tensor_core._wr(job, 32, rows); tensor_core._wr(job, 40, cols); tensor_core._wr(job, 48, eb)
     _layernorm_exec(job)
     return out
 }
