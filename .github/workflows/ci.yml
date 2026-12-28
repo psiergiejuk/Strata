@@ -72,6 +72,18 @@ jobs:
           EOF
           ./build/stratac --target windows-x86_64 dist/ci/win_tensor_smoke.core dist/ci/win_tensor_smoke.exe
 
+      - name: Dynamic PE32+ Import Table (`extern "<DLL>" fn`) — stage artifacts
+        run: |
+          ./build/stratac --target windows-x86_64 tests/win/ext_imports.core dist/ci/ext_imports.exe
+          ./build/stratac --target windows-x86_64 tests/win/std_time_os.core dist/ci/std_time_os.exe
+          ./build/stratac --target windows-x86_64 tests/win/winsock_probe.core dist/ci/winsock_probe.exe
+          ./build/stratac --target windows-x86_64 tests/win/file_io.core dist/ci/file_io.exe
+          ./build/stratac --target windows-x86_64 tests/win/std_file.core dist/ci/std_file.exe
+          # IDT/ILT/IAT are parsed in scripts/test.sh group [10/41] (zero-Python, `od`) and the
+          # binaries are executed on real Windows in windows-stage2-verify below.
+          grep -aFq "ws2_32.dll" dist/ci/ext_imports.exe
+          grep -aFq "USER32.dll" dist/ci/ext_imports.exe
+
       - name: Upload Stage 2 PE32+ artifacts for Windows verification
         uses: actions/upload-artifact@v4
         with:
@@ -79,6 +91,11 @@ jobs:
           path: |
             dist/ci/hello_s2_prot.exe
             dist/ci/win_tensor_smoke.exe
+            dist/ci/ext_imports.exe
+            dist/ci/std_time_os.exe
+            dist/ci/winsock_probe.exe
+            dist/ci/file_io.exe
+            dist/ci/std_file.exe
           if-no-files-found: error
           retention-days: 1
 
@@ -99,3 +116,36 @@ jobs:
           .\win_tensor_smoke.exe | Out-String | ForEach-Object { if ($_ -notmatch "WIN_TENSOR_OK") { exit 1 } }
           # the smoke test now asserts real f32 values and exits 1 when one is wrong
           if ($LASTEXITCODE -ne 0) { exit 1 }
+
+      - name: Execute dynamic-IAT and std.time PE32+ on real Windows
+        shell: pwsh
+        run: |
+          # KERNEL32/ws2_32/USER32 imports (0..5 args, Win64 ABI incl. shadow space);
+          # the program aborts with 10/11/12 when a call returns nonsense.
+          $out = .\ext_imports.exe | Out-String
+          $out.Trim()
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          if ($out -notmatch "ext ok pid=\d+ tick_delta_ms=\d+ env=\d+") { exit 1 }
+
+          # std.time + std.os: Sleep / GetTickCount64 / _time64 / GetCurrentProcessId
+          $out2 = .\std_time_os.exe | Out-String
+          $out2.Trim()
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          if ($out2 -notmatch "win time ok unix=\d+ pid=\d+ elapsed_ms=\d+") { exit 1 }
+
+          # ws2_32: WSAStartup/socket/bind/listen/closesocket — the shape `std.net` needs
+          $out3 = .\winsock_probe.exe | Out-String
+          $out3.Trim()
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          if ($out3 -notmatch "winsock ok socket=\d+") { exit 1 }
+
+          # file I/O: CreateFileA/ReadFile/WriteFile/CloseHandle + file_read_to
+          $out4 = .\file_io.exe | Out-String
+          $out4.Trim()
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          if ($out4 -notmatch "win file ok wrote_buf=\d+ read=\d+ copied=\d+") { exit 1 }
+          # std.file: GetFileAttributesA/GetFileSizeEx/SetFilePointerEx/DeleteFileA
+          $out5 = .\std_file.exe | Out-String
+          $out5.Trim()
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          if ($out5 -notmatch "std.file ok size=\d+ pos=\d+ fd_size=\d+") { exit 1 }

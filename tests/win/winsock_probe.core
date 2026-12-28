@@ -1,0 +1,43 @@
+//! winsock (ws2_32.dll) na windows-x86_64: dokładnie ten kształt, jakiego potrzebuje `std.net`
+@target(windows)
+extern "ws2_32.dll" fn WSAStartup(ver: i64, data: i64) -> i64
+@target(windows)
+extern "ws2_32.dll" fn WSACleanup() -> i64
+@target(windows)
+extern "ws2_32.dll" fn socket(af: i64, typ: i64, proto: i64) -> i64
+@target(windows)
+extern "ws2_32.dll" fn bind(s: i64, addr: i64, len: i64) -> i64
+@target(windows)
+extern "ws2_32.dll" fn listen(s: i64, backlog: i64) -> i64
+@target(windows)
+extern "ws2_32.dll" fn closesocket(s: i64) -> i64
+
+@target(windows)
+buf wsa[512]
+
+@target(windows)
+buf addr[16]
+
+@target(windows)
+fn net_probe() -> i64 {
+    if WSAStartup(514, wsa.ptr) != 0 { return 30 }
+    s = socket(2, 1, 6)          # AF_INET, SOCK_STREAM, IPPROTO_TCP
+    if s < 0 { return 31 }
+    # sockaddr_in: family=AF_INET, port=0 (BE), addr=127.0.0.1 (INADDR_LOOPBACK)
+    addr[0] = 2
+    addr[1] = 0
+    addr[4] = 127
+    addr[7] = 1
+    if bind(s, addr.ptr, 16) != 0 { return 32 }
+    if listen(s, 8) != 0 { return 33 }
+    _ = closesocket(s)
+    _ = WSACleanup()
+    print("winsock ok socket={s}")
+    return 0
+}
+
+@target(windows)
+rc = net_probe()
+
+@target(windows)
+exit(rc)

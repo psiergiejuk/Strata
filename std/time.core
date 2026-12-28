@@ -4,22 +4,51 @@
 //! - Monotonic clock (`monotonic_ns`, `monotonic_ms`)
 //! - Millisecond sleep (`sleep_ms`)
 
-@no_alloc
+// windows-x86_64: te same trzy funkcje przez KERNEL32/msvcrt (dynamiczny IAT,
+// `extern "<DLL>" fn`). Do v0.9.x `__sys_time`/`__sys_monotonic_ns`/`__sys_sleep_ms`
+// kończyły się `E9003 windows-x86_64: ... is not implemented on this target`.
+@target(windows)
+extern "msvcrt.dll" fn _time64(t: i64) -> i64
+
+@target(windows)
+extern "KERNEL32.dll" fn Sleep(ms: i64)
+
+@target(windows)
+extern "KERNEL32.dll" fn GetTickCount64() -> i64
+
+@target(linux) @no_alloc
 fn unix() -> i64 {
     return __sys_time()
 }
 
-@no_alloc
+@target(windows) @no_alloc
+fn unix() -> i64 {
+    return _time64(0)
+}
+
+@target(linux) @no_alloc
 fn monotonic_ns() -> i64 {
     return __sys_monotonic_ns()
 }
 
-@no_alloc
-fn monotonic_ms() -> i64 {
-    return __sys_monotonic_ns() / 1000000
+// GetTickCount64 ma rozdzielczość 1 ms (bez zawijania — 64 bity); tak samo `monotonic_ms`/`ns`.
+@target(windows) @no_alloc
+fn monotonic_ns() -> i64 {
+    return GetTickCount64() * 1000000
 }
 
 @no_alloc
+fn monotonic_ms() -> i64 {
+    return monotonic_ns() / 1000000
+}
+
+@target(linux) @no_alloc
 fn sleep_ms(ms: i64) -> i64 {
     return __sys_sleep_ms(ms)
+}
+
+@target(windows) @no_alloc
+fn sleep_ms(ms: i64) -> i64 {
+    Sleep(ms)
+    return 0
 }

@@ -298,6 +298,44 @@ table relocs[65536] {
     is_rw: i64
 }
 
+# --- PE32+ dynamic imports (etap: `extern "<DLL>" fn ...`) ---
+# Nazwy DLL i symboli trzymamy w dwóch arenach bajtowych (jak rodata), a tabela
+# `ext_imps` opisuje każdy import: przesunięcia/długości nazw, liczbę parametrów
+# i to, czy funkcja zwraca f64 (xmm0 — na razie odrzucane na wejściu).
+buf ext_dlls[2048]
+buf ext_syms[4096]
+table ext_imps[64] {
+    dll_off: i64
+    dll_len: i64
+    sym_off: i64
+    sym_len: i64
+    nparams: i64
+    ret_f64: i64
+}
+var g_ext_n: i64
+var g_ext_dll_len: i64
+var g_ext_sym_len: i64
+# Układ .rdata dla importów dynamicznych (wyliczany w build_pe64 przed emisją):
+var g_ext_iat_off, g_ext_idt_off, g_ext_total, g_ext_robase: i64
+var g_call_ext: i64
+# Układ importów liczy `pe_ext_layout()` (50_emitters.core) PRZED emisją nagłówków:
+#   g_of/g_cnt/g_first — grupowanie po DLL; g_iat/g_ilt/g_nm — bloki grupy w .rdata;
+#   i_iat/i_hn — slot IAT i wpis Hint/Name pojedynczego symbolu.
+table ext_layout[64] {
+    g_of: i64
+    g_cnt: i64
+    g_first: i64
+    g_iat: i64
+    g_ilt: i64
+    g_nm: i64
+    i_iat: i64
+    i_hn: i64
+}
+table ext_k32[4] {
+    hn: i64
+}
+var g_ext_n_dll, g_ext_iat_total, g_ext_idt_total, g_ext_k32_name: i64
+
 # Function table
 # 4 096: StrataCommander (22 moduły) potrzebuje 1 290 funkcji; 1 024/2 048 to nadal za mało
 # dla większych aplikacji, a każdy overflow był dotąd CICHY (05_limits.core).

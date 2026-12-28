@@ -1,0 +1,66 @@
+//! PE32+ file I/O: CreateFileA / ReadFile / WriteFile / CloseHandle (dynamiczny IAT).
+//! Do v0.9.x każdy z tych builtinów kończył się `E9003 ... is not implemented on this target`.
+@target(windows)
+buf payload[8]
+
+@target(windows)
+buf rd[256]
+
+@target(windows)
+buf cp[256]
+
+@target(windows)
+fn win_file_io() -> i64 {
+    path = "strata_win_io.tmp"
+    fd = file_open(path, "w")
+    if fd < 0 { return 40 }
+    line = "hello, PE32+ file I/O\n"
+    file_write(fd, line)                        // 22 B, ścieżka "literał"
+    i = 0
+    loop i < 5 {
+        payload[i] = 65 + i
+        i += 1
+    }
+    m = file_write_buf(fd, payload, 5)          // "ABCDE", ścieżka "buf"
+    if m != 5 { return 42 }
+    file_close(fd)
+
+    fd2 = file_open(path, "r")
+    if fd2 < 0 { return 43 }
+    got = file_read(fd2, rd, 256)
+    file_close(fd2)
+    if got != 27 { return 44 }
+    if rd[0] != 104 { return 45 }               // 'h'
+    if rd[21] != 10 { return 46 }               // '\n' kończy linię
+    if rd[22] != 65 { return 47 }               // 'A' z file_write_buf
+    if rd[26] != 69 { return 48 }               // 'E'
+
+    fd3 = file_open(path, "a")
+    if fd3 < 0 { return 49 }
+    file_write(fd3, "!\n")                      // append na końcu
+    file_close(fd3)
+
+    src = file_open(path, "r")
+    dst = file_open("strata_win_io.copy", "w")
+    if src < 0 { return 51 }
+    if dst < 0 { return 52 }
+    copied = file_read_to(src, dst)
+    file_close(src)
+    file_close(dst)
+    if copied != 29 { return 53 }
+
+    fd4 = file_open("strata_win_io.copy", "r")
+    if fd4 < 0 { return 54 }
+    back = file_read(fd4, cp, 256)
+    file_close(fd4)
+    if back != 29 { return 55 }
+    if cp[28] != 10 { return 56 }
+    print("win file ok wrote_buf={m} read={got} copied={copied} last={cp[28]}")
+    return 0
+}
+
+@target(windows)
+rc = win_file_io()
+
+@target(windows)
+exit(rc)

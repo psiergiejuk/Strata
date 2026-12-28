@@ -8,6 +8,47 @@
 
 ## Unreleased
 
+- **PE32+ file I/O: `file_open`/`file_read`/`file_write`/`file_write_buf`/`file_close`/`file_read_to` na
+  `windows-x86_64` (2026-12-20):** te builtiny odpowiadały `E9003 *is not implemented on this target*` — jedyne
+  wyjście to `linux-x86_64`. Teraz schodzą do KERNEL32 przez **ten sam dynamiczny IAT** co `extern`
+  (`ext_ensure_lit`, więc `CreateFileA`/`ReadFile`/`WriteFile`/`CloseHandle` trafiają do IDT tylko wtedy, gdy
+  program naprawdę ich używa): `file_open` → `CreateFileA` (tryby `"r"`/`"w"`/`"a"`/`"wx"` i liczby 0–3 mapowane
+  na `OPEN_EXISTING`/`CREATE_ALWAYS`/`OPEN_ALWAYS` + `GENERIC_READ`/`GENERIC_WRITE`/`FILE_APPEND_DATA`, błąd
+  otwarcia = `-1` jak na Linuksie), `file_read`/`file_write_buf` → `ReadFile`/`WriteFile` z 32-bajtowym shadow
+  space i slotem `lpNumberOfBytesWritten` w ramce, `file_close` → `CloseHandle` (BOOL zwijany do `0`/`-1`),
+  `file_read_to` → pętla 2048-bajtowa z obsługą krótkiego zapisu.
+  `std.file` ma windowsowe odpowiedniki `exists`/`is_dir`/`is_reg`/`file_size`/`unlink`/`seek`/`size_of_fd`
+  (`GetFileAttributesA`/`DeleteFileA`/`GetFileSizeEx`/`SetFilePointerEx` przez `extern`), a `copy_file`/`write_text`
+  działają bez zmian. Testy: `tests/win/file_io.core` i `tests/win/std_file.core` (uruchamiane na `windows-latest`
+  w CI i pod Wine: `win file ok wrote_buf=5 read=27 copied=29 last=10`, `std.file ok size=10 pos=4 fd_size=10`).
+  Po drodze złapany **realny bug emitera**: ręczne `push rax` bez wyczyszczenia `g_push_pos` pozwalało peephole
+  (`try_peep_binop`) trafić w nieaktualną pozycję i przyciąć już wyemitowany kod razem z zapisanymi offsetami
+  skoków — plik `file_io` crashował w środku instrukcji (`addb %al,(%rax)`), dopóki push nie trafił do
+  `win_push_rax()`. Budżet `stratac`: 663 KB / **688 KB** (G7, zapas 25 KB ≥ 16 KB).
+
+- **PE32+: dynamiczny Import Table + `extern "<DLL>" fn` (2026-12-20):** deklaracje `extern` były w parserze
+  po cichu połykane (`40_stmt_fn.core` wołał `skip_top_stmt()` niezależnie od `g_win64`), więc `import std.process`
+  kompilował się na `windows-x86_64` dopóty, dopóki program nie zawołał `GetCurrentProcessId()` — wtedy leciało
+  `E2002 undefined function`. `.rdata` miał też **zahardkodowane 192 B** na dokładnie cztery importy KERNEL32
+  (`ExitProcess`, `GetStdHandle`, `WriteFile`, `VirtualAlloc`), a `docs/COMPATIBILITY.md` opisywał to jako „six
+  KERNEL32 routines”. Teraz:
+  - **generator IAT/IDT/ILT** (`pe_ext_layout()` + `pe_emit_ext()` w `50_emitters.core`): dowolna liczba DLL
+    i symboli, grupowana po nazwie DLL, układ liczony **przed** nagłówkami, więc `DataDirectory[1]`/`[12]`
+    zawsze pokrywają dokładnie to, czego używa program; bez `extern` obraz jest bajt w bajt taki jak wcześniej
+    (192-bajtowy prefiks, IAT 40 B);
+  - **lowering wołania wg Win64 ABI** (`emit_ext_call`): argumenty 0–3 → `rcx`/`rdx`/`r8`/`r9`, dalsze na stosie
+    nad 32-bajtowym shadow space, `rsp` wyrównany do 16 B przez `push rbx; mov rbx,rsp; and rsp,-16`, wywołanie
+    `FF 15 [rip + slot IAT]`, po powrocie sprzątanie własnych slotów; liczba argumentów jest sprawdzana
+    w czasie kompilacji (`E2004`), `-> f64` jest jawnie odrzucane (`E9006`, brak loweringu `xmm0`);
+  - **`std.time` / `std.os` na Windows**: `unix`→`_time64` (msvcrt), `monotonic_ns`→`GetTickCount64`,
+    `sleep_ms`→`Sleep`, `getpid`→`GetCurrentProcessId`; `std.os.time()` wołał wcześniej **nieistniejące**
+    `__sys_time_now()` (`E2002` przy każdym `import std.os` na Windows) — teraz `_time64(0)`;
+  - **weryfikacja**: `tests/win/ext_imports.core` (KERNEL32 + `ws2_32` + `USER32`, 0–5 argumentów) i
+    `tests/win/std_time_os.core`; grupa `[10/41]` w `scripts/test.sh` sprawdza IDT/IAT i brak `0F 05`,
+    `windows-stage2-verify` w CI **uruchamia oba `.exe` na prawdziwym Windows** i porównuje wydruk, a podczas
+    developmentu oba programy (oraz `hello`, `--protect`, `std.tensor`, panic) przeszły pod Wine 12
+    (`ext ok pid=… tick_delta_ms=… env=…`, `win time ok unix=… elapsed_ms=16`). `stratac` 654 KB / 672 KB (G7).
+
 - **CUDA bring-up is now diagnosable: `std.cuda.diag_print()` + `suite/gpu_bench/cuda_diag.core` (2026-12-20):**
   a Kaggle run with a live T4 still measured `STRATA GPU = 32.8 ms` at `512³` — because `std.tensor_gpu.init()`
   tries `cuda.init()` first and falls back to Vulkan, and on that box CUDA bring-up failed for a reason nothing

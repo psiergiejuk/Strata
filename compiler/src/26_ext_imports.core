@@ -1,0 +1,201 @@
+# --- `extern "<DLL>" fn <name>(a: T, ...) -> T` — deklaracje importów PE32+ ---
+# Do v0.9.x ten plik (40_stmt_fn.core) połykał `extern` przez `skip_top_stmt()`, więc
+# `import std.process` kompilował się na windows-x86_64 dotąd, aż program zawołał importowaną
+# funkcję — wtedy leciało `E2002 undefined function`. Teraz deklaracja rejestruje symbol
+# w tabeli `ext_imps` (00_state.core), a `emit_call` (30_symbols_expr.core) woła go wg Win64 ABI.
+# Cała logika siedzi w tym module, żeby nie rozdmuchiwać 40_stmt_fn.core (ratchet G5).
+
+# --- `extern "<DLL>" fn <name>(a: T, ...) -> T` (PE32+ import declarations) ---
+# Deklaracja nie generuje kodu: rejestruje symbol w tabeli importów, a `emit_call`
+# w 30_symbols_expr.core zamienia wołanie na Win64 ABI + `FF 15 [IAT]`.
+# Tabela trafia do .rdata w build_pe64() (dynamiczny IAT/IDT/ILT, grupowany po DLL).
+
+fn ext_name_eq(a_s: i64, a_l: i64, b_s: i64, b_l: i64) -> i64 {
+    if a_l != b_l { return 0 }
+    i = 0
+    loop i < a_l {
+        if src[a_s + i] != ext_syms[b_s + i] { return 0 }
+        i += 1
+    }
+    return 1
+}
+
+fn ext_find(s: i64, l: i64) -> i64 {
+    if g_ext_n == 0 { return -1 }
+    i = 0
+    loop i < g_ext_n {
+        if ext_name_eq(s, l, ext_imps.sym_off[i], ext_imps.sym_len[i]) == 1 { return i }
+        i += 1
+    }
+    return -1
+}
+
+fn ext_add(ds: i64, dl: i64, ss: i64, sl: i64, np: i64) -> i64 {
+    if g_ext_n >= 64 { return -1 }
+    if dl > 64 or sl > 96 { return -1 }
+    if g_ext_dll_len + dl + 1 > 2048 { return -1 }
+    if g_ext_sym_len + sl + 1 > 4096 { return -1 }
+    n = g_ext_n
+    ext_imps.dll_off[n] = g_ext_dll_len
+    ext_imps.dll_len[n] = dl
+    ext_imps.sym_off[n] = g_ext_sym_len
+    ext_imps.sym_len[n] = sl
+    ext_imps.nparams[n] = np
+    ext_imps.ret_f64[n] = 0
+    j = 0
+    loop j < dl {
+        ext_dlls[g_ext_dll_len + j] = src[ds + j]
+        j += 1
+    }
+    ext_dlls[g_ext_dll_len + dl] = 0
+    g_ext_dll_len += dl + 1
+    j = 0
+    loop j < sl {
+        ext_syms[g_ext_sym_len + j] = src[ss + j]
+        j += 1
+    }
+    ext_syms[g_ext_sym_len + sl] = 0
+    g_ext_sym_len += sl + 1
+    g_ext_n = n + 1
+    return n
+}
+
+# --- Importy rejestrowane przez sam kompilator (lowering plików na PE32+) ---
+# `emit_win_file_*` (10_emit_helpers.core) nie mają skąd wziąć nazw symboli z `src`, więc
+# rejestrują je z literałów. Deduplikacja po nazwie symbolu jest wspólna z `extern`.
+
+fn ext_add_lit(d: []u8, w: []u8, np: i64) -> i64 {
+    if g_ext_n >= 64 { return -1 }
+    dl = d.len
+    sl = w.len
+    if dl > 64 or sl > 96 { return -1 }
+    if g_ext_dll_len + dl + 1 > 2048 { return -1 }
+    if g_ext_sym_len + sl + 1 > 4096 { return -1 }
+    n = g_ext_n
+    ext_imps.dll_off[n] = g_ext_dll_len
+    ext_imps.dll_len[n] = dl
+    ext_imps.sym_off[n] = g_ext_sym_len
+    ext_imps.sym_len[n] = sl
+    ext_imps.nparams[n] = np
+    ext_imps.ret_f64[n] = 0
+    j = 0
+    loop j < dl {
+        ext_dlls[g_ext_dll_len + j] = d[j]
+        j += 1
+    }
+    ext_dlls[g_ext_dll_len + dl] = 0
+    g_ext_dll_len += dl + 1
+    j = 0
+    loop j < sl {
+        ext_syms[g_ext_sym_len + j] = w[j]
+        j += 1
+    }
+    ext_syms[g_ext_sym_len + sl] = 0
+    g_ext_sym_len += sl + 1
+    g_ext_n = n + 1
+    return n
+}
+
+fn ext_find_lit(w: []u8) -> i64 {
+    i = 0
+    loop i < g_ext_n {
+        o = ext_imps.sym_off[i]
+        if ext_imps.sym_len[i] == w.len {
+            same = 1
+            j = 0
+            loop j < w.len {
+                if ext_syms[o + j] != w[j] { same = 0 }
+                j += 1
+            }
+            if same == 1 { return i }
+        }
+        i += 1
+    }
+    return -1
+}
+
+fn ext_ensure_lit(dll: []u8, sym: []u8, np: i64) -> i64 {
+    i = ext_find_lit(sym)
+    if i >= 0 { return i }
+    return ext_add_lit(dll, sym, np)
+}
+
+# Indeks importu KERNEL32 dla loweringów plikowych (rejestracja przy pierwszym użyciu).
+#   0 = ReadFile, 1 = WriteFile (file_read/file_write_buf), 4 = WriteFile (file_write), 5 = CloseHandle
+fn ext_file_sym(which: i64) -> i64 {
+    if which == 0 { return ext_ensure_lit("KERNEL32.dll", "ReadFile", 5) }
+    if which == 1 { return ext_ensure_lit("KERNEL32.dll", "WriteFile", 5) }
+    if which == 4 { return ext_ensure_lit("KERNEL32.dll", "WriteFile", 5) }
+    return ext_ensure_lit("KERNEL32.dll", "CloseHandle", 1)
+}
+
+fn tok_text_is(i: i64, tx: []u8) -> i64 {
+    return tok_is(tok.start[i], tok.length[i], tx)
+}
+
+fn tok_is_extern(i: i64) -> i64 {
+    if tok.length[i] != 6 { return 0 }
+    s = tok.start[i]
+    return tok_is(s, 6, "extern")
+}
+
+fn skip_or_parse_extern(i: i64) {
+    if tok_is_extern(i) == 1 {
+        parse_extern_decl()
+    } else {
+        skip_top_stmt()
+    }
+}
+
+fn parse_extern_decl() {
+    adv()                                   # `extern`
+    ds = 0
+    dl = 0
+    if peek_kind() == 3 {
+        ds = tok.start[g_tok_i]
+        dl = tok.length[g_tok_i]
+        adv()
+    }
+    if peek_kind() == 1 and tok_text_is(g_tok_i, "fn") == 1 { adv() }
+    ss = 0
+    sl = 0
+    if peek_kind() == 1 {
+        ss = tok.start[g_tok_i]
+        sl = tok.length[g_tok_i]
+        adv()
+    }
+    # liczba parametrów = liczba `:` na poziomie 1 wewnątrz listy; `-> f64` po `)`
+    np = 0
+    depth = 0
+    inpar = 0
+    rf64 = 0
+    seen_close = 0
+    loop peek_kind() != 11 and peek_kind() != 12 {
+        k = peek_kind()
+        if k == 4 {
+            depth += 1
+            if depth == 1 { inpar = 1 }
+        } else if k == 5 {
+            if depth == 1 {
+                inpar = 0
+                seen_close = 1
+            }
+            depth -= 1
+        } else if k == 16 and inpar == 1 {
+            np += 1
+        } else if k == 1 and seen_close == 1 and tok_text_is(g_tok_i, "f64") == 1 {
+            rf64 = 1
+        }
+        adv()
+    }
+    if g_win64 == 0 { return }
+    if dl == 0 or sl == 0 { return }
+    if rf64 == 1 {
+        diag_err(g_tok_i, "E9006", "extern fn returning f64 is not supported on PE32+ yet (xmm0 return is not lowered)")
+        diag_flush_and_exit(1)
+    }
+    if ext_find(ss, sl) >= 0 { return }
+    if ext_add(ds, dl, ss, sl, np) < 0 {
+        lim_fail("ext_imps (extern imports)", 64, 64)
+    }
+}

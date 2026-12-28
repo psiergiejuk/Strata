@@ -947,6 +947,18 @@ fn emit_call(name_start: i64, name_len: i64) {
             nargs += 1
         }
     }
+    # PE32+: `extern "<DLL>" fn ...` — import z DLL wołamy wg Win64 ABI, nie SysV.
+    if g_win64 == 1 and was_mocked == 0 and call_fid < 0 {
+        ext_i = ext_find(eff_s, eff_l)
+        if ext_i >= 0 {
+            emit_ext_call(ext_i, nargs, open_tok, name_start, name_len)
+            g_expr_is_f64 = 0
+            g_expr_is_slice = 0
+            g_expr_nt_p1 = 0
+            g_expr_from_scope = 0
+            return
+        }
+    }
     emit_u8(0xE8)
     lim_need("call_relocs", g_creloc_cnt, 65536)
     cr = g_creloc_cnt
@@ -983,7 +995,7 @@ fn emit_call(name_start: i64, name_len: i64) {
 }
 
 fn emit_file_open() {
-    if g_win64 == 1 { win_unsupported("file_open") }
+    if g_win64 == 1 { emit_win_file_open(); return }
 
     # Skip '('
     adv()
@@ -1054,7 +1066,7 @@ fn emit_file_open() {
 fn emit_file_rw_buf(sys_nr: i64) {
     # Windows PE32+ has no file I/O lowering yet (only 4 KERNEL32 imports: ExitProcess,
     # GetStdHandle, WriteFile, VirtualAlloc). Refusing beats emitting a Linux syscall into a PE.
-    if g_win64 == 1 { win_unsupported("file_read/file_write_buf") }
+    if g_win64 == 1 { emit_win_file_rw_buf(ext_file_sym(sys_nr)); return }
 
     # (fd, buf_name, len)
     adv()
@@ -1277,7 +1289,7 @@ fn parse_primary() -> i64 {
             return 0
         }
         if tok_is(ns, nl, "file_read_to") == 1 and peek_kind() == 4 {
-            if g_win64 == 1 { win_unsupported("file_read_to") }
+            if g_win64 == 1 { emit_win_file_read_to(ext_file_sym(0), ext_file_sym(1)); return 0 }
             adv()
             parse_expr()
             emit_u8(0x50)

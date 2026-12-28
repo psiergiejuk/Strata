@@ -581,6 +581,329 @@ fn emit_pe_sect_hdr(c0: i64, c1: i64, c2: i64, c3: i64, c4: i64, c5: i64, vsize:
     elf_u32(chars)
 }
 
+# --- Dynamiczny Import Table PE32+ (`extern "<DLL>" fn ...`) -------------------
+# Stały prefiks .rdata (192 B) obsługuje 4 wbudowane importy KERNEL32 (ExitProcess,
+# GetStdHandle, WriteFile, VirtualAlloc). Gdy program deklaruje `extern`, prefiks jest
+# generowany dynamicznie: IAT (slot 0..39 = KERNEL32, dalej bloki per DLL), IDT
+# (KERNEL32 + jedna pozycja na DLL + terminator), ILT, Hint/Name i nazwy DLL.
+# Układ liczy `pe_ext_layout()` PRZED nagłówkami — DataDirectory[1]/[12] muszą znać
+# offsety, zanim zaczniemy pisać sekcje.
+
+fn ext_dll_eq(a: i64, b: i64) -> i64 {
+    la = ext_imps.dll_len[a]
+    lb = ext_imps.dll_len[b]
+    if la != lb { return 0 }
+    oa = ext_imps.dll_off[a]
+    ob = ext_imps.dll_off[b]
+    i = 0
+    loop i < la {
+        if ext_dlls[oa + i] != ext_dlls[ob + i] { return 0 }
+        i += 1
+    }
+    return 1
+}
+
+fn pe_ext_layout() -> i64 {
+    n = g_ext_n
+    if n == 0 {
+        g_ext_n_dll = 0
+        g_ext_total = 0
+        g_ext_iat_off = 0
+        g_ext_idt_off = 0
+        g_ext_iat_total = 40
+        g_ext_idt_total = 40
+        return 0
+    }
+    # 1) grupowanie po nazwie DLL (kolejność pierwszego wystąpienia)
+    g_ext_n_dll = 0
+    i = 0
+    loop i < n {
+        g = -1
+        k = 0
+        loop k < g_ext_n_dll {
+            if ext_dll_eq(ext_layout.g_first[k], i) == 1 {
+                g = k
+                break
+            }
+            k += 1
+        }
+        if g < 0 {
+            g = g_ext_n_dll
+            ext_layout.g_first[g] = i
+            ext_layout.g_cnt[g] = 0
+            g_ext_n_dll += 1
+        }
+        ext_layout.g_of[i] = g
+        ext_layout.g_cnt[g] = ext_layout.g_cnt[g] + 1
+        i += 1
+    }
+    # 2) IAT: 0..40 = KERNEL32 (4 sloty + terminator), dalej (cnt + terminator) * 8 na DLL
+    off = 40
+    g_ext_iat_off = 0
+    g = 0
+    loop g < g_ext_n_dll {
+        ext_layout.g_iat[g] = off
+        off += (ext_layout.g_cnt[g] + 1) * 8
+        g += 1
+    }
+    g_ext_iat_total = off
+    # 3) IDT: KERNEL32 + n_dll + terminator (20 B każdy)
+    g_ext_idt_off = off
+    g_ext_idt_total = (1 + g_ext_n_dll + 1) * 20
+    off += g_ext_idt_total
+    # 4) ILT: blok KERNEL32 (40 B, jak w starym prefiksie) + bloki per DLL
+    off += 40
+    g = 0
+    loop g < g_ext_n_dll {
+        ext_layout.g_ilt[g] = off
+        off += (ext_layout.g_cnt[g] + 1) * 8
+        g += 1
+    }
+    # 5) Hint/Name symboli (kolejność deklaracji) + 4 wpisy KERNEL32
+    i = 0
+    loop i < n {
+        ext_layout.i_hn[i] = off
+        off += align_up(2 + ext_imps.sym_len[i] + 1, 2)
+        i += 1
+    }
+    k = 0
+    loop k < 4 {
+        ext_k32.hn[k] = off
+        off += ext_hn_len(k)
+        k += 1
+    }
+    # 6) slot IAT każdego symbolu: pozycja w bloku jego grupy
+    i = 0
+    loop i < n {
+        g = ext_layout.g_of[i]
+        ext_layout.i_iat[i] = ext_layout.g_iat[g] + 8 * ext_slot_in_group(i)
+        i += 1
+    }
+    # 7) nazwy DLL (w miejscu pierwszego wystąpienia) + "KERNEL32.dll"
+    g = 0
+    loop g < g_ext_n_dll {
+        ext_layout.g_nm[g] = off
+        off += align_up(ext_imps.dll_len[ext_layout.g_first[g]] + 1, 2)
+        g += 1
+    }
+    g_ext_k32_name = off
+    off += 14
+    g_ext_total = off
+    return off
+}
+
+# DataDirectory[1] / [12]: bez importów dynamicznych — stary prefiks 192 B (IDT @ +40, IAT @ +0).
+fn ext_dd_idt_off() -> i64 {
+    if g_ext_n > 0 { return g_ext_idt_off }
+    return 40
+}
+
+fn ext_dd_idt_size() -> i64 {
+    if g_ext_n > 0 { return g_ext_idt_total }
+    return 40
+}
+
+fn ext_dd_iat_size() -> i64 {
+    if g_ext_n > 0 { return g_ext_iat_total }
+    return 40
+}
+
+fn ext_slot_in_group(i: i64) -> i64 {
+    # ile symboli tej samej grupy jest zadeklarowanych przed `i`
+    g = ext_layout.g_of[i]
+    n = 0
+    k = 0
+    loop k < i {
+        if ext_layout.g_of[k] == g { n += 1 }
+        k += 1
+    }
+    return n
+}
+
+# Długość wpisu Hint/Name KERNEL32 (2 B hint + nazwa + NUL + padding do parzystej).
+fn ext_hn_len(k: i64) -> i64 {
+    if k == 0 { return 14 }
+    if k == 1 { return 16 }
+    if k == 2 { return 12 }
+    return 16
+}
+
+fn ext_put_bytes(o: i64, l: i64) {
+    i = 0
+    loop i < l {
+        elf_u8(ext_syms[o + i])
+        i += 1
+    }
+}
+
+fn ext_put_dll_bytes(o: i64, l: i64) {
+    i = 0
+    loop i < l {
+        elf_u8(ext_dlls[o + i])
+        i += 1
+    }
+}
+
+# Wypisuje 2 + len + NUL bajtów wpisu Hint/Name i wyrównuje do parzystej.
+fn ext_put_hn(name_off: i64, name_len: i64) {
+    elf_u16(0)
+    if name_off >= 0 {
+        ext_put_bytes(name_off, name_len)
+    }
+    elf_u8(0)
+    if (2 + name_len + 1) % 2 == 1 { elf_u8(0) }
+}
+
+fn ext_put_hn_k32(k: i64) {
+    elf_u16(0)
+    if k == 0 {
+        elf_u8(69)
+        elf_u8(120)
+        elf_u8(105)
+        elf_u8(116)
+        elf_u8(80)
+        elf_u8(114)
+        elf_u8(111)
+        elf_u8(99)
+        elf_u8(101)
+        elf_u8(115)
+        elf_u8(115)
+    } else if k == 1 {
+        elf_u8(71)
+        elf_u8(101)
+        elf_u8(116)
+        elf_u8(83)
+        elf_u8(116)
+        elf_u8(100)
+        elf_u8(72)
+        elf_u8(97)
+        elf_u8(110)
+        elf_u8(100)
+        elf_u8(108)
+        elf_u8(101)
+    } else if k == 2 {
+        elf_u8(87)
+        elf_u8(114)
+        elf_u8(105)
+        elf_u8(116)
+        elf_u8(101)
+        elf_u8(70)
+        elf_u8(105)
+        elf_u8(108)
+        elf_u8(101)
+    } else {
+        elf_u8(86)
+        elf_u8(105)
+        elf_u8(114)
+        elf_u8(116)
+        elf_u8(117)
+        elf_u8(97)
+        elf_u8(108)
+        elf_u8(65)
+        elf_u8(108)
+        elf_u8(108)
+        elf_u8(111)
+        elf_u8(99)
+    }
+    elf_u8(0)
+    if ext_hn_len(k) == 16 { elf_u8(0) }
+}
+
+fn ext_idt_entry(base: i64, oft: i64, nm: i64, ft: i64) {
+    elf_u32(base + oft)
+    elf_u32(0)
+    elf_u32(0)
+    elf_u32(base + nm)
+    elf_u32(base + ft)
+}
+
+# Emituje cały blok importów (dokładnie g_ext_total bajtów, offsety z pe_ext_layout).
+fn pe_emit_ext(base: i64) {
+    # IAT KERNEL32 (offset 0): 4 sloty + terminator
+    k = 0
+    loop k < 4 {
+        elf_u64(base + ext_k32.hn[k])
+        k += 1
+    }
+    elf_u64(0)
+    # IAT per DLL
+    g = 0
+    loop g < g_ext_n_dll {
+        i = 0
+        loop i < g_ext_n {
+            if ext_layout.g_of[i] == g {
+                elf_u64(base + ext_layout.i_hn[i])
+            }
+            i += 1
+        }
+        elf_u64(0)
+        g += 1
+    }
+    # IDT: KERNEL32 (OFT = blok ILT KERNEL32, FT = IAT 0), DLL-e, terminator
+    ext_idt_entry(base, g_ext_idt_off + g_ext_idt_total, g_ext_k32_name, 0)
+    g = 0
+    loop g < g_ext_n_dll {
+        ext_idt_entry(base, ext_layout.g_ilt[g], ext_layout.g_nm[g], ext_layout.g_iat[g])
+        g += 1
+    }
+    elf_zeros(20)
+    # ILT KERNEL32
+    k = 0
+    loop k < 4 {
+        elf_u64(base + ext_k32.hn[k])
+        k += 1
+    }
+    elf_u64(0)
+    # ILT per DLL
+    g = 0
+    loop g < g_ext_n_dll {
+        i = 0
+        loop i < g_ext_n {
+            if ext_layout.g_of[i] == g {
+                elf_u64(base + ext_layout.i_hn[i])
+            }
+            i += 1
+        }
+        elf_u64(0)
+        g += 1
+    }
+    # Hint/Name
+    i = 0
+    loop i < g_ext_n {
+        ext_put_hn(ext_imps.sym_off[i], ext_imps.sym_len[i])
+        i += 1
+    }
+    k = 0
+    loop k < 4 {
+        ext_put_hn_k32(k)
+        k += 1
+    }
+    # nazwy DLL
+    g = 0
+    loop g < g_ext_n_dll {
+        f = ext_layout.g_first[g]
+        ext_put_dll_bytes(ext_imps.dll_off[f], ext_imps.dll_len[f])
+        elf_u8(0)
+        if (ext_imps.dll_len[f] + 1) % 2 == 1 { elf_u8(0) }
+        g += 1
+    }
+    # "KERNEL32.dll\0\0"
+    elf_u8(75)
+    elf_u8(69)
+    elf_u8(82)
+    elf_u8(78)
+    elf_u8(69)
+    elf_u8(76)
+    elf_u8(51)
+    elf_u8(50)
+    elf_u8(46)
+    elf_u8(100)
+    elf_u8(108)
+    elf_u8(108)
+    elf_u8(0)
+    elf_u8(0)
+}
+
 fn build_pe64() -> i64 {
     code_len = g_code_len
     ro_len = g_ro_len
@@ -603,8 +926,14 @@ fn build_pe64() -> i64 {
     text_raw = align_up(code_len, 0x200)
     text_foff = hdr_size
 
+    # Dynamiczny import table: prefiks .rdata ma 192 B przy 4 wbudowanych importach,
+    # albo dokładnie g_ext_total B, gdy program deklaruje `extern "<DLL>" fn ...`.
+    ext_sz = pe_ext_layout()
+    g_ext_robase = 192
+    if ext_sz > 0 { g_ext_robase = ext_sz }
+
     rdata_rva = text_rva + align_up(code_len, 0x1000)
-    rdata_vsize = 192 + ro_len
+    rdata_vsize = g_ext_robase + ro_len
     rdata_raw = align_up(rdata_vsize, 0x200)
     rdata_foff = text_foff + text_raw
 
@@ -644,7 +973,10 @@ fn build_pe64() -> i64 {
         kind = relocs.is_rw[r]
         target_rva = 0
         if kind == 0 {
-            target_rva = rdata_rva + 192 + relocs.ro_off[r]
+            target_rva = rdata_rva + g_ext_robase + relocs.ro_off[r]
+        } else if kind == 8 {
+            # slot IAT importu dynamicznego (relocs.ro_off = indeks w ext_imps)
+            target_rva = rdata_rva + ext_layout.i_iat[relocs.ro_off[r]]
         } else if kind == 1 {
             target_rva = data_rva + relocs.ro_off[r]
         } else if kind == 2 {
@@ -722,8 +1054,8 @@ fn build_pe64() -> i64 {
     # DataDirectory[0..15] (128 bytes): [1]=IDT (rdata_rva+40, 40), [2]=Resource, [12]=IAT (rdata_rva, 40)
     elf_u32(0)
     elf_u32(0)
-    elf_u32(rdata_rva + 40)
-    elf_u32(40)
+    elf_u32(rdata_rva + ext_dd_idt_off())
+    elf_u32(ext_dd_idt_size())
     elf_u32(rsrc_rva)
     elf_u32(rsrc_vsize)
     elf_zeros(16)
@@ -731,7 +1063,7 @@ fn build_pe64() -> i64 {
     elf_u32(reloc_vsize)
     elf_zeros(48)
     elf_u32(rdata_rva)
-    elf_u32(40)
+    elf_u32(ext_dd_iat_size())
     elf_zeros(24)
 
     # 4) Section Headers (3 or 4 * 40 bytes; strictly W^X!)
@@ -752,7 +1084,10 @@ fn build_pe64() -> i64 {
     }
     elf_zeros(text_raw - code_len)
 
-    # 6) .rdata section (192-byte KERNEL32.dll IAT/IDT/ILT/HintNames + rodata[])
+    # 6) .rdata section (KERNEL32.dll IAT/IDT/ILT/HintNames + rodata[])
+    if g_ext_n > 0 {
+        pe_emit_ext(rdata_rva)
+    } else {
     # IAT (40 bytes)
     elf_u64(rdata_rva + 120)
     elf_u64(rdata_rva + 134)
@@ -846,6 +1181,7 @@ fn build_pe64() -> i64 {
     elf_u8(0)
     elf_u8(0)
 
+    }
     for j in 0..ro_len {
         elf_u8(rodata[j])
     }

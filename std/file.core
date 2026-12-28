@@ -8,6 +8,88 @@ import std.sys
 
 buf _file_pbuf[512]
 
+# --- windows-x86_64: te same funkcje przez KERNEL32 (dynamiczny IAT, `extern "<DLL>" fn`) ---
+@target(windows)
+extern "KERNEL32.dll" fn GetFileAttributesA(path: i64) -> i64
+
+@target(windows)
+extern "KERNEL32.dll" fn DeleteFileA(path: i64) -> i64
+
+@target(windows)
+extern "KERNEL32.dll" fn GetFileSizeEx(h: i64, li: i64) -> i64
+
+@target(windows)
+extern "KERNEL32.dll" fn SetFilePointerEx(h: i64, dist: i64, newp: i64, method: i64) -> i64
+
+# LARGE_INTEGER wychodzący z GetFileSizeEx / SetFilePointerEx (8 B, mało-endian)
+buf _win_li[8]
+
+@target(windows) @no_alloc
+fn _win_li_i64(o: i64) -> i64 {
+    lo = _win_li[o] | (_win_li[o + 1] << 8) | (_win_li[o + 2] << 16) | (_win_li[o + 3] << 24)
+    hi = _win_li[o + 4] | (_win_li[o + 5] << 8) | (_win_li[o + 6] << 16) | (_win_li[o + 7] << 24)
+    return lo | (hi << 32)
+}
+
+/// Rozmiar otwartego deskryptora (Windows: `GetFileSizeEx`). `-1` przy błędzie.
+@target(windows) @no_alloc
+fn size_of_fd(fd: i64) -> i64 {
+    if GetFileSizeEx(fd, _win_li.ptr) == 0 { return -1 }
+    return _win_li_i64(0)
+}
+
+/// Ustawia pozycję w pliku i zwraca nową (Linux `lseek`, Windows `SetFilePointerEx`).
+/// `whence`: 0 = początek, 1 = bieżąca, 2 = koniec.
+@target(linux) @no_alloc
+fn seek(fd: i64, off: i64, whence: i64) -> i64 = sys.lseek(fd, off, whence)
+
+@target(windows) @no_alloc
+fn seek(fd: i64, off: i64, whence: i64) -> i64 {
+    if SetFilePointerEx(fd, off, _win_li.ptr, whence) == 0 { return -1 }
+    return _win_li_i64(0)
+}
+
+// --- Windows: odpowiedniki funkcji ścieżkowych (te same nazwy, ten sam kontrakt) ---
+@target(windows) @no_alloc
+fn exists(p: []u8) -> i64 {
+    a = GetFileAttributesA(_file_cstr(p))
+    if (a & 4294967295) == 4294967295 { return 0 }
+    return 1
+}
+
+@target(windows) @no_alloc
+fn is_dir(p: []u8) -> i64 {
+    a = GetFileAttributesA(_file_cstr(p))
+    if (a & 4294967295) == 4294967295 { return 0 }
+    if (a & 16) != 0 { return 1 }
+    return 0
+}
+
+@target(windows) @no_alloc
+fn is_reg(p: []u8) -> i64 {
+    a = GetFileAttributesA(_file_cstr(p))
+    if (a & 4294967295) == 4294967295 { return 0 }
+    if (a & 16) != 0 { return 0 }
+    return 1
+}
+
+/// Rozmiar pliku `p` (Windows: CreateFileA + GetFileSizeEx + CloseHandle). `-1` przy błędzie.
+@target(windows) @no_alloc
+fn file_size(p: []u8) -> i64 {
+    fd = file_open(p, "r")
+    if fd < 0 { return -1 }
+    n = size_of_fd(fd)
+    file_close(fd)
+    return n
+}
+
+/// Usuwa plik `p` (Windows `DeleteFileA`). 0 = OK, -1 = błąd.
+@target(windows) @no_alloc
+fn unlink(p: []u8) -> i64 {
+    if DeleteFileA(_file_cstr(p)) == 0 { return -1 }
+    return 0
+}
+
 @no_alloc
 fn _file_cstr(p: []u8) -> i64 {
     n = p.len

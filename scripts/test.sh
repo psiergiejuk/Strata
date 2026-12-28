@@ -661,16 +661,64 @@ for wsrc in win_f64 win_slice win_expect; do
   $CLEAN_ENV "$ROOT/build/stratac" --target windows-x86_64 "$TMP/$wsrc.core" "$TMP/$wsrc.exe"
   [ "$(od -An -v -tx1 "$TMP/$wsrc.exe" | tr -d ' \n' | grep -o '0f05' | wc -l)" -eq 0 ]
 done
+# Dynamiczny Import Table PE32+: `extern "<DLL>" fn ...` (Win64 ABI). Do v0.9.x deklaracje
+# `extern` były w parserze połykane (`skip_top_stmt`), więc program z `import std.process`
+# kompilował się na windows-x86_64 tylko dopóki nie zawołał importowanej funkcji.
+$CLEAN_ENV "$ROOT/build/stratac" --target windows-x86_64 "$ROOT/tests/win/ext_imports.core" "$TMP/ext_imports.exe"
+[ "$(dd if="$TMP/ext_imports.exe" bs=1 count=2 2>/dev/null)" = "MZ" ]
+# nazwy DLL muszą wylądować w obrazie (wcześniej ich nie było w ogóle)
+grep -aFq "ws2_32.dll" "$TMP/ext_imports.exe"
+grep -aFq "USER32.dll" "$TMP/ext_imports.exe"
+grep -aFq "GetCurrentProcessId" "$TMP/ext_imports.exe"
+# DataDirectory[1] (Import Directory) @216+8: RVA != 0, rozmiar = (KERNEL32 + 3 DLL + terminator) * 20
+[ "$(od -An -tu4 -j224 -N4 "$TMP/ext_imports.exe" | tr -d ' \n')" != "0" ]
+[ "$(od -An -tu4 -j228 -N4 "$TMP/ext_imports.exe" | tr -d ' \n')" = "100" ]
+# DataDirectory[12] (IAT) @216+96+4: 40 B wbudowanych importów + bloki per DLL = 128 B
+[ "$(od -An -tu4 -j316 -N4 "$TMP/ext_imports.exe" | tr -d ' \n')" = "128" ]
+# ... a bez `extern` zostaje stare, 192-bajtowe .rdata: IAT 0..40 (4 sloty + terminator)
+[ "$(od -An -tu4 -j316 -N4 "$TMP/hello_prot.exe" | tr -d ' \n')" = "40" ]
+# nadal zero Linuxowych `syscall` w .text
+[ "$(od -An -v -tx1 "$TMP/ext_imports.exe" | tr -d ' \n' | grep -o '0f05' | wc -l)" -eq 0 ]
+# zła liczba argumentów importu to twardy błąd, nie cicho zepsuty stos
+printf '@target(windows)\nextern "KERNEL32.dll" fn Sleep(ms: i64)\n@target(windows)\nfn go() -> i64 {\n    Sleep()\n    return 0\n}\n@target(windows)\ngo()\n@target(windows)\nexit(0)\n' > "$TMP/win_ext_argc.core"
+if $CLEAN_ENV "$ROOT/build/stratac" --target windows-x86_64 "$TMP/win_ext_argc.core" "$TMP/win_ext_argc.exe" 2>"$TMP/win_ext_argc.err"; then
+  echo "FAIL: extern call with a wrong argument count compiled" >&2
+  exit 1
+fi
+grep -q "expects 1 argument, got 0" "$TMP/win_ext_argc.err"
+# file I/O na windows-x86_64: CreateFileA/ReadFile/WriteFile/CloseHandle (+ pętla file_read_to)
+$CLEAN_ENV "$ROOT/build/stratac" --target windows-x86_64 "$ROOT/tests/win/file_io.core" "$TMP/file_io.exe"
+grep -aFq "CreateFileA" "$TMP/file_io.exe"
+grep -aFq "CloseHandle" "$TMP/file_io.exe"
+# std.file: GetFileAttributesA / GetFileSizeEx / SetFilePointerEx / DeleteFileA
+$CLEAN_ENV "$ROOT/build/stratac" --target windows-x86_64 "$ROOT/tests/win/std_file.core" "$TMP/std_file.exe"
+grep -aFq "GetFileSizeEx" "$TMP/std_file.exe"
+grep -aFq "SetFilePointerEx" "$TMP/std_file.exe"
+[ "$(od -An -v -tx1 "$TMP/file_io.exe" | tr -d ' \n' | grep -o '0f05' | wc -l)" -eq 0 ]
+
+# std.time + std.os na windows-x86_64 (Sleep / GetTickCount64 / _time64 / GetCurrentProcessId)
+$CLEAN_ENV "$ROOT/build/stratac" --target windows-x86_64 "$ROOT/tests/win/std_time_os.core" "$TMP/std_time_os.exe"
+grep -aFq "msvcrt.dll" "$TMP/std_time_os.exe"
+# ws2_32 (kształt potrzebny `std.net`): 6 importów w jednej grupie DLL
+$CLEAN_ENV "$ROOT/build/stratac" --target windows-x86_64 "$ROOT/tests/win/winsock_probe.core" "$TMP/winsock_probe.exe"
+grep -aFq "ws2_32.dll" "$TMP/winsock_probe.exe"
+grep -aFq "WSAStartup" "$TMP/winsock_probe.exe"
+
 # ... and Linux still emits write(2)/write(1) + exit for the same programs
 $CLEAN_ENV "$ROOT/build/stratac" "$TMP/win_f64.core" "$TMP/lin_f64"
 [ "$($TMP/lin_f64)" = "f=3.250000" ]
-# ... while the target that has no file I/O lowering refuses instead of lying
+# file_open ma teraz lowering na KERNEL32 (CreateFileA) — wcześniej był tu uczciwy reject E9003
 printf 'f = file_open("/tmp/x")\nprint(f)\nexit(0)\n' > "$TMP/win_file.core"
-if $CLEAN_ENV "$ROOT/build/stratac" --target windows-x86_64 "$TMP/win_file.core" "$TMP/win_file.exe" 2>"$TMP/win_file.err"; then
-  echo "FAIL: windows-x86_64 accepted file_open (would emit a Linux syscall)" >&2
+$CLEAN_ENV "$ROOT/build/stratac" --target windows-x86_64 "$TMP/win_file.core" "$TMP/win_file.exe" 2>"$TMP/win_file.err"
+grep -aFq "CreateFileA" "$TMP/win_file.exe"
+[ "$(od -An -v -tx1 "$TMP/win_file.exe" | tr -d ' \n' | grep -o '0f05' | wc -l)" -eq 0 ]
+# ... a konstrukcje bez loweringu nadal są twardym błędem, nie cichym linuksowym syscallem
+printf 't = __sys_time()\nprint(t)\nexit(0)\n' > "$TMP/win_systime.core"
+if $CLEAN_ENV "$ROOT/build/stratac" --target windows-x86_64 "$TMP/win_systime.core" "$TMP/win_systime.exe" 2>"$TMP/win_systime.err"; then
+  echo "FAIL: windows-x86_64 accepted __sys_time (would emit a Linux syscall)" >&2
   exit 1
 fi
-grep -q 'file_open is not implemented on this target' "$TMP/win_file.err"
+grep -q '__sys_time is not implemented on this target' "$TMP/win_systime.err"
 # Minimal valid 1-image 16x16 ICO (26 bytes: 6B header + 16B entry + 4B payload)
 printf '\000\000\001\000\001\000\020\020\000\000\001\000\040\000\004\000\000\000\026\000\000\000\211PNG' > "$TMP/test.ico"
 $CLEAN_ENV "$STRATA" build --target windows-x86_64 --icon "$TMP/test.ico" "$ROOT/examples/hello.core" -o "$TMP/hello_ico.exe"

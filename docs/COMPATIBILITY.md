@@ -16,7 +16,7 @@ Legend:
 | Target | Arch / Format | W^X | Zero `libc` | Status & Verification |
 | --- | --- | --- | --- | --- |
 | **`linux-x86_64`** | x86-64 / ELF64 (`PT_LOAD` RX + RW) | Yes | Yes (default) | **Primary target.** Verified live across all 39 `scripts/test.sh` groups, **111** test files (`392` passed, `0` failed, `3` skipped), `suite/`, `tests/test_core_levels.sh`, `tests/test_c67.sh`, and self-hosted Stage 2 fixed point. Optional `--vulkan` links `libvulkan.so.1` dynamically. |
-| **`windows-x86_64`** | x86-64 / PE32+ (`.text`/`.rdata`/`.data` + optional `.rsrc`) | Yes | Yes (`KERNEL32`/`USER32`/`GDI32` only) | **Cross-compiled natively** (zero LLVM/MinGW). Verified structurally (`file(1)`, MZ/PE32+/W^X/IAT/`.rsrc` parser checks). Not executed live on Windows Explorer in the Linux CI sandbox. |
+| **`windows-x86_64`** | x86-64 / PE32+ (`.text`/`.rdata`/`.data` + optional `.rsrc`) | Yes | Yes (`KERNEL32` + any declared `extern "<DLL>"`) | **Cross-compiled natively** (zero LLVM/MinGW). Verified structurally (`file(1)`, MZ/PE32+/W^X/IDT/ILT/IAT parser checks in `tests/win/check_pe_imports.py`), executed under Wine 12 during development, and run on real Windows in the `windows-stage2-verify` CI job (`hello`, `--protect`, `std.tensor`, dynamic-IAT and `std.time` smoke tests). |
 | **`universal-x86_64`** | SUEF v1 (PE32+ outer + ELF64 overlay + SHA-256 TOC) | Yes | Yes | **Verified live** on Linux (`strata-pack`, `strata-exec`, `inspect`, `sign`/`verify-sig`, `exec`, `--icon` `.rsrc`). Windows side uses the PE32+ outer header directly. |
 | **`linux-arm64`** | AArch64 / ELF64 (`EM_AARCH64=183`, 64 KB align) | Yes | Yes | **Experimental subset** — every ARM64 compile prints an `EXPERIMENTAL` warning on stderr, and anything the subset cannot lower is a **hard error with exit `2`**, never a silent no-op (see [§1.1](#11-linux-arm64-what-the-experimental-subset-refuses)). Supports functions (recursion, ≤8 params, 32 locals), control flow, scalar ops, `print`, `exit`. Verified by ELF64/W^X header checks and independent A64 simulator (**no `qemu-aarch64` in CI/sandbox**). |
 | **`android-arm64`** | AArch64 / ELF64 (static Termux CLI & PIC `NativeActivity` `.so`) | Yes | Yes (NDK-free) | **Experimental.** See [ANDROID.md](ANDROID.md) & [ANDROID_VULKAN.md](ANDROID_VULKAN.md). Structurally verified on Linux host; **no Android device/`aapt2`/`spirv-val` in CI sandbox**. |
@@ -59,8 +59,14 @@ Use `linux-x86_64` / `windows-x86_64` for anything production; treat `linux-arm6
 
 ### 1.2 `windows-x86_64`: what is lowered, degraded and refused
 
-The PE32+ back-end imports exactly six KERNEL32 routines (`ExitProcess`, `GetStdHandle`, `WriteFile`,
-`VirtualAlloc`, `USER32`/`GDI32` helpers for `extern` blocks), and every runtime feature is classified:
+Every PE32+ image carries four built-in KERNEL32 imports (`ExitProcess`, `GetStdHandle`, `WriteFile`,
+`VirtualAlloc`) in a fixed 192-byte `.rdata` prefix; on top of that, `extern "<DLL>" fn ...` declares any
+number of additional imports (any number of DLLs, grouped by DLL name) in a **dynamically generated
+Import Directory**: `.rdata` is laid out by `pe_ext_layout()` before the headers are written, so
+`DataDirectory[1]` (IDT) and `DataDirectory[12]` (IAT) always cover exactly the symbols the program uses.
+Calls go through `call qword ptr [rip + IAT slot]` with the **Win64 ABI** (args 0–3 in `rcx`/`rdx`/`r8`/`r9`,
+further args on the stack above the 32-byte shadow space, `rsp` 16-byte aligned, shadow space reserved).
+Every runtime feature is classified:
 
 | Feature | Behaviour on `windows-x86_64` |
 | --- | --- |
@@ -70,8 +76,9 @@ The PE32+ back-end imports exactly six KERNEL32 routines (`ExitProcess`, `GetStd
 | `std.tensor` f32 (`TensorF32`, `matmul_f32`, `layernorm_f32`, `gelu_f32`, `bf16`/`fp16`) | **Works** via the scalar fallback: `__f32_get_at`/`__f32_set_at` are baseline SSE2 (`cvtss2sd`/`cvtsd2ss`), not AVX and not a stub |
 | AVX2 / AVX-512 kernels (`__f64_dot`, `__f32_gemm_avx2`, `__f32_softmax_ce`, …) | **Not reachable** — `__cpu_has_avx2_fma()`/`__cpu_has_avx512()` return `0`, so the scalar path is always taken |
 | `thread_spawn` / `thread_join` | **Degraded** — `thread_spawn` returns `0` (no thread is created), `thread_join` is a no-op; kernel splits that depend on a worker (e.g. parallel GEMM) run **both** halves inline |
-| `sleep_ms`, `time.now_ms`, `time.monotonic_ns` | **Compile-time error** (`__sys_time`/`__sys_monotonic_ns`/`__sys_sleep_ms` have no lowering) |
-| `file_open`, `file_read`, `file_read_to`, `file_write`, `file_write_buf`, `file_close` | **Compile-time error** — *"file_open is not implemented on this target (it would emit a Linux syscall); use linux-x86_64"* |
+| `std.time` (`unix`, `monotonic_ns`, `monotonic_ms`, `sleep_ms`) | **Lowered** — `_time64` (msvcrt), `GetTickCount64` (1 ms resolution), `Sleep`. The raw builtins `__sys_time`/`__sys_monotonic_ns`/`__sys_sleep_ms` still answer `E9003` |
+| `file_open`, `file_read`, `file_read_to`, `file_write`, `file_write_buf`, `file_close` | **Lowered** to `CreateFileA`/`ReadFile`/`WriteFile`/`CloseHandle` (dynamic IAT, Win64 ABI). Modes `"r"`/`"w"`/`"a"`/`"wx"` and integer modes 0–3 map to `OPEN_EXISTING`/`CREATE_ALWAYS`/`OPEN_ALWAYS` + `GENERIC_READ`/`GENERIC_WRITE`/`FILE_APPEND_DATA`; a failed open returns `-1` (as on Linux), and `file_read_to` streams in 2048-byte chunks with short-write handling |
+| `std.file` (`exists`, `is_reg`, `is_dir`, `file_size`, `unlink`, `seek`, `size_of_fd`, `copy_file`, `write_text`, …) | **Works** — `GetFileAttributesA`, `DeleteFileA`, `GetFileSizeEx`, `SetFilePointerEx` via `extern`, the rest on top of the lowered builtins |
 | `__sys_wx_exec` / REPL | **Returns `-1`** (no JIT pages on Windows) |
 | ASLR / NX | `DllCharacteristics = 0x0160` (`NX_COMPAT | DYNAMIC_BASE | HIGH_ENTROPY_VA`) with a 12-byte `.reloc` section, so the loader can pick a random base (all code/data references were already RIP-relative) |
 
@@ -92,7 +99,7 @@ consumers could not read — and, with `--json`, with **nothing at all on stdout
 | --- | --- | --- | --- | --- |
 | `E9001` | `linux-arm64`: construct outside the experimental subset | `2` | `error: linux-arm64: unsupported statement [E9001]` + hint | JSON object, stderr **0 B** |
 | `E9002` | `esp32-c3` (RV32): undefined identifier in a bare-metal program | `2` | `error: stratac --rv32: … [E9002]` + hint | JSON object, stderr **0 B** |
-| `E9003` | `windows-x86_64`: Linux-syscall-only builtin (`file_*`, `sleep_ms`, `time.*`) | `2` | `error: <fn> is not implemented on this target [E9003]` | `stratac --json`: JSON object, stderr **0 B**. **Known gap in the `strata build --json` wrapper:** the rejection happens at *emission* time, so the CLI forwards `stratac`'s human diagnostic on stderr (`~212 B`) and reports the generic `"code":"E1001"` — tracked in [ROADMAP.md](ROADMAP.md) |
+| `E9003` | `windows-x86_64`: builtin bez loweringu na tym celu (`__sys_time`, `__sys_monotonic_ns`, `__sys_sleep_ms`; `file_*` i `std.time` mają już lowering) | `2` | `error: <fn> is not implemented on this target [E9003]` | `stratac --json`: JSON object, stderr **0 B**. **Known gap in the `strata build --json` wrapper:** the rejection happens at *emission* time, so the CLI forwards `stratac`'s human diagnostic on stderr (`~212 B`) and reports the generic `"code":"E1001"` — tracked in [ROADMAP.md](ROADMAP.md) |
 | `E9004` | compiler table full (`lim_need`, e.g. `relocs`, `bufs`, `gvars`, `rodata`) | `1` | ``error: compiler limit: table `X` is full (N/M entries in one compilation) [E9004]`` | JSON object, stderr **0 B** |
 
 `E9004` keeps the historical phrase ``table `X` is full`` so existing log greps keep working; the
@@ -119,7 +126,9 @@ consumers could not read — and, with `--json`, with **nothing at all on stdout
 | `strata verify` policy (`--max-stack`, `--allow-caps`, `--require-seccomp`) | Yes | No | Yes (Linux slice) | No |
 | Native W^X REPL v4 (`build/strata-repl`, full Core 0..7) & legacy JIT v3 (`--jit`) | Yes | No (falls back to `strata run`) | — | No |
 | Inline `core1 fn` + `clobbers(...)` | Yes (`x86_64`) | Yes (`x86_64`, `@target(windows)`) | Per slice | No |
-| `extern "<DLL>" fn ...` (PE32+ IAT) | No | Yes (`KERNEL32`, `USER32`, `GDI32`, ...) | Windows slice | No |
+| `extern "<DLL>" fn ...` (PE32+ dynamic IAT) | No | Yes — any DLL (`KERNEL32`, `ws2_32`, `USER32`, `msvcrt`, ...), any number of symbols; scalar args only, up to 12 params, `-> f64` refused (`E9006`) | Windows slice | No |
+| `std.time` (`unix`, `monotonic_ns`, `monotonic_ms`, `sleep_ms`) | Yes (syscalls) | Yes — `_time64`, `GetTickCount64`, `Sleep` (1 ms resolution) | Windows slice | No |
+| `std.os` (`getpid`, `time`) | Yes (syscalls) | Yes — `GetCurrentProcessId`, `_time64` | Windows slice | No |
 | Native `test`, `gui_test`, `with mock`, `@mutate(N)`, `--coverage` | Yes | Compile-time only on Linux host | — | No |
 | `-g` ELF64 `.symtab` + DWARF v4 `.debug_line`, bounds check, `0xDD` scope poison, Error Return Trace | Yes | Partial (no ELF DWARF) | Per slice | No |
 | `strata debug` (native `ptrace` + Core 6/7 `--linemap`, plus `--interp`) | Yes | No | No | No |

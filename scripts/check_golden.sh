@@ -282,7 +282,11 @@ check_max_kb() {
 # budżet świadomie (albo zmniejszyć kod). Jedna liczba, jedno miejsce — patrz też `scripts/test.sh`.
 # v0.9.100: +16 KB (656 -> 672 KB) na auto-wektoryzator pętli AVX2 (i64 AXPY + stream-sum:
 # `matmul` 13.6 -> 8.6 ms, `memory_bw` 17.1 -> 10.8 ms); zapas 29 KB >= 16 KB.
-G7_STRATAC_KB=672
+# v0.9.x (win64-iat): +16 KB (672 -> 688 KB). Dynamiczny PE32+ Import Table (`extern "<DLL>" fn`,
+# pe_ext_layout/pe_emit_ext, Win64 ABI lowering) + lowering file I/O na KERNEL32
+# (CreateFileA/ReadFile/WriteFile/CloseHandle, pętla file_read_to) + parser importów w osobnym
+# module 26_ext_imports.core. Zmierzone 678 616 B = 663 KB, zapas 25 KB >= 16 KB.
+G7_STRATAC_KB=688
 G7_STRATA_KB=336
 G7_STRATA_PKG_KB=312
 G7_RESERVE_KB=16

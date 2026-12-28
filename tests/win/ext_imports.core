@@ -1,0 +1,59 @@
+//! PE32+ dynamic import table: `extern "<DLL>" fn ...` (Win64 ABI).
+//! Trzy DLL-e (KERNEL32/ws2_32/USER32), 0..5 argumentów. Uruchamiane na windows-latest
+//! w .github/workflows/ci.yml; struktura IDT/IAT/ILT sprawdzana przez tests/win/check_pe_imports.py.
+@target(windows)
+extern "KERNEL32.dll" fn GetCurrentProcessId() -> i64
+
+@target(windows)
+extern "KERNEL32.dll" fn Sleep(ms: i64)
+
+@target(windows)
+extern "KERNEL32.dll" fn GetTickCount64() -> i64
+
+@target(windows)
+extern "ws2_32.dll" fn WSAStartup(wVersionRequested: i64, lpWSAData: i64) -> i64
+
+@target(windows)
+extern "ws2_32.dll" fn WSACleanup() -> i64
+
+@target(windows)
+extern "USER32.dll" fn MessageBoxA(hWnd: i64, lpText: i64, lpCaption: i64, uType: i64) -> i64
+
+// 5 argumentów: rcx, rdx, r8, r9 + jeden na stosie pod 32 B shadow space.
+@target(windows)
+extern "KERNEL32.dll" fn CompareStringOrdinal(a: i64, al: i64, b: i64, bl: i64, ci: i64) -> i64
+
+@target(windows)
+buf wsa[400]
+
+@target(windows)
+buf envb[256]
+
+@target(windows)
+extern "KERNEL32.dll" fn GetEnvironmentVariableA(name: i64, buf: i64, size: i64) -> i64
+
+@target(windows)
+fn win_main() -> i64 {
+    pid = GetCurrentProcessId()
+    if pid == 0 { return 10 }
+    t0 = GetTickCount64()
+    Sleep(5)
+    t1 = GetTickCount64()
+    if t1 < t0 { return 11 }
+    # ws2_32: WSAStartup wypełnia WSADATA pod przekazany wskaźnik (2 argumenty)
+    r = WSAStartup(514, wsa.ptr)
+    if r != 0 { return 12 }
+    _ = WSACleanup()
+    # 5 argumentów: rcx, rdx, r8, r9 + jeden na stosie pod 32 B shadow space
+    _ = CompareStringOrdinal(0, 0, 0, 0, 0)
+    # 3 argumenty + bufor wyjściowy; brak zmiennej → 0, ale ABI musi przeżyć
+    n = GetEnvironmentVariableA(0, envb.ptr, 256)
+    print("ext ok pid={pid} tick_delta_ms={t1 - t0} env={n}")
+    return 0
+}
+
+@target(windows)
+rc = win_main()
+
+@target(windows)
+exit(rc)

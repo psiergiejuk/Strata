@@ -146,6 +146,340 @@ fn add_iat_reloc(kind: i64) {
     emit_u32(0)
 }
 
+fn add_iat_ext_reloc(xi: i64) {
+    # kind 8 = slot IAT importu dynamicznego `extern "<DLL>" fn ...`;
+    # relocs.ro_off niesie indeks w ext_imps, build_pe64 mapuje go na offset w .rdata.
+    g_push_pos = -1
+    lim_need("relocs", g_reloc_cnt, 65536)
+    rc = g_reloc_cnt
+    relocs.code_off[rc] = g_code_len
+    relocs.ro_off[rc] = xi
+    relocs.is_rw[rc] = 8
+    g_reloc_cnt = rc + 1
+    emit_u32(0)
+}
+
+fn emit_ext_call(xi: i64, nargs: i64, open_tok: i64, n_start: i64, n_len: i64) {
+    # Wywołanie importu DLL wg Win64 ABI:
+    #   * argumenty 0..3 → rcx, rdx, r8, r9; pozostałe na stosie pod 32-bajtowym shadow space,
+    #   * rsp wyrównany do 16 B przed `call` (zachowujemy oryginalny rsp w rbx),
+    #   * `call qword ptr [rip + slot IAT]` (FF 15 /rel32) — adres podstawia loader,
+    #   * po powrocie sprzątamy własne sloty (jak w ścieżce SysV: `add rsp, nargs*8`).
+    np = ext_imps.nparams[xi]
+    if nargs != np {
+        diag_bad_argc(open_tok, n_start, n_len, np, nargs)
+    }
+    nst = 0
+    if np > 4 { nst = (np - 4) * 8 }
+    kf = 32 + nst
+    kf = (kf + 15) & 0 - 16
+    emit_u8(0x53)
+    emit_hex("4889E3")
+    emit_hex("4883E4F0")
+    emit_hex("4881EC")
+    emit_u32(kf)
+    # Wołający pushuje argumenty po kolei (arg0 najpierw), więc na stosie leżą w odwrotnej
+    # kolejności: ostatni argument jest pod [rbx+8], arg0 pod [rbx + 8 + 8*(nargs-1)].
+    j = 0
+    loop j < np and j < 4 {
+        d = 8 + 8 * (nargs - 1 - j)
+        if j == 0 {
+            emit_hu32("488B8B", d)
+        } else if j == 1 {
+            emit_hu32("488B93", d)
+        } else if j == 2 {
+            emit_hu32("4C8B83", d)
+        } else {
+            emit_hu32("4C8B8B", d)
+        }
+        j += 1
+    }
+    j = 4
+    loop j < np {
+        emit_hu32("488B83", 8 + 8 * (nargs - 1 - j))
+        emit_hu32("48898424", 32 + 8 * (j - 4))
+        j += 1
+    }
+    emit_hex("FF15")
+    add_iat_ext_reloc(xi)
+    emit_hex("4889DC")
+    emit_u8(0x5B)
+    if nargs > 0 { emit_hu32("4881C4", nargs * 8) }
+}
+
+# --- PE32+ file I/O: CreateFileA / ReadFile / WriteFile / CloseHandle -------------
+# Do v0.9.x `file_open`/`file_read`/`file_write`/`file_write_buf`/`file_close`/`file_read_to`
+# kończyły się `E9003` na windows-x86_64 (był tylko IAT na cztery wbudowane importy).
+# Teraz schodzą do KERNEL32 przez ten sam dynamiczny IAT co `extern` — symbole rejestruje
+# `ext_ensure_lit`, więc trafiają do IDT tylko wtedy, gdy program naprawdę ich używa.
+
+# `push rax` dla loweringów plikowych: MUSI wyczyścić `g_push_pos`, inaczej peephole
+# (`try_peep_binop` w 36_loop_opt.core) trafi na nieaktualną pozycję i przytnie/zmieni kod
+# już wyemitowany — łącznie z zapisanymi pozycjami skoków do późniejszego `patch_rel32`.
+fn win_push_rax() {
+    emit_u8(0x50)
+    g_push_pos = -1
+}
+
+fn win_iat_call(xi: i64) {
+    emit_hex("FF15")
+    add_iat_ext_reloc(xi)
+}
+
+# Ramka dla wywołania Win64: rbx trzyma oryginalny rsp, rsp wyrównany do 16 B i obniżony
+# o `nstack` (32 B shadow space + własne sloty wyjściowe). Bez tego `call` dostaje
+# niezgodny z ABI stos i część API (np. SSE w środku) wywala proces.
+fn win_frame_enter(nstack: i64) {
+    emit_u8(0x53)
+    emit_hex("4889E3")
+    emit_hex("4883E4F0")
+    emit_hex("4881EC")
+    emit_u32(nstack)
+}
+
+fn win_frame_leave() {
+    emit_hex("4889DC")
+    emit_u8(0x5B)
+}
+
+# `mov qword ptr [rsp+disp8], 0` (48 C7 44 24 dd 00000000)
+fn win_zero_slot(disp: i64) {
+    emit_hex("48C74424")
+    emit_u8(disp & 0xFF)
+    emit_u32(0)
+}
+
+# `lea r9, [rsp+disp8]` (4C 8D 4C 24 dd)
+fn win_lea_r9_rsp(disp: i64) {
+    emit_hex("4C8D4C24")
+    emit_u8(disp & 0xFF)
+}
+
+# ReadFile/WriteFile(handle, buf, len, &n, NULL): wynik = liczba bajtów albo -1.
+# Wejście: rcx = handle, rdx = buf, r8 = len.
+fn win_file_transfer(xi: i64) {
+    win_frame_enter(64)
+    win_zero_slot(32)
+    win_zero_slot(40)
+    win_lea_r9_rsp(40)
+    win_iat_call(xi)
+    emit_hex("85C0")
+    emit_hex("7407")
+    emit_hex("8B442428")
+    emit_hex("EB07")
+    emit_hex("48C7C0FFFFFFFF")
+    win_frame_leave()
+}
+
+fn emit_win_file_rw_buf(xi: i64) {
+    # (fd, buf_name, len) — identyczna gramatyka jak ścieżka linuksowa, inne rejestry.
+    adv()
+    parse_expr()
+    win_push_rax()
+    eat(15)
+    bidx = g_tok_i
+    bid_rw = find_buf_idx(tok.start[bidx], tok.length[bidx])
+    g_tok_i = bidx + 1
+    eat(15)
+    parse_expr()
+    eat(5)
+    if bid_rw < 0 {
+        win_unsupported("file_read/file_write_buf with a non-buf argument")
+    }
+    emit_hex("4989C0")          # mov r8, rax (len; parse_expr zostawia wynik w rax)
+    emit_u8(0x59)               # pop rcx = fd
+    emit_load_buf_ptr_rax(bid_rw)
+    emit_hex("4889C2")          # mov rdx, rax (adres bufora)
+    win_file_transfer(xi)
+}
+
+fn emit_win_file_write(xi: i64) {
+    # Wołane z parse_stmt: g_tok_i stoi na `file_write`, więc mijamy nazwę i `(`.
+    # rcx = fd, rdx = ptr, r8 = len
+    adv()
+    adv()
+    parse_expr()
+    win_push_rax()
+    eat(15)
+    sidx = g_tok_i
+    if tok.kind[sidx] == 3 {
+        ro_start = g_ro_len
+        slen = rodata_append_str(tok.start[sidx], tok.length[sidx])
+        g_tok_i = sidx + 1
+        eat(5)
+        emit_u8(0x59)
+        emit_hex("488D15")
+        add_ro_reloc(ro_start)
+        emit_hu32("41B8", slen)
+        win_file_transfer(xi)
+        return
+    }
+    sl_slot = find_slicevar_slot(tok.start[sidx], tok.length[sidx])
+    g_tok_i = sidx + 1
+    eat(5)
+    if sl_slot < 0 {
+        win_unsupported("file_write with a non-slice argument (use a string literal or a []u8 variable)")
+    }
+    emit_u8(0x59)               # pop rcx = fd
+    emit_hu32("488B95", 0 - sl_slot * 8)
+    emit_hu32("4C8B85", 0 - (sl_slot + 1) * 8)
+    win_file_transfer(xi)
+}
+
+fn emit_win_file_close(xi: i64) {
+    # file_close(fd): CloseHandle zwraca BOOL, Linux zwracał 0/-errno — mapujemy na 0/-1.
+    # Wołane z parse_stmt, więc mijamy nazwę i `(`.
+    adv()
+    adv()
+    parse_expr()
+    eat(5)
+    emit_hex("4889C1")
+    win_frame_enter(32)
+    win_iat_call(xi)
+    emit_hex("85C0")
+    emit_hex("7509")
+    emit_hex("48C7C0FFFFFFFF")
+    emit_hex("EB02")
+    emit_hex("31C0")
+    win_frame_leave()
+}
+
+fn emit_win_file_open() {
+    # CreateFileA(path, access, share, sec, disposition, flags, template)
+    adv()
+    pidx = g_tok_i
+    bid_p = -1
+    if tok.kind[pidx] == 1 { bid_p = find_buf_idx(tok.start[pidx], tok.length[pidx]) }
+    mode = 0
+    if bid_p >= 0 {
+        emit_load_buf_ptr_rax(bid_p)
+        g_tok_i = pidx + 1
+    } else if tok.kind[pidx] == 3 {
+        ro_start = g_ro_len
+        rodata_append_str(tok.start[pidx], tok.length[pidx])
+        emit_hex("488D05")
+        add_ro_reloc(ro_start)
+        g_tok_i = pidx + 1
+    } else {
+        sl_slot = -1
+        if tok.kind[pidx] == 1 { sl_slot = find_slicevar_slot(tok.start[pidx], tok.length[pidx]) }
+        if sl_slot >= 0 {
+            emit_hu32("488B85", 0 - sl_slot * 8)
+            g_tok_i = pidx + 1
+        } else {
+            parse_expr()
+        }
+    }
+    eat(15)
+    midx = g_tok_i
+    ms = tok.start[midx]
+    ml = tok.length[midx]
+    mk = tok.kind[midx]
+    g_tok_i = midx + 1
+    eat(5)
+    if mk == 2 and ml == 1 {
+        md = src[ms] - 48
+        if md == 1 { mode = 1 }
+        if md == 2 { mode = 2 }
+        if md == 3 { mode = 1 }
+    } else {
+        if ml == 1 and src[ms] == 97 { mode = 2 }
+        if ml == 1 and src[ms] == 119 { mode = 1 }
+        if ml == 2 and src[ms] == 119 and src[ms + 1] == 120 { mode = 1 }
+    }
+    access = 0x40000000
+    disp = 2
+    if mode == 0 {
+        access = 0x80000000
+        disp = 3
+    } else if mode == 2 {
+        access = 4
+        disp = 4
+    }
+    emit_hex("4889C1")
+    win_frame_enter(64)
+    emit_hu32("48C7C2", access)
+    emit_hu32("41B8", 3)
+    emit_hex("4531C9")
+    win_zero_slot(32)
+    win_zero_slot(40)
+    win_zero_slot(48)
+    emit_hu32("48C7442420", disp)
+    emit_hu32("48C7442428", 128)
+    win_iat_call(ext_ensure_lit("KERNEL32.dll", "CreateFileA", 7))
+    win_frame_leave()
+}
+
+fn emit_win_file_read_to(ri: i64, wi: i64) {
+    # file_read_to(in_fd, out_fd): pętla ReadFile(2048)/WriteFile z obsługą krótkiego zapisu.
+    # Bufor 2048 B (a nie 4 KB) celowo: ramka < 4 KB nie wymaga sondowania guard page.
+    adv()
+    parse_expr()
+    win_push_rax()
+    eat(15)
+    parse_expr()
+    win_push_rax()
+    eat(5)
+    emit_hex("415D415C")
+    emit_u8(0x53)
+    emit_hex("4154415541564157")
+    emit_hex("4889E3")
+    emit_hex("4883E4F0")
+    emit_hex("4881EC40080000")
+    emit_hex("4D31F6")
+    read_lbl = g_code_len
+    win_zero_slot(40)
+    emit_hex("4C89E1")
+    emit_hex("488D542440")
+    emit_hu32("41B8", 2048)
+    win_lea_r9_rsp(40)
+    win_zero_slot(32)
+    win_iat_call(ri)
+    emit_hex("85C0")
+    j_err1 = emit_jcc(0x84)
+    emit_hex("488B542428")
+    emit_hex("4885D2")
+    j_done = emit_jcc(0x84)
+    emit_hex("4D31FF")
+    write_lbl = g_code_len
+    emit_hex("4C89E9")
+    emit_hex("488D542440")
+    emit_hex("4C01FA")
+    emit_hex("4C8B442428")
+    emit_hex("4D29F8")
+    win_lea_r9_rsp(56)
+    win_zero_slot(56)
+    win_zero_slot(32)
+    win_iat_call(wi)
+    emit_hex("85C0")
+    j_err2 = emit_jcc(0x84)
+    emit_hex("488B442438")
+    emit_hex("4885C0")
+    j_err3 = emit_jcc(0x84)
+    emit_hex("4901C7")
+    emit_hex("4901C6")
+    emit_hex("488B542428")
+    emit_hex("4939D7")
+    j_short = emit_jcc(0x82)
+    j_next = emit_jmp()
+    done_lbl = g_code_len
+    emit_hex("4C89F0")
+    j_end = emit_jmp()
+    err_lbl = g_code_len
+    emit_hex("48C7C0FFFFFFFF")
+    end_lbl = g_code_len
+    emit_hex("4889DC")
+    emit_hex("415F415E415D415C")
+    emit_u8(0x5B)
+    patch_rel32(j_err1, err_lbl)
+    patch_rel32(j_err2, err_lbl)
+    patch_rel32(j_err3, err_lbl)
+    patch_rel32(j_done, done_lbl)
+    patch_rel32(j_short, write_lbl)
+    patch_rel32(j_next, read_lbl)
+    patch_rel32(j_end, end_lbl)
+}
+
 fn emit_win_exit() {
     # mov rcx, rax; and rsp, -16; sub rsp, 32; call [rip + .iat.ExitProcess]
     emit_hex("4889C14883E4F04883EC20FF15")

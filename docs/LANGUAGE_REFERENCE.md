@@ -373,10 +373,35 @@ s = p.sum()           # or Point.sum(p)
 > real invariant with an explicit `check`/`assert` in the function body.
 | `@mutate` / `@mutate(N)` | Minimum mutation score contract enforced by `strata test` (0 B in prod) |
 | `@tag("name")` / `@skip("reason")` | Test filtering metadata (`--tag`, `--exclude-tag`, `--filter`) |
-| `extern "<DLL>" fn ...` | Direct Windows Win64 ABI DLL import (emits PE32+ IAT entry) |
+| `extern "<DLL>" fn ...` | Windows Win64 ABI DLL import — a dynamic PE32+ IAT entry (see §8.1) |
 | `core1 fn ... clobbers(...) { ... }` | Inline x86-64 assembly + `syscall` inside the same `.core` file |
 | `__sys_wx_exec(ptr, size, arg0)` | Atomic Linux `mprotect(RX) → call → mprotect(RW)` execution (returns `-1` off Linux or if unaligned) |
 | `__atomic_*` | Hardware lock-free atomics (`std.atomic`) |
+
+### 8.1 `extern "<DLL>" fn ...` (windows-x86_64)
+
+```strata
+@target(windows)
+extern "KERNEL32.dll" fn GetTickCount64() -> i64
+
+@target(windows)
+extern "ws2_32.dll" fn WSAStartup(wVersionRequested: i64, lpWSAData: i64) -> i64
+
+@target(windows)
+extern "KERNEL32.dll" fn CompareStringOrdinal(a: i64, al: i64, b: i64, bl: i64, ci: i64) -> i64
+```
+
+A declaration emits **no code**. It registers `(DLL, symbol, arity)` in the import table, and a call site is lowered
+to the Win64 ABI: parameters 0–3 go to `rcx`/`rdx`/`r8`/`r9`, the rest on the stack above a 32-byte shadow space,
+`rsp` 16-byte aligned, and the call itself is `call qword ptr [rip + IAT slot]` — the address is filled by the
+Windows loader, so no `LoadLibrary`/`GetProcAddress` and no import library are involved. Any number of DLLs and
+symbols is supported; `.rdata` (IDT/ILT/IAT, Hint/Name, DLL names) is laid out per compilation.
+
+Rules: all parameters are scalars (`i64`, one stack slot each), at most 12 of them; a `[]u8` parameter would need
+`(ptr, len)` and is currently rejected (`E2004`); `-> f64` is refused (`E9006`) because `xmm0` returns are not
+lowered; passing the wrong number of arguments is a compile error, never a silently corrupted stack. Addresses of
+buffers can be passed with `buf_name.ptr`. On non-Windows targets the declaration is inert, so wrap it together with
+its callers in `@target(windows)`.
 
 ---
 
@@ -502,10 +527,10 @@ import mylib               # resolved relative to file dir, exe dir, -I, or --de
 | `print(x)` / `print("...{expr}...")` | Writes value/interpolated text + `\n` to stdout |
 | `fmt(dst, cap, "...{expr}...") -> i64` | Zero-heap formatted write into buffer |
 | `exit(code)` | Terminates process (`exit_group` on Linux, `ExitProcess` on Windows) |
-| `file_open(path, mode) -> i64` | Modes: `"r"`, `"w"`, `"a"`, `"wx"` (`0o755`); returns fd `< 0` on error |
-| `file_read(fd, buf, max) -> i64` | Reads up to `max` bytes into `buf` |
-| `file_write(fd, str)` / `file_write_buf(fd, buf, n)` | Writes slice or buffer bytes |
-| `file_close(fd)` | Closes descriptor |
+| `file_open(path, mode) -> i64` | Modes: `"r"`, `"w"`, `"a"`, `"wx"` (`0o755`); returns fd `< 0` on error. On `windows-x86_64`: `CreateFileA` (`OPEN_EXISTING`/`CREATE_ALWAYS`/`OPEN_ALWAYS`) |
+| `file_read(fd, buf, max) -> i64` | Reads up to `max` bytes into `buf` (Windows: `ReadFile`) |
+| `file_write(fd, str)` / `file_write_buf(fd, buf, n)` | Writes slice or buffer bytes (Windows: `WriteFile`); statement position only for `file_write` |
+| `file_close(fd)` | Closes descriptor (Windows: `CloseHandle`, returns `0`/`-1`) |
 | `slice_from_raw(ptr, len) -> []u8` | Builds non-owning fat slice view |
 | `buf.ptr` | Raw `i64` base address of a `buf` |
 | `unwrap_or(r, fb)` / `unwrap_err(r)` / `expect(r, msg)` | `Result`/`Option` extraction helpers |
