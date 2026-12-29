@@ -105,7 +105,7 @@ test "threshold and SIMD count" {
 | `34_rodata_write.core` | 245 | `.rodata` write diagnostic (`E8030`): a literal/`const [..]`/`buf` passed to a writing `[]u8` parameter is rejected at the call site |
 | `35_simd_kernels.core` | 1,465 | 3-tier SIMD microkernels (AVX-512 / AVX2+FMA / scalar) |
 | `36_loop_opt.core` | 1,548 | Intra-function loop & addressing optimizations (`.bss` column folding, SIB addressing, `cmp`+`jcc` fusion, hot locals in `r12..r15`) |
-| `37_inline_tco.core` | 1,525 | Leaf single-expression-function inlining, direct TCO, scaled-LEA peephole, AVX2 loop auto-vectorizer, and safe global-`var` LICM |
+| `37_inline_tco.core` | 1,535 | Leaf single-expression-function inlining, direct TCO, scaled-LEA peephole, AVX2 loop auto-vectorizer, and safe global-`var` LICM |
 | `39_parse_guards.core` | 77 | First-contact parse guards: `E1006` (unknown annotation is rejected instead of swallowed) and `W1001` (`fn main` declared but never called) |
 | `40_stmt_fn.core` | 4,788 | Statements, control flow, `match`, `scope`/`defer`, `fn`/UFCS, tests, contracts |
 | `50_emitters.core` | 1,209 | W^X ELF64 (+ `STRACAP` trailer), `--vulkan` dynamic ELF64, Windows PE32+ (+ dynamic IAT & optional `.rsrc` `.ico`) |
