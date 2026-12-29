@@ -1463,3 +1463,70 @@ fn try_emit_simd_intrinsic(ns: i64, nl: i64) -> i64 {
     }
     return 0
 }
+
+# SSE2 16-byte vectorized byte-scan (`pcmpeqb + pmovmskb + bsf`) for:
+#   loop pos < len and (__mem_ld8(src + pos) [& 0xFF]) != ch { pos = pos + 1 }
+# Uses only scratch regs (rax, rdx, r9, r10, r11, xmm0, xmm1) — safe inside nested promoted loops!
+fn try_sse2_byte_scan(ct: i64) -> i64 {
+    if g_bounds_chk == 1 or g_in_test == 1 or g_mock_cnt > 0 or g_win64 == 1 or g_cov_mode == 1 { return -1 }
+    if tok.kind[ct] != 1 or tok.kind[ct + 1] != 20 or tok.kind[ct + 2] != 1 or tok.kind[ct + 3] != 1 { return -1 }
+    if tok_is(tok.start[ct + 3], tok.length[ct + 3], "and") == 0 { return -1 }
+    sl_pos = find_var_slot(tok.start[ct], tok.length[ct])
+    sl_len = find_var_slot(tok.start[ct + 2], tok.length[ct + 2])
+    if sl_pos <= 0 or sl_len <= 0 or sl_pos == sl_len { return -1 }
+    p = ct + 4
+    has_par = 0
+    if tok.kind[p] == 4 { has_par = 1; p += 1 }
+    if tok.kind[p] != 1 or tok_is(tok.start[p], tok.length[p], "__mem_ld8") == 0 or tok.kind[p + 1] != 4 { return -1 }
+    if tok.kind[p + 2] != 1 or tok.kind[p + 3] != 7 or tok.kind[p + 4] != 1 or tok.kind[p + 5] != 5 { return -1 }
+    sl_src = find_var_slot(tok.start[p + 2], tok.length[p + 2])
+    if sl_src <= 0 or sl_src == sl_pos { return -1 }
+    if find_var_slot(tok.start[p + 4], tok.length[p + 4]) != sl_pos { return -1 }
+    p += 6
+    if has_par == 1 {
+        if tok.kind[p] == 24 and tok.kind[p + 1] == 2 and tok.ival[p + 1] == 255 { p += 2 }
+        if tok.kind[p] != 5 { return -1 }
+        p += 1
+    }
+    if tok.kind[p] != 19 or tok.kind[p + 1] != 2 { return -1 }
+    ch = tok.ival[p + 1]
+    if ch < 0 or ch > 255 { return -1 }
+    p += 2
+    if tok.kind[p] != 13 { return -1 }
+    b = p + 1
+    loop tok.kind[b] == 11 { b += 1 }
+    # Body must be exactly `pos = pos + 1` or `pos += 1`
+    if tok.kind[b] != 1 or find_var_slot(tok.start[b], tok.length[b]) != sl_pos { return -1 }
+    if tok.kind[b + 1] == 32 and tok.kind[b + 2] == 2 and tok.ival[b + 2] == 1 {
+        b += 3
+    } else if tok.kind[b + 1] == 6 and tok.kind[b + 2] == 1 and find_var_slot(tok.start[b + 2], tok.length[b + 2]) == sl_pos and tok.kind[b + 3] == 7 and tok.kind[b + 4] == 2 and tok.ival[b + 4] == 1 {
+        b += 5
+    } else { return -1 }
+    loop tok.kind[b] == 11 { b += 1 }
+    if tok.kind[b] != 14 { return -1 }
+
+    # Emit SSE2 16-byte scan (fallback to scalar loop for final <16 bytes)
+    emit_load_var_rax(sl_pos); emit_hex("4989C1") # mov r9, rax
+    emit_load_var_rax(sl_len); emit_hex("4989C2") # mov r10, rax
+    emit_load_var_rax(sl_src); emit_hex("4989C3") # mov r11, rax
+    emit_hex("4C89D24C29CA4883FA10")              # mov rdx, r10; sub rdx, r9; cmp rdx, 16
+    p_skip = emit_jcc(0x8C)                       # jl .L_scalar
+    ch4 = ch | (ch << 8) | (ch << 16) | (ch << 24)
+    emit_u8(0xB8); emit_u32(ch4)                  # mov eax, ch*0x01010101
+    emit_hex("660F6EC8660F70C900")                # movd xmm1, eax; pshufd xmm1, xmm1, 0
+    v_loop = g_code_len
+    emit_hex("F3430F6F040B660F74C1660FD7C085C0")  # movdqu xmm0,[r11+r9]; pcmpeqb xmm0,xmm1; pmovmskb eax,xmm0; test eax,eax
+    p_found = emit_jcc(0x85)                      # jnz .L_found
+    emit_hex("4983C1104883EA104883FA10")          # add r9, 16; sub rdx, 16; cmp rdx, 16
+    p_back = emit_jcc(0x8D)                       # jge .L_vec
+    patch_rel32(p_back, v_loop)
+    emit_hex("4C89C8"); emit_store_var_rax(sl_pos) # mov rax, r9; store pos (tail <16 B)
+    p_tail = emit_jmp()                           # jmp .L_scalar
+    patch_rel32(p_found, g_code_len)
+    emit_hex("0FBCC04901C14C89C8")                # bsf eax, eax; add r9, rax; mov rax, r9
+    emit_store_var_rax(sl_pos)
+    p_done = emit_jmp()                           # jmp .L_loop_end (exact match found!)
+    patch_rel32(p_skip, g_code_len)
+    patch_rel32(p_tail, g_code_len)
+    return p_done
+}

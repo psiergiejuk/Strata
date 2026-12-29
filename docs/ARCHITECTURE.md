@@ -103,11 +103,11 @@ test "threshold and SIMD count" {
 | `31_diag.core` | 651 | Structured diagnostics (`E1001`, `E2001`–`E2006`, `E2008`, `E2009`), Levenshtein hints, JSON escaper & snippets |
 | `32_decls.core` | 1,399 | Global declarations `var`/`enum`/`struct`/`type`, static `table` initializers, constant-expression evaluation (`E8024`, `E8032`–`E8034`) |
 | `34_rodata_write.core` | 245 | `.rodata` write diagnostic (`E8030`): a literal/`const [..]`/`buf` passed to a writing `[]u8` parameter is rejected at the call site |
-| `35_simd_kernels.core` | 1,465 | 3-tier SIMD microkernels (AVX-512 / AVX2+FMA / scalar) |
-| `36_loop_opt.core` | 1,548 | Intra-function loop & addressing optimizations (`.bss` column folding, SIB addressing, `cmp`+`jcc` fusion, hot locals in `r12..r15`) |
+| `35_simd_kernels.core` | 1,532 | 3-tier SIMD microkernels (AVX-512 / AVX2+FMA / SSE2 byte-scan / scalar) |
+| `36_loop_opt.core` | 1,550 | Intra-function loop & addressing optimizations (`.bss` column folding, SIB addressing, `cmp`+`jcc` fusion, hot locals in `r12..r15`) |
 | `37_inline_tco.core` | 1,542 | Leaf single-expression-function inlining, direct TCO, scaled-LEA peephole, AVX2 loop auto-vectorizer, and safe global-`var` LICM |
 | `39_parse_guards.core` | 77 | First-contact parse guards: `E1006` (unknown annotation is rejected instead of swallowed) and `W1001` (`fn main` declared but never called) |
-| `40_stmt_fn.core` | 4,788 | Statements, control flow, `match`, `scope`/`defer`, `fn`/UFCS, tests, contracts |
+| `40_stmt_fn.core` | 4,790 | Statements, control flow, `match`, `scope`/`defer`, `fn`/UFCS, tests, contracts |
 | `50_emitters.core` | 1,209 | W^X ELF64 (+ `STRACAP` trailer), `--vulkan` dynamic ELF64, Windows PE32+ (+ dynamic IAT & optional `.rsrc` `.ico`) |
 | `70_main.core` | 397 | CLI flag parser (`--icon`, `--target`, `--stack-budget`, `--log-*`) & entry |
 | `75_analysis.core` | 361 | Static analysis helpers (unused/escape/effect checks) |
