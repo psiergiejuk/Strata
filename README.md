@@ -122,9 +122,10 @@ Every STRATA layer compiles down to the same zero-`libc` W^X native binary; high
 | **`1024×1024` GEMV (`M=1`) / Narrow (`M=8`)** | **`0.012 ms` / `0.058 ms`** | — | — | LLM decode: **`~349 GB/s`** effective `GEMV` + deterministic `Split-K` |
 | **`1024×1024` Pinned H2D Upload (4 MB)** | **`0.342 ms`** | — | — | `cuMemAllocHost` + `cuMemcpyHtoDAsync` (`~12.3 GB/s` PCIe) |
 | **`1024×1024` FP16 Tensor Core GEMM** | **`0.131 ms`** (`16.39 TFLOP/s`) | `0.102 ms` (`21.06 TFLOP/s`) | — | **`16.39 TFLOP/s`** pure-STRATA PTX pipelined `ldmatrix` + `mma.sync` (`14/14` GPU tests + determinism PASS) |
-| **`datapipe` 4-Slot Dual-Stream (`256²`/`512²`/`1024²`)** | **`2.65×` / `2.53×` / `2.38×`** | — | — | 2 persistent CPU workers + `cu_stream_xfer` PCIe overlap ([datapipe_bench.core](examples/datapipe_bench.core), `max_err=0.0`) |
-| **`rcache` GPU Residency Cache (`256²`/`512²`/`1024²`)** | **`1.66×` / `1.79×` / `1.48×`** | — | — | LRU + `in_flight` execution-safety pin, **`76 MB`** PCIe saved ([rcache_bench.core](examples/rcache_bench.core), `max_err=0.0`) |
-| **`std.sho` CPU PrepCache + `rcache` (`256²`/`512²`/`1024²`)** | **`6.12×` / `7.05×` / `6.02×`** | — | — | 64B-aligned pinned RAM prep cache + RAM↔VRAM coherence ([sho_bench.core](examples/sho_bench.core), `max_err=0.0`) |
+| **`datapipe` 4-Slot Dual-Stream (`256²`/`512²`/`1024²`)** | **`2.92×` / `2.53×` / `2.38×`** | — | — | 2 persistent CPU workers + `cu_stream_xfer` PCIe overlap ([datapipe_bench.core](examples/datapipe_bench.core), `max_err=0.0`) |
+| **`rcache` GPU Residency Cache (`256²`/`512²`/`1024²`)** | **`1.70×` / `1.83×` / `1.48×`** | — | — | LRU + `in_flight` execution-safety pin, **`76 MB`** PCIe saved ([rcache_bench.core](examples/rcache_bench.core), `max_err=0.0`) |
+| **`std.sho` CPU PrepCache + `rcache` (`256²`/`512²`/`1024²`)** | **`6.34×` / `7.06×` / `6.07×`** | — | — | 64B-aligned pinned RAM prep cache + RAM↔VRAM coherence ([sho_bench.core](examples/sho_bench.core), `max_err=0.0`) |
+| **`std.sho` Stream Lookahead Prefetch (`512² × 8` unique)** | **`1.95×`** (`8.22 → 4.21 ms/b`) | — | — | 2 persistent CPU workers (`prefetch_submit`), 0 cache hits needed ([sho_bench.core](examples/sho_bench.core), `max_err=0.0`) |
 
 **2) Laptop CPU (`AVX2+FMA`) & Integrated GPU (`--vulkan` SPIR-V 1.3)** — measured on Linux `x86_64` (15 W **Intel Core i5-8265U** + **Intel UHD Graphics 620** via Mesa ANV; [tensor_bench.core](examples/tensor_bench.core) · [vulkan_bench.core](examples/vulkan_bench.core) · [tensor_gpu_suite.core](examples/tensor_gpu_suite.core), `163 KB` static zero-`libc` ELF64):
 
