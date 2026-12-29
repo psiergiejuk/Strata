@@ -6,8 +6,14 @@
 > between the `v0.9.19` tag and `v0.9.98` (`git log v0.9.19..v0.9.98`); per-version prose for the skipped
 > numbers does not exist and will not be invented here.
 
-## Unreleased
+## [0.9.110] — 2026-12-29
 
+- **Release `v0.9.110` — Real-World Benchmark Suite, Compiler/GPU Optimizations & Windows Native Toolchain:**
+  - **8 Real-World End-to-End Benchmarks (`benchmarks/real/`) + append-only `benchmark_log.jsonl` + zero-Python `scripts/bench_real.sh`** (`--record`, `--check`, `--import`) and head-to-head external comparison (`benchmarks/real/compare_external.py` vs C `-O2`/`-O3`, Rust `-O`, Go, PyTorch, TensorFlow, `llama.cpp`) on Intel Core i5-8265U + UHD 620 Vulkan and Kaggle Xeon AVX-512 + NVIDIA Tesla T4 CUDA.
+  - **CPU & Compiler codegen (`compiler/src/`):** dual-entry register calling convention (`rdi`/`rsi`/`rdx`/`rcx`) for internal calls, 3-op `LEA` fusion (`lea rax, [rcx + rax*2 ± imm8]`), SSE2 byte-scan (`memchr`), and persistent spin-wait tensor worker pool (`std/tensor_nn.core`) — `cpu_transformer_block` drops to `1.44 ms` on laptop (`2.38×` faster than PyTorch oneDNN) and `2.29 ms` on Kaggle Xeon (faster than PyTorch `2.37 ms` and TF `5.76 ms`), `cpu_json_stream` `#1` ahead of Rust `-O` and C `-O3`.
+  - **GPU / CUDA & `std.sho`:** 8-row × 64-col K-unroll ×4 `strata_splitk_f32` PTX kernel in `std/cuda.core` (Tesla T4 `gpu_transformer_prefill` `0.65 ms`, `gpu_llm_decode` `0.24 ms`, `gpu_mlp_train` `22.3 ms` — `~8×` faster than PyTorch), plus `std.sho` Spectral Hash Oscillator with early wave-0 prefetch and async Vulkan batching.
+  - **Windows native toolchain (`bin/win/*.exe`):** cross-compiled static PE32+ binaries (`stratac.exe`, `strata-c67.exe`, `strata-core-level.exe`, `strata-doc.exe`, `strata-pack.exe`) split cleanly from `bin/linux/*`.
+  - **Language, formatter & diagnostics (`v0.9.101–v0.9.109` consolidated):** struct-by-value parameters/returns, `f64` struct field typing, function pointers (`36_fnptr.core`), `strata fmt` (`tools/strata_fmt.core`), canonical `docs/ERRORS.md` (55 error codes `E1001`–`E9006`), `scripts/equiv.sh`, and stack-guard hardening.
 - **`tensor_core.softmax` (f64) liczy wiersze na `get_threads()` wątkach — wynik bajt w bajt ten sam
   (2026-12-20):** ścieżka f32 (`tensor_nn.softmax_f32`/`layernorm_f32`/`gelu_f32`) miała podział pracy na
   wątki, ale wariant f64 w `tensor_core` był szeregowy: max, odejmowanie, suma i skala szły jednym rdzeniem,

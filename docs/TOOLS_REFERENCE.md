@@ -1,8 +1,8 @@
-# STRATA Tools & Observability Reference (`0.9.100`)
+# STRATA Tools & Observability Reference (`0.9.110`)
 
-Complete reference for all **34** native zero-Python CLI commands (incl. `core-level`, `fuzz`, `project` alias; the 8 package commands `sync`/`update`/`add`/`remove`/`list`/`tree`/`cache`/`search` are covered in [PACKAGES.md](PACKAGES.md)), the **Flight Recorder (`std.log` + `strata log`)**, **DevSystem & Process Control Center (`strata dev`)**, **`strata core-level`**, **`strata test`**, **`strata xray` / `ir`**, **`strata verify`**, **`strata fuzz`**, **`strata mutate`**, and **`strata debug`**.
+Complete reference for all **35** native zero-Python CLI commands (incl. `core-level`, `fuzz`, `fmt`, `project` alias; the 8 package commands `sync`/`update`/`add`/`remove`/`list`/`tree`/`cache`/`search` are covered in [PACKAGES.md](PACKAGES.md)), the **Flight Recorder (`std.log` + `strata log`)**, **DevSystem & Process Control Center (`strata dev`)**, **`strata core-level`**, **`strata test`**, **`strata xray` / `ir`**, **`strata verify`**, **`strata fuzz`**, **`strata mutate`**, and **`strata debug`**.
 
-Every command runs natively via `build/strata` (behind `./strata`), its **11 companion core binaries** (incl. `strata-core-level`, `strata-c67`, `strata-repl`), and **2 standalone editor/agent adapters** (`strata-lsp`, `strata-mcp`) — **14 zero-Python binaries** built by `make bootstrap`. Run `./strata features` for machine-readable capabilities. Runnable `Core 6/7` class-syntax demos live in `examples/c67/`.
+Every command runs natively via `build/strata` (behind `./strata`), its **12 companion core binaries** (incl. `strata-core-level`, `strata-c67`, `strata-repl`, `strata-fmt`), and **2 standalone editor/agent adapters** (`strata-lsp`, `strata-mcp`) — **15 zero-Python binaries** built by `make bootstrap`. Run `./strata features` for machine-readable capabilities. Runnable `Core 6/7` class-syntax demos live in `examples/c67/`.
 
 ---
 

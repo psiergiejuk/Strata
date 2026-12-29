@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <strong>v0.9.100</strong> (2026-12-27) · <strong>117</strong> Core 8 blocks · <strong>71</strong> <code>std.*</code> modules · <code>112</code> test files / <code>395</code> tests · Windows PE32+ + Linux ELF64
+  <strong>v0.9.110</strong> (2026-12-29) · <strong>117</strong> Core 8 blocks · <strong>71</strong> <code>std.*</code> modules · <code>119</code> test files / <code>413</code> tests · Windows PE32+ + Linux ELF64
 </p>
 
 <p align="center">
@@ -50,12 +50,12 @@
 ## Benchmarks
 
 Benchmarks are split cleanly by layer so memory-model tradeoffs stay explicit:
-- **Part A — `STRATA Core 0–4`** *(native `0.9.100`, zero GC, zero ARC — static/arena; plus `Core 5` Tensor/Vulkan)*
+- **Part A — `STRATA Core 0–4`** *(native `0.9.110`, zero GC, zero ARC — static/arena; plus `Core 5` Tensor/Vulkan/CUDA)*
 - **Part B — `STRATA Core 6` & `Core 7`** *(prototype `exp/core67/*` — `Core 6`: zero-GC OOP on arena + `deinit`; `Core 7`: slab ARC/Perceus, zero tracing GC/STW)*
 
 ---
 
-### Part A — `STRATA Core 0–4` (Zero GC, Zero ARC; Native `0.9.100`)
+### Part A — `STRATA Core 0–4` (Zero GC, Zero ARC; Native `0.9.110`)
 
 #### A0. Real-World End-to-End Benchmark Suite (`benchmarks/real/`, Logged History in `benchmark_log.jsonl`)
 

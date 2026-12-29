@@ -213,7 +213,7 @@ All commands run natively via `build/strata` with zero Python:
 | Package archive / lockfile | `STRSPKG\x01` / `strata.lock` `2.0` | Deterministic packing, traversal protection, SemVer 2.0.0, optional HMAC-SHA256 index `.sig` |
 | Behavioural equivalence | `scripts/equiv.sh` (`v0.9.104`) | same stdout **and** exit code for every build mode (`-g`, `--protect`, `--emit-seccomp`, `--profile hardened`, `--stack-budget`) plus `strata run` vs the built binary, and bit-identical rebuilds — **x86-64 Linux/ELF only**; arm64 is compared only when `qemu-aarch64` is installed, PE/Windows is out of scope |
 | Golden Rules gate | `scripts/check_golden.sh` G1–G9 | Zero Python, zero `libc`/W^X (15 binaries incl. `strata-core-level`, `strata-c67`, `strata-repl`, `strata-fmt`), `features` sync (71 modules, `0 E6010`), no `malloc`/`free`/`extern "C"` in `std/`, size ratchets, shared helpers, budgets (`stratac<=768K`, zapas >= 16K), doc link integrity |
-| IDE / Agent adapters | `strata-lsp` `0.9.100` / `strata-mcp` `0.9.100` | JSON-RPC 2.0 LSP (diagnostics + hints + live `strata-core-level` `E6000`–`E6010`/`E6900`, `documentSymbol`, `hover`) and MCP `2024-11-05` (`strata_features`/`check`/`xray`/`test`, opt-in `strata_build`) |
+| IDE / Agent adapters | `strata-lsp` `0.9.110` / `strata-mcp` `0.9.110` | JSON-RPC 2.0 LSP (diagnostics + hints + live `strata-core-level` `E6000`–`E6010`/`E6900`, `documentSymbol`, `hover`) and MCP `2024-11-05` (`strata_features`/`check`/`xray`/`test`, opt-in `strata_build`) |
 
 ---
 
