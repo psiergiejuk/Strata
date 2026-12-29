@@ -69,7 +69,7 @@ Measured on Linux `x86_64` (**Intel Core i5-8265U 4C/8T** + **Intel UHD Graphics
 | 10 | **[gpu_sho_ingest](benchmarks/real/gpu_sho_ingest.core)** (`8×512²` CPU norm+GPU) | **18.54 ms** | — | — | — | — | 14.31 ms | 15.71 ms | 28.57 ms | **`+54%` vs TF** (`3.20×` speedup via `std.sho`) |
 | 11 | **[gpu_deep_net_train](benchmarks/real/gpu_deep_net_train.core)** (`2.13M` params, 4 layers, 20 steps) | **289.14 ms** | — | — | — | — | 273.94 ms | — | 280.80 ms | **`95%` PyTorch / `97%` TF** on 15W UHD 620 |
 | 12 | **[gpu_large_net_train](benchmarks/real/gpu_large_net_train.core)** (`16.9M` params, 6 layers, 10 steps) | **2286.7 ms** | — | — | — | — | 1887.8 ms | — | 1947.3 ms | **`83–85%` PyTorch/TF** (~260 GF, 15W UHD 620) |
-| 13 | **[gpu_xlarge_net_train](benchmarks/real/gpu_xlarge_net_train.core)** (`67.6M` params, 6 layers, 5 steps) | **4966.8 ms** | — | — | — | — | — | — | — | **`~520 GFLOPs`**, fits in ~420 MB VRAM |
+| 13 | **[gpu_xlarge_net_train](benchmarks/real/gpu_xlarge_net_train.core)** (`67.6M` params, 6 layers, 5 steps) | **4966.8 ms** | — | — | — | — | 3291.1 ms | — | 3602.4 ms | **`~520 GFLOPs`** in ~420 MB VRAM (`66–73%` on 15W UHD 620) |
 | 14 | **[gpu_flash_attention](benchmarks/real/gpu_flash_attention.core)** (`H=8 S=512 D=64` causal) | **6.72 ms** | — | — | — | — | 3.91 ms | — | 10.88 ms | **`1.62×` faster than TF** (exact `f64` verified) |
 
 **Kaggle Xeon + NVIDIA Tesla T4 (`--cuda` pure-STRATA PTX 7.0 JIT vs C, PyTorch `2.11+cu130`, TensorFlow `2.21` — imported into [benchmark_log.jsonl](benchmark_log.jsonl)):**
