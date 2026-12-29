@@ -60,12 +60,14 @@ gO  = tensor_gpu.empty(S, D)
 gOut = tensor_gpu.empty(S, D)
 
 _z = tensor_gpu.set_lazy_flush(1)
-# Warmup
-_z = tensor_gpu.layernorm_into(gLn, gX, 0, 0.00001)
-_z = tensor_gpu.matmul_into(gQ, gLn, gWq)
-_z = tensor_gpu.matmul_gelu_into(gH, gQ, gW1)
-_z = tensor_gpu.matmul_into(gO, gH, gW2)
-_z = tensor_gpu.residual_layernorm_into(gOut, gO, gX, 0.00001)
+# Warmup (8 iters to bring discrete GPU boost clocks out of idle)
+for _w in 0..8 {
+    _z = tensor_gpu.layernorm_into(gLn, gX, 0, 0.00001)
+    _z = tensor_gpu.matmul_into(gQ, gLn, gWq)
+    _z = tensor_gpu.matmul_gelu_into(gH, gQ, gW1)
+    _z = tensor_gpu.matmul_into(gO, gH, gW2)
+    _z = tensor_gpu.residual_layernorm_into(gOut, gO, gX, 0.00001)
+}
 _z = tensor_gpu.sync()
 _z = tensor_gpu.to_ptr(pout, gOut)
 chk_ref = _chk_ptr(pout, S * D)
