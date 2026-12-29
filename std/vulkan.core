@@ -49,6 +49,7 @@ buf _vk_spv[16384]
 buf _vk_out[32]
 buf _vk_bufinfo[96]
 buf _vk_writes[256]
+buf _vk_boff[24]
 
 fn _p(b: []u8) -> i64 { return sys.slice_ptr(b) }
 fn _fp() -> i64 { s = _vk_fn[0..256]; return sys.slice_ptr(s) }
@@ -1194,13 +1195,15 @@ fn buf_download(h: i64, dst_ptr: i64, nbytes: i64) -> i64 {
     return _fast_copy(dst_ptr, _ld(stg, 24), nbytes)
 }
 
+fn _boffp() -> i64 { s = _vk_boff[0..24]; return sys.slice_ptr(s) }
+fn set_buf_offsets(oA: i64, oB: i64, oC: i64) -> i64 {
+    p = _boffp(); _z = _st(p, 0, oA); _z = _st(p, 8, oB); _z = _st(p, 16, oC); return 0
+}
 fn _update_dset(dset: i64, bA: i64, bB: i64, bC: i64) -> i64 {
-    dev = _ld(_sp(), 32)
-    bisl = _vk_bufinfo[0..96]
-    bi = sys.slice_ptr(bisl)
-    _z = _st(bi, 0, bA);  _z = _st(bi, 8, 0);  _z = _st(bi, 16, -1)
-    _z = _st(bi, 24, bB); _z = _st(bi, 32, 0); _z = _st(bi, 40, -1)
-    _z = _st(bi, 48, bC); _z = _st(bi, 56, 0); _z = _st(bi, 64, -1)
+    dev = _ld(_sp(), 32); bisl = _vk_bufinfo[0..96]; bi = sys.slice_ptr(bisl); op = _boffp()
+    _z = _st(bi, 0, bA);  _z = _st(bi, 8, _ld(op, 0));  _z = _st(bi, 16, -1)
+    _z = _st(bi, 24, bB); _z = _st(bi, 32, _ld(op, 8)); _z = _st(bi, 40, -1)
+    _z = _st(bi, 48, bC); _z = _st(bi, 56, _ld(op, 16)); _z = _st(bi, 64, -1)
 
     wsl = _vk_writes[0..256]
     wr = sys.slice_ptr(wsl)
@@ -1402,11 +1405,7 @@ fn relu_buf(hA: i64, hC: i64, n: i64) -> i64 { return ewise_buf(4, hA, 0, hC, n,
 fn scale_buf(hA: i64, alpha: f64, hC: i64, n: i64) -> i64 { return ewise_buf(5, hA, 0, hC, n, alpha) }
 fn gelu_buf(hA: i64, hC: i64, n: i64) -> i64 { return ewise_buf(6, hA, 0, hC, n, 0.0) }
 
-fn set_matmul_variant(v: i64) -> i64 {
-    if v != 0 and v != 1 { return -1 }
-    _z = _st(_psp(), 56, v)
-    return 0
-}
+fn set_matmul_variant(v: i64) -> i64 { if v != 0 and v != 1 { return -1 }; _z = _st(_psp(), 56, v); return 0 }
 fn matmul_variant() -> i64 { return _ld(_psp(), 56) }
 
 fn matmul_buf_ep_v(hA: i64, hB: i64, hC: i64, m: i64, n: i64, k: i64, ep: i64, variant: i64) -> i64 {
@@ -1424,9 +1423,7 @@ fn matmul_buf_ep_v(hA: i64, hB: i64, hC: i64, m: i64, n: i64, k: i64, ep: i64, v
     return _dispatch_buf(7, bA, bB, bC, tp + 600, 16, (n + 63) / 64, (m + 63) / 64)
 }
 
-fn matmul_buf_ep(hA: i64, hB: i64, hC: i64, m: i64, n: i64, k: i64, ep: i64) -> i64 {
-    return matmul_buf_ep_v(hA, hB, hC, m, n, k, ep, matmul_variant())
-}
+fn matmul_buf_ep(hA: i64, hB: i64, hC: i64, m: i64, n: i64, k: i64, ep: i64) -> i64 { return matmul_buf_ep_v(hA, hB, hC, m, n, k, ep, matmul_variant()) }
 
 fn matmul_buf(hA: i64, hB: i64, hC: i64, m: i64, n: i64, k: i64) -> i64 { return matmul_buf_ep(hA, hB, hC, m, n, k, 0) }
 fn matmul_relu_buf(hA: i64, hB: i64, hC: i64, m: i64, n: i64, k: i64) -> i64 { return matmul_buf_ep(hA, hB, hC, m, n, k, 1) }

@@ -179,67 +179,25 @@ fn shutdown() -> i64 {
 }
 
 /// Begins a batched GPU command sequence (no CPU wait between ops until `batch_submit()`).
-fn batch_begin() -> i64 {
-    if _is_cu() == 1 { return 0 }
-    return vulkan.batch_begin()
-}
-
+fn batch_begin() -> i64 { if _is_cu() == 1 { return 0 }; return vulkan.batch_begin() }
 /// Submits the recorded GPU batch and waits for completion.
-fn batch_submit() -> i64 {
-    if _is_cu() == 1 { return cuda.stream_sync() }
-    return vulkan.batch_submit()
-}
-
+fn batch_submit() -> i64 { if _is_cu() == 1 { return cuda.stream_sync() }; return vulkan.batch_submit() }
 /// Flushes any pending lazy-batched GPU commands and waits for GPU completion.
-fn sync() -> i64 {
-    if _is_cu() == 1 { return cuda.stream_sync() }
-    return vulkan.flush()
-}
-
+fn sync() -> i64 { if _is_cu() == 1 { return cuda.stream_sync() }; return vulkan.flush() }
 /// Enables (1) or disables (0) automatic lazy-flush batching (default: enabled).
-/// When enabled, chained GPU ops record into a single submit and flush automatically on `to_cpu()` / `sync()`.
-fn set_lazy_flush(enable: i64) -> i64 {
-    if _is_cu() == 1 { return 0 }
-    return vulkan.set_lazy_flush(enable)
-}
-
+fn set_lazy_flush(enable: i64) -> i64 { if _is_cu() == 1 { return 0 }; return vulkan.set_lazy_flush(enable) }
 /// Returns 1 if automatic lazy-flush batching is active.
-fn lazy_flush() -> i64 {
-    if _is_cu() == 1 { return 1 }
-    return vulkan.lazy_flush()
-}
-
+fn lazy_flush() -> i64 { if _is_cu() == 1 { return 1 }; return vulkan.lazy_flush() }
 /// Returns total GPU queue submits / stream syncs executed since init or reset.
-fn submit_count() -> i64 {
-    if _is_cu() == 1 { return cuda.submit_count() }
-    return vulkan.submit_count()
-}
-
+fn submit_count() -> i64 { if _is_cu() == 1 { return cuda.submit_count() }; return vulkan.submit_count() }
 /// Resets the GPU submit counter to 0.
-fn reset_submit_count() -> i64 {
-    if _is_cu() == 1 { return cuda.reset_submit_count() }
-    return vulkan.reset_submit_count()
-}
-
+fn reset_submit_count() -> i64 { if _is_cu() == 1 { return cuda.reset_submit_count() }; return vulkan.reset_submit_count() }
 /// Submits the recorded GPU batch asynchronously (CPU continues immediately).
-fn batch_submit_async() -> GpuEvent {
-    if _is_cu() == 1 { return cuda.event_record_async() }
-    return vulkan.batch_submit_async()
-}
-
+fn batch_submit_async() -> GpuEvent { if _is_cu() == 1 { return cuda.event_record_async() }; return vulkan.batch_submit_async() }
 /// Non-blocking poll: returns 1 if async GPU batch `e` completed, 0 if still running.
-fn event_ready(e: GpuEvent) -> i64 {
-    if e <= 0 { return 1 }
-    if _is_cu() == 1 { return cuda.event_ready() }
-    return vulkan.batch_ready()
-}
-
+fn event_ready(e: GpuEvent) -> i64 { if e <= 0 { return 1 }; if _is_cu() == 1 { return cuda.event_ready() }; return vulkan.batch_ready() }
 /// Waits for async GPU batch `e` to complete.
-fn event_wait(e: GpuEvent) -> i64 {
-    if e <= 0 { return 0 }
-    if _is_cu() == 1 { return cuda.event_wait() }
-    return vulkan.batch_wait()
-}
+fn event_wait(e: GpuEvent) -> i64 { if e <= 0 { return 0 }; if _is_cu() == 1 { return cuda.event_wait() }; return vulkan.batch_wait() }
 
 /// Returns active (checked-out) GPU buffer bytes.
 fn mem_used() -> i64 { if _is_cu() == 1 { return cuda.mem_used() }; return vulkan.mem_used() }
@@ -465,8 +423,12 @@ fn batched_matmul_into(out: GpuTensor, a: GpuTensor, b: GpuTensor, batch: i64, m
     ba = __mem_ld64(mp + oa); bb = __mem_ld64(mp + ob); bc = __mem_ld64(mp + oc)
     if __mem_ld64(mp + oa + 24) < batch * m * k or __mem_ld64(mp + ob + 24) < batch * k * n or __mem_ld64(mp + oc + 24) < batch * m * n { return -1 }
     if _is_cu() == 1 { return cuda.matmul_batched_ep(ba, bb, bc, batch, m, n, k, 0) }
-    if batch == 1 { return vulkan.matmul_buf_ep(ba, bb, bc, m, n, k, 0) }
-    return -1
+    for b in 0..batch {
+        _z = vulkan.set_buf_offsets(b * m * k * 4, b * k * n * 4, b * m * n * 4)
+        _z = vulkan.matmul_buf_ep(ba, bb, bc, m, n, k, 0)
+    }
+    _z = vulkan.set_buf_offsets(0, 0, 0)
+    return 0
 }
 
 /// GPU BLAS Batched GEMM-NT (Multi-Head Attention `Q @ K^T`): `out[b] = a[b] @ b[b]^T` in 1 launch on CUDA.
@@ -477,8 +439,45 @@ fn batched_matmul_nt_into(out: GpuTensor, a: GpuTensor, b: GpuTensor, batch: i64
     ba = __mem_ld64(mp + oa); bb = __mem_ld64(mp + ob); bc = __mem_ld64(mp + oc)
     if __mem_ld64(mp + oa + 24) < batch * m * k or __mem_ld64(mp + ob + 24) < batch * n * k or __mem_ld64(mp + oc + 24) < batch * m * n { return -1 }
     if _is_cu() == 1 { return cuda.matmul_batched_ep(ba, bb, bc, batch, m, n, k, 8) }
-    if batch == 1 { return matmul_nt_into(out, a, b) }
-    return -1
+    bt = empty(k, n); obt = _gt_off(bt); bbt = __mem_ld64(mp + obt)
+    for bi in 0..batch {
+        _z = vulkan.set_buf_offsets(bi * n * k * 4, 0, 0); _z = vulkan.rowop_buf(5, bb, 0, bbt, n, k, 0.0)
+        _z = vulkan.set_buf_offsets(bi * m * k * 4, 0, bi * m * n * 4); _z = vulkan.matmul_buf_ep(ba, bbt, bc, m, n, k, 0)
+    }
+    _z = vulkan.set_buf_offsets(0, 0, 0); _z = release(bt); return 0
+}
+
+/// Fused Multi-Head FlashAttention: `out = softmax(Q @ K^T / sqrt(D)) @ V` (`[H*S, D]`, causal=0|1).
+/// On CUDA (`D<=64`): single-pass SRAM online softmax PTX kernel (`0` S×S VRAM). On Vulkan: per-head tiled fallback.
+fn flash_attention_into(out: GpuTensor, q: GpuTensor, k: GpuTensor, v: GpuTensor, heads: i64, causal: i64) -> i64 {
+    oq = _gt_off(q); ok = _gt_off(k); ov = _gt_off(v); oo = _gt_off(out)
+    if oq < 0 or ok < 0 or ov < 0 or oo < 0 or heads <= 0 { return -1 }
+    mp = _gtp(); tot_r = __mem_ld64(mp + oq + 8); dim = __mem_ld64(mp + oq + 16)
+    if (tot_r % heads) != 0 or dim <= 0 { return -1 }
+    seq = tot_r / heads; fx = dim * 1.0; sq = fx * 0.5
+    for _i in 0..8 { sq = 0.5 * (sq + fx / sq) }
+    inv_sd = 1.0 / sq
+    bq = __mem_ld64(mp + oq); bk = __mem_ld64(mp + ok); bv = __mem_ld64(mp + ov); bo = __mem_ld64(mp + oo)
+    if _is_cu() == 1 and dim <= 64 { return cuda.flash_attn_buf(bq, bk, bv, bo, heads, seq, dim, causal, inv_sd) }
+    sc = empty(seq, seq); sm = empty(seq, seq); kt = empty(dim, seq)
+    bsc = __mem_ld64(mp + _gt_off(sc)); bsm = __mem_ld64(mp + _gt_off(sm)); bkt = __mem_ld64(mp + _gt_off(kt))
+    rop = 1; if causal != 0 { rop = 2 }
+    for h in 0..heads {
+        hoff = h * seq * dim * 4
+        if _is_cu() == 1 {
+            _z = cuda.rowop_buf(5, bk, 0, bkt, seq, dim, 0.0); _z = cuda.matmul_buf_ep(bq, bkt, bsc, seq, seq, dim, 0)
+            _z = cuda.ewise_buf(5, bsc, 0, bsc, seq * seq, inv_sd); _z = cuda.rowop_buf(rop, bsc, 0, bsm, seq, seq, 0.0)
+            _z = cuda.matmul_buf_ep(bsm, bv, bo, seq, dim, seq, 0)
+        } else {
+            _z = vulkan.set_buf_offsets(hoff, 0, 0); _z = vulkan.rowop_buf(5, bk, 0, bkt, seq, dim, 0.0)
+            _z = vulkan.set_buf_offsets(hoff, 0, 0); _z = vulkan.matmul_buf_ep(bq, bkt, bsc, seq, seq, dim, 0)
+            _z = vulkan.set_buf_offsets(0, 0, 0); _z = vulkan.ewise_buf(5, bsc, 0, bsc, seq * seq, inv_sd)
+            _z = vulkan.rowop_buf(rop, bsc, 0, bsm, seq, seq, 0.0)
+            _z = vulkan.set_buf_offsets(0, hoff, hoff); _z = vulkan.matmul_buf_ep(bsm, bv, bo, seq, dim, seq, 0)
+        }
+    }
+    if _is_cu() == 0 { _z = vulkan.set_buf_offsets(0, 0, 0) }
+    _z = release(kt); _z = release(sm); _z = release(sc); return 0
 }
 
 /// GPU BLAS Level-2 GEMV: `out[M] = a[M, K] @ x[K]` (warp-shuffle parallel on CUDA, matmul on Vulkan).

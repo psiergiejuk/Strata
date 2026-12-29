@@ -1,0 +1,143 @@
+# Real-World Benchmark 10/10: GPU Multi-Head Causal FlashAttention (H=8, S=512, D=64)
+# Fused single-pass SRAM online softmax on CUDA (0 SxS VRAM) + tiled per-head fallback on Vulkan.
+# Verifies numerical accuracy against exact f64 CPU causal attention reference.
+
+import std.tensor_gpu
+import std.cuda
+import std.arena
+import std.time
+import std.math
+
+fn _sort5(p: i64) -> i64 {
+    for i in 0..5 {
+        for j in (i + 1)..5 {
+            a = __mem_ld64(p + i * 8); b = __mem_ld64(p + j * 8)
+            if b < a { _z = __mem_st64(p + i * 8, b); _z = __mem_st64(p + j * 8, a) }
+        }
+    }
+    return 0
+}
+
+fn _fill_ptr(p: i64, n: i64, seed: i64) -> i64 {
+    for i in 0..n {
+        v = (((i * 17 + seed) % 29) - 14) * 0.03
+        _z = __f32_set_at(p, i, f64_bits(v))
+    }
+    return 0
+}
+
+fn _chk_ptr(p: i64, n: i64) -> i64 {
+    s = 0.0
+    for i in 0..n { s = s + f64_from_bits(__f32_get_at(p, i)) * ((i % 7) + 1) }
+    return (f64_bits(s) >> 20) & 0x7FFFFFFF
+}
+
+fn _verify_causal_row(pq: i64, pk: i64, pv: i64, po: i64, S: i64, D: i64, head: i64, row: i64) -> f64 {
+    inv_sd = 1.0 / math.sqrt(D * 1.0)
+    hb = head * S * D
+    # Exact f64 causal online softmax for (head, row)
+    m = -1.0e30
+    l = 0.0
+    max_err = 0.0
+    # First pass: max score
+    for j in 0..(row + 1) {
+        dot = 0.0
+        for d in 0..D {
+            qv = f64_from_bits(__f32_get_at(pq, hb + row * D + d))
+            kv = f64_from_bits(__f32_get_at(pk, hb + j * D + d))
+            dot = dot + qv * kv
+        }
+        sc = dot * inv_sd
+        if sc > m { m = sc }
+    }
+    # Second pass: denom
+    for j in 0..(row + 1) {
+        dot = 0.0
+        for d in 0..D {
+            qv = f64_from_bits(__f32_get_at(pq, hb + row * D + d))
+            kv = f64_from_bits(__f32_get_at(pk, hb + j * D + d))
+            dot = dot + qv * kv
+        }
+        l = l + math.exp(dot * inv_sd - m)
+    }
+    # Third pass: check first 8 dims against GPU output
+    for d in 0..8 {
+        acc = 0.0
+        for j in 0..(row + 1) {
+            dot = 0.0
+            for k in 0..D {
+                qv = f64_from_bits(__f32_get_at(pq, hb + row * D + k))
+                kv = f64_from_bits(__f32_get_at(pk, hb + j * D + k))
+                dot = dot + qv * kv
+            }
+            w = math.exp(dot * inv_sd - m) / l
+            vv = f64_from_bits(__f32_get_at(pv, hb + j * D + d))
+            acc = acc + w * vv
+        }
+        got = f64_from_bits(__f32_get_at(po, hb + row * D + d))
+        err = got - acc
+        if err < 0.0 { err = 0.0 - err }
+        if err > max_err { max_err = err }
+    }
+    return max_err
+}
+
+if tensor_gpu.init() == 0 {
+    print("REAL_BENCH name=gpu_flash_attention backend=none median_us=0 p95_us=0 metric=0 unit=tok/s checksum=0")
+    exit(0)
+}
+bname = "vulkan"
+if cuda.available() == 1 { bname = "cuda" }
+
+H = 8; S = 512; D = 64
+N = H * S * D
+a = arena.new(N * 16 + 65536)
+pq = arena.alloc(a, N * 4)
+pk = arena.alloc(a, N * 4)
+pv = arena.alloc(a, N * 4)
+po = arena.alloc(a, N * 4)
+times = arena.alloc(a, 64)
+
+_z = _fill_ptr(pq, N, 1)
+_z = _fill_ptr(pk, N, 2)
+_z = _fill_ptr(pv, N, 3)
+
+gQ = tensor_gpu.from_ptr(pq, H * S, D)
+gK = tensor_gpu.from_ptr(pk, H * S, D)
+gV = tensor_gpu.from_ptr(pv, H * S, D)
+gO = tensor_gpu.empty(H * S, D)
+
+_z = tensor_gpu.set_lazy_flush(1)
+# Warmup + numerical correctness verification vs exact f64 CPU reference
+_z = tensor_gpu.flash_attention_into(gO, gQ, gK, gV, H, 1)
+_z = tensor_gpu.sync()
+_z = tensor_gpu.to_ptr(po, gO)
+e0 = _verify_causal_row(pq, pk, pv, po, S, D, 0, 17)
+e1 = _verify_causal_row(pq, pk, pv, po, S, D, 3, 255)
+e2 = _verify_causal_row(pq, pk, pv, po, S, D, 7, 511)
+assert(e0 < 0.005)
+assert(e1 < 0.005)
+assert(e2 < 0.005)
+chk_ref = _chk_ptr(po, N)
+
+for r in 0..5 {
+    t0 = time.monotonic_ns()
+    _z = tensor_gpu.flash_attention_into(gO, gQ, gK, gV, H, 1)
+    _z = tensor_gpu.sync()
+    dt = (time.monotonic_ns() - t0) / 1000
+    _z = __mem_st64(times + r * 8, dt)
+}
+_z = tensor_gpu.to_ptr(po, gO)
+chk = _chk_ptr(po, N)
+assert(chk == chk_ref)
+
+_z = _sort5(times)
+med_us = __mem_ld64(times + 16)
+p95_us = __mem_ld64(times + 32)
+if med_us <= 0 { med_us = 1 }
+tok_s = (S * 1000000) / med_us
+print("REAL_BENCH name=gpu_flash_attention backend={bname} median_us={med_us} p95_us={p95_us} metric={tok_s} unit=tok/s checksum={chk_ref}")
+
+_z = tensor_gpu.shutdown()
+arena.destroy(a)
+exit(0)

@@ -790,6 +790,37 @@ def bench_ml_pytorch():
     for _ in range(3):
         t0 = time.perf_counter(); step_ing(); sync(); ts.append((time.perf_counter()-t0)*1000)
     res["gpu_sho_ingest"] = statistics.median(ts)
+
+    # 5) Deep 4-Layer Neural Network Training (B=128, 512->1024->1024->512->64, 2.13M params, 20 SGD steps)
+    B, D0, D1, D2, D3, D4 = 128, 512, 1024, 1024, 512, 64
+    xd = torch.randn(B, D0, device=dev) * 0.05; yd = torch.randn(B, D4, device=dev) * 0.05
+    dw1 = (torch.randn(D0, D1, device=dev) * 0.015).requires_grad_(True)
+    dw2 = (torch.randn(D1, D2, device=dev) * 0.012).requires_grad_(True)
+    dw3 = (torch.randn(D2, D3, device=dev) * 0.012).requires_grad_(True)
+    dw4 = (torch.randn(D3, D4, device=dev) * 0.015).requires_grad_(True)
+    sync(); t0 = time.perf_counter()
+    for _ in range(20):
+        o = F.relu(F.relu(F.relu(xd @ dw1) @ dw2) @ dw3) @ dw4
+        loss = ((o - yd) ** 2).mean()
+        loss.backward()
+        with torch.no_grad():
+            for w in (dw1, dw2, dw3, dw4):
+                w -= 0.08 * w.grad; w.grad.zero_()
+    sync()
+    res["gpu_deep_net_train"] = (time.perf_counter() - t0) * 1000
+
+    # 6) Multi-Head Causal FlashAttention (H=8, S=512, D=64) via F.scaled_dot_product_attention
+    H, S, D = 8, 512, 64
+    fq = torch.randn(1, H, S, D, device=dev) * 0.1
+    fk = torch.randn(1, H, S, D, device=dev) * 0.1
+    fv = torch.randn(1, H, S, D, device=dev) * 0.1
+    F.scaled_dot_product_attention(fq, fk, fv, is_causal=True); sync()
+    ts = []
+    for _ in range(5):
+        t0 = time.perf_counter()
+        F.scaled_dot_product_attention(fq, fk, fv, is_causal=True)
+        sync(); ts.append((time.perf_counter()-t0)*1000)
+    res["gpu_flash_attention"] = statistics.median(ts)
     return res
 
 def bench_ml_tensorflow():
@@ -897,6 +928,46 @@ def bench_ml_tensorflow():
         for xb in xs: out = ing_one(xb, w).numpy()
         ts.append((time.perf_counter()-t0)*1000)
     res["gpu_sho_ingest"] = statistics.median(ts)
+
+    # 5) Deep 4-Layer Neural Network Training (B=128, 512->1024->1024->512->64, 20 SGD steps)
+    B, D0, D1, D2, D3, D4 = 128, 512, 1024, 1024, 512, 64
+    xd = tf.random.normal((B, D0))*0.05; yd = tf.random.normal((B, D4))*0.05
+    dw1 = tf.Variable(tf.random.normal((D0, D1))*0.015)
+    dw2 = tf.Variable(tf.random.normal((D1, D2))*0.012)
+    dw3 = tf.Variable(tf.random.normal((D2, D3))*0.012)
+    dw4 = tf.Variable(tf.random.normal((D3, D4))*0.015)
+    @tf.function
+    def deep_train_step():
+        with tf.GradientTape() as tape:
+            h1 = tf.nn.relu(tf.matmul(xd, dw1))
+            h2 = tf.nn.relu(tf.matmul(h1, dw2))
+            h3 = tf.nn.relu(tf.matmul(h2, dw3))
+            o = tf.matmul(h3, dw4)
+            loss = tf.reduce_mean(tf.square(o - yd))
+        gs = tape.gradient(loss, [dw1, dw2, dw3, dw4])
+        for w, g in zip((dw1, dw2, dw3, dw4), gs): w.assign_sub(0.08 * g)
+        return loss
+    _ = deep_train_step().numpy()
+    t0 = time.perf_counter()
+    for _ in range(20): l = deep_train_step()
+    _ = l.numpy()
+    res["gpu_deep_net_train"] = (time.perf_counter() - t0) * 1000
+
+    # 6) Multi-Head Causal FlashAttention (H=8, S=512, D=64)
+    H, S, D = 8, 512, 64
+    fq = tf.random.normal((H, S, D))*0.1; fk = tf.random.normal((H, S, D))*0.1; fv = tf.random.normal((H, S, D))*0.1
+    cmask = (1.0 - tf.linalg.band_part(tf.ones((S, S)), -1, 0)) * -1e9
+    inv_sd = float(D ** -0.5)
+    @tf.function
+    def tf_flash_attn(q, k, v):
+        sc = tf.matmul(q, k, transpose_b=True) * inv_sd + cmask
+        return tf.matmul(tf.nn.softmax(sc, axis=-1), v)
+    _ = tf_flash_attn(fq, fk, fv).numpy()
+    ts = []
+    for _ in range(5):
+        t0 = time.perf_counter(); _ = tf_flash_attn(fq, fk, fv).numpy()
+        ts.append((time.perf_counter()-t0)*1000)
+    res["gpu_flash_attention"] = statistics.median(ts)
     return res
 
 LLAMA_CPP_HARNESS = r"""
@@ -1137,14 +1208,14 @@ def main():
     gpu_flag = "--cuda" if os.path.exists("/dev/nvidiactl") else "--vulkan"
     st_ml = {}
     st_ml["cpu_transformer_block"], _ = bench_strata("cpu_transformer_block")
-    for b in ("gpu_transformer_prefill", "gpu_llm_decode", "gpu_mlp_train", "gpu_sho_ingest"):
+    for b in ("gpu_transformer_prefill", "gpu_llm_decode", "gpu_mlp_train", "gpu_sho_ingest", "gpu_deep_net_train", "gpu_flash_attention"):
         ms, _ = bench_strata(b, gpu_flag)
         st_ml[b] = ms
     pt = bench_ml_pytorch()
     tf = bench_ml_tensorflow()
     ll = bench_ml_llamacpp()
     print(f"  Backends: STRATA(cpu4T+{gpu_flag}) | PyTorch({pt['ver']+' '+pt['device'] if pt else 'n/a'}) | TensorFlow({tf['ver']+' '+tf['device'] if tf else 'n/a'}) | llama.cpp({ll['device'] if ll else 'n/a'})")
-    for b in ("cpu_transformer_block", "gpu_transformer_prefill", "gpu_llm_decode", "gpu_mlp_train", "gpu_sho_ingest"):
+    for b in ("cpu_transformer_block", "gpu_transformer_prefill", "gpu_llm_decode", "gpu_mlp_train", "gpu_sho_ingest", "gpu_deep_net_train", "gpu_flash_attention"):
         pt_s = f"{pt[b]:.2f} ms" if pt and b in pt else "n/a"
         tf_s = f"{tf[b]:.2f} ms" if tf and b in tf else "n/a"
         ll_s = f"{ll[b]:.2f} ms" if ll and b in ll else "n/a"

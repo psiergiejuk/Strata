@@ -275,7 +275,7 @@ Zero-libc networking with a **32-slot lock-free `atomic.cas` scratch pool** for 
 - Instanced 2D SDF batch emitters (`0 VBO`, `TRIANGLE_STRIP`, 4 verts/widget, push `8 B [res_x, res_y]`, `set=0 binding=0` `64 B/widget`): `emit_ui_batch_vert(dst_ptr: i64) -> i64` (`1,744 B`), `emit_ui_batch_frag(dst_ptr: i64) -> i64` (`2,340 B`).
 - Instanced textured/rotated sprite emitters (`0 VBO`, `TRIANGLE_STRIP`, `set=0 binding=0` `64 B/sprite` w/ `angle_rad` rotation & `flags` `bit0=flip_x`/`bit1=flip_y`, `set=0 binding=1` `OpTypeSampledImage` 2D): `emit_sprite_uv_vert(dst_ptr: i64) -> i64` (`2,932 B`), `emit_sprite_uv_frag(dst_ptr: i64) -> i64` (`540 B`).
 
-### `std.vulkan` (`1,549` L) — Opt-In Vulkan Compute Runtime (`--vulkan`)
+### `std.vulkan` (`1,546` L) — Opt-In Vulkan Compute Runtime (`--vulkan`)
 
 ### `std.sho` (`851` L) — STRATA Hardware Orchestrator (CPU Prep Cache + Worker Pool + FP16 TC + Dual-Stream + Profiler)
 - **Prep kinds:** `PREP_IDENTITY` (64B-aligned pinned copy), `PREP_NORMALIZE` (z-score), `PREP_SCALE_BIAS` (`x*p0+p1`), `PREP_TRANSPOSE` (16×16 L1-blocked), `PREP_PACK_FP16` (IEEE-754 f32→f16 bit-packing)
@@ -284,7 +284,7 @@ Zero-libc networking with a **32-slot lock-free `atomic.cas` scratch pool** for 
 - **Unified GPU Execution:** `matmul_prepared_into`, `matmul_prepared_fp16_into` (cached FP16 VRAM + `cuda.matmul_fp16_mma` Tensor Cores with FP32 fallback), `stream_matmul_batches` (3-stage CPU Workers + CUDA Copy Stream + Compute Stream)
 - **Telemetry & Profiler:** `prep_hits`, `prep_misses`, `prep_evictions`, `prep_bytes_saved`, `prep_used_bytes`, `prep_reuses`, `wait_cpu_us`, `wait_gpu_us`, `fp16_vram_hits`, `fp16_vram_misses`, `fp16_bytes_saved`, `stream_batches_total`, `stats_print`
 
-### `std.cuda` (`1,545` L) — Opt-In NVIDIA CUDA Driver API Runtime (`--cuda`, PTX 7.0 / `sm_75` JIT)
+### `std.cuda` (`1,546` L) — Opt-In NVIDIA CUDA Driver API Runtime (`--cuda`, PTX 7.0 / `sm_75` JIT)
 - Direct in-process `libcuda.so.1` via `__dl_open`/`__dl_sym`/`__ccall_arr` (zero `nvcc`, zero CUDA Toolkit, zero `cuda.h` — runs out-of-the-box on Kaggle/Colab Tesla T4, P100, V100, L4, A100, H100).
 - Embedded PTX 6.5 compute kernels (`ewise_f32` 0..6, 16x16 tiled `matmul_f32` + ReLU/GELU epilogue, 64-thread WG-coalesced `rowop_f32` for `add_bias`/`softmax`/`softmax_causal`/`layernorm`/`transpose`/`relu_backward`/`sgd_step`), VRAM memory pool + pressure limits, and async `CUstream`/`CUevent` synchronization. Auto-detected first by `std.tensor_gpu.init()`.
 - `available()`, `device_type()`, `device_name(dst_ptr, max_len)`, `init()`, `ewise_f32(op, a_ptr, b_ptr, out_ptr, n, alpha)`, `add_f32`, `sub_f32`, `mul_f32`, `div_f32`, `relu_f32`, `scale_f32`, `gelu_f32`, `matmul_f32(a_ptr, b_ptr, out_ptr, m, n, k)`, `shutdown()`.

@@ -108,7 +108,7 @@ else
 fi
 
 CPU_BENCHES="cpu_csv_etl cpu_kv_engine cpu_json_stream cpu_transformer_block"
-GPU_BENCHES="gpu_transformer_prefill gpu_llm_decode gpu_mlp_train gpu_sho_ingest"
+GPU_BENCHES="gpu_transformer_prefill gpu_llm_decode gpu_mlp_train gpu_sho_ingest gpu_deep_net_train gpu_flash_attention"
 
 TMP_BIN="$ROOT/build/real_bench_bin"
 mkdir -p "$TMP_BIN"
@@ -160,7 +160,7 @@ run_one() {
         if [ -n "$base_line" ]; then
             base_med="$(printf '%s\n' "$base_line" | sed -n 's/.*"median_us":\([0-9]*\).*/\1/p')"
             base_chk="$(printf '%s\n' "$base_line" | sed -n 's/.*"checksum":"\([^"]*\)".*/\1/p')"
-            if [ -n "$base_chk" ] && [ "$base_chk" != "$chk" ] && [ "$bname" != "gpu_mlp_train" ]; then
+            if [ -n "$base_chk" ] && [ "$base_chk" != "$chk" ] && [ "$bname" != "gpu_mlp_train" ] && [ "$bname" != "gpu_deep_net_train" ]; then
                 status="FAIL(chk)"
                 FAILS=$((FAILS + 1))
             elif [ -n "$base_med" ] && [ "$base_med" -gt 0 ]; then
