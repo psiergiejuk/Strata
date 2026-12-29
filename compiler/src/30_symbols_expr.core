@@ -740,6 +740,7 @@ fn emit_call(name_start: i64, name_len: i64) {
     adv()
     nargs = 0
     l_idx = 0
+    last_push_pos = -1
     if peek_kind() != 5 {
         loop 1 == 1 {
             aidx = g_tok_i
@@ -887,6 +888,7 @@ fn emit_call(name_start: i64, name_len: i64) {
                         diag_err(aidx, "E8025", "parameter expects a scalar (i64), got a []u8: pass p.ptr for the address or p.len for the length")
                     }
                 }
+                last_push_pos = g_code_len
                 emit_u8(0x50)
                 nargs += 1
             }
@@ -956,6 +958,12 @@ fn emit_call(name_start: i64, name_len: i64) {
             return
         }
     }
+    use_fast = 0
+    if call_fid >= 0 and was_mocked == 0 and fixed_p1 == 0 and g_sdi_used == 0 and fns.fast_off[call_fid] > 0 and nargs == fns.fast_nargs[call_fid] {
+        use_fast = 1
+        emit_fast_call_args(nargs, last_push_pos)
+        fixed_p1 = fns.fast_off[call_fid] + 1
+    }
     emit_u8(0xE8)
     lim_need("call_relocs", g_creloc_cnt, 65536)
     cr = g_creloc_cnt
@@ -966,10 +974,10 @@ fn emit_call(name_start: i64, name_len: i64) {
     call_relocs.mod_id[cr] = g_cur_mod
     call_relocs.req_mod[cr] = saved_req_mod
     call_relocs.caller_fid_p1[cr] = g_cur_fid_p1
-    call_relocs.target_fid_p1[cr] = 0
+    if use_fast == 1 { call_relocs.target_fid_p1[cr] = call_fid + 1 } else { call_relocs.target_fid_p1[cr] = 0 }
     g_creloc_cnt = cr + 1
     emit_u32(0)
-    if nargs > 0 { emit_hu32("4881C4", nargs * 8) }
+    if nargs > 0 and use_fast == 0 { emit_hu32("4881C4", nargs * 8) }
     g_expr_is_f64 = 0
     g_expr_is_slice = 0
     g_expr_nt_p1 = 0

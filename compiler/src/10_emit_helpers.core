@@ -1031,3 +1031,62 @@ fn emit_frame_buf(bid: i64, total_bytes: i64) {
     emit_hu32("48C7C1", al / 8)
     emit_hex("FCF348AB")
 }
+
+# Dual-entry function prologue:
+# - Stack entry (fns.code_off[fid]): loads 1..4 args from [rsp+8+...] into rdi/rsi/rdx/rcx, falls through.
+# - Fast register entry (fns.fast_off[fid]): receives 1..4 args directly in rdi/rsi/rdx/rcx (0 stack push/add rsp!).
+fn emit_fn_prologue_args(fid: i64, is_clone: i64, nparams: i64, ret_sid_p1: i64, out_slot: i64, allow_fast: i64) -> i64 {
+    if allow_fast == 1 and is_clone == 0 and g_bounds_chk == 0 and nparams >= 1 and nparams <= 4 and ret_sid_p1 == 0 {
+        for pi in 0..nparams {
+            sdisp = 8 + (nparams - 1 - pi) * 8
+            if pi == 0 { emit_hex("488B7C24") }
+            else if pi == 1 { emit_hex("488B7424") }
+            else if pi == 2 { emit_hex("488B5424") }
+            else { emit_hex("488B4C24") }
+            emit_u8(sdisp)
+        }
+        fns.fast_off[fid] = g_code_len
+        fns.fast_nargs[fid] = nparams
+        emit_hex("554889E54881EC")
+        p_fr = g_code_len
+        emit_u32(512)
+        if nparams >= 1 { emit_hex("48897DF8") }
+        if nparams >= 2 { emit_hex("488975F0") }
+        if nparams >= 3 { emit_hex("488955E8") }
+        if nparams >= 4 { emit_hex("48894DE0") }
+        return p_fr
+    }
+    if is_clone == 0 { fns.fast_off[fid] = 0; fns.fast_nargs[fid] = 0 }
+    emit_hex("554889E54881EC")
+    p_fr2 = g_code_len
+    emit_u32(512)
+    arg_shift = 0
+    if ret_sid_p1 > 0 {
+        arg_shift = 8
+        emit_hu32("488B85", 16)
+        emit_hu32("488985", 0 - out_slot * 8)
+    }
+    for pi in 0..nparams {
+        arg_disp = 16 + arg_shift + (nparams - 1 - pi) * 8
+        loc_disp = 0 - (pi + 1) * 8
+        emit_hu32("488B85", arg_disp)
+        emit_hu32("488985", loc_disp)
+    }
+    return p_fr2
+}
+
+# Loads 1..4 call arguments into rdi, rsi, rdx, rcx for fast register-entry call (0 `add rsp` after call).
+fn emit_fast_call_args(nargs: i64, last_push_pos: i64) {
+    if last_push_pos == g_code_len - 1 and code[last_push_pos] == 0x50 {
+        g_code_len = last_push_pos
+        if nargs == 1 { emit_hex("4889C7"); return }
+        if nargs == 2 { emit_hex("4889C65F"); return }
+        if nargs == 3 { emit_hex("4889C25E5F"); return }
+        emit_hex("4889C15A5E5F")
+        return
+    }
+    if nargs >= 4 { emit_u8(0x59) }
+    if nargs >= 3 { emit_u8(0x5A) }
+    if nargs >= 2 { emit_u8(0x5E) }
+    if nargs >= 1 { emit_u8(0x5F) }
+}
