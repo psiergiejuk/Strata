@@ -1,0 +1,195 @@
+# Real-World Benchmark 14: Analytical DB Engine — Hash Join + GROUP BY + Top-K Min-Heap
+# Schema: customers (32,768 rows) JOIN orders (300,000 rows) ON cust_id
+# Query:
+#   SELECT c.tier, SUM(o.amount * (100 - c.disc) / 100), COUNT(*)
+#   FROM orders o JOIN customers c ON o.cust_id = c.cust_id
+#   WHERE o.status = 1 AND o.amount BETWEEN 5000 AND 45000
+#   GROUP BY c.tier
+#   + Top-32 highest-net orders (ORDER BY net DESC, order_id DESC LIMIT 32) via O(N log K) min-heap.
+
+import std.arena
+import std.mem
+import std.time
+
+fn _sort5(p: i64) -> i64 {
+    for i in 0..5 {
+        for j in (i + 1)..5 {
+            a = __mem_ld64(p + i * 8); b = __mem_ld64(p + j * 8)
+            if b < a { _z = __mem_st64(p + i * 8, b); _z = __mem_st64(p + j * 8, a) }
+        }
+    }
+    return 0
+}
+
+fn _heap_sift_down(hk: i64, hv: i64, n: i64, idx: i64) -> i64 {
+    i = idx
+    loop 1 == 1 {
+        l = i * 2 + 1
+        if l >= n { break }
+        sm = l
+        r = l + 1
+        if r < n {
+            kl = __mem_ld64(hk + l * 8); kr = __mem_ld64(hk + r * 8)
+            if kr < kl or (kr == kl and __mem_ld64(hv + r * 8) < __mem_ld64(hv + l * 8)) { sm = r }
+        }
+        ki = __mem_ld64(hk + i * 8); ks = __mem_ld64(hk + sm * 8)
+        if ks < ki or (ks == ki and __mem_ld64(hv + sm * 8) < __mem_ld64(hv + i * 8)) {
+            vi = __mem_ld64(hv + i * 8); vs = __mem_ld64(hv + sm * 8)
+            _z = __mem_st64(hk + i * 8, ks); _z = __mem_st64(hv + i * 8, vs)
+            _z = __mem_st64(hk + sm * 8, ki); _z = __mem_st64(hv + sm * 8, vi)
+            i = sm
+        } else {
+            break
+        }
+    }
+    return 0
+}
+
+fn _build_cust_idx(c_id: i64, c_tier: i64, c_disc: i64, idx_k: i64, idx_v: i64) -> i64 {
+    i = 0
+    loop i < 32768 {
+        cid = i * 11 + 501
+        tier = (i * 7 + 1) & 7
+        disc = (i * 5 + 3) & 15
+        _z = __mem_st64(c_id + i * 8, cid)
+        _z = __mem_st64(c_tier + i * 8, tier)
+        _z = __mem_st64(c_disc + i * 8, disc)
+        slot = ((cid * 2654435761) >> 16) & 65535
+        loop __mem_ld64(idx_k + slot * 8) != 0 {
+            slot = (slot + 1) & 65535
+        }
+        _z = __mem_st64(idx_k + slot * 8, cid)
+        # Pack (tier << 8) | disc in idx_v for 1-probe cache-local join!
+        _z = __mem_st64(idx_v + slot * 8, (tier << 8) | disc)
+        i = i + 1
+    }
+    return 0
+}
+
+fn _join_and_topk(o_id: i64, o_cid: i64, o_amt: i64, o_st: i64, idx_k: i64, idx_v: i64, t_sum: i64, t_cnt: i64, hk: i64, hv: i64) -> i64 {
+    hsz = 0
+    row = 0
+    loop row < 300000 {
+        if __mem_ld64(o_st + row * 8) == 1 {
+            amt = __mem_ld64(o_amt + row * 8)
+            if amt >= 5000 and amt <= 45000 {
+                cid = __mem_ld64(o_cid + row * 8)
+                slot = ((cid * 2654435761) >> 16) & 65535
+                loop 1 == 1 {
+                    k = __mem_ld64(idx_k + slot * 8)
+                    if k == cid {
+                        pk = __mem_ld64(idx_v + slot * 8)
+                        tier = pk >> 8
+                        disc = pk & 255
+                        net = (amt * (100 - disc)) / 100
+                        _z = __mem_st64(t_sum + tier * 8, __mem_ld64(t_sum + tier * 8) + net)
+                        _z = __mem_st64(t_cnt + tier * 8, __mem_ld64(t_cnt + tier * 8) + 1)
+                        oid = __mem_ld64(o_id + row * 8)
+                        if hsz < 32 {
+                            _z = __mem_st64(hk + hsz * 8, net)
+                            _z = __mem_st64(hv + hsz * 8, oid)
+                            # Sift up
+                            ci = hsz
+                            hsz = hsz + 1
+                            loop ci > 0 {
+                                pr = (ci - 1) >> 1
+                                kp = __mem_ld64(hk + pr * 8); kc = __mem_ld64(hk + ci * 8)
+                                if kc < kp or (kc == kp and __mem_ld64(hv + ci * 8) < __mem_ld64(hv + pr * 8)) {
+                                    vp = __mem_ld64(hv + pr * 8); vc = __mem_ld64(hv + ci * 8)
+                                    _z = __mem_st64(hk + pr * 8, kc); _z = __mem_st64(hv + pr * 8, vc)
+                                    _z = __mem_st64(hk + ci * 8, kp); _z = __mem_st64(hv + ci * 8, vp)
+                                    ci = pr
+                                } else {
+                                    break
+                                }
+                            }
+                        } else {
+                            rk = __mem_ld64(hk)
+                            if net > rk or (net == rk and oid > __mem_ld64(hv)) {
+                                _z = __mem_st64(hk, net)
+                                _z = __mem_st64(hv, oid)
+                                _z = _heap_sift_down(hk, hv, 32, 0)
+                            }
+                        }
+                        break
+                    }
+                    if k == 0 { break }
+                    slot = (slot + 1) & 65535
+                }
+            }
+        }
+        row = row + 1
+    }
+    return hsz
+}
+
+fn _run_join_once(c_id: i64, c_tier: i64, c_disc: i64, o_id: i64, o_cid: i64, o_amt: i64, o_st: i64, idx_k: i64, idx_v: i64, t_sum: i64, t_cnt: i64, hk: i64, hv: i64) -> i64 {
+    _z = mem.zero(idx_k, 65536 * 8)
+    _z = mem.zero(t_sum, 64)
+    _z = mem.zero(t_cnt, 64)
+    _z = _build_cust_idx(c_id, c_tier, c_disc, idx_k, idx_v)
+    hsz = _join_and_topk(o_id, o_cid, o_amt, o_st, idx_k, idx_v, t_sum, t_cnt, hk, hv)
+    # Sort Top-K descending by (net, order_id)
+    for i in 0..hsz {
+        for j in (i + 1)..hsz {
+            ki = __mem_ld64(hk + i * 8); kj = __mem_ld64(hk + j * 8)
+            vi = __mem_ld64(hv + i * 8); vj = __mem_ld64(hv + j * 8)
+            if kj > ki or (kj == ki and vj > vi) {
+                _z = __mem_st64(hk + i * 8, kj); _z = __mem_st64(hv + i * 8, vj)
+                _z = __mem_st64(hk + j * 8, ki); _z = __mem_st64(hv + j * 8, vi)
+            }
+        }
+    }
+    chk = 0
+    for t in 0..8 {
+        chk = chk + __mem_ld64(t_sum + t * 8) * (t + 3) + __mem_ld64(t_cnt + t * 8) * 17
+    }
+    for i in 0..hsz {
+        chk = (chk ^ (__mem_ld64(hk + i * 8) * 131 + __mem_ld64(hv + i * 8))) + i
+    }
+    return chk
+}
+
+a = arena.new(16 * 1024 * 1024)
+NC = 32768; NO = 300000; CAP = 65536
+c_id   = arena.alloc(a, NC * 8)
+c_tier = arena.alloc(a, NC * 8)
+c_disc = arena.alloc(a, NC * 8)
+o_id   = arena.alloc(a, NO * 8)
+o_cid  = arena.alloc(a, NO * 8)
+o_amt  = arena.alloc(a, NO * 8)
+o_st   = arena.alloc(a, NO * 8)
+idx_k  = arena.alloc(a, CAP * 8)
+idx_v  = arena.alloc(a, CAP * 8)
+t_sum  = arena.alloc(a, 64)
+t_cnt  = arena.alloc(a, 64)
+hk     = arena.alloc(a, 256)
+hv     = arena.alloc(a, 256)
+times  = arena.alloc(a, 64)
+
+# Populate orders fact table once before timed OLAP runs
+for r in 0..NO {
+    _z = __mem_st64(o_id + r * 8, r + 1)
+    _z = __mem_st64(o_cid + r * 8, ((r * 7919 + 13) & 32767) * 11 + 501)
+    _z = __mem_st64(o_amt + r * 8, 100 + ((r * 9973 + 37) % 50000))
+    _z = __mem_st64(o_st + r * 8, (r * 3 + 1) & 3)
+}
+
+chk_ref = _run_join_once(c_id, c_tier, c_disc, o_id, o_cid, o_amt, o_st, idx_k, idx_v, t_sum, t_cnt, hk, hv)
+
+for r in 0..5 {
+    t0 = time.monotonic_ns()
+    chk = _run_join_once(c_id, c_tier, c_disc, o_id, o_cid, o_amt, o_st, idx_k, idx_v, t_sum, t_cnt, hk, hv)
+    dt = (time.monotonic_ns() - t0) / 1000
+    assert(chk == chk_ref)
+    _z = __mem_st64(times + r * 8, dt)
+}
+
+_z = _sort5(times)
+med_us = __mem_ld64(times + 16)
+p95_us = __mem_ld64(times + 32)
+if med_us <= 0 { med_us = 1 }
+kops = (332768 * 1000) / med_us
+print("REAL_BENCH name=cpu_db_olap_join backend=cpu median_us={med_us} p95_us={p95_us} metric={kops} unit=kops/s checksum={chk_ref}")
+arena.destroy(a)
+exit(0)

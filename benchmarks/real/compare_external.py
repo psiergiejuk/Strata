@@ -1454,6 +1454,243 @@ def bench_sqlite_db():
     ms, chk = run_once()
     return ms, chk
 
+C_JOIN = r"""
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+static uint64_t now_ns(void) {
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+static void sift_down(int64_t *hk, int64_t *hv, int n, int i) {
+    for (;;) {
+        int l = i * 2 + 1; if (l >= n) break;
+        int sm = l, r = l + 1;
+        if (r < n && (hk[r] < hk[l] || (hk[r] == hk[l] && hv[r] < hv[l]))) sm = r;
+        if (hk[sm] < hk[i] || (hk[sm] == hk[i] && hv[sm] < hv[i])) {
+            int64_t tk = hk[i], tv = hv[i]; hk[i] = hk[sm]; hv[i] = hv[sm]; hk[sm] = tk; hv[sm] = tv; i = sm;
+        } else break;
+    }
+}
+static int64_t run_once(int64_t *o_id, int64_t *o_cid, int64_t *o_amt, int64_t *o_st, int64_t *ik, int64_t *iv) {
+    memset(ik, 0, 65536 * 8);
+    int64_t t_sum[8] = {0}, t_cnt[8] = {0}, hk[32], hv[32];
+    for (int64_t i = 0; i < 32768; i++) {
+        int64_t cid = i * 11 + 501, tier = (i * 7 + 1) & 7, disc = (i * 5 + 3) & 15;
+        uint64_t slot = (((uint64_t)cid * 2654435761ULL) >> 16) & 65535ULL;
+        while (ik[slot] != 0) slot = (slot + 1) & 65535ULL;
+        ik[slot] = cid; iv[slot] = (tier << 8) | disc;
+    }
+    int hsz = 0;
+    for (int r = 0; r < 300000; r++) {
+        if (o_st[r] == 1 && o_amt[r] >= 5000 && o_amt[r] <= 45000) {
+            int64_t cid = o_cid[r];
+            uint64_t slot = (((uint64_t)cid * 2654435761ULL) >> 16) & 65535ULL;
+            while (ik[slot] != 0) {
+                if (ik[slot] == cid) {
+                    int64_t pk = iv[slot], tier = pk >> 8, disc = pk & 255;
+                    int64_t net = (o_amt[r] * (100 - disc)) / 100, oid = o_id[r];
+                    t_sum[tier] += net; t_cnt[tier]++;
+                    if (hsz < 32) {
+                        hk[hsz] = net; hv[hsz] = oid; int ci = hsz++;
+                        while (ci > 0) {
+                            int pr = (ci - 1) >> 1;
+                            if (hk[ci] < hk[pr] || (hk[ci] == hk[pr] && hv[ci] < hv[pr])) {
+                                int64_t tk = hk[pr], tv = hv[pr]; hk[pr] = hk[ci]; hv[pr] = hv[ci]; hk[ci] = tk; hv[ci] = tv; ci = pr;
+                            } else break;
+                        }
+                    } else if (net > hk[0] || (net == hk[0] && oid > hv[0])) {
+                        hk[0] = net; hv[0] = oid; sift_down(hk, hv, 32, 0);
+                    }
+                    break;
+                }
+                slot = (slot + 1) & 65535ULL;
+            }
+        }
+    }
+    for (int i = 0; i < hsz; i++) for (int j = i+1; j < hsz; j++)
+        if (hk[j] > hk[i] || (hk[j] == hk[i] && hv[j] > hv[i])) {
+            int64_t tk = hk[i], tv = hv[i]; hk[i] = hk[j]; hv[i] = hv[j]; hk[j] = tk; hv[j] = tv;
+        }
+    int64_t chk = 0;
+    for (int t = 0; t < 8; t++) chk += t_sum[t] * (t + 3) + t_cnt[t] * 17;
+    for (int i = 0; i < hsz; i++) chk = (chk ^ (hk[i] * 131 + hv[i])) + i;
+    return chk;
+}
+int main(void) {
+    int64_t *o_id = malloc(300000*8), *o_cid = malloc(300000*8), *o_amt = malloc(300000*8), *o_st = malloc(300000*8);
+    int64_t *ik = malloc(65536*8), *iv = malloc(65536*8);
+    for (int64_t r = 0; r < 300000; r++) {
+        o_id[r] = r + 1; o_cid[r] = ((r * 7919 + 13) & 32767) * 11 + 501;
+        o_amt[r] = 100 + ((r * 9973 + 37) % 50000); o_st[r] = (r * 3 + 1) & 3;
+    }
+    int64_t ref = run_once(o_id, o_cid, o_amt, o_st, ik, iv);
+    uint64_t ts[5];
+    for (int r = 0; r < 5; r++) { uint64_t t0 = now_ns(); int64_t c = run_once(o_id, o_cid, o_amt, o_st, ik, iv); ts[r] = (now_ns()-t0)/1000; if (c != ref) return 2; }
+    for (int i = 0; i < 5; i++) for (int j = i+1; j < 5; j++) if (ts[j] < ts[i]) { uint64_t t = ts[i]; ts[i] = ts[j]; ts[j] = t; }
+    printf("%llu %lld\n", (unsigned long long)ts[2], (long long)ref);
+    return 0;
+}
+"""
+
+RS_JOIN = r"""
+use std::time::Instant;
+fn sift_down(hk: &mut [i64; 32], hv: &mut [i64; 32], mut i: usize) {
+    loop {
+        let l = i * 2 + 1; if l >= 32 { break; }
+        let mut sm = l; let r = l + 1;
+        if r < 32 && (hk[r] < hk[l] || (hk[r] == hk[l] && hv[r] < hv[l])) { sm = r; }
+        if hk[sm] < hk[i] || (hk[sm] == hk[i] && hv[sm] < hv[i]) { hk.swap(i, sm); hv.swap(i, sm); i = sm; } else { break; }
+    }
+}
+fn run_once(o_id: &[i64], o_cid: &[i64], o_amt: &[i64], o_st: &[i64], ik: &mut [i64], iv: &mut [i64]) -> i64 {
+    ik.fill(0);
+    let mut t_sum = [0i64; 8]; let mut t_cnt = [0i64; 8]; let mut hk = [0i64; 32]; let mut hv = [0i64; 32];
+    for i in 0..32768i64 {
+        let cid = i * 11 + 501; let tier = (i * 7 + 1) & 7; let disc = (i * 5 + 3) & 15;
+        let mut slot = (((cid as u64).wrapping_mul(2654435761u64)) >> 16) as usize & 65535;
+        while ik[slot] != 0 { slot = (slot + 1) & 65535; }
+        ik[slot] = cid; iv[slot] = (tier << 8) | disc;
+    }
+    let mut hsz = 0usize;
+    for r in 0..300000usize {
+        if o_st[r] == 1 && o_amt[r] >= 5000 && o_amt[r] <= 45000 {
+            let cid = o_cid[r];
+            let mut slot = (((cid as u64).wrapping_mul(2654435761u64)) >> 16) as usize & 65535;
+            while ik[slot] != 0 {
+                if ik[slot] == cid {
+                    let pk = iv[slot]; let tier = (pk >> 8) as usize; let disc = pk & 255;
+                    let net = (o_amt[r] * (100 - disc)) / 100; let oid = o_id[r];
+                    t_sum[tier] += net; t_cnt[tier] += 1;
+                    if hsz < 32 {
+                        hk[hsz] = net; hv[hsz] = oid; let mut ci = hsz; hsz += 1;
+                        while ci > 0 {
+                            let pr = (ci - 1) >> 1;
+                            if hk[ci] < hk[pr] || (hk[ci] == hk[pr] && hv[ci] < hv[pr]) { hk.swap(pr, ci); hv.swap(pr, ci); ci = pr; } else { break; }
+                        }
+                    } else if net > hk[0] || (net == hk[0] && oid > hv[0]) {
+                        hk[0] = net; hv[0] = oid; sift_down(&mut hk, &mut hv, 0);
+                    }
+                    break;
+                }
+                slot = (slot + 1) & 65535;
+            }
+        }
+    }
+    for i in 0..hsz { for j in (i+1)..hsz { if hk[j] > hk[i] || (hk[j] == hk[i] && hv[j] > hv[i]) { hk.swap(i, j); hv.swap(i, j); } } }
+    let mut chk = 0i64;
+    for t in 0..8 { chk += t_sum[t] * (t as i64 + 3) + t_cnt[t] * 17; }
+    for i in 0..hsz { chk = (chk ^ (hk[i] * 131 + hv[i])) + i as i64; }
+    chk
+}
+fn main() {
+    let mut o_id = vec![0i64; 300000]; let mut o_cid = vec![0i64; 300000];
+    let mut o_amt = vec![0i64; 300000]; let mut o_st = vec![0i64; 300000];
+    for r in 0..300000usize {
+        o_id[r] = (r + 1) as i64; o_cid[r] = (((r * 7919 + 13) & 32767) as i64) * 11 + 501;
+        o_amt[r] = 100 + (((r * 9973 + 37) % 50000) as i64); o_st[r] = ((r * 3 + 1) & 3) as i64;
+    }
+    let mut ik = vec![0i64; 65536]; let mut iv = vec![0i64; 65536];
+    let ref_c = run_once(&o_id, &o_cid, &o_amt, &o_st, &mut ik, &mut iv);
+    let mut ts = [0u128; 5];
+    for r in 0..5 { let t0 = Instant::now(); let c = run_once(&o_id, &o_cid, &o_amt, &o_st, &mut ik, &mut iv); ts[r] = t0.elapsed().as_micros(); assert_eq!(c, ref_c); }
+    ts.sort(); println!("{} {}", ts[2], ref_c);
+}
+"""
+
+GO_JOIN = r"""
+package main
+import ("fmt"; "sort"; "time")
+func siftDown(hk, hv *[32]int64, i int) {
+    for {
+        l := i*2 + 1; if l >= 32 { break }
+        sm, r := l, l+1
+        if r < 32 && (hk[r] < hk[l] || (hk[r] == hk[l] && hv[r] < hv[l])) { sm = r }
+        if hk[sm] < hk[i] || (hk[sm] == hk[i] && hv[sm] < hv[i]) { hk[i], hk[sm] = hk[sm], hk[i]; hv[i], hv[sm] = hv[sm], hv[i]; i = sm } else { break }
+    }
+}
+func runOnce(oId, oCid, oAmt, oSt, ik, iv []int64) int64 {
+    clear(ik)
+    var tSum, tCnt [8]int64; var hk, hv [32]int64
+    for i := int64(0); i < 32768; i++ {
+        cid, tier, disc := i*11+501, (i*7+1)&7, (i*5+3)&15
+        slot := int((uint64(cid)*2654435761) >> 16) & 65535
+        for ik[slot] != 0 { slot = (slot + 1) & 65535 }
+        ik[slot] = cid; iv[slot] = (tier << 8) | disc
+    }
+    hsz := 0
+    for r := 0; r < 300000; r++ {
+        if oSt[r] == 1 && oAmt[r] >= 5000 && oAmt[r] <= 45000 {
+            cid := oCid[r]
+            slot := int((uint64(cid)*2654435761) >> 16) & 65535
+            for ik[slot] != 0 {
+                if ik[slot] == cid {
+                    pk := iv[slot]; tier, disc := pk>>8, pk&255
+                    net, oid := (oAmt[r]*(100-disc))/100, oId[r]
+                    tSum[tier] += net; tCnt[tier]++
+                    if hsz < 32 {
+                        hk[hsz], hv[hsz] = net, oid; ci := hsz; hsz++
+                        for ci > 0 {
+                            pr := (ci - 1) >> 1
+                            if hk[ci] < hk[pr] || (hk[ci] == hk[pr] && hv[ci] < hv[pr]) { hk[pr], hk[ci] = hk[ci], hk[pr]; hv[pr], hv[ci] = hv[ci], hv[pr]; ci = pr } else { break }
+                        }
+                    } else if net > hk[0] || (net == hk[0] && oid > hv[0]) {
+                        hk[0], hv[0] = net, oid; siftDown(&hk, &hv, 0)
+                    }
+                    break
+                }
+                slot = (slot + 1) & 65535
+            }
+        }
+    }
+    for i := 0; i < hsz; i++ { for j := i+1; j < hsz; j++ { if hk[j] > hk[i] || (hk[j] == hk[i] && hv[j] > hv[i]) { hk[i], hk[j] = hk[j], hk[i]; hv[i], hv[j] = hv[j], hv[i] } } }
+    var chk int64
+    for t := int64(0); t < 8; t++ { chk += tSum[t]*(t+3) + tCnt[t]*17 }
+    for i := 0; i < hsz; i++ { chk = (chk ^ (hk[i]*131 + hv[i])) + int64(i) }
+    return chk
+}
+func main() {
+    oId, oCid, oAmt, oSt := make([]int64, 300000), make([]int64, 300000), make([]int64, 300000), make([]int64, 300000)
+    for r := int64(0); r < 300000; r++ {
+        oId[r] = r + 1; oCid[r] = ((r*7919 + 13) & 32767)*11 + 501
+        oAmt[r] = 100 + (r*9973+37)%50000; oSt[r] = (r*3 + 1) & 3
+    }
+    ik, iv := make([]int64, 65536), make([]int64, 65536)
+    ref := runOnce(oId, oCid, oAmt, oSt, ik, iv)
+    ts := make([]int64, 5)
+    for r := 0; r < 5; r++ { t0 := time.Now(); c := runOnce(oId, oCid, oAmt, oSt, ik, iv); ts[r] = time.Since(t0).Microseconds(); if c != ref { panic("chk") } }
+    sort.Slice(ts, func(i, j int) bool { return ts[i] < ts[j] })
+    fmt.Printf("%d %d\n", ts[2], ref)
+}
+"""
+
+def bench_sqlite_join():
+    import sqlite3
+    con = sqlite3.connect(":memory:", isolation_level=None)
+    cur = con.cursor()
+    cur.execute("CREATE TABLE customers (cust_id INTEGER PRIMARY KEY, tier INTEGER, disc INTEGER)")
+    cur.execute("CREATE TABLE orders (order_id INTEGER, cust_id INTEGER, amount INTEGER, status INTEGER)")
+    custs = [(i * 11 + 501, (i * 7 + 1) & 7, (i * 5 + 3) & 15) for i in range(32768)]
+    ords = [(r + 1, ((r * 7919 + 13) & 32767) * 11 + 501, 100 + ((r * 9973 + 37) % 50000), (r * 3 + 1) & 3) for r in range(300000)]
+    cur.execute("BEGIN")
+    cur.executemany("INSERT INTO customers VALUES (?,?,?)", custs)
+    cur.executemany("INSERT INTO orders VALUES (?,?,?,?)", ords)
+    cur.execute("COMMIT")
+    t0 = time.perf_counter()
+    t_sum = [0] * 8; t_cnt = [0] * 8
+    for tier, s, c in cur.execute("SELECT c.tier, SUM((o.amount*(100-c.disc))/100), COUNT(*) FROM orders o JOIN customers c ON o.cust_id=c.cust_id WHERE o.status=1 AND o.amount BETWEEN 5000 AND 45000 GROUP BY c.tier"):
+        t_sum[tier] = s; t_cnt[tier] = c
+    top = cur.execute("SELECT (o.amount*(100-c.disc))/100 AS net, o.order_id FROM orders o JOIN customers c ON o.cust_id=c.cust_id WHERE o.status=1 AND o.amount BETWEEN 5000 AND 45000 ORDER BY net DESC, o.order_id DESC LIMIT 32").fetchall()
+    dt_ms = (time.perf_counter() - t0) * 1000
+    con.close()
+    chk = sum(t_sum[t] * (t + 3) + t_cnt[t] * 17 for t in range(8))
+    for i, (net, oid) in enumerate(top):
+        chk = (chk ^ (net * 131 + oid)) + i
+    return dt_ms, str(chk)
+
 def main():
     print("\n=== 1. Real-World CPU Benchmarks: STRATA vs C (-O3) vs Rust (-O) vs Go (exact checksum match) ===")
     with tempfile.TemporaryDirectory() as td:
@@ -1462,6 +1699,7 @@ def main():
             ("cpu_kv_engine", C_KV, RS_KV, GO_KV),
             ("cpu_json_stream", C_JSON, RS_JSON, GO_JSON),
             ("cpu_db_engine", C_DB, RS_DB, GO_DB),
+            ("cpu_db_olap_join", C_JOIN, RS_JOIN, GO_JOIN),
         ]:
             s_ms, s_chk = bench_strata(bname)
             row = {"STRATA": f"{s_ms:.2f} ms"}
@@ -1498,6 +1736,10 @@ def main():
             if bname == "cpu_db_engine":
                 sq_ms, sq_chk = bench_sqlite_db()
                 assert sq_chk == s_chk, f"SQLite checksum mismatch {sq_chk} != {s_chk}"
+                row["SQLite3"] = f"{sq_ms:.2f} ms"
+            elif bname == "cpu_db_olap_join":
+                sq_ms, sq_chk = bench_sqlite_join()
+                assert sq_chk == s_chk, f"SQLite join checksum mismatch {sq_chk} != {s_chk}"
                 row["SQLite3"] = f"{sq_ms:.2f} ms"
             print(f"  {bname:16s} | " + " | ".join(f"{k}: {v}" for k, v in row.items()) + f" | chk={s_chk} [MATCH]")
 

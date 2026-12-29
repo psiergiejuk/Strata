@@ -109,7 +109,7 @@ else
     GPU_FLAG=""
 fi
 
-CPU_BENCHES="cpu_csv_etl cpu_kv_engine cpu_json_stream cpu_db_engine cpu_transformer_block"
+CPU_BENCHES="cpu_csv_etl cpu_kv_engine cpu_json_stream cpu_db_engine cpu_db_olap_join cpu_transformer_block"
 GPU_BENCHES="gpu_transformer_prefill gpu_llm_decode gpu_mlp_train gpu_sho_ingest gpu_deep_net_train gpu_large_net_train gpu_xlarge_net_train gpu_flash_attention"
 
 TMP_BIN="$ROOT/build/real_bench_bin"
@@ -188,7 +188,7 @@ run_one() {
             status="NEW"
             # Even on a new host, cross-host exact-int CPU checksums must still match!
             case "$bname" in
-                cpu_csv_etl|cpu_kv_engine|cpu_json_stream|cpu_db_engine)
+                cpu_csv_etl|cpu_kv_engine|cpu_json_stream|cpu_db_engine|cpu_db_olap_join)
                     any_line="$(awk -v bn="$bname" 'index($0, "\"bench\":\"" bn "\"") { last = $0 } END { print last }' "$LOG")"
                     any_chk="$(printf '%s\n' "$any_line" | sed -n 's/.*"checksum":"\([^"]*\)".*/\1/p')"
                     if [ -n "$any_chk" ] && [ "$any_chk" != "$chk" ]; then
