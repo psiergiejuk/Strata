@@ -78,15 +78,16 @@ Measured on Linux `x86_64` (**Intel Core i5-8265U 4C/8T** + **Intel UHD Graphics
 | 1 | **`cpu_csv_etl`** (`200K` CSV rows) | **6.58 ms** (`766 MB/s`) | 6.92 ms | 6.32 ms | — | — | **Beats C `-O2`**, `96%` C `-O3` |
 | 2 | **`cpu_kv_engine`** (`300K` KV ops) | **5.29 ms** (`56.7M ops/s`) | 4.32 ms | 4.42 ms | — | — | `82%` of C `-O2` |
 | 3 | **`cpu_json_stream`** (`50K` NDJSON) | **2.87 ms** (`1,051 MB/s`) | 3.03 ms | 3.09 ms | — | — | **`#1` — >1 GB/s, beats C `-O2` & C `-O3`!** |
-| 4 | **`cpu_transformer_block`** (`S=128 D=256`) | **2.21 ms** (`56.5k tok/s`) | — | — | 2.44–5.50 ms | 5.00 ms | **`#1` — beats PyTorch oneDNN & `2.26×` vs TF!** |
-| 5 | **`gpu_transformer_prefill`** (`S=256 D=512`) | **0.57 ms** (`450k tok/s`) | — | — | 0.53 ms | 2.00 ms | **`3.5×` vs TensorFlow, `93%` cuBLAS!** |
-| 6 | **`gpu_llm_decode`** (`M=8 D=1024`) | **0.24 ms** (`32.8k tok/s`) | — | — | 0.16 ms | 0.77 ms | **`3.2×` vs TensorFlow**, 8-row Split-K PTX |
-| 7 | **`gpu_mlp_train`** (`37K` params, 100 steps) | **21.60 ms** (`4,629 steps/s`) | — | — | 184.34 ms | 58.02 ms | **`#1` — `8.5×` faster than PyTorch, `2.69×` vs TF!** |
-| 8 | **`gpu_sho_ingest`** (`8×512²` Dual-Stream) | **10.71 ms** (`746 b/s`) | — | — | 11.57 ms | 10.48 ms *(GPU norm)* | **Beats PyTorch CUDA!** |
-| 9 | **`gpu_deep_net_train`** (`2.13M` params, 20 steps) | **35.57 ms** (`508 steps/s`) | — | — | 24.24 ms | 22.82 ms | `68%` PyTorch cuBLAS (0 cuBLAS) |
-| 10 | **`gpu_large_net_train`** (`16.9M` params, 10 steps) | **143.25 ms** (`69 steps/s`) | — | — | 99.60 ms | 113.25 ms | `70–79%` cuBLAS (`matmul_nt_into`, ~260 GF) |
-| 11 | **`gpu_xlarge_net_train`** (`67.6M` params, 5 steps) | **212.10 ms** (`23 steps/s`) | — | — | 170.51 ms | 175.51 ms | **`80%` PyTorch cuBLAS / `82%` TF** (~520 GF, 0 cuBLAS!) |
-| 12 | **`gpu_flash_attention`** (`H=8 S=512 D=64` causal) | **0.82 ms** (`619k tok/s`) | — | — | 0.36 ms | 1.79 ms | **`2.18×` faster than TF GPU!** (PTX 7.0 SRAM FlashAttention-2) |
+| 4 | **`cpu_db_engine`** (`200K` OLTP+OLAP DB) | **9.90 ms** (`50.5M ops/s`) | 4.58 ms | 4.62 ms | — | — | **`38.3×` faster than SQLite 3 (`379.6 ms`)!** |
+| 5 | **`cpu_transformer_block`** (`S=128 D=256`) | **2.21 ms** (`58.0k tok/s`) | — | — | 2.86 ms | 5.71 ms | **`#1` — beats PyTorch oneDNN & `2.58×` vs TF!** |
+| 6 | **`gpu_transformer_prefill`** (`S=256 D=512`) | **0.57 ms** (`450k tok/s`) | — | — | 0.53 ms | 2.00 ms | **`3.5×` vs TensorFlow, `93%` cuBLAS!** |
+| 7 | **`gpu_llm_decode`** (`M=8 D=1024`) | **0.24 ms** (`32.8k tok/s`) | — | — | 0.16 ms | 0.77 ms | **`3.2×` vs TensorFlow**, 8-row Split-K PTX |
+| 8 | **`gpu_mlp_train`** (`37K` params, 100 steps) | **21.60 ms** (`4,629 steps/s`) | — | — | 184.34 ms | 58.02 ms | **`#1` — `8.5×` faster than PyTorch, `2.69×` vs TF!** |
+| 9 | **`gpu_sho_ingest`** (`8×512²` Dual-Stream) | **10.71 ms** (`746 b/s`) | — | — | 11.57 ms | 10.48 ms *(GPU norm)* | **Beats PyTorch CUDA!** |
+| 10 | **`gpu_deep_net_train`** (`2.13M` params, 20 steps) | **32.73 ms** (`610 steps/s`) | — | — | 28.44 ms | 22.78 ms | **`87%` PyTorch cuBLAS** (0 cuBLAS) |
+| 11 | **`gpu_large_net_train`** (`16.9M` params, 10 steps) | **143.25 ms** (`69 steps/s`) | — | — | 99.60 ms | 113.25 ms | `70–79%` cuBLAS (`matmul_nt_into`, ~260 GF) |
+| 12 | **`gpu_xlarge_net_train`** (`67.6M` params, 5 steps) | **197.63 ms** (`25 steps/s`) | — | — | 171.40 ms | 155.38 ms | **`87%` PyTorch cuBLAS** (~520 GF, 0 cuBLAS!) |
+| 13 | **`gpu_flash_attention`** (`H=8 S=512 D=64` causal) | **0.82 ms** (`620k tok/s`) | — | — | 0.36 ms | 1.84 ms | **`2.24×` faster than TF GPU!** (PTX 7.0 SRAM FlashAttention-2) |
 
 Reproduce or check for regressions: `./scripts/bench_real.sh` · `./scripts/bench_real.sh --check [--strict]` · remote/Kaggle import: `./scripts/bench_real.sh --print-jsonl > t4.jsonl` → `./scripts/bench_real.sh --import t4.jsonl`.
 *(Default builds remain 100% static and `PT_INTERP`-free; pass `--cuda` for NVIDIA `libcuda.so.1` PTX JIT or `--vulkan` for `libvulkan.so.1` SPIR-V 1.3 compute dispatch — `std.tensor_gpu.init()` auto-selects CUDA → Vulkan → CPU. Additional prototype benchmarks: `Core 6/7` OOP & slab ARC/Perceus in [docs/CORE6_CORE7.md](docs/CORE6_CORE7.md), TPU/XLA StableHLO in [suite/tpu_bench/README.md](suite/tpu_bench/README.md).)*
