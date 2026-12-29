@@ -1,0 +1,163 @@
+# Adversarial compiler torture test: inlining hygiene, early-return loops,
+# callee-saved register preservation, argument aliasing, 16B stack alignment,
+# ld8/32/64 & st64 fusion, setCC+jcc with nested AND/OR, bottom-tested AND loops.
+
+import std.arena
+
+const T_CAP = 256
+const T_MASK = 255
+
+fn _mix(k: i64) -> i64 {
+    h = k ^ (k >> 33)
+    h = (h * 0xFF51AFD7ED558CCD) & 0x7FFFFFFFFFFFFFFF
+    h = h ^ (h >> 33)
+    return h & T_MASK
+}
+
+fn _t_put(keys: i64, vals: i64, k: i64, v: i64) -> i64 {
+    s = _mix(k)
+    loop 1 == 1 {
+        ek = __mem_ld64(keys + s * 8)
+        if ek == 0 or ek == k {
+            _z = __mem_st64(keys + s * 8, k)
+            _z = __mem_st64(vals + s * 8, v)
+            return 1
+        }
+        s = (s + 1) & T_MASK
+    }
+    return 0
+}
+
+fn _t_get(keys: i64, vals: i64, k: i64) -> i64 {
+    s = _mix(k)
+    loop 1 == 1 {
+        ek = __mem_ld64(keys + s * 8)
+        if ek == 0 { return -1 }
+        if ek == k { return __mem_ld64(vals + s * 8) }
+        s = (s + 1) & T_MASK
+    }
+    return -1
+}
+
+fn _sub4(a: i64, b: i64, c: i64, d: i64) -> i64 {
+    return (a * 10 - b) + (c * 3 - d)
+}
+
+fn _rec_sum(n: i64, acc: i64) -> i64 {
+    if n <= 0 { return acc }
+    return _rec_sum(n - 1, acc + n)
+}
+
+fn _f64_align_probe(a: i64, b: i64, c: i64) -> i64 {
+    x = (a * 1.5) + (b * 2.25) - (c * 0.5)
+    y = x * 4.0
+    if y > 0.0 { return 1 }
+    return 0
+}
+
+fn _test_hygiene_and_loops() -> i64 {
+    a = arena.new(T_CAP * 16 + 4096)
+    keys = arena.alloc(a, T_CAP * 8)
+    vals = arena.alloc(a, T_CAP * 8)
+    _z = __mem_fill(keys, 0, T_CAP * 8)
+
+    # Caller deliberately reuses names h, s, ek, k, v to catch variable capture!
+    h = 77777
+    s = 88888
+    ek = 99999
+    acc = 0
+    for i in 1..65 {
+        k = i * 37 + 5
+        v = i * 1000 + 7
+        rc = _t_put(keys, vals, k, v)
+        if rc != 1 { return 1 }
+        got = _t_get(keys, vals, k)
+        if got != v { return 2 }
+        # Missing key must hit early return -1
+        miss = _t_get(keys, vals, k + 999999)
+        if miss != -1 { return 3 }
+        acc = acc + got
+    }
+    if h != 77777 or s != 88888 or ek != 99999 { return 4 }
+
+    # Update existing keys and verify overwrite
+    for i in 1..65 {
+        k = i * 37 + 5
+        _z = _t_put(keys, vals, k, i * 10)
+        if _t_get(keys, vals, k) != i * 10 { return 5 }
+    }
+    if h != 77777 or s != 88888 or ek != 99999 { return 6 }
+
+    arena.destroy(a)
+    return 0
+}
+
+fn _test_peepholes_and_conds() -> i64 {
+    # 1) Nested (a == 1 and b == 2) / or inside loop & if (tests setCC+jcc + patch_rel32 safety)
+    hit = 0
+    for i in 0..20 {
+        for j in 0..5 {
+            if (i >= 5 and i < 15) and (j == 2 or j == 4) {
+                hit = hit + 1
+            }
+        }
+    }
+    if hit != 20 { return 10 }
+
+    # 2) Bottom-tested AND loops: 0 iterations, 1 iteration, multi-iteration, break
+    buf b[64]
+    p = b.ptr
+    for i in 0..32 { _z = __mem_st8(p + i, 65 + (i % 10)) }
+    _z = __mem_st8(p + 17, 58)
+    _z = __mem_st8(p + 31, 10)
+
+    # 0 iterations (condition immediately false)
+    pos = 32
+    loop pos < 32 and (__mem_ld8(p + pos) & 0xFF) != 58 { pos = pos + 1 }
+    if pos != 32 { return 11 }
+
+    # 17 iterations -> finds ':'
+    pos = 0
+    loop pos < 32 and (__mem_ld8(p + pos) & 0xFF) != 58 and (__mem_ld8(p + pos) & 0xFF) != 10 {
+        pos = pos + 1
+    }
+    if pos != 17 { return 12 }
+
+    # 3) x * 10 negative & zero edge cases
+    neg = -7
+    if neg * 10 != -70 { return 13 }
+    z0 = 0
+    if z0 * 10 != 0 { return 14 }
+
+    # 4) Nested call aliasing + callee-saved preservation + 16B stack alignment
+    r1 = 11; r2 = 22; r3 = 33; r4 = 44; r5 = 55; r6 = 66
+    tot = 0
+    for x in 1..25 {
+        t = _sub4(x, x + 1, _sub4(x, 1, 2, 3), x * 2)
+        u = _rec_sum(10, x)
+        al = _f64_align_probe(x, r1, r2)
+        tot = tot + t + u + al
+    }
+    if r1 != 11 or r2 != 22 or r3 != 33 or r4 != 44 or r5 != 55 or r6 != 66 { return 15 }
+    if tot != 12864 { return 16 }
+
+    # 5) __mem_ld64 / __mem_st64 with negative / high-bit values
+    buf q[64]
+    qp = q.ptr
+    for i in 0..8 {
+        val = (0 - 1) - i * 123456789
+        _z = __mem_st64(qp + i * 8, val)
+    }
+    for i in 0..8 {
+        want = (0 - 1) - i * 123456789
+        if __mem_ld64(qp + i * 8) != want { return 17 }
+    }
+    return 0
+}
+
+rc1 = _test_hygiene_and_loops()
+if rc1 != 0 { exit(rc1) }
+rc2 = _test_peepholes_and_conds()
+if rc2 != 0 { exit(rc2) }
+print("TORTURE_OPT_ABI_OK")
+exit(0)

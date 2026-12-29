@@ -307,13 +307,10 @@ fn emit_nt_mismatch(tok_idx: i64, exp_nt: i64, act_nt: i64, fn_s: i64, fn_l: i64
 
 
 fn find_or_add_var(start: i64, length: i64) -> i64 {
+    sl = find_var_slot(start, length)
+    if sl > 0 { return sl }
     base = g_var_base
     cnt = g_var_cnt
-    i = base
-    loop i < cnt {
-        if spans_eq(vars.start[i], vars.length[i], start, length) == 1 { return (i - base) + 1 }
-        i += 1
-    }
     vars.start[cnt] = start
     vars.length[cnt] = length
     vars.nt_p1[cnt] = 0
@@ -1522,24 +1519,11 @@ fn parse_primary() -> i64 {
             return 0
         }
         if tok_is(ns, nl, "__mem_ld64") == 1 and peek_kind() == 4 {
-            adv()
-            parse_expr()
-            eat(5)
-            emit_hex("488B00")
-            g_expr_is_f64 = 0
-            return 0
+            emit_mem_ld_w(8); g_expr_is_f64 = 0; return 0
         }
         if try_emit_mem_intrinsic(ns, nl) == 1 { g_expr_is_f64 = 0; return 0 }
         if tok_is(ns, nl, "__mem_st64") == 1 and peek_kind() == 4 {
-            adv()
-            parse_expr()
-            emit_u8(0x50)
-            eat(15)
-            parse_expr()
-            eat(5)
-            emit_hex("5948890131C0")
-            g_expr_is_f64 = 0
-            return 0
+            emit_mem_st_w(8); g_expr_is_f64 = 0; return 0
         }
         if (tok_is(ns, nl, "__atomic_load") == 1 or tok_is(ns, nl, "__atomic_store") == 1 or tok_is(ns, nl, "__atomic_add") == 1 or tok_is(ns, nl, "__atomic_cas") == 1 or tok_is(ns, nl, "__atomic_fence") == 1) and peek_kind() == 4 {
             adv()

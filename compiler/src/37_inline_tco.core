@@ -20,7 +20,7 @@ fn _fn_params_all_i64(fid: i64) -> i64 {
 
 fn mark_fn_inlineable(fid: i64, expr_tok: i64, end_tok: i64, nparams: i64) {
     fns.inl_expr[fid] = 0
-    if nparams < 0 or nparams > 3 { return }
+    if nparams < 0 or nparams > 4 { return }
     if _fn_params_all_i64(fid) == 0 { return }
     if fns.ret_f64[fid] != 0 or fns.ret_tagged[fid] != 0 or fns.rate[fid] != 0 or fns.owner_sid_p1[fid] != 0 { return }
     if end_tok <= expr_tok or end_tok - expr_tok > 24 { return }
@@ -87,89 +87,127 @@ fn _is_void_stmt_ok(fid: i64, p: i64, se: i64, nparams: i64) -> i64 {
     return 1
 }
 
-# Rozpoznaje `{ return expr }`, `{ v = expr1; return expr2 }` oraz 1-instrukcyjne void (`__mem_st*`, `tbl/buf[...] = ...`)
+# Rozpoznaje `{ return expr }`, `{ v = e1; ...; return eN }`, 1-instr. void oraz krótkie funkcje z pętlą (`_kv_put`/`_kv_get`)
+fn _try_mark_block_loop_inlineable(fid: i64, body_tok: i64, nparams: i64) {
+    if nparams < 0 or nparams > 4 or _fn_params_all_i64(fid) == 0 { return }
+    if fns.ret_f64[fid] != 0 or fns.ret_tagged[fid] != 0 or fns.rate[fid] != 0 or fns.owner_sid_p1[fid] != 0 { return }
+    i = body_tok + 1; d = 1; rets = 0
+    loop i < g_tok_cnt and d > 0 {
+        if i - body_tok > 90 { return }
+        tk = tok.kind[i]
+        if tk == 12 or tk == 3 or tk == 40 or tk == 37 { return }
+        if tk == 13 { d += 1 } else if tk == 14 { d -= 1 }
+        else if tk == 1 {
+            ts = tok.start[i]; tl = tok.length[i]
+            if tok_is(ts, tl, "for") == 1 or tok_is(ts, tl, "match") == 1 or tok_is(ts, tl, "when") == 1 or tok_is(ts, tl, "defer") == 1 or tok_is(ts, tl, "scope") == 1 or tok_is(ts, tl, "with") == 1 or tok_is(ts, tl, "buf") == 1 or tok_is(ts, tl, "table") == 1 or tok_is(ts, tl, "var") == 1 or tok_is(ts, tl, "fn") == 1 or tok_is(ts, tl, "core1") == 1 or tok_is(ts, tl, "block") == 1 or tok_is(ts, tl, "f64") == 1 or tok_is(ts, tl, "os") == 1 or tok_is(ts, tl, "print") == 1 or tok_is(ts, tl, "fmt") == 1 or tok_is(ts, tl, "break") == 1 or tok_is(ts, tl, "continue") == 1 or tok_is(ts, tl, "self") == 1 or tok_is(ts, tl, "Ok") == 1 or tok_is(ts, tl, "Err") == 1 or tok_is(ts, tl, "Some") == 1 or tok_is(ts, tl, "None") == 1 { return }
+            if tok_is(ts, tl, "return") == 1 { rets += 1; if rets > 12 { return } }
+            else if i + 1 < g_tok_cnt and tok.kind[i + 1] == 4 {
+                is_m = 0
+                if tok_is(ts, tl, "__mem_ld8") == 1 or tok_is(ts, tl, "__mem_ld32") == 1 or tok_is(ts, tl, "__mem_ld64") == 1 or tok_is(ts, tl, "__mem_st8") == 1 or tok_is(ts, tl, "__mem_st32") == 1 or tok_is(ts, tl, "__mem_st64") == 1 { is_m = 1 }
+                if is_m == 0 {
+                    cf = find_fn_idx_exact(fns.mod_id[fid], ts, tl)
+                    if cf < 0 or cf == fid or fns.inl_expr[cf] <= 0 { return }
+                }
+            } else if i > body_tok and tok.kind[i - 1] != 29 and tok.kind[i + 1] != 6 {
+                if tok_is(ts, tl, "if") == 0 and tok_is(ts, tl, "else") == 0 and tok_is(ts, tl, "loop") == 0 and tok_is(ts, tl, "and") == 0 and tok_is(ts, tl, "or") == 0 and tok_is(ts, tl, "not") == 0 {
+                    if find_var_slot(ts, tl) < 0 and find_const_idx(ts, tl) < 0 and find_gvar_idx(ts, tl) < 0 and find_tbl_idx(ts, tl) < 0 and find_buf_idx(ts, tl) < 0 { return }
+                }
+            }
+        }
+        i += 1
+    }
+    if d != 0 or rets == 0 { return }
+    fns.inl_expr[fid] = 0 - body_tok
+}
+
 fn mark_block_fn_inlineable(fid: i64, body_tok: i64, nparams: i64) {
+    fns.inl_expr[fid] = 0
     if tok.kind[body_tok] != 13 { return }
     p = body_tok + 1
     loop tok.kind[p] == 11 { p += 1 }
     if tok.kind[p] == 1 and tok_is(tok.start[p], tok.length[p], "return") == 1 {
-        es = p + 1
-        ee = es
-        pd = 0
+        es = p + 1; ee = es; pd = 0
         loop ee < g_tok_cnt {
-            tk = tok.kind[ee]
-            if tk == 12 { return }
+            tk = tok.kind[ee]; if tk == 12 { return }
             if pd == 0 and (tk == 11 or tk == 14) { break }
-            if tk == 4 or tk == 30 { pd += 1 }
-            else if tk == 5 or tk == 31 { pd -= 1 }
+            if tk == 4 or tk == 30 { pd += 1 } else if tk == 5 or tk == 31 { pd -= 1 }
             ee += 1
         }
         if pd != 0 or ee <= es { return }
-        cl = ee
-        loop tok.kind[cl] == 11 { cl += 1 }
+        cl = ee; loop tok.kind[cl] == 11 { cl += 1 }
         if tok.kind[cl] != 14 { return }
         mark_fn_inlineable(fid, es, ee, nparams)
         return
     }
-    # Dwuwierszowy wzorzec: `{ tmp = expr1 \n return expr2 }` (np. `hash_slot`)
+    # Wielowierszowy wzorzec na 1 zmiennej lokalnej: `{ tmp = e1; [tmp = e2; ... <=6]; return eN }` (np. `_hash`)
     if tok.kind[p] == 1 and tok.kind[p + 1] == 6 {
-        if find_gvar_idx(tok.start[p], tok.length[p]) >= 0 { return }
-        v_sl_t = find_var_slot(tok.start[p], tok.length[p])
-        if v_sl_t > 0 and v_sl_t <= nparams { return }
-        e1s = p + 2
-        e1e = e1s
-        pd = 0
-        loop e1e < g_tok_cnt {
-            tk = tok.kind[e1e]
-            if tk == 12 { return }
-            if pd == 0 and (tk == 11 or tk == 14) { break }
-            if tk == 4 or tk == 30 { pd += 1 }
-            else if tk == 5 or tk == 31 { pd -= 1 }
-            e1e += 1
+        ts0 = tok.start[p]; tl0 = tok.length[p]
+        if find_gvar_idx(ts0, tl0) < 0 {
+            v_sl_t = find_var_slot(ts0, tl0)
+            if v_sl_t <= 0 or v_sl_t > nparams {
+                buf m_es[48]; buf m_ee[48]
+                cur = p; steps = 0; ok_m = 1
+                loop steps < 6 and tok.kind[cur] == 1 and spans_eq(tok.start[cur], tok.length[cur], ts0, tl0) == 1 and tok.kind[cur + 1] == 6 {
+                    es = cur + 2; ee = es; pd = 0
+                    loop ee < g_tok_cnt {
+                        tk = tok.kind[ee]; if tk == 12 { ok_m = 0; break }
+                        if pd == 0 and (tk == 11 or tk == 14) { break }
+                        if tk == 4 or tk == 30 { pd += 1 } else if tk == 5 or tk == 31 { pd -= 1 }
+                        ee += 1
+                    }
+                    if ok_m == 0 or pd != 0 or ee <= es { ok_m = 0; break }
+                    _z = __mem_st64(m_es.ptr + steps * 8, es); _z = __mem_st64(m_ee.ptr + steps * 8, ee)
+                    steps += 1; cur = ee; loop tok.kind[cur] == 11 { cur += 1 }
+                }
+                if ok_m == 1 and steps > 0 and tok.kind[cur] == 1 and tok_is(tok.start[cur], tok.length[cur], "return") == 1 {
+                    e2s = cur + 1; e2e = e2s; pd = 0
+                    loop e2e < g_tok_cnt {
+                        tk = tok.kind[e2e]; if tk == 12 { ok_m = 0; break }
+                        if pd == 0 and (tk == 11 or tk == 14) { break }
+                        if tk == 4 or tk == 30 { pd += 1 } else if tk == 5 or tk == 31 { pd -= 1 }
+                        e2e += 1
+                    }
+                    cl2 = e2e; loop tok.kind[cl2] == 11 { cl2 += 1 }
+                    if ok_m == 1 and pd == 0 and e2e > e2s and tok.kind[cl2] == 14 {
+                        all_ok = 1
+                        for si in 0..steps {
+                            mark_fn_inlineable(fid, __mem_ld64(m_es.ptr + si * 8), __mem_ld64(m_ee.ptr + si * 8), nparams)
+                            if fns.inl_expr[fid] == 0 { all_ok = 0; break }
+                        }
+                        if all_ok == 1 {
+                            mark_fn_inlineable(fid, e2s, e2e, nparams)
+                            if fns.inl_expr[fid] != 0 { fns.inl_expr[fid] = body_tok; return }
+                        }
+                        fns.inl_expr[fid] = 0
+                    }
+                }
+            }
         }
-        if pd != 0 or e1e <= e1s { return }
-        r2 = e1e
-        loop tok.kind[r2] == 11 { r2 += 1 }
-        if tok.kind[r2] != 1 or tok_is(tok.start[r2], tok.length[r2], "return") == 0 { return }
-        e2s = r2 + 1
-        e2e = e2s
-        pd = 0
-        loop e2e < g_tok_cnt {
-            tk = tok.kind[e2e]
-            if tk == 12 { return }
-            if pd == 0 and (tk == 11 or tk == 14) { break }
-            if tk == 4 or tk == 30 { pd += 1 }
-            else if tk == 5 or tk == 31 { pd -= 1 }
-            e2e += 1
-        }
-        if pd != 0 or e2e <= e2s { return }
-        cl2 = e2e
-        loop tok.kind[cl2] == 11 { cl2 += 1 }
-        if tok.kind[cl2] != 14 { return }
-        mark_fn_inlineable(fid, e1s, e1e, nparams)
-        if fns.inl_expr[fid] == 0 { return }
-        mark_fn_inlineable(fid, e2s, e2e, nparams)
-        if fns.inl_expr[fid] == 0 { return }
-        fns.inl_expr[fid] = body_tok
-        return
     }
     # Jednoinstrukcyjny void: `{ __mem_st8(p, v) }` / `{ t.c[i] = v }` / `{ b[i] = v }`
-    se = p
-    pd = 0
+    se = p; pd = 0
     loop se < g_tok_cnt {
         tk = tok.kind[se]
-        if tk == 12 { return }
+        if tk == 12 { _try_mark_block_loop_inlineable(fid, body_tok, nparams); return }
         if pd == 0 and (tk == 11 or tk == 14) { break }
-        if tk == 4 or tk == 30 { pd += 1 }
-        else if tk == 5 or tk == 31 { pd -= 1 }
+        if tk == 4 or tk == 30 { pd += 1 } else if tk == 5 or tk == 31 { pd -= 1 }
         se += 1
     }
-    if pd != 0 or se <= p { return }
-    clv = se
-    loop tok.kind[clv] == 11 { clv += 1 }
-    if tok.kind[clv] != 14 { return }
-    if _is_void_stmt_ok(fid, p, se, nparams) == 1 {
-        fns.inl_expr[fid] = body_tok
+    if pd == 0 and se > p {
+        clv = se; loop tok.kind[clv] == 11 { clv += 1 }
+        if tok.kind[clv] == 14 and _is_void_stmt_ok(fid, p, se, nparams) == 1 {
+            fns.inl_expr[fid] = body_tok; return
+        }
+    }
+    _try_mark_block_loop_inlineable(fid, body_tok, nparams)
+}
+
+fn emit_inl_return(expr_tok: i64) {
+    g_tok_i = expr_tok
+    if peek_kind() != 11 and peek_kind() != 14 and peek_kind() != 12 { parse_expr() } else { emit_hex("31C0") }
+    if g_inl_ret_cnt < 16 {
+        _z = __mem_st64(g_inl_rets.ptr + g_inl_ret_cnt * 8, emit_jmp())
+        g_inl_ret_cnt += 1
     }
 }
 
@@ -186,11 +224,12 @@ fn _is_guaranteed_inline_call(tidx: i64) -> i64 {
     } else {
         cfid = find_fn_idx_exact(0, ts, tl)
     }
-    if cfid < 0 or fns.inl_expr[cfid] <= 0 or g_cur_fid_p1 == cfid + 1 { return 0 }
+    if cfid < 0 or fns.inl_expr[cfid] == 0 or g_cur_fid_p1 == cfid + 1 { return 0 }
+    if fns.inl_expr[cfid] < 0 and (g_in_fn == 0 or (g_var_cnt - g_var_base) > 200) { return 0 }
     if g_in_fn == 0 and (g_var_cnt - g_var_base) > 200 { return 0 }
     if fns.n_lparams[cfid] <= 0 { return 0 }
     np = fns.n_lparams[cfid] - 1
-    if np < 0 or np > 3 { return 0 }
+    if np < 0 or np > 4 { return 0 }
     sc = tidx + 2
     pd = 0
     acnt = 0
@@ -241,12 +280,19 @@ fn _inl_param_first_once(inl_t: i64, ps: i64, pl: i64) -> i64 {
 }
 
 fn try_inline_expr_call(call_fid: i64, open_tok: i64) -> i64 {
-    if g_bounds_chk == 1 or g_in_test == 1 or g_mock_cnt > 0 or g_win64 == 1 or g_cov_mode == 1 or g_inl_dep > 0 { return 0 }
-    if g_in_fn == 0 and (g_var_cnt - g_var_base) > 230 { return 0 }
-    if call_fid < 0 or fns.inl_expr[call_fid] <= 0 or g_cur_fid_p1 == call_fid + 1 { return 0 }
+    if g_bounds_chk == 1 or g_in_test == 1 or g_mock_cnt > 0 or g_win64 == 1 or g_cov_mode == 1 { return 0 }
+    if call_fid < 0 or fns.inl_expr[call_fid] == 0 or g_cur_fid_p1 == call_fid + 1 { return 0 }
+    is_bloop = 0
+    if fns.inl_expr[call_fid] < 0 { is_bloop = 1 }
+    if is_bloop == 1 {
+        if g_in_fn == 0 or g_inl_dep > 0 or g_inl_ret_active != 0 or (g_var_cnt - g_var_base) > 210 { return 0 }
+    } else {
+        if g_inl_dep > 1 { return 0 }
+        if g_in_fn == 0 and (g_var_cnt - g_var_base) > 230 { return 0 }
+    }
     if fns.n_lparams[call_fid] <= 0 { return 0 }
     np = fns.n_lparams[call_fid] - 1
-    if np < 0 or np > 3 { return 0 }
+    if np < 0 or np > 4 { return 0 }
     # Sprawdź wstępnie liczbę argumentów (bez napisów / pustych wywołań niezgodnych z np)
     sc = open_tok + 1
     pd = 0
@@ -273,8 +319,8 @@ fn try_inline_expr_call(call_fid: i64, open_tok: i64) -> i64 {
     # Ewaluacja argumentów (bez push/pop; rejestry promowane wiązane bezpośrednio bez spillu)
     g_tok_i = open_tok + 1
     saved_vc = g_var_cnt
-    ar0 = 0; ar1 = 0; ar2 = 0
-    if np == 1 and tok.kind[fns.inl_expr[call_fid]] != 13 {
+    ar0 = 0; ar1 = 0; ar2 = 0; ar3 = 0
+    if np == 1 and is_bloop == 0 and tok.kind[fns.inl_expr[call_fid]] != 13 {
         # Sprawdź czy jedyny parametr występuje raz na samym początku wyrażenia -> bezspillowe rax (rg=16)
         r_a0 = 0
         if tok.kind[g_tok_i] == 1 and tok.kind[g_tok_i + 1] == 5 { r_a0 = tok_reg_id(g_tok_i) }
@@ -304,7 +350,7 @@ fn try_inline_expr_call(call_fid: i64, open_tok: i64) -> i64 {
                 r_ai = tok_reg_id(g_tok_i)
             }
             if is_prom_reg(r_ai) == 1 {
-                if ai == 0 { ar0 = r_ai } else if ai == 1 { ar1 = r_ai } else { ar2 = r_ai }
+                if ai == 0 { ar0 = r_ai } else if ai == 1 { ar1 = r_ai } else if ai == 2 { ar2 = r_ai } else { ar3 = r_ai }
                 g_tok_i += 2
             } else {
                 parse_value()
@@ -327,7 +373,7 @@ fn try_inline_expr_call(call_fid: i64, open_tok: i64) -> i64 {
                 vars.start[saved_vc + pidx] = tok.start[pt]
                 vars.length[saved_vc + pidx] = tok.length[pt]
                 pr_v = ar0
-                if pidx == 1 { pr_v = ar1 } else if pidx == 2 { pr_v = ar2 }
+                if pidx == 1 { pr_v = ar1 } else if pidx == 2 { pr_v = ar2 } else if pidx == 3 { pr_v = ar3 }
                 vars.reg[saved_vc + pidx] = pr_v
                 vars.nt_p1[saved_vc + pidx] = 0
                 vars.tagged[saved_vc + pidx] = 0
@@ -343,58 +389,70 @@ fn try_inline_expr_call(call_fid: i64, open_tok: i64) -> i64 {
 
     saved_mod = g_cur_mod
     g_cur_mod = fns.mod_id[call_fid]
-    g_inl_dep = 1
+    g_inl_dep += 1
     inl_t = fns.inl_expr[call_fid]
-    g_push_pos = -1
-    g_last_lreg_pos = -1
-    g_last_sreg_pos = -1
-    tmp_vc = -1
-    if tok.kind[inl_t] == 13 {
+    g_push_pos = -1; g_last_lreg_pos = -1; g_last_sreg_pos = -1
+    if is_bloop == 1 {
+        bt = 0 - inl_t
+        # Pre-alokuj lokalne zmienne przypisywane w bloku -> 100% higiena nazw (zero nadpisywania zmiennych callera!)
+        si = bt + 1; sd = 1
+        loop si < g_tok_cnt and sd > 0 {
+            stk = tok.kind[si]
+            if stk == 13 { sd += 1 } else if stk == 14 { sd -= 1 }
+            else if stk == 1 and tok.kind[si + 1] == 6 and tok.kind[si - 1] != 29 {
+                vs = tok.start[si]; vl = tok.length[si]
+                if find_gvar_idx(vs, vl) < 0 {
+                    dup = 0
+                    for vi in saved_vc..g_var_cnt {
+                        if vars.length[vi] == vl and spans_eq(vars.start[vi], vl, vs, vl) == 1 { dup = 1; break }
+                    }
+                    if dup == 0 {
+                        nv = g_var_cnt; alloc_anon_slots(1)
+                        vars.start[nv] = vs; vars.length[nv] = vl; vars.reg[nv] = 0
+                        vars.nt_p1[nv] = 0; vars.tagged[nv] = 0; vars.tag_sl[nv] = 0
+                    }
+                }
+            }
+            si += 1
+        }
+        g_inl_ret_active = 1; g_inl_ret_cnt = 0
+        g_tok_i = bt
+        parse_block()
+        emit_hex("31C0")
+        for ri in 0..g_inl_ret_cnt { patch_rel32(__mem_ld64(g_inl_rets.ptr + ri * 8), g_code_len) }
+        g_inl_ret_active = 0; g_inl_ret_cnt = 0
+    } else if tok.kind[inl_t] == 13 {
         p1 = inl_t + 1
         loop tok.kind[p1] == 11 { p1 += 1 }
         if tok.kind[p1] == 1 and tok.kind[p1 + 1] == 6 {
-            # Dwuwierszowy blok: `{ tmp = expr1; return expr2 }`
-            g_tok_i = p1 + 2
-            parse_value()
-            tmp_vc = g_var_cnt
-            alloc_anon_slots(1)
-            vars.start[tmp_vc] = tok.start[p1]
-            vars.length[tmp_vc] = tok.length[p1]
-            vars.nt_p1[tmp_vc] = 0
-            vars.tagged[tmp_vc] = 0
-            vars.tag_sl[tmp_vc] = 0
-            loop peek_kind() == 11 { adv() }
-            adv()
-            if _inl_param_first_once(g_tok_i, tok.start[p1], tok.length[p1]) == 1 {
-                vars.reg[tmp_vc] = 16
-            } else {
-                vars.reg[tmp_vc] = 0
-                emit_store_var_rax(g_var_cnt - g_var_base)
+            # Wielowierszowy blok na 1 zmiennej lokalnej: `{ tmp = e1; ...; return eN }`
+            ts0 = tok.start[p1]; tl0 = tok.length[p1]
+            g_tok_i = p1 + 2; parse_value()
+            tmp_vc = g_var_cnt; alloc_anon_slots(1); tmp_sl = g_var_cnt - g_var_base
+            vars.start[tmp_vc] = ts0; vars.length[tmp_vc] = tl0
+            vars.nt_p1[tmp_vc] = 0; vars.tagged[tmp_vc] = 0; vars.tag_sl[tmp_vc] = 0
+            loop 1 == 1 {
+                loop peek_kind() == 11 { adv() }
+                if tok.kind[g_tok_i] == 1 and spans_eq(tok.start[g_tok_i], tok.length[g_tok_i], ts0, tl0) == 1 and tok.kind[g_tok_i + 1] == 6 {
+                    vars.reg[tmp_vc] = 0; emit_store_var_rax(tmp_sl)
+                    g_tok_i += 2; g_push_pos = -1; parse_value()
+                } else { break }
             }
-            g_push_pos = -1
-            parse_value()
+            adv()
+            if _inl_param_first_once(g_tok_i, ts0, tl0) == 1 { vars.reg[tmp_vc] = 16 }
+            else { vars.reg[tmp_vc] = 0; emit_store_var_rax(tmp_sl) }
+            g_push_pos = -1; parse_value()
         } else {
-            # Jednoinstrukcyjny void: `{ __mem_st*(...) }` / `{ t.c[i] = ... }` / `{ b[i] = ... }`
-            g_tok_i = p1
-            parse_stmt()
-            emit_hex("31C0")
+            g_tok_i = p1; parse_stmt(); emit_hex("31C0")
         }
     } else {
-        g_tok_i = inl_t
-        parse_value()
+        g_tok_i = inl_t; parse_value()
     }
-    g_inl_dep = 0
+    g_inl_dep -= 1
     g_cur_mod = saved_mod
-    # Wyczyść nazwy parametrów (i opcjonalnej zmiennej tmp), zachowując sloty w ramce funkcji (nloc)
-    for ci in 0..np {
-        vars.start[saved_vc + ci] = 0
-        vars.length[saved_vc + ci] = 0
-        vars.reg[saved_vc + ci] = 0
-    }
-    if tmp_vc >= 0 {
-        vars.start[tmp_vc] = 0
-        vars.length[tmp_vc] = 0
-        vars.reg[tmp_vc] = 0
+    # Wyczyść nazwy wszystkich parametrów i zmiennych lokalnych utworzonych w inlinowanym bloku
+    for ci in saved_vc..g_var_cnt {
+        vars.start[ci] = 0; vars.length[ci] = 0; vars.reg[ci] = 0
     }
     g_tok_i = after_call
     g_push_pos = -1
@@ -554,7 +612,7 @@ fn emit_mem_ld_w(ew: i64) {
     adv()
     parse_expr()
     eat_req(5)
-    # Peephole: lea rax, [rA + rB*s] (4 B) + movzx/mov eax, [rax] -> movzx/mov eax, [rA + rB*s]
+    # Peephole: lea rax, [rA + rB*s] (4 B) + movzx/mov [rax] -> movzx/mov [rA + rB*s]
     fused = 0
     if g_code_len >= 4 {
         r0 = code[g_code_len - 4]
@@ -562,14 +620,20 @@ fn emit_mem_ld_w(ew: i64) {
             sib = code[g_code_len - 1]
             rx = r0 & 3
             g_code_len -= 4
-            if rx != 0 { emit_u8(0x40 | rx) }
-            if ew == 1 { emit_u8(0x0F); emit_u8(0xB6); emit_u8(0x04); emit_u8(sib) }
-            else { emit_u8(0x8B); emit_u8(0x04); emit_u8(sib) }
+            if ew == 8 {
+                emit_u8(r0); emit_u8(0x8B); emit_u8(0x04); emit_u8(sib)
+            } else {
+                if rx != 0 { emit_u8(0x40 | rx) }
+                if ew == 1 { emit_u8(0x0F); emit_u8(0xB6); emit_u8(0x04); emit_u8(sib) }
+                else { emit_u8(0x8B); emit_u8(0x04); emit_u8(sib) }
+            }
             fused = 1
         }
     }
     if fused == 0 {
-        if ew == 1 { emit_hex("0FB600") } else { emit_hex("8B00") }
+        if ew == 1 { emit_hex("0FB600") }
+        else if ew == 4 { emit_hex("8B00") }
+        else { emit_hex("488B00") }
     }
     if ew == 1 { g_last_ld8_pos = g_code_len }
     g_push_pos = -1
@@ -620,11 +684,29 @@ fn try_peep_add_reg_imm8(p: i64, op: i64) -> i64 {
 fn emit_mem_st_w(ew: i64) {
     adv()
     parse_expr()
-    emit_u8(0x50)
     eat_req(15)
+    # Fast path: __mem_st64(lea [rA+rB*s], prom_reg) -> mov [rA+rB*s], prom_reg (0 push/pop!)
+    if ew == 8 and g_code_len >= 4 and tok.kind[g_tok_i] == 1 and tok.kind[g_tok_i + 1] == 5 {
+        rv = tok_reg_id(g_tok_i)
+        r0 = code[g_code_len - 4]
+        if is_prom_reg(rv) == 1 and r0 >= 0x48 and r0 <= 0x4B and code[g_code_len - 3] == 0x8D and code[g_code_len - 2] == 0x04 {
+            sib = code[g_code_len - 1]
+            rex = r0
+            if rv >= 8 { rex = rex | 4 }
+            g_code_len -= 4
+            emit_u8(rex); emit_u8(0x89); emit_u8(0x04 | ((rv & 7) << 3)); emit_u8(sib)
+            emit_hex("31C0")
+            g_tok_i += 2
+            g_push_pos = -1; g_last_lreg_pos = -1; g_last_sreg_pos = -1
+            return
+        }
+    }
+    emit_u8(0x50)
     parse_expr()
     eat_req(5)
-    if ew == 1 { emit_hex("59880131C0") } else { emit_hex("59890131C0") }
+    if ew == 1 { emit_hex("59880131C0") }
+    else if ew == 4 { emit_hex("59890131C0") }
+    else { emit_hex("5948890131C0") }
     g_push_pos = -1
     g_last_lreg_pos = -1
     g_last_sreg_pos = -1

@@ -792,6 +792,16 @@ check_e2e multi_print.core   7 "$(printf 'Line 1\nLine 2')"
 check_e2e table_simd.core   24
 check_e2e table_soa.core    24
 check_e2e vars_complex.core  7
+check_e2e torture_opt_abi.core 0 "TORTURE_OPT_ABI_OK"
+# Differential release vs -g debug + binary tamper / W^X corruption detection
+$CLEAN_ENV "$STRATAC" -g "$ROOT/tests/e2e/programs/torture_opt_abi.core" "$TMP/e2e_torture_g" >/dev/null
+[ "$("$TMP/e2e_torture_g")" = "TORTURE_OPT_ABI_OK" ] || { echo "FAIL torture_opt_abi -g mismatch" >&2; exit 1; }
+$CLEAN_ENV "$STRATA" verify --json "$TMP/e2e_torture_opt_abi" | grep -q '"ok": true' || { echo "FAIL torture_opt_abi verify" >&2; exit 1; }
+cp "$TMP/e2e_torture_opt_abi" "$TMP/e2e_torture_rwx"
+printf '\x07' | dd of="$TMP/e2e_torture_rwx" bs=1 seek=68 count=1 conv=notrunc 2>/dev/null
+! $CLEAN_ENV "$STRATA" verify --json "$TMP/e2e_torture_rwx" >/dev/null 2>&1 || { echo "FAIL tampered RWX ELF was not rejected!" >&2; exit 1; }
+head -c 32 "$TMP/e2e_torture_opt_abi" > "$TMP/e2e_torture_trunc"
+! $CLEAN_ENV "$STRATA" verify --json "$TMP/e2e_torture_trunc" >/dev/null 2>&1 || { echo "FAIL truncated ELF was not rejected!" >&2; exit 1; }
 
 echo "[14/41] strata test --all (99 files, X/Y tests passed, deduplicated union cov, 0 untested std, gui_test) + --full + @tag/@skip/--filter"
 COV_ALL_OUT="$(cd "$ROOT" && $CLEAN_ENV "$STRATA" test --coverage --all)"
