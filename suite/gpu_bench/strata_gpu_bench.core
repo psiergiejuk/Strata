@@ -2,11 +2,102 @@
 //! All operations execute 100% resident in GPU VRAM (zero H2D/D2H inside the timing loop).
 //! Run on Kaggle Tesla T4:  ./build/strata run --cuda suite/gpu_bench/strata_gpu_bench.core
 //! Run on Intel/AMD Vulkan: ./build/strata run --vulkan suite/gpu_bench/strata_gpu_bench.core
+//!
+//! Uczciwość pomiaru (v0.9.100) — cztery rzeczy, które wcześniej fałszowały porównanie z PyTorch:
+//!  1. Czas był dzielony CAŁKOWITOLICZBOWO do mikrosekund (`/ (iters * 1000)`), co przy ~6 µs
+//!     ucinało do 17% na korzyść STRATY. Teraz raportujemy SUROWE nanosekundy (`*_ns`) plus
+//!     liczbę iteracji, a jednostki liczy odbiorca (bez zaokrągleń w dół).
+//!  2. Rozgrzewka: było 32 iteracje dla sprzętu i 1 dla software'u, a PyTorch robił 3.
+//!     Teraz `BENCH_WARMUP = 32` po obu stronach (ta sama liczba jest raportowana w wyniku,
+//!     więc runner PyTorch bierze ją stąd i nie może się rozjechać).
+//!  3. Softmax dostawał `C = A@B` (wynik GEMM), a PyTorch `A` — inne dane, inne czasy.
+//!     Teraz OBIE strony liczą softmax z `A`.
+//!  4. STRATA pisała do gotowych buforów (`*_into`), a PyTorch alokował wynik co iterację.
+//!     Teraz mierzymy OBA tryby: `*_into_ns` (prealokowany bufor) i `*_alloc_ns` (alokacja
+//!     + zwolnienie w pętli, jak w PyTorch), plus `alloc_ns` = sam koszt `empty`+`release`.
+//!     Runner porównuje tryb z trybem, a nie into z alloc.
+//!  5. Nie było żadnej weryfikacji wyniku. Teraz na końcu liczymy sumę elementów wyników
+//!     (`*_chk_x1e3`, suma * 1000 jako liczba całkowita) i runner PyTorch porównuje ją
+//!     ze swoją sumą — jeśli liczby są z innego obliczenia, zobaczysz VERIFY MISMATCH.
 
 import std.cuda
 import std.tensor
 import std.tensor_gpu
 import std.time
+
+const BENCH_WARMUP = 32
+
+// Suma wszystkich elementów tensora GPU policzona w f64 (po zrzucie do CPU), razy 1000.
+// Służy tylko do weryfikacji, więc jest poza pętlą pomiarową.
+fn _chk_x1e3(g: i64, n: i64) -> i64 {
+    cpu = tensor.empty_2d(n, n)
+    _z = tensor_gpu.to_cpu_into(cpu, g)
+    s = 0.0
+    i = 0
+    total = n * n
+    loop i < total {
+        s = s + tensor.get(cpu, i)
+        i += 1
+    }
+    v = i64(s * 1000.0)
+    return v
+}
+
+// Weryfikacja GEMM na GPU: niezależna referencja liczy ten sam fragment 128x128 na CPU
+// (f32 zmagazynowane, akumulacja f64), a potem porównujemy z wynikiem z VRAM.
+// Zwraca maksymalny błąd bezwzględny * 1e6. Bez tego benchmark mógł mierzyć błyskawiczne
+// liczenie śmieci i nikt by tego nie zauważył.
+fn _verify_gemm(gC: i64, tA: i64, tB: i64, n: i64, sub: i64) -> i64 {
+    cpu = tensor.empty_2d(n, n)
+    _z = tensor_gpu.to_cpu_into(cpu, gC)
+    a = tensor.zeros_2d(sub, sub)
+    b = tensor.zeros_2d(sub, sub)
+    i = 0
+    loop i < sub {
+        j = 0
+        loop j < sub {
+            _z = tensor.set2(a, i, j, tensor.get2(tA, i, j))
+            _z = tensor.set2(b, i, j, tensor.get2(tB, i, j))
+            j += 1
+        }
+        i += 1
+    }
+    ref = tensor.matmul(a, b)
+    err = 0.0
+    i = 0
+    loop i < sub {
+        j = 0
+        loop j < sub {
+            d = tensor.get2(cpu, i, j) - tensor.get2(ref, i, j)
+            if d < 0.0 { d = 0.0 - d }
+            if d > err { err = d }
+            j += 1
+        }
+        i += 1
+    }
+    return i64(err * 1000000.0)
+}
+
+// Weryfikacja softmaxu: każdy wiersz musi się sumować do 1. Zwraca najgorsze odchylenie * 1e6.
+fn _verify_softmax_rows(gY: i64, n: i64) -> i64 {
+    cpu = tensor.empty_2d(n, n)
+    _z = tensor_gpu.to_cpu_into(cpu, gY)
+    worst = 0.0
+    i = 0
+    loop i < n {
+        s = 0.0
+        j = 0
+        loop j < n {
+            s = s + tensor.get2(cpu, i, j)
+            j += 1
+        }
+        d = s - 1.0
+        if d < 0.0 { d = 0.0 - d }
+        if d > worst { worst = d }
+        i += 1
+    }
+    return i64(worst * 1000000.0)
+}
 
 fn _bench_size(n: i64, iters: i64) -> i64 {
     mk = tensor.ctx_mark()
@@ -24,33 +115,35 @@ fn _bench_size(n: i64, iters: i64) -> i64 {
     gA16 = tensor_gpu.to_fp16(gA)
     gB16 = tensor_gpu.to_fp16(gB)
 
-    # Warmup (JIT / shader cache / GPU boost clocks P8->P0 on discrete GPUs like Tesla T4)
-    w_iters = 1
-    if tensor_gpu.is_software() == 0 {
-        w_iters = 32
-        if cuda.available() == 1 {
-            w_iters = 64
-            if n <= 512 { w_iters = 160 }
-        }
-    }
+    # Rozgrzewka: ta sama liczba iteracji co w runnerze PyTorch (BENCH_WARMUP).
     _z = tensor_gpu.batch_begin()
-    for _w in 0..w_iters {
+    for _w in 0..BENCH_WARMUP {
         _z = tensor_gpu.matmul_into(gC, gA, gB)
     }
     _z = tensor_gpu.matmul_gelu_into(gH, gA, gB)
-    _z = tensor_gpu.softmax_into(gY, gC)
+    _z = tensor_gpu.softmax_into(gY, gA)
     _z = tensor_gpu.layernorm_into(gY, gA, 0, 1e-5)
     _z = tensor_gpu.matmul_fp16_into(gC, gA16, gB16)
     _z = tensor_gpu.batch_submit()
 
-    # 1) GEMM: C = A @ B
+    # 1) GEMM: C = A @ B, tryb `into` (prealokowany bufor)
     t0 = time.monotonic_ns()
     _z = tensor_gpu.batch_begin()
     for _i in 0..iters {
         _z = tensor_gpu.matmul_into(gC, gA, gB)
     }
     _z = tensor_gpu.batch_submit()
-    us_gemm = (time.monotonic_ns() - t0) / (iters * 1000)
+    ns_gemm_into = time.monotonic_ns() - t0
+
+    # 1b) GEMM, tryb `alloc` — alokacja + zwolnienie wyniku w każdej iteracji (jak PyTorch)
+    t0 = time.monotonic_ns()
+    _z = tensor_gpu.batch_begin()
+    for _i in 0..iters {
+        ta = tensor_gpu.matmul(gA, gB)
+        _z = tensor_gpu.release(ta)
+    }
+    _z = tensor_gpu.batch_submit()
+    ns_gemm_alloc = time.monotonic_ns() - t0
 
     # 2) Fused GEMM+GELU: H = gelu(A @ B)
     t0 = time.monotonic_ns()
@@ -59,16 +152,25 @@ fn _bench_size(n: i64, iters: i64) -> i64 {
         _z = tensor_gpu.matmul_gelu_into(gH, gA, gB)
     }
     _z = tensor_gpu.batch_submit()
-    us_fgelu = (time.monotonic_ns() - t0) / (iters * 1000)
+    ns_fgelu_into = time.monotonic_ns() - t0
 
-    # 3) Softmax (row-wise N x N)
+    # 3) Softmax (row-wise N x N) — te same dane co w PyTorch: A
     t0 = time.monotonic_ns()
     _z = tensor_gpu.batch_begin()
     for _i in 0..iters {
-        _z = tensor_gpu.softmax_into(gY, gC)
+        _z = tensor_gpu.softmax_into(gY, gA)
     }
     _z = tensor_gpu.batch_submit()
-    us_sm = (time.monotonic_ns() - t0) / (iters * 1000)
+    ns_sm_into = time.monotonic_ns() - t0
+
+    t0 = time.monotonic_ns()
+    _z = tensor_gpu.batch_begin()
+    for _i in 0..iters {
+        ts = tensor_gpu.softmax(gA)
+        _z = tensor_gpu.release(ts)
+    }
+    _z = tensor_gpu.batch_submit()
+    ns_sm_alloc = time.monotonic_ns() - t0
 
     # 4) LayerNorm (row-wise N x N)
     t0 = time.monotonic_ns()
@@ -77,7 +179,7 @@ fn _bench_size(n: i64, iters: i64) -> i64 {
         _z = tensor_gpu.layernorm_into(gY, gA, 0, 1e-5)
     }
     _z = tensor_gpu.batch_submit()
-    us_ln = (time.monotonic_ns() - t0) / (iters * 1000)
+    ns_ln_into = time.monotonic_ns() - t0
 
     # 5) Full FFN Block (100% VRAM, batched): LN -> Fused GEMM+GELU -> GEMM -> Softmax
     t0 = time.monotonic_ns()
@@ -89,7 +191,23 @@ fn _bench_size(n: i64, iters: i64) -> i64 {
         _z = tensor_gpu.softmax_into(gOut, gC)
     }
     _z = tensor_gpu.batch_submit()
-    us_ffn = (time.monotonic_ns() - t0) / (iters * 1000)
+    ns_ffn_into = time.monotonic_ns() - t0
+
+    # 5b) FFN w trybie `alloc` (każdy krok alokuje wynik, jak łańcuch PyTorch)
+    t0 = time.monotonic_ns()
+    _z = tensor_gpu.batch_begin()
+    for _i in 0..iters {
+        t1 = tensor_gpu.layernorm(gA, 0, 1e-5)
+        t2 = tensor_gpu.matmul_gelu(t1, gB)
+        t3 = tensor_gpu.matmul(t2, gW2)
+        t4 = tensor_gpu.softmax(t3)
+        _z = tensor_gpu.release(t4)
+        _z = tensor_gpu.release(t3)
+        _z = tensor_gpu.release(t2)
+        _z = tensor_gpu.release(t1)
+    }
+    _z = tensor_gpu.batch_submit()
+    ns_ffn_alloc = time.monotonic_ns() - t0
 
     # 6) Hardware Tensor Core FP16->FP32 GEMM (mma.sync on sm_75+)
     t0 = time.monotonic_ns()
@@ -98,7 +216,7 @@ fn _bench_size(n: i64, iters: i64) -> i64 {
         _z = tensor_gpu.matmul_fp16_into(gC, gA16, gB16)
     }
     _z = tensor_gpu.batch_submit()
-    us_fp16 = (time.monotonic_ns() - t0) / (iters * 1000)
+    ns_fp16_into = time.monotonic_ns() - t0
 
     # 7) Elementwise v4 add (N x N)
     t0 = time.monotonic_ns()
@@ -107,46 +225,21 @@ fn _bench_size(n: i64, iters: i64) -> i64 {
         _z = tensor_gpu.add_into(gC, gA, gB)
     }
     _z = tensor_gpu.batch_submit()
-    us_ewise = (time.monotonic_ns() - t0) / (iters * 1000)
+    ns_ewise_into = time.monotonic_ns() - t0
 
-    # 9) GEMV `[N,K] @ [K]` (M=1) — kształt dekodowania LLM: 1 wektor, cała macierz wag.
-    #    Wcześniej ten przypadek nie był mierzony, więc nie było czym ocenić ścieżki
-    #    `gemv_into` / `rowop op 9` (warp-shuffle), mimo że to 90% kroków inferencji.
-    gX = tensor_gpu.from_cpu(tensor.from_f64_to_f32(tensor.rand_uniform_2d(1, n, 44, 0.5)))
-    gV = tensor_gpu.empty(n, 1)
-    _z = tensor_gpu.batch_begin()
-    for _w3 in 0..w_iters {
-        _z = tensor_gpu.gemv_into(gV, gA, gX)
-    }
-    _z = tensor_gpu.batch_submit()
+    # 7b) Sam koszt alokacji + zwolnienia pustego bufora N x N (korekta dla trybu `alloc`)
     t0 = time.monotonic_ns()
     _z = tensor_gpu.batch_begin()
     for _i in 0..iters {
-        _z = tensor_gpu.gemv_into(gV, gA, gX)
+        te = tensor_gpu.empty(n, n)
+        _z = tensor_gpu.release(te)
     }
     _z = tensor_gpu.batch_submit()
-    us_gemv = (time.monotonic_ns() - t0) / (iters * 1000)
-
-    # 10) Wąski GEMM (M=8) — sprawdza, czy plan kafla ma sens przy małej liczbie
-    #     wierszy (kafel 128x128 daje wtedy 1 blok w osi Y).
-    gA8 = tensor_gpu.from_cpu(tensor.from_f64_to_f32(tensor.rand_uniform_2d(8, n, 55, 0.5)))
-    gO8 = tensor_gpu.empty(8, n)
-    _z = tensor_gpu.batch_begin()
-    for _w3 in 0..w_iters {
-        _z = tensor_gpu.matmul_into(gO8, gA8, gB)
-    }
-    _z = tensor_gpu.batch_submit()
-    t0 = time.monotonic_ns()
-    _z = tensor_gpu.batch_begin()
-    for _i in 0..iters {
-        _z = tensor_gpu.matmul_into(gO8, gA8, gB)
-    }
-    _z = tensor_gpu.batch_submit()
-    us_m8 = (time.monotonic_ns() - t0) / (iters * 1000)
+    ns_alloc = time.monotonic_ns() - t0
 
     # 8) H2D upload (pinned async DMA on CUDA when available, else standard from_cpu)
     nbytes = n * n * 4
-    us_up = 0
+    ns_up = 0
     if cuda.available() == 1 {
         pin = cuda.host_alloc_pinned(nbytes)
         hb = cuda.buf_alloc(nbytes)
@@ -158,26 +251,42 @@ fn _bench_size(n: i64, iters: i64) -> i64 {
                 _z = cuda.buf_upload_async(hb, pin, nbytes)
             }
             _z = cuda.stream_sync()
-            us_up = (time.monotonic_ns() - t0) / (iters * 1000)
+            ns_up = time.monotonic_ns() - t0
         }
         if hb > 0 { _z = cuda.buf_free(hb) }
         if pin != 0 { _z = cuda.host_free_pinned(pin) }
     }
 
-    # GFLOP/s for GEMM = 2*N^3 / (us * 1e-6) / 1e9 = 2*N^3 / (us * 1000)
-    flops = 2 * n * n * n
-    gflops_x10 = 0
-    if us_gemm > 0 { gflops_x10 = (flops / us_gemm) / 100 }
-    gf_int = gflops_x10 / 10
-    gf_dec = gflops_x10 % 10
+    # Weryfikacja (poza pomiarem czasu): GEMM kontra referencja CPU 128x128, suma wiersza
+    # softmaxu = 1, plus sumy kontrolne wyników.
+    _z = tensor_gpu.batch_begin()
+    _z = tensor_gpu.matmul_into(gC, gA, gB)
+    _z = tensor_gpu.softmax_into(gY, gA)
+    _z = tensor_gpu.batch_submit()
+    chk_gemm = _chk_x1e3(gC, n)
+    chk_sm = _chk_x1e3(gY, n)
+    err_gemm = _verify_gemm(gC, tA, tB, n, 128)
+    err_sm = _verify_softmax_rows(gY, n)
+
+    # Full FFN block, w tej samej kolejności co w runnerze PyTorch.
+    _z = tensor_gpu.batch_begin()
+    _z = tensor_gpu.layernorm_into(gY, gA, 0, 1e-5)
+    _z = tensor_gpu.matmul_gelu_into(gH, gY, gB)
+    _z = tensor_gpu.matmul_into(gC, gH, gW2)
+    _z = tensor_gpu.softmax_into(gOut, gC)
+    _z = tensor_gpu.batch_submit()
+    chk_ffn = _chk_x1e3(gOut, n)
+    err_ffn = _verify_softmax_rows(gOut, n)
+
+    # GFLOP/s = 2*N^3 / (ns_total/iters) / 1e9 = 2*N^3*iters / ns_total  (x10 = *10)
+    flops_iters_x10 = 2 * n * n * n * iters * 10
+    gf_x10 = 0
+    if ns_gemm_into > 0 { gf_x10 = flops_iters_x10 / ns_gemm_into }
     gf16_x10 = 0
-    if us_fp16 > 0 { gf16_x10 = (flops / us_fp16) / 100 }
-    gf16_int = gf16_x10 / 10
-    gf16_dec = gf16_x10 % 10
+    if ns_fp16_into > 0 { gf16_x10 = flops_iters_x10 / ns_fp16_into }
 
-    print("STRATA_GPU_RESULT size={n} gemm_us={us_gemm} fgelu_us={us_fgelu} softmax_us={us_sm} layernorm_us={us_ln} ffn_us={us_ffn} fp16_us={us_fp16} ewise_us={us_ewise} upload_us={us_up} gemm_gflops={gf_int}.{gf_dec} fp16_gflops={gf16_int}.{gf16_dec} gemv_us={us_gemv} gemm_m8_us={us_m8}")
+    print("STRATA_GPU_RESULT size={n} iters={iters} warmup={BENCH_WARMUP} gemm_into_ns={ns_gemm_into} gemm_alloc_ns={ns_gemm_alloc} fgelu_into_ns={ns_fgelu_into} softmax_into_ns={ns_sm_into} softmax_alloc_ns={ns_sm_alloc} layernorm_into_ns={ns_ln_into} ffn_into_ns={ns_ffn_into} ffn_alloc_ns={ns_ffn_alloc} fp16_into_ns={ns_fp16_into} ewise_into_ns={ns_ewise_into} upload_ns={ns_up} alloc_ns={ns_alloc} gemm_chk_x1e3={chk_gemm} softmax_chk_x1e3={chk_sm} ffn_chk_x1e3={chk_ffn} gemm_err_x1e6={err_gemm} softmax_err_x1e6={err_sm} ffn_err_x1e6={err_ffn} gemm_gflops_x10={gf_x10} fp16_gflops_x10={gf16_x10}")
 
-    _z = tensor_gpu.release(gO8); _z = tensor_gpu.release(gA8); _z = tensor_gpu.release(gV); _z = tensor_gpu.release(gX)
     _z = tensor_gpu.release_fp16(gB16); _z = tensor_gpu.release_fp16(gA16)
     _z = tensor_gpu.release(gOut); _z = tensor_gpu.release(gY); _z = tensor_gpu.release(gH); _z = tensor_gpu.release(gC)
     _z = tensor_gpu.release(gW2); _z = tensor_gpu.release(gB); _z = tensor_gpu.release(gA)
@@ -196,9 +305,9 @@ if tensor_gpu.available() == 0 {
     exit(1)
 }
 _z = tensor_gpu.print_runtime_info()
-print("--- STRATA GPU f32 Benchmark (100% VRAM resident) ---")
+print("--- STRATA GPU f32 Benchmark (100% VRAM resident, warmup=32, raw ns, into+alloc modes) ---")
 # Liczba iteracji wyrównana z runnerem PyTorch/llama.cpp (20 / 10) — przy 3 iteracjach
-# na 1024³ rozrzut pomiaru przekraczał 10%, a `batch_submit()` synchronizuje strumień
+# na 1024² rozrzut pomiaru przekraczał 10%, a `batch_submit()` synchronizuje strumień
 # po każdej iteracji, więc każda iteracja płaci pełny narzut synca.
 _z = _bench_size(512, 20)
 _z = _bench_size(1024, 10)
