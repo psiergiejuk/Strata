@@ -112,7 +112,7 @@ Measured on the same Linux `x86_64` host (`gcc 16.2.1`, `rustc 1.100.0`, OpenJDK
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | **SoA Table** (`10M` rows, 160 MB) | [soa_table.core](benchmarks/soa_table.core) · [soa_table.c](benchmarks/soa_table.c) · [soa_table.rs](benchmarks/soa_table.rs) | **134.5 ms** | 136.5 ms | 120.7 ms | 129.1 ms | 120.6 ms | 252.2 ms | 417.6 ms | 5964.6 ms | **544 B** |
 | **File I/O** (`50K` writes + `1.6 MB` copy) | [file_io.core](benchmarks/file_io.core) · [file_io.c](benchmarks/file_io.c) · [file_io.rs](benchmarks/file_io.rs) | **30.6 ms** | 32.9 ms | 32.3 ms | 34.5 ms | 33.8 ms | 141.3 ms | 295.8 ms | 92.5 ms | **900 B** |
-| **Recursive `fib(35)`** | [fib35.core](benchmarks/fib35.core) · [fib35.c](benchmarks/fib35.c) · [fib35.rs](benchmarks/fib35.rs) | **125.6 ms** | 35.1 ms | 37.7 ms | 50.3 ms | 52.9 ms | 137.6 ms | 485.7 ms | 2678.4 ms | **520 B** |
+| **Recursive `fib(35)`** | [fib35.core](benchmarks/fib35.core) · [fib35.c](benchmarks/fib35.c) · [fib35.rs](benchmarks/fib35.rs) | **103.3 ms** | 35.1 ms | 37.7 ms | 50.3 ms | 52.9 ms | 137.6 ms | 485.7 ms | 2678.4 ms | **520 B** |
 
 #### A2b. Core 0–8 Layer Comparison (Memory, Cost & Verified Runnable Files)
 

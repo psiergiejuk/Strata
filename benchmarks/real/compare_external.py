@@ -802,32 +802,33 @@ def bench_ml_tensorflow():
     dev = "GPU" if gpus else "CPU"
     res = {"device": dev, "ver": tf.__version__}
 
-    # 0) CPU Transformer Block (S=128, D=256, H=8, FFN=1024)
+    # 0) CPU Transformer Block (S=128, D=256, H=8, FFN=1024) — force CPU even on GPU hosts
     S, D, H, FFN = 128, 256, 8, 1024
-    xc = tf.random.normal((S, D)); wq = tf.random.normal((D, D))*0.1; wk = tf.random.normal((D, D))*0.1
-    wv = tf.random.normal((D, D))*0.1; wo = tf.random.normal((D, D))*0.1
-    w1c = tf.random.normal((D, FFN))*0.1; w2c = tf.random.normal((FFN, D))*0.1
-    mask = tf.linalg.band_part(tf.ones((S, S)), -1, 0)
-    @tf.function
-    def step_tb(xc, wq, wk, wv, wo, w1c, w2c):
-        m = tf.reduce_mean(xc, axis=-1, keepdims=True)
-        v = tf.reduce_mean(tf.square(xc - m), axis=-1, keepdims=True)
-        ln1 = (xc - m) * tf.math.rsqrt(v + 1e-5)
-        q = tf.transpose(tf.reshape(tf.matmul(ln1, wq), (S, H, D//H)), [1, 0, 2])
-        k = tf.transpose(tf.reshape(tf.matmul(ln1, wk), (S, H, D//H)), [1, 0, 2])
-        vv = tf.transpose(tf.reshape(tf.matmul(ln1, wv), (S, H, D//H)), [1, 0, 2])
-        sc = tf.matmul(q, k, transpose_b=True) * ((D//H) ** -0.5) + (1.0 - mask) * -1e9
-        att = tf.reshape(tf.transpose(tf.matmul(tf.nn.softmax(sc, axis=-1), vv), [1, 0, 2]), (S, D))
-        r1 = xc + tf.matmul(att, wo)
-        m2 = tf.reduce_mean(r1, axis=-1, keepdims=True)
-        v2 = tf.reduce_mean(tf.square(r1 - m2), axis=-1, keepdims=True)
-        ln2 = (r1 - m2) * tf.math.rsqrt(v2 + 1e-5)
-        return r1 + tf.matmul(tf.nn.gelu(tf.matmul(ln2, w1c), approximate=True), w2c)
-    _ = step_tb(xc, wq, wk, wv, wo, w1c, w2c).numpy()
-    ts = []
-    for _ in range(5):
-        t0 = time.perf_counter(); _ = step_tb(xc, wq, wk, wv, wo, w1c, w2c).numpy(); ts.append((time.perf_counter()-t0)*1000)
-    res["cpu_transformer_block"] = statistics.median(ts)
+    with tf.device("/CPU:0"):
+        xc = tf.random.normal((S, D)); wq = tf.random.normal((D, D))*0.1; wk = tf.random.normal((D, D))*0.1
+        wv = tf.random.normal((D, D))*0.1; wo = tf.random.normal((D, D))*0.1
+        w1c = tf.random.normal((D, FFN))*0.1; w2c = tf.random.normal((FFN, D))*0.1
+        mask = tf.linalg.band_part(tf.ones((S, S)), -1, 0)
+        @tf.function
+        def step_tb(xc, wq, wk, wv, wo, w1c, w2c):
+            m = tf.reduce_mean(xc, axis=-1, keepdims=True)
+            v = tf.reduce_mean(tf.square(xc - m), axis=-1, keepdims=True)
+            ln1 = (xc - m) * tf.math.rsqrt(v + 1e-5)
+            q = tf.transpose(tf.reshape(tf.matmul(ln1, wq), (S, H, D//H)), [1, 0, 2])
+            k = tf.transpose(tf.reshape(tf.matmul(ln1, wk), (S, H, D//H)), [1, 0, 2])
+            vv = tf.transpose(tf.reshape(tf.matmul(ln1, wv), (S, H, D//H)), [1, 0, 2])
+            sc = tf.matmul(q, k, transpose_b=True) * ((D//H) ** -0.5) + (1.0 - mask) * -1e9
+            att = tf.reshape(tf.transpose(tf.matmul(tf.nn.softmax(sc, axis=-1), vv), [1, 0, 2]), (S, D))
+            r1 = xc + tf.matmul(att, wo)
+            m2 = tf.reduce_mean(r1, axis=-1, keepdims=True)
+            v2 = tf.reduce_mean(tf.square(r1 - m2), axis=-1, keepdims=True)
+            ln2 = (r1 - m2) * tf.math.rsqrt(v2 + 1e-5)
+            return r1 + tf.matmul(tf.nn.gelu(tf.matmul(ln2, w1c), approximate=True), w2c)
+        _ = step_tb(xc, wq, wk, wv, wo, w1c, w2c).numpy()
+        ts = []
+        for _ in range(5):
+            t0 = time.perf_counter(); _ = step_tb(xc, wq, wk, wv, wo, w1c, w2c).numpy(); ts.append((time.perf_counter()-t0)*1000)
+        res["cpu_transformer_block"] = statistics.median(ts)
 
     S, D, FFN = 256, 512, 2048
     x = tf.random.normal((S, D)); wq = tf.random.normal((D, D))*0.02
