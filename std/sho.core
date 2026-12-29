@@ -10,6 +10,7 @@
 
 import std.sys
 import std.math
+import std.atomic
 import std.cuda
 import std.tensor_gpu
 
@@ -29,10 +30,22 @@ buf _sho_st[64]
 # Scratch TensorF32 descriptors (3 x 64B + 8B flag slot) matching std.tensor_gpu:
 #   +8=ndim, +16=numel, +24=data, +48=s0, +56=s1
 buf _sho_tdesc[256]
+# Per-slot cache-line-aligned readiness & inflight flags (16 x 64B = 1024B):
+#   +0: atomic ready (1=ready, 0=worker filling)   +8: inflight_pin (1=pinned by prefetch)
+buf _sho_ready[1024]
+# Persistent Worker Pool (up to 4 workers, 64B mailbox per worker, zero contention):
+#   +0: state (0=IDLE, 1=WORK, 2=STOP)  +8: slot  +16: src  +24: rows  +32: cols  +40: kind  +48: p0_bits  +56: p1_bits
+buf _sho_jobs[256]
+# Worker pool state (8 x i64):
+#   +0..+24: thread handles w0..w3   +32: n_workers   +40: rr_cursor   +48: pf_submitted   +56: pf_hits
+buf _sho_wpool[64]
 
 fn _slp() -> i64 { s = _sho_slots[0..1024]; return sys.slice_ptr(s) }
 fn _stp() -> i64 { s = _sho_st[0..64]; return sys.slice_ptr(s) }
 fn _tdp() -> i64 { s = _sho_tdesc[0..256]; return sys.slice_ptr(s) }
+fn _rdy_ptr(slot: i64) -> i64 { s = _sho_ready[0..1024]; return sys.slice_ptr(s) + slot * 64 }
+fn _job_ptr(wid: i64) -> i64 { s = _sho_jobs[0..256]; return sys.slice_ptr(s) + wid * 64 }
+fn _wpp() -> i64 { s = _sho_wpool[0..64]; return sys.slice_ptr(s) }
 
 fn _alloc_host(nbytes: i64, out_cuda_flag_ptr: i64) -> i64 {
     asz = (nbytes + 4095) & -4096
@@ -205,67 +218,59 @@ fn _prep_evict_one() -> i64 {
     return 1
 }
 
-/// Returns a 64B-aligned (CUDA-pinned when available) prepared host buffer for `(src_ptr, numel, version, kind)`.
-/// HIT (same src_ptr, numel, kind, version) = 0 CPU prep work, 0 alloc.
-/// Stale version with matching capacity = in-place recompute (0 alloc, invalidates stale VRAM copy).
-fn prep_get(src_ptr: i64, rows: i64, cols: i64, version: i64, kind: i64, p0: f64, p1: f64) -> i64 {
-    if src_ptr == 0 or rows <= 0 or cols <= 0 { return 0 }
-    if kind < 0 or kind > 4 { return 0 }
-    n = rows * cols
-    nb = _prep_bytes_for(n, kind)
-    asz = (nb + 4095) & -4096
+fn _wait_slot_ready(slot: i64) -> i64 {
+    rp = _rdy_ptr(slot)
+    if __mem_ld64(rp + 8) == 0 { return 0 }
+    rv = atomic.load(rp)
+    loop rv == 0 { rv = atomic.load(rp) }
+    _z = __mem_st64(rp + 8, 0)
+    off = slot * 64
+    sp = _slp()
+    pf = __mem_ld64(sp + off + 56)
+    if (pf & 0xFFFFFFFF) > 0 { _z = __mem_st64(sp + off + 56, pf - 1) }
+    return 0
+}
+
+fn _reserve_slot(src_ptr: i64, n: i64, version: i64, kind: i64, asz: i64, out_reused_ptr: i64) -> i64 {
     sp = _slp(); st = _stp()
     tk = __mem_ld64(st + 16) + 1; _z = __mem_st64(st + 16, tk)
-
-    free_slot = -1
-    stale_slot = -1
+    free_slot = -1; stale_slot = -1
     for i in 0..16 {
         off = i * 64
         s0 = __mem_ld64(sp + off)
         if s0 == src_ptr and __mem_ld64(sp + off + 8) == n and __mem_ld64(sp + off + 24) == kind {
-            if __mem_ld64(sp + off + 16) == version {
-                _z = __mem_st64(sp + off + 48, tk)
-                _z = __mem_st64(st + 24, __mem_ld64(st + 24) + 1)
-                _z = __mem_st64(st + 48, __mem_ld64(st + 48) + nb)
-                return __mem_ld64(sp + off + 32)
-            }
             stale_slot = i
         }
         if s0 == 0 and free_slot < 0 { free_slot = i }
     }
-
-    # Stale version on same (src_ptr, numel, kind): reuse existing pinned buffer in-place if unpinned!
     if stale_slot >= 0 {
+        _z = _wait_slot_ready(stale_slot)
         off = stale_slot * 64
         pf = __mem_ld64(sp + off + 56)
         if (pf & 0xFFFFFFFF) == 0 and __mem_ld64(sp + off + 40) >= asz {
             dp = __mem_ld64(sp + off + 32)
             _z = _rc_inval_ptr(dp)
-            _z = _run_prep(dp, src_ptr, rows, cols, kind, p0, p1)
             _z = __mem_st64(sp + off + 16, version)
             _z = __mem_st64(sp + off + 48, tk)
             _z = __mem_st64(st + 32, __mem_ld64(st + 32) + 1)
             _z = __mem_st64(st + 56, __mem_ld64(st + 56) + 1)
-            return dp
+            _z = __mem_st64(out_reused_ptr, 1)
+            return stale_slot
         }
     }
-
     bud = __mem_ld64(st); if bud <= 0 { bud = 134217728 }
     loop __mem_ld64(st + 8) + asz > bud {
-        if _prep_evict_one() == 0 { return 0 }
+        if _prep_evict_one() == 0 { return -1 }
     }
     if free_slot < 0 {
-        if _prep_evict_one() == 0 { return 0 }
+        if _prep_evict_one() == 0 { return -1 }
         for i in 0..16 { if __mem_ld64(sp + i * 64) == 0 and free_slot < 0 { free_slot = i } }
     }
-    if free_slot < 0 { return 0 }
-
+    if free_slot < 0 { return -1 }
     flag_slot = _tdp() + 248
     dp = _alloc_host(asz, flag_slot)
-    if dp == 0 { return 0 }
+    if dp == 0 { return -1 }
     is_cu = __mem_ld64(flag_slot)
-    _z = _run_prep(dp, src_ptr, rows, cols, kind, p0, p1)
-
     off = free_slot * 64
     _z = __mem_st64(sp + off, src_ptr)
     _z = __mem_st64(sp + off + 8, n)
@@ -277,8 +282,176 @@ fn prep_get(src_ptr: i64, rows: i64, cols: i64, version: i64, kind: i64, p0: f64
     _z = __mem_st64(sp + off + 56, is_cu << 32)
     _z = __mem_st64(st + 8, __mem_ld64(st + 8) + asz)
     _z = __mem_st64(st + 32, __mem_ld64(st + 32) + 1)
+    _z = __mem_st64(out_reused_ptr, 0)
+    return free_slot
+}
+
+/// Returns a 64B-aligned (CUDA-pinned when available) prepared host buffer for `(src_ptr, numel, version, kind)`.
+/// HIT (same src_ptr, numel, kind, version) = 0 CPU prep work, 0 alloc (waits if async prefetch is in flight).
+/// Stale version with matching capacity = in-place recompute (0 alloc, invalidates stale VRAM copy).
+fn prep_get(src_ptr: i64, rows: i64, cols: i64, version: i64, kind: i64, p0: f64, p1: f64) -> i64 {
+    if src_ptr == 0 or rows <= 0 or cols <= 0 { return 0 }
+    if kind < 0 or kind > 4 { return 0 }
+    n = rows * cols
+    nb = _prep_bytes_for(n, kind)
+    asz = (nb + 4095) & -4096
+    sp = _slp(); st = _stp()
+
+    for i in 0..16 {
+        off = i * 64
+        if __mem_ld64(sp + off) == src_ptr and __mem_ld64(sp + off + 8) == n and __mem_ld64(sp + off + 24) == kind {
+            if __mem_ld64(sp + off + 16) == version {
+                _z = _wait_slot_ready(i)
+                tk = __mem_ld64(st + 16) + 1; _z = __mem_st64(st + 16, tk)
+                _z = __mem_st64(sp + off + 48, tk)
+                _z = __mem_st64(st + 24, __mem_ld64(st + 24) + 1)
+                _z = __mem_st64(st + 48, __mem_ld64(st + 48) + nb)
+                return __mem_ld64(sp + off + 32)
+            }
+        }
+    }
+
+    reused_slot = _tdp() + 240
+    slot = _reserve_slot(src_ptr, n, version, kind, asz, reused_slot)
+    if slot < 0 { return 0 }
+    dp = __mem_ld64(sp + slot * 64 + 32)
+    _z = _run_prep(dp, src_ptr, rows, cols, kind, p0, p1)
+    atomic.store(_rdy_ptr(slot), 1)
+    _z = __mem_st64(_rdy_ptr(slot) + 8, 0)
     return dp
 }
+
+# --- Persistent CPU Worker Pool + Lookahead Prefetch ---
+fn _sho_worker(wid: i64) -> i64 {
+    jb = _job_ptr(wid)
+    loop 1 == 1 {
+        st = atomic.load(jb)
+        loop st == 0 { st = atomic.load(jb) }
+        if st == 2 { return 0 }
+        slot = __mem_ld64(jb + 8)
+        src  = __mem_ld64(jb + 16)
+        rows = __mem_ld64(jb + 24)
+        cols = __mem_ld64(jb + 32)
+        kind = __mem_ld64(jb + 40)
+        p0   = f64_from_bits(__mem_ld64(jb + 48))
+        p1   = f64_from_bits(__mem_ld64(jb + 56))
+        dst  = __mem_ld64(_slp() + slot * 64 + 32)
+        _z = _run_prep(dst, src, rows, cols, kind, p0, p1)
+        atomic.store(_rdy_ptr(slot), 1)
+        atomic.store(jb, 0)
+    }
+    return 0
+}
+
+fn prefetch_init(n_workers: i64) -> i64 {
+    wp = _wpp()
+    cur = __mem_ld64(wp + 32)
+    if cur > 0 { return cur }
+    nw = n_workers
+    if nw < 1 { nw = 1 }
+    if nw > 4 { nw = 4 }
+    for w in 0..4 {
+        atomic.store(_job_ptr(w), 0)
+        _z = __mem_st64(wp + w * 8, 0)
+    }
+    for s in 0..16 {
+        atomic.store(_rdy_ptr(s), 1)
+        _z = __mem_st64(_rdy_ptr(s) + 8, 0)
+    }
+    for w in 0..nw {
+        th = thread_spawn(_sho_worker, w)
+        if th == 0 {
+            _z = __mem_st64(wp + 32, w)
+            return w
+        }
+        _z = __mem_st64(wp + w * 8, th)
+    }
+    _z = __mem_st64(wp + 32, nw)
+    _z = __mem_st64(wp + 40, 0)
+    _z = __mem_st64(wp + 48, 0)
+    _z = __mem_st64(wp + 56, 0)
+    return nw
+}
+
+/// Asynchronous Lookahead Prefetch: prepares `(src_ptr, rows, cols, version, kind)` on a persistent
+/// background CPU worker into a pinned Prep Cache slot while the GPU computes the current step.
+/// Returns 0 on cache HIT (no-op), 1 if queued/prepared, -1 on error.
+fn prefetch_submit(src_ptr: i64, rows: i64, cols: i64, version: i64, kind: i64, p0: f64, p1: f64) -> i64 {
+    if src_ptr == 0 or rows <= 0 or cols <= 0 or kind < 0 or kind > 4 { return -1 }
+    n = rows * cols
+    sp = _slp(); wp = _wpp()
+    for i in 0..16 {
+        off = i * 64
+        if __mem_ld64(sp + off) == src_ptr and __mem_ld64(sp + off + 8) == n and __mem_ld64(sp + off + 24) == kind {
+            if __mem_ld64(sp + off + 16) == version {
+                _z = __mem_st64(wp + 56, __mem_ld64(wp + 56) + 1)
+                return 0
+            }
+        }
+    }
+    nw = __mem_ld64(wp + 32)
+    if nw <= 0 {
+        if prep_get(src_ptr, rows, cols, version, kind, p0, p1) == 0 { return -1 }
+        return 1
+    }
+    nb = _prep_bytes_for(n, kind)
+    asz = (nb + 4095) & -4096
+    reused_slot = _tdp() + 240
+    slot = _reserve_slot(src_ptr, n, version, kind, asz, reused_slot)
+    if slot < 0 { return -1 }
+    # Pin slot while background worker writes to it (prevents LRU eviction)
+    off = slot * 64
+    _z = __mem_st64(sp + off + 56, __mem_ld64(sp + off + 56) + 1)
+    atomic.store(_rdy_ptr(slot), 0)
+    _z = __mem_st64(_rdy_ptr(slot) + 8, 1)
+
+    rr = __mem_ld64(wp + 40)
+    wid = rr % nw
+    _z = __mem_st64(wp + 40, rr + 1)
+    jb = _job_ptr(wid)
+    jv = atomic.load(jb)
+    loop jv != 0 { jv = atomic.load(jb) }
+    _z = __mem_st64(jb + 8, slot)
+    _z = __mem_st64(jb + 16, src_ptr)
+    _z = __mem_st64(jb + 24, rows)
+    _z = __mem_st64(jb + 32, cols)
+    _z = __mem_st64(jb + 40, kind)
+    _z = __mem_st64(jb + 48, f64_bits(p0))
+    _z = __mem_st64(jb + 56, f64_bits(p1))
+    atomic.store(jb, 1)
+    _z = __mem_st64(wp + 48, __mem_ld64(wp + 48) + 1)
+    return 1
+}
+
+fn prefetch_wait_all() -> i64 {
+    wp = _wpp()
+    nw = __mem_ld64(wp + 32)
+    for w in 0..nw {
+        jb = _job_ptr(w)
+        jv = atomic.load(jb)
+        loop jv != 0 { jv = atomic.load(jb) }
+    }
+    for s in 0..16 { _z = _wait_slot_ready(s) }
+    return 0
+}
+
+fn prefetch_shutdown() -> i64 {
+    wp = _wpp()
+    nw = __mem_ld64(wp + 32)
+    if nw <= 0 { return 0 }
+    _z = prefetch_wait_all()
+    for w in 0..nw { atomic.store(_job_ptr(w), 2) }
+    for w in 0..nw {
+        th = __mem_ld64(wp + w * 8)
+        if th != 0 { _z = thread_join(th); _z = __mem_st64(wp + w * 8, 0) }
+    }
+    _z = __mem_st64(wp + 32, 0)
+    return 0
+}
+
+fn prefetch_submitted() -> i64 { return __mem_ld64(_wpp() + 48) }
+fn prefetch_hits() -> i64 { return __mem_ld64(_wpp() + 56) }
+fn prefetch_workers() -> i64 { return __mem_ld64(_wpp() + 32) }
 
 fn prep_pin(dst_ptr: i64) -> i64 {
     if dst_ptr == 0 { return -1 }
@@ -345,6 +518,7 @@ fn prep_invalidate(src_ptr: i64) -> i64 {
 }
 
 fn prep_clear() -> i64 {
+    _z = prefetch_wait_all()
     sp = _slp(); st = _stp()
     for i in 0..16 {
         off = i * 64

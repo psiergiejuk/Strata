@@ -162,3 +162,54 @@ test "sho unified CPU Prep Cache + GPU Residency Cache coherence" {
         print("PASS sho unified CPU Prep Cache + GPU Residency Cache coherence")
     }
 }
+
+test "sho Persistent Worker Pool + Lookahead Prefetch (zero-race async prep)" {
+    _z = sho.prep_clear()
+    _z = sho.prep_reset_stats()
+    _z = sho.prep_set_budget(134217728)
+
+    nw = sho.prefetch_init(2)
+    assert(nw == 2)
+    assert(sho.prefetch_workers() == 2)
+
+    a = arena.new(65536)
+    p0 = arena.alloc(a, 1024)
+    p1 = arena.alloc(a, 1024)
+    p2 = arena.alloc(a, 1024)
+    for i in 0..256 {
+        _z = __f32_set_at(p0, i, f64_bits((i + 1) * 0.5))
+        _z = __f32_set_at(p1, i, f64_bits(((i % 13) - 6) * 1.0))
+        _z = __f32_set_at(p2, i, f64_bits((i % 17) * 0.25))
+    }
+
+    # Submit 3 independent preps concurrently across 2 persistent workers
+    assert(sho.prefetch_submit(p0, 16, 16, 1, sho.PREP_SCALE_BIAS, 2.0, 1.0) == 1)
+    assert(sho.prefetch_submit(p1, 16, 16, 1, sho.PREP_NORMALIZE, 0.00001, 0.0) == 1)
+    assert(sho.prefetch_submit(p2, 16, 16, 1, sho.PREP_TRANSPOSE, 0.0, 0.0) == 1)
+    # Duplicate submit with same version -> instant cache HIT (returns 0)
+    assert(sho.prefetch_submit(p0, 16, 16, 1, sho.PREP_SCALE_BIAS, 2.0, 1.0) == 0)
+    assert(sho.prefetch_submitted() == 3)
+    assert(sho.prefetch_hits() == 1)
+
+    # Consume via prep_get (waits automatically if worker is still finishing)
+    d0 = sho.prep_get(p0, 16, 16, 1, sho.PREP_SCALE_BIAS, 2.0, 1.0)
+    d1 = sho.prep_get(p1, 16, 16, 1, sho.PREP_NORMALIZE, 0.00001, 0.0)
+    d2 = sho.prep_get(p2, 16, 16, 1, sho.PREP_TRANSPOSE, 0.0, 0.0)
+    assert(d0 != 0 and d1 != 0 and d2 != 0)
+    assert(_abs_f(f64_from_bits(__f32_get_at(d0, 0)) - 2.0) < 0.001)
+    assert(_abs_f(f64_from_bits(__f32_get_at(d0, 5)) - 7.0) < 0.001)
+    sum = 0.0
+    for i in 0..256 { sum = sum + f64_from_bits(__f32_get_at(d1, i)) }
+    assert(_abs_f(sum / 256.0) < 0.001)
+    for r in 0..16 {
+        for c in 0..16 {
+            assert(_abs_f(f64_from_bits(__f32_get_at(d2, c * 16 + r)) - f64_from_bits(__f32_get_at(p2, r * 16 + c))) < 0.0001)
+        }
+    }
+
+    _z = sho.prefetch_shutdown()
+    assert(sho.prefetch_workers() == 0)
+    _z = sho.prep_clear()
+    arena.destroy(a)
+    print("PASS sho Persistent Worker Pool + Lookahead Prefetch (2 workers, 0-race)")
+}

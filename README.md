@@ -112,18 +112,19 @@ Every STRATA layer compiles down to the same zero-`libc` W^X native binary; high
 | **`512×512` Elementwise `v4` (`add`)** | **`0.005 ms`** | — | — | `ld.global.nc.v4.f32` + `st.global.v4.f32` (`~629 GB/s` L2) |
 | **`512×512` GEMV (`M=1`) / Narrow (`M=8`)** | **`0.005 ms` / `0.016 ms`** | — | — | LLM decode: warp-shuffle `GEMV` (`rowop op 9`) & deterministic `Split-K` |
 | **`512×512` Pinned H2D Upload (1 MB)** | **`0.087 ms`** | — | — | `cuMemAllocHost` + `cuMemcpyHtoDAsync` (`~12.0 GB/s` PCIe) |
-| **`512×512` FP16 Tensor Core GEMM** | **`0.024 ms`** (`11.18 TFLOP/s`) | `0.036 ms` (`7.43 TFLOP/s`) | — | **`#1` — `1.50×` faster than PyTorch cuBLAS** (`128×64×32` `ldmatrix.x4` + `mma.sync`) |
-| **`1024×1024` LayerNorm** | **`0.037 ms`** | `0.049 ms` | `0.124 ms` | **`#1` — `1.32×` vs PyTorch, `3.35×` vs `llama.cpp`** |
-| **`1024×1024` Softmax** | **`0.037 ms`** | `0.043 ms` | `0.146 ms` | **`#1` — `1.16×` vs PyTorch, `3.95×` vs `llama.cpp`** |
-| **`1024×1024` FP32 GEMM** | **`0.536 ms`** (`4,006.4 GF/s`) | `0.596 ms` (`3,603.9 GF/s`) | `0.600 ms` (`3,581.0 GF/s`) | **`#1` — `4.01 TFLOP/s` (`1.11×` vs PyTorch cuBLAS, `1.12×` vs `llama.cpp`)**, `128×128 K=8` 0-conflict smem |
-| **`1024×1024` Fused GEMM+GELU** | **`0.538 ms`** | `0.633 ms` | `0.633 ms` | **`#1` — `1.18×` faster than PyTorch & `llama.cpp`** (zero extra VRAM pass) |
-| **`1024×1024` Full FFN Block (4 ops)** | **`1.154 ms`** | `1.298 ms` | `1.439 ms` | **`#1` — `1.12×` vs PyTorch, `1.25×` vs `llama.cpp`**, 0 cuBLAS |
+| **`512×512` FP16 Tensor Core GEMM** | **`0.020 ms`** (`13.42 TFLOP/s`) | `0.031 ms` (`8.73 TFLOP/s`) | — | **`#1` — `1.55×` faster than PyTorch cuBLAS** (`128×64×32` pipelined `ldmatrix.x4` + `st.global.v2.f32`) |
+| **`1024×1024` LayerNorm** | **`0.037 ms`** | `0.049 ms` | `0.112 ms` | **`#1` — `1.32×` vs PyTorch, `3.03×` vs `llama.cpp`** |
+| **`1024×1024` Softmax** | **`0.036 ms`** | `0.043 ms` | `0.135 ms` | **`#1` — `1.19×` vs PyTorch, `3.75×` vs `llama.cpp`** |
+| **`1024×1024` FP32 GEMM** | **`0.521 ms`** (`4,121.8 GF/s`) | `0.596 ms` (`3,603.9 GF/s`) | `0.600 ms` (`3,581.0 GF/s`) | **`#1` — `4.12 TFLOP/s` (`1.14×` vs PyTorch cuBLAS, `1.15×` vs `llama.cpp`)**, `128×128 K=8` + 2D CTA swizzle |
+| **`1024×1024` Fused GEMM+GELU** | **`0.523 ms`** | `0.633 ms` | `0.633 ms` | **`#1` — `1.21×` faster than PyTorch & `llama.cpp`** (zero extra VRAM pass) |
+| **`1024×1024` Full FFN Block (4 ops)** | **`1.123 ms`** | `1.298 ms` | `1.439 ms` | **`#1` — `1.16×` vs PyTorch, `1.28×` vs `llama.cpp`**, 0 cuBLAS |
 | **`1024×1024` Elementwise `v4` (`add`)** | **`0.053 ms`** | — | — | `4× f32/thread` (`~238 GB/s` on 1M floats) |
 | **`1024×1024` GEMV (`M=1`) / Narrow (`M=8`)** | **`0.012 ms` / `0.058 ms`** | — | — | LLM decode: **`~349 GB/s`** effective `GEMV` + deterministic `Split-K` |
 | **`1024×1024` Pinned H2D Upload (4 MB)** | **`0.342 ms`** | — | — | `cuMemAllocHost` + `cuMemcpyHtoDAsync` (`~12.3 GB/s` PCIe) |
-| **`1024×1024` FP16 Tensor Core GEMM** | **`0.138 ms`** (`15.56 TFLOP/s`) | `0.102 ms` (`21.06 TFLOP/s`) | — | **`15.56 TFLOP/s`** pure-STRATA PTX `ldmatrix` + `mma.sync` (`14/14` GPU tests + determinism PASS) |
+| **`1024×1024` FP16 Tensor Core GEMM** | **`0.131 ms`** (`16.39 TFLOP/s`) | `0.102 ms` (`21.06 TFLOP/s`) | — | **`16.39 TFLOP/s`** pure-STRATA PTX pipelined `ldmatrix` + `mma.sync` (`14/14` GPU tests + determinism PASS) |
 | **`datapipe` 4-Slot Dual-Stream (`256²`/`512²`/`1024²`)** | **`2.65×` / `2.53×` / `2.38×`** | — | — | 2 persistent CPU workers + `cu_stream_xfer` PCIe overlap ([datapipe_bench.core](examples/datapipe_bench.core), `max_err=0.0`) |
-| **`rcache` GPU Residency Cache (`256²`/`512²`/`1024²`)** | **`1.66×` / `1.76×` / `1.48×`** | — | — | LRU + `in_flight` execution-safety pin, **`76 MB`** PCIe saved ([rcache_bench.core](examples/rcache_bench.core), `max_err=0.0`) |
+| **`rcache` GPU Residency Cache (`256²`/`512²`/`1024²`)** | **`1.66×` / `1.79×` / `1.48×`** | — | — | LRU + `in_flight` execution-safety pin, **`76 MB`** PCIe saved ([rcache_bench.core](examples/rcache_bench.core), `max_err=0.0`) |
+| **`std.sho` CPU PrepCache + `rcache` (`256²`/`512²`/`1024²`)** | **`6.12×` / `7.05×` / `6.02×`** | — | — | 64B-aligned pinned RAM prep cache + RAM↔VRAM coherence ([sho_bench.core](examples/sho_bench.core), `max_err=0.0`) |
 
 **2) Laptop CPU (`AVX2+FMA`) & Integrated GPU (`--vulkan` SPIR-V 1.3)** — measured on Linux `x86_64` (15 W **Intel Core i5-8265U** + **Intel UHD Graphics 620** via Mesa ANV; [tensor_bench.core](examples/tensor_bench.core) · [vulkan_bench.core](examples/vulkan_bench.core) · [tensor_gpu_suite.core](examples/tensor_gpu_suite.core), `163 KB` static zero-`libc` ELF64):
 

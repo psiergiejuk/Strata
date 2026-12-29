@@ -124,6 +124,88 @@ fn bench_size(n: i64, iters: i64) -> i64 {
     return 0
 }
 
+fn bench_stream_prefetch(n: i64, n_batches: i64) -> i64 {
+    numel = n * n
+    nbytes = numel * 4
+    a = arena.new(nbytes * (n_batches + 4) + 65536)
+    assert(arena.is_valid(a) == 1)
+
+    pW = arena.alloc(a, nbytes)
+    pTmp = arena.alloc(a, nbytes)
+    pOutSeq = arena.alloc(a, nbytes)
+    pOutPf = arena.alloc(a, nbytes)
+    for i in 0..numel { _z = __f32_set_at(pW, i, f64_bits(((i % 7) - 3) * 0.1)) }
+
+    # Allocate unique input batches X[0..n_batches-1]
+    xp = arena.alloc(a, n_batches * 8)
+    for b in 0..n_batches {
+        px = arena.alloc(a, nbytes)
+        _z = __mem_st64(xp + b * 8, px)
+        for i in 0..numel {
+            _z = __f32_set_at(px, i, f64_bits((((i + b * 3) % 13) - 6) * 0.1))
+        }
+    }
+
+    _z = sho.prep_clear()
+    _z = sho.prep_reset_stats()
+    _z = tensor_gpu.rcache_clear()
+
+    # 1) Sequential unique batches: CPU norm(X[b]) -> GPU GEMM(norm(X[b]), W)
+    t0 = time.monotonic_ns()
+    for b in 0..n_batches {
+        px = __mem_ld64(xp + b * 8)
+        _z = _cpu_normalize_f32(pTmp, px, numel)
+        gA = tensor_gpu.from_ptr(pTmp, n, n)
+        gB = tensor_gpu.from_ptr(pW, n, n)
+        gC = tensor_gpu.empty(n, n)
+        _z = tensor_gpu.matmul_into(gC, gA, gB)
+        _z = tensor_gpu.sync()
+        _z = tensor_gpu.to_ptr(pOutSeq, gC)
+        _z = tensor_gpu.release(gC); _z = tensor_gpu.release(gB); _z = tensor_gpu.release(gA)
+    }
+    seq_us = (time.monotonic_ns() - t0) / 1000
+
+    # 2) STRATA sho Lookahead Prefetch (2 persistent CPU workers overlap norm(X[b+1..b+2]) with GPU GEMM)
+    _z = sho.prefetch_init(2)
+    t1 = time.monotonic_ns()
+    _z = sho.prefetch_submit(__mem_ld64(xp), n, n, 1, sho.PREP_NORMALIZE, 0.00001, 0.0)
+    if n_batches > 1 { _z = sho.prefetch_submit(__mem_ld64(xp + 8), n, n, 1, sho.PREP_NORMALIZE, 0.00001, 0.0) }
+    for b in 0..n_batches {
+        if b + 2 < n_batches {
+            _z = sho.prefetch_submit(__mem_ld64(xp + (b + 2) * 8), n, n, 1, sho.PREP_NORMALIZE, 0.00001, 0.0)
+        }
+        px = __mem_ld64(xp + b * 8)
+        rc = sho.matmul_prepared_into(pOutPf, px, 1, sho.PREP_NORMALIZE, pW, 1, sho.PREP_IDENTITY, n, n, n, 0.00001, 0.0, 0)
+        assert(rc == 1)
+    }
+    pf_us = (time.monotonic_ns() - t1) / 1000
+    _z = sho.prefetch_shutdown()
+
+    max_err = 0.0
+    for i in 0..numel {
+        e = _abs_f(f64_from_bits(__f32_get_at(pOutSeq, i)) - f64_from_bits(__f32_get_at(pOutPf, i)))
+        if e > max_err { max_err = e }
+    }
+    sp100 = (seq_us * 100) / pf_us
+    sp_int = sp100 / 100
+    sp_frac = sp100 % 100
+    err_ok = 0
+    if max_err < 0.000001 { err_ok = 1 }
+    print("=== sho Stream Lookahead Prefetch {n}x{n} x {n_batches} unique batches (2 CPU workers) ===")
+    print("  Sequential (CPU norm + GEMM): {seq_us} us  ({seq_us / n_batches} us/batch)")
+    print("  STRATA sho (Lookahead 2W):    {pf_us} us  ({pf_us / n_batches} us/batch)")
+    if sp_frac < 10 {
+        print("  Speedup: {sp_int}.0{sp_frac}x  (max_err_zero={err_ok})")
+    } else {
+        print("  Speedup: {sp_int}.{sp_frac}x  (max_err_zero={err_ok})")
+    }
+
+    _z = sho.prep_clear()
+    _z = tensor_gpu.rcache_clear()
+    arena.destroy(a)
+    return 0
+}
+
 if tensor_gpu.init() == 0 {
     print("No GPU backend available (run with --vulkan or --cuda).")
     exit(0)
@@ -131,5 +213,6 @@ if tensor_gpu.init() == 0 {
 _z = bench_size(256, 16)
 _z = bench_size(512, 16)
 _z = bench_size(1024, 12)
+_z = bench_stream_prefetch(512, 8)
 _z = tensor_gpu.shutdown()
 exit(0)
