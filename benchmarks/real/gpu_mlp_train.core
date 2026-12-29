@@ -1,0 +1,101 @@
+# Real-World Benchmark 7/8: GPU 100% VRAM 2-Layer MLP Training Epoch (100 SGD steps)
+# Batch=64, 128 -> 256 (ReLU) -> 16: forward, MSE grad, backward, SGD update + asserts loss drops!
+
+import std.tensor_gpu
+import std.cuda
+import std.arena
+import std.time
+
+fn _fill_ptr(p: i64, n: i64, seed: i64) -> i64 {
+    for i in 0..n { _z = __f32_set_at(p, i, f64_bits((((i * 11 + seed) % 19) - 9) * 0.05)) }
+    return 0
+}
+
+fn _mse(a: i64, b: i64, n: i64) -> f64 {
+    s = 0.0
+    for i in 0..n {
+        d = f64_from_bits(__f32_get_at(a, i)) - f64_from_bits(__f32_get_at(b, i))
+        s = s + d * d
+    }
+    return s / (n * 1.0)
+}
+
+if tensor_gpu.init() == 0 {
+    print("REAL_BENCH name=gpu_mlp_train backend=none median_us=0 p95_us=0 metric=0 unit=steps/s checksum=0")
+    exit(0)
+}
+bname = "vulkan"
+if cuda.available() == 1 { bname = "cuda" }
+
+B = 64; IN = 128; HID = 256; OUT = 16; STEPS = 100
+a = arena.new(4 * 1024 * 1024)
+px = arena.alloc(a, B * IN * 4)
+py = arena.alloc(a, B * OUT * 4)
+pw1 = arena.alloc(a, IN * HID * 4)
+pw2 = arena.alloc(a, HID * OUT * 4)
+ppred = arena.alloc(a, B * OUT * 4)
+
+_z = _fill_ptr(px, B * IN, 1); _z = _fill_ptr(py, B * OUT, 2)
+_z = _fill_ptr(pw1, IN * HID, 3); _z = _fill_ptr(pw2, HID * OUT, 4)
+
+gX = tensor_gpu.from_ptr(px, B, IN)
+gY = tensor_gpu.from_ptr(py, B, OUT)
+gW1 = tensor_gpu.from_ptr(pw1, IN, HID)
+gW2 = tensor_gpu.from_ptr(pw2, HID, OUT)
+gH  = tensor_gpu.empty(B, HID)
+gO  = tensor_gpu.empty(B, OUT)
+gDiff = tensor_gpu.empty(B, OUT)
+gGout = tensor_gpu.empty(B, OUT)
+gHt = tensor_gpu.empty(HID, B)
+gDW2 = tensor_gpu.empty(HID, OUT)
+gW2t = tensor_gpu.empty(OUT, HID)
+gDH  = tensor_gpu.empty(B, HID)
+gDHa = tensor_gpu.empty(B, HID)
+gXt  = tensor_gpu.empty(IN, B)
+gDW1 = tensor_gpu.empty(IN, HID)
+
+# Initial loss
+_z = tensor_gpu.matmul_relu_into(gH, gX, gW1)
+_z = tensor_gpu.matmul_into(gO, gH, gW2)
+_z = tensor_gpu.sync()
+_z = tensor_gpu.to_ptr(ppred, gO)
+loss0 = _mse(ppred, py, B * OUT)
+
+lr = 0.05
+scale_g = 2.0 / ((B * OUT) * 1.0)
+_z = tensor_gpu.set_lazy_flush(1)
+t0 = time.monotonic_ns()
+for st in 0..STEPS {
+    _z = tensor_gpu.matmul_relu_into(gH, gX, gW1)
+    _z = tensor_gpu.matmul_into(gO, gH, gW2)
+    _z = tensor_gpu.sub_into(gDiff, gO, gY)
+    _z = tensor_gpu.scale_into(gGout, gDiff, scale_g)
+    _z = tensor_gpu.transpose_into(gHt, gH)
+    _z = tensor_gpu.matmul_into(gDW2, gHt, gGout)
+    _z = tensor_gpu.transpose_into(gW2t, gW2)
+    _z = tensor_gpu.matmul_into(gDH, gGout, gW2t)
+    _z = tensor_gpu.relu_backward_into(gDHa, gH, gDH)
+    _z = tensor_gpu.transpose_into(gXt, gX)
+    _z = tensor_gpu.matmul_into(gDW1, gXt, gDHa)
+    _z = tensor_gpu.sgd_step(gW2, gDW2, lr)
+    _z = tensor_gpu.sgd_step(gW1, gDW1, lr)
+}
+_z = tensor_gpu.sync()
+tot_us = (time.monotonic_ns() - t0) / 1000
+_z = tensor_gpu.to_ptr(ppred, gO)
+loss1 = _mse(ppred, py, B * OUT)
+assert(loss1 < loss0)
+
+if tot_us <= 0 { tot_us = 1 }
+steps_s = (STEPS * 1000000) / tot_us
+chk = (f64_bits(loss1) >> 20) & 0x7FFFFFFF
+print("REAL_BENCH name=gpu_mlp_train backend={bname} median_us={tot_us} p95_us={tot_us} metric={steps_s} unit=steps/s checksum={chk}")
+
+_z = tensor_gpu.release(gDW1); _z = tensor_gpu.release(gXt); _z = tensor_gpu.release(gDHa)
+_z = tensor_gpu.release(gDH); _z = tensor_gpu.release(gW2t); _z = tensor_gpu.release(gDW2)
+_z = tensor_gpu.release(gHt); _z = tensor_gpu.release(gGout); _z = tensor_gpu.release(gDiff)
+_z = tensor_gpu.release(gO); _z = tensor_gpu.release(gH); _z = tensor_gpu.release(gW2)
+_z = tensor_gpu.release(gW1); _z = tensor_gpu.release(gY); _z = tensor_gpu.release(gX)
+arena.destroy(a)
+_z = tensor_gpu.shutdown()
+exit(0)

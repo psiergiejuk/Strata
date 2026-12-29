@@ -1,0 +1,1153 @@
+#!/usr/bin/env python3
+"""
+Cross-language & cross-framework real-world benchmark comparator for STRATA.
+Compares STRATA against:
+  - CPU systems benchmarks (cpu_csv_etl, cpu_kv_engine, cpu_json_stream):
+      C (gcc -O3 -march=native), Rust (rustc -O), Go (go build) — verifying IDENTICAL checksums!
+  - ML/GPU real workloads (cpu_transformer_block, gpu_transformer_prefill, gpu_llm_decode, gpu_mlp_train):
+      PyTorch (CPU / CUDA), TensorFlow (CPU / GPU) — skipping gracefully if not installed.
+"""
+import os
+import shutil
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+REAL_DIR = os.path.join(ROOT, "benchmarks", "real")
+
+C_CSV = r"""
+#include <stdio.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <time.h>
+
+static uint64_t now_ns(void){ struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (uint64_t)ts.tv_sec*1000000000ULL + ts.tv_nsec; }
+static int cmp_u64(const void* a, const void* b){ uint64_t x=*(const uint64_t*)a, y=*(const uint64_t*)b; return (x>y)-(x<y); }
+
+static size_t wr_u64(char* d, size_t p, uint64_t v){
+    if(v==0){ d[p]='0'; return p+1; }
+    char t[24]; int n=0;
+    while(v>0){ t[n++]=(char)('0'+(v%10)); v/=10; }
+    for(int i=0;i<n;i++) d[p+i]=t[n-1-i];
+    return p+n;
+}
+static size_t gen_csv(char* d, int n_rows){
+    size_t pos=0; uint64_t rng=0x123456789ABCDEFULL;
+    for(int i=0;i<n_rows;i++){
+        rng=(rng*6364136223846793005ULL+1442695040888963407ULL)&0x7FFFFFFFFFFFFFFFULL;
+        uint64_t ts=1700000000ULL+i, svc=(rng>>8)&15, st_r=(rng>>16)&7;
+        uint64_t st=(st_r==6)?404:(st_r==7?500:200);
+        uint64_t lat=50+((rng>>24)%4000), sz=128+((rng>>36)%8192);
+        pos=wr_u64(d,pos,ts); d[pos++]=',';
+        pos=wr_u64(d,pos,svc); d[pos++]=',';
+        pos=wr_u64(d,pos,st); d[pos++]=',';
+        pos=wr_u64(d,pos,lat); d[pos++]=',';
+        pos=wr_u64(d,pos,sz); d[pos++]='\n';
+    }
+    return pos;
+}
+static uint64_t run_etl(const char* s, size_t len){
+    uint64_t agg[48]={0}; size_t p=0;
+    while(p<len){
+        while(p<len && s[p]!=',') p++; p++;
+        uint64_t svc=0; while(p<len && s[p]!=',') svc=svc*10+(s[p++]-'0'); p++;
+        uint64_t st=0;  while(p<len && s[p]!=',') st=st*10+(s[p++]-'0'); p++;
+        uint64_t lat=0; while(p<len && s[p]!=',') lat=lat*10+(s[p++]-'0'); p++;
+        uint64_t sz=0;  while(p<len && s[p]!='\n') sz=sz*10+(s[p++]-'0'); p++;
+        if(st==200 && svc<16){ agg[svc*3]++; agg[svc*3+1]+=lat; agg[svc*3+2]+=sz; }
+    }
+    uint64_t chk=0;
+    for(int i=0;i<16;i++) chk=(chk*131+agg[i*3]+agg[i*3+1]+agg[i*3+2])&0x7FFFFFFFFFFFFFFFULL;
+    return chk;
+}
+int main(void){
+    char* buf=malloc(200000*40); size_t len=gen_csv(buf,200000);
+    uint64_t ref=run_etl(buf,len), t[5];
+    for(int r=0;r<5;r++){ uint64_t t0=now_ns(); uint64_t c=run_etl(buf,len); t[r]=(now_ns()-t0)/1000; if(c!=ref) return 2; }
+    qsort(t,5,sizeof(uint64_t),cmp_u64);
+    printf("%llu %llu\n",(unsigned long long)t[2],(unsigned long long)ref);
+    free(buf); return 0;
+}
+"""
+
+C_KV = r"""
+#include <stdio.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#define CAP 262144
+#define MASK 262143
+static uint64_t now_ns(void){ struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (uint64_t)ts.tv_sec*1000000000ULL + ts.tv_nsec; }
+static int cmp_u64(const void* a, const void* b){ uint64_t x=*(const uint64_t*)a, y=*(const uint64_t*)b; return (x>y)-(x<y); }
+static inline uint64_t hfn(uint64_t k){
+    uint64_t h=k^(k>>33); h=(h*0xFF51AFD7ED558CCDULL)&0x7FFFFFFFFFFFFFFFULL; h^=(h>>33); return h&MASK;
+}
+static inline void kv_put(uint64_t* ks, uint64_t* vs, uint64_t k, uint64_t v){
+    uint64_t s=hfn(k);
+    for(;;){ if(ks[s]==0||ks[s]==k){ ks[s]=k; vs[s]=v; return; } s=(s+1)&MASK; }
+}
+static inline uint64_t kv_get(const uint64_t* ks, const uint64_t* vs, uint64_t k){
+    uint64_t s=hfn(k);
+    for(;;){ if(ks[s]==0) return 0; if(ks[s]==k) return vs[s]; s=(s+1)&MASK; }
+}
+static uint64_t run_kv(uint64_t* ks, uint64_t* vs, int n_ops){
+    memset(ks,0,CAP*sizeof(uint64_t));
+    uint64_t rng=0x9E3779B97F4A7C15ULL, acc=0;
+    for(int i=1;i<=n_ops/2;i++){
+        rng=(rng*6364136223846793005ULL+1442695040888963407ULL)&0x7FFFFFFFFFFFFFFFULL;
+        kv_put(ks,vs,(rng&0xFFFFFF)+1,(uint64_t)i*17);
+    }
+    uint64_t rng2=0x9E3779B97F4A7C15ULL;
+    for(int i=0;i<n_ops/2;i++){
+        rng2=(rng2*6364136223846793005ULL+1442695040888963407ULL)&0x7FFFFFFFFFFFFFFFULL;
+        uint64_t k=(rng2&0xFFFFFF)+1;
+        if((i&3)==0) kv_put(ks,vs,k,(uint64_t)i*31+7);
+        else acc=(acc+kv_get(ks,vs,k))&0x7FFFFFFFFFFFFFFFULL;
+    }
+    return acc;
+}
+int main(void){
+    uint64_t *ks=malloc(CAP*8), *vs=malloc(CAP*8);
+    uint64_t ref=run_kv(ks,vs,300000), t[5];
+    for(int r=0;r<5;r++){ uint64_t t0=now_ns(); uint64_t c=run_kv(ks,vs,300000); t[r]=(now_ns()-t0)/1000; if(c!=ref) return 2; }
+    qsort(t,5,sizeof(uint64_t),cmp_u64);
+    printf("%llu %llu\n",(unsigned long long)t[2],(unsigned long long)ref);
+    free(ks); free(vs); return 0;
+}
+"""
+
+GO_CSV = r"""
+package main
+import (
+	"fmt"
+	"sort"
+	"strconv"
+	"time"
+)
+func genCSV(n int) []byte {
+	b := make([]byte, 0, n*36)
+	var rng uint64 = 0x123456789ABCDEF
+	for i := 0; i < n; i++ {
+		rng = (rng*6364136223846793005 + 1442695040888963407) & 0x7FFFFFFFFFFFFFFF
+		ts := uint64(1700000000 + i)
+		svc := (rng >> 8) & 15
+		stR := (rng >> 16) & 7
+		var st uint64 = 200
+		if stR == 6 { st = 404 } else if stR == 7 { st = 500 }
+		lat := 50 + ((rng >> 24) % 4000)
+		sz := 128 + ((rng >> 36) % 8192)
+		b = strconv.AppendUint(b, ts, 10); b = append(b, ',')
+		b = strconv.AppendUint(b, svc, 10); b = append(b, ',')
+		b = strconv.AppendUint(b, st, 10); b = append(b, ',')
+		b = strconv.AppendUint(b, lat, 10); b = append(b, ',')
+		b = strconv.AppendUint(b, sz, 10); b = append(b, '\n')
+	}
+	return b
+}
+func runETL(s []byte) uint64 {
+	var agg [48]uint64
+	p, n := 0, len(s)
+	for p < n {
+		for p < n && s[p] != ',' { p++ }; p++
+		var svc uint64
+		for p < n && s[p] != ',' { svc = svc*10 + uint64(s[p]-'0'); p++ }; p++
+		var st uint64
+		for p < n && s[p] != ',' { st = st*10 + uint64(s[p]-'0'); p++ }; p++
+		var lat uint64
+		for p < n && s[p] != ',' { lat = lat*10 + uint64(s[p]-'0'); p++ }; p++
+		var sz uint64
+		for p < n && s[p] != '\n' { sz = sz*10 + uint64(s[p]-'0'); p++ }; p++
+		if st == 200 && svc < 16 { agg[svc*3]++; agg[svc*3+1]+=lat; agg[svc*3+2]+=sz }
+	}
+	var chk uint64
+	for i := 0; i < 16; i++ { chk = (chk*131 + agg[i*3] + agg[i*3+1] + agg[i*3+2]) & 0x7FFFFFFFFFFFFFFF }
+	return chk
+}
+func main() {
+	b := genCSV(200000)
+	ref := runETL(b)
+	ts := make([]int, 5)
+	for r := 0; r < 5; r++ {
+		t0 := time.Now()
+		if runETL(b) != ref { panic("chk") }
+		ts[r] = int(time.Since(t0).Microseconds())
+	}
+	sort.Ints(ts)
+	fmt.Printf("%d %d\n", ts[2], ref)
+}
+"""
+
+GO_KV = r"""
+package main
+import (
+	"fmt"
+	"sort"
+	"time"
+)
+const CAP = 262144
+const MASK = 262143
+func hfn(k uint64) uint64 {
+	h := k ^ (k >> 33)
+	h = (h * 0xFF51AFD7ED558CCD) & 0x7FFFFFFFFFFFFFFF
+	h ^= h >> 33
+	return h & MASK
+}
+func kvPut(ks, vs []uint64, k, v uint64) {
+	s := hfn(k)
+	for {
+		if ks[s] == 0 || ks[s] == k { ks[s] = k; vs[s] = v; return }
+		s = (s + 1) & MASK
+	}
+}
+func kvGet(ks, vs []uint64, k uint64) uint64 {
+	s := hfn(k)
+	for {
+		if ks[s] == 0 { return 0 }
+		if ks[s] == k { return vs[s] }
+		s = (s + 1) & MASK
+	}
+}
+func runKV(ks, vs []uint64, nOps int) uint64 {
+	for i := range ks { ks[i] = 0 }
+	var rng uint64 = 0x9E3779B97F4A7C15
+	var acc uint64
+	for i := 1; i <= nOps/2; i++ {
+		rng = (rng*6364136223846793005 + 1442695040888963407) & 0x7FFFFFFFFFFFFFFF
+		kvPut(ks, vs, (rng&0xFFFFFF)+1, uint64(i)*17)
+	}
+	var rng2 uint64 = 0x9E3779B97F4A7C15
+	for i := 0; i < nOps/2; i++ {
+		rng2 = (rng2*6364136223846793005 + 1442695040888963407) & 0x7FFFFFFFFFFFFFFF
+		k := (rng2 & 0xFFFFFF) + 1
+		if (i & 3) == 0 { kvPut(ks, vs, k, uint64(i)*31+7) } else { acc = (acc + kvGet(ks, vs, k)) & 0x7FFFFFFFFFFFFFFF }
+	}
+	return acc
+}
+func main() {
+	ks := make([]uint64, CAP)
+	vs := make([]uint64, CAP)
+	ref := runKV(ks, vs, 300000)
+	ts := make([]int, 5)
+	for r := 0; r < 5; r++ {
+		t0 := time.Now()
+		if runKV(ks, vs, 300000) != ref { panic("chk") }
+		ts[r] = int(time.Since(t0).Microseconds())
+	}
+	sort.Ints(ts)
+	fmt.Printf("%d %d\n", ts[2], ref)
+}
+"""
+
+RS_CSV = r"""
+use std::time::Instant;
+fn gen_csv(n: usize) -> Vec<u8> {
+    let mut b = Vec::with_capacity(n * 36);
+    let mut rng: u64 = 0x123456789ABCDEF;
+    for i in 0..n {
+        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407) & 0x7FFFFFFFFFFFFFFF;
+        let ts = 1700000000u64 + i as u64;
+        let svc = (rng >> 8) & 15;
+        let st = match (rng >> 16) & 7 { 6 => 404, 7 => 500, _ => 200 };
+        let lat = 50 + ((rng >> 24) % 4000);
+        let sz = 128 + ((rng >> 36) % 8192);
+        b.extend_from_slice(format!("{},{},{},{},{}\n", ts, svc, st, lat, sz).as_bytes());
+    }
+    b
+}
+fn run_etl(s: &[u8]) -> u64 {
+    let mut agg = [0u64; 48];
+    let (mut p, n) = (0usize, s.len());
+    while p < n {
+        while p < n && s[p] != b',' { p += 1; } p += 1;
+        let mut svc = 0u64; while p < n && s[p] != b',' { svc = svc*10 + (s[p]-b'0') as u64; p += 1; } p += 1;
+        let mut st = 0u64;  while p < n && s[p] != b',' { st = st*10 + (s[p]-b'0') as u64; p += 1; } p += 1;
+        let mut lat = 0u64; while p < n && s[p] != b',' { lat = lat*10 + (s[p]-b'0') as u64; p += 1; } p += 1;
+        let mut sz = 0u64;  while p < n && s[p] != b'\n' { sz = sz*10 + (s[p]-b'0') as u64; p += 1; } p += 1;
+        if st == 200 && svc < 16 { let k = (svc as usize)*3; agg[k]+=1; agg[k+1]+=lat; agg[k+2]+=sz; }
+    }
+    let mut chk = 0u64;
+    for i in 0..16 { chk = chk.wrapping_mul(131).wrapping_add(agg[i*3]+agg[i*3+1]+agg[i*3+2]) & 0x7FFFFFFFFFFFFFFF; }
+    chk
+}
+fn main() {
+    let b = gen_csv(200000);
+    let r0 = run_etl(&b);
+    let mut ts = [0u128; 5];
+    for r in 0..5 {
+        let t0 = Instant::now();
+        assert_eq!(run_etl(&b), r0);
+        ts[r] = t0.elapsed().as_micros();
+    }
+    ts.sort();
+    println!("{} {}", ts[2], r0);
+}
+"""
+
+C_JSON = r"""
+#include <stdio.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+static uint64_t now_ns(void){ struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (uint64_t)ts.tv_sec*1000000000ULL + ts.tv_nsec; }
+static int cmp_u64(const void* a, const void* b){ uint64_t x=*(const uint64_t*)a, y=*(const uint64_t*)b; return (x>y)-(x<y); }
+static size_t wr_u64(char* d, size_t p, uint64_t v){
+    if(v==0){ d[p]='0'; return p+1; }
+    char t[24]; int n=0; while(v>0){ t[n++]=(char)('0'+(v%10)); v/=10; }
+    for(int i=0;i<n;i++) d[p+i]=t[n-1-i];
+    return p+n;
+}
+static size_t wr_lit(char* d, size_t p, const char* s){ size_t l=strlen(s); memcpy(d+p,s,l); return p+l; }
+static size_t gen_ndjson(char* d, int n_rec){
+    size_t p=0; uint64_t rng=0xCAFEBABE1234567ULL;
+    for(int i=0;i<n_rec;i++){
+        rng=(rng*6364136223846793005ULL+1442695040888963407ULL)&0x7FFFFFFFFFFFFFFFULL;
+        uint64_t reg=(rng>>8)&7, ms=10+((rng>>16)%2500), sz=64+((rng>>32)%4096), ok=(rng>>4)&3;
+        p=wr_lit(d,p,"{\"id\":"); p=wr_u64(d,p,i+1);
+        p=wr_lit(d,p,ok?",\"ok\":true,\"meta\":{\"region\":":",\"ok\":false,\"meta\":{\"region\":");
+        p=wr_u64(d,p,reg); p=wr_lit(d,p,",\"ms\":"); p=wr_u64(d,p,ms);
+        p=wr_lit(d,p,"},\"bytes\":"); p=wr_u64(d,p,sz); p=wr_lit(d,p,"}\n");
+    }
+    return p;
+}
+static uint64_t parse_ndjson(const char* s, size_t len){
+    size_t p=0; uint64_t okc=0, mss=0, bys=0;
+    while(p<len){
+        while(p<len && s[p]!=':') p++; p++;
+        uint64_t id=0; while(p<len && s[p]>='0' && s[p]<='9') id=id*10+(s[p++]-'0');
+        while(p<len && s[p]!=':') p++; p++;
+        int ok=(p<len && s[p]=='t');
+        while(p<len && s[p]!=':') p++; p++;
+        while(p<len && s[p]!=':') p++; p++;
+        uint64_t reg=0; while(p<len && s[p]>='0' && s[p]<='9') reg=reg*10+(s[p++]-'0');
+        while(p<len && s[p]!=':') p++; p++;
+        uint64_t ms=0; while(p<len && s[p]>='0' && s[p]<='9') ms=ms*10+(s[p++]-'0');
+        while(p<len && s[p]!=':') p++; p++;
+        uint64_t sz=0; while(p<len && s[p]>='0' && s[p]<='9') sz=sz*10+(s[p++]-'0');
+        while(p<len && s[p]!='\n') p++; if(p<len) p++;
+        if(ok){ okc++; mss+=ms*(reg+1); bys+=sz+(id&15); }
+    }
+    return ((okc*131+mss)*31+bys)&0x7FFFFFFFFFFFFFFFULL;
+}
+int main(void){
+    char* b=malloc(50000*96); size_t l=gen_ndjson(b,50000);
+    uint64_t ref=parse_ndjson(b,l), t[5];
+    for(int r=0;r<5;r++){ uint64_t t0=now_ns(); if(parse_ndjson(b,l)!=ref) return 2; t[r]=(now_ns()-t0)/1000; }
+    qsort(t,5,sizeof(uint64_t),cmp_u64);
+    printf("%llu %llu\n",(unsigned long long)t[2],(unsigned long long)ref);
+    free(b); return 0;
+}
+"""
+
+GO_JSON = r"""
+package main
+import (
+	"fmt"
+	"sort"
+	"strconv"
+	"time"
+)
+func genNDJSON(n int) []byte {
+	b := make([]byte, 0, n*80)
+	var rng uint64 = 0xCAFEBABE1234567
+	for i := 0; i < n; i++ {
+		rng = (rng*6364136223846793005 + 1442695040888963407) & 0x7FFFFFFFFFFFFFFF
+		reg := (rng >> 8) & 7
+		ms := 10 + ((rng >> 16) % 2500)
+		sz := 64 + ((rng >> 32) % 4096)
+		ok := (rng >> 4) & 3
+		b = append(b, "{\"id\":"...)
+		b = strconv.AppendUint(b, uint64(i+1), 10)
+		if ok != 0 { b = append(b, ",\"ok\":true,\"meta\":{\"region\":"...) } else { b = append(b, ",\"ok\":false,\"meta\":{\"region\":"...) }
+		b = strconv.AppendUint(b, reg, 10)
+		b = append(b, ",\"ms\":"...)
+		b = strconv.AppendUint(b, ms, 10)
+		b = append(b, "},\"bytes\":"...)
+		b = strconv.AppendUint(b, sz, 10)
+		b = append(b, "}\n"...)
+	}
+	return b
+}
+func parseNDJSON(s []byte) uint64 {
+	p, n := 0, len(s)
+	var okc, mss, bys uint64
+	for p < n {
+		for p < n && s[p] != ':' { p++ }; p++
+		var id uint64; for p < n && s[p] >= '0' && s[p] <= '9' { id = id*10 + uint64(s[p]-'0'); p++ }
+		for p < n && s[p] != ':' { p++ }; p++
+		ok := p < n && s[p] == 't'
+		for p < n && s[p] != ':' { p++ }; p++
+		for p < n && s[p] != ':' { p++ }; p++
+		var reg uint64; for p < n && s[p] >= '0' && s[p] <= '9' { reg = reg*10 + uint64(s[p]-'0'); p++ }
+		for p < n && s[p] != ':' { p++ }; p++
+		var ms uint64; for p < n && s[p] >= '0' && s[p] <= '9' { ms = ms*10 + uint64(s[p]-'0'); p++ }
+		for p < n && s[p] != ':' { p++ }; p++
+		var sz uint64; for p < n && s[p] >= '0' && s[p] <= '9' { sz = sz*10 + uint64(s[p]-'0'); p++ }
+		for p < n && s[p] != '\n' { p++ }; if p < n { p++ }
+		if ok { okc++; mss += ms * (reg + 1); bys += sz + (id & 15) }
+	}
+	return ((okc*131 + mss)*31 + bys) & 0x7FFFFFFFFFFFFFFF
+}
+func main() {
+	b := genNDJSON(50000)
+	ref := parseNDJSON(b)
+	ts := make([]int, 5)
+	for r := 0; r < 5; r++ {
+		t0 := time.Now()
+		if parseNDJSON(b) != ref { panic("chk") }
+		ts[r] = int(time.Since(t0).Microseconds())
+	}
+	sort.Ints(ts)
+	fmt.Printf("%d %d\n", ts[2], ref)
+}
+"""
+
+RS_JSON = r"""
+use std::time::Instant;
+fn gen_ndjson(n: usize) -> Vec<u8> {
+    let mut b = Vec::with_capacity(n * 80);
+    let mut rng: u64 = 0xCAFEBABE1234567;
+    for i in 0..n {
+        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407) & 0x7FFFFFFFFFFFFFFF;
+        let reg = (rng >> 8) & 7;
+        let ms = 10 + ((rng >> 16) % 2500);
+        let sz = 64 + ((rng >> 32) % 4096);
+        let ok = if ((rng >> 4) & 3) != 0 { "true" } else { "false" };
+        b.extend_from_slice(format!("{{\"id\":{},\"ok\":{},\"meta\":{{\"region\":{},\"ms\":{}}},\"bytes\":{}}}\n", i+1, ok, reg, ms, sz).as_bytes());
+    }
+    b
+}
+fn parse_ndjson(s: &[u8]) -> u64 {
+    let (mut p, n) = (0usize, s.len());
+    let (mut okc, mut mss, mut bys) = (0u64, 0u64, 0u64);
+    while p < n {
+        while p < n && s[p] != b':' { p += 1; } p += 1;
+        let mut id = 0u64; while p < n && s[p].is_ascii_digit() { id = id*10 + (s[p]-b'0') as u64; p += 1; }
+        while p < n && s[p] != b':' { p += 1; } p += 1;
+        let ok = p < n && s[p] == b't';
+        while p < n && s[p] != b':' { p += 1; } p += 1;
+        while p < n && s[p] != b':' { p += 1; } p += 1;
+        let mut reg = 0u64; while p < n && s[p].is_ascii_digit() { reg = reg*10 + (s[p]-b'0') as u64; p += 1; }
+        while p < n && s[p] != b':' { p += 1; } p += 1;
+        let mut ms = 0u64; while p < n && s[p].is_ascii_digit() { ms = ms*10 + (s[p]-b'0') as u64; p += 1; }
+        while p < n && s[p] != b':' { p += 1; } p += 1;
+        let mut sz = 0u64; while p < n && s[p].is_ascii_digit() { sz = sz*10 + (s[p]-b'0') as u64; p += 1; }
+        while p < n && s[p] != b'\n' { p += 1; } if p < n { p += 1; }
+        if ok { okc += 1; mss += ms * (reg + 1); bys += sz + (id & 15); }
+    }
+    ((okc.wrapping_mul(131).wrapping_add(mss)).wrapping_mul(31).wrapping_add(bys)) & 0x7FFFFFFFFFFFFFFF
+}
+fn main() {
+    let b = gen_ndjson(50000);
+    let r0 = parse_ndjson(&b);
+    let mut ts = [0u128; 5];
+    for r in 0..5 {
+        let t0 = Instant::now();
+        assert_eq!(parse_ndjson(&b), r0);
+        ts[r] = t0.elapsed().as_micros();
+    }
+    ts.sort();
+    println!("{} {}", ts[2], r0);
+}
+"""
+
+RS_KV = r"""
+use std::time::Instant;
+const CAP: usize = 262144;
+const MASK: usize = 262143;
+#[inline(always)] fn hfn(k: u64) -> usize {
+    let mut h = k ^ (k >> 33);
+    h = h.wrapping_mul(0xFF51AFD7ED558CCD) & 0x7FFFFFFFFFFFFFFF;
+    h ^= h >> 33;
+    (h as usize) & MASK
+}
+fn kv_put(ks: &mut [u64], vs: &mut [u64], k: u64, v: u64) {
+    let mut s = hfn(k);
+    loop { if ks[s] == 0 || ks[s] == k { ks[s] = k; vs[s] = v; return; } s = (s + 1) & MASK; }
+}
+fn kv_get(ks: &[u64], vs: &[u64], k: u64) -> u64 {
+    let mut s = hfn(k);
+    loop { if ks[s] == 0 { return 0; } if ks[s] == k { return vs[s]; } s = (s + 1) & MASK; }
+}
+fn run_kv(ks: &mut [u64], vs: &mut [u64], n_ops: usize) -> u64 {
+    ks.fill(0);
+    let mut rng: u64 = 0x9E3779B97F4A7C15;
+    let mut acc: u64 = 0;
+    for i in 1..=(n_ops/2) {
+        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407) & 0x7FFFFFFFFFFFFFFF;
+        kv_put(ks, vs, (rng & 0xFFFFFF) + 1, (i as u64) * 17);
+    }
+    let mut rng2: u64 = 0x9E3779B97F4A7C15;
+    for i in 0..(n_ops/2) {
+        rng2 = rng2.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407) & 0x7FFFFFFFFFFFFFFF;
+        let k = (rng2 & 0xFFFFFF) + 1;
+        if (i & 3) == 0 { kv_put(ks, vs, k, (i as u64) * 31 + 7); } else { acc = acc.wrapping_add(kv_get(ks, vs, k)) & 0x7FFFFFFFFFFFFFFF; }
+    }
+    acc
+}
+fn main() {
+    let mut ks = vec![0u64; CAP];
+    let mut vs = vec![0u64; CAP];
+    let r0 = run_kv(&mut ks, &mut vs, 300000);
+    let mut ts = [0u128; 5];
+    for r in 0..5 {
+        let t0 = Instant::now();
+        assert_eq!(run_kv(&mut ks, &mut vs, 300000), r0);
+        ts[r] = t0.elapsed().as_micros();
+    }
+    ts.sort();
+    println!("{} {}", ts[2], r0);
+}
+"""
+
+C_JSON = r"""
+#include <stdio.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+static uint64_t now_ns(void){ struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (uint64_t)ts.tv_sec*1000000000ULL + ts.tv_nsec; }
+static int cmp_u64(const void* a, const void* b){ uint64_t x=*(const uint64_t*)a, y=*(const uint64_t*)b; return (x>y)-(x<y); }
+static size_t wr_u64(char* d, size_t p, uint64_t v){
+    if(v==0){ d[p]='0'; return p+1; }
+    char t[24]; int n=0; while(v>0){ t[n++]=(char)('0'+(v%10)); v/=10; }
+    for(int i=0;i<n;i++) d[p+i]=t[n-1-i];
+    return p+n;
+}
+static size_t wr_lit(char* d, size_t p, const char* s){ size_t l=strlen(s); memcpy(d+p,s,l); return p+l; }
+static size_t gen_ndjson(char* d, int n_rec){
+    size_t p=0; uint64_t rng=0xCAFEBABE1234567ULL;
+    for(int i=0;i<n_rec;i++){
+        rng=(rng*6364136223846793005ULL+1442695040888963407ULL)&0x7FFFFFFFFFFFFFFFULL;
+        uint64_t reg=(rng>>8)&7, ms=10+((rng>>16)%2500), sz=64+((rng>>32)%4096), ok=(rng>>4)&3;
+        p=wr_lit(d,p,"{\"id\":"); p=wr_u64(d,p,i+1);
+        p=wr_lit(d,p,ok?",\"ok\":true,\"meta\":{\"region\":":",\"ok\":false,\"meta\":{\"region\":");
+        p=wr_u64(d,p,reg); p=wr_lit(d,p,",\"ms\":"); p=wr_u64(d,p,ms);
+        p=wr_lit(d,p,"},\"bytes\":"); p=wr_u64(d,p,sz); p=wr_lit(d,p,"}\n");
+    }
+    return p;
+}
+static uint64_t parse_ndjson(const char* s, size_t len){
+    size_t p=0; uint64_t okc=0, mss=0, bys=0;
+    while(p<len){
+        while(p<len && s[p]!=':') p++; p++;
+        uint64_t id=0; while(p<len && s[p]>='0' && s[p]<='9') id=id*10+(s[p++]-'0');
+        while(p<len && s[p]!=':') p++; p++;
+        int ok=(p<len && s[p]=='t');
+        while(p<len && s[p]!=':') p++; p++;
+        while(p<len && s[p]!=':') p++; p++;
+        uint64_t reg=0; while(p<len && s[p]>='0' && s[p]<='9') reg=reg*10+(s[p++]-'0');
+        while(p<len && s[p]!=':') p++; p++;
+        uint64_t ms=0; while(p<len && s[p]>='0' && s[p]<='9') ms=ms*10+(s[p++]-'0');
+        while(p<len && s[p]!=':') p++; p++;
+        uint64_t sz=0; while(p<len && s[p]>='0' && s[p]<='9') sz=sz*10+(s[p++]-'0');
+        while(p<len && s[p]!='\n') p++; if(p<len) p++;
+        if(ok){ okc++; mss+=ms*(reg+1); bys+=sz+(id&15); }
+    }
+    return ((okc*131+mss)*31+bys)&0x7FFFFFFFFFFFFFFFULL;
+}
+int main(void){
+    char* b=malloc(50000*96); size_t l=gen_ndjson(b,50000);
+    uint64_t ref=parse_ndjson(b,l), t[5];
+    for(int r=0;r<5;r++){ uint64_t t0=now_ns(); if(parse_ndjson(b,l)!=ref) return 2; t[r]=(now_ns()-t0)/1000; }
+    qsort(t,5,sizeof(uint64_t),cmp_u64);
+    printf("%llu %llu\n",(unsigned long long)t[2],(unsigned long long)ref);
+    free(b); return 0;
+}
+"""
+
+GO_JSON = r"""
+package main
+import (
+	"fmt"
+	"sort"
+	"strconv"
+	"time"
+)
+func genNDJSON(n int) []byte {
+	b := make([]byte, 0, n*80)
+	var rng uint64 = 0xCAFEBABE1234567
+	for i := 0; i < n; i++ {
+		rng = (rng*6364136223846793005 + 1442695040888963407) & 0x7FFFFFFFFFFFFFFF
+		reg := (rng >> 8) & 7
+		ms := 10 + ((rng >> 16) % 2500)
+		sz := 64 + ((rng >> 32) % 4096)
+		ok := (rng >> 4) & 3
+		b = append(b, "{\"id\":"...)
+		b = strconv.AppendUint(b, uint64(i+1), 10)
+		if ok != 0 { b = append(b, ",\"ok\":true,\"meta\":{\"region\":"...) } else { b = append(b, ",\"ok\":false,\"meta\":{\"region\":"...) }
+		b = strconv.AppendUint(b, reg, 10)
+		b = append(b, ",\"ms\":"...)
+		b = strconv.AppendUint(b, ms, 10)
+		b = append(b, "},\"bytes\":"...)
+		b = strconv.AppendUint(b, sz, 10)
+		b = append(b, "}\n"...)
+	}
+	return b
+}
+func parseNDJSON(s []byte) uint64 {
+	p, n := 0, len(s)
+	var okc, mss, bys uint64
+	for p < n {
+		for p < n && s[p] != ':' { p++ }; p++
+		var id uint64; for p < n && s[p] >= '0' && s[p] <= '9' { id = id*10 + uint64(s[p]-'0'); p++ }
+		for p < n && s[p] != ':' { p++ }; p++
+		ok := p < n && s[p] == 't'
+		for p < n && s[p] != ':' { p++ }; p++
+		for p < n && s[p] != ':' { p++ }; p++
+		var reg uint64; for p < n && s[p] >= '0' && s[p] <= '9' { reg = reg*10 + uint64(s[p]-'0'); p++ }
+		for p < n && s[p] != ':' { p++ }; p++
+		var ms uint64; for p < n && s[p] >= '0' && s[p] <= '9' { ms = ms*10 + uint64(s[p]-'0'); p++ }
+		for p < n && s[p] != ':' { p++ }; p++
+		var sz uint64; for p < n && s[p] >= '0' && s[p] <= '9' { sz = sz*10 + uint64(s[p]-'0'); p++ }
+		for p < n && s[p] != '\n' { p++ }; if p < n { p++ }
+		if ok { okc++; mss += ms * (reg + 1); bys += sz + (id & 15) }
+	}
+	return ((okc*131 + mss)*31 + bys) & 0x7FFFFFFFFFFFFFFF
+}
+func main() {
+	b := genNDJSON(50000)
+	ref := parseNDJSON(b)
+	ts := make([]int, 5)
+	for r := 0; r < 5; r++ {
+		t0 := time.Now()
+		if parseNDJSON(b) != ref { panic("chk") }
+		ts[r] = int(time.Since(t0).Microseconds())
+	}
+	sort.Ints(ts)
+	fmt.Printf("%d %d\n", ts[2], ref)
+}
+"""
+
+RS_JSON = r"""
+use std::time::Instant;
+fn gen_ndjson(n: usize) -> Vec<u8> {
+    let mut b = Vec::with_capacity(n * 80);
+    let mut rng: u64 = 0xCAFEBABE1234567;
+    for i in 0..n {
+        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407) & 0x7FFFFFFFFFFFFFFF;
+        let reg = (rng >> 8) & 7;
+        let ms = 10 + ((rng >> 16) % 2500);
+        let sz = 64 + ((rng >> 32) % 4096);
+        let ok = if ((rng >> 4) & 3) != 0 { "true" } else { "false" };
+        b.extend_from_slice(format!("{{\"id\":{},\"ok\":{},\"meta\":{{\"region\":{},\"ms\":{}}},\"bytes\":{}}}\n", i+1, ok, reg, ms, sz).as_bytes());
+    }
+    b
+}
+fn parse_ndjson(s: &[u8]) -> u64 {
+    let (mut p, n) = (0usize, s.len());
+    let (mut okc, mut mss, mut bys) = (0u64, 0u64, 0u64);
+    while p < n {
+        while p < n && s[p] != b':' { p += 1; } p += 1;
+        let mut id = 0u64; while p < n && s[p].is_ascii_digit() { id = id*10 + (s[p]-b'0') as u64; p += 1; }
+        while p < n && s[p] != b':' { p += 1; } p += 1;
+        let ok = p < n && s[p] == b't';
+        while p < n && s[p] != b':' { p += 1; } p += 1;
+        while p < n && s[p] != b':' { p += 1; } p += 1;
+        let mut reg = 0u64; while p < n && s[p].is_ascii_digit() { reg = reg*10 + (s[p]-b'0') as u64; p += 1; }
+        while p < n && s[p] != b':' { p += 1; } p += 1;
+        let mut ms = 0u64; while p < n && s[p].is_ascii_digit() { ms = ms*10 + (s[p]-b'0') as u64; p += 1; }
+        while p < n && s[p] != b':' { p += 1; } p += 1;
+        let mut sz = 0u64; while p < n && s[p].is_ascii_digit() { sz = sz*10 + (s[p]-b'0') as u64; p += 1; }
+        while p < n && s[p] != b'\n' { p += 1; } if p < n { p += 1; }
+        if ok { okc += 1; mss += ms * (reg + 1); bys += sz + (id & 15); }
+    }
+    ((okc.wrapping_mul(131).wrapping_add(mss)).wrapping_mul(31).wrapping_add(bys)) & 0x7FFFFFFFFFFFFFFF
+}
+fn main() {
+    let b = gen_ndjson(50000);
+    let r0 = parse_ndjson(&b);
+    let mut ts = [0u128; 5];
+    for r in 0..5 {
+        let t0 = Instant::now();
+        assert_eq!(parse_ndjson(&b), r0);
+        ts[r] = t0.elapsed().as_micros();
+    }
+    ts.sort();
+    println!("{} {}", ts[2], r0);
+}
+"""
+
+def run_cmd(cmd, cwd=None):
+    return subprocess.check_output(cmd, cwd=cwd, stderr=subprocess.STDOUT, text=True)
+
+def bench_strata(name, gpu_flag=None):
+    src = os.path.join(REAL_DIR, f"{name}.core")
+    out = os.path.join(ROOT, "build", "real_bench_bin", name)
+    os.makedirs(os.path.dirname(out), exist_ok=True)
+    cmd = [os.path.join(ROOT, "strata"), "build"]
+    if gpu_flag:
+        cmd.append(gpu_flag)
+    cmd += [src, "-o", out]
+    run_cmd(cmd)
+    txt = run_cmd([out])
+    for line in txt.splitlines():
+        if line.startswith("REAL_BENCH "):
+            kv = dict(tok.split("=", 1) for tok in line.split()[1:])
+            return int(kv["median_us"]) / 1000.0, kv["checksum"]
+    return None, None
+
+def bench_ml_pytorch():
+    try:
+        import torch
+        import torch.nn.functional as F
+    except Exception:
+        return None
+    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    if dev == "cpu":
+        torch.set_num_threads(4)
+    sync = torch.cuda.synchronize if dev == "cuda" else (lambda: None)
+    res = {"device": dev, "ver": torch.__version__}
+
+    # 0) CPU Transformer Block (S=128, D=256, H=8, FFN=1024 on CPU 4T)
+    torch.set_num_threads(4)
+    S, D, H, FFN = 128, 256, 8, 1024
+    xc = torch.randn(S, D); wq = torch.randn(D, D)*0.1; wk = torch.randn(D, D)*0.1
+    wv = torch.randn(D, D)*0.1; wo = torch.randn(D, D)*0.1
+    w1c = torch.randn(D, FFN)*0.1; w2c = torch.randn(FFN, D)*0.1
+    def step_cpu_tb():
+        ln1 = F.layer_norm(xc, (D,), eps=1e-5)
+        q = (ln1 @ wq).view(S, H, D//H).transpose(0, 1)
+        k = (ln1 @ wk).view(S, H, D//H).transpose(0, 1)
+        v = (ln1 @ wv).view(S, H, D//H).transpose(0, 1)
+        att = F.scaled_dot_product_attention(q, k, v, is_causal=True).transpose(0, 1).contiguous().view(S, D)
+        r1 = xc + att @ wo
+        ln2 = F.layer_norm(r1, (D,), eps=1e-5)
+        return r1 + F.gelu(ln2 @ w1c, approximate="tanh") @ w2c
+    step_cpu_tb()
+    ts = []
+    for _ in range(5):
+        t0 = time.perf_counter(); step_cpu_tb(); ts.append((time.perf_counter()-t0)*1000)
+    res["cpu_transformer_block"] = statistics.median(ts)
+
+    # 1) Transformer Prefill (256x512 -> 2048 -> 512)
+    S, D, FFN = 256, 512, 2048
+    x = torch.randn(S, D, device=dev); wq = torch.randn(D, D, device=dev)*0.02
+    w1 = torch.randn(D, FFN, device=dev)*0.02; w2 = torch.randn(FFN, D, device=dev)*0.02
+    def step_pre():
+        ln = F.layer_norm(x, (D,), eps=1e-5)
+        q = ln @ wq
+        h = F.gelu(q @ w1, approximate="tanh")
+        o = h @ w2
+        return F.layer_norm(o + x, (D,), eps=1e-5)
+    step_pre(); sync()
+    ts = []
+    for _ in range(5):
+        t0 = time.perf_counter(); step_pre(); sync(); ts.append((time.perf_counter()-t0)*1000)
+    res["gpu_transformer_prefill"] = statistics.median(ts)
+
+    # 2) LLM Decode (M=8, D=1024, FFN=2048)
+    M, D, FFN = 8, 1024, 2048
+    x = torch.randn(M, D, device=dev); w1 = torch.randn(D, FFN, device=dev)*0.02; w2 = torch.randn(FFN, D, device=dev)*0.02
+    def step_dec():
+        ln = F.layer_norm(x, (D,), eps=1e-5)
+        h = F.gelu(ln @ w1, approximate="tanh")
+        return F.softmax(h @ w2, dim=-1)
+    step_dec(); sync()
+    ts = []
+    for _ in range(5):
+        t0 = time.perf_counter()
+        for _ in range(16): step_dec()
+        sync(); ts.append((time.perf_counter()-t0)*1000/16)
+    res["gpu_llm_decode"] = statistics.median(ts)
+
+    # 3) MLP Train 100 steps (64x128 -> 256 -> 16)
+    B, IN, HID, OUT = 64, 128, 256, 16
+    x = torch.randn(B, IN, device=dev); y = torch.randn(B, OUT, device=dev)
+    w1 = torch.randn(IN, HID, device=dev, requires_grad=True)
+    w2 = torch.randn(HID, OUT, device=dev, requires_grad=True)
+    sync(); t0 = time.perf_counter()
+    for _ in range(100):
+        o = F.relu(x @ w1) @ w2
+        loss = ((o - y) ** 2).mean()
+        loss.backward()
+        with torch.no_grad():
+            w1 -= 0.05 * w1.grad; w2 -= 0.05 * w2.grad
+            w1.grad.zero_(); w2.grad.zero_()
+    sync()
+    res["gpu_mlp_train"] = (time.perf_counter() - t0) * 1000
+
+    # 4) Streaming Ingest (8 unique 512x512 CPU normalize + transfer + GEMM + readback)
+    N, NB = 512, 8
+    xs = [torch.randn(N, N) for _ in range(NB)]
+    w = torch.randn(N, N, device=dev) * 0.1
+    def step_ing():
+        out = None
+        for xb in xs:
+            m = xb.mean(); sd = ((xb - m)**2).mean().add(1e-5).rsqrt()
+            xn = ((xb - m) * sd).to(dev)
+            out = (xn @ w).cpu()
+        return out
+    step_ing(); sync()
+    ts = []
+    for _ in range(3):
+        t0 = time.perf_counter(); step_ing(); sync(); ts.append((time.perf_counter()-t0)*1000)
+    res["gpu_sho_ingest"] = statistics.median(ts)
+    return res
+
+def bench_ml_tensorflow():
+    try:
+        os.environ["TF_CPP_MIN_LOG_LEVEL"] = "3"
+        import tensorflow as tf
+    except Exception:
+        return None
+    gpus = tf.config.list_physical_devices("GPU")
+    dev = "GPU" if gpus else "CPU"
+    res = {"device": dev, "ver": tf.__version__}
+
+    # 0) CPU Transformer Block (S=128, D=256, H=8, FFN=1024)
+    S, D, H, FFN = 128, 256, 8, 1024
+    xc = tf.random.normal((S, D)); wq = tf.random.normal((D, D))*0.1; wk = tf.random.normal((D, D))*0.1
+    wv = tf.random.normal((D, D))*0.1; wo = tf.random.normal((D, D))*0.1
+    w1c = tf.random.normal((D, FFN))*0.1; w2c = tf.random.normal((FFN, D))*0.1
+    mask = tf.linalg.band_part(tf.ones((S, S)), -1, 0)
+    @tf.function
+    def step_tb(xc, wq, wk, wv, wo, w1c, w2c):
+        m = tf.reduce_mean(xc, axis=-1, keepdims=True)
+        v = tf.reduce_mean(tf.square(xc - m), axis=-1, keepdims=True)
+        ln1 = (xc - m) * tf.math.rsqrt(v + 1e-5)
+        q = tf.transpose(tf.reshape(tf.matmul(ln1, wq), (S, H, D//H)), [1, 0, 2])
+        k = tf.transpose(tf.reshape(tf.matmul(ln1, wk), (S, H, D//H)), [1, 0, 2])
+        vv = tf.transpose(tf.reshape(tf.matmul(ln1, wv), (S, H, D//H)), [1, 0, 2])
+        sc = tf.matmul(q, k, transpose_b=True) * ((D//H) ** -0.5) + (1.0 - mask) * -1e9
+        att = tf.reshape(tf.transpose(tf.matmul(tf.nn.softmax(sc, axis=-1), vv), [1, 0, 2]), (S, D))
+        r1 = xc + tf.matmul(att, wo)
+        m2 = tf.reduce_mean(r1, axis=-1, keepdims=True)
+        v2 = tf.reduce_mean(tf.square(r1 - m2), axis=-1, keepdims=True)
+        ln2 = (r1 - m2) * tf.math.rsqrt(v2 + 1e-5)
+        return r1 + tf.matmul(tf.nn.gelu(tf.matmul(ln2, w1c), approximate=True), w2c)
+    _ = step_tb(xc, wq, wk, wv, wo, w1c, w2c).numpy()
+    ts = []
+    for _ in range(5):
+        t0 = time.perf_counter(); _ = step_tb(xc, wq, wk, wv, wo, w1c, w2c).numpy(); ts.append((time.perf_counter()-t0)*1000)
+    res["cpu_transformer_block"] = statistics.median(ts)
+
+    S, D, FFN = 256, 512, 2048
+    x = tf.random.normal((S, D)); wq = tf.random.normal((D, D))*0.02
+    w1 = tf.random.normal((D, FFN))*0.02; w2 = tf.random.normal((FFN, D))*0.02
+    @tf.function
+    def step_pre(x, wq, w1, w2):
+        m = tf.reduce_mean(x, axis=-1, keepdims=True)
+        v = tf.reduce_mean(tf.square(x - m), axis=-1, keepdims=True)
+        ln = (x - m) * tf.math.rsqrt(v + 1e-5)
+        h = tf.nn.gelu(tf.matmul(tf.matmul(ln, wq), w1), approximate=True)
+        o = tf.matmul(h, w2) + x
+        m2 = tf.reduce_mean(o, axis=-1, keepdims=True)
+        v2 = tf.reduce_mean(tf.square(o - m2), axis=-1, keepdims=True)
+        return (o - m2) * tf.math.rsqrt(v2 + 1e-5)
+    _ = step_pre(x, wq, w1, w2).numpy()
+    ts = []
+    for _ in range(5):
+        t0 = time.perf_counter(); _ = step_pre(x, wq, w1, w2).numpy(); ts.append((time.perf_counter()-t0)*1000)
+    res["gpu_transformer_prefill"] = statistics.median(ts)
+
+    M, D, FFN = 8, 1024, 2048
+    x = tf.random.normal((M, D)); w1 = tf.random.normal((D, FFN))*0.02; w2 = tf.random.normal((FFN, D))*0.02
+    @tf.function
+    def step_dec(x, w1, w2):
+        m = tf.reduce_mean(x, axis=-1, keepdims=True)
+        v = tf.reduce_mean(tf.square(x - m), axis=-1, keepdims=True)
+        ln = (x - m) * tf.math.rsqrt(v + 1e-5)
+        return tf.nn.softmax(tf.matmul(tf.nn.gelu(tf.matmul(ln, w1), approximate=True), w2), axis=-1)
+    _ = step_dec(x, w1, w2).numpy()
+    ts = []
+    for _ in range(5):
+        t0 = time.perf_counter()
+        for _ in range(16): y_out = step_dec(x, w1, w2)
+        _ = y_out.numpy(); ts.append((time.perf_counter()-t0)*1000/16)
+    res["gpu_llm_decode"] = statistics.median(ts)
+
+    B, IN, HID, OUT = 64, 128, 256, 16
+    x = tf.random.normal((B, IN)); y = tf.random.normal((B, OUT))
+    w1 = tf.Variable(tf.random.normal((IN, HID))*0.05)
+    w2 = tf.Variable(tf.random.normal((HID, OUT))*0.05)
+    @tf.function
+    def train_step():
+        with tf.GradientTape() as tape:
+            o = tf.matmul(tf.nn.relu(tf.matmul(x, w1)), w2)
+            loss = tf.reduce_mean(tf.square(o - y))
+        g1, g2 = tape.gradient(loss, [w1, w2])
+        w1.assign_sub(0.05 * g1); w2.assign_sub(0.05 * g2)
+        return loss
+    _ = train_step().numpy()
+    t0 = time.perf_counter()
+    for _ in range(100): l = train_step()
+    _ = l.numpy()
+    res["gpu_mlp_train"] = (time.perf_counter() - t0) * 1000
+
+    N, NB = 512, 8
+    xs = [tf.random.normal((N, N)) for _ in range(NB)]
+    w = tf.random.normal((N, N)) * 0.1
+    @tf.function
+    def ing_one(xb, w):
+        m = tf.reduce_mean(xb); sd = tf.math.rsqrt(tf.reduce_mean(tf.square(xb - m)) + 1e-5)
+        return tf.matmul((xb - m) * sd, w)
+    _ = ing_one(xs[0], w).numpy()
+    ts = []
+    for _ in range(3):
+        t0 = time.perf_counter()
+        for xb in xs: out = ing_one(xb, w).numpy()
+        ts.append((time.perf_counter()-t0)*1000)
+    res["gpu_sho_ingest"] = statistics.median(ts)
+    return res
+
+LLAMA_CPP_HARNESS = r"""
+#include "ggml.h"
+#include "ggml-alloc.h"
+#include "ggml-backend.h"
+#include "ggml-cpu.h"
+#ifdef GGML_USE_CUDA
+#include "ggml-cuda.h"
+#endif
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <vector>
+
+static double now_ms() {
+    using namespace std::chrono;
+    return duration<double, std::milli>(steady_clock::now().time_since_epoch()).count();
+}
+
+static ggml_backend_t make_backend(bool force_cpu, const char** bname) {
+#ifdef GGML_USE_CUDA
+    if (!force_cpu) {
+        ggml_backend_t b = ggml_backend_cuda_init(0);
+        if (b) { *bname = "CUDA"; return b; }
+    }
+#endif
+    ggml_backend_t b = ggml_backend_cpu_init();
+    ggml_backend_cpu_set_n_threads(b, 4);
+    *bname = "CPU4T";
+    return b;
+}
+
+static double run_prefill(ggml_backend_t backend) {
+    const int S = 256, D = 512, FFN = 2048;
+    ggml_init_params p = { ggml_tensor_overhead() * 64 + ggml_graph_overhead(), nullptr, true };
+    ggml_context* ctx = ggml_init(p);
+    auto* x  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, D, S);
+    auto* wq = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, D, D);
+    auto* w1 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, D, FFN);
+    auto* w2 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, FFN, D);
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+    std::vector<float> tmp(D * FFN, 0.02f);
+    ggml_backend_tensor_set(x,  tmp.data(), 0, (size_t)S * D * 4);
+    ggml_backend_tensor_set(wq, tmp.data(), 0, (size_t)D * D * 4);
+    ggml_backend_tensor_set(w1, tmp.data(), 0, (size_t)D * FFN * 4);
+    ggml_backend_tensor_set(w2, tmp.data(), 0, (size_t)FFN * D * 4);
+
+    ggml_cgraph* gf = ggml_new_graph(ctx);
+    auto* ln = ggml_norm(ctx, x, 1e-5f);
+    auto* q  = ggml_mul_mat(ctx, wq, ln);
+    auto* h  = ggml_gelu_quick(ctx, ggml_mul_mat(ctx, w1, q));
+    auto* o  = ggml_mul_mat(ctx, w2, h);
+    auto* r  = ggml_norm(ctx, ggml_add(ctx, o, x), 1e-5f);
+    ggml_build_forward_expand(gf, r);
+    ggml_gallocr_t ga = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
+    ggml_gallocr_alloc_graph(ga, gf);
+
+    ggml_backend_graph_compute(backend, gf);
+    ggml_backend_synchronize(backend);
+    std::vector<double> ts;
+    for (int i = 0; i < 5; i++) {
+        double t0 = now_ms();
+        ggml_backend_graph_compute(backend, gf);
+        ggml_backend_synchronize(backend);
+        ts.push_back(now_ms() - t0);
+    }
+    std::sort(ts.begin(), ts.end());
+    ggml_gallocr_free(ga); ggml_backend_buffer_free(buf); ggml_free(ctx);
+    return ts[2];
+}
+
+static double run_decode(ggml_backend_t backend) {
+    const int M = 8, D = 1024, FFN = 2048;
+    ggml_init_params p = { ggml_tensor_overhead() * 64 + ggml_graph_overhead(), nullptr, true };
+    ggml_context* ctx = ggml_init(p);
+    auto* x  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, D, M);
+    auto* w1 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, D, FFN);
+    auto* w2 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, FFN, D);
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+    std::vector<float> tmp(D * FFN, 0.02f);
+    ggml_backend_tensor_set(x,  tmp.data(), 0, (size_t)M * D * 4);
+    ggml_backend_tensor_set(w1, tmp.data(), 0, (size_t)D * FFN * 4);
+    ggml_backend_tensor_set(w2, tmp.data(), 0, (size_t)FFN * D * 4);
+
+    ggml_cgraph* gf = ggml_new_graph(ctx);
+    auto* ln = ggml_norm(ctx, x, 1e-5f);
+    auto* h  = ggml_gelu_quick(ctx, ggml_mul_mat(ctx, w1, ln));
+    auto* o  = ggml_soft_max(ctx, ggml_mul_mat(ctx, w2, h));
+    ggml_build_forward_expand(gf, o);
+    ggml_gallocr_t ga = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
+    ggml_gallocr_alloc_graph(ga, gf);
+
+    ggml_backend_graph_compute(backend, gf);
+    ggml_backend_synchronize(backend);
+    std::vector<double> ts;
+    for (int i = 0; i < 5; i++) {
+        double t0 = now_ms();
+        for (int s = 0; s < 16; s++) ggml_backend_graph_compute(backend, gf);
+        ggml_backend_synchronize(backend);
+        ts.push_back((now_ms() - t0) / 16.0);
+    }
+    std::sort(ts.begin(), ts.end());
+    ggml_gallocr_free(ga); ggml_backend_buffer_free(buf); ggml_free(ctx);
+    return ts[2];
+}
+
+static double run_ingest(ggml_backend_t backend) {
+    const int N = 512, NB = 8;
+    ggml_init_params p = { ggml_tensor_overhead() * 64 + ggml_graph_overhead(), nullptr, true };
+    ggml_context* ctx = ggml_init(p);
+    auto* x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, N, N);
+    auto* w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, N, N);
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+    std::vector<float> hx(N * N, 0.1f), ho(N * N, 0.0f);
+    ggml_backend_tensor_set(w, hx.data(), 0, (size_t)N * N * 4);
+
+    ggml_cgraph* gf = ggml_new_graph(ctx);
+    auto* ln = ggml_norm(ctx, x, 1e-5f);
+    auto* o  = ggml_mul_mat(ctx, w, ln);
+    ggml_build_forward_expand(gf, o);
+    ggml_gallocr_t ga = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
+    ggml_gallocr_alloc_graph(ga, gf);
+
+    ggml_backend_tensor_set(x, hx.data(), 0, (size_t)N * N * 4);
+    ggml_backend_graph_compute(backend, gf);
+    ggml_backend_tensor_get(o, ho.data(), 0, (size_t)N * N * 4);
+
+    std::vector<double> ts;
+    for (int r = 0; r < 3; r++) {
+        double t0 = now_ms();
+        for (int b = 0; b < NB; b++) {
+            ggml_backend_tensor_set(x, hx.data(), 0, (size_t)N * N * 4);
+            ggml_backend_graph_compute(backend, gf);
+            ggml_backend_tensor_get(o, ho.data(), 0, (size_t)N * N * 4);
+        }
+        ggml_backend_synchronize(backend);
+        ts.push_back(now_ms() - t0);
+    }
+    std::sort(ts.begin(), ts.end());
+    ggml_gallocr_free(ga); ggml_backend_buffer_free(buf); ggml_free(ctx);
+    return ts[1];
+}
+
+int main() {
+    const char* bn = "CPU4T";
+    ggml_backend_t b = make_backend(false, &bn);
+    double pre = run_prefill(b);
+    double dec = run_decode(b);
+    double ing = run_ingest(b);
+    printf("LLAMA_REAL backend=%s prefill=%.3f decode=%.3f ingest=%.3f\n", bn, pre, dec, ing);
+    ggml_backend_free(b);
+    return 0;
+}
+"""
+
+def bench_ml_llamacpp():
+    base = "/tmp/strata_llama_bench"
+    bdir = os.path.join(base, "build")
+    if not os.path.isdir(bdir) or not shutil.which("g++"):
+        return None
+    libs = []
+    for rel in ("ggml/src/libggml.a", "ggml/src/libggml-cpu.a", "ggml/src/libggml-base.a", "ggml/src/ggml-cuda/libggml-cuda.a"):
+        p = os.path.join(bdir, rel)
+        if os.path.exists(p):
+            libs.append(p)
+    if len(libs) < 3:
+        return None
+    has_cu = any("ggml-cuda" in l for l in libs)
+    with tempfile.TemporaryDirectory() as td:
+        src = os.path.join(td, "llama_real.cpp")
+        exe = os.path.join(td, "llama_real")
+        open(src, "w").write(LLAMA_CPP_HARNESS)
+        inc = [f"-I{base}/llama.cpp/ggml/include", f"-I{base}/llama.cpp/ggml/src", f"-I{base}/ggml/include", f"-I{base}/ggml/src"]
+        cmd = ["g++", "-O3", "-fopenmp", "-std=c++17", src, "-o", exe] + inc + ["-Wl,--start-group"] + libs + ["-Wl,--end-group", "-lpthread", "-lm", "-ldl"]
+        if has_cu:
+            cmd.insert(1, "-DGGML_USE_CUDA")
+            cmd += ["-L/usr/local/cuda/lib64", "-lcudart", "-lcublas", "-lcublasLt", "-lcuda"]
+        try:
+            run_cmd(cmd)
+            out = run_cmd([exe])
+        except Exception:
+            return None
+        for line in out.splitlines():
+            if line.startswith("LLAMA_REAL "):
+                kv = dict(tok.split("=", 1) for tok in line.split()[1:])
+                return {
+                    "device": kv["backend"],
+                    "gpu_transformer_prefill": float(kv["prefill"]),
+                    "gpu_llm_decode": float(kv["decode"]),
+                    "gpu_sho_ingest": float(kv["ingest"]),
+                }
+    return None
+
+def main():
+    print("\n=== 1. Real-World CPU Benchmarks: STRATA vs C (-O3) vs Rust (-O) vs Go (exact checksum match) ===")
+    with tempfile.TemporaryDirectory() as td:
+        for bname, c_src, rs_src, go_src in [
+            ("cpu_csv_etl", C_CSV, RS_CSV, GO_CSV),
+            ("cpu_kv_engine", C_KV, RS_KV, GO_KV),
+            ("cpu_json_stream", C_JSON, RS_JSON, GO_JSON),
+        ]:
+            s_ms, s_chk = bench_strata(bname)
+            row = {"STRATA": f"{s_ms:.2f} ms"}
+            # C (-O2 default distro release & -O3 -march=native max tune)
+            if shutil.which("gcc"):
+                cf = os.path.join(td, bname + ".c")
+                open(cf, "w").write(c_src)
+                cb2 = os.path.join(td, bname + "_c_o2")
+                run_cmd(["gcc", "-O2", cf, "-o", cb2])
+                us, chk = run_cmd([cb2]).strip().split()
+                assert chk == s_chk, f"C -O2 checksum mismatch {chk} != {s_chk}"
+                row["C (-O2)"] = f"{int(us)/1000:.2f} ms"
+                cb3 = os.path.join(td, bname + "_c_o3")
+                run_cmd(["gcc", "-O3", "-march=native", cf, "-o", cb3])
+                us, chk = run_cmd([cb3]).strip().split()
+                assert chk == s_chk, f"C -O3 checksum mismatch {chk} != {s_chk}"
+                row["C (-O3)"] = f"{int(us)/1000:.2f} ms"
+            # Rust
+            if shutil.which("rustc"):
+                rf = os.path.join(td, bname + ".rs"); rb = os.path.join(td, bname + "_rs")
+                open(rf, "w").write(rs_src)
+                run_cmd(["rustc", "-O", "-C", "target-cpu=native", rf, "-o", rb])
+                us, chk = run_cmd([rb]).strip().split()
+                assert chk == s_chk, f"Rust checksum mismatch {chk} != {s_chk}"
+                row["Rust (-O)"] = f"{int(us)/1000:.2f} ms"
+            # Go
+            if shutil.which("go"):
+                gf = os.path.join(td, bname + ".go"); gb = os.path.join(td, bname + "_go")
+                open(gf, "w").write(go_src)
+                run_cmd(["go", "build", "-o", gb, gf])
+                us, chk = run_cmd([gb]).strip().split()
+                assert chk == s_chk, f"Go checksum mismatch {chk} != {s_chk}"
+                row["Go"] = f"{int(us)/1000:.2f} ms"
+            print(f"  {bname:16s} | " + " | ".join(f"{k}: {v}" for k, v in row.items()) + f" | chk={s_chk} [MATCH]")
+
+    print("\n=== 2. Real-World ML/GPU Benchmarks: STRATA vs PyTorch vs TensorFlow vs llama.cpp ===")
+    gpu_flag = "--cuda" if os.path.exists("/dev/nvidiactl") else "--vulkan"
+    st_ml = {}
+    st_ml["cpu_transformer_block"], _ = bench_strata("cpu_transformer_block")
+    for b in ("gpu_transformer_prefill", "gpu_llm_decode", "gpu_mlp_train", "gpu_sho_ingest"):
+        ms, _ = bench_strata(b, gpu_flag)
+        st_ml[b] = ms
+    pt = bench_ml_pytorch()
+    tf = bench_ml_tensorflow()
+    ll = bench_ml_llamacpp()
+    print(f"  Backends: STRATA(cpu4T+{gpu_flag}) | PyTorch({pt['ver']+' '+pt['device'] if pt else 'n/a'}) | TensorFlow({tf['ver']+' '+tf['device'] if tf else 'n/a'}) | llama.cpp({ll['device'] if ll else 'n/a'})")
+    for b in ("cpu_transformer_block", "gpu_transformer_prefill", "gpu_llm_decode", "gpu_mlp_train", "gpu_sho_ingest"):
+        pt_s = f"{pt[b]:.2f} ms" if pt and b in pt else "n/a"
+        tf_s = f"{tf[b]:.2f} ms" if tf and b in tf else "n/a"
+        ll_s = f"{ll[b]:.2f} ms" if ll and b in ll else "n/a"
+        print(f"  {b:25s} | STRATA: {st_ml[b]:7.2f} ms | PyTorch: {pt_s:>10s} | TensorFlow: {tf_s:>10s} | llama.cpp: {ll_s:>10s}")
+
+if __name__ == "__main__":
+    main()

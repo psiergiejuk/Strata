@@ -1,0 +1,100 @@
+# Real-World Benchmark 5/8: GPU Non-Square Transformer Prefill Layer (S=256, D=512, FFN=2048)
+# Full VRAM-resident layer: LayerNorm -> QKV proj -> FFN (256x512 x 512x2048 GELU -> 256x2048 x 2048x512) -> Res+LN.
+
+import std.tensor_gpu
+import std.cuda
+import std.arena
+import std.time
+
+fn _sort5(p: i64) -> i64 {
+    for i in 0..5 {
+        for j in (i + 1)..5 {
+            a = __mem_ld64(p + i * 8); b = __mem_ld64(p + j * 8)
+            if b < a { _z = __mem_st64(p + i * 8, b); _z = __mem_st64(p + j * 8, a) }
+        }
+    }
+    return 0
+}
+
+fn _fill_ptr(p: i64, n: i64, seed: i64) -> i64 {
+    for i in 0..n {
+        v = (((i * 19 + seed) % 31) - 15) * 0.02
+        _z = __f32_set_at(p, i, f64_bits(v))
+    }
+    return 0
+}
+
+fn _chk_ptr(p: i64, n: i64) -> i64 {
+    s = 0.0
+    for i in 0..n { s = s + f64_from_bits(__f32_get_at(p, i)) * ((i % 7) + 1) }
+    return (f64_bits(s) >> 20) & 0x7FFFFFFF
+}
+
+if tensor_gpu.init() == 0 {
+    print("REAL_BENCH name=gpu_transformer_prefill backend=none median_us=0 p95_us=0 metric=0 unit=tok/s checksum=0")
+    exit(0)
+}
+bname = "vulkan"
+if cuda.available() == 1 { bname = "cuda" }
+
+S = 256; D = 512; FFN = 2048
+a = arena.new((D * FFN * 4) * 3 + S * D * 8 + 65536)
+px = arena.alloc(a, S * D * 4)
+pwq = arena.alloc(a, D * D * 4)
+pw1 = arena.alloc(a, D * FFN * 4)
+pw2 = arena.alloc(a, FFN * D * 4)
+pout = arena.alloc(a, S * D * 4)
+times = arena.alloc(a, 64)
+
+_z = _fill_ptr(px, S * D, 1); _z = _fill_ptr(pwq, D * D, 2)
+_z = _fill_ptr(pw1, D * FFN, 3); _z = _fill_ptr(pw2, FFN * D, 4)
+
+gX = tensor_gpu.from_ptr(px, S, D)
+gWq = tensor_gpu.from_ptr(pwq, D, D)
+gW1 = tensor_gpu.from_ptr(pw1, D, FFN)
+gW2 = tensor_gpu.from_ptr(pw2, FFN, D)
+gLn = tensor_gpu.empty(S, D)
+gQ  = tensor_gpu.empty(S, D)
+gH  = tensor_gpu.empty(S, FFN)
+gO  = tensor_gpu.empty(S, D)
+gOut = tensor_gpu.empty(S, D)
+
+_z = tensor_gpu.set_lazy_flush(1)
+# Warmup
+_z = tensor_gpu.layernorm_into(gLn, gX, 0, 0.00001)
+_z = tensor_gpu.matmul_into(gQ, gLn, gWq)
+_z = tensor_gpu.matmul_gelu_into(gH, gQ, gW1)
+_z = tensor_gpu.matmul_into(gO, gH, gW2)
+_z = tensor_gpu.residual_layernorm_into(gOut, gO, gX, 0.00001)
+_z = tensor_gpu.sync()
+_z = tensor_gpu.to_ptr(pout, gOut)
+chk_ref = _chk_ptr(pout, S * D)
+
+for r in 0..5 {
+    t0 = time.monotonic_ns()
+    _z = tensor_gpu.layernorm_into(gLn, gX, 0, 0.00001)
+    _z = tensor_gpu.matmul_into(gQ, gLn, gWq)
+    _z = tensor_gpu.matmul_gelu_into(gH, gQ, gW1)
+    _z = tensor_gpu.matmul_into(gO, gH, gW2)
+    _z = tensor_gpu.residual_layernorm_into(gOut, gO, gX, 0.00001)
+    _z = tensor_gpu.sync()
+    dt = (time.monotonic_ns() - t0) / 1000
+    _z = __mem_st64(times + r * 8, dt)
+}
+_z = tensor_gpu.to_ptr(pout, gOut)
+chk = _chk_ptr(pout, S * D)
+assert(chk == chk_ref)
+
+_z = _sort5(times)
+med_us = __mem_ld64(times + 16)
+p95_us = __mem_ld64(times + 32)
+if med_us <= 0 { med_us = 1 }
+tok_s = (S * 1000000) / med_us
+print("REAL_BENCH name=gpu_transformer_prefill backend={bname} median_us={med_us} p95_us={p95_us} metric={tok_s} unit=tok/s checksum={chk_ref}")
+
+_z = tensor_gpu.release(gOut); _z = tensor_gpu.release(gO); _z = tensor_gpu.release(gH)
+_z = tensor_gpu.release(gQ); _z = tensor_gpu.release(gLn); _z = tensor_gpu.release(gW2)
+_z = tensor_gpu.release(gW1); _z = tensor_gpu.release(gWq); _z = tensor_gpu.release(gX)
+arena.destroy(a)
+_z = tensor_gpu.shutdown()
+exit(0)

@@ -1,0 +1,92 @@
+# Real-World Benchmark 6/8: GPU Autoregressive LLM Decode Step (M=8 micro-batch, D=1024, FFN=2048)
+# Tests memory-bandwidth & Split-K narrow-M decode: LN -> Up+GELU (8x1024 x 1024x2048) -> Down -> Softmax.
+
+import std.tensor_gpu
+import std.cuda
+import std.arena
+import std.time
+
+fn _sort5(p: i64) -> i64 {
+    for i in 0..5 {
+        for j in (i + 1)..5 {
+            a = __mem_ld64(p + i * 8); b = __mem_ld64(p + j * 8)
+            if b < a { _z = __mem_st64(p + i * 8, b); _z = __mem_st64(p + j * 8, a) }
+        }
+    }
+    return 0
+}
+
+fn _fill_ptr(p: i64, n: i64, seed: i64) -> i64 {
+    for i in 0..n { _z = __f32_set_at(p, i, f64_bits((((i * 13 + seed) % 23) - 11) * 0.02)) }
+    return 0
+}
+
+fn _chk_ptr(p: i64, n: i64) -> i64 {
+    s = 0.0
+    for i in 0..n { s = s + f64_from_bits(__f32_get_at(p, i)) * ((i % 7) + 1) }
+    return (f64_bits(s) >> 20) & 0x7FFFFFFF
+}
+
+if tensor_gpu.init() == 0 {
+    print("REAL_BENCH name=gpu_llm_decode backend=none median_us=0 p95_us=0 metric=0 unit=tok/s checksum=0")
+    exit(0)
+}
+bname = "vulkan"
+if cuda.available() == 1 { bname = "cuda" }
+
+M = 8; D = 1024; FFN = 2048; STEPS = 16
+a = arena.new((D * FFN * 4) * 2 + M * D * 8 + 65536)
+px = arena.alloc(a, M * D * 4)
+pw1 = arena.alloc(a, D * FFN * 4)
+pw2 = arena.alloc(a, FFN * D * 4)
+pout = arena.alloc(a, M * D * 4)
+times = arena.alloc(a, 64)
+
+_z = _fill_ptr(px, M * D, 1); _z = _fill_ptr(pw1, D * FFN, 2); _z = _fill_ptr(pw2, FFN * D, 3)
+
+gX = tensor_gpu.from_ptr(px, M, D)
+gW1 = tensor_gpu.from_ptr(pw1, D, FFN)
+gW2 = tensor_gpu.from_ptr(pw2, FFN, D)
+gLn = tensor_gpu.empty(M, D)
+gH  = tensor_gpu.empty(M, FFN)
+gO  = tensor_gpu.empty(M, D)
+gP  = tensor_gpu.empty(M, D)
+
+_z = tensor_gpu.set_lazy_flush(1)
+# Warmup
+_z = tensor_gpu.layernorm_into(gLn, gX, 0, 0.00001)
+_z = tensor_gpu.matmul_gelu_into(gH, gLn, gW1)
+_z = tensor_gpu.matmul_into(gO, gH, gW2)
+_z = tensor_gpu.softmax_into(gP, gO)
+_z = tensor_gpu.sync()
+_z = tensor_gpu.to_ptr(pout, gP)
+chk_ref = _chk_ptr(pout, M * D)
+
+for r in 0..5 {
+    t0 = time.monotonic_ns()
+    for st in 0..STEPS {
+        _z = tensor_gpu.layernorm_into(gLn, gX, 0, 0.00001)
+        _z = tensor_gpu.matmul_gelu_into(gH, gLn, gW1)
+        _z = tensor_gpu.matmul_into(gO, gH, gW2)
+        _z = tensor_gpu.softmax_into(gP, gO)
+    }
+    _z = tensor_gpu.sync()
+    dt = (time.monotonic_ns() - t0) / (1000 * STEPS)
+    _z = __mem_st64(times + r * 8, dt)
+}
+_z = tensor_gpu.to_ptr(pout, gP)
+chk = _chk_ptr(pout, M * D)
+assert(chk == chk_ref)
+
+_z = _sort5(times)
+med_us = __mem_ld64(times + 16)
+p95_us = __mem_ld64(times + 32)
+if med_us <= 0 { med_us = 1 }
+tok_s = (M * 1000000) / med_us
+print("REAL_BENCH name=gpu_llm_decode backend={bname} median_us={med_us} p95_us={p95_us} metric={tok_s} unit=tok/s checksum={chk_ref}")
+
+_z = tensor_gpu.release(gP); _z = tensor_gpu.release(gO); _z = tensor_gpu.release(gH)
+_z = tensor_gpu.release(gLn); _z = tensor_gpu.release(gW2); _z = tensor_gpu.release(gW1); _z = tensor_gpu.release(gX)
+arena.destroy(a)
+_z = tensor_gpu.shutdown()
+exit(0)

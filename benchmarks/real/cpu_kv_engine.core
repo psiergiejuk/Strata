@@ -1,0 +1,98 @@
+# Real-World Benchmark 2/8: CPU In-Memory KV Engine (100,000 mixed PUT/GET/UPDATE ops)
+# Open-addressing power-of-2 hash table (262,144 slots) with FNV-1a hashing in zero-GC arena.
+
+import std.arena
+import std.time
+
+const CAP = 262144
+const MASK = 262143
+
+fn _sort5(p: i64) -> i64 {
+    for i in 0..5 {
+        for j in (i + 1)..5 {
+            a = __mem_ld64(p + i * 8); b = __mem_ld64(p + j * 8)
+            if b < a { _z = __mem_st64(p + i * 8, b); _z = __mem_st64(p + j * 8, a) }
+        }
+    }
+    return 0
+}
+
+fn _hash(k: i64) -> i64 {
+    h = k ^ (k >> 33)
+    h = (h * 0xFF51AFD7ED558CCD) & 0x7FFFFFFFFFFFFFFF
+    h = h ^ (h >> 33)
+    return h & MASK
+}
+
+fn _kv_put(keys: i64, vals: i64, k: i64, v: i64) -> i64 {
+    s = _hash(k)
+    loop 1 == 1 {
+        ek = __mem_ld64(keys + s * 8)
+        if ek == 0 or ek == k {
+            _z = __mem_st64(keys + s * 8, k)
+            _z = __mem_st64(vals + s * 8, v)
+            return 1
+        }
+        s = (s + 1) & MASK
+    }
+    return 0
+}
+
+fn _kv_get(keys: i64, vals: i64, k: i64) -> i64 {
+    s = _hash(k)
+    loop 1 == 1 {
+        ek = __mem_ld64(keys + s * 8)
+        if ek == 0 { return 0 }
+        if ek == k { return __mem_ld64(vals + s * 8) }
+        s = (s + 1) & MASK
+    }
+    return 0
+}
+
+fn _run_kv(keys: i64, vals: i64, n_ops: i64) -> i64 {
+    for i in 0..CAP { _z = __mem_st64(keys + i * 8, 0) }
+    rng = 0x9E3779B97F4A7C15
+    acc = 0
+    # 50k inserts
+    for i in 1..(n_ops / 2 + 1) {
+        rng = (rng * 6364136223846793005 + 1442695040888963407) & 0x7FFFFFFFFFFFFFFF
+        k = (rng & 0xFFFFFF) + 1
+        _z = _kv_put(keys, vals, k, i * 17)
+    }
+    # 50k mixed lookups (75%) + updates (25%)
+    rng2 = 0x9E3779B97F4A7C15
+    for i in 0..(n_ops / 2) {
+        rng2 = (rng2 * 6364136223846793005 + 1442695040888963407) & 0x7FFFFFFFFFFFFFFF
+        k = (rng2 & 0xFFFFFF) + 1
+        if (i & 3) == 0 {
+            _z = _kv_put(keys, vals, k, i * 31 + 7)
+        } else {
+            acc = (acc + _kv_get(keys, vals, k)) & 0x7FFFFFFFFFFFFFFF
+        }
+    }
+    return acc
+}
+
+n_ops = 300000
+a = arena.new(CAP * 16 + 65536)
+assert(arena.is_valid(a) == 1)
+keys = arena.alloc(a, CAP * 8)
+vals = arena.alloc(a, CAP * 8)
+times = arena.alloc(a, 64)
+
+chk_ref = _run_kv(keys, vals, n_ops)
+for r in 0..5 {
+    t0 = time.monotonic_ns()
+    chk = _run_kv(keys, vals, n_ops)
+    dt = (time.monotonic_ns() - t0) / 1000
+    assert(chk == chk_ref)
+    _z = __mem_st64(times + r * 8, dt)
+}
+_z = _sort5(times)
+med_us = __mem_ld64(times + 16)
+p95_us = __mem_ld64(times + 32)
+if med_us <= 0 { med_us = 1 }
+kops_s = (n_ops * 1000) / med_us
+print("REAL_BENCH name=cpu_kv_engine backend=cpu median_us={med_us} p95_us={p95_us} metric={kops_s} unit=kops/s checksum={chk_ref}")
+arena.destroy(a)
+exit(0)

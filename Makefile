@@ -64,6 +64,18 @@ win-toolchain: $(STRATAC_SRC) build/stratac
 	@./build/stratac --windows tools/strata_doc.core build/win/strata-doc.exe
 	@./build/stratac --windows tools/strata_pack.core build/win/strata-pack.exe
 	@echo "Built native Windows PE32+ toolchain: build/win/{stratac,strata-core-level,strata-c67,strata-doc,strata-pack}.exe"
+
+bench-real: bootstrap
+	@chmod +x scripts/bench_real.sh
+	@./scripts/bench_real.sh
+
+bench-check: bootstrap
+	@chmod +x scripts/bench_real.sh
+	@./scripts/bench_real.sh --check
+
+bench-import:
+	@chmod +x scripts/bench_real.sh
+	@./scripts/bench_real.sh --import $(FILE)
 	@echo "Bootstrapped zero-Python native toolchain: build/strata, build/stratac, build/strata-exec, build/strata-pack, build/strata-doc, build/strata-mutate, build/strata-fetch, build/strata-pkg, build/strata-debug, build/strata-core-level, build/strata-c67, build/strata-repl (+ adapters: strata-lsp, strata-mcp)"
 
 # Promote verified build/ binaries into the official checked-in bin/ toolchain directory.

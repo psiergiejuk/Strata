@@ -1,0 +1,71 @@
+# Real-World Benchmark 4/8: CPU Full Pre-LN Transformer Block (S=128, D=256, H=8, FFN=1024)
+# Non-square real inference workload: LayerNorm -> QKV -> Causal MHA -> Out -> Res -> LN -> FFN GELU -> Res.
+
+import std.tensor
+import std.arena
+import std.time
+
+fn _sort5(p: i64) -> i64 {
+    for i in 0..5 {
+        for j in (i + 1)..5 {
+            a = __mem_ld64(p + i * 8); b = __mem_ld64(p + j * 8)
+            if b < a { _z = __mem_st64(p + i * 8, b); _z = __mem_st64(p + j * 8, a) }
+        }
+    }
+    return 0
+}
+
+fn _checksum_f32(t: tensor.TensorF32, n: i64) -> i64 {
+    s = 0.0
+    for i in 0..n { s = s + tensor.get_f32(t, i) * ((i % 7) + 1) }
+    # Quantize to 1e-3 via bit hash of rounded f64
+    return (f64_bits(s) >> 20) & 0x7FFFFFFF
+}
+
+_z = tensor.set_threads(4)
+S = 128; D = 256; H = 8; FFN = 1024
+
+ctx = tensor.ctx_new(64 * 1024 * 1024)
+assert(ctx != 0)
+a = arena.new(4096)
+wp = arena.alloc(a, 128)
+times = arena.alloc(a, 64)
+
+tx = tensor.from_f64_to_f32(tensor.rand_uniform_2d(S, D, 101, 0.2))
+_z = __mem_st64(wp + 0,  tensor.full_f32_2d(1, D, 1.0))
+_z = __mem_st64(wp + 8,  tensor.zeros_f32_2d(1, D))
+_z = __mem_st64(wp + 16, tensor.from_f64_to_f32(tensor.rand_uniform_2d(D, D, 201, 0.1)))
+_z = __mem_st64(wp + 24, tensor.from_f64_to_f32(tensor.rand_uniform_2d(D, D, 202, 0.1)))
+_z = __mem_st64(wp + 32, tensor.from_f64_to_f32(tensor.rand_uniform_2d(D, D, 203, 0.1)))
+_z = __mem_st64(wp + 40, tensor.from_f64_to_f32(tensor.rand_uniform_2d(D, D, 204, 0.1)))
+_z = __mem_st64(wp + 48, tensor.full_f32_2d(1, D, 1.0))
+_z = __mem_st64(wp + 56, tensor.zeros_f32_2d(1, D))
+_z = __mem_st64(wp + 64, tensor.from_f64_to_f32(tensor.rand_uniform_2d(D, FFN, 205, 0.1)))
+_z = __mem_st64(wp + 72, tensor.zeros_f32_2d(1, FFN))
+_z = __mem_st64(wp + 80, tensor.from_f64_to_f32(tensor.rand_uniform_2d(FFN, D, 206, 0.1)))
+_z = __mem_st64(wp + 88, tensor.zeros_f32_2d(1, D))
+
+# Warmup
+mk = tensor.ctx_mark()
+out0 = tensor.transformer_block_f32(tx, wp, H, 1)
+chk_ref = _checksum_f32(out0, S * D)
+tensor.ctx_reset(mk)
+
+for r in 0..5 {
+    mk = tensor.ctx_mark()
+    t0 = time.monotonic_ns()
+    out = tensor.transformer_block_f32(tx, wp, H, 1)
+    dt = (time.monotonic_ns() - t0) / 1000
+    chk = _checksum_f32(out, S * D)
+    assert(chk == chk_ref)
+    _z = __mem_st64(times + r * 8, dt)
+    tensor.ctx_reset(mk)
+}
+_z = _sort5(times)
+med_us = __mem_ld64(times + 16)
+p95_us = __mem_ld64(times + 32)
+if med_us <= 0 { med_us = 1 }
+tok_s = (S * 1000000) / med_us
+print("REAL_BENCH name=cpu_transformer_block backend=cpu median_us={med_us} p95_us={p95_us} metric={tok_s} unit=tok/s checksum={chk_ref}")
+arena.destroy(a)
+exit(0)

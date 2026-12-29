@@ -1,0 +1,71 @@
+# Real-World Benchmark 8/8: End-to-End Hybrid CPU->PCIe->GPU Streaming Ingest (`std.sho`)
+# 8 unique 512x512 batches: CPU z-score normalize (2 persistent workers) + PCIe H2D + GPU GEMM + D2H readback.
+
+import std.sho
+import std.tensor_gpu
+import std.cuda
+import std.arena
+import std.time
+
+fn _chk_ptr(p: i64, n: i64) -> i64 {
+    s = 0.0
+    for i in 0..n { s = s + f64_from_bits(__f32_get_at(p, i)) * ((i % 7) + 1) }
+    return (f64_bits(s) >> 20) & 0x7FFFFFFF
+}
+
+if tensor_gpu.init() == 0 {
+    print("REAL_BENCH name=gpu_sho_ingest backend=none median_us=0 p95_us=0 metric=0 unit=batches/s checksum=0")
+    exit(0)
+}
+bname = "vulkan"
+if cuda.available() == 1 { bname = "cuda" }
+
+N = 512; NB = 8; NUMEL = N * N; NBYTES = NUMEL * 4
+a = arena.new(NBYTES * (NB + 3) + 65536)
+pW = arena.alloc(a, NBYTES)
+pOut = arena.alloc(a, NBYTES)
+xptrs = arena.alloc(a, NB * 8)
+optrs = arena.alloc(a, NB * 8)
+for i in 0..NUMEL { _z = __f32_set_at(pW, i, f64_bits(((i % 7) - 3) * 0.1)) }
+for b in 0..NB {
+    px = arena.alloc(a, NBYTES)
+    _z = __mem_st64(xptrs + b * 8, px)
+    _z = __mem_st64(optrs + b * 8, pOut)
+    for i in 0..NUMEL { _z = __f32_set_at(px, i, f64_bits((((i + b * 5) % 13) - 6) * 0.1)) }
+}
+
+# Warmup
+_z = sho.stream_matmul_batches(optrs, xptrs, NB, sho.PREP_NORMALIZE, pW, 1, sho.PREP_IDENTITY, N, N, N, 0.00001, 0.0, 0)
+chk_ref = _chk_ptr(pOut, NUMEL)
+_z = sho.prep_clear(); _z = tensor_gpu.rcache_clear()
+
+# Measure 3 full 8-batch streams (cold prep cache each time = 100% real unique ingest!)
+buf ts[24]
+t0 = time.monotonic_ns()
+assert(sho.stream_matmul_batches(optrs, xptrs, NB, sho.PREP_NORMALIZE, pW, 1, sho.PREP_IDENTITY, N, N, N, 0.00001, 0.0, 0) == 1)
+d0 = (time.monotonic_ns() - t0) / 1000
+assert(_chk_ptr(pOut, NUMEL) == chk_ref)
+_z = sho.prep_clear(); _z = tensor_gpu.rcache_clear()
+
+t1 = time.monotonic_ns()
+assert(sho.stream_matmul_batches(optrs, xptrs, NB, sho.PREP_NORMALIZE, pW, 1, sho.PREP_IDENTITY, N, N, N, 0.00001, 0.0, 0) == 1)
+d1 = (time.monotonic_ns() - t1) / 1000
+_z = sho.prep_clear(); _z = tensor_gpu.rcache_clear()
+
+t2 = time.monotonic_ns()
+assert(sho.stream_matmul_batches(optrs, xptrs, NB, sho.PREP_NORMALIZE, pW, 1, sho.PREP_IDENTITY, N, N, N, 0.00001, 0.0, 0) == 1)
+d2 = (time.monotonic_ns() - t2) / 1000
+
+# Sort 3 runs for median & max(p95)
+if d1 < d0 { tmp = d0; d0 = d1; d1 = tmp }
+if d2 < d1 { tmp = d1; d1 = d2; d2 = tmp }
+if d1 < d0 { tmp = d0; d0 = d1; d1 = tmp }
+med_us = d1; p95_us = d2
+if med_us <= 0 { med_us = 1 }
+bps = (NB * 1000000) / med_us
+print("REAL_BENCH name=gpu_sho_ingest backend={bname} median_us={med_us} p95_us={p95_us} metric={bps} unit=batches/s checksum={chk_ref}")
+
+_z = sho.prep_clear(); _z = tensor_gpu.rcache_clear()
+arena.destroy(a)
+_z = tensor_gpu.shutdown()
+exit(0)

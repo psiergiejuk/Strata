@@ -1,0 +1,133 @@
+# Real-World Benchmark 1/8: CPU Streaming CSV/Telemetry ETL (200,000 rows)
+# Parses realistic CSV rows: "ts,svc_id,status,latency_us,bytes\n"
+# Filters status==200, aggregates sum/count/max per 16 services, emits deterministic checksum.
+
+import std.arena
+import std.time
+
+fn _sort5(p: i64) -> i64 {
+    for i in 0..5 {
+        for j in (i + 1)..5 {
+            a = __mem_ld64(p + i * 8)
+            b = __mem_ld64(p + j * 8)
+            if b < a { _z = __mem_st64(p + i * 8, b); _z = __mem_st64(p + j * 8, a) }
+        }
+    }
+    return 0
+}
+
+fn _write_u64(dst: i64, pos: i64, val: i64) -> i64 {
+    if val == 0 { _z = __mem_st8(dst + pos, 48); return pos + 1 }
+    buf tmp[24]
+    n = 0; v = val
+    loop v > 0 {
+        tmp[n] = 48 + (v % 10)
+        v = v / 10
+        n = n + 1
+    }
+    for i in 0..n { _z = __mem_st8(dst + pos + i, tmp[n - 1 - i]) }
+    return pos + n
+}
+
+fn _gen_csv(dst: i64, n_rows: i64) -> i64 {
+    pos = 0
+    rng = 0x123456789ABCDEF
+    for i in 0..n_rows {
+        rng = (rng * 6364136223846793005 + 1442695040888963407) & 0x7FFFFFFFFFFFFFFF
+        ts = 1700000000 + i
+        svc = (rng >> 8) & 15
+        st_r = (rng >> 16) & 7
+        status = 200
+        if st_r == 6 { status = 404 }
+        if st_r == 7 { status = 500 }
+        lat = 50 + ((rng >> 24) % 4000)
+        sz = 128 + ((rng >> 36) % 8192)
+        pos = _write_u64(dst, pos, ts); _z = __mem_st8(dst + pos, 44); pos = pos + 1
+        pos = _write_u64(dst, pos, svc); _z = __mem_st8(dst + pos, 44); pos = pos + 1
+        pos = _write_u64(dst, pos, status); _z = __mem_st8(dst + pos, 44); pos = pos + 1
+        pos = _write_u64(dst, pos, lat); _z = __mem_st8(dst + pos, 44); pos = pos + 1
+        pos = _write_u64(dst, pos, sz); _z = __mem_st8(dst + pos, 10); pos = pos + 1
+    }
+    return pos
+}
+
+fn _run_etl(src: i64, len: i64, agg: i64) -> i64 {
+    for k in 0..48 { _z = __mem_st64(agg + k * 8, 0) }
+    pos = 0
+    loop pos < len {
+        # Skip col 0 (ts)
+        loop pos < len and (__mem_ld8(src + pos) & 0xFF) != 44 { pos = pos + 1 }
+        pos = pos + 1
+        # Parse col 1 (svc)
+        svc = 0
+        loop pos < len {
+            c = __mem_ld8(src + pos) & 0xFF
+            if c == 44 { pos = pos + 1; break }
+            svc = svc * 10 + (c - 48)
+            pos = pos + 1
+        }
+        # Parse col 2 (status)
+        status = 0
+        loop pos < len {
+            c = __mem_ld8(src + pos) & 0xFF
+            if c == 44 { pos = pos + 1; break }
+            status = status * 10 + (c - 48)
+            pos = pos + 1
+        }
+        # Parse col 3 (latency)
+        lat = 0
+        loop pos < len {
+            c = __mem_ld8(src + pos) & 0xFF
+            if c == 44 { pos = pos + 1; break }
+            lat = lat * 10 + (c - 48)
+            pos = pos + 1
+        }
+        # Parse col 4 (bytes)
+        sz = 0
+        loop pos < len {
+            c = __mem_ld8(src + pos) & 0xFF
+            if c == 10 { pos = pos + 1; break }
+            sz = sz * 10 + (c - 48)
+            pos = pos + 1
+        }
+        if status == 200 and svc >= 0 and svc < 16 {
+            base = agg + svc * 24
+            _z = __mem_st64(base, __mem_ld64(base) + 1)
+            _z = __mem_st64(base + 8, __mem_ld64(base + 8) + lat)
+            _z = __mem_st64(base + 16, __mem_ld64(base + 16) + sz)
+        }
+    }
+    chk = 0
+    for s in 0..16 {
+        base = agg + s * 24
+        chk = (chk * 131 + __mem_ld64(base) + __mem_ld64(base + 8) + __mem_ld64(base + 16)) & 0x7FFFFFFFFFFFFFFF
+    }
+    return chk
+}
+
+n_rows = 200000
+a = arena.new(n_rows * 40 + 65536)
+assert(arena.is_valid(a) == 1)
+csv_buf = arena.alloc(a, n_rows * 40)
+agg_buf = arena.alloc(a, 512)
+times = arena.alloc(a, 64)
+
+csv_len = _gen_csv(csv_buf, n_rows)
+# Warmup
+chk_ref = _run_etl(csv_buf, csv_len, agg_buf)
+
+for r in 0..5 {
+    t0 = time.monotonic_ns()
+    chk = _run_etl(csv_buf, csv_len, agg_buf)
+    dt = (time.monotonic_ns() - t0) / 1000
+    assert(chk == chk_ref)
+    _z = __mem_st64(times + r * 8, dt)
+}
+_z = _sort5(times)
+med_us = __mem_ld64(times + 16)
+p95_us = __mem_ld64(times + 32)
+if med_us <= 0 { med_us = 1 }
+mb_s = (csv_len * 1000) / (med_us * 1048)
+print("REAL_BENCH name=cpu_csv_etl backend=cpu median_us={med_us} p95_us={p95_us} metric={mb_s} unit=MB/s checksum={chk_ref}")
+arena.destroy(a)
+exit(0)

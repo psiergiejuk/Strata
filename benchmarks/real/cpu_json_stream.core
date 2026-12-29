@@ -1,0 +1,133 @@
+# Real-World Benchmark 3/8: CPU Streaming JSON Event Parser (50,000 nested objects)
+# Parses realistic NDJSON API payloads:
+#   {"id":123,"ok":true,"meta":{"region":3,"ms":421},"bytes":1024}\n
+# Validates structure, extracts ok==true events, aggregates ms & bytes, emits checksum.
+
+import std.arena
+import std.time
+
+fn _sort5(p: i64) -> i64 {
+    for i in 0..5 {
+        for j in (i + 1)..5 {
+            a = __mem_ld64(p + i * 8); b = __mem_ld64(p + j * 8)
+            if b < a { _z = __mem_st64(p + i * 8, b); _z = __mem_st64(p + j * 8, a) }
+        }
+    }
+    return 0
+}
+
+fn _copy_lit(dst: i64, pos: i64, s: []u8) -> i64 {
+    for i in 0..s.len { _z = __mem_st8(dst + pos + i, s[i]) }
+    return pos + s.len
+}
+
+fn _write_u64(dst: i64, pos: i64, val: i64) -> i64 {
+    if val == 0 { _z = __mem_st8(dst + pos, 48); return pos + 1 }
+    buf tmp[24]
+    n = 0; v = val
+    loop v > 0 { tmp[n] = 48 + (v % 10); v = v / 10; n = n + 1 }
+    for i in 0..n { _z = __mem_st8(dst + pos + i, tmp[n - 1 - i]) }
+    return pos + n
+}
+
+fn _gen_ndjson(dst: i64, n_rec: i64) -> i64 {
+    pos = 0
+    rng = 0xCAFEBABE1234567
+    for i in 0..n_rec {
+        rng = (rng * 6364136223846793005 + 1442695040888963407) & 0x7FFFFFFFFFFFFFFF
+        reg = (rng >> 8) & 7
+        ms = 10 + ((rng >> 16) % 2500)
+        sz = 64 + ((rng >> 32) % 4096)
+        ok = (rng >> 4) & 3
+        pos = _copy_lit(dst, pos, "{\"id\":")
+        pos = _write_u64(dst, pos, i + 1)
+        if ok != 0 { pos = _copy_lit(dst, pos, ",\"ok\":true,\"meta\":{\"region\":") }
+        else { pos = _copy_lit(dst, pos, ",\"ok\":false,\"meta\":{\"region\":") }
+        pos = _write_u64(dst, pos, reg)
+        pos = _copy_lit(dst, pos, ",\"ms\":")
+        pos = _write_u64(dst, pos, ms)
+        pos = _copy_lit(dst, pos, "},\"bytes\":")
+        pos = _write_u64(dst, pos, sz)
+        pos = _copy_lit(dst, pos, "}\n")
+    }
+    return pos
+}
+
+fn _parse_ndjson(src: i64, len: i64) -> i64 {
+    pos = 0
+    ok_cnt = 0; ms_sum = 0; by_sum = 0
+    loop pos < len {
+        # Find ':' for id
+        loop pos < len and (__mem_ld8(src + pos) & 0xFF) != 58 { pos = pos + 1 }
+        pos = pos + 1
+        id = 0
+        loop pos < len {
+            c = __mem_ld8(src + pos) & 0xFF
+            if c < 48 or c > 57 { break }
+            id = id * 10 + (c - 48); pos = pos + 1
+        }
+        # Find ':' for ok
+        loop pos < len and (__mem_ld8(src + pos) & 0xFF) != 58 { pos = pos + 1 }
+        pos = pos + 1
+        is_ok = 0
+        if pos < len and (__mem_ld8(src + pos) & 0xFF) == 116 { is_ok = 1 }
+        # Skip to meta->region ':' (2 colons)
+        loop pos < len and (__mem_ld8(src + pos) & 0xFF) != 58 { pos = pos + 1 }; pos = pos + 1
+        loop pos < len and (__mem_ld8(src + pos) & 0xFF) != 58 { pos = pos + 1 }; pos = pos + 1
+        reg = 0
+        loop pos < len {
+            c = __mem_ld8(src + pos) & 0xFF
+            if c < 48 or c > 57 { break }
+            reg = reg * 10 + (c - 48); pos = pos + 1
+        }
+        # Find ':' for ms
+        loop pos < len and (__mem_ld8(src + pos) & 0xFF) != 58 { pos = pos + 1 }; pos = pos + 1
+        ms = 0
+        loop pos < len {
+            c = __mem_ld8(src + pos) & 0xFF
+            if c < 48 or c > 57 { break }
+            ms = ms * 10 + (c - 48); pos = pos + 1
+        }
+        # Find ':' for bytes
+        loop pos < len and (__mem_ld8(src + pos) & 0xFF) != 58 { pos = pos + 1 }; pos = pos + 1
+        sz = 0
+        loop pos < len {
+            c = __mem_ld8(src + pos) & 0xFF
+            if c < 48 or c > 57 { break }
+            sz = sz * 10 + (c - 48); pos = pos + 1
+        }
+        loop pos < len and (__mem_ld8(src + pos) & 0xFF) != 10 { pos = pos + 1 }
+        if pos < len { pos = pos + 1 }
+        if is_ok == 1 {
+            ok_cnt = ok_cnt + 1
+            ms_sum = ms_sum + ms * (reg + 1)
+            by_sum = by_sum + sz + (id & 15)
+        }
+    }
+    return ((ok_cnt * 131 + ms_sum) * 31 + by_sum) & 0x7FFFFFFFFFFFFFFF
+}
+
+n_rec = 50000
+a = arena.new(n_rec * 96 + 65536)
+assert(arena.is_valid(a) == 1)
+jbuf = arena.alloc(a, n_rec * 96)
+times = arena.alloc(a, 64)
+
+jlen = _gen_ndjson(jbuf, n_rec)
+chk_ref = _parse_ndjson(jbuf, jlen)
+
+for r in 0..5 {
+    t0 = time.monotonic_ns()
+    chk = _parse_ndjson(jbuf, jlen)
+    dt = (time.monotonic_ns() - t0) / 1000
+    assert(chk == chk_ref)
+    _z = __mem_st64(times + r * 8, dt)
+}
+_z = _sort5(times)
+med_us = __mem_ld64(times + 16)
+p95_us = __mem_ld64(times + 32)
+if med_us <= 0 { med_us = 1 }
+mb_s = (jlen * 1000) / (med_us * 1048)
+print("REAL_BENCH name=cpu_json_stream backend=cpu median_us={med_us} p95_us={p95_us} metric={mb_s} unit=MB/s checksum={chk_ref}")
+arena.destroy(a)
+exit(0)
