@@ -801,7 +801,7 @@ $CLEAN_ENV "$STRATAC" -g "$ROOT/tests/e2e/programs/torture_opt_abi.core" "$TMP/e
 [ "$("$TMP/e2e_torture_g")" = "TORTURE_OPT_ABI_OK" ] || { echo "FAIL torture_opt_abi -g mismatch" >&2; exit 1; }
 $CLEAN_ENV "$STRATA" verify --json "$TMP/e2e_torture_opt_abi" | grep -q '"ok": true' || { echo "FAIL torture_opt_abi verify" >&2; exit 1; }
 cp "$TMP/e2e_torture_opt_abi" "$TMP/e2e_torture_rwx"
-printf '\x07' | dd of="$TMP/e2e_torture_rwx" bs=1 seek=68 count=1 conv=notrunc 2>/dev/null
+printf '\007' | dd of="$TMP/e2e_torture_rwx" bs=1 seek=68 count=1 conv=notrunc 2>/dev/null
 ! $CLEAN_ENV "$STRATA" verify --json "$TMP/e2e_torture_rwx" >/dev/null 2>&1 || { echo "FAIL tampered RWX ELF was not rejected!" >&2; exit 1; }
 head -c 32 "$TMP/e2e_torture_opt_abi" > "$TMP/e2e_torture_trunc"
 ! $CLEAN_ENV "$STRATA" verify --json "$TMP/e2e_torture_trunc" >/dev/null 2>&1 || { echo "FAIL truncated ELF was not rejected!" >&2; exit 1; }

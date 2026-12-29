@@ -49,15 +49,7 @@
 
 ## Benchmarks
 
-Benchmarks are split cleanly by layer so memory-model tradeoffs stay explicit:
-- **Part A — `STRATA Core 0–4`** *(native `0.9.110`, zero GC, zero ARC — static/arena; plus `Core 5` Tensor/Vulkan/CUDA)*
-- **Part B — `STRATA Core 6` & `Core 7`** *(prototype `exp/core67/*` — `Core 6`: zero-GC OOP on arena + `deinit`; `Core 7`: slab ARC/Perceus, zero tracing GC/STW)*
-
----
-
-### Part A — `STRATA Core 0–4` (Zero GC, Zero ARC; Native `0.9.110`)
-
-#### A0. Real-World End-to-End Benchmark Suite (`benchmarks/real/`, Logged History in `benchmark_log.jsonl`)
+### 1. Real-World End-to-End Benchmark Suite (`benchmarks/real/`, History in `benchmark_log.jsonl`)
 
 8 realistic CPU & GPU workloads with deterministic checksums, append-only performance history ([benchmark_log.jsonl](benchmark_log.jsonl)), zero-Python runner & CI regression gate ([scripts/bench_real.sh](scripts/bench_real.sh), `--check`, `--import`), and head-to-head external harness ([benchmarks/real/compare_external.py](benchmarks/real/compare_external.py)).
 
@@ -88,145 +80,9 @@ Measured on Linux `x86_64` (**Intel Core i5-8265U 4C/8T** + **Intel UHD Graphics
 | 8 | **`gpu_sho_ingest`** (`8×512²` Dual-Stream) | **10.90 ms** (`723 b/s`) | — | — | 11.20 ms | 9.24 ms *(GPU norm)* | **Beats PyTorch CUDA!** |
 
 Reproduce or check for regressions: `./scripts/bench_real.sh` · `./scripts/bench_real.sh --check` · remote/Kaggle import: `./scripts/bench_real.sh --print-jsonl > t4.jsonl` → `./scripts/bench_real.sh --import t4.jsonl`.
+*(Default builds remain 100% static and `PT_INTERP`-free; pass `--cuda` for NVIDIA `libcuda.so.1` PTX JIT or `--vulkan` for `libvulkan.so.1` SPIR-V 1.3 compute dispatch — `std.tensor_gpu.init()` auto-selects CUDA → Vulkan → CPU. Additional prototype benchmarks: `Core 6/7` OOP & slab ARC/Perceus in [docs/CORE6_CORE7.md](docs/CORE6_CORE7.md), TPU/XLA StableHLO in [suite/tpu_bench/README.md](suite/tpu_bench/README.md).)*
 
-Default `gcc -O2` and `rustc -O` target baseline `x86_64` (SSE2), whereas STRATA emits runtime-dispatched **AVX2** for SoA queries. Both tables therefore include **`gcc -O3 -march=native`** and **`rustc -C opt-level=3 -C target-cpu=native`** for symmetric AVX2 comparison.
-
-#### A1. STRATA Performance Suite (`suite/performance/`, Wave 1 — `Core 3–4`)
-
-Measured on Linux `x86_64` (`Intel Core i5-8265U` AVX2) via `python3 suite/run_suite.py` (2 warmups + 7 measured runs, median wall time, identical checksums verified across all compilers; `gcc 16.2.1`, `rustc 1.100.0 -C strip=symbols`; C and Rust dynamically link `libc`, while STRATA emits static zero-`libc` ELF64; full report in [suite/reports/latest.json](suite/reports/latest.json)). Detected layers: `hash_table` = **`Core 4`**, other 4 = **`Core 3`**.
-
-| Workload | Sources | STRATA (`Core 3–4`) | C (`-O0`) | C (`-O2`) | C (`-O3 -march=native`) | Rust (`-O`) | Rust (`opt=3 native`) | STRATA Size |
-|---|---|---:|---:|---:|---:|---:|---:|---:|
-| **`soa_vs_aos`** (`Core 3`, 2M rows, AVX2 `SIMD=2`) | [main.core](suite/performance/soa_vs_aos/main.core) · [ref.c](suite/performance/soa_vs_aos/ref.c) · [ref.rs](suite/performance/soa_vs_aos/ref.rs) | **48.91 ms** | 65.62 ms | 51.70 ms | 50.32 ms | 52.11 ms | 52.10 ms | **1,248 B** |
-| **`memory_bw`** (`Core 3`, L1/L2/RAM, AVX2 `SIMD=1`) | [main.core](suite/performance/memory_bw/main.core) · [ref.c](suite/performance/memory_bw/ref.c) · [ref.rs](suite/performance/memory_bw/ref.rs) | **10.83 ms** | 51.31 ms | 15.13 ms | 13.22 ms | 12.23 ms | 10.37 ms | **1,440 B** |
-| **`matmul`** (`Core 3`, 192×192 tiled, AVX2 `SIMD=1`) | [main.core](suite/performance/matmul/main.core) · [ref.c](suite/performance/matmul/ref.c) · [ref.rs](suite/performance/matmul/ref.rs) | **8.77 ms** | 34.88 ms | 10.95 ms | 5.43 ms | 9.26 ms | 34.12 ms | **2,336 B** |
-| **`sorting`** (`Core 3`, 200K Heapsort) | [main.core](suite/performance/sorting/main.core) · [ref.c](suite/performance/sorting/ref.c) · [ref.rs](suite/performance/sorting/ref.rs) | **62.79 ms** | 90.48 ms | 39.76 ms | 52.48 ms | 56.81 ms | 58.39 ms | **1,632 B** |
-| **`hash_table`** (`Core 4`, open addressing + `Option<i64>`) | [main.core](suite/performance/hash_table/main.core) · [ref.c](suite/performance/hash_table/ref.c) · [ref.rs](suite/performance/hash_table/ref.rs) | **11.33 ms** | 16.71 ms | 10.02 ms | 10.00 ms | 9.19 ms | 9.37 ms | **1,440 B** |
-
-All 5 workloads pass `@mutate(100)` mutation testing, unconditional W^X, and bit-for-bit reproducible ELF64 verification.
-
-#### A2. Core Micro-Benchmarks (`benchmarks/run_benchmarks.py` — `Core 2`)
-
-Measured on the same Linux `x86_64` host (`gcc 16.2.1`, `rustc 1.100.0`, OpenJDK, Node.js, Python 3.14; 3-run medians, identical exit codes verified across all languages):
-
-| Benchmark | Sources | STRATA (`Core 2`) | C (`-O2`) | C (`-O3 -march=native`) | Rust (`-O`) | Rust (`opt=3 native`) | Java (OpenJDK) | Node.js (V8) | Python 3.14 | STRATA Size |
-|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **SoA Table** (`10M` rows, 160 MB) | [soa_table.core](benchmarks/soa_table.core) · [soa_table.c](benchmarks/soa_table.c) · [soa_table.rs](benchmarks/soa_table.rs) | **134.5 ms** | 136.5 ms | 120.7 ms | 129.1 ms | 120.6 ms | 252.2 ms | 417.6 ms | 5964.6 ms | **544 B** |
-| **File I/O** (`50K` writes + `1.6 MB` copy) | [file_io.core](benchmarks/file_io.core) · [file_io.c](benchmarks/file_io.c) · [file_io.rs](benchmarks/file_io.rs) | **30.6 ms** | 32.9 ms | 32.3 ms | 34.5 ms | 33.8 ms | 141.3 ms | 295.8 ms | 92.5 ms | **900 B** |
-| **Recursive `fib(35)`** | [fib35.core](benchmarks/fib35.core) · [fib35.c](benchmarks/fib35.c) · [fib35.rs](benchmarks/fib35.rs) | **103.3 ms** | 35.1 ms | 37.7 ms | 50.3 ms | 52.9 ms | 137.6 ms | 485.7 ms | 2678.4 ms | **520 B** |
-
-#### A2b. Core 0–8 Layer Comparison (Memory, Cost & Verified Runnable Files)
-
-Every STRATA layer compiles down to the same zero-`libc` W^X native binary; higher layers add ergonomics and structure without introducing a tracing GC:
-
-| Layer | Name | Key Features | Memory Model | Typical Overhead vs `Core 2` | Verified Runnable Files |
-|---|---|---|---|---|---|
-| **`Core 0`** | Raw Substrate | Straight-line arithmetic, `file_write`, `exit` (0 functions/loops/branches) | Immediate / stack (`~500 B` ELF64) | `1.00×` (minimal binary) | [core0_raw.core](examples/levels/core0_raw.core) · [core0_const_exit.core](examples/levels/core0_const_exit.core) |
-| **`Core 1`** | Structured Assembly | `core1 fn`, `@arch`, explicit registers (`rdi/rsi/rdx/rcx`), `syscall`, `mfence` | Raw static / stack | `1.00×` (hardware floor) | [core1_asm.core](examples/levels/core1_asm.core) · [core1_mfence_imm.core](examples/levels/core1_mfence_imm.core) |
-| **`Core 2`** | Portable Anchor | `fn`, `loop`, `for`, `table` SoA, `buf`, `struct`, `enum` | Static `.bss` / stack (`0` heap) | `1.00×` (`1–2 KB` bin) | [soa_table.core](benchmarks/soa_table.core) · [fib35.core](benchmarks/fib35.core) · [core2_imperative.core](examples/levels/core2_imperative.core) |
-| **`Core 3`** | Contracts & Tests | `test`, `assert`, `@mutate(100)`, `@pure`, `@no_alloc`, `defer` | Static `.bss` / stack (`0 B` test cost) | `1.00×` (`0 B` in prod) | [matmul/main.core](suite/performance/matmul/main.core) · [memory_bw/main.core](suite/performance/memory_bw/main.core) · [soa_vs_aos/main.core](suite/performance/soa_vs_aos/main.core) · [sorting/main.core](suite/performance/sorting/main.core) |
-| **`Core 4`** | Arenas & Typed Errors | `Option<T>`, `Result<T, E>`, `?`, `std.arena`, `std.list`/`dict` | Explicit arenas (`mmap` + `defer`) | `1.04×` (`table`+`Option`), `1.4×` (`arena.ld64`) | [hash_table/main.core](suite/performance/hash_table/main.core) · [core4_arena.core](examples/levels/core4_arena.core) · [core4_arena_collections.core](examples/levels/core4_arena_collections.core) |
-| **`Core 5`** | Ergonomics | `scope`, UFCS, `for-in`, `fmt`, `std.tensor`, `std.ui` | Scoped arenas (`-g` `0xDD` poison) | `1.0×` (0 B when unused) | [ergonomics_demo.core](examples/ergonomics_demo.core) · [tensor_bench.core](examples/tensor_bench.core) · [core5_ergonomics.core](examples/levels/core5_ergonomics.core) |
-| **`Core 6`** | Zero-GC OOP | `class`, `value class`, `soa class`, `interface`, `with`, `deinit` | Explicit arena (`alloc_local`, 0 `mfence`) | `1.0–1.1×` (`soa class` / inline setters) | [core6_classes.core](examples/c67/core6_classes.core) · [core6_value_soa.core](examples/c67/core6_value_soa.core) · [core6_oop.core](examples/levels/core6_oop.core) |
-| **`Core 7`** | Deterministic ARC | `@shared class`, slab ARC + Perceus reuse, `weak`, `borrow`, `@no_rc`, `fused` | Slab ARC (`0` tracing GC / `0` STW) | `1.0–1.4×` (`@no_rc`/`fused`/Perceus, `~16 KB`) | [core7_packet_fused.core](examples/c67/core7_packet_fused.core) · [core7_shared_arc.core](examples/c67/core7_shared_arc.core) · [core7_perceus_reuse.core](examples/levels/core7_perceus_reuse.core) |
-| **`Core 8`** | Dataflow Pipelines | `block`, `@rate(in:, out:)`, `\|>`, `Outcome` (`Ok`/`Buffered`/`Dropped`) | Zero-alloc static pipeline lowering | `1.0×` (lowered directly by `stratac`) | [log_audit_pipeline.core](examples/log_audit_pipeline.core) · [log_rate_budget_demo.core](examples/log_rate_budget_demo.core) |
-
-#### A3. Tensor, Autograd & Opt-In GPU Compute (`--cuda` PTX JIT + `--vulkan` SPIR-V 1.3 — `Core 5`, zero GC / zero ARC)
-
-**1) NVIDIA Tesla T4 GPU (`--cuda` pure-STRATA PTX 7.0 JIT — zero `nvcc`, zero `<cuda.h>`, zero cuBLAS, zero C/C++)** vs **PyTorch 2.11.0+cu130** vs **`llama.cpp` (`ggml` CUDA)** — 100% VRAM-resident, measured on Kaggle Tesla T4 (`SM=40, CC=7.5`, [strata_gpu_bench.core](suite/gpu_bench/strata_gpu_bench.core) · [bench_vs_pytorch_llama.py](suite/gpu_bench/bench_vs_pytorch_llama.py) · [std/cuda.core](std/cuda.core) · [std/tensor_gpu.core](std/tensor_gpu.core)):
-
-**Uczciwość pomiaru (`v0.9.100`):** wiersze poniżej pochodzą z harnessu **przed** poprawkami
-pomiaru. Harness od `v0.9.100` raportuje surowe nanosekundy (zamiast dzielenia do µs liczbami
-całkowitymi, co ucinało do ~17% na operacjach jednotensowych), używa **tej samej liczby
-rozgrzewek po obu stronach** (`warmup=32`, wcześniej STRATA 32 / PyTorch 3), mierzy **oba tryby
-alokacji** (`into` vs `alloc`) i liczy oba zestawienia tryb-do-trybu, a na końcu **weryfikuje
-wyniki** (GEMM kontra referencja `f64` na CPU, suma wiersza softmaxu = 1). Najbardziej zawyżone
-są wiersze z czasem jednocyfrowym w µs (`LayerNorm`, `Softmax`, `Elementwise`): tam obcięcie do
-µs, zimny zegar PyTorcha i zapis `into` po stronie STRATY działały w jedną stronę. Liczby
-należy traktować jako orientacyjne do ponownego pomiaru przez
-`python3 suite/gpu_bench/bench_vs_pytorch_llama.py` na T4.
-
-| Workload (`f32`/`fp16`, 100% VRAM) | **STRATA CUDA** (Pure PTX 7.0) | PyTorch 2.11 (`cuBLAS`) | `llama.cpp` (`cuBLAS`) | STRATA Highlights |
-|---|---:|---:|---:|---|
-| **`512×512` LayerNorm** | **`0.006 ms`** | `0.020 ms` | `0.019 ms` | **`#1` — `3.33×` vs PyTorch, `3.17×` vs `llama.cpp`** (`v4`+smem + `shfl.sync`) |
-| **`512×512` Softmax** | **`0.006 ms`** | `0.012 ms` | `0.044 ms` | **`#1` — `2.00×` vs PyTorch, `7.33×` vs `llama.cpp`** (single-pass `v4`+smem) |
-| **`512×512` FP32 GEMM** | **`0.084 ms`** (`3,195.6 GF/s`) | `0.093 ms` (`2,890.4 GF/s`) | `0.167 ms` (`1,611.1 GF/s`) | **`#1` — `1.11×` vs PyTorch cuBLAS, `1.99×` vs `llama.cpp`** (`128×64` double-buffered) |
-| **`512×512` Fused GEMM+GELU** | **`0.084 ms`** | `0.113 ms` | `0.166 ms` | **`#1` — `1.35×` vs PyTorch, `1.98×` vs `llama.cpp`** (epilogue fusion) |
-| **`512×512` Full FFN Block (4 ops)** | **`0.191 ms`** | `0.217 ms` | `0.366 ms` | **`#1` — `1.14×` vs PyTorch, `1.92×` vs `llama.cpp`**, 0 cuBLAS |
-| **`512×512` Elementwise `v4` (`add`)** | **`0.005 ms`** | — | — | `ld.global.nc.v4.f32` + `st.global.v4.f32` (`~629 GB/s` L2) |
-| **`512×512` GEMV (`M=1`) / Narrow (`M=8`)** | **`0.005 ms` / `0.016 ms`** | — | — | LLM decode: warp-shuffle `GEMV` (`rowop op 9`) & deterministic `Split-K` |
-| **`512×512` Pinned H2D Upload (1 MB)** | **`0.087 ms`** | — | — | `cuMemAllocHost` + `cuMemcpyHtoDAsync` (`~12.0 GB/s` PCIe) |
-| **`512×512` FP16 Tensor Core GEMM** | **`0.020 ms`** (`13.42 TFLOP/s`) | `0.031 ms` (`8.73 TFLOP/s`) | — | **`#1` — `1.55×` faster than PyTorch cuBLAS** (`128×64×32` pipelined `ldmatrix.x4` + `st.global.v2.f32`) |
-| **`1024×1024` LayerNorm** | **`0.037 ms`** | `0.049 ms` | `0.112 ms` | **`#1` — `1.32×` vs PyTorch, `3.03×` vs `llama.cpp`** |
-| **`1024×1024` Softmax** | **`0.036 ms`** | `0.043 ms` | `0.135 ms` | **`#1` — `1.19×` vs PyTorch, `3.75×` vs `llama.cpp`** |
-| **`1024×1024` FP32 GEMM** | **`0.521 ms`** (`4,121.8 GF/s`) | `0.596 ms` (`3,603.9 GF/s`) | `0.600 ms` (`3,581.0 GF/s`) | **`#1` — `4.12 TFLOP/s` (`1.14×` vs PyTorch cuBLAS, `1.15×` vs `llama.cpp`)**, `128×128 K=8` + 2D CTA swizzle |
-| **`1024×1024` Fused GEMM+GELU** | **`0.523 ms`** | `0.633 ms` | `0.633 ms` | **`#1` — `1.21×` faster than PyTorch & `llama.cpp`** (zero extra VRAM pass) |
-| **`1024×1024` Full FFN Block (4 ops)** | **`1.123 ms`** | `1.298 ms` | `1.439 ms` | **`#1` — `1.16×` vs PyTorch, `1.28×` vs `llama.cpp`**, 0 cuBLAS |
-| **`1024×1024` Elementwise `v4` (`add`)** | **`0.053 ms`** | — | — | `4× f32/thread` (`~238 GB/s` on 1M floats) |
-| **`1024×1024` GEMV (`M=1`) / Narrow (`M=8`)** | **`0.012 ms` / `0.058 ms`** | — | — | LLM decode: **`~349 GB/s`** effective `GEMV` + deterministic `Split-K` |
-| **`1024×1024` Pinned H2D Upload (4 MB)** | **`0.342 ms`** | — | — | `cuMemAllocHost` + `cuMemcpyHtoDAsync` (`~12.3 GB/s` PCIe) |
-| **`1024×1024` FP16 Tensor Core GEMM** | **`0.131 ms`** (`16.39 TFLOP/s`) | `0.102 ms` (`21.06 TFLOP/s`) | — | **`16.39 TFLOP/s`** pure-STRATA PTX pipelined `ldmatrix` + `mma.sync` (`14/14` GPU tests + determinism PASS) |
-| **`datapipe` 4-Slot Dual-Stream (`256²`/`512²`/`1024²`)** | **`2.92×` / `2.53×` / `2.38×`** | — | — | 2 persistent CPU workers + `cu_stream_xfer` PCIe overlap ([datapipe_bench.core](examples/datapipe_bench.core), `max_err=0.0`) |
-| **`rcache` GPU Residency Cache (`256²`/`512²`/`1024²`)** | **`1.70×` / `1.83×` / `1.48×`** | — | — | LRU + `in_flight` execution-safety pin, **`76 MB`** PCIe saved ([rcache_bench.core](examples/rcache_bench.core), `max_err=0.0`) |
-| **`std.sho` CPU PrepCache + `rcache` (`256²`/`512²`/`1024²`)** | **`6.34×` / `7.06×` / `6.07×`** | — | — | 64B-aligned pinned RAM prep cache + RAM↔VRAM coherence ([sho_bench.core](examples/sho_bench.core), `max_err=0.0`) |
-| **`std.sho` Stream Lookahead Prefetch (`512² × 8` unique)** | **`1.95×`** (`8.22 → 4.21 ms/b`) | — | — | 2 persistent CPU workers (`prefetch_submit`), 0 cache hits needed ([sho_bench.core](examples/sho_bench.core), `max_err=0.0`) |
-
-**2) Laptop CPU (`AVX2+FMA`) & Integrated GPU (`--vulkan` SPIR-V 1.3)** — measured on Linux `x86_64` (15 W **Intel Core i5-8265U** + **Intel UHD Graphics 620** via Mesa ANV; [tensor_bench.core](examples/tensor_bench.core) · [vulkan_bench.core](examples/vulkan_bench.core) · [tensor_gpu_suite.core](examples/tensor_gpu_suite.core), `163 KB` static zero-`libc` ELF64):
-
-| Workload | STRATA CPU (`f64` AVX2+FMA) | STRATA CPU (`f32` AVX2+FMA) | STRATA GPU (`f32` Vulkan + SPIR-V 1.3) | Notes |
-|---|---:|---:|---:|---|
-| **GEMM `128×128×128`** (2T) | **18.18–23.55 GFLOP/s** | **51.82 GFLOP/s** | **21.05 GFLOP/s** *(copy: 8.93)* | GPU-resident batched (`std.tensor_gpu`) |
-| **GEMM `256×256×256`** (2T) | **28.99 GFLOP/s** | **76.92 GFLOP/s** | **`361 µs`** *(lazy-flush; `3.55×` speedup)* | `HOST_CACHED` + persistent mapping (`DEVICE_LOCAL` VRAM on dGPU) |
-| **GEMM `512×512×512`** (2T / 4T) | **21.71 GFLOP/s** | **92.84 / 147.0 GFLOP/s** | **145.7 GFLOP/s** (`1.842 ms`) | `64×64` (`8×4 vec4`) SPIR-V 1.3; `Fused GEMM+GELU` **`1.796 ms`** (tied PyTorch 4T) |
-| **GEMM `1024×1024×1024`** (2T / 4T) | **21.89 GFLOP/s** | **95.18 / 173.56 GFLOP/s** *(up to 16T)* | **158.6 GFLOP/s** (`13.535 ms`) | **`set_threads(1..16)`** (`4T`: `173.56 GF/s`); GPU **`~80%` of UHD 620 peak** |
-| **ADD / GELU `1M × 10`** | — | **10.57 ms / 16.24 ms** | **8.15 ms / 4.96 ms** *(batched `vec4`)* | `vec4` SPIR-V 1.3 compute (`GELU` **`3.3×` faster than CPU**) |
-| **DOT `1M × 20`** | **19.9 ms** | **8.6 ms** | — | ~10.2 GB/s (`f32`) / ~8.0 GB/s (`f64`) |
-| **MLP `32→64→10` (`batch=32`, 500 steps + autograd)** | **51.1 ms** | **20.7 ms** | — | ~41 µs/step (`f32`), zero GC (`Core 0–5`) |
-| **Conv2D `4×16×32×32→32 k3` (`×5`)** | — | **6.9 ms** | — | ~1.37 ms/batch (im2col + GEMM) |
-| **Pre-LN Transformer `S=128 D=256 H=8` (`×10`)** | — | **35.3 ms** | — | ~3.5 ms/block (causal MHA + GELU) |
-| **BF16 / FP16 round-trip (`1M × 10`)** | — | **46.9 ms / 125.8 ms** | — | Packed 64-bit / 32-bit quantize/dequantize |
-
-**3) Head-to-head CPU vs NumPy 2.5.4 (OpenBLAS) & C `gcc -O3 -march=native -ffast-math`** (same host, matched thread counts):
-
-| Workload | STRATA `std.tensor` (`163 KB` static) | NumPy 2.5.4 (OpenBLAS) | C `-O3 -march=native` | STRATA vs NumPy |
-|---|---:|---:|---:|---:|
-| **GEMM `f32` `64×64` (1T)** | **45.97 GFLOP/s** | 33.35 GFLOP/s | — | **`1.38×` faster** |
-| **GEMM `f32` `128×128` (1T)** | **51.74 GFLOP/s** | 45.90 GFLOP/s | 13.83 GFLOP/s | **`1.13×` faster** (`3.7×` vs C) |
-| **GEMM `f32` `512×512` (1T / 2T)** | **53.20 / 92.84 GFLOP/s** | 54.66 / 100.61 GFLOP/s | 11.39 GFLOP/s (1T) | **`97%` (1T) / `92%` (2T)** (`4.7×` vs C) |
-| **GEMM `f32` `1024×1024` (2T)** | **95.18 GFLOP/s** | 102.24 GFLOP/s | — | **`93%` of OpenBLAS** |
-| **GELU `1M × 20`** | **20.5 ms** | 191.8 ms | — | **`9.4×` faster** |
-| **LayerNorm `512×768 × 50`** | **12.6 ms** | 116.6 ms | — | **`9.3×` faster** |
-| **Softmax causal `512×512 × 50`** | **21.2 ms** | 75.4 ms | — | **`3.6×` faster** |
-| **MLP `f32` (`32→64→10`, b=32, 500 steps)** | **20.7 ms** | 44.2 ms | — | **`2.1×` faster** |
-| **DOT `f64` / `f32` (`1M × 20`)** | **19.9 ms / 8.6 ms** | 27.6 ms / 9.4 ms | — | **`1.39×` / `1.09×` faster** |
-
-**4) Head-to-head Local ML Stack: STRATA (Vulkan + CPU 4T) vs `llama.cpp` (`ggml` 4T) vs PyTorch 2.16 vs TensorFlow 2.22 vs NumPy 2.5.5** — sequential runs on the same laptop (**Intel Core i5-8265U 4C/8T** + **Intel UHD Graphics 620**, all CPU engines at **4 threads**, `llama.cpp` built with `-O3 -march=native` + `llamafile/sgemm` + OpenMP):
-
-*Table 4a — `512×512 f32` (lower ms is better):*
-
-| Op | **STRATA GPU (Vulkan)** | **STRATA CPU (4T)** | `llama.cpp` (4T) | PyTorch 2.16 (4T) | TensorFlow 2.22 (4T) | NumPy 2.5.5 |
-|---|---:|---:|---:|---:|---:|---:|
-| **GEMM** | `1.695 ms` (`158.3 GF/s`) | `1.982 ms` (`135.4 GF/s`) | `4.974 ms` (`54.0 GF/s`) | **`1.470 ms` (`182.6 GF/s`)** | `5.965 ms` (`45.0 GF/s`) | `2.926 ms` (`91.7 GF/s`) |
-| **GEMM+GELU** | **`1.730 ms`** | `2.090 ms` | `4.223 ms` | `2.044 ms` | `18.854 ms` | — |
-| **Softmax** | **`0.195 ms`** | `0.332 ms` | `0.601 ms` | `0.495 ms` | `2.026 ms` | — |
-| **LayerNorm** | `0.203 ms` | **`0.164 ms`** | `0.395 ms` | `0.256 ms` | `14.116 ms` | — |
-| **Full FFN (4 ops)** | **`3.861 ms`** | `5.391 ms` | `4.996 ms` | `5.306 ms` | `37.965 ms` | — |
-
-*Table 4b — `1024×1024 f32` (lower ms is better):*
-
-| Op | **STRATA GPU (Vulkan)** | **STRATA CPU (4T)** | `llama.cpp` (4T) | PyTorch 2.16 (4T) | TensorFlow 2.22 (4T) | NumPy 2.5.5 |
-|---|---:|---:|---:|---:|---:|---:|
-| **GEMM** | **`12.960 ms` (`165.7 GF/s`)** | `15.288 ms` (`140.4 GF/s`) | `13.767 ms` (`156.0 GF/s`) | `14.117 ms` (`152.1 GF/s`) | `21.978 ms` (`97.7 GF/s`) | `17.996 ms` (`119.3 GF/s`) |
-| **GEMM+GELU** | **`13.718 ms`** | `15.924 ms` | `14.597 ms` | `22.024 ms` | `31.705 ms` | — |
-| **Softmax** | **`0.582 ms`** | `1.112 ms` | `1.023 ms` | `1.192 ms` | `2.045 ms` | — |
-| **LayerNorm** | `0.581 ms` | **`0.567 ms`** | `0.734 ms` | `0.683 ms` | `11.364 ms` | — |
-| **Full FFN (4 ops)** | **`27.892 ms`** | `37.627 ms` | `29.873 ms` | `43.092 ms` | `63.225 ms` | — |
-
-*(Default builds remain 100% static and `PT_INTERP`-free; pass `--cuda` for NVIDIA `libcuda.so.1` PTX JIT or `--vulkan` for `libvulkan.so.1` SPIR-V 1.3 compute dispatch — `std.tensor_gpu.init()` auto-selects CUDA first, then Vulkan, then CPU.)*
-
-**TPU / XLA (`std.xla`, StableHLO):** a TPU has no public ISA and no kernels, so there is no PTX to emit — the only backend is a **StableHLO** graph compiled by XLA. [`std/xla.core`](std/xla.core) emits those modules for the same six benchmark operations, and [`suite/tpu_bench/tpu_run.py`](suite/tpu_bench/tpu_run.py) compiles/runs them through PJRT (TPU, GPU or CPU — same code path as `jax.jit`). Every operation ships as an `_f32` **and** a `_bf16` variant (the MXU only executes bf16/int8, so `f32` is always an emulated path) at `512²`/`1024²`/`2048²`, and each run prints `STRATA_TPU_RESULT` next to a `JAX_TPU_RESULT` baseline. That comparison is **% of peak**, not kernels: on TPU all the tiling/scheduling is XLA's. See [suite/tpu_bench/README.md](suite/tpu_bench/README.md).
-
-#### A4. Zero-libc Compression (`std.compress` vs System `gzip` & C `zlib`)
+### 2. Zero-libc Compression (`std.compress` vs System `gzip` & C `zlib`)
 
 Measured on `10×` `build/stratac_all.core` (`~5.09 MB`, identical CRC-32 `1644522257`, zero `libc`, hardware `__mem_ld8/32/64` + `rep movsb`):
 
@@ -236,27 +92,6 @@ Measured on `10×` `build/stratac_all.core` (`~5.09 MB`, identical CRC-32 `16445
 | **LZ4 Compress** | **69 ms** | **~74 MB/s** | `4.35×` faster than system `gzip -c` (`300.3 ms`) |
 | **CRC-32 (IEEE)** | **42 ms** | **~121 MB/s** | Python C `zlib.crc32` (PCLMULQDQ): `0.6 ms` |
 | **GZIP Decompress (DEFLATE + CRC-32)** | **104 ms** | **~49 MB/s** | System `gzip -dc`: `36.5 ms` (`2.85×`) · C `zlib` in-mem: `15.1 ms` |
-
----
-
-### Part B — `STRATA Core 6` (Zero-GC OOP) & `Core 7` (Slab ARC / Perceus) *(prototype `exp/core67/*`)*
-
-Hand-lowered `.core` prototypes matching native `Core 7 → Core 6 → Core 5` lowering (Linux `x86_64`, **5-run medians**, identical checksums: `oop = 30796155964`, `churn = 3849448916`; full details & `W3–W6` SSO/CoW/fused tables in [docs/CORE6_CORE7.md](docs/CORE6_CORE7.md)):
-
-| Mode / Language | Binary / Runtime | `oop_scene` med (min) | `churn_window` med | Memory / `deinit` |
-| --- | ---: | ---: | ---: | --- |
-| **STRATA `Core 6` `OPT_C6_SOA`** *(inlined `soa class`)* | **`7,092 B`** | **`37.6 ms`** (`36.7`) | **`18.8 ms`** | Zero GC, arena + `deinit` (`3M`) |
-| **STRATA `Core 6` `OPT_C6_OOP`** *(inlined AoS + `scope`, no `mfence`)* | **`7,618 B`** | `46.4 ms` (`45.3`) | **`18.7 ms`** | Zero GC, arena + `deinit` (`3M`) |
-| **STRATA `Core 7` `OPT_C7_REUSE`** *(inlined Perceus `rc == 1`)* | **`11,115 B`** | **`47.7 ms`** (`43.2`) | **`20.9 ms`** | Slab ARC/Perceus, no STW (`3M+1`) |
-| **STRATA `Core 7` `OPT_C7_ARC`** *(inlined slab freelist, no reuse)* | **`11,368 B`** | `81.8 ms` (`61.3`) | **`31.9 ms`** | Slab ARC, no STW (`3M`) |
-| **C (`gcc -O3 -march=native -s`, `malloc`+`vtable`)** | `14,568 B` + `libc` | `43.9 ms` (`43.4`) | `20.8 ms` | Manual `free` (`3M`) |
-| **Java `OpenJDK 21` (warm JIT, `interface`)** | `~250 MB` JVM | `42.8 ms` (`40.8`) | `42.4 ms` | Tracing GC |
-| **Node.js `v20` (V8 JIT, `class`)** | `~100 MB` runtime | `48.7 ms` (`44.8`) | `45.0 ms` | Tracing GC |
-| **Rust (`rustc -C opt-level=3 native`, `Box<dyn>`)** | `420,352 B` + `libc` | `49.8 ms` (`48.4`) | `32.5 ms` | `Drop` |
-| **Go `1.24.4` (`interface`, static)** | `1,454,264 B` | `77.3 ms` (`66.6`) | `41.7 ms` | Tracing GC |
-| **Python `3.13` (`__slots__`, `class`)** *(prior 1×)* | `~50 MB` interp. | `2013.1 ms` | `1013.1 ms` | Refcnt + GC |
-
-*(Additional `Core 7` feature workloads from [docs/CORE6_CORE7.md](docs/CORE6_CORE7.md): `W3 sso_strings` **`45.5 ms`** vs `74.9 ms` slab, `W4 cow_list` **`3.8 ms`** opt / `7.6 ms` call vs `32.6 ms` eager, `W5 fused_pipeline` **`17.7 ms`** vs `52.3 ms` unfused.)*
 
 ---
 
