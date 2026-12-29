@@ -137,7 +137,7 @@ why this note used to say otherwise.)*
 
 ## 3. System, Files, Process & Time
 
-### `std.sys` (`532` L, `@target(linux)`) — 53 Raw Linux `x86_64` Syscalls (`core1 fn`)
+### `std.sys` (`727` L, `@target(linux)` + `@target(windows)`) — Linux `x86_64` Syscalls & Windows `KERNEL32.dll` Core I/O
 - Helper: `slice_ptr(s: []u8) -> i64`.
 - I/O & files: `read` (0), `write` (1), `open` (2), `close` (3), `lseek` (8), `access` (21), `pipe` (22), `dup2` (33), `mkdir` (83), `unlink` (87), `chmod` (90), `lstat` (6), `getcwd` (79), `rename` (82), `rmdir` (84), `getdents64` (217), `ftruncate` (77), `readlink` (89), `statfs` (137), `fcntl` (72).
 - Memory & exec: `mmap` (9), `munmap` (11), `mremap` (25) — resize/move a mapping without copying, `copy_file_range` (326) — kernel-side file copy, `memfd_create` (319), `execveat` (322), `execve` (59), `fork` (57), `wait4` (61), `getpid` (39), `kill` (62), `setpgid` (109), `setsid` (112), `prctl` (157), `nanosleep` (35), `futex` (202).
@@ -277,12 +277,12 @@ Zero-libc networking with a **32-slot lock-free `atomic.cas` scratch pool** for 
 
 ### `std.vulkan` (`1,549` L) — Opt-In Vulkan Compute Runtime (`--vulkan`)
 
-### `std.sho` (`579` L) — STRATA Hardware Orchestrator (CPU Prep Cache + Persistent Worker Pool + Lookahead Prefetch)
+### `std.sho` (`795` L) — STRATA Hardware Orchestrator (CPU Prep Cache + Worker Pool + FP16 TC + Dual-Stream + Profiler)
 - **Prep kinds:** `PREP_IDENTITY` (64B-aligned pinned copy), `PREP_NORMALIZE` (z-score), `PREP_SCALE_BIAS` (`x*p0+p1`), `PREP_TRANSPOSE` (16×16 L1-blocked), `PREP_PACK_FP16` (IEEE-754 f32→f16 bit-packing)
 - **Cache & safety:** `prep_set_budget`, `prep_get`, `prep_pin`, `prep_unpin`, `prep_is_cuda_pinned`, `prep_invalidate`, `prep_clear`, `prep_reset_stats`
-- **Persistent Worker Pool & Prefetch:** `prefetch_init`, `prefetch_submit`, `prefetch_wait_all`, `prefetch_shutdown`, `prefetch_submitted`, `prefetch_hits`, `prefetch_workers`
-- **Unified GPU GEMM:** `matmul_prepared_into` (CPU Prep Cache + `std.tensor_gpu` Residency Cache with automatic RAM↔VRAM version invalidation)
-- **Telemetry:** `prep_hits`, `prep_misses`, `prep_evictions`, `prep_bytes_saved`, `prep_used_bytes`, `prep_reuses`
+- **Persistent Worker Pool & Prefetch:** `auto_workers`, `prefetch_init`, `prefetch_submit`, `prefetch_wait_all`, `prefetch_shutdown`, `prefetch_submitted`, `prefetch_hits`, `prefetch_workers`
+- **Unified GPU Execution:** `matmul_prepared_into`, `matmul_prepared_fp16_into` (cached FP16 VRAM + `cuda.matmul_fp16_mma` Tensor Cores with FP32 fallback), `stream_matmul_batches` (3-stage CPU Workers + CUDA Copy Stream + Compute Stream)
+- **Telemetry & Profiler:** `prep_hits`, `prep_misses`, `prep_evictions`, `prep_bytes_saved`, `prep_used_bytes`, `prep_reuses`, `wait_cpu_us`, `wait_gpu_us`, `fp16_vram_hits`, `fp16_vram_misses`, `fp16_bytes_saved`, `stream_batches_total`, `stats_print`
 
 ### `std.cuda` (`1,548` L) — Opt-In NVIDIA CUDA Driver API Runtime (`--cuda`, PTX 7.0 / `sm_75` JIT)
 - Direct in-process `libcuda.so.1` via `__dl_open`/`__dl_sym`/`__ccall_arr` (zero `nvcc`, zero CUDA Toolkit, zero `cuda.h` — runs out-of-the-box on Kaggle/Colab Tesla T4, P100, V100, L4, A100, H100).

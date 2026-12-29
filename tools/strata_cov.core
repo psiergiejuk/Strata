@@ -10,7 +10,7 @@ buf _std_dir[4]
 
 buf _cov_lbuf[65536]
 buf _cov_bbuf[65536]
-buf _cov_hbuf[1032]
+buf _cov_hbuf[1544]
 buf _cov_pbuf[300]
 buf _cov_src[65536]
 table cov_miss[2048] {
@@ -54,13 +54,13 @@ fn _cov_fnv_byte(h: i64, b: i64) -> i64 {
     return (h ^ b) * 1099511628211
 }
 
-table cov_u_lines[16384] {
+table cov_u_lines[32768] {
     used: i64
     kh: i64
     ln: i64
     hit: i64
 }
-table cov_u_br[16384] {
+table cov_u_br[32768] {
     used: i64
     kh: i64
     ln: i64
@@ -116,7 +116,7 @@ fn _cu_reset() {
     g_utd_cnt = 0
     g_utd_pos = 0
     g_utd_active = 0
-    for i in 0..16384 {
+    for i in 0..32768 {
         cov_u_lines.used[i] = 0
         cov_u_br.used[i] = 0
     }
@@ -233,9 +233,9 @@ fn _scan_untested_std() {
 
 @no_alloc
 fn _cu_add_line(kh: i64, ln: i64, hit: i64) {
-    slot = (kh ^ (ln * 2654435761)) & 16383
+    slot = (kh ^ (ln * 2654435761)) & 32767
     probes = 0
-    loop probes < 16384 {
+    loop probes < 32768 {
         if cov_u_lines.used[slot] == 0 {
             cov_u_lines.used[slot] = 1
             cov_u_lines.kh[slot] = kh
@@ -252,16 +252,16 @@ fn _cu_add_line(kh: i64, ln: i64, hit: i64) {
             }
             return
         }
-        slot = (slot + 1) & 16383
+        slot = (slot + 1) & 32767
         probes += 1
     }
 }
 
 @no_alloc
 fn _cu_add_br(kh: i64, ln: i64, kind: i64, hit: i64) {
-    slot = (kh ^ (ln * 2654435761) ^ (kind * 40503)) & 16383
+    slot = (kh ^ (ln * 2654435761) ^ (kind * 40503)) & 32767
     probes = 0
-    loop probes < 16384 {
+    loop probes < 32768 {
         if cov_u_br.used[slot] == 0 {
             cov_u_br.used[slot] = 1
             cov_u_br.kh[slot] = kh
@@ -279,7 +279,7 @@ fn _cu_add_br(kh: i64, ln: i64, kind: i64, hit: i64) {
             }
             return
         }
-        slot = (slot + 1) & 16383
+        slot = (slot + 1) & 32767
         probes += 1
     }
 }
@@ -299,7 +299,7 @@ fn _cov_read(pref: i64) {
     blen = file.read_cstr(bp, _cov_bbuf.ptr, 65536)
     sys.unlink(bp)
     hp = _cov_mk_path(pref, ".hits")
-    hlen = file.read_cstr(hp, _cov_hbuf.ptr, 1024)
+    hlen = file.read_cstr(hp, _cov_hbuf.ptr, 1536)
     sys.unlink(hp)
     if hlen < 0 { hlen = 0 }
     if llen > 0 {
@@ -339,7 +339,7 @@ fn _cov_read(pref: i64) {
             if has_d == 1 {
                 hit = 0
                 bo = idx >> 3
-                if bo < hlen and bo < 512 {
+                if bo < hlen and bo < 1024 {
                     if ((_cov_hbuf[bo] >> (idx & 7)) & 1) == 1 { hit = 1 }
                 }
                 if g_cu_fp != 0 { _cu_add_line(kh, ln, hit) }
@@ -392,8 +392,8 @@ fn _cov_read(pref: i64) {
             if p < blen and _cov_bbuf[p] == 10 { p += 1 }
             if has_d == 1 {
                 hit = 0
-                bo = 512 + (idx >> 3)
-                if bo < hlen and bo < 1024 {
+                bo = 1024 + (idx >> 3)
+                if bo < hlen and bo < 1536 {
                     if ((_cov_hbuf[bo] >> (idx & 7)) & 1) == 1 { hit = 1 }
                 }
                 if g_cu_fp != 0 { _cu_add_br(kh, ln, kind, hit) }

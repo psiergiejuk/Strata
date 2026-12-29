@@ -96,7 +96,7 @@ test "threshold and SIMD count" {
 | --- | ---: | --- |
 | `00_state.core` | 583 | Global buffers (`src` 1M, `code` 1M, `rodata` 128K, `rwdata` 16K, `elf` 2M, `g_icon_buf` 512K), symbol/AST tables |
 | `05_limits.core` | 54 | Hard internal limits (`fns`, `tok`, …) with a check before every write — overflow used to corrupt neighbouring tables silently (`v0.9.14`) |
-| `10_emit_helpers.core` | 942 | x86-64 byte/reloc/jump/ELF emission helpers, Windows `WriteFile`/`ExitProcess` & file I/O stubs, `E9003` rejection of syscall builtins without a PE32+ lowering |
+| `10_emit_helpers.core` | 1,020 | x86-64 byte/reloc/jump/ELF emission helpers, Windows `GetCommandLineA` argv / `WriteFile` / `ExitProcess` & file I/O stubs, `E9003` rejection of syscall builtins without a PE32+ lowering |
 | `20_lexer.core` | 514 | Tokenizer (comments, hex/char/0-ULP `f64`/strings, operators) |
 | `26_ext_imports.core` | 201 | Dynamic PE32+ `extern "<DLL>" fn` parser, import table layout, and Win64 ABI call lowering |
 | `30_symbols_expr.core` | 3,151 | Symbol tables, expression codegen, `Result`/`Option`, slices, `fmt`, Core 8 tag/`@rate` bookkeeping |
@@ -107,7 +107,7 @@ test "threshold and SIMD count" {
 | `36_loop_opt.core` | 1,544 | Intra-function loop & addressing optimizations (`.bss` column folding, SIB addressing, `cmp`+`jcc` fusion, hot locals in `r12..r15`) |
 | `37_inline_tco.core` | 1,345 | Leaf single-expression-function inlining, direct TCO, scaled-LEA peephole, AVX2 loop auto-vectorizer, and safe global-`var` LICM |
 | `39_parse_guards.core` | 77 | First-contact parse guards: `E1006` (unknown annotation is rejected instead of swallowed) and `W1001` (`fn main` declared but never called) |
-| `40_stmt_fn.core` | 4,790 | Statements, control flow, `match`, `scope`/`defer`, `fn`/UFCS, tests, contracts |
+| `40_stmt_fn.core` | 4,789 | Statements, control flow, `match`, `scope`/`defer`, `fn`/UFCS, tests, contracts |
 | `50_emitters.core` | 1,209 | W^X ELF64 (+ `STRACAP` trailer), `--vulkan` dynamic ELF64, Windows PE32+ (+ dynamic IAT & optional `.rsrc` `.ico`) |
 | `70_main.core` | 397 | CLI flag parser (`--icon`, `--target`, `--stack-budget`, `--log-*`) & entry |
 | `75_analysis.core` | 361 | Static analysis helpers (unused/escape/effect checks) |

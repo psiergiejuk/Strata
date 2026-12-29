@@ -11,6 +11,7 @@
 import std.sys
 import std.math
 import std.atomic
+import std.time
 import std.cuda
 import std.tensor_gpu
 
@@ -39,6 +40,12 @@ buf _sho_jobs[256]
 # Worker pool state (8 x i64):
 #   +0..+24: thread handles w0..w3   +32: n_workers   +40: rr_cursor   +48: pf_submitted   +56: pf_hits
 buf _sho_wpool[64]
+# FP16 VRAM Residency Cache (16 slots x 32 B = 512 B):
+#   +0: pinned_ptr (0=free)   +8: nbytes   +16: cu_buf_handle   +24: lru_tick
+buf _sho_f16v[512]
+# Lightweight SHO Profiler (8 x i64):
+#   +0: cpu_wait_ns   +8: gpu_wait_ns   +16: f16_hits   +24: f16_misses   +32: f16_saved_bytes   +40: f16_tick   +48: stream_batches
+buf _sho_prof[64]
 
 fn _slp() -> i64 { s = _sho_slots[0..1024]; return sys.slice_ptr(s) }
 fn _stp() -> i64 { s = _sho_st[0..64]; return sys.slice_ptr(s) }
@@ -46,6 +53,8 @@ fn _tdp() -> i64 { s = _sho_tdesc[0..256]; return sys.slice_ptr(s) }
 fn _rdy_ptr(slot: i64) -> i64 { s = _sho_ready[0..1024]; return sys.slice_ptr(s) + slot * 64 }
 fn _job_ptr(wid: i64) -> i64 { s = _sho_jobs[0..256]; return sys.slice_ptr(s) + wid * 64 }
 fn _wpp() -> i64 { s = _sho_wpool[0..64]; return sys.slice_ptr(s) }
+fn _f16p() -> i64 { s = _sho_f16v[0..512]; return sys.slice_ptr(s) }
+fn _prp() -> i64 { s = _sho_prof[0..64]; return sys.slice_ptr(s) }
 
 fn _alloc_host(nbytes: i64, out_cuda_flag_ptr: i64) -> i64 {
     asz = (nbytes + 4095) & -4096
@@ -69,8 +78,24 @@ fn _free_host(ptr: i64, cap: i64, is_cuda: i64) -> i64 {
     return sys.munmap(ptr, cap)
 }
 
+fn _f16v_inval_ptr(ptr: i64) -> i64 {
+    if ptr == 0 or cuda.available() == 0 { return 0 }
+    fp = _f16p()
+    for i in 0..16 {
+        off = i * 32
+        if __mem_ld64(fp + off) == ptr {
+            bh = __mem_ld64(fp + off + 16)
+            if bh != 0 { _z = cuda.buf_free(bh) }
+            for j in 0..4 { _z = __mem_st64(fp + off + j * 8, 0) }
+        }
+    }
+    return 0
+}
+
 fn _rc_inval_ptr(ptr: i64) -> i64 {
-    if ptr == 0 or tensor_gpu.available() == 0 { return 0 }
+    if ptr == 0 { return 0 }
+    _z = _f16v_inval_ptr(ptr)
+    if tensor_gpu.available() == 0 { return 0 }
     td = _tdp()
     _z = __mem_st64(td + 24, ptr)
     return tensor_gpu.rcache_invalidate(td)
@@ -539,12 +564,203 @@ fn prep_clear() -> i64 {
 }
 
 fn prep_reset_stats() -> i64 {
-    st = _stp()
+    st = _stp(); pr = _prp()
     _z = __mem_st64(st + 24, 0)
     _z = __mem_st64(st + 32, 0)
     _z = __mem_st64(st + 40, 0)
     _z = __mem_st64(st + 48, 0)
     _z = __mem_st64(st + 56, 0)
+    for i in 0..7 { _z = __mem_st64(pr + i * 8, 0) }
+    return 0
+}
+
+fn _f16v_acquire(pinned_ptr: i64, nbytes: i64) -> i64 {
+    if pinned_ptr == 0 or nbytes <= 0 or cuda.available() == 0 { return 0 }
+    fp = _f16p(); pr = _prp()
+    tk = __mem_ld64(pr + 40) + 1; _z = __mem_st64(pr + 40, tk)
+    free_slot = -1; oldest = 0; oldest_tk = 9223372036854775807
+    for i in 0..16 {
+        off = i * 32
+        p0 = __mem_ld64(fp + off)
+        if p0 == pinned_ptr and __mem_ld64(fp + off + 8) == nbytes {
+            _z = __mem_st64(fp + off + 24, tk)
+            _z = __mem_st64(pr + 16, __mem_ld64(pr + 16) + 1)
+            _z = __mem_st64(pr + 32, __mem_ld64(pr + 32) + nbytes)
+            return __mem_ld64(fp + off + 16)
+        }
+        if p0 == 0 and free_slot < 0 { free_slot = i }
+        if p0 != 0 {
+            lt = __mem_ld64(fp + off + 24)
+            if lt < oldest_tk { oldest_tk = lt; oldest = i }
+        }
+    }
+    slot = free_slot
+    if slot < 0 {
+        off = oldest * 32
+        oh = __mem_ld64(fp + off + 16)
+        if oh != 0 { _z = cuda.buf_free(oh) }
+        slot = oldest
+    }
+    bh = cuda.buf_alloc(nbytes)
+    if bh == 0 { return 0 }
+    if cuda.buf_upload(bh, pinned_ptr, nbytes) != 0 { _z = cuda.buf_free(bh); return 0 }
+    off = slot * 32
+    _z = __mem_st64(fp + off, pinned_ptr)
+    _z = __mem_st64(fp + off + 8, nbytes)
+    _z = __mem_st64(fp + off + 16, bh)
+    _z = __mem_st64(fp + off + 24, tk)
+    _z = __mem_st64(pr + 24, __mem_ld64(pr + 24) + 1)
+    return bh
+}
+
+/// FP16 Tensor Core Fast Path: packs f32 A & B -> IEEE-754 fp16 in pinned Prep Cache (HIT = 0 CPU),
+/// caches fp16 buffers in VRAM (HIT = 0 PCIe, 2x smaller transfer), and dispatches `cuda.matmul_fp16_mma`.
+/// Falls back cleanly to FP32 `matmul_prepared_into` on non-Tensor-Core / Vulkan backends.
+fn matmul_prepared_fp16_into(out_ptr: i64, a_ptr: i64, a_ver: i64, b_ptr: i64, b_ver: i64, m: i64, n: i64, k: i64) -> i64 {
+    if tensor_gpu.available() == 0 or out_ptr == 0 or a_ptr == 0 or b_ptr == 0 { return 0 }
+    if cuda.available() == 0 or cuda.has_tensor_cores() == 0 {
+        return matmul_prepared_into(out_ptr, a_ptr, a_ver, PREP_IDENTITY, b_ptr, b_ver, PREP_IDENTITY, m, n, k, 0.0, 0.0, 0)
+    }
+    pa = prep_get(a_ptr, m, k, a_ver, PREP_PACK_FP16, 0.0, 0.0)
+    if pa == 0 { return 0 }
+    _z = prep_pin(pa)
+    pb = prep_get(b_ptr, k, n, b_ver, PREP_PACK_FP16, 0.0, 0.0)
+    if pb == 0 { _z = prep_unpin(pa); return 0 }
+    _z = prep_pin(pb)
+
+    hA = _f16v_acquire(pa, m * k * 2)
+    hB = _f16v_acquire(pb, k * n * 2)
+    hC = cuda.buf_alloc(m * n * 4)
+    if hA == 0 or hB == 0 or hC == 0 {
+        if hC != 0 { _z = cuda.buf_free(hC) }
+        _z = prep_unpin(pb); _z = prep_unpin(pa); return 0
+    }
+    tg0 = time.monotonic_ns()
+    rc = cuda.matmul_fp16_mma(hA, hB, hC, m, n, k)
+    if rc == 0 { rc = cuda.stream_sync() }
+    if rc == 0 { rc = cuda.buf_download(hC, out_ptr, m * n * 4) }
+    pr = _prp()
+    _z = __mem_st64(pr + 8, __mem_ld64(pr + 8) + (time.monotonic_ns() - tg0))
+    _z = cuda.buf_free(hC)
+    _z = prep_unpin(pb); _z = prep_unpin(pa)
+    if rc != 0 { return 0 }
+    return 1
+}
+
+fn _dispatch_ep_into(gC: i64, gA: i64, gB: i64, ep: i64) -> i64 {
+    if ep == 1 { return tensor_gpu.matmul_relu_into(gC, gA, gB) }
+    if ep == 2 { return tensor_gpu.matmul_gelu_into(gC, gA, gB) }
+    if ep == 3 { return tensor_gpu.matmul_add_into(gC, gA, gB) }
+    if ep == 4 { return tensor_gpu.matmul_add_relu_into(gC, gA, gB) }
+    if ep == 5 { return tensor_gpu.matmul_add_gelu_into(gC, gA, gB) }
+    return tensor_gpu.matmul_into(gC, gA, gB)
+}
+
+fn auto_workers() -> i64 {
+    cur = prefetch_workers()
+    if cur > 0 { return cur }
+    return 2
+}
+
+/// Unified 3-Stage Dual-Stream Pipeline:
+///   Stage 1 (Persistent CPU Workers): prepares X[b+2..b+3] into pinned Prep Cache
+///   Stage 2 (CUDA Copy Stream):       uploads X[b+1] asynchronously over PCIe (`upload_ptr_into(..., 2)`)
+///   Stage 3 (CUDA Compute Stream):    waits on Copy Stream event in hardware, runs GEMM+epilogue with resident W
+/// Automatically adapts to 2-stage CPU-Worker + GPU-Resident pipeline on Vulkan.
+fn stream_matmul_batches(out_ptrs: i64, x_ptrs: i64, n_batches: i64, x_kind: i64, w_ptr: i64, w_ver: i64, w_kind: i64, m: i64, n: i64, k: i64, p0: f64, p1: f64, ep: i64) -> i64 {
+    if tensor_gpu.available() == 0 or out_ptrs == 0 or x_ptrs == 0 or w_ptr == 0 or n_batches <= 0 { return 0 }
+    own_pool = 0
+    if prefetch_workers() == 0 { _z = prefetch_init(auto_workers()); own_pool = 1 }
+
+    # Prepare & pin resident W in VRAM (0 PCIe transfer across all batches!)
+    pw = prep_get(w_ptr, k, n, w_ver, w_kind, p0, p1)
+    if pw == 0 { if own_pool == 1 { _z = prefetch_shutdown() }; return 0 }
+    _z = prep_pin(pw)
+    td = _tdp()
+    _z = __mem_st64(td + 8, 2); _z = __mem_st64(td + 16, k * n); _z = __mem_st64(td + 24, pw); _z = __mem_st64(td + 48, k); _z = __mem_st64(td + 56, n)
+    gW = tensor_gpu.rcache_get(td)
+    if gW == 0 { _z = prep_unpin(pw); if own_pool == 1 { _z = prefetch_shutdown() }; return 0 }
+    _z = tensor_gpu.rcache_pin(gW)
+
+    # Kick off lookahead prefetch for first 2 batches on persistent CPU workers
+    _z = prefetch_submit(__mem_ld64(x_ptrs), m, k, 1, x_kind, p0, p1)
+    if n_batches > 1 { _z = prefetch_submit(__mem_ld64(x_ptrs + 8), m, k, 1, x_kind, p0, p1) }
+
+    pr = _prp()
+    if cuda.available() == 1 {
+        # True 3-stage CUDA Dual-Stream ring (2 persistent VRAM slots for ping-pong Copy/Compute overlap)
+        gX0 = tensor_gpu.empty(m, k); gX1 = tensor_gpu.empty(m, k)
+        gY0 = tensor_gpu.empty(m, n); gY1 = tensor_gpu.empty(m, n)
+        prev_lazy = tensor_gpu.lazy_flush()
+        _z = tensor_gpu.set_lazy_flush(1)
+
+        tc0 = time.monotonic_ns()
+        px0 = prep_get(__mem_ld64(x_ptrs), m, k, 1, x_kind, p0, p1)
+        _z = __mem_st64(pr, __mem_ld64(pr) + (time.monotonic_ns() - tc0))
+        _z = tensor_gpu.upload_ptr_into(gX0, px0, 2)
+
+        for b in 0..n_batches {
+            if b + 2 < n_batches {
+                _z = prefetch_submit(__mem_ld64(x_ptrs + (b + 2) * 8), m, k, 1, x_kind, p0, p1)
+            }
+            gXc = gX0; gYc = gY0; gXn = gX1
+            if (b & 1) == 1 { gXc = gX1; gYc = gY1; gXn = gX0 }
+            _z = tensor_gpu.wait_upload_overlap()
+            _z = _dispatch_ep_into(gYc, gXc, gW, ep)
+            if b + 1 < n_batches {
+                tc1 = time.monotonic_ns()
+                pxn = prep_get(__mem_ld64(x_ptrs + (b + 1) * 8), m, k, 1, x_kind, p0, p1)
+                _z = __mem_st64(pr, __mem_ld64(pr) + (time.monotonic_ns() - tc1))
+                _z = tensor_gpu.upload_ptr_into(gXn, pxn, 2)
+            }
+            tg0 = time.monotonic_ns()
+            _z = tensor_gpu.sync()
+            _z = tensor_gpu.to_ptr(__mem_ld64(out_ptrs + b * 8), gYc)
+            _z = __mem_st64(pr + 8, __mem_ld64(pr + 8) + (time.monotonic_ns() - tg0))
+        }
+        _z = tensor_gpu.set_lazy_flush(prev_lazy)
+        _z = tensor_gpu.release(gY1); _z = tensor_gpu.release(gY0)
+        _z = tensor_gpu.release(gX1); _z = tensor_gpu.release(gX0)
+    } else {
+        # Vulkan 2-stage pipeline: persistent CPU workers prepare b+2 while GPU computes b
+        gX = tensor_gpu.empty(m, k); gY = tensor_gpu.empty(m, n)
+        for b in 0..n_batches {
+            if b + 2 < n_batches {
+                _z = prefetch_submit(__mem_ld64(x_ptrs + (b + 2) * 8), m, k, 1, x_kind, p0, p1)
+            }
+            tc0 = time.monotonic_ns()
+            px = prep_get(__mem_ld64(x_ptrs + b * 8), m, k, 1, x_kind, p0, p1)
+            _z = __mem_st64(pr, __mem_ld64(pr) + (time.monotonic_ns() - tc0))
+            tg0 = time.monotonic_ns()
+            _z = tensor_gpu.upload_ptr_into(gX, px, 0)
+            _z = _dispatch_ep_into(gY, gX, gW, ep)
+            _z = tensor_gpu.sync()
+            _z = tensor_gpu.to_ptr(__mem_ld64(out_ptrs + b * 8), gY)
+            _z = __mem_st64(pr + 8, __mem_ld64(pr + 8) + (time.monotonic_ns() - tg0))
+        }
+        _z = tensor_gpu.release(gY); _z = tensor_gpu.release(gX)
+    }
+
+    _z = __mem_st64(pr + 48, __mem_ld64(pr + 48) + n_batches)
+    _z = tensor_gpu.rcache_unpin(gW)
+    _z = prep_unpin(pw)
+    if own_pool == 1 { _z = prefetch_shutdown() }
+    return 1
+}
+
+fn wait_cpu_us() -> i64 { return __mem_ld64(_prp()) / 1000 }
+fn wait_gpu_us() -> i64 { return __mem_ld64(_prp() + 8) / 1000 }
+fn fp16_vram_hits() -> i64 { return __mem_ld64(_prp() + 16) }
+fn fp16_vram_misses() -> i64 { return __mem_ld64(_prp() + 24) }
+fn fp16_bytes_saved() -> i64 { return __mem_ld64(_prp() + 32) }
+fn stream_batches_total() -> i64 { return __mem_ld64(_prp() + 48) }
+
+fn stats_print() -> i64 {
+    ph = prep_hits(); pm = prep_misses(); pru = prep_reuses(); pev = prep_evictions()
+    ps_mb = prep_bytes_saved() / 1048576
+    fh = fp16_vram_hits(); fm = fp16_vram_misses()
+    cw = wait_cpu_us(); gw = wait_gpu_us(); sb = stream_batches_total()
+    print("SHO_STATS prep_hits={ph} prep_misses={pm} reuses={pru} evict={pev} prep_saved_mb={ps_mb} fp16_vram_hits={fh} fp16_vram_misses={fm} stream_batches={sb} cpu_wait_us={cw} gpu_wait_us={gw}")
     return 0
 }
 

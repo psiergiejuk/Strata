@@ -578,3 +578,150 @@ core1 fn copy_file_range(fd_in: i64, off_in: i64, fd_out: i64, off_out: i64, len
     syscall
     ret
 }
+
+# ---------------------------------------------------------------------------
+# Windows x86-64 (`KERNEL32.dll`) equivalents for core file/mem/dir/process I/O
+# ---------------------------------------------------------------------------
+@target(windows) extern "KERNEL32.dll" fn GetStdHandle(which: i64) -> i64
+@target(windows) extern "KERNEL32.dll" fn CreateFileA(path: i64, acc: i64, sh: i64, sa: i64, disp: i64, fl: i64, tmpl: i64) -> i64
+@target(windows) extern "KERNEL32.dll" fn ReadFile(h: i64, dst: i64, n: i64, out_n: i64, ov: i64) -> i64
+@target(windows) extern "KERNEL32.dll" fn WriteFile(h: i64, src: i64, n: i64, out_n: i64, ov: i64) -> i64
+@target(windows) extern "KERNEL32.dll" fn CloseHandle(h: i64) -> i64
+@target(windows) extern "KERNEL32.dll" fn SetFilePointerEx(h: i64, dist: i64, newp: i64, method: i64) -> i64
+@target(windows) extern "KERNEL32.dll" fn DeleteFileA(path: i64) -> i64
+@target(windows) extern "KERNEL32.dll" fn GetFileAttributesA(path: i64) -> i64
+@target(windows) extern "KERNEL32.dll" fn CreateDirectoryA(path: i64, sa: i64) -> i64
+@target(windows) extern "KERNEL32.dll" fn RemoveDirectoryA(path: i64) -> i64
+@target(windows) extern "KERNEL32.dll" fn MoveFileA(oldp: i64, newp: i64) -> i64
+@target(windows) extern "KERNEL32.dll" fn GetCurrentDirectoryA(sz: i64, dst: i64) -> i64
+@target(windows) extern "KERNEL32.dll" fn SetCurrentDirectoryA(path: i64) -> i64
+@target(windows) extern "KERNEL32.dll" fn GetCurrentProcessId() -> i64
+@target(windows) extern "KERNEL32.dll" fn FlushFileBuffers(h: i64) -> i64
+@target(windows) extern "KERNEL32.dll" fn VirtualAlloc(addr: i64, sz: i64, typ: i64, prot: i64) -> i64
+@target(windows) extern "KERNEL32.dll" fn VirtualFree(addr: i64, sz: i64, typ: i64) -> i64
+
+buf _win_sys_io[16]
+
+@target(windows)
+fn _win_h(fd: i64) -> i64 {
+    if fd == 0 { return GetStdHandle(-10) }
+    if fd == 1 { return GetStdHandle(-11) }
+    if fd == 2 { return GetStdHandle(-12) }
+    return fd
+}
+
+@target(windows)
+fn read(fd: i64, ptr: i64, n: i64) -> i64 {
+    if n <= 0 { return 0 }
+    _z = __mem_st64(_win_sys_io.ptr, 0)
+    if ReadFile(_win_h(fd), ptr, n, _win_sys_io.ptr, 0) == 0 { return -1 }
+    return __mem_ld32(_win_sys_io.ptr) & 0xFFFFFFFF
+}
+
+@target(windows)
+fn write(fd: i64, ptr: i64, n: i64) -> i64 {
+    if n <= 0 { return 0 }
+    _z = __mem_st64(_win_sys_io.ptr, 0)
+    if WriteFile(_win_h(fd), ptr, n, _win_sys_io.ptr, 0) == 0 { return -1 }
+    return __mem_ld32(_win_sys_io.ptr) & 0xFFFFFFFF
+}
+
+@target(windows) @must_close
+fn open(path_ptr: i64, flags: i64, mode: i64) -> i64 {
+    acc = 0x80000000
+    rw = flags & 3
+    if rw == 1 { acc = 0x40000000 }
+    if rw == 2 { acc = 0xC0000000 }
+    if (flags & 1024) != 0 { acc = 4 }
+    disp = 3
+    if (flags & 512) != 0 { disp = 2 }
+    else if (flags & 64) != 0 { disp = 4 }
+    h = CreateFileA(path_ptr, acc, 3, 0, disp, 128, 0)
+    if h == -1 { return -1 }
+    return h
+}
+
+@target(windows)
+fn close(fd: i64) -> i64 {
+    if fd <= 2 { return 0 }
+    if CloseHandle(fd) == 0 { return -1 }
+    return 0
+}
+
+@target(windows)
+fn lseek(fd: i64, off: i64, whence: i64) -> i64 {
+    _z = __mem_st64(_win_sys_io.ptr, 0)
+    if SetFilePointerEx(_win_h(fd), off, _win_sys_io.ptr, whence) == 0 { return -1 }
+    return __mem_ld64(_win_sys_io.ptr)
+}
+
+@target(windows)
+fn mmap(addr: i64, length: i64, prot: i64, flags: i64, fd: i64, off: i64) -> i64 {
+    p = VirtualAlloc(0, length, 0x3000, 4)
+    if p == 0 { return -1 }
+    return p
+}
+
+@target(windows)
+fn munmap(addr: i64, length: i64) -> i64 {
+    if VirtualFree(addr, 0, 0x8000) == 0 { return -1 }
+    return 0
+}
+
+@target(windows)
+fn access(path_ptr: i64, mode: i64) -> i64 {
+    a = GetFileAttributesA(path_ptr)
+    if (a & 0xFFFFFFFF) == 0xFFFFFFFF { return -1 }
+    return 0
+}
+
+@target(windows)
+fn getpid() -> i64 { return GetCurrentProcessId() }
+
+@target(windows)
+fn mkdir(path_ptr: i64, mode: i64) -> i64 {
+    if CreateDirectoryA(path_ptr, 0) == 0 { return -1 }
+    return 0
+}
+
+@target(windows)
+fn unlink(path_ptr: i64) -> i64 {
+    if DeleteFileA(path_ptr) == 0 { return -1 }
+    return 0
+}
+
+@target(windows)
+fn chmod(path_ptr: i64, mode: i64) -> i64 { return 0 }
+
+@target(windows)
+fn getcwd(buf_ptr: i64, size: i64) -> i64 {
+    if GetCurrentDirectoryA(size, buf_ptr) == 0 { return -1 }
+    return buf_ptr
+}
+
+@target(windows)
+fn rename(old_ptr: i64, new_ptr: i64) -> i64 {
+    if MoveFileA(old_ptr, new_ptr) == 0 { return -1 }
+    return 0
+}
+
+@target(windows)
+fn rmdir(path_ptr: i64) -> i64 {
+    if RemoveDirectoryA(path_ptr) == 0 { return -1 }
+    return 0
+}
+
+@target(windows)
+fn chdir(path_ptr: i64) -> i64 {
+    if SetCurrentDirectoryA(path_ptr) == 0 { return -1 }
+    return 0
+}
+
+@target(windows)
+fn fsync(fd: i64) -> i64 {
+    if FlushFileBuffers(_win_h(fd)) == 0 { return -1 }
+    return 0
+}
+
+@target(windows)
+fn fdatasync(fd: i64) -> i64 { return fsync(fd) }

@@ -410,6 +410,75 @@ fn emit_win_file_open() {
     win_frame_leave()
 }
 
+fn emit_win_init_argv() {
+    # Windows PE32+ startup: GetCommandLineA() -> tokenize whitespace & "quoted" args into
+    # rwdata[0]=__argc, rwdata[8]=__argv (pointing to 64-entry ptr table + 4096B copy buffer).
+    ptrs_off = alloc_rw_bytes(512)
+    buf_off  = alloc_rw_bytes(4096)
+    win_frame_enter(32)
+    win_iat_call(ext_ensure_lit("KERNEL32.dll", "GetCommandLineA", 0))
+    win_frame_leave()
+    # rsi = cmd; rdi = buf; r10 = buf + 4094; r8 = ptrs; r9 = 0; [rwdata+8] = r8
+    emit_hex("4889C6488D3D")
+    add_rw_reloc(buf_off)
+    emit_hex("4989FA4981C2FE0F00004C8D05")
+    add_rw_reloc(ptrs_off)
+    emit_hex("488D05")
+    add_rw_reloc(8)
+    emit_hex("4C89004D31C9")
+    # L_SKIP: skip spaces (32) and tabs (9)
+    l_skip = g_code_len
+    emit_hex("0FB60684C0")
+    j_done1 = emit_jcc(0x84)
+    emit_hex("3C20")
+    j_sp1 = emit_jcc(0x84)
+    emit_hex("3C09")
+    j_sp2 = emit_jcc(0x84)
+    j_tok = emit_jmp()
+    l_next_sp = g_code_len
+    patch_rel32(j_sp1, l_next_sp); patch_rel32(j_sp2, l_next_sp)
+    emit_hex("48FFC6")
+    j_back1 = emit_jmp(); patch_rel32(j_back1, l_skip)
+    # L_START_TOK:
+    patch_rel32(j_tok, g_code_len)
+    emit_hex("4983F93F")
+    j_done2 = emit_jcc(0x8D)
+    emit_hex("4B893CC849FFC131C9")
+    # L_CHAR:
+    l_char = g_code_len
+    emit_hex("0FB60684C0")
+    j_end1 = emit_jcc(0x84)
+    emit_hex("3C22")
+    j_notq = emit_jcc(0x85)
+    emit_hex("83F10148FFC6")
+    j_back2 = emit_jmp(); patch_rel32(j_back2, l_char)
+    patch_rel32(j_notq, g_code_len)
+    emit_hex("85C9")
+    j_store = emit_jcc(0x85)
+    emit_hex("3C20")
+    j_end2 = emit_jcc(0x84)
+    emit_hex("3C09")
+    j_end3 = emit_jcc(0x84)
+    patch_rel32(j_store, g_code_len)
+    emit_hex("4C39D7")
+    j_adv = emit_jcc(0x83)
+    emit_hex("880748FFC7")
+    patch_rel32(j_adv, g_code_len)
+    emit_hex("48FFC6")
+    j_back3 = emit_jmp(); patch_rel32(j_back3, l_char)
+    # L_END_TOK:
+    l_end_tok = g_code_len
+    patch_rel32(j_end1, l_end_tok); patch_rel32(j_end2, l_end_tok); patch_rel32(j_end3, l_end_tok)
+    emit_hex("C6070048FFC7")
+    j_back4 = emit_jmp(); patch_rel32(j_back4, l_skip)
+    # L_DONE: argv[argc] = 0; [rwdata+0] = argc
+    l_done = g_code_len
+    patch_rel32(j_done1, l_done); patch_rel32(j_done2, l_done)
+    emit_hex("4BC704C800000000488D05")
+    add_rw_reloc(0)
+    emit_hex("4C8908")
+}
+
 fn emit_win_file_read_to(ri: i64, wi: i64) {
     # file_read_to(in_fd, out_fd): pętla ReadFile(2048)/WriteFile z obsługą krótkiego zapisu.
     # Bufor 2048 B (a nie 4 KB) celowo: ramka < 4 KB nie wymaga sondowania guard page.
@@ -621,7 +690,7 @@ fn cov_emit_hit(idx: i64) {
         }
     }
     if sid < 0 {
-        if g_cov_cnt >= 4096 { return }
+        if g_cov_cnt >= 8192 { return }
         sid = g_cov_cnt
         cov_lines.line[sid] = ln
         cov_lines.mod_id[sid] = g_cur_mod
@@ -786,6 +855,15 @@ core1 fn elf_lseek(fd: i64, off: i64, whence: i64) -> i64 clobbers(rax, rcx, r11
     rax = 8
     syscall
     ret
+}
+
+@target(windows)
+extern "KERNEL32.dll" fn SetFilePointerEx(h: i64, dist: i64, newp: i64, method: i64) -> i64
+
+@target(windows)
+fn elf_lseek(fd: i64, off: i64, whence: i64) -> i64 {
+    if SetFilePointerEx(fd, off, 0, whence) == 0 { return -1 }
+    return off
 }
 
 fn elf_disk_patch(p: i64, b: i64) {

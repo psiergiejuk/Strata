@@ -207,9 +207,95 @@ test "sho Persistent Worker Pool + Lookahead Prefetch (zero-race async prep)" {
         }
     }
 
+    _z = sho.prefetch_wait_all()
     _z = sho.prefetch_shutdown()
     assert(sho.prefetch_workers() == 0)
+
+    # Exercise remaining CPU-side API, edge cases & telemetry getters
+    assert(sho.prep_get(0, 4, 4, 1, 0, 0.0, 0.0) == 0)
+    assert(sho.prep_get(p0, 0, 4, 1, 0, 0.0, 0.0) == 0)
+    assert(sho.prep_get(p0, 4, 4, 1, 9, 0.0, 0.0) == 0)
+    assert(sho.prep_set_budget(-1) == -1)
+    assert(sho.prep_pin(0) == -1)
+    assert(sho.prep_unpin(0) == -1)
+    assert(sho.prep_is_cuda_pinned(0) == 0)
+    assert(sho.prep_is_cuda_pinned(d0) == 0 or sho.prep_is_cuda_pinned(d0) == 1)
+    assert(sho.prep_used_bytes() > 0)
+    assert(sho.prep_invalidate(p0) >= 1)
+    assert(sho.prep_invalidate(0) == 0)
+    # Odd-length PREP_IDENTITY + PREP_PACK_FP16 overflow/underflow
+    p_odd = arena.alloc(a, 32)
+    _z = __f32_set_at(p_odd, 0, f64_bits(100000.0))
+    _z = __f32_set_at(p_odd, 1, f64_bits(0.00000001))
+    _z = __f32_set_at(p_odd, 2, f64_bits(-100000.0))
+    d_oid = sho.prep_get(p_odd, 1, 3, 1, sho.PREP_IDENTITY, 0.0, 0.0)
+    assert(d_oid != 0)
+    d_ofp = sho.prep_get(p_odd, 1, 3, 1, sho.PREP_PACK_FP16, 0.0, 0.0)
+    assert(d_ofp != 0)
+    # Synchronous fallback when worker pool is shut down
+    assert(sho.prefetch_submit(p_odd, 1, 3, 2, sho.PREP_SCALE_BIAS, 1.0, 0.0) == 1)
+    assert(sho.wait_cpu_us() >= 0 and sho.wait_gpu_us() >= 0)
+    assert(sho.fp16_vram_hits() >= 0 and sho.fp16_vram_misses() >= 0 and sho.fp16_bytes_saved() >= 0)
+    assert(sho.stream_batches_total() >= 0)
+    _z = sho.stats_print()
+
     _z = sho.prep_clear()
     arena.destroy(a)
     print("PASS sho Persistent Worker Pool + Lookahead Prefetch (2 workers, 0-race)")
+}
+
+test "sho FP16 Tensor Core fast path, Unified Dual-Stream batches & Profiler" {
+    assert(sho.auto_workers() == 2)
+    if tensor_gpu.init() == 0 {
+        print("SKIP sho FP16/Dual-Stream GPU test (no GPU backend)")
+    } else {
+        _z = sho.prep_clear()
+        _z = sho.prep_reset_stats()
+        _z = tensor_gpu.rcache_clear()
+
+        n = 64
+        nb = n * n * 4
+        a = arena.new(nb * 14 + 65536)
+        pA = arena.alloc(a, nb); pB = arena.alloc(a, nb)
+        pRef = arena.alloc(a, nb); pF16 = arena.alloc(a, nb)
+        for i in 0..(n * n) {
+            _z = __f32_set_at(pA, i, f64_bits(((i % 5) - 2) * 0.25))
+            _z = __f32_set_at(pB, i, f64_bits(((i % 7) - 3) * 0.25))
+        }
+
+        # 1) FP16 Tensor Core fast path (falls back cleanly to FP32 on Vulkan) vs FP32 reference
+        assert(sho.matmul_prepared_into(pRef, pA, 1, sho.PREP_IDENTITY, pB, 1, sho.PREP_IDENTITY, n, n, n, 0.0, 0.0, 0) == 1)
+        assert(sho.matmul_prepared_fp16_into(pF16, pA, 1, pB, 1, n, n, n) == 1)
+        # Repeat call hits FP16 PrepCache + FP16 VRAM cache
+        assert(sho.matmul_prepared_fp16_into(pF16, pA, 1, pB, 1, n, n, n) == 1)
+        max_e = 0.0
+        for i in 0..(n * n) {
+            d = _abs_f(f64_from_bits(__f32_get_at(pRef, i)) - f64_from_bits(__f32_get_at(pF16, i)))
+            if d > max_e { max_e = d }
+        }
+        assert(max_e < 0.05)
+
+        # 2) Unified 3-Stage Dual-Stream API (`stream_matmul_batches`) across 4 unique batches
+        xptrs = arena.alloc(a, 32); optrs = arena.alloc(a, 32)
+        for b in 0..4 {
+            px = arena.alloc(a, nb); po = arena.alloc(a, nb)
+            _z = __mem_st64(xptrs + b * 8, px); _z = __mem_st64(optrs + b * 8, po)
+            for i in 0..(n * n) { _z = __f32_set_at(px, i, f64_bits((((i + b) % 9) - 4) * 0.2)) }
+        }
+        assert(sho.stream_matmul_batches(optrs, xptrs, 4, sho.PREP_NORMALIZE, pB, 1, sho.PREP_IDENTITY, n, n, n, 0.00001, 0.0, 0) == 1)
+        assert(sho.stream_batches_total() == 4)
+        # Verify last batch bit-matches `matmul_prepared_into`
+        assert(sho.matmul_prepared_into(pRef, __mem_ld64(xptrs + 24), 1, sho.PREP_NORMALIZE, pB, 1, sho.PREP_IDENTITY, n, n, n, 0.00001, 0.0, 0) == 1)
+        po3 = __mem_ld64(optrs + 24)
+        for i in 0..(n * n) {
+            assert(_abs_f(f64_from_bits(__f32_get_at(pRef, i)) - f64_from_bits(__f32_get_at(po3, i))) < 0.0001)
+        }
+        _z = sho.stats_print()
+
+        _z = sho.prep_clear()
+        _z = tensor_gpu.rcache_clear()
+        arena.destroy(a)
+        _z = tensor_gpu.shutdown()
+        print("PASS sho FP16 Tensor Core fast path, Unified Dual-Stream batches & Profiler")
+    }
 }

@@ -22,8 +22,8 @@ bootstrap: $(STRATAC_SRC)
 	@chmod +x scripts/bootstrap_diag.sh
 	@set -e; SEED=""; \
 	if [ -s build/stratac ] && [ -x build/stratac ]; then SEED="./build/stratac"; \
-	elif [ -s bin/stratac ] && [ -x bin/stratac ]; then SEED="./bin/stratac"; \
-	else echo "error: neither build/stratac nor bin/stratac found" >&2; exit 1; fi; \
+	elif [ -s bin/linux/stratac ] && [ -x bin/linux/stratac ]; then SEED="./bin/linux/stratac"; \
+	else echo "error: neither build/stratac nor bin/linux/stratac found" >&2; exit 1; fi; \
 	./scripts/bootstrap_diag.sh probe $(STRATAC_SRC) "$$SEED"; \
 	PREV="$$SEED"; ROUND=0; \
 	while : ; do \
@@ -54,18 +54,29 @@ bootstrap: $(STRATAC_SRC)
 	@./build/stratac -I tools tools/strata_c67.core build/strata-c67.tmp && mv -f build/strata-c67.tmp build/strata-c67
 	@./build/stratac -I tools tools/strata_repl.core build/strata-repl.tmp && mv -f build/strata-repl.tmp build/strata-repl
 	@./scripts/bootstrap_diag.sh clean
+
+# Cross-compile native Windows x86-64 (PE32+, zero-libc, zero-LLVM/MinGW) STRATA toolchain
+win-toolchain: $(STRATAC_SRC) build/stratac
+	@mkdir -p build/win
+	@./build/stratac --windows $(STRATAC_SRC) build/win/stratac.exe
+	@./build/stratac --windows -I tools tools/strata_core_level.core build/win/strata-core-level.exe
+	@./build/stratac --windows -I tools tools/strata_c67.core build/win/strata-c67.exe
+	@./build/stratac --windows tools/strata_doc.core build/win/strata-doc.exe
+	@./build/stratac --windows tools/strata_pack.core build/win/strata-pack.exe
+	@echo "Built native Windows PE32+ toolchain: build/win/{stratac,strata-core-level,strata-c67,strata-doc,strata-pack}.exe"
 	@echo "Bootstrapped zero-Python native toolchain: build/strata, build/stratac, build/strata-exec, build/strata-pack, build/strata-doc, build/strata-mutate, build/strata-fetch, build/strata-pkg, build/strata-debug, build/strata-core-level, build/strata-c67, build/strata-repl (+ adapters: strata-lsp, strata-mcp)"
 
 # Promote verified build/ binaries into the official checked-in bin/ toolchain directory.
 # Guarded: bin/ is frozen between releases so a broken commit never overwrites the known-good seed.
-promote: bootstrap test
+promote: bootstrap win-toolchain test
 	@if [ "$(RELEASE)" != "1" ]; then \
 		echo "error: bin/ is frozen between releases — only update bin/ when cutting a release ('make promote RELEASE=1')" >&2; \
 		exit 1; \
 	fi
-	@mkdir -p bin
-	@for b in $(BINS); do cp "build/$$b" "bin/$$b" && chmod +x "bin/$$b"; done
-	@echo "Promoted 9 verified release binaries into bin/"
+	@mkdir -p bin/linux bin/win
+	@for b in $(BINS); do cp "build/$$b" "bin/linux/$$b" && chmod +x "bin/linux/$$b"; done
+	@cp build/win/*.exe bin/win/
+	@echo "Promoted verified release binaries into bin/linux/ and bin/win/"
 
 repl: build/stratac build/strata-repl
 	./build/strata-repl
