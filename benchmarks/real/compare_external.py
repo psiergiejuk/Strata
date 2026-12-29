@@ -1268,6 +1268,192 @@ def bench_ml_llamacpp():
                 }
     return None
 
+C_DB = r"""
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+static uint64_t now_ns(void) {
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+static int64_t run_once(int64_t *c_id, int64_t *c_reg, int64_t *c_amt, int64_t *c_st, int64_t *ik, int64_t *iv) {
+    const int N = 200000, CAP = 524288, MASK = 524287;
+    memset(ik, 0, (size_t)CAP * 8);
+    int64_t r_sum[16] = {0}, r_cnt[16] = {0};
+    for (int row = 0; row < N; row++) {
+        int64_t id = (int64_t)row * 7 + 1001;
+        c_id[row] = id; c_reg[row] = (row * 13 + 3) & 15;
+        c_amt[row] = 1000 + ((row * 37 + 19) % 10000); c_st[row] = (row * 5 + 1) & 3;
+        uint64_t slot = (((uint64_t)id * 2654435761ULL) >> 13) & (uint64_t)MASK;
+        while (ik[slot] != 0) slot = (slot + 1) & (uint64_t)MASK;
+        ik[slot] = id; iv[slot] = row;
+    }
+    for (int64_t u = 0; u < 50000; u++) {
+        int64_t id = ((u * 39989 + 17) % N) * 7 + 1001;
+        uint64_t slot = (((uint64_t)id * 2654435761ULL) >> 13) & (uint64_t)MASK;
+        while (ik[slot] != 0) {
+            if (ik[slot] == id) { int64_t r = iv[slot]; if (c_st[r] == 0) { c_st[r] = 1; c_amt[r] += 100; } break; }
+            slot = (slot + 1) & (uint64_t)MASK;
+        }
+    }
+    int64_t point_sum = 0;
+    for (int64_t q = 0; q < 50000; q++) {
+        int64_t id = ((q * 79999 + 101) % N) * 7 + 1001;
+        uint64_t slot = (((uint64_t)id * 2654435761ULL) >> 13) & (uint64_t)MASK;
+        while (ik[slot] != 0) {
+            if (ik[slot] == id) { int64_t r = iv[slot]; if (c_st[r] == 1) point_sum += c_amt[r]; break; }
+            slot = (slot + 1) & (uint64_t)MASK;
+        }
+    }
+    for (int row = 0; row < N; row++) {
+        if (c_st[row] == 1 && c_amt[row] > 5000) { int64_t g = c_reg[row]; r_sum[g] += c_amt[row]; r_cnt[g]++; }
+    }
+    int64_t os = 0, oc = 0;
+    for (int g = 0; g < 16; g++) { os += r_sum[g]; oc += r_cnt[g]; }
+    return (point_sum * 131 + os * 31 + oc) ^ (r_sum[7] * 17);
+}
+int main(void) {
+    int64_t *c_id = malloc(200000*8), *c_reg = malloc(200000*8), *c_amt = malloc(200000*8), *c_st = malloc(200000*8);
+    int64_t *ik = malloc(524288*8), *iv = malloc(524288*8);
+    int64_t ref = run_once(c_id, c_reg, c_amt, c_st, ik, iv);
+    uint64_t ts[5];
+    for (int r = 0; r < 5; r++) { uint64_t t0 = now_ns(); int64_t c = run_once(c_id, c_reg, c_amt, c_st, ik, iv); ts[r] = (now_ns()-t0)/1000; if (c != ref) return 2; }
+    for (int i = 0; i < 5; i++) for (int j = i+1; j < 5; j++) if (ts[j] < ts[i]) { uint64_t t = ts[i]; ts[i] = ts[j]; ts[j] = t; }
+    printf("%llu %lld\n", (unsigned long long)ts[2], (long long)ref);
+    return 0;
+}
+"""
+
+RS_DB = r"""
+use std::time::Instant;
+fn run_once(c_id: &mut [i64], c_reg: &mut [i64], c_amt: &mut [i64], c_st: &mut [i64], ik: &mut [i64], iv: &mut [i64]) -> i64 {
+    const N: usize = 200000; const MASK: usize = 524287;
+    ik.fill(0);
+    let mut r_sum = [0i64; 16]; let mut r_cnt = [0i64; 16];
+    for row in 0..N {
+        let id = (row as i64) * 7 + 1001;
+        c_id[row] = id; c_reg[row] = ((row * 13 + 3) & 15) as i64;
+        c_amt[row] = 1000 + (((row * 37 + 19) % 10000) as i64); c_st[row] = ((row * 5 + 1) & 3) as i64;
+        let mut slot = (((id as u64).wrapping_mul(2654435761u64)) >> 13) as usize & MASK;
+        while ik[slot] != 0 { slot = (slot + 1) & MASK; }
+        ik[slot] = id; iv[slot] = row as i64;
+    }
+    for u in 0..50000usize {
+        let id = (((u * 39989 + 17) % N) as i64) * 7 + 1001;
+        let mut slot = (((id as u64).wrapping_mul(2654435761u64)) >> 13) as usize & MASK;
+        while ik[slot] != 0 {
+            if ik[slot] == id { let r = iv[slot] as usize; if c_st[r] == 0 { c_st[r] = 1; c_amt[r] += 100; } break; }
+            slot = (slot + 1) & MASK;
+        }
+    }
+    let mut point_sum = 0i64;
+    for q in 0..50000usize {
+        let id = (((q * 79999 + 101) % N) as i64) * 7 + 1001;
+        let mut slot = (((id as u64).wrapping_mul(2654435761u64)) >> 13) as usize & MASK;
+        while ik[slot] != 0 {
+            if ik[slot] == id { let r = iv[slot] as usize; if c_st[r] == 1 { point_sum += c_amt[r]; } break; }
+            slot = (slot + 1) & MASK;
+        }
+    }
+    for row in 0..N {
+        if c_st[row] == 1 && c_amt[row] > 5000 { let g = c_reg[row] as usize; r_sum[g] += c_amt[row]; r_cnt[g] += 1; }
+    }
+    let os: i64 = r_sum.iter().sum(); let oc: i64 = r_cnt.iter().sum();
+    (point_sum * 131 + os * 31 + oc) ^ (r_sum[7] * 17)
+}
+fn main() {
+    let mut c_id = vec![0i64; 200000]; let mut c_reg = vec![0i64; 200000];
+    let mut c_amt = vec![0i64; 200000]; let mut c_st = vec![0i64; 200000];
+    let mut ik = vec![0i64; 524288]; let mut iv = vec![0i64; 524288];
+    let ref_c = run_once(&mut c_id, &mut c_reg, &mut c_amt, &mut c_st, &mut ik, &mut iv);
+    let mut ts = [0u128; 5];
+    for r in 0..5 { let t0 = Instant::now(); let c = run_once(&mut c_id, &mut c_reg, &mut c_amt, &mut c_st, &mut ik, &mut iv); ts[r] = t0.elapsed().as_micros(); assert_eq!(c, ref_c); }
+    ts.sort(); println!("{} {}", ts[2], ref_c);
+}
+"""
+
+GO_DB = r"""
+package main
+import ("fmt"; "sort"; "time")
+func runOnce(cId, cReg, cAmt, cSt, ik, iv []int64) int64 {
+    const N = 200000; const MASK = 524287
+    clear(ik)
+    var rSum, rCnt [16]int64
+    for row := 0; row < N; row++ {
+        id := int64(row)*7 + 1001
+        cId[row] = id; cReg[row] = int64((row*13 + 3) & 15)
+        cAmt[row] = int64(1000 + (row*37+19)%10000); cSt[row] = int64((row*5 + 1) & 3)
+        slot := int((uint64(id)*2654435761) >> 13) & MASK
+        for ik[slot] != 0 { slot = (slot + 1) & MASK }
+        ik[slot] = id; iv[slot] = int64(row)
+    }
+    for u := 0; u < 50000; u++ {
+        id := int64((u*39989+17)%N)*7 + 1001
+        slot := int((uint64(id)*2654435761) >> 13) & MASK
+        for ik[slot] != 0 {
+            if ik[slot] == id { r := iv[slot]; if cSt[r] == 0 { cSt[r] = 1; cAmt[r] += 100 }; break }
+            slot = (slot + 1) & MASK
+        }
+    }
+    var pointSum int64
+    for q := 0; q < 50000; q++ {
+        id := int64((q*79999+101)%N)*7 + 1001
+        slot := int((uint64(id)*2654435761) >> 13) & MASK
+        for ik[slot] != 0 {
+            if ik[slot] == id { r := iv[slot]; if cSt[r] == 1 { pointSum += cAmt[r] }; break }
+            slot = (slot + 1) & MASK
+        }
+    }
+    for row := 0; row < N; row++ {
+        if cSt[row] == 1 && cAmt[row] > 5000 { g := cReg[row]; rSum[g] += cAmt[row]; rCnt[g]++ }
+    }
+    var os, oc int64
+    for g := 0; g < 16; g++ { os += rSum[g]; oc += rCnt[g] }
+    return (pointSum*131 + os*31 + oc) ^ (rSum[7] * 17)
+}
+func main() {
+    cId, cReg, cAmt, cSt := make([]int64, 200000), make([]int64, 200000), make([]int64, 200000), make([]int64, 200000)
+    ik, iv := make([]int64, 524288), make([]int64, 524288)
+    ref := runOnce(cId, cReg, cAmt, cSt, ik, iv)
+    ts := make([]int64, 5)
+    for r := 0; r < 5; r++ { t0 := time.Now(); c := runOnce(cId, cReg, cAmt, cSt, ik, iv); ts[r] = time.Since(t0).Microseconds(); if c != ref { panic("chk") } }
+    sort.Slice(ts, func(i, j int) bool { return ts[i] < ts[j] })
+    fmt.Printf("%d %d\n", ts[2], ref)
+}
+"""
+
+def bench_sqlite_db():
+    import sqlite3
+    def run_once():
+        con = sqlite3.connect(":memory:", isolation_level=None)
+        cur = con.cursor()
+        cur.execute("CREATE TABLE orders (id INTEGER PRIMARY KEY, region INTEGER, amount INTEGER, status INTEGER)")
+        rows = [(r * 7 + 1001, (r * 13 + 3) & 15, 1000 + ((r * 37 + 19) % 10000), (r * 5 + 1) & 3) for r in range(200000)]
+        upd_ids = [(((u * 39989 + 17) % 200000) * 7 + 1001,) for u in range(50000)]
+        t0 = time.perf_counter()
+        cur.execute("BEGIN")
+        cur.executemany("INSERT INTO orders VALUES (?,?,?,?)", rows)
+        cur.executemany("UPDATE orders SET status=1, amount=amount+100 WHERE id=? AND status=0", upd_ids)
+        cur.execute("COMMIT")
+        point_sum = 0
+        for q in range(50000):
+            tid = ((q * 79999 + 101) % 200000) * 7 + 1001
+            row = cur.execute("SELECT amount, status FROM orders WHERE id=?", (tid,)).fetchone()
+            if row and row[1] == 1:
+                point_sum += row[0]
+        r_sum = [0] * 16; r_cnt = [0] * 16
+        for reg, s, c in cur.execute("SELECT region, SUM(amount), COUNT(*) FROM orders WHERE status=1 AND amount>5000 GROUP BY region"):
+            r_sum[reg] = s; r_cnt[reg] = c
+        dt_ms = (time.perf_counter() - t0) * 1000
+        con.close()
+        chk = (point_sum * 131 + sum(r_sum) * 31 + sum(r_cnt)) ^ (r_sum[7] * 17)
+        return dt_ms, str(chk)
+    ms, chk = run_once()
+    return ms, chk
+
 def main():
     print("\n=== 1. Real-World CPU Benchmarks: STRATA vs C (-O3) vs Rust (-O) vs Go (exact checksum match) ===")
     with tempfile.TemporaryDirectory() as td:
@@ -1275,6 +1461,7 @@ def main():
             ("cpu_csv_etl", C_CSV, RS_CSV, GO_CSV),
             ("cpu_kv_engine", C_KV, RS_KV, GO_KV),
             ("cpu_json_stream", C_JSON, RS_JSON, GO_JSON),
+            ("cpu_db_engine", C_DB, RS_DB, GO_DB),
         ]:
             s_ms, s_chk = bench_strata(bname)
             row = {"STRATA": f"{s_ms:.2f} ms"}
@@ -1308,6 +1495,10 @@ def main():
                 us, chk = run_cmd([gb]).strip().split()
                 assert chk == s_chk, f"Go checksum mismatch {chk} != {s_chk}"
                 row["Go"] = f"{int(us)/1000:.2f} ms"
+            if bname == "cpu_db_engine":
+                sq_ms, sq_chk = bench_sqlite_db()
+                assert sq_chk == s_chk, f"SQLite checksum mismatch {sq_chk} != {s_chk}"
+                row["SQLite3"] = f"{sq_ms:.2f} ms"
             print(f"  {bname:16s} | " + " | ".join(f"{k}: {v}" for k, v in row.items()) + f" | chk={s_chk} [MATCH]")
 
     print("\n=== 2. Real-World ML/GPU Benchmarks: STRATA vs PyTorch vs TensorFlow vs llama.cpp ===")

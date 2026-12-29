@@ -1,0 +1,147 @@
+# Real-World Benchmark 13: Columnar + Indexed In-Memory Database Engine (OLTP + OLAP mixed)
+# Table `orders` (200K rows, SoA columns) + 524,288-slot primary-key hash index:
+#   1) Bulk INSERT 200K rows + index build
+#   2) 50K indexed point UPDATEs (status 0->1, amount += 100)
+#   3) 50K indexed point SELECTs (sum amount where status == 1)
+#   4) Full 200K columnar OLAP scan: GROUP BY region (0..15) WHERE status == 1 AND amount > 5000
+
+import std.arena
+import std.time
+
+fn _sort5(p: i64) -> i64 {
+    for i in 0..5 {
+        for j in (i + 1)..5 {
+            a = __mem_ld64(p + i * 8); b = __mem_ld64(p + j * 8)
+            if b < a { _z = __mem_st64(p + i * 8, b); _z = __mem_st64(p + j * 8, a) }
+        }
+    }
+    return 0
+}
+
+fn _run_db_once(c_id: i64, c_reg: i64, c_amt: i64, c_st: i64, idx_k: i64, idx_v: i64, r_sum: i64, r_cnt: i64) -> i64 {
+    N = 200000
+    CAP = 524288
+    MASK = 524287
+    # Clear index keys (0 = empty) & group-by accumulators
+    for i in 0..CAP { _z = __mem_st64(idx_k + i * 8, 0) }
+    for g in 0..16 {
+        _z = __mem_st64(r_sum + g * 8, 0)
+        _z = __mem_st64(r_cnt + g * 8, 0)
+    }
+
+    # 1) Bulk INSERT 200,000 rows + primary-key hash index build
+    for row in 0..N {
+        id = row * 7 + 1001
+        reg = (row * 13 + 3) & 15
+        amt = 1000 + ((row * 37 + 19) % 10000)
+        st = (row * 5 + 1) & 3
+        _z = __mem_st64(c_id + row * 8, id)
+        _z = __mem_st64(c_reg + row * 8, reg)
+        _z = __mem_st64(c_amt + row * 8, amt)
+        _z = __mem_st64(c_st + row * 8, st)
+        slot = ((id * 2654435761) >> 13) & MASK
+        loop 1 == 1 {
+            k = __mem_ld64(idx_k + slot * 8)
+            if k == 0 {
+                _z = __mem_st64(idx_k + slot * 8, id)
+                _z = __mem_st64(idx_v + slot * 8, row)
+                break
+            }
+            slot = (slot + 1) & MASK
+        }
+    }
+
+    # 2) OLTP: 50,000 indexed point UPDATEs (status 0 -> 1, amount += 100)
+    for u in 0..50000 {
+        target_row = (u * 39989 + 17) % N
+        id = target_row * 7 + 1001
+        slot = ((id * 2654435761) >> 13) & MASK
+        loop 1 == 1 {
+            k = __mem_ld64(idx_k + slot * 8)
+            if k == id {
+                r = __mem_ld64(idx_v + slot * 8)
+                st = __mem_ld64(c_st + r * 8)
+                if st == 0 {
+                    _z = __mem_st64(c_st + r * 8, 1)
+                    _z = __mem_st64(c_amt + r * 8, __mem_ld64(c_amt + r * 8) + 100)
+                }
+                break
+            }
+            if k == 0 { break }
+            slot = (slot + 1) & MASK
+        }
+    }
+
+    # 3) OLTP: 50,000 indexed point SELECTs (sum amount where status == 1)
+    point_sum = 0
+    for q in 0..50000 {
+        target_row = (q * 79999 + 101) % N
+        id = target_row * 7 + 1001
+        slot = ((id * 2654435761) >> 13) & MASK
+        loop 1 == 1 {
+            k = __mem_ld64(idx_k + slot * 8)
+            if k == id {
+                r = __mem_ld64(idx_v + slot * 8)
+                if __mem_ld64(c_st + r * 8) == 1 {
+                    point_sum = point_sum + __mem_ld64(c_amt + r * 8)
+                }
+                break
+            }
+            if k == 0 { break }
+            slot = (slot + 1) & MASK
+        }
+    }
+
+    # 4) OLAP: Full 200K columnar scan — GROUP BY region WHERE status == 1 AND amount > 5000
+    for row in 0..N {
+        if __mem_ld64(c_st + row * 8) == 1 {
+            amt = __mem_ld64(c_amt + row * 8)
+            if amt > 5000 {
+                reg = __mem_ld64(c_reg + row * 8)
+                _z = __mem_st64(r_sum + reg * 8, __mem_ld64(r_sum + reg * 8) + amt)
+                _z = __mem_st64(r_cnt + reg * 8, __mem_ld64(r_cnt + reg * 8) + 1)
+            }
+        }
+    }
+
+    olap_sum = 0; olap_cnt = 0
+    for g in 0..16 {
+        olap_sum = olap_sum + __mem_ld64(r_sum + g * 8)
+        olap_cnt = olap_cnt + __mem_ld64(r_cnt + g * 8)
+    }
+    r7 = __mem_ld64(r_sum + 7 * 8)
+    return (point_sum * 131 + olap_sum * 31 + olap_cnt) ^ (r7 * 17)
+}
+
+a = arena.new(20 * 1024 * 1024)
+N = 200000
+CAP = 524288
+c_id  = arena.alloc(a, N * 8)
+c_reg = arena.alloc(a, N * 8)
+c_amt = arena.alloc(a, N * 8)
+c_st  = arena.alloc(a, N * 8)
+idx_k = arena.alloc(a, CAP * 8)
+idx_v = arena.alloc(a, CAP * 8)
+r_sum = arena.alloc(a, 128)
+r_cnt = arena.alloc(a, 128)
+times = arena.alloc(a, 64)
+
+# Warmup
+chk_ref = _run_db_once(c_id, c_reg, c_amt, c_st, idx_k, idx_v, r_sum, r_cnt)
+
+for r in 0..5 {
+    t0 = time.monotonic_ns()
+    chk = _run_db_once(c_id, c_reg, c_amt, c_st, idx_k, idx_v, r_sum, r_cnt)
+    dt = (time.monotonic_ns() - t0) / 1000
+    assert(chk == chk_ref)
+    _z = __mem_st64(times + r * 8, dt)
+}
+
+_z = _sort5(times)
+med_us = __mem_ld64(times + 16)
+p95_us = __mem_ld64(times + 32)
+if med_us <= 0 { med_us = 1 }
+kops = (500000 * 1000) / med_us
+print("REAL_BENCH name=cpu_db_engine backend=cpu median_us={med_us} p95_us={p95_us} metric={kops} unit=kops/s checksum={chk_ref}")
+arena.destroy(a)
+exit(0)
