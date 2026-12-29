@@ -73,6 +73,19 @@ Measured on Linux `x86_64` (**Intel Core i5-8265U 4C/8T** + **Intel UHD Graphics
 | 7 | **[gpu_mlp_train](benchmarks/real/gpu_mlp_train.core)** (`100` SGD steps in VRAM) | **43.17 ms** | — | — | — | — | 55.65 ms | — | 79.12 ms | **`#1` — `+29%` vs PyTorch, `+83%` vs TF** |
 | 8 | **[gpu_sho_ingest](benchmarks/real/gpu_sho_ingest.core)** (`8×512²` CPU norm+GPU) | **19.14 ms** | — | — | — | — | 15.06 ms | 17.18 ms | 25.90 ms | **`+35%` vs TF** (`3.20×` speedup via `std.sho`) |
 
+**Kaggle Xeon + NVIDIA Tesla T4 (`--cuda` pure-STRATA PTX 7.0 JIT vs C, PyTorch `2.11+cu130`, TensorFlow `2.21` — imported into [benchmark_log.jsonl](benchmark_log.jsonl)):**
+
+| # | Workload | **STRATA (`--cuda` / CPU 4T)** | C `-O2` | C `-O3` | PyTorch (`cu130`) | TensorFlow (`2.21`) | STRATA Result on Tesla T4 |
+|---|---|---:|---:|---:|---:|---:|---|
+| 1 | **`cpu_csv_etl`** (`200K` CSV rows) | **6.40 ms** (`805 MB/s`) | 6.87 ms | 5.93 ms | — | — | **Beats C `-O2`**, `90%` of C `-O3` |
+| 2 | **`cpu_kv_engine`** (`300K` KV ops) | **5.68 ms** (`35.4M ops/s`) | 4.34 ms | 4.17 ms | — | — | `76%` of C `-O2` |
+| 3 | **`cpu_json_stream`** (`50K` NDJSON) | **2.84 ms** (`929 MB/s`) | 2.98 ms | 3.04 ms | — | — | **`#1` — beats both C `-O2` & C `-O3`!** |
+| 4 | **`cpu_transformer_block`** (`S=128 D=256`) | **2.55 ms** (`48.4k tok/s`) | — | — | 2.52 ms | 1.57 ms *(GPU)* | **`99%` of PyTorch oneDNN (tie!)** |
+| 5 | **`gpu_transformer_prefill`** (`S=256 D=512`) | **0.86 ms** (`275k tok/s`) | — | — | 0.53 ms | 1.64 ms | **`1.91×` vs TensorFlow**, `62%` cuBLAS |
+| 6 | **`gpu_llm_decode`** (`M=8 D=1024`) | **0.30 ms** (`26.3k tok/s`) | — | — | 0.17 ms | 0.70 ms | **`2.33×` vs TensorFlow** *(8-row Split-K PTX ready)* |
+| 7 | **`gpu_mlp_train`** (`100` SGD steps) | **21.98 ms** (`4,546 steps/s`) | — | — | 284.86 ms | 55.35 ms | **`#1` — `12.96×` faster than PyTorch, `2.52×` vs TF!** |
+| 8 | **`gpu_sho_ingest`** (`8×512²` Dual-Stream) | **10.79 ms** (`741 b/s`) | — | — | 12.79 ms | 9.15 ms *(GPU norm)* | **`+18%` faster than PyTorch CUDA!** |
+
 Reproduce or check for regressions: `./scripts/bench_real.sh` · `./scripts/bench_real.sh --check` · remote/Kaggle import: `./scripts/bench_real.sh --print-jsonl > t4.jsonl` → `./scripts/bench_real.sh --import t4.jsonl`.
 
 Default `gcc -O2` and `rustc -O` target baseline `x86_64` (SSE2), whereas STRATA emits runtime-dispatched **AVX2** for SoA queries. Both tables therefore include **`gcc -O3 -march=native`** and **`rustc -C opt-level=3 -C target-cpu=native`** for symmetric AVX2 comparison.
