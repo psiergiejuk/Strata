@@ -13,6 +13,7 @@ import std.math
 import std.atomic
 import std.time
 import std.cuda
+import std.vulkan
 import std.tensor_gpu
 
 const PREP_IDENTITY   = 0
@@ -683,6 +684,14 @@ fn stream_matmul_batches(out_ptrs: i64, x_ptrs: i64, n_batches: i64, x_kind: i64
     own_pool = 0
     if prefetch_workers() == 0 { _z = prefetch_init(auto_workers()); own_pool = 1 }
 
+    # Kick off lookahead prefetch for first wave on persistent CPU workers BEFORE uploading W
+    init_pf = 2
+    if cuda.available() == 0 { init_pf = 4 }
+    if init_pf > n_batches { init_pf = n_batches }
+    for ib in 0..init_pf {
+        _z = prefetch_submit(__mem_ld64(x_ptrs + ib * 8), m, k, 1, x_kind, p0, p1)
+    }
+
     # Prepare & pin resident W in VRAM (0 PCIe transfer across all batches!)
     pw = w_ptr
     pw_cached = 0
@@ -697,10 +706,6 @@ fn stream_matmul_batches(out_ptrs: i64, x_ptrs: i64, n_batches: i64, x_kind: i64
     gW = tensor_gpu.rcache_get(td)
     if gW == 0 { if pw_cached == 1 { _z = prep_unpin(pw) }; if own_pool == 1 { _z = prefetch_shutdown() }; return 0 }
     _z = tensor_gpu.rcache_pin(gW)
-
-    # Kick off lookahead prefetch for first 2 batches on persistent CPU workers
-    _z = prefetch_submit(__mem_ld64(x_ptrs), m, k, 1, x_kind, p0, p1)
-    if n_batches > 1 { _z = prefetch_submit(__mem_ld64(x_ptrs + 8), m, k, 1, x_kind, p0, p1) }
 
     pr = _prp()
     if cuda.available() == 1 {
@@ -767,7 +772,8 @@ fn stream_matmul_batches(out_ptrs: i64, x_ptrs: i64, n_batches: i64, x_kind: i64
                 if s == 3 { gXc = gX3; gYc = gY3 }
                 _z = _dispatch_ep_into(gYc, gXc, gW, ep)
             }
-            # Queue next wave on persistent CPU workers BEFORE waiting on GPU!
+            # Submit GPU wave asynchronously FIRST so GPU starts immediately while CPU queues next wave!
+            _z = vulkan.batch_submit_async()
             nxt = b + chunk
             nlim = nxt + 4
             if nlim > n_batches { nlim = n_batches }

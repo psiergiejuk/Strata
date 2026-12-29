@@ -277,7 +277,7 @@ Zero-libc networking with a **32-slot lock-free `atomic.cas` scratch pool** for 
 
 ### `std.vulkan` (`1,549` L) — Opt-In Vulkan Compute Runtime (`--vulkan`)
 
-### `std.sho` (`845` L) — STRATA Hardware Orchestrator (CPU Prep Cache + Worker Pool + FP16 TC + Dual-Stream + Profiler)
+### `std.sho` (`851` L) — STRATA Hardware Orchestrator (CPU Prep Cache + Worker Pool + FP16 TC + Dual-Stream + Profiler)
 - **Prep kinds:** `PREP_IDENTITY` (64B-aligned pinned copy), `PREP_NORMALIZE` (z-score), `PREP_SCALE_BIAS` (`x*p0+p1`), `PREP_TRANSPOSE` (16×16 L1-blocked), `PREP_PACK_FP16` (IEEE-754 f32→f16 bit-packing)
 - **Cache & safety:** `prep_set_budget`, `prep_get`, `prep_pin`, `prep_unpin`, `prep_is_cuda_pinned`, `prep_invalidate`, `prep_clear`, `prep_reset_stats`
 - **Persistent Worker Pool & Prefetch:** `auto_workers`, `prefetch_init`, `prefetch_submit`, `prefetch_wait_all`, `prefetch_shutdown`, `prefetch_submitted`, `prefetch_hits`, `prefetch_workers`
