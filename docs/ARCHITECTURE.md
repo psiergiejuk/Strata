@@ -96,7 +96,7 @@ test "threshold and SIMD count" {
 | --- | ---: | --- |
 | `00_state.core` | 668 | Global buffers (`src` 1M, `code` 1M, `rodata` 128K, `rwdata` 16K, `elf` 2M, `g_icon_buf` 512K), symbol/AST tables |
 | `05_limits.core` | 33 | Hard internal limits (`fns`, `tok`, …) with a check before every write — overflow used to corrupt neighbouring tables silently (`v0.9.14`) |
-| `10_emit_helpers.core` | 1,251 | x86-64 byte/reloc/jump/ELF emission helpers, dual-entry register calls, Windows `GetCommandLineA` argv / `WriteFile` / `ExitProcess` & file I/O stubs, `E9003` rejection of syscall builtins without a PE32+ lowering |
+| `10_emit_helpers.core` | 1,272 | x86-64 byte/reloc/jump/ELF emission helpers, dual-entry register calls, Granlund-Montgomery `/const` & `%const` magic div/mod, Windows `GetCommandLineA` argv / `WriteFile` / `ExitProcess` & file I/O stubs, `E9003` rejection of syscall builtins without a PE32+ lowering |
 | `20_lexer.core` | 591 | Tokenizer (comments, hex/char/0-ULP `f64`/strings, operators) |
 | `26_ext_imports.core` | 201 | Dynamic PE32+ `extern "<DLL>" fn` parser, import table layout, and Win64 ABI call lowering |
 | `30_symbols_expr.core` | 3,458 | Symbol tables, expression codegen, `Result`/`Option`, slices, `fmt`, Core 8 tag/`@rate` bookkeeping |
@@ -105,8 +105,8 @@ test "threshold and SIMD count" {
 | `34_rodata_write.core` | 245 | `.rodata` write diagnostic (`E8030`): a literal/`const [..]`/`buf` passed to a writing `[]u8` parameter is rejected at the call site |
 | `35_simd_kernels.core` | 1,532 | 3-tier SIMD microkernels (AVX-512 / AVX2+FMA / SSE2 byte-scan / scalar) |
 | `36_fnptr.core` | 406 | Function pointers (`v0.9.107`, issue #8 step 2): parsing `fn(...) -> T`, `lea rax,[rip+disp32]` with `fnaddr_relocs` patched together with `call_relocs`, indirect call, null-pointer panic, `E2053` arity/shape checks |
-| `36_loop_opt.core` | 1,558 | Intra-function loop & addressing optimizations (`.bss` column folding, SIB addressing, `cmp`+`jcc` fusion, hot locals in `r12..r15`) |
-| `37_inline_tco.core` | 1,547 | Leaf/block inlining, direct TCO, 3-op/scaled-LEA peephole, AVX2 loop auto-vectorizer, and safe global-`var` LICM |
+| `36_loop_opt.core` | 1,547 | Intra-function loop & addressing optimizations (`.bss` column folding, SIB addressing, `cmp`+`jcc` fusion, hot locals in `r12..r15`) |
+| `37_inline_tco.core` | 1,549 | Leaf/block inlining, direct TCO, 3-op/scaled-LEA peephole, AVX2 loop auto-vectorizer, and safe global-`var` LICM |
 | `39_parse_guards.core` | 80 | First-contact parse guards: `E1006` (unknown annotation is rejected instead of swallowed) and `E2035` (`fn main` declared but never called is now an error, was `W1001`) |
 | `40_stmt_fn.core` | 3,820 | Statements, control flow, `match`, `scope`/`defer`, `fn`/UFCS, tests, contracts — the dispatch only, the per-kind parsers live in `41_stmt_parts.core` |
 | `41_stmt_parts.core` | 1,415 | One parser per statement kind, split out of `parse_stmt()` in v0.9.102: attributes, declarations, control flow, `return`, I/O, `__sys_*`/`__atomic_*`, `buf`/table/UFCS stores, calls, compound, and the assignment RHS dispatchers (`assign_*_rhs`) |

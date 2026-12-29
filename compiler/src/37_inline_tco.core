@@ -1118,35 +1118,37 @@ fn try_peep_add_lea(p: i64, rB: i64) -> i64 {
 
 # Fuzja `mov rax, rA; push rax; mov rax, rB; shl rax, k` (+) -> `lea rax, [rA + rB*(1<<k)]` (k=1..3)
 fn try_peep_add_lea_scaled(p: i64, op: i64) -> i64 {
-    if op != 7 or g_bounds_chk == 1 or p < 3 or g_last_lreg_pos != p or g_code_len != p + 8 or code[p] != 0x50 { return 0 }
-    if code[p + 4] != 0x48 or code[p + 5] != 0xC1 or code[p + 6] != 0xE0 { return 0 }
-    sh = code[p + 7]
-    if sh < 1 or sh > 3 { return 0 }
+    if op != 7 or g_bounds_chk == 1 { return 0 }
+    # General stack-idx LEA fusion: push rax; mov [rbp-d], rax; shl $k, rax -> mov [rbp-d], rcx; lea [rax + rcx*2^k], rax
+    ps = g_push_pos
+    if ps >= 0 and g_code_len == ps + 12 and code[ps] == 0x50 and code[ps + 1] == 0x48 and code[ps + 2] == 0x8B and code[ps + 3] == 0x85 and code[ps + 8] == 0x48 and code[ps + 9] == 0xC1 and code[ps + 10] == 0xE0 {
+        sk = code[ps + 11]
+        if sk >= 1 and sk <= 3 {
+            d0 = code[ps + 4]; d1 = code[ps + 5]; d2 = code[ps + 6]; d3 = code[ps + 7]
+            code[ps] = 0x48; code[ps + 1] = 0x8B; code[ps + 2] = 0x8D; code[ps + 3] = d0; code[ps + 4] = d1; code[ps + 5] = d2; code[ps + 6] = d3
+            code[ps + 7] = 0x48; code[ps + 8] = 0x8D; code[ps + 9] = 0x04; code[ps + 10] = (sk << 6) | 8
+            g_code_len = ps + 11; g_last_lreg_pos = -1; g_last_sreg_pos = -1; g_push_pos = -1; return 1
+        }
+    }
+    if p < 3 or g_last_lreg_pos != p or g_code_len != p + 8 or code[p] != 0x50 or code[p + 4] != 0x48 or code[p + 5] != 0xC1 or code[p + 6] != 0xE0 { return 0 }
+    sh = code[p + 7]; if sh < 1 or sh > 3 { return 0 }
     rB = 0
     if code[p + 1] == 0x48 and code[p + 2] == 0x89 {
-        if code[p + 3] == 0xD8 { rB = 3 }
-        else if code[p + 3] == 0xF0 { rB = 6 }
-        else if code[p + 3] == 0xF8 { rB = 7 }
+        if code[p + 3] == 0xD8 { rB = 3 } else if code[p + 3] == 0xF0 { rB = 6 } else if code[p + 3] == 0xF8 { rB = 7 }
     } else if code[p + 1] == 0x4C and code[p + 2] == 0x89 {
         mr = code[p + 3]
-        if mr == 0xC0 { rB = 8 }
-        else if mr == 0xE0 or mr == 0xE8 or mr == 0xF0 or mr == 0xF8 { rB = 12 + ((mr - 0xE0) >> 3) }
+        if mr == 0xC0 { rB = 8 } else if mr == 0xE0 or mr == 0xE8 or mr == 0xF0 or mr == 0xF8 { rB = 12 + ((mr - 0xE0) >> 3) }
     }
-    if is_prom_reg(rB) == 0 { return 0 }
     rA = g_last_lreg_id
-    if is_prom_reg(rA) == 0 { return 0 }
-    exp_rex = 0x48
-    if rA >= 8 { exp_rex = 0x4C }
+    if is_prom_reg(rB) == 0 or is_prom_reg(rA) == 0 { return 0 }
+    exp_rex = 0x48; if rA >= 8 { exp_rex = 0x4C }
     if code[p - 3] != exp_rex or code[p - 2] != 0x89 or code[p - 1] != (0xC0 | ((rA & 7) << 3)) { return 0 }
     g_code_len = p - 3
-    rex = 0x48
-    if rB >= 8 { rex = rex | 2 }
-    if rA >= 8 { rex = rex | 1 }
+    rex = 0x48; if rB >= 8 { rex = rex | 2 }; if rA >= 8 { rex = rex | 1 }
     emit_u8(rex); emit_u8(0x8D)
     sib = (sh << 6) | ((rB & 7) << 3) | (rA & 7)
     if (rA & 7) == 5 { emit_u8(0x44); emit_u8(sib); emit_u8(0) } else { emit_u8(0x04); emit_u8(sib) }
-    g_last_lreg_pos = -1; g_last_sreg_pos = -1; g_push_pos = -1
-    return 1
+    g_last_lreg_pos = -1; g_last_sreg_pos = -1; g_push_pos = -1; return 1
 }
 
 fn emit_cmp_tbl_cell_reg(tid_c: i64, coff_c: i64, rI_c: i64, rR_c: i64) {

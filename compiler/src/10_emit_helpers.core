@@ -1249,3 +1249,24 @@ fn emit_frame_prologue(frame: i64) -> i64 {
     emit_stack_guard()
     return p
 }
+
+# Granlund-Montgomery exact signed 64-bit /const and %const (3 <= d <= 1073741824, non-pow2; 0 idiv!)
+fn emit_divmod_const_magic(d: i64, is_mod: i64) {
+    sh = 0
+    t = d
+    loop t > 1 { t = t >> 1; sh += 1 }
+    rem = 1 << sh
+    q = 0
+    bi = 0
+    loop bi < 64 {
+        rem = rem << 1
+        q = q << 1
+        if rem >= d { rem -= d; q = q | 1 }
+        bi += 1
+    }
+    if rem != 0 { q += 1 }
+    emit_hex("48B9"); emit_u64(q)
+    emit_hex("4989C348F7E94C01DA48C1FA"); emit_u8(sh)
+    emit_hex("4C89D848C1F83F4829C2")
+    if is_mod == 0 { emit_hex("4889D0") } else { emit_hex("4869D2"); emit_u32(d); emit_hex("4C89D84829D0") }
+}
