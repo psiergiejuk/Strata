@@ -658,29 +658,36 @@ fn try_peep_setcc_jcc(want_true: i64) -> i64 {
     return -1
 }
 
-# Peephole: `push rax; mov rax, prom_reg; add/sub rax, imm8` (+) -> `add rax, prom_reg; add/sub rax, imm8`
+# Peephole: `push rax; (mov rax, prom_reg | movzx eax, [sib]); add/sub rax, imm8` (+) -> 0 push/pop!
 fn try_peep_add_reg_imm8(p: i64, op: i64) -> i64 {
-    if op != 7 or g_code_len != p + 8 or code[p] != 0x50 { return 0 }
-    if code[p + 4] != 0x48 or code[p + 5] != 0x83 { return 0 }
+    if op != 7 or code[p] != 0x50 { return 0 }
+    if g_code_len >= p + 9 and code[g_code_len - 4] == 0x48 and code[g_code_len - 3] == 0x83 and (code[g_code_len - 2] == 0xC0 or code[g_code_len - 2] == 0xE8) {
+        b6 = code[g_code_len - 2]; imm8 = code[g_code_len - 1]
+        if g_code_len == p + 9 and code[p + 1] == 0x0F and code[p + 2] == 0xB6 and code[p + 3] == 0x04 {
+            sib = code[p + 4]; g_code_len = p
+            emit_u8(0x0F); emit_u8(0xB6); emit_u8(0x0C); emit_u8(sib); emit_hex("4801C8"); emit_u8(0x48); emit_u8(0x83); emit_u8(b6); emit_u8(imm8)
+            g_push_pos = -1; return 1
+        }
+        if g_code_len == p + 10 and code[p + 1] >= 0x41 and code[p + 1] <= 0x43 and code[p + 2] == 0x0F and code[p + 3] == 0xB6 and code[p + 4] == 0x04 {
+            rx = code[p + 1]; sib = code[p + 5]; g_code_len = p
+            emit_u8(rx); emit_u8(0x0F); emit_u8(0xB6); emit_u8(0x0C); emit_u8(sib); emit_hex("4801C8"); emit_u8(0x48); emit_u8(0x83); emit_u8(b6); emit_u8(imm8)
+            g_push_pos = -1; return 1
+        }
+    }
+    if g_code_len != p + 8 or code[p + 4] != 0x48 or code[p + 5] != 0x83 { return 0 }
     b6 = code[p + 6]
     if b6 != 0xC0 and b6 != 0xE8 { return 0 }
     rg = 0
     if code[p + 1] == 0x48 and code[p + 2] == 0x89 {
-        if code[p + 3] == 0xD8 { rg = 3 }
-        else if code[p + 3] == 0xF0 { rg = 6 }
-        else if code[p + 3] == 0xF8 { rg = 7 }
+        if code[p + 3] == 0xD8 { rg = 3 } else if code[p + 3] == 0xF0 { rg = 6 } else if code[p + 3] == 0xF8 { rg = 7 }
     } else if code[p + 1] == 0x4C and code[p + 2] == 0x89 {
         mr = code[p + 3]
-        if mr == 0xC0 { rg = 8 }
-        else if mr == 0xE0 or mr == 0xE8 or mr == 0xF0 or mr == 0xF8 { rg = 12 + ((mr - 0xE0) >> 3) }
+        if mr == 0xC0 { rg = 8 } else if mr == 0xE0 or mr == 0xE8 or mr == 0xF0 or mr == 0xF8 { rg = 12 + ((mr - 0xE0) >> 3) }
     }
     if is_prom_reg(rg) == 0 { return 0 }
-    imm8 = code[p + 7]
-    g_code_len = p
-    emit_alu_rax_reg(7, rg)
-    emit_u8(0x48); emit_u8(0x83); emit_u8(b6); emit_u8(imm8)
-    g_push_pos = -1
-    return 1
+    imm8 = code[p + 7]; g_code_len = p
+    emit_alu_rax_reg(7, rg); emit_u8(0x48); emit_u8(0x83); emit_u8(b6); emit_u8(imm8)
+    g_push_pos = -1; return 1
 }
 
 # Peephole: `push rax; mov rax, (prom_reg | [rbp+disp32]); sar/shr/shl rax, imm8` (^) -> `mov rcx, ...; shift rcx, imm8; xor rax, rcx`
