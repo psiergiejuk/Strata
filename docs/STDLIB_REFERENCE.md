@@ -268,7 +268,7 @@ Zero-libc networking with a **32-slot lock-free `atomic.cas` scratch pool** for 
 - **`f32` (`TensorF32`), `bf16` & `fp16`:** `is_f32`, `zeros_f32_2d`, `empty_f32_2d`, `full_f32_2d`, `zeros_f32_4d`, `empty_f32_4d`, `from_f64_to_f32`, `to_f64`, `get_f32`, `set_f32`, `get2_f32`, `set2_f32`, `get4_f32`, `set4_f32`, `set_requires_grad_f32`, `get_grad_f32`, `get_grad2_f32`, `transpose_copy_f32_raw`, `transpose_f32_2d`, `dot_f32`, `gemm_f32_raw`, `matmul_f32_into`, `matmul_f32`, `add_f32`, `sub_f32`, `mul_f32`, `relu_f32`, `exp_f32`, `scale_f32`, `add_bias_f32`, `linear_relu_f32`, `softmax_ce_loss_f32`, `sgd_step_f32`, `is_bf16`, `is_fp16`, `elem_bytes`, `storage_bytes`, `to_bf16`, `bf16_to_f32`, `to_fp16`, `fp16_to_f32`.
 - **NN layers & checkpoints (`.stw` w/ FNV-1a):** `save_checkpoint`, `load_checkpoint`, `save_tensor`, `load_tensor`, `conv2d_f32`, `layernorm_f32`, `dropout_f32`, `softmax_f32`, `softmax_causal_f32`, `gelu_f32`, `linear_f32`, `multi_head_attention_f32`, `transformer_block_f32`.
 
-### `std.spirv` (`1,544` L) — Pure-STRATA SPIR-V 1.3 Compute & Graphics Shader Emitter
+### `std.spirv` (`1,549` L) — Pure-STRATA SPIR-V 1.3 Compute & Graphics Shader Emitter
 - Ops: `SPV_OP_ADD` (`0`), `SPV_OP_SUB` (`1`), `SPV_OP_MUL` (`2`), `SPV_OP_DIV` (`3`), `SPV_OP_RELU` (`4`), `SPV_OP_SCALE` (`5`), `SPV_OP_GELU` (`6`).
 - Compute emitters: `emit_ewise_f32(dst_ptr: i64, op: i64) -> i64`, `emit_matmul_f32(dst_ptr: i64) -> i64`.
 - Single-quad UI SDF emitters: `emit_ui_vert(dst_ptr: i64) -> i64` (`752 B`), `emit_ui_sdf_frag(dst_ptr: i64) -> i64` (`2,064 B`, push `32 B`).
@@ -277,7 +277,7 @@ Zero-libc networking with a **32-slot lock-free `atomic.cas` scratch pool** for 
 
 ### `std.vulkan` (`1,549` L) — Opt-In Vulkan Compute Runtime (`--vulkan`)
 
-### `std.sho` (`795` L) — STRATA Hardware Orchestrator (CPU Prep Cache + Worker Pool + FP16 TC + Dual-Stream + Profiler)
+### `std.sho` (`845` L) — STRATA Hardware Orchestrator (CPU Prep Cache + Worker Pool + FP16 TC + Dual-Stream + Profiler)
 - **Prep kinds:** `PREP_IDENTITY` (64B-aligned pinned copy), `PREP_NORMALIZE` (z-score), `PREP_SCALE_BIAS` (`x*p0+p1`), `PREP_TRANSPOSE` (16×16 L1-blocked), `PREP_PACK_FP16` (IEEE-754 f32→f16 bit-packing)
 - **Cache & safety:** `prep_set_budget`, `prep_get`, `prep_pin`, `prep_unpin`, `prep_is_cuda_pinned`, `prep_invalidate`, `prep_clear`, `prep_reset_stats`
 - **Persistent Worker Pool & Prefetch:** `auto_workers`, `prefetch_init`, `prefetch_submit`, `prefetch_wait_all`, `prefetch_shutdown`, `prefetch_submitted`, `prefetch_hits`, `prefetch_workers`

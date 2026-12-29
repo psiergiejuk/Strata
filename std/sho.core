@@ -150,6 +150,16 @@ fn _run_prep(dst: i64, src: i64, rows: i64, cols: i64, kind: i64, p0: f64, p1: f
         # Two-pass z-score normalization: (x - mean) / sqrt(var + eps), eps = p0 (default 1e-5)
         eps = p0
         if eps <= 0.0 { eps = 0.00001 }
+        if __cpu_has_avx512() != 0 or __cpu_has_avx2_fma() != 0 {
+            buf ln_job[64]
+            jp = ln_job.ptr
+            _z = __mem_st64(jp + 0, dst); _z = __mem_st64(jp + 8, src)
+            _z = __mem_st64(jp + 16, 0); _z = __mem_st64(jp + 24, 0)
+            _z = __mem_st64(jp + 32, 1); _z = __mem_st64(jp + 40, n)
+            _z = __mem_st64(jp + 48, f64_bits(eps))
+            if __cpu_has_avx512() != 0 { return __f32_layernorm(jp) }
+            return __f32_layernorm_avx2(jp)
+        }
         sum = 0.0
         for i in 0..n { sum = sum + f64_from_bits(__f32_get_at(src, i)) }
         inv_n = 1.0 / (n * 1.0)
@@ -191,6 +201,7 @@ fn _run_prep(dst: i64, src: i64, rows: i64, cols: i64, kind: i64, p0: f64, p1: f
     }
     if kind == PREP_PACK_FP16 {
         # Pack pairs of f32 -> u32 (2 x fp16) into pinned buffer ready for Tensor Cores
+        if __cpu_has_avx512() != 0 { return __f32_to_fp16(dst, src, n) }
         pairs = n / 2
         for i in 0..pairs {
             b0 = __mem_ld32(src + i * 8) & 0xFFFFFFFF
@@ -673,13 +684,18 @@ fn stream_matmul_batches(out_ptrs: i64, x_ptrs: i64, n_batches: i64, x_kind: i64
     if prefetch_workers() == 0 { _z = prefetch_init(auto_workers()); own_pool = 1 }
 
     # Prepare & pin resident W in VRAM (0 PCIe transfer across all batches!)
-    pw = prep_get(w_ptr, k, n, w_ver, w_kind, p0, p1)
-    if pw == 0 { if own_pool == 1 { _z = prefetch_shutdown() }; return 0 }
-    _z = prep_pin(pw)
+    pw = w_ptr
+    pw_cached = 0
+    if w_kind != PREP_IDENTITY or cuda.available() == 1 {
+        pw = prep_get(w_ptr, k, n, w_ver, w_kind, p0, p1)
+        if pw == 0 { if own_pool == 1 { _z = prefetch_shutdown() }; return 0 }
+        _z = prep_pin(pw)
+        pw_cached = 1
+    }
     td = _tdp()
     _z = __mem_st64(td + 8, 2); _z = __mem_st64(td + 16, k * n); _z = __mem_st64(td + 24, pw); _z = __mem_st64(td + 48, k); _z = __mem_st64(td + 56, n)
     gW = tensor_gpu.rcache_get(td)
-    if gW == 0 { _z = prep_unpin(pw); if own_pool == 1 { _z = prefetch_shutdown() }; return 0 }
+    if gW == 0 { if pw_cached == 1 { _z = prep_unpin(pw) }; if own_pool == 1 { _z = prefetch_shutdown() }; return 0 }
     _z = tensor_gpu.rcache_pin(gW)
 
     # Kick off lookahead prefetch for first 2 batches on persistent CPU workers
@@ -722,28 +738,62 @@ fn stream_matmul_batches(out_ptrs: i64, x_ptrs: i64, n_batches: i64, x_kind: i64
         _z = tensor_gpu.release(gY1); _z = tensor_gpu.release(gY0)
         _z = tensor_gpu.release(gX1); _z = tensor_gpu.release(gX0)
     } else {
-        # Vulkan 2-stage pipeline: persistent CPU workers prepare b+2 while GPU computes b
-        gX = tensor_gpu.empty(m, k); gY = tensor_gpu.empty(m, n)
-        for b in 0..n_batches {
-            if b + 2 < n_batches {
-                _z = prefetch_submit(__mem_ld64(x_ptrs + (b + 2) * 8), m, k, 1, x_kind, p0, p1)
+        # Vulkan 4-slot batched wave pipeline:
+        #   1) Upload all wave inputs FIRST (while lazy cmdbuf is empty -> 0 premature flushes)
+        #   2) Record all wave GEMMs into a SINGLE vkQueueSubmit (lazy_flush=1)
+        #   3) Queue next wave on persistent AVX2 CPU workers BEFORE gpu sync
+        gX0 = tensor_gpu.empty(m, k); gX1 = tensor_gpu.empty(m, k); gX2 = tensor_gpu.empty(m, k); gX3 = tensor_gpu.empty(m, k)
+        gY0 = tensor_gpu.empty(m, n); gY1 = tensor_gpu.empty(m, n); gY2 = tensor_gpu.empty(m, n); gY3 = tensor_gpu.empty(m, n)
+        prev_lazy = tensor_gpu.lazy_flush()
+        _z = tensor_gpu.set_lazy_flush(1)
+        b = 0
+        loop b < n_batches {
+            chunk = n_batches - b
+            if chunk > 4 { chunk = 4 }
+            for s in 0..chunk {
+                tc0 = time.monotonic_ns()
+                px = prep_get(__mem_ld64(x_ptrs + (b + s) * 8), m, k, 1, x_kind, p0, p1)
+                _z = __mem_st64(pr, __mem_ld64(pr) + (time.monotonic_ns() - tc0))
+                gXc = gX0
+                if s == 1 { gXc = gX1 }
+                if s == 2 { gXc = gX2 }
+                if s == 3 { gXc = gX3 }
+                _z = tensor_gpu.upload_ptr_into(gXc, px, 0)
             }
-            tc0 = time.monotonic_ns()
-            px = prep_get(__mem_ld64(x_ptrs + b * 8), m, k, 1, x_kind, p0, p1)
-            _z = __mem_st64(pr, __mem_ld64(pr) + (time.monotonic_ns() - tc0))
+            for s in 0..chunk {
+                gXc = gX0; gYc = gY0
+                if s == 1 { gXc = gX1; gYc = gY1 }
+                if s == 2 { gXc = gX2; gYc = gY2 }
+                if s == 3 { gXc = gX3; gYc = gY3 }
+                _z = _dispatch_ep_into(gYc, gXc, gW, ep)
+            }
+            # Queue next wave on persistent CPU workers BEFORE waiting on GPU!
+            nxt = b + chunk
+            nlim = nxt + 4
+            if nlim > n_batches { nlim = n_batches }
+            for nb in nxt..nlim {
+                _z = prefetch_submit(__mem_ld64(x_ptrs + nb * 8), m, k, 1, x_kind, p0, p1)
+            }
             tg0 = time.monotonic_ns()
-            _z = tensor_gpu.upload_ptr_into(gX, px, 0)
-            _z = _dispatch_ep_into(gY, gX, gW, ep)
             _z = tensor_gpu.sync()
-            _z = tensor_gpu.to_ptr(__mem_ld64(out_ptrs + b * 8), gY)
+            for s in 0..chunk {
+                gYc = gY0
+                if s == 1 { gYc = gY1 }
+                if s == 2 { gYc = gY2 }
+                if s == 3 { gYc = gY3 }
+                _z = tensor_gpu.to_ptr(__mem_ld64(out_ptrs + (b + s) * 8), gYc)
+            }
             _z = __mem_st64(pr + 8, __mem_ld64(pr + 8) + (time.monotonic_ns() - tg0))
+            b = b + chunk
         }
-        _z = tensor_gpu.release(gY); _z = tensor_gpu.release(gX)
+        _z = tensor_gpu.set_lazy_flush(prev_lazy)
+        _z = tensor_gpu.release(gY3); _z = tensor_gpu.release(gY2); _z = tensor_gpu.release(gY1); _z = tensor_gpu.release(gY0)
+        _z = tensor_gpu.release(gX3); _z = tensor_gpu.release(gX2); _z = tensor_gpu.release(gX1); _z = tensor_gpu.release(gX0)
     }
 
     _z = __mem_st64(pr + 48, __mem_ld64(pr + 48) + n_batches)
     _z = tensor_gpu.rcache_unpin(gW)
-    _z = prep_unpin(pw)
+    if pw_cached == 1 { _z = prep_unpin(pw) }
     if own_pool == 1 { _z = prefetch_shutdown() }
     return 1
 }
