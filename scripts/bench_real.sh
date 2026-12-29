@@ -6,7 +6,7 @@
 #   ./scripts/bench_real.sh                    # run all 8 & append to benchmark_log.jsonl
 #   ./scripts/bench_real.sh --print-jsonl      # run all 8 & print JSONL to stdout (for copy-paste from Kaggle/remote)
 #   ./scripts/bench_real.sh --import [file]    # import pasted JSONL or REAL_BENCH lines into benchmark_log.jsonl
-#   ./scripts/bench_real.sh --check            # verify against last baseline in benchmark_log.jsonl
+#   ./scripts/bench_real.sh --check [--strict] # verify against last baseline (--strict fails on NEW/missing baseline)
 #   ./scripts/bench_real.sh --gpu cuda|vulkan|none --max-regress 20 --host "Tesla T4" --commit abc1234
 # =============================================================================
 set -eu
@@ -17,6 +17,7 @@ STRATA="$ROOT/strata"
 MODE="record"
 GPU_MODE="auto"
 MAX_REGRESS=20
+STRICT=0
 PRINT_JSONL=0
 IMPORT_FILE=""
 HOST_OVERRIDE=""
@@ -25,6 +26,7 @@ COMMIT_OVERRIDE=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --check) MODE="check" ;;
+        --strict) STRICT=1 ;;
         --print-jsonl) PRINT_JSONL=1 ;;
         --import)
             MODE="import"
@@ -36,7 +38,7 @@ while [ $# -gt 0 ]; do
         --max-regress) MAX_REGRESS="$2"; shift ;;
         --host) HOST_OVERRIDE="$2"; shift ;;
         --commit) COMMIT_OVERRIDE="$2"; shift ;;
-        *) echo "usage: $0 [--check|--print-jsonl|--import [file]] [--gpu auto|cuda|vulkan|none] [--max-regress PCT] [--host NAME] [--commit SHA]" >&2; exit 2 ;;
+        *) echo "usage: $0 [--check] [--strict] [--print-jsonl|--import [file]] [--gpu auto|cuda|vulkan|none] [--max-regress PCT] [--host NAME] [--commit SHA]" >&2; exit 2 ;;
     esac
     shift
 done
@@ -114,9 +116,12 @@ TMP_BIN="$ROOT/build/real_bench_bin"
 mkdir -p "$TMP_BIN"
 
 FAILS=0
+CHECKED=0
+NEW_COUNT=0
+SW_GPU=0
 printf "\n=== STRATA Real-World Benchmark Suite (commit=%s, host=%s, gpu=%s, mode=%s) ===\n" "$COMMIT" "$HOST_CPU" "${GPU_FLAG:-none}" "$MODE"
-printf "%-25s %-8s %10s %10s %14s %12s %s\n" "Benchmark" "Backend" "Median" "p95" "Throughput" "Checksum" "Status"
-printf "%-25s %-8s %10s %10s %14s %12s %s\n" "-------------------------" "--------" "----------" "----------" "--------------" "------------" "------"
+printf "%-25s %-10s %10s %10s %14s %12s %s\n" "Benchmark" "Backend" "Median" "p95" "Throughput" "Checksum" "Status"
+printf "%-25s %-10s %10s %10s %14s %12s %s\n" "-------------------------" "----------" "----------" "----------" "--------------" "------------" "------"
 
 run_one() {
     bname="$1"
@@ -148,6 +153,10 @@ run_one() {
         return
     fi
 
+    if [ "$backend" = "vulkan-sw" ]; then
+        SW_GPU=1
+    fi
+
     med_ms="$(awk -v u="$med_us" 'BEGIN{printf "%.2f ms", u/1000.0}')"
     p95_ms="$(awk -v u="$p95_us" 'BEGIN{printf "%.2f ms", u/1000.0}')"
     status="OK"
@@ -158,6 +167,7 @@ run_one() {
             END { print last }
         ' "$LOG")"
         if [ -n "$base_line" ]; then
+            CHECKED=$((CHECKED + 1))
             base_med="$(printf '%s\n' "$base_line" | sed -n 's/.*"median_us":\([0-9]*\).*/\1/p')"
             base_chk="$(printf '%s\n' "$base_line" | sed -n 's/.*"checksum":"\([^"]*\)".*/\1/p')"
             if [ -n "$base_chk" ] && [ "$base_chk" != "$chk" ] && [ "$bname" != "gpu_mlp_train" ] && [ "$bname" != "gpu_deep_net_train" ]; then
@@ -174,11 +184,29 @@ run_one() {
                 fi
             fi
         else
+            NEW_COUNT=$((NEW_COUNT + 1))
             status="NEW"
+            # Even on a new host, cross-host exact-int CPU checksums must still match!
+            case "$bname" in
+                cpu_csv_etl|cpu_kv_engine|cpu_json_stream)
+                    any_line="$(awk -v bn="$bname" 'index($0, "\"bench\":\"" bn "\"") { last = $0 } END { print last }' "$LOG")"
+                    any_chk="$(printf '%s\n' "$any_line" | sed -n 's/.*"checksum":"\([^"]*\)".*/\1/p')"
+                    if [ -n "$any_chk" ] && [ "$any_chk" != "$chk" ]; then
+                        status="FAIL(chk)"
+                        FAILS=$((FAILS + 1))
+                    elif [ -n "$any_chk" ]; then
+                        status="NEW(chk=OK)"
+                    fi
+                    ;;
+            esac
+            if [ "$STRICT" -eq 1 ] && [ "$status" != "FAIL(chk)" ]; then
+                status="FAIL(no-base)"
+                FAILS=$((FAILS + 1))
+            fi
         fi
     fi
 
-    printf "%-25s %-8s %10s %10s %9s %-4s %12s %s\n" "$bname" "$backend" "$med_ms" "$p95_ms" "$metric" "$unit" "$chk" "$status"
+    printf "%-25s %-10s %10s %10s %9s %-4s %12s %s\n" "$bname" "$backend" "$med_ms" "$p95_ms" "$metric" "$unit" "$chk" "$status"
 
     if [ "$MODE" = "record" ]; then
         jline="$(printf '{"ts":"%s","commit":"%s","host":"%s","backend":"%s","bench":"%s","median_us":%s,"p95_us":%s,"metric":%s,"unit":"%s","checksum":"%s"}' \
@@ -199,6 +227,17 @@ if [ -n "$GPU_FLAG" ]; then
     for b in $GPU_BENCHES; do
         run_one "$b" "$GPU_FLAG"
     done
+fi
+
+if [ "$SW_GPU" -eq 1 ]; then
+    printf "\nNOTE: software Vulkan (lavapipe/llvmpipe) detected — GPU timings are CPU-emulated (backend=vulkan-sw).\n" >&2
+fi
+
+if [ "$MODE" = "check" ]; then
+    printf "\nBaseline check: matched %d, new %d (host='%s', max_regress=%d%%, strict=%d)\n" "$CHECKED" "$NEW_COUNT" "$HOST_CPU" "$MAX_REGRESS" "$STRICT"
+    if [ "$CHECKED" -eq 0 ]; then
+        printf "WARNING: 0 baselines matched host='%s' — no latency regression was checked (pass --strict to fail on missing baselines).\n" "$HOST_CPU" >&2
+    fi
 fi
 
 if [ "$MODE" = "record" ] && [ "$PRINT_JSONL" -eq 0 ]; then
