@@ -82,14 +82,14 @@ Measured on Linux `x86_64` (**Intel Core i5-8265U 4C/8T** + **Intel UHD Graphics
 | 4 | **`cpu_db_engine`** (`200K` OLTP+OLAP DB) | **7.22 ms** (`65.3M ops/s`) | 4.92 ms | 4.55 ms | — | — | **`52.5×` faster than SQLite 3 (`379.4 ms`)!** |
 | 5 | **`cpu_db_olap_join`** (`32K×300K` Hash Join + Top-32) | **2.51 ms** (`132.6M ops/s`) | 1.20 ms | 1.18 ms | — | — | **`42.0×` faster than SQLite 3 (`105.4 ms`)!** |
 | 6 | **`cpu_transformer_block`** (`S=128 D=256`) | **2.19 ms** (`58.4k tok/s`) | — | — | 2.86 ms | 5.05 ms | **`#1` — beats PyTorch oneDNN & `2.3×` vs TF!** |
-| 7 | **`gpu_transformer_prefill`** (`S=256 D=512`) | **0.57 ms** (`450k tok/s`) | — | — | 0.50–0.53 ms | 1.65 ms | **`2.9×` vs TensorFlow, `93%` cuBLAS!** |
-| 8 | **`gpu_llm_decode`** (`M=8 D=1024`) | **0.24 ms** (`32.8k tok/s`) | — | — | 0.15–0.16 ms | 0.72 ms | **`3.0×` vs TensorFlow**, 8-row Split-K PTX |
-| 9 | **`gpu_mlp_train`** (`37K` params, 100 steps) | **21.60 ms** (`4,629 steps/s`) | — | — | 184.69 ms | 54.57 ms | **`#1` — `8.5×` faster than PyTorch, `2.5×` vs TF!** |
-| 10 | **`gpu_sho_ingest`** (`8×512²` Dual-Stream) | **10.71 ms** (`746 b/s`) | — | — | 11.57 ms | 9.43 ms *(GPU norm)* | **Beats PyTorch CUDA!** |
-| 11 | **`gpu_deep_net_train`** (`2.13M` params, 20 steps) | **32.73 ms** (`610 steps/s`) | — | — | 25.39–28.44 ms | 22.87 ms | **`87%` PyTorch cuBLAS** (0 cuBLAS) |
-| 12 | **`gpu_large_net_train`** (`16.9M` params, 10 steps) | **143.25 ms** (`69 steps/s`) | — | — | 108.21 ms | 113.23 ms | `76–79%` cuBLAS (`matmul_nt_into`, ~260 GF) |
-| 13 | **`gpu_xlarge_net_train`** (`67.6M` params, 5 steps) | **189.35 ms** (`26 steps/s`) | — | — | 187.70 ms | 184.70 ms | **`99.1%` PyTorch cuBLAS / `97.5%` TF!** (~520 GF, 0 cuBLAS) |
-| 14 | **`gpu_flash_attention`** (`H=8 S=512 D=64` causal) | **0.82 ms** (`621k tok/s`) | — | — | 0.35 ms | 1.86 ms | **`2.27×` faster than TF GPU!** (PTX 7.0 SRAM FlashAttention-2) |
+| 7 | **`gpu_transformer_prefill`** (`S=256 D=512`) | **0.57–0.71 ms** (`449k tok/s`) | — | — | `0.55 / 0.49 ms` | 1.84 ms | **`2.6–3.2×` vs TensorFlow, `84%` PyTorch CUDAGraph!** |
+| 8 | **`gpu_llm_decode`** (`M=8 D=1024`) | **0.174 ms** (`46.0k tok/s`) | — | — | `0.15 / 0.14 ms` | 0.74 ms | **`4.25×` vs TensorFlow, `86%` cuBLAS!** (Split-K `sp=8` + CUDA Graph) |
+| 9 | **`gpu_mlp_train`** (`37K` params, 100 steps) | **21.16 ms** (`4,727 steps/s`) | — | — | 179.70 ms | 52.37 ms | **`#1` — `8.5×` faster than PyTorch, `2.47×` vs TF!** (CUDA Graph) |
+| 10 | **`gpu_sho_ingest`** (`8×512²` Dual-Stream) | **10.71 ms** (`746 b/s`) | — | — | 10.00–11.57 ms | 10.01 ms *(GPU norm)* | **Tied with PyTorch CUDA!** |
+| 11 | **`gpu_deep_net_train`** (`2.13M` params, 20 steps) | **31.87 ms** (`627 steps/s`) | — | — | 24.38 ms | 22.84 ms | **`77%` PyTorch cuBLAS** (0 cuBLAS) |
+| 12 | **`gpu_large_net_train`** (`16.9M` params, 10 steps) | **144.91 ms** (`69 steps/s`) | — | — | 110.54 ms | 110.55 ms | `76%` cuBLAS (`matmul_nt_into`, ~260 GF) |
+| 13 | **`gpu_xlarge_net_train`** (`67.6M` params, 5 steps) | **189.35–204.5 ms** (`25 steps/s`) | — | — | 191.55 ms | 164.18 ms | **`94–99%` PyTorch cuBLAS!** (~520 GF, 0 cuBLAS) |
+| 14 | **`gpu_flash_attention`** (`H=8 S=512 D=64` causal) | **0.633 ms** (`809k tok/s`) | — | — | 0.36 ms | 1.86 ms | **`2.94×` faster than TF GPU!** (2-Row/Warp PTX 7.0 FlashAttention-2) |
 
 Reproduce or check for regressions: `./scripts/bench_real.sh` · `./scripts/bench_real.sh --check [--strict]` · remote/Kaggle import: `./scripts/bench_real.sh --print-jsonl > t4.jsonl` → `./scripts/bench_real.sh --import t4.jsonl`.
 *(Default builds remain 100% static and `PT_INTERP`-free; pass `--cuda` for NVIDIA `libcuda.so.1` PTX JIT or `--vulkan` for `libvulkan.so.1` SPIR-V 1.3 compute dispatch — `std.tensor_gpu.init()` auto-selects CUDA → Vulkan → CPU. Additional prototype benchmarks: `Core 6/7` OOP & slab ARC/Perceus in [docs/CORE6_CORE7.md](docs/CORE6_CORE7.md), TPU/XLA StableHLO in [suite/tpu_bench/README.md](suite/tpu_bench/README.md).)*
