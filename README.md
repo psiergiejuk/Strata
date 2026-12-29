@@ -56,6 +56,25 @@ Benchmarks are split cleanly by layer so memory-model tradeoffs stay explicit:
 
 ### Part A — `STRATA Core 0–4` (Zero GC, Zero ARC; Native `0.9.100`)
 
+#### A0. Real-World End-to-End Benchmark Suite (`benchmarks/real/`, Logged History in `benchmark_log.jsonl`)
+
+8 realistic CPU & GPU workloads with deterministic checksums, append-only performance history ([benchmark_log.jsonl](benchmark_log.jsonl)), zero-Python runner & CI regression gate ([scripts/bench_real.sh](scripts/bench_real.sh), `--check`, `--import`), and head-to-head external harness ([benchmarks/real/compare_external.py](benchmarks/real/compare_external.py)).
+
+Measured on Linux `x86_64` (**Intel Core i5-8265U 4C/8T** + **Intel UHD Graphics 620** Vulkan; `gcc`, `rustc -O`, `go`, PyTorch, `llama.cpp`, TensorFlow; lower ms is better):
+
+| # | Workload | **STRATA** | Rust `-O` | C `-O2` | C `-O3` | Go | PyTorch | `llama.cpp` | TensorFlow | STRATA Result |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| 1 | **[cpu_csv_etl](benchmarks/real/cpu_csv_etl.core)** (`200K` CSV rows ETL) | **10.04 ms** | 10.22 ms | 10.75 ms | 7.64 ms | 10.55 ms | — | — | — | **Faster than Rust `-O`, Go & C `-O2`** (`513 MB/s`) |
+| 2 | **[cpu_kv_engine](benchmarks/real/cpu_kv_engine.core)** (`300K` KV ops, 64K table) | **8.26 ms** | 7.02 ms | 7.19 ms | 5.66 ms | 16.34 ms | — | — | — | **`~2×` faster than Go**, `85%` of Rust |
+| 3 | **[cpu_json_stream](benchmarks/real/cpu_json_stream.core)** (`50K` NDJSON stream) | **4.78 ms** | 5.28 ms | 5.48 ms | 6.04 ms | 10.28 ms | — | — | — | **`#1` — beats Rust, C `-O2`/`-O3` & Go** (`651 MB/s`) |
+| 4 | **[cpu_transformer_block](benchmarks/real/cpu_transformer_block.core)** (`S=128 D=256 H=8` 4T) | **3.62 ms** | — | — | — | — | 3.42 ms | — | 5.31 ms | **`+47%` vs TensorFlow**, `94%` of PyTorch oneDNN |
+| 5 | **[gpu_transformer_prefill](benchmarks/real/gpu_transformer_prefill.core)** (`S=256 D=512 FFN=2048`) | **7.99 ms** | — | — | — | — | 8.07 ms | 9.28 ms | 10.68 ms | **`#1` — beats PyTorch, `llama.cpp` & TF** |
+| 6 | **[gpu_llm_decode](benchmarks/real/gpu_llm_decode.core)** (`M=8 D=1024 FFN=2048`) | **1.06 ms** | — | — | — | — | 1.49 ms | 0.96 ms | 2.51 ms | **`+41%` vs PyTorch, `2.37×` vs TF** (`7,554 tok/s`) |
+| 7 | **[gpu_mlp_train](benchmarks/real/gpu_mlp_train.core)** (`100` SGD steps in VRAM) | **43.17 ms** | — | — | — | — | 55.65 ms | — | 79.12 ms | **`#1` — `+29%` vs PyTorch, `+83%` vs TF** |
+| 8 | **[gpu_sho_ingest](benchmarks/real/gpu_sho_ingest.core)** (`8×512²` CPU norm+GPU) | **19.14 ms** | — | — | — | — | 15.06 ms | 17.18 ms | 25.90 ms | **`+35%` vs TF** (`3.20×` speedup via `std.sho`) |
+
+Reproduce or check for regressions: `./scripts/bench_real.sh` · `./scripts/bench_real.sh --check` · remote/Kaggle import: `./scripts/bench_real.sh --print-jsonl > t4.jsonl` → `./scripts/bench_real.sh --import t4.jsonl`.
+
 Default `gcc -O2` and `rustc -O` target baseline `x86_64` (SSE2), whereas STRATA emits runtime-dispatched **AVX2** for SoA queries. Both tables therefore include **`gcc -O3 -march=native`** and **`rustc -C opt-level=3 -C target-cpu=native`** for symmetric AVX2 comparison.
 
 #### A1. STRATA Performance Suite (`suite/performance/`, Wave 1 — `Core 3–4`)
