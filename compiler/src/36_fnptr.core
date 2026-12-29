@@ -1,0 +1,406 @@
+//! Wskaźniki na funkcje (v0.9.107, audyt StrataSQL #8 krok 2).
+//!
+//! `var f: fn(i64, i64) -> i64 = add` — zmienna trzyma ADRES KODU funkcji w `.text`.
+//! To nie jest domknięcie: nie ma środowiska, nie ma sterty, nie ma rejestru kontekstu.
+//! ABI wywołania jest ten sam co przy wywołaniu bezpośrednim:
+//!   * argumenty w GPR-ach (rdi, rsi, rdx, rcx, r8, r9) / na stosie od 7. argumentu,
+//!   * fat return (`[]u8`, `Option<T>`, `Result<T, E>`) w (rax, rdx),
+//!   * zwrot struktury przez ukryty wskaźnik sret pushowany ostatni (callee czyta `[rbp+16]`).
+//! Różnica jest wyłącznie w instrukcji wywołania: `call rel32` -> `mov rax,[rbp-slot]; call rax`.
+//!
+//! Trzy rzeczy, które muszą tu być, żeby funkcja nie była "prawie poprawna":
+//!   1. adres funkcji liczymy przez `lea rax,[rip+disp32]` z `disp` łatanym RAZEM z `call_relocs`
+//!      (dlatego `fnaddr_relocs`, a nie zapis adresu w miejscu emisji — ciała funkcji nie są
+//!      jeszcze złożone w chwili, gdy piszemy `f = add`),
+//!   2. adresowanie funkcji rozwiązuje nazwę przez `find_fn_idx_exact`, więc `fns.used` i
+//!      `mods.used` są ustawione — inaczej tree-shaking wyciąłby funkcję, której tylko bierzemy
+//!      adres (funkcja osiągalna wyłącznie przez wskaźnik nie jest osiągalna z `main`),
+//!   3. arność jest sprawdzana względem zadeklarowanego typu (E2053), bo przez wskaźnik nie ma
+//!      już `fns.f_count` — bez tego `f(1, 2, 3)` czytałoby śmieci z ramki jako 4. argument.
+//!
+//! Świadome ograniczenie (udokumentowane, nie naprawiane): `@no_recurse` jest dowodzone
+//! statycznym grafem wywołań `call rel32`, więc wywołanie pośrednie jest dla niego niewidoczne
+//! (patrz docs/COMPATIBILITY.md §10).
+
+# Czy w `g_tok_i` stoi `var NAME : fn (`?
+fn is_fnptr_decl(k: i64) -> i64 {
+    if tok.kind[k] != 1 { return 0 }
+    if tok_is(tok.start[k], tok.length[k], "var") != 1 { return 0 }
+    if tok.kind[k + 1] != 1 or tok.kind[k + 2] != 16 or tok.kind[k + 3] != 1 { return 0 }
+    if tok_is(tok.start[k + 3], tok.length[k + 3], "fn") != 1 { return 0 }
+    if tok.kind[k + 4] != 4 { return 0 }
+    return 1
+}
+
+fn find_fnvar_by_name(s: i64, l: i64) -> i64 {
+    i = g_fnvar_cnt - 1
+    loop i >= 0 {
+        if spans_eq(fnvars.ns[i], fnvars.nl[i], s, l) == 1 { return i }
+        i -= 1
+    }
+    return -1
+}
+
+fn find_fnvar_by_slot(slot: i64) -> i64 {
+    i = g_fnvar_cnt - 1
+    loop i >= 0 {
+        if fnvars.slot[i] == slot { return i }
+        i -= 1
+    }
+    return -1
+}
+
+# Parametry sygnatury: liczba logiczna (`[]u8` to JEDEN parametr, choć zajmuje dwa rejestry).
+# Nieznany typ parametru -> E2053 (lepiej jawnie niż domniemywać).
+fn fnptr_param_kind(k: i64) -> i64 {
+    # 0 = i64/f64/u8/u32, 1 = []u8, 2 = struktura, -1 = nieznany
+    if tok.kind[k] == 30 {
+        if tok.kind[k + 1] == 31 { return 1 }
+        return -1
+    }
+    if tok.kind[k] != 1 { return -1 }
+    s = tok.start[k]
+    l = tok.length[k]
+    if tok_is(s, l, "i64") == 1 or tok_is(s, l, "f64") == 1 or tok_is(s, l, "u8") == 1 or tok_is(s, l, "u32") == 1 { return 0 }
+    if find_struct_idx(s, l) >= 0 { return 2 }
+    return -1
+}
+
+# Typ zwrotu: 0 = jeden rejestr, 1 = fat (rax,rdx), 2 = struktura (sret), -1 = nieznany.
+fn fnptr_ret_kind(k: i64) -> i64 {
+    if tok.kind[k] == 30 {
+        if tok.kind[k + 1] == 31 { return 1 }
+        return -1
+    }
+    if tok.kind[k] != 1 { return -1 }
+    s = tok.start[k]
+    l = tok.length[k]
+    if tok_is(s, l, "i64") == 1 or tok_is(s, l, "f64") == 1 or tok_is(s, l, "u8") == 1 or tok_is(s, l, "u32") == 1 { return 0 }
+    if tok_is(s, l, "Option") == 1 or tok_is(s, l, "Result") == 1 { return 1 }
+    if find_struct_idx(s, l) >= 0 { return 2 }
+    return -1
+}
+
+# `var f: fn(<param>, ...) -> <ret>` — pełna deklaracja, łącznie z opcjonalnym inicjalizatorem.
+# Slot jest slotem ramki (jak każda lokalna zmienna), więc wskaźnik nie może być globalny:
+# na poziomie modułu nie ma rbp, a globalne `var` w tym kompilatorze jest inną maszynerią.
+# Sygnatura `fn(<param>, ...) -> <ret>`: `k` wskazuje pierwszy token PO `fn(`.
+# Wypełnia `g_fnps_*` i zwraca indeks pierwszego tokenu za typem zwrotu.
+fn fnptr_parse_sig(k: i64) -> i64 {
+    g_fnps_arity = 0
+    g_fnps_ret_kind = 0
+    g_fnps_ret_sid_p1 = 0
+    if tok.kind[k] != 5 {
+        loop 1 == 1 {
+            if fnptr_param_kind(k) < 0 {
+                diag_err(k, "E2053", "unsupported parameter type in a `fn(...)` type: use i64/f64/u8/u32, `[]u8` or a struct name")
+            }
+            g_fnps_arity += 1
+            if tok.kind[k] == 30 {
+                k += 2
+                if tok.kind[k] == 1 { k += 1 }
+            } else {
+                k += 1
+                if tok.kind[k] == 29 and tok.kind[k + 1] == 1 { k += 2 }
+            }
+            if tok.kind[k] == 16 {
+                k += 1
+                if tok.kind[k] == 1 { k += 1 }
+            }
+            if tok.kind[k] == 15 {
+                k += 1
+                continue
+            }
+            break
+        }
+    }
+    if tok.kind[k] != 5 {
+        diag_err(k, "E2053", "malformed function-pointer type: expected `)` after the parameter list")
+    }
+    k += 1
+    if tok.kind[k] != 17 { return k }
+    k += 1
+    rk = fnptr_ret_kind(k)
+    if rk < 0 {
+        diag_err(k, "E2053", "unsupported return type in a `fn(...)` type: use i64/f64/u8/u32, `[]u8`, `Option<T>`, `Result<T, E>` or a struct name")
+    } else if rk == 2 {
+        g_fnps_ret_kind = 2
+        g_fnps_ret_sid_p1 = find_struct_idx(tok.start[k], tok.length[k]) + 1
+    } else if rk == 1 {
+        g_fnps_ret_kind = 1
+    }
+    if tok.kind[k] == 30 {
+        k += 2
+        if tok.kind[k] == 1 { k += 1 }
+    } else if tok.kind[k + 1] == 21 {
+        depth = 0
+        loop 1 == 1 {
+            if tok.kind[k] == 21 { depth += 1 }
+            if tok.kind[k] == 23 {
+                depth -= 1
+                if depth == 0 {
+                    k += 1
+                    break
+                }
+            }
+            k += 1
+        }
+    } else {
+        k += 1
+    }
+    return k
+}
+
+# Dopisanie wpisu do `fnvars` (deklaracja `var` albo parametr funkcji).
+fn fnptr_register(ns: i64, nl: i64, slot: i64) {
+    if find_fnvar_by_name(ns, nl) >= 0 {
+        diag_err(g_tok_i, "E2053", "duplicate function-pointer variable in this function")
+        return
+    }
+    fvi = g_fnvar_cnt
+    if fvi < 2048 {
+        fnvars.ns[fvi] = ns
+        fnvars.nl[fvi] = nl
+        fnvars.slot[fvi] = slot
+        fnvars.arity[fvi] = g_fnps_arity
+        fnvars.ret_kind[fvi] = g_fnps_ret_kind
+        fnvars.ret_sid_p1[fvi] = g_fnps_ret_sid_p1
+        g_fnvar_cnt = fvi + 1
+    }
+}
+
+# `var f: fn(<param>, ...) -> <ret>` — pełna deklaracja, łącznie z opcjonalnym inicjalizatorem.
+# Slot jest slotem ramki (jak każda lokalna zmienna), więc wskaźnik nie może być globalny:
+# na poziomie modułu nie ma rbp, a globalne `var` w tym kompilatorze jest inną maszynerią.
+fn parse_fnptr_decl() {
+    nidx = g_tok_i + 1
+    ns = tok.start[nidx]
+    nl = tok.length[nidx]
+    k = fnptr_parse_sig(g_tok_i + 5)
+    if g_in_fn == 0 {
+        diag_err(g_tok_i, "E2053", "a function-pointer variable must be declared inside a function: the pointer lives in a frame slot (declare it in the function that needs it)")
+    }
+    slot = (g_var_cnt - g_var_base) + 1
+    alloc_anon_slots(1)
+    fnptr_register(ns, nl, slot)
+    # Slot startuje jako 0 (null): dzięki temu wywołanie przed przypisaniem jest widoczne
+    # w zachowaniu programu (adres 0), a nie jako śmieć z poprzedniej ramki.
+    emit_hex("31C0")
+    emit_hu32("488985", 0 - slot * 8)
+    g_tok_i = k
+    if tok.kind[g_tok_i] == 6 {
+        if emit_fnptr_assign(ns, nl, g_tok_i + 1) == 0 {
+            diag_err(g_tok_i + 1, "E2053", "a function pointer can only be initialized with a function name (`= add`), another function-pointer variable, or `= 0`")
+        }
+        loop peek_kind() != 11 and peek_kind() != 12 and peek_kind() != 14 { adv() }
+        return
+    }
+    loop peek_kind() != 11 and peek_kind() != 12 and peek_kind() != 14 { adv() }
+}
+
+# `f = <nazwa>` — adres funkcji albo kopia innego wskaźnika. Wywoływane z przypisań i z
+# inicjalizatora `var f: fn(...) = ...`. Zwraca 1, jeśli przypisanie zostało obsłużone.
+fn emit_fnptr_assign(s: i64, l: i64, idx: i64) -> i64 {
+    fvi = find_fnvar_by_name(s, l)
+    if fvi < 0 { return 0 }
+    slot = fnvars.slot[fvi]
+    # `f = 0` — jawny null
+    if tok.kind[idx] == 2 and tok.ival[idx] == 0 {
+        emit_hex("31C0")
+        emit_hu32("488985", 0 - slot * 8)
+        g_tok_i = idx + 1
+        return 1
+    }
+    if tok.kind[idx] != 1 { return 0 }
+    src = find_fnvar_by_name(tok.start[idx], tok.length[idx])
+    if src >= 0 {
+        emit_hu32("488B85", 0 - fnvars.slot[src] * 8)
+        emit_hu32("488985", 0 - slot * 8)
+        g_tok_i = idx + 1
+        return 1
+    }
+    nm_s = tok.start[idx]
+    nm_l = tok.length[idx]
+    req = 0
+    if tok.kind[idx + 1] == 29 and tok.kind[idx + 2] == 1 {
+        req = find_mod_id(nm_s, nm_l)
+        if req >= 0 {
+            nm_s = tok.start[idx + 2]
+            nm_l = tok.length[idx + 2]
+            idx += 2
+        }
+    }
+    if find_fn_idx_exact(req, nm_s, nm_l) < 0 {
+        diag_err(idx, "E2053", "not a function: a function-pointer variable can only be assigned a plain function name (or another function-pointer variable)")
+        g_tok_i = idx + 1
+        return 1
+    }
+    emit_lea_fn_addr(nm_s, nm_l, req)
+    emit_hu32("488985", 0 - slot * 8)
+    g_tok_i = idx + 1
+    return 1
+}
+
+# `lea rax, [rip + disp32]` z `disp` łatanym po złożeniu ciał (patch_fnaddr_relocs).
+fn emit_lea_fn_addr(ns: i64, nl: i64, req_mod: i64) {
+    emit_hex("488D05")
+    lim_need("fnaddr_relocs", g_faddr_cnt, 8192)
+    fr = g_faddr_cnt
+    fnaddr_relocs.patch_pos[fr] = g_code_len
+    fnaddr_relocs.name_start[fr] = ns
+    fnaddr_relocs.name_len[fr] = nl
+    fnaddr_relocs.mod_id[fr] = g_cur_mod
+    fnaddr_relocs.req_mod[fr] = req_mod
+    g_faddr_cnt = fr + 1
+    emit_u32(0)
+}
+
+# Adres funkcji w wyrażeniu: `x = add` bez deklaracji wskaźnika też daje adres (żeby dało się
+# przekazać wskaźnik do funkcji przyjmującej `fn(...)`).
+fn emit_fn_addr_value(idx: i64) -> i64 {
+    nm_s = tok.start[idx]
+    nm_l = tok.length[idx]
+    req = 0
+    if tok.kind[idx + 1] == 29 and tok.kind[idx + 2] == 1 {
+        req = find_mod_id(nm_s, nm_l)
+        if req >= 0 {
+            nm_s = tok.start[idx + 2]
+            nm_l = tok.length[idx + 2]
+            idx += 2
+        }
+    }
+    if find_fn_idx_exact(req, nm_s, nm_l) < 0 { return 0 }
+    emit_lea_fn_addr(nm_s, nm_l, req)
+    g_tok_i = idx + 1
+    return 1
+}
+
+# Łatanie `lea rax,[rip+disp32]` — po złożeniu wszystkich ciał, w tej samej fazie co
+# `call_relocs` (adres docelowy jest znany dopiero wtedy).
+fn patch_fnaddr_relocs() {
+    c = 0
+    loop c < g_faddr_cnt {
+        ns = fnaddr_relocs.name_start[c]
+        nl = fnaddr_relocs.name_len[c]
+        c_mod = fnaddr_relocs.mod_id[c]
+        r_mod = fnaddr_relocs.req_mod[c]
+        fid_t = -1
+        f = 0
+        loop f < g_fn_cnt {
+            if fns.owner_sid_p1[f] == 0 and spans_eq(fns.start[f], fns.length[f], ns, nl) == 1 {
+                if r_mod > 0 {
+                    if fns.mod_id[f] == r_mod - 1 {
+                        fid_t = f
+                        break
+                    }
+                } else if fns.mod_id[f] == c_mod {
+                    fid_t = f
+                    break
+                }
+            }
+            f += 1
+        }
+        if fid_t < 0 {
+            f = 0
+            loop f < g_fn_cnt {
+                if fns.owner_sid_p1[f] == 0 and spans_eq(fns.start[f], fns.length[f], ns, nl) == 1 {
+                    fid_t = f
+                    break
+                }
+                f += 1
+            }
+        }
+        if fid_t < 0 {
+            diag_unres_call(ns, nl, r_mod)
+        } else {
+            patch_rel32(fnaddr_relocs.patch_pos[c], fns.code_off[fid_t])
+            # funkcja osiągalna wyłącznie przez adres musi przeżyć tree-shaking
+            fns.used[fid_t] = 1
+        }
+        c += 1
+    }
+}
+
+# PANIC przy wywołaniu przez wskaźnik, który nie został ustawiony (albo ustawiony na 0).
+# Bez tego `call rax` z rax = 0 skacze pod adres 0 i proces ginie bez jednego słowa —
+# a to dokładnie ten rodzaj ciszy, który w tym projekcie jest błędem, nie "zachowaniem.
+fn emit_panic_null_fnptr() {
+    msg_off = g_fnnull_msg_p1 - 1
+    if g_fnnull_msg_p1 == 0 {
+        msg_off = ro_put_str("PANIC: indirect call through an unassigned function pointer\n")
+        g_fnnull_msg_p1 = msg_off + 1
+    }
+    if g_win64 == 1 {
+        emit_hex("488D0D")
+        add_ro_reloc(msg_off)
+        emit_hu32("41B8", 60)
+        emit_win_write_rcx_r8()
+        emit_hu32("48C7C0", 101)
+        emit_win_exit()
+        return
+    }
+    record_sc(1)
+    emit_hu32("48C7C0", 1)
+    emit_hu32("48C7C7", 2)
+    emit_hex("488D35")
+    add_ro_reloc(msg_off)
+    emit_hu32("48C7C2", 60)
+    emit_hex("0F05")
+    record_sc(60)
+    emit_hu32("48C7C0", 60)
+    emit_hu32("48C7C7", 101)
+    emit_hex("0F05")
+}
+
+# Wywołanie pośrednie: `mov rax,[rbp-slot]; test rax,rax; jne +; PANIC; call rax`. Argumenty
+# emituje wspólna pętla `emit_call` (ta sama kolejność i ten sam stos), więc ABI zostaje nietknięte
+# — różnica to wyłącznie instrukcja wywołania i ten jeden `test`/`jne` (7 B).
+fn emit_indirect_call(fvi: i64) {
+    emit_hu32("488B85", 0 - fnvars.slot[fvi] * 8)
+    emit_hex("4885C0")
+    p_ok = emit_jcc(0x85)
+    emit_panic_null_fnptr()
+    patch_rel32(p_ok, g_code_len)
+    emit_hex("FFD0")
+}
+
+fn diag_fnptr_arity(idx: i64) {
+    diag_err(idx, "E2053", "wrong number of arguments for this function-pointer type: the declared `fn(...)` type decides the arity, so a mismatch would pass garbage in the missing register")
+}
+
+# Sygnatura parametru `fn(...)` dla (fid, p_idx); -1 gdy parametr nie jest wskaźnikiem.
+fn find_fn_pfn(fid: i64, p_idx: i64) -> i64 {
+    if fid < 0 { return -1 }
+    i = g_fn_pfn_cnt - 1
+    loop i >= 0 {
+        if fn_pfn.fid[i] == fid and fn_pfn.p_idx[i] == p_idx { return i }
+        i -= 1
+    }
+    return -1
+}
+
+# Kontrola argumentu-funkcji: czy `arg_fid` naprawdę ma sygnaturę, której oczekuje parametr?
+# Bez tego `take(twice)` z `fn twice(v: i64)` w typie `fn(i64, i64) -> P` kompilowało się
+# i czytało drugi argument ze śmieci (na x86-64 po prostu nie ma go w rejestrze).
+fn check_fnptr_arg(idx: i64, fid: i64, p_idx: i64, arg_fid: i64) {
+    pi = find_fn_pfn(fid, p_idx)
+    if pi < 0 { return }
+    want = fn_pfn.arity[pi]
+    got = fns.n_lparams[arg_fid] - 1
+    if got < 0 { got = 0 }
+    if want != got {
+        diag_err(idx, "E2053", "function arity does not match the `fn(...)` parameter type: the callee would read an argument that was never passed")
+        return
+    }
+    if fn_pfn.ret_kind[pi] == 2 and fns.ret_sid_p1[arg_fid] != fn_pfn.ret_sid_p1[pi] {
+        diag_err(idx, "E2053", "function return type does not match the `fn(...)` parameter type: a struct returned through a pointer must be the same struct")
+        return
+    }
+    if fn_pfn.ret_kind[pi] == 1 and fns.ret_slice[arg_fid] == 0 and fns.ret_pair[arg_fid] == 0 {
+        diag_err(idx, "E2053", "function return type does not match the `fn(...)` parameter type: the type promises a fat return (`[]u8`/`Option`/`Result`) but the function returns one register")
+        return
+    }
+    if fn_pfn.ret_kind[pi] == 0 and fns.ret_sid_p1[arg_fid] > 0 {
+        diag_err(idx, "E2053", "function return type does not match the `fn(...)` parameter type: the type promises one register but the function returns a struct")
+    }
+}

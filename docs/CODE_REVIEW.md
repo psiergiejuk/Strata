@@ -65,7 +65,7 @@ All files and functions currently pass `scripts/check_golden.sh` **G5**, because
 | Lines | File | Ratchet Headroom / Notes |
 |---:|---|---|
 | **4,797** | `tools/strata_cli.core` | **Only 3 lines under 4,800 L limit** (`top=154 L` executable) |
-| **4,618** | `compiler/src/40_stmt_fn.core` | **Only 2 lines under 4,620 L limit** |
+| **3,722** | `compiler/src/40_stmt_fn.core` | Was near the ceiling; v0.9.102 moved the per-statement parsers to `41_stmt_parts.core` (1,322 L), ratchet lowered 4,935 → 3,760 |
 | **2,826** | `compiler/src/30_symbols_expr.core` | **Only 24 lines under 2,850 L limit** |
 | **2,698** | `std/tensor.core` | Largest stdlib module |
 | **2,681** | `tools/strata_pkg.core` | `top=76 L` |
@@ -80,8 +80,8 @@ All files and functions currently pass `scripts/check_golden.sh` **G5**, because
 | Lines | Location | Function |
 |---:|---|---|
 | **1,455** | `compiler/src/35_simd_kernels.core:11` | `try_emit_simd_intrinsic()` |
-| **1,253** | `compiler/src/30_symbols_expr.core:1162` | `parse_primary()` |
-| **1,187** | `compiler/src/40_stmt_fn.core:2948` | `parse_stmt()` |
+| **18** | `compiler/src/30_symbols_expr.core:2708` | `parse_primary()` — rozbita na 17 funkcji w v0.9.102 |
+| **60** | `compiler/src/40_stmt_fn.core:3154` | `parse_stmt()` — rozbita na 21 funkcji w `41_stmt_parts.core` (v0.9.102) |
 | **325** | `tools/strata_pkg.core:1317` | `_cmd_pkg()` |
 | **307** | `compiler/src/20_lexer.core:183` | `lex_range()` |
 | **301** | `tools/strata_pkg.core:2189` | `_sync_or_update()` |
@@ -104,7 +104,7 @@ All files and functions currently pass `scripts/check_golden.sh` **G5**, because
 - `build/strata`: `286,064 B` (`<= 320 KB`).
 - `build/strata-pkg`: `267,600 B` (`<= 300 KB`).
 
-**Recommended next refactor wave:** split `try_emit_simd_intrinsic()`, `parse_primary()`, and `parse_stmt()` into dispatch helpers; hoist `_puts`/`_cstr_eq` into `tools/strata_common.core`; extend G6 raw-byte-clone detection to `std/`; add the 14 missing module sections to `docs/STDLIB_REFERENCE.md`.
+**Recommended next refactor wave:** split `try_emit_simd_intrinsic()` (1,460 L) into dispatch helpers (`parse_primary()` and `parse_stmt()` were split in v0.9.102: 1,388 → 18 and 1,263 → 60 lines); hoist `_puts`/`_cstr_eq` into `tools/strata_common.core`; extend G6 raw-byte-clone detection to `std/`; add the 14 missing module sections to `docs/STDLIB_REFERENCE.md`.
 
 ---
 

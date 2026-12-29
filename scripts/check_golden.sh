@@ -39,7 +39,7 @@ fi
 # G2) Zero libc (no PT_INTERP, no PT_DYNAMIC) & Unconditional W^X (no RWE/RWX)
 #     on all 14 built toolchain binaries + a fresh default user binary
 # ---------------------------------------------------------------------------
-BINS="strata stratac strata-exec strata-pack strata-doc strata-mutate strata-fetch strata-pkg strata-debug strata-lsp strata-mcp strata-core-level strata-c67 strata-repl"
+BINS="strata stratac strata-exec strata-pack strata-doc strata-mutate strata-fetch strata-pkg strata-debug strata-lsp strata-mcp strata-core-level strata-c67 strata-repl strata-fmt"
 BIN_COUNT=0
 for b in $BINS; do
     BIN_PATH="$ROOT/build/$b"
@@ -135,19 +135,58 @@ function file_limit(p) {
     # hook W1001). Sama logika obu strażników siedzi w nowym, małym `39_parse_guards.core`,
     # więc wzrost jest minimalny — a kolejna większa zmiana tutaj nadal powinna wynieść
     # `parse_buf_decl` i parsing tablic `const` do osobnego modułu.
-    if (p == "compiler/src/40_stmt_fn.core") return 4790
+    # 4860 (było 4790): naprawa `defer` (bug zgłoszony przez użytkownika — defer nie
+    # wykonywał się bez `return`, na top-levelu ani per iteracja pętli) dokłada emisję
+    # deferów w epilogu funkcji, na końcu programu, na końcu ciała pętli i na break/continue
+    # (`emit_fn_exit_cleanup`, `emit_defers_since`, stan `g_ldbase`). To ~55 linii i wszystkie
+    # należą do tematu „wyjście z zakresu”. Plik ma 4845 linii, zapas 15 — kolejna zmiana
+    # tutaj NADAL powinna wynieść emisję deferów/scope-exitów do osobnego modułu
+    # (`41_exit_paths.core`) zamiast podnosić limit.
+    # v0.9.101: +26 linii na diagnostykę cichych pułapek (E2037/E2040/E2041, duplikat const)
+    # 3760 (bylo 4935): v0.9.102 wyniosla parsery pojedynczych rodzajow instrukcji do
+    # nowego 41_stmt_parts.core. To jest ten podzial, ktory zapowiadal komentarz przy
+    # poprzednich podwyzkach - parse_stmt ma teraz 60 linii i jest czysta dyspozycja.
+    # Zapas 38 linii, a kazda kolejna zmiana tutaj powinna dokladac funkcje w 41_*.
+    # 3820 (bylo 3760): v0.9.106 - struct-by-value na miejscach wywolania (`emit_call` i
+    # `emit_struct_method_call`): rozwijanie argumentu-struktury i konstruktora w pola + E2052.
+    # 3860 (było 3820): v0.9.107 — parametr `f: fn(...) -> T` w `parse_fn` + `fn_pfn` dla
+    # kontroli sygnatury argumentu + snapshot licznika wskaźników przy wejściu do funkcji.
+    if (p == "compiler/src/40_stmt_fn.core") return 3860
+    # 1360: parsery instrukcji po wydzieleniu z parse_stmt (1322 linii). Nowy plik, wiec
+    # limit jest ciasny od poczatku - kolejne rodzaje instrukcji maja miescic sie w zapasie.
+    # 1410 (bylo 1360): v0.9.106 - `assign_svar_copy_rhs` (`q = p` kopiuje pola slot->slot).
+    # 1440 (było 1410): v0.9.107 — `s = f()` i `p = f()` dla wskaźników (fat return i sret
+    # rozpoznawane po typie `fn(...)`, nie po `fns`).
+    if (p == "compiler/src/41_stmt_parts.core") return 1440
     # 3160 (było 3060): +100 zapasu na optymalizacje w ścieżce wyrażeń (v0.9.29).
     # 3060: Core 8 pipeline lowering lives here: rate_class, pipe_step and the parse_expr chain
     # hook, plus tag_clear/g_last_tagged and the per-operator tag resets. v0.9.2 adds the
     # per-value Outcome tag and the @rate class carried by a variable, so "t = fast(v)?" then
     # "t |> slow" still raises E8020. File is 3050 lines.
-    if (p == "compiler/src/30_symbols_expr.core") return 3160
+    # 3270 (było 3160): naprawa `print` na f64 (bug: drukowane były surowe bity IEEE-754,
+    # a duże wartości — śmieci z cvttsd2si, np. print(1.0e30) -> -9223372036854775808).
+    # Formatter to teraz trzy emitery w tym pliku: emit_f64_fixed_body (część całkowita
+    # + ułamek z przyciętymi zerami), emit_f64_sci_body (normalizacja do [1,10) i rząd
+    # dziesiętny) oraz emit_print_f64 (nan/inf/zero + wybór formatu po wzorcu bitowym).
+    # Plik ma 3256 linii, zapas 14. Kolejna zmiana tutaj powinna wynieść konwersje
+    # f64->tekst do własnego modułu (np. `34_f64_format.core`), a nie podnosić limit.
+    # v0.9.101: +13 linii na kontrole typów operandów `+`/`-` (E2042) i `find_const_idx_mod`
+    # 3430 (bylo 3330): podzial parse_primary - 1388 linii rozbite na 17 funkcji. Kazde
+    # wydzielenie kosztuje sygnature, `return` i klamry, wiec plik urosl o ~90 linii, ale
+    # najwieksza funkcja w nim to teraz emit_call z 276 liniami. Limity funkcji ponizej
+    # pilnuja, zeby zaden z nowych kawalkow nie zaczal rosnac z powrotem.
+    # 3470 (było 3430): v0.9.107 — wskaźniki na funkcje: rozpoznanie wywołania pośredniego,
+    # adres funkcji w pozycji wartości (`x = add`), sret/fat typ dla wywołania przez wskaźnik.
+    if (p == "compiler/src/30_symbols_expr.core") return 3470
     # 1600 (było 1500): std/blocks.core to katalog bloków — 117 bloków plus pomocniki na `[]u8`
     # (§16.5: word_map/word_count/word_pack/word_unpack/word_eq/word_has), które tymi blokami
     # sterują. Wydzielenie ich do osobnego pliku wymagałoby albo zduplikowania logiki znaków,
     # albo 65. modułu `std.*` + zmian w manifeście features. Plik ma 1550 linii.
     if (p == "std/blocks.core") return 1650
     if (p == "tools/strata_pkg.core") return 2760
+    # 1560: v0.9.101 doksztalcilo 2 linie w `36_loop_opt.core` — peephole nie moze omijac
+    # sprawdzania dzielnika w `-g` (inaczej `x / 0` dalej konczylo sie SIGFPE).
+    if (p == "compiler/src/36_loop_opt.core") return 1560
     # 1550 (było 1500): zapas dla modułów `std/*` stojących pod sufitem (tensor_core 1495,
     # wayland 1493, image 1477) — v0.9.29.
     return 1550
@@ -157,11 +196,21 @@ function fn_limit(name) {
     if (name == "try_emit_simd_intrinsic") return 1550
     # 1290: the Core 8 tag-state transitions (tag_clear() + the six tag constructors) live here.
     # 1370 (było 1290): 1288 linii przy starym limicie (2 linie zapasu) — v0.9.29 dokłada 80.
-    if (name == "parse_primary") return 1370
+    # 1395 -> 40: parse_primary jest teraz rozgalezieniem po rodzaju tokenu - 18 linii.
+    # Ratchet trzymamy nisko, bo to wlasnie ta funkcja urosla kiedys do 1388 linii.
+    if (name == "parse_primary") return 40
     # 1260 (było 1190): 1158 linii + zapas na optymalizacje rozwijania pętli (v0.9.29).
-    if (name == "parse_stmt") return 1260
+    # 1270 -> 70: parse_stmt jest teraz dyspozycja po rodzajach instrukcji - 60 linii.
+    # Parsery mieszkaja w 41_stmt_parts.core; ratchet trzymamy nisko, zeby nie wrocila
+    # do rozmiaru monstrum, tak jak parse_primary.
+    if (name == "parse_stmt") return 70
     # 566: std/spirv.core emit_matmul_f32 ma 514 linii + ~10% zapasu.
     if (name == "emit_matmul_f32") return 566
+    # 365 (było 340 = domyślny limit): v0.9.107 — `emit_call` ma 358 linii, bo doszły dwie gałęzie
+    # wywołania pośredniego (rozpoznanie wskaźnika + kontrola arności względem typu `fn(...)`)
+    # i sret liczony także dla wywołania przez wskaźnik. Następny wzrost tego miejsca powinien
+    # wyjąć pętlę argumentów do osobnej funkcji, nie podnosić limit dalej.
+    if (name == "emit_call") return 365
     # 340 (było 320): `parse_fn` ma 309 linii, `lex_range` 305 — 11 linii zapasu to za mało,
     # żeby cokolwiek zoptymalizować bez fałszywego alarmu (v0.9.29).
     return 340
@@ -286,7 +335,14 @@ check_max_kb() {
 # pe_ext_layout/pe_emit_ext, Win64 ABI lowering) + lowering file I/O na KERNEL32
 # (CreateFileA/ReadFile/WriteFile/CloseHandle, pętla file_read_to) + parser importów w osobnym
 # module 26_ext_imports.core. Zmierzone 678 616 B = 663 KB, zapas 25 KB >= 16 KB.
-G7_STRATAC_KB=756
+# Runda 17: 756 -> 768 KB. Sześć poprawek diagnostyki (E2050/E2051/E1040/parse_cond/blok/hint
+# importu) zmieściło się po usunięciu 8 martwych funkcji, ale zapas spadł do 0,7 KB — poniżej
+# reguły 16 KB. Budżet to nasza wewnętrzna granica (nie kontrakt publiczny), więc podnosimy go
+# świadomie: 768 KB daje 13 KB pola na kolejne rundy przy zmierzonym 757 008 B (739 KB).
+# Runda 20 (v0.9.107): 768 -> 800 KB. Wskaźniki na funkcje to +20 KB kodu (parsowanie typu
+# `fn(...)`, własna tabela relokacji adresów, wywołanie pośrednie z paniką na null, kontrole
+# sygnatur, ścieżka arm64 odmawiająca jawnie). Zmierzone 776 208 B = 759 KB, zapas 41 KB.
+G7_STRATAC_KB=800
 G7_STRATA_KB=368
 G7_STRATA_PKG_KB=344
 G7_RESERVE_KB=16

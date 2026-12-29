@@ -36,6 +36,10 @@ table sites[256] {
     fn_s: i64
     fn_l: i64
     survived: i64
+    # 1 = mutant NIE skompilowal sie (mutacja dala niepoprawny program). Do tej rundy taki
+    # mutant byl tylko licznikiem w JSON-ie: w raporcie tekstowym znikal, a wynik liczbyl sie
+    # z pustego zbioru (`0 tested` -> `Mutation Score: 100.0%`, `ok: true`).
+    cerr: i64
 }
 
 var pool_pos, g_src_len, g_site_cnt, g_has_test: i64
@@ -153,6 +157,52 @@ fn _spawn_quiet(exe_ptr: i64, argv_mem: i64, envp_ptr: i64, devnull_ptr: i64) ->
     ws_sl = _wait_st[0..16]
     sys.wait4(pid, sys.slice_ptr(ws_sl), 0, 0)
     return _wait_rc(_rd_u32_ws(0))
+}
+
+# Jak `_spawn_quiet`, ale stderr dziecka laduje w pliku `err_ptr` (stdout nadal /dev/null).
+# Dzieki temu wiadomo, DLACZEGO mutant sie nie skompilowal — komunikat `stratac` ma plik:linie:kolumne.
+@no_alloc
+fn _spawn_quiet_err(exe_ptr: i64, argv_mem: i64, envp_ptr: i64, devnull_ptr: i64, err_ptr: i64) -> i64 {
+    pid = sys.fork()
+    if pid < 0 { return 1 }
+    if pid == 0 {
+        dn = sys.open(devnull_ptr, 2, 0)
+        if dn >= 0 {
+            sys.dup2(dn, 1)
+            sys.close(dn)
+        }
+        ef = sys.open(err_ptr, 577, 420)
+        if ef >= 0 {
+            sys.dup2(ef, 2)
+            sys.close(ef)
+        }
+        sys.execve(exe_ptr, argv_mem, envp_ptr)
+        exit(127)
+    }
+    ws_sl = _wait_st[0..16]
+    sys.wait4(pid, sys.slice_ptr(ws_sl), 0, 0)
+    return _wait_rc(_rd_u32_ws(0))
+}
+
+# Wypisuje pierwsza linie pliku z komunikatem kompilatora (na stderr), z wcieciem 4 spacji.
+@no_alloc
+fn _echo_first_err_line(err_ptr: i64) {
+    fd = sys.open(err_ptr, 0, 0)
+    if fd < 0 { return }
+    saved = pool_pos
+    _align8_pool()
+    b = _pool_cur()
+    n = sys.read(fd, b, 480)
+    sys.close(fd)
+    if n > 0 {
+        k = 0
+        loop k < n and strata_common.rd_u8(b + k) != 10 { k += 1 }
+        strata_common.wr_u8(b + k, 0)
+        _puts(2, "    ")
+        _puts(2, slice_from_raw(b, k))
+        _puts(2, "\n")
+    }
+    pool_pos = saved
 }
 
 # Returns: 0=passed, 1=killed, 2=timeout
@@ -544,8 +594,11 @@ fn _j_cstr_basename(ptr: i64) {
 
 @no_alloc
 fn _j_score(killed: i64, tested: i64) {
+    # Zero przetestowanych mutantow to wynik NIEOKRESLONY, nie 100%. Wczesniej `0 tested`
+    # drukowalo "100.0" w JSON-ie i w raporcie, wiec plik, ktorego mutanty odrzuca kompilator,
+    # wygladal na w pelni przetestowany.
     if tested <= 0 {
-        strata_common.j_str("100.0")
+        strata_common.j_str("null")
         return
     }
     scaled = (killed * 10000 + (tested / 2)) / tested
@@ -674,6 +727,11 @@ _pb_str("/tmp/strata_mut_")
 _pb_int(pid)
 _pb_ch(0)
 
+mut_err_ptr = _pool_cur()
+_pb_str("/tmp/strata_muterr_")
+_pb_int(pid)
+_pb_ch(0)
+
 # Baseline test run
 _align8_pool()
 av_bc = _pool_cur()
@@ -682,7 +740,7 @@ _wr_u64_pool(fl_test)
 _wr_u64_pool(src_ptr)
 _wr_u64_pool(mut_bin_ptr)
 _wr_u64_pool(0)
-brc = _spawn_quiet(stratac_ptr, av_bc, envp_ptr, devnull)
+brc = _spawn_quiet_err(stratac_ptr, av_bc, envp_ptr, devnull, mut_err_ptr)
 if brc != 0 {
     sys.unlink(mut_bin_ptr)
     if want_json == 1 {
@@ -690,8 +748,12 @@ if brc != 0 {
         strata_common.j_str("{\n  \"schema_version\": \"1.0\",\n  \"ok\": false,\n  \"success\": false,\n  \"command\": \"mutate\",\n  \"error\": \"Baseline tests failed to compile\"\n}\n")
         strata_common.j_flush(1)
     } else {
-        _puts(2, "error: Baseline tests failed to compile\n")
+        # Bez tego komunikatu `error: Baseline tests failed to compile` nie mowil ANI GDZIE,
+        # ANI DLACZEGO — kompilator mutanta pisal do /dev/null.
+        _puts(2, "error: baseline tests failed to compile — the compiler rejected the unmutated source:\n")
+        _echo_first_err_line(mut_err_ptr)
     }
+    sys.unlink(mut_err_ptr)
     exit(1)
 }
 _align8_pool()
@@ -748,9 +810,35 @@ loop si < selected {
             strata_common.write_all(mfd, src_base + tail_off, g_src_len - tail_off)
         }
         sys.close(mfd)
-        crc = _spawn_quiet(stratac_ptr, av_mc, envp_ptr, devnull)
+        crc = _spawn_quiet_err(stratac_ptr, av_mc, envp_ptr, devnull, mut_err_ptr)
         if crc != 0 {
             compile_errs += 1
+            sites.cerr[si] = 1
+            if want_json == 0 {
+                # Mutant, ktory sie nie kompiluje, to nie "przezyty" i nie "zabity" — to osobna
+                # kategoria. Do tej rundy znikal z raportu tekstowego, a wynik liczyl sie z pustego
+                # zbioru (0 tested -> 100%). Teraz kazdy taki mutant jest nazwany po imieniu.
+                _puts(2, "compile error: mutant #")
+                strata_common.j_reset()
+                strata_common.j_int(si + 1)
+                strata_common.j_str(" (")
+                _j_cstr_basename(src_ptr)
+                strata_common.j_ch(58)
+                strata_common.j_int(sites.line[si])
+                strata_common.j_ch(58)
+                strata_common.j_int(sites.col[si])
+                strata_common.j_str(" in fn ")
+                for k in 0..sites.fn_l[si] { strata_common.j_ch(_src[sites.fn_s[si] + k]) }
+                strata_common.j_str(", ")
+                _j_kind(sites.kind[si])
+                strata_common.j_str(" '")
+                _j_orig(sites.mut_code[si])
+                strata_common.j_str("' -> '")
+                _j_mut(sites.mut_code[si])
+                strata_common.j_str("') was rejected by the compiler:\n")
+                strata_common.j_flush(2)
+                _echo_first_err_line(mut_err_ptr)
+            }
         } else {
             rres = _run_with_timeout(mut_bin_ptr, av_mr, envp_ptr, devnull, 2000)
             if rres == 1 {
@@ -776,6 +864,30 @@ if tested > 0 {
 }
 ok = 0
 if score_100 >= min_score_100 { ok = 1 }
+# Bramki uczciwosci wyniku. Do tej rundy `0 tested` liczyl sie jako 100% (bo score liczony jest
+# tylko z mutantow, ktore sie skompilowaly), wiec plik, ktorego mutanty kompilator ODRZUCA,
+# przechodzil mutation testing zielono. Cichy blad najwyzszej proby.
+gate_msg = 0
+if selected > 0 and tested == 0 {
+    ok = 0
+    gate_msg = 1
+} else if compile_errs * 2 > selected {
+    ok = 0
+    gate_msg = 2
+}
+if gate_msg != 0 and want_json == 0 {
+    if gate_msg == 1 {
+        _puts(2, "error: no mutant compiled — the mutation score would be meaningless (")
+    } else {
+        _puts(2, "error: more than half of the mutants failed to compile — the mutations are not being checked at all (")
+    }
+    strata_common.j_reset()
+    strata_common.j_int(compile_errs)
+    strata_common.j_str("/")
+    strata_common.j_int(selected)
+    strata_common.j_str(" mutants rejected by the compiler)\n")
+    strata_common.j_flush(2)
+}
 
 if want_json == 1 {
     strata_common.j_begin_pretty("mutate", ok)
@@ -822,6 +934,33 @@ if want_json == 1 {
         }
         si += 1
     }
+    strata_common.j_str("],\n  \"compile_error_mutants\": [")
+    first_c = 1
+    si = 0
+    loop si < selected {
+        if sites.cerr[si] == 1 {
+            if first_c == 0 { strata_common.j_str(", ") }
+            first_c = 0
+            strata_common.j_str("{\"id\": ")
+            strata_common.j_int(si + 1)
+            strata_common.j_str(", \"function\": \"")
+            fs = sites.fn_s[si]
+            fl = sites.fn_l[si]
+            for k in 0..fl { strata_common.j_ch_escaped(_src[fs + k]) }
+            strata_common.j_str("\", \"line\": ")
+            strata_common.j_int(sites.line[si])
+            strata_common.j_str(", \"column\": ")
+            strata_common.j_int(sites.col[si])
+            strata_common.j_str(", \"kind\": \"")
+            _j_kind(sites.kind[si])
+            strata_common.j_str("\", \"original\": \"")
+            _j_orig(sites.mut_code[si])
+            strata_common.j_str("\", \"mutated\": \"")
+            _j_mut(sites.mut_code[si])
+            strata_common.j_str("\"}")
+        }
+        si += 1
+    }
     strata_common.j_str("]\n}\n")
     strata_common.j_flush(1)
 } else {
@@ -836,9 +975,15 @@ if want_json == 1 {
     strata_common.j_int(timeouts)
     strata_common.j_str(") | Survived: ")
     strata_common.j_int(survived_cnt)
-    strata_common.j_str("\n  Mutation Score: ")
-    _j_score(killed, tested)
-    strata_common.j_str("%\n")
+    strata_common.j_str(" | Compile errors: ")
+    strata_common.j_int(compile_errs)
+    strata_common.j_str(" (excluded from the score)\n  Mutation Score: ")
+    if tested <= 0 {
+        strata_common.j_str("n/a (no mutant compiled)\n")
+    } else {
+        _j_score(killed, tested)
+        strata_common.j_str("%\n")
+    }
     si = 0
     loop si < selected {
         if sites.survived[si] == 1 {
@@ -854,6 +999,29 @@ if want_json == 1 {
             fs = sites.fn_s[si]
             fl = sites.fn_l[si]
             for k in 0..fl { strata_common.j_ch(_src[fs + k]) }
+            strata_common.j_str(": ")
+            _j_kind(sites.kind[si])
+            strata_common.j_str(" '")
+            _j_orig(sites.mut_code[si])
+            strata_common.j_str("' -> '")
+            _j_mut(sites.mut_code[si])
+            strata_common.j_str("'\n")
+        }
+        si += 1
+    }
+    si = 0
+    loop si < selected {
+        if sites.cerr[si] == 1 {
+            strata_common.j_str("  [COMPILE ERROR #")
+            strata_common.j_int(si + 1)
+            strata_common.j_str("] ")
+            _j_cstr_basename(src_ptr)
+            strata_common.j_ch(58)
+            strata_common.j_int(sites.line[si])
+            strata_common.j_ch(58)
+            strata_common.j_int(sites.col[si])
+            strata_common.j_str(" in fn ")
+            for k in 0..sites.fn_l[si] { strata_common.j_ch(_src[sites.fn_s[si] + k]) }
             strata_common.j_str(": ")
             _j_kind(sites.kind[si])
             strata_common.j_str(" '")

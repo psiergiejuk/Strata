@@ -1,0 +1,279 @@
+//! STRATA native source formatter (`strata-fmt`) — 100% pure STRATA, zero libc, zero Python.
+//!
+//! v1 jest **konserwatywny z rozmyslu**: formatuje to, co nie może zmienić znaczenia programu,
+//! i ani jednej rzeczy więcej. Reguły:
+//!   * CRLF / samotne CR  -> LF
+//!   * spacje i taby na końcu linii usunięte
+//!   * tabulatory wiodące (wcięcie) -> 4 spacje każdy
+//!   * ciąg pustych linii -> dokładnie jedna
+//!   * plik kończy się dokładnie jednym `\n`
+//!
+//! Czego v1 **nie robi** (świadomie, żeby nie było cichej zmiany semantyki):
+//!   * nie przestawia i nie zawija instrukcji, nie normalizuje spacji między tokenami,
+//!   * nie rusza zawartości literałów `"..."` ani komentarzy `//` (poza końcem linii),
+//!   * nie wyrównuje wcięć do nawiasów (to jest pozycja na v2 — z wykrywaniem kontynuacji linii).
+//!
+//! Usage:
+//!   strata-fmt [--check] [--write] [--json] <file.core> [more.core ...]
+//!
+//!   (bez flag)  sformatowany tekst na stdout
+//!   --check     nic nie pisze; lista plików do poprawy na stderr; exit 1 jeśli coś trzeba zmienić
+//!   --write     poprawia pliki w miejscu (atomowo: zapis tylko gdy treść się zmieniła)
+
+import std.atomic
+import std.string
+import std.sys
+import std.os
+import strata_common
+
+buf _src[262144]
+buf _out[262144]
+buf _pz[4096]
+var _olen: i64
+var _changed_cnt: i64
+var _file_cnt: i64
+var _bad_cnt: i64
+
+@no_alloc
+fn _o_ch(c: i64) {
+    p = _olen
+    if p < 262144 {
+        _out[p] = c
+        _olen = p + 1
+    }
+}
+
+@no_alloc
+fn _o_str(s: []u8) {
+    for i in 0..s.len {
+        _o_ch(s[i])
+    }
+}
+
+@no_alloc
+fn _say(s: []u8) {
+    strata_common.write_all(1, sys.slice_ptr(s), s.len)
+}
+
+@no_alloc
+fn _err(s: []u8) {
+    strata_common.write_all(2, sys.slice_ptr(s), s.len)
+}
+
+# -------------------------------------------------------------------------------------------------
+# Formatowanie
+# -------------------------------------------------------------------------------------------------
+
+@no_alloc
+fn _fmt(n: i64) -> i64 {
+    # Zwraca 1, jeśli wynik różni się od wejścia (czyli plik wymaga formatowania).
+    _olen = 0
+    i = 0
+    first = 1
+    blank = 0
+    loop i < n {
+        le = i
+        loop le < n and _src[le] != 10 {
+            le += 1
+        }
+        a = i
+        b = le
+        if b > a and _src[b - 1] == 13 { b -= 1 }
+        loop b > a and (_src[b - 1] == 32 or _src[b - 1] == 9) {
+            b -= 1
+        }
+        if b == a {
+            # pusta linia: zapamiętujemy najwyżej jedną
+            if first == 0 { blank += 1 }
+        } else {
+            if first == 0 { _o_ch(10) }
+            if blank > 0 { _o_ch(10) }
+            blank = 0
+            q = a
+            seen = 0
+            loop q < b {
+                c = _src[q]
+                if c == 9 and seen == 0 {
+                    _o_str("    ")
+                } else {
+                    _o_ch(c)
+                }
+                if c != 32 and c != 9 { seen = 1 }
+                q += 1
+            }
+            first = 0
+        }
+        i = le + 1
+    }
+    if first == 0 { _o_ch(10) }
+    if _olen != n { return 1 }
+    k = 0
+    loop k < n {
+        if _out[k] != _src[k] { return 1 }
+        k += 1
+    }
+    return 0
+}
+
+# -------------------------------------------------------------------------------------------------
+# I/O
+# -------------------------------------------------------------------------------------------------
+
+@no_alloc
+fn _copy_path(p: []u8) -> i64 {
+    if p.len >= 4095 { return 0 }
+    for i in 0..p.len {
+        _pz[i] = p[i]
+    }
+    _pz[p.len] = 0
+    return 1
+}
+
+@no_alloc
+fn _read_file(p: []u8) -> i64 {
+    if _copy_path(p) == 0 {
+        _err("error: path too long (max 4095)\n")
+        return -1
+    }
+    psl = _pz[0..4096]
+    fd = sys.open(sys.slice_ptr(psl), 0, 0)
+    if fd < 0 {
+        _err("error: cannot open ")
+        _err(p)
+        _err("\n")
+        return -1
+    }
+    n = 0
+    ssl = _src[0..262144]
+    sp = sys.slice_ptr(ssl)
+    loop n < 262144 {
+        r = sys.read(fd, sp + n, 262144 - n)
+        if r < 0 {
+            sys.close(fd)
+            _err("error: cannot read ")
+            _err(p)
+            _err("\n")
+            return -1
+        }
+        if r == 0 { break }
+        n += r
+    }
+    sys.close(fd)
+    if n >= 262144 {
+        _err("error: file too large (limit 256 KiB): ")
+        _err(p)
+        _err("\n")
+        return -1
+    }
+    return n
+}
+
+@no_alloc
+fn _write_file(p: []u8) -> i64 {
+    if _copy_path(p) == 0 { return -1 }
+    psl = _pz[0..4096]
+    fd = sys.open(sys.slice_ptr(psl), 577, 420)
+    if fd < 0 {
+        _err("error: cannot write ")
+        _err(p)
+        _err("\n")
+        return -1
+    }
+    osl = _out[0..262144]
+    w = strata_common.write_all(fd, sys.slice_ptr(osl), _olen)
+    sys.close(fd)
+    if w < 0 { return -1 }
+    return 0
+}
+
+# -------------------------------------------------------------------------------------------------
+# Wejście
+# -------------------------------------------------------------------------------------------------
+
+argc = os.argc()
+mode = 0
+json = 0
+if argc < 2 {
+    _err("usage: strata-fmt [--check] [--write] [--json] <file.core> [more.core ...]\n")
+    exit(2)
+}
+
+i = 1
+loop i < argc {
+    a = os.argv(i)
+    if strata_common.str_eq(a, "--check") == 1 {
+        mode = 1
+    } else if strata_common.str_eq(a, "--write") == 1 or strata_common.str_eq(a, "-w") == 1 {
+        mode = 2
+    } else if strata_common.str_eq(a, "--json") == 1 {
+        json = 1
+    } else if a.len > 0 and a[0] == 45 {
+        _err("error: unknown flag: ")
+        _err(a)
+        _err("\n")
+        exit(2)
+    } else {
+        n = _read_file(a)
+        if n < 0 {
+            _bad_cnt += 1
+        } else {
+            _file_cnt += 1
+            ch = _fmt(n)
+            if ch == 1 { _changed_cnt += 1 }
+            if mode == 1 {
+                if ch == 1 {
+                    _err(a)
+                    _err(": needs formatting\n")
+                }
+            } else if mode == 2 {
+                if ch == 1 {
+                    if _write_file(a) < 0 {
+                        _bad_cnt += 1
+                    } else {
+                        _say(a)
+                        _say(": formatted\n")
+                    }
+                } else {
+                    _say(a)
+                    _say(": already formatted\n")
+                }
+            } else {
+                osl = _out[0..262144]
+                strata_common.write_all(1, sys.slice_ptr(osl), _olen)
+            }
+        }
+    }
+    i += 1
+}
+
+if _file_cnt == 0 and _bad_cnt == 0 {
+    _err("usage: strata-fmt [--check] [--write] [--json] <file.core> [more.core ...]\n")
+    exit(2)
+}
+
+if json == 1 {
+    strata_common.j_reset()
+    strata_common.j_str("{\"schema_version\":\"1.0\",\"command\":\"fmt\",\"ok\":")
+    if _bad_cnt > 0 or (mode == 1 and _changed_cnt > 0) {
+        strata_common.j_str("false")
+    } else {
+        strata_common.j_str("true")
+    }
+    strata_common.j_str(",\"files\":")
+    strata_common.j_int(_file_cnt)
+    strata_common.j_str(",\"changed\":")
+    strata_common.j_int(_changed_cnt)
+    strata_common.j_str(",\"failed\":")
+    strata_common.j_int(_bad_cnt)
+    strata_common.j_str("}\n")
+    strata_common.j_flush(1)
+}
+
+if mode == 1 {
+    if _changed_cnt > 0 {
+        _err("strata-fmt: files need formatting (run `strata fmt --write <file>`)\n")
+        exit(1)
+    }
+}
+if _bad_cnt > 0 { exit(1) }
+exit(0)

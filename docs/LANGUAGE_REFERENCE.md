@@ -18,7 +18,7 @@ Core 4 (Ergonomics, UFCS, Tests, Contracts)
 
 A `.core` file contains top-level declarations (`import`, `const`, `type`, `enum`, `struct`, `table`, `buf`, `var`, `fn`, `pub fn`, `core1 fn`, `extern`, `test`, `gui_test`) and optional executable top-level statements. There is no mandatory `main()` wrapper. If execution falls off the end of top-level code without calling `exit(code)`, the compiler emits an implicit `exit(0)`.
 
-> **`fn main()` is never called for you (`v0.9.99`):** a declaration named `main` is an ordinary function. Since there is no implicit entry point, declaring `fn main` and nothing else produces a program that executes no code and exits `0`. The compiler now emits `warning: fn 'main' is declared but never called … [W1001]` so this cannot go unnoticed.
+> **`fn main()` is never called for you (`v0.9.99`):** a declaration named `main` is an ordinary function. Since there is no implicit entry point, declaring `fn main` and nothing else produces a program that executes no code and exits `0`. The compiler now rejects it outright: `error: fn 'main' is declared but never called … [E2035]` (until the `E2032`–`E2036` round this was only a `W1001` warning, which was easy to scroll past).
 
 ---
 
@@ -100,6 +100,88 @@ Notes that save debugging time:
   (`4607182418800017408`), exactly like `print(1.5)` does today. Use interpolation to format:
   `print("x={1 as f64}")` → `x=1.000000`. (Pre-existing `f64` printing behaviour, not a cast rule.)
 
+Literal ranges (`E2033`, `E2034`, `v0.9.100`): an integer literal that does not fit in `i64` is
+`E2033` (it used to wrap modulo 2^64 in silence), and an `f64` literal that overflows to infinity is
+`E2034`. `-9223372036854775808` stays legal — the minus is part of the literal.
+
+Printing `f64` (`v0.9.100`) is decimal with trailing zeros trimmed (`2.5` → `2.5`, `1.0` → `1`,
+`1/3` → `0.333333`) and switches to scientific notation outside `[1e-6, 1e18)`
+(`1e30` → `1e+30`, `1.5e-7` → `1.5e-7`); `nan`, `inf`, `-inf` print as such.
+
+### No implicit `f64` &#8596; `i64` conversions (`E2030`, `E2031`, `v0.9.100`)
+
+`i64(x)` and `f64(x)` are the **only** conversions. A value crossing the boundary without one is a
+compile error, not a silent reinterpretation of the bit pattern:
+
+```strata
+var c: i64 = 2.5            # E2030 — f64 -> i64 is lossy
+var g: f64 = 2              # E2031 — i64 -> f64
+fn f() -> i64 { return 1.5 } # E2030
+fn half(x: f64) -> f64 { return x / 2.0 }
+half(10)                    # E2031 — write half(f64(10))
+```
+
+`var x = 2.5` (no annotation) **infers** `f64`. Arithmetic still promotes inside one expression
+(`a * 4`, `3 / b` are legal); the rule applies at the binding boundaries: `var`, `return`, call
+arguments. Before `v0.9.100` every one of those cases compiled and stored/returned the raw IEEE-754
+bits (`print(2.5)` even printed `4612811918334230528`).
+
+### Traps that are now compile errors (`v0.9.101`)
+
+Each of these used to compile and then either crash the process with no message or compute a wrong
+result in silence. The compiler had all the information at hand, so they are hard errors now:
+
+| Written | Before | Now |
+|---|---|---|
+| `print(1 / 0)`, `print(1 % 0)` | process killed by **SIGFPE** (`#DE`), no message | `E2038` |
+| `x = 0; print(1 / x)` | SIGFPE, no message (`-g` did nothing) | still compiles; in `-g` prints `PANIC: integer division by zero` and exits `101` |
+| `print(1 << 64)`, `print(1 << -1)` | x86 masks the count: `1`, `INT64_MIN` | `E2039` |
+| `const B = 1 << 70` | `64` (const-eval masked it the same way) | `E2039` |
+| `break` outside a loop | compiled, did nothing, exit `0` | `E2037` |
+| `continue` outside a loop | **SIGSEGV** | `E2037` |
+| `exit()` | exited with a random status (e.g. `40`) | `E2041` |
+| `print("abc)` | printed `abc)` — the literal swallowed the rest of the line | `E1040` |
+| `const A = 1` + `A = 2` | assignment silently dropped, `A` stayed `1` | `E2040` |
+| `const A = 1` + `const A = 2` (same module) | second definition silently dropped | `E2040` |
+| `a = "abc"` + `a + 1` | `4194725` — pointer arithmetic printed as a number | `E2042` |
+| `a = "abc"` + `b = "xyz"` + `a + b` | printed nothing | `E2042` (there is no concatenation: use a `buf` + `fmt`) |
+| `x = [1, 2, 3]` (no `const`) | `x` became a garbage pointer (`print(x)` → `140731480784152`) | `E2043` — only `const NAME = [...]` builds a `.rodata` array; use `buf`/`var name: [N]i64` |
+| `i64(1.0e30)` (literal `f64`) | silently `INT64_MIN` (`cvttsd2si` has no overflow result) | `E2045` |
+| `i64("12")` | confusing `E8025` about literals in expressions | `E2046` — points at `string.parse_i64(s)` |
+| `x = 1.0e30` + `i64(x)` (value, not a literal) | silently `INT64_MIN`, exit `0` — `cvttsd2si` has no overflow result (also for `nan`/`inf`/`\|x\| >= 2^63`) | `PANIC: f64 value does not fit in i64`, exit `101`, unconditionally |
+| `var a: [4]i64` + `s = a[0..4]` + `s[0]` | `232` for `a[0] = 1000` — the pair was counted in bytes, `s[i]` read 1 byte of an `i64` | `E2047` — slices are `[]u8` byte views over bytes, not element views |
+| `const C = [1000, …]` + `s = C[0..4]` | **Segmentation fault** (the `(ptr, len)` pair came from an unrelated path) | works: `const` arrays are `.rodata` **bytes**, so `C[a..b]` is a byte slice |
+| `buf b[8]` + `b[10] = 7` (or `b[10]` read) | wrote 2 bytes **past** the buffer, exit `0` (no check without `-g`) | `E2048` — a constant index is checked at compile time |
+| `q[3] = 7` with no `q` | `E2003 unknown buffer 'q'` — misleading, `q` is not a buffer | `E2001 undeclared variable 'q'` + what a store needs (`buf`/`var a: [N]i64`/slice) |
+| deep non-tail recursion (~1e6 frames) | **SIGSEGV (139)**, no message | `PANIC: stack overflow (recursion too deep)`, exit `102` |
+| `var z: i64 = 5` + `z[0]` / `z[0] = 1` / `z.len` | `E2001 undeclared variable 'z'` and `E2003 unknown struct, table, or module 'z'` — both false, `z` **is** declared | `E2049` — `'z' is a single value, not a buffer, array or slice` (+ what indexing needs) |
+| `x = [1, 2, 3]` + `x.len` + `x[1] = 5` | one mistake, three errors: `E2043`, then `E2003`, then `E2001` | one error — after `E2043` the target is bound as an empty slice, so the rest of the file stays quiet |
+| `a = "abc"` + `a == 5` | `ne`, no signal (`+`/`-` already `E2042`) | `E2042` |
+| `return 1` + `return 2` | dead code accepted in silence | `W1004` warning |
+| `print("v={nope}")` | printed `v={nope}` literally | `W1005` warning with position |
+| `--warn-unused` + unused function | flag reported only unused imports | also reports unused functions from the main file |
+| `struct P { x, y }` + `P(1)` / `P(1, 2, 3)` | missing fields were silently zero-filled, extra args were swallowed | `E2044` |
+| `match x { case 1 … case 2 … }` with no `else` | a non-matching value silently ran no arm | `W1003` warning with `file:line:col` (skipped for `Result`/`Option` matches) |
+
+Two related notes: `const` names are resolved **per module** since `v0.9.101` (two modules may define
+the same constant name; before, the second one was silently ignored), and reading a slice with a
+*constant* index past its end is still not checked — runtime bounds checks that exist in `-g` cover
+`buf` and strings, but not numeric array slices yet.
+
+**The stack guard (`v0.9.103`)** runs in every function prologue: `rsp` is compared against a
+limit computed once at startup from `getrlimit(RLIMIT_STACK)` (clamped to 8 MiB, minus a 64 KiB
+margin). It costs three instructions per call and turns an unbounded recursion into
+`PANIC: stack overflow (recursion too deep)` + exit `102` instead of a silent `SIGSEGV`. Two
+honest limits: it covers **Linux/ELF only** (Windows PE keeps the old behaviour) and it is
+**switched off for good the first time `thread_spawn` runs**, because a thread gets its own
+`mmap`ed 64 KiB stack and the process-wide limit would fire falsely.
+
+Slicing a **numeric** array (`var a: [N]i64`) is `E2047` rather than a byte view: STRATA has one
+slice type (`[]u8`), so `a[1..4]` would hand out a `(ptr, len)` pair counted in bytes while `s[i]`
+reads a single byte — `s[0]` returned `232` for `a[0] = 1000`, with no warning. Index the array
+directly, or copy elements into a `buf` and slice the bytes. `const C = [...]` is different: those
+elements *are* single bytes in `.rodata`, so `C[a..b]` is an ordinary byte slice.
+
 ### Constants & Globals
 - **Integer constant:** `const LIMIT = 1024` (must fit signed `i64`), and since `v0.9.23` the value is
   a full **constant expression**: literals, earlier `const`s, parentheses and `+ - * / % << >> & |`
@@ -165,10 +247,12 @@ Notes that save debugging time:
   var s: []u8 = b[1..4]                  # buffer sub-slice
   var s: []u8 = slice_from_raw(p, n)     # any expression producing a (ptr, len) pair
   var s: []u8 = t                        # copy of another slice variable
-  var st: []i64 = b[0..4]                # element type is carried, `.len` counts elements
+  var st: []i64 = b[0..4]                # byte view of a byte buffer; `.len` counts BYTES (element width is not carried)
   ```
   Without an initializer (`var s: []u8` alone) it is still `E8032` — an unbound pair would be a
   silent zero-length slice, and the old `var a: [N]i64` branch used to eat it.
+- **An 8-byte array cannot become a slice (`E2047`):** `s = a[0..4]`, `var s: []u8 = a[0..4]` and
+  `var st: []i64 = a[0..4]` are all rejected when `a` is `var a: [N]i64` — see the silent-bugs table.
 - **Slices are values, not only arguments (`v0.9.21`):** `x = t`, `s = t` and `t.ptr` now work.
   Before, a bare slice variable in a value position was `E2001 undeclared variable`, and
   `t.<anything>` returned the *length* — so `t.ptr` silently equalled `t.len`. Ranges in value
@@ -194,7 +278,7 @@ Notes that save debugging time:
 - **Global scalars:** `var counter: i64 = 10` or grouped `var a, b, c: i64` / `var x, y: i64 = 7` (stored in `.rwdata`, `PT_LOAD #2` `R+W`).
 
 > **Cross-module constants work since `v0.9.3`:** `net.POLLIN`, `wayland.KEY_ESC` and `blocks.MODE_SLUG`
-> are ordinary expressions (`mod.CONST` in `parse_primary`). Before that they needed a duplicated literal,
+> are ordinary expressions (`mod.CONST` in `parse_dot_nontable`). Before that they needed a duplicated literal,
 > which is why this note used to say otherwise.
 
 ---
@@ -279,6 +363,23 @@ Notes that save debugging time:
 
 ## 6. Functions, Static UFCS & Calling Convention
 
+Two whole-program traps are hard errors since `v0.9.100`:
+
+- **`E2032` — missing `return`.** A fn that declares a return type must contain a `return`
+  statement (the `=`-expression form `fn f() -> i64 = expr` is exempt). Before, falling off the end
+  silently produced `0`/garbage.
+- **`W1002` — typo that silently creates a new variable.** `totl = total + i` used to create a
+  second variable (the intended `total` never changes). An assignment that introduces a new local
+  whose name differs from an existing one by exactly one *inserted/deleted* letter now warns
+  (`W1002`, compilation still succeeds). Two deliberate limits keep it quiet: only plain
+  letter-only names of 4+ characters are compared (so `id_bg1`/`id_bg` or `row_o`/`row_a` never
+  fire), and substitutions are ignored — real typos drop or double a letter. It fires in loop
+  bodies too (that path pre-registers locals before the statement parser).
+- **`E2035` — `fn main` declared but never called.** STRATA has **no implicit entry point**:
+  top-level statements are the entry. A file whose only content is `fn main()` used to compile,
+  do nothing and exit `0` (with just a `W1001` warning); now it is an error. Write
+  `exit(main())` or move the code to top level.
+
 ```strata
 pub fn add(a: i64, b: i64) -> i64 {
     return a + b
@@ -319,10 +420,61 @@ s = p.sum()           # or Point.sum(p)
   `return Vec2(...)`, `return <struct var>` and re-assignment (`p = make(10, 20)`) all work, and a
   returned value can be used like any other struct (`p.sum()`, `p.x`, passing it to `@table`).
   Using the call **as a value** (`make().x`, `f(make())`) is a hard `E8025` — assign it to a struct
-  variable first; that is what keeps the ABI honest. A struct as a **parameter** is still rejected
-  (`struct-by-value parameters are not supported`) — pass the fields instead. Before `v0.9.31` a
-  struct-returning function compiled but the value was garbage: `p.x` was `E2003` and using `p` as a
-  value segfaulted.
+  variable first; that is what keeps the ABI honest. Before `v0.9.31` a struct-returning function
+  compiled but the value was garbage: `p.x` was `E2003` and using `p` as a value segfaulted.
+- **Struct by value (`v0.9.106`, issue #8 step 1):** a struct is a value, not a handle:
+  ```strata
+  struct Point { x: i64  y: i64 }
+  fn Point.plus(self: Point, o: Point) -> Point { return Point(self.x + o.x, self.y + o.y) }
+  fn take(p: Point) -> i64 { return p.x * 10 + p.y }
+  p = Point(3, 4)
+  q = p              # field-by-field copy: `q.x = 10` does not touch `p`
+  print("{take(p)} {take(Point(5, 6))} {p.plus(q).x}")
+  ```
+  - `q = p` and `p = q` copy every field into fresh slots in the frame — the copy is independent
+    (`bump(p)` mutating `p.x` inside the callee does **not** change the caller's struct).
+  - A parameter declared with a struct type is passed **by value**: the caller pushes the fields
+    (in order) and the callee works on its own copy. Works for plain functions
+    (`fn take(p: Point)`), methods (receiver plus further struct parameters: `p.plus(q)`), and mixed
+    signatures (`fn mix(a: i64, p: Point, b: i64)`).
+  - A struct **constructor** is accepted wherever a struct value is expected: `take(Point(1, 2))`,
+    `p.plus(Point(1, 1))`, `q = Point(1, 2)`.
+  - There is **no ABI change and no heap**: a struct is just its fields in consecutive frame slots,
+    so structs of any field count (tested up to six) travel correctly.
+  - A field declared `f64` carries its type out of the load (`v0.9.109`): `fn F2.sum(self: F2) -> f64`
+    with `return self.a + self.b` is an `f64` expression, not `E2031`.
+  - Type mixing is a compile error `E2052` (`cannot copy a \`Q\` value into a \`P\``) — the same code
+    covers a scalar argument for a struct parameter and a struct argument for a scalar parameter.
+    Using a struct where one scalar is expected (`print(p)`) is still `E2001`, now with a hint
+    (pass the fields, copy it with `q = p`, or widen the parameter type).
+
+- **Function pointers (`v0.9.107`, issue #8 step 2):** a pointer is an 8-byte **code address** in a
+  frame slot — no closure, no environment, no heap, no runtime dispatch table:
+  ```strata
+  fn add(a: i64, b: i64) -> i64 { return a + b }
+  fn apply(f: fn(i64, i64) -> i64, a: i64, b: i64) -> i64 { return f(a, b) }
+
+  var f: fn(i64, i64) -> i64 = add     # address of `add`
+  print("{f(3, 4)} {apply(add, 6, 7)}")   # 7 13
+  f = mul                              # same slot, other target
+  ```
+  - Types: `fn(<params>) -> <ret>` where a parameter may be `i64`, `f64`, `u8`, `u32`, `[]u8`, or a
+    struct name; the return may be one register (`i64`/`f64`), a **fat return** (`[]u8`,
+    `Option<T>`, `Result<T, E>` → `(rax, rdx)`) or a **struct** (hidden `sret` pointer). The call
+    ABI is byte-for-byte the same as a direct call — only the instruction differs
+    (`mov rax,[slot]; test rax,rax; jne; call rax`).
+  - A function name in value position is its address (`x = add`, `apply(add, …)`), and a
+    function-pointer parameter is called like any other function (`f(a, b)` inside the callee).
+  - The declared type decides the arity: `f(3)` for `fn(i64, i64) -> i64` and passing a function of
+    the wrong shape to a `fn(...)` parameter are `E2053`, not silent garbage in a register.
+  - A pointer starts as `0` (null). Calling it is a **runtime panic** (`exit 101`,
+    `PANIC: indirect call through an unassigned function pointer`), not a jump to address 0.
+  - A function reachable **only** through its address survives whole-program tree-shaking.
+  - Not available on the experimental `linux-arm64` target (explicit `E9001`) and on `esp32-c3`
+    (`E9002`); `windows-x86_64` works (same instruction, Win64 ABI for `extern` calls unchanged).
+  - `@no_recurse` is proven from the static `call rel32` graph, so an **indirect call is invisible**
+    to it — a recursion cycle closed through a function pointer is not detected
+    (see [COMPATIBILITY.md §10](COMPATIBILITY.md)).
 
 ---
 
@@ -406,6 +558,10 @@ its callers in `@target(windows)`.
 ---
 
 ## 9. Tables & AVX2 SIMD Queries
+
+A **constant** index past the last row is `E2036` (both read and write), for example
+`table t[4] { a: i64 }` + `t.a[9] = 1`. Runtime bounds checks for *dynamic* indices exist only in
+`-g` builds; without `-g` a variable index that goes out of range still writes past the table.
 
 On `@layout(SoA)` tables, the compiler automatically lowers vectorized queries to 256-bit AVX2 (with scalar fallback via runtime CPUID dispatch):
 
@@ -568,9 +724,9 @@ import mylib               # resolved relative to file dir, exe dir, -I, or --de
 
 Do **not** expect or generate:
 - `generics` (user-defined generic functions/structs)
-- struct-by-value **parameters** (`fn f(v: Vec2)` — fields only; returns *are* supported since `v0.9.31`)
 - full `tuples` (only 2-element `(i64, i64)` exists)
-- `closures` / lambdas / function pointers as first-class values
+- `closures` / lambdas (a function pointer carries no environment; there is no `&` address-of
+  operator either — a function name in value position already *is* its address)
 - `async` / `await`
 - Garbage collection or implicit `malloc`
 - cast targets other than `i64` / `u8` / `u32` / `f64` (no `i8`, `i16`, `u16`, `u64`, no pointer/
@@ -606,7 +762,7 @@ Do **not** expect or generate:
 > without JSON): target rejects `linux-arm64`/`esp32-c3` and the compiler-limit abort
 > (`table ... is full`) — tracked, not forgotten.
 
-Structured diagnostics (`compiler/src/31_diag.core`): error codes `E1001` (syntax / unclosed delimiters), `E2001`–`E2006` (symbols, arity, types, imports), and `E2008` (scope nesting), with Levenshtein `"did you mean"` hints and JSON output (`code`, `file`, `line`, `col`, `error`, `snippet`, `hint`). See [TOOLS_REFERENCE.md](TOOLS_REFERENCE.md).
+Structured diagnostics (`compiler/src/31_diag.core`): **55 stable codes** from `E1001` (syntax) through `E9xxx` (targets and compiler limits), each with a location, a `hint` where one exists, Levenshtein `"did you mean"` suggestions, and JSON output (`code`, `file`, `line`, `col`, `error`, `snippet`, `hint`). The canonical list — one row per code, with the condition that fires it — is [ERRORS.md](ERRORS.md); it is gate-checked against the sources, so it cannot drift. See also [TOOLS_REFERENCE.md](TOOLS_REFERENCE.md).
 
 **`strata` subcommands (34 commands incl. `core-level`, `fuzz` and the `project` alias):**
 `check`, `verify`, `build`, `run`, `test`, `mutate`, `bench`, `xray`, `ir`, `doc`, `debug`, `new`, `clean`, `fetch`, `sync`, `update`, `add`, `remove`, `list`, `tree`, `cache`, `search`, `pkg`, `features`, `sign`, `verify-sig`, `inspect`, `exec`, `repl`, `log`, `dev`, `core-level`, `fuzz`, `project`.

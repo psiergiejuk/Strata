@@ -22,7 +22,8 @@ TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 FAIL=0
 fail() { echo "docs_doctor: FAIL: $*"; FAIL=1; }
-ok() { echo "docs_doctor: ok: $*"; }
+CHECKS=0
+ok() { CHECKS=$((CHECKS + 1)); echo "docs_doctor: ok: $*"; }
 
 # Dokumenty "żywe" — CHANGELOG to historia (liczby z przeszłości są tam poprawne), CODE_REVIEW to
 # świadomy snapshot. Reszta musi zgadzać się z drzewem.
@@ -121,6 +122,27 @@ done < "$TMP/std.txt"
 printf 'E8022\nE8023\n' >> "$TMP/codes.txt"
 sort -u -o "$TMP/codes.txt" "$TMP/codes.txt"
 grep -rohE 'E[0-9]{4}' $LIVE | sort -u > "$TMP/doc_codes.txt"
+
+# ------------------------------- 5b. indeks kodów (docs/ERRORS.md) <-> kod źródłowy
+# Każdy kod, który kompilator/narzędzia potrafią wpisać w pole `code`, musi mieć wiersz
+# w docs/ERRORS.md — i odwrotnie, żaden wiersz nie może opisywać kodu, którego nie ma.
+# Bez tego nowy E-kod żyje tylko w komunikatcie: nikt nie wie, że istnieje, dopóki go nie zobaczy.
+if [ -f docs/ERRORS.md ]; then
+    grep -oE '^\| `E[0-9]{4}`' docs/ERRORS.md | tr -d '|` ' | sort -u > "$TMP/err_doc.txt"
+    grep -ohE '"E[0-9]{4}"' compiler/src/*.core tools/*.core | tr -d '"' | sort -u > "$TMP/err_src.txt"
+    MISSING_IDX="$(comm -13 "$TMP/err_doc.txt" "$TMP/err_src.txt" || true)"
+    PHANTOM_IDX="$(comm -23 "$TMP/err_doc.txt" "$TMP/err_src.txt" || true)"
+    if [ -n "$MISSING_IDX" ]; then
+        fail "docs/ERRORS.md is missing codes the toolchain emits: $(echo $MISSING_IDX | tr '\n' ' ')"
+    elif [ -n "$PHANTOM_IDX" ]; then
+        fail "docs/ERRORS.md documents codes the toolchain never emits: $(echo $PHANTOM_IDX | tr '\n' ' ')"
+    else
+        ok "docs/ERRORS.md lists exactly the $(wc -l < "$TMP/err_src.txt" | tr -d ' ') error codes the toolchain emits"
+    fi
+else
+    fail "docs/ERRORS.md is missing (it is the canonical error-code index)"
+fi
+
 PHANTOM="$(comm -23 "$TMP/doc_codes.txt" "$TMP/codes.txt" || true)"
 if [ -n "$PHANTOM" ]; then
     fail "documents name error codes the toolchain never emits: $(echo $PHANTOM | tr '\n' ' ')"
@@ -179,8 +201,76 @@ else
     ok "sign/verify-sig honour the positional key and --key (and reject a wrong key)"
 fi
 
+
+# ------------------------------- 11. liczby wyprowadzone z drzewa (kompilator, binarki)
+# Te dwie liczby starzały się po cichu w każdej rundzie, która dodawała plik kompilatora albo
+# binarkę („21-file compiler map", „12 core binaries + 2 adapters = 14"): nikt ich nie sprawdzał,
+# bo nie były ani liczbą komend CLI, ani liczbą modułów std.
+BIN_ECHO="$(grep -E '^[[:space:]]*@echo "Bootstrapped' Makefile | head -1)"
+BIN_CORE=$(printf '%s\n' "$BIN_ECHO" | grep -oE 'build/[a-z0-9-]+' | wc -l | tr -d ' ')
+BIN_ADAPT=$(printf '%s\n' "$BIN_ECHO" | sed -n 's/.*adapters: *\([^)]*\)).*/\1/p' | tr ',' '\n' | grep -c '[a-z]' || true)
+BIN_TOTAL=$((BIN_CORE + BIN_ADAPT))
+BAD_NUM=0
+for n in $(grep -ohE '[0-9]+-file compiler map' $LIVE | grep -oE '^[0-9]+' | sort -u); do
+    if [ "$n" != "$SRC_N" ]; then
+        fail "a document claims a $n-file compiler map, the tree has $SRC_N files"
+        BAD_NUM=1
+    fi
+done
+for n in $(grep -ohE '[0-9]+ core binaries' $LIVE | grep -oE '^[0-9]+' | sort -u); do
+    if [ "$n" != "$BIN_CORE" ]; then
+        fail "a document claims $n core binaries, make bootstrap builds $BIN_CORE"
+        BAD_NUM=1
+    fi
+done
+for pair in $(grep -ohE '[0-9]+ adapters? = [0-9]+ binaries' $LIVE | sed -E 's/([0-9]+) adapters? = ([0-9]+) binaries/\1:\2/' | sort -u); do
+    a=$(printf '%s' "$pair" | cut -d: -f1)
+    t=$(printf '%s' "$pair" | cut -d: -f2)
+    if [ "$a" != "$BIN_ADAPT" ] || [ "$t" != "$BIN_TOTAL" ]; then
+        fail "a document claims $a adapters / $t binaries, the tree has $BIN_ADAPT adapters / $BIN_TOTAL binaries"
+        BAD_NUM=1
+    fi
+done
+[ "$BAD_NUM" -ne 0 ] || ok "derived counts match the tree: $SRC_N compiler files, $BIN_CORE core binaries + $BIN_ADAPT adapters = $BIN_TOTAL"
+
+# ------------------------------- 12. rozmiary binarek podane w tabelach
+# Tabela w TUTORIAL.md podawała `stratac 575K` przy zmierzonych 758K — rozmiar rósł w każdej
+# rundzie, a liczba w dokumencie nie. Sprawdzamy każdy wiersz `| `tool` | … | NNNK |`, dla którego
+# `build/<tool>` istnieje.
+BAD_SZ=0
+for row in $(grep -ohE '^\| `[a-z0-9-]+` \|.*\| [0-9]+K \|' $LIVE | sed -E 's/^\| `([a-z0-9-]+)` \|.*\| ([0-9]+)K \|/\1:\2/' | sort -u); do
+    tn=$(printf '%s' "$row" | cut -d: -f1)
+    tk=$(printf '%s' "$row" | cut -d: -f2)
+    [ -x "build/$tn" ] || continue
+    real=$(( ($(wc -c < "build/$tn") + 1023) / 1024 ))
+    if [ "$tk" != "$real" ]; then
+        fail "a document claims build/$tn is ${tk}K, the built binary is ${real}K"
+        BAD_SZ=1
+    fi
+done
+[ "$BAD_SZ" -ne 0 ] || ok "binary sizes quoted in the documents match the built binaries"
+
+# ------------------------------- 13. liczba testów w `strata test --all`
+# „111 files / 394 tests” przeżyło pięć rund, bo nikt tego nie porównywał z drzewem. Przebieg
+# `test --all` trwa ~2 s, więc sprawdzamy nim każdą deklarację typu „N files, M tests”.
+TM_SUM="$("$STRATA" test --all 2>&1 | grep -E '^Summary:' | head -1)"
+TM_FILES=$(printf '%s\n' "$TM_SUM" | sed -nE 's/.*\(([0-9]+) files.*/\1/p')
+TM_TESTS=$(printf '%s\n' "$TM_SUM" | sed -nE 's/.*, ([0-9]+)\/[0-9]+ tests passed.*/\1/p')
+BAD_TM=0
+for pair in $(grep -ohE '[0-9]+ files?,? [0-9]+/[0-9]+ (tests passed|passed)' $LIVE | sed -E 's/([0-9]+) files?,? ([0-9]+)\/[0-9]+.*/\1:\2/' | sort -u); do
+    f=$(printf '%s' "$pair" | cut -d: -f1)
+    t=$(printf '%s' "$pair" | cut -d: -f2)
+    if [ -n "$TM_FILES" ] && { [ "$f" != "$TM_FILES" ] || [ "$t" != "$TM_TESTS" ]; }; then
+        fail "a document claims $f files / $t tests, 'strata test --all' reports $TM_FILES files / $TM_TESTS tests"
+        BAD_TM=1
+    fi
+done
+[ "$BAD_TM" -ne 0 ] || ok "test counts in the documents match 'strata test --all' ($TM_FILES files / $TM_TESTS tests)"
+
 if [ "$FAIL" -ne 0 ]; then
     echo "docs_doctor: DOCUMENTATION IS OUT OF SYNC WITH THE TREE"
     exit 1
 fi
-echo "docs_doctor: PASS (9 checks)"
+# Liczba sprawdzeń jest LICZONA, nie wpisana na sztywno: wpisana liczba starzeje się
+# dokładnie tak samo jak każda inna liczba w dokumentacji (ta runda dodała dziesiąte sprawdzenie).
+echo "docs_doctor: PASS ($CHECKS checks)"

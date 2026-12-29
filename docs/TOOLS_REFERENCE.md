@@ -10,7 +10,7 @@ Every command runs natively via `build/strata` (behind `./strata`), its **11 com
 
 | Category | Commands |
 | --- | --- |
-| **Build, Run & Project** | `build`, `run`, `check`, `new`, `project` (alias), `clean`, `features`, `--version` (`-v`), `--help` (`-h`) |
+| **Build, Run & Project** | `build`, `run`, `check`, `new`, `project` (alias), `clean`, `features`, `fmt`, `--version` (`-v`), `--help` (`-h`) |
 | **Testing & Quality** | `test`, `mutate`, `core-level`, `bench`, `fuzz`, `doc` |
 | **Introspection & Debugging** | `xray`, `ir`, `debug`, `repl` |
 | **Logs & DevSystem** | `log` (`tail`, `stats`, `clear`), `dev` (`api`, `status`, `project`, `check`, `proc`, `events`, `replay`, `agent`) |
@@ -19,6 +19,36 @@ Every command runs natively via `build/strata` (behind `./strata`), its **11 com
 
 ---
 
+### `strata fmt` / `build/strata-fmt` — source formatter v1
+
+Pure-STRATA formatter (zero libc, zero Python). v1 is **deliberately conservative**: it touches only
+what cannot change program meaning, and nothing else.
+
+| Rule | Example |
+| --- | --- |
+| CRLF / lone CR → LF | file with Windows line endings becomes LF |
+| trailing spaces/tabs removed | `x = 1   ` → `x = 1` |
+| leading tabs → 4 spaces each | `<TAB><TAB>print(x)` → 8 spaces + `print(x)` |
+| runs of blank lines → exactly one | 3 blank lines → 1 |
+| exactly one `\n` at EOF | file without trailing newline gets one |
+
+**What v1 does *not* do** (on purpose — no silent semantic change): it never reorders or re-wraps
+statements, never normalizes spaces *between* tokens, never touches the inside of `"..."` literals or
+`//` comments (a raw TAB inside a string literal survives), and does not re-indent code to brace depth
+(that is the v2 item, together with continuation-line detection).
+
+```
+strata fmt <file.core> ...            # formatted text on stdout
+strata fmt --check <file.core> ...    # list files needing work on stderr, exit 1 if any
+strata fmt --write <file.core> ...    # rewrite in place (only when the content changes)
+strata fmt --check --json <file...>   # {"schema_version":"1.0","command":"fmt","ok":…,"files":N,"changed":N,"failed":N}
+```
+
+Idempotent by construction (`--write` twice = one write), limited to files ≤ 256 KiB, and the whole
+in-tree tree (`git ls-files '*.core'`) is kept formatted — `scripts/test.sh` group 48 fails if a
+commit reintroduces CRLF, trailing whitespace, tab indentation or a double blank line.
+
+---
 ## 2. Testing & Mutation (`strata test`, `strata mutate`)
 
 ### `strata test`
@@ -31,6 +61,7 @@ strata test [file|dir|--all] [--coverage|--cov] [--mutate] [--full] \
 | --- | --- |
 | `file` / `dir` / `--all` | Run one `.core` file, a directory tree, or the entire workspace (`112` files / `395` tests passed, `4` skipped on `0.9.100`) |
 | `--coverage` / `--cov` | Line & branch coverage with deduplicated union across `--all` (reports `0/0 lines (n/a)` / `null` for files with no functions) |
+| coverage union (`v0.9.103`) | The union table holds **32768** line and branch records; the hash mask must match its size (`& 32767`). It used to be `& 16383` against a 32768-entry table, so past 16384 records lines were **dropped without a word** and `Coverage: x/16384` looked like a test regression (12793 "covered" lines while 405/405 tests passed). Dropped records are now counted and reported as `WARNING: coverage union table full — dropped N line and M branch records`. Per-file bitmaps are 1024 B lines + 1024 B branches (8192 slots each). |
 | `--mutate` | Runs mutation testing via `build/strata-mutate` (honoring `@mutate(N)` annotations) |
 | `--full` | Shorthand for `--coverage --mutate` |
 | `--tag T` | Run only tests annotated with `@tag("T")` (e.g. `--tag gui` for `gui_test` blocks, `--tag std`) |
@@ -41,12 +72,46 @@ strata test [file|dir|--all] [--coverage|--cov] [--mutate] [--full] \
 
 - Built-in constructs: `test "name" { ... }`, `gui_test "name" { ... }`, `assert(cond)`, `with mock orig = fake { ... }`, `@skip("reason")`, `@tag("name")`, `@mutate` / `@mutate(N)`. All compile to **0 bytes** in production builds.
 
+### `scripts/equiv.sh` — equivalence & determinism gate (`v0.9.104`)
+Every build mode emits different code: `-g` adds bounds/divisor checks, `--protect` obfuscates
+strings and drops dumpability, `--emit-seccomp` installs a static syscall filter, `--profile
+hardened` is all three, `--stack-budget` enforces a static frame budget. Nothing checked that a
+program **behaves the same** in all of them. `scripts/equiv.sh` builds two deterministic control
+programs (structs + UFCS, recursion, `[N]i64`, `buf`/slice, `f64` formatting, `%`, shifts) in each
+mode and compares **stdout and exit code** against the default build, then compares `strata run`
+against the produced binary, and finally rebuilds twice to prove the output is **bit-identical**.
+`--stack-budget 64K` runs only on the non-recursive program (it is a static policy that rejects
+unbounded recursion, not a codegen mode). The gate can fail: a program whose exit code differs
+between modes (`x / 0` → `101` with `-g`, `136` without) is caught as
+`EQUIV FAIL: … inny kod wyjscia (101 vs 136)`. Arm64 is compared only when `qemu-aarch64` exists
+(it does not in CI), and PE/Windows is out of scope — see `docs/COMPATIBILITY.md`. Runs as test.sh
+group `[46/46]`.
+
 ### `strata mutate` / `build/strata-mutate`
 ```bash
 strata mutate [file] [--json]
 build/strata-mutate <stratac_bin> [--json] [--only-annotated] [--max-mutants N] [--min-score N] <file.core>
 ```
 Mutates arithmetic/comparison/logical operators (`+↔-`, `*↔/`, `and↔or`, comparisons), recompiles with `<stratac_bin> --test`, and executes each mutant with `WNOHANG` + `SIGKILL` timeout protection. `--only-annotated` restricts mutation to `@mutate` functions (used internally by `strata test --mutate`).
+
+**Mutants that do not compile are a separate, *reported* category (`v0.9.103`).** A mutation can
+produce a program the compiler rejects (e.g. `n * 0` → `n / 0` is `E2038`). Such a mutant is
+neither killed nor survived, and it is now:
+
+- printed as it happens, with the compiler's own first line (`compile error: mutant #1 (file:line:col
+  in fn f, BinOp '*' -> '/') was rejected by the compiler:` + the `stratac` message and `E`-code),
+- counted in the summary (`Compile errors: N (excluded from the score)`) and listed as
+  `[COMPILE ERROR #N]` after the `[SURVIVED #N]` block,
+- exposed in `--json` as `compile_errors` **and** the `compile_error_mutants` array
+  (`{id, function, line, column, kind, original, mutated}`),
+- and it can no longer fake a green run: when nothing compiled, `mutation_score` is `null`
+  (not `100.0`), the tool prints `error: no mutant compiled — the mutation score would be
+  meaningless`, and exits `1`. More than half of the mutants failing to compile is also an error
+  (`the mutations are not being checked at all`). Before `v0.9.103` a file whose every mutant was
+  rejected by the compiler reported `"ok": true`, `"mutation_score": 100.0` and exit `0`.
+
+A failing **baseline** (unmutated source) now shows the compiler's message too, not just
+`error: Baseline tests failed to compile`.
 
 ---
 
@@ -136,6 +201,10 @@ strata dev proc dump <session> [--json]
   change `hardened` enabled `-g` and string obfuscation only, i.e. it added symbols instead of
   removing attack surface. `hardened` fails closed: if the reachable syscall set cannot be expressed
   as a static seccomp allowlist (dynamic syscalls in `core1`), the build is rejected.
+  Because every ELF program now reads `getrlimit(RLIMIT_STACK)` once at startup for the stack
+  guard (`v0.9.103`), the map every program reports — `xray --json`'s `"syscalls"`, the `verify`
+  policy and the `--emit-seccomp` allowlist — contains `97`. The call happens before `main`, so it
+  stays in the map even for programs that later turn the guard off with `thread_spawn`.
 - **Safety:** `attach` verifies PID start ticks and refuses non-dumpable targets (`--protect` / `PR_SET_DUMPABLE=0` → `E_PROD_BINARY`). Sessions attached with `--profile observe` block mutating signals (`E_FORBIDDEN_PROFILE`). Subsequent ops always take `<session>`, never a raw PID.
 - **Error codes:** `E_BAD_ARGS`, `E_BAD_PID`, `E_BAD_SESSION`, `E_NO_SESSION`, `E_NO_PROCESS`, `E_PROD_BINARY`, `E_FORBIDDEN_PROFILE`, `E_EXITED`, `E_BAD_OP`, `E_KILL_FAILED`.
 

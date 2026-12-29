@@ -121,10 +121,6 @@ fn a64_emit_asrv(rd: i64, rn: i64, rm: i64) {
     emit_u32(0x9AC02800 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31))
 }
 
-fn a64_emit_lsrv(rd: i64, rn: i64, rm: i64) {
-    emit_u32(0x9AC02400 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31))
-}
-
 fn a64_emit_cmp(rn: i64, rm: i64) {
     emit_u32(0xEB00001F | ((rm & 31) << 16) | ((rn & 31) << 5))
 }
@@ -286,6 +282,14 @@ fn a64_patch_cb19(pos: i64, target: i64) {
     orig = a64_rd_u32(pos) & 0xFF00001F
     disp = (target - pos) >> 2
     a64_patch_u32(pos, orig | ((disp & 0x7FFFF) << 5))
+}
+
+# B.cond (skok warunkowy, imm19 w bitach 5..23 — ten sam uklad co CBZ, wiec `a64_patch_cb19`
+# zachowuje pole `cond` w bitach 0..3). Potrzebne do sprawdzenia zakresu `i64(<f64>)`.
+fn a64_emit_bcond_placeholder(cond: i64) -> i64 {
+    p = g_code_len
+    emit_u32(0x54000000 | (cond & 0xF))
+    return p
 }
 
 fn a64_emit_svc0() {

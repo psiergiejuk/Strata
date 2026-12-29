@@ -409,7 +409,7 @@ fn diag_emit_at_loc() {
         diag_write_u64(g_dl_line)
         file_write(2, ":")
         diag_write_u64(g_dl_col)
-        file_write(2, ": error: ")
+        if g_diag_is_warn == 1 { file_write(2, ": warning: ") } else { file_write(2, ": error: ") }
         if g_diag_msg_len > 0 { file_write_buf(2, g_diag_msg, g_diag_msg_len) }
         if g_diag_code_len > 0 {
             file_write(2, " [")
@@ -424,7 +424,11 @@ fn diag_emit_at_loc() {
             file_write(2, "\n")
         }
     }
-    g_err_cnt += 1
+    if g_diag_is_warn == 1 {
+        g_diag_is_warn = 0
+    } else {
+        g_err_cnt += 1
+    }
 }
 
 fn diag_eat_req(k: i64, open_tok: i64) {
@@ -485,6 +489,9 @@ fn diag_unres_call(ns: i64, nl: i64, req_mod: i64) {
     dm_span(ns, nl)
     dm_ch(39)
     diag_suggest_fn(req_mod, ns, nl)
+    # Brak importu: jeśli funkcja o tej samej nazwie istnieje w innym module, powiedz to wprost
+    # (do v0.9.104 „undefined function” nie zdradzało, że chodzi o brakujący `import`).
+    if req_mod == 0 and g_diag_hint_len == 0 { diag_hint_module_prefix(ns) }
     diag_compute_loc(ns)
     diag_emit_at_loc()
 }
@@ -514,6 +521,17 @@ fn diag_bad_col(tid: i64, tidx: i64, cs: i64, cl: i64) {
 fn diag_bad_member(tidx: i64, ns: i64, nl: i64, is_store: i64) {
     dm_clear()
     dh_clear()
+    # Znana nazwa, ale nie struktura/tabela/moduł: `var z: i64` + `z.len` nie jest
+    # „unknown struct, table, or module" (E2003), tylko E2049 z prawdziwym powodem.
+    if diag_name_known(ns, nl) == 1 {
+        dc_set("E2049")
+        dm_str("'")
+        dm_span(ns, nl)
+        dm_str("' is a single value, so it has no members")
+        dh_str("`.len` works on bufs, `[N]i64` arrays, slices and strings; `.field` needs a struct variable")
+        diag_emit_cur(tidx)
+        return
+    }
     dc_set("E2003")
     if is_store == 1 {
         dm_str("unknown struct or table '")
@@ -648,4 +666,460 @@ fn diag_emit_json_err() {
         diag_j_buf(1, g_diag_hint_len)
     }
     file_write(1, "\"\n}\n")
+}
+
+# --- Typy f64 vs i64: mieszanie jest BŁĘDEM, nie cichą konwersją -----------------
+# Zgłoszenie użytkownika: `var c: i64 = 2.5` wyglądało na poprawny kod i dawało
+# 4612811918334230528 (surowe bity f64), `half(10)` dla `fn half(x: f64)` przechodziło
+# bez słowa, a `return 1.5` w `-> i64` zwracało bity. Konwersje muszą być jawne:
+# `i64(x)` / `f64(x)`.
+fn find_fn_param_pf(fid: i64, p_idx: i64) -> i64 {
+    if fid < 0 { return 0 }
+    i = g_fn_pf_cnt - 1
+    loop i >= 0 {
+        if fn_pf.fid[i] == fid and fn_pf.p_idx[i] == p_idx { return fn_pf.kind[i] }
+        i -= 1
+    }
+    return 0
+}
+
+fn note_fn_param_pf(fid: i64, p_idx: i64, kind: i64) {
+    if g_fn_pf_cnt >= 16384 { return }
+    i = g_fn_pf_cnt
+    fn_pf.fid[i] = fid
+    fn_pf.p_idx[i] = p_idx
+    fn_pf.kind[i] = kind
+    g_fn_pf_cnt = i + 1
+}
+
+fn diag_type_mix(tidx: i64, code: []u8, msg: []u8) {
+    diag_err(tidx, code, msg)
+}
+
+# `return`: zadeklarowany typ funkcji vs typ zwracanego wyrażenia (f64 / i64).
+# Zgłoszenie: `fn f() -> i64 { return 1.5 }` zwracało surowe bity f64 i milczało.
+fn check_ret_type_mix(tidx: i64) {
+    if g_cur_fid_p1 <= 0 { return }
+    cf = g_cur_fid_p1 - 1
+    if fns.ret_i64[cf] == 1 and g_expr_is_f64 == 1 {
+        diag_type_mix(tidx, "E2030", "this fn returns i64, but the value is f64: write `return i64(expr)` (f64 -> i64 is never implicit)")
+    }
+    if fns.ret_f64[cf] == 1 and g_expr_is_f64 == 0 {
+        diag_type_mix(tidx, "E2031", "this fn returns f64, but the value is i64: write `return f64(expr)` (i64 -> f64 is never implicit)")
+    }
+}
+
+# --- Pułapki językowe: ostrzeżenia i błędy, które wcześniej milczały ---------------
+# Zgłoszenie: „za duży literał się zawija", „literówka tworzy nową zmienną", „brak
+# return daje 0". Wszystkie trzy były ciche — program kompilował się i liczył bzdury.
+
+fn diag_warn(msg: []u8, code: []u8) {
+    file_write(2, "warning: ")
+    file_write(2, msg)
+    file_write(2, " [")
+    file_write(2, code)
+    file_write(2, "]\n")
+}
+
+# Literał całkowity, który nie mieści się w i64 (np. 99999999999999999999), zawijał się
+# do losowej wartości modulo 2^64. Wyjątek: -9223372036854775808 (prev_minus = 1), bo to
+# poprawna wartość INT64_MIN zapisana jako minus + literał.
+fn diag_lit_overflow(tidx: i64, is_float: i64) {
+    if is_float == 1 {
+        diag_err(tidx, "E2034", "f64 literal is out of range (it parses to infinity): use a smaller literal or scale it at runtime")
+    } else {
+        diag_err(tidx, "E2033", "integer literal does not fit in i64 (max 9223372036854775807, min -9223372036854775808): it used to wrap silently")
+    }
+}
+
+# Czy w zakresie tokenów [a, b) jest instrukcja `return`? Sprawdzane po sparsowaniu ciała
+# funkcji deklarującej typ zwracany — bez `return` funkcja „spada z końca" i zwraca 0.
+fn fn_range_has_return(a: i64, b: i64) -> i64 {
+    k = a
+    loop k < b and k < g_tok_cnt {
+        if tok.kind[k] == 1 and tok_is(tok.start[k], tok.length[k], "return") == 1 { return 1 }
+        k += 1
+    }
+    return 0
+}
+
+fn check_missing_return(fid: i64, fn_tok_s: i64, end_tok: i64) {
+    if fid < 0 or fid >= g_fn_cnt { return }
+    rets = 0
+    if fns.ret_i64[fid] == 1 or fns.ret_f64[fid] == 1 or fns.ret_slice[fid] == 1 { rets = 1 }
+    if fns.ret_nt_p1[fid] > 0 or fns.ret_sid_p1[fid] > 0 { rets = 1 }
+    if rets == 0 { return }
+    # Forma wyrażeniowa `fn f(...) -> i64 = expr` nie używa `return` i jest poprawna.
+    dep = 0
+    k = fn_tok_s
+    loop k < end_tok {
+        if tok.kind[k] == 4 {
+            dep += 1
+        } else if tok.kind[k] == 5 {
+            dep -= 1
+            if dep == 0 {
+                j = k + 1
+                loop tok.kind[j] == 11 or tok.kind[j] == 17 or tok.kind[j] == 1 { j += 1 }
+                if tok.kind[j] == 6 { return }
+                break
+            }
+        }
+        k += 1
+    }
+    if fn_range_has_return(fn_tok_s, end_tok) == 1 { return }
+    diag_err(fn_tok_s, "E2032", "this fn declares a return type but has no `return` statement: falling off the end yields 0/garbage — add `return`, or declare the fn as returning nothing")
+}
+
+# Odległość edycyjna <= 1 między dwiema nazwami (długość >= 3). Służy do wykrywania
+# literówek typu `totl = total + i`, które do tej pory CICHO tworzyły nową zmienną 0.
+# Nazwa "prosta" = tylko litery (bez `_` i bez cyfr). Literówki zdarzają się w słowach
+# (`totl`, `lenght`, `recieve`), a nie w nazwach strukturalnych (`id_bg1`, `row_o`, `a_ks`),
+# w których kod numeryczny ma całe rodziny — te wykluczamy z definicji, żeby lint milczał.
+fn name_is_plain(s: i64, l: i64) -> i64 {
+    i = 0
+    loop i < l {
+        ch = src[s + i]
+        if ch < 65 or ch > 122 { return 0 }
+        if ch > 90 and ch < 97 { return 0 }
+        i += 1
+    }
+    return 1
+}
+
+fn names_close(a_s: i64, a_l: i64, b_s: i64, b_l: i64) -> i64 {
+    # Tylko WSTAWIENIE albo POMINIĘCIE jednej litery — nie podstawienie.
+    # Podstawienie (`arow`/`crow`, `a_ks`/`a_rs`, `one_m_b2`/`one_m_b1`) to normalne nazwy
+    # w kodzie numerycznym i dawało kilkanaście ostrzeżeń na plik; prawdziwa literówka
+    # (`totl` zamiast `total`) to prawie zawsze zgubiona/podwojona litera.
+    if a_l < 4 or b_l < 4 { return 0 }
+    if a_l == b_l { return 0 }
+    if name_is_plain(a_s, a_l) == 0 or name_is_plain(b_s, b_l) == 0 { return 0 }
+    d = a_l - b_l
+    if d != 1 and d != 0 - 1 { return 0 }
+    ls = a_s
+    ll = a_l
+    ss = b_s
+    sl = b_l
+    if b_l > a_l {
+        ls = b_s
+        ll = b_l
+        ss = a_s
+        sl = a_l
+    }
+    i = 0
+    j = 0
+    skipped = 0
+    sk_at = 0
+    loop i < ll {
+        if j < sl and src[ls + i] == src[ss + j] {
+            i += 1
+            j += 1
+        } else {
+            skipped += 1
+            if skipped > 1 { return 0 }
+            sk_at = i
+            i += 1
+        }
+    }
+    if skipped == 0 or j != sl { return 0 }
+    # Wersjonowane nazwy (`open_tok2`, `id_bg1`, `id_i32`) i prefiksy (`slen_s` obok `len_s`)
+    # to nie literówki: wstawiona cyfra, podkreślnik albo znak na samym początku nazwy.
+    if sk_at == 0 { return 0 }
+    ch = src[ls + sk_at]
+    if ch >= 48 and ch <= 57 { return 0 }
+    if ch == 95 { return 0 }
+    return 1
+}
+
+# Ostrzega, gdy przypisanie/`var` tworzy NOWĄ zmienną, której nazwa jest o jedną literę
+# od istniejącej (klasyczna literówka). Nie zmienia semantyki — tylko mówi, co się dzieje.
+fn warn_typo_var(tidx: i64, s: i64, l: i64) {
+    if find_var_slot(s, l) >= 0 or find_gvar_idx(s, l) >= 0 { return }
+    k = g_var_cnt - 1
+    loop k >= 0 {
+        if names_close(s, l, vars.start[k], vars.length[k]) == 1 {
+            file_write(2, "warning: this creates a NEW variable '")
+            diag_span(s, l)
+            file_write(2, "' — did you mean '")
+            diag_span(vars.start[k], vars.length[k])
+            file_write(2, "'? [W1002]\n")
+            return
+        }
+        k -= 1
+    }
+    k = g_gvar_cnt - 1
+    loop k >= 0 {
+        if names_close(s, l, gvars.start[k], gvars.length[k]) == 1 {
+            file_write(2, "warning: this creates a NEW variable '")
+            diag_span(s, l)
+            file_write(2, "' — did you mean '")
+            diag_span(gvars.start[k], gvars.length[k])
+            file_write(2, "'? [W1002]\n")
+            return
+        }
+        k -= 1
+    }
+}
+
+# Statyczny (kompilacyjny) test granicy dla STAŁEGO indeksu kolumny tabeli:
+# `table t[4] { a: i64 }` + `t.a[9] = 1` przechodziło bez słowa i pisało poza tablicą
+# (a bez `-g` nie ma żadnego runtime bounds-checka). Indeksy nie-stałe dalej wymagają -g.
+fn check_static_oob_tbl(tid: i64, idx_tok: i64) {
+    if tid < 0 or tid >= g_tbl_cnt { return }
+    rows = tbls.rows[tid]
+    if tok.kind[idx_tok + 1] != 31 { return }
+    if _single_tok_imm(idx_tok) == 0 { return }
+    iv = _single_tok_imm_val(idx_tok)
+    if iv >= 0 and iv < rows { return }
+    diag_err(idx_tok, "E2036", "constant index is out of range for this table: the access is past the last row and silently corrupts memory (runtime bounds checks exist only in -g builds)")
+}
+
+# Dzielenie/moduło przez STAŁE zero: proces dostawał SIGFPE (#DE) bez żadnego komunikatu,
+# mimo że kompilator zna dzielnik przy kompilacji. Dla zmiennych runtime'owy check jest
+# tylko w `-g` (patrz `emit_panic_div0`), bo `idiv` jest w najgorętszej ścieżce.
+fn check_div_zero_lit(op: i64, ridx: i64) {
+    if op != 10 and op != 38 { return }
+    if tok.kind[ridx] != 2 { return }
+    if tok.ival[ridx] != 0 { return }
+    if op == 10 {
+        diag_err(ridx, "E2038", "division by a literal zero: the CPU raises #DE and the process dies with SIGFPE — the divisor is a compile-time constant, so this can never work")
+    } else {
+        diag_err(ridx, "E2038", "modulo by a literal zero: the CPU raises #DE and the process dies with SIGFPE — the divisor is a compile-time constant, so this can never work")
+    }
+}
+
+# Przesunięcie o >= 64 albo o liczbę ujemną: x86 maskuje licznik do 6 bitów, więc
+# `1 << 64` dawało 1, a `1 << -1` INT64_MIN — cicho, także w stałych (`const B = 1 << 70`).
+fn check_shift_lit(op: i64, ridx: i64) {
+    if op != 27 and op != 28 { return }
+    neg = 0
+    if tok.kind[ridx] == 8 and tok.kind[ridx + 1] == 2 {
+        neg = 1
+        ridx = ridx + 1
+    }
+    if tok.kind[ridx] != 2 { return }
+    if neg == 1 or tok.ival[ridx] >= 64 {
+        diag_err(ridx, "E2039", "shift count out of range: shifting an i64 by 64 or more (or by a negative count) is not defined — the CPU masks the count to 6 bits, so the result would be silently wrong")
+    }
+}
+
+# Ostrzeżenie z pozycją (file:line:col) — dotąd `diag_warn` drukował tylko tekst, więc nie
+# było widać, GDZIE. `match` bez `else` przechodził do następnej instrukcji bez słowa.
+fn diag_warn_at(tidx: i64, code: []u8, msg: []u8) {
+    g_diag_is_warn = 1
+    dm_clear()
+    dh_clear()
+    dc_set(code)
+    dm_str(msg)
+    diag_emit_cur(tidx)
+    g_diag_is_warn = 0
+}
+
+# Ile argumentów jest w wywołaniu, licząc od pierwszego tokenu PO `(`. `(`=4, `)`=5,
+# `[`=30, `]`=31, `{`=13, `}`=14, `,`=15, EOF=12.
+fn count_call_args(from_idx: i64) -> i64 {
+    if tok.kind[from_idx] == 5 { return 0 }
+    n = 1
+    d = 0
+    i = from_idx
+    loop tok.kind[i] != 12 {
+        tk = tok.kind[i]
+        if tk == 4 or tk == 30 or tk == 13 { d += 1 }
+        else if tk == 5 or tk == 14 { if d == 0 { break }; d -= 1 }
+        else if tk == 31 { if d > 0 { d -= 1 } }
+        else if tk == 15 and d == 0 { n += 1 }
+        i += 1
+    }
+    return n
+}
+
+# Konstruktor struktury z BRAKUJĄCYM argumentem (`P(1)` dla `struct P { x, y }`) uzupełniał
+# brakujące pole zerem, bez słowa. Arność funkcji jest sprawdzana (`E2004`), struktur nie była.
+fn check_struct_arity(name_idx: i64, fc: i64) {
+    n_act = count_call_args(name_idx + 2)
+    if n_act == fc { return }
+    diag_err(name_idx, "E2044", "wrong number of arguments for this struct constructor: every field must be given explicitly (missing fields used to be silently zero-filled)")
+}
+
+# Czy token startujący operand jest stringiem/slice'em: literał stringa (`kind 3`) albo
+# nazwa zarejestrowanego slicevara. Używane przy porównaniach (E2042).
+fn tok_is_slice_operand(ridx: i64) -> i64 {
+    if tok.kind[ridx] == 3 { return 1 }
+    if tok.kind[ridx] == 1 and find_slicevar_slot(tok.start[ridx], tok.length[ridx]) >= 0 { return 1 }
+    return 0
+}
+
+# `"{nope}"`: nazwa w klamrach wygląda jak interpolacja, ale nic takiego nie istnieje, więc
+# całość leci na wyjście jako tekst (`v={nope}`) — bez słowa. Wołane z `emit_print_str`
+# w miejscu, gdzie `{` jest kopiowany dosłownie.
+fn warn_unknown_interp(s_start: i64, s_len: i64, pos: i64) {
+    if pos + 2 >= s_len { return }
+    if is_ident_start_ch(src[s_start + pos + 1]) == 0 { return }
+    j = pos + 2
+    loop j < s_len and is_ident_cont_ch(src[s_start + j]) == 1 { j += 1 }
+    if j >= s_len or src[s_start + j] != 125 { return }
+    id_s = s_start + pos + 1
+    id_l = j - (pos + 1)
+    if id_l < 3 { return }
+    if find_var_slot(id_s, id_l) >= 0 or find_gvar_rw(id_s, id_l) >= 0 { return }
+    if find_const_idx(id_s, id_l) >= 0 or find_slicevar_slot(id_s, id_l) >= 0 { return }
+    if find_fvar_idx(id_s, id_l) >= 0 or find_svar_idx(id_s, id_l) >= 0 { return }
+    dm_clear()
+    dh_clear()
+    dc_set("W1005")
+    dm_str("`{")
+    dm_span(id_s, id_l)
+    dm_str("}` looks like string interpolation, but no variable of that name exists here — the braces will be printed literally")
+    diag_compute_loc(s_start + pos)
+    g_diag_is_warn = 1
+    diag_emit_at_loc()
+    g_diag_is_warn = 0
+}
+
+# Staly indeks poza granica `buf b[N]` / `var a: [N]i64`. Do v0.9.103 kompilator milczal
+# (a bez `-g` nie bylo tez sprawdzenia w runtime), wiec `b[10] = 7` w `buf b[8]` pisalo
+# 2 bajty ZA tablica i wracalo z kodem 0. Skoro indeks jest znany w czasie kompilacji,
+# to jest blad, a nie panika.
+fn guard_const_index(bid: i64, pos: i64) {
+    if tok.kind[pos] != 2 { return }
+    lim = bufs.size[bid]
+    if bufs.elem[bid] == 8 { lim = bufs.count[bid] }
+    if lim <= 0 { return }
+    v = tok.ival[pos]
+    if v < 0 or v >= lim {
+        diag_err(pos, "E2048", "constant index out of bounds: this `buf`/array has fewer elements than the index you wrote (a constant index is checked at compile time; a variable index is only checked at run time with `-g`)")
+    }
+}
+
+# Zapis `x[i] = v`, gdzie `x` nie jest ani buforem, ani tablica, ani zmienna slice'owa.
+# Do v0.9.103 bylo tu `E2003 unknown buffer 'x'` — mylace, bo problem jest ten sam co przy
+# odczycie: nazwy nie ma w zasiegu. Odczyt ma E2001, wiec zapis tez.
+fn diag_store_undeclared(tidx: i64, s: i64, l: i64) {
+    dm_clear()
+    dh_clear()
+    dc_set("E2001")
+    dm_str("undeclared variable '")
+    dm_span(s, l)
+    dm_ch(39)
+    dh_str("assigning through `x[i]` needs a `buf b[N]`, a `var a: [N]i64`, or a slice variable (`s = b[0..4]`)")
+    diag_emit_cur(tidx)
+}
+
+/// Po `E2043` (`x = [1, 2, 3]`) zwiąż `x` jako PUSTY slice, zanim resztę instrukcji zje parser.
+/// Bez tego jedno "tablica nie jest wartością" ciągnęło kaskadę: `x.len` dawało
+/// `E2003 unknown struct, table, or module 'x'`, a `x[i] = v` — `E2001 undeclared variable 'x'`.
+/// Jeden błąd, jedna przyczyna, jedno miejsce do naprawy (ten sam wzorzec, co po `E2047`).
+/// Wołane tylko dla NIEZNANEJ nazwy — istniejącej zmiennej/bufora/slice'a nie przesłaniamy.
+fn diag_bind_empty_slice(s: i64, l: i64) {
+    if find_svar_idx(s, l) >= 0 or find_buf_idx(s, l) >= 0 or find_slicevar_slot(s, l) >= 0 { return }
+    dst_e = (g_var_cnt - g_var_base) + 1
+    alloc_anon_slots(2)
+    slid_e = g_slvar_cnt
+    slicevars.start[slid_e] = s
+    slicevars.length[slid_e] = l
+    slicevars.ptr_slot[slid_e] = dst_e
+    slicevars.scope_dep[slid_e] = 0
+    slicevars.from_scope[slid_e] = 0
+    g_slvar_cnt = slid_e + 1
+    emit_hex("4831C04831D2")
+    emit_hu32("488985", 0 - dst_e * 8)
+    emit_hu32("488995", 0 - (dst_e + 1) * 8)
+}
+
+# --- E2049: operacja wymagająca kontenera na zwykłej wartości -------------------------------
+# `var z: i64 = 5` + `z[0]` / `z[0] = 1` / `z.len` mówiło odpowiednio „undeclared variable 'z'"
+# i „unknown struct, table, or module 'z'" — oba nieprawdziwe: `z` JEST zadeklarowane.
+# Pytamy więc najpierw, czy nazwa jest komukolwiek znana, a dopiero potem wybieramy komunikat.
+
+fn diag_name_known(s: i64, l: i64) -> i64 {
+    # `y = 5` (bez `var`) mieszka w `vars`, nie w `svars` — dlatego sam find_svar_idx nie wystarcza.
+    if find_var_slot(s, l) >= 0 or find_svar_idx(s, l) >= 0 { return 1 }
+    if find_gvar_idx(s, l) >= 0 { return 1 }
+    if find_fvar_idx(s, l) >= 0 or find_fgvar_idx(-1, s, l) >= 0 { return 1 }
+    if find_slicevar_idx(s, l) >= 0 or find_buf_idx(s, l) >= 0 { return 1 }
+    if find_tbl_idx(s, l) >= 0 or find_const_idx(s, l) >= 0 { return 1 }
+    return 0
+}
+
+fn diag_not_indexable(tidx: i64, s: i64, l: i64) {
+    dm_clear()
+    dh_clear()
+    dc_set("E2049")
+    dm_str("'")
+    dm_span(s, l)
+    dm_str("' is a single value, not a buffer, array or slice")
+    dh_str("indexing needs `buf b[N]`, `var a: [N]i64` or a slice variable (`s = b[0..4]`)")
+    diag_emit_cur(tidx)
+}
+
+fn diag_index_or_undef(tidx: i64, s: i64, l: i64) {
+    if diag_name_known(s, l) == 1 { diag_not_indexable(tidx, s, l) } else { diag_undef_var(tidx, s, l) }
+}
+
+fn diag_store_or_undeclared(tidx: i64, s: i64, l: i64) {
+    if diag_name_known(s, l) == 1 { diag_not_indexable(tidx, s, l) } else { diag_store_undeclared(tidx, s, l) }
+}
+
+# --- E2050: f64 w kontenerze, ktory nie jest f64 -------------------------------------------
+# `buf b[...]` to BAJTY, a `var a: [N]i64` to liczby calkowite. Zapis wartosci f64 do pierwszego
+# po cichu nie robil nic (bug zgloszony przy etapie 5.2 StrataSQL: wiersze wchodzily do bazy,
+# a kolumna REAL byla zawsze 0.0), do drugiego wpisywal surowe bity IEEE-754.
+# Oba przypadki sa teraz glosne, z konkretnym wyjsciem.
+fn diag_f64_into_int_store(tidx: i64, elem: i64) {
+    dm_clear()
+    dh_clear()
+    dc_set("E2050")
+    if elem == 1 {
+        dm_str("assigning an f64 value into a `buf`: a byte slot holds one byte, so the value would be truncated (before v0.9.104 it silently wrote 0)")
+        dh_str("use `var a: [N]f64` for f64 storage, or write the bits on purpose: `__mem_st64(p, f64_bits(v))`")
+    } else {
+        dm_str("assigning an f64 value into a `var a: [N]i64` array stores the raw IEEE-754 bits (1.5 becomes 4609434218613702656)")
+        dh_str("use `var a: [N]f64` for real f64 elements, or make the pun explicit with `f64_bits(v)`")
+    }
+    diag_emit_cur(tidx)
+}
+
+# --- literał stringa przechodzący przez koniec linii (#5 z audytu StrataSQL) ----------------
+# Do v0.9.104 taki literał dawał kaskadę (2x E1040 + E8025 + E1001), bo treść kolejnych linii
+# była leksowana jako kod. Teraz lexer domyka token na najbliższym cudzysłowie w kolejnych
+# liniach (max 64) i zgłasza JEDEN komunikat z podpowiedzią.
+fn diag_str_multiline(tidx: i64) {
+    dm_clear()
+    dh_clear()
+    dc_set("E1040")
+    dm_str("unterminated string literal: the closing quote is on a later line (a string cannot span lines)")
+    dh_str("a `\"...\"` string cannot span lines — keep it on one line and use `\\n` inside it")
+    diag_emit_cur(tidx)
+}
+
+# --- brakujący `import` (#6): funkcja istnieje, ale w innym module --------------------------
+fn diag_hint_module_prefix(ns: i64) {
+    d = ns - 1
+    loop d > 0 and (src[d] == 32 or src[d] == 9 or src[d] == 10) { d -= 1 }
+    if d < 1 or src[d] != 46 { return }
+    e = d - 1
+    s0 = e
+    loop s0 >= 0 and (is_ident_cont_ch(src[s0]) == 1 or src[s0] == 46) { s0 -= 1 }
+    s0 += 1
+    n = e - s0 + 1
+    if n <= 0 or n > 64 { return }
+    dh_str("`")
+    dh_span(s0, n)
+    dh_str("` is not an imported module — add `import std.")
+    dh_span(s0, n)
+    dh_str("` at the top for the standard library (or the matching `import` for a local module)")
+}
+
+# --- E2052: kopiowanie wartości struktury między różnymi typami ------------------------------
+fn diag_struct_copy_mismatch(tidx: i64, from_sid: i64, to_sid: i64) {
+    dm_clear()
+    dh_clear()
+    dc_set("E2052")
+    dm_str("cannot copy a `")
+    if from_sid >= 0 and from_sid < g_struct_cnt { dm_span(structs.start[from_sid], structs.length[from_sid]) }
+    dm_str("` value into a `")
+    if to_sid >= 0 and to_sid < g_struct_cnt { dm_span(structs.start[to_sid], structs.length[to_sid]) }
+    dm_str("`: struct values are copied field by field, so both sides must have the same type")
+    dh_str("copy the fields you need (`p.x = q.x`) or construct a new value (`p = Target(q.x, q.y)`)")
+    diag_emit_cur(tidx)
 }

@@ -190,7 +190,8 @@ fn emit_sib_buf_load_reg(rg: i64, elem: i64) {
 
 # `var a: [N]f64`: do tablicy trafia 8-bajtowy bit-wzorzec IEEE-754, więc całkowitoliczbowe
 # wyrażenie po prawej trzeba najpierw przekonwertować (`cvtsi2sd`), tak jak przy skalarnym `f64`.
-fn emit_buf_store_f64_coerce(bid: i64) {
+fn emit_buf_store_f64_coerce(bid: i64, st_idx: i64) {
+    if g_expr_is_f64 == 1 and bufs.is_f64[bid] == 0 { diag_f64_into_int_store(st_idx, bufs.elem[bid]) }
     if bufs.elem[bid] == 8 and bufs.is_f64[bid] == 1 and g_expr_is_f64 == 0 {
         emit_hex("F2480F2AC066480F7EC0")
         g_expr_is_f64 = 1
@@ -198,6 +199,7 @@ fn emit_buf_store_f64_coerce(bid: i64) {
 }
 
 fn emit_buf_store_stmt(bid: i64, idx: i64) {
+    guard_const_index(bid, idx + 2)
     is_arr_w = bufs.elem[bid]
     g_tok_i = idx + 2
     if bufs.in_bss[bid] == 1 {
@@ -206,7 +208,7 @@ fn emit_buf_store_stmt(bid: i64, idx: i64) {
             g_tok_i += 2
             eat(6)
             parse_expr()
-            emit_buf_store_f64_coerce(bid)
+            emit_buf_store_f64_coerce(bid, idx)
             emit_bss_const_store(bufs.ro_off[bid] + bc * is_arr_w, 6, is_arr_w)
             return
         }
@@ -216,7 +218,7 @@ fn emit_buf_store_stmt(bid: i64, idx: i64) {
         g_tok_i += 2
         eat(6)
         parse_expr()
-        emit_buf_store_f64_coerce(bid)
+        emit_buf_store_f64_coerce(bid, idx)
         emit_load_buf_ptr_rcx(bid)
         emit_sib_buf_store_reg(brg, is_arr_w)
         return
@@ -227,7 +229,7 @@ fn emit_buf_store_stmt(bid: i64, idx: i64) {
     eat(31)
     eat(6)
     parse_expr()
-    emit_buf_store_f64_coerce(bid)
+    emit_buf_store_f64_coerce(bid, idx)
     emit_u8(0x5A)
     emit_load_buf_ptr_rcx(bid)
     if is_arr_w == 8 {
@@ -1026,6 +1028,10 @@ fn loop_reg_enter(start_tok: i64) -> i64 {
                             if tok.kind[p_i + 3] == 29 and tok_is(r0s, r0l, "os") == 1 { bad_rhs = 1 }
                         }
                         if bad_rhs == 0 {
+                            # Pre-rejestracja wyprzedza normalny parser przypisań, więc bez
+                            # tego wywołania literówka WEWNĄTRZ pętli nie była zgłaszana
+                            # (`totl` w ciele pętli przechodziło w ciszy).
+                            warn_typo_var(p_i, ps, pl)
                             find_or_add_var(ps, pl)
                             nloc = g_var_cnt - g_var_base
                         }
@@ -1241,6 +1247,10 @@ fn _pow2_shift(v: i64) -> i64 {
 }
 
 fn try_peep_binop(op: i64) -> i64 {
+    # W `-g` dzielenie/moduło musi iść ścieżką z runtime'owym checkiem dzielnika
+    # (`emit_idiv_checked`): peephole emitował `idiv` własnym kodem i gubił panic,
+    # więc `x / 0` dalej kończyło się SIGFPE-em mimo `-g`.
+    if g_bounds_chk == 1 and (op == 10 or op == 38) { return 0 }
     if op == 7 and try_peep_add_lea_scaled(g_code_len - 8, op) == 1 { return 1 }
     p = g_push_pos
     if p < 0 or code[p] != 0x50 { return 0 }

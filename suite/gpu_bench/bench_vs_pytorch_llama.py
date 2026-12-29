@@ -125,6 +125,41 @@ def check_runtime(info, allow_software):
     return False
 
 
+def parse_strata_line(kv):
+    """`klucz=wartość ...` z linii STRATA_GPU_RESULT -> (n, słownik z milisekundami).
+
+    Wydzielone z `run_strata`, żeby self-test mógł sprawdzić przelicznik ns -> ms bez GPU.
+    STRATA raportuje SUROWE nanosekundy na całą pętlę; na ms dzielimy dopiero tutaj
+    (wcześniej STRATA dzieliła do µs liczbami całkowitymi i ucinała wynik).
+    """
+    n = int(kv["size"])
+    it = int(kv["iters"])
+
+    def ms(key):
+        return float(kv.get(key, 0)) / 1e6 / it
+
+    return n, {
+        "iters": it,
+        "warmup": int(kv.get("warmup", 0)),
+        "gemm_ms": ms("gemm_into_ns"),
+        "gemm_alloc_ms": ms("gemm_alloc_ns"),
+        "fgelu_ms": ms("fgelu_into_ns"),
+        "softmax_ms": ms("softmax_into_ns"),
+        "softmax_alloc_ms": ms("softmax_alloc_ns"),
+        "layernorm_ms": ms("layernorm_into_ns"),
+        "ffn_ms": ms("ffn_into_ns"),
+        "ffn_alloc_ms": ms("ffn_alloc_ns"),
+        "fp16_ms": ms("fp16_into_ns"),
+        "ewise_ms": ms("ewise_into_ns"),
+        "upload_ms": ms("upload_ns"),
+        "alloc_ms": ms("alloc_ns"),
+        "gflops": float(kv.get("gemm_gflops_x10", 0)) / 10.0,
+        "fp16_gflops": float(kv.get("fp16_gflops_x10", 0)) / 10.0,
+        "chk": {k[:-9]: int(v) for k, v in kv.items() if k.endswith("_chk_x1e3")},
+        "err": {k[:-9]: int(v) for k, v in kv.items() if k.endswith("_err_x1e6")},
+    }
+
+
 def run_strata(allow_software=False):
     exe = strata_exe()
     if not exe:
@@ -141,21 +176,12 @@ def run_strata(allow_software=False):
     for line in p.stdout.splitlines():
         if line.startswith("STRATA_GPU_RESULT"):
             kv = dict(re.findall(r"(\w+)=([\d.]+)", line))
-            n = int(kv["size"])
-            results[n] = {
-                "gemm_ms": float(kv["gemm_us"]) / 1000.0,
-                "fgelu_ms": float(kv["fgelu_us"]) / 1000.0,
-                "softmax_ms": float(kv["softmax_us"]) / 1000.0,
-                "layernorm_ms": float(kv["layernorm_us"]) / 1000.0,
-                "ffn_ms": float(kv["ffn_us"]) / 1000.0,
-                "fp16_ms": float(kv.get("fp16_us", 0.0)) / 1000.0,
-                "gflops": float(kv["gemm_gflops"]),
-                "fp16_gflops": float(kv.get("fp16_gflops", 0.0)),
-            }
+            n, parsed = parse_strata_line(kv)
+            results[n] = parsed
     return results
 
 
-def run_pytorch():
+def run_pytorch(warmup=32):
     try:
         import torch
         import torch.nn.functional as F
@@ -174,19 +200,27 @@ def run_pytorch():
 
     results = {}
     for n, iters in [(512, 20), (1024, 10)]:
-        A = torch.randn(n, n, device=dev, dtype=torch.float32) * 0.05
-        B = torch.randn(n, n, device=dev, dtype=torch.float32) * 0.05
-        W2 = torch.randn(n, n, device=dev, dtype=torch.float32) * 0.05
+        torch.manual_seed(11 + n)
+        # Ta sama skala i rozkład co STRATA (`rand_uniform_2d(n, n, seed, 0.5)`), żeby softmaxy
+        # i błędy numeryczne były porównywalne między backendami.
+        A = torch.rand(n, n, device=dev, dtype=torch.float32) * 0.5
+        B = torch.rand(n, n, device=dev, dtype=torch.float32) * 0.5
+        W2 = torch.rand(n, n, device=dev, dtype=torch.float32) * 0.5
         gamma = torch.ones(n, device=dev, dtype=torch.float32)
         beta = torch.zeros(n, device=dev, dtype=torch.float32)
 
-        # Warmup
-        for _ in range(3):
+        # Warmup — TA SAMA liczba iteracji co STRATA (BENCH_WARMUP=32 w strata_gpu_bench.core).
+        # Trzy iteracje nie podnoszą zegara T4 z P8 do P0, więc wcześniej PyTorch mierzył
+        # na wolniejszym taktowaniu, a STRATA na rozgrzanym.
+        for _ in range(warmup):
             c = A @ B
             h = F.gelu(c, approximate="tanh")
             _ = F.softmax(c, dim=-1)
             _ = F.layer_norm(A, (n,), gamma, beta, eps=1e-5)
         sync()
+
+        C_out = torch.empty(n, n, device=dev, dtype=torch.float32)
+        E_out = torch.empty(n, n, device=dev, dtype=torch.float32)
 
         def bench(fn):
             t0 = time.perf_counter()
@@ -195,7 +229,11 @@ def run_pytorch():
             sync()
             return (time.perf_counter() - t0) * 1000.0 / iters
 
+        # Tryb "alloc" = domyślny PyTorch (nowy tensor na każdą iterację).
+        # Tryb "into" = zapis do prealokowanego bufora (`out=`), czyli to, co STRATA robi w `*_into`.
+        # Bez tego porównania tabela zestawiała jabłka z gruszkami.
         gemm_ms = bench(lambda: A @ B)
+        gemm_into_ms = bench(lambda: torch.matmul(A, B, out=C_out))
         fgelu_ms = bench(lambda: F.gelu(A @ B, approximate="tanh"))
         sm_ms = bench(lambda: F.softmax(A, dim=-1))
         ln_ms = bench(lambda: F.layer_norm(A, (n,), gamma, beta, eps=1e-5))
@@ -205,29 +243,61 @@ def run_pytorch():
                 dim=-1,
             )
         )
+        ewise_ms = bench(lambda: torch.add(A, B, out=E_out))
+        alloc_ms = bench(lambda: torch.empty(n, n, device=dev, dtype=torch.float32).fill_(0.0))
+
+        # Weryfikacja: GEMM kontra referencja f64 na CPU (ten sam fragment 128x128 co STRATA)
+        # + suma wiersza softmaxu = 1 + sumy kontrolne wyników (x1000, jak w STRATA).
+        sub = 128
+        ref = (A[:sub, :sub].double().cpu() @ B[:sub, :sub].double().cpu()).float()
+        got = (A @ B)[:sub, :sub].float().cpu()
+        err_gemm = int(round(float((got - ref).abs().max()) * 1e6))
+        sm_full = F.softmax(A, dim=-1)
+        err_sm = int(round(float((sm_full.sum(dim=-1) - 1.0).abs().max()) * 1e6))
+        ffn_out = F.softmax(
+            F.gelu(F.layer_norm(A, (n,), gamma, beta, eps=1e-5) @ B, approximate="tanh") @ W2, dim=-1
+        )
+        err_ffn = int(round(float((ffn_out.sum(dim=-1) - 1.0).abs().max()) * 1e6))
+        chk = {
+            "gemm": int(round(float((A @ B).double().sum()) * 1000.0)),
+            "softmax": int(round(float(sm_full.double().sum()) * 1000.0)),
+            "ffn": int(round(float(ffn_out.double().sum()) * 1000.0)),
+        }
         A16 = A.half() if use_cuda else A
         B16 = B.half() if use_cuda else B
         if use_cuda:
-            for _ in range(3):
+            for _ in range(warmup):
                 _ = A16 @ B16
             sync()
         fp16_ms = bench(lambda: A16 @ B16) if use_cuda else 0.0
         fp16_gflops = ((2.0 * n * n * n) / (fp16_ms * 1e-3) / 1e9) if fp16_ms > 0 else 0.0
         gflops = (2.0 * n * n * n) / (gemm_ms * 1e-3) / 1e9
         results[n] = {
+            "iters": iters,
+            "warmup": warmup,
             "gemm_ms": gemm_ms,
+            "gemm_alloc_ms": gemm_ms,
+            "gemm_into_ms": gemm_into_ms,
             "fgelu_ms": fgelu_ms,
             "softmax_ms": sm_ms,
+            "softmax_alloc_ms": sm_ms,
             "layernorm_ms": ln_ms,
             "ffn_ms": ffn_ms,
+            "ffn_alloc_ms": ffn_ms,
+            "ewise_ms": ewise_ms,
+            "alloc_ms": alloc_ms,
             "fp16_ms": fp16_ms,
             "gflops": gflops,
             "fp16_gflops": fp16_gflops,
+            "chk": chk,
+            "err": {"gemm": err_gemm, "softmax": err_sm, "ffn": err_ffn},
         }
         print(
             f"PYTORCH_RESULT size={n} gemm={gemm_ms:.3f}ms ({gflops:.1f} GFLOP/s) "
             f"fp16={fp16_ms:.3f}ms ({fp16_gflops:.1f} GFLOP/s) "
-            f"fgelu={fgelu_ms:.3f}ms softmax={sm_ms:.3f}ms layernorm={ln_ms:.3f}ms ffn={ffn_ms:.3f}ms"
+            f"gemm_into={gemm_into_ms:.3f}ms fgelu={fgelu_ms:.3f}ms softmax={sm_ms:.3f}ms "
+            f"layernorm={ln_ms:.3f}ms ffn={ffn_ms:.3f}ms ewise={ewise_ms:.3f}ms alloc={alloc_ms:.3f}ms "
+            f"warmup={warmup} chk_gemm={chk['gemm']} err_gemm_x1e6={err_gemm} err_sm_x1e6={err_sm} err_ffn_x1e6={err_ffn}"
         )
     return results, f"PyTorch ({'CUDA' if use_cuda else 'CPU'})"
 
@@ -380,22 +450,43 @@ def run_llama(build_llama: bool):
     return results, f"llama.cpp ({'CUDA' if has_nvcc else 'CPU'})"
 
 
+def _ms(res, n, key):
+    if n not in res or key not in res[n] or not res[n][key]:
+        return "—"
+    return f"{res[n][key]:.3f} ms"
+
+
 def print_table(strata_res, torch_res, torch_label, llama_res, llama_label):
     print("\n================ COMPARISON TABLE (lower ms is better) ================")
+    print("Każdy wiersz porównuje TEN SAM tryb alokacji po obu stronach:")
+    print("  into = zapis do prealokowanego bufora (`*_into` / `out=` w PyTorch)")
+    print("  alloc = nowy tensor na każdą iterację (domyślne PyTorch)")
+    print("  †     = PyTorch nie ma wariantu `out=` dla tej operacji; po jego stronie jest alloc,")
+    print("          po stronie STRATY into — różnicę widać w wierszu „allocation overhead”.")
     for n in (512, 1024):
         print(f"\n### {n}x{n} f32")
-        print(f"| Op | STRATA GPU | {torch_label} | {llama_label} |")
+        it_s = strata_res.get(n, {}).get("iters", "?")
+        it_t = torch_res.get(n, {}).get("iters", "?")
+        print(f"_iters: STRATA {it_s}, PyTorch {it_t}; warmup: "
+              f"STRATA {strata_res.get(n, {}).get('warmup', '?')}, PyTorch {torch_res.get(n, {}).get('warmup', '?')}_")
+        print(f"| Op (tryb) | STRATA GPU | {torch_label} | {llama_label} |")
         print("|---|---:|---:|---:|")
-        for label, key in [
-            ("GEMM", "gemm_ms"),
-            ("Fused GEMM+GELU", "fgelu_ms"),
-            ("Softmax", "softmax_ms"),
-            ("LayerNorm", "layernorm_ms"),
-            ("Full FFN Block (4 ops)", "ffn_ms"),
-        ]:
-            s = f"{strata_res[n][key]:.3f} ms" if n in strata_res else "—"
-            t = f"{torch_res[n][key]:.3f} ms" if n in torch_res else "—"
-            l = f"{llama_res[n][key]:.3f} ms" if n in llama_res else "—"
+        rows = [
+            ("GEMM (alloc)", "gemm_alloc_ms", "gemm_alloc_ms", "gemm_ms"),
+            ("GEMM (into)", "gemm_ms", "gemm_into_ms", "gemm_ms"),
+            ("Fused GEMM+GELU (into †)", "fgelu_ms", "fgelu_ms", "fgelu_ms"),
+            ("Softmax (alloc)", "softmax_alloc_ms", "softmax_alloc_ms", "softmax_ms"),
+            ("Softmax (into †)", "softmax_ms", "softmax_alloc_ms", "softmax_ms"),
+            ("LayerNorm (into †)", "layernorm_ms", "layernorm_ms", "layernorm_ms"),
+            ("Full FFN Block, 4 ops (alloc)", "ffn_alloc_ms", "ffn_alloc_ms", "ffn_ms"),
+            ("Full FFN Block, 4 ops (into †)", "ffn_ms", "ffn_alloc_ms", "ffn_ms"),
+            ("Elementwise add (into)", "ewise_ms", "ewise_ms", "ewise_ms"),
+            ("allocation overhead (empty+free, 1 bufor)", "alloc_ms", "alloc_ms", "alloc_ms"),
+        ]
+        for label, sk, tk, lk in rows:
+            s = _ms(strata_res, n, sk)
+            t = _ms(torch_res, n, tk)
+            l = _ms(llama_res, n, lk) if lk else "—"
             print(f"| {label} | {s} | {t} | {l} |")
         sg = f"{strata_res[n]['gflops']:.1f} GFLOP/s" if n in strata_res else "—"
         tg = f"{torch_res[n]['gflops']:.1f} GFLOP/s" if n in torch_res else "—"
@@ -405,15 +496,92 @@ def print_table(strata_res, torch_res, torch_label, llama_res, llama_label):
         t16 = f"{torch_res[n]['fp16_ms']:.3f} ms ({torch_res[n]['fp16_gflops']:.1f} GF/s)" if n in torch_res and torch_res[n].get("fp16_ms", 0) > 0 else "—"
         print(f"| **FP16 Tensor Core GEMM** | **{s16}** | **{t16}** | — |")
 
+    # --- Weryfikacja poprawności: bez tego "szybciej" mogło znaczyć "liczy śmieci".
+    print("\n================ CORRECTNESS VERIFICATION (max error * 1e6) ================")
+    print("GEMM: |GPU - referencja f64 na CPU| na fragmencie 128x128. Softmax/FFN: |suma wiersza - 1|.")
+    print("| Op | STRATA | PyTorch | werdykt |")
+    print("|---|---:|---:|---|")
+    for n in (512, 1024):
+        for op, label in [("gemm", "GEMM"), ("softmax", "Softmax"), ("ffn", "Full FFN")]:
+            s = strata_res.get(n, {}).get("err", {}).get(op)
+            t = torch_res.get(n, {}).get("err", {}).get(op)
+            if s is None and t is None:
+                continue
+            worst = max([v for v in (s, t) if v is not None])
+            verdict = "OK" if worst <= 1000 else "PODEJRZANE — sprawdź jądro"
+            sv = "—" if s is None else str(s)
+            tv = "—" if t is None else str(t)
+            print(f"| {n}x{n} {label} | {sv} | {tv} | {verdict} |")
+    print("\nSumy kontrolne (`*_chk_x1e3`, suma elementów * 1000) są liczone PER BACKEND — STRATA")
+    print("i PyTorch generują dane z różnych RNG, więc ich równość nie jest wymagana; służą do")
+    print("wykrycia, że któraś strona policzyła inny rozmiar/inną liczbę iteracji.")
+    for n in (512, 1024):
+        s = strata_res.get(n, {}).get("chk")
+        t = torch_res.get(n, {}).get("chk")
+        if s and t:
+            print(f"  {n}x{n}: STRATA gemm={s.get('gemm')} softmax={s.get('softmax')} ffn={s.get('ffn')} | "
+                  f"PyTorch gemm={t.get('gemm')} softmax={t.get('softmax')} ffn={t.get('ffn')}")
+
+
+SAMPLE_LINE = (
+    "STRATA_GPU_RESULT size=512 iters=20 warmup=32 gemm_into_ns=40000000 gemm_alloc_ns=60000000 "
+    "fgelu_into_ns=50000000 softmax_into_ns=8000000 softmax_alloc_ns=12000000 layernorm_into_ns=9000000 "
+    "ffn_into_ns=120000000 ffn_alloc_ns=180000000 fp16_into_ns=20000000 ewise_into_ns=4000000 "
+    "upload_ns=1000000 alloc_ns=2000000 gemm_chk_x1e3=123456789 softmax_chk_x1e3=512123 "
+    "ffn_chk_x1e3=512456 gemm_err_x1e6=3 softmax_err_x1e6=1 ffn_err_x1e6=2 gemm_gflops_x10=67 "
+    "fp16_gflops_x10=134"
+)
+
+
+def self_test():
+    """Bramka bez GPU: parser i tabela muszą działać, a ns -> ms musi się zgadzać.
+
+    Uruchamiane z `scripts/test.sh`, żeby zmiana formatu linii STRATA_GPU_RESULT nie
+    rozjechała po cichu runnera (wcześniej parser czytał `*_us`, więc każda zmiana
+    jednostek przechodziła niezauważona do momentu ręcznego uruchomienia na GPU).
+    """
+    import re as _re
+    kv = dict(_re.findall(r"(\w+)=([\d.]+)", SAMPLE_LINE))
+    n, r = parse_strata_line(kv)
+    assert n == 512, n
+    assert r["iters"] == 20 and r["warmup"] == 32, r
+    assert abs(r["gemm_ms"] - 2.0) < 1e-9, r["gemm_ms"]        # 40 ms / 20 iteracji
+    assert abs(r["gemm_alloc_ms"] - 3.0) < 1e-9, r["gemm_alloc_ms"]
+    assert abs(r["gflops"] - 6.7) < 1e-9, r["gflops"]
+    assert r["chk"]["gemm"] == 123456789 and r["err"]["gemm"] == 3, (r["chk"], r["err"])
+    # Kolejność kluczy w linii nie ma znaczenia (dict), ale brak `iters` musi być głośny.
+    try:
+        parse_strata_line({"size": "512"})
+        raise SystemExit("FAIL: brak `iters` przeszedł bez błędu")
+    except KeyError:
+        pass
+    torch_res = {512: dict(r)}
+    torch_res[512].update({"gemm_into_ms": 2.5, "gemm_alloc_ms": 3.2, "wise": 0})
+    print("self-test: parser + tabela")
+    print_table({512: r}, torch_res, "PyTorch (fake)", {}, "llama.cpp (fake)")
+    print("SELF-TEST OK")
+
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--build-llama", action="store_true", help="Clone & build llama.cpp ggml in /tmp")
     ap.add_argument("--allow-software", action="store_true",
                      help="nie odrzucaj liczb STRATA z fallbacku software (Vulkan/llvmpipe)")
+    ap.add_argument("--self-test", action="store_true",
+                     help="sprawdź parser i tabelę bez GPU (bramka w scripts/test.sh)")
     args = ap.parse_args()
+    if args.self_test:
+        self_test()
+        return
     s_res = run_strata(args.allow_software)
-    t_res, t_lbl = run_pytorch()
+    # Liczbę rozgrzewek bierzemy Z WYNIKU STRATY, żeby oba pomiary nie mogły się rozjechać
+    # (wcześniej: STRATA 32, PyTorch 3).
+    warmup = 32
+    for r in s_res.values():
+        if r.get("warmup"):
+            warmup = r["warmup"]
+            break
+    t_res, t_lbl = run_pytorch(warmup)
     l_res, l_lbl = run_llama(args.build_llama)
     print_table(s_res, t_res, t_lbl, l_res, l_lbl)
 
