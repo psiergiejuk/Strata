@@ -3,6 +3,41 @@
 # enum, Option/Result (?, Some/None/Ok/Err), atomics, __mem_ld64/st64, std.sys syscalls,
 # >8 AAPCS64 parameters, recursion, and module-qualified calls.
 
+# v0.9.103: `i64(<f64>)` na linux-arm64. Do tej rundy `fcvtzs` saturowal po cichu
+# (INT64_MIN/MAX) — ta sama pułapka, którą na x86-64 zamyka `emit_i64_range_check`.
+# `fcmp` + `b.hs` łapie `x >= 2^63` ORAZ NaN (dla unordered C=1), `fcmp` + `b.lo` resztę.
+# Komunikat i kod wyjścia są identyczne jak na x86-64 (write(2, …) + exit(101)).
+fn a64_emit_panic_f64_to_i64() {
+    msg_off = g_a64_i64msg_p1 - 1
+    if g_a64_i64msg_p1 == 0 {
+        msg_off = ro_put_str("PANIC: f64 value does not fit in i64\n")
+        g_a64_i64msg_p1 = msg_off + 1
+    }
+    a64_emit_movz(0, 2, 0)
+    a64_emit_addr_reloc(1, msg_off, 0)
+    a64_emit_imm64(2, 37)
+    a64_emit_syscall_nr(64)
+    a64_emit_movz(0, 101, 0)
+    a64_emit_syscall_nr(93)
+}
+
+# d0 = wartość f64. x2 i d1 są w tym miejscu martwe (scratch — patrz a64_parse_add).
+fn a64_emit_i64_range_check() {
+    a64_emit_movz(2, 0x43E0, 3)
+    a64_emit_fmov_d_x(1, 2)
+    a64_emit_fcmp_d(0, 1)
+    p_hi = a64_emit_bcond_placeholder(2)
+    a64_emit_movz(2, 0xC3E0, 3)
+    a64_emit_fmov_d_x(1, 2)
+    a64_emit_fcmp_d(0, 1)
+    p_lo = a64_emit_bcond_placeholder(3)
+    p_done = a64_emit_b_placeholder()
+    a64_patch_cb19(p_hi, g_code_len)
+    a64_patch_cb19(p_lo, g_code_len)
+    a64_emit_panic_f64_to_i64()
+    a64_patch_b26(p_done, g_code_len)
+}
+
 fn a64_slot_off(slot: i64) -> i64 {
     return 0 - (slot + 1) * 8
 }
@@ -247,6 +282,7 @@ fn a64_parse_atom() {
                 g_tok_i = idx + 2; a64_parse_or(); eat_req(5)
                 if g_a64_expr_f64 == 1 {
                     a64_emit_fmov_d_x(0, 0)
+                    a64_emit_i64_range_check()
                     a64_emit_fcvtzs_x_d(0, 0)
                 }
                 g_a64_expr_f64 = 0

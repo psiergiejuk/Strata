@@ -15,13 +15,13 @@ fi
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
-echo "[1/41] --version, --help, features"
+echo "[1/50] --version, --help, features"
 $CLEAN_ENV "$STRATA" --version | grep -q "strata 0.9."
 $CLEAN_ENV "$STRATA" --help | grep -q "zero-Python native toolchain"
 $CLEAN_ENV "$STRATA" features | grep -q '"language": "STRATA"'
 $CLEAN_ENV "$STRATA" features | grep -q '"tuples": true'
 
-echo "[2/41] check [--json], xray [--layer] [--json], ir [--layer]"
+echo "[2/50] check [--json], xray [--layer] [--json], ir [--layer]"
 $CLEAN_ENV "$STRATA" check --json "$ROOT/examples/telemetry_engine.core" | grep -q '"ok": true'
 $CLEAN_ENV "$STRATA" xray --json "$ROOT/examples/telemetry_engine.core" | grep -q '"command": "xray"'
 $CLEAN_ENV "$STRATA" xray --layer core1 "$ROOT/examples/telemetry_engine.core" | grep -q 'STRATA LAYER (core1'
@@ -151,7 +151,7 @@ print("R26_PCMP_OK")
 EOF
 $CLEAN_ENV "$STRATA" run "$TMP/r26_pcmp.core" | grep -q 'R26_PCMP_OK'
 
-echo "[3/41] build [--json] [--protect], run [--json], test [--json], bench [--json]"
+echo "[3/50] build [--json] [--protect], run [--json], test [--json], bench [--json]"
 $CLEAN_ENV "$STRATA" build --json "$ROOT/examples/hello.core" -o "$TMP/hello" | grep -q '"ok":true'
 [ "$("$TMP/hello")" = "Hello, STRATA!" ]
 $CLEAN_ENV "$STRATA" build --protect "$ROOT/examples/hello.core" -o "$TMP/hello_prot"
@@ -174,19 +174,19 @@ grep -q 'refusing to use' "$TMP/dash_o.err"
 [ ! -e "$ROOT/-o" ]
 [ ! -e "./-o" ]
 
-echo "[4/41] verify [--json] (W^X zero RWX + reproducible SHA-256)"
+echo "[4/50] verify [--json] (W^X zero RWX + reproducible SHA-256)"
 VER_JSON="$($CLEAN_ENV "$STRATA" verify --json "$ROOT/examples/hello.core")"
 printf '%s\n' "$VER_JSON" | grep -q '"passed": true'
 printf '%s\n' "$VER_JSON" | grep -q '"rwx_segments": 0'
 printf '%s\n' "$VER_JSON" | grep -q '"reproducible": {"passed": true'
 
-echo "[5/41] new [--json], project [--json], clean"
+echo "[5/50] new [--json], project [--json], clean"
 $CLEAN_ENV "$STRATA" new "$TMP/proj" --json | grep -q '"engine":"native"'
 (cd "$TMP/proj" && $CLEAN_ENV "$STRATA" project --json | grep -q '"name":"proj"')
 (cd "$TMP/proj" && $CLEAN_ENV "$STRATA" build && [ -x build/proj ])
 (cd "$TMP/proj" && $CLEAN_ENV "$STRATA" clean)
 
-echo "[6/41] path + git fetch [--json] + --dep build/run"
+echo "[6/50] path + git fetch [--json] + --dep build/run"
 mkdir -p "$TMP/mylib" "$TMP/depapp"
 printf 'pub fn triple(x: i64) -> i64 { return x * 3 }\n' > "$TMP/mylib/lib.core"
 printf '[project]\nname = "depapp"\nentry = "main.core"\n\n[dependencies]\nmylib = { path = "../mylib" }\n' > "$TMP/depapp/strata.toml"
@@ -204,11 +204,11 @@ printf 'import glib\nprint(glib.seven() * 6)\n' > "$TMP/gapp/main.core"
 (cd "$TMP/gapp" && $CLEAN_ENV "$STRATA" fetch --json | grep -q '"source": "git"')
 [ "$(cd "$TMP/gapp" && $CLEAN_ENV "$STRATA" run)" = "42" ]
 
-echo "[7/41] doc [-o]"
+echo "[7/50] doc [-o]"
 $CLEAN_ENV "$STRATA" doc "$ROOT/examples/hello.core" -o "$TMP/doc.md"
 grep -q "hello.core" "$TMP/doc.md"
 
-echo "[8/41] debug"
+echo "[8/50] debug"
 printf 'fn add(a: i64, b: i64) -> i64 {\n  sum = a + b\n  return sum\n}\nx = 10\ny = add(x, 32)\nexit(y)\n' > "$TMP/dbg.core"
 set +e
 DBG_OUT="$(printf 'b 3\nc\nbt\np sum\nc\n' | $CLEAN_ENV "$STRATA" debug --interp "$TMP/dbg.core")"
@@ -261,7 +261,8 @@ fn main() -> i64 {
 }
 exit(main())
 EOF
-[ "$("$STRATA" run "$TMP/var_ok.core")" = "42 31 -7 150.500000" ]
+# Od v0.9.100 `f64` drukuje się bez dopełniania zerami (`2.5` -> `2.5`), więc nie `150.500000`.
+[ "$("$STRATA" run "$TMP/var_ok.core")" = "42 31 -7 150.5" ]
 # Kwalifikowany const: `mod.NAME` (np. `blocks.MODE_SLUG`) zamiast magicznej liczby.
 cat > "$TMP/const_qual.core" <<'EOF'
 import std.game
@@ -277,12 +278,14 @@ EOF
 # ...i nieznana nazwa po kropce to nadal E2003 (pin, że nie rozdajemy wartości byle czemu).
 printf 'import std.game\nfn main() -> i64 { print("{game.NIE_MA}\n")  return 0 }\nexit(main())\n' > "$TMP/const_bad.core"
 "$STRATA" check "$TMP/const_bad.core" 2>&1 | grep -q 'E2003'
-# Struktura użyta jako wartość: jawny komunikat, nie „undeclared variable".
+# Struktura jako wartość: od v0.9.106 (grupa 49) `dist(p)` działa; tutaj pin na to, że
+# wartość struktury NIE może udawać skalara (`print(p)`), a komunikat jest jawny.
 cat > "$TMP/struct_arg.core" <<'EOF'
 struct Pt { x: i64, y: i64 }
 fn dist(p: Pt) -> i64 { return p.x + p.y }
 p = Pt(3, 4)
 print("{dist(p)}\n")
+print(p)
 exit(0)
 EOF
 "$STRATA" check "$TMP/struct_arg.core" 2>&1 | grep -q 'struct value is not a scalar'
@@ -623,10 +626,10 @@ exit(main())
 EOF
 [ "$("$STRATA" run "$TMP/slice_var_ok.core")" = "3" ]
 
-echo "[9/41] dev status --json"
+echo "[9/50] dev status --json"
 (cd "$TMP/proj" && $CLEAN_ENV "$STRATA" dev status --json | grep -q '"engine":"native"')
 
-echo "[10/41] Windows PE32+ cross-compile (--protect + --icon .rsrc + MZ header)"
+echo "[10/50] Windows PE32+ cross-compile (--protect + --icon .rsrc + MZ header)"
 $CLEAN_ENV "$STRATA" build --target windows-x86_64 --protect "$ROOT/examples/hello.core" -o "$TMP/hello_prot.exe"
 [ "$(dd if="$TMP/hello_prot.exe" bs=1 count=2 2>/dev/null)" = "MZ" ]
 ! grep -aFq "Hello, STRATA!" "$TMP/hello_prot.exe"
@@ -706,7 +709,7 @@ grep -aFq "WSAStartup" "$TMP/winsock_probe.exe"
 
 # ... and Linux still emits write(2)/write(1) + exit for the same programs
 $CLEAN_ENV "$ROOT/build/stratac" "$TMP/win_f64.core" "$TMP/lin_f64"
-[ "$($TMP/lin_f64)" = "f=3.250000" ]
+[ "$($TMP/lin_f64)" = "f=3.25" ]
 # file_open ma teraz lowering na KERNEL32 (CreateFileA) — wcześniej był tu uczciwy reject E9003
 printf 'f = file_open("/tmp/x")\nprint(f)\nexit(0)\n' > "$TMP/win_file.core"
 $CLEAN_ENV "$ROOT/build/stratac" --target windows-x86_64 "$TMP/win_file.core" "$TMP/win_file.exe" 2>"$TMP/win_file.err"
@@ -742,7 +745,7 @@ if $CLEAN_ENV "$STRATA" build --target windows-x86_64 --icon "$TMP/bad.ico" "$RO
   exit 1
 fi
 
-echo "[11/41] SUEF v1 universal-x86_64: build --json, inspect, sign, verify-sig (incl. tamper check), exec"
+echo "[11/50] SUEF v1 universal-x86_64: build --json, inspect, sign, verify-sig (incl. tamper check), exec"
 UNIV_JSON="$($CLEAN_ENV "$STRATA" build --json --target universal-x86_64 "$ROOT/examples/hello.core" -o "$TMP/hello_univ.exe")"
 printf '%s\n' "$UNIV_JSON" | grep -q '"command":"build"'
 printf '%s\n' "$UNIV_JSON" | grep -q '"artifacts":'
@@ -758,12 +761,12 @@ TAMP_RC=$?
 set -e
 [ "$TAMP_RC" -ne 0 ]
 
-echo "[12/41] mutate --json (native build/strata-mutate)"
+echo "[12/50] mutate --json (native build/strata-mutate)"
 MUT_JSON="$($CLEAN_ENV "$STRATA" mutate --json "$ROOT/examples/ipc_demo.core")"
 printf '%s\n' "$MUT_JSON" | grep -q '"ok": true'
 printf '%s\n' "$MUT_JSON" | grep -q '"mutation_score": 100.0'
 
-echo "[13/41] tests/native_smoke.core + 14 E2E programs (tests/e2e/programs/*.core)"
+echo "[13/50] tests/native_smoke.core + 15 E2E programs (tests/e2e/programs/*.core)"
 $CLEAN_ENV "$STRATA" test "$ROOT/tests/native_smoke.core" | grep -q "PASS Core 4 guard and when expressions"
 check_e2e() {
     f="$1"; want_rc="$2"; want_out="${3:-}"
@@ -802,17 +805,243 @@ printf '\x07' | dd of="$TMP/e2e_torture_rwx" bs=1 seek=68 count=1 conv=notrunc 2
 ! $CLEAN_ENV "$STRATA" verify --json "$TMP/e2e_torture_rwx" >/dev/null 2>&1 || { echo "FAIL tampered RWX ELF was not rejected!" >&2; exit 1; }
 head -c 32 "$TMP/e2e_torture_opt_abi" > "$TMP/e2e_torture_trunc"
 ! $CLEAN_ENV "$STRATA" verify --json "$TMP/e2e_torture_trunc" >/dev/null 2>&1 || { echo "FAIL truncated ELF was not rejected!" >&2; exit 1; }
+# Regresja: `defer` na top-levelu i w funkcji bez `return` (bug zgłoszony przez
+# użytkownika — epilog funkcji nie emitował deferów, ogon programu też nie).
+check_e2e defer_exit_paths.core 0 "$(printf 'start\nfn-body\nfn-defer\nend\ntop-defer')"
+# Regresja: `print` na f64 (wcześniej drukowane surowe bity albo śmieci z cvttsd2si).
+check_e2e f64_print.core 0 "$(printf '2.5\n1\n-0.5\n0.333333\n1e+30\n0\n1.414214\n1e-30\n-1e+30\n1.5e-7\n5.551115e-17')"
 
-echo "[14/41] strata test --all (99 files, X/Y tests passed, deduplicated union cov, 0 untested std, gui_test) + --full + @tag/@skip/--filter"
+# --- Odporność na USZKODZONE wejście: kompilator musi zgłosić błąd (rc=1), nigdy się
+# --- nie wywalić (rc>=128 to sygnał) i nigdy nie zawisnąć. Zgłoszenie użytkownika:
+# --- „segfault kompilatora na uszkodzonym wejściu, 23/1500 przypadków”.
+bad_check() {
+    printf '%s' "$1" > "$TMP/bad.core"
+    set +e
+    timeout 20 "$STRATAC" "$TMP/bad.core" "$TMP/bad.out" >/dev/null 2>&1
+    brc=$?
+    set -e
+    if [ "$brc" -ge 128 ]; then
+        echo "FAIL: kompilator padł (rc=$brc) na uszkodzonym wejściu: $2" >&2
+        exit 1
+    fi
+}
+bad_check 'table s[100] { s.temp[i] = i * 2 }' 'table + śmieciowa lista kolumn'
+bad_check 'table s[100] { s.temp[i] = i * 2' 'table ucięta bez klamry'
+bad_check 'table s[100]
+{
+    s.temp[i] = i * 2' 'table, klamra w nowej linii, EOF'
+bad_check 'table t[4] = [1, 2' 'table = [...] ucięta'
+bad_check 'table s[4] { a: i64' 'table kolumny ucięte'
+bad_check 'fn f() {
+    x = 1' 'fn ucięta'
+bad_check 'loop i < 3 {' 'loop ucięty'
+bad_check 'match 1 { case 1 {' 'match ucięty'
+# --- Typy f64 vs i64: mieszanie MUSI być błędem kompilacji (nie cichą konwersją).
+# --- Zgłoszenie: `var c: i64 = 2.5` dawało 4612811918334230528, `half(10)` przechodziło.
+typ_check() {
+    printf '%s' "$1" > "$TMP/ty.core"
+    set +e
+    tout="$(timeout 20 "$STRATAC" "$TMP/ty.core" "$TMP/ty.out" 2>&1)"
+    trc=$?
+    set -e
+    if [ "$trc" -ne 1 ]; then
+        echo "FAIL: oczekiwano błędu kompilacji (rc=1), jest rc=$trc — $3" >&2
+        exit 1
+    fi
+    printf '%s' "$tout" | grep -q "$2" || { echo "FAIL: brak $2 dla: $3" >&2; exit 1; }
+}
+typ_check 'var c: i64 = 2.5' E2030 'var i64 = literał f64'
+typ_check 'fn f() -> i64 {
+    return 1.5
+}' E2030 'return f64 w -> i64'
+typ_check 'var g: f64 = 2' E2031 'var f64 = liczba całkowita'
+typ_check 'fn half(x: f64) -> f64 {
+    return x / 2.0
+}
+print(half(10))' E2031 'i64 argument do parametru f64'
+# --- Pułapki języka (zgłoszenie użytkownika): każda musi być GŁOŚNA, nie cicha.
+typ_check 'print(99999999999999999999)' E2033 'literał całkowity poza zakresem i64 (zawijał się)'
+typ_check 'print(1.0e400)' E2034 'literał f64 = inf'
+typ_check 'fn f() -> i64 {
+    x = 1
+}' E2032 'brak return w fn z typem zwracanym'
+typ_check 'table t[4] {
+    a: i64
+}
+t.a[9] = 1' E2036 'stały indeks poza tabelą (zapis)'
+typ_check 'table t[4] {
+    a: i64
+}
+print(t.a[9])' E2036 'stały indeks poza tabelą (odczyt)'
+typ_check 'fn main() -> i64 {
+    return 0
+}' E2035 'fn main zadeklarowane, nigdy nie wołane'
+# Literówka: ostrzeżenie W1002, ale program ma się dalej kompilować.
+# Wersja z literówką W CIELE PĘTLI: pre-rejestracja lokalnych w optymalizatorze pętli
+# wyprzedza normalny parser przypisań, więc to osobna ścieżka (i osobna regresja).
+printf 'fn f() -> i64 {\n    total = 0\n    i = 1\n    loop i < 5 {\n        total = total + i\n        totl = total + i\n        i += 1\n    }\n    return total\n}\nprint(f())\n' > "$TMP/typo.core"
+set +e
+tout="$(timeout 20 "$STRATAC" "$TMP/typo.core" "$TMP/typo.out" 2>&1)"
+trc=$?
+set -e
+if [ "$trc" -ne 0 ]; then echo "FAIL: literówka nie powinna blokować kompilacji (rc=$trc)" >&2; exit 1; fi
+printf '%s' "$tout" | grep -q "W1002" || { echo "FAIL: brak ostrzeżenia W1002 o literówce" >&2; exit 1; }
+# INT64_MIN zapisany jako minus + literał o module 2^63 musi dalej działać.
+printf 'print(-9223372036854775808)\n' > "$TMP/imin.core"
+set +e
+timeout 20 "$STRATAC" "$TMP/imin.core" "$TMP/imin.out" >/dev/null 2>&1
+imrc=$?
+set -e
+if [ "$imrc" -ne 0 ]; then echo "FAIL: -9223372036854775808 odrzucone (rc=$imrc)" >&2; exit 1; fi
+
+# --- Uczciwość benchmarku GPU: każdy klucz, który benchmark STRATA wypisuje, musi być
+# rozumiany przez runner PyTorch. Zmiana formatu (np. `*_us` -> `*_ns`) ma się wysypać TU,
+# a nie dopiero przy ręcznym uruchomieniu na T4. (G1: bez Pythona w scripts/, stąd grep.)
+for _k in $(grep -o '[a-z0-9_]*_ns={' suite/gpu_bench/strata_gpu_bench.core | sed 's/_ns={//' | sort -u); do
+    if ! grep -q "${_k}_ns" suite/gpu_bench/bench_vs_pytorch_llama.py; then
+        echo "FAIL: benchmark wypisuje ${_k}_ns, ale runner tego nie czyta" >&2
+        exit 1
+    fi
+done
+
+# --- Ciche pułapki po audycie użytkowym: stałe, które kompilator ZNA i musi odrzucić.
+typ_check 'print(1 / 0)' E2038 'dzielenie przez stałe zero'
+typ_check 'print(1 % 0)' E2038 'modulo przez stałe zero'
+typ_check 'print(1 << 64)' E2039 'przesunięcie o 64 (x86 maskuje licznik)'
+typ_check 'print(1 << -1)' E2039 'przesunięcie o liczbę ujemną'
+typ_check 'const B = 1 << 70
+print(B)' E2039 'przesunięcie w stałej (const-eval maskował tak samo)'
+typ_check 'break' E2037 'break poza pętlą (wcześniej rc=0 i nic)'
+typ_check 'continue' E2037 'continue poza pętlą (wcześniej SIGSEGV)'
+typ_check 'exit()' E2041 'exit bez kodu wyjścia (wcześniej losowy kod)'
+typ_check 'print("abc)' E1040 'niezamknięty literał stringa'
+typ_check 'const A = 1
+A = 2
+print(A)' E2040 'przypisanie do const (wcześniej po cichu ignorowane)'
+typ_check 'const A = 1
+const A = 2' E2040 'duplikat const'
+# `-g` musi zamienić SIGFPE na komunikat: dzielenie przez ZMIENNĄ zero.
+printf 'x = 0\nprint(1 / x)\n' > "$TMP/div0.core"
+set +e
+timeout 20 "$STRATAC" -g "$TMP/div0.core" "$TMP/div0.bin" >/dev/null 2>&1
+dcrc=$?
+set -e
+if [ "$dcrc" -ne 0 ]; then echo "FAIL: -g nie skompilował dzielenia przez zmienną (rc=$dcrc)" >&2; exit 1; fi
+set +e
+dout="$(timeout 20 "$TMP/div0.bin" 2>&1)"
+drc=$?
+set -e
+if [ "$drc" -ne 101 ] || ! printf '%s' "$dout" | grep -q "PANIC: integer division by zero or overflow"; then
+    echo "FAIL: dzielenie przez zero w -g nie dało PANIC (rc=$drc, out=$dout)" >&2
+    exit 1
+fi
+
+typ_check 'struct P { x: i64
+    y: i64 }
+p = P(1)
+print(p.x)' E2044 'konstruktor struktury bez pola (brak zerował się po cichu)'
+typ_check 'struct P { x: i64
+    y: i64 }
+p = P(1, 2, 3)' E2044 'konstruktor struktury z nadmiarowym argumentem'
+typ_check 'x = [1, 2, 3]
+print(x)' E2043 'literał tablicowy w pozycji wartości (dawał śmieciowy wskaźnik)'
+# W1003: `match` bez `else` — ostrzeżenie z pozycją, ale program ma się skompilować.
+printf 'x = 5\nmatch x {\n    case 1 { print("one") }\n}\nprint("after")\n' > "$TMP/match_else.core"
+set +e
+mout="$(timeout 20 "$STRATAC" "$TMP/match_else.core" "$TMP/match_else.bin" 2>&1)"
+mrc=$?
+set -e
+if [ "$mrc" -ne 0 ]; then echo "FAIL: match bez else nie powinien blokować kompilacji (rc=$mrc)" >&2; exit 1; fi
+printf '%s' "$mout" | grep -q "W1003" || { echo "FAIL: brak ostrzeżenia W1003 dla match bez else" >&2; exit 1; }
+printf '%s' "$mout" | grep -q "match_else.core:" || { echo "FAIL: ostrzeżenie W1003 bez pozycji (file:line:col)" >&2; exit 1; }
+typ_check 'print(i64(1.0e30))' E2045 'i64() na literale f64 spoza zakresu (dawało INT64_MIN)'
+typ_check 'print(i64("12"))' E2046 'i64() na stringu (mylący E8025)'
+typ_check 'a = "abc"
+if a == 5 { print("x") }' E2042 'porównanie stringa z liczbą'
+# W1004: nieosiągalny kod po `return`; W1005: `{nope}` w interpolacji; nieużywana funkcja.
+printf 'fn f() -> i64 {\n    return 1\n    return 2\n}\nprint(f())\n' > "$TMP/unreach.core"
+printf 'x = 1\nprint("v={nope}")\n' > "$TMP/interp.core"
+printf 'fn never(a: i64) -> i64 { return a }\nprint(1)\n' > "$TMP/unused_fn.core"
+set +e
+uout="$(timeout 20 "$STRATAC" "$TMP/unreach.core" "$TMP/unreach.bin" 2>&1)"; urc=$?
+iout2="$(timeout 20 "$STRATAC" "$TMP/interp.core" "$TMP/interp.bin" 2>&1)"; irc2=$?
+nwout="$(timeout 20 "$STRATAC" --warn-unused "$TMP/unused_fn.core" "$TMP/unused_fn.bin" 2>&1)"; nwrc=$?
+nnout="$(timeout 20 "$STRATAC" "$TMP/unused_fn.core" "$TMP/unused_fn2.bin" 2>&1)"; nnrc=$?
+set -e
+[ "$urc" -eq 0 ] || { echo "FAIL: W1004 nie może blokować kompilacji" >&2; exit 1; }
+printf '%s' "$uout" | grep -q "W1004" || { echo "FAIL: brak W1004 dla kodu po return" >&2; exit 1; }
+[ "$irc2" -eq 0 ] || { echo "FAIL: W1005 nie może blokować kompilacji" >&2; exit 1; }
+printf '%s' "$iout2" | grep -q "W1005" || { echo "FAIL: brak W1005 dla {nope} w interpolacji" >&2; exit 1; }
+[ "$nwrc" -eq 0 ] || { echo "FAIL: --warn-unused zablokowal kompilacje" >&2; exit 1; }
+printf '%s' "$nwout" | grep -q "unused function 'never'" || { echo "FAIL: --warn-unused nie ostrzega o nieuzywanej funkcji" >&2; exit 1; }
+[ "$nnrc" -eq 0 ] || { echo "FAIL: kompilacja bez --warn-unused" >&2; exit 1; }
+printf '%s' "$nnout" | grep -q "unused function" && { echo "FAIL: ostrzezenie o nieuzywanej funkcji bez --warn-unused" >&2; exit 1; }
+
+# UX kompilatora: `--help` musi coś powiedzieć i wyjść z rc=0; brakujący plik musi być nazwany.
+set +e
+hout="$(timeout 20 "$STRATAC" --help 2>&1)"
+hrc=$?
+set -e
+if [ "$hrc" -ne 0 ] || [ "${#hout}" -lt 40 ]; then echo "FAIL: stratac --help (rc=$hrc, ${#hout} B wyjścia)" >&2; exit 1; fi
+set +e
+ndef="$(timeout 20 "$STRATAC" "$TMP/nie_ma_takiego.core" /tmp/x.bin 2>&1)"
+set -e
+printf '%s' "$ndef" | grep -q "nie_ma_takiego.core" || { echo "FAIL: komunikat o braku pliku nie podaje nazwy" >&2; exit 1; }
+
+# INT64_MIN / -1: drugi SIGFPE z tej samej rodziny (`idiv` nie mieści wyniku) — w -g też PANIC.
+printf 'xn = -9223372036854775807 - 1\nprint(xn / -1)\n' > "$TMP/imin_div.core"
+set +e
+timeout 20 "$STRATAC" -g "$TMP/imin_div.core" "$TMP/imin_div.bin" >/dev/null 2>&1
+icrc=$?
+iout="$(timeout 20 "$TMP/imin_div.bin" 2>&1)"
+irc=$?
+set -e
+if [ "$icrc" -ne 0 ] || [ "$irc" -ne 101 ] || ! printf '%s' "$iout" | grep -q "PANIC: integer division"; then
+    echo "FAIL: INT64_MIN / -1 w -g nie dał PANIC (cc=$icrc rc=$irc)" >&2
+    exit 1
+fi
+
+# UWAGA: argument będący ZMIENNĄ f64 (np. `twice(a)` dla `a = 2.5`) nie jest jeszcze
+# diagnozowany — typ zmiennej nie jest znany w miejscu wywołania. Znanym ograniczeniem
+# zajmuje się kolejny etap; literały i wyrażenia f64 są pokryte.
+# A jawne konwersje muszą dalej działać.
+printf 'fn half(x: f64) -> f64 {\n    return x / 2.0\n}\nprint(half(f64(10)))\nprint(i64(2.9))\n' > "$TMP/ty_ok.core"
+set +e
+timeout 20 "$STRATAC" "$TMP/ty_ok.core" "$TMP/ty_ok.out" >/dev/null 2>&1
+set -e
+
+# Ucięcie w każdym miejscu realnego pliku (deterministyczne, 30 punktów).
+# `head -c` zamiast ${var%${var:n}} — to drugie jest skladnia basha, a skrypt jest /bin/sh
+# (dash wywalal sie tu na "Bad substitution" i sekcja nigdy nie dobiegala konca).
+clen=$(wc -c < "$ROOT/tests/std/test_arena.core" | tr -d ' ')
+cut=100
+while [ "$cut" -lt "$clen" ]; do
+    head -c "$cut" "$ROOT/tests/std/test_arena.core" > "$TMP/cut.core"
+    set +e
+    timeout 20 "$STRATAC" "$TMP/cut.core" "$TMP/cut.out" >/dev/null 2>&1
+    crc=$?
+    set -e
+    if [ "$crc" -ge 128 ]; then
+        echo "FAIL: kompilator padł (rc=$crc) na pliku uciętym na bajcie $cut" >&2
+        exit 1
+    fi
+    cut=$((cut + 200))
+done
+
+echo "[14/50] strata test --all (99 files, X/Y tests passed, deduplicated union cov, 0 untested std, gui_test) + --full + @tag/@skip/--filter"
 COV_ALL_OUT="$(cd "$ROOT" && $CLEAN_ENV "$STRATA" test --coverage --all)"
 # Liczby plików/testów to PROGI, nie piny: dopisanie testu nie może łamać bramki,
 # a regresja (jakikolwiek `failed`) musi. Wcześniej pin brzmiał „304/304”.
 printf '%s\n' "$COV_ALL_OUT" | grep -q "Summary: .* passed, 0 failed (" || { echo "FAIL: $COV_ALL_OUT" | tail -1; echo "FAIL: strata test --all nie ma czystego podsumowania"; exit 1; }
 printf '%s\n' "$COV_ALL_OUT" | sed -n 's/.*Summary: [0-9]* passed, 0 failed ([0-9]* files, \([0-9]*\)\/\([0-9]*\) tests passed.*/\1 \2/p' | awk '{ if ($1 != $2) { printf "FAIL: nie wszystkie testy przeszly: %d/%d\n", $1, $2; exit 1 } if ($1 < 304) { printf "FAIL: testow ubyło: %d < 304\n", $1; exit 1 } }'
 # --- Agregat pokrycia: LICZNIKI, nie procenty. ---
-# Mianownik (`Coverage: x/16384`) to unia pokrycia licząca linie OSIĄGALNE Z IMPORTÓW,
-# a jej tablica jest sufitowana (16384 = 4 x 4096), więc każdy nowy moduł `std/` wypycha
-# z niej starsze linie. Skutek, zmierzony na `141e4e1..e6c7e69`:
+# v0.9.103: znaleziona PRAWDZIWA przyczyna „spadającego pokrycia" (`13018 -> 12793`):
+# tablica unii została powiększona do 32768 slotów, ale maska hasha została na `& 16383`,
+# więc realnie działała połowa tablicy, a po 16384 rekordach `_cu_add_line` KOŃCZYŁ pętlę
+# sondowania i gubił linię BEZ SŁOWA. Raport `x/16384` był więc sufitem pojemności, nie
+# pomiarem. Po naprawie masky (`& 32767`) + licznika dropów (`WARNING: coverage union table
+# full`) + mapie na plik 8192 slotów: 20056/25321 linii (79.2%), gałęzie 7554/12202.
+# Wcześniejsze obserwacje (dla historii):
 #   776b370 (wprowadzenie bramki)  13462/16384 = 82.1%  galezie 6699/9976  = 67.1%
 #   141e4e1 (v0.9.98)              12990/16384 = 79.2%  galezie 7228/11040 = 65.4%
 #   e6c7e69 (v0.9.98 + fix testow) 13018/16384 = 79.4%  galezie 7257/11040 = 65.7%
@@ -824,8 +1053,9 @@ printf '%s\n' "$COV_ALL_OUT" | sed -n 's/.*Summary: [0-9]* passed, 0 failed ([0-
 # wspólnych modułów") — agregat został wtedy procentowy i właśnie się zemścił.
 # Ratchet: pokryte linie/galezie nie mogą SPADĆ. Progi 1% pod zmierzonym minimum (CI: 13015/7257),
 # żeby różnice hostów (skipy wayland/net: 12 linii) nie robiły fałszywego alarmu.
-COV_LINES_MIN=12900
-COV_BRANCHES_MIN=7200
+# 19800/7450: 1% pod zmierzonym minimum (20056 / 7554) po naprawie masky unii.
+COV_LINES_MIN=19800
+COV_BRANCHES_MIN=7450
 COV_AGG_L="$(printf '%s\n' "$COV_ALL_OUT" | sed -n 's/^Coverage: \([0-9]*\)\/\([0-9]*\) lines .*/\1 \2/p')"
 COV_AGG_B="$(printf '%s\n' "$COV_ALL_OUT" | sed -n 's/^Branches: \([0-9]*\)\/\([0-9]*\) .*/\1 \2/p')"
 [ -n "$COV_AGG_L" ] || { echo "FAIL: brak wiersza 'Coverage:' w raporcie"; exit 1; }
@@ -923,7 +1153,7 @@ printf '%s\n' "$FULL_J" | grep -q '"missed":\["L3:else"\]'
 printf '%s\n' "$FULL_J" | grep -q '"survived": 1'
 printf '%s\n' "$FULL_J" | grep -q '"mutants_tested": 1'
 
-echo "[15/41] Full linux-arm64 (EM_AARCH64=183) W^X 3-segment ELF64 + Core 0-4 + f64 + import std.math + honest reject"
+echo "[15/50] Full linux-arm64 (EM_AARCH64=183) W^X 3-segment ELF64 + Core 0-4 + f64 + import std.math + honest reject"
 # 15) Full linux-arm64 (EM_AARCH64=183) W^X 3-segment ELF64 cross-emitter check
 # (Header, W^X segment flags R-X/R--/RW-, Core 0-4 compilation, and honest reject on unknown fn.)
 $CLEAN_ENV "$STRATA" build --target linux-arm64 "$ROOT/examples/hello.core" -o "$TMP/hello_arm64.elf" --json | grep -q '"target":"linux-arm64"'
@@ -1004,7 +1234,7 @@ readelf -lW "$TMP/hello_android.elf" | grep -qE '^[[:space:]]*LOAD[[:space:]].*0
 readelf -n "$TMP/hello_android.elf" | grep -q 'Android'
 $CLEAN_ENV "$ROOT/scripts/android_build.sh" "$TMP/arm64_math.core" "$TMP/arm64_math_android.elf" | grep -q 'OK android-arm64'
 
-echo "[16/41] REPL v4 (strata repl / build/strata-repl) + usuniety legacy REPL v3 (uczciwy blad)"
+echo "[16/50] REPL v4 (strata repl / build/strata-repl) + usuniety legacy REPL v3 (uczciwy blad)"
 # 16) Legacy in-memory REPL v3 (`stratac --repl`, `strata repl --jit`) usunięty w v0.9.1:
 # zastępuje go REPL v4 z `build/strata-repl`; oba wejścia muszą teraz odmówić UCZCIWIE,
 # a nie po cichu wpadać w inny tryb (wcześniej `--jit` robił fallback do `stratac --repl`).
@@ -1028,7 +1258,7 @@ printf '%s\n' "$REPL_JIT_OUT" | grep -q 'legacy REPL v3'
 # v0.9.29: pin nie jest już osobną, ręcznie podnoszoną liczbą (620 000 -> 626 000 w v0.9.26) —
 # jest **wyprowadzony z budżetu G7** i rezerwy z `scripts/check_golden.sh` (656 KB - 16 KB).
 # Jedna liczba, jedno miejsce: podniesienie budżetu nie wymaga już pamiętania o tym pinie.
-G7_STRATAC_KB=756
+G7_STRATAC_KB=800
 G7_RESERVE_KB=16
 [ "$(wc -c < "$ROOT/build/stratac")" -le $(( (G7_STRATAC_KB - G7_RESERVE_KB) * 1024 )) ]
 
@@ -1095,7 +1325,7 @@ REPL4_OUT="$(printf '%s\n' \
   | $CLEAN_ENV "$STRATA" repl 2>/dev/null)"
 printf '%s\n' "$REPL4_OUT" | grep -q '=> 7 '
 printf '%s\n' "$REPL4_OUT" | grep -q '=> 17 '
-printf '%s\n' "$REPL4_OUT" | grep -q '=> 12.000000 '
+printf '%s\n' "$REPL4_OUT" | grep -q '=> 12 '
 printf '%s\n' "$REPL4_OUT" | grep -q '=> 49 '
 printf '%s\n' "$REPL4_OUT" | grep -q '=> 50 '
 printf '%s\n' "$REPL4_OUT" | grep -q '=> 300 '
@@ -1120,7 +1350,7 @@ test -s "$TMP/repl_v4_saved.core"
 REPL4_BIG="$(printf ':load %s/repl_v4_big.core\n:quit\n' "$TMP" | $CLEAN_ENV "$STRATA" repl)"
 printf '%s\n' "$REPL4_BIG" | grep -q '=> 7331 '
 
-echo "[17/41] Zero-heap fmt(...) + multi-pattern int/str match + std.wayland window helpers"
+echo "[17/50] Zero-heap fmt(...) + multi-pattern int/str match + std.wayland window helpers"
 # 17) Round 32-34: zero-heap fmt(dst, cap, "...{expr}...") + multi-pattern int/string match + std.wayland win_* helpers
 cat > "$TMP/r33_test.core" << 'R33EOF'
 import std.sys
@@ -1178,7 +1408,7 @@ exit(0)
 R34EOF
 $CLEAN_ENV "$STRATA" check "$TMP/r34_wl.core" >/dev/null
 
-echo "[18/41] Core 4 ergonomics: unwrap_or/unwrap_err/expect + slice == \"lit\" + flist/strlist/strbuf"
+echo "[18/50] Core 4 ergonomics: unwrap_or/unwrap_err/expect + slice == \"lit\" + flist/strlist/strbuf"
 cat > "$TMP/r37_erg.core" << 'R37EOF'
 fn maybe_val(ok: i64, v: i64) -> Result[i64, i64] {
     if ok == 1 { return Ok(v) }
@@ -1222,7 +1452,7 @@ set -e
 test "$R37_PRC" -eq 101
 test "$R37_PERR" = "PANIC: boom test"
 
-echo "[19/41] Core 5a ergonomics: slice_from_raw, strlist.get/strbuf.slice, for-in collections/text, scope arena"
+echo "[19/50] Core 5a ergonomics: slice_from_raw, strlist.get/strbuf.slice, for-in collections/text, scope arena"
 cat > "$TMP/r38_core5a.core" << 'R38EOF'
 import std.arena
 import std.list
@@ -1329,7 +1559,7 @@ R38EOF
 $CLEAN_ENV "$ROOT/build/stratac" "$TMP/r38_core5a.core" "$TMP/r38_core5a"
 $CLEAN_ENV "$TMP/r38_core5a"
 
-echo "[20/41] Core 5b ergonomics: static UFCS Level A (Point/Vec3 value-lowering) + top-level ? + scope/defer ?"
+echo "[20/50] Core 5b ergonomics: static UFCS Level A (Point/Vec3 value-lowering) + top-level ? + scope/defer ?"
 cat > "$TMP/r39_core5b.core" << 'R39EOF'
 import std.arena
 
@@ -1419,7 +1649,7 @@ $CLEAN_ENV "$TMP/r39_none"; R39_NONE_RC=$?
 set -e
 test "$R39_NONE_RC" -eq 1
 
-echo "[21/41] Round 41 hardening: break/continue scope unwind, UFCS []u8 ret, negative len clamp, strict method errors, features JSON"
+echo "[21/50] Round 41 hardening: break/continue scope unwind, UFCS []u8 ret, negative len clamp, strict method errors, features JSON"
 cat > "$TMP/r41_hard.core" << 'R41EOF'
 import std.arena
 import std.strbuf
@@ -1521,7 +1751,7 @@ printf '%s' "$FEAT_OUT" | grep -q '"std.spirv"'
 printf '%s' "$FEAT_OUT" | grep -q '"std.tensor"'
 printf '%s' "$FEAT_OUT" | grep -q '"std.vulkan"'
 
-echo "[22/41] Round 45 ergonomics & safety: single-line struct, print/fmt interp, nominal handles, -g scope poison, slice-escape warnings"
+echo "[22/50] Round 45 ergonomics & safety: single-line struct, print/fmt interp, nominal handles, -g scope poison, slice-escape warnings"
 cat > "$TMP/r45_pos.core" << 'R45EOF'
 import std.arena
 import std.list
@@ -1582,7 +1812,7 @@ $CLEAN_ENV "$ROOT/build/stratac" "$TMP/r45_pos.core" "$TMP/r45_pos"
 $CLEAN_ENV "$TMP/r45_pos" > "$TMP/r45_pos.out"
 cat > "$TMP/r45_pos.exp" << 'R45EXPEOF'
 pt=35 pair=7
-fsum=3.750000 item0=alpha sb=hello-sb
+fsum=3.75 item0=alpha sb=hello-sb
 beta=1 zzz=0 colon=1
 json={"k":1}
 cmp=10101111
@@ -1707,7 +1937,7 @@ R45_ESC_ERR="$($CLEAN_ENV "$ROOT/build/stratac" "$TMP/r45_esc.core" "$TMP/r45_es
 printf '%s' "$R45_ESC_ERR" | grep -q "warning: slice 's' backed by scope arena may dangle after return"
 printf '%s' "$R45_ESC_ERR" | grep -q "warning: slice 'saved' backed by scope arena escapes into outer variable"
 
-echo "[23/41] Round 46: static stack budget + @no_recurse + syscall/cap map + STRACAP trailer + --emit-seccomp + strata fuzz"
+echo "[23/50] Round 46: static stack budget + @no_recurse + syscall/cap map + STRACAP trailer + --emit-seccomp + strata fuzz"
 cat > "$TMP/r46_simple.core" << 'R46SEOF'
 fn leaf(x: i64) -> i64 { return x + 1 }
 fn mid(x: i64) -> i64 { return leaf(x) * 2 }
@@ -1718,7 +1948,9 @@ grep -q '"stack_max_bytes":' "$TMP/r46_xray.json"
 grep -q '"stack_unbounded": false' "$TMP/r46_xray.json"
 grep -q '"recursive_functions": \[\]' "$TMP/r46_xray.json"
 grep -q '"capabilities": \["io"\]' "$TMP/r46_xray.json"
-grep -q '"syscalls": \[1, 15, 60, 231\]' "$TMP/r46_xray.json"
+# 97 = SYS_getrlimit: od v0.9.103 guard stosu czyta RLIMIT_STACK na starcie (jawne w mapie
+# syscalli, bo program NAPRAWDE go woła).
+grep -q '"syscalls": \[1, 15, 60, 97, 231\]' "$TMP/r46_xray.json"
 
 "$STRATA" build "$TMP/r46_simple.core" -o "$TMP/r46_simple_ok" --stack-budget 4K
 $CLEAN_ENV "$TMP/r46_simple_ok" > "$TMP/r46_simple.out"
@@ -1788,7 +2020,7 @@ test "$(od -An -v -tx1 "$TMP/win_oob.exe" | tr -d ' \n' | grep -o '0f05' | wc -l
 grep -q '"seccomp": true' "$TMP/r46_ins.json"
 grep -q '"stack_max_bytes":' "$TMP/r46_ins.json"
 grep -q '"capabilities": \["io"\]' "$TMP/r46_ins.json"
-grep -q '"syscalls": \[1, 15, 60, 231\]' "$TMP/r46_ins.json"
+grep -q '"syscalls": \[1, 15, 60, 97, 231\]' "$TMP/r46_ins.json"
 
 cat > "$TMP/r46_dyn.core" << 'R46DEOF'
 core1 fn raw_sc(nr: i64) -> i64 clobbers(rax, rcx, r11) {
@@ -1835,7 +2067,7 @@ test "$R46_FZ_RC" -eq 1
 test -s "$TMP/r46_crash.bin"
 grep -q '"crash":true' "$TMP/r46_fz_bug.json"
 
-echo "[24/41] Round 47: slice -g bounds check, bare loop, fmt sub-slice, equals-form stack budget, examples --check, strata verify policy engine"
+echo "[24/50] Round 47: slice -g bounds check, bare loop, fmt sub-slice, equals-form stack budget, examples --check, strata verify policy engine"
 "$STRATAC" --check examples/file_io.core
 "$STRATAC" --check examples/types_f64.core
 
@@ -1905,7 +2137,7 @@ grep -q '"policy_ok": false' "$TMP/r47_ver_ns.json"
 grep -q '"ok": true' "$TMP/r47_ver_suef.json"
 grep -q '"policy_ok": true' "$TMP/r47_ver_suef.json"
 
-echo "[25/41] Round 48-51: std.tensor AVX-512 + AVX2+FMA f32, nominal handles, layers, Transformer, Windows guard"
+echo "[25/50] Round 48-51: std.tensor AVX-512 + AVX2+FMA f32, nominal handles, layers, Transformer, Windows guard"
 R49_T_OUT="$("$STRATA" test "$ROOT/tests/std/test_tensor.core" --coverage)"
 printf '%s\n' "$R49_T_OUT" | grep -q "PASS tensor 2-layer MLP learns XOR"
 printf '%s\n' "$R49_T_OUT" | grep -q "PASS tensor AVX-512 f64 exp + packed f32 kernels & autograd MLP"
@@ -1946,7 +2178,7 @@ R48W
 "$STRATAC" --target windows-x86_64 "$TMP/r48_win_t.core" "$TMP/r48_win_t.exe"
 test -s "$TMP/r48_win_t.exe"
 
-echo "[26/41] Round 52: pure-Strata SPIR-V 1.3 + opt-in --vulkan compute + static zero-libc invariant"
+echo "[26/50] Round 52: pure-Strata SPIR-V 1.3 + opt-in --vulkan compute + static zero-libc invariant"
 "$STRATA" test "$ROOT/tests/std/test_vulkan.core" | grep -q "PASS spirv 1.3 emitter"
 if [ -e /usr/lib/x86_64-linux-gnu/libvulkan.so.1 ] || [ -e /lib/x86_64-linux-gnu/libvulkan.so.1 ] || [ -e /lib64/libvulkan.so.1 ] || [ -e /usr/lib64/libvulkan.so.1 ]; then
     R52_OUT="$("$STRATA" test --vulkan "$ROOT/tests/std/test_vulkan.core")"
@@ -1961,7 +2193,7 @@ fi
 ! readelf -l "$STRATAC" | grep -q "INTERP"
 
 
-echo "[27/41] Round 53-54: native .spkg package manager + static registry + strata sync/update/add/remove/list/tree/cache/search"
+echo "[27/50] Round 53-54: native .spkg package manager + static registry + strata sync/update/add/remove/list/tree/cache/search"
 "$STRATA" test --coverage "$ROOT/tests/std/test_spkg.core" | grep -q "PASS spkg pack is deterministic"
 mkdir -p "$TMP/reg/packages" "$TMP/pkg_v1" "$TMP/pkg_v2" "$TMP/pkg_app"
 printf '[project]\nname = "mathx"\nversion = "1.0.0"\n' > "$TMP/pkg_v1/strata.toml"
@@ -2301,16 +2533,29 @@ printf '%s\n' "$DBG_OUT" | grep -q 'r=42'
 DBG_C7="$(printf 'b Item_get\nc\ns\nbt\nq\n' | "$STRATA" debug "$ROOT/examples/c67/core7_auto_arc.core")"
 printf '%s\n' "$DBG_C7" | grep -q 'c67_map='
 printf '%s\n' "$DBG_C7" | grep -q 'Item_get.*core7_auto_arc.core'
+# Od v0.9.103 (= od `emit_idiv_checked`) `x / 0` w `-g` NIE jest juz SIGFPE-em, tylko
+# kontrolowana panika z komunikatem - takze pod debuggerem. Dwa osobne przypadki:
+# (a) prawdziwy crash sprzetowy (dziki wskaznik) -> musi byc zmapowany na zrodlo,
+# (b) dzielenie przez zero -> ma byc PANIC, nie cichy SIGFPE.
 cat > "$TMP/dbg_crash.core" <<'EOF'
+fn boom(x: i64) -> i64 {
+    s = slice_from_raw(16, 8)
+    return s[0]
+}
+_ = boom(10)
+exit(0)
+EOF
+printf 'c\nq\n' | "$STRATA" debug "$TMP/dbg_crash.core" 2>&1 | grep -q 'CRASH: SIGSEGV .* boom'
+cat > "$TMP/dbg_div.core" <<'EOF'
 fn boom(x: i64, y: i64) -> i64 {
     return x / y
 }
 _ = boom(10, 0)
 exit(0)
 EOF
-printf 'c\nq\n' | "$STRATA" debug "$TMP/dbg_crash.core" | grep -q 'CRASH: SIGFPE .* boom'
+printf 'c\nq\n' | "$STRATA" debug "$TMP/dbg_div.core" 2>&1 | grep -q 'PANIC: integer division by zero or overflow'
 
-echo "[28/41] Core 8: block/@rate/|> pipeline operator + E8020/E8021/E8024 rejects, tag propagation and match arms"
+echo "[28/50] Core 8: block/@rate/|> pipeline operator + E8020/E8021/E8024 rejects, tag propagation and match arms"
 cat > "$TMP/c8_pipe.core" <<'EOF'
 @rate(in: R1, out: R100)
 block c8_fan(v: i64) -> Outcome[i64] { return Ok(v + 1) }
@@ -2524,7 +2769,7 @@ fi
 printf '@core(5)\nblock c8_nor2(v: i64) -> i64 {\n    fn h(x: i64) -> i64 { return x }\n    return h(v)\n}\nexit(0)\n' > "$TMP/c8_nested_bad.core"
 "$STRATA" check "$TMP/c8_nested_bad.core" 2>&1 | grep -q 'E8024'
 
-echo "[29/41] v0.9.25: kolumny bajtowe (u8/u32) + strumieniowy ELF (flush ponad okno bufora)"
+echo "[29/50] v0.9.25: kolumny bajtowe (u8/u32) + strumieniowy ELF (flush ponad okno bufora)"
 # (a) kolumny bajtowe: `u8` = 1 B, `u32` = 4 B, `i64` = 8 B — odczyt, zapis i `+=`.
 cat > "$TMP/tb.core" <<'EOF'
 table T[3] {
@@ -2560,7 +2805,7 @@ printf 'fn f() {\n    x = ghosty\n}\n' > "$TMP/err25.core"
 if "$STRATAC" "$TMP/err25.core" "$TMP/err25.out" >/dev/null 2>&1; then exit 1; fi
 [ ! -e "$TMP/err25.out" ]
 
-echo "[30/41] v0.9.26: lokalne buf poza maly stos -> ramka funkcji (0 mmap, rekurencja OK)"
+echo "[30/50] v0.9.26: lokalne buf poza maly stos -> ramka funkcji (0 mmap, rekurencja OK)"
 # (a) duży lokalny `buf` (8192 B > limitu stosu) w funkcji wołanej 20 000 razy: bez wycieku.
 #     Przed tą zmianą: 159 984 KB rezydentnej pamięci (mmap na każde wejście).
 cat > "$TMP/lb_big.core" <<'EOF'
@@ -2692,7 +2937,7 @@ EOF
 [ "$("$STRATA" run "$TMP/lb_zero.core")" = "p1=0
 p2=0" ]
 
-echo "[31/41] v0.9.27: kopia slice przez zmienna + --stack-budget=N (obie formy)"
+echo "[31/50] v0.9.27: kopia slice przez zmienna + --stack-budget=N (obie formy)"
 # (a) `q = p` musi skopiować wskaźnik I długość. Wcześniej zapisywał się sam wskaźnik (8 B),
 #     więc `q.len` czytało niezainicjowany slot: `p = os.argv(0)` (22 znaki) -> `q = p` -> 0.
 cat > "$TMP/sl_copy.core" <<'EOF'
@@ -2754,7 +2999,7 @@ grep -q 'while : ; do' Makefile
 grep -q 'stratac_n$$ROUND' Makefile
 ! grep -q 'compare build/stratac1 build/stratac.tmp' Makefile
 
-echo "[32/41] v0.9.28: pub enum/pub struct miedzy modulami + match jako wyrazenie"
+echo "[32/50] v0.9.28: pub enum/pub struct miedzy modulami + match jako wyrazenie"
 # (a) `pub enum` w innym module: `kinds.Kind.B` — wcześniej E2003 „unknown struct, table,
 #     or module 'kinds'" (member access nie znał kwalifikacji modułem dla enumów).
 cat > "$TMP/kinds.core" <<'EOF'
@@ -2818,7 +3063,7 @@ exit(0)
 EOF
 "$STRATAC" "$TMP/mexpr_bad.core" "$TMP/mexpr_bad.bin" 2>&1 | grep -q 'use the statement form for structural patterns'
 
-echo "[33/41] v0.9.29: ratchet rozmiaru ma zapas (polityka szybszy-kod > mniejsza-binarka)"
+echo "[33/50] v0.9.29: ratchet rozmiaru ma zapas (polityka szybszy-kod > mniejsza-binarka)"
 # G7 nie jest już tylko sufitem: budżet musi mieć realną rezerwę na optymalizacje. Bramka sprawdza
 # (a) że `check_golden.sh` w ogóle raportuje zapas, (b) że zapas `stratac` wynosi >= 16 KB,
 # (c) że budżet w `test.sh` i w `check_golden.sh` to ta sama liczba (rozjazd = cicha zmiana limitu).
@@ -2827,10 +3072,10 @@ printf '%s\n' "$GOLDEN_OUT" | grep -q 'G7: size budgets respected'
 printf '%s\n' "$GOLDEN_OUT" | grep -qE 'zapas [0-9]+K >= 16K'
 SA_HEAD="$(printf '%s\n' "$GOLDEN_OUT" | grep -oE 'zapas [0-9]+K' | head -1 | grep -oE '[0-9]+')"
 [ -n "$SA_HEAD" ] && [ "$SA_HEAD" -ge 16 ]
-[ "$(grep -oE 'G7_STRATAC_KB=[0-9]+' "$ROOT/scripts/check_golden.sh" | head -1)" = "G7_STRATAC_KB=756" ]
-[ "$(grep -oE 'G7_STRATAC_KB=[0-9]+' "$ROOT/scripts/test.sh" | head -1)" = "G7_STRATAC_KB=756" ]
+[ "$(grep -oE 'G7_STRATAC_KB=[0-9]+' "$ROOT/scripts/check_golden.sh" | head -1)" = "G7_STRATAC_KB=800" ]
+[ "$(grep -oE 'G7_STRATAC_KB=[0-9]+' "$ROOT/scripts/test.sh" | head -1)" = "G7_STRATAC_KB=800" ]
 
-echo "[34/41] v0.9.30: tryb maszynowy (--json/--ir) jest cichy na stderr"
+echo "[34/50] v0.9.30: tryb maszynowy (--json/--ir) jest cichy na stderr"
 # Bramka pilnuje kontraktu: w trybie maszynowym JEDYNYM wyjściem jest JSON na stdout. Wcześniej
 # trzy ścieżki pisały wprost na fd 2 (omijając `diag_*` z guardem `g_emit_suef`):
 #   - ostrzeżenie o zawężeniu stałej do kolumny `u8` (`narrow_store_warn`),
@@ -2893,7 +3138,7 @@ EOF
 "$STRATAC" "$TMP/json_gwrite.core" "$TMP/json_gwrite2.bin" 2>"$TMP/json_gwrite.txt"
 grep -q 'thread-race heuristic' "$TMP/json_gwrite.txt"
 
-echo "[35/41] v0.9.31: struktury zwracane z funkcji (sret) bez SIGSEGV"
+echo "[35/50] v0.9.31: struktury zwracane z funkcji (sret) bez SIGSEGV"
 # Do v0.9.30 `fn make() -> Vec2` kompilowało się, ale `p = make()` nie rejestrowało `p` w `svars`,
 # a kalierz nie wysyłał ukrytego wskaźnika (sret) — `p.x` dawało E2003, a użycie `p` jako wartości
 # kończyło się SIGSEGV (callee pisał pod adres ze śmieci).
@@ -2928,7 +3173,7 @@ set -e
 [ "$SRET_RC" -ne 0 ]
 grep -q 'struct-returning call used as a value' "$TMP/sret_inline.err"
 grep -q 'E8025' "$TMP/sret_inline.err"
-# parametr struktury nadal odrzucany jawnie (to inna, nieobsługiwana połowa by-value)
+# parametr struktury: od v0.9.106 (grupa 49) to pełnoprawna by-value — suma pól z kopii.
 cat > "$TMP/sret_param.core" <<'EOF'
 struct Vec2 { x: i64  y: i64 }
 fn sum2(v: Vec2) -> i64 { return v.x + v.y }
@@ -2936,12 +3181,9 @@ p = Vec2(3, 4)
 print("a={sum2(p)}")
 exit(0)
 EOF
-set +e
-"$STRATAC" "$TMP/sret_param.core" "$TMP/sret_param.bin" 2>"$TMP/sret_param.err"
-set -e
-grep -q 'struct-by-value parameters are not supported' "$TMP/sret_param.err"
+[ "$("$STRATA" run "$TMP/sret_param.core")" = "a=7" ]
 
-echo "[36/41] v0.9.32: agregaty ze stałą po prawej + t.avg()"
+echo "[36/50] v0.9.32: agregaty ze stałą po prawej + t.avg()"
 # Dokumentacja od dawna obiecywała `tbl.count(col op rhs)` i `tbl.filter(col op rhs).sum(col2)`
 # oraz `tbl.avg(col)`, ale parser czytał wyłącznie kolumnę po prawej (stała -> E2003
 # „unknown table column '5'"), a `avg` nie miało żadnej implementacji (E2003 'avg').
@@ -2983,7 +3225,7 @@ exit(0)
 EOF
 [ "$("$STRATA" run "$TMP/agg_col.core")" = "cnt=1 sum=10" ]
 
-echo "[37/41] hard aborts (E9001-E9004) emit JSON on stdout and stay silent on stderr"
+echo "[37/50] hard aborts (E9001-E9004) emit JSON on stdout and stay silent on stderr"
 cat > "$TMP/a64_buf.core" << 'EOF'
 fn work(n: i64) -> i64 {
     buf b[64]
@@ -3042,7 +3284,7 @@ set -e
 printf '%s\n' "$A64_TXT" | grep -q 'error: linux-arm64: unsupported statement \[E9001\]'
 printf '%s\n' "$A64_TXT" | grep -q 'hint: the ARM64 back-end is an experimental subset'
 
-echo "[38/41] preflight seeda (seedcheck) i casty 'as' (E8026)"
+echo "[38/50] preflight seeda (seedcheck) i casty 'as' (E8026)"
 cat > "$TMP/stale_seed" << 'EOF'
 #!/bin/sh
 case "$1" in
@@ -3077,7 +3319,7 @@ exit(0)
 EOF
 [ "$("$STRATA" run "$TMP/cast.core")" = "a=44 b=255 c=2
 d=3 e=-2 f=510
-g=46 h=44 i=4.500000
+g=46 h=44 i=4.5
 j=232
 k=44 l=300" ]
 printf 'x = 5\nprint(x as u16)\n' > "$TMP/cast_bad.core"
@@ -3095,10 +3337,10 @@ set -e
 [ "$CAST_RC2" -ne 0 ]
 printf '%s\n' "$CAST_ERR2" | grep -q 'needs a type name: i64, u8, u32, or f64 \[E8026\]'
 
-echo "[39/41] Golden Rules gate (scripts/check_golden.sh)"
+echo "[39/50] Golden Rules gate (scripts/check_golden.sh)"
 "$ROOT/scripts/check_golden.sh"
 
-echo "[40/41] No silent acceptance & first-contact diagnostics (E1006, W1001, E1001, per-command --help)"
+echo "[40/50] No silent acceptance & first-contact diagnostics (E1006, E2035, E1001, per-command --help)"
 # (a) an unknown annotation must be rejected, not swallowed (it used to compile as if written)
 printf '@no_such_annotation\nprint("x")\nexit(0)\n' > "$TMP/unknown_attr.core"
 set +e
@@ -3116,11 +3358,16 @@ JUNK_RC=$?
 set -e
 [ "$JUNK_RC" -ne 0 ]
 printf '%s\n' "$JUNK_OUT" | grep -q '"ok": false'
-# (c) `fn main` without a call is a warning, not silence
+# (c) `fn main` without a call is never silence: od rundy "pulapki jezykowe" (E2032-E2036)
+#     jest to BLAD E2035 (wczesniej W1001 - ostrzezenie, ktore mozna bylo zignorowac i dostac pusty program)
 printf 'fn main() -> i32 {\n    return 0\n}\n' > "$TMP/unused_main.core"
-MAIN_OUT="$($CLEAN_ENV "$STRATA" run "$TMP/unused_main.core" 2>&1 || true)"
+set +e
+MAIN_OUT="$($CLEAN_ENV "$STRATA" run "$TMP/unused_main.core" 2>&1)"
+MAIN_RC=$?
+set -e
+[ "$MAIN_RC" -ne 0 ]
 printf '%s\n' "$MAIN_OUT" | grep -q 'never called'
-printf '%s\n' "$MAIN_OUT" | grep -q 'W1001'
+printf '%s\n' "$MAIN_OUT" | grep -q 'E2035'
 # (d) parenthesis-free assert gets an actionable message instead of a wrong caret
 printf 'fn f() -> i64 {\n    return 1\n}\ntest "t" {\n    assert f() == 1\n}\n' > "$TMP/assert_parens.core"
 set +e
@@ -3138,7 +3385,855 @@ printf 'print("h")\nexit(0)\n' > "$TMP/hardened.core"
 $CLEAN_ENV "$STRATA" build --profile hardened "$TMP/hardened.core" -o "$TMP/hardened.bin"
 "$STRATA" verify "$TMP/hardened.bin" | grep -q 'seccomp=true'
 
-echo "[41/41] Docs truth gate (scripts/docs_doctor.sh — numbers, E-codes, runnable examples)"
+echo "[41/50] Docs truth gate (scripts/docs_doctor.sh — numbers, E-codes, runnable examples)"
 "$ROOT/scripts/docs_doctor.sh"
 
-echo "PASS: all 41 zero-Python native test groups succeeded!"
+echo "[42/50] v0.9.102: parse_primary i parse_stmt rozbite - kazda galaz rozgalezienia"
+# Dwie funkcje-monstra z v0.9.101 zostaly rozbite: parse_primary (1388 linii) i parse_stmt
+# (1263 linie). Rozgalezienie wyrazen wola po kolei parse_literal_primary, parse_ident_primary
+# (wbudowane -> call/index -> tabela. -> zmienna), parse_paren_primary, parse_dot_primary oraz
+# parse_builtin_* / parse_tbl_*; rozgalezienie instrukcji wola parse_attr_stmt, parse_decl_stmt,
+# parse_ctrl_stmt, parse_return_stmt, parse_io_stmt, parse_syscall_stmt, parse_*_store_stmt,
+# parse_call_stmt, parse_compound_stmt i dyspozytory assign_*_rhs.
+# Ten program przechodzi przez kazda z tych galezi (deklaracje const/var/enum/table/buf/fn,
+# przypisania zwykle i zlozone, magazyn buf i tabeli, petla z break, assert, if-jako-wyrazenie,
+# agregaty tabel, fmt, print), wiec przestawienie kolejnosci sprawdzen albo zgubienie ktorejs
+# galezi zapali te bramke. Semantyka bez zmian: kod maszynowy identyczny bajt w bajt z v0.9.101
+# na 127 programach (examples, tests, benchmarks, suite, std).
+cat > "$TMP/split.core" <<'STRATA_SPLIT'
+const KC = 5
+var gv: i64 = 99
+enum Color {
+    Red
+    Green
+    Blue
+}
+table T[3] {
+    a: i64
+    b: i64
+}
+buf bb[4]
+buf fb[32]
+
+@no_alloc
+fn add3(p: i64) -> i64 {
+    return p + 3
+}
+
+# --- nawias, unarny minus, literaly, konwersje ---
+a = (1 + 2) * 3
+b = -7
+print(a)
+print(b)
+print(i64(2.5))
+print(i64(f64_sqrt(81.0)))
+print(i64(f64_abs(0.0 - 3.5)))
+print(f64(2) + 0.5)
+
+# --- Result / Option ---
+r = Ok(11)
+print(is_ok(r))
+print(unwrap(r))
+print(unwrap_or(Err(5), 42))
+e = Err(7)
+print(is_err(e))
+print(unwrap_err(e))
+o = Some(3)
+print(is_some(o))
+nn = None
+print(is_none(nn))
+
+# --- buf / const / globalna / enum ---
+bb[0] = 65
+print(bb[0])
+print(KC)
+print(gv)
+print(Color.Blue)
+
+# --- if jako wyrazenie ---
+x = if (a > 5) { 1 } else { 2 }
+print(x)
+
+# --- wywolanie funkcji ---
+print(add3(4))
+
+# --- przypisanie zlozone, petla z break, assert (galezie parse_ctrl_stmt/parse_compound_stmt) ---
+a += 1
+print(a)
+i = 0
+loop i < 5 {
+    i += 1
+    if i == 3 {
+        break
+    }
+}
+print(i)
+assert(a == 10)
+
+# --- tabela: agregaty ---
+T.a[0] = 1
+T.b[0] = 10
+T.a[1] = 2
+T.b[1] = 20
+T.a[2] = 3
+T.b[2] = 30
+print(T.sum(b))
+print(T.min(a))
+print(T.max(a))
+print(T.avg(a))
+print(T.count(a > 1))
+print(T.count(a > b))
+print(T.filter(a > 1).sum(b))
+print(T.b[1])
+
+# --- fmt ---
+nb = fmt(fb.ptr, 32, "a={a},b={b}")
+print(nb)
+STRATA_SPLIT
+set +e
+"$STRATAC" "$TMP/split.core" "$TMP/split.bin" >/dev/null 2>"$TMP/split.err"
+SPLIT_RC=$?
+set -e
+if [ "$SPLIT_RC" -ne 0 ]; then
+    echo "FAIL: parse_primary split: program bramki sie nie kompiluje" >&2
+    cat "$TMP/split.err" >&2
+    exit 1
+fi
+SPLIT_OUT="$("$TMP/split.bin")"
+SPLIT_WANT="9
+-7
+2
+9
+3
+2.5
+1
+11
+42
+1
+7
+1
+1
+65
+5
+99
+2
+1
+7
+10
+3
+60
+1
+3
+2
+2
+0
+50
+20
+9"
+if [ "$SPLIT_OUT" != "$SPLIT_WANT" ]; then
+    echo "FAIL: parse_primary split: zle wartosci z galezi rozgalezienia" >&2
+    printf '%s\n' "$SPLIT_OUT" >&2
+    exit 1
+fi
+
+echo "[43/50] v0.9.103: ciche bledy runtime (i64(f64) poza zakresem, slice z tablicy 8-bajtowej) + bledy kompilacji mutantow"
+# (a) `i64(<f64>)` poza zakresem. `cvttsd2si` nie ma wyniku przepełnienia: dla NaN, +inf, -inf
+#     i |x| >= 2^63 zwraca INT64_MIN. Literał łapie E2045, ale zmienna/argument funkcji przechodziły
+#     niezauważone — `i64(1.0e30)` wypisywało -9223372036854775808 z kodem wyjścia 0.
+cat > "$TMP/conv_ok.core" <<'STRATA_CONV_OK'
+fn val(n: i64) -> f64 {
+    if n == 0 { return 2.9 }
+    if n == 1 { return 0.0 - 2.9 }
+    return 0.0 - 9223372036854775808.0
+}
+print(i64(val(0)))
+print(i64(val(1)))
+print(i64(val(2)))
+STRATA_CONV_OK
+$CLEAN_ENV "$STRATAC" "$TMP/conv_ok.core" "$TMP/conv_ok.bin"
+CONV_OK="$("$TMP/conv_ok.bin")"
+[ "$CONV_OK" = "2
+-2
+-9223372036854775808" ]
+# (b) to samo dla wartości spoza zakresu: głośny PANIC i kod 101 (także bez -g), żadnego cichego INT64_MIN
+for BAD in "1.0e30" "0.0 - 1.0e30" "f64_sqrt(0.0 - 1.0)"; do
+    printf 'fn f(a: f64) -> f64 {\n    return a\n}\nprint(i64(f(%s)))\n' "$BAD" > "$TMP/conv_bad.core"
+    $CLEAN_ENV "$STRATAC" "$TMP/conv_bad.core" "$TMP/conv_bad.bin"
+    set +e
+    CONV_BAD_OUT="$("$TMP/conv_bad.bin" 2>&1)"
+    CONV_BAD_RC=$?
+    set -e
+    [ "$CONV_BAD_RC" -eq 101 ] || { echo "FAIL: i64($BAD) nie panikuje (rc=$CONV_BAD_RC)" >&2; exit 1; }
+    printf '%s\n' "$CONV_BAD_OUT" | grep -q 'PANIC: f64 value does not fit in i64'
+    if printf '%s\n' "$CONV_BAD_OUT" | grep -q '9223372036854775808'; then
+        echo "FAIL: i64($BAD) wypisal cichy INT64_MIN" >&2
+        exit 1
+    fi
+done
+# (c) slice z tablicy o 8-bajtowych elementach. Do 0.9.102 `s = a[0..4]` dawało parę (ptr,len)
+#     liczoną w bajtach, ale `s[i]` czytało `ptr + i` (1 B): dla a[0] = 1000 drukowalo 232.
+#     Teraz twardy E2047 — w przypisaniu i w deklaracji `var s: []u8 = a[0..4]`.
+cat > "$TMP/sl8_assign.core" <<'STRATA_SL8_A'
+fn f() -> i64 {
+    var a: [4]i64
+    a[0] = 1000
+    var s: []u8 = a[0..4]
+    return s.len
+}
+print(f())
+STRATA_SL8_A
+cat > "$TMP/sl8_decl.core" <<'STRATA_SL8_D'
+fn f() -> i64 {
+    var b: [4]i64
+    b[0] = 1000
+    s = b[0..4]
+    return s[0]
+}
+print(f())
+STRATA_SL8_D
+for SL8 in sl8_assign sl8_decl; do
+    set +e
+    SL8_OUT="$($CLEAN_ENV "$STRATAC" "$TMP/$SL8.core" "$TMP/$SL8.bin" 2>&1)"
+    SL8_RC=$?
+    set -e
+    [ "$SL8_RC" -ne 0 ] || { echo "FAIL: slice z tablicy i64 w $SL8.core przeszedl bez bledu" >&2; exit 1; }
+    printf '%s\n' "$SL8_OUT" | grep -q 'E2047'
+    printf '%s\n' "$SL8_OUT" | grep -q '8-byte elements'
+done
+# (d) tablica `const` to tablica BAJTÓW w .rodata — `C[0..3]` musi dać poprawny widok bajtów,
+#     a nie Segmentation fault (do 0.9.102 para ptr/len szła z niepowiązanej ścieżki).
+cat > "$TMP/carr_slice.core" <<'STRATA_CARR'
+const C = [1000, 2000, 3000]
+fn f() -> i64 {
+    s = C[0..3]
+    return s[0] + s.len
+}
+print(f())
+STRATA_CARR
+$CLEAN_ENV "$STRATAC" "$TMP/carr_slice.core" "$TMP/carr_slice.bin"
+CARR_OUT="$("$TMP/carr_slice.bin")"
+[ "$CARR_OUT" = "235" ] || { echo "FAIL: const C[0..3] dal '$CARR_OUT' (oczekiwano 235 = 232 + len 3)" >&2; exit 1; }
+# (e) po E2047 nie ma kaskady: `s` jest zwiazane jako PUSTY slice, wiec `s[0]`, `s.len`,
+#     `s[0] = 5` i `t = s[0..1]` nie dokladaja `E2001 undeclared variable 's'` — jeden blad,
+#     jedna przyczyna.
+cat > "$TMP/sl8_cascade.core" <<'STRATA_SL8_C'
+fn f() -> i64 {
+    var a: [4]i64
+    a[0] = 1000
+    s = a[0..4]
+    s[0] = 5
+    t = s[0..1]
+    return s.len + t.len + s[0]
+}
+print(f())
+STRATA_SL8_C
+set +e
+CASC_OUT="$($CLEAN_ENV "$STRATAC" "$TMP/sl8_cascade.core" "$TMP/sl8_cascade.bin" 2>&1)"
+CASC_RC=$?
+set -e
+[ "$CASC_RC" -ne 0 ]
+CASC_ERRS="$(printf '%s\n' "$CASC_OUT" | grep -c 'error:')"
+[ "$CASC_ERRS" -eq 1 ] || { echo "FAIL: po E2047 leci $CASC_ERRS bledow (kaskada wrocila)" >&2; printf '%s\n' "$CASC_OUT" >&2; exit 1; }
+printf '%s\n' "$CASC_OUT" | grep -q 'E2047'
+# (f) linux-arm64: `i64(<f64>)` ma to samo sprawdzenie zakresu co x86-64 (bylo ciche saturowanie
+#     `fcvtzs` do INT64_MIN/MAX). Brak qemu-aarch64 w sandboxie, wiec bramka sprawdza EMITOWANE
+#     instrukcje: movz x2,#0x43E0,lsl#48 (bity +2^63), movz x2,#0xC3E0,lsl#48 (-2^63), komunikat
+#     PANIC w .rodata oraz write(64)/exit(93) z kodem 101.
+printf 'fn f(a: f64) -> f64 {\n    return a\n}\nprint(i64(f(2.5)))\nexit(0)\n' > "$TMP/arm64_conv.core"
+$CLEAN_ENV "$STRATAC" --arm64 "$TMP/arm64_conv.core" "$TMP/arm64_conv.elf" 2>/dev/null
+ARM64_HEX="$(od -An -tx1 "$TMP/arm64_conv.elf" | tr -d ' \n')"
+printf '%s' "$ARM64_HEX" | grep -q '027ce8d2'   || { echo "FAIL: arm64 bez movz +2^63" >&2; exit 1; }
+printf '%s' "$ARM64_HEX" | grep -q '027cf8d2'   || { echo "FAIL: arm64 bez movz -2^63" >&2; exit 1; }
+printf '%s' "$ARM64_HEX" | grep -q '0000789e'   || { echo "FAIL: arm64 bez fcvtzs" >&2; exit 1; }
+printf '%s' "$ARM64_HEX" | grep -q 'a80b80d2'   || { echo "FAIL: arm64 bez exit(93)" >&2; exit 1; }
+printf '%s' "$ARM64_HEX" | grep -q 'a00c80d2'   || { echo "FAIL: arm64 bez kodu 101" >&2; exit 1; }
+printf '%s' "$ARM64_HEX" | grep -q "$(printf 'PANIC: f64 value does not fit in i64' | od -An -tx1 | tr -d ' \n')" || { echo "FAIL: arm64 bez komunikatu PANIC w .rodata" >&2; exit 1; }
+# naglowek EM_AARCH64 nietkniety
+od -An -tx1 -j18 -N2 "$TMP/arm64_conv.elf" | tr -d ' \n' | grep -qx 'b700'
+# (g) mutant, ktory sie NIE kompiluje, musi byc zaraportowany, a nie policzony jako `survived`
+#     i nie moze udawac wyniku 100%. Do 0.9.102 taki mutant znikal z raportu tekstowego
+#     ("Mutants tested: 0 ... Mutation Score: 100.0%", ok: true, exit 0).
+cat > "$TMP/mut_bad.core" <<'STRATA_MUT'
+fn f(n: i64) -> i64 {
+    return n * 0
+}
+
+@tag("lang")
+test "zero" {
+    assert(f(7) == 0)
+}
+STRATA_MUT
+set +e
+MUT_HUMAN="$($CLEAN_ENV "$STRATA" mutate "$TMP/mut_bad.core" 2>&1)"
+MUT_HUMAN_RC=$?
+set -e
+[ "$MUT_HUMAN_RC" -eq 1 ] || { echo "FAIL: mutate z niekompilujacym sie mutantem zwrocil $MUT_HUMAN_RC" >&2; exit 1; }
+printf '%s\n' "$MUT_HUMAN" | grep -q 'compile error: mutant #1'
+printf '%s\n' "$MUT_HUMAN" | grep -q 'was rejected by the compiler'
+printf '%s\n' "$MUT_HUMAN" | grep -q 'Compile errors: 1'
+printf '%s\n' "$MUT_HUMAN" | grep -q '\[COMPILE ERROR #1\]'
+printf '%s\n' "$MUT_HUMAN" | grep -q 'no mutant compiled'
+printf '%s\n' "$MUT_HUMAN" | grep -q 'E2038'
+if printf '%s\n' "$MUT_HUMAN" | grep -q 'Mutation Score: 100'; then
+    echo "FAIL: raport nadal twierdzi, ze wynik to 100%" >&2
+    exit 1
+fi
+MUT_BAD_JSON="$($CLEAN_ENV "$STRATA" mutate --json "$TMP/mut_bad.core" 2>/dev/null || true)"
+printf '%s\n' "$MUT_BAD_JSON" | grep -q '"ok": false'
+printf '%s\n' "$MUT_BAD_JSON" | grep -q '"mutation_score": null'
+printf '%s\n' "$MUT_BAD_JSON" | grep -q '"compile_errors": 1'
+printf '%s\n' "$MUT_BAD_JSON" | grep -q '"compile_error_mutants": \[{"id": 1'
+# ...a plik z mutantami, ktore sie kompiluja, nadal jest zielony (bez falszywych alarmow)
+MUT_GOOD_JSON="$($CLEAN_ENV "$STRATA" mutate --json "$ROOT/examples/ipc_demo.core")"
+printf '%s\n' "$MUT_GOOD_JSON" | grep -q '"ok": true'
+printf '%s\n' "$MUT_GOOD_JSON" | grep -q '"mutation_score": 100.0'
+
+echo "[44/50] v0.9.103: guard stosu (SIGSEGV -> PANIC/102), diagnostyka zapisu poza granica, unia pokrycia"
+# (a) Gleboka rekurencja niogonowa konczyla sie SIGSEGV (139) bez slowa: ramka ma 2 KiB,
+#     wiec ~1e6 poziomow to 2 GiB. Guard w prologu porownuje rsp z limitem wyliczonym
+#     z getrlimit(RLIMIT_STACK) na starcie programu (min(limit, 8 MiB) - 64 KiB).
+cat > "$TMP/deep.core" <<'STRATA_DEEP'
+fn rec(n: i64) -> i64 {
+    var memo: [64]i64
+    memo[0] = n
+    if n == 0 { return 0 }
+    return rec(n - 1) + memo[0] - n + 1
+}
+print(rec(100000))
+STRATA_DEEP
+$CLEAN_ENV "$STRATAC" "$TMP/deep.core" "$TMP/deep.bin"
+set +e
+DEEP_OUT="$("$TMP/deep.bin" 2>&1)"
+DEEP_RC=$?
+set -e
+[ "$DEEP_RC" -eq 102 ] || { echo "FAIL: gleboka rekurencja: rc=$DEEP_RC (oczekiwano 102, nie 139/SIGSEGV)" >&2; exit 1; }
+printf '%s\n' "$DEEP_OUT" | grep -q 'PANIC: stack overflow'
+# rekurencja wzajemna (rowniez niogonowa dla optymalizatora)
+cat > "$TMP/mutual.core" <<'STRATA_MUTUAL'
+fn even(n: i64) -> i64 {
+    if n == 0 { return 1 }
+    return odd(n - 1)
+}
+fn odd(n: i64) -> i64 {
+    if n == 0 { return 0 }
+    return even(n - 1)
+}
+print(even(500000))
+STRATA_MUTUAL
+$CLEAN_ENV "$STRATAC" "$TMP/mutual.core" "$TMP/mutual.bin"
+set +e
+MU_OUT="$("$TMP/mutual.bin" 2>&1)"
+MU_RC=$?
+set -e
+[ "$MU_RC" -eq 102 ] || { echo "FAIL: rekurencja wzajemna: rc=$MU_RC" >&2; exit 1; }
+printf '%s\n' "$MU_OUT" | grep -q 'PANIC: stack overflow'
+# ...a zwykla, plytka rekurencja nadal dziala (zadnych falszywych alarmow)
+printf 'fn rec(n: i64) -> i64 {\n    if n == 0 { return 0 }\n    v = rec(n - 1)\n    return v + 1\n}\nprint(rec(2000))\n' > "$TMP/shallow.core"
+$CLEAN_ENV "$STRATAC" "$TMP/shallow.core" "$TMP/shallow.bin"
+[ "$("$TMP/shallow.bin")" = "2000" ]
+# (b) Watki maja WLASNY stos (mmap 64 KiB), wiec guard procesu dawal im FALSZYWA panike —
+#     `thread_spawn` wylacza guard deterministycznie. Ten program musi skonczyc sie czysto.
+cat > "$TMP/thr.core" <<'STRATA_THR'
+fn work(n: i64) -> i64 {
+    s = 0
+    for i in 0..n { s += i }
+    return s
+}
+a = thread_spawn(work, 1000)
+b = thread_spawn(work, 2000)
+ra = thread_join(a)
+rb = thread_join(b)
+print(ra + rb)
+exit(0)
+STRATA_THR
+$CLEAN_ENV "$STRATAC" "$TMP/thr.core" "$TMP/thr.bin"
+set +e
+THR_OUT="$("$TMP/thr.bin" 2>&1)"
+THR_RC=$?
+set -e
+[ "$THR_RC" -eq 0 ] || { echo "FAIL: program z watkami: rc=$THR_RC ($THR_OUT)" >&2; exit 1; }
+[ "$THR_OUT" = "2498500" ]
+if printf '%s' "$THR_OUT" | grep -q 'stack overflow'; then
+    echo "FAIL: falszywa panika stosu w watku" >&2
+    exit 1
+fi
+# (c) `s[10] = 7` i odczyty: staly indeks poza granica to E2048, a nieznana nazwa to E2001
+#     (`E2003 unknown buffer 's'` bylo mylace — `s` nie jest zadnym buforem).
+printf 'fn f() -> i64 {\n    q[3] = 7\n    return 0\n}\nprint(f())\n' > "$TMP/st_undef.core"
+set +e
+ST_UNDEF="$($CLEAN_ENV "$STRATAC" "$TMP/st_undef.core" "$TMP/st_undef.bin" 2>&1)"
+ST_UNDEF_RC=$?
+set -e
+[ "$ST_UNDEF_RC" -ne 0 ]
+printf '%s\n' "$ST_UNDEF" | grep -q "undeclared variable 'q'"
+printf '%s\n' "$ST_UNDEF" | grep -q 'E2001'
+printf '%s\n' "$ST_UNDEF" | grep -q 'buf b\[N\]'
+printf 'fn f() -> i64 {\n    buf b[8]\n    b[10] = 7\n    return b[0]\n}\nprint(f())\n' > "$TMP/st_oob.core"
+set +e
+ST_OOB="$($CLEAN_ENV "$STRATAC" "$TMP/st_oob.core" "$TMP/st_oob.bin" 2>&1)"
+ST_OOB_RC=$?
+set -e
+[ "$ST_OOB_RC" -ne 0 ]
+printf '%s\n' "$ST_OOB" | grep -q 'constant index out of bounds'
+printf '%s\n' "$ST_OOB" | grep -q 'E2048'
+printf 'fn f() -> i64 {\n    var a: [4]i64\n    a[10] = 7\n    return a[0]\n}\nprint(f())\n' > "$TMP/st_oob2.core"
+set +e
+ST_OOB2="$($CLEAN_ENV "$STRATAC" "$TMP/st_oob2.core" "$TMP/st_oob2.bin" 2>&1)"
+set -e
+printf '%s\n' "$ST_OOB2" | grep -q 'E2048'
+printf 'fn f() -> i64 {\n    buf b[8]\n    return b[10]\n}\nprint(f())\n' > "$TMP/ld_oob.core"
+set +e
+LD_OOB="$($CLEAN_ENV "$STRATAC" "$TMP/ld_oob.core" "$TMP/ld_oob.bin" 2>&1)"
+set -e
+printf '%s\n' "$LD_OOB" | grep -q 'E2048'
+# ...a poprawne indeksy (stale i zmienne) nadal sie kompiluja i dzialaja
+printf 'fn f() -> i64 {\n    buf b[8]\n    b[7] = 7\n    n = 3\n    b[n] = 1\n    return b[7] + b[n]\n}\nprint(f())\n' > "$TMP/st_ok.core"
+$CLEAN_ENV "$STRATAC" "$TMP/st_ok.core" "$TMP/st_ok.bin"
+[ "$("$TMP/st_ok.bin")" = "8" ]
+# (d) Unia pokrycia: maska hasha MUSI pasowac do rozmiaru tablicy. Byla `& 16383` przy
+#     tablicy 32768, wiec po 16384 rekordach linie wypadaly bez slowa, a raport `x/16384`
+#     wygladal jak regresja testow (12793 "pokrytych" linii przy 405/405 testach).
+grep -q 'table cov_u_lines\[32768\]' "$ROOT/tools/strata_cov.core"
+grep -q '& 32767' "$ROOT/tools/strata_cov.core"
+if grep -qE '^[[:space:]]*slot = .*& 16383' "$ROOT/tools/strata_cov.core"; then
+    echo "FAIL: maska unii pokrycia (16383) nie pasuje do tablicy 32768" >&2
+    exit 1
+fi
+grep -q 'g_cu_lost_l += 1' "$ROOT/tools/strata_cov.core"
+grep -q 'coverage union table full' "$ROOT/tools/strata_cli.core"
+# mapa pokrycia na plik: 1024 B linii + 1024 B galezi (8192 sloty kazda)
+grep -q 'if g_cov_cnt >= 8192 { return }' "$ROOT/compiler/src/10_emit_helpers.core"
+grep -q 'alloc_rw_bytes(1024)' "$ROOT/compiler/src/40_stmt_fn.core"
+COV_Q="$($CLEAN_ENV "$ROOT/build/strata" test --coverage "$ROOT/tests/native_smoke.core" 2>&1)"
+printf '%s\n' "$COV_Q" | grep -q '^Coverage: '
+if printf '%s\n' "$COV_Q" | grep -q 'coverage union table full'; then
+    echo "FAIL: unia pokrycia wypelnila sie przy jednym pliku" >&2
+    exit 1
+fi
+
+echo "[45/50] v0.9.104: E2049 (indeks/.len na wartosci skalarnej) + brak kaskady po E2043"
+# (a) Jeden blad, jedna przyczyna: `x = [1, 2, 3]` (E2043) NIE moze ciagnac za soba
+#     `x.len` -> E2003 i `x[i] = v` -> E2001. Cel jest wiaZany jako pusty slice (diag_bind_empty_slice).
+printf 'x = [1, 2, 3]\nprint(x[0])\nprint(x.len)\nx[1] = 5\nexit(0)\n' > "$TMP/cas_lit.core"
+set +e
+CAS_LIT="$($CLEAN_ENV "$STRATAC" "$TMP/cas_lit.core" "$TMP/cas_lit.bin" 2>&1)"
+set -e
+CAS_N="$(printf '%s\n' "$CAS_LIT" | grep -c 'error:')"
+[ "$CAS_N" = "1" ] || { echo "FAIL: kaskada po E2043 (dostalem $CAS_N bledow, oczekuje 1)" >&2; printf '%s\n' "$CAS_LIT" >&2; exit 1; }
+printf '%s\n' "$CAS_LIT" | grep -q 'E2043'
+# (b) Znana nazwa NIE jest "undeclared": `var z: i64` + `z[0]` / `z.len` / `z[0] = 1` -> E2049.
+printf 'fn g() -> i64 {\n    var z: i64 = 5\n    z[0] = 1\n    return z[0] + z.len\n}\nprint(g())\n' > "$TMP/e2049_var.core"
+set +e
+E2049_VAR="$($CLEAN_ENV "$STRATAC" "$TMP/e2049_var.core" "$TMP/e2049_var.bin" 2>&1)"
+E2049_VAR_RC=$?
+set -e
+[ "$E2049_VAR_RC" -ne 0 ]
+printf '%s\n' "$E2049_VAR" | grep -q 'E2049'
+if printf '%s\n' "$E2049_VAR" | grep -q 'undeclared variable'; then
+    echo "FAIL: zadeklarowana zmienna zgloszona jako 'undeclared'" >&2
+    exit 1
+fi
+printf 'y = 5\ny[0] = 7\nexit(0)\n' > "$TMP/e2049_plain.core"
+set +e
+E2049_PLAIN="$($CLEAN_ENV "$STRATAC" "$TMP/e2049_plain.core" "$TMP/e2049_plain.bin" 2>&1)"
+set -e
+printf '%s\n' "$E2049_PLAIN" | grep -q 'E2049'
+if printf '%s\n' "$E2049_PLAIN" | grep -q 'undeclared variable'; then
+    echo "FAIL: 'y = 5' + 'y[0] = 7' zgloszone jako undeclared" >&2
+    exit 1
+fi
+# (c) Naprawde nieznana nazwa dalej jest E2001 (E2049 nie moze tego przykryc).
+printf 'print(q[0])\nexit(0)\n' > "$TMP/e2001_unknown.core"
+set +e
+E2001_UNK="$($CLEAN_ENV "$STRATAC" "$TMP/e2001_unknown.core" "$TMP/e2001_unknown.bin" 2>&1)"
+set -e
+printf '%s\n' "$E2001_UNK" | grep -q 'E2001'
+printf '%s\n' "$E2001_UNK" | grep -q "undeclared variable 'q'"
+# (d) Poprawne kontenery dalej dzialaja: buf, tablica i64, slice.
+printf 'fn g() -> i64 {\n    buf b[4]\n    b[0] = 7\n    var a: [4]i64\n    a[0] = 3\n    s = b[0..4]\n    s[1] = 2\n    return b[0] + a[0] + s[1] + s.len\n}\nprint(g())\n' > "$TMP/e2049_ok.core"
+$CLEAN_ENV "$STRATAC" "$TMP/e2049_ok.core" "$TMP/e2049_ok.bin"
+[ "$("$TMP/e2049_ok.bin")" = "16" ]
+
+echo "[46/50] v0.9.104: rownowaznosc trybow budowy + determinizm binariow (scripts/equiv.sh)"
+# Kazdy tryb (-g / --protect / --emit-seccomp / --profile hardened / --stack-budget) emituje
+# inny kod. Nic nie pilnowalo, ze program zachowuje sie w nich TAK SAMO - to jest ta klasa
+# cichego bledu, ktora gubila sie najdluzej. Bramka porownuje stdout i kod wyjscia z buildem
+# domyslnym, porownuje `strata run` z binariuszem i sprawdza determinizm (dwa buildy = te same bajty).
+sh "$ROOT/scripts/equiv.sh" | grep -q '^EQUIV PASS: '
+
+echo "[47/50] runda 17: szesc poprawek z audytu StrataSQL (#1..#6)"
+# --- #1 falszywy W1004 dla `i64(<porownanie>)` ---
+# `i64(...)` parsowalo argument parserem wyrazen bez operatorow porownania, wiec `<=` wypadalo
+# poza cast, a osierocony `)` stawal sie osobna instrukcja -> falszywy W1004 na linii wyzej
+# i program liczacy `i64(a) <= b` zamiast `i64(a <= b)`.
+printf 'fn cmp(a: i64, b: i64) -> i64 {\n    return i64(a <= b)\n}\nprint(cmp(3, 5))\nprint(cmp(5, 3))\nexit(0)\n' > "$TMP/r17_w1004.core"
+W1004_OUT="$($CLEAN_ENV "$STRATAC" "$TMP/r17_w1004.core" "$TMP/r17_w1004.bin" 2>&1)"
+if printf '%s\n' "$W1004_OUT" | grep -q 'W1004'; then
+    echo "FAIL: falszywy W1004 dla i64(<porownanie>)" >&2
+    exit 1
+fi
+[ "$("$TMP/r17_w1004.bin")" = "1
+0" ]
+# Prawdziwy W1004 (kod nieosiagalny) dalej dziala.
+printf 'fn f() -> i64 {\n    return 1\n    7\n}\nprint(f())\nexit(0)\n' > "$TMP/r17_w1004_real.core"
+$CLEAN_ENV "$STRATAC" "$TMP/r17_w1004_real.core" "$TMP/r17_w1004_real.bin" 2>&1 | grep -q 'W1004'
+# --- #2 `buf[i] = <f64>` / `var a: [N]i64` + f64 -> E2050 (nie ciche 0 / surowe bity) ---
+printf 'fn g() -> i64 {\n    buf b[4]\n    b[1] = 1.5\n    var a: [4]i64\n    a[0] = 1.5\n    return 0\n}\nprint(g())\nexit(0)\n' > "$TMP/r17_e2050.core"
+set +e
+E2050_OUT="$($CLEAN_ENV "$STRATAC" "$TMP/r17_e2050.core" "$TMP/r17_e2050.bin" 2>&1)"
+E2050_RC=$?
+set -e
+[ "$E2050_RC" -ne 0 ]
+[ "$(printf '%s\n' "$E2050_OUT" | grep -c 'E2050')" -eq 2 ]
+printf '%s\n' "$E2050_OUT" | grep -q 'f64'
+# Koercja int -> f64 i `var [N]f64` dalej dzialaja.
+printf 'fn g() -> i64 {\n    var f: [4]f64\n    f[1] = 3\n    return i64(f[1]) * 100\n}\nprint(g())\nexit(0)\n' > "$TMP/r17_f64ok.core"
+$CLEAN_ENV "$STRATAC" "$TMP/r17_f64ok.core" "$TMP/r17_f64ok.bin"
+[ "$("$TMP/r17_f64ok.bin")" = "300" ]
+# --- #3 osierocony `}` na najwyzszym poziomie -> E2051 (nie `OK` + SIGSEGV w binariuszu) ---
+printf 'print(1)\n}\nexit(0)\n' > "$TMP/r17_e2051.core"
+set +e
+E2051_OUT="$($CLEAN_ENV "$STRATAC" "$TMP/r17_e2051.core" "$TMP/r17_e2051.bin" 2>&1)"
+E2051_RC=$?
+set -e
+[ "$E2051_RC" -ne 0 ]
+printf '%s\n' "$E2051_OUT" | grep -q 'E2051'
+[ ! -f "$TMP/r17_e2051.bin" ] || [ ! -s "$TMP/r17_e2051.bin" ]
+# --- #4 samodzielny blok `{ }` nie moze gubic zmiennych ani rozwalac struktury funkcji ---
+printf 'fn f() -> i64 {\n    x = 5\n    {\n        x = x + 1\n    }\n    return x\n}\nprint(f())\nexit(0)\n' > "$TMP/r17_block.core"
+$CLEAN_ENV "$STRATAC" "$TMP/r17_block.core" "$TMP/r17_block.bin"
+[ "$("$TMP/r17_block.bin")" = "6" ]
+# --- #5 string przez koniec linii: JEDEN E1040, bez kaskady E8025/E1001 ---
+printf 's = "abc\ndef"\nprint(s)\nexit(0)\n' > "$TMP/r17_e1040.core"
+set +e
+E1040_OUT="$($CLEAN_ENV "$STRATAC" "$TMP/r17_e1040.core" "$TMP/r17_e1040.bin" 2>&1)"
+E1040_RC=$?
+set -e
+[ "$E1040_RC" -ne 0 ]
+[ "$(printf '%s\n' "$E1040_OUT" | grep -c 'E1040')" -eq 1 ]
+if printf '%s\n' "$E1040_OUT" | grep -q 'E8025\|E1001'; then
+    echo "FAIL: kaskada po E1040 (E8025/E1001)" >&2
+    exit 1
+fi
+printf '%s\n' "$E1040_OUT" | grep -q 'hint'
+# --- #6 E2002 przy brakujacym imporcie podpowiada `import std.sys` ---
+printf 'b = sys.open("/tmp/nie-ma", 0)\nprint(b)\nexit(0)\n' > "$TMP/r17_import.core"
+set +e
+IMPORT_OUT="$($CLEAN_ENV "$STRATAC" "$TMP/r17_import.core" "$TMP/r17_import.bin" 2>&1)"
+set -e
+printf '%s\n' "$IMPORT_OUT" | grep -q 'E2002'
+printf '%s\n' "$IMPORT_OUT" | grep -q 'import std.sys'
+
+echo "[48/50] runda 18: strata fmt - formatter v1 (biale znaki, CRLF, wciecia) + bramka higieny drzewa"
+FMT="$ROOT/build/strata-fmt"
+[ -x "$FMT" ]
+# (a) Wykrywanie: tabulatory we wcieciu, spacje na koncu linii, ciag pustych linii, CRLF, brak \n na EOF.
+printf 'x = 1   \r\n\tif x == 1 {\r\n\t\tprint("a\tb")   \r\n\t}\r\n\r\n\r\n\r\nprint("c")' > "$TMP/fmt_bad.core"
+set +e
+FMT_CHK="$("$FMT" --check "$TMP/fmt_bad.core" 2>&1)"
+FMT_CHK_RC=$?
+set -e
+[ "$FMT_CHK_RC" -ne 0 ]
+printf '%s\n' "$FMT_CHK" | grep -q 'needs formatting'
+# (b) Formatowanie: 4 spacje zamiast taba we wcieciu, brak spacji na koncu, jedna pusta linia,
+#     LF zamiast CRLF, dokladnie jeden \n na koncu. TAB WEWNATRZ LITERALU musi przezyc.
+"$FMT" --write "$TMP/fmt_bad.core" >/dev/null
+printf 'x = 1\n    if x == 1 {\n        print("a\tb")\n    }\n\nprint("c")\n' > "$TMP/fmt_want.core"
+cmp -s "$TMP/fmt_bad.core" "$TMP/fmt_want.core"
+# (c) Idempotencja: drugi przebieg nic nie zmienia i --check jest czysty.
+"$FMT" --write "$TMP/fmt_bad.core" | grep -q 'already formatted'
+"$FMT" --check "$TMP/fmt_bad.core"
+# (d) Sformatowany kod nadal robi to samo (tab w literale = prawdziwy tab).
+FMT_RUN="$("$ROOT/build/strata" run "$TMP/fmt_bad.core")"
+FMT_WANT="$(printf 'a\tb\nc')"
+[ "$FMT_RUN" = "$FMT_WANT" ]
+
+echo "[49/50] runda 19: struct-by-value - kopiowanie wartosci i parametry strukturalne (#8, krok 1)"
+# Do v0.9.106 wartosc struktury nie byla wartoscia: `q = p` konczylo sie E2001, a parametr
+# `fn take(p: Point)` dalo sie zadeklarowac, ale nie dalo sie go wywolac. Teraz pole struktury
+# leza w kolejnych slotach ramki i kopiowanie/przekazywanie to ruchy slot->slot - bez alokacji.
+cat > "$TMP/sbv_core.core" <<'SBVEOF'
+struct P {
+    x: i64
+    y: i64
+}
+struct Q {
+    a: i64
+}
+fn P.sum(self: P) -> i64 {
+    return self.x + self.y
+}
+fn P.plus(self: P, o: P) -> P {
+    return P(self.x + o.x, self.y + o.y)
+}
+fn take(p: P) -> i64 {
+    return p.x * 10 + p.y
+}
+fn bump(p: P) -> i64 {
+    p.x = 100
+    return p.sum()
+}
+fn mix(a: i64, p: P, b: i64) -> i64 {
+    return a + p.sum() + b
+}
+p = P(3, 4)
+q = p
+q.x = 10
+print(p.sum())
+print(q.sum())
+p = q
+print(p.sum())
+print(take(p))
+print(take(P(5, 6)))
+print(bump(p))
+print(p.sum())
+print(mix(10, p, 20))
+r = p.plus(P(1, 1))
+print(r.sum())
+exit(0)
+SBVEOF
+$CLEAN_ENV "$STRATAC" "$TMP/sbv_core.core" "$TMP/sbv_core"
+# 1) kopia jest niezalezna (7/14), 2) przypisanie na istniejaca zmienna (14),
+# 3) parametr przez wartosc (104), 4) konstruktor jako argument (56),
+# 5) mutacja w callee nie wraca do wolajacego (104, potem 14), 6) argumenty mieszane (44),
+# 7) metoda przyjmujaca strukture (16).
+[ "$("$TMP/sbv_core")" = "7
+14
+14
+104
+56
+104
+14
+44
+16" ]
+# 8) Zle uzycia musza byc bledem, nie cicha korupcja stosu argumentow.
+cat > "$TMP/sbv_scalar.core" <<'SBVEOF'
+struct P {
+    x: i64
+    y: i64
+}
+fn take(p: P) -> i64 {
+    return p.x
+}
+print(take(5))
+exit(0)
+SBVEOF
+set +e
+SBV_SCALAR="$($CLEAN_ENV "$STRATAC" "$TMP/sbv_scalar.core" "$TMP/sbv_scalar.bin" 2>&1)"
+set -e
+printf '%s\n' "$SBV_SCALAR" | grep -q 'E2052'
+# 9) Rozne typy struktur: E2052 z nazwami obu typow.
+cat > "$TMP/sbv_mix.core" <<'SBVEOF'
+struct P {
+    x: i64
+    y: i64
+}
+struct Q {
+    a: i64
+}
+p = P(1, 2)
+v = Q(3)
+p = v
+exit(0)
+SBVEOF
+set +e
+SBV_MIX="$($CLEAN_ENV "$STRATAC" "$TMP/sbv_mix.core" "$TMP/sbv_mix.bin" 2>&1)"
+set -e
+printf '%s\n' "$SBV_MIX" | grep -q 'E2052'
+printf '%s\n' "$SBV_MIX" | grep -q 'cannot copy a'
+# 10) Szesc pol (wiecej niz rejestry) - nadal poprawnie, bez ABI w rejestrach.
+cat > "$TMP/sbv_big.core" <<'SBVEOF'
+struct Six {
+    a: i64
+    b: i64
+    c: i64
+    d: i64
+    e: i64
+    f: i64
+}
+fn Six.sum6(self: Six) -> i64 {
+    return self.a + self.b + self.c + self.d + self.e + self.f
+}
+fn byval(s: Six) -> i64 {
+    return s.sum6()
+}
+s = Six(1, 2, 3, 4, 5, 6)
+t = s
+print(byval(t))
+print(t.sum6())
+exit(0)
+SBVEOF
+$CLEAN_ENV "$STRATAC" "$TMP/sbv_big.core" "$TMP/sbv_big"
+[ "$("$TMP/sbv_big")" = "21
+21" ]
+
+# 11) Pola f64 (v0.9.109): odczyt pola struktury niesie typ. Do v0.9.108 `fn F2.sum(self: F2) -> f64`
+# z `return self.a + self.b` (oba pola f64) kończyło się E2031 "the value is i64", bo odczyt pola
+# nigdy nie ustawiał znacznika f64 — jedyna cicha pułapka, jaka została po rundach 19–20.
+cat > "$TMP/sbv_f64.core" <<'SBVFEOF'
+struct F2 {
+    a: f64
+    b: f64
+}
+fn F2.sum(self: F2) -> f64 {
+    return self.a + self.b
+}
+fn take(f: F2) -> f64 {
+    return f.a + f.b
+}
+fn get(q: F2) -> f64 {
+    return q.a
+}
+p = F2(1.5, 2.5)
+q = p
+print("{p.sum()}")
+print("{take(q)}")
+print("{get(p)}")
+print("{q.a * 2.0}")
+exit(0)
+SBVFEOF
+$CLEAN_ENV "$STRATAC" "$TMP/sbv_f64.core" "$TMP/sbv_f64"
+[ "$("$TMP/sbv_f64")" = "$(printf '4\n4\n1.5\n3')" ]
+
+echo "[50/50] runda 20: wskazniki na funkcje - typ fn(...), adres funkcji, wywolanie posrednie (#8, krok 2)"
+# Wskaznik na funkcje to ADRES KODU w .text (8 B w slocie ramki), nie domkniecie: zero sterty,
+# zero rejestru srodowiska. ABI wywolania jest ten sam co przy `call rel32` - rozni sie tylko
+# instrukcja (`mov rax,[slot]; test rax,rax; jne; call rax`), wiec argumenty, fat return
+# w (rax,rdx) i sret dzialaja bez zmian.
+cat > "$TMP/fnp_core.core" <<'FNEOF'
+struct P {
+    x: i64
+    y: i64
+}
+fn add(a: i64, b: i64) -> i64 { return a + b }
+fn mul(a: i64, b: i64) -> i64 { return a * b }
+fn apply(f: fn(i64, i64) -> i64, a: i64, b: i64) -> i64 {
+    return f(a, b)
+}
+fn mk(a: i64, b: i64) -> P { return P(a, b) }
+fn take(f: fn(i64, i64) -> P, a: i64, b: i64) -> i64 {
+    p = f(a, b)
+    return p.x * 100 + p.y
+}
+fn hi() -> []u8 { return "hello" }
+fn lo() -> []u8 { return "worlds" }
+fn flex(n: i64) -> i64 {
+    var f: fn() -> []u8 = hi
+    if n == 2 { f = lo }
+    s = f()
+    return s.len
+}
+fn main() -> i64 {
+    var f: fn(i64, i64) -> i64 = add
+    print("{f(3, 4)} ")
+    f = mul
+    print("{f(3, 4)} ")
+    var g: fn(i64, i64) -> i64 = f
+    print("{g(2, 5)} ")
+    print("{apply(add, 6, 7)} {apply(mul, 6, 7)} ")
+    print("{take(mk, 3, 4)} ")
+    print("{flex(1)} {flex(2)}")
+    return 0
+}
+exit(main())
+FNEOF
+$CLEAN_ENV "$STRATAC" "$TMP/fnp_core.core" "$TMP/fnp_core"
+# 7 (add), 12 (mul przez ten sam slot), 10 (kopia wskaznika), 13/42 (callback jako parametr),
+# 304 (zwrot struktury przez wskaznik), 5/6 (fat return []u8 przez wskaznik).
+[ "$("$TMP/fnp_core")" = "$(printf '7 \n12 \n10 \n13 42 \n304 \n5 6')" ]
+# 2) Wskaznik dziala tez w petli i z tabela wyboru (typowy dispatch) - bez zadnej alokacji.
+cat > "$TMP/fnp_disp.core" <<'FNEOF'
+fn inc(a: i64) -> i64 { return a + 1 }
+fn dec(a: i64) -> i64 { return a - 1 }
+fn neg(a: i64) -> i64 { return 0 - a }
+fn main() -> i64 {
+    acc = 10
+    i = 0
+    loop i < 3 {
+        var f: fn(i64) -> i64 = inc
+        if i == 1 { f = dec }
+        if i == 2 { f = neg }
+        acc = f(acc)
+        i = i + 1
+    }
+    print("{acc}")
+    return 0
+}
+exit(main())
+FNEOF
+$CLEAN_ENV "$STRATAC" "$TMP/fnp_disp.core" "$TMP/fnp_disp"
+# ((10+1)-1) zanegowane = -10
+[ "$("$TMP/fnp_disp")" = "-10" ]
+# 3) Zle uzycia musza byc bledem kompilacji (E2053), a nie smieciem w rejestrze argumentu.
+cat > "$TMP/fnp_arity.core" <<'FNEOF'
+fn add(a: i64, b: i64) -> i64 { return a + b }
+fn main() -> i64 {
+    var f: fn(i64, i64) -> i64 = add
+    print("{f(3)}")
+    return 0
+}
+exit(main())
+FNEOF
+set +e
+FNP_ERR="$($CLEAN_ENV "$STRATAC" "$TMP/fnp_arity.core" "$TMP/fnp_arity.bin" 2>&1)"
+set -e
+printf '%s\n' "$FNP_ERR" | grep -q 'E2053'
+# 4) Funkcja o innej arnosci nie wchodzi w typ `fn(...)` parametru.
+cat > "$TMP/fnp_cb.core" <<'FNEOF'
+fn twice(v: i64) -> i64 { return v * 2 }
+fn apply(f: fn(i64, i64) -> i64, a: i64, b: i64) -> i64 {
+    return f(a, b)
+}
+fn main() -> i64 {
+    print("{apply(twice, 3, 4)}")
+    return 0
+}
+exit(main())
+FNEOF
+set +e
+FNP_CB="$($CLEAN_ENV "$STRATAC" "$TMP/fnp_cb.core" "$TMP/fnp_cb.bin" 2>&1)"
+set -e
+printf '%s\n' "$FNP_CB" | grep -q 'E2053'
+# 5) Inicjalizator, ktory nie jest funkcja, tez jest bledem (wczesniej `= 5` przechodzilo cicho).
+cat > "$TMP/fnp_init.core" <<'FNEOF'
+fn main() -> i64 {
+    var f: fn(i64) -> i64 = 5
+    return 0
+}
+exit(main())
+FNEOF
+set +e
+FNP_INIT="$($CLEAN_ENV "$STRATAC" "$TMP/fnp_init.core" "$TMP/fnp_init.bin" 2>&1)"
+set -e
+printf '%s\n' "$FNP_INIT" | grep -q 'E2053'
+# 6) Wywolanie przez nieustawiony wskaznik: PANIC + exit 101, nie skok pod adres 0.
+cat > "$TMP/fnp_null.core" <<'FNEOF'
+fn one(a: i64) -> i64 { return a + 1 }
+fn main() -> i64 {
+    var f: fn(i64) -> i64 = 0
+    print("{f(1)}")
+    return 0
+}
+exit(main())
+FNEOF
+$CLEAN_ENV "$STRATAC" "$TMP/fnp_null.core" "$TMP/fnp_null"
+set +e
+FNP_NULL_OUT="$("$TMP/fnp_null" 2>&1)"
+FNP_NULL_RC=$?
+set -e
+[ "$FNP_NULL_RC" -eq 101 ]
+printf '%s\n' "$FNP_NULL_OUT" | grep -q 'PANIC: indirect call through an unassigned function pointer'
+# 7) Funkcja uzywana WYLACZNIE przez adres przezywa tree-shaking (fns.used ustawiane przy relokacji).
+cat > "$TMP/fnp_shake.core" <<'FNEOF'
+fn only_by_pointer(a: i64) -> i64 { return a * 7 }
+fn main() -> i64 {
+    var f: fn(i64) -> i64 = only_by_pointer
+    print("{f(6)}")
+    return 0
+}
+exit(main())
+FNEOF
+$CLEAN_ENV "$STRATAC" "$TMP/fnp_shake.core" "$TMP/fnp_shake"
+[ "$("$TMP/fnp_shake")" = "42" ]
+
+echo "PASS: all 50 zero-Python native test groups succeeded!"

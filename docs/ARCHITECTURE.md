@@ -64,7 +64,7 @@ test "threshold and SIMD count" {
 ## Compiler, Toolchain & Targets
 
 - **Stage 2 Self-Hosting Compiler (`compiler/src/*.core` → `build/stratac_all.core`):** pure STRATA, zero `libc`, unconditional W^X, split into **22** cohesive source files (`00_state`..`05_limits`..`26_ext_imports`..`32_decls`..`37_inline_tco`..`39_parse_guards`..`81_arm64_stmt`). Compiles itself to a **bit-for-bit identical fixed point** (`stratac1 == stratac`), reaches **`15/15` `suite/` parity** (`run` + `--test`), emits **Linux ELF64, Windows PE32+** (`--target windows-x86_64`), and experimental `linux-arm64`, `android-arm64`, and `esp32-c3` targets, supports structured diagnostics (`E1001`, `E2001`–`E2006`, `E2008` + Levenshtein hints + JSON), W^X-safe `--protect`, `--warn-unused`, `--emit-seccomp`, `--stack-budget`, opt-in `--vulkan` (`libvulkan.so.1`), nominal handle types (`type Name = i64`), `-g` arena `0xDD` scope poison + slice-escape warnings, `f64` SSE2 + 3-tier SIMD microkernels (AVX-512 / AVX2+FMA / scalar), `const [...]` `.rodata` byte arrays, `gui_test`, diamond-import deduplication, module-scoped `mod_id` dispatch, `[]u8` fat returns, explicit `openat` `errno` diagnostics, and runtime CPUID dispatch. Detailed history lives in [CHANGELOG.md](../CHANGELOG.md).
-- **Zero-Python Native Toolchain (`tools/`, `make bootstrap` — 12 core binaries + 2 adapters = 14 binaries, atomic `.tmp` + `mv -f`):**
+- **Zero-Python Native Toolchain (`tools/`, `make bootstrap` — 13 core binaries + 2 adapters = 15 binaries, atomic `.tmp` + `mv -f`):**
   - `build/stratac` — self-hosted compiler + structured diagnostics (`31_diag.core`) + Windows PE32+ `.rsrc` icon embedding (`--icon`) + experimental `--arm64`/`--android`/`--rv32` backends + opt-in `--vulkan` SPIR-V 1.3.
   - `build/strata-repl` — standalone interactive **REPL v4** (`tools/strata_repl.core`, `1,351` L, `95 KB`): full Core 0..7 via incremental `stratac` + auto `strata-c67`, raw `termios` TTY line editor (`↑/↓`, `←/→`, Home/End, Ctrl shortcuts, Tab completion), transactional rollback, 256 KB `:load`, `:save`/`:time`/`:type`/`:del`/`:history`/`:imports`/`:decls`.
   - `build/strata` — zero-Python native CLI launcher (`tools/strata_cli.core`, modularized with `tools/strata_cov.core` and `tools/strata_dev.core`, behind POSIX `./strata`).
@@ -78,7 +78,7 @@ test "threshold and SIMD count" {
   - `build/strata-doc` — Markdown doc generator.
   - **Adapters (built in `build/`, see [TOOLS_REFERENCE.md](TOOLS_REFERENCE.md)):** `build/strata-lsp` (JSON-RPC 2.0 LSP server with diagnostic hint + live `strata-core-level` forwarding) and `build/strata-mcp` (MCP `2024-11-05` server with opt-in `--allow-build`).
 - **Native CLI Coverage (Zero Python Runtime):**
-  - All 34 CLI subcommands (listed in `./strata features`, incl. `core-level`, `fuzz`; plus `project` alias) execute natively via `build/strata` and its companion binaries. The checked-in `bin/` seed is a **frozen last-release** snapshot (`bin/strata --version` reports `0.9.0` and has neither `fuzz` nor `project`, and `bin/` carries no `strata-core-level`/`strata-c67`/`strata-repl`), so run `make bootstrap` before you rely on the full CLI — no Python runtime or fallback is used anywhere in the CLI, launcher, `Makefile`, or CI.
+  - All 35 CLI subcommands (listed in `./strata features`, incl. `core-level`, `fuzz`; plus `project` alias) execute natively via `build/strata` and its companion binaries. The checked-in `bin/` seed is a **frozen last-release** snapshot (`bin/strata --version` reports `0.9.0` and has neither `fuzz` nor `project`, and `bin/` carries no `strata-core-level`/`strata-c67`/`strata-repl`), so run `make bootstrap` before you rely on the full CLI — no Python runtime or fallback is used anywhere in the CLI, launcher, `Makefile`, or CI.
   - Official self-hosted Linux `x86_64` binaries are checked into `bin/` as the **frozen last-release seed**. Daily development builds into `build/`; `make bootstrap` runs a 3-stage self-hosted build (`seed -> stratac0 -> stratac1 -> stratac.tmp`, bit-exact `cmp`, atomic `mv -f`, `[ -s ]` empty-file fallback to `bin/stratac`), and `bin/` is updated **only when cutting a release** (`make promote RELEASE=1`). The historical Stage 0 Python compiler remains preserved in git tag `legacy-python-stage0` (`c4704a6`).
   - `--version` / `-v`, `features`, `new`, `project`, `clean`, `build [--json] [--protect] [--icon app.ico] [--vulkan] [--emit-seccomp] [--stack-budget N] [--target ...]`, `run [--json] [--vulkan]`, `test [--all] [<dir>] [--vulkan] [--coverage] [--mutate] [--full] [--tag T] [--exclude-tag T] [--filter S] [--json]`, `bench [--json]`, `check [--warn-unused] [--json]`, `xray [--layer] [--json]`, `ir [--layer]`, `verify [--max-stack N] [--allow-caps ...] [--require-seccomp] [--json]`, `fuzz`, `fetch [--json]`, `sync [--frozen] [--offline] [--registry URL] [--key-file F] [--json]`, `update [pkg]`, `add <name>[@<req>]`, `remove <name>`, `list` / `tree`, `cache [path|list|clean]`, `search [query]`, `pkg <pack|unpack|inspect|index>`, `mutate [--only-annotated] [--json]`, `doc [-o]`, `debug`, `dev`, `repl`, `exec`, `inspect [--json]`, `sign [--json]`, `verify-sig [--json]`, `log`.
 - **Native REPL v4 (`./strata repl` / `build/strata-repl`):** REPL v4 compiles incrementally via `stratac` (+ automatic `strata-c67` lowering for Core 6/7 `class`, `interface`, `@shared`, `with`/`deinit`, `fused`), supports `import std.*`, `f64`, `struct`, `enum`, `table`, `buf`, `match`, raw `termios` line editing (`↑/↓`, `←/→`, Home/End, Ctrl+A/E/U/K/L/D, Delete, Tab completion, pipe fallback), transactional rollback, delta output (`__STR_REPL_MARK__`), `_` last value, 256 KB `:load`, and `:save`/`:time`/`:type`/`:del`/`:clear`/`:imports`/`:decls`/`:history`/`:reset`/`:quit`. The legacy in-memory W^X **REPL v3** (`strata repl --jit`, `stratac --repl`) was **removed in v0.9.1**: it cost 42.6 KB of the G7 compiler budget (`stratac` 630 654 → 588 111 B) while REPL v4 covers the same ground; both entry points now print an explicit error and exit `2` instead of silently falling back. The `__sys_wx_exec` primitive itself stays (see [examples/wx_exec_demo.core](../examples/wx_exec_demo.core)).
@@ -94,31 +94,33 @@ test "threshold and SIMD count" {
 
 | File | Lines | Responsibility |
 | --- | ---: | --- |
-| `00_state.core` | 586 | Global buffers (`src` 1M, `code` 1M, `rodata` 128K, `rwdata` 16K, `elf` 2M, `g_icon_buf` 512K), symbol/AST tables |
-| `05_limits.core` | 54 | Hard internal limits (`fns`, `tok`, …) with a check before every write — overflow used to corrupt neighbouring tables silently (`v0.9.14`) |
-| `10_emit_helpers.core` | 1,092 | x86-64 byte/reloc/jump/ELF emission helpers, Windows `GetCommandLineA` argv / `WriteFile` / `ExitProcess` & file I/O stubs, `E9003` rejection of syscall builtins without a PE32+ lowering |
-| `20_lexer.core` | 514 | Tokenizer (comments, hex/char/0-ULP `f64`/strings, operators) |
+| `00_state.core` | 668 | Global buffers (`src` 1M, `code` 1M, `rodata` 128K, `rwdata` 16K, `elf` 2M, `g_icon_buf` 512K), symbol/AST tables |
+| `05_limits.core` | 33 | Hard internal limits (`fns`, `tok`, …) with a check before every write — overflow used to corrupt neighbouring tables silently (`v0.9.14`) |
+| `10_emit_helpers.core` | 1,251 | x86-64 byte/reloc/jump/ELF emission helpers, dual-entry register calls, Windows `GetCommandLineA` argv / `WriteFile` / `ExitProcess` & file I/O stubs, `E9003` rejection of syscall builtins without a PE32+ lowering |
+| `20_lexer.core` | 591 | Tokenizer (comments, hex/char/0-ULP `f64`/strings, operators) |
 | `26_ext_imports.core` | 201 | Dynamic PE32+ `extern "<DLL>" fn` parser, import table layout, and Win64 ABI call lowering |
-| `30_symbols_expr.core` | 3,146 | Symbol tables, expression codegen, `Result`/`Option`, slices, `fmt`, Core 8 tag/`@rate` bookkeeping |
-| `31_diag.core` | 651 | Structured diagnostics (`E1001`, `E2001`–`E2006`, `E2008`, `E2009`), Levenshtein hints, JSON escaper & snippets |
-| `32_decls.core` | 1,399 | Global declarations `var`/`enum`/`struct`/`type`, static `table` initializers, constant-expression evaluation (`E8024`, `E8032`–`E8034`) |
+| `30_symbols_expr.core` | 3,458 | Symbol tables, expression codegen, `Result`/`Option`, slices, `fmt`, Core 8 tag/`@rate` bookkeeping |
+| `31_diag.core` | 1,125 | Structured diagnostics (`E1001`, `E2001`–`E2006`, `E2008`, `E2009`, `E2030`–`E2036` type/literal/return traps, `E2048` constant index, `E2049` container operation on a scalar), Levenshtein hints, W1002 typo warning, JSON escaper & snippets |
+| `32_decls.core` | 1,474 | Global declarations `var`/`enum`/`struct`/`type`, static `table` initializers, constant-expression evaluation (`E8024`, `E8032`–`E8034`) |
 | `34_rodata_write.core` | 245 | `.rodata` write diagnostic (`E8030`): a literal/`const [..]`/`buf` passed to a writing `[]u8` parameter is rejected at the call site |
 | `35_simd_kernels.core` | 1,532 | 3-tier SIMD microkernels (AVX-512 / AVX2+FMA / SSE2 byte-scan / scalar) |
-| `36_loop_opt.core` | 1,548 | Intra-function loop & addressing optimizations (`.bss` column folding, SIB addressing, `cmp`+`jcc` fusion, hot locals in `r12..r15`) |
-| `37_inline_tco.core` | 1,547 | Leaf single-expression-function inlining, direct TCO, scaled-LEA peephole, AVX2 loop auto-vectorizer, and safe global-`var` LICM |
-| `39_parse_guards.core` | 77 | First-contact parse guards: `E1006` (unknown annotation is rejected instead of swallowed) and `W1001` (`fn main` declared but never called) |
-| `40_stmt_fn.core` | 4,777 | Statements, control flow, `match`, `scope`/`defer`, `fn`/UFCS, tests, contracts |
-| `50_emitters.core` | 1,209 | W^X ELF64 (+ `STRACAP` trailer), `--vulkan` dynamic ELF64, Windows PE32+ (+ dynamic IAT & optional `.rsrc` `.ico`) |
-| `70_main.core` | 397 | CLI flag parser (`--icon`, `--target`, `--stack-budget`, `--log-*`) & entry |
+| `36_fnptr.core` | 406 | Function pointers (`v0.9.107`, issue #8 step 2): parsing `fn(...) -> T`, `lea rax,[rip+disp32]` with `fnaddr_relocs` patched together with `call_relocs`, indirect call, null-pointer panic, `E2053` arity/shape checks |
+| `36_loop_opt.core` | 1,558 | Intra-function loop & addressing optimizations (`.bss` column folding, SIB addressing, `cmp`+`jcc` fusion, hot locals in `r12..r15`) |
+| `37_inline_tco.core` | 1,547 | Leaf/block inlining, direct TCO, 3-op/scaled-LEA peephole, AVX2 loop auto-vectorizer, and safe global-`var` LICM |
+| `39_parse_guards.core` | 80 | First-contact parse guards: `E1006` (unknown annotation is rejected instead of swallowed) and `E2035` (`fn main` declared but never called is now an error, was `W1001`) |
+| `40_stmt_fn.core` | 3,820 | Statements, control flow, `match`, `scope`/`defer`, `fn`/UFCS, tests, contracts — the dispatch only, the per-kind parsers live in `41_stmt_parts.core` |
+| `41_stmt_parts.core` | 1,415 | One parser per statement kind, split out of `parse_stmt()` in v0.9.102: attributes, declarations, control flow, `return`, I/O, `__sys_*`/`__atomic_*`, `buf`/table/UFCS stores, calls, compound, and the assignment RHS dispatchers (`assign_*_rhs`) |
+| `50_emitters.core` | 1,208 | W^X ELF64 (+ `STRACAP` trailer), `--vulkan` dynamic ELF64, Windows PE32+ (+ dynamic IAT & optional `.rsrc` `.ico`) |
+| `70_main.core` | 416 | CLI flag parser (`--icon`, `--target`, `--stack-budget`, `--log-*`) & entry |
 | `75_analysis.core` | 361 | Static analysis helpers (unused/escape/effect checks) |
 | `77_rv32.core` | 400 | Experimental `esp32-c3` RV32IM bare-metal emitter |
-| `78_arm64_enc.core` | 366 | ARM64 A64 instruction encoders |
-| `79_arm64_state.core` | 469 | ARM64 compiler state & helpers |
-| `80_arm64.core` | 597 | Experimental `linux-arm64` / `android-arm64` driver & top-level compile/xray/check |
-| `81_arm64_stmt.core` | 1,176 | ARM64 statement & expression lowering |
-| **Total** | **21,936** | **22 files** (`stratac_all.core` is generated by concatenation) |
+| `78_arm64_enc.core` | 370 | ARM64 A64 instruction encoders |
+| `79_arm64_state.core` | 471 | ARM64 compiler state & helpers |
+| `80_arm64.core` | 633 | Experimental `linux-arm64` / `android-arm64` driver & top-level compile/xray/check |
+| `81_arm64_stmt.core` | 1,190 | ARM64 statement & expression lowering |
+| **Total** | **21,936** | **23 files** (`stratac_all.core` is generated by concatenation) |
 
-### Native Tools (`tools/*.core` → 12 core binaries + 2 adapters = 14 binaries)
+### Native Tools (`tools/*.core` → 13 core binaries + 2 adapters = 15 binaries)
 
 `strata_cli.core` (`4,796` L, driver) · `strata_common.core` (shared JSON/byte helpers) · `strata_repl.core` (`1,351` L, REPL v4) · `strata_cov.core` (union line/branch coverage) · `strata_dev.core` (`STR_DEV1` inspector) · `strata_core_level.core` (`797` L) + `strata_core_level_patterns.core` (`290` L) + `strata_core_level_rules.core` (`266` L, strict-onion `Core 0..7` classifier) · `strata_pkg.core` (`.spkg` manager) · `strata_fetch.core` (`path`/`git` fetcher) · `strata_pack.core` (SUEF v1 packer + HMAC-SHA256) · `strata_exec.core` (SUEF v1 loader/inspector) · `strata_mutate.core` (mutation runner) · `strata_debug.core` (native debugger) · `strata_doc.core` (Markdown generator) · `strata_lsp.core` (`842` L) + `strata_lsp_{io,sym,ws}.core` (LSP adapter w/ live `strata-core-level` diagnostics) · `strata_mcp.core` (MCP adapter).
 
@@ -171,9 +173,10 @@ pozwolić, żeby kompilator rósł bez decyzji. Do `v0.9.28` były przy tym tak 
 optymalizacja (rozwijanie pętli, inline, szybszy dispatcher) zapalała bramkę i stawiała wybór
 „kod albo CI”. Od `v0.9.29` obowiązuje jawne pierwszeństwo:
 
-> **Szybszy kod > mniejsza binarka.** Budżet `stratac` to **656 KB**, a bramka wymaga
-> **co najmniej 16 KB zapasu** nad zmierzonym rozmiarem (`G7: size budgets respected
-> (stratac 604K/656K, zapas 52K >= 16K)`). Budżet bez rezerwy jest błędem, nie sukcesem.
+> **Szybszy kod > mniejsza binarka.** Budżet `stratac` to **768 KB** (`v0.9.105`; wcześniej
+> 756 KB), a bramka wymaga **co najmniej 16 KB zapasu** nad zmierzonym rozmiarem
+> (`G7: size budgets respected (stratac 739K/768K, zapas 28K >= 16K)`). Budżet bez rezerwy
+> jest błędem, nie sukcesem.
 
 Konsekwencje w praktyce:
 
@@ -204,7 +207,7 @@ Every `./scripts/test.sh` run enforces 9 zero-Python architectural invariants:
 4. **G4:** `std/` contains no `extern "C"`, `malloc()`, or `free()`.
 5. **G5:** anti-monster file/function line-count ratchets (new files `<= 1500` L, new fns `<= 320` L).
 6. **G6:** `tools/` reuses `strata_common.rd_u8`/`wr_u8` (no cloned `_rd8`/`_wr8` helpers).
-7. **G7:** binary & asset size budgets (`stratac <= 656K`, `strata <= 336K`, `strata-pkg <= 312K`, `logo.png <= 150K`), with a **mandatory reserve** — the budget must sit at least 16 KB above the measured size (see §*Size ratchet policy*).
+7. **G7:** binary & asset size budgets (`stratac <= 768K`, `strata <= 368K`, `strata-pkg <= 344K`, `logo.png <= 150K`), with a **mandatory reserve** — the budget must sit at least 16 KB above the measured size (see §*Size ratchet policy*).
 8. **G8:** all `docs/*.md` links in `README.md` and `AGENTS.md` resolve.
 9. **G9:** every binary `make bootstrap` produces is packaged by `.github/workflows/release.yml` (a built-but-unshipped tool is a release bug, not an optional extra).
 

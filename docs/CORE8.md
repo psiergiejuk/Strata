@@ -509,12 +509,19 @@ invariant.
 
 ### 4.1 What the example cannot express, and why it matters
 
-Writing it surfaced two limits of the current front-end that Core 8 hits immediately:
+Writing it surfaced two limits of the front-end as it stood in **`v0.9.0`** (the phase-3 design):
 
-* a `struct` value **cannot be passed as a function argument** — `fn f(p: P)` + `f(p)` is
-  `E2001 undeclared variable`; only UFCS (`p.method()`) works, and
-* fields of a struct **returned from a call** are unreadable — `o = mk(); o.tag` is
+* a `struct` value **could not be passed as a function argument** — `fn f(p: P)` + `f(p)` was
+  `E2001`; only UFCS (`p.method()`) worked, and
+* fields of a struct **returned from a call** were unreadable — `o = mk(); o.tag` was
   `E2003 unknown struct`.
+
+> **Both limits are gone.** Struct **returns** shipped in `v0.9.31` (hidden `sret` pointer),
+> struct-by-value **parameters** and value copies (`q = p`) in `v0.9.106` (`E2052` on type mixing),
+> and **function pointers** (`fn(...) -> T`, address of a function, indirect call, callbacks) in
+> `v0.9.107` — see [LANGUAGE_REFERENCE.md §6](LANGUAGE_REFERENCE.md). The reasoning below is kept
+> because it explains why this example threads `i64` handles instead of struct values: that choice
+> is still what the lowering pass would generate, and it costs nothing at runtime.
 
 So the advertised `fn(ctx: Ctx, in: T) -> Outcome<Out>` signature is not expressible in today's
 Core 5. The example therefore threads **`i64` handles into SoA tables** (`ctx_t`, `docs`, `out_t`,
@@ -721,7 +728,8 @@ Reserved, deliberately empty.
 3. Do we need `ctx.deadline_ns` at all in Core 8, or is a deadline just another boundary guard?
 4. `E8020` with `k` streams whose classes differ — the rule above is per-edge; a mixed fan-in
    should probably take the worst producer, not the merge of each.
-5. Value-struct arguments (§4.1): fix the front-end, or make handles the documented surface?
+5. Value-struct arguments (§4.1): **resolved in the front-end** — struct-by-value parameters
+   (`v0.9.106`) and function pointers (`v0.9.107`); handles stay the surface this example uses.
 6. Fan-out (§13.3): recommendation is Qt semantics (all slots, declaration order, `emit` returns
    void) with short-circuit expressed as a `|>` chain. Confirm before the parser work starts, since
    the opposite choice would make `emit` a value-producing operation and change every signature.
@@ -880,7 +888,8 @@ Supersession is silent by construction, so the mailbox — not the sink — has 
 
 ### 13.7 What today's front-end blocks
 
-* `fn parse_doc(ctx: Ctx, r: Req)` — a struct value as an argument is `E2001` (§4.1), and fields of a
+* `fn parse_doc(ctx: Ctx, r: Req)` — in `v0.9.0` a struct value as an argument was `E2001` (§4.1,
+  since lifted by `v0.9.106`), and fields of a
   call result are unreadable. The proposed signature needs phase 4 (or an `i64` handle now).
 * `class` does not exist; `signal` / `emit` / `.to()` do not exist; no function values (§13.1).
 * `Outcome[T]` with a non-`i64` payload (let alone `Outcome[Result[Doc, i64]]`) is not expressible:

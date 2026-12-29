@@ -393,7 +393,7 @@ See [GAME_TUTORIAL.md](GAME_TUTORIAL.md) for a step-by-step platformer guide usi
 
 ## 11. Core 8 Blocks
 
-### `std.blocks` (`1,561` L) — Starter Block Library (117 blocks + word helpers)
+### `std.blocks` (`1,559` L) — Starter Block Library (117 blocks + word helpers)
 - 117 bloków `-> Outcome[i64]` z obowiązkowym `@rate(in:, out:)`: kształt danych
   (`pass`, `clamp`, `abs_v`, `negate`, `scale2`, `sign_of`, `floor_to_10`, `reject`), walidacja
   (`require_pos`, `require_nonzero`, `not_negative`, `max_val`, `in_range`, `even_only`, `odd_only`,

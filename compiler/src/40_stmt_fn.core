@@ -12,6 +12,29 @@ fn emit_defers() {
     g_tok_i = saved_tok
 }
 
+# Sprzątanie na ścieżce "wypadnięcia" z funkcji (bez `return`): `defer` i bloki `scope`
+# MUSZĄ się wykonać tutaj tak samo jak na ścieżce `return` — wcześniej epilog rozbierał
+# ramkę bez deferów, więc `fn f() { defer bye(); ... }` nie sprzątał wcale.
+fn emit_fn_exit_cleanup() {
+    if g_defer_cnt <= g_defer_base and g_scope_cnt <= g_scope_base { return }
+    emit_hex("5052")
+    emit_scopes()
+    emit_defers()
+    emit_hex("5A58")
+}
+
+# Defery od `mark` bez wyrejestrowania (koniec iteracji pętli, break/continue). `rax`
+# chroniony, bo defer bywa emitowany w środku wyrażenia (np. po `return`).
+fn emit_defers_since(mark: i64) {
+    if g_defer_cnt <= mark { return }
+    saved_base = g_defer_base
+    g_defer_base = mark
+    emit_hex("50")
+    emit_defers()
+    emit_hex("58")
+    g_defer_base = saved_base
+}
+
 fn emit_scope_restore(a_slot: i64, m_slot: i64) {
     # mov rax, [rbp - a_slot*8]; cmp rax, 0; jle L_done
     emit_hu32("488B85", 0 - a_slot * 8)
@@ -361,6 +384,12 @@ fn parse_import_stmt() {
     loop peek_kind() != 12 {
         skip_newlines()
         if peek_kind() == 12 { break }
+        # Osierocone `}`/`)`/`]` na najwyższym poziomie: E2051, nie cisza (audyt StrataSQL).
+        if peek_kind() == 14 or peek_kind() == 5 or peek_kind() == 31 {
+            diag_err(g_tok_i, "E2051", "unexpected closing bracket: nothing is open at this level (a missing `{`/`(`/`[` above, usually from a truncated line)")
+            adv()
+            continue
+        }
         if (g_test_mode == 1 or g_bench_mode == 1) and is_top_decl() == 0 {
             skip_top_stmt()
         } else {
@@ -410,6 +439,8 @@ fn parse_import_stmt() {
 }
 
 fn parse_match_stmt() {
+    m_tok = g_tok_i
+    has_else = 0
     adv()
     sub_sl = -1
     scr_var_slot = -1
@@ -617,6 +648,7 @@ fn parse_match_stmt() {
             continue
         }
         if tok_is(cs, cl, "else") == 1 {
+            has_else = 1
             g_tok_i = cidx + 1
             parse_block()
             continue
@@ -624,6 +656,12 @@ fn parse_match_stmt() {
         g_tok_i = cidx + 1
     }
     eat(14)
+    # `match` bez `else`: przy niepasującej wartości nie wykonuje się ŻADNA gałąź i program
+    # leci dalej — wcześniej zupełnie bez sygnału. `match` na Result/Option jest wyjęty,
+    # bo tam brak `else` jest normalny (obsługa wyczerpująca przez Ok/Err).
+    if has_else == 0 and is_res_match == 0 {
+        diag_warn_at(m_tok, "W1003", "this `match` has no `else` arm: a value that matches no arm falls through and no branch runs")
+    }
     for k in mend_base..g_mend_top {
         patch_rel32(mends.patch_pos[k], g_code_len)
     }
@@ -695,6 +733,10 @@ fn parse_struct_decl() {
         fidx = g_tok_i
         sfields.start[f_base + f_cnt] = tok.start[fidx]
         sfields.length[f_base + f_cnt] = tok.length[fidx]
+        sfields.is_f64[f_base + f_cnt] = 0
+        if tok.kind[fidx + 2] == 1 and tok_is(tok.start[fidx + 2], tok.length[fidx + 2], "f64") == 1 {
+            sfields.is_f64[f_base + f_cnt] = 1
+        }
         f_cnt += 1
         g_tok_i = fidx + 3
         if peek_kind() == 15 { adv() }
@@ -806,6 +848,12 @@ fn parse_with_mock() {
         p_cur += 1
     }
     g_tok_i = saved_tok
+    pd = 0  # `with x = expr { … }`: przeskok do `{` (wcześniej g_tok_i stał na `(` wyrażenia)
+    loop peek_kind() != 12 {
+        k = peek_kind()
+        if k == 4 or k == 30 { pd += 1 } else if (k == 5 or k == 31) and pd > 0 { pd -= 1 } else if k == 13 and pd == 0 { break }
+        adv()
+    }
     parse_block()
     g_mock_cnt = saved_mc
     g_mclone_cnt = saved_cc
@@ -855,8 +903,11 @@ fn parse_table_decl() {
         rows = 1
     }
     eat_req(31)
+    open_tok = -1
     if peek_kind() == 6 {
         adv()
+        arr_tok = -1
+        if peek_kind() == 30 { arr_tok = g_tok_i }
         eat(30)
         col_base = g_tcol_cnt
         if g_src_len < 1048575 { src[1048575] = 118 }
@@ -879,7 +930,8 @@ fn parse_table_decl() {
         emit_table_storage(tid, rows * 8)
         emit_load_tbl_ptr(tid, 1)
         idx = 0
-        loop peek_kind() != 31 and peek_kind() != 12 {
+        # EOF (kind 12) kończy pętlę inicjalizatora — inaczej ucięte wejście pętli się w kółko.
+        loop peek_kind() != 31 and peek_kind() != 12 and idx < rows {
             skip_newlines()
             if peek_kind() == 31 or peek_kind() == 12 { break }
             neg = 0
@@ -897,17 +949,30 @@ fn parse_table_decl() {
             idx += 1
             eat(15)
         }
+        if peek_kind() == 12 {
+            eat_req_open(31, arr_tok)
+            return
+        }
+        # Po wyczerpaniu `rows` wartości pętla wychodzi przez `idx < rows`, więc `]` może stać
+        # już w NASTĘPNEJ linii — bez tego `eat(31)` trafiał w newline i zostawiał osierocone
+        # `]` (niewidoczne do v0.9.104, bo top-level po cichu pomijał nadmiarowe klamry).
+        skip_newlines()
         eat(31)
         return
     }
     skip_newlines()
+    open_tok = -1
+    if peek_kind() == 13 { open_tok = g_tok_i }
     eat(13)
     col_base = g_tcol_cnt
     col_cnt = 0
     tbytes = 0
-    loop peek_kind() != 14 and peek_kind() != 12 {
+    # `table s[N] {` bez '}' kończył się na EOF po cichu (`eat(14)` nic nie robił), więc
+    # parser szedł dalej z rozjechaną pozycją i kompilator padał (segfault). EOF = E1001.
+    loop peek_kind() != 14 and peek_kind() != 12 and col_cnt < 4095 {
         skip_newlines()
         if peek_kind() == 14 or peek_kind() == 12 { break }
+        lim_need("tcols", col_base + col_cnt + 1, 4096)
         cidx = g_tok_i
         tcols.start[col_base + col_cnt] = tok.start[cidx]
         tcols.length[col_base + col_cnt] = tok.length[cidx]
@@ -924,6 +989,10 @@ fn parse_table_decl() {
         # field ':' type (optional ',' separator)
         g_tok_i = cidx + 3
         eat(15)
+    }
+    if peek_kind() == 12 {
+        eat_req_open(14, open_tok)
+        return
     }
     eat(14)
     g_tcol_cnt = col_base + col_cnt
@@ -1129,6 +1198,7 @@ fn parse_for() {
             depth = g_loop_dep
             lstack.start_off[depth] = loop_start
             g_loop_dep = depth + 1
+            g_in_lbody = 1
             parse_block()
             g_loop_dep = depth
             emit_for_finish(loop_start, p_end, -1, depth)
@@ -1188,6 +1258,7 @@ fn parse_for() {
             depth = g_loop_dep
             lstack.start_off[depth] = loop_start
             g_loop_dep = depth + 1
+            g_in_lbody = 1
             parse_block()
             g_loop_dep = depth
             emit_for_finish(loop_start, p_end, -1, depth)
@@ -1238,6 +1309,7 @@ fn parse_for() {
             depth = g_loop_dep
             lstack.start_off[depth] = loop_start
             g_loop_dep = depth + 1
+            g_in_lbody = 1
             parse_block()
             g_loop_dep = depth
             emit_for_finish(loop_start, p_end, -1, depth)
@@ -1304,6 +1376,7 @@ fn parse_for() {
             depth = g_loop_dep
             lstack.start_off[depth] = loop_start
             g_loop_dep = depth + 1
+            g_in_lbody = 1
             parse_block()
             g_loop_dep = depth
             emit_for_finish(loop_start, p_end, -1, depth)
@@ -1333,6 +1406,7 @@ fn parse_for() {
     depth = g_loop_dep
     lstack.start_off[depth] = loop_start
     g_loop_dep = depth + 1
+    g_in_lbody = 1
     parse_block()
     g_loop_dep = depth
     emit_for_finish(loop_start, p_end, -1, depth)
@@ -2007,7 +2081,10 @@ fn emit_print_str(s_start: i64, s_len: i64) {
         if src[s_start + k] == 123 {
             if find_interp_end(s_start, s_len, k) >= 0 {
                 has_interp = 1
-                break
+            } else {
+                # `{nope}` — wygląda jak interpolacja, ale takiej nazwy nie ma; wcześniej
+                # szło na wyjście jako tekst, bez żadnego sygnału.
+                warn_unknown_interp(s_start, s_len, k)
             }
         }
         k += 1
@@ -2174,17 +2251,39 @@ fn emit_print_str(s_start: i64, s_len: i64) {
 
 fn parse_block() {
     skip_newlines()
+    # Czy to ciało pętli? Wtedy defery zarejestrowane w środku działają na końcu
+    # każdej iteracji (i przed `break`/`continue`), a nie dopiero przy wyjściu z funkcji.
+    is_lbody = g_in_lbody
+    dmark = g_defer_cnt
+    if is_lbody == 1 {
+        g_in_lbody = 0
+        if g_loop_dep > 0 and g_loop_dep <= 16 { g_ldbase[g_loop_dep - 1] = dmark }
+    }
     open_tok = -1
     if peek_kind() == 13 { open_tok = g_tok_i }
     eat_req(13)
     g_cov_in_body += 1
+    prev_terminal = 0
+    warned_term = 0
     loop peek_kind() != 14 and peek_kind() != 12 {
         skip_newlines()
         if peek_kind() == 14 or peek_kind() == 12 { break }
+        # Kod po `return` w tym samym bloku nigdy się nie wykona — wcześniej znikał bez słowa.
+        if prev_terminal == 1 and warned_term == 0 {
+            diag_warn_at(g_tok_i, "W1004", "unreachable code: the previous statement always leaves this block (`return`)")
+            warned_term = 1
+        }
+        st_idx = g_tok_i
         parse_stmt()
+        prev_terminal = 0
+        if tok.kind[st_idx] == 1 and tok_is(tok.start[st_idx], tok.length[st_idx], "return") == 1 { prev_terminal = 1 }
     }
     g_cov_in_body -= 1
     eat_req_open(14, open_tok)
+    if is_lbody == 1 and g_defer_cnt > dmark {
+        emit_defers_since(dmark)
+        g_defer_cnt = dmark
+    }
 }
 
 fn parse_if_expr() {
@@ -2335,6 +2434,7 @@ fn parse_loop() {
         depth = g_loop_dep
         lstack.start_off[depth] = body_off
         g_loop_dep = depth + 1
+        g_in_lbody = 1
         parse_block()
         g_loop_dep = depth
         after_blk = g_tok_i
@@ -2367,6 +2467,7 @@ fn parse_loop() {
     lstack.start_off[depth] = loop_start
     g_loop_dep = depth + 1
     cov_emit_branch(lp_ln, 5)
+    g_in_lbody = 1
     parse_block()
     g_loop_dep = depth
 
@@ -2502,6 +2603,7 @@ fn emit_struct_method_call(sv: i64, fid: i64, out_base_slot: i64, already_in_par
         nargs += 1
     }
     if peek_kind() != 5 {
+        li = 1
         loop 1 == 1 {
             aidx = g_tok_i
             nxtk = tok.kind[aidx + 1]
@@ -2522,11 +2624,48 @@ fn emit_struct_method_call(sv: i64, fid: i64, out_base_slot: i64, already_in_par
                 emit_hu32("50488B85", 0 - (sl_a + 1) * 8)
                 emit_u8(0x50)
                 nargs += 2
+            } else if tok.kind[aidx] == 1 and nxtk == 4 and find_struct_idx(tok.start[aidx], tok.length[aidx]) >= 0 {
+                # Konstruktor jako argument metody: `p.add(P(1, 2))`.
+                sid_cm = find_struct_idx(tok.start[aidx], tok.length[aidx])
+                exp_cm = find_fn_param_sid(fid, li)
+                if exp_cm == 0 {
+                    diag_err(aidx, "E2052", "parameter is a scalar, but the argument is a struct constructor: pass the field you need (`p.x`) or take the parameter as a struct type")
+                } else if exp_cm - 1 != sid_cm {
+                    diag_struct_copy_mismatch(aidx, sid_cm, exp_cm - 1)
+                }
+                fc_cm = structs.f_count[sid_cm]
+                check_struct_arity(aidx, fc_cm)
+                g_tok_i = aidx + 2
+                for fi in 0..fc_cm {
+                    parse_expr()
+                    emit_u8(0x50)
+                    nargs += 1
+                    if fi + 1 < fc_cm { eat(15) }
+                }
+                eat(5)
+            } else if tok.kind[aidx] == 1 and (nxtk == 15 or nxtk == 5) and find_svar_idx(tok.start[aidx], tok.length[aidx]) >= 0 {
+                # Struct-by-value także dla metod: `p.plus(q)` — argument `q` rozwija się w pola.
+                sv_m = find_svar_idx(tok.start[aidx], tok.length[aidx])
+                exp_m = find_fn_param_sid(fid, li)
+                if exp_m == 0 {
+                    diag_err(aidx, "E2052", "parameter is a scalar, but the argument is a struct value: pass the field you need (`p.x`) or take the parameter as a struct type")
+                } else if exp_m - 1 != svars.sid[sv_m] {
+                    diag_struct_copy_mismatch(aidx, svars.sid[sv_m], exp_m - 1)
+                }
+                fc_m = structs.f_count[svars.sid[sv_m]]
+                bsl_m = svars.base_slot[sv_m]
+                g_tok_i = aidx + 1
+                for fi in 0..fc_m {
+                    emit_hu32("488B85", 0 - (bsl_m + fi) * 8)
+                    emit_u8(0x50)
+                }
+                nargs += fc_m
             } else {
                 parse_expr()
                 emit_u8(0x50)
                 nargs += 1
             }
+            li += 1
             if peek_kind() == 15 {
                 adv()
             } else {
@@ -2617,6 +2756,7 @@ fn parse_fn() {
     saved_sv = g_svar_cnt
     saved_slv = g_slvar_cnt
     saved_fv = g_fvar_cnt
+    saved_fnvar = g_fnvar_cnt
     saved_ret_sl = g_fn_ret_sl; saved_ret_pair = g_fn_ret_pair
     saved_in_fn = g_in_fn
     saved_ret_sid = g_fn_ret_sid_p1
@@ -2666,6 +2806,21 @@ fn parse_fn() {
                         g_fn_psl_cnt = g_fn_psl_cnt + 1
                     }
                     g_tok_i += 4
+                } else if tok.kind[g_tok_i + 1] == 1 and tok_is(tok.start[g_tok_i + 1], tok.length[g_tok_i + 1], "fn") == 1 and tok.kind[g_tok_i + 2] == 4 {
+                    # Callback: `f: fn(i64, i64) -> i64` (v0.9.107). Parametr to zwykły slot
+                    # ramki z adresem kodu, więc callee woła go przez `mov rax,[slot]; call rax`.
+                    ni_fp = fnptr_parse_sig(g_tok_i + 3)
+                    fnptr_register(tok.start[pidx], tok.length[pidx], pslot)
+                    if is_clone == 0 and g_fn_pfn_cnt < 16384 {
+                        pfi = g_fn_pfn_cnt
+                        fn_pfn.fid[pfi] = fid
+                        fn_pfn.p_idx[pfi] = l_idx
+                        fn_pfn.arity[pfi] = g_fnps_arity
+                        fn_pfn.ret_kind[pfi] = g_fnps_ret_kind
+                        fn_pfn.ret_sid_p1[pfi] = g_fnps_ret_sid_p1
+                        g_fn_pfn_cnt = pfi + 1
+                    }
+                    g_tok_i = ni_fp
                 } else if tok.kind[g_tok_i + 1] == 1 and tok.kind[g_tok_i + 2] == 29 and tok.kind[g_tok_i + 3] == 1 {
                     # Qualified nominal handle parameter: a: arena.Arena
                     pm_id = find_mod_id(tok.start[g_tok_i + 1], tok.length[g_tok_i + 1])
@@ -2690,9 +2845,18 @@ fn parse_fn() {
                         pt_l = tok.length[g_tok_i + 1]
                         if tok_is(pt_s, pt_l, "f64") == 1 {
                             mark_fvar(tok.start[pidx], tok.length[pidx])
+                            if is_clone == 0 { note_fn_param_pf(fid, l_idx, 1) }
+                        } else if tok_is(pt_s, pt_l, "i64") == 1 { if is_clone == 0 { note_fn_param_pf(fid, l_idx, 2) }
                         } else {
                             p_sid = find_struct_idx(pt_s, pt_l)
                             if p_sid >= 0 {
+                                if is_clone == 0 and g_fn_psid_cnt < 16384 {
+                                    psi = g_fn_psid_cnt
+                                    fn_psid.fid[psi] = fid
+                                    fn_psid.p_idx[psi] = l_idx
+                                    fn_psid.sid_p1[psi] = p_sid + 1
+                                    g_fn_psid_cnt = psi + 1
+                                }
                                 p_nf = structs.f_count[p_sid]
                                 sv_p = g_svar_cnt
                                 svars.start[sv_p] = tok.start[pidx]
@@ -2757,6 +2921,7 @@ fn parse_fn() {
             rt_l = tok.length[g_tok_i]
             if tok_is(rt_s, rt_l, "f64") == 1 {
                 if is_clone == 0 { fns.ret_f64[fid] = 1 }
+            } else if tok_is(rt_s, rt_l, "i64") == 1 { if is_clone == 0 { fns.ret_i64[fid] = 1 }
             } else if tok_is(rt_s, rt_l, "Outcome") == 1 or tok_is(rt_s, rt_l, "Result") == 1 or tok_is(rt_s, rt_l, "Option") == 1 {
                 if is_clone == 0 { fns.ret_tagged[fid] = 1 }
             } else {
@@ -2843,6 +3008,9 @@ fn parse_fn() {
     patch_u32(p_frame, fbytes)
     if is_clone == 0 { fns.frame_bytes[fid] = fbytes + g_fn_stk_buf_bytes + g_fn_for_reg_max * 16 + 16 }
 
+    emit_fn_exit_cleanup()
+    check_missing_return(fid, fn_tok_s, g_tok_i)
+
     if g_tco_active == 1 {
         emit_hu32("488B85", g_tco_acc_disp)
     } else if is_expr_fn == 0 {
@@ -2867,6 +3035,7 @@ fn parse_fn() {
     g_svar_cnt = saved_sv
     g_slvar_cnt = saved_slv
     g_fvar_cnt = saved_fv
+    g_fnvar_cnt = saved_fnvar
     g_fn_ret_sl = saved_ret_sl; g_fn_ret_pair = saved_ret_pair
     g_in_fn = saved_in_fn
     g_fn_ret_sid_p1 = saved_ret_sid
@@ -3050,113 +3219,22 @@ fn parse_core1_fn() {
     patch_rel32(p_skip, g_code_len)
 }
 
+fn parse_scoped_block_stmt() {
+    # Samodzielny blok `{ … }`: wcześniej `{` była po cichu pomijana, a jej `}` zamykał blok
+    # nadrzędny (reszta funkcji szła jako kod top-level → fałszywe E2001). Zakres wspólny, jak w `if { }`.
+    parse_block()  # kod idzie inline
+}
+
 fn parse_stmt() -> i64 {
+    if tok.kind[g_tok_i] == 13 {  # `{ … }` jako instrukcja (patrz parse_scoped_block_stmt)
+        parse_scoped_block_stmt()
+        return 0
+    }
     idx = g_tok_i
     tag_clear()
     g_pipe_cls = -1
     dbg_rec_line(tok.start[idx])
-    if tok.kind[idx] == 36 {
-        # Handle @target(linux|windows), @no_recurse; skip other annotations
-        an_s = tok.start[idx + 1]
-        an_l = tok.length[idx + 1]
-        # Annotations used to be swallowed without any check (see 39_parse_guards.core).
-        if attr_is_known(an_s, an_l) == 0 {
-            dm_clear()
-            dh_clear()
-            dc_set("E1006")
-            dm_str("unknown annotation '@")
-            dm_span(an_s, an_l)
-            dm_str("' is rejected (it used to be silently ignored)")
-            dh_str("supported: @target @no_recurse @no_alloc @no_io @no_syscall @pure @must_close @must_use @core @layout @rate @tag @mutate @skip @shared @no_rc @arch (see docs/LANGUAGE_REFERENCE.md)")
-            diag_emit_cur(idx)
-            g_tok_i = idx + 1
-            skip_top_stmt()
-            return 0
-        }
-        if tok_is(an_s, an_l, "no_recurse") == 1 {
-            g_next_no_recurse = 1
-        }
-        if an_l == 6 and src[an_s] == 116 and src[an_s + 1] == 97 and src[an_s + 2] == 114 and src[an_s + 3] == 103 and src[an_s + 4] == 101 and src[an_s + 5] == 116 {
-            if tok.kind[idx + 2] == 4 and tok.kind[idx + 3] == 1 {
-                ts = tok.start[idx + 3]
-                tl = tok.length[idx + 3]
-                if tl == 5 and src[ts] == 108 and src[ts + 1] == 105 and src[ts + 2] == 110 and src[ts + 3] == 117 and src[ts + 4] == 120 {
-                    if g_win64 == 1 {
-                        g_tgt_skip = 1
-                    } else {
-                        g_tgt_skip = 0
-                    }
-                }
-                if tl == 7 and src[ts] == 119 and src[ts + 1] == 105 and src[ts + 2] == 110 and src[ts + 3] == 100 and src[ts + 4] == 111 and src[ts + 5] == 119 and src[ts + 6] == 115 {
-                    if g_win64 == 0 {
-                        g_tgt_skip = 1
-                    } else {
-                        g_tgt_skip = 0
-                    }
-                }
-            }
-        }
-        if tok_is(an_s, an_l, "skip") == 1 {
-            g_tskip = 1
-            g_tskip_len = 0
-            if tok.kind[idx + 2] == 4 and tok.kind[idx + 3] == 3 {
-                ms = tok.start[idx + 3]
-                ml = tok.length[idx + 3]
-                if ml > 250 { ml = 250 }
-                for k in 0..ml { g_tskip_msg[k] = src[ms + k] }
-                g_tskip_len = ml
-            }
-        }
-        if tok_is(an_s, an_l, "rate") == 1 {
-            # Core 8: @rate(in: R100, out: R1) -- declared rate class of a block's input/output.
-            rin = -1
-            rout = -1
-            k = idx + 2
-            loop k < idx + 24 and tok.kind[k] != 5 and tok.kind[k] != 11 and tok.kind[k] != 12 {
-                if tok.kind[k] == 1 and tok.kind[k + 1] == 16 and tok.kind[k + 2] == 1 {
-                    if tok_is(tok.start[k], tok.length[k], "in") == 1 {
-                        rin = rate_class(tok.start[k + 2], tok.length[k + 2])
-                    }
-                    if tok_is(tok.start[k], tok.length[k], "out") == 1 {
-                        rout = rate_class(tok.start[k + 2], tok.length[k + 2])
-                    }
-                    k += 3
-                    continue
-                }
-                k += 1
-            }
-            if rin < 0 or rout < 0 {
-                diag_err(idx, "E8024", "@rate needs '@rate(in: C, out: C)' with C one of R1, R10, R100, R1K, R10K")
-            } else {
-                g_next_rate = rin * 8 + rout + 1
-            }
-        }
-        if tok_is(an_s, an_l, "tag") == 1 {
-            if tok.kind[idx + 2] == 4 and tok.kind[idx + 3] == 3 {
-                ts = tok.start[idx + 3]
-                tl = tok.length[idx + 3]
-                if g_ttags_len + tl + 1 < 256 {
-                    for k in 0..tl {
-                        g_ttags[g_ttags_len] = src[ts + k]
-                        g_ttags_len += 1
-                    }
-                    g_ttags[g_ttags_len] = 124
-                    g_ttags_len += 1
-                }
-            }
-        }
-        g_tok_i = idx + 2
-        if peek_kind() == 4 {
-            adv()
-            depth = 1
-            loop depth > 0 and peek_kind() != 12 {
-                if peek_kind() == 4 { depth = depth + 1 }
-                if peek_kind() == 5 { depth = depth - 1 }
-                adv()
-            }
-        }
-        return 0
-    }
+    if parse_attr_stmt(idx) == 1 { return 0 }
     if tok.kind[idx] != 1 {
         g_tok_i = idx + 1
         return 0
@@ -3174,1099 +3252,41 @@ fn parse_stmt() -> i64 {
         g_tok_i = idx + 1
         return parse_stmt()
     }
-    # Foreign import declaration `extern "DLL" fn ...` (Windows-only in PE64; skip on Linux)
-    if l == 6 and src[s] == 101 and src[s + 1] == 120 and src[s + 2] == 116 and src[s + 3] == 101 and src[s + 4] == 114 and src[s + 5] == 110 {
-        parse_extern_decl()
-        return 0
-    }
-
-    if l == 5 and src[s] == 99 and src[s + 1] == 111 and src[s + 2] == 114 and src[s + 3] == 101 and src[s + 4] == 49 {
-        parse_core1_fn()
-        return 0
-    }
-
-    if tok_is(s, l, "import") == 1 {
-        parse_import_stmt()
-        return 0
-    }
-    if tok_is(s, l, "match") == 1 {
-        cov_emit_hit(idx)
-        parse_match_stmt()
-        return 0
-    }
-    if tok_is(s, l, "const") == 1 {
-        g_tok_i = idx + 1
-        nidx = g_tok_i
-        ns = tok.start[nidx]
-        nl = tok.length[nidx]
-        # name '=' '[' b0, b1, ... ']' (immutable .rodata byte array)
-        vidx = nidx + 2
-        if tok.kind[vidx] == 30 {
-            ro_start = g_ro_len
-            acnt = 0
-            g_tok_i = vidx + 1
-            loop 1 == 1 {
-                skip_newlines()
-                if peek_kind() == 31 or peek_kind() == 12 { break }
-                bv = 0
-                if peek_kind() == 2 { bv = tok.ival[g_tok_i]; adv() } else { bv = eval_const_expr() }
-                lim_need("rodata", g_ro_len + 1, 1048576)
-                if g_ro_len < 1048576 {
-                    rodata[g_ro_len] = bv & 0xFF
-                    g_ro_len += 1
-                    acnt += 1
-                }
-                skip_newlines()
-                if peek_kind() == 15 { adv() } else { break }
-            }
-            skip_newlines()
-            eat_req(31)
-            lim_need("const_arrs", g_carr_cnt, 256)
-            caid = g_carr_cnt
-            if caid < 256 {
-                const_arrs.start[caid] = ns
-                const_arrs.length[caid] = nl
-                const_arrs.ro_off[caid] = ro_start
-                const_arrs.size[caid] = acnt
-                g_carr_cnt = caid + 1
-            }
-            return 0
-        }
-        # name '=' <stałe wyrażenie> — od v0.9.23 pełna drabina (priorytety, nawiasy,
-        # odwołania do wcześniejszych stałych) w `eval_const_expr` (32_decls). Do 0.9.22
-        # czytany był jeden `val [op val]`, więc `const C = 2 * 3 + 1` dawało 6 (ogon `+ 1`
-        # stawał się osobną instrukcją i ginął bez diagnostyki).
-        g_tok_i = vidx
-        cval = 0
-        if peek_kind() == 8 and tok.kind[g_tok_i + 1] == 40 {
-            cval = tok.ival[g_tok_i + 1] ^ (1 << 63); g_tok_i += 2
-        } else if peek_kind() == 40 {
-            cval = tok.ival[g_tok_i]; adv()
-        } else {
-            c_tok = g_tok_i
-            cval = eval_const_expr()
-            if g_ce_ok == 0 { diag_const_expr(c_tok) }
-        }
-        if const_expr_end() == 1 {
-            lim_need("consts", g_const_cnt, 2048)
-            cid = g_const_cnt
-            consts.start[cid] = ns
-            consts.length[cid] = nl
-            consts.val[cid] = cval
-            g_const_cnt = cid + 1
-        }
-        return 0
-    }
-    if tok_is(s, l, "type") == 1 {
-        parse_type_decl()
-        return 0
-    }
-    if tok_is(s, l, "struct") == 1 {
-        parse_struct_decl()
-        return 0
-    }
-    if tok_is(s, l, "enum") == 1 {
-        parse_enum_decl()
-        return 0
-    }
-    if tok_is(s, l, "defer") == 1 {
-        dc = g_defer_cnt
-        defers.tok_pos[dc] = idx + 1
-        g_defer_cnt = dc + 1
-        g_tok_i = idx + 1
-        loop peek_kind() != 11 and peek_kind() != 14 and peek_kind() != 12 {
-            adv()
-        }
-        return 0
-    }
-    if tok_is(s, l, "with") == 1 {
-        parse_with_mock()
-        return 0
-    }
-    if tok_is(s, l, "buf") == 1 {
-        parse_buf_decl()
-        return 0
-    }
-    if tok_is(s, l, "table") == 1 {
-        parse_table_decl()
-        return 0
-    }
-    if tok_is(s, l, "var") == 1 {
-        parse_var_decl()
-        return 0
-    }
-    is_blk = 0
-    if tok_is(s, l, "block") == 1 and tok.kind[idx + 1] == 1 and tok.kind[idx + 2] == 4 {
-        # Core 8: `block name(...)` is `fn` plus a mandatory @rate declaration.
-        # `block` stays a normal identifier everywhere else (`block = "..."`, `f(block)`).
-        is_blk = 1
-    }
-    if tok_is(s, l, "fn") == 1 or is_blk == 1 {
-        # Bind the id BEFORE parse_fn(): a nested `fn` declared in the block body gets the
-        # next free id, so `g_fn_cnt - 1` after parse_fn() is the inner function, not the block
-        # (that produced a false E8024 for a correctly annotated block with a helper fn).
-        blk_fid = g_fn_cnt
-        parse_fn()
-        if is_blk == 1 and blk_fid < g_fn_cnt and fns.rate[blk_fid] == 0 {
-            diag_err(idx, "E8024", "a 'block' must declare its rate class: @rate(in: C, out: C)")
-        }
-        return 0
-    }
+    if parse_decl_stmt(idx, s, l) == 1 { return 0 }
     if tok_is(s, l, "test") == 0 and tok_is(s, l, "gui_test") == 0 and tok_is(s, l, "benchmark") == 0 {
         cov_emit_hit(idx)
     }
-    if tok_is(s, l, "if") == 1 {
-        parse_if()
-        return 0
-    }
-    if tok_is(s, l, "guard") == 1 {
-        parse_guard()
-        return 0
-    }
-    if tok_is(s, l, "loop") == 1 {
-        parse_loop()
-        return 0
-    }
-    if tok_is(s, l, "for") == 1 {
-        parse_for()
-        return 0
-    }
-    if tok_is(s, l, "scope") == 1 {
-        parse_scope()
-        return 0
-    }
-    if tok_is(s, l, "gui_test") == 1 {
-        if g_ttags_len > 0 and g_ttags_len + 4 < 255 {
-            g_ttags[g_ttags_len] = 124
-            g_ttags_len += 1
-        }
-        if g_ttags_len + 3 < 255 {
-            g_ttags[g_ttags_len] = 103
-            g_ttags[g_ttags_len + 1] = 117
-            g_ttags[g_ttags_len + 2] = 105
-            g_ttags_len += 3
-        }
-        parse_test_decl()
-        return 0
-    }
-    if tok_is(s, l, "test") == 1 {
-        parse_test_decl()
-        return 0
-    }
-    if tok_is(s, l, "benchmark") == 1 {
-        parse_bench_decl()
-        return 0
-    }
-    if tok_is(s, l, "assert") == 1 {
-        # `assert` is a call-like statement: `assert(expr)`. Without the parenthesis the
-        # parser used to consume the next token and then blame a comma inside a *different*
-        # call ("expected ')', got ','" + a wrong 'unclosed (' hint). Diagnose it directly.
-        if tok.kind[idx + 1] != 4 {
-            diag_err(idx, "E1001", "assert requires parentheses: write assert(expr)")
-            g_tok_i = idx + 1
-            skip_top_stmt()
-            return 0
-        }
-        g_tok_i = idx + 2
-        parse_cond()
-        eat(5)
-        emit_hex("4883F800")
-        p_ok = emit_jcc(0x85)
-        emit_hu32("48C7C0", 1)
-        emit_hex("4C8D1D")
-        add_rw_reloc(g_tf_slot)
-        emit_hex("498903")
-        patch_rel32(p_ok, g_code_len)
-        return 0
-    }
-    if tok_is(s, l, "break") == 1 {
-        g_tok_i = idx + 1
-        if g_scope_cnt > g_scope_base {
-            emit_scopes_for_loop(g_loop_dep)
-        }
-        emit_u8(0xE9)
-        bc = g_brk_cnt
-        breaks.depth[bc] = g_loop_dep - 1
-        breaks.patch_pos[bc] = g_code_len
-        g_brk_cnt = bc + 1
-        emit_u32(0)
-        return 0
-    }
-    if tok_is(s, l, "continue") == 1 {
-        g_tok_i = idx + 1
-        if g_scope_cnt > g_scope_base {
-            emit_scopes_for_loop(g_loop_dep)
-        }
-        target = lstack.start_off[g_loop_dep - 1]
-        p_c = emit_jmp()
-        patch_rel32(p_c, target)
-        return 0
-    }
-    if tok_is(s, l, "return") == 1 {
-        if g_inl_ret_active == 1 { emit_inl_return(idx + 1); return }
-        g_tok_i = idx + 1
-        handled_sl = 0
-        # `return match ...` — wartość z wyrażenia-match wraca przez slot tymczasowy.
-        if tok.kind[g_tok_i] == 1 and tok_is(tok.start[g_tok_i], tok.length[g_tok_i], "match") == 1 {
-            slot_rm = (g_var_cnt - g_var_base) + 1
-            alloc_anon_slots(1)
-            if emit_match_expr(slot_rm) == 1 {
-                emit_hu32("488B85", 0 - slot_rm * 8)
-                handled_sl = 1
-            }
-        }
-        if g_fn_ret_sid_p1 > 0 {
-            r_sid = g_fn_ret_sid_p1 - 1
-            r_nf = structs.f_count[r_sid]
-            ridx = g_tok_i
-            if tok.kind[ridx] == 1 and tok.kind[ridx + 1] == 4 and find_struct_idx(tok.start[ridx], tok.length[ridx]) == r_sid {
-                g_tok_i = ridx + 2
-                for fi in 0..r_nf {
-                    parse_expr()
-                    emit_hu32("488BBD", 0 - g_fn_out_slot * 8)
-                    emit_hu32("488987", 0 - fi * 8)
-                    if fi + 1 < r_nf { eat(15) }
-                }
-                eat(5)
-                handled_sl = 1
-            } else if tok.kind[ridx] == 1 {
-                sv_ret = find_svar_idx(tok.start[ridx], tok.length[ridx])
-                if sv_ret >= 0 and svars.sid[sv_ret] == r_sid {
-                    g_tok_i = ridx + 1
-                    emit_hu32("488BBD", 0 - g_fn_out_slot * 8)
-                    s_base = svars.base_slot[sv_ret]
-                    for fi in 0..r_nf {
-                        emit_hu32("488B85", 0 - (s_base + fi) * 8)
-                        emit_hu32("488987", 0 - fi * 8)
-                    }
-                    handled_sl = 1
-                }
-            }
-        }
-        if handled_sl == 0 and g_fn_ret_sl == 1 {
-            ridx = g_tok_i
-            if tok.kind[ridx] == 3 {
-                ro_start = g_ro_len
-                rblen = rodata_append_str(tok.start[ridx], tok.length[ridx])
-                g_tok_i = ridx + 1
-                # lea rax, [rip+ro_start]; mov rdx, rblen
-                emit_hex("488D05")
-                add_ro_reloc(ro_start)
-                emit_hu32("48C7C2", rblen)
-                handled_sl = 1
-            } else if tok.kind[ridx] == 1 and tok.kind[ridx + 1] == 30 {
-                src_sl = find_slicevar_slot(tok.start[ridx], tok.length[ridx])
-                bid_r = -1
-                if src_sl < 0 { bid_r = find_buf_idx(tok.start[ridx], tok.length[ridx]) }
-                if src_sl >= 0 or bid_r >= 0 {
-                    scan = ridx + 2
-                    has_rng = 0
-                    loop tok.kind[scan] != 31 and tok.kind[scan] != 11 and tok.kind[scan] != 12 {
-                        if tok.kind[scan] == 35 {
-                            has_rng = 1
-                            break
-                        }
-                        scan += 1
-                    }
-                    if has_rng == 1 {
-                        g_tok_i = ridx + 2
-                        parse_expr()
-                        emit_u8(0x50)
-                        eat(35)
-                        parse_expr()
-                        eat(31)
-                        # pop rcx (a); sub rax, rcx; mov rdx, rax (len = b - a)
-                        emit_hex("594829C84889C2")
-                        if src_sl >= 0 {
-                            emit_hu32("488B85", 0 - src_sl * 8)
-                        } else {
-                            emit_load_buf_ptr_rax(bid_r)
-                        }
-                        emit_hex("4801C8")
-                        handled_sl = 1
-                    }
-                }
-            } else if tok.kind[ridx] == 1 {
-                rk_next = tok.kind[ridx + 1]
-                if rk_next == 11 or rk_next == 14 or rk_next == 12 {
-                    src_sl2_i = find_slicevar_idx(tok.start[ridx], tok.length[ridx])
-                    if src_sl2_i < 0 and find_buf_idx(tok.start[ridx], tok.length[ridx]) >= 0 {
-                        # `return buf` z `-> []u8`: bufor żyje w ramce *tej* funkcji, więc zwrócony
-                        # wskaźnik dangle'uje po `ret`. Zamiast `E2001 undeclared variable` (mylące)
-                        # mówimy wprost, co się stanie, i jak to zrobić poprawnie.
-                        diag_err(ridx, "E8027", "returning a []u8 backed by a local `buf`: the storage dies with this frame — copy into a caller-provided dst, or allocate with `scope arena(N) as a { ... }`")
-                        g_tok_i = ridx + 1
-                        handled_sl = 1
-                    } else if src_sl2_i >= 0 {
-                        if slicevars.from_scope[src_sl2_i] == 1 and slicevars.scope_dep[src_sl2_i] > g_scope_base {
-                            emit_slice_escape_warn(ridx, tok.start[ridx], tok.length[ridx], "backed by scope arena may dangle after return")
-                        }
-                        src_sl2 = slicevars.ptr_slot[src_sl2_i]
-                        g_tok_i = ridx + 1
-                        emit_hu32("488B85", 0 - src_sl2 * 8)
-                        emit_hu32("488B95", 0 - (src_sl2 + 1) * 8)
-                        handled_sl = 1
-                    }
-                }
-            }
-        }
-        if handled_sl == 0 and g_fn_ret_pair == 1 and is_tuple_lit(g_tok_i) == 1 {
-            parse_pair_lit()
-            handled_sl = 1
-        }
-        if handled_sl == 0 and g_tco_active == 1 and g_defer_cnt == g_defer_base and g_scope_cnt == g_scope_base {
-            rstart = g_tok_i
-            sc = rstart
-            pd = 0
-            lp = -1
-            loop tok.kind[sc] != 12 {
-                sk = tok.kind[sc]
-                if pd == 0 and (sk == 11 or sk == 14) { break }
-                if sk == 4 { pd += 1 }
-                if sk == 5 { pd -= 1 }
-                if pd == 0 and sk == 7 { lp = sc }
-                sc += 1
-            }
-            if lp > rstart and tok.kind[lp + 1] == 1 and spans_eq(tok.start[lp + 1], tok.length[lp + 1], g_tco_ns, g_tco_nl) == 1 and tok.kind[lp + 2] == 4 {
-                cp = lp + 3
-                cpd = 1
-                loop cpd > 0 and cp < sc {
-                    if tok.kind[cp] == 4 { cpd += 1 }
-                    if tok.kind[cp] == 5 { cpd -= 1 }
-                    cp += 1
-                }
-                if cpd == 0 and cp == sc {
-                    tok.kind[lp] = 11
-                    parse_expr()
-                    tok.kind[lp] = 7
-                    emit_hu32("480185", g_tco_acc_disp)
-                    g_tok_i = lp + 3
-                    parse_expr()
-                    eat(5)
-                    emit_hu32("488985", 0 - 8)
-                    p_tco = emit_jmp()
-                    patch_rel32(p_tco, g_tco_loop_off)
-                    return 0
-                }
-            }
-            parse_expr()
-            emit_hu32("480385", g_tco_acc_disp)
-            emit_hex("4889EC5DC3")
-            return 0
-        }
-        if handled_sl == 0 and g_tco_active == 2 and g_defer_cnt == g_defer_base and g_scope_cnt == g_scope_base {
-            if try_emit_direct_tco() == 1 { return 0 }
-        }
-        if handled_sl == 0 {
-            if peek_kind() == 11 or peek_kind() == 14 or peek_kind() == 12 {
-                emit_hu32("48C7C0", 0)
-            } else {
-                ret_e_idx = g_tok_i
-                parse_value()
-                if g_fn_ret_sl == 1 and g_expr_from_scope == 1 and g_scope_cnt > g_scope_base {
-                    emit_slice_escape_warn(ret_e_idx, tok.start[ret_e_idx], tok.length[ret_e_idx], "backed by scope arena may dangle after return")
-                }
-                if g_fn_ret_nt_p1 > 0 and g_expr_nt_p1 > 0 and g_expr_nt_p1 != g_fn_ret_nt_p1 {
-                    emit_nt_mismatch(ret_e_idx, g_fn_ret_nt_p1, g_expr_nt_p1, 0, 0)
-                }
-            }
-        }
-        if g_defer_cnt > g_defer_base or g_scope_cnt > g_scope_base {
-            emit_hex("5052")
-            emit_scopes()
-            emit_defers()
-            emit_hex("5A58")
-        }
-        emit_lreg_restore_for_ret()
-        emit_fn_callee_save_exit()
-        emit_hex("4889EC5DC3")
-        return 0
-    }
-    if tok_is(s, l, "exit") == 1 {
-        g_tok_i = idx + 2
-        parse_expr()
-        eat(5)
-        if g_test_mode == 1 and g_in_test == 0 { return 0 }
-        if g_win64 == 1 {
-            emit_win_exit()
-            return 0
-        }
-        record_sc(231)
-        emit_hu32("4889C748C7C0", 231)
-        emit_hex("0F05")
-        return 0
-    }
-    if tok_is(s, l, "fmt") == 1 and tok.kind[idx + 1] == 4 {
-        g_tok_i = idx + 1
-        emit_fmt_to_buf()
-        return 0
-    }
-    if tok_is(s, l, "print") == 1 {
-        g_tok_i = idx + 2
-        if peek_kind() == 3 {
-            str_idx = g_tok_i
-            emit_print_str(tok.start[str_idx], tok.length[str_idx])
-            g_tok_i = str_idx + 1
-        } else {
-            pidx = g_tok_i
-            printed_sl = 0
-            if tok.kind[pidx] == 1 and tok.kind[pidx + 1] == 5 {
-                sl_slot = find_slicevar_slot(tok.start[pidx], tok.length[pidx])
-                if sl_slot >= 0 {
-                    printed_sl = 1
-                    g_tok_i = pidx + 1
-                    # write(1, ptr, len)
-                    emit_hu32("488BB5", 0 - sl_slot * 8)
-                    emit_hu32("488B95", 0 - (sl_slot + 1) * 8)
-                    emit_write_rsi_rdx()
-                    # write "\n"
-                    nl_off = g_ro_len
-                    rodata[nl_off] = 10
-                    g_ro_len = nl_off + 1
-                    emit_hex("488D35")
-                    add_ro_reloc(nl_off)
-                    emit_hu32("48C7C2", 1)
-                    emit_write_rsi_rdx()
-                }
-            }
-            if printed_sl == 0 {
-                parse_cmp()
-                emit_print_i64()
-            }
-        }
-        eat(5)
-        return 0
-    }
-    if tok_is(s, l, "file_close") == 1 {
-        if g_win64 == 1 { emit_win_file_close(ext_file_sym(5)); return 0 }
-        g_tok_i = idx + 2
-        parse_expr()
-        eat(5)
-        # mov rdi, rax; mov rax, 3; syscall
-        record_sc(3)
-        emit_hu32("4889C748C7C0", 3)
-        emit_hex("0F05")
-        return 0
-    }
-    if tok_is(s, l, "file_write_buf") == 1 and tok.kind[idx + 1] == 4 {
-        g_tok_i = idx + 1
-        emit_file_rw_buf(1)
-        return 0
-    }
-    if tok_is(s, l, "file_write") == 1 and tok.kind[idx + 1] == 4 {
-        if g_win64 == 1 { emit_win_file_write(ext_file_sym(4)); return 0 }
-        g_tok_i = idx + 2
-        parse_expr()
-        emit_u8(0x50)
-        eat(15)
-        sidx = g_tok_i
-        if tok.kind[sidx] == 3 {
-            ro_start = g_ro_len
-            slen = rodata_append_str(tok.start[sidx], tok.length[sidx])
-            g_tok_i = sidx + 1
-            eat(5)
-            # pop rdi; lea rsi, [rip + ro_start]; mov rdx, slen; mov rax, 1; syscall
-            emit_hex("5F488D35")
-            add_ro_reloc(ro_start)
-            emit_hu32("48C7C2", slen)
-            record_sc(1)
-            emit_hu32("48C7C0", 1)
-            emit_hex("0F05")
-            return 0
-        }
-        sl_slot = find_slicevar_slot(tok.start[sidx], tok.length[sidx])
-        if sl_slot >= 0 {
-            g_tok_i = sidx + 1
-            eat(5)
-            # pop rdi; mov rsi, [rbp - sl_slot*8]; mov rdx, [rbp - (sl_slot+1)*8]; mov rax, 1; syscall
-            emit_u8(0x5F)
-            emit_hu32("488BB5", 0 - sl_slot * 8)
-            emit_hu32("488B95", 0 - (sl_slot + 1) * 8)
-            record_sc(1)
-            emit_hu32("48C7C0", 1)
-            emit_hex("0F05")
-            return 0
-        }
-        diag_err(sidx, "E2005", "file_write expects string literal or []u8 variable")
-        g_tok_i = sidx + 1
-        eat(5)
-        return 0
-    }
-    # Standalone __atomic_* / __sys_* call statements (e.g. __atomic_store, __sys_shm_free)
-    if tok.kind[idx + 1] == 4 {
-        if l >= 12 and src[s] == 95 and src[s + 1] == 95 and src[s + 2] == 97 and src[s + 3] == 116 {
-            parse_expr()
-            return 0
-        }
-        if l >= 10 and src[s] == 95 and src[s + 1] == 95 and src[s + 2] == 115 and src[s + 3] == 121 {
-            parse_expr()
-            return 0
-        }
-        if l >= 8 and src[s] == 95 and src[s + 1] == 95 and src[s + 2] == 109 and src[s + 3] == 101 and src[s + 4] == 109 { parse_expr(); return 0 }
-        if tok_is(s, l, "__cov_copy") == 1 {
-            parse_expr()
-            return 0
-        }
-    }
-    # Buffer store: buf_name[idx] = val
-    if tok.kind[idx + 1] == 30 {
-        bid = find_buf_idx(s, l)
-        if bid < 0 {
-            # `slice[idx] = val`: zapis przez parametr/lokalną `[]u8` (ptr, len). Wcześniej
-            # `E2003 unknown buffer 'd'` — zapis działał tylko na lokalnym `buf`, więc każda
-            # funkcja „wypełnij dst” musiała brać `(dst: i64, cap: i64)` i wołać `arena.wr8`.
-            # Granica sprawdzana w runtime przeciw `len` (emit_bounds_check_slot), nie przeciw
-            # stałemu rozmiarowi. Uwaga: kompilator nie wie, czy slice wskazuje pamięć zapisywalną.
-            sv_w = find_slicevar_idx(s, l)
-            if sv_w >= 0 {
-                p_w = slicevars.ptr_slot[sv_w]
-                g_tok_i = idx + 2
-                parse_expr()
-                emit_bounds_check_slot(p_w + 1)
-                emit_u8(0x50)
-                eat(31)
-                eat(6)
-                parse_expr()
-                # pop rdx (idx); mov rcx, [rbp - ptr]; add rcx, rdx; mov [rcx], al
-                emit_hex("5A")
-                emit_hu32("488B8D", 0 - p_w * 8)
-                emit_hex("4801D18801")
-                return 0
-            }
-            report_err_span("unknown buffer", idx, s, l)
-            loop peek_kind() != 11 and peek_kind() != 12 and peek_kind() != 14 { adv() }
-            return 0
-        }
-        emit_buf_store_stmt(bid, idx)
-        return 0
-    }
-    # Struct UFCS method call statement (p.move(...) lowers to p = Point.move(p, ...)) or module-qualified call: mod.fn(...)
-    if tok.kind[idx + 1] == 29 and tok.kind[idx + 2] == 1 and tok.kind[idx + 3] == 4 {
-        sv_st = find_svar_idx(s, l)
-        if sv_st >= 0 {
-            mfid_st = find_struct_method(svars.sid[sv_st], tok.start[idx + 2], tok.length[idx + 2])
-            if mfid_st >= 0 {
-                g_tok_i = idx + 3
-                out_st = -1
-                if fns.ret_sid_p1[mfid_st] == svars.sid[sv_st] + 1 {
-                    out_st = svars.base_slot[sv_st]
-                }
-                emit_struct_method_call(sv_st, mfid_st, out_st, 0)
-                if peek_kind() == 37 {
-                    adv()
-                    emit_try_prop()
-                }
-                return 0
-            }
-            diag_bad_method(idx + 2, s, l, tok.start[idx + 2], tok.length[idx + 2])
-            loop peek_kind() != 11 and peek_kind() != 12 and peek_kind() != 14 { adv() }
-            return 0
-        }
-        g_tok_i = idx + 3
-        g_req_mod = find_mod_id(s, l) + 1
-        emit_call(tok.start[idx + 2], tok.length[idx + 2])
-        if peek_kind() == 37 {
-            adv()
-            emit_try_prop()
-        }
-        return 0
-    }
-    # Table store (tbl.col[idx] = val / mod.tbl.col[idx] = val), mod.gvar =/+= val, or Struct field store (p.x = val)
-    if tok.kind[idx + 1] == 29 {
-        tid = find_tbl_idx(s, l)
-        cidx = idx + 2
-        if tid < 0 {
-            mid_s = find_mod_id(s, l)
-            if mid_s > 0 and tok.kind[idx + 2] == 1 {
-                if tok.kind[idx + 3] == 29 {
-                    tid_ms = find_tbl_idx_mod(mid_s, tok.start[idx + 2], tok.length[idx + 2])
-                    if tid_ms >= 0 {
-                        tid = tid_ms
-                        cidx = idx + 4
-                    }
-                } else if tok.kind[idx + 3] == 6 or (tok.kind[idx + 3] >= 32 and tok.kind[idx + 3] <= 34) {
-                    grw_ms = find_gvar_rw_mod(mid_s, tok.start[idx + 2], tok.length[idx + 2])
-                    if grw_ms >= 0 {
-                        op_ms = tok.kind[idx + 3]
-                        g_tok_i = idx + 4
-                        if op_ms == 6 {
-                            parse_expr()
-                        } else {
-                            emit_hex("488D05")
-                            add_rw_reloc(grw_ms)
-                            emit_hex("488B00")
-                            emit_push_rax_mark()
-                            parse_expr()
-                            emit_rcx_pop_rax()
-                            if op_ms == 32 { emit_hex("4801C8") } else if op_ms == 33 { emit_hex("4829C8") } else { emit_hex("480FAFC1") }
-                        }
-                        emit_hex("488D0D")
-                        add_rw_reloc(grw_ms)
-                        emit_hex("488901")
-                        return 0
-                    }
-                }
-            }
-        }
-        if tid < 0 {
-            sv = find_svar_idx(s, l)
-            if sv < 0 {
-                diag_bad_member(idx, s, l, 1)
-                loop peek_kind() != 11 and peek_kind() != 12 and peek_kind() != 14 { adv() }
-                return 0
-            }
-            fidx = idx + 2
-            foff = find_sfield_offset(svars.sid[sv], tok.start[fidx], tok.length[fidx])
-            slot = svars.base_slot[sv] + foff
-            disp = 0 - slot * 8
-            opk = tok.kind[fidx + 1]
-            g_tok_i = fidx + 2
-            if opk >= 32 and opk <= 34 {
-                emit_hu32("488B85", disp)
-                emit_push_rax_mark()
-                parse_expr()
-                emit_rcx_pop_rax()
-                if opk == 32 {
-                    emit_hex("4801C8")
-                } else if opk == 33 {
-                    emit_hex("4829C8")
-                } else {
-                    emit_hex("480FAFC1")
-                }
-            } else {
-                parse_expr()
-            }
-            emit_hu32("488985", disp)
-            return 0
-        }
-        emit_tbl_col_store_stmt(tid, cidx, idx)
-        return 0
-    }
-    # Call statement: builtin thread_join/thread_spawn(...) or ident(...)[?]
-    if tok.kind[idx + 1] == 4 {
-        if l == 11 and src[s] == 116 and src[s + 1] == 104 and src[s + 7] == 106 {
-            g_tok_i = idx
-            parse_primary()
-            return 0
-        }
-        if l == 12 and src[s] == 116 and src[s + 1] == 104 and src[s + 7] == 115 {
-            g_tok_i = idx
-            parse_primary()
-            return 0
-        }
-        g_tok_i = idx + 1
-        emit_call(s, l)
-        if peek_kind() == 37 {
-            adv()
-            emit_try_prop()
-        }
-        return 0
-    }
-    # Rozpakowanie krotki: a, b = f(...)  lub  a, b = (e1, e2)
-    if tok.kind[idx + 1] == 15 and tok.kind[idx + 2] == 1 and tok.kind[idx + 3] == 6 {
-        parse_pair_assign(idx)
-        return 0
-    }
-    # Compound assignment: ident += / -= / *= expr (supports named global `var`)
-    if tok.kind[idx + 1] >= 32 and tok.kind[idx + 1] <= 34 {
-        op = tok.kind[idx + 1]
-        if find_var_slot(s, l) < 0 and find_gvar_rw(s, l) >= 0 {
-            grw_c = find_gvar_rw(s, l)
-            g_tok_i = idx + 2
-            emit_hex("488D05")
-            add_rw_reloc(grw_c)
-            emit_hex("488B00")
-            emit_push_rax_mark()
-            parse_expr()
-            rhs_f_cg = g_expr_is_f64
-            emit_rcx_pop_rax()
-            if find_fgvar_idx(-1, s, l) >= 0 or rhs_f_cg == 1 {
-                lhs_f_cg = 0
-                if find_fgvar_idx(-1, s, l) >= 0 { lhs_f_cg = 1 }
-                sse_op_g = 7
-                if op == 33 { sse_op_g = 8 } else if op == 34 { sse_op_g = 9 }
-                emit_sse2_binop(sse_op_g, lhs_f_cg, rhs_f_cg)
-            } else if op == 32 { emit_hex("4801C8") } else if op == 33 { emit_hex("4829C8") } else { emit_hex("480FAFC1") }
-            emit_hex("488D0D")
-            add_rw_reloc(grw_c)
-            emit_hex("488901")
-            return 0
-        }
-        slot = find_var_slot(s, l)
-        if slot < 0 {
-            diag_undef_var(idx, s, l)
-            g_tok_i = idx + 2
-            parse_expr()
-            return 0
-        }
-        rg_c = vars.reg[g_var_base + slot - 1]
-        if is_prom_reg(rg_c) == 1 { emit_reg_compound(rg_c, op, idx + 2); return 0 }
-        disp = 0 - slot * 8
-        if try_stack_compound(s, l, disp, op, idx + 2) == 1 { return 0 }
-        g_tok_i = idx + 2
-        # mov rax, [rbp + disp]; push rax
-        emit_hu32("488B85", disp)
-        emit_push_rax_mark()
-        parse_expr()
-        rhs_f_c = g_expr_is_f64
-        # mov rcx, rax; pop rax (peepholed when RHS is imm64 or local load)
-        emit_rcx_pop_rax()
-        if find_fvar_idx(s, l) >= 0 or rhs_f_c == 1 {
-            lhs_f_c = 0
-            if find_fvar_idx(s, l) >= 0 { lhs_f_c = 1 }
-            sse_op = 7
-            if op == 33 { sse_op = 8 } else if op == 34 { sse_op = 9 }
-            emit_sse2_binop(sse_op, lhs_f_c, rhs_f_c)
-            mark_fvar(s, l)
-        } else if op == 32 {
-            emit_hex("4801C8")
-        } else if op == 33 {
-            emit_hex("4829C8")
-        } else {
-            emit_hex("480FAFC1")
-        }
-        emit_hu32("488985", disp)
-        return 0
-    }
+    if parse_ctrl_stmt(idx, s, l) == 1 { return 0 }
+    if parse_return_stmt(idx, s, l) == 1 { return 0 }
+    if parse_io_stmt(idx, s, l) == 1 { return 0 }
+    if parse_syscall_stmt(idx, s, l) == 1 { return 0 }
+    if parse_buf_store_stmt(idx, s, l) == 1 { return 0 }
+    if parse_method_stmt(idx, s, l) == 1 { return 0 }
+    if parse_tbl_store_stmt(idx, s, l) == 1 { return 0 }
+    if parse_call_stmt(idx, s, l) == 1 { return 0 }
+    if parse_compound_stmt(idx, s, l) == 1 { return 0 }
     # Assignment: ident = "str" / ident = s[a..b] / ident = StructName(args...) / ident = expr
     if tok.kind[idx + 1] == 6 {
+        # Przypisanie do `const` było po cichu ignorowane: `const A = 1` + `A = 2` drukowało 1.
+        if find_const_idx(s, l) >= 0 {
+            diag_err(idx, "E2040", "cannot assign to a `const`: constants are compile-time values, so the assignment would be silently dropped — use a local variable instead")
+        }
         rhs_idx = idx + 2
-        # String slice literal: s = "STRATA" (helper lives in 32_decls: parse_stmt is G5-ratcheted)
-        if tok.kind[rhs_idx] == 3 {
-            if emit_str_assign(s, l, rhs_idx) == 1 { return 0 }
-        }
-        # Sub-slice: sub = s[a..b]
-        if tok.kind[rhs_idx] == 1 and tok.kind[rhs_idx + 1] == 30 {
-            src_sl_i = find_slicevar_idx(tok.start[rhs_idx], tok.length[rhs_idx])
-            if src_sl_i >= 0 {
-                src_sl = slicevars.ptr_slot[src_sl_i]
-                src_from = slicevars.from_scope[src_sl_i]
-                src_dep = slicevars.scope_dep[src_sl_i]
-                scan = rhs_idx + 2
-                has_range = 0
-                loop tok.kind[scan] != 31 and tok.kind[scan] != 11 and tok.kind[scan] != 12 {
-                    if tok.kind[scan] == 35 {
-                        has_range = 1
-                        break
-                    }
-                    scan += 1
-                }
-                if has_range == 1 {
-                    g_tok_i = rhs_idx + 2
-                    parse_expr()
-                    emit_u8(0x50)
-                    eat(35)
-                    parse_expr()
-                    eat(31)
-                    dst_sl_i = find_slicevar_idx(s, l)
-                    if dst_sl_i < 0 {
-                        dst_slot = (g_var_cnt - g_var_base) + 1
-                        alloc_anon_slots(2)
-                        slid = g_slvar_cnt
-                        slicevars.start[slid] = s
-                        slicevars.length[slid] = l
-                        slicevars.ptr_slot[slid] = dst_slot
-                        slicevars.scope_dep[slid] = src_dep
-                        slicevars.from_scope[slid] = src_from
-                        g_slvar_cnt = slid + 1
-                    } else {
-                        dst_slot = slicevars.ptr_slot[dst_sl_i]
-                        if src_from == 1 and src_dep > slicevars.scope_dep[dst_sl_i] {
-                            emit_slice_escape_warn(idx, s, l, "backed by scope arena escapes into outer variable")
-                        }
-                        slicevars.from_scope[dst_sl_i] = src_from
-                        if src_from == 1 {
-                            slicevars.scope_dep[dst_sl_i] = src_dep
-                        }
-                    }
-                    # pop rcx (a); sub rax, rcx (b - a); store len; load src_ptr; add rax, rcx; store ptr
-                    emit_hu32("594829C8488985", 0 - (dst_slot + 1) * 8)
-                    emit_hu32("488B85", 0 - src_sl * 8)
-                    emit_hu32("4801C8488985", 0 - dst_slot * 8)
-                    return 0
-                }
-            }
-            # Buffer sub-slice: sl = buf[a..b]
-            bid_sl = find_buf_idx(tok.start[rhs_idx], tok.length[rhs_idx])
-            if bid_sl >= 0 {
-                scan = rhs_idx + 2
-                has_range = 0
-                loop tok.kind[scan] != 31 and tok.kind[scan] != 11 and tok.kind[scan] != 12 {
-                    if tok.kind[scan] == 35 {
-                        has_range = 1
-                        break
-                    }
-                    scan += 1
-                }
-                if has_range == 1 {
-                    g_tok_i = rhs_idx + 2
-                    parse_expr()
-                    emit_u8(0x50)
-                    eat(35)
-                    parse_expr()
-                    eat(31)
-                    dst_slot = find_slicevar_slot(s, l)
-                    if dst_slot < 0 {
-                        dst_slot = (g_var_cnt - g_var_base) + 1
-                        alloc_anon_slots(2)
-                        slid = g_slvar_cnt
-                        slicevars.start[slid] = s
-                        slicevars.length[slid] = l
-                        slicevars.ptr_slot[slid] = dst_slot
-                        slicevars.scope_dep[slid] = 0
-                        slicevars.from_scope[slid] = 0
-                        g_slvar_cnt = slid + 1
-                    }
-                    # pop rcx (a); sub rax, rcx (b - a); store len; load base; add rax, rcx; store ptr
-                    emit_hu32("594829C8488985", 0 - (dst_slot + 1) * 8)
-                    emit_load_buf_ptr_rax(bid_sl)
-                    emit_hu32("4801C8488985", 0 - dst_slot * 8)
-                    return 0
-                }
-            }
-        }
-        # `x = match <subj> { ... }` — match jako wyrażenie (v0.9.28). Wynik ląduje w slocie `x`.
-        if tok.kind[rhs_idx] == 1 and tok_is(tok.start[rhs_idx], tok.length[rhs_idx], "match") == 1 {
-            slot_me = find_or_add_var(s, l)
-            g_tok_i = rhs_idx
-            if emit_match_expr(slot_me) == 1 { return 0 }
-        }
-        if try_assign_slice_copy(s, l, rhs_idx) == 1 { return 0 }
-        # Slice assignment from os.argv(idx): stores (ptr, strlen(ptr)) in BOTH vars and slicevars!
-        if tok.kind[rhs_idx] == 1 and tok_is(tok.start[rhs_idx], tok.length[rhs_idx], "os") == 1 and tok.kind[rhs_idx + 1] == 29 {
-            if tok.kind[rhs_idx + 2] == 1 and tok_is(tok.start[rhs_idx + 2], tok.length[rhs_idx + 2], "argv") == 1 {
-                g_tok_i = rhs_idx
-                parse_expr()
-                dst_slot = find_slicevar_slot(s, l)
-                if dst_slot < 0 {
-                    dst_slot = find_or_add_var(s, l)
-                    alloc_anon_slots(1)
-                    slid = g_slvar_cnt
-                    slicevars.start[slid] = s
-                    slicevars.length[slid] = l
-                    slicevars.ptr_slot[slid] = dst_slot
-                    slicevars.scope_dep[slid] = 0
-                    slicevars.from_scope[slid] = 0
-                    g_slvar_cnt = slid + 1
-                }
-                # Store ptr (rax) -> [rbp - dst_slot*8]
-                emit_hu32("488985", 0 - dst_slot * 8)
-                # Compute strlen(rax) -> rcx: xor rcx, rcx; L: cmp byte [rax+rcx], 0; je done (+5); inc rcx; jmp L (-11)
-                emit_hex("4831C9803C0800740548FFC1EBF5")
-                # Store len (rcx) -> [rbp - (dst_slot+1)*8]
-                emit_hu32("48898D", 0 - (dst_slot + 1) * 8)
-                return 0
-            }
-        }
-        # Struct assignment from UFCS / static struct method: q = p.move(...) or q = Point.move(p, ...)
-        if tok.kind[rhs_idx] == 1 and tok.kind[rhs_idx + 1] == 29 and tok.kind[rhs_idx + 2] == 1 and tok.kind[rhs_idx + 3] == 4 {
-            sv_rhs = find_svar_idx(tok.start[rhs_idx], tok.length[rhs_idx])
-            if sv_rhs >= 0 {
-                mfid_r = find_struct_method(svars.sid[sv_rhs], tok.start[rhs_idx + 2], tok.length[rhs_idx + 2])
-                if mfid_r >= 0 and fns.ret_sid_p1[mfid_r] > 0 {
-                    rsid = fns.ret_sid_p1[mfid_r] - 1
-                    dst_sv = find_svar_idx(s, l)
-                    if dst_sv < 0 or svars.sid[dst_sv] != rsid {
-                        r_nf = structs.f_count[rsid]
-                        dst_base = (g_var_cnt - g_var_base) + 1
-                        alloc_anon_slots(r_nf)
-                        dst_sv = g_svar_cnt
-                        svars.start[dst_sv] = s
-                        svars.length[dst_sv] = l
-                        svars.sid[dst_sv] = rsid
-                        svars.base_slot[dst_sv] = dst_base
-                        g_svar_cnt = dst_sv + 1
-                    }
-                    g_tok_i = rhs_idx + 3
-                    emit_struct_method_call(sv_rhs, mfid_r, svars.base_slot[dst_sv], 0)
-                    return 0
-                }
-            }
-            sid_rhs = find_struct_idx(tok.start[rhs_idx], tok.length[rhs_idx])
-            if sid_rhs >= 0 {
-                mfid_q = find_struct_method(sid_rhs, tok.start[rhs_idx + 2], tok.length[rhs_idx + 2])
-                if mfid_q >= 0 and fns.ret_sid_p1[mfid_q] > 0 {
-                    a1 = rhs_idx + 4
-                    if tok.kind[a1] == 1 {
-                        sv_a1 = find_svar_idx(tok.start[a1], tok.length[a1])
-                        if sv_a1 >= 0 {
-                            rsid = fns.ret_sid_p1[mfid_q] - 1
-                            dst_sv = find_svar_idx(s, l)
-                            if dst_sv < 0 or svars.sid[dst_sv] != rsid {
-                                r_nf = structs.f_count[rsid]
-                                dst_base = (g_var_cnt - g_var_base) + 1
-                                alloc_anon_slots(r_nf)
-                                dst_sv = g_svar_cnt
-                                svars.start[dst_sv] = s
-                                svars.length[dst_sv] = l
-                                svars.sid[dst_sv] = rsid
-                                svars.base_slot[dst_sv] = dst_base
-                                g_svar_cnt = dst_sv + 1
-                            }
-                            g_tok_i = a1 + 1
-                            if peek_kind() == 15 { adv() }
-                            emit_struct_method_call(sv_a1, mfid_q, svars.base_slot[dst_sv], 1)
-                            return 0
-                        }
-                    }
-                }
-            }
-        }
-        # `p = mod.Struct(...)`: struktury są płaskie (bez mod_id), więc prefiks modułu służy
-        # czytelności — przeskakujemy `mod .`, żeby zadziałała zwykła ścieżka konstruktora.
-        if tok.kind[rhs_idx] == 1 and tok.kind[rhs_idx + 1] == 29 and tok.kind[rhs_idx + 2] == 1 and tok.kind[rhs_idx + 3] == 4 {
-            if find_mod_id(tok.start[rhs_idx], tok.length[rhs_idx]) > 0 and find_struct_idx(tok.start[rhs_idx + 2], tok.length[rhs_idx + 2]) >= 0 {
-                rhs_idx = rhs_idx + 2
-            }
-        }
-        # v0.9.31 (struct-by-value): `p = f(...)`, gdzie `f` zwraca strukturę. Alokujemy sloty pól,
-        # rejestrujemy `p` w `svars` i przekazujemy adres jako ukryty argument (sret). Wcześniej
-        # `p = make()` nie rejestrowało `p` wcale, więc `p.x` dawało E2003, a użycie `p` jako
-        # wartości kończyło się SIGSEGV (callee pisał pod adres ze śmieci).
-        if tok.kind[rhs_idx] == 1 and tok.kind[rhs_idx + 1] == 4 {
-            rsid = 0
-            rfn = find_fn_idx_exact(0, tok.start[rhs_idx], tok.length[rhs_idx])
-            if rfn >= 0 and fns.ret_sid_p1[rfn] > 0 { rsid = fns.ret_sid_p1[rfn] }
-            if rsid > 0 {
-                fc_r = structs.f_count[rsid - 1]
-                sv_r = find_svar_idx(s, l)
-                if sv_r >= 0 {
-                    base_r = svars.base_slot[sv_r]
-                } else {
-                    base_r = (g_var_cnt - g_var_base) + 1
-                    alloc_anon_slots(fc_r)
-                    svn = g_svar_cnt
-                    svars.start[svn] = s
-                    svars.length[svn] = l
-                    svars.sid[svn] = rsid - 1
-                    svars.base_slot[svn] = base_r
-                    g_svar_cnt = svn + 1
-                }
-                saved_dst_r = g_ret_sid_dst_slot
-                g_ret_sid_dst_slot = base_r
-                g_tok_i = rhs_idx
-                parse_expr()
-                g_ret_sid_dst_slot = saved_dst_r
-                return 0
-            }
-        }
-        if tok.kind[rhs_idx] == 1 and tok.kind[rhs_idx + 1] == 4 {
-            sid = find_struct_idx(tok.start[rhs_idx], tok.length[rhs_idx])
-            if sid >= 0 {
-                fc = structs.f_count[sid]
-                base_slot = (g_var_cnt - g_var_base) + 1
-                alloc_anon_slots(fc)
-                sv = g_svar_cnt
-                svars.start[sv] = s
-                svars.length[sv] = l
-                svars.sid[sv] = sid
-                svars.base_slot[sv] = base_slot
-                g_svar_cnt = sv + 1
-                g_tok_i = rhs_idx + 2
-                for fi in 0..fc {
-                    parse_expr()
-                    disp = 0 - (base_slot + fi) * 8
-                    emit_hu32("488985", disp)
-                    eat(15)
-                }
-                eat(5)
-                return 0
-            }
-        }
-        # Slice assignment from function call returning []u8: x = fn(...) or x = mod.fn(...)
-        is_sl_call = 0
-        # `s = t` gdzie `t` jest już slicem: kopiujemy parę (ptr,len) slot->slot.
-        if tok.kind[rhs_idx] == 1 and (tok.kind[rhs_idx + 1] == 11 or tok.kind[rhs_idx + 1] == 12 or tok.kind[rhs_idx + 1] == 14) {
-            if find_slicevar_slot(tok.start[rhs_idx], tok.length[rhs_idx]) >= 0 { is_sl_call = 1 }
-        }
-        if tok.kind[rhs_idx] == 1 and tok.kind[rhs_idx + 1] == 4 {
-            if tok_is(tok.start[rhs_idx], tok.length[rhs_idx], "slice_from_raw") == 1 {
-                is_sl_call = 1
-            } else {
-                is_sl_call = find_fn_ret_slice(0, tok.start[rhs_idx], tok.length[rhs_idx])
-            }
-        } else if tok.kind[rhs_idx] == 1 and tok.kind[rhs_idx + 1] == 29 and tok.kind[rhs_idx + 2] == 1 and tok.kind[rhs_idx + 3] == 4 {
-            sv_sl = find_svar_idx(tok.start[rhs_idx], tok.length[rhs_idx])
-            if sv_sl >= 0 {
-                mfid_sl = find_struct_method(svars.sid[sv_sl], tok.start[rhs_idx + 2], tok.length[rhs_idx + 2])
-                if mfid_sl >= 0 and fns.ret_slice[mfid_sl] == 1 { is_sl_call = 1 }
-            }
-            if is_sl_call == 0 {
-                sid_sl = find_struct_idx(tok.start[rhs_idx], tok.length[rhs_idx])
-                if sid_sl >= 0 {
-                    mfid_sl2 = find_struct_method(sid_sl, tok.start[rhs_idx + 2], tok.length[rhs_idx + 2])
-                    if mfid_sl2 >= 0 and fns.ret_slice[mfid_sl2] == 1 { is_sl_call = 1 }
-                }
-            }
-            if is_sl_call == 0 {
-                m_req = find_mod_id(tok.start[rhs_idx], tok.length[rhs_idx]) + 1
-                is_sl_call = find_fn_ret_slice(m_req, tok.start[rhs_idx + 2], tok.length[rhs_idx + 2])
-            }
-        }
-        if is_sl_call == 1 {
-            g_tok_i = idx + 2
-            parse_expr()
-            dst_sl_i = find_slicevar_idx(s, l)
-            if dst_sl_i < 0 {
-                dst_slot = (g_var_cnt - g_var_base) + 1
-                alloc_anon_slots(2)
-                slid = g_slvar_cnt
-                slicevars.start[slid] = s
-                slicevars.length[slid] = l
-                slicevars.ptr_slot[slid] = dst_slot
-                slicevars.scope_dep[slid] = g_scope_cnt
-                slicevars.from_scope[slid] = g_expr_from_scope
-                g_slvar_cnt = slid + 1
-            } else {
-                dst_slot = slicevars.ptr_slot[dst_sl_i]
-                if g_expr_from_scope == 1 and g_scope_cnt > slicevars.scope_dep[dst_sl_i] {
-                    emit_slice_escape_warn(idx, s, l, "backed by scope arena escapes into outer variable")
-                }
-                slicevars.from_scope[dst_sl_i] = g_expr_from_scope
-                if g_expr_from_scope == 1 {
-                    slicevars.scope_dep[dst_sl_i] = g_scope_cnt
-                }
-            }
-            emit_hu32("488985", 0 - dst_slot * 8)
-            emit_hu32("488995", 0 - (dst_slot + 1) * 8)
-            return 0
-        }
-        if find_var_slot(s, l) < 0 and find_gvar_rw(s, l) >= 0 {
-            gi_a = find_gvar_idx(s, l)
-            g_tok_i = idx + 2
-            parse_value()
-            if gvars.nt_p1[gi_a] > 0 and g_expr_nt_p1 > 0 and g_expr_nt_p1 != gvars.nt_p1[gi_a] {
-                emit_nt_mismatch(idx, gvars.nt_p1[gi_a], g_expr_nt_p1, 0, 0)
-            }
-            emit_hex("488D0D")
-            add_rw_reloc(gvars.rw_off[gi_a])
-            emit_hex("488901")
-            return 0
-        }
-        if l == 2 and src[s] == 95 and src[s + 1] == 122 { g_tok_i = idx + 2; parse_value(); return 0 }
-        slot = find_or_add_var(s, l)
-        rg_a = vars.reg[g_var_base + slot - 1]
-        if is_prom_reg(rg_a) == 1 and vars.nt_p1[g_var_base + slot - 1] == 0 and try_reg_fast_assign(s, l, idx + 2, rg_a) == 1 { return 0 }
-        if rg_a == 0 and vars.nt_p1[g_var_base + slot - 1] == 0 and try_stack_incdec_assign(s, l, 0 - slot * 8, idx + 2) == 1 { return 0 }
-        g_tok_i = idx + 2
-        parse_value()
-        if g_expr_is_f64 == 1 {
-            mark_fvar(s, l)
-        } else if find_fvar_idx(s, l) >= 0 {
-            emit_hex("F2480F2AC066480F7EC0")
-        }
-        v_idx = g_var_base + slot - 1
-        if vars.nt_p1[v_idx] > 0 and g_expr_nt_p1 > 0 and g_expr_nt_p1 != vars.nt_p1[v_idx] {
-            emit_nt_mismatch(idx, vars.nt_p1[v_idx], g_expr_nt_p1, 0, 0)
-        } else if g_expr_nt_p1 > 0 {
-            vars.nt_p1[v_idx] = g_expr_nt_p1
-        }
-        emit_store_var_rax(slot)
-        # Wartość tagowana (Outcome) zapisana w zmiennej zachowuje swój tag obok wartości.
-        var_store_tag(v_idx)
-        # ...i klasę @rate, żeby `t |> slow` po `t = fast(v)?` nadal było sprawdzane (E8020).
-        vars.cls[v_idx] = g_last_val_cls
-        return 0
+        # `x = [1, 2, 3]` to E2043; bez tego związania `x.len` dokładało E2003, a `x[i] = v` — E2001.
+        if tok.kind[rhs_idx] == 30 { diag_bind_empty_slice(s, l) }
+        if assign_slice_literal_rhs(idx, s, l, rhs_idx) == 1 { return 0 }
+        if assign_match_rhs(idx, s, l, rhs_idx) == 1 { return 0 }
+        if assign_argv_rhs(idx, s, l, rhs_idx) == 1 { return 0 }
+        if assign_ufcs_rhs(s, l, rhs_idx) == 1 { return 0 }
+        rhs_idx = assign_norm_rhs(rhs_idx)
+        # Wskaźnik na funkcję (v0.9.107): `f = add` / `f = mod.add` / `f = g` zapisuje adres kodu.
+        if emit_fnptr_assign(s, l, rhs_idx) == 1 { return 0 }
+        if assign_sret_rhs(idx, s, l, rhs_idx) == 1 { return 0 }
+        if assign_svar_copy_rhs(idx, s, l, rhs_idx) == 1 { return 0 }
+        if assign_ctor_rhs(s, l, rhs_idx) == 1 { return 0 }
+        if assign_call_slice_rhs(idx, s, l, rhs_idx) == 1 { return 0 }
+        if assign_gvar_rhs(idx, s, l) == 1 { return 0 }
+        if assign_local_rhs(idx, s, l) == 1 { return 0 }
     }
     diag_err(idx, "E1001", "unexpected token in statement position")
     loop peek_kind() != 11 and peek_kind() != 12 and peek_kind() != 14 { adv() }
@@ -4566,9 +3586,14 @@ fn compile_program() {
         g_bt0_slot = alloc_rw_slot8()
         g_bcnt_slot = alloc_rw_slot8()
     }
+    # Guard stosu (domyslnie wlaczony): 8 B na limit + 16 B na bufor getrlimit.
+    g_stack_guard = 1
+    g_sp_lim_slot = alloc_rw_bytes(8)
+    g_rlim_slot = alloc_rw_bytes(16)
     if g_cov_mode == 1 and g_win64 == 0 {
+        # 1024 B na mape linii + 1024 B na mape galezi = po 8192 sloty (v0.9.103).
         g_cov_rw_off = alloc_rw_bytes(1024)
-        g_br_rw_off = alloc_rw_bytes(512)
+        g_br_rw_off = alloc_rw_bytes(1024)
     }
 
     # Save Linux kernel initial [rsp] -> __argc, rsp+8 -> __argv, rsp+16+argc*8 -> __envp (Linux ELF64 only)
@@ -4586,8 +3611,10 @@ fn compile_program() {
         emit_hex("498903")
     }
 
+    emit_stack_limit_init()
+
     # Top-level prologue: push rbp; mov rbp, rsp; sub rsp, <patched frame>
-    emit_hex("554889E54881EC"); p_main_frame = g_code_len; emit_u32(2048)
+    p_main_frame = emit_frame_prologue(2048)
     if g_win64 == 1 and uses_os_args() == 1 { emit_win_init_argv() }
 
     # Linux --protect hardening: prctl(PR_SET_DUMPABLE=4, 0, 0, 0, 0)
@@ -4606,11 +3633,24 @@ fn compile_program() {
     loop peek_kind() != 12 {
         skip_newlines()
         if peek_kind() == 12 { break }
+        # Osierocone `}`/`)`/`]` na najwyższym poziomie: E2051, nie cisza (audyt StrataSQL).
+        if peek_kind() == 14 or peek_kind() == 5 or peek_kind() == 31 {
+            diag_err(g_tok_i, "E2051", "unexpected closing bracket: nothing is open at this level (a missing `{`/`(`/`[` above, usually from a truncated line)")
+            adv()
+            continue
+        }
         if (g_test_mode == 1 or g_bench_mode == 1) and is_top_decl() == 0 {
             skip_top_stmt()
         } else {
             parse_stmt()
         }
+    }
+
+    # Top-level `defer` (i `scope { }`) wykonują się przy normalnym końcu programu —
+    # do tej pory nie wykonywały się nigdy, bo nic ich nie emitowało.
+    if g_defer_cnt > g_defer_base or g_scope_cnt > g_scope_base {
+        emit_scopes()
+        emit_defers()
     }
 
     # Default exit (exit([total_tf_slot]) in --test mode, else exit(0))
@@ -4653,7 +3693,7 @@ fn compile_program() {
             p_cov_skip = emit_jcc(0x88)
             emit_hex("504889C7488D35")
             add_rw_reloc(g_cov_rw_off)
-            emit_hu32("48C7C2", 1536)
+            emit_hu32("48C7C2", 2048)
             emit_hu32("48C7C0", 1)
             emit_hex("0F055F")
             emit_hu32("48C7C0", 3)
@@ -4728,6 +3768,10 @@ fn compile_program() {
         c += 1
     }
 
+    # Adresy funkcji (`f = add`) mają tę samą fazę co relokacje wywołań: dopiero teraz ciała
+    # wszystkich funkcji są złożone, więc `disp32` dla `lea rax,[rip+...]` jest znany.
+    patch_fnaddr_relocs()
+
     # Closed-world stack budget, @no_recurse, syscall/capability analysis, and optional --emit-seccomp
     analyze_closed_world()
     if g_win64 == 0 and g_emit_seccomp == 1 and g_err_cnt == 0 {
@@ -4774,4 +3818,3 @@ fn compile_program() {
         }
     }
 }
-

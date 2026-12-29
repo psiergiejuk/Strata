@@ -30,6 +30,386 @@
   `SKIP cuda unavailable`, tak jak `tests/std/test_cuda.core`.
 - **Test bit-exact dla softmaxa f64 (`tests/std/test_tensor_softmax64.core`):** hash wyjścia przy
   `set_threads(1|2|4)` musi być ten sam; dodatkowo suma wiersza = 1.
+- **Pola `f64` w strukturach niosą swój typ — `E2031` w metodach przestało kłamać (2026-12-20, v0.9.109).**
+  Ostatnia znana cicha pułapka po rundach 19–20: `struct F2 { a: f64  b: f64 }` +
+  `fn F2.sum(self: F2) -> f64 { return self.a + self.b }` kończyło się
+  `E2031 this fn returns f64, but the value is i64`, choć **oba** pola są `f64`. Przyczyna: odczyt
+  pola struktury emitował `mov rax,[rbp-disp]` i **nigdy** nie ustawiał `g_expr_is_f64`, więc
+  dowolne wyrażenie zbudowane z pól f64 było typu i64 (a `fn get(q: F2) -> f64 { return q.a }`
+  kończyło się tak samo). Teraz `sfields` ma znacznik `is_f64` (ustawiany w `parse_struct_decl`
+  z tokenu typu), a odczyt pola propaguje go do `g_expr_is_f64`.
+  Bramka: grupa 49 w `scripts/test.sh` — `p.sum()` = 4, `take(q)` = 4 (parametr by-value),
+  `get(p)` = 1.5, `q.a * 2.0` = 3 (kopia zachowuje typ).
+- **Dokumentacja jako bramka: indeks kodów błędów, martwe liczby, nieaktualne granice (2026-12-20, v0.9.108).**
+  Runda 19 i 20 pokazały, że dokumentacja kłamie w miejscach, których `docs_doctor` nie widział:
+  `LANGUAGE_REFERENCE` §14 twierdził, że struct-by-value parametrów nie ma (były od `v0.9.106`),
+  `ROADMAP` trzymał to samo jako `[ ]`, `CORE8.md` §4.1/§10 opisywał brak, który zniknął w
+  `v0.9.31`/`v0.9.106`/`v0.9.107`, a README mówił o „21-file compiler map" (jest 24),
+  „12 core binaries + 2 adapters = 14" (jest 13 + 2 = 15) i „diagnostics `E1001`–`E2008`"
+  (jest 55 kodów do `E9006`). Naprawione, a co ważniejsze — **zabramkowane**:
+  - nowy `docs/ERRORS.md`: kanoniczny indeks **55 kodów** (`E1001`–`E9006` + `W1xxx`), jeden wiersz
+    na kod z warunkiem, który go wywołuje; `docs_doctor` sprawdza **obustronnie**, że zbiór kodów
+    w dokumencie == zbiór kodów w `compiler/src` + `tools/` (nowy kod bez wiersza = czerwona bramka),
+  - `docs_doctor` sprawdza liczby wyprowadzone z drzewa: `N-file compiler map` vs `ls
+    compiler/src/*.core`, `N core binaries` / `N adapters = N binaries` vs `make bootstrap`
+    (czytane z `Makefile`), `N files / M tests` vs `strata test --all`,
+  - liczba sprawdzeń `docs_doctor` jest **liczona**, nie wpisana (9 → 12 razem z tymi dwiema),
+  - `strata fmt` (v0.9.105) dotarło do README (wiersz Tools + nawigacja „Error Codes"), a liczby
+    testów w `AGENTS.md` i `GETTING_STARTED.md` zsynchronizowane z rzeczywistością (116 / 405).
+- **Wskaźniki na funkcje: typ `fn(...) -> T`, adres funkcji, wywołanie pośrednie (2026-12-20, v0.9.107).**
+  Krok 2 z #8 audytu StrataSQL. Do tej pory nie istniało żadne z trzech ogniw: nie było typu
+  `fn(...)`, nie było jak wziąć adresu funkcji, nie było wywołania pośredniego — `apply(add, 6, 7)`
+  kończyło się `E1001 expected ')'`, `f = add` dawało `E2001 undeclared variable`, a dispatch
+  trzeba było pisać ręcznym `if`/`match`. Teraz:
+  - `var f: fn(i64, i64) -> i64 = add` — slot ramki trzyma **adres kodu** (8 B), zero domknięć,
+    zero sterty, zero tablicy dispatchu w runtime,
+  - `f = mul` / `f = g` / `f = 0`, a także `x = add` (nazwa funkcji w pozycji wartości = jej adres),
+  - parametr `f: fn(...) -> T` — callbacki działają (`apply(add, 6, 7)` = 13),
+  - pełne sygnatury: fat return `[]u8`/`Option`/`Result` w (rax,rdx) i zwrot struktury przez `sret`
+    (`p = f(a, b)`), bo ABI wywołania pośredniego jest identyczne z bezpośrednim,
+  - arność i kształt sygnatury pilnowane na obu końcach — nowy kod `E2053`
+    (`f(3)` dla `fn(i64, i64)`, `apply(twice, …)` gdy `twice` ma 1 parametr, `var f: fn(i64) -> i64 = 5`),
+  - wywołanie nieustawionego wskaźnika to `PANIC: indirect call through an unassigned function
+    pointer` + `exit 101`, a nie skok pod adres 0,
+  - funkcja osiągalna **tylko** przez adres przeżywa tree-shaking (`fns.used` przy łatanie adresu),
+  - adresy funkcji są `lea rax,[rip+disp32]` z `disp` łatanym w tej samej fazie co `call_relocs`
+    (nowa tabela `fnaddr_relocs`, bo ciała funkcji nie są jeszcze złożone w chwili `f = add`),
+  - `linux-arm64` odmawia jawnego `E9001` (brak ścieżki `adr`/`blr`), `esp32-c3` — `E9002`;
+    Windows PE32+ działa (ta sama instrukcja, panele paniki per target).
+  Świadome ograniczenie (decyzja maintainera): `@no_recurse` jest dowodzone statycznym grafem
+  `call rel32`, więc wywołanie pośrednie jest dla niego niewidoczne — opisane w COMPATIBILITY §10.
+  Nowy moduł: `compiler/src/36_fnptr.core`. Bramka: `scripts/test.sh` grupa 50 (7 asercji
+  pozytywnych: dispatch w pętli, callback, kopia wskaźnika, sret, fat return; 4 negatywne: E2053 ×3,
+  panic przy null).
+- **Struct przez wartość: `q = p`, parametry strukturalne, `take(Point(1, 2))` (2026-12-20, v0.9.106).**
+  Krok 1 z #8 audytu StrataSQL. Do tej pory struktura nie była wartością: `q = p` kończyło się
+  `E2001 a struct value is not a scalar`, a parametr `fn take(p: Point)` dało się zadeklarować,
+  ale **każde** wywołanie kończyło się `E2001 struct-by-value parameters are not supported`.
+  Teraz pola struktury leżą w kolejnych slotach ramki (`svars.base_slot`), więc kopia wartości,
+  przekazanie argumentu i odbiór w callee to ruchy slot→slot — **bez zmiany ABI, bez sterty**:
+  - `q = p` / `p = q` kopiują pole po polu; kopia jest niezależna (`bump(p)` mutuje tylko kopię),
+  - parametr z typem struktury jest przekazywany przez wartość (funkcje, metody, sygnatury
+    mieszane: `fn mix(a: i64, p: Point, b: i64)`),
+  - konstruktor jest akceptowany tam, gdzie oczekiwana jest struktura: `take(Point(1, 2))`,
+    `p.plus(Point(1, 1))`,
+  - nowy `E2052 cannot copy a `Q` value into a `P``: kopia między różnymi typami, skalar na
+    parametr strukturalny, struktura na parametr skalarny,
+  - `E2001` dla struktury użytej jako skalar ma teraz podpowiedź (pola, `q = p`, albo parametr
+    z typem struktury) zamiast nieaktualnego „not supported”,
+  - tabela `fn_psid` w `00_state.core` pamięta typ strukturalny każdego parametru; rozwijanie
+    argumentów robią `emit_call` (`30_symbols_expr.core`) i `emit_struct_method_call`
+    (`40_stmt_fn.core`), kopię wartości `assign_svar_copy_rhs` (`41_stmt_parts.core`).
+  Bramka: `scripts/test.sh` grupa 49 (9 asercji: niezależność kopii, `take(p)`, `take(Point(5, 6))`,
+  `bump`, `mix`, `p.plus(q)`, sześciopolowy struct, `E2052` dla dwóch złych par typów).
+- **`strata fmt` — formatter źródeł v1 (2026-12-20, v0.9.105).** Pozycja #7 z audytu StrataSQL.
+  Nowe narzędzie `build/strata-fmt` (`tools/strata_fmt.core`, czysty STRATA) + `strata fmt` w CLI.
+
+  v1 jest **konserwatywny z rozmysłu**: formatuje tylko to, co nie może zmienić znaczenia programu
+  (CRLF → LF, spacje/taby na końcu linii, tabulatory wcięcia → 4 spacje, ciąg pustych linii → jedna,
+  dokładnie jeden `\n` na EOF) i **nic więcej**. Nie zawija instrukcji, nie normalizuje spacji między
+  tokenami i nie rusza wnętrza literałów `"..."` ani komentarzy — surowy TAB wewnątrz stringa
+  przeżywa formatowanie (sprawdzone bramką). Wyrównywanie wcięć do nawiasów to pozycja na v2.
+
+  Tryby: `strata fmt <plik...>` (stdout), `--check` (lista plików + exit 1), `--write` (w miejscu,
+  zapis tylko przy realnej zmianie, idempotentny), `--json` (`{"command":"fmt","ok":…,"changed":N}`).
+  Limit pliku: 256 KiB.
+
+  Przy okazji **całe drzewo jest teraz sformatowane** (12 plików miało zdublowane puste linie:
+  6× `compiler/src`, 2× `std`, 2× `tools`, `examples/`, `tests/`) i **bramkowane**: grupa 48
+  w `scripts/test.sh` uruchamia `strata-fmt --check` na `git ls-files '*.core'`, więc CRLF, spacje na
+  końcu linii, tabulatorowe wcięcia albo podwójna pusta linia nie wejdą do repo po cichu.
+
+  Podłączenie: `build/strata-fmt` w `make bootstrap` i `BINS`, `features` (35 komend), G2 (statyczny,
+  zero-libc, W^X), G9 + `.github/workflows/release.yml` (pakowanie `strata-fmt-linux-x86_64`),
+  [TOOLS_REFERENCE.md](docs/TOOLS_REFERENCE.md), [COMPATIBILITY.md](docs/COMPATIBILITY.md).
+
+- **Sześć cichych błędów z audytu StrataSQL → diagnostyka (2026-12-20, v0.9.105).**
+  Runda 17. Każda pozycja to klasa błędu, w której kompilator **wiedział**, że coś nie gra, i nic
+  nie mówił — albo mówił pięć rzeczy o jednej literówce. Kolejność i uzasadnienie: §5 raportu
+  `~/strata-audit-stratasql.md`.
+
+  | # | Było | Jest |
+  |---|---|---|
+  | 1 | `return i64(a <= b)` → `i64(...)` parsowało argument bez operatorów porównania: `<=` wypadał poza cast, osierocony `)` stawał się osobną instrukcją → **fałszywy `W1004`** na poprzedniej linii i wynik `0` zamiast `0/1` | cała drabina w castcie (`parse_cond`) — `1`/`0`, bez ostrzeżenia; prawdziwy `W1004` (kod po `return`) bez zmian |
+  | 2 | `buf[i] = 1.5` pisało **ciche 0**; `var a: [N]i64` + `a[i] = 1.5` zapisywało **surowe bity IEEE-754** (`4609434218613702656`) | **`E2050`** + hinty (`var a: [N]f64`, `f64_bits(v)`); koercja `int → f64` bez zmian |
+  | 3 | nadmiarowy `}` (także `)`, `]`) na najwyższym poziomie był **po cichu pomijany**: plik się kompilował, a binarka padała SIGSEGV w losowym miejscu (audyt: 703 `{` na 704 `}` w module 2 700 linii) | **`E2051 unexpected closing bracket: nothing is open at this level`** w obu pętlach top-level (program i moduły) |
+  | 4 | samotny `{ … }` był pomijany przez `parse_stmt`, a jego `}` zamykał **blok nadrzędny** — reszta funkcji szła jako kod top-level (`E2001` na zmiennej z dwie linie wyżej) | `{ … }` to zwykła grupa instrukcji, zakres wspólny jak przy `if { }` (żeby `x = x + 1` wewnątrz nadal zmieniało zewnętrzne `x`) |
+  | 5 | string przez koniec linii → **5 błędów** (`E1040`×2, `E8025`×2, `E1001`), bo kolejne linie leksowały się jako kod | **jeden `E1040`** + hint; lexer wznawia się za domykającym cudzysłowem (≤ 64 linie), więc resztę pliku widać naprawdę. `"""` świadomie **nie** wchodzi (COMPATIBILITY §8) |
+  | 6 | `sys.slice_ptr(...)` bez `import std.sys` → samo `undefined function 'slice_ptr'` | ten sam `E2002` + hint *„`sys` is not an imported module — add `import std.sys`"* |
+
+  Włączenie #3/#4 odsłoniło **trzy miejsca, które zostawiały osierocony token** (wcześniej maskowane
+  ciszą): `table t[N] = [ … ]` (po zapisaniu ostatniego wiersza `]` zostawał w następnej linii),
+  `with x = K.new(...) { … }` (c67 przepisywał to na `x = K_new(...)` bez `{`, a parser `with` stał na
+  `(` wyrażenia — teraz emitowana jest klamra i jawnie szukane jest `{` bloku) oraz `E2043`
+  (array literal zjada całe `[...]`).
+
+  Bramki: `scripts/test.sh` **47/47** (nowa grupa 47 sprawdza wszystkie sześć przypadków *i* to, że
+  poprawki nie zabrały rzeczy dobrych: prawdziwy `W1004`, koercja `int → f64`, `var [N]f64`),
+  `test --all` 405/405, `check_golden` 9/9, `docs_doctor`, `equiv` 15/15, StrataSQL `make check` 167/167.
+
+  Budżet G7: sześć poprawek zmieściło się po usunięciu **8 nieużywanych funkcji** (`lim_u64`,
+  `emit_pool_open`, `find_buf_ro_off`, `ntype_write_name`, `diag_begin`, `find_fn_ret_f64`,
+  `a64_emit_lsrv`, `report_unres_call` — zero wywołań w `compiler/`, `tools/`, `std/`, `tests/`,
+  `suite/`, `scripts/`; zniknęły z rozmiaru mimo że nie były wołane), ale zapas spadł do 0,7 KB.
+  Dlatego **`G7_STRATAC_KB` 756 → 768 KB** (budżet wewnętrzny, nie kontrakt publiczny): zmierzone
+  757 008 B = 739 KB, zapas 28 KB ≥ 16 KB wymaganych przez regułę.
+
+- **`scripts/equiv.sh` — bramka równoważności trybów budowy i determinizmu (2026-12-20, v0.9.104).**
+  Ostatnia pozycja otwarta po rundzie 15. Każdy tryb budowy emituje **inny kod**: `-g` dokłada
+  sprawdzanie granic i dzielnika, `--protect` obfuskuje stringi i wyłącza dumpowalność,
+  `--emit-seccomp` wstawia statyczny filtr syscalli, `--profile hardened` to wszystkie trzy razem,
+  `--stack-budget` liczy statyczny budżet ramek. **Nikt nie sprawdzał, że program zachowuje się
+  w nich tak samo** — a to dokładnie ta klasa cichego błędu, która żyła najdłużej (jak `--protect`
+  zmieniający wynik albo `-g` psujący formatowanie f64).
+
+  Bramka (nowa sekcja `[46/46]` w `scripts/test.sh`) buduje dwa deterministyczne programy
+  kontrolne (struktury + UFCS, rekurencja, `[N]i64`, `buf`+slice, formatowanie `f64`, `%`, przesunięcia)
+  w każdym trybie i porównuje **stdout i kod wyjścia** z buildem domyślnym, porównuje
+  `strata run plik.core` z gotowym binariuszem, a na końcu buduje dwa razy i wymaga
+  **bit w bit** tego samego pliku. `--stack-budget 64K` leci tylko na programie bez rekurencji —
+  to polityka statyczna (odrzuca nieograniczoną rekurencję), nie tryb kodu.
+
+  Bramka **potrafi się wywalić** (sprawdzone): program, którego kod wyjścia różni się między trybami
+  (`x / 0` → `101` z `-g`, `136` bez), daje `EQUIV FAIL: … inny kod wyjscia (101 vs 136)` i `rc=1`.
+  Granice: x86-64 Linux/ELF; arm64 porównywane tylko gdy w systemie jest `qemu-aarch64` (w CI nie ma),
+  PE/Windows poza zakresem.
+
+- **`E2049`: „to nie jest kontener" zamiast dwóch nieprawdziwych komunikatów (2026-12-20, v0.9.104)**
+  i **koniec kaskady po `E2043`.** Domknięcie dwóch pozycji, które zostały otwarte w rundzie 15.
+
+  | Przypadek | Było | Jest |
+  |---|---|---|
+  | `var z: i64 = 5` + `z[0]` | `E2001 undeclared variable 'z'` — nieprawda, `z` **jest** zadeklarowane | `E2049 'z' is a single value, not a buffer, array or slice` + co indeksowanie wymaga |
+  | `var z: i64 = 5` + `z[0] = 1` | `E2001 undeclared variable 'z'` | `E2049` (ten sam przekaz) |
+  | `y = 5` + `y[0] = 7` | `E2001 undeclared variable 'y'` | `E2049` — nazwa jest znana (`y = 5` bez `var` mieszka w `vars`, nie w `svars`) |
+  | `var z: i64 = 5` + `z.len` | `E2003 unknown struct, table, or module 'z' in member access` | `E2049 'z' is a single value, so it has no members` + gdzie `.len`/`.field` działają |
+  | `q[0]` bez `q` | `E2001 undeclared variable 'q'` | **bez zmian** — tu „undeclared" jest prawdą |
+  | `x = [1, 2, 3]` + `x.len` + `x[1] = 5` | jeden błąd, trzy komunikaty: `E2043`, `E2003`, `E2001` | jeden komunikat `E2043`; cel jest wiązany jako pusty slice (`diag_bind_empty_slice`) |
+
+  Kompilator pyta teraz najpierw `diag_name_known()` (slot ramki, `svars`, globals, `f64`-locals,
+  slice, `buf`, tabela, `const`), a **dopiero potem** wybiera komunikat: znana nazwa → `E2049`,
+  nieznana → `E2001`. Wcześniej oba przypadki dostawały ten sam, w połowie fałszywy tekst.
+  Ta sama zasada co przy `E2047`: jeden błąd, jedna przyczyna, jedno miejsce do naprawy.
+  Bramka: nowa sekcja `[45/45]` w `scripts/test.sh` (jeden błąd po `E2043`, `E2049` dla trzech
+  wariantów, brak `undeclared` dla nazw znanych, `E2001` nietknięte dla nieznanych, poprawne
+  `buf`/`[N]i64`/slice dalej się kompilują i dają `16`).
+
+- **Pierwszy pełny `scripts/test.sh` od kilku rund: trzy bramki rozjechane z rzeczywistością
+  (2026-12-20, v0.9.103).** Sekcje 1–22 i 24–39 przechodziły, ale pełny przebieg zatrzymał się
+  trzy razy — na bramkach, nie na regresji produktu. Każda z nich była **nieaktualna**, bo
+  sprawdzała zachowanie sprzed wcześniejszych, świadomych zmian:
+
+  | Bramka | Oczekiwała | Rzeczywistość | Co zrobiono |
+  |---|---|---|---|
+  | `[23/44]` mapa syscalli w `xray --json` | `[1, 15, 60, 231]` | `[1, 15, 60, 97, 231]` — `97` = `getrlimit` czytany przez guard stosu na starcie | oczekiwanie zaktualizowane (program **naprawdę** woła `97`, więc mapa musi go pokazywać) |
+  | `[27/44]` debugger na `x / 0` | `CRASH: SIGFPE … boom` | w `-g` od rundy z `emit_idiv_checked` nie ma SIGFPE — jest `PANIC: integer division by zero or overflow` | test rozbity na dwa: (a) prawdziwy crash sprzętowy (`slice_from_raw(16, 8)` + odczyt) → `CRASH: SIGSEGV … boom` dalej mapowany na źródło, (b) dzielenie przez zero → `PANIC` pod debuggerem |
+  | `[40/44]` `fn main` bez wywołania | `W1001` (ostrzeżenie) | `E2035` (błąd) od rundy „pułapki językowe” | bramka wymaga teraz `E2035` **i** niezerowego kodu wyjścia; `docs/LANGUAGE_REFERENCE.md` (wiersz o `fn main`) przestał twierdzić, że to ostrzeżenie |
+
+  Wniosek na przyszłość: po każdej świadomej zmianie zachowania trzeba przejechać **cały**
+  `scripts/test.sh`, nie tylko `strata test --all` — trzy powyższe rozjazdy żyły kilka rund,
+  bo bramki nie były uruchamiane end-to-end. Stan po naprawie: `PASS: all 44 zero-Python native
+  test groups succeeded!`, `check_golden.sh` 9/9, `docs_doctor.sh` PASS (9 checks).
+
+- **Trzy rzeczy naraz (2026-12-20, v0.9.103): guard stosu, diagnostyka zapisu poza granicę,
+  pomiar pokrycia.**
+
+  | Przypadek | Było | Jest |
+  |---|---|---|
+  | głęboka rekurencja niogonowa (~1e6 ramek) | **SIGSEGV (139)**, zero komunikatu | `PANIC: stack overflow (recursion too deep)`, exit `102` |
+  | `buf b[8]` + `b[10] = 7` / `b[10]` | zapis 2 B **za** buforem, exit `0` | `E2048` (stały indeks sprawdzany w kompilacji) |
+  | `q[3] = 7` bez `q` | `E2003 unknown buffer 'q'` (mylące) | `E2001 undeclared variable 'q'` + czego wymaga zapis przez indeks |
+  | `strata test --coverage --all` | `12802/16384` — sufit pojemności udawał pomiar | `20056/25321` (79.2%), dropy raportowane |
+
+  **Guard stosu:** `getrlimit(RLIMIT_STACK)` raz na starcie (przycięte do 8 MiB, minus 64 KiB
+  zapasu) i `cmp rsp, limit` w prologu każdej funkcji — trzy instrukcje na wywołanie. Panika
+  używa `exit_group` (231), bo `exit` (60) ubijał tylko wątek i program wisiał. Uczciwe granice:
+  tylko **Linux/ELF** (PE i eksperymentalny arm64 dalej łapią SIGSEGV) oraz guard **wyłącza się
+  przy pierwszym `thread_spawn`** — wątek dostaje własny stos `mmap` 64 KiB, więc limit procesu
+  dawałby fałszywą panikę (dokładnie to złapały `test_net` i `test_tensor` w trakcie pracy).
+
+  **Zapis poza granicę:** stały indeks poza `buf b[N]` / `var a: [N]i64` to teraz `E2048` w
+  kompilacji (wcześniej bez `-g` nie było nawet sprawdzenia w runtime, więc `b[10] = 7` w
+  `buf b[8]` pisało za tablicą i kończyło się kodem `0`). Nieznana nazwa po lewej `x[i] = v`
+  daje `E2001` jak odczyt, z podpowiedzią, że zapis wymaga `buf`, `var a: [N]i64` albo zmiennej
+  slice'owej. Zmienny indeks dalej jest sprawdzany tylko w `-g`.
+
+  **Pokrycie:** tablica unii została kiedyś powiększona do 32768 slotów, ale maska hasha
+  została na `& 16383` — realnie działała połowa tablicy, a po 16384 rekordach
+  `_cu_add_line` kończył sondowanie i **gubił linię bez słowa**. Raport `x/16384` był więc
+  sufitem pojemności, nie pomiarem: 12793 „pokrytych” linii przy 405/405 testów. Po naprawie
+  masky (`& 32767`), licznikach dropów (`WARNING: coverage union table full`) i mapie na plik
+  8192 slotów: **20056/25321 linii (79.2%)**, gałęzie 7554/12202. Progi w `scripts/test.sh`
+  podniesione `12900 → 19800` linii i `7200 → 7450` gałęzi (1% pod zmierzonym minimum).
+
+- **Dwa ciche błędy runtime: `i64(<f64>)` poza zakresem i slice z tablicy 8-bajtowej
+  (2026-12-20, v0.9.103):**
+
+  | Przypadek | Było | Jest |
+  |---|---|---|
+  | `x = 1.0e30` + `i64(x)` | `-9223372036854775808`, kod wyjścia `0` | `PANIC: f64 value does not fit in i64`, kod `101` (także bez `-g`) |
+  | `var a: [4]i64` + `s = a[0..4]` + `s[0]` | `232` dla `a[0] = 1000` (para liczona w bajtach, `s[i]` czytał 1 B z `i64`) | `E2047` |
+  | `const C = [1000, …]` + `s = C[0..4]` | `Segmentation fault` | `const` to tablica **bajtów** w `.rodata` → poprawny widok bajtów |
+
+  `cvttsd2si` nie ma wyniku przepełnienia: dla `nan`, `±inf` i `|x| >= 2^63` zwraca `INT64_MIN`
+  bez słowa. Literał `i64(1.0e30)` był już łapany w czasie kompilacji (`E2045`), ale **wartość**
+  (zmienna, argument funkcji, wynik `f64_sqrt`) nie była — więc program liczył dalej na
+  `INT64_MIN`. Teraz konwersja sprawdza zakres bezwarunkowo (dwa `ucomisd` + `PANIC` + `exit 101`,
+  także na Windows przez `WriteFile`/`ExitProcess`); NaN wpada w porównanie jako `CF = 1`.
+  Granice działają: `i64(-9223372036854775808.0)` jest poprawne, `i64(2.9)` to `2`.
+  **`linux-arm64` zachowuje się tak samo (`v0.9.103`):** eksperymentalny backend AArch64
+  saturował `fcvtzs` do `INT64_MIN`/`INT64_MAX` bez słowa; teraz `fcmp` z ±2^63 (`b.hs` łapie
+  też NaN, `b.lo` stronę ujemną) biegnie **przed** konwersją i kończy się tym samym
+  `PANIC: …` + `exit 101` (write(64) / exit(93)). W sandboxie nie ma `qemu-aarch64`, więc
+  bramka sprawdza **wyemitowane instrukcje** (oba `movz` z 2^63, `fcvtzs`, `exit(93)` z kodem
+  101, komunikat w `.rodata`, `EM_AARCH64` bez zmian), a nie uruchomienie.
+
+  Slice był gorszy, bo **STRATA ma jeden typ slice'a (`[]u8`)** — widok na **bajty** — więc
+  `a[1..4]` na tablicy `var a: [N]i64` dawało `(ptr, len)` policzone w bajtach, ale `s[i]` czytało
+  `ptr + i` (1 B). Elementowego widoku nie ma, więc zamiast po cichu zwracać połowę `i64` jest
+  twardy `E2047` z podpowiedzią („indeksuj tablicę bezpośrednio, albo skopiuj elementy do `buf`”)
+  w trzech miejscach: przypisanie `s = a[0..4]`, deklaracja `var s: []u8 = a[0..4]` i
+  `var st: []i64 = a[0..4]`. Po `E2047` nie ma już kaskady: cel jest wiązany jako **pusty
+  slice**, więc `s[0]`, `s.len`, `s[0] = 5` i `t = s[0..1]` nie dokładają
+  `E2001 undeclared variable 's'` — jeden błąd, jedna przyczyna (bramka liczy linie `error:`). Osobno naprawione `const C = [...]`: to **tablica bajtów**, a jej
+  podslice nie miała w ogóle ścieżki codegenu — `s = C[0..4]` kończyło się `SIGSEGV` (139).
+  Dokumentacja mówiła dotąd, że `[]i64` „niesie typ elementu” — nie niesie, `.len` liczy bajty.
+
+- **`strata-mutate`: mutant, który się nie kompiluje, nie może udawać wyniku 100 %
+  (2026-12-20, v0.9.103):** plik, którego mutanty kompilator **odrzuca**, raportował
+  `"ok": true`, `"mutation_score": 100.0` i kod wyjścia `0` — bo wynik liczył się tylko z mutantów,
+  które się skompilowały, a `0 tested` dawało `100.0` („Mercedes z wykręconą żarówką kontrolki
+  oleju”). Teraz taki mutant jest osobną, **nazwaną** kategorią: komunikat na żywo z pierwszą linią
+  kompilatora (`compile error: mutant #1 (f.core:2:14 in fn f, BinOp '*' -> '/') was rejected by
+  the compiler:` + `E2038`), licznik `Compile errors: N (excluded from the score)` w podsumowaniu,
+  lista `[COMPILE ERROR #N]` po `[SURVIVED #N]`, a w `--json` — `compile_errors` **oraz** tablica
+  `compile_error_mutants`. Bramki: `mutation_score` jest `null` (nie `100.0`), gdy nic się nie
+  skompilowało; `error: no mutant compiled …` i kod `1` przy zerze przetestowanych; oraz błąd, gdy
+  **ponad połowa** mutantów nie kompiluje się. Baseline pokazuje teraz komunikat kompilatora,
+  nie samo `error: Baseline tests failed to compile`.
+
+- **Refaktor: `parse_primary()` rozbita z 1 388 linii na 17 funkcji (2026-12-20, v0.9.102):**
+  funkcja była jednocześnie parserem literałów, tabelą dyspozycji ~40 wbudowanych
+  (`f64`/`i64`/`os.*`/`file_*`/`__sys_*`/`thread_*`/`__atomic_*`/`Ok`/`Some`/`unwrap*`/`fmt`/`__mem_*`),
+  obsługą `tabela.kolumna` (z `sum`/`avg`/`min`/`max`/`count`/`filter`) i ładowaniem zmiennych.
+  Każda nowa wbudowana funkcja lądowała w tym samym ciele, a ratchet G5 trzeba było podnosić
+  przy każdej z nich (limit 1 395 linii). Dziś `parse_primary()` to 18-liniowe rozgałęzienie po
+  rodzaju tokenu, a każdy obszar ma własną funkcję o jednym kontrakcie (zwraca 1 = skonsumowane):
+
+  | Funkcja | Co obejmuje |
+  |---|---|
+  | `parse_literal_primary` | `[..]`/`"str"` (E2043/E8025), unarny minus, literał `f64`, literał `i64` |
+  | `parse_paren_primary` | `( … )` z rozpoznaniem wyrażenia warunkowego w środku |
+  | `parse_ident_primary` | kolejność sprawdzeń: wbudowane → `call`/`index` → `tabela.` → zmienna |
+  | `parse_builtin_num` / `_os` / `_syscall` / `_mem` / `_atomic` / `_result` | grupy wbudowanych |
+  | `parse_member_prefix`, `parse_call_or_index`, `parse_var_load` | `buf.ptr`/enum/`mod.fn`, `f(...)`/`x[i]`, `const`/`gvar`/zmienna |
+  | `parse_dot_primary` → `parse_dot_nontable`, `parse_tbl_agg`/`_count`/`_filter` | `nazwa.` — tabela albo struktura/moduł |
+
+- **`parse_stmt()` rozbita z 1 263 linii na 60 (2026-12-20, v0.9.102):** ta sama choroba co
+  `parse_primary`, drugi koniec języka: atrybuty `@…`, deklaracje, sterowanie, `return`, I/O,
+  `__sys_*`/`__atomic_*`, magazyny `buf`/tabela/UFCS, wywołania, przypisania złożone i cała
+  dyspozycja prawej strony przypisania (`assign_*_rhs`) w jednym ciele pod ratchetem 1 270.
+  Parsery przeniesione do **nowego modułu `compiler/src/41_stmt_parts.core`** (21 funkcji,
+  1 322 linie), więc `parse_stmt()` jest dyspozycją (60 linii), a `40_stmt_fn.core` zmalał
+  4 926 → 3 722 linie i **jego ratchet idzie w dół: 4 935 → 3 760** (a `parse_stmt`: 1 270 → 70).
+  To dokładnie ten podział, który zapowiadały komentarze przy poprzednich podwyżkach limitu.
+
+  **Zero zmian semantyki:** kod maszynowy jest identyczny bajt w bajt z v0.9.101 — sprawdzone na
+  127 programach (`examples/`, `tests/`, `benchmarks/`, `suite/`, `std/`) przez porównanie
+  `sha256` wygenerowanych binarek starym i nowym kompilatorem. Ratchety G5 dla `parse_primary`:
+  plik 3 330 → 3 430 (bo każde wydzielenie kosztuje sygnaturę, `return` i klamry), a funkcja
+  1 395 → **40** (żeby nie mogła wrócić do rozmiaru monstrum). Sekcja `[42/42]` w
+  `scripts/test.sh` przechodzi przez wszystkie nowe ścieżki obu rozgałęzień i porównuje pełne
+  wyjście programu.
+  Przy okazji: `scripts/test.sh` działający pod `/bin/sh` (dash) wywalał się w sekcji 14 na
+  `${var%${var:n}}` (składnia basha) — `head -c`, więc sekcja po raz pierwszy dobiega końca;
+  z `parse_cmp()` zniknął martwy kod po `return` (własne `W1004` z v0.9.101 go wskazało).
+
+- **Audyt użytkowy, trzecia partia: `E2045`, `E2046`, `W1004`, `W1005` i `--warn-unused`
+  (2026-12-20, v0.9.101):** domknięcie cichych przypadków, które zostały po poprzednich partiach.
+  `i64(1.0e30)` (literał `f64` spoza zakresu) dawało **INT64_MIN** bez słowa — teraz `E2045`
+  (sprawdzany wykładnik binarny literału, więc bez arytmetyki `f64` w kompilatorze);
+  `i64("12")` kończyło się mylącym `E8025` o literale w wyrażeniu — teraz `E2046`, które mówi
+  wprost, że to nie jest parser i wskazuje `string.parse_i64(s)`. `a = "abc"; a == 5` przechodziło
+  i zwracało `ne` (`+`/`-` było już pokryte przez `E2042`) — teraz `E2042` także w porównaniach
+  (nowy `tok_is_slice_operand()`). `return 1` + `return 2` przyjmowało martwy kod w ciszy →
+  `W1004`; `print("v={nope}")` drukowało klamry dosłownie → `W1005` z pozycją (sprawdzane przy
+  każdym `{`, nie tylko przy pierwszym). `--warn-unused` obiecywało swoją nazwą więcej, niż robiło:
+  raportowało tylko nieużywane importy — teraz także **nieużywane funkcje z pliku głównego**
+  (kolumna `fns.used`, ustawiana w `find_fn_idx_exact`). Bramki w `scripts/test.sh`;
+  `test --all` 405/405, golden 9/9, bootstrap 701816 B.
+
+- **`E2044`: konstruktor struktury musi dostać wszystkie pola (2026-12-20, v0.9.101):**
+  `struct P { x, y }` + `p = P(1)` kompilowało się i **cicho zerowało** brakujące `y` (a `P(1, 2, 3)`
+  połykało nadmiarowy argument) — arność funkcji była sprawdzana (`E2004`), struktur nie była.
+  Teraz `E2044` z pozycją, w obu ścieżkach (`p = P(...)` i `return P(...)`), plus `count_call_args()`
+  w `31_diag.core`, który liczy argumenty po przecinkach na głębokości 0 (nawiasy/kwadraty/nawiasy
+  klamrowe). Bramki w `scripts/test.sh` (brakujące i nadmiarowe pole); `test --all` 405/405.
+
+- **Audyt użytkowy, druga partia: `E2043`, `W1003` i UX kompilatora (2026-12-20, v0.9.101):**
+  `x = [1, 2, 3]` bez `const` było **cicho** przyjmowane, a `x` dostawało śmieciowy wskaźnik
+  (`print(x)` → `140731480784152`, `x[0]` → śmieci); teraz to `E2043` z podpowiedzią
+  (`const NAME = [...]` albo `buf`/`var name: [N]i64`). `match` bez `else` nie wykonywał żadnej
+  gałęzi dla niepasującej wartości i leciał dalej bez słowa — teraz `W1003` z pozycją
+  `file:line:col` (wyjęte `Result`/`Option`, gdzie brak `else` jest normalny). Do tego nowy
+  `diag_warn_at()` (ostrzeżenie z pozycją; dotychczasowy `diag_warn` drukował sam tekst).
+  UX kompilatora: `stratac --help` kończyło z **rc=2 i zerowym wyjściem** (nieznany flag → ciche
+  `exit`) — jest wyjście z listą flag i rc=0; brak argumentów pisze usage na **stderr**
+  (wcześniej stdout, więc `stratac 2>/dev/null` milczało); „cannot open input file” podaje teraz
+  **nazwę pliku**. Bramki w `scripts/test.sh`; `test --all` 405/405, golden 9/9.
+
+- **Audyt użytkowy: 12 cichych pułapek stało się głośnych (2026-12-20, v0.9.101):** po naprawie
+  punktów 5–6 przeszedłem STRATĘ jeszcze raz 67 sondami (kompilacja + uruchomienie, z `-g` i bez) i
+  okazało się, że najgorsza klasa błędów — „kompiluje się, a potem kłamie” — jest szersza niż
+  zgłoszenie. Naprawione, każda z bramką w `scripts/test.sh` (sekcja `typ_check`):
+  `E2038` dzielenie/moduło przez **stałe** zero (`1 / 0` zabijało proces SIGFPE-em bez słowa, mimo że
+  dzielnik jest znany przy kompilacji); `E2039` przesunięcie o ≥ 64 albo o liczbę ujemną — x86 maskuje
+  licznik do 6 bitów, więc `1 << 64` dawało `1`, `1 << -1` dawało `INT64_MIN`, a `const B = 1 << 70`
+  dawało `64` (const-eval maskował tak samo); `E2037` `break`/`continue` poza pętlą (`break` kończył
+  z rc=0 i nic nie robił, `continue` kończył **SIGSEGV-em**); `E2041` `exit()` bez kodu (losowy status,
+  np. 40); `E1040` niezamknięty literał stringa (`print("abc)` połykał resztę linii i drukował `abc)`);
+  `E2040` przypisanie do `const` i duplikat `const` (oba po cichu ignorowane); `E2042` `+`/`-` na
+  stringu/slice (dodawanie do **wskaźnika** danych: `a = "abc"; a + 1` drukowało `4194725`).
+  Dla dzielenia przez **zmienną** zero doszedł runtime'owy check w `-g`: zamiast SIGFPE jest
+  `PANIC: integer division by zero` i exit `101` (bez `-g` `idiv` zostaje bez checka, żeby nie
+  płacić w najgorętszej ścieżce). Przy okazji `consts` dostało kolumnę `mod_id`: nazwy stałych
+  rozwiązują się **per moduł**, więc dwa moduły mogą mieć stałą o tej samej nazwie (wcześniej druga
+  była po cichu ignorowana), a `E2040` łapie tylko prawdziwe duplikaty w jednym pliku.
+  Bramki: `test --all` 405/405, golden 9/9, docs_doctor 9/9, bootstrap fixed point 695856 B.
+
+- **Uczciwość benchmarków GPU + pułapki językowe bez `-g` (2026-12-20):** domknięcie zgłoszenia
+  „benchmarki kłamią i język milczy”.
+
+  **Benchmarki (`suite/gpu_bench/`).** Harness porównawczy z PyTorch mierzył dwie różne rzeczy i nazywał
+  to porównaniem: (1) STRATA dzieliła `time.monotonic_ns()` przez `iters * 1000` i drukowała **µs**
+  z obcięciem (na operacjach 6 µs to do 17% na korzyść STRATY), PyTorch liczył `ms` jako `float`;
+  (2) rozgrzewka była **32 iteracje** dla STRATY i **3** dla PyTorcha (T4 nie wchodzi w P0 z P8 przy trzech
+  iteracjach, więc PyTorch mierzył na zimnym zegarze); (3) softmax STRATY liczył z `C = A@B`, a PyTorch z `A`
+  — inne dane; (4) STRATA pisała do prealokowanych buforów (`*_into`), PyTorch alokował wynik co iterację;
+  (5) nikt nie sprawdzał, czy wyniki są poprawne. Teraz: `STRATA_GPU_RESULT` raportuje **surowe ns** na pętlę
+  i liczbę iteracji (`*_into_ns`, `*_alloc_ns`), `warmup=32` jest raportowany i runner PyTorch **bierze go
+  z wyniku STRATY**, oba backendy liczą softmax z `A` i używają tego samego rozkładu wejść, mierzone są
+  **oba tryby alokacji** (plus `alloc_ns` = koszt `empty`+`release`), a tabela porównuje tryb z trybem
+  (PyTorch używa `out=` tam, gdzie API pozwala; brak `out=` jest oznaczony `†`). Dodana **weryfikacja
+  poprawności**: GEMM kontra niezależna referencja `f64` na CPU na fragmencie `128×128` (`gemm_err_x1e6`),
+  suma wiersza softmaxu = 1 (`softmax_err_x1e6`, `ffn_err_x1e6`) oraz sumy kontrolne wyników. Runner ma
+  `--self-test` (parser + tabela bez GPU) jako bramkę w `scripts/test.sh`, żeby zmiana formatu linii nie
+  rozjechała po cichu porównania. Liczby w tabelach README pochodzą z harnessu **przed** tymi poprawkami
+  i są opatrzone notą „orientacyjne, do ponownego pomiaru”.
+
+  **Pułapki językowe.** Pięć rzeczy, które kompilator przyjmował w ciszy, jest teraz głośnych: literal
+  całkowity spoza `i64` → `E2033` (`-9223372036854775808` nadal legalne), literal `f64` przelewający się
+  do `inf` → `E2034`, funkcja z typem zwracanym bez `return` → `E2032` (spadała z końca i zwracała 0),
+  stały indeks za ostatni wiersz tabeli → `E2036` (odczyt i zapis), a `fn main` zadeklarowane i nigdy
+  nie wołane → `E2035` — **złamanie kompatybilności**: wcześniej było to ostrzeżenie `W1001` i program
+  kończył z `exit 0`, nie robiąc nic. Literówka tworząca nową zmienną (`totl` obok `total`) daje lint
+  `W1002` — domyślnie, także w ciele pętli (pre-rejestracja lokalnych w `36_loop_opt.core` wyprzedzała
+  parser przypisań, więc tam ostrzeżenie wcześniej nie docierało). Żeby to nie zaśmiecało kompilacji,
+  porównywane są tylko nazwy złożone z samych liter, długości ≥ 4, różniące się **wstawieniem albo
+  pominięciem** jednej litery (nie podstawieniem) — na `compiler/src/*` i `std/*` daje 0 fałszywych
+  trafień, a `totl`/`total` łapie. Dynamiczne indeksy tabel dalej
+  wymagają `-g` — to decyzja o klasie wydajności (`36_loop_opt.core` warunkuje optymalizacje na
+  `g_bounds_chk == 0`), nie zmieniana tutaj. Bramki: rozszerzona sekcja `typ_check` w `scripts/test.sh`
+  (6 przypadków błędów + `W1002` + kontrola `INT64_MIN`), `docs/LANGUAGE_REFERENCE.md` z nowymi kodami.
 
 - **PE32+ file I/O: `file_open`/`file_read`/`file_write`/`file_write_buf`/`file_close`/`file_read_to` na
   `windows-x86_64` (2026-12-20):** te builtiny odpowiadały `E9003 *is not implemented on this target*` — jedyne

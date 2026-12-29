@@ -8,6 +8,20 @@ if os.argc() >= 2 {
     }
 }
 
+# `stratac --help` kończyło z rc=2 i ZEROWYM wyjściem (nieznany flag → cicho `exit`),
+# a użytkownik nie miał jak się dowiedzieć, jakie flagi istnieją.
+if os.argc() >= 2 {
+    hflag = os.argv(1)
+    if hflag.len == 6 and hflag[1] == 45 and hflag[2] == 104 and hflag[3] == 101 and hflag[4] == 108 and hflag[5] == 112 {
+        print("stratac — STRATA compiler (Stage 2 native, self-hosted)\n\nUsage: stratac [flags] <input.core> [output_bin]\n\nCommon flags:\n  --check           parse and type-check only\n  --test            run @test functions\n  --bench           benchmark harness\n  -g                debug build: bounds checks, arena poison, division-by-zero panic\n  --json            machine-readable diagnostics\n  --warn-unused     extra lints (unused imports, likely typos)\n  --target <t>      linux-x86_64 | windows-x86_64 | linux-arm64 | android-arm64\n  --help, -h        this message\n\nFull reference: docs/TOOLS_REFERENCE.md\n")
+        exit(0)
+    }
+    if hflag.len == 2 and hflag[1] == 104 {
+        print("Usage: stratac [flags] <input.core> [output_bin]   (see `stratac --help`)\n")
+        exit(0)
+    }
+}
+
 fn parse_log_lvl_arg(s: []u8, off: i64) -> i64 {
     n = s.len - off
     if n == 5 and s[off] == 100 and s[off + 1] == 101 and s[off + 2] == 98 and s[off + 3] == 117 and s[off + 4] == 103 { return 0 }
@@ -69,6 +83,8 @@ g_opt_log_cmd = -1
 g_opt_log_size = 65536
 
 if os.argc() < 2 {
+    # Usage szedł na stdout, więc `stratac 2>/dev/null` nie pokazywał NIC.
+    file_write(2, "stratac: missing arguments\n")
     print("Usage: stratac [--repl | --check | --test | --bench | --xray | --ir | --layer <l> | --warn-unused | --coverage | --dep <name=path> | -I <dir> | --link-dl | --emit-seccomp | --stack-budget=N | -g | --windows | --arm64 | --android | --json | --protect | --icon <file.ico> | --target linux-x86_64|windows-x86_64|linux-arm64|android-arm64 | --log-path=... | --log-level=... | --log-cmd=... | --log-size=... | --log-format=...] <input.core> [output_bin]")
     exit(1)
 }
@@ -380,7 +396,11 @@ if last_sl >= 0 and last_sl + 1 < 512 {
 
 rfd = file_open(in_path, "r")
 if rfd < 0 {
-    print("stratac: failed to open input file")
+    # Komunikat nie mówił, KTÓREGO pliku nie otworzył — przy literówce w ścieżce było to
+    # bezużyteczne.
+    file_write(2, "stratac: cannot open input file: ")
+    file_write(2, in_path)
+    file_write(2, "\n")
     exit(2)
 }
 g_src_len = file_read(rfd, src, 1048576)
@@ -394,4 +414,3 @@ if g_src_len >= 1048576 {
     exit(2)
 }
 g_main_src_len = g_src_len
-

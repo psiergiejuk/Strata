@@ -181,6 +181,21 @@ fn parse_f64_bits(s: i64, l: i64) -> i64 {
     return mant53
 }
 
+fn lex_ml_close(from: i64, n: i64) -> i64 {
+    # Literał przechodzi przez koniec linii. Zamiast leksować kolejne linie jako kod (kaskada
+    # 2x E1040 + E8025 + E1001) domykamy token na najbliższym cudzysłowie w kolejnych 64
+    # liniach i zgłaszamy JEDEN E1040 (#5 z audytu StrataSQL). Zwraca indeks cudzysłowu albo -1.
+    j = from
+    nl_c = 1
+    loop j < n and nl_c <= 64 {
+        if src[j] == 92 and j + 1 < n { j += 2; continue }
+        if src[j] == 34 { return j }
+        if src[j] == 10 { nl_c += 1 }
+        j += 1
+    }
+    return -1
+}
+
 fn lex_range(start_i: i64, end_n: i64) -> i64 {
     i = start_i
     n = end_n
@@ -417,17 +432,34 @@ fn lex_range(start_i: i64, end_n: i64) -> i64 {
         if c == 34 {
             i += 1
             start = i
+            closed = 0
             loop i < n {
                 ch = src[i]
                 if ch == 92 and i + 1 < n {
                     i += 2
                     continue
                 }
-                if ch == 34 { break }
+                if ch == 34 { closed = 1; break }
+                # Literał nie może przejść przez koniec linii: wcześniej `print("abc)` po cichu
+                # połykał resztę linii i drukował `abc)` — literówka w cudzysłowie nie była błędem.
+                if ch == 10 { break }
                 i += 1
             }
+            ml = 0
+            if closed == 0 {
+                jc = lex_ml_close(i + 1, n)
+                if jc >= 0 {
+                    i = jc
+                    ml = 1
+                }
+            }
             push_tok(3, start, i - start, 0)
-            if i < n { i = i + 1 }
+            if closed == 0 and ml == 0 {
+                diag_err(g_tok_cnt - 1, "E1040", "unterminated string literal: the closing quote is missing (a string cannot span a line)")
+            } else if ml == 1 {
+                diag_str_multiline(g_tok_cnt - 1)
+            }
+            if (closed == 1 or ml == 1) and i < n { i = i + 1 }
             continue
         }
         # `0x…` / `0o…` (v0.9.23: ósemkowe wcześniej dawało po cichu 0 — lexer czytał `0`,
@@ -442,9 +474,14 @@ fn lex_range(start_i: i64, end_n: i64) -> i64 {
         if is_digit(c) == 1 {
             start = i
             val = 0
+            lit_of = 0
             loop i < n {
                 d = src[i]
                 if is_digit(d) == 0 { break }
+                # Przepełnienie i64: do 0.9.x liczba zawijała się modulo 2^64 po cichu.
+                if lit_of == 0 {
+                    if val > 922337203685477580 or (val == 922337203685477580 and d - 48 > 7) { lit_of = 1 }
+                }
                 val = val * 10 + (d - 48)
                 i += 1
             }
@@ -466,8 +503,16 @@ fn lex_range(start_i: i64, end_n: i64) -> i64 {
             if is_fl == 1 {
                 fbits = parse_f64_bits(start, i - start)
                 push_tok(40, start, i - start, fbits)
+                if (fbits & 0x7FF0000000000000) == 0x7FF0000000000000 {
+                    diag_lit_overflow(g_tok_cnt - 1, 1)
+                }
             } else {
                 push_tok(2, start, i - start, val)
+                # `-9223372036854775808` (INT64_MIN) jest poprawny: minus + literał o module
+                # 2^63, który sam w sobie nie mieści się w i64 — dlatego wyjątek dla minusa.
+                if lit_of == 1 and lex_prev_is_minus(start) == 0 {
+                    diag_lit_overflow(g_tok_cnt - 1, 0)
+                }
             }
             continue
         }
@@ -487,7 +532,39 @@ fn lex_range(start_i: i64, end_n: i64) -> i64 {
     return 0
 }
 
-fn lex_all() -> i64 = lex_range(0, g_src_len)
+# Po EOF dosypujemy 16 tokenów-strażników o kind 12 (EOF). Powód: parser w kilku miejscach
+# robi `g_tok_i = idx + N` (np. lista kolumn `table`, `skip_top_stmt`, klamry), więc przy
+# UCIĘTYM wejściu potrafi przeskoczyć poza ostatni token. Za końcem tablicy `tok.kind` jest
+# 0 (ani '}', ani EOF), więc pętle `loop peek_kind() != 14 and != 12` kręciły się dalej,
+# zapisywały poza swoje tablice i kompilator dostawał segfault (zgłoszone: 23/1500
+# uszkodzonych wejść). Kind 12 jest już wszędzie traktowany jak koniec pliku, więc strażnicy
+# zamykają każdą taką pętlę, a parser raportuje normalne E1001 zamiast się wywalać.
+fn lex_prev_is_minus(start: i64) -> i64 {
+    p = start - 1
+    loop p >= 0 {
+        ch = src[p]
+        if ch == 32 or ch == 9 or ch == 13 or ch == 10 { p -= 1 } else { break }
+    }
+    if p < 0 { return 0 }
+    if src[p] == 45 { return 1 }
+    return 0
+}
+
+fn lex_all() -> i64 {
+    r = lex_range(0, g_src_len)
+    k = 0
+    loop k < 16 {
+        idx = g_tok_cnt + k
+        if idx < 524288 {
+            tok.kind[idx] = 12
+            tok.start[idx] = g_src_len
+            tok.length[idx] = 0
+            tok.ival[idx] = 0
+        }
+        k += 1
+    }
+    return r
+}
 
 # Literały o podstawie 16 (`0x1F`) i 8 (`0o755`). `i` wskazuje na `0`, zwraca indeks za literałem.
 # Cyfra spoza podstawy kończy literał (np. `0o189` → `0o1` + `89`, czyli błąd składni, nie ciche 0).

@@ -2,7 +2,7 @@
 
 FILE ?= examples/exit42.core
 OUT  ?= build/$(basename $(notdir $(FILE)))
-BINS := strata stratac strata-exec strata-pack strata-doc strata-mutate strata-fetch strata-debug strata-pkg
+BINS := strata stratac strata-exec strata-pack strata-doc strata-mutate strata-fetch strata-debug strata-pkg strata-fmt
 STRATAC_PARTS := $(sort $(wildcard compiler/src/*.core))
 STRATAC_SRC   := build/stratac_all.core
 
@@ -53,7 +53,9 @@ bootstrap: $(STRATAC_SRC)
 	@./build/stratac -I tools tools/strata_core_level.core build/strata-core-level.tmp && mv -f build/strata-core-level.tmp build/strata-core-level
 	@./build/stratac -I tools tools/strata_c67.core build/strata-c67.tmp && mv -f build/strata-c67.tmp build/strata-c67
 	@./build/stratac -I tools tools/strata_repl.core build/strata-repl.tmp && mv -f build/strata-repl.tmp build/strata-repl
+	@./build/stratac -I tools tools/strata_fmt.core build/strata-fmt.tmp && mv -f build/strata-fmt.tmp build/strata-fmt
 	@./scripts/bootstrap_diag.sh clean
+	@echo "Bootstrapped zero-Python native toolchain: build/strata, build/stratac, build/strata-exec, build/strata-pack, build/strata-doc, build/strata-mutate, build/strata-fetch, build/strata-pkg, build/strata-debug, build/strata-core-level, build/strata-c67, build/strata-repl, build/strata-fmt (+ adapters: strata-lsp, strata-mcp)"
 
 # Cross-compile native Windows x86-64 (PE32+, zero-libc, zero-LLVM/MinGW) STRATA toolchain
 win-toolchain: $(STRATAC_SRC) build/stratac
@@ -76,7 +78,6 @@ bench-check: bootstrap
 bench-import:
 	@chmod +x scripts/bench_real.sh
 	@./scripts/bench_real.sh --import $(FILE)
-	@echo "Bootstrapped zero-Python native toolchain: build/strata, build/stratac, build/strata-exec, build/strata-pack, build/strata-doc, build/strata-mutate, build/strata-fetch, build/strata-pkg, build/strata-debug, build/strata-core-level, build/strata-c67, build/strata-repl (+ adapters: strata-lsp, strata-mcp)"
 
 # Promote verified build/ binaries into the official checked-in bin/ toolchain directory.
 # Guarded: bin/ is frozen between releases so a broken commit never overwrites the known-good seed.

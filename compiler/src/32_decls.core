@@ -78,6 +78,12 @@ fn parse_value() {
 }
 
 fn parse_var_decl() {
+    # `var f: fn(i64) -> i64 = add` — wskaźnik na funkcję ma własną ścieżkę (36_fnptr.core),
+    # bo typ `fn(...)` nie jest ani skalarem, ani `[]u8`, ani tablicą.
+    if is_fnptr_decl(g_tok_i) == 1 {
+        parse_fnptr_decl()
+        return
+    }
     adv()
     start_gid = g_gvar_cnt
     saved_rw = g_rw_len
@@ -137,6 +143,11 @@ fn parse_var_decl() {
                         scan += 1
                     }
                     bid_v = find_buf_idx(tok.start[rhs_i], tok.length[rhs_i])
+                    if has_range == 1 and bid_v >= 0 and bufs.elem[bid_v] != 1 {
+                        diag_slice_elem(rhs_i)
+                        loop peek_kind() != 11 and peek_kind() != 12 { adv() }
+                        return
+                    }
                     if has_range == 1 and bid_v >= 0 {
                         g_tok_i = rhs_i + 2
                         parse_expr()
@@ -205,6 +216,7 @@ fn parse_var_decl() {
     }
     is_f64_gv = 0
     gv_nt = 0
+    decl_i64 = 0
     if peek_kind() == 16 {
         t_pos = g_tok_i + 1
         if tok.kind[t_pos] == 1 and tok.kind[t_pos + 1] == 29 and tok.kind[t_pos + 2] == 1 {
@@ -217,6 +229,8 @@ fn parse_var_decl() {
             if tok.kind[t_pos] == 1 {
                 if tok_is(tok.start[t_pos], tok.length[t_pos], "f64") == 1 {
                     is_f64_gv = 1
+                } else if tok_is(tok.start[t_pos], tok.length[t_pos], "i64") == 1 {
+                    decl_i64 = 1
                 } else {
                     gv_nt = find_ntype_local(tok.start[t_pos], tok.length[t_pos])
                 }
@@ -240,15 +254,20 @@ fn parse_var_decl() {
         }
     }
     init_val = 0
+    init_is_f = 0
+    has_init = 0
     if peek_kind() == 6 {
+        has_init = 1
         adv()
         init_tok = g_tok_i
         init_ok = 1
         if peek_kind() == 8 and tok.kind[g_tok_i + 1] == 40 {
             init_val = tok.ival[g_tok_i + 1] ^ (1 << 63)
+            init_is_f = 1
             g_tok_i += 2
         } else if peek_kind() == 40 {
             init_val = tok.ival[g_tok_i]
+            init_is_f = 1
             adv()
         } else {
             init_val = eval_const_expr()
@@ -267,6 +286,26 @@ fn parse_var_decl() {
             }
         }
     }
+    # Typy f64 vs i64 przy `var`: konwersja musi być jawna (`i64(2.5)` / `f64(2)`).
+    # Zgłoszenie: `var c: i64 = 2.5` przechodziło i trzymało SUROWE BITY f64
+    # (4612811918334230528). Brak adnotacji + literał f64 => wniosek: to f64.
+    if has_init == 1 and init_is_f == 1 and decl_i64 == 1 {
+        diag_type_mix(init_tok, "E2030", "`var x: i64` initialized with an f64 literal: write `i64(...)` for a lossy conversion (f64 -> i64 is never implicit)")
+    }
+    if has_init == 1 and init_is_f == 0 and is_f64_gv == 1 {
+        diag_type_mix(init_tok, "E2031", "`var x: f64` initialized with an integer: write `f64(...)` (i64 -> f64 is never implicit)")
+    }
+    if has_init == 1 and init_is_f == 1 and is_f64_gv == 0 and decl_i64 == 0 and gv_nt == 0 {
+        is_f64_gv = 1
+        for gi in start_gid..g_gvar_cnt {
+            if g_fgvar_cnt < 256 {
+                fgvars.start[g_fgvar_cnt] = gvars.start[gi]
+                fgvars.length[g_fgvar_cnt] = gvars.length[gi]
+                fgvars.mod_id[g_fgvar_cnt] = gvars.mod_id[gi]
+                g_fgvar_cnt += 1
+            }
+        }
+    }
     if init_val != 0 {
         for gi in start_gid..g_gvar_cnt {
             emit_mov_rax_imm(init_val)
@@ -276,7 +315,6 @@ fn parse_var_decl() {
         }
     }
 }
-
 
 /// `x = "literal"` — kopiuje literał do `.rodata`, rejestruje `x` jako slice (ptr, len) i zapisuje
 /// oba sloty. Zwraca 1, gdy deklaracja została obsłużona.
@@ -374,6 +412,23 @@ fn parse_postfix() {
 # Podslice w kontekście WARTOŚCI: `b[1..4]`, `s[1..4]` -> para (ptr,len) w RAX:RDX
 # (`g_expr_is_slice = 1`). Do 0.9.21 działało tylko w przypisaniu (`s = b[1..4]`); w wyrażeniu
 # `b[1..4].len` zwracało bajt spod indeksu — cicho zła wartość. g_tok_i stoi na `[`.
+# Slice z tablicy o 8-bajtowych elementach (`var a: [N]i64`): do tej rundy `a[1..4]` dawało parę
+# (ptr,len) liczoną w bajtach, ale `s[i]` czytało `ptr + i` (1 B), więc `s[0]` zwracało 232 dla
+# a[0] = 1000 — cicho, bez ostrzeżenia. Slice w STRATA to widok `[]u8` **na bajty**; elementowego
+# widoku nie ma, więc zamiast zgadywania (i czytania połowy i64) jest twardy błąd.
+fn diag_slice_elem(tidx: i64) {
+    diag_err(tidx, "E2047", "slicing an array of 8-byte elements would give a `[]u8` byte view (`s[i]` reads 1 byte of an i64) — index the array directly (`a[i]`), or copy the elements into a `buf` and slice bytes")
+}
+
+# Po błędzie: pomiń resztę `[a..b]` i zostaw w RAX:RDX pusty slice, żeby dalszy codegen
+# (np. argument wywołania) nie czytał śmieci. Kompilacja i tak kończy się kodem błędu.
+fn skip_range_after_err() {
+    loop peek_kind() != 31 and peek_kind() != 11 and peek_kind() != 12 { adv() }
+    if peek_kind() == 31 { adv() }
+    emit_hex("4831C04831D2")
+    g_expr_is_slice = 1
+}
+
 fn parse_range_slice(ns: i64, nl: i64) -> i64 {
     scan_r = g_tok_i + 1
     has_r = 0
@@ -384,7 +439,13 @@ fn parse_range_slice(ns: i64, nl: i64) -> i64 {
     if has_r == 0 { return 0 }
     bid_r = find_buf_idx(ns, nl)
     sl_r = find_slicevar_slot(ns, nl)
-    if bid_r < 0 and sl_r < 0 { return 0 }
+    ca_r = find_carr_idx(ns, nl)
+    if bid_r < 0 and sl_r < 0 and ca_r < 0 { return 0 }
+    if bid_r >= 0 and bufs.elem[bid_r] != 1 {
+        diag_slice_elem(g_tok_i - 1)
+        skip_range_after_err()
+        return 1
+    }
     adv()
     parse_expr()
     emit_u8(0x50)
@@ -395,6 +456,12 @@ fn parse_range_slice(ns: i64, nl: i64) -> i64 {
     emit_hex("594829C84889C2")
     if bid_r >= 0 {
         emit_load_buf_ptr_rax(bid_r)
+    } else if ca_r >= 0 {
+        # `const NAME = [...]` to tablica BAJTÓW w .rodata (każdy element zapisany jako 1 B),
+        # więc `C[a..b]` jest zwykłym widokiem bajtów. Do tej rundy ta gałąź nie istniała:
+        # `s = C[0..4]` kończyło się Segmentation fault (para ptr/len z niepowiązanej ścieżki).
+        emit_hex("488D05")
+        add_ro_reloc(const_arrs.ro_off[ca_r])
     } else {
         emit_hu32("488B85", 0 - sl_r * 8)
     }
@@ -521,7 +588,15 @@ fn cexpr_shift() -> i64 {
     loop peek_kind() == 27 or peek_kind() == 28 {
         op = peek_kind()
         adv()
+        r_tok = g_tok_i
         r = cexpr_add()
+        # Stała przesunięta o >= 64 albo o liczbę ujemną: `const B = 1 << 70` dawało po cichu
+        # 64, bo x86 maskuje licznik do 6 bitów. Ten sam błąd, co w kodzie runtime (E2039).
+        if r < 0 or r >= 64 {
+            diag_err(r_tok, "E2039", "shift count out of range in a constant expression: shifting an i64 by 64 or more (or by a negative count) is not defined — the result would be silently wrong")
+            g_ce_ok = 0
+            return 0
+        }
         if op == 27 { v = v << r } else { v = v >> r }
     }
     return v

@@ -95,7 +95,13 @@ var g_test_mode, g_tf_slot, g_tot_tf_slot, g_struct_cnt, g_sfield_cnt, g_svar_cn
 # każdą deklarację — StrataCommander ma 186). `g_pool_done` = pula otwarta, `g_pool_fix` =
 # pozycja imm32 z rozmiarem (patchowana po sparsowaniu całości), `g_pool_total` = zużyte bajty.
 var g_pool_slot, g_pool_fix, g_pool_total, g_pool_done, g_lbuf_cnt, g_lbuf_base, g_fn_fbuf_bytes: i64
-var g_defer_cnt, g_defer_base, g_mock_cnt, g_slvar_cnt, g_bounds_chk, g_oob_msg_p1: i64
+var g_defer_cnt, g_defer_base, g_mock_cnt, g_slvar_cnt, g_bounds_chk, g_oob_msg_p1, g_div0_msg_p1, g_diag_is_warn, g_i64msg_p1, g_so_msg_p1, g_sp_lim_slot, g_rlim_slot: i64
+# defer w ciele pętli: `g_ldbase[d]` = stan licznika deferów przy wejściu w ciało pętli
+# o głębokości `d` (defery zarejestrowane w ciele działają RAZ NA ITERACJĘ, a nie dopiero
+# przy wyjściu z funkcji). `g_in_lbody` = 1 na czas wywołania `parse_block()`, które jest
+# ciałem pętli — parse_block konsumuje flagę i zapisuje `g_ldbase`.
+var g_in_lbody: i64
+var g_ldbase: [16]i64
 var g_dbg_ln_cnt, g_dbg_last_ln, g_dbg_last_off, g_meq_cnt: i64
 var g_scope_cnt, g_scope_base: i64
 var g_in_fn, g_fn_ret_sid_p1, g_fn_out_slot, g_ret_sid_dst_slot: i64
@@ -113,14 +119,17 @@ var g_br_cnt, g_br_rw_off: i64
 var g_tskip, g_tskip_len, g_ttags_len, g_fl_tag_len, g_fl_xtag_len, g_fl_flt_len: i64
 var g_in_path_len, g_main_src_len, g_mod_path_pos, g_fimp_cnt, g_carr_cnt, g_spawn_cnt: i64
 var g_fvar_cnt, g_fgvar_cnt, g_expr_is_f64: i64
+var g_fn_pf_cnt: i64
 var g_warn_unused, g_arm64, g_android, g_rv32: i64
 var g_rfn_cnt, g_rfn_nlen, g_rfn_end, g_rp_base, g_rp_in_fn, g_rp_lcnt, g_rp_loop_dep, g_rp_last_len: i64
 var g_rp_ret_cnt, g_rp_brk_cnt, g_rp_cnt_cnt, g_rp_load_dep, g_rp_tty, g_rp_call_cnt: i64
 var g_a64_fn_cnt, g_a64_call_cnt, g_a64_pi64_off, g_a64_in_fn, g_a64_loop_dep, g_a64_ret_cnt, g_a64_brk_cnt, g_a64_cnt_cnt: i64
 var g_dl_mod_idx, g_dl_line, g_dl_col, g_dl_line_start, g_diag_first_line, g_diag_first_col: i64
 var g_diag_msg_len, g_diag_hint_len, g_diag_code_len, g_diag_file_len, g_diag_snip_len, g_diag_open_line: i64
-var g_ntype_cnt, g_fn_pt_cnt, g_fn_psl_cnt, g_expr_nt_p1, g_expr_is_slice, g_fn_ret_nt_p1, g_expr_from_scope: i64
+var g_ntype_cnt, g_fn_pt_cnt, g_fn_psl_cnt, g_fn_psid_cnt, g_expr_nt_p1, g_expr_is_slice, g_fn_ret_nt_p1, g_expr_from_scope: i64
 var g_cur_fid_p1, g_fn_sc_cnt, g_next_no_recurse, g_emit_seccomp, g_stack_budget, g_has_dyn_sc: i64
+# Runtime guard stosu (SIGSEGV -> PANIC + exit 102) i sloty RW na limit/getrlimit.
+var g_stack_guard, g_sp_lim_slot, g_rlim_slot: i64
 # Tożsamość `buf` (0 = poza ciałem funkcji). Osobne od `g_cur_fid_p1`, bo ciała testów
 # są wkompilowywane w `main` i muszą mieć własny zakres, inaczej ich buf-y się kłócą.
 var g_buf_scope, g_test_seq, g_rw_cnt, g_rw_call_cnt: i64
@@ -168,6 +177,15 @@ table ntypes[128] {
 }
 
 # Logical parameter nominal types for functions (`fn foo(a: Arena, ...)`)
+# Rodzaj ZADEKLAROWANEGO typu parametru: 1 = f64, 2 = i64, 0 = inny/nieznany.
+# Mieszanie f64 i i64 w wywołaniu musi być błędem kompilacji, a nie cichą konwersją
+# (zgłoszenie: `fn half(x: f64) -> f64` wołane jako `half(10)` „udawało się”).
+table fn_pf[16384] {
+    fid: i64
+    p_idx: i64
+    kind: i64
+}
+
 table fn_pts[16384] {
     fid: i64
     p_idx: i64
@@ -182,6 +200,57 @@ table fn_psl[16384] {
     fid: i64
     p_idx: i64
 }
+
+# Parametry przekazywane PRZEZ WARTOŚĆ (struct-by-value, v0.9.106): (fid, p_idx) -> sid+1.
+# Callee dostaje pola jako kolejne sloty (patrz `parse_fn`), a callee-side `svars` mapuje nazwę
+# parametru na te sloty; ta tabela mówi *call site'owi*, że argument ma rozwinąć się w N pól.
+table fn_psid[16384] {
+    fid: i64
+    p_idx: i64
+    sid_p1: i64
+}
+
+# Wskaźniki na funkcje (v0.9.107, #8 krok 2): `var f: fn(i64, i64) -> i64 = add`.
+# Wartość to ADRES KODU funkcji w `.text` (8 B w slocie ramki), a nie domknięcie — zero sterty,
+# zero rejestru środowisk, zero tablicy dispatchu w runtime. ABI wywołania jest identyczny jak
+# przy wywołaniu bezpośrednim (argumenty w GPR-ach, fat return w (rax,rdx), zwrot struktury przez
+# ukryty wskaźnik sret); różni się wyłącznie instrukcja: `call rel32` -> `mov rax,[slot]; call rax`.
+# `ret_kind`: 0 = i64/f64/USB (jeden rejestr), 1 = fat ((rax,rdx)), 2 = struktura (sret).
+table fnvars[2048] {
+    ns: i64
+    nl: i64
+    slot: i64
+    arity: i64
+    ret_kind: i64
+    ret_sid_p1: i64
+}
+var g_fnvar_cnt: i64
+
+# Odroczone adresy funkcji: `lea rax, [rip+disp32]` z `disp` łatanym w tej samej pętli co
+# `call_relocs` (po złożeniu wszystkich ciał), więc adres jest znany dopiero na końcu.
+table fnaddr_relocs[8192] {
+    patch_pos: i64
+    name_start: i64
+    name_len: i64
+    mod_id: i64
+    req_mod: i64
+}
+var g_faddr_cnt: i64
+# Parametry o typie `fn(...)`: (fid, p_idx) -> sygnatura. Call site porównuje z nią faktyczną
+# sygnaturę podanej funkcji, żeby `take(twice)` (1 parametr) nie wpadło w typ `fn(i64, i64) -> T`
+# i nie czytało śmieci z drugiego rejestru.
+table fn_pfn[16384] {
+    fid: i64
+    p_idx: i64
+    arity: i64
+    ret_kind: i64
+    ret_sid_p1: i64
+}
+var g_fn_pfn_cnt: i64
+
+# Wynik parsowania sygnatury `fn(...) -> T` (jedno miejsce dla deklaracji `var` i parametru).
+var g_fnps_arity, g_fnps_ret_kind, g_fnps_ret_sid_p1: i64
+var g_fnnull_msg_p1: i64
 
 # Imported module alias -> unique mod_id (eliminates flat fns namespace collisions)
 table mods[512] {
@@ -342,6 +411,9 @@ var g_ext_n_dll, g_ext_iat_total, g_ext_idt_total, g_ext_k32_name: i64
 # dla większych aplikacji, a każdy overflow był dotąd CICHY (05_limits.core).
 table fns[4096] {
     start: i64
+    # 1 = funkcja została gdzieś rozwiązana po nazwie (`find_fn_idx_exact`), czyli użyta.
+    # `--warn-unused` ostrzega o funkcjach z pliku głównego, które nigdy nie były użyte.
+    used: i64
     length: i64
     code_off: i64
     code_end: i64
@@ -351,6 +423,9 @@ table fns[4096] {
     mod_id: i64
     ret_slice: i64
     ret_f64: i64
+    # 1 gdy zadeklarowany typ zwracany to jawnie `i64` — potrzebne, by `return 1.5`
+    # w `-> i64` było błędem typów (f64 i i64 nie konwertują się po cichu).
+    ret_i64: i64
     owner_sid_p1: i64
     ret_sid_p1: i64
     ret_nt_p1: i64
@@ -470,6 +545,10 @@ table consts[2048] {
     start: i64
     length: i64
     val: i64
+    # Moduł, w którym stała została zadeklarowana. Do v0.9.101 nie było tego w ogóle, więc
+    # dwie stałe o tej samej nazwie w RÓŻNYCH modułach wyglądały jak duplikat, a druga
+    # po cichu ginęła. Rozróżniamy je, żeby zgłaszać tylko prawdziwe duplikaty.
+    mod_id: i64
 }
 
 # E8030: wywołania zauważone w interpolacji `"{f(...)}"` — tam tokeny są po kompilacji
@@ -518,6 +597,10 @@ table structs[512] {
 table sfields[2048] {
     start: i64
     length: i64
+    # v0.9.109: pole typu `f64` — bez tego znacznika `self.a + self.b` w metodzie zwracającej
+    # f64 kończyło się E2031 („the value is i64”), bo odczyt pola nigdy nie ustawiał
+    # `g_expr_is_f64`. Pola f64 są bit-wzorcami IEEE-754, więc typ musi płynąć dalej.
+    is_f64: i64
 }
 
 table svars[2048] {
@@ -583,4 +666,3 @@ table enums[1024] {
     vname_l: i64
     val: i64
 }
-
