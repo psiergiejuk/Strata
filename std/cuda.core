@@ -10,8 +10,8 @@
 
 import std.sys
 
-# CUDA Driver API function slots (29 x 8 = 232 B)
-buf _cu_fn[232]
+# CUDA Driver API function slots (35 x 8 = 280 B)
+buf _cu_fn[280]
 # Runtime state (25 x 8 = 200 B):
 #   0=ready, 8=dl_handle, 16=cu_dev, 24=cu_ctx, 32=cu_mod, 40=cu_stream,
 #   48=cu_event, 56=fn_ewise, 64=fn_matmul, 72=fn_rowop, 80=sm_count,
@@ -34,7 +34,7 @@ buf _cu_name[264]
 buf _cu_out[32]
 buf _cu_ptx[196608]
 
-fn _fp() -> i64 { s = _cu_fn[0..232]; return sys.slice_ptr(s) }
+fn _fp() -> i64 { s = _cu_fn[0..280]; return sys.slice_ptr(s) }
 fn _sp() -> i64 { s = _cu_st[0..208]; return sys.slice_ptr(s) }
 fn _bp() -> i64 { s = _cu_bufs[0..1024]; return sys.slice_ptr(s) }
 fn _bmp() -> i64 { s = _cu_bmeta[0..512]; return sys.slice_ptr(s) }
@@ -114,6 +114,12 @@ const _CU_HFREE  = 25  # cuMemFreeHost
 const _CU_HTODA  = 26  # cuMemcpyHtoDAsync_v2
 const _CU_DTOHA  = 27  # cuMemcpyDtoHAsync_v2
 const _CU_SWAIT  = 28  # cuStreamWaitEvent
+const _CU_GBEG   = 29  # cuStreamBeginCapture_v2
+const _CU_GEND   = 30  # cuStreamEndCapture
+const _CU_GINST  = 31  # cuGraphInstantiateWithFlags
+const _CU_GLAUNCH = 32 # cuGraphLaunch
+const _CU_GXDST  = 33  # cuGraphExecDestroy
+const _CU_GDST   = 34  # cuGraphDestroy
 
 # Append string chunk to PTX staging buffer
 fn _ptx_app(pos: i64, s: []u8) -> i64 {
@@ -1083,11 +1089,12 @@ fn init() -> i64 {
     if _sym(h, _CU_EREC, "cuEventRecord") == 0 { ok = 0 }
     if _sym(h, _CU_EQRY, "cuEventQuery") == 0 { ok = 0 }
     if _sym(h, _CU_ESYNC, "cuEventSynchronize") == 0 { ok = 0 }
-    _z = _sym(h, _CU_HALL, "cuMemAllocHost_v2")
-    _z = _sym(h, _CU_HFREE, "cuMemFreeHost")
-    _z = _sym(h, _CU_HTODA, "cuMemcpyHtoDAsync_v2")
-    _z = _sym(h, _CU_DTOHA, "cuMemcpyDtoHAsync_v2")
+    _z = _sym(h, _CU_HALL, "cuMemAllocHost_v2"); _z = _sym(h, _CU_HFREE, "cuMemFreeHost")
+    _z = _sym(h, _CU_HTODA, "cuMemcpyHtoDAsync_v2"); _z = _sym(h, _CU_DTOHA, "cuMemcpyDtoHAsync_v2")
     _z = _sym(h, _CU_SWAIT, "cuStreamWaitEvent")
+    if _sym(h, _CU_GBEG, "cuStreamBeginCapture_v2") == 0 { _z = _sym(h, _CU_GBEG, "cuStreamBeginCapture") }
+    _z = _sym(h, _CU_GEND, "cuStreamEndCapture"); _z = _sym(h, _CU_GINST, "cuGraphInstantiateWithFlags")
+    _z = _sym(h, _CU_GLAUNCH, "cuGraphLaunch"); _z = _sym(h, _CU_GXDST, "cuGraphExecDestroy"); _z = _sym(h, _CU_GDST, "cuGraphDestroy")
     if ok == 0 { return _fail(2, 0) }
 
     rc = _call1(_CU_INIT, 0)
@@ -1120,45 +1127,18 @@ fn init() -> i64 {
     _z = _call3(_CU_DNAME, _np(), 255, best_dev)
 
     # Create CUDA context, stream, event & JIT-compile embedded PTX module
-    _z = _st(op, 0, 0)
-    rc = _call3(_CU_CCRT, op, 0, best_dev)
-    if rc != 0 { return _fail(6, rc) }
-    _z = _st(sp, 24, _ld(op, 0))
-    _z = _st(op, 0, 0)
-    rc = _call2(_CU_SCRT, op, 0)
-    if rc != 0 { return _fail(7, rc) }
-    _z = _st(sp, 40, _ld(op, 0))
-    _z = _st(op, 0, 0)
-    rc = _call2(_CU_ECRT, op, 2)
-    if rc != 0 { return _fail(8, rc) }
-    _z = _st(sp, 48, _ld(op, 0))
+    _z = _st(op, 0, 0); rc = _call3(_CU_CCRT, op, 0, best_dev); if rc != 0 { return _fail(6, rc) }; _z = _st(sp, 24, _ld(op, 0))
+    _z = _st(op, 0, 0); rc = _call2(_CU_SCRT, op, 0); if rc != 0 { return _fail(7, rc) }; _z = _st(sp, 40, _ld(op, 0))
+    _z = _st(op, 0, 0); rc = _call2(_CU_ECRT, op, 2); if rc != 0 { return _fail(8, rc) }; _z = _st(sp, 48, _ld(op, 0))
     _z = _st(sp, 176, 0); _z = _st(sp, 184, 0)
     _z = _st(op, 0, 0); if _call2(_CU_SCRT, op, 1) == 0 { _z = _st(sp, 176, _ld(op, 0)) }
     _z = _st(op, 0, 0); if _call2(_CU_ECRT, op, 2) == 0 { _z = _st(sp, 184, _ld(op, 0)) }
-
     _z = emit_ptx_module()
-    _z = _st(op, 0, 0)
-    rc = _call2(_CU_MLOAD, op, _ptxp())
-    if rc != 0 { return _fail(9, rc) }
-    md = _ld(op, 0)
-    _z = _st(sp, 32, md)
-
-    _z = _st(op, 0, 0)
-    rc = _call3(_CU_MGFN, op, md, _cstr("strata_ewise_f32"))
-    if rc != 0 { return _fail(10, rc) }
-    _z = _st(sp, 56, _ld(op, 0))
-    _z = _st(op, 0, 0)
-    rc = _call3(_CU_MGFN, op, md, _cstr("strata_matmul_f32"))
-    if rc != 0 { return _fail(11, rc) }
-    _z = _st(sp, 64, _ld(op, 0))
-    _z = _st(op, 0, 0)
-    rc = _call3(_CU_MGFN, op, md, _cstr("strata_rowop_f32"))
-    if rc != 0 { return _fail(12, rc) }
-    _z = _st(sp, 72, _ld(op, 0))
-    _z = _st(op, 0, 0)
-    rc = _call3(_CU_MGFN, op, md, _cstr("strata_quant_f32"))
-    if rc != 0 { return _fail(13, rc) }
-    _z = _st(sp, 128, _ld(op, 0))
+    _z = _st(op, 0, 0); rc = _call2(_CU_MLOAD, op, _ptxp()); if rc != 0 { return _fail(9, rc) }; md = _ld(op, 0); _z = _st(sp, 32, md)
+    _z = _st(op, 0, 0); rc = _call3(_CU_MGFN, op, md, _cstr("strata_ewise_f32")); if rc != 0 { return _fail(10, rc) }; _z = _st(sp, 56, _ld(op, 0))
+    _z = _st(op, 0, 0); rc = _call3(_CU_MGFN, op, md, _cstr("strata_matmul_f32")); if rc != 0 { return _fail(11, rc) }; _z = _st(sp, 64, _ld(op, 0))
+    _z = _st(op, 0, 0); rc = _call3(_CU_MGFN, op, md, _cstr("strata_rowop_f32")); if rc != 0 { return _fail(12, rc) }; _z = _st(sp, 72, _ld(op, 0))
+    _z = _st(op, 0, 0); rc = _call3(_CU_MGFN, op, md, _cstr("strata_quant_f32")); if rc != 0 { return _fail(13, rc) }; _z = _st(sp, 128, _ld(op, 0))
     _z = _st(sp, 152, 0); _z = _st(sp, 160, 0); _z = _st(sp, 168, 0); _z = _st(sp, 200, 0)
     _z = _st(op, 0, 0); if _call3(_CU_MGFN, op, md, _cstr("strata_matmul_f32_s")) == 0 { _z = _st(sp, 168, _ld(op, 0)) }
     _z = _st(op, 0, 0); if _call3(_CU_MGFN, op, md, _cstr("strata_splitk_f32")) == 0 { _z = _st(sp, 152, _ld(op, 0)) }
@@ -1519,6 +1499,32 @@ fn flash_attn_buf(hQ: i64, hK: i64, hV: i64, hO: i64, heads: i64, seq: i64, dim:
     _z = _st(kv, 32, seq); _z = _st(kv, 40, dim); _z = _st(kv, 48, causal); _z = __f32_set_at(kv + 56, 0, f64_bits(scale))
     for i in 0..8 { _z = _st(kp, i * 8, kv + i * 8) }
     return _launch(fn_fa, (seq + 3) / 4, heads, 32, 4)
+}
+
+fn graph_capture_begin() -> i64 {
+    if available() == 0 or _ld(_fp(), _CU_GBEG * 8) == 0 or _ld(_fp(), _CU_GINST * 8) == 0 { return -1 }
+    if _call2(_CU_GBEG, _ld(_sp(), 40), 2) != 0 { return -1 }
+    return 0
+}
+fn graph_capture_end() -> i64 {
+    if available() == 0 { return 0 }
+    op = _op(); _z = _st(op, 0, 0)
+    if _call2(_CU_GEND, _ld(_sp(), 40), op) != 0 { return 0 }
+    gr = _ld(op, 0); if gr == 0 { return 0 }
+    _z = _st(op, 8, 0)
+    rc = _call3(_CU_GINST, op + 8, gr, 0)
+    _z = _call1(_CU_GDST, gr)
+    if rc != 0 { return 0 }
+    return _ld(op, 8)
+}
+fn graph_launch(gexec: i64) -> i64 {
+    if available() == 0 or gexec == 0 { return -1 }
+    if _call2(_CU_GLAUNCH, gexec, _ld(_sp(), 40)) != 0 { return -1 }
+    return 0
+}
+fn graph_destroy(gexec: i64) -> i64 {
+    if available() == 0 or gexec == 0 { return 0 }
+    _z = _call1(_CU_GXDST, gexec); return 0
 }
 
 fn shutdown() -> i64 {

@@ -70,17 +70,33 @@ _z = tensor_gpu.sync()
 _z = tensor_gpu.to_ptr(pout, gOut)
 chk_ref = _chk_ptr(pout, S * D)
 
-for r in 0..5 {
-    t0 = time.monotonic_ns()
+# Capture 5-op Transformer Prefill layer into a single CUDA Graph on NVIDIA GPUs
+g_exec = 0
+if tensor_gpu.cuda_graph_begin() == 0 {
     _z = tensor_gpu.layernorm_into(gLn, gX, 0, 0.00001)
     _z = tensor_gpu.matmul_into(gQ, gLn, gWq)
     _z = tensor_gpu.matmul_gelu_into(gH, gQ, gW1)
     _z = tensor_gpu.matmul_into(gO, gH, gW2)
     _z = tensor_gpu.residual_layernorm_into(gOut, gO, gX, 0.00001)
+    g_exec = tensor_gpu.cuda_graph_end()
+}
+
+for r in 0..5 {
+    t0 = time.monotonic_ns()
+    if g_exec != 0 {
+        _z = tensor_gpu.cuda_graph_launch(g_exec)
+    } else {
+        _z = tensor_gpu.layernorm_into(gLn, gX, 0, 0.00001)
+        _z = tensor_gpu.matmul_into(gQ, gLn, gWq)
+        _z = tensor_gpu.matmul_gelu_into(gH, gQ, gW1)
+        _z = tensor_gpu.matmul_into(gO, gH, gW2)
+        _z = tensor_gpu.residual_layernorm_into(gOut, gO, gX, 0.00001)
+    }
     _z = tensor_gpu.sync()
     dt = (time.monotonic_ns() - t0) / 1000
     _z = __mem_st64(times + r * 8, dt)
 }
+_z = tensor_gpu.cuda_graph_destroy(g_exec)
 _z = tensor_gpu.to_ptr(pout, gOut)
 chk = _chk_ptr(pout, S * D)
 assert(chk == chk_ref)

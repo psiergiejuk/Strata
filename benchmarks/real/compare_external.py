@@ -742,6 +742,13 @@ def bench_ml_pytorch():
     for _ in range(5):
         t0 = time.perf_counter(); step_pre(); sync(); ts.append((time.perf_counter()-t0)*1000)
     res["gpu_transformer_prefill"] = statistics.median(ts)
+    if dev == "cuda":
+        g_pre = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g_pre): step_pre()
+        sync(); ts_g = []
+        for _ in range(5):
+            t0 = time.perf_counter(); g_pre.replay(); sync(); ts_g.append((time.perf_counter()-t0)*1000)
+        res["gpu_transformer_prefill_graph"] = statistics.median(ts_g)
 
     # 2) LLM Decode (M=8, D=1024, FFN=2048)
     M, D, FFN = 8, 1024, 2048
@@ -757,6 +764,14 @@ def bench_ml_pytorch():
         for _ in range(16): step_dec()
         sync(); ts.append((time.perf_counter()-t0)*1000/16)
     res["gpu_llm_decode"] = statistics.median(ts)
+    if dev == "cuda":
+        g_dec = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g_dec):
+            for _ in range(16): step_dec()
+        sync(); ts_g = []
+        for _ in range(5):
+            t0 = time.perf_counter(); g_dec.replay(); sync(); ts_g.append((time.perf_counter()-t0)*1000/16)
+        res["gpu_llm_decode_graph"] = statistics.median(ts_g)
 
     # 3) MLP Train 100 steps (64x128 -> 256 -> 16)
     B, IN, HID, OUT = 64, 128, 256, 16
@@ -1756,9 +1771,11 @@ def main():
     print(f"  Backends: STRATA(cpu4T+{gpu_flag}) | PyTorch({pt['ver']+' '+pt['device'] if pt else 'n/a'}) | TensorFlow({tf['ver']+' '+tf['device'] if tf else 'n/a'}) | llama.cpp({ll['device'] if ll else 'n/a'})")
     for b in ("cpu_transformer_block", "gpu_transformer_prefill", "gpu_llm_decode", "gpu_mlp_train", "gpu_sho_ingest", "gpu_deep_net_train", "gpu_large_net_train", "gpu_xlarge_net_train", "gpu_flash_attention"):
         pt_s = f"{pt[b]:.2f} ms" if pt and b in pt else "n/a"
+        if pt and (b + "_graph") in pt:
+            pt_s = f"{pt[b]:.2f}/{pt[b + '_graph']:.2f}ms"
         tf_s = f"{tf[b]:.2f} ms" if tf and b in tf else "n/a"
         ll_s = f"{ll[b]:.2f} ms" if ll and b in ll else "n/a"
-        print(f"  {b:25s} | STRATA: {st_ml[b]:7.2f} ms | PyTorch: {pt_s:>10s} | TensorFlow: {tf_s:>10s} | llama.cpp: {ll_s:>10s}")
+        print(f"  {b:25s} | STRATA: {st_ml[b]:7.2f} ms | PyTorch: {pt_s:>13s} | TensorFlow: {tf_s:>10s} | llama.cpp: {ll_s:>10s}")
 
 if __name__ == "__main__":
     main()
