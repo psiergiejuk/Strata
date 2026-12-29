@@ -60,7 +60,7 @@ Measured on Linux `x86_64` (**Intel Core i5-8265U 4C/8T** + **Intel UHD Graphics
 | 1 | **[cpu_csv_etl](benchmarks/real/cpu_csv_etl.core)** (`200K` CSV rows ETL) | **10.04 ms** | 10.22 ms | 10.75 ms | 7.64 ms | 10.55 ms | — | — | — | **Faster than Rust `-O`, Go & C `-O2`** (`513 MB/s`) |
 | 2 | **[cpu_kv_engine](benchmarks/real/cpu_kv_engine.core)** (`300K` KV ops, 64K table) | **8.26 ms** | 7.02 ms | 7.19 ms | 5.66 ms | 16.34 ms | — | — | — | **`~2×` faster than Go**, `85%` of Rust |
 | 3 | **[cpu_json_stream](benchmarks/real/cpu_json_stream.core)** (`50K` NDJSON stream) | **4.78 ms** | 5.28 ms | 5.48 ms | 6.04 ms | 10.28 ms | — | — | — | **`#1` — beats Rust, C `-O2`/`-O3` & Go** (`651 MB/s`) |
-| 4 | **[cpu_db_engine](benchmarks/real/cpu_db_engine.core)** (`200K` OLTP+OLAP DB) | **14.99 ms** | 9.49 ms | 8.68 ms | 8.95 ms | 10.46 ms | — | — | — | **`38.7×` vs SQLite 3 (`580.6 ms`)**, `33.3M ops/s` |
+| 4 | **[cpu_db_engine](benchmarks/real/cpu_db_engine.core)** (`200K` OLTP+OLAP DB) | **12.73 ms** | 9.49 ms | 8.68 ms | 8.95 ms | 10.46 ms | — | — | — | **`45.6×` vs SQLite 3 (`580.6 ms`)**, `39.3M ops/s` |
 | 5 | **[cpu_db_olap_join](benchmarks/real/cpu_db_olap_join.core)** (`32K×300K` Hash Join + Top-32) | **1.96 ms** | 0.92 ms | 1.03 ms | 0.95 ms | 1.04 ms | — | — | — | **`38.9×` vs SQLite 3 (`76.3 ms`)**, `162M ops/s` |
 | 6 | **[cpu_transformer_block](benchmarks/real/cpu_transformer_block.core)** (`S=128 D=256 H=8` 4T) | **1.44 ms** | — | — | — | — | 3.42 ms | — | 5.31 ms | **`#1` — `2.38×` vs PyTorch oneDNN, `3.69×` vs TF!** |
 | 7 | **[gpu_transformer_prefill](benchmarks/real/gpu_transformer_prefill.core)** (`S=256 D=512 FFN=2048`) | **7.99 ms** | — | — | — | — | 8.07 ms | 9.28 ms | 10.68 ms | **`#1` — beats PyTorch, `llama.cpp` & TF** |
@@ -79,17 +79,17 @@ Measured on Linux `x86_64` (**Intel Core i5-8265U 4C/8T** + **Intel UHD Graphics
 | 1 | **`cpu_csv_etl`** (`200K` CSV rows) | **6.58 ms** (`766 MB/s`) | 6.92 ms | 6.32 ms | — | — | **Beats C `-O2`**, `96%` C `-O3` |
 | 2 | **`cpu_kv_engine`** (`300K` KV ops) | **5.29 ms** (`56.7M ops/s`) | 4.32 ms | 4.42 ms | — | — | `82%` of C `-O2` |
 | 3 | **`cpu_json_stream`** (`50K` NDJSON) | **2.87 ms** (`1,051 MB/s`) | 3.03 ms | 3.09 ms | — | — | **`#1` — >1 GB/s, beats C `-O2` & C `-O3`!** |
-| 4 | **`cpu_db_engine`** (`200K` OLTP+OLAP DB) | **7.22 ms** (`65.3M ops/s`) | 4.92 ms | 4.55 ms | — | — | **`52.5×` faster than SQLite 3 (`379.4 ms`)!** |
-| 5 | **`cpu_db_olap_join`** (`32K×300K` Hash Join + Top-32) | **2.51 ms** (`132.6M ops/s`) | 1.20 ms | 1.18 ms | — | — | **`42.0×` faster than SQLite 3 (`105.4 ms`)!** |
-| 6 | **`cpu_transformer_block`** (`S=128 D=256`) | **2.19 ms** (`58.4k tok/s`) | — | — | 2.86 ms | 5.05 ms | **`#1` — beats PyTorch oneDNN & `2.3×` vs TF!** |
-| 7 | **`gpu_transformer_prefill`** (`S=256 D=512`) | **0.57–0.71 ms** (`449k tok/s`) | — | — | `0.55 / 0.49 ms` | 1.84 ms | **`2.6–3.2×` vs TensorFlow, `84%` PyTorch CUDAGraph!** |
-| 8 | **`gpu_llm_decode`** (`M=8 D=1024`) | **0.174 ms** (`46.0k tok/s`) | — | — | `0.15 / 0.14 ms` | 0.74 ms | **`4.25×` vs TensorFlow, `86%` cuBLAS!** (Split-K `sp=8` + CUDA Graph) |
-| 9 | **`gpu_mlp_train`** (`37K` params, 100 steps) | **21.16 ms** (`4,727 steps/s`) | — | — | 179.70 ms | 52.37 ms | **`#1` — `8.5×` faster than PyTorch, `2.47×` vs TF!** (CUDA Graph) |
-| 10 | **`gpu_sho_ingest`** (`8×512²` Dual-Stream) | **10.71 ms** (`746 b/s`) | — | — | 10.00–11.57 ms | 10.01 ms *(GPU norm)* | **Tied with PyTorch CUDA!** |
-| 11 | **`gpu_deep_net_train`** (`2.13M` params, 20 steps) | **31.87 ms** (`627 steps/s`) | — | — | 24.38 ms | 22.84 ms | **`77%` PyTorch cuBLAS** (0 cuBLAS) |
-| 12 | **`gpu_large_net_train`** (`16.9M` params, 10 steps) | **144.91 ms** (`69 steps/s`) | — | — | 110.54 ms | 110.55 ms | `76%` cuBLAS (`matmul_nt_into`, ~260 GF) |
-| 13 | **`gpu_xlarge_net_train`** (`67.6M` params, 5 steps) | **189.35–204.5 ms** (`25 steps/s`) | — | — | 191.55 ms | 164.18 ms | **`94–99%` PyTorch cuBLAS!** (~520 GF, 0 cuBLAS) |
-| 14 | **`gpu_flash_attention`** (`H=8 S=512 D=64` causal) | **0.633 ms** (`809k tok/s`) | — | — | 0.36 ms | 1.86 ms | **`2.94×` faster than TF GPU!** (2-Row/Warp PTX 7.0 FlashAttention-2) |
+| 4 | **`cpu_db_engine`** (`200K` OLTP+OLAP DB) | **7.11 ms** (`70.3M ops/s`) | 4.87 ms | 4.55 ms | — | — | **`53.5×` faster than SQLite 3 (`380.3 ms`)!** |
+| 5 | **`cpu_db_olap_join`** (`32K×300K` Hash Join + Top-32) | **2.51 ms** (`132.6M ops/s`) | 1.17 ms | 1.18 ms | — | — | **`40.8×` faster than SQLite 3 (`102.5 ms`)!** |
+| 6 | **`cpu_transformer_block`** (`S=128 D=256`) | **2.19 ms** (`58.4k tok/s`) | — | — | 2.67 ms | 5.52 ms | **`#1` — beats PyTorch oneDNN & `2.5×` vs TF!** |
+| 7 | **`gpu_transformer_prefill`** (`S=256 D=512`) | **0.63 ms** (`404k tok/s`) | — | — | `0.66 / 0.58 ms` | 1.81 ms | **`2.87×` vs TensorFlow, `92%` PyTorch CUDAGraph!** |
+| 8 | **`gpu_llm_decode`** (`M=8 D=1024`) | **0.169 ms** (`47.3k tok/s`) | — | — | `0.18 / 0.17 ms` | 0.74 ms | **`#1` — ties PyTorch CUDAGraph, beats eager, `4.35×` vs TF!** |
+| 9 | **`gpu_mlp_train`** (`37K` params, 100 steps) | **21.14 ms** (`4,730 steps/s`) | — | — | 187.33 ms | 56.90 ms | **`#1` — `8.8×` faster than PyTorch, `2.68×` vs TF!** (CUDA Graph) |
+| 10 | **`gpu_sho_ingest`** (`8×512²` Dual-Stream) | **10.71 ms** (`746 b/s`) | — | — | 11.00 ms | 10.16 ms *(GPU norm)* | **Beats PyTorch CUDA!** |
+| 11 | **`gpu_deep_net_train`** (`2.13M` params, 20 steps) | **29.99 ms** (`666 steps/s`) | — | — | 27.96 ms | 22.81 ms | **`92%` PyTorch cuBLAS** (CUDA Graph + v4 `matmul_nt`, 0 cuBLAS) |
+| 12 | **`gpu_large_net_train`** (`16.9M` params, 10 steps) | **131.40 ms** (`76 steps/s`) | — | — | 116.71 ms | 113.88 ms | **`89%` PyTorch cuBLAS** (v4 `matmul_nt`, ~260 GF, 0 cuBLAS) |
+| 13 | **`gpu_xlarge_net_train`** (`67.6M` params, 5 steps) | **179.47 ms** (`26 steps/s`) | — | — | 193.48 ms | 177.39 ms | **`#1` vs PyTorch — `+7.8%` faster than cuBLAS, `98.8%` TF!** (~520 GF) |
+| 14 | **`gpu_flash_attention`** (`H=8 S=512 D=64` causal) | **0.633 ms** (`809k tok/s`) | — | — | 0.44 ms | 2.07 ms | **`3.23×` faster than TF GPU!** (2-Row/Warp PTX 7.0 FlashAttention-2) |
 
 Reproduce or check for regressions: `./scripts/bench_real.sh` · `./scripts/bench_real.sh --check [--strict]` · remote/Kaggle import: `./scripts/bench_real.sh --print-jsonl > t4.jsonl` → `./scripts/bench_real.sh --import t4.jsonl`.
 *(Default builds remain 100% static and `PT_INTERP`-free; pass `--cuda` for NVIDIA `libcuda.so.1` PTX JIT or `--vulkan` for `libvulkan.so.1` SPIR-V 1.3 compute dispatch — `std.tensor_gpu.init()` auto-selects CUDA → Vulkan → CPU. Additional prototype benchmarks: `Core 6/7` OOP & slab ARC/Perceus in [docs/CORE6_CORE7.md](docs/CORE6_CORE7.md), TPU/XLA StableHLO in [suite/tpu_bench/README.md](suite/tpu_bench/README.md).)*
