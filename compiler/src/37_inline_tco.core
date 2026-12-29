@@ -723,19 +723,18 @@ fn emit_mem_st_w(ew: i64) {
     adv()
     parse_expr()
     eat_req(15)
-    # Fast path: __mem_st64(lea [rA+rB*s], prom_reg) -> mov [rA+rB*s], prom_reg (4B lub 5B dla r13, 0 push/pop!)
-    if ew == 8 and tok.kind[g_tok_i] == 1 and tok.kind[g_tok_i + 1] == 5 {
-        rv = tok_reg_id(g_tok_i)
-        if is_prom_reg(rv) == 1 {
-            if g_code_len >= 4 and code[g_code_len - 4] >= 0x48 and code[g_code_len - 4] <= 0x4B and code[g_code_len - 3] == 0x8D and code[g_code_len - 2] == 0x04 {
-                rex = code[g_code_len - 4]; if rv >= 8 { rex = rex | 4 }; sib = code[g_code_len - 1]; g_code_len -= 4
-                emit_u8(rex); emit_u8(0x89); emit_u8(0x04 | ((rv & 7) << 3)); emit_u8(sib); emit_hex("31C0")
-                g_tok_i += 2; g_push_pos = -1; g_last_lreg_pos = -1; g_last_sreg_pos = -1; return
-            }
-            if g_code_len >= 5 and code[g_code_len - 5] >= 0x48 and code[g_code_len - 5] <= 0x4B and code[g_code_len - 4] == 0x8D and code[g_code_len - 3] == 0x44 and code[g_code_len - 1] == 0 {
-                rex = code[g_code_len - 5]; if rv >= 8 { rex = rex | 4 }; sib = code[g_code_len - 2]; g_code_len -= 5
-                emit_u8(rex); emit_u8(0x89); emit_u8(0x44 | ((rv & 7) << 3)); emit_u8(sib); emit_u8(0); emit_hex("31C0")
-                g_tok_i += 2; g_push_pos = -1; g_last_lreg_pos = -1; g_last_sreg_pos = -1; return
+    # Fast path: __mem_st64(lea [rA+rB*s], prom_reg | imm32 | stack_local) -> 0 push/pop!
+    if ew == 8 {
+        if tok.kind[g_tok_i] == 2 and tok.kind[g_tok_i + 1] == 5 and tok.ival[g_tok_i] >= -2147483648 and tok.ival[g_tok_i] <= 2147483647 {
+            if try_emit_lea_store64_fused(1, tok.ival[g_tok_i]) == 1 { g_tok_i += 2; return }
+        } else if tok.kind[g_tok_i] == 8 and tok.kind[g_tok_i + 1] == 2 and tok.kind[g_tok_i + 2] == 5 and tok.ival[g_tok_i + 1] <= 2147483647 {
+            if try_emit_lea_store64_fused(1, 0 - tok.ival[g_tok_i + 1]) == 1 { g_tok_i += 3; return }
+        } else if tok.kind[g_tok_i] == 1 and tok.kind[g_tok_i + 1] == 5 and find_const_idx(tok.start[g_tok_i], tok.length[g_tok_i]) < 0 {
+            sl = find_var_slot(tok.start[g_tok_i], tok.length[g_tok_i])
+            if sl > 0 {
+                vi = g_var_base + sl - 1; rv = vars.reg[vi]
+                if is_prom_reg(rv) == 1 and try_emit_lea_store64_fused(0, rv) == 1 { g_tok_i += 2; return }
+                if rv == 0 and vars.tagged[vi] == 0 and try_emit_lea_store64_fused(2, 0 - sl * 8) == 1 { g_tok_i += 2; return }
             }
         }
     }

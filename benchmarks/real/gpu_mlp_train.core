@@ -64,7 +64,8 @@ loss0 = _mse(ppred, py, B * OUT)
 lr = 0.05
 scale_g = 2.0 / ((B * OUT) * 1.0)
 _z = tensor_gpu.set_lazy_flush(1)
-# Capture 10 training steps (130 kernels) into a single CUDA Graph on NVIDIA GPUs
+_z = tensor_gpu.transpose_into(gXt, gX)
+# Capture 10 training steps (110 kernels, zero weight/X transposes) into a single CUDA Graph
 g_exec = 0
 if tensor_gpu.cuda_graph_begin() == 0 {
     for _st in 0..10 {
@@ -74,10 +75,8 @@ if tensor_gpu.cuda_graph_begin() == 0 {
         _z = tensor_gpu.scale_into(gGout, gDiff, scale_g)
         _z = tensor_gpu.transpose_into(gHt, gH)
         _z = tensor_gpu.matmul_into(gDW2, gHt, gGout)
-        _z = tensor_gpu.transpose_into(gW2t, gW2)
-        _z = tensor_gpu.matmul_into(gDH, gGout, gW2t)
+        _z = tensor_gpu.matmul_nt_into(gDH, gGout, gW2)
         _z = tensor_gpu.relu_backward_into(gDHa, gH, gDH)
-        _z = tensor_gpu.transpose_into(gXt, gX)
         _z = tensor_gpu.matmul_into(gDW1, gXt, gDHa)
         _z = tensor_gpu.sgd_step(gW2, gDW2, lr)
         _z = tensor_gpu.sgd_step(gW1, gDW1, lr)
@@ -98,7 +97,6 @@ if g_exec != 0 {
         _z = tensor_gpu.transpose_into(gW2t, gW2)
         _z = tensor_gpu.matmul_into(gDH, gGout, gW2t)
         _z = tensor_gpu.relu_backward_into(gDHa, gH, gDH)
-        _z = tensor_gpu.transpose_into(gXt, gX)
         _z = tensor_gpu.matmul_into(gDW1, gXt, gDHa)
         _z = tensor_gpu.sgd_step(gW2, gDW2, lr)
         _z = tensor_gpu.sgd_step(gW1, gDW1, lr)
