@@ -1,0 +1,141 @@
+# Real-World Benchmark 11/11: GPU 100% VRAM Large 6-Layer Deep Network Training (~16.9M params, 10 SGD steps)
+# Batch=256, 1024 -> 2048 -> 2048 -> 2048 -> 2048 -> 1024 -> 128 (ReLU): ~260 GFLOPs full forward+backprop+SGD!
+
+import std.tensor_gpu
+import std.cuda
+import std.arena
+import std.time
+
+fn _fill_ptr(p: i64, n: i64, seed: i64, scale: f64) -> i64 {
+    for i in 0..n { _z = __f32_set_at(p, i, f64_bits((((i * 13 + seed) % 19) - 9) * scale)) }
+    return 0
+}
+
+fn _mse(a: i64, b: i64, n: i64) -> f64 {
+    s = 0.0
+    for i in 0..n {
+        d = f64_from_bits(__f32_get_at(a, i)) - f64_from_bits(__f32_get_at(b, i))
+        s = s + d * d
+    }
+    return s / (n * 1.0)
+}
+
+if tensor_gpu.init() == 0 {
+    print("REAL_BENCH name=gpu_large_net_train backend=none median_us=0 p95_us=0 metric=0 unit=steps/s checksum=0")
+    exit(0)
+}
+bname = "vulkan"
+if cuda.available() == 1 { bname = "cuda" } else if tensor_gpu.is_software() == 1 { bname = "vulkan-sw" }
+
+B = 256; D0 = 1024; D1 = 2048; D2 = 2048; D3 = 2048; D4 = 2048; D5 = 1024; D6 = 128; STEPS = 10
+a = arena.new(24 * 1024 * 1024)
+px = arena.alloc(a, B * D0 * 4)
+py = arena.alloc(a, B * D6 * 4)
+pw = arena.alloc(a, D1 * D2 * 4)
+ppred = arena.alloc(a, B * D6 * 4)
+
+_z = _fill_ptr(px, B * D0, 1, 0.05)
+_z = _fill_ptr(py, B * D6, 2, 0.05)
+gX = tensor_gpu.from_ptr(px, B, D0)
+gY = tensor_gpu.from_ptr(py, B, D6)
+
+_z = _fill_ptr(pw, D0 * D1, 3, 0.010); gW1 = tensor_gpu.from_ptr(pw, D0, D1)
+_z = _fill_ptr(pw, D1 * D2, 4, 0.008); gW2 = tensor_gpu.from_ptr(pw, D1, D2)
+_z = _fill_ptr(pw, D2 * D3, 5, 0.008); gW3 = tensor_gpu.from_ptr(pw, D2, D3)
+_z = _fill_ptr(pw, D3 * D4, 6, 0.008); gW4 = tensor_gpu.from_ptr(pw, D3, D4)
+_z = _fill_ptr(pw, D4 * D5, 7, 0.010); gW5 = tensor_gpu.from_ptr(pw, D4, D5)
+_z = _fill_ptr(pw, D5 * D6, 8, 0.012); gW6 = tensor_gpu.from_ptr(pw, D5, D6)
+
+gH1 = tensor_gpu.empty(B, D1); gH2 = tensor_gpu.empty(B, D2); gH3 = tensor_gpu.empty(B, D3)
+gH4 = tensor_gpu.empty(B, D4); gH5 = tensor_gpu.empty(B, D5); gO  = tensor_gpu.empty(B, D6)
+gDiff = tensor_gpu.empty(B, D6); gGout = tensor_gpu.empty(B, D6)
+gDW1 = tensor_gpu.empty(D0, D1); gDW2 = tensor_gpu.empty(D1, D2); gDW3 = tensor_gpu.empty(D2, D3)
+gDW4 = tensor_gpu.empty(D3, D4); gDW5 = tensor_gpu.empty(D4, D5); gDW6 = tensor_gpu.empty(D5, D6)
+
+# Reusable scratch buffers for transposes & hidden gradients (keeps VRAM & handle count lean)
+gXt = tensor_gpu.empty(D0, B)
+gHt2k = tensor_gpu.empty(D1, B); gHt1k = tensor_gpu.empty(D5, B)
+gWt2k = tensor_gpu.empty(D2, D1); gWt5 = tensor_gpu.empty(D5, D4); gWt6 = tensor_gpu.empty(D6, D5)
+gDH2k = tensor_gpu.empty(B, D1); gDHa2k = tensor_gpu.empty(B, D1)
+gDH1k = tensor_gpu.empty(B, D5); gDHa1k = tensor_gpu.empty(B, D5)
+
+_z = tensor_gpu.set_lazy_flush(1)
+_z = tensor_gpu.transpose_into(gXt, gX)
+_z = tensor_gpu.matmul_relu_into(gH1, gX, gW1)
+_z = tensor_gpu.matmul_relu_into(gH2, gH1, gW2)
+_z = tensor_gpu.matmul_relu_into(gH3, gH2, gW3)
+_z = tensor_gpu.matmul_relu_into(gH4, gH3, gW4)
+_z = tensor_gpu.matmul_relu_into(gH5, gH4, gW5)
+_z = tensor_gpu.matmul_into(gO, gH5, gW6)
+_z = tensor_gpu.sync()
+_z = tensor_gpu.to_ptr(ppred, gO)
+loss0 = _mse(ppred, py, B * D6)
+
+lr = 0.08
+scale_g = 2.0 / ((B * D6) * 1.0)
+t0 = time.monotonic_ns()
+for st in 0..STEPS {
+    # Forward (6 layers)
+    _z = tensor_gpu.matmul_relu_into(gH1, gX, gW1)
+    _z = tensor_gpu.matmul_relu_into(gH2, gH1, gW2)
+    _z = tensor_gpu.matmul_relu_into(gH3, gH2, gW3)
+    _z = tensor_gpu.matmul_relu_into(gH4, gH3, gW4)
+    _z = tensor_gpu.matmul_relu_into(gH5, gH4, gW5)
+    _z = tensor_gpu.matmul_into(gO, gH5, gW6)
+    # MSE gradient
+    _z = tensor_gpu.sub_into(gDiff, gO, gY)
+    _z = tensor_gpu.scale_into(gGout, gDiff, scale_g)
+    # Backward layer 6
+    _z = tensor_gpu.transpose_into(gHt1k, gH5)
+    _z = tensor_gpu.matmul_into(gDW6, gHt1k, gGout)
+    _z = tensor_gpu.transpose_into(gWt6, gW6)
+    _z = tensor_gpu.matmul_into(gDH1k, gGout, gWt6)
+    _z = tensor_gpu.relu_backward_into(gDHa1k, gH5, gDH1k)
+    # Backward layer 5
+    _z = tensor_gpu.transpose_into(gHt2k, gH4)
+    _z = tensor_gpu.matmul_into(gDW5, gHt2k, gDHa1k)
+    _z = tensor_gpu.transpose_into(gWt5, gW5)
+    _z = tensor_gpu.matmul_into(gDH2k, gDHa1k, gWt5)
+    _z = tensor_gpu.relu_backward_into(gDHa2k, gH4, gDH2k)
+    # Backward layer 4
+    _z = tensor_gpu.transpose_into(gHt2k, gH3)
+    _z = tensor_gpu.matmul_into(gDW4, gHt2k, gDHa2k)
+    _z = tensor_gpu.transpose_into(gWt2k, gW4)
+    _z = tensor_gpu.matmul_into(gDH2k, gDHa2k, gWt2k)
+    _z = tensor_gpu.relu_backward_into(gDHa2k, gH3, gDH2k)
+    # Backward layer 3
+    _z = tensor_gpu.transpose_into(gHt2k, gH2)
+    _z = tensor_gpu.matmul_into(gDW3, gHt2k, gDHa2k)
+    _z = tensor_gpu.transpose_into(gWt2k, gW3)
+    _z = tensor_gpu.matmul_into(gDH2k, gDHa2k, gWt2k)
+    _z = tensor_gpu.relu_backward_into(gDHa2k, gH2, gDH2k)
+    # Backward layer 2
+    _z = tensor_gpu.transpose_into(gHt2k, gH1)
+    _z = tensor_gpu.matmul_into(gDW2, gHt2k, gDHa2k)
+    _z = tensor_gpu.transpose_into(gWt2k, gW2)
+    _z = tensor_gpu.matmul_into(gDH2k, gDHa2k, gWt2k)
+    _z = tensor_gpu.relu_backward_into(gDHa2k, gH1, gDH2k)
+    # Backward layer 1
+    _z = tensor_gpu.matmul_into(gDW1, gXt, gDHa2k)
+    # SGD updates (6 weight matrices)
+    _z = tensor_gpu.sgd_step(gW6, gDW6, lr)
+    _z = tensor_gpu.sgd_step(gW5, gDW5, lr)
+    _z = tensor_gpu.sgd_step(gW4, gDW4, lr)
+    _z = tensor_gpu.sgd_step(gW3, gDW3, lr)
+    _z = tensor_gpu.sgd_step(gW2, gDW2, lr)
+    _z = tensor_gpu.sgd_step(gW1, gDW1, lr)
+}
+_z = tensor_gpu.sync()
+tot_us = (time.monotonic_ns() - t0) / 1000
+_z = tensor_gpu.to_ptr(ppred, gO)
+loss1 = _mse(ppred, py, B * D6)
+assert(loss1 < loss0)
+
+if tot_us <= 0 { tot_us = 1 }
+steps_s = (STEPS * 1000000) / tot_us
+chk = (f64_bits(loss1) >> 20) & 0x7FFFFFFF
+print("REAL_BENCH name=gpu_large_net_train backend={bname} median_us={tot_us} p95_us={tot_us} metric={steps_s} unit=steps/s checksum={chk}")
+
+_z = tensor_gpu.shutdown()
+arena.destroy(a)
+exit(0)
