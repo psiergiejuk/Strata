@@ -554,10 +554,67 @@ fn emit_mem_ld_w(ew: i64) {
     adv()
     parse_expr()
     eat_req(5)
-    if ew == 1 { emit_hex("0FB600") } else { emit_hex("8B00") }
+    # Peephole: lea rax, [rA + rB*s] (4 B) + movzx/mov eax, [rax] -> movzx/mov eax, [rA + rB*s]
+    fused = 0
+    if g_code_len >= 4 {
+        r0 = code[g_code_len - 4]
+        if r0 >= 0x48 and r0 <= 0x4B and code[g_code_len - 3] == 0x8D and code[g_code_len - 2] == 0x04 {
+            sib = code[g_code_len - 1]
+            rx = r0 & 3
+            g_code_len -= 4
+            if rx != 0 { emit_u8(0x40 | rx) }
+            if ew == 1 { emit_u8(0x0F); emit_u8(0xB6); emit_u8(0x04); emit_u8(sib) }
+            else { emit_u8(0x8B); emit_u8(0x04); emit_u8(sib) }
+            fused = 1
+        }
+    }
+    if fused == 0 {
+        if ew == 1 { emit_hex("0FB600") } else { emit_hex("8B00") }
+    }
+    if ew == 1 { g_last_ld8_pos = g_code_len }
     g_push_pos = -1
     g_last_lreg_pos = -1
     g_last_sreg_pos = -1
+}
+
+# Peephole: `setCC al; movzx rax, al; cmp rax, 0; je/jne` -> `j!CC / jCC` (eliminuje 3 instr. / 11 B)
+fn try_peep_setcc_jcc(want_true: i64) -> i64 {
+    if g_code_len < 7 or g_last_setcc_pos != g_code_len { return -1 }
+    p = g_code_len - 7
+    cc = code[p + 1]
+    if code[p] == 0x0F and cc >= 0x90 and cc <= 0x9F and code[p + 2] == 0xC0 and code[p + 3] == 0x48 and code[p + 4] == 0x0F and code[p + 5] == 0xB6 and code[p + 6] == 0xC0 {
+        jcc = cc - 0x10
+        if want_true == 0 { jcc = jcc ^ 1 }
+        g_code_len = p
+        g_push_pos = -1
+        return emit_jcc(jcc)
+    }
+    return -1
+}
+
+# Peephole: `push rax; mov rax, prom_reg; add/sub rax, imm8` (+) -> `add rax, prom_reg; add/sub rax, imm8`
+fn try_peep_add_reg_imm8(p: i64, op: i64) -> i64 {
+    if op != 7 or g_code_len != p + 8 or code[p] != 0x50 { return 0 }
+    if code[p + 4] != 0x48 or code[p + 5] != 0x83 { return 0 }
+    b6 = code[p + 6]
+    if b6 != 0xC0 and b6 != 0xE8 { return 0 }
+    rg = 0
+    if code[p + 1] == 0x48 and code[p + 2] == 0x89 {
+        if code[p + 3] == 0xD8 { rg = 3 }
+        else if code[p + 3] == 0xF0 { rg = 6 }
+        else if code[p + 3] == 0xF8 { rg = 7 }
+    } else if code[p + 1] == 0x4C and code[p + 2] == 0x89 {
+        mr = code[p + 3]
+        if mr == 0xC0 { rg = 8 }
+        else if mr == 0xE0 or mr == 0xE8 or mr == 0xF0 or mr == 0xF8 { rg = 12 + ((mr - 0xE0) >> 3) }
+    }
+    if is_prom_reg(rg) == 0 { return 0 }
+    imm8 = code[p + 7]
+    g_code_len = p
+    emit_alu_rax_reg(7, rg)
+    emit_u8(0x48); emit_u8(0x83); emit_u8(b6); emit_u8(imm8)
+    g_push_pos = -1
+    return 1
 }
 
 fn emit_mem_st_w(ew: i64) {

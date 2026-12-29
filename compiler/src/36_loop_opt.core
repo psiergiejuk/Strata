@@ -712,6 +712,8 @@ fn parse_cond_clause_jcc(want_true: i64) -> i64 {
     cpos = scan_simple_cmp(g_tok_i)
     if cpos < 0 {
         parse_cmp()
+        pj = try_peep_setcc_jcc(want_true)
+        if pj >= 0 { return pj }
         emit_hex("4883F800")
         if want_true == 1 { return emit_jcc(0x85) }
         return emit_jcc(0x84)
@@ -966,9 +968,7 @@ fn loop_reg_enter(start_tok: i64) -> i64 {
     # Znajdź zamykające '}' i sprawdź bezpieczeństwo (`return` dozwolone gdy brak aktywnych for/defer/scope/TCO)
     end_tok = k + 1
     d = 1
-    has_call = 0
-    has_ret = 0
-    has_sdi_bad = 0
+    has_call = 0; has_ret = 0; has_sdi_bad = 0; has_nested = 0
     if g_cov_mode == 1 { has_sdi_bad = 1 }
     loop end_tok < g_tok_cnt and d > 0 {
         tk = tok.kind[end_tok]
@@ -984,7 +984,9 @@ fn loop_reg_enter(start_tok: i64) -> i64 {
             }
             if tok_is(ts, tl, "return") == 1 {
                 has_ret = 1
-            } else if tok_is(ts, tl, "core1") == 1 or tok_is(ts, tl, "fn") == 1 or tok_is(ts, tl, "block") == 1 or tok_is(ts, tl, "defer") == 1 or tok_is(ts, tl, "with") == 1 or tok_is(ts, tl, "scope") == 1 or tok_is(ts, tl, "loop") == 1 or tok_is(ts, tl, "for") == 1 {
+            } else if tok_is(ts, tl, "loop") == 1 {
+                has_nested = 1; has_sdi_bad = 1
+            } else if tok_is(ts, tl, "core1") == 1 or tok_is(ts, tl, "fn") == 1 or tok_is(ts, tl, "block") == 1 or tok_is(ts, tl, "defer") == 1 or tok_is(ts, tl, "with") == 1 or tok_is(ts, tl, "scope") == 1 or tok_is(ts, tl, "for") == 1 {
                 return 0
             } else if tok_is(ts, tl, "match") == 1 or tok_is(ts, tl, "buf") == 1 or tok_is(ts, tl, "table") == 1 or tok_is(ts, tl, "var") == 1 or tok_is(ts, tl, "print") == 1 or tok_is(ts, tl, "fmt") == 1 or tok_is(ts, tl, "os") == 1 or find_slicevar_slot(ts, tl) >= 0 {
                 has_sdi_bad = 1
@@ -996,14 +998,14 @@ fn loop_reg_enter(start_tok: i64) -> i64 {
     allow_sdi = 0
     if has_call == 0 and has_sdi_bad == 0 { allow_sdi = 1 }
     if has_ret == 1 {
-        if g_in_fn == 0 or g_for_reg_dep > 0 or g_tco_active != 0 or g_defer_cnt > g_defer_base or g_scope_cnt > g_scope_base {
+        if has_nested == 1 or g_in_fn == 0 or g_for_reg_dep > 0 or g_tco_active != 0 or g_defer_cnt > g_defer_base or g_scope_cnt > g_scope_base {
             return 0
         }
     }
 
     # W liściowej pętli wewnątrz funkcji pre-rejestrujemy proste lokalne i64 przypisywane na głębokości 1
     pre_nloc = nloc
-    if has_call == 0 and g_in_fn == 1 {
+    if has_call == 0 and has_nested == 0 and g_in_fn == 1 {
         p_i = k + 1
         bd = 1
         loop p_i < end_tok and bd > 0 and nloc < 245 {
@@ -1154,7 +1156,7 @@ fn loop_reg_enter(start_tok: i64) -> i64 {
         }
         promoted += 1
     }
-    if has_call == 0 {
+    if has_call == 0 and has_nested == 0 {
         promoted += _loop_glicm_enter(start_tok, end_tok, allow_sdi, use_frame_save)
     }
     if use_frame_save == 0 and (g_lreg_pcnt & 1) == 1 { emit_hex("4883EC08") }
@@ -1302,6 +1304,7 @@ fn try_peep_binop(op: i64) -> i64 {
                 }
             }
         } else if op == 24 and is_i32 == 1 {
+            if iv == 255 and p > 0 and g_last_ld8_pos == p { g_code_len = p; g_push_pos = -1; return 1 }
             g_code_len = p
             if is_i8 == 1 { emit_hex("4883E0"); emit_u8(iv & 255) } else { emit_hex("4825"); emit_u32(iv) }
             g_push_pos = -1; return 1
@@ -1351,6 +1354,7 @@ fn try_peep_binop(op: i64) -> i64 {
         return 0
     }
 
+    if op == 7 and try_peep_add_reg_imm8(p, op) == 1 { return 1 }
     # 3) RHS = mov rax, [rbp + disp32] (7 B)
     if g_code_len == p + 8 and code[p + 1] == 0x48 and code[p + 2] == 0x8B and code[p + 3] == 0x85 {
         if op == 7 or op == 8 or op == 9 or op == 24 or op == 25 or op == 26 {
