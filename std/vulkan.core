@@ -24,7 +24,7 @@ buf _vk_fn[256]
 #   240=batch_active, 248=batch_count
 buf _vk_st[256]
 # Descriptor set ring (64 x 8 = 512 bytes: slot 0 = scratch, slots 1..63 = buf/batch ops)
-buf _vk_dsets[512]
+buf _vk_dsets[4096]
 # User GPU-resident buffer table (64 slots x 32 bytes = 2048 bytes):
 #   handle h in 1..64 -> slot (h-1)*32: +0=buf, +8=mem, +16=size, +24=mapped_ptr (0 if DEVICE_LOCAL VRAM)
 buf _vk_bufs[2048]
@@ -59,7 +59,7 @@ fn _op() -> i64 { s = _vk_out[0..32]; return sys.slice_ptr(s) }
 fn _np() -> i64 { s = _vk_name[0..264]; return sys.slice_ptr(s) }
 fn _pp() -> i64 { s = _vk_pipes[0..88]; return sys.slice_ptr(s) }
 fn _mp() -> i64 { s = _vk_smods[0..88]; return sys.slice_ptr(s) }
-fn _dsp() -> i64 { s = _vk_dsets[0..512]; return sys.slice_ptr(s) }
+fn _dsp() -> i64 { s = _vk_dsets[0..4096]; return sys.slice_ptr(s) }
 fn _bp() -> i64 { s = _vk_bufs[0..2048]; return sys.slice_ptr(s) }
 fn _bmp() -> i64 { s = _vk_bmeta[0..1024]; return sys.slice_ptr(s) }
 fn _psp() -> i64 { s = _vk_pstat[0..80]; return sys.slice_ptr(s) }
@@ -569,12 +569,12 @@ fn init() -> i64 {
     if (_call4(_FN_CPL, dev, tp, 0, op) & 0xFFFFFFFF) != 0 { return _init_fail() }
     _z = _st(_sp(), 96, _ld(op, 0))
 
-    # DescriptorPool (64 sets, 192 storage buffers) + 64 DescriptorSets
+    # DescriptorPool (512 sets, 1536 storage buffers) + 512 DescriptorSets
     _zero_bytes(tp, 80)
-    _z = _wr_u32(tp + 48, 0, 7)   # STORAGE_BUFFER
-    _z = _wr_u32(tp + 48, 1, 192) # 64 * 3 descriptors
+    _z = _wr_u32(tp + 48, 0, 7)    # STORAGE_BUFFER
+    _z = _wr_u32(tp + 48, 1, 1536) # 512 * 3 descriptors
     _z = _wr_u32(tp, 0, 33)
-    _z = _wr_u32(tp, 5, 64)       # maxSets = 64
+    _z = _wr_u32(tp, 5, 512)       # maxSets = 512
     _z = _wr_u32(tp, 6, 1)        # poolSizeCount = 1
     _z = _st(tp, 32, tp + 48)
     if (_call4(_FN_CDP, dev, tp, 0, op) & 0xFFFFFFFF) != 0 { return _init_fail() }
@@ -588,7 +588,7 @@ fn init() -> i64 {
     _z = _wr_u32(tp, 6, 1)
     _z = _st(tp, 32, tp + 48)
     dsp = _dsp()
-    for di in 0..64 {
+    for di in 0..512 {
         if (_call3(_FN_ADS, dev, tp, op) & 0xFFFFFFFF) != 0 { return _init_fail() }
         _z = _st(dsp, di * 8, _ld(op, 0))
     }
@@ -1356,7 +1356,7 @@ fn _dispatch_buf(pipe_slot: i64, bA: i64, bB: i64, bC: i64, pc_ptr: i64, pc_sz: 
     }
     if ba != 0 {
         cnt = _ld(sp, 248)
-        if cnt >= 63 {
+        if cnt >= 511 {
             if batch_submit() != 0 or batch_begin() != 0 { return -1 }
             _z = _st(sp, 240, ba); cnt = 0
         }
@@ -1420,7 +1420,7 @@ fn matmul_buf_ep_v(hA: i64, hB: i64, hC: i64, m: i64, n: i64, k: i64, ep: i64, v
     tp = _tp()
     _z = _wr_u32(tp + 600, 0, m); _z = _wr_u32(tp + 600, 1, n)
     _z = _wr_u32(tp + 600, 2, k); _z = _wr_u32(tp + 600, 3, ep)
-    if variant == 1 or (variant == 0 and m <= 16 and n >= 64) { return _dispatch_buf(9, bA, bB, bC, tp + 600, 16, (n + 63) / 64, (m + 7) / 8) }
+    if variant == 1 or (variant == 0 and (m <= 16 or (m * n <= 32768 and n <= 256))) { return _dispatch_buf(9, bA, bB, bC, tp + 600, 16, (n + 63) / 64, (m + 7) / 8) }
     return _dispatch_buf(7, bA, bB, bC, tp + 600, 16, (n + 63) / 64, (m + 63) / 64)
 }
 
