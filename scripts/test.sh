@@ -3638,14 +3638,14 @@ printf '%s\n' "$CASC_OUT" | grep -q 'E2047'
 # (f) linux-arm64: `i64(<f64>)` ma to samo sprawdzenie zakresu co x86-64 (bylo ciche saturowanie
 #     `fcvtzs` do INT64_MIN/MAX). Brak qemu-aarch64 w sandboxie, wiec bramka sprawdza EMITOWANE
 #     instrukcje: movz x2,#0x43E0,lsl#48 (bity +2^63), movz x2,#0xC3E0,lsl#48 (-2^63), komunikat
-#     PANIC w .rodata oraz write(64)/exit(93) z kodem 101.
+#     PANIC w .rodata oraz write(64)/exit_group(94) z kodem 101.
 printf 'fn f(a: f64) -> f64 {\n    return a\n}\nprint(i64(f(2.5)))\nexit(0)\n' > "$TMP/arm64_conv.core"
 $CLEAN_ENV "$STRATAC" --arm64 "$TMP/arm64_conv.core" "$TMP/arm64_conv.elf" 2>/dev/null
 ARM64_HEX="$(od -An -tx1 "$TMP/arm64_conv.elf" | tr -d ' \n')"
 printf '%s' "$ARM64_HEX" | grep -q '027ce8d2'   || { echo "FAIL: arm64 bez movz +2^63" >&2; exit 1; }
 printf '%s' "$ARM64_HEX" | grep -q '027cf8d2'   || { echo "FAIL: arm64 bez movz -2^63" >&2; exit 1; }
 printf '%s' "$ARM64_HEX" | grep -q '0000789e'   || { echo "FAIL: arm64 bez fcvtzs" >&2; exit 1; }
-printf '%s' "$ARM64_HEX" | grep -q 'a80b80d2'   || { echo "FAIL: arm64 bez exit(93)" >&2; exit 1; }
+printf '%s' "$ARM64_HEX" | grep -q 'c80b80d2'   || { echo "FAIL: arm64 bez exit_group(94)" >&2; exit 1; }
 printf '%s' "$ARM64_HEX" | grep -q 'a00c80d2'   || { echo "FAIL: arm64 bez kodu 101" >&2; exit 1; }
 printf '%s' "$ARM64_HEX" | grep -q "$(printf 'PANIC: f64 value does not fit in i64' | od -An -tx1 | tr -d ' \n')" || { echo "FAIL: arm64 bez komunikatu PANIC w .rodata" >&2; exit 1; }
 # naglowek EM_AARCH64 nietkniety
