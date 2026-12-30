@@ -93,7 +93,7 @@ To keep `build/stratac` within its **G7 `616 KB` budget** (`588 406 B` = `575 KB
 ./strata run examples/c67/core7_auto_arc.core                 # auto-lowers, compiles, runs
 ./strata build examples/c67/core6_classes.core -o /tmp/c6     # emits standalone static ELF64
 make c67                                                      # build build/strata-c67
-make test-c67                                                 # run tests/test_c67.sh (11/11)
+make test-c67                                                 # run tests/test_c67.sh (11/11) — Windows: tests\test_c67.bat
 ./build/strata-c67 app.core --target=core6 -o app.c6.core     # Pass 1 only: Core 7 -> Core 6
 ./build/strata-c67 app.core -o app.c5.core                    # Pass 1+2:    Core 7 -> Core 6 -> Core 5
 ./build/strata-c67 app.core --check --json                    # validate contracts + JSON protocol

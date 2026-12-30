@@ -116,8 +116,13 @@ Four complementary mechanisms — **no new file extensions** (`.core` everywhere
 Run the full zero-Python verification suite:
 
 ```bash
+# Linux
 make core-level
 ./tests/test_core_levels.sh
+```
+```bat
+:: Windows
+tests\test_core_levels.bat
 ```
 
 Verified results on `main` (`fbdc4cb`):

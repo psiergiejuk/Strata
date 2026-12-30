@@ -4,7 +4,7 @@
 # Usage: ./stratac <input.core> <output_bin>
 
 buf src[1048576]
-buf code[1048576]
+buf code[3145728]
 buf rodata[1048576]
 buf rwdata[16384]
 buf elf[262144]
@@ -127,9 +127,9 @@ var g_a64_fn_cnt, g_a64_call_cnt, g_a64_pi64_off, g_a64_in_fn, g_a64_loop_dep, g
 var g_dl_mod_idx, g_dl_line, g_dl_col, g_dl_line_start, g_diag_first_line, g_diag_first_col: i64
 var g_diag_msg_len, g_diag_hint_len, g_diag_code_len, g_diag_file_len, g_diag_snip_len, g_diag_open_line: i64
 var g_ntype_cnt, g_fn_pt_cnt, g_fn_psl_cnt, g_fn_psid_cnt, g_expr_nt_p1, g_expr_is_slice, g_fn_ret_nt_p1, g_expr_from_scope: i64
-var g_cur_fid_p1, g_fn_sc_cnt, g_next_no_recurse, g_emit_seccomp, g_stack_budget, g_has_dyn_sc: i64
+var g_cur_fid_p1, g_fn_sc_cnt, g_next_no_recurse, g_next_eff_req, g_emit_seccomp, g_stack_budget, g_has_dyn_sc: i64
 # Runtime guard stosu (SIGSEGV -> PANIC + exit 102) i sloty RW na limit/getrlimit.
-var g_stack_guard, g_sp_lim_slot, g_rlim_slot: i64
+var g_stack_guard: i64
 # Tożsamość `buf` (0 = poza ciałem funkcji). Osobne od `g_cur_fid_p1`, bo ciała testów
 # są wkompilowywane w `main` i muszą mieć własny zakres, inaczej ich buf-y się kłócą.
 var g_buf_scope, g_test_seq, g_rw_cnt, g_rw_call_cnt: i64
@@ -310,18 +310,18 @@ table afns[64] {
     body_tok: i64
     code_off: i64
 }
-table a64_calls[1024] {
+table a64_calls[32768] {
     patch_off: i64
     fn_idx: i64
 }
-table a64_ret[64] {
+table a64_ret[256] {
     pos: i64
 }
-table a64_brk[64] {
+table a64_brk[256] {
     pos: i64
     dep: i64
 }
-table a64_cnt[64] {
+table a64_cnt[256] {
     pos: i64
     dep: i64
 }
@@ -362,7 +362,7 @@ table vars[4096] {
 }
 
 # RIP-relative .rodata / .rwdata relocations (is_rw: 0=rodata, 1=rwdata)
-table relocs[65536] {
+table relocs[131072] {
     code_off: i64
     ro_off: i64
     is_rw: i64
@@ -431,6 +431,8 @@ table fns[4096] {
     ret_nt_p1: i64
     frame_bytes: i64
     no_recurse: i64
+    eff_req: i64
+    eff_used: i64
     max_stack: i64
     n_lparams: i64
     rate: i64
@@ -491,7 +493,7 @@ table fn_ht[8192] { head_p1: i64 }
 table fn_chn[4096] { next_p1: i64 }
 table gv_ht[4096] { head_p1: i64 }
 table gv_chn[2048] { next_p1: i64 }
-var g_fn_ht_cnt, g_gv_ht_cnt: i64
+var g_fn_ht_cnt, g_gv_ht_cnt, g_cj_or_top: i64
 
 table breaks[4096] {
     depth: i64

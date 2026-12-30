@@ -27,7 +27,7 @@ Before adding any new feature to STRATA, ask:
 ### v0.5 (Completed)
 - [x] Unconditional W^X ELF64 (zero `RWX` code paths)
 - [x] Stage 2 self-hosted `stratac` (`compiler/src/*.core` — W^X, `for`, `not`, `struct`, `defer`, `test`/`mock`, `import`, `match`, `[]u8` slices, `-g` bounds checks, AVX2 SIMD, `print("x={x}")`, `--xray`, bit-for-bit fixed point)
-- [~] Effect contracts `@no_alloc`, `@no_io`, `@no_syscall`, `@pure`: **annotations accepted, enforcement not implemented** (`0.9.0`; only `@no_recurse` is actually verified — see [LANGUAGE_REFERENCE.md §8](LANGUAGE_REFERENCE.md#8-contracts-attributes--low-level-descent))
+- [x] Effect contracts `@no_alloc`, `@no_io`, `@no_syscall`, `@pure` + `@no_recurse`: **enforced statically** (`E2011`, transitive over direct `call_relocs` in `compiler/src/75_analysis.core`; indirect `fn(...)` calls remain opaque like `@no_recurse`)
 - [x] Zero-cost error model: `enum`, `Result<T, E>` in `(rax, rdx)`, `?`, `must_use`, `xray` Error Flow, `-g` Error Return Trace
 - [x] Data-Oriented SoA: `table.min()`, `table.max()`, zero-alloc `table.filter(...).sum(...)` fusion
 - [x] Agent-Ready Kit: `AGENTS.md`, `skills/strata/SKILL.md`, `strata features`, `strata check --json`

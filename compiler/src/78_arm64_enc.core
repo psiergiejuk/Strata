@@ -33,8 +33,8 @@ fn a64_emit_imm64(rd: i64, val: i64) {
 # Fixed 2-instruction PC-relative ADRP+ADD sequence (PIC/ASLR-safe, zero DT_TEXTREL).
 # kind: 0 = .rodata, 1 = .rwdata/.bss
 fn a64_emit_addr_reloc(rd: i64, sym_off: i64, kind: i64) {
-    if g_reloc_cnt >= 65536 {
-        a64_fail(g_tok_i, "too many arm64 relocations (>65536)")
+    if g_reloc_cnt >= 131072 {
+        a64_fail(g_tok_i, "too many arm64 relocations (>131072)")
     }
     relocs.code_off[g_reloc_cnt] = g_code_len
     relocs.ro_off[g_reloc_cnt] = sym_off
@@ -250,10 +250,10 @@ fn a64_patch_b26(pos: i64, target: i64) {
 
 fn a64_emit_bl_placeholder(fn_idx: i64) -> i64 {
     p = g_code_len
-    if g_a64_call_cnt >= 1024 {
-        a64_fail(g_tok_i, "too many call sites (>1024)")
+    if g_a64_call_cnt >= 32768 {
+        a64_fail(g_tok_i, "too many call sites (>32768)")
     }
-    lim_need("a64_calls", g_a64_call_cnt, 1024)
+    lim_need("a64_calls", g_a64_call_cnt, 32768)
     a64_calls.patch_off[g_a64_call_cnt] = p
     a64_calls.fn_idx[g_a64_call_cnt] = fn_idx
     g_a64_call_cnt += 1
@@ -349,6 +349,42 @@ fn a64_emit_print_i64_helper() {
     a64_emit_svc0()
     emit_u32(0x910083FF)           # add sp, sp, #32
     a64_emit_ret()
+}
+
+# Built-in print_i64_raw(x0) helper (no trailing newline, for print("{x}") interpolation)
+fn a64_emit_print_i64_raw_helper() -> i64 {
+    off = g_code_len
+    emit_u32(0xD10083FF)           # sub sp, sp, #32
+    emit_u32(0x910083E1)           # add x1, sp, #32
+    a64_emit_movz(6, 0, 0)         # neg flag
+    a64_emit_mov(2, 0)
+    a64_emit_cmp(0, 31)
+    emit_u32(0x5400006A)           # b.ge +3
+    a64_emit_sub(2, 31, 0)
+    a64_emit_movz(6, 1, 0)
+    a64_emit_movz(3, 10, 0)
+    l_off = g_code_len
+    a64_emit_udiv(4, 2, 3)
+    a64_emit_msub(5, 4, 3, 2)
+    emit_u32(0x9100C0A5)           # add x5, x5, #48
+    emit_u32(0xD1000421)           # sub x1, x1, #1
+    emit_u32(0x39000025)           # strb w5, [x1]
+    a64_emit_mov(2, 4)
+    p_nz = a64_emit_cbnz_placeholder(2)
+    a64_patch_cb19(p_nz, l_off)
+    p_pos = a64_emit_cbz_placeholder(6)
+    emit_u32(0xD1000421)
+    a64_emit_movz(5, 45, 0)        # '-'
+    emit_u32(0x39000025)
+    a64_patch_cb19(p_pos, g_code_len)
+    emit_u32(0x910083E2)           # add x2, sp, #32
+    a64_emit_sub(2, 2, 1)
+    a64_emit_movz(0, 1, 0)
+    a64_emit_movz(8, 64, 0)        # SYS_write
+    a64_emit_svc0()
+    emit_u32(0x910083FF)           # add sp, sp, #32
+    a64_emit_ret()
+    return off
 }
 
 # Built-in print_slice(x0=ptr, x1=len) -> stdout

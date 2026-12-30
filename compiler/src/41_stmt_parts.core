@@ -37,6 +37,7 @@ fn parse_attr_stmt(idx: i64) -> i64 {
     if tok_is(an_s, an_l, "no_recurse") == 1 {
         g_next_no_recurse = 1
     }
+    eff_parse_attr(an_s, an_l)
     if an_l == 6 and src[an_s] == 116 and src[an_s + 1] == 97 and src[an_s + 2] == 114 and src[an_s + 3] == 103 and src[an_s + 4] == 101 and src[an_s + 5] == 116 {
         if tok.kind[idx + 2] == 4 and tok.kind[idx + 3] == 1 {
             ts = tok.start[idx + 3]
@@ -736,6 +737,7 @@ fn parse_buf_store_stmt(idx: i64, s: i64, l: i64) -> i64 {
             loop peek_kind() != 11 and peek_kind() != 12 and peek_kind() != 14 { adv() }
             return 1
         }
+        if bufs.fn_id[bid] == 0 { eff_mark_cur(8) }
         emit_buf_store_stmt(bid, idx)
         return 1
     }
@@ -794,6 +796,7 @@ fn parse_tbl_store_stmt(idx: i64, s: i64, l: i64) -> i64 {
                 } else if tok.kind[idx + 3] == 6 or (tok.kind[idx + 3] >= 32 and tok.kind[idx + 3] <= 34) {
                     grw_ms = find_gvar_rw_mod(mid_s, tok.start[idx + 2], tok.length[idx + 2])
                     if grw_ms >= 0 {
+                        eff_mark_cur(8)
                         op_ms = tok.kind[idx + 3]
                         g_tok_i = idx + 4
                         if op_ms == 6 {
@@ -846,6 +849,7 @@ fn parse_tbl_store_stmt(idx: i64, s: i64, l: i64) -> i64 {
             emit_hu32("488985", disp)
             return 1
         }
+        eff_mark_cur(8)
         check_static_oob_tbl(tid, cidx + 2)
         emit_tbl_col_store_stmt(tid, cidx, idx)
         return 1
@@ -888,6 +892,7 @@ fn parse_compound_stmt(idx: i64, s: i64, l: i64) -> i64 {
         op = tok.kind[idx + 1]
         if find_var_slot(s, l) < 0 and find_gvar_rw(s, l) >= 0 {
             grw_c = find_gvar_rw(s, l)
+            eff_mark_cur(8)
             g_tok_i = idx + 2
             emit_hex("488D05")
             add_rw_reloc(grw_c)
@@ -1372,6 +1377,7 @@ fn assign_call_slice_rhs(idx: i64, s: i64, l: i64, rhs_idx: i64) -> i64 {
 
 fn assign_gvar_rhs(idx: i64, s: i64, l: i64) -> i64 {
     if find_var_slot(s, l) < 0 and find_gvar_rw(s, l) >= 0 {
+        eff_mark_cur(8)
         gi_a = find_gvar_idx(s, l)
         g_tok_i = idx + 2
         parse_value()

@@ -38,6 +38,8 @@ nobody can act on.
 | `E2006` | malformed `import` (module identifier expected) |
 | `E2008` | `scope` nesting deeper than 32 levels |
 | `E2009` | module-level `var` initialized with something that is not one integer/f64/hex literal, a `-literal`, or a `const` name |
+| `E2010` | duplicate module-level `var`/`buf` name across modules (module-level `var` and `buf` share one namespace; rename one to avoid silent corruption) |
+| `E2011` | effect contract violation: `@no_alloc`, `@no_io`, `@no_syscall`, or `@pure` function directly or transitively performs a forbidden effect (OS allocation, I/O, syscall, or global write) |
 | `E2030` | an `i64` parameter (or field) given an `f64` value — `f64 → i64` is never implicit |
 | `E2031` | an `f64` parameter (or field) given an `i64` value — `i64 → f64` is never implicit |
 | `E2032` | a `fn` that declares a return type has no `return` |

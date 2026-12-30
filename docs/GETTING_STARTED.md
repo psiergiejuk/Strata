@@ -8,8 +8,8 @@ This guide takes you from cloning the repository to running, testing, debugging,
 
 | Requirement | Notes |
 | --- | --- |
-| **OS / CPU** | Linux `x86_64` (primary host for compiling & running the native toolchain) |
-| **Build tools** | POSIX `sh`, `make`, standard coreutils (`cmp`, `mv`, `od`, `sha256sum`) |
+| **OS / CPU** | Linux `x86_64` (primary host) or Windows `x86_64` (native PE32+ toolchain via `bin\win\*.exe` + `.bat` scripts) |
+| **Build tools** | Linux: POSIX `sh`, `make`, coreutils (`cmp`, `mv`, `od`, `sha256sum`); Windows: standard `cmd.exe` (`scripts\bootstrap.bat`) |
 | **Verification (optional)** | `readelf` (binutils) for `scripts/check_golden.sh` G2 W^X / zero-`libc` checks |
 | **GPU compute (optional)** | `libvulkan.so.1` + Vulkan ICD when using opt-in `--vulkan` |
 | **GUI runtime (optional)** | Wayland compositor (`wl_shm`) on Linux, or Windows for Win32 GUIs; headless `gui_test` works everywhere without a display |
@@ -62,6 +62,26 @@ Check what your toolchain supports in machine-readable form:
 ```bash
 ./strata --version
 ./strata features
+```
+
+### Windows `x86_64` (`cmd.exe`)
+
+Native Windows PE32+ seed binaries are checked into `bin\win\` (`stratac.exe`, `strata-c67.exe`, `strata-core-level.exe`, `strata-doc.exe`, `strata-pack.exe`), paired with `.bat` scripts matching the Linux workflow (zero Python, zero MinGW/LLVM):
+
+```bat
+git clone https://github.com/psiergiejuk/Strata.git
+cd Strata
+
+:: Self-hosted fixed-point bootstrap into build\win\*.exe
+scripts\bootstrap.bat
+
+:: Run, build, or test natively on Windows
+strata.bat run examples\hello.core
+strata.bat build examples\hello.core -o hello.exe
+scripts\test.bat
+
+:: Optional: install binaries + strata.bat to %LOCALAPPDATA%\Strata\bin
+install.bat
 ```
 
 ---

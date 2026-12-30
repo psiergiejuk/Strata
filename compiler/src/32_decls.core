@@ -92,6 +92,12 @@ fn parse_var_decl() {
         ns = tok.start[nidx]
         nl = tok.length[nidx]
         g_tok_i = nidx + 1
+        # BUG #8: module-level `var` and `buf` share one namespace — a second declaration
+        # of the same name across modules silently corrupts storage (`g_buf_scope == 0`
+        # excludes both functions and `test` blocks).
+        if g_buf_scope == 0 and (find_gvar_idx(ns, nl) >= 0 or find_buf_idx(ns, nl) >= 0) {
+            diag_err(nidx, "E2010", "duplicate module-level data name: `var`/`buf` share one namespace across modules (writes to one silently corrupt the other) — rename one of them")
+        }
         ro_off = alloc_rw_slot8()
         lim_need("gvars", g_gvar_cnt, 2048)
         gid = g_gvar_cnt

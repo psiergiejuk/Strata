@@ -906,7 +906,7 @@ fn parse_cond_jfalse_push() {
         }
         return
     }
-    or_n = 0
+    or_base = g_cj_or_top
     loop 1 == 1 {
         p_try = g_tok_i
         pd = 0
@@ -921,15 +921,17 @@ fn parse_cond_jfalse_push() {
             p_try += 1
         }
         if has_more == 1 {
-            cj_or.pos[or_n] = parse_cond_clause_jcc(1)
-            or_n += 1
+            pj = parse_cond_clause_jcc(1)
+            lim_need("cj_or", g_cj_or_top, 64)
+            cj_or.pos[g_cj_or_top] = pj; g_cj_or_top += 1
             adv()
             continue
         }
         cj_push(parse_cond_clause_jcc(0))
         break
     }
-    for oi in 0..or_n { patch_rel32(cj_or.pos[oi], g_code_len) }
+    for oi in or_base..g_cj_or_top { patch_rel32(cj_or.pos[oi], g_code_len) }
+    g_cj_or_top = or_base
     g_push_pos = -1
 }
 
@@ -955,12 +957,20 @@ fn loop_reg_enter(start_tok: i64) -> i64 {
     nloc = g_var_cnt - g_var_base
     if nloc < 0 { nloc = 0 }
     if nloc > 255 { nloc = 255 }
-    # Znajdź '{' otwierające ciało pętli (wykryj też wywołania w warunku pętli!)
-    k = start_tok; pd = 0; has_call = 0
+    # Znajdź '{' otwierające ciało pętli (wykryj też wywołania i SDI-hazards w warunku pętli!)
+    k = start_tok; pd = 0; has_call = 0; has_sdi_bad = 0
     loop k < g_tok_cnt {
         tk = tok.kind[k]
-        if tk == 12 { return 0 }
-        if tk == 1 and k + 1 < g_tok_cnt and tok.kind[k + 1] == 4 and _is_guaranteed_inline_call(k) == 0 { has_call = 1 }
+        if tk == 12 or tk == 37 { return 0 }
+        if tk == 3 or tk == 40 { has_sdi_bad = 1 }
+        if tk == 1 {
+            cs0 = tok.start[k]; cl0 = tok.length[k]
+            if k + 1 < g_tok_cnt and tok.kind[k + 1] == 4 {
+                if _is_guaranteed_inline_call(k) == 0 { has_call = 1 }
+            } else if tok_is(cs0, cl0, "match") == 1 or tok_is(cs0, cl0, "buf") == 1 or tok_is(cs0, cl0, "table") == 1 or tok_is(cs0, cl0, "print") == 1 or tok_is(cs0, cl0, "fmt") == 1 or tok_is(cs0, cl0, "os") == 1 or find_slicevar_slot(cs0, cl0) >= 0 {
+                has_sdi_bad = 1
+            }
+        }
         if tk == 4 or tk == 30 { pd += 1 }
         else if tk == 5 or tk == 31 { pd -= 1 }
         else if tk == 13 and pd == 0 { break }
@@ -968,7 +978,7 @@ fn loop_reg_enter(start_tok: i64) -> i64 {
     }
     if k >= g_tok_cnt or tok.kind[k] != 13 { return 0 }
     # Znajdź zamykające '}' i sprawdź bezpieczeństwo (`return` dozwolone gdy brak aktywnych for/defer/scope/TCO)
-    end_tok = k + 1; d = 1; has_ret = 0; has_sdi_bad = 0; has_nested = 0
+    end_tok = k + 1; d = 1; has_ret = 0; has_nested = 0
     if g_cov_mode == 1 { has_sdi_bad = 1 }
     loop end_tok < g_tok_cnt and d > 0 {
         tk = tok.kind[end_tok]

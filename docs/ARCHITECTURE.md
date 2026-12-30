@@ -94,30 +94,30 @@ test "threshold and SIMD count" {
 
 | File | Lines | Responsibility |
 | --- | ---: | --- |
-| `00_state.core` | 668 | Global buffers (`src` 1M, `code` 1M, `rodata` 128K, `rwdata` 16K, `elf` 2M, `g_icon_buf` 512K), symbol/AST tables |
+| `00_state.core` | 670 | Global buffers (`src` 1M, `code` 1M, `rodata` 128K, `rwdata` 16K, `elf` 2M, `g_icon_buf` 512K), symbol/AST tables |
 | `05_limits.core` | 33 | Hard internal limits (`fns`, `tok`, …) with a check before every write — overflow used to corrupt neighbouring tables silently (`v0.9.14`) |
 | `10_emit_helpers.core` | 1,306 | x86-64 byte/reloc/jump/ELF emission helpers, dual-entry register calls, Granlund-Montgomery `/const` & `%const` magic div/mod, zero-`push/pop` `__mem_st64` LEA fusion, Windows `GetCommandLineA` argv / `WriteFile` / `ExitProcess` & file I/O stubs, `E9003` rejection of syscall builtins without a PE32+ lowering |
 | `20_lexer.core` | 591 | Tokenizer (comments, hex/char/0-ULP `f64`/strings, operators) |
 | `26_ext_imports.core` | 201 | Dynamic PE32+ `extern "<DLL>" fn` parser, import table layout, and Win64 ABI call lowering |
 | `30_symbols_expr.core` | 3,458 | Symbol tables, expression codegen, `Result`/`Option`, slices, `fmt`, Core 8 tag/`@rate` bookkeeping |
 | `31_diag.core` | 1,125 | Structured diagnostics (`E1001`, `E2001`–`E2006`, `E2008`, `E2009`, `E2030`–`E2036` type/literal/return traps, `E2048` constant index, `E2049` container operation on a scalar), Levenshtein hints, W1002 typo warning, JSON escaper & snippets |
-| `32_decls.core` | 1,474 | Global declarations `var`/`enum`/`struct`/`type`, static `table` initializers, constant-expression evaluation (`E8024`, `E8032`–`E8034`) |
+| `32_decls.core` | 1,480 | Global declarations `var`/`enum`/`struct`/`type`, static `table` initializers, constant-expression evaluation (`E2010`, `E8024`, `E8032`–`E8034`) |
 | `34_rodata_write.core` | 245 | `.rodata` write diagnostic (`E8030`): a literal/`const [..]`/`buf` passed to a writing `[]u8` parameter is rejected at the call site |
 | `35_simd_kernels.core` | 1,532 | 3-tier SIMD microkernels (AVX-512 / AVX2+FMA / SSE2 byte-scan / scalar) |
 | `36_fnptr.core` | 406 | Function pointers (`v0.9.107`, issue #8 step 2): parsing `fn(...) -> T`, `lea rax,[rip+disp32]` with `fnaddr_relocs` patched together with `call_relocs`, indirect call, null-pointer panic, `E2053` arity/shape checks |
-| `36_loop_opt.core` | 1,547 | Intra-function loop & addressing optimizations (`.bss` column folding, SIB addressing, `cmp`+`jcc` fusion, hot locals in `r12..r15`) |
+| `36_loop_opt.core` | 1,557 | Intra-function loop & addressing optimizations (`.bss` column folding, SIB addressing, `cmp`+`jcc` fusion, re-entrant `cj_or` stack, hot locals in `r12..r15`) |
 | `37_inline_tco.core` | 1,548 | Leaf/block inlining, direct TCO, 3-op/scaled-LEA peephole, AVX2 loop auto-vectorizer, and safe global-`var` LICM |
 | `39_parse_guards.core` | 80 | First-contact parse guards: `E1006` (unknown annotation is rejected instead of swallowed) and `E2035` (`fn main` declared but never called is now an error, was `W1001`) |
-| `40_stmt_fn.core` | 3,820 | Statements, control flow, `match`, `scope`/`defer`, `fn`/UFCS, tests, contracts — the dispatch only, the per-kind parsers live in `41_stmt_parts.core` |
-| `41_stmt_parts.core` | 1,415 | One parser per statement kind, split out of `parse_stmt()` in v0.9.102: attributes, declarations, control flow, `return`, I/O, `__sys_*`/`__atomic_*`, `buf`/table/UFCS stores, calls, compound, and the assignment RHS dispatchers (`assign_*_rhs`) |
-| `50_emitters.core` | 1,208 | W^X ELF64 (+ `STRACAP` trailer), `--vulkan` dynamic ELF64, Windows PE32+ (+ dynamic IAT & optional `.rsrc` `.ico`) |
+| `40_stmt_fn.core` | 3,834 | Statements, control flow, `match`, `scope`/`defer`, `fn`/UFCS, tests, contracts — the dispatch only, the per-kind parsers live in `41_stmt_parts.core` |
+| `41_stmt_parts.core` | 1,421 | One parser per statement kind, split out of `parse_stmt()` in v0.9.102: attributes, declarations, control flow, `return`, I/O, `__sys_*`/`__atomic_*`, `buf`/table/UFCS stores, calls, compound, and the assignment RHS dispatchers (`assign_*_rhs`) |
+| `50_emitters.core` | 1,149 | W^X ELF64 (+ `STRACAP` trailer), `--vulkan` dynamic ELF64, Windows PE32+ (+ dynamic IAT & optional `.rsrc` `.ico`) |
 | `70_main.core` | 416 | CLI flag parser (`--icon`, `--target`, `--stack-budget`, `--log-*`) & entry |
-| `75_analysis.core` | 361 | Static analysis helpers (unused/escape/effect checks) |
+| `75_analysis.core` | 470 | Static analysis helpers (arena lifetime, thread-spawn heuristics, transitive effect contract enforcement `E2011` for `@no_alloc`/`@no_io`/`@no_syscall`/`@pure`) |
 | `77_rv32.core` | 400 | Experimental `esp32-c3` RV32IM bare-metal emitter |
-| `78_arm64_enc.core` | 370 | ARM64 A64 instruction encoders |
-| `79_arm64_state.core` | 471 | ARM64 compiler state & helpers |
-| `80_arm64.core` | 633 | Experimental `linux-arm64` / `android-arm64` driver & top-level compile/xray/check |
-| `81_arm64_stmt.core` | 1,190 | ARM64 statement & expression lowering |
+| `78_arm64_enc.core` | 406 | ARM64 A64 instruction encoders & raw `i64` print helper |
+| `79_arm64_state.core` | 479 | ARM64 compiler state, syscall table (`memfd_create`/`execveat`) & helpers |
+| `80_arm64.core` | 1,136 | Self-hosting `linux-arm64` / `android-arm64` expression/call/slice/file/os/`__mem_*`/`__sys_*`/`__dl_*`/`__ccall_arr`/`__f32_*`/`elf_lseek` lowering |
+| `81_arm64_stmt.core` | 1,425 | ARM64 statement, `var a: [N]i64`, `{var}` print interpolation, local `buf`, fat `[]u8` params, Pass 0–4 & W^X static / `--vulkan` PIE `ET_DYN` ELF64 emitter |
 | **Total** | **21,936** | **23 files** (`stratac_all.core` is generated by concatenation) |
 
 ### Native Tools (`tools/*.core` → 13 core binaries + 2 adapters = 15 binaries)

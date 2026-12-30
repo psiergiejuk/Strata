@@ -359,3 +359,112 @@ fn xray_emit_memory_layout_text() {
         file_write(1, " bytes)\n")
     }
 }
+
+# --- Static effect contract enforcement (`@no_alloc`, `@no_io`, `@no_syscall`, `@pure`) ---
+# Bitmask: 1 = EFF_ALLOC (OS mmap/VirtualAlloc), 2 = EFF_IO (print/file/socket IO),
+#          4 = EFF_SYSCALL (direct syscall / __sys_* / OS thread), 8 = EFF_GWRITE (global var/buf/table write).
+# `@pure` forbids all four (15). Propagated transitively over `call_relocs`.
+
+fn eff_parse_attr(s: i64, l: i64) {
+    if tok_is(s, l, "no_alloc") == 1 { g_next_eff_req = g_next_eff_req | 1 }
+    if tok_is(s, l, "no_io") == 1 { g_next_eff_req = g_next_eff_req | 2 }
+    if tok_is(s, l, "no_syscall") == 1 { g_next_eff_req = g_next_eff_req | 4 }
+    if tok_is(s, l, "pure") == 1 { g_next_eff_req = g_next_eff_req | 15 }
+}
+
+fn eff_mark_cur(bit: i64) {
+    if g_cur_fid_p1 > 0 and g_cur_fid_p1 <= g_fn_cnt {
+        fi = g_cur_fid_p1 - 1
+        fns.eff_used[fi] = fns.eff_used[fi] | bit
+    }
+}
+
+fn eff_mark_core1_sc(fid: i64, nr: i64) {
+    if fid < 0 or fid >= g_fn_cnt { return }
+    e = 4
+    if nr == 9 { e = e | 1 }
+    if nr == 0 or nr == 1 or nr == 2 or nr == 3 or nr == 257 or (nr >= 41 and nr <= 55) { e = e | 2 }
+    fns.eff_used[fid] = fns.eff_used[fid] | e
+}
+
+fn _eff_scan_fn(fid: i64) {
+    ts = fns.tok_start[fid]
+    te = fns.tok_end[fid]
+    if te <= ts or te > g_tok_cnt { return }
+    e = fns.eff_used[fid]
+    i = ts
+    loop i + 1 < te {
+        if tok.kind[i] == 1 and tok.kind[i + 1] == 4 {
+            prev_dot = 0
+            if i > ts and tok.kind[i - 1] == 29 { prev_dot = 1 }
+            cs = tok.start[i]
+            cl = tok.length[i]
+            if prev_dot == 0 {
+                if tok_is(cs, cl, "__sys_shm_alloc") == 1 or tok_is(cs, cl, "VirtualAlloc") == 1 {
+                    e = e | 5
+                } else if tok_is(cs, cl, "print") == 1 or tok_is(cs, cl, "file_open") == 1 or tok_is(cs, cl, "file_read") == 1 or tok_is(cs, cl, "file_write") == 1 or tok_is(cs, cl, "file_write_buf") == 1 or tok_is(cs, cl, "file_close") == 1 or tok_is(cs, cl, "file_read_to") == 1 or tok_is(cs, cl, "WriteFile") == 1 or tok_is(cs, cl, "ReadFile") == 1 or tok_is(cs, cl, "CreateFileA") == 1 {
+                    e = e | 6
+                } else if tok_is(cs, cl, "__sys_shm_free") == 1 or tok_is(cs, cl, "__sys_wx_exec") == 1 or tok_is(cs, cl, "__sys_time") == 1 or tok_is(cs, cl, "__sys_monotonic_ns") == 1 or tok_is(cs, cl, "__sys_sleep_ms") == 1 or tok_is(cs, cl, "__sys_subprocess_run") == 1 or tok_is(cs, cl, "thread_spawn") == 1 or tok_is(cs, cl, "thread_join") == 1 {
+                    e = e | 4
+                }
+            }
+        }
+        i += 1
+    }
+    fns.eff_used[fid] = e
+}
+
+fn check_effect_contracts() {
+    for f in 0..g_fn_cnt { _eff_scan_fn(f) }
+    # Fixed-point propagation over direct call graph (`call_relocs`)
+    p_it = 0
+    loop p_it < 64 {
+        changed = 0
+        for c in 0..g_creloc_cnt {
+            cfp1 = call_relocs.caller_fid_p1[c]
+            tfp1 = call_relocs.target_fid_p1[c]
+            if cfp1 > 0 and cfp1 <= g_fn_cnt and tfp1 > 0 and tfp1 <= g_fn_cnt {
+                cf = cfp1 - 1
+                tf = tfp1 - 1
+                nu = fns.eff_used[cf] | fns.eff_used[tf]
+                if nu != fns.eff_used[cf] {
+                    fns.eff_used[cf] = nu
+                    changed = 1
+                }
+            }
+        }
+        if changed == 0 { break }
+        p_it += 1
+    }
+    # Report contract violations via structured diagnostic E2011
+    for f in 0..g_fn_cnt {
+        req = fns.eff_req[f]
+        if req != 0 {
+            viol = fns.eff_used[f] & req
+            if viol != 0 {
+                tloc = fns.tok_start[f]
+                if req == 15 {
+                    if (viol & 1) != 0 {
+                        diag_err(tloc, "E2011", "@pure function performs or reaches OS memory allocation (mmap/VirtualAlloc)")
+                    } else if (viol & 2) != 0 {
+                        diag_err(tloc, "E2011", "@pure function performs or reaches I/O")
+                    } else if (viol & 4) != 0 {
+                        diag_err(tloc, "E2011", "@pure function performs or reaches an OS syscall")
+                    } else {
+                        diag_err(tloc, "E2011", "@pure function writes to global state (var/buf/table)")
+                    }
+                } else {
+                    if (req & 1) != 0 and (viol & 1) != 0 {
+                        diag_err(tloc, "E2011", "@no_alloc function performs or reaches OS memory allocation (mmap/VirtualAlloc)")
+                    }
+                    if (req & 2) != 0 and (viol & 2) != 0 {
+                        diag_err(tloc, "E2011", "@no_io function performs or reaches I/O")
+                    }
+                    if (req & 4) != 0 and (viol & 4) != 0 {
+                        diag_err(tloc, "E2011", "@no_syscall function performs or reaches an OS syscall")
+                    }
+                }
+            }
+        }
+    }
+}

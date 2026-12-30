@@ -874,6 +874,10 @@ fn parse_buf_decl() {
         sz = 8
     }
     eat_req(31)
+    # BUG #8: module-level `buf` must not shadow an existing module-level `var`/`buf`
+    if g_buf_scope == 0 and (find_buf_idx(ns, nl) >= 0 or find_gvar_idx(ns, nl) >= 0) {
+        diag_err(nidx, "E2010", "duplicate module-level data name: `var`/`buf` share one namespace across modules (writes to one silently corrupt the other) — rename one of them")
+    }
     lim_need("bufs", g_buf_cnt, 1024)
     bid = g_buf_cnt
     bufs.start[bid] = ns
@@ -2735,12 +2739,15 @@ fn parse_fn() {
         fns.ret_nt_p1[fid] = 0
         fns.frame_bytes[fid] = 16
         fns.no_recurse[fid] = g_next_no_recurse
+        fns.eff_req[fid] = g_next_eff_req
+        fns.eff_used[fid] = 0
         fns.ret_pair[fid] = 0
         fns.rate[fid] = g_next_rate
         fns.ret_tagged[fid] = 0
         g_next_rate = 0
         fns.max_stack[fid] = 0
         g_next_no_recurse = 0
+        g_next_eff_req = 0
         g_fn_cnt = fid + 1
         dbg_rec_line(ns)
     } else {
@@ -3064,15 +3071,20 @@ fn parse_core1_fn() {
     fns.start[fid] = ns
     fns.length[fid] = nl
     fns.code_off[fid] = g_code_len
+    fns.tok_start[fid] = name_idx
+    fns.tok_end[fid] = name_idx
     fns.mod_id[fid] = g_cur_mod
     fns.ret_slice[fid] = 0
     fns.ret_f64[fid] = 0
     fns.frame_bytes[fid] = 16
     fns.no_recurse[fid] = g_next_no_recurse
+    fns.eff_req[fid] = g_next_eff_req
+    fns.eff_used[fid] = 0
     fns.rate[fid] = g_next_rate
     g_next_rate = 0
     fns.max_stack[fid] = 16
     g_next_no_recurse = 0
+    g_next_eff_req = 0
     g_fn_cnt = fid + 1
     saved_c1_fid = g_cur_fid_p1
     g_cur_fid_p1 = fid + 1
@@ -3150,6 +3162,7 @@ fn parse_core1_fn() {
         # syscall (7 bytes: 's','y','s','c','a','l','l')
         if tl == 7 and src[ts] == 115 and src[ts + 1] == 121 and src[ts + 2] == 115 {
             record_sc(last_rax_lit)
+            eff_mark_core1_sc(fid, last_rax_lit)
             emit_hex("0F05")
             g_tok_i = tidx + 1
             continue
@@ -3240,7 +3253,7 @@ fn parse_stmt() -> i64 {
         return 0
     }
     if g_tgt_skip == 1 {
-        g_tgt_skip = 0
+        g_tgt_skip = 0; g_next_eff_req = 0
         skip_or_parse_extern(idx)
         return 0
     }
@@ -3472,6 +3485,7 @@ fn analyze_closed_world() {
             }
         }
     }
+    check_effect_contracts()
 
     # Enforce --stack-budget N
     if g_stack_budget > 0 {

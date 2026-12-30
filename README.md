@@ -91,7 +91,7 @@ Measured on Linux `x86_64` (**Intel Core i5-8265U 4C/8T** + **Intel UHD Graphics
 | 13 | **`gpu_xlarge_net_train`** (`67.6M` params, 5 steps) | **179.47 ms** (`26 steps/s`) | — | — | 193.48 ms | 177.39 ms | **`#1` vs PyTorch — `+7.8%` faster than cuBLAS, `98.8%` TF!** (~520 GF) |
 | 14 | **`gpu_flash_attention`** (`H=8 S=512 D=64` causal) | **0.633 ms** (`809k tok/s`) | — | — | 0.44 ms | 2.07 ms | **`3.23×` faster than TF GPU!** (2-Row/Warp PTX 7.0 FlashAttention-2) |
 
-Reproduce or check for regressions: `./scripts/bench_real.sh` · `./scripts/bench_real.sh --check [--strict]` · remote/Kaggle import: `./scripts/bench_real.sh --print-jsonl > t4.jsonl` → `./scripts/bench_real.sh --import t4.jsonl`.
+Reproduce or check for regressions: `./scripts/bench_real.sh` · `./scripts/bench_real.sh --check [--strict]` · Windows: `scripts\bench_real.bat` · remote/Kaggle import: `./scripts/bench_real.sh --print-jsonl > t4.jsonl` → `./scripts/bench_real.sh --import t4.jsonl`.
 *(Methodology notes: all ML/GPU tables run pure FP32; `cpu_csv_etl`/`cpu_kv_engine`/`cpu_json_stream` (fixed-schema NDJSON scanner)/`cpu_db_*` run identical algorithms with exact checksum verification against C/Rust/Go, while SQLite 3 is shown as a full SQL/B-tree reference baseline; on the Intel UHD 620 laptop, STRATA uses `--vulkan` iGPU while PyTorch/TF/llama.cpp run on CPU. Default builds remain 100% static and `PT_INTERP`-free; pass `--cuda` for NVIDIA `libcuda.so.1` PTX JIT or `--vulkan` for `libvulkan.so.1` SPIR-V 1.3 compute dispatch — `std.tensor_gpu.init()` auto-selects CUDA → Vulkan → CPU. Additional prototype benchmarks: `Core 6/7` OOP & slab ARC/Perceus in [docs/CORE6_CORE7.md](docs/CORE6_CORE7.md), TPU/XLA StableHLO in [suite/tpu_bench/README.md](suite/tpu_bench/README.md).)*
 
 ### 2. Zero-libc Compression (`std.compress` vs System `gzip` & C `zlib`)
@@ -110,13 +110,20 @@ Measured on `10×` `build/stratac_all.core` (`~5.09 MB`, identical CRC-32 `16445
 ## Quickstart
 
 ```bash
-# Bootstrap the zero-Python native toolchain (13 core binaries + 2 adapters: strata-lsp, strata-mcp)
+# Linux x86_64: bootstrap the zero-Python native toolchain (13 core binaries + 2 adapters: strata-lsp, strata-mcp)
 make bootstrap
 
 # Run programs, built-in tests, or the native W^X REPL
 ./strata run examples/hello.core
 ./strata test --all
 make repl
+```
+
+```bat
+:: Windows x86_64 (cmd.exe, zero Python / zero MinGW / zero LLVM)
+scripts\bootstrap.bat
+strata.bat run examples\hello.core
+scripts\test.bat
 ```
 
 ---
@@ -354,7 +361,7 @@ make test-core-levels
 | **Standard Library Reference** | Complete API index for all **72** `std.*` modules (`0 E6010`) incl. `cuda`, `env`, `sho`, `tensor_core`, `tensor_gpu`, `tensor_nn`, `ui_render`, `window`, `game`, `physics2d`, `particles`, `tween`, `audio`, `image`, `png`, `vec`, `spirv`, `text_input`, `xla` | [docs/STDLIB_REFERENCE.md](docs/STDLIB_REFERENCE.md) |
 | **2D Game Tutorial** | Zero-libc `@no_alloc` platformer guide (`std.game`, `std.physics2d`, `std.particles`, `std.tween`, `std.gfx`, `std.spirv` 64 B GPU instancing) | [docs/GAME_TUTORIAL.md](docs/GAME_TUTORIAL.md) |
 | **Tools & Observability** | `test`, `log`, `dev`, `xray`, `ir`, `verify`, `fuzz`, `mutate`, `debug`, `doc`, `repl`, `fmt` (formatter v1: `--check`/`--write`/`--json`), **`strata-lsp` & `strata-mcp` adapters** | [docs/TOOLS_REFERENCE.md](docs/TOOLS_REFERENCE.md) |
-| **Error Code Index** | Every diagnostic code STRATA can emit (`E1001`–`E9006`, 55 codes + `W1xxx` warnings): the condition that fires it and where it comes from — gate-checked against the sources | [docs/ERRORS.md](docs/ERRORS.md) |
+| **Error Code Index** | Every diagnostic code STRATA can emit (`E1001`–`E9006`, 57 codes + `W1xxx` warnings): the condition that fires it and where it comes from — gate-checked against the sources | [docs/ERRORS.md](docs/ERRORS.md) |
 | **Compatibility Matrix** | Targets (`linux-x86_64`, `windows-x86_64`, `universal-x86_64`, `linux-arm64`, `android-arm64`, `esp32-c3`), features, all **72** stdlib modules, verification honesty & stability | [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md) |
 | **Architecture & Toolchain** | Strict onion (`Core 0..8`, planned `Level 9–10`; native lowering `Core 8 → Core 5 → Core 0`), 24-file compiler map, 13 core binaries (`+strata-core-level`, `strata-c67`, `strata-repl`, `strata-fmt`) + 2 adapters (`strata-lsp`, `strata-mcp`), PE32+ `.rsrc`, `STRACAP`, REPL v4, Golden Rules G1–G9 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) |
 | **Language Tutorial** | 30-chapter step-by-step guide from `hello.core` to `std.net` v2, `.spkg`, `--icon`, seccomp, `std.tensor`, `--vulkan` & REPL v4 | [docs/TUTORIAL.md](docs/TUTORIAL.md) |

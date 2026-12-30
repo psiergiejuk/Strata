@@ -18,7 +18,7 @@ fn a64_emit_panic_f64_to_i64() {
     a64_emit_imm64(2, 37)
     a64_emit_syscall_nr(64)
     a64_emit_movz(0, 101, 0)
-    a64_emit_syscall_nr(93)
+    a64_emit_syscall_nr(94)
 }
 
 # d0 = wartość f64. x2 i d1 są w tym miejscu martwe (scratch — patrz a64_parse_add).
@@ -115,9 +115,13 @@ fn a64_emit_call_args_and_bl(fi: i64, req_mod: i64, ns: i64, nl: i64, is_sys: i6
     if peek_kind() != 5 {
         loop 1 == 1 {
             a64_parse_or()
-            # Slice arg passes ptr in x0, len in x1 (2 slots pushed? keep single ptr or detect)
+            # Fat []u8 slice passes (x0=ptr, x1=len) for user fns; sys.slice_ptr takes ptr only
             a64_emit_push(0)
             ac += 1
+            if g_a64_expr_sl == 1 and is_sys == 0 {
+                a64_emit_push(1)
+                ac += 1
+            }
             if peek_kind() == 15 { adv(); continue }
             break
         }
@@ -134,6 +138,8 @@ fn a64_emit_call_args_and_bl(fi: i64, req_mod: i64, ns: i64, nl: i64, is_sys: i6
             if a64_emit_sys_intrinsic(ns, nl, ac) == 0 {
                 a64_fail(idx, "unsupported std.sys call on arm64")
             }
+            g_a64_expr_sl = 0
+            g_a64_expr_f64 = 0
             return
         }
         a64_emit_bl_placeholder(fi)
@@ -195,6 +201,463 @@ fn a64_promote_to_f64(reg: i64, is_f64: i64) {
         a64_emit_scvtf_d_x(7, reg)
         a64_emit_fmov_x_d(reg, 7)
     }
+}
+
+fn a64_emit_os_call(ms: i64, ml: i64, idx: i64) -> i64 {
+    if tok_is(ms, ml, "argc") == 1 {
+        eat_req(4); eat_req(5)
+        a64_emit_load_rw_addr(9, g_a64_init_sp_off)
+        a64_emit_ldr_x(9, 9)
+        a64_emit_ldr_x(0, 9)
+        return 1
+    }
+    if tok_is(ms, ml, "argv") == 1 {
+        eat_req(4); a64_parse_or(); eat_req(5)
+        # x0 = index; load sp0 -> x9, argc -> x10
+        a64_emit_load_rw_addr(9, g_a64_init_sp_off)
+        a64_emit_ldr_x(9, 9)
+        a64_emit_ldr_x(10, 9)
+        a64_emit_cmp(0, 31)
+        p_neg = a64_emit_bcond_placeholder(11)   # LT 0
+        a64_emit_cmp(0, 10)
+        p_oob = a64_emit_bcond_placeholder(10)   # GE argc
+        a64_emit_add_imm(11, 0, 1)
+        a64_emit_imm64(12, 3)
+        a64_emit_lslv(11, 11, 12)
+        a64_emit_add(9, 9, 11)
+        a64_emit_ldr_x(0, 9)
+        p_nul = a64_emit_cbz_placeholder(0)
+        # strlen(x0) -> x1
+        a64_emit_movz(1, 0, 0)
+        lp = g_code_len
+        a64_emit_add(10, 0, 1)
+        a64_emit_ldrb(11, 10)
+        p_end = a64_emit_cbz_placeholder(11)
+        a64_emit_add_imm(1, 1, 1)
+        p_bk = a64_emit_b_placeholder()
+        a64_patch_b26(p_bk, lp)
+        p_done = a64_emit_b_placeholder()
+        l_bad = g_code_len
+        a64_patch_cb19(p_neg, l_bad)
+        a64_patch_cb19(p_oob, l_bad)
+        a64_patch_cb19(p_nul, l_bad)
+        a64_emit_movz(0, 0, 0)
+        a64_emit_movz(1, 0, 0)
+        l_fin = g_code_len
+        a64_patch_cb19(p_end, l_fin)
+        a64_patch_b26(p_done, l_fin)
+        g_a64_expr_sl = 1
+        return 1
+    }
+    if tok_is(ms, ml, "getpid") == 1 {
+        eat_req(4); eat_req(5)
+        a64_emit_syscall_nr(172)
+        return 1
+    }
+    if tok_is(ms, ml, "time") == 1 {
+        eat_req(4); eat_req(5)
+        a64_emit_sub_imm(31, 31, 16)
+        a64_emit_movz(0, 0, 0)
+        emit_u32(0x910003E1) # mov x1, sp
+        a64_emit_syscall_nr(113)
+        emit_u32(0x910003E9) # mov x9, sp
+        a64_emit_ldr_x(0, 9)
+        a64_emit_add_imm(31, 31, 16)
+        return 1
+    }
+    return 0
+}
+
+fn a64_try_file_builtin(s: i64, l: i64, idx: i64) -> i64 {
+    if tok_is(s, l, "elf_lseek") == 1 {
+        g_tok_i = idx + 2; a64_parse_or(); a64_emit_push(0)
+        eat_req(15); a64_parse_or(); a64_emit_push(0)
+        eat_req(15); a64_parse_or(); eat_req(5)
+        a64_emit_mov(2, 0); a64_emit_pop(1); a64_emit_pop(0)
+        a64_emit_syscall_nr(62); g_a64_expr_f64 = 0; return 1
+    }
+    if tok_is(s, l, "file_close") == 1 {
+        g_tok_i = idx + 2; a64_parse_or(); eat_req(5)
+        a64_emit_syscall_nr(57); g_a64_expr_f64 = 0; return 1
+    }
+    if tok_is(s, l, "file_read") == 1 or tok_is(s, l, "file_write_buf") == 1 {
+        is_wr = tok_is(s, l, "file_write_buf")
+        g_tok_i = idx + 2; a64_parse_or(); a64_emit_push(0)
+        eat_req(15)
+        if peek_kind() == 1 and tok.kind[g_tok_i + 1] == 15 {
+            bi = a64_find_buf(tok.start[g_tok_i], tok.length[g_tok_i])
+            if bi >= 0 { a64_emit_load_rw_addr(0, bufs.ro_off[bi]); adv() } else { a64_parse_or() }
+        } else {
+            a64_parse_or()
+        }
+        a64_emit_push(0); eat_req(15); a64_parse_or(); eat_req(5)
+        a64_emit_mov(2, 0); a64_emit_pop(1); a64_emit_pop(0)
+        if is_wr == 1 { a64_emit_syscall_nr(64) } else { a64_emit_syscall_nr(63) }
+        g_a64_expr_f64 = 0; return 1
+    }
+    if tok_is(s, l, "file_write") == 1 {
+        g_tok_i = idx + 2; a64_parse_or(); a64_emit_push(0)
+        eat_req(15); a64_parse_or(); eat_req(5)
+        # x0 = ptr, x1 = len; pop fd -> x9
+        a64_emit_mov(2, 1); a64_emit_mov(1, 0); a64_emit_pop(0)
+        a64_emit_syscall_nr(64); g_a64_expr_f64 = 0; return 1
+    }
+    if tok_is(s, l, "file_open") == 1 {
+        g_tok_i = idx + 2
+        # Support both NUL-terminated `buf` path and `[]u8` slice path
+        buf_bi = -1
+        if peek_kind() == 1 and tok.kind[g_tok_i + 1] == 15 {
+            buf_bi = a64_find_buf(tok.start[g_tok_i], tok.length[g_tok_i])
+        }
+        if buf_bi >= 0 {
+            adv()
+        } else {
+            a64_parse_or()
+        }
+        eat_req(15)
+        oflags = 0; operm = 0
+        if peek_kind() == 3 {
+            ms = tok.start[g_tok_i]; ml = tok.length[g_tok_i]
+            if ml >= 1 and src[ms] == 119 {
+                oflags = 577; operm = 420
+                if ml >= 2 and src[ms + 1] == 120 { operm = 493 }
+            } else if ml >= 1 and src[ms] == 97 {
+                oflags = 1089; operm = 420
+            } else if ml >= 2 and src[ms] == 114 and src[ms + 1] == 119 {
+                oflags = 66; operm = 420
+            }
+            adv()
+        } else {
+            a64_parse_or()
+        }
+        eat_req(5)
+        if buf_bi >= 0 {
+            a64_emit_imm64(0, -100)
+            a64_emit_load_rw_addr(1, bufs.ro_off[buf_bi])
+            a64_emit_imm64(2, oflags)
+            a64_emit_imm64(3, operm)
+            a64_emit_syscall_nr(56)
+            g_a64_expr_f64 = 0; return 1
+        }
+        # Clamp len x1 to 511, copy x0[0..x1) -> [sp - 512], NUL-terminate, call openat(-100, sp, oflags, operm)
+        a64_emit_sub_imm(31, 31, 512)
+        a64_emit_imm64(9, 511)
+        a64_emit_cmp(1, 9)
+        p_ok = a64_emit_bcond_placeholder(9) # LS (<= 511)
+        a64_emit_mov(1, 9)
+        a64_patch_cb19(p_ok, g_code_len)
+        emit_u32(0x910003EA) # mov x10, sp
+        a64_emit_movz(11, 0, 0)
+        lp = g_code_len
+        a64_emit_cmp(11, 1)
+        p_end = a64_emit_bcond_placeholder(10) # GE
+        a64_emit_add(12, 0, 11); a64_emit_ldrb(13, 12)
+        a64_emit_add(12, 10, 11); a64_emit_strb(13, 12)
+        a64_emit_add_imm(11, 11, 1)
+        p_bk = a64_emit_b_placeholder(); a64_patch_b26(p_bk, lp)
+        a64_patch_cb19(p_end, g_code_len)
+        a64_emit_add(12, 10, 11); a64_emit_strb(31, 12)
+        a64_emit_imm64(0, -100)
+        emit_u32(0x910003E1) # mov x1, sp
+        a64_emit_imm64(2, oflags)
+        a64_emit_imm64(3, operm)
+        a64_emit_syscall_nr(56)
+        a64_emit_add_imm(31, 31, 512)
+        g_a64_expr_f64 = 0; return 1
+    }
+    return 0
+}
+
+fn a64_try_mem_builtin(s: i64, l: i64, idx: i64) -> i64 {
+    if tok_is(s, l, "__mem_fill") == 1 {
+        # __mem_fill(dst, val, n) -> 0 (8-byte word loop + byte tail)
+        g_tok_i = idx + 2; a64_parse_or(); a64_emit_push(0)
+        eat_req(15); a64_parse_or(); a64_emit_push(0)
+        eat_req(15); a64_parse_or(); eat_req(5)
+        # x11 = n, x10 = val & 0xFF, x9 = dst
+        a64_emit_mov(11, 0); a64_emit_pop(10); a64_emit_pop(9)
+        a64_emit_imm64(12, 0xFF); a64_emit_and(10, 10, 12)
+        a64_emit_imm64(13, 0x0101010101010101); a64_emit_mul(12, 10, 13)
+        a64_emit_imm64(13, 8)
+        lp8 = g_code_len
+        a64_emit_cmp(11, 13)
+        p_t = a64_emit_bcond_placeholder(11)     # LT 8
+        a64_emit_str_x(12, 9)
+        a64_emit_add_imm(9, 9, 8); a64_emit_sub_imm(11, 11, 8)
+        p_b8 = a64_emit_b_placeholder(); a64_patch_b26(p_b8, lp8)
+        a64_patch_cb19(p_t, g_code_len)
+        lp1 = g_code_len
+        a64_emit_cmp(11, 31)
+        p_d = a64_emit_bcond_placeholder(13)     # LE 0
+        a64_emit_strb(10, 9)
+        a64_emit_add_imm(9, 9, 1); a64_emit_sub_imm(11, 11, 1)
+        p_b1 = a64_emit_b_placeholder(); a64_patch_b26(p_b1, lp1)
+        a64_patch_cb19(p_d, g_code_len)
+        a64_emit_movz(0, 0, 0); g_a64_expr_f64 = 0; return 1
+    }
+    if tok_is(s, l, "__mem_copy") == 1 or tok_is(s, l, "__mem_move") == 1 {
+        # __mem_copy / __mem_move(dst, src, n) -> 0 (overlap-safe backward + 8-byte forward)
+        is_mv = tok_is(s, l, "__mem_move")
+        g_tok_i = idx + 2; a64_parse_or(); a64_emit_push(0)
+        eat_req(15); a64_parse_or(); a64_emit_push(0)
+        eat_req(15); a64_parse_or(); eat_req(5)
+        a64_emit_mov(11, 0); a64_emit_pop(10); a64_emit_pop(9)
+        p_dn0 = -1; p_bdn = -1
+        if is_mv == 1 {
+            a64_emit_cmp(11, 31)
+            p_dn0 = a64_emit_bcond_placeholder(13)   # LE 0
+            a64_emit_cmp(9, 10)
+            p_f1 = a64_emit_bcond_placeholder(9)     # LS (unsigned <=)
+            a64_emit_add(12, 10, 11)
+            a64_emit_cmp(9, 12)
+            p_f2 = a64_emit_bcond_placeholder(2)     # HS (unsigned >=)
+            # Backward copy for overlapping dst > src
+            a64_emit_add(9, 9, 11); a64_emit_add(10, 10, 11)
+            lpb = g_code_len
+            a64_emit_cmp(11, 31)
+            p_bdn = a64_emit_bcond_placeholder(13)   # LE 0
+            a64_emit_sub_imm(9, 9, 1); a64_emit_sub_imm(10, 10, 1); a64_emit_sub_imm(11, 11, 1)
+            a64_emit_ldrb(12, 10); a64_emit_strb(12, 9)
+            p_bb = a64_emit_b_placeholder(); a64_patch_b26(p_bb, lpb)
+            a64_patch_cb19(p_f1, g_code_len)
+            a64_patch_cb19(p_f2, g_code_len)
+        }
+        a64_emit_imm64(13, 8)
+        lp8 = g_code_len
+        a64_emit_cmp(11, 13)
+        p_t = a64_emit_bcond_placeholder(11)     # LT 8
+        a64_emit_ldr_x(12, 10); a64_emit_str_x(12, 9)
+        a64_emit_add_imm(10, 10, 8); a64_emit_add_imm(9, 9, 8); a64_emit_sub_imm(11, 11, 8)
+        p_b8 = a64_emit_b_placeholder(); a64_patch_b26(p_b8, lp8)
+        a64_patch_cb19(p_t, g_code_len)
+        lp1 = g_code_len
+        a64_emit_cmp(11, 31)
+        p_d = a64_emit_bcond_placeholder(13)     # LE 0
+        a64_emit_ldrb(12, 10); a64_emit_strb(12, 9)
+        a64_emit_add_imm(10, 10, 1); a64_emit_add_imm(9, 9, 1); a64_emit_sub_imm(11, 11, 1)
+        p_b1 = a64_emit_b_placeholder(); a64_patch_b26(p_b1, lp1)
+        a64_patch_cb19(p_d, g_code_len)
+        if p_dn0 >= 0 { a64_patch_cb19(p_dn0, g_code_len) }
+        if p_bdn >= 0 { a64_patch_cb19(p_bdn, g_code_len) }
+        a64_emit_movz(0, 0, 0); g_a64_expr_f64 = 0; return 1
+    }
+    if tok_is(s, l, "__mem_eq") == 1 {
+        g_tok_i = idx + 2; a64_parse_or(); a64_emit_push(0)
+        eat_req(15); a64_parse_or(); a64_emit_push(0)
+        eat_req(15); a64_parse_or(); eat_req(5)
+        a64_emit_mov(11, 0); a64_emit_pop(10); a64_emit_pop(9)
+        a64_emit_movz(0, 1, 0)
+        lp = g_code_len
+        a64_emit_cmp(11, 31)
+        p_d = a64_emit_bcond_placeholder(13)     # LE 0
+        a64_emit_ldrb(12, 9); a64_emit_ldrb(13, 10)
+        a64_emit_cmp(12, 13)
+        p_ne = a64_emit_bcond_placeholder(1)     # NE
+        a64_emit_add_imm(9, 9, 1); a64_emit_add_imm(10, 10, 1); a64_emit_sub_imm(11, 11, 1)
+        p_b = a64_emit_b_placeholder(); a64_patch_b26(p_b, lp)
+        a64_patch_cb19(p_ne, g_code_len)
+        a64_emit_movz(0, 0, 0)
+        a64_patch_cb19(p_d, g_code_len)
+        g_a64_expr_f64 = 0; return 1
+    }
+    return 0
+}
+
+fn a64_try_dl_f32_builtin(s: i64, l: i64, idx: i64) -> i64 {
+    if tok_is(s, l, "__dl_open") == 1 or tok_is(s, l, "__dl_sym") == 1 {
+        slot = if tok_is(s, l, "__dl_sym") == 1 { 8 } else { 0 }
+        g_tok_i = idx + 2; a64_parse_or(); a64_emit_push(0)
+        eat_req(15); a64_parse_or(); eat_req(5)
+        a64_emit_mov(1, 0); a64_emit_pop(0)
+        if g_link_dl == 0 {
+            a64_emit_movz(0, 0, 0)
+        } else {
+            a64_emit_load_rw_addr(9, g_a64_got_off + slot)
+            a64_emit_ldr_x(9, 9)
+            emit_u32(0xD63F0120) # blr x9
+        }
+        g_a64_expr_f64 = 0; return 1
+    }
+    if tok_is(s, l, "__dl_close") == 1 {
+        g_tok_i = idx + 2; a64_parse_or(); eat_req(5)
+        if g_link_dl == 0 {
+            a64_emit_movz(0, 0, 0)
+        } else {
+            a64_emit_load_rw_addr(9, g_a64_got_off + 16)
+            a64_emit_ldr_x(9, 9)
+            emit_u32(0xD63F0120) # blr x9
+        }
+        g_a64_expr_f64 = 0; return 1
+    }
+    if tok_is(s, l, "__ccall_arr") == 1 {
+        # AAPCS64 C trampoline: x0..x7 = args[0..7], [sp+(i-8)*8] = args[8..15], blr fn_ptr
+        g_tok_i = idx + 2; a64_parse_or(); a64_emit_push(0)
+        eat_req(15); a64_parse_or(); a64_emit_push(0)
+        eat_req(15); a64_parse_or(); eat_req(5)
+        a64_emit_mov(11, 0); a64_emit_pop(10); a64_emit_pop(9)
+        a64_emit_sub_imm(31, 31, 64)
+        a64_emit_imm64(12, 8)
+        lp_stk = g_code_len
+        a64_emit_cmp(12, 11)
+        p_sd = a64_emit_bcond_placeholder(10) # GE
+        a64_emit_imm64(13, 3); a64_emit_lslv(14, 12, 13)
+        a64_emit_add(14, 10, 14); a64_emit_ldr_x(15, 14)
+        a64_emit_sub_imm(14, 12, 8); a64_emit_lslv(14, 14, 13)
+        emit_u32(0x910003ED) # mov x13, sp
+        a64_emit_add(14, 13, 14); a64_emit_str_x(15, 14)
+        a64_emit_add_imm(12, 12, 1)
+        p_sb = a64_emit_b_placeholder(); a64_patch_b26(p_sb, lp_stk)
+        a64_patch_cb19(p_sd, g_code_len)
+        # Load x0..x7 guarded by nargs (x11)
+        a64_emit_imm64(12, 1); a64_emit_cmp(11, 12); p0 = a64_emit_bcond_placeholder(11); emit_u32(0xF9400140)
+        a64_emit_imm64(12, 2); a64_emit_cmp(11, 12); p1 = a64_emit_bcond_placeholder(11); emit_u32(0xF9400541)
+        a64_emit_imm64(12, 3); a64_emit_cmp(11, 12); p2 = a64_emit_bcond_placeholder(11); emit_u32(0xF9400942)
+        a64_emit_imm64(12, 4); a64_emit_cmp(11, 12); p3 = a64_emit_bcond_placeholder(11); emit_u32(0xF9400D43)
+        a64_emit_imm64(12, 5); a64_emit_cmp(11, 12); p4 = a64_emit_bcond_placeholder(11); emit_u32(0xF9401144)
+        a64_emit_imm64(12, 6); a64_emit_cmp(11, 12); p5 = a64_emit_bcond_placeholder(11); emit_u32(0xF9401545)
+        a64_emit_imm64(12, 7); a64_emit_cmp(11, 12); p6 = a64_emit_bcond_placeholder(11); emit_u32(0xF9401946)
+        a64_emit_imm64(12, 8); a64_emit_cmp(11, 12); p7 = a64_emit_bcond_placeholder(11); emit_u32(0xF9401D47)
+        l_go = g_code_len
+        a64_patch_cb19(p0, l_go); a64_patch_cb19(p1, l_go); a64_patch_cb19(p2, l_go); a64_patch_cb19(p3, l_go)
+        a64_patch_cb19(p4, l_go); a64_patch_cb19(p5, l_go); a64_patch_cb19(p6, l_go); a64_patch_cb19(p7, l_go)
+        emit_u32(0xD63F0120) # blr x9
+        a64_emit_add_imm(31, 31, 64)
+        g_a64_expr_f64 = 0; return 1
+    }
+    if tok_is(s, l, "__f32_get_at") == 1 {
+        # __f32_get_at(ptr, idx) -> f64 bits (i64) of float32 at ptr + idx*4
+        g_tok_i = idx + 2; a64_parse_or(); a64_emit_push(0)
+        eat_req(15); a64_parse_or(); eat_req(5)
+        a64_emit_pop(9)
+        a64_emit_imm64(10, 2); a64_emit_lslv(0, 0, 10)
+        a64_emit_add(9, 9, 0)
+        emit_u32(0xBD400120) # ldr s0, [x9]
+        emit_u32(0x1E22C000) # fcvt d0, s0
+        a64_emit_fmov_x_d(0, 0)
+        g_a64_expr_f64 = 0; return 1
+    }
+    if tok_is(s, l, "__f32_set_at") == 1 {
+        # __f32_set_at(ptr, idx, f64_bits) -> 0
+        g_tok_i = idx + 2; a64_parse_or(); a64_emit_push(0)
+        eat_req(15); a64_parse_or(); a64_emit_push(0)
+        eat_req(15); a64_parse_or(); eat_req(5)
+        a64_emit_pop(10); a64_emit_pop(9)
+        a64_emit_imm64(11, 2); a64_emit_lslv(10, 10, 11)
+        a64_emit_add(9, 9, 10)
+        a64_emit_fmov_d_x(0, 0)
+        emit_u32(0x1E624000) # fcvt s0, d0
+        emit_u32(0xBD000120) # str s0, [x9]
+        a64_emit_movz(0, 0, 0)
+        g_a64_expr_f64 = 0; return 1
+    }
+    return 0
+}
+
+fn a64_try_ext_builtin(s: i64, l: i64, idx: i64) -> i64 {
+    if a64_try_file_builtin(s, l, idx) == 1 { return 1 }
+    if a64_try_mem_builtin(s, l, idx) == 1 { return 1 }
+    if a64_try_dl_f32_builtin(s, l, idx) == 1 { return 1 }
+    if tok_is(s, l, "__sys_argv_ptr") == 1 {
+        g_tok_i = idx + 2; eat_req(5)
+        a64_emit_load_rw_addr(9, g_a64_init_sp_off)
+        a64_emit_ldr_x(0, 9)
+        a64_emit_add_imm(0, 0, 8)
+        g_a64_expr_f64 = 0; return 1
+    }
+    if tok_is(s, l, "__sys_shm_alloc") == 1 {
+        # mmap(0, size, PROT_READ|PROT_WRITE=3, MAP_SHARED|MAP_ANONYMOUS=0x21, -1, 0) = 222
+        g_tok_i = idx + 2; a64_parse_or(); eat_req(5)
+        a64_emit_mov(1, 0)
+        a64_emit_movz(0, 0, 0)
+        a64_emit_imm64(2, 3)
+        a64_emit_imm64(3, 0x21)
+        a64_emit_imm64(4, -1)
+        a64_emit_movz(5, 0, 0)
+        a64_emit_syscall_nr(222)
+        g_a64_expr_f64 = 0; return 1
+    }
+    if tok_is(s, l, "__sys_shm_free") == 1 {
+        g_tok_i = idx + 2; a64_parse_or(); a64_emit_push(0)
+        eat_req(15); a64_parse_or(); eat_req(5)
+        a64_emit_mov(1, 0); a64_emit_pop(0)
+        a64_emit_syscall_nr(215)
+        g_a64_expr_f64 = 0; return 1
+    }
+    if tok_is(s, l, "__sys_monotonic_ns") == 1 {
+        g_tok_i = idx + 2; eat_req(5)
+        a64_emit_sub_imm(31, 31, 16)
+        a64_emit_imm64(0, 1)         # CLOCK_MONOTONIC = 1
+        emit_u32(0x910003E1)         # mov x1, sp
+        a64_emit_syscall_nr(113)     # clock_gettime
+        emit_u32(0x910003E9)         # mov x9, sp
+        a64_emit_ldr_x(0, 9)         # tv_sec
+        a64_emit_add_imm(9, 9, 8)
+        a64_emit_ldr_x(10, 9)        # tv_nsec
+        a64_emit_imm64(11, 1000000000)
+        a64_emit_mul(0, 0, 11)
+        a64_emit_add(0, 0, 10)
+        a64_emit_add_imm(31, 31, 16)
+        g_a64_expr_f64 = 0; return 1
+    }
+    if tok_is(s, l, "__sys_time") == 1 {
+        g_tok_i = idx + 2; eat_req(5)
+        a64_emit_sub_imm(31, 31, 16)
+        a64_emit_movz(0, 0, 0)
+        emit_u32(0x910003E1)
+        a64_emit_syscall_nr(113)
+        emit_u32(0x910003E9)
+        a64_emit_ldr_x(0, 9)
+        a64_emit_add_imm(31, 31, 16)
+        g_a64_expr_f64 = 0; return 1
+    }
+    if tok_is(s, l, "__sys_sleep_ms") == 1 {
+        g_tok_i = idx + 2; a64_parse_or(); eat_req(5)
+        a64_emit_sub_imm(31, 31, 16)
+        a64_emit_imm64(9, 1000)
+        a64_emit_sdiv(10, 0, 9)      # sec = ms / 1000
+        a64_emit_msub(11, 10, 9, 0)  # rem_ms = ms % 1000
+        a64_emit_imm64(12, 1000000)
+        a64_emit_mul(11, 11, 12)     # nsec
+        emit_u32(0x910003E9)
+        a64_emit_str_x(10, 9)
+        a64_emit_add_imm(9, 9, 8)
+        a64_emit_str_x(11, 9)
+        emit_u32(0x910003E0)         # mov x0, sp
+        a64_emit_movz(1, 0, 0)
+        a64_emit_syscall_nr(101)     # nanosleep
+        a64_emit_add_imm(31, 31, 16)
+        a64_emit_movz(0, 0, 0); g_a64_expr_f64 = 0; return 1
+    }
+    if tok_is(s, l, "__mem_ld8") == 1 {
+        g_tok_i = idx + 2; a64_parse_or(); eat_req(5)
+        a64_emit_ldrb(0, 0); g_a64_expr_f64 = 0; return 1
+    }
+    if tok_is(s, l, "__mem_st8") == 1 {
+        g_tok_i = idx + 2; a64_parse_or(); a64_emit_push(0)
+        eat_req(15); a64_parse_or(); eat_req(5)
+        a64_emit_pop(9); a64_emit_strb(0, 9); a64_emit_movz(0, 0, 0)
+        g_a64_expr_f64 = 0; return 1
+    }
+    if tok_is(s, l, "__atomic_cas") == 1 {
+        # __atomic_cas(ptr, expected, desired) -> previous *ptr
+        g_tok_i = idx + 2; a64_parse_or(); a64_emit_push(0)
+        eat_req(15); a64_parse_or(); a64_emit_push(0)
+        eat_req(15); a64_parse_or(); eat_req(5)
+        # x0 = desired; pop x10 = expected; pop x9 = ptr
+        a64_emit_pop(10); a64_emit_pop(9)
+        lp = g_code_len
+        a64_emit_ldaxr_x(11, 9)
+        a64_emit_cmp(11, 10)
+        p_ne = a64_emit_bcond_placeholder(1)     # NE -> mismatch
+        a64_emit_stlxr_x(12, 0, 9)
+        p_rt = a64_emit_cbnz_placeholder(12)
+        a64_patch_cb19(p_rt, lp)
+        a64_patch_cb19(p_ne, g_code_len)
+        a64_emit_dmb_ish()
+        a64_emit_mov(0, 11)
+        g_a64_expr_f64 = 0; return 1
+    }
+    return 0
 }
 
 fn a64_parse_atom() {
@@ -306,6 +769,7 @@ fn a64_parse_atom() {
                 a64_emit_fmov_d_x(0, 0); a64_emit_fabs_d(0, 0); a64_emit_fmov_x_d(0, 0)
                 g_a64_expr_f64 = 1; return
             }
+            if a64_try_ext_builtin(s, l, idx) == 1 { return }
             if tok_is(s, l, "__mem_ld64") == 1 {
                 g_tok_i = idx + 2; a64_parse_or(); eat_req(5)
                 a64_emit_ldr_x(0, 0); g_a64_expr_f64 = 0; return
@@ -371,7 +835,7 @@ fn a64_parse_atom() {
             # 2) SoA Table: tbl.col[i] or tbl.len
             ti = a64_find_tbl(s, l)
             if ti >= 0 {
-                if tok_is(ms, ml, "len") == 1 { a64_emit_imm64(0, tbls.rows[ti]); g_tok_i = idx + 3; return }
+                if tok_is(ms, ml, "len") == 1 and tok.kind[idx + 3] != 30 { a64_emit_imm64(0, tbls.rows[ti]); g_tok_i = idx + 3; return }
                 ci = a64_find_tcol(ti, ms, ml)
                 if ci >= 0 and tok.kind[idx + 3] == 30 {
                     g_tok_i = idx + 4; a64_parse_or(); eat_req(31)
@@ -404,6 +868,10 @@ fn a64_parse_atom() {
                 }
             }
             # 6) Module-qualified call: alias.fn(...)
+            if tok_is(s, l, "os") == 1 and tok.kind[idx + 3] == 4 {
+                g_tok_i = idx + 3
+                if a64_emit_os_call(ms, ml, idx) == 1 { return }
+            }
             mid = a64_find_mod_id(s, l)
             if mid >= 0 and tok.kind[idx + 3] == 4 {
                 g_tok_i = idx + 3
@@ -445,7 +913,13 @@ fn a64_parse_atom() {
                 }
                 eat_req(31)
                 a64_emit_load_rw_addr(9, bufs.ro_off[bi])
-                a64_emit_add(9, 9, 0); a64_emit_ldrb(0, 9); return
+                if bufs.elem[bi] == 8 {
+                    a64_emit_imm64(10, 3); a64_emit_lslv(0, 0, 10)
+                    a64_emit_add(9, 9, 0); a64_emit_ldr_x(0, 9)
+                } else {
+                    a64_emit_add(9, 9, 0); a64_emit_ldrb(0, 9)
+                }
+                return
             }
             svi = a64_find_slicevar(s, l)
             if svi >= 0 {
@@ -577,9 +1051,38 @@ fn a64_parse_bitor() {
 fn a64_parse_cmp() {
     a64_parse_bitor()
     lhs_f = g_a64_expr_f64
+    lhs_sl = g_a64_expr_sl
     k = peek_kind()
     if k >= 18 and k <= 23 {
-        adv(); a64_emit_push(0); a64_parse_bitor(); rhs_f = g_a64_expr_f64; a64_emit_pop(9)
+        adv()
+        if lhs_sl == 1 and (k == 18 or k == 19) {
+            a64_emit_push(0); a64_emit_push(1)
+            a64_parse_bitor()
+            # rhs: x0=ptr, x1=len; pop x10=lhs_len, x9=lhs_ptr
+            a64_emit_pop(10); a64_emit_pop(9)
+            a64_emit_mov(11, 0)
+            a64_emit_movz(0, 0, 0)
+            a64_emit_cmp(10, 1)
+            p_ne1 = a64_emit_bcond_placeholder(1) # NE
+            a64_emit_movz(12, 0, 0)
+            lp_sc = g_code_len
+            a64_emit_cmp(12, 10)
+            p_eq = a64_emit_bcond_placeholder(10) # GE -> equal
+            a64_emit_add(13, 9, 12); a64_emit_ldrb(14, 13)
+            a64_emit_add(13, 11, 12); a64_emit_ldrb(15, 13)
+            a64_emit_cmp(14, 15)
+            p_ne2 = a64_emit_bcond_placeholder(1) # NE
+            a64_emit_add_imm(12, 12, 1)
+            p_bk = a64_emit_b_placeholder(); a64_patch_b26(p_bk, lp_sc)
+            a64_patch_cb19(p_eq, g_code_len)
+            a64_emit_movz(0, 1, 0)
+            a64_patch_cb19(p_ne1, g_code_len)
+            a64_patch_cb19(p_ne2, g_code_len)
+            if k == 19 { a64_emit_cmp(0, 31); a64_emit_cset(0, 0) }
+            g_a64_expr_f64 = 0; g_a64_expr_sl = 0
+            return
+        }
+        a64_emit_push(0); a64_parse_bitor(); rhs_f = g_a64_expr_f64; a64_emit_pop(9)
         if lhs_f == 1 or rhs_f == 1 {
             a64_promote_to_f64(9, lhs_f)
             a64_promote_to_f64(0, rhs_f)
@@ -593,7 +1096,7 @@ fn a64_parse_cmp() {
             if k == 22 { a64_emit_cset(0, 12) }
             if k == 23 { a64_emit_cset(0, 10) }
         }
-        g_a64_expr_f64 = 0
+        g_a64_expr_f64 = 0; g_a64_expr_sl = 0
     }
 }
 

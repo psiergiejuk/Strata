@@ -762,7 +762,7 @@ Do **not** expect or generate:
 > without JSON): target rejects `linux-arm64`/`esp32-c3` and the compiler-limit abort
 > (`table ... is full`) — tracked, not forgotten.
 
-Structured diagnostics (`compiler/src/31_diag.core`): **55 stable codes** from `E1001` (syntax) through `E9xxx` (targets and compiler limits), each with a location, a `hint` where one exists, Levenshtein `"did you mean"` suggestions, and JSON output (`code`, `file`, `line`, `col`, `error`, `snippet`, `hint`). The canonical list — one row per code, with the condition that fires it — is [ERRORS.md](ERRORS.md); it is gate-checked against the sources, so it cannot drift. See also [TOOLS_REFERENCE.md](TOOLS_REFERENCE.md).
+Structured diagnostics (`compiler/src/31_diag.core`): **57 stable codes** from `E1001` (syntax) through `E9xxx` (targets and compiler limits), each with a location, a `hint` where one exists, Levenshtein `"did you mean"` suggestions, and JSON output (`code`, `file`, `line`, `col`, `error`, `snippet`, `hint`). The canonical list — one row per code, with the condition that fires it — is [ERRORS.md](ERRORS.md); it is gate-checked against the sources, so it cannot drift. See also [TOOLS_REFERENCE.md](TOOLS_REFERENCE.md).
 
 **`strata` subcommands (34 commands incl. `core-level`, `fuzz` and the `project` alias):**
 `check`, `verify`, `build`, `run`, `test`, `mutate`, `bench`, `xray`, `ir`, `doc`, `debug`, `new`, `clean`, `fetch`, `sync`, `update`, `add`, `remove`, `list`, `tree`, `cache`, `search`, `pkg`, `features`, `sign`, `verify-sig`, `inspect`, `exec`, `repl`, `log`, `dev`, `core-level`, `fuzz`, `project`.

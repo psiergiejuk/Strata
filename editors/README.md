@@ -19,7 +19,7 @@ Both **VSCode** and **Vim/Neovim** share the native zero-Python **`build/strata-
 | Run / Build / Universal / Windows / Test / Xray / Verify / REPL | Commands + CodeLens + Test Explorer + Tasks | Commands + `<LocalLeader>` maps + terminal split |
 
 ## Quick Setup
-- **VSCode:** see [vscode/README.md](vscode/README.md) (`./editors/vscode/build_vsix.sh` → `.vsix`)
+- **VSCode:** see [vscode/README.md](vscode/README.md) (`./editors/vscode/build_vsix.sh` or `editors\vscode\build_vsix.bat` → `.vsix`)
 - **Vim / Neovim:** see [vim/README.md](vim/README.md)
 
 ## Remote-SSH Development

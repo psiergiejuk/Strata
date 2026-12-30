@@ -27,8 +27,14 @@ Full zero-dependency VSCode extension powered by the native zero-Python **`strat
 
 ### Option 1: Install `.vsix`
 ```bash
+# Linux / macOS
 ./editors/vscode/build_vsix.sh
 code --install-extension editors/vscode/strata-lang-0.9.110.vsix
+```
+```bat
+:: Windows (cmd.exe)
+editors\vscode\build_vsix.bat
+code --install-extension editors\vscode\strata-lang-0.9.110.vsix
 ```
 
 ### Option 2: Dev symlink
