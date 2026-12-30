@@ -1,4 +1,4 @@
-# STRATA Compatibility Matrix (`0.9.0`)
+# STRATA Compatibility Matrix (`0.9.110`)
 
 Honest matrix of targets, compiler features, standard library modules, CLI commands, and what has been **verified live** versus **structurally/simulator-checked**.
 
@@ -15,48 +15,24 @@ Legend:
 
 | Target | Arch / Format | W^X | Zero `libc` | Status & Verification |
 | --- | --- | --- | --- | --- |
-| **`linux-x86_64`** | x86-64 / ELF64 (`PT_LOAD` RX + RW) | Yes | Yes (default) | **Primary target.** Verified live across all 39 `scripts/test.sh` groups, **111** test files (`392` passed, `0` failed, `3` skipped), `suite/`, `tests/test_core_levels.sh`, `tests/test_c67.sh`, and self-hosted Stage 2 fixed point. Optional `--vulkan` links `libvulkan.so.1` dynamically. |
+| **`linux-x86_64`** | x86-64 / ELF64 (`PT_LOAD` RX + RW) | Yes | Yes (default) | **Primary target.** The workspace currently has **120** test files and **414** discovered tests. This restricted environment reports `408/414` passed because `tests/std/test_net.core` cannot complete its socket checks here. `scripts/test.sh`, `suite/`, Core 0–7, C67, and self-hosted Stage 2 fixed-point checks remain separate gates. Optional `--vulkan` links `libvulkan.so.1` dynamically. |
 | **`windows-x86_64`** | x86-64 / PE32+ (`.text`/`.rdata`/`.data` + optional `.rsrc`) | Yes | Yes (`KERNEL32` + any declared `extern "<DLL>"`) | **Cross-compiled natively** (zero LLVM/MinGW). Verified structurally (`file(1)`, MZ/PE32+/W^X/IDT/ILT/IAT parser checks in `tests/win/check_pe_imports.py`), executed under Wine 12 during development, and run on real Windows in the `windows-stage2-verify` CI job (`hello`, `--protect`, `std.tensor`, dynamic-IAT and `std.time` smoke tests). |
 | **`universal-x86_64`** | SUEF v1 (PE32+ outer + ELF64 overlay + SHA-256 TOC) | Yes | Yes | **Verified live** on Linux (`strata-pack`, `strata-exec`, `inspect`, `sign`/`verify-sig`, `exec`, `--icon` `.rsrc`). Windows side uses the PE32+ outer header directly. |
-| **`linux-arm64`** | AArch64 / ELF64 (`EM_AARCH64=183`, 64 KB align) | Yes | Yes | **Experimental subset** — every ARM64 compile prints an `EXPERIMENTAL` warning on stderr, and anything the subset cannot lower is a **hard error with exit `2`**, never a silent no-op (see [§1.1](#11-linux-arm64-what-the-experimental-subset-refuses)). Supports functions (recursion, ≤8 params, 32 locals), control flow, scalar ops, `print`, `exit`. Verified by ELF64/W^X header checks and independent A64 simulator (**no `qemu-aarch64` in CI/sandbox**). |
+| **`linux-arm64`** | AArch64 / ELF64 (`EM_AARCH64=183`, 64 KB align) | Yes | Yes | **Experimental, expanded backend.** Cross-compilation of the full compiler source has been reported, along with native self-hosting and execution on Android ARM64 hardware in `CHANGELOG.md`. Those device results are not yet a recurring CI gate. Unsupported lowering remains a hard error (`E9001`), never a silent no-op. See [§1.1](#11-linux-arm64-verification-levels). |
 | **`android-arm64`** | AArch64 / ELF64 (static Termux CLI & PIC `NativeActivity` `.so`) | Yes | Yes (NDK-free) | **Experimental.** See [ANDROID.md](ANDROID.md) & [ANDROID_VULKAN.md](ANDROID_VULKAN.md). Structurally verified on Linux host; **no Android device/`aapt2`/`spirv-val` in CI sandbox**. |
 | **`esp32-c3`** | RV32IM / `0xE9` firmware image (`chip_id=5`) | N/A | Yes (bare-metal) | **Experimental.** See [ESP32.md](ESP32.md). Binary header/checksum verified; **no ESP32-C3 hardware/QEMU in CI sandbox**. |
 | **macOS (`darwin-*`)** | Mach-O | — | — | **No** |
 | **BSD / RISC-V / WASM** | — | — | — | **No** |
 
-### 1.1 `linux-arm64`: what the experimental subset refuses
+### 1.1 `linux-arm64` verification levels
 
-The AArch64 front-end is an **independent, still-incomplete second back-end** (~2.6 kLOC vs ~7.4 kLOC for
-x86-64), so it is declared experimental: since `0.9.0` every ARM64 build emits
+ARM64 claims describe three different guarantees. Keep them separate:
 
-```
-warning: linux-arm64 is EXPERIMENTAL: unsupported constructs are rejected, not lowered silently (see docs/COMPATIBILITY.md)
-```
+1. **Cross-compilation:** an x86-64 compiler emits an AArch64 ELF. The standard test suite checks ELF headers, W^X segments, selected instruction encodings, and explicit `E9001` refusal paths. A successful compile alone does not show that the result runs.
+2. **Native self-hosting:** the ARM64 compiler runs on an ARM64 device, compiles the full compiler source, and reaches a byte-identical fixed point. The changelog records this result on Android ARM64 hardware. It is device verification, not yet a recurring CI guarantee.
+3. **Automated native CI:** the `linux-arm64-native` job in `.github/workflows/ci.yml` executes the compiler on a native ARM64 runner, verifies the fixed point, and runs a generated program. This gate is separate from the x86-64 cross-emitter checks.
 
-and the constructs below abort with `error: linux-arm64: …` + exit code `2`. The rule the compiler enforces:
-**no construct may be dropped on the floor** — a construct that produces no code must produce a diagnostic.
-(`0.9.0` fixed the one place that broke this rule: `?` was accepted and emitted **nothing**, so a `?`-free
-twin and its `?` version produced *byte-identical* binaries.)
-
-| Construct | `linux-arm64` behaviour |
-| --- | --- |
-| `expr?` (try propagation) | **Error** — *"the '?' operator is not implemented on this experimental target"* |
-| `[]u8` slice element/`.len` access | **Error** — *"unsupported statement"* (exit `2`) |
-| `match` alternative patterns (`\|`) | **Error** — rejected by the ARM64 statement pass |
-| `table` / `struct` / `enum` / `const` / `buf` / `import` | **Error** (exit `2`) |
-| unknown function call | **Error** (exit `2`) |
-| functions, recursion, `if`/`loop`, scalar + `f64` math, `print`, `exit` | **Supported** (Core 0–4, validated by header/simulator checks) |
-| stack-overflow guard | **x86-64 ELF only** (`v0.9.103`): prologue check against `getrlimit(RLIMIT_STACK)` → `PANIC: stack overflow` + exit `102`. Windows PE and the experimental AArch64 backend keep the plain `SIGSEGV`, and the guard disables itself once `thread_spawn` runs (threads get their own `mmap`ed 64 KiB stack) |
-| `i64(<f64>)` out of range | **Same panic as `linux-x86_64`** since `v0.9.103` (`PANIC: f64 value does not fit in i64`, exit `101`): `fcmp` against ±2^63 (`b.hs` also catches NaN, `b.lo` the negative side) runs *before* the saturating `fcvtzs`. With no `qemu-aarch64` in the sandbox the gate checks the **emitted instructions** (`movz` of both constants, `write(64)`, `exit(93)` with status `101`, message in `.rodata`), not the run |
-
-Every ARM64 refusal is also machine-readable: with `--json` the diagnostic goes to **stdout** as one
-JSON object (`"code": "E9001"`, `file`/`line`/`col`, `error`, `snippet`, `hint`) and the process exits
-`2` with an **empty stderr** — the `EXPERIMENTAL` warning is suppressed in machine mode too
-(`v0.9.33`).
-
-Detect it programmatically: `strata features` reports `"linux_arm64_aapcs64_experimental": true`.
-Use `linux-x86_64` / `windows-x86_64` for anything production; treat `linux-arm64` output as
-"structurally verified only" (`android-arm64` builds on the same encoder and carries the same caveat).
+The target remains experimental. It rejects unsupported lowering with `E9001` instead of silently omitting code. `strata features` reports `linux_arm64_aapcs64_experimental` and `android_arm64_target`; consult the current ARM64 tests and changelog for the tested source coverage. Do not treat the old short feature list in this document as a complete description of the current backend.
 
 
 ### 1.2 `windows-x86_64`: what is lowered, degraded and refused
@@ -169,7 +145,7 @@ consumers could not read — and, with `--json`, with **nothing at all on stdout
 | `vulkan` | Yes (opt-in `--vulkan` + ICD) | No | Verified live on Intel UHD Graphics 620 / Mesa ANV; static fallback without `--vulkan` |
 | `spkg` | Yes | No (uses `std.fs`/`std.sys`) | Streaming `.spkg` archive, SemVer 2.0.0, SHA-256 |
 
-*None of the 72 `std.*` modules support experimental `linux-arm64` yet (since `import` is rejected by the ARM64 subset).*
+ARM64 support is partial and is validated by target-specific compiler tests. Import and standard-library support must be judged per module and exercised on a native ARM64 runner before it is treated as a platform guarantee.
 
 ---
 

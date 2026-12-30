@@ -8,6 +8,7 @@
 
 ## [Unreleased] — 2026-12-30
 
+- **C67 block-boundary regression and ARM64 verification alignment:** field-assignment RHS scanning now stops before an enclosing `}` while respecting nested delimiters, strings, and comments. Added end-to-end coverage for one-line and nested `if`, `else`, and weak-field assignments. Added a native ARM64 CI job that bootstraps the compiler from the cross-compiled Stage 1 seed, checks the byte-identical fixed point, and executes a generated hello binary. Updated ARM64 status in `AGENTS.md`, `docs/ANDROID.md`, `docs/ARCHITECTURE.md`, and `docs/COMPATIBILITY.md` to distinguish cross-compilation, device self-hosting evidence, and native CI.
 - **Cross-Platform `std.*` for Linux & Windows `x86_64` (`c140736`):**
   - Added/expanded `std.env`, `std.fs` (`+list_dir`), `std.process` (Windows `CreatePipe` `run_capture` parity), and unified `std.window` (Wayland + Win32 GUI windowing & clipboard, verified with `tests/std/test_window.core`) — bringing stdlib to **72** modules (`120` test files / `414` tests).
 - **CUDA PTX 7.0, Native CUDA Graphs & GPU Kernels (`9cb508d`–`0579dc2`):**

@@ -19,6 +19,21 @@ jobs:
           chmod +x scripts/test.sh scripts/bootstrap_diag.sh strata bin/linux/*
           make bootstrap
 
+      - name: Cross-compile ARM64 self-hosting compiler seed
+        run: |
+          ./build/stratac --arm64 build/stratac_all.core build/stratac-arm64-stage1
+          test -s build/stratac-arm64-stage1
+
+      - name: Stage ARM64 compiler and source for native verification
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-arm64-selfhost-input
+          path: |
+            build/stratac-arm64-stage1
+            build/stratac_all.core
+          if-no-files-found: error
+          retention-days: 1
+
       - name: Upload bootstrap X-Ray diagnostics on failure
         if: failure()
         uses: actions/upload-artifact@v4
@@ -98,6 +113,26 @@ jobs:
             dist/ci/std_file.exe
           if-no-files-found: error
           retention-days: 1
+
+  linux-arm64-native:
+    needs: test
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download cross-compiled ARM64 Stage 1 and compiler source
+        uses: actions/download-artifact@v4
+        with:
+          name: linux-arm64-selfhost-input
+          path: build
+
+      - name: Run native ARM64 fixed-point and executable smoke tests
+        run: |
+          chmod +x build/stratac-arm64-stage1
+          build/stratac-arm64-stage1 build/stratac_all.core build/stratac-arm64-stage2
+          cmp build/stratac-arm64-stage1 build/stratac-arm64-stage2
+          build/stratac-arm64-stage1 examples/hello.core build/hello-arm64
+          test "$(build/hello-arm64)" = "Hello, STRATA!"
 
   windows-stage2-verify:
     needs: test

@@ -203,7 +203,7 @@ Run tests, coverage, mutation analysis, and workspace-wide checks:
 ./strata test my_app.core
 ./strata test --coverage --json my_app.core
 ./strata test --full my_app.core              # coverage + branches + @mutate
-./strata test --all --coverage                # full workspace (120 files, 414/414 passed, 5 skipped)
+./strata test --all --coverage                # full workspace (120 files, 414 discovered tests; see local environment for socket availability)
 ./strata core-level --check-imports -I . my_app.core
 ./strata test --tag gui tests/std/test_gfx.core
 ./strata test --exclude-tag integration --filter boundary tests/mutation_smoke.core

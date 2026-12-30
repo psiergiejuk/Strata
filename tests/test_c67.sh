@@ -14,7 +14,7 @@ FAIL=0
 ok() { PASS=$((PASS + 1)); echo "  [OK] $1"; }
 bad() { FAIL=$((FAIL + 1)); echo "  [FAIL] $1" >&2; }
 
-echo "=== [1/7] Core 6 OOP + interface dyn dispatch + with LIFO deinit + ??"
+echo "=== [1/13] Core 6 OOP + interface dyn dispatch + with LIFO deinit + ??"
 cat > "$TMP/c6_oop.core" <<'EOF'
 @core(6)
 import std.arena
@@ -92,7 +92,7 @@ else
     bad "Core 6 OOP test failed"
 fi
 
-echo "=== [2/7] Core 6 value class & soa class ==="
+echo "=== [2/13] Core 6 value class & soa class ==="
 cat > "$TMP/c6_val_soa.core" <<'EOF'
 @core(6)
 
@@ -165,7 +165,7 @@ else
     bad "Core 6 value/soa test failed"
 fi
 
-echo "=== [3/7] Core 7 @shared class (ABA-safe slab ARC), weak, borrow, @no_rc, with arc ==="
+echo "=== [3/13] Core 7 @shared class (ABA-safe slab ARC), weak, borrow, @no_rc, with arc ==="
 cat > "$TMP/c7_arc.core" <<'EOF'
 @core(7)
 
@@ -215,7 +215,7 @@ else
     bad "Core 7 ARC test failed"
 fi
 
-echo "=== [4/7] Core 7 fused zero-alloc pipeline ==="
+echo "=== [4/13] Core 7 fused zero-alloc pipeline ==="
 cat > "$TMP/c7_fused.core" <<'EOF'
 @core(7)
 
@@ -236,7 +236,7 @@ else
     bad "Core 7 fused pipeline test failed"
 fi
 
-echo "=== [5/7] Intermediate --target=core6 preserves strict onion step ==="
+echo "=== [5/13] Intermediate --target=core6 preserves strict onion step ==="
 if "$C67" --target=core6 "$TMP/c7_fused.core" -o "$TMP/c7_fused.c6.core" \
     && grep -q '^@core(6)$' "$TMP/c7_fused.c6.core" \
     && grep -q 'for _fi in 0..10' "$TMP/c7_fused.c6.core"; then
@@ -245,7 +245,7 @@ else
     bad "--target=core6 test failed"
 fi
 
-echo "=== [6/7] Error enforcement: E7001 (@no_rc violation) and E6702 (missing interface method) ==="
+echo "=== [6/13] Error enforcement: E7001 (@no_rc violation) and E6702 (missing interface method) ==="
 cat > "$TMP/bad_norc.core" <<'EOF'
 @core(7)
 @no_rc
@@ -274,7 +274,7 @@ else
     bad "E6702 was not triggered"
 fi
 
-echo "=== [7/7] JSON output protocol ==="
+echo "=== [7/13] JSON output protocol ==="
 JOUT="$("$C67" --json --check "$TMP/c6_oop.core")"
 if printf '%s\n' "$JOUT" | grep -q '"ok":true' \
     && printf '%s\n' "$JOUT" | grep -q '"classes":2' \
@@ -285,13 +285,14 @@ else
     bad "--json unexpected output: $JOUT"
 fi
 
-echo "=== [8/8] Runnable examples/c67/*.core ==="
+echo "=== [8/13] Runnable examples/c67/*.core ==="
 EX_OK=1
 EX_CNT=0
 for ex_path in "$ROOT"/examples/c67/*.core; do
     ex="$(basename "$ex_path" .core)"
     EX_CNT=$((EX_CNT + 1))
-    if "$C67" "$ex_path" -o "$TMP/${ex}.c5.core" \
+    if "$C67" "$ex_path" -o "$TMP/${ex}.c5.core" 2>"$TMP/${ex}.c67.err" \
+        && ! grep -q '\[W1004\]' "$TMP/${ex}.c67.err" \
         && "$CLEVEL" --max-core=5 "$TMP/${ex}.c5.core" >/dev/null \
         && "$STRATAC" "$TMP/${ex}.c5.core" "$TMP/${ex}_bin" \
         && "$TMP/${ex}_bin" >/dev/null; then
@@ -305,7 +306,7 @@ if [ "$EX_OK" -eq 1 ]; then
     ok "All $EX_CNT examples/c67/*.core lower, pass --max-core=5, compile, and run"
 fi
 
-echo "=== [9/10] Transparent strata CLI auto-lowering (check/run/build, no temp leftovers) ==="
+echo "=== [9/13] Transparent strata CLI auto-lowering (check/run/build, no temp leftovers) ==="
 STRATA_BIN="$ROOT/build/strata"
 if [ -x "$STRATA_BIN" ]; then
     if "$STRATA_BIN" check "$ROOT/examples/c67/core6_classes.core" >/dev/null \
@@ -321,7 +322,7 @@ if [ -x "$STRATA_BIN" ]; then
     fi
 fi
 
-echo "=== [10/10] Dual-target (all) & universal-x86_64 builds on Core 6/7 ==="
+echo "=== [10/13] Dual-target (all) & universal-x86_64 builds on Core 6/7 ==="
 EXEC_BIN="$ROOT/build/strata-exec"
 if [ -x "$STRATA_BIN" ] && [ -x "$EXEC_BIN" ] && [ -x "$ROOT/build/strata-pack" ]; then
     if "$STRATA_BIN" build --target all "$ROOT/examples/c67/core7_auto_arc.core" -o "$TMP/c7_all" >/dev/null \
@@ -335,7 +336,7 @@ if [ -x "$STRATA_BIN" ] && [ -x "$EXEC_BIN" ] && [ -x "$ROOT/build/strata-pack" 
     fi
 fi
 
-echo "=== [11/12] P0 regression: weak handle generation check prevents ABA / use-after-reuse ==="
+echo "=== [11/13] P0 regression: weak handle generation check prevents ABA / use-after-reuse ==="
 cat > "$TMP/c7_weak_aba.core" <<'EOF'
 @core(7)
 
@@ -381,7 +382,7 @@ else
     bad "Core 7 weak ABA / use-after-reuse regression test failed"
 fi
 
-echo "=== [12/12] P0 regression: strata-c67 rejects oversized input/buffer overflow (E7099) ==="
+echo "=== [12/13] P0 regression: strata-c67 rejects oversized input/buffer overflow (E7099) ==="
 {
     printf '@core(6)\n'
     # > 132 KB of valid comments to exceed the 128 KiB input buffer
@@ -399,6 +400,59 @@ elif grep -q '\[E7099\]' "$TMP/c67_huge.err" && [ ! -e "$TMP/c67_huge.out.core" 
     ok "strata-c67 fails cleanly with E7099 on buffer overflow and writes no truncated file"
 else
     bad "strata-c67 overflow error/output unexpected: $(cat "$TMP/c67_huge.err")"
+fi
+
+echo "=== [13/13] P0 regression: field assignments stop before single-line block braces ==="
+cat > "$TMP/c67_field_assignment_blocks.core" <<'EOF'
+@core(7)
+
+@shared class Node {
+    hp: i64
+    weak link: Node
+    fn init(self, hp: i64) {
+        self.hp = hp
+        self.link = 0
+    }
+    fn take_damage(self, dmg: i64) {
+        self.hp = self.hp - dmg
+        if self.hp < 0 { self.hp = 0 }
+    }
+    fn set_link(self, other: Node) {
+        self.link = other
+    }
+    fn apply(self, value: i64) {
+        if value > 0 {
+            if value > 10 { self.hp = 10 } else { self.hp = value }
+        } else { self.hp = 0 }
+    }
+}
+
+pool = __c7_pool_new(2, 32)
+with a = Node.arc_new(pool, 20) {
+    with b = Node.arc_new(pool, 7) {
+        a.set_link(b)
+        if a.link != b { exit(40) }
+        a.take_damage(23)
+        if a.hp != 0 { exit(41) }
+        a.apply(15)
+        if a.hp != 10 { exit(42) }
+        a.apply(4)
+        if a.hp != 4 { exit(43) }
+        a.apply(-1)
+        if a.hp != 0 { exit(44) }
+    }
+    if a.link != 0 { exit(45) }
+}
+_ = __c7_pool_destroy(pool)
+exit(0)
+EOF
+if "$C67" "$TMP/c67_field_assignment_blocks.core" -o "$TMP/c67_field_assignment_blocks.c5.core" \
+    && "$CLEVEL" --max-core=5 "$TMP/c67_field_assignment_blocks.c5.core" >/dev/null \
+    && "$STRATAC" "$TMP/c67_field_assignment_blocks.c5.core" "$TMP/c67_field_assignment_blocks_bin" \
+    && "$TMP/c67_field_assignment_blocks_bin"; then
+    ok "single-line if, nested if, else, and weak field assignments lower and run cleanly"
+else
+    bad "single-line block field-assignment regression failed"
 fi
 
 echo "=== SUMMARY: $PASS passed, $FAIL failed ==="

@@ -1,6 +1,6 @@
 # STRATA Code Review, Bug Hunt & Technical Debt Audit
 
-Refreshed: **`2026-12-30`** (`v0.9.110`+ on `main`). Section 1 preserves the historical bug-hunt record from `a240979` (`2026-12-23`); Sections 2–4 reflect the live tree (**72** `std/*.core` modules, **24** `compiler/src/*.core` files, **35** CLI commands, **120** test files / **414** tests, **89,235** `.core` lines across `compiler/src + tools + std` and **118,001** lines across all 402 `.core` files).
+Refreshed: **`2026-12-30`** (`v0.9.110`+ on `main`). Section 1 preserves the historical bug-hunt record from `a240979` (`2026-12-23`); Sections 2–4 reflect the live tree (**72** `std/*.core` modules, **24** `compiler/src/*.core` files, **35** CLI commands, **120** test files / **414** discovered tests (408 passed in this restricted environment; `test_net` needs socket behavior), **89,235** `.core` lines across `compiler/src + tools + std` and **118,001** lines across all 402 `.core` files).
 
 > For live runtime numbers always run `./strata features` and `./strata test --all`; `scripts/docs_doctor.sh` (run as `scripts/test.sh` group `[41/41]`) enforces doc/tree parity across the living docs (and skips this audit log by design).
 

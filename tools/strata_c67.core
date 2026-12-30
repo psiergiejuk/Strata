@@ -26,7 +26,7 @@ var g_need_c7, g_need_arena, g_has_arena_imp, g_has_atomic_imp: i64
 var g_if_cnt, g_im_cnt, g_cls_cnt, g_fld_cnt, g_mth_cnt, g_var_cnt, g_with_cnt: i64
 var g_fused_cnt, g_with_total, g_norc_cnt, g_cur_cls, g_brace_depth: i64
 var g_in_fn, g_fn_depth, g_err_code, g_err_line: i64
-var g_fn_cnt, g_scope_cnt, g_raw_cnt, g_tmp_idx, g_exit_cleaned: i64
+var g_fn_cnt, g_scope_cnt, g_raw_cnt, g_tmp_idx, g_exit_cleaned, g_fn_returned: i64
 
 table ifaces[32] { n_off: i64, n_len: i64, m_start: i64, m_cnt: i64 }
 table iface_ms[128] { n_off: i64, n_len: i64, p_off: i64, p_len: i64, r_off: i64, r_len: i64 }
@@ -638,7 +638,7 @@ fn emit_rewritten_expr_chunk(b: i64, s: i64, e: i64, self_ci: i64) {
                         if eqp < e and rd(b, eqp) == 61 and (eqp + 1 >= e or rd(b, eqp + 1) != 61) {
                             o_str("_ = __mem_st64(self + "); o_int(fields.off_b[fi]); o_str(", ")
                             if fields.is_weak[fi] == 1 { g_need_c7 = 1; o_str("__c7_weak_make(") }
-                            re = strata_c67_scan.line_end(b, eqp + 1, e)
+                            re = strata_c67_scan.expr_stmt_end(b, eqp + 1, e)
                             emit_rewritten_expr_chunk(b, strata_c67_scan.skip_ws(b, eqp + 1, re), re, self_ci)
                             if fields.is_weak[fi] == 1 { o_ch(41) }
                             o_ch(41); p = re; continue
@@ -676,7 +676,7 @@ fn emit_rewritten_expr_chunk(b: i64, s: i64, e: i64, self_ci: i64) {
                                 o_str("_ = __mem_st64("); o_span(b, p, il); o_str(" + ")
                                 o_int(fields.off_b[fi]); o_str(", ")
                                 if fields.is_weak[fi] == 1 { g_need_c7 = 1; o_str("__c7_weak_make(") }
-                                re = strata_c67_scan.line_end(b, eqp + 1, e)
+                                re = strata_c67_scan.expr_stmt_end(b, eqp + 1, e)
                                 emit_rewritten_expr_chunk(b, strata_c67_scan.skip_ws(b, eqp + 1, re), re, self_ci)
                                 if fields.is_weak[fi] == 1 { o_ch(41) }
                                 o_ch(41); p = re; continue
@@ -948,12 +948,15 @@ fn try_emit_return_or_jump(b: i64, p: i64, t: i64, le: i64) -> i64 {
         skip_vi = -1
         if ret_vi >= 0 and vars.managed[ret_vi] == 1 and vars.depth[ret_vi] >= fn_fl { skip_vi = ret_vi }
         if has_managed_from(fn_fl, skip_vi) == 0 and (ret_is_shared == 0 or skip_vi >= 0) {
+            if g_brace_depth == fn_fl and t == strata_c67_scan.skip_ws(b, p, le) { g_fn_returned = 1 }
             return 0
         }
         if el == 0 {
             emit_with_release_from(fn_fl, b, p, t - p)
             emit_release_from(fn_fl, -1, b, p, t - p)
-            o_span(b, p, t - p); o_str("return\n"); return 1
+            o_span(b, p, t - p); o_str("return\n")
+            if g_brace_depth == fn_fl and t == strata_c67_scan.skip_ws(b, p, le) { g_fn_returned = 1 }
+            return 1
         }
         tn = g_tmp_idx; g_tmp_idx += 1
         o_span(b, p, t - p); o_str("__c7_r"); o_int(tn); o_str(" = ")
@@ -967,6 +970,7 @@ fn try_emit_return_or_jump(b: i64, p: i64, t: i64, le: i64) -> i64 {
         emit_with_release_from(fn_fl, b, p, t - p)
         emit_release_from(fn_fl, skip_vi, b, p, t - p)
         o_span(b, p, t - p); o_str("return __c7_r"); o_int(tn); o_nl()
+        if g_brace_depth == fn_fl and t == strata_c67_scan.skip_ws(b, p, le) { g_fn_returned = 1 }
         return 1
     }
     if strata_c67_scan.kw_at(b, t, le, "break") == 1 or strata_c67_scan.kw_at(b, t, le, "continue") == 1 {
@@ -1096,7 +1100,7 @@ fn try_emit_managed_assign(b: i64, p: i64, t: i64, le: i64, vs: i64, ve: i64, eq
 }
 
 fn emit_body(b: i64, lim: i64) {
-    p = 0; g_brace_depth = 0; g_var_cnt = 0; g_with_cnt = 0; g_scope_cnt = 0; g_raw_cnt = 0; g_exit_cleaned = 0
+    p = 0; g_brace_depth = 0; g_var_cnt = 0; g_with_cnt = 0; g_scope_cnt = 0; g_raw_cnt = 0; g_exit_cleaned = 0; g_fn_returned = 0
     loop p < lim {
         le = strata_c67_scan.line_end(b, p, lim); t = strata_c67_scan.skip_ws(b, p, le)
         if strata_c67_scan.starts_lit(b, t, le, "@core(5)") == 1 { p = le + 1; continue }
@@ -1114,16 +1118,18 @@ fn emit_body(b: i64, lim: i64) {
                 } else { o_str("_deinit("); o_span(p_str(), withs.v_off[wi], withs.v_len[wi]); o_str(")\n") }
                 g_with_cnt -= 1
             }
-            emit_release_from(g_brace_depth, -1, b, p, t - p)
+            closing_fn = cur_fn_floor() == g_brace_depth
+            if closing_fn == 0 or g_fn_returned == 0 { emit_release_from(g_brace_depth, -1, b, p, t - p) }
             pop_vars_above(g_brace_depth - 1)
             pop_scope(g_brace_depth)
+            if closing_fn == 1 { g_fn_returned = 0 }
             g_brace_depth -= 1; if g_brace_depth < 0 { g_brace_depth = 0 }
             o_span(b, p, le - p); o_nl(); p = le + 1; continue
         }
         if strata_c67_scan.kw_at(b, t, le, "fn") == 1 {
             emit_fn_sig_and_track(b, p, le)
             if strata_c67_scan.find_char(b, t, le, 123) >= 0 and strata_c67_scan.find_char(b, t, le, 125) < 0 {
-                g_brace_depth += 1; push_scope(g_brace_depth, 1)
+                g_brace_depth += 1; push_scope(g_brace_depth, 1); g_fn_returned = 0
             }
             p = le + 1; continue
         }
