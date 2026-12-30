@@ -3226,30 +3226,25 @@ EOF
 [ "$("$STRATA" run "$TMP/agg_col.core")" = "cnt=1 sum=10" ]
 
 echo "[37/50] hard aborts (E9001-E9004) emit JSON on stdout and stay silent on stderr"
-cat > "$TMP/a64_buf.core" << 'EOF'
+cat > "$TMP/a64_unsup.core" << 'EOF'
 fn work(n: i64) -> i64 {
-    buf b[64]
-    i = 0
-    loop i < 8 {
-        b[i * 8] = n + i
-        i += 1
-    }
-    return b[0] + b[56]
+    guard n > 0 else { return 0 }
+    return n + 1
 }
-print("v={work(5)}")
+print(work(5))
 exit(0)
 EOF
 set +e
-A64_JSON="$($CLEAN_ENV "$STRATAC" --json --target linux-arm64 "$TMP/a64_buf.core" "$TMP/a64_bin" 2>"$TMP/a64.err")"
+A64_JSON="$($CLEAN_ENV "$STRATAC" --json --target linux-arm64 "$TMP/a64_unsup.core" "$TMP/a64_bin" 2>"$TMP/a64.err")"
 A64_RC=$?
 set -e
 [ "$A64_RC" -eq 2 ]
 printf '%s\n' "$A64_JSON" | grep -q '"code": "E9001"'
-printf '%s\n' "$A64_JSON" | grep -q '"line": 5,'
-printf '%s\n' "$A64_JSON" | grep -q '"col": 9,'
+printf '%s\n' "$A64_JSON" | grep -q '"line": 2,'
+printf '%s\n' "$A64_JSON" | grep -q '"col": 5,'
 [ ! -s "$TMP/a64.err" ]
 set +e
-RV_JSON="$($CLEAN_ENV "$STRATAC" --json --target esp32-c3 "$TMP/a64_buf.core" "$TMP/rv_bin" 2>"$TMP/rv.err")"
+RV_JSON="$($CLEAN_ENV "$STRATAC" --json --target esp32-c3 "$TMP/a64_unsup.core" "$TMP/rv_bin" 2>"$TMP/rv.err")"
 RV_RC=$?
 set -e
 [ "$RV_RC" -eq 2 ]
@@ -3279,7 +3274,7 @@ printf '%s\n' "$WIN_JSON" | grep -q '"code": "E9003"'
 printf '%s\n' "$WIN_JSON" | grep -q 'is not implemented on this target'
 [ ! -s "$TMP/win.err" ]
 set +e
-A64_TXT="$($CLEAN_ENV "$STRATAC" --target linux-arm64 "$TMP/a64_buf.core" "$TMP/a64_bin2" 2>&1)"
+A64_TXT="$($CLEAN_ENV "$STRATAC" --target linux-arm64 "$TMP/a64_unsup.core" "$TMP/a64_bin2" 2>&1)"
 set -e
 printf '%s\n' "$A64_TXT" | grep -q 'error: linux-arm64: unsupported statement \[E9001\]'
 printf '%s\n' "$A64_TXT" | grep -q 'hint: the ARM64 back-end is an experimental subset'
