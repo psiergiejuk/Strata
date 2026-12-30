@@ -53,7 +53,7 @@
 
 14 realistic CPU & GPU workloads with deterministic checksums, append-only performance history ([benchmark_log.jsonl](benchmark_log.jsonl)), zero-Python runner & CI regression gate ([scripts/bench_real.sh](scripts/bench_real.sh), `--check`, `--strict`, `--import`), and head-to-head external harness ([benchmarks/real/compare_external.py](benchmarks/real/compare_external.py)).
 
-Measured on Linux `x86_64` (**Intel Core i5-8265U 4C/8T** + **Intel UHD Graphics 620** Vulkan; `gcc`, `rustc -O`, `go`, SQLite 3, PyTorch, `llama.cpp`, TensorFlow; lower ms is better):
+Measured on Linux `x86_64` (**Intel Core i5-8265U 4C/8T** + **Intel UHD Graphics 620** Vulkan; `gcc`, `rustc -O`, `go`, SQLite 3, PyTorch CPU, `llama.cpp` CPU, TensorFlow CPU; FP32 for ML/GPU; lower ms is better):
 
 | # | Workload | **STRATA** | Rust `-O` | C `-O2` | C `-O3` | Go | PyTorch | `llama.cpp` | TensorFlow | STRATA Result |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
@@ -72,7 +72,7 @@ Measured on Linux `x86_64` (**Intel Core i5-8265U 4C/8T** + **Intel UHD Graphics
 | 13 | **[gpu_xlarge_net_train](benchmarks/real/gpu_xlarge_net_train.core)** (`67.6M` params, 6 layers, 5 steps) | **4966.8 ms** | — | — | — | — | 3291.1 ms | — | 3602.4 ms | **`~520 GFLOPs`** in ~420 MB VRAM (`66–73%` on 15W UHD 620) |
 | 14 | **[gpu_flash_attention](benchmarks/real/gpu_flash_attention.core)** (`H=8 S=512 D=64` causal) | **6.72 ms** | — | — | — | — | 3.91 ms | — | 10.88 ms | **`1.62×` faster than TF** (exact `f64` verified) |
 
-**Kaggle Xeon + NVIDIA Tesla T4 (`--cuda` pure-STRATA PTX 7.0 JIT vs C, PyTorch `2.11+cu130`, TensorFlow `2.21` — imported into [benchmark_log.jsonl](benchmark_log.jsonl)):**
+**Kaggle Xeon + NVIDIA Tesla T4 (FP32 `--cuda` pure-STRATA PTX 7.0 JIT vs C, PyTorch `2.11+cu130`, TensorFlow `2.21` — imported into [benchmark_log.jsonl](benchmark_log.jsonl)):**
 
 | # | Workload | **STRATA (`--cuda` / CPU 4T)** | C `-O2` | C `-O3` | PyTorch (`cu130`) | TensorFlow (`2.21`) | STRATA Result on Tesla T4 |
 |---|---|---:|---:|---:|---:|---:|---|
@@ -92,7 +92,7 @@ Measured on Linux `x86_64` (**Intel Core i5-8265U 4C/8T** + **Intel UHD Graphics
 | 14 | **`gpu_flash_attention`** (`H=8 S=512 D=64` causal) | **0.633 ms** (`809k tok/s`) | — | — | 0.44 ms | 2.07 ms | **`3.23×` faster than TF GPU!** (2-Row/Warp PTX 7.0 FlashAttention-2) |
 
 Reproduce or check for regressions: `./scripts/bench_real.sh` · `./scripts/bench_real.sh --check [--strict]` · remote/Kaggle import: `./scripts/bench_real.sh --print-jsonl > t4.jsonl` → `./scripts/bench_real.sh --import t4.jsonl`.
-*(Default builds remain 100% static and `PT_INTERP`-free; pass `--cuda` for NVIDIA `libcuda.so.1` PTX JIT or `--vulkan` for `libvulkan.so.1` SPIR-V 1.3 compute dispatch — `std.tensor_gpu.init()` auto-selects CUDA → Vulkan → CPU. Additional prototype benchmarks: `Core 6/7` OOP & slab ARC/Perceus in [docs/CORE6_CORE7.md](docs/CORE6_CORE7.md), TPU/XLA StableHLO in [suite/tpu_bench/README.md](suite/tpu_bench/README.md).)*
+*(Methodology notes: all ML/GPU tables run pure FP32; `cpu_csv_etl`/`cpu_kv_engine`/`cpu_json_stream` (fixed-schema NDJSON scanner)/`cpu_db_*` run identical algorithms with exact checksum verification against C/Rust/Go, while SQLite 3 is shown as a full SQL/B-tree reference baseline; on the Intel UHD 620 laptop, STRATA uses `--vulkan` iGPU while PyTorch/TF/llama.cpp run on CPU. Default builds remain 100% static and `PT_INTERP`-free; pass `--cuda` for NVIDIA `libcuda.so.1` PTX JIT or `--vulkan` for `libvulkan.so.1` SPIR-V 1.3 compute dispatch — `std.tensor_gpu.init()` auto-selects CUDA → Vulkan → CPU. Additional prototype benchmarks: `Core 6/7` OOP & slab ARC/Perceus in [docs/CORE6_CORE7.md](docs/CORE6_CORE7.md), TPU/XLA StableHLO in [suite/tpu_bench/README.md](suite/tpu_bench/README.md).)*
 
 ### 2. Zero-libc Compression (`std.compress` vs System `gzip` & C `zlib`)
 

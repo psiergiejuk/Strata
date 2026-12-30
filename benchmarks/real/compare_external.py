@@ -288,175 +288,6 @@ fn main() {
 }
 """
 
-C_JSON = r"""
-#include <stdio.h>
-#include <stdint.h>
-#include <stdlib.h>
-#include <string.h>
-#include <time.h>
-
-static uint64_t now_ns(void){ struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (uint64_t)ts.tv_sec*1000000000ULL + ts.tv_nsec; }
-static int cmp_u64(const void* a, const void* b){ uint64_t x=*(const uint64_t*)a, y=*(const uint64_t*)b; return (x>y)-(x<y); }
-static size_t wr_u64(char* d, size_t p, uint64_t v){
-    if(v==0){ d[p]='0'; return p+1; }
-    char t[24]; int n=0; while(v>0){ t[n++]=(char)('0'+(v%10)); v/=10; }
-    for(int i=0;i<n;i++) d[p+i]=t[n-1-i];
-    return p+n;
-}
-static size_t wr_lit(char* d, size_t p, const char* s){ size_t l=strlen(s); memcpy(d+p,s,l); return p+l; }
-static size_t gen_ndjson(char* d, int n_rec){
-    size_t p=0; uint64_t rng=0xCAFEBABE1234567ULL;
-    for(int i=0;i<n_rec;i++){
-        rng=(rng*6364136223846793005ULL+1442695040888963407ULL)&0x7FFFFFFFFFFFFFFFULL;
-        uint64_t reg=(rng>>8)&7, ms=10+((rng>>16)%2500), sz=64+((rng>>32)%4096), ok=(rng>>4)&3;
-        p=wr_lit(d,p,"{\"id\":"); p=wr_u64(d,p,i+1);
-        p=wr_lit(d,p,ok?",\"ok\":true,\"meta\":{\"region\":":",\"ok\":false,\"meta\":{\"region\":");
-        p=wr_u64(d,p,reg); p=wr_lit(d,p,",\"ms\":"); p=wr_u64(d,p,ms);
-        p=wr_lit(d,p,"},\"bytes\":"); p=wr_u64(d,p,sz); p=wr_lit(d,p,"}\n");
-    }
-    return p;
-}
-static uint64_t parse_ndjson(const char* s, size_t len){
-    size_t p=0; uint64_t okc=0, mss=0, bys=0;
-    while(p<len){
-        while(p<len && s[p]!=':') p++; p++;
-        uint64_t id=0; while(p<len && s[p]>='0' && s[p]<='9') id=id*10+(s[p++]-'0');
-        while(p<len && s[p]!=':') p++; p++;
-        int ok=(p<len && s[p]=='t');
-        while(p<len && s[p]!=':') p++; p++;
-        while(p<len && s[p]!=':') p++; p++;
-        uint64_t reg=0; while(p<len && s[p]>='0' && s[p]<='9') reg=reg*10+(s[p++]-'0');
-        while(p<len && s[p]!=':') p++; p++;
-        uint64_t ms=0; while(p<len && s[p]>='0' && s[p]<='9') ms=ms*10+(s[p++]-'0');
-        while(p<len && s[p]!=':') p++; p++;
-        uint64_t sz=0; while(p<len && s[p]>='0' && s[p]<='9') sz=sz*10+(s[p++]-'0');
-        while(p<len && s[p]!='\n') p++; if(p<len) p++;
-        if(ok){ okc++; mss+=ms*(reg+1); bys+=sz+(id&15); }
-    }
-    return ((okc*131+mss)*31+bys)&0x7FFFFFFFFFFFFFFFULL;
-}
-int main(void){
-    char* b=malloc(50000*96); size_t l=gen_ndjson(b,50000);
-    uint64_t ref=parse_ndjson(b,l), t[5];
-    for(int r=0;r<5;r++){ uint64_t t0=now_ns(); if(parse_ndjson(b,l)!=ref) return 2; t[r]=(now_ns()-t0)/1000; }
-    qsort(t,5,sizeof(uint64_t),cmp_u64);
-    printf("%llu %llu\n",(unsigned long long)t[2],(unsigned long long)ref);
-    free(b); return 0;
-}
-"""
-
-GO_JSON = r"""
-package main
-import (
-	"fmt"
-	"sort"
-	"strconv"
-	"time"
-)
-func genNDJSON(n int) []byte {
-	b := make([]byte, 0, n*80)
-	var rng uint64 = 0xCAFEBABE1234567
-	for i := 0; i < n; i++ {
-		rng = (rng*6364136223846793005 + 1442695040888963407) & 0x7FFFFFFFFFFFFFFF
-		reg := (rng >> 8) & 7
-		ms := 10 + ((rng >> 16) % 2500)
-		sz := 64 + ((rng >> 32) % 4096)
-		ok := (rng >> 4) & 3
-		b = append(b, "{\"id\":"...)
-		b = strconv.AppendUint(b, uint64(i+1), 10)
-		if ok != 0 { b = append(b, ",\"ok\":true,\"meta\":{\"region\":"...) } else { b = append(b, ",\"ok\":false,\"meta\":{\"region\":"...) }
-		b = strconv.AppendUint(b, reg, 10)
-		b = append(b, ",\"ms\":"...)
-		b = strconv.AppendUint(b, ms, 10)
-		b = append(b, "},\"bytes\":"...)
-		b = strconv.AppendUint(b, sz, 10)
-		b = append(b, "}\n"...)
-	}
-	return b
-}
-func parseNDJSON(s []byte) uint64 {
-	p, n := 0, len(s)
-	var okc, mss, bys uint64
-	for p < n {
-		for p < n && s[p] != ':' { p++ }; p++
-		var id uint64; for p < n && s[p] >= '0' && s[p] <= '9' { id = id*10 + uint64(s[p]-'0'); p++ }
-		for p < n && s[p] != ':' { p++ }; p++
-		ok := p < n && s[p] == 't'
-		for p < n && s[p] != ':' { p++ }; p++
-		for p < n && s[p] != ':' { p++ }; p++
-		var reg uint64; for p < n && s[p] >= '0' && s[p] <= '9' { reg = reg*10 + uint64(s[p]-'0'); p++ }
-		for p < n && s[p] != ':' { p++ }; p++
-		var ms uint64; for p < n && s[p] >= '0' && s[p] <= '9' { ms = ms*10 + uint64(s[p]-'0'); p++ }
-		for p < n && s[p] != ':' { p++ }; p++
-		var sz uint64; for p < n && s[p] >= '0' && s[p] <= '9' { sz = sz*10 + uint64(s[p]-'0'); p++ }
-		for p < n && s[p] != '\n' { p++ }; if p < n { p++ }
-		if ok { okc++; mss += ms * (reg + 1); bys += sz + (id & 15) }
-	}
-	return ((okc*131 + mss)*31 + bys) & 0x7FFFFFFFFFFFFFFF
-}
-func main() {
-	b := genNDJSON(50000)
-	ref := parseNDJSON(b)
-	ts := make([]int, 5)
-	for r := 0; r < 5; r++ {
-		t0 := time.Now()
-		if parseNDJSON(b) != ref { panic("chk") }
-		ts[r] = int(time.Since(t0).Microseconds())
-	}
-	sort.Ints(ts)
-	fmt.Printf("%d %d\n", ts[2], ref)
-}
-"""
-
-RS_JSON = r"""
-use std::time::Instant;
-fn gen_ndjson(n: usize) -> Vec<u8> {
-    let mut b = Vec::with_capacity(n * 80);
-    let mut rng: u64 = 0xCAFEBABE1234567;
-    for i in 0..n {
-        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407) & 0x7FFFFFFFFFFFFFFF;
-        let reg = (rng >> 8) & 7;
-        let ms = 10 + ((rng >> 16) % 2500);
-        let sz = 64 + ((rng >> 32) % 4096);
-        let ok = if ((rng >> 4) & 3) != 0 { "true" } else { "false" };
-        b.extend_from_slice(format!("{{\"id\":{},\"ok\":{},\"meta\":{{\"region\":{},\"ms\":{}}},\"bytes\":{}}}\n", i+1, ok, reg, ms, sz).as_bytes());
-    }
-    b
-}
-fn parse_ndjson(s: &[u8]) -> u64 {
-    let (mut p, n) = (0usize, s.len());
-    let (mut okc, mut mss, mut bys) = (0u64, 0u64, 0u64);
-    while p < n {
-        while p < n && s[p] != b':' { p += 1; } p += 1;
-        let mut id = 0u64; while p < n && s[p].is_ascii_digit() { id = id*10 + (s[p]-b'0') as u64; p += 1; }
-        while p < n && s[p] != b':' { p += 1; } p += 1;
-        let ok = p < n && s[p] == b't';
-        while p < n && s[p] != b':' { p += 1; } p += 1;
-        while p < n && s[p] != b':' { p += 1; } p += 1;
-        let mut reg = 0u64; while p < n && s[p].is_ascii_digit() { reg = reg*10 + (s[p]-b'0') as u64; p += 1; }
-        while p < n && s[p] != b':' { p += 1; } p += 1;
-        let mut ms = 0u64; while p < n && s[p].is_ascii_digit() { ms = ms*10 + (s[p]-b'0') as u64; p += 1; }
-        while p < n && s[p] != b':' { p += 1; } p += 1;
-        let mut sz = 0u64; while p < n && s[p].is_ascii_digit() { sz = sz*10 + (s[p]-b'0') as u64; p += 1; }
-        while p < n && s[p] != b'\n' { p += 1; } if p < n { p += 1; }
-        if ok { okc += 1; mss += ms * (reg + 1); bys += sz + (id & 15); }
-    }
-    ((okc.wrapping_mul(131).wrapping_add(mss)).wrapping_mul(31).wrapping_add(bys)) & 0x7FFFFFFFFFFFFFFF
-}
-fn main() {
-    let b = gen_ndjson(50000);
-    let r0 = parse_ndjson(&b);
-    let mut ts = [0u128; 5];
-    for r in 0..5 {
-        let t0 = Instant::now();
-        assert_eq!(parse_ndjson(&b), r0);
-        ts[r] = t0.elapsed().as_micros();
-    }
-    ts.sort();
-    println!("{} {}", ts[2], r0);
-}
-"""
-
 RS_KV = r"""
 use std::time::Instant;
 const CAP: usize = 262144;
@@ -737,7 +568,9 @@ def bench_ml_pytorch():
         h = F.gelu(q @ w1, approximate="tanh")
         o = h @ w2
         return F.layer_norm(o + x, (D,), eps=1e-5)
-    step_pre(); sync()
+    for _ in range(8):
+        step_pre()
+    sync()
     ts = []
     for _ in range(5):
         t0 = time.perf_counter(); step_pre(); sync(); ts.append((time.perf_counter()-t0)*1000)
@@ -776,18 +609,37 @@ def bench_ml_pytorch():
     # 3) MLP Train 100 steps (64x128 -> 256 -> 16)
     B, IN, HID, OUT = 64, 128, 256, 16
     x = torch.randn(B, IN, device=dev); y = torch.randn(B, OUT, device=dev)
-    w1 = torch.randn(IN, HID, device=dev, requires_grad=True)
-    w2 = torch.randn(HID, OUT, device=dev, requires_grad=True)
-    sync(); t0 = time.perf_counter()
-    for _ in range(100):
+    w1 = (torch.randn(IN, HID, device=dev) * 0.05).requires_grad_(True)
+    w2 = (torch.randn(HID, OUT, device=dev) * 0.05).requires_grad_(True)
+    def mlp_step():
         o = F.relu(x @ w1) @ w2
         loss = ((o - y) ** 2).mean()
         loss.backward()
         with torch.no_grad():
-            w1 -= 0.05 * w1.grad; w2 -= 0.05 * w2.grad
+            w1.sub_(0.05 * w1.grad); w2.sub_(0.05 * w2.grad)
             w1.grad.zero_(); w2.grad.zero_()
+    # Warmup (2 steps so cuBLAS workspaces & static .grad buffers are allocated before timing/capture)
+    for _ in range(2):
+        mlp_step()
+    sync(); t0 = time.perf_counter()
+    for _ in range(100):
+        mlp_step()
     sync()
     res["gpu_mlp_train"] = (time.perf_counter() - t0) * 1000
+    if dev == "cuda":
+        # Match STRATA's 10-step CUDA Graph replayed 10x (= 100 steps)
+        s_cap = torch.cuda.Stream()
+        s_cap.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(s_cap):
+            for _ in range(2): mlp_step()
+        torch.cuda.current_stream().wait_stream(s_cap)
+        g_mlp = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g_mlp):
+            for _ in range(10): mlp_step()
+        sync(); t0 = time.perf_counter()
+        for _ in range(10): g_mlp.replay()
+        sync()
+        res["gpu_mlp_train_graph"] = (time.perf_counter() - t0) * 1000
 
     # 4) Streaming Ingest (8 unique 512x512 CPU normalize + transfer + GEMM + readback)
     N, NB = 512, 8
@@ -813,16 +665,34 @@ def bench_ml_pytorch():
     dw2 = (torch.randn(D1, D2, device=dev) * 0.012).requires_grad_(True)
     dw3 = (torch.randn(D2, D3, device=dev) * 0.012).requires_grad_(True)
     dw4 = (torch.randn(D3, D4, device=dev) * 0.015).requires_grad_(True)
-    sync(); t0 = time.perf_counter()
-    for _ in range(20):
+    def deep_step():
         o = F.relu(F.relu(F.relu(xd @ dw1) @ dw2) @ dw3) @ dw4
         loss = ((o - yd) ** 2).mean()
         loss.backward()
         with torch.no_grad():
             for w in (dw1, dw2, dw3, dw4):
                 w -= 0.08 * w.grad; w.grad.zero_()
+    for _ in range(2):
+        deep_step()
+    sync(); t0 = time.perf_counter()
+    for _ in range(20):
+        deep_step()
     sync()
     res["gpu_deep_net_train"] = (time.perf_counter() - t0) * 1000
+    if dev == "cuda":
+        # Match STRATA's 5-step CUDA Graph replayed 4x (= 20 steps)
+        s_cap = torch.cuda.Stream()
+        s_cap.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(s_cap):
+            for _ in range(2): deep_step()
+        torch.cuda.current_stream().wait_stream(s_cap)
+        g_deep = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g_deep):
+            for _ in range(5): deep_step()
+        sync(); t0 = time.perf_counter()
+        for _ in range(4): g_deep.replay()
+        sync()
+        res["gpu_deep_net_train_graph"] = (time.perf_counter() - t0) * 1000
 
     # 6) Multi-Head Causal FlashAttention (H=8, S=512, D=64) via F.scaled_dot_product_attention
     H, S, D = 8, 512, 64
@@ -848,8 +718,7 @@ def bench_ml_pytorch():
         (torch.randn(D4, D5, device=dev) * 0.010).requires_grad_(True),
         (torch.randn(D5, D6, device=dev) * 0.012).requires_grad_(True),
     ]
-    sync(); t0 = time.perf_counter()
-    for _ in range(10):
+    def large_step():
         h = F.relu(xl @ lw[0])
         h = F.relu(h @ lw[1]); h = F.relu(h @ lw[2]); h = F.relu(h @ lw[3]); h = F.relu(h @ lw[4])
         o = h @ lw[5]
@@ -858,6 +727,10 @@ def bench_ml_pytorch():
         with torch.no_grad():
             for w in lw:
                 w -= 0.08 * w.grad; w.grad.zero_()
+    large_step(); sync()
+    t0 = time.perf_counter()
+    for _ in range(10):
+        large_step()
     sync()
     res["gpu_large_net_train"] = (time.perf_counter() - t0) * 1000
 
@@ -873,8 +746,7 @@ def bench_ml_pytorch():
         (torch.randn(D4, D5, device=dev) * 0.007).requires_grad_(True),
         (torch.randn(D5, D6, device=dev) * 0.009).requires_grad_(True),
     ]
-    sync(); t0 = time.perf_counter()
-    for _ in range(5):
+    def xlarge_step():
         h = F.relu(xx @ xw[0])
         h = F.relu(h @ xw[1]); h = F.relu(h @ xw[2]); h = F.relu(h @ xw[3]); h = F.relu(h @ xw[4])
         o = h @ xw[5]
@@ -883,6 +755,10 @@ def bench_ml_pytorch():
         with torch.no_grad():
             for w in xw:
                 w -= 0.08 * w.grad; w.grad.zero_()
+    xlarge_step(); sync()
+    t0 = time.perf_counter()
+    for _ in range(5):
+        xlarge_step()
     sync()
     res["gpu_xlarge_net_train"] = (time.perf_counter() - t0) * 1000
     return res
@@ -938,7 +814,8 @@ def bench_ml_tensorflow():
         m2 = tf.reduce_mean(o, axis=-1, keepdims=True)
         v2 = tf.reduce_mean(tf.square(o - m2), axis=-1, keepdims=True)
         return (o - m2) * tf.math.rsqrt(v2 + 1e-5)
-    _ = step_pre(x, wq, w1, w2).numpy()
+    for _ in range(8):
+        _ = step_pre(x, wq, w1, w2).numpy()
     ts = []
     for _ in range(5):
         t0 = time.perf_counter(); _ = step_pre(x, wq, w1, w2).numpy(); ts.append((time.perf_counter()-t0)*1000)
@@ -1758,7 +1635,7 @@ def main():
                 row["SQLite3"] = f"{sq_ms:.2f} ms"
             print(f"  {bname:16s} | " + " | ".join(f"{k}: {v}" for k, v in row.items()) + f" | chk={s_chk} [MATCH]")
 
-    print("\n=== 2. Real-World ML/GPU Benchmarks: STRATA vs PyTorch vs TensorFlow vs llama.cpp ===")
+    print("\n=== 2. Real-World ML/GPU Benchmarks (FP32): STRATA vs PyTorch vs TensorFlow vs llama.cpp ===")
     gpu_flag = "--cuda" if os.path.exists("/dev/nvidiactl") else "--vulkan"
     st_ml = {}
     st_ml["cpu_transformer_block"], _ = bench_strata("cpu_transformer_block")
