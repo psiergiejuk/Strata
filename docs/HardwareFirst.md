@@ -255,6 +255,7 @@ STRATA SOURCE (.core)
         |
         +--> name/type/effect/contract checks
         +--> source locations and debug metadata
+        +--> explicit ownership, cleanup and layout contracts
         |
         v
 [2] Semantic Optimization
@@ -291,7 +292,14 @@ STRATA SOURCE (.core)
         +--> operation legalization and cost model
         |
         v
-[6] Target LIR / Machine Operations
+[6] ABI and Target Lowering
+        |
+        +--> internal/external calling conventions
+        +--> target data layout and address-space rules
+        +--> atomic and memory-order legalization
+        |
+        v
+[7] Target LIR / Machine Operations
         |
         +--> virtual registers
         +--> explicit calling convention constraints
@@ -299,7 +307,7 @@ STRATA SOURCE (.core)
         +--> target-independent intent with target constraints
         |
         v
-[7] Backend
+[8] Backend
         |
         +--> instruction selection
         +--> register allocation
@@ -309,13 +317,48 @@ STRATA SOURCE (.core)
         +--> encoding / relocation / object emission
         |
         v
-[8] NATIVE OUTPUT
-    x86-64 | ARM64 | RISC-V | GPU targets
+[9] NATIVE OUTPUT
+    x86-64 | ARM64 | ESP32-C3/RV32IM | GPU kernel artifacts
 ```
 
 Stage numbers above are internal pipeline stages and are **not** STRATA Core numbers.
 
-### 6.1 HIR — typed semantic representation
+### 6.1 Current Core and compiler boundaries
+
+The diagram above is the target architecture. The current repository has additional source-level stages that must be accounted for during migration:
+
+| Current responsibility | Current path | Required relationship to HIR |
+|---|---|---|
+| Core-level validation and import-cap checks | `strata-core-level` CLI (`build/strata-core-level` plus shared rules) | Run before code generation where the CLI contract requires it; diagnostics retain the original file and source span |
+| Core 8 pipeline lowering | `stratac` | Lower into typed HIR operations or an equivalent verified form; do not make HIR reconstruct pipeline semantics from emitted bytes |
+| Core 6/7 lowering | `strata-c67` (`Core 7 → Core 6 → Core 5`) | Initially may remain a source adapter, but it must preserve source maps and produce input that enters the same HIR/MIR path |
+| Core 0–5 parsing and current machine emission | `compiler/src/*.core` | Split semantic construction from target emission incrementally; preserve existing diagnostics and fallback behavior |
+| Module/import resolution and conditional code | compiler and CLI stages | Complete before symbol/type validation, with target conditions explicit in the compilation context |
+
+The long-term goal is not to make each Core level a separate machine backend. Core lowering expresses language semantics; HIR/MIR then optimize the normalized program. During migration, textual Core lowering is acceptable only behind a tested adapter that carries source locations and reports errors against the original source. The adapter must not silently erase ownership, effects, rate/flow contracts, or layout guarantees.
+
+### 6.2 Stage 6: ABI and target lowering
+
+ABI lowering is an explicit boundary between portable optimization and machine-oriented code. It converts abstract calls, returns, aggregates, globals, and memory operations into target-specific constraints before register allocation and encoding.
+
+It must model at least:
+
+- STRATA's internal GPR calling convention, including fat returns such as `[]u8` in `(rax, rdx)`;
+- System V AMD64, Win64, and AAPCS64 external-call rules, including argument classes, shadow space, stack alignment, and caller/callee-saved registers;
+- entry-point and syscall conventions separately from ordinary function calls;
+- aggregate and slice layout at ABI boundaries;
+- ELF/PE relocation forms, PIC/PIE rules, import tables, and target object format;
+- stack-frame alignment, outgoing argument areas, and any target-required reserved registers.
+
+The backend may still choose exact registers and instructions. The ABI contract must already be explicit and verifiable before that choice. Universal binaries compile target slices independently; an outer SUEF/PE container is packaging, not a shared machine ABI.
+
+### 6.3 CPU and GPU are related pipelines, not one LIR
+
+The CPU pipeline may share typed operations, effects, shape information, and selected graph-level transforms with tensor compilation. GPU execution needs a distinct kernel representation and lowering path for address spaces, workgroups, subgroup operations, synchronization, launch geometry, and asynchronous runtime behavior.
+
+The host compiler should represent a host/device boundary explicitly: device allocation and transfer, kernel launch, stream/queue ordering, synchronization, and error observation are effects. GPU artifacts such as PTX and SPIR-V are kernel outputs; they are not interchangeable with a complete CPU executable or ELF/PE backend. Existing `std.tensor*`, `std.cuda`, and `std.vulkan` implementations can remain selectable runtime/kernel implementations while the compiler gradually formalizes their operation and dispatch boundaries.
+
+### 6.4 HIR — typed semantic representation
 
 HIR should preserve high-level information that is difficult or impossible to recover later:
 
@@ -333,7 +376,7 @@ HIR should preserve high-level information that is difficult or impossible to re
 
 HIR should not be burdened with physical register numbers or ISA encodings.
 
-### 6.2 MIR — explicit control and data flow
+### 6.5 MIR — explicit control and data flow
 
 MIR should make the program's execution structure explicit:
 
@@ -349,7 +392,7 @@ MIR should make the program's execution structure explicit:
 
 SSA is a strong candidate for scalar value representation, but it is not mandatory. A well-defined non-SSA representation can work. The requirement is explicit data flow and analyzable control flow, not adoption of a fashionable acronym.
 
-### 6.3 LIR — machine-oriented representation
+### 6.6 LIR — machine-oriented representation
 
 LIR should remove high-level ambiguity while retaining target-independent operation meaning where possible.
 
@@ -434,6 +477,8 @@ At minimum, model:
 
 Do not assume that one generic “cost” number accurately describes a processor. Costs may depend on operand form, instruction mix, microarchitecture and data size.
 
+Every compilation should identify a concrete target triple, ABI, minimum CPU feature set, object format, relocation model, and enabled optional features. Separate the **legal capability set** from **tuning preferences**: latency/throughput estimates may guide profitability but must never be treated as correctness facts. Initially, use small target-family tables and measured workload-specific policy rather than an unmaintainable per-microarchitecture cost database.
+
 ### 8.2 GPU target information
 
 GPU targets need a separate but related model:
@@ -461,6 +506,10 @@ Separate:
 - safe dispatch to a compatible implementation.
 
 A generated binary must never execute AVX2, AVX-512, SVE, or another optional feature before proving that the running CPU supports it. Baseline code must remain valid for the declared minimum target.
+
+### 8.4 Supported target scope
+
+The architecture must distinguish existing targets from future backend families. The current scope includes x86-64 ELF64, x86-64 PE32+, experimental Linux/Android AArch64, experimental bare-metal ESP32-C3 RV32IM, and GPU kernel artifacts (PTX/SPIR-V) used by their host runtimes. This is not a claim of a general Linux RISC-V backend or a standalone GPU executable backend. New triples enter the support matrix only after their ABI, object/container format, runtime boundary, and execution tests are specified.
 
 ---
 
@@ -505,7 +554,7 @@ It may choose:
 - instruction scheduling;
 - encoding, relocation and object emission.
 
-**RISC-V backend**
+**Future general RISC-V backend (distinct from the current ESP32-C3 RV32IM target)**
 - ABI and calling convention;
 - scalar/vector extension selection;
 - register allocation;
@@ -515,6 +564,8 @@ It may choose:
 ### 9.3 Avoid false uniformity
 
 A shared IR does not mean identical machine code or identical performance strategies. ARM64 may prefer a different loop shape than x86-64. A target-aware pass may legitimately make different choices while preserving the same semantics.
+
+Keep public layout contracts separate from optimization freedom. `@layout(SoA)`/`@layout(AoS)`, externally visible structs, slices, `buf` views, and values crossing an ABI boundary have defined representation requirements. Layout rewriting is allowed only where the compiler can prove the aggregate is private and unobservable, or where the source explicitly permits a layout choice. Record the proof and fallback in the IR verifier; do not infer permission from a type merely being an aggregate.
 
 ---
 
@@ -583,6 +634,10 @@ Only later should the compiler select:
 
 This creates a clean boundary between **what is being computed** and **how a particular device computes it**.
 
+### 10.4 Host/device effects and failure paths
+
+Represent device work as effects with explicit ordering, not as ordinary pure calls. The host/device contract must state when a kernel launch is asynchronous, which queue/stream orders it, where synchronization occurs, and when launch or execution errors become observable. Device allocation, transfer, mapping, and destruction must participate in STRATA's explicit resource/lifetime rules. Keep a correct scalar or CPU fallback only where the API promises one; a fallback must not hide a failed GPU operation or change the documented error behavior.
+
 ---
 
 ## 11. Reclassification of current optimization work
@@ -635,7 +690,7 @@ The desired internal machine-ready representation should have these properties:
 7. Explicit vector and atomic operations.
 8. No physical x86/ARM register names in portable operations.
 9. Target constraints represented as metadata or target-specific operations.
-10. Deterministic serialization/dumps for debugging and tests.
+10. Deterministic dumps for debugging and tests; stable serialization is needed only if an IR cache or external consumer is introduced.
 
 ### 12.1 Illustrative example
 
@@ -730,7 +785,25 @@ Preserve:
 - data-race guarantees;
 - ABI and system-call behavior.
 
-### 13.4 Debug and test behavior
+### 13.4 Ownership, cleanup and resource state
+
+The IR must represent ownership transitions and cleanup obligations explicitly enough that transformations cannot drop, duplicate, or move them across observable effects. This includes:
+
+- Core 6 `with`/`deinit` scopes and deterministic cleanup order;
+- Core 7 retain/release, unique reuse, weak-handle validation, and ownership transfer on return;
+- `borrow` and `@no_rc` constraints;
+- `defer`, `@must_close`, and explicit arena lifetime boundaries;
+- cleanup on normal scope exit, `return`, `break`, `continue`, and error propagation.
+
+Initially, these can be explicit cleanup operations and region markers rather than a fully general ownership type system. The IR verifier must reject an invalid ownership state and confirm that every lowering preserves the cleanup path. Optimizations may move cleanup only when the resource contract proves the move safe.
+
+### 13.5 Layout and memory model
+
+Define the memory model before adding alias-based optimization. Each memory operation needs a value type/width, address space, alignment, mutability, volatility/observability, and atomic ordering where applicable. Alias metadata must be conservative and invalidated when transformations change addresses or lifetimes.
+
+Document which layouts are language/API guarantees (`@layout(SoA)` and `@layout(AoS)`, ABI-visible structs and slices) and which are private implementation choices. The verifier must ensure that an optimization never changes a guaranteed layout at a call, import, serialization, or user-observable boundary.
+
+### 13.6 Debug and test behavior
 
 The optimized pipeline must preserve:
 - source-level breakpoints and stepping where supported;
@@ -754,16 +827,19 @@ Tasks:
 1. Record current commit and compiler build identity.
 2. Record current tests and benchmark results per target.
 3. Trace the compilation path from parse entry to emitted bytes for representative programs.
-4. Inventory all direct calls to emitters from parsing functions.
-5. Identify token rescans and emitted-byte rescans.
-6. Classify each optimization by legality facts, profitability facts, target dependency, and current fallback.
-7. Save representative assembly/disassembly and binary-size outputs.
+4. Trace module/import resolution, `strata-core-level`, Core 8 lowering, Core 6/7 source lowering, and source-location propagation into the compiler.
+5. Inventory all direct calls to emitters from parsing functions.
+6. Identify token rescans and emitted-byte rescans.
+7. Classify each optimization by legality facts, profitability facts, target dependency, and current fallback.
+8. Record fixed-size compiler buffers, maximum inputs, compiler binary-size constraints, and zero-libc requirements that the IR implementation must preserve.
+9. Save representative assembly/disassembly and binary-size outputs.
 
 Deliverable: `HardwareFirst_Audit.csv` or equivalent structured inventory.
 
 Exit criteria:
 - every major optimization in `35`, `36`, `37` has an owner and classification;
 - representative x86-64 and ARM64 paths are traced;
+- Core lowering, ABI lowering, ownership cleanup, and layout contracts have explicit entry/exit invariants;
 - known gaps are explicitly listed.
 
 ### Phase 1 — Define IR contracts
@@ -774,17 +850,22 @@ Tasks:
 1. Define typed values and operations.
 2. Define basic blocks and branches.
 3. Define function/call representation.
-4. Define memory operation and alias metadata.
-5. Define source/debug locations.
-6. Define integer and floating-point semantics.
-7. Define vector operation semantics.
-8. Define how target constraints are attached.
+4. Define explicit ABI lowering for internal STRATA calls, external ABIs, syscalls, and target entry points.
+5. Define memory operation, address-space, alias, atomic, and layout metadata.
+6. Define ownership, cleanup, and resource-state operations.
+7. Define source/debug locations, including mappings through Core and module lowering.
+8. Define integer and floating-point semantics.
+9. Define vector operation semantics and a separate GPU kernel boundary.
+10. Define how target constraints are attached without mixing legality with profitability.
+11. Define bounded allocation and deterministic overflow/error behavior for compiler-owned IR storage.
 
 Exit criteria:
 - a written IR specification;
 - verifier rules;
 - deterministic textual dump format;
 - tests for malformed IR rejection.
+- explicit contracts for ABI, ownership cleanup, public layout, and memory ordering;
+- measured memory and binary-size budgets compatible with the self-hosted compiler.
 
 ### Phase 2 — Build a vertical slice
 
@@ -806,6 +887,8 @@ Exit criteria:
 - tests cover supported semantics;
 - generated code can be inspected;
 - performance regressions are understood.
+- the ARM64 output is executed on a native runner for the vertical slice; cross-compilation alone is not an execution check;
+- compiler memory use and emitted binary size stay inside the recorded budgets.
 
 ### Phase 3 — Move portable optimizations
 
@@ -867,6 +950,9 @@ A compiler architecture change must be validated on more than one benchmark.
 Run:
 - language test suite;
 - compiler regression tests;
+- an IR verifier after every pass in debug/validation builds;
+- differential execution of legacy and new paths on the shared supported subset, including stdout, exit status, diagnostics, and resource cleanup;
+- deterministic IR dumps and repeat-build checks for the same source, flags, and target;
 - integer edge cases;
 - floating-point edge cases;
 - bounds and memory tests;
@@ -983,6 +1069,11 @@ These need repository-level evidence before final architectural decisions:
 10. What is the actual GPU compiler pipeline, and where are tensor operations lowered?
 11. Which current optimizations improve benchmarks materially, and which are redundant or rarely triggered?
 12. What are the binary-size and compile-time costs of a minimal IR path?
+13. Where are source spans preserved across import expansion and Core 6/7/Core 8 lowering?
+14. Which current `struct`, `table`, slice, and `buf` layouts are contractual at module, FFI, and serialization boundaries?
+15. What is the smallest explicit IR model for ARC/Perceus, `defer`, `with`, arenas, and `@must_close` cleanup?
+16. What are the exact supported target triples today, and which outputs are full executables, kernel artifacts, or containers?
+17. How will compiler IR storage fail deterministically when a bounded buffer or table fills?
 
 ---
 
@@ -992,14 +1083,15 @@ The next engineering task should be a **forensic pipeline trace**, not an implem
 
 Recommended order:
 
-1. Trace `compile_program()` and the top-level compilation sequence.
-2. Trace one simple scalar function end-to-end.
+1. Trace `compile_program()` and the top-level compilation sequence, including module/import resolution and Core-level validation/lowering.
+2. Trace one simple scalar function end-to-end, including source spans and an external call/ABI boundary.
 3. Trace one loop that triggers register promotion and compare/branch fusion.
-4. Trace one AVX2 vectorized loop.
-5. Trace one tensor builtin through CPU dispatch and kernel emission.
-6. Trace the equivalent ARM64 scalar function.
-7. Draw the actual call graph and mark every point where source tokens, semantic facts, or emitted bytes are consumed.
-8. Produce an optimization inventory with columns:
+4. Trace one AVX2 vectorized loop and its scalar fallback/dispatch.
+5. Trace one tensor operation through host dispatch, kernel emission, synchronization, and error observation.
+6. Trace the equivalent ARM64 scalar function through AAPCS64 lowering and execute it natively.
+7. Trace a Core 6/7 ownership case through `strata-c67`, including `with`, a return, and cleanup.
+8. Draw the actual call graph and mark every point where source tokens, semantic facts, or emitted bytes are consumed.
+9. Produce an optimization inventory with columns:
    `name | file/function | trigger | required facts | current representation | target dependency | fallback | proposed stage | tests | benchmark`.
 
 Only after this inventory should the team freeze the exact HIR/MIR/LIR design.
@@ -1011,13 +1103,18 @@ Only after this inventory should the team freeze the exact HIR/MIR/LIR design.
 The architecture is considered implemented when:
 
 - the compiler has an explicit, verifiable intermediate representation between semantic analysis and machine emission;
+- Core validation/lowering, module resolution, and source-map preservation have explicit contracts;
 - shared semantic and data-flow optimizations operate independently of x86/ARM instruction encoding;
+- ABI lowering, ownership cleanup, memory ordering, and public layout invariants are explicit and verifier-checked;
 - CPU backends consume the same shared middle-end representation for common language semantics;
+- GPU kernel lowering is a distinct pipeline with an explicit host/device effect boundary;
 - target-specific operations are explicit and isolated;
 - register allocation and instruction selection are backend responsibilities;
 - loop/vectorization legality is established before ISA instruction emission;
 - existing optimized kernels remain available through explicit target dispatch;
 - debug, tests, diagnostics and Core-level contracts remain correct;
+- compiler-owned IR storage has deterministic limits and failure diagnostics compatible with zero-libc self-hosting;
+- fixed-point bootstrap, compiler binary-size, and native target execution gates remain green;
 - performance is measured on representative workloads across supported targets;
 - late machine-code peepholes are limited, documented, and justified by target-specific benefits.
 
