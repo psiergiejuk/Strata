@@ -587,7 +587,7 @@ STRATA ships a **100% pure-STRATA, zero-Python binary toolchain** compiled by th
 |---|---|---:|---|
 | `stratac` | [`compiler/src/`](../compiler/src/) → `build/stratac_all.core` | 783K | Self-hosting Stage 2 compiler (`Stage 2 == Stage 3` bit-for-bit): W^X Linux ELF64 + W^X Windows PE32+ (`--windows`) + experimental `--arm64`/`--android`/`--rv32`, structured diagnostics (57 codes `E1001`–`E9006`, see [ERRORS.md](ERRORS.md)), `core1 fn`, `enum`, `Option`/`Result`/`?`, AVX2 SIMD, SHM IPC, OS threads, `scope`, `for ... in`, static UFCS Level A, `--xray`, `--json` (pass flags before `<input.core> <output_bin>`) |
 | `strata-exec` | [tools/strata_exec.core](../tools/strata_exec.core) | 80K | Zero-Python SUEF v1 loader (`memfd_create` + `execveat`, **50.6× faster** than Python) + FIPS 180-4 SHA-256 + `--inspect` JSON |
-| `strata-pack` | [tools/strata_pack.core](../tools/strata_pack.core) | 88K | Streaming SUEF v1 packer (byte-identical to Python) + RFC 4231 HMAC-SHA256 `sign` / `verify-sig` |
+| `strata-pack` | [tools/strata_pack.core](../tools/strata_pack.core) | 87K | Streaming SUEF v1 packer (byte-identical to Python) + RFC 4231 HMAC-SHA256 `sign` / `verify-sig` |
 
 The historical Stage 0 compiler (preserved in git tag `legacy-python-stage0`) also introduced **Optimizer v1.2** (automatically disabled under `-g` debug and `strata debug`):
 - **Core 2 → Core 2:** pure `i64` function inlining, Constant Folding & Propagation, Algebraic Simplification, Strength Reduction (`* 2^k → << k`), Dead Code Elimination, and Direct + Additive Tail Call Optimization (TCO).
