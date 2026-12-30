@@ -7,7 +7,7 @@ Full zero-dependency VSCode extension powered by the native zero-Python **`strat
 - **Native LSP (`strata-lsp` `0.9.110`):**
   - Live diagnostics with error codes (`E1001`, `E2001`–`E2008`, plus live `strata-core-level` `E6000`–`E6010` / `E6900`) & typo hints
   - One-click **Quick Fixes** (`did you mean 'X'?`)
-  - **Hover** docs (local `fn`/`struct`/`enum`/`type`, all 71 `std.*` modules via `///` comments, built-ins, `@attributes`)
+  - **Hover** docs (local `fn`/`struct`/`enum`/`type`, all 72 `std.*` modules via `///` comments, built-ins, `@attributes`)
   - **Completion** (triggers: `.` for `std.*` / module members, `@` for contract attributes, local symbols, keywords & built-ins)
   - **Signature Help** (triggers: `(`, `,`) with active parameter tracking
   - **Go to Definition** (same file, local modules, `std/*.core`, `import` paths)

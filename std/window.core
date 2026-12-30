@@ -1,0 +1,363 @@
+//! STRATA Standard Library: window
+//! Cross-platform native window, pixel framebuffer (`XRGB8888`), keyboard/mouse event loop,
+//! and system clipboard (`Linux` Wayland + `Windows` `USER32.dll`/`GDI32.dll`/`KERNEL32.dll`).
+//! Zero `libc`, zero heap allocations in the hot event/present loop.
+
+import std.wayland
+import std.process
+import std.sys
+
+@target(windows)
+extern "USER32.dll" fn CreateWindowExA(ex: i64, cls: i64, title: i64, style: i64, x: i64, y: i64, w: i64, h: i64, par: i64, menu: i64, inst: i64, lp: i64) -> i64
+@target(windows)
+extern "USER32.dll" fn DestroyWindow(hwnd: i64) -> i64
+@target(windows)
+extern "USER32.dll" fn IsWindow(hwnd: i64) -> i64
+@target(windows)
+extern "USER32.dll" fn ShowWindow(hwnd: i64, cmd: i64) -> i64
+@target(windows)
+extern "USER32.dll" fn PeekMessageA(msg: i64, hwnd: i64, mn: i64, mx: i64, rm: i64) -> i64
+@target(windows)
+extern "USER32.dll" fn WaitMessage() -> i64
+@target(windows)
+extern "USER32.dll" fn TranslateMessage(msg: i64) -> i64
+@target(windows)
+extern "USER32.dll" fn DispatchMessageA(msg: i64) -> i64
+@target(windows)
+extern "USER32.dll" fn GetDC(hwnd: i64) -> i64
+@target(windows)
+extern "USER32.dll" fn ReleaseDC(hwnd: i64, hdc: i64) -> i64
+@target(windows)
+extern "USER32.dll" fn GetKeyState(vk: i64) -> i64
+@target(windows)
+extern "USER32.dll" fn OpenClipboard(hwnd: i64) -> i64
+@target(windows)
+extern "USER32.dll" fn CloseClipboard() -> i64
+@target(windows)
+extern "USER32.dll" fn EmptyClipboard() -> i64
+@target(windows)
+extern "USER32.dll" fn GetClipboardData(fmt: i64) -> i64
+@target(windows)
+extern "USER32.dll" fn SetClipboardData(fmt: i64, hmem: i64) -> i64
+@target(windows)
+extern "GDI32.dll" fn StretchDIBits(hdc: i64, dx: i64, dy: i64, dw: i64, dh: i64, sx: i64, sy: i64, sw: i64, sh: i64, bits: i64, bmi: i64, usage: i64, rop: i64) -> i64
+@target(windows)
+extern "KERNEL32.dll" fn GlobalAlloc(flags: i64, nbytes: i64) -> i64
+@target(windows)
+extern "KERNEL32.dll" fn GlobalLock(hmem: i64) -> i64
+@target(windows)
+extern "KERNEL32.dll" fn GlobalUnlock(hmem: i64) -> i64
+
+# State table:
+# 0: open (0/1), 1: width, 2: height, 3: handle (wl_fd / hwnd), 4: shm_fd (linux)
+# 5: key_pending, 6: key_code, 7: key_char, 8: click_pending, 9: click_x, 10: click_y
+# 11: mouse_x, 12: mouse_y
+table _win_st[16] {
+    v: i64
+}
+
+@target(windows)
+buf _win_title[256]
+@target(windows)
+buf _win_cls[16]
+@target(windows)
+buf _win_msg[48]
+@target(windows)
+buf _win_bmi[44]
+
+@no_alloc
+fn _st_u32(p: i64, off: i64, val: i64) {
+    _z = __mem_st8(p + off, val & 255)
+    _z = __mem_st8(p + off + 1, (val >> 8) & 255)
+    _z = __mem_st8(p + off + 2, (val >> 16) & 255)
+    _z = __mem_st8(p + off + 3, (val >> 24) & 255)
+}
+
+@no_alloc
+fn _rd_u32(p: i64, off: i64) -> i64 {
+    b0 = __mem_ld8(p + off) & 255
+    b1 = __mem_ld8(p + off + 1) & 255
+    b2 = __mem_ld8(p + off + 2) & 255
+    b3 = __mem_ld8(p + off + 3) & 255
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+/// Opens a native OS window (`w x h`) with `title`. Returns 0 on success, -1 on error/headless.
+@target(linux) @no_alloc
+pub fn open(w: i64, h: i64, title: []u8) -> i64 {
+    if w <= 0 or h <= 0 { return -1 }
+    fd = wayland.connect()
+    if fd < 0 { return -1 }
+    wayland.send_get_registry(fd)
+    wayland.send_sync(fd, 3)
+    loop wayland.is_sync_done() == 0 and wayland.is_closed() == 0 {
+        wayland.poll_once(fd)
+    }
+    if wayland.is_closed() == 1 or wayland.bind_globals_sequential(fd) == 0 {
+        sys.close(fd)
+        return -1
+    }
+    wayland.send_create_surface(fd, 4, 8)
+    wayland.send_get_xdg_surface(fd, 6, 9, 8)
+    wayland.send_get_toplevel(fd, 9, 10)
+    wayland.send_set_title(fd, 10, title)
+    wayland.send_commit(fd, 8)
+    fb_bytes = w * h * 4
+    sfd = wayland.create_shm_fd(fb_bytes)
+    if sfd < 0 {
+        sys.close(fd)
+        return -1
+    }
+    wayland.send_create_pool(fd, 5, 11, sfd, fb_bytes)
+    wayland.send_create_buffer(fd, 11, 12, w, h)
+    if wayland.has_seat() == 1 {
+        wayland.send_get_pointer(fd, 7, 13)
+        wayland.send_get_keyboard(fd, 7, 14)
+    }
+    loop wayland.is_configured() == 0 and wayland.is_closed() == 0 {
+        wayland.poll_once(fd)
+    }
+    if wayland.is_closed() == 1 {
+        sys.close(sfd)
+        sys.close(fd)
+        return -1
+    }
+    _win_st.v[0] = 1
+    _win_st.v[1] = w
+    _win_st.v[2] = h
+    _win_st.v[3] = fd
+    _win_st.v[4] = sfd
+    return 0
+}
+
+@target(windows) @no_alloc
+pub fn open(w: i64, h: i64, title: []u8) -> i64 {
+    if w <= 0 or h <= 0 { return -1 }
+    cls = "STATIC"
+    for i in 0..cls.len { _win_cls[i] = cls[i] }
+    _win_cls[cls.len] = 0
+    tn = title.len
+    if tn > 255 { tn = 255 }
+    for i in 0..tn { _win_title[i] = title[i] }
+    _win_title[tn] = 0
+    # WS_OVERLAPPEDWINDOW (0x00CF0000) | WS_VISIBLE (0x10000000) = 0x10CF0000
+    hwnd = CreateWindowExA(0, _win_cls.ptr, _win_title.ptr, 0x10CF0000, 100, 100, w + 16, h + 39, 0, 0, 0, 0)
+    if hwnd == 0 { return -1 }
+    _z = ShowWindow(hwnd, 5)
+    _win_st.v[0] = 1
+    _win_st.v[1] = w
+    _win_st.v[2] = h
+    _win_st.v[3] = hwnd
+    _win_st.v[4] = 0
+    return 0
+}
+
+/// Presents a top-down `XRGB8888` pixel buffer (`w * h * 4` bytes) to the window.
+@target(linux) @no_alloc
+pub fn present(xrgb_ptr: i64, w: i64, h: i64) -> i64 {
+    if _win_st.v[0] == 0 or xrgb_ptr == 0 { return -1 }
+    fd = _win_st.v[3]
+    sfd = _win_st.v[4]
+    _z = sys.pwrite64(sfd, xrgb_ptr, w * h * 4, 0)
+    wayland.send_attach_damage_commit(fd, 8, 12, w, h)
+    return 0
+}
+
+@target(windows) @no_alloc
+pub fn present(xrgb_ptr: i64, w: i64, h: i64) -> i64 {
+    if _win_st.v[0] == 0 or xrgb_ptr == 0 { return -1 }
+    hwnd = _win_st.v[3]
+    hdc = GetDC(hwnd)
+    if hdc == 0 { return -1 }
+    for i in 0..44 { _win_bmi[i] = 0 }
+    _st_u32(_win_bmi.ptr, 0, 40)
+    _st_u32(_win_bmi.ptr, 4, w)
+    _st_u32(_win_bmi.ptr, 8, 0 - h)
+    _win_bmi[12] = 1
+    _win_bmi[14] = 32
+    _z = StretchDIBits(hdc, 0, 0, w, h, 0, 0, w, h, xrgb_ptr, _win_bmi.ptr, 0, 0x00CC0020)
+    _z = ReleaseDC(hwnd, hdc)
+    return 0
+}
+
+/// Non-blocking event poll. Updates key, click, mouse, and close state.
+@target(linux) @no_alloc
+pub fn poll() -> i64 {
+    if _win_st.v[0] == 0 { return 0 }
+    wayland.poll_once(_win_st.v[3])
+    if wayland.is_closed() == 1 { _win_st.v[0] = 0 }
+    if wayland.take_key() == 1 {
+        kc = wayland.key_code()
+        _win_st.v[5] = 1
+        _win_st.v[6] = kc
+        _win_st.v[7] = wayland.evdev_to_ascii_shifted(kc, wayland.shift_down())
+    }
+    if wayland.take_click() == 1 {
+        _win_st.v[8] = 1
+        _win_st.v[9] = wayland.click_x()
+        _win_st.v[10] = wayland.click_y()
+        _win_st.v[11] = _win_st.v[9]
+        _win_st.v[12] = _win_st.v[10]
+    }
+    return 0
+}
+
+@target(windows) @no_alloc
+pub fn poll() -> i64 {
+    if _win_st.v[0] == 0 { return 0 }
+    hwnd = _win_st.v[3]
+    if IsWindow(hwnd) == 0 { _win_st.v[0] = 0; return 0 }
+    loop PeekMessageA(_win_msg.ptr, 0, 0, 0, 1) != 0 {
+        msg = _rd_u32(_win_msg.ptr, 8)
+        wp = __mem_ld64(_win_msg.ptr + 16)
+        lp = __mem_ld64(_win_msg.ptr + 24)
+        if msg == 16 or msg == 18 {
+            _win_st.v[0] = 0
+        } else if msg == 256 {
+            _win_st.v[5] = 1
+            _win_st.v[6] = wp & 0xFFFF
+        } else if msg == 258 {
+            _win_st.v[5] = 1
+            _win_st.v[7] = wp & 0xFF
+        } else if msg == 512 {
+            _win_st.v[11] = lp & 0xFFFF
+            _win_st.v[12] = (lp >> 16) & 0xFFFF
+        } else if msg == 513 {
+            _win_st.v[8] = 1
+            _win_st.v[9] = lp & 0xFFFF
+            _win_st.v[10] = (lp >> 16) & 0xFFFF
+            _win_st.v[11] = _win_st.v[9]
+            _win_st.v[12] = _win_st.v[10]
+        }
+        _z = TranslateMessage(_win_msg.ptr)
+        _z = DispatchMessageA(_win_msg.ptr)
+    }
+    if IsWindow(hwnd) == 0 { _win_st.v[0] = 0 }
+    return 0
+}
+
+/// Blocks until the next OS event arrives (0% CPU idle), then dispatches it.
+@target(linux) @no_alloc
+pub fn wait() -> i64 {
+    if _win_st.v[0] == 0 { return 0 }
+    wayland.poll_wait(_win_st.v[3])
+    return poll()
+}
+
+@target(windows) @no_alloc
+pub fn wait() -> i64 {
+    if _win_st.v[0] == 0 { return 0 }
+    _z = WaitMessage()
+    return poll()
+}
+
+/// Closes the window and releases OS handles.
+@target(linux) @no_alloc
+pub fn close() -> i64 {
+    if _win_st.v[0] == 0 { return 0 }
+    if _win_st.v[4] >= 0 { sys.close(_win_st.v[4]) }
+    if _win_st.v[3] >= 0 { sys.close(_win_st.v[3]) }
+    _win_st.v[0] = 0
+    return 0
+}
+
+@target(windows) @no_alloc
+pub fn close() -> i64 {
+    if _win_st.v[0] == 0 { return 0 }
+    if _win_st.v[3] != 0 { _z = DestroyWindow(_win_st.v[3]) }
+    _win_st.v[0] = 0
+    return 0
+}
+
+@no_alloc pub fn is_open() -> i64 = _win_st.v[0]
+@no_alloc pub fn width() -> i64 = _win_st.v[1]
+@no_alloc pub fn height() -> i64 = _win_st.v[2]
+@no_alloc pub fn key_code() -> i64 = _win_st.v[6]
+@no_alloc pub fn key_char() -> i64 = _win_st.v[7]
+@no_alloc pub fn click_x() -> i64 = _win_st.v[9]
+@no_alloc pub fn click_y() -> i64 = _win_st.v[10]
+@no_alloc pub fn mouse_x() -> i64 = _win_st.v[11]
+@no_alloc pub fn mouse_y() -> i64 = _win_st.v[12]
+
+@no_alloc
+pub fn take_key() -> i64 {
+    if _win_st.v[5] == 1 { _win_st.v[5] = 0; return 1 }
+    return 0
+}
+
+@no_alloc
+pub fn take_click() -> i64 {
+    if _win_st.v[8] == 1 { _win_st.v[8] = 0; return 1 }
+    return 0
+}
+
+@target(linux) @no_alloc pub fn mod_shift() -> i64 = wayland.shift_down()
+@target(linux) @no_alloc pub fn mod_ctrl() -> i64 = wayland.ctrl_down()
+@target(linux) @no_alloc pub fn mod_alt() -> i64 = wayland.alt_down()
+
+@target(windows) @no_alloc
+pub fn mod_shift() -> i64 {
+    if (GetKeyState(16) & 0x8000) != 0 { return 1 }
+    return 0
+}
+@target(windows) @no_alloc
+pub fn mod_ctrl() -> i64 {
+    if (GetKeyState(17) & 0x8000) != 0 { return 1 }
+    return 0
+}
+@target(windows) @no_alloc
+pub fn mod_alt() -> i64 {
+    if (GetKeyState(18) & 0x8000) != 0 { return 1 }
+    return 0
+}
+
+/// Reads plain text from the system clipboard into `dst[0..cap]`. Returns byte length or -1.
+@target(linux) @no_alloc
+pub fn clipboard_get(dst: i64, cap: i64) -> i64 {
+    return process.run_capture("wl-paste -n 2>/dev/null || xclip -o -selection clipboard 2>/dev/null", dst, cap)
+}
+
+@target(windows) @no_alloc
+pub fn clipboard_get(dst: i64, cap: i64) -> i64 {
+    if dst == 0 or cap <= 0 { return -1 }
+    if OpenClipboard(0) == 0 { return -1 }
+    hd = GetClipboardData(1)
+    if hd == 0 { _z = CloseClipboard(); return 0 }
+    sp = GlobalLock(hd)
+    if sp == 0 { _z = CloseClipboard(); return -1 }
+    n = 0
+    loop n < cap {
+        b = __mem_ld8(sp + n) & 255
+        if b == 0 { break }
+        _z = __mem_st8(dst + n, b)
+        n += 1
+    }
+    _z = GlobalUnlock(hd)
+    _z = CloseClipboard()
+    return n
+}
+
+/// Writes `len` bytes of plain text from `src` to the system clipboard. Returns 0 on success, -1 on error.
+@target(windows) @no_alloc
+pub fn clipboard_set(src: i64, len: i64) -> i64 {
+    if src == 0 or len < 0 { return -1 }
+    if OpenClipboard(0) == 0 { return -1 }
+    _z = EmptyClipboard()
+    hm = GlobalAlloc(66, len + 1)
+    if hm == 0 { _z = CloseClipboard(); return -1 }
+    dp = GlobalLock(hm)
+    if dp == 0 { _z = CloseClipboard(); return -1 }
+    for i in 0..len { _z = __mem_st8(dp + i, __mem_ld8(src + i) & 255) }
+    _z = __mem_st8(dp + len, 0)
+    _z = GlobalUnlock(hm)
+    res = SetClipboardData(1, hm)
+    _z = CloseClipboard()
+    if res == 0 { return -1 }
+    return 0
+}
+
+@target(linux) @no_alloc
+pub fn clipboard_set(src: i64, len: i64) -> i64 {
+    _ = src; _ = len
+    return -1
+}

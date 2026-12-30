@@ -1,6 +1,6 @@
-# STRATA Standard Library Reference (71 Modules)
+# STRATA Standard Library Reference (72 Modules)
 
-Complete reference for all **71** `std.*` modules (`71/71` pass `strata core-level --check-imports` with zero `E6010` / `E6900`). Every module is opt-in and **tree-shaken to 0 bytes** when unused. Zero `extern "C"`, zero `malloc()`, zero `free()` (enforced by Golden Rule G4).
+Complete reference for all **72** `std.*` modules (`72/72` pass `strata core-level --check-imports` with zero `E6010` / `E6900`). Every module is opt-in and **tree-shaken to 0 bytes** when unused. Zero `extern "C"`, zero `malloc()`, zero `free()` (enforced by Golden Rule G4).
 
 Import syntax: `import std.<name>` — called via `<name>.<fn>(...)`.
 
@@ -16,7 +16,7 @@ Import syntax: `import std.<name>` — called via `<name>.<fn>(...)`.
 | **Concurrency & IPC** | `atomic`, `sync`, `channel`, `ipc` |
 | **Networking** | `net` (v2), `http` |
 | **Crypto, Integrity & Packages** | `crypto`, `sha256`, `spkg`, `uuid`, `rand`, `bits` |
-| **Graphics, Media, GUI & Compute** | `gfx`, `wayland`, `ui`, `text_input`, `image`, `png`, `audio`, `tensor`, `spirv`, `vulkan`, `cuda`, `xla` |
+| **Graphics, Media, GUI & Compute** | `gfx`, `wayland`, `window`, `ui`, `text_input`, `image`, `png`, `audio`, `tensor`, `spirv`, `vulkan`, `cuda`, `xla` |
 | **2D Games, Math & Geometry** | `game`, `physics2d`, `particles`, `tween`, `vec`, `math` |
 | **Observability** | `log`, `dev` |
 | **Core 8 Blocks** | `blocks` |
@@ -146,15 +146,15 @@ why this note used to say otherwise.)*
 ### `std.os` (`31` L, `@target(linux|windows)`)
 - `getpid() -> i64`, `time() -> i64`, `envp() -> i64` (Windows uses `extern "KERNEL32.dll" fn GetCurrentProcessId()`).
 
-### `std.env` (`43` L) — Zero-Syscall Process Environment (`envp`)
-- `envp_ptr() -> i64`, `get_raw(key: []u8) -> (i64, i64)`, `get(key: []u8) -> []u8`. Safe under `--protect` (`PR_SET_DUMPABLE=0`) and `--emit-seccomp` (reads kernel `envp` directly, no `/proc/self/environ`).
+### `std.env` (`65` L, `@target(linux|windows)`) — Cross-Platform Process Environment
+- `envp_ptr() -> i64`, `get_raw(key: []u8) -> (i64, i64)`, `get(key: []u8) -> []u8`. Linux reads kernel `envp` directly (no `/proc/self/environ`, safe under `--protect` and `--emit-seccomp`); Windows uses `KERNEL32.dll!GetEnvironmentVariableA`.
 
 ### `std.file` (`287` L) — Slice-Path File Utilities
 - `exists(p: []u8) -> i64`, `is_dir(p: []u8) -> i64`, `is_reg(p: []u8) -> i64`, `file_size(p: []u8) -> i64`, `stat_mtime(p: []u8) -> i64`, `mkdir_p(p: []u8, mode: i64) -> i64`, `unlink(p: []u8) -> i64`, `can_read(p: []u8) -> i64`, `write_text(p: []u8, data: []u8) -> i64`, `append_text(p: []u8, data: []u8) -> i64`, `write_exec(p: []u8, data: []u8) -> i64`, `copy_file(src_path: []u8, dst_path: []u8) -> i64`, `read_cstr(path_ptr: i64, dst: i64, cap: i64) -> i64`, `read_all(path: []u8, dst: i64, cap: i64) -> i64`.
 - `copy_fast(src: []u8, dst: []u8) -> i64` — `copy_file_range` in 1 MiB chunks, falling back to `copy_file` on `EOPNOTSUPP`/`ENOSYS`/`EXDEV`/`EINVAL`; data never enters user space on the fast path.
 
-### `std.fs` (`208` L) — Pointer-Path Filesystem & Stat Helpers
-- `rd_u8(addr)`, `rd_u16(addr)`, `rd_u32(addr)`, `stat_mode(path_ptr)`, `exists(path_ptr)`, `is_dir(path_ptr)`, `is_reg(path_ptr)`, `is_symlink(path_ptr)`, `file_size(path_ptr)`, `stat_mtime(path_ptr)`, `mkdir_p(path_ptr, mode)`, `rm_rf(path_ptr)`.
+### `std.fs` (`411` L, `@target(linux|windows)`) — Cross-Platform Filesystem & Directory Helpers
+- `rd_u8(addr)`, `rd_u16(addr)`, `rd_u32(addr)`, `stat_mode(path_ptr)`, `exists(path_ptr)`, `is_dir(path_ptr)`, `is_reg(path_ptr)`, `is_symlink(path_ptr)`, `file_size(path_ptr)`, `stat_mtime(path_ptr)`, `mkdir_p(path_ptr, mode)`, `rm_rf(path_ptr)`, `list_dir(path_ptr, dst, cap)`. Linux uses `lstat`/`getdents64`; Windows uses `KERNEL32.dll` (`GetFileAttributesExA`, `FindFirstFileA`/`FindNextFileA`, `CreateDirectoryA`, `RemoveDirectoryA`, `DeleteFileA`).
 
 ### `std.io` (`169` L) — Buffered Reader & Writer
 - `writer_init(ctx_ptr, fd, buf_ptr, cap) -> i64`, `writer_flush(ctx_ptr) -> i64`, `write_byte(ctx_ptr, b) -> i64`, `write_mem(ctx_ptr, src_ptr, n) -> i64`, `write_str(ctx_ptr, s: []u8) -> i64`, `write_i64(ctx_ptr, val) -> i64`.
@@ -163,9 +163,9 @@ why this note used to say otherwise.)*
 ### `std.path` (`131` L) — Pure Path Helpers
 - `is_abs(p: []u8) -> i64`, `basename(p: []u8) -> []u8`, `dirname(p: []u8) -> []u8`, `ext(p: []u8) -> []u8`, `has_ext(p: []u8, e: []u8) -> i64`.
 
-### `std.process` (`255` L, `@target(linux|windows)`)
-- Cross-target: `pid() -> i64`, `run(cmd: []u8) -> i64`.
-- Linux: `ppid()`, `uid()`, `euid()`, `gid()`, `fork()`, `wait(pid: i64) -> i64`, `spawn_detached(cmd: []u8) -> i64`, `run_capture(cmd: []u8, dst: i64, cap: i64) -> i64`.
+### `std.process` (`431` L, `@target(linux|windows)`)
+- Cross-target: `pid() -> i64`, `ppid()`, `uid()`, `euid()`, `gid()`, `run(cmd: []u8) -> i64`, `run_capture(cmd: []u8, dst: i64, cap: i64) -> i64`, `spawn_detached(cmd: []u8) -> i64`, `wait(pid: i64) -> i64`, `kill(pid: i64) -> i64` (Linux: `fork`/`execve`/`pipe`/`wait4`; Windows: `CreateProcessA` + `CreatePipe` + `ReadFile` + `WaitForSingleObject`).
+- Linux-only: `fork() -> i64`.
 
 ### `std.time` (`54` L)
 - `unix() -> i64`, `monotonic_ns() -> i64`, `monotonic_ms() -> i64`, `sleep_ms(ms: i64) -> i64`.
@@ -247,6 +247,11 @@ Zero-libc networking with a **32-slot lock-free `atomic.cas` scratch pool** for 
 - Connection & events: `resolve_socket_path`, `connect`, `create_shm_fd`, `process_events`, `poll_once`, `poll_wait`, `bind_globals_sequential`, `is_sync_done`, `is_configured`, `is_closed`, `has_seat`, `is_maximized`, `toggle_maximize`, `cfg_w`, `cfg_h`, `clear_cfg`, `take_click`, `click_x`, `click_y`, `take_key`, `key_code`, `held_key`, `last_key_shift`, `shift_down`, `ctrl_down`, `alt_down`, `super_down`, `evdev_to_ascii`, `evdev_to_ascii_shifted`, `take_motion`, `take_release`, `mouse_x`, `mouse_y`, `pointer_inside`, `take_axis`, `axis_val`, `last_button`, `request_close`.
 - Clipboard: `has_data_manager`, `bind_data_manager`, `send_create_data_source`, `send_get_data_device`, `send_offer_mime`, `send_set_selection`, `send_offer_receive`, `data_offer_id`, `set_data_offer_id`, `clip_set_out(ptr, n)`, `clip_announce(fd)`, `clip_offer_available()`, `clip_request(fd, timeout_ms)`, `clip_in_ptr()`, `clip_is_uri()`.
 - High-level window helpers: `win_open(title, w, h, byte_size)`, `win_resize(new_w, new_h, byte_size)`, `win_present(fb_ptr, byte_size)`, `win_close()`.
+
+### `std.window` (`363` L, `@target(linux|windows)`) — Cross-Platform Window, Input & Clipboard
+- Lifecycle & XRGB8888 presentation: `open(w, h, title) -> i64`, `present(xrgb_ptr, w, h) -> i64`, `close() -> i64`, `is_open() -> i64`, `width() -> i64`, `height() -> i64`.
+- Event loop & input: `poll() -> i64`, `wait() -> i64`, `take_key()`, `key_code()`, `key_char()`, `take_click()`, `click_x()`, `click_y()`, `mouse_x()`, `mouse_y()`, `mod_shift()`, `mod_ctrl()`, `mod_alt()`.
+- System clipboard: `clipboard_get(dst, cap) -> i64`, `clipboard_set(src, len) -> i64` (Linux: Wayland + `wl-paste`/`xclip`; Windows: `USER32.dll`/`GDI32.dll`/`KERNEL32.dll` `CreateWindowExA`, `StretchDIBits`, `PeekMessageA`, `OpenClipboard`/`GetClipboardData`/`SetClipboardData`).
 
 ### `std.ui` (`1,468` L) & `std.ui_render` (`318` L) — Cross-Platform Widget Toolkit + Headless Testing
 - Internal split: `std.ui_render` holds software/XRGB rendering helpers backing `std.ui` (re-exported via `import std.ui`).

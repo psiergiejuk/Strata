@@ -1,9 +1,33 @@
 //! STRATA Standard Library: fs
-//! Zero-libc, zero-heap filesystem inspection and recursive operations (Linux x86-64).
-//! Uses `lstat(2)` so directory traversal and `rm_rf` never follow symlinks.
+//! Cross-platform, zero-libc, zero-heap filesystem inspection and recursive operations
+//! (Linux x86-64 `lstat`/`getdents64` + Windows x86-64 `KERNEL32.dll`).
 
 import std.atomic
 import std.sys
+
+@target(windows)
+extern "KERNEL32.dll" fn GetFileAttributesA(path: i64) -> i64
+@target(windows)
+extern "KERNEL32.dll" fn GetFileAttributesExA(path: i64, level: i64, info: i64) -> i64
+@target(windows)
+extern "KERNEL32.dll" fn CreateDirectoryA(path: i64, sa: i64) -> i64
+@target(windows)
+extern "KERNEL32.dll" fn RemoveDirectoryA(path: i64) -> i64
+@target(windows)
+extern "KERNEL32.dll" fn DeleteFileA(path: i64) -> i64
+@target(windows)
+extern "KERNEL32.dll" fn FindFirstFileA(pat: i64, data: i64) -> i64
+@target(windows)
+extern "KERNEL32.dll" fn FindNextFileA(h: i64, data: i64) -> i64
+@target(windows)
+extern "KERNEL32.dll" fn FindClose(h: i64) -> i64
+
+@target(windows)
+buf _fs_win_attr[48]
+@target(windows)
+buf _fs_win_find[352]
+@target(windows)
+buf _fs_win_pat[4096]
 
 buf _fs_stat[144]
 buf _fs_dents[8192]
@@ -36,13 +60,22 @@ fn stat_mode(path_ptr: i64) -> i64 {
     return rd_u32(sys.slice_ptr(sl) + 24)
 }
 
-@target(linux) @no_alloc
+@target(windows) @no_alloc
+fn stat_mode(path_ptr: i64) -> i64 {
+    attr = GetFileAttributesA(path_ptr) & 0xFFFFFFFF
+    if attr == 4294967295 { return -1 }
+    if (attr & 1024) != 0 { return 40960 }
+    if (attr & 16) != 0 { return 16384 }
+    return 32768
+}
+
+@no_alloc
 fn exists(path_ptr: i64) -> i64 {
     if stat_mode(path_ptr) >= 0 { return 1 }
     return 0
 }
 
-@target(linux) @no_alloc
+@no_alloc
 fn is_dir(path_ptr: i64) -> i64 {
     m = stat_mode(path_ptr)
     if m < 0 { return 0 }
@@ -50,7 +83,7 @@ fn is_dir(path_ptr: i64) -> i64 {
     return 0
 }
 
-@target(linux) @no_alloc
+@no_alloc
 fn is_reg(path_ptr: i64) -> i64 {
     m = stat_mode(path_ptr)
     if m < 0 { return 0 }
@@ -58,7 +91,7 @@ fn is_reg(path_ptr: i64) -> i64 {
     return 0
 }
 
-@target(linux) @no_alloc
+@no_alloc
 fn is_symlink(path_ptr: i64) -> i64 {
     m = stat_mode(path_ptr)
     if m < 0 { return 0 }
@@ -74,13 +107,30 @@ fn file_size(path_ptr: i64) -> i64 {
     return atomic.load(st_ptr + 48)
 }
 
-/// Returns modification time (`st_mtime`, Unix seconds) on Linux x86-64, or -1 on error.
+@target(windows) @no_alloc
+fn file_size(path_ptr: i64) -> i64 {
+    if GetFileAttributesExA(path_ptr, 0, _fs_win_attr.ptr) == 0 { return -1 }
+    hi = rd_u32(_fs_win_attr.ptr + 28)
+    lo = rd_u32(_fs_win_attr.ptr + 32)
+    return (hi << 32) | lo
+}
+
+/// Returns modification time (`st_mtime`, Unix seconds), or -1 on error.
 @target(linux) @no_alloc
 fn stat_mtime(path_ptr: i64) -> i64 {
     sl = _fs_stat[0..144]
     st_ptr = sys.slice_ptr(sl)
     if sys.lstat(path_ptr, st_ptr) < 0 { return -1 }
     return atomic.load(st_ptr + 88)
+}
+
+@target(windows) @no_alloc
+fn stat_mtime(path_ptr: i64) -> i64 {
+    if GetFileAttributesExA(path_ptr, 0, _fs_win_attr.ptr) == 0 { return -1 }
+    lo = rd_u32(_fs_win_attr.ptr + 20)
+    hi = rd_u32(_fs_win_attr.ptr + 24)
+    ft = (hi << 32) | lo
+    return (ft / 10000000) - 11644473600
 }
 
 @target(linux) @no_alloc
@@ -205,4 +255,157 @@ fn rm_rf(path_ptr: i64) -> i64 {
         sys.close(dfd)
     }
     return 0
+}
+
+@target(windows) @no_alloc
+fn mkdir_p(path_ptr: i64, mode: i64) -> i64 {
+    _ = mode
+    p = 0
+    loop p < 4090 {
+        c = rd_u8(path_ptr + p)
+        if c == 0 { break }
+        if (c == 47 or c == 92) and p > 0 {
+            if not (p == 2 and _fs_path[1] == 58) {
+                _fs_path[p] = 0
+                _z = CreateDirectoryA(_fs_path.ptr, 0)
+            }
+        }
+        _fs_path[p] = c
+        p += 1
+    }
+    if p == 0 { return -1 }
+    _fs_path[p] = 0
+    if CreateDirectoryA(_fs_path.ptr, 0) != 0 { return 0 }
+    if is_dir(_fs_path.ptr) == 1 { return 0 }
+    return -1
+}
+
+@target(windows) @no_alloc
+fn rm_rf(path_ptr: i64) -> i64 {
+    m = stat_mode(path_ptr)
+    if m < 0 { return 0 }
+    if (m & 61440) != 16384 {
+        if DeleteFileA(path_ptr) != 0 { return 0 }
+        return -1
+    }
+    plen = 0
+    loop plen < 4090 and rd_u8(path_ptr + plen) != 0 {
+        _fs_dirs[plen] = rd_u8(path_ptr + plen)
+        plen += 1
+    }
+    if plen == 0 { return -1 }
+    dpos = plen; sp = 1
+    _fs_stk.off[0] = 0; _fs_stk.len[0] = plen; _fs_stk.visited[0] = 0
+    loop sp > 0 {
+        top = sp - 1; coff = _fs_stk.off[top]; clen = _fs_stk.len[top]; vis = _fs_stk.visited[top]
+        for k in 0..clen { _fs_path[k] = _fs_dirs[coff + k] }
+        _fs_path[clen] = 0
+        if vis == 1 {
+            if RemoveDirectoryA(_fs_path.ptr) == 0 { return -1 }
+            sp -= 1
+            continue
+        }
+        _fs_stk.visited[top] = 1
+        for k in 0..clen { _fs_win_pat[k] = _fs_dirs[coff + k] }
+        pp = clen
+        if pp > 0 and _fs_win_pat[pp - 1] != 92 and _fs_win_pat[pp - 1] != 47 { _fs_win_pat[pp] = 92; pp += 1 }
+        _fs_win_pat[pp] = 42; _fs_win_pat[pp + 1] = 0
+        hf = FindFirstFileA(_fs_win_pat.ptr, _fs_win_find.ptr)
+        if hf == -1 { continue }
+        loop 1 == 1 {
+            nptr = _fs_win_find.ptr + 44
+            nlen = 0
+            loop rd_u8(nptr + nlen) != 0 { nlen += 1 }
+            skip = 0
+            if nlen == 1 and rd_u8(nptr) == 46 { skip = 1 }
+            if nlen == 2 and rd_u8(nptr) == 46 and rd_u8(nptr + 1) == 46 { skip = 1 }
+            if skip == 0 {
+                cp = clen
+                for k in 0..clen { _fs_path[k] = _fs_dirs[coff + k] }
+                if cp > 0 and _fs_path[cp - 1] != 92 and _fs_path[cp - 1] != 47 { _fs_path[cp] = 92; cp += 1 }
+                for k in 0..nlen { if cp < 4090 { _fs_path[cp] = rd_u8(nptr + k); cp += 1 } }
+                _fs_path[cp] = 0
+                attr = rd_u32(_fs_win_find.ptr)
+                if (attr & 16) != 0 and (attr & 1024) == 0 {
+                    if sp >= 64 or dpos + cp >= 32760 { _z = FindClose(hf); return -1 }
+                    no = dpos
+                    for k in 0..cp { _fs_dirs[no + k] = _fs_path[k] }
+                    dpos = no + cp
+                    _fs_stk.off[sp] = no; _fs_stk.len[sp] = cp; _fs_stk.visited[sp] = 0; sp += 1
+                } else {
+                    _z = DeleteFileA(_fs_path.ptr)
+                }
+            }
+            if FindNextFileA(hf, _fs_win_find.ptr) == 0 { break }
+        }
+        _z = FindClose(hf)
+    }
+    return 0
+}
+
+/// Lists directory entries (excluding `.` and `..`) separated by `\n` into `dst[0..cap]`.
+/// Returns bytes written or -1 on error. Works identically on Linux (`getdents64`) and Windows (`FindFirstFileA`).
+@target(linux) @no_alloc
+fn list_dir(path_ptr: i64, dst: i64, cap: i64) -> i64 {
+    if path_ptr == 0 or dst == 0 or cap <= 0 { return -1 }
+    dfd = sys.open(path_ptr, 0, 0)
+    if dfd < 0 { return -1 }
+    dent_sl = _fs_dents[0..8192]
+    dent_ptr = sys.slice_ptr(dent_sl)
+    out = 0
+    loop 1 == 1 {
+        nr = sys.getdents64(dfd, dent_ptr, 8192)
+        if nr <= 0 { break }
+        dp = 0
+        loop dp < nr {
+            reclen = rd_u16(dent_ptr + dp + 16)
+            if reclen <= 0 { break }
+            nptr = dent_ptr + dp + 19
+            nlen = 0
+            loop rd_u8(nptr + nlen) != 0 { nlen += 1 }
+            skip = 0
+            if nlen == 1 and rd_u8(nptr) == 46 { skip = 1 }
+            if nlen == 2 and rd_u8(nptr) == 46 and rd_u8(nptr + 1) == 46 { skip = 1 }
+            if skip == 0 and out + nlen + 1 <= cap {
+                for k in 0..nlen { _z = __mem_st8(dst + out + k, rd_u8(nptr + k)) }
+                _z = __mem_st8(dst + out + nlen, 10)
+                out += nlen + 1
+            }
+            dp += reclen
+        }
+    }
+    sys.close(dfd)
+    return out
+}
+
+@target(windows) @no_alloc
+fn list_dir(path_ptr: i64, dst: i64, cap: i64) -> i64 {
+    if path_ptr == 0 or dst == 0 or cap <= 0 { return -1 }
+    pp = 0
+    loop pp < 4090 and rd_u8(path_ptr + pp) != 0 {
+        _fs_win_pat[pp] = rd_u8(path_ptr + pp)
+        pp += 1
+    }
+    if pp == 0 { return -1 }
+    if _fs_win_pat[pp - 1] != 92 and _fs_win_pat[pp - 1] != 47 { _fs_win_pat[pp] = 92; pp += 1 }
+    _fs_win_pat[pp] = 42; _fs_win_pat[pp + 1] = 0
+    hf = FindFirstFileA(_fs_win_pat.ptr, _fs_win_find.ptr)
+    if hf == -1 { return -1 }
+    out = 0
+    loop 1 == 1 {
+        nptr = _fs_win_find.ptr + 44
+        nlen = 0
+        loop rd_u8(nptr + nlen) != 0 { nlen += 1 }
+        skip = 0
+        if nlen == 1 and rd_u8(nptr) == 46 { skip = 1 }
+        if nlen == 2 and rd_u8(nptr) == 46 and rd_u8(nptr + 1) == 46 { skip = 1 }
+        if skip == 0 and out + nlen + 1 <= cap {
+            for k in 0..nlen { _z = __mem_st8(dst + out + k, rd_u8(nptr + k)) }
+            _z = __mem_st8(dst + out + nlen, 10)
+            out += nlen + 1
+        }
+        if FindNextFileA(hf, _fs_win_find.ptr) == 0 { break }
+    }
+    _z = FindClose(hf)
+    return out
 }

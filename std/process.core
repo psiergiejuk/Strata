@@ -35,41 +35,62 @@ extern "KERNEL32.dll" fn GetExitCodeProcess(h: i64, out_code: i64) -> i64
 extern "KERNEL32.dll" fn CloseHandle(h: i64) -> i64
 
 @target(windows)
+extern "KERNEL32.dll" fn CreatePipe(h_read: i64, h_write: i64, sa: i64, sz: i64) -> i64
+
+@target(windows)
+extern "KERNEL32.dll" fn SetHandleInformation(h: i64, mask: i64, flags: i64) -> i64
+
+@target(windows)
+extern "KERNEL32.dll" fn ReadFile(h: i64, buf_p: i64, nbytes: i64, nread_p: i64, ov: i64) -> i64
+
+@target(windows)
 fn pid() -> i64 {
     return GetCurrentProcessId()
 }
 
-/// Returns parent process ID (Linux sys_getppid = 110).
+/// Returns parent process ID (Linux sys_getppid = 110; 0 on Windows).
+@target(linux)
 @arch(x86_64)
 core1 fn ppid() -> i64 clobbers(rax, rcx, r11) {
     rax = 110
     syscall
     ret
 }
+@target(windows) @no_alloc
+fn ppid() -> i64 = 0
 
-/// Returns real user ID (Linux sys_getuid = 102).
+/// Returns real user ID (Linux sys_getuid = 102; 0 on Windows).
+@target(linux)
 @arch(x86_64)
 core1 fn uid() -> i64 clobbers(rax, rcx, r11) {
     rax = 102
     syscall
     ret
 }
+@target(windows) @no_alloc
+fn uid() -> i64 = 0
 
-/// Returns effective user ID (Linux sys_geteuid = 107).
+/// Returns effective user ID (Linux sys_geteuid = 107; 0 on Windows).
+@target(linux)
 @arch(x86_64)
 core1 fn euid() -> i64 clobbers(rax, rcx, r11) {
     rax = 107
     syscall
     ret
 }
+@target(windows) @no_alloc
+fn euid() -> i64 = 0
 
-/// Returns real group ID (Linux sys_getgid = 104).
+/// Returns real group ID (Linux sys_getgid = 104; 0 on Windows).
+@target(linux)
 @arch(x86_64)
 core1 fn gid() -> i64 clobbers(rax, rcx, r11) {
     rax = 104
     syscall
     ret
 }
+@target(windows) @no_alloc
+fn gid() -> i64 = 0
 
 buf _proc_cmd[1024]
 buf _proc_status[16]
@@ -85,12 +106,19 @@ buf _win_si[104]
 buf _win_pi[24]
 @target(windows)
 buf _win_ec[8]
+@target(windows)
+buf _win_sa[24]
+@target(windows)
+buf _win_pipes[16]
+@target(windows)
+buf _win_nread[8]
 
 @no_alloc
 fn _rd_u32_p(b_off: i64) -> i64 {
     return _proc_pipe[b_off] | (_proc_pipe[b_off + 1] << 8) | (_proc_pipe[b_off + 2] << 16) | (_proc_pipe[b_off + 3] << 24)
 }
 
+@target(linux)
 @arch(x86_64)
 core1 fn _sys_execve(path_ptr: i64, argv_ptr: i64, envp_ptr: i64) -> i64 clobbers(rax, rcx, r11) {
     rax = 59
@@ -105,6 +133,7 @@ core1 fn _slice_ptr(s: []u8) -> i64 clobbers(rax) {
 }
 
 /// Forks the current process on Linux (sys_fork = 57). Returns 0 in child, child PID in parent.
+@target(linux)
 @arch(x86_64)
 core1 fn fork() -> i64 clobbers(rax, rcx, r11) {
     rax = 57
@@ -112,6 +141,7 @@ core1 fn fork() -> i64 clobbers(rax, rcx, r11) {
     ret
 }
 
+@target(linux)
 @arch(x86_64)
 core1 fn _sys_wait4(pid: i64, status_ptr: i64, opts: i64, rusage: i64) -> i64 clobbers(rax, rcx, r10, r11) {
     r10 = rcx
@@ -203,20 +233,76 @@ fn spawn_detached(cmd: []u8) -> i64 {
 
 /// Runs a subprocess command and waits for it to finish, returning its exit code.
 /// - Linux: `fork` + `execve("/bin/sh", ["-c", cmd])` + `wait4`
-/// - Windows: `CreateProcessA` + `WaitForSingleObject` + `GetExitCodeProcess`
+/// - Windows: `CreateProcessA("cmd.exe /c <cmd>")` + `WaitForSingleObject` + `GetExitCodeProcess`
 @target(windows)
-fn run(cmd: []u8) -> i64 {
+@no_alloc
+fn _prep_win_cmd(cmd: []u8) {
+    pfx = "cmd.exe /c "
+    for i in 0..pfx.len { _proc_cmd[i] = pfx[i] }
     n = cmd.len
-    if n > 1023 {
-        n = 1023
+    if n > 1012 { n = 1012 }
+    for i in 0..n { _proc_cmd[pfx.len + i] = cmd[i] }
+    _proc_cmd[pfx.len + n] = 0
+}
+
+@target(windows)
+@no_alloc
+fn run(cmd: []u8) -> i64 {
+    _prep_win_cmd(cmd)
+    for i in 0..104 { _win_si[i] = 0 }
+    _win_si[0] = 104
+    for i in 0..24 { _win_pi[i] = 0 }
+    ok = CreateProcessA(0, _proc_cmd.ptr, 0, 0, 0, 0x08000000, 0, 0, _win_si.ptr, _win_pi.ptr)
+    if ok == 0 { return -1 }
+    hp = __mem_ld64(_win_pi.ptr)
+    ht = __mem_ld64(_win_pi.ptr + 8)
+    _z = WaitForSingleObject(hp, 4294967295)
+    for i in 0..8 { _win_ec[i] = 0 }
+    ec_ok = GetExitCodeProcess(hp, _win_ec.ptr)
+    if ht != 0 { _z = CloseHandle(ht) }
+    if hp != 0 { _z = CloseHandle(hp) }
+    if ec_ok == 0 { return -1 }
+    return _win_ec[0] | (_win_ec[1] << 8) | (_win_ec[2] << 16) | (_win_ec[3] << 24)
+}
+
+@target(windows)
+@no_alloc
+fn run_capture(cmd: []u8, dst: i64, cap: i64) -> i64 {
+    if dst == 0 or cap <= 0 { return -1 }
+    _prep_win_cmd(cmd)
+    for i in 0..24 { _win_sa[i] = 0 }
+    _win_sa[0] = 24
+    _win_sa[16] = 1
+    for i in 0..16 { _win_pipes[i] = 0 }
+    if CreatePipe(_win_pipes.ptr, _win_pipes.ptr + 8, _win_sa.ptr, 0) == 0 { return -1 }
+    hr = __mem_ld64(_win_pipes.ptr)
+    hw = __mem_ld64(_win_pipes.ptr + 8)
+    _z = SetHandleInformation(hr, 1, 0)
+    for i in 0..104 { _win_si[i] = 0 }
+    _win_si[0] = 104
+    _win_si[60] = 0
+    _win_si[61] = 1
+    _z = __mem_st64(_win_si.ptr + 88, hw)
+    _z = __mem_st64(_win_si.ptr + 96, hw)
+    for i in 0..24 { _win_pi[i] = 0 }
+    ok = CreateProcessA(0, _proc_cmd.ptr, 0, 0, 1, 0x08000000, 0, 0, _win_si.ptr, _win_pi.ptr)
+    _z = CloseHandle(hw)
+    if ok == 0 { _z = CloseHandle(hr); return -1 }
+    hp = __mem_ld64(_win_pi.ptr)
+    ht = __mem_ld64(_win_pi.ptr + 8)
+    got = 0
+    loop got < cap {
+        for i in 0..8 { _win_nread[i] = 0 }
+        rok = ReadFile(hr, dst + got, cap - got, _win_nread.ptr, 0)
+        nr = _win_nread[0] | (_win_nread[1] << 8) | (_win_nread[2] << 16) | (_win_nread[3] << 24)
+        if rok == 0 or nr <= 0 { break }
+        got += nr
     }
-    for i in 0..n {
-        _proc_cmd[i] = cmd[i]
-    }
-    _proc_cmd[n] = 0
-    sl = _proc_cmd[0..1024]
-    cptr = _slice_ptr(sl)
-    return __sys_subprocess_run(cptr)
+    _z = CloseHandle(hr)
+    _z = WaitForSingleObject(hp, 4294967295)
+    if ht != 0 { _z = CloseHandle(ht) }
+    if hp != 0 { _z = CloseHandle(hp) }
+    return got
 }
 
 @target(linux)

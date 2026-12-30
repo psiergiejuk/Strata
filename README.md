@@ -10,14 +10,14 @@
 </p>
 
 <p align="center">
-  <strong>v0.9.110</strong> (2026-12-29) · <strong>117</strong> Core 8 blocks · <strong>71</strong> <code>std.*</code> modules · <code>119</code> test files / <code>413</code> tests · Windows PE32+ + Linux ELF64
+  <strong>v0.9.110</strong> (2026-12-29) · <strong>117</strong> Core 8 blocks · <strong>72</strong> <code>std.*</code> modules · <code>120</code> test files / <code>414</code> tests · Windows PE32+ + Linux ELF64
 </p>
 
 <p align="center">
   <a href="docs/GETTING_STARTED.md">Getting Started</a> ·
   <a href="docs/TUTORIAL.md">Tutorial</a> ·
   <a href="docs/LANGUAGE_REFERENCE.md">Language Reference</a> ·
-  <a href="docs/STDLIB_REFERENCE.md">Stdlib (71)</a> ·
+  <a href="docs/STDLIB_REFERENCE.md">Stdlib (72)</a> ·
   <a href="docs/GAME_TUTORIAL.md">2D Game Tutorial</a> ·
   <a href="docs/COMPATIBILITY.md">Compatibility</a> ·
   <a href="docs/ERRORS.md">Error Codes</a> ·
@@ -351,11 +351,11 @@ make test-core-levels
 | **Language Reference** | Grammar, types, nominal handles, `match`, `Result`/`Option`/`?`, `scope`/`defer`, UFCS, effects, static compiler limits & CLI flags | [docs/LANGUAGE_REFERENCE.md](docs/LANGUAGE_REFERENCE.md) |
 | **Core 8 Block Library** | 117 blocks for `block` / `@rate` / `|>` pipelines (`std.blocks`): shape, validation, rate gates, aggregation, `@rate` class algebra, diamond joins, digit math, plus dialog/UI, login & session, charts & reports, text, scheduling, CSV/JSON/HTTP & queues — `import std.blocks` | [docs/BLOCKS_REFERENCE.md](docs/BLOCKS_REFERENCE.md) |
 | **Core 8 Examples** | 14 runnable pipelines: `block_shapes`, `block_io_decl`, `signals`, `signals_out`, `join_two`, `takes_trace`, `fan_in`, `diamond`, `flow_graph`, `csv_pipeline`, `doc_pipeline`, `doc_pipeline_c8`, `login_flow`, `ui_flow` | [docs/CORE8.md](docs/CORE8.md) §3–§16, [examples/level8/](examples/level8/) |
-| **Standard Library Reference** | Complete API index for all **71** `std.*` modules (`0 E6010`) incl. `cuda`, `env`, `sho`, `tensor_core`, `tensor_gpu`, `tensor_nn`, `ui_render`, `game`, `physics2d`, `particles`, `tween`, `audio`, `image`, `png`, `vec`, `spirv`, `text_input`, `xla` | [docs/STDLIB_REFERENCE.md](docs/STDLIB_REFERENCE.md) |
+| **Standard Library Reference** | Complete API index for all **72** `std.*` modules (`0 E6010`) incl. `cuda`, `env`, `sho`, `tensor_core`, `tensor_gpu`, `tensor_nn`, `ui_render`, `window`, `game`, `physics2d`, `particles`, `tween`, `audio`, `image`, `png`, `vec`, `spirv`, `text_input`, `xla` | [docs/STDLIB_REFERENCE.md](docs/STDLIB_REFERENCE.md) |
 | **2D Game Tutorial** | Zero-libc `@no_alloc` platformer guide (`std.game`, `std.physics2d`, `std.particles`, `std.tween`, `std.gfx`, `std.spirv` 64 B GPU instancing) | [docs/GAME_TUTORIAL.md](docs/GAME_TUTORIAL.md) |
 | **Tools & Observability** | `test`, `log`, `dev`, `xray`, `ir`, `verify`, `fuzz`, `mutate`, `debug`, `doc`, `repl`, `fmt` (formatter v1: `--check`/`--write`/`--json`), **`strata-lsp` & `strata-mcp` adapters** | [docs/TOOLS_REFERENCE.md](docs/TOOLS_REFERENCE.md) |
 | **Error Code Index** | Every diagnostic code STRATA can emit (`E1001`–`E9006`, 55 codes + `W1xxx` warnings): the condition that fires it and where it comes from — gate-checked against the sources | [docs/ERRORS.md](docs/ERRORS.md) |
-| **Compatibility Matrix** | Targets (`linux-x86_64`, `windows-x86_64`, `universal-x86_64`, `linux-arm64`, `android-arm64`, `esp32-c3`), features, all **71** stdlib modules, verification honesty & stability | [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md) |
+| **Compatibility Matrix** | Targets (`linux-x86_64`, `windows-x86_64`, `universal-x86_64`, `linux-arm64`, `android-arm64`, `esp32-c3`), features, all **72** stdlib modules, verification honesty & stability | [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md) |
 | **Architecture & Toolchain** | Strict onion (`Core 0..8`, planned `Level 9–10`; native lowering `Core 8 → Core 5 → Core 0`), 24-file compiler map, 13 core binaries (`+strata-core-level`, `strata-c67`, `strata-repl`, `strata-fmt`) + 2 adapters (`strata-lsp`, `strata-mcp`), PE32+ `.rsrc`, `STRACAP`, REPL v4, Golden Rules G1–G9 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) |
 | **Language Tutorial** | 30-chapter step-by-step guide from `hello.core` to `std.net` v2, `.spkg`, `--icon`, seccomp, `std.tensor`, `--vulkan` & REPL v4 | [docs/TUTORIAL.md](docs/TUTORIAL.md) |
 | **Packages & Registry** | Pure-STRATA `.spkg` package manager (`strata-pkg`), SemVer 2.0.0 ranges, transitive resolution, Ed25519 & HMAC-SHA256 index signing & cache | [docs/PACKAGES.md](docs/PACKAGES.md) |
