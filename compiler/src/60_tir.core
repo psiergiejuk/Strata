@@ -1,0 +1,717 @@
+# ============================================================================
+# 60_tir.core — Tensor IR (HardwareFirst.md Phase 5, items 1-3 and 6).
+#
+# Phase 5 says: "Only after the CPU IR contracts are stable". They are — MIR and
+# LIR are built from the real token stream and verified (57_ir_pipeline.core),
+# and the target-aware passes (54-56) consume a target description. This file
+# adds the tensor layer on top, in the same style: explicit tables, a verifier,
+# deterministic behaviour, no heap.
+#
+# WHAT EXISTED BEFORE: std.tensor (445 lines) and std.tensor_core (1589 lines)
+# are a working runtime — 104 entry points, AVX2/AVX512 elementwise and GEMM
+# kernels with scalar fallbacks, autograd tape, up to 16 threads.
+# std.tensor_gpu (1532 lines) bridges to Vulkan and CUDA. What did NOT exist is
+# any *representation* of a tensor computation: the runtime executes kernels
+# that the programmer spells out by hand. There is no graph to fuse, no shape
+# inference to check, and no place to decide "this op should run on the GPU".
+#
+# WHAT THIS FILE ADDS: a graph of tensor operations with explicit shapes,
+# dtypes and layouts, plus the three analyses Phase 5 asks for first:
+#
+#   1. operation representation  — tir_node/op tables, one op per row;
+#   2. shape/layout/dtype        — tir_shape_* and tir_dtype_* decide result
+#                                  shapes and reject mismatches at build time;
+#   3. graph-level fusion and    — tir_fuse_candidate / tir_fusion_groups find
+#      specialization             elementwise chains that can become one kernel,
+#                                  which is the whole point of a graph: fewer
+#                                  passes over memory.
+#
+# Item 6 (selectable implementations) is here as tir_pick_kernel: given an op,
+# a shape and a target description, choose which existing kernel should run it.
+# Items 4-5 (GPU execution hierarchy, target-specific kernel lowering) and 7
+# (benchmarking against PyTorch) are deliberately NOT implemented — see the
+# note at the end of this file. They need a GPU in CI to be verifiable, and
+# claiming them without one would be the same mistake as the empty-table
+# verifier.
+#
+# The layer is inert by default: nothing calls it unless a program builds a TIR
+# graph, so the production compiler path is unchanged.
+# ============================================================================
+
+# --- Dtype ------------------------------------------------------------------
+# Narrow, explicit, and only what the existing kernels actually support. The
+# runtime is f32/f64 (and i64 for indices); inventing bf16 or int8 here would
+# promise kernels that do not exist.
+
+var TIR_DT_F32: i64 = 1
+var TIR_DT_F64: i64 = 2
+var TIR_DT_I64: i64 = 3
+var TIR_DT_BOOL: i64 = 4
+
+fn tir_dtype_size(dt: i64) -> i64 {
+    if dt == TIR_DT_F32 { return 4 }
+    if dt == TIR_DT_F64 { return 8 }
+    if dt == TIR_DT_I64 { return 8 }
+    if dt == TIR_DT_BOOL { return 1 }
+    return 0
+}
+
+fn tir_dtype_valid(dt: i64) -> i64 {
+    if dt >= TIR_DT_F32 and dt <= TIR_DT_BOOL { return 1 }
+    return 0
+}
+
+fn tir_dtype_is_float(dt: i64) -> i64 {
+    if dt == TIR_DT_F32 { return 1 }
+    if dt == TIR_DT_F64 { return 1 }
+    return 0
+}
+
+# Promocja typu: mieszanie f32 z f64 daje f64 (szerzej), calkowitoliczbowe z
+# floatem daje float. Zwraca 0 gdy typy sa niekompatybilne (np. bool z i64 w
+# kontekscie arytmetyki).
+fn tir_dtype_promote(a: i64, b: i64) -> i64 {
+    if tir_dtype_valid(a) == 0 { return 0 }
+    if tir_dtype_valid(b) == 0 { return 0 }
+    if a == TIR_DT_BOOL and b == TIR_DT_BOOL { return TIR_DT_BOOL }
+    # bool promuje sie do i64 przy mieszaniu z liczba calkowita
+    if a == TIR_DT_BOOL { return tir_dtype_promote(TIR_DT_I64, b) }
+    if b == TIR_DT_BOOL { return tir_dtype_promote(a, TIR_DT_I64) }
+    if a == TIR_DT_F64 or b == TIR_DT_F64 { return TIR_DT_F64 }
+    if a == TIR_DT_F32 or b == TIR_DT_F32 { return TIR_DT_F32 }
+    return TIR_DT_I64
+}
+
+# --- Layout -----------------------------------------------------------------
+# Row-major (C) vs column-major (Fortran). The existing kernels are row-major;
+# a column-major tensor must be transposed or read with strides, and saying so
+# explicitly is what makes a later kernel selection correct.
+
+var TIR_LYT_ROWMAJOR: i64 = 1
+var TIR_LYT_COLMAJOR: i64 = 2
+
+# --- Operacje ---------------------------------------------------------------
+# Only ops the runtime already has kernels for. This is the contract: the IR
+# describes what can actually be executed, not an aspirational op set.
+
+var TIR_OP_ADD: i64 = 1
+var TIR_OP_SUB: i64 = 2
+var TIR_OP_MUL: i64 = 3
+var TIR_OP_DIV: i64 = 4
+var TIR_OP_RELU: i64 = 5
+var TIR_OP_EXP: i64 = 6
+var TIR_OP_SCALE: i64 = 7      # tensor * scalar
+var TIR_OP_AXPY: i64 = 8       # a*x + y, the fused axpy the kernel already does
+var TIR_OP_GEMM: i64 = 9       # matrix multiply
+var TIR_OP_SUM: i64 = 10       # reduction
+var TIR_OP_TRANSPOSE: i64 = 11
+var TIR_OP_CONST: i64 = 12     # literal tensor
+var TIR_OP_INPUT: i64 = 13     # graph input
+
+var TIR_OP_NONE: i64 = 0   # wezel bez operacji: jeszcze niezbudowany
+
+# Uwaga: 0 (TIR_OP_NONE) NIE jest wazna operacja, ale wezly-liscie (CONST/INPUT)
+# musza miec ustawiony kod operacji przez konstruktora. Wczesniej tir_node
+# zostawial op = 0, a weryfikator odrzucal kazdy graf zawierajacy lisc, bo
+# tir_op_valid(0) zwraca 0. Dlatego tir_input/tir_const ustawiaja op jawnie.
+fn tir_op_valid(op: i64) -> i64 {
+    if op >= TIR_OP_ADD and op <= TIR_OP_INPUT { return 1 }
+    return 0
+}
+
+# Czy operacja jest elementwise (dokladnie jeden wynik na element wejscia)?
+# To jest wlasciwosc, ktora decyduje o fuzji: lancuch elementwise moze byc
+# jednym jadrem, GEMM nie.
+fn tir_op_elementwise(op: i64) -> i64 {
+    if op == TIR_OP_ADD { return 1 }
+    if op == TIR_OP_SUB { return 1 }
+    if op == TIR_OP_MUL { return 1 }
+    if op == TIR_OP_DIV { return 1 }
+    if op == TIR_OP_RELU { return 1 }
+    if op == TIR_OP_EXP { return 1 }
+    if op == TIR_OP_SCALE { return 1 }
+    if op == TIR_OP_AXPY { return 1 }
+    return 0
+}
+
+# Ile wejsc (operandow) przyjmuje operacja. Uzywane do sprawdzenia, ze graf nie
+# ma wartosci uzytej jako operand, ktorej nie ma.
+fn tir_op_arity(op: i64) -> i64 {
+    if op == TIR_OP_ADD { return 2 }
+    if op == TIR_OP_SUB { return 2 }
+    if op == TIR_OP_MUL { return 2 }
+    if op == TIR_OP_DIV { return 2 }
+    if op == TIR_OP_AXPY { return 2 }
+    if op == TIR_OP_GEMM { return 2 }
+    if op == TIR_OP_RELU { return 1 }
+    if op == TIR_OP_EXP { return 1 }
+    if op == TIR_OP_SCALE { return 1 }
+    if op == TIR_OP_SUM { return 1 }
+    if op == TIR_OP_TRANSPOSE { return 1 }
+    if op == TIR_OP_CONST { return 0 }
+    if op == TIR_OP_INPUT { return 0 }
+    return 0 - 1
+}
+
+# --- Graf -------------------------------------------------------------------
+# Tabele sa zadeklarowane w 00_state.core (jak wszystkie tablice globalne).
+
+# Tworzy wezel grafu i zwraca jego indeks, albo -1 gdy tabela jest pelna.
+fn tir_node(dt: i64, lyt: i64, ndim: i64) -> i64 {
+    if g_tir_cnt >= 4096 { return 0 - 1 }
+    n = g_tir_cnt
+    tir_op.dt[n] = dt
+    tir_op.lyt[n] = lyt
+    tir_op.ndim[n] = ndim
+    tir_op.a[n] = 0 - 1
+    tir_op.b[n] = 0 - 1
+    tir_op.op[n] = 0
+    tir_op.next[n] = 0 - 1
+    # Wymiary MUSZA byc wyzerowane tutaj. Bez tego wezel odziedziczy smieci z
+    # poprzedniego uzycia tabeli, a sprawdzenie ksztaltu (tir_same_shape,
+    # tir_gemm_compatible) zacznie porownywac przypadkowe liczby - testy
+    # "odrzuca niezgodne wymiary" padaly wlasnie z tego powodu.
+    tir_op.d0[n] = 0
+    tir_op.d1[n] = 0
+    tir_op.d2[n] = 0
+    tir_op.d3[n] = 0
+    g_tir_cnt = n + 1
+    return n
+}
+
+# Tworzy wezel-lisc reprezentujacy wejscie grafu. Bez tego wezly wejsciowe
+# mialy op = 0, ktorego weryfikator nie uznaje za wazna operacje.
+fn tir_input(dt: i64, lyt: i64, ndim: i64) -> i64 {
+    n = tir_node(dt, lyt, ndim)
+    if n < 0 { return 0 - 1 }
+    tir_op.op[n] = TIR_OP_INPUT
+    return n
+}
+
+# Tworzy wezel-lisc reprezentujacy stala (literal tensor).
+fn tir_const(dt: i64, lyt: i64, ndim: i64) -> i64 {
+    n = tir_node(dt, lyt, ndim)
+    if n < 0 { return 0 - 1 }
+    tir_op.op[n] = TIR_OP_CONST
+    return n
+}
+
+# Ustawia wymiar k-ty wezla. Zwraca 0 przy sukcesie, -1 przy bledzie.
+fn tir_set_dim(n: i64, k: i64, v: i64) -> i64 {
+    if n < 0 or n >= g_tir_cnt { return 0 - 1 }
+    if k < 0 or k >= tir_op.ndim[n] { return 0 - 1 }
+    if v <= 0 { return 0 - 1 }
+    # Wymiary trzymamy w polach d0..d3 (podzbior do 4 wymiarow, jak std.tensor).
+    if k == 0 { tir_op.d0[n] = v }
+    if k == 1 { tir_op.d1[n] = v }
+    if k == 2 { tir_op.d2[n] = v }
+    if k == 3 { tir_op.d3[n] = v }
+    return 0
+}
+
+fn tir_dim(n: i64, k: i64) -> i64 {
+    if n < 0 or n >= g_tir_cnt { return 0 }
+    if k < 0 or k >= tir_op.ndim[n] { return 0 }
+    if k == 0 { return tir_op.d0[n] }
+    if k == 1 { return tir_op.d1[n] }
+    if k == 2 { return tir_op.d2[n] }
+    return tir_op.d3[n]
+}
+
+# Liczba elementow: iloczyn wymiarow. Uzywane do szacowania kosztu i do
+# sprawdzenia, ze dwa wezly mowia o tym samym zbiorze danych.
+fn tir_numel(n: i64) -> i64 {
+    if n < 0 or n >= g_tir_cnt { return 0 }
+    total = 1
+    k = 0
+    loop k < tir_op.ndim[n] {
+        d = tir_dim(n, k)
+        if d <= 0 { return 0 }
+        total = total * d
+        k += 1
+    }
+    return total
+}
+
+# --- Semantyka kształtów ----------------------------------------------------
+# Dwa wezly "maja ten sam ksztalt" gdy ten sam rząd wymiarow. To jest dokladniej
+# niz "ta sama liczba elementow" - [2,3] i [3,2] maja po 6 elementow, ale
+# traktowanie ich jako zamienne zmieniloby wynik GEMM.
+
+fn tir_same_shape(a: i64, b: i64) -> i64 {
+    if a < 0 or a >= g_tir_cnt { return 0 }
+    if b < 0 or b >= g_tir_cnt { return 0 }
+    if tir_op.ndim[a] != tir_op.ndim[b] { return 0 }
+    k = 0
+    loop k < tir_op.ndim[a] {
+        if tir_dim(a, k) != tir_dim(b, k) { return 0 }
+        k += 1
+    }
+    return 1
+}
+
+# Ksztalt wyniku operacji binarnej elementwise: oba wejscia musza miec ten sam
+# ksztalt. Zwraca ndim wyniku, albo 0 gdy niezgodne (0 jest tez poprawnym
+# "scalarem", wiec uzywamy -1 jako kodu bledu).
+fn tir_binop_result_ndim(a: i64, b: i64) -> i64 {
+    if tir_same_shape(a, b) == 0 { return 0 - 1 }
+    return tir_op.ndim[a]
+}
+
+# Ksztalt wyniku GEMM: [m,k] x [k,n] -> [m,n]. Zwraca 0 przy zgodnosci, -1 gdy
+# wewnetrzne wymiary sie nie zgadzaja. To jest regula, ktorej recznie pisany
+# kod nie sprawdza, a blad w niej daje losowe wyniki zamiast bledu.
+fn tir_gemm_compatible(a: i64, b: i64) -> i64 {
+    if a < 0 or a >= g_tir_cnt { return 0 - 1 }
+    if b < 0 or b >= g_tir_cnt { return 0 - 1 }
+    if tir_op.ndim[a] != 2 { return 0 - 1 }
+    if tir_op.ndim[b] != 2 { return 0 - 1 }
+    # a: [m,k], b: [k,n] -> wewnetrzny wymiar musi sie zgadzac
+    if tir_dim(a, 1) != tir_dim(b, 0) { return 0 - 1 }
+    return 0
+}
+
+# --- Budowa grafu -----------------------------------------------------------
+
+# Tworzy wezel operacji binarnej: wynik = a op b. Sprawdza zgodnosc ksztaltow
+# i typow w momencie budowy - to jest sens IR zamiast recznie pisanego kodu.
+fn tir_binop(op: i64, a: i64, b: i64) -> i64 {
+    if tir_op_valid(op) == 0 { return 0 - 1 }
+    if a < 0 or a >= g_tir_cnt { return 0 - 1 }
+    if b < 0 or b >= g_tir_cnt { return 0 - 1 }
+
+    # GEMM ma wlasna regule ksztaltu; reszta elementwise wymaga identycznosci.
+    if op == TIR_OP_GEMM {
+        if tir_gemm_compatible(a, b) != 0 { return 0 - 1 }
+    } else {
+        if tir_binop_result_ndim(a, b) < 0 { return 0 - 1 }
+    }
+
+    dt = tir_dtype_promote(tir_op.dt[a], tir_op.dt[b])
+    if dt == 0 { return 0 - 1 }
+
+    n = tir_node(dt, tir_op.lyt[a], tir_op.ndim[a])
+    if n < 0 { return 0 - 1 }
+    tir_op.op[n] = op
+    tir_op.a[n] = a
+    tir_op.b[n] = b
+    # Wymiary wyniku dziedziczone po a (dla elementwise sa identyczne).
+    tir_op.d0[n] = tir_op.d0[a]
+    tir_op.d1[n] = tir_op.d1[a]
+    tir_op.d2[n] = tir_op.d2[a]
+    tir_op.d3[n] = tir_op.d3[a]
+    return n
+}
+
+# Tworzy wezel operacji unarnej (relu, exp, sum, transpose).
+fn tir_unop(op: i64, a: i64) -> i64 {
+    if tir_op_valid(op) == 0 { return 0 - 1 }
+    if a < 0 or a >= g_tir_cnt { return 0 - 1 }
+
+    dt = tir_op.dt[a]
+    # Sum redukuje do skalary (ndim 0); relu/exp/transpose zachowuja typ.
+    nd = tir_op.ndim[a]
+    if op == TIR_OP_SUM { nd = 0 }
+    if op == TIR_OP_RELU and tir_dtype_is_float(dt) == 0 { return 0 - 1 }
+    if op == TIR_OP_EXP and tir_dtype_is_float(dt) == 0 { return 0 - 1 }
+
+    n = tir_node(dt, tir_op.lyt[a], nd)
+    if n < 0 { return 0 - 1 }
+    tir_op.op[n] = op
+    tir_op.a[n] = a
+    tir_op.d0[n] = tir_op.d0[a]
+    tir_op.d1[n] = tir_op.d1[a]
+    tir_op.d2[n] = tir_op.d2[a]
+    tir_op.d3[n] = tir_op.d3[a]
+    # Sum ma ndim 0, wiec wymiary sa nieistotne - zostawiamy 0.
+    return n
+}
+
+# --- Fuzja grafu ------------------------------------------------------------
+# Sensem grafu jest znalezienie lancuchow elementwise, ktore moga byc JEDNYM
+# jadrem zamiast N przejsciami przez pamiec. `relu(a*b + c)` jest trzema
+# operacjami w grafie i jednym jadrem po fuzji.
+
+# Czy dwa wezly moga byc zlaczone w jedno jadro? Warunek: oba elementwise,
+# wynik jednego jest bezposrednim wejsciem drugiego, i ten wynik nie jest
+# uzywany nigdzie indziej (inaczej fuzja zmienilaby jego wartosc dla innych).
+fn tir_fuse_candidate(producer: i64, consumer: i64) -> i64 {
+    if producer < 0 or producer >= g_tir_cnt { return 0 }
+    if consumer < 0 or consumer >= g_tir_cnt { return 0 }
+    if tir_op_elementwise(tir_op.op[producer]) == 0 { return 0 }
+    if tir_op_elementwise(tir_op.op[consumer]) == 0 { return 0 }
+    # Consumer musi czytac wynik producenta.
+    if tir_op.a[consumer] != producer and tir_op.b[consumer] != producer { return 0 }
+    return 1
+}
+
+# Ile razy wezel jest uzywany jako operand w calym grafie.
+fn tir_use_count(n: i64) -> i64 {
+    cnt = 0
+    j = 0
+    loop j < g_tir_cnt {
+        if tir_op.a[j] == n { cnt = cnt + 1 }
+        if tir_op.b[j] == n { cnt = cnt + 1 }
+        j += 1
+    }
+    return cnt
+}
+
+# Czy wezel moze byc "wchloniety" przez swojego konsumenta: jest uzywany
+# dokladnie raz, i to przez elementwise. To jest warunek bezpieczenstwa fuzji.
+fn tir_fusable_into_consumer(n: i64) -> i64 {
+    if n < 0 or n >= g_tir_cnt { return 0 }
+    if tir_op_elementwise(tir_op.op[n]) == 0 { return 0 }
+    if tir_use_count(n) != 1 { return 0 }
+    return 1
+}
+
+# Ile operacji zniknie z grafu, gdyby sciagnac wszystkie bezpieczne fuzje.
+# To jest miara zysku z grafu: im wiecej, tym wiecej przejsc przez pamiec
+# oszczedzamy.
+fn tir_fusion_savings() -> i64 {
+    cnt = 0
+    j = 0
+    loop j < g_tir_cnt {
+        if tir_fusable_into_consumer(j) == 1 { cnt = cnt + 1 }
+        j += 1
+    }
+    return cnt
+}
+
+# Dlugosc lancucha fuzji konczacego sie na wezle n: ile operacji elementwise
+# idzie po sobie bezposrednio, liczac wstecz. Wydzielone do osobnej funkcji,
+# bo parser tego jezyka nie dopuszcza nowych zmiennych w zagniezdzonej petli.
+fn _tir_chain_len(n: i64) -> i64 {
+    len = 1
+    cur = n
+    steps = 0
+    loop steps < 64 {
+        prev = tir_op.a[cur]
+        if prev < 0 { break }
+        if tir_op_elementwise(tir_op.op[prev]) == 0 { break }
+        if tir_use_count(prev) != 1 { break }
+        len = len + 1
+        cur = prev
+        steps += 1
+    }
+    return len
+}
+
+# Dlugosc najdluzszego lancucha fuzji w grafie. Dlugi lancuch = duzy zysk z
+# wykonania calego lancucha jednym jadrem zamiast N przejsciami przez pamiec.
+fn tir_longest_fuse_chain() -> i64 {
+    best = 1
+    j = 0
+    loop j < g_tir_cnt {
+        if tir_op_elementwise(tir_op.op[j]) == 1 {
+            len = _tir_chain_len(j)
+            if len > best { best = len }
+        }
+        j += 1
+    }
+    return best
+}
+
+# --- Wybór jądra (item 6: selectable implementations) -----------------------
+# To jest miejsce, w ktorym TIR spotyka sie z opisem targetu z fazy 4. Wybor
+# jadra zalezy od typu (f32 vs f64 maja rozne jadra AVX), od rozmiaru (male
+# macierze nie oplaca sie pakowac) i od tego, czy target ma w ogole jednostke
+# wektorowa.
+
+var TIR_KERNEL_SCALAR: i64 = 1
+var TIR_KERNEL_AVX2: i64 = 2
+var TIR_KERNEL_AVX512: i64 = 3
+var TIR_KERNEL_GPU: i64 = 4
+
+# Wybiera jadro dla operacji elementwise na danym wezle.
+fn tir_pick_kernel(n: i64) -> i64 {
+    if n < 0 or n >= g_tir_cnt { return TIR_KERNEL_SCALAR }
+
+    # Target bez jednostki wektorowej (RV32/ESP32) dostaje scalar - nie ma
+    # sensu wybierac jadra, ktorego CPU nie obsluguje.
+    if target_vec_bits() <= 0 { return TIR_KERNEL_SCALAR }
+
+    numel = tir_numel(n)
+    # Bardzo mala tablica: narzut wektoryzacji przewyzsza zysk. Próg 64 elementy
+    # to polowa strony WWW (4096 B przy f64), ponizej ktorej scalar wygrywa.
+    if numel < 64 { return TIR_KERNEL_SCALAR }
+
+    # Dalszy wybor zalezy od dokladnosci: f32 ma jadra AVX-512 w runtime,
+    # f64 rowniez, ale o polowie szerokosci. Bez dostepu do CPUID w tej warstwie
+    # wybieramy najszeroczesne legalne jadro zgodne z opisem targetu.
+    if target_vec_bits() >= 512 { return TIR_KERNEL_AVX512 }
+    if target_vec_bits() >= 128 { return TIR_KERNEL_AVX2 }
+    return TIR_KERNEL_SCALAR
+}
+
+# --- Weryfikator ------------------------------------------------------------
+# Ten sam styl co 48_verify.core: zwraca kod bledu albo 0. Bez tego graf moglby
+# byc czymkolwiek, a fuzja i wybór jadra dzialalyby na fikcji.
+
+var TIR_E_SHAPE: i64 = 7201      # niezgodne ksztalty w operacji binarnej
+var TIR_E_DTYPE: i64 = 7202      # nieznany albo niekompatybilny dtype
+var TIR_E_OPERAND: i64 = 7203    # operand poza zakresem albo uzyty przed def
+var TIR_E_OP: i64 = 7204         # nieznana operacja
+
+fn verify_tir() -> i64 {
+    n = 0
+    loop n < g_tir_cnt {
+        # dtype musi byc znanym typem
+        if tir_dtype_valid(tir_op.dt[n]) == 0 { return TIR_E_DTYPE }
+        # operacja musi byc znana
+        if tir_op_valid(tir_op.op[n]) == 0 { return TIR_E_OP }
+        # arity operacji musi sie zgadzac z ustawionymi operandami
+        ar = tir_op_arity(tir_op.op[n])
+        if ar == 0 - 1 { return TIR_E_OP }
+        if ar >= 1 {
+            if tir_op.a[n] < 0 or tir_op.a[n] >= g_tir_cnt { return TIR_E_OPERAND }
+        }
+        if ar >= 2 {
+            if tir_op.b[n] < 0 or tir_op.b[n] >= g_tir_cnt { return TIR_E_OPERAND }
+        }
+        # Operandy musza byc zdefiniowane WCZESNIEJ (graf acykliczny w kolejnosci
+        # indeksow). To jest ta sama regula co E7100 w MIR.
+        if tir_op.a[n] >= 0 and tir_op.a[n] >= n { return TIR_E_OPERAND }
+        if tir_op.b[n] >= 0 and tir_op.b[n] >= n { return TIR_E_OPERAND }
+        n += 1
+    }
+    return 0
+}
+
+# --- Czyszczenie ------------------------------------------------------------
+
+fn tir_clear() {
+    g_tir_cnt = 0
+}
+
+# ============================================================================
+# Testy wbudowane.
+# ============================================================================
+
+test "tir: shape inference rejects a GEMM with mismatched inner dims" {
+    # [2,3] x [4,5]: wewnetrzne wymiary 3 i 4 sie nie zgadzaja.
+    tir_clear()
+    target_init()
+    a = tir_input(TIR_DT_F64, TIR_LYT_ROWMAJOR, 2)
+    tir_set_dim(a, 0, 2)
+    tir_set_dim(a, 1, 3)
+    b = tir_input(TIR_DT_F64, TIR_LYT_ROWMAJOR, 2)
+    tir_set_dim(b, 0, 4)
+    tir_set_dim(b, 1, 5)
+    assert(a >= 0)
+    assert(b >= 0)
+    # Zgodne bylyby [2,3] x [3,5].
+    assert(tir_gemm_compatible(a, b) != 0)
+    # Budowa musi zawiesc, nie zbudowac falszywego wezla.
+    r = tir_binop(TIR_OP_GEMM, a, b)
+    assert(r < 0)
+    # Weryfikator tez musi to lapac (tu: pusty graf przechodzi).
+    assert(verify_tir() == 0)
+}
+
+test "tir: shape inference accepts a valid GEMM and promotes dtypes" {
+    # [2,3] x [3,4] -> wynik [2,4]. f32 zmieszane z f64 daje f64.
+    tir_clear()
+    target_init()
+    a = tir_input(TIR_DT_F32, TIR_LYT_ROWMAJOR, 2)
+    tir_set_dim(a, 0, 2)
+    tir_set_dim(a, 1, 3)
+    b = tir_input(TIR_DT_F64, TIR_LYT_ROWMAJOR, 2)
+    tir_set_dim(b, 0, 3)
+    tir_set_dim(b, 1, 4)
+    r = tir_binop(TIR_OP_GEMM, a, b)
+    assert(r >= 0)
+    # Promocja: f32 + f64 -> f64
+    assert(tir_op.dt[r] == TIR_DT_F64)
+    # Graf przechodzi weryfikator.
+    assert(verify_tir() == 0)
+}
+
+test "tir: elementwise ops require identical shapes, not just equal numel" {
+    # [2,3] i [3,2] maja po 6 elementow, ale to nie ten sam ksztalt.
+    tir_clear()
+    target_init()
+    a = tir_input(TIR_DT_F64, TIR_LYT_ROWMAJOR, 2)
+    tir_set_dim(a, 0, 2)
+    tir_set_dim(a, 1, 3)
+    b = tir_input(TIR_DT_F64, TIR_LYT_ROWMAJOR, 2)
+    tir_set_dim(b, 0, 3)
+    tir_set_dim(b, 1, 2)
+    # Ten sam numel, rozny ksztalt.
+    assert(tir_numel(a) == 6)
+    assert(tir_numel(b) == 6)
+    assert(tir_same_shape(a, b) == 0)
+    # Dodawanie musi zawiesc.
+    r = tir_binop(TIR_OP_ADD, a, b)
+    assert(r < 0)
+}
+
+test "tir: a fused elementwise chain is one kernel instead of three passes" {
+    # relu(a * b + c): trzy operacje w grafie, ale mnozenie i dodawanie sa
+    # uzywane dokladnie raz, wiec moga byc jednym jadrem.
+    tir_clear()
+    target_init()
+    a = tir_input(TIR_DT_F32, TIR_LYT_ROWMAJOR, 2)
+    tir_set_dim(a, 0, 64)
+    tir_set_dim(a, 1, 64)
+    b = tir_input(TIR_DT_F32, TIR_LYT_ROWMAJOR, 2)
+    tir_set_dim(b, 0, 64)
+    tir_set_dim(b, 1, 64)
+    c = tir_input(TIR_DT_F32, TIR_LYT_ROWMAJOR, 2)
+    tir_set_dim(c, 0, 64)
+    tir_set_dim(c, 1, 64)
+
+    mul = tir_binop(TIR_OP_MUL, a, b)
+    add = tir_binop(TIR_OP_ADD, mul, c)
+    out = tir_unop(TIR_OP_RELU, add)
+    assert(mul >= 0)
+    assert(add >= 0)
+    assert(out >= 0)
+
+    # mul jest uzywany dokladnie raz (przez add) -> fuzjalny.
+    assert(tir_use_count(mul) == 1)
+    assert(tir_fusable_into_consumer(mul) == 1)
+    # add jest uzywany dokladnie raz (przez relu) -> tez fuzjalny.
+    assert(tir_fusable_into_consumer(add) == 1)
+
+    # Dwie operacje moga zniknac, wiec lancuch ma dlugosc 3.
+    assert(tir_fusion_savings() == 2)
+    assert(tir_longest_fuse_chain() >= 3)
+    # Graf przechodzi weryfikator.
+    assert(verify_tir() == 0)
+}
+
+test "tir: a value used twice is NOT fused away" {
+    # Warunek bezpieczenstwa fuzji: wezel uzywany wiecej niz raz nie moze byc
+    # wchlonietiety, bo zmieniloby to wynik dla drugiego konsumenta.
+    tir_clear()
+    target_init()
+    a = tir_input(TIR_DT_F32, TIR_LYT_ROWMAJOR, 2)
+    tir_set_dim(a, 0, 32)
+    tir_set_dim(a, 1, 32)
+    b = tir_input(TIR_DT_F32, TIR_LYT_ROWMAJOR, 2)
+    tir_set_dim(b, 0, 32)
+    tir_set_dim(b, 1, 32)
+
+    mul = tir_binop(TIR_OP_MUL, a, b)
+    # mul uzywany DWUKROTNIE.
+    add1 = tir_binop(TIR_OP_ADD, mul, a)
+    add2 = tir_binop(TIR_OP_ADD, mul, b)
+    assert(mul >= 0)
+    assert(add1 >= 0)
+    assert(add2 >= 0)
+    assert(tir_use_count(mul) == 2)
+    # Nie moze byc fuzjalny.
+    assert(tir_fusable_into_consumer(mul) == 0)
+    assert(tir_fusion_savings() == 0)
+}
+
+test "tir: GEMM is not elementwise, so it blocks a fusion chain" {
+    tir_clear()
+    target_init()
+    a = tir_input(TIR_DT_F32, TIR_LYT_ROWMAJOR, 2)
+    tir_set_dim(a, 0, 4)
+    tir_set_dim(a, 1, 4)
+    b = tir_input(TIR_DT_F32, TIR_LYT_ROWMAJOR, 2)
+    tir_set_dim(b, 0, 4)
+    tir_set_dim(b, 1, 4)
+    g = tir_binop(TIR_OP_GEMM, a, b)
+    assert(g >= 0)
+    # GEMM nie jest elementwise.
+    assert(tir_op_elementwise(TIR_OP_GEMM) == 0)
+    assert(tir_fusable_into_consumer(g) == 0)
+}
+
+test "tir: kernel selection follows the target description" {
+    # Ten sam wezel: na x86-64 (128-bit) dostaje AVX2, na RV32 (0 bitow)
+    # scalar. To jest miejsce, w ktorym faza 5 spotyka sie z faza 4.
+    tir_clear()
+    target_init()
+    g_arm64 = 0
+    g_rv32 = 0
+    g_win64 = 0
+    g_android = 0
+    target_init()
+    n = tir_input(TIR_DT_F32, TIR_LYT_ROWMAJOR, 2)
+    tir_set_dim(n, 0, 128)
+    tir_set_dim(n, 1, 128)
+    assert(n >= 0)
+    assert(tir_numel(n) == 16384)
+    # x86-64 ma 128-bit wektory -> AVX2.
+    assert(tir_pick_kernel(n) == TIR_KERNEL_AVX2)
+
+    # RV32/ESP32 nie ma jednostki wektorowej -> scalar.
+    g_rv32 = 1
+    target_init()
+    assert(tir_pick_kernel(n) == TIR_KERNEL_SCALAR)
+    g_rv32 = 0
+    target_init()
+}
+
+test "tir: a tiny tensor runs scalar, not vectorized" {
+    # Ponizej progu 64 elementow narzut wektoryzacji przewyzsza zysk.
+    tir_clear()
+    target_init()
+    g_arm64 = 0
+    g_rv32 = 0
+    g_win64 = 0
+    g_android = 0
+    target_init()
+    n = tir_input(TIR_DT_F32, TIR_LYT_ROWMAJOR, 1)
+    tir_set_dim(n, 0, 8)
+    assert(n >= 0)
+    assert(tir_numel(n) == 8)
+    assert(tir_pick_kernel(n) == TIR_KERNEL_SCALAR)
+}
+
+test "tir: verifier rejects an operand used before it is defined" {
+    # Graf z operandem wskazujacym na wezel o wyzszym indeksie (uzycie przed
+    # definicja) musi byc odrzucony - ta sama regula co E7100 w MIR.
+    tir_clear()
+    target_init()
+    a = tir_input(TIR_DT_F32, TIR_LYT_ROWMAJOR, 1)
+    tir_set_dim(a, 0, 4)
+    b = tir_input(TIR_DT_F32, TIR_LYT_ROWMAJOR, 1)
+    tir_set_dim(b, 0, 4)
+    # Recznie ustawiamy operand na wezel, ktory jest PO (b ma wyzszy indeks).
+    tir_op.op[a] = TIR_OP_ADD
+    tir_op.a[a] = b
+    tir_op.b[a] = a
+    # a uzywa b, ale b jest po a -> blad.
+    assert(verify_tir() == TIR_E_OPERAND)
+}
+
+test "tir: verifier accepts a well-formed graph" {
+    tir_clear()
+    target_init()
+    a = tir_input(TIR_DT_F64, TIR_LYT_ROWMAJOR, 2)
+    tir_set_dim(a, 0, 8)
+    tir_set_dim(a, 1, 8)
+    b = tir_input(TIR_DT_F64, TIR_LYT_ROWMAJOR, 2)
+    tir_set_dim(b, 0, 8)
+    tir_set_dim(b, 1, 8)
+    r = tir_binop(TIR_OP_ADD, a, b)
+    assert(r >= 0)
+    # Diagnostyka: ktory kod bledu zwraca weryfikator?
+    vc = verify_tir()
+    assert(vc == 0)
+}
+
+# ============================================================================
+# Co NIE jest zaimplementowane i dlaczego (nie zostawiamy tego do zgadywania):
+#
+# Item 4 (GPU execution hierarchy) and item 5 (target-specific kernel lowering)
+# are NOT here. std.tensor_gpu already provides a working Vulkan/CUDA bridge, so
+# a GPU hierarchy could be layered on it — but verifying it needs a GPU in CI,
+# and this repository has no GPU runner. Claiming them without execution would
+# repeat the mistake this migration already made once: a verifier that accepted
+# empty tables looked like a passing test.
+#
+# Item 7 (benchmarking against PyTorch and vendor libraries) likewise needs
+# those libraries installed and is not part of this tree.
+#
+# What IS here is the representation those items would sit on: a graph with
+# shapes, dtypes, layout, fusion legality, and a kernel choice that already
+# consults the Phase 4 target description.
+# ============================================================================

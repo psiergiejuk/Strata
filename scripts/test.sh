@@ -4231,7 +4231,7 @@ FNEOF
 $CLEAN_ENV "$STRATAC" "$TMP/fnp_shake.core" "$TMP/fnp_shake"
 [ "$("$TMP/fnp_shake")" = "42" ]
 
-echo "[56/50] Hardware-First IR verifier self-test (malformed-IR codes E7100-E7109)"
+echo "[57/50] Hardware-First IR verifier self-test (malformed-IR codes E7100-E7109)"
 # The MIR/LIR verifier (compiler/src/48_verify.core) has its own `test "..."` blocks. They are
 # emitted ONLY with `--test` (production compiles them to zero bytes), so the production binary
 # is unaffected. This group compiles the compiler source itself with --test, runs the resulting
@@ -4317,6 +4317,18 @@ printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS ir_pipeline: the built MIR passes 
 printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS ir_pipeline: skips constructs outside the vertical slice instead of guessing"
 printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS ir_pipeline: an empty token range produces no IR and reports it"
 printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS ir_pipeline: the verifier rejects a MIR that lost its terminator"
+# Tensor IR (60_tir.core): Phase 5 items 1-3 and 6 - op representation, shape
+# and dtype semantics, graph fusion, and kernel selection from the target.
+printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS tir: shape inference rejects a GEMM with mismatched inner dims"
+printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS tir: shape inference accepts a valid GEMM and promotes dtypes"
+printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS tir: elementwise ops require identical shapes, not just equal numel"
+printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS tir: a fused elementwise chain is one kernel instead of three passes"
+printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS tir: a value used twice is NOT fused away"
+printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS tir: GEMM is not elementwise, so it blocks a fusion chain"
+printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS tir: kernel selection follows the target description"
+printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS tir: a tiny tensor runs scalar, not vectorized"
+printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS tir: verifier rejects an operand used before it is defined"
+printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS tir: verifier accepts a well-formed graph"
 # Target descriptions (53_target.core): the Phase 4 foundation (costs, register counts).
 printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS target_init: all five targets have sane register counts"
 printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS target_active: RV32 wins over arm64 when both flags set"
@@ -4327,7 +4339,7 @@ printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS target_has_fpu: esp32-c3 reports n
 printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS target_vec_bits: esp32-c3 has no vector unit, arm64 has 128-bit"
 printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS target_gpr_count: arm64 exposes more GPRs than x86-64"
 # No test block may fail silently: every emitted test line is a PASS.
-[ "$(printf '%s\n' "$SELFTEST_OUT" | grep -c '^PASS ')" -eq 76 ]
+[ "$(printf '%s\n' "$SELFTEST_OUT" | grep -c '^PASS ')" -eq 86 ]
 
 # Phase 2 exit criterion: old and new paths produce equivalent observable
 # results. --ir-pipeline must emit a bit-identical binary, because the staged IR

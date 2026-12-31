@@ -955,6 +955,33 @@ Only after the CPU IR contracts are stable:
 6. integrate existing optimized kernels as selectable implementations;
 7. benchmark against equivalent PyTorch paths and vendor libraries.
 
+**Status: items 1-3 and 6 implemented; 4, 5 and 7 deliberately open.**
+`compiler/src/60_tir.core` adds a tensor IR graph with explicit dtype
+(f32/f64/i64/bool), layout (row/column major) and up to four dimensions. Shape
+semantics are decided at build time: `tir_same_shape` compares dimension
+vectors rather than element counts, so `[2,3]` and `[3,2]` are not interchangeable,
+and `tir_gemm_compatible` checks the inner dimension of `[m,k] x [k,n]`.
+`tir_dtype_promote` widens f32+f64 to f64.
+
+Fusion legality is the point of having a graph: `tir_fusable_into_consumer`
+requires an elementwise op used exactly once, and `tir_fusion_savings` /
+`tir_longest_fuse_chain` measure how many memory passes a fused kernel replaces.
+A value used twice is not fused, because that would change the second consumer's
+result. GEMM is not elementwise and therefore breaks a fusion chain.
+
+Kernel selection (`tir_pick_kernel`) is where Phase 5 meets Phase 4: it reads
+`target_vec_bits()`, so the same node runs AVX2 on x86-64 and scalar on
+RV32/ESP32, and tensors under 64 elements run scalar because the vectorization
+overhead exceeds the gain.
+
+Items 4 (GPU execution hierarchy) and 5 (target-specific kernel lowering) are
+open. `std.tensor_gpu` already bridges to Vulkan and CUDA, so the hierarchy has
+somewhere to sit, but verifying it needs a GPU in CI and this repository has no
+GPU runner. Item 7 needs PyTorch and vendor libraries that are not in this tree.
+Claiming any of the three without execution would repeat the mistake this
+migration already made once, when a verifier that accepted empty tables looked
+like a passing test.
+
 ### Phase 6 — Retire legacy paths
 
 A legacy path is removed only when:
