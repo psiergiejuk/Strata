@@ -4231,7 +4231,7 @@ FNEOF
 $CLEAN_ENV "$STRATAC" "$TMP/fnp_shake.core" "$TMP/fnp_shake"
 [ "$("$TMP/fnp_shake")" = "42" ]
 
-echo "[58/50] Hardware-First IR verifier self-test (malformed-IR codes E7100-E7109)"
+echo "[59/50] Hardware-First IR verifier self-test (malformed-IR codes E7100-E7109)"
 # The MIR/LIR verifier (compiler/src/48_verify.core) has its own `test "..."` blocks. They are
 # emitted ONLY with `--test` (production compiles them to zero bytes), so the production binary
 # is unaffected. This group compiles the compiler source itself with --test, runs the resulting
@@ -4323,6 +4323,18 @@ printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS irp snapshot: captures the source 
 printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS irp snapshot: IR reads the snapshot even after the live tables changed"
 printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS irp snapshot: swap_in gives builders the snapshot, swap_out restores the live state"
 printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS irp snapshot: the pipeline refuses to build without a snapshot"
+# x86-64 backend (61_x86_backend.core): the first path that emits real machine
+# code from the LIR instead of only verifying it.
+printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS x86 backend: lowers an i64 constant to mov rax, imm64"
+printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS x86 backend: add rax,rcx emits the documented encoding"
+printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS x86 backend: ret is a single byte C3"
+printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS x86 backend: lowers a constant ADD to load-add-store"
+printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS x86 backend: refuses an op outside the subset instead of guessing"
+printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS x86 backend: lowers RET to a ret opcode"
+printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS x86 backend: the emitted byte pattern for mov rax,imm64 is exact"
+printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS x86 backend: the emitted byte pattern for store is exact"
+printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS x86 backend: the emitted byte pattern for load is exact"
+printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS x86 backend: a full constant-add sequence decodes to the intended instructions"
 # Tensor IR (60_tir.core): Phase 5 items 1-3 and 6 - op representation, shape
 # and dtype semantics, graph fusion, and kernel selection from the target.
 printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS tir: shape inference rejects a GEMM with mismatched inner dims"
@@ -4345,7 +4357,7 @@ printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS target_has_fpu: esp32-c3 reports n
 printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS target_vec_bits: esp32-c3 has no vector unit, arm64 has 128-bit"
 printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS target_gpr_count: arm64 exposes more GPRs than x86-64"
 # No test block may fail silently: every emitted test line is a PASS.
-[ "$(printf '%s\n' "$SELFTEST_OUT" | grep -c '^PASS ')" -eq 90 ]
+[ "$(printf '%s\n' "$SELFTEST_OUT" | grep -c '^PASS ')" -eq 100 ]
 
 # Phase 2 exit criterion: old and new paths produce equivalent observable
 # results. --ir-pipeline must emit a bit-identical binary, because the staged IR

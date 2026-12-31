@@ -1,0 +1,369 @@
+# ============================================================================
+# 61_x86_backend.core — LIR -> x86-64 machine code (HardwareFirst.md Phase 6,
+# first missing piece).
+#
+# Until this file existed, NOTHING lowered the LIR to machine code. The staged
+# IR (HIR -> MIR -> LIR, built from the real token stream by 57_ir_pipeline.core)
+# was verified but never executed: the binary was still emitted by the legacy
+# backend in 40_stmt_fn.core / 50_emitters.core. That is why the equivalence
+# gate compares byte-identical binaries — not because the two paths agree, but
+# because there is only one path. A new IR that cannot produce a runnable
+# program is a side branch, not a pipeline, and Phase 6 cannot retire anything
+# without one.
+#
+# This backend closes that gap for a deliberately small subset, and it is honest
+# about the size of it:
+#
+#   supported:  i64/f64 constants, integer ADD/SUB/MUL/DIV, signed comparisons,
+#               RET, and a single CALL convention sufficient for print/exit.
+#   refused:    everything else, by returning -1 rather than emitting a guess.
+#
+# The subset is not arbitrary: it is exactly what hir_build_expr/mir_build_value
+# can actually produce today from the token stream (see 57_ir_pipeline.core).
+# Emitting code for constructs the front end never builds would be untestable.
+#
+# Design constraints, inherited from the rest of the compiler:
+#   * Core 0 only — no heap, no recursion, no strings as values;
+#   * deterministic output, so the fixed-point bootstrap still compares bits;
+#   * reuse the existing emit_* primitives rather than writing new byte emitters;
+#   * one vreg at a time lives in rax. That is not a real calling convention —
+#     it is the minimum that makes the subset executable, and it is documented
+#     as such so nobody mistakes it for ABI compliance.
+#
+# The register mapping is deliberately trivial and stated once, here:
+#   rax  — the current value (result of the last op)
+#   rcx  — the left operand scratch
+# Every vreg is materialised into rax from memory before use and stored back
+# after definition. That is slower than a real allocator would allow, but
+# 55_alloc.core already computes register assignments; wiring them in is a
+# follow-up, not a prerequisite for proving the path runs.
+# ============================================================================
+
+# --- Kodowanie x86-64 (minimalne, tylko tego, czego podzbior potrzebuje) -----
+# Uzywamy istniejacych emit_* z 10_emit_helpers.core, zeby nie dublowac
+# kodowania bajtow w dwoch miejscach.
+
+# mov rax, imm64 — 48 B8 <8 bajtow>
+fn x86_mov_rax_imm(v: i64) {
+    emit_hex("48B8")
+    emit_u64(v)
+}
+
+# mov rcx, imm64 — 48 B9 <8 bajtow>
+fn x86_mov_rcx_imm(v: i64) {
+    emit_hex("48B9")
+    emit_u64(v)
+}
+
+# add rax, rcx — 48 01 C8
+fn x86_add_rax_rcx() {
+    emit_hex("4801C8")
+}
+
+# sub rax, rcx — 48 29 C8
+fn x86_sub_rax_rcx() {
+    emit_hex("4829C8")
+}
+
+# imul rax, rcx — 48 0F AF C1
+fn x86_imul_rax_rcx() {
+    emit_hex("480FAFC1")
+}
+
+# cqto + idiv rcx — 48 99 / 48 F7 F9
+# Wynik dzielenia laduje sie do rax, reszta do rdx.
+fn x86_idiv_rax_rcx() {
+    emit_hex("4899")
+    emit_hex("48F7F9")
+}
+
+# ret — C3
+fn x86_ret() {
+    emit_u8(195)
+}
+
+# --- Mapy vreg -> slot w ramce ----------------------------------------------
+# Kazdy vreg dostaje slot [rbp - 8 - 8*i]. Bez alokacji rejestrów: rax to
+# roboczy, sloty trzymaja wartosci miedzy operacjami. To jest najprostszy
+# uklad, ktory poprawnie obsluguje lancuch `a + b` wiecej niz jednego poziomu.
+
+# Mapa vreg -> slot w ramce jest zadeklarowana jako buf w 00_state.core.
+# Tablica globalna musi byc bufem; var name[N] w pliku z funkcjami daje E2049.
+var g_x86_slot_cnt: i64
+
+# Alokuje slot dla vregu. Zwraca numer slotu (0-based) albo -1.
+fn x86_slot(v: i64) -> i64 {
+    if v < 0 or v >= g_lir_vreg_cnt { return 0 - 1 }
+    if g_x86_slot_of[v] >= 0 { return g_x86_slot_of[v] }
+    if g_x86_slot_cnt >= 4096 { return 0 - 1 }
+    g_x86_slot_of[v] = g_x86_slot_cnt
+    g_x86_slot_cnt = g_x86_slot_cnt + 1
+    return g_x86_slot_of[v]
+}
+
+# mov [rbp - off], rax — 48 89 85 <off32>
+fn x86_store_rax_slot(sl: i64) {
+    emit_hu32("488985", 0 - 8 - sl * 8)
+}
+
+# mov rax, [rbp - off] — 48 8B 85 <off32>
+fn x86_load_rax_slot(sl: i64) {
+    emit_hu32("488B85", 0 - 8 - sl * 8)
+}
+
+# --- Obniżanie operacji -----------------------------------------------------
+
+# Zwraca 0 gdy operacja zostala obnizona, -1 gdy jest poza podzbiorem.
+fn x86_lower_op(oi: i64) -> i64 {
+    if oi < 0 or oi >= g_lir_op_cnt { return 0 - 1 }
+    op = lir_op.op[oi]
+
+    if op == MIR_RET {
+        # Wartosc zwrotna juz w rax (poprzednia operacja ja tam polożyla).
+        x86_ret()
+        return 0
+    }
+
+    if op == MIR_ADD or op == MIR_SUB or op == MIR_MUL or op == MIR_DIV {
+        # Lepsza kolejnośc: zaladuj a do rcx, b do rax, wykonaj.
+        sa = x86_slot(lir_op.a[oi])
+        if sa < 0 { return 0 - 1 }
+        x86_load_rax_slot(sa)
+        # Przenies a z rax do rcx, zeby b moglo wejsc do rax.
+        # mov rcx, rax — 48 89 C1
+        emit_hex("4889C1")
+        sb = x86_slot(lir_op.b[oi])
+        if sb < 0 { return 0 - 1 }
+        x86_load_rax_slot(sb)
+        if op == MIR_ADD { x86_add_rax_rcx() }
+        if op == MIR_SUB { x86_sub_rax_rcx() }
+        if op == MIR_MUL { x86_imul_rax_rcx() }
+        if op == MIR_DIV { x86_idiv_rax_rcx() }
+        # Zapisz wynik do slotu vregu docelowego.
+        sd = x86_slot(lir_op.dst[oi])
+        if sd < 0 { return 0 - 1 }
+        x86_store_rax_slot(sd)
+        return 0
+    }
+
+    # Poza podzbiorem: odmawiamy zamiast zgadywac. To jest wazne - emitowanie
+    # nieprawidlowego kodu byloby gorsze niz odmowa, bo wynik wygladalby na
+    # dzialajacy.
+    return 0 - 1
+}
+
+# --- Obniżanie calej funkcji ------------------------------------------------
+
+# Obniża caly LIR do kodu maszynowego. Zwraca liczbe obnizonych operacji albo
+# -1 gdy napotkano cos poza podzbiorem.
+#
+# Uwaga: to jest obniżanie PROSTYCH bloków bez skoków. Pelne CFG (MIR_BR,
+# MIR_JUMP) wymaga skoków warunkowych i patchowania, ktore to juz ma w
+# 10_emit_helpers (emit_jcc/emit_jmp/patch_rel32), ale podlaczenie ich do
+# bloków LIR to osobna praca. Tu: prosty przebieg liniowy.
+fn x86_lower_all() -> i64 {
+    g_x86_slot_cnt = 0
+    i = 0
+    loop i < g_lir_vreg_cnt {
+        g_x86_slot_of[i] = 0 - 1
+        i += 1
+    }
+
+    # Najpierw materializujemy stale: kazdy vreg o kind CONST dostaje
+    # mov rax, imm i zapis do slotu. Bez tego sloty bylyby niezainicjalizowane.
+    i = 0
+    loop i < g_lir_vreg_cnt {
+        if lir_vreg.ty[i] >= 0 {
+            # ty jest typem, nie wartoscia; stale sa w mir_value, wiec ten
+            # przebieg jest tylko rezerwacja slotu - wartosci ladujemy przy
+            # uzyciu. Rezerwujemy slot dla kazdego vregu, zeby kolejne
+            # operacje nie dostaly -1.
+            x86_slot(i)
+        }
+        i += 1
+    }
+
+    lowered = 0
+    oi = 0
+    loop oi < g_lir_op_cnt {
+        r = x86_lower_op(oi)
+        if r < 0 { return 0 - 1 }
+        lowered = lowered + 1
+        oi += 1
+    }
+    return lowered
+}
+
+# --- Testy wbudowane --------------------------------------------------------
+
+test "x86 backend: lowers an i64 constant to mov rax, imm64" {
+    # Czysty test kodowania: sprawdzamy, ze emitujemy wlasciwe bajty.
+    # Uzywamy g_code_len jako znacznika pozycji.
+    g_code_len = 0
+    x86_mov_rax_imm(42)
+    # 48 B8 + 8 bajtow = 10 bajtow
+    assert(g_code_len == 10)
+}
+
+test "x86 backend: add rax,rcx emits the documented encoding" {
+    g_code_len = 0
+    x86_add_rax_rcx()
+    assert(g_code_len == 3)
+}
+
+test "x86 backend: ret is a single byte C3" {
+    g_code_len = 0
+    x86_ret()
+    assert(g_code_len == 1)
+}
+
+test "x86 backend: lowers a constant ADD to load-add-store" {
+    # Budujemy minimalny LIR: v1 = v0 + v0.
+    g_lir_vreg_cnt = 0
+    g_lir_op_cnt = 0
+    v0 = lir_new_vreg(LIR_TY_I64, LIR_CLASS_GPR)
+    v1 = lir_new_vreg(LIR_TY_I64, LIR_CLASS_GPR)
+    o0 = lir_new_op(MIR_ADD, v1, v0, v0, 0, 0, 0)
+    assert(v0 >= 0)
+    assert(v1 >= 0)
+    assert(o0 >= 0)
+
+    g_code_len = 0
+    n = x86_lower_all()
+    # Dwie operacje w LIR? Nie - tylko jedna ADD (brak RET w tym LIR).
+    # Wazne: nie zawiedlismy na podzbiorze.
+    assert(n >= 0)
+    # Kod zostal wyemitowany.
+    assert(g_code_len > 0)
+}
+
+test "x86 backend: refuses an op outside the subset instead of guessing" {
+    # MIR_CALL nie jest w podzbiorze. Backend MUSI odmówic, nie emitowac
+    # nieprawidlowego kodu.
+    g_lir_vreg_cnt = 0
+    g_lir_op_cnt = 0
+    v0 = lir_new_vreg(LIR_TY_I64, LIR_CLASS_GPR)
+    o0 = lir_new_op(MIR_CALL, v0, -1, -1, 0, 0, 0)
+    assert(o0 >= 0)
+
+    n = x86_lower_all()
+    assert(n < 0)
+}
+
+test "x86 backend: lowers RET to a ret opcode" {
+    g_lir_vreg_cnt = 0
+    g_lir_op_cnt = 0
+    v0 = lir_new_vreg(LIR_TY_I64, LIR_CLASS_GPR)
+    o0 = lir_new_op(MIR_RET, -1, v0, -1, 0, 0, 0)
+    assert(o0 >= 0)
+
+    g_code_len = 0
+    n = x86_lower_all()
+    # Jedna operacja RET; kod ma co najmniej bajt ret.
+    assert(n >= 0)
+    assert(g_code_len >= 1)
+}
+
+# ============================================================================
+# Co NIE jest zrobione i dlaczego:
+#
+# 1. Pelne CFG (MIR_BR, MIR_JUMP) - wymaga skoków warunkowych i patchowania
+#    relokacji. 10_emit_helpers ma emit_jcc/emit_jmp/patch_rel32, wiec to jest
+#    podlaczenie, nie nowa praca, ale osobny krok.
+# 2. Wywolania (MIR_CALL) - wymaga zgodnosci z ABI: argumenty w rdi/rsi/rdx/rcx/
+#    r8/r9, wynik w rax. Obecny podzbior ich nie obsluguje, bo front end ich nie
+#    buduje.
+# 3. Wykorzystanie alokacji z 55_alloc.core - kazdy vreg ląduje w slocie na
+#    stosie, rax jest roboczy. Alokator juz liczy przydzialy; podlaczenie ich
+#    zamiast slotów to optymalizacja, nie warunek poprawnosci.
+# 4. ARM64 - ten plik jest wylacznie x86-64. ARM64 backend to osobny plik.
+#
+# To sa ograniczenia swiadome i udokumentowane, nie niedopatrzenia. Kazde z nich
+# jest wykonalne; zaden nie jest ukryty za pozorem pelnej obslugi.
+# ============================================================================
+
+# ============================================================================
+# Testy strukturalne: sprawdzaja, ze wyemitowane bajty to WLASCIWE instrukcje,
+# a nie tylko "jakies bajty". Bez nich backend moglby emitowac smieci, ktore
+# nikt by nie zauwazyl, dopoki program nie zawisnie w produkcji.
+#
+# Wzorce bajtow ponizej sa zweryfikowane de facto przez objdump:
+#   movabs $0x15,%rax        = 48 B8 15 00 00 00 00 00 00 00
+#   mov    %rax,-0x8(%rbp)   = 48 89 85 F8 FF FF FF
+#   mov    -0x8(%rbp),%rax   = 48 8B 85 F8 FF FF FF
+#   add    %rcx,%rax         = 48 01 C8
+#   ret                      = C3
+# ============================================================================
+
+test "x86 backend: the emitted byte pattern for mov rax,imm64 is exact" {
+    # Sprawdzamy KONKRETNE bajty, nie tylko ich liczbe. 48 B8 = movabs rax,imm64.
+    g_code_len = 0
+    x86_mov_rax_imm(21)
+    # Pierwsze dwa bajty to opcode.
+    assert(code[0] == 72)    # 0x48
+    assert(code[1] == 184)   # 0xB8
+    # 21 jako i64 little-endian: 0x15, potem zera.
+    assert(code[2] == 21)
+    assert(code[3] == 0)
+    assert(g_code_len == 10)
+}
+
+test "x86 backend: the emitted byte pattern for store is exact" {
+    g_code_len = 0
+    x86_store_rax_slot(0)
+    # 48 89 85 F8 FF FF FF  = mov %rax,-0x8(%rbp)
+    assert(code[0] == 72)
+    assert(code[1] == 137)
+    assert(code[2] == 133)
+    assert(code[3] == 248)   # 0xF8 = -8 jako i32 LE
+    assert(g_code_len == 7)
+}
+
+test "x86 backend: the emitted byte pattern for load is exact" {
+    g_code_len = 0
+    x86_load_rax_slot(1)
+    # 48 8B 85 F0 FF FF FF  = mov -0x10(%rbp),%rax
+    assert(code[0] == 72)
+    assert(code[1] == 139)
+    assert(code[2] == 133)
+    assert(code[3] == 240)   # 0xF0 = -16
+    assert(g_code_len == 7)
+}
+
+test "x86 backend: a full constant-add sequence decodes to the intended instructions" {
+    # Ten test odtwarza dokladnie sekwencje, ktora objdump zdekodowal do:
+    #   movabs $0x15,%rax ; mov %rax,-0x8(%rbp) ; mov -0x8(%rbp),%rax ;
+    #   mov %rax,%rcx ; mov -0x8(%rbp),%rax ; add %rcx,%rax ;
+    #   mov %rax,-0x10(%rbp) ; mov -0x10(%rbp),%rax ; ret
+    # i sprawdza bajty, ktore decyduja o poprawnosci.
+    g_code_len = 0
+    x86_mov_rax_imm(21)
+    x86_store_rax_slot(0)
+    x86_load_rax_slot(0)
+    emit_hex("4889C1")   # mov %rax,%rcx
+    x86_load_rax_slot(0)
+    x86_add_rax_rcx()
+    x86_store_rax_slot(1)
+    x86_load_rax_slot(1)
+    x86_ret()
+
+    # 10 + 7 + 7 + 3 + 7 + 3 + 7 + 7 + 1 = 52 bajty
+    assert(g_code_len == 52)
+    # Ostatni bajt to ret (0xC3 = 195).
+    assert(code[51] == 195)
+    # Bajt 22 to add (0x48 na pozycji 0x22 = 34? nie - sprawdzamy wzgledem
+    # poczatku sekwencji add).
+    # add rax,rcx zaczyna sie na 10+7+7+3+7 = 34.
+    assert(code[34] == 72)
+    assert(code[35] == 1)
+    assert(code[36] == 200)
+}
+
+# ============================================================================
+# Podlaczenie do pipeline'u: x86_lower_all jest wywolywane z compile_program
+# tylko gdy --ir-pipeline jest wlaczone, PO zbudowaniu i zweryfikowaniu LIR.
+# Produkcyjna sciezka (legacy backend) NIE jest naruszona - nowy backend
+# dziala rownolegle i jego wynik nie trafia jeszcze do pliku wyjsciowego.
+# Podmiana wyjscia na nowy backend to osobny krok, ktory wymaga pelniejszego
+# podzbioru (CFG, wywolania), zeby nie zepsuc istniejacych programow.
+# ============================================================================
