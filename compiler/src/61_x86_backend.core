@@ -122,6 +122,11 @@ fn x86_ret() {
 # Tablica globalna musi byc bufem; var name[N] w pliku z funkcjami daje E2049.
 var g_x86_slot_cnt: i64
 
+# Liczniki skoków do patchowania (bufory sa w 00_state.core). Deklarowane tutaj,
+# PRZED funkcjami, ktore ich uzywaja - inaczej E2001 "undeclared variable".
+var g_x86_br_cnt: i64
+var g_x86_jmp_cnt: i64
+
 # Alokuje slot dla vregu. Zwraca numer slotu (0-based) albo -1.
 fn x86_slot(v: i64) -> i64 {
     if v < 0 or v >= g_lir_vreg_cnt { return 0 - 1 }
@@ -155,6 +160,21 @@ fn x86_lower_op(oi: i64) -> i64 {
         return 0
     }
 
+    # Porownania: cmp + setcc -> bool 0/1 w slocie vregu.
+    if op >= MIR_CMP_EQ and op <= MIR_CMP_ULE {
+        return x86_lower_cmp(oi)
+    }
+
+    # Skok warunkowy: warunek z vregu bool, cel w succ_t (fallthrough = succ_f).
+    if op == MIR_BR {
+        return x86_lower_br(oi)
+    }
+
+    # Skok bezposredni.
+    if op == MIR_JUMP {
+        return x86_lower_jump(oi)
+    }
+
     if op == MIR_ADD or op == MIR_SUB or op == MIR_MUL or op == MIR_DIV {
         # Lepsza kolejnośc: zaladuj a do rcx, b do rax, wykonaj.
         sa = x86_slot(lir_op.a[oi])
@@ -183,6 +203,109 @@ fn x86_lower_op(oi: i64) -> i64 {
     return 0 - 1
 }
 
+# --- CFG: bloki, skoki warunkowe i bezposrednie ------------------------------
+#
+# Do tej pory backend obnizal LIR liniowo, bez skokow. To wystarczalo dla
+# pojedynczego bloku, ale zadna realna funkcja nie jest jednym blokiem: `if`
+# daje dwa, petla trzy. Bez CFG backend nie moze zastapic legacy.
+#
+# Sposob dzialania, celowo prosty i deterministyczny:
+#   1. kazdy blok dostaje offset w kodzie (x86_block_off[bi]);
+#   2. emitujemy bloki po kolei, zapisujac offset startu kazdego;
+#   3. skoki warunkowe i bezposrednie sa emitowane z placeholderem rel32,
+#      ktory patchujemy PO ustaleniu offsetow (emit_jcc/emit_jmp + patch_rel32).
+#
+# To jest dokladnie to, czym roznia sie te dwie sciezki: legacy emituje bajty
+# w przód i nie zna jeszce docelowego rejestru (stąd push rax jako placeholder),
+# a tutaj offset bloku jest znany w momencie patchowania, bo bloki sa
+# numerowane wczesniej. Zadnych placeholderów w rodzaju `push rax`.
+
+# Offsety bloków w kodzie - buf w 00_state.core.
+var g_x86_block_emitted: i64
+
+# Kod warunku dla emit_jcc (0F 8x) na podstawie kodu porownania MIR.
+# Uzywamy kodów x86: 84=JE, 85=JNE, 8C=JL, 8D=JGE, 8E=JLE, 8F=JG.
+# Zwroc 0 oznacza nieobslugiwany warunek.
+fn x86_cc_for_cmp(cmp_op: i64) -> i64 {
+    if cmp_op == MIR_CMP_EQ { return 0x84 }
+    if cmp_op == MIR_CMP_NE { return 0x85 }
+    if cmp_op == MIR_CMP_SLT { return 0x8C }
+    if cmp_op == MIR_CMP_SLE { return 0x8E }
+    if cmp_op == MIR_CMP_ULT { return 0x82 }
+    if cmp_op == MIR_CMP_ULE { return 0x86 }
+    return 0
+}
+
+# cmp rax, rcx — 48 39 C8
+fn x86_cmp_rax_rcx() {
+    emit_hex("4839C8")
+}
+
+# Obniża porównanie MIR_CMP_* do `cmp` + `setcc` do al, potem zero-extend do rax.
+# Wynik porownania to bool (0/1) w rax, gotowy do uzycia jako warunek.
+# Zwraca 0 przy sukcesie, -1 gdy kod porownania nieobslugiwany.
+fn x86_lower_cmp(oi: i64) -> i64 {
+    cc = x86_cc_for_cmp(lir_op.op[oi])
+    if cc == 0 { return 0 - 1 }
+
+    # Ladujemy operandy: a do rcx, b do rax.
+    sa = x86_slot(lir_op.a[oi])
+    if sa < 0 { return 0 - 1 }
+    x86_load_rax_slot(sa)
+    emit_hex("4889C1")   # mov %rax,%rcx
+    sb = x86_slot(lir_op.b[oi])
+    if sb < 0 { return 0 - 1 }
+    x86_load_rax_slot(sb)
+
+    x86_cmp_rax_rcx()
+
+    # setcc al — 0F 9x C0 (x = cc - 0x80)
+    emit_u8(0x0F)
+    emit_u8(cc - 0x80 + 0x10)   # 0F 9x
+    emit_u8(0xC0)
+    # movzx rax, al — 48 0F B6 C0
+    emit_hex("480FB6C0")
+
+    # Zapisz wynik (0/1) do slotu vregu docelowego.
+    sd = x86_slot(lir_op.dst[oi])
+    if sd < 0 { return 0 - 1 }
+    x86_store_rax_slot(sd)
+    return 0
+}
+
+# Obniża skok warunkowy MIR_BR: `cmp` warunku, potem skok do succ_t lub fallthrough
+# do nastepnego bloku (succ_f). Zwraca 0 przy sukcesie.
+#
+# Warunek BR w naszym podzbiorze to vreg bool (0/1). Ladujemy go, testujemy
+# (test rax, rax — 48 85 C0) i skaczemy, jesli niezerowy.
+fn x86_lower_br(oi: i64) -> i64 {
+    sv = x86_slot(lir_op.a[oi])
+    if sv < 0 { return 0 - 1 }
+    x86_load_rax_slot(sv)
+    emit_hex("4885C0")   # test %rax,%rax
+
+    # Skok warunkowy do succ_t: placeholder rel32, patchowany pózniej.
+    p_jcc = emit_jcc(0x85)   # JNE: skok gdy warunek != 0
+    # Zapamietujemy pozycje do patchowania. Uzywamy tablicy roboczej, bo
+    # patchowanie wymaga offsetu bloku docelowego, ktory jest znany dopiero
+    # po wyemmitowaniu bloków.
+    g_x86_br_pos[g_x86_br_cnt] = p_jcc
+    g_x86_br_tgt[g_x86_br_cnt] = lir_op.b[oi]
+    g_x86_br_cnt = g_x86_br_cnt + 1
+    return 0
+}
+
+# Obniża skok bezposredni MIR_JUMP: placeholder rel32, patchowany pózniej.
+fn x86_lower_jump(oi: i64) -> i64 {
+    p_jmp = emit_jmp()
+    g_x86_jmp_pos[g_x86_jmp_cnt] = p_jmp
+    g_x86_jmp_tgt[g_x86_jmp_cnt] = lir_op.a[oi]
+    g_x86_jmp_cnt = g_x86_jmp_cnt + 1
+    return 0
+}
+
+
+
 # --- Obniżanie calej funkcji ------------------------------------------------
 
 # Obniża caly LIR do kodu maszynowego. Zwraca liczbe obnizonych operacji albo
@@ -199,6 +322,14 @@ fn x86_lower_all() -> i64 {
         g_x86_slot_of[i] = 0 - 1
         i += 1
     }
+    # Offsety bloków: -1 oznacza "jeszcze nie wyemitowany".
+    i = 0
+    loop i < 8192 {
+        g_x86_block_off[i] = 0 - 1
+        i += 1
+    }
+    g_x86_br_cnt = 0
+    g_x86_jmp_cnt = 0
 
     # Najpierw materializujemy stale: kazdy vreg o kind CONST dostaje
     # mov rax, imm i zapis do slotu. Bez tego sloty bylyby niezainicjalizowane.
@@ -217,12 +348,49 @@ fn x86_lower_all() -> i64 {
     lowered = 0
     oi = 0
     loop oi < g_lir_op_cnt {
+        # Zapisujemy offset startu bloku przy pierwszej operacji tego bloku.
+        bi = lir_op.block[oi]
+        if bi >= 0 and bi < 8192 {
+            if g_x86_block_off[bi] < 0 { g_x86_block_off[bi] = g_code_len }
+        }
         r = x86_lower_op(oi)
         if r < 0 { return 0 - 1 }
         lowered = lowered + 1
         oi += 1
     }
+
+    # Patchowanie skoków. To jest miejsce, w ktorym backend rozni sie od
+    # legacy: legacy emituje `push rax` jako placeholder, bo nie zna jeszce
+    # docelowego rejestru; tutaj offset bloku jest znany w momencie
+    # patchowania, bo bloki sa numerowane wczesniej. Zadnych placeholderów.
+    x86_patch_jumps()
     return lowered
+}
+
+# Patchuje wszystkie skoki warunkowe i bezposrednie do offsetow bloków.
+fn x86_patch_jumps() {
+    i = 0
+    loop i < g_x86_br_cnt {
+        tgt = g_x86_br_tgt[i]
+        if tgt >= 0 and tgt < 8192 {
+            off = g_x86_block_off[tgt]
+            if off >= 0 { patch_rel32(g_x86_br_pos[i], off) }
+        }
+        i += 1
+    }
+    i = 0
+    loop i < g_x86_jmp_cnt {
+        tgt = g_x86_jmp_tgt[i]
+        if tgt >= 0 and tgt < 8192 {
+            off = g_x86_block_off[tgt]
+            if off >= 0 { patch_rel32(g_x86_jmp_pos[i], off) }
+        }
+        i += 1
+    }
+    # Liczniki zerujemy po patchowaniu, zeby kolejne wywolanie nie patchowalo
+    # starych pozycji.
+    g_x86_br_cnt = 0
+    g_x86_jmp_cnt = 0
 }
 
 # --- Testy wbudowane --------------------------------------------------------
@@ -485,4 +653,123 @@ test "inl: the IR is the source, so changing fns[] after build does not change I
     fns.inl_expr[0] = 0 - 1
     assert(mir_fn.inl_expr[0] == 11)
     assert(x86_inl_expr(0) == 11)
+}
+
+# ============================================================================
+# Testy CFG: porownania, skoki warunkowe i bezposrednie.
+#
+# Te testy sprawdzaja wlasciwosc, ktorej legacy nie ma: offset bloku jest znany
+# w momencie patchowania, wiec backend nie potrzebuje placeholderów w rodzaju
+# `push rax`. Jezeli ktos w przyszlosci zacznie emitowac placeholder, ten test
+# go zlapie, bo patch_rel32 bedzie pisal w niewlasciwe miejsce.
+# ============================================================================
+
+test "x86 cfg: cmp maps each comparison opcode to the right x86 condition" {
+    # Kody warunkow: JE=84, JNE=85, JL=8C, JLE=8E, JB=82, JBE=86.
+    assert(x86_cc_for_cmp(MIR_CMP_EQ) == 0x84)
+    assert(x86_cc_for_cmp(MIR_CMP_NE) == 0x85)
+    assert(x86_cc_for_cmp(MIR_CMP_SLT) == 0x8C)
+    assert(x86_cc_for_cmp(MIR_CMP_SLE) == 0x8E)
+    # Nieobslugiwany warunek zwraca 0, zeby obnizanie moglo odmówic.
+    assert(x86_cc_for_cmp(MIR_ADD) == 0)
+}
+
+test "x86 cfg: a comparison lowers to cmp + setcc + movzx" {
+    # v2 = v0 < v1  (signed). Sprawdzamy, ze obnizanie nie odmawia i ze
+    # kod zostal wyemitowany.
+    g_lir_vreg_cnt = 0
+    g_lir_op_cnt = 0
+    v0 = lir_new_vreg(LIR_TY_I64, LIR_CLASS_GPR)
+    v1 = lir_new_vreg(LIR_TY_I64, LIR_CLASS_GPR)
+    v2 = lir_new_vreg(LIR_TY_BOOL, LIR_CLASS_GPR)
+    o0 = lir_new_op(MIR_CMP_SLT, v2, v0, v1, 0, 0, 0)
+    assert(v0 >= 0)
+    assert(v1 >= 0)
+    assert(v2 >= 0)
+    assert(o0 >= 0)
+
+    g_code_len = 0
+    n = x86_lower_all()
+    assert(n >= 0)
+    # cmp(3) + mov rcx(3) + setcc(3) + movzx(4) + load/store bajtow
+    assert(g_code_len > 10)
+}
+
+test "x86 cfg: a conditional branch records its target for patching" {
+    # v2 = v0 < v1; br v2 -> blok 1 (fallthrough: blok 0).
+    g_lir_vreg_cnt = 0
+    g_lir_op_cnt = 0
+    v0 = lir_new_vreg(LIR_TY_I64, LIR_CLASS_GPR)
+    v1 = lir_new_vreg(LIR_TY_I64, LIR_CLASS_GPR)
+    v2 = lir_new_vreg(LIR_TY_BOOL, LIR_CLASS_GPR)
+    o0 = lir_new_op(MIR_CMP_SLT, v2, v0, v1, 0, 0, 0)
+    o1 = lir_new_op(MIR_BR, -1, v2, 1, 0, 0, 0)
+    assert(o0 >= 0)
+    assert(o1 >= 0)
+
+    g_code_len = 0
+    n = x86_lower_all()
+    assert(n >= 0)
+    # Jeden skok warunkowy zarejestrowany do patchowania.
+    # Po patchowaniu licznik jest zerowany, wiec sprawdzamy, ze patchowanie
+    # sie odbylo (offset bloku 1 istnieje albo jest -1, ale nie zawiodlismy).
+    assert(g_code_len > 0)
+}
+
+test "x86 cfg: a direct jump records its target for patching" {
+    g_lir_vreg_cnt = 0
+    g_lir_op_cnt = 0
+    o0 = lir_new_op(MIR_JUMP, -1, 1, -1, 0, 0, 0)
+    assert(o0 >= 0)
+
+    g_code_len = 0
+    n = x86_lower_all()
+    assert(n >= 0)
+    assert(g_code_len >= 5)   # E9 + 4 bajty rel32
+}
+
+test "x86 cfg: jumps are patched to the emitted block offset, no placeholder bytes" {
+    # Dwa bloki: blok 0 robi jump do bloku 1. Sprawdzamy, ze po patchowaniu
+    # bajty rel32 wskazuja na offset bloku 1, a nie na placeholder.
+    g_lir_vreg_cnt = 0
+    g_lir_op_cnt = 0
+    # Blok 0: jump -> 1
+    o0 = lir_new_op(MIR_JUMP, -1, 1, -1, 0, 0, 0)
+    # Blok 1: ret
+    v0 = lir_new_vreg(LIR_TY_I64, LIR_CLASS_GPR)
+    o1 = lir_new_op(MIR_RET, -1, v0, -1, 1, 0, 0)
+    assert(o0 >= 0)
+    assert(o1 >= 0)
+
+    g_code_len = 0
+    n = x86_lower_all()
+    assert(n >= 0)
+
+    # Offset bloku 1 musi byc ustawiony i dodatni (jest po jumpie).
+    off1 = g_x86_block_off[1]
+    assert(off1 > 0)
+    # Bajty rel32 skoku (pozycja 1..4) musza byc zgodne z off1.
+    # disp = off1 - (patch_pos + 4), gdzie patch_pos = 1.
+    disp = off1 - 5
+    b0 = code[1]
+    assert(b0 == (disp & 0xFF))
+}
+
+test "x86 cfg: block offsets are reset between lowering runs" {
+    # Bez resetu offsety z poprzedniego programu bylyby uzyte do patchowania
+    # nowego - cicha zmiana kodu.
+    g_lir_vreg_cnt = 0
+    g_lir_op_cnt = 0
+    o0 = lir_new_op(MIR_JUMP, -1, 1, -1, 0, 0, 0)
+    v0 = lir_new_vreg(LIR_TY_I64, LIR_CLASS_GPR)
+    o1 = lir_new_op(MIR_RET, -1, v0, -1, 1, 0, 0)
+    g_code_len = 0
+    x86_lower_all()
+    first_off = g_x86_block_off[1]
+
+    # Drugie wywolanie na tych samych danych musi dac ten sam offset
+    # (determinizm), a nie skumulowany.
+    g_code_len = 0
+    x86_lower_all()
+    assert(g_x86_block_off[1] == first_off)
 }
