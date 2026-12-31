@@ -780,3 +780,28 @@ table tir_op[4096] {
     next: i64
 }
 var g_tir_cnt: i64
+
+# --- Snapshot wejscia dla pipeline'u IR (57_ir_pipeline.core) ---------------
+# Problem, ktorego to dotycza: IR czytal ZYWE tok[]/fns[] PO wywolaniu build(),
+# ktore obniza Core 8 -> Core 5 -> Core 0, wstawia tokeny rozwinietych importow
+# i wycofuje je (g_tok_cnt = old_tc w 40_stmt_fn.core), a do tego modyfikuje
+# fns[].tainted. IR dostawal wiec stan, ktory nie byl ani poziomem zrodlowym,
+# ani poziomem po obnizeniu - mieszal poziomy, ktore regula cebuli nakazuje
+# trzymac osobno.
+#
+# Rozwiazanie: IR pracuje na zamrozonej kopi TYLKO tych pol, ktorych realnie
+# czyta (tok.kind/start/length/ival oraz fns.tok_start/tok_end). Snapshot jest
+# robiony PRZED build(), czyli na czystym poziomie zrodlowym, i nigdy nie jest
+# modyfikowany przez produkcyjna sciezke.
+#
+# Nie kopiujemy calych tabel (tok ma 524288 wierszy, fns 4096) - tylko te pola
+# sa potrzebne, a reszta bylaby martwym ciężarem.
+buf g_irp_snap_tok_kind[524288]
+buf g_irp_snap_tok_start[524288]
+buf g_irp_snap_tok_len[524288]
+buf g_irp_snap_tok_ival[524288]
+buf g_irp_snap_fn_ts[4096]
+buf g_irp_snap_fn_te[4096]
+var g_irp_snap_tok_cnt: i64
+var g_irp_snap_fn_cnt: i64
+var g_irp_snap_valid: i64

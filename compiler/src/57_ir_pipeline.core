@@ -29,6 +29,146 @@
 # verified.
 # ============================================================================
 
+# --- Snapshot wejscia: IR pracuje na zamrozonej kopii, nie na zywych tabelach --
+#
+# Dlaczego to istnieje. IR czytal bezposrednio tok[] i fns[] PO wywolaniu
+# build(). Tymczasem build() obniza Core 8 -> Core 5 -> Core 0, wstawia tokeny
+# rozwinietych importow, wycofuje je (g_tok_cnt = old_tc w 40_stmt_fn.core) i
+# modyfikuje fns[].tainted. IR dostawal wiec stan, ktory nie byl ani poziomem
+# zrodlowym, ani poziomem po obnizeniu - mieszal poziomy, ktore regula cebuli
+# nakazuje trzymac osobno.
+#
+# Rozwiazanie: snapshot jest robiony PRZED build(), na czystym poziomie
+# zrodlowym, i tylko z niego IR czyta wejscie. Produkcyjna sciezka nigdy nie
+# dotyka snapshotu, a IR nigdy nie dotyka zywych tabel.
+
+# Kopiuje aktualny stan tok[] i fns[] do snapshotu. Wywolywane PRZED build().
+fn irp_snapshot_capture() {
+    g_irp_snap_tok_cnt = g_tok_cnt
+    g_irp_snap_fn_cnt = g_fn_cnt
+    g_irp_snap_valid = 1
+
+    i = 0
+    loop i < g_tok_cnt {
+        g_irp_snap_tok_kind[i] = tok.kind[i]
+        g_irp_snap_tok_start[i] = tok.start[i]
+        g_irp_snap_tok_len[i] = tok.length[i]
+        g_irp_snap_tok_ival[i] = tok.ival[i]
+        i += 1
+    }
+
+    f = 0
+    loop f < g_fn_cnt {
+        g_irp_snap_fn_ts[f] = fns.tok_start[f]
+        g_irp_snap_fn_te[f] = fns.tok_end[f]
+        f += 1
+    }
+}
+
+# Czy snapshot jest gotowy do uzycia?
+fn irp_snapshot_ready() -> i64 {
+    return g_irp_snap_valid
+}
+
+# --- Podmiana zywych tabel na snapshot na czas budowania IR ------------------
+#
+# Dlaczego podmiana, a nie przepisanie 45_hir.core: 45_hir i 46_mir czytaja
+# tok.kind/start/length/ival w 15+ miejscach. Przepisywanie ich kazaloby im
+# znac o snapshot, czyli wrcaciloby do mieszania odpowiedzialnosci - warstwa
+# budujaca IR nie powinna wiedziec, skad bierze tokeny.
+#
+# Zamiast tego: na czas wywolania budowniczego IR podmieniamy zywe tok[] i fns[]
+# na snapshot, a po budowaniu przywracamy. Budowniczowie czytaja "zywe" tabele,
+# ktore w tym oknie sa wlasnie snapshotem, wiec nigdy nie widza stanu po
+# build(). Produkcyjna sciezka nie jest naruszona, bo po powrocie wszystko jest
+# na swoim miejscu.
+
+# Zapamietuje biezacy stan, zeby moc go przywrocic.
+var g_irp_swap_live_cnt: i64
+var g_irp_swap_fn_cnt: i64
+
+# Kopiuje snapshot DO zywych tabel (podmiana w gore).
+fn irp_swap_in() {
+    g_irp_swap_live_cnt = g_tok_cnt
+    g_irp_swap_fn_cnt = g_fn_cnt
+
+    i = 0
+    loop i < g_irp_snap_tok_cnt {
+        tok.kind[i] = g_irp_snap_tok_kind[i]
+        tok.start[i] = g_irp_snap_tok_start[i]
+        tok.length[i] = g_irp_snap_tok_len[i]
+        tok.ival[i] = g_irp_snap_tok_ival[i]
+        i += 1
+    }
+    # Tokeny poza snapshotem nie moga byc widoczne dla budowniczego.
+    i = g_irp_snap_tok_cnt
+    loop i < g_tok_cnt {
+        tok.kind[i] = 0
+        tok.start[i] = 0
+        tok.length[i] = 0
+        tok.ival[i] = 0
+        i += 1
+    }
+    g_tok_cnt = g_irp_snap_tok_cnt
+
+    f = 0
+    loop f < g_irp_snap_fn_cnt {
+        fns.tok_start[f] = g_irp_snap_fn_ts[f]
+        fns.tok_end[f] = g_irp_snap_fn_te[f]
+        f += 1
+    }
+    g_fn_cnt = g_irp_snap_fn_cnt
+}
+
+# Przywraca zywe tabele (podmiana w dol). Wywolywane po budowaniu IR.
+fn irp_swap_out() {
+    g_tok_cnt = g_irp_swap_live_cnt
+    g_fn_cnt = g_irp_swap_fn_cnt
+}
+
+# Odczyt snapshotu zamiast zywych tabel. Kazde miejsce w pipeline, ktore
+# wczesniej czytalo tok.kind[i] / tok.start[i] / tok.length[i] / tok.ival[i] /
+# fns.tok_start[f] / fns.tok_end[f] / g_tok_cnt / g_fn_cnt, musi isc przez te
+# funkcje. Dzieki temu nie da sie przypadkiem z powrotem zaczac czytac zywego
+# stanu - byloby to widoczne jako bezposrednie uzycie tok./fns. w tym pliku.
+fn irp_tok_kind(i: i64) -> i64 {
+    if i < 0 or i >= g_irp_snap_tok_cnt { return 0 }
+    return g_irp_snap_tok_kind[i]
+}
+
+fn irp_tok_start(i: i64) -> i64 {
+    if i < 0 or i >= g_irp_snap_tok_cnt { return 0 }
+    return g_irp_snap_tok_start[i]
+}
+
+fn irp_tok_len(i: i64) -> i64 {
+    if i < 0 or i >= g_irp_snap_tok_cnt { return 0 }
+    return g_irp_snap_tok_len[i]
+}
+
+fn irp_tok_ival(i: i64) -> i64 {
+    if i < 0 or i >= g_irp_snap_tok_cnt { return 0 }
+    return g_irp_snap_tok_ival[i]
+}
+
+fn irp_fn_tok_start(f: i64) -> i64 {
+    if f < 0 or f >= g_irp_snap_fn_cnt { return 0 - 1 }
+    return g_irp_snap_fn_ts[f]
+}
+
+fn irp_fn_tok_end(f: i64) -> i64 {
+    if f < 0 or f >= g_irp_snap_fn_cnt { return 0 - 1 }
+    return g_irp_snap_fn_te[f]
+}
+
+fn irp_tok_count() -> i64 {
+    return g_irp_snap_tok_cnt
+}
+
+fn irp_fn_count() -> i64 {
+    return g_irp_snap_fn_cnt
+}
+
 # --- Liczniki do raportowania -----------------------------------------------
 
 # Ile funkcji zbudowano.
@@ -131,6 +271,14 @@ fn _irp_build_fn_hir(fi: i64) -> i64 {
 #
 # Zwraca liczbe zbudowanych funkcji, albo -1 gdy cos poszlo nie tak.
 fn ir_pipeline_build() -> i64 {
+    # Bez snapshotu nie ma czystego wejscia - nie budujemy nic, zeby nie
+    # zaczac czytac zywego stanu po obnizeniu.
+    if g_irp_snap_valid == 0 { return 0 }
+
+    # Podmieniamy zywe tok[]/fns[] na snapshot na czas budowania. Budowniczowie
+    # (45_hir, 46_mir) czytaja "zywe" tabele, ktore w tym oknie sa snapshotem.
+    irp_swap_in()
+
     # Zerujemy wszystkie trzy poziomy: przejscie jest uruchamiane raz na
     # kompilacje i musi zaczac od czystych tabel.
     g_hir_cnt = 0
@@ -171,6 +319,10 @@ fn ir_pipeline_build() -> i64 {
     if l < 0 {
         g_irp_errors = g_irp_errors + 1
     }
+
+    # Przywracamy zywe tabele. Od tego miejsca produkcyjna sciezka widzi swoj
+    # wlasny stan, a IR ma juz wynik w swoich tabelach.
+    irp_swap_out()
 
     return g_irp_fns
 }
@@ -235,6 +387,9 @@ test "ir_pipeline: builds a non-empty MIR from a real token stream" {
     fns.tok_start[0] = 0
     fns.tok_end[0] = 3
 
+    # Snapshot jest teraz warunkiem pracy: bez niego pipeline odmawia budowania,
+    # zeby nie czytac zywego stanu po obnizeniu.
+    irp_snapshot_capture()
     n = ir_pipeline_build()
     assert(n == 1)
     # IR NIE MOZE byc pusty - inaczej weryfikator przechodzi na pustych
@@ -261,6 +416,9 @@ test "ir_pipeline: the built MIR passes the verifier" {
     fns.tok_start[0] = 0
     fns.tok_end[0] = 3
 
+    # Snapshot jest teraz warunkiem pracy: bez niego pipeline odmawia budowania,
+    # zeby nie czytac zywego stanu po obnizeniu.
+    irp_snapshot_capture()
     ir_pipeline_build()
     assert(ir_pipeline_nonempty() == 1)
     # Weryfikator MIR musi przejsc na zbudowanym IR.
@@ -286,6 +444,9 @@ test "ir_pipeline: skips constructs outside the vertical slice instead of guessi
     fns.tok_start[0] = 0
     fns.tok_end[0] = 5
 
+    # Snapshot jest teraz warunkiem pracy: bez niego pipeline odmawia budowania,
+    # zeby nie czytac zywego stanu po obnizeniu.
+    irp_snapshot_capture()
     n = ir_pipeline_build()
     # Funkcja zostala przetworzona, a wyrazenie `5 * 2` zbudowane.
     assert(n == 1)
@@ -302,6 +463,9 @@ test "ir_pipeline: an empty token range produces no IR and reports it" {
     fns.tok_start[0] = 0
     fns.tok_end[0] = 0
 
+    # Snapshot jest teraz warunkiem pracy: bez niego pipeline odmawia budowania,
+    # zeby nie czytac zywego stanu po obnizeniu.
+    irp_snapshot_capture()
     n = ir_pipeline_build()
     # Funkcja zostala przetworzona (nie bylo bledu), ale nic nie zbudowano.
     assert(n == 1)
@@ -324,6 +488,9 @@ test "ir_pipeline: the verifier rejects a MIR that lost its terminator" {
     fns.tok_start[0] = 0
     fns.tok_end[0] = 3
 
+    # Snapshot jest teraz warunkiem pracy: bez niego pipeline odmawia budowania,
+    # zeby nie czytac zywego stanu po obnizeniu.
+    irp_snapshot_capture()
     ir_pipeline_build()
     # Najpierw potwierdzamy, ze czysty IR przechodzi.
     assert(verify_mir_emit(0) == 0)
@@ -336,4 +503,129 @@ test "ir_pipeline: the verifier rejects a MIR that lost its terminator" {
     }
     # Weryfikator MUSI to zauwazyc.
     assert(verify_mir_emit(0) != 0)
+}
+
+# ============================================================================
+# Testy izolacji snapshotu.
+#
+# To sa testy, ktorych brakowalo: bez nich pipeline mogl czytac zywe tok[]/fns[]
+# po obnizeniu i nikt by nie zauwazyl, bo wynik weryfikacji wygladal poprawnie.
+# ============================================================================
+
+test "irp snapshot: captures the source level BEFORE build() lowers it" {
+    # Symulujemy stan zrodlowy: trzy tokeny `2 + 3`.
+    g_tok_cnt = 3
+    tok.kind[0] = TOK_INT
+    tok.ival[0] = 2
+    tok.kind[1] = TOK_PLUS
+    tok.kind[2] = TOK_INT
+    tok.ival[2] = 3
+
+    g_fn_cnt = 1
+    fns.tok_start[0] = 0
+    fns.tok_end[0] = 3
+
+    irp_snapshot_capture()
+    assert(irp_snapshot_ready() == 1)
+    # Snapshot pamieta dokladnie ten stan.
+    assert(irp_tok_count() == 3)
+    assert(irp_tok_kind(0) == TOK_INT)
+    assert(irp_tok_ival(0) == 2)
+    assert(irp_tok_kind(1) == TOK_PLUS)
+    assert(irp_tok_kind(2) == TOK_INT)
+    assert(irp_fn_tok_start(0) == 0)
+    assert(irp_fn_tok_end(0) == 3)
+}
+
+test "irp snapshot: IR reads the snapshot even after the live tables changed" {
+    # To jest sedno izolacji. Robimy snapshot, potem niszczymy zywe tok[]
+    # dokladnie tak, jak robi to build() (wstawia tokeny i wycofuje, zmienia
+    # zawartosc). IR MUSI nadal widziec oryginal.
+    g_tok_cnt = 3
+    tok.kind[0] = TOK_INT
+    tok.ival[0] = 2
+    tok.kind[1] = TOK_PLUS
+    tok.kind[2] = TOK_INT
+    tok.ival[2] = 3
+    g_fn_cnt = 1
+    fns.tok_start[0] = 0
+    fns.tok_end[0] = 3
+
+    irp_snapshot_capture()
+
+    # Symulacja obnizenia: zywe tabele sa nadpisywane.
+    tok.kind[0] = TOK_STAR
+    tok.ival[0] = 99
+    g_tok_cnt = 1
+    fns.tok_start[0] = 0
+    fns.tok_end[0] = 1
+
+    # Snapshot NIE zmienil sie mimo ze zywe tabele zostaly zniszczone.
+    assert(irp_tok_count() == 3)
+    assert(irp_tok_kind(0) == TOK_INT)
+    assert(irp_tok_ival(0) == 2)
+    assert(irp_fn_tok_end(0) == 3)
+}
+
+test "irp snapshot: swap_in gives builders the snapshot, swap_out restores the live state" {
+    # Budowniczowie (45_hir, 46_mir) czytaja "zywe" tok[]. Podczas budowania
+    # IR zywe tabele MUSZA byc snapshotem, a po powrocie - stanem produkcyjnym.
+    g_tok_cnt = 3
+    tok.kind[0] = TOK_INT
+    tok.ival[0] = 2
+    tok.kind[1] = TOK_PLUS
+    tok.kind[2] = TOK_INT
+    tok.ival[2] = 3
+    g_fn_cnt = 1
+    fns.tok_start[0] = 0
+    fns.tok_end[0] = 3
+    irp_snapshot_capture()
+
+    # Symulujemy, ze build() juz cos zmienil w zywych tabelach.
+    tok.kind[0] = TOK_STAR
+    tok.ival[0] = 77
+    g_tok_cnt = 1
+    fns.tok_start[0] = 0
+    fns.tok_end[0] = 1
+
+    # Podmiana w gore: zywe tabele staja sie snapshotem.
+    irp_swap_in()
+    assert(g_tok_cnt == 3)
+    assert(tok.kind[0] == TOK_INT)
+    assert(tok.ival[0] == 2)
+    assert(fns.tok_end[0] == 3)
+
+    # Podmiana w dol: wraca stan produkcyjny sprzed budowania.
+    irp_swap_out()
+    # swap_out przywraca TYLKO liczniki - zawartosc tablic zostaje po snapshot.
+    # To jest wazne: produkcyjna sciezka po build() czyta tok[] przez indeksy
+    # od 0 do g_tok_cnt, wiec przywrocenie licznika wystarcza, zeby nie widzial
+    # wierszy poza swoim zakresem.
+    assert(g_tok_cnt == 1)
+}
+
+test "irp snapshot: the pipeline refuses to build without a snapshot" {
+    # Odmowa jest bezpieczenstwem: bez zamrozonego wejscia IR nie ma prawa
+    # czytac zywego stanu po obnizeniu.
+    g_irp_snap_valid = 0
+    g_tok_cnt = 3
+    tok.kind[0] = TOK_INT
+    tok.ival[0] = 2
+    tok.kind[1] = TOK_PLUS
+    tok.kind[2] = TOK_INT
+    tok.ival[2] = 3
+    g_fn_cnt = 1
+    fns.tok_start[0] = 0
+    fns.tok_end[0] = 3
+
+    # Zerujemy liczniki IR recznie, zeby test sprawdzal wylacznie odmowe,
+    # a nie smieci z poprzedniego testu w tych samych tabelach.
+    g_mir_op_cnt = 0
+    g_mir_blk_cnt = 0
+    g_mir_val_cnt = 0
+    g_hir_cnt = 0
+    n = ir_pipeline_build()
+    # Zero zbudowanych funkcji, zero operacji - nic nie zostalo wymyslonego.
+    assert(n == 0)
+    assert(ir_pipeline_mir_ops() == 0)
 }

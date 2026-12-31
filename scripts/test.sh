@@ -4231,7 +4231,7 @@ FNEOF
 $CLEAN_ENV "$STRATAC" "$TMP/fnp_shake.core" "$TMP/fnp_shake"
 [ "$("$TMP/fnp_shake")" = "42" ]
 
-echo "[57/50] Hardware-First IR verifier self-test (malformed-IR codes E7100-E7109)"
+echo "[58/50] Hardware-First IR verifier self-test (malformed-IR codes E7100-E7109)"
 # The MIR/LIR verifier (compiler/src/48_verify.core) has its own `test "..."` blocks. They are
 # emitted ONLY with `--test` (production compiles them to zero bytes), so the production binary
 # is unaffected. This group compiles the compiler source itself with --test, runs the resulting
@@ -4317,6 +4317,12 @@ printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS ir_pipeline: the built MIR passes 
 printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS ir_pipeline: skips constructs outside the vertical slice instead of guessing"
 printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS ir_pipeline: an empty token range produces no IR and reports it"
 printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS ir_pipeline: the verifier rejects a MIR that lost its terminator"
+# Snapshot isolation (57_ir_pipeline.core): IR must read a frozen copy of the
+# source level, never the live tables after build() has lowered them.
+printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS irp snapshot: captures the source level BEFORE build() lowers it"
+printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS irp snapshot: IR reads the snapshot even after the live tables changed"
+printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS irp snapshot: swap_in gives builders the snapshot, swap_out restores the live state"
+printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS irp snapshot: the pipeline refuses to build without a snapshot"
 # Tensor IR (60_tir.core): Phase 5 items 1-3 and 6 - op representation, shape
 # and dtype semantics, graph fusion, and kernel selection from the target.
 printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS tir: shape inference rejects a GEMM with mismatched inner dims"
@@ -4339,7 +4345,7 @@ printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS target_has_fpu: esp32-c3 reports n
 printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS target_vec_bits: esp32-c3 has no vector unit, arm64 has 128-bit"
 printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS target_gpr_count: arm64 exposes more GPRs than x86-64"
 # No test block may fail silently: every emitted test line is a PASS.
-[ "$(printf '%s\n' "$SELFTEST_OUT" | grep -c '^PASS ')" -eq 86 ]
+[ "$(printf '%s\n' "$SELFTEST_OUT" | grep -c '^PASS ')" -eq 90 ]
 
 # Phase 2 exit criterion: old and new paths produce equivalent observable
 # results. --ir-pipeline must emit a bit-identical binary, because the staged IR
