@@ -68,9 +68,15 @@ fn verify_mir() -> i64 {
     }
     bi = 0
     loop bi < g_mir_blk_cnt {
-        # E7101: blok musi miec terminator (last op istnieje i jest w zakresie)
+        # E7101: blok musi miec terminator.
+        # Nie wystarczy, zeby ostatnia operacja istniala i byla w zakresie -
+        # musi byc OPERACJA TERMINUJACA. Wczesniej sprawdzany byl tylko zakres
+        # indeksu, wiec blok kónczacy sie zwyklym ADD przechodzil weryfikacje,
+        # mimo ze komunikat E7101 mowi "block has no terminator".
         last = mir_block.last[bi]
         if last < 0 or last >= g_mir_op_cnt { return 7101 }
+        lop = mir_op.op[last]
+        if lop != MIR_RET and lop != MIR_BR and lop != MIR_JUMP { return 7101 }
         # E7103: cele skokow w zakresie
         st = mir_block.succ_t[bi]
         if st >= g_mir_blk_cnt { return 7103 }
@@ -143,7 +149,9 @@ test "verify_mir: well-formed program passes" {
     g_mir_val_cnt = 0
     mir_value.def_op[0] = 0
     g_mir_val_cnt = 1
-    mir_op.op[0] = 0
+    # MUSI byc MIR_RET: wczesniej fixture ustawial op = 0 (nie-terminator) i
+    # przechodzil, bo E7101 sprawdzal tylko zakres indeksu, nie rodzaj operacji.
+    mir_op.op[0] = MIR_RET
     mir_op.dst[0] = 0
     mir_op.a[0] = 0 - 1
     mir_op.b[0] = 0 - 1
@@ -226,6 +234,8 @@ test "verify_mir: E7103 successor index out of range" {
     g_mir_val_cnt = 0
     mir_value.def_op[0] = 0
     g_mir_val_cnt = 1
+    # Terminator musi byc ustawiony, inaczej E7101 wali przed E7103.
+    mir_op.op[0] = MIR_RET
     mir_op.dst[0] = 0
     mir_op.a[0] = 0 - 1
     mir_op.b[0] = 0 - 1

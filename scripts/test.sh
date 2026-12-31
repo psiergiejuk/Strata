@@ -4231,7 +4231,7 @@ FNEOF
 $CLEAN_ENV "$STRATAC" "$TMP/fnp_shake.core" "$TMP/fnp_shake"
 [ "$("$TMP/fnp_shake")" = "42" ]
 
-echo "[55/50] Hardware-First IR verifier self-test (malformed-IR codes E7100-E7109)"
+echo "[56/50] Hardware-First IR verifier self-test (malformed-IR codes E7100-E7109)"
 # The MIR/LIR verifier (compiler/src/48_verify.core) has its own `test "..."` blocks. They are
 # emitted ONLY with `--test` (production compiles them to zero bytes), so the production binary
 # is unaffected. This group compiles the compiler source itself with --test, runs the resulting
@@ -4310,6 +4310,13 @@ printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS sched: a dependent op never moves 
 printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS sched: a long-latency op is hoisted above cheaper independent ones"
 printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS sched: memory ops keep their relative order"
 printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS sched: critical path reflects the target's op costs"
+# Driving the staged IR from the real token stream (57_ir_pipeline.core): the
+# Phase 2 exit criterion that the new path builds and verifies a NON-EMPTY IR.
+printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS ir_pipeline: builds a non-empty MIR from a real token stream"
+printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS ir_pipeline: the built MIR passes the verifier"
+printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS ir_pipeline: skips constructs outside the vertical slice instead of guessing"
+printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS ir_pipeline: an empty token range produces no IR and reports it"
+printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS ir_pipeline: the verifier rejects a MIR that lost its terminator"
 # Target descriptions (53_target.core): the Phase 4 foundation (costs, register counts).
 printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS target_init: all five targets have sane register counts"
 printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS target_active: RV32 wins over arm64 when both flags set"
@@ -4320,6 +4327,28 @@ printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS target_has_fpu: esp32-c3 reports n
 printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS target_vec_bits: esp32-c3 has no vector unit, arm64 has 128-bit"
 printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS target_gpr_count: arm64 exposes more GPRs than x86-64"
 # No test block may fail silently: every emitted test line is a PASS.
-[ "$(printf '%s\n' "$SELFTEST_OUT" | grep -c '^PASS ')" -eq 71 ]
+[ "$(printf '%s\n' "$SELFTEST_OUT" | grep -c '^PASS ')" -eq 76 ]
+
+# Phase 2 exit criterion: old and new paths produce equivalent observable
+# results. --ir-pipeline must emit a bit-identical binary, because the staged IR
+# is built AFTER build() has already emitted the machine code.
+if [ -f examples/hello.core ]; then
+  ./build/stratac examples/hello.core build/equiv_legacy.bin 2>/dev/null
+  ./build/stratac --ir-pipeline examples/hello.core build/equiv_ir.bin 2>/dev/null
+  if cmp -s build/equiv_legacy.bin build/equiv_ir.bin; then
+    echo "PASS: --ir-pipeline emits a bit-identical binary to the legacy path"
+  else
+    echo "FAIL: --ir-pipeline changed the emitted binary" >&2
+    exit 1
+  fi
+  # Both must still run and print the same thing.
+  if [ "$(build/equiv_legacy.bin)" = "$(build/equiv_ir.bin)" ]; then
+    echo "PASS: legacy and IR-pipeline binaries produce the same output"
+  else
+    echo "FAIL: legacy and IR-pipeline binaries diverge at runtime" >&2
+    exit 1
+  fi
+  rm -f build/equiv_legacy.bin build/equiv_ir.bin
+fi
 
 echo "PASS: all 50 zero-Python native test groups succeeded!"

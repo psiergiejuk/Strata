@@ -134,6 +134,37 @@ jobs:
           build/stratac-arm64-stage1 --arm64 examples/hello.core build/hello-arm64
           test "$(build/hello-arm64)" = "Hello, STRATA!"
 
+      # Hardware-First Phase 2 exit criterion: the ARM64 output is EXECUTED on a
+      # native runner, and cross-compilation alone is not an execution check.
+      # The staged IR (--ir-pipeline) had never been exercised anywhere in CI, so
+      # a passing verifier proved only that it accepted whatever tables it was
+      # handed. These steps build the IR from the real token stream, verify it,
+      # and then RUN the resulting binary on this ARM64 machine.
+      - name: Execute the --ir-pipeline build natively on ARM64
+        run: |
+          # Legacy path and staged-IR path must emit the same binary: the IR is
+          # built AFTER build() has already emitted the machine code, so the flag
+          # cannot change the output. Bit-identical is the equivalence check.
+          build/stratac-arm64-stage1 --arm64 examples/hello.core build/hello-legacy-arm64
+          build/stratac-arm64-stage1 --ir-pipeline --arm64 examples/hello.core build/hello-ir-arm64
+          cmp build/hello-legacy-arm64 build/hello-ir-arm64
+
+          # Both binaries must run and produce the same output on this machine.
+          test "$(build/hello-legacy-arm64)" = "Hello, STRATA!"
+          test "$(build/hello-ir-arm64)" = "Hello, STRATA!"
+
+          # A program that exercises the vertical slice (integer arithmetic, a
+          # counted loop, a call) rather than a bare print. examples/fib.core
+          # computes Fibonacci(10) = 55 and ends with `exit(a)`, so it prints
+          # nothing by design: the observable result is the exit status. Assert
+          # the status, not the (empty) output.
+          build/stratac-arm64-stage1 --ir-pipeline --arm64 examples/fib.core build/fib-ir-arm64
+          set +e
+          build/fib-ir-arm64
+          rc=$?
+          set -e
+          test "$rc" -eq 55
+
   windows-stage2-verify:
     needs: test
     runs-on: windows-latest

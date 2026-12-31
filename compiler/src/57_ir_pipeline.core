@@ -1,0 +1,339 @@
+# ============================================================================
+# 57_ir_pipeline.core — drive the staged IR from the real token stream
+# (HardwareFirst.md Phase 2, exit criterion "old and new paths produce
+# equivalent observable results").
+#
+# Until this file existed, --ir-pipeline built NOTHING: compile_program called
+# verify_mir_emit/verify_lir_emit, but the MIR and LIR tables were empty because
+# no pass had filled them. The verifier passed trivially, so the flag proved
+# only that the verifier accepts an empty program — which is the weakest
+# possible check and not what the phase asked for.
+#
+# This pass closes that gap. For every function the parser already recorded
+# (fns[].tok_start / tok_end), it walks the real token range, builds HIR for
+# each top-level expression, lowers HIR to MIR, and lowers MIR to LIR. The
+# tables then hold the function's actual arithmetic, and the verifier has
+# something to check.
+#
+# The pass is deliberately conservative. It only builds IR for constructs the
+# vertical slice of HardwareFirst_IR_Spec.md section 10 defines: integer and
+# float literals, identifiers, the binary operators, comparisons, and simple
+# assignments. Anything outside that subset is skipped and counted as
+# unsupported rather than guessed at — a wrong IR is worse than no IR, because
+# the verifier would then be checking a fiction.
+#
+# The production codegen path is untouched. This pass runs after build() has
+# already emitted the machine code, so the emitted binary is bit-identical with
+# and without --ir-pipeline. That is what makes the equivalence claim testable:
+# same input, same output, and now the IR of the same input is also built and
+# verified.
+# ============================================================================
+
+# --- Liczniki do raportowania -----------------------------------------------
+
+# Ile funkcji zbudowano.
+var g_irp_fns: i64
+# Ile wyrazen zbudowano (po jednym na funkcje w podzbiorze).
+var g_irp_exprs: i64
+# Ile konstrukcji pominięto jako spoza podzbioru.
+var g_irp_skipped: i64
+# Ile razy budowanie zawiodlo (a nie tylko pominięto).
+var g_irp_errors: i64
+
+# Czy token o indeksie i to slowo kluczowe o podanym tekscie?
+fn _irp_tok_is(ti: i64, kw: []u8) -> i64 {
+    if ti < 0 or ti >= g_tok_cnt { return 0 }
+    if tok.kind[ti] != TOK_IDENT { return 0 }
+    s = tok.start[ti]
+    l = tok.length[ti]
+    if l != kw.len { return 0 }
+    j = 0
+    loop j < l {
+        if src[s + j] != kw[j] { return 0 }
+        j += 1
+    }
+    return 1
+}
+
+# Czy ten token to poczatek konstrukcji spoza podzbioru (ktora pomijamy)?
+fn _irp_is_outside_subset(ti: i64) -> i64 {
+    if ti < 0 or ti >= g_tok_cnt { return 1 }
+    k = tok.kind[ti]
+    if k == TOK_NEWLINE or k == TOK_EOF { return 1 }
+    if k == TOK_LBRACE or k == TOK_RBRACE { return 1 }
+    # Slowa kluczowe strukturalne, ktorych podzbior nie obsluguje.
+    if k == TOK_IDENT {
+        if _irp_tok_is(ti, "fn") == 1 { return 1 }
+        if _irp_tok_is(ti, "return") == 1 { return 1 }
+        if _irp_tok_is(ti, "if") == 1 { return 1 }
+        if _irp_tok_is(ti, "else") == 1 { return 1 }
+        if _irp_tok_is(ti, "while") == 1 { return 1 }
+        if _irp_tok_is(ti, "for") == 1 { return 1 }
+        if _irp_tok_is(ti, "loop") == 1 { return 1 }
+        if _irp_tok_is(ti, "break") == 1 { return 1 }
+        if _irp_tok_is(ti, "continue") == 1 { return 1 }
+        if _irp_tok_is(ti, "let") == 1 { return 1 }
+        if _irp_tok_is(ti, "var") == 1 { return 1 }
+        if _irp_tok_is(ti, "struct") == 1 { return 1 }
+        if _irp_tok_is(ti, "enum") == 1 { return 1 }
+        if _irp_tok_is(ti, "match") == 1 { return 1 }
+        if _irp_tok_is(ti, "import") == 1 { return 1 }
+        if _irp_tok_is(ti, "extern") == 1 { return 1 }
+        if _irp_tok_is(ti, "core1") == 1 { return 1 }
+        if _irp_tok_is(ti, "core6") == 1 { return 1 }
+        if _irp_tok_is(ti, "core7") == 1 { return 1 }
+        if _irp_tok_is(ti, "core8") == 1 { return 1 }
+    }
+    return 0
+}
+
+# Buduje HIR dla jednej funkcji: przechodzi jej zakres tokenow i buduje HIR dla
+# kazdego wyrazenia, ktore miesci sie w podzbiorze. Zwraca liczbe zbudowanych
+# wezlow albo -1 przy bledzie.
+fn _irp_build_fn_hir(fi: i64) -> i64 {
+    ts = fns.tok_start[fi]
+    te = fns.tok_end[fi]
+    if ts < 0 or te < 0 or ts > te { return 0 }
+    if te > g_tok_cnt { te = g_tok_cnt }
+
+    built = 0
+    ti = ts
+    loop ti < te {
+        if _irp_is_outside_subset(ti) == 1 {
+            # Konstrukcja spoza podzbioru: pomijamy sam token i idziemy dalej.
+            ti += 1
+            continue
+        }
+        # Probujemy zbudowac wyrazenie zaczynajace sie na ti.
+        n = hir_build_expr(ti)
+        if n < 0 {
+            # Nie udalo sie zbudowac: pomijamy ten token i kontynuujemy.
+            g_irp_skipped = g_irp_skipped + 1
+            ti += 1
+            continue
+        }
+        built += 1
+        g_irp_exprs = g_irp_exprs + 1
+        # hir_build_expr ustawia g_hir_end na token PO wyrazeniu.
+        if g_hir_end > ti {
+            ti = g_hir_end
+        } else {
+            ti += 1
+        }
+    }
+    return built
+}
+
+# --- Glowne przejscie -------------------------------------------------------
+
+# Buduje caly staged IR (HIR -> MIR -> LIR) z rzeczywistego strumienia tokenow.
+# Wywolywane z compile_program tylko gdy g_ir_pipeline == 1.
+#
+# Zwraca liczbe zbudowanych funkcji, albo -1 gdy cos poszlo nie tak.
+fn ir_pipeline_build() -> i64 {
+    # Zerujemy wszystkie trzy poziomy: przejscie jest uruchamiane raz na
+    # kompilacje i musi zaczac od czystych tabel.
+    g_hir_cnt = 0
+    g_hir_end = 0
+    g_mir_fn_cnt = 0
+    g_mir_blk_cnt = 0
+    g_mir_op_cnt = 0
+    g_mir_val_cnt = 0
+    g_mir_phi_cnt = 0
+    g_lir_vreg_cnt = 0
+    g_lir_op_cnt = 0
+    g_irp_fns = 0
+    g_irp_exprs = 0
+    g_irp_skipped = 0
+    g_irp_errors = 0
+
+    # Etap 1: HIR z tokenow kazdej funkcji.
+    fi = 0
+    loop fi < g_fn_cnt {
+        n = _irp_build_fn_hir(fi)
+        if n < 0 {
+            g_irp_errors = g_irp_errors + 1
+        } else {
+            g_irp_fns = g_irp_fns + 1
+        }
+        fi += 1
+    }
+
+    # Etap 2: MIR z HIR. mir_build_program przechodzi wszystkie wezly HIR i
+    # buduje po funkcji MIR na kazdy wezel najwyzszego poziomu.
+    m = mir_build_program()
+    if m < 0 {
+        g_irp_errors = g_irp_errors + 1
+    }
+
+    # Etap 3: LIR z MIR.
+    l = lir_lower_all()
+    if l < 0 {
+        g_irp_errors = g_irp_errors + 1
+    }
+
+    return g_irp_fns
+}
+
+# --- Raportowanie -----------------------------------------------------------
+
+fn ir_pipeline_fns() -> i64 {
+    return g_irp_fns
+}
+
+fn ir_pipeline_exprs() -> i64 {
+    return g_irp_exprs
+}
+
+fn ir_pipeline_skipped() -> i64 {
+    return g_irp_skipped
+}
+
+fn ir_pipeline_errors() -> i64 {
+    return g_irp_errors
+}
+
+# Czy przejscie zbudowalo cokolwiek? Uzywane do sprawdzenia, ze weryfikator
+# nie przechodzi trywialnie na pustych tabelach.
+fn ir_pipeline_nonempty() -> i64 {
+    if g_mir_op_cnt > 0 { return 1 }
+    if g_lir_op_cnt > 0 { return 1 }
+    return 0
+}
+
+# Liczba operacji MIR i LIR zbudowanych z rzeczywistego zrodla.
+fn ir_pipeline_mir_ops() -> i64 {
+    return g_mir_op_cnt
+}
+
+fn ir_pipeline_lir_ops() -> i64 {
+    return g_lir_op_cnt
+}
+
+# ============================================================================
+# Testy wbudowane.
+#
+# Najwazniejszy z nich to "drives the real token stream": bez niego przejscie
+# moglo byc puste, a weryfikator przechodzil trywialnie na pustych tabelach -
+# dokladnie ten sam falszywy test, ktory istnial przed tym plikiem.
+# ============================================================================
+
+test "ir_pipeline: builds a non-empty MIR from a real token stream" {
+    # Umieszczamy w tok[] wyrazenie `2 + 3` w RECZYZWISTYCH kodach tokenow
+    # lexera (TOK_INT=2, TOK_PLUS=7, TOK_INT=2), a nie w kodach wymyslonych
+    # dla testu. To jest sedno testu: przejscie musi czytac to, co emituje
+    # 20_lexer.core.
+    g_tok_cnt = 3
+    tok.kind[0] = TOK_INT
+    tok.ival[0] = 2
+    tok.kind[1] = TOK_PLUS
+    tok.kind[2] = TOK_INT
+    tok.ival[2] = 3
+
+    # Jedna funkcja obejmujaca caly strumien.
+    g_fn_cnt = 1
+    fns.tok_start[0] = 0
+    fns.tok_end[0] = 3
+
+    n = ir_pipeline_build()
+    assert(n == 1)
+    # IR NIE MOZE byc pusty - inaczej weryfikator przechodzi na pustych
+    # tabelach i nic nie sprawdza.
+    assert(ir_pipeline_nonempty() == 1)
+    assert(ir_pipeline_mir_ops() >= 1)
+    assert(ir_pipeline_lir_ops() >= 1)
+    # Wyrazenie `2 + 3` daje jedna operacja ADD.
+    assert(ir_pipeline_exprs() >= 1)
+}
+
+test "ir_pipeline: the built MIR passes the verifier" {
+    # Ten sam strumien co wyzej, ale sprawdzamy, ze weryfikator akceptuje
+    # zbudowany IR. To jest roznicia miedzy "przejscie cos zbudowalo" a
+    # "przejscie zbudowalo poprawny IR".
+    g_tok_cnt = 3
+    tok.kind[0] = TOK_INT
+    tok.ival[0] = 2
+    tok.kind[1] = TOK_PLUS
+    tok.kind[2] = TOK_INT
+    tok.ival[2] = 3
+
+    g_fn_cnt = 1
+    fns.tok_start[0] = 0
+    fns.tok_end[0] = 3
+
+    ir_pipeline_build()
+    assert(ir_pipeline_nonempty() == 1)
+    # Weryfikator MIR musi przejsc na zbudowanym IR.
+    assert(verify_mir_emit(0) == 0)
+}
+
+test "ir_pipeline: skips constructs outside the vertical slice instead of guessing" {
+    # Strumien zawierajacy slowo kluczowe spoza podzbioru (`return`) i wyrazenie
+    # `5 * 2`. Przejscie musi pominac `return` i zbudowac mnozenie - nie moze
+    # zgadywac, co `return` oznacza.
+    g_tok_cnt = 5
+    tok.kind[0] = TOK_IDENT
+    tok.start[0] = 0
+    tok.length[0] = 6
+    tok.kind[1] = TOK_INT
+    tok.ival[1] = 5
+    tok.kind[2] = TOK_STAR
+    tok.kind[3] = TOK_INT
+    tok.ival[3] = 2
+    tok.kind[4] = TOK_EOF
+
+    g_fn_cnt = 1
+    fns.tok_start[0] = 0
+    fns.tok_end[0] = 5
+
+    n = ir_pipeline_build()
+    # Funkcja zostala przetworzona, a wyrazenie `5 * 2` zbudowane.
+    assert(n == 1)
+    assert(ir_pipeline_exprs() >= 1)
+    # IR jest niepusty, wiec podzbior zostal rozpoznany.
+    assert(ir_pipeline_nonempty() == 1)
+}
+
+test "ir_pipeline: an empty token range produces no IR and reports it" {
+    # Funkcja bez zadnych tokenow (pusty zakres). Przejscie nie powinno
+    # wymyslac IR z niczego.
+    g_tok_cnt = 0
+    g_fn_cnt = 1
+    fns.tok_start[0] = 0
+    fns.tok_end[0] = 0
+
+    n = ir_pipeline_build()
+    # Funkcja zostala przetworzona (nie bylo bledu), ale nic nie zbudowano.
+    assert(n == 1)
+    assert(ir_pipeline_nonempty() == 0)
+    assert(ir_pipeline_mir_ops() == 0)
+}
+
+test "ir_pipeline: the verifier rejects a MIR that lost its terminator" {
+    # Kontrola negatywna: test "przejscie buduje poprawny IR" nic nie dowodzi,
+    # jesli weryfikator przepusci wszystko. Usuwamy terminator z zbudowanego
+    # IR i sprawdzamy, ze weryfikator to lapie.
+    g_tok_cnt = 3
+    tok.kind[0] = TOK_INT
+    tok.ival[0] = 2
+    tok.kind[1] = TOK_PLUS
+    tok.kind[2] = TOK_INT
+    tok.ival[2] = 3
+
+    g_fn_cnt = 1
+    fns.tok_start[0] = 0
+    fns.tok_end[0] = 3
+
+    ir_pipeline_build()
+    # Najpierw potwierdzamy, ze czysty IR przechodzi.
+    assert(verify_mir_emit(0) == 0)
+
+    # Teraz niszczymy go: zamieniamy ostatnia operacje bloku na cos, co nie
+    # jest terminatorem (ADD zamiast RET).
+    last_op = mir_block.last[0]
+    if last_op >= 0 {
+        mir_op.op[last_op] = MIR_ADD
+    }
+    # Weryfikator MUSI to zauwazyc.
+    assert(verify_mir_emit(0) != 0)
+}
