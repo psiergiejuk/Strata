@@ -3,7 +3,7 @@
 # Linux x86-64 ELF64 executables with zero libc or external tools.
 # Usage: ./stratac <input.core> <output_bin>
 
-buf src[1048576]
+buf src[2097152]
 buf code[3145728]
 buf rodata[1048576]
 buf rwdata[16384]
@@ -109,6 +109,7 @@ var g_assert_cnt, g_run_tests, g_win64, g_in_test, g_enum_cnt, g_emit_suef: i64
 var g_defer_last_sl, g_mclone_cnt, g_is_clone, g_clone_off, g_tgt_skip, g_repl_err: i64
 var g_rv_cnt, g_rn_len, g_repl_code_p, g_repl_vars_p, g_repl_avar, g_repl_aop: i64
 var g_cur_mod, g_mod_cnt, g_req_mod, g_fn_ret_sl, g_protect, g_gvar_cnt, g_check_mode, g_err_cnt: i64
+var g_ir_pipeline: i64
 var g_bench_mode, g_bt0_slot, g_bcnt_slot: i64
 var g_opt_log_any, g_opt_log_plen, g_opt_log_lvl, g_opt_log_cmd, g_opt_log_fmt, g_opt_log_size, g_log_cfg_p1: i64
 var g_tco_active, g_tco_ns, g_tco_nl, g_tco_acc_disp, g_tco_loop_off, g_exe_dir_len, g_inl_dep: i64
@@ -668,3 +669,82 @@ table enums[1024] {
     vname_l: i64
     val: i64
 }
+
+# --- Hardware-First IR tables (Phase 2; inert until the --ir-pipeline vertical slice) ---
+# Schemat zamrozony w docs/HardwareFirst_IR_Spec.md. Tabele SoA jak tok/fns: zero heapu,
+# bootstrapowalne. `ty`/`vclass` zamiast `type`/`class` (slowa kluczowe STRATY).
+# HIR: typowana reprezentacja semantyczna (IR_Spec §4)
+table hir_node[32768] {
+    kind: i64
+    ty: i64
+    a: i64
+    b: i64
+    aux: i64
+    src_tok: i64
+    flags: i64
+}
+table hir_type[1024] {
+    kind: i64
+    lanes: i64
+    elem: i64
+    width: i64
+}
+# MIR: jawny CFG + def-use (IR_Spec §5)
+table mir_fn[2048] {
+    fn_name: i64
+    ret_type: i64
+    nparams: i64
+    entry: i64
+    first_val: i64
+}
+table mir_block[8192] {
+    first: i64
+    last: i64
+    succ_t: i64
+    succ_f: i64
+    loop_hdr: i64
+}
+table mir_op[131072] {
+    op: i64
+    ty: i64
+    dst: i64
+    a: i64
+    b: i64
+    next: i64
+    block: i64
+    src_tok: i64
+}
+table mir_value[131072] {
+    def_op: i64
+    ty: i64
+    kind: i64
+    aux: i64
+}
+# Operandy phi: jedna para (wartosc, blok-poprzednik) na wiersz, polaczona lancuchem next.
+# Potrzebne, bo phi z 2 poprzednikami wymaga 4 wartosci (2x para), a mir_op ma tylko a/b.
+# Liczba wierszy = suma poprzednikow po wszystkich naglowkach petli (typowo 2 na naglowek).
+table mir_phi[65536] {
+    val: i64
+    block: i64
+    next: i64
+}
+# LIR: maszynowo zorientowana, target-niezalezna (IR_Spec §6)
+table lir_vreg[131072] {
+    ty: i64
+    vclass: i64
+}
+table lir_op[131072] {
+    op: i64
+    dst: i64
+    a: i64
+    b: i64
+    next: i64
+    block: i64
+    flags: i64
+    src_tok: i64
+}
+
+# Liczniki zapelnionych wierszy IR (ustawiane przez konstrukcje HIR/MIR/LIR w Fazie 2).
+var g_hir_node_cnt: i64
+var g_mir_fn_cnt, g_mir_blk_cnt, g_mir_op_cnt, g_mir_val_cnt, g_mir_phi_cnt: i64
+var g_lir_vreg_cnt, g_lir_op_cnt: i64

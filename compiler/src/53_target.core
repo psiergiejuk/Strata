@@ -1,0 +1,253 @@
+# 43_target.core - Hardware-First target descriptions (Faza 4, krok 1).
+# docs/HardwareFirst.md 14 (Faza 4: "target descriptions, target cost hooks, register
+# pressure estimates, vector width selection, instruction legalization, ABI-aware call
+# lowering, register allocation, instruction scheduling").
+#
+# To jest FUNDAMENT Fazy 4: opis, co kazdy cel potrafi. Reszta Fazy 4 (koszty, presja
+# rejestrów, legalizacja, alokacja) korzysta z tych opisów, a nie z zaszytych liczb.
+#
+# Granica (spec 9): opis celu jest danymi, nie kodem maszynowym. Ten plik NIE zna bajtów
+# instrukcji - tylko ILE rejestrów, JAKIE szerokosci wektorów, JAKIE koszty operacji.
+# Wybór konkretnej instrukcji zostaje w backendzie (50_emitters, 78-81).
+
+# --- Identyfikatory celów (zgodne z flaga --target) ---
+var TGT_X86_64_LINUX: i64 = 1
+var TGT_X86_64_WINDOWS: i64 = 2
+var TGT_ARM64_LINUX: i64 = 3
+var TGT_ARM64_ANDROID: i64 = 4
+var TGT_RV32_ESP32: i64 = 5
+
+var TGT_COUNT: i64 = 5
+
+# --- Opis celu (SoA, jak reszta stanu kompilatora) ---
+# t_named: nazwa do dumpu (offset w rodata)
+# t_gpr: liczba ogólnych rejestrów (GPR) dostępnych dla alokacji
+# t_fpr: liczba rejestrów zmiennoprzecinkowych (FPR/SIMD skalar)
+# t_vec: liczba rejestrów wektorowych
+# t_vec_bits: szerokosc wektora w bitach (0 = brak wektorów)
+# t_max_align: maksymalne wyrównanie w bajtach
+# t_has_fpu: czy cel ma sprzetowa arytmetyke zmiennoprzecinkowa
+# t_cost_add/mul/div/call: koszt operacji w cyklach (do szacowania presji i harmonogramu)
+# t_cost_vec: koszt operacji wektorowej (0 = niedostepna)
+table target_desc[8] {
+    name: i64
+    gpr: i64
+    fpr: i64
+    vec: i64
+    vec_bits: i64
+    max_align: i64
+    has_fpu: i64
+    cost_add: i64
+    cost_mul: i64
+    cost_div: i64
+    cost_call: i64
+    cost_vec: i64
+}
+
+# --- Inicjalizacja opisów celów ---
+# Liczby odzwierciedlaja faktyczna architekture (patrz komentarz w naglowku):
+#  - x86-64: 16 GPR, 16 XMM (128-bit), ale tylko 14 GPR uzytecznych dla alokacji
+#    (rsp i rbp zarezerwowane).
+#  - ARM64: 31 GPR (x0-x30; x31 to SP/ZR), 32 V (128-bit).
+#  - RV32IM (esp32-c3): 32 GPR, brak FPU (wszystko w oprogramowaniu), brak wektorów.
+fn target_init() {
+    # x86-64 Linux
+    target_desc.name[1] = 0
+    target_desc.gpr[1] = 14
+    target_desc.fpr[1] = 16
+    target_desc.vec[1] = 16
+    target_desc.vec_bits[1] = 128
+    target_desc.max_align[1] = 16
+    target_desc.has_fpu[1] = 1
+    target_desc.cost_add[1] = 1
+    target_desc.cost_mul[1] = 3
+    target_desc.cost_div[1] = 20
+    target_desc.cost_call[1] = 5
+    target_desc.cost_vec[1] = 1
+
+    # x86-64 Windows (te same liczby rejestrow, inny ABI)
+    target_desc.name[2] = 0
+    target_desc.gpr[2] = 14
+    target_desc.fpr[2] = 16
+    target_desc.vec[2] = 16
+    target_desc.vec_bits[2] = 128
+    target_desc.max_align[2] = 16
+    target_desc.has_fpu[2] = 1
+    target_desc.cost_add[2] = 1
+    target_desc.cost_mul[2] = 3
+    target_desc.cost_div[2] = 20
+    target_desc.cost_call[2] = 5
+    target_desc.cost_vec[2] = 1
+
+    # ARM64 Linux
+    target_desc.name[3] = 0
+    target_desc.gpr[3] = 31
+    target_desc.fpr[3] = 32
+    target_desc.vec[3] = 32
+    target_desc.vec_bits[3] = 128
+    target_desc.max_align[3] = 16
+    target_desc.has_fpu[3] = 1
+    target_desc.cost_add[3] = 1
+    target_desc.cost_mul[3] = 3
+    target_desc.cost_div[3] = 8
+    target_desc.cost_call[3] = 4
+    target_desc.cost_vec[3] = 2
+
+    # ARM64 Android
+    target_desc.name[4] = 0
+    target_desc.gpr[4] = 31
+    target_desc.fpr[4] = 32
+    target_desc.vec[4] = 32
+    target_desc.vec_bits[4] = 128
+    target_desc.max_align[4] = 16
+    target_desc.has_fpu[4] = 1
+    target_desc.cost_add[4] = 1
+    target_desc.cost_mul[4] = 3
+    target_desc.cost_div[4] = 8
+    target_desc.cost_call[4] = 4
+    target_desc.cost_vec[4] = 2
+
+    # RV32IM (esp32-c3): bez FPU, bez wektorów, dzielenie w oprogramowaniu
+    target_desc.name[5] = 0
+    target_desc.gpr[5] = 32
+    target_desc.fpr[5] = 0
+    target_desc.vec[5] = 0
+    target_desc.vec_bits[5] = 0
+    target_desc.max_align[5] = 4
+    target_desc.has_fpu[5] = 0
+    target_desc.cost_add[5] = 1
+    target_desc.cost_mul[5] = 1
+    target_desc.cost_div[5] = 40
+    target_desc.cost_call[5] = 4
+    target_desc.cost_vec[5] = 0
+}
+
+# Zwraca aktywny cel (domyslnie x86-64 Linux). Czyta flagi ustawiane przez parser CLI.
+fn target_active() -> i64 {
+    if g_rv32 == 1 { return TGT_RV32_ESP32 }
+    if g_arm64 == 1 {
+        if g_android == 1 { return TGT_ARM64_ANDROID }
+        return TGT_ARM64_LINUX
+    }
+    if g_win64 == 1 { return TGT_X86_64_WINDOWS }
+    return TGT_X86_64_LINUX
+}
+
+# Koszt operacji MIR na aktywnym celu. Zwraca 0 dla operacji nieobjetych kosztem.
+# To jest "cost hook" z Fazy 4 - backend i harmonogram korzystaja z tej samej liczby,
+# zamiast kazdy z osobna zgadywac.
+fn target_op_cost(op: i64) -> i64 {
+    t = target_active()
+    if op == MIR_ADD or op == MIR_SUB { return target_desc.cost_add[t] }
+    if op == MIR_MUL { return target_desc.cost_mul[t] }
+    if op == MIR_DIV or op == MIR_UDIV or op == MIR_MOD { return target_desc.cost_div[t] }
+    if op == MIR_CALL { return target_desc.cost_call[t] }
+    if op == MIR_FADD or op == MIR_FSUB or op == MIR_FMUL { return target_desc.cost_add[t] }
+    if op == MIR_FDIV { return target_desc.cost_div[t] }
+    return 0
+}
+
+# Czy cel ma sprzetowa arytmetyke zmiennoprzecinkowa (Fazy 4: legalizacja wymaga
+# tego, zeby wiedziec, czy FDIV jest jedna instrukcja czy podstacja oprogramowania).
+fn target_has_fpu() -> i64 {
+    return target_desc.has_fpu[target_active()]
+}
+
+# Szerokosc wektora aktywnego celu w bitach (0 = brak). Faza 4: wybór szerokosci
+# wektora musi znac faktyczna szerokosc, a nie zakladac 128 bit wszedzie.
+fn target_vec_bits() -> i64 {
+    return target_desc.vec_bits[target_active()]
+}
+
+# Liczba wolnych rejestrów ogólnych aktywnego celu. Faza 4: szacowanie presji
+# rejestrów (HardwareFirst.md 14) musi znac limit, zeby wiedziec, kiedy alokacja
+# zacznie wymuszac spill.
+fn target_gpr_count() -> i64 {
+    return target_desc.gpr[target_active()]
+}
+
+# ---------------------------------------------------------------------------
+# Testy opisów celów (emitowane tylko z --test).
+# ---------------------------------------------------------------------------
+
+test "target_init: all five targets have sane register counts" {
+    target_init()
+    assert(target_desc.gpr[TGT_X86_64_LINUX] == 14)
+    assert(target_desc.gpr[TGT_ARM64_LINUX] == 31)
+    assert(target_desc.gpr[TGT_RV32_ESP32] == 32)
+    assert(target_desc.fpr[TGT_RV32_ESP32] == 0)
+}
+
+test "target_active: RV32 wins over arm64 when both flags set" {
+    target_init()
+    g_rv32 = 1
+    g_arm64 = 0
+    g_android = 0
+    g_win64 = 0
+    assert(target_active() == TGT_RV32_ESP32)
+    g_rv32 = 0
+}
+
+test "target_active: android is distinct from plain arm64" {
+    target_init()
+    g_rv32 = 0
+    g_arm64 = 1
+    g_android = 1
+    g_win64 = 0
+    assert(target_active() == TGT_ARM64_ANDROID)
+    g_android = 0
+}
+
+test "target_active: default (no flags) is x86-64 Linux" {
+    target_init()
+    g_rv32 = 0
+    g_arm64 = 0
+    g_android = 0
+    g_win64 = 0
+    assert(target_active() == TGT_X86_64_LINUX)
+}
+
+test "target_op_cost: div costs more than add on x86-64" {
+    target_init()
+    g_rv32 = 0
+    g_arm64 = 0
+    g_android = 0
+    g_win64 = 0
+    assert(target_op_cost(MIR_ADD) < target_op_cost(MIR_DIV))
+    assert(target_op_cost(MIR_CALL) > 0)
+}
+
+test "target_has_fpu: esp32-c3 reports no FPU" {
+    target_init()
+    g_rv32 = 1
+    g_arm64 = 0
+    g_android = 0
+    g_win64 = 0
+    assert(target_has_fpu() == 0)
+    g_rv32 = 0
+}
+
+test "target_vec_bits: esp32-c3 has no vector unit, arm64 has 128-bit" {
+    target_init()
+    g_rv32 = 1
+    g_arm64 = 0
+    g_android = 0
+    g_win64 = 0
+    assert(target_vec_bits() == 0)
+    g_rv32 = 0
+    g_arm64 = 1
+    assert(target_vec_bits() == 128)
+    g_arm64 = 0
+}
+
+test "target_gpr_count: arm64 exposes more GPRs than x86-64" {
+    target_init()
+    g_rv32 = 0
+    g_android = 0
+    g_win64 = 0
+    g_arm64 = 1
+    a = target_gpr_count()
+    g_arm64 = 0
+    x = target_gpr_count()
+    assert(a > x)
+}

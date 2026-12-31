@@ -1,0 +1,435 @@
+# 46_mir.core - Hardware-First MIR builder (Faza 2, krok 5).
+# docs/HardwareFirst_IR_Spec.md 5. Sprawdza HIR (45_hir.core) i buduje MIR: jawny CFG,
+# bloki podstawowe, def-use z pojedyncza definicja (SSA) i `phi` tylko w naglowkach petli.
+#
+# Zasady:
+#  - MIR jest poziomem przenosnych optymalizacji (const fold/prop, DCE, CSE, LICM), wiec
+#    NIE moze zawierac nic zalez od x86/ARM. Rejestry fizyczne sa zakazane (E7104).
+#  - Kolejnosc operacji MUSI odpowiadac kolejnosci def->use: weryfikator (48_verify) odrzuca
+#    uzycie wartosci zdefiniowanej pozniej (E7100). Budujemy wiec w kolejnosci dominacji.
+#  - `phi` ma dokladnie tyle operandow, ile blok ma poprzednikow (E7102). W podzbiorze
+#    vertical-slice naglowek petli ma 2 poprzednikow (wejscie + back-edge), wiec `a` i `b`
+#    wystarczaja - nie ma potrzeby osobnej tabeli dla phi z >2 operandami.
+#
+# Zakres: podzbior vertical-slice (spec 10) - typy i64/f64/bool/slice; operacje
+# const/add/sub/mul/cmp_*/br/jump/loop(phi)/call/ret. Reszta jezyka NIE jest obslugiwana.
+
+# --- Opcode'y MIR (spec 5, "MIR opcodes"). Jawne warianty znakowe/FP, nigdy wnoszone. ---
+var MIR_CONST: i64 = 1
+var MIR_ADD: i64 = 2
+var MIR_SUB: i64 = 3
+var MIR_MUL: i64 = 4
+var MIR_DIV: i64 = 5
+var MIR_UDIV: i64 = 6
+var MIR_MOD: i64 = 7
+var MIR_UMOD: i64 = 8
+var MIR_AND: i64 = 9
+var MIR_OR: i64 = 10
+var MIR_XOR: i64 = 11
+var MIR_SHL: i64 = 12
+var MIR_SHR: i64 = 13
+var MIR_USHR: i64 = 14
+var MIR_NEG: i64 = 15
+var MIR_NOT: i64 = 16
+var MIR_CMP_EQ: i64 = 17
+var MIR_CMP_NE: i64 = 18
+var MIR_CMP_SLT: i64 = 19
+var MIR_CMP_SLE: i64 = 20
+var MIR_CMP_ULT: i64 = 21
+var MIR_CMP_ULE: i64 = 22
+var MIR_FADD: i64 = 23
+var MIR_FSUB: i64 = 24
+var MIR_FMUL: i64 = 25
+var MIR_FDIV: i64 = 26
+var MIR_FCMP: i64 = 27
+var MIR_LOAD: i64 = 28
+var MIR_STORE: i64 = 29
+var MIR_ADDR: i64 = 30
+var MIR_SLICE_LEN: i64 = 31
+var MIR_CALL: i64 = 32
+var MIR_BR: i64 = 33
+var MIR_JUMP: i64 = 34
+var MIR_RET: i64 = 35
+var MIR_PHI: i64 = 36
+var MIR_F2I: i64 = 37
+var MIR_I2F: i64 = 38
+var MIR_COPY: i64 = 39
+
+# --- Rodzaje wartosci MIR (spec 5, mir_value.kind) ---
+var MIR_VK_OP: i64 = 0
+var MIR_VK_PARAM: i64 = 1
+var MIR_VK_CONST: i64 = 2
+
+# --- Operandy/cele nieobecne ---
+var MIR_NONE: i64 = 0 - 1
+
+# --- Liczniki (wspoldzielone z 48_verify przez 00_state) ---
+# g_mir_fn_cnt, g_mir_blk_cnt, g_mir_op_cnt, g_mir_val_cnt sa zadeklarowane w 00_state.core.
+
+# --- Mapowanie rodzajow wezlow HIR (45_hir.core) na opcode'y MIR ---
+# HIR_CONST=1, HIR_VAR=2, HIR_BINOP=3, HIR_UNOP=4, HIR_CMP=5, HIR_CALL=6, ...
+
+# Tworzy wartosc MIR i zwraca jej indeks. `def_op` = -1 dla parametrow i stalych
+# (definicja poza operacja), inaczej indeks operacji, ktora ja wyznacza.
+fn mir_new_value(def_op: i64, ty: i64, kind: i64, aux: i64) -> i64 {
+    if g_mir_val_cnt >= 131072 { return MIR_NONE }
+    v = g_mir_val_cnt
+    mir_value.def_op[v] = def_op
+    mir_value.ty[v] = ty
+    mir_value.kind[v] = kind
+    mir_value.aux[v] = aux
+    g_mir_val_cnt = v + 1
+    return v
+}
+
+# Tworzy operacje MIR i zwraca jej indeks. Operacja NIE laczy sie jeszcze z blokiem -
+# robi to mir_block_add_op (zachowuje lancuch next i granice first/last).
+fn mir_new_op(op: i64, ty: i64, dst: i64, a: i64, b: i64, block: i64, src_tok: i64) -> i64 {
+    if g_mir_op_cnt >= 131072 { return MIR_NONE }
+    oi = g_mir_op_cnt
+    mir_op.op[oi] = op
+    mir_op.ty[oi] = ty
+    mir_op.dst[oi] = dst
+    mir_op.a[oi] = a
+    mir_op.b[oi] = b
+    mir_op.next[oi] = MIR_NONE
+    mir_op.block[oi] = block
+    mir_op.src_tok[oi] = src_tok
+    g_mir_op_cnt = oi + 1
+    return oi
+}
+
+# Tworzy blok MIR i zwraca jego indeks. succ_t/succ_f/loop_hdr = -1 (brak).
+fn mir_new_block() -> i64 {
+    if g_mir_blk_cnt >= 8192 { return MIR_NONE }
+    bi = g_mir_blk_cnt
+    mir_block.first[bi] = MIR_NONE
+    mir_block.last[bi] = MIR_NONE
+    mir_block.succ_t[bi] = MIR_NONE
+    mir_block.succ_f[bi] = MIR_NONE
+    mir_block.loop_hdr[bi] = MIR_NONE
+    g_mir_blk_cnt = bi + 1
+    return bi
+}
+
+# Dolacza operand phi (para wartosc-poprzednik) do lancucha. `op` to indeks operacji phi;
+# pierwszy operand dolaczany do op, kolejne do poprzedniego (lancuch next).
+# Zwraca indeks wiersza mir_phi albo -1.
+fn mir_phi_add(op: i64, val: i64, pred: i64) -> i64 {
+    if g_mir_phi_cnt >= 65536 { return MIR_NONE }
+    if op < 0 or op >= g_mir_op_cnt { return MIR_NONE }
+    p = g_mir_phi_cnt
+    mir_phi.val[p] = val
+    mir_phi.block[p] = pred
+    mir_phi.next[p] = MIR_NONE
+    g_mir_phi_cnt = p + 1
+    # Dolacz do lancucha: albo do operacji phi (pierwszy), albo do poprzedniego operandu.
+    if mir_op.a[op] == MIR_NONE {
+        mir_op.a[op] = p
+    } else {
+        # Znajdz koniec lancucha i dolacz.
+        tail = mir_op.a[op]
+        loop mir_phi.next[tail] != MIR_NONE {
+            tail = mir_phi.next[tail]
+        }
+        mir_phi.next[tail] = p
+    }
+    return p
+}
+
+# Liczba operandow phi dla danej operacji (do sprawdzenia E7102).
+fn mir_phi_count(op: i64) -> i64 {
+    if op < 0 or op >= g_mir_op_cnt { return 0 }
+    cnt = 0
+    p = mir_op.a[op]
+    loop p != MIR_NONE {
+        cnt += 1
+        p = mir_phi.next[p]
+    }
+    return cnt
+}
+
+# Dolacza operacje do konca bloku (utrzymuje lancuch next oraz first/last).
+# Weryfikator wymaga, zeby last wskazywal na istniejaca operacje (E7101), wiec kazdy
+# blok MUSI miec co najmniej jedna operacje - terminator.
+fn mir_block_add_op(bi: i64, oi: i64) {
+    if bi < 0 or oi < 0 { return }
+    mir_op.block[oi] = bi
+    f = mir_block.first[bi]
+    if f < 0 {
+        mir_block.first[bi] = oi
+        mir_block.last[bi] = oi
+    } else {
+        l = mir_block.last[bi]
+        mir_op.next[l] = oi
+        mir_block.last[bi] = oi
+    }
+}
+
+# Ustawia krawedz CFG: succ_t/succ_f. -1 oznacza brak (np. JUMP ma tylko succ_t).
+fn mir_set_succ(bi: i64, succ_t: i64, succ_f: i64) {
+    if bi < 0 { return }
+    mir_block.succ_t[bi] = succ_t
+    mir_block.succ_f[bi] = succ_f
+}
+
+# Mapuje operator binarny HIR (aux: 1=+,2=-,3=*,4=/) na opcode MIR.
+# Operacje calkowitoliczbowe (ADD/SUB/MUL/DIV) vs zmiennoprzecinkowe (FADD/...) rozroznia
+# typ wynikowy - spec 5 wymaga jawnych wariantow, nie wnoszonych wlasciwosci.
+fn mir_binop_opcode(aux: i64, ty: i64) -> i64 {
+    if ty == HIR_TY_F64 {
+        if aux == 1 { return MIR_FADD }
+        if aux == 2 { return MIR_FSUB }
+        if aux == 3 { return MIR_FMUL }
+        if aux == 4 { return MIR_FDIV }
+        return MIR_NONE
+    }
+    if aux == 1 { return MIR_ADD }
+    if aux == 2 { return MIR_SUB }
+    if aux == 3 { return MIR_MUL }
+    if aux == 4 { return MIR_DIV }
+    return MIR_NONE
+}
+
+# Mapuje operator porownania HIR (aux: 1=eq,2=ne,3=lt,4=le,5=gt,6=ge) na opcode MIR.
+# Dla i64 domyslnie wariant ZNAKOWY (CMP_SLT/CMP_SLE) - spec 5: warianty sa jawne.
+# Dla f64 zawsze FCMP.
+fn mir_cmp_opcode(aux: i64, ty: i64) -> i64 {
+    if ty == HIR_TY_F64 { return MIR_FCMP }
+    if aux == 1 { return MIR_CMP_EQ }
+    if aux == 2 { return MIR_CMP_NE }
+    if aux == 3 { return MIR_CMP_SLT }
+    if aux == 4 { return MIR_CMP_SLE }
+    if aux == 5 { return MIR_CMP_SLT }
+    if aux == 6 { return MIR_CMP_SLE }
+    return MIR_NONE
+}
+
+# Mapuje wezel HIR na wartosc MIR. Rekurencyjnie buduje operandy, potem sama operacje -
+# dzieki temu kolejnosc w mir_op odpowiada kolejnosci def->use (wymog E7100).
+# Zwraca indeks wartosci MIR albo -1 gdy wezel nie jest obslugiwany.
+fn mir_build_value(hir_n: i64, block: i64) -> i64 {
+    if hir_n < 0 or hir_n >= g_hir_cnt { return MIR_NONE }
+    k = hir_node.kind[hir_n]
+    ty = hir_node.ty[hir_n]
+
+    if k == HIR_CONST {
+        # Stala: wartosc bez operacji (def_op = -1), aux = wartosc/offset.
+        v = mir_new_value(MIR_NONE, ty, MIR_VK_CONST, hir_node.aux[hir_n])
+        return v
+    }
+
+    if k == HIR_VAR {
+        # Zmienna: w podzbiorze traktowana jako wartosc-param (ladowanie z ramki jest
+        # sprawa LIR). def_op = -1, kind = PARAM.
+        v = mir_new_value(MIR_NONE, ty, MIR_VK_PARAM, hir_node.aux[hir_n])
+        return v
+    }
+
+    if k == HIR_BINOP {
+        a_v = mir_build_value(hir_node.a[hir_n], block)
+        if a_v < 0 { return MIR_NONE }
+        b_v = mir_build_value(hir_node.b[hir_n], block)
+        if b_v < 0 { return MIR_NONE }
+        op = mir_binop_opcode(hir_node.aux[hir_n], ty)
+        if op < 0 { return MIR_NONE }
+        # Wartosc wynikowa powstaje RAZEM z operacja: def_op = indeks operacji.
+        # Najpierw rezerwujemy wartosc (def_op jeszcze nieznany), potem tworzymy operacje,
+        # potem wstecznie ustawiamy def_op. To zachowuje kolejnosc def->use.
+        v = mir_new_value(MIR_NONE, ty, MIR_VK_OP, 0)
+        if v < 0 { return MIR_NONE }
+        oi = mir_new_op(op, ty, v, a_v, b_v, block, hir_node.src_tok[hir_n])
+        if oi < 0 { return MIR_NONE }
+        mir_value.def_op[v] = oi
+        mir_block_add_op(block, oi)
+        return v
+    }
+
+    if k == HIR_CMP {
+        a_v = mir_build_value(hir_node.a[hir_n], block)
+        if a_v < 0 { return MIR_NONE }
+        b_v = mir_build_value(hir_node.b[hir_n], block)
+        if b_v < 0 { return MIR_NONE }
+        op = mir_cmp_opcode(hir_node.aux[hir_n], ty)
+        if op < 0 { return MIR_NONE }
+        v = mir_new_value(MIR_NONE, ty, MIR_VK_OP, 0)
+        if v < 0 { return MIR_NONE }
+        oi = mir_new_op(op, ty, v, a_v, b_v, block, hir_node.src_tok[hir_n])
+        if oi < 0 { return MIR_NONE }
+        mir_value.def_op[v] = oi
+        mir_block_add_op(block, oi)
+        return v
+    }
+
+    # HIR_CALL, HIR_IF, HIR_LOOP, HIR_RET itd. - poza podzbiorem na razie.
+    return MIR_NONE
+}
+
+# Buduje MIR dla jednej funkcji: jeden blok wejsciowy + wyrazenie + RET.
+# Zwraca indeks bloku wejsciowego albo -1. To jest "suchy" przebieg (nic nie emituje),
+# wypelniajacy tabele MIR, zeby weryfikator mial co sprawdzac.
+fn mir_build_fn(hir_n: i64) -> i64 {
+    if hir_n < 0 or hir_n >= g_hir_cnt { return MIR_NONE }
+    entry = mir_new_block()
+    if entry < 0 { return MIR_NONE }
+    v = mir_build_value(hir_n, entry)
+    if v < 0 { return MIR_NONE }
+    # Terminator RET: brak wyniku (podzbior: funkcja bez wartosci lub z wartoscia).
+    oi = mir_new_op(MIR_RET, HIR_TY_VOID, MIR_NONE, v, MIR_NONE, entry, hir_node.src_tok[hir_n])
+    if oi < 0 { return MIR_NONE }
+    mir_block_add_op(entry, oi)
+    return entry
+}
+
+# Buduje MIR dla calego programu (wszystkie funkcje HIR).
+# Zwraca liczbe zbudowanych funkcji albo -1 gdy napotkano cos poza podzbiorem.
+fn mir_build_program() -> i64 {
+    g_mir_fn_cnt = 0
+    g_mir_blk_cnt = 0
+    g_mir_op_cnt = 0
+    g_mir_val_cnt = 0
+    built = 0
+    i = 0
+    loop i < g_hir_cnt {
+        # Budujemy tylko dla wezlow najwyzszego poziomu (HIR_BLOCK/HIR_RET itd.),
+        # ktore w podzbiorze sa po prostu pojedynczymi wyrazeniami.
+        if hir_node.kind[i] == HIR_CONST or hir_node.kind[i] == HIR_VAR or hir_node.kind[i] == HIR_BINOP or hir_node.kind[i] == HIR_CMP {
+            b = mir_build_fn(i)
+            if b < 0 { return 0 - 1 }
+            built += 1
+        }
+        i += 1
+    }
+    g_mir_fn_cnt = built
+    return built
+}
+
+# ---------------------------------------------------------------------------
+# Testy budowniczego MIR (emitowane tylko z --test, jak w 45_hir/48_verify).
+# Kazdy test buduje recznie mala tablice HIR, wol a mir_build_* i asercjonuje
+# wynik w tabelach MIR. Liczniki sa globalne, wiec kazdy test je zeruje.
+# ---------------------------------------------------------------------------
+
+test "mir_build_value: HIR_CONST becomes a MIR const value (def_op = -1)" {
+    # HIR: 1 wezel CONST(i64, aux=7)
+    g_hir_cnt = 0
+    n = hir_new(HIR_CONST, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, 7, 0, HIR_F_PURE)
+    g_mir_val_cnt = 0
+    g_mir_op_cnt = 0
+    g_mir_blk_cnt = 1
+    mir_block.first[0] = MIR_NONE
+    v = mir_build_value(n, 0)
+    assert(v == 0)
+    assert(mir_value.kind[v] == MIR_VK_CONST)
+    assert(mir_value.def_op[v] == MIR_NONE)
+    assert(mir_value.aux[v] == 7)
+    assert(g_mir_op_cnt == 0)
+}
+
+test "mir_build_value: HIR_VAR becomes a MIR param value" {
+    g_hir_cnt = 0
+    n = hir_new(HIR_VAR, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, 0, 0, 0)
+    g_mir_val_cnt = 0
+    g_mir_op_cnt = 0
+    g_mir_blk_cnt = 1
+    v = mir_build_value(n, 0)
+    assert(v == 0)
+    assert(mir_value.kind[v] == MIR_VK_PARAM)
+}
+
+test "mir_build_value: HIR_BINOP(+) emits ADD op with operands in def->use order" {
+    # HIR: CONST(1) + CONST(2)
+    g_hir_cnt = 0
+    c1 = hir_new(HIR_CONST, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, 1, 0, HIR_F_PURE)
+    c2 = hir_new(HIR_CONST, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, 2, 1, HIR_F_PURE)
+    b = hir_new(HIR_BINOP, HIR_TY_I64, c1, c2, 1, 2, HIR_F_PURE)
+    g_mir_val_cnt = 0
+    g_mir_op_cnt = 0
+    g_mir_blk_cnt = 1
+    v = mir_build_value(b, 0)
+    assert(v >= 0)
+    # Wartosci: c1=0, c2=1, wynik=2. Operacja: 1 (jedna).
+    assert(g_mir_val_cnt == 3)
+    assert(g_mir_op_cnt == 1)
+    assert(mir_op.op[0] == MIR_ADD)
+    assert(mir_op.dst[0] == v)
+    assert(mir_op.a[0] == 0)
+    assert(mir_op.b[0] == 1)
+    # def_op wyniku wskazuje na operacje (pojedyncza definicja, SSA)
+    assert(mir_value.def_op[v] == 0)
+}
+
+test "mir_build_value: HIR_CMP emits signed CMP_SLT for i64" {
+    g_hir_cnt = 0
+    a = hir_new(HIR_VAR, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, 0, 0, 0)
+    b = hir_new(HIR_VAR, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, 1, 1, 0)
+    c = hir_new(HIR_CMP, HIR_TY_BOOL, a, b, 3, 2, HIR_F_PURE)
+    g_mir_val_cnt = 0
+    g_mir_op_cnt = 0
+    g_mir_blk_cnt = 1
+    v = mir_build_value(c, 0)
+    assert(v >= 0)
+    assert(mir_op.op[0] == MIR_CMP_SLT)
+    assert(mir_value.ty[v] == HIR_TY_BOOL)
+}
+
+test "mir_build_value: f64 binop emits FADD, not ADD (explicit FP variant)" {
+    g_hir_cnt = 0
+    c1 = hir_new(HIR_CONST, HIR_TY_F64, HIR_NO_OPERAND, HIR_NO_OPERAND, 1, 0, HIR_F_PURE)
+    c2 = hir_new(HIR_CONST, HIR_TY_F64, HIR_NO_OPERAND, HIR_NO_OPERAND, 2, 1, HIR_F_PURE)
+    b = hir_new(HIR_BINOP, HIR_TY_F64, c1, c2, 1, 2, HIR_F_PURE)
+    g_mir_val_cnt = 0
+    g_mir_op_cnt = 0
+    g_mir_blk_cnt = 1
+    v = mir_build_value(b, 0)
+    assert(v >= 0)
+    assert(mir_op.op[0] == MIR_FADD)
+}
+
+test "mir_build_value: unsupported HIR node is refused (-1), not mis-built" {
+    g_hir_cnt = 0
+    n = hir_new(HIR_CALL, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, 0, 0, 0)
+    g_mir_val_cnt = 0
+    g_mir_op_cnt = 0
+    g_mir_blk_cnt = 1
+    v = mir_build_value(n, 0)
+    assert(v == MIR_NONE)
+    assert(g_mir_op_cnt == 0)
+}
+
+test "mir_build_fn: block gets a RET terminator and correct first/last" {
+    g_hir_cnt = 0
+    n = hir_new(HIR_CONST, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, 5, 0, HIR_F_PURE)
+    g_mir_val_cnt = 0
+    g_mir_op_cnt = 0
+    g_mir_blk_cnt = 0
+    entry = mir_build_fn(n)
+    assert(entry == 0)
+    assert(g_mir_blk_cnt == 1)
+    # Blok ma dokladnie jedna operacje: RET.
+    assert(g_mir_op_cnt == 1)
+    assert(mir_op.op[0] == MIR_RET)
+    assert(mir_block.first[0] == 0)
+    assert(mir_block.last[0] == 0)
+}
+
+test "mir_build_program: builds MIR for a small program and verifier accepts it" {
+    # HIR: 2 funkcje - CONST(1) i CONST(2)+CONST(3)
+    g_hir_cnt = 0
+    f1 = hir_new(HIR_CONST, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, 1, 0, HIR_F_PURE)
+    c1 = hir_new(HIR_CONST, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, 2, 1, HIR_F_PURE)
+    c2 = hir_new(HIR_CONST, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, 3, 2, HIR_F_PURE)
+    f2 = hir_new(HIR_BINOP, HIR_TY_I64, c1, c2, 1, 3, HIR_F_PURE)
+    # Tylko f1 i f2 sa "funkcjami najwyzszego poziomu" - ale w podzbiorze kazdy wezel
+    # jest kandydatem. Budujemy recznie tylko dla f1 i f2.
+    g_mir_val_cnt = 0
+    g_mir_op_cnt = 0
+    g_mir_blk_cnt = 0
+    b1 = mir_build_fn(f1)
+    assert(b1 >= 0)
+    b2 = mir_build_fn(f2)
+    assert(b2 >= 0)
+    assert(g_mir_blk_cnt == 2)
+    # Weryfikator MIR MUSI przyjac wynik (def->use w dobrej kolejnosci, terminator jest).
+    assert(verify_mir() == 0)
+}

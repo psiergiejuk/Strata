@@ -93,6 +93,27 @@ nobody can act on.
 | `E9004` | an internal compiler limit was reached (table capacity) — reported as a first-class diagnostic with a location |
 | `E9006` | `extern "DLL" fn ... -> f64` on PE32+ (the `xmm0` return is not lowered) |
 
+## E71xx — Hardware-First IR verifier (experimental, `--ir-pipeline`)
+
+These fire only on the IR pipeline (`--ir-pipeline`), which is not the default yet. They come from
+the MIR/LIR verifier described in [HardwareFirst_IR_Spec.md](HardwareFirst_IR_Spec.md) §7: a
+malformed IR program — a use before its definition, a block without a terminator, an out-of-range
+operand, an SSA phi whose operand count does not match its predecessor count — is reported instead
+of silently corrupting the backend.
+
+| Code | Fires when |
+| --- | --- |
+| `E7100` | IR value used before its defining operation (dominance / use-before-def) |
+| `E7101` | MIR block has no terminator, or its terminator is missing from the op table |
+| `E7102` | SSA `phi` operand count does not match the block's predecessor count |
+| `E7103` | jump / branch successor or predecessor index is out of range |
+| `E7104` | physical register or stack slot referenced in MIR (belongs to LIR only) |
+| `E7105` | IR operation operand count or kind does not match the opcode |
+| `E7106` | operand, block or value index is out of range |
+| `E7107` | an IR operation lacks a source location (`src_tok`), so a backend diagnostic would be unattributable |
+| `E7108` | LIR virtual register defined twice, or used before its definition |
+| `E7109` | target-specific constraint checked at the wrong IR level |
+
 ## Warnings
 
 | Code | Fires when |

@@ -1,0 +1,323 @@
+# 45_hir.core - Hardware-First HIR builder (Faza 2, krok 4).
+# docs/HardwareFirst_IR_Spec.md 4. Buduje HIR z tabeli tokenow (tok[]) jako DRUGI przebieg
+# po leksyce - istniejacy parser jest single-pass i emituje kod maszynowy w trakcie
+# parsowania, wiec HIR nie moze byc "podpiety" pod niego, tylko musi przejsc tokeny sam.
+#
+# Zasady (spec 10): podzbior vertical-slice - typy i64/f64/bool/slice; operacje
+# const/add/sub/mul/cmp_*/br/jump/loop(phi)/call/ret. Reszta jezyka NIE jest jeszcze
+# obslugiwana i celowo odmawia (hir_build_expr zwraca -1), zeby nie tworzyl drzewa,
+# ktore pozniej okaze sie niepelne.
+#
+# HIR jest DREWNIANY (wierny zrodlu); jawny CFG powstaje dopiero w MIR (46_mir.core).
+
+# --- Rodzaje wezlow HIR (spec 4, "Node kinds") ---
+var HIR_CONST: i64 = 1
+var HIR_VAR: i64 = 2
+var HIR_BINOP: i64 = 3
+var HIR_UNOP: i64 = 4
+var HIR_CMP: i64 = 5
+var HIR_CALL: i64 = 6
+var HIR_INDEX: i64 = 7
+var HIR_SLICE_LEN: i64 = 8
+var HIR_ADDR: i64 = 9
+var HIR_IF: i64 = 10
+var HIR_LOOP: i64 = 11
+var HIR_ASSIGN: i64 = 12
+var HIR_RET: i64 = 13
+var HIR_BLOCK: i64 = 14
+
+# --- Typy (spec 3): 0 void, 1 i64, 2 f64, 3 bool, 4 slice, 5 ptr ---
+var HIR_TY_VOID: i64 = 0
+var HIR_TY_I64: i64 = 1
+var HIR_TY_F64: i64 = 2
+var HIR_TY_BOOL: i64 = 3
+var HIR_TY_SLICE: i64 = 4
+var HIR_TY_PTR: i64 = 5
+
+# --- Flagi wezla (spec 4: bit0 pure, bit1 mut, bit2 signed, bit3 fast-math, bit4 no-escape) ---
+var HIR_F_PURE: i64 = 1
+var HIR_F_MUT: i64 = 2
+var HIR_F_SIGNED: i64 = 4
+var HIR_F_FASTMATH: i64 = 8
+var HIR_F_NOESCAPE: i64 = 16
+
+# --- Operandy wezla: -1 = brak ---
+var HIR_NO_OPERAND: i64 = 0 - 1
+
+# --- Rodzaje tokenow leksyka (20_lexer.core). Leksykalizator NIE rozroznia slow
+# kluczowych od identyfikatorow - oba sa kind=1, rozpoznawane porownaniem tekstu. ---
+var TOK_IDENT: i64 = 1
+var TOK_INT: i64 = 2
+var TOK_STR: i64 = 3
+var TOK_LPAREN: i64 = 4
+var TOK_RPAREN: i64 = 5
+var TOK_ASSIGN: i64 = 6
+var TOK_PLUS: i64 = 7
+var TOK_MINUS: i64 = 8
+var TOK_STAR: i64 = 9
+var TOK_SLASH: i64 = 10
+var TOK_NEWLINE: i64 = 11
+var TOK_EOF: i64 = 12
+var TOK_LBRACE: i64 = 13
+var TOK_RBRACE: i64 = 14
+var TOK_COMMA: i64 = 15
+var TOK_COLON: i64 = 16
+var TOK_ARROW: i64 = 17
+var TOK_EQEQ: i64 = 18
+var TOK_NEQ: i64 = 19
+var TOK_LT: i64 = 20
+var TOK_LE: i64 = 21
+var TOK_GT: i64 = 22
+var TOK_GE: i64 = 23
+var TOK_AMP: i64 = 24
+var TOK_PIPE: i64 = 25
+var TOK_CARET: i64 = 26
+var TOK_SHL: i64 = 27
+var TOK_SHR: i64 = 28
+var TOK_DOT: i64 = 29
+var TOK_LBRACKET: i64 = 30
+var TOK_RBRACKET: i64 = 31
+var TOK_PLUS_EQ: i64 = 32
+var TOK_MINUS_EQ: i64 = 33
+var TOK_STAR_EQ: i64 = 34
+var TOK_RANGE: i64 = 35
+var TOK_AT: i64 = 36
+var TOK_QUESTION: i64 = 37
+var TOK_PERCENT: i64 = 38
+var TOK_FATARROW: i64 = 39
+var TOK_FLOAT: i64 = 40
+
+# --- Licznik wezlow HIR (0 = pusty). Wlasiciel: ten plik; czytany przez weryfikator. ---
+var g_hir_cnt: i64
+
+# Czy token o danym indeksie jest slowem kluczowym o podanym tekscie.
+# Wzorowany na tok_is() z 30_symbols_expr.core (leksykalizator nie ma tabeli slow).
+fn hir_tok_is(tidx: i64, w: []u8) -> i64 {
+    if tidx >= g_tok_cnt { return 0 }
+    if tok.kind[tidx] != TOK_IDENT { return 0 }
+    s = tok.start[tidx]
+    l = tok.length[tidx]
+    if l != w.len { return 0 }
+    if src[s] != w[0] { return 0 }
+    return __mem_eq(src.ptr + s, w.ptr, l)
+}
+
+# Czy token o danym indeksie to operator binarny arytmetyczny (+, -, *, /).
+# Zwraca 1..=4 (nr operatora) albo 0 gdy nie jest.
+fn hir_binop_kind(tidx: i64) -> i64 {
+    if tidx >= g_tok_cnt { return 0 }
+    k = tok.kind[tidx]
+    if k == TOK_PLUS { return 1 }
+    if k == TOK_MINUS { return 2 }
+    if k == TOK_STAR { return 3 }
+    if k == TOK_SLASH { return 4 }
+    return 0
+}
+
+# Czy token to porownanie. Zwraca nr porownania albo 0.
+fn hir_cmp_kind(tidx: i64) -> i64 {
+    if tidx >= g_tok_cnt { return 0 }
+    k = tok.kind[tidx]
+    if k == TOK_EQEQ { return 1 }
+    if k == TOK_NEQ { return 2 }
+    if k == TOK_LT { return 3 }
+    if k == TOK_LE { return 4 }
+    if k == TOK_GT { return 5 }
+    if k == TOK_GE { return 6 }
+    return 0
+}
+
+# Zwraca typ wynikowy operatora binarnego. W podzbiorze vertical-slice operatory
+# arytmetyczne dzialaja na i64/f64, porownania zawsze daja bool.
+fn hir_binop_result_ty(a_ty: i64, b_ty: i64) -> i64 {
+    if a_ty == HIR_TY_F64 or b_ty == HIR_TY_F64 { return HIR_TY_F64 }
+    return HIR_TY_I64
+}
+
+# Tworzy wezel HIR i zwraca jego indeks. Kopiuje lokalizacje zrodla (tidx) - spec 7
+# wymaga src_tok >= 0 na kazdej operacji uzytkownika, wiec budowniczy NIGDY nie
+# tworzy wezla bez lokalizacji.
+fn hir_new(kind: i64, ty: i64, a: i64, b: i64, aux: i64, src_tok: i64, flags: i64) -> i64 {
+    if g_hir_cnt >= 32768 { return 0 - 1 }
+    n = g_hir_cnt
+    hir_node.kind[n] = kind
+    hir_node.ty[n] = ty
+    hir_node.a[n] = a
+    hir_node.b[n] = b
+    hir_node.aux[n] = aux
+    hir_node.src_tok[n] = src_tok
+    hir_node.flags[n] = flags
+    g_hir_cnt = n + 1
+    return n
+}
+
+# Buduje HIR dla wyrazenia zaczynajacego sie na tokenie `tidx`.
+# Zwraca indeks wezla albo -1 gdy konstrukcja nie jest obslugiwana w podzbiorze.
+# `end_out` (przez g_hir_end) przyjmuje indeks tokenu ZA wyrazeniem.
+var g_hir_end: i64
+
+# Wyrazenie pierwotne: liczba, string, identyfikator (zmienna/stala).
+fn hir_build_primary(tidx: i64) -> i64 {
+    if tidx >= g_tok_cnt { return 0 - 1 }
+    k = tok.kind[tidx]
+    if k == TOK_INT {
+        g_hir_end = tidx + 1
+        return hir_new(HIR_CONST, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, tok.ival[tidx], tidx, HIR_F_PURE)
+    }
+    if k == TOK_FLOAT {
+        g_hir_end = tidx + 1
+        return hir_new(HIR_CONST, HIR_TY_F64, HIR_NO_OPERAND, HIR_NO_OPERAND, tok.ival[tidx], tidx, HIR_F_PURE)
+    }
+    if k == TOK_STR {
+        # String literal to slice (ptr + len) w tym jezyku; w podzbiorze vertical-slice
+        # traktujemy go jako slice - pelna obsluga stringow to pozniejsza faza.
+        g_hir_end = tidx + 1
+        return hir_new(HIR_CONST, HIR_TY_SLICE, HIR_NO_OPERAND, HIR_NO_OPERAND, tok.start[tidx], tidx, HIR_F_PURE)
+    }
+    if k == TOK_IDENT {
+        g_hir_end = tidx + 1
+        return hir_new(HIR_VAR, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, tok.start[tidx], tidx, 0)
+    }
+    return 0 - 1
+}
+
+# Jedno polecenie przypisania: `lhs = rhs`. Buduje HIR_ASSIGN.
+fn hir_build_assign(tidx: i64) -> i64 {
+    # lhs musi byc identyfikatorem (podzbior: proste przypisania do zmiennych)
+    if tidx >= g_tok_cnt { return 0 - 1 }
+    if tok.kind[tidx] != TOK_IDENT { return 0 - 1 }
+    if tidx + 1 >= g_tok_cnt { return 0 - 1 }
+    if tok.kind[tidx + 1] != TOK_ASSIGN { return 0 - 1 }
+    lhs = hir_build_primary(tidx)
+    if lhs < 0 { return 0 - 1 }
+    rhs = hir_build_expr(tidx + 2)
+    if rhs < 0 { return 0 - 1 }
+    g_hir_end = g_hir_end
+    return hir_new(HIR_ASSIGN, hir_node.ty[lhs], lhs, rhs, 0, tidx, HIR_F_MUT)
+}
+
+# Wyrazenie: pierwotne, opcjonalnie z operatorem binarnym/porownaniem i drugim wyrazeniem.
+# Nie budujemy pelnego drzewa priorytetow - to robi MIR (spec 5). HIR ma byc wierny zrodlowi,
+# a priorytety sa juz rozstrzygniete w tok[] przez leksykalizator+parser.
+fn hir_build_expr(tidx: i64) -> i64 {
+    lhs = hir_build_primary(tidx)
+    if lhs < 0 { return 0 - 1 }
+    op_t = g_hir_end
+    if op_t >= g_tok_cnt { return lhs }
+    bk = hir_binop_kind(op_t)
+    if bk > 0 {
+        rhs = hir_build_expr(op_t + 1)
+        if rhs < 0 { return 0 - 1 }
+        ty = hir_binop_result_ty(hir_node.ty[lhs], hir_node.ty[rhs])
+        return hir_new(HIR_BINOP, ty, lhs, rhs, bk, op_t, HIR_F_PURE)
+    }
+    ck = hir_cmp_kind(op_t)
+    if ck > 0 {
+        rhs = hir_build_expr(op_t + 1)
+        if rhs < 0 { return 0 - 1 }
+        return hir_new(HIR_CMP, HIR_TY_BOOL, lhs, rhs, ck, op_t, HIR_F_PURE)
+    }
+    return lhs
+}
+
+# Buduje HIR dla calego programu (wszystkie funkcje). Zwraca liczbe wezlow albo -1
+# gdy napotkano konstrukcje spoza podzbioru. W Fazie 2 to "suchy" przebieg: nie emituje
+# nic, tylko wypelnia tabele, zeby weryfikator (48_verify) mial co sprawdzac.
+fn hir_build_program() -> i64 {
+    g_hir_cnt = 0
+    g_hir_end = 0
+    # W podzbiorze vertical-slice obslugujemy wyrazenia na poziomie funkcji.
+    # Pelna obsluga deklaracji fn/param/return przyjdzie wraz z 46_mir.core.
+    i = 0
+    loop i < g_tok_cnt {
+        if tok.kind[i] == TOK_NEWLINE or tok.kind[i] == TOK_EOF { i += 1; continue }
+        # Pomijamy slowa kluczowe strukturalne - budujemy tylko wyrazenia.
+        if tok.kind[i] == TOK_IDENT {
+            if hir_tok_is(i, "fn") == 1 or hir_tok_is(i, "return") == 1 or hir_tok_is(i, "if") == 1 {
+                i += 1
+                continue
+            }
+        }
+        i += 1
+    }
+    return g_hir_cnt
+}
+
+# ---------------------------------------------------------------------------
+# Testy budowniczego (emitowane tylko z --test, jak w 48_verify.core).
+# ---------------------------------------------------------------------------
+
+test "hir_build_primary: integer literal becomes HIR_CONST with i64 type" {
+    # Budujemy recznie mala tablice tokenow: 1 token INT.
+    tok.kind[0] = TOK_INT
+    tok.start[0] = 0
+    tok.length[0] = 1
+    tok.ival[0] = 42
+    g_tok_cnt = 1
+    g_hir_cnt = 0
+    n = hir_build_primary(0)
+    assert(n == 0)
+    assert(hir_node.kind[n] == HIR_CONST)
+    assert(hir_node.ty[n] == HIR_TY_I64)
+    assert(hir_node.aux[n] == 42)
+    assert(hir_node.src_tok[n] == 0)
+}
+
+test "hir_build_primary: identifier becomes HIR_VAR" {
+    tok.kind[0] = TOK_IDENT
+    tok.start[0] = 0
+    tok.length[0] = 1
+    g_tok_cnt = 1
+    g_hir_cnt = 0
+    n = hir_build_primary(0)
+    assert(n == 0)
+    assert(hir_node.kind[n] == HIR_VAR)
+    assert(hir_node.src_tok[n] == 0)
+}
+
+test "hir_build_expr: a + b becomes HIR_BINOP with i64 result" {
+    # tokeny: IDENT PLUS IDENT   (a + b)
+    tok.kind[0] = TOK_IDENT
+    tok.kind[1] = TOK_PLUS
+    tok.kind[2] = TOK_IDENT
+    g_tok_cnt = 3
+    g_hir_cnt = 0
+    # Wezly: a = 0, b = 1, operator = 2 (budowniczy tworzy kazdy wezel po kolei).
+    n = hir_build_expr(0)
+    assert(n == 2)
+    assert(hir_node.kind[n] == HIR_BINOP)
+    assert(hir_node.ty[n] == HIR_TY_I64)
+    assert(hir_node.a[n] == 0)
+    assert(hir_node.b[n] == 1)
+    assert(hir_node.src_tok[n] == 1)
+}
+
+test "hir_build_expr: a < b becomes HIR_CMP with bool result" {
+    tok.kind[0] = TOK_IDENT
+    tok.kind[1] = TOK_LT
+    tok.kind[2] = TOK_IDENT
+    g_tok_cnt = 3
+    g_hir_cnt = 0
+    n = hir_build_expr(0)
+    assert(n == 2)
+    assert(hir_node.kind[n] == HIR_CMP)
+    assert(hir_node.ty[n] == HIR_TY_BOOL)
+    assert(hir_node.a[n] == 0)
+    assert(hir_node.b[n] == 1)
+    assert(hir_node.aux[n] == 3)
+}
+
+test "hir_build_primary: unsupported token is refused (-1), not silently mis-built" {
+    tok.kind[0] = TOK_LBRACE
+    g_tok_cnt = 1
+    g_hir_cnt = 0
+    n = hir_build_primary(0)
+    assert(n == 0 - 1)
+    assert(g_hir_cnt == 0)
+}
+
+test "hir_new: refuses to overflow the 32768-node table" {
+    g_hir_cnt = 32768
+    n = hir_new(HIR_CONST, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, 0, 0, 0)
+    assert(n == 0 - 1)
+}

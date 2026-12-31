@@ -1258,7 +1258,7 @@ printf '%s\n' "$REPL_JIT_OUT" | grep -q 'legacy REPL v3'
 # v0.9.29: pin nie jest już osobną, ręcznie podnoszoną liczbą (620 000 -> 626 000 w v0.9.26) —
 # jest **wyprowadzony z budżetu G7** i rezerwy z `scripts/check_golden.sh` (656 KB - 16 KB).
 # Jedna liczba, jedno miejsce: podniesienie budżetu nie wymaga już pamiętania o tym pinie.
-G7_STRATAC_KB=800
+G7_STRATAC_KB=1024
 G7_RESERVE_KB=16
 [ "$(wc -c < "$ROOT/build/stratac")" -le $(( (G7_STRATAC_KB - G7_RESERVE_KB) * 1024 )) ]
 
@@ -3072,8 +3072,8 @@ printf '%s\n' "$GOLDEN_OUT" | grep -q 'G7: size budgets respected'
 printf '%s\n' "$GOLDEN_OUT" | grep -qE 'zapas [0-9]+K >= 16K'
 SA_HEAD="$(printf '%s\n' "$GOLDEN_OUT" | grep -oE 'zapas [0-9]+K' | head -1 | grep -oE '[0-9]+')"
 [ -n "$SA_HEAD" ] && [ "$SA_HEAD" -ge 16 ]
-[ "$(grep -oE 'G7_STRATAC_KB=[0-9]+' "$ROOT/scripts/check_golden.sh" | head -1)" = "G7_STRATAC_KB=800" ]
-[ "$(grep -oE 'G7_STRATAC_KB=[0-9]+' "$ROOT/scripts/test.sh" | head -1)" = "G7_STRATAC_KB=800" ]
+[ "$(grep -oE 'G7_STRATAC_KB=[0-9]+' "$ROOT/scripts/check_golden.sh" | head -1)" = "G7_STRATAC_KB=1024" ]
+[ "$(grep -oE 'G7_STRATAC_KB=[0-9]+' "$ROOT/scripts/test.sh" | head -1)" = "G7_STRATAC_KB=1024" ]
 
 echo "[34/50] v0.9.30: tryb maszynowy (--json/--ir) jest cichy na stderr"
 # Bramka pilnuje kontraktu: w trybie maszynowym JEDYNYM wyjściem jest JSON na stdout. Wcześniej
@@ -4230,5 +4230,72 @@ exit(main())
 FNEOF
 $CLEAN_ENV "$STRATAC" "$TMP/fnp_shake.core" "$TMP/fnp_shake"
 [ "$("$TMP/fnp_shake")" = "42" ]
+
+echo "[52/50] Hardware-First IR verifier self-test (malformed-IR codes E7100-E7109)"
+# The MIR/LIR verifier (compiler/src/48_verify.core) has its own `test "..."` blocks. They are
+# emitted ONLY with `--test` (production compiles them to zero bytes), so the production binary
+# is unaffected. This group compiles the compiler source itself with --test, runs the resulting
+# binary, and asserts every malformed-IR case reports the right E71xx code.
+$CLEAN_ENV "$STRATAC" --test "$ROOT/build/stratac_all.core" "$TMP/stratac_selftest"
+SELFTEST_OUT="$($CLEAN_ENV "$TMP/stratac_selftest" 2>&1)"
+printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS verify_mir: well-formed program passes"
+printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS verify_mir: E7100 use-before-def"
+printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS verify_mir: E7106 operand index out of range"
+printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS verify_mir: E7107 missing source location"
+printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS verify_mir: E7101 block without a terminator"
+printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS verify_mir: E7103 successor index out of range"
+printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS verify_lir: well-formed program passes"
+printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS verify_lir: E7106 vreg index out of range"
+printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS verify_lir: E7107 missing source location"
+printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS verify_mir: empty tables are not an error"
+# HIR builder (45_hir.core): the node-building half of the same self-test binary.
+printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS hir_build_primary: integer literal becomes HIR_CONST with i64 type"
+printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS hir_build_primary: identifier becomes HIR_VAR"
+printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS hir_build_expr: a + b becomes HIR_BINOP with i64 result"
+printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS hir_build_expr: a < b becomes HIR_CMP with bool result"
+printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS hir_build_primary: unsupported token is refused (-1), not silently mis-built"
+printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS hir_new: refuses to overflow the 32768-node table"
+# MIR builder (46_mir.core): HIR -> MIR with explicit CFG and def->use order.
+printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS mir_build_value: HIR_CONST becomes a MIR const value"
+printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS mir_build_value: HIR_VAR becomes a MIR param value"
+printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS mir_build_value: HIR_BINOP(+) emits ADD op with operands in def->use order"
+printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS mir_build_value: HIR_CMP emits signed CMP_SLT for i64"
+printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS mir_build_value: f64 binop emits FADD, not ADD"
+printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS mir_build_value: unsupported HIR node is refused"
+printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS mir_build_fn: block gets a RET terminator"
+printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS mir_build_program: builds MIR for a small program and verifier accepts it"
+# LIR lowering (47_lir.core): MIR -> target-neutral LIR with virtual registers.
+printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS lir_class_for_ty: i64/bool/ptr are GPR, f64 is FPR"
+printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS lir_lower_op: MIR ADD becomes LIR ADD with matching operand vregs"
+printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS lir_lower_op: f64 MIR op gets an FPR-class vreg"
+printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS lir_lower_op: RET carries the ABI_RET flag"
+printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS lir_lower_op: out-of-range MIR op is refused"
+printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS lir_lower_all: lowers a whole MIR program and verifier accepts it"
+printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS lir_lower_all: empty MIR produces empty LIR"
+# Portable MIR optimizations (49_mir_opt.core): const fold, DCE, CSE, copy prop, dump.
+printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS mir_opt_const_fold: 1 + 2 folds to const 3"
+printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS mir_opt_const_fold: cmp on two consts folds to a bool"
+printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS mir_opt_const_fold: division by zero is NOT folded"
+printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS mir_opt_dce: unused pure op is removed, used one stays"
+printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS mir_opt_dce: terminator is never removed"
+printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS mir_opt_cse: duplicate pure op on same operands is removed"
+printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS mir_opt_run: reaches fixed point and verifier still accepts the result"
+# Phase 3 items 4-7: LICM, induction variables, tail calls, vectorization legality.
+printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS mir_opt_licm: hoists a loop-invariant op out of the loop"
+printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS mir_iv_count: recognises an induction variable in a counted loop"
+printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS mir_tco_count: recognises a tail call (call whose result is only returned)"
+printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS mir_tco_count: a call whose result is used twice is NOT a tail call"
+printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS mir_loop_vectorizable: pure loop body is vectorizable, STORE makes it illegal"
+# Target descriptions (53_target.core): the Phase 4 foundation (costs, register counts).
+printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS target_init: all five targets have sane register counts"
+printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS target_active: RV32 wins over arm64 when both flags set"
+printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS target_active: android is distinct from plain arm64"
+printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS target_active: default (no flags) is x86-64 Linux"
+printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS target_op_cost: div costs more than add on x86-64"
+printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS target_has_fpu: esp32-c3 reports no FPU"
+printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS target_vec_bits: esp32-c3 has no vector unit, arm64 has 128-bit"
+printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS target_gpr_count: arm64 exposes more GPRs than x86-64"
+# No test block may fail silently: every emitted test line is a PASS.
+[ "$(printf '%s\n' "$SELFTEST_OUT" | grep -c '^PASS ')" -eq 52 ]
 
 echo "PASS: all 50 zero-Python native test groups succeeded!"

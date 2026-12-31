@@ -1,0 +1,236 @@
+# 47_lir.core - Hardware-First LIR builder (Faza 2, krok 6).
+# docs/HardwareFirst_IR_Spec.md 6. Obniża MIR (46_mir.core) do LIR: maszynowo zorientowany,
+# ale TARGET-NIEZALEZNY. Wirtualne rejestry (NIE fizyczne), jawne load/store/branch,
+# ograniczenia ABI jako metadane w `flags`.
+#
+# Granica (spec 9, "Backend boundary"): LIR NIE moze zawierac nazw rejestrów x86/ARM -
+# te pojawiaja sie dopiero w backendzie. Dlatego ten plik NIE zna zadnych bajtow maszynowych,
+# SIB, AVX ani ABI konkretnego celu. Wszystko co target-zalezne jest w `flags` jako bity.
+#
+# Uwaga: lir_op.block uzywa tych samych indeksow co mir_block (nie ma osobnej tabeli
+# lir_block - patrz 00_state.core). Dzieki temu struktura blokow jest wspoldzielona
+# miedzy poziomami, a MIR/LIR nie rozjezdzaja sie co do CFG.
+
+# --- Klasy rejestrów (spec 6, lir_vreg.class: 0=gpr, 1=fpr, 2=vector) ---
+var LIR_CLASS_GPR: i64 = 0
+var LIR_CLASS_FPR: i64 = 1
+var LIR_CLASS_VEC: i64 = 2
+
+# --- Bity flag (spec 6: alignment, memory ordering, ABI-constraint bits) ---
+var LIR_F_ALIGN_MASK: i64 = 7
+var LIR_F_ALIGN_SHIFT: i64 = 0
+var LIR_F_MEM_ORDER_MASK: i64 = 56
+var LIR_F_MEM_ORDER_SHIFT: i64 = 3
+var LIR_F_ABI_CALL: i64 = 64
+var LIR_F_ABI_RET: i64 = 128
+var LIR_F_VOLATILE: i64 = 256
+
+# --- Typy wynikowe mapowane z MIR (spec 3: 1 i64, 2 f64, 3 bool, 4 slice, 5 ptr) ---
+var LIR_TY_VOID: i64 = 0
+var LIR_TY_I64: i64 = 1
+var LIR_TY_F64: i64 = 2
+var LIR_TY_BOOL: i64 = 3
+var LIR_TY_SLICE: i64 = 4
+var LIR_TY_PTR: i64 = 5
+
+# --- Klasa rejestru dla typu wynikowego ---
+# i64/bool/ptr -> GPR; f64 -> FPR; vector (poza podzbiorem) -> VEC.
+fn lir_class_for_ty(ty: i64) -> i64 {
+    if ty == LIR_TY_F64 { return LIR_CLASS_FPR }
+    return LIR_CLASS_GPR
+}
+
+# --- Operacja/operand nieobecny ---
+var LIR_NONE: i64 = 0 - 1
+
+# Tworzy wirtualny rejestr i zwraca jego indeks.
+fn lir_new_vreg(ty: i64, vclass: i64) -> i64 {
+    if g_lir_vreg_cnt >= 131072 { return LIR_NONE }
+    v = g_lir_vreg_cnt
+    lir_vreg.ty[v] = ty
+    lir_vreg.vclass[v] = vclass
+    g_lir_vreg_cnt = v + 1
+    return v
+}
+
+# Tworzy operacje LIR i zwraca jej indeks. Operacje sa PLASKIM strumieniem (bez lancucha
+# next - next jest zarezerwowany dla przyszlego uzycia, obecnie -1).
+fn lir_new_op(op: i64, dst: i64, a: i64, b: i64, block: i64, flags: i64, src_tok: i64) -> i64 {
+    if g_lir_op_cnt >= 131072 { return LIR_NONE }
+    oi = g_lir_op_cnt
+    lir_op.op[oi] = op
+    lir_op.dst[oi] = dst
+    lir_op.a[oi] = a
+    lir_op.b[oi] = b
+    lir_op.next[oi] = LIR_NONE
+    lir_op.block[oi] = block
+    lir_op.flags[oi] = flags
+    lir_op.src_tok[oi] = src_tok
+    g_lir_op_cnt = oi + 1
+    return oi
+}
+
+# --- Mapowanie opcode'ów MIR (46_mir.core) na LIR ---
+# W podzbiorze vertical-slice MIR i LIR uzywaja tych samych nazw operacji: LIR tylko
+# usuwa niejednoznacznosc wysokopoziomowa (jawne vreg zamiast wartosci SSA, jawne
+# load/store). Opcode'y sa wiec przepisywane 1:1 - to celowe, bo roznicowanie
+# pojawi sie dopiero w Fazie 4 (target-aware legalization).
+
+# Tworzy vreg dla wartosci MIR: typ i klasa wynikowe z mir_value.
+fn lir_vreg_from_mir_value(mv: i64) -> i64 {
+    if mv < 0 or mv >= g_mir_val_cnt { return LIR_NONE }
+    ty = mir_value.ty[mv]
+    cls = lir_class_for_ty(ty)
+    return lir_new_vreg(ty, cls)
+}
+
+# Obniża pojedyncza operacje MIR do LIR. Zwraca indeks operacji LIR albo -1.
+# Wartosci MIR (mir_op.a/b/dst) sa mapowane na vreg LIR - kazda wartosc MIR dostaje
+# wlasny vreg (mapowanie 1:1, bo w podzbiorze nie ma jeszcze alokacji rejestrów).
+fn lir_lower_op(mi: i64) -> i64 {
+    if mi < 0 or mi >= g_mir_op_cnt { return LIR_NONE }
+
+    # vreg dla wyniku (jesli operacja ma wynik).
+    dst = LIR_NONE
+    if mir_op.dst[mi] >= 0 {
+        dst = lir_vreg_from_mir_value(mir_op.dst[mi])
+        if dst < 0 { return LIR_NONE }
+    }
+    # vreg dla operandów.
+    a = LIR_NONE
+    if mir_op.a[mi] >= 0 {
+        a = lir_vreg_from_mir_value(mir_op.a[mi])
+        if a < 0 { return LIR_NONE }
+    }
+    b = LIR_NONE
+    if mir_op.b[mi] >= 0 {
+        b = lir_vreg_from_mir_value(mir_op.b[mi])
+        if b < 0 { return LIR_NONE }
+    }
+
+    # Flag: dla RET ustawiamy bit ABI_RET, dla CALL bit ABI_CALL - to sa jedyne
+    # informacje ABI, ktore przenosimy (reszta to sprawa backendu, spec 9).
+    flags = 0
+    if mir_op.op[mi] == MIR_RET { flags = LIR_F_ABI_RET }
+    if mir_op.op[mi] == MIR_CALL { flags = LIR_F_ABI_CALL }
+
+    return lir_new_op(mir_op.op[mi], dst, a, b, mir_op.block[mi], flags, mir_op.src_tok[mi])
+}
+
+# Obniża caly MIR do LIR (plaski strumien, kolejnosc zachowana).
+# Zwraca liczbe obnizonych operacji albo -1 przy bledzie.
+fn lir_lower_all() -> i64 {
+    g_lir_vreg_cnt = 0
+    g_lir_op_cnt = 0
+    lowered = 0
+    mi = 0
+    loop mi < g_mir_op_cnt {
+        li = lir_lower_op(mi)
+        if li < 0 { return 0 - 1 }
+        lowered += 1
+        mi += 1
+    }
+    return lowered
+}
+
+# ---------------------------------------------------------------------------
+# Testy budowniczego LIR (emitowane tylko z --test).
+# ---------------------------------------------------------------------------
+
+test "lir_class_for_ty: i64/bool/ptr are GPR, f64 is FPR" {
+    assert(lir_class_for_ty(LIR_TY_I64) == LIR_CLASS_GPR)
+    assert(lir_class_for_ty(LIR_TY_BOOL) == LIR_CLASS_GPR)
+    assert(lir_class_for_ty(LIR_TY_PTR) == LIR_CLASS_GPR)
+    assert(lir_class_for_ty(LIR_TY_F64) == LIR_CLASS_FPR)
+}
+
+test "lir_lower_op: MIR ADD becomes LIR ADD with matching operand vregs" {
+    # Budujemy recznie MIR: 2 wartosci + operacja ADD.
+    g_mir_val_cnt = 0
+    g_mir_op_cnt = 0
+    g_mir_blk_cnt = 1
+    mir_block.first[0] = MIR_NONE
+    v1 = mir_new_value(MIR_NONE, HIR_TY_I64, MIR_VK_CONST, 1)
+    v2 = mir_new_value(MIR_NONE, HIR_TY_I64, MIR_VK_CONST, 2)
+    v3 = mir_new_value(MIR_NONE, HIR_TY_I64, MIR_VK_OP, 0)
+    oi = mir_new_op(MIR_ADD, HIR_TY_I64, v3, v1, v2, 0, 0)
+    mir_value.def_op[v3] = oi
+    mir_block_add_op(0, oi)
+    g_lir_vreg_cnt = 0
+    g_lir_op_cnt = 0
+    li = lir_lower_op(0)
+    assert(li == 0)
+    assert(g_lir_op_cnt == 1)
+    assert(lir_op.op[0] == MIR_ADD)
+    # vreg-i: wynik, a, b (kolejnosc alokacji w lir_lower_op).
+    assert(g_lir_vreg_cnt == 3)
+    assert(lir_op.dst[0] == 0)
+    assert(lir_op.a[0] == 1)
+    assert(lir_op.b[0] == 2)
+}
+
+test "lir_lower_op: f64 MIR op gets an FPR-class vreg" {
+    g_mir_val_cnt = 0
+    g_mir_op_cnt = 0
+    g_mir_blk_cnt = 1
+    v1 = mir_new_value(MIR_NONE, HIR_TY_F64, MIR_VK_CONST, 1)
+    v2 = mir_new_value(MIR_NONE, HIR_TY_F64, MIR_VK_CONST, 2)
+    v3 = mir_new_value(MIR_NONE, HIR_TY_F64, MIR_VK_OP, 0)
+    oi = mir_new_op(MIR_FADD, HIR_TY_F64, v3, v1, v2, 0, 0)
+    g_lir_vreg_cnt = 0
+    g_lir_op_cnt = 0
+    li = lir_lower_op(0)
+    assert(li == 0)
+    # Wynik (vreg 0) musi byc klasy FPR.
+    assert(lir_vreg.vclass[0] == LIR_CLASS_FPR)
+}
+
+test "lir_lower_op: RET carries the ABI_RET flag" {
+    g_mir_val_cnt = 0
+    g_mir_op_cnt = 0
+    g_mir_blk_cnt = 1
+    v = mir_new_value(MIR_NONE, HIR_TY_I64, MIR_VK_CONST, 1)
+    oi = mir_new_op(MIR_RET, HIR_TY_VOID, MIR_NONE, v, MIR_NONE, 0, 0)
+    g_lir_vreg_cnt = 0
+    g_lir_op_cnt = 0
+    li = lir_lower_op(0)
+    assert(li == 0)
+    assert(lir_op.flags[0] == LIR_F_ABI_RET)
+}
+
+test "lir_lower_op: out-of-range MIR op is refused (-1)" {
+    g_mir_op_cnt = 0
+    g_lir_vreg_cnt = 0
+    g_lir_op_cnt = 0
+    li = lir_lower_op(5)
+    assert(li == LIR_NONE)
+    assert(g_lir_op_cnt == 0)
+}
+
+test "lir_lower_all: lowers a whole MIR program and verifier accepts it" {
+    # Budujemy MIR recznie: CONST + ADD + RET (jak mir_build_fn, ale jawnie).
+    g_mir_val_cnt = 0
+    g_mir_op_cnt = 0
+    g_mir_blk_cnt = 1
+    mir_block.first[0] = MIR_NONE
+    c1 = mir_new_value(MIR_NONE, HIR_TY_I64, MIR_VK_CONST, 1)
+    c2 = mir_new_value(MIR_NONE, HIR_TY_I64, MIR_VK_CONST, 2)
+    r = mir_new_value(MIR_NONE, HIR_TY_I64, MIR_VK_OP, 0)
+    add = mir_new_op(MIR_ADD, HIR_TY_I64, r, c1, c2, 0, 0)
+    mir_value.def_op[r] = add
+    mir_block_add_op(0, add)
+    ret = mir_new_op(MIR_RET, HIR_TY_VOID, MIR_NONE, r, MIR_NONE, 0, 1)
+    mir_block_add_op(0, ret)
+    n = lir_lower_all()
+    assert(n == 2)
+    # Weryfikator LIR MUSI przyjac wynik.
+    assert(verify_lir() == 0)
+}
+
+test "lir_lower_all: empty MIR produces empty LIR (legacy path untouched)" {
+    g_mir_op_cnt = 0
+    n = lir_lower_all()
+    assert(n == 0)
+    assert(g_lir_op_cnt == 0)
+    assert(verify_lir() == 0)
+}

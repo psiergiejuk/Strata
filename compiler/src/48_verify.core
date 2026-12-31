@@ -1,0 +1,270 @@
+# 48_verify.core - Hardware-First IR verifier (E7100-E7109).
+# docs/HardwareFirst_IR_Spec.md 7. Operuje na tabelach MIR/LIR (00_state.core).
+# Zwraca 0 (ok) lub kod bledu 7100-7109 jako i64. verify_*_emit() dopasowuje kod do
+# lancucha "E71xx" i wol a diag_err - dzieki temu E-kody sa w zrodle (bramka docs_doctor).
+# Uwaga: w Fazie 2 konstrukcja MIR/LIR jeszcze nie istnieje, wiec funkcje sa definiowane
+# i typowo sprawdzane (bootstrap), ale nie wol ywane ze sciezki uprzywilejowanej.
+
+# Sprawdza wartosc uzyta jako operand: zakres (E7106) i kolejnosc def (E7100).
+# Zwraca 0 lub kod bledu. `use_op` = indeks operacji uzywajacej wartosci.
+fn _chk_operand(vid: i64, use_op: i64) -> i64 {
+    if vid >= g_mir_val_cnt { return 7106 }
+    if vid >= 0 {
+        # op-result musi byc zdefiniowany wczesniej niz uzyty; param/const (def_op<0) zawsze ok
+        if mir_value.def_op[vid] >= use_op { return 7100 }
+    }
+    return 0
+}
+
+# Liczba poprzednikow bloku (ile blokow wskazuje na niego przez succ_t/succ_f).
+# Uzywane do sprawdzenia E7102: phi musi miec dokladnie tyle operandow.
+fn _mir_pred_count(bi: i64) -> i64 {
+    if bi < 0 or bi >= g_mir_blk_cnt { return 0 }
+    cnt = 0
+    pj = 0
+    loop pj < g_mir_blk_cnt {
+        if mir_block.succ_t[pj] == bi { cnt += 1 }
+        if mir_block.succ_f[pj] == bi { cnt += 1 }
+        pj += 1
+    }
+    return cnt
+}
+
+fn verify_mir() -> i64 {
+    if g_mir_op_cnt <= 0 and g_mir_blk_cnt <= 0 { return 0 }
+    oi = 0
+    loop oi < g_mir_op_cnt {
+        # PHI ma inna semantyke operandow: a wskazuje na lancuch mir_phi, nie wartosc.
+        # Reszta sprawdzen (dst/src_tok) jest wspolna.
+        if mir_op.op[oi] == MIR_PHI {
+            d = mir_op.dst[oi]
+            if d >= g_mir_val_cnt { return 7106 }
+            if mir_op.src_tok[oi] < 0 { return 7107 }
+            # E7102: liczba operandow phi musi odpowiadac liczbie poprzednikow bloku.
+            npred = _mir_pred_count(mir_op.block[oi])
+            nphi = mir_phi_count(oi)
+            if nphi != npred { return 7102 }
+            # Kazdy operand phi musi wskazywac na istniejacy blok i wartosc.
+            p = mir_op.a[oi]
+            loop p != MIR_NONE {
+                if p < 0 or p >= g_mir_phi_cnt { return 7106 }
+                pv = mir_phi.val[p]
+                if pv >= g_mir_val_cnt { return 7106 }
+                if mir_phi.block[p] < 0 or mir_phi.block[p] >= g_mir_blk_cnt { return 7103 }
+                p = mir_phi.next[p]
+            }
+            oi += 1
+            continue
+        }
+        d = mir_op.dst[oi]
+        if d >= g_mir_val_cnt { return 7106 }
+        r = _chk_operand(mir_op.a[oi], oi)
+        if r != 0 { return r }
+        r = _chk_operand(mir_op.b[oi], oi)
+        if r != 0 { return r }
+        # E7107: lokalizacja zrodla wymagana na operacji uzytkownika
+        if mir_op.src_tok[oi] < 0 { return 7107 }
+        oi += 1
+    }
+    bi = 0
+    loop bi < g_mir_blk_cnt {
+        # E7101: blok musi miec terminator (last op istnieje i jest w zakresie)
+        last = mir_block.last[bi]
+        if last < 0 or last >= g_mir_op_cnt { return 7101 }
+        # E7103: cele skokow w zakresie
+        st = mir_block.succ_t[bi]
+        if st >= g_mir_blk_cnt { return 7103 }
+        sf = mir_block.succ_f[bi]
+        if sf >= g_mir_blk_cnt { return 7103 }
+        bi += 1
+    }
+    return 0
+}
+
+fn verify_lir() -> i64 {
+    if g_lir_op_cnt <= 0 { return 0 }
+    oi = 0
+    loop oi < g_lir_op_cnt {
+        d = lir_op.dst[oi]
+        if d >= g_lir_vreg_cnt { return 7106 }
+        if lir_op.src_tok[oi] < 0 { return 7107 }
+        oi += 1
+    }
+    return 0
+}
+
+# Emituje jeden bled E71xx wg kodu zwroconego przez verify_mir/verify_lir.
+# Kody jako litera ly w miejscu wywolania (idiom reszty kompilatora - patrz dc_set/diag_err).
+fn _emit_ir_code(tidx: i64, irc: i64) {
+    if irc == 7100 { diag_err(tidx, "E7100", "IR: value used before its defining operation") }
+    if irc == 7101 { diag_err(tidx, "E7101", "IR: block has no terminator") }
+    if irc == 7102 { diag_err(tidx, "E7102", "IR: phi operand count does not match predecessor count") }
+    if irc == 7103 { diag_err(tidx, "E7103", "IR: jump/branch successor index out of range") }
+    if irc == 7104 { diag_err(tidx, "E7104", "IR: physical register referenced in MIR") }
+    if irc == 7105 { diag_err(tidx, "E7105", "IR: operand count/kind does not match opcode") }
+    if irc == 7106 { diag_err(tidx, "E7106", "IR: operand/block/value index out of range") }
+    if irc == 7107 { diag_err(tidx, "E7107", "IR: operation lacks a source location") }
+    if irc == 7108 { diag_err(tidx, "E7108", "IR: LIR vreg defined twice or used before def") }
+    if irc == 7109 { diag_err(tidx, "E7109", "IR: target constraint checked at wrong level") }
+}
+
+fn verify_mir_emit(tidx: i64) -> i64 {
+    irc = verify_mir()
+    if irc != 0 { _emit_ir_code(tidx, irc) }
+    return irc
+}
+
+fn verify_lir_emit(tidx: i64) -> i64 {
+    irc = verify_lir()
+    if irc != 0 { _emit_ir_code(tidx, irc) }
+    return irc
+}
+
+# ---------------------------------------------------------------------------
+# Testy weryfikatora. Emitowane TYLKO z `--test` (w trybie produkcyjnym bloki
+# `test` daja zero bajtow - patrz parse_test_decl), wiec nie rosna binarka ani
+# nie wplywaja na sciezke uprzywilejowana. Uruchamiane przez
+# `stratac --test build/stratac_all.core` i wykonanie wynikowego pliku.
+#
+# Kazdy test buduje zepsuty MIR/LIR RECZNIE w tabelach IR i asercjonuje, ze
+# weryfikator zwraca wlasciwy kod. Liczniki IR sa globalne, wiec kazdy test
+# zapisuje poprzednie wartosci i je przywraca (izolacja).
+# ---------------------------------------------------------------------------
+
+# Minimalny, POPRAWNY program MIR: 1 wartosc, 1 operacja, 1 blok z terminatorem.
+# Zwraca 0 (brak bledu) - punkt odniesienia dla testow, ktore go psuja.
+# Uwaga: testy buduja tabele wprost (bez funkcji pomocniczych), bo zwykle `fn` sa emitowane
+# zawsze - nawet w trybie produkcyjnym - a to dawaloby martwy kod w binarce. Bloki `test`
+# same w sobie daja zero bajtow bez --test, wiec produkcja nie rosnie.
+
+test "verify_mir: well-formed program passes" {
+    g_mir_op_cnt = 0
+    g_mir_blk_cnt = 0
+    g_mir_val_cnt = 0
+    mir_value.def_op[0] = 0
+    g_mir_val_cnt = 1
+    mir_op.op[0] = 0
+    mir_op.dst[0] = 0
+    mir_op.a[0] = 0 - 1
+    mir_op.b[0] = 0 - 1
+    mir_op.src_tok[0] = 0
+    g_mir_op_cnt = 1
+    mir_block.last[0] = 0
+    mir_block.succ_t[0] = 0
+    mir_block.succ_f[0] = 0
+    g_mir_blk_cnt = 1
+    assert(verify_mir() == 0)
+}
+
+test "verify_mir: E7100 use-before-def (def_op after the using op)" {
+    g_mir_op_cnt = 0
+    g_mir_blk_cnt = 0
+    g_mir_val_cnt = 0
+    mir_value.def_op[0] = 1
+    g_mir_val_cnt = 1
+    mir_op.dst[0] = 0
+    mir_op.a[0] = 0
+    mir_op.b[0] = 0 - 1
+    mir_op.src_tok[0] = 0
+    g_mir_op_cnt = 1
+    mir_block.last[0] = 0
+    g_mir_blk_cnt = 1
+    assert(verify_mir() == 7100)
+}
+
+test "verify_mir: E7106 operand index out of range" {
+    g_mir_op_cnt = 0
+    g_mir_blk_cnt = 0
+    g_mir_val_cnt = 0
+    mir_value.def_op[0] = 0
+    g_mir_val_cnt = 1
+    mir_op.dst[0] = 0
+    mir_op.a[0] = 99
+    mir_op.b[0] = 0 - 1
+    mir_op.src_tok[0] = 0
+    g_mir_op_cnt = 1
+    mir_block.last[0] = 0
+    g_mir_blk_cnt = 1
+    assert(verify_mir() == 7106)
+}
+
+test "verify_mir: E7107 missing source location" {
+    g_mir_op_cnt = 0
+    g_mir_blk_cnt = 0
+    g_mir_val_cnt = 0
+    mir_value.def_op[0] = 0
+    g_mir_val_cnt = 1
+    mir_op.dst[0] = 0
+    mir_op.a[0] = 0 - 1
+    mir_op.b[0] = 0 - 1
+    mir_op.src_tok[0] = 0 - 1
+    g_mir_op_cnt = 1
+    mir_block.last[0] = 0
+    g_mir_blk_cnt = 1
+    assert(verify_mir() == 7107)
+}
+
+test "verify_mir: E7101 block without a terminator (last out of range)" {
+    g_mir_op_cnt = 0
+    g_mir_blk_cnt = 0
+    g_mir_val_cnt = 0
+    mir_value.def_op[0] = 0
+    g_mir_val_cnt = 1
+    mir_op.dst[0] = 0
+    mir_op.a[0] = 0 - 1
+    mir_op.b[0] = 0 - 1
+    mir_op.src_tok[0] = 0
+    g_mir_op_cnt = 1
+    mir_block.last[0] = 0 - 1
+    g_mir_blk_cnt = 1
+    assert(verify_mir() == 7101)
+}
+
+test "verify_mir: E7103 successor index out of range" {
+    g_mir_op_cnt = 0
+    g_mir_blk_cnt = 0
+    g_mir_val_cnt = 0
+    mir_value.def_op[0] = 0
+    g_mir_val_cnt = 1
+    mir_op.dst[0] = 0
+    mir_op.a[0] = 0 - 1
+    mir_op.b[0] = 0 - 1
+    mir_op.src_tok[0] = 0
+    g_mir_op_cnt = 1
+    mir_block.last[0] = 0
+    mir_block.succ_t[0] = 7
+    mir_block.succ_f[0] = 0
+    g_mir_blk_cnt = 1
+    assert(verify_mir() == 7103)
+}
+
+test "verify_lir: well-formed program passes" {
+    g_lir_op_cnt = 0
+    g_lir_vreg_cnt = 1
+    lir_op.dst[0] = 0
+    lir_op.src_tok[0] = 0
+    g_lir_op_cnt = 1
+    assert(verify_lir() == 0)
+}
+
+test "verify_lir: E7106 vreg index out of range" {
+    g_lir_vreg_cnt = 1
+    lir_op.dst[0] = 5
+    lir_op.src_tok[0] = 0
+    g_lir_op_cnt = 1
+    assert(verify_lir() == 7106)
+}
+
+test "verify_lir: E7107 missing source location" {
+    g_lir_vreg_cnt = 1
+    lir_op.dst[0] = 0
+    lir_op.src_tok[0] = 0 - 1
+    g_lir_op_cnt = 1
+    assert(verify_lir() == 7107)
+}
+
+test "verify_mir: empty tables are not an error (legacy path untouched)" {
+    g_mir_op_cnt = 0
+    g_mir_blk_cnt = 0
+    assert(verify_mir() == 0)
+}

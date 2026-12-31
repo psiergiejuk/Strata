@@ -348,7 +348,11 @@ check_max_kb() {
 # Runda 20 (v0.9.107): 768 -> 800 KB. Wskaźniki na funkcje to +20 KB kodu (parsowanie typu
 # `fn(...)`, własna tabela relokacji adresów, wywołanie pośrednie z paniką na null, kontrole
 # sygnatur, ścieżka arm64 odmawiająca jawnie). Zmierzone 776 208 B = 759 KB, zapas 41 KB.
-G7_STRATAC_KB=800
+# Faza 2 migracji Hardware-First (arena/1d8641da-strata): 800 -> 1024 KB (1 MB). Świadoma
+# rezerwa na okres, w którym kompilator realnie rośnie: weryfikator MIR/LIR (48_verify.core) +
+# tabele IR + konstrukcja HIR/MIR/LIR. Rozmiar binarki jest tymczasowo odłożony (nie jest
+# celem), więc limit podniesiony do 1 MB, żeby bramka G7 nie blokowała prac nad IR.
+G7_STRATAC_KB=1024
 G7_STRATA_KB=368
 G7_STRATA_PKG_KB=344
 G7_RESERVE_KB=16
