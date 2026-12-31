@@ -212,7 +212,9 @@ fn _irp_is_outside_subset(ti: i64) -> i64 {
         if _irp_tok_is(ti, "else") == 1 { return 1 }
         if _irp_tok_is(ti, "while") == 1 { return 1 }
         if _irp_tok_is(ti, "for") == 1 { return 1 }
-        if _irp_tok_is(ti, "loop") == 1 { return 1 }
+        # UWAGA: `loop` NIE jest juz pomijany - jest budowany jako HIR_LOOP
+        # przez _irp_try_build_loop ponizej. Pomijanie go sprawialo, ze backend
+        # mial CFG, ale front end nie mial czym go nakarmic.
         if _irp_tok_is(ti, "break") == 1 { return 1 }
         if _irp_tok_is(ti, "continue") == 1 { return 1 }
         if _irp_tok_is(ti, "let") == 1 { return 1 }
@@ -247,6 +249,24 @@ fn _irp_build_fn_hir(fi: i64) -> i64 {
             ti += 1
             continue
         }
+        # Petla: `loop <warunek> { <cialo> }`. Rozpoznajemy JUZ tutaj, bo
+        # hir_build_expr nie zna slowa `loop` i zwrocilby -1, a my chcemy
+        # zbudowac HIR_LOOP, nie pominac konstrukcji.
+        if _irp_tok_is(ti, "loop") == 1 {
+            ln = hir_build_loop(ti)
+            if ln < 0 {
+                # Skladnia poza podzbiorem: pomijamy token i idziemy dalej.
+                g_irp_skipped = g_irp_skipped + 1
+                ti += 1
+                continue
+            }
+            built += 1
+            g_irp_exprs = g_irp_exprs + 1
+            # hir_build_loop ustawia g_hir_end na token PO zamykajacym `}`.
+            if g_hir_end > ti { ti = g_hir_end } else { ti += 1 }
+            continue
+        }
+
         # Probujemy zbudowac wyrazenie zaczynajace sie na ti.
         n = hir_build_expr(ti)
         if n < 0 {

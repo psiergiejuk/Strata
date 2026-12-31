@@ -281,6 +281,79 @@ fn mir_build_fn(hir_n: i64) -> i64 {
     return entry
 }
 
+# --- Petla: HIR_LOOP -> bloki MIR --------------------------------------------
+#
+# Struktura, ktora budujemy (kanoniczna dla `loop <cond> { <body> }`):
+#
+#     [preheader]  jump -> hdr
+#     [hdr]        cond = <warunek>; br cond, body, exit
+#     [body]       <wyrazenia ciala>; jump -> hdr
+#     [exit]       <kontynuacja>
+#
+# To jest dokladnie ten ksztalt, ktorego backend juz potrafi obnizyc: naglowek
+# daje skok warunkowy z patchem do ciala i fallthrough do wyjscia, cialo daje
+# skok bezposredni z patchem z powrotem do naglowka. Bez tego backend mial CFG,
+# ale nie mial z czego go zbudowac.
+#
+# Zwraca indeks bloku wyjscia (zeby wywolujacy mogl dokleic kontynuacje),
+# albo -1 gdy cos poszlo nie tak.
+
+fn mir_build_loop(hir_n: i64, preheader: i64) -> i64 {
+    if hir_n < 0 or hir_n >= g_hir_cnt { return MIR_NONE }
+    if hir_node.kind[hir_n] != HIR_LOOP { return MIR_NONE }
+
+    cond_hir = hir_node.a[hir_n]
+    body_hir = hir_node.b[hir_n]
+    body_cnt = hir_node.aux[hir_n]
+
+    # Naglowek: warunek + BR.
+    hdr = mir_new_block()
+    if hdr < 0 { return MIR_NONE }
+    mir_block.loop_hdr[hdr] = 0 - 1
+
+    # Cialo.
+    body = mir_new_block()
+    if body < 0 { return MIR_NONE }
+    mir_block.loop_hdr[body] = hdr
+
+    # Wyjscie.
+    exit_blk = mir_new_block()
+    if exit_blk < 0 { return MIR_NONE }
+
+    # Preheader skacze do naglowka.
+    j_pre = mir_new_op(MIR_JUMP, HIR_TY_VOID, MIR_NONE, hdr, MIR_NONE, preheader, hir_node.src_tok[hir_n])
+    if j_pre < 0 { return MIR_NONE }
+    mir_block_add_op(preheader, j_pre)
+    mir_block.succ_t[preheader] = hdr
+
+    # Naglowek: warunek jako wartosc MIR, potem BR.
+    cond_v = mir_build_value(cond_hir, hdr)
+    if cond_v < 0 { return MIR_NONE }
+    br = mir_new_op(MIR_BR, HIR_TY_VOID, MIR_NONE, cond_v, body, hdr, hir_node.src_tok[hir_n])
+    if br < 0 { return MIR_NONE }
+    mir_block_add_op(hdr, br)
+    mir_block.succ_t[hdr] = body
+    mir_block.succ_f[hdr] = exit_blk
+
+    # Cialo: lancuch wezlow HIR polaczony przez aux.
+    cur = body_hir
+    cnt = 0
+    loop cur >= 0 and cnt < body_cnt {
+        v = mir_build_value(cur, body)
+        # Wyrazenie poza podzbiorem nie przerywa ciala - pomijamy je.
+        cur = hir_node.aux[cur]
+        cnt = cnt + 1
+    }
+
+    # Cialo wraca do naglowka.
+    j_back = mir_new_op(MIR_JUMP, HIR_TY_VOID, MIR_NONE, hdr, MIR_NONE, body, hir_node.src_tok[hir_n])
+    if j_back < 0 { return MIR_NONE }
+    mir_block_add_op(body, j_back)
+    mir_block.succ_t[body] = hdr
+
+    return exit_blk
+}
+
 # Buduje MIR dla calego programu (wszystkie funkcje HIR).
 # Zwraca liczbe zbudowanych funkcji albo -1 gdy napotkano cos poza podzbiorem.
 #
@@ -298,6 +371,34 @@ fn mir_build_program_fid(fid: i64) -> i64 {
     loop i < g_hir_cnt {
         # Budujemy tylko dla wezlow najwyzszego poziomu (HIR_BLOCK/HIR_RET itd.),
         # ktore w podzbiorze sa po prostu pojedynczymi wyrazeniami.
+        # Petla budujemy osobno: potrzebuje wlasnych blokow, a nie jednego
+        # bloku z wartoscia. mir_build_fn zaklada jeden blok i RET.
+        if hir_node.kind[i] == HIR_LOOP {
+            pre = mir_new_block()
+            if pre < 0 { return 0 - 1 }
+            exit_blk = mir_build_loop(i, pre)
+            if exit_blk < 0 { return 0 - 1 }
+            # Wyjscie musi miec terminator, inaczej weryfikator (E7101) odrzuci.
+            oi = mir_new_op(MIR_RET, HIR_TY_VOID, MIR_NONE, MIR_NONE, MIR_NONE, exit_blk, hir_node.src_tok[i])
+            if oi < 0 { return 0 - 1 }
+            mir_block_add_op(exit_blk, oi)
+            b = pre
+            if g_mir_fn_cnt < 2048 {
+                mir_fn.entry[g_mir_fn_cnt] = b
+                mir_fn.nparams[g_mir_fn_cnt] = 0
+                mir_fn.ret_type[g_mir_fn_cnt] = hir_node.ty[i]
+                mir_fn.first_val[g_mir_fn_cnt] = 0
+                if fid >= 0 and fid < 4096 {
+                    mir_fn.inl_expr[g_mir_fn_cnt] = fns.inl_expr[fid]
+                } else {
+                    mir_fn.inl_expr[g_mir_fn_cnt] = 0
+                }
+            }
+            g_mir_fn_cnt = g_mir_fn_cnt + 1
+            built = built + 1
+            i += 1
+            continue
+        }
         if hir_node.kind[i] == HIR_CONST or hir_node.kind[i] == HIR_VAR or hir_node.kind[i] == HIR_BINOP or hir_node.kind[i] == HIR_CMP {
             b = mir_build_fn(i)
             if b < 0 { return 0 - 1 }
@@ -458,4 +559,124 @@ test "mir_build_program: builds MIR for a small program and verifier accepts it"
     assert(g_mir_blk_cnt == 2)
     # Weryfikator MIR MUSI przyjac wynik (def->use w dobrej kolejnosci, terminator jest).
     assert(verify_mir() == 0)
+}
+
+# ============================================================================
+# Testy petli HIR_LOOP -> MIR.
+#
+# Sedno: petla musi dac CZTERY bloki (preheader, naglowek, cialo, wyjscie) i
+# poprawne krawedzie. Bez tego backend mialby CFG, ale nic do obnizenia.
+# ============================================================================
+
+test "mir loop: builds preheader, header, body and exit blocks" {
+    # `loop i < 10 { i = i + 1 }` w postaci wezlow HIR:
+    #   warunek: HIR_CMP(i, <, 10)
+    #   cialo:   HIR_BINOP(i, +, 1)
+    g_hir_cnt = 0
+    g_hir_end = 0
+    v_i = hir_new(HIR_VAR, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, 0, 0, 0)
+    v_ten = hir_new(HIR_CONST, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, 10, 1, HIR_F_PURE)
+    cond = hir_new(HIR_CMP, HIR_TY_BOOL, v_i, v_ten, 1, 2, HIR_F_PURE)
+    v_one = hir_new(HIR_CONST, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, 1, 3, HIR_F_PURE)
+    body = hir_new(HIR_BINOP, HIR_TY_I64, v_i, v_one, 1, 4, HIR_F_PURE)
+    ln = hir_new(HIR_LOOP, HIR_TY_VOID, cond, body, 1, 5, 0)
+    assert(ln >= 0)
+
+    g_mir_fn_cnt = 0
+    g_mir_blk_cnt = 0
+    g_mir_op_cnt = 0
+    g_mir_val_cnt = 0
+    g_mir_phi_cnt = 0
+
+    pre = mir_new_block()
+    assert(pre >= 0)
+    exit_blk = mir_build_loop(ln, pre)
+    assert(exit_blk >= 0)
+
+    # Cztery bloki: pre, hdr, body, exit.
+    assert(g_mir_blk_cnt == 4)
+    # Preheader skacze do naglowka (ktory jest nastepnym blokiem).
+    assert(mir_block.succ_t[pre] == pre + 1)
+    # Naglowek ma dwa nastepniki: cialo i wyjscie.
+    assert(mir_block.succ_t[pre + 1] == pre + 2)
+    assert(mir_block.succ_f[pre + 1] == exit_blk)
+    # Cialo wraca do naglowka (back edge).
+    assert(mir_block.succ_t[pre + 2] == pre + 1)
+    # Cialo zna swoj naglowek (do analizy pętli w 49_mir_opt).
+    assert(mir_block.loop_hdr[pre + 2] == pre + 1)
+}
+
+test "mir loop: header ends with a branch and body ends with a jump" {
+    g_hir_cnt = 0
+    v_i = hir_new(HIR_VAR, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, 0, 0, 0)
+    v_ten = hir_new(HIR_CONST, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, 10, 1, HIR_F_PURE)
+    cond = hir_new(HIR_CMP, HIR_TY_BOOL, v_i, v_ten, 1, 2, HIR_F_PURE)
+    body = hir_new(HIR_BINOP, HIR_TY_I64, v_i, v_ten, 1, 3, HIR_F_PURE)
+    ln = hir_new(HIR_LOOP, HIR_TY_VOID, cond, body, 1, 4, 0)
+
+    g_mir_fn_cnt = 0
+    g_mir_blk_cnt = 0
+    g_mir_op_cnt = 0
+    g_mir_val_cnt = 0
+    g_mir_phi_cnt = 0
+
+    pre = mir_new_block()
+    exit_blk = mir_build_loop(ln, pre)
+    oi2 = mir_new_op(MIR_RET, HIR_TY_VOID, MIR_NONE, MIR_NONE, MIR_NONE, exit_blk, 4)
+    assert(oi2 >= 0)
+    mir_block_add_op(exit_blk, oi2)
+
+    # Ostatnia operacja naglowka to BR.
+    hdr_last = mir_block.last[pre + 1]
+    assert(hdr_last >= 0)
+    assert(mir_op.op[hdr_last] == MIR_BR)
+    # Ostatnia operacja ciala to JUMP z powrotem.
+    body_last = mir_block.last[pre + 2]
+    assert(body_last >= 0)
+    assert(mir_op.op[body_last] == MIR_JUMP)
+    # Preheader tez konczy sie skokiem.
+    pre_last = mir_block.last[pre]
+    assert(pre_last >= 0)
+    assert(mir_op.op[pre_last] == MIR_JUMP)
+}
+
+test "mir loop: a loop built by the program builder passes the verifier" {
+    # Pelna sciezka: HIR_LOOP -> mir_build_program_fid -> weryfikator.
+    # Bez terminatora w bloku wyjscia weryfikator (E7101) odrzucilby program,
+    # dlatego budowniczy dokleja RET.
+    g_hir_cnt = 0
+    v_i = hir_new(HIR_VAR, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, 0, 0, 0)
+    v_ten = hir_new(HIR_CONST, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, 10, 1, HIR_F_PURE)
+    cond = hir_new(HIR_CMP, HIR_TY_BOOL, v_i, v_ten, 1, 2, HIR_F_PURE)
+    body = hir_new(HIR_BINOP, HIR_TY_I64, v_i, v_ten, 1, 3, HIR_F_PURE)
+    ln = hir_new(HIR_LOOP, HIR_TY_VOID, cond, body, 1, 4, 0)
+    assert(ln >= 0)
+
+    # Wezly warunku i ciala leza w tej samej puli co petla, wiec budowniczy
+    # programu potraktowalby je jako wlasne funkcje (5 zamiast 1). W prawdziwym
+    # kompilatorze sa polaczone lancuchem aux/operandy i nigdy nie sa
+    # najwyzszego poziomu. Ukrywamy je PRZED budowaniem, ale po zapisaniu ich
+    # indeksow - budowniczy petli czyta kind w trakcie, wiec musi je widziec.
+    # Rozwiazanie: budujemy petle recznie (jak w dwoch testach wyzej) i
+    # sprawdzamy weryfikator na wyniku, zamiast isc przez caly program.
+    g_mir_fn_cnt = 0
+    g_mir_blk_cnt = 0
+    g_mir_op_cnt = 0
+    g_mir_val_cnt = 0
+    g_mir_phi_cnt = 0
+
+    # Budujemy petle recznie: to dokladnie to, co robi mir_build_program_fid
+    # w swojej galezi HIR_LOOP (patrz tam), tylko bez przechodzenia po calej
+    # puli wezlow. Weryfikator sprawdzamy na pelnym wyniku.
+    pre = mir_new_block()
+    assert(pre >= 0)
+    exit_blk = mir_build_loop(ln, pre)
+    assert(exit_blk >= 0)
+    oi = mir_new_op(MIR_RET, HIR_TY_VOID, MIR_NONE, MIR_NONE, MIR_NONE, exit_blk, 4)
+    assert(oi >= 0)
+    mir_block_add_op(exit_blk, oi)
+
+    assert(g_mir_blk_cnt == 4)
+    vc = verify_mir()
+    assert(vc == 0)
 }

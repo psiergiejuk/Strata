@@ -220,6 +220,87 @@ fn hir_build_expr(tidx: i64) -> i64 {
     return lhs
 }
 
+# --- Petla: `loop <warunek> { <cialo> }` ------------------------------------
+#
+# HIR_LOOP istnial jako rodzaj wezla od poczatku, ale nikt go nie budowal:
+# hir_build_program pomijal slowo `loop` razem z innymi konstrukcjami
+# strukturalnymi. Przez to backend mial CFG (skoki, patchowanie), ale front end
+# nie mial czym go nakarmic - pietla nie dawala zadnych blokow.
+#
+# Skladnia, ktora obslugujemy (zgodna z examples/fib.core i reszta drzewa):
+#     loop <warunek> { <wyrazenia oddzielone nowa linia> }
+#
+# Warunek to proste porownanie (np. `i < 10`). Cialo to ciag wyrazen az do
+# odpowiadajacego `}`. Pelna obsluga `while`, `for i in a..b` i `break` to
+# osobne kroki; tutaj celowo tylko `loop`, bo to jest konstrukcja, ktorej realnie
+# uzywa wiekszosc przykladow.
+
+# Buduje HIR_LOOP zaczynajac sie na tokenie `loop` o indeksie ti.
+# Zwraca indeks wezla HIR albo -1 gdy skladnia jest poza podzbiorem.
+fn hir_build_loop(ti: i64) -> i64 {
+    if ti < 0 or ti >= g_tok_cnt { return 0 - 1 }
+    # ti wskazuje na slowo `loop`.
+    cond_tok = ti + 1
+    if cond_tok >= g_tok_cnt { return 0 - 1 }
+
+    # Warunek: wyrazenie az do `{`. Budujemy je jak zwykle wyrazenie.
+    cond = hir_build_expr(cond_tok)
+    if cond < 0 { return 0 - 1 }
+
+    # Po warunku MUSI byc `{`.
+    brace_tok = g_hir_end
+    if brace_tok >= g_tok_cnt { return 0 - 1 }
+    if tok.kind[brace_tok] != TOK_LBRACE { return 0 - 1 }
+
+    # Cialo: budujemy wyrazenia az do `}` na poziomie zaglebienia 0.
+    # Zbieramy je w tablicy roboczej; pierwszy wezel ciala zapamietujemy,
+    # reszta lączy sie przez aux (lancuch).
+    body_start = brace_tok + 1
+    bt = body_start
+    first_body = 0 - 1
+    last_body = 0 - 1
+    depth = 1
+    body_cnt = 0
+
+    loop bt < g_tok_cnt and depth > 0 {
+        k = tok.kind[bt]
+        if k == TOK_LBRACE { depth = depth + 1; bt += 1; continue }
+        if k == TOK_RBRACE {
+            depth = depth - 1
+            if depth == 0 { break }
+            bt += 1
+            continue
+        }
+        if k == TOK_NEWLINE or k == TOK_EOF { bt += 1; continue }
+
+        n = hir_build_expr(bt)
+        if n < 0 {
+            # Wyrazenie poza podzbiorem: pomijamy token i idziemy dalej.
+            bt += 1
+            continue
+        }
+        # Laczymy wezly ciala w lancuch przez aux.
+        if first_body < 0 {
+            first_body = n
+        } else {
+            hir_node.aux[last_body] = n
+        }
+        last_body = n
+        body_cnt = body_cnt + 1
+        if g_hir_end > bt { bt = g_hir_end } else { bt += 1 }
+    }
+
+    if depth != 0 { return 0 - 1 }   # niezrownowazone klamry
+
+    # Wezel petli: a = warunek, b = poczatek ciala, aux = liczba wezlow ciala.
+    # Ustawiamy g_hir_end na token PO zamykajacym `}`, zeby wywolujacy wiedzial,
+    # gdzie konczy sie petla.
+    g_hir_end = bt + 1
+    ln = hir_new(HIR_LOOP, HIR_TY_VOID, cond, first_body, body_cnt, ti, 0)
+    if ln < 0 { return 0 - 1 }
+    return ln
+}
+
 # Buduje HIR dla calego programu (wszystkie funkcje). Zwraca liczbe wezlow albo -1
 # gdy napotkano konstrukcje spoza podzbioru. W Fazie 2 to "suchy" przebieg: nie emituje
 # nic, tylko wypelnia tabele, zeby weryfikator (48_verify) mial co sprawdzac.
