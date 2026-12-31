@@ -283,7 +283,12 @@ fn mir_build_fn(hir_n: i64) -> i64 {
 
 # Buduje MIR dla calego programu (wszystkie funkcje HIR).
 # Zwraca liczbe zbudowanych funkcji albo -1 gdy napotkano cos poza podzbiorem.
-fn mir_build_program() -> i64 {
+#
+# fid: indeks funkcji w tabeli fns[] (albo -1 gdy niezany). Sluzy do zapisania
+# decyzji inliningowej w IR (mir_fn.inl_expr), a nie tylko w fns[]. Bez tego
+# backend musialby czytac fns[], czyli prawda o programie lezalaby POZA IR -
+# wlasnie ten uklad sprawial, ze optymalizacje ladowaly przy maszynie.
+fn mir_build_program_fid(fid: i64) -> i64 {
     g_mir_fn_cnt = 0
     g_mir_blk_cnt = 0
     g_mir_op_cnt = 0
@@ -296,12 +301,33 @@ fn mir_build_program() -> i64 {
         if hir_node.kind[i] == HIR_CONST or hir_node.kind[i] == HIR_VAR or hir_node.kind[i] == HIR_BINOP or hir_node.kind[i] == HIR_CMP {
             b = mir_build_fn(i)
             if b < 0 { return 0 - 1 }
+            # Tabela mir_fn byla do tej pory pusta i nikt jej nie czytal.
+            # Teraz jest zrodlem prawdy o funkcjach IR.
+            if g_mir_fn_cnt < 2048 {
+                mir_fn.entry[g_mir_fn_cnt] = b
+                mir_fn.nparams[g_mir_fn_cnt] = 0
+                mir_fn.ret_type[g_mir_fn_cnt] = hir_node.ty[i]
+                mir_fn.first_val[g_mir_fn_cnt] = 0
+                # Rozroznienie wazne: fns[] nadal jest miejscem, gdzie decyzja
+                # jest PODEJMOWANA (na tokenach, wczesniej), ale IR jest miejscem,
+                # gdzie jest PRZECHOWYWANA i skad backend ja CZYTA.
+                if fid >= 0 and fid < 4096 {
+                    mir_fn.inl_expr[g_mir_fn_cnt] = fns.inl_expr[fid]
+                } else {
+                    mir_fn.inl_expr[g_mir_fn_cnt] = 0
+                }
+            }
+            g_mir_fn_cnt = g_mir_fn_cnt + 1
             built += 1
         }
         i += 1
     }
-    g_mir_fn_cnt = built
     return built
+}
+
+# Zachowanie dla istniejacych testow, ktore nie znaja id funkcji.
+fn mir_build_program() -> i64 {
+    return mir_build_program_fid(0 - 1)
 }
 
 # ---------------------------------------------------------------------------

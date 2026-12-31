@@ -4231,7 +4231,7 @@ FNEOF
 $CLEAN_ENV "$STRATAC" "$TMP/fnp_shake.core" "$TMP/fnp_shake"
 [ "$("$TMP/fnp_shake")" = "42" ]
 
-echo "[59/50] Hardware-First IR verifier self-test (malformed-IR codes E7100-E7109)"
+echo "[60/50] Hardware-First IR verifier self-test (malformed-IR codes E7100-E7109)"
 # The MIR/LIR verifier (compiler/src/48_verify.core) has its own `test "..."` blocks. They are
 # emitted ONLY with `--test` (production compiles them to zero bytes), so the production binary
 # is unaffected. This group compiles the compiler source itself with --test, runs the resulting
@@ -4335,6 +4335,12 @@ printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS x86 backend: the emitted byte patt
 printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS x86 backend: the emitted byte pattern for store is exact"
 printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS x86 backend: the emitted byte pattern for load is exact"
 printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS x86 backend: a full constant-add sequence decodes to the intended instructions"
+# Phase 6 steps 1-3: the inline decision moves from fns[] into the IR, so the
+# backend reads IR rather than the token tables.
+printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS inl: mir_fn.inl_expr is populated from fns.inl_expr at build time"
+printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS inl: a function marked NOT inlinable stays not inlinable in IR"
+printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS inl: unknown function index is refused, not guessed"
+printf '%s\n' "$SELFTEST_OUT" | grep -Fq "PASS inl: the IR is the source, so changing fns[] after build does not change IR"
 # Tensor IR (60_tir.core): Phase 5 items 1-3 and 6 - op representation, shape
 # and dtype semantics, graph fusion, and kernel selection from the target.
 printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS tir: shape inference rejects a GEMM with mismatched inner dims"
@@ -4357,7 +4363,7 @@ printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS target_has_fpu: esp32-c3 reports n
 printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS target_vec_bits: esp32-c3 has no vector unit, arm64 has 128-bit"
 printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS target_gpr_count: arm64 exposes more GPRs than x86-64"
 # No test block may fail silently: every emitted test line is a PASS.
-[ "$(printf '%s\n' "$SELFTEST_OUT" | grep -c '^PASS ')" -eq 100 ]
+[ "$(printf '%s\n' "$SELFTEST_OUT" | grep -c '^PASS ')" -eq 104 ]
 
 # Phase 2 exit criterion: old and new paths produce equivalent observable
 # results. --ir-pipeline must emit a bit-identical binary, because the staged IR

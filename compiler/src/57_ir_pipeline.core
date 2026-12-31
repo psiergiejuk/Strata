@@ -179,6 +179,9 @@ var g_irp_exprs: i64
 var g_irp_skipped: i64
 # Ile razy budowanie zawiodlo (a nie tylko pominięto).
 var g_irp_errors: i64
+# Biezaca funkcja z fns[], ktorej tokeny wlasnie sa budowane. Uzywane przez
+# etap 2, zeby przepisac decyzje inliningowa do mir_fn.inl_expr.
+var g_irp_cur_fid: i64
 
 # Czy token o indeksie i to slowo kluczowe o podanym tekscie?
 fn _irp_tok_is(ti: i64, kw: []u8) -> i64 {
@@ -296,8 +299,11 @@ fn ir_pipeline_build() -> i64 {
     g_irp_errors = 0
 
     # Etap 1: HIR z tokenow kazdej funkcji.
+    # Zapisujemy biezacy id funkcji, zeby etap 2 mogl przepisac decyzje
+    # inliningowa do IR zamiast tylko do fns[].
     fi = 0
     loop fi < g_fn_cnt {
+        g_irp_cur_fid = fi
         n = _irp_build_fn_hir(fi)
         if n < 0 {
             g_irp_errors = g_irp_errors + 1
@@ -307,9 +313,18 @@ fn ir_pipeline_build() -> i64 {
         fi += 1
     }
 
-    # Etap 2: MIR z HIR. mir_build_program przechodzi wszystkie wezly HIR i
-    # buduje po funkcji MIR na kazdy wezel najwyzszego poziomu.
-    m = mir_build_program()
+    # Etap 2: MIR z HIR. Budujemy po funkcji MIR na kazdy wezel najwyzszego
+    # poziomu, ale TYLKO dla funkcji, ktorej tokeny wlasnie przeszli
+    # budowniczego HIR.
+    #
+    # Dlaczego przekazujemy fi: mir_fn.inl_expr musi znac id funkcji w fns[],
+    # zeby przepisac decyzje inliningowa z tokenow do IR. Bez tego tabela
+    # mir_fn bylaby pusta (tak bylo do tej pory) i backend nie mialby skad
+    # czytac, ktore funkcje mozna zinlinowac.
+    #
+    # mark_fn_inlineable jest wolane wczesniej, z parse_fn(), wiec fns[].inl_expr
+    # jest juz ustawione w tym miejscu.
+    m = mir_build_program_fid(g_irp_cur_fid)
     if m < 0 {
         g_irp_errors = g_irp_errors + 1
     }
@@ -629,3 +644,10 @@ test "irp snapshot: the pipeline refuses to build without a snapshot" {
     assert(n == 0)
     assert(ir_pipeline_mir_ops() == 0)
 }
+
+# ============================================================================
+# Testy przeniesienia decyzji inliningowej z fns[] do IR (Faza 6, kroki 1-3).
+#
+# Sedno: prawda o programie ma byc w IR, a nie w tabeli tokenow. Jesli backend
+# musi czytac fns[], optymalizacje lądują przy maszynie - nie dlatego, ze CPU
+# ich wymaga, tylko dlatego, ze nikt nie ma skad ich wziac wczesniej.

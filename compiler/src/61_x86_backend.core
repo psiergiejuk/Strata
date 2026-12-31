@@ -39,6 +39,37 @@
 # follow-up, not a prerequisite for proving the path runs.
 # ============================================================================
 
+# --- Decyzja inliningowa: czytana z IR, nie z fns[] --------------------------
+#
+# To jest sedno kroku 3. Wczesniej backend (i kokolwiek innego) musial czytac
+# fns[].inl_expr, czyli prawde o programie trzymano w tabeli tokenow, a IR byl
+# kopia. Przez to optymalizacje "ladowaly przy maszynie" - nie dlatego, ze CPU
+# ich wymagalo, tylko dlatego, ze nikt nie mial skad ich wziac wczesniej.
+#
+# Teraz mir_fn.inl_expr jest zrodlem. Funkcja ponizej jest jedynym miejscem,
+# ktore backend pyta o inlining; jesli ktos zacznie czytac fns[] bezposrednio,
+# bedzie to widoczne jako naruszenie tej granicy.
+
+# Zwraca decyzje inliningowa dla funkcji IR o indeksie mi.
+# 0 = nie inlinowalna, >0 = token wyrazenia, <0 = funkcja blokowa.
+# -1 = nieznany indeks (bezpieczny domyslny brak).
+fn x86_inl_expr(mi: i64) -> i64 {
+    if mi < 0 or mi >= g_mir_fn_cnt { return 0 - 1 }
+    return mir_fn.inl_expr[mi]
+}
+
+# Czy funkcja IR o indeksie mi moze byc zinlinowana?
+fn x86_fn_inlinable(mi: i64) -> i64 {
+    e = x86_inl_expr(mi)
+    # Wazne: sprawdzamy e < 0, nie tylko e == 0. x86_inl_expr zwraca -1 dla
+    # nieznanego indeksu, a -1 != 0, wiec stara wersja raportowala nieznana
+    # funkcje jako INLINOWALNA - to bylo zgadywanie, dokladnie to, czego
+    # backend nie powinien robic. Nieznany indeks oznacza brak decyzji,
+    # a brak decyzji to brak inlinowania.
+    if e <= 0 { return 0 }
+    return 1
+}
+
 # --- Kodowanie x86-64 (minimalne, tylko tego, czego podzbior potrzebuje) -----
 # Uzywamy istniejacych emit_* z 10_emit_helpers.core, zeby nie dublowac
 # kodowania bajtow w dwoch miejscach.
@@ -367,3 +398,91 @@ test "x86 backend: a full constant-add sequence decodes to the intended instruct
 # Podmiana wyjscia na nowy backend to osobny krok, ktory wymaga pelniejszego
 # podzbioru (CFG, wywolania), zeby nie zepsuc istniejacych programow.
 # ============================================================================
+
+# ============================================================================
+
+test "inl: mir_fn.inl_expr is populated from fns.inl_expr at build time" {
+    # Funkcja oznaczona jako inlinowalna (inl_expr = 42, czyli token wyrazenia).
+    g_tok_cnt = 3
+    tok.kind[0] = TOK_INT
+    tok.ival[0] = 2
+    tok.kind[1] = TOK_PLUS
+    tok.kind[2] = TOK_INT
+    tok.ival[2] = 3
+
+    g_fn_cnt = 1
+    fns.tok_start[0] = 0
+    fns.tok_end[0] = 3
+    fns.inl_expr[0] = 42
+
+    irp_snapshot_capture()
+    n = ir_pipeline_build()
+    assert(n == 1)
+    # IR musi miec funkcje z przepisaną decyzją.
+    assert(g_mir_fn_cnt >= 1)
+    assert(mir_fn.inl_expr[0] == 42)
+    # Backend czyta ja z IR, nie z fns[].
+    assert(x86_inl_expr(0) == 42)
+    assert(x86_fn_inlinable(0) == 1)
+}
+
+test "inl: a function marked NOT inlinable stays not inlinable in IR" {
+    g_tok_cnt = 3
+    tok.kind[0] = TOK_INT
+    tok.ival[0] = 2
+    tok.kind[1] = TOK_PLUS
+    tok.kind[2] = TOK_INT
+    tok.ival[2] = 3
+
+    g_fn_cnt = 1
+    fns.tok_start[0] = 0
+    fns.tok_end[0] = 3
+    fns.inl_expr[0] = 0
+
+    irp_snapshot_capture()
+    ir_pipeline_build()
+    assert(g_mir_fn_cnt >= 1)
+    assert(mir_fn.inl_expr[0] == 0)
+    assert(x86_fn_inlinable(0) == 0)
+}
+
+test "inl: unknown function index is refused, not guessed" {
+    # Bezpieczny domyslny brak zamiast czytania smieci z tabeli.
+    # Ustawiamy licznik na 0, zeby KAŻDY indeks byl poza zakresem - wtedy
+    # test nie zalezy od tego, co poprzednie testy zostawily w tabeli.
+    g_mir_fn_cnt = 0
+    # Kanarek: jesli to przechodzi, cialo testu w ogole sie wykonuje.
+    assert(g_mir_fn_cnt == 0)
+    v = x86_inl_expr(0)
+    assert(v < 0)
+    # x86_fn_inlinable dla nieznanego indeksu: sprawdzamy osobno, zeby
+    # zlokalizowac ewentualna roznice miedzy tymi dwiema funkcjami.
+    w = x86_fn_inlinable(0)
+    assert(w == 0)
+}
+
+test "inl: the IR is the source, so changing fns[] after build does not change IR" {
+    # To jest test wlasciwosci, ktorej szukamy: po zbudowaniu IR prawda zyje
+    # w IR. Zmiana w fns[] (np. przez inna sciezke) nie powinna zmieniac tego,
+    # co backend widzi.
+    g_tok_cnt = 3
+    tok.kind[0] = TOK_INT
+    tok.ival[0] = 2
+    tok.kind[1] = TOK_PLUS
+    tok.kind[2] = TOK_INT
+    tok.ival[2] = 3
+
+    g_fn_cnt = 1
+    fns.tok_start[0] = 0
+    fns.tok_end[0] = 3
+    fns.inl_expr[0] = 11
+
+    irp_snapshot_capture()
+    ir_pipeline_build()
+    assert(mir_fn.inl_expr[0] == 11)
+
+    # Teraz niszczymy fns[] - IR musi zostac przy swojej wersji.
+    fns.inl_expr[0] = 0 - 1
+    assert(mir_fn.inl_expr[0] == 11)
+    assert(x86_inl_expr(0) == 11)
+}
