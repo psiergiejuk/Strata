@@ -4231,7 +4231,7 @@ FNEOF
 $CLEAN_ENV "$STRATAC" "$TMP/fnp_shake.core" "$TMP/fnp_shake"
 [ "$("$TMP/fnp_shake")" = "42" ]
 
-echo "[54/50] Hardware-First IR verifier self-test (malformed-IR codes E7100-E7109)"
+echo "[55/50] Hardware-First IR verifier self-test (malformed-IR codes E7100-E7109)"
 # The MIR/LIR verifier (compiler/src/48_verify.core) has its own `test "..."` blocks. They are
 # emitted ONLY with `--test` (production compiles them to zero bytes), so the production binary
 # is unaffected. This group compiles the compiler source itself with --test, runs the resulting
@@ -4304,6 +4304,12 @@ printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS alloc: distinct vregs never share 
 printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS alloc: too many vregs spills the excess to stack slots"
 printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS alloc: FPR vregs use the FPR pool, not the GPR pool"
 printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS alloc: ARM64 has more GPRs, so a program that spills on x86-64 fits"
+# Instruction scheduling (56_schedule.core): the last Phase 4 item.
+printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS sched: independent ops keep their original order"
+printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS sched: a dependent op never moves before its producer"
+printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS sched: a long-latency op is hoisted above cheaper independent ones"
+printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS sched: memory ops keep their relative order"
+printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS sched: critical path reflects the target's op costs"
 # Target descriptions (53_target.core): the Phase 4 foundation (costs, register counts).
 printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS target_init: all five targets have sane register counts"
 printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS target_active: RV32 wins over arm64 when both flags set"
@@ -4314,6 +4320,6 @@ printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS target_has_fpu: esp32-c3 reports n
 printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS target_vec_bits: esp32-c3 has no vector unit, arm64 has 128-bit"
 printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS target_gpr_count: arm64 exposes more GPRs than x86-64"
 # No test block may fail silently: every emitted test line is a PASS.
-[ "$(printf '%s\n' "$SELFTEST_OUT" | grep -c '^PASS ')" -eq 66 ]
+[ "$(printf '%s\n' "$SELFTEST_OUT" | grep -c '^PASS ')" -eq 71 ]
 
 echo "PASS: all 50 zero-Python native test groups succeeded!"

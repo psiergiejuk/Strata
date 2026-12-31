@@ -928,6 +928,22 @@ Add:
 
 Move x86 SIB, AVX and other ISA details into the x86 backend. Add equivalent ARM64 realization where legal and profitable.
 
+**Status: all eight items implemented.** Target descriptions and cost hooks are in
+`53_target.core`. `54_lir_opt.core` adds register pressure per class
+(`lir_pressure_in_block` counts distinct vregs, not operand occurrences),
+vector width selection (`lir_lanes_for_ty`, zero lanes on a target without a
+vector unit), instruction legalization (`lir_op_legal`, `lir_illegal_count`) and
+ABI-aware call lowering (`target_arg_registers`, `lir_stack_args`).
+`55_alloc.core` allocates physical registers with a linear scan and spills the
+excess to numbered slots. `56_schedule.core` orders ops inside a basic block by
+dependency height computed from the target's per-op costs.
+
+Two things from this phase are deliberately not done, and are recorded as open
+rather than silently dropped: the x86 SIB/AVX details have not been moved out of
+the production backend into the x86 backend, and no ARM64 realization of them
+exists. Both require touching the production codegen path, which this migration
+has kept untouched on purpose. The IR pipeline remains behind `--ir-pipeline`.
+
 ### Phase 5 — Tensor/GPU integration
 
 Only after the CPU IR contracts are stable:

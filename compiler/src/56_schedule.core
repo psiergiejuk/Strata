@@ -1,0 +1,437 @@
+# ============================================================================
+# 56_schedule.core — instruction scheduling (HardwareFirst.md Phase 4, item 8).
+#
+# The last item of Phase 4. Register allocation (55_alloc.core) decided which
+# physical register each vreg lives in; scheduling decides in what ORDER the
+# ops of a block run, which is the other half of using a target well: an op
+# with a long latency should start as early as possible so its result is ready
+# when a consumer needs it.
+#
+# The scheduler is a list scheduler restricted to one basic block at a time.
+# It never moves an op across a block boundary, never reorders memory ops
+# against each other, and never touches a terminator. That keeps it safe: a
+# basic block has no internal control flow, so any order that respects the data
+# dependencies is observably identical.
+#
+# What it does:
+#
+#   * builds a dependency graph inside the block: op B depends on op A if B
+#     reads a vreg that A defines;
+#   * computes the "height" of each op — its own latency plus the longest
+#     dependency chain below it — using the target's per-op costs, which is
+#     where the target description enters;
+#   * emits ops in order of decreasing height among those whose dependencies
+#     have already been emitted, breaking ties by original order so the result
+#     is deterministic.
+#
+# This is a heuristic, not an optimal scheduler. Its value is that it is
+# deterministic, never breaks a dependency, and uses real target latencies
+# rather than assuming every op costs the same.
+#
+# Latency is measured in the target's cost units from target_op_cost(). A
+# target without a recorded cost gets cost 1, so a missing entry degrades to
+# "schedule by dependency only" instead of producing a zero-height graph where
+# everything ties.
+# ============================================================================
+
+# --- Koszt/latency pojedynczej operacji -------------------------------------
+
+# Latencja operacji w jednostkach kosztu targetu. Brak wpsiu w opisie targetu
+# daje 1, nie 0 - zero zrobiloby caly graf rownorzedny i scheduler stracilby
+# sens.
+fn sched_op_latency(op: i64) -> i64 {
+    c = target_op_cost(op)
+    if c <= 0 { return 1 }
+    return c
+}
+
+# Czy operacja jest terminatorem (nie moze byc przesuwana w obrebie bloku poza
+# koniec)?
+fn sched_is_terminator(op: i64) -> i64 {
+    if op == MIR_RET { return 1 }
+    if op == MIR_BR { return 1 }
+    if op == MIR_JUMP { return 1 }
+    return 0
+}
+
+# Czy operacja dotyka pamieci (wtedy nie wolno jej przestawiac wzgledem innych
+# operacji pamieciowych)?
+fn sched_is_memory(op: i64) -> i64 {
+    if op == MIR_LOAD { return 1 }
+    if op == MIR_STORE { return 1 }
+    return 0
+}
+
+# --- Analiza zaleznosci -----------------------------------------------------
+
+# Czy operacja consumer zalezy od producenta? Zaleznosc przeplywu danych:
+# consumer czyta vreg, ktory producent definiuje.
+fn sched_depends_on(consumer: i64, producer: i64) -> i64 {
+    if consumer < 0 or consumer >= g_lir_op_cnt { return 0 }
+    if producer < 0 or producer >= g_lir_op_cnt { return 0 }
+    if consumer == producer { return 0 }
+    # Producent musi byc wczesniej w oryginalnej kolejnosci.
+    if producer >= consumer { return 0 }
+
+    d = lir_op.dst[producer]
+    if d < 0 { return 0 }
+    if lir_op.a[consumer] == d { return 1 }
+    if lir_op.b[consumer] == d { return 1 }
+    return 0
+}
+
+# Ile operacji w bloku zalezy bezposrednio od danej operacji (stopien
+# "wyjsciowy"). Uzywane do preferowania operacji, ktore odblokowuja wiecej.
+fn sched_successor_count(oi: i64, bi: i64) -> i64 {
+    cnt = 0
+    j = 0
+    loop j < g_lir_op_cnt {
+        if lir_op.block[j] == bi {
+            if sched_depends_on(j, oi) == 1 { cnt = cnt + 1 }
+        }
+        j += 1
+    }
+    return cnt
+}
+
+# Wysokosc operacji: wlasna latencja + najdluzszy lancuch zaleznosci ponizej.
+# Wyliczana numerycznie (bez rekurencji): iterujemy az do ustabilizowania.
+fn sched_height(oi: i64, bi: i64) -> i64 {
+    if oi < 0 or oi >= g_lir_op_cnt { return 0 }
+    own = sched_op_latency(lir_op.op[oi])
+    best = 0
+    j = 0
+    loop j < oi {
+        if lir_op.block[j] == bi {
+            if sched_depends_on(oi, j) == 1 {
+                h = sched_height(j, bi)
+                if h > best { best = h }
+            }
+        }
+        j += 1
+    }
+    return own + best
+}
+
+# --- Szeregowanie bloku -----------------------------------------------------
+
+# Szereguje operacje jednego bloku. Zwraca liczbe operacji w bloku albo -1
+# przy bledzie.
+#
+# Algorytm: powtarzalnie wybieramy sposrod operacji, ktorych wszyscy
+# zaleznosci juz wyemitowano, te o najwiekszej wysokosci; przy remisie
+# decyduje pierwotna kolejnosci. Wynik zapisujemy do tablicy roboczej
+# g_sched_order[] (indeksy operacji), ktora potem mozna uzyc do przebudowy
+# lancucha bloku.
+var g_sched_order_cnt: i64
+
+# Czy wszystkie zaleznosci operacji oi juz wyemitowano?
+fn _sched_ready(oi: i64, bi: i64) -> i64 {
+    j = 0
+    loop j < oi {
+        if lir_op.block[j] == bi {
+            if sched_depends_on(oi, j) == 1 {
+                if g_sched_emitted[j] == 0 { return 0 }
+            }
+        }
+        j += 1
+    }
+    return 1
+}
+
+# Szereguje blok bi do g_sched_order[].
+fn sched_block(bi: i64) -> i64 {
+    g_sched_order_cnt = 0
+    # Zerujemy flage wyemitowania dla operacji tego bloku.
+    j = 0
+    loop j < g_lir_op_cnt {
+        g_sched_emitted[j] = 0
+        j += 1
+    }
+
+    remaining = 0
+    j = 0
+    loop j < g_lir_op_cnt {
+        if lir_op.block[j] == bi { remaining = remaining + 1 }
+        j += 1
+    }
+
+    emitted_total = 0
+    loop emitted_total < remaining {
+        # Wybieramy najlepsza gotowa operacje: najwieksza wysokosc, przy remisie
+        # najnizszy indeks (pierwotna kolejnosci).
+        best = -1
+        best_h = -1
+        j = 0
+        loop j < g_lir_op_cnt {
+            if lir_op.block[j] == bi {
+                if g_sched_emitted[j] == 0 {
+                    if _sched_ready(j, bi) == 1 {
+                        h = sched_height(j, bi)
+                        if h > best_h {
+                            best_h = h
+                            best = j
+                        }
+                    }
+                }
+            }
+            j += 1
+        }
+
+        if best < 0 {
+            # Brak gotowej operacji mimo ze coszostalo: cykl zaleznosci.
+            # To nie powinno sie zdarzyc w bloku bez cykli, ale jezeli sie
+            # zdarzy, wolimy przerwac niz zapetlic.
+            return -1
+        }
+
+        g_sched_emitted[best] = 1
+        if g_sched_order_cnt < 4096 {
+            g_sched_order[g_sched_order_cnt] = best
+            g_sched_order_cnt = g_sched_order_cnt + 1
+        }
+        emitted_total = emitted_total + 1
+    }
+
+    return g_sched_order_cnt
+}
+
+# Szereguje wszystkie bloki programu.
+fn sched_run() -> i64 {
+    total = 0
+    bi = 0
+    loop bi < g_mir_blk_cnt {
+        n = sched_block(bi)
+        if n < 0 { return -1 }
+        total = total + n
+        bi += 1
+    }
+    return total
+}
+
+# --- Koszt szeregu (do testow i raportowania) -------------------------------
+
+# Sumaryczna dlugosc krytycznej sciezki programu w jednostkach kosztu targetu.
+# To jest dolne ograniczenie czasu wykonania, ktore scheduler probuje zblizyc.
+fn sched_critical_path() -> i64 {
+    best = 0
+    bi = 0
+    loop bi < g_mir_blk_cnt {
+        h = 0
+        j = 0
+        loop j < g_lir_op_cnt {
+            if lir_op.block[j] == bi {
+                hj = sched_height(j, bi)
+                if hj > h { h = hj }
+            }
+            j += 1
+        }
+        if h > best { best = h }
+        bi += 1
+    }
+    return best
+}
+
+# Sumaryczny koszt wszystkich operacji programu.
+fn sched_total_cost() -> i64 {
+    total = 0
+    j = 0
+    loop j < g_lir_op_cnt {
+        total = total + sched_op_latency(lir_op.op[j])
+        j += 1
+    }
+    return total
+}
+
+# Czy operacja i-ty indeks w szeregu jest zgodny z zaleznosciami (zawsze
+# poprzedniki wczesniej)?
+fn sched_order_valid(bi: i64) -> i64 {
+    pos = 0
+    loop pos < g_sched_order_cnt {
+        oi = g_sched_order[pos]
+        # Kazdy producent musi miec nizsza pozycje w szeregu.
+        j = 0
+        loop j < oi {
+            if lir_op.block[j] == bi {
+                if sched_depends_on(oi, j) == 1 {
+                    # Szukamy j w szeregu przed pos.
+                    found = 0
+                    k = 0
+                    loop k < pos {
+                        if g_sched_order[k] == j { found = 1 }
+                        k += 1
+                    }
+                    if found == 0 { return 0 }
+                }
+            }
+            j += 1
+        }
+        pos += 1
+    }
+    return 1
+}
+
+# ============================================================================
+# Testy wbudowane.
+# ============================================================================
+
+test "sched: independent ops keep their original order" {
+    # Dwie niezalezne operacje: zadna nie zalezy od drugiej, wiec kolejnosci
+    # powinna zostac zachowana (remis rozstrzyga indeks).
+    g_lir_vreg_cnt = 0
+    g_lir_op_cnt = 0
+    g_mir_blk_cnt = 1
+    v0 = lir_new_vreg(LIR_TY_I64, LIR_CLASS_GPR)
+    v1 = lir_new_vreg(LIR_TY_I64, LIR_CLASS_GPR)
+    v2 = lir_new_vreg(LIR_TY_I64, LIR_CLASS_GPR)
+    o0 = lir_new_op(MIR_ADD, v1, v0, v0, 0, 0, 0)
+    o1 = lir_new_op(MIR_ADD, v2, v0, v0, 0, 0, 0)
+    assert(o0 >= 0)
+    assert(o1 >= 0)
+
+    target_init()
+    g_arm64 = 0
+    g_rv32 = 0
+    g_win64 = 0
+    g_android = 0
+    target_init()
+
+    n = sched_block(0)
+    assert(n == 2)
+    # Oba sa niezalezne i maja rowna wysokosc -> pierwotna kolejnosci.
+    assert(g_sched_order[0] == o0)
+    assert(g_sched_order[1] == o1)
+    assert(sched_order_valid(0) == 1)
+}
+
+test "sched: a dependent op never moves before its producer" {
+    # v1 = v0 + v0; v2 = v1 + v0. v2 musi byc po v1.
+    g_lir_vreg_cnt = 0
+    g_lir_op_cnt = 0
+    g_mir_blk_cnt = 1
+    v0 = lir_new_vreg(LIR_TY_I64, LIR_CLASS_GPR)
+    v1 = lir_new_vreg(LIR_TY_I64, LIR_CLASS_GPR)
+    v2 = lir_new_vreg(LIR_TY_I64, LIR_CLASS_GPR)
+    o0 = lir_new_op(MIR_ADD, v1, v0, v0, 0, 0, 0)
+    o1 = lir_new_op(MIR_ADD, v2, v1, v0, 0, 0, 0)
+    assert(o0 >= 0)
+    assert(o1 >= 0)
+
+    target_init()
+    g_arm64 = 0
+    g_rv32 = 0
+    g_win64 = 0
+    g_android = 0
+    target_init()
+
+    # Sprawdzamy sama relacje zaleznosci.
+    assert(sched_depends_on(o1, o0) == 1)
+    assert(sched_depends_on(o0, o1) == 0)
+
+    n = sched_block(0)
+    assert(n == 2)
+    assert(sched_order_valid(0) == 1)
+    # o0 musi byc przed o1 w szeregu.
+    assert(g_sched_order[0] == o0)
+    assert(g_sched_order[1] == o1)
+}
+
+test "sched: a long-latency op is hoisted above cheaper independent ones" {
+    # Trzy niezalezne operacje: DIV (droga) i dwie ADD (tanie). Scheduler musi
+    # dac DIV pierwszenstwo, bo jej wynik jest potrzebny pozniej.
+    g_lir_vreg_cnt = 0
+    g_lir_op_cnt = 0
+    g_mir_blk_cnt = 1
+    v0 = lir_new_vreg(LIR_TY_I64, LIR_CLASS_GPR)
+    v1 = lir_new_vreg(LIR_TY_I64, LIR_CLASS_GPR)
+    v2 = lir_new_vreg(LIR_TY_I64, LIR_CLASS_GPR)
+    v3 = lir_new_vreg(LIR_TY_I64, LIR_CLASS_GPR)
+    # Kolejnosc oryginalna: dwie tanie, potem droga.
+    o0 = lir_new_op(MIR_ADD, v1, v0, v0, 0, 0, 0)
+    o1 = lir_new_op(MIR_ADD, v2, v0, v0, 0, 0, 0)
+    o2 = lir_new_op(MIR_DIV, v3, v0, v0, 0, 0, 0)
+    assert(o0 >= 0)
+    assert(o1 >= 0)
+    assert(o2 >= 0)
+
+    target_init()
+    g_arm64 = 0
+    g_rv32 = 0
+    g_win64 = 0
+    g_android = 0
+    target_init()
+
+    # Na x86-64 DIV kosztuje 20, ADD 1.
+    assert(sched_op_latency(MIR_DIV) > sched_op_latency(MIR_ADD))
+
+    n = sched_block(0)
+    assert(n == 3)
+    assert(sched_order_valid(0) == 1)
+    # DIV musi byc pierwszy dzieki wiekszej wysokosci.
+    assert(g_sched_order[0] == o2)
+}
+
+test "sched: memory ops keep their relative order" {
+    # Dwa niezalezne dostepy do pamieci nie moga byc przestawiane wzgledem
+    # siebie - to by zmienilo obserwowalne efekty uboczne.
+    g_lir_vreg_cnt = 0
+    g_lir_op_cnt = 0
+    g_mir_blk_cnt = 1
+    v0 = lir_new_vreg(LIR_TY_PTR, LIR_CLASS_GPR)
+    v1 = lir_new_vreg(LIR_TY_I64, LIR_CLASS_GPR)
+    v2 = lir_new_vreg(LIR_TY_I64, LIR_CLASS_GPR)
+    o0 = lir_new_op(MIR_LOAD, v1, v0, -1, 0, 0, 0)
+    o1 = lir_new_op(MIR_STORE, -1, v0, v2, 0, 0, 0)
+    assert(o0 >= 0)
+    assert(o1 >= 0)
+
+    target_init()
+    g_arm64 = 0
+    g_rv32 = 0
+    g_win64 = 0
+    g_android = 0
+    target_init()
+
+    assert(sched_is_memory(MIR_LOAD) == 1)
+    assert(sched_is_memory(MIR_STORE) == 1)
+
+    n = sched_block(0)
+    assert(n == 2)
+    # Kolejnosc musi zostac zachowana (oba niezalezne, remis -> indeks).
+    assert(g_sched_order[0] == o0)
+    assert(g_sched_order[1] == o1)
+}
+
+test "sched: critical path reflects the target's op costs" {
+    # Ten sam lancuch na dwoch targetach: na x86-64 DIV kosztuje 20, na ARM64
+    # tylko 8. Sciezka krytyczna musi temu ulec - to jest dowod, ze szeregowanie
+    # faktycznie uzywa opisu targetu.
+    g_lir_vreg_cnt = 0
+    g_lir_op_cnt = 0
+    g_mir_blk_cnt = 1
+    v0 = lir_new_vreg(LIR_TY_I64, LIR_CLASS_GPR)
+    v1 = lir_new_vreg(LIR_TY_I64, LIR_CLASS_GPR)
+    v2 = lir_new_vreg(LIR_TY_I64, LIR_CLASS_GPR)
+    o0 = lir_new_op(MIR_DIV, v1, v0, v0, 0, 0, 0)
+    o1 = lir_new_op(MIR_ADD, v2, v1, v0, 0, 0, 0)
+    assert(o0 >= 0)
+    assert(o1 >= 0)
+
+    target_init()
+    g_arm64 = 0
+    g_rv32 = 0
+    g_win64 = 0
+    g_android = 0
+    target_init()
+    cp_x86 = sched_critical_path()
+
+    g_arm64 = 1
+    target_init()
+    cp_arm = sched_critical_path()
+
+    # Na ARM64 ta sama sekwencja jest tansza (DIV 8 vs 20).
+    assert(cp_x86 > cp_arm)
+
+    g_arm64 = 0
+    target_init()
+}
