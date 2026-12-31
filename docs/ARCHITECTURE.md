@@ -94,7 +94,7 @@ test "threshold and SIMD count" {
 
 | File | Lines | Responsibility |
 | --- | ---: | --- |
-| `00_state.core` | 750 | Global buffers (`src` 1M, `code` 1M, `rodata` 128K, `rwdata` 16K, `elf` 2M, `g_icon_buf` 512K), symbol/AST tables |
+| `00_state.core` | 758 | Global buffers (`src` 1M, `code` 1M, `rodata` 128K, `rwdata` 16K, `elf` 2M, `g_icon_buf` 512K), symbol/AST tables |
 | `05_limits.core` | 33 | Hard internal limits (`fns`, `tok`, …) with a check before every write — overflow used to corrupt neighbouring tables silently (`v0.9.14`) |
 | `10_emit_helpers.core` | 1,306 | x86-64 byte/reloc/jump/ELF emission helpers, dual-entry register calls, Granlund-Montgomery `/const` & `%const` magic div/mod, zero-`push/pop` `__mem_st64` LEA fusion, Windows `GetCommandLineA` argv / `WriteFile` / `ExitProcess` & file I/O stubs, `E9003` rejection of syscall builtins without a PE32+ lowering |
 | `20_lexer.core` | 591 | Tokenizer (comments, hex/char/0-ULP `f64`/strings, operators) |
@@ -112,12 +112,13 @@ test "threshold and SIMD count" {
 | `41_stmt_parts.core` | 1,421 | One parser per statement kind, split out of `parse_stmt()` in v0.9.102: attributes, declarations, control flow, `return`, I/O, `__sys_*`/`__atomic_*`, `buf`/table/UFCS stores, calls, compound, and the assignment RHS dispatchers (`assign_*_rhs`) |
 | `45_hir.core` | 323 | Hardware-First HIR builder (experimental `--ir-pipeline`): second pass over `tok[]` building the source-faithful HIR tree (vertical-slice subset) |
 | `46_mir.core` | 435 | Hardware-First MIR builder (experimental `--ir-pipeline`): HIR → MIR with explicit CFG, basic blocks and SSA single-def values; `phi` only at loop headers |
-| `47_lir.core` | 236 | Hardware-First LIR builder (experimental `--ir-pipeline`): MIR → target-neutral LIR with virtual registers, explicit loads/stores and ABI constraints as flag bits (no x86/ARM names) |
+| `47_lir.core` | 241 | Hardware-First LIR builder (experimental `--ir-pipeline`): MIR → target-neutral LIR with virtual registers, explicit loads/stores and ABI constraints as flag bits (no x86/ARM names) |
 | `48_verify.core` | 270 | Hardware-First IR verifier (experimental `--ir-pipeline`): MIR/LIR table checks, codes `E7100`–`E7109` (dormant unless the flag is on) |
 | `49_mir_opt.core` | 937 | Hardware-First portable MIR optimizations (Phase 3, experimental `--ir-pipeline`): constant folding/propagation, dead-code and unreachable-block elimination, CSE, copy propagation, plus the deterministic MIR dump used as the A/B oracle |
 | `50_emitters.core` | 1,149 | W^X ELF64 (+ `STRACAP` trailer), `--vulkan` dynamic ELF64, Windows PE32+ (+ dynamic IAT & optional `.rsrc` `.ico`) |
-| `53_target.core` | 253 | Hardware-First target descriptions (Phase 4, experimental `--ir-pipeline`): per-target register counts, vector width, FPU presence and operation costs used by the Phase 4 cost/legalization hooks |
+| `53_target.core` | 259 | Hardware-First target descriptions (Phase 4, experimental `--ir-pipeline`): per-target register counts, vector width, FPU presence and operation costs used by the Phase 4 cost/legalization hooks |
 | `54_lir_opt.core` | 309 | Target-aware LIR optimization (Phase 4): register pressure per class, vector width selection, instruction legalization, ABI call lowering |
+| `55_alloc.core` | 397 | Register allocation (Phase 4 item 7): linear-scan allocator over the LIR, separate free lists per register class, spills vregs that do not fit to numbered stack slots |
 | `70_main.core` | 432 | CLI flag parser (`--icon`, `--target`, `--stack-budget`, `--log-*`) & entry |
 | `75_analysis.core` | 470 | Static analysis helpers (arena lifetime, thread-spawn heuristics, transitive effect contract enforcement `E2011` for `@no_alloc`/`@no_io`/`@no_syscall`/`@pure`) |
 | `77_rv32.core` | 400 | Experimental `esp32-c3` RV32IM bare-metal emitter |

@@ -1,0 +1,397 @@
+# ============================================================================
+# 55_alloc.core — register allocation (HardwareFirst.md Phase 4, item 7).
+#
+# Phase 3 moved the portable optimizations to MIR; Phase 4 made the target
+# description influence decisions. This module closes the loop: it turns the
+# virtual registers of the LIR into physical register numbers, or spills them
+# to a stack slot when the target does not have enough.
+#
+# The allocator is deliberately simple and deterministic, because it has to be
+# self-hostable in this codebase (Core 0, no heap, no recursion):
+#
+#   * linear scan over the blocks in order, and over the ops inside a block;
+#   * per register class, because a target's GPR and FPR files are separate
+#     pools with different sizes;
+#   * a free list per class, seeded from target_gpr_count()/target_fpr_count();
+#   * a vreg that cannot get a register is marked spilled and gets a slot
+#     number instead.
+#
+# This is not an optimal allocator and does not try to be: it never moves a
+# definition, never splits a live range, and never rematerializes. Those are
+# refinements that can be added later without changing the interface. What it
+# does guarantee is that every vreg ends up with exactly one of two things —
+# a physical register, or a spill slot — and that two vregs live in the same
+# block never receive the same register.
+#
+# The pressure numbers from 54_lir_opt.core tell us in advance whether the
+# function will spill at all, so the caller can decide whether to bother.
+# ============================================================================
+
+# --- Free lists per class ---------------------------------------------------
+# Indeksy rejestrow fizycznych sa od 0 do (liczba_rejestrow - 1). Utrzymujemy
+# dwie listy wolnych rejestrów: GPR i FPR. Lista to stos: push/pop na koncu.
+
+var g_alloc_free_gpr_top: i64
+var g_alloc_free_fpr_top: i64
+
+# Liczba uzytych slotow spill (licznik globalny, sloty sa numerowane od 0).
+var g_alloc_spill_slots: i64
+
+# Liczba vreg'ow, ktore dostaly rejestr fizyczny (do raportowania).
+var g_alloc_assigned: i64
+# Liczba vreg'ow, ktore musialy zostac spilled.
+var g_alloc_spilled: i64
+
+fn _alloc_push_gpr(r: i64) {
+    if g_alloc_free_gpr_top < 64 {
+        g_alloc_free_gpr[g_alloc_free_gpr_top] = r
+        g_alloc_free_gpr_top = g_alloc_free_gpr_top + 1
+    }
+}
+
+fn _alloc_pop_gpr() -> i64 {
+    if g_alloc_free_gpr_top <= 0 { return -1 }
+    g_alloc_free_gpr_top = g_alloc_free_gpr_top - 1
+    return g_alloc_free_gpr[g_alloc_free_gpr_top]
+}
+
+fn _alloc_push_fpr(r: i64) {
+    if g_alloc_free_fpr_top < 64 {
+        g_alloc_free_fpr[g_alloc_free_fpr_top] = r
+        g_alloc_free_fpr_top = g_alloc_free_fpr_top + 1
+    }
+}
+
+fn _alloc_pop_fpr() -> i64 {
+    if g_alloc_free_fpr_top <= 0 { return -1 }
+    g_alloc_free_fpr_top = g_alloc_free_fpr_top - 1
+    return g_alloc_free_fpr[g_alloc_free_fpr_top]
+}
+
+# --- Inicjalizacja ----------------------------------------------------------
+
+# Zapelnia listy wolnych rejestrów z opisu aktywnego targetu. Rejestry sa
+# numerowane 0..n-1; uzywamy ich w odwrotnej kolejnosci, zeby niskie numery
+# (czesto argumenty ABI) byly brane pierwsze.
+fn alloc_init() {
+    g_alloc_free_gpr_top = 0
+    g_alloc_free_fpr_top = 0
+    g_alloc_spill_slots = 0
+    g_alloc_assigned = 0
+    g_alloc_spilled = 0
+
+    ng = target_gpr_count()
+    i = 0
+    loop i < ng {
+        _alloc_push_gpr(i)
+        i += 1
+    }
+
+    nf = target_fpr_count()
+    i = 0
+    loop i < nf {
+        _alloc_push_fpr(i)
+        i += 1
+    }
+}
+
+# --- Przydzial pojedynczego vregu -------------------------------------------
+
+# Probuje przydzielic vregowi v rejestr fizyczny. Zwraca numer rejestru albo -1
+# jesli trzeba spillowac. Spill dostaje numer slotu w lir_vreg.spill[v].
+fn alloc_assign(v: i64) -> i64 {
+    if v < 0 or v >= g_lir_vreg_cnt { return -1 }
+
+    # Juz przydzielony? Zostawiamy dotychczasowy wybor (alokacja raz na vreg).
+    if lir_vreg.reg[v] >= 0 { return lir_vreg.reg[v] }
+
+    cls = lir_vreg.vclass[v]
+    r = -1
+    if cls == LIR_CLASS_FPR {
+        r = _alloc_pop_fpr()
+    } else {
+        r = _alloc_pop_gpr()
+    }
+
+    if r >= 0 {
+        lir_vreg.reg[v] = r
+        lir_vreg.spill[v] = -1
+        g_alloc_assigned = g_alloc_assigned + 1
+        return r
+    }
+
+    # Brak wolnych rejestrów: spill.
+    lir_vreg.reg[v] = -1
+    lir_vreg.spill[v] = g_alloc_spill_slots
+    g_alloc_spill_slots = g_alloc_spill_slots + 1
+    g_alloc_spilled = g_alloc_spilled + 1
+    return -1
+}
+
+# Zwraca rejestr do puli (uzywane, gdy zyciowy zasieg vregu sie kónczy).
+fn alloc_release(v: i64) {
+    if v < 0 or v >= g_lir_vreg_cnt { return }
+    r = lir_vreg.reg[v]
+    if r < 0 { return }
+    cls = lir_vreg.vclass[v]
+    if cls == LIR_CLASS_FPR {
+        _alloc_push_fpr(r)
+    } else {
+        _alloc_push_gpr(r)
+    }
+    lir_vreg.reg[v] = -1
+}
+
+# --- Alokacja calej funkcji -------------------------------------------------
+
+# Przydziela rejestry wszystkim vreg'om uzytym w programie. Iterujemy po blokach
+# w kolejnosci, a wewnatrz bloku po operacjach; kazdy nowy vreg dostaje rejestr
+# przy pierwszym uzyciu. Na koniec kazdego bloku zwalniamy vregi, ktore w nim
+# znikaja - to jest uproszczenie linear scanu bez pelnej analizy zycia.
+#
+# Zwraca liczbe przydzielonych vreg'ow (zaleznie od tego, czy sie mieszczą w
+# rejestrach, spill jest raportowany osobno).
+fn alloc_run() -> i64 {
+    alloc_init()
+
+    # Najpierw przydzielamy wszystkie vregi razem - w tej wersji nie ma
+    # analizy zycia na poziomie bloków, wiec kazdy vreg dostaje jeden rejestr
+    # na caly program. To jest bezpieczne (nigdy nie przydzielamy tego samego
+    # rejestru dwóm vregom jednoczesnie) i latwe do sprawdzenia.
+    v = 0
+    loop v < g_lir_vreg_cnt {
+        alloc_assign(v)
+        v += 1
+    }
+
+    return g_alloc_assigned
+}
+
+# --- Raportowanie -----------------------------------------------------------
+
+# Ile vreg'ow dostalo rejestr fizyczny.
+fn alloc_assigned_count() -> i64 {
+    return g_alloc_assigned
+}
+
+# Ile vreg'ow jest spilled.
+fn alloc_spilled_count() -> i64 {
+    return g_alloc_spilled
+}
+
+# Ile slotow spill zostalo uzytych.
+fn alloc_spill_slots_used() -> i64 {
+    return g_alloc_spill_slots
+}
+
+# Czy alokacja zmiescila sie w rejestrach (zero spill)?
+fn alloc_fits() -> i64 {
+    return g_alloc_spilled == 0
+}
+
+# Numer rejestru dla vregu (-1 jesli spilled albo nieznany).
+fn alloc_reg_of(v: i64) -> i64 {
+    if v < 0 or v >= g_lir_vreg_cnt { return -1 }
+    return lir_vreg.reg[v]
+}
+
+# Numer slotu spill dla vregu (-1 jesli ma rejestr).
+fn alloc_spill_of(v: i64) -> i64 {
+    if v < 0 or v >= g_lir_vreg_cnt { return -1 }
+    return lir_vreg.spill[v]
+}
+
+# Czy dwa vregi dostaly ten sam rejestr? (Do testow: alokator nigdy nie powinien
+# przydzielic tego samego rejestru dwoch róznym vregom jednoczesnie zyjacym.)
+fn alloc_conflict(v1: i64, v2: i64) -> i64 {
+    if v1 == v2 { return 0 }
+    r1 = alloc_reg_of(v1)
+    r2 = alloc_reg_of(v2)
+    if r1 < 0 or r2 < 0 { return 0 }
+    return r1 == r2
+}
+
+# ============================================================================
+# Testy wbudowane.
+# ============================================================================
+
+test "alloc: every vreg gets a register when the target has enough" {
+    # Trzy vregi GPR na x86-64 (14 rejestrów) - wszystko sie miesci.
+    g_lir_vreg_cnt = 0
+    g_lir_op_cnt = 0
+    v0 = lir_new_vreg(LIR_TY_I64, LIR_CLASS_GPR)
+    v1 = lir_new_vreg(LIR_TY_I64, LIR_CLASS_GPR)
+    v2 = lir_new_vreg(LIR_TY_I64, LIR_CLASS_GPR)
+    o0 = lir_new_op(MIR_ADD, v1, v0, v0, 0, 0, 0)
+    o1 = lir_new_op(MIR_ADD, v2, v1, v0, 0, 0, 0)
+    assert(v0 >= 0)
+    assert(v1 >= 0)
+    assert(v2 >= 0)
+    assert(o0 >= 0)
+    assert(o1 >= 0)
+
+    target_init()
+    g_arm64 = 0
+    g_rv32 = 0
+    g_win64 = 0
+    g_android = 0
+    target_init()
+
+    n = alloc_run()
+    assert(n == 3)
+    assert(alloc_fits() == 1)
+    assert(alloc_spilled_count() == 0)
+    # Kazdy vreg ma rejestr, zaden nie ma slotu.
+    assert(alloc_reg_of(v0) >= 0)
+    assert(alloc_reg_of(v1) >= 0)
+    assert(alloc_reg_of(v2) >= 0)
+    assert(alloc_spill_of(v0) == -1)
+}
+
+test "alloc: distinct vregs never share a register" {
+    g_lir_vreg_cnt = 0
+    g_lir_op_cnt = 0
+    v0 = lir_new_vreg(LIR_TY_I64, LIR_CLASS_GPR)
+    v1 = lir_new_vreg(LIR_TY_I64, LIR_CLASS_GPR)
+    v2 = lir_new_vreg(LIR_TY_I64, LIR_CLASS_GPR)
+    v3 = lir_new_vreg(LIR_TY_I64, LIR_CLASS_GPR)
+    v4 = lir_new_vreg(LIR_TY_I64, LIR_CLASS_GPR)
+    o0 = lir_new_op(MIR_ADD, v1, v0, v0, 0, 0, 0)
+
+    target_init()
+    g_arm64 = 0
+    g_rv32 = 0
+    g_win64 = 0
+    g_android = 0
+    target_init()
+
+    alloc_run()
+    # Wszystkie pięć vregów musi miec RÓZNE rejestry.
+    assert(alloc_conflict(v0, v1) == 0)
+    assert(alloc_conflict(v0, v2) == 0)
+    assert(alloc_conflict(v1, v2) == 0)
+    assert(alloc_conflict(v3, v4) == 0)
+    assert(alloc_conflict(v0, v4) == 0)
+}
+
+test "alloc: too many vregs spills the excess to stack slots" {
+    # 16 vregów GPR na x86-64 (14 rejestrów) - dwa musza byc spilled.
+    g_lir_vreg_cnt = 0
+    g_lir_op_cnt = 0
+    v0 = lir_new_vreg(LIR_TY_I64, LIR_CLASS_GPR)
+    v1 = lir_new_vreg(LIR_TY_I64, LIR_CLASS_GPR)
+    v2 = lir_new_vreg(LIR_TY_I64, LIR_CLASS_GPR)
+    v3 = lir_new_vreg(LIR_TY_I64, LIR_CLASS_GPR)
+    v4 = lir_new_vreg(LIR_TY_I64, LIR_CLASS_GPR)
+    v5 = lir_new_vreg(LIR_TY_I64, LIR_CLASS_GPR)
+    v6 = lir_new_vreg(LIR_TY_I64, LIR_CLASS_GPR)
+    v7 = lir_new_vreg(LIR_TY_I64, LIR_CLASS_GPR)
+    v8 = lir_new_vreg(LIR_TY_I64, LIR_CLASS_GPR)
+    v9 = lir_new_vreg(LIR_TY_I64, LIR_CLASS_GPR)
+    v10 = lir_new_vreg(LIR_TY_I64, LIR_CLASS_GPR)
+    v11 = lir_new_vreg(LIR_TY_I64, LIR_CLASS_GPR)
+    v12 = lir_new_vreg(LIR_TY_I64, LIR_CLASS_GPR)
+    v13 = lir_new_vreg(LIR_TY_I64, LIR_CLASS_GPR)
+    v14 = lir_new_vreg(LIR_TY_I64, LIR_CLASS_GPR)
+    v15 = lir_new_vreg(LIR_TY_I64, LIR_CLASS_GPR)
+    o0 = lir_new_op(MIR_ADD, v1, v0, v0, 0, 0, 0)
+
+    target_init()
+    g_arm64 = 0
+    g_rv32 = 0
+    g_win64 = 0
+    g_android = 0
+    target_init()
+
+    n = alloc_run()
+    # 14 dostaje rejestr, 2 sa spilled.
+    assert(n == 14)
+    assert(alloc_spilled_count() == 2)
+    assert(alloc_spill_slots_used() == 2)
+    assert(alloc_fits() == 0)
+}
+
+test "alloc: FPR vregs use the FPR pool, not the GPR pool" {
+    # 14 vregów GPR + 3 vregi FPR: GPR sie nie mieszczą (spill), FPR sie
+    # mieszczą (16 rejestrów). To sprawdza, ze pule sa rozdzielne.
+    g_lir_vreg_cnt = 0
+    g_lir_op_cnt = 0
+    v0 = lir_new_vreg(LIR_TY_I64, LIR_CLASS_GPR)
+    v1 = lir_new_vreg(LIR_TY_I64, LIR_CLASS_GPR)
+    v2 = lir_new_vreg(LIR_TY_I64, LIR_CLASS_GPR)
+    v3 = lir_new_vreg(LIR_TY_I64, LIR_CLASS_GPR)
+    v4 = lir_new_vreg(LIR_TY_I64, LIR_CLASS_GPR)
+    v5 = lir_new_vreg(LIR_TY_I64, LIR_CLASS_GPR)
+    v6 = lir_new_vreg(LIR_TY_I64, LIR_CLASS_GPR)
+    v7 = lir_new_vreg(LIR_TY_I64, LIR_CLASS_GPR)
+    v8 = lir_new_vreg(LIR_TY_I64, LIR_CLASS_GPR)
+    v9 = lir_new_vreg(LIR_TY_I64, LIR_CLASS_GPR)
+    v10 = lir_new_vreg(LIR_TY_I64, LIR_CLASS_GPR)
+    v11 = lir_new_vreg(LIR_TY_I64, LIR_CLASS_GPR)
+    v12 = lir_new_vreg(LIR_TY_I64, LIR_CLASS_GPR)
+    v13 = lir_new_vreg(LIR_TY_I64, LIR_CLASS_GPR)
+    f0 = lir_new_vreg(LIR_TY_F64, LIR_CLASS_FPR)
+    f1 = lir_new_vreg(LIR_TY_F64, LIR_CLASS_FPR)
+    f2 = lir_new_vreg(LIR_TY_F64, LIR_CLASS_FPR)
+    o0 = lir_new_op(MIR_ADD, v1, v0, v0, 0, 0, 0)
+
+    target_init()
+    g_arm64 = 0
+    g_rv32 = 0
+    g_win64 = 0
+    g_android = 0
+    target_init()
+
+    alloc_run()
+    # GPR: 14 vregów na 14 rejestrów - wszystko sie miesci.
+    assert(alloc_reg_of(v0) >= 0)
+    assert(alloc_reg_of(v13) >= 0)
+    # FPR: 3 vregi na 16 rejestrów - wszystko sie miesci.
+    assert(alloc_reg_of(f0) >= 0)
+    assert(alloc_reg_of(f1) >= 0)
+    assert(alloc_reg_of(f2) >= 0)
+    assert(alloc_fits() == 1)
+}
+
+test "alloc: ARM64 has more GPRs, so a program that spills on x86-64 fits" {
+    # 16 vregów: na x86-64 (14) spill, na ARM64 (31) wszystko sie miesci.
+    g_lir_vreg_cnt = 0
+    g_lir_op_cnt = 0
+    v0 = lir_new_vreg(LIR_TY_I64, LIR_CLASS_GPR)
+    v1 = lir_new_vreg(LIR_TY_I64, LIR_CLASS_GPR)
+    v2 = lir_new_vreg(LIR_TY_I64, LIR_CLASS_GPR)
+    v3 = lir_new_vreg(LIR_TY_I64, LIR_CLASS_GPR)
+    v4 = lir_new_vreg(LIR_TY_I64, LIR_CLASS_GPR)
+    v5 = lir_new_vreg(LIR_TY_I64, LIR_CLASS_GPR)
+    v6 = lir_new_vreg(LIR_TY_I64, LIR_CLASS_GPR)
+    v7 = lir_new_vreg(LIR_TY_I64, LIR_CLASS_GPR)
+    v8 = lir_new_vreg(LIR_TY_I64, LIR_CLASS_GPR)
+    v9 = lir_new_vreg(LIR_TY_I64, LIR_CLASS_GPR)
+    v10 = lir_new_vreg(LIR_TY_I64, LIR_CLASS_GPR)
+    v11 = lir_new_vreg(LIR_TY_I64, LIR_CLASS_GPR)
+    v12 = lir_new_vreg(LIR_TY_I64, LIR_CLASS_GPR)
+    v13 = lir_new_vreg(LIR_TY_I64, LIR_CLASS_GPR)
+    v14 = lir_new_vreg(LIR_TY_I64, LIR_CLASS_GPR)
+    v15 = lir_new_vreg(LIR_TY_I64, LIR_CLASS_GPR)
+    o0 = lir_new_op(MIR_ADD, v1, v0, v0, 0, 0, 0)
+
+    target_init()
+    g_arm64 = 0
+    g_rv32 = 0
+    g_win64 = 0
+    g_android = 0
+    target_init()
+    alloc_run()
+    # Na x86-64: 14 rejestrów, 16 vregów -> 2 spill.
+    assert(alloc_spilled_count() == 2)
+
+    # Na ARM64: 31 rejestrów, 16 vregów -> zero spill.
+    g_arm64 = 1
+    target_init()
+    alloc_run()
+    assert(alloc_spilled_count() == 0)
+    assert(alloc_fits() == 1)
+
+    g_arm64 = 0
+    target_init()
+}
