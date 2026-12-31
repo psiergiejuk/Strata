@@ -4231,7 +4231,7 @@ FNEOF
 $CLEAN_ENV "$STRATAC" "$TMP/fnp_shake.core" "$TMP/fnp_shake"
 [ "$("$TMP/fnp_shake")" = "42" ]
 
-echo "[52/50] Hardware-First IR verifier self-test (malformed-IR codes E7100-E7109)"
+echo "[53/50] Hardware-First IR verifier self-test (malformed-IR codes E7100-E7109)"
 # The MIR/LIR verifier (compiler/src/48_verify.core) has its own `test "..."` blocks. They are
 # emitted ONLY with `--test` (production compiles them to zero bytes), so the production binary
 # is unaffected. This group compiles the compiler source itself with --test, runs the resulting
@@ -4286,6 +4286,17 @@ printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS mir_iv_count: recognises an induct
 printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS mir_tco_count: recognises a tail call (call whose result is only returned)"
 printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS mir_tco_count: a call whose result is used twice is NOT a tail call"
 printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS mir_loop_vectorizable: pure loop body is vectorizable, STORE makes it illegal"
+# Target-aware LIR optimization (54_lir_opt.core): register pressure, vector width,
+# legalization, ABI call lowering (Phase 4 items 3-6).
+printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS lir_pressure: two vregs in one block give pressure 2"
+printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS lir_pressure: float vregs are counted in the FPR class, not GPR"
+printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS lir_lanes: x86-64 (128-bit) holds two i64 lanes"
+printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS lir_lanes: esp32-c3 has no vector unit, so zero lanes"
+printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS lir_legal: float ops are illegal on a target without FPU"
+printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS lir_legal: illegal_count reports the ops needing expansion"
+printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS lir_abi: x86-64 SysV passes 6 args in registers"
+printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS lir_abi: windows x64 passes only 4 args in registers"
+printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS lir_abi: arm64 passes 8 args in registers"
 # Target descriptions (53_target.core): the Phase 4 foundation (costs, register counts).
 printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS target_init: all five targets have sane register counts"
 printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS target_active: RV32 wins over arm64 when both flags set"
@@ -4296,6 +4307,6 @@ printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS target_has_fpu: esp32-c3 reports n
 printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS target_vec_bits: esp32-c3 has no vector unit, arm64 has 128-bit"
 printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS target_gpr_count: arm64 exposes more GPRs than x86-64"
 # No test block may fail silently: every emitted test line is a PASS.
-[ "$(printf '%s\n' "$SELFTEST_OUT" | grep -c '^PASS ')" -eq 52 ]
+[ "$(printf '%s\n' "$SELFTEST_OUT" | grep -c '^PASS ')" -eq 61 ]
 
 echo "PASS: all 50 zero-Python native test groups succeeded!"

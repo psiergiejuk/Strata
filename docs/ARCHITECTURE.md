@@ -117,6 +117,7 @@ test "threshold and SIMD count" {
 | `49_mir_opt.core` | 937 | Hardware-First portable MIR optimizations (Phase 3, experimental `--ir-pipeline`): constant folding/propagation, dead-code and unreachable-block elimination, CSE, copy propagation, plus the deterministic MIR dump used as the A/B oracle |
 | `50_emitters.core` | 1,149 | W^X ELF64 (+ `STRACAP` trailer), `--vulkan` dynamic ELF64, Windows PE32+ (+ dynamic IAT & optional `.rsrc` `.ico`) |
 | `53_target.core` | 253 | Hardware-First target descriptions (Phase 4, experimental `--ir-pipeline`): per-target register counts, vector width, FPU presence and operation costs used by the Phase 4 cost/legalization hooks |
+| `54_lir_opt.core` | 309 | Target-aware LIR optimization (Phase 4): register pressure per class, vector width selection, instruction legalization, ABI call lowering |
 | `70_main.core` | 432 | CLI flag parser (`--icon`, `--target`, `--stack-budget`, `--log-*`) & entry |
 | `75_analysis.core` | 470 | Static analysis helpers (arena lifetime, thread-spawn heuristics, transitive effect contract enforcement `E2011` for `@no_alloc`/`@no_io`/`@no_syscall`/`@pure`) |
 | `77_rv32.core` | 400 | Experimental `esp32-c3` RV32IM bare-metal emitter |

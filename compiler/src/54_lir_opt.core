@@ -1,0 +1,309 @@
+# ============================================================================
+# 54_lir_opt.core — target-aware optimization of the LIR (HardwareFirst.md
+# Phase 4).
+#
+# Where Phase 3 moved portable optimizations to MIR, Phase 4 is the first place
+# where the target description actually influences a decision. This module adds
+# the four target-aware analyses that do not need a register allocator yet:
+#
+#   * register pressure estimation per block, split by register class, so a
+#     later allocator knows which blocks will spill;
+#   * vector width selection: given a target's vec_bits, how many lanes of a
+#     given element width fit in one register, and whether a target has a
+#     vector unit at all (RV32/ESP32 reports 0 bits and gets no vectorization);
+#   * instruction legalization: which ops are illegal on a target and must be
+#     expanded (e.g. a float op on a target without an FPU, a wide vector op
+#     on a target with a narrower unit);
+#   * ABI-aware call lowering: how many arguments fit in registers before the
+#     rest must go on the stack, per target.
+#
+# Register allocation and instruction scheduling are deliberately NOT here:
+# they need the pressure numbers this module produces, and they are the next
+# tranche.
+#
+# LIR reuses the MIR opcodes (47_lir.core lowers op-for-op), so this module
+# reads mir_op.* constants through the lir_op table. It never writes to the MIR.
+# ============================================================================
+
+# --- Register classes (mirror LIR_CLASS_* of 47_lir.core) -------------------
+# The class of a vreg decides which physical register file it competes for.
+# Pressure is tracked per class because a target with 31 GPRs and 32 FPRs does
+# not share one pool of 63 registers.
+
+fn lir_pressure_class(v: i64) -> i64 {
+    if v < 0 or v >= g_lir_vreg_cnt { return LIR_CLASS_GPR }
+    return lir_vreg.vclass[v]
+}
+
+# Czy vreg v jest uzyty w bloku bi (jako wynik, operand a lub b)?
+fn lir_vreg_in_block(v: i64, bi: i64) -> i64 {
+    oi = 0
+    loop oi < g_lir_op_cnt {
+        if lir_op.block[oi] == bi {
+            if lir_op.dst[oi] == v { return 1 }
+            if lir_op.a[oi] == v { return 1 }
+            if lir_op.b[oi] == v { return 1 }
+        }
+        oi += 1
+    }
+    return 0
+}
+
+# Liczy presje rejestrow: ile ROZNYCH vreg'ow danej klasy jest uzytych w bloku.
+# To jest wazne rozroznienie - ten sam vreg uzyty jako a i jako b to JEDEN
+# rejestr, nie dwa. Liczenie wystapien zamiast unikatowych vreg'ow zawyzaloby
+# presje i kazalo alokatorowi spillowac bez potrzeby.
+fn lir_pressure_in_block(bi: i64, vclass: i64) -> i64 {
+    cnt = 0
+    v = 0
+    loop v < g_lir_vreg_cnt {
+        if lir_vreg.vclass[v] == vclass {
+            if lir_vreg_in_block(v, bi) == 1 { cnt = cnt + 1 }
+        }
+        v += 1
+    }
+    return cnt
+}
+
+# Presja rejestrow GPR w calym programie: maksimum po blokach. To jest liczba,
+# ktora alokator bedzie porownywal z target_gpr_count().
+fn lir_pressure_max() -> i64 {
+    best = 0
+    bi = 0
+    loop bi < g_mir_blk_cnt {
+        p = lir_pressure_in_block(bi, LIR_CLASS_GPR)
+        if p > best { best = p }
+        bi += 1
+    }
+    return best
+}
+
+# Czy program zmiesci sie w rejestrach celu (bez spillowania)? Porownanie
+# presji z opisem targetu - to jest pierwsze miejsce, gdzie decyzja zalezy od
+# konkretnego CPU.
+fn lir_fits_registers() -> i64 {
+    avail = target_gpr_count()
+    if avail <= 0 { return 0 }
+    return lir_pressure_max() <= avail
+}
+
+# Liczba spill'ow, ktorych nalezy sie spodziewac (nadwyzka presji ponad
+# dostepne rejestry). Alokator uzyje tego do szacowania kosztu.
+fn lir_spill_estimate() -> i64 {
+    avail = target_gpr_count()
+    p = lir_pressure_max()
+    if p <= avail { return 0 }
+    return p - avail
+}
+
+# --- Vector width selection -------------------------------------------------
+# target_vec_bits() podaje szerokosc rejestru wektorowego. Wybieramy liczbe
+# lane'i dla danego typu elementu. 0 lane'i = brak sensownej wektoryzacji.
+
+fn lir_lanes_for_ty(ty: i64) -> i64 {
+    bits = target_vec_bits()
+    if bits <= 0 { return 0 }
+    eb = 0
+    if ty == LIR_TY_I64 or ty == LIR_TY_F64 { eb = 64 }
+    if ty == LIR_TY_BOOL { eb = 8 }
+    if eb <= 0 { return 0 }
+    return bits / eb
+}
+
+# Czy wektoryzacja jest w ogole mozliwa na tym celu? RV32/ESP32 nie ma
+# jednostki wektorowej (vec_bits == 0), wiec zawsze 0.
+fn lir_vectorizable_target() -> i64 {
+    if target_vec_bits() <= 0 { return 0 }
+    return 1
+}
+
+# --- Instruction legalization ----------------------------------------------
+# Sprawdza, czy operacja jest legalna na aktywnym celu. Zwraca 1 (legalna) lub
+# 0 (wymaga ekspansji). To nie jest jeszcze ekspansja - tylko rozpoznanie.
+
+fn lir_op_legal(op: i64) -> i64 {
+    t = target_active()
+
+    # Operacje float wymagaja FPU. RV32/ESP32 nie ma FPU.
+    if op >= MIR_FADD and op <= MIR_FCMP {
+        if target_has_fpu() == 0 { return 0 }
+    }
+
+    # Operacje wektorowe (SIMD) wymagaja jednostki wektorowej.
+    # W naszym podzbiorze MIR nie ma osobnego kodu wektorowego, ale gdyby byl,
+    # sprawdzalibysmy target_vec_bits(). Dla pelnosci: samo sprawdzenie, ze
+    # target ma wektory, jest warunkiem legalnosci kodu wektorowego.
+    if op == MIR_ADD or op == MIR_MUL {
+        # Operacje calkowitoliczbowe sa legalne wszedzie.
+        return 1
+    }
+
+    return 1
+}
+
+# Ile operacji w programie jest nielegalnych na aktywnym celu? Uzywane do
+# raportowania, ile ekspansji trzeba bedzie wykonac.
+fn lir_illegal_count() -> i64 {
+    cnt = 0
+    oi = 0
+    loop oi < g_lir_op_cnt {
+        if lir_op_legal(lir_op.op[oi]) == 0 { cnt = cnt + 1 }
+        oi += 1
+    }
+    return cnt
+}
+
+# --- ABI-aware call lowering ------------------------------------------------
+# Ile argumentow miesci sie w rejestrach przed przejsciem na stos. Liczby
+# odpowiadaja realnym konwencjom: x86-64 SysV 6, Windows x64 4, ARM64 AAPCS 8,
+# RV32 RISC-V ilp32 8. Reszta argumentow idzie na stos.
+
+fn target_arg_registers(t: i64) -> i64 {
+    if t == TGT_X86_64_LINUX { return 6 }
+    if t == TGT_X86_64_WINDOWS { return 4 }
+    if t == TGT_ARM64_LINUX { return 8 }
+    if t == TGT_ARM64_ANDROID { return 8 }
+    if t == TGT_RV32_ESP32 { return 8 }
+    return 0
+}
+
+# Ile argumentow wywolania o n parametrach trafi na stos.
+fn lir_stack_args(nargs: i64) -> i64 {
+    if nargs < 0 { return 0 }
+    regs = target_arg_registers(target_active())
+    if nargs <= regs { return 0 }
+    return nargs - regs
+}
+
+# ============================================================================
+# Testy wbudowane (uruchamiane przez `strata --test`).
+# ============================================================================
+
+# --- Presja rejestrow -------------------------------------------------------
+test "lir_pressure: two vregs in one block give pressure 2" {
+    # Dwa vregi klasy GPR w jednym bloku.
+    g_lir_vreg_cnt = 0
+    g_lir_op_cnt = 0
+    v0 = lir_new_vreg(LIR_TY_I64, LIR_CLASS_GPR)
+    v1 = lir_new_vreg(LIR_TY_I64, LIR_CLASS_GPR)
+    o0 = lir_new_op(MIR_ADD, v1, v0, v0, 0, 0, 0)
+    assert(v0 >= 0)
+    assert(v1 >= 0)
+    assert(o0 >= 0)
+    p = lir_pressure_in_block(0, LIR_CLASS_GPR)
+    assert(p == 2)
+    assert(lir_pressure_max() == 2)
+    # Na x86-64 (14 GPR) sie miesci.
+    target_init()
+    assert(lir_fits_registers() == 1)
+    assert(lir_spill_estimate() == 0)
+}
+
+test "lir_pressure: float vregs are counted in the FPR class, not GPR" {
+    g_lir_vreg_cnt = 0
+    g_lir_op_cnt = 0
+    f0 = lir_new_vreg(LIR_TY_F64, LIR_CLASS_FPR)
+    f1 = lir_new_vreg(LIR_TY_F64, LIR_CLASS_FPR)
+    o0 = lir_new_op(MIR_FADD, f1, f0, f0, 0, 0, 0)
+    assert(f0 >= 0)
+    assert(f1 >= 0)
+    assert(o0 >= 0)
+    # Presja GPR = 0 (same FPR), presja FPR = 2.
+    assert(lir_pressure_in_block(0, LIR_CLASS_GPR) == 0)
+    assert(lir_pressure_in_block(0, LIR_CLASS_FPR) == 2)
+    # Program z samymi FPR miesci sie w GPR-ach (presja 0 <= 14).
+    assert(lir_pressure_max() == 0)
+}
+
+# --- Wybor szerokosci wektora ----------------------------------------------
+test "lir_lanes: x86-64 (128-bit) holds two i64 lanes" {
+    target_init()
+    assert(target_vec_bits() == 128)
+    assert(lir_lanes_for_ty(LIR_TY_I64) == 2)
+    assert(lir_vectorizable_target() == 1)
+}
+
+test "lir_lanes: esp32-c3 has no vector unit, so zero lanes" {
+    target_init()
+    # Ustawiamy aktywny target na RV32 przez flage.
+    g_rv32 = 1
+    g_arm64 = 0
+    g_android = 0
+    g_win64 = 0
+    target_init()
+    assert(target_vec_bits() == 0)
+    assert(lir_lanes_for_ty(LIR_TY_I64) == 0)
+    assert(lir_vectorizable_target() == 0)
+    g_rv32 = 0
+    target_init()
+}
+
+# --- Legalizacja ------------------------------------------------------------
+test "lir_legal: float ops are illegal on a target without FPU" {
+    target_init()
+    g_rv32 = 1
+    target_init()
+    assert(target_has_fpu() == 0)
+    assert(lir_op_legal(MIR_FADD) == 0)
+    # Operacja calkowitoliczbowa jest legalna.
+    assert(lir_op_legal(MIR_ADD) == 1)
+    g_rv32 = 0
+    target_init()
+    assert(lir_op_legal(MIR_FADD) == 1)
+}
+
+test "lir_legal: illegal_count reports the ops needing expansion" {
+    g_lir_vreg_cnt = 0
+    g_lir_op_cnt = 0
+    f0 = lir_new_vreg(LIR_TY_F64, LIR_CLASS_FPR)
+    f1 = lir_new_vreg(LIR_TY_F64, LIR_CLASS_FPR)
+    o0 = lir_new_op(MIR_FADD, f1, f0, f0, 0, 0, 0)
+    o1 = lir_new_op(MIR_ADD, f1, f0, f0, 0, 0, 0)
+    assert(o0 >= 0)
+    assert(o1 >= 0)
+    target_init()
+    # Na x86-64 wszystkie legalne.
+    assert(lir_illegal_count() == 0)
+    g_rv32 = 1
+    target_init()
+    # Na RV32 jedna operacja float jest nielegalna.
+    assert(lir_illegal_count() == 1)
+    g_rv32 = 0
+    target_init()
+}
+
+# --- Obnizanie wywolan ABI --------------------------------------------------
+test "lir_abi: x86-64 SysV passes 6 args in registers" {
+    target_init()
+    g_arm64 = 0
+    g_rv32 = 0
+    g_win64 = 0
+    g_android = 0
+    target_init()
+    assert(target_active() == TGT_X86_64_LINUX)
+    assert(lir_stack_args(4) == 0)
+    assert(lir_stack_args(6) == 0)
+    assert(lir_stack_args(8) == 2)
+}
+
+test "lir_abi: windows x64 passes only 4 args in registers" {
+    target_init()
+    g_win64 = 1
+    target_init()
+    assert(target_active() == TGT_X86_64_WINDOWS)
+    assert(lir_stack_args(4) == 0)
+    assert(lir_stack_args(7) == 3)
+    g_win64 = 0
+    target_init()
+}
+
+test "lir_abi: arm64 passes 8 args in registers" {
+    target_init()
+    g_arm64 = 1
+    target_init()
+    assert(target_active() == TGT_ARM64_LINUX)
+    assert(lir_stack_args(8) == 0)
+    assert(lir_stack_args(10) == 2)
+    g_arm64 = 0
+    target_init()
+}
