@@ -63,6 +63,12 @@ test "tensor_gpu lifecycle, batched MLP chain, and DEVICE_LOCAL VRAM staging" {
         assert(tensor_gpu.should_use_gpu_matmul(256, 256, 256) == 0)
         assert(tensor_gpu.should_use_gpu_ewise(1000000) == 0)
         assert(tensor_gpu.try_gpu_matmul_into(0, 0, 0, 0) == 0)
+        # Elementwise auto-dispatch is the pair of the GEMM one: without a GPU
+        # both must decline (return 0), and the caller runs on CPU. Before
+        # `try_gpu_ewise_into` existed, `should_use_gpu_ewise` had no call site
+        # at all, so the threshold it reads was a constant nobody consulted.
+        assert(tensor_gpu.try_gpu_ewise_into(0, 0, 0, 0, 0.0) == 0)
+        assert(tensor_gpu.try_gpu_ewise_into(0, 0, 0, 4, 0.0) == 0)
         assert(tensor_gpu.last_dispatch_device() == 0 and tensor_gpu.gpu_dispatch_count() == 0)
         assert(tensor_gpu.device_hash() == 0 and tensor_gpu.autotune("") == -1)
         assert(tensor_gpu.autotune_from_cache() == 0 and tensor_gpu.autotune_time_us(0) == 0)
@@ -190,6 +196,30 @@ test "tensor_gpu lifecycle, batched MLP chain, and DEVICE_LOCAL VRAM staging" {
         assert(_close(h_auto, h_ref, 32 * 48, 1e-3) == 1)
         assert(tensor_gpu.set_gpu_threshold(0) == 0)
         print("PASS tensor_gpu smart CPU/GPU auto-dispatcher (dispatches={tensor_gpu.gpu_dispatch_count()})")
+
+        # 6b) Elementwise auto-dispatch: the pair of the GEMM path above.
+        # A 32x48 tensor is 1536 elements, below the default 65536 threshold, so
+        # it must decline; lowering the threshold to 1024 must make it dispatch,
+        # and the GPU result must match the CPU reference exactly.
+        e_a = tensor.from_f64_to_f32(tensor.rand_uniform_2d(32, 48, 55, 0.5))
+        e_b = tensor.from_f64_to_f32(tensor.rand_uniform_2d(32, 48, 66, 0.5))
+        e_out = tensor.empty_f32_2d(32, 48)
+        assert(tensor_gpu.should_use_gpu_ewise(1536) == 0)
+        assert(tensor_gpu.try_gpu_ewise_into(e_out, e_a, e_b, 0, 0.0) == 0)
+        assert(tensor_gpu.set_ewise_threshold(1024) == 0)
+        assert(tensor_gpu.should_use_gpu_ewise(1536) == 1)
+        e_used = tensor_gpu.try_gpu_ewise_into(e_out, e_a, e_b, 0, 0.0)
+        assert(e_used == 1 and tensor_gpu.last_dispatch_device() == 1)
+        e_ref = tensor.add_f32(e_a, e_b)
+        assert(_close(e_out, e_ref, 32 * 48, 1e-3) == 1)
+        # Unary op (relu, op=4) ignores b and must also match.
+        e_out2 = tensor.empty_f32_2d(32, 48)
+        e_used2 = tensor_gpu.try_gpu_ewise_into(e_out2, e_a, 0, 4, 0.0)
+        assert(e_used2 == 1)
+        e_ref2 = tensor.relu_f32(e_a)
+        assert(_close(e_out2, e_ref2, 32 * 48, 1e-3) == 1)
+        assert(tensor_gpu.set_ewise_threshold(0) == 0)
+        print("PASS tensor_gpu elementwise auto-dispatch (dispatches={tensor_gpu.gpu_dispatch_count()})")
 
         # 7) GPU-resident row-wise NN ops: add_bias, softmax, softmax_causal, layernorm (pure + affine)
         b_cpu = tensor.from_f64_to_f32(tensor.rand_uniform_2d(1, 48, 44, 0.25))

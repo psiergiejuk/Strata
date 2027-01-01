@@ -210,6 +210,14 @@ function file_limit(p) {
     # Fazy 5 (hierarchia wykonania GPU, obniżanie kerneli per-target) będą
     # dochodzić tutaj — limit podniesiony z wyprzedzeniem. Plik ma 906 linii.
     if (p == "compiler/src/60_tir.core") return 1100
+    # 1620 (było 1550, czyli limit domyślny): `std/tensor_gpu.core` dostał
+    # `try_gpu_ewise_into` — parę do `try_gpu_matmul_into`. Do tej pory
+    # `should_use_gpu_ewise` było napisane, przetestowane i nie wołane przez
+    # nic: próg istniał, ale nikt go nie czytał. Dodanie miejsca wywołania to
+    # ~60 linii. Plik ma 1591 linii; limit podniesiony z zapasem, bo kolejne
+    # operacje elementwise (softmax, layernorm) będą dochodzić do tej samej
+    # ścieżki auto-dispatchu, a nie do nowego modułu.
+    if (p == "std/tensor_gpu.core") return 1620
     return 1550
 }
 function fn_limit(name) {

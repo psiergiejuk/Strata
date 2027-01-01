@@ -1,7 +1,7 @@
 # Hardware-First Architecture for STRATA
 
-**Status:** Architecture proposal and audit baseline — **Phase 2 (staged IR) complete; Phase 3 (portable optimizations) complete; Phase 4 (target-aware) complete; Phase 5 (tensor) items 1-3,6 complete; Phase 6 (retire legacy) in progress**  
-**Date:** 2026-12-30 (updated 2027-01-01)  
+**Status:** Architecture proposal and audit baseline — **Phase 2 (staged IR) complete; Phase 3 (portable optimizations) complete; Phase 4 (target-aware) complete; Phase 5 (tensor) items 1-3,6 complete and the layer reachable from the pipeline; Phase 6 (retire legacy) in progress**  
+**Date:** 2026-12-30 (updated 2026-12-30)  
 **Scope:** Compiler architecture, optimization placement, CPU/GPU lowering, backend boundaries  
 **Intent:** Define a hardware-aware compilation model in which efficient machine code is produced by the structure of the compiler, not primarily recovered through late machine-code patches.
 
@@ -984,20 +984,46 @@ Claiming any of the three without execution would repeat the mistake this
 migration already made once, when a verifier that accepted empty tables looked
 like a passing test.
 
-**Open gap, stated plainly: `60_tir.core` is dead code.** Items 1-3 and 6 are
-implemented as functions with their own test blocks, but nothing outside
-`60_tir.core` calls them. `tir_dump` now exists (the spec requires it, `mir_dump`
-is the model), but the tensor-verifier error codes exist as constants inside
-`60_tir.core` and are never emitted through `diag_err`, and `docs/ERRORS.md`
-lists no row for them.
-This is the same shape as the scheduler bug fixed below: code that runs, has
-tests, and is never reached from the pipeline. It is recorded here rather than
-left implied by the word "implemented".
+**Closed: `60_tir.core` was dead code, and is now reachable.** Items 1-3 and 6
+were implemented as functions with their own test blocks, but nothing outside
+`60_tir.core` called them: `verify_tir` ran only from `--test` blocks, and
+`g_tir_cnt` was always 0 in a real compile because no code built a TIR graph
+from real source.
 
-**Measured, not assumed: `should_use_gpu_*` in `std.tensor_gpu` is also unreached.**
-`should_use_gpu_matmul(m,n,k)` and `should_use_gpu_ewise(n)` exist, are tested,
-and are called by nobody. That matters because they already encode the one fact
-this repository's benchmarks prove: on a software rasterizer (llvmpipe) the GPU
+The fix is `58_tir_bridge.core`: an HIR→TIR bridge that reads the same HIR nodes
+MIR reads (the tensor layer sits ABOVE MIR, not below it), plus a pipeline stage
+that calls it once per function. `--ir-pipeline` now verifies a non-empty tensor
+graph, `verify_tir` is called from `ir_pipeline_run` when `g_tir_cnt > 0`, and
+its numeric codes are mapped to `E7201`–`E7204` through `diag_err`, with rows in
+`docs/ERRORS.md`.
+
+Two bugs found on the way, both of which looked like working code and are worth
+recording because the shape repeats:
+
+- The bridge looped over every HIR index while `_tir_build_value` recursed into
+  children, so each subtree was built once per node it contained. `c = a + b`
+  produced 8 nodes instead of 3. Fixed with `_tir_is_child`, which skips a node
+  that is already an operand of another one.
+- `tir_build_from_hir` called `tir_clear()` at its start, and it is called once
+  per function. With two functions the second call erased the first one's graph:
+  9 nodes, verifier passing, all of them from the last function. The count was
+  right and the content was wrong.
+
+A third trap, unrelated to the bridge: `var X: i64 = 1` is unreliable in
+concatenated files. `TIR_OP_ADD` read as 0 instead of 1, so the bridge silently
+produced no operations at all. The TIR opcodes and dtypes are now `const`, and
+the bridge compares HIR node kinds against their numeric values with a comment
+saying why.
+
+**Partly closed: `should_use_gpu_*` in `std.tensor_gpu` had one reachable and one
+unreached.** `should_use_gpu_matmul(m,n,k)` is called by
+`try_gpu_matmul_into`, so the GEMM path was always live.
+`should_use_gpu_ewise(n)` existed, was tested, and was called by nobody - a
+threshold nobody reads is a constant, not a threshold. It now has its dispatch
+site, `try_gpu_ewise_into`, the elementwise pair of the GEMM one.
+
+That matters because these functions encode the one fact this repository's
+benchmarks prove: on a software rasterizer (llvmpipe) the GPU
 path is *slower*, so the decision cannot be "is a device present". Measured on
 the server that ran `vulkan_bench`:
 

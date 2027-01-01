@@ -758,6 +758,65 @@ fn try_gpu_matmul_into(out_cpu: i64, a_cpu: i64, b_cpu: i64, epilogue: i64) -> i
     return 1
 }
 
+/// Attempts pooled GPU elementwise op for CPU `TensorF32` handles.
+///
+/// This is the elementwise pair of `try_gpu_matmul_into`: same contract, same
+/// state updates, same "0 means run on CPU" return. It exists because
+/// `should_use_gpu_ewise` was written, tested and never called by anything -
+/// `should_use_gpu_matmul` had its dispatch site, the elementwise threshold did
+/// not. A threshold nobody reads is not a threshold, it is a constant.
+///
+/// `op`: 0=add, 1=sub, 2=mul, 3=div (binary) and 4=relu, 5=scale, 6=gelu
+/// (unary). `alpha` is used only by `op == 5`.
+///
+/// Returns 1 if executed on GPU (output written to `out_cpu`), or 0 if the
+/// caller should run on CPU.
+fn try_gpu_ewise_into(out_cpu: i64, a_cpu: i64, b_cpu: i64, op: i64, alpha: f64) -> i64 {
+    dp = _gtdp()
+    _z = __mem_st64(dp + 16, 0)
+    if out_cpu == 0 or a_cpu == 0 { return 0 }
+    # Unary ops ignore b_cpu, binary ops require it.
+    unary = 0
+    if op == 4 or op == 5 or op == 6 { unary = 1 }
+    if unary == 0 and b_cpu == 0 { return 0 }
+    n = __mem_ld64(a_cpu + _GT_T_NUMEL)
+    if __mem_ld64(out_cpu + _GT_T_NUMEL) < n { return 0 }
+    if unary == 0 {
+        if __mem_ld64(b_cpu + _GT_T_NUMEL) != n { return 0 }
+    }
+    if should_use_gpu_ewise(n) == 0 { return 0 }
+    ga = from_cpu(a_cpu)
+    if ga == 0 { return 0 }
+    gb = 0
+    if unary == 0 {
+        gb = from_cpu(b_cpu)
+        if gb == 0 { _z = release(ga); return 0 }
+    }
+    # Elementwise output has the same shape as the input; `empty` takes
+    # (rows, cols) and `_upload_tensor` flattens 1D to (1, n), so mirror that.
+    nd = __mem_ld64(a_cpu + _GT_T_NDIM)
+    r = __mem_ld64(a_cpu + _GT_T_S0)
+    c = 1
+    if nd >= 2 { c = __mem_ld64(a_cpu + _GT_T_S1) }
+    if r * c != n { r = 1; c = n }
+    gc = empty(r, c)
+    if gc == 0 { _z = release(gb); _z = release(ga); return 0 }
+    rc = 0
+    if unary == 1 {
+        rc = _ewise_un_into(op, gc, ga, alpha)
+    } else {
+        rc = _ewise_bin_into(op, gc, ga, gb)
+    }
+    if rc == 0 { rc = to_cpu_into(out_cpu, gc) }
+    _z = release(gc)
+    if gb != 0 { _z = release(gb) }
+    _z = release(ga)
+    if rc != 0 { return 0 }
+    _z = __mem_st64(dp + 16, 1)
+    _z = __mem_st64(dp + 24, __mem_ld64(dp + 24) + 1)
+    return 1
+}
+
 /// Returns last auto-dispatch target: 0 = CPU, 1 = GPU.
 fn last_dispatch_device() -> i64 { return __mem_ld64(_gtdp() + 16) }
 
