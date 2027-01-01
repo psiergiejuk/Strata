@@ -1029,12 +1029,27 @@ with a per-level workgroup size. `std.tensor_gpu` already bridges to Vulkan and
 CUDA, so the hierarchy has somewhere to sit, but verifying the launch geometry
 needs a GPU in CI and this repository has no GPU runner.
 
-Item 7 (benchmarking against PyTorch and vendor libraries) is a harness problem,
-not a compiler problem, and is addressed separately in
-`benchmarks/real/README.md`: the comparator already runs PyTorch and TensorFlow,
-but its results live only in the terminal unless they are imported into
-`benchmark_log.jsonl`, and nothing checks that the imported rows came from the
-same machine as the STRATA rows they are compared against.
+Item 7 (benchmarking against equivalent PyTorch paths and vendor libraries) is
+**closed as a harness**. `benchmarks/real/compare_external.py` runs STRATA
+against C/Rust/Go, PyTorch (eager and `CUDAGraph`), TensorFlow (eager and
+`tf.function`) and llama.cpp (`ggml`, CPU and CUDA), and asserts that every
+baseline produces the same checksum as STRATA before comparing timings. Three
+gaps were closed:
+
+- llama.cpp was measured and printed, then dropped — `emit_rb` was called for
+  `torch` and `tf` only, so the third baseline existed only on the terminal.
+- the host label was chosen per backend, so `cpu` and `vulkan` rows could get
+  `nvidia-gpu-host` while `cuda` rows kept the real label: one machine under two
+  names, and `--check` then compares each backend against nothing while
+  reporting success.
+- the comparator did not print which host label it assumed, so imported rows and
+  STRATA rows could disagree with no warning. It now prints `HOST_LABEL` and the
+  exact `--import` command.
+
+`benchmarks/real/README.md` documents the procedure, including how to build the
+llama.cpp tree the harness links against. What is not closed is the numbers
+themselves: they have to be produced on real hardware, and the README says so
+rather than implying the harness is the measurement.
 Claiming any of the three without execution would repeat the mistake this
 migration already made once, when a verifier that accepted empty tables looked
 like a passing test.
