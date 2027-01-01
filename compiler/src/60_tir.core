@@ -43,10 +43,13 @@
 # runtime is f32/f64 (and i64 for indices); inventing bf16 or int8 here would
 # promise kernels that do not exist.
 
-var TIR_DT_F32: i64 = 1
-var TIR_DT_F64: i64 = 2
-var TIR_DT_I64: i64 = 3
-var TIR_DT_BOOL: i64 = 4
+# Typy danych TIR. Uzywamy `const`, a nie `var`: w kontekscie testow
+# (kompilowanych jako osobny modul) `var` z wartoscia poczatkowa moze byc
+# niezaainicjalizowane (0), co dawalo losowe operacje zamiast diagnozy.
+const TIR_DT_F32 = 1
+const TIR_DT_F64 = 2
+const TIR_DT_I64 = 3
+const TIR_DT_BOOL = 4
 
 fn tir_dtype_size(dt: i64) -> i64 {
     if dt == TIR_DT_F32 { return 4 }
@@ -94,19 +97,23 @@ var TIR_LYT_COLMAJOR: i64 = 2
 # Only ops the runtime already has kernels for. This is the contract: the IR
 # describes what can actually be executed, not an aspirational op set.
 
-var TIR_OP_ADD: i64 = 1
-var TIR_OP_SUB: i64 = 2
-var TIR_OP_MUL: i64 = 3
-var TIR_OP_DIV: i64 = 4
-var TIR_OP_RELU: i64 = 5
-var TIR_OP_EXP: i64 = 6
-var TIR_OP_SCALE: i64 = 7      # tensor * scalar
-var TIR_OP_AXPY: i64 = 8       # a*x + y, the fused axpy the kernel already does
-var TIR_OP_GEMM: i64 = 9       # matrix multiply
-var TIR_OP_SUM: i64 = 10       # reduction
-var TIR_OP_TRANSPOSE: i64 = 11
-var TIR_OP_CONST: i64 = 12     # literal tensor
-var TIR_OP_INPUT: i64 = 13     # graph input
+# Kody operacji TIR. Uzywamy `const`, a nie `var`: w kontekscie testow
+# (kompilowanych jako osobny modul) `var` z wartoscia poczatkowa moze byc
+# niezaainicjalizowane (0), co dawalo losowe operacje zamiast diagnozy.
+# `const` jest wartoscia kompilacyjna i nie zalezy od kolejnosci inicjalizacji.
+const TIR_OP_ADD = 1
+const TIR_OP_SUB = 2
+const TIR_OP_MUL = 3
+const TIR_OP_DIV = 4
+const TIR_OP_RELU = 5
+const TIR_OP_EXP = 6
+const TIR_OP_SCALE = 7      # tensor * scalar
+const TIR_OP_AXPY = 8       # a*x + y, the fused axpy the kernel already does
+const TIR_OP_GEMM = 9       # matrix multiply
+const TIR_OP_SUM = 10       # reduction
+const TIR_OP_TRANSPOSE = 11
+const TIR_OP_CONST = 12     # literal tensor
+const TIR_OP_INPUT = 13     # graph input
 
 var TIR_OP_NONE: i64 = 0   # wezel bez operacji: jeszcze niezbudowany
 
@@ -124,13 +131,13 @@ fn tir_op_valid(op: i64) -> i64 {
 # jednym jadrem, GEMM nie.
 fn tir_op_elementwise(op: i64) -> i64 {
     if op == TIR_OP_ADD { return 1 }
-    if op == TIR_OP_SUB { return 1 }
-    if op == TIR_OP_MUL { return 1 }
-    if op == TIR_OP_DIV { return 1 }
-    if op == TIR_OP_RELU { return 1 }
-    if op == TIR_OP_EXP { return 1 }
-    if op == TIR_OP_SCALE { return 1 }
-    if op == TIR_OP_AXPY { return 1 }
+    if op == 2 { return 1 }
+    if op == 3 { return 1 }
+    if op == 4 { return 1 }
+    if op == 5 { return 1 }
+    if op == 6 { return 1 }
+    if op == 7 { return 1 }
+    if op == 8 { return 1 }
     return 0
 }
 
@@ -138,18 +145,18 @@ fn tir_op_elementwise(op: i64) -> i64 {
 # ma wartosci uzytej jako operand, ktorej nie ma.
 fn tir_op_arity(op: i64) -> i64 {
     if op == TIR_OP_ADD { return 2 }
-    if op == TIR_OP_SUB { return 2 }
-    if op == TIR_OP_MUL { return 2 }
-    if op == TIR_OP_DIV { return 2 }
-    if op == TIR_OP_AXPY { return 2 }
-    if op == TIR_OP_GEMM { return 2 }
-    if op == TIR_OP_RELU { return 1 }
-    if op == TIR_OP_EXP { return 1 }
-    if op == TIR_OP_SCALE { return 1 }
-    if op == TIR_OP_SUM { return 1 }
-    if op == TIR_OP_TRANSPOSE { return 1 }
-    if op == TIR_OP_CONST { return 0 }
-    if op == TIR_OP_INPUT { return 0 }
+    if op == 2 { return 2 }
+    if op == 3 { return 2 }
+    if op == 4 { return 2 }
+    if op == 8 { return 2 }
+    if op == 9 { return 2 }
+    if op == 5 { return 1 }
+    if op == 6 { return 1 }
+    if op == 7 { return 1 }
+    if op == 10 { return 1 }
+    if op == 11 { return 1 }
+    if op == 12 { return 0 }
+    if op == 13 { return 0 }
     return 0 - 1
 }
 
@@ -167,6 +174,9 @@ fn tir_node(dt: i64, lyt: i64, ndim: i64) -> i64 {
     tir_op.b[n] = 0 - 1
     tir_op.op[n] = 0
     tir_op.next[n] = 0 - 1
+    # -1 = wezel reczny (tir_input/tir_binop z testow), nie pochodzi z HIR.
+    # Most HIR->TIR ustawia to pole wlasnym wartosciami.
+    tir_op.hir_n[n] = 0 - 1
     # Wymiary MUSZA byc wyzerowane tutaj. Bez tego wezel odziedziczy smieci z
     # poprzedniego uzycia tabeli, a sprawdzenie ksztaltu (tir_same_shape,
     # tir_gemm_compatible) zacznie porownywac przypadkowe liczby - testy
@@ -426,8 +436,8 @@ var TIR_KERNEL_GPU: i64 = 4
 
 # Nazwa operacji TIR do dumpu (stabilny tekst, jak mir_op_name).
 fn tir_op_name(op: i64) -> []u8 {
-    if op == TIR_OP_NONE { return "none" }
-    if op == TIR_OP_ADD { return "add" }
+    if op == 0 { return "none" }
+    if op == 1 { return "add" }
     if op == TIR_OP_SUB { return "sub" }
     if op == TIR_OP_MUL { return "mul" }
     if op == TIR_OP_DIV { return "div" }
@@ -435,11 +445,11 @@ fn tir_op_name(op: i64) -> []u8 {
     if op == TIR_OP_EXP { return "exp" }
     if op == TIR_OP_SCALE { return "scale" }
     if op == TIR_OP_AXPY { return "axpy" }
-    if op == TIR_OP_GEMM { return "gemm" }
-    if op == TIR_OP_SUM { return "sum" }
-    if op == TIR_OP_TRANSPOSE { return "transpose" }
-    if op == TIR_OP_CONST { return "const" }
-    if op == TIR_OP_INPUT { return "input" }
+    if op == 9 { return "gemm" }
+    if op == 10 { return "sum" }
+    if op == 11 { return "transpose" }
+    if op == 12 { return "const" }
+    if op == 13 { return "input" }
     return "?"
 }
 
@@ -584,6 +594,32 @@ var TIR_E_DTYPE: i64 = 7202      # nieznany albo niekompatybilny dtype
 var TIR_E_OPERAND: i64 = 7203    # operand poza zakresem albo uzyty przed def
 var TIR_E_OP: i64 = 7204         # nieznana operacja
 
+# Mapuje kod bledu TIR na diagnostyke uzytkownika.
+#
+# Bez tej funkcji kody 7201..7204 istnialy tylko jako liczby w kodzie i nigdy nie
+# docieraly do uzytkownika: weryfikator TIR byl wywolywany wylacznie z blokow
+# testowych, ktore nie sa emitowane w produkcji. To jest ten sam ksztalt co
+# naprawiony blad `target_init()` - kod dziala, ma testy, i nie jest osiagalny.
+#
+# Kod E720x jest rozny od E71xx (weryfikator MIR/LIR) celowo: warstwa tensorowa
+# lezy POWYZEJ MIR, wiec jej bledy nie sa bledami staged IR i nie powinny
+# wygladac jak bledy staged IR.
+fn tir_err_emit(code: i64) -> i64 {
+    if code == TIR_E_SHAPE {
+        diag_err(g_tok_i, "E7201", "TIR: operand shapes are incompatible (a binary op requires identical dimension vectors, not just equal element counts)")
+    }
+    if code == TIR_E_DTYPE {
+        diag_err(g_tok_i, "E7202", "TIR: unknown or incompatible tensor dtype")
+    }
+    if code == TIR_E_OPERAND {
+        diag_err(g_tok_i, "E7203", "TIR: operand index out of range, or used before it is defined (a TIR graph must be acyclic in index order)")
+    }
+    if code == TIR_E_OP {
+        diag_err(g_tok_i, "E7204", "TIR: unknown operation, or operand arity does not match the operation")
+    }
+    return 0
+}
+
 fn verify_tir() -> i64 {
     n = 0
     loop n < g_tir_cnt {
@@ -609,15 +645,118 @@ fn verify_tir() -> i64 {
     return 0
 }
 
-# --- Czyszczenie ------------------------------------------------------------
-
-fn tir_clear() {
-    g_tir_cnt = 0
-}
-
 # ============================================================================
 # Testy wbudowane.
 # ============================================================================
+
+# Most HIR -> TIR: sprawdzamy, ze tir_build_from_hir buduje graf z operacji,
+# a nie z samych wezlow-lisc. Ten test jest kluczowy, bo blad "9 wezlow, wszystkie
+# input" bylby niewidoczny bez niego: graf jest poprawny, weryfikator przechodzi,
+# a warstwa TIR nie ma nic do sprawdzenia.
+#
+# Budujemy HIR recznie, dokladnie jak testy w 45_hir.core (wezel po wezle):
+#   n=0: HIR_VAR  (parametr a)
+#   n=1: HIR_VAR  (parametr b)
+#   n=2: HIR_BINOP(+), a=0, b=1, aux=1 (hir_binop_kind dla +)
+#   n=3: HIR_ASSIGN, b=2
+test "tir bridge: a + b becomes two inputs and one add node" {
+    g_hir_cnt = 0
+    hir_node.kind[0] = HIR_VAR
+    hir_node.ty[0] = HIR_TY_I64
+    hir_node.kind[1] = HIR_VAR
+    hir_node.ty[1] = HIR_TY_I64
+    hir_node.kind[2] = HIR_BINOP
+    hir_node.ty[2] = HIR_TY_I64
+    hir_node.a[2] = 0
+    hir_node.b[2] = 1
+    hir_node.aux[2] = 1
+    hir_node.kind[3] = HIR_ASSIGN
+    hir_node.ty[3] = HIR_TY_I64
+    hir_node.b[3] = 2
+    g_hir_cnt = 4
+
+    # tir_build_from_hir NIE czysci grafu (tir_pipeline_stage robi to raz na
+    # caly pipeline), wiec test musi wywolac tir_clear() sam - inaczej graf
+    # z poprzedniego testu zostaje i licznik wezlow sie nie zgadza.
+    tir_clear()
+    made = tir_build_from_hir(0, 3)
+    assert(made >= 1)
+    tir_dump()
+
+    # Szukamy wezla operacji dodawania. Nie zakladamy jego indeksu: most moze
+    # tworzyc wezly w innej kolejnosci niz przypadek testowy.
+    adds = 0
+    inputs = 0
+    n = 0
+    loop n < g_tir_cnt {
+        if tir_op.op[n] == TIR_OP_ADD { adds = adds + 1 }
+        if tir_op.op[n] == TIR_OP_INPUT { inputs = inputs + 1 }
+        n += 1
+    }
+    # made liczy WIERZCHOLKI INSTRUKCJI, nie wezly TIR: jedno wywolanie
+    # `_tir_build_value` zwraca jeden wezel (korzen poddrzewa), wiec
+    # `c = a + b` daje made=1 i trzy wezly w grafie. Liczba wezlow to
+    # g_tir_cnt, a nie made - te dwie wielkosci sa rozne i mylenie ich
+    # daje falszywy blad przy poprawnym grafie.
+    assert(adds == 1)
+    assert(inputs == 2)
+    assert(made == 1)
+    assert(g_tir_cnt == 3)
+}
+
+test "tir bridge: a - b becomes two inputs and one sub node" {
+    g_hir_cnt = 0
+    hir_node.kind[0] = HIR_VAR
+    hir_node.ty[0] = HIR_TY_I64
+    hir_node.kind[1] = HIR_VAR
+    hir_node.ty[1] = HIR_TY_I64
+    hir_node.kind[2] = HIR_BINOP
+    hir_node.ty[2] = HIR_TY_I64
+    hir_node.a[2] = 0
+    hir_node.b[2] = 1
+    hir_node.aux[2] = 2  # hir_binop_kind dla '-' (1=+, 2=-, 3=*, 4=/)
+    g_hir_cnt = 3
+
+    tir_clear()
+    made = tir_build_from_hir(0, 2)
+    assert(made >= 1)
+    subs = 0
+    inputs = 0
+    n = 0
+    loop n < g_tir_cnt {
+        if tir_op.op[n] == TIR_OP_SUB { subs = subs + 1 }
+        if tir_op.op[n] == TIR_OP_INPUT { inputs = inputs + 1 }
+        n += 1
+    }
+    assert(subs == 1)
+    assert(inputs == 2)
+}
+
+test "tir bridge: every node records which HIR node it came from" {
+    g_hir_cnt = 0
+    hir_node.kind[0] = HIR_VAR
+    hir_node.ty[0] = HIR_TY_I64
+    hir_node.kind[1] = HIR_VAR
+    hir_node.ty[1] = HIR_TY_I64
+    hir_node.kind[2] = HIR_BINOP
+    hir_node.ty[2] = HIR_TY_I64
+    hir_node.a[2] = 0
+    hir_node.b[2] = 1
+    hir_node.aux[2] = 3
+    g_hir_cnt = 3
+
+    tir_clear()
+    made = tir_build_from_hir(0, 2)
+    assert(made >= 1)
+    # Kazdy wezel musi miec ustawione hir_n, inaczej mapa jest martwa.
+    unmapped = 0
+    n = 0
+    loop n < g_tir_cnt {
+        if tir_op.hir_n[n] < 0 { unmapped = unmapped + 1 }
+        n += 1
+    }
+    assert(unmapped == 0)
+}
 
 test "tir: shape inference rejects a GEMM with mismatched inner dims" {
     # [2,3] x [4,5]: wewnetrzne wymiary 3 i 4 sie nie zgadzaja.

@@ -1,0 +1,259 @@
+# ---------------------------------------------------------------------------
+# Most HIR -> TIR: warstwa tensorowa jako etap 4 pipeline'u.
+#
+# Dlaczego osobny plik, a nie 60_tir.core: G5 trzyma 60_tir.core w 1100
+# liniach, a most razem z testami daje ~280 linii. Rozbicie na plik jest
+# tansze niz podnoszenie progu dla jednej warstwy.
+#
+# Dlaczego ten plik jest SKLADANY PRZED 57_ir_pipeline (patrz Makefile:
+# STRATAC_PARTS): kompilator NIE obsluguje referencji do przodu miedzy
+# plikami. 57_ir_pipeline wolá tir_pipeline_stage() z tego pliku, a pliki sa
+# skladane w kolejnosci alfabetycznej - 58 przed 57 byloby bledem. Dlatego
+# Makefile ma jawna liste, w ktorej 58_tir_bridge stoi przed 57_ir_pipeline.
+#
+# Co ten plik robi:
+#   - tir_clear(): zeruje graf TIR i mape HIR->TIR,
+#   - tir_build_from_hir(): buduje graf TIR z wezlow HIR jednej funkcji,
+#   - tir_pipeline_stage(): wywoluje powyzsze dla kazdej funkcji (etap 4),
+#   - _tir_hir_map_*: mapa HIR->TIR trzymana w polu tir_op.hir_n.
+#
+# Warstwa tensorowa lezy POWYZEJ MIR/LIR, wiec czyta te same wezly HIR co MIR,
+# a nie wynik obnizania. To jest swiadome: TIR opisuje operacje na tensorach,
+# ktorych MIR w ogole nie widzi.
+
+# --- Czyszczenie ------------------------------------------------------------
+
+fn tir_clear() {
+    # Kolejnosc ma znaczenie: _tir_hir_map_clear() iteruje do g_tir_cnt, wiec
+    # musi byc wywolane PRZED wyzerowaniem licznika. W przeciwnym razie
+    # przeczysci pusta tablice i stare mapowania zostana.
+    _tir_hir_map_clear()
+    g_tir_cnt = 0
+}
+
+# Etap 4 pipeline'u: buduje graf TIR z HIR dla kazdej funkcji.
+#
+# Dlaczego ta funkcja jest tutaj, a nie w 57_ir_pipeline.core: kompilator nie
+# obsluguje referencji do przodu miedzy plikami (patrz naglowek pliku).
+# 57_ir_pipeline jest skladany PO tym pliku, wiec wywolanie stad dziala, a
+# odwrotnie - nie. To jest ograniczenie kompilatora, ktorego nie da sie
+# obejsc komentarzem.
+#
+# Co etap robi:
+#   - buduje graf TIR dla kazdej funkcji osobno (kazda ma wlasny zakres HIR:
+#     fns.hir_first/hir_last),
+#   - gromadzi liczbe wezlow w g_irp_tir_nodes,
+#   - NIE sprawdza grafu - weryfikacja jest w 57_ir_pipeline po etapie,
+#     zeby wszystkie trzy weryfikatory (MIR, LIR, TIR) byly w jednym miejscu.
+fn tir_pipeline_stage() -> i64 {
+    tir_clear()
+    fi = 0
+    loop fi < g_fn_cnt {
+        hf = fns.hir_first[fi]
+        hl = fns.hir_last[fi]
+        if hf >= 0 and hl >= hf {
+            _tir_built = tir_build_from_hir(hf, hl)
+            if _tir_built > 0 { g_irp_tir_nodes = g_irp_tir_nodes + _tir_built }
+        }
+        fi += 1
+    }
+    return 0
+}
+
+# Iterujemy po INDEKSACH [hir_from, hir_to] na poziomie instrukcji, a wewnatrz
+# kazdej instrukcji schodzimy REKURENCYJNIE po dzieciach (`a`/`b`).
+#
+# Dlaczego nie po lancuchu `next`: hir_node.next jest lancuchem SIOSTRZANYM
+# (nastepna instrukcja ciala), ale budowniczy HIR ustawia go tylko dla
+# niektorych konstrukcji (if/loop/assign). Wiekszosc wezlow ma next = -1, wiec
+# przejscie po `next` zatrzymuje sie po pierwszym wezle. Budowniczy MIR
+# (46_mir.core: mir_build_fn_body) robi to samo - idzie po indeksach i czyta
+# next TYLKO dla HIR_IF/HIR_LOOP.
+#
+# Dlaczego rekurencja po dzieciach: HIR_BINOP nie jest wierzcholkiem najwyzszego
+# poziomu. `c = a + b` daje HIR_ASSIGN z dzieckiem HIR_BINOP, a ten z kolei ma
+# dzieci HIR_VAR. Bez zejscia do dzieci most buduje graf z samych wezlow-lisc
+# (wszystkie jako "input") i nigdy nie widzi operacji.
+#
+# Ta sama struktura co mir_build_value (46_mir.core:172), ktory tez jest
+# rekurencyjny po hir_node.a/hir_node.b.
+fn _tir_build_value(hir_n: i64) -> i64 {
+    if hir_n < 0 or hir_n >= g_hir_cnt { return 0 - 1 }
+    k = hir_node.kind[hir_n]
+    # Wartosci liczbowe, nie nazwy stalych: HIR_* sa `var` w 45_hir.core i moga
+    # byc niezaainicjalizowane w kontekscie skladanego pliku.
+    # 1=HIR_CONST 2=HIR_VAR 3=HIR_BINOP 5=HIR_CMP 6=HIR_CALL 7=HIR_INDEX
+
+    # Wezly-lisc: stala, zmienna. Kazdy z nich to wezel wejsciowy grafu TIR.
+    if k == 1 or k == 2 {
+        t = tir_node(tir_hir_ty_to_dt(hir_node.ty[hir_n]), TIR_LYT_ROWMAJOR, 1)
+        if t < 0 { return 0 - 1 }
+        _z = tir_set_dim(t, 0, 1)
+        tir_op.op[t] = TIR_OP_INPUT
+        tir_op.hir_n[t] = hir_n
+        return t
+    }
+
+    # Operacja binarna: najpierw dzieci (rekurencja), potem wezel operacji.
+    # Kolejnosc ma znaczenie - weryfikator TIR wymaga, zeby operandy byly
+    # zdefiniowane WWCZESNIEJ niz ich uzycie (graf acykliczny w kolejnosci
+    # indeksow), a my budujemy w kolejnosci rosnacych indeksow TIR.
+    if k == 3 {
+        a = _tir_build_value(hir_node.a[hir_n])
+        if a < 0 { return 0 - 1 }
+        b = _tir_build_value(hir_node.b[hir_n])
+        if b < 0 { return 0 - 1 }
+        top = tir_hir_binop_to_op(hir_node.aux[hir_n])
+        if top < 0 { return 0 - 1 }
+        t = tir_binop(top, a, b)
+        if t < 0 { return 0 - 1 }
+        tir_op.hir_n[t] = hir_n
+        return t
+    }
+
+    # Wywolanie i indeksowanie: nie budujemy ich w podzbiorze (wymagalyby
+    # analizy sygnatur, ktorej TIR nie ma). Zostawiamy jako wezel wejsciowy,
+    # zeby graf mial pelne drzewo operandow.
+    if k == 6 or k == 7 or k == 5 {
+        t = tir_node(tir_hir_ty_to_dt(hir_node.ty[hir_n]), TIR_LYT_ROWMAJOR, 1)
+        if t < 0 { return 0 - 1 }
+        _z = tir_set_dim(t, 0, 1)
+        tir_op.op[t] = TIR_OP_INPUT
+        tir_op.hir_n[t] = hir_n
+        return t
+    }
+
+    return 0 - 1
+}
+
+# Czy wezel HIR `n` jest operandem (dzieckiem) innego wezla?
+#
+# Potrzebne, bo `_tir_build_value` schodzi rekurencyjnie po `a`/`b`. Bez tego
+# sprawdzenia kazde poddrzewo byloby zbudowane tyle razy, ile ma wezlow:
+# dla `c = a + b` (HIR_VAR, HIR_VAR, HIR_BINOP, HIR_ASSIGN) petla po indeksach
+# wolalaby budowniczego dla kazdego z czterech, a kazdy budowal swoje
+# poddrzewo od nowa. Wynik: 8 wezlow zamiast 3 (dwa razy (a,b)->add).
+fn _tir_is_child(n: i64) -> i64 {
+    i = 0
+    loop i < g_hir_cnt {
+        k = hir_node.kind[i]
+        # Patrz wyzej: wartosci liczbowe zamiast nazw stalych HIR_*.
+        if k == 3 or k == 5 {
+            if hir_node.a[i] == n or hir_node.b[i] == n { return 1 }
+        }
+        if k == 12 or k == 13 {
+            if hir_node.b[i] == n { return 1 }
+        }
+        if k == 10 or k == 11 {
+            if hir_node.a[i] == n { return 1 }
+        }
+        i += 1
+    }
+    return 0
+}
+
+# WAZNE: ta funkcja NIE wolá tir_clear(). Czyszczenie robi tir_pipeline_stage()
+# raz na caly pipeline, a nie raz na funkcje.
+#
+# Pierwotna wersja wolala tir_clear() tutaj, co dla programu z dwiema funkcjami
+# dawalo: funkcja 0 buduje 3 wezly, funkcja 1 zeruje graf i buduje 6 wlasnych.
+# Wynik: 9 wezlow, ale WSZYSTKIE z funkcji 1 - graf funkcji 0 znikal, a dump
+# wygladal na poprawny (9 wezlow, weryfikator przechodzi). To jest ten sam
+# ksztalt bledu co "martwy kod, ktory wyglada na dzialajacy": liczba sie zgadza,
+# tresc jest falszywa.
+fn tir_build_from_hir(hir_from: i64, hir_to: i64) -> i64 {
+    if hir_from < 0 or hir_to < hir_from { return 0 - 1 }
+    cur = hir_from
+    made = 0
+    loop cur >= 0 and cur <= hir_to {
+        k = hir_node.kind[cur]
+        t = 0 - 1
+        # Rodzaje wezlow HIR to `var` w 45_hir.core, a `var` z wartoscia
+        # poczatkowa bywa niezaainicjalizowane w kontekscie skladanego pliku
+        # (sprawdzone na TIR_OP_ADD). Dlatego porownujemy z wartosciami
+        # liczbowymi: 12 = HIR_ASSIGN, 13 = HIR_RET, 10 = HIR_IF, 11 = HIR_LOOP.
+        if k == 12 or k == 13 {
+            t = _tir_build_value(hir_node.b[cur])
+        } else if k == 10 or k == 11 {
+            t = _tir_build_value(hir_node.a[cur])
+        } else if k == 1 or k == 2 or k == 3 or k == 5 or k == 6 or k == 7 {
+            # Tylko jesli ten wezel NIE jest juz dzieckiem innego wezla -
+            # wtedy zostanie zbudowany razem z rodzicem, a osobne wywolanie
+            # dubluje cale poddrzewo.
+            if _tir_is_child(cur) == 0 {
+                t = _tir_build_value(cur)
+            }
+        }
+        if t >= 0 { made = made + 1 }
+        nxt = hir_node.next[cur]
+        if k == HIR_IF or k == HIR_LOOP {
+            if nxt >= 0 and nxt <= hir_to {
+                cur = nxt
+                continue
+            }
+        }
+        cur += 1
+    }
+    return made
+}
+
+# Mapa HIR -> TIR jest realizowana przez pole `hir_n` w tabeli `tir_op`
+# (00_state.core): kazdy wezel TIR pamieta, z ktorego wezla HIR powstal.
+#
+# Dlaczego nie osobny buf 32768 slotow: pliki kompilatora sa konkatenowane i
+# NIE maja wlasnych importow (sprawdzone: zero `^import` w compiler/src), wiec
+# `sys.slice_ptr` nie jest dostepne, a bez niego nie da sie wziasc adresu bufora.
+# Pole w tabeli jest rowniez tansze - nie trzeba alokowac 256 KB na kazde
+# wywolanie mostu.
+#
+# Szukamy po wartosci `hir_n`, nie po indeksie. TIR ma najwyzej 4096 wezlow, a
+# HIR do 32768, wiec przeszukiwanie liniowe po `tir_op` jest akceptowalne.
+fn _tir_hir_map_get(h: i64) -> i64 {
+    if h < 0 { return 0 - 1 }
+    n = 0
+    loop n < g_tir_cnt {
+        if tir_op.hir_n[n] == h { return n }
+        n += 1
+    }
+    return 0 - 1
+}
+
+# Ustawia mapowanie wezla TIR `t` na wezel HIR `h`.
+fn _tir_hir_map_put(h: i64, t: i64) -> i64 {
+    if t < 0 or t >= g_tir_cnt { return 0 - 1 }
+    tir_op.hir_n[t] = h
+    return 0
+}
+
+# Zeruje mapowanie: kazdy wezel TIR dostaje hir_n = -1. Wywolywane z tir_clear().
+fn _tir_hir_map_clear() {
+    n = 0
+    loop n < g_tir_cnt {
+        tir_op.hir_n[n] = 0 - 1
+        n += 1
+    }
+}
+
+# Typ HIR -> dtype TIR. f64 nie ma odpowiednika w GPU (std.tensor_gpu obsluguje
+# f32/fp16/i8), wiec HIR_TY_F64 mapuje sie na TIR_DT_F64 i taki wezel nie trafi
+# na GPU - to jest ta sama regula co w tir_pick_kernel, tylko po drugiej stronie.
+fn tir_hir_ty_to_dt(ty: i64) -> i64 {
+    if ty == HIR_TY_F64 { return TIR_DT_F64 }
+    if ty == HIR_TY_I64 { return TIR_DT_I64 }
+    if ty == HIR_TY_BOOL { return TIR_DT_BOOL }
+    return TIR_DT_F32
+}
+
+# Rodzaj operatora HIR -> operacja TIR.
+#
+# `aux` wezla HIR_BINOP nie jest indeksem operacji, tylko liczba z
+# `hir_binop_kind()` (1=+ 2=- 3=* 4=/ patrz 45_hir.core:107). Uzycie nazw
+# `HIR_OP_*` byloby tutaj bledem - takich stalych w tej warstwie nie ma, a
+# zgadywanie numerow daloby losowe operacje zamiast diagnozy.
+fn tir_hir_binop_to_op(hop: i64) -> i64 {
+    if hop == 1 { return TIR_OP_ADD }
+    if hop == 2 { return TIR_OP_SUB }
+    if hop == 3 { return TIR_OP_MUL }
+    if hop == 4 { return TIR_OP_DIV }
+    return 0 - 1
+}

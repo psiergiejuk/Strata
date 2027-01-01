@@ -330,6 +330,29 @@ fn _irp_build_fn_hir(fi: i64) -> i64 {
             ti += 1
             continue
         }
+        # Przypisanie: `c = a + b`. Rozpoznajemy tutaj, bo hir_build_expr
+        # NIE obsluguje przypisania - zaczyna od hir_build_primary (ktory dla
+        # `c` daje HIR_VAR), a potem szuka operatora binarnego, ktorego tam nie
+        # ma (jest `=`). Bez tego wywolania przypisania sa pomijane, a most
+        # HIR->TIR nie widzi zadnych operacji binarnych: graf ma same wezly
+        # "input" i wyglada na poprawny, a weryfikator TIR nie ma nic do
+        # sprawdzenia. To jest dokladnie ten sam ksztalt bledu co "martwy kod,
+        # ktory wyglada na dzialajacy".
+        #
+        # Uzywamy wartosci liczbowych (1 = TOK_IDENT, 6 = TOK_ASSIGN), a nie
+        # nazw stalych: TOK_* sa `var` w 45_hir.core, a `var` z wartoscia
+        # poczatkowa bywa niezaainicjalizowane w kontekscie skladanego pliku
+        # (sprawdzone: TIR_OP_ADD bylo 0 zamiast 1). Porownanie z 0 zawodzi
+        # po cichu i przypisania znikaja.
+        if tok.kind[ti] == 1 and ti + 1 < te and tok.kind[ti + 1] == 6 {
+            asg = hir_build_assign(ti)
+            if asg >= 0 {
+                built += 1
+                g_irp_exprs = g_irp_exprs + 1
+                if g_hir_end > ti { ti = g_hir_end } else { ti += 1 }
+                continue
+            }
+        }
         # Petla: `loop <warunek> { <cialo> }`. Rozpoznajemy JUZ tutaj, bo
         # hir_build_expr nie zna slowa `loop` i zwrocilby -1, a my chcemy
         # zbudowac HIR_LOOP, nie pominac konstrukcji.
@@ -519,6 +542,15 @@ fn ir_pipeline_build() -> i64 {
     # zauwaza, ze jest martwa.
     g_irp_sched_ops = sched_run()
 
+    # Etap 4: graf TIR z HIR. Wywolanie jest w 60_tir.core, bo tam zyja funkcje
+    # TIR, a kompilator NIE obsluguje referencji do przodu miedzy plikami:
+    # 57_ir_pipeline jest skladany PRZED 60_tir (sortowanie alfabetyczne), wiec
+    # bezposrednie wywolanie tir_clear/tir_build_from_hir dawalo 15 bledow
+    # "undefined function" przy bootstrapie. To jest ograniczenie kompilatora,
+    # ktorego nie da sie obejsc komentarzem - trzeba trzymac wywolania po stronie
+    # pliku, ktory jest pozniej w kolejnosci.
+    tir_pipeline_stage()
+
     # Etap 3b: przydzial rejestrów na LIR.
     alloc_run()
 
@@ -577,6 +609,26 @@ fn ir_pipeline_run() {
     if ir_pipeline_build() < 0 { exit(1) }
     if verify_mir_emit(0) != 0 { exit(1) }
     if verify_lir_emit(0) != 0 { exit(1) }
+    # Warstwa tensorowa (60_tir.core) lezy POWYZEJ HIR/MIR/LIR: graf TIR buduje
+    # sie z tych samych tabel co MIR, ale nie jest jej czescia. Dlatego jej
+    # weryfikator jest wywolywany osobno, po weryfikatorach MIR i LIR.
+    #
+    # Do tej pory verify_tir() byl wywolywany WYLACZNIE z blokow testowych, czyli
+    # w produkcji nigdy. To jest dokladnie ten sam ksztalt co naprawiony blad
+    # target_init(): kod dziala, ma testy, i nie jest osiagalny z pipeline'u.
+    # Weryfikator TIR sprawdza, czy graf jest spojny (znany dtype, znana
+    # operacja, arity, operandy zdefiniowane wzcesniej), a nie czy obliczenie
+    # jest sluszne - to jest roznica, ktora trzeba miec w pamieci.
+    if g_tir_dump == 1 { tir_dump() }
+    if g_tir_cnt > 0 {
+        tir_err = verify_tir()
+        if tir_err != 0 {
+            # Kod 7201..7204 jest liczba, nie E-xxxx: mapujemy go na diagnostyke
+            # z komunikatem, zeby uzytkownik nie dostal golej liczby.
+            tir_err_emit(tir_err)
+            exit(1)
+        }
+    }
 
     # Domyslnie wynik backendu IR jest WYRZUCANY (sciezka produkcyjna nie jest
     # naruszona); `--ir-emit` pozwala mu dostarczyc kod. Backend dzieli z legacy

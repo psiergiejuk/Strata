@@ -3,7 +3,20 @@
 FILE ?= examples/exit42.core
 OUT  ?= build/$(basename $(notdir $(FILE)))
 BINS := strata stratac strata-exec strata-pack strata-doc strata-mutate strata-fetch strata-debug strata-pkg strata-fmt
-STRATAC_PARTS := $(sort $(wildcard compiler/src/*.core))
+STRATAC_ALL := $(sort $(wildcard compiler/src/*.core))
+# Kolejnosc skladania ma znaczenie w DWÓCH miejscach, bo kompilator nie
+# obsluguje referencji do przodu miedzy plikami:
+#
+#   1. 58_tir_bridge przed 57_ir_pipeline - 57 wolá tir_pipeline_stage() z 58.
+#      Sortowanie alfabetyczne daje odwrotnie (57 przed 58) i 15 bledow
+#      "undefined function" przy bootstrapie.
+#   2. 60_tir przed 58_tir_bridge - 58 wolá tir_node/tir_binop/tir_clear z 60.
+#      Sortowanie daje 60 PO 58, wiec trzeba je tez przestawic.
+#
+# Reszta plikow jest niezalezna, wiec sortowanie alfabetyczne jest dla nich
+# poprawne. Zmiana kolejnosci w tym miejscu jest bezpieczna tylko dlatego, ze
+# 58 i 60 nie woluja niczego z 57 ani z plikow miedzy nimi.
+STRATAC_PARTS := $(filter-out compiler/src/57_ir_pipeline.core compiler/src/58_tir_bridge.core compiler/src/60_tir.core,$(STRATAC_ALL)) compiler/src/60_tir.core compiler/src/58_tir_bridge.core compiler/src/57_ir_pipeline.core
 STRATAC_SRC   := build/stratac_all.core
 
 test:

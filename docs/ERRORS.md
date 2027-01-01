@@ -114,6 +114,20 @@ of silently corrupting the backend.
 | `E7108` | LIR virtual register defined twice, or used before its definition |
 | `E7109` | target-specific constraint checked at the wrong IR level |
 
+### E72xx — Tensor IR verifier (Phase 5, `--ir-pipeline`)
+
+The tensor layer sits **above** MIR, so its codes are `E72xx` and not another block of `E71xx`:
+`E71xx` describes scalar/control IR, `E72xx` describes the tensor graph. These fire only when the
+HIR→TIR bridge (`58_tir_bridge.core`) actually produced nodes; a program without tensors has an
+empty graph and no code fires.
+
+| Code | Fires when |
+| --- | --- |
+| `E7201` | a TIR node has a shape that cannot be derived (elementwise operands with different shapes, or a GEMM whose inner dimensions disagree) |
+| `E7202` | a TIR node has a dtype that cannot be promoted (for example mixing a boolean with an unsupported kind) |
+| `E7203` | a TIR operand is used before it is defined, or its index is out of range (same rule as `E7100`, at the tensor level) |
+| `E7204` | a TIR node has an opcode or arity that no kernel implements |
+
 ## Warnings
 
 | Code | Fires when |
