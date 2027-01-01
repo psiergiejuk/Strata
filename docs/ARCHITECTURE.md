@@ -94,7 +94,7 @@ test "threshold and SIMD count" {
 
 | File | Lines | Responsibility |
 | --- | ---: | --- |
-| `00_state.core` | 825 | Global buffers (`src` 1M, `code` 1M, `rodata` 128K, `rwdata` 16K, `elf` 2M, `g_icon_buf` 512K), symbol/AST tables |
+| `00_state.core` | 832 | Global buffers (`src` 1M, `code` 1M, `rodata` 128K, `rwdata` 16K, `elf` 2M, `g_icon_buf` 512K), symbol/AST tables |
 | `05_limits.core` | 33 | Hard internal limits (`fns`, `tok`, …) with a check before every write — overflow used to corrupt neighbouring tables silently (`v0.9.14`) |
 | `10_emit_helpers.core` | 1,306 | x86-64 byte/reloc/jump/ELF emission helpers, dual-entry register calls, Granlund-Montgomery `/const` & `%const` magic div/mod, zero-`push/pop` `__mem_st64` LEA fusion, Windows `GetCommandLineA` argv / `WriteFile` / `ExitProcess` & file I/O stubs, `E9003` rejection of syscall builtins without a PE32+ lowering |
 | `20_lexer.core` | 591 | Tokenizer (comments, hex/char/0-ULP `f64`/strings, operators) |
@@ -112,7 +112,7 @@ test "threshold and SIMD count" {
 | `41_stmt_parts.core` | 1,421 | One parser per statement kind, split out of `parse_stmt()` in v0.9.102: attributes, declarations, control flow, `return`, I/O, `__sys_*`/`__atomic_*`, `buf`/table/UFCS stores, calls, compound, and the assignment RHS dispatchers (`assign_*_rhs`) |
 | `45_hir.core` | 404 | Hardware-First HIR builder (experimental `--ir-pipeline`): second pass over `tok[]` building the source-faithful HIR tree (vertical-slice subset) |
 | `46_mir.core` | 682 | Hardware-First MIR builder (experimental `--ir-pipeline`): HIR → MIR with explicit CFG, basic blocks and SSA single-def values; `phi` only at loop headers |
-| `47_lir.core` | 241 | Hardware-First LIR builder (experimental `--ir-pipeline`): MIR → target-neutral LIR with virtual registers, explicit loads/stores and ABI constraints as flag bits (no x86/ARM names) |
+| `47_lir.core` | 377 | Hardware-First LIR builder (experimental `--ir-pipeline`): MIR → target-neutral LIR with virtual registers, explicit loads/stores and ABI constraints as flag bits (no x86/ARM names) |
 | `48_verify.core` | 280 | Hardware-First IR verifier (experimental `--ir-pipeline`): MIR/LIR table checks, codes `E7100`–`E7109` (dormant unless the flag is on) |
 | `49_mir_opt.core` | 937 | Hardware-First portable MIR optimizations (Phase 3, experimental `--ir-pipeline`): constant folding/propagation, dead-code and unreachable-block elimination, CSE, copy propagation, plus the deterministic MIR dump used as the A/B oracle |
 | `50_emitters.core` | 1,149 | W^X ELF64 (+ `STRACAP` trailer), `--vulkan` dynamic ELF64, Windows PE32+ (+ dynamic IAT & optional `.rsrc` `.ico`) |
@@ -122,7 +122,7 @@ test "threshold and SIMD count" {
 | `56_schedule.core` | 437 | Instruction scheduling (Phase 4 item 8): list scheduler over one basic block at a time, orders ops by dependency height computed from the target per-op costs, never crosses a block boundary or reorders memory ops |
 | `57_ir_pipeline.core` | 673 | Drives the staged IR from the real token stream: HIR -> MIR -> LIR per recorded function, so --ir-pipeline verifies a NON-EMPTY IR instead of empty tables |
 | `60_tir.core` | 717 | Tensor IR (Phase 5): graph of tensor ops with shape/dtype/layout semantics, fusion legality, and kernel selection that consults the Phase 4 target description |
-| `61_x86_backend.core` | 775 | LIR to x86-64 machine code (Phase 6): first path that emits runnable code from the staged IR instead of only verifying it; i64/f64 constants, ADD/SUB/MUL/DIV, signed compares, RET; refuses ops outside the subset |
+| `61_x86_backend.core` | 909 | LIR to x86-64 machine code (Phase 6): first path that emits runnable code from the staged IR instead of only verifying it; i64/f64 constants, ADD/SUB/MUL/DIV, signed compares, RET; refuses ops outside the subset |
 | `70_main.core` | 432 | CLI flag parser (`--icon`, `--target`, `--stack-budget`, `--log-*`) & entry |
 | `75_analysis.core` | 470 | Static analysis helpers (arena lifetime, thread-spawn heuristics, transitive effect contract enforcement `E2011` for `@no_alloc`/`@no_io`/`@no_syscall`/`@pure`) |
 | `77_rv32.core` | 400 | Experimental `esp32-c3` RV32IM bare-metal emitter |

@@ -102,15 +102,43 @@ fn lir_lower_op(mi: i64) -> i64 {
         if dst < 0 { return LIR_NONE }
     }
     # vreg dla operandów.
+    #
+    # Terminatory (`MIR_BR`, `MIR_JUMP`) maja w `a`/`b` INDEKSY BLOKOW, nie
+    # wartosci MIR - patrz 46_mir.core, gdzie `mir_new_op(MIR_JUMP, ty, dst,
+    # a=blok, b, block, tok)`. Przepuszczenie ich przez
+    # `lir_vreg_from_mir_value` zwrociloby -1 i obnizenie petli padloby na
+    # pierwszym skoku, a nie na czyms widocznym.
+    #
+    # Wyjatek: u `MIR_BR` pole `a` to WARUNEK (wartosc), a `b` to blok ciala.
+    # Dlatego warunek mapujemy jak zwykle, a cel przepuszczamy bez zmian.
+    is_term = 0
+    if mir_op.op[mi] == MIR_BR or mir_op.op[mi] == MIR_JUMP { is_term = 1 }
+
     a = LIR_NONE
-    if mir_op.a[mi] >= 0 {
-        a = lir_vreg_from_mir_value(mir_op.a[mi])
-        if a < 0 { return LIR_NONE }
+    if is_term == 1 {
+        # Warunek BR (pole a) to wartosc; u JUMP pole a to cel, wiec przepuszczamy.
+        if mir_op.op[mi] == MIR_BR and mir_op.a[mi] >= 0 {
+            a = lir_vreg_from_mir_value(mir_op.a[mi])
+            if a < 0 { return LIR_NONE }
+        } else {
+            a = mir_op.a[mi]
+        }
+    } else {
+        if mir_op.a[mi] >= 0 {
+            a = lir_vreg_from_mir_value(mir_op.a[mi])
+            if a < 0 { return LIR_NONE }
+        }
     }
+
     b = LIR_NONE
-    if mir_op.b[mi] >= 0 {
-        b = lir_vreg_from_mir_value(mir_op.b[mi])
-        if b < 0 { return LIR_NONE }
+    if is_term == 1 {
+        # Pole b u BR to blok ciala (indeks); u JUMP jest nieuzywane.
+        b = mir_op.b[mi]
+    } else {
+        if mir_op.b[mi] >= 0 {
+            b = lir_vreg_from_mir_value(mir_op.b[mi])
+            if b < 0 { return LIR_NONE }
+        }
     }
 
     # Flag: dla RET ustawiamy bit ABI_RET, dla CALL bit ABI_CALL - to sa jedyne
@@ -238,4 +266,112 @@ test "lir_lower_all: empty MIR produces empty LIR (legacy path untouched)" {
     assert(n == 0)
     assert(g_lir_op_cnt == 0)
     assert(verify_lir() == 0)
+}
+
+# ============================================================================
+# Testy terminatory: MIR_BR / MIR_JUMP -> LIR.
+#
+# Sedno: u terminatory `a`/`b` sa INDEKSAMI BLOKOW, nie wartosciami MIR.
+# Przepuszczenie ich przez lir_vreg_from_mir_value zwrociloby -1 i cala petla
+# zniknelaby na etapie LIR - nie z bledem, tylko z pustym wynikiem, bo
+# lir_lower_all zatrzymuje sie na pierwszym -1. Dlatego testy sprawdzaja i
+# to, ze cel przechodzi bez zmian, i to, ze warunek BR dostaje wlasny vreg.
+# ============================================================================
+
+test "lir_lower_op: MIR_JUMP keeps its block target instead of mapping it to a vreg" {
+    g_mir_op_cnt = 0
+    g_mir_val_cnt = 0
+    g_lir_vreg_cnt = 0
+    g_lir_op_cnt = 0
+
+    # Blok 3 jako cel, w bloku 0.
+    mi = mir_new_op(MIR_JUMP, HIR_TY_VOID, MIR_NONE, 3, MIR_NONE, 0, 10)
+    assert(mi >= 0)
+
+    li = lir_lower_op(mi)
+    assert(li >= 0)
+    assert(lir_op.op[li] == MIR_JUMP)
+    # Cel przepuszczony bez zmian - to jest indeks bloku, nie vreg.
+    assert(lir_op.a[li] == 3)
+    # Zadna wartosc MIR nie powstala, wiec zadnego vregu tez nie ma.
+    assert(g_lir_vreg_cnt == 0)
+}
+
+test "lir_lower_op: MIR_BR maps its condition to a vreg and keeps the body block" {
+    g_mir_op_cnt = 0
+    g_mir_val_cnt = 0
+    g_lir_vreg_cnt = 0
+    g_lir_op_cnt = 0
+
+    # Warunek jako wartosc MIR typu bool.
+    cond_v = mir_new_value(MIR_NONE, HIR_TY_BOOL, MIR_VK_CONST, 1)
+    assert(cond_v >= 0)
+    # BR: a = warunek (wartosc), b = blok ciala, w bloku 1.
+    mi = mir_new_op(MIR_BR, HIR_TY_VOID, MIR_NONE, cond_v, 2, 1, 11)
+    assert(mi >= 0)
+
+    li = lir_lower_op(mi)
+    assert(li >= 0)
+    assert(lir_op.op[li] == MIR_BR)
+    # Warunek dostal wlasny vreg - indeks 0, bo to pierwszy vreg.
+    assert(lir_op.a[li] == 0)
+    assert(g_lir_vreg_cnt == 1)
+    # Blok ciala przepuszczony bez zmian.
+    assert(lir_op.b[li] == 2)
+    # Blok, w ktorym stoi BR, tez przepuszczony.
+    assert(lir_op.block[li] == 1)
+}
+
+test "lir_lower_op: a terminator with no operands is still lowered" {
+    # RET ma puste a/b. Nie moze zawiesc na mapowaniu, bo inaczej kazda
+    # funkcja z pętla padlaby na swoim RET.
+    g_mir_op_cnt = 0
+    g_mir_val_cnt = 0
+    g_lir_vreg_cnt = 0
+    g_lir_op_cnt = 0
+
+    mi = mir_new_op(MIR_RET, HIR_TY_VOID, MIR_NONE, MIR_NONE, MIR_NONE, 0, 12)
+    assert(mi >= 0)
+    li = lir_lower_op(mi)
+    assert(li >= 0)
+    assert(lir_op.op[li] == MIR_RET)
+    assert(lir_op.flags[li] == LIR_F_ABI_RET)
+}
+
+test "lir_lower_all: a whole loop reaches LIR without stopping at a jump" {
+    # Pelna petla MIR -> LIR. Jesli ktorykolwiek skok zwroci -1, lir_lower_all
+    # przerwie i liczba obnizonych operacji bedzie mniejsza niz liczba MIR.
+    # Ten test lapie dokladnie to: regresja polegalaby na tym, ze wynik jest
+    # "czesciowy", a nie na tym, ze jest blad.
+    g_hir_cnt = 0
+    g_hir_end = 0
+    g_mir_fn_cnt = 0
+    g_mir_blk_cnt = 0
+    g_mir_op_cnt = 0
+    g_mir_val_cnt = 0
+    g_mir_phi_cnt = 0
+    g_lir_vreg_cnt = 0
+    g_lir_op_cnt = 0
+
+    v_i = hir_new(HIR_VAR, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, 0, 0, 0)
+    v_ten = hir_new(HIR_CONST, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, 10, 1, HIR_F_PURE)
+    cond = hir_new(HIR_CMP, HIR_TY_BOOL, v_i, v_ten, 1, 2, HIR_F_PURE)
+    body = hir_new(HIR_BINOP, HIR_TY_I64, v_i, v_ten, 1, 3, HIR_F_PURE)
+    ln = hir_new(HIR_LOOP, HIR_TY_VOID, cond, body, 1, 4, 0)
+    assert(ln >= 0)
+
+    pre = mir_new_block()
+    assert(pre >= 0)
+    exit_blk = mir_build_loop(ln, pre)
+    assert(exit_blk >= 0)
+    oi = mir_new_op(MIR_RET, HIR_TY_VOID, MIR_NONE, MIR_NONE, MIR_NONE, exit_blk, 5)
+    assert(oi >= 0)
+    mir_block_add_op(exit_blk, oi)
+
+    mir_ops = g_mir_op_cnt
+    assert(mir_ops > 0)
+    n = lir_lower_all()
+    # Kazda operacja MIR musi przejsc - w tym wszystkie trzy skoki.
+    assert(n == mir_ops)
+    assert(g_lir_op_cnt == mir_ops)
 }

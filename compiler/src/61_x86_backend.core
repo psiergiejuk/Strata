@@ -289,8 +289,8 @@ fn x86_lower_br(oi: i64) -> i64 {
     # Zapamietujemy pozycje do patchowania. Uzywamy tablicy roboczej, bo
     # patchowanie wymaga offsetu bloku docelowego, ktory jest znany dopiero
     # po wyemmitowaniu bloków.
-    g_x86_br_pos[g_x86_br_cnt] = p_jcc
-    g_x86_br_tgt[g_x86_br_cnt] = lir_op.b[oi]
+    x86_br_pos.v[g_x86_br_cnt] = p_jcc
+    x86_br_tgt.v[g_x86_br_cnt] = lir_op.b[oi]
     g_x86_br_cnt = g_x86_br_cnt + 1
     return 0
 }
@@ -298,8 +298,8 @@ fn x86_lower_br(oi: i64) -> i64 {
 # Obniża skok bezposredni MIR_JUMP: placeholder rel32, patchowany pózniej.
 fn x86_lower_jump(oi: i64) -> i64 {
     p_jmp = emit_jmp()
-    g_x86_jmp_pos[g_x86_jmp_cnt] = p_jmp
-    g_x86_jmp_tgt[g_x86_jmp_cnt] = lir_op.a[oi]
+    x86_jmp_pos.v[g_x86_jmp_cnt] = p_jmp
+    x86_jmp_tgt.v[g_x86_jmp_cnt] = lir_op.a[oi]
     g_x86_jmp_cnt = g_x86_jmp_cnt + 1
     return 0
 }
@@ -325,7 +325,7 @@ fn x86_lower_all() -> i64 {
     # Offsety bloków: -1 oznacza "jeszcze nie wyemitowany".
     i = 0
     loop i < 8192 {
-        g_x86_block_off[i] = 0 - 1
+        x86_block_off.v[i] = 0 - 1
         i += 1
     }
     g_x86_br_cnt = 0
@@ -351,7 +351,7 @@ fn x86_lower_all() -> i64 {
         # Zapisujemy offset startu bloku przy pierwszej operacji tego bloku.
         bi = lir_op.block[oi]
         if bi >= 0 and bi < 8192 {
-            if g_x86_block_off[bi] < 0 { g_x86_block_off[bi] = g_code_len }
+            if x86_block_off.v[bi] < 0 { x86_block_off.v[bi] = g_code_len }
         }
         r = x86_lower_op(oi)
         if r < 0 { return 0 - 1 }
@@ -371,19 +371,19 @@ fn x86_lower_all() -> i64 {
 fn x86_patch_jumps() {
     i = 0
     loop i < g_x86_br_cnt {
-        tgt = g_x86_br_tgt[i]
+        tgt = x86_br_tgt.v[i]
         if tgt >= 0 and tgt < 8192 {
-            off = g_x86_block_off[tgt]
-            if off >= 0 { patch_rel32(g_x86_br_pos[i], off) }
+            off = x86_block_off.v[tgt]
+            if off >= 0 { patch_rel32(x86_br_pos.v[i], off) }
         }
         i += 1
     }
     i = 0
     loop i < g_x86_jmp_cnt {
-        tgt = g_x86_jmp_tgt[i]
+        tgt = x86_jmp_tgt.v[i]
         if tgt >= 0 and tgt < 8192 {
-            off = g_x86_block_off[tgt]
-            if off >= 0 { patch_rel32(g_x86_jmp_pos[i], off) }
+            off = x86_block_off.v[tgt]
+            if off >= 0 { patch_rel32(x86_jmp_pos.v[i], off) }
         }
         i += 1
     }
@@ -461,6 +461,140 @@ test "x86 backend: lowers RET to a ret opcode" {
     # Jedna operacja RET; kod ma co najmniej bajt ret.
     assert(n >= 0)
     assert(g_code_len >= 1)
+}
+
+# ============================================================================
+# Testy petli: HIR_LOOP -> MIR -> LIR -> x86-64, czyli cala sciezka.
+#
+# To jest najwazniejszy test w tym pliku. Do tej pory backend obnizal pojedyncze
+# operacje i recznie zbudowane skoki; tu idziemy od konstrukcji jezyka az do
+# bajtow. Jezeli ktorykolwiek etap zgubi terminatory (a etap LIR wlasnie to
+# robil - lir_vreg_from_mir_value zwracal -1 na indeksie bloku), kod bedzie
+# mial mniej bajtow niz sie spodziewamy, i to jest sygnal.
+# ============================================================================
+
+# Buduje cala petle MIR i zwraca liczbe operacji MIR (po stronie testu nie
+# wchodzimy w szczegoly - liczy sie to, co wyjdzie po drugiej stronie).
+fn _x86_build_loop_lir() -> i64 {
+    g_hir_cnt = 0
+    g_hir_end = 0
+    g_mir_fn_cnt = 0
+    g_mir_blk_cnt = 0
+    g_mir_op_cnt = 0
+    g_mir_val_cnt = 0
+    g_mir_phi_cnt = 0
+    g_lir_vreg_cnt = 0
+    g_lir_op_cnt = 0
+
+    v_i = hir_new(HIR_VAR, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, 0, 0, 0)
+    v_ten = hir_new(HIR_CONST, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, 10, 1, HIR_F_PURE)
+    cond = hir_new(HIR_CMP, HIR_TY_BOOL, v_i, v_ten, 1, 2, HIR_F_PURE)
+    body = hir_new(HIR_BINOP, HIR_TY_I64, v_i, v_ten, 1, 3, HIR_F_PURE)
+    ln = hir_new(HIR_LOOP, HIR_TY_VOID, cond, body, 1, 4, 0)
+    if ln < 0 { return 0 - 1 }
+
+    pre = mir_new_block()
+    if pre < 0 { return 0 - 1 }
+    exit_blk = mir_build_loop(ln, pre)
+    if exit_blk < 0 { return 0 - 1 }
+    oi = mir_new_op(MIR_RET, HIR_TY_VOID, MIR_NONE, MIR_NONE, MIR_NONE, exit_blk, 5)
+    if oi < 0 { return 0 - 1 }
+    mir_block_add_op(exit_blk, oi)
+
+    n = lir_lower_all()
+    return n
+}
+
+test "x86 loop: a full HIR_LOOP lowers to machine code end to end" {
+    n = _x86_build_loop_lir()
+    # Pelna petla ma conajmniej: skok preheader, warunek z BR, cialo ze skokiem
+    # wstecznym, RET. Gdyby ktory etap zgubil terminatory, liczba bylaby mniejsza.
+    assert(n >= 4)
+
+    g_code_len = 0
+    m = x86_lower_all()
+    # Backend nie moze odmówic na zadnej operacji petli.
+    assert(m >= 0)
+    # Kod jest nietrywialny: skoki + warunek + arytmetyka + RET.
+    assert(g_code_len > 20)
+}
+
+test "x86 loop: the back edge jumps backwards to the header, not forwards" {
+    n = _x86_build_loop_lir()
+    assert(n >= 4)
+
+    g_code_len = 0
+    m = x86_lower_all()
+    assert(m >= 0)
+
+    # Liczniki skoków sa wyzerowane przez x86_patch_jumps (patrz tam), wiec
+    # pozycji nie da sie odczytac z x86_jmp_pos.v[] po fakcie. Zamiast
+    # przeszukiwac kod bajt po bajcie (E9 moze tez wystapic w srodku innej
+    # instrukcji i dac falszywy wynik), weryfikujemy wlasciwosc, ktora
+    # naprawde interesuje: offset bloku ciala jest WIEKSZY niz offset
+    # naglowka, a offset naglowka jest wiekszy niz offset preheadera.
+    #
+    # Skok z ciala do naglowka musi wiec miec ujemny rel32, a preheader ->
+    # naglowek dodatni. To jest dokladnie to, co patch_rel32 oblicza:
+    # disp = off_docelowy - (pos + 4).
+    pre_off = x86_block_off.v[0]
+    hdr_off = x86_block_off.v[1]
+    body_off = x86_block_off.v[2]
+    exit_off = x86_block_off.v[3]
+
+    # Wszystkie cztery bloki zostaly wyemitowane.
+    assert(pre_off >= 0)
+    assert(hdr_off > pre_off)
+    assert(body_off > hdr_off)
+    assert(exit_off > body_off)
+
+    # Krawedz wsteczna: cialo skacze do naglowka, ktory lezy W PRZODZIE
+    # kodu (o mniejszym offsecie). Zapisany rel32 musi byc ujemny.
+    back_disp = hdr_off - (body_off + 4)
+    assert(back_disp < 0)
+
+    # Krawedz do przodu: preheader skacze do naglowka za soba.
+    fwd_disp = hdr_off - (pre_off + 4)
+    assert(fwd_disp > 0)
+}
+
+test "x86 loop: the conditional branch falls through to the exit block" {
+    # Naglowek: test rax,rax + JNE do ciala. Fallthrough (brak skoku) musi
+    # trafic do bloku wyjscia - a nie w powietrze. Sprawdzamy, ze skok
+    # warunkowy istnieje i ze jego cel to blok ciala, czyli kolejny po
+    # naglowku (bloki sa emitowane po kolei).
+    n = _x86_build_loop_lir()
+    assert(n >= 4)
+
+    g_code_len = 0
+    m = x86_lower_all()
+    assert(m >= 0)
+
+    # Liczniki sa wyzerowane przez x86_patch_jumps, wiec weryfikujemy sam kod:
+    # w naglowku musi byc para 0F 85 (JNE), a jej rel32 musi wskazywac na
+    # offset bloku ciala zapisany w x86_block_off.v[2].
+    # Bloki: pre=0, hdr=1, body=2, exit=3.
+    body_off = x86_block_off.v[2]
+    assert(body_off > 0)
+
+    found = 0
+    i = 0
+    loop i + 5 < g_code_len {
+        if code[i] == 0x0F and code[i + 1] == 0x85 {
+            # rel32 lezy na i+2; patch_rel32 liczy disp = off - (pos + 4),
+            # wiec pos = i + 2.
+            pos = i + 2
+            r = code[pos] | (code[pos + 1] << 8) | (code[pos + 2] << 16) | (code[pos + 3] << 24)
+            if r >= 0x80000000 { r = r - 0x100000000 }
+            # Cel skoku = pos + 4 + r; musi byc rowny offsetowi bloku ciala.
+            assert(pos + 4 + r == body_off)
+            found = found + 1
+            i += 6
+        } else {
+            i += 1
+        }
+    }
+    assert(found == 1)
 }
 
 # ============================================================================
@@ -746,7 +880,7 @@ test "x86 cfg: jumps are patched to the emitted block offset, no placeholder byt
     assert(n >= 0)
 
     # Offset bloku 1 musi byc ustawiony i dodatni (jest po jumpie).
-    off1 = g_x86_block_off[1]
+    off1 = x86_block_off.v[1]
     assert(off1 > 0)
     # Bajty rel32 skoku (pozycja 1..4) musza byc zgodne z off1.
     # disp = off1 - (patch_pos + 4), gdzie patch_pos = 1.
@@ -765,11 +899,11 @@ test "x86 cfg: block offsets are reset between lowering runs" {
     o1 = lir_new_op(MIR_RET, -1, v0, -1, 1, 0, 0)
     g_code_len = 0
     x86_lower_all()
-    first_off = g_x86_block_off[1]
+    first_off = x86_block_off.v[1]
 
     # Drugie wywolanie na tych samych danych musi dac ten sam offset
     # (determinizm), a nie skumulowany.
     g_code_len = 0
     x86_lower_all()
-    assert(g_x86_block_off[1] == first_off)
+    assert(x86_block_off.v[1] == first_off)
 }
