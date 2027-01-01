@@ -58,10 +58,24 @@ fn verify_mir() -> i64 {
         }
         d = mir_op.dst[oi]
         if d >= g_mir_val_cnt { return 7106 }
-        r = _chk_operand(mir_op.a[oi], oi)
-        if r != 0 { return r }
-        r = _chk_operand(mir_op.b[oi], oi)
-        if r != 0 { return r }
+        # Generyczny test operandu zaklada, ze a i b sa wartosciami MIR. Dla
+        # czesci opcode'ow tak NIE jest, i trzymanie ich w tych polach jest
+        # celowe (patrz komentarze przy mir_new_op w 46_mir.core):
+        #   MIR_BR   - a = wartosc warunku, b = blok docelowy (succ_t)
+        #   MIR_JUMP - a = blok docelowy
+        #   MIR_CALL - a = indeks w lancuchu mir_arg, b = offset nazwy funkcji
+        #              w buforze zrodlowym (duza liczba, nie wartosc)
+        # Bez tego rozroznienia kazdy wywolanie funkcji wbudowane w cialo petli
+        # konczylo sie falszywym E7106 "operand index out of range".
+        opk = mir_op.op[oi]
+        if opk != MIR_JUMP and opk != MIR_CALL {
+            r = _chk_operand(mir_op.a[oi], oi)
+            if r != 0 { return r }
+        }
+        if opk != MIR_BR and opk != MIR_CALL {
+            r = _chk_operand(mir_op.b[oi], oi)
+            if r != 0 { return r }
+        }
         # E7107: lokalizacja zrodla wymagana na operacji uzytkownika
         if mir_op.src_tok[oi] < 0 { return 7107 }
         oi += 1

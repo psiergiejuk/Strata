@@ -209,7 +209,6 @@ fn _irp_is_outside_subset(ti: i64) -> i64 {
         if _irp_tok_is(ti, "fn") == 1 { return 1 }
         if _irp_tok_is(ti, "return") == 1 { return 1 }
         if _irp_tok_is(ti, "while") == 1 { return 1 }
-        if _irp_tok_is(ti, "for") == 1 { return 1 }
         # UWAGA: `loop` NIE jest juz pomijany - jest budowany jako HIR_LOOP
         # przez _irp_try_build_loop ponizej. Pomijanie go sprawialo, ze backend
         # mial CFG, ale front end nie mial czym go nakarmic.
@@ -272,7 +271,6 @@ fn _irp_build_fn_hir(fi: i64) -> i64 {
         # Rozpoznajemy tutaj, bo hir_build_expr nie zna slowa `if` i zwrocilby -1.
         if _irp_tok_is(ti, "if") == 1 {
             iff = hir_build_if(ti)
-            file_write(2, "\n", 1)
             if iff < 0 {
                 g_irp_skipped = g_irp_skipped + 1
                 ti += 1
@@ -281,6 +279,20 @@ fn _irp_build_fn_hir(fi: i64) -> i64 {
             built += 1
             g_irp_exprs = g_irp_exprs + 1
             # hir_build_if ustawia g_hir_end na token PO zamykajacym `}`.
+            if g_hir_end > ti { ti = g_hir_end } else { ti += 1 }
+            continue
+        }
+        # Petla licznikowa: `for <i> in <lo> .. <hi> { <body> }`. Rozpoznajemy
+        # tutaj, bo hir_build_expr nie zna slowa `for` i zwrocilby -1.
+        if _irp_tok_is(ti, "for") == 1 {
+            fr = hir_build_for(ti)
+            if fr < 0 {
+                g_irp_skipped = g_irp_skipped + 1
+                ti += 1
+                continue
+            }
+            built += 1
+            g_irp_exprs = g_irp_exprs + 1
             if g_hir_end > ti { ti = g_hir_end } else { ti += 1 }
             continue
         }
