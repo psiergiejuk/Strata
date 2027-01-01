@@ -178,6 +178,20 @@ def run_strata(allow_software=False):
             kv = dict(re.findall(r"(\w+)=([\d.]+)", line))
             n, parsed = parse_strata_line(kv)
             results[n] = parsed
+        elif line.startswith("STRATA_GPU_ALLOC_FAIL"):
+            # A missing row used to be indistinguishable from a missing
+            # measurement: the table printed "—" and the reader had no way to
+            # know whether STRATA was slow or never ran. These lines say which
+            # size failed and on which allocation, so the table can say it too.
+            kv = dict(re.findall(r"(\w+)=([\d.]+)", line))
+            n = kv.get("size", "?")
+            results.setdefault(n, {"alloc_fail": True, "detail": line})
+    # Report the missing sizes explicitly, before the table, because a blank
+    # column is otherwise read as a slow one.
+    for n in (512, 1024):
+        if n not in results:
+            print(f"[STRATA] size={n}: NO RESULT LINE — benchmark did not report "
+                  f"this size (see STRATA_GPU_ALLOC_FAIL / ALLOC_WARN above)")
     return results
 
 
@@ -465,7 +479,13 @@ def print_table(strata_res, torch_res, torch_label, llama_res, llama_label):
     print("          po stronie STRATY into — różnicę widać w wierszu „allocation overhead”.")
     for n in (512, 1024):
         print(f"\n### {n}x{n} f32")
-        it_s = strata_res.get(n, {}).get("iters", "?")
+        _s = strata_res.get(n, {})
+        if _s.get("alloc_fail"):
+            print("  STRATA: ALKACJA NIE POWIODŁA SIĘ — ten rozmiar nie został zmierzony")
+            print(f"  {_s.get('detail', '')}")
+        elif not _s:
+            print("  STRATA: BRAK WYNIKU — benchmark nie wydrukował tego rozmiaru")
+        it_s = _s.get("iters", "?")
         it_t = torch_res.get(n, {}).get("iters", "?")
         print(f"_iters: STRATA {it_s}, PyTorch {it_t}; warmup: "
               f"STRATA {strata_res.get(n, {}).get('warmup', '?')}, PyTorch {torch_res.get(n, {}).get('warmup', '?')}_")

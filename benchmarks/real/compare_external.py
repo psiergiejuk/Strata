@@ -828,6 +828,25 @@ def bench_ml_tensorflow():
         return None
     gpus = tf.config.list_physical_devices("GPU")
     dev = "GPU" if gpus else "CPU"
+    # A listed GPU is not a working GPU. TensorFlow prints
+    # "Could not find cuda drivers on your machine, GPU will not be used" and
+    # then falls back to the CPU, while `list_physical_devices("GPU")` still
+    # returns a device in some builds - so the header said "TensorFlow(... GPU)"
+    # for a run that never touched the device. That is the one label that decides
+    # whether a comparison is meaningful, and it was wrong in the direction that
+    # flatters the framework.
+    #
+    # Ask the runtime what it actually placed the tensors on, instead of what it
+    # enumerated. A real device answers with a /device:GPU:0 placement; the
+    # fallback answers with /device:CPU:0.
+    if dev == "GPU":
+        try:
+            probe = tf.constant([1.0, 2.0, 3.0])
+            placed = str(probe.device)
+            if "GPU" not in placed:
+                dev = f"CPU (listed GPU not usable: {placed})"
+        except Exception:
+            dev = "CPU (GPU probe failed)"
     res = {"device": dev, "ver": tf.__version__}
 
     # 0) CPU Transformer Block (S=128, D=256, H=8, FFN=1024) — force CPU even on GPU hosts

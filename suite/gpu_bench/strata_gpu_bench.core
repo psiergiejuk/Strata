@@ -105,6 +105,16 @@ fn _bench_size(n: i64, iters: i64) -> i64 {
     tB = tensor.from_f64_to_f32(tensor.rand_uniform_2d(n, n, 22, 0.5))
     tW2 = tensor.from_f64_to_f32(tensor.rand_uniform_2d(n, n, 33, 0.5))
 
+    # Every allocation is checked, and a failure is reported by name.
+    #
+    # Without these checks a failed allocation returns handle 0 and the benchmark
+    # keeps going: the operations on a null handle produce nothing, and on the
+    # 1024x1024 pass the whole `STRATA_GPU_RESULT` line never gets printed. That
+    # is what happened on the user's T4 - the 512x512 line appeared, the 1024 one
+    # vanished, and the comparison table showed a blank STRATA column while
+    # PyTorch and llama.cpp both reported numbers for 1024. A blank column reads
+    # as "slow", when the truth is "not measured", and nothing in the output said
+    # which.
     gA = tensor_gpu.from_cpu(tA)
     gB = tensor_gpu.from_cpu(tB)
     gW2 = tensor_gpu.from_cpu(tW2)
@@ -114,6 +124,17 @@ fn _bench_size(n: i64, iters: i64) -> i64 {
     gOut = tensor_gpu.empty(n, n)
     gA16 = tensor_gpu.to_fp16(gA)
     gB16 = tensor_gpu.to_fp16(gB)
+
+    if gA == 0 or gB == 0 or gW2 == 0 or gC == 0 or gH == 0 or gY == 0 or gOut == 0 {
+        print("STRATA_GPU_ALLOC_FAIL size={n} reason=buffer (gA={gA} gB={gB} gW2={gW2} gC={gC} gH={gH} gY={gY} gOut={gOut})")
+        tensor.ctx_reset(mk)
+        return 0 - 1
+    }
+    # fp16 buffers are optional: a backend without fp16 support still produces a
+    # valid fp32 measurement, so this is reported and skipped rather than fatal.
+    if gA16 == 0 or gB16 == 0 {
+        print("STRATA_GPU_ALLOC_WARN size={n} reason=fp16 (gA16={gA16} gB16={gB16}) fp16_row=skipped")
+    }
 
     # Rozgrzewka: ta sama liczba iteracji co w runnerze PyTorch (BENCH_WARMUP) dla wszystkich operacji.
     _z = tensor_gpu.batch_begin()
