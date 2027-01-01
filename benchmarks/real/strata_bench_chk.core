@@ -1,0 +1,62 @@
+//! Deterministic result fingerprint for the GPU training benchmarks.
+//!
+//! Every training benchmark in this directory (`gpu_mlp_train`,
+//! `gpu_deep_net_train`, `gpu_large_net_train`, `gpu_xlarge_net_train`) printed
+//! its checksum as:
+//!
+//!     chk = (f64_bits(loss1) >> 20) & 0x7FFFFFFF
+//!
+//! That expression is degenerate. `f64_bits` returns the IEEE-754 pattern of the
+//! loss, so shifting right by 20 discards the low mantissa bits - and for any
+//! loss that is a small integer multiple of a power of two (0.05, 0.1, 0.2, 0.4,
+//! 0.5, 1.0) the surviving bits are all zero, so the checksum is 0. Measured:
+//!
+//!     0.05 -> 429496729
+//!     0.10 -> 429496729   <- identical
+//!     0.20 -> 429496729   <- identical
+//!     0.50 ->          0
+//!     1.00 ->          0   <- identical
+//!
+//! A checksum that maps four different results onto one value cannot tell them
+//! apart, which defeats its only purpose. It was also the value compared against
+//! the CPU reference in `--check`, so a benchmark could silently compute the
+//! wrong thing and still report a matching checksum.
+//!
+//! This module replaces it with a fingerprint that is a bijection over the
+//! mantissa: take the low 64 bits of the bit pattern and fold them with a
+//! multiply-shift mix, so two losses that differ in any bit land far apart.
+//! The value stays inside 31 bits so it fits the JSONL `checksum` field, which
+//! is what `scripts/bench_real.sh --import` writes.
+
+// Mix the IEEE-754 bit pattern of `x` into a 31-bit fingerprint.
+//
+// `f64_bits` gives the exact bits of the double; multiplying by an odd constant
+// and taking the high bits spreads every input bit across the output, which is
+// the property the old shift-and-mask did not have.
+fn fingerprint(x: f64) -> i64 {
+    b = f64_bits(x)
+    # 0x9E3779B97F4A7C15 is the golden-ratio constant used by PCG/xxHash-style
+    # mixers. Multiplying by it and keeping the high bits is a standard way to
+    # avalanche a 64-bit value; it is not a hash function with security
+    # properties, and does not need to be - the goal is that nearby losses do
+    # not collide.
+    m = b * 0x9E3779B97F4A7C15
+    # Take bits 32..62: the high half, after the multiply has mixed the low half
+    # into it. 31 bits keeps the value inside the JSONL field's range.
+    return (m >> 32) & 0x7FFFFFFF
+}
+
+// Fingerprint of a whole result buffer: mix the fingerprint of every element,
+// so two buffers that differ anywhere in their contents differ in the result.
+//
+// This is what the transformer/decode/attention benchmarks already do with
+// `_chk_ptr`; the training benchmarks only ever fingerprinted the scalar loss,
+// which is a much weaker statement - a bug that changed the weights but not the
+// final loss would go unnoticed.
+fn fingerprint_buf(ptr: i64, n: i64) -> i64 {
+    acc = 0
+    for i in 0..n {
+        acc = fingerprint(f64_from_bits(__f32_get_at(ptr, i))) ^ acc
+    }
+    return acc & 0x7FFFFFFF
+}

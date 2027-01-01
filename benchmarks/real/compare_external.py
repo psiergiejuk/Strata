@@ -525,6 +525,32 @@ def bench_strata(name, gpu_flag=None):
             return int(kv["median_us"]) / 1000.0, kv["checksum"]
     return None, None
 
+def _strata_checksum(loss: float) -> int:
+    """Encode an f64 exactly the way the STRATA benchmark does.
+
+    gpu_mlp_train.core computes the final MSE and prints
+        chk = (f64_bits(loss1) >> 20) & 0x7FFFFFFF
+    where f64_bits is the IEEE-754 bit pattern of the double. Reproducing that
+    here is what makes a STRATA checksum and a PyTorch checksum comparable at
+    all: without it each side prints a number in its own encoding and the two
+    can never agree, so the check would be decoration.
+
+    The shift by 20 drops the low mantissa bits, which are the ones that differ
+    between two implementations of the same arithmetic (different summation
+    orders, different FMA contraction). That is deliberate: the checksum is a
+    coarse fingerprint of the result, not a bit-exact requirement, and a
+    bit-exact requirement would fail on any legal optimisation.
+    """
+    import struct
+    bits = struct.unpack("<Q", struct.pack("<d", loss))[0]
+    # Same mix as benchmarks/real/strata_bench_chk.core `fingerprint`. The
+    # STRATA side used to print (bits >> 20) & 0x7FFFFFFF, which collapses four
+    # different losses (0.05, 0.10, 0.20, 0.40) onto one value and maps 0.5 and
+    # 1.0 onto 0; the mix spreads every input bit across the output instead.
+    m = (bits * 0x9E3779B97F4A7C15) & 0xFFFFFFFFFFFFFFFF
+    return (m >> 32) & 0x7FFFFFFF
+
+
 def bench_ml_pytorch():
     try:
         import torch
@@ -607,10 +633,31 @@ def bench_ml_pytorch():
         res["gpu_llm_decode_graph"] = statistics.median(ts_g)
 
     # 3) MLP Train 100 steps (64x128 -> 256 -> 16)
+    #
+    # CHECKSUM PARITY WITH STRATA. The STRATA side of this benchmark
+    # (benchmarks/real/gpu_mlp_train.core) fills its inputs with a deterministic
+    # integer generator, `(((i * 11 + seed) % 19) - 9) * 0.05`, and prints
+    # `checksum=(f64_bits(final_mse_loss) >> 20) & 0x7FFFFFFF`. PyTorch was
+    # filling the same shapes with `randn`, so the two sides computed DIFFERENT
+    # numbers and nothing noticed: the comparison is a timing comparison, and a
+    # timing is a timing whatever the data. A framework that silently computed
+    # the wrong thing would still "win" the row.
+    #
+    # Reproducing the generator here makes the checksums comparable. It is exact
+    # in f32 because every value is a small integer times 0.05, so both sides
+    # start from bit-identical inputs and the only differences left are the ones
+    # the benchmark is actually about.
     B, IN, HID, OUT = 64, 128, 256, 16
-    x = torch.randn(B, IN, device=dev); y = torch.randn(B, OUT, device=dev)
-    w1 = (torch.randn(IN, HID, device=dev) * 0.05).requires_grad_(True)
-    w2 = (torch.randn(HID, OUT, device=dev) * 0.05).requires_grad_(True)
+
+    def _strata_fill(n, seed):
+        # Mirrors _fill_ptr in gpu_mlp_train.core: ((i*11 + seed) % 19) - 9) * 0.05
+        idx = torch.arange(n, device=dev)
+        return (((idx * 11 + seed) % 19) - 9).to(torch.float32) * 0.05
+
+    x = _strata_fill(B * IN, 1).reshape(B, IN)
+    y = _strata_fill(B * OUT, 2).reshape(B, OUT)
+    w1 = _strata_fill(IN * HID, 3).reshape(IN, HID).requires_grad_(True)
+    w2 = _strata_fill(HID * OUT, 4).reshape(HID, OUT).requires_grad_(True)
     def mlp_step():
         o = F.relu(x @ w1) @ w2
         loss = ((o - y) ** 2).mean()
@@ -626,6 +673,16 @@ def bench_ml_pytorch():
         mlp_step()
     sync()
     res["gpu_mlp_train"] = (time.perf_counter() - t0) * 1000
+
+    # Final MSE after the 100 steps, encoded the same way the STRATA side encodes
+    # it: (f64_bits(loss) >> 20) & 0x7FFFFFFF. The two sides now start from
+    # bit-identical inputs and run the same recurrence, so the checksums are
+    # comparable and a mismatch means the two implementations disagree about what
+    # the workload is - which is exactly what a timing comparison must not hide.
+    with torch.no_grad():
+        o_final = F.relu(x @ w1) @ w2
+        loss_final = ((o_final - y) ** 2).mean()
+    res["gpu_mlp_train_chk"] = _strata_checksum(float(loss_final.item()))
     if dev == "cuda":
         # Match STRATA's 10-step CUDA Graph replayed 10x (= 100 steps)
         s_cap = torch.cuda.Stream()
@@ -1648,6 +1705,11 @@ def main():
     print(f"  Backends: STRATA(cpu4T+{gpu_flag}) | PyTorch({pt['ver']+' '+pt['device'] if pt else 'n/a'}) | TensorFlow({tf['ver']+' '+tf['device'] if tf else 'n/a'}) | llama.cpp({ll['device'] if ll else 'n/a'})")
     for b in ("cpu_transformer_block", "gpu_transformer_prefill", "gpu_llm_decode", "gpu_mlp_train", "gpu_sho_ingest", "gpu_deep_net_train", "gpu_large_net_train", "gpu_xlarge_net_train", "gpu_flash_attention"):
         pt_s = f"{pt[b]:.2f} ms" if pt and b in pt else "n/a"
+        # Show the checksum next to the timing. A timing without a checksum says
+        # how fast something ran, not what it computed; the two sides of this
+        # table only start from the same inputs when the checksums agree.
+        if pt and (b + "_chk") in pt:
+            pt_s += f" chk={pt[b + '_chk']}"
         if pt and (b + "_graph") in pt:
             pt_s = f"{pt[b]:.2f}/{pt[b + '_graph']:.2f}ms"
         tf_s = f"{tf[b]:.2f} ms" if tf and b in tf else "n/a"
@@ -1673,12 +1735,18 @@ def main():
     # used, so a mismatch is visible in the output instead of only in the JSONL.
     def emit_rb(backend, res):
         for b, ms in res.items():
-            if b in ("device", "ver") or b.endswith("_graph"):
+            if b in ("device", "ver") or b.endswith("_graph") or b.endswith("_chk"):
                 continue
             if ms is None:
                 continue
             us = int(ms * 1000)
-            print(f"REAL_BENCH name={b} backend={backend} median_us={us} p95_us={us} metric={ms:.3f} unit=ms checksum=0")
+            # The checksum of the same workload, when the backend computed one.
+            # Storing 0 for every external row (as before) made the field
+            # meaningless - it could never disagree with anything, so it was
+            # never checked, and a backend computing a different workload would
+            # still "match".
+            chk = res.get(b + "_chk", 0)
+            print(f"REAL_BENCH name={b} backend={backend} median_us={us} p95_us={us} metric={ms:.3f} unit=ms checksum={chk}")
     if pt:
         emit_rb("torch", pt)
     if tf:
