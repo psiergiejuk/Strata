@@ -312,10 +312,26 @@ fn _bench_size(n: i64, iters: i64) -> i64 {
     _z = tensor_gpu.release(gOut); _z = tensor_gpu.release(gY); _z = tensor_gpu.release(gH); _z = tensor_gpu.release(gC)
     _z = tensor_gpu.release(gW2); _z = tensor_gpu.release(gB); _z = tensor_gpu.release(gA)
     _z = tensor.ctx_reset(mk)
+    # `ctx_reset` only rewinds the tape pointer; the memory the tape recorded
+    # stays reserved. `ctx_destroy` + `ctx_new` is what actually returns it, and
+    # it is what lets the next size start from a clean arena instead of
+    # accumulating. Without this the 1024 pass began with the 512 pass's ~12 MB
+    # still resident, which is exactly the margin that was missing.
+    tensor.ctx_destroy()
+    _z = tensor.ctx_new(128 * 1024 * 1024)
     return 0
 }
 
-_z = tensor.ctx_new(64 * 1024 * 1024)
+# 128 MB, not 64. `ctx_reset` only rewinds the tape pointer - it does not
+# release the memory the tape recorded - so allocations made by the 512x512
+# pass are still resident when the 1024x1024 pass starts. The 512 pass leaves
+# about 12 MB behind (7 f32 tensors, 2 fp16 tensors, 4 verification buffers),
+# and the 1024 pass needs about 52 MB. That is 64 MB of a 64 MB arena: exactly
+# at the limit, and over it once the arena's own bookkeeping is counted. The
+# allocation then fails, the result line is never printed, and the comparison
+# table shows a blank STRATA column - which reads as "slow" when the truth is
+# "not measured".
+_z = tensor.ctx_new(128 * 1024 * 1024)
 _z = tensor_gpu.init()
 # CUDA is tried first and silently falls back to Vulkan. If it failed, say why *before* the banner
 # shows a backend that is not the one the numbers are meant to measure.

@@ -155,6 +155,14 @@ def parse_strata_line(kv):
         "alloc_ms": ms("alloc_ns"),
         "gflops": float(kv.get("gemm_gflops_x10", 0)) / 10.0,
         "fp16_gflops": float(kv.get("fp16_gflops_x10", 0)) / 10.0,
+        # These are read with .get() rather than kv[...] because a key can be
+        # absent for two different reasons, and only one of them is an error:
+        # the benchmark did not compute that checksum at all, or it computed a
+        # value the regex could not parse. Indexing a missing key used to raise
+        # KeyError out of the whole loop, which silently discarded BOTH result
+        # sizes - the table showed a blank STRATA column for 512 and 1024 while
+        # PyTorch and llama.cpp reported numbers, and the only clue was a
+        # "BRAK WYNIKU" line that looked like a benchmark failure.
         "chk": {k[:-9]: int(v) for k, v in kv.items() if k.endswith("_chk_x1e3")},
         "err": {k[:-9]: int(v) for k, v in kv.items() if k.endswith("_err_x1e6")},
     }
@@ -175,7 +183,7 @@ def run_strata(allow_software=False):
     results = {}
     for line in p.stdout.splitlines():
         if line.startswith("STRATA_GPU_RESULT"):
-            kv = dict(re.findall(r"(\w+)=([\d.]+)", line))
+            kv = dict(re.findall(r"(\w+)=(-?[\d.]+)", line))
             n, parsed = parse_strata_line(kv)
             results[n] = parsed
         elif line.startswith("STRATA_GPU_ALLOC_FAIL"):
@@ -183,7 +191,7 @@ def run_strata(allow_software=False):
             # measurement: the table printed "—" and the reader had no way to
             # know whether STRATA was slow or never ran. These lines say which
             # size failed and on which allocation, so the table can say it too.
-            kv = dict(re.findall(r"(\w+)=([\d.]+)", line))
+            kv = dict(re.findall(r"(\w+)=(-?[\d.]+)", line))
             n = kv.get("size", "?")
             results.setdefault(n, {"alloc_fail": True, "detail": line})
     # Report the missing sizes explicitly, before the table, because a blank
@@ -451,7 +459,7 @@ def run_llama(build_llama: bool):
     results = {}
     for line in p.stdout.splitlines():
         if line.startswith("LLAMA_RESULT"):
-            kv = dict(re.findall(r"(\w+)=([\d.]+)", line))
+            kv = dict(re.findall(r"(\w+)=(-?[\d.]+)", line))
             n = int(kv["size"])
             results[n] = {
                 "gemm_ms": float(kv["gemm"]),
@@ -561,7 +569,12 @@ def self_test():
     jednostek przechodziła niezauważona do momentu ręcznego uruchomienia na GPU).
     """
     import re as _re
-    kv = dict(_re.findall(r"(\w+)=([\d.]+)", SAMPLE_LINE))
+    # The same pattern run_strata uses, including the optional minus. A checksum
+    # is a sum of the result buffer, so it can be negative; the earlier pattern
+    # here and in the runner was `[\d.]+`, which dropped the sign and then lost
+    # the key entirely, so `kv["gemm_chk_x1e3"]` raised KeyError out of the
+    # parsing loop and both result sizes disappeared from the table.
+    kv = dict(_re.findall(r"(\w+)=(-?[\d.]+)", SAMPLE_LINE))
     n, r = parse_strata_line(kv)
     assert n == 512, n
     assert r["iters"] == 20 and r["warmup"] == 32, r
@@ -569,6 +582,13 @@ def self_test():
     assert abs(r["gemm_alloc_ms"] - 3.0) < 1e-9, r["gemm_alloc_ms"]
     assert abs(r["gflops"] - 6.7) < 1e-9, r["gflops"]
     assert r["chk"]["gemm"] == 123456789 and r["err"]["gemm"] == 3, (r["chk"], r["err"])
+    # A negative checksum must survive parsing. The real T4 output had
+    # gemm_chk_x1e3=-344100944, and a pattern without the minus sign dropped the
+    # key, which took the whole STRATA column with it.
+    kv_neg = dict(_re.findall(r"(\w+)=(-?[\d.]+)",
+                              "STRATA_GPU_RESULT size=512 iters=20 gemm_chk_x1e3=-344100944"))
+    _, r_neg = parse_strata_line(kv_neg)
+    assert r_neg["chk"]["gemm"] == -344100944, r_neg["chk"]
     # Kolejność kluczy w linii nie ma znaczenia (dict), ale brak `iters` musi być głośny.
     try:
         parse_strata_line({"size": "512"})
