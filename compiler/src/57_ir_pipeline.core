@@ -226,6 +226,7 @@ var g_irp_errors: i64
 # etap 2, zeby przepisac decyzje inliningowa do mir_fn.inl_expr.
 var g_irp_cur_fid: i64
 
+
 # Czy token o indeksie i to slowo kluczowe o podanym tekscie?
 fn _irp_tok_is(ti: i64, kw: []u8) -> i64 {
     if ti < 0 or ti >= g_tok_cnt { return 0 }
@@ -481,7 +482,6 @@ fn ir_pipeline_build() -> i64 {
     # Przydzial rejestrów jest na poziomie LIR, wiec zostaje po obnizeniu.
     g_irp_mir_before = g_mir_op_cnt
     mir_opt_run()
-    sched_run()
     g_irp_mir_after = g_mir_op_cnt
 
     # Etap 3: LIR z MIR.
@@ -489,6 +489,20 @@ fn ir_pipeline_build() -> i64 {
     if l < 0 {
         g_irp_errors = g_irp_errors + 1
     }
+
+    # Etap 3a: harmonogram na LIR.
+    #
+    # WAZNE: sched_run() MUSI byc PO lir_lower_all(), nie przed. Harmonogram
+    # czyta lir_op.op/block (sched_height, _sched_ready, sched_block), a nie
+    # mir_op - to jest list scheduler na poziomie LIR, bo dopiero tam sa jawne
+    # vregi i kolejnosc operacji w bloku. Wczesniej byl wolany razem z
+    # mir_opt_run(), czyli ZANIM LIR w ogole powstal: g_lir_op_cnt bylo 0,
+    # petla w sched_block nie wykonywala sie wcale, remaining bylo 0 i
+    # sched_run() zwracalo 0. Nie crashowalo, nie dawalo bledu - po prostu
+    # nie robilo nic. To jest ten sam ksztalt bledu co przy snapshotcie IR:
+    # funkcja wołana w zlym miejscu zachowuje sie "poprawnie" i nikt nie
+    # zauwaza, ze jest martwa.
+    g_irp_sched_ops = sched_run()
 
     # Etap 3b: przydzial rejestrów na LIR.
     alloc_run()

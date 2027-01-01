@@ -257,3 +257,27 @@ test "target_gpr_count: arm64 exposes more GPRs than x86-64" {
     x = target_gpr_count()
     assert(a > x)
 }
+
+test "target_init: cost hook returns distinct costs per op on the active target" {
+    target_init()
+    # x86-64 domyslnie: ADD=1, MUL=3, DIV=20. Rozne liczby to sens kosztu -
+    # gdyby wszystkie byly rowne, harmonogram nie mialby czego porzadkowac.
+    assert(target_op_cost(MIR_ADD) == 1)
+    assert(target_op_cost(MIR_MUL) == 3)
+    assert(target_op_cost(MIR_DIV) == 20)
+    assert(target_op_cost(MIR_MUL) > target_op_cost(MIR_ADD))
+    assert(target_op_cost(MIR_DIV) > target_op_cost(MIR_MUL))
+    # Szerokosc wektora musi byc znana, zeby wybór kernela mial na czym stac.
+    assert(target_vec_bits() == 128)
+    assert(target_has_fpu() == 1)
+    assert(target_gpr_count() == 14)
+}
+
+test "target_init: RV32 has no vector unit and no FPU" {
+    target_init()
+    g_rv32 = 1
+    assert(target_vec_bits() == 0)
+    assert(target_has_fpu() == 0)
+    assert(target_gpr_count() == 32)
+    g_rv32 = 0
+}

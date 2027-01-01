@@ -4389,7 +4389,7 @@ printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS target_gpr_count: arm64 exposes mo
 # test is a regression that must be seen.
 printf '%s\n' "$SELFTEST_OUT" | grep -q '^FAIL' && { printf '%s\n' "$SELFTEST_OUT" | grep '^FAIL' | head -5; echo "FAIL: selftest emitted a failing test line"; exit 1; }
 SELFTEST_PASS=$(printf '%s\n' "$SELFTEST_OUT" | grep -c '^PASS ')
-[ "$SELFTEST_PASS" -ge 185 ] || { echo "FAIL: selftest passed only $SELFTEST_PASS cases, expected at least 185"; exit 1; }
+[ "$SELFTEST_PASS" -ge 188 ] || { echo "FAIL: selftest passed only $SELFTEST_PASS cases, expected at least 188"; exit 1; }
 
 # Phase 2 exit criterion: old and new paths produce equivalent observable
 # results. --ir-pipeline must emit a bit-identical binary, because the staged IR

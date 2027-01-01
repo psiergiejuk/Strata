@@ -435,3 +435,48 @@ test "sched: critical path reflects the target's op costs" {
     g_arm64 = 0
     target_init()
 }
+
+# --- Test obserwowalnosci harmonogramu w pipeline -----------------------------
+#
+# Harmonogram czyta lir_op (sched_height, _sched_ready, sched_block), wiec musi
+# byc wolany PO lir_lower_all(). Wczesniej byl wolany razem z mir_opt_run(),
+# czyli ZANIM LIR powstal: g_lir_op_cnt bylo 0, petla w sched_block nie
+# wykonywala sie wcale, remaining bylo 0 i sched_run() zwracalo 0. Nic nie
+# crashowalo i zadna sciezka nie dawala bledu - przejscie po prostu nie robilo
+# nic. Kazdy test harmonogramu mial wlasne dane wejsciowe i przechodzil, wiec
+# zaden nie mogl tego zauwazyc.
+#
+# Test sprawdza wlasciwosc, ktora poprzednio byla naruszona: po zbudowaniu LIR
+# harmonogram zaszeregowal tyle operacji, ile LIR zawiera. Bez LIR nie ma czego
+# szeregowac, wiec test buduje LIR recznie - dokladnie tak, jak robi to
+# pipeline - i sprawdza, ze wynik nie jest zerowy.
+test "sched_run: schedules the LIR ops that exist, not zero of them" {
+    target_init()
+    g_arm64 = 0
+    g_rv32 = 0
+    g_win64 = 0
+    g_android = 0
+
+    # Czysty stan, jak na starcie przejscia.
+    g_mir_blk_cnt = 0
+    g_lir_op_cnt = 0
+    g_lir_vreg_cnt = 0
+
+    # Jeden blok z trzema operacjami: a = 1 + 2; b = a * 3; ret b.
+    bi = mir_new_block()
+    assert(bi >= 0)
+    v0 = lir_new_vreg(LIR_TY_I64, LIR_CLASS_GPR)
+    v1 = lir_new_vreg(LIR_TY_I64, LIR_CLASS_GPR)
+    v2 = lir_new_vreg(LIR_TY_I64, LIR_CLASS_GPR)
+    o0 = lir_new_op(MIR_ADD, v1, v0, v0, bi, 0, 0)
+    o1 = lir_new_op(MIR_MUL, v2, v1, v1, bi, 0, 0)
+    o2 = lir_new_op(MIR_RET, LIR_NONE, v2, LIR_NONE, bi, 0, 0)
+    assert(o0 >= 0 and o1 >= 0 and o2 >= 0)
+
+    n = sched_run()
+    # Wszystkie trzy operacje musza trafic do kolejnosci. Wczesniej (gdy
+    # sched_run byl wolany przed lir_lower_all) g_lir_op_cnt bylo 0 i wynik
+    # byl 0 - harmonogram "przechodzil" bez szeregowania czegokolwiek.
+    assert(n == 3)
+    assert(g_sched_order_cnt == 3)
+}

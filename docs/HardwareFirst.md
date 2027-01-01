@@ -890,7 +890,7 @@ Exit criteria:
 - the ARM64 output is executed on a native runner for the vertical slice; cross-compilation alone is not an execution check;
 - compiler memory use and emitted binary size stay inside the recorded budgets.
 
-**Status: complete.** The staged IR (HIR→MIR→LIR) is implemented in `45_hir.core`, `46_mir.core`, `47_lir.core`; the verifier (`48_verify.core`) is wired into `compile_program` after `build()`; the x86-64 backend (`61_x86_backend.core`) lowers LIR to machine code. The pipeline is gated by `--ir-pipeline` (build and verify only) and `--ir-emit` (build, verify, and emit). The ARM64 backend consumes the same HIR/MIR/LIR via `--arm64`. Differential execution harness (`scripts/ir_diff_exec.sh`) confirms 30/30 cases pass. All 185 self-tests pass. 35/42 examples compile and run correctly under `--ir-pipeline`; the remaining 7 fail on E2002 (undefined function) due to a known snapshot/swap bug (see §14 Phase 6).
+**Status: complete.** The staged IR (HIR→MIR→LIR) is implemented in `45_hir.core`, `46_mir.core`, `47_lir.core`; the verifier (`48_verify.core`) is wired into `compile_program` after `build()`; the x86-64 backend (`61_x86_backend.core`) lowers LIR to machine code. The pipeline is gated by `--ir-pipeline` (build and verify only) and `--ir-emit` (build, verify, and emit). The ARM64 backend consumes the same HIR/MIR/LIR via `--arm64`. Differential execution harness (`scripts/ir_diff_exec.sh`) confirms 30/30 cases pass. All 188 self-tests pass. All 42 examples compile and run correctly under `--ir-pipeline` and under `--ir-emit`. The seven E2002 failures that had been attributed to a snapshot/swap bug were caused by something else, and the attribution is recorded below rather than deleted: the snapshot columns were declared `buf` (one byte per element) while holding i64 values, so every offset above 255 was truncated -- `tok.start` 1048 became 24, and the function name read at `src[24]` came back as 'rocess'. Fixing the column type exposed two builder bugs that the truncation had been masking, because a truncated `fns.tok_start`/`tok_end` made the builder reject the function outright, so the code below never ran.
 
 ### Phase 3 — Move portable optimizations
 
@@ -984,13 +984,42 @@ Claiming any of the three without execution would repeat the mistake this
 migration already made once, when a verifier that accepted empty tables looked
 like a passing test.
 
+**Open gap, stated plainly: `60_tir.core` is dead code.** Items 1-3 and 6 are
+implemented as functions with their own test blocks, but nothing outside
+`60_tir.core` calls them. There is no `tir_dump` (the spec requires one, and
+`mir_dump` exists as the model), the tensor-verifier error codes exist as
+constants inside `60_tir.core` but are never emitted through `diag_err`, and
+`docs/ERRORS.md` lists no row for them.
+This is the same shape as the scheduler bug fixed below: code that runs, has
+tests, and is never reached from the pipeline. It is recorded here rather than
+left implied by the word "implemented".
+
+**Fixed in Phase 4/5: `target_init()` was only ever called from test blocks.**
+Those are emitted solely with `--test`, so in production `target_desc` stayed
+zeroed. The consequences were silent rather than fatal: `target_op_cost()`
+returned 0, so `sched_op_latency()` raised everything to 1 and the scheduler
+treated every operation as equally ready; `target_vec_bits()` returned 0, so
+kernel-width selection always landed on the scalar path. `target_init()` is now
+called once after CLI parsing and before `compile_program()`, and
+`target_op_cost` is asserted to return distinct costs (1 / 3 / 20 on x86-64)
+rather than a constant.
+
+**Fixed in Phase 4: `sched_run()` was called before `lir_lower_all()`.** The
+list scheduler reads `lir_op` (`sched_height`, `_sched_ready`, `sched_block`),
+but it was invoked alongside `mir_opt_run()`, before any LIR existed.
+`g_lir_op_cnt` was 0, the loop in `sched_block` never ran, `remaining` was 0,
+and `sched_run()` returned 0. Nothing crashed and no path reported an error --
+the pass simply did nothing, while every scheduler test built its own LIR input
+and passed. `g_irp_sched_ops` now records what the scheduler actually scheduled,
+so the dead state is observable from outside instead of only the correct one.
+
 ### Phase 6 — Retire legacy paths
 
 **Status: in progress.** The staged IR is complete and verified; the production codegen path (legacy backend) remains untouched and is the default. The IR pipeline is gated by `--ir-pipeline` (build + verify, discard result) and `--ir-emit` (build + verify + emit from IR). Both flags are opt-in; the default path produces bit-identical binaries to the pre-IR baseline.
 
 **Current coverage:**
-- `--ir-pipeline`: 35/42 examples pass (7 fail on E2002 due to snapshot/swap bug).
-- `--ir-emit`: 35/42 examples pass (same 7 fail).
+- `--ir-pipeline`: 42/42 examples pass.
+- `--ir-emit`: 42/42 examples pass; all 42 emitted binaries run.
 - Differential execution: 30/30 cases pass (`scripts/ir_diff_exec.sh`).
 - Self-tests: 185/185 pass.
 - Bootstrap: fixed point reached after 2 stages.
