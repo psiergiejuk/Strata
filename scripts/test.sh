@@ -4395,4 +4395,18 @@ if [ -f examples/hello.core ]; then
   rm -f build/equiv_legacy.bin build/equiv_ir.bin
 fi
 
+# The discarded IR backend shares call_relocs and fns.code_off with legacy
+# codegen. These import-heavy programs exercise calls after x86_lower_all();
+# the discarded pass must leave the legacy resolver state intact.
+for IR_RELOC_CASE in examples/concurrency_demo.core examples/ipc_demo.core tests/std/test_process.core; do
+  IR_RELOC_OUT="build/ir_reloc_$(basename "$IR_RELOC_CASE" .core).bin"
+  IR_RELOC_JSON="$(./build/stratac --ir-pipeline --json "$IR_RELOC_CASE" "$IR_RELOC_OUT")"
+  printf '%s\n' "$IR_RELOC_JSON" | grep -q '"ok": true' || {
+    echo "FAIL: --ir-pipeline corrupted call relocation state for $IR_RELOC_CASE" >&2
+    exit 1
+  }
+  rm -f "$IR_RELOC_OUT"
+done
+echo "PASS: discarded IR lowering preserves legacy call relocation state"
+
 echo "PASS: all 50 zero-Python native test groups succeeded!"

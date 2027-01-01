@@ -2,7 +2,7 @@
 set -euo pipefail
 
 MODE="${1:-all}"
-CHUNK_SIZE="${CHUNK_SIZE:-2M}"
+CHUNK_SIZE="${CHUNK_SIZE:-150K}"
 OUT_DIR="${OUT_DIR:-pack}"
 
 rm -rf "$OUT_DIR"

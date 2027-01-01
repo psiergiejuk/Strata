@@ -995,11 +995,11 @@ like a passing test.
 - Self-tests: 185/185 pass.
 - Bootstrap: fixed point reached after 2 stages.
 
-**Known gaps (7 examples fail on E2002):**
-The failures are all `undefined function '<partial>'` where the partial name is a suffix of the real function name (e.g., `'rocess'` for `process`, `'/'` for a division operator, `'s'` for a single-letter identifier). This is a **snapshot/swap bug** in `57_ir_pipeline.core`: `irp_swap_in`/`irp_swap_out` restore `tok.kind/start/length/ival` and `fns.tok_start/tok_end`, but the snapshot is taken at a point where `fns.tok_end` for `parse_core1_fn` functions is still equal to `fns.tok_start` (the name token), not the end of the function body. The fix (`28fb15c`) corrected `fns.tok_start` to point at the `fn` keyword, but `fns.tok_end` is still not set correctly for `parse_core1_fn` functions. The header-skip logic in `_irp_build_fn_hir` then reads garbage tokens, producing bogus HIR and E2002 errors.
+**Previously known gap (addressed):**
+The seven examples that had failed with `undefined function '<partial>'` were not caused by the call-name source spans or by `fns.tok_start`. The actual failure was state leakage from the discarded IR lowering: `x86_lower_all()` appended to the shared `call_relocs` table and rewrote `fns.code_off`, then `compile_program()` discarded only the emitted bytes. The legacy resolver subsequently processed those IR-only relocations, producing truncated or unrelated names such as `'rocess'`. The discarded path now restores the relocation count and saved function code offsets. A separate range-contract inconsistency is also fixed: `parse_core1_fn` now sets `fns.tok_end` after the complete body, matching `parse_fn`'s half-open declaration range. Regression coverage compiles import-heavy process and IPC examples with `--ir-pipeline`.
 
 **To retire legacy paths:**
-- Fix the `parse_core1_fn` `tok_end` bug (the rejected `tok_end` fix at `40_stmt_fn.core:3231` made things worse; a correct fix requires understanding why the snapshot sees an empty range).
+- Extend regression coverage across all 42 examples under both IR modes.
 - Extend the IR backend to cover all language constructs (the current subset is intentionally small).
 - Run the full example corpus under `--ir-emit` and fix divergences.
 - Only then remove the legacy backend.

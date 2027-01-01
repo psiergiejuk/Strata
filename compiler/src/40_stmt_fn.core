@@ -3230,6 +3230,10 @@ fn parse_core1_fn() {
     g_cur_fid_p1 = saved_c1_fid
     g_buf_scope = 0
     fns.code_end[fid] = g_code_len
+    # Keep the same half-open token range contract as parse_fn(): both
+    # tok_start and tok_end delimit the full declaration, including its body.
+    # The IR pipeline consumes this range after parsing has completed.
+    fns.tok_end[fid] = g_tok_i
     patch_rel32(p_skip, g_code_len)
 }
 
@@ -3750,8 +3754,23 @@ fn compile_program() {
         # sposob, zeby w ogole wykonac kod z IR i porownac go z legacy.
         if g_ir_emit == 0 {
             saved_code_len = g_code_len
+            saved_creloc_cnt = g_creloc_cnt
+            saved_ir_fn_cnt = g_fn_cnt
+            irp_save_i = 0
+            loop irp_save_i < saved_ir_fn_cnt {
+                irp_orig_fn_code_off.v[irp_save_i] = fns.code_off[irp_save_i]
+                irp_save_i += 1
+            }
             x86_lower_all()
             g_code_len = saved_code_len
+            # The IR backend shares relocation and function tables with legacy
+            # codegen. Its output is discarded here, so discard those writes too.
+            g_creloc_cnt = saved_creloc_cnt
+            irp_restore_i = 0
+            loop irp_restore_i < saved_ir_fn_cnt {
+                fns.code_off[irp_restore_i] = irp_orig_fn_code_off.v[irp_restore_i]
+                irp_restore_i += 1
+            }
         } else {
             x86_lower_all()
         }
