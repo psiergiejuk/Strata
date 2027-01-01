@@ -60,3 +60,30 @@ fn fingerprint_buf(ptr: i64, n: i64) -> i64 {
     }
     return acc & 0x7FFFFFFF
 }
+
+// Weighted sum of a result buffer, fingerprinted.
+//
+// This is what the four non-training benchmarks (`gpu_flash_attention`,
+// `gpu_llm_decode`, `gpu_sho_ingest`, `gpu_transformer_prefill`) each carried as
+// their own private `_chk_ptr`, four byte-identical copies:
+//
+//     s = sum(v[i] * ((i % 7) + 1))
+//     return (f64_bits(s) >> 20) & 0x7FFFFFFF
+//
+// The weighting is fine - it makes the sum sensitive to element position, not
+// just to the multiset of values, so a transposed or shifted buffer changes the
+// result. The final shift-and-mask is not: it collapses a wide range of "round"
+// sums onto 0. Measured over 0, 0.25, 0.5, 1, 2, 3, 4, 6, 8, 12, 16 and 24, all
+// twelve give the same checksum.
+//
+// For the actual workloads the sum is irregular enough that the collisions do
+// not happen in practice - twenty random weighted sums gave twenty distinct
+// checksums - but that is luck, not a property. A test that depends on its input
+// being untidy is not a test.
+fn fingerprint_weighted(ptr: i64, n: i64) -> i64 {
+    s = 0.0
+    for i in 0..n {
+        s = s + f64_from_bits(__f32_get_at(ptr, i)) * ((i % 7) + 1)
+    }
+    return fingerprint(s)
+}

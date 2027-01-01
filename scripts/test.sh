@@ -4447,6 +4447,38 @@ echo "PASS: discarded IR lowering preserves legacy call relocation state"
 # The sweep runs every example through both IR modes. Both must compile AND
 # the emitted binary must run: a truncated offset can still produce a
 # well-formed ELF that simply computes the wrong thing.
+# --- Benchmarks must compile -------------------------------------------------
+# Nothing in this suite compiled benchmarks/real/*.core before: the directory was
+# only ever read by grep, never built. That is how the four training benchmarks
+# and the four transformer/decode/attention benchmarks all came to carry the same
+# degenerate result checksum, `(f64_bits(s) >> 20) & 0x7FFFFFFF`, which maps a
+# wide range of distinct results onto a single value - and how one of them could
+# sit broken for months while `--check` reported a matching checksum.
+#
+# Compiling them here is the cheap part of the guard. The part that matters is
+# that a checksum which cannot distinguish two results is now impossible to add
+# by accident: `benchmarks/real/strata_bench_chk.core` is the only definition,
+# and the benchmarks call into it.
+BENCH_OK=0
+BENCH_BAD=0
+for BF in "$ROOT"/benchmarks/real/*.core; do
+    # strata_bench_chk.core is a shared module, not a program: it has no
+    # top-level body and is compiled as an empty executable. It is imported by
+    # eight benchmarks, so it is built by them anyway - building it on its own
+    # would check nothing and would inflate the count.
+    case "$(basename "$BF")" in
+        strata_bench_chk.core) continue ;;
+    esac
+    if $CLEAN_ENV "$STRATAC" "$BF" "$TMP/bench_$(basename "$BF" .core)" >/dev/null 2>&1; then
+        BENCH_OK=$((BENCH_OK + 1))
+    else
+        echo "FAIL: benchmark does not compile: $BF" >&2
+        BENCH_BAD=$((BENCH_BAD + 1))
+    fi
+done
+[ "$BENCH_BAD" -eq 0 ] || { echo "FAIL: $BENCH_BAD benchmark(s) do not compile" >&2; exit 1; }
+echo "PASS: all $BENCH_OK benchmarks in benchmarks/real compile"
+
 IR_SWEEP_OK=0
 IR_SWEEP_BAD=0
 for IR_SWEEP_FILE in examples/*.core; do
@@ -4480,5 +4512,6 @@ for IR_SWEEP_FILE in examples/*.core; do
 done
 [ "$IR_SWEEP_BAD" -eq 0 ] || { echo "FAIL: $IR_SWEEP_BAD example(s) broke under the IR pipeline" >&2; exit 1; }
 echo "PASS: IR snapshot round-trips every example in both modes ($IR_SWEEP_OK files)"
+
 
 echo "PASS: all 50 zero-Python native test groups succeeded!"
