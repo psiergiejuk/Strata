@@ -195,6 +195,9 @@ function file_limit(p) {
     if (p == "compiler/src/36_loop_opt.core") return 1560
     # 1550 (było 1500): zapas dla modułów `std/*` stojących pod sufitem (tensor_core 1495,
     # wayland 1493, image 1477) — v0.9.29.
+    # 1600 (było 1550): budowniczy MIR dostał powiązanie HIR z funkcjami
+    # (fns.hir_first/hir_last) i testy wielofunkcyjne. Plik ma 1559 linii.
+    if (p == "compiler/src/46_mir.core") return 1600
     return 1550
 }
 function fn_limit(name) {

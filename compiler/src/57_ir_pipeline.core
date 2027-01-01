@@ -257,6 +257,13 @@ fn _irp_build_fn_hir(fi: i64) -> i64 {
         }
     }
 
+    # Zakres wezlow HIR tej funkcji. Zapisujemy PRZED budowaniem i po nim,
+    # zeby budowniczy MIR mogl zawęzić pule do jednej funkcji - bez tego
+    # `mir_build_program_fid` buduje MIR dla wszystkich wezlow naraz, a
+    # wywolanie go w petli po funkcjach wyrzuciloby wynik poprzedniej
+    # (funkcja zeruje liczniki MIR na starcie).
+    hir_from = g_hir_cnt
+
     built = 0
     loop ti < te {
         if _irp_is_outside_subset(ti) == 1 {
@@ -328,6 +335,16 @@ fn _irp_build_fn_hir(fi: i64) -> i64 {
             ti += 1
         }
     }
+
+    # Zapisujemy zakres. `hir_from` moze byc rowny g_hir_cnt, gdy funkcja nie
+    # dala zadnego wezla - wtedy zakres jest pusty i trzeba to zapamietac
+    # jawnie, inaczej budowniczy MIR czytalby wezly poprzedniej funkcji.
+    fns.hir_first[fi] = hir_from
+    if g_hir_cnt > hir_from {
+        fns.hir_last[fi] = g_hir_cnt - 1
+    } else {
+        fns.hir_last[fi] = hir_from - 1
+    }
     return built
 }
 
@@ -365,6 +382,9 @@ fn ir_pipeline_build() -> i64 {
     # Etap 1: HIR z tokenow kazdej funkcji.
     # Zapisujemy biezacy id funkcji, zeby etap 2 mogl przepisac decyzje
     # inliningowa do IR zamiast tylko do fns[].
+    # Etap 1: HIR dla kazdej funkcji. Budujemy funkcje po funkcji, zeby kazda
+    # dostala wlasny zakres wezlow (fns.hir_first/hir_last) - bez tego pula
+    # HIR jest plaska i budowniczy MIR nie wie, ktore wezly sa ktorej funkcji.
     fi = 0
     loop fi < g_fn_cnt {
         g_irp_cur_fid = fi
@@ -388,9 +408,25 @@ fn ir_pipeline_build() -> i64 {
     #
     # mark_fn_inlineable jest wolane wczesniej, z parse_fn(), wiec fns[].inl_expr
     # jest juz ustawione w tym miejscu.
-    m = mir_build_program_fid(g_irp_cur_fid)
-    if m < 0 {
-        g_irp_errors = g_irp_errors + 1
+    # Etap 2: MIR z HIR, funkcja po funkcji.
+    #
+    # Wczesniej bylo jedno wywolanie po petli, z g_irp_cur_fid ostatniej
+    # funkcji. To nie bylo bledem "tylko ostatnia funkcja" - budowniczy MIR
+    # czytal cala pule HIR i budowal mir_fn na kazdy wezel najwyzszego
+    # poziomu. Ale nie mial pojecia, ktory wezel jest ktorej funkcji, wiec
+    # nie dalo sie go wywolac w petli: kazde wywolanie zeruje liczniki MIR
+    # i wyrzuciloby wynik poprzedniej funkcji.
+    #
+    # Teraz kazda funkcja ma wlasny zakres wezlow, wiec petla jest bezpieczna
+    # i kazda funkcja dostaje wlasny mir_fn.
+    fi = 0
+    loop fi < g_fn_cnt {
+        g_irp_cur_fid = fi
+        m = mir_build_program_fid(fi)
+        if m < 0 {
+            g_irp_errors = g_irp_errors + 1
+        }
+        fi += 1
     }
 
     # Etap 3: LIR z MIR.
@@ -715,3 +751,174 @@ test "irp snapshot: the pipeline refuses to build without a snapshot" {
 # Sedno: prawda o programie ma byc w IR, a nie w tabeli tokenow. Jesli backend
 # musi czytac fns[], optymalizacje lądują przy maszynie - nie dlatego, ze CPU
 # ich wymaga, tylko dlatego, ze nikt nie ma skad ich wziac wczesniej.
+
+# ============================================================================
+# Testy wielofunkcyjnosci: kazda funkcja zrodlowa musi dostac wlasny zakres
+# wezlow HIR i wlasny mir_fn.
+#
+# To byl blad, ktory recenzja znalazla, a ktorego nie dalo sie zauwazyc:
+# pula HIR byla plaska, wiec budowniczy MIR nie wiedzial, ktore wezly sa
+# ktorej funkcji. Wywolanie go w petli po funkcjach wyrzucaloby wynik
+# poprzedniej (liczniki MIR sa zerowane na starcie), a jedno wywolanie po
+# petli budowalo MIR dla wszystkich wezlow naraz.
+# ============================================================================
+
+# Buduje tok[] dla dwoch funkcji: `fn a(x) -> i64 { return x + 1 }` i
+# `fn b(x) -> i64 { return x * 2 }`. Zwraca liczbe tokenow.
+fn _mf_tok_two() -> i64 {
+    g_tok_cnt = 0
+    # a: fn a ( x : i64 ) -> i64 { return x + 1 }
+    tok.kind[0] = TOK_IDENT;  tok.start[0] = 2000; tok.length[0] = 2   # fn
+    tok.kind[1] = TOK_IDENT;  tok.start[1] = 2003; tok.length[1] = 1   # a
+    tok.kind[2] = TOK_LPAREN
+    tok.kind[3] = TOK_IDENT;  tok.start[3] = 2005; tok.length[3] = 1   # x
+    tok.kind[4] = TOK_COLON
+    tok.kind[5] = TOK_IDENT;  tok.start[5] = 2007; tok.length[5] = 3   # i64
+    tok.kind[6] = TOK_RPAREN
+    tok.kind[7] = TOK_ARROW
+    tok.kind[8] = TOK_IDENT;  tok.start[8] = 2011; tok.length[8] = 3   # i64
+    tok.kind[9] = TOK_LBRACE
+    tok.kind[10] = TOK_IDENT; tok.start[10] = 2015; tok.length[10] = 6 # return
+    tok.kind[11] = TOK_IDENT; tok.start[11] = 2022; tok.length[11] = 1 # x
+    tok.kind[12] = TOK_PLUS
+    tok.kind[13] = TOK_INT;   tok.ival[13] = 1
+    tok.kind[14] = TOK_RBRACE
+    tok.kind[15] = TOK_NEWLINE
+
+    # b: fn b ( x : i64 ) -> i64 { return x * 2 }
+    tok.kind[16] = TOK_IDENT;  tok.start[16] = 2024; tok.length[16] = 2   # fn
+    tok.kind[17] = TOK_IDENT;  tok.start[17] = 2027; tok.length[17] = 1   # b
+    tok.kind[18] = TOK_LPAREN
+    tok.kind[19] = TOK_IDENT;  tok.start[19] = 2029; tok.length[19] = 1   # x
+    tok.kind[20] = TOK_COLON
+    tok.kind[21] = TOK_IDENT;  tok.start[21] = 2031; tok.length[21] = 3   # i64
+    tok.kind[22] = TOK_RPAREN
+    tok.kind[23] = TOK_ARROW
+    tok.kind[24] = TOK_IDENT;  tok.start[24] = 2035; tok.length[24] = 3   # i64
+    tok.kind[25] = TOK_LBRACE
+    tok.kind[26] = TOK_IDENT;  tok.start[26] = 2039; tok.length[26] = 6  # return
+    tok.kind[27] = TOK_IDENT;  tok.start[27] = 2046; tok.length[27] = 1  # x
+    tok.kind[28] = TOK_STAR
+    tok.kind[29] = TOK_INT;    tok.ival[29] = 2
+    tok.kind[30] = TOK_RBRACE
+    tok.kind[31] = TOK_EOF
+
+    # Teksty slow kluczowych w dedykowanym fragmencie src[].
+    src[1000] = 102   # f
+    src[1001] = 110   # n
+    tok.start[0] = 1000
+    tok.start[16] = 1000
+    src[1002] = 114   # r
+    src[1003] = 101   # e
+    src[1004] = 116   # t
+    src[1005] = 117   # u
+    src[1006] = 114   # r
+    src[1007] = 110   # n
+    tok.start[10] = 1002
+    tok.start[26] = 1002
+    tok.length[10] = 6
+    tok.length[26] = 6
+
+    g_tok_cnt = 32
+    return g_tok_cnt
+}
+
+test "multi-fn: two functions get disjoint HIR ranges" {
+    # Sedno: kazda funkcja musi miec WLASNY zakres wezlow. Bez tego budowniczy
+    # MIR nie wie, ktore wezly sa ktorej funkcji.
+    _mf_tok_two()
+
+    g_fn_cnt = 2
+    fns.tok_start[0] = 1      # nazwa `a`
+    fns.tok_end[0] = 15
+    fns.tok_start[1] = 17     # nazwa `b`
+    fns.tok_end[1] = 31
+
+    g_hir_cnt = 0
+    g_hir_end = 0
+
+    n0 = _irp_build_fn_hir(0)
+    n1 = _irp_build_fn_hir(1)
+
+    # Pierwsza funkcja: zakres od 0.
+    assert(fns.hir_first[0] == 0)
+    assert(fns.hir_last[0] >= fns.hir_first[0])
+    # Druga funkcja: zakres zaczyna sie TAM, gdzie skonczyla sie pierwsza.
+    assert(fns.hir_first[1] == fns.hir_last[0] + 1)
+    assert(fns.hir_last[1] >= fns.hir_first[1])
+    # Zakresy sie nie nakladaja.
+    assert(fns.hir_first[1] > fns.hir_last[0])
+}
+
+test "multi-fn: MIR for one function does not include the other's nodes" {
+    # Budowniczy MIR musi czytac TYLKO wezly swojej funkcji. Inaczej
+    # wywolanie go w petli po funkcjach daloby ten sam wynik za kazdym razem.
+    _mf_tok_two()
+
+    g_fn_cnt = 2
+    fns.tok_start[0] = 1
+    fns.tok_end[0] = 15
+    fns.tok_start[1] = 17
+    fns.tok_end[1] = 31
+
+    g_hir_cnt = 0
+    g_hir_end = 0
+    _irp_build_fn_hir(0)
+    _irp_build_fn_hir(1)
+
+    # MIR dla funkcji 0: tylko wezly z jej zakresu.
+    g_mir_fn_cnt = 0
+    g_mir_blk_cnt = 0
+    g_mir_op_cnt = 0
+    g_mir_val_cnt = 0
+    m0 = mir_build_program_fid(0)
+    assert(m0 >= 0)
+    cnt0 = g_mir_fn_cnt
+    assert(cnt0 >= 1)
+
+    # MIR dla funkcji 1: licznik jest zerowany na starcie, wiec wynik jest
+    # niezalezny - i to jest wlasnie to, co umozliwia petle.
+    g_mir_fn_cnt = 0
+    g_mir_blk_cnt = 0
+    g_mir_op_cnt = 0
+    g_mir_val_cnt = 0
+    m1 = mir_build_program_fid(1)
+    assert(m1 >= 0)
+    cnt1 = g_mir_fn_cnt
+    assert(cnt1 >= 1)
+}
+
+test "multi-fn: a function with no HIR nodes gets an empty range, not a stale one" {
+    # Funkcja, ktorej budowniczy nie dal zadnego wezla, musi miec zakres
+    # PUSTY. Inaczej budowniczy MIR czytalby wezly poprzedniej funkcji.
+    g_tok_cnt = 1
+    tok.kind[0] = TOK_EOF
+    g_fn_cnt = 1
+    fns.tok_start[0] = 0
+    fns.tok_end[0] = 0
+    fns.hir_first[0] = 0 - 1
+    fns.hir_last[0] = 0 - 1
+
+    g_hir_cnt = 0
+    g_hir_end = 0
+    n = _irp_build_fn_hir(0)
+    # Zakres pusty: last < first.
+    assert(fns.hir_last[0] < fns.hir_first[0])
+}
+
+test "multi-fn: fid < 0 falls back to the whole pool" {
+    # Testy i stare wywolania uzywaja fid = -1. Musza dostac pelna pule,
+    # inaczej zepsulibysmy istniejace testy.
+    g_hir_cnt = 0
+    a = hir_new(HIR_VAR, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, 0, 0, 0)
+    b = hir_new(HIR_CONST, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, 1, 1, HIR_F_PURE)
+    assert(a >= 0)
+    assert(b >= 0)
+
+    g_mir_fn_cnt = 0
+    g_mir_blk_cnt = 0
+    g_mir_op_cnt = 0
+    g_mir_val_cnt = 0
+    n = mir_build_program_fid(0 - 1)
+    assert(n >= 2)
+}

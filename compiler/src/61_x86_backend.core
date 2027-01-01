@@ -407,6 +407,43 @@ fn x86_lower_jump(oi: i64) -> i64 {
 # MIR_JUMP) wymaga skoków warunkowych i patchowania, ktore to juz ma w
 # 10_emit_helpers (emit_jcc/emit_jmp/patch_rel32), ale podlaczenie ich do
 # bloków LIR to osobna praca. Tu: prosty przebieg liniowy.
+# --- Prolog i epilog ramki --------------------------------------------------
+#
+# Backend emitowal dotad SAMO CIALO funkcji: bez `push rbp; mov rbp, rsp`
+# sloty `[rbp-8]` nie mialy czego adresowac, a bez `add rsp`/`pop rbp`/`ret`
+# funkcja nie wrocilaby do wywolujacego. Kod byl poprawny bajtami i
+# kompletnie niewykonalny.
+#
+# Kodowanie zgodne z legacy (`emit_frame_prologue` w 10_emit_helpers.core),
+# zeby oba backendy dawaly ten sam uklad ramki:
+#   55            push rbp
+#   48 89 E5      mov  rbp, rsp
+#   48 81 EC xx   sub  rsp, imm32
+# Epilog:
+#   48 89 EC      mov  rsp, rbp
+#   5D            pop  rbp
+#   C3            ret
+fn x86_fn_prologue(frame: i64) -> i64 {
+    emit_hex("554889E54881EC")
+    emit_u32(frame)
+    return 0
+}
+
+fn x86_fn_epilogue() -> i64 {
+    emit_hex("4889EC5DC3")
+    return 0
+}
+
+# Ramka dla jednej funkcji IR: sloty sa 8-bajtowe, a offset slotu i to
+# `-8 - i*8`, wiec potrzeba 8 bajtow na kazdy slot plus margines na wyrownanie.
+# Bez wyrownania do 16 bajtow wywolanie funkcji z ABI wymagajacym go
+# wywolaloby awarie - dlatego zaokraglamy w gore.
+fn x86_fn_frame_bytes() -> i64 {
+    fb = g_x86_slot_cnt * 8 + 16
+    if fb % 16 != 0 { fb = fb + (16 - fb % 16) }
+    return fb
+}
+
 fn x86_lower_all() -> i64 {
     g_x86_slot_cnt = 0
     i = 0
@@ -437,6 +474,12 @@ fn x86_lower_all() -> i64 {
         i += 1
     }
 
+    # Prolog RAMKI. Bez niego kod jest poprawny bajtami i kompletnie
+    # niewykonalny: sloty `[rbp-8]` nie mialy czego adresowac. Emitujemy go
+    # PRZED pierwsza operacja, zeby offset bloku 0 wskazywal na pierwsza
+    # instrukcje ciala (a nie na prolog) - tak robi legacy.
+    x86_fn_prologue(x86_fn_frame_bytes())
+
     lowered = 0
     oi = 0
     loop oi < g_lir_op_cnt {
@@ -456,6 +499,14 @@ fn x86_lower_all() -> i64 {
     # docelowego rejestru; tutaj offset bloku jest znany w momencie
     # patchowania, bo bloki sa numerowane wczesniej. Zadnych placeholderów.
     x86_patch_jumps()
+
+    # Epilog. `ret` w MIR jest juz obnizany do C3 przez x86_lower_op, wiec
+    # epilog jest TYLKO dla sciezek, ktore nie koncza sie RET - czyli dla
+    # funkcji, ktorej ostatnia operacja jest skokiem. Bez niego taka funkcja
+    # wypadlaby poza koniec kodu.
+    # Uwaga: to jest celowo proste. Pelna obsluga wielu RET wymaga osobnej
+    # decyzji, czy kazdy RET ma dostac epilog - a to jest osobna praca.
+    x86_fn_epilogue()
     return lowered
 }
 
@@ -1279,11 +1330,16 @@ test "x86 cfg: jumps are patched to the emitted block offset, no placeholder byt
     # Offset bloku 1 musi byc ustawiony i dodatni (jest po jumpie).
     off1 = x86_block_off.v[1]
     assert(off1 > 0)
-    # Bajty rel32 skoku (pozycja 1..4) musza byc zgodne z off1.
-    # disp = off1 - (patch_pos + 4), gdzie patch_pos = 1.
-    disp = off1 - 5
-    b0 = code[1]
-    assert(b0 == (disp & 0xFF))
+    # Bajty rel32 skoku musza byc zgodne z off1. Pozycja skoku to offset
+    # bloku 0 (a nie stale 1) - od momentu, gdy backend emituje prolog
+    # ramki, kod zaczyna sie od `push rbp`, wiec stale pozycje sa falszywe.
+    off0 = x86_block_off.v[0]
+    assert(off0 >= 0)
+    # Skok bezposredni: E9 <rel32> na pozycji off0.
+    assert(code[off0] == 0xE9)
+    # disp = off1 - (off0 + 5)
+    disp = off1 - (off0 + 5)
+    assert(code[off0 + 1] == (disp & 0xFF))
 }
 
 test "x86 cfg: block offsets are reset between lowering runs" {
@@ -1303,4 +1359,91 @@ test "x86 cfg: block offsets are reset between lowering runs" {
     g_code_len = 0
     x86_lower_all()
     assert(x86_block_off.v[1] == first_off)
+}
+
+# ============================================================================
+# Testy prologu i epilogu ramki.
+#
+# Backend emitowal dotad SAMO CIALO funkcji. Kod byl poprawny bajtami i
+# kompletnie niewykonalny: sloty `[rbp-8]` nie mialy czego adresowac, a
+# funkcja nie wrocilaby do wywolujacego. To jest roznica miedzy "backend
+# obniza LIR do bajtow" a "backend emituje funkcje".
+# ============================================================================
+
+test "x86 prolog: emits push rbp, mov rbp,rsp and sub rsp,imm32" {
+    g_code_len = 0
+    x86_fn_prologue(64)
+    # 55 | 48 89 E5 | 48 81 EC <imm32>
+    assert(code[0] == 0x55)
+    assert(code[1] == 0x48)
+    assert(code[2] == 0x89)
+    assert(code[3] == 0xE5)
+    assert(code[4] == 0x48)
+    assert(code[5] == 0x81)
+    assert(code[6] == 0xEC)
+    # imm32 = 64
+    assert(code[7] == 64)
+    assert(code[8] == 0)
+    assert(code[9] == 0)
+    assert(code[10] == 0)
+    assert(g_code_len == 11)
+}
+
+test "x86 prolog: a large frame still fits in imm32" {
+    g_code_len = 0
+    x86_fn_prologue(65536)
+    # 65536 = 0x00010000 -> bajty little-endian: 00 00 01 00
+    assert(code[7] == 0)
+    assert(code[8] == 0)
+    assert(code[9] == 1)
+    assert(code[10] == 0)
+}
+
+test "x86 epilog: emits mov rsp,rbp, pop rbp and ret" {
+    g_code_len = 0
+    x86_fn_epilogue()
+    # 48 89 EC | 5D | C3
+    assert(code[0] == 0x48)
+    assert(code[1] == 0x89)
+    assert(code[2] == 0xEC)
+    assert(code[3] == 0x5D)
+    assert(code[4] == 0xC3)
+    assert(g_code_len == 5)
+}
+
+test "x86 prolog and epilog: together they restore rsp and rbp" {
+    # Wlasciwosc, ktorej naprawde chcemy: po prologu i epilogu rsp i rbp
+    # wracaja do stanu wyjsciowego. Sprawdzamy to na bajtach, bo to jest
+    # jedyna rzecz, ktora backend gwarantuje.
+    g_code_len = 0
+    x86_fn_prologue(32)
+    prolog_len = g_code_len
+    x86_fn_epilogue()
+    epilog_len = g_code_len - prolog_len
+    # Prolog: 55 48 89 E5 48 81 EC + 4 bajty imm = 11
+    assert(prolog_len == 11)
+    # Epilog: 48 89 EC 5D C3 = 5
+    assert(epilog_len == 5)
+    # Prolog zaczyna sie od push rbp, epilog konczy sie ret.
+    assert(code[0] == 0x55)
+    assert(code[prolog_len + epilog_len - 1] == 0xC3)
+}
+
+test "x86 frame: slot count rounds the frame up to 16 bytes" {
+    # ABI wymaga wyrownania stosu do 16 bajtow przy wywolaniu. Bez
+    # zaokraglenia wywolanie funkcji z ABI wywolaloby awarie.
+    g_x86_slot_cnt = 0
+    assert(x86_fn_frame_bytes() % 16 == 0)
+
+    g_x86_slot_cnt = 1
+    assert(x86_fn_frame_bytes() % 16 == 0)
+    # 1 slot = 8 bajtow + 16 marginesu = 24 -> zaokraglone do 32
+    assert(x86_fn_frame_bytes() == 32)
+
+    g_x86_slot_cnt = 3
+    # 3 * 8 + 16 = 40, a 40 % 16 = 8, wiec zaokragla sie do 48.
+    assert(x86_fn_frame_bytes() == 48)
+
+    g_x86_slot_cnt = 100
+    assert(x86_fn_frame_bytes() % 16 == 0)
 }

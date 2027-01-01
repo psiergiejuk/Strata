@@ -591,7 +591,22 @@ fn mir_build_program_fid(fid: i64) -> i64 {
     g_mir_val_cnt = 0
     built = 0
     i = 0
-    loop i < g_hir_cnt {
+    # Zawężamy pule HIR do wezlow TEJ funkcji. Bez tego budowniczy buduje
+    # MIR dla wszystkich wezlow naraz, a wywolanie go w petli po funkcjach
+    # wyrzuciloby wynik poprzedniej (liczniki MIR sa zerowane na starcie).
+    # fid < 0 albo funkcja bez wezlow -> pelna pula (zachowanie dla testow).
+    if fid >= 0 and fid < 4096 {
+        if fns.hir_first[fid] >= 0 {
+            i = fns.hir_first[fid]
+        }
+    }
+    hir_limit = g_hir_cnt
+    if fid >= 0 and fid < 4096 {
+        if fns.hir_last[fid] >= 0 {
+            hir_limit = fns.hir_last[fid] + 1
+        }
+    }
+    loop i < hir_limit {
         # Budujemy tylko dla wezlow najwyzszego poziomu (HIR_BLOCK/HIR_RET itd.),
         # ktore w podzbiorze sa po prostu pojedynczymi wyrazeniami.
         # Instrukcja warunkowa tez potrzebuje wlasnych blokow: then, else i
