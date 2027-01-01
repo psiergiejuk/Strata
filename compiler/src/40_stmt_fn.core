@@ -3726,6 +3726,36 @@ fn compile_program() {
     patch_u32(p_main_frame, main_fbytes)
     g_main_frame_bytes = main_fbytes + 16
 
+    # Hardware-First IR verifier (Faza 2). Dziala TYLKO z --ir-pipeline; domyslnie
+    # (legacy) nic nie robi, wiec sciezka uprzywilejowana nie zmienia zachowania.
+    if g_ir_pipeline == 1 {
+        # Budujemy staged IR z RZECZYWISTEGO strumienia tokenow, a nie tylko
+        # weryfikujemy puste tabele (57_ir_pipeline.core). Bez tego kroku
+        # weryfikator przechodzil trywialnie na pustym programie, ktore nie
+        # bylo zadnym sprawdzeniem.
+        # Snapshot TUTAJ, nie na poczatku compile_program: fns[] wypelnia sie
+        # w trakcie emisji (patrz 3074), wiec na poczatku bylby PUSTY i
+        # pipeline budowalby IR z niczego (mierzalnie fns=0, exprs=0, hir=0).
+        # tok[] nie jest modyfikowany w trakcie emisji, wiec snapshot widzi
+        # ten sam poziom zrodlowy, tylko z wypelnionym fns[].
+        irp_snapshot_capture()
+        if ir_pipeline_build() < 0 { exit(1) }
+        if verify_mir_emit(0) != 0 { exit(1) }
+        if verify_lir_emit(0) != 0 { exit(1) }
+
+        # Domyslnie wynik backendu IR jest WYRZUCANY: sciezka produkcyjna
+        # nie jest naruszona, a backend nie ma jeszczewszystkich konstrukcji.
+        # `--ir-emit` pozwala mu realnie dostarczyc kod - to jest jedyny
+        # sposob, zeby w ogole wykonac kod z IR i porownac go z legacy.
+        if g_ir_emit == 0 {
+            saved_code_len = g_code_len
+            x86_lower_all()
+            g_code_len = saved_code_len
+        } else {
+            x86_lower_all()
+        }
+    }
+
     # Patch function call relocations & record target_fid_p1 for closed-world analysis
     cc = g_creloc_cnt
     fc = g_fn_cnt
@@ -3832,33 +3862,4 @@ fn compile_program() {
         }
     }
 
-    # Hardware-First IR verifier (Faza 2). Dziala TYLKO z --ir-pipeline; domyslnie
-    # (legacy) nic nie robi, wiec sciezka uprzywilejowana nie zmienia zachowania.
-    if g_ir_pipeline == 1 {
-        # Budujemy staged IR z RZECZYWISTEGO strumienia tokenow, a nie tylko
-        # weryfikujemy puste tabele (57_ir_pipeline.core). Bez tego kroku
-        # weryfikator przechodzil trywialnie na pustym programie, ktore nie
-        # bylo zadnym sprawdzeniem.
-        # Snapshot TUTAJ, nie na poczatku compile_program: fns[] wypelnia sie
-        # w trakcie emisji (patrz 3074), wiec na poczatku bylby PUSTY i
-        # pipeline budowalby IR z niczego (mierzalnie fns=0, exprs=0, hir=0).
-        # tok[] nie jest modyfikowany w trakcie emisji, wiec snapshot widzi
-        # ten sam poziom zrodlowy, tylko z wypelnionym fns[].
-        irp_snapshot_capture()
-        if ir_pipeline_build() < 0 { exit(1) }
-        if verify_mir_emit(0) != 0 { exit(1) }
-        if verify_lir_emit(0) != 0 { exit(1) }
-
-        # Domyslnie wynik backendu IR jest WYRZUCANY: sciezka produkcyjna
-        # nie jest naruszona, a backend nie ma jeszczewszystkich konstrukcji.
-        # `--ir-emit` pozwala mu realnie dostarczyc kod - to jest jedyny
-        # sposob, zeby w ogole wykonac kod z IR i porownac go z legacy.
-        if g_ir_emit == 0 {
-            saved_code_len = g_code_len
-            x86_lower_all()
-            g_code_len = saved_code_len
-        } else {
-            x86_lower_all()
-        }
-    }
 }

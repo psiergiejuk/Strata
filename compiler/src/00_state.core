@@ -116,6 +116,11 @@ var g_irp_mir_after: i64
 # 1 = backend IR ma REALNIE dostarczyc kod zamiast byc wyrzuconym.
 # Domyslnie 0: sciezka produkcyjna nie jest naruszona.
 var g_ir_emit: i64
+# Indeks funkcji IR (mir_fn), ktorej bloki wlasnie sa budowane. Ustawiany
+# przez mir_build_program_fid przed budowa funkcji.
+var g_mir_cur_fn: i64
+# Id funkcji zrodlowej, ktorej kod backend IR wlasnie emituje.
+var g_x86_cur_src_fid: i64
 var g_bench_mode, g_bt0_slot, g_bcnt_slot: i64
 var g_opt_log_any, g_opt_log_plen, g_opt_log_lvl, g_opt_log_cmd, g_opt_log_fmt, g_opt_log_size, g_log_cfg_p1: i64
 var g_tco_active, g_tco_ns, g_tco_nl, g_tco_acc_disp, g_tco_loop_off, g_exe_dir_len, g_inl_dep: i64
@@ -718,6 +723,12 @@ table mir_fn[2048] {
     nparams: i64
     entry: i64
     first_val: i64
+    # Id funkcji w fns[] (0-based) albo -1, gdy funkcja IR nie ma odpowiednika
+    # w tabeli funkcji zrodlowych.
+    src_fid: i64
+    # Offset kodu tej funkcji w obrazie, po emisji przez backend IR. -1 = jeszczze
+    # nie wyemitowana.
+    code_off: i64
     # Decyzja inliningowa PRzeniesiona z fns[] do IR (Faza 6, krok 1).
     # Wczesniej jedynym zrodlem prawdy byla tabela tokenow fns[], a IR byl kopia -
     # przez co backend musial czytac fns[] i optymalizacje ladowaly przy maszynie.
@@ -731,6 +742,8 @@ table mir_block[8192] {
     succ_t: i64
     succ_f: i64
     loop_hdr: i64
+    # Indeks funkcji IR (mir_fn), do ktorej nalezy blok. -1 = niezdefiniowany.
+    fn_id: i64
 }
 table mir_op[131072] {
     op: i64
@@ -790,6 +803,8 @@ table lir_op[131072] {
     block: i64
     flags: i64
     src_tok: i64
+    # Indeks funkcji IR (mir_fn), do ktorej nalezy operacja. -1 = poza funkcja.
+    fn_id: i64
 }
 
 # Liczniki zapelnionych wierszy IR (ustawiane przez konstrukcje HIR/MIR/LIR w Fazie 2).
@@ -849,6 +864,21 @@ buf g_irp_snap_tok_ival[524288]
 buf g_irp_snap_fn_ts[4096]
 buf g_irp_snap_fn_te[4096]
 var g_irp_snap_tok_cnt: i64
+# Oryginalne tokeny zywe, zapisane PRZED podmiana snapshotem. irp_swap_in
+# zeruje tokeny poza snapshotem, wiec bez tego irp_swap_out nie ma czego
+# przywrocic - i to jest dokladnie ten blad, ktory psul przyklady:
+# `undefined function 'rocess'` (obciete 'process') to tokeny zniszczone
+# przez podmiane i nieodtworzone.
+table irp_orig_tok_kind[65536] { v: i64 }
+table irp_orig_tok_start[65536] { v: i64 }
+table irp_orig_tok_len[65536] { v: i64 }
+table irp_orig_tok_ival[65536] { v: i64 }
+# Oryginalne fns.tok_start/tok_end, zapisane przed podmiana snapshotem.
+# Bez tego irp_swap_out nie przywraca fns[], a produkcyjna sciezka czyta
+# fns.tok_start po budowie IR - dostaje wartosci ze snapshotu, ktore sa
+# juz nieaktualne.
+table irp_orig_fn_ts[4096] { v: i64 }
+table irp_orig_fn_te[4096] { v: i64 }
 var g_irp_snap_fn_cnt: i64
 var g_irp_snap_valid: i64
 

@@ -434,6 +434,24 @@ fn x86_fn_epilogue() -> i64 {
     return 0
 }
 
+# Czy ostatnia operacja funkcji IR o indeksie fi to RET?
+#
+# RET emituje C3. Epilog emituje `mov rsp,rbp; pop rbp; ret`. Gdy oba sa
+# wyemitowane, funkcja ma DWA ret - pierwszy wychodzi z funkcji, a reszta
+# kodu nigdy nie jest wykonywana. To jest blad, ktory wyglada jak poprawny
+# kod i daje segfault w srodku programu.
+fn x86_fn_last_is_ret(fi: i64) -> i64 {
+    last_op = -1
+    oi = 0
+    loop oi < g_lir_op_cnt {
+        if lir_op.fn_id[oi] == fi { last_op = oi }
+        oi += 1
+    }
+    if last_op < 0 { return 0 }
+    if lir_op.op[last_op] == MIR_RET { return 1 }
+    return 0
+}
+
 # Ramka dla jednej funkcji IR: sloty sa 8-bajtowe, a offset slotu i to
 # `-8 - i*8`, wiec potrzeba 8 bajtow na kazdy slot plus margines na wyrownanie.
 # Bez wyrownania do 16 bajtow wywolanie funkcji z ABI wymagajacym go
@@ -474,24 +492,66 @@ fn x86_lower_all() -> i64 {
         i += 1
     }
 
-    # Prolog RAMKI. Bez niego kod jest poprawny bajtami i kompletnie
-    # niewykonalny: sloty `[rbp-8]` nie mialy czego adresowac. Emitujemy go
-    # PRZED pierwsza operacja, zeby offset bloku 0 wskazywal na pierwsza
-    # instrukcje ciala (a nie na prolog) - tak robi legacy.
-    x86_fn_prologue(x86_fn_frame_bytes())
-
-    lowered = 0
-    oi = 0
-    loop oi < g_lir_op_cnt {
-        # Zapisujemy offset startu bloku przy pierwszej operacji tego bloku.
-        bi = lir_op.block[oi]
-        if bi >= 0 and bi < 8192 {
-            if x86_block_off.v[bi] < 0 { x86_block_off.v[bi] = g_code_len }
+    # Emitujemy kazda funkcje IR osobno, z wlasnym prologiem i epilogiem.
+    #
+    # Bez tego caly LIR jest jedna "funkcja" z jednym prologiem, a wywolania
+    # przez call_relocs (ktore wola fns.code_off) trafilyby w srodek kodu,
+    # nie na poczatek funkcji. To bylo przyczyna, dla ktorej usuniecie calej
+    # emisji IR nie zmienialo wyniku zadnego programu.
+    #
+    # Testy jednostkowe buduja LIR bezposrednio, bez mir_fn - dla nich
+    # zachowujemy stara sciezke (jeden prolog na caly strumien).
+    if g_mir_fn_cnt == 0 {
+        x86_fn_prologue(x86_fn_frame_bytes())
+        oi = 0
+        loop oi < g_lir_op_cnt {
+            bi = lir_op.block[oi]
+            if bi >= 0 and bi < 8192 {
+                if x86_block_off.v[bi] < 0 { x86_block_off.v[bi] = g_code_len }
+            }
+            r = x86_lower_op(oi)
+            if r < 0 { return 0 - 1 }
+            oi += 1
         }
-        r = x86_lower_op(oi)
-        if r < 0 { return 0 - 1 }
-        lowered = lowered + 1
-        oi += 1
+        x86_fn_epilogue()
+        return 0
+    }
+
+    fi = 0
+    lowered = 0
+    loop fi < g_mir_fn_cnt {
+        fid = mir_fn.src_fid[fi]
+        if fid >= 0 and fid < g_fn_cnt {
+            fn_start = g_code_len
+            x86_fn_prologue(x86_fn_frame_bytes())
+
+            oi = 0
+            loop oi < g_lir_op_cnt {
+                if lir_op.fn_id[oi] == fi {
+                    bi = lir_op.block[oi]
+                    if bi >= 0 and bi < 8192 {
+                        if x86_block_off.v[bi] < 0 { x86_block_off.v[bi] = g_code_len }
+                    }
+                    r = x86_lower_op(oi)
+                    if r < 0 { return 0 - 1 }
+                    lowered = lowered + 1
+                }
+                oi += 1
+            }
+
+            # Epilog TYLKO gdy ostatnia operacja funkcji nie jest RET.
+            # RET juz emituje C3; dodanie epilogu daje drugi C3 i `ret` w
+            # srodku kodu - funkcja wraca po pierwszym, a reszta nigdy nie
+            # jest wykonywana.
+            if x86_fn_last_is_ret(fi) == 0 {
+                x86_fn_epilogue()
+            }
+
+            # Publikujemy offset w fns[], zeby call_relocs wola kod IR.
+            fns.code_off[fid] = fn_start
+            mir_fn.code_off[fi] = fn_start
+        }
+        fi += 1
     }
 
     # Patchowanie skoków. To jest miejsce, w ktorym backend rozni sie od
@@ -500,13 +560,6 @@ fn x86_lower_all() -> i64 {
     # patchowania, bo bloki sa numerowane wczesniej. Zadnych placeholderów.
     x86_patch_jumps()
 
-    # Epilog. `ret` w MIR jest juz obnizany do C3 przez x86_lower_op, wiec
-    # epilog jest TYLKO dla sciezek, ktore nie koncza sie RET - czyli dla
-    # funkcji, ktorej ostatnia operacja jest skokiem. Bez niego taka funkcja
-    # wypadlaby poza koniec kodu.
-    # Uwaga: to jest celowo proste. Pelna obsluga wielu RET wymaga osobnej
-    # decyzji, czy kazdy RET ma dostac epilog - a to jest osobna praca.
-    x86_fn_epilogue()
     return lowered
 }
 

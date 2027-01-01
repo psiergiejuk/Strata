@@ -92,6 +92,22 @@ fn irp_swap_in() {
     g_irp_swap_live_cnt = g_tok_cnt
     g_irp_swap_fn_cnt = g_fn_cnt
 
+    # Zapisujemy oryginalne tokeny PRZED nadpisaniem. Bez tego irp_swap_out
+    # nie ma czego przywrocic: tokeny poza snapshotem zostaja wyzerowane, a
+    # potem nikt ich nie odtwarza. To psulo przyklady - `undefined function
+    # 'rocess'` (obciete 'process') to wlasnie te zniszczone tokeny.
+    # Snapshot moze byc KROTSZY niz zywa pula (g_irp_snap_tok_cnt < g_tok_cnt),
+    # wtedy tokeny poza snapshotem sa zerowane, a ich przywrocenie wymaga
+    # pelnej kopii. Kopiujemy zawsze cala zywa pule.
+    i = 0
+    loop i < g_tok_cnt and i < 65536 {
+        irp_orig_tok_kind.v[i] = tok.kind[i]
+        irp_orig_tok_start.v[i] = tok.start[i]
+        irp_orig_tok_len.v[i] = tok.length[i]
+        irp_orig_tok_ival.v[i] = tok.ival[i]
+        i += 1
+    }
+
     i = 0
     loop i < g_irp_snap_tok_cnt {
         tok.kind[i] = g_irp_snap_tok_kind[i]
@@ -111,6 +127,16 @@ fn irp_swap_in() {
     }
     g_tok_cnt = g_irp_snap_tok_cnt
 
+    # Zapisujemy oryginalne fns[] PRZED nadpisaniem snapshotem.
+    # UWAGA: g_fn_cnt moze byc juz zmienione przez poprzednie swap_in, wiec
+    # uzywamy g_irp_swap_fn_cnt (zapisane na starcie funkcji).
+    f = 0
+    loop f < g_irp_swap_fn_cnt and f < 4096 {
+        irp_orig_fn_ts.v[f] = fns.tok_start[f]
+        irp_orig_fn_te.v[f] = fns.tok_end[f]
+        f += 1
+    }
+
     f = 0
     loop f < g_irp_snap_fn_cnt {
         fns.tok_start[f] = g_irp_snap_fn_ts[f]
@@ -122,6 +148,23 @@ fn irp_swap_in() {
 
 # Przywraca zywe tabele (podmiana w dol). Wywolywane po budowaniu IR.
 fn irp_swap_out() {
+    # Przywracamy oryginalne tokeny z kopii zrobionej w irp_swap_in.
+    i = 0
+    loop i < g_irp_swap_live_cnt and i < 65536 {
+        tok.kind[i] = irp_orig_tok_kind.v[i]
+        tok.start[i] = irp_orig_tok_start.v[i]
+        tok.length[i] = irp_orig_tok_len.v[i]
+        tok.ival[i] = irp_orig_tok_ival.v[i]
+        i += 1
+    }
+    # Przywracamy oryginalne fns[] z kopii zrobionej w irp_swap_in.
+    f = 0
+    loop f < g_irp_swap_fn_cnt and f < 4096 {
+        fns.tok_start[f] = irp_orig_fn_ts.v[f]
+        fns.tok_end[f] = irp_orig_fn_te.v[f]
+        f += 1
+    }
+    # Weryfikacja: po przywroceniu pierwszy token musi miec oryginalny rodzaj.
     g_tok_cnt = g_irp_swap_live_cnt
     g_fn_cnt = g_irp_swap_fn_cnt
 }
@@ -935,7 +978,10 @@ test "multi-fn: fid < 0 falls back to the whole pool" {
     g_mir_op_cnt = 0
     g_mir_val_cnt = 0
     n = mir_build_program_fid(0 - 1)
-    assert(n >= 2)
+    # Jeden mir_fn na funkcje zrodlowa (nie jeden na wezel HIR): oba wezly
+    # wchodza w ten sam mir_fn jako kolejne instrukcje jednego bloku.
+    assert(n == 1)
+    assert(g_mir_fn_cnt == 1)
 }
 
 test "optimisations: the MIR optimisation stage runs inside the pipeline" {

@@ -291,6 +291,72 @@ fn mir_build_fn(hir_n: i64) -> i64 {
     return entry
 }
 
+# --- Budowa calej funkcji zrodlowej jako JEDEN mir_fn -------------------------
+#
+# Do tej pory mir_build_program_fid tworzyl osobna mir_fn dla KAZDEGO wezla HIR
+# najwyzszego poziomu. Funkcja z `if` i `return` dostawala wiec kilka "funkcji",
+# z ktorych kazda miala wlasny prolog i epilog, a wywolanie przez call_relocs
+# trafialo tylko w pierwsza. Skutek: kod funkcji byl martwy - mierzalnie
+# usuniecie calej emisji IR nie zmienialo wyniku zadnego programu.
+#
+# Rozwiazanie: jeden mir_fn na funkcje zrodlowa, z blokami laczonymi
+# przejsciami. Wzorcem jest mir_build_loop (patrz wyzej): biezacy blok ciala
+# przesuwamy do bloku zwroconego przez budowniczego konstrukcji.
+#
+# Zwraca blok wejsciowy funkcji albo -1.
+fn mir_build_fn_body(hir_from: i64, hir_to: i64, src_tok: i64) -> i64 {
+    entry = mir_new_block()
+    if entry < 0 { return MIR_NONE }
+    cur = hir_from
+    cur_blk = entry
+    terminated = 0
+    last_val = MIR_NONE
+    loop cur >= 0 and cur <= hir_to {
+        k = hir_node.kind[cur]
+        if k == HIR_RET {
+            # Return konczy funkcje: wartosc + RET, i koniec przejscia.
+            rv = hir_node.a[cur]
+            if rv >= 0 {
+                vv = mir_build_value(rv, cur_blk)
+                if vv < 0 { return MIR_NONE }
+                last_val = vv
+            }
+            oi = mir_new_op(MIR_RET, hir_node.ty[cur], last_val, MIR_NONE, MIR_NONE, cur_blk, src_tok)
+            if oi < 0 { return MIR_NONE }
+            mir_block_add_op(cur_blk, oi)
+            terminated = 1
+            break
+        }
+        if k == HIR_IF {
+            nb = mir_build_if(cur, cur_blk)
+            if nb < 0 { return MIR_NONE }
+            cur_blk = nb
+            cur += 1
+            continue
+        }
+        if k == HIR_LOOP {
+            nb = mir_build_loop(cur, cur_blk)
+            if nb < 0 { return MIR_NONE }
+            cur_blk = nb
+            cur += 1
+            continue
+        }
+        if k == HIR_CONST or k == HIR_VAR or k == HIR_BINOP or k == HIR_CMP {
+            vv = mir_build_value(cur, cur_blk)
+            if vv >= 0 { last_val = vv }
+        }
+        cur += 1
+    }
+    # Funkcja bez return na koncu: blok musi miec terminator, inaczej
+    # weryfikator odrzuci (E7101).
+    if terminated == 0 {
+        oi = mir_new_op(MIR_RET, HIR_TY_VOID, last_val, MIR_NONE, MIR_NONE, cur_blk, src_tok)
+        if oi < 0 { return MIR_NONE }
+        mir_block_add_op(cur_blk, oi)
+    }
+    return entry
+}
+
 var g_mir_arg_cnt: i64 = 0
 
 # --- Wywolanie: HIR_CALL -> MIR_CALL -----------------------------------------
@@ -585,111 +651,56 @@ fn mir_fn_next_cnt(cur: i64) -> i64 {
 }
 
 fn mir_build_program_fid(fid: i64) -> i64 {
-    g_mir_fn_cnt = 0
-    g_mir_blk_cnt = 0
-    g_mir_op_cnt = 0
-    g_mir_val_cnt = 0
-    built = 0
-    i = 0
-    # Zawężamy pule HIR do wezlow TEJ funkcji. Bez tego budowniczy buduje
-    # MIR dla wszystkich wezlow naraz, a wywolanie go w petli po funkcjach
-    # wyrzuciloby wynik poprzedniej (liczniki MIR sa zerowane na starcie).
+    # UWAGA: liczniki MIR sa zerowane TYLKO dla pierwszej funkcji (fi == 0).
+    # Wczesniej zerowalismy je przy kazdym wywolaniu, przez co petla po
+    # funkcjach wyrzucala wynik poprzedniej - ostatnia funkcja wygrywala, a
+    # reszta znikala. To jest dokladnie ten blad, ktory sprawial, ze backend
+    # IR widzial tylko jedna funkcje.
+    if fid == 0 {
+        g_mir_fn_cnt = 0
+        g_mir_blk_cnt = 0
+        g_mir_op_cnt = 0
+        g_mir_val_cnt = 0
+        g_mir_phi_cnt = 0
+        g_mir_arg_cnt = 0
+    }
+
+    # Zawężamy pule HIR do wezlow TEJ funkcji (fns.hir_first/hir_last).
     # fid < 0 albo funkcja bez wezlow -> pelna pula (zachowanie dla testow).
+    hir_from = 0
+    hir_to = g_hir_cnt - 1
     if fid >= 0 and fid < 4096 {
-        if fns.hir_first[fid] >= 0 {
-            i = fns.hir_first[fid]
-        }
+        if fns.hir_first[fid] >= 0 { hir_from = fns.hir_first[fid] }
+        if fns.hir_last[fid] >= 0 { hir_to = fns.hir_last[fid] }
     }
-    hir_limit = g_hir_cnt
-    if fid >= 0 and fid < 4096 {
-        if fns.hir_last[fid] >= 0 {
-            hir_limit = fns.hir_last[fid] + 1
-        }
+    if hir_to < hir_from {
+        # Funkcja nie dala zadnych wezlow HIR. Nie ma czego budowac.
+        return 0
     }
-    loop i < hir_limit {
-        # Budujemy tylko dla wezlow najwyzszego poziomu (HIR_BLOCK/HIR_RET itd.),
-        # ktore w podzbiorze sa po prostu pojedynczymi wyrazeniami.
-        # Instrukcja warunkowa tez potrzebuje wlasnych blokow: then, else i
-        # merge. Bez tego blok z `if` konczy sie bez terminatora i weryfikator
-        # odrzuca go (E7101).
-        if hir_node.kind[i] == HIR_IF {
-            pre = mir_new_block()
-            if pre < 0 { return 0 - 1 }
-            merge_blk = mir_build_if(i, pre)
-            if merge_blk < 0 { return 0 - 1 }
-            # Merge musi miec terminator - inaczej E7101.
-            oi = mir_new_op(MIR_RET, HIR_TY_VOID, MIR_NONE, MIR_NONE, MIR_NONE, merge_blk, hir_node.src_tok[i])
-            if oi < 0 { return 0 - 1 }
-            mir_block_add_op(merge_blk, oi)
-            if g_mir_fn_cnt < 2048 {
-                mir_fn.entry[g_mir_fn_cnt] = pre
-                mir_fn.nparams[g_mir_fn_cnt] = 0
-                mir_fn.ret_type[g_mir_fn_cnt] = hir_node.ty[i]
-                mir_fn.first_val[g_mir_fn_cnt] = 0
-                if fid >= 0 and fid < 4096 {
-                    mir_fn.inl_expr[g_mir_fn_cnt] = fns.inl_expr[fid]
-                } else {
-                    mir_fn.inl_expr[g_mir_fn_cnt] = 0
-                }
-            }
-            g_mir_fn_cnt = mir_fn_next_cnt(g_mir_fn_cnt)
-            built = built + 1
-            i += 1
-            continue
+
+    # JEDEN mir_fn na funkcje zrodlowa. Wczesniej bylo po jednym na kazdy
+    # wezel HIR najwyzszego poziomu, przez co funkcja z `if` i `return`
+    # dostawala kilka "funkcji" - kazda z wlasnym prologiem i epilogiem - a
+    # wywolanie przez call_relocs trafialo tylko w pierwsza. Kod byl martwy.
+    entry = mir_build_fn_body(hir_from, hir_to, 0)
+    if entry < 0 { return 0 - 1 }
+
+    if g_mir_fn_cnt < 2048 {
+        mir_fn.entry[g_mir_fn_cnt] = entry
+        mir_fn.nparams[g_mir_fn_cnt] = 0
+        mir_fn.ret_type[g_mir_fn_cnt] = hir_node.ty[hir_from]
+        mir_fn.first_val[g_mir_fn_cnt] = 0
+        if fid >= 0 and fid < 4096 {
+            mir_fn.inl_expr[g_mir_fn_cnt] = fns.inl_expr[fid]
+            mir_fn.src_fid[g_mir_fn_cnt] = fid
+        } else {
+            mir_fn.inl_expr[g_mir_fn_cnt] = 0
+            mir_fn.src_fid[g_mir_fn_cnt] = -1
         }
-        # Petla budujemy osobno: potrzebuje wlasnych blokow, a nie jednego
-        # bloku z wartoscia. mir_build_fn zaklada jeden blok i RET.
-        if hir_node.kind[i] == HIR_LOOP {
-            pre = mir_new_block()
-            if pre < 0 { return 0 - 1 }
-            exit_blk = mir_build_loop(i, pre)
-            if exit_blk < 0 { return 0 - 1 }
-            # Wyjscie musi miec terminator, inaczej weryfikator (E7101) odrzuci.
-            oi = mir_new_op(MIR_RET, HIR_TY_VOID, MIR_NONE, MIR_NONE, MIR_NONE, exit_blk, hir_node.src_tok[i])
-            if oi < 0 { return 0 - 1 }
-            mir_block_add_op(exit_blk, oi)
-            b = pre
-            if g_mir_fn_cnt < 2048 {
-                mir_fn.entry[g_mir_fn_cnt] = b
-                mir_fn.nparams[g_mir_fn_cnt] = 0
-                mir_fn.ret_type[g_mir_fn_cnt] = hir_node.ty[i]
-                mir_fn.first_val[g_mir_fn_cnt] = 0
-                if fid >= 0 and fid < 4096 {
-                    mir_fn.inl_expr[g_mir_fn_cnt] = fns.inl_expr[fid]
-                } else {
-                    mir_fn.inl_expr[g_mir_fn_cnt] = 0
-                }
-            }
-            g_mir_fn_cnt = mir_fn_next_cnt(g_mir_fn_cnt)
-            built = built + 1
-            i += 1
-            continue
-        }
-        if hir_node.kind[i] == HIR_CONST or hir_node.kind[i] == HIR_VAR or hir_node.kind[i] == HIR_BINOP or hir_node.kind[i] == HIR_CMP {
-            b = mir_build_fn(i)
-            if b < 0 { return 0 - 1 }
-            # Tabela mir_fn byla do tej pory pusta i nikt jej nie czytal.
-            # Teraz jest zrodlem prawdy o funkcjach IR.
-            if g_mir_fn_cnt < 2048 {
-                mir_fn.entry[g_mir_fn_cnt] = b
-                mir_fn.nparams[g_mir_fn_cnt] = 0
-                mir_fn.ret_type[g_mir_fn_cnt] = hir_node.ty[i]
-                mir_fn.first_val[g_mir_fn_cnt] = 0
-                # Rozroznienie wazne: fns[] nadal jest miejscem, gdzie decyzja
-                # jest PODEJMOWANA (na tokenach, wczesniej), ale IR jest miejscem,
-                # gdzie jest PRZECHOWYWANA i skad backend ja CZYTA.
-                if fid >= 0 and fid < 4096 {
-                    mir_fn.inl_expr[g_mir_fn_cnt] = fns.inl_expr[fid]
-                } else {
-                    mir_fn.inl_expr[g_mir_fn_cnt] = 0
-                }
-            }
-            g_mir_fn_cnt = mir_fn_next_cnt(g_mir_fn_cnt)
-            built += 1
-        }
-        i += 1
+        mir_fn.code_off[g_mir_fn_cnt] = -1
     }
-    return built
+    g_mir_fn_cnt = mir_fn_next_cnt(g_mir_fn_cnt)
+    return 1
 }
 
 # Zachowanie dla istniejacych testow, ktore nie znaja id funkcji.
