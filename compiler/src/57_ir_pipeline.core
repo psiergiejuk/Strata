@@ -208,8 +208,6 @@ fn _irp_is_outside_subset(ti: i64) -> i64 {
     if k == TOK_IDENT {
         if _irp_tok_is(ti, "fn") == 1 { return 1 }
         if _irp_tok_is(ti, "return") == 1 { return 1 }
-        if _irp_tok_is(ti, "if") == 1 { return 1 }
-        if _irp_tok_is(ti, "else") == 1 { return 1 }
         if _irp_tok_is(ti, "while") == 1 { return 1 }
         if _irp_tok_is(ti, "for") == 1 { return 1 }
         # UWAGA: `loop` NIE jest juz pomijany - jest budowany jako HIR_LOOP
@@ -241,8 +239,26 @@ fn _irp_build_fn_hir(fi: i64) -> i64 {
     if ts < 0 or te < 0 or ts > te { return 0 }
     if te > g_tok_cnt { te = g_tok_cnt }
 
-    built = 0
+    # Naglowek deklaracji: `name(params) -> Type {`. fns.tok_start wskazuje na
+    # NAZWE (patrz 40_stmt_fn.core:3074), wiec bez pominiecia budowniczy czyta
+    # `main(` jako wywolanie funkcji - i to jest dokladnie to, co sie dzialo:
+    # pierwszy token funkcji byl konsumowany jako HIR_CALL, a cialo nigdy nie
+    # bylo budowane. Pomijamy wszystko do pierwszego `{` na glebokosci 0.
+    # Pomijamy naglowek TYLKO gdy zasieg naprawde zaczyna sie od `fn`.
+    # `fns.tok_start` wskazuje na NAZWE funkcji, nie za slowem kluczowym, wiec
+    # samo szukanie `{` jest niebezpieczne: w pliku bez funkcji (skrypcie)
+    # zasieg obejmuje caly program i znaleziony nawias moze pochodzic z
+    # pozniejszej konstrukcji - wtedy pomijamy realne instrukcje. Dokladnie to
+    # zepsulo `modules_demo` i `game_platformer_demo`.
     ti = ts
+    if ts < te and tok.kind[ts] == TOK_IDENT and _irp_tok_is(ts, "fn") == 1 {
+        loop ti < te {
+            if tok.kind[ti] == TOK_LBRACE { ti += 1; break }
+            ti += 1
+        }
+    }
+
+    built = 0
     loop ti < te {
         if _irp_is_outside_subset(ti) == 1 {
             # Konstrukcja spoza podzbioru: pomijamy sam token i idziemy dalej.
@@ -252,6 +268,22 @@ fn _irp_build_fn_hir(fi: i64) -> i64 {
         # Petla: `loop <warunek> { <cialo> }`. Rozpoznajemy JUZ tutaj, bo
         # hir_build_expr nie zna slowa `loop` i zwrocilby -1, a my chcemy
         # zbudowac HIR_LOOP, nie pominac konstrukcji.
+        # Instrukcja warunkowa: `if <cond> { <then> } else { <else> }`.
+        # Rozpoznajemy tutaj, bo hir_build_expr nie zna slowa `if` i zwrocilby -1.
+        if _irp_tok_is(ti, "if") == 1 {
+            iff = hir_build_if(ti)
+            file_write(2, "\n", 1)
+            if iff < 0 {
+                g_irp_skipped = g_irp_skipped + 1
+                ti += 1
+                continue
+            }
+            built += 1
+            g_irp_exprs = g_irp_exprs + 1
+            # hir_build_if ustawia g_hir_end na token PO zamykajacym `}`.
+            if g_hir_end > ti { ti = g_hir_end } else { ti += 1 }
+            continue
+        }
         if _irp_tok_is(ti, "loop") == 1 {
             ln = hir_build_loop(ti)
             if ln < 0 {

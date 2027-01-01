@@ -556,6 +556,153 @@ test "x86 backend: lowers RET to a ret opcode" {
 }
 
 # ============================================================================
+# Testy instrukcji warunkowej: HIR_IF -> MIR -> LIR -> x86-64.
+#
+# Sedno: `if` daje skok warunkowy (BR) z dwiema galazkami i lacznikiem. Backend
+# musi obnizyc warunek do cmp+setcc, a BR do test+JNE. Fallthrough z naglowka
+# to galaz false - musi prowadzic do merge, a nie w powietrze.
+# ============================================================================
+
+# Buduje LIR dla `if a < 5 { x = 1 }` i zwraca liczbe obnizonych operacji.
+fn _x86_build_if_lir() -> i64 {
+    g_hir_cnt = 0
+    g_hir_end = 0
+    g_mir_fn_cnt = 0
+    g_mir_blk_cnt = 0
+    g_mir_op_cnt = 0
+    g_mir_val_cnt = 0
+    g_mir_phi_cnt = 0
+    g_mir_arg_cnt = 0
+    g_lir_vreg_cnt = 0
+    g_lir_op_cnt = 0
+    g_lir_arg_cnt = 0
+
+    a = hir_new(HIR_VAR, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, 0, 0, 0)
+    b = hir_new(HIR_CONST, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, 5, 1, HIR_F_PURE)
+    cond = hir_new(HIR_CMP, HIR_TY_BOOL, a, b, 1, 2, HIR_F_PURE)
+    lhs = hir_new(HIR_VAR, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, 8, 3, 0)
+    rhs = hir_new(HIR_CONST, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, 1, 4, HIR_F_PURE)
+    body = hir_new(HIR_ASSIGN, HIR_TY_I64, lhs, rhs, 0, 5, HIR_F_MUT)
+    hir_node.aux[body] = HIR_NO_OPERAND
+    iff = hir_new(HIR_IF, HIR_TY_VOID, cond, body, 1, 6, 0)
+    if iff < 0 { return 0 - 1 }
+
+    pre = mir_new_block()
+    if pre < 0 { return 0 - 1 }
+    merge_blk = mir_build_if(iff, pre)
+    if merge_blk < 0 { return 0 - 1 }
+    oi = mir_new_op(MIR_RET, HIR_TY_VOID, MIR_NONE, MIR_NONE, MIR_NONE, merge_blk, 7)
+    if oi < 0 { return 0 - 1 }
+    mir_block_add_op(merge_blk, oi)
+    return lir_lower_all()
+}
+
+test "x86 if: a full HIR_IF lowers to machine code end to end" {
+    n = _x86_build_if_lir()
+    assert(n >= 3)
+
+    g_code_len = 0
+    m = x86_lower_all()
+    assert(m >= 0)
+    # Kod jest nietrywialny: warunek + skok + cialo + RET.
+    assert(g_code_len > 20)
+}
+
+test "x86 if: the branch is a conditional jump, not an unconditional one" {
+    n = _x86_build_if_lir()
+    assert(n >= 3)
+
+    g_code_len = 0
+    m = x86_lower_all()
+    assert(m >= 0)
+
+    # W kodzie musi byc para 0F 85 (JNE) - to jest obnizenie BR.
+    found = 0
+    i = 0
+    loop i + 1 < g_code_len {
+        if code[i] == 0x0F and code[i + 1] == 0x85 { found = found + 1 }
+        i += 1
+    }
+    assert(found == 1)
+}
+
+test "x86 if: all three block offsets are recorded and ordered" {
+    n = _x86_build_if_lir()
+    assert(n >= 3)
+
+    g_code_len = 0
+    m = x86_lower_all()
+    assert(m >= 0)
+
+    # Bloki: pre=0, then=1, merge=2.
+    pre_off = x86_block_off.v[0]
+    then_off = x86_block_off.v[1]
+    merge_off = x86_block_off.v[2]
+    assert(pre_off >= 0)
+    assert(then_off > pre_off)
+    assert(merge_off > then_off)
+}
+
+test "x86 if: the conditional jump lands on the then block" {
+    n = _x86_build_if_lir()
+    assert(n >= 3)
+
+    g_code_len = 0
+    m = x86_lower_all()
+    assert(m >= 0)
+
+    then_off = x86_block_off.v[1]
+    assert(then_off > 0)
+
+    # Szukamy JNE i sprawdzamy, ze jego rel32 prowadzi do bloku then.
+    found = 0
+    i = 0
+    loop i + 5 < g_code_len {
+        if code[i] == 0x0F and code[i + 1] == 0x85 {
+            pos = i + 2
+            r = code[pos] | (code[pos + 1] << 8) | (code[pos + 2] << 16) | (code[pos + 3] << 24)
+            if r >= 0x80000000 { r = r - 0x100000000 }
+            # Cel = pos + 4 + r; musi byc rowny offsetowi bloku then.
+            assert(pos + 4 + r == then_off)
+            found = found + 1
+            i += 6
+        } else {
+            i += 1
+        }
+    }
+    assert(found == 1)
+}
+
+test "x86 if: the then block ends with an unconditional jump to merge" {
+    n = _x86_build_if_lir()
+    assert(n >= 3)
+
+    g_code_len = 0
+    m = x86_lower_all()
+    assert(m >= 0)
+
+    merge_off = x86_block_off.v[2]
+    assert(merge_off > 0)
+
+    # Szukamy skoku bezposredniego (E9) i sprawdzamy, ze prowadzi do merge.
+    found = 0
+    i = 0
+    loop i + 4 < g_code_len {
+        if code[i] == 0xE9 {
+            pos = i + 1
+            r = code[pos] | (code[pos + 1] << 8) | (code[pos + 2] << 16) | (code[pos + 3] << 24)
+            if r >= 0x80000000 { r = r - 0x100000000 }
+            if pos + 4 + r == merge_off { found = found + 1 }
+            i += 5
+        } else {
+            i += 1
+        }
+    }
+    # Dokladnie jeden skok bezposredni: ten z then do merge.
+    assert(found == 1)
+}
+
+# ============================================================================
 # Testy petli: HIR_LOOP -> MIR -> LIR -> x86-64, czyli cala sciezka.
 #
 # To jest najwazniejszy test w tym pliku. Do tej pory backend obnizal pojedyncze

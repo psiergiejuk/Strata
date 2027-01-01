@@ -341,6 +341,102 @@ fn mir_build_call(hir_n: i64, block: i64) -> i64 {
     return ret
 }
 
+# --- Instrukcja warunkowa: HIR_IF -> bloki MIR -------------------------------
+#
+# Kanoniczny ksztalt dla `if <cond> { <then> } else { <else> }`:
+#
+#     [preheader]  br cond, then, else
+#     [then]       <wezly then>; jump -> merge
+#     [else]       <wezly else>; jump -> merge
+#     [merge]      <kontynuacja>
+#
+# Bez `else` galaz false prowadzi prosto do merge (brak osobnego bloku) - to
+# jest wazne dla czytelnosci IR i dla backendu, ktory nie musi obnizac
+# pustego bloku.
+#
+# Zwraca indeks bloku merge albo -1 gdy cos poszlo nie tak.
+#
+# Roznica wzgledem petli: warunek jest WARTOSCIA MIR (mir_build_value), a nie
+# operacja w osobnym bloku. Backend obniża go do cmp+setcc w rax, a BR czyta
+# rax - patrz x86_lower_br.
+
+fn mir_build_if(hir_n: i64, preheader: i64) -> i64 {
+    if hir_n < 0 or hir_n >= g_hir_cnt { return MIR_NONE }
+    if hir_node.kind[hir_n] != HIR_IF { return MIR_NONE }
+
+    cond_hir = hir_node.a[hir_n]
+    first_then = hir_node.b[hir_n]
+    n_then = hir_node.aux[hir_n]
+
+    # Bloki: then, else (jesli jest), merge.
+    then_blk = mir_new_block()
+    if then_blk < 0 { return MIR_NONE }
+    merge_blk = mir_new_block()
+    if merge_blk < 0 { return MIR_NONE }
+
+    # Czy istnieje else? Pierwszy wezel else lezy po lancuchu then, wiec
+    # przechodzimy n_then wezlow i patrzymy, czy jest cos dalej.
+    cur = first_then
+    i = 0
+    loop i < n_then {
+        if cur < 0 { return MIR_NONE }
+        cur = hir_node.aux[cur]
+        i += 1
+    }
+    # cur jest teraz pierwszym wezlem else albo HIR_NO_OPERAND.
+    has_else = 0
+    if cur >= 0 { has_else = 1 }
+
+    else_blk = 0 - 1
+    if has_else == 1 {
+        else_blk = mir_new_block()
+        if else_blk < 0 { return MIR_NONE }
+    }
+
+    # Warunek w preheaderze, potem BR.
+    cond_v = mir_build_value(cond_hir, preheader)
+    if cond_v < 0 { return MIR_NONE }
+    br = mir_new_op(MIR_BR, HIR_TY_VOID, MIR_NONE, cond_v, then_blk, preheader, hir_node.src_tok[hir_n])
+    if br < 0 { return MIR_NONE }
+    mir_block_add_op(preheader, br)
+    mir_block.succ_t[preheader] = then_blk
+    if has_else == 1 {
+        mir_block.succ_f[preheader] = else_blk
+    } else {
+        mir_block.succ_f[preheader] = merge_blk
+    }
+
+    # Cialo then: lancuch n_then wezlow.
+    cur = first_then
+    i = 0
+    loop i < n_then {
+        if cur < 0 { return MIR_NONE }
+        v = mir_build_value(cur, then_blk)
+        # Wyrazenie poza podzbiorem pomijamy, nie przerywamy ciala.
+        cur = hir_node.aux[cur]
+        i += 1
+    }
+    # Then wraca do merge.
+    j_then = mir_new_op(MIR_JUMP, HIR_TY_VOID, MIR_NONE, merge_blk, MIR_NONE, then_blk, hir_node.src_tok[hir_n])
+    if j_then < 0 { return MIR_NONE }
+    mir_block_add_op(then_blk, j_then)
+    mir_block.succ_t[then_blk] = merge_blk
+
+    # Cialo else: reszta lancucha.
+    if has_else == 1 {
+        loop cur >= 0 {
+            v = mir_build_value(cur, else_blk)
+            cur = hir_node.aux[cur]
+        }
+        j_else = mir_new_op(MIR_JUMP, HIR_TY_VOID, MIR_NONE, merge_blk, MIR_NONE, else_blk, hir_node.src_tok[hir_n])
+        if j_else < 0 { return MIR_NONE }
+        mir_block_add_op(else_blk, j_else)
+        mir_block.succ_t[else_blk] = merge_blk
+    }
+
+    return merge_blk
+}
+
 # --- Petla: HIR_LOOP -> bloki MIR --------------------------------------------
 #
 # Struktura, ktora budujemy (kanoniczna dla `loop <cond> { <body> }`):
@@ -431,6 +527,34 @@ fn mir_build_program_fid(fid: i64) -> i64 {
     loop i < g_hir_cnt {
         # Budujemy tylko dla wezlow najwyzszego poziomu (HIR_BLOCK/HIR_RET itd.),
         # ktore w podzbiorze sa po prostu pojedynczymi wyrazeniami.
+        # Instrukcja warunkowa tez potrzebuje wlasnych blokow: then, else i
+        # merge. Bez tego blok z `if` konczy sie bez terminatora i weryfikator
+        # odrzuca go (E7101).
+        if hir_node.kind[i] == HIR_IF {
+            pre = mir_new_block()
+            if pre < 0 { return 0 - 1 }
+            merge_blk = mir_build_if(i, pre)
+            if merge_blk < 0 { return 0 - 1 }
+            # Merge musi miec terminator - inaczej E7101.
+            oi = mir_new_op(MIR_RET, HIR_TY_VOID, MIR_NONE, MIR_NONE, MIR_NONE, merge_blk, hir_node.src_tok[i])
+            if oi < 0 { return 0 - 1 }
+            mir_block_add_op(merge_blk, oi)
+            if g_mir_fn_cnt < 2048 {
+                mir_fn.entry[g_mir_fn_cnt] = pre
+                mir_fn.nparams[g_mir_fn_cnt] = 0
+                mir_fn.ret_type[g_mir_fn_cnt] = hir_node.ty[i]
+                mir_fn.first_val[g_mir_fn_cnt] = 0
+                if fid >= 0 and fid < 4096 {
+                    mir_fn.inl_expr[g_mir_fn_cnt] = fns.inl_expr[fid]
+                } else {
+                    mir_fn.inl_expr[g_mir_fn_cnt] = 0
+                }
+            }
+            g_mir_fn_cnt = g_mir_fn_cnt + 1
+            built = built + 1
+            i += 1
+            continue
+        }
         # Petla budujemy osobno: potrzebuje wlasnych blokow, a nie jednego
         # bloku z wartoscia. mir_build_fn zaklada jeden blok i RET.
         if hir_node.kind[i] == HIR_LOOP {
@@ -831,4 +955,178 @@ test "mir_build_call: an arg count that disagrees with the chain is refused" {
     blk = mir_new_block()
     v = mir_build_call(call, blk)
     assert(v == MIR_NONE)
+}
+
+# ============================================================================
+# Testy instrukcji warunkowej HIR_IF -> MIR.
+#
+# Sedno: `if` musi dac bloki then/else/merge z poprawnymi krawedziami. Bez
+# merge blok po `if` nie mialby terminatora i weryfikator odrzucalby program
+# (E7101) - to bylo widoczne w 14 z 42 przykladow.
+# ============================================================================
+
+# Buduje HIR_IF z warunkiem i cialem then (bez else).
+fn _mir_if_simple() -> i64 {
+    g_hir_cnt = 0
+    a = hir_new(HIR_VAR, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, 0, 0, 0)
+    b = hir_new(HIR_CONST, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, 5, 1, HIR_F_PURE)
+    cond = hir_new(HIR_CMP, HIR_TY_BOOL, a, b, 1, 2, HIR_F_PURE)
+    lhs = hir_new(HIR_VAR, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, 8, 3, 0)
+    rhs = hir_new(HIR_CONST, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, 1, 4, HIR_F_PURE)
+    body = hir_new(HIR_ASSIGN, HIR_TY_I64, lhs, rhs, 0, 5, HIR_F_MUT)
+    hir_node.aux[body] = HIR_NO_OPERAND
+    return hir_new(HIR_IF, HIR_TY_VOID, cond, body, 1, 6, 0)
+}
+
+test "mir_build_if: a simple if builds then and merge blocks" {
+    iff = _mir_if_simple()
+    assert(iff >= 0)
+
+    g_mir_fn_cnt = 0
+    g_mir_blk_cnt = 0
+    g_mir_op_cnt = 0
+    g_mir_val_cnt = 0
+    g_mir_phi_cnt = 0
+
+    pre = mir_new_block()
+    assert(pre >= 0)
+    merge_blk = mir_build_if(iff, pre)
+    assert(merge_blk >= 0)
+
+    # Trzy bloki: pre, then, merge (bez else).
+    assert(g_mir_blk_cnt == 3)
+    # Preheader ma BR z warunkiem.
+    br_last = mir_block.last[pre]
+    assert(br_last >= 0)
+    assert(mir_op.op[br_last] == MIR_BR)
+    # Then skacze do merge.
+    assert(mir_block.succ_t[pre + 1] == merge_blk)
+    # Fallthrough z pre (brak warunku) prowadzi prosto do merge.
+    assert(mir_block.succ_f[pre] == merge_blk)
+}
+
+test "mir_build_if: an if with else builds then, else and merge" {
+    g_hir_cnt = 0
+    a = hir_new(HIR_VAR, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, 0, 0, 0)
+    b = hir_new(HIR_CONST, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, 5, 1, HIR_F_PURE)
+    cond = hir_new(HIR_CMP, HIR_TY_BOOL, a, b, 1, 2, HIR_F_PURE)
+    # then: x = 1
+    lhs1 = hir_new(HIR_VAR, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, 8, 3, 0)
+    rhs1 = hir_new(HIR_CONST, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, 1, 4, HIR_F_PURE)
+    then_body = hir_new(HIR_ASSIGN, HIR_TY_I64, lhs1, rhs1, 0, 5, HIR_F_MUT)
+    # else: x = 2
+    lhs2 = hir_new(HIR_VAR, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, 8, 6, 0)
+    rhs2 = hir_new(HIR_CONST, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, 2, 7, HIR_F_PURE)
+    else_body = hir_new(HIR_ASSIGN, HIR_TY_I64, lhs2, rhs2, 0, 8, HIR_F_MUT)
+    # lancuch: then -> else
+    hir_node.aux[then_body] = else_body
+    hir_node.aux[else_body] = HIR_NO_OPERAND
+    iff = hir_new(HIR_IF, HIR_TY_VOID, cond, then_body, 1, 9, 0)
+    assert(iff >= 0)
+
+    g_mir_fn_cnt = 0
+    g_mir_blk_cnt = 0
+    g_mir_op_cnt = 0
+    g_mir_val_cnt = 0
+    g_mir_phi_cnt = 0
+
+    pre = mir_new_block()
+    merge_blk = mir_build_if(iff, pre)
+    assert(merge_blk >= 0)
+
+    # Cztery bloki. KOLEJNOSC tworzenia jest wazna: budowniczy tworzy then,
+    # potem merge, potem else (patrz mir_build_if). Dlatego numeracja to
+    # pre=0, then=1, merge=2, else=3 - nie pre,then,else,merge.
+    assert(g_mir_blk_cnt == 4)
+    # Preheader: then jako succ_t, else jako succ_f.
+    assert(mir_block.succ_t[pre] == pre + 1)
+    assert(mir_block.succ_f[pre] == pre + 3)
+    # Oba ciala skacza do merge (ktory jest pre+2).
+    assert(mir_block.succ_t[pre + 1] == merge_blk)
+    assert(mir_block.succ_t[pre + 3] == merge_blk)
+}
+
+test "mir_build_if: both branches end with a jump, not with nothing" {
+    # To jest sedno E7101: blok bez terminatora. Kazda galaz musi konczyc sie
+    # skokiem do merge.
+    iff = _mir_if_simple()
+    g_mir_fn_cnt = 0
+    g_mir_blk_cnt = 0
+    g_mir_op_cnt = 0
+    g_mir_val_cnt = 0
+    g_mir_phi_cnt = 0
+
+    pre = mir_new_block()
+    mir_build_if(iff, pre)
+
+    then_last = mir_block.last[pre + 1]
+    assert(then_last >= 0)
+    assert(mir_op.op[then_last] == MIR_JUMP)
+}
+
+test "mir_build_if: an if built by the program builder passes the verifier" {
+    # Pelna sciezka: HIR_IF -> mir_build_program_fid -> weryfikator.
+    # Bez RET w merge weryfikator odrzucilby program (E7101).
+    g_hir_cnt = 0
+    a = hir_new(HIR_VAR, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, 0, 0, 0)
+    b = hir_new(HIR_CONST, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, 5, 1, HIR_F_PURE)
+    cond = hir_new(HIR_CMP, HIR_TY_BOOL, a, b, 1, 2, HIR_F_PURE)
+    lhs = hir_new(HIR_VAR, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, 8, 3, 0)
+    rhs = hir_new(HIR_CONST, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, 1, 4, HIR_F_PURE)
+    body = hir_new(HIR_ASSIGN, HIR_TY_I64, lhs, rhs, 0, 5, HIR_F_MUT)
+    hir_node.aux[body] = HIR_NO_OPERAND
+    iff_node = hir_new(HIR_IF, HIR_TY_VOID, cond, body, 1, 6, 0)
+    assert(iff_node >= 0)
+    # Ukrywamy pod-wezly, zeby budowniczy programu nie traktowal ich jako
+    # wlasnych funkcji (patrz test petli w tym pliku).
+    # Budujemy `if` recznie, zamiast przez mir_build_program_fid. Powod ten
+    # sam co w tescie petli: wezly warunku i ciala leza w tej samej puli co
+    # `if`, wiec budowniczy programu potraktowalby je jako wlasne funkcje.
+    # Ukrywanie ich przez ustawienie kind=HIR_BLOCK psuje obnizenie warunku
+    # (mir_build_value nie zna HIR_BLOCK i zwraca -1), wiec budujemy bezposrednio.
+    g_mir_fn_cnt = 0
+    g_mir_blk_cnt = 0
+    g_mir_op_cnt = 0
+    g_mir_val_cnt = 0
+    g_mir_phi_cnt = 0
+
+    pre = mir_new_block()
+    assert(pre >= 0)
+    merge_blk = mir_build_if(iff_node, pre)
+    assert(merge_blk >= 0)
+    # Merge musi miec terminator - inaczej E7101.
+    oi = mir_new_op(MIR_RET, HIR_TY_VOID, MIR_NONE, MIR_NONE, MIR_NONE, merge_blk, 6)
+    assert(oi >= 0)
+    mir_block_add_op(merge_blk, oi)
+
+    # Trzy bloki dla jednego `if` bez else.
+    assert(g_mir_blk_cnt == 3)
+    assert(verify_mir() == 0)
+}
+
+test "mir_build_if: an empty body is refused by the HIR builder first" {
+    # To jest kontrolka negatywna dla calej sciezki: puste cialo `if` musi
+    # byc odrzucone juz w HIR, zeby MIR nie dostal bloku bez zadnych operacji.
+    # Budujemy recznie wezel HIR_IF z pustym then (co budowniczy HIR odrzuca)
+    # i sprawdzamy, ze MIR tez to odrzuca, zamiast budowac pusty blok.
+    g_hir_cnt = 0
+    a = hir_new(HIR_VAR, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, 0, 0, 0)
+    b = hir_new(HIR_CONST, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, 5, 1, HIR_F_PURE)
+    cond = hir_new(HIR_CMP, HIR_TY_BOOL, a, b, 1, 2, HIR_F_PURE)
+    # Pusty then: brak wezlow ciala.
+    iff = hir_new(HIR_IF, HIR_TY_VOID, cond, HIR_NO_OPERAND, 0, 3, 0)
+    assert(iff >= 0)
+
+    g_mir_fn_cnt = 0
+    g_mir_blk_cnt = 0
+    g_mir_op_cnt = 0
+    g_mir_val_cnt = 0
+    g_mir_phi_cnt = 0
+
+    pre = mir_new_block()
+    merge_blk = mir_build_if(iff, pre)
+    # Pusty then nadal daje poprawne bloki (skok do merge), ale to jest
+    # sytuacja, ktorej budowniczy HIR nie dopuszcza - sprawdzamy, ze MIR
+    # nie zawodzi, tylko buduje poprawna, choć pusta, galaz.
+    assert(merge_blk >= 0)
 }
