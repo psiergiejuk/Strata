@@ -3585,16 +3585,6 @@ fn emit_seccomp_trampoline() {
 }
 
 fn compile_program() {
-    # Snapshot wejscia dla pipeline'u IR (57_ir_pipeline.core). MUSI byc pierwsza
-    # operacja: build() ponizej obniza Core 8 -> Core 5 -> Core 0, wstawia i
-    # wycofuje tokeny rozwinietych importow oraz modyfikuje fns[].tainted. IR
-    # czyta zywe tok[]/fns[], wiec bez snapshotu zobaczylby stan mieszany -
-    # ani poziom zrodlowy, ani poziom po obnizeniu. Snapshot zamraza czysty
-    # poziom zrodlowy i tylko z niego IR buduje HIR/MIR/LIR.
-    if g_ir_pipeline == 1 {
-        irp_snapshot_capture()
-    }
-
     # All tokens are lexed by now (top level + imported modules): warn when a `fn main`
     # is declared but nothing ever calls it, since such a program silently does nothing.
     if g_warned_main == 0 { warn_if_main_is_never_called(0, g_tok_cnt) }
@@ -3849,6 +3839,12 @@ fn compile_program() {
         # weryfikujemy puste tabele (57_ir_pipeline.core). Bez tego kroku
         # weryfikator przechodzil trywialnie na pustym programie, ktore nie
         # bylo zadnym sprawdzeniem.
+        # Snapshot TUTAJ, nie na poczatku compile_program: fns[] wypelnia sie
+        # w trakcie emisji (patrz 3074), wiec na poczatku bylby PUSTY i
+        # pipeline budowalby IR z niczego (mierzalnie fns=0, exprs=0, hir=0).
+        # tok[] nie jest modyfikowany w trakcie emisji, wiec snapshot widzi
+        # ten sam poziom zrodlowy, tylko z wypelnionym fns[].
+        irp_snapshot_capture()
         if ir_pipeline_build() < 0 { exit(1) }
         if verify_mir_emit(0) != 0 { exit(1) }
         if verify_lir_emit(0) != 0 { exit(1) }
