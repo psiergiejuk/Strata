@@ -93,7 +93,17 @@ Measured on Linux `x86_64` (**Intel Core i5-8265U 4C/8T** + **Intel UHD Graphics
 
 Reproduce or check for regressions: `./scripts/bench_real.sh` · `./scripts/bench_real.sh --check [--strict]` · Windows: `scripts\bench_real.bat` · remote/Kaggle import: `./scripts/bench_real.sh --print-jsonl > t4.jsonl` → `./scripts/bench_real.sh --import t4.jsonl`.
 
-**The PyTorch/TensorFlow columns above are also recorded in [benchmark_log.jsonl](benchmark_log.jsonl)** as `backend:"torch"` and `backend:"tf"`, next to STRATA's own `cpu`/`vulkan`/`cuda` rows. `benchmarks/real/compare_external.py` emits `REAL_BENCH ... backend=torch|tf` lines that `bench_real.sh --import` consumes, so a comparison is reproducible instead of existing only in a terminal:
+**The PyTorch/TensorFlow numbers above are a past run, not a recorded one.** The machinery to store them exists and works: `benchmarks/real/compare_external.py` emits `REAL_BENCH ... backend=<name>` lines for each external baseline and `scripts/bench_real.sh --import` writes them into [benchmark_log.jsonl](benchmark_log.jsonl) next to STRATA's own `cpu`/`vulkan`/`cuda` rows. But those rows are **not in the log** - the import was never run - so the numbers in the table above have no record behind them and cannot be re-checked or compared against a later run.
+
+Re-import them to make the table reproducible:
+
+```bash
+STRATA_BENCH_HOST='Kaggle-Tesla-T4' python3 benchmarks/real/compare_external.py | tee compare.txt
+grep '^REAL_BENCH ' compare.txt > ext.txt
+./scripts/bench_real.sh --import ext.txt --host 'Kaggle-Tesla-T4'
+```
+
+The `--host` value must match the one the STRATA rows were recorded with, or the imported rows land under a different name and compare against nothing. Gate `G10` in `scripts/check_golden.sh` fails while the README names an external backend that the log does not contain.
 
 ```bash
 python3 benchmarks/real/compare_external.py | grep '^REAL_BENCH' | ./scripts/bench_real.sh --import

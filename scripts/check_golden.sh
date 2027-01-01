@@ -466,8 +466,47 @@ if [ -f "$REL_YML" ]; then
     fi
 fi
 
+# ---------------------------------------------------------------------------
+# G10) The README's external baselines exist in benchmark_log.jsonl
+# ---------------------------------------------------------------------------
+#
+# README.md claims that the PyTorch and TensorFlow columns in its T4 table are
+# "also recorded in benchmark_log.jsonl" as backend="torch" and backend="tf".
+# That claim was added in 91dde7d together with the machinery to make it true
+# (emit_rb in compare_external.py, the import path in bench_real.sh) - but the
+# data itself was never imported, so the log had ZERO torch/tf rows while the
+# README said they were there. Nothing caught it: check_golden checks sizes and
+# ratchets, docs_doctor checks counts and links, and neither reads the log.
+#
+# The point of this gate is not to police the README. It is that a comparison
+# which exists only in a README cannot be re-run, checked or refuted - and a
+# claim that it can be is worse than no claim, because it invites trust in a
+# number that has no record behind it.
+#
+# The rule is narrow on purpose: if the README says a backend is in the log, the
+# log must contain at least one row of it. It does not check that the numbers
+# match the table, which would be too brittle for a document that is updated by
+# hand from a real run.
+if [ -f "$ROOT/benchmark_log.jsonl" ] && [ -f "$ROOT/README.md" ]; then
+    for ext_backend in torch tf llama; do
+        # The README spells these inside backticks with an escaped quote -
+        # `backend:\"torch\"` - so the pattern tolerates both the backslash and
+        # the backtick. Two earlier versions of this pattern matched nothing in
+        # the README while the claim was plainly there, which is exactly the kind
+        # of silent pass this gate exists to prevent; the pattern is now checked
+        # by running the gate, not by reading it.
+        if grep -q "backend.*$ext_backend" "$ROOT/README.md" 2>/dev/null; then
+            if grep -q "\"backend\":\"$ext_backend\"" "$ROOT/benchmark_log.jsonl" 2>/dev/null; then
+                pass "G10: README names backend=$ext_backend and benchmark_log.jsonl has rows for it"
+            else
+                fail "G10: README claims backend=\"$ext_backend\" rows are in benchmark_log.jsonl, but the log has none - import them with ./scripts/bench_real.sh --import"
+            fi
+        fi
+    done
+fi
+
 if [ "$FAIL" -ne 0 ]; then
     echo "=== GOLDEN RULES FAILED ===" >&2
     exit 1
 fi
-echo "=== GOLDEN RULES PASSED (9/9) ==="
+echo "=== GOLDEN RULES PASSED (10/10) ==="
