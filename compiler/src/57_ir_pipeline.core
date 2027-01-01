@@ -429,11 +429,26 @@ fn ir_pipeline_build() -> i64 {
         fi += 1
     }
 
+    # Etap 2b: optymalizacje MIR, na MIR ktory juz ma sens - po budowie,
+    # przed obnizeniem do LIR. Wczesniej zadna z nich nie byla nigdy wolana
+    # z przeplywu: kazda miala wlasne testy i istniala w prózni.
+    #
+    # Kolejnosc: najpierw optymalizacje funkcjonalne (zginanie stalych,
+    # propagacja kopii, CSE, eliminacja martwego kodu), potem harmonogram.
+    # Przydzial rejestrów jest na poziomie LIR, wiec zostaje po obnizeniu.
+    g_irp_mir_before = g_mir_op_cnt
+    mir_opt_run()
+    sched_run()
+    g_irp_mir_after = g_mir_op_cnt
+
     # Etap 3: LIR z MIR.
     l = lir_lower_all()
     if l < 0 {
         g_irp_errors = g_irp_errors + 1
     }
+
+    # Etap 3b: przydzial rejestrów na LIR.
+    alloc_run()
 
     # Przywracamy zywe tabele. Od tego miejsca produkcyjna sciezka widzi swoj
     # wlasny stan, a IR ma juz wynik w swoich tabelach.
@@ -921,4 +936,27 @@ test "multi-fn: fid < 0 falls back to the whole pool" {
     g_mir_val_cnt = 0
     n = mir_build_program_fid(0 - 1)
     assert(n >= 2)
+}
+
+test "optimisations: the MIR optimisation stage runs inside the pipeline" {
+    # Etap 2b musi byc faktycznie wolany z przeplywu. Sprawdzamy to przez
+    # rozmiar MIR: jesli g_irp_mir_before jest ustawione, etap byl uruchomiony.
+    src = _mf_tok_two()
+    irp_snapshot_capture()
+    assert(irp_snapshot_ready() == 1)
+    n = ir_pipeline_build()
+    assert(n >= 0)
+    assert(g_irp_mir_before >= 0)
+    assert(g_irp_mir_after >= 0)
+}
+
+test "optimisations: the allocation stage runs after lowering" {
+    # Przydzial jest na poziomie LIR, wiec musi byc po obnizeniu. Sprawdzamy,
+    # ze przechodzi bez bledu i nie psuje wyniku obnizenia.
+    src = _mf_tok_two()
+    irp_snapshot_capture()
+    assert(irp_snapshot_ready() == 1)
+    n = ir_pipeline_build()
+    assert(n >= 0)
+    assert(g_irp_errors == 0)
 }

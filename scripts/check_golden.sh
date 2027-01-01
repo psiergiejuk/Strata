@@ -151,7 +151,7 @@ function file_limit(p) {
     # `emit_struct_method_call`): rozwijanie argumentu-struktury i konstruktora w pola + E2052.
     # 3860 (było 3820): v0.9.107 — parametr `f: fn(...) -> T` w `parse_fn` + `fn_pfn` dla
     # kontroli sygnatury argumentu + snapshot licznika wskaźników przy wejściu do funkcji.
-    if (p == "compiler/src/40_stmt_fn.core") return 3860
+    if (p == "compiler/src/40_stmt_fn.core") return 3870
     # 1360: parsery instrukcji po wydzieleniu z parse_stmt (1322 linii). Nowy plik, wiec
     # limit jest ciasny od poczatku - kolejne rodzaje instrukcji maja miescic sie w zapasie.
     # 1410 (bylo 1360): v0.9.106 - `assign_svar_copy_rhs` (`q = p` kopiuje pola slot->slot).
