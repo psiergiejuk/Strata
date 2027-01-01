@@ -573,6 +573,17 @@ fn mir_build_loop(hir_n: i64, preheader: i64) -> i64 {
 # decyzji inliningowej w IR (mir_fn.inl_expr), a nie tylko w fns[]. Bez tego
 # backend musialby czytac fns[], czyli prawda o programie lezalaby POZA IR -
 # wlasnie ten uklad sprawial, ze optymalizacje ladowaly przy maszynie.
+# Tabela mir_fn ma 2048 miejsc (00_state.core). Licznik MUSI zostawac w tym
+# zakresie, bo czytelnicy (np. x86_inl_expr) bronia sie warunkiem
+# `mi >= g_mir_fn_cnt` - gdyby licznik mogl urosnac do 8192, taki test
+# przepuscilby indeks poza tabele i odczytal smieci. Zapis byl juz
+# zabezpieczony (`< 2048`), ale licznik nie - to byl blad, ktorego nie dalo
+# sie zauwazyc, dopoki nikt nie przeszedl przez tyle funkcji.
+fn mir_fn_next_cnt(cur: i64) -> i64 {
+    if cur >= 2048 { return 2048 }
+    return cur + 1
+}
+
 fn mir_build_program_fid(fid: i64) -> i64 {
     g_mir_fn_cnt = 0
     g_mir_blk_cnt = 0
@@ -606,7 +617,7 @@ fn mir_build_program_fid(fid: i64) -> i64 {
                     mir_fn.inl_expr[g_mir_fn_cnt] = 0
                 }
             }
-            g_mir_fn_cnt = g_mir_fn_cnt + 1
+            g_mir_fn_cnt = mir_fn_next_cnt(g_mir_fn_cnt)
             built = built + 1
             i += 1
             continue
@@ -634,7 +645,7 @@ fn mir_build_program_fid(fid: i64) -> i64 {
                     mir_fn.inl_expr[g_mir_fn_cnt] = 0
                 }
             }
-            g_mir_fn_cnt = g_mir_fn_cnt + 1
+            g_mir_fn_cnt = mir_fn_next_cnt(g_mir_fn_cnt)
             built = built + 1
             i += 1
             continue
@@ -658,7 +669,7 @@ fn mir_build_program_fid(fid: i64) -> i64 {
                     mir_fn.inl_expr[g_mir_fn_cnt] = 0
                 }
             }
-            g_mir_fn_cnt = g_mir_fn_cnt + 1
+            g_mir_fn_cnt = mir_fn_next_cnt(g_mir_fn_cnt)
             built += 1
         }
         i += 1
@@ -1487,4 +1498,47 @@ test "mir_build_if: a condition that cannot be built creates no blocks at all" {
     assert(merge_blk == MIR_NONE)
     # Tylko preheader - ani then, ani merge nie powstalo.
     assert(g_mir_blk_cnt == 1)
+}
+
+# ============================================================================
+# Testy granicy tabeli mir_fn[2048].
+#
+# Zapis byl zabezpieczony (`< 2048`), ale licznik nie - rucil do 8192. Czytelnicy
+# bronia sie warunkiem `mi >= g_mir_fn_cnt`, wiec taki licznik przepuscilby
+# indeks poza tabele. To jest blad, ktorego nie dalo sie zauwazyc, dopoki
+# nikt nie przeszedl przez wiecej niz 2048 funkcji IR.
+# ============================================================================
+
+test "mir_fn_next_cnt: saturates at the table size instead of running away" {
+    # Licznik musi zatrzymac sie na 2048, a nie isc Dalej.
+    c = 0
+    i = 0
+    loop i < 5000 {
+        c = mir_fn_next_cnt(c)
+        i += 1
+    }
+    assert(c == 2048)
+}
+
+test "mir_fn_next_cnt: counts normally below the limit" {
+    assert(mir_fn_next_cnt(0) == 1)
+    assert(mir_fn_next_cnt(1) == 2)
+    assert(mir_fn_next_cnt(2046) == 2047)
+    assert(mir_fn_next_cnt(2047) == 2048)
+    # Juz poza limitem - zostaje na limicie.
+    assert(mir_fn_next_cnt(2048) == 2048)
+    assert(mir_fn_next_cnt(9999) == 2048)
+}
+
+test "mir_fn_next_cnt: an over-the-limit counter never exposes a bad index" {
+    # To jest wlasciwy test wlasciwosci: zadna wartosc licznika nie moze byc
+    # wieksza niz rozmiar tabeli, wiec warunek `mi >= g_mir_fn_cnt` w czytelnikach
+    # zawsze odrzuca indeksy poza tabele.
+    c = 0
+    i = 0
+    loop i < 10000 {
+        c = mir_fn_next_cnt(c)
+        assert(c <= 2048)
+        i += 1
+    }
 }

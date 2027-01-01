@@ -111,7 +111,7 @@ test "threshold and SIMD count" {
 | `40_stmt_fn.core` | 3,856 | Statements, control flow, `match`, `scope`/`defer`, `fn`/UFCS, tests, contracts — the dispatch only, the per-kind parsers live in `41_stmt_parts.core` |
 | `41_stmt_parts.core` | 1,421 | One parser per statement kind, split out of `parse_stmt()` in v0.9.102: attributes, declarations, control flow, `return`, I/O, `__sys_*`/`__atomic_*`, `buf`/table/UFCS stores, calls, compound, and the assignment RHS dispatchers (`assign_*_rhs`) |
 | `45_hir.core` | 1493 | Hardware-First HIR builder (experimental `--ir-pipeline`): second pass over `tok[]` building the source-faithful HIR tree (vertical-slice subset) |
-| `46_mir.core` | 1490 | Hardware-First MIR builder (experimental `--ir-pipeline`): HIR → MIR with explicit CFG, basic blocks and SSA single-def values; `phi` only at loop headers |
+| `46_mir.core` | 1544 | Hardware-First MIR builder (experimental `--ir-pipeline`): HIR → MIR with explicit CFG, basic blocks and SSA single-def values; `phi` only at loop headers |
 | `47_lir.core` | 407 | Hardware-First LIR builder (experimental `--ir-pipeline`): MIR → target-neutral LIR with virtual registers, explicit loads/stores and ABI constraints as flag bits (no x86/ARM names) |
 | `48_verify.core` | 294 | Hardware-First IR verifier (experimental `--ir-pipeline`): MIR/LIR table checks, codes `E7100`–`E7109` (dormant unless the flag is on) |
 | `49_mir_opt.core` | 937 | Hardware-First portable MIR optimizations (Phase 3, experimental `--ir-pipeline`): constant folding/propagation, dead-code and unreachable-block elimination, CSE, copy propagation, plus the deterministic MIR dump used as the A/B oracle |
