@@ -1,18 +1,5 @@
-# 46_mir.core - Hardware-First MIR builder (Faza 2, krok 5).
-# docs/HardwareFirst_IR_Spec.md 5. Sprawdza HIR (45_hir.core) i buduje MIR: jawny CFG,
-# bloki podstawowe, def-use z pojedyncza definicja (SSA) i `phi` tylko w naglowkach petli.
 #
-# Zasady:
-#  - MIR jest poziomem przenosnych optymalizacji (const fold/prop, DCE, CSE, LICM), wiec
-#    NIE moze zawierac nic zalez od x86/ARM. Rejestry fizyczne sa zakazane (E7104).
-#  - Kolejnosc operacji MUSI odpowiadac kolejnosci def->use: weryfikator (48_verify) odrzuca
-#    uzycie wartosci zdefiniowanej pozniej (E7100). Budujemy wiec w kolejnosci dominacji.
-#  - `phi` ma dokladnie tyle operandow, ile blok ma poprzednikow (E7102). W podzbiorze
-#    vertical-slice naglowek petli ma 2 poprzednikow (wejscie + back-edge), wiec `a` i `b`
-#    wystarczaja - nie ma potrzeby osobnej tabeli dla phi z >2 operandami.
 #
-# Zakres: podzbior vertical-slice (spec 10) - typy i64/f64/bool/slice; operacje
-# const/add/sub/mul/cmp_*/br/jump/loop(phi)/call/ret. Reszta jezyka NIE jest obslugiwana.
 
 # --- Opcode'y MIR (spec 5, "MIR opcodes"). Jawne warianty znakowe/FP, nigdy wnoszone. ---
 var MIR_CONST: i64 = 1
@@ -64,13 +51,9 @@ var MIR_VK_CONST: i64 = 2
 var MIR_NONE: i64 = 0 - 1
 
 # --- Liczniki (wspoldzielone z 48_verify przez 00_state) ---
-# g_mir_fn_cnt, g_mir_blk_cnt, g_mir_op_cnt, g_mir_val_cnt sa zadeklarowane w 00_state.core.
 
 # --- Mapowanie rodzajow wezlow HIR (45_hir.core) na opcode'y MIR ---
-# HIR_CONST=1, HIR_VAR=2, HIR_BINOP=3, HIR_UNOP=4, HIR_CMP=5, HIR_CALL=6, ...
 
-# Tworzy wartosc MIR i zwraca jej indeks. `def_op` = -1 dla parametrow i stalych
-# (definicja poza operacja), inaczej indeks operacji, ktora ja wyznacza.
 fn mir_new_value(def_op: i64, ty: i64, kind: i64, aux: i64) -> i64 {
     if g_mir_val_cnt >= 131072 { return MIR_NONE }
     v = g_mir_val_cnt
@@ -82,8 +65,6 @@ fn mir_new_value(def_op: i64, ty: i64, kind: i64, aux: i64) -> i64 {
     return v
 }
 
-# Tworzy operacje MIR i zwraca jej indeks. Operacja NIE laczy sie jeszcze z blokiem -
-# robi to mir_block_add_op (zachowuje lancuch next i granice first/last).
 fn mir_new_op(op: i64, ty: i64, dst: i64, a: i64, b: i64, block: i64, src_tok: i64) -> i64 {
     if g_mir_op_cnt >= 131072 { return MIR_NONE }
     oi = g_mir_op_cnt
@@ -99,7 +80,6 @@ fn mir_new_op(op: i64, ty: i64, dst: i64, a: i64, b: i64, block: i64, src_tok: i
     return oi
 }
 
-# Tworzy blok MIR i zwraca jego indeks. succ_t/succ_f/loop_hdr = -1 (brak).
 fn mir_new_block() -> i64 {
     if g_mir_blk_cnt >= 8192 { return MIR_NONE }
     bi = g_mir_blk_cnt
@@ -112,9 +92,6 @@ fn mir_new_block() -> i64 {
     return bi
 }
 
-# Dolacza operand phi (para wartosc-poprzednik) do lancucha. `op` to indeks operacji phi;
-# pierwszy operand dolaczany do op, kolejne do poprzedniego (lancuch next).
-# Zwraca indeks wiersza mir_phi albo -1.
 fn mir_phi_add(op: i64, val: i64, pred: i64) -> i64 {
     if g_mir_phi_cnt >= 65536 { return MIR_NONE }
     if op < 0 or op >= g_mir_op_cnt { return MIR_NONE }
@@ -123,11 +100,9 @@ fn mir_phi_add(op: i64, val: i64, pred: i64) -> i64 {
     mir_phi.block[p] = pred
     mir_phi.next[p] = MIR_NONE
     g_mir_phi_cnt = p + 1
-    # Dolacz do lancucha: albo do operacji phi (pierwszy), albo do poprzedniego operandu.
     if mir_op.a[op] == MIR_NONE {
         mir_op.a[op] = p
     } else {
-        # Znajdz koniec lancucha i dolacz.
         tail = mir_op.a[op]
         loop mir_phi.next[tail] != MIR_NONE {
             tail = mir_phi.next[tail]
@@ -137,7 +112,6 @@ fn mir_phi_add(op: i64, val: i64, pred: i64) -> i64 {
     return p
 }
 
-# Liczba operandow phi dla danej operacji (do sprawdzenia E7102).
 fn mir_phi_count(op: i64) -> i64 {
     if op < 0 or op >= g_mir_op_cnt { return 0 }
     cnt = 0
@@ -149,9 +123,6 @@ fn mir_phi_count(op: i64) -> i64 {
     return cnt
 }
 
-# Dolacza operacje do konca bloku (utrzymuje lancuch next oraz first/last).
-# Weryfikator wymaga, zeby last wskazywal na istniejaca operacje (E7101), wiec kazdy
-# blok MUSI miec co najmniej jedna operacje - terminator.
 fn mir_block_add_op(bi: i64, oi: i64) {
     if bi < 0 or oi < 0 { return }
     mir_op.block[oi] = bi
@@ -166,16 +137,12 @@ fn mir_block_add_op(bi: i64, oi: i64) {
     }
 }
 
-# Ustawia krawedz CFG: succ_t/succ_f. -1 oznacza brak (np. JUMP ma tylko succ_t).
 fn mir_set_succ(bi: i64, succ_t: i64, succ_f: i64) {
     if bi < 0 { return }
     mir_block.succ_t[bi] = succ_t
     mir_block.succ_f[bi] = succ_f
 }
 
-# Mapuje operator binarny HIR (aux: 1=+,2=-,3=*,4=/) na opcode MIR.
-# Operacje calkowitoliczbowe (ADD/SUB/MUL/DIV) vs zmiennoprzecinkowe (FADD/...) rozroznia
-# typ wynikowy - spec 5 wymaga jawnych wariantow, nie wnoszonych wlasciwosci.
 fn mir_binop_opcode(aux: i64, ty: i64) -> i64 {
     if ty == HIR_TY_F64 {
         if aux == 1 { return MIR_FADD }
@@ -191,9 +158,6 @@ fn mir_binop_opcode(aux: i64, ty: i64) -> i64 {
     return MIR_NONE
 }
 
-# Mapuje operator porownania HIR (aux: 1=eq,2=ne,3=lt,4=le,5=gt,6=ge) na opcode MIR.
-# Dla i64 domyslnie wariant ZNAKOWY (CMP_SLT/CMP_SLE) - spec 5: warianty sa jawne.
-# Dla f64 zawsze FCMP.
 fn mir_cmp_opcode(aux: i64, ty: i64) -> i64 {
     if ty == HIR_TY_F64 { return MIR_FCMP }
     if aux == 1 { return MIR_CMP_EQ }
@@ -205,23 +169,17 @@ fn mir_cmp_opcode(aux: i64, ty: i64) -> i64 {
     return MIR_NONE
 }
 
-# Mapuje wezel HIR na wartosc MIR. Rekurencyjnie buduje operandy, potem sama operacje -
-# dzieki temu kolejnosc w mir_op odpowiada kolejnosci def->use (wymog E7100).
-# Zwraca indeks wartosci MIR albo -1 gdy wezel nie jest obslugiwany.
 fn mir_build_value(hir_n: i64, block: i64) -> i64 {
     if hir_n < 0 or hir_n >= g_hir_cnt { return MIR_NONE }
     k = hir_node.kind[hir_n]
     ty = hir_node.ty[hir_n]
 
     if k == HIR_CONST {
-        # Stala: wartosc bez operacji (def_op = -1), aux = wartosc/offset.
         v = mir_new_value(MIR_NONE, ty, MIR_VK_CONST, hir_node.aux[hir_n])
         return v
     }
 
     if k == HIR_VAR {
-        # Zmienna: w podzbiorze traktowana jako wartosc-param (ladowanie z ramki jest
-        # sprawa LIR). def_op = -1, kind = PARAM.
         v = mir_new_value(MIR_NONE, ty, MIR_VK_PARAM, hir_node.aux[hir_n])
         return v
     }
@@ -233,9 +191,6 @@ fn mir_build_value(hir_n: i64, block: i64) -> i64 {
         if b_v < 0 { return MIR_NONE }
         op = mir_binop_opcode(hir_node.aux[hir_n], ty)
         if op < 0 { return MIR_NONE }
-        # Wartosc wynikowa powstaje RAZEM z operacja: def_op = indeks operacji.
-        # Najpierw rezerwujemy wartosc (def_op jeszcze nieznany), potem tworzymy operacje,
-        # potem wstecznie ustawiamy def_op. To zachowuje kolejnosc def->use.
         v = mir_new_value(MIR_NONE, ty, MIR_VK_OP, 0)
         if v < 0 { return MIR_NONE }
         oi = mir_new_op(op, ty, v, a_v, b_v, block, hir_node.src_tok[hir_n])
@@ -265,26 +220,18 @@ fn mir_build_value(hir_n: i64, block: i64) -> i64 {
         return v
     }
 
-    # HIR_CALL, HIR_IF, HIR_LOOP, HIR_RET itd. - poza podzbiorem na razie.
     return MIR_NONE
 }
 
-# Buduje MIR dla jednej funkcji: jeden blok wejsciowy + wyrazenie + RET.
-# Zwraca indeks bloku wejsciowego albo -1. To jest "suchy" przebieg (nic nie emituje),
-# wypelniajacy tabele MIR, zeby weryfikator mial co sprawdzac.
 fn mir_build_fn(hir_n: i64) -> i64 {
     if hir_n < 0 or hir_n >= g_hir_cnt { return MIR_NONE }
     entry = mir_new_block()
     if entry < 0 { return MIR_NONE }
     v = mir_build_value(hir_n, entry)
     if v < 0 {
-        # Wyrazenie nie miesci sie w podzbiorze. Blok juz istnieje, wiec
-        # uzupelniamy go terminatorem zamiast zostawiac pusty - pusty blok to
-        # E7101 w weryfikatorze, a ten blad dotyczy budowniczego, nie programu.
         _mir_bare_ret(entry, hir_node.src_tok[hir_n])
         return MIR_NONE
     }
-    # Terminator RET: brak wyniku (podzbior: funkcja bez wartosci lub z wartoscia).
     oi = mir_new_op(MIR_RET, HIR_TY_VOID, MIR_NONE, v, MIR_NONE, entry, hir_node.src_tok[hir_n])
     if oi < 0 { return MIR_NONE }
     mir_block_add_op(entry, oi)
@@ -293,17 +240,8 @@ fn mir_build_fn(hir_n: i64) -> i64 {
 
 # --- Budowa calej funkcji zrodlowej jako JEDEN mir_fn -------------------------
 #
-# Do tej pory mir_build_program_fid tworzyl osobna mir_fn dla KAZDEGO wezla HIR
-# najwyzszego poziomu. Funkcja z `if` i `return` dostawala wiec kilka "funkcji",
-# z ktorych kazda miala wlasny prolog i epilog, a wywolanie przez call_relocs
-# trafialo tylko w pierwsza. Skutek: kod funkcji byl martwy - mierzalnie
-# usuniecie calej emisji IR nie zmienialo wyniku zadnego programu.
 #
-# Rozwiazanie: jeden mir_fn na funkcje zrodlowa, z blokami laczonymi
-# przejsciami. Wzorcem jest mir_build_loop (patrz wyzej): biezacy blok ciala
-# przesuwamy do bloku zwroconego przez budowniczego konstrukcji.
 #
-# Zwraca blok wejsciowy funkcji albo -1.
 fn mir_build_fn_body(hir_from: i64, hir_to: i64, src_tok: i64) -> i64 {
     entry = mir_new_block()
     if entry < 0 { return MIR_NONE }
@@ -314,7 +252,6 @@ fn mir_build_fn_body(hir_from: i64, hir_to: i64, src_tok: i64) -> i64 {
     loop cur >= 0 and cur <= hir_to {
         k = hir_node.kind[cur]
         if k == HIR_RET {
-            # Return konczy funkcje: wartosc + RET, i koniec przejscia.
             rv = hir_node.a[cur]
             if rv >= 0 {
                 vv = mir_build_value(rv, cur_blk)
@@ -330,12 +267,6 @@ fn mir_build_fn_body(hir_from: i64, hir_to: i64, src_tok: i64) -> i64 {
         if k == HIR_IF {
             nb = mir_build_if(cur, cur_blk)
             if nb < 0 {
-                # Konstrukcja nie miesci sie w podzbiorze. Blok `cur_blk` juz
-                # istnieje (to entry funkcji albo blok zwrocony przez poprzednia
-                # konstrukcje) i NIE ma terminatora - bez RET weryfikator odrzuci
-                # go jako E7101, a to jest blad budowniczego, nie programu.
-                # Program jest poprawny; my tylko nie potrafimy go zbudowac, a
-                # wtedy IR musi byc spojny.
                 _mir_bare_ret(cur_blk, src_tok)
                 return MIR_NONE
             }
@@ -359,8 +290,6 @@ fn mir_build_fn_body(hir_from: i64, hir_to: i64, src_tok: i64) -> i64 {
         }
         cur += 1
     }
-    # Funkcja bez return na koncu: blok musi miec terminator, inaczej
-    # weryfikator odrzuci (E7101).
     if terminated == 0 {
         oi = mir_new_op(MIR_RET, HIR_TY_VOID, MIR_NONE, last_val, MIR_NONE, cur_blk, src_tok)
         if oi < 0 { return MIR_NONE }
@@ -373,11 +302,7 @@ var g_mir_arg_cnt: i64 = 0
 
 # --- Wywolanie: HIR_CALL -> MIR_CALL -----------------------------------------
 #
-# Buduje operacje MIR_CALL z lancuchem argumentow. mir_op ma tylko pola a/b,
-# wiec argumenty trafiaja do lancucha mir_arg (jak u PHI - patrz 00_state.core).
-# mir_op.a = pierwszy argument albo MIR_NONE przy zerze argumentow.
 #
-# Zwraca wartosc MIR wyniku wywolania (def_op ustawiony na te operacje).
 
 fn mir_build_call(hir_n: i64, block: i64) -> i64 {
     if hir_n < 0 or hir_n >= g_hir_cnt { return MIR_NONE }
@@ -387,9 +312,6 @@ fn mir_build_call(hir_n: i64, block: i64) -> i64 {
     first_hir = hir_node.b[hir_n]
     nargs = hir_node.aux[hir_n]
 
-    # Argumenty: budujemy wartosci MIR i spinamy lancuch. Liczymy je po drodze,
-    # zeby wykryc rozbieznosc miedzy deklarowana liczba a rzeczywistym
-    # lancuchem - to byl blad budowniczego HIR, a nie cos do zgadywania.
     first_arg = MIR_NONE
     last_arg = MIR_NONE
     seen = 0
@@ -413,10 +335,8 @@ fn mir_build_call(hir_n: i64, block: i64) -> i64 {
     }
     if seen != nargs { return MIR_NONE }
 
-    # Wynik: wartosc z def_op ustawionym na operacje wywolania.
     ret = mir_new_value(MIR_NONE, ty, MIR_VK_OP, 0)
     if ret < 0 { return MIR_NONE }
-    # nazwa funkcji idzie w b (aux wezla HIR trzymal ja w a).
     name_hir = hir_node.a[hir_n]
     oi = mir_new_op(MIR_CALL, ty, ret, first_arg, hir_node.aux[name_hir], block, hir_node.src_tok[hir_n])
     if oi < 0 { return MIR_NONE }
@@ -427,22 +347,10 @@ fn mir_build_call(hir_n: i64, block: i64) -> i64 {
 
 # --- Instrukcja warunkowa: HIR_IF -> bloki MIR -------------------------------
 #
-# Kanoniczny ksztalt dla `if <cond> { <then> } else { <else> }`:
 #
-#     [preheader]  br cond, then, else
-#     [then]       <wezly then>; jump -> merge
-#     [else]       <wezly else>; jump -> merge
-#     [merge]      <kontynuacja>
 #
-# Bez `else` galaz false prowadzi prosto do merge (brak osobnego bloku) - to
-# jest wazne dla czytelnosci IR i dla backendu, ktory nie musi obnizac
-# pustego bloku.
 #
-# Zwraca indeks bloku merge albo -1 gdy cos poszlo nie tak.
 #
-# Roznica wzgledem petli: warunek jest WARTOSCIA MIR (mir_build_value), a nie
-# operacja w osobnym bloku. Backend obniża go do cmp+setcc w rax, a BR czyta
-# rax - patrz x86_lower_br.
 
 fn mir_build_if(hir_n: i64, preheader: i64) -> i64 {
     if hir_n < 0 or hir_n >= g_hir_cnt { return MIR_NONE }
@@ -452,22 +360,14 @@ fn mir_build_if(hir_n: i64, preheader: i64) -> i64 {
     first_then = hir_node.b[hir_n]
     n_then = hir_node.aux[hir_n]
 
-    # Warunek budujemy PRZED alokacja blokow. Jesli warunek nie miesci sie w
-    # podzbiorze, nie tworzymy NIC - inaczej powstawaly puste bloki, ktore
-    # weryfikator pozniej odrzucal jako "block has no terminator" (E7101).
-    # Blok pusty to nie jest blad budowniczego, tylko blok, ktorego nie ma co
-    # byc - a skoro go nie ma, nie moze tez byc poprawny.
     cond_v = mir_build_value(cond_hir, preheader)
     if cond_v < 0 { return MIR_NONE }
 
-    # Bloki: then, else (jesli jest), merge.
     then_blk = mir_new_block()
     if then_blk < 0 { return MIR_NONE }
     merge_blk = mir_new_block()
     if merge_blk < 0 { return MIR_NONE }
 
-    # Czy istnieje else? Pierwszy wezel else lezy po lancuchu then, wiec
-    # przechodzimy n_then wezlow i patrzymy, czy jest cos dalej.
     cur = first_then
     i = 0
     loop i < n_then {
@@ -475,7 +375,6 @@ fn mir_build_if(hir_n: i64, preheader: i64) -> i64 {
         cur = hir_node.next[cur]
         i += 1
     }
-    # cur jest teraz pierwszym wezlem else albo HIR_NO_OPERAND.
     has_else = 0
     if cur >= 0 { has_else = 1 }
 
@@ -485,7 +384,6 @@ fn mir_build_if(hir_n: i64, preheader: i64) -> i64 {
         if else_blk < 0 { return MIR_NONE }
     }
 
-    # Warunek juz zbudowany wyzej, teraz tylko BR.
     br = mir_new_op(MIR_BR, HIR_TY_VOID, MIR_NONE, cond_v, then_blk, preheader, hir_node.src_tok[hir_n])
     if br < 0 { return MIR_NONE }
     mir_block_add_op(preheader, br)
@@ -496,23 +394,19 @@ fn mir_build_if(hir_n: i64, preheader: i64) -> i64 {
         mir_block.succ_f[preheader] = merge_blk
     }
 
-    # Cialo then: lancuch n_then wezlow.
     cur = first_then
     i = 0
     loop i < n_then {
         if cur < 0 { return MIR_NONE }
         v = mir_build_value(cur, then_blk)
-        # Wyrazenie poza podzbiorem pomijamy, nie przerywamy ciala.
         cur = hir_node.next[cur]
         i += 1
     }
-    # Then wraca do merge.
     j_then = mir_new_op(MIR_JUMP, HIR_TY_VOID, MIR_NONE, merge_blk, MIR_NONE, then_blk, hir_node.src_tok[hir_n])
     if j_then < 0 { return MIR_NONE }
     mir_block_add_op(then_blk, j_then)
     mir_block.succ_t[then_blk] = merge_blk
 
-    # Cialo else: reszta lancucha.
     if has_else == 1 {
         loop cur >= 0 {
             v = mir_build_value(cur, else_blk)
@@ -529,24 +423,10 @@ fn mir_build_if(hir_n: i64, preheader: i64) -> i64 {
 
 # --- Petla: HIR_LOOP -> bloki MIR --------------------------------------------
 #
-# Struktura, ktora budujemy (kanoniczna dla `loop <cond> { <body> }`):
 #
-#     [preheader]  jump -> hdr
-#     [hdr]        cond = <warunek>; br cond, body, exit
-#     [body]       <wyrazenia ciala>; jump -> hdr
-#     [exit]       <kontynuacja>
 #
-# To jest dokladnie ten ksztalt, ktorego backend juz potrafi obnizyc: naglowek
-# daje skok warunkowy z patchem do ciala i fallthrough do wyjscia, cialo daje
-# skok bezposredni z patchem z powrotem do naglowka. Bez tego backend mial CFG,
-# ale nie mial z czego go zbudowac.
 #
-# Zwraca indeks bloku wyjscia (zeby wywolujacy mogl dokleic kontynuacje),
-# albo -1 gdy cos poszlo nie tak.
 
-# Dokleja blokowi pusty RET, zeby blok mial terminator. Uzywane tylko na
-# sciezce bledu budowniczego: lepiej miec poprawny, choc martwy, blok niz
-# pusty, ktory weryfikator odrzuci jako E7101.
 fn _mir_bare_ret(bi: i64, src_tok: i64) -> i64 {
     if bi < 0 { return MIR_NONE }
     oi = mir_new_op(MIR_RET, HIR_TY_VOID, MIR_NONE, MIR_NONE, MIR_NONE, bi, src_tok)
@@ -563,34 +443,24 @@ fn mir_build_loop(hir_n: i64, preheader: i64) -> i64 {
     body_hir = hir_node.b[hir_n]
     body_cnt = hir_node.aux[hir_n]
 
-    # Naglowek: warunek + BR.
     hdr = mir_new_block()
     if hdr < 0 { return MIR_NONE }
     mir_block.loop_hdr[hdr] = 0 - 1
 
-    # Cialo.
     body = mir_new_block()
     if body < 0 { return MIR_NONE }
     mir_block.loop_hdr[body] = hdr
 
-    # Wyjscie.
     exit_blk = mir_new_block()
     if exit_blk < 0 { return MIR_NONE }
 
-    # Preheader skacze do naglowka.
     j_pre = mir_new_op(MIR_JUMP, HIR_TY_VOID, MIR_NONE, hdr, MIR_NONE, preheader, hir_node.src_tok[hir_n])
     if j_pre < 0 { return MIR_NONE }
     mir_block_add_op(preheader, j_pre)
     mir_block.succ_t[preheader] = hdr
 
-    # Warunek jako wartosc MIR, potem BR.
     cond_v = mir_build_value(cond_hir, hdr)
     if cond_v < 0 {
-        # Warunek nie miesci sie w podzbiorze. Bloki juz istnieja, wiec
-        # uzupelniamy je terminatorem - inaczej weryfikator odrzuci je jako
-        # "block has no terminator" (E7101), a to jest blad budowniczego, nie
-        # programu. Kolejnosc alokacji jest tu swiadoma: testy backendu sprawdzaja
-        # offsety blokow, a one zalezaly od kolejnosci operacji MIR.
         _mir_bare_ret(preheader, hir_node.src_tok[hir_n])
         _mir_bare_ret(hdr, hir_node.src_tok[hir_n])
         _mir_bare_ret(body, hir_node.src_tok[hir_n])
@@ -603,18 +473,8 @@ fn mir_build_loop(hir_n: i64, preheader: i64) -> i64 {
     mir_block.succ_t[hdr] = body
     mir_block.succ_f[hdr] = exit_blk
 
-    # Cialo: lancuch wezlow HIR polaczony przez aux.
     #
-    # WAZNE: konstrukcje strukturalne (`if`, `loop`) w ciele nie sa wartosciami -
-    # mir_build_value zwraca dla nich -1 i bez osobnej galazi cialo byloby
-    # puste. Gorzej: mir_build_if tworzy blok merge, ktorego terminatorem zajmuje
-    # sie WYWOLUJACY. W ciele petli nikt go nie dokrecal, wiec blok merge zostawal
-    # bez terminatora i weryfikator zgłaszal E7101 - dokladnie ten blad, ktory
-    # pokazywal sie w przykladach z `if` wewnatrz `loop`.
     #
-    # Rozwiazanie: biezacy blok ciala przesuwamy do bloku zwroconego przez
-    # budowniczy konstrukcji. Kolejne instrukcje ciala trafiaja wtedy za
-    # polaczeniem, a nie do starego bloku.
     cur = body_hir
     cnt = 0
     cur_blk = body
@@ -628,7 +488,6 @@ fn mir_build_loop(hir_n: i64, preheader: i64) -> i64 {
                 nb = mir_build_loop(cur, cur_blk)
                 if nb >= 0 { cur_blk = nb }
             } else {
-                # Wyrazenie poza podzbiorem nie przerywa ciala - pomijamy je.
                 v = mir_build_value(cur, cur_blk)
             }
         }
@@ -636,7 +495,6 @@ fn mir_build_loop(hir_n: i64, preheader: i64) -> i64 {
         cnt = cnt + 1
     }
 
-    # Cialo wraca do naglowka - z biezacego bloku, ktory mogl sie przesunac.
     j_back = mir_new_op(MIR_JUMP, HIR_TY_VOID, MIR_NONE, hdr, MIR_NONE, cur_blk, hir_node.src_tok[hir_n])
     if j_back < 0 { return MIR_NONE }
     mir_block_add_op(cur_blk, j_back)
@@ -645,30 +503,13 @@ fn mir_build_loop(hir_n: i64, preheader: i64) -> i64 {
     return exit_blk
 }
 
-# Buduje MIR dla calego programu (wszystkie funkcje HIR).
-# Zwraca liczbe zbudowanych funkcji albo -1 gdy napotkano cos poza podzbiorem.
 #
-# fid: indeks funkcji w tabeli fns[] (albo -1 gdy niezany). Sluzy do zapisania
-# decyzji inliningowej w IR (mir_fn.inl_expr), a nie tylko w fns[]. Bez tego
-# backend musialby czytac fns[], czyli prawda o programie lezalaby POZA IR -
-# wlasnie ten uklad sprawial, ze optymalizacje ladowaly przy maszynie.
-# Tabela mir_fn ma 2048 miejsc (00_state.core). Licznik MUSI zostawac w tym
-# zakresie, bo czytelnicy (np. x86_inl_expr) bronia sie warunkiem
-# `mi >= g_mir_fn_cnt` - gdyby licznik mogl urosnac do 8192, taki test
-# przepuscilby indeks poza tabele i odczytal smieci. Zapis byl juz
-# zabezpieczony (`< 2048`), ale licznik nie - to byl blad, ktorego nie dalo
-# sie zauwazyc, dopoki nikt nie przeszedl przez tyle funkcji.
 fn mir_fn_next_cnt(cur: i64) -> i64 {
     if cur >= 2048 { return 2048 }
     return cur + 1
 }
 
 fn mir_build_program_fid(fid: i64) -> i64 {
-    # UWAGA: liczniki MIR sa zerowane TYLKO dla pierwszej funkcji (fi == 0).
-    # Wczesniej zerowalismy je przy kazdym wywolaniu, przez co petla po
-    # funkcjach wyrzucala wynik poprzedniej - ostatnia funkcja wygrywala, a
-    # reszta znikala. To jest dokladnie ten blad, ktory sprawial, ze backend
-    # IR widzial tylko jedna funkcje.
     if fid == 0 {
         g_mir_fn_cnt = 0
         g_mir_blk_cnt = 0
@@ -678,8 +519,6 @@ fn mir_build_program_fid(fid: i64) -> i64 {
         g_mir_arg_cnt = 0
     }
 
-    # Zawężamy pule HIR do wezlow TEJ funkcji (fns.hir_first/hir_last).
-    # fid < 0 albo funkcja bez wezlow -> pelna pula (zachowanie dla testow).
     hir_from = 0
     hir_to = g_hir_cnt - 1
     if fid >= 0 and fid < 4096 {
@@ -687,14 +526,9 @@ fn mir_build_program_fid(fid: i64) -> i64 {
         if fns.hir_last[fid] >= 0 { hir_to = fns.hir_last[fid] }
     }
     if hir_to < hir_from {
-        # Funkcja nie dala zadnych wezlow HIR. Nie ma czego budowac.
         return 0
     }
 
-    # JEDEN mir_fn na funkcje zrodlowa. Wczesniej bylo po jednym na kazdy
-    # wezel HIR najwyzszego poziomu, przez co funkcja z `if` i `return`
-    # dostawala kilka "funkcji" - kazda z wlasnym prologiem i epilogiem - a
-    # wywolanie przez call_relocs trafialo tylko w pierwsza. Kod byl martwy.
     entry = mir_build_fn_body(hir_from, hir_to, 0)
     if entry < 0 { return 0 - 1 }
 
@@ -716,19 +550,14 @@ fn mir_build_program_fid(fid: i64) -> i64 {
     return 1
 }
 
-# Zachowanie dla istniejacych testow, ktore nie znaja id funkcji.
 fn mir_build_program() -> i64 {
     return mir_build_program_fid(0 - 1)
 }
 
 # ---------------------------------------------------------------------------
-# Testy budowniczego MIR (emitowane tylko z --test, jak w 45_hir/48_verify).
-# Kazdy test buduje recznie mala tablice HIR, wol a mir_build_* i asercjonuje
-# wynik w tabelach MIR. Liczniki sa globalne, wiec kazdy test je zeruje.
 # ---------------------------------------------------------------------------
 
 test "mir_build_value: HIR_CONST becomes a MIR const value (def_op = -1)" {
-    # HIR: 1 wezel CONST(i64, aux=7)
     g_hir_cnt = 0
     n = hir_new(HIR_CONST, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, 7, 0, HIR_F_PURE)
     g_mir_val_cnt = 0
@@ -755,7 +584,6 @@ test "mir_build_value: HIR_VAR becomes a MIR param value" {
 }
 
 test "mir_build_value: HIR_BINOP(+) emits ADD op with operands in def->use order" {
-    # HIR: CONST(1) + CONST(2)
     g_hir_cnt = 0
     c1 = hir_new(HIR_CONST, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, 1, 0, HIR_F_PURE)
     c2 = hir_new(HIR_CONST, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, 2, 1, HIR_F_PURE)
@@ -765,14 +593,12 @@ test "mir_build_value: HIR_BINOP(+) emits ADD op with operands in def->use order
     g_mir_blk_cnt = 1
     v = mir_build_value(b, 0)
     assert(v >= 0)
-    # Wartosci: c1=0, c2=1, wynik=2. Operacja: 1 (jedna).
     assert(g_mir_val_cnt == 3)
     assert(g_mir_op_cnt == 1)
     assert(mir_op.op[0] == MIR_ADD)
     assert(mir_op.dst[0] == v)
     assert(mir_op.a[0] == 0)
     assert(mir_op.b[0] == 1)
-    # def_op wyniku wskazuje na operacje (pojedyncza definicja, SSA)
     assert(mir_value.def_op[v] == 0)
 }
 
@@ -804,10 +630,6 @@ test "mir_build_value: f64 binop emits FADD, not ADD (explicit FP variant)" {
 }
 
 test "mir_build_value: unsupported HIR node is refused (-1), not mis-built" {
-    # HIR_INDEX nie jest jeszcze w podzbiorze. Wczesniej ten test uzywal
-    # HIR_CALL jako przykladu nieobslugiwanego wezla - ale wywolania sa juz
-    # obslugiwane, wiec przyklad musial byc wymieniony na cos, co faktycznie
-    # poza podzbiorem zostaje. Sam test nie mial racji, nie kod.
     g_hir_cnt = 0
     n = hir_new(HIR_INDEX, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, 0, 0, 0)
     g_mir_val_cnt = 0
@@ -827,7 +649,6 @@ test "mir_build_fn: block gets a RET terminator and correct first/last" {
     entry = mir_build_fn(n)
     assert(entry == 0)
     assert(g_mir_blk_cnt == 1)
-    # Blok ma dokladnie jedna operacje: RET.
     assert(g_mir_op_cnt == 1)
     assert(mir_op.op[0] == MIR_RET)
     assert(mir_block.first[0] == 0)
@@ -846,26 +667,19 @@ test "mir_build_fn_body: HIR_RET keeps the returned ADD live through MIR_RET.a" 
     g_mir_op_cnt = 0
     g_mir_val_cnt = 0
     entry = mir_build_fn_body(0, 3, 3)
-    assert(entry == 0)
     ret_op = mir_block.last[entry]
-    assert(mir_op.op[ret_op] == MIR_RET)
     ret_val = mir_op.a[ret_op]
-    assert(ret_val >= 0)
     ret_def = mir_value.def_op[ret_val]
-    assert(ret_def >= 0)
-    assert(mir_op.op[ret_def] == MIR_ADD)
-    assert(mir_op.dst[ret_def] == ret_val)
+    assert(entry == 0 and mir_op.op[ret_op] == MIR_RET and ret_val >= 0 and ret_def >= 0)
+    assert(mir_op.op[ret_def] == MIR_ADD and mir_op.dst[ret_def] == ret_val)
 }
 
 test "mir_build_program: builds MIR for a small program and verifier accepts it" {
-    # HIR: 2 funkcje - CONST(1) i CONST(2)+CONST(3)
     g_hir_cnt = 0
     f1 = hir_new(HIR_CONST, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, 1, 0, HIR_F_PURE)
     c1 = hir_new(HIR_CONST, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, 2, 1, HIR_F_PURE)
     c2 = hir_new(HIR_CONST, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, 3, 2, HIR_F_PURE)
     f2 = hir_new(HIR_BINOP, HIR_TY_I64, c1, c2, 1, 3, HIR_F_PURE)
-    # Tylko f1 i f2 sa "funkcjami najwyzszego poziomu" - ale w podzbiorze kazdy wezel
-    # jest kandydatem. Budujemy recznie tylko dla f1 i f2.
     g_mir_val_cnt = 0
     g_mir_op_cnt = 0
     g_mir_blk_cnt = 0
@@ -874,21 +688,12 @@ test "mir_build_program: builds MIR for a small program and verifier accepts it"
     b2 = mir_build_fn(f2)
     assert(b2 >= 0)
     assert(g_mir_blk_cnt == 2)
-    # Weryfikator MIR MUSI przyjac wynik (def->use w dobrej kolejnosci, terminator jest).
     assert(verify_mir() == 0)
 }
 
-# ============================================================================
-# Testy petli HIR_LOOP -> MIR.
 #
-# Sedno: petla musi dac CZTERY bloki (preheader, naglowek, cialo, wyjscie) i
-# poprawne krawedzie. Bez tego backend mialby CFG, ale nic do obnizenia.
-# ============================================================================
 
 test "mir loop: builds preheader, header, body and exit blocks" {
-    # `loop i < 10 { i = i + 1 }` w postaci wezlow HIR:
-    #   warunek: HIR_CMP(i, <, 10)
-    #   cialo:   HIR_BINOP(i, +, 1)
     g_hir_cnt = 0
     g_hir_end = 0
     v_i = hir_new(HIR_VAR, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, 0, 0, 0)
@@ -910,16 +715,11 @@ test "mir loop: builds preheader, header, body and exit blocks" {
     exit_blk = mir_build_loop(ln, pre)
     assert(exit_blk >= 0)
 
-    # Cztery bloki: pre, hdr, body, exit.
     assert(g_mir_blk_cnt == 4)
-    # Preheader skacze do naglowka (ktory jest nastepnym blokiem).
     assert(mir_block.succ_t[pre] == pre + 1)
-    # Naglowek ma dwa nastepniki: cialo i wyjscie.
     assert(mir_block.succ_t[pre + 1] == pre + 2)
     assert(mir_block.succ_f[pre + 1] == exit_blk)
-    # Cialo wraca do naglowka (back edge).
     assert(mir_block.succ_t[pre + 2] == pre + 1)
-    # Cialo zna swoj naglowek (do analizy pętli w 49_mir_opt).
     assert(mir_block.loop_hdr[pre + 2] == pre + 1)
 }
 
@@ -943,24 +743,18 @@ test "mir loop: header ends with a branch and body ends with a jump" {
     assert(oi2 >= 0)
     mir_block_add_op(exit_blk, oi2)
 
-    # Ostatnia operacja naglowka to BR.
     hdr_last = mir_block.last[pre + 1]
     assert(hdr_last >= 0)
     assert(mir_op.op[hdr_last] == MIR_BR)
-    # Ostatnia operacja ciala to JUMP z powrotem.
     body_last = mir_block.last[pre + 2]
     assert(body_last >= 0)
     assert(mir_op.op[body_last] == MIR_JUMP)
-    # Preheader tez konczy sie skokiem.
     pre_last = mir_block.last[pre]
     assert(pre_last >= 0)
     assert(mir_op.op[pre_last] == MIR_JUMP)
 }
 
 test "mir loop: a loop built by the program builder passes the verifier" {
-    # Pelna sciezka: HIR_LOOP -> mir_build_program_fid -> weryfikator.
-    # Bez terminatora w bloku wyjscia weryfikator (E7101) odrzucilby program,
-    # dlatego budowniczy dokleja RET.
     g_hir_cnt = 0
     v_i = hir_new(HIR_VAR, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, 0, 0, 0)
     v_ten = hir_new(HIR_CONST, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, 10, 1, HIR_F_PURE)
@@ -969,22 +763,12 @@ test "mir loop: a loop built by the program builder passes the verifier" {
     ln = hir_new(HIR_LOOP, HIR_TY_VOID, cond, body, 1, 4, 0)
     assert(ln >= 0)
 
-    # Wezly warunku i ciala leza w tej samej puli co petla, wiec budowniczy
-    # programu potraktowalby je jako wlasne funkcje (5 zamiast 1). W prawdziwym
-    # kompilatorze sa polaczone lancuchem aux/operandy i nigdy nie sa
-    # najwyzszego poziomu. Ukrywamy je PRZED budowaniem, ale po zapisaniu ich
-    # indeksow - budowniczy petli czyta kind w trakcie, wiec musi je widziec.
-    # Rozwiazanie: budujemy petle recznie (jak w dwoch testach wyzej) i
-    # sprawdzamy weryfikator na wyniku, zamiast isc przez caly program.
     g_mir_fn_cnt = 0
     g_mir_blk_cnt = 0
     g_mir_op_cnt = 0
     g_mir_val_cnt = 0
     g_mir_phi_cnt = 0
 
-    # Budujemy petle recznie: to dokladnie to, co robi mir_build_program_fid
-    # w swojej galezi HIR_LOOP (patrz tam), tylko bez przechodzenia po calej
-    # puli wezlow. Weryfikator sprawdzamy na pelnym wyniku.
     pre = mir_new_block()
     assert(pre >= 0)
     exit_blk = mir_build_loop(ln, pre)
@@ -998,13 +782,7 @@ test "mir loop: a loop built by the program builder passes the verifier" {
     assert(vc == 0)
 }
 
-# ============================================================================
-# Testy wywolan HIR_CALL -> MIR_CALL.
 #
-# Sedno: operacja MIR_CALL musi miec lancuch argumentow w kolejnosci zrodla i
-# nazwe funkcji dostepna backendowi. Bez nazwy backend nie ma czego zarejestrowac
-# w call_relocs, a bez lancucha nie ma co pushowac.
-# ============================================================================
 
 test "mir_build_call: f(a, b) becomes MIR_CALL with a two-element arg chain" {
     g_hir_cnt = 0
@@ -1013,7 +791,6 @@ test "mir_build_call: f(a, b) becomes MIR_CALL with a two-element arg chain" {
     g_mir_arg_cnt = 0
     g_mir_blk_cnt = 0
 
-    # Nazwa funkcji jako HIR_VAR z offsetem w aux.
     name = hir_new(HIR_VAR, HIR_TY_PTR, HIR_NO_OPERAND, HIR_NO_OPERAND, 100, 0, 0)
     a = hir_new(HIR_VAR, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, 0, 1, 0)
     b = hir_new(HIR_CONST, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, 7, 2, HIR_F_PURE)
@@ -1027,14 +804,11 @@ test "mir_build_call: f(a, b) becomes MIR_CALL with a two-element arg chain" {
     v = mir_build_call(call, blk)
     assert(v >= 0)
 
-    # Operacja MIR_CALL istnieje i ma wynik.
     assert(mir_value.def_op[v] >= 0)
     oi = mir_value.def_op[v]
     assert(mir_op.op[oi] == MIR_CALL)
     assert(mir_op.dst[oi] == v)
-    # Nazwa funkcji w b - backend czyta ja do call_relocs.
     assert(mir_op.b[oi] == 100)
-    # Lancuch argumentow: dwa elementy, w kolejnosci zrodla.
     first = mir_op.a[oi]
     assert(first >= 0)
     second = mir_arg.next[first]
@@ -1059,15 +833,11 @@ test "mir_build_call: zero arguments leaves an empty chain, not a bogus operand"
     assert(v >= 0)
     oi = mir_value.def_op[v]
     assert(mir_op.op[oi] == MIR_CALL)
-    # Pusty lancuch: brak argumentow, nie jakis przypadkowy indeks.
     assert(mir_op.a[oi] == MIR_NONE)
     assert(g_mir_arg_cnt == 0)
 }
 
 test "mir_build_call: an arg count that disagrees with the chain is refused" {
-    # Liczba w aux mowi 3, a lancuch ma 2 elementy. To jest blad budowniczego
-    # HIR, nie cos do naprawienia w MIR - odmawiamy zamiast zgadywac, ktory
-    # argument jest ktory.
     g_hir_cnt = 0
     g_mir_op_cnt = 0
     g_mir_val_cnt = 0
@@ -1086,15 +856,8 @@ test "mir_build_call: an arg count that disagrees with the chain is refused" {
     assert(v == MIR_NONE)
 }
 
-# ============================================================================
-# Testy instrukcji warunkowej HIR_IF -> MIR.
 #
-# Sedno: `if` musi dac bloki then/else/merge z poprawnymi krawedziami. Bez
-# merge blok po `if` nie mialby terminatora i weryfikator odrzucalby program
-# (E7101) - to bylo widoczne w 14 z 42 przykladow.
-# ============================================================================
 
-# Buduje HIR_IF z warunkiem i cialem then (bez else).
 fn _mir_if_simple() -> i64 {
     g_hir_cnt = 0
     a = hir_new(HIR_VAR, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, 0, 0, 0)
@@ -1122,15 +885,11 @@ test "mir_build_if: a simple if builds then and merge blocks" {
     merge_blk = mir_build_if(iff, pre)
     assert(merge_blk >= 0)
 
-    # Trzy bloki: pre, then, merge (bez else).
     assert(g_mir_blk_cnt == 3)
-    # Preheader ma BR z warunkiem.
     br_last = mir_block.last[pre]
     assert(br_last >= 0)
     assert(mir_op.op[br_last] == MIR_BR)
-    # Then skacze do merge.
     assert(mir_block.succ_t[pre + 1] == merge_blk)
-    # Fallthrough z pre (brak warunku) prowadzi prosto do merge.
     assert(mir_block.succ_f[pre] == merge_blk)
 }
 
@@ -1139,15 +898,12 @@ test "mir_build_if: an if with else builds then, else and merge" {
     a = hir_new(HIR_VAR, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, 0, 0, 0)
     b = hir_new(HIR_CONST, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, 5, 1, HIR_F_PURE)
     cond = hir_new(HIR_CMP, HIR_TY_BOOL, a, b, 1, 2, HIR_F_PURE)
-    # then: x = 1
     lhs1 = hir_new(HIR_VAR, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, 8, 3, 0)
     rhs1 = hir_new(HIR_CONST, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, 1, 4, HIR_F_PURE)
     then_body = hir_new(HIR_ASSIGN, HIR_TY_I64, lhs1, rhs1, 0, 5, HIR_F_MUT)
-    # else: x = 2
     lhs2 = hir_new(HIR_VAR, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, 8, 6, 0)
     rhs2 = hir_new(HIR_CONST, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, 2, 7, HIR_F_PURE)
     else_body = hir_new(HIR_ASSIGN, HIR_TY_I64, lhs2, rhs2, 0, 8, HIR_F_MUT)
-    # lancuch: then -> else
     hir_node.next[then_body] = else_body
     hir_node.next[else_body] = HIR_NO_OPERAND
     iff = hir_new(HIR_IF, HIR_TY_VOID, cond, then_body, 1, 9, 0)
@@ -1163,21 +919,14 @@ test "mir_build_if: an if with else builds then, else and merge" {
     merge_blk = mir_build_if(iff, pre)
     assert(merge_blk >= 0)
 
-    # Cztery bloki. KOLEJNOSC tworzenia jest wazna: budowniczy tworzy then,
-    # potem merge, potem else (patrz mir_build_if). Dlatego numeracja to
-    # pre=0, then=1, merge=2, else=3 - nie pre,then,else,merge.
     assert(g_mir_blk_cnt == 4)
-    # Preheader: then jako succ_t, else jako succ_f.
     assert(mir_block.succ_t[pre] == pre + 1)
     assert(mir_block.succ_f[pre] == pre + 3)
-    # Oba ciala skacza do merge (ktory jest pre+2).
     assert(mir_block.succ_t[pre + 1] == merge_blk)
     assert(mir_block.succ_t[pre + 3] == merge_blk)
 }
 
 test "mir_build_if: both branches end with a jump, not with nothing" {
-    # To jest sedno E7101: blok bez terminatora. Kazda galaz musi konczyc sie
-    # skokiem do merge.
     iff = _mir_if_simple()
     g_mir_fn_cnt = 0
     g_mir_blk_cnt = 0
@@ -1194,8 +943,6 @@ test "mir_build_if: both branches end with a jump, not with nothing" {
 }
 
 test "mir_build_if: an if built by the program builder passes the verifier" {
-    # Pelna sciezka: HIR_IF -> mir_build_program_fid -> weryfikator.
-    # Bez RET w merge weryfikator odrzucilby program (E7101).
     g_hir_cnt = 0
     a = hir_new(HIR_VAR, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, 0, 0, 0)
     b = hir_new(HIR_CONST, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, 5, 1, HIR_F_PURE)
@@ -1206,13 +953,6 @@ test "mir_build_if: an if built by the program builder passes the verifier" {
     hir_node.next[body] = HIR_NO_OPERAND
     iff_node = hir_new(HIR_IF, HIR_TY_VOID, cond, body, 1, 6, 0)
     assert(iff_node >= 0)
-    # Ukrywamy pod-wezly, zeby budowniczy programu nie traktowal ich jako
-    # wlasnych funkcji (patrz test petli w tym pliku).
-    # Budujemy `if` recznie, zamiast przez mir_build_program_fid. Powod ten
-    # sam co w tescie petli: wezly warunku i ciala leza w tej samej puli co
-    # `if`, wiec budowniczy programu potraktowalby je jako wlasne funkcje.
-    # Ukrywanie ich przez ustawienie kind=HIR_BLOCK psuje obnizenie warunku
-    # (mir_build_value nie zna HIR_BLOCK i zwraca -1), wiec budujemy bezposrednio.
     g_mir_fn_cnt = 0
     g_mir_blk_cnt = 0
     g_mir_op_cnt = 0
@@ -1223,26 +963,19 @@ test "mir_build_if: an if built by the program builder passes the verifier" {
     assert(pre >= 0)
     merge_blk = mir_build_if(iff_node, pre)
     assert(merge_blk >= 0)
-    # Merge musi miec terminator - inaczej E7101.
     oi = mir_new_op(MIR_RET, HIR_TY_VOID, MIR_NONE, MIR_NONE, MIR_NONE, merge_blk, 6)
     assert(oi >= 0)
     mir_block_add_op(merge_blk, oi)
 
-    # Trzy bloki dla jednego `if` bez else.
     assert(g_mir_blk_cnt == 3)
     assert(verify_mir() == 0)
 }
 
 test "mir_build_if: an empty body is refused by the HIR builder first" {
-    # To jest kontrolka negatywna dla calej sciezki: puste cialo `if` musi
-    # byc odrzucone juz w HIR, zeby MIR nie dostal bloku bez zadnych operacji.
-    # Budujemy recznie wezel HIR_IF z pustym then (co budowniczy HIR odrzuca)
-    # i sprawdzamy, ze MIR tez to odrzuca, zamiast budowac pusty blok.
     g_hir_cnt = 0
     a = hir_new(HIR_VAR, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, 0, 0, 0)
     b = hir_new(HIR_CONST, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, 5, 1, HIR_F_PURE)
     cond = hir_new(HIR_CMP, HIR_TY_BOOL, a, b, 1, 2, HIR_F_PURE)
-    # Pusty then: brak wezlow ciala.
     iff = hir_new(HIR_IF, HIR_TY_VOID, cond, HIR_NO_OPERAND, 0, 3, 0)
     assert(iff >= 0)
 
@@ -1254,32 +987,18 @@ test "mir_build_if: an empty body is refused by the HIR builder first" {
 
     pre = mir_new_block()
     merge_blk = mir_build_if(iff, pre)
-    # Pusty then nadal daje poprawne bloki (skok do merge), ale to jest
-    # sytuacja, ktorej budowniczy HIR nie dopuszcza - sprawdzamy, ze MIR
-    # nie zawodzi, tylko buduje poprawna, choć pusta, galaz.
     assert(merge_blk >= 0)
 }
 
-# ============================================================================
-# Testy lancucha instrukcji: `aux` przeciw `next`.
 #
-# To byl blad, ktory psul kazda petle z `if` w ciele. `aux` jest juz zajete -
-# dla HIR_IF to liczba wezlow galazki then, dla HIR_LOOP liczba wezlow ciala,
-# dla HIR_BINOP rodzaj operatora. Skaner ciala lączyl instrukcje przez `aux`,
-# wiec `if` w ciele petli dostawal w `aux` indeks NASTEPNEJ instrukcji, a
-# mir_build_if czytal go jako licznik then i przerywal caly build.
-# ============================================================================
 
 test "hir chain: aux and next are independent fields" {
-    # Budujemy recznie dwa wezly i spinamy je w `next`. `aux` musi zostac
-    # nietkniety - to jest wlasnie to, czego brakowalo.
     g_hir_cnt = 0
     a = hir_new(HIR_VAR, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, 5, 0, 0)
     b = hir_new(HIR_CONST, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, 7, 1, HIR_F_PURE)
     assert(a >= 0)
     assert(b >= 0)
 
-    # `aux` wezla a to wartosc zrodlowa (5), a nie wskaznik na b.
     assert(hir_node.aux[a] == 5)
     hir_node.next[a] = b
     assert(hir_node.aux[a] == 5)
@@ -1288,9 +1007,6 @@ test "hir chain: aux and next are independent fields" {
 }
 
 test "hir chain: an HIR_IF keeps its then-count while being chained" {
-    # To jest dokladnie sytuacja z przykladow: `if` w ciele petli, a za nim
-    # kolejna instrukcja. Skaner ustawia next[if] = nastepna, a aux[if] MUSI
-    # zostac liczba wezlow then, inaczej mir_build_if przerywa build.
     g_hir_cnt = 0
     ca = hir_new(HIR_VAR, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, 1, 0, 0)
     cb = hir_new(HIR_CONST, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, 5, 1, HIR_F_PURE)
@@ -1301,16 +1017,13 @@ test "hir chain: an HIR_IF keeps its then-count while being chained" {
     hir_node.next[then2] = HIR_NO_OPERAND
     iff = hir_new(HIR_IF, HIR_TY_VOID, cond, then1, 2, 3, 0)
     assert(iff >= 0)
-    # aux[iff] = 2 (dwa wezly then).
     assert(hir_node.aux[iff] == 2)
 
-    # Skaner ciala dokleja kolejna instrukcje przez `next`.
     after = hir_new(HIR_VAR, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, 3, 4, 0)
     hir_node.next[iff] = after
     assert(hir_node.aux[iff] == 2)
     assert(hir_node.next[iff] == after)
 
-    # I budowniczy MIR nadal widzi poprawna liczbe then.
     g_mir_fn_cnt = 0
     g_mir_blk_cnt = 0
     g_mir_op_cnt = 0
@@ -1323,14 +1036,10 @@ test "hir chain: an HIR_IF keeps its then-count while being chained" {
 }
 
 test "mir_build_loop: an if in the body gets its merge block terminated" {
-    # To jest sedno E7101, ktorego nie dalo sie zlokalizowac: `if` w ciele
-    # petli tworzyl blok merge, ktorego terminatorem zajmowal sie WYWOLUJACY.
-    # W ciele petli nikt go nie dokrecal, wiec blok zostawal pusty.
     g_hir_cnt = 0
     ca = hir_new(HIR_VAR, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, 1, 0, 0)
     cb = hir_new(HIR_CONST, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, 3, 1, HIR_F_PURE)
     cond = hir_new(HIR_CMP, HIR_TY_BOOL, ca, cb, 3, 0, HIR_F_PURE)
-    # Cialo petli: [if, przypisanie].
     ia = hir_new(HIR_VAR, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, 2, 1, 0)
     ib = hir_new(HIR_CONST, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, 9, 2, HIR_F_PURE)
     if_cond = hir_new(HIR_CMP, HIR_TY_BOOL, ia, ib, 3, 1, HIR_F_PURE)
@@ -1353,13 +1062,10 @@ test "mir_build_loop: an if in the body gets its merge block terminated" {
     pre = mir_new_block()
     exit_blk = mir_build_loop(ln, pre)
     assert(exit_blk >= 0)
-    # Wyjscie musi miec terminator, zeby weryfikator mial co sprawdzic.
     oi = mir_new_op(MIR_RET, HIR_TY_VOID, MIR_NONE, MIR_NONE, MIR_NONE, exit_blk, 6)
     assert(oi >= 0)
     mir_block_add_op(exit_blk, oi)
 
-    # Kazdy blok musi miec terminator - to jest dokladnie to, co sprawdza
-    # weryfikator, i co zawodzilo, zanim cialo petli zaczelo obslugiwac `if`.
     b = 0
     loop b < g_mir_blk_cnt {
         last = mir_block.last[b]
@@ -1371,19 +1077,9 @@ test "mir_build_loop: an if in the body gets its merge block terminated" {
     assert(verify_mir() == 0)
 }
 
-# ============================================================================
-# Testy ukladu operandow w weryfikatorze.
 #
-# Generyczny test operandu zaklada, ze a i b sa wartosciami MIR. Dla czesci
-# opcode'ow tak nie jest, i trzymanie ich w tych polach jest celowe. Bez
-# rozroznienia kazde wywolanie funkcji wbudowane w cialo petli konczylo sie
-# falszywym E7106.
-# ============================================================================
 
 test "verify_mir: a MIR_CALL does not trip the generic operand check" {
-    # MIR_CALL: a = indeks w lancuchu mir_arg, b = offset nazwy funkcji
-    # w buforze zrodlowym. Offset jest duza liczba, wiec generyczny test
-    # "vid >= g_mir_val_cnt" zawsze by go odrzucil.
     g_mir_fn_cnt = 0
     g_mir_blk_cnt = 0
     g_mir_op_cnt = 0
@@ -1395,12 +1091,10 @@ test "verify_mir: a MIR_CALL does not trip the generic operand check" {
     assert(entry >= 0)
     ret = mir_new_value(MIR_NONE, HIR_TY_I64, MIR_VK_OP, 0)
     assert(ret >= 0)
-    # b = 50000 - duzy offset nazwy, celowo poza zakresem wartosci.
     oi = mir_new_op(MIR_CALL, HIR_TY_I64, ret, MIR_NONE, 50000, entry, 0)
     assert(oi >= 0)
     mir_value.def_op[ret] = oi
     mir_block_add_op(entry, oi)
-    # Terminator, zeby test sprawdzal wlasciwie cos wiecej niz operand.
     r2 = mir_new_op(MIR_RET, HIR_TY_VOID, MIR_NONE, ret, MIR_NONE, entry, 1)
     assert(r2 >= 0)
     mir_block_add_op(entry, r2)
@@ -1420,7 +1114,6 @@ test "verify_mir: a MIR_JUMP with a block index in a is not a value error" {
     b = mir_new_block()
     assert(a >= 0)
     assert(b >= 0)
-    # a = numer bloku docelowego, nie wartosc.
     j = mir_new_op(MIR_JUMP, HIR_TY_VOID, MIR_NONE, b, MIR_NONE, a, 0)
     assert(j >= 0)
     mir_block_add_op(a, j)
@@ -1448,7 +1141,6 @@ test "verify_mir: a MIR_BR with a block index in b is not a value error" {
     assert(merge_blk >= 0)
     cond_v = mir_new_value(MIR_NONE, HIR_TY_BOOL, MIR_VK_CONST, 1)
     assert(cond_v >= 0)
-    # a = wartosc warunku, b = blok docelowy.
     br = mir_new_op(MIR_BR, HIR_TY_VOID, MIR_NONE, cond_v, then_blk, pre, 0)
     assert(br >= 0)
     mir_block_add_op(pre, br)
@@ -1465,19 +1157,9 @@ test "verify_mir: a MIR_BR with a block index in b is not a value error" {
     assert(verify_mir() == 0)
 }
 
-# ============================================================================
-# Testy sciezki bledu budowniczego: blok musi miec terminator nawet wtedy,
-# gdy budowniczego nie udalo sie wypelnic.
 #
-# To byl blad, ktory blokowal 13 z 42 przykladow. Budowniczy alokowal bloki,
-# a potem odkrywal, ze wyrazenie nie miesci sie w podzbiorze, i wychodzil z
-# -1. Bloki zostawaly PUSTE, a weryfikator odrzucal je jako E7101
-# "block has no terminator". Blad dotyczy budowniczego, nie programu, wiec
-# budowniczy musi zostawic po sobie poprawny (choć martwy) CFG.
-# ============================================================================
 
 test "mir_build_fn: an unbuildable expression leaves a terminated block, not an empty one" {
-    # HIR_ASSIGN nie jest wartoscia - mir_build_value zwraca dla niego -1.
     g_hir_cnt = 0
     a = hir_new(HIR_VAR, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, 0, 0, 0)
     b = hir_new(HIR_CONST, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, 1, 1, HIR_F_PURE)
@@ -1492,11 +1174,8 @@ test "mir_build_fn: an unbuildable expression leaves a terminated block, not an 
 
     entry = mir_new_block()
     assert(entry >= 0)
-    # Bezposrednio: budujemy wartosc, ktorej nie da sie zbudowac.
     v = mir_build_value(asg, entry)
     assert(v == MIR_NONE)
-    # Blok jest pusty - dokladnie ten stan, ktory wczesniej trafia­l do
-    # weryfikatora. Budowniczy musi go uzupelnic.
     _mir_bare_ret(entry, 0)
     last = mir_block.last[entry]
     assert(last >= 0)
@@ -1504,11 +1183,9 @@ test "mir_build_fn: an unbuildable expression leaves a terminated block, not an 
 }
 
 test "mir_build_loop: a loop whose condition cannot be built leaves terminated blocks" {
-    # Warunek z nieobslugiwanym rodzajem porownania (aux = 99) nie buduje sie.
     g_hir_cnt = 0
     ca = hir_new(HIR_VAR, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, 0, 0, 0)
     cb = hir_new(HIR_CONST, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, 5, 1, HIR_F_PURE)
-    # aux = 99: mir_cmp_opcode nie zna takiego rodzaju i zwraca -1.
     cond = hir_new(HIR_CMP, HIR_TY_BOOL, ca, cb, 99, 2, HIR_F_PURE)
     body = hir_new(HIR_VAR, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, 1, 3, 0)
     ln = hir_new(HIR_LOOP, HIR_TY_VOID, cond, body, 1, 4, 0)
@@ -1524,9 +1201,6 @@ test "mir_build_loop: a loop whose condition cannot be built leaves terminated b
     exit_blk = mir_build_loop(ln, pre)
     assert(exit_blk == MIR_NONE)
 
-    # Wszystkie utworzone bloki musza miec terminator - zero pustych.
-    # Preheader konczy sie skokiem do naglowka (zostal dodany przed warunkiem),
-    # reszta dostaje pusty RET.
     b = 0
     loop b < g_mir_blk_cnt {
         last = mir_block.last[b]
@@ -1538,8 +1212,6 @@ test "mir_build_loop: a loop whose condition cannot be built leaves terminated b
 }
 
 test "mir_build_if: a condition that cannot be built creates no blocks at all" {
-    # Warunek budujemy PRZED alokacja blokow, wiec przy porazce nie ma czego
-    # sprzatac - i to jest wlasciwe zachowanie, nie tylko zabezpieczenie.
     g_hir_cnt = 0
     ca = hir_new(HIR_VAR, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, 0, 0, 0)
     cb = hir_new(HIR_CONST, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, 5, 1, HIR_F_PURE)
@@ -1558,21 +1230,12 @@ test "mir_build_if: a condition that cannot be built creates no blocks at all" {
     pre = mir_new_block()
     merge_blk = mir_build_if(iff, pre)
     assert(merge_blk == MIR_NONE)
-    # Tylko preheader - ani then, ani merge nie powstalo.
     assert(g_mir_blk_cnt == 1)
 }
 
-# ============================================================================
-# Testy granicy tabeli mir_fn[2048].
 #
-# Zapis byl zabezpieczony (`< 2048`), ale licznik nie - rucil do 8192. Czytelnicy
-# bronia sie warunkiem `mi >= g_mir_fn_cnt`, wiec taki licznik przepuscilby
-# indeks poza tabele. To jest blad, ktorego nie dalo sie zauwazyc, dopoki
-# nikt nie przeszedl przez wiecej niz 2048 funkcji IR.
-# ============================================================================
 
 test "mir_fn_next_cnt: saturates at the table size instead of running away" {
-    # Licznik musi zatrzymac sie na 2048, a nie isc Dalej.
     c = 0
     i = 0
     loop i < 5000 {
@@ -1587,15 +1250,11 @@ test "mir_fn_next_cnt: counts normally below the limit" {
     assert(mir_fn_next_cnt(1) == 2)
     assert(mir_fn_next_cnt(2046) == 2047)
     assert(mir_fn_next_cnt(2047) == 2048)
-    # Juz poza limitem - zostaje na limicie.
     assert(mir_fn_next_cnt(2048) == 2048)
     assert(mir_fn_next_cnt(9999) == 2048)
 }
 
 test "mir_fn_next_cnt: an over-the-limit counter never exposes a bad index" {
-    # To jest wlasciwy test wlasciwosci: zadna wartosc licznika nie moze byc
-    # wieksza niz rozmiar tabeli, wiec warunek `mi >= g_mir_fn_cnt` w czytelnikach
-    # zawsze odrzuca indeksy poza tabele.
     c = 0
     i = 0
     loop i < 10000 {
