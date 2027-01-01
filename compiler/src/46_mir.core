@@ -321,7 +321,7 @@ fn mir_build_fn_body(hir_from: i64, hir_to: i64, src_tok: i64) -> i64 {
                 if vv < 0 { return MIR_NONE }
                 last_val = vv
             }
-            oi = mir_new_op(MIR_RET, hir_node.ty[cur], last_val, MIR_NONE, MIR_NONE, cur_blk, src_tok)
+            oi = mir_new_op(MIR_RET, hir_node.ty[cur], MIR_NONE, last_val, MIR_NONE, cur_blk, src_tok)
             if oi < 0 { return MIR_NONE }
             mir_block_add_op(cur_blk, oi)
             terminated = 1
@@ -362,7 +362,7 @@ fn mir_build_fn_body(hir_from: i64, hir_to: i64, src_tok: i64) -> i64 {
     # Funkcja bez return na koncu: blok musi miec terminator, inaczej
     # weryfikator odrzuci (E7101).
     if terminated == 0 {
-        oi = mir_new_op(MIR_RET, HIR_TY_VOID, last_val, MIR_NONE, MIR_NONE, cur_blk, src_tok)
+        oi = mir_new_op(MIR_RET, HIR_TY_VOID, MIR_NONE, last_val, MIR_NONE, cur_blk, src_tok)
         if oi < 0 { return MIR_NONE }
         mir_block_add_op(cur_blk, oi)
     }
@@ -496,32 +496,65 @@ fn mir_build_if(hir_n: i64, preheader: i64) -> i64 {
         mir_block.succ_f[preheader] = merge_blk
     }
 
-    # Cialo then: lancuch n_then wezlow.
+    # Cialo then: lancuch n_then wezlow. `return` w ciele tworzy RET i KONCZY
+    # blok - wtedy NIE doklejamy JUMP do merge, bo to bylby martwy kod po RET.
     cur = first_then
     i = 0
+    then_returned = 0
     loop i < n_then {
         if cur < 0 { return MIR_NONE }
+        if hir_node.kind[cur] == HIR_RET {
+            rv = hir_node.a[cur]
+            rv_val = MIR_NONE
+            if rv >= 0 {
+                rv_val = mir_build_value(rv, then_blk)
+                if rv_val < 0 { return MIR_NONE }
+            }
+            oi = mir_new_op(MIR_RET, hir_node.ty[cur], MIR_NONE, rv_val, MIR_NONE, then_blk, hir_node.src_tok[cur])
+            if oi < 0 { return MIR_NONE }
+            mir_block_add_op(then_blk, oi)
+            then_returned = 1
+            break
+        }
         v = mir_build_value(cur, then_blk)
         # Wyrazenie poza podzbiorem pomijamy, nie przerywamy ciala.
         cur = hir_node.next[cur]
         i += 1
     }
-    # Then wraca do merge.
-    j_then = mir_new_op(MIR_JUMP, HIR_TY_VOID, MIR_NONE, merge_blk, MIR_NONE, then_blk, hir_node.src_tok[hir_n])
-    if j_then < 0 { return MIR_NONE }
-    mir_block_add_op(then_blk, j_then)
-    mir_block.succ_t[then_blk] = merge_blk
+    if then_returned == 0 {
+        # Then wraca do merge.
+        j_then = mir_new_op(MIR_JUMP, HIR_TY_VOID, MIR_NONE, merge_blk, MIR_NONE, then_blk, hir_node.src_tok[hir_n])
+        if j_then < 0 { return MIR_NONE }
+        mir_block_add_op(then_blk, j_then)
+        mir_block.succ_t[then_blk] = merge_blk
+    }
 
-    # Cialo else: reszta lancucha.
+    # Cialo else: reszta lancucha. Jak wyzej: `return` konczy blok.
     if has_else == 1 {
+        else_returned = 0
         loop cur >= 0 {
+            if hir_node.kind[cur] == HIR_RET {
+                rv = hir_node.a[cur]
+                rv_val = MIR_NONE
+                if rv >= 0 {
+                    rv_val = mir_build_value(rv, else_blk)
+                    if rv_val < 0 { return MIR_NONE }
+                }
+                oi = mir_new_op(MIR_RET, hir_node.ty[cur], MIR_NONE, rv_val, MIR_NONE, else_blk, hir_node.src_tok[cur])
+                if oi < 0 { return MIR_NONE }
+                mir_block_add_op(else_blk, oi)
+                else_returned = 1
+                break
+            }
             v = mir_build_value(cur, else_blk)
             cur = hir_node.next[cur]
         }
-        j_else = mir_new_op(MIR_JUMP, HIR_TY_VOID, MIR_NONE, merge_blk, MIR_NONE, else_blk, hir_node.src_tok[hir_n])
-        if j_else < 0 { return MIR_NONE }
-        mir_block_add_op(else_blk, j_else)
-        mir_block.succ_t[else_blk] = merge_blk
+        if else_returned == 0 {
+            j_else = mir_new_op(MIR_JUMP, HIR_TY_VOID, MIR_NONE, merge_blk, MIR_NONE, else_blk, hir_node.src_tok[hir_n])
+            if j_else < 0 { return MIR_NONE }
+            mir_block_add_op(else_blk, j_else)
+            mir_block.succ_t[else_blk] = merge_blk
+        }
     }
 
     return merge_blk
