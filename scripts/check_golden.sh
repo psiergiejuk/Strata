@@ -209,7 +209,14 @@ function file_limit(p) {
     # wyboru jądra GPU w `tir_pick_kernel`. To jest ~190 linii, a kolejne etapy
     # Fazy 5 (hierarchia wykonania GPU, obniżanie kerneli per-target) będą
     # dochodzić tutaj — limit podniesiony z wyprzedzeniem. Plik ma 906 linii.
-    if (p == "compiler/src/60_tir.core") return 1100
+    # 1300 (było 1100): warstwa TIR dostała obniżanie jądra (Faza 5, item 5) —
+    # `tir_ew_opcode`, `tir_kernel_family`, `tir_can_lower`, `tir_kernel_name`.
+    # To jest mapowanie węzła grafu na konkretny wpis do runtime
+    # (`std/tensor_core.core` `_ewise` / `_ewise_f32`), bez którego `kernel=`
+    # w dumpie jest etykietą, a nie decyzją. Plik ma 1227 linii; limit
+    # podniesiony z zapasem, bo kolejne etapy Fazy 5 (hierarchia wykonania GPU,
+    # obniżenie całego grafu do jednego emitowanego jądra) dochodzą tutaj.
+    if (p == "compiler/src/60_tir.core") return 1300
     # 1620 (było 1550, czyli limit domyślny): `std/tensor_gpu.core` dostał
     # `try_gpu_ewise_into` — parę do `try_gpu_matmul_into`. Do tej pory
     # `should_use_gpu_ewise` było napisane, przetestowane i nie wołane przez

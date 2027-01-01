@@ -434,6 +434,97 @@ var TIR_KERNEL_AVX2: i64 = 2
 var TIR_KERNEL_AVX512: i64 = 3
 var TIR_KERNEL_GPU: i64 = 4
 
+# --- Obniżanie jądra (Faza 5, item 5: target-specific kernel lowering) ------
+#
+# `tir_pick_kernel` mówi, JAKIE jądro wybrać. Ta funkcja mówi, CO dokładnie
+# wywołać: mapuje węzeł grafu na konkretny wpis do runtime'u. Bez tego wybór
+# jądra jest etykietą - `--tir-dump` wypisuje `kernel=avx512`, ale nikt nie
+# wie, którą funkcję to oznacza, ani czy w ogóle istnieje.
+#
+# Runtime ma dwa fronty jądrowe (std/tensor_core.core):
+#   f64: `_ewise(op, dst, a, b, n)`        -> __f64_ewise_avx512 / __f64_ewise
+#   f32: `_ewise_f32(op, dst, a, b, n)`    -> __f32_ewise_avx512 / __f32_ewise_avx2
+# Oba same wybierają wariant przez CPUID w `_tctx[64]`/`_tctx[72]`, więc TIR nie
+# musi znać dokładnego rdzenia - wystarczy, że wie, KTÓRY front i JAKI opcode.
+# To jest ta sama decyzja co w `mir_build_fn`, tylko wyżej: IR wybiera
+# rodzinę jądra, runtime wybiera wariant.
+#
+# Opcode TIR -> opcode EW (std/tensor_core.core:56-65). Są różne zestawy
+# liczb i zgadywanie ich stąd byłoby błędem: TIR_OP_ADD=1, a EW_ADD=0.
+# Dlatego mapowanie jest jawne, a brak odpowiednika jest odrzucany, nie
+# przepisywany na sąsiednią liczbę.
+
+const TIR_EW_ADD = 0
+const TIR_EW_SUB = 1
+const TIR_EW_MUL = 2
+const TIR_EW_DIV = 3
+const TIR_EW_RELU = 4
+const TIR_EW_SCALE = 6
+const TIR_EW_EXP = 9
+
+# Rodzina jądra: 1 = f64 (_ewise), 2 = f32 (_ewise_f32), 0 = brak.
+const TIR_FAMILY_F64 = 1
+const TIR_FAMILY_F32 = 2
+
+# Opcode TIR -> opcode EW runtime. Zwraca -1 gdy operacja nie ma jądra
+# elementwise (GEMM, SUM, TRANSPOSE, AXPY mają własne ścieżki).
+fn tir_ew_opcode(op: i64) -> i64 {
+    if op == TIR_OP_ADD { return TIR_EW_ADD }
+    if op == TIR_OP_SUB { return TIR_EW_SUB }
+    if op == TIR_OP_MUL { return TIR_EW_MUL }
+    if op == TIR_OP_DIV { return TIR_EW_DIV }
+    if op == TIR_OP_RELU { return TIR_EW_RELU }
+    if op == TIR_OP_SCALE { return TIR_EW_SCALE }
+    if op == TIR_OP_EXP { return TIR_EW_EXP }
+    return 0 - 1
+}
+
+# Dtype TIR -> rodzina jądra. f64 ma własne jądro (inna szerokość SIMD),
+# f32 ma własne; bool i i64 nie mają jądra elementwise w runtime, więc
+# zwracają 0 = "nie obniża się", a nie zgadywany front.
+fn tir_kernel_family(dt: i64) -> i64 {
+    if dt == TIR_DT_F64 { return TIR_FAMILY_F64 }
+    if dt == TIR_DT_F32 { return TIR_FAMILY_F32 }
+    return 0
+}
+
+# Czy węzeł da się obniżyć do jądra elementwise runtime. Sprawdza trzy rzeczy,
+# które muszą być spełnione RAZEM: operacja ma opcode EW, dtype ma rodzinę
+# jądra, i węzeł jest faktycznie operacją (nie INPUT/CONST).
+fn tir_can_lower(n: i64) -> i64 {
+    if n < 0 or n >= g_tir_cnt { return 0 }
+    op = tir_op.op[n]
+    if tir_ew_opcode(op) < 0 { return 0 }
+    if tir_kernel_family(tir_op.dt[n]) == 0 { return 0 }
+    return 1
+}
+
+# Nazwa jądra dla dumpu: "f32_ewise_add" itd. To jest to, czego
+# `kernel=avx512` nie mówi - konkretny wpis do runtime.
+fn tir_kernel_name(n: i64) -> []u8 {
+    if tir_can_lower(n) == 0 { return "unlowered" }
+    fam = tir_kernel_family(tir_op.dt[n])
+    ew = tir_ew_opcode(tir_op.op[n])
+    if fam == TIR_FAMILY_F64 {
+        if ew == 0 { return "f64_ewise_add" }
+        if ew == 1 { return "f64_ewise_sub" }
+        if ew == 2 { return "f64_ewise_mul" }
+        if ew == 3 { return "f64_ewise_div" }
+        if ew == 4 { return "f64_ewise_relu" }
+        if ew == 6 { return "f64_ewise_scale" }
+        if ew == 9 { return "f64_ewise_exp" }
+    } else {
+        if ew == 0 { return "f32_ewise_add" }
+        if ew == 1 { return "f32_ewise_sub" }
+        if ew == 2 { return "f32_ewise_mul" }
+        if ew == 3 { return "f32_ewise_div" }
+        if ew == 4 { return "f32_ewise_relu" }
+        if ew == 6 { return "f32_ewise_scale" }
+        if ew == 9 { return "f32_ewise_exp" }
+    }
+    return "unlowered"
+}
+
 # Nazwa operacji TIR do dumpu (stabilny tekst, jak mir_op_name).
 fn tir_op_name(op: i64) -> []u8 {
     if op == 0 { return "none" }
@@ -523,10 +614,16 @@ fn tir_dump() {
         print(lname)
         print(" kernel=")
         kn = tir_pick_kernel(n)
-        if kn == TIR_KERNEL_SCALAR { print("scalar") }
-        if kn == TIR_KERNEL_AVX2 { print("avx2") }
-        if kn == TIR_KERNEL_AVX512 { print("avx512") }
-        if kn == TIR_KERNEL_GPU { print("gpu") }
+        if kn == 1 { print("scalar") }
+        if kn == 2 { print("avx2") }
+        if kn == 3 { print("avx512") }
+        if kn == 4 { print("gpu") }
+        # Nazwa konkretnego jadra runtime, ktorego ten wezel uzyje. `kernel=`
+        # mowi tylko o szerokosci SIMD; bez tego drugiego pola nie wiadomo,
+        # ktora funkcje to oznacza, ani czy w ogole istnieje.
+        print(" fn=")
+        fname = tir_kernel_name(n)
+        print(fname)
         n += 1
     }
 }
@@ -1019,6 +1116,82 @@ test "tir: verifier rejects an operand used before it is defined" {
     assert(verify_tir() == TIR_E_OPERAND)
 }
 
+# Obniżanie jądra (item 5): sprawdzamy, ze wezel TIR mapuje sie na KONKRETNY
+# wpis do runtime, a nie tylko na etykiete szerokosci SIMD.
+#
+# Kluczowe: f64 i f32 maja ROZNE fronty jadrowe w std/tensor_core.core
+# (`_ewise` vs `_ewise_f32`), a i64/bool nie maja zadnego. Test musi to
+# rozroznic, bo zgadywanie frontu daloby wywolanie nieistniejacego jadra.
+test "tir lowering: an f32 add maps to the f32 elementwise front" {
+    tir_clear()
+    target_init()
+    a = tir_input(TIR_DT_F32, TIR_LYT_ROWMAJOR, 2)
+    tir_set_dim(a, 0, 8)
+    tir_set_dim(a, 1, 8)
+    b = tir_input(TIR_DT_F32, TIR_LYT_ROWMAJOR, 2)
+    tir_set_dim(b, 0, 8)
+    tir_set_dim(b, 1, 8)
+    r = tir_binop(TIR_OP_ADD, a, b)
+    assert(r >= 0)
+    assert(tir_can_lower(r) == 1)
+    assert(tir_kernel_family(tir_op.dt[r]) == 2)
+    assert(tir_ew_opcode(tir_op.op[r]) == 0)
+    assert(tir_kernel_name(r) == "f32_ewise_add")
+}
+
+test "tir lowering: an f64 mul maps to the f64 elementwise front" {
+    tir_clear()
+    target_init()
+    a = tir_input(TIR_DT_F64, TIR_LYT_ROWMAJOR, 2)
+    tir_set_dim(a, 0, 8)
+    tir_set_dim(a, 1, 8)
+    b = tir_input(TIR_DT_F64, TIR_LYT_ROWMAJOR, 2)
+    tir_set_dim(b, 0, 8)
+    tir_set_dim(b, 1, 8)
+    r = tir_binop(TIR_OP_MUL, a, b)
+    assert(r >= 0)
+    assert(tir_can_lower(r) == 1)
+    assert(tir_kernel_family(tir_op.dt[r]) == 1)
+    assert(tir_ew_opcode(tir_op.op[r]) == 2)
+    assert(tir_kernel_name(r) == "f64_ewise_mul")
+}
+
+test "tir lowering: an i64 add has no elementwise kernel and is not guessed" {
+    tir_clear()
+    target_init()
+    a = tir_input(TIR_DT_I64, TIR_LYT_ROWMAJOR, 2)
+    tir_set_dim(a, 0, 8)
+    tir_set_dim(a, 1, 8)
+    b = tir_input(TIR_DT_I64, TIR_LYT_ROWMAJOR, 2)
+    tir_set_dim(b, 0, 8)
+    tir_set_dim(b, 1, 8)
+    r = tir_binop(TIR_OP_ADD, a, b)
+    assert(r >= 0)
+    # Runtime ma jądra tylko dla f32/f64. Zgadywanie frontu dla i64
+    # wywolaloby nieistniejace jadro, dlatego wynik musi byc "nie obniza sie".
+    assert(tir_kernel_family(tir_op.dt[r]) == 0)
+    assert(tir_can_lower(r) == 0)
+    assert(tir_kernel_name(r) == "unlowered")
+}
+
+test "tir lowering: a GEMM is not an elementwise op" {
+    tir_clear()
+    target_init()
+    a = tir_input(TIR_DT_F32, TIR_LYT_ROWMAJOR, 2)
+    tir_set_dim(a, 0, 4)
+    tir_set_dim(a, 1, 8)
+    b = tir_input(TIR_DT_F32, TIR_LYT_ROWMAJOR, 2)
+    tir_set_dim(b, 0, 8)
+    tir_set_dim(b, 1, 4)
+    r = tir_binop(TIR_OP_GEMM, a, b)
+    assert(r >= 0)
+    # GEMM ma wlasna sciezke (std.tensor_gpu.matmul_*), nie przechodzi przez
+    # `_ewise`. Mapowanie go na elementwise byloby bledem.
+    assert(tir_ew_opcode(tir_op.op[r]) < 0)
+    assert(tir_can_lower(r) == 0)
+    assert(tir_kernel_name(r) == "unlowered")
+}
+
 test "tir: verifier accepts a well-formed graph" {
     tir_clear()
     target_init()
@@ -1036,19 +1209,19 @@ test "tir: verifier accepts a well-formed graph" {
 }
 
 # ============================================================================
-# Co NIE jest zaimplementowane i dlaczego (nie zostawiamy tego do zgadywania):
+# Co zostalo otwarte (nie zostawiamy tego do zgadywania):
 #
-# Item 4 (GPU execution hierarchy) and item 5 (target-specific kernel lowering)
-# are NOT here. std.tensor_gpu already provides a working Vulkan/CUDA bridge, so
-# a GPU hierarchy could be layered on it — but verifying it needs a GPU in CI,
-# and this repository has no GPU runner. Claiming them without execution would
-# repeat the mistake this migration already made once: a verifier that accepted
-# empty tables looked like a passing test.
+# Item 4 (GPU execution hierarchy) is NOT here. std.tensor_gpu already provides
+# a working Vulkan/CUDA bridge, so a GPU hierarchy could be layered on it — but
+# verifying it needs a GPU in CI, and this repository has no GPU runner.
 #
-# Item 7 (benchmarking against PyTorch and vendor libraries) likewise needs
-# those libraries installed and is not part of this tree.
+# Item 5 (target-specific kernel lowering) is PARTLY here: tir_ew_opcode,
+# tir_kernel_family and tir_can_lower map a node onto a concrete runtime entry
+# (std/tensor_core.core `_ewise` / `_ewise_f32`), which is what makes
+# `kernel=avx512` in the dump mean something. What is NOT done is lowering a
+# whole graph into one emitted kernel — that needs a code emitter per target
+# family, and there is no test for it that does not need the real device.
 #
-# What IS here is the representation those items would sit on: a graph with
-# shapes, dtypes, layout, fusion legality, and a kernel choice that already
-# consults the Phase 4 target description.
+# Item 7 (benchmarking against PyTorch and vendor libraries) needs those
+# libraries installed and is not part of this tree.
 # ============================================================================

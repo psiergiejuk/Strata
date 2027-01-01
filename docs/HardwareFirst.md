@@ -976,7 +976,20 @@ Kernel selection (`tir_pick_kernel`) is where Phase 5 meets Phase 4: it reads
 RV32/ESP32, and tensors under 64 elements run scalar because the vectorization
 overhead exceeds the gain.
 
-Items 4 (GPU execution hierarchy) and 5 (target-specific kernel lowering) are
+Item 5 (target-specific kernel lowering) is **partly** closed:
+`tir_ew_opcode`, `tir_kernel_family` and `tir_can_lower` map a node onto a
+concrete runtime entry (`std/tensor_core.core` `_ewise` for f64, `_ewise_f32`
+for f32), and `--tir-dump` prints it as `fn=f32_ewise_add`. Before this,
+`kernel=avx512` was a label with no referent: it named a SIMD width, not a
+function, and nothing checked that the function existed. The mapping is
+deliberately explicit rather than derived — `TIR_OP_ADD` is 1 and `EW_ADD` is 0,
+so computing one from the other would silently call the wrong kernel. An i64
+node has no elementwise kernel and reports `unlowered` instead of being guessed
+onto the f32 front.
+
+What remains open in item 5 is lowering a whole graph into one emitted kernel:
+that needs a code emitter per target family, and there is no test for it that
+does not require the real device. Item 4 (GPU execution hierarchy) is still
 open. `std.tensor_gpu` already bridges to Vulkan and CUDA, so the hierarchy has
 somewhere to sit, but verifying it needs a GPU in CI and this repository has no
 GPU runner. Item 7 needs PyTorch and vendor libraries that are not in this tree.
