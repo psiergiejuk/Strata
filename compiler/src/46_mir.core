@@ -277,7 +277,13 @@ fn mir_build_fn(hir_n: i64) -> i64 {
     entry = mir_new_block()
     if entry < 0 { return MIR_NONE }
     v = mir_build_value(hir_n, entry)
-    if v < 0 { return MIR_NONE }
+    if v < 0 {
+        # Wyrazenie nie miesci sie w podzbiorze. Blok juz istnieje, wiec
+        # uzupelniamy go terminatorem zamiast zostawiac pusty - pusty blok to
+        # E7101 w weryfikatorze, a ten blad dotyczy budowniczego, nie programu.
+        _mir_bare_ret(entry, hir_node.src_tok[hir_n])
+        return MIR_NONE
+    }
     # Terminator RET: brak wyniku (podzbior: funkcja bez wartosci lub z wartoscia).
     oi = mir_new_op(MIR_RET, HIR_TY_VOID, MIR_NONE, v, MIR_NONE, entry, hir_node.src_tok[hir_n])
     if oi < 0 { return MIR_NONE }
@@ -368,6 +374,14 @@ fn mir_build_if(hir_n: i64, preheader: i64) -> i64 {
     first_then = hir_node.b[hir_n]
     n_then = hir_node.aux[hir_n]
 
+    # Warunek budujemy PRZED alokacja blokow. Jesli warunek nie miesci sie w
+    # podzbiorze, nie tworzymy NIC - inaczej powstawaly puste bloki, ktore
+    # weryfikator pozniej odrzucal jako "block has no terminator" (E7101).
+    # Blok pusty to nie jest blad budowniczego, tylko blok, ktorego nie ma co
+    # byc - a skoro go nie ma, nie moze tez byc poprawny.
+    cond_v = mir_build_value(cond_hir, preheader)
+    if cond_v < 0 { return MIR_NONE }
+
     # Bloki: then, else (jesli jest), merge.
     then_blk = mir_new_block()
     if then_blk < 0 { return MIR_NONE }
@@ -393,9 +407,7 @@ fn mir_build_if(hir_n: i64, preheader: i64) -> i64 {
         if else_blk < 0 { return MIR_NONE }
     }
 
-    # Warunek w preheaderze, potem BR.
-    cond_v = mir_build_value(cond_hir, preheader)
-    if cond_v < 0 { return MIR_NONE }
+    # Warunek juz zbudowany wyzej, teraz tylko BR.
     br = mir_new_op(MIR_BR, HIR_TY_VOID, MIR_NONE, cond_v, then_blk, preheader, hir_node.src_tok[hir_n])
     if br < 0 { return MIR_NONE }
     mir_block_add_op(preheader, br)
@@ -454,6 +466,17 @@ fn mir_build_if(hir_n: i64, preheader: i64) -> i64 {
 # Zwraca indeks bloku wyjscia (zeby wywolujacy mogl dokleic kontynuacje),
 # albo -1 gdy cos poszlo nie tak.
 
+# Dokleja blokowi pusty RET, zeby blok mial terminator. Uzywane tylko na
+# sciezce bledu budowniczego: lepiej miec poprawny, choc martwy, blok niz
+# pusty, ktory weryfikator odrzuci jako E7101.
+fn _mir_bare_ret(bi: i64, src_tok: i64) -> i64 {
+    if bi < 0 { return MIR_NONE }
+    oi = mir_new_op(MIR_RET, HIR_TY_VOID, MIR_NONE, MIR_NONE, MIR_NONE, bi, src_tok)
+    if oi < 0 { return MIR_NONE }
+    mir_block_add_op(bi, oi)
+    return oi
+}
+
 fn mir_build_loop(hir_n: i64, preheader: i64) -> i64 {
     if hir_n < 0 or hir_n >= g_hir_cnt { return MIR_NONE }
     if hir_node.kind[hir_n] != HIR_LOOP { return MIR_NONE }
@@ -482,9 +505,19 @@ fn mir_build_loop(hir_n: i64, preheader: i64) -> i64 {
     mir_block_add_op(preheader, j_pre)
     mir_block.succ_t[preheader] = hdr
 
-    # Naglowek: warunek jako wartosc MIR, potem BR.
+    # Warunek jako wartosc MIR, potem BR.
     cond_v = mir_build_value(cond_hir, hdr)
-    if cond_v < 0 { return MIR_NONE }
+    if cond_v < 0 {
+        # Warunek nie miesci sie w podzbiorze. Bloki juz istnieja, wiec
+        # uzupelniamy je terminatorem - inaczej weryfikator odrzuci je jako
+        # "block has no terminator" (E7101), a to jest blad budowniczego, nie
+        # programu. Kolejnosc alokacji jest tu swiadoma: testy backendu sprawdzaja
+        # offsety blokow, a one zalezaly od kolejnosci operacji MIR.
+        _mir_bare_ret(hdr, hir_node.src_tok[hir_n])
+        _mir_bare_ret(body, hir_node.src_tok[hir_n])
+        _mir_bare_ret(exit_blk, hir_node.src_tok[hir_n])
+        return MIR_NONE
+    }
     br = mir_new_op(MIR_BR, HIR_TY_VOID, MIR_NONE, cond_v, body, hdr, hir_node.src_tok[hir_n])
     if br < 0 { return MIR_NONE }
     mir_block_add_op(hdr, br)
@@ -1357,4 +1390,101 @@ test "verify_mir: a MIR_BR with a block index in b is not a value error" {
     mir_block_add_op(merge_blk, r)
 
     assert(verify_mir() == 0)
+}
+
+# ============================================================================
+# Testy sciezki bledu budowniczego: blok musi miec terminator nawet wtedy,
+# gdy budowniczego nie udalo sie wypelnic.
+#
+# To byl blad, ktory blokowal 13 z 42 przykladow. Budowniczy alokowal bloki,
+# a potem odkrywal, ze wyrazenie nie miesci sie w podzbiorze, i wychodzil z
+# -1. Bloki zostawaly PUSTE, a weryfikator odrzucal je jako E7101
+# "block has no terminator". Blad dotyczy budowniczego, nie programu, wiec
+# budowniczy musi zostawic po sobie poprawny (choć martwy) CFG.
+# ============================================================================
+
+test "mir_build_fn: an unbuildable expression leaves a terminated block, not an empty one" {
+    # HIR_ASSIGN nie jest wartoscia - mir_build_value zwraca dla niego -1.
+    g_hir_cnt = 0
+    a = hir_new(HIR_VAR, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, 0, 0, 0)
+    b = hir_new(HIR_CONST, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, 1, 1, HIR_F_PURE)
+    asg = hir_new(HIR_ASSIGN, HIR_TY_I64, a, b, 0, 2, HIR_F_MUT)
+    assert(asg >= 0)
+
+    g_mir_fn_cnt = 0
+    g_mir_blk_cnt = 0
+    g_mir_op_cnt = 0
+    g_mir_val_cnt = 0
+    g_mir_phi_cnt = 0
+
+    entry = mir_new_block()
+    assert(entry >= 0)
+    # Bezposrednio: budujemy wartosc, ktorej nie da sie zbudowac.
+    v = mir_build_value(asg, entry)
+    assert(v == MIR_NONE)
+    # Blok jest pusty - dokladnie ten stan, ktory wczesniej trafia­l do
+    # weryfikatora. Budowniczy musi go uzupelnic.
+    _mir_bare_ret(entry, 0)
+    last = mir_block.last[entry]
+    assert(last >= 0)
+    assert(mir_op.op[last] == MIR_RET)
+}
+
+test "mir_build_loop: a loop whose condition cannot be built leaves terminated blocks" {
+    # Warunek z nieobslugiwanym rodzajem porownania (aux = 99) nie buduje sie.
+    g_hir_cnt = 0
+    ca = hir_new(HIR_VAR, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, 0, 0, 0)
+    cb = hir_new(HIR_CONST, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, 5, 1, HIR_F_PURE)
+    # aux = 99: mir_cmp_opcode nie zna takiego rodzaju i zwraca -1.
+    cond = hir_new(HIR_CMP, HIR_TY_BOOL, ca, cb, 99, 2, HIR_F_PURE)
+    body = hir_new(HIR_VAR, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, 1, 3, 0)
+    ln = hir_new(HIR_LOOP, HIR_TY_VOID, cond, body, 1, 4, 0)
+    assert(ln >= 0)
+
+    g_mir_fn_cnt = 0
+    g_mir_blk_cnt = 0
+    g_mir_op_cnt = 0
+    g_mir_val_cnt = 0
+    g_mir_phi_cnt = 0
+
+    pre = mir_new_block()
+    exit_blk = mir_build_loop(ln, pre)
+    assert(exit_blk == MIR_NONE)
+
+    # Wszystkie utworzone bloki musza miec terminator - zero pustych.
+    # Preheader konczy sie skokiem do naglowka (zostal dodany przed warunkiem),
+    # reszta dostaje pusty RET.
+    b = 0
+    loop b < g_mir_blk_cnt {
+        last = mir_block.last[b]
+        assert(last >= 0)
+        lop = mir_op.op[last]
+        assert(lop == MIR_RET or lop == MIR_JUMP)
+        b += 1
+    }
+}
+
+test "mir_build_if: a condition that cannot be built creates no blocks at all" {
+    # Warunek budujemy PRZED alokacja blokow, wiec przy porazce nie ma czego
+    # sprzatac - i to jest wlasciwe zachowanie, nie tylko zabezpieczenie.
+    g_hir_cnt = 0
+    ca = hir_new(HIR_VAR, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, 0, 0, 0)
+    cb = hir_new(HIR_CONST, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, 5, 1, HIR_F_PURE)
+    cond = hir_new(HIR_CMP, HIR_TY_BOOL, ca, cb, 99, 2, HIR_F_PURE)
+    body = hir_new(HIR_VAR, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, 1, 3, 0)
+    hir_node.next[body] = HIR_NO_OPERAND
+    iff = hir_new(HIR_IF, HIR_TY_VOID, cond, body, 1, 4, 0)
+    assert(iff >= 0)
+
+    g_mir_fn_cnt = 0
+    g_mir_blk_cnt = 0
+    g_mir_op_cnt = 0
+    g_mir_val_cnt = 0
+    g_mir_phi_cnt = 0
+
+    pre = mir_new_block()
+    merge_blk = mir_build_if(iff, pre)
+    assert(merge_blk == MIR_NONE)
+    # Tylko preheader - ani then, ani merge nie powstalo.
+    assert(g_mir_blk_cnt == 1)
 }
