@@ -45,14 +45,54 @@ optional and all three degrade to `n/a` rather than failing the run.
 The llama.cpp harness is compiled from source embedded in
 `compare_external.py` (`LLAMA_CPP_HARNESS`), linked against a prebuilt
 `ggml` tree in `/tmp/strata_llama_bench`. That tree is not in this repository
-and is not downloaded by any script here — it has to be built by hand:
+and is not downloaded by any script here — it has to be built by hand.
+
+The harness links three or four static libraries out of `build/ggml/src/`, and
+**the CUDA one is optional**: `libggml.a`, `libggml-cpu.a` and `libggml-base.a`
+are enough for it to run (three is the minimum it accepts). `libggml-cuda.a` is
+only present when the build had `GGML_CUDA=ON`, which needs the CUDA toolkit's
+`nvcc` — not just the driver. Kaggle has the driver and the runtime libraries
+but no `nvcc`, so a CPU-only build is the one that works there.
+
+Use **absolute paths** for every cmake call. A relative `-B build` resolves
+against the current directory, and if the `cd` did not take effect — a shell
+snippet pasted into a notebook cell, a `&&` chain that broke, a different
+working directory than the prompt shows — cmake looks for `CMakeLists.txt`
+where you are, not where the clone went, and reports:
+
+```
+CMake Error: The source directory "/kaggle/working/Strata" does not appear to
+contain CMakeLists.txt.
+```
+
+That error says nothing about llama.cpp; it means the clone is not where the
+build is looking. Check with `ls /tmp/strata_llama_bench/CMakeLists.txt` before
+building.
+
+CPU-only, which is what works on Kaggle:
 
 ```sh
-git clone https://github.com/ggml-org/llama.cpp /tmp/strata_llama_bench
-cd /tmp/strata_llama_bench
-cmake -B build -DGGML_CUDA=ON -DCMAKE_BUILD_TYPE=Release   # drop -DGGML_CUDA for CPU-only
-cmake --build build -j
+git clone --depth 1 https://github.com/ggml-org/llama.cpp /tmp/strata_llama_bench
+test -f /tmp/strata_llama_bench/CMakeLists.txt || echo "clone failed"
+cmake -S /tmp/strata_llama_bench -B /tmp/strata_llama_bench/build -DCMAKE_BUILD_TYPE=Release
+cmake --build /tmp/strata_llama_bench/build -j --target ggml ggml-base ggml-cpu
 ```
+
+With CUDA, on a machine that has `nvcc`:
+
+```sh
+cmake -S /tmp/strata_llama_bench -B /tmp/strata_llama_bench/build \
+      -DGGML_CUDA=ON -DCMAKE_BUILD_TYPE=Release
+cmake --build /tmp/strata_llama_bench/build -j --target ggml ggml-base ggml-cpu ggml-cuda
+```
+
+The explicit `--target` list matters: building everything compiles the `llama-*`
+example binaries too, which take considerably longer and are not what the
+harness links against.
+
+After the build, `ls /tmp/strata_llama_bench/build/ggml/src/` should show the
+three libraries. Without them `bench_ml_llamacpp()` returns `None` and the
+llama.cpp column stays `n/a` — which is a skip, not a failure.
 
 The three workloads llama.cpp measures are the ones it can express:
 `gpu_transformer_prefill`, `gpu_llm_decode`, `gpu_sho_ingest`. It does not do
