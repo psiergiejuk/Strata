@@ -329,14 +329,26 @@ fn mir_build_fn_body(hir_from: i64, hir_to: i64, src_tok: i64) -> i64 {
         }
         if k == HIR_IF {
             nb = mir_build_if(cur, cur_blk)
-            if nb < 0 { return MIR_NONE }
+            if nb < 0 {
+                # Konstrukcja nie miesci sie w podzbiorze. Blok `cur_blk` juz
+                # istnieje (to entry funkcji albo blok zwrocony przez poprzednia
+                # konstrukcje) i NIE ma terminatora - bez RET weryfikator odrzuci
+                # go jako E7101, a to jest blad budowniczego, nie programu.
+                # Program jest poprawny; my tylko nie potrafimy go zbudowac, a
+                # wtedy IR musi byc spojny.
+                _mir_bare_ret(cur_blk, src_tok)
+                return MIR_NONE
+            }
             cur_blk = nb
             cur += 1
             continue
         }
         if k == HIR_LOOP {
             nb = mir_build_loop(cur, cur_blk)
-            if nb < 0 { return MIR_NONE }
+            if nb < 0 {
+                _mir_bare_ret(cur_blk, src_tok)
+                return MIR_NONE
+            }
             cur_blk = nb
             cur += 1
             continue
@@ -579,6 +591,7 @@ fn mir_build_loop(hir_n: i64, preheader: i64) -> i64 {
         # "block has no terminator" (E7101), a to jest blad budowniczego, nie
         # programu. Kolejnosc alokacji jest tu swiadoma: testy backendu sprawdzaja
         # offsety blokow, a one zalezaly od kolejnosci operacji MIR.
+        _mir_bare_ret(preheader, hir_node.src_tok[hir_n])
         _mir_bare_ret(hdr, hir_node.src_tok[hir_n])
         _mir_bare_ret(body, hir_node.src_tok[hir_n])
         _mir_bare_ret(exit_blk, hir_node.src_tok[hir_n])

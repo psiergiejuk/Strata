@@ -857,12 +857,19 @@ var g_tir_cnt: i64
 #
 # Nie kopiujemy calych tabel (tok ma 524288 wierszy, fns 4096) - tylko te pola
 # sa potrzebne, a reszta bylaby martwym ciężarem.
-buf g_irp_snap_tok_kind[524288]
-buf g_irp_snap_tok_start[524288]
-buf g_irp_snap_tok_len[524288]
-buf g_irp_snap_tok_ival[524288]
-buf g_irp_snap_fn_ts[4096]
-buf g_irp_snap_fn_te[4096]
+# WAZNE: te tabele NIE moga byc `buf`. `buf` to tablica BAJTOW (elem = 1),
+# a kazde z tych pol to wartosc i64 - offset w buforze zrodel (do 2M), dlugosc
+# tokenu, indeks funkcji. Zapis do bajtowego bufora obcina wartosc do 8 bitow:
+# tok.start = 1048 zapisywane jako 24, a odczyt daje 24. Efekt byl dokladnie
+# ten opisany nizej - `undefined function 'rocess'` zamiast 'process', bo
+# nazwa funkcji czytana z zrodla pod offsetem 24 zamiast 1048. Tabela z polem
+# i64 trzyma pelna wartosc, tak samo jak irp_orig_* ponizej.
+table g_irp_snap_tok_kind[524288] { v: i64 }
+table g_irp_snap_tok_start[524288] { v: i64 }
+table g_irp_snap_tok_len[524288] { v: i64 }
+table g_irp_snap_tok_ival[524288] { v: i64 }
+table g_irp_snap_fn_ts[4096] { v: i64 }
+table g_irp_snap_fn_te[4096] { v: i64 }
 var g_irp_snap_tok_cnt: i64
 # Oryginalne tokeny zywe, zapisane PRZED podmiana snapshotem. irp_swap_in
 # zeruje tokeny poza snapshotem, wiec bez tego irp_swap_out nie ma czego

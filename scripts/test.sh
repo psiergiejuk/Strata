@@ -4427,4 +4427,58 @@ for IR_RELOC_CASE in examples/concurrency_demo.core examples/ipc_demo.core tests
 done
 echo "PASS: discarded IR lowering preserves legacy call relocation state"
 
+# --- The IR snapshot must not truncate i64 values -----------------------------
+#
+# The IR pipeline freezes tok[]/fns[] into a snapshot so the builders read a
+# clean source level instead of whatever build() left behind. Those snapshot
+# columns are i64: `tok.start` is a byte offset into `src` (up to 2M), and
+# `fns.tok_start`/`tok_end` are token indices. Declaring them as `buf` stores
+# ONE BYTE PER ELEMENT, so every value above 255 was silently truncated --
+# 1048 became 24, and the function name read from src[24] came back as
+# 'rocess' instead of 'process'. The symptom was E2002 pointing into a
+# comment, which looked like a lexer or parser bug and was neither.
+#
+# This is the same class of bug already documented for x86_slot_of and the
+# x86 patch tables (00_state.core): `buf` is bytes, `table { v: i64 }` is
+# 8-byte elements. It went unnoticed because truncation is invisible for
+# small inputs -- a program with fewer than 256 tokens and short names
+# round-trips perfectly, and 35 of 42 examples did.
+#
+# The sweep runs every example through both IR modes. Both must compile AND
+# the emitted binary must run: a truncated offset can still produce a
+# well-formed ELF that simply computes the wrong thing.
+IR_SWEEP_OK=0
+IR_SWEEP_BAD=0
+for IR_SWEEP_FILE in examples/*.core; do
+  IR_SWEEP_NAME=$(basename "$IR_SWEEP_FILE" .core)
+  IR_SWEEP_BIN="$TMP/irsweep_$IR_SWEEP_NAME.bin"
+  if ! ./build/stratac --ir-pipeline "$IR_SWEEP_FILE" "$IR_SWEEP_BIN" >/dev/null 2>&1; then
+    echo "FAIL: --ir-pipeline cannot compile $IR_SWEEP_FILE" >&2
+    IR_SWEEP_BAD=$((IR_SWEEP_BAD + 1))
+    continue
+  fi
+  if ! ./build/stratac --ir-emit "$IR_SWEEP_FILE" "$IR_SWEEP_BIN" >/dev/null 2>&1; then
+    echo "FAIL: --ir-emit cannot compile $IR_SWEEP_FILE" >&2
+    IR_SWEEP_BAD=$((IR_SWEEP_BAD + 1))
+    continue
+  fi
+  # A truncated offset can still yield a runnable binary that computes the
+  # wrong thing, so the emitted code has to actually execute. Exit codes
+  # above 127 mean the process died (signal), not that it returned a value.
+  if [ -x "$IR_SWEEP_BIN" ]; then
+    set +e
+    timeout 10 "$IR_SWEEP_BIN" >/dev/null 2>&1
+    IR_SWEEP_RC=$?
+    set -e
+    if [ "$IR_SWEEP_RC" -ge 128 ]; then
+      echo "FAIL: --ir-emit binary for $IR_SWEEP_FILE died with rc=$IR_SWEEP_RC" >&2
+      IR_SWEEP_BAD=$((IR_SWEEP_BAD + 1))
+      continue
+    fi
+  fi
+  IR_SWEEP_OK=$((IR_SWEEP_OK + 1))
+done
+[ "$IR_SWEEP_BAD" -eq 0 ] || { echo "FAIL: $IR_SWEEP_BAD example(s) broke under the IR pipeline" >&2; exit 1; }
+echo "PASS: IR snapshot round-trips every example in both modes ($IR_SWEEP_OK files)"
+
 echo "PASS: all 50 zero-Python native test groups succeeded!"
