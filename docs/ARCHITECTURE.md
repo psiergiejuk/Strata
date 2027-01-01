@@ -94,7 +94,7 @@ test "threshold and SIMD count" {
 
 | File | Lines | Responsibility |
 | --- | ---: | --- |
-| `00_state.core` | 932 | Global buffers (`src` 1M, `code` 1M, `rodata` 128K, `rwdata` 16K, `elf` 2M, `g_icon_buf` 512K), symbol/AST tables |
+| `00_state.core` | 936 | Global buffers (`src` 1M, `code` 1M, `rodata` 128K, `rwdata` 16K, `elf` 2M, `g_icon_buf` 512K), symbol/AST tables |
 | `05_limits.core` | 33 | Hard internal limits (`fns`, `tok`, …) with a check before every write — overflow used to corrupt neighbouring tables silently (`v0.9.14`) |
 | `10_emit_helpers.core` | 1,306 | x86-64 byte/reloc/jump/ELF emission helpers, dual-entry register calls, Granlund-Montgomery `/const` & `%const` magic div/mod, zero-`push/pop` `__mem_st64` LEA fusion, Windows `GetCommandLineA` argv / `WriteFile` / `ExitProcess` & file I/O stubs, `E9003` rejection of syscall builtins without a PE32+ lowering |
 | `20_lexer.core` | 591 | Tokenizer (comments, hex/char/0-ULP `f64`/strings, operators) |
@@ -121,7 +121,7 @@ test "threshold and SIMD count" {
 | `55_alloc.core` | 397 | Register allocation (Phase 4 item 7): linear-scan allocator over the LIR, separate free lists per register class, spills vregs that do not fit to numbered stack slots |
 | `56_schedule.core` | 482 | Instruction scheduling (Phase 4 item 8): list scheduler over one basic block at a time, orders ops by dependency height computed from the target per-op costs, never crosses a block boundary or reorders memory ops |
 | `57_ir_pipeline.core` | 1,097 | Drives the staged IR from the real token stream: HIR -> MIR -> LIR per recorded function, so --ir-pipeline verifies a NON-EMPTY IR instead of empty tables |
-| `60_tir.core` | 717 | Tensor IR (Phase 5): graph of tensor ops with shape/dtype/layout semantics, fusion legality, and kernel selection that consults the Phase 4 target description |
+| `60_tir.core` | 906 | Tensor IR (Phase 5): graph of tensor ops with shape/dtype/layout semantics, fusion legality, and kernel selection that consults the Phase 4 target description |
 | `61_x86_backend.core` | 1508 | LIR to x86-64 machine code (Phase 6): first path that emits runnable code from the staged IR instead of only verifying it; i64/f64 constants, ADD/SUB/MUL/DIV, signed compares, RET; refuses ops outside the subset |
 | `70_main.core` | 435 | CLI flag parser (`--icon`, `--target`, `--stack-budget`, `--log-*`) & entry |
 | `75_analysis.core` | 470 | Static analysis helpers (arena lifetime, thread-spawn heuristics, transitive effect contract enforcement `E2011` for `@no_alloc`/`@no_io`/`@no_syscall`/`@pure`) |

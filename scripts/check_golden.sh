@@ -198,6 +198,12 @@ function file_limit(p) {
     # 1600 (było 1550): budowniczy MIR dostał powiązanie HIR z funkcjami
     # (fns.hir_first/hir_last) i testy wielofunkcyjne. Plik ma 1559 linii.
     if (p == "compiler/src/46_mir.core") return 1600
+    # 1710 (było 1550): `std/spirv.core` dostał strukturalny weryfikator modułu
+    # (validate_module + tabela słów-ID + 8 kodów błędów). To jest ~160 linii
+    # kodu, którego nie da się przetestować na maszynie bez Vulkan ICD, więc
+    # walidator jest jedynym sposobem, żeby złapać błąd emittera w CI.
+    # Plik ma 1686 linii.
+    if (p == "std/spirv.core") return 1710
     return 1550
 }
 function fn_limit(name) {

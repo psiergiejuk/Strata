@@ -110,4 +110,98 @@ test "spirv graphics and ui emitters produce valid deterministic modules" {
     assert(n6 == m6 and _eq_words(pa, pb, n6) == 1)
 }
 
+@tag("std")
+test "spirv structural validator accepts every emitted module" {
+    # Ten test jest wykonywalny na maszynie bez Vulkan i bez GPU, więc działa
+    # również w CI. Sprawdza, że emitter nie produkuje modułu, którego driver
+    # odmówi — zanim ktokolwiek zobaczy błąd przy vkCreateShaderModule.
+    pa = sys.slice_ptr(_spv_a[0..16384])
+    for op in 0..7 {
+        n = spirv.emit_ewise_f32(pa, op)
+        assert(spirv.validate_module(pa, n / 4) == spirv.SPV_V_OK)
+    }
+    n = spirv.emit_matmul_f32(pa)
+    assert(spirv.validate_module(pa, n / 4) == spirv.SPV_V_OK)
+    n = spirv.emit_rowop_f32(pa)
+    assert(spirv.validate_module(pa, n / 4) == spirv.SPV_V_OK)
+    n = spirv.emit_matmul_f32_t16(pa)
+    assert(spirv.validate_module(pa, n / 4) == spirv.SPV_V_OK)
+    n = spirv.emit_quant_f32(pa)
+    assert(spirv.validate_module(pa, n / 4) == spirv.SPV_V_OK)
+    n = spirv.emit_ui_vert(pa)
+    assert(spirv.validate_module(pa, n / 4) == spirv.SPV_V_OK)
+    n = spirv.emit_ui_sdf_frag(pa)
+    assert(spirv.validate_module(pa, n / 4) == spirv.SPV_V_OK)
+    n = spirv.emit_ui_batch_vert(pa)
+    assert(spirv.validate_module(pa, n / 4) == spirv.SPV_V_OK)
+    n = spirv.emit_ui_batch_frag(pa)
+    assert(spirv.validate_module(pa, n / 4) == spirv.SPV_V_OK)
+    n = spirv.emit_sprite_uv_vert(pa)
+    assert(spirv.validate_module(pa, n / 4) == spirv.SPV_V_OK)
+    n = spirv.emit_sprite_uv_frag(pa)
+    assert(spirv.validate_module(pa, n / 4) == spirv.SPV_V_OK)
+}
+
+@tag("std")
+test "spirv structural validator rejects malformed modules with distinct codes" {
+    # Walidator, który zawsze zwraca OK, byłby gorszy niż brak walidatora:
+    # dałby fałszywe poczucie bezpieczeństwa. Ten test celowo psuje moduł
+    # na trzy różne sposoby i sprawdza, że każdy daje WŁASNY kod błędu.
+    pa = sys.slice_ptr(_spv_a[0..16384])
+    n = spirv.emit_ewise_f32(pa, 0)
+    nw = n / 4
+    assert(spirv.validate_module(pa, nw) == spirv.SPV_V_OK)
+
+    # 1. Zepsuty magic -> SPV_V_MAGIC
+    _wr32(pa, 0, 0xDEADBEEF)
+    assert(spirv.validate_module(pa, nw) == spirv.SPV_V_MAGIC)
+
+    # 2. Zła wersja -> SPV_V_VERSION
+    n = spirv.emit_ewise_f32(pa, 0)
+    _wr32(pa, 1, 0x00010000)
+    assert(spirv.validate_module(pa, nw) == spirv.SPV_V_VERSION)
+
+    # 3. Bound poniżej użytych ID -> SPV_V_BOUND
+    n = spirv.emit_ewise_f32(pa, 0)
+    _wr32(pa, 3, 2)
+    assert(spirv.validate_module(pa, nw) == spirv.SPV_V_BOUND)
+
+    # 4. Za mały moduł -> SPV_V_EMPTY
+    n = spirv.emit_ewise_f32(pa, 0)
+    assert(spirv.validate_module(pa, 2) == spirv.SPV_V_EMPTY)
+
+    # 5. Instrukcja wychodząca poza koniec -> SPV_V_TRUNCATED
+    n = spirv.emit_ewise_f32(pa, 0)
+    # Zwiększamy wc pierwszej instrukcji po nagłówku (idx=5), więc instrukcja
+    # będzie twierdzić, że ma więcej słów niż zostało w module.
+    w = _rd32(pa, 5)
+    _wr32(pa, 5, (w & 0xFFFF) | (0x7FFF << 16))
+    assert(spirv.validate_module(pa, nw) == spirv.SPV_V_TRUNCATED)
+
+    # 6. Zepsuta liczba słów (0) -> SPV_V_WORDCOUNT
+    n = spirv.emit_ewise_f32(pa, 0)
+    _wr32(pa, 5, 0x00000011)
+    assert(spirv.validate_module(pa, nw) == spirv.SPV_V_WORDCOUNT)
+
+    # 7. Brak OpMemoryModel -> SPV_V_ORDER
+    n = spirv.emit_ewise_f32(pa, 0)
+    idx = 5
+    loop idx < nw {
+        w = _rd32(pa, idx)
+        opc = w & 0xFFFF
+        if opc == 14 {
+            # Zamieniamy OpMemoryModel na OpNop (0), więc moduł nie ma już
+            # modelu pamięci wcale.
+            _wr32(pa, idx, (w & 0xFFFF0000) | 0)
+        }
+        idx = idx + ((w >> 16) & 0xFFFF)
+    }
+    assert(spirv.validate_module(pa, nw) == spirv.SPV_V_ORDER)
+
+    # 8. Nazwy kodów błędów są rozróżnialne (inaczej diagnostyka jest bezużyteczna)
+    assert(spirv.validate_error_name(spirv.SPV_V_OK).len == 2)
+    assert(spirv.validate_error_name(spirv.SPV_V_BOUND).len == 8)
+    assert(spirv.validate_error_name(99).len == 1)
+}
+
 exit(0)

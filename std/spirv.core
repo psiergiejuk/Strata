@@ -1548,3 +1548,139 @@ fn emit_quant_f32(dst_ptr: i64) -> i64 {
     _op(2, 248); _w(l_ex); _op(1, 253); _op(1, 56)
     return _finish()
 }
+
+# ============================================================================
+# Weryfikator SPIR-V (structuralny, bez GPU)
+#
+# Emitter produkuje moduł bajt po bajcie, więc błąd w liczbie słów instrukcji
+# albo w numerze opcodu nie ujawni się dopóki driver nie odmówi utworzenia
+# modułu — a wtedy wiadomo tylko, że coś jest zepsute. Ten weryfikator sprawdza
+# najtańsze i najczęstsze błędy strukturalne: nagłówek (magic, wersja 1.3,
+# schema), id bound, granicę instrukcji i kolejność sekcji. Sprawdza strukturę,
+# NIE semantykę (nie sprawdza typów ani spójności SSA). Zwraca 0 albo kod błędu.
+const SPV_V_OK = 0
+const SPV_V_MAGIC = 1        # magic nie zgadza się z 0x07230203
+const SPV_V_VERSION = 2      # wersja nie jest 1.3
+const SPV_V_TRUNCATED = 3    # instrukcja wychodzi poza koniec modułu
+const SPV_V_WORDCOUNT = 4    # słów jest mniej niż 1 albo więcej niż zostało
+const SPV_V_BOUND = 5        # ID >= id bound (lub 0, bo 0 jest zarezerwowane)
+const SPV_V_ORDER = 6        # OpCapability/OpMemoryModel w złej kolejności
+const SPV_V_EMPTY = 7        # moduł za krótki, żeby mieć nagłówek
+
+fn _spv_rd32(ptr: i64, idx: i64) -> i64 { return __mem_ld32(ptr + idx * 4) & 0xFFFFFFFF }
+fn _spv_wc(w: i64) -> i64 { return (w >> 16) & 0xFFFF }
+fn _spv_opc(w: i64) -> i64 { return w & 0xFFFF }
+
+# Zwraca, ILE SŁÓW na początku instrukcji (po słowie nagłówka) może zawierać
+# identyfikatory, a ile to stałe; -1 = nie sprawdzaj. Tabela obejmuje instrukcje,
+# które ten emitter faktycznie produkuje. Konkretnie: OpConstant (42) ma jako
+# ostatnie słowo wartość stałą, która legalnie bywa >= bound (np. 0x4C534C47 w
+# nazwie rozszerzenia), a OpExecutionMode (16) i OpEntryPoint (15) mają w środku
+# stałe trybu i łańcuch bajtów — sprawdzanie ich całości daje fałszywy alarm.
+fn _spv_id_words(opc: i64) -> i64 {
+    # Wynik (1 słowo ID): typy z pojedynczym wynikiem i etykiety.
+    if opc == 19 { return 1 }   # OpTypeVoid
+    if opc == 20 { return 1 }   # OpTypeBool
+    if opc == 21 { return 1 }   # OpTypeInt: result, potem szerokość i znak
+    if opc == 22 { return 1 }   # OpTypeFloat: result, potem szerokość
+    if opc == 33 { return 1 }   # OpTypeFunction: result, potem typy argumentów
+    if opc == 34 { return 1 }   # OpTypeStruct
+    if opc == 43 { return 1 }   # OpConstantTrue: result
+    if opc == 44 { return 1 }   # OpConstantFalse: result
+    if opc == 71 { return 1 }   # OpDecorate: docelowe ID
+    if opc == 72 { return 1 }   # OpMemberDecorate: docelowe ID
+    if opc == 248 { return 1 }  # OpLabel: result
+    # Typ + wynik (2 słowa ID): wektory, wskaźniki, ładunki, konstrukcje.
+    if opc == 23 { return 2 }   # OpTypeVector: result + typ elementu
+    if opc == 32 { return 2 }   # OpTypePointer: result + typ punktowany
+    if opc == 42 { return 2 }   # OpConstant: type + result (wartość NIE jest ID)
+    if opc == 59 { return 2 }   # OpVariable: type + result
+    if opc == 61 { return 2 }   # OpLoad: type + result
+    if opc == 80 { return 2 }   # OpCompositeConstruct: type + result
+    if opc == 81 { return 2 }   # OpCompositeExtract: type + result (indeksy to stałe)
+    if opc == 127 { return 2 }  # OpFOrdGreaterThan: type + result
+    if opc == 177 { return 2 }  # OpULessThan
+    # Binarne arytmetyczne (3 słowa ID): type + result + dwa operandy.
+    if opc == 12 { return 3 }   # OpExtInst: type + result + import
+    if opc == 40 { return 3 }   # OpFNegate
+    if opc == 65 { return 3 }   # OpAccessChain: type + result + bazowy wskaźnik
+    if opc == 124 { return 3 }  # OpConvertFToU
+    if opc == 128 { return 3 }  # OpIAdd
+    if opc == 129 { return 3 }  # OpFAdd
+    if opc == 130 { return 3 }  # OpISub
+    if opc == 131 { return 3 }  # OpFSub
+    if opc == 132 { return 3 }  # OpIMul
+    if opc == 133 { return 3 }  # OpFMul
+    if opc == 134 { return 3 }  # OpUDiv
+    if opc == 135 { return 3 }  # OpSDiv
+    if opc == 136 { return 3 }  # OpFDiv
+    if opc == 137 { return 3 }  # OpFMod
+    if opc == 54 { return 4 }   # OpFunction: type + result + kontrola + typ funkcji
+    # Bez słów ID: same etykiety, nagłówki albo operandy niebędące ID.
+    if opc == 56 { return 0 }   # OpFunctionEnd
+    if opc == 62 { return 0 }   # OpStore: wskaźnik + wartość, bez result type
+    if opc == 245 { return 0 }  # OpLoopMerge
+    if opc == 247 { return 0 }  # OpSelectionMerge
+    if opc == 249 { return 0 }  # OpBranch
+    if opc == 250 { return 0 }  # OpBranchConditional
+    if opc == 253 { return 0 }  # OpReturn
+    return 0 - 1
+}
+
+fn validate_module(ptr: i64, nwords: i64) -> i64 {
+    if nwords < 5 { return SPV_V_EMPTY }
+
+    if _spv_rd32(ptr, 0) != 0x07230203 { return SPV_V_MAGIC }
+    # Wersja 1.3 jest zapisana jako 0x00010300 (major<<16 | minor<<8).
+    if _spv_rd32(ptr, 1) != 0x00010300 { return SPV_V_VERSION }
+    bound = _spv_rd32(ptr, 3)
+    if bound < 1 { return SPV_V_BOUND }
+
+    seen_mem_model = 0
+    idx = 5
+    loop idx < nwords {
+        w = _spv_rd32(ptr, idx)
+        opc = _spv_opc(w)
+        wc = _spv_wc(w)
+        if wc < 1 { return SPV_V_WORDCOUNT }
+        if idx + wc > nwords { return SPV_V_TRUNCATED }
+
+        # OpMemoryModel = 14. Wszystkie instrukcje przed nim muszą być
+        # OpCapability (17), OpExtension (10), OpExtInstImport (11) albo
+        # OpString (7). To jest wymóg specyfikacji, nie gust.
+        if seen_mem_model == 1 {
+            if opc == 17 or opc == 10 or opc == 11 { return SPV_V_ORDER }
+        }
+        if opc == 14 { seen_mem_model = 1 }
+
+        # Sprawdzenie ID: tylko w tych słowach, które faktycznie są
+        # identyfikatorami (patrz _spv_id_words). ID >= bound to błąd albo
+        # emitter zapomniał zaktualizować bound przy alokacji — oba przypadki
+        # są realne, bo bound jest pisany w _finish() z licznika _id().
+        nid = _spv_id_words(opc)
+        if nid > 0 {
+            k = 1
+            loop k <= nid and k < wc {
+                v = _spv_rd32(ptr, idx + k)
+                if v != 0 and v >= bound { return SPV_V_BOUND }
+                k += 1
+            }
+        }
+        idx += wc
+    }
+    if seen_mem_model == 0 { return SPV_V_ORDER }
+    return SPV_V_OK
+}
+
+# Zwraca nazwę kodu błędu weryfikatora (do diagnostyki w testach).
+fn validate_error_name(code: i64) -> []u8 {
+    if code == SPV_V_OK { return "ok" }
+    if code == SPV_V_MAGIC { return "magic" }
+    if code == SPV_V_VERSION { return "version" }
+    if code == SPV_V_TRUNCATED { return "truncated" }
+    if code == SPV_V_WORDCOUNT { return "wordcount" }
+    if code == SPV_V_BOUND { return "id-bound" }
+    if code == SPV_V_ORDER { return "order" }
+    if code == SPV_V_EMPTY { return "empty" }
+    return "?"
+}

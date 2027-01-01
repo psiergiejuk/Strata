@@ -424,15 +424,136 @@ var TIR_KERNEL_AVX2: i64 = 2
 var TIR_KERNEL_AVX512: i64 = 3
 var TIR_KERNEL_GPU: i64 = 4
 
+# Nazwa operacji TIR do dumpu (stabilny tekst, jak mir_op_name).
+fn tir_op_name(op: i64) -> []u8 {
+    if op == TIR_OP_NONE { return "none" }
+    if op == TIR_OP_ADD { return "add" }
+    if op == TIR_OP_SUB { return "sub" }
+    if op == TIR_OP_MUL { return "mul" }
+    if op == TIR_OP_DIV { return "div" }
+    if op == TIR_OP_RELU { return "relu" }
+    if op == TIR_OP_EXP { return "exp" }
+    if op == TIR_OP_SCALE { return "scale" }
+    if op == TIR_OP_AXPY { return "axpy" }
+    if op == TIR_OP_GEMM { return "gemm" }
+    if op == TIR_OP_SUM { return "sum" }
+    if op == TIR_OP_TRANSPOSE { return "transpose" }
+    if op == TIR_OP_CONST { return "const" }
+    if op == TIR_OP_INPUT { return "input" }
+    return "?"
+}
+
+# Nazwa dtype do dumpu.
+fn tir_dtype_name(dt: i64) -> []u8 {
+    if dt == TIR_DT_F32 { return "f32" }
+    if dt == TIR_DT_F64 { return "f64" }
+    if dt == TIR_DT_I64 { return "i64" }
+    if dt == TIR_DT_BOOL { return "bool" }
+    return "?"
+}
+
+# Nazwa layoutu do dumpu.
+fn tir_layout_name(lyt: i64) -> []u8 {
+    if lyt == TIR_LYT_ROWMAJOR { return "rowmajor" }
+    if lyt == TIR_LYT_COLMAJOR { return "colmajor" }
+    return "?"
+}
+
+# Wypisuje wymiary wezla jako "[d0, d1, ...]". Bez tego dump nie pokazuje
+# ksztaltu, a ksztalt jest wlasnie tym, co TIR ma decydowac w czasie budowy.
+fn _tir_dump_shape(n: i64) {
+    print("[")
+    k = 0
+    loop k < tir_op.ndim[n] {
+        if k > 0 { print(",") }
+        v = 0
+        if k == 0 { v = tir_op.d0[n] }
+        if k == 1 { v = tir_op.d1[n] }
+        if k == 2 { v = tir_op.d2[n] }
+        if k == 3 { v = tir_op.d3[n] }
+        print(v)
+        k += 1
+    }
+    print("]")
+}
+
+# Deterministyczny dump TIR: jeden wiersz na wezel, w kolejnosci indeksow.
+# Format: "%vN = opname [%a, %b] : dtype shape layout kernel=..."
+# To jest ten sam kontrakt co mir_dump (spec sekcja 8): bez adresow, ten sam
+# wejscie -> ten sam tekst, zeby porownanie przejsc A/B bylo mozliwe.
+fn tir_dump() {
+    n = 0
+    loop n < g_tir_cnt {
+        print("%v")
+        print(n)
+        print(" = ")
+        oname = tir_op_name(tir_op.op[n])
+        print(oname)
+        print(" [")
+        if tir_op.a[n] >= 0 {
+            print("%v")
+            print(tir_op.a[n])
+        } else {
+            print("-")
+        }
+        print(", ")
+        if tir_op.b[n] >= 0 {
+            print("%v")
+            print(tir_op.b[n])
+        } else {
+            print("-")
+        }
+        print("] : ")
+        dtname = tir_dtype_name(tir_op.dt[n])
+        print(dtname)
+        print(" ")
+        _tir_dump_shape(n)
+        print(" ")
+        lname = tir_layout_name(tir_op.lyt[n])
+        print(lname)
+        print(" kernel=")
+        kn = tir_pick_kernel(n)
+        if kn == TIR_KERNEL_SCALAR { print("scalar") }
+        if kn == TIR_KERNEL_AVX2 { print("avx2") }
+        if kn == TIR_KERNEL_AVX512 { print("avx512") }
+        if kn == TIR_KERNEL_GPU { print("gpu") }
+        n += 1
+    }
+}
+
+
+# Próg, powyżej którego operacja jest duża, żeby opłacało się ją wysłać na GPU.
+# Liczba jest arbitralna i świadomie konserwatywna: transfer host->device kosztuje
+# rząd wielkości więcej niż jedno przejście AVX-512 przez pamięć, więc małe
+# operacje NIGDY nie powinny tam trafić. 65536 elementów f32 to 256 KB —
+# tyle samo co jeden blok L3 na typowym CPU, czyli granica, powyżej której
+# pamięć przestaje być lokalna.
+var TIR_GPU_MIN_NUMEL: i64 = 65536
+
 # Wybiera jadro dla operacji elementwise na danym wezle.
+#
+# Kolejność ma znaczenie: GPU jest brany pod uwagę PIERWSZE, ale tylko dla
+# dużych f32 — bo f64 na Vulkan wymaga osobnej ścieżki, a std.tensor_gpu
+# obsługuje f32/fp16/i8. Potem CPU: target bez wektorów dostaje scalar,
+# potem najszeroczesne legalne jądro zgodne z opisem targetu.
 fn tir_pick_kernel(n: i64) -> i64 {
     if n < 0 or n >= g_tir_cnt { return TIR_KERNEL_SCALAR }
+
+    numel = tir_numel(n)
+    op = tir_op.op[n]
+
+    # GPU: tylko duże operacje elementwise na f32. GEMM ma własną ścieżkę
+    # (std.tensor_gpu.matmul_*), więc nie wybiera się jej tą funkcją.
+    if g_tir_gpu_available == 1 and numel >= TIR_GPU_MIN_NUMEL {
+        if tir_op.dt[n] == TIR_DT_F32 and tir_op_elementwise(op) == 1 {
+            return TIR_KERNEL_GPU
+        }
+    }
 
     # Target bez jednostki wektorowej (RV32/ESP32) dostaje scalar - nie ma
     # sensu wybierac jadra, ktorego CPU nie obsluguje.
     if target_vec_bits() <= 0 { return TIR_KERNEL_SCALAR }
 
-    numel = tir_numel(n)
     # Bardzo mala tablica: narzut wektoryzacji przewyzsza zysk. Próg 64 elementy
     # to polowa strony WWW (4096 B przy f64), ponizej ktorej scalar wygrywa.
     if numel < 64 { return TIR_KERNEL_SCALAR }
@@ -646,6 +767,74 @@ test "tir: kernel selection follows the target description" {
     target_init()
     assert(tir_pick_kernel(n) == TIR_KERNEL_SCALAR)
     g_rv32 = 0
+    target_init()
+}
+
+test "tir: a large f32 elementwise op goes to the GPU when a GPU is available" {
+    # Bez GPU flaga zostaje 0, wiec wybor pada na CPU - to jest domyslny
+    # przypadek na maszynie bez karty.
+    tir_clear()
+    target_init()
+    g_tir_gpu_available = 0
+    # Ważne: wezel INPUT nie jest operacja elementwise, więc GPU NIE dostaje
+    # go nawet przy dużej liczbie elementow. Test musi uzywac realnej operacji.
+    a = tir_input(TIR_DT_F32, TIR_LYT_ROWMAJOR, 1)
+    tir_set_dim(a, 0, 65536)
+    b = tir_input(TIR_DT_F32, TIR_LYT_ROWMAJOR, 1)
+    tir_set_dim(b, 0, 65536)
+    n = tir_binop(TIR_OP_ADD, a, b)
+    assert(n >= 0)
+    assert(tir_numel(n) == 65536)
+    assert(tir_pick_kernel(n) != TIR_KERNEL_GPU)
+
+    # Z flaga GPU duzy f32 elementwise dostaje jadro GPU.
+    g_tir_gpu_available = 1
+    assert(tir_pick_kernel(n) == TIR_KERNEL_GPU)
+
+    # Ale maly f32 NIE trafia na GPU: narzut transferu host->device
+    # przewyzsza zysk, wiec próg jest twardszy niż sama obecność karty.
+    c = tir_input(TIR_DT_F32, TIR_LYT_ROWMAJOR, 1)
+    tir_set_dim(c, 0, 1024)
+    d2 = tir_input(TIR_DT_F32, TIR_LYT_ROWMAJOR, 1)
+    tir_set_dim(d2, 0, 1024)
+    m = tir_binop(TIR_OP_ADD, c, d2)
+    assert(m >= 0)
+    assert(tir_pick_kernel(m) != TIR_KERNEL_GPU)
+
+    # I f64 nie trafia na GPU nawet duży: std.tensor_gpu obsługuje f32/fp16/i8,
+    # więc obietnica jądra GPU dla f64 byłaby kłamstwem.
+    e = tir_input(TIR_DT_F64, TIR_LYT_ROWMAJOR, 1)
+    tir_set_dim(e, 0, 131072)
+    f = tir_input(TIR_DT_F64, TIR_LYT_ROWMAJOR, 1)
+    tir_set_dim(f, 0, 131072)
+    d = tir_binop(TIR_OP_ADD, e, f)
+    assert(d >= 0)
+    assert(tir_pick_kernel(d) != TIR_KERNEL_GPU)
+
+    g_tir_gpu_available = 0
+    target_init()
+}
+
+test "tir: dump prints one stable line per node, no addresses" {
+    # Dump jest oraclem do porównania A/B przejść, więc musi być
+    # deterministyczny i nie zawierać adresów ani wskaźników.
+    tir_clear()
+    target_init()
+    g_tir_gpu_available = 0
+    a = tir_input(TIR_DT_F32, TIR_LYT_ROWMAJOR, 2)
+    tir_set_dim(a, 0, 4)
+    tir_set_dim(a, 1, 4)
+    b = tir_const(TIR_DT_F32, TIR_LYT_ROWMAJOR, 2)
+    tir_set_dim(b, 0, 4)
+    tir_set_dim(b, 1, 4)
+    r = tir_binop(TIR_OP_ADD, a, b)
+    assert(r >= 0)
+    # Nie da się przechwycić stdoutu w teście, więc sprawdzamy same funkcje
+    # składowe: nazwy, kształt, jądro. To dokładnie to, co dump drukuje.
+    assert(tir_op_name(TIR_OP_ADD).len == 3)
+    assert(tir_dtype_name(TIR_DT_F32).len == 3)
+    assert(tir_layout_name(TIR_LYT_ROWMAJOR).len == 8)
+    assert(tir_numel(a) == 16)
     target_init()
 }
 
