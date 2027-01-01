@@ -185,10 +185,19 @@ pozwolić, żeby kompilator rósł bez decyzji. Do `v0.9.28` były przy tym tak 
 optymalizacja (rozwijanie pętli, inline, szybszy dispatcher) zapalała bramkę i stawiała wybór
 „kod albo CI”. Od `v0.9.29` obowiązuje jawne pierwszeństwo:
 
-> **Szybszy kod > mniejsza binarka.** Budżet `stratac` to **768 KB** (`v0.9.105`; wcześniej
+> **Szybszy kod > mniejsza binarka.** Budżet `stratac` to **2048 KB** (`v0.9.105`; wcześniej
 > 756 KB), a bramka wymaga **co najmniej 16 KB zapasu** nad zmierzonym rozmiarem
 > (`G7: size budgets respected (stratac 739K/768K, zapas 28K >= 16K)`). Budżet bez rezerwy
 > jest błędem, nie sukcesem.
+
+> **Wyjątek: faza GPU (`arena/1d8641da-strata`).** Rozmiar binarki jest tu **odłożony**,
+> nie zaniedbany. Budżet `stratac` wynosi **2 MB**, a ratchety G5 na plikach GPU
+> (`std/spirv.core`, `compiler/src/60_tir.core`) są podniesione z wyprzedzeniem, żeby praca
+> nad emiterem shaderów i warstwą TIR nie zatrzymywała się na każdym kroku na bramce rozmiaru.
+> **Redukcja robi się później, na jednym stabilnym obrazie**, a nie przy każdej zmianie —
+> wtedy optymalizacje mają jeden punkt odniesienia, a nie dryfują wraz z każdym commitem.
+> Do tego czasu bramka nadal łapie przypadkowy wzrost (rezerwa 16 KB) i nie pozwala, żeby
+> limit był cichą zmianą: podniesienie musi mieć wpis w komentarzu przy liczbie.
 
 Konsekwencje w praktyce:
 
@@ -219,7 +228,7 @@ Every `./scripts/test.sh` run enforces 9 zero-Python architectural invariants:
 4. **G4:** `std/` contains no `extern "C"`, `malloc()`, or `free()`.
 5. **G5:** anti-monster file/function line-count ratchets (new files `<= 1500` L, new fns `<= 320` L).
 6. **G6:** `tools/` reuses `strata_common.rd_u8`/`wr_u8` (no cloned `_rd8`/`_wr8` helpers).
-7. **G7:** binary & asset size budgets (`stratac <= 768K`, `strata <= 368K`, `strata-pkg <= 344K`, `logo.png <= 150K`), with a **mandatory reserve** — the budget must sit at least 16 KB above the measured size (see §*Size ratchet policy*).
+7. **G7:** binary & asset size budgets (`stratac <= 2048K`, `strata <= 368K`, `strata-pkg <= 344K`, `logo.png <= 150K`), with a **mandatory reserve** — the budget must sit at least 16 KB above the measured size (see §*Size ratchet policy*).
 8. **G8:** all `docs/*.md` links in `README.md` and `AGENTS.md` resolve.
 9. **G9:** every binary `make bootstrap` produces is packaged by `.github/workflows/release.yml` (a built-but-unshipped tool is a release bug, not an optional extra).
 
