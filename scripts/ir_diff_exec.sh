@@ -150,12 +150,203 @@ fn main() {
 exit(main())
 CORE
 
+run_case "subtraction" <<'CORE'
+fn main() {
+    return 10 - 3
+}
+exit(main())
+CORE
+
+run_case "multiplication" <<'CORE'
+fn main() {
+    return 6 * 7
+}
+exit(main())
+CORE
+
+run_case "division" <<'CORE'
+fn main() {
+    return 100 / 5
+}
+exit(main())
+CORE
+
+run_case "comparison less-than, true branch" <<'CORE'
+fn main() {
+    if 1 < 2 { return 1 }
+    return 0
+}
+exit(main())
+CORE
+
+run_case "comparison less-than, false branch" <<'CORE'
+fn main() {
+    if 2 < 1 { return 1 }
+    return 0
+}
+exit(main())
+CORE
+
+run_case "comparison equality" <<'CORE'
+fn main() {
+    if 5 == 5 { return 1 }
+    return 0
+}
+exit(main())
+CORE
+
+run_case "comparison inequality" <<'CORE'
+fn main() {
+    if 5 != 5 { return 1 }
+    return 0
+}
+exit(main())
+CORE
+
+run_case "loop counts to five" <<'CORE'
+fn main() {
+    s = 0
+    for i in 0..5 { s = s + 1 }
+    return s
+}
+exit(main())
+CORE
+
+# Recursion is the case that proves the backend got the calling convention
+# right: the frame is reused, arguments are read from the right places, and the
+# return value survives the call. fib(10) = 55.
+run_case "recursion, fib(10)" <<'CORE'
+fn fib(n: i64) -> i64 {
+    if n <= 1 { return n }
+    return fib(n - 1) + fib(n - 2)
+}
+exit(fib(10))
+CORE
+
+run_case "three arguments" <<'CORE'
+fn f(a: i64, b: i64, c: i64) -> i64 {
+    return a + b + c
+}
+exit(f(10, 12, 20))
+CORE
+
+run_case "nested calls" <<'CORE'
+fn g(x: i64) -> i64 { return x * 2 }
+fn f(x: i64) -> i64 { return g(x) + 1 }
+exit(f(20))
+CORE
+
 run_case "two functions, one calls the other" <<'CORE'
 fn twice(x: i64) -> i64 {
     return x + x
 }
 fn main() {
     return twice(21)
+}
+exit(main())
+CORE
+
+# The cases below are the ones that break a backend that got the control flow
+# or the frame layout wrong but happens to agree on straight-line code.
+
+run_case "nested loops" <<'CORE'
+fn main() {
+    s = 0
+    for i in 0..3 {
+        for j in 0..3 { s = s + 1 }
+    }
+    return s
+}
+exit(main())
+CORE
+
+run_case "else-if chain" <<'CORE'
+fn main() {
+    if 1 == 1 { return 10 }
+    else if 2 == 2 { return 20 }
+    return 30
+}
+exit(main())
+CORE
+
+run_case "loop containing a conditional" <<'CORE'
+fn main() {
+    s = 0
+    for i in 0..10 {
+        if i % 2 == 0 { s = s + 1 }
+    }
+    return s
+}
+exit(main())
+CORE
+
+run_case "two accumulators in one loop" <<'CORE'
+fn main() {
+    a = 0
+    b = 0
+    for i in 0..5 {
+        a = a + i
+        b = b + i
+    }
+    return a + b
+}
+exit(main())
+CORE
+
+run_case "a call inside a loop" <<'CORE'
+fn double(x: i64) -> i64 { return x * 2 }
+fn main() {
+    s = 0
+    for i in 0..5 { s = s + double(i) }
+    return s
+}
+exit(main())
+CORE
+
+run_case "recursive countdown" <<'CORE'
+fn cd(n: i64) -> i64 {
+    if n == 0 { return 0 }
+    return cd(n - 1) + 1
+}
+exit(cd(20))
+CORE
+
+run_case "recursive summation" <<'CORE'
+fn sum(n: i64) -> i64 {
+    if n == 0 { return 0 }
+    return n + sum(n - 1)
+}
+exit(sum(20))
+CORE
+
+run_case "function with two return paths" <<'CORE'
+fn abs(x: i64) -> i64 {
+    if x < 0 { return 0 - x }
+    return x
+}
+exit(abs(42))
+CORE
+
+run_case "return from inside a conditional" <<'CORE'
+fn main() {
+    if 3 > 2 { return 7 }
+    return 8
+}
+exit(main())
+CORE
+
+run_case "negative result" <<'CORE'
+fn main() {
+    return 3 - 10
+}
+exit(main())
+CORE
+
+run_case "loop increment is a constant" <<'CORE'
+fn main() {
+    s = 0
+    for i in 0..7 { s = s + 2 }
+    return s
 }
 exit(main())
 CORE
