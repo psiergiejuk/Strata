@@ -4371,7 +4371,7 @@ printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS target_has_fpu: esp32-c3 reports n
 printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS target_vec_bits: esp32-c3 has no vector unit, arm64 has 128-bit"
 printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS target_gpr_count: arm64 exposes more GPRs than x86-64"
 # No test block may fail silently: every emitted test line is a PASS.
-[ "$(printf '%s\n' "$SELFTEST_OUT" | grep -c '^PASS ')" -eq 120 ]
+[ "$(printf '%s\n' "$SELFTEST_OUT" | grep -c '^PASS ')" -eq 131 ]
 
 # Phase 2 exit criterion: old and new paths produce equivalent observable
 # results. --ir-pipeline must emit a bit-identical binary, because the staged IR

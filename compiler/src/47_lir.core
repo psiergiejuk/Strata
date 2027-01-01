@@ -89,6 +89,8 @@ fn lir_vreg_from_mir_value(mv: i64) -> i64 {
     return lir_new_vreg(ty, cls)
 }
 
+var g_lir_arg_cnt: i64 = 0
+
 # Obniża pojedyncza operacje MIR do LIR. Zwraca indeks operacji LIR albo -1.
 # Wartosci MIR (mir_op.a/b/dst) sa mapowane na vreg LIR - kazda wartosc MIR dostaje
 # wlasny vreg (mapowanie 1:1, bo w podzbiorze nie ma jeszcze alokacji rejestrów).
@@ -101,6 +103,33 @@ fn lir_lower_op(mi: i64) -> i64 {
         dst = lir_vreg_from_mir_value(mir_op.dst[mi])
         if dst < 0 { return LIR_NONE }
     }
+    # Wywolanie: argumenty sa lancuchem mir_arg (patrz 46_mir.core), wiec
+    # mapujemy je na vregi i spinamy wlasny lancuch lir_arg. Nazwa funkcji
+    # (offset w buforze zrodel) przechodzi bez zmian w b.
+    if mir_op.op[mi] == MIR_CALL {
+        first_arg = LIR_NONE
+        last_arg = LIR_NONE
+        p = mir_op.a[mi]
+        loop p >= 0 {
+            if p >= g_mir_arg_cnt { return LIR_NONE }
+            v = lir_vreg_from_mir_value(mir_arg.val[p])
+            if v < 0 { return LIR_NONE }
+            if g_lir_arg_cnt >= 65536 { return LIR_NONE }
+            q = g_lir_arg_cnt
+            lir_arg.val[q] = v
+            lir_arg.next[q] = LIR_NONE
+            g_lir_arg_cnt = q + 1
+            if first_arg == LIR_NONE {
+                first_arg = q
+            } else {
+                lir_arg.next[last_arg] = q
+            }
+            last_arg = q
+            p = mir_arg.next[p]
+        }
+        return lir_new_op(MIR_CALL, dst, first_arg, mir_op.b[mi], mir_op.block[mi], LIR_F_ABI_CALL, mir_op.src_tok[mi])
+    }
+
     # vreg dla operandów.
     #
     # Terminatory (`MIR_BR`, `MIR_JUMP`) maja w `a`/`b` INDEKSY BLOKOW, nie
@@ -155,6 +184,7 @@ fn lir_lower_op(mi: i64) -> i64 {
 fn lir_lower_all() -> i64 {
     g_lir_vreg_cnt = 0
     g_lir_op_cnt = 0
+    g_lir_arg_cnt = 0
     lowered = 0
     mi = 0
     loop mi < g_mir_op_cnt {

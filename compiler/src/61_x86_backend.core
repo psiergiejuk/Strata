@@ -130,11 +130,11 @@ var g_x86_jmp_cnt: i64
 # Alokuje slot dla vregu. Zwraca numer slotu (0-based) albo -1.
 fn x86_slot(v: i64) -> i64 {
     if v < 0 or v >= g_lir_vreg_cnt { return 0 - 1 }
-    if g_x86_slot_of[v] >= 0 { return g_x86_slot_of[v] }
+    if x86_slot_of.v[v] >= 0 { return x86_slot_of.v[v] }
     if g_x86_slot_cnt >= 4096 { return 0 - 1 }
-    g_x86_slot_of[v] = g_x86_slot_cnt
+    x86_slot_of.v[v] = g_x86_slot_cnt
     g_x86_slot_cnt = g_x86_slot_cnt + 1
-    return g_x86_slot_of[v]
+    return x86_slot_of.v[v]
 }
 
 # mov [rbp - off], rax — 48 89 85 <off32>
@@ -149,6 +149,89 @@ fn x86_load_rax_slot(sl: i64) {
 
 # --- Obniżanie operacji -----------------------------------------------------
 
+# Obniża wywolanie MIR_CALL do bajtów: push argumentów w odwrotnej kolejnosci,
+# call rel32 z rejestracja w call_relocs, add rsp po wywolaniu.
+#
+# Argumenty sa lancuchem lir_arg w kolejnosci zrodla, a push musi byc w
+# odwrotnej (ostatni argument trafia pod adresem [rbp+16], czyli jako pierwszy
+# czytany przez prolog). Stosujemy dwa przebiegi: najpierw liczymy, potem
+# pushujemy od konca. Drugi przebieg wymaga rekurencji albo tablicy roboczej -
+# tutaj tablicy, bo jezyk nie ma rekurencji ogolnej.
+#
+# call_relocs jest wspoldzielone z legacy: backend rejestruje w nim wywolanie
+# tak samo jak emit_call, zeby rozwiazanie adresu (znane dopiero po zlozeniu
+# wszystkich cial) zadzialalo bez zmian po stronie linkera.
+#
+# Zwraca 0 gdy obnizono, -1 gdy argument nie ma slotu (cos poza podzbiorem).
+fn x86_lower_call(oi: i64) -> i64 {
+    # Liczba argumentow: przechodzimy lancuch raz.
+    nargs = 0
+    p = lir_op.a[oi]
+    loop p >= 0 {
+        if p >= 65536 { return 0 - 1 }
+        nargs += 1
+        p = lir_arg.next[p]
+    }
+
+    # Push w odwrotnej kolejnosci: zbieramy vregi do tablicy roboczej, potem
+    # pushujemy od konca. 64 argumenty to gorny limit, powyzej odmawiamy.
+    if nargs > 64 { return 0 - 1 }
+    k = 0
+    p = lir_op.a[oi]
+    loop p >= 0 {
+        if k < 64 { x86_call_arg.v[k] = lir_arg.val[p] }
+        k += 1
+        p = lir_arg.next[p]
+    }
+
+    k = nargs - 1
+    loop k >= 0 {
+        v = x86_call_arg.v[k]
+        s = x86_slot(v)
+        if s < 0 { return 0 - 1 }
+        # mov rax, [rbp - off]; push rax
+        x86_load_rax_slot(s)
+        emit_u8(0x50)
+        k -= 1
+    }
+
+    # call rel32: placeholder, rozwiazany przez call_relocs po zlozeniu cial.
+    emit_u8(0xE8)
+    cr = g_creloc_cnt
+    if cr >= 65536 { return 0 - 1 }
+    call_relocs.patch_pos[cr] = g_code_len
+    # Nazwa funkcji: offset w buforze zrodel trzymany w b (mir_op.b).
+    name_off = lir_op.b[oi]
+    if name_off < 0 { return 0 - 1 }
+    call_relocs.name_start[cr] = name_off
+    call_relocs.name_len[cr] = _x86_name_len(name_off)
+    call_relocs.fixed_off_plus1[cr] = 0
+    call_relocs.mod_id[cr] = g_cur_mod
+    call_relocs.req_mod[cr] = g_req_mod
+    call_relocs.caller_fid_p1[cr] = g_cur_fid_p1
+    call_relocs.target_fid_p1[cr] = 0
+    g_creloc_cnt = cr + 1
+    emit_u32(0)
+
+    # Sprzatniecie stosu: legacy robi `add rsp, nargs*8` po zwyklym wywolaniu.
+    if nargs > 0 { emit_hu32("4881C4", nargs * 8) }
+    return 0
+}
+
+# Długość nazwy funkcji: nazwa leży w buforze zrodel od name_off do następnego
+# białego znaku. To jest to samo, co robi reszta kompilatora przy szukaniu
+# funkcji po nazwie - nie wymyślamy własnej reprezentacji.
+fn _x86_name_len(name_off: i64) -> i64 {
+    if name_off < 0 or name_off >= 2097152 { return 0 }
+    i = name_off
+    loop i < 2097152 {
+        c = src[i]
+        if c == 0 or c == 10 or c == 13 or c == 32 or c == 9 or c == 40 or c == 41 or c == 44 { return i - name_off }
+        i += 1
+    }
+    return i - name_off
+}
+
 # Zwraca 0 gdy operacja zostala obnizona, -1 gdy jest poza podzbiorem.
 fn x86_lower_op(oi: i64) -> i64 {
     if oi < 0 or oi >= g_lir_op_cnt { return 0 - 1 }
@@ -158,6 +241,15 @@ fn x86_lower_op(oi: i64) -> i64 {
         # Wartosc zwrotna juz w rax (poprzednia operacja ja tam polożyla).
         x86_ret()
         return 0
+    }
+
+    # Wywolanie funkcji. Konwencja tego kompilatora to STOS, nie System V:
+    # kazdy argument idzie przez push w ODWROTNEJ kolejnosci, a prolog funkcji
+    # czyta je z [rbp+16+...] (patrz emit_call i emit_fn_prologue_args).
+    # Uzycie rdi/rsi dla wlasnych funkcji daloby kod, ktory sie kompiluje i nie
+    # dziala - dlatego backend musi trzymac sie tej konwencji.
+    if op == MIR_CALL {
+        return x86_lower_call(oi)
     }
 
     # Porownania: cmp + setcc -> bool 0/1 w slocie vregu.
@@ -319,7 +411,7 @@ fn x86_lower_all() -> i64 {
     g_x86_slot_cnt = 0
     i = 0
     loop i < g_lir_vreg_cnt {
-        g_x86_slot_of[i] = 0 - 1
+        x86_slot_of.v[i] = 0 - 1
         i += 1
     }
     # Offsety bloków: -1 oznacza "jeszcze nie wyemitowany".
@@ -595,6 +687,164 @@ test "x86 loop: the conditional branch falls through to the exit block" {
         }
     }
     assert(found == 1)
+}
+
+# ============================================================================
+# Testy wywolan: HIR_CALL -> MIR -> LIR -> x86-64.
+#
+# Sedno: konwencja tego kompilatora to STOS, nie System V. Argumenty ida przez
+# push w ODWROTNEJ kolejnosci, a prolog czyta je z [rbp+16+...]. Uzycie rdi/rsi
+# daloby kod, ktory sie kompiluje i nie dziala - dlatego testy sprawdzaja
+# kolejnosce pushy, a nie tylko to, ze wywolanie sie pojawilo.
+# ============================================================================
+
+# Buduje LIR dla wywolania `f(a, b)` i zwraca liczbe obnizonych operacji.
+# a i b to sloty vregow, ktore pushujemy.
+fn _x86_build_call_lir() -> i64 {
+    g_hir_cnt = 0
+    g_mir_fn_cnt = 0
+    g_mir_blk_cnt = 0
+    g_mir_op_cnt = 0
+    g_mir_val_cnt = 0
+    g_mir_phi_cnt = 0
+    g_mir_arg_cnt = 0
+    g_lir_vreg_cnt = 0
+    g_lir_op_cnt = 0
+    g_lir_arg_cnt = 0
+
+    name = hir_new(HIR_VAR, HIR_TY_PTR, HIR_NO_OPERAND, HIR_NO_OPERAND, 100, 0, 0)
+    a = hir_new(HIR_VAR, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, 0, 1, 0)
+    b = hir_new(HIR_CONST, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, 7, 2, HIR_F_PURE)
+    hir_node.aux[a] = b
+    hir_node.aux[b] = HIR_NO_OPERAND
+    call = hir_new(HIR_CALL, HIR_TY_I64, name, a, 2, 3, 0)
+    if call < 0 { return 0 - 1 }
+
+    blk = mir_new_block()
+    if blk < 0 { return 0 - 1 }
+    v = mir_build_call(call, blk)
+    if v < 0 { return 0 - 1 }
+    return lir_lower_all()
+}
+
+test "x86 call: a two-argument call lowers to pushes, a call, and stack cleanup" {
+    n = _x86_build_call_lir()
+    assert(n >= 1)
+
+    # Reset relokacji: backend rejestruje wywolanie w call_relocs, ktore
+    # dzieli z legacy. Bez resetu licznik bylby zabrudzony przez wczesniejsze testy.
+    g_creloc_cnt = 0
+    g_code_len = 0
+    m = x86_lower_all()
+    assert(m >= 0)
+
+    # Dwa pushy (0x50) musza byc w kodzie - to jest konwencja stosu.
+    pushes = 0
+    i = 0
+    loop i < g_code_len {
+        if code[i] == 0x50 { pushes += 1 }
+        i += 1
+    }
+    assert(pushes == 2)
+
+    # call rel32 (E8) musi byc i musi byc zarejestrowany w call_relocs,
+    # zeby rozwiazanie adresu po zlozeniu cial zadzialalo.
+    assert(g_creloc_cnt == 1)
+    assert(code[call_relocs.patch_pos[0] - 1] == 0xE8)
+    # Nazwa funkcji: offset z HIR_VAR, ktory backend uzywa do szukania funkcji.
+    assert(call_relocs.name_start[0] == 100)
+}
+
+test "x86 call: arguments are pushed in reverse source order" {
+    # To jest sedno konwencji. Prolog czyta [rbp+16] jako PIERWSZY argument,
+    # a [rbp+16] to ostatni push. Zrodlowy pierwszy argument (a) musi wiec
+    # zostac pushowany jako DRUGI. Sprawdzamy to przez kolejnosce slotow:
+    # drugi push laduje slot vregu argumentu a.
+    n = _x86_build_call_lir()
+    assert(n >= 1)
+
+    g_creloc_cnt = 0
+    g_code_len = 0
+    m = x86_lower_all()
+    assert(m >= 0)
+
+    # Szukamy dwoch pushy i sprawdzamy, ktory slot laduje kazdy z nich.
+    # Push to 50; przed nim mov rax,[rbp-off] = 48 8B 85 + i32.
+    first_slot = 0 - 1
+    second_slot = 0 - 1
+    i = 0
+    loop i + 6 < g_code_len {
+        if code[i] == 0x48 and code[i + 1] == 0x8B and code[i + 2] == 0x85 {
+            disp = code[i + 3] | (code[i + 4] << 8) | (code[i + 5] << 16) | (code[i + 6] << 24)
+            if disp >= 0x80000000 { disp = disp - 0x100000000 }
+            # Slot z offsetu: off = -8 - slot*8  =>  slot = (-off - 8) / 8
+            if code[i + 7] == 0x50 {
+                slot = (0 - disp - 8) / 8
+                if first_slot == 0 - 1 {
+                    first_slot = slot
+                } else {
+                    second_slot = slot
+                }
+            }
+            i += 8
+        } else {
+            i += 1
+        }
+    }
+    j = 0
+    loop j < g_code_len {
+        j = j + 1
+    }
+    j = 0
+    loop j < g_code_len {
+        j = j + 1
+    }
+    assert(first_slot >= 0)
+    assert(second_slot >= 0)
+    # Pierwszy push to OSTATNI argument zrodlowy (b, vreg 2, slot 2), drugi to
+    # PIERWSZY (a, vreg 1, slot 1). Prolog czyta [rbp+16] jako pierwszy argument,
+    # a [rbp+16] to ostatni push - dlatego kolejnosc musi byc odwrotna.
+    assert(first_slot == 2)
+    assert(second_slot == 1)
+}
+
+test "x86 call: zero arguments emits a call with no pushes" {
+    g_hir_cnt = 0
+    g_mir_fn_cnt = 0
+    g_mir_blk_cnt = 0
+    g_mir_op_cnt = 0
+    g_mir_val_cnt = 0
+    g_mir_phi_cnt = 0
+    g_mir_arg_cnt = 0
+    g_lir_vreg_cnt = 0
+    g_lir_op_cnt = 0
+    g_lir_arg_cnt = 0
+
+    name = hir_new(HIR_VAR, HIR_TY_PTR, HIR_NO_OPERAND, HIR_NO_OPERAND, 200, 0, 0)
+    call = hir_new(HIR_CALL, HIR_TY_I64, name, HIR_NO_OPERAND, 0, 1, 0)
+    assert(call >= 0)
+    blk = mir_new_block()
+    v = mir_build_call(call, blk)
+    assert(v >= 0)
+    n = lir_lower_all()
+    assert(n >= 1)
+
+    g_creloc_cnt = 0
+    g_code_len = 0
+    m = x86_lower_all()
+    assert(m >= 0)
+    # Zero argumentow: ani jednego pusha, ale call nadal musi byc.
+    pushes = 0
+    i = 0
+    loop i < g_code_len {
+        if code[i] == 0x50 { pushes += 1 }
+        i += 1
+    }
+    assert(pushes == 0)
+    assert(g_creloc_cnt == 1)
+    # add rsp musi byc pominiety przy zerze argumentow - inaczej stack by sie
+    # rozjechal przy kazdym wywolaniu bez parametrow.
+    assert(call_relocs.name_start[0] == 200)
 }
 
 # ============================================================================

@@ -734,6 +734,24 @@ table mir_phi[65536] {
     block: i64
     next: i64
 }
+# Argumenty wywolania: lancuch polaczony z operacja MIR_CALL przez mir_op.a.
+# Operacja ma tylko pola a/b, a wywolanie moze miec dowolna liczbe argumentow -
+# ten sam problem, ktorego PHI rozwiązuje lancuchem mir_phi, wiec argumenty
+# dostaja wlasny lancuch. mir_op.a trzyma pierwszy argument (lub MIR_NONE przy
+# zerze argumentow), kolejne sa w next. Kolejnosc lancucha = kolejnosc w
+# zrodle; backend odwraca ja przy pushowaniu na stos.
+table mir_arg[65536] {
+    val: i64
+    next: i64
+}
+# Argumenty wywolania na poziomie LIR: ten sam ksztalt co mir_arg, ale trzyma
+# vregi zamiast wartosci MIR. Backend czyta vregi, zeby wiedziec, ktore sloty
+# pushowac - i to jest jedyne miejsce, gdzie decyzja o kolejnosci na stosie
+# jest podejmowana, wiec lancuch musi zachowac kolejnosc zrodla.
+table lir_arg[65536] {
+    val: i64
+    next: i64
+}
 # LIR: maszynowo zorientowana, target-niezalezna (IR_Spec §6)
 table lir_vreg[131072] {
     ty: i64
@@ -813,8 +831,13 @@ var g_irp_snap_fn_cnt: i64
 var g_irp_snap_valid: i64
 
 # Mapa vreg -> slot ramki dla backendu x86-64 (61_x86_backend.core).
-# Jak kazda tablica globalna musi byc bufem zadeklarowanym tutaj.
-buf g_x86_slot_of[65536]
+#
+# WAZNE: `buf` to tablica BAJTOW. Wartosc -1 ("jeszcze nie przydzielono")
+# zapisana w bajcie czyta sie jako 255, a 255 >= 0 przechodzi test
+# "czy slot juz jest przydzielony" w x86_slot. Efekt: kazdy vreg dostaje
+# slot 255 zamiast wlasciwego, a kod laduje zawsze z tego samego miejsca.
+# Tabela z polem i64 trzyma -1 jako -1.
+table x86_slot_of[65536] { v: i64 }
 
 # Backend x86-64 (61_x86_backend.core): offsety bloków i robocze tablice do
 # patchowania skoków.
@@ -830,3 +853,6 @@ table x86_br_pos[8192] { v: i64 }
 table x86_br_tgt[8192] { v: i64 }
 table x86_jmp_pos[8192] { v: i64 }
 table x86_jmp_tgt[8192] { v: i64 }
+# Argumenty wywolania w kolejnosci zrodla: robocza tablica do pushowania w
+# odwrotnej kolejnosci (patrz x86_lower_call). 64 argumenty to limit podzbioru.
+table x86_call_arg[64] { v: i64 }

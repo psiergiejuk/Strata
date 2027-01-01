@@ -175,6 +175,15 @@ fn hir_build_primary(tidx: i64) -> i64 {
         return hir_new(HIR_CONST, HIR_TY_SLICE, HIR_NO_OPERAND, HIR_NO_OPERAND, tok.start[tidx], tidx, HIR_F_PURE)
     }
     if k == TOK_IDENT {
+        # Identyfikator bezposrednio przed `(` to wywolanie funkcji, nie zmienna.
+        # Rozpoznajemy to tutaj, zeby wyrazenia typu `f(x) + 1` dzialaly bez
+        # osobnego przemyslenia w hir_build_expr.
+        if tidx + 1 < g_tok_cnt and tok.kind[tidx + 1] == TOK_LPAREN {
+            call = hir_build_call(tidx)
+            if call >= 0 { return call }
+            # Zly podzbior: nie zgadujemy, ze to byla zmienna - lepiej odmówic.
+            return 0 - 1
+        }
         g_hir_end = tidx + 1
         return hir_new(HIR_VAR, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, tok.start[tidx], tidx, 0)
     }
@@ -218,6 +227,87 @@ fn hir_build_expr(tidx: i64) -> i64 {
         return hir_new(HIR_CMP, HIR_TY_BOOL, lhs, rhs, ck, op_t, HIR_F_PURE)
     }
     return lhs
+}
+
+# --- Wywolanie funkcji: `f(a, b, c)` ----------------------------------------
+#
+# HIR_CALL istnial jako rodzaj wezla, ale nikt go nie budowal. Bez niego backend
+# nie ma jak obnizyc zadnego programu, ktory wzywa funkcje - a to jest kazdy
+# program, ktory liczy cos wiecej niz jedna funkcje.
+#
+# Kszalt wezla:
+#   kind = HIR_CALL
+#   a    = wezel nazwy funkcji (HIR_VAR, ktorego aux trzyma offset nazwy w buforze zrodel)
+#   b    = pierwszy argument (albo HIR_NO_OPERAND przy zerze argumentow)
+#   aux  = liczba argumentow
+#   d0   = token, na ktorym zaczyna sie nazwa
+#
+# Argumenty sa polaczone lancuchem `aux` (jak cialo petli), zeby kolejnosc
+# byla zachowana bez osobnej tablicy. Kolejnosc MA znaczenie: na x86-64
+# przekazujemy je na stos w odwrotnej kolejnosci, wiec trzeba je znac w
+# porzadku wywolania.
+#
+# UWAGA o konwencji: ten kompilator NIE uzywa System V dla wlasnych funkcji.
+# Legacy emituje `push` dla kazdego argumentu i prolog czyta je z
+# [rbp+16+...] (patrz emit_call w 30_symbols_expr.core i emit_fn_prologue_args
+# w 10_emit_helpers.core). Backend MUSI to odwzorowac - uzycie rdi/rsi dla
+# wlasnych funkcji daloby kod, ktory sie kompiluje i nie dziala.
+
+# Buduje HIR_CALL zaczynajac sie na tokenie ti (ident => nazwa, potem `(`).
+# Zwraca indeks wezla HIR albo -1 gdy skladnia jest poza podzbiorem.
+fn hir_build_call(ti: i64) -> i64 {
+    if ti >= g_tok_cnt { return 0 - 1 }
+    if tok.kind[ti] != TOK_IDENT { return 0 - 1 }
+    if ti + 1 >= g_tok_cnt { return 0 - 1 }
+    if tok.kind[ti + 1] != TOK_LPAREN { return 0 - 1 }
+
+    # Nazwa funkcji: HIR_VAR, ktorego aux to offset w tok.start[].
+    name = hir_new(HIR_VAR, HIR_TY_PTR, HIR_NO_OPERAND, HIR_NO_OPERAND, tok.start[ti], ti, 0)
+    if name < 0 { return 0 - 1 }
+
+    # Argumenty: lancuch przez aux, licznik w aux wezla wywolania.
+    first_arg = HIR_NO_OPERAND
+    last_arg = HIR_NO_OPERAND
+    nargs = 0
+    cur = ti + 2
+
+    loop cur < g_tok_cnt {
+        if tok.kind[cur] == TOK_RPAREN {
+            cur += 1
+            break
+        }
+        if nargs > 0 {
+            # Po pierwszym argumencie wymagamy przecinka; bez niego skladnia
+            # jest poza podzbiorem i odmawiamy zamiast zgadywac granice.
+            if tok.kind[cur] != TOK_COMMA { return 0 - 1 }
+            cur += 1
+        }
+        arg = hir_build_expr(cur)
+        if arg < 0 { return 0 - 1 }
+        if first_arg == HIR_NO_OPERAND {
+            first_arg = arg
+        } else {
+            hir_node.aux[last_arg] = arg
+        }
+        last_arg = arg
+        nargs += 1
+        cur = g_hir_end
+    }
+
+    if cur > g_tok_cnt { return 0 - 1 }
+    g_hir_end = cur
+
+    # Zamkniecie lancucha: ostatni argument zachowuje wlasny aux (u HIR_VAR to
+    # offset tokenu), wiec trzeba go jawnie ustawic na koniec. Bez tego
+    # przechodzenie lancucha przez backend wyszloby poza liste argumentow.
+    if last_arg != HIR_NO_OPERAND { hir_node.aux[last_arg] = HIR_NO_OPERAND }
+
+    node = hir_new(HIR_CALL, HIR_TY_I64, name, first_arg, nargs, ti, 0)
+    if node < 0 { return 0 - 1 }
+    # Liczba argumentow musi byc dostepna bez liczenia lancucha - trzymamy ja
+    # w aux wezla, zeby backend nie musial przechodzic calej listy.
+    hir_node.aux[node] = nargs
+    return node
 }
 
 # --- Petla: `loop <warunek> { <cialo> }` ------------------------------------
@@ -401,4 +491,106 @@ test "hir_new: refuses to overflow the 32768-node table" {
     g_hir_cnt = 32768
     n = hir_new(HIR_CONST, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, 0, 0, 0)
     assert(n == 0 - 1)
+}
+
+# ============================================================================
+# Testy wywolan HIR_CALL.
+#
+# Sedno: wywolanie musi miec nazwe i argumenty w kolejnosci zrodla. Kolejnosc
+# jest tu istotna, bo backend pushuje je w odwrotnej - gdyby budowniczy HIR
+# je przewrocil, wynik wywolania bylby zly, a kod nadal by sie kompilowal.
+# ============================================================================
+
+# Buduje tokeny `f(a, b)` recznie: ident, lparen, ident, comma, ident, rparen.
+fn _hir_call_tokens() -> i64 {
+    g_tok_cnt = 6
+    tok.kind[0] = TOK_IDENT
+    tok.kind[1] = TOK_LPAREN
+    tok.kind[2] = TOK_IDENT
+    tok.kind[3] = TOK_COMMA
+    tok.kind[4] = TOK_IDENT
+    tok.kind[5] = TOK_RPAREN
+    return 0
+}
+
+test "hir_build_call: f(a, b) builds HIR_CALL with the name and two arguments" {
+    _hir_call_tokens()
+    g_hir_cnt = 0
+    g_hir_end = 0
+
+    n = hir_build_call(0)
+    assert(n >= 0)
+    assert(hir_node.kind[n] == HIR_CALL)
+    # Nazwa funkcji: pierwszy operand.
+    name = hir_node.a[n]
+    assert(name >= 0)
+    assert(hir_node.kind[name] == HIR_VAR)
+    # Dwa argumenty, w kolejnosci zrodla: a potem b.
+    assert(hir_node.aux[n] == 2)
+    first = hir_node.b[n]
+    assert(first >= 0)
+    second = hir_node.aux[first]
+    assert(second >= 0)
+    # Kolejnosc: drugi argument to nastepnik pierwszego w lancuchu.
+    assert(hir_node.aux[second] == HIR_NO_OPERAND)
+    # g_hir_end stoi za zamykajacym nawiasem.
+    assert(g_hir_end == 6)
+    # Nazwa funkcji musi wskazywac na offset w buforze zrodel, ktory backend
+    # uzywa do rejestracji call_relocs. Sprawdzamy, ze to ten sam offset, ktory
+    # dostal token 0 - inaczej relokacja wyszlaby pod zla nazwe.
+    assert(hir_node.aux[name] == tok.start[0])
+}
+
+test "hir_build_call: an identifier followed by ( is a call, not a variable" {
+    # To jest rozpoznanie w hir_build_primary: `f(` to wywolanie, `f` to zmienna.
+    _hir_call_tokens()
+    g_hir_cnt = 0
+    g_hir_end = 0
+
+    n = hir_build_primary(0)
+    assert(n >= 0)
+    assert(hir_node.kind[n] == HIR_CALL)
+}
+
+test "hir_build_call: an identifier without ( stays a variable" {
+    g_tok_cnt = 1
+    tok.kind[0] = TOK_IDENT
+    g_hir_cnt = 0
+    g_hir_end = 0
+
+    n = hir_build_primary(0)
+    assert(n >= 0)
+    assert(hir_node.kind[n] == HIR_VAR)
+}
+
+test "hir_build_call: a missing comma is refused, not guessed" {
+    # `f(a b)` - bez przecinka granica argumentow jest niejednoznaczna.
+    # Budowniczy MUSI odmówic; zgadywanie daloby wywolanie zlych argumentow.
+    g_tok_cnt = 6
+    tok.kind[0] = TOK_IDENT
+    tok.kind[1] = TOK_LPAREN
+    tok.kind[2] = TOK_IDENT
+    tok.kind[3] = TOK_IDENT
+    tok.kind[4] = TOK_IDENT
+    tok.kind[5] = TOK_RPAREN
+    g_hir_cnt = 0
+    g_hir_end = 0
+
+    n = hir_build_call(0)
+    assert(n == 0 - 1)
+}
+
+test "hir_build_call: zero arguments builds HIR_CALL with no arg chain" {
+    g_tok_cnt = 3
+    tok.kind[0] = TOK_IDENT
+    tok.kind[1] = TOK_LPAREN
+    tok.kind[2] = TOK_RPAREN
+    g_hir_cnt = 0
+    g_hir_end = 0
+
+    n = hir_build_call(0)
+    assert(n >= 0)
+    assert(hir_node.aux[n] == 0)
+    assert(hir_node.b[n] == HIR_NO_OPERAND)
+    assert(g_hir_end == 3)
 }

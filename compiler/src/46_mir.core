@@ -245,6 +245,10 @@ fn mir_build_value(hir_n: i64, block: i64) -> i64 {
         return v
     }
 
+    if k == HIR_CALL {
+        return mir_build_call(hir_n, block)
+    }
+
     if k == HIR_CMP {
         a_v = mir_build_value(hir_node.a[hir_n], block)
         if a_v < 0 { return MIR_NONE }
@@ -279,6 +283,62 @@ fn mir_build_fn(hir_n: i64) -> i64 {
     if oi < 0 { return MIR_NONE }
     mir_block_add_op(entry, oi)
     return entry
+}
+
+var g_mir_arg_cnt: i64 = 0
+
+# --- Wywolanie: HIR_CALL -> MIR_CALL -----------------------------------------
+#
+# Buduje operacje MIR_CALL z lancuchem argumentow. mir_op ma tylko pola a/b,
+# wiec argumenty trafiaja do lancucha mir_arg (jak u PHI - patrz 00_state.core).
+# mir_op.a = pierwszy argument albo MIR_NONE przy zerze argumentow.
+#
+# Zwraca wartosc MIR wyniku wywolania (def_op ustawiony na te operacje).
+
+fn mir_build_call(hir_n: i64, block: i64) -> i64 {
+    if hir_n < 0 or hir_n >= g_hir_cnt { return MIR_NONE }
+    if hir_node.kind[hir_n] != HIR_CALL { return MIR_NONE }
+
+    ty = hir_node.ty[hir_n]
+    first_hir = hir_node.b[hir_n]
+    nargs = hir_node.aux[hir_n]
+
+    # Argumenty: budujemy wartosci MIR i spinamy lancuch. Liczymy je po drodze,
+    # zeby wykryc rozbieznosc miedzy deklarowana liczba a rzeczywistym
+    # lancuchem - to byl blad budowniczego HIR, a nie cos do zgadywania.
+    first_arg = MIR_NONE
+    last_arg = MIR_NONE
+    seen = 0
+    cur = first_hir
+    loop cur >= 0 and seen < nargs {
+        v = mir_build_value(cur, block)
+        if v < 0 { return MIR_NONE }
+        if g_mir_arg_cnt >= 65536 { return MIR_NONE }
+        p = g_mir_arg_cnt
+        mir_arg.val[p] = v
+        mir_arg.next[p] = MIR_NONE
+        g_mir_arg_cnt = p + 1
+        if first_arg == MIR_NONE {
+            first_arg = p
+        } else {
+            mir_arg.next[last_arg] = p
+        }
+        last_arg = p
+        seen += 1
+        cur = hir_node.aux[cur]
+    }
+    if seen != nargs { return MIR_NONE }
+
+    # Wynik: wartosc z def_op ustawionym na operacje wywolania.
+    ret = mir_new_value(MIR_NONE, ty, MIR_VK_OP, 0)
+    if ret < 0 { return MIR_NONE }
+    # nazwa funkcji idzie w b (aux wezla HIR trzymal ja w a).
+    name_hir = hir_node.a[hir_n]
+    oi = mir_new_op(MIR_CALL, ty, ret, first_arg, hir_node.aux[name_hir], block, hir_node.src_tok[hir_n])
+    if oi < 0 { return MIR_NONE }
+    mir_value.def_op[ret] = oi
+    mir_block_add_op(block, oi)
+    return ret
 }
 
 # --- Petla: HIR_LOOP -> bloki MIR --------------------------------------------
@@ -514,8 +574,12 @@ test "mir_build_value: f64 binop emits FADD, not ADD (explicit FP variant)" {
 }
 
 test "mir_build_value: unsupported HIR node is refused (-1), not mis-built" {
+    # HIR_INDEX nie jest jeszcze w podzbiorze. Wczesniej ten test uzywal
+    # HIR_CALL jako przykladu nieobslugiwanego wezla - ale wywolania sa juz
+    # obslugiwane, wiec przyklad musial byc wymieniony na cos, co faktycznie
+    # poza podzbiorem zostaje. Sam test nie mial racji, nie kod.
     g_hir_cnt = 0
-    n = hir_new(HIR_CALL, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, 0, 0, 0)
+    n = hir_new(HIR_INDEX, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, 0, 0, 0)
     g_mir_val_cnt = 0
     g_mir_op_cnt = 0
     g_mir_blk_cnt = 1
@@ -679,4 +743,92 @@ test "mir loop: a loop built by the program builder passes the verifier" {
     assert(g_mir_blk_cnt == 4)
     vc = verify_mir()
     assert(vc == 0)
+}
+
+# ============================================================================
+# Testy wywolan HIR_CALL -> MIR_CALL.
+#
+# Sedno: operacja MIR_CALL musi miec lancuch argumentow w kolejnosci zrodla i
+# nazwe funkcji dostepna backendowi. Bez nazwy backend nie ma czego zarejestrowac
+# w call_relocs, a bez lancucha nie ma co pushowac.
+# ============================================================================
+
+test "mir_build_call: f(a, b) becomes MIR_CALL with a two-element arg chain" {
+    g_hir_cnt = 0
+    g_mir_op_cnt = 0
+    g_mir_val_cnt = 0
+    g_mir_arg_cnt = 0
+    g_mir_blk_cnt = 0
+
+    # Nazwa funkcji jako HIR_VAR z offsetem w aux.
+    name = hir_new(HIR_VAR, HIR_TY_PTR, HIR_NO_OPERAND, HIR_NO_OPERAND, 100, 0, 0)
+    a = hir_new(HIR_VAR, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, 0, 1, 0)
+    b = hir_new(HIR_CONST, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, 7, 2, HIR_F_PURE)
+    hir_node.aux[a] = b
+    hir_node.aux[b] = HIR_NO_OPERAND
+    call = hir_new(HIR_CALL, HIR_TY_I64, name, a, 2, 3, 0)
+    assert(call >= 0)
+
+    blk = mir_new_block()
+    assert(blk >= 0)
+    v = mir_build_call(call, blk)
+    assert(v >= 0)
+
+    # Operacja MIR_CALL istnieje i ma wynik.
+    assert(mir_value.def_op[v] >= 0)
+    oi = mir_value.def_op[v]
+    assert(mir_op.op[oi] == MIR_CALL)
+    assert(mir_op.dst[oi] == v)
+    # Nazwa funkcji w b - backend czyta ja do call_relocs.
+    assert(mir_op.b[oi] == 100)
+    # Lancuch argumentow: dwa elementy, w kolejnosci zrodla.
+    first = mir_op.a[oi]
+    assert(first >= 0)
+    second = mir_arg.next[first]
+    assert(second >= 0)
+    assert(mir_arg.next[second] == MIR_NONE)
+}
+
+test "mir_build_call: zero arguments leaves an empty chain, not a bogus operand" {
+    g_hir_cnt = 0
+    g_mir_op_cnt = 0
+    g_mir_val_cnt = 0
+    g_mir_arg_cnt = 0
+    g_mir_blk_cnt = 0
+
+    name = hir_new(HIR_VAR, HIR_TY_PTR, HIR_NO_OPERAND, HIR_NO_OPERAND, 50, 0, 0)
+    call = hir_new(HIR_CALL, HIR_TY_I64, name, HIR_NO_OPERAND, 0, 1, 0)
+    assert(call >= 0)
+
+    blk = mir_new_block()
+    assert(blk >= 0)
+    v = mir_build_call(call, blk)
+    assert(v >= 0)
+    oi = mir_value.def_op[v]
+    assert(mir_op.op[oi] == MIR_CALL)
+    # Pusty lancuch: brak argumentow, nie jakis przypadkowy indeks.
+    assert(mir_op.a[oi] == MIR_NONE)
+    assert(g_mir_arg_cnt == 0)
+}
+
+test "mir_build_call: an arg count that disagrees with the chain is refused" {
+    # Liczba w aux mowi 3, a lancuch ma 2 elementy. To jest blad budowniczego
+    # HIR, nie cos do naprawienia w MIR - odmawiamy zamiast zgadywac, ktory
+    # argument jest ktory.
+    g_hir_cnt = 0
+    g_mir_op_cnt = 0
+    g_mir_val_cnt = 0
+    g_mir_arg_cnt = 0
+    g_mir_blk_cnt = 0
+
+    name = hir_new(HIR_VAR, HIR_TY_PTR, HIR_NO_OPERAND, HIR_NO_OPERAND, 100, 0, 0)
+    a = hir_new(HIR_VAR, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, 0, 1, 0)
+    b = hir_new(HIR_CONST, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, 7, 2, HIR_F_PURE)
+    hir_node.aux[a] = b
+    hir_node.aux[b] = HIR_NO_OPERAND
+    call = hir_new(HIR_CALL, HIR_TY_I64, name, a, 3, 3, 0)
+
+    blk = mir_new_block()
+    v = mir_build_call(call, blk)
+    assert(v == MIR_NONE)
 }
