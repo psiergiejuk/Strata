@@ -544,6 +544,15 @@ fn tir_pick_kernel(n: i64) -> i64 {
 
     # GPU: tylko duże operacje elementwise na f32. GEMM ma własną ścieżkę
     # (std.tensor_gpu.matmul_*), więc nie wybiera się jej tą funkcją.
+    #
+    # `g_tir_gpu_available` MUSI oznaczać "jest GPU i warto z niego korzystać",
+    # a nie tylko "driver istnieje". Mierzony na serwerze: llvmpipe (software
+    # rasterizer, czyli CPU w przebraniu Vulkan) wykonuje ADD f32 n=1M w 34142 us
+    # wobec 9128 us na CPU — 3.7x WOLNIEJ, bo koszt transferu host->device
+    # przewyższa całe obliczenie. Wysyłanie tam operacji elementwise to strata
+    # czasu, nie optymalizacja. Dlatego pipeline ustawia tę flagę tylko dla
+    # realnego urządzenia (patrz: std.tensor_gpu.should_use_gpu_ewise robi
+    # dokładnie to samo, także odrzuca is_software()).
     if g_tir_gpu_available == 1 and numel >= TIR_GPU_MIN_NUMEL {
         if tir_op.dt[n] == TIR_DT_F32 and tir_op_elementwise(op) == 1 {
             return TIR_KERNEL_GPU

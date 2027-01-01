@@ -290,6 +290,14 @@ Zero-libc networking with a **32-slot lock-free `atomic.cas` scratch pool** for 
 - **Unified GPU Execution:** `matmul_prepared_into`, `matmul_prepared_fp16_into` (cached FP16 VRAM + `cuda.matmul_fp16_mma` Tensor Cores with FP32 fallback), `stream_matmul_batches` (3-stage CPU Workers + CUDA Copy Stream + Compute Stream)
 - **Telemetry & Profiler:** `prep_hits`, `prep_misses`, `prep_evictions`, `prep_bytes_saved`, `prep_used_bytes`, `prep_reuses`, `wait_cpu_us`, `wait_gpu_us`, `fp16_vram_hits`, `fp16_vram_misses`, `fp16_bytes_saved`, `stream_batches_total`, `stats_print`
 
+### `std.tensor_gpu` (`1,532` L) — Unified GPU Tensor Backend (CUDA → Vulkan fallback, autotuner, graph compiler)
+- **Selection:** `init()` tries CUDA first, then Vulkan; `backend()` returns `0` (CPU only), `1` (Vulkan) or `2` (CUDA). `available()`, `vendor_id()`, `is_software()`, `print_runtime_info()`.
+- **Nominal handles:** 64 slots × 32 B in `buf _gt_meta[2048]`; `GpuTensor` is a nominal type, so a raw `i64` cannot be passed where a handle is expected.
+- **Ops:** `matmul*_into` (+ ReLU/GELU/add epilogues), `ewise` (`add`/`sub`/`mul`/`div`/`relu`/`scale`/`gelu`), row ops (`add_bias`/`softmax`/`softmax_causal`/`layernorm`/`transpose`), autograd (`relu_backward_into`, `sgd_step`, `mse_grad_into`, `linear_backward_into`).
+- **Graph compiler:** `graph_begin`/`graph_matmul`/`graph_relu`/`graph_gelu`/`graph_add`/`graph_scale`/`graph_add_bias`/`graph_softmax`/`graph_layernorm`/`graph_run`, with DCE, `MATMUL → RELU/GELU` epilogue fusion, liveness-based VRAM recycling, and counters `graph_fused_count`/`graph_dce_count`/`graph_reused_count`.
+- **Residency cache:** `rcache_set_budget`, `rcache_get`, `rcache_pin`/`rcache_unpin`, `rcache_invalidate`, `rcache_matmul_into` — keeps host tensors resident in VRAM across calls.
+- **Cost gate (currently unreached from production):** `should_use_gpu_matmul(m,n,k)` and `should_use_gpu_ewise(n)` decide whether an op belongs on the GPU. Both **reject `is_software()` outright** (llvmpipe), because the measured cost of the host→device transfer exceeds the whole CPU computation there. See [HardwareFirst.md](HardwareFirst.md) §Phase 5 for the measured table and why `tir_pick_kernel` must use the same rule.
+
 ### `std.cuda` (`1,548` L) — Opt-In NVIDIA CUDA Driver API Runtime (`--cuda`, PTX 7.0 / `sm_75` JIT)
 - Direct in-process `libcuda.so.1` via `__dl_open`/`__dl_sym`/`__ccall_arr` (zero `nvcc`, zero CUDA Toolkit, zero `cuda.h` — runs out-of-the-box on Kaggle/Colab Tesla T4, P100, V100, L4, A100, H100).
 - Embedded PTX 6.5 compute kernels (`ewise_f32` 0..6, 16x16 tiled `matmul_f32` + ReLU/GELU epilogue, 64-thread WG-coalesced `rowop_f32` for `add_bias`/`softmax`/`softmax_causal`/`layernorm`/`transpose`/`relu_backward`/`sgd_step`), VRAM memory pool + pressure limits, and async `CUstream`/`CUevent` synchronization. Auto-detected first by `std.tensor_gpu.init()`.

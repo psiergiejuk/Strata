@@ -986,13 +986,34 @@ like a passing test.
 
 **Open gap, stated plainly: `60_tir.core` is dead code.** Items 1-3 and 6 are
 implemented as functions with their own test blocks, but nothing outside
-`60_tir.core` calls them. There is no `tir_dump` (the spec requires one, and
-`mir_dump` exists as the model), the tensor-verifier error codes exist as
-constants inside `60_tir.core` but are never emitted through `diag_err`, and
-`docs/ERRORS.md` lists no row for them.
+`60_tir.core` calls them. `tir_dump` now exists (the spec requires it, `mir_dump`
+is the model), but the tensor-verifier error codes exist as constants inside
+`60_tir.core` and are never emitted through `diag_err`, and `docs/ERRORS.md`
+lists no row for them.
 This is the same shape as the scheduler bug fixed below: code that runs, has
 tests, and is never reached from the pipeline. It is recorded here rather than
 left implied by the word "implemented".
+
+**Measured, not assumed: `should_use_gpu_*` in `std.tensor_gpu` is also unreached.**
+`should_use_gpu_matmul(m,n,k)` and `should_use_gpu_ewise(n)` exist, are tested,
+and are called by nobody. That matters because they already encode the one fact
+this repository's benchmarks prove: on a software rasterizer (llvmpipe) the GPU
+path is *slower*, so the decision cannot be "is a device present". Measured on
+the server that ran `vulkan_bench`:
+
+| op | CPU (2 threads) | GPU (llvmpipe) | ratio |
+|---|---|---|---|
+| GEMM 128³ ×20 | 459 µs | 20 412 µs | 44× slower |
+| GEMM 1024³ ×2 | 19 609 µs | 670 624 µs | 34× slower |
+| ADD f32 n=1M ×10 | 9 128 µs | 34 142 µs | 3.7× slower |
+| GELU f32 n=1M ×10 | 9 872 µs | 28 866 µs | 2.9× slower |
+
+Both `should_use_gpu_*` reject `is_software()` outright for this reason, and
+`tir_pick_kernel` now documents the same rule: `g_tir_gpu_available` must mean
+"a real device that is actually faster", never "a Vulkan driver is installed".
+The flag is still set by nothing in production, which is the honest state — the
+pipeline does not consult TIR yet, so claiming GPU dispatch would repeat the
+mistake this migration already made once.
 
 **Fixed in Phase 4/5: `target_init()` was only ever called from test blocks.**
 Those are emitted solely with `--test`, so in production `target_desc` stayed
