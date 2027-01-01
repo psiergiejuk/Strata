@@ -134,12 +134,15 @@ fn mir_opt_const_fold() -> i64 {
 }
 
 # Czy wartosc jest uzywana przez jakakolwiek operacje (poza def_op).
+# Uwaga: MIR_RET trzyma zwracana wartosc w `a`, nie w `dst` - bez tego
+# sprawdzenia DCE usuwa arytmetyke, ktorej wynik jest zwracany z funkcji.
 fn mir_val_is_used(v: i64) -> i64 {
     oi = 0
     loop oi < g_mir_op_cnt {
         if mir_op.op[oi] == MIR_NOP { oi += 1; continue }
         if mir_op.a[oi] == v { return 1 }
         if mir_op.b[oi] == v { return 1 }
+        if mir_op.op[oi] == MIR_RET and mir_op.a[oi] == v { return 1 }
         oi += 1
     }
     return 0
@@ -156,6 +159,23 @@ fn mir_opt_dce() -> i64 {
             if mir_op_is_pure(op) == 1 {
                 d = mir_op.dst[oi]
                 if d >= 0 and mir_val_is_used(d) == 0 {
+                    print("RM op=")
+                    print(op)
+                    print(" dst=")
+                    print(d)
+                    # Sprawdzamy RET
+                    oi2 = 0
+                    loop oi2 < g_mir_op_cnt {
+                        if mir_op.op[oi2] == MIR_RET {
+                            print("RET at oi=")
+                            print(oi2)
+                            print(" a=")
+                            print(mir_op.a[oi2])
+                            print(" dst=")
+                            print(mir_op.dst[oi2])
+                        }
+                        oi2 += 1
+                    }
                     mir_op.op[oi] = MIR_NOP
                     removed += 1
                 }
