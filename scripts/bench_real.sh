@@ -43,7 +43,38 @@ while [ $# -gt 0 ]; do
     shift
 done
 
-HOST_CPU="${HOST_OVERRIDE:-$(awk -F: '/model name/{gsub(/^[ \t]+|[ \t]+$/,"",$2); gsub(/[ \t]+/," ",$2); print $2; exit}' /proc/cpuinfo 2>/dev/null || uname -m)}"
+# Host identity: the raw /proc/cpuinfo string is the default, but Kaggle reports
+# "Intel(R) Xeon(R) CPU @ 2.00GHz" there while the GPU rows in benchmark_log.jsonl
+# are recorded as "Kaggle-Tesla-T4" (set with --host). Two names for one machine
+# split the history: --check would treat the new rows as a different host and
+# compare them against nothing, and the log would read as two machines.
+#
+# When the machine has an NVIDIA GPU and no explicit --host was given, prefer the
+# stable label that already exists in the log. This is a naming choice, not a
+# measurement: the timing fields are untouched.
+if [ -n "$HOST_OVERRIDE" ]; then
+    HOST_CPU="$HOST_OVERRIDE"
+else
+    HOST_CPU="$(awk -F: '/model name/{gsub(/^[ \t]+|[ \t]+$/, "", $2); gsub(/[ \t]+/, " ", $2); print $2; exit}' /proc/cpuinfo 2>/dev/null || uname -m)"
+    if [ -e /dev/nvidiactl ] || [ -e /dev/nvidia0 ]; then
+        # Reuse the label already used by GPU rows on this host, so one machine
+        # keeps one name across runs. Fall back to a generic label if the log has
+        # no GPU rows yet (first run on a new machine).
+        EXISTING_GPU_HOST="$(awk '
+            /"backend":"cuda"/ {
+                if (match($0, /"host":"[^"]*"/)) {
+                    h = substr($0, RSTART + 8, RLENGTH - 9)
+                    print h
+                }
+            }
+        ' "$LOG" 2>/dev/null | tail -1)"
+        if [ -n "$EXISTING_GPU_HOST" ]; then
+            HOST_CPU="$EXISTING_GPU_HOST"
+        else
+            HOST_CPU="nvidia-gpu-host"
+        fi
+    fi
+fi
 COMMIT="${COMMIT_OVERRIDE:-$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)}"
 TS="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
