@@ -82,8 +82,8 @@ def check_runtime(info, allow_software):
     backend = (info["backend"] or "").upper()
     execution = (info["execution"] or "").upper()
     dtype = (info["device_type"] or "").upper()
-    if not backend.startswith("CUDA"):
-        notes.append(f"backend to „{info['backend'] or '?'}”, nie CUDA")
+    if not (backend.startswith("CUDA") or "DISCRETE_GPU" in backend or "VULKAN" in backend):
+        notes.append(f"backend to „{info['backend'] or '?'}”, nie CUDA/DISCRETE_GPU/Vulkan")
         ok = False
     if execution != "HARDWARE":
         notes.append(f"tryb wykonania to „{info['execution'] or '?'}”, nie HARDWARE")
@@ -178,7 +178,21 @@ def run_strata(allow_software=False):
     if p.returncode != 0:
         print(p.stderr, file=sys.stderr)
         return {}
-    if not check_runtime(parse_runtime(p.stdout), allow_software):
+    runtime_info = parse_runtime(p.stdout)
+    if not check_runtime(runtime_info, allow_software):
+        # The rejection was printed to stderr, but this function captures stderr
+        # into `p.stderr` and never prints it - so a rejected run produced an
+        # empty result set and a table full of "BRAK WYNIKU", with the reason
+        # for the rejection nowhere in the output. Print it here, where the
+        # reader is looking.
+        msg = (f"[STRATA] RUN ODRZUCONY — tabela będzie pusta dla STRATY: "
+               f"backend={runtime_info.get('backend')!r} "
+               f"execution={runtime_info.get('execution')!r} "
+               f"device_type={runtime_info.get('device_type')!r} "
+               f"device={runtime_info.get('device')!r} "
+               f"(pass --allow-software to include it anyway)")
+        print(msg, file=sys.stderr)
+        print(msg)
         return {}
     results = {}
     for line in p.stdout.splitlines():
