@@ -434,6 +434,64 @@ var TIR_KERNEL_AVX2: i64 = 2
 var TIR_KERNEL_AVX512: i64 = 3
 var TIR_KERNEL_GPU: i64 = 4
 
+# --- Hierarchia wykonania GPU (Faza 5, item 4) ------------------------------
+#
+# Pytanie, ktore ta funkcja odpowiada: "jaki poziom rownoleglosci ten wezel
+# realnie potrzebuje". To NIE jest to samo co "czy mam GPU" - i to rozroznienie
+# jest calym sensem itemu 4.
+#
+# Hierarchia jest zamowiona (53_target.core: GPU_LEVEL_*):
+#   0 = brak GPU  -> sciezka CPU (scalar/avx2/avx512)
+#   1 = kernel    -> jeden kernel na caly tensor
+#   2 = block     -> + podzial na workgroups (grid)
+#   3 = warp      -> + watki w bloku (SIMT)
+#
+# Dlaczego poziom zalezy od rozmiaru, a nie tylko od obecnosci GPU:
+#   - wezel na 100 elementach nie potrzebuje poziomu 3, nawet jesli jest.
+#     Koszt rozjazdu gridu (tworzenie workgroupow, synchronizacja) jest
+#     staly i przewyzsza obliczenie 100 elementow. Wysylka na poziom 3 bylaby
+#     WOLNIEJSZA niz scalar na CPU - dokladnie to, co mierzy
+#     std.tensor_gpu.should_use_gpu_ewise (odrzuca is_software() i ma próg).
+#   - mierzony na serwerze: llvmpipe robi ADD f32 n=1M w 34142 us wobec
+#     9128 us na CPU, czyli 3.7x wolniej. "Jest Vulkan" nie znaczy "wart".
+#
+# Progi sa swiadomie proste i ostrozone: poziom 2 potrzebuje wystarczajaco duzo
+# pracy, zeby podzial na bloki zyskal; poziom 3 potrzebuje jeszcze wiecej,
+# zeby opłacil sie SIMT wewnatrz bloku. Liczby nie sa uniwersalne - sa
+# zachowawcze, bo blad w te strone (za malo rownoleglosci) jest tanszy niz
+# za duzo (koszt rozjazdu).
+#
+# Zwraca GPU_LEVEL_* dla wezla, albo 0 gdy GPU sie nie oplaca.
+
+var TIR_GPU_BLOCK_MIN: i64 = 65536
+var TIR_GPU_WARP_MIN: i64 = 1048576
+
+fn tir_gpu_level(n: i64) -> i64 {
+    if n < 0 or n >= g_tir_cnt { return GPU_LEVEL_NONE }
+    # Opis celu nie zna GPU, dopoki runtime go nie potwierdzi. Bez tego
+    # ustawienia funkcja musi odpowiedziec "brak", a nie zgadywac.
+    levels = target_gpu_levels()
+    if levels <= GPU_LEVEL_NONE { return GPU_LEVEL_NONE }
+    numel = tir_numel(n)
+    if numel < target_gpu_min_elems() { return GPU_LEVEL_NONE }
+    if numel < TIR_GPU_BLOCK_MIN { return GPU_LEVEL_KERNEL }
+    if levels >= GPU_LEVEL_WARP and numel >= TIR_GPU_WARP_MIN {
+        return GPU_LEVEL_WARP
+    }
+    if levels >= GPU_LEVEL_BLOCK { return GPU_LEVEL_BLOCK }
+    return GPU_LEVEL_KERNEL
+}
+
+# Nazwa poziomu do dumpu. To jest to, co `kernel=gpu` nie mowi: nie kazde
+# wyslanie na GPU jest tym samym wyslaniem.
+fn tir_gpu_level_name(lv: i64) -> []u8 {
+    if lv == 0 { return "none" }
+    if lv == 1 { return "kernel" }
+    if lv == 2 { return "block" }
+    if lv == 3 { return "warp" }
+    return "?"
+}
+
 # --- Obniżanie jądra (Faza 5, item 5: target-specific kernel lowering) ------
 #
 # `tir_pick_kernel` mówi, JAKIE jądro wybrać. Ta funkcja mówi, CO dokładnie
@@ -624,6 +682,12 @@ fn tir_dump() {
         print(" fn=")
         fname = tir_kernel_name(n)
         print(fname)
+        # Poziom hierarchii GPU. `kernel=gpu` mowi tylko "na GPU", a nie
+        # "jaka rownoleglosc" - a to jest wlasnie roznica miedzy jednym
+        # kernelem a gridem workgroupow z SIMT w srodku.
+        print(" gpu=")
+        lvname = tir_gpu_level_name(tir_gpu_level(n))
+        print(lvname)
         n += 1
     }
 }
@@ -664,6 +728,15 @@ fn tir_pick_kernel(n: i64) -> i64 {
         if tir_op.dt[n] == TIR_DT_F32 and tir_op_elementwise(op) == 1 {
             return TIR_KERNEL_GPU
         }
+    }
+
+    # Hierarchia wykonania GPU (Faza 5, item 4). Sprawdzana PO powyzszej
+    # sciezce, zeby nie dublowac decyzji: `tir_pick_kernel` odpowiada "czy GPU",
+    # a `tir_gpu_level` odpowiada "jaki poziom rownoleglosci". Obie funkcje
+    # musza sie zgadzac, inaczej dump pokazuje jadro, ktorego hierarchia nie
+    # wybiera - to bylby ten sam blad co "9 wezlow, wszystkie input".
+    if tir_gpu_level(n) > GPU_LEVEL_NONE {
+        return TIR_KERNEL_GPU
     }
 
     # Target bez jednostki wektorowej (RV32/ESP32) dostaje scalar - nie ma
@@ -1122,6 +1195,86 @@ test "tir: verifier rejects an operand used before it is defined" {
 # Kluczowe: f64 i f32 maja ROZNE fronty jadrowe w std/tensor_core.core
 # (`_ewise` vs `_ewise_f32`), a i64/bool nie maja zadnego. Test musi to
 # rozroznic, bo zgadywanie frontu daloby wywolanie nieistniejacego jadra.
+# Hierarchia wykonania GPU (item 4): poziom rownoleglosci zalezy od ROZMIARU
+# wezla, a nie tylko od obecnosci GPU. To jest caly sens itemu 4 - "jest GPU"
+# nie znaczy "wysylaj na GPU z pelna rownolegloscia".
+#
+# Bez ustawionej hierarchii (target_set_gpu_hierarchy nigdy nie wolane)
+# funkcja MUSI odpowiedziec "brak". To jest domyslny stan produkcyjny: opis
+# celu nie zna GPU, dopoki runtime go nie potwierdzi.
+test "tir gpu: without a confirmed device the level is none" {
+    tir_clear()
+    target_init()
+    # target_init zeruje hierarchie - symulujemy maszyne bez GPU.
+    a = tir_input(TIR_DT_F32, TIR_LYT_ROWMAJOR, 2)
+    tir_set_dim(a, 0, 1024)
+    tir_set_dim(a, 1, 1024)
+    b = tir_input(TIR_DT_F32, TIR_LYT_ROWMAJOR, 2)
+    tir_set_dim(b, 0, 1024)
+    tir_set_dim(b, 1, 1024)
+    r = tir_binop(TIR_OP_ADD, a, b)
+    assert(r >= 0)
+    # Nawet duzy wezel nie dostaje poziomu, jesli opis celu nie zna GPU.
+    assert(target_gpu_levels() == 0)
+    assert(tir_gpu_level(r) == GPU_LEVEL_NONE)
+    assert(tir_gpu_level_name(tir_gpu_level(r)) == "none")
+}
+
+test "tir gpu: a small node gets the kernel level, not warp" {
+    tir_clear()
+    target_init()
+    # Potwierdzamy pelna hierarchie (3 poziomy) i próg 1024 elementy.
+    assert(target_set_gpu_hierarchy(3, 1024) == 0)
+    a = tir_input(TIR_DT_F32, TIR_LYT_ROWMAJOR, 2)
+    tir_set_dim(a, 0, 32)
+    tir_set_dim(a, 1, 32)
+    b = tir_input(TIR_DT_F32, TIR_LYT_ROWMAJOR, 2)
+    tir_set_dim(b, 0, 32)
+    tir_set_dim(b, 1, 32)
+    r = tir_binop(TIR_OP_ADD, a, b)
+    assert(r >= 0)
+    assert(tir_numel(r) == 1024)
+    # 1024 elementy: wystarczy jeden kernel, grid bylby drozszy niz samo
+    # obliczenie. To jest ta sama logika co should_use_gpu_ewise.
+    assert(tir_gpu_level(r) == GPU_LEVEL_KERNEL)
+}
+
+test "tir gpu: a large node reaches the warp level" {
+    tir_clear()
+    target_init()
+    assert(target_set_gpu_hierarchy(3, 1024) == 0)
+    a = tir_input(TIR_DT_F32, TIR_LYT_ROWMAJOR, 2)
+    tir_set_dim(a, 0, 2048)
+    tir_set_dim(a, 1, 1024)
+    b = tir_input(TIR_DT_F32, TIR_LYT_ROWMAJOR, 2)
+    tir_set_dim(b, 0, 2048)
+    tir_set_dim(b, 1, 1024)
+    r = tir_binop(TIR_OP_ADD, a, b)
+    assert(r >= 0)
+    # 2M elementy: pelna hierarchia, bo SIMT w bloku ma co robic.
+    assert(tir_gpu_level(r) == GPU_LEVEL_WARP)
+}
+
+test "tir gpu: a device that only does kernels never gets blocks" {
+    tir_clear()
+    target_init()
+    # Poziom 1 (jeden kernel na tensor) - tak wyglda urzadzenie bez gridu.
+    assert(target_set_gpu_hierarchy(1, 1024) == 0)
+    a = tir_input(TIR_DT_F32, TIR_LYT_ROWMAJOR, 2)
+    tir_set_dim(a, 0, 4096)
+    tir_set_dim(a, 1, 4096)
+    b = tir_input(TIR_DT_F32, TIR_LYT_ROWMAJOR, 2)
+    tir_set_dim(b, 0, 4096)
+    tir_set_dim(b, 1, 4096)
+    r = tir_binop(TIR_OP_ADD, a, b)
+    assert(r >= 0)
+    # 16M elementy, ale urzadzenie ma tylko poziom 1. Zgadywanie poziomu 3
+    # daloby wysylke na hierarchie, ktorej urzadzenie nie obsluguje.
+    assert(tir_gpu_level(r) == GPU_LEVEL_KERNEL)
+    # Sprzatamy: przywracamy brak GPU, zeby nie zanieczyscic innych testow.
+    assert(target_set_gpu_hierarchy(0, 0) == 0)
+}
+
 test "tir lowering: an f32 add maps to the f32 elementwise front" {
     tir_clear()
     target_init()

@@ -989,10 +989,24 @@ onto the f32 front.
 
 What remains open in item 5 is lowering a whole graph into one emitted kernel:
 that needs a code emitter per target family, and there is no test for it that
-does not require the real device. Item 4 (GPU execution hierarchy) is still
-open. `std.tensor_gpu` already bridges to Vulkan and CUDA, so the hierarchy has
-somewhere to sit, but verifying it needs a GPU in CI and this repository has no
-GPU runner. Item 7 needs PyTorch and vendor libraries that are not in this tree.
+does not require the real device. Item 4 (GPU execution hierarchy) is **partly** closed. `target_desc` carries
+`gpu_levels` (how deep the hierarchy goes: 0 = none, 1 = one kernel per tensor,
+2 = + workgroups, 3 = + warps) and `gpu_min_elems`, and `tir_gpu_level` picks a
+level per node. The level depends on the node's size, not on the device's
+presence — a 1024-element node gets `kernel`, not `warp`, because grid dispatch
+costs more than the computation itself. That is the same reasoning
+`std.tensor_gpu.should_use_gpu_ewise` already encodes: on llvmpipe an ADD f32
+n=1M takes 34142 µs against 9128 µs on CPU, 3.7× slower, so "a Vulkan driver is
+installed" must never mean "worth dispatching".
+
+`target_init` leaves the hierarchy at zero, and `target_set_gpu_hierarchy` is
+called only after the runtime confirms a device. Hard-coding a level for x86-64
+would be a lie: the same binary runs on a machine with no GPU.
+
+What stays open in item 4 is the dispatch itself — turning the chosen level into
+an actual grid launch. `std.tensor_gpu` already bridges to Vulkan and CUDA, so
+the hierarchy has somewhere to sit, but verifying it needs a GPU in CI and this
+repository has no GPU runner. Item 7 needs PyTorch and vendor libraries that are not in this tree.
 Claiming any of the three without execution would repeat the mistake this
 migration already made once, when a verifier that accepted empty tables looked
 like a passing test.

@@ -29,6 +29,15 @@ var TGT_COUNT: i64 = 5
 # t_has_fpu: czy cel ma sprzetowa arytmetyke zmiennoprzecinkowa
 # t_cost_add/mul/div/call: koszt operacji w cyklach (do szacowania presji i harmonogramu)
 # t_cost_vec: koszt operacji wektorowej (0 = niedostepna)
+# t_gpu_levels: ile poziomow hierarchii wykonania GPU cel obsluguje (0 = brak GPU).
+#   To NIE jest "czy jest GPU" - to "jak gleboko siega hierarchia". Patrz
+#   GPU_LEVEL_* ponizej: poziom 1 to jeden kernel na caly tensor, poziom 2 to
+#   podzial na bloki (grid), poziom 3 to blok + watki w bloku (warp/wavefront).
+#   Rozne urzadzenia maja rozna glebokosc, i zgadywanie jej z samej obecnosci
+#   GPU byloby bledem: CPU z Vulkan (llvmpipe) ma poziom 1, T4 ma poziom 3.
+# t_gpu_min_elems: minimalna liczba elementow, powyzej ktorej GPU w ogole
+#   zaczyna miec sens. To jest ten sam próg co std.tensor_gpu.should_use_gpu_ewise,
+#   tylko po stronie opisu celu - decyzja o wysylce nie moze byc "jest urzadzenie".
 table target_desc[8] {
     name: i64
     gpr: i64
@@ -42,7 +51,24 @@ table target_desc[8] {
     cost_div: i64
     cost_call: i64
     cost_vec: i64
+    gpu_levels: i64
+    gpu_min_elems: i64
 }
+
+# --- Poziomy hierarchii wykonania GPU (Faza 5, item 4) ----------------------
+# Hierarchia jest ZAMÓWIONA: kazdy poziom zawiera poprzedni. Wybor poziomu dla
+# wezla TIR to pytanie "ile rownoleglosci ten wezel realnie potrzebuje", a nie
+# "czy mam GPU". Wezel na 100 elementach nie potrzebuje poziomu 3, nawet jesli
+# jezeli jest - koszt rozjazdu gridu przewyzszy obliczenie.
+#
+# 0 = brak GPU (sciezka CPU: scalar -> avx2 -> avx512)
+# 1 = jeden kernel na caly tensor (najprostsze urzadzenie, tez llvmpipe)
+# 2 = + podzial na bloki (grid): osobne workgroups na kawalki tensora
+# 3 = + watki w bloku (warp/wavefront): wewnatrz bloku rownoleglosc SIMT
+const GPU_LEVEL_NONE = 0
+const GPU_LEVEL_KERNEL = 1
+const GPU_LEVEL_BLOCK = 2
+const GPU_LEVEL_WARP = 3
 
 # --- Inicjalizacja opisów celów ---
 # Liczby odzwierciedlaja faktyczna architekture (patrz komentarz w naglowku):
@@ -120,6 +146,42 @@ fn target_init() {
     target_desc.cost_div[5] = 40
     target_desc.cost_call[5] = 4
     target_desc.cost_vec[5] = 0
+
+    # Hierarchia GPU. Opis celu opisuje CPU, a GPU to osobne urzadzenie
+    # podpiete w runtime - dlatego domyslnie 0 poziomow i próg 0 (nieaktywny).
+    # Ustawia je `target_set_gpu_hierarchy()` po tym, jak std.tensor_gpu
+    # sprawdzi, jakie urzadzenie naprawde jest. Zaszywanie "1" dla x86-64
+    # byloby klamstwem: ta sama binarka chodzi na maszynie bez GPU.
+    t = 1
+    loop t <= TGT_COUNT {
+        target_desc.gpu_levels[t] = 0
+        target_desc.gpu_min_elems[t] = 0
+        t = t + 1
+    }
+}
+
+# Ustawia hierarchie GPU dla aktywnego celu. Wywolywane z pipeline po tym, jak
+# runtime potwierdzi obecność urzadzenia - nie z target_init(), bo opis celu
+# nie wie, co jest podpiete.
+#
+# levels: 0..3 (GPU_LEVEL_*), min_elems: próg elementów.
+# Przyjmuje 0 jako "brak GPU" jawnie, bo wywolanie z 0 musi tez dzialac
+# (np. po tym, jak urzadzenie odpadnie).
+fn target_set_gpu_hierarchy(levels: i64, min_elems: i64) -> i64 {
+    t = target_active()
+    if levels < 0 or levels > 3 { return 0 - 1 }
+    if min_elems < 0 { return 0 - 1 }
+    target_desc.gpu_levels[t] = levels
+    target_desc.gpu_min_elems[t] = min_elems
+    return 0
+}
+
+fn target_gpu_levels() -> i64 {
+    return target_desc.gpu_levels[target_active()]
+}
+
+fn target_gpu_min_elems() -> i64 {
+    return target_desc.gpu_min_elems[target_active()]
 }
 
 # Zwraca aktywny cel (domyslnie x86-64 Linux). Czyta flagi ustawiane przez parser CLI.

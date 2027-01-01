@@ -216,7 +216,11 @@ function file_limit(p) {
     # w dumpie jest etykietą, a nie decyzją. Plik ma 1227 linii; limit
     # podniesiony z zapasem, bo kolejne etapy Fazy 5 (hierarchia wykonania GPU,
     # obniżenie całego grafu do jednego emitowanego jądra) dochodzą tutaj.
-    if (p == "compiler/src/60_tir.core") return 1300
+    # 1450 (było 1300): warstwa TIR dostała hierarchię wykonania GPU (Faza 5,
+    # item 4) — `tir_gpu_level`, `tir_gpu_level_name` i pola `gpu_levels` /
+    # `gpu_min_elems` w opisie celu. Plik ma 1380 linii; limit podniesiony
+    # z zapasem, bo to jest ostatni otwarty element Fazy 5 w tym pliku.
+    if (p == "compiler/src/60_tir.core") return 1450
     # 1620 (było 1550, czyli limit domyślny): `std/tensor_gpu.core` dostał
     # `try_gpu_ewise_into` — parę do `try_gpu_matmul_into`. Do tej pory
     # `should_use_gpu_ewise` było napisane, przetestowane i nie wołane przez
