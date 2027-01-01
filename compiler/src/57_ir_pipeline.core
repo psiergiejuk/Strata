@@ -535,6 +535,66 @@ fn ir_pipeline_lir_ops() -> i64 {
     return g_lir_op_cnt
 }
 
+# --- Jedyny punkt wejscia do staged IR ze sciezki produkcyjnej ---------------
+# Wywolywane TYLKO z --ir-pipeline (patrz compile_program w 40_stmt_fn.core).
+# Bez flagi nic nie robi, wiec sciezka uprzywilejowana nie zmienia zachowania.
+fn ir_pipeline_run() {
+    # Snapshot TUTAJ, nie na poczatku compile_program: fns[] wypelnia sie w
+    # trakcie emisji, wiec na poczatku bylby PUSTY i pipeline budowalby IR z
+    # niczego (mierzalnie fns=0, exprs=0, hir=0). tok[] nie jest modyfikowany
+    # w trakcie emisji, wiec snapshot widzi ten sam poziom zrodlowy, tylko z
+    # wypelnionym fns[].
+    irp_snapshot_capture()
+    if ir_pipeline_build() < 0 { exit(1) }
+    if verify_mir_emit(0) != 0 { exit(1) }
+    if verify_lir_emit(0) != 0 { exit(1) }
+
+    # Domyslnie wynik backendu IR jest WYRZUCANY (sciezka produkcyjna nie jest
+    # naruszona); `--ir-emit` pozwala mu dostarczyc kod. Backend dzieli z legacy
+    # call_relocs i fns.code_off, wiec odrzucenie musi odrzucic rowniez te zapisy.
+    if g_ir_emit == 0 {
+        irp_discard_begin()
+        x86_lower_all()
+        irp_discard_end()
+    } else {
+        x86_lower_all()
+    }
+}
+
+# --- Odrzucanie wyniku backendu IR (--ir-pipeline bez --ir-emit) -------------
+# Backend IR dzieli z legacy tabele call_relocs i fns.code_off. Gdy wynik jest
+# WYRZUCANY (tryb --ir-pipeline), odrzucone musza byc rowniez te zapisy -
+# wczesniej odrzucano tylko bajty kodu, a resolver legacy widzial relokacje
+# IR-owe i raportowal E2002 z imionami ucietymi o pierwszy znak ('rocess').
+# Stan trzymamy w zmiennych modulowych, bo wywolanie jest rozciete na dwa
+# wywolania (przed i po x86_lower_all).
+var g_irp_discard_code_len: i64
+var g_irp_discard_creloc_cnt: i64
+var g_irp_discard_fn_cnt: i64
+
+# Zapisuje stan, ktory backend IR nadpisze, zanim jeszcze cos nadpisze.
+fn irp_discard_begin() {
+    g_irp_discard_code_len = g_code_len
+    g_irp_discard_creloc_cnt = g_creloc_cnt
+    g_irp_discard_fn_cnt = g_fn_cnt
+    i = 0
+    loop i < g_irp_discard_fn_cnt {
+        irp_orig_fn_code_off.v[i] = fns.code_off[i]
+        i += 1
+    }
+}
+
+# Przywraca stan po odrzuceniu wyniku backendu IR.
+fn irp_discard_end() {
+    g_code_len = g_irp_discard_code_len
+    g_creloc_cnt = g_irp_discard_creloc_cnt
+    i = 0
+    loop i < g_irp_discard_fn_cnt {
+        fns.code_off[i] = irp_orig_fn_code_off.v[i]
+        i += 1
+    }
+}
+
 # ============================================================================
 # Testy wbudowane.
 #
