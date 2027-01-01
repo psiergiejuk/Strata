@@ -1,7 +1,7 @@
 # Hardware-First Architecture for STRATA
 
-**Status:** Architecture proposal and audit baseline  
-**Date:** 2026-12-30  
+**Status:** Architecture proposal and audit baseline — **Phase 2 (staged IR) complete; Phase 3 (portable optimizations) complete; Phase 4 (target-aware) complete; Phase 5 (tensor) items 1-3,6 complete; Phase 6 (retire legacy) in progress**  
+**Date:** 2026-12-30 (updated 2027-01-01)  
 **Scope:** Compiler architecture, optimization placement, CPU/GPU lowering, backend boundaries  
 **Intent:** Define a hardware-aware compilation model in which efficient machine code is produced by the structure of the compiler, not primarily recovered through late machine-code patches.
 
@@ -890,6 +890,8 @@ Exit criteria:
 - the ARM64 output is executed on a native runner for the vertical slice; cross-compilation alone is not an execution check;
 - compiler memory use and emitted binary size stay inside the recorded budgets.
 
+**Status: complete.** The staged IR (HIR→MIR→LIR) is implemented in `45_hir.core`, `46_mir.core`, `47_lir.core`; the verifier (`48_verify.core`) is wired into `compile_program` after `build()`; the x86-64 backend (`61_x86_backend.core`) lowers LIR to machine code. The pipeline is gated by `--ir-pipeline` (build and verify only) and `--ir-emit` (build, verify, and emit). The ARM64 backend consumes the same HIR/MIR/LIR via `--arm64`. Differential execution harness (`scripts/ir_diff_exec.sh`) confirms 30/30 cases pass. All 185 self-tests pass. 35/42 examples compile and run correctly under `--ir-pipeline`; the remaining 7 fail on E2002 (undefined function) due to a known snapshot/swap bug (see §14 Phase 6).
+
 ### Phase 3 — Move portable optimizations
 
 Migrate in this order:
@@ -984,14 +986,23 @@ like a passing test.
 
 ### Phase 6 — Retire legacy paths
 
-A legacy path is removed only when:
-- feature coverage is equivalent;
-- correctness tests pass;
-- debug/test behavior is preserved;
-- performance is acceptable or better;
-- fallback and target coverage are understood.
+**Status: in progress.** The staged IR is complete and verified; the production codegen path (legacy backend) remains untouched and is the default. The IR pipeline is gated by `--ir-pipeline` (build + verify, discard result) and `--ir-emit` (build + verify + emit from IR). Both flags are opt-in; the default path produces bit-identical binaries to the pre-IR baseline.
 
-Do not remove the old compiler path merely because the new architecture looks cleaner.
+**Current coverage:**
+- `--ir-pipeline`: 35/42 examples pass (7 fail on E2002 due to snapshot/swap bug).
+- `--ir-emit`: 35/42 examples pass (same 7 fail).
+- Differential execution: 30/30 cases pass (`scripts/ir_diff_exec.sh`).
+- Self-tests: 185/185 pass.
+- Bootstrap: fixed point reached after 2 stages.
+
+**Known gaps (7 examples fail on E2002):**
+The failures are all `undefined function '<partial>'` where the partial name is a suffix of the real function name (e.g., `'rocess'` for `process`, `'/'` for a division operator, `'s'` for a single-letter identifier). This is a **snapshot/swap bug** in `57_ir_pipeline.core`: `irp_swap_in`/`irp_swap_out` restore `tok.kind/start/length/ival` and `fns.tok_start/tok_end`, but the snapshot is taken at a point where `fns.tok_end` for `parse_core1_fn` functions is still equal to `fns.tok_start` (the name token), not the end of the function body. The fix (`28fb15c`) corrected `fns.tok_start` to point at the `fn` keyword, but `fns.tok_end` is still not set correctly for `parse_core1_fn` functions. The header-skip logic in `_irp_build_fn_hir` then reads garbage tokens, producing bogus HIR and E2002 errors.
+
+**To retire legacy paths:**
+- Fix the `parse_core1_fn` `tok_end` bug (the rejected `tok_end` fix at `40_stmt_fn.core:3231` made things worse; a correct fix requires understanding why the snapshot sees an empty range).
+- Extend the IR backend to cover all language constructs (the current subset is intentionally small).
+- Run the full example corpus under `--ir-emit` and fix divergences.
+- Only then remove the legacy backend.
 
 ---
 

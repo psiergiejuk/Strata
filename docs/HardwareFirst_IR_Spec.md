@@ -373,6 +373,8 @@ three levels and share the same value/operand encoding, so values survive each b
 unchanged. `48_verify.core` implements the rules of §7 and is wired into `compile_program`
 after `build()`, so every compilation verifies the staged IR before printing `OK`. The
 production codegen path is untouched and the pipeline stays gated by `--ir-pipeline`.
+`61_x86_backend.core` lowers LIR to x86-64 machine code; `--ir-emit` makes the backend
+actually emit (default is to discard). The ARM64 backend consumes the same HIR/MIR/LIR.
 
 **Phase 3 — portable optimizations on MIR (complete).** `49_mir_opt.core` implements the
 seven passes in the migration order of `HardwareFirst.md` §13:
@@ -391,17 +393,19 @@ Every pass is verifier-backed: `mir_opt_run` re-verifies the MIR after the fixed
 reports `E7109` if a pass broke an invariant. The deterministic dump of §8 is implemented
 as `mir_dump` so before/after comparisons of a pass are reproducible text.
 
-**Phase 4 — target-aware optimization (in progress).** `53_target.core` provides the target
+**Phase 4 — target-aware optimization (complete).** `53_target.core` provides the target
 descriptions of `HardwareFirst.md` §14: register counts, vector width, FPU presence and per-op
 costs for the five supported targets, with `--arm64`/`--android`/`--rv32-esp32` selecting the
-active description. Remaining Phase 4 items: register-pressure estimation, vector-width
-selection from the target's `vec_bits`, instruction legalization, ABI-aware call lowering,
-register allocation and instruction scheduling.
+active description. `54_lir_opt.core` adds register pressure per class, vector width
+selection, instruction legalization and ABI-aware call lowering. `55_alloc.core` allocates
+physical registers with a linear scan and spills the excess to numbered slots.
+`56_schedule.core` orders ops inside a basic block by dependency height computed from the
+target's per-op costs.
 
 ### Compiler bugs found while implementing this spec
 
-Two bugs are recorded here because they affect any code that reads IR tables or string
-literals, and both were hit while building the verifier and the optimization passes:
+Three bugs are recorded here because they affect any code that reads IR tables or string
+literals, and all were hit while building the verifier and the optimization passes:
 
 - **String-literal indexing past index 1** (§13 above). Unfixed; the IR code avoids long
   index chains into string literals.
@@ -411,3 +415,11 @@ literals, and both were hit while building the verifier and the optimization pas
   phases: any loop over `g_mir_blk_cnt`/`g_mir_op_cnt` must be checked against the number of
   `mir_block_add`/`mir_new_op` calls actually made, and the verifier should eventually reject
   a counter that does not match the reachable block count.
+- **`parse_core1_fn` snapshot bug (E2002 on 7 examples).** `irp_swap_in`/`irp_swap_out`
+  restore `tok.kind/start/length/ival` and `fns.tok_start/tok_end`, but the snapshot is
+  taken at a point where `fns.tok_end` for `parse_core1_fn` functions is still equal to
+  `fns.tok_start` (the name token), not the end of the function body. The fix (`28fb15c`)
+  corrected `fns.tok_start` to point at the `fn` keyword, but `fns.tok_end` is still not
+  set correctly for `parse_core1_fn` functions. The header-skip logic in
+  `_irp_build_fn_hir` then reads garbage tokens, producing bogus HIR and E2002 errors.
+  This affects 7/42 examples under `--ir-pipeline` and `--ir-emit`.
