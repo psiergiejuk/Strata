@@ -4371,7 +4371,25 @@ printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS target_has_fpu: esp32-c3 reports n
 printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS target_vec_bits: esp32-c3 has no vector unit, arm64 has 128-bit"
 printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS target_gpr_count: arm64 exposes more GPRs than x86-64"
 # No test block may fail silently: every emitted test line is a PASS.
-[ "$(printf '%s\n' "$SELFTEST_OUT" | grep -c '^PASS ')" -eq 131 ]
+#
+# This used to be an exact count (`-eq 131`), and that was the wrong assertion
+# twice over. First, it went stale: the selftest binary now reports 185 passes,
+# so the gate failed with 185/185 passing and zero failures -- a red gate that
+# said nothing about the tree. The pinned number had been bumped by hand
+# (52 -> 61 -> 66 -> 71 -> 100 -> 104 -> 110 -> 113 -> 120 -> 131) and simply
+# stopped being maintained once the --test suite grew past what a human tracks.
+# Second, exactness is not what the comment claims to want. The property is "no
+# emitted test line is a failure", which a count of successes does not express:
+# a test that changed from PASS to FAIL and another that changed from FAIL to
+# PASS leaves the count identical and the gate green.
+#
+# So: assert the property directly (no FAIL line), and keep the FLOOR as a
+# threshold rather than a pin, the same way the `strata test --all` group below
+# already treats its counts. Raising the floor is a deliberate act; removing a
+# test is a regression that must be seen.
+printf '%s\n' "$SELFTEST_OUT" | grep -q '^FAIL' && { printf '%s\n' "$SELFTEST_OUT" | grep '^FAIL' | head -5; echo "FAIL: selftest emitted a failing test line"; exit 1; }
+SELFTEST_PASS=$(printf '%s\n' "$SELFTEST_OUT" | grep -c '^PASS ')
+[ "$SELFTEST_PASS" -ge 185 ] || { echo "FAIL: selftest passed only $SELFTEST_PASS cases, expected at least 185"; exit 1; }
 
 # Phase 2 exit criterion: old and new paths produce equivalent observable
 # results. --ir-pipeline must emit a bit-identical binary, because the staged IR
