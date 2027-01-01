@@ -321,7 +321,7 @@ fn mir_build_fn_body(hir_from: i64, hir_to: i64, src_tok: i64) -> i64 {
                 if vv < 0 { return MIR_NONE }
                 last_val = vv
             }
-            oi = mir_new_op(MIR_RET, hir_node.ty[cur], last_val, MIR_NONE, MIR_NONE, cur_blk, src_tok)
+            oi = mir_new_op(MIR_RET, hir_node.ty[cur], MIR_NONE, last_val, MIR_NONE, cur_blk, src_tok)
             if oi < 0 { return MIR_NONE }
             mir_block_add_op(cur_blk, oi)
             terminated = 1
@@ -362,7 +362,7 @@ fn mir_build_fn_body(hir_from: i64, hir_to: i64, src_tok: i64) -> i64 {
     # Funkcja bez return na koncu: blok musi miec terminator, inaczej
     # weryfikator odrzuci (E7101).
     if terminated == 0 {
-        oi = mir_new_op(MIR_RET, HIR_TY_VOID, last_val, MIR_NONE, MIR_NONE, cur_blk, src_tok)
+        oi = mir_new_op(MIR_RET, HIR_TY_VOID, MIR_NONE, last_val, MIR_NONE, cur_blk, src_tok)
         if oi < 0 { return MIR_NONE }
         mir_block_add_op(cur_blk, oi)
     }
@@ -832,6 +832,29 @@ test "mir_build_fn: block gets a RET terminator and correct first/last" {
     assert(mir_op.op[0] == MIR_RET)
     assert(mir_block.first[0] == 0)
     assert(mir_block.last[0] == 0)
+}
+
+test "mir_build_fn_body: HIR_RET keeps the returned ADD live through MIR_RET.a" {
+    g_hir_cnt = 0
+    lhs = hir_new(HIR_VAR, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, 0, 0, 0)
+    rhs = hir_new(HIR_CONST, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, 1, 1, HIR_F_PURE)
+    add = hir_new(HIR_BINOP, HIR_TY_I64, lhs, rhs, 1, 2, HIR_F_PURE)
+    ret = hir_new(HIR_RET, HIR_TY_I64, add, HIR_NO_OPERAND, 0, 3, 0)
+    g_hir_cnt = 4
+    hir_node.next[add] = ret
+    g_mir_blk_cnt = 0
+    g_mir_op_cnt = 0
+    g_mir_val_cnt = 0
+    entry = mir_build_fn_body(0, 3, 3)
+    assert(entry == 0)
+    ret_op = mir_block.last[entry]
+    assert(mir_op.op[ret_op] == MIR_RET)
+    ret_val = mir_op.a[ret_op]
+    assert(ret_val >= 0)
+    ret_def = mir_value.def_op[ret_val]
+    assert(ret_def >= 0)
+    assert(mir_op.op[ret_def] == MIR_ADD)
+    assert(mir_op.dst[ret_def] == ret_val)
 }
 
 test "mir_build_program: builds MIR for a small program and verifier accepts it" {

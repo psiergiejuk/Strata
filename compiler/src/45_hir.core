@@ -241,6 +241,23 @@ fn hir_build_expr(tidx: i64) -> i64 {
     return lhs
 }
 
+# Buduje instrukcje `return` jako HIR_RET. Dla bare return a=-1, dla
+# return expr a wskazuje na zbudowane wyrazenie; g_hir_end wskazuje token
+# po instrukcji, zeby caller nie zbudowal operandow ponownie jako osobnych
+# wezlow funkcji.
+fn hir_build_return(ti: i64) -> i64 {
+    if ti < 0 or ti >= g_tok_cnt { return 0 - 1 }
+    if hir_tok_is(ti, "return") == 0 { return 0 - 1 }
+    et = ti + 1
+    if et >= g_tok_cnt or tok.kind[et] == TOK_NEWLINE or tok.kind[et] == TOK_RBRACE or tok.kind[et] == TOK_EOF {
+        g_hir_end = et
+        return hir_new(HIR_RET, HIR_TY_VOID, HIR_NO_OPERAND, HIR_NO_OPERAND, 0, ti, 0)
+    }
+    value = hir_build_expr(et)
+    if value < 0 { return 0 - 1 }
+    return hir_new(HIR_RET, hir_node.ty[value], value, HIR_NO_OPERAND, 0, ti, 0)
+}
+
 # --- Instrukcja warunkowa: `if <cond> { <body> } else { <body> }` -----------
 #
 # HIR_IF istnial jako rodzaj wezla, ale nikt go nie budowal. Bez niego kazdy
@@ -750,9 +767,16 @@ fn hir_build_program() -> i64 {
     i = 0
     loop i < g_tok_cnt {
         if tok.kind[i] == TOK_NEWLINE or tok.kind[i] == TOK_EOF { i += 1; continue }
+        if hir_tok_is(i, "return") == 1 {
+            ret = hir_build_return(i)
+            if ret >= 0 and g_hir_end > i {
+                i = g_hir_end
+                continue
+            }
+        }
         # Pomijamy slowa kluczowe strukturalne - budujemy tylko wyrazenia.
         if tok.kind[i] == TOK_IDENT {
-            if hir_tok_is(i, "fn") == 1 or hir_tok_is(i, "return") == 1 or hir_tok_is(i, "if") == 1 {
+            if hir_tok_is(i, "fn") == 1 or hir_tok_is(i, "if") == 1 {
                 i += 1
                 continue
             }
@@ -824,6 +848,30 @@ test "hir_build_expr: a < b becomes HIR_CMP with bool result" {
     assert(hir_node.a[n] == 0)
     assert(hir_node.b[n] == 1)
     assert(hir_node.aux[n] == 3)
+}
+
+test "hir_build_return: return expression is retained as HIR_RET operand" {
+    src[1000] = 114
+    src[1001] = 101
+    src[1002] = 116
+    src[1003] = 117
+    src[1004] = 114
+    src[1005] = 110
+    tok.kind[0] = TOK_IDENT
+    tok.start[0] = 1000
+    tok.length[0] = 6
+    tok.kind[1] = TOK_INT
+    tok.ival[1] = 42
+    g_tok_cnt = 2
+    g_hir_cnt = 0
+    n = hir_build_return(0)
+    assert(n == 1)
+    assert(hir_node.kind[n] == HIR_RET)
+    assert(hir_node.ty[n] == HIR_TY_I64)
+    assert(hir_node.a[n] == 0)
+    assert(hir_node.kind[hir_node.a[n]] == HIR_CONST)
+    assert(hir_node.aux[hir_node.a[n]] == 42)
+    assert(g_hir_end == 2)
 }
 
 test "hir_build_primary: unsupported token is refused (-1), not silently mis-built" {
