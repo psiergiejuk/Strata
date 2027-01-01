@@ -162,10 +162,18 @@ run_one() {
     status="OK"
 
     if [ "$MODE" = "check" ] && [ -f "$LOG" ]; then
-        base_line="$(awk -v h="$HOST_CPU" -v bk="$backend" -v bn="$bname" '
+        # External comparators (torch/tf) are NOT our own regression baseline.
+        # They are third-party timings recorded next to ours for reference; a
+        # change in them says nothing about STRATA. Comparing them against their
+        # own previous run would flag a PyTorch release as a "STRATA regression".
+        base_line=""
+        case "$backend" in
+            torch|tf) : ;;
+            *) base_line="$(awk -v h="$HOST_CPU" -v bk="$backend" -v bn="$bname" '
             index($0, "\"host\":\"" h "\"") && index($0, "\"backend\":\"" bk "\"") && index($0, "\"bench\":\"" bn "\"") { last = $0 }
             END { print last }
-        ' "$LOG")"
+        ' "$LOG")" ;;
+        esac
         if [ -n "$base_line" ]; then
             CHECKED=$((CHECKED + 1))
             base_med="$(printf '%s\n' "$base_line" | sed -n 's/.*"median_us":\([0-9]*\).*/\1/p')"

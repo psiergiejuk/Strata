@@ -1654,5 +1654,26 @@ def main():
         ll_s = f"{ll[b]:.2f} ms" if ll and b in ll else "n/a"
         print(f"  {b:25s} | STRATA: {st_ml[b]:7.2f} ms | PyTorch: {pt_s:>13s} | TensorFlow: {tf_s:>10s} | llama.cpp: {ll_s:>10s}")
 
+    # --- Emit REAL_BENCH lines so scripts/bench_real.sh --import can store these ---
+    # Without this the comparison exists only in the terminal and is lost on the next
+    # run. bench_real.sh --import reads "REAL_BENCH name=... backend=... " lines and
+    # appends them to benchmark_log.jsonl as backend="torch"/"tf".
+    #
+    # The metric is kept in ms, which is what bench_ml_* returns, and the unit is "ms"
+    # so a reader knows these are not ops/s. median_us is the same value in
+    # microseconds because bench_real.sh's JSONL schema requires it.
+    def emit_rb(backend, res):
+        for b, ms in res.items():
+            if b in ("device", "ver") or b.endswith("_graph"):
+                continue
+            if ms is None:
+                continue
+            us = int(ms * 1000)
+            print(f"REAL_BENCH name={b} backend={backend} median_us={us} p95_us={us} metric={ms:.3f} unit=ms checksum=0")
+    if pt:
+        emit_rb("torch", pt)
+    if tf:
+        emit_rb("tf", tf)
+
 if __name__ == "__main__":
     main()

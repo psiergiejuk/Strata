@@ -92,6 +92,14 @@ Measured on Linux `x86_64` (**Intel Core i5-8265U 4C/8T** + **Intel UHD Graphics
 | 14 | **`gpu_flash_attention`** (`H=8 S=512 D=64` causal) | **0.633 ms** (`809k tok/s`) | — | — | 0.44 ms | 2.07 ms | **`3.23×` faster than TF GPU!** (2-Row/Warp PTX 7.0 FlashAttention-2) |
 
 Reproduce or check for regressions: `./scripts/bench_real.sh` · `./scripts/bench_real.sh --check [--strict]` · Windows: `scripts\bench_real.bat` · remote/Kaggle import: `./scripts/bench_real.sh --print-jsonl > t4.jsonl` → `./scripts/bench_real.sh --import t4.jsonl`.
+
+**The PyTorch/TensorFlow columns above are also recorded in [benchmark_log.jsonl](benchmark_log.jsonl)** as `backend:"torch"` and `backend:"tf"`, next to STRATA's own `cpu`/`vulkan`/`cuda` rows. `benchmarks/real/compare_external.py` emits `REAL_BENCH ... backend=torch|tf` lines that `bench_real.sh --import` consumes, so a comparison is reproducible instead of existing only in a terminal:
+
+```bash
+python3 benchmarks/real/compare_external.py | grep '^REAL_BENCH' | ./scripts/bench_real.sh --import
+```
+
+External comparators are **excluded from the `--check` regression baseline**: a slower PyTorch release says nothing about STRATA, so comparing `torch` rows against their own previous run would report a third-party change as our regression. `--check` only tracks STRATA's own backends.
 *(Methodology notes: all ML/GPU tables run pure FP32; `cpu_csv_etl`/`cpu_kv_engine`/`cpu_json_stream` (fixed-schema NDJSON scanner)/`cpu_db_*` run identical algorithms with exact checksum verification against C/Rust/Go, while SQLite 3 is shown as a full SQL/B-tree reference baseline; on the Intel UHD 620 laptop, STRATA uses `--vulkan` iGPU while PyTorch/TF/llama.cpp run on CPU. Default builds remain 100% static and `PT_INTERP`-free; pass `--cuda` for NVIDIA `libcuda.so.1` PTX JIT or `--vulkan` for `libvulkan.so.1` SPIR-V 1.3 compute dispatch — `std.tensor_gpu.init()` auto-selects CUDA → Vulkan → CPU. Additional prototype benchmarks: `Core 6/7` OOP & slab ARC/Perceus in [docs/CORE6_CORE7.md](docs/CORE6_CORE7.md), TPU/XLA StableHLO in [suite/tpu_bench/README.md](suite/tpu_bench/README.md).)*
 
 ### 2. Zero-libc Compression (`std.compress` vs System `gzip` & C `zlib`)
