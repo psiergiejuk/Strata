@@ -290,7 +290,7 @@ Zero-libc networking with a **32-slot lock-free `atomic.cas` scratch pool** for 
 - **Unified GPU Execution:** `matmul_prepared_into`, `matmul_prepared_fp16_into` (cached FP16 VRAM + `cuda.matmul_fp16_mma` Tensor Cores with FP32 fallback), `stream_matmul_batches` (3-stage CPU Workers + CUDA Copy Stream + Compute Stream)
 - **Telemetry & Profiler:** `prep_hits`, `prep_misses`, `prep_evictions`, `prep_bytes_saved`, `prep_used_bytes`, `prep_reuses`, `wait_cpu_us`, `wait_gpu_us`, `fp16_vram_hits`, `fp16_vram_misses`, `fp16_bytes_saved`, `stream_batches_total`, `stats_print`
 
-### `std.tensor_gpu` (`1,591` L) — Unified GPU Tensor Backend (CUDA → Vulkan fallback, autotuner, graph compiler)
+### `std.tensor_gpu` (`1,718` L) — Unified GPU Tensor Backend (CUDA → Vulkan fallback, autotuner, graph compiler)
 - **Selection:** `init()` tries CUDA first, then Vulkan; `backend()` returns `0` (CPU only), `1` (Vulkan) or `2` (CUDA). `available()`, `vendor_id()`, `is_software()`, `print_runtime_info()`.
 - **Nominal handles:** 64 slots × 32 B in `buf _gt_meta[2048]`; `GpuTensor` is a nominal type, so a raw `i64` cannot be passed where a handle is expected.
 - **Ops:** `matmul*_into` (+ ReLU/GELU/add epilogues), `ewise` (`add`/`sub`/`mul`/`div`/`relu`/`scale`/`gelu`), row ops (`add_bias`/`softmax`/`softmax_causal`/`layernorm`/`transpose`), autograd (`relu_backward_into`, `sgd_step`, `mse_grad_into`, `linear_backward_into`).

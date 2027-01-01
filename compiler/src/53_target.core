@@ -35,6 +35,14 @@ var TGT_COUNT: i64 = 5
 #   podzial na bloki (grid), poziom 3 to blok + watki w bloku (warp/wavefront).
 #   Rozne urzadzenia maja rozna glebokosc, i zgadywanie jej z samej obecnosci
 #   GPU byloby bledem: CPU z Vulkan (llvmpipe) ma poziom 1, T4 ma poziom 3.
+# t_gpu_setup: koszt ROZJAZDU jednej wysylki GPU w elementach ekwiwalentnych.
+#   To jest liczba, ktorej brakowalo: hierarchia bez kosztu rozjazdu to
+#   "im wiecej rownoleglosci, tym lepiej", a to nieprawda. Rozjazd gridu
+#   (utworzenie workgroupow, synchronizacja, przepisanie push constants)
+#   kosztuje stala kwote niezaleznie od rozmiaru zadania. Dla malego wezla
+#   przekracza ona zysk, i wtedy poziom 3 jest WOLNIEJSZY niz poziom 1 -
+#   mierzalnie, na llvmpipe, nie teoretycznie. Bez tego pola wybor poziomu
+#   musialby byc zaszyty w kompilatorze, a koszt jest wlasnoscia urzadzenia.
 # t_gpu_min_elems: minimalna liczba elementow, powyzej ktorej GPU w ogole
 #   zaczyna miec sens. To jest ten sam próg co std.tensor_gpu.should_use_gpu_ewise,
 #   tylko po stronie opisu celu - decyzja o wysylce nie moze byc "jest urzadzenie".
@@ -53,6 +61,7 @@ table target_desc[8] {
     cost_vec: i64
     gpu_levels: i64
     gpu_min_elems: i64
+    gpu_setup: i64
 }
 
 # --- Poziomy hierarchii wykonania GPU (Faza 5, item 4) ----------------------
@@ -156,6 +165,7 @@ fn target_init() {
     loop t <= TGT_COUNT {
         target_desc.gpu_levels[t] = 0
         target_desc.gpu_min_elems[t] = 0
+        target_desc.gpu_setup[t] = 0
         t = t + 1
     }
 }
@@ -164,15 +174,18 @@ fn target_init() {
 # runtime potwierdzi obecność urzadzenia - nie z target_init(), bo opis celu
 # nie wie, co jest podpiete.
 #
-# levels: 0..3 (GPU_LEVEL_*), min_elems: próg elementów.
+# levels: 0..3 (GPU_LEVEL_*), min_elems: próg elementów,
+# setup: koszt rozjazdu w elementach ekwiwalentnych.
 # Przyjmuje 0 jako "brak GPU" jawnie, bo wywolanie z 0 musi tez dzialac
 # (np. po tym, jak urzadzenie odpadnie).
-fn target_set_gpu_hierarchy(levels: i64, min_elems: i64) -> i64 {
+fn target_set_gpu_hierarchy(levels: i64, min_elems: i64, setup: i64) -> i64 {
     t = target_active()
     if levels < 0 or levels > 3 { return 0 - 1 }
     if min_elems < 0 { return 0 - 1 }
+    if setup < 0 { return 0 - 1 }
     target_desc.gpu_levels[t] = levels
     target_desc.gpu_min_elems[t] = min_elems
+    target_desc.gpu_setup[t] = setup
     return 0
 }
 
@@ -182,6 +195,10 @@ fn target_gpu_levels() -> i64 {
 
 fn target_gpu_min_elems() -> i64 {
     return target_desc.gpu_min_elems[target_active()]
+}
+
+fn target_gpu_setup() -> i64 {
+    return target_desc.gpu_setup[target_active()]
 }
 
 # Zwraca aktywny cel (domyslnie x86-64 Linux). Czyta flagi ustawiane przez parser CLI.

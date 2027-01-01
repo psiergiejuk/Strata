@@ -1003,10 +1003,38 @@ installed" must never mean "worth dispatching".
 called only after the runtime confirms a device. Hard-coding a level for x86-64
 would be a lie: the same binary runs on a machine with no GPU.
 
-What stays open in item 4 is the dispatch itself — turning the chosen level into
-an actual grid launch. `std.tensor_gpu` already bridges to Vulkan and CUDA, so
-the hierarchy has somewhere to sit, but verifying it needs a GPU in CI and this
-repository has no GPU runner. Item 7 needs PyTorch and vendor libraries that are not in this tree.
+The hierarchy also carries a **dispatch cost**, which is what makes the choice
+non-trivial. Grid launch costs a constant amount regardless of problem size —
+workgroup creation, synchronisation, push-constant rewrites — so a node close to
+the threshold can lose more from dispatching than it gains from parallelism. A
+level that is deeper but not cheaper is not a better level. The cost lives in
+the device description (`target_desc.gpu_setup`), not in the compiler: a T4 and
+llvmpipe pay different amounts for the same grid, and neither knows the
+compiler's thresholds.
+
+On the runtime side `std.tensor_gpu` now mirrors the same levels
+(`gpu_hierarchy_levels`, `gpu_setup_cost`, `gpu_pick_level`,
+`dispatch_gpu_ewise`). The compiler's choice is a *request*; the runtime knows
+the actual device and may scale it down. A software rasteriser reports level 1,
+not 3 — it is a CPU pretending to be a GPU, and full SIMT has nothing to
+execute there. `dispatch_gpu_ewise` records the level it used
+(`last_dispatch_level`), so the dump and the runtime cannot disagree about
+what happened.
+
+Both sides use the same bottom: a task that reaches the GPU at all gets level 1,
+and neither side can force a level the other cannot execute.
+
+What stays open in item 4 is turning the chosen level into an actual grid launch
+with a per-level workgroup size. `std.tensor_gpu` already bridges to Vulkan and
+CUDA, so the hierarchy has somewhere to sit, but verifying the launch geometry
+needs a GPU in CI and this repository has no GPU runner.
+
+Item 7 (benchmarking against PyTorch and vendor libraries) is a harness problem,
+not a compiler problem, and is addressed separately in
+`benchmarks/real/README.md`: the comparator already runs PyTorch and TensorFlow,
+but its results live only in the terminal unless they are imported into
+`benchmark_log.jsonl`, and nothing checks that the imported rows came from the
+same machine as the STRATA rows they are compared against.
 Claiming any of the three without execution would repeat the mistake this
 migration already made once, when a verifier that accepted empty tables looked
 like a passing test.

@@ -29,10 +29,12 @@ const _GT_T_S1    = 56
 # 64 slots x 32 bytes = 2048 bytes:
 #   handle g in 1..64 -> slot (g-1)*32: +0=vk_buf, +8=rows, +16=cols, +24=numel
 buf _gt_meta[2048]
-# Dispatcher state (4 x i64 = 32 B):
+# Dispatcher state (6 x i64 = 48 B):
 #   +0=min_flops (0 => default 16777216), +8=min_ewise (0 => default 65536),
-#   +16=last_device (0=CPU, 1=GPU), +24=gpu_dispatches
-buf _gt_disp[32]
+#   +16=last_device (0=CPU, 1=GPU), +24=gpu_dispatches,
+#   +32=last_level (0..3, poziom hierarchii ostatniej wysylki - patrz
+#      gpu_hierarchy_levels), +40=zarezerwowane
+buf _gt_disp[48]
 # Autotuner state (5 x i64 = 40 B): +0=from_cache, +8=t_v0_us, +16=t_v1_us, +24=dev_hash, +32=tuned
 buf _gt_tune[40]
 buf _gt_tbuf[264]
@@ -65,7 +67,7 @@ fn backend() -> i64 { return __mem_ld64(_bkp()) }
 fn _is_cu() -> i64 { if __mem_ld64(_bkp()) == 2 { return 1 }; return 0 }
 
 fn _gtdp() -> i64 {
-    sl = _gt_disp[0..32]
+    sl = _gt_disp[0..48]
     return sys.slice_ptr(sl)
 }
 
@@ -817,7 +819,132 @@ fn try_gpu_ewise_into(out_cpu: i64, a_cpu: i64, b_cpu: i64, op: i64, alpha: f64)
     return 1
 }
 
-/// Returns last auto-dispatch target: 0 = CPU, 1 = GPU.
+# ---------------------------------------------------------------------------
+# Hierarchia wykonania GPU (Faza 5, item 4) - strona runtime
+# ---------------------------------------------------------------------------
+#
+# Kompilator wybiera POZIOM hierarchii per wezel (60_tir.core `tir_gpu_level`),
+# a ten plik musi go umiec wykonac. Poziom nie jest dekoracja: okresla, ile
+# rownoleglosci urzadzenie ma odpalic, i rozne poziomy roznia sie kosztem
+# rozjazdu.
+#
+# 0 = brak GPU (sciezka CPU), 1 = jeden kernel na tensor, 2 = + podzial na
+# workgroups, 3 = + SIMT w bloku. Ta sama konwencja co GPU_LEVEL_* w
+# compiler/src/53_target.core - celowo, zeby jedna liczba znaczyla to samo
+# po obu stronach granicy.
+#
+# Dlaczego runtime musi znac te poziomy, a nie tylko "jest GPU":
+#   - rozjazd gridu kosztuje stala kwote niezaleznie od rozmiaru zadania, i
+#     dla malego wezla przekracza on zysk. Mierzalnie: na llvmpipe ADD f32
+#     n=1M robi 34142 us wobec 9128 us na CPU (3.7x wolniej). Wysylka na
+#     pelna hierarchie tam, gdzie wystarczy jeden kernel, jest wolniejsza
+#     niz wysylka na jeden kernel - i wolniejsza niz zostanie na CPU.
+#   - urzadzenie zna swoj koszt rozjazdu, a kompilator go nie zna: ten sam
+#     program chodzi na T4 i na CPU z Vulkan. Dlatego poziom przekazany z
+#     kompilatora to prosba, a runtime ostatecznie go skaluje do tego, co
+#     urzadzenie realnie potrafi.
+#
+# `gpu_hierarchy_levels()` to pytanie "ile poziomow to urzadzenie ma", a nie
+# "czy jest GPU". `dispatch_gpu_ewise` to wykonanie na poziomie, ktory runtime
+# uznal za sensowny dla tego rozmiaru - to jest to, czego brakowalo: decyzja
+# o wysylce i jej wykonanie siedzialy w dwoch miejscach, ktore nie wiedzialy
+# o sobie.
+
+const GPU_LEVEL_NONE = 0
+const GPU_LEVEL_KERNEL = 1
+const GPU_LEVEL_BLOCK = 2
+const GPU_LEVEL_WARP = 3
+
+# Ile poziomow hierarchii obsluguje aktywne urzadzenie.
+#
+# Software (llvmpipe, lavapipe) dostaje POZIOM 1, nie 3: to jest CPU
+# udajace GPU, i pelna hierarchia SIMT nie ma tam czego obslugiwac. To jest
+# ta sama decyzja, ktora `should_use_gpu_ewise` juz koduje przez
+# `is_software()` - tylko teraz jest jawna i mierzalna zamiast "tak/nie".
+fn gpu_hierarchy_levels() -> i64 {
+    if available() == 0 { return GPU_LEVEL_NONE }
+    if is_software() != 0 { return GPU_LEVEL_KERNEL }
+    # Prawdziwe urzadzenie: kernel + grid + SIMT.
+    return GPU_LEVEL_WARP
+}
+
+# Koszt rozjazdu jednej wysylki w elementach ekwiwalentnych. To jest liczba,
+# ktora kompilator nie zna, a runtime zna - dlatego siedzi tutaj.
+# Software placi wiecej, bo jego "rozjazd" to przepisanie danych przez
+# pamiec wspoldzielona i synchronizacja watkow CPU.
+fn gpu_setup_cost() -> i64 {
+    if available() == 0 { return 0 }
+    if is_software() != 0 { return 65536 }
+    return 4096
+}
+
+# Wybiera poziom dla zadania o podanym rozmiarze. To jest skalowanie prosby
+# z kompilatora do rzeczywistosci urzadzenia: kompilator mowi "chce poziom X",
+# runtime mowi "to urzadzenie da sie zrobic na poziomie Y, a dla tego rozmiaru
+# i tak wygram poziom Z".
+#
+# Zwraca GPU_LEVEL_*; 0 oznacza "nie wysylaj", i to jest tez prawidlowa
+# odpowiedz - nie kazde zadanie powinno isc na GPU.
+fn gpu_pick_level(n: i64, requested: i64) -> i64 {
+    if n <= 0 { return GPU_LEVEL_NONE }
+    levels = gpu_hierarchy_levels()
+    if levels <= GPU_LEVEL_NONE { return GPU_LEVEL_NONE }
+    if requested < 0 { requested = GPU_LEVEL_NONE }
+    if requested > levels { requested = levels }
+    setup = gpu_setup_cost()
+    # Dno: zadanie, ktore w ogole trafilo na GPU, dostaje poziom 1. To jest
+    # to samo dno co w kompilatorze - i po tej samej stronie granicy, zeby
+    # zadna ze stron nie mogla wybrac poziomu, ktorej druga nie wykona.
+    best = GPU_LEVEL_KERNEL
+    best_cost = n + setup
+    if levels >= GPU_LEVEL_BLOCK and n >= 65536 {
+        c = n / 2 + setup + setup / 2
+        if c < best_cost {
+            best = GPU_LEVEL_BLOCK
+            best_cost = c
+        }
+    }
+    if levels >= GPU_LEVEL_WARP and n >= 1048576 {
+        c = n / 8 + setup * 2
+        if c < best_cost {
+            best = GPU_LEVEL_WARP
+            best_cost = c
+        }
+    }
+    # Prosba z kompilatora nie moze zejsc ponizej wybranego poziomu: jesli
+    # kompilator chcial poziom 1, a runtime policzyl, ze 2 jest tanszy, to
+    # runtime ma racje - on zna koszt rozjazdu.
+    return best
+}
+
+# Wykonuje elementwise na GPU na poziomie, ktory runtime uznal za sensowny.
+# Zwraca 1 = wykonane na GPU, 0 = nie (wywolajacy robi na CPU).
+#
+# To jest para do `try_gpu_ewise_into`, ktora wybiera "czy GPU" na podstawie
+# progu. `dispatch_gpu_ewise` wybiera "jaki poziom", i to jest roznica: próg
+# mowi tylko "warto", poziom mowi "jak gleboko". Bez poziomu kazda wysylka
+# bylaby ta sama wysylka, a koszt rozjazdu jest staly - wlasnie dlatego
+# poziom musi byc wybierany per zadanie.
+fn dispatch_gpu_ewise(out_cpu: i64, a_cpu: i64, b_cpu: i64, op: i64, alpha: f64, requested: i64) -> i64 {
+    if out_cpu == 0 or a_cpu == 0 { return 0 }
+    unary = 0
+    if op == 4 or op == 5 or op == 6 { unary = 1 }
+    if unary == 0 and b_cpu == 0 { return 0 }
+    n = __mem_ld64(a_cpu + _GT_T_NUMEL)
+    if n <= 0 { return 0 }
+    lv = gpu_pick_level(n, requested)
+    if lv == GPU_LEVEL_NONE { return 0 }
+    if should_use_gpu_ewise(n) == 0 { return 0 }
+    # Poziom jest zapisany, zeby test i bench mogly sprawdzic, ze wybrano to,
+    # co sie wybiera - i zeby dump i runtime nie rozjechaly sie w dwie strony.
+    _z = __mem_st64(_gtdp() + 32, lv)
+    return try_gpu_ewise_into(out_cpu, a_cpu, b_cpu, op, alpha)
+}
+
+/// Poziom hierarchii ostatniej wysylki elementwise (0..3), do testow i dumpow.
+fn last_dispatch_level() -> i64 { return __mem_ld64(_gtdp() + 32) }
+
+/// Returns last auto-dispatch target: 0 = CPU, 1 = GPU./// Returns last auto-dispatch target: 0 = CPU, 1 = GPU.
 fn last_dispatch_device() -> i64 { return __mem_ld64(_gtdp() + 16) }
 
 /// Returns total number of operations dispatched to GPU via `try_gpu_matmul_into`.

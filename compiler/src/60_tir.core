@@ -463,8 +463,52 @@ var TIR_KERNEL_GPU: i64 = 4
 #
 # Zwraca GPU_LEVEL_* dla wezla, albo 0 gdy GPU sie nie oplaca.
 
+# Progi sa swiadomie proste i ostrozone: poziom 2 potrzebuje wystarczajaco duzo
+# pracy, zeby podzial na bloki zyskal; poziom 3 potrzebuje jeszcze wiecej,
+# zeby opłacil sie SIMT wewnatrz bloku. Liczby nie sa uniwersalne - sa
+# zachowawcze, bo blad w te strone (za malo rownoleglosci) jest tanszy niz
+# za duzo (koszt rozjazdu).
+#
+# Progi sa DOLNYMI granicami: hierarchia nie zejdzie ponizej poziomu 1 dla
+# zadania, ktore w ogole trafilo na GPU. Rozjazd jest w `target_gpu_setup()`
+# (wlasciwosc urzadzenia), a nie tutaj - to jest roznica miedzy "ile pracy
+# wystarczy na grid" (uniwersalne) a "ile kosztuje rozjazd" (urzadzenie).
 var TIR_GPU_BLOCK_MIN: i64 = 65536
 var TIR_GPU_WARP_MIN: i64 = 1048576
+
+# Koszt ekwiwalentny wybranej wysylki, w elementach. Poziom jest dobry tylko
+# wtedy, gdy robi to samo zadanie taniej niz prostszy poziom.
+#
+# Dlaczego to jest potrzebe: sam rozmiar nie wystarcza. Rozjazd gridu kosztuje
+# stala kwote (tworzenie workgroupow, synchronizacja, przepisanie push
+# constants), ktora jest taka sama dla 64K i dla 64M elementow. Dla wezla
+# blisko progu ta kwota moze przewyzszyc zysk z rownoleglosci, i wtedy poziom 2
+# jest WOLNIEJSZY niz poziom 1. Bez tego porownania "im wiecej rownoleglosci,
+# tym lepiej" jest falszywe, a hierarchia wybiera poziom, ktory nie istnieje
+# jako wygrana - to jest dokladnie ten blad, ktory kosztuje milisekundy na
+# realnym urzadzeniu.
+#
+# Rozjazd jest wlasnoscia urzadzenia (`target_gpu_setup`), a nie kompilatora:
+# T4 i llvmpipe rozjezdzaja grid za rozne pieniadze, i zaden z nich nie wie
+# o progu z kompilatora.
+fn tir_gpu_level_cost(lv: i64, numel: i64, setup: i64) -> i64 {
+    if lv <= GPU_LEVEL_NONE { return 0 }
+    # Poziom 1: jeden kernel, jeden rozjazd.
+    if lv == GPU_LEVEL_KERNEL { return numel + setup }
+    # Poziom 2: grid workgroupow. Rozjazd drozszy o jeden poziom pracy na
+    # workgroup, ale zadanie dzieli sie na bloki, wiec czas wykonania spada
+    # proporcjonalnie do liczby blokow (przyjmowanej jako numel/BLOCK_MIN).
+    if lv == GPU_LEVEL_BLOCK {
+        blocks = numel / TIR_GPU_BLOCK_MIN
+        if blocks < 1 { blocks = 1 }
+        return numel / blocks + setup + setup / 2
+    }
+    # Poziom 3: SIMT w bloku. Jeszcze jeden rozjazd, jeszczce mniejszy czas
+    # wykonania na jednostke.
+    blocks = numel / TIR_GPU_BLOCK_MIN
+    if blocks < 1 { blocks = 1 }
+    return numel / (blocks * 4) + setup * 2
+}
 
 fn tir_gpu_level(n: i64) -> i64 {
     if n < 0 or n >= g_tir_cnt { return GPU_LEVEL_NONE }
@@ -474,12 +518,26 @@ fn tir_gpu_level(n: i64) -> i64 {
     if levels <= GPU_LEVEL_NONE { return GPU_LEVEL_NONE }
     numel = tir_numel(n)
     if numel < target_gpu_min_elems() { return GPU_LEVEL_NONE }
-    if numel < TIR_GPU_BLOCK_MIN { return GPU_LEVEL_KERNEL }
-    if levels >= GPU_LEVEL_WARP and numel >= TIR_GPU_WARP_MIN {
-        return GPU_LEVEL_WARP
+    setup = target_gpu_setup()
+    # Poziom 1 jest zawsze dostepny dla zadania, ktore w ogole trafilo na GPU:
+    # to jest dno hierarchii, nie do wyboru.
+    best = GPU_LEVEL_KERNEL
+    best_cost = tir_gpu_level_cost(GPU_LEVEL_KERNEL, numel, setup)
+    if levels >= GPU_LEVEL_BLOCK and numel >= TIR_GPU_BLOCK_MIN {
+        c = tir_gpu_level_cost(GPU_LEVEL_BLOCK, numel, setup)
+        if c < best_cost {
+            best = GPU_LEVEL_BLOCK
+            best_cost = c
+        }
     }
-    if levels >= GPU_LEVEL_BLOCK { return GPU_LEVEL_BLOCK }
-    return GPU_LEVEL_KERNEL
+    if levels >= GPU_LEVEL_WARP and numel >= TIR_GPU_WARP_MIN {
+        c = tir_gpu_level_cost(GPU_LEVEL_WARP, numel, setup)
+        if c < best_cost {
+            best = GPU_LEVEL_WARP
+            best_cost = c
+        }
+    }
+    return best
 }
 
 # Nazwa poziomu do dumpu. To jest to, co `kernel=gpu` nie mowi: nie kazde
@@ -1224,7 +1282,7 @@ test "tir gpu: a small node gets the kernel level, not warp" {
     tir_clear()
     target_init()
     # Potwierdzamy pelna hierarchie (3 poziomy) i próg 1024 elementy.
-    assert(target_set_gpu_hierarchy(3, 1024) == 0)
+    assert(target_set_gpu_hierarchy(3, 1024, 4096) == 0)
     a = tir_input(TIR_DT_F32, TIR_LYT_ROWMAJOR, 2)
     tir_set_dim(a, 0, 32)
     tir_set_dim(a, 1, 32)
@@ -1242,7 +1300,7 @@ test "tir gpu: a small node gets the kernel level, not warp" {
 test "tir gpu: a large node reaches the warp level" {
     tir_clear()
     target_init()
-    assert(target_set_gpu_hierarchy(3, 1024) == 0)
+    assert(target_set_gpu_hierarchy(3, 1024, 4096) == 0)
     a = tir_input(TIR_DT_F32, TIR_LYT_ROWMAJOR, 2)
     tir_set_dim(a, 0, 2048)
     tir_set_dim(a, 1, 1024)
@@ -1259,7 +1317,7 @@ test "tir gpu: a device that only does kernels never gets blocks" {
     tir_clear()
     target_init()
     # Poziom 1 (jeden kernel na tensor) - tak wyglda urzadzenie bez gridu.
-    assert(target_set_gpu_hierarchy(1, 1024) == 0)
+    assert(target_set_gpu_hierarchy(1, 1024, 4096) == 0)
     a = tir_input(TIR_DT_F32, TIR_LYT_ROWMAJOR, 2)
     tir_set_dim(a, 0, 4096)
     tir_set_dim(a, 1, 4096)
@@ -1272,7 +1330,49 @@ test "tir gpu: a device that only does kernels never gets blocks" {
     # daloby wysylke na hierarchie, ktorej urzadzenie nie obsluguje.
     assert(tir_gpu_level(r) == GPU_LEVEL_KERNEL)
     # Sprzatamy: przywracamy brak GPU, zeby nie zanieczyscic innych testow.
-    assert(target_set_gpu_hierarchy(0, 0) == 0)
+    assert(target_set_gpu_hierarchy(0, 0, 0) == 0)
+}
+
+# Koszt rozjazdu decyduje, czy poziom 2 w ogole wygrywa. To jest test, ktory
+# lapie falszywe "im wiecej rownoleglosci, tym lepiej": przy drogim rozjezdzie
+# grid przegrywa z jednym kernelem, i hierarchia MUSI zejsc do poziomu 1.
+test "tir gpu: an expensive dispatch keeps the level at kernel" {
+    tir_clear()
+    target_init()
+    # Pelna hierarchia, ale rozjazd kosztuje tyle, co cale zadanie.
+    assert(target_set_gpu_hierarchy(3, 1024, 200000) == 0)
+    a = tir_input(TIR_DT_F32, TIR_LYT_ROWMAJOR, 2)
+    tir_set_dim(a, 0, 256)
+    tir_set_dim(a, 1, 256)
+    b = tir_input(TIR_DT_F32, TIR_LYT_ROWMAJOR, 2)
+    tir_set_dim(b, 0, 256)
+    tir_set_dim(b, 1, 256)
+    r = tir_binop(TIR_OP_ADD, a, b)
+    assert(r >= 0)
+    assert(tir_numel(r) == 65536)
+    # 64K elementow z rozjazdem 200K: poziom 2 kosztuje 32768 + 300000, a
+    # poziom 1 kosztuje 65536 + 200000. Poziom 1 wygrywa.
+    assert(tir_gpu_level(r) == GPU_LEVEL_KERNEL)
+}
+
+# Ten sam wezel, tani rozjazd: poziom 2 wygrywa i hierarchia go bierze.
+# Bez tego testu poprzedni moglby przejsc dlatego, ze poziom 2 nigdy nie wygrywa.
+test "tir gpu: a cheap dispatch takes the warp level" {
+    tir_clear()
+    target_init()
+    assert(target_set_gpu_hierarchy(3, 1024, 1024) == 0)
+    a = tir_input(TIR_DT_F32, TIR_LYT_ROWMAJOR, 2)
+    tir_set_dim(a, 0, 1024)
+    tir_set_dim(a, 1, 1024)
+    b = tir_input(TIR_DT_F32, TIR_LYT_ROWMAJOR, 2)
+    tir_set_dim(b, 0, 1024)
+    tir_set_dim(b, 1, 1024)
+    r = tir_binop(TIR_OP_ADD, a, b)
+    assert(r >= 0)
+    assert(tir_numel(r) == 1048576)
+    assert(tir_gpu_level(r) == GPU_LEVEL_WARP)
+    # Sprzatamy.
+    assert(target_set_gpu_hierarchy(0, 0, 0) == 0)
 }
 
 test "tir lowering: an f32 add maps to the f32 elementwise front" {

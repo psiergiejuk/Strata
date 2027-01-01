@@ -70,6 +70,19 @@ test "tensor_gpu lifecycle, batched MLP chain, and DEVICE_LOCAL VRAM staging" {
         assert(tensor_gpu.try_gpu_ewise_into(0, 0, 0, 0, 0.0) == 0)
         assert(tensor_gpu.try_gpu_ewise_into(0, 0, 0, 4, 0.0) == 0)
         assert(tensor_gpu.last_dispatch_device() == 0 and tensor_gpu.gpu_dispatch_count() == 0)
+        # Hierarchia wykonania GPU (Faza 5, item 4). Bez urzadzenia poziomow
+        # jest zero i `gpu_pick_level` musi odmowic dla kazdego rozmiaru -
+        # nawet dla 16M elementow. To jest to samo dno co po stronie
+        # kompilatora: zadna ze stron nie moze wymusic wysylki.
+        assert(tensor_gpu.gpu_hierarchy_levels() == 0)
+        assert(tensor_gpu.gpu_setup_cost() == 0)
+        assert(tensor_gpu.gpu_pick_level(1048576, 3) == 0)
+        assert(tensor_gpu.gpu_pick_level(0, 3) == 0)
+        assert(tensor_gpu.gpu_pick_level(-1, 3) == 0)
+        # Prosba o poziom wyzszy niz dostepny nie moze go wymusic.
+        assert(tensor_gpu.gpu_pick_level(1048576, 99) == 0)
+        assert(tensor_gpu.dispatch_gpu_ewise(0, 0, 0, 0, 0.0, 3) == 0)
+        assert(tensor_gpu.last_dispatch_level() == 0)
         assert(tensor_gpu.device_hash() == 0 and tensor_gpu.autotune("") == -1)
         assert(tensor_gpu.autotune_from_cache() == 0 and tensor_gpu.autotune_time_us(0) == 0)
         assert(tensor_gpu.to_fp16(0) == 0 and tensor_gpu.fp16_to_f32(0) == 0)
@@ -220,6 +233,27 @@ test "tensor_gpu lifecycle, batched MLP chain, and DEVICE_LOCAL VRAM staging" {
         assert(_close(e_out2, e_ref2, 32 * 48, 1e-3) == 1)
         assert(tensor_gpu.set_ewise_threshold(0) == 0)
         print("PASS tensor_gpu elementwise auto-dispatch (dispatches={tensor_gpu.gpu_dispatch_count()})")
+
+        # 6c) Hierarchia wykonania GPU (Faza 5, item 4): poziom zalezy od
+        # rozmiaru i od urzadzenia, nie tylko od obecnosci GPU. Test sprawdza
+        # tez, ze `dispatch_gpu_ewise` zapisuje poziom, ktorego naprawde
+        # uzylo - inaczej dump i runtime mowilyby dwie rozne rzeczy.
+        # 1536 elementow: jeden kernel, nigdy grid. To jest ten sam próg co
+        # po stronie kompilatora, i to nie przypadek - obie strony musza
+        # sie zgadzac, bo inaczej wybrany poziom nie ma wykonania.
+        assert(tensor_gpu.gpu_hierarchy_levels() >= 1)
+        lv_small = tensor_gpu.gpu_pick_level(1536, 3)
+        assert(lv_small == 1)
+        assert(tensor_gpu.gpu_setup_cost() > 0)
+        e_lvl = tensor_gpu.dispatch_gpu_ewise(e_out, e_a, e_b, 0, 0.0, 3)
+        assert(e_lvl == 1)
+        assert(tensor_gpu.last_dispatch_level() == lv_small)
+        assert(_close(e_out, e_ref, 32 * 48, 1e-3) == 1)
+        # Prosba o poziom, ktorego urzadzenie nie ma, jest skalowana w dol,
+        # a nie ignorowana: wysylka na nieobslugiwany poziom nie wystartuje.
+        lv_req = tensor_gpu.gpu_pick_level(1048576, 3)
+        assert(lv_req >= 1 and lv_req <= tensor_gpu.gpu_hierarchy_levels())
+        print("PASS tensor_gpu GPU execution hierarchy (levels={tensor_gpu.gpu_hierarchy_levels()}, small={lv_small}, large={lv_req})")
 
         # 7) GPU-resident row-wise NN ops: add_bias, softmax, softmax_causal, layernorm (pure + affine)
         b_cpu = tensor.from_f64_to_f32(tensor.rand_uniform_2d(1, 48, 44, 0.25))

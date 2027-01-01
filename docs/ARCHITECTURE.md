@@ -116,13 +116,13 @@ test "threshold and SIMD count" {
 | `48_verify.core` | 294 | Hardware-First IR verifier (experimental `--ir-pipeline`): MIR/LIR table checks, codes `E7100`–`E7109` (dormant unless the flag is on) |
 | `49_mir_opt.core` | 940 | Hardware-First portable MIR optimizations (Phase 3, experimental `--ir-pipeline`): constant folding/propagation, dead-code and unreachable-block elimination, CSE, copy propagation, plus the deterministic MIR dump used as the A/B oracle |
 | `50_emitters.core` | 1,149 | W^X ELF64 (+ `STRACAP` trailer), `--vulkan` dynamic ELF64, Windows PE32+ (+ dynamic IAT & optional `.rsrc` `.ico`) |
-| `53_target.core` | 345 | Hardware-First target descriptions (Phase 4, experimental `--ir-pipeline`): per-target register counts, vector width, FPU presence and operation costs used by the Phase 4 cost/legalization hooks |
+| `53_target.core` | 362 | Hardware-First target descriptions (Phase 4, experimental `--ir-pipeline`): per-target register counts, vector width, FPU presence and operation costs used by the Phase 4 cost/legalization hooks |
 | `54_lir_opt.core` | 309 | Target-aware LIR optimization (Phase 4): register pressure per class, vector width selection, instruction legalization, ABI call lowering |
 | `55_alloc.core` | 397 | Register allocation (Phase 4 item 7): linear-scan allocator over the LIR, separate free lists per register class, spills vregs that do not fit to numbered stack slots |
 | `56_schedule.core` | 482 | Instruction scheduling (Phase 4 item 8): list scheduler over one basic block at a time, orders ops by dependency height computed from the target per-op costs, never crosses a block boundary or reorders memory ops |
 | `57_ir_pipeline.core` | 1,149 | Drives the staged IR from the real token stream: HIR -> MIR -> LIR per recorded function, so --ir-pipeline verifies a NON-EMPTY IR instead of empty tables |
 | `58_tir_bridge.core` | 259 | HIR→TIR bridge (Phase 5, item 4): builds the tensor graph from the same HIR nodes MIR reads, plus the per-function pipeline stage 4 and the HIR→TIR map kept in `tir_op.hir_n`; sorted BEFORE `57_ir_pipeline.core` because the compiler has no forward references across files |
-| `60_tir.core` | 1,380 | Tensor IR (Phase 5): graph of tensor ops with shape/dtype/layout semantics, fusion legality, kernel selection that consults the Phase 4 target description, and the `E7201`–`E7204` verifier diagnostics |
+| `60_tir.core` | 1,480 | Tensor IR (Phase 5): graph of tensor ops with shape/dtype/layout semantics, fusion legality, kernel selection that consults the Phase 4 target description, and the `E7201`–`E7204` verifier diagnostics |
 | `61_x86_backend.core` | 1508 | LIR to x86-64 machine code (Phase 6): first path that emits runnable code from the staged IR instead of only verifying it; i64/f64 constants, ADD/SUB/MUL/DIV, signed compares, RET; refuses ops outside the subset |
 | `70_main.core` | 441 | CLI flag parser (`--icon`, `--target`, `--stack-budget`, `--log-*`) & entry |
 | `75_analysis.core` | 470 | Static analysis helpers (arena lifetime, thread-spawn heuristics, transitive effect contract enforcement `E2011` for `@no_alloc`/`@no_io`/`@no_syscall`/`@pure`) |

@@ -220,7 +220,13 @@ function file_limit(p) {
     # item 4) — `tir_gpu_level`, `tir_gpu_level_name` i pola `gpu_levels` /
     # `gpu_min_elems` w opisie celu. Plik ma 1380 linii; limit podniesiony
     # z zapasem, bo to jest ostatni otwarty element Fazy 5 w tym pliku.
-    if (p == "compiler/src/60_tir.core") return 1450
+    # 1600 (było 1450): hierarchia dostała koszt rozjazdu — `tir_gpu_level_cost`
+    # porównuje koszt ekwiwalentny poziomów, zamiast brać najgłębszy, na jaki
+    # pozwala urządzenie. Bez tego "im więcej równoległości, tym lepiej" jest
+    # falszywe: rozjazd gridu kosztuje stałą kwotę, i dla węzła blisko progu
+    # poziom 2 przegrywa z poziomem 1. Dwa testy pokazują, że drogi rozjazd
+    # schodzi do poziomu 1, a tani bierze poziom 3. Plik ma 1480 linii.
+    if (p == "compiler/src/60_tir.core") return 1600
     # 1620 (było 1550, czyli limit domyślny): `std/tensor_gpu.core` dostał
     # `try_gpu_ewise_into` — parę do `try_gpu_matmul_into`. Do tej pory
     # `should_use_gpu_ewise` było napisane, przetestowane i nie wołane przez
@@ -228,7 +234,13 @@ function file_limit(p) {
     # ~60 linii. Plik ma 1591 linii; limit podniesiony z zapasem, bo kolejne
     # operacje elementwise (softmax, layernorm) będą dochodzić do tej samej
     # ścieżki auto-dispatchu, a nie do nowego modułu.
-    if (p == "std/tensor_gpu.core") return 1620
+    # 1800 (było 1620): `std/tensor_gpu.core` dostał stronę runtime hierarchii
+    # wykonania GPU — `gpu_hierarchy_levels`, `gpu_setup_cost`,
+    # `gpu_pick_level`, `dispatch_gpu_ewise`. Kompilator wybiera poziom per
+    # węzeł, ale to runtime zna koszt rozjazdu konkretnego urządzenia
+    # (T4 vs llvmpipe), więc ostateczna decyzja o poziomie musi tu być.
+    # Plik ma 1718 linii; `_gt_disp` urosło z 32 do 48 B o pole poziomu.
+    if (p == "std/tensor_gpu.core") return 1800
     return 1550
 }
 function fn_limit(name) {
