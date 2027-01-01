@@ -52,22 +52,36 @@ done
 # When the machine has an NVIDIA GPU and no explicit --host was given, prefer the
 # stable label that already exists in the log. This is a naming choice, not a
 # measurement: the timing fields are untouched.
+# Which label does this machine already use in the log?
+#
+# It is looked up ONCE, before any backend is known, because the label must not
+# depend on the backend. The previous version looked up only cuda rows and then
+# applied the result only to cuda rows: on a machine with an NVIDIA GPU and no
+# --host, the `cpu` and `vulkan` rows got "nvidia-gpu-host" while the `cuda`
+# rows kept "Kaggle-Tesla-T4". That is the same machine under two names, which
+# is exactly the split this lookup exists to prevent - and --check then compares
+# each backend against nothing, because no baseline shares its label.
+#
+# The lookup covers every GPU backend (`cuda`, `vulkan`), so whichever one has
+# been recorded first supplies the name, and every row from this machine then
+# agrees on it.
+log_host_label() {
+    awk '
+        /"backend":"cuda"/ || /"backend":"vulkan"/ {
+            if (match($0, /"host":"[^"]*"/)) {
+                h = substr($0, RSTART + 8, RLENGTH - 9)
+                print h
+            }
+        }
+    ' "$LOG" 2>/dev/null | tail -1
+}
+
 if [ -n "$HOST_OVERRIDE" ]; then
     HOST_CPU="$HOST_OVERRIDE"
 else
     HOST_CPU="$(awk -F: '/model name/{gsub(/^[ \t]+|[ \t]+$/, "", $2); gsub(/[ \t]+/, " ", $2); print $2; exit}' /proc/cpuinfo 2>/dev/null || uname -m)"
     if [ -e /dev/nvidiactl ] || [ -e /dev/nvidia0 ]; then
-        # Reuse the label already used by GPU rows on this host, so one machine
-        # keeps one name across runs. Fall back to a generic label if the log has
-        # no GPU rows yet (first run on a new machine).
-        EXISTING_GPU_HOST="$(awk '
-            /"backend":"cuda"/ {
-                if (match($0, /"host":"[^"]*"/)) {
-                    h = substr($0, RSTART + 8, RLENGTH - 9)
-                    print h
-                }
-            }
-        ' "$LOG" 2>/dev/null | tail -1)"
+        EXISTING_GPU_HOST="$(log_host_label)"
         if [ -n "$EXISTING_GPU_HOST" ]; then
             HOST_CPU="$EXISTING_GPU_HOST"
         else

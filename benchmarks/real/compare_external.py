@@ -1657,11 +1657,20 @@ def main():
     # --- Emit REAL_BENCH lines so scripts/bench_real.sh --import can store these ---
     # Without this the comparison exists only in the terminal and is lost on the next
     # run. bench_real.sh --import reads "REAL_BENCH name=... backend=... " lines and
-    # appends them to benchmark_log.jsonl as backend="torch"/"tf".
+    # appends them to benchmark_log.jsonl as backend="torch"/"tf"/"llama".
     #
     # The metric is kept in ms, which is what bench_ml_* returns, and the unit is "ms"
     # so a reader knows these are not ops/s. median_us is the same value in
     # microseconds because bench_real.sh's JSONL schema requires it.
+    #
+    # WHY THE HOST LABEL HAS TO BE PASSED THROUGH. The imported rows are compared
+    # against STRATA rows by name AND host. bench_real.sh derives the host from
+    # /proc/cpuinfo (or from the label already present on GPU rows), so the
+    # compare run must pass the SAME label the STRATA run used, with --host.
+    # Without it the two runs record the same machine under two names and the
+    # comparison silently compares nothing: every ratio is computed against a
+    # different machine's baseline. The warning below prints the label that was
+    # used, so a mismatch is visible in the output instead of only in the JSONL.
     def emit_rb(backend, res):
         for b, ms in res.items():
             if b in ("device", "ver") or b.endswith("_graph"):
@@ -1674,6 +1683,41 @@ def main():
         emit_rb("torch", pt)
     if tf:
         emit_rb("tf", tf)
+    # llama.cpp is the third baseline, and it was measured, printed in the table
+    # above, and then dropped on the floor: `emit_rb` was called for torch and tf
+    # only. A baseline that is computed and never stored is not a baseline - it
+    # is a number on a screen that disappears when the terminal scrolls.
+    #
+    # It is emitted only when the harness actually ran (the function returns None
+    # when /tmp/strata_llama_bench is absent or g++ is missing), so a machine
+    # without llama.cpp adds nothing rather than a row of zeros.
+    if ll:
+        emit_rb("llama", ll)
+
+    # The host label is the one field that decides whether this comparison is
+    # usable at all, and it is the one field that can silently differ between the
+    # STRATA run and the compare run. Print it explicitly so a mismatch shows up
+    # in the terminal, not three files later in the JSONL.
+    # Default to the machine's own /proc/cpuinfo string, which is exactly what
+    # bench_real.sh uses when --host is not given. Reading it here rather than
+    # requiring the caller to set it means the label matches in the common case
+    # with nothing to remember; an explicit STRATA_BENCH_HOST overrides it for
+    # machines that already use a stable label in the log.
+    host = os.environ.get("STRATA_BENCH_HOST", "")
+    if not host:
+        try:
+            with open("/proc/cpuinfo") as f:
+                for line in f:
+                    if line.startswith("model name"):
+                        host = line.split(":", 1)[1].strip()
+                        break
+        except OSError:
+            host = ""
+    if host:
+        print(f"HOST_LABEL {host}")
+        print(f"IMPORT with: ./scripts/bench_real.sh --import <this-file> --host '{host}'")
+    else:
+        print("HOST_LABEL unknown — pass --host to bench_real.sh on BOTH the STRATA run and the import, or the rows will not share a name and --check will compare nothing.")
 
 if __name__ == "__main__":
     main()
