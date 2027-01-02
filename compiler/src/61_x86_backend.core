@@ -260,6 +260,11 @@ fn x86_intrinsic_id(off: i64) -> i64 {
     if tok_is(off, l, "__mem_st32") == 1 { return 20 }
     if tok_is(off, l, "f64_abs") == 1 { return 21 }
     if tok_is(off, l, "f64_sqrt") == 1 { return 22 }
+    if tok_is(off, l, "__mem_copy") == 1 { return 23 }
+    if tok_is(off, l, "__mem_fill") == 1 { return 24 }
+    if tok_is(off, l, "__sys_shm_alloc") == 1 { return 25 }
+    if tok_is(off, l, "__f32_get_at") == 1 { return 26 }
+    if tok_is(off, l, "__f32_set_at") == 1 { return 27 }
     return 0
 }
 
@@ -544,6 +549,72 @@ fn x86_lower_intrinsic(iid: i64, oi: i64) -> i64 {
         }
         emit_hex("F20F51C0")     # sqrtsd xmm0, xmm0
         x86_store_xmm0_slot(sd)
+        return 0
+    }
+    if iid == 23 {
+        # __mem_copy(dst, src, n): cld; rep movsb.
+        # Legacy robi to przez push/pop; w modelu slotowym ladujemy
+        # argumenty bezposrednio do rdi/rsi/rcx.
+        x86_load_arg_rax(0)
+        emit_hex("4889C7")   # mov rdi, rax
+        x86_load_arg_rax(1)
+        emit_hex("4889C6")   # mov rsi, rax
+        x86_load_arg_rax(2)
+        emit_hex("4889C1")   # mov rcx, rax
+        emit_hex("4885C9")   # test rcx, rcx
+        p = emit_jcc(0x8E)   # jle done
+        emit_hex("FCF3A4")   # cld; rep movsb
+        patch_rel32(p, g_code_len)
+        emit_hex("31C0")
+        return 0
+    }
+    if iid == 24 {
+        # __mem_fill(dst, val, n): cld; rep stosb.
+        x86_load_arg_rax(2)
+        emit_hex("4889C1")   # mov rcx, rax  (n)
+        x86_load_arg_rax(1)  # rax = val
+        x86_load_arg_rax(0)
+        emit_hex("4889C7")   # mov rdi, rax  (dst)
+        emit_hex("4885C9")   # test rcx, rcx
+        p = emit_jcc(0x8E)   # jle done
+        emit_hex("FCF3AA")   # cld; rep stosb
+        patch_rel32(p, g_code_len)
+        emit_hex("31C0")
+        return 0
+    }
+    if iid == 25 {
+        # __sys_shm_alloc(size): mmap(NULL, size, 3, 0x21, -1, 0)
+        # Bajty IDENTYCZNE z legacy (30_symbols_expr.core).
+        record_sc(9)
+        x86_load_arg_rax(0)
+        emit_hu32("4889C64831FF48C7C2", 3)
+        emit_hu32("49C7C2", 0x21)
+        emit_hu32("49C7C0", -1)
+        emit_hu32("4D31C948C7C0", 9)
+        emit_hex("0F05")
+        return 0
+    }
+    if iid == 26 {
+        # __f32_get_at(ptr, idx) -> f64 bits: cvtss2sd xmm0,[rdi+rsi*4]
+        sd = x86_slot(lir_op.dst[oi])
+        if sd < 0 { return 0 - 1 }
+        x86_load_arg_rax(0)
+        emit_hex("4889C7")   # mov rdi, rax
+        x86_load_arg_rax(1)
+        emit_hex("4889C6")   # mov rsi, rax
+        emit_hex("F30F5A04B766480F7EC0")
+        x86_store_rax_slot(sd)
+        return 0
+    }
+    if iid == 27 {
+        # __f32_set_at(ptr, idx, f64_bits)
+        x86_load_arg_rax(0)
+        emit_hex("4889C7")   # mov rdi, rax
+        x86_load_arg_rax(1)
+        emit_hex("4889C6")   # mov rsi, rax
+        x86_load_arg_rax(2)
+        emit_hex("4889C2")   # mov rdx, rax
+        emit_hex("66480F6EC2F20F5AC0F30F1104B731C0")
         return 0
     }
     return 0 - 1
