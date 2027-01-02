@@ -492,7 +492,22 @@ fn hir_build_if(ti: i64) -> i64 {
     if bt < g_tok_cnt and tok.kind[bt] == TOK_IDENT and _hir_tok_is_kw(bt, "else") == 1 {
         et = bt + 1
         if et >= g_tok_cnt { return 0 - 1 }
-        if tok.kind[et] == TOK_IDENT and _hir_tok_is_kw(et, "if") == 1 { return 0 - 1 }
+        # `else if (...)` to zagniezdzenie: `if c1 {A} else { if c2 {B} }`.
+        # W podzbiorze HIR reprezentujemy je jako cialo else zawierajace
+        # JEDEN wezel HIR_IF (zagniezdzony). Bez tej galazki kazde
+        # `else if` odmawialo cala funkcje - 1220 odmow na `if` w samych
+        # przykladach (np. std/ui_render.core: draw_button).
+        # Budujemy zagniezdzony if i dolaczamy go jako jedyny wezel else.
+        if tok.kind[et] == TOK_IDENT and _hir_tok_is_kw(et, "if") == 1 {
+            nested = hir_build_if(et)
+            if nested < 0 { return 0 - 1 }
+            # Cialo else = zagniezdzony wezel HIR_IF. Nie licznik n_else,
+            # bo backend czyta else jako lancuch po last_then - jeden wezel
+            # wystarczy, a jego wlasny lancuch (then/else) jest juz zbudowany.
+            hir_node.next[last_then] = nested
+            g_hir_end = bt
+            return hir_new(HIR_IF, HIR_TY_VOID, cond, first_then, n_then, ti, 0)
+        }
         if tok.kind[et] != TOK_LBRACE { return 0 - 1 }
         # Cialo else: zbieramy tak samo jak then, ale nie zwiekszamy n_then.
         first_else = HIR_NO_OPERAND
