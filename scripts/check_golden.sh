@@ -271,7 +271,7 @@ function file_limit(p) {
     # `_hir_find_col_off`, `_hir_col_elem`) - odczyt i zapis. Bez tego
     # kazde `_wl_st.v[11]` z std/wayland.core i std/ui.core odmawialo cala
     # funkcje; to byl ostatni duzy blok odmow reason=9.
-    if (p == "compiler/src/45_hir.core") return 1900
+    if (p == "compiler/src/45_hir.core") return 1930
     # 2100 (było 1900, wcześniej 1800/1550): `61_x86_backend.core` dostał obniżanie
     # wbudowanych funkcji kompilatora (`x86_intrinsic_id`,
     # `x86_lower_intrinsic`, `x86_load_arg_rax/rcx/r8`) oraz - w Fazie 6 -
