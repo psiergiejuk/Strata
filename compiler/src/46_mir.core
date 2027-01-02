@@ -61,6 +61,10 @@ fn mir_new_value(def_op: i64, ty: i64, kind: i64, aux: i64) -> i64 {
     mir_value.ty[v] = ty
     mir_value.kind[v] = kind
     mir_value.aux[v] = aux
+    # Nowa wartosc MIR = nowy vreg. Bez tego cache `lir_value_vreg` z
+    # poprzedniego przebiegu (albo poprzedniego testu) zwrocilby STARY vreg
+    # dla nowej wartosci, i definicja z uzyciem rozjechaly sie.
+    lir_value_vreg.vreg[v] = 0 - 1
     g_mir_val_cnt = v + 1
     return v
 }
@@ -511,15 +515,27 @@ fn mir_fn_next_cnt(cur: i64) -> i64 {
     return cur + 1
 }
 
+# Zeruje pule MIR. Wolane RAZ przed petla po funkcjach w
+# 57_ir_pipeline.core - nie wolno wolic jej w srodku petli.
+fn mir_reset_state() {
+    g_mir_fn_cnt = 0
+    g_mir_blk_cnt = 0
+    g_mir_op_cnt = 0
+    g_mir_val_cnt = 0
+    g_mir_phi_cnt = 0
+    g_mir_arg_cnt = 0
+}
+
 fn mir_build_program_fid(fid: i64) -> i64 {
-    if fid == 0 {
-        g_mir_fn_cnt = 0
-        g_mir_blk_cnt = 0
-        g_mir_op_cnt = 0
-        g_mir_val_cnt = 0
-        g_mir_phi_cnt = 0
-        g_mir_arg_cnt = 0
-    }
+    # Zerowanie licznikow jest WYLACZNIE w `mir_reset_state()`. Wczesniej
+    # bylo tutaj, na starcie kazdego wywolania, i to wyrzucalo wynik kazdej
+    # wczesniejszej funkcji: petla po funkcjach w 57_ir_pipeline.core wola
+    # te funkcje raz na funkcje, wiec pula `mir_op` zostawala z zerami, a
+    # pierwszy slot mial zawsze op=0, ktorego backend nie umie obnizyc.
+    #
+    # Nie wolamy `mir_build_program_fid(-1)` jako resetu: to nie jest reset,
+    # tylko budowa MIR dla calej puli HIR (fid < 0 = cala pula), ktora
+    # zatruje stan wlasnie tak samo jak brak resetu.
 
     hir_from = 0
     hir_to = g_hir_cnt - 1
@@ -531,14 +547,27 @@ fn mir_build_program_fid(fid: i64) -> i64 {
         return 0
     }
 
+    blk_start = g_mir_blk_cnt
+    val_start = g_mir_val_cnt
     entry = mir_build_fn_body(hir_from, hir_to, 0)
     if entry < 0 { return 0 - 1 }
+
+    # Przypisujemy funkcje IR do operacji i blokow, ktore wlasnie powstaly.
+    # Bez tego backend nie wie, ktore operacje naleza do ktorej funkcji -
+    # `lir_op.fn_id` byl pusty, a petla w x86_lower_all nigdy nie wybierala
+    # zadnej operacji (lowered=0, program robil nic).
+    mfi = g_mir_fn_cnt
+    bi = blk_start
+    loop bi < g_mir_blk_cnt {
+        mir_block.fn_id[bi] = mfi
+        bi += 1
+    }
 
     if g_mir_fn_cnt < 2048 {
         mir_fn.entry[g_mir_fn_cnt] = entry
         mir_fn.nparams[g_mir_fn_cnt] = 0
         mir_fn.ret_type[g_mir_fn_cnt] = hir_node.ty[hir_from]
-        mir_fn.first_val[g_mir_fn_cnt] = 0
+        mir_fn.first_val[g_mir_fn_cnt] = val_start
         if fid >= 0 and fid < 4096 {
             mir_fn.inl_expr[g_mir_fn_cnt] = fns.inl_expr[fid]
             mir_fn.src_fid[g_mir_fn_cnt] = fid

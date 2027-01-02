@@ -261,14 +261,18 @@ function file_limit(p) {
     # Plik ma 1556 linii; limit podniesiony z zapasem, bo komentarz opisujący
     # tę pułapkę jest dłuższy niż sam kod — i to on jest cenną częścią.
     if (p == "compiler/src/45_hir.core") return 1600
-    # 1800 (było 1550): `61_x86_backend.core` dostał obniżanie wbudowanych
-    # funkcji kompilatora (`x86_intrinsic_id`, `x86_lower_intrinsic`,
-    # `x86_load_arg_rax/rcx/r8`). Bez tego sciezka IR traktowala `__atomic_add`
-    # i spolke jako zwykle wywolania, resolver legacy nie znajdowal nazwy i
-    # rzucal E2002 - blokowalo to 21 z 42 przykladow. Plik ma 1736 linii;
-    # limit podniesiony z zapasem, bo kolejne wbudowane funkcje (`__sys_wx_exec`,
-    # `__sys_subprocess_run`, `__mem_copy`) beda dochodzic do tej samej warstwy.
-    if (p == "compiler/src/61_x86_backend.core") return 1800
+    # 1900 (było 1800, wcześniej 1550): `61_x86_backend.core` dostał obniżanie
+    # wbudowanych funkcji kompilatora (`x86_intrinsic_id`,
+    # `x86_lower_intrinsic`, `x86_load_arg_rax/rcx/r8`) oraz - w Fazie 6 -
+    # materializacje parametrow i starych (`x86_param_index`), zapis wyniku
+    # wywolania do slotu i epilog w `MIR_RET`. Bez tych trzech ostatnich
+    # sciezka IR emitowala kod, ktory czytal niezainicjalizowane sloty i
+    # wychodzil z funkcji przez `ret` bez `mov rsp,rbp; pop rbp` - program
+    # skakal pod 0x0 i padal z SIGSEGV przy kazdym wywolaniu. Plik ma 1863
+    # linie; limit podniesiony z zapasem, bo kolejne wbudowane funkcje
+    # (`__sys_wx_exec`, `__sys_subprocess_run`, `__mem_copy`) beda dochodzic
+    # do tej samej warstwy.
+    if (p == "compiler/src/61_x86_backend.core") return 1900
     return 1550
 }
 function fn_limit(name) {

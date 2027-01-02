@@ -125,6 +125,7 @@ var g_x86_slot_cnt: i64
 # Liczniki skoków do patchowania (bufory sa w 00_state.core). Deklarowane tutaj,
 # PRZED funkcjami, ktore ich uzywaja - inaczej E2001 "undeclared variable".
 var g_x86_br_cnt: i64
+var g_x86_refused_fn_cnt: i64
 var g_x86_jmp_cnt: i64
 
 # Alokuje slot dla vregu. Zwraca numer slotu (0-based) albo -1.
@@ -188,6 +189,29 @@ fn x86_intrinsic_id(off: i64) -> i64 {
     if tok_is(off, l, "__sys_shm_free") == 1 { return 9 }
     if tok_is(off, l, "__mem_ld64") == 1 { return 10 }
     if tok_is(off, l, "__mem_st64") == 1 { return 11 }
+    return 0
+}
+
+# Czy nazwa wywolania to wbudowana funkcja kompilatora (nie funkcja
+# uzytkownika)? Legacy obsluguje je w parserze (`parse_builtin_mem`,
+# `parse_builtin_atomic`, 30_symbols_expr.core) i NIE tworzy dla nich
+# relokacji. Jesli backend IR zarejestruje relokacje z taką nazwa, resolver
+# legacy nie znajdzie jej w `fns` i rzuci E2002 - nawet jesli funkcja jest
+# poprawna. Wszystkie wbudowane zaczynaja sie od `__`; `slice_from_raw` to
+# wyjatek bez podkreslnikow.
+fn x86_is_builtin_name(off: i64) -> i64 {
+    if off < 0 { return 0 }
+    if src[off] == 95 and src[off + 1] == 95 { return 1 }
+    l = _x86_name_len(off)
+    if tok_is(off, l, "slice_from_raw") == 1 { return 1 }
+    # Rzutowania i matematyka f64 z `parse_builtin_num` (30_symbols_expr.core)
+    # - tez nie sa funkcjami, tylko wbudowanymi instrukcjami.
+    if tok_is(off, l, "f64") == 1 { return 1 }
+    if tok_is(off, l, "i64") == 1 { return 1 }
+    if tok_is(off, l, "f64_abs") == 1 { return 1 }
+    if tok_is(off, l, "f64_bits") == 1 { return 1 }
+    if tok_is(off, l, "f64_from_bits") == 1 { return 1 }
+    if tok_is(off, l, "f64_sqrt") == 1 { return 1 }
     return 0
 }
 
@@ -328,6 +352,11 @@ fn x86_lower_call(oi: i64) -> i64 {
         if r == 0 { return 0 }
         # Nieznany identyfikator: spadamy do zwyklej sciezki relokacji.
     }
+    # Wbudowana funkcja, ktorej backend nie obniza: ODMOW, zamiast
+    # rejestrowac relokacje z nazwa, ktorej legacy nie zna w `fns`
+    # (to dawalo E2002 "undefined function '__mem_ld8'" na std/arena.core).
+    # Odmowa cofa cala funkcje do kopii legacy.
+    if x86_is_builtin_name(lir_op.b[oi]) == 1 { return 0 - 1 }
 
     # Liczba argumentow: przechodzimy lancuch raz.
     nargs = 0
@@ -380,6 +409,14 @@ fn x86_lower_call(oi: i64) -> i64 {
 
     # Sprzatniecie stosu: legacy robi `add rsp, nargs*8` po zwyklym wywolaniu.
     if nargs > 0 { emit_hu32("4881C4", nargs * 8) }
+
+    # WYNIK WYWOLANIA: trafia do rax (konwencja legacy), ale slot docelowy
+    # MUSI go dostac, zeby kolejna operacja (np. MIR_RET) mogla go odczytac.
+    # Bez tego zapisu wynik wywolania przepadal: `return f(3,4)` zwracalo
+    # zawartosc NIEZALEZALIZOWANEGO slotu, a program padal lub wychodzil
+    # z losowym kodem wyjscia.
+    sd = x86_slot(lir_op.dst[oi])
+    if sd >= 0 { x86_store_rax_slot(sd) }
     return 0
 }
 
@@ -410,7 +447,12 @@ fn x86_lower_op(oi: i64) -> i64 {
         if sd >= 0 {
             x86_load_rax_slot(sd)
         }
-        x86_ret()
+        # Epilog PRZED ret, nie tylko sam C3. Prolog robi
+        # `push rbp; mov rsp,rbp; sub rsp,frame`, wiec bez `mov rsp,rbp;
+        # pop rbp` instrukcja `ret` zdejmuje ADRES Z POWROTU ZE SRODKA
+        # RAMKI - czyli wartosc, ktorej nikt nie zapisal. Program skakal
+        # pod 0x0 i padal z SIGSEGV przy kazdym wywolaniu funkcji.
+        x86_fn_epilogue()
         return 0
     }
 
@@ -623,6 +665,51 @@ fn x86_fn_last_is_ret(fi: i64) -> i64 {
     return 0
 }
 
+# Numer parametru (0-based) dla zmiennej, ktorej nazwa zaczyna sie pod
+# offsetem `tok_off` w zrodle. `hir_node.aux` u HIR_VAR trzyma WLASNIE ten
+# offset - ale offset UZYCIA w ciele, nie deklaracji w sygnaturze. Dlatego
+# dopasowanie idzie po NAZWIE: najpierw znajdujemy token uzycia (po jego
+# poczatku), potem porownujemy jego dlugosc z kazdym identyfikatorem listy
+# parametrow.
+#
+# Leksykalizator nie rozroznia slow kluczowych od identyfikatorow (oba
+# kind=1), wiec nazwy parametrow rozpoznajemy po POZYCJI: sa to tokeny
+# identyfikatorow bezposrednio po `(` albo po `,` na poziomie listy.
+fn x86_param_index(fid: i64, tok_off: i64) -> i64 {
+    if fid < 0 or fid >= g_fn_cnt { return 0 - 1 }
+    ts = fns.tok_start[fid]
+    te = fns.tok_end[fid]
+    if ts < 0 or te > g_tok_cnt { return 0 - 1 }
+
+    # Dlugosc nazwy uzytej w ciele.
+    ul = 0
+    ui = ts
+    loop ui < te {
+        if tok.start[ui] == tok_off { ul = tok.length[ui]; break }
+        ui += 1
+    }
+    if ul <= 0 { return 0 - 1 }
+
+    # Przejscie do listy parametrow.
+    ti = ts
+    loop ti < te {
+        if tok.kind[ti] == TOK_LPAREN { ti += 1; break }
+        ti += 1
+    }
+    idx = 0
+    loop ti < te {
+        if tok.kind[ti] == TOK_RPAREN { return 0 - 1 }
+        if tok.kind[ti] == TOK_IDENT and tok.length[ti] == ul {
+            if tok.start[ti] == tok_off or spans_eq(tok.start[ti], ul, tok_off, ul) == 1 {
+                return idx
+            }
+        }
+        if tok.kind[ti] == TOK_COMMA { idx += 1 }
+        ti += 1
+    }
+    return 0 - 1
+}
+
 # Ramka dla jednej funkcji IR: sloty sa 8-bajtowe, a offset slotu i to
 # `-8 - i*8`, wiec potrzeba 8 bajtow na kazdy slot plus margines na wyrownanie.
 # Bez wyrownania do 16 bajtow wywolanie funkcji z ABI wymagajacym go
@@ -690,11 +777,52 @@ fn x86_lower_all() -> i64 {
 
     fi = 0
     lowered = 0
+    g_x86_refused_fn_cnt = 0
     loop fi < g_mir_fn_cnt {
         fid = mir_fn.src_fid[fi]
         if fid >= 0 and fid < g_fn_cnt {
             fn_start = g_code_len
+            br_before = g_x86_br_cnt
+            jmp_before = g_x86_jmp_cnt
+            cr_before = g_creloc_cnt
+            blk_before = 0
+            ok = 1
+
             x86_fn_prologue(x86_fn_frame_bytes())
+
+            # PARAMETRY: nic wczesniej nie ladowalo ich z wezwala do slotow.
+            # Wartosc MIR typu PARAM ma wlasny vreg/slot, ale ten slot
+            # pozostawal niezapisany - funkcja czytala smieci, a program
+            # padal. Ladujemy je tutaj, razem z prologiem.
+            vstart = mir_fn.first_val[fi]
+            vend = g_mir_val_cnt
+            if fi + 1 < g_mir_fn_cnt { vend = mir_fn.first_val[fi + 1] }
+            vv = vstart
+            loop vv < vend {
+                # STALE: wartosc MIR typu CONST tez ma wlasny slot, i ten slot
+                # tez nikt nie zapisuje. Bez tego `f(5)` pushowalo smieci.
+                if mir_value.kind[vv] == MIR_VK_CONST {
+                    sv = x86_slot(lir_value_vreg.vreg[vv])
+                    if sv >= 0 {
+                        emit_hex("B8")
+                        emit_u32(mir_value.aux[vv])
+                        x86_store_rax_slot(sv)
+                    }
+                }
+                if mir_value.kind[vv] == MIR_VK_PARAM {
+                    # aux to OFFSET zrodla nazwy, nie numer parametru.
+                    pidx = x86_param_index(fid, mir_value.aux[vv])
+                    if pidx >= 0 and pidx < 64 {
+                        sv = x86_slot(lir_value_vreg.vreg[vv])
+                        if sv >= 0 {
+                            # rax <- [rbp + 16 + 8*pidx]; [rbp - 8 - 8*sv] <- rax
+                            x86_load_arg_rax(pidx)
+                            x86_store_rax_slot(sv)
+                        }
+                    }
+                }
+                vv += 1
+            }
 
             oi = 0
             loop oi < g_lir_op_cnt {
@@ -704,12 +832,44 @@ fn x86_lower_all() -> i64 {
                         if x86_block_off.v[bi] < 0 { x86_block_off.v[bi] = g_code_len }
                     }
                     r = x86_lower_op(oi)
-                    if r < 0 { return 0 - 1 }
-                    lowered = lowered + 1
+                    if r < 0 { ok = 0 }
+                    if ok == 1 { lowered = lowered + 1 }
                 }
                 oi += 1
             }
 
+            if ok == 0 {
+                # (blok odmowy - patrz ponizej)
+                # COFAMY cala funkcje, nie tylko ostatnia operacje.
+                #
+                # Bez tego artefakt zawiera czesciowa kopie IR, a fns.code_off
+                # juz na niia wskazuje (albo wskazywalby, gdyby nastepna
+                # funkcja przeszla). Stub wejscia wola funkcje, ktorej cialo
+                # urwało sie w polowie instrukcji - to jest dokladnie ten
+                # przypadek, ktory dawal segfault przy `print`, `core1 fn` i
+                # indeksowaniu tablicy: konstrukcja nie miala reprezentacji
+                # w HIR, wiec kopii IR brakowalo jej czesci, a nikt nie
+                # odmawial obnizania.
+                #
+                # Odmowa jest lepsza niz emitowanie: legacy juz wyemitowalo
+                # pelna funkcje wczesniej, wiec po cofnieciu fns.code_off
+                # zostaje na niej i program dziala.
+                g_code_len = fn_start
+                g_x86_br_cnt = br_before
+                g_x86_jmp_cnt = jmp_before
+                # Relokacje z odmowionej funkcji musza tez zniknac: inaczej
+                # resolver legacy widzialby wywolania, ktorych kopii IR juz
+                # nie ma, i raportowal E2002 z imionami, ktorych nigdy nie
+                # powinien byl zobaczyc.
+                g_creloc_cnt = cr_before
+                # Bloki tej funkcji wrocic do stanu "nie wyemitowany".
+                bi2 = 0
+                loop bi2 < 8192 {
+                    if x86_block_off.v[bi2] >= fn_start { x86_block_off.v[bi2] = 0 - 1 }
+                    bi2 += 1
+                }
+                g_x86_refused_fn_cnt = g_x86_refused_fn_cnt + 1
+            } else {
             # Epilog TYLKO gdy ostatnia operacja funkcji nie jest RET.
             # RET juz emituje C3; dodanie epilogu daje drugi C3 i `ret` w
             # srodku kodu - funkcja wraca po pierwszym, a reszta nigdy nie
@@ -721,6 +881,7 @@ fn x86_lower_all() -> i64 {
             # Publikujemy offset w fns[], zeby call_relocs wola kod IR.
             fns.code_off[fid] = fn_start
             mir_fn.code_off[fi] = fn_start
+            }
         }
         fi += 1
     }

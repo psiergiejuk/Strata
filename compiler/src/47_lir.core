@@ -84,9 +84,15 @@ fn lir_new_op(op: i64, dst: i64, a: i64, b: i64, block: i64, flags: i64, src_tok
 # Tworzy vreg dla wartosci MIR: typ i klasa wynikowe z mir_value.
 fn lir_vreg_from_mir_value(mv: i64) -> i64 {
     if mv < 0 or mv >= g_mir_val_cnt { return LIR_NONE }
+    # PAMIEC MAPOWANIA: ta sama wartosc MIR zawsze ten sam vreg. Bez tego
+    # kazde uzycie robilo nowy vreg, a definicja i uzycie rozjezdzaly sie
+    # (wynik wywolania w slocie A, MIR_RET czytal slot B).
+    if lir_value_vreg.vreg[mv] >= 0 { return lir_value_vreg.vreg[mv] }
     ty = mir_value.ty[mv]
     cls = lir_class_for_ty(ty)
-    return lir_new_vreg(ty, cls)
+    v = lir_new_vreg(ty, cls)
+    if v >= 0 { lir_value_vreg.vreg[mv] = v }
+    return v
 }
 
 var g_lir_arg_cnt: i64 = 0
@@ -127,7 +133,16 @@ fn lir_lower_op(mi: i64) -> i64 {
             last_arg = q
             p = mir_arg.next[p]
         }
-        return lir_new_op(MIR_CALL, dst, first_arg, mir_op.b[mi], mir_op.block[mi], LIR_F_ABI_CALL, mir_op.src_tok[mi])
+        oc = lir_new_op(MIR_CALL, dst, first_arg, mir_op.b[mi], mir_op.block[mi], LIR_F_ABI_CALL, mir_op.src_tok[mi])
+        # Ta gałąz wraca WESOLEJ niz reszta funkcji, wiec bez tego wywolania
+        # wywolanie funkcji ladowaloby w zlej funkcji IR (fn_id z bloku
+        # poprzedniej funkcji). Backend wybiera operacje po fn_id, wiec
+        # wywolanie po prostu znikalo z ciala funkcji, ktora je robila.
+        if oc >= 0 {
+            blk = mir_op.block[mi]
+            if blk >= 0 and blk < g_mir_blk_cnt { lir_op.fn_id[oc] = mir_block.fn_id[blk] }
+        }
+        return oc
     }
 
     # vreg dla operandów.
@@ -176,7 +191,13 @@ fn lir_lower_op(mi: i64) -> i64 {
     if mir_op.op[mi] == MIR_RET { flags = LIR_F_ABI_RET }
     if mir_op.op[mi] == MIR_CALL { flags = LIR_F_ABI_CALL }
 
-    return lir_new_op(mir_op.op[mi], dst, a, b, mir_op.block[mi], flags, mir_op.src_tok[mi])
+    oi2 = lir_new_op(mir_op.op[mi], dst, a, b, mir_op.block[mi], flags, mir_op.src_tok[mi])
+    if oi2 >= 0 {
+        # Backend wybiera operacje po fn_id, a blok MIR juz go zna.
+        blk = mir_op.block[mi]
+        if blk >= 0 and blk < g_mir_blk_cnt { lir_op.fn_id[oi2] = mir_block.fn_id[blk] }
+    }
+    return oi2
 }
 
 # Obniża caly MIR do LIR (plaski strumien, kolejnosc zachowana).
@@ -185,6 +206,13 @@ fn lir_lower_all() -> i64 {
     g_lir_vreg_cnt = 0
     g_lir_op_cnt = 0
     g_lir_arg_cnt = 0
+    # Mapa wartosc->vreg musi byc swieza, inaczej stary vreg z poprzedniego
+    # przebiegu zostalby uzyty po resecie licznikow.
+    i = 0
+    loop i < g_mir_val_cnt {
+        lir_value_vreg.vreg[i] = 0 - 1
+        i += 1
+    }
     lowered = 0
     mi = 0
     loop mi < g_mir_op_cnt {
