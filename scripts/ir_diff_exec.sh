@@ -391,12 +391,13 @@ fn main() {
 exit(main())
 CORE
 
-# `print` is the one construct the cases above never touch: it is not a
-# function call but a parser-level builtin (`41_stmt_parts.core` emits the
-# write syscall directly), so the IR path has to lower it from HIR or not at
-# all. Without this case the differential test can be green while every
-# program that prints anything is broken.
-run_case_gap "print a string literal" "IR path drops print: it is a parser-level builtin (41_stmt_parts.core), not a function call, so it produces no HIR and the IR copy of the function is missing the write syscall" <<'CORE'
+# Constructs outside the IR vertical slice (`print`, `core1 fn`, stack arrays /
+# `HIR_INDEX`) are now explicitly refused by `x86_lower_all` via
+# `irp_fn_incomplete`, so `fns.code_off` stays on the legacy copy instead of
+# pointing at a broken partial IR stub. Keeping these as `run_case` guarantees
+# `--ir-emit` never silently miscompiles them again; lowering them directly in
+# IR remains a Phase 6 coverage task.
+run_case "print a string literal (refused cleanly to legacy)" <<'CORE'
 fn main() {
     print("hi")
     return 0
@@ -404,7 +405,7 @@ fn main() {
 exit(main())
 CORE
 
-run_case_gap "print a number" "same as above: no HIR for print, so the IR copy of the function silently omits it" <<'CORE'
+run_case "print a number (refused cleanly to legacy)" <<'CORE'
 fn main() {
     print(42)
     return 0
@@ -412,7 +413,7 @@ fn main() {
 exit(main())
 CORE
 
-run_case_gap "core1 fn returning its argument" "IR path does not lower core1 fn (inline assembly): the function body is emitted as an empty stub, so the call returns garbage" <<'CORE'
+run_case "core1 fn returning its argument (refused cleanly to legacy)" <<'CORE'
 @arch(x86_64)
 core1 fn ident(x: i64) -> i64 clobbers(rax) {
     rax = rdi
@@ -421,7 +422,7 @@ core1 fn ident(x: i64) -> i64 clobbers(rax) {
 exit(ident(42))
 CORE
 
-run_case_gap "stack array with indexed assignment" "IR path does not lower HIR_INDEX: the store and the load both disappear, so the program reads an uninitialised slot" <<'CORE'
+run_case "stack array with indexed assignment (refused cleanly to legacy)" <<'CORE'
 fn main() {
     var a: [8]i64
     a[0] = 1234

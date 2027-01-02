@@ -164,6 +164,7 @@ fn mir_binop_opcode(aux: i64, ty: i64) -> i64 {
     if aux == 2 { return MIR_SUB }
     if aux == 3 { return MIR_MUL }
     if aux == 4 { return MIR_DIV }
+    if aux == 5 { return MIR_MOD }
     return MIR_NONE
 }
 
@@ -327,6 +328,33 @@ fn mir_build_fn(hir_n: i64) -> i64 {
 #
 #
 #
+# Czy wezel `idx` jest dzieckiem innego wezla w zakresie `hir_from..hir_to`
+# (przez `a`, `b` albo `next`)? Wezly cial `if`/`loop` powstaja w puli PRZED
+# wezlem `HIR_IF`/`HIR_LOOP`, wiec liniowy przebieg `mir_build_fn_body` musi
+# pomijac dzieci - inaczej trafia na `HIR_RET` ze srodka `if` zanim zbuduje
+# sam warunek i zwraca za wczesnie.
+fn _mir_is_child(idx: i64, hir_from: i64, hir_to: i64) -> i64 {
+    j = hir_from
+    loop j <= hir_to {
+        if j != idx {
+            if hir_node.a[j] == idx { return 1 }
+            if hir_node.b[j] == idx { return 1 }
+            jk = hir_node.kind[j]
+            if jk == HIR_IF or jk == HIR_LOOP or jk == HIR_CALL {
+                c = hir_node.b[j]
+                steps = 0
+                loop c >= 0 and steps < 512 {
+                    if c == idx { return 1 }
+                    c = hir_node.next[c]
+                    steps += 1
+                }
+            }
+        }
+        j += 1
+    }
+    return 0
+}
+
 fn mir_build_fn_body(hir_from: i64, hir_to: i64, src_tok: i64) -> i64 {
     entry = mir_new_block()
     if entry < 0 { return MIR_NONE }
@@ -335,6 +363,10 @@ fn mir_build_fn_body(hir_from: i64, hir_to: i64, src_tok: i64) -> i64 {
     terminated = 0
     last_val = MIR_NONE
     loop cur >= 0 and cur <= hir_to {
+        if _mir_is_child(cur, hir_from, hir_to) == 1 {
+            cur += 1
+            continue
+        }
         k = hir_node.kind[cur]
         if k == HIR_RET {
             rv = hir_node.a[cur]
@@ -486,28 +518,62 @@ fn mir_build_if(hir_n: i64, preheader: i64) -> i64 {
         mir_block.succ_f[preheader] = merge_blk
     }
 
+    else_start = cur
     cur = first_then
     i = 0
+    then_term = 0
     loop i < n_then {
         if cur < 0 { return MIR_NONE }
+        if hir_node.kind[cur] == HIR_RET {
+            rv = hir_node.a[cur]
+            ret_v = MIR_NONE
+            if rv >= 0 {
+                ret_v = mir_build_value(rv, then_blk)
+                if ret_v < 0 { return MIR_NONE }
+            }
+            oi = mir_new_op(MIR_RET, hir_node.ty[cur], MIR_NONE, ret_v, MIR_NONE, then_blk, hir_node.src_tok[cur])
+            if oi < 0 { return MIR_NONE }
+            mir_block_add_op(then_blk, oi)
+            then_term = 1
+            break
+        }
         v = mir_build_value(cur, then_blk)
         cur = hir_node.next[cur]
         i += 1
     }
-    j_then = mir_new_op(MIR_JUMP, HIR_TY_VOID, MIR_NONE, merge_blk, MIR_NONE, then_blk, hir_node.src_tok[hir_n])
-    if j_then < 0 { return MIR_NONE }
-    mir_block_add_op(then_blk, j_then)
-    mir_block.succ_t[then_blk] = merge_blk
+    if then_term == 0 {
+        j_then = mir_new_op(MIR_JUMP, HIR_TY_VOID, MIR_NONE, merge_blk, MIR_NONE, then_blk, hir_node.src_tok[hir_n])
+        if j_then < 0 { return MIR_NONE }
+        mir_block_add_op(then_blk, j_then)
+        mir_block.succ_t[then_blk] = merge_blk
+    }
 
     if has_else == 1 {
+        cur = else_start
+        else_term = 0
         loop cur >= 0 {
+            if hir_node.kind[cur] == HIR_RET {
+                rv = hir_node.a[cur]
+                ret_v = MIR_NONE
+                if rv >= 0 {
+                    ret_v = mir_build_value(rv, else_blk)
+                    if ret_v < 0 { return MIR_NONE }
+                }
+                oi = mir_new_op(MIR_RET, hir_node.ty[cur], MIR_NONE, ret_v, MIR_NONE, else_blk, hir_node.src_tok[cur])
+                if oi < 0 { return MIR_NONE }
+                mir_block_add_op(else_blk, oi)
+                else_term = 1
+                break
+            }
             v = mir_build_value(cur, else_blk)
             cur = hir_node.next[cur]
         }
-        j_else = mir_new_op(MIR_JUMP, HIR_TY_VOID, MIR_NONE, merge_blk, MIR_NONE, else_blk, hir_node.src_tok[hir_n])
-        if j_else < 0 { return MIR_NONE }
-        mir_block_add_op(else_blk, j_else)
-        mir_block.succ_t[else_blk] = merge_blk
+        if else_term == 0 {
+            j_else = mir_new_op(MIR_JUMP, HIR_TY_VOID, MIR_NONE, merge_blk, MIR_NONE, else_blk, hir_node.src_tok[hir_n])
+            if j_else < 0 { return MIR_NONE }
+            mir_block_add_op(else_blk, j_else)
+            mir_block.succ_t[else_blk] = merge_blk
+        }
     }
 
     return merge_blk
@@ -545,6 +611,23 @@ fn mir_build_loop(hir_n: i64, preheader: i64) -> i64 {
 
     exit_blk = mir_new_block()
     if exit_blk < 0 { return MIR_NONE }
+
+    # Dla petli `for i in lo..hi` (flags == 1) inicjalizujemy licznik w preheaderze.
+    # Bez tego zagniezdzona petla `for j in 0..3` nie zeruje `j` w drugiej iteracji
+    # zewnetrznej petli i wykonuje sie tylko raz.
+    if hir_node.flags[hir_n] == 1 and cond_hir >= 0 and hir_node.a[cond_hir] >= 0 {
+        iv_v = mir_build_value(hir_node.a[cond_hir], preheader)
+        lo_imm = 0
+        lo_t = hir_node.src_tok[hir_n] + 3
+        if lo_t >= 0 and lo_t < g_tok_cnt and tok.kind[lo_t] == TOK_INT {
+            lo_imm = tok.ival[lo_t]
+        }
+        c_lo = mir_new_value(MIR_NONE, HIR_TY_I64, MIR_VK_CONST, lo_imm)
+        if iv_v >= 0 and c_lo >= 0 {
+            init_op = mir_new_op(MIR_COPY, HIR_TY_I64, iv_v, c_lo, MIR_NONE, preheader, hir_node.src_tok[hir_n])
+            if init_op >= 0 { mir_block_add_op(preheader, init_op) }
+        }
+    }
 
     j_pre = mir_new_op(MIR_JUMP, HIR_TY_VOID, MIR_NONE, hdr, MIR_NONE, preheader, hir_node.src_tok[hir_n])
     if j_pre < 0 { return MIR_NONE }

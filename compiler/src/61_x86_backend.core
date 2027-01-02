@@ -212,6 +212,7 @@ fn x86_is_builtin_name(off: i64) -> i64 {
     if tok_is(off, l, "f64_bits") == 1 { return 1 }
     if tok_is(off, l, "f64_from_bits") == 1 { return 1 }
     if tok_is(off, l, "f64_sqrt") == 1 { return 1 }
+    if tok_is(off, l, "print") == 1 { return 1 }
     return 0
 }
 
@@ -492,7 +493,7 @@ fn x86_lower_op(oi: i64) -> i64 {
         return 0
     }
 
-    if op == MIR_ADD or op == MIR_SUB or op == MIR_MUL or op == MIR_DIV {
+    if op == MIR_ADD or op == MIR_SUB or op == MIR_MUL or op == MIR_DIV or op == MIR_MOD {
         # KOLEJNOSC OPERANDOW JEST ISTOTNA. `sub rax, rcx` liczy rax-rcx,
         # a `idiv rcx` liczy rax/rcx, wiec przed wykonaniem MUSI byc
         # rax = a i rcx = b. Wczesniej ladowano a do rax, przenoszono do rcx,
@@ -512,6 +513,11 @@ fn x86_lower_op(oi: i64) -> i64 {
         if op == MIR_SUB { x86_sub_rax_rcx() }
         if op == MIR_MUL { x86_imul_rax_rcx() }
         if op == MIR_DIV { x86_idiv_rax_rcx() }
+        if op == MIR_MOD {
+            x86_idiv_rax_rcx()
+            # mov rax, rdx — 48 89 D0 (reszta z idiv jest w rdx)
+            emit_hex("4889D0")
+        }
         # Zapisz wynik do slotu vregu docelowego.
         sd = x86_slot(lir_op.dst[oi])
         if sd < 0 { return 0 - 1 }
@@ -833,6 +839,14 @@ fn x86_lower_all() -> i64 {
     loop fi < g_mir_fn_cnt {
         fid = mir_fn.src_fid[fi]
         if fid >= 0 and fid < g_fn_cnt {
+            # Funkcja z konstrukcjami spoza podzbioru HIR (np. `print`, `core1 fn`,
+            # `var a: [8]i64`, `a[i]`): odmawiamy jawnie ZANIM wyemitujemy
+            # cokolwiek, zeby `fns.code_off[fid]` zostalo na pelnej kopii legacy.
+            if irp_fn_incomplete.v[fid] != 0 {
+                g_x86_refused_fn_cnt = g_x86_refused_fn_cnt + 1
+                fi += 1
+                continue
+            }
             fn_start = g_code_len
             br_before = g_x86_br_cnt
             jmp_before = g_x86_jmp_cnt
@@ -1959,4 +1973,44 @@ test "x86 intrinsic: the name is matched from the source buffer" {
     src[1023] = 110
     src[1024] = 0
     assert(x86_intrinsic_id(1020) == 0)
+}
+
+test "x86 backend: incomplete function is refused and keeps legacy code_off" {
+    g_fn_cnt = 1
+    fns.code_off[0] = 777
+    irp_fn_incomplete.v[0] = 1
+    g_mir_fn_cnt = 1
+    mir_fn.src_fid[0] = 0
+    mir_fn.first_val[0] = 0
+    g_mir_val_cnt = 0
+    g_lir_vreg_cnt = 0
+    g_lir_op_cnt = 0
+    g_code_len = 100
+    x86_lower_all()
+    assert(g_x86_refused_fn_cnt == 1)
+    assert(fns.code_off[0] == 777)
+    assert(g_code_len == 100)
+    irp_fn_incomplete.v[0] = 0
+}
+
+test "x86 backend: MIR_MOD emits idiv + mov rax, rdx" {
+    g_lir_vreg_cnt = 3
+    lir_vreg.ty[0] = HIR_TY_I64
+    lir_vreg.ty[1] = HIR_TY_I64
+    lir_vreg.ty[2] = HIR_TY_I64
+    g_x86_slot_cnt = 0
+    x86_slot_of.v[0] = 0 - 1
+    x86_slot_of.v[1] = 0 - 1
+    x86_slot_of.v[2] = 0 - 1
+    x86_slot(0)
+    x86_slot(1)
+    x86_slot(2)
+    g_lir_op_cnt = 1
+    lir_op.op[0] = MIR_MOD
+    lir_op.dst[0] = 2
+    lir_op.a[0] = 0
+    lir_op.b[0] = 1
+    g_code_len = 0
+    assert(x86_lower_op(0) == 0)
+    assert(g_code_len > 0)
 }

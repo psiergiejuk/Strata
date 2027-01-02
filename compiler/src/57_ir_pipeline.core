@@ -293,11 +293,24 @@ fn _irp_build_fn_hir(fi: i64) -> i64 {
     # jest bezpieczne: w pliku bez funkcji (skrypcie) zasieg obejmuje caly program
     # i znaleziony nawias moze pochodzic z pozniejszej konstrukcji - wtedy pomijamy
     # realne instrukcje. Dokladnie to zepsulo `modules_demo` i `game_platformer_demo`.
+    irp_fn_incomplete.v[fi] = 0
+    g_hir_skipped = 0
     ti = ts
+    # `parse_core1_fn` ustawia `fns.tok_start` na slowo `fn`, a poprzedni token
+    # (`ts - 1`) to `core1`. Funkcja `core1 fn` ma cialo w asemblerze inline bez
+    # reprezentacji HIR - oznaczamy ja jako niekompletna, zeby backend IR ja
+    # odmowil i zostawil kopie legacy zamiast emitowac pusty stub.
+    if ts > 0 and tok.kind[ts - 1] == TOK_IDENT and _irp_tok_is(ts - 1, "core1") == 1 {
+        irp_fn_incomplete.v[fi] = 1
+    }
     if ts < te and tok.kind[ts] == TOK_IDENT and _irp_tok_is(ts, "fn") == 1 {
         loop ti < te {
             if tok.kind[ti] == TOK_LBRACE { ti += 1; break }
             ti += 1
+        }
+    } else {
+        if ts < te and tok.kind[ts] == TOK_IDENT and _irp_tok_is(ts, "core1") == 1 {
+            irp_fn_incomplete.v[fi] = 1
         }
     }
 
@@ -317,6 +330,7 @@ fn _irp_build_fn_hir(fi: i64) -> i64 {
             ret = hir_build_return(ti)
             if ret < 0 {
                 g_irp_skipped = g_irp_skipped + 1
+                irp_fn_incomplete.v[fi] = 1
                 ti += 1
                 continue
             }
@@ -325,8 +339,23 @@ fn _irp_build_fn_hir(fi: i64) -> i64 {
             if g_hir_end > ti { ti = g_hir_end } else { ti += 1 }
             continue
         }
+        # `print` jest wbudowanym poleceniem parsera (41_stmt_parts.core), nie
+        # funkcja uzytkownika - nie ma reprezentacji w HIR, wiec funkcja musi
+        # zostac oznaczona jako niekompletna, by backend IR oddal ja legacy.
+        if _irp_tok_is(ti, "print") == 1 {
+            g_irp_skipped = g_irp_skipped + 1
+            irp_fn_incomplete.v[fi] = 1
+            ti += 1
+            continue
+        }
         if _irp_is_outside_subset(ti) == 1 {
-            # Konstrukcja spoza podzbioru: pomijamy sam token i idziemy dalej.
+            # Konstrukcja spoza podzbioru: biale znaki i nawiasy blokowe nie
+            # czynia funkcji niekompletna, ale slowa kluczowe (`var`, `match`,
+            # `core1`, `while`, ...) oznaczaja utracona tresc funkcji.
+            ok_tok = tok.kind[ti]
+            if ok_tok != TOK_NEWLINE and ok_tok != TOK_EOF and ok_tok != TOK_LBRACE and ok_tok != TOK_RBRACE {
+                irp_fn_incomplete.v[fi] = 1
+            }
             ti += 1
             continue
         }
@@ -362,6 +391,7 @@ fn _irp_build_fn_hir(fi: i64) -> i64 {
             iff = hir_build_if(ti)
             if iff < 0 {
                 g_irp_skipped = g_irp_skipped + 1
+                irp_fn_incomplete.v[fi] = 1
                 ti += 1
                 continue
             }
@@ -377,6 +407,7 @@ fn _irp_build_fn_hir(fi: i64) -> i64 {
             fr = hir_build_for(ti)
             if fr < 0 {
                 g_irp_skipped = g_irp_skipped + 1
+                irp_fn_incomplete.v[fi] = 1
                 ti += 1
                 continue
             }
@@ -390,6 +421,7 @@ fn _irp_build_fn_hir(fi: i64) -> i64 {
             if ln < 0 {
                 # Skladnia poza podzbiorem: pomijamy token i idziemy dalej.
                 g_irp_skipped = g_irp_skipped + 1
+                irp_fn_incomplete.v[fi] = 1
                 ti += 1
                 continue
             }
@@ -405,6 +437,7 @@ fn _irp_build_fn_hir(fi: i64) -> i64 {
         if n < 0 {
             # Nie udalo sie zbudowac: pomijamy ten token i kontynuujemy.
             g_irp_skipped = g_irp_skipped + 1
+            irp_fn_incomplete.v[fi] = 1
             ti += 1
             continue
         }
@@ -416,6 +449,10 @@ fn _irp_build_fn_hir(fi: i64) -> i64 {
         } else {
             ti += 1
         }
+    }
+
+    if g_hir_skipped > 0 {
+        irp_fn_incomplete.v[fi] = 1
     }
 
     # Zapisujemy zakres. `hir_from` moze byc rowny g_hir_cnt, gdy funkcja nie
@@ -658,50 +695,6 @@ fn ir_pipeline_run() {
         irp_discard_end()
     } else {
         x86_lower_all()
-        q = 0
-        loop q < g_mir_op_cnt {
-            print("OP ")
-            print(q)
-            print(" o")
-            print(mir_op.op[q])
-            print(" a")
-            print(mir_op.a[q])
-            print(" b")
-            print(mir_op.b[q])
-            print(" d")
-            print(mir_op.dst[q])
-            print("\n")
-            q += 1
-        }
-        print("HIRC ")
-        print(g_hir_cnt)
-        print("\n")
-        q = 0
-        loop q < g_hir_cnt {
-            print("H ")
-            print(q)
-            print(" k")
-            print(hir_node.kind[q])
-            print(" a")
-            print(hir_node.a[q])
-            print(" b")
-            print(hir_node.b[q])
-            print(" x")
-            print(hir_node.aux[q])
-            print(" n")
-            print(hir_node.next[q])
-            print("\n")
-            q += 1
-        }
-        print("VALS ")
-        q = 0
-        loop q < g_mir_val_cnt {
-            print(q)
-            print(" k")
-            print(mir_value.kind[q])
-            print("\n")
-            q += 1
-        }
     }
 }
 
@@ -1209,4 +1202,46 @@ test "optimisations: the allocation stage runs after lowering" {
     n = ir_pipeline_build()
     assert(n >= 0)
     assert(g_irp_errors == 0)
+}
+
+test "incomplete fn: print and core1 mark the function incomplete for IR refusal" {
+    # `print` w ciele funkcji musi ustawic irp_fn_incomplete, zeby backend IR
+    # odmowil funkcji zamiast emitowac kopie bez syscalla write.
+    src[2000] = 112
+    src[2001] = 114
+    src[2002] = 105
+    src[2003] = 110
+    src[2004] = 116
+    g_tok_cnt = 1
+    tok.kind[0] = TOK_IDENT
+    tok.start[0] = 2000
+    tok.length[0] = 5
+    g_fn_cnt = 1
+    fns.tok_start[0] = 0
+    fns.tok_end[0] = 1
+    g_hir_cnt = 0
+    _irp_build_fn_hir(0)
+    assert(irp_fn_incomplete.v[0] == 1)
+
+    # `core1 fn`: ts wskazuje na `fn`, ts-1 na `core1`.
+    src[2010] = 99
+    src[2011] = 111
+    src[2012] = 114
+    src[2013] = 101
+    src[2014] = 49
+    src[2020] = 102
+    src[2021] = 110
+    g_tok_cnt = 2
+    tok.kind[0] = TOK_IDENT
+    tok.start[0] = 2010
+    tok.length[0] = 5
+    tok.kind[1] = TOK_IDENT
+    tok.start[1] = 2020
+    tok.length[1] = 2
+    g_fn_cnt = 1
+    fns.tok_start[0] = 1
+    fns.tok_end[0] = 2
+    g_hir_cnt = 0
+    _irp_build_fn_hir(0)
+    assert(irp_fn_incomplete.v[0] == 1)
 }

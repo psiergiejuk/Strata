@@ -89,6 +89,9 @@ var TOK_FLOAT: i64 = 40
 
 # --- Licznik wezlow HIR (0 = pusty). Wlasiciel: ten plik; czytany przez weryfikator. ---
 var g_hir_cnt: i64
+# Ile konstrukcji pominieto w trakcie budowania HIR biezacej funkcji (np. wewnatrz
+# _hir_scan_body). Resetowane przed kazda funkcja w 57_ir_pipeline.core.
+var g_hir_skipped: i64
 
 # Czy token o danym indeksie jest slowem kluczowym o podanym tekscie.
 # Wzorowany na tok_is() z 30_symbols_expr.core (leksykalizator nie ma tabeli slow).
@@ -102,8 +105,8 @@ fn hir_tok_is(tidx: i64, w: []u8) -> i64 {
     return __mem_eq(src.ptr + s, w.ptr, l)
 }
 
-# Czy token o danym indeksie to operator binarny arytmetyczny (+, -, *, /).
-# Zwraca 1..=4 (nr operatora) albo 0 gdy nie jest.
+# Czy token o danym indeksie to operator binarny arytmetyczny (+, -, *, /, %).
+# Zwraca 1..=5 (nr operatora) albo 0 gdy nie jest.
 fn hir_binop_kind(tidx: i64) -> i64 {
     if tidx >= g_tok_cnt { return 0 }
     k = tok.kind[tidx]
@@ -111,6 +114,7 @@ fn hir_binop_kind(tidx: i64) -> i64 {
     if k == TOK_MINUS { return 2 }
     if k == TOK_STAR { return 3 }
     if k == TOK_SLASH { return 4 }
+    if k == TOK_PERCENT { return 5 }
     return 0
 }
 
@@ -217,24 +221,33 @@ fn hir_build_assign(tidx: i64) -> i64 {
     return hir_new(HIR_ASSIGN, hir_node.ty[lhs], lhs, rhs, 0, tidx, HIR_F_MUT)
 }
 
-# Wyrazenie: pierwotne, opcjonalnie z operatorem binarnym/porownaniem i drugim wyrazeniem.
-# Nie budujemy pelnego drzewa priorytetow - to robi MIR (spec 5). HIR ma byc wierny zrodlowi,
-# a priorytety sa juz rozstrzygniete w tok[] przez leksykalizator+parser.
-fn hir_build_expr(tidx: i64) -> i64 {
+# Wyrazenie arytmetyczne: pierwotne + opcjonalny lancuch operatorow (+, -, *, /, %).
+# Oddzielone od porownan, zeby `i % 2 == 0` parsowalo sie jako `(i % 2) == 0`,
+# a nie `i % (2 == 0)`.
+fn hir_build_arith(tidx: i64) -> i64 {
     lhs = hir_build_primary(tidx)
     if lhs < 0 { return 0 - 1 }
     op_t = g_hir_end
     if op_t >= g_tok_cnt { return lhs }
     bk = hir_binop_kind(op_t)
     if bk > 0 {
-        rhs = hir_build_expr(op_t + 1)
+        rhs = hir_build_arith(op_t + 1)
         if rhs < 0 { return 0 - 1 }
         ty = hir_binop_result_ty(hir_node.ty[lhs], hir_node.ty[rhs])
         return hir_new(HIR_BINOP, ty, lhs, rhs, bk, op_t, HIR_F_PURE)
     }
+    return lhs
+}
+
+# Wyrazenie: arytmetyka, opcjonalnie z porownaniem i drugim wyrazeniem.
+fn hir_build_expr(tidx: i64) -> i64 {
+    lhs = hir_build_arith(tidx)
+    if lhs < 0 { return 0 - 1 }
+    op_t = g_hir_end
+    if op_t >= g_tok_cnt { return lhs }
     ck = hir_cmp_kind(op_t)
     if ck > 0 {
-        rhs = hir_build_expr(op_t + 1)
+        rhs = hir_build_arith(op_t + 1)
         if rhs < 0 { return 0 - 1 }
         return hir_new(HIR_CMP, HIR_TY_BOOL, lhs, rhs, ck, op_t, HIR_F_PURE)
     }
@@ -290,10 +303,7 @@ fn hir_build_if(ti: i64) -> i64 {
 
     # Warunek: wyrazenie az do `{`.
     cond = hir_build_expr(ti + 1)
-    if cond < 0 {
-        file_write(2, "\n", 1)
-        return 0 - 1
-    }
+    if cond < 0 { return 0 - 1 }
 
     brace_tok = g_hir_end
     if brace_tok >= g_tok_cnt { return 0 - 1 }
@@ -375,10 +385,7 @@ fn hir_build_if(ti: i64) -> i64 {
     if bt < g_tok_cnt and tok.kind[bt] == TOK_IDENT and _hir_tok_is_kw(bt, "else") == 1 {
         et = bt + 1
         if et >= g_tok_cnt { return 0 - 1 }
-        if tok.kind[et] == TOK_IDENT and _hir_tok_is_kw(et, "if") == 1 {
-        file_write(2, "\n", 1)
-            return 0 - 1
-        }
+        if tok.kind[et] == TOK_IDENT and _hir_tok_is_kw(et, "if") == 1 { return 0 - 1 }
         if tok.kind[et] != TOK_LBRACE { return 0 - 1 }
         # Cialo else: zbieramy tak samo jak then, ale nie zwiekszamy n_then.
         first_else = HIR_NO_OPERAND
@@ -397,10 +404,7 @@ fn hir_build_if(ti: i64) -> i64 {
             }
             if k == TOK_NEWLINE { et += 1; continue }
             if k == TOK_IDENT and _hir_tok_is_kw(et, "return") == 1 { et += 1; continue }
-            if k == TOK_IDENT and (_hir_tok_is_kw(et, "if") == 1 or _hir_tok_is_kw(et, "loop") == 1) {
-        file_write(2, "\n", 1)
-                return 0 - 1
-            }
+            if k == TOK_IDENT and (_hir_tok_is_kw(et, "if") == 1 or _hir_tok_is_kw(et, "loop") == 1) { return 0 - 1 }
             # Przypisanie w galazce else - tak samo jak w then.
             stmt = HIR_NO_OPERAND
             if k == TOK_IDENT { stmt = hir_build_assign(et) }
@@ -427,7 +431,6 @@ fn hir_build_if(ti: i64) -> i64 {
 
     g_hir_end = bt
     node = hir_new(HIR_IF, HIR_TY_VOID, cond, first_then, n_then, ti, 0)
-    file_write(2, "\n", 1)
     if node < 0 { return 0 - 1 }
     return node
 }
@@ -597,103 +600,39 @@ fn _hir_scan_body(brace_tok: i64) -> i64 {
         }
         if k == TOK_NEWLINE or k == TOK_EOF { bt += 1; continue }
 
-        # Instrukcja warunkowa wewnatrz ciala petli: `if` to slowo kluczowe,
-        # ktorego hir_build_expr nie zna - bez tej galazi token bylby pominiety
-        # i cialo `if` znikaloby z IR. Dlatego `if` w petli dawal zero wezlow
-        # HIR_IF, mimo ze `loop` byl budowany poprawnie.
-        # Przypisanie w ciele petli: `s = s + 1`. hir_build_expr nie zna
-        # operatora przypisania, wiec bez tej galazi tokeny byly pomijane i
-        # cialo petli bylo puste - to jest powod, dla ktorego `if` w petli
-        # dawal zero wezlow HIR_IF: budowniczy nigdy nie dochodzil do slowa
-        # `if`, bo poprzednie tokeny byly zzerane pojedynczo.
-        if k == TOK_IDENT {
-            asg = hir_build_assign(bt)
-            if asg >= 0 {
-                if first_body < 0 {
-                    first_body = asg
-                } else {
-                    hir_node.next[last_body] = asg
-                }
-                last_body = asg
-                body_cnt = body_cnt + 1
-                if g_hir_end > bt { bt = g_hir_end } else { bt += 1 }
-                continue
-            }
-        }
-
-        # Instrukcja warunkowa wewnatrz ciala petli: `if` to slowo kluczowe,
-        # ktorego hir_build_expr nie zna - bez tej galazi token bylby pominiety
-        # i cialo `if` znikaloby z IR.
-        if k == TOK_IDENT and _hir_tok_is_kw(bt, "if") == 1 {
-            iff = hir_build_if(bt)
-            if iff < 0 {
-                bt += 1
-                continue
-            }
-            if first_body < 0 {
-                first_body = iff
-            } else {
-                hir_node.next[last_body] = iff
-            }
-            last_body = iff
-            body_cnt = body_cnt + 1
-            if g_hir_end > bt { bt = g_hir_end } else { bt += 1 }
+        # `print` jest wbudowanym poleceniem parsera, nie funkcja uzytkownika.
+        if k == TOK_IDENT and _hir_tok_is_kw(bt, "print") == 1 {
+            g_hir_skipped = g_hir_skipped + 1
+            bt += 1
             continue
         }
 
-        # `return` w ciele: bez tej galazi token byl pomijany, a wraz z nim
-        # CALA instrukcja - `if 3 > 2 { return 7 }` dawalo w ciele tylko
-        # stala 7, wiec funkcja nie wychodzila z if-a wcale.
-        if k == TOK_IDENT and _hir_tok_is_kw(bt, "return") == 1 {
-            ret = hir_build_return(bt)
-            if ret >= 0 {
-                if first_body < 0 {
-                    first_body = ret
+        # Jedna sciezka rozdzielcza dla przypisania, if, return, for, loop i wyrazen.
+        n = 0 - 1
+        if k == TOK_IDENT {
+            if _hir_tok_is_kw(bt, "if") == 1 {
+                n = hir_build_if(bt)
+            } else {
+                if _hir_tok_is_kw(bt, "return") == 1 {
+                    n = hir_build_return(bt)
                 } else {
-                    hir_node.next[last_body] = ret
+                    if _hir_tok_is_kw(bt, "for") == 1 {
+                        n = hir_build_for(bt)
+                    } else {
+                        if _hir_tok_is_kw(bt, "loop") == 1 {
+                            n = hir_build_loop(bt)
+                        } else {
+                            n = hir_build_assign(bt)
+                            if n < 0 { n = hir_build_expr(bt) }
+                        }
+                    }
                 }
-                last_body = ret
-                body_cnt = body_cnt + 1
-                if g_hir_end > bt { bt = g_hir_end } else { bt += 1 }
-                continue
             }
+        } else {
+            n = hir_build_expr(bt)
         }
-
-        # Zagniezdzone petle w ciele: `for`/`loop` to slowa kluczowe, ktorych
-        # hir_build_expr nie zna. Bez tej galazi cialo zagniezdzonej petli
-        # bylo puste, a sama petla znikala z IR.
-        if k == TOK_IDENT and _hir_tok_is_kw(bt, "for") == 1 {
-            lp = hir_build_for(bt)
-            if lp >= 0 {
-                if first_body < 0 {
-                    first_body = lp
-                } else {
-                    hir_node.next[last_body] = lp
-                }
-                last_body = lp
-                body_cnt = body_cnt + 1
-                if g_hir_end > bt { bt = g_hir_end } else { bt += 1 }
-                continue
-            }
-        }
-        if k == TOK_IDENT and _hir_tok_is_kw(bt, "loop") == 1 {
-            lp = hir_build_loop(bt)
-            if lp >= 0 {
-                if first_body < 0 {
-                    first_body = lp
-                } else {
-                    hir_node.next[last_body] = lp
-                }
-                last_body = lp
-                body_cnt = body_cnt + 1
-                if g_hir_end > bt { bt = g_hir_end } else { bt += 1 }
-                continue
-            }
-        }
-
-        n = hir_build_expr(bt)
         if n < 0 {
-            # Wyrazenie poza podzbiorem: pomijamy token i idziemy dalej.
+            g_hir_skipped = g_hir_skipped + 1
             bt += 1
             continue
         }
@@ -794,9 +733,11 @@ fn hir_build_for(ti: i64) -> i64 {
         body_cnt = body_cnt + 1
     }
 
-    # Wezel petli - ten sam ksztalt co dla `loop`.
+    # Wezel petli - ten sam ksztalt co dla `loop`. Flaga 1 oznacza petle `for`
+    # (inicjalizacja licznika w preheaderze przed wejsciem do naglowka, potrzebna
+    # m.in. dla zagniezdzonych petli `for i ... { for j in 0..3 { ... } }`).
     g_hir_end = g_hir_body_end + 1
-    ln = hir_new(HIR_LOOP, HIR_TY_VOID, cond, first_body, body_cnt, ti, 0)
+    ln = hir_new(HIR_LOOP, HIR_TY_VOID, cond, first_body, body_cnt, ti, 1)
     if ln < 0 { return 0 - 1 }
     return ln
 }

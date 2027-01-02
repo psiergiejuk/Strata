@@ -1177,24 +1177,26 @@ so the dead state is observable from outside instead of only the correct one.
   produces a broken binary when it cannot, because the IR copy simply lacks
   the construct.
 
-  Four constructs are known to be missing, each now a named case in
-  `scripts/ir_diff_exec.sh` (reported as `GAP`, not `FAIL`, so the gate stays
-  green without hiding the hole):
+  **Refusal mechanism (fixed):** `_irp_build_fn_hir` (`57_ir_pipeline.core`) now
+  marks any function containing constructs outside the HIR vertical slice
+  (`print`, `core1 fn`, `var`, `HIR_INDEX`, skipped expressions/statements, etc.)
+  in `irp_fn_incomplete[]`, and `x86_lower_all` (`61_x86_backend.core`) refuses
+  those functions up front (incrementing `g_x86_refused_fn_cnt` and leaving
+  `fns.code_off` pointing at the legacy copy) instead of emitting a broken
+  partial stub. Modulo (`%` → `MIR_MOD`) is now lowered directly in HIR→MIR→x86.
 
-  | construct | why the IR copy is wrong |
+  Four constructs remain outside the IR lowering subset (now verified as clean
+  refusals in `scripts/ir_diff_exec.sh`, 34/34 PASS, 0 FAIL, 0 GAP):
+
+  | construct | current behavior under `--ir-emit` |
   |---|---|
-  | `print` | parser-level builtin (`41_stmt_parts.core`), not a call — produces no HIR, so the write syscall is absent |
-  | `core1 fn` | inline assembly has no HIR representation; the body is an empty stub |
-  | `a[i] = v` / `a[i]` | `HIR_INDEX` is not lowered; store and load both disappear |
-  | (any construct outside the vertical slice) | same shape: dropped, not refused |
+  | `print` | parser-level builtin (`41_stmt_parts.core`), not in HIR — refused cleanly to legacy |
+  | `core1 fn` | inline assembly has no HIR representation — refused cleanly to legacy |
+  | `a[i] = v` / `a[i]` | `HIR_INDEX` is not yet lowered — refused cleanly to legacy |
+  | (any construct outside the vertical slice) | marked incomplete in HIR builder and refused cleanly to legacy |
 
-  The 42 examples agree with the legacy binary on exit status, which is a weak
-  signal — several exit early or crash identically. **Treat `--ir-emit` as a
-  coverage report, not a supported path.** The fix is not more examples: it is
-  making the IR backend *refuse* a function it cannot lower (so the legacy copy
-  stays the one that is called) instead of emitting a partial copy.
-- Differential execution: 30/30 cases pass (`scripts/ir_diff_exec.sh`).
-- Self-tests: 211/211 pass.
+- Differential execution: 34/34 cases pass (`scripts/ir_diff_exec.sh`, 0 FAIL, 0 GAP; 30 lowered by IR + 4 refused cleanly to legacy).
+- Self-tests: 218/218 pass.
 - Bootstrap: fixed point reached after 2 stages.
 
 **Previously known gap (addressed):**
