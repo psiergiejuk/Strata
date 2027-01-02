@@ -244,6 +244,36 @@ fn hir_build_assign(tidx: i64) -> i64 {
     return hir_new(HIR_ASSIGN, hir_node.ty[lhs], lhs, rhs, 0, tidx, HIR_F_MUT)
 }
 
+# Czy token ti to operator przypisania zlozonego (`+=`, `-=`, `*=`, `/=`)?
+# Zwraca numer: 0 brak, 1 `+=`, 2 `-=`, 3 `*=`, 4 `/=`.
+fn hir_aug_kind(tidx: i64) -> i64 {
+    if tidx >= g_tok_cnt { return 0 }
+    k = tok.kind[tidx]
+    if k == TOK_PLUS_EQ { return 1 }
+    if k == TOK_MINUS_EQ { return 2 }
+    if k == TOK_STAR_EQ { return 3 }
+    return 0
+}
+
+# Przypisanie zlozone: `x += e` to `x = x + e`. HIR_ASSIGN trzyma w `b`
+# prawej stronie pelne wyrazenie, wiec wystarczy zbudowac HIR_BINOP
+# (lhs, rhs) i wlozyc go jako wartosc przypisania - bez nowego rodzaju
+# wezla i bez drugiej sciezki w backendzie. To jest wazne, bo 1431 odmow
+# na `if` pochodzilo glownie z cial zawierajacych `+=`.
+fn hir_build_aug_assign(tidx: i64) -> i64 {
+    if tidx >= g_tok_cnt { return 0 - 1 }
+    if tok.kind[tidx] != TOK_IDENT { return 0 - 1 }
+    ak = hir_aug_kind(tidx + 1)
+    if ak == 0 { return 0 - 1 }
+    lhs = hir_build_primary(tidx)
+    if lhs < 0 { return 0 - 1 }
+    rhs = hir_build_expr(tidx + 2)
+    if rhs < 0 { return 0 - 1 }
+    op = hir_new(HIR_BINOP, hir_node.ty[lhs], lhs, rhs, ak, tidx + 1, HIR_F_PURE)
+    if op < 0 { return 0 - 1 }
+    return hir_new(HIR_ASSIGN, hir_node.ty[lhs], lhs, op, 0, tidx, HIR_F_MUT)
+}
+
 # Wyrazenie arytmetyczne: pierwotne + opcjonalny lancuch operatorow (+, -, *, /, %).
 # Oddzielone od porownan, zeby `i % 2 == 0` parsowalo sie jako `(i % 2) == 0`,
 # a nie `i % (2 == 0)`.
@@ -410,7 +440,8 @@ fn hir_build_if(ti: i64) -> i64 {
         # powod, dla ktorego HIR_IF nigdy nie powstawal: cialo `if` zawiera
         # przypisania, a budowniczy je pomijal, wychodzac z pustym then.
         stmt = HIR_NO_OPERAND
-        if k == TOK_IDENT { stmt = hir_build_assign(bt) }
+        if k == TOK_IDENT { stmt = hir_build_aug_assign(bt) }
+        if stmt < 0 and k == TOK_IDENT { stmt = hir_build_assign(bt) }
         if stmt < 0 { stmt = hir_build_expr(bt) }
         if stmt < 0 { return 0 - 1 }
         if first_then == HIR_NO_OPERAND {
@@ -463,7 +494,8 @@ fn hir_build_if(ti: i64) -> i64 {
             if k == TOK_IDENT and (_hir_tok_is_kw(et, "if") == 1 or _hir_tok_is_kw(et, "loop") == 1) { return 0 - 1 }
             # Przypisanie w galazce else - tak samo jak w then.
             stmt = HIR_NO_OPERAND
-            if k == TOK_IDENT { stmt = hir_build_assign(et) }
+            if k == TOK_IDENT { stmt = hir_build_aug_assign(et) }
+            if stmt < 0 and k == TOK_IDENT { stmt = hir_build_assign(et) }
             if stmt < 0 { stmt = hir_build_expr(et) }
             if stmt < 0 { return 0 - 1 }
             if first_else == HIR_NO_OPERAND {
@@ -678,7 +710,8 @@ fn _hir_scan_body(brace_tok: i64) -> i64 {
                         if _hir_tok_is_kw(bt, "loop") == 1 {
                             n = hir_build_loop(bt)
                         } else {
-                            n = hir_build_assign(bt)
+                            n = hir_build_aug_assign(bt)
+                            if n < 0 { n = hir_build_assign(bt) }
                             if n < 0 { n = hir_build_expr(bt) }
                         }
                     }

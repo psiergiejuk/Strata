@@ -261,11 +261,12 @@ function file_limit(p) {
     # Plik ma 1556 linii; limit podniesiony z zapasem, bo komentarz opisujący
     # tę pułapkę jest dłuższy niż sam kod — i to on jest cenną częścią.
     # 1650 (było 1600/1550, czyli limit domyślny): `45_hir.core` dostał
-    # w Fazie 6 trzy uzupełnienia pokrycia jezyka - operatory bitowe
-    # (`&`, `|`, `^`, `<<`, `>>`), operator unarny (`-x`, `!x`) i łańcuchy
-    # porównań z `and`/`or`. Bez nich 2060 odmów na `if` i 2791 na
-    # wyrażeniu (`.`/`[`/`&`/`|`) zostawało na poziomie IR.
-    if (p == "compiler/src/45_hir.core") return 1650
+    # w Fazie 6 cztery uzupełnienia pokrycia jezyka - operatory bitowe
+    # (`&`, `|`, `^`, `<<`, `>>`), operator unarny (`-x`, `!x`), łańcuchy
+    # porównań z `and`/`or` oraz przypisania złożone (`+=`, `-=`, `*=`).
+    # Bez nich 2060 odmów na `if` i 2791 na wyrażeniu (`.`/`[`/`&`/`|`)
+    # zostawało na poziomie IR.
+    if (p == "compiler/src/45_hir.core") return 1660
     # 2100 (było 1900, wcześniej 1800/1550): `61_x86_backend.core` dostał obniżanie
     # wbudowanych funkcji kompilatora (`x86_intrinsic_id`,
     # `x86_lower_intrinsic`, `x86_load_arg_rax/rcx/r8`) oraz - w Fazie 6 -
