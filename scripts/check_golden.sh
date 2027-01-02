@@ -296,7 +296,17 @@ function file_limit(p) {
     # (`-1-tid`), a adres ladujemy przez `emit_load_ptr_reg`, bo `ro_off`
     # tabeli jest offsetem w .bss TYLKO gdy `in_bss=1` (sciezka z `link_dl`
     # alokuje slot w .rwdata). Na slepo `lea rcx,[rip+bss]` czytal smieci.
-    if (p == "compiler/src/61_x86_backend.core") return 2310
+    # 2436 (było 2310/2240/2210/2160/2100/1900/1800/1550): `61_x86_backend.core`
+    # dostał obniżanie f64 (MIR_FADD/FSUB/FMUL/FDIV/FCMP w SSE2 — bez tego
+    # backend zwracał -1 i KAŻDA funkcja z obliczeniem zmiennoprzecinkowym była
+    # odmawiana), `exit()` jako wbudowana 12 (w legacy `exit` jest poleceniem
+    # parsera, a nie funkcją — relokacja z tą nazwą dawała E2002, więc każde
+    # `exit()` w ciele `if` odmawiało całą funkcję) oraz tryb
+    # `g_x86_intr_arg_mode`, który czyta argumenty wbudowanych z vregów zamiast
+    # z ramki własnej funkcji. Plik ma 2436 linii; limit podniesiony z zapasem,
+    # bo kolejne operacje (`f64_sqrt`, `f64_abs`, `f64_bits`, `f64_from_bits`,
+    # `__mem_copy`) dochodzą do tej samej warstwy, nie do nowego modułu.
+    if (p == "compiler/src/61_x86_backend.core") return 2460
     return 1550
 }
 function fn_limit(name) {

@@ -239,6 +239,13 @@ fn x86_intrinsic_id(off: i64) -> i64 {
     if tok_is(off, l, "__sys_shm_free") == 1 { return 9 }
     if tok_is(off, l, "__mem_ld64") == 1 { return 10 }
     if tok_is(off, l, "__mem_st64") == 1 { return 11 }
+    # `exit(kod)` to w legacy POLECENIE parsera (parse_io_stmt w
+    # 41_stmt_parts), nie funkcja - nie ma go w `fns`, wiec relokacja z tą
+    # nazwą dawala E2002 "undefined function 'exit'". W sciezce IR jest
+    # budowane jako HIR_CALL, wiec backend musi je rozpoznac i wyemisowac
+    # syscall 231 sam. Bez tego kazde `exit()` w ciele `if` odmawialo cala
+    # funkcje, a to jest w kazdym przykladzie.
+    if tok_is(off, l, "exit") == 1 { return 12 }
     return 0
 }
 
@@ -263,22 +270,68 @@ fn x86_is_builtin_name(off: i64) -> i64 {
     if tok_is(off, l, "f64_from_bits") == 1 { return 1 }
     if tok_is(off, l, "f64_sqrt") == 1 { return 1 }
     if tok_is(off, l, "print") == 1 { return 1 }
+    if tok_is(off, l, "exit") == 1 { return 1 }
     return 0
 }
 
 # `mov <reg>, [rbp + 16 + 8*i]` - wczytanie i-tego argumentu z ramki.
 # Kolejnosc bajtow: 48 8B 45 xx (rax), 48 8B 4D xx (rcx), 4C 8B 45 xx (r8).
+# Tryb zrodla argumentow wbudowanej funkcji.
+#
+# Legacy wywoluje wbudowane BEZPOSREDNIO z parsera, wiec ich argumenty sa
+# juz w rejestrach, a `x86_load_arg_*` czyta parametry WLASNEJ funkcji z
+# ramki `[rbp+16+8*i]`. W sciezce IR argumenty sa vregami w slotach, wiec
+# ten sam kod czytal ZE ZLEGO MIEJSCA - `__mem_ld64(p + off)` bralo `p` i
+# `off` z parametrow funkcji, ktora wbudowana wywolala, a nie z wyrazenia.
+# Wynik byl losowy, ale kod sie kompilowal - to jest gorszy rodzaj bledu
+# niz odmowa.
+#
+# Tryb 1 (ustawiany wylacznie na czas obnizania wbudowanej z IR) czyta
+# argument z vregu, ktory `x86_lower_call` juz zebral do `x86_intr_args`.
+var g_x86_intr_arg_mode: i64
+var g_x86_intr_nargs: i64
+
 fn x86_load_arg_rax(i: i64) {
+    if g_x86_intr_arg_mode == 1 {
+        if i < g_x86_intr_nargs {
+            sl = x86_slot(x86_intr_args.v[i])
+            if sl >= 0 { x86_load_rax_slot(sl); return }
+        }
+        # Brak argumentu: nie zgadujemy. Zostawiamy rax bez zmian.
+        return
+    }
     emit_hex("488B45")
     emit_u8(16 + i * 8)
 }
 
 fn x86_load_arg_rcx(i: i64) {
+    if g_x86_intr_arg_mode == 1 {
+        if i < g_x86_intr_nargs {
+            sl = x86_slot(x86_intr_args.v[i])
+            if sl >= 0 {
+                x86_load_rax_slot(sl)
+                emit_hex("4889C1")   # mov rcx, rax
+                return
+            }
+        }
+        return
+    }
     emit_hex("488B4D")
     emit_u8(16 + i * 8)
 }
 
 fn x86_load_arg_r8(i: i64) {
+    if g_x86_intr_arg_mode == 1 {
+        if i < g_x86_intr_nargs {
+            sl = x86_slot(x86_intr_args.v[i])
+            if sl >= 0 {
+                x86_load_rax_slot(sl)
+                emit_hex("4C89C0")   # mov r8, rax
+                return
+            }
+        }
+        return
+    }
     emit_hex("4C8B45")
     emit_u8(16 + i * 8)
 }
@@ -322,6 +375,16 @@ fn x86_lower_intrinsic(iid: i64, oi: i64) -> i64 {
         # __atomic_fence(): mfence; xor eax,eax
         emit_hex("0FAEF0")
         emit_hex("31C0")
+        return 0
+    }
+    if iid == 12 {
+        # exit(kod): mov rdi, rax; mov rax, 231; syscall
+        # Bajty IDENTYCZNE z legacy (41_stmt_parts: 48 89 C7 48 C7 C0 E7 0F 05).
+        record_sc(231)
+        x86_load_arg_rax(0)
+        emit_hex("4889C7")          # mov rdi, rax
+        emit_hu32("48C7C0", 231)    # mov rax, 231
+        emit_hex("0F05")            # syscall
         return 0
     }
     if iid == 6 {
@@ -399,7 +462,18 @@ fn x86_lower_call(oi: i64) -> i64 {
     # E2002 undefined function, bo nazwa nie ma odpowiednika w `fns`.
     iid = x86_intrinsic_id(lir_op.b[oi])
     if iid > 0 {
+        # Zebrac vregi argumentow PRZED obnizeniem: w sciezce IR argumenty
+        # sa w slotach, a nie w rejestrach (patrz g_x86_intr_arg_mode).
+        g_x86_intr_nargs = 0
+        p = lir_op.a[oi]
+        loop p >= 0 and g_x86_intr_nargs < 64 {
+            x86_intr_args.v[g_x86_intr_nargs] = lir_arg.val[p]
+            g_x86_intr_nargs = g_x86_intr_nargs + 1
+            p = lir_arg.next[p]
+        }
+        g_x86_intr_arg_mode = 1
         r = x86_lower_intrinsic(iid, oi)
+        g_x86_intr_arg_mode = 0
         if r == 0 { return 0 }
         # Nieznany identyfikator: spadamy do zwyklej sciezki relokacji.
     }
@@ -519,6 +593,15 @@ fn x86_lower_op(oi: i64) -> i64 {
     # Porownania: cmp + setcc -> bool 0/1 w slocie vregu.
     if op >= MIR_CMP_EQ and op <= MIR_CMP_ULE {
         return x86_lower_cmp(oi)
+    }
+    # Porownania f64: comisd + setcc. MIR_FCMP jest jeden dla wszystkich
+    # porownan f64, wiec rodzaj porownania jest w `aux` (patrz 46_mir).
+    if op == MIR_FCMP {
+        return x86_lower_fcmp(oi)
+    }
+    # Arytmetyka f64 (SSE2).
+    if op == MIR_FADD or op == MIR_FSUB or op == MIR_FMUL or op == MIR_FDIV {
+        return x86_lower_fbinop(oi)
     }
 
     # Skok warunkowy: warunek z vregu bool, cel w succ_t (fallthrough = succ_f).
@@ -780,6 +863,82 @@ fn x86_lower_cmp(oi: i64) -> i64 {
     emit_hex("480FB6C0")
 
     # Zapisz wynik (0/1) do slotu vregu docelowego.
+    sd = x86_slot(lir_op.dst[oi])
+    if sd < 0 { return 0 - 1 }
+    x86_store_rax_slot(sd)
+    return 0
+}
+
+# --- f64 (SSE2) -------------------------------------------------------------
+#
+# Operacje zmiennoprzecinkowe sa w osobnym zbiorze opcode'ow (MIR_FADD/FSUB/
+# FMUL/FDIV/FCMP), bo uzywaja xmm, a nie rax/rcx. Bez tej galazki backend
+# zwracal -1 i CALA funkcja z jakimkolwiek obliczeniem f64 byla odmawiana.
+#
+# Slot to 8-bajtowe miejsce w ramce `[rbp - 8 - 8*sl]`, czyli dokladnie
+# tyle, ile zajmuje f64. Adres jest 8-bajtowo wyrownany, wiec `movsd`
+# z niego jest poprawne (SSE2 nie wymaga 16-bajtowego wyrownania dla movsd).
+
+# movsd xmm0, [rbp + off] — F2 48 0F 10 85 <off32>
+fn x86_movsd_rax_slot(sl: i64) {
+    emit_hu32("F2480F1085", 0 - 8 - sl * 8)
+}
+
+# movsd xmm1, [rbp + off] — F2 48 0F 10 8D <off32>
+fn x86_movsd_xmm1_slot(sl: i64) {
+    emit_hu32("F2480F108D", 0 - 8 - sl * 8)
+}
+
+# movsd [rbp + off], xmm0 — F2 48 0F 11 85 <off32>
+fn x86_store_xmm0_slot(sl: i64) {
+    emit_hu32("F2480F1185", 0 - 8 - sl * 8)
+}
+
+# Obniza MIR_FADD/FSUB/FMUL/FDIV: xmm0 = a, xmm1 = b, potem operacja.
+# KOLEJNOSC OPERANDOW JEST ISTOTNA tak samo jak przy SUB/DIV calkowitych:
+# `subsd xmm0, xmm1` liczy a - b, `divsd xmm0, xmm1` liczy a / b.
+fn x86_lower_fbinop(oi: i64) -> i64 {
+    sb = x86_slot(lir_op.b[oi])
+    if sb < 0 { return 0 - 1 }
+    x86_movsd_xmm1_slot(sb)
+    sa = x86_slot(lir_op.a[oi])
+    if sa < 0 { return 0 - 1 }
+    x86_movsd_rax_slot(sa)
+    op = lir_op.op[oi]
+    if op == MIR_FADD { emit_hex("F20F58C1") }   # addsd xmm0, xmm1
+    if op == MIR_FSUB { emit_hex("F20F5CC1") }   # subsd xmm0, xmm1
+    if op == MIR_FMUL { emit_hex("F20F59C1") }   # mulsd xmm0, xmm1
+    if op == MIR_FDIV { emit_hex("F20F5EC1") }   # divsd xmm0, xmm1
+    sd = x86_slot(lir_op.dst[oi])
+    if sd < 0 { return 0 - 1 }
+    x86_store_xmm0_slot(sd)
+    return 0
+}
+
+# Obniza MIR_FCMP: `comisd xmm0, xmm1` ustawia CF/ZF/PF tak, jakby liczono
+# xmm0 - xmm1, wiec EQ->sete (ZF=1), NE->setne, SLT->setb (CF=1),
+# SLE->setbe (CF=1 or ZF=1). Rodzaj porownania jest w `aux`, bo MIR_FCMP
+# jest jeden dla wszystkich porownan f64.
+fn x86_lower_fcmp(oi: i64) -> i64 {
+    sb = x86_slot(lir_op.b[oi])
+    if sb < 0 { return 0 - 1 }
+    x86_movsd_xmm1_slot(sb)
+    sa = x86_slot(lir_op.a[oi])
+    if sa < 0 { return 0 - 1 }
+    x86_movsd_rax_slot(sa)
+    emit_hex("660F2FC1")   # comisd xmm0, xmm1
+    ck = lir_op.aux[oi]
+    cc = 0
+    if ck == 1 { cc = 0x94 }   # EQ  -> sete
+    if ck == 2 { cc = 0x95 }   # NE  -> setne
+    if ck == 3 { cc = 0x92 }   # SLT -> setb
+    if ck == 4 { cc = 0x96 }   # SLE -> setbe
+    if ck == 5 { cc = 0x92 }
+    if ck == 6 { cc = 0x96 }
+    if cc == 0 { return 0 - 1 }
+    emit_u8(0x0F); emit_u8(cc); emit_u8(0xC0)
+    # movzx rax, al — 48 0F B6 C0
+    emit_hex("480FB6C0")
     sd = x86_slot(lir_op.dst[oi])
     if sd < 0 { return 0 - 1 }
     x86_store_rax_slot(sd)
