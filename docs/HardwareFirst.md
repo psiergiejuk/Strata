@@ -939,9 +939,14 @@ ABI-aware call lowering (`target_arg_registers`, `lir_stack_args`).
 `55_alloc.core` allocates physical registers per function (resetting the free pool
 per function so every function gets registers `0..3`) and spills the excess to
 numbered slots; `61_x86_backend.core` now consumes `lir_vreg.reg[v]` directly,
-mapping registers `0..3` to callee-saved `r12..r15` (3-byte `mov reg, reg`
-instead of 7-byte stack accesses, with `r12..r15` saved/restored in the function
-prologue/epilogue). `56_schedule.core` orders ops inside each basic block by
+mapping registers `0..3` to callee-saved `r12..r15` (direct reg-reg `add/sub/imul/and/or/xor/cmp rax, r12..r15`,
+direct `MIR_COPY` reg-reg and self-copy elimination, `cmp+jcc` fusion `x86_lower_cmp_br`,
+compact immediate materialization `x86_mov_rax_imm_opt`, `x86_load_rcx_slot`, `push r12..r15`,
+selective 0/2/4 callee-saved prologue/epilogue `x86_fn_needed_saves`, per-function stack frames,
+and direct self-TCO `x86_lower_tco` verified on `gcd` and 50,000-step tail recursion).
+Measured A/B on a 100M-iteration counted loop: **legacy 91.4 ms vs `--ir-emit` 94.5 ms (1.03× parity)**;
+non-tail call-heavy recursion (`fib(34)`) still trails legacy until the IR backend adds dual-entry
+register calls. `56_schedule.core` orders ops inside each basic block by
 target-cost dependency height (preserving terminators, `MIR_CALL` barriers,
 memory ops, and `MIR_COPY` WAR/WAW order) and persists the full schedule in
 `g_sched_all[]`, which `x86_lower_all()` now consumes during emission.

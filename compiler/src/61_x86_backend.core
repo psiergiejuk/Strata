@@ -80,6 +80,15 @@ fn x86_mov_rax_imm(v: i64) {
     emit_u64(v)
 }
 
+# Kompaktowa materializacja stalej: xor eax,eax (2B) / mov eax,imm32 (5B) /
+# mov rax,sign_ext_imm32 (7B) / movabs rax,imm64 (10B).
+fn x86_mov_rax_imm_opt(v: i64) {
+    if v == 0 { emit_hex("31C0"); return }
+    if v > 0 and v <= 2147483647 { emit_u8(0xB8); emit_u32(v); return }
+    if v < 0 and v >= 0 - 2147483648 { emit_hu32("48C7C0", v); return }
+    x86_mov_rax_imm(v)
+}
+
 # mov rcx, imm64 — 48 B9 <8 bajtow>
 fn x86_mov_rcx_imm(v: i64) {
     emit_hex("48B9")
@@ -170,23 +179,24 @@ var g_x86_refused_fn_cnt: i64
 var g_x86_hir_refused: i64
 var g_x86_lir_refused: i64
 var g_x86_jmp_cnt: i64
-# 1 = prolog/epilog zapisuje callee-saved r12..r15 i sloty zaczynaja sie od [rbp-40].
-var g_x86_save_callee: i64
+# 0/2/4 = ile rejestrow callee-saved (r12..r15) zapisuje prolog/epilog biezacej funkcji.
+var g_x86_save_count: i64
 # Licznik vregow obsluzonych z rejestrow fizycznych (r12..r15) w ostatnim x86_lower_all.
 var g_x86_reg_vregs: i64
+var g_x86_cmp_jcc_fused: i64
+var g_x86_tco_cnt: i64
 
 fn x86_slot_disp(sl: i64) -> i64 {
-    if g_x86_save_callee == 1 { return 0 - 40 - sl * 8 }
-    return 0 - 8 - sl * 8
+    return 0 - 8 - g_x86_save_count * 8 - sl * 8
 }
 
 # Alokuje slot lub rejestr fizyczny (100000 + r dla r12..r15) dla vregu.
 fn x86_slot(v: i64) -> i64 {
     if v < 0 or v >= g_lir_vreg_cnt { return 0 - 1 }
     if x86_slot_of.v[v] >= 0 { return x86_slot_of.v[v] }
-    if g_x86_save_callee == 1 and lir_vreg.vclass[v] == LIR_CLASS_GPR and lir_vreg.ty[v] != HIR_TY_F64 {
+    if g_x86_save_count > 0 and lir_vreg.vclass[v] == LIR_CLASS_GPR and lir_vreg.ty[v] != HIR_TY_F64 {
         pr = lir_vreg.reg[v]
-        if pr >= 0 and pr < 4 {
+        if pr >= 0 and pr < g_x86_save_count {
             x86_slot_of.v[v] = 100000 + pr
             g_x86_reg_vregs = g_x86_reg_vregs + 1
             return x86_slot_of.v[v]
@@ -235,6 +245,53 @@ fn x86_load_rdx_slot(sl: i64) {
         return
     }
     emit_hu32("488B95", x86_slot_disp(sl))
+}
+
+# mov rcx, [rbp + disp]  LUB  mov rcx, r12..r15 (bez posrednictwa rax)
+fn x86_load_rcx_slot(sl: i64) {
+    if sl >= 100000 {
+        r = sl - 100000
+        if r == 0 { emit_hex("4C89E1"); return }
+        if r == 1 { emit_hex("4C89E9"); return }
+        if r == 2 { emit_hex("4C89F1"); return }
+        emit_hex("4C89F9")
+        return
+    }
+    emit_hu32("488B8D", x86_slot_disp(sl))
+}
+
+# push r12..r15 (2 B) albo mov rax,[rbp+disp]; push rax
+fn x86_push_slot(sl: i64) {
+    if sl >= 100000 {
+        r = sl - 100000
+        emit_u8(0x41)
+        emit_u8(0x54 + r)
+        return
+    }
+    x86_load_rax_slot(sl)
+    emit_u8(0x50)
+}
+
+# Bezposrednia operacja `op rax, r12..r15` (bez ladowania rcx).
+fn x86_op_rax_reg(op: i64, r: i64) -> i64 {
+    m = 0xE0 + r * 8
+    if op == MIR_ADD { emit_u8(0x4C); emit_u8(0x01); emit_u8(m); return 1 }
+    if op == MIR_SUB { emit_u8(0x4C); emit_u8(0x29); emit_u8(m); return 1 }
+    if op == MIR_MUL { emit_u8(0x49); emit_u8(0x0F); emit_u8(0xAF); emit_u8(0xC4 + r); return 1 }
+    if op == MIR_AND { emit_u8(0x4C); emit_u8(0x21); emit_u8(m); return 1 }
+    if op == MIR_OR { emit_u8(0x4C); emit_u8(0x09); emit_u8(m); return 1 }
+    if op == MIR_XOR { emit_u8(0x4C); emit_u8(0x31); emit_u8(m); return 1 }
+    return 0
+}
+
+# cmp rax, r12..r15 (3 B) albo cmp rax, [rbp+disp] (7 B, bez rcx)
+fn x86_cmp_rax_slot(sb: i64) {
+    if sb >= 100000 {
+        r = sb - 100000
+        emit_u8(0x4C); emit_u8(0x39); emit_u8(0xE0 + r * 8)
+        return
+    }
+    emit_hu32("483B85", x86_slot_disp(sb))
 }
 
 # --- Obniżanie operacji -----------------------------------------------------
@@ -921,9 +978,8 @@ fn x86_lower_call(oi: i64) -> i64 {
         v = x86_call_arg.v[k]
         s = x86_slot(v)
         if s < 0 { return 0 - 1 }
-        # mov rax, [rbp - off]; push rax
-        x86_load_rax_slot(s)
-        emit_u8(0x50)
+        # push r12..r15 (2 B) albo mov rax,[rbp-off]; push rax
+        x86_push_slot(s)
         # ARGUMENT-SLICA ZAJMUJE DWA SLOTY (ptr, len) - tak robi legacy.
         # Bez drugiego pushu wywolywany czytal niski bajt adresu zamiast
         # dlugosci: `f(_b[0..32])` zwracalo 192 zamiast 32.
@@ -1099,13 +1155,11 @@ fn x86_lower_op(oi: i64) -> i64 {
     # Kopiowanie miedzy slotami: `s = s + 1` ladow wynik do vregu lewej
     # strony. Bez tego przypisanie nie mialo reprezentacji w kodzie.
     if op == MIR_COPY {
-        sa = x86_slot(lir_op.a[oi])
-        if sa < 0 { return 0 - 1 }
-        x86_load_rax_slot(sa)
-        sd = x86_slot(lir_op.dst[oi])
-        if sd < 0 { return 0 - 1 }
-        x86_store_rax_slot(sd)
-        return 0
+        sa = x86_slot(lir_op.a[oi]); sd = x86_slot(lir_op.dst[oi])
+        if sa < 0 or sd < 0 { return 0 - 1 }
+        if sa == sd { return 0 }
+        if sa >= 100000 and sd >= 100000 { emit_u8(0x4D); emit_u8(0x89); emit_u8(0xE4 + (sa - 100000) * 8 + (sd - 100000)); return 0 }
+        x86_load_rax_slot(sa); x86_store_rax_slot(sd); return 0
     }
 
     # Skok warunkowy na zerze: `test rax,rax` + cc + rel32. Uzywany do
@@ -1212,18 +1266,6 @@ fn x86_lower_op(oi: i64) -> i64 {
         if bid < 0 {
             tid = 0 - 1 - bid
             if tid < 0 or tid >= 512 { return 0 - 1 }
-            # PDEBUG
-            file_write(2, "TBL tid=")
-            diag_write_u64(tid)
-            file_write(2, " coff=")
-            diag_write_u64(coff)
-            file_write(2, " g_tbl_cnt=")
-            diag_write_u64(g_tbl_cnt)
-            file_write(2, " ro_off=")
-            diag_write_u64(tbls.ro_off[tid])
-            file_write(2, " in_bss=")
-            diag_write_u64(tbls.in_bss[tid])
-            file_write(2, "\n")
             is_bss = tbls.in_bss[tid]
             base_off = tbls.ro_off[tid] + coff
         } else {
@@ -1329,26 +1371,32 @@ fn x86_lower_op(oi: i64) -> i64 {
         # zamiast 7. Ladujemy wiec b do rax, przenosimy do rcx, potem a.
         sb = x86_slot(lir_op.b[oi])
         if sb < 0 { return 0 - 1 }
-        x86_load_rax_slot(sb)
-        # mov rcx, rax — 48 89 C1
-        emit_hex("4889C1")
         sa = x86_slot(lir_op.a[oi])
         if sa < 0 { return 0 - 1 }
-        x86_load_rax_slot(sa)
-        if op == MIR_ADD { x86_add_rax_rcx() }
-        if op == MIR_SUB { x86_sub_rax_rcx() }
-        if op == MIR_MUL { x86_imul_rax_rcx() }
-        if op == MIR_DIV { x86_idiv_rax_rcx() }
-        if op == MIR_MOD {
-            x86_idiv_rax_rcx()
-            # mov rax, rdx — 48 89 D0 (reszta z idiv jest w rdx)
-            emit_hex("4889D0")
+        done_reg = 0
+        if sb >= 100000 {
+            if op == MIR_ADD or op == MIR_SUB or op == MIR_MUL or op == MIR_AND or op == MIR_OR or op == MIR_XOR {
+                x86_load_rax_slot(sa)
+                done_reg = x86_op_rax_reg(op, sb - 100000)
+            }
         }
-        if op == MIR_AND { x86_and_rax_rcx() }
-        if op == MIR_OR { x86_or_rax_rcx() }
-        if op == MIR_XOR { x86_xor_rax_rcx() }
-        if op == MIR_SHL { x86_shl_rax_rcx() }
-        if op == MIR_SHR { x86_shr_rax_rcx() }
+        if done_reg == 0 {
+            x86_load_rcx_slot(sb)
+            x86_load_rax_slot(sa)
+            if op == MIR_ADD { x86_add_rax_rcx() }
+            if op == MIR_SUB { x86_sub_rax_rcx() }
+            if op == MIR_MUL { x86_imul_rax_rcx() }
+            if op == MIR_DIV { x86_idiv_rax_rcx() }
+            if op == MIR_MOD {
+                x86_idiv_rax_rcx()
+                emit_hex("4889D0")
+            }
+            if op == MIR_AND { x86_and_rax_rcx() }
+            if op == MIR_OR { x86_or_rax_rcx() }
+            if op == MIR_XOR { x86_xor_rax_rcx() }
+            if op == MIR_SHL { x86_shl_rax_rcx() }
+            if op == MIR_SHR { x86_shr_rax_rcx() }
+        }
         # Zapisz wynik do slotu vregu docelowego.
         sd = x86_slot(lir_op.dst[oi])
         if sd < 0 { return 0 - 1 }
@@ -1428,13 +1476,10 @@ fn x86_lower_cmp(oi: i64) -> i64 {
     # zwiniety przez const-fold.
     sb = x86_slot(lir_op.b[oi])
     if sb < 0 { return 0 - 1 }
-    x86_load_rax_slot(sb)
-    emit_hex("4889C1")   # mov %rax,%rcx
     sa = x86_slot(lir_op.a[oi])
     if sa < 0 { return 0 - 1 }
     x86_load_rax_slot(sa)
-
-    x86_cmp_rax_rcx()
+    x86_cmp_rax_slot(sb)
 
     # setcc al — 0F 9x C0, gdzie x to MLOWA polowka kodu warunku.
     # `x86_cc_for_cmp` zwraca pelny kod (0x8C dla SLT), wiec opcode to
@@ -1560,6 +1605,34 @@ fn x86_lower_fcmp(oi: i64) -> i64 {
 #
 # Warunek BR w naszym podzbiorze to vreg bool (0/1). Ladujemy go, testujemy
 # (test rax, rax — 48 85 C0) i skaczemy, jesli niezerowy.
+# Fuzja MIR_CMP_* + MIR_BR w jednym bloku: `cmp rax, b; jcc succ_t; jmp succ_f`
+# bez materializacji boola (setcc/movzx/store/load/test).
+fn x86_lower_cmp_br(cmp_oi: i64, br_oi: i64) -> i64 {
+    cc = x86_cc_for_cmp(lir_op.op[cmp_oi])
+    if cc == 0 { return 0 - 1 }
+    sa = x86_slot(lir_op.a[cmp_oi])
+    sb = x86_slot(lir_op.b[cmp_oi])
+    if sa < 0 or sb < 0 { return 0 - 1 }
+    x86_load_rax_slot(sa)
+    x86_cmp_rax_slot(sb)
+    p_jcc = emit_jcc(cc)
+    x86_br_pos.v[g_x86_br_cnt] = p_jcc
+    x86_br_tgt.v[g_x86_br_cnt] = lir_op.b[br_oi]
+    g_x86_br_cnt = g_x86_br_cnt + 1
+    bi = lir_op.block[br_oi]
+    if bi >= 0 and bi < 8192 {
+        ft = mir_block.succ_f[bi]
+        if ft >= 0 {
+            p_jmp = emit_jmp()
+            x86_jmp_pos.v[g_x86_jmp_cnt] = p_jmp
+            x86_jmp_tgt.v[g_x86_jmp_cnt] = ft
+            g_x86_jmp_cnt = g_x86_jmp_cnt + 1
+        }
+    }
+    g_x86_cmp_jcc_fused = g_x86_cmp_jcc_fused + 1
+    return 0
+}
+
 fn x86_lower_br(oi: i64) -> i64 {
     sv = x86_slot(lir_op.a[oi])
     if sv < 0 { return 0 - 1 }
@@ -1673,9 +1746,15 @@ fn x86_lower_jump(oi: i64) -> i64 {
 #   5D            pop  rbp
 #   C3            ret
 fn x86_fn_prologue(frame: i64) -> i64 {
-    if g_x86_save_callee == 1 {
+    if g_x86_save_count == 4 {
         # push rbp; mov rbp, rsp; push r12; push r13; push r14; push r15; sub rsp, frame
         emit_hex("554889E541544155415641574881EC")
+        emit_u32(frame)
+        return 0
+    }
+    if g_x86_save_count == 2 {
+        # push rbp; mov rbp, rsp; push r12; push r13; sub rsp, frame
+        emit_hex("554889E5415441554881EC")
         emit_u32(frame)
         return 0
     }
@@ -1685,12 +1764,81 @@ fn x86_fn_prologue(frame: i64) -> i64 {
 }
 
 fn x86_fn_epilogue() -> i64 {
-    if g_x86_save_callee == 1 {
+    if g_x86_save_count == 4 {
         # lea rsp, [rbp-32]; pop r15; pop r14; pop r13; pop r12; pop rbp; ret
         emit_hex("488D65E0415F415E415D415C5DC3")
         return 0
     }
+    if g_x86_save_count == 2 {
+        # lea rsp, [rbp-16]; pop r13; pop r12; pop rbp; ret
+        emit_hex("488D65F0415D415C5DC3")
+        return 0
+    }
     emit_hex("4889EC5DC3")
+    return 0
+}
+
+# Wyznacza minimalna liczbe rejestrow callee-saved (0, 2 lub 4) uzywanych przez
+# funkcje IR `fi`, zachowujac 16-bajtowe wyrownanie stosu.
+fn x86_fn_needed_saves(fi: i64) -> i64 {
+    max_r = 0 - 1
+    vstart = mir_fn.first_val[fi]
+    vend = g_mir_val_cnt
+    if fi + 1 < g_mir_fn_cnt { vend = mir_fn.first_val[fi + 1] }
+    vv = vstart
+    loop vv < vend {
+        vr = lir_value_vreg.vreg[vv]
+        if vr >= 0 and vr < g_lir_vreg_cnt and lir_vreg.vclass[vr] == LIR_CLASS_GPR and lir_vreg.ty[vr] != HIR_TY_F64 {
+            pr = lir_vreg.reg[vr]
+            if pr >= 0 and pr < 4 and pr > max_r { max_r = pr }
+        }
+        vv += 1
+    }
+    if max_r < 0 { return 0 }
+    if max_r <= 1 { return 2 }
+    return 4
+}
+
+# Bezposredni TCO dla samorekurencji ogonowej: przepisuje nowe argumenty do
+# `[rbp + x86_arg_disp(k)]` i skacze do `fn_body_start` bez wywolania/epilogu.
+fn x86_lower_tco(oi: i64, fid: i64, fn_body_start: i64) -> i64 {
+    name_off = lir_op.b[oi]
+    if name_off < 0 or x86_is_builtin_name(name_off) == 1 { return 0 - 1 }
+    nl = _x86_name_len(name_off)
+    if nl != fns.length[fid] { return 0 - 1 }
+    if spans_eq(fns.start[fid], fns.length[fid], name_off, nl) == 0 { return 0 - 1 }
+    nargs = 0
+    p = lir_op.a[oi]
+    loop p >= 0 {
+        if p >= 65536 or nargs >= 64 { return 0 - 1 }
+        if lir_arg_is_slice.v[p] == 1 { return 0 - 1 }
+        x86_call_arg.v[nargs] = lir_arg.val[p]
+        nargs += 1
+        p = lir_arg.next[p]
+    }
+    if nargs != g_x86_fn_nparams { return 0 - 1 }
+    k = 0
+    loop k < nargs {
+        s = x86_slot(x86_call_arg.v[k])
+        if s < 0 { return 0 - 1 }
+        x86_push_slot(s)
+        k += 1
+    }
+    k = nargs - 1
+    loop k >= 0 {
+        emit_u8(0x58)   # pop rax
+        disp = x86_arg_disp(k)
+        if disp < 128 {
+            emit_hex("488945")
+            emit_u8(disp)
+        } else {
+            emit_hu32("488985", disp)
+        }
+        k -= 1
+    }
+    p_jmp = emit_jmp()
+    patch_rel32(p_jmp, fn_body_start)
+    g_x86_tco_cnt = g_x86_tco_cnt + 1
     return 0
 }
 
@@ -1793,7 +1941,9 @@ fn x86_fn_frame_bytes() -> i64 {
 fn x86_lower_all() -> i64 {
     g_x86_slot_cnt = 0
     g_x86_reg_vregs = 0
-    if g_mir_fn_cnt > 0 { g_x86_save_callee = 1 } else { g_x86_save_callee = 0 }
+    g_x86_cmp_jcc_fused = 0
+    g_x86_tco_cnt = 0
+    g_x86_save_count = 0
     i = 0
     loop i < g_lir_vreg_cnt {
         x86_slot_of.v[i] = 0 - 1
@@ -1808,30 +1958,14 @@ fn x86_lower_all() -> i64 {
     g_x86_br_cnt = 0
     g_x86_jmp_cnt = 0
 
-    # Najpierw materializujemy stale: kazdy vreg o kind CONST dostaje
-    # mov rax, imm i zapis do slotu. Bez tego sloty bylyby niezainicjalizowane.
-    i = 0
-    loop i < g_lir_vreg_cnt {
-        if lir_vreg.ty[i] >= 0 {
-            # ty jest typem, nie wartoscia; stale sa w mir_value, wiec ten
-            # przebieg jest tylko rezerwacja slotu - wartosci ladujemy przy
-            # uzyciu. Rezerwujemy slot dla kazdego vregu, zeby kolejne
-            # operacje nie dostaly -1.
-            x86_slot(i)
-        }
-        i += 1
-    }
-
-    # Emitujemy kazda funkcje IR osobno, z wlasnym prologiem i epilogiem.
-    #
-    # Bez tego caly LIR jest jedna "funkcja" z jednym prologiem, a wywolania
-    # przez call_relocs (ktore wola fns.code_off) trafilyby w srodek kodu,
-    # nie na poczatek funkcji. To bylo przyczyna, dla ktorej usuniecie calej
-    # emisji IR nie zmienialo wyniku zadnego programu.
-    #
     # Testy jednostkowe buduja LIR bezposrednio, bez mir_fn - dla nich
     # zachowujemy stara sciezke (jeden prolog na caly strumien).
     if g_mir_fn_cnt == 0 {
+        i = 0
+        loop i < g_lir_vreg_cnt {
+            if lir_vreg.ty[i] >= 0 { x86_slot(i) }
+            i += 1
+        }
         x86_fn_prologue(x86_fn_frame_bytes())
         oi = 0
         loop oi < g_lir_op_cnt {
@@ -1897,7 +2031,11 @@ fn x86_lower_all() -> i64 {
             blk_before = 0
             ok = 1
 
-            x86_fn_prologue(x86_fn_frame_bytes())
+            g_x86_slot_cnt = 0
+            g_x86_save_count = x86_fn_needed_saves(fi)
+            x86_fn_prologue(0)
+            frame_patch_pos = g_code_len - 4
+            fn_body_start = g_code_len
             # Liczba parametrow tej funkcji - potrzebna do odczytu argumentow
             # w konwencji legacy (x86_arg_disp()).
             g_x86_fn_nparams = x86_param_count(fid)
@@ -1920,7 +2058,7 @@ fn x86_lower_all() -> i64 {
                         # zero-rozszerza do rax: stala ujemna (np. -7)
                         # stawala sie 4294967289, a >32-bitowa byla ucinana.
                         # `48 B8 <u64>` to `movabs rax, imm64`.
-                        x86_mov_rax_imm(mir_value.aux[vv])
+                        x86_mov_rax_imm_opt(mir_value.aux[vv])
                         x86_store_rax_slot(sv)
                     }
                 }
@@ -1950,7 +2088,37 @@ fn x86_lower_all() -> i64 {
                     if bi >= 0 and bi < 8192 {
                         if x86_block_off.v[bi] < 0 { x86_block_off.v[bi] = g_code_len }
                     }
-                    r = x86_lower_op(oi)
+                    # Bezposredni TCO: MIR_CALL (do tej samej funkcji) + MIR_RET jej wyniku.
+                    fused = 0
+                    if lir_op.op[oi] == MIR_CALL and si + 1 < g_lir_op_cnt {
+                        noi = si + 1
+                        if use_sched == 1 { noi = g_sched_all.v[si + 1] }
+                        if lir_op.fn_id[noi] == fi and lir_op.block[noi] == bi and lir_op.op[noi] == MIR_RET and lir_op.a[noi] == lir_op.dst[oi] {
+                            r = x86_lower_tco(oi, fid, fn_body_start)
+                            if r == 0 {
+                                fused = 1
+                                lowered = lowered + 2
+                                si += 1
+                            }
+                        }
+                    }
+                    # Fuzja cmp + jcc gdy nastepna operacja w tym samym bloku to MIR_BR
+                    # na wyniku tego porownania.
+                    if fused == 0 and lir_op.op[oi] >= MIR_CMP_EQ and lir_op.op[oi] <= MIR_CMP_ULE and si + 1 < g_lir_op_cnt {
+                        noi = si + 1
+                        if use_sched == 1 { noi = g_sched_all.v[si + 1] }
+                        if lir_op.fn_id[noi] == fi and lir_op.block[noi] == bi and lir_op.op[noi] == MIR_BR and lir_op.a[noi] == lir_op.dst[oi] {
+                            r = x86_lower_cmp_br(oi, noi)
+                            if r == 0 {
+                                fused = 1
+                                lowered = lowered + 2
+                                si += 1
+                            }
+                        }
+                    }
+                    if fused == 0 {
+                        r = x86_lower_op(oi)
+                    }
                     if r < 0 {
                         # Raportujemy TYLKO pierwsza nieudaną operacje funkcji:
                         # kolejne sa juz martwe (funkcja i tak odmowiona), a ich
@@ -2017,6 +2185,12 @@ fn x86_lower_all() -> i64 {
                 g_x86_refused_fn_cnt = g_x86_refused_fn_cnt + 1
                 g_x86_lir_refused = g_x86_lir_refused + 1
             } else {
+            # Patchujemy rozmiar ramki tej funkcji (wyliczony per funkcja, nie globalnie).
+            fb_fn = x86_fn_frame_bytes()
+            code[frame_patch_pos] = fb_fn & 255
+            code[frame_patch_pos + 1] = (fb_fn >> 8) & 255
+            code[frame_patch_pos + 2] = (fb_fn >> 16) & 255
+            code[frame_patch_pos + 3] = (fb_fn >> 24) & 255
             # Epilog TYLKO gdy ostatnia operacja funkcji nie jest RET.
             # RET juz emituje C3; dodanie epilogu daje drugi C3 i `ret` w
             # srodku kodu - funkcja wraca po pierwszym, a reszta nigdy nie
@@ -2042,7 +2216,7 @@ fn x86_lower_all() -> i64 {
     # docelowego rejestru; tutaj offset bloku jest znany w momencie
     # patchowania, bo bloki sa numerowane wczesniej. Zadnych placeholderów.
     x86_patch_jumps()
-    g_x86_save_callee = 0
+    g_x86_save_count = 0
 
     return emitted
 }
@@ -3109,7 +3283,23 @@ test "x86 backend: allocated vregs emit 3-byte r12..r15 movs instead of 7-byte s
     assert(g_code_len == 9)
     # Porownanie ze slotem na stosie: 7 B na kazda operacje.
     g_code_len = 0
-    g_x86_save_callee = 0
+    g_x86_save_count = 0
     x86_store_rax_slot(0)
     assert(g_code_len == 7)
+}
+
+test "x86 backend: compact imm, direct reg-reg op, and cmp+jcc fusion" {
+    g_code_len = 0
+    x86_mov_rax_imm_opt(0)
+    assert(g_code_len == 2)
+    x86_mov_rax_imm_opt(42)
+    assert(g_code_len == 7)
+    x86_mov_rax_imm_opt(0 - 7)
+    assert(g_code_len == 14)
+
+    g_code_len = 0
+    assert(x86_op_rax_reg(MIR_ADD, 0) == 1)
+    x86_cmp_rax_slot(100001)
+    x86_push_slot(100002)
+    assert(g_code_len == 8)
 }

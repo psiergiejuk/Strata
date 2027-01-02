@@ -701,6 +701,22 @@ fn main() -> i64 {
 exit(main())
 CORE
 
+run_case "tail recursion with swapped args (TCO, gcd)" <<'CORE'
+fn gcd(a: i64, b: i64) -> i64 {
+    if b == 0 { return a }
+    return gcd(b, a % b)
+}
+exit(gcd(1071, 462))
+CORE
+
+run_case "deep tail recursion (TCO, 50000 steps)" <<'CORE'
+fn tail_acc(n: i64, acc: i64) -> i64 {
+    if n == 0 { return acc }
+    return tail_acc(n - 1, acc + 1)
+}
+exit(tail_acc(50000, 0) % 127)
+CORE
+
 echo "---"
 echo "ir_diff_exec: PASS=$pass FAIL=$fail GAP=$gap SKIP=$skip"
 [ "$fail" -eq 0 ]

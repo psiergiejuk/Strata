@@ -352,11 +352,12 @@ function file_limit(p) {
     # tego backend rejestrowal relokacje, ktorych resolver legacy nie potrafi
     # rozwiazac, i CAŁY program padal `E2002`. Plus poprawione zlecenie zapisu
     # do bufora/kolumny (`48 89 14 C1` zamiast `48 89 04 D1`).
-    # 3140 (było 3040): `61_x86_backend.core` podpiął realną alokację rejestrów
-    # z `55_alloc.core` (r12..r15, 3-bajtowe mov reg-reg + prolog/epilog callee-saved,
-    # `x86_load_rdx_slot`, `x86_slot_disp`) oraz konsumpcję harmonogramu `g_sched_all`
-    # z `56_schedule.core` w `x86_lower_all()` (Faza 4).
-    if (p == "compiler/src/61_x86_backend.core") return 3140
+    # 3340 (było 3260/3140): `61_x86_backend.core` dostał optymalizacje kodowania x86
+    # (bezpośrednie operacje reg-reg `add/sub/imul/and/or/xor/cmp rax, r12..r15`,
+    # fuzję `cmp+jcc` `x86_lower_cmp_br`, `x86_load_rcx_slot`, `x86_push_slot`,
+    # kompaktowe stałe `x86_mov_rax_imm_opt`, selektywne zapisywanie `r12..r15`
+    # `x86_fn_needed_saves`, ramkę per funkcja oraz bezpośredni TCO `x86_lower_tco`).
+    if (p == "compiler/src/61_x86_backend.core") return 3340
     # 1600 (było 1550, czyli limit domyślny): `57_ir_pipeline.core` dostał
     # rozpoznanie parametru-slicy (`_irp_slice_param_count`) i odmowę dla funkcji
     # z nim przy wiecej niz jednym parametrze. Sciezka IR nie obsluguje tlustych
