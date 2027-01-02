@@ -1216,7 +1216,7 @@ so the dead state is observable from outside instead of only the correct one.
 - Differential execution: **57/57 cases pass** (`scripts/ir_diff_exec.sh`, 0 FAIL, 0 GAP).
 - Self-tests: **228/228 pass**.
 - Bootstrap: fixed point reached after 2 stages.
-- Example corpus under `--ir-emit`: **42/42 examples compile** (0 `E2002` after adding `fmt` to `x86_is_builtin_name`), **0 SIGILL** (fixed `g_reloc_cnt` rollback on refused functions and in `irp_discard_end`), and fixed `4C89C0`→`4989C0` (`mov r8, rax`) + `x86_load_arg_rcx` clobbering `rax` in `__atomic_cas` (unblocking `log_audit_pipeline`, `log_service_demo`, `log_rate_budget_demo`, `log_retry_backoff`).
+- Example corpus under `--ir-emit`: **42/42 examples compile** (0 `E2002` after adding `fmt` to `x86_is_builtin_name`), **0 SIGILL** (fixed `g_reloc_cnt` rollback on refused functions and in `irp_discard_end`), fixed `4C89C0`→`4989C0` (`mov r8, rax`) + `x86_load_arg_rcx` clobbering `rax` in `__atomic_cas`, fixed cross-module `mod.fn(...)` guards in `x86_lower_tco`/`x86_lower_leaf_inline`, and fixed per-function `mod_id`/`req_mod` (`_x86_resolve_req_mod`) in `x86_lower_call` (20/41 strict byte-identical PASS + 4/41 timestamp-only PASS = **24/41** passing, incl. `datapipe_bench`, `rcache_bench`, `log_audit_pipeline`, `log_service_demo`, `log_rate_budget_demo`, `log_retry_backoff`).
 
   **`lir_refused` ROSNIE celowo.** Krok 30 odkryl, ze backend IR rejestrowal
   relokacje wywolan dla nazw, ktorych legacy NIE traktuje jako funkcji, tylko

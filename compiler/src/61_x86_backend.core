@@ -945,19 +945,23 @@ fn _x86_inl_val_ok(mv: i64, cfid: i64, nargs: i64) -> i64 {
 # Bezposredni inlining funkcji lisciowych (0 lub 1 czysta operacja ALU + RET)
 # bez prologu, epilogu, push/call/add rsp. Zwraca 0 gdy zinlinowano, -1 inaczej.
 fn x86_lower_leaf_inline(oi: i64) -> i64 {
-    if g_mir_fn_cnt <= 0 { return 0 - 1 }
+    if g_mir_fn_cnt <= 0 or g_x86_cur_fid < 0 { return 0 - 1 }
     name_off = lir_op.b[oi]
     if name_off < 0 or x86_is_builtin_name(name_off) == 1 { return 0 - 1 }
+    # Wywolanie kwalifikowane `mod.fn(...)` moze wskazywac na inny modul niz
+    # biezacy (np. `tensor.ctx_destroy` -> `tensor_core.ctx_destroy`).
+    if name_off > 0 and src[name_off - 1] == 46 { return 0 - 1 }
     nl = _x86_name_len(name_off)
     if nl <= 0 { return 0 - 1 }
 
-    # Szukamy funkcji docelowej w mir_fn[].
+    # Szukamy funkcji docelowej w mir_fn[] w TYM SAMYM module.
+    cur_mod = fns.mod_id[g_x86_cur_fid]
     cfi = 0 - 1
     cfid = 0 - 1
     fi = 0
     loop fi < g_mir_fn_cnt {
         fid = mir_fn.src_fid[fi]
-        if fid >= 0 and fid < g_fn_cnt and fns.length[fid] == nl {
+        if fid >= 0 and fid < g_fn_cnt and fns.mod_id[fid] == cur_mod and fns.length[fid] == nl {
             if spans_eq(fns.start[fid], nl, name_off, nl) == 1 {
                 cfi = fi; cfid = fid; break
             }
@@ -1059,6 +1063,37 @@ fn x86_lower_leaf_inline(oi: i64) -> i64 {
     return 0
 }
 
+# Rozwiazuje `req_mod` dla wywolania `mod.fn(...)` z kontekstu modulu `cur_mod`.
+# Zwraca 0 dla zwyklego wywolania, >0 dla `mod.fn`, albo -1 gdy prefiks przed
+# kropka nie jest importem (np. wywolanie metody UFCS `p.move(...)` - odmowa).
+fn _x86_resolve_req_mod(cur_mod: i64, name_off: i64) -> i64 {
+    if name_off <= 1 or src[name_off - 1] != 46 { return 0 }
+    j = name_off - 2
+    loop j >= 0 {
+        c = src[j]
+        okc = 0
+        if c >= 97 and c <= 122 { okc = 1 }
+        if c >= 65 and c <= 90 { okc = 1 }
+        if c >= 48 and c <= 57 { okc = 1 }
+        if c == 95 { okc = 1 }
+        if okc == 0 { break }
+        j -= 1
+    }
+    as0 = j + 1
+    al0 = (name_off - 1) - as0
+    if al0 <= 0 { return 0 - 1 }
+    i = g_mod_cnt - 1
+    loop i >= 0 {
+        if mods.owner_mod[i] == cur_mod and spans_eq(mods.alias_s[i], mods.alias_l[i], as0, al0) == 1 {
+            return mods.mod_id[i] + 1
+        }
+        i -= 1
+    }
+    rm = find_mod_id(as0, al0)
+    if rm >= 0 { return rm + 1 }
+    return 0 - 1
+}
+
 fn x86_lower_call(oi: i64) -> i64 {
     if x86_lower_leaf_inline(oi) == 0 { return 0 }
     # Wbudowane funkcje kompilatora: emitujemy bajty bezposrednio i NIE
@@ -1145,20 +1180,28 @@ fn x86_lower_call(oi: i64) -> i64 {
         k += 1
     }
 
+    # Nazwa funkcji: offset w buforze zrodel trzymany w b (mir_op.b).
+    name_off = lir_op.b[oi]
+    if name_off < 0 { return 0 - 1 }
+    cur_mod = g_cur_mod
+    caller_p1 = g_cur_fid_p1
+    if g_x86_cur_fid >= 0 and g_x86_cur_fid < g_fn_cnt {
+        cur_mod = fns.mod_id[g_x86_cur_fid]
+        caller_p1 = g_x86_cur_fid + 1
+    }
+    rm = _x86_resolve_req_mod(cur_mod, name_off)
+    if rm < 0 { return 0 - 1 }
     # call rel32: placeholder, rozwiazany przez call_relocs po zlozeniu cial.
     emit_u8(0xE8)
     cr = g_creloc_cnt
     if cr >= 65536 { return 0 - 1 }
     call_relocs.patch_pos[cr] = g_code_len
-    # Nazwa funkcji: offset w buforze zrodel trzymany w b (mir_op.b).
-    name_off = lir_op.b[oi]
-    if name_off < 0 { return 0 - 1 }
     call_relocs.name_start[cr] = name_off
     call_relocs.name_len[cr] = _x86_name_len(name_off)
     call_relocs.fixed_off_plus1[cr] = 0
-    call_relocs.mod_id[cr] = g_cur_mod
-    call_relocs.req_mod[cr] = g_req_mod
-    call_relocs.caller_fid_p1[cr] = g_cur_fid_p1
+    call_relocs.mod_id[cr] = cur_mod
+    call_relocs.req_mod[cr] = rm
+    call_relocs.caller_fid_p1[cr] = caller_p1
     call_relocs.target_fid_p1[cr] = 0
     g_creloc_cnt = cr + 1
     emit_u32(0)
@@ -1955,6 +1998,9 @@ fn x86_fn_needed_saves(fi: i64) -> i64 {
 fn x86_lower_tco(oi: i64, fid: i64, fn_body_start: i64) -> i64 {
     name_off = lir_op.b[oi]
     if name_off < 0 or x86_is_builtin_name(name_off) == 1 { return 0 - 1 }
+    # Wywolanie kwalifikowane `mod.fn(...)` (np. `tensor.ctx_destroy = tensor_core.ctx_destroy()`)
+    # NIE jest samorekurencja - TCO zamieniloby je w petle nieskonczona!
+    if name_off > 0 and src[name_off - 1] == 46 { return 0 - 1 }
     nl = _x86_name_len(name_off)
     if nl != fns.length[fid] { return 0 - 1 }
     if spans_eq(fns.start[fid], fns.length[fid], name_off, nl) == 0 { return 0 - 1 }

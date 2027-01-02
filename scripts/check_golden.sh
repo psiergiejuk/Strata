@@ -352,11 +352,11 @@ function file_limit(p) {
     # tego backend rejestrowal relokacje, ktorych resolver legacy nie potrafi
     # rozwiazac, i CAŁY program padal `E2002`. Plus poprawione zlecenie zapisu
     # do bufora/kolumny (`48 89 14 C1` zamiast `48 89 04 D1`).
-    # 3480 (było 3340): `61_x86_backend.core` dostał optymalizacje kodowania x86
-    # (reg-reg ALU/CMP/COPY, fuzję `cmp+jcc`, kompaktowe stałe, selektywne `r12..r15`,
-    # ramkę per funkcja, bezpośredni TCO `x86_lower_tco` oraz inlining funkcji
-    # liściowych `x86_lower_leaf_inline`).
-    if (p == "compiler/src/61_x86_backend.core") return 3480
+    # 3540 (było 3480): `61_x86_backend.core` dostał rozwiązywanie `req_mod`
+    # i `mod_id` per funkcja w `x86_lower_call` (`_x86_resolve_req_mod`), żeby
+    # wywołania `mod.fn(...)` w programach wielomodułowych nie trafiały do
+    # funkcji z modułu 0.
+    if (p == "compiler/src/61_x86_backend.core") return 3540
     # 1600 (było 1550, czyli limit domyślny): `57_ir_pipeline.core` dostał
     # rozpoznanie parametru-slicy (`_irp_slice_param_count`) i odmowę dla funkcji
     # z nim przy wiecej niz jednym parametrze. Sciezka IR nie obsluguje tlustych
