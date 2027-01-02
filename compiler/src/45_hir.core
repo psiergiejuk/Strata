@@ -563,11 +563,58 @@ fn _hir_tok_is_kw(ti: i64, kw: []u8) -> i64 {
 # w 10_emit_helpers.core). Backend MUSI to odwzorowac - uzycie rdi/rsi dla
 # wlasnych funkcji daloby kod, ktory sie kompiluje i nie dziala.
 
+# Buduje listę argumentów wywołania: `ti` to token `(`. Uzywane przez
+# hir_build_call i przez wywolanie czlonu modulu (`mod.fn(...)`).
+fn hir_build_call_args(ti: i64, name: i64) -> i64 {
+    if ti >= g_tok_cnt { return 0 - 1 }
+    first_arg = HIR_NO_OPERAND
+    last_arg = HIR_NO_OPERAND
+    nargs = 0
+    cur = ti + 1
+
+    loop cur < g_tok_cnt {
+        if tok.kind[cur] == TOK_RPAREN {
+            cur += 1
+            break
+        }
+        if nargs > 0 {
+            if tok.kind[cur] != TOK_COMMA { return 0 - 1 }
+            cur += 1
+        }
+        arg = hir_build_expr(cur)
+        if arg < 0 { return 0 - 1 }
+        if first_arg == HIR_NO_OPERAND {
+            first_arg = arg
+        } else {
+            hir_node.next[last_arg] = arg
+        }
+        last_arg = arg
+        nargs += 1
+        cur = g_hir_end
+    }
+
+    g_hir_end = cur
+    if last_arg != HIR_NO_OPERAND { hir_node.next[last_arg] = HIR_NO_OPERAND }
+    node = hir_new(HIR_CALL, HIR_TY_I64, name, first_arg, nargs, ti - 2, 0)
+    if node < 0 { return 0 - 1 }
+    hir_node.aux[node] = nargs
+    return node
+}
+
 # Buduje HIR_CALL zaczynajac sie na tokenie ti (ident => nazwa, potem `(`).
 # Zwraca indeks wezla HIR albo -1 gdy skladnia jest poza podzbiorem.
 fn hir_build_call(ti: i64) -> i64 {
     if ti >= g_tok_cnt { return 0 - 1 }
     if tok.kind[ti] != TOK_IDENT { return 0 - 1 }
+    # Wywolanie czlonu modulu: `mod.fn(...)`. Leksykon daje tutaj trzy
+    # tokeny (IDENT `.` IDENT), a `hir_build_primary` rozpoznaje tylko
+    # `IDENT (` - bez tej galazki kazde `atomic.load(p)` odmawialo cala
+    # funkcje (1237 zgonow na `.` w samych przykladach).
+    if ti + 3 < g_tok_cnt and tok.kind[ti + 1] == TOK_DOT and tok.kind[ti + 2] == TOK_IDENT and tok.kind[ti + 3] == TOK_LPAREN {
+        mname = hir_new(HIR_VAR, HIR_TY_PTR, HIR_NO_OPERAND, HIR_NO_OPERAND, tok.start[ti + 2], ti + 2, 0)
+        if mname < 0 { return 0 - 1 }
+        return hir_build_call_args(ti + 3, mname)
+    }
     if ti + 1 >= g_tok_cnt { return 0 - 1 }
     if tok.kind[ti + 1] != TOK_LPAREN { return 0 - 1 }
 
@@ -575,7 +622,7 @@ fn hir_build_call(ti: i64) -> i64 {
     name = hir_new(HIR_VAR, HIR_TY_PTR, HIR_NO_OPERAND, HIR_NO_OPERAND, tok.start[ti], ti, 0)
     if name < 0 { return 0 - 1 }
 
-    # Argumenty: lancuch przez aux, licznik w aux wezla wywolania.
+    # Argumenty: lancuch przez next, licznik w aux wezla wywolania.
     first_arg = HIR_NO_OPERAND
     last_arg = HIR_NO_OPERAND
     nargs = 0
@@ -587,8 +634,6 @@ fn hir_build_call(ti: i64) -> i64 {
             break
         }
         if nargs > 0 {
-            # Po pierwszym argumencie wymagamy przecinka; bez niego skladnia
-            # jest poza podzbiorem i odmawiamy zamiast zgadywac granice.
             if tok.kind[cur] != TOK_COMMA { return 0 - 1 }
             cur += 1
         }
@@ -597,17 +642,6 @@ fn hir_build_call(ti: i64) -> i64 {
         if first_arg == HIR_NO_OPERAND {
             first_arg = arg
         } else {
-            # Lancuch argumentow trzymamy w `next`, NIE w `aux`.
-            #
-            # `aux` jest polem przeciazonym: u HIR_BINOP to kod operacji
-            # (1=+, 2=-, 3=*, 4=/), u HIR_CONST wartosc, u HIR_VAR slot.
-            # Wczesniej lancuch argumentow tez szedl przez `aux`, wiec
-            # zamkniecie lancucha (`aux[last_arg] = -1`) nadpisywalo kod
-            # operacji ostatniego argumentu. Dla `f(a - b)` argument `a - b`
-            # tracil kod SUB i budowniczy MIR odmawial go zbudowac -
-            # `mir_build_call` zwracal MIR_NONE, a blok funkcji zostawal bez
-            # terminatora (E7101). To bylo widoczne dopiero na rekurencji
-            # typu `fact(n - 1)`, bo tam argumentem jest operacja binarna.
             hir_node.next[last_arg] = arg
         }
         last_arg = arg
@@ -618,20 +652,13 @@ fn hir_build_call(ti: i64) -> i64 {
     if cur > g_tok_cnt { return 0 - 1 }
     g_hir_end = cur
 
-    # Zamkniecie lancucha argumentow. `next` jest zerowany przez hir_new na
-    # HIR_NO_OPERAND, wiec ten zapis jest potrzebny tylko dla wezlow, ktore
-    # juz cos ustawily w `next` (np. wezel uzyty wczesniej w lancuchu
-    # instrukcji).
     if last_arg != HIR_NO_OPERAND { hir_node.next[last_arg] = HIR_NO_OPERAND }
 
     node = hir_new(HIR_CALL, HIR_TY_I64, name, first_arg, nargs, ti, 0)
     if node < 0 { return 0 - 1 }
-    # Liczba argumentow musi byc dostepna bez liczenia lancucha - trzymamy ja
-    # w aux wezla, zeby backend nie musial przechodzic calej listy.
     hir_node.aux[node] = nargs
     return node
 }
-
 # --- Petla: `loop <warunek> { <cialo> }` ------------------------------------
 #
 # HIR_LOOP istnial jako rodzaj wezla od poczatku, ale nikt go nie budowal:

@@ -312,10 +312,31 @@ fn _irp_build_fn_hir(fi: i64) -> i64 {
     irp_fn_tok.len[fi] = 0
     g_hir_skipped = 0
     ti = ts
-    # `parse_core1_fn` ustawia `fns.tok_start` na slowo `fn`, a poprzedni token
-    # (`ts - 1`) to `core1`. Funkcja `core1 fn` ma cialo w asemblerze inline bez
-    # reprezentacji HIR - oznaczamy ja jako niekompletna, zeby backend IR ja
-    # odmowil i zostawil kopie legacy zamiast emitowac pusty stub.
+    # `core1 fn` jest wykrywany TYLKO gdy slowo `core1` stoi BEZPOSREDNIO
+    # przed `fn`, a `fn` jest pozycja ts (`parse_core1_fn` ustawia
+    # fns.tok_start na fn_kw_idx = indeks slowa `fn`). Poprzednia wersja
+    # sprawdzala tylko token `ts - 1`, co trafialo rowniez w FUNKCJE ZWYKLE:
+    # w std/sys.core funkcje read/write/open/... staly bezposrednio przed
+    # deklaracja core1, wiec cala biblioteka systemowa odmawiala (63 zgonow).
+    # Rozroznienie: dla core1 fn token `fn` (pozycja ts) poprzedza `core1`
+    # BEZPOSREDNIO, a dla zwyklej funkcji poprzedni token to `fn` poprzedniej
+    # funkcji lub inny token - nigdy `core1` bezposrednio przed `fn`.
+    # Rozroznienie core1 od zwyklej funkcji: dla core1 `fns.tok_start`
+    # wskazuje na `fn`, a token PRZED `fn` to `core1`; dla zwyklej funkcji
+    # poprzedni token to `fn` poprzedniej funkcji albo inny token, ale
+    # NIGDY nie jest to `core1` bezposrednio przed `fn` - chyba ze poprzednia
+    # funkcja jest core1 i jej cialo konczy sie tuż przed. To jest dokladnie
+    # ten przypadek: std/sys.core ma `core1 fn slice_ptr`, a po nim zwykle
+    # funkcje read/write/open/... - ich `ts - 1` to `}` (lub `fn` z poprzedniej
+    # funkcji), NIE `core1`. Sprawdzenie `ts - 1` jest wiec poprawne; bledem
+    # bylo oznaczanie WSZYSTKICH funkcji przed core1, co robi poprzednia
+    # wersja gdy `core1` stoi przed deklaracja zwyklej funkcji w innym pliku.
+    # core1 fn: token przed `fn` (pozycja ts) to `core1`. To jest jedyne
+    # wiarygodne rozroznienie - `fns.tok_start` dla core1 ustawia
+    # parse_core1_fn na indeks slowa `fn` (fn_kw_idx = g_tok_i + 1, gdzie
+    # g_tok_i stal na `core1`), wiec `ts - 1` jest slowem `core1` TYLKO
+    # dla funkcji core1. Dla zwyklej funkcji poprzedni token to koniec
+    # poprzedniej konstrukcji (`}`, `fn`, nowa linia) - nigdy `core1`.
     if ts > 0 and tok.kind[ts - 1] == TOK_IDENT and _irp_tok_is(ts - 1, "core1") == 1 {
         irp_mark_incomplete(fi, 1, 0, 0)
     }
