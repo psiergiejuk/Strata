@@ -4361,6 +4361,17 @@ printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS tir: kernel selection follows the 
 printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS tir: a tiny tensor runs scalar, not vectorized"
 printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS tir: verifier rejects an operand used before it is defined"
 printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS tir: verifier accepts a well-formed graph"
+# Tensor IR (60_tir.core): Phase 5 item 5 - whole-graph lowering into kernel
+# series. The per-node `fn=f32_ewise_add` said which runtime entry a node maps
+# to; it never said which nodes go into ONE kernel. These gates assert the
+# series itself: a three-op elementwise chain is one kernel, a GEMM splits it,
+# a value used twice breaks it at that node, the series is deterministic, and
+# an f64 node reports the f64 family rather than silently sharing f32's.
+printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS tir lower: a chain of three elementwise ops becomes ONE kernel"
+printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS tir lower: a GEMM between two elementwise ops splits the chain"
+printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS tir lower: a value used twice breaks the chain at that node"
+printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS tir lower: the series is deterministic and independent of the graph order"
+printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS tir lower: an f64 node reports the f64 kernel family, not f32"
 # Target descriptions (53_target.core): the Phase 4 foundation (costs, register counts).
 printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS target_init: all five targets have sane register counts"
 printf '%s\n' "$SELFTEST_OUT" | grep -q "PASS target_active: RV32 wins over arm64 when both flags set"

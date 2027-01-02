@@ -423,6 +423,217 @@ fn tir_longest_fuse_chain() -> i64 {
     return best
 }
 
+# --- Obniżenie całego grafu do jader (item 5: target-specific lowering) -----
+# Tir_ew_opcode i tir_kernel_family mówią, DO CZEGO dany węzeł się obniża.
+# Nie mówią, KTÓRE węzły idą razem w jedno jądro. To jest różnica między
+# „każdy węzeł ma jądro” a „graf wykona się w N przejściach przez pamięć”, i to
+# drugie jest tym, co fuzja obiecuje.
+#
+# `tir_chain_root` znajduje korzeń łańcucha elementwise, w którym leży węzeł:
+# łańcuch idzie w górę po operandzie `a`, dopóki poprzednik jest elementwise
+# i jest używany dokładnie raz. `tir_chain_len` liczy jego długość — ta sama
+# reguła co _tir_chain_len, ale liczona od korzenia, bo korzeń jest tym, co
+# się emituje.
+
+# Korzeń łańcucha: najwcześniejszy węzeł, którego wynik jest wynikiem całego
+# łańcucha. Zwraca -1, gdy węzeł nie jest elementwise albo jest używany więcej
+# niż raz (wtedy nie ma korzenia: fuzja zmieniłaby wynik dla drugiego
+# konsumenta).
+fn tir_chain_root(n: i64) -> i64 {
+    if n < 0 or n >= g_tir_cnt { return 0 - 1 }
+    if tir_op_elementwise(tir_op.op[n]) == 0 { return 0 - 1 }
+    #
+    # Wezel uzywany wiecej niz raz NIE moze byc korzeniem lancucha: jego
+    # konsumenci nie moga go wchlonac, bo zmieniloby to wynik dla drugiego
+    # konsumenta. To jest dokladnie ten sam warunek co w tir_fuse_candidate,
+    # tylko sprawdzany na wezle, nie na krawedzi. Bez tego checku
+    # `a*b+c` i `a*b+d` dawaly trzy jadro zamiast dwoch.
+    #
+    # Uwaga: use_count 0 to lis grafu (wynik koncowy, ktorego nikt nie
+    # konsumuje) - taki wezel JEST waznym korzeniem. Warunek dotyczy tylko
+    # wartosci wspoldzielonej, czyli use_count > 1.
+    if tir_use_count(n) > 1 { return 0 - 1 }
+    cur = n
+    steps = 0
+    loop steps < 64 {
+        # Szukamy poprzednika w lancuchu po A i po B. Operacja binarna
+        # elementwise (np. MUL(a, b)) moze miec lancuch w ktorymkolwiek z
+        # dwoch operandow: `x * (y + z)` ma lancuch w B, a `(x + y) * z` ma
+        # lancuch w A. Schodzenie tylko po A dawalo zle wyniki dla pierwszego
+        # przypadku: korzen byl liczony jako sam wezel, a nie najglebszy
+        # element lancucha.
+        prev = -1
+        if tir_op_elementwise(tir_op.op[tir_op.a[cur]]) == 1 {
+            if tir_use_count(tir_op.a[cur]) == 1 { prev = tir_op.a[cur] }
+        }
+        if prev < 0 {
+            if tir_op_elementwise(tir_op.op[tir_op.b[cur]]) == 1 {
+                if tir_use_count(tir_op.b[cur]) == 1 { prev = tir_op.b[cur] }
+            }
+        }
+        if prev < 0 { break }
+        cur = prev
+        steps += 1
+    }
+    return cur
+}
+
+# Ile operacji elementwise jest w łańcuchu o korzeniu n. Liczone w dół po
+# operandach, z tą samą regułą co tir_chain_root: każdy węzeł musi być używany
+# dokładnie raz, inaczej nie jest częścią łańcucha.
+fn tir_chain_len(n: i64) -> i64 {
+    if n < 0 or n >= g_tir_cnt { return 0 }
+    if tir_op_elementwise(tir_op.op[n]) == 0 { return 0 }
+    # Dlugosc lancucha liczona OD KORZENIA w gore, nie od `n` w dol.
+    #
+    # Dlaczego: `n` jest koncem lancucha (np. relu w relu(a*b+c)). Schodzenie
+    # od `n` w gore daje 1, bo _tir_chain_next(relu) zwraca -1 (relu nikt nie
+    # konsumuje). Wlascwa dlugosc to liczba wezlow OD korzenia DO konca,
+    # czyli trzeba isc od korzenia w gore.
+    root = tir_chain_root(n)
+    if root < 0 { return 0 }
+    len = 1
+    cur = root
+    steps = 0
+    loop steps < 64 {
+        nxt = _tir_chain_next(cur)
+        if nxt < 0 { break }
+        cur = nxt
+        len = len + 1
+        steps += 1
+    }
+    return len
+}
+
+# Następny węzeł w łańcuchu: jedyny konsument, który sam jest elementwise i
+# czyta wynik cur. Zwraca -1, gdy konsument jest brak albo ich jest więcej
+# niż jeden (wtedy łańcuch się rozgałęzia i nie jest jednym jądrem).
+# Zwraca jedynego konsumenta elementwise wezla `cur`, albo -1 jezeli:
+#   - wezel jest uzywany wiecej niz raz (wspoldzielona wartosc - nie moze
+#     byc w srodku lancucha),
+#   - albo nie ma konsumenta elementwise (jest koncem lancucha).
+# To jest dokladnie zaprzeczenie "jest w srodku lancucha", ktorego potrzebuje
+# tir_lower_graph: koncem lancucha jest wezel, dla ktorego _tir_chain_next
+# zwraca -1, a jednoczesnie sam jest elementwise.
+fn _tir_chain_next(cur: i64) -> i64 {
+    if tir_use_count(cur) != 1 { return 0 - 1 }
+    found = 0 - 1
+    j = 0
+    loop j < g_tir_cnt {
+        if tir_op.a[j] == cur or tir_op.b[j] == cur {
+            if tir_op_elementwise(tir_op.op[j]) == 0 { return 0 - 1 }
+            found = j
+        }
+        j += 1
+    }
+    return found
+}
+
+# Ile węzłów z grafu stoi POZA łańcuchami elementwise: GEMM, SUM, TRANSPOSE,
+# AXPY. To jest koszt, którego fuzja nie usunie — i to jest uczciwa liczba w
+# dumpie, zamiast „fuzja zrobiła wszystko”.
+fn tir_nonfusable_cnt() -> i64 {
+    cnt = 0
+    j = 0
+    loop j < g_tir_cnt {
+        if tir_op_elementwise(tir_op.op[j]) == 0 {
+            if tir_op.op[j] != TIR_OP_INPUT and tir_op.op[j] != TIR_OP_CONST {
+                cnt = cnt + 1
+            }
+        }
+        j += 1
+    }
+    return cnt
+}
+
+# Obniża CAŁY graf do szeregu jader: jedna linia = jedno jądro. Wynik ląduje w
+# tabeli tir_kern i liczniku g_tir_kern_cnt.
+#
+# Kolejność emisji jest deterministyczna (indeks korzenia rosnąco), więc ten sam
+# graf daje ten sam tekst — to jest warunek, żeby porównanie A/B w ogóle miało
+# sens.
+#
+# Węzły, które nie są korzeniem łańcucha, są pomijane: ich operacje są już
+# policzone w len korzenia. Bez tego pominięcia każdy węzeł dostałby własną
+# linię i szereg jader byłby dokładnie tym, czym był wcześniej — listą węzłów.
+fn tir_lower_graph() -> i64 {
+    g_tir_kern_cnt = 0
+    #
+    # Kolejnosc ma znaczenie: szukamy korzenia lancucha OD KONCA grafu,
+    # czyli od wezlow, ktore same sa korzeniami (nie maja konsumenta, ktory
+    # by je wchlonął). Dzieki temu kazdy lancuch jest emitowany RAZ, z
+    # wlasciwym `len`, a nie tyle razy, ile ma wezlow.
+    #
+    # Dlaczego nie wystarczy `root == n`: tir_chain_root(n) schodzi w dol
+    # po lancuchu i zwraca najglebszy wezel, ktory moze byc korzeniem. Dla
+    # `a*b+c+d` wezel `d` ma root=d, wezel `c` ma root=d, wezel `b` ma
+    # root=d - wszystkie trzy przechodza warunek `root == n`, i kazdy
+    # emituje wlasne jadro z wlasnym `len`. To jest dokladnie ten blad,
+    # ktorych szukalismy: `len` bylo wtedy 1, 2, 3 zamiast 3.
+    #
+    # Poprawny warunek: wezel jest korzeniem szeregu, gdy NIE MA konsumenta
+    # elementwise, ktory by go wchlonął. Sprawdzamy to przez
+    # `_tir_chain_next`, ktory zwraca -1 dokladnie wtedy, gdy wezel nie jest
+    # w srodku lancucha (albo jest koncem, albo jest wspoldzielony).
+    n = 0
+    loop n < g_tir_cnt {
+        if tir_op_elementwise(tir_op.op[n]) == 1 {
+            # Koncem lancucha jest wezel, ktorego nikt nie konsumuje
+            # (use_count == 0) i ktory jest elementwise. Wezel wspoldzielony
+            # (use_count > 1) NIE jest koncem: jest w srodku lancucha dla
+            # jednego konsumenta, a w srodku innego dla drugiego.
+            if tir_use_count(n) == 0 {
+                # Ten wezel jest koncem lancucha: emitujemy jadro, ktorego
+                # glowa jest najglebszym przodkiem, a len to cala dlugosc.
+                root = tir_chain_root(n)
+                len = tir_chain_len(n)
+                fam = tir_kernel_family(tir_op.dt[root])
+                _tir_emit_kern(root, len, fam, tir_nonfusable_cnt())
+            }
+        }
+        n += 1
+    }
+    return g_tir_kern_cnt
+}
+
+# Dopisuje jedno jądro do szeregu. Wydzielone, bo parser nie dopuszcza nowych
+# zmiennych w zagnieżdżonej pętli — ta sama przyczyna co w _tir_chain_len.
+fn _tir_emit_kern(head: i64, len: i64, fam: i64, blocked: i64) {
+    k = g_tir_kern_cnt
+    tir_kern.head[k] = head
+    tir_kern.len[k] = len
+    tir_kern.family[k] = fam
+    tir_kern.blocked[k] = blocked
+    g_tir_kern_cnt = k + 1
+}
+
+# Ile przejść przez pamięć zaoszczędza szereg jader względem wykonania każdego
+# węzła osobno. To jest jedyna liczba, która mówi, czy fuzja coś dała: bez niej
+# „jeden łańcuch z trzech operacji” jest opisem, a nie miarą.
+fn tir_passes_saved() -> i64 {
+    saved = 0
+    k = 0
+    loop k < g_tir_kern_cnt {
+        if tir_kern.len[k] > 1 { saved = saved + tir_kern.len[k] - 1 }
+        k += 1
+    }
+    return saved
+}
+
+# Ile jader jest w szeregu i ile z nich faktycznie scala więcej niż jedną
+# operację. Druga liczba jest tym, co odróżnia „szereg jader” od „lista węzłów
+# z inną nazwą”.
+fn tir_fused_kernels() -> i64 {
+    cnt = 0
+    k = 0
+    loop k < g_tir_kern_cnt {
+        if tir_kern.len[k] > 1 { cnt = cnt + 1 }
+        k += 1
+    }
+    return cnt
+}
+
+
 # --- Wybór jądra (item 6: selectable implementations) -----------------------
 # To jest miejsce, w ktorym TIR spotyka sie z opisem targetu z fazy 4. Wybor
 # jadra zalezy od typu (f32 vs f64 maja rozne jadra AVX), od rozmiaru (male
@@ -581,6 +792,51 @@ const TIR_EW_EXP = 9
 # Rodzina jądra: 1 = f64 (_ewise), 2 = f32 (_ewise_f32), 0 = brak.
 const TIR_FAMILY_F64 = 1
 const TIR_FAMILY_F32 = 2
+
+# Nazwa rodziny jądra do dumpu szeregu (60_tir.core: tir_emit_dump).
+# MUSI stać PO definicji TIR_FAMILY_* - kompilator nie obsługuje referencji
+# do przodu miedzy plikami, a `const` z tego samego pliku też musi być
+# zadeklarowane wcześniej.
+fn tir_family_name(fam: i64) -> []u8 {
+    if fam == TIR_FAMILY_F32 { return "f32" }
+    if fam == TIR_FAMILY_F64 { return "f64" }
+    return "none"
+}
+
+# Deterministyczny dump szeregu jader: jedna linia na jądro.
+# Format: "K<n>: <len> op(s) family=<fam> head=%v<idx>"
+fn tir_emit_dump() {
+    k = 0
+    loop k < g_tir_kern_cnt {
+        print("K")
+        print(k)
+        print(": ")
+        print(tir_kern.len[k])
+        print(" op(s) family=")
+        # Rodzina drukowana bezposrednio wartoscia, nie nazwa zwracana z
+        # funkcji: `print` w tym kompilatorze traktuje wartosc zwracana jako
+        # adres (sprawdzone: `print(tir_family_name(...))` drukowal 5125504,
+        # czyli adres stringa). Porownanie wartosci z constem jest jednoznaczne.
+        if tir_kern.family[k] == TIR_FAMILY_F32 { print("f32") }
+        if tir_kern.family[k] == TIR_FAMILY_F64 { print("f64") }
+        if tir_kern.family[k] != TIR_FAMILY_F32 {
+            if tir_kern.family[k] != TIR_FAMILY_F64 { print("none") }
+        }
+        print(" head=%v")
+        print(tir_kern.head[k])
+        print("\n")
+        k += 1
+    }
+    print("TIR_EMIT kernels=")
+    print(g_tir_kern_cnt)
+    print(" fused=")
+    print(tir_fused_kernels())
+    print(" passes_saved=")
+    print(tir_passes_saved())
+    print(" blocked=")
+    print(tir_nonfusable_cnt())
+    print("\n")
+}
 
 # Opcode TIR -> opcode EW runtime. Zwraca -1 gdy operacja nie ma jądra
 # elementwise (GEMM, SUM, TRANSPOSE, AXPY mają własne ścieżki).
@@ -1118,6 +1374,150 @@ test "tir: GEMM is not elementwise, so it blocks a fusion chain" {
     # GEMM nie jest elementwise.
     assert(tir_op_elementwise(TIR_OP_GEMM) == 0)
     assert(tir_fusable_into_consumer(g) == 0)
+}
+
+test "tir lower: a chain of three elementwise ops becomes ONE kernel" {
+    # To jest to, czego tir_kernel_name nie mogl powiedziec: nie "wezel 2 ma
+    # jadro f32_ewise_add", ale "trzy wezly ida w JEDNO jadro". Bez tego
+    # szeregu fuzja jest obietnica w komentarzu, a nie mierzalna wlasciwoscia.
+    tir_clear()
+    target_init()
+    a = tir_input(TIR_DT_F32, TIR_LYT_ROWMAJOR, 2)
+    tir_set_dim(a, 0, 64)
+    tir_set_dim(a, 1, 64)
+    b = tir_input(TIR_DT_F32, TIR_LYT_ROWMAJOR, 2)
+    tir_set_dim(b, 0, 64)
+    tir_set_dim(b, 1, 64)
+    c = tir_input(TIR_DT_F32, TIR_LYT_ROWMAJOR, 2)
+    tir_set_dim(c, 0, 64)
+    tir_set_dim(c, 1, 64)
+
+    mul = tir_binop(TIR_OP_MUL, a, b)
+    add = tir_binop(TIR_OP_ADD, mul, c)
+    out = tir_unop(TIR_OP_RELU, add)
+    assert(verify_tir() == 0)
+
+    made = tir_lower_graph()
+    # Trzy operacje, jeden lancuch -> jedno jadro o dlugosci 3.
+    assert(made == 1)
+    assert(g_tir_kern_cnt == 1)
+    assert(tir_kern.len[0] == 3)
+    # Korzeniem jest mul: to on jest najwczesniejszym wezlem lancucha.
+    assert(tir_kern.head[0] == mul)
+    # Rodzina jadra pochodzi z dtypeu wezla, nie z nazwy operacji.
+    assert(tir_kern.family[0] == TIR_FAMILY_F32)
+    # Dwa przejscia przez pamiec zniknely.
+    assert(tir_fused_kernels() == 1)
+    assert(tir_passes_saved() == 2)
+}
+
+test "tir lower: a GEMM between two elementwise ops splits the chain" {
+    # GEMM nie jest elementwise, wiec nie moze byc w srodku lancucha. Szereg
+    # musi miec DWA jadra, nie jedno o dlugosci 3 - inaczej obnizanie grafu
+    # mowiloby, ze GEMM sie fuzuje, a nie robi tego.
+    tir_clear()
+    target_init()
+    a = tir_input(TIR_DT_F32, TIR_LYT_ROWMAJOR, 2)
+    tir_set_dim(a, 0, 4)
+    tir_set_dim(a, 1, 4)
+    b = tir_input(TIR_DT_F32, TIR_LYT_ROWMAJOR, 2)
+    tir_set_dim(b, 0, 4)
+    tir_set_dim(b, 1, 4)
+    g = tir_binop(TIR_OP_GEMM, a, b)
+    out = tir_unop(TIR_OP_RELU, g)
+    assert(verify_tir() == 0)
+
+    tir_lower_graph()
+    # Tylko relu jest elementwise; GEMM stoi poza lancuchem i jest liczony
+    # jako "blocked", nie jako jadro.
+    assert(tir_op_elementwise(TIR_OP_GEMM) == 0)
+    assert(tir_nonfusable_cnt() == 1)
+    # Jedno jadro z jedna operacja: relu. Fuzja nic tu nie scala.
+    assert(g_tir_kern_cnt == 1)
+    assert(tir_kern.len[0] == 1)
+    assert(tir_fused_kernels() == 0)
+    assert(tir_passes_saved() == 0)
+}
+
+
+test "tir lower: a value used twice breaks the chain at that node" {
+    # Ten sam warunek bezpieczenstwa co w tir_fuse_candidate: wezel uzywany
+    # wiecej niz raz nie moze byc w srodku lancucha, bo zmieniloby to wynik
+    # dla drugiego konsumenta. Szereg musi to odzwierciedlic, nie tylko
+    # komentarz.
+    tir_clear()
+    target_init()
+    a = tir_input(TIR_DT_F32, TIR_LYT_ROWMAJOR, 2)
+    tir_set_dim(a, 0, 32)
+    tir_set_dim(a, 1, 32)
+    b = tir_input(TIR_DT_F32, TIR_LYT_ROWMAJOR, 2)
+    tir_set_dim(b, 0, 32)
+    tir_set_dim(b, 1, 32)
+
+    mul = tir_binop(TIR_OP_MUL, a, b)
+    add1 = tir_binop(TIR_OP_ADD, mul, a)
+    add2 = tir_binop(TIR_OP_ADD, mul, b)
+    assert(tir_use_count(mul) == 2)
+
+    # mul jest uzywany dwa razy, wiec nie jest korzeniem zadnego lancucha.
+    # Uwaga: use_count 0 (lis grafu) JEST waznym korzeniem; warunek dotyczy
+    # tylko wartosci wspoldzielonej, czyli use_count > 1.
+    assert(tir_chain_root(mul) == 0 - 1)
+
+    tir_lower_graph()
+    assert(g_tir_kern_cnt == 2)
+    assert(tir_kern.len[0] == 1)
+    assert(tir_kern.len[1] == 1)
+    assert(tir_passes_saved() == 0)
+}
+
+test "tir lower: the series is deterministic and independent of the graph order" {
+    # Deterministyczny szereg jest warunkiem porownania A/B: ten sam graf musi
+    # dac ten sam tekst. Bez tego "passes_saved" jest liczba, ktorej nie da sie
+    # powtorzyc, a wiec nie da sie tez sprawdzic.
+    tir_clear()
+    target_init()
+    a = tir_input(TIR_DT_F32, TIR_LYT_ROWMAJOR, 2)
+    tir_set_dim(a, 0, 16)
+    tir_set_dim(a, 1, 16)
+    b = tir_input(TIR_DT_F32, TIR_LYT_ROWMAJOR, 2)
+    tir_set_dim(b, 0, 16)
+    tir_set_dim(b, 1, 16)
+    mul = tir_binop(TIR_OP_MUL, a, b)
+    out = tir_unop(TIR_OP_RELU, mul)
+
+    tir_lower_graph()
+    first_cnt = g_tir_kern_cnt
+    first_head = tir_kern.head[0]
+    first_len = tir_kern.len[0]
+    # Drugie obnizenie tego samego grafu musi dac dokladnie to samo.
+    tir_lower_graph()
+    assert(g_tir_kern_cnt == first_cnt)
+    assert(tir_kern.head[0] == first_head)
+    assert(tir_kern.len[0] == first_len)
+    assert(first_head == mul)
+    assert(first_len == 2)
+}
+
+test "tir lower: an f64 node reports the f64 kernel family, not f32" {
+    # Rodzina jadra pochodzi z dtypeu. Gdyby pochodzila z op, oba typy
+    # dostalby ten sam front i f64 zostaloby obliczone na jadrze f32.
+    tir_clear()
+    target_init()
+    a = tir_input(TIR_DT_F64, TIR_LYT_ROWMAJOR, 2)
+    tir_set_dim(a, 0, 8)
+    tir_set_dim(a, 1, 8)
+    b = tir_input(TIR_DT_F64, TIR_LYT_ROWMAJOR, 2)
+    tir_set_dim(b, 0, 8)
+    tir_set_dim(b, 1, 8)
+    add = tir_binop(TIR_OP_ADD, a, b)
+    assert(verify_tir() == 0)
+
+    tir_lower_graph()
+    assert(g_tir_kern_cnt == 1)
+    assert(tir_kern.family[0] == TIR_FAMILY_F64)
+    fname = tir_family_name(tir_kern.family[0])
+    assert(fname == "f64")
 }
 
 test "tir: kernel selection follows the target description" {

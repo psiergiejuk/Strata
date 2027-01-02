@@ -122,6 +122,9 @@ var g_irp_tir_nodes: i64
 var g_ir_emit: i64
 # 1 = wypisac graf TIR (tir_dump) po etapie 4 pipeline'u. Flaga --tir-dump.
 var g_tir_dump: i64
+# 1 = wypisac szereg jader TIR (tir_emit_dump) zamiast grafu wezlow.
+# Flaga --tir-emit. Bez niej sciezka produkcyjna nie jest naruszona.
+var g_tir_emit: i64
 # Indeks funkcji IR (mir_fn), ktorej bloki wlasnie sa budowane. Ustawiany
 # przez mir_build_program_fid przed budowa funkcji.
 var g_mir_cur_fn: i64
@@ -852,6 +855,24 @@ table tir_op[4096] {
     hir_n: i64
 }
 var g_tir_cnt: i64
+# --- Szereg jader TIR (60_tir.core: tir_lower_graph) ------------------------
+# Faza 5, item 5: obnizenie CALYCH LANCUCHOW do jednego jadra zamiast jednego
+# wezla na raz. tir_ew_opcode/tir_kernel_family mowily, do jakiego wpisu runtime
+# dany WEZEL sie obniza; nie mowily, ktore wezly ida RAZEM w jedno jadro. Bez
+# tego `kernel=f32_ewise_add fn=f32_ewise_mul` bylo dwiema liniami, a nie
+# jednym jadrem z trzema operacjami w srodku - czyli dokladnie tym, co fuzja
+# obiecuje, a czego nikt nie mierzyl.
+#
+# Jedna linia = jedno jadro. `head` to wezel, ktorego wynik jest wynikiem
+# calego lancucha; `len` to liczba operacji elementwise w srodku; `blocked` to
+# liczba operacji, ktorych fuzja NIE obejmie (GEMM, SUM, TRANSPOSE, AXPY).
+table tir_kern[4096] {
+    head: i64    # indeks wezla-korzenia lancucha (-1 = nieuzywany)
+    len: i64     # ile operacji elementwise jest w tym jednym jadrze
+    family: i64  # TIR_FAMILY_F32 / TIR_FAMILY_F64 / 0 = brak jadra
+    blocked: i64 # ile operacji nie-elementwise stoi po drodze
+}
+var g_tir_kern_cnt: i64
 # Czy backend GPU jest dostepny (60_tir.core: tir_pick_kernel). Ustawiane
 # przez pipeline, gdy target ma opis GPU; 0 = brak, więc wybór jądra zostaje
 # na CPU. Bez tego flagi tir_pick_kernel nie mógłby wybrać TIR_KERNEL_GPU.

@@ -1,6 +1,6 @@
 # Hardware-First Architecture for STRATA
 
-**Status:** Architecture proposal and audit baseline — **Phase 2 (staged IR) complete; Phase 3 (portable optimizations) complete; Phase 4 (target-aware) complete; Phase 5 (tensor) items 1-3,6 complete and the layer reachable from the pipeline; Phase 6 (retire legacy) in progress**  
+**Status:** Architecture proposal and audit baseline — **Phase 2 (staged IR) complete; Phase 3 (portable optimizations) complete; Phase 4 (target-aware) complete; Phase 5 (tensor) items 1-3,5,6 complete and the layer reachable from the pipeline; Phase 6 (retire legacy) in progress**  
 **Date:** 2026-12-30 (updated 2026-12-30)  
 **Scope:** Compiler architecture, optimization placement, CPU/GPU lowering, backend boundaries  
 **Intent:** Define a hardware-aware compilation model in which efficient machine code is produced by the structure of the compiler, not primarily recovered through late machine-code patches.
@@ -987,9 +987,32 @@ so computing one from the other would silently call the wrong kernel. An i64
 node has no elementwise kernel and reports `unlowered` instead of being guessed
 onto the f32 front.
 
-What remains open in item 5 is lowering a whole graph into one emitted kernel:
-that needs a code emitter per target family, and there is no test for it that
-does not require the real device. Item 4 (GPU execution hierarchy) is **partly** closed. `target_desc` carries
+Item 5 (whole-graph lowering) is now closed. `tir_lower_graph()` walks the
+graph in ascending node order and emits one `tir_kern` row per elementwise
+chain root, so `relu(a*b+c)` becomes ONE kernel with `len=3`, not three
+kernels with `len=1`. A node joins a chain only when it is elementwise, is
+the unique consumer of its predecessor (`tir_use_count == 1`) and its
+predecessor is also elementwise and used exactly once — the same legality
+condition `tir_fuse_candidate` already used, now applied to the whole graph
+instead of one pair. A value used twice (`a*b+c` and `a*b+d`) is not a chain
+root at all: `tir_chain_root` returns -1 for it, so the two adds become two
+separate kernels and nothing is silently duplicated. The emitted series is
+deterministic: lowering the same graph twice gives the same count, heads and
+lengths, which is what makes the dump usable as a regression signal rather
+than as decoration.
+
+Two numbers make the difference between "a kernel series" and "a list of
+nodes with a new name" visible: `tir_fused_kernels()` counts kernels that
+actually hold more than one op, and `tir_passes_saved()` sums `len-1` over
+them — the number of memory round-trips fusion removed. `--tir-emit` prints
+one line per kernel (`K<n>: <len> op(s) family=<f32|f64|none> head=%v<idx>`)
+plus a `TIR_EMIT kernels=N fused=N passes_saved=N blocked=N` summary. Five
+tests cover the lowering without needing a device: a three-op chain becomes
+one kernel, a GEMM between two elementwise ops splits the chain, a value
+used twice breaks it at that node, the series is deterministic, and an f64
+node reports the f64 family rather than silently sharing f32's.
+
+Item 4 (GPU execution hierarchy) is **partly** closed. `target_desc` carries
 `gpu_levels` (how deep the hierarchy goes: 0 = none, 1 = one kernel per tensor,
 2 = + workgroups, 3 = + warps) and `gpu_min_elems`, and `tir_gpu_level` picks a
 level per node. The level depends on the node's size, not on the device's

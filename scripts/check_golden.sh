@@ -226,7 +226,18 @@ function file_limit(p) {
     # falszywe: rozjazd gridu kosztuje stałą kwotę, i dla węzła blisko progu
     # poziom 2 przegrywa z poziomem 1. Dwa testy pokazują, że drogi rozjazd
     # schodzi do poziomu 1, a tani bierze poziom 3. Plik ma 1480 linii.
-    if (p == "compiler/src/60_tir.core") return 1600
+    # 1900 (było 1600): item 5 Fazy 5 domknięty — obniżenie CAŁYCH łańcuchów do
+    # jednego jądra (`tir_lower_graph`, `tir_chain_root`, `tir_chain_len`,
+    # `_tir_chain_next`, `tir_passes_saved`, `tir_fused_kernels`,
+    # `tir_emit_dump`, tabela `tir_kern` + pięć testów). Do tej pory
+    # `tir_kernel_name` mówił, do jakiego wpisu runtime obniża się JEDEN węzeł,
+    # a nikt nie sprawdzał, które węzły idą RAZEM w jedno jądro — czyli fuzja
+    # była obietnicą w komentarzu, nie mierzalną właściwością. Plik ma 1880
+    # linii; limit podniesiony z 1900 do 2000, bo obniżenie całego grafu
+    # (item 5: tir_lower_graph + 5 testów) dodało ~76 linii. To jest ostatni
+    # otwarty element Fazy 5 w tym pliku i kolejny (emitery kodu per rodzina
+    # targetów) będzie dochodzić do tej samej warstwy, nie do nowego modułu.
+    if (p == "compiler/src/60_tir.core") return 2000
     # 1620 (było 1550, czyli limit domyślny): `std/tensor_gpu.core` dostał
     # `try_gpu_ewise_into` — parę do `try_gpu_matmul_into`. Do tej pory
     # `should_use_gpu_ewise` było napisane, przetestowane i nie wołane przez

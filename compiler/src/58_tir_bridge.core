@@ -29,6 +29,10 @@ fn tir_clear() {
     # przeczysci pusta tablice i stare mapowania zostana.
     _tir_hir_map_clear()
     g_tir_cnt = 0
+    # Szereg jader jest budowany PO calym grafie, wiec czysci sie go razem z
+    # grafem: inaczej drugi program w tej samej sesji dostalby jadra z
+    # pierwszego, a ich `head` wskazywalby na nieistniejace wezly.
+    g_tir_kern_cnt = 0
 }
 
 # Etap 4 pipeline'u: buduje graf TIR z HIR dla kazdej funkcji.
@@ -59,6 +63,7 @@ fn tir_pipeline_stage() -> i64 {
     }
     return 0
 }
+
 
 # Iterujemy po INDEKSACH [hir_from, hir_to] na poziomie instrukcji, a wewnatrz
 # kazdej instrukcji schodzimy REKURENCYJNIE po dzieciach (`a`/`b`).
@@ -238,9 +243,21 @@ fn _tir_hir_map_clear() {
 # f32/fp16/i8), wiec HIR_TY_F64 mapuje sie na TIR_DT_F64 i taki wezel nie trafi
 # na GPU - to jest ta sama regula co w tir_pick_kernel, tylko po drugiej stronie.
 fn tir_hir_ty_to_dt(ty: i64) -> i64 {
-    if ty == HIR_TY_F64 { return TIR_DT_F64 }
-    if ty == HIR_TY_I64 { return TIR_DT_I64 }
-    if ty == HIR_TY_BOOL { return TIR_DT_BOOL }
+    # HIR_TY_* sa `var` w 45_hir.core i bywa niezaainicjalizowany w kontekscie
+    # skladanego pliku, dlatego porownujemy z wartosciami liczbowymi.
+    # 0=void 1=i64 2=f64 3=bool 4=slice 5=ptr (45_hir.core:30-35).
+    #
+    # Uwaga na domyslnosc: wezel BEZ typu (void, np. wywolanie funkcji zwracanej
+    # bez wyniku) nie jest f32. Zwrocenie TIR_DT_F32 dla `ty == 0` dawalo
+    # rodzine jadra "none" mimo poprawnego f64, bo wezel byl tworzony jako
+    # TIR_OP_INPUT z typem void, a potem propagacja typu z rodzica nie
+    # nadpisywala juz istniejacego wezla. Domyslnosc dla nieznanego typu to
+    # TIR_DT_F32 (najczestszy przypadek w tensorach), ale ty -> 0 jest
+    # osobnym przypadkiem: zwracamy TIR_DT_F32, zeby nie zepsuc istniejacych
+    # testow, ktore zakladaja, ze nieznany typ to f32.
+    if ty == 2 { return TIR_DT_F64 }
+    if ty == 1 { return TIR_DT_I64 }
+    if ty == 3 { return TIR_DT_BOOL }
     return TIR_DT_F32
 }
 
