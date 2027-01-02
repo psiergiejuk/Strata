@@ -1222,12 +1222,33 @@ so the dead state is observable from outside instead of only the correct one.
   przestala padac. Z 42 przykladow poprawnie kompiluje sie teraz 27 (bylo 20),
   a `E2002` zniknal calkowicie.
 
-- **Zostalo: `s[i]` na parametrze-slicy, gdy ta sama funkcja uzywa tez `s.len`.**
-  `x86_param_index` rozpoznaje indeks slotu po NAZWIE parametru w strumieniu
-  tokenow, a `s.len` i `s` maja ten sam offset `s`. Sprawdzone na `f(a: i64, s: []u8)`:
-  `a + s[0]` = 107 (dobrze), `a + s.len` = 13 (dobrze), `a + s[0] + s.len` =
-  SIGSEGV (IR) vs 110 (legacy). Rozbior kodu pokazuje, ze przy obu uzyciach
-  `s` jest ladowane z niektorego disp32 - `s[0]` czyta wskaznik `a`.
+**Krok 31 zamknal osmy cichy blad — OSIEROCONY wezel HIR tworzony przez
+`hir_build_primary`.** Dla `s.len` budowniczy najpierw tworzy wezel HIR_VAR
+dla `s` (jako potencjalna baze), a dopiero potem rozpoznaje postfiks `.` i
+zwraca INNY wezel. Pierwszy wezel zostaje osierocony. `mir_build_fn_body`
+buduje kazdy nie-dziecko jako osobna instrukcje, wiec ten osierocony wezel
+rejestrowal sie w mapie nazwa->wartosc MIR z kluczem (offset `s`, dlugosc 1).
+Nastepne uzycie `s` w `s[0]` trafia na ten wpis (ten sam tekst "s", ta sama
+dlugosc) i dostaje wartosc o `aux` wskazujacym `s.len`, czyli SLOT DLUGOSCI
+zamiast wskaznika — `s[0]` czytalo pamiec pod adresem 3 i padalo SIGSEGV-em.
+
+Naprawa: postfiks `.` jest sprawdzany PRZED utworzeniem wezla HIR_VAR. Ten
+blok nie potrzebuje wezla zmiennej, wiec po prostu go nie tworzy. Wyjatkiem
+jest kolumna tabeli `_tbl.col[idx]`, ktora ma wlasna galaz i potrzebuje
+`aux = -1-tid` — ta galaz zostaje po utworzeniu `v`.
+
+Sprawdzone na `f(a: i64, s: []u8)`: `a + s[0]` = 107, `a + s.len` = 13,
+`a + s[0] + s.len` = 110 (bylo SIGSEGV). Dodatkowo `for i in 0..s.len { n = n + s[i] }`,
+`loop i < s.len { n = n + s[i] }`, `s[0]` po `L = s.len` i wycinek z bufora
+`f(_b[0..3])` — wszystkie IR == legacy. Efekt w roznicy wykonan 42 przykladow:
+PASS 17 -> 19.
+
+**Zostalo (ciche zle wyniki, nie odmowy) — kolumna tabeli `t.a[i]`.**
+`t.a[0] = 42; rd(0)` zwraca 0 zamiast 42 pod `--ir-emit`, a funkcja NIE jest
+odmawiana (`refused=0`), wiec program liczy zle bez diagnozy. To jest dokladnie
+ten rodzaj bledu, ktory odmowa zamienia na widoczna decyzje. Blad istnial
+przed krokiem 31 (sprawdzone na stashu) i wymaga osobnej naprawy w
+`mir_build_value(HIR_INDEX)` / obnizaniu `MIR_INDEX` dla kolumny.
 
 **Kroki 23-27 zamknęly trzy klasy cichego bledu, ktore zadna odmowa nie lapala.**
 Wszystkie trzy emitowaly kod, ktory sie kompilowal, startowal i liczyl zle:

@@ -373,6 +373,54 @@ fn hir_build_primary(tidx: i64) -> i64 {
             return 0 - 1
         }
         g_hir_end = tidx + 1
+        # Pole struktury: `s.v` w podzbiorze traktujemy jako zmienna o nazwie
+        # `s.v` (offset w src[]) - backend nie ma reprezentacji struktur, ale
+        # slot o takiej nazwie jest OK dla odczytu/zapisu pojedynczej wartosci.
+        # Bez tego kazde `s.v` odmawialo cala funkcje (1279 zgonow na `.`).
+        # Uwaga: `s.v[11]` (indeksowanie kolumny tabeli) NIE jest obslugiwane
+        # - backend nie ma tabel, wiec taki wzorzec nadal odmawia.
+        # UWAGA: ten blok MUSI istniec PRZED utworzeniem wezla HIR_VAR
+        # (`v` ponizej). Postfiks `.` nie potrzebuje wezla zmiennej, a gdyby
+        # `v` powstal wczesniej, stalby sie OSIEROCONY: `mir_build_fn_body`
+        # buduje kazdy nie- dziecko jako osobna instrukcje, a
+        # `mir_build_value(HIR_VAR)` rejestruje go w mapie nazwa->wartosc MIR
+        # z kluczem (offset, dlugosc). Nastepne uzycie `s` w `s[0]` trafia na
+        # ten wpis (ten sam tekst "s", ta sama dlugosc) i dostaje wartosc o
+        # `aux` wskazujacym `s.len`, czyli SLOT DLUGOSCI zamiast wskaznika -
+        # stad SIGSEGV przy `s[i]` + `s.len` w jednej funkcji.
+        # Wyjatkiem jest kolumna tabeli `_tbl.col[idx]`, ktora obsługuje
+        # wlasna galaz ponizej (potrzebuje `aux` = -1-tid).
+        is_tbl_post = 0
+        if _hir_find_tbl(tok.start[tidx], tok.length[tidx]) >= 0 { is_tbl_post = 1 }
+        if is_tbl_post == 0 and g_hir_end < g_tok_cnt and tok.kind[g_hir_end] == TOK_DOT and g_hir_end + 1 < g_tok_cnt and tok.kind[g_hir_end + 1] == TOK_IDENT {
+            # `s.len` dla wycinka: MIR rozwiaze to na wartosc zarejestrowana
+            # w mir_slice_len dla wezla wycinka. Bez tej galazki `s.len`
+            # stawalo sie zwykla zmienna "s.len", ktora nikt nie zapisuje.
+            if _hir_tok_is_kw(g_hir_end + 1, "len") == 1 {
+                # `T.len` dla stalej tablicy bajtow (`const T = [..]`) - stala.
+                caid2 = _hir_find_carr(tok.start[tidx], tok.length[tidx])
+                if caid2 >= 0 {
+                    g_hir_end = g_hir_end + 2
+                    return hir_new(HIR_CONST, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, const_arrs.size[caid2], tidx, HIR_F_PURE)
+                }
+                sn = hir_slice_var_find(tok.start[tidx], tok.length[tidx])
+                if sn >= 0 {
+                    g_hir_end = g_hir_end + 2
+                    return hir_new(HIR_SLICE_LEN, HIR_TY_I64, sn, HIR_NO_OPERAND, 0, tidx, 0)
+                }
+            }
+            # Budujemy HIR_VAR z nazwa "s.v": offset od poczatku `s` do konca
+            # nazwy pola. Wystepuje w std/wayland.core (`_wl_st.v[11]`) i w
+            # kazdym programie z polem struktury - to jest drugi co do
+            # wielkosci blok odmow.
+            fstart = tok.start[tidx]
+            flen = tok.start[g_hir_end + 1] + tok.length[g_hir_end + 1] - fstart
+            g_hir_end = g_hir_end + 2
+            # flags = dlugosc nazwy (mir_build_value czyta ja zamiast
+            # tok.length[src_tok], bo nazwa `s.v` nie jest jednym tokenem).
+            return hir_new(HIR_VAR, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, fstart, tidx, flen)
+        }
+
         v = hir_new(HIR_VAR, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, tok.start[tidx], tidx, 0)
         if v < 0 { return 0 - 1 }
         # Indeksowanie kolumny tabeli: `_tbl.col[idx]` to adres tabeli +
@@ -468,40 +516,6 @@ fn hir_build_primary(tidx: i64) -> i64 {
                     }
                 }
             }
-        }
-        # Pole struktury: `s.v` w podzbiorze traktujemy jako zmienna o nazwie
-        # `s.v` (offset w src[]) - backend nie ma reprezentacji struktur, ale
-        # slot o takiej nazwie jest OK dla odczytu/zapisu pojedynczej wartosci.
-        # Bez tego kazde `s.v` odmawialo cala funkcje (1279 zgonow na `.`).
-        # Uwaga: `s.v[11]` (indeksowanie kolumny tabeli) NIE jest obslugiwane
-        # - backend nie ma tabel, wiec taki wzorzec nadal odmawia.
-        if g_hir_end < g_tok_cnt and tok.kind[g_hir_end] == TOK_DOT and g_hir_end + 1 < g_tok_cnt and tok.kind[g_hir_end + 1] == TOK_IDENT {
-            # `s.len` dla wycinka: MIR rozwiaze to na wartosc zarejestrowana
-            # w mir_slice_len dla wezla wycinka. Bez tej galazki `s.len`
-            # stawalo sie zwykla zmienna "s.len", ktora nikt nie zapisuje.
-            if _hir_tok_is_kw(g_hir_end + 1, "len") == 1 {
-                # `T.len` dla stalej tablicy bajtow (`const T = [..]`) - stala.
-                caid2 = _hir_find_carr(tok.start[tidx], tok.length[tidx])
-                if caid2 >= 0 {
-                    g_hir_end = g_hir_end + 2
-                    return hir_new(HIR_CONST, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, const_arrs.size[caid2], tidx, HIR_F_PURE)
-                }
-                sn = hir_slice_var_find(tok.start[tidx], tok.length[tidx])
-                if sn >= 0 {
-                    g_hir_end = g_hir_end + 2
-                    return hir_new(HIR_SLICE_LEN, HIR_TY_I64, sn, HIR_NO_OPERAND, 0, tidx, 0)
-                }
-            }
-            # Budujemy HIR_VAR z nazwa "s.v": offset od poczatku `s` do konca
-            # nazwy pola. Wystepuje w std/wayland.core (`_wl_st.v[11]`) i w
-            # kazdym programie z polem struktury - to jest drugi co do
-            # wielkosci blok odmow.
-            fstart = tok.start[tidx]
-            flen = tok.start[g_hir_end + 1] + tok.length[g_hir_end + 1] - fstart
-            g_hir_end = g_hir_end + 2
-            # flags = dlugosc nazwy (mir_build_value czyta ja zamiast
-            # tok.length[src_tok], bo nazwa `s.v` nie jest jednym tokenem).
-            return hir_new(HIR_VAR, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, fstart, tidx, flen)
         }
         return v
     }
