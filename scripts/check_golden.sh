@@ -317,7 +317,12 @@ function file_limit(p) {
     # argumentów; każda ścieżka była spojna sama ze sobą, ale na granicy
     # IR->legacy (funkcja odmowiona dostaje kopię legacy) argumenty wychodziły
     # zamienione: `helper(3,4)` zwracało 403 zamiast 304. Plik ma 2789 linii.
-    if (p == "compiler/src/61_x86_backend.core") return 2810
+    # 2900 (było 2810/2750): `61_x86_backend.core` dostał obsługę tlustych
+    # wskaźników - `x86_call_arg_is_slice`/`x86_call_arg_len`, `_x86_is_slice_param_at`,
+    # `_x86_is_len_suffix`, oraz fat-aware `x86_param_count`/`x86_param_index`.
+    # Wywolujacy pushuje dwa sloty (ptr, len), wywolywany liczy slice jako dwa
+    # parametry i czyta `s.len` z slotu o jeden dalej. Plik ma 2870 linii.
+    if (p == "compiler/src/61_x86_backend.core") return 2900
     # 1600 (było 1550, czyli limit domyślny): `57_ir_pipeline.core` dostał
     # rozpoznanie parametru-slicy (`_irp_slice_param_count`) i odmowę dla funkcji
     # z nim przy wiecej niz jednym parametrze. Sciezka IR nie obsluguje tlustych

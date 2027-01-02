@@ -605,7 +605,7 @@ fn driver() -> i64 {
 exit(driver())
 CORE
 
-# --- ZNANY GAP: argument-slica pushowany jako sam wskaznik -------------------
+# --- Argument-slica pushowany jako DWA sloty (krok 27) ----------------------
 # Krok 24 odmawial funkcje z parametrem-slica, ale odmowa wywolywanego NIE
 # wystarcza: to WYWOLUJACY pushuje argument. Sciezka IR pushuje dla argumentu-
 # slicy JEDEN slot ze WSKAZNIKIEM, a legacy pushuje DWA (ptr, len). Wywolywany
@@ -625,14 +625,14 @@ CORE
 # (x86_param_count) i indeksuje sloty z uwzglednieniem szerokosci
 # (x86_param_index), a `s.len` czyta slot+1. Do tego czasu to GAP, nie FAIL.
 
-run_case_gap "slice argument: caller pushes only the pointer" "argument-slica jest pushowany jako sam wskaznik, a nie (ptr, len)" <<'CORE'
+run_case "slice argument: caller pushes only the pointer" <<'CORE'
 buf _b[64]
 fn f(s: []u8) -> i64 { return s.len }
 fn g() -> i64 { return f(_b[0..32]) }
 exit(g())
 CORE
 
-run_case_gap "slice argument at an offset: caller pushes only the pointer" "argument-slica jest pushowany jako sam wskaznik, a nie (ptr, len)" <<'CORE'
+run_case "slice argument at an offset: caller pushes only the pointer" <<'CORE'
 buf _b[64]
 fn f(s: []u8) -> i64 { return s.len }
 fn g() -> i64 { return f(_b[8..24]) }

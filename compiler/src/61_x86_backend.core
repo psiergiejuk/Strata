@@ -342,7 +342,49 @@ fn x86_param_count(fid: i64) -> i64 {
         ti += 1
     }
     if seen_ident == 0 { return 0 }
-    return n + 1
+    # Parametr-slica zajmuje DWA sloty (ptr, len) - tak robi legacy
+    # (40_stmt_fn.core: nparams += 1 dla dodatkowego slotu). Bez tego
+    # x86_arg_disp() przesuwalo by kazdy slot po pierwszym slicu.
+    ti = ts
+    loop ti < te {
+        if tok.kind[ti] == TOK_LPAREN { ti += 1; break }
+        ti += 1
+    }
+    slices = 0
+    loop ti < te {
+        if tok.kind[ti] == TOK_RPAREN { break }
+        if tok.kind[ti] == TOK_COLON and ti + 1 < te and tok.kind[ti+1] == TOK_LBRACKET and ti + 2 < te and tok.kind[ti+2] == TOK_RBRACKET {
+            slices = slices + 1
+        }
+        ti += 1
+    }
+    return n + 1 + slices
+}
+
+# Czy parametr, ktorego nazwa stoi na `name_tok`, jest slica (`: []`). Szukamy
+# `:` `LBRACKET` `RBRACKET` w tym samym parametrze, czyli do przecinka lub
+# zamykajacego nawiasu.
+fn _x86_is_slice_param_at(name_tok: i64, te: i64) -> i64 {
+    j = name_tok + 1
+    loop j < te {
+        if tok.kind[j] == TOK_COMMA or tok.kind[j] == TOK_RPAREN { return 0 }
+        if tok.kind[j] == TOK_COLON and j + 1 < te and tok.kind[j+1] == TOK_LBRACKET and j + 2 < te and tok.kind[j+2] == TOK_RBRACKET {
+            return 1
+        }
+        j += 1
+    }
+    return 0
+}
+
+# Czy nazwa uzyta w ciele ma przyrostek `.len` (np. `s.len`). Dla parametru-
+# slicy dlugosc siedzi w SLOT o jeden dalej niz wskaaznik.
+fn _x86_is_len_suffix(tok_off: i64, ul: i64) -> i64 {
+    if ul <= 0 { return 0 }
+    if src[tok_off + ul] != 46 { return 0 }      # '.'
+    if src[tok_off + ul + 1] != 108 { return 0 } # 'l'
+    if src[tok_off + ul + 2] != 101 { return 0 } # 'e'
+    if src[tok_off + ul + 3] != 110 { return 0 } # 'n'
+    return 1
 }
 
 # Offset argumentu i-tego w wezwale, w konwencji LEGACY.
@@ -770,10 +812,15 @@ fn x86_lower_call(oi: i64) -> i64 {
     k = 0
     p = lir_op.a[oi]
     loop p >= 0 {
-        if k < 64 { x86_call_arg.v[k] = lir_arg.val[p] }
+        if k < 64 {
+            x86_call_arg.v[k] = lir_arg.val[p]
+            x86_call_arg_is_slice.v[k] = lir_arg_is_slice.v[p]
+            x86_call_arg_len.v[k] = lir_arg_len.v[p]
+        }
         k += 1
         p = lir_arg.next[p]
     }
+    nargs_pushed = 0
 
     # Kolejnosc ROSNACA - konwencja legacy. Wczesniej bylo `k = nargs - 1`
     # schodzaco, czyli odwrotnie; IR byl wtedy spojny sam ze soba, ale na
@@ -786,6 +833,17 @@ fn x86_lower_call(oi: i64) -> i64 {
         # mov rax, [rbp - off]; push rax
         x86_load_rax_slot(s)
         emit_u8(0x50)
+        # ARGUMENT-SLICA ZAJMUJE DWA SLOTY (ptr, len) - tak robi legacy.
+        # Bez drugiego pushu wywolywany czytal niski bajt adresu zamiast
+        # dlugosci: `f(_b[0..32])` zwracalo 192 zamiast 32.
+        if x86_call_arg_is_slice.v[k] == 1 {
+            lv = x86_call_arg_len.v[k]
+            ls = x86_slot(lv)
+            if ls < 0 { return 0 - 1 }
+            x86_load_rax_slot(ls)
+            emit_u8(0x50)
+            nargs_pushed = nargs_pushed + 1
+        }
         k += 1
     }
 
@@ -808,7 +866,7 @@ fn x86_lower_call(oi: i64) -> i64 {
     emit_u32(0)
 
     # Sprzatniecie stosu: legacy robi `add rsp, nargs*8` po zwyklym wywolaniu.
-    if nargs > 0 { emit_hu32("4881C4", nargs * 8) }
+    if nargs + nargs_pushed > 0 { emit_hu32("4881C4", (nargs + nargs_pushed) * 8) }
 
     # WYNIK WYWOLANIA: trafia do rax (konwencja legacy), ale slot docelowy
     # MUSI go dostac, zeby kolejna operacja (np. MIR_RET) mogla go odczytac.
@@ -1460,15 +1518,38 @@ fn x86_param_index(fid: i64, tok_off: i64) -> i64 {
         if tok.kind[ti] == TOK_LPAREN { ti += 1; break }
         ti += 1
     }
+    # Indeks SLOTU, nie indeksu parametru: parametr-slica zajmuje dwa sloty
+    # (ptr, len), wiec kazdy nastepny parametr przesuwa sie o jeden wiecej.
+    # `s.len` czytamy z slotu o jeden dalej niz `s`.
     idx = 0
+    cur_is_slice = 0
     loop ti < te {
         if tok.kind[ti] == TOK_RPAREN { return 0 - 1 }
         if tok.kind[ti] == TOK_IDENT and tok.length[ti] == ul {
             if tok.start[ti] == tok_off or spans_eq(tok.start[ti], ul, tok_off, ul) == 1 {
+                # `: []` stoi PO nazwie, wiec slca sprawdzamy na miejscu
+                # dopasowania, nie na biezacej fladze.
+                if _x86_is_slice_param_at(ti, te) == 1 and _x86_is_len_suffix(tok_off, ul) == 1 {
+                    return idx + 1
+                }
                 return idx
             }
         }
-        if tok.kind[ti] == TOK_COMMA { idx += 1 }
+        if tok.kind[ti] == TOK_COMMA {
+            # Parametr przed przecinkiem: czy byl slica? Szukamy jego nazwy
+            # idac wstecz do poprzedniego przecinka lub `(`.
+            j = ti - 1
+            loop j >= 0 {
+                if tok.kind[j] == TOK_COMMA or tok.kind[j] == TOK_LPAREN { break }
+                j -= 1
+            }
+            name_j = j + 1
+            if name_j >= 0 and name_j < g_tok_cnt and tok.kind[name_j] == TOK_IDENT {
+                if _x86_is_slice_param_at(name_j, te) == 1 { idx = idx + 2 } else { idx = idx + 1 }
+            } else {
+                idx = idx + 1
+            }
+        }
         ti += 1
     }
     return 0 - 1

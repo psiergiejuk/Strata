@@ -1189,12 +1189,44 @@ so the dead state is observable from outside instead of only the correct one.
   |---|---|
   | `print` | parser-level builtin (`41_stmt_parts.core`), not in HIR — refused cleanly to legacy |
   | `core1 fn` | inline assembly has no HIR representation — refused cleanly to legacy |
-  | `a[i] = v` / `a[i]` | `HIR_INDEX` is not yet lowered — refused cleanly to legacy |
+  | `a[i] = v` / `a[i]` na `buf` | obniżane (`HIR_INDEX`, `_b[i]` = adres + i*elem) |
+  | `a[i]` na parametrze-slicy | `HIR_INDEX` nie obniża wskaźnika z parametru — odmawiane do legacy |
+  | parametr-slica | obslugiwany (dwa sloty: ptr, len; `s.len` czyta slot+1) |
   | (any construct outside the vertical slice) | marked incomplete in HIR builder and refused cleanly to legacy |
 
-- Differential execution: 34/34 cases pass (`scripts/ir_diff_exec.sh`, 0 FAIL, 0 GAP; 30 lowered by IR + 4 refused cleanly to legacy).
-- Self-tests: 218/218 pass.
+- Differential execution: **50/50 cases pass** (`scripts/ir_diff_exec.sh`, 0 FAIL, 0 GAP).
+- Self-tests: **224/224 pass**.
 - Bootstrap: fixed point reached after 2 stages.
+- Example corpus under `--ir-emit` (42 examples, `fns_total=9383`): `emitted=6948`,
+  `hir_refused=575`, `lir_refused=139`, `gap=575`.
+
+**Kroki 23-27 zamknęly trzy klasy cichego bledu, ktore zadna odmowa nie lapala.**
+Wszystkie trzy emitowaly kod, ktory sie kompilowal, startowal i liczyl zle:
+
+1. **Cztery przejscia zlozone w kwadrat.** `sched_block` skanowal caly program
+   na kazdy krok wyboru i wolal rekurencyjny `sched_height` BEZ memoizacji
+   (wykładniczy na grafie z diamentami); `_tir_is_child` skanowal caly `g_hir_cnt`
+   na kazde zapytanie; `mir_val_is_used` robil to samo w DCE i CSE. Na
+   `datapipe_bench` samo szeregowanie zajmowalo 112545 ms z 124,6 s calego
+   uruchomienia. Po przebudowie (lista operacji bloku + jedno przejscie w przod,
+   tabela licznikow uzyc, kosze CSE): **126865 ms -> 1138 ms**.
+2. **PRZECIWNE konwencje wywolan IR i legacy.** Legacy odczytuje parametr `pi`
+   z `16 + (nparams-1-pi)*8`, IR z `16 + i*8`. Kazda sciezka byla spojna sama ze
+   soba, ale na granicy IR->legacy (funkcja odmowiona dostaje kopie legacy)
+   argumenty wychodzily zamienione: `helper(3,4)` zwracalo 403 zamiast 304.
+   IR przyjal konwencje legacy.
+3. **Argument-slica pushowany jako sam wskaznik.** IR pushowal jeden slot, legacy
+   pushuje DWA (ptr, len) - stad `f(_b[0..32])` zwracalo 192 (niski bajt adresu)
+   zamiast 32. Naprawione pelna obsluga tlustych wskaznikow: `lir_arg_is_slice`/
+   `lir_arg_len` przepychaja dlugosc przez MIR->LIR, `x86_lower_call` pushuje
+   oba sloty, `x86_param_count`/`x86_param_index` licza slice jako dwa sloty,
+   a `s.len` czyta slot o jeden dalej. Odzyskalo to 264 funkcje
+   (`emitted` 6684 -> 6948, `hir_refused` 853 -> 575).
+
+Dodatkowo: `buf name[N]` to bufor BAJTOWY (`name[i]` to bajt, nie i64), a
+`g_sched_order[4096]`/`g_sched_emitted[4096]` byly buforami bajtowymi uzywanymi
+jako tablice i64 - indeksy obciete do jednego bajtu przy `lir_op` na 131072.
+Wszystkie tablice szeregowania sa teraz `table`.
 
 **Previously known gap (addressed):**
 The seven examples that had failed with `undefined function '<partial>'` were not caused by the call-name source spans or by `fns.tok_start`. The actual failure was state leakage from the discarded IR lowering: `x86_lower_all()` appended to the shared `call_relocs` table and rewrote `fns.code_off`, then `compile_program()` discarded only the emitted bytes. The legacy resolver subsequently processed those IR-only relocations, producing truncated or unrelated names such as `'rocess'`. The discarded path now restores the relocation count and saved function code offsets. A separate range-contract inconsistency is also fixed: `parse_core1_fn` now sets `fns.tok_end` after the complete body, matching `parse_fn`'s half-open declaration range. Regression coverage compiles import-heavy process and IPC examples with `--ir-pipeline`.
