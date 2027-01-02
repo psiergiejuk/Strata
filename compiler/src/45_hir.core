@@ -224,7 +224,27 @@ fn hir_build_primary(tidx: i64) -> i64 {
             return 0 - 1
         }
         g_hir_end = tidx + 1
-        return hir_new(HIR_VAR, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, tok.start[tidx], tidx, 0)
+        v = hir_new(HIR_VAR, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, tok.start[tidx], tidx, 0)
+        if v < 0 { return 0 - 1 }
+        # Pole struktury: `s.v` w podzbiorze traktujemy jako zmienna o nazwie
+        # `s.v` (offset w src[]) - backend nie ma reprezentacji struktur, ale
+        # slot o takiej nazwie jest OK dla odczytu/zapisu pojedynczej wartosci.
+        # Bez tego kazde `s.v` odmawialo cala funkcje (1279 zgonow na `.`).
+        # Uwaga: `s.v[11]` (indeksowanie kolumny tabeli) NIE jest obslugiwane
+        # - backend nie ma tabel, wiec taki wzorzec nadal odmawia.
+        if g_hir_end < g_tok_cnt and tok.kind[g_hir_end] == TOK_DOT and g_hir_end + 1 < g_tok_cnt and tok.kind[g_hir_end + 1] == TOK_IDENT {
+            # Budujemy HIR_VAR z nazwa "s.v": offset od poczatku `s` do konca
+            # nazwy pola. Wystepuje w std/wayland.core (`_wl_st.v[11]`) i w
+            # kazdym programie z polem struktury - to jest drugi co do
+            # wielkosci blok odmow.
+            fstart = tok.start[tidx]
+            flen = tok.start[g_hir_end + 1] + tok.length[g_hir_end + 1] - fstart
+            g_hir_end = g_hir_end + 2
+            # flags = dlugosc nazwy (mir_build_value czyta ja zamiast
+            # tok.length[src_tok], bo nazwa `s.v` nie jest jednym tokenem).
+            return hir_new(HIR_VAR, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, fstart, tidx, flen)
+        }
+        return v
     }
     return 0 - 1
 }
