@@ -620,10 +620,24 @@ fn hir_build_if(ti: i64) -> i64 {
             if g_hir_end > bt { bt = g_hir_end } else { bt += 1 }
             continue
         }
-        # `loop` w ciele: nadal poza podzbiorem (HIR_LOOP w ciele wymaga
-        # osobnej reprezentacji - backend nie ma zagniezdzen petli).
+        # `loop` w ciele: budujemy HIR_LOOP i dolaczamy do lancucha ciala.
+        # Backend obsluguje to juz od dawna (mir_build_loop ma wlasny lancuch
+        # ciala i obsluguje zagniezdzone if/loop), wiec jedyna przyczyna
+        # odmowy byl ten `return 0 - 1`. Bez tej galazki kazda funkcja
+        # z `if ... { loop ... }` odmawiala cala funkcje - to jest duzy blok
+        # odmow reason=6 w przykladach (np. std/tensor_core.core:softmax).
         if k == TOK_IDENT and _hir_tok_is_kw(bt, "loop") == 1 {
-            return 0 - 1
+            lp = hir_build_loop(bt)
+            if lp < 0 { return 0 - 1 }
+            if first_then == HIR_NO_OPERAND {
+                first_then = lp
+            } else {
+                hir_node.next[last_then] = lp
+            }
+            last_then = lp
+            n_then += 1
+            if g_hir_end > bt { bt = g_hir_end } else { bt += 1 }
+            continue
         }
         # Przypisanie: `x = y`. Bez tej galazi cialo `if` byloby puste, bo
         # hir_build_expr nie zna operatora przypisania - i to byl dokladnie
@@ -709,7 +723,19 @@ fn hir_build_if(ti: i64) -> i64 {
                 if g_hir_end > et { et = g_hir_end } else { et += 1 }
                 continue
             }
-            if k == TOK_IDENT and _hir_tok_is_kw(et, "loop") == 1 { return 0 - 1 }
+            if k == TOK_IDENT and _hir_tok_is_kw(et, "loop") == 1 {
+                nlp = hir_build_loop(et)
+                if nlp < 0 { return 0 - 1 }
+                if first_else == HIR_NO_OPERAND {
+                    first_else = nlp
+                } else {
+                    hir_node.next[last_else] = nlp
+                }
+                last_else = nlp
+                n_else += 1
+                if g_hir_end > et { et = g_hir_end } else { et += 1 }
+                continue
+            }
             # Przypisanie w galazce else - tak samo jak w then.
             stmt = HIR_NO_OPERAND
             if k == TOK_IDENT { stmt = hir_build_aug_assign(et) }

@@ -633,12 +633,14 @@ fn ir_pipeline_build() -> i64 {
     # slot mial op=0, ktorego backend nie umie obnizyc), a funkcje tracily
     # wynik.
     mir_reset_state()
+    g_irp_mir_failed = 0
     fi = 0
     loop fi < g_fn_cnt {
         g_irp_cur_fid = fi
         m = mir_build_program_fid(fi)
         if m < 0 {
             g_irp_errors = g_irp_errors + 1
+            g_irp_mir_failed = g_irp_mir_failed + 1
         }
         fi += 1
     }
@@ -794,6 +796,23 @@ fn ir_pipeline_run() {
 # (g_x86_refused_fn_cnt). Kazda odmowa to funkcja, ktora w produkcyjnym
 # przebiegu wraca do kopii legacy - czyli luka w pokryciu jezyka. Wypisujemy
 # ja na stderr (fd 2), zeby nie mieszac sie z wyjsciem programu.
+# Liczba funkcji, ktorych IR NIE potrafi zbudowac. To jest uczciwy miernik
+# luki: `refused` liczy tylko funkcje, ktore maja juz MIR, a funkcja bez MIR
+# (np. cala poza podzbiorem) nie jest liczona wcale - przez co `refused`
+# zaniża lukę i może ROSNĄĆ, gdy budowniczy MIR zacznie w końcu działać.
+# `core1 fn` nie jest luka: jego kod jest juz w `code[]` z legacy.
+fn _irp_gap_count() -> i64 {
+    n = 0
+    i = 0
+    loop i < g_fn_cnt {
+        if irp_fn_incomplete.v[i] == 1 and irp_fn_reason.v[i] != 1 {
+            n += 1
+        }
+        i += 1
+    }
+    return n
+}
+
 fn irp_stats_print() -> i64 {
     file_write(2, "IR-STATS fns=")
     diag_write_u64(g_mir_fn_cnt)
@@ -805,6 +824,12 @@ fn irp_stats_print() -> i64 {
     diag_write_u64(g_lir_op_cnt)
     file_write(2, " hir_nodes=")
     diag_write_u64(g_hir_cnt)
+    file_write(2, " fns_total=")
+    diag_write_u64(g_fn_cnt)
+    file_write(2, " mir_failed=")
+    diag_write_u64(g_irp_mir_failed)
+    file_write(2, " gap=")
+    diag_write_u64(_irp_gap_count())
     file_write(2, "\n")
     # Jedna linia na kazda odmowiona funkcje: ktora konstrukcja jezyka
     # zablokowala obnizenie. Bez tego odmowa jest jedna liczba.
