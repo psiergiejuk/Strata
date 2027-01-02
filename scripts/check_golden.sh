@@ -311,7 +311,13 @@ function file_limit(p) {
     # z ramki własnej funkcji. Plik ma 2436 linii; limit podniesiony z zapasem,
     # bo kolejne operacje (`f64_sqrt`, `f64_abs`, `f64_bits`, `f64_from_bits`,
     # `__mem_copy`) dochodzą do tej samej warstwy, nie do nowego modułu.
-    if (p == "compiler/src/61_x86_backend.core") return 2750
+    # 2810 (było 2750): `61_x86_backend.core` dostał ujednolicenie konwencji
+    # wywołań z legacy (`x86_param_count`, `x86_arg_disp`, push argumentów w
+    # kolejności rosnącej). IR i legacy używały PRZECIWNYCH kolejności
+    # argumentów; każda ścieżka była spojna sama ze sobą, ale na granicy
+    # IR->legacy (funkcja odmowiona dostaje kopię legacy) argumenty wychodziły
+    # zamienione: `helper(3,4)` zwracało 403 zamiast 304. Plik ma 2789 linii.
+    if (p == "compiler/src/61_x86_backend.core") return 2810
     # 1600 (było 1550, czyli limit domyślny): `57_ir_pipeline.core` dostał
     # rozpoznanie parametru-slicy (`_irp_slice_param_count`) i odmowę dla funkcji
     # z nim przy wiecej niz jednym parametrze. Sciezka IR nie obsluguje tlustych

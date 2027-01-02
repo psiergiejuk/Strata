@@ -553,6 +553,58 @@ fn f(s: []u8) -> i64 {
 exit(f("abcdef"))
 CORE
 
+# --- Granica IR <-> legacy: kolejność argumentów (krok 25) -------------------
+# Funkcja odmowiona przez IR dostaje kopię legacy, a jej wywołujący jest
+# emitowany przez IR. IR i legacy używały PRZECIWNYCH kolejności argumentów
+# (`16 + i*8` wobec `16 + (nparams-1-pi)*8`), więc na tej granicy argumenty
+# wychodziły zamienione: `helper(3,4)` zwracało 403 zamiast 304. Program
+# startował, drukował i liczył źle - bez żadnej diagnozy. `print` w ciele
+# wymusza odmowę, więc te przypadki dokładnie przechodzą przez granicę.
+
+run_case "mixed boundary: IR caller to legacy callee, two args" <<'CORE'
+fn helper(a: i64, b: i64) -> i64 {
+    print("x")
+    return a * 100 + b
+}
+fn main() {
+    exit(helper(3, 4))
+}
+main()
+CORE
+
+run_case "mixed boundary: IR caller to legacy callee, three args" <<'CORE'
+fn helper(a: i64, b: i64, c: i64) -> i64 {
+    print("x")
+    return a * 10000 + b * 100 + c
+}
+fn main() {
+    exit(helper(1, 2, 3))
+}
+main()
+CORE
+
+run_case "mixed boundary: IR caller to legacy callee, four args" <<'CORE'
+fn helper(a: i64, b: i64, c: i64, d: i64) -> i64 {
+    print("x")
+    return a * 1000000 + b * 10000 + c * 100 + d
+}
+fn main() {
+    exit(helper(1, 2, 3, 4))
+}
+main()
+CORE
+
+run_case "mixed boundary: legacy caller to IR callee, two args" <<'CORE'
+fn calc(a: i64, b: i64) -> i64 {
+    return a * 100 + b
+}
+fn driver() -> i64 {
+    print("x")
+    return calc(5, 6)
+}
+exit(driver())
+CORE
+
 echo "---"
 echo "ir_diff_exec: PASS=$pass FAIL=$fail GAP=$gap SKIP=$skip"
 [ "$fail" -eq 0 ]

@@ -317,6 +317,60 @@ fn x86_is_builtin_name(off: i64) -> i64 {
 var g_x86_intr_arg_mode: i64
 var g_x86_intr_nargs: i64
 
+# Liczba parametrow funkcji, ktora wlasnie jest obnizana. Potrzebna, zeby
+# odczytac argument z wezwala w KONWENCJI LEGACY - patrz x86_arg_disp().
+var g_x86_fn_nparams: i64
+
+# Liczba parametrow deklaracji funkcji (rozdzielone przecinkami w nawiasach).
+fn x86_param_count(fid: i64) -> i64 {
+    if fid < 0 or fid >= g_fn_cnt { return 0 }
+    ts = fns.tok_start[fid]
+    te = fns.tok_end[fid]
+    if ts < 0 or te > g_tok_cnt { return 0 }
+    ti = ts
+    loop ti < te {
+        if tok.kind[ti] == TOK_LPAREN { ti += 1; break }
+        ti += 1
+    }
+    if ti >= te { return 0 }
+    n = 0
+    seen_ident = 0
+    loop ti < te {
+        if tok.kind[ti] == TOK_RPAREN { break }
+        if tok.kind[ti] == TOK_IDENT { seen_ident = 1 }
+        if tok.kind[ti] == TOK_COMMA { n = n + 1 }
+        ti += 1
+    }
+    if seen_ident == 0 { return 0 }
+    return n + 1
+}
+
+# Offset argumentu i-tego w wezwale, w konwencji LEGACY.
+#
+# DLACZEGO TO SIE LICZY: sciezka IR i legacy uzywaly PRZECIWNYCH konwencji
+# kolejnosci argumentow. Legacy odczytuje parametr pi z
+# `16 + (nparams - 1 - pi) * 8`, a IR z `16 + i * 8`. Kazda sciezka byla
+# spojna sama ze soba, wiec program skompilowany w calosci przez jedna z nich
+# dzialal. Problem zaczynal sie na GRANICY: funkcja odmowiona przez IR dostaje
+# kopie legacy, a jej wywolujacy jest emitowany przez IR. Sprawdzone:
+#
+#   fn helper(a: i64, b: i64) -> i64 { print("x"); return a*100 + b }
+#   fn main() { exit(helper(3, 4)) }
+#   legacy: 304      IR: 403     <- argumenty zamienione
+#
+# To jest znowu najgorszy rodzaj bledu: program startuje, drukuje "x" i liczy
+# zle, bez zadnej diagnozy. Odmow jest 125, wiec granic jest duzo.
+#
+# Rozwiazanie: IR przyjmuje konwencje legacy (odczyt odwrotny do indeksu
+# parametru) i wywolujacy pushuje argumenty w kolejnosci ROSNACEJ. Dzieki temu
+# obie sciezki zgadzaja sie na obu stronach granicy.
+fn x86_arg_disp(i: i64) -> i64 {
+    if g_x86_fn_nparams > 0 {
+        return 16 + (g_x86_fn_nparams - 1 - i) * 8
+    }
+    return 16 + i * 8
+}
+
 fn x86_load_arg_rax(i: i64) {
     if g_x86_intr_arg_mode == 1 {
         if i < g_x86_intr_nargs {
@@ -327,7 +381,7 @@ fn x86_load_arg_rax(i: i64) {
         return
     }
     emit_hex("488B45")
-    emit_u8(16 + i * 8)
+    emit_u8(x86_arg_disp(i))
 }
 
 fn x86_load_arg_rcx(i: i64) {
@@ -343,7 +397,7 @@ fn x86_load_arg_rcx(i: i64) {
         return
     }
     emit_hex("488B4D")
-    emit_u8(16 + i * 8)
+    emit_u8(x86_arg_disp(i))
 }
 
 fn x86_load_arg_r8(i: i64) {
@@ -359,7 +413,7 @@ fn x86_load_arg_r8(i: i64) {
         return
     }
     emit_hex("4C8B45")
-    emit_u8(16 + i * 8)
+    emit_u8(x86_arg_disp(i))
 }
 
 # Obniżenie wbudowanej funkcji do bajtow. Zwraca 0 gdy obnizono, -1 gdy
@@ -721,15 +775,18 @@ fn x86_lower_call(oi: i64) -> i64 {
         p = lir_arg.next[p]
     }
 
-    k = nargs - 1
-    loop k >= 0 {
+    # Kolejnosc ROSNACA - konwencja legacy. Wczesniej bylo `k = nargs - 1`
+    # schodzaco, czyli odwrotnie; IR byl wtedy spojny sam ze soba, ale na
+    # granicy IR->legacy argumenty wychodzily zamienione (patrz x86_arg_disp()).
+    k = 0
+    loop k < nargs {
         v = x86_call_arg.v[k]
         s = x86_slot(v)
         if s < 0 { return 0 - 1 }
         # mov rax, [rbp - off]; push rax
         x86_load_rax_slot(s)
         emit_u8(0x50)
-        k -= 1
+        k += 1
     }
 
     # call rel32: placeholder, rozwiazany przez call_relocs po zlozeniu cial.
@@ -1533,6 +1590,9 @@ fn x86_lower_all() -> i64 {
             ok = 1
 
             x86_fn_prologue(x86_fn_frame_bytes())
+            # Liczba parametrow tej funkcji - potrzebna do odczytu argumentow
+            # w konwencji legacy (x86_arg_disp()).
+            g_x86_fn_nparams = x86_param_count(fid)
 
             # PARAMETRY: nic wczesniej nie ladowalo ich z wezwala do slotow.
             # Wartosc MIR typu PARAM ma wlasny vreg/slot, ale ten slot
@@ -2125,11 +2185,14 @@ test "x86 call: a two-argument call lowers to pushes, a call, and stack cleanup"
     assert(call_relocs.name_start[0] == 100)
 }
 
-test "x86 call: arguments are pushed in reverse source order" {
-    # To jest sedno konwencji. Prolog czyta [rbp+16] jako PIERWSZY argument,
-    # a [rbp+16] to ostatni push. Zrodlowy pierwszy argument (a) musi wiec
-    # zostac pushowany jako DRUGI. Sprawdzamy to przez kolejnosce slotow:
-    # drugi push laduje slot vregu argumentu a.
+test "x86 call: arguments are pushed in ascending source order (legacy convention)" {
+    # To jest sedno konwencji, a KONWENCJA MUSI BYC TA SAMA CO W LEGACY.
+    # Legacy odczytuje parametr pi z `16 + (nparams - 1 - pi) * 8`, wiec
+    # wywolujacy pushuje argumenty w kolejnosci ROSNACEJ: a (slot 1) jako
+    # pierwszy, b (slot 2) jako drugi. IR trzymal wczesniej odwrotna
+    # kolejnosc i byl spojny sam ze soba, ale na granicy IR->legacy argumenty
+    # wychodzily zamienione - `helper(3,4)` zwracalo 403 zamiast 304.
+    # Sprawdzamy to przez kolejnosce slotow: pierwszy push laduje slot a.
     n = _x86_build_call_lir()
     assert(n >= 1)
 
@@ -2171,11 +2234,11 @@ test "x86 call: arguments are pushed in reverse source order" {
     }
     assert(first_slot >= 0)
     assert(second_slot >= 0)
-    # Pierwszy push to OSTATNI argument zrodlowy (b, vreg 2, slot 2), drugi to
-    # PIERWSZY (a, vreg 1, slot 1). Prolog czyta [rbp+16] jako pierwszy argument,
-    # a [rbp+16] to ostatni push - dlatego kolejnosc musi byc odwrotna.
-    assert(first_slot == 2)
-    assert(second_slot == 1)
+    # Pierwszy push to PIERWSZY argument zrodlowy (a, vreg 1, slot 1), drugi to
+    # DRUGI (b, vreg 2, slot 2). To jest konwencja legacy, ktorej IR musi
+    # pilnowac, zeby wywolanie funkcji z odmowa (kopii legacy) dzialalo.
+    assert(first_slot == 1)
+    assert(second_slot == 2)
 }
 
 test "x86 call: zero arguments emits a call with no pushes" {
