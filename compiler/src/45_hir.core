@@ -451,8 +451,28 @@ fn hir_build_if(ti: i64) -> i64 {
             if g_hir_end > bt { bt = g_hir_end } else { bt += 1 }
             continue
         }
-        # Zagniezdzone konstrukcje strukturalne poza podzbiorem: odmawiamy.
-        if k == TOK_IDENT and (_hir_tok_is_kw(bt, "if") == 1 or _hir_tok_is_kw(bt, "loop") == 1) {
+        # Zagniezdzone konstrukcje strukturalne w ciele then.
+        # `if` w ciele: budujemy jako zagniezdzony wezel HIR_IF i dolaczamy
+        # do lancucha ciala - backend czyta lancuch, wiec zagniezdzenie
+        # nie wymaga nowej reprezentacji. Bez tego kazde `if` w ciele
+        # odmawialo cala funkcje (1220 odmow na `if` w przykladach, np.
+        # std/ui_render.core:draw_input ma zagniezdzone if w ciele).
+        if k == TOK_IDENT and _hir_tok_is_kw(bt, "if") == 1 {
+            nst = hir_build_if(bt)
+            if nst < 0 { return 0 - 1 }
+            if first_then == HIR_NO_OPERAND {
+                first_then = nst
+            } else {
+                hir_node.next[last_then] = nst
+            }
+            last_then = nst
+            n_then += 1
+            if g_hir_end > bt { bt = g_hir_end } else { bt += 1 }
+            continue
+        }
+        # `loop` w ciele: nadal poza podzbiorem (HIR_LOOP w ciele wymaga
+        # osobnej reprezentacji - backend nie ma zagniezdzen petli).
+        if k == TOK_IDENT and _hir_tok_is_kw(bt, "loop") == 1 {
             return 0 - 1
         }
         # Przypisanie: `x = y`. Bez tej galazi cialo `if` byloby puste, bo
@@ -526,7 +546,20 @@ fn hir_build_if(ti: i64) -> i64 {
             }
             if k == TOK_NEWLINE { et += 1; continue }
             if k == TOK_IDENT and _hir_tok_is_kw(et, "return") == 1 { et += 1; continue }
-            if k == TOK_IDENT and (_hir_tok_is_kw(et, "if") == 1 or _hir_tok_is_kw(et, "loop") == 1) { return 0 - 1 }
+            if k == TOK_IDENT and _hir_tok_is_kw(et, "if") == 1 {
+                nst = hir_build_if(et)
+                if nst < 0 { return 0 - 1 }
+                if first_else == HIR_NO_OPERAND {
+                    first_else = nst
+                } else {
+                    hir_node.next[last_else] = nst
+                }
+                last_else = nst
+                n_else += 1
+                if g_hir_end > et { et = g_hir_end } else { et += 1 }
+                continue
+            }
+            if k == TOK_IDENT and _hir_tok_is_kw(et, "loop") == 1 { return 0 - 1 }
             # Przypisanie w galazce else - tak samo jak w then.
             stmt = HIR_NO_OPERAND
             if k == TOK_IDENT { stmt = hir_build_aug_assign(et) }
