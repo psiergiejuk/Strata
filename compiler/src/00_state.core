@@ -773,6 +773,17 @@ table mir_block[8192] {
     # Indeks funkcji IR (mir_fn), do ktorej nalezy blok. -1 = niezdefiniowany.
     fn_id: i64
 }
+# Liczniki uzyc dla DCE/CSE (49_mir_opt.core): ile operacji (nie-NOP) czyta
+# dana wartosc. Indeksowane po indeksie wartosci, wiec rozmiar odpowiada
+# mir_value (131072). Bez nich "czy ktos tego uzywa" bylo skanem calej puli
+# operacji na kazde zapytanie - kwadrat na 36537 operacjach.
+table mir_use_cnt[131072] { v: i64 }
+# Kosze CSE: glowice list operacji o danym kodzie operacji (1..40).
+table mir_cse_head[64] { v: i64 }
+# Nastepnik operacji w koszu CSE; indeksowane po indeksie operacji.
+# table, nie buf - patrz uwaga przy g_sched_order (buf to bajty).
+table mir_cse_next[131072] { v: i64 }
+
 table mir_op[131072] {
     op: i64
     ty: i64
@@ -883,15 +894,40 @@ var g_lir_vreg_cnt, g_lir_op_cnt: i64
 buf g_alloc_free_gpr[64]
 buf g_alloc_free_fpr[64]
 
-# Tablice robocze szeregowania (56_schedule.core). Jak wszystkie tablice globalne
-# musza byc zdeklarowane tutaj jako buf - var name[N] daje E2049.
-buf g_sched_order[4096]
-buf g_sched_emitted[4096]
+# Tablice robocze szeregowania (56_schedule.core).
+#
+# WAZNE - DLACZEGO table, A NIE buf: `buf name[N]` to bufor BAJTOWY, a
+# `name[i]` jest dostepem do BAJTU (u8). Sprawdzone: `buf b[64]`, `b[0] = 1000`
+# czyta sie z powrotem jako 232 (1000 & 0xFF), a surowy dump pokazuje bajty
+# 0,1,2 = 232,208,184. Poprzednia deklaracja `buf g_sched_order[4096]` trzymala
+# wiec indeksy operacji obciete do jednego bajtu - dla programu z 36465
+# operacjami kazdy indeks > 255 byl falszywy. Nie bylo tego widac, bo
+# g_sched_order czytaja tylko testy (z malymi indeksami), a wynik szeregowania
+# nie trafia do kodu. To jest jednak dokladnie ten ksztalt bledu, ktory nie
+# daje zadnej diagnozy - dlatego zostaje tu jawnie zapisany.
+#
+# Rozmiar 131072 odpowiada lir_op (indeksowane po calym programie).
+table g_sched_order[131072] { v: i64 }
+table g_sched_emitted[131072] { v: i64 }
+# Indeksy operacji szeregowanego bloku, w kolejnosci indeksow programu.
+table g_sched_blk[131072] { v: i64 }
+# Wysokosc operacji na pozycji bloku (wlasna latencja + najdluzszy lancuch
+# zaleznosci ponizej). Liczona jednym przebiegiem w przod.
+table g_sched_blk_h[131072] { v: i64 }
+# Liczba NIEWYEMITOWANYCH poprzednikow operacji na pozycji bloku.
+table g_sched_blk_dep[131072] { v: i64 }
 
 # TIR: graf operacji tensorowych (60_tir.core, Faza 5). Jedna operacja na wiersz;
 # operandy wskazuja na wczesniejsze indeksy, wiec graf jest acykliczny w kolejnosci
 # indeksow - ta sama regula co E7100 w MIR. Wymiary trzymamy w d0..d3 (podzbior
 # do 4 wymiarow, zgodny z std.tensor).
+# Flaga "wezel HIR jest dzieckiem innego wezla" (58_tir_bridge.core). Indeksowana
+# po indeksie wezla HIR, wiec rozmiar musi odpowiadac hir_node (131072).
+# Bez niej most HIR->TIR skanowal caly g_hir_cnt na kazde zapytanie, co przy
+# zapytaniu na kazdy wezel najwyzszego poziomu dawalo koszt kwadratowy w liczbie
+# wezlow calego programu.
+buf g_tir_child[131072]
+
 table tir_op[4096] {
     op: i64
     a: i64

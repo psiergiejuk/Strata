@@ -138,27 +138,90 @@ fn mir_opt_const_fold() -> i64 {
 # Czy wartosc jest uzywana przez jakakolwiek operacje (poza def_op).
 # Uwaga: MIR_RET trzyma zwracana wartosc w `a`, nie w `dst` - bez tego
 # sprawdzenia DCE usuwa arytmetyke, ktorej wynik jest zwracany z funkcji.
-fn mir_val_is_used(v: i64) -> i64 {
+# Inkrementacja/dekrementacja licznika uzyc. Granica sprawdzamy jawnie:
+# `mir_op.a`/`mir_op.b` moga byc MIR_NONE (-1), a dla MIR_CALL `mir_op.a`
+# trzyma INDEKS LANCUCHA argumentow, nie wartosc - ten indeks tez jest
+# inkrementowany, dokladnie tak jak robil to poprzedni skan (patrz
+# mir_val_is_used). To zachowuje identyczna odpowiedz, w tym jej falszywy
+# dodatni przypadek.
+fn _mir_use_inc(v: i64) {
+    if v >= 0 and v < 131072 { mir_use_cnt.v[v] = mir_use_cnt.v[v] + 1 }
+}
+
+fn _mir_use_dec(v: i64) {
+    if v >= 0 and v < 131072 {
+        if mir_use_cnt.v[v] > 0 { mir_use_cnt.v[v] = mir_use_cnt.v[v] - 1 }
+    }
+}
+
+# Odklada operacje z uznania "zywa": dekrementuje liczniki uzyc dla kazdej
+# wartosci, ktora ta operacja czytala. WOLAC PRZED ustawieniem
+# `mir_op.op[oi] = MIR_NOP` - inaczej licznik zostanie zawyzony i DCE
+# przestanie usuwac martwy kod.
+fn mir_use_release(oi: i64) {
+    _mir_use_dec(mir_op.a[oi])
+    _mir_use_dec(mir_op.b[oi])
+    if mir_op.op[oi] == MIR_CALL {
+        p = mir_op.a[oi]
+        steps = 0
+        loop p >= 0 and steps < 512 {
+            _mir_use_dec(mir_arg.val[p])
+            p = mir_arg.next[p]
+            steps = steps + 1
+        }
+    }
+}
+
+# Buduje liczniki uzyc z biezacej puli operacji. Koszt O(operacje + argumenty).
+#
+# DLACZEGO TABELA, A NIE SKAN: poprzednia wersja mir_val_is_used skanowala
+# cala pule operacji na kazde zapytanie, a zapytan bylo tyle, ile operacji
+# (w DCE i w CSE). Koszt byl kwadratowy: na datapipe_bench (36537 operacji)
+# samo DCE zajmowalo 618 ms na przejscie, a przejsc bylo trzy. Teraz pytanie
+# "czy ktos tego uzywa" jest O(1), a koszt przechodzi do jednej tabeli,
+# ktora aktualizujemy przy kazdym usunieciu operacji.
+#
+# Wywolywac RAZ na przejscie optymalizacji, ZANIM zacznie ona kasowac operacje.
+fn mir_use_build() {
+    v = 0
+    loop v < g_mir_val_cnt {
+        mir_use_cnt.v[v] = 0
+        v += 1
+    }
     oi = 0
     loop oi < g_mir_op_cnt {
-        if mir_op.op[oi] == MIR_NOP { oi += 1; continue }
-        if mir_op.a[oi] == v { return 1 }
-        if mir_op.b[oi] == v { return 1 }
-        # ARGUMENTY WYWOLANIA SA UZYCIEM. Lancuch mir_arg NIE jest widoczny
-        # w `mir_op.a`/`mir_op.b` (tam siedzi INDEKS LANCUCHA, nie wartosc),
-        # wiec bez tego sprawdzenia `f(a + b)` mialo ADD uznany za martwy i
-        # usuniety przez DCE - funkcja dostawala niezainicjalizowany slot.
-        if mir_op.op[oi] == MIR_CALL {
-            p = mir_op.a[oi]
-            steps = 0
-            loop p >= 0 and steps < 512 {
-                if mir_arg.val[p] == v { return 1 }
-                p = mir_arg.next[p]
-                steps += 1
+        if mir_op.op[oi] != MIR_NOP {
+            _mir_use_inc(mir_op.a[oi])
+            _mir_use_inc(mir_op.b[oi])
+            # ARGUMENTY WYWOLANIA SA UZYCIEM. Lancuch mir_arg NIE jest widoczny
+            # w `mir_op.a`/`mir_op.b` (tam siedzi INDEKS LANCUCHA, nie wartosc),
+            # wiec bez przejscia po lancuchu `f(a + b)` mialo ADD uznany za
+            # martwy i usuniety przez DCE - funkcja dostawala
+            # niezainicjalizowany slot.
+            if mir_op.op[oi] == MIR_CALL {
+                p = mir_op.a[oi]
+                steps = 0
+                loop p >= 0 and steps < 512 {
+                    _mir_use_inc(mir_arg.val[p])
+                    p = mir_arg.next[p]
+                    steps = steps + 1
+                }
             }
         }
         oi += 1
     }
+}
+
+# Czy wartosc jest uzywana przez jakakolwiek operacje (poza def_op).
+# Uwaga: MIR_RET trzyma zwracana wartosc w `a`, nie w `dst` - bez tego
+# sprawdzenia DCE usuwa arytmetyke, ktorej wynik jest zwracany z funkcji.
+#
+# Odpowiedz bierze sie z mir_use_cnt, ktora buduje mir_use_build(). Bez
+# wczesniejszego wywolania tabeli odpowiedz jest falszywa (zera), wiec kazdy
+# przejscie optymalizacji musi ja najpierw zbudowac.
+fn mir_val_is_used(v: i64) -> i64 {
+    if v < 0 or v >= 131072 { return 0 }
+    if mir_use_cnt.v[v] > 0 { return 1 }
     return 0
 }
 
@@ -166,6 +229,10 @@ fn mir_val_is_used(v: i64) -> i64 {
 # Zwraca liczbe usunietych operacji.
 fn mir_opt_dce() -> i64 {
     removed = 0
+    # Liczniki uzyc budujemy RAZ na przejscie. Usuwanie operacji aktualizuje
+    # je przez mir_use_release(), dzieki czemu kolejne operacje widza
+    # dokladny stan - dokladnie tak jak poprzedni skan, ktory pomijal NOP-y.
+    mir_use_build()
     oi = 0
     loop oi < g_mir_op_cnt {
         op = mir_op.op[oi]
@@ -180,6 +247,7 @@ fn mir_opt_dce() -> i64 {
                 # a w petlach akumulator nie ruszal sie nigdy.
                 # Zapis jest operacja efektu, nie wartoscia.
                 if mir_op.op[oi] != MIR_COPY and d >= 0 and mir_val_is_used(d) == 0 {
+                    mir_use_release(oi)
                     mir_op.op[oi] = MIR_NOP
                     removed += 1
                 }
@@ -229,30 +297,52 @@ fn mir_opt_copy_prop() -> i64 {
 # Zwraca liczbe usunietych duplikatow.
 fn mir_opt_cse() -> i64 {
     removed = 0
+    # Liczniki uzyc budujemy RAZ na przejscie (patrz mir_use_build()).
+    mir_use_build()
+    # Kosze po kodzie operacji. Poprzednia wersja skanowala WSZYSTKIE
+    # wczesniejsze operacje dla kazdej operacji - kwadrat na 36537 operacjach.
+    # Operacje sa pogrupowane po kodzie (1..40), wiec szukamy tylko w swoim
+    # koszu. To samo zapytanie, ~40 razy mniej pracy.
+    b = 0
+    loop b < 64 {
+        mir_cse_head.v[b] = 0 - 1
+        b += 1
+    }
     oi = 0
     loop oi < g_mir_op_cnt {
         op = mir_op.op[oi]
-        if op != MIR_NOP and mir_op_is_pure(op) == 1 {
+        if op != MIR_NOP and op < 64 and mir_op_is_pure(op) == 1 {
             a = mir_op.a[oi]
-            b = mir_op.b[oi]
-            # Szukamy wczesniejszej identycznej operacji.
-            pj = 0
+            bb = mir_op.b[oi]
+            # Szukamy wczesniejszej identycznej operacji w jej koszu.
+            pj = mir_cse_head.v[op]
             found = 0 - 1
-            loop pj < oi {
-                if mir_op.op[pj] == op and mir_op.a[pj] == a and mir_op.b[pj] == b {
+            hit = 0
+            loop pj >= 0 and hit == 0 {
+                # Warunek `mir_op.op[pj] == op` musi zostac: operacja mogla byc
+                # wstawiona do kosza, a potem usunieta przez DCE w tym samym
+                # przejsciu. Kosz pamieta indeksy, nie stany.
+                if mir_op.op[pj] == op and mir_op.a[pj] == a and mir_op.b[pj] == bb {
                     found = pj
-                    pj = oi
+                    hit = 1
                 }
-                pj += 1
+                pj = mir_cse_next.v[pj]
             }
             if found >= 0 {
                 d = mir_op.dst[oi]
                 # KOPLIA NIE JEST redundancja (patrz DCE powyzej): jej wynik
                 # jest nowa wartoscia zmiennej, a kasowanie jej kasuje ZAPIS.
                 if mir_op.op[oi] != MIR_COPY and d >= 0 and mir_val_is_used(d) == 0 {
+                    mir_use_release(oi)
                     mir_op.op[oi] = MIR_NOP
                     removed += 1
                 }
+            }
+            # Wstawiamy do kosza tylko zywa operacja - martwa nie moze byc
+            # juz "wczesniejsza identyczna operacja".
+            if mir_op.op[oi] != MIR_NOP {
+                mir_cse_next.v[oi] = mir_cse_head.v[op]
+                mir_cse_head.v[op] = oi
             }
         }
         oi += 1
@@ -958,10 +1048,42 @@ test "mir_val_is_used: a value passed as a call argument counts as used" {
     call = mir_new_op(MIR_CALL, HIR_TY_I64, r, ap, 100, 0, 1)
     mir_value.def_op[r] = call
     mir_block_add_op(0, call)
+    # mir_val_is_used czyta z tabeli, ktora buduje mir_use_build(). Bez tego
+    # wywolania odpowiedz bylaby falszywa (zera) - a test przechodzilby tylko
+    # dzieki smieciom z poprzedniego testu, ktory tabelę zbudowal.
+    mir_use_build()
     assert(mir_val_is_used(v) == 1)
     n = mir_opt_dce()
     assert(mir_op.op[add] == MIR_ADD)
     assert(n == 0)
+}
+
+test "mir_use_build: usuniecie operacji zwalnia liczniki uzyc" {
+    # v jest czytane tylko przez jedna operacje. Po jej usunieciu licznik
+    # musi spasc do zera, inaczej DCE w nastepnym przejsciu uznalby v za
+    # uzywane i zostawilby martwy kod na zawsze.
+    g_mir_val_cnt = 0
+    g_mir_op_cnt = 0
+    g_mir_arg_cnt = 0
+    g_mir_blk_cnt = 1
+    mir_block.first[0] = MIR_NONE
+    mir_block.last[0] = MIR_NONE
+    mir_block.succ_t[0] = MIR_NONE
+    mir_block.succ_f[0] = MIR_NONE
+    mir_block.loop_hdr[0] = MIR_NONE
+    a = mir_new_value(MIR_NONE, HIR_TY_I64, MIR_VK_CONST, 1)
+    b = mir_new_value(MIR_NONE, HIR_TY_I64, MIR_VK_CONST, 2)
+    v = mir_new_value(MIR_NONE, HIR_TY_I64, MIR_VK_OP, 0)
+    add = mir_new_op(MIR_ADD, HIR_TY_I64, v, a, b, 0, 0)
+    mir_value.def_op[v] = add
+    mir_block_add_op(0, add)
+    mir_use_build()
+    assert(mir_use_cnt.v[a] == 1)
+    assert(mir_use_cnt.v[b] == 1)
+    assert(mir_use_cnt.v[v] == 0)
+    mir_use_release(add)
+    assert(mir_use_cnt.v[a] == 0)
+    assert(mir_use_cnt.v[b] == 0)
 }
 
 test "mir_loop_vectorizable: pure loop body is vectorizable, STORE makes it illegal" {

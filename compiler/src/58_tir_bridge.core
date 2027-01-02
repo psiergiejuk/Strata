@@ -131,6 +131,48 @@ fn _tir_build_value(hir_n: i64) -> i64 {
     return 0 - 1
 }
 
+# Znaczy wezel jako dziecko. Granica sprawdzamy jawnie: `hir_node.a[i]` moze
+# wskazywac poza zakres funkcji (np. wezel zbudowany wczesniej w innej
+# funkcji), a taki wpis nie szkodzi - zostanie nadpisany, gdy ten zakres
+# wreszcie bedzie przetwarzany.
+fn _tir_child_mark(n: i64) {
+    if n >= 0 and n < 131072 { g_tir_child[n] = 1 }
+}
+
+# Znaczy wszystkie wezly, ktore sa dziecmi innych wezlow W ZAKRESIE [from, to].
+#
+# Dlaczego zakres, a nie caly g_hir_cnt: wezel funkcji A nie moze byc dzieckiem
+# wezla funkcji B - kazda funkcja ma wlasny zakres HIR (fns.hir_first/hir_last).
+# Poprzednia wersja _tir_is_child skanowala CALY g_hir_cnt na kazde zapytanie,
+# a zapytan jest tyle, ile wezlow najwyzszego poziomu w funkcji. Koszt robil sie
+# kwadratowy w liczbie wezlow CALEGO programu, niezaleznie od tego, jak mala
+# jest pojedyncza funkcja - na datapipe_bench sam etap TIR zajmowal 15 s.
+#
+# Jedno przejscie po zakresie zastepuje skan calego programu na kazde zapytanie.
+fn _tir_mark_children(from: i64, to: i64) {
+    i = from
+    loop i <= to {
+        g_tir_child[i] = 0
+        i += 1
+    }
+    i = from
+    loop i <= to {
+        k = hir_node.kind[i]
+        # Patrz wyzej: wartosci liczbowe zamiast nazw stalych HIR_*.
+        if k == 3 or k == 5 {
+            _tir_child_mark(hir_node.a[i])
+            _tir_child_mark(hir_node.b[i])
+        }
+        if k == 12 or k == 13 {
+            _tir_child_mark(hir_node.b[i])
+        }
+        if k == 10 or k == 11 {
+            _tir_child_mark(hir_node.a[i])
+        }
+        i += 1
+    }
+}
+
 # Czy wezel HIR `n` jest operandem (dzieckiem) innego wezla?
 #
 # Potrzebne, bo `_tir_build_value` schodzi rekurencyjnie po `a`/`b`. Bez tego
@@ -138,23 +180,12 @@ fn _tir_build_value(hir_n: i64) -> i64 {
 # dla `c = a + b` (HIR_VAR, HIR_VAR, HIR_BINOP, HIR_ASSIGN) petla po indeksach
 # wolalaby budowniczego dla kazdego z czterech, a kazdy budowal swoje
 # poddrzewo od nowa. Wynik: 8 wezlow zamiast 3 (dwa razy (a,b)->add).
+#
+# Odpowiedz jest gotowa w tablicy - flage stawia _tir_mark_children() raz na
+# funkcje. Bez tego skanowalaby caly g_hir_cnt na kazde zapytanie.
 fn _tir_is_child(n: i64) -> i64 {
-    i = 0
-    loop i < g_hir_cnt {
-        k = hir_node.kind[i]
-        # Patrz wyzej: wartosci liczbowe zamiast nazw stalych HIR_*.
-        if k == 3 or k == 5 {
-            if hir_node.a[i] == n or hir_node.b[i] == n { return 1 }
-        }
-        if k == 12 or k == 13 {
-            if hir_node.b[i] == n { return 1 }
-        }
-        if k == 10 or k == 11 {
-            if hir_node.a[i] == n { return 1 }
-        }
-        i += 1
-    }
-    return 0
+    if n < 0 or n >= 131072 { return 0 }
+    return g_tir_child[n]
 }
 
 # WAZNE: ta funkcja NIE wolá tir_clear(). Czyszczenie robi tir_pipeline_stage()
@@ -168,6 +199,9 @@ fn _tir_is_child(n: i64) -> i64 {
 # tresc jest falszywa.
 fn tir_build_from_hir(hir_from: i64, hir_to: i64) -> i64 {
     if hir_from < 0 or hir_to < hir_from { return 0 - 1 }
+    # Flagi "jest dzieckiem" dla TEGO zakresu. Bez tego _tir_is_child czytalby
+    # smieci z poprzedniej funkcji.
+    _tir_mark_children(hir_from, hir_to)
     cur = hir_from
     made = 0
     loop cur >= 0 and cur <= hir_to {

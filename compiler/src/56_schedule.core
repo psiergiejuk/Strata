@@ -121,17 +121,24 @@ fn sched_height(oi: i64, bi: i64) -> i64 {
 # Algorytm: powtarzalnie wybieramy sposrod operacji, ktorych wszyscy
 # zaleznosci juz wyemitowano, te o najwiekszej wysokosci; przy remisie
 # decyduje pierwotna kolejnosci. Wynik zapisujemy do tablicy roboczej
-# g_sched_order[] (indeksy operacji), ktora potem mozna uzyc do przebudowy
+# g_sched_order.v[] (indeksy operacji), ktora potem mozna uzyc do przebudowy
 # lancucha bloku.
 var g_sched_order_cnt: i64
+# Liczba operacji szeregowanego bloku (dlugosc g_sched_blk.v[]).
+var g_sched_blk_cnt: i64
 
 # Czy wszystkie zaleznosci operacji oi juz wyemitowano?
+#
+# Utrzymywane TYLKO dla zgodnosci zewnetrznej i testow - sciezka goraca
+# (sched_block) nie uzywa tej funkcji, bo jej koszt byl O(liczba operacji
+# programu) na zapytanie, a zapytan jest tyle, ile operacji bloku razy tyle,
+# ile prob wybrania. Patrz komentarz przy sched_block.
 fn _sched_ready(oi: i64, bi: i64) -> i64 {
     j = 0
     loop j < oi {
         if lir_op.block[j] == bi {
             if sched_depends_on(oi, j) == 1 {
-                if g_sched_emitted[j] == 0 { return 0 }
+                if g_sched_emitted.v[j] == 0 { return 0 }
             }
         }
         j += 1
@@ -139,56 +146,103 @@ fn _sched_ready(oi: i64, bi: i64) -> i64 {
     return 1
 }
 
-# Szereguje blok bi do g_sched_order[].
+# Szereguje blok bi do g_sched_order.v[].
+#
+# DLACZEGO PRZEBUDOWANE (byl blad WYDAJNOSCIOWY, nie poprawnosciowy):
+# poprzednia wersja na kazdy krok wyboru skanowala CALY program
+# (j < g_lir_op_cnt) i dla kazdej kandydatury wolala _sched_ready() (tez caly
+# program) oraz sched_height() (REKURENCJA bez memoizacji). Przy grafie z
+# "diamentami" - ten sam producent na dwoch sciezkach - wysokosc byla
+# przeliczana wielokrotnie i koszt robil sie wykładniczy. Na datapipe_bench
+# (36465 operacji LIR) samo szeregowanie zajmowalo 112 s z 124 s calego
+# uruchomienia: 90% czasu kompilacji szlo w te jedna petle.
+#
+# Teraz: operacje bloku zbieramy RAZ do g_sched_blk.v[], wysokosci i liczby
+# poprzednikow liczymy JEDNYM przebiegiem w przod (zaleznosc zawsze ma
+# mniejszy indeks, wiec wynik poprzednika jest juz znany), a list scheduler
+# skanuje tylko czlonkow bloku. Koszt jest O(m^2) w liczbie operacji bloku,
+# a nie w liczbie operacji programu.
+#
+# Wynik jest IDENTYCZNY z poprzednia wersja: ten sam wybor (najwieksza
+# wysokosc, przy remisie najnizszy indeks - skan w kolejnosci rosnacej z
+# ostrym ">"), ta sama kolejnosc zapisu, ta sama wartosc -1 przy cyklu.
 fn sched_block(bi: i64) -> i64 {
     g_sched_order_cnt = 0
-    # Zerujemy flage wyemitowania dla operacji tego bloku.
+
+    # 1. Zbieramy indeksy operacji bloku, w kolejnosci indeksow programu.
+    g_sched_blk_cnt = 0
     j = 0
     loop j < g_lir_op_cnt {
-        g_sched_emitted[j] = 0
+        if lir_op.block[j] == bi {
+            g_sched_blk.v[g_sched_blk_cnt] = j
+            g_sched_blk_cnt = g_sched_blk_cnt + 1
+        }
         j += 1
     }
+    m = g_sched_blk_cnt
+    if m == 0 { return 0 }
 
-    remaining = 0
-    j = 0
-    loop j < g_lir_op_cnt {
-        if lir_op.block[j] == bi { remaining = remaining + 1 }
-        j += 1
+    # 2. Wysokosci i liczby poprzednikow - jeden przebieg w przod.
+    k = 0
+    loop k < m {
+        oi = g_sched_blk.v[k]
+        own = sched_op_latency(lir_op.op[oi])
+        best = 0
+        dep = 0
+        p = 0
+        loop p < k {
+            pj = g_sched_blk.v[p]
+            if sched_depends_on(oi, pj) == 1 {
+                dep = dep + 1
+                if g_sched_blk_h.v[p] > best { best = g_sched_blk_h.v[p] }
+            }
+            p = p + 1
+        }
+        g_sched_blk_h.v[k] = own + best
+        g_sched_blk_dep.v[k] = dep
+        g_sched_emitted.v[k] = 0
+        k = k + 1
     }
 
+    # 3. List scheduler: na kazdy krok wybieramy sposrod operacji, ktorych
+    #    wszyscy poprzednicy juz wyemitowano, te o najwiekszej wysokosci.
     emitted_total = 0
-    loop emitted_total < remaining {
-        # Wybieramy najlepsza gotowa operacje: najwieksza wysokosc, przy remisie
-        # najnizszy indeks (pierwotna kolejnosci).
+    loop emitted_total < m {
         best = -1
         best_h = -1
-        j = 0
-        loop j < g_lir_op_cnt {
-            if lir_op.block[j] == bi {
-                if g_sched_emitted[j] == 0 {
-                    if _sched_ready(j, bi) == 1 {
-                        h = sched_height(j, bi)
-                        if h > best_h {
-                            best_h = h
-                            best = j
-                        }
-                    }
+        k = 0
+        loop k < m {
+            if g_sched_emitted.v[k] == 0 and g_sched_blk_dep.v[k] == 0 {
+                if g_sched_blk_h.v[k] > best_h {
+                    best_h = g_sched_blk_h.v[k]
+                    best = k
                 }
             }
-            j += 1
+            k = k + 1
         }
 
         if best < 0 {
-            # Brak gotowej operacji mimo ze coszostalo: cykl zaleznosci.
+            # Brak gotowej operacji mimo ze cos zostalo: cykl zaleznosci.
             # To nie powinno sie zdarzyc w bloku bez cykli, ale jezeli sie
             # zdarzy, wolimy przerwac niz zapetlic.
             return -1
         }
 
-        g_sched_emitted[best] = 1
-        if g_sched_order_cnt < 4096 {
-            g_sched_order[g_sched_order_cnt] = best
-            g_sched_order_cnt = g_sched_order_cnt + 1
+        g_sched_emitted.v[best] = 1
+        g_sched_order.v[g_sched_order_cnt] = g_sched_blk.v[best]
+        g_sched_order_cnt = g_sched_order_cnt + 1
+
+        # Odblokowujemy nastepnikow: kazda operacja bloku, ktora zalezy od
+        # wlasnie wyemitowanej, traci jednego niewyemitowanego poprzednika.
+        bo = g_sched_blk.v[best]
+        k = 0
+        loop k < m {
+            if g_sched_emitted.v[k] == 0 {
+                if sched_depends_on(g_sched_blk.v[k], bo) == 1 {
+                    g_sched_blk_dep.v[k] = g_sched_blk_dep.v[k] - 1
+                }
+            }
+            k = k + 1
         }
         emitted_total = emitted_total + 1
     }
@@ -248,7 +302,7 @@ fn sched_total_cost() -> i64 {
 fn sched_order_valid(bi: i64) -> i64 {
     pos = 0
     loop pos < g_sched_order_cnt {
-        oi = g_sched_order[pos]
+        oi = g_sched_order.v[pos]
         # Kazdy producent musi miec nizsza pozycje w szeregu.
         j = 0
         loop j < oi {
@@ -258,7 +312,7 @@ fn sched_order_valid(bi: i64) -> i64 {
                     found = 0
                     k = 0
                     loop k < pos {
-                        if g_sched_order[k] == j { found = 1 }
+                        if g_sched_order.v[k] == j { found = 1 }
                         k += 1
                     }
                     if found == 0 { return 0 }
@@ -299,8 +353,8 @@ test "sched: independent ops keep their original order" {
     n = sched_block(0)
     assert(n == 2)
     # Oba sa niezalezne i maja rowna wysokosc -> pierwotna kolejnosci.
-    assert(g_sched_order[0] == o0)
-    assert(g_sched_order[1] == o1)
+    assert(g_sched_order.v[0] == o0)
+    assert(g_sched_order.v[1] == o1)
     assert(sched_order_valid(0) == 1)
 }
 
@@ -332,8 +386,8 @@ test "sched: a dependent op never moves before its producer" {
     assert(n == 2)
     assert(sched_order_valid(0) == 1)
     # o0 musi byc przed o1 w szeregu.
-    assert(g_sched_order[0] == o0)
-    assert(g_sched_order[1] == o1)
+    assert(g_sched_order.v[0] == o0)
+    assert(g_sched_order.v[1] == o1)
 }
 
 test "sched: a long-latency op is hoisted above cheaper independent ones" {
@@ -368,7 +422,7 @@ test "sched: a long-latency op is hoisted above cheaper independent ones" {
     assert(n == 3)
     assert(sched_order_valid(0) == 1)
     # DIV musi byc pierwszy dzieki wiekszej wysokosci.
-    assert(g_sched_order[0] == o2)
+    assert(g_sched_order.v[0] == o2)
 }
 
 test "sched: memory ops keep their relative order" {
@@ -398,8 +452,8 @@ test "sched: memory ops keep their relative order" {
     n = sched_block(0)
     assert(n == 2)
     # Kolejnosc musi zostac zachowana (oba niezalezne, remis -> indeks).
-    assert(g_sched_order[0] == o0)
-    assert(g_sched_order[1] == o1)
+    assert(g_sched_order.v[0] == o0)
+    assert(g_sched_order.v[1] == o1)
 }
 
 test "sched: critical path reflects the target's op costs" {
@@ -450,6 +504,47 @@ test "sched: critical path reflects the target's op costs" {
 # harmonogram zaszeregowal tyle operacji, ile LIR zawiera. Bez LIR nie ma czego
 # szeregowac, wiec test buduje LIR recznie - dokladnie tak, jak robi to
 # pipeline - i sprawdza, ze wynik nie jest zerowy.
+test "sched_block: op indices above 255 survive the round trip" {
+    # `buf name[N]` to bufor BAJTOWY - `name[i]` jest dostepem do bajtu (u8).
+    # Jesli g_sched_order wroci do `buf`, indeksy > 255 zostana obciete i
+    # szeregowanie zwroci falszywa kolejnosc bez zadnej diagnozy: kompilator
+    # nie sprawdza granic, a wynik nie trafia do kodu, wiec nikt by nie
+    # zauwazyl. Ten test jest jedynym miejscem, ktore to lapie.
+    target_init()
+    g_arm64 = 0
+    g_rv32 = 0
+    g_win64 = 0
+    g_android = 0
+    target_init()
+
+    g_lir_vreg_cnt = 0
+    g_lir_op_cnt = 0
+    g_mir_blk_cnt = 1
+    mir_block.first[0] = MIR_NONE
+    mir_block.last[0] = MIR_NONE
+    mir_block.succ_t[0] = MIR_NONE
+    mir_block.succ_f[0] = MIR_NONE
+    mir_block.loop_hdr[0] = MIR_NONE
+
+    v0 = lir_new_vreg(LIR_TY_I64, LIR_CLASS_GPR)
+    i = 0
+    loop i < 300 {
+        v = lir_new_vreg(LIR_TY_I64, LIR_CLASS_GPR)
+        o = lir_new_op(MIR_ADD, v, v0, v0, 0, 0, 0)
+        assert(o >= 0)
+        i += 1
+    }
+    n = sched_block(0)
+    assert(n == 300)
+    # Wszystkie operacje sa niezalezne, wiec remis rozstrzyga indeks:
+    # szereg musi byc dokladnie 0,1,2,...,299 - bez obciecia do bajtu.
+    k = 0
+    loop k < 300 {
+        assert(g_sched_order.v[k] == k)
+        k += 1
+    }
+}
+
 test "sched_run: schedules the LIR ops that exist, not zero of them" {
     target_init()
     g_arm64 = 0
