@@ -248,6 +248,8 @@ test "tensor_gpu lifecycle, batched MLP chain, and DEVICE_LOCAL VRAM staging" {
         e_lvl = tensor_gpu.dispatch_gpu_ewise(e_out, e_a, e_b, 0, 0.0, 3)
         assert(e_lvl == 1)
         assert(tensor_gpu.last_dispatch_level() == lv_small)
+        assert(tensor_gpu.last_dispatch_bx() == tensor_gpu.gpu_level_block_size(lv_small))
+        assert(tensor_gpu.last_dispatch_gx() == tensor_gpu.gpu_level_grid_x(1536, lv_small))
         assert(_close(e_out, e_ref, 32 * 48, 1e-3) == 1)
         # Prosba o poziom, ktorego urzadzenie nie ma, jest skalowana w dol,
         # a nie ignorowana: wysylka na nieobslugiwany poziom nie wystartuje.
@@ -539,4 +541,12 @@ test "tensor_gpu lifecycle, batched MLP chain, and DEVICE_LOCAL VRAM staging" {
         assert(tensor_gpu.mem_used() == 0 and tensor_gpu.mem_pooled() == 0)
         tensor.ctx_destroy()
     }
+    # Per-level GPU launch geometry (Phase 5, item 4) — pure math, runs on CPU hosts too.
+    assert(tensor_gpu.gpu_level_block_size(0) == 0)
+    assert(tensor_gpu.gpu_level_block_size(1) == 64)
+    assert(tensor_gpu.gpu_level_block_size(2) == 128)
+    assert(tensor_gpu.gpu_level_block_size(3) == 256)
+    assert(tensor_gpu.gpu_level_grid_x(1536, 1) == 6)
+    assert(tensor_gpu.gpu_level_grid_x(65536, 2) == 128)
+    assert(tensor_gpu.gpu_level_grid_x(1048576, 3) == 1024)
 }

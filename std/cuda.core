@@ -1367,9 +1367,10 @@ fn _launch(fn_ptr: i64, gx: i64, gy: i64, bx: i64, by: i64) -> i64 {
     return _launch_z(fn_ptr, gx, gy, 1, bx, by)
 }
 
-fn ewise_buf(op: i64, hA: i64, hB: i64, hC: i64, n: i64, alpha: f64) -> i64 {
+fn ewise_buf_level(op: i64, hA: i64, hB: i64, hC: i64, n: i64, alpha: f64, bx: i64) -> i64 {
     if available() == 0 { return -1 }
     if n <= 0 { return 0 }
+    if bx <= 0 { bx = 256 }
     oA = _buf_slot(hA); oC = _buf_slot(hC)
     if oA < 0 or oC < 0 { return -1 }
     bp = _bp(); dA = _ld(bp, oA); dC = _ld(bp, oC); dB = dA
@@ -1379,8 +1380,9 @@ fn ewise_buf(op: i64, hA: i64, hB: i64, hC: i64, n: i64, alpha: f64) -> i64 {
     _z = _st(kv, 24, n); _z = _st(kv, 32, op); _z = __f32_set_at(kv + 40, 0, f64_bits(alpha))
     for i in 0..6 { _z = _st(kp, i * 8, kv + i * 8) }
     ng = (n + 3) / 4
-    return _launch(_ld(_sp(), 56), (ng + 255) / 256, 1, 256, 1)
+    return _launch(_ld(_sp(), 56), (ng + bx - 1) / bx, 1, bx, 1)
 }
+fn ewise_buf(op: i64, hA: i64, hB: i64, hC: i64, n: i64, alpha: f64) -> i64 { return ewise_buf_level(op, hA, hB, hC, n, alpha, 256) }
 
 fn matmul_batched_ep(hA: i64, hB: i64, hC: i64, batch: i64, m: i64, n: i64, k: i64, ep: i64) -> i64 {
     if available() == 0 { return -1 }

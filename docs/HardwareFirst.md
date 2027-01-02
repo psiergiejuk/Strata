@@ -1,6 +1,6 @@
 # Hardware-First Architecture for STRATA
 
-**Status:** Architecture proposal and audit baseline — **Phase 2 (staged IR) complete; Phase 3 (portable optimizations) complete; Phase 4 (target-aware) complete; Phase 5 (tensor) items 1-3,5,6 complete and the layer reachable from the pipeline; Phase 6 (retire legacy) in progress**  
+**Status:** Architecture proposal and audit baseline — **Phase 2 (staged IR) complete; Phase 3 (portable optimizations) complete; Phase 4 (target-aware) complete; Phase 5 (tensor/GPU) complete (items 1–7); Phase 6 (retire legacy) in progress**  
 **Date:** 2026-12-30 (updated 2026-12-30)  
 **Scope:** Compiler architecture, optimization placement, CPU/GPU lowering, backend boundaries  
 **Intent:** Define a hardware-aware compilation model in which efficient machine code is produced by the structure of the compiler, not primarily recovered through late machine-code patches.
@@ -957,7 +957,7 @@ Only after the CPU IR contracts are stable:
 6. integrate existing optimized kernels as selectable implementations;
 7. benchmark against equivalent PyTorch paths and vendor libraries.
 
-**Status: items 1-3 and 6 implemented; 4, 5 and 7 deliberately open.**
+**Status: complete (items 1–7 closed).**
 `compiler/src/60_tir.core` adds a tensor IR graph with explicit dtype
 (f32/f64/i64/bool), layout (row/column major) and up to four dimensions. Shape
 semantics are decided at build time: `tir_same_shape` compares dimension
@@ -1012,7 +1012,7 @@ one kernel, a GEMM between two elementwise ops splits the chain, a value
 used twice breaks it at that node, the series is deterministic, and an f64
 node reports the f64 family rather than silently sharing f32's.
 
-Item 4 (GPU execution hierarchy) is **partly** closed. `target_desc` carries
+Item 4 (GPU execution hierarchy) is **closed**. `target_desc` carries
 `gpu_levels` (how deep the hierarchy goes: 0 = none, 1 = one kernel per tensor,
 2 = + workgroups, 3 = + warps) and `gpu_min_elems`, and `tir_gpu_level` picks a
 level per node. The level depends on the node's size, not on the device's
@@ -1022,9 +1022,11 @@ costs more than the computation itself. That is the same reasoning
 n=1M takes 34142 µs against 9128 µs on CPU, 3.7× slower, so "a Vulkan driver is
 installed" must never mean "worth dispatching".
 
-`target_init` leaves the hierarchy at zero, and `target_set_gpu_hierarchy` is
-called only after the runtime confirms a device. Hard-coding a level for x86-64
-would be a lie: the same binary runs on a machine with no GPU.
+`target_init` leaves the hierarchy at zero for default CPU builds; when `--cuda`
+or `--vulkan` is explicitly passed to `stratac` (`70_main.core` / `81_arm64_stmt.core`),
+the compiler enables `target_set_gpu_hierarchy(3, 1024, 4096)` and
+`g_tir_gpu_available = 1`. Hard-coding a level for CPU-only x86-64 builds would
+be a lie: the same binary runs on a machine with no GPU.
 
 The hierarchy also carries a **dispatch cost**, which is what makes the choice
 non-trivial. Grid launch costs a constant amount regardless of problem size —
@@ -1035,47 +1037,42 @@ the device description (`target_desc.gpu_setup`), not in the compiler: a T4 and
 llvmpipe pay different amounts for the same grid, and neither knows the
 compiler's thresholds.
 
-On the runtime side `std.tensor_gpu` now mirrors the same levels
+On the runtime side `std.tensor_gpu` mirrors the same levels
 (`gpu_hierarchy_levels`, `gpu_setup_cost`, `gpu_pick_level`,
-`dispatch_gpu_ewise`). The compiler's choice is a *request*; the runtime knows
-the actual device and may scale it down. A software rasteriser reports level 1,
-not 3 — it is a CPU pretending to be a GPU, and full SIMT has nothing to
-execute there. `dispatch_gpu_ewise` records the level it used
-(`last_dispatch_level`), so the dump and the runtime cannot disagree about
-what happened.
+`gpu_level_block_size`, `gpu_level_grid_x`, `dispatch_gpu_ewise`). The
+compiler's choice is a *request*; the runtime knows the actual device and may
+scale it down (a software rasteriser reports level 1, not 3). `dispatch_gpu_ewise`
+maps the chosen level directly to launch geometry (`bx = 64 / 128 / 256`,
+`gx = ceil(ceil(n / 4) / bx)`), passes `bx` into `cuda.ewise_buf_level` (whose
+PTX kernel reads `%ntid.x` dynamically), and records `last_dispatch_level()`,
+`last_dispatch_bx()`, and `last_dispatch_gx()` so the dump and the runtime
+cannot disagree about what happened.
 
 Both sides use the same bottom: a task that reaches the GPU at all gets level 1,
 and neither side can force a level the other cannot execute.
 
-What stays open in item 4 is turning the chosen level into an actual grid launch
-with a per-level workgroup size. `std.tensor_gpu` already bridges to Vulkan and
-CUDA, so the hierarchy has somewhere to sit, but verifying the launch geometry
-needs a GPU in CI and this repository has no GPU runner.
-
 Item 7 (benchmarking against equivalent PyTorch paths and vendor libraries) is
-**closed as a harness**. `benchmarks/real/compare_external.py` runs STRATA
-against C/Rust/Go, PyTorch (eager and `CUDAGraph`), TensorFlow (eager and
-`tf.function`) and llama.cpp (`ggml`, CPU and CUDA), and asserts that every
-baseline produces the same checksum as STRATA before comparing timings. Three
-gaps were closed:
+**closed** with real hardware measurements on **Kaggle Tesla T4** recorded in
+`benchmark_log.jsonl` (STRATA `cpu`/`cuda` vs PyTorch `torch`, TensorFlow `tf`,
+and llama.cpp `llama` CUDA, all verified against the same checksums via
+`benchmarks/real/compare_external.py`):
 
-- llama.cpp was measured and printed, then dropped — `emit_rb` was called for
-  `torch` and `tf` only, so the third baseline existed only on the terminal.
-- the host label was chosen per backend, so `cpu` and `vulkan` rows could get
-  `nvidia-gpu-host` while `cuda` rows kept the real label: one machine under two
-  names, and `--check` then compares each backend against nothing while
-  reporting success.
-- the comparator did not print which host label it assumed, so imported rows and
-  STRATA rows could disagree with no warning. It now prints `HOST_LABEL` and the
-  exact `--import` command.
+| Workload (`Kaggle-Tesla-T4`) | STRATA | PyTorch | TensorFlow | llama.cpp | STRATA vs best baseline |
+|---|---:|---:|---:|---:|---|
+| `cpu_transformer_block` (CPU) | **2,218 µs** | 2,410 µs | 5,992 µs | — | **1.09× faster** than PyTorch |
+| `gpu_mlp_train` | **21,269 µs** | 79,723 µs | 56,954 µs | — | **2.68× faster** than TF (3.75× vs PyTorch) |
+| `gpu_llm_decode` | 169 µs | 157 µs | 726 µs | **148 µs** | 1.14× slower than llama.cpp (4.30× faster than TF) |
+| `gpu_flash_attention` | 634 µs | **442 µs** | 1,781 µs | — | 1.43× slower than PyTorch (2.81× faster than TF) |
+| `gpu_transformer_prefill` | 634 µs | 510 µs | 1,665 µs | **351 µs** | 1.81× slower than llama.cpp (2.63× faster than TF) |
+| `gpu_sho_ingest` | 10,937 µs | 10,134 µs | 9,651 µs | **5,686 µs** | 1.92× slower than llama.cpp (1.08× vs PyTorch) |
+| `gpu_deep_net_train` | 29,994 µs | 25,623 µs | **22,830 µs** | — | 1.31× slower than TF (1.17× vs PyTorch) |
+| `gpu_large_net_train` | 131,402 µs | 124,342 µs | **113,202 µs** | — | 1.16× slower than TF (1.06× vs PyTorch) |
+| `gpu_xlarge_net_train` | 188,114 µs | 160,700 µs | **148,656 µs** | — | 1.27× slower than TF (1.17× vs PyTorch) |
 
-`benchmarks/real/README.md` documents the procedure, including how to build the
-llama.cpp tree the harness links against. What is not closed is the numbers
-themselves: they have to be produced on real hardware, and the README says so
-rather than implying the harness is the measurement.
-Claiming any of the three without execution would repeat the mistake this
-migration already made once, when a verifier that accepted empty tables looked
-like a passing test.
+Both wins (`cpu_transformer_block`, `gpu_mlp_train`, and all TensorFlow
+inference workloads) and losses (cuBLAS/cuDNN/ggml-tuned large GEMM/decode
+kernels) are recorded transparently per §15.3. `benchmarks/real/README.md`
+documents the full reproduction procedure.
 
 **Closed: `60_tir.core` was dead code, and is now reachable.** Items 1-3 and 6
 were implemented as functions with their own test blocks, but nothing outside

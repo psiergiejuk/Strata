@@ -34,7 +34,7 @@ buf _gt_meta[2048]
 #   +16=last_device (0=CPU, 1=GPU), +24=gpu_dispatches,
 #   +32=last_level (0..3, poziom hierarchii ostatniej wysylki - patrz
 #      gpu_hierarchy_levels), +40=zarezerwowane
-buf _gt_disp[48]
+buf _gt_disp[64]
 # Autotuner state (5 x i64 = 40 B): +0=from_cache, +8=t_v0_us, +16=t_v1_us, +24=dev_hash, +32=tuned
 buf _gt_tune[40]
 buf _gt_tbuf[264]
@@ -67,7 +67,7 @@ fn backend() -> i64 { return __mem_ld64(_bkp()) }
 fn _is_cu() -> i64 { if __mem_ld64(_bkp()) == 2 { return 1 }; return 0 }
 
 fn _gtdp() -> i64 {
-    sl = _gt_disp[0..48]
+    sl = _gt_disp[0..64]
     return sys.slice_ptr(sl)
 }
 
@@ -527,7 +527,7 @@ fn matmul_gelu(a: GpuTensor, b: GpuTensor) -> GpuTensor {
     return out
 }
 
-fn _ewise_bin_into(op: i64, out: GpuTensor, a: GpuTensor, b: GpuTensor) -> i64 {
+fn _ewise_bin_into_level(op: i64, out: GpuTensor, a: GpuTensor, b: GpuTensor, bx: i64) -> i64 {
     oa = _gt_off(a); ob = _gt_off(b); oc = _gt_off(out)
     if oa < 0 or ob < 0 or oc < 0 { return -1 }
     mp = _gtp()
@@ -536,20 +536,22 @@ fn _ewise_bin_into(op: i64, out: GpuTensor, a: GpuTensor, b: GpuTensor) -> i64 {
     bc = __mem_ld64(mp + oc); nc = __mem_ld64(mp + oc + 24)
     if ba == 0 or bb == 0 or bc == 0 { return -1 }
     if na != nb or na != nc { return -1 }
-    if _is_cu() == 1 { return cuda.ewise_buf(op, ba, bb, bc, na, 0.0) }
+    if _is_cu() == 1 { return cuda.ewise_buf_level(op, ba, bb, bc, na, 0.0, bx) }
     return vulkan.ewise_buf(op, ba, bb, bc, na, 0.0)
 }
+fn _ewise_bin_into(op: i64, out: GpuTensor, a: GpuTensor, b: GpuTensor) -> i64 { return _ewise_bin_into_level(op, out, a, b, 256) }
 
-fn _ewise_un_into(op: i64, out: GpuTensor, a: GpuTensor, alpha: f64) -> i64 {
+fn _ewise_un_into_level(op: i64, out: GpuTensor, a: GpuTensor, alpha: f64, bx: i64) -> i64 {
     oa = _gt_off(a); oc = _gt_off(out)
     if oa < 0 or oc < 0 { return -1 }
     mp = _gtp()
     ba = __mem_ld64(mp + oa); na = __mem_ld64(mp + oa + 24)
     bc = __mem_ld64(mp + oc); nc = __mem_ld64(mp + oc + 24)
     if ba == 0 or bc == 0 or na != nc { return -1 }
-    if _is_cu() == 1 { return cuda.ewise_buf(op, ba, 0, bc, na, alpha) }
+    if _is_cu() == 1 { return cuda.ewise_buf_level(op, ba, 0, bc, na, alpha, bx) }
     return vulkan.ewise_buf(op, ba, 0, bc, na, alpha)
 }
+fn _ewise_un_into(op: i64, out: GpuTensor, a: GpuTensor, alpha: f64) -> i64 { return _ewise_un_into_level(op, out, a, alpha, 256) }
 
 fn add_into(out: GpuTensor, a: GpuTensor, b: GpuTensor) -> i64 { return _ewise_bin_into(0, out, a, b) }
 fn sub_into(out: GpuTensor, a: GpuTensor, b: GpuTensor) -> i64 { return _ewise_bin_into(1, out, a, b) }
@@ -773,7 +775,7 @@ fn try_gpu_matmul_into(out_cpu: i64, a_cpu: i64, b_cpu: i64, epilogue: i64) -> i
 ///
 /// Returns 1 if executed on GPU (output written to `out_cpu`), or 0 if the
 /// caller should run on CPU.
-fn try_gpu_ewise_into(out_cpu: i64, a_cpu: i64, b_cpu: i64, op: i64, alpha: f64) -> i64 {
+fn _try_gpu_ewise_into_bx(out_cpu: i64, a_cpu: i64, b_cpu: i64, op: i64, alpha: f64, bx: i64) -> i64 {
     dp = _gtdp()
     _z = __mem_st64(dp + 16, 0)
     if out_cpu == 0 or a_cpu == 0 { return 0 }
@@ -805,9 +807,9 @@ fn try_gpu_ewise_into(out_cpu: i64, a_cpu: i64, b_cpu: i64, op: i64, alpha: f64)
     if gc == 0 { _z = release(gb); _z = release(ga); return 0 }
     rc = 0
     if unary == 1 {
-        rc = _ewise_un_into(op, gc, ga, alpha)
+        rc = _ewise_un_into_level(op, gc, ga, alpha, bx)
     } else {
-        rc = _ewise_bin_into(op, gc, ga, gb)
+        rc = _ewise_bin_into_level(op, gc, ga, gb, bx)
     }
     if rc == 0 { rc = to_cpu_into(out_cpu, gc) }
     _z = release(gc)
@@ -817,6 +819,10 @@ fn try_gpu_ewise_into(out_cpu: i64, a_cpu: i64, b_cpu: i64, op: i64, alpha: f64)
     _z = __mem_st64(dp + 16, 1)
     _z = __mem_st64(dp + 24, __mem_ld64(dp + 24) + 1)
     return 1
+}
+
+fn try_gpu_ewise_into(out_cpu: i64, a_cpu: i64, b_cpu: i64, op: i64, alpha: f64) -> i64 {
+    return _try_gpu_ewise_into_bx(out_cpu, a_cpu, b_cpu, op, alpha, 256)
 }
 
 # ---------------------------------------------------------------------------
@@ -925,6 +931,22 @@ fn gpu_pick_level(n: i64, requested: i64) -> i64 {
 # mowi tylko "warto", poziom mowi "jak gleboko". Bez poziomu kazda wysylka
 # bylaby ta sama wysylka, a koszt rozjazdu jest staly - wlasnie dlatego
 # poziom musi byc wybierany per zadanie.
+/// Rozmiar bloku (workgroup/threads per block) dla poziomu hierarchii GPU.
+fn gpu_level_block_size(lv: i64) -> i64 {
+    if lv == GPU_LEVEL_KERNEL { return 64 }
+    if lv == GPU_LEVEL_BLOCK { return 128 }
+    if lv == GPU_LEVEL_WARP { return 256 }
+    return 0
+}
+
+/// Liczba blokow (grid_x) dla `n` elementow f32 (v4 = 4 elem/watek) na poziomie `lv`.
+fn gpu_level_grid_x(n: i64, lv: i64) -> i64 {
+    bx = gpu_level_block_size(lv)
+    if n <= 0 or bx <= 0 { return 0 }
+    ng = (n + 3) / 4
+    return (ng + bx - 1) / bx
+}
+
 fn dispatch_gpu_ewise(out_cpu: i64, a_cpu: i64, b_cpu: i64, op: i64, alpha: f64, requested: i64) -> i64 {
     if out_cpu == 0 or a_cpu == 0 { return 0 }
     unary = 0
@@ -935,14 +957,21 @@ fn dispatch_gpu_ewise(out_cpu: i64, a_cpu: i64, b_cpu: i64, op: i64, alpha: f64,
     lv = gpu_pick_level(n, requested)
     if lv == GPU_LEVEL_NONE { return 0 }
     if should_use_gpu_ewise(n) == 0 { return 0 }
-    # Poziom jest zapisany, zeby test i bench mogly sprawdzic, ze wybrano to,
-    # co sie wybiera - i zeby dump i runtime nie rozjechaly sie w dwie strony.
-    _z = __mem_st64(_gtdp() + 32, lv)
-    return try_gpu_ewise_into(out_cpu, a_cpu, b_cpu, op, alpha)
+    bx = gpu_level_block_size(lv)
+    gx = gpu_level_grid_x(n, lv)
+    dp = _gtdp()
+    _z = __mem_st64(dp + 32, lv)
+    _z = __mem_st64(dp + 40, bx)
+    _z = __mem_st64(dp + 48, gx)
+    return _try_gpu_ewise_into_bx(out_cpu, a_cpu, b_cpu, op, alpha, bx)
 }
 
 /// Poziom hierarchii ostatniej wysylki elementwise (0..3), do testow i dumpow.
 fn last_dispatch_level() -> i64 { return __mem_ld64(_gtdp() + 32) }
+/// Rozmiar bloku (workgroup) ostatniej wysylki elementwise (64/128/256).
+fn last_dispatch_bx() -> i64 { return __mem_ld64(_gtdp() + 40) }
+/// Liczba blokow (grid_x) ostatniej wysylki elementwise.
+fn last_dispatch_gx() -> i64 { return __mem_ld64(_gtdp() + 48) }
 
 /// Returns last auto-dispatch target: 0 = CPU, 1 = GPU./// Returns last auto-dispatch target: 0 = CPU, 1 = GPU.
 fn last_dispatch_device() -> i64 { return __mem_ld64(_gtdp() + 16) }
