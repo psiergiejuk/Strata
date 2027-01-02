@@ -266,7 +266,12 @@ function file_limit(p) {
     # porównań z `and`/`or` oraz przypisania złożone (`+=`, `-=`, `*=`).
     # Bez nich 2060 odmów na `if` i 2791 na wyrażeniu (`.`/`[`/`&`/`|`)
     # zostawało na poziomie IR.
-    if (p == "compiler/src/45_hir.core") return 1810
+    # 1900 (było 1810/1650/1600/1550): `45_hir.core` dostał w Fazie 6
+    # indeksowanie kolumny tabeli (`_tbl.col[idx]`, `_hir_find_tbl`,
+    # `_hir_find_col_off`, `_hir_col_elem`) - odczyt i zapis. Bez tego
+    # kazde `_wl_st.v[11]` z std/wayland.core i std/ui.core odmawialo cala
+    # funkcje; to byl ostatni duzy blok odmow reason=9.
+    if (p == "compiler/src/45_hir.core") return 1900
     # 2100 (było 1900, wcześniej 1800/1550): `61_x86_backend.core` dostał obniżanie
     # wbudowanych funkcji kompilatora (`x86_intrinsic_id`,
     # `x86_lower_intrinsic`, `x86_load_arg_rax/rcx/r8`) oraz - w Fazie 6 -
@@ -286,7 +291,12 @@ function file_limit(p) {
     # rozróżnia `a & b` od `a and b` po typie wyniku w `lir_op.ty`).
     # Bez tych trzech gałęzi backend zwracał -1, czyli odmawiał CAŁEJ
     # funkcji - a to były 614 odmowy na `return -x` i 131 na `&`.
-    if (p == "compiler/src/61_x86_backend.core") return 2210
+    # 2240 (było 2210/2160/2100/1900/1800/1550): `61_x86_backend.core` dostał
+    # w Fazie 6 obniżanie kolumny tabeli. `aux` < 0 oznacza kolumne
+    # (`-1-tid`), a adres ladujemy przez `emit_load_ptr_reg`, bo `ro_off`
+    # tabeli jest offsetem w .bss TYLKO gdy `in_bss=1` (sciezka z `link_dl`
+    # alokuje slot w .rwdata). Na slepo `lea rcx,[rip+bss]` czytal smieci.
+    if (p == "compiler/src/61_x86_backend.core") return 2240
     return 1550
 }
 function fn_limit(name) {

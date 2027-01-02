@@ -235,6 +235,28 @@ fn hir_build_primary(tidx: i64) -> i64 {
         g_hir_end = tidx + 1
         v = hir_new(HIR_VAR, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, tok.start[tidx], tidx, 0)
         if v < 0 { return 0 - 1 }
+        # Indeksowanie kolumny tabeli: `_tbl.col[idx]` to adres tabeli +
+        # col_off + idx*elem. Bez tego kazde `_wl_st.v[11]` odmawialo cala
+        # funkcje (std/wayland.core, std/ui.core). `aux` = -1-tid (ujemne,
+        # zeby rozroznic od bufora, ktory ma aux >= 0), `a` = col_off.
+        if g_hir_end < g_tok_cnt and tok.kind[g_hir_end] == TOK_DOT and g_hir_end + 1 < g_tok_cnt and tok.kind[g_hir_end + 1] == TOK_IDENT {
+            tid = _hir_find_tbl(tok.start[tidx], tok.length[tidx])
+            ew = 8
+            if tid >= 0 {
+                coff = _hir_find_col_off(tid, tok.start[g_hir_end + 1], tok.length[g_hir_end + 1])
+                # Czy po kolumnie jest `[`?
+                ct = g_hir_end + 2
+                if ct < g_tok_cnt and tok.kind[ct] == TOK_LBRACKET {
+                    idx = hir_build_expr(ct + 1)
+                    if idx >= 0 and g_hir_end < g_tok_cnt and tok.kind[g_hir_end] == TOK_RBRACKET {
+                        g_hir_end = g_hir_end + 1
+                        # Rozmiar elementu kolumny z deklaracji tabeli.
+                        ew = _hir_col_elem(tid, tok.start[g_hir_end - 2], tok.length[g_hir_end - 2])
+                        return hir_new(HIR_INDEX, HIR_TY_I64, coff, idx, 0 - 1 - tid, tidx, ew)
+                    }
+                }
+            }
+        }
         # Indeksowanie bufora: `_b[3]` to adres bufora + 3*elem. Budujemy
         # HIR_INDEX z buf id w `aux` i elem w `flags`, indeks jako operand `b`.
         # Bez tego kazde `_b[i]` odmawialo cala funkcje - to byl najwiekszy
@@ -246,7 +268,7 @@ fn hir_build_primary(tidx: i64) -> i64 {
                 idx = hir_build_expr(g_hir_end + 1)
                 if idx >= 0 and g_hir_end < g_tok_cnt and tok.kind[g_hir_end] == TOK_RBRACKET {
                     g_hir_end = g_hir_end + 1
-                    return hir_new(HIR_INDEX, HIR_TY_I64, HIR_NO_OPERAND, idx, bid, tidx, bufs.elem[bid])
+                    return hir_new(HIR_INDEX, HIR_TY_I64, 0, idx, bid, tidx, bufs.elem[bid])
                 }
             }
         }
@@ -279,6 +301,26 @@ fn hir_build_assign(tidx: i64) -> i64 {
     if tidx >= g_tok_cnt { return 0 - 1 }
     if tok.kind[tidx] != TOK_IDENT { return 0 - 1 }
     if tidx + 1 >= g_tok_cnt { return 0 - 1 }
+    # `_tbl.col[idx] = v`: przypisanie do elementu kolumny tabeli.
+    if tok.kind[tidx + 1] == TOK_DOT and tidx + 2 < g_tok_cnt and tok.kind[tidx + 2] == TOK_IDENT {
+        tid = _hir_find_tbl(tok.start[tidx], tok.length[tidx])
+        if tid >= 0 {
+            coff = _hir_find_col_off(tid, tok.start[tidx + 2], tok.length[tidx + 2])
+            ct = tidx + 3
+            if ct < g_tok_cnt and tok.kind[ct] == TOK_LBRACKET {
+                idx = hir_build_expr(ct + 1)
+                if idx >= 0 and g_hir_end < g_tok_cnt and tok.kind[g_hir_end] == TOK_RBRACKET {
+                    lhs = hir_new(HIR_INDEX, HIR_TY_I64, coff, idx, 0 - 1 - tid, tidx, 8)
+                    if lhs >= 0 and g_hir_end + 1 < g_tok_cnt and tok.kind[g_hir_end + 1] == TOK_ASSIGN {
+                        rhs = hir_build_expr(g_hir_end + 2)
+                        if rhs >= 0 {
+                            return hir_new(HIR_ASSIGN, HIR_TY_I64, lhs, rhs, 0, tidx, HIR_F_MUT)
+                        }
+                    }
+                }
+            }
+        }
+    }
     # `_b[3] = v`: przypisanie do elementu bufora. Bez tej galazki kazde
     # `_b[i] = v` odmawialo cala funkcje (2235 odmow w przykladach).
     if tok.kind[tidx + 1] == TOK_LBRACKET {
@@ -286,7 +328,7 @@ fn hir_build_assign(tidx: i64) -> i64 {
         if bid >= 0 {
             idx = hir_build_expr(tidx + 2)
             if idx >= 0 and g_hir_end < g_tok_cnt and tok.kind[g_hir_end] == TOK_RBRACKET {
-                lhs = hir_new(HIR_INDEX, HIR_TY_I64, HIR_NO_OPERAND, idx, bid, tidx, bufs.elem[bid])
+                lhs = hir_new(HIR_INDEX, HIR_TY_I64, 0, idx, bid, tidx, bufs.elem[bid])
                 if lhs < 0 { return 0 - 1 }
                 if g_hir_end + 1 >= g_tok_cnt { return 0 - 1 }
                 if tok.kind[g_hir_end + 1] != TOK_ASSIGN { return 0 - 1 }
@@ -335,6 +377,46 @@ fn hir_build_aug_assign(tidx: i64) -> i64 {
     op = hir_new(HIR_BINOP, hir_node.ty[lhs], lhs, rhs, ak, tidx + 1, HIR_F_PURE)
     if op < 0 { return 0 - 1 }
     return hir_new(HIR_ASSIGN, hir_node.ty[lhs], lhs, op, 0, tidx, HIR_F_MUT)
+}
+
+# Czy nazwa `ns`/`nl` to tabela? Zwraca indeks tbls[] albo -1.
+fn _hir_find_tbl(ns: i64, nl: i64) -> i64 {
+    i = 0
+    loop i < g_tbl_cnt {
+        if tbls.length[i] == nl and src[tbls.start[i]] == src[ns] and spans_eq(tbls.start[i], nl, ns, nl) == 1 {
+            return i
+        }
+        i += 1
+    }
+    return 0 - 1
+}
+
+# Offset kolumny `cs`/`cl` w tabeli tid. Zwraca 0 jesli nie znaleziono.
+fn _hir_find_col_off(tid: i64, cs: i64, cl: i64) -> i64 {
+    base = tbls.col_base[tid]
+    cnt = tbls.col_count[tid]
+    i = 0
+    loop i < cnt {
+        if tcols.length[base + i] == cl and spans_eq(tcols.start[base + i], cl, cs, cl) == 1 {
+            return tcols.col_off[base + i]
+        }
+        i += 1
+    }
+    return 0
+}
+
+# Rozmiar elementu kolumny `cs`/`cl` w tabeli tid (8 = slowo, 1 = bajt).
+fn _hir_col_elem(tid: i64, cs: i64, cl: i64) -> i64 {
+    base = tbls.col_base[tid]
+    cnt = tbls.col_count[tid]
+    i = 0
+    loop i < cnt {
+        if tcols.length[base + i] == cl and spans_eq(tcols.start[base + i], cl, cs, cl) == 1 {
+            return tcols.elem[base + i]
+        }
+        i += 1
+    }
+    return 8
 }
 
 # Czy nazwa `ns`/`nl` to bufor (buf lub var a: [N]i64)? Zwraca indeks bufs[]

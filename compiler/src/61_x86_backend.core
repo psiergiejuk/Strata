@@ -547,23 +547,51 @@ fn x86_lower_op(oi: i64) -> i64 {
     # `aux` = indeks bufora (bufs[]), `flags` = rozmiar elementu (1/8).
     if op == MIR_LOAD or op == MIR_STORE {
         bid = lir_op.aux[oi]
+        coff = lir_op.col_off[oi]
+        # Ujemne aux = kolumna tabeli: bid = -1-tid, adres = tbls.ro_off[tid]
+        # + col_off. Dodatnie aux = bufor: adres = bufs.ro_off[bid].
+        # Bez tego rozroznienia `_wl_st.v[11]` czytaloby z bufora o id 0.
+        # Ujemne aux = kolumna tabeli: `tbls.ro_off[tid] + col_off`. Dodatnie
+        # aux = bufor: `bufs.ro_off[bid]`. Bez tego rozroznienia
+        # `_wl_st.v[11]` czytaloby z bufora o id 0.
+        #
+        # UWAGA: `ro_off` to NIE zawsze adres w .bss. `emit_table_storage`
+        # w 32_decls decyduje o miejscu: prosta sciezka (zero wariantow) da
+        # `.bss` (`in_bss=1`), a sciezka z `link_dl`/win64/duza tabela alokuje
+        # slot w `.rwdata` i mapuje tam pamieć (`in_bss=0`, `ro_off` to offset
+        # SLOTU, a nie samej pamieci). Dlatego adres ladujemy przez
+        # `emit_load_ptr_reg` (patrz `emit_load_tbl_ptr`), nie na slepo
+        # `lea rcx,[rip+bss]`.
+        is_bss = 0
+        base_off = 0
+        if bid < 0 {
+            tid = 0 - 1 - bid
+            if tid < 0 or tid >= 512 { return 0 - 1 }
+            is_bss = tbls.in_bss[tid]
+            base_off = tbls.ro_off[tid] + coff
+        } else {
+            if bid < 0 or bid >= 8192 { return 0 - 1 }
+            is_bss = bufs.in_bss[bid]
+            base_off = bufs.ro_off[bid]
+        }
         ew = lir_op.flags[oi]
-        if ew == 0 { ew = bufs.elem[bid] }
+        if bid >= 0 and ew == 0 { ew = bufs.elem[bid] }
+        if ew == 0 { return 0 - 1 }
+        # Adres bufora/kolumny do rcx: `lea rcx,[rip+off]` (bss) albo
+        # `lea rcx,[rip+slot]; mov rcx,[rcx]` (rw slot -> wskaznik).
+        emit_load_ptr_reg(is_bss, base_off, 1)
+        if bid >= 0 and ew == 0 { ew = bufs.elem[bid] }
         if ew == 0 { return 0 - 1 }
         sa = x86_slot(lir_op.a[oi])
         if sa < 0 { return 0 - 1 }
         if op == MIR_LOAD {
-            # rax = i
+            # rax = indeks; rcx = adres (wczesniej z emit_load_ptr_reg)
             x86_load_rax_slot(sa)
             if ew == 8 {
-                # lea rcx, [rip + buf_off]; mov rax, [rcx + rax*8]
-                emit_u8(0x48); emit_u8(0x8D); emit_u8(0x0D)
-                add_bss_reloc(bufs.ro_off[bid])
-                emit_hex("488B04C1")
+                emit_hex("488B04C1")   # mov rax, [rcx + rax*8]
             } else {
-                emit_u8(0x48); emit_u8(0x8D); emit_u8(0x0D)
-                add_bss_reloc(bufs.ro_off[bid])
-                emit_hex("4801C1480FB601")
+                emit_hex("4801C1")     # add rcx, rax
+                emit_hex("480FB601")   # movzx rax, byte [rcx]
             }
             sd = x86_slot(lir_op.dst[oi])
             if sd < 0 { return 0 - 1 }
@@ -584,15 +612,10 @@ fn x86_lower_op(oi: i64) -> i64 {
         # rax = indeks
         x86_load_rax_slot(sa)
         if ew == 8 {
-            # lea rcx, [rip + buf_off]; mov [rcx + rax*8], rdx
-            emit_u8(0x48); emit_u8(0x8D); emit_u8(0x0D)
-            add_bss_reloc(bufs.ro_off[bid])
-            emit_hex("488904D1")
+            emit_hex("488904D1")   # mov [rcx + rax*8], rdx
         } else {
-            # lea rcx, [rip + buf_off]; add rcx, rax; mov [rcx], dl
-            emit_u8(0x48); emit_u8(0x8D); emit_u8(0x0D)
-            add_bss_reloc(bufs.ro_off[bid])
-            emit_hex("4801C18811")
+            emit_hex("4801C1")     # add rcx, rax
+            emit_hex("8811")       # mov [rcx], dl
         }
         return 0
     }
