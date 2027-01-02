@@ -352,7 +352,11 @@ function file_limit(p) {
     # tego backend rejestrowal relokacje, ktorych resolver legacy nie potrafi
     # rozwiazac, i CAŁY program padal `E2002`. Plus poprawione zlecenie zapisu
     # do bufora/kolumny (`48 89 14 C1` zamiast `48 89 04 D1`).
-    if (p == "compiler/src/61_x86_backend.core") return 3040
+    # 3140 (było 3040): `61_x86_backend.core` podpiął realną alokację rejestrów
+    # z `55_alloc.core` (r12..r15, 3-bajtowe mov reg-reg + prolog/epilog callee-saved,
+    # `x86_load_rdx_slot`, `x86_slot_disp`) oraz konsumpcję harmonogramu `g_sched_all`
+    # z `56_schedule.core` w `x86_lower_all()` (Faza 4).
+    if (p == "compiler/src/61_x86_backend.core") return 3140
     # 1600 (było 1550, czyli limit domyślny): `57_ir_pipeline.core` dostał
     # rozpoznanie parametru-slicy (`_irp_slice_param_count`) i odmowę dla funkcji
     # z nim przy wiecej niz jednym parametrze. Sciezka IR nie obsluguje tlustych

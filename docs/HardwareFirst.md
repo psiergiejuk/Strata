@@ -930,21 +930,27 @@ Add:
 
 Move x86 SIB, AVX and other ISA details into the x86 backend. Add equivalent ARM64 realization where legal and profitable.
 
-**Status: all eight items implemented.** Target descriptions and cost hooks are in
+**Status: all eight items implemented and wired into x86 IR emission.** Target descriptions and cost hooks are in
 `53_target.core`. `54_lir_opt.core` adds register pressure per class
 (`lir_pressure_in_block` counts distinct vregs, not operand occurrences),
 vector width selection (`lir_lanes_for_ty`, zero lanes on a target without a
 vector unit), instruction legalization (`lir_op_legal`, `lir_illegal_count`) and
 ABI-aware call lowering (`target_arg_registers`, `lir_stack_args`).
-`55_alloc.core` allocates physical registers with a linear scan and spills the
-excess to numbered slots. `56_schedule.core` orders ops inside a basic block by
-dependency height computed from the target's per-op costs.
+`55_alloc.core` allocates physical registers per function (resetting the free pool
+per function so every function gets registers `0..3`) and spills the excess to
+numbered slots; `61_x86_backend.core` now consumes `lir_vreg.reg[v]` directly,
+mapping registers `0..3` to callee-saved `r12..r15` (3-byte `mov reg, reg`
+instead of 7-byte stack accesses, with `r12..r15` saved/restored in the function
+prologue/epilogue). `56_schedule.core` orders ops inside each basic block by
+target-cost dependency height (preserving terminators, `MIR_CALL` barriers,
+memory ops, and `MIR_COPY` WAR/WAW order) and persists the full schedule in
+`g_sched_all[]`, which `x86_lower_all()` now consumes during emission.
 
-Two things from this phase are deliberately not done, and are recorded as open
-rather than silently dropped: the x86 SIB/AVX details have not been moved out of
-the production backend into the x86 backend, and no ARM64 realization of them
-exists. Both require touching the production codegen path, which this migration
-has kept untouched on purpose. The IR pipeline remains behind `--ir-pipeline`.
+Two things from this phase remain explicitly tracked for Phase 6 / post-retire:
+moving the legacy x86 SIB/AVX passes (`36_loop_opt`/`37_inline_tco`) out of the
+production backend, and wiring the ARM64 backend onto the shared LIR (both
+require replacing the production codegen path, which stays untouched until Phase 6
+completes). The IR pipeline remains opt-in behind `--ir-pipeline` / `--ir-emit`.
 
 ### Phase 5 — Tensor/GPU integration
 

@@ -73,26 +73,30 @@ fn _alloc_pop_fpr() -> i64 {
 # Zapelnia listy wolnych rejestrów z opisu aktywnego targetu. Rejestry sa
 # numerowane 0..n-1; uzywamy ich w odwrotnej kolejnosci, zeby niskie numery
 # (czesto argumenty ABI) byly brane pierwsze.
-fn alloc_init() {
+# Resetuje pule wolnych rejestrow dla jednej funkcji bez zerowania licznikow
+# globalnych (uzywane przez alloc_run() per funkcja).
+fn _alloc_reset_pool() {
     g_alloc_free_gpr_top = 0
     g_alloc_free_fpr_top = 0
+    ng = target_gpr_count()
+    i = ng - 1
+    loop i >= 0 {
+        _alloc_push_gpr(i)
+        i -= 1
+    }
+    nf = target_fpr_count()
+    i = nf - 1
+    loop i >= 0 {
+        _alloc_push_fpr(i)
+        i -= 1
+    }
+}
+
+fn alloc_init() {
     g_alloc_spill_slots = 0
     g_alloc_assigned = 0
     g_alloc_spilled = 0
-
-    ng = target_gpr_count()
-    i = 0
-    loop i < ng {
-        _alloc_push_gpr(i)
-        i += 1
-    }
-
-    nf = target_fpr_count()
-    i = 0
-    loop i < nf {
-        _alloc_push_fpr(i)
-        i += 1
-    }
+    _alloc_reset_pool()
 }
 
 # --- Przydzial pojedynczego vregu -------------------------------------------
@@ -154,13 +158,42 @@ fn alloc_release(v: i64) {
 fn alloc_run() -> i64 {
     alloc_init()
 
-    # Najpierw przydzielamy wszystkie vregi razem - w tej wersji nie ma
-    # analizy zycia na poziomie bloków, wiec kazdy vreg dostaje jeden rejestr
-    # na caly program. To jest bezpieczne (nigdy nie przydzielamy tego samego
-    # rejestru dwóm vregom jednoczesnie) i latwe do sprawdzenia.
+    if g_mir_fn_cnt <= 0 {
+        v = 0
+        loop v < g_lir_vreg_cnt {
+            alloc_assign(v)
+            v += 1
+        }
+        return g_alloc_assigned
+    }
+
+    # Alokacja per funkcja: kazda funkcja dostaje swieza pule rejestrow
+    # fizycznych (0..3 -> r12..r15 w 61_x86_backend.core), bo prolog/epilog
+    # zapisuje i odtwarza rejestry callee-saved na granicy funkcji.
     v = 0
     loop v < g_lir_vreg_cnt {
-        alloc_assign(v)
+        lir_vreg.reg[v] = -1
+        lir_vreg.spill[v] = -1
+        v += 1
+    }
+    fi = 0
+    loop fi < g_mir_fn_cnt {
+        _alloc_reset_pool()
+        vstart = mir_fn.first_val[fi]
+        vend = g_mir_val_cnt
+        if fi + 1 < g_mir_fn_cnt { vend = mir_fn.first_val[fi + 1] }
+        vv = vstart
+        loop vv < vend {
+            vr = lir_value_vreg.vreg[vv]
+            if vr >= 0 and vr < g_lir_vreg_cnt { alloc_assign(vr) }
+            vv += 1
+        }
+        fi += 1
+    }
+    # Pozostale vregi (np. techniczne z LIR) dostaja spill lub rejestr z puli.
+    v = 0
+    loop v < g_lir_vreg_cnt {
+        if lir_vreg.reg[v] < 0 and lir_vreg.spill[v] < 0 { alloc_assign(v) }
         v += 1
     }
 
@@ -394,4 +427,22 @@ test "alloc: ARM64 has more GPRs, so a program that spills on x86-64 fits" {
 
     g_arm64 = 0
     target_init()
+}
+
+test "alloc: per-function reset gives every function physical regs 0..3" {
+    g_arm64 = 0; g_rv32 = 0; g_win64 = 0; g_android = 0
+    target_init()
+    g_lir_vreg_cnt = 0
+    v0 = lir_new_vreg(LIR_TY_I64, LIR_CLASS_GPR)
+    v1 = lir_new_vreg(LIR_TY_I64, LIR_CLASS_GPR)
+    lir_value_vreg.vreg[0] = v0
+    lir_value_vreg.vreg[1] = v1
+    g_mir_val_cnt = 2
+    g_mir_fn_cnt = 2
+    mir_fn.first_val[0] = 0
+    mir_fn.first_val[1] = 1
+    alloc_run()
+    assert(alloc_reg_of(v0) == 0)
+    assert(alloc_reg_of(v1) == 0)
+    g_mir_fn_cnt = 0
 }
