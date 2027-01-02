@@ -491,7 +491,18 @@ fn hir_build_call(ti: i64) -> i64 {
         if first_arg == HIR_NO_OPERAND {
             first_arg = arg
         } else {
-            hir_node.aux[last_arg] = arg
+            # Lancuch argumentow trzymamy w `next`, NIE w `aux`.
+            #
+            # `aux` jest polem przeciazonym: u HIR_BINOP to kod operacji
+            # (1=+, 2=-, 3=*, 4=/), u HIR_CONST wartosc, u HIR_VAR slot.
+            # Wczesniej lancuch argumentow tez szedl przez `aux`, wiec
+            # zamkniecie lancucha (`aux[last_arg] = -1`) nadpisywalo kod
+            # operacji ostatniego argumentu. Dla `f(a - b)` argument `a - b`
+            # tracil kod SUB i budowniczy MIR odmawial go zbudowac -
+            # `mir_build_call` zwracal MIR_NONE, a blok funkcji zostawal bez
+            # terminatora (E7101). To bylo widoczne dopiero na rekurencji
+            # typu `fact(n - 1)`, bo tam argumentem jest operacja binarna.
+            hir_node.next[last_arg] = arg
         }
         last_arg = arg
         nargs += 1
@@ -501,10 +512,11 @@ fn hir_build_call(ti: i64) -> i64 {
     if cur > g_tok_cnt { return 0 - 1 }
     g_hir_end = cur
 
-    # Zamkniecie lancucha: ostatni argument zachowuje wlasny aux (u HIR_VAR to
-    # offset tokenu), wiec trzeba go jawnie ustawic na koniec. Bez tego
-    # przechodzenie lancucha przez backend wyszloby poza liste argumentow.
-    if last_arg != HIR_NO_OPERAND { hir_node.aux[last_arg] = HIR_NO_OPERAND }
+    # Zamkniecie lancucha argumentow. `next` jest zerowany przez hir_new na
+    # HIR_NO_OPERAND, wiec ten zapis jest potrzebny tylko dla wezlow, ktore
+    # juz cos ustawily w `next` (np. wezel uzyty wczesniej w lancuchu
+    # instrukcji).
+    if last_arg != HIR_NO_OPERAND { hir_node.next[last_arg] = HIR_NO_OPERAND }
 
     node = hir_new(HIR_CALL, HIR_TY_I64, name, first_arg, nargs, ti, 0)
     if node < 0 { return 0 - 1 }
@@ -925,10 +937,13 @@ test "hir_build_call: f(a, b) builds HIR_CALL with the name and two arguments" {
     assert(hir_node.aux[n] == 2)
     first = hir_node.b[n]
     assert(first >= 0)
-    second = hir_node.aux[first]
+    # Lancuch argumentow idzie przez `next`, nie przez `aux`: `aux` u
+    # HIR_BINOP jest kodem operacji i nadpisanie go zepsuloby argument
+    # bedacy wyrazeniem (patrz komentarz w hir_build_call).
+    second = hir_node.next[first]
     assert(second >= 0)
     # Kolejnosc: drugi argument to nastepnik pierwszego w lancuchu.
-    assert(hir_node.aux[second] == HIR_NO_OPERAND)
+    assert(hir_node.next[second] == HIR_NO_OPERAND)
     # g_hir_end stoi za zamykajacym nawiasem.
     assert(g_hir_end == 6)
     # Nazwa funkcji musi wskazywac na offset w buforze zrodel, ktory backend

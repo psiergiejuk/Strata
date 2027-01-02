@@ -311,7 +311,6 @@ fn mir_build_call(hir_n: i64, block: i64) -> i64 {
     ty = hir_node.ty[hir_n]
     first_hir = hir_node.b[hir_n]
     nargs = hir_node.aux[hir_n]
-
     first_arg = MIR_NONE
     last_arg = MIR_NONE
     seen = 0
@@ -331,7 +330,10 @@ fn mir_build_call(hir_n: i64, block: i64) -> i64 {
         }
         last_arg = p
         seen += 1
-        cur = hir_node.aux[cur]
+        # Lancuch argumentow jest w `next`, nie w `aux` (45_hir.core:
+        # hir_build_call). `aux` u HIR_BINOP to kod operacji - przejscie po
+        # nim dawalo losowy indeks wezla zamiast nastepnego argumentu.
+        cur = hir_node.next[cur]
     }
     if seen != nargs { return MIR_NONE }
 
@@ -1262,4 +1264,51 @@ test "mir_fn_next_cnt: an over-the-limit counter never exposes a bad index" {
         assert(c <= 2048)
         i += 1
     }
+}
+
+test "mir_build_call: an argument that is itself an operation keeps its opcode" {
+    # Regresja: lancuch argumentow wywolania trzymalismy w `hir_node.aux`, a
+    # `aux` u HIR_BINOP jest KODEM OPERACJI. Zamkniecie lancucha
+    # (`aux[last_arg] = -1`) nadpisywalo ten kod, wiec `f(a - b)` tracil
+    # informacje, ze to odejmowanie, i budowniczy MIR odmawial zbudowac
+    # argument (`mir_binop_opcode(-1)` -> -1 -> MIR_NONE). Efektem byl blok
+    # funkcji bez terminatora i E7101 przy kazdej rekurencji typu
+    # `fact(n - 1)`.
+    #
+    # Test buduje dokladnie ten ksztalt recznie, zamiast przez parser: parser
+    # moglby naprawic to w innym miejscu i test przestalby chronic wlasciwe
+    # pole. Lancuch argumentow idzie teraz przez `next`.
+    g_hir_cnt = 0
+    name = hir_new(HIR_VAR, HIR_TY_PTR, HIR_NO_OPERAND, HIR_NO_OPERAND, 100, 0, 0)
+    va = hir_new(HIR_VAR, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, 0, 1, 0)
+    vb = hir_new(HIR_CONST, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, 1, 2, HIR_F_PURE)
+    # aux = 2 to kod SUB (1=+, 2=-, 3=*, 4=/), patrz hir_binop_kind.
+    sub = hir_new(HIR_BINOP, HIR_TY_I64, va, vb, 2, 3, HIR_F_PURE)
+    # Zamkniecie lancucha argumentow - to bylo wczesniej `aux[sub] = -1`,
+    # czyli nadpisanie kodu operacji.
+    hir_node.next[sub] = HIR_NO_OPERAND
+    call = hir_new(HIR_CALL, HIR_TY_I64, name, sub, 1, 4, 0)
+    assert(call >= 0)
+
+    # Kod operacji MUSI przetrwac - to jest sedno regresji.
+    assert(hir_node.aux[sub] == 2)
+
+    g_mir_fn_cnt = 0
+    g_mir_blk_cnt = 0
+    g_mir_op_cnt = 0
+    g_mir_val_cnt = 0
+    g_mir_phi_cnt = 0
+    g_mir_arg_cnt = 0
+
+    blk = mir_new_block()
+    assert(blk >= 0)
+    v = mir_build_call(call, blk)
+    # -1 oznaczaloby, ze argument nie dal sie zbudowac: dokladnie to, co
+    # lamalo rekurencje.
+    assert(v >= 0)
+    # Argument musi byc w lancuchu argumentow wywolania, i to wlasnie ten
+    # wezel, ktory zbudowano z operacji binarnej.
+    assert(g_mir_arg_cnt == 1)
+    assert(mir_arg.val[0] >= 0)
+    assert(mir_arg.next[0] == MIR_NONE)
 }

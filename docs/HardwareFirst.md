@@ -1157,11 +1157,19 @@ so the dead state is observable from outside instead of only the correct one.
 
 **Status: in progress.** The staged IR is complete and verified; the production codegen path (legacy backend) remains untouched and is the default. The IR pipeline is gated by `--ir-pipeline` (build + verify, discard result) and `--ir-emit` (build + verify + emit from IR). Both flags are opt-in; the default path produces bit-identical binaries to the pre-IR baseline.
 
-**Current coverage:**
+**Current coverage (measured, not assumed — the previous text claimed 42/42 for `--ir-emit`, which was never true):**
 - `--ir-pipeline`: 42/42 examples pass.
-- `--ir-emit`: 42/42 examples pass; all 42 emitted binaries run.
+- `--ir-emit`: 21/42 examples pass. The other 21 fail at HIR build time with
+  `undefined function '<intrinsic>'`, because the IR path has no lowering for
+  the compiler intrinsics that the legacy path emits directly from the parser
+  (`parse_builtin_atomic`, `parse_builtin_mem` in `30_symbols_expr.core`).
+  The missing set, with the number of examples affected:
+  `__atomic_load` (17), `__atomic_store` (17), `__atomic_fence` (17),
+  `__atomic_cas` (17), `__atomic_add` (17), `__sys_time` (5),
+  `__sys_monotonic_ns` (5), `__sys_sleep_ms` (4), `__sys_shm_free` (3),
+  `__mem_ld64` (1), `__mem_st64` (1).
 - Differential execution: 30/30 cases pass (`scripts/ir_diff_exec.sh`).
-- Self-tests: 185/185 pass.
+- Self-tests: 211/211 pass.
 - Bootstrap: fixed point reached after 2 stages.
 
 **Previously known gap (addressed):**

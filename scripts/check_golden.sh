@@ -252,6 +252,15 @@ function file_limit(p) {
     # (T4 vs llvmpipe), więc ostateczna decyzja o poziomie musi tu być.
     # Plik ma 1718 linii; `_gt_disp` urosło z 32 do 48 B o pole poziomu.
     if (p == "std/tensor_gpu.core") return 1800
+    # 1600 (było 1550, czyli limit domyślny): `45_hir.core` dostało naprawę
+    # przeciążonego pola `aux`. Łańcuch argumentów wywołania szedł przez `aux`,
+    # a u HIR_BINOP to pole trzyma KOD OPERACJI — zamknięcie łańcucha
+    # (`aux[last_arg] = -1`) nadpisywało kod i `f(a - b)` przestawał się
+    # budować (E7101 przy każdej rekurencji typu `fact(n - 1)`). Łańcuch
+    # przeszedł na `next`, do którego `hir_new` już ustawia HIR_NO_OPERAND.
+    # Plik ma 1556 linii; limit podniesiony z zapasem, bo komentarz opisujący
+    # tę pułapkę jest dłuższy niż sam kod — i to on jest cenną częścią.
+    if (p == "compiler/src/45_hir.core") return 1600
     return 1550
 }
 function fn_limit(name) {
