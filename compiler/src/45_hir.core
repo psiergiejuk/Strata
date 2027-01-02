@@ -2019,6 +2019,73 @@ test "hir_build_primary: a parenthesised expression is unwrapped, not wrapped" {
     assert(g_hir_end == 3)
 }
 
+test "hir_build_primary: buf[a..b] builds HIR_SLICE with start, end and buffer id" {
+    # `..` (TOK_RANGE) nie mial zadnego wezla HIR, wiec kazdy wycinek
+    # odmawial cala funkcje. Teraz jest HIR_SLICE, ktory MIR obniza do
+    # pary (ptr, len).
+    g_tok_cnt = 8
+    tok.kind[0] = TOK_IDENT
+    tok.start[0] = 0
+    tok.length[0] = 2
+    tok.kind[1] = TOK_LBRACKET
+    tok.kind[2] = TOK_INT
+    tok.ival[2] = 3
+    tok.kind[3] = TOK_RANGE
+    tok.kind[4] = TOK_INT
+    tok.ival[4] = 10
+    tok.kind[5] = TOK_RBRACKET
+    tok.kind[6] = TOK_EOF
+    # Rejestrujemy bufor `_b` o elem 8, zeby _hir_find_buf go znalazl.
+    g_buf_cnt = 1
+    bufs.start[0] = 0
+    bufs.length[0] = 2
+    bufs.elem[0] = 8
+    src[0] = 95
+    src[1] = 98
+    g_hir_cnt = 0
+    g_hir_end = 0
+    n = hir_build_primary(0)
+    assert(n >= 0)
+    assert(hir_node.kind[n] == HIR_SLICE)
+    assert(hir_node.ty[n] == HIR_TY_SLICE)
+    # a = poczatek (stala 3), b = koniec (stala 10), aux = id bufora.
+    assert(hir_node.kind[hir_node.a[n]] == HIR_CONST)
+    assert(hir_node.aux[hir_node.a[n]] == 3)
+    assert(hir_node.kind[hir_node.b[n]] == HIR_CONST)
+    assert(hir_node.aux[hir_node.b[n]] == 10)
+    assert(hir_node.aux[n] == 0)
+    # g_hir_end stoi ZA zamykajacym `]`.
+    assert(g_hir_end == 6)
+    g_buf_cnt = 0
+}
+
+test "hir_build_primary: buf[i] stays HIR_INDEX, not HIR_SLICE" {
+    # Bez `..` indeksowanie musi pozostac HIR_INDEX - inaczej kazde `_b[i]`
+    # zaczynaloby tworzyc wycinek i czytac obszar zamiast elementu.
+    g_tok_cnt = 6
+    tok.kind[0] = TOK_IDENT
+    tok.start[0] = 0
+    tok.length[0] = 2
+    tok.kind[1] = TOK_LBRACKET
+    tok.kind[2] = TOK_INT
+    tok.ival[2] = 5
+    tok.kind[3] = TOK_RBRACKET
+    tok.kind[4] = TOK_EOF
+    g_buf_cnt = 1
+    bufs.start[0] = 0
+    bufs.length[0] = 2
+    bufs.elem[0] = 8
+    src[0] = 95
+    src[1] = 98
+    g_hir_cnt = 0
+    g_hir_end = 0
+    n = hir_build_primary(0)
+    assert(n >= 0)
+    assert(hir_node.kind[n] == HIR_INDEX)
+    assert(g_hir_end == 4)
+    g_buf_cnt = 0
+}
+
 test "hir_build_primary: an unbalanced parenthesis is refused" {
     g_tok_cnt = 3
     tok.kind[0] = TOK_LPAREN

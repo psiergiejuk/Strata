@@ -930,6 +930,40 @@ test "mir_tco_count: a call whose result is used twice is NOT a tail call" {
     assert(n == 0)
 }
 
+test "mir_val_is_used: a value passed as a call argument counts as used" {
+    # Argumenty wywolania sa w lancuchu mir_arg, ktorego indeks siedzi w
+    # `mir_op.a` - NIE jest to wartosc. Bez przejscia po lancuchu DCE uznawal
+    # `f(a + b)` za martwy i kasowalo ADD, wiec funkcja dostawala
+    # niezainicjalizowany slot. To byl blad dajacy ZLY kod, nie odmowe.
+    g_mir_val_cnt = 0
+    g_mir_op_cnt = 0
+    g_mir_arg_cnt = 0
+    g_mir_blk_cnt = 1
+    mir_block.first[0] = MIR_NONE
+    mir_block.last[0] = MIR_NONE
+    mir_block.succ_t[0] = MIR_NONE
+    mir_block.succ_f[0] = MIR_NONE
+    mir_block.loop_hdr[0] = MIR_NONE
+    a = mir_new_value(MIR_NONE, HIR_TY_I64, MIR_VK_CONST, 1)
+    b = mir_new_value(MIR_NONE, HIR_TY_I64, MIR_VK_CONST, 2)
+    v = mir_new_value(MIR_NONE, HIR_TY_I64, MIR_VK_OP, 0)
+    add = mir_new_op(MIR_ADD, HIR_TY_I64, v, a, b, 0, 0)
+    mir_value.def_op[v] = add
+    mir_block_add_op(0, add)
+    ap = g_mir_arg_cnt
+    mir_arg.val[ap] = v
+    mir_arg.next[ap] = MIR_NONE
+    g_mir_arg_cnt = ap + 1
+    r = mir_new_value(MIR_NONE, HIR_TY_I64, MIR_VK_OP, 0)
+    call = mir_new_op(MIR_CALL, HIR_TY_I64, r, ap, 100, 0, 1)
+    mir_value.def_op[r] = call
+    mir_block_add_op(0, call)
+    assert(mir_val_is_used(v) == 1)
+    n = mir_opt_dce()
+    assert(mir_op.op[add] == MIR_ADD)
+    assert(n == 0)
+}
+
 test "mir_loop_vectorizable: pure loop body is vectorizable, STORE makes it illegal" {
     g_mir_val_cnt = 0
     g_mir_op_cnt = 0

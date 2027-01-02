@@ -440,6 +440,77 @@ fn main() {
 exit(main())
 CORE
 
+# --- Wycinek `buf[a..b]` (krok 21) -------------------------------------------
+# `..` nie mial zadnego wezla HIR, wiec kazdy wycinek odmawial cala funkcje.
+# Te przypadki sprawdzaja, ze wskaznik wycinka, jego dlugosc i offset sa
+# IDENTYCZNE w obu sciezkach - nie tylko ze program sie skonczy.
+
+run_case "slice pointer, store and load through it" <<'CORE'
+import std.sys
+buf _b[64]
+fn main() {
+    s = _b[0..64]
+    p = sys.slice_ptr(s)
+    __mem_st64(p, 42)
+    return __mem_ld64(p)
+}
+exit(main())
+CORE
+
+run_case "slice length is the element count, not the byte count" <<'CORE'
+buf _b[64]
+fn main() {
+    s = _b[0..64]
+    t = _b[8..24]
+    a = s.len * 100
+    b = t.len
+    return a + b
+}
+exit(main())
+CORE
+
+run_case "slice offset selects the right element" <<'CORE'
+import std.sys
+buf _b[64]
+fn main() {
+    base = sys.slice_ptr(_b[0..64])
+    __mem_st64(base + 8 * 3, 7)
+    s = _b[3..10]
+    p = sys.slice_ptr(s)
+    return __mem_ld64(p)
+}
+exit(main())
+CORE
+
+run_case "slice length drives a loop bound" <<'CORE'
+import std.sys
+buf _b[64]
+fn main() {
+    s = _b[0..5]
+    acc = 0
+    i = 0
+    loop i < s.len {
+        acc = acc + i
+        i = i + 1
+    }
+    return acc
+}
+exit(main())
+CORE
+
+run_case "two slices of one buffer keep separate pointers" <<'CORE'
+import std.sys
+buf _b[64]
+fn main() {
+    p = sys.slice_ptr(_b[0..8])
+    q = sys.slice_ptr(_b[8..16])
+    __mem_st64(p, 1)
+    __mem_st64(q, 2)
+    return __mem_ld64(p) * 10 + __mem_ld64(q)
+}
+exit(main())
+CORE
+
 echo "---"
 echo "ir_diff_exec: PASS=$pass FAIL=$fail GAP=$gap SKIP=$skip"
 [ "$fail" -eq 0 ]
