@@ -955,7 +955,25 @@ fn x86_lower_all() -> i64 {
             # Funkcja z konstrukcjami spoza podzbioru HIR (np. `print`, `core1 fn`,
             # `var a: [8]i64`, `a[i]`): odmawiamy jawnie ZANIM wyemitujemy
             # cokolwiek, zeby `fns.code_off[fid]` zostalo na pelnej kopii legacy.
+            #
+            # WYJATEK: `core1 fn` ma kod asemblera inline, ktorego legacy juz
+            # wyemitowalo do `code[]` pod `fns.code_off[fid]`. Odroczenie calej
+            # funkcji do kopii legacy jest wtedy niepotrzebne - kopii legacy
+            # nie ma, bo core1 fn NIE przechodzi przez parser legacy (patrz
+            # parse_core1_fn w 40_stmt_fn: `fns.code_off[fid] = g_code_len`
+            # PRZED wyemmitowaniem ciala). Kod core1 jest w `code[]` i jest
+            # poprawny; co innego, ze IR nie ma go w swoich tabelach.
+            #
+            # Dlatego: dla core1 NIE odmawiamy (nie zwiekszamy licznika
+            # odmow) i NIE emitujemy nic - `fns.code_off[fid]` juz wskazuje
+            # na gotowy kod asemblera. To jest róznica miedzy "odmowa, bo nie
+            # umiemy" a "nie ma czego obnizac".
             if irp_fn_incomplete.v[fid] != 0 {
+                if irp_fn_reason.v[fid] == 1 {
+                    # core1 fn: kod jest juz w code[] od legacy, nic do zrobienia.
+                    fi += 1
+                    continue
+                }
                 g_x86_refused_fn_cnt = g_x86_refused_fn_cnt + 1
                 fi += 1
                 continue
