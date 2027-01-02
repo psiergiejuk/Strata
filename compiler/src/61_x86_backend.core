@@ -265,6 +265,8 @@ fn x86_intrinsic_id(off: i64) -> i64 {
     if tok_is(off, l, "__sys_shm_alloc") == 1 { return 25 }
     if tok_is(off, l, "__f32_get_at") == 1 { return 26 }
     if tok_is(off, l, "__f32_set_at") == 1 { return 27 }
+    if tok_is(off, l, "__ccall_arr") == 1 { return 28 }
+    if tok_is(off, l, "__cpu_has_avx2_fma") == 1 { return 29 }
     return 0
 }
 
@@ -462,12 +464,11 @@ fn x86_lower_intrinsic(iid: i64, oi: i64) -> i64 {
         sd = x86_slot(lir_op.dst[oi])
         if sd < 0 { return 0 - 1 }
         x86_load_arg_rax(0)
-        if g_x86_intr_nargs > 0 and lir_vreg.ty[x86_intr_args.v[0]] == HIR_TY_F64 {
-            x86_store_rax_slot(sd)
-        } else {
+        if g_x86_intr_nargs > 0 and lir_vreg.ty[x86_intr_args.v[0]] != HIR_TY_F64 {
             emit_hex("F2480F2AC0")   # cvtsi2sd xmm0, rax
-            x86_store_xmm0_slot(sd)
+            emit_hex("66480F7EC0")   # movq rax, xmm0
         }
+        # Wynik zostaje w rax; x86_lower_call zapisuje go do slotu docelowego.
         return 0
     }
     if iid == 14 {
@@ -479,7 +480,6 @@ fn x86_lower_intrinsic(iid: i64, oi: i64) -> i64 {
             emit_hex("66480F6EC0")   # movq xmm0, rax
             emit_hex("F2480F2CC0")   # cvttsd2si rax, xmm0
         }
-        x86_store_rax_slot(sd)
         return 0
     }
     if iid == 15 or iid == 16 {
@@ -488,7 +488,6 @@ fn x86_lower_intrinsic(iid: i64, oi: i64) -> i64 {
         sd = x86_slot(lir_op.dst[oi])
         if sd < 0 { return 0 - 1 }
         x86_load_arg_rax(0)
-        x86_store_rax_slot(sd)
         return 0
     }
     if iid == 17 {
@@ -534,7 +533,6 @@ fn x86_lower_intrinsic(iid: i64, oi: i64) -> i64 {
         emit_hex("48B9")
         emit_u64(0x7FFFFFFFFFFFFFFF)
         emit_hex("4821C8")
-        x86_store_rax_slot(sd)
         return 0
     }
     if iid == 22 {
@@ -548,7 +546,7 @@ fn x86_lower_intrinsic(iid: i64, oi: i64) -> i64 {
             emit_hex("66480F6EC0")   # movq xmm0, rax
         }
         emit_hex("F20F51C0")     # sqrtsd xmm0, xmm0
-        x86_store_xmm0_slot(sd)
+        emit_hex("66480F7EC0")   # movq rax, xmm0
         return 0
     }
     if iid == 23 {
@@ -603,7 +601,6 @@ fn x86_lower_intrinsic(iid: i64, oi: i64) -> i64 {
         x86_load_arg_rax(1)
         emit_hex("4889C6")   # mov rsi, rax
         emit_hex("F30F5A04B766480F7EC0")
-        x86_store_rax_slot(sd)
         return 0
     }
     if iid == 27 {
@@ -615,6 +612,30 @@ fn x86_lower_intrinsic(iid: i64, oi: i64) -> i64 {
         x86_load_arg_rax(2)
         emit_hex("4889C2")   # mov rdx, rax
         emit_hex("66480F6EC2F20F5AC0F30F1104B731C0")
+        return 0
+    }
+    if iid == 28 {
+        # __ccall_arr(func, args, n): trampolina SysV wywolujaca C z tablicy.
+        # Bajty IDENTYCZNE z legacy (35_simd_kernels.core). Argumenty ladujemy
+        # bezposrednio do rdi/rsi/rdx zamiast przez push/pop.
+        x86_load_arg_rax(0)
+        emit_hex("4889C7")   # mov rdi, rax  (func)
+        x86_load_arg_rax(1)
+        emit_hex("4889C6")   # mov rsi, rax  (args)
+        x86_load_arg_rax(2)
+        emit_hex("4889C2")   # mov rdx, rax  (n)
+        emit_hex("5341544155554889E54989FC4989F54889D34883E4F04883FB067E244889D848")
+        emit_hex("83E80648A90100000074044883EC084889D948FFC941FF74CD004883F9067FF2")
+        emit_hex("4883FB007E36498B7D004883FB017E2C498B75084883FB027E22498B55104883")
+        emit_hex("FB037E18498B4D184883FB047E0E4D8B45204883FB057E044D8B4D2831C041FF")
+        emit_hex("D44889EC5D415D415C5B")
+        return 0
+    }
+    if iid == 29 {
+        # __cpu_has_avx2_fma(): CPUID probe. Bez argumentow; bajty IDENTYCZNE
+        # z legacy (35_simd_kernels.core). Zwraca 0/1 w rax.
+        emit_hex("53B80100000031C90FA281E10010001881F900100018752531C90F01D083E006")
+        emit_hex("83F8067518B80700000031C90FA283E32083FB207507B801000000EB0231C05B")
         return 0
     }
     return 0 - 1
@@ -653,7 +674,15 @@ fn x86_lower_call(oi: i64) -> i64 {
         g_x86_intr_arg_mode = 1
         r = x86_lower_intrinsic(iid, oi)
         g_x86_intr_arg_mode = 0
-        if r == 0 { return 0 }
+        if r == 0 {
+            # WYNIK WBUDOWANEJ MUSI trafic do slotu docelowego, tak samo jak
+            # wynik zwyklego wywolania. Bez tego zapisu kazde uzycie
+            # wyniku wbudowanej czytalo niezainicjalizowany slot - to dawalo
+            # losowa wartosc (np. __cpu_has_avx2_fma() zwracalo smieci).
+            sd = x86_slot(lir_op.dst[oi])
+            if sd >= 0 { x86_store_rax_slot(sd) }
+            return 0
+        }
         # Nieznany identyfikator: spadamy do zwyklej sciezki relokacji.
     }
     # Wbudowana funkcja, ktorej backend nie obniza: ODMOW, zamiast
