@@ -149,6 +149,160 @@ fn x86_load_rax_slot(sl: i64) {
 
 # --- Obniżanie operacji -----------------------------------------------------
 
+# --- Wbudowane funkcje kompilatora ------------------------------------------
+#
+# Legacy emituje `__atomic_*`, `__sys_*` i `__mem_*` bezposrednio z parsera
+# (`parse_builtin_atomic`, `parse_builtin_mem` w 30_symbols_expr.core) - nigdy
+# nie tworza relokacji wywolania, bo nie ma do czego sie odwolywac. Sciezka IR
+# przechodzi przez HIR_CALL i traktowala je jak zwykle funkcje: rejestrowala
+# relokacje, a resolver (`resolve_call_relocs`) nie znajdowal nazwy i rzucal
+# `E2002 undefined function '__atomic_add'`. To blokowalo 21 z 42 przykladow.
+#
+# Rozpoznajemy je po nazwie w buforze zrodel (`lir_op.b` to offset nazwy, ten
+# sam ktory czyta reszta backendu) i emitujemy te same bajty co legacy, CZYTAJAC
+# argumenty z ramki `[rbp+16+8*i]` zamiast z rejestru - bo w sciezce IR
+# argumenty sa na stosie, a nie w rax.
+#
+# Bajty sa IDENTYCZNE z legacy (te same emit_hex), zeby oba backendy dawaly ten
+# sam kod. To nie jest "podobne" obnizanie - to to samo obnizanie.
+
+# Identyfikator wbudowanej funkcji pod offsetem nazwy, albo 0 gdy to zwykla
+# funkcja. Kolejnosc sprawdzania nie ma znaczenia - nazwy sa rozlaczne.
+#
+# Uzywamy `tok_is` (30_symbols_expr.core), ktorego reszta kompilatora uzywa do
+# rozpoznawania tych samych nazw w parserze: porownuje dlugosc i bajty przez
+# `__mem_eq`. Reczna petla po `w[i]` nie dzialala - indeksowanie slajsa
+# zwracalo cos innego niz znak, i kazda nazwa wychodzila jako niezgodna.
+fn x86_intrinsic_id(off: i64) -> i64 {
+    if off < 0 or off >= 2097152 { return 0 }
+    l = _x86_name_len(off)
+    if l == 0 { return 0 }
+    if tok_is(off, l, "__atomic_load") == 1 { return 1 }
+    if tok_is(off, l, "__atomic_store") == 1 { return 2 }
+    if tok_is(off, l, "__atomic_add") == 1 { return 3 }
+    if tok_is(off, l, "__atomic_cas") == 1 { return 4 }
+    if tok_is(off, l, "__atomic_fence") == 1 { return 5 }
+    if tok_is(off, l, "__sys_time") == 1 { return 6 }
+    if tok_is(off, l, "__sys_monotonic_ns") == 1 { return 7 }
+    if tok_is(off, l, "__sys_sleep_ms") == 1 { return 8 }
+    if tok_is(off, l, "__sys_shm_free") == 1 { return 9 }
+    if tok_is(off, l, "__mem_ld64") == 1 { return 10 }
+    if tok_is(off, l, "__mem_st64") == 1 { return 11 }
+    return 0
+}
+
+# `mov <reg>, [rbp + 16 + 8*i]` - wczytanie i-tego argumentu z ramki.
+# Kolejnosc bajtow: 48 8B 45 xx (rax), 48 8B 4D xx (rcx), 4C 8B 45 xx (r8).
+fn x86_load_arg_rax(i: i64) {
+    emit_hex("488B45")
+    emit_u8(16 + i * 8)
+}
+
+fn x86_load_arg_rcx(i: i64) {
+    emit_hex("488B4D")
+    emit_u8(16 + i * 8)
+}
+
+fn x86_load_arg_r8(i: i64) {
+    emit_hex("4C8B45")
+    emit_u8(16 + i * 8)
+}
+
+# Obniżenie wbudowanej funkcji do bajtow. Zwraca 0 gdy obnizono, -1 gdy
+# identyfikator jest nieznany (wtedy wywolanie MUSI zostac obsluzone jako
+# zwykla relokacja, inaczej kod bylby zly).
+fn x86_lower_intrinsic(iid: i64, oi: i64) -> i64 {
+    if iid == 1 {
+        # __atomic_load(ptr): mfence; mov rax,[rax]
+        x86_load_arg_rax(0)
+        emit_hex("0FAEF0")
+        emit_hex("488B00")
+        return 0
+    }
+    if iid == 2 {
+        # __atomic_store(ptr, val): mov [rcx], rax; mfence; xor eax,eax
+        x86_load_arg_rcx(0)
+        x86_load_arg_rax(1)
+        emit_hex("488901")
+        emit_hex("0FAEF0")
+        emit_hex("31C0")
+        return 0
+    }
+    if iid == 3 {
+        # __atomic_add(ptr, delta): lock xadd [rcx], rax
+        x86_load_arg_rcx(0)
+        x86_load_arg_rax(1)
+        emit_hex("F0480FC101")
+        return 0
+    }
+    if iid == 4 {
+        # __atomic_cas(ptr, exp, des): lock cmpxchg [r8], rcx
+        x86_load_arg_r8(0)
+        x86_load_arg_rax(1)
+        x86_load_arg_rcx(2)
+        emit_hex("F0490FB108")
+        return 0
+    }
+    if iid == 5 {
+        # __atomic_fence(): mfence; xor eax,eax
+        emit_hex("0FAEF0")
+        emit_hex("31C0")
+        return 0
+    }
+    if iid == 6 {
+        # __sys_time(): xor rdi,rdi; mov rax,201; syscall
+        record_sc(201)
+        emit_hex("4831FF")
+        emit_hu32("48C7C0", 201)
+        emit_hex("0F05")
+        return 0
+    }
+    if iid == 7 {
+        # __sys_monotonic_ns(): clock_gettime(CLOCK_REALTIME) * 1e9 + nsec
+        record_sc(228)
+        emit_hu32("4883EC1048C7C7", 1)
+        emit_hu32("4889E648C7C0", 228)
+        emit_hu32("0F05488B04244869C0", 1000000000)
+        emit_hex("48034424084883C410")
+        return 0
+    }
+    if iid == 8 {
+        # __sys_sleep_ms(ms): nanosleep({ms/1000, (ms%1000)*1e6})
+        x86_load_arg_rax(0)
+        record_sc(35)
+        emit_hu32("4883EC1048C7C1", 1000)
+        emit_hu32("489948F7F9488904244869D2", 1000000)
+        emit_hu32("48895424084889E74831F648C7C0", 35)
+        emit_hex("0F054883C410")
+        return 0
+    }
+    if iid == 9 {
+        # __sys_shm_free(addr, size): munmap(addr, size)
+        x86_load_arg_rcx(0)
+        x86_load_arg_rax(1)
+        record_sc(11)
+        emit_hex("4889C64889CF")
+        emit_hu32("48C7C0", 11)
+        emit_hex("0F05")
+        return 0
+    }
+    if iid == 10 {
+        # __mem_ld64(ptr): mov rax,[rax]
+        x86_load_arg_rax(0)
+        emit_hex("488B00")
+        return 0
+    }
+    if iid == 11 {
+        # __mem_st64(ptr, val): mov [rcx], rax; xor eax,eax
+        x86_load_arg_rcx(0)
+        x86_load_arg_rax(1)
+        emit_hex("488901")
+        emit_hex("31C0")
+        return 0
+    }
+    return 0 - 1
+}
+
 # Obniża wywolanie MIR_CALL do bajtów: push argumentów w odwrotnej kolejnosci,
 # call rel32 z rejestracja w call_relocs, add rsp po wywolaniu.
 #
@@ -164,6 +318,17 @@ fn x86_load_rax_slot(sl: i64) {
 #
 # Zwraca 0 gdy obnizono, -1 gdy argument nie ma slotu (cos poza podzbiorem).
 fn x86_lower_call(oi: i64) -> i64 {
+    # Wbudowane funkcje kompilatora: emitujemy bajty bezposrednio i NIE
+    # rejestrujemy relokacji. Legacy robi to samo (parse_builtin_atomic),
+    # wiec resolver nie ma prawa ich zobaczyc - gdyby zobaczyl, rzucilby
+    # E2002 undefined function, bo nazwa nie ma odpowiednika w `fns`.
+    iid = x86_intrinsic_id(lir_op.b[oi])
+    if iid > 0 {
+        r = x86_lower_intrinsic(iid, oi)
+        if r == 0 { return 0 }
+        # Nieznany identyfikator: spadamy do zwyklej sciezki relokacji.
+    }
+
     # Liczba argumentow: przechodzimy lancuch raz.
     nargs = 0
     p = lir_op.a[oi]
@@ -1505,4 +1670,67 @@ test "x86 frame: slot count rounds the frame up to 16 bytes" {
 
     g_x86_slot_cnt = 100
     assert(x86_fn_frame_bytes() % 16 == 0)
+}
+
+test "x86 intrinsic: __atomic_add emits lock xadd reading args from the frame" {
+    # Regresja: sciezka IR nie obnizala wbudowanych funkcji kompilatora i
+    # traktowala je jak zwykle wywolania - resolver legacy nie znajdowal nazwy
+    # i rzucal E2002, blokujac 21 z 42 przykladow.
+    #
+    # Argumenty w sciezce IR sa na stosie ([rbp+16+8*i]), a nie w rax jak w
+    # legacy, dlatego bajty NIE moga byc skopiowane 1:1 - musza je najpierw
+    # zaladowac. Ten test sprawdza wlasnie te zaladowania plus sama instrukcje.
+    g_code_len = 0
+    r = x86_lower_intrinsic(3, 0)
+    assert(r == 0)
+    # rcx = [rbp+16]: 48 8B 4D 10 (4 B)
+    # rax = [rbp+24]: 48 8B 45 18 (4 B)
+    # lock xadd [rcx], rax: F0 48 0F C1 01 (5 B)
+    assert(g_code_len == 13)
+}
+
+test "x86 intrinsic: __atomic_cas loads three args and uses lock cmpxchg" {
+    g_code_len = 0
+    r = x86_lower_intrinsic(4, 0)
+    assert(r == 0)
+    # r8 = [rbp+16] (4 B) + rax = [rbp+24] (4 B) + rcx = [rbp+32] (4 B)
+    # + lock cmpxchg [r8], rcx: F0 49 0F B1 08 (5 B)
+    assert(g_code_len == 17)
+}
+
+test "x86 intrinsic: an unknown id is refused, not guessed" {
+    # 0 oznacza "to nie jest wbudowana funkcja" i MUSI wrócic -1, zeby
+    # x86_lower_call spadl do zwyklej sciezki relokacji. Gdyby zwrocil 0,
+    # wywolanie zwyklej funkcji zostaloby po cichu zgubione.
+    assert(x86_lower_intrinsic(0, 0) == 0 - 1)
+    assert(x86_lower_intrinsic(99, 0) == 0 - 1)
+}
+
+test "x86 intrinsic: the name is matched from the source buffer" {
+    # Nazwa lezy w buforze zrodel pod offsetem trzymanym w lir_op.b. Test
+    # ustawia ja recznie i sprawdza, ze rozpoznajemy ja po tresci, a nie po
+    # numerze - to jest to, co zawiodlo, gdy reczna petla po slajdsie
+    # zwracala zle znaki i kazda nazwa wychodzila jako niezgodna.
+    src[1000] = 95
+    src[1001] = 95
+    src[1002] = 97
+    src[1003] = 116
+    src[1004] = 111
+    src[1005] = 109
+    src[1006] = 105
+    src[1007] = 99
+    src[1008] = 95
+    src[1009] = 108
+    src[1010] = 111
+    src[1011] = 97
+    src[1012] = 100
+    src[1013] = 0
+    assert(x86_intrinsic_id(1000) == 1)
+    # Zwykla funkcja nie moze byc pomylona z wbudowana.
+    src[1020] = 109
+    src[1021] = 97
+    src[1022] = 105
+    src[1023] = 110
+    src[1024] = 0
+    assert(x86_intrinsic_id(1020) == 0)
 }

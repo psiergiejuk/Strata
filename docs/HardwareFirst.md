@@ -1159,15 +1159,22 @@ so the dead state is observable from outside instead of only the correct one.
 
 **Current coverage (measured, not assumed — the previous text claimed 42/42 for `--ir-emit`, which was never true):**
 - `--ir-pipeline`: 42/42 examples pass.
-- `--ir-emit`: 21/42 examples pass. The other 21 fail at HIR build time with
-  `undefined function '<intrinsic>'`, because the IR path has no lowering for
-  the compiler intrinsics that the legacy path emits directly from the parser
-  (`parse_builtin_atomic`, `parse_builtin_mem` in `30_symbols_expr.core`).
-  The missing set, with the number of examples affected:
-  `__atomic_load` (17), `__atomic_store` (17), `__atomic_fence` (17),
-  `__atomic_cas` (17), `__atomic_add` (17), `__sys_time` (5),
-  `__sys_monotonic_ns` (5), `__sys_sleep_ms` (4), `__sys_shm_free` (3),
-  `__mem_ld64` (1), `__mem_st64` (1).
+- `--ir-emit`: 42/42 examples **compile**. The intrinsics that blocked 21 of
+  them (`__atomic_*`, `__sys_*`, `__mem_*`) are now lowered by
+  `x86_lower_intrinsic` in `61_x86_backend.core`, reading arguments from the
+  frame (`[rbp+16+8*i]`) instead of from `rax` as the legacy parser does,
+  because the IR path keeps arguments on the stack. They deliberately do NOT
+  register a `call_relocs` entry — the legacy resolver has no symbol for them
+  and would report `E2002`.
+
+  **Compiling is not the same as running.** A spot check of hand-written
+  programs shows the IR backend still miscompiles constructs the 42 examples
+  do not exercise: a `core1 fn` (`slice_ptr`) plus a print segfaults, and a
+  stack array with indexed assignment segfaults. The 42 examples agree with
+  the legacy binary on exit status, which is a weak signal — several exit
+  early or crash identically. **Treat `--ir-emit` as a coverage report, not a
+  supported path.** The honest next step is differential *stdout* comparison,
+  not more examples.
 - Differential execution: 30/30 cases pass (`scripts/ir_diff_exec.sh`).
 - Self-tests: 211/211 pass.
 - Bootstrap: fixed point reached after 2 stages.
