@@ -206,7 +206,8 @@ def run_strata(allow_software=False):
             # know whether STRATA was slow or never ran. These lines say which
             # size failed and on which allocation, so the table can say it too.
             kv = dict(re.findall(r"(\w+)=(-?[\d.]+)", line))
-            n = kv.get("size", "?")
+            n_raw = kv.get("size", "?")
+            n = int(n_raw) if n_raw.lstrip("-").isdigit() else n_raw
             results.setdefault(n, {"alloc_fail": True, "detail": line})
     # Report the missing sizes explicitly, before the table, because a blank
     # column is otherwise read as a slow one.
@@ -282,10 +283,10 @@ def run_pytorch(warmup=32):
         ewise_ms = bench(lambda: torch.add(A, B, out=E_out))
         alloc_ms = bench(lambda: torch.empty(n, n, device=dev, dtype=torch.float32).fill_(0.0))
 
-        # Weryfikacja: GEMM kontra referencja f64 na CPU (ten sam fragment 128x128 co STRATA)
-        # + suma wiersza softmaxu = 1 + sumy kontrolne wyników (x1000, jak w STRATA).
+        # Weryfikacja: GEMM kontra referencja f64 na CPU (ten sam fragment 128x128 co STRATA,
+        # z pełnym wymiarem wewnętrznym k=0..n) + suma wiersza softmaxu = 1 + sumy kontrolne.
         sub = 128
-        ref = (A[:sub, :sub].double().cpu() @ B[:sub, :sub].double().cpu()).float()
+        ref = (A[:sub, :].double().cpu() @ B[:, :sub].double().cpu()).float()
         got = (A @ B)[:sub, :sub].float().cpu()
         err_gemm = int(round(float((got - ref).abs().max()) * 1e6))
         sm_full = F.softmax(A, dim=-1)

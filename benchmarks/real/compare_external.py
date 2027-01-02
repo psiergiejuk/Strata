@@ -1204,10 +1204,10 @@ def bench_ml_llamacpp():
     if not os.path.isdir(bdir) or not shutil.which("g++"):
         return None
     libs = []
-    for rel in ("ggml/src/libggml.a", "ggml/src/libggml-cpu.a", "ggml/src/libggml-base.a", "ggml/src/ggml-cuda/libggml-cuda.a"):
-        p = os.path.join(bdir, rel)
-        if os.path.exists(p):
-            libs.append(p)
+    for root_d, _, files in os.walk(bdir):
+        for fn in sorted(files):
+            if fn.startswith("libggml") and fn.endswith(".a"):
+                libs.append(os.path.join(root_d, fn))
     if len(libs) < 3:
         return None
     has_cu = any("ggml-cuda" in l for l in libs)
@@ -1219,11 +1219,25 @@ def bench_ml_llamacpp():
         cmd = ["g++", "-O3", "-fopenmp", "-std=c++17", src, "-o", exe] + inc + ["-Wl,--start-group"] + libs + ["-Wl,--end-group", "-lpthread", "-lm", "-ldl"]
         if has_cu:
             cmd.insert(1, "-DGGML_USE_CUDA")
-            cmd += ["-L/usr/local/cuda/lib64", "-lcudart", "-lcublas", "-lcublasLt", "-lcuda"]
+            cmd += ["-L/usr/local/cuda/lib64", "-lcudart", "-lcublas", "-lcublasLt"]
+            if os.path.exists("/usr/lib/x86_64-linux-gnu/libnccl.so"):
+                cmd.append("-lnccl")
+            cuda_drv_lib = None
+            for cand in (
+                "/usr/local/nvidia/lib64/libcuda.so.1",
+                "/usr/lib/x86_64-linux-gnu/libcuda.so.1",
+                "/usr/local/cuda/lib64/stubs/libcuda.so",
+                "/usr/local/cuda/targets/x86_64-linux/lib/stubs/libcuda.so",
+            ):
+                if os.path.exists(cand):
+                    cuda_drv_lib = cand
+                    break
+            cmd.append(cuda_drv_lib if cuda_drv_lib else "-lcuda")
         try:
             run_cmd(cmd)
             out = run_cmd([exe])
-        except Exception:
+        except Exception as e:
+            print(f"[llama.cpp] harness build/run failed: {e}", file=sys.stderr)
             return None
         for line in out.splitlines():
             if line.startswith("LLAMA_REAL "):
@@ -1790,7 +1804,29 @@ def main():
     # requiring the caller to set it means the label matches in the common case
     # with nothing to remember; an explicit STRATA_BENCH_HOST overrides it for
     # machines that already use a stable label in the log.
+    # Mirror scripts/bench_real.sh host label derivation: on an NVIDIA GPU host
+    # without an explicit STRATA_BENCH_HOST, reuse the stable GPU host label
+    # already recorded in benchmark_log.jsonl (e.g. "Kaggle-Tesla-T4") instead
+    # of splitting the machine under its raw /proc/cpuinfo string.
     host = os.environ.get("STRATA_BENCH_HOST", "")
+    if not host and (os.path.exists("/dev/nvidiactl") or os.path.exists("/dev/nvidia0")):
+        log_path = os.path.join(ROOT, "benchmark_log.jsonl")
+        if os.path.exists(log_path):
+            try:
+                import json as _json
+                with open(log_path) as f:
+                    for line in f:
+                        if '"backend":"cuda"' in line or '"backend":"vulkan"' in line:
+                            try:
+                                d = _json.loads(line)
+                                if d.get("host"):
+                                    host = d["host"]
+                            except Exception:
+                                pass
+            except OSError:
+                pass
+        if not host:
+            host = "nvidia-gpu-host"
     if not host:
         try:
             with open("/proc/cpuinfo") as f:

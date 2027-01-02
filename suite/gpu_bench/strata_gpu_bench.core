@@ -30,13 +30,13 @@ const BENCH_WARMUP = 32
 // Suma wszystkich elementów tensora GPU policzona w f64 (po zrzucie do CPU), razy 1000.
 // Służy tylko do weryfikacji, więc jest poza pętlą pomiarową.
 fn _chk_x1e3(g: i64, n: i64) -> i64 {
-    cpu = tensor.empty_2d(n, n)
+    cpu = tensor.empty_f32_2d(n, n)
     _z = tensor_gpu.to_cpu_into(cpu, g)
     s = 0.0
     i = 0
     total = n * n
     loop i < total {
-        s = s + tensor.get(cpu, i)
+        s = s + tensor.get_f32(cpu, i)
         i += 1
     }
     v = i64(s * 1000.0)
@@ -44,23 +44,30 @@ fn _chk_x1e3(g: i64, n: i64) -> i64 {
 }
 
 // Weryfikacja GEMM na GPU: niezależna referencja liczy ten sam fragment 128x128 na CPU
-// (f32 zmagazynowane, akumulacja f64), a potem porównujemy z wynikiem z VRAM.
-// Zwraca maksymalny błąd bezwzględny * 1e6. Bez tego benchmark mógł mierzyć błyskawiczne
-// liczenie śmieci i nikt by tego nie zauważył.
+// (f32 zmagazynowane, pełny wymiar wewnętrzny k=0..n, akumulacja f64), a potem porównujemy
+// z wynikiem z VRAM. Zwraca maksymalny błąd bezwzględny * 1e6.
 fn _verify_gemm(gC: i64, tA: i64, tB: i64, n: i64, sub: i64) -> i64 {
-    cpu = tensor.empty_2d(n, n)
+    cpu = tensor.empty_f32_2d(n, n)
     _z = tensor_gpu.to_cpu_into(cpu, gC)
-    a = tensor.zeros_2d(sub, sub)
-    b = tensor.zeros_2d(sub, sub)
+    a = tensor.zeros_2d(sub, n)
+    b = tensor.zeros_2d(n, sub)
     i = 0
     loop i < sub {
-        j = 0
-        loop j < sub {
-            _z = tensor.set2(a, i, j, tensor.get2(tA, i, j))
-            _z = tensor.set2(b, i, j, tensor.get2(tB, i, j))
-            j += 1
+        k = 0
+        loop k < n {
+            _z = tensor.set2(a, i, k, tensor.get_f32(tA, i * n + k))
+            k += 1
         }
         i += 1
+    }
+    k = 0
+    loop k < n {
+        j = 0
+        loop j < sub {
+            _z = tensor.set2(b, k, j, tensor.get_f32(tB, k * n + j))
+            j += 1
+        }
+        k += 1
     }
     ref = tensor.matmul(a, b)
     err = 0.0
@@ -68,7 +75,7 @@ fn _verify_gemm(gC: i64, tA: i64, tB: i64, n: i64, sub: i64) -> i64 {
     loop i < sub {
         j = 0
         loop j < sub {
-            d = tensor.get2(cpu, i, j) - tensor.get2(ref, i, j)
+            d = tensor.get_f32(cpu, i * n + j) - tensor.get2(ref, i, j)
             if d < 0.0 { d = 0.0 - d }
             if d > err { err = d }
             j += 1
@@ -80,7 +87,7 @@ fn _verify_gemm(gC: i64, tA: i64, tB: i64, n: i64, sub: i64) -> i64 {
 
 // Weryfikacja softmaxu: każdy wiersz musi się sumować do 1. Zwraca najgorsze odchylenie * 1e6.
 fn _verify_softmax_rows(gY: i64, n: i64) -> i64 {
-    cpu = tensor.empty_2d(n, n)
+    cpu = tensor.empty_f32_2d(n, n)
     _z = tensor_gpu.to_cpu_into(cpu, gY)
     worst = 0.0
     i = 0
@@ -88,7 +95,7 @@ fn _verify_softmax_rows(gY: i64, n: i64) -> i64 {
         s = 0.0
         j = 0
         loop j < n {
-            s = s + tensor.get2(cpu, i, j)
+            s = s + tensor.get_f32(cpu, i * n + j)
             j += 1
         }
         d = s - 1.0
