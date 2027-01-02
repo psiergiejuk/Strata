@@ -235,6 +235,21 @@ fn hir_build_primary(tidx: i64) -> i64 {
         g_hir_end = tidx + 1
         v = hir_new(HIR_VAR, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, tok.start[tidx], tidx, 0)
         if v < 0 { return 0 - 1 }
+        # Indeksowanie bufora: `_b[3]` to adres bufora + 3*elem. Budujemy
+        # HIR_INDEX z buf id w `aux` i elem w `flags`, indeks jako operand `b`.
+        # Bez tego kazde `_b[i]` odmawialo cala funkcje - to byl najwiekszy
+        # pojedynczy blok odmow (2235 z 2920, glownie std/wayland.core i
+        # std/ui.core ktore indeksuja _wl_rx/_wl_path/_wl_tx/_ui_meta).
+        if g_hir_end < g_tok_cnt and tok.kind[g_hir_end] == TOK_LBRACKET {
+            bid = _hir_find_buf(tok.start[tidx], tok.length[tidx])
+            if bid >= 0 {
+                idx = hir_build_expr(g_hir_end + 1)
+                if idx >= 0 and g_hir_end < g_tok_cnt and tok.kind[g_hir_end] == TOK_RBRACKET {
+                    g_hir_end = g_hir_end + 1
+                    return hir_new(HIR_INDEX, HIR_TY_I64, HIR_NO_OPERAND, idx, bid, tidx, bufs.elem[bid])
+                }
+            }
+        }
         # Pole struktury: `s.v` w podzbiorze traktujemy jako zmienna o nazwie
         # `s.v` (offset w src[]) - backend nie ma reprezentacji struktur, ale
         # slot o takiej nazwie jest OK dla odczytu/zapisu pojedynczej wartosci.
@@ -264,6 +279,25 @@ fn hir_build_assign(tidx: i64) -> i64 {
     if tidx >= g_tok_cnt { return 0 - 1 }
     if tok.kind[tidx] != TOK_IDENT { return 0 - 1 }
     if tidx + 1 >= g_tok_cnt { return 0 - 1 }
+    # `_b[3] = v`: przypisanie do elementu bufora. Bez tej galazki kazde
+    # `_b[i] = v` odmawialo cala funkcje (2235 odmow w przykladach).
+    if tok.kind[tidx + 1] == TOK_LBRACKET {
+        bid = _hir_find_buf(tok.start[tidx], tok.length[tidx])
+        if bid >= 0 {
+            idx = hir_build_expr(tidx + 2)
+            if idx >= 0 and g_hir_end < g_tok_cnt and tok.kind[g_hir_end] == TOK_RBRACKET {
+                lhs = hir_new(HIR_INDEX, HIR_TY_I64, HIR_NO_OPERAND, idx, bid, tidx, bufs.elem[bid])
+                if lhs < 0 { return 0 - 1 }
+                if g_hir_end + 1 >= g_tok_cnt { return 0 - 1 }
+                if tok.kind[g_hir_end + 1] != TOK_ASSIGN { return 0 - 1 }
+                rhs = hir_build_expr(g_hir_end + 2)
+                if rhs < 0 { return 0 - 1 }
+                # Zapis do bufora: HIR_ASSIGN z HIR_INDEX jako lhs. 46_mir
+                # rozpoznaje to i emituje MIR_STORE.
+                return hir_new(HIR_ASSIGN, HIR_TY_I64, lhs, rhs, 0, tidx, HIR_F_MUT)
+            }
+        }
+    }
     if tok.kind[tidx + 1] != TOK_ASSIGN { return 0 - 1 }
     lhs = hir_build_primary(tidx)
     if lhs < 0 { return 0 - 1 }
@@ -301,6 +335,21 @@ fn hir_build_aug_assign(tidx: i64) -> i64 {
     op = hir_new(HIR_BINOP, hir_node.ty[lhs], lhs, rhs, ak, tidx + 1, HIR_F_PURE)
     if op < 0 { return 0 - 1 }
     return hir_new(HIR_ASSIGN, hir_node.ty[lhs], lhs, op, 0, tidx, HIR_F_MUT)
+}
+
+# Czy nazwa `ns`/`nl` to bufor (buf lub var a: [N]i64)? Zwraca indeks bufs[]
+# albo -1. Uzywane przez HIR_INDEX: `_b[3]` to adres bufora + 3*elem.
+# Szukamy BEZ scope'u (g_buf_scope jest stanem parsowania, a HIR jest
+# budowane po nim) - wystarczy nazwa, bo deklaracje sa unikalne w module.
+fn _hir_find_buf(ns: i64, nl: i64) -> i64 {
+    i = 0
+    loop i < g_buf_cnt {
+        if bufs.length[i] == nl and src[bufs.start[i]] == src[ns] and spans_eq(bufs.start[i], nl, ns, nl) == 1 {
+            return i
+        }
+        i += 1
+    }
+    return 0 - 1
 }
 
 # Wyrazenie arytmetyczne: pierwotne + opcjonalny lancuch operatorow (+, -, *, /, %).

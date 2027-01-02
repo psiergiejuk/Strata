@@ -233,6 +233,25 @@ fn mir_build_value(hir_n: i64, block: i64) -> i64 {
         return v
     }
 
+    # INDEKSOWANIE BUFORA: `_b[3]` to adres bufora + 3*elem.
+    # Bez tej galazki kazde `_b[i]` odmawialo cala funkcje (2235 odmow w
+    # przykladach - std/wayland.core i std/ui.core indeksuja _wl_rx/_wl_path/
+    # _wl_tx/_ui_meta). MIR_LOAD ma w `a` indeks, w `aux` buf id, w `flags`
+    # elem; backend obniza to do `lea rax,[rip+buf]; mov rax,[rax+idx*elem]`.
+    if k == HIR_INDEX {
+        a_v = mir_build_value(hir_node.b[hir_n], block)
+        if a_v < 0 { return MIR_NONE }
+        v = mir_new_value(MIR_NONE, ty, MIR_VK_OP, 0)
+        if v < 0 { return MIR_NONE }
+        oi = mir_new_op(MIR_LOAD, ty, v, a_v, MIR_NONE, block, hir_node.src_tok[hir_n])
+        if oi == MIR_NONE { return MIR_NONE }
+        mir_op.aux[oi] = hir_node.aux[hir_n]
+        mir_op.flags[oi] = hir_node.flags[hir_n]
+        mir_value.def_op[v] = oi
+        mir_block_add_op(block, oi)
+        return v
+    }
+
     if k == HIR_UNOP {
         a_v = mir_build_value(hir_node.a[hir_n], block)
         if a_v < 0 { return MIR_NONE }
@@ -281,6 +300,24 @@ fn mir_build_value(hir_n: i64, block: i64) -> i64 {
     # def_op[lhs_v]: zmienna jest "parametrem" w sensie SSA, a jej vreg
     # jest wspolny dla definicji i uzyc - optymalizator nie ma prawa
     # uznac jej za martwa.
+    # PRZYPISANIE DO ELEMENTU BUFORA: `_b[i] = v`. Bez tej galazki lhs
+    # (HIR_INDEX) byl budowany jako MIR_LOAD, a MIR_COPY zapisywal wynik do
+    # jego slotu - czyli do SLOTU, nie do bufora. Wynik: kod sie kompilowal,
+    # ale `_b[i]` zostawalo niezmienione (cichy blad, nie odmowa).
+    if k == HIR_ASSIGN and hir_node.a[hir_n] >= 0 and hir_node.kind[hir_node.a[hir_n]] == HIR_INDEX {
+        lhs = hir_node.a[hir_n]
+        idx_v = mir_build_value(hir_node.b[lhs], block)
+        if idx_v < 0 { return MIR_NONE }
+        rhs_v = mir_build_value(hir_node.b[hir_n], block)
+        if rhs_v < 0 { return MIR_NONE }
+        oi = mir_new_op(MIR_STORE, hir_node.ty[hir_n], MIR_NONE, idx_v, rhs_v, block, hir_node.src_tok[hir_n])
+        if oi == MIR_NONE { return MIR_NONE }
+        mir_op.aux[oi] = hir_node.aux[lhs]
+        mir_op.flags[oi] = hir_node.flags[lhs]
+        mir_block_add_op(block, oi)
+        return rhs_v
+    }
+
     if k == HIR_ASSIGN {
         # ZAPIS DO SLOTU ZMIENNEJ. `x = e` laduje wynik `e` i zapisuje go do
         # vregu zmiennej `x` - MIR_COPY trzyma cel w `dst`, zrodlo w `a`.

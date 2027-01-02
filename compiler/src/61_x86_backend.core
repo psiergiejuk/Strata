@@ -541,6 +541,62 @@ fn x86_lower_op(oi: i64) -> i64 {
         }
     }
 
+    # INDEKSOWANIE BUFORA: `_b[i]` to adres bufora + i*elem.
+    # Bez tej galazki kazde `_b[i]` odmawialo cala funkcje - to byl
+    # najwiekszy pojedynczy blok odmow (2235 z 2920).
+    # `aux` = indeks bufora (bufs[]), `flags` = rozmiar elementu (1/8).
+    if op == MIR_LOAD or op == MIR_STORE {
+        bid = lir_op.aux[oi]
+        ew = lir_op.flags[oi]
+        if ew == 0 { ew = bufs.elem[bid] }
+        if ew == 0 { return 0 - 1 }
+        sa = x86_slot(lir_op.a[oi])
+        if sa < 0 { return 0 - 1 }
+        if op == MIR_LOAD {
+            # rax = i
+            x86_load_rax_slot(sa)
+            if ew == 8 {
+                # lea rcx, [rip + buf_off]; mov rax, [rcx + rax*8]
+                emit_u8(0x48); emit_u8(0x8D); emit_u8(0x0D)
+                add_bss_reloc(bufs.ro_off[bid])
+                emit_hex("488B04C1")
+            } else {
+                emit_u8(0x48); emit_u8(0x8D); emit_u8(0x0D)
+                add_bss_reloc(bufs.ro_off[bid])
+                emit_hex("4801C1480FB601")
+            }
+            sd = x86_slot(lir_op.dst[oi])
+            if sd < 0 { return 0 - 1 }
+            x86_store_rax_slot(sd)
+            return 0
+        }
+        # STORE: `_b[i] = v` -> wartosc w lir_op.b, indeks w lir_op.a.
+        #
+        # UWAGA NA REJESTRY: `rcx` sluzy jako adres bufora (lea rcx,[rip+off]),
+        # wiec NIE MOZE trzymac wartosci. Wczesniej trzymal wartosc i adres
+        # jednoczesnie - `mov [rcx + rax*8], rcx` nadpisywalo bufor
+        # adresem zamiast wartoscia (segfault przy pierwszym uzyciu).
+        # Teraz: rax = indeks, rcx = adres bufora, rdx = wartosc.
+        sb = x86_slot(lir_op.b[oi])
+        if sb < 0 { return 0 - 1 }
+        # mov rdx, [slot wartosci]  -> 48 8B 95 <off32>
+        emit_hu32("488B95", 0 - 8 - sb * 8)
+        # rax = indeks
+        x86_load_rax_slot(sa)
+        if ew == 8 {
+            # lea rcx, [rip + buf_off]; mov [rcx + rax*8], rdx
+            emit_u8(0x48); emit_u8(0x8D); emit_u8(0x0D)
+            add_bss_reloc(bufs.ro_off[bid])
+            emit_hex("488904D1")
+        } else {
+            # lea rcx, [rip + buf_off]; add rcx, rax; mov [rcx], dl
+            emit_u8(0x48); emit_u8(0x8D); emit_u8(0x0D)
+            add_bss_reloc(bufs.ro_off[bid])
+            emit_hex("4801C18811")
+        }
+        return 0
+    }
+
     # Operatory jednoargumentowe: `-x` i `!x`. Bez tej galazi backend
     # zwracal -1, czyli odmawial CALEJ funkcji (patrz x86_lower_all) - i to
     # byl najwiekszy pojedynczy blok odmow (614 funkcji z `return -x`).
