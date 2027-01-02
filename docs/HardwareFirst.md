@@ -1190,15 +1190,20 @@ so the dead state is observable from outside instead of only the correct one.
   | `print` | parser-level builtin (`41_stmt_parts.core`), not in HIR — refused cleanly to legacy |
   | `core1 fn` | inline assembly has no HIR representation — refused cleanly to legacy |
   | `a[i] = v` / `a[i]` na `buf` | obniżane (`HIR_INDEX`, `_b[i]` = adres + i*elem) |
-  | `a[i]` na parametrze-slicy | `HIR_INDEX` nie obniża wskaźnika z parametru — odmawiane do legacy |
+  | `a[i]` na parametrze-slicy | obniżane (`HIR_SLICE_INDEX` + `MIR_SLICE_LOAD`, krok 28) |
+  | `a[i] = v` na wycinku | obniżane (`MIR_SLICE_ADDR` + `MIR_SLICE_STORE`, krok 28) |
+  | `s[a..b]` na wycinku | obniżane (`HIR_SLICE_SUB`, krok 28) |
+  | `s = "literal"`, `s[i]`, `s.len` | obniżane (`HIR_STR_ADDR` = adres w `.rodata`, krok 28) |
+  | `const T = [..]` i `T[i]`, `T.len` | obniżane (krok 28) |
   | parametr-slica | obslugiwany (dwa sloty: ptr, len; `s.len` czyta slot+1) |
+  | `match`, `expr?`, `s.f += v` | poza podzbiorem — odmawiane do legacy |
   | (any construct outside the vertical slice) | marked incomplete in HIR builder and refused cleanly to legacy |
 
 - Differential execution: **50/50 cases pass** (`scripts/ir_diff_exec.sh`, 0 FAIL, 0 GAP).
 - Self-tests: **224/224 pass**.
 - Bootstrap: fixed point reached after 2 stages.
-- Example corpus under `--ir-emit` (42 examples, `fns_total=9383`): `emitted=6948`,
-  `hir_refused=575`, `lir_refused=139`, `gap=575`.
+- Example corpus under `--ir-emit` (42 examples, `fns_total=9383`): `emitted=7459`,
+  `hir_refused=46`, `lir_refused=157`, `gap=46`.
 
 **Kroki 23-27 zamknęly trzy klasy cichego bledu, ktore zadna odmowa nie lapala.**
 Wszystkie trzy emitowaly kod, ktory sie kompilowal, startowal i liczyl zle:
@@ -1222,6 +1227,22 @@ Wszystkie trzy emitowaly kod, ktory sie kompilowal, startowal i liczyl zle:
    oba sloty, `x86_param_count`/`x86_param_index` licza slice jako dwa sloty,
    a `s.len` czyta slot o jeden dalej. Odzyskalo to 264 funkcje
    (`emitted` 6684 -> 6948, `hir_refused` 853 -> 575).
+
+**Krok 28 zamknal szosty blad — mapę nazw zmiennych nie była resetowana
+między funkcjami.** `mir_var_name` (nazwa -> wartosc MIR) jest globalna, a
+`g_mir_var_cnt` zerowano wylacznie w testach jednostkowych. Parametr `n` w
+funkcji B rozwiazywal sie do wartosci z funkcji A o tej samej nazwie, wiec
+prolog B NIE ladowal go ze stosu — slot zostawal niezainicjalizowany i funkcja
+czytala 0. Zmienne lokalne przezywaly ten blad przypadkiem (zapis przed odczytem
+w tej samej funkcji nadpisuje wspolny slot), dlatego ukrywal sie tak dlugo.
+Parametry nie mialy takiej obrony: `fill(s: []u8, n: i64)` po funkcji z
+parametrem `n` pisalo do `s[i]` dla `i < 0`, czyli wcale.
+
+Krok 28 dodal tez: `HIR_SLICE_INDEX`/`HIR_SLICE_SUB`/`HIR_STR_ADDR`, obsluge
+`for` wewnatrz `if`/`else` (`hir_build_if` znal `loop`, ale nie `for` — kazdy
+taki wzor odmawial CALA funkcje, a w ciele petli ladowal jako pominiety
+instrukcja, czyli gubil swoj skutek), indeksowanie stalej tablicy bajtow oraz
+reset mapy nazw per funkcja. Efekt: `emitted` 6948 -> 7459, `gap` 575 -> 46.
 
 Dodatkowo: `buf name[N]` to bufor BAJTOWY (`name[i]` to bajt, nie i64), a
 `g_sched_order[4096]`/`g_sched_emitted[4096]` byly buforami bajtowymi uzywanymi

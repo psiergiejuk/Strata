@@ -46,6 +46,22 @@ var MIR_COPY: i64 = 39
 # opcode'y, bo backend obniza je niezaleznie i kazdy ma wlasny slot
 # docelowy. MIR_SLICE_LEN=31 byl zadeklarowany, ale nigdy budowany.
 var MIR_SLICE: i64 = 40
+# Indeksowanie WYCINKA `s[i]`: `a` = wartosc wskaznika wycinka, `b` = indeks,
+# `flags` = rozmiar elementu. Osobne opcode'y od MIR_LOAD/STORE, bo tam baza
+# jest adresem bufora (`aux`), a tutaj wartoscia - backend nie moze ich
+# rozroznic po samym `aux`.
+var MIR_SLICE_LOAD: i64 = 41
+var MIR_SLICE_STORE: i64 = 42
+# Adres elementu wycinka `&s[i]` = ptr + i*elem. Potrzebny, bo zapis
+# `s[i] = v` ma TRZY wartosci (baza, indeks, wartosc), a operacja MIR ma
+# tylko `a` i `b` - trzecia wlozona w `dst` bylaby NIEWIDOCZNA dla
+# mir_use_build(), wiec DCE uznaloby ja za martwa i skasowalo jej
+# przypisanie. Rozbicie na ADDR + STORE trzyma kazda uzyta wartosc w `a`/`b`.
+var MIR_SLICE_ADDR: i64 = 43
+# Adres literalu stringowego w .rodata: `aux` = offset w rodata[].
+# Backend emituje `lea rax, [rip+off]` (relokacja ro), NIE `mov rax, imm` -
+# stala MIR_VK_CONST z offsetem zrodla bylaby wskaznikiem na strone 0.
+var MIR_STR_ADDR: i64 = 44
 
 # --- Rodzaje wartosci MIR (spec 5, mir_value.kind) ---
 var MIR_VK_OP: i64 = 0
@@ -191,6 +207,76 @@ fn mir_cmp_opcode(aux: i64, ty: i64) -> i64 {
     return MIR_NONE
 }
 
+# Obniza nowe wezly wycinka (`HIR_SLICE_INDEX`, `HIR_SLICE_SUB`,
+# `HIR_STR_ADDR`) do MIR. Zwraca MIR_NONE, gdy wezel nie jest zadnym z nich.
+fn _mir_build_slice_node(hir_n: i64, block: i64, ty: i64) -> i64 {
+    k = hir_node.kind[hir_n]
+    if k == HIR_SLICE_INDEX {
+    base_v = mir_build_value(hir_node.a[hir_n], block)
+    if base_v < 0 { return MIR_NONE }
+    idx_v = mir_build_value(hir_node.b[hir_n], block)
+    if idx_v < 0 { return MIR_NONE }
+    v = mir_new_value(MIR_NONE, ty, MIR_VK_OP, 0)
+    if v < 0 { return MIR_NONE }
+    oi = mir_new_op(MIR_SLICE_LOAD, ty, v, base_v, idx_v, block, hir_node.src_tok[hir_n])
+    if oi == MIR_NONE { return MIR_NONE }
+    mir_op.flags[oi] = hir_node.flags[hir_n]
+    mir_value.def_op[v] = oi
+    mir_block_add_op(block, oi)
+    return v
+    }
+
+    # ADRES LITERALU stringowego. Wartosc to para (ptr, len) jak HIR_SLICE:
+    # wskaznik z MIR_STR_ADDR, dlugosc jako stala zarejestrowana w
+    # mir_slice_len - dzieki temu `prefix.len` i `prefix[i]` sa juz obsluzone
+    # przez istniejace sciezki.
+    if k == HIR_STR_ADDR {
+    v = mir_new_value(MIR_NONE, ty, MIR_VK_OP, 0)
+    if v < 0 { return MIR_NONE }
+    oi = mir_new_op(MIR_STR_ADDR, ty, v, MIR_NONE, MIR_NONE, block, hir_node.src_tok[hir_n])
+    if oi == MIR_NONE { return MIR_NONE }
+    mir_op.aux[oi] = hir_node.aux[hir_n]
+    mir_value.def_op[v] = oi
+    mir_block_add_op(block, oi)
+    lv = mir_new_value(MIR_NONE, HIR_TY_I64, MIR_VK_CONST, hir_node.c[hir_n])
+    if lv < 0 { return MIR_NONE }
+    mir_slice_len.v[v] = lv
+    return v
+    }
+
+    # POD-WYCINEK `s[a..b]` gdzie `s` to juz wycinek. Wartoscia jest para
+    # (ptr, len) dokladnie jak w HIR_SLICE: wskaznik to MIR_SLICE_ADDR bazy
+    # przesuniete o `a` elementow, dlugosc to osobna wartosc MIR_SLICE_LEN
+    # zarejestrowana w mir_slice_len - dzieki temu `t.len` i `t[i]` dzialaja
+    # tak samo jak dla wycinka z bufora.
+    if k == HIR_SLICE_SUB {
+    base_v = mir_build_value(hir_node.a[hir_n], block)
+    if base_v < 0 { return MIR_NONE }
+    a_v = mir_build_value(hir_node.b[hir_n], block)
+    if a_v < 0 { return MIR_NONE }
+    c_v = mir_build_value(hir_node.c[hir_n], block)
+    if c_v < 0 { return MIR_NONE }
+    v = mir_new_value(MIR_NONE, ty, MIR_VK_OP, 0)
+    if v < 0 { return MIR_NONE }
+    oi = mir_new_op(MIR_SLICE_ADDR, ty, v, base_v, a_v, block, hir_node.src_tok[hir_n])
+    if oi == MIR_NONE { return MIR_NONE }
+    mir_op.flags[oi] = hir_node.flags[hir_n]
+    mir_value.def_op[v] = oi
+    mir_block_add_op(block, oi)
+    lv = mir_new_value(MIR_NONE, HIR_TY_I64, MIR_VK_OP, 0)
+    if lv < 0 { return MIR_NONE }
+    oi2 = mir_new_op(MIR_SLICE_LEN, HIR_TY_I64, lv, a_v, c_v, block, hir_node.src_tok[hir_n])
+    if oi2 == MIR_NONE { return MIR_NONE }
+    mir_op.flags[oi2] = hir_node.flags[hir_n]
+    mir_value.def_op[lv] = oi2
+    mir_block_add_op(block, oi2)
+    mir_slice_len.v[v] = lv
+    return v
+    }
+
+    return MIR_NONE
+    }
+
 fn mir_build_value(hir_n: i64, block: i64) -> i64 {
     if hir_n < 0 or hir_n >= g_hir_cnt { return MIR_NONE }
     k = hir_node.kind[hir_n]
@@ -257,6 +343,11 @@ fn mir_build_value(hir_n: i64, block: i64) -> i64 {
         mir_block_add_op(block, oi)
         return v
     }
+
+    # Indeksowanie wycinka, pod-wycinek i adres literalu stringowego -
+    # wydzielone, zeby `mir_build_value` nie przekraczalo limitu G5 (340 linii).
+    sv2 = _mir_build_slice_node(hir_n, block, ty)
+    if sv2 != MIR_NONE { return sv2 }
 
     # WYCINEK `buf[a..b]`. Wartosc to para (ptr, len): ptr trafia do vregu
     # tej wartosci (MIR_SLICE), len do osobnej wartosci zarejestrowanej w
@@ -367,6 +458,33 @@ fn mir_build_value(hir_n: i64, block: i64) -> i64 {
         return rhs_v
     }
 
+    # PRZYPISANIE DO ELEMENTU WYCINKA: `s[i] = v`. To samo co bufor, ale baza
+    # jest wartoscia wskaznika wycinka (`a` wezla HIR_SLICE_INDEX), a nie
+    # adresem bufora. Bez tej galazki lhs bylby zbudowany jako MIR_SLICE_LOAD,
+    # a MIR_COPY zapisalby wynik do SLOTU wyniku - czyli do niczego.
+    if k == HIR_ASSIGN and hir_node.a[hir_n] >= 0 and hir_node.kind[hir_node.a[hir_n]] == HIR_SLICE_INDEX {
+        lhs = hir_node.a[hir_n]
+        base_v = mir_build_value(hir_node.a[lhs], block)
+        if base_v < 0 { return MIR_NONE }
+        idx_v = mir_build_value(hir_node.b[lhs], block)
+        if idx_v < 0 { return MIR_NONE }
+        rhs_v = mir_build_value(hir_node.b[hir_n], block)
+        if rhs_v < 0 { return MIR_NONE }
+        # Najpierw adres `&s[i]`, potem zapis pod ten adres.
+        av = mir_new_value(MIR_NONE, HIR_TY_PTR, MIR_VK_OP, 0)
+        if av < 0 { return MIR_NONE }
+        oi = mir_new_op(MIR_SLICE_ADDR, HIR_TY_PTR, av, base_v, idx_v, block, hir_node.src_tok[hir_n])
+        if oi == MIR_NONE { return MIR_NONE }
+        mir_op.flags[oi] = hir_node.flags[lhs]
+        mir_value.def_op[av] = oi
+        mir_block_add_op(block, oi)
+        oi2 = mir_new_op(MIR_SLICE_STORE, hir_node.ty[hir_n], MIR_NONE, av, rhs_v, block, hir_node.src_tok[hir_n])
+        if oi2 == MIR_NONE { return MIR_NONE }
+        mir_op.flags[oi2] = hir_node.flags[lhs]
+        mir_block_add_op(block, oi2)
+        return rhs_v
+    }
+
     if k == HIR_ASSIGN {
         # ZAPIS DO SLOTU ZMIENNEJ. `x = e` laduje wynik `e` i zapisuje go do
         # vregu zmiennej `x` - MIR_COPY trzyma cel w `dst`, zrodlo w `a`.
@@ -471,6 +589,7 @@ fn _mir_is_child(idx: i64, hir_from: i64, hir_to: i64) -> i64 {
         if j != idx {
             if hir_node.a[j] == idx { return 1 }
             if hir_node.b[j] == idx { return 1 }
+            if hir_node.c[j] == idx { return 1 }
             jk = hir_node.kind[j]
             if jk == HIR_IF or jk == HIR_LOOP or jk == HIR_CALL {
                 c = hir_node.b[j]
@@ -882,6 +1001,13 @@ fn mir_build_program_fid(fid: i64) -> i64 {
 
     blk_start = g_mir_blk_cnt
     val_start = g_mir_val_cnt
+    # Mapa nazwa->wartosc MIR jest LOKALNA dla funkcji. Bez resetu parametr
+    # `n` w funkcji B rozwiazywal sie do wartosci z funkcji A (ta sama nazwa),
+    # wiec prolog B NIE ladowal go ze stosu - slot zostawal niezainicjalizowany
+    # i funkcja czytala 0. Zmienne lokalne przezywaly ten blad przypadkiem
+    # (zapis przed odczytem w tej samej funkcji nadpisuje wspolny slot),
+    # dlatego ukrywal sie tak dlugo. Parametry nie mialy takiej obrony.
+    g_mir_var_cnt = 0
     entry = mir_build_fn_body(hir_from, hir_to, 0)
     if entry < 0 { return 0 - 1 }
 

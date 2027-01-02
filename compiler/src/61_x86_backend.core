@@ -893,6 +893,64 @@ fn _x86_name_len(name_off: i64) -> i64 {
 }
 
 # Zwraca 0 gdy operacja zostala obnizona, -1 gdy jest poza podzbiorem.
+# INDEKSOWANIE WYCINKA `s[i]` (odczyt) i `&s[i]` (adres).
+#
+# Baza jest WARTOSCIA wskaznika (parametr-slica albo zmienna-wycinek), a nie
+# adresem bufora - dlatego to sa osobne opcode'y od MIR_LOAD/MIR_STORE.
+# `flags` = rozmiar elementu (1 bajt, 8 slowo).
+#
+# Kolejnosc rejestrów: rax = baza, rcx = indeks (tak samo jak w MIR_SLICE),
+# wynik trafia do slotu docelowego.
+fn x86_lower_slice_index(oi: i64) -> i64 {
+    op = lir_op.op[oi]
+    ew = lir_op.flags[oi]
+    if ew == 0 { ew = 1 }
+    sa = x86_slot(lir_op.a[oi])
+    if sa < 0 { return 0 - 1 }
+    sb = x86_slot(lir_op.b[oi])
+    if sb < 0 { return 0 - 1 }
+    x86_load_rax_slot(sa)                 # rax = ptr
+    emit_hu32("488B95", 0 - 8 - sb * 8)   # rdx = indeks
+    emit_hex("4889D1")                    # mov rcx, rdx
+    if ew == 1 {
+        emit_hex("4801C8")                # add rax, rcx
+        if op == MIR_SLICE_LOAD { emit_hex("480FB600") }   # movzx rax, byte [rax]
+    } else if ew == 8 {
+        if op == MIR_SLICE_LOAD {
+            emit_hex("488B04C8")          # mov rax, [rax + rcx*8]
+        } else {
+            emit_hex("488D04C8")          # lea rax, [rax + rcx*8]
+        }
+    } else {
+        return 0 - 1
+    }
+    sd = x86_slot(lir_op.dst[oi])
+    if sd < 0 { return 0 - 1 }
+    x86_store_rax_slot(sd)
+    return 0
+}
+
+# ZAPIS DO ELEMENTU WYCINKA `s[i] = v`. `a` = adres (z MIR_SLICE_ADDR),
+# `b` = wartosc. rax = adres, rdx = wartosc - tak samo jak w MIR_STORE.
+fn x86_lower_slice_store(oi: i64) -> i64 {
+    ew = lir_op.flags[oi]
+    if ew == 0 { ew = 1 }
+    sa = x86_slot(lir_op.a[oi])
+    if sa < 0 { return 0 - 1 }
+    sb = x86_slot(lir_op.b[oi])
+    if sb < 0 { return 0 - 1 }
+    emit_hu32("488B95", 0 - 8 - sb * 8)   # rdx = wartosc
+    x86_load_rax_slot(sa)                 # rax = adres
+    if ew == 1 {
+        emit_hex("8810")                  # mov [rax], dl
+    } else if ew == 8 {
+        emit_hex("48890410")              # mov [rax], rdx
+    } else {
+        return 0 - 1
+    }
+    return 0
+}
+
 fn x86_lower_op(oi: i64) -> i64 {
     if oi < 0 or oi >= g_lir_op_cnt { return 0 - 1 }
     op = lir_op.op[oi]
@@ -1021,6 +1079,24 @@ fn x86_lower_op(oi: i64) -> i64 {
         if sd < 0 { return 0 - 1 }
         x86_store_rax_slot(sd)
         return 0
+    }
+
+    # ADRES LITERALU stringowego: `lea rax, [rip + rodata_off]` z relokacja
+    # ro. Stala MIR_VK_CONST z offsetem zrodla bylaby wskaznikiem na strone 0.
+    if op == MIR_STR_ADDR {
+        emit_hex("488D05")
+        add_ro_reloc(lir_op.aux[oi])
+        sd = x86_slot(lir_op.dst[oi])
+        if sd < 0 { return 0 - 1 }
+        x86_store_rax_slot(sd)
+        return 0
+    }
+
+    if op == MIR_SLICE_LOAD or op == MIR_SLICE_ADDR {
+        return x86_lower_slice_index(oi)
+    }
+    if op == MIR_SLICE_STORE {
+        return x86_lower_slice_store(oi)
     }
 
     if op == MIR_LOAD or op == MIR_STORE {

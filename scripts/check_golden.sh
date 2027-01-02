@@ -197,7 +197,14 @@ function file_limit(p) {
     # wayland 1493, image 1477) — v0.9.29.
     # 1600 (było 1550): budowniczy MIR dostał powiązanie HIR z funkcjami
     # (fns.hir_first/hir_last) i testy wielofunkcyjne. Plik ma 1559 linii.
-    if (p == "compiler/src/46_mir.core") return 1690
+    # 1900 (było 1690/1600/1550): `46_mir.core` dostał w Fazie 6, kroku 28
+    # obniżenie nowych wezlow HIR do MIR (`MIR_SLICE_LOAD/STORE/ADDR`,
+    # `MIR_STR_ADDR`), zapis do elementu wycinka rozbity na ADDR + STORE (trzy
+    # wartosci, a operacja MIR ma tylko `a` i `b`) oraz RESET mapy
+    # nazwa->wartosc per funkcja (`g_mir_var_cnt`). Bez resetu parametr `n`
+    # w funkcji B rozwiazywal sie do wartosci z funkcji A, wiec prolog B nie
+    # ladowal go ze stosu i funkcja czytala 0 - cichy blad. Plik ma 1793 linie.
+    if (p == "compiler/src/46_mir.core") return 1900
     # 2000 (było 1550): `std/spirv.core` dostał strukturalny weryfikator modułu
     # (validate_module + tabela słów-ID + 8 kodów błędów). To jest ~160 linii
     # kodu, którego nie da się przetestować na maszynie bez Vulkan ICD, więc
@@ -276,7 +283,13 @@ function file_limit(p) {
     # budowniczy `.` szuka po nazwie zrodla). Dodatkowo dwa testy jednostkowe
     # potwierdzajace, ze `..` buduje HIR_SLICE, a bez `..` zostaje HIR_INDEX -
     # bez nich latwo zle obnizyc kazde `_b[i]` do wycinka.
-    if (p == "compiler/src/45_hir.core") return 2110
+    # 2500 (było 2110/2050/1900/...): `45_hir.core` dostał w Fazie 6, kroku 28
+    # indeksowanie wycinka (`HIR_SLICE_INDEX`), pod-wycinek `s[a..b]`
+    # (`HIR_SLICE_SUB` + trzeci operand `hir_node.c`), adres literalu stringowego
+    # w .rodata (`HIR_STR_ADDR` + `hir_str_rodata`), indeksowanie stalej tablicy
+    # bajtow (`const T = [..]`), rejestracje parametrow-slic (`hir_slice_param`)
+    # oraz obsluge `for` wewnatrz `if`/`else` (`hir_build_if`). Plik ma 2410 linii.
+    if (p == "compiler/src/45_hir.core") return 2500
     # 2100 (było 1900, wcześniej 1800/1550): `61_x86_backend.core` dostał obniżanie
     # wbudowanych funkcji kompilatora (`x86_intrinsic_id`,
     # `x86_lower_intrinsic`, `x86_load_arg_rax/rcx/r8`) oraz - w Fazie 6 -
@@ -322,7 +335,13 @@ function file_limit(p) {
     # `_x86_is_len_suffix`, oraz fat-aware `x86_param_count`/`x86_param_index`.
     # Wywolujacy pushuje dwa sloty (ptr, len), wywolywany liczy slice jako dwa
     # parametry i czyta `s.len` z slotu o jeden dalej. Plik ma 2870 linii.
-    if (p == "compiler/src/61_x86_backend.core") return 2900
+    # 3000 (było 2900/2810/2750): `61_x86_backend.core` dostał w Fazie 6, kroku
+    # 28 obniżenie indeksowania wycinka (`x86_lower_slice_index`,
+    # `x86_lower_slice_store`) oraz adresu literalu stringowego (`MIR_STR_ADDR`
+    # -> `lea rax, [rip+off]` z relokacja ro). Obie sciezki sa wlasnymi
+    # funkcjami, zeby nie rozdmuchac `x86_lower_op` (limit 340 linii). Plik ma
+    # 2946 linii.
+    if (p == "compiler/src/61_x86_backend.core") return 3000
     # 1600 (było 1550, czyli limit domyślny): `57_ir_pipeline.core` dostał
     # rozpoznanie parametru-slicy (`_irp_slice_param_count`) i odmowę dla funkcji
     # z nim przy wiecej niz jednym parametrze. Sciezka IR nie obsluguje tlustych

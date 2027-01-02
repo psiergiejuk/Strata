@@ -29,6 +29,30 @@ var HIR_BLOCK: i64 = 14
 # `flags` = rozmiar elementu. Wartosc to para (ptr, len): ptr trafia do
 # vregu tej wartosci, len do wartosci zarejestrowanej w mir_slice_len.
 var HIR_SLICE: i64 = 15
+# Indeksowanie WYCINKA: `s[i]` gdzie `s` to zmienna-wycinek albo parametr
+# `s: []u8`. `a` = wezel wartosci wskaznika (HIR_VAR dla `s`), `b` = indeks,
+# `flags` = rozmiar elementu. Bez tego wezla kazdy taki wzor odmawial cala
+# funkcje: reason=9 przy `[` na poziomie funkcji, a w ciele petli ladowal
+# jako SKIPBAIL (_hir_scan_body), czyli g_hir_skipped > 0 i reason=10 -
+# instrukcja byla POMIJANA, wiec jej skutek znikal, a funkcja wracala do
+# kopii legacy. To jest najwiekszy blok odmow HIR w przykladach.
+var HIR_SLICE_INDEX: i64 = 16
+# Pod-wycinek `s[a..b]` gdzie `s` to juz wycinek (parametr `[]u8` albo
+# zmienna-wycinek). `a` = wezel wskaznika bazy, `b` = poczatek, `c` = koniec,
+# `flags` = rozmiar elementu. Bez tego `return p[(lo + 1)..hi]` odmawialo cala
+# funkcje - reason=9 przy `..`.
+var HIR_SLICE_SUB: i64 = 17
+# Adres LITERALU stringowego w .rodata. `aux` = offset w rodata[], `c` =
+# dlugosc tresci (bez cudzyslowow), `flags` = 1 (bajt). Wartoscia jest para
+# (ptr, len) dokladnie jak HIR_SLICE, dzieki czemu `s.len`, `s[i]` i
+# przekazanie `s` do funkcji dzialaja tak samo jak dla wycinka z bufora.
+#
+# DLACZEGO NIE HIR_CONST: dotad literal byl HIR_CONST z aux = OFFSETEM W
+# ZRODLE. Backend materializowal go jako `mov rax, <offset w src>` - czyli
+# wskaznik na strone 0. Program ktory tylko PRZEKAZYWAL literal dalej
+# dzialal przypadkowo (wywolywany dostawal go od legacy), ale funkcja IR,
+# ktora sama go INDEKSOWALA, padala SIGSEGV-em.
+var HIR_STR_ADDR: i64 = 18
 
 # --- Typy (spec 3): 0 void, 1 i64, 2 f64, 3 bool, 4 slice, 5 ptr ---
 var HIR_TY_VOID: i64 = 0
@@ -168,9 +192,108 @@ fn hir_new(kind: i64, ty: i64, a: i64, b: i64, aux: i64, src_tok: i64, flags: i6
     hir_node.aux[n] = aux
     hir_node.src_tok[n] = src_tok
     hir_node.flags[n] = flags
+    hir_node.c[n] = HIR_NO_OPERAND
     hir_node.next[n] = HIR_NO_OPERAND
     g_hir_cnt = n + 1
     return n
+}
+
+table hir_str_var[4096] {
+    off: i64
+    len: i64
+    node: i64
+    slen: i64
+}
+var g_hir_str_var_cnt: i64
+
+# Rejestruje zmienna `tidx` jako trzymajaca literal stringowy o wezle `node`.
+fn hir_str_var_record(tidx: i64, node: i64, slen: i64) {
+    if tidx >= g_tok_cnt or node < 0 { return }
+    no = tok.start[tidx]
+    nl = tok.length[tidx]
+    if nl <= 0 { return }
+    i = 0
+    loop i < g_hir_str_var_cnt {
+        if hir_str_var.len[i] == nl and spans_eq(hir_str_var.off[i], nl, no, nl) == 1 {
+            hir_str_var.node[i] = node
+            hir_str_var.slen[i] = slen
+            return
+        }
+        i += 1
+    }
+    if g_hir_str_var_cnt < 4096 {
+        hir_str_var.off[g_hir_str_var_cnt] = no
+        hir_str_var.len[g_hir_str_var_cnt] = nl
+        hir_str_var.node[g_hir_str_var_cnt] = node
+        hir_str_var.slen[g_hir_str_var_cnt] = slen
+        g_hir_str_var_cnt = g_hir_str_var_cnt + 1
+    }
+}
+
+# Indeks wezla literalu trzymanego przez nazwe `no`/`nl`, albo -1.
+fn hir_str_var_find(no: i64, nl: i64) -> i64 {
+    if nl <= 0 { return 0 - 1 }
+    i = 0
+    loop i < g_hir_str_var_cnt {
+        if hir_str_var.len[i] == nl and spans_eq(hir_str_var.off[i], nl, no, nl) == 1 {
+            return i
+        }
+        i += 1
+    }
+    return 0 - 1
+}
+
+# Kopiuje literal stringowy do .rodata (z rozwinieciem \n, \t, \r) i zwraca
+# jego offset. Kopiowanie jest celowo proste: duplikat bajtow jest tani, a
+# unikanie go wymagaloby rejestru "offset zrodla -> offset rodata", ktorego
+# nie ma (emit_str_assign kopiuje w miejscu, w trakcie parsowania).
+fn hir_str_rodata(tidx: i64) -> i64 {
+    ss = tok.start[tidx]
+    sl = tok.length[tidx]
+    lim_need("rodata", g_ro_len + sl + 1, 1048576)
+    off = g_ro_len
+    p = off
+    i = 0
+    loop i < sl {
+        ch = src[ss + i]
+        esc = 0
+        if ch == 92 and i + 1 < sl { esc = 1 }
+        if esc == 1 {
+            nxt = src[ss + i + 1]
+            if nxt == 110 {
+                rodata[p] = 10
+            } else if nxt == 116 {
+                rodata[p] = 9
+            } else if nxt == 114 {
+                rodata[p] = 13
+            } else {
+                rodata[p] = nxt
+            }
+            p = p + 1
+            i = i + 2
+        } else {
+            rodata[p] = ch
+            p = p + 1
+            i = i + 1
+        }
+    }
+    rodata[p] = 0
+    g_ro_len = p + 1
+    return off
+}
+
+# Indeks w `const_arrs[]` dla tablicy `const NAZWA = [b0, b1, ...]`, albo -1.
+# To sa niezmienne tablice bajtow w .rodata - indeksowanie ich wymaga adresu
+# z relokacja ro, nie bufora w .bss (std/gfx.core:font_row indeksuje _F8_BITS).
+fn _hir_find_carr(ns: i64, nl: i64) -> i64 {
+    i = 0
+    loop i < g_carr_cnt {
+        if const_arrs.length[i] == nl and src[const_arrs.start[i]] == src[ns] and spans_eq(const_arrs.start[i], nl, ns, nl) == 1 {
+            return i
+        }
+        i += 1
+    }
+    return 0 - 1
 }
 
 # Buduje HIR dla wyrazenia zaczynajacego sie na tokenie `tidx`.
@@ -191,8 +314,6 @@ fn hir_build_primary(tidx: i64) -> i64 {
         return hir_new(HIR_CONST, HIR_TY_F64, HIR_NO_OPERAND, HIR_NO_OPERAND, tok.ival[tidx], tidx, HIR_F_PURE)
     }
     if k == TOK_STR {
-        # String literal to slice (ptr + len) w tym jezyku; w podzbiorze vertical-slice
-        # traktujemy go jako slice - pelna obsluga stringow to pozniejsza faza.
         g_hir_end = tidx + 1
         # `"abc".len` to dlugosc stringa: budujemy stala z tok.length[tidx].
         # Uwaga: string literal nie moze byc sam w wyrazeniu (E8025 w legacy),
@@ -203,7 +324,12 @@ fn hir_build_primary(tidx: i64) -> i64 {
             g_hir_end = g_hir_end + 2
             return hir_new(HIR_CONST, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, tok.length[tidx], tidx, HIR_F_PURE)
         }
-        return hir_new(HIR_CONST, HIR_TY_SLICE, HIR_NO_OPERAND, HIR_NO_OPERAND, tok.start[tidx], tidx, HIR_F_PURE)
+        # Literal trafia do .rodata i staje sie adresem. `continue` w `loop`
+        # w tym jezyku nie pomija inkrementu, wiec skok jest jawny.
+        ro = hir_str_rodata(tidx)
+        lit = hir_new(HIR_STR_ADDR, HIR_TY_SLICE, HIR_NO_OPERAND, HIR_NO_OPERAND, ro, tidx, 1)
+        if lit >= 0 { hir_node.c[lit] = tok.length[tidx] }
+        return lit
     }
     # Nawiasy: `( wyrazenie )`. Bez tej galazi kazde wyrazenie w nawiasach
     # bylo odrzucane, a wiec `for i in 0..(n * n)` nie dalo sie zbudowac wcale.
@@ -271,6 +397,21 @@ fn hir_build_primary(tidx: i64) -> i64 {
                 }
             }
         }
+        # Indeksowanie stalej tablicy bajtow: `const T = [..]` potem `T[i]`.
+        # Baza to HIR_STR_ADDR (adres w .rodata z relokacja ro), wynik to
+        # bajt spod `[ptr + i]`.
+        if g_hir_end < g_tok_cnt and tok.kind[g_hir_end] == TOK_LBRACKET {
+            caid = _hir_find_carr(tok.start[tidx], tok.length[tidx])
+            if caid >= 0 {
+                cidx = hir_build_expr(g_hir_end + 1)
+                if cidx >= 0 and g_hir_end < g_tok_cnt and tok.kind[g_hir_end] == TOK_RBRACKET {
+                    g_hir_end = g_hir_end + 1
+                    cbase = hir_new(HIR_STR_ADDR, HIR_TY_SLICE, HIR_NO_OPERAND, HIR_NO_OPERAND, const_arrs.ro_off[caid], tidx, 1)
+                    if cbase >= 0 { hir_node.c[cbase] = const_arrs.size[caid] }
+                    return hir_new(HIR_SLICE_INDEX, HIR_TY_I64, cbase, cidx, 0, tidx, 1)
+                }
+            }
+        }
         # Indeksowanie bufora: `_b[3]` to adres bufora + 3*elem. Budujemy
         # HIR_INDEX z buf id w `aux` i elem w `flags`, indeks jako operand `b`.
         # Bez tego kazde `_b[i]` odmawialo cala funkcje - to byl najwiekszy
@@ -299,6 +440,35 @@ fn hir_build_primary(tidx: i64) -> i64 {
                 }
             }
         }
+        # Indeksowanie WYCINKA: `s[i]`, gdzie `s` jest zmienna-wycinkiem
+        # (`s = buf[a..b]`) albo parametrem `s: []u8`. Wartoscia bazowa jest
+        # ten sam wezel HIR_VAR, ktory juz zbudowlismy (`v`) - w MIR staje sie
+        # wartoscia parametru (parametr-slica) albo wartoscia zmiennej
+        # (przypisanie wycinka). MIR_SLICE_LOAD czyta `[ptr + i*elem]`.
+        if g_hir_end < g_tok_cnt and tok.kind[g_hir_end] == TOK_LBRACKET {
+            sel = _hir_slice_elem(tok.start[tidx], tok.length[tidx])
+            if sel > 0 {
+                sidx = hir_build_expr(g_hir_end + 1)
+                if sidx >= 0 {
+                    # `s[a..b]` - pod-wycinek istniejacego wycinka.
+                    if g_hir_end < g_tok_cnt and tok.kind[g_hir_end] == TOK_RANGE {
+                        send = hir_build_expr(g_hir_end + 1)
+                        if send >= 0 and g_hir_end < g_tok_cnt and tok.kind[g_hir_end] == TOK_RBRACKET {
+                            g_hir_end = g_hir_end + 1
+                            # `hir_new` nie ma parametru `c` - ustawiamy go
+                            # po utworzeniu wezla.
+                            sub = hir_new(HIR_SLICE_SUB, HIR_TY_SLICE, v, sidx, 0, tidx, sel)
+                            if sub >= 0 { hir_node.c[sub] = send }
+                            return sub
+                        }
+                    }
+                    if g_hir_end < g_tok_cnt and tok.kind[g_hir_end] == TOK_RBRACKET {
+                        g_hir_end = g_hir_end + 1
+                        return hir_new(HIR_SLICE_INDEX, HIR_TY_I64, v, sidx, 0, tidx, sel)
+                    }
+                }
+            }
+        }
         # Pole struktury: `s.v` w podzbiorze traktujemy jako zmienna o nazwie
         # `s.v` (offset w src[]) - backend nie ma reprezentacji struktur, ale
         # slot o takiej nazwie jest OK dla odczytu/zapisu pojedynczej wartosci.
@@ -310,6 +480,12 @@ fn hir_build_primary(tidx: i64) -> i64 {
             # w mir_slice_len dla wezla wycinka. Bez tej galazki `s.len`
             # stawalo sie zwykla zmienna "s.len", ktora nikt nie zapisuje.
             if _hir_tok_is_kw(g_hir_end + 1, "len") == 1 {
+                # `T.len` dla stalej tablicy bajtow (`const T = [..]`) - stala.
+                caid2 = _hir_find_carr(tok.start[tidx], tok.length[tidx])
+                if caid2 >= 0 {
+                    g_hir_end = g_hir_end + 2
+                    return hir_new(HIR_CONST, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, const_arrs.size[caid2], tidx, HIR_F_PURE)
+                }
                 sn = hir_slice_var_find(tok.start[tidx], tok.length[tidx])
                 if sn >= 0 {
                     g_hir_end = g_hir_end + 2
@@ -378,6 +554,76 @@ fn hir_slice_var_find(no: i64, nl: i64) -> i64 {
     return 0 - 1
 }
 
+# Parametry-slicy `s: []u8`. `hir_slice_var` obejmuje TYLKO lokalne
+# zmienne-wycinki (`s = buf[a..b]`); parametr nigdy tam nie trafia, a mimo
+# to jest indeksowany (`s[i]`). Bez osobnej tabeli `s[i]` na parametrze
+# odmawialo cala funkcje, mimo ze tluste wskazniki juz dzialaja (krok 27).
+table hir_slice_param[4096] {
+    off: i64
+    len: i64
+    elem: i64
+}
+var g_hir_slice_param_cnt: i64
+
+# Skanuje liste parametrow funkcji (`fn f(a: i64, s: []u8) {`) i zapisuje
+# parametry-slicy. Wywolywane raz na funkcje, przed budowaniem ciala.
+fn hir_slice_param_scan(ts: i64, te: i64) {
+    g_hir_slice_param_cnt = 0
+    if ts < 0 or te < 0 or ts > te { return }
+    if te > g_tok_cnt { te = g_tok_cnt }
+    ti = ts
+    # Do pierwszego `(`.
+    loop ti < te {
+        if tok.kind[ti] == TOK_LPAREN { ti += 1; break }
+        ti += 1
+    }
+    if ti >= te { return }
+    # Iterujemy po parametrach: IDENT `:` type, gdzie type zaczyna sie od `[`.
+    loop ti < te {
+        if tok.kind[ti] == TOK_RPAREN { break }
+        if tok.kind[ti] == TOK_IDENT and ti + 1 < te and tok.kind[ti + 1] == TOK_COLON {
+            pt = ti + 2
+            if pt < te and tok.kind[pt] == TOK_LBRACKET and pt + 1 < te and tok.kind[pt + 1] == TOK_RBRACKET {
+                if g_hir_slice_param_cnt < 4096 {
+                    no = tok.start[ti]
+                    nl = tok.length[ti]
+                    # Rozmiar elementu z nazwy typu: `[]u8` -> 1, `[]i64` -> 8.
+                    ew = 1
+                    if pt + 2 < te and tok.kind[pt + 2] == TOK_IDENT {
+                        if _hir_tok_is_kw(pt + 2, "i64") == 1 { ew = 8 }
+                    }
+                    hir_slice_param.off[g_hir_slice_param_cnt] = no
+                    hir_slice_param.len[g_hir_slice_param_cnt] = nl
+                    hir_slice_param.elem[g_hir_slice_param_cnt] = ew
+                    g_hir_slice_param_cnt = g_hir_slice_param_cnt + 1
+                }
+                ti = pt
+            }
+        }
+        ti += 1
+    }
+}
+
+# Rozmiar elementu wycinka trzymanego przez nazwe `no`/`nl`, albo 0 gdy ta
+# nazwa nie jest wycinkiem (ani zmienna, ani parametr).
+fn _hir_slice_elem(no: i64, nl: i64) -> i64 {
+    if nl <= 0 { return 0 }
+    i = 0
+    loop i < g_hir_slice_param_cnt {
+        if hir_slice_param.len[i] == nl and spans_eq(hir_slice_param.off[i], nl, no, nl) == 1 {
+            return hir_slice_param.elem[i]
+        }
+        i += 1
+    }
+    sn = hir_slice_var_find(no, nl)
+    if sn >= 0 {
+        ew = hir_node.flags[sn]
+        if ew > 0 { return ew }
+        return 1
+    }
+    return 0
+}
+
 # Jedno polecenie przypisania: `lhs = rhs`. Buduje HIR_ASSIGN.
 fn hir_build_assign(tidx: i64) -> i64 {
     # lhs musi byc identyfikatorem (podzbior: proste przypisania do zmiennych)
@@ -423,6 +669,29 @@ fn hir_build_assign(tidx: i64) -> i64 {
             }
         }
     }
+    # `s[i] = v`: zapis do elementu wycinka (parametr `s: []u8` albo
+    # zmienna-wycinek). Analogicznie do `_b[i] = v`, ale baza jest wartoscia
+    # wskaznika, a nie adresem bufora.
+    if tok.kind[tidx + 1] == TOK_LBRACKET {
+        sel = _hir_slice_elem(tok.start[tidx], tok.length[tidx])
+        if sel > 0 {
+            base = hir_new(HIR_VAR, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, tok.start[tidx], tidx, tok.length[tidx])
+            if base >= 0 {
+                idx = hir_build_expr(tidx + 2)
+                if idx >= 0 and g_hir_end < g_tok_cnt and tok.kind[g_hir_end] == TOK_RBRACKET {
+                    # Po zjedzeniu `]` g_hir_end wskazuje juz NA `=`.
+                    g_hir_end = g_hir_end + 1
+                    lhs = hir_new(HIR_SLICE_INDEX, HIR_TY_I64, base, idx, 0, tidx, sel)
+                    if lhs >= 0 and g_hir_end < g_tok_cnt and tok.kind[g_hir_end] == TOK_ASSIGN {
+                        rhs = hir_build_expr(g_hir_end + 1)
+                        if rhs >= 0 {
+                            return hir_new(HIR_ASSIGN, HIR_TY_I64, lhs, rhs, 0, tidx, HIR_F_MUT)
+                        }
+                    }
+                }
+            }
+        }
+    }
     if tok.kind[tidx + 1] != TOK_ASSIGN { return 0 - 1 }
     lhs = hir_build_primary(tidx)
     if lhs < 0 { return 0 - 1 }
@@ -431,7 +700,15 @@ fn hir_build_assign(tidx: i64) -> i64 {
     g_hir_end = g_hir_end
     # `s = buf[a..b]` rejestruje `s` jako wycinek, zeby `s.len` wiedzialo,
     # ktory wezel HIR trzyma dlugosc.
-    if hir_node.kind[rhs] == HIR_SLICE {
+    # `s = buf[a..b]` albo `t = s[a..b]` (pod-wycinek) - oba rejestrujemy,
+    # zeby `t.len` i `t[i]` wiedzialy, czym jest `t`.
+    if hir_node.kind[rhs] == HIR_SLICE or hir_node.kind[rhs] == HIR_SLICE_SUB {
+        hir_slice_var_record(tidx, rhs)
+    }
+    # `prefix = "/run/user/"` - literal stringowy staje sie HIR_STR_ADDR, ktory
+    # ma wlasna dlugosc zarejestrowana w mir_slice_len. Dzieki temu `prefix.len`
+    # i `prefix[i]` dzialaja tak samo jak dla wycinka z bufora.
+    if hir_node.kind[rhs] == HIR_STR_ADDR {
         hir_slice_var_record(tidx, rhs)
     }
     return hir_new(HIR_ASSIGN, hir_node.ty[lhs], lhs, rhs, 0, tidx, HIR_F_MUT)
@@ -717,6 +994,27 @@ fn hir_build_if(ti: i64) -> i64 {
             if g_hir_end > bt { bt = g_hir_end } else { bt += 1 }
             continue
         }
+        # `for` w ciele: tak samo jak `loop` - budujemy wezel i dolaczamy do
+        # lancucha ciala. Bez tej galazki kazdy `for` wewnatrz `if` odmawial
+        # CALEJ funkcji (reason=6 przy `if`), a w ciele petli ladowal w
+        # _hir_scan_body jako SKIPBAIL, czyli g_hir_skipped > 0 i reason=10:
+        # instrukcja byla pomijana, a jej skutek znikal. To jest najwiekszy
+        # blok odmow reason=10 w przykladach (std/fs.core:rm_rf, std/audio.core:
+        # to_mono/to_stereo/resample - wszystkie maja `if dst == 0 { return 0 }`
+        # wewnatrz `for`).
+        if k == TOK_IDENT and _hir_tok_is_kw(bt, "for") == 1 {
+            fr = hir_build_for(bt)
+            if fr < 0 { return 0 - 1 }
+            if first_then == HIR_NO_OPERAND {
+                first_then = fr
+            } else {
+                hir_node.next[last_then] = fr
+            }
+            last_then = fr
+            n_then += 1
+            if g_hir_end > bt { bt = g_hir_end } else { bt += 1 }
+            continue
+        }
         # Przypisanie: `x = y`. Bez tej galazi cialo `if` byloby puste, bo
         # hir_build_expr nie zna operatora przypisania - i to byl dokladnie
         # powod, dla ktorego HIR_IF nigdy nie powstawal: cialo `if` zawiera
@@ -810,6 +1108,20 @@ fn hir_build_if(ti: i64) -> i64 {
                     hir_node.next[last_else] = nlp
                 }
                 last_else = nlp
+                n_else += 1
+                if g_hir_end > et { et = g_hir_end } else { et += 1 }
+                continue
+            }
+            # `for` w galazce else - tak samo jak w then.
+            if k == TOK_IDENT and _hir_tok_is_kw(et, "for") == 1 {
+                nfr = hir_build_for(et)
+                if nfr < 0 { return 0 - 1 }
+                if first_else == HIR_NO_OPERAND {
+                    first_else = nfr
+                } else {
+                    hir_node.next[last_else] = nfr
+                }
+                last_else = nfr
                 n_else += 1
                 if g_hir_end > et { et = g_hir_end } else { et += 1 }
                 continue
