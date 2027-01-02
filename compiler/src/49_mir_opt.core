@@ -160,7 +160,14 @@ fn mir_opt_dce() -> i64 {
         if op > 0 {
             if mir_op_is_pure(op) == 1 {
                 d = mir_op.dst[oi]
-                if d >= 0 and mir_val_is_used(d) == 0 {
+                # KOPLIA NIGDY NIE JEST MARTWA. `x = e` jest ZAPISEM do
+                # zmiennej, a jej wynik jest wartoscia, ktorej uzywaja
+                # pozniejsze uzycia zmiennej (i MIR_RET). DCE kasowalo te
+                # zapisy, bo "wynik nikt nie uzywa" - w praktyce kasowalo
+                # `a = 3` i `b = 4`, wiec `return a + b` zwracalo smieci,
+                # a w petlach akumulator nie ruszal sie nigdy.
+                # Zapis jest operacja efektu, nie wartoscia.
+                if mir_op.op[oi] != MIR_COPY and d >= 0 and mir_val_is_used(d) == 0 {
                     mir_op.op[oi] = MIR_NOP
                     removed += 1
                 }
@@ -182,7 +189,14 @@ fn mir_opt_copy_prop() -> i64 {
             sv = mir_op.a[oi]
             if mir_val_is_const(sv) == 1 {
                 d = mir_op.dst[oi]
-                if d >= 0 and d < g_mir_val_cnt {
+                # ZMIENNA NIE MOZE STAC SIE STALA. `s = 0` daje COPY do
+                # wartosci zmiennej; przepropagowanie jej na stala oznacza
+                # ja jako CONST i kasuje wszystkie PONIZSZE przypisania
+                # (`s = s + 1` sklada sie wtedy do stalej 1, a akumulator
+                # w petli nie ruszal sie nigdy - petla liczyla dokladnie raz).
+                # Zmienna jest wielokrotnie przypisywana, wiec jej wartosc
+                # jest stala tylko w jednym punkcie programu, nie w calym.
+                if d >= 0 and d < g_mir_val_cnt and mir_value.kind[d] != MIR_VK_PARAM {
                     mir_value.kind[d] = MIR_VK_CONST
                     mir_value.aux[d] = mir_val_const(sv)
                     mir_op.op[oi] = MIR_NOP
@@ -221,7 +235,9 @@ fn mir_opt_cse() -> i64 {
             }
             if found >= 0 {
                 d = mir_op.dst[oi]
-                if d >= 0 and mir_val_is_used(d) == 0 {
+                # KOPLIA NIE JEST redundancja (patrz DCE powyzej): jej wynik
+                # jest nowa wartoscia zmiennej, a kasowanie jej kasuje ZAPIS.
+                if mir_op.op[oi] != MIR_COPY and d >= 0 and mir_val_is_used(d) == 0 {
                     mir_op.op[oi] = MIR_NOP
                     removed += 1
                 }

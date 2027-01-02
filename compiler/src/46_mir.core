@@ -189,7 +189,33 @@ fn mir_build_value(hir_n: i64, block: i64) -> i64 {
     }
 
     if k == HIR_VAR {
-        v = mir_new_value(MIR_NONE, ty, MIR_VK_PARAM, hir_node.aux[hir_n])
+        # TA SAMA NAZWA = TA SAMA WARTOSC MIR. Bez tego `s` w `s = s + 1`
+        # i `s < 5` to byly trzy rozne sloty, a akumulator w petli nie
+        # ruszal sie wcale. Kluczem jest TEKST nazwy (offset + dlugosc);
+        # dlugosc 0 oznacza "nie znam" i wtedy NIE dedukujemy, bo puste
+        # zakresy sa sobie rowny i skleilyby wszystkie nazwy w jedna.
+        no = hir_node.aux[hir_n]
+        nl = 0
+        st = hir_node.src_tok[hir_n]
+        if st >= 0 and st < g_tok_cnt { nl = tok.length[st] }
+        if nl > 0 {
+            i = 0
+            loop i < g_mir_var_cnt {
+                if mir_var_name.len[i] == nl {
+                    if spans_eq(mir_var_name.off[i], nl, no, nl) == 1 {
+                        return mir_var_name.val[i]
+                    }
+                }
+                i += 1
+            }
+        }
+        v = mir_new_value(MIR_NONE, ty, MIR_VK_PARAM, no)
+        if v >= 0 and nl > 0 and g_mir_var_cnt < 4096 {
+            mir_var_name.off[g_mir_var_cnt] = no
+            mir_var_name.len[g_mir_var_cnt] = nl
+            mir_var_name.val[g_mir_var_cnt] = v
+            g_mir_var_cnt = g_mir_var_cnt + 1
+        }
         return v
     }
 
@@ -224,6 +250,20 @@ fn mir_build_value(hir_n: i64, block: i64) -> i64 {
     # jest wspolny dla definicji i uzyc - optymalizator nie ma prawa
     # uznac jej za martwa.
     if k == HIR_ASSIGN {
+        # ZAPIS DO SLOTU ZMIENNEJ. `x = e` laduje wynik `e` i zapisuje go do
+        # vregu zmiennej `x` - MIR_COPY trzyma cel w `dst`, zrodlo w `a`.
+        #
+        # Cel MUSI byc SLOT (MIR_VK_PARAM), nie nowa wartosc SSA: slot jest
+        # WSPOLNY dla warunku petli, jej ciala i inkrementu, wiec kazde
+        # uzycie `x` czyta to samo miejsce. Z nowym vregiem na kazde
+        # przypisanie warunek czytalby slot sprzed petli i petla krecilaby
+        # sie w nieskonczonosc.
+        #
+        # Dzieki temu nie wolno zamieniac slotu w stala (patrz warunek
+        # `mir_value.kind[d] != MIR_VK_PARAM` w mir_opt_copy_prop) ani
+        # kasowac zapisu jako martwego (patrz mir_op.op[oi] != MIR_COPY
+        # w DCE i CSE) - `s = 0` oznaczaloby slot `s` jako CONST 0, a
+        # kazde kolejne `s = s + 1` skladalo sie do stalej 1.
         lhs_v = mir_build_value(hir_node.a[hir_n], block)
         if lhs_v < 0 { return MIR_NONE }
         rhs_v = mir_build_value(hir_node.b[hir_n], block)
@@ -235,11 +275,26 @@ fn mir_build_value(hir_n: i64, block: i64) -> i64 {
     }
 
     if k == HIR_CMP {
-        a_v = mir_build_value(hir_node.a[hir_n], block)
-        if a_v < 0 { return MIR_NONE }
-        b_v = mir_build_value(hir_node.b[hir_n], block)
-        if b_v < 0 { return MIR_NONE }
-        op = mir_cmp_opcode(hir_node.aux[hir_n], ty)
+        # GT i GE NIE MAJA wlasnych opcode'ow MIR, wiec `mir_cmp_opcode`
+        # przepisuje je na SLT/SLE - ale wtedy MUSZA byc ZAMIENIONE
+        # operandy: `a > b` to `b < a`, a `a >= b` to `b <= a`. Bez zamiany
+        # warunek byl odwrocony: `if 3 > 2` skladalo sie na `3 < 2` (false),
+        # czyli program wchodzil w galaz else.
+        ck = hir_node.aux[hir_n]
+        swap = 0
+        if ck == 5 or ck == 6 { swap = 1 }
+        if swap == 1 {
+            b_v = mir_build_value(hir_node.a[hir_n], block)
+            if b_v < 0 { return MIR_NONE }
+            a_v = mir_build_value(hir_node.b[hir_n], block)
+            if a_v < 0 { return MIR_NONE }
+        } else {
+            a_v = mir_build_value(hir_node.a[hir_n], block)
+            if a_v < 0 { return MIR_NONE }
+            b_v = mir_build_value(hir_node.b[hir_n], block)
+            if b_v < 0 { return MIR_NONE }
+        }
+        op = mir_cmp_opcode(ck, ty)
         if op < 0 { return MIR_NONE }
         v = mir_new_value(MIR_NONE, ty, MIR_VK_OP, 0)
         if v < 0 { return MIR_NONE }
@@ -314,7 +369,12 @@ fn mir_build_fn_body(hir_from: i64, hir_to: i64, src_tok: i64) -> i64 {
             cur += 1
             continue
         }
-        if k == HIR_CONST or k == HIR_VAR or k == HIR_BINOP or k == HIR_CMP {
+        # HIR_ASSIGN MUSI byc w tej liscie. Bez niego przypisania w ciele
+        # funkcji NIGDY nie byly budowane: `a = 3; b = 4; return a + b`
+        # dawalo `return a + b` na niezsunietych slotach, a `a`/`b` czytaly
+        # smieci z ramki (wynik 0 albo losowa wartosc). To samo dotyczylo
+        # akumulatora w ciele petli.
+        if k == HIR_CONST or k == HIR_VAR or k == HIR_BINOP or k == HIR_CMP or k == HIR_ASSIGN {
             vv = mir_build_value(cur, cur_blk)
             if vv >= 0 { last_val = vv }
         }

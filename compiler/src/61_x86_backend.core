@@ -570,14 +570,21 @@ fn x86_lower_cmp(oi: i64) -> i64 {
     cc = x86_cc_for_cmp(lir_op.op[oi])
     if cc == 0 { return 0 - 1 }
 
-    # Ladujemy operandy: a do rcx, b do rax.
-    sa = x86_slot(lir_op.a[oi])
-    if sa < 0 { return 0 - 1 }
-    x86_load_rax_slot(sa)
-    emit_hex("4889C1")   # mov %rax,%rcx
+    # KOLEJNOSC OPERANDOW JEST ISTOTNA. `cmp rax, rcx` (48 39 C8) ustawia
+    # flagi tak, jakby liczono rax - rcx, wiec przed nim MUSI byc
+    # rax = a i rcx = b. Wczesniej ladowano a do rcx i b do rax, czyli SETL
+    # sprawdzalo b < a zamiast a < b - warunek petli byl odwrocony.
+    #
+    # Ten sam blad byl w SUB/DIV (patrz niżej); tutaj zostal pominiety, bo
+    # programy z warunkiem albo wpadaly w odmowe, albo mialy warunek
+    # zwiniety przez const-fold.
     sb = x86_slot(lir_op.b[oi])
     if sb < 0 { return 0 - 1 }
     x86_load_rax_slot(sb)
+    emit_hex("4889C1")   # mov %rax,%rcx
+    sa = x86_slot(lir_op.a[oi])
+    if sa < 0 { return 0 - 1 }
+    x86_load_rax_slot(sa)
 
     x86_cmp_rax_rcx()
 
@@ -619,6 +626,22 @@ fn x86_lower_br(oi: i64) -> i64 {
     x86_br_pos.v[g_x86_br_cnt] = p_jcc
     x86_br_tgt.v[g_x86_br_cnt] = lir_op.b[oi]
     g_x86_br_cnt = g_x86_br_cnt + 1
+
+    # FAŁSZYWA GAŁĄŹ. `MIR_BR` trzyma w `b` TYLKO cel prawdy; cel fałszu
+    # leży w `mir_block.succ_f`. Bez jawnego skoku następną instrukcją była
+    # blok emitowany tuż za nagłówkiem - a w pętli jest to CIAŁO pętli.
+    # W efekcie fałszywa gałąź wchodziła do ciała, licznik nie miał szansy
+    # zakończyć pętli i program wieszał się w nieskończoność.
+    bi = lir_op.block[oi]
+    if bi >= 0 and bi < 8192 {
+        ft = mir_block.succ_f[bi]
+        if ft >= 0 {
+            p_jmp = emit_jmp()
+            x86_jmp_pos.v[g_x86_jmp_cnt] = p_jmp
+            x86_jmp_tgt.v[g_x86_jmp_cnt] = ft
+            g_x86_jmp_cnt = g_x86_jmp_cnt + 1
+        }
+    }
     return 0
 }
 
@@ -794,6 +817,13 @@ fn x86_lower_all() -> i64 {
             oi += 1
         }
         x86_fn_epilogue()
+        # PATCHOWANIE rowniez w tej sciezce. Testy jednostkowe buduja LIR
+        # bezposrednio, bez mir_fn, wiec wczesniej skoki NIE byly
+        # patchowane - a test sprawdzal cel skoku przez rel32=0, ktory
+        # przypadkowo trafial na blok emitowany tuż za skokiem. Od momentu,
+        # gdy BR emituje jawny skok do falszywej galazi, ten przypadek
+        # przestaje dzialac i trzeba patchowac jak w sciezce produkcyjnej.
+        x86_patch_jumps()
         return 0
     }
 
@@ -826,8 +856,11 @@ fn x86_lower_all() -> i64 {
                 if mir_value.kind[vv] == MIR_VK_CONST {
                     sv = x86_slot(lir_value_vreg.vreg[vv])
                     if sv >= 0 {
-                        emit_hex("B8")
-                        emit_u32(mir_value.aux[vv])
+                        # 64-BITOWO. `B8 <u32>` to `mov eax, imm32`, ktore
+                        # zero-rozszerza do rax: stala ujemna (np. -7)
+                        # stawala sie 4294967289, a >32-bitowa byla ucinana.
+                        # `48 B8 <u64>` to `movabs rax, imm64`.
+                        x86_mov_rax_imm(mir_value.aux[vv])
                         x86_store_rax_slot(sv)
                     }
                 }
@@ -1031,6 +1064,8 @@ fn _x86_build_if_lir() -> i64 {
     g_mir_val_cnt = 0
     g_mir_phi_cnt = 0
     g_mir_arg_cnt = 0
+    g_mir_var_cnt = 0
+    g_mir_var_cnt = 0
     g_lir_vreg_cnt = 0
     g_lir_op_cnt = 0
     g_lir_arg_cnt = 0
@@ -1156,8 +1191,12 @@ test "x86 if: the then block ends with an unconditional jump to merge" {
             i += 1
         }
     }
-    # Dokladnie jeden skok bezposredni: ten z then do merge.
-    assert(found == 1)
+    # DWA skoki bezposrednie prowadza do merge:
+    #   1. falszywa galaz BR (patrz x86_lower_br) - MIR_BR trzyma w `b`
+    #      tylko cel prawdy, wiec cel fałszu musi byc wyemitowany jawnie,
+    #   2. koniec bloku then.
+    # Wczesniej byl jeden, bo falszywa galaz polegala na fallthrough.
+    assert(found == 2)
 }
 
 # ============================================================================
@@ -1313,6 +1352,8 @@ fn _x86_build_call_lir() -> i64 {
     g_mir_val_cnt = 0
     g_mir_phi_cnt = 0
     g_mir_arg_cnt = 0
+    g_mir_var_cnt = 0
+    g_mir_var_cnt = 0
     g_lir_vreg_cnt = 0
     g_lir_op_cnt = 0
     g_lir_arg_cnt = 0
@@ -1421,6 +1462,8 @@ test "x86 call: zero arguments emits a call with no pushes" {
     g_mir_val_cnt = 0
     g_mir_phi_cnt = 0
     g_mir_arg_cnt = 0
+    g_mir_var_cnt = 0
+    g_mir_var_cnt = 0
     g_lir_vreg_cnt = 0
     g_lir_op_cnt = 0
     g_lir_arg_cnt = 0

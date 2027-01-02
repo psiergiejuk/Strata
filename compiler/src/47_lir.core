@@ -216,10 +216,26 @@ fn lir_lower_all() -> i64 {
     lowered = 0
     mi = 0
     loop mi < g_mir_op_cnt {
-        li = lir_lower_op(mi)
-        if li < 0 { return 0 - 1 }
-        lowered += 1
-        mi += 1
+        # MARTWE OPERACJE (op == MIR_NOP == 0). DCE, const-fold i copy-prop
+        # zostawiaja je jako zero, a tabele `mir_op` sa zerowane, wiec
+        # "nie ustawiona" i "martwa" wygladaja identycznie.
+        #
+        # Backend nie obniza op=0 i zwraca -1, co `x86_lower_all` traktuje
+        # jako odmowe CALA funkcja wrocila wtedy do kopii legacy - a
+        # poniewaz odmowa jest cicha, testy roznicy przechodzily na legacy i
+        # niczego nie dowodzily. Pomijamy je tutaj, razem z ich operandami.
+        #
+        # Uwaga: `continue` wewnatrz `loop` w tym jezyku NIE pomija inkrementu
+        # - restartuje petle bez ruszenia licznikiem, czyli zawiesza sie.
+        # Dlatego jawny if/else zamiast continue.
+        if mir_op.op[mi] == MIR_NOP {
+            mi += 1
+        } else {
+            li = lir_lower_op(mi)
+            if li < 0 { return 0 - 1 }
+            lowered += 1
+            mi += 1
+        }
     }
     return lowered
 }
