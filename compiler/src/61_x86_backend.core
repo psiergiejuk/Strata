@@ -258,6 +258,8 @@ fn x86_intrinsic_id(off: i64) -> i64 {
     if tok_is(off, l, "__mem_ld32") == 1 { return 18 }
     if tok_is(off, l, "__mem_st8") == 1 { return 19 }
     if tok_is(off, l, "__mem_st32") == 1 { return 20 }
+    if tok_is(off, l, "f64_abs") == 1 { return 21 }
+    if tok_is(off, l, "f64_sqrt") == 1 { return 22 }
     return 0
 }
 
@@ -510,6 +512,38 @@ fn x86_lower_intrinsic(iid: i64, oi: i64) -> i64 {
         x86_load_arg_rax(1)
         emit_hex("8901")
         emit_hex("31C0")
+        return 0
+    }
+    if iid == 21 {
+        # f64_abs(x): kasuje bit znaku. Wzorzec 0x7FFF_FFFF_FFFF_FFFF
+        # trafia do rcx (48 B9 <u64>), potem `and rax, rcx` (48 21 C8).
+        # Bajty IDENTYCZNE z legacy (parse_builtin_num).
+        sd = x86_slot(lir_op.dst[oi])
+        if sd < 0 { return 0 - 1 }
+        x86_load_arg_rax(0)
+        if g_x86_intr_nargs > 0 and lir_vreg.ty[x86_intr_args.v[0]] != HIR_TY_F64 {
+            # Argument jest i64: legacy konwertuje go do f64 przed operacja.
+            emit_hex("F2480F2AC0")   # cvtsi2sd xmm0, rax
+            emit_hex("66480F7EC0")   # movq rax, xmm0
+        }
+        emit_hex("48B9")
+        emit_u64(0x7FFFFFFFFFFFFFFF)
+        emit_hex("4821C8")
+        x86_store_rax_slot(sd)
+        return 0
+    }
+    if iid == 22 {
+        # f64_sqrt(x): sqrtsd xmm0, xmm0 (F2 0F 51 C0).
+        sd = x86_slot(lir_op.dst[oi])
+        if sd < 0 { return 0 - 1 }
+        x86_load_arg_rax(0)
+        if g_x86_intr_nargs > 0 and lir_vreg.ty[x86_intr_args.v[0]] != HIR_TY_F64 {
+            emit_hex("F2480F2AC0")   # cvtsi2sd xmm0, rax
+        } else {
+            emit_hex("66480F6EC0")   # movq xmm0, rax
+        }
+        emit_hex("F20F51C0")     # sqrtsd xmm0, xmm0
+        x86_store_xmm0_slot(sd)
         return 0
     }
     return 0 - 1
@@ -797,7 +831,21 @@ fn x86_lower_op(oi: i64) -> i64 {
         sa = x86_slot(lir_op.a[oi])
         if sa < 0 { return 0 - 1 }
         x86_load_rax_slot(sa)
-        if op == MIR_NEG { x86_neg_rax() }
+        if op == MIR_NEG {
+            # NEGACJA f64 TO XOR ZE STAŁA 0x8000000000000000, NIE `neg rax`.
+            # Dwie complementarna negacja wzorca bitowego nie jest tym samym
+            # co zamiana znaku IEEE754: dla 3.5 (0x400C000000000000) `neg`
+            # daje 0xBFF40000000000000, a poprawny -3.5 to
+            # 0xC00C000000000000. Bez tego `-3.5` w IR mialo inna wartosc
+            # niz w legacy, i kazde `f64_abs(-x)` bylo zle.
+            if lir_op.ty[oi] == HIR_TY_F64 {
+                emit_hex("48B9")
+                emit_u64(0x8000000000000000)
+                emit_hex("4831C8")   # xor rax, rcx
+            } else {
+                x86_neg_rax()
+            }
+        }
         if op == MIR_NOT { x86_not_rax() }
         sd = x86_slot(lir_op.dst[oi])
         if sd < 0 { return 0 - 1 }

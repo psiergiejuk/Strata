@@ -306,7 +306,7 @@ function file_limit(p) {
     # z ramki własnej funkcji. Plik ma 2436 linii; limit podniesiony z zapasem,
     # bo kolejne operacje (`f64_sqrt`, `f64_abs`, `f64_bits`, `f64_from_bits`,
     # `__mem_copy`) dochodzą do tej samej warstwy, nie do nowego modułu.
-    if (p == "compiler/src/61_x86_backend.core") return 2560
+    if (p == "compiler/src/61_x86_backend.core") return 2590
     return 1550
 }
 function fn_limit(name) {
