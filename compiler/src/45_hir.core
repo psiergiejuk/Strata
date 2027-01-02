@@ -232,6 +232,16 @@ fn hir_build_primary(tidx: i64) -> i64 {
             # Zly podzbior: nie zgadujemy, ze to byla zmienna - lepiej odmówic.
             return 0 - 1
         }
+        # Wywolanie czlonu modulu: `mod.fn(...)`. Leksykon daje tutaj trzy
+        # tokeny (IDENT `.` IDENT `(`), a powyzsza galaz rozpoznaje tylko
+        # `IDENT (`. Bez tej galazki kazde `atomic.store(p, v)` odmawialo cala
+        # funkcje - to jest blok reason=9 tok=`(` w std/atomic.core,
+        # std/sys.core i std/arena.core (setki funkcji w przykladach).
+        if tidx + 3 < g_tok_cnt and tok.kind[tidx + 1] == TOK_DOT and tok.kind[tidx + 2] == TOK_IDENT and tok.kind[tidx + 3] == TOK_LPAREN {
+            call = hir_build_call(tidx)
+            if call >= 0 { return call }
+            return 0 - 1
+        }
         g_hir_end = tidx + 1
         v = hir_new(HIR_VAR, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, tok.start[tidx], tidx, 0)
         if v < 0 { return 0 - 1 }
@@ -821,6 +831,15 @@ fn hir_build_call(ti: i64) -> i64 {
     if ti + 3 < g_tok_cnt and tok.kind[ti + 1] == TOK_DOT and tok.kind[ti + 2] == TOK_IDENT and tok.kind[ti + 3] == TOK_LPAREN {
         mname = hir_new(HIR_VAR, HIR_TY_PTR, HIR_NO_OPERAND, HIR_NO_OPERAND, tok.start[ti + 2], ti + 2, 0)
         if mname < 0 { return 0 - 1 }
+        if g_ir_stats == 1 {
+            file_write(2, "MODCALL ti=")
+            diag_write_u64(ti)
+            file_write(2, " nl=")
+            diag_write_u64(tok.length[ti + 2])
+            file_write(2, " nextk=")
+            diag_write_u64(tok.kind[ti + 4])
+            file_write(2, "\n")
+        }
         return hir_build_call_args(ti + 3, mname)
     }
     if ti + 1 >= g_tok_cnt { return 0 - 1 }
