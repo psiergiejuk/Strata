@@ -144,7 +144,19 @@ fn mir_val_is_used(v: i64) -> i64 {
         if mir_op.op[oi] == MIR_NOP { oi += 1; continue }
         if mir_op.a[oi] == v { return 1 }
         if mir_op.b[oi] == v { return 1 }
-        if mir_op.op[oi] == MIR_RET and mir_op.a[oi] == v { return 1 }
+        # ARGUMENTY WYWOLANIA SA UZYCIEM. Lancuch mir_arg NIE jest widoczny
+        # w `mir_op.a`/`mir_op.b` (tam siedzi INDEKS LANCUCHA, nie wartosc),
+        # wiec bez tego sprawdzenia `f(a + b)` mialo ADD uznany za martwy i
+        # usuniety przez DCE - funkcja dostawala niezainicjalizowany slot.
+        if mir_op.op[oi] == MIR_CALL {
+            p = mir_op.a[oi]
+            steps = 0
+            loop p >= 0 and steps < 512 {
+                if mir_arg.val[p] == v { return 1 }
+                p = mir_arg.next[p]
+                steps += 1
+            }
+        }
         oi += 1
     }
     return 0

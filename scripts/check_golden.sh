@@ -197,7 +197,7 @@ function file_limit(p) {
     # wayland 1493, image 1477) — v0.9.29.
     # 1600 (było 1550): budowniczy MIR dostał powiązanie HIR z funkcjami
     # (fns.hir_first/hir_last) i testy wielofunkcyjne. Plik ma 1559 linii.
-    if (p == "compiler/src/46_mir.core") return 1640
+    if (p == "compiler/src/46_mir.core") return 1690
     # 2000 (było 1550): `std/spirv.core` dostał strukturalny weryfikator modułu
     # (validate_module + tabela słów-ID + 8 kodów błędów). To jest ~160 linii
     # kodu, którego nie da się przetestować na maszynie bez Vulkan ICD, więc
@@ -271,7 +271,7 @@ function file_limit(p) {
     # `_hir_find_col_off`, `_hir_col_elem`) - odczyt i zapis. Bez tego
     # kazde `_wl_st.v[11]` z std/wayland.core i std/ui.core odmawialo cala
     # funkcje; to byl ostatni duzy blok odmow reason=9.
-    if (p == "compiler/src/45_hir.core") return 1960
+    if (p == "compiler/src/45_hir.core") return 2050
     # 2100 (było 1900, wcześniej 1800/1550): `61_x86_backend.core` dostał obniżanie
     # wbudowanych funkcji kompilatora (`x86_intrinsic_id`,
     # `x86_lower_intrinsic`, `x86_load_arg_rax/rcx/r8`) oraz - w Fazie 6 -
@@ -306,7 +306,7 @@ function file_limit(p) {
     # z ramki własnej funkcji. Plik ma 2436 linii; limit podniesiony z zapasem,
     # bo kolejne operacje (`f64_sqrt`, `f64_abs`, `f64_bits`, `f64_from_bits`,
     # `__mem_copy`) dochodzą do tej samej warstwy, nie do nowego modułu.
-    if (p == "compiler/src/61_x86_backend.core") return 2690
+    if (p == "compiler/src/61_x86_backend.core") return 2750
     return 1550
 }
 function fn_limit(name) {

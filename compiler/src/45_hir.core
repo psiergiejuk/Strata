@@ -25,6 +25,10 @@ var HIR_LOOP: i64 = 11
 var HIR_ASSIGN: i64 = 12
 var HIR_RET: i64 = 13
 var HIR_BLOCK: i64 = 14
+# `buf[a..b]` - wycinek. `a` = poczatek, `b` = koniec, `aux` = id bufora,
+# `flags` = rozmiar elementu. Wartosc to para (ptr, len): ptr trafia do
+# vregu tej wartosci, len do wartosci zarejestrowanej w mir_slice_len.
+var HIR_SLICE: i64 = 15
 
 # --- Typy (spec 3): 0 void, 1 i64, 2 f64, 3 bool, 4 slice, 5 ptr ---
 var HIR_TY_VOID: i64 = 0
@@ -276,9 +280,22 @@ fn hir_build_primary(tidx: i64) -> i64 {
             bid = _hir_find_buf(tok.start[tidx], tok.length[tidx])
             if bid >= 0 {
                 idx = hir_build_expr(g_hir_end + 1)
-                if idx >= 0 and g_hir_end < g_tok_cnt and tok.kind[g_hir_end] == TOK_RBRACKET {
-                    g_hir_end = g_hir_end + 1
-                    return hir_new(HIR_INDEX, HIR_TY_I64, 0, idx, bid, tidx, bufs.elem[bid])
+                if idx >= 0 {
+                    # `buf[a..b]` - wycinek. `..` (TOK_RANGE) nie mial zadnego
+                    # wezla HIR, wiec kazdy taki wzor odmawial cala funkcje:
+                    # 393 odmowy w przykladach, glownie std/cuda.core i
+                    # std/vulkan.core (`_sp`, `_ap`, `_op`, ...).
+                    if g_hir_end < g_tok_cnt and tok.kind[g_hir_end] == TOK_RANGE {
+                        endx = hir_build_expr(g_hir_end + 1)
+                        if endx >= 0 and g_hir_end < g_tok_cnt and tok.kind[g_hir_end] == TOK_RBRACKET {
+                            g_hir_end = g_hir_end + 1
+                            return hir_new(HIR_SLICE, HIR_TY_SLICE, idx, endx, bid, tidx, bufs.elem[bid])
+                        }
+                    }
+                    if g_hir_end < g_tok_cnt and tok.kind[g_hir_end] == TOK_RBRACKET {
+                        g_hir_end = g_hir_end + 1
+                        return hir_new(HIR_INDEX, HIR_TY_I64, 0, idx, bid, tidx, bufs.elem[bid])
+                    }
                 }
             }
         }
@@ -289,6 +306,16 @@ fn hir_build_primary(tidx: i64) -> i64 {
         # Uwaga: `s.v[11]` (indeksowanie kolumny tabeli) NIE jest obslugiwane
         # - backend nie ma tabel, wiec taki wzorzec nadal odmawia.
         if g_hir_end < g_tok_cnt and tok.kind[g_hir_end] == TOK_DOT and g_hir_end + 1 < g_tok_cnt and tok.kind[g_hir_end + 1] == TOK_IDENT {
+            # `s.len` dla wycinka: MIR rozwiaze to na wartosc zarejestrowana
+            # w mir_slice_len dla wezla wycinka. Bez tej galazki `s.len`
+            # stawalo sie zwykla zmienna "s.len", ktora nikt nie zapisuje.
+            if _hir_tok_is_kw(g_hir_end + 1, "len") == 1 {
+                sn = hir_slice_var_find(tok.start[tidx], tok.length[tidx])
+                if sn >= 0 {
+                    g_hir_end = g_hir_end + 2
+                    return hir_new(HIR_SLICE_LEN, HIR_TY_I64, sn, HIR_NO_OPERAND, 0, tidx, 0)
+                }
+            }
             # Budujemy HIR_VAR z nazwa "s.v": offset od poczatku `s` do konca
             # nazwy pola. Wystepuje w std/wayland.core (`_wl_st.v[11]`) i w
             # kazdym programie z polem struktury - to jest drugi co do
@@ -301,6 +328,52 @@ fn hir_build_primary(tidx: i64) -> i64 {
             return hir_new(HIR_VAR, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, fstart, tidx, flen)
         }
         return v
+    }
+    return 0 - 1
+}
+
+# Zmienne, ktore trzymaja WYCINEK (`s = buf[a..b]`). Potrzebne do rozpoznania
+# `s.len`: bez tego `s.len` bylo budowane jako zwykla zmienna o nazwie "s.len",
+# ktorej nikt nigdy nie zapisuje, wiec czytalo smieci z ramki.
+table hir_slice_var[4096] {
+    off: i64
+    len: i64
+    node: i64
+}
+var g_hir_slice_var_cnt: i64
+
+# Rejestruje zmienna `s` jako trzymajaca wycinek o wezle HIR `node`.
+fn hir_slice_var_record(tidx: i64, node: i64) {
+    if tidx >= g_tok_cnt or node < 0 { return }
+    no = tok.start[tidx]
+    nl = tok.length[tidx]
+    if nl <= 0 { return }
+    i = 0
+    loop i < g_hir_slice_var_cnt {
+        if hir_slice_var.len[i] == nl and spans_eq(hir_slice_var.off[i], nl, no, nl) == 1 {
+            hir_slice_var.node[i] = node
+            return
+        }
+        i += 1
+    }
+    if g_hir_slice_var_cnt < 4096 {
+        hir_slice_var.off[g_hir_slice_var_cnt] = no
+        hir_slice_var.len[g_hir_slice_var_cnt] = nl
+        hir_slice_var.node[g_hir_slice_var_cnt] = node
+        g_hir_slice_var_cnt += 1
+    }
+}
+
+# Zwraca wezel HIR wycinka trzymanego przez zmienna o podanym zakresie nazwy,
+# albo -1 gdy ta zmienna nie jest wycinkiem.
+fn hir_slice_var_find(no: i64, nl: i64) -> i64 {
+    if nl <= 0 { return 0 - 1 }
+    i = 0
+    loop i < g_hir_slice_var_cnt {
+        if hir_slice_var.len[i] == nl and spans_eq(hir_slice_var.off[i], nl, no, nl) == 1 {
+            return hir_slice_var.node[i]
+        }
+        i += 1
     }
     return 0 - 1
 }
@@ -356,6 +429,11 @@ fn hir_build_assign(tidx: i64) -> i64 {
     rhs = hir_build_expr(tidx + 2)
     if rhs < 0 { return 0 - 1 }
     g_hir_end = g_hir_end
+    # `s = buf[a..b]` rejestruje `s` jako wycinek, zeby `s.len` wiedzialo,
+    # ktory wezel HIR trzyma dlugosc.
+    if hir_node.kind[rhs] == HIR_SLICE {
+        hir_slice_var_record(tidx, rhs)
+    }
     return hir_new(HIR_ASSIGN, hir_node.ty[lhs], lhs, rhs, 0, tidx, HIR_F_MUT)
 }
 

@@ -267,6 +267,11 @@ fn x86_intrinsic_id(off: i64) -> i64 {
     if tok_is(off, l, "__f32_set_at") == 1 { return 27 }
     if tok_is(off, l, "__ccall_arr") == 1 { return 28 }
     if tok_is(off, l, "__cpu_has_avx2_fma") == 1 { return 29 }
+    # `sys.slice_ptr(s)` zwraca wskaznik wycinka. W modelu IR wartosc
+    # wycinka JUZ jest wskaznikiem (dlugosc siedzi w osobnej wartosci), wiec
+    # to jest identycznosc. Bez tego kazde `sys.slice_ptr(buf[0..N])`
+    # odmawialo, bo slice_ptr jest core1 fn i IR nie buduje go jako ciala.
+    if tok_is(off, l, "slice_ptr") == 1 { return 30 }
     return 0
 }
 
@@ -638,6 +643,11 @@ fn x86_lower_intrinsic(iid: i64, oi: i64) -> i64 {
         emit_hex("83F8067518B80700000031C90FA283E32083FB207507B801000000EB0231C05B")
         return 0
     }
+    if iid == 30 {
+        # slice_ptr(s) -> ptr. Identycznosc: wartosc wycinka to juz wskaznik.
+        x86_load_arg_rax(0)
+        return 0
+    }
     return 0 - 1
 }
 
@@ -849,6 +859,55 @@ fn x86_lower_op(oi: i64) -> i64 {
     # Bez tej galazki kazde `_b[i]` odmawialo cala funkcje - to byl
     # najwiekszy pojedynczy blok odmow (2235 z 2920).
     # `aux` = indeks bufora (bufs[]), `flags` = rozmiar elementu (1/8).
+    # WYCINEK `buf[a..b]`: MIR_SLICE daje wskaznik (buf + a*elem), a
+    # MIR_SLICE_LEN daje dlugosc ((b - a) * elem). Oba czytaja te sama
+    # informacje o buforze co MIR_LOAD (aux = id, flags = rozmiar elementu).
+    if op == MIR_SLICE or op == MIR_SLICE_LEN {
+        bid = lir_op.aux[oi]
+        if bid < 0 or bid >= 8192 { return 0 - 1 }
+        ew = lir_op.flags[oi]
+        if ew == 0 { ew = bufs.elem[bid] }
+        if ew == 0 { return 0 - 1 }
+        is_bss = bufs.in_bss[bid]
+        base_off = bufs.ro_off[bid]
+        if op == MIR_SLICE {
+            # rax = buf + start*elem
+            sa = x86_slot(lir_op.a[oi])
+            if sa < 0 { return 0 - 1 }
+            x86_load_rax_slot(sa)
+            emit_hex("4889C1")   # mov rcx, rax  (start)
+            emit_load_ptr_reg(is_bss, base_off, 0)   # rax = buf
+            if ew == 1 { emit_hex("4801C8") }        # add rax, rcx
+            else if ew == 2 { emit_hex("488D0448") }  # lea rax,[rax+rcx*2]
+            else if ew == 4 { emit_hex("488D0488") }  # lea rax,[rax+rcx*4]
+            else if ew == 8 { emit_hex("488D04C8") }  # lea rax,[rax+rcx*8]
+            else { return 0 - 1 }
+            sd = x86_slot(lir_op.dst[oi])
+            if sd < 0 { return 0 - 1 }
+            x86_store_rax_slot(sd)
+            return 0
+        }
+        # MIR_SLICE_LEN: rax = end - start.
+        #
+        # `s.len` to LICZBA ELEMENTOW, nie bajtow - sprawdzone na legacy:
+        # `buf _b[64]` (elem 8) daje `_b[0..64].len == 64`, a nie 512.
+        # Mnozenie przez elem byloby poprawne dla bajtow, ale jezyk liczy
+        # elementy, wiec tutaj sie nie mnozy.
+        sa = x86_slot(lir_op.a[oi])
+        if sa < 0 { return 0 - 1 }
+        sb = x86_slot(lir_op.b[oi])
+        if sb < 0 { return 0 - 1 }
+        x86_load_rax_slot(sb)
+        emit_hex("4889C1")   # mov rcx, rax  (end)
+        x86_load_rax_slot(sa)
+        emit_hex("4829C1")   # sub rcx, rax  -> rcx = end - start
+        emit_hex("4889C8")   # mov rax, rcx
+        sd = x86_slot(lir_op.dst[oi])
+        if sd < 0 { return 0 - 1 }
+        x86_store_rax_slot(sd)
+        return 0
+    }
+
     if op == MIR_LOAD or op == MIR_STORE {
         bid = lir_op.aux[oi]
         coff = lir_op.col_off[oi]

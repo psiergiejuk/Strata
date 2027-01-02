@@ -41,6 +41,11 @@ var MIR_PHI: i64 = 36
 var MIR_F2I: i64 = 37
 var MIR_I2F: i64 = 38
 var MIR_COPY: i64 = 39
+# Wycinek `buf[a..b]`: MIR_SLICE daje WSKAZNIK (buf + a*elem), a juz
+# istniejacy MIR_SLICE_LEN (31) daje DLUGOSC ((b - a) * elem). Dwa osobne
+# opcode'y, bo backend obniza je niezaleznie i kazdy ma wlasny slot
+# docelowy. MIR_SLICE_LEN=31 byl zadeklarowany, ale nigdy budowany.
+var MIR_SLICE: i64 = 40
 
 # --- Rodzaje wartosci MIR (spec 5, mir_value.kind) ---
 var MIR_VK_OP: i64 = 0
@@ -251,6 +256,48 @@ fn mir_build_value(hir_n: i64, block: i64) -> i64 {
         mir_value.def_op[v] = oi
         mir_block_add_op(block, oi)
         return v
+    }
+
+    # WYCINEK `buf[a..b]`. Wartosc to para (ptr, len): ptr trafia do vregu
+    # tej wartosci (MIR_SLICE), len do osobnej wartosci zarejestrowanej w
+    # mir_slice_len (MIR_SLICE_LEN). `s.len` czyta te druga, a
+    # `sys.slice_ptr(s)` - ta pierwsza.
+    if k == HIR_SLICE {
+        a_v = mir_build_value(hir_node.a[hir_n], block)
+        if a_v < 0 { return MIR_NONE }
+        b_v = mir_build_value(hir_node.b[hir_n], block)
+        if b_v < 0 { return MIR_NONE }
+        v = mir_new_value(MIR_NONE, ty, MIR_VK_OP, 0)
+        if v < 0 { return MIR_NONE }
+        oi = mir_new_op(MIR_SLICE, ty, v, a_v, b_v, block, hir_node.src_tok[hir_n])
+        if oi == MIR_NONE { return MIR_NONE }
+        mir_op.aux[oi] = hir_node.aux[hir_n]
+        mir_op.flags[oi] = hir_node.flags[hir_n]
+        mir_value.def_op[v] = oi
+        mir_block_add_op(block, oi)
+        # Dlugosc jako osobna wartosc, zeby backend obnizyl ja do wlasnego
+        # slotu i zeby `s.len` mialo cos do odczytania.
+        lv = mir_new_value(MIR_NONE, HIR_TY_I64, MIR_VK_OP, 0)
+        if lv < 0 { return MIR_NONE }
+        oi2 = mir_new_op(MIR_SLICE_LEN, HIR_TY_I64, lv, a_v, b_v, block, hir_node.src_tok[hir_n])
+        if oi2 == MIR_NONE { return MIR_NONE }
+        mir_op.flags[oi2] = hir_node.flags[hir_n]
+        mir_value.def_op[lv] = oi2
+        mir_block_add_op(block, oi2)
+        mir_slice_len.v[v] = lv
+        return v
+    }
+
+    # DLUGOSC WYCINKA `s.len`. Budujemy wartosc wycinka (ktora emituje
+    # MIR_SLICE i MIR_SLICE_LEN), a potem zwracamy wartosc dlugosci
+    # zarejestrowana w mir_slice_len. Bez tego `s.len` czytaloby wskaznik
+    # zamiast dlugosci.
+    if k == HIR_SLICE_LEN {
+        sv = mir_build_value(hir_node.a[hir_n], block)
+        if sv < 0 { return MIR_NONE }
+        lv = mir_slice_len.v[sv]
+        if lv < 0 { return MIR_NONE }
+        return lv
     }
 
     if k == HIR_UNOP {
@@ -491,7 +538,13 @@ fn mir_build_fn_body(hir_from: i64, hir_to: i64, src_tok: i64) -> i64 {
         # dawalo `return a + b` na niezsunietych slotach, a `a`/`b` czytaly
         # smieci z ramki (wynik 0 albo losowa wartosc). To samo dotyczylo
         # akumulatora w ciele petli.
-        if k == HIR_CONST or k == HIR_VAR or k == HIR_BINOP or k == HIR_CMP or k == HIR_ASSIGN {
+        # HIR_CALL MUSI byc w tej liscie. Wywolanie jako OSOBNA instrukcja
+        # (`__mem_st64(p, 42)`, `atomic.store(p, v)`, `os.write(fd, b)`) nie
+        # bylo budowane wcale: instrukcja znikala z ciala funkcji, wiec
+        # program nie robil tego, co napisano. Wynik jest nieuzywany, ale
+        # sama operacja ma efekt uboczny - DCE jej nie usunie, bo MIR_CALL
+        # nie jest w `mir_op_is_pure`.
+        if k == HIR_CONST or k == HIR_VAR or k == HIR_BINOP or k == HIR_CMP or k == HIR_ASSIGN or k == HIR_CALL {
             vv = mir_build_value(cur, cur_blk)
             if vv >= 0 { last_val = vv }
         }
