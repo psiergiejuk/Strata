@@ -185,6 +185,8 @@ var g_x86_save_count: i64
 var g_x86_reg_vregs: i64
 var g_x86_cmp_jcc_fused: i64
 var g_x86_tco_cnt: i64
+var g_x86_inlined_calls: i64
+var g_x86_cur_fid: i64
 
 fn x86_slot_disp(sl: i64) -> i64 {
     return 0 - 8 - g_x86_save_count * 8 - sl * 8
@@ -906,7 +908,159 @@ fn x86_lower_intrinsic(iid: i64, oi: i64) -> i64 {
 # wszystkich cial) zadzialalo bez zmian po stronie linkera.
 #
 # Zwraca 0 gdy obnizono, -1 gdy argument nie ma slotu (cos poza podzbiorem).
+# Materializuje operand funkcji lisciowej (stala albo parametr wywolywanej) do rax.
+fn _x86_inl_load_val(mv: i64, cfid: i64, nargs: i64) -> i64 {
+    if mv < 0 or mv >= g_mir_val_cnt { return 0 - 1 }
+    vk = mir_value.kind[mv]
+    if vk == MIR_VK_CONST {
+        x86_mov_rax_imm_opt(mir_value.aux[mv])
+        return 0
+    }
+    if vk == MIR_VK_PARAM {
+        pidx = x86_param_index(cfid, mir_value.aux[mv])
+        if pidx < 0 or pidx >= nargs { return 0 - 1 }
+        s = x86_slot(x86_call_arg.v[pidx])
+        if s < 0 { return 0 - 1 }
+        x86_load_rax_slot(s)
+        return 0
+    }
+    return 0 - 1
+}
+
+# Sprawdza, czy wartosc MIR funkcji lisciowej da sie zmaterializowac z argumentow
+# wywolujacego (stala lub parametr 0..nargs-1), bez emitowania bajtow.
+fn _x86_inl_val_ok(mv: i64, cfid: i64, nargs: i64) -> i64 {
+    if mv < 0 or mv >= g_mir_val_cnt { return 0 }
+    vk = mir_value.kind[mv]
+    if vk == MIR_VK_CONST { return 1 }
+    if vk == MIR_VK_PARAM {
+        pidx = x86_param_index(cfid, mir_value.aux[mv])
+        if pidx >= 0 and pidx < nargs {
+            if x86_slot(x86_call_arg.v[pidx]) >= 0 { return 1 }
+        }
+    }
+    return 0
+}
+
+# Bezposredni inlining funkcji lisciowych (0 lub 1 czysta operacja ALU + RET)
+# bez prologu, epilogu, push/call/add rsp. Zwraca 0 gdy zinlinowano, -1 inaczej.
+fn x86_lower_leaf_inline(oi: i64) -> i64 {
+    if g_mir_fn_cnt <= 0 { return 0 - 1 }
+    name_off = lir_op.b[oi]
+    if name_off < 0 or x86_is_builtin_name(name_off) == 1 { return 0 - 1 }
+    nl = _x86_name_len(name_off)
+    if nl <= 0 { return 0 - 1 }
+
+    # Szukamy funkcji docelowej w mir_fn[].
+    cfi = 0 - 1
+    cfid = 0 - 1
+    fi = 0
+    loop fi < g_mir_fn_cnt {
+        fid = mir_fn.src_fid[fi]
+        if fid >= 0 and fid < g_fn_cnt and fns.length[fid] == nl {
+            if spans_eq(fns.start[fid], nl, name_off, nl) == 1 {
+                cfi = fi; cfid = fid; break
+            }
+        }
+        fi += 1
+    }
+    if cfi < 0 or cfid == g_x86_cur_fid { return 0 - 1 }
+    if irp_fn_incomplete.v[cfid] != 0 { return 0 - 1 }
+
+    # Zbieramy argumenty wywolania (bez wycinkow).
+    nargs = 0
+    p = lir_op.a[oi]
+    loop p >= 0 {
+        if p >= 65536 or nargs >= 64 { return 0 - 1 }
+        if lir_arg_is_slice.v[p] == 1 { return 0 - 1 }
+        x86_call_arg.v[nargs] = lir_arg.val[p]
+        nargs += 1
+        p = lir_arg.next[p]
+    }
+    if nargs != x86_param_count(cfid) { return 0 - 1 }
+
+    # Funkcja musi miec dokladnie 1 blok i 1..2 aktywne operacje (op + RET lub sam RET).
+    entry_b = mir_fn.entry[cfi]
+    if entry_b < 0 { return 0 - 1 }
+    op0 = 0 - 1
+    ret_op = 0 - 1
+    cnt = 0
+    mi = 0
+    loop mi < g_mir_op_cnt {
+        mop = mir_op.op[mi]
+        if mop != MIR_NOP {
+            mb = mir_op.block[mi]
+            if mb >= 0 and mir_block.fn_id[mb] == cfi {
+                if mb != entry_b { return 0 - 1 }
+                cnt += 1
+                if cnt > 2 { return 0 - 1 }
+                if mop == MIR_RET { ret_op = mi } else { op0 = mi }
+            }
+        }
+        mi += 1
+    }
+    if ret_op < 0 { return 0 - 1 }
+    sd = x86_slot(lir_op.dst[oi])
+    if sd < 0 { return 0 - 1 }
+
+    # Przypadek 0 operacji: `return x` lub `return 42`.
+    if cnt == 1 {
+        rv = mir_op.a[ret_op]
+        if _x86_inl_val_ok(rv, cfid, nargs) == 0 { return 0 - 1 }
+        if _x86_inl_load_val(rv, cfid, nargs) < 0 { return 0 - 1 }
+        x86_store_rax_slot(sd)
+        g_x86_inlined_calls = g_x86_inlined_calls + 1
+        return 0
+    }
+
+    # Przypadek 1 operacji ALU/unarnej + RET jej wyniku.
+    if op0 < 0 or mir_op.a[ret_op] != mir_op.dst[op0] { return 0 - 1 }
+    cop = mir_op.op[op0]
+    va = mir_op.a[op0]
+    vb = mir_op.b[op0]
+    if cop == MIR_NEG or cop == MIR_NOT {
+        if mir_op.ty[op0] == HIR_TY_F64 { return 0 - 1 }
+        if _x86_inl_val_ok(va, cfid, nargs) == 0 { return 0 - 1 }
+        _x86_inl_load_val(va, cfid, nargs)
+        if cop == MIR_NEG { x86_neg_rax() } else { x86_not_rax() }
+        x86_store_rax_slot(sd)
+        g_x86_inlined_calls = g_x86_inlined_calls + 1
+        return 0
+    }
+    if cop != MIR_ADD and cop != MIR_SUB and cop != MIR_MUL and cop != MIR_AND and cop != MIR_OR and cop != MIR_XOR {
+        return 0 - 1
+    }
+    if mir_op.ty[op0] == HIR_TY_F64 { return 0 - 1 }
+    if _x86_inl_val_ok(va, cfid, nargs) == 0 or _x86_inl_val_ok(vb, cfid, nargs) == 0 { return 0 - 1 }
+
+    # Szybka sciezka reg-reg gdy `b` jest parametrem w r12..r15 wywolujacego.
+    done_reg = 0
+    if mir_value.kind[vb] == MIR_VK_PARAM {
+        pb = x86_param_index(cfid, mir_value.aux[vb])
+        sb = x86_slot(x86_call_arg.v[pb])
+        if sb >= 100000 {
+            _x86_inl_load_val(va, cfid, nargs)
+            done_reg = x86_op_rax_reg(cop, sb - 100000)
+        }
+    }
+    if done_reg == 0 {
+        _x86_inl_load_val(vb, cfid, nargs)
+        emit_hex("4889C1")   # mov rcx, rax
+        _x86_inl_load_val(va, cfid, nargs)
+        if cop == MIR_ADD { x86_add_rax_rcx() }
+        if cop == MIR_SUB { x86_sub_rax_rcx() }
+        if cop == MIR_MUL { x86_imul_rax_rcx() }
+        if cop == MIR_AND { x86_and_rax_rcx() }
+        if cop == MIR_OR { x86_or_rax_rcx() }
+        if cop == MIR_XOR { x86_xor_rax_rcx() }
+    }
+    x86_store_rax_slot(sd)
+    g_x86_inlined_calls = g_x86_inlined_calls + 1
+    return 0
+}
+
 fn x86_lower_call(oi: i64) -> i64 {
+    if x86_lower_leaf_inline(oi) == 0 { return 0 }
     # Wbudowane funkcje kompilatora: emitujemy bajty bezposrednio i NIE
     # rejestrujemy relokacji. Legacy robi to samo (parse_builtin_atomic),
     # wiec resolver nie ma prawa ich zobaczyc - gdyby zobaczyl, rzucilby
@@ -1940,6 +2094,8 @@ fn x86_lower_all() -> i64 {
     g_x86_reg_vregs = 0
     g_x86_cmp_jcc_fused = 0
     g_x86_tco_cnt = 0
+    g_x86_inlined_calls = 0
+    g_x86_cur_fid = 0 - 1
     g_x86_save_count = 0
     i = 0
     loop i < g_lir_vreg_cnt {
@@ -2030,6 +2186,7 @@ fn x86_lower_all() -> i64 {
             ok = 1
 
             g_x86_slot_cnt = 0
+            g_x86_cur_fid = fid
             g_x86_save_count = x86_fn_needed_saves(fi)
             x86_fn_prologue(0)
             frame_patch_pos = g_code_len - 4

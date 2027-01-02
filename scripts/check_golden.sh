@@ -352,12 +352,11 @@ function file_limit(p) {
     # tego backend rejestrowal relokacje, ktorych resolver legacy nie potrafi
     # rozwiazac, i CAŁY program padal `E2002`. Plus poprawione zlecenie zapisu
     # do bufora/kolumny (`48 89 14 C1` zamiast `48 89 04 D1`).
-    # 3340 (było 3260/3140): `61_x86_backend.core` dostał optymalizacje kodowania x86
-    # (bezpośrednie operacje reg-reg `add/sub/imul/and/or/xor/cmp rax, r12..r15`,
-    # fuzję `cmp+jcc` `x86_lower_cmp_br`, `x86_load_rcx_slot`, `x86_push_slot`,
-    # kompaktowe stałe `x86_mov_rax_imm_opt`, selektywne zapisywanie `r12..r15`
-    # `x86_fn_needed_saves`, ramkę per funkcja oraz bezpośredni TCO `x86_lower_tco`).
-    if (p == "compiler/src/61_x86_backend.core") return 3340
+    # 3480 (było 3340): `61_x86_backend.core` dostał optymalizacje kodowania x86
+    # (reg-reg ALU/CMP/COPY, fuzję `cmp+jcc`, kompaktowe stałe, selektywne `r12..r15`,
+    # ramkę per funkcja, bezpośredni TCO `x86_lower_tco` oraz inlining funkcji
+    # liściowych `x86_lower_leaf_inline`).
+    if (p == "compiler/src/61_x86_backend.core") return 3480
     # 1600 (było 1550, czyli limit domyślny): `57_ir_pipeline.core` dostał
     # rozpoznanie parametru-slicy (`_irp_slice_param_count`) i odmowę dla funkcji
     # z nim przy wiecej niz jednym parametrze. Sciezka IR nie obsluguje tlustych
