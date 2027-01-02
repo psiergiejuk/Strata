@@ -511,6 +511,48 @@ fn main() {
 exit(main())
 CORE
 
+# --- Parametr-slica przy wiecej niz jednym parametrze (krok 24) --------------
+# Sciezka IR nie obsluguje tlustych wskaznikow: wywolujacy przepycha slica jako
+# JEDEN slot, a wywolywany czyta sloty po indeksie parametru. Przy jednym
+# parametrze to sie zgadza, przy dwoch odczyt trafia w obcy slot i funkcja
+# EMITUJE ZLY KOD - bez zadnej odmowy, bez diagnozy. Te przypadki sa tu po to,
+# zeby taki blad nie wrócil jako "dziala, tylko licz zle".
+
+run_case "two slice params: a.len" <<'CORE'
+fn g(a: []u8, b: []u8) -> i64 {
+    return a.len
+}
+exit(g("abcdefghij", "xy"))
+CORE
+
+run_case "two slice params: b.len" <<'CORE'
+fn g(a: []u8, b: []u8) -> i64 {
+    return b.len
+}
+exit(g("abcdefghij", "xy"))
+CORE
+
+run_case "int param beside a slice param keeps its value" <<'CORE'
+fn g(n: i64, s: []u8) -> i64 {
+    return n
+}
+exit(g(7, "abcdefghij"))
+CORE
+
+run_case "slice param beside an int param keeps its length" <<'CORE'
+fn g(s: []u8, n: i64) -> i64 {
+    return s.len
+}
+exit(g("abcdefghij", 7))
+CORE
+
+run_case "a single slice param still works on the IR path" <<'CORE'
+fn f(s: []u8) -> i64 {
+    return s.len
+}
+exit(f("abcdef"))
+CORE
+
 echo "---"
 echo "ir_diff_exec: PASS=$pass FAIL=$fail GAP=$gap SKIP=$skip"
 [ "$fail" -eq 0 ]

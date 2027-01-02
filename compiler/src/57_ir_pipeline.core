@@ -289,6 +289,51 @@ fn irp_mark_incomplete(fi: i64, reason: i64, tok_off: i64, tok_len: i64) -> i64 
     return 0
 }
 
+# Liczba parametrow funkcji, ktora ma parametr typu slica (`[]u8` i pokrewne).
+# Zwraca 0 gdy zadnego slca nie ma, albo liczbe parametrow gdy jest.
+#
+# DLACZEGO TO ODMOWA, A NIE OBJAW: sciezka IR nie obsluguje tlustych wskaznikow
+# (fat pointer) w parametrach. Wywolujacy przepycha slica jako JEDEN slot, a
+# wywolywany czyta sloty po indeksie parametru - przy jednym parametrze to sie
+# przypadkowo zgadza, przy dwoch i wiecej odczyt trafia w obcy slot. Sprawdzone:
+#
+#   fn g(a: []u8, b: []u8) -> i64 { return a.len }   legacy 10,  IR 2
+#   fn g(a: []u8, b: []u8) -> i64 { return b.len }   legacy  2,  IR 162
+#   fn g(n: i64, s: []u8) -> i64 { return n }        legacy  7,  IR 10
+#   fn g(s: []u8, n: i64) -> i64 { return s.len }    legacy 10,  IR 7
+#
+# To jest najgorszy mozliwy rodzaj bledu: funkcja jest EMITOWANA (emitted=1),
+# program sie kompiluje i startuje, tylko liczy zle. Odmowa cofa taka funkcje
+# do kopii legacy, ktora liczy dobrze - to jest zamiana cichego bledu na
+# gdzienie widoczna decyzje. Pelna obsluga tlustych wskaznikow (wywolujacy
+# pushuje ptr i len, wywolywany liczy sloty z uwzglednieniem szerokosci) to
+# osobny krok.
+#
+# Rozpoznanie: typ slica to `TOK_LBRACKET` (30) bezposrednio przed
+# `TOK_RBRACKET` (31) - pusta para nawiasow. `[8]i64` (tablica) ma w srodku
+# liczbe, wiec NIE jest slca i nie powinno byc odmawiane.
+fn _irp_slice_param_count(ts: i64, te: i64) -> i64 {
+    ti = ts
+    # Do pierwszego `(`.
+    loop ti < te {
+        if tok.kind[ti] == TOK_LPAREN { ti += 1; break }
+        ti += 1
+    }
+    if ti >= te { return 0 }
+    nparams = 0
+    has_slice = 0
+    loop ti < te {
+        if tok.kind[ti] == TOK_RPAREN { break }
+        if tok.kind[ti] == TOK_COMMA { nparams = nparams + 1 }
+        if tok.kind[ti] == TOK_LBRACKET and ti + 1 < te and tok.kind[ti + 1] == TOK_RBRACKET {
+            has_slice = 1
+        }
+        ti += 1
+    }
+    if has_slice == 0 { return 0 }
+    return nparams + 1
+}
+
 fn _irp_build_fn_hir(fi: i64) -> i64 {
     ts = fns.tok_start[fi]
     te = fns.tok_end[fi]
@@ -316,6 +361,12 @@ fn _irp_build_fn_hir(fi: i64) -> i64 {
     # `s.len` w funkcji B moglo trafic na wycinek o tej samej nazwie
     # z funkcji A i zbudowac wskaznik do obcego bufora.
     g_hir_slice_var_cnt = 0
+    # Parametr-slica przy wiecej niz jednym parametrze daje ZLY kod, nie
+    # odmowe - patrz _irp_slice_param_count(). Odmawiamy, zeby funkcja wrocila
+    # do kopii legacy, ktora liczy poprawnie.
+    if _irp_slice_param_count(ts, te) > 1 {
+        irp_mark_incomplete(fi, 11, 0, 0)
+    }
     # Zakres wezlow HIR tej funkcji. Ustawiamy PRZED parsowaniem naglowka,
     # bo galaz ciala-wyrazenia (`fn f() = wyrazenie`) wychodzi wczesniej i
     # potrzebuje tej wartosci do policzenia zbudowanych wezlow.
@@ -1426,6 +1477,59 @@ test "optimisations: the allocation stage runs after lowering" {
     n = ir_pipeline_build()
     assert(n >= 0)
     assert(g_irp_errors == 0)
+}
+
+test "_irp_slice_param_count: []u8 counts as a slice, [8]i64 does not" {
+    # Pusta para nawiasow (`[]`) to slca - tlusty wskaznik, ktorego sciezka IR
+    # nie obsluguje. `[8]i64` to tablica i jest OK. Bez rozroznienia kazda
+    # funkcja z tablica w parametrach bylaby odmawiana.
+    #   fn f(s: []u8)        -> 1 parametr, jest slca
+    #   fn f(a: []u8, b: []u8) -> 2 parametry, jest slca
+    #   fn f(a: [8]i64)      -> 1 parametr, slca NIE
+    #   fn f(n: i64)         -> 1 parametr, slca NIE
+    src[3000] = 102
+    src[3001] = 110
+    g_tok_cnt = 12
+    tok.kind[0] = TOK_IDENT
+    tok.start[0] = 3000
+    tok.length[0] = 2
+    tok.kind[1] = TOK_LPAREN
+    tok.kind[2] = TOK_IDENT
+    tok.start[2] = 3001
+    tok.length[2] = 1
+    tok.kind[3] = TOK_COLON
+    tok.kind[4] = TOK_LBRACKET
+    tok.kind[5] = TOK_RBRACKET
+    tok.kind[6] = TOK_IDENT
+    tok.start[6] = 3000
+    tok.length[6] = 2
+    tok.kind[7] = TOK_RPAREN
+    tok.kind[8] = TOK_LBRACE
+    tok.kind[9] = TOK_RBRACE
+    tok.kind[10] = TOK_EOF
+    g_fn_cnt = 0
+    # `fn f(s: []u8) {}` - jeden parametr.
+    assert(_irp_slice_param_count(0, 11) == 1)
+    # Ten sam slca, ale drugi parametr: teraz odmowa.
+    tok.kind[7] = TOK_COMMA
+    tok.kind[8] = TOK_IDENT
+    tok.start[8] = 3001
+    tok.length[8] = 1
+    tok.kind[9] = TOK_COLON
+    tok.kind[10] = TOK_IDENT
+    tok.start[10] = 3000
+    tok.length[10] = 2
+    tok.kind[11] = TOK_RPAREN
+    assert(_irp_slice_param_count(0, 12) == 2)
+    # Tablica `[8]i64` - nie slca, 0 = brak slca.
+    tok.kind[5] = TOK_INT
+    tok.ival[5] = 8
+    assert(_irp_slice_param_count(0, 12) == 0)
+    # Zwykly parametr - tez brak slca.
+    tok.kind[4] = TOK_IDENT
+    tok.start[4] = 3000
+    tok.length[4] = 2
+    assert(_irp_slice_param_count(0, 12) == 0)
 }
 
 test "incomplete fn: print and core1 mark the function incomplete for IR refusal" {

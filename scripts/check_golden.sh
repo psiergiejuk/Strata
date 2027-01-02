@@ -312,6 +312,17 @@ function file_limit(p) {
     # bo kolejne operacje (`f64_sqrt`, `f64_abs`, `f64_bits`, `f64_from_bits`,
     # `__mem_copy`) dochodzą do tej samej warstwy, nie do nowego modułu.
     if (p == "compiler/src/61_x86_backend.core") return 2750
+    # 1600 (było 1550, czyli limit domyślny): `57_ir_pipeline.core` dostał
+    # rozpoznanie parametru-slicy (`_irp_slice_param_count`) i odmowę dla funkcji
+    # z nim przy wiecej niz jednym parametrze. Sciezka IR nie obsluguje tlustych
+    # wskaznikow: wywolujacy przepycha slica jako JEDEN slot, a wywolywany czyta
+    # sloty po indeksie parametru, wiec przy dwoch parametrach odczyt trafia w
+    # obcy slot i funkcja EMITUJE ZLY KOD bez zadnej diagnozy (sprawdzone:
+    # `g(a,b) { return a.len }` dawalo legacy=10, IR=2). Odmowa cofa taka
+    # funkcje do kopii legacy, ktora liczy dobrze - to zamiana cichego bledu na
+    # widoczna decyzje. Plik ma 1575 linii; pelna obsluga tlustych wskaznikow
+    # to osobny krok i nie powinna tu rosnac.
+    if (p == "compiler/src/57_ir_pipeline.core") return 1600
     return 1550
 }
 function fn_limit(name) {
