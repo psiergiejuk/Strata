@@ -65,6 +65,11 @@ var TOK_COLON: i64 = 16
 var TOK_ARROW: i64 = 17
 var TOK_EQEQ: i64 = 18
 var TOK_NEQ: i64 = 19
+# Operator `!` (negacja logiczna). Leksykon nadaje mu 33 - ten sam numer,
+# co `+=` (TOK_PLUS_EQ), bo tokeny rozni sie tylko przez kontekst: 33 w
+# leksykonie to "nie-pary operator", a parser rozstrzyga to po nastepniku.
+# W podzbiorze HIR nie rozrozniamy tego - `!` w wyrazeniu to negacja.
+var TOK_BANG: i64 = 33
 var TOK_LT: i64 = 20
 var TOK_LE: i64 = 21
 var TOK_GT: i64 = 22
@@ -115,6 +120,14 @@ fn hir_binop_kind(tidx: i64) -> i64 {
     if k == TOK_STAR { return 3 }
     if k == TOK_SLASH { return 4 }
     if k == TOK_PERCENT { return 5 }
+    # Operatory bitowe i przesuniecia (Faza 6). Bez nich `a & 1`, `a >> 2`,
+    # `a | b` odmawialo cala funkcje, a to byl jeden z najwiekszych blokow
+    # odmow (131 zgonow na `&` i 14 na `|` w samych przykladach).
+    if k == TOK_AMP { return 6 }
+    if k == TOK_PIPE { return 7 }
+    if k == TOK_CARET { return 8 }
+    if k == TOK_SHL { return 9 }
+    if k == TOK_SHR { return 10 }
     return 0
 }
 
@@ -190,6 +203,16 @@ fn hir_build_primary(tidx: i64) -> i64 {
         # Nawiasy nie tworza wlasnego wezla - grupuja tylko wyrazenie.
         return inner
     }
+    # Operator jednoargumentowy: `-x` i `!x`. Bez tej galazi kazdy program
+    # z negacja (`return -x` w std/math.core) odmawial cala funkcje.
+    if k == TOK_MINUS or k == TOK_BANG {
+        val = hir_build_primary(tidx + 1)
+        if val < 0 { return 0 - 1 }
+        uk = 0
+        if k == TOK_MINUS { uk = 1 }
+        if k == TOK_BANG { uk = 2 }
+        return hir_new(HIR_UNOP, hir_node.ty[val], val, HIR_NO_OPERAND, uk, tidx, HIR_F_PURE)
+    }
     if k == TOK_IDENT {
         # Identyfikator bezposrednio przed `(` to wywolanie funkcji, nie zmienna.
         # Rozpoznajemy to tutaj, zeby wyrazenia typu `f(x) + 1` dzialaly bez
@@ -249,9 +272,42 @@ fn hir_build_expr(tidx: i64) -> i64 {
     if ck > 0 {
         rhs = hir_build_arith(op_t + 1)
         if rhs < 0 { return 0 - 1 }
-        return hir_new(HIR_CMP, HIR_TY_BOOL, lhs, rhs, ck, op_t, HIR_F_PURE)
+        lhs = hir_new(HIR_CMP, HIR_TY_BOOL, lhs, rhs, ck, op_t, HIR_F_PURE)
+        op_t = g_hir_end
+        if op_t >= g_tok_cnt { return lhs }
+        # Lancuch porownan: `a < b and b < c`, `a == 1 or b == 2`. Bez tej
+        # petli pierwsze porownanie bylo jedyne, a reszta wyrazenia ladowala
+        # sie jako osobny wezel - warunek `if` byl wtedy nieprawdziwy, a
+        # funkcja odmawiala (to byla najwieksza pojedyncza przyczyna odmow).
+        if hir_logop_kind(op_t) == 0 { return lhs }
+        loop {
+            lk = hir_logop_kind(g_hir_end)
+            if lk == 0 { return lhs }
+            rop_t = g_hir_end
+            rhs = hir_build_arith(rop_t + 1)
+            if rhs < 0 { return 0 - 1 }
+            ck2 = hir_cmp_kind(g_hir_end)
+            if ck2 > 0 {
+                rhs2 = hir_build_arith(g_hir_end + 1)
+                if rhs2 < 0 { return 0 - 1 }
+                rhs = hir_new(HIR_CMP, HIR_TY_BOOL, rhs, rhs2, ck2, g_hir_end, HIR_F_PURE)
+            }
+            bk = 6
+            if lk == 2 { bk = 7 }
+            lhs = hir_new(HIR_BINOP, HIR_TY_BOOL, lhs, rhs, bk, rop_t, HIR_F_PURE)
+        }
     }
     return lhs
+}
+
+# Operatory logiczne: `and` (nr 1) i `or` (nr 2), po slowie kluczowym.
+# Nie ma osobnych tokenow - leksykon daje IDENT, wiec rozpoznajemy po tresci.
+fn hir_logop_kind(tidx: i64) -> i64 {
+    if tidx >= g_tok_cnt { return 0 }
+    if tok.kind[tidx] != TOK_IDENT { return 0 }
+    if _hir_tok_is_kw(tidx, "and") == 1 { return 1 }
+    if _hir_tok_is_kw(tidx, "or") == 1 { return 2 }
+    return 0
 }
 
 # Buduje instrukcje `return` jako HIR_RET. Dla bare return a=-1, dla

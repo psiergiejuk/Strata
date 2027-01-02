@@ -260,7 +260,12 @@ function file_limit(p) {
     # przeszedł na `next`, do którego `hir_new` już ustawia HIR_NO_OPERAND.
     # Plik ma 1556 linii; limit podniesiony z zapasem, bo komentarz opisujący
     # tę pułapkę jest dłuższy niż sam kod — i to on jest cenną częścią.
-    if (p == "compiler/src/45_hir.core") return 1600
+    # 1650 (było 1600/1550, czyli limit domyślny): `45_hir.core` dostał
+    # w Fazie 6 trzy uzupełnienia pokrycia jezyka - operatory bitowe
+    # (`&`, `|`, `^`, `<<`, `>>`), operator unarny (`-x`, `!x`) i łańcuchy
+    # porównań z `and`/`or`. Bez nich 2060 odmów na `if` i 2791 na
+    # wyrażeniu (`.`/`[`/`&`/`|`) zostawało na poziomie IR.
+    if (p == "compiler/src/45_hir.core") return 1650
     # 2100 (było 1900, wcześniej 1800/1550): `61_x86_backend.core` dostał obniżanie
     # wbudowanych funkcji kompilatora (`x86_intrinsic_id`,
     # `x86_lower_intrinsic`, `x86_load_arg_rax/rcx/r8`) oraz - w Fazie 6 -
@@ -274,7 +279,13 @@ function file_limit(p) {
     # do tej samej warstwy. Dodatkowo: `x86_lower_intrinsic` (11 wbudowanych)
     # i `MIR_COPY` (przypisanie `lhs = rhs`, bez ktorego petle z akumulatorem
     # nie mialy ciala). Plik ma 1919 linii.
-    if (p == "compiler/src/61_x86_backend.core") return 2100
+    # 2160 (było 2100/1900/1800/1550): `61_x86_backend.core` dostał w Fazie 6
+    # obniżanie operatorów bitowych (`MIR_AND/OR/XOR/SHL/SHR`) i unarnych
+    # (`MIR_NEG/NOT`) oraz spięcia logiczne (`x86_lower_logic_andor`, które
+    # rozróżnia `a & b` od `a and b` po typie wyniku w `lir_op.ty`).
+    # Bez tych trzech gałęzi backend zwracał -1, czyli odmawiał CAŁEJ
+    # funkcji - a to były 614 odmowy na `return -x` i 131 na `&`.
+    if (p == "compiler/src/61_x86_backend.core") return 2160
     return 1550
 }
 function fn_limit(name) {

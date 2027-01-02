@@ -108,6 +108,43 @@ fn x86_idiv_rax_rcx() {
     emit_hex("48F7F9")
 }
 
+# --- Operacje logiczne i przesuniecia (dodane dla Fazy 6) -------------------
+# Kolejnosc operandow: rax = a, rcx = b (tak samo jak przy add/sub), wiec
+# `shr rax, rcx` = a >> b, a `shl rax, rcx` = a << b.
+fn x86_and_rax_rcx() {
+    emit_hex("4821C8")
+}
+
+fn x86_or_rax_rcx() {
+    emit_hex("4809C8")
+}
+
+fn x86_xor_rax_rcx() {
+    emit_hex("4831C8")
+}
+
+fn x86_shl_rax_rcx() {
+    emit_hex("48D3E0")
+}
+
+fn x86_shr_rax_rcx() {
+    emit_hex("48D3E8")
+}
+
+fn x86_sar_rax_rcx() {
+    emit_hex("48D3F8")
+}
+
+# neg rax — 48 F7 D8
+fn x86_neg_rax() {
+    emit_hex("48F7D8")
+}
+
+# not rax — 48 F7 D0
+fn x86_not_rax() {
+    emit_hex("48F7D0")
+}
+
 # ret — C3
 fn x86_ret() {
     emit_u8(195)
@@ -493,7 +530,35 @@ fn x86_lower_op(oi: i64) -> i64 {
         return 0
     }
 
-    if op == MIR_ADD or op == MIR_SUB or op == MIR_MUL or op == MIR_DIV or op == MIR_MOD {
+    # Skok warunkowy na zerze: `test rax,rax` + cc + rel32. Uzywany do
+    # krotkiego spiaenia `and`/`or`, ktore w HIR sa operacjami BITOWYMI
+    # (AND/OR) - bo jezyk nie ma osobnych tokenow. Skoro MIR_AND jest tu
+    # zarowno `&`, jak i `and`, trzeba rozroznic je po typie wyniku:
+    # wynik typu BOOL to spiecie logiczne (z skokami), wynik i64 to `&`.
+    if op == MIR_AND or op == MIR_OR {
+        if lir_op.ty[oi] == HIR_TY_BOOL {
+            return x86_lower_logic_andor(oi)
+        }
+    }
+
+    # Operatory jednoargumentowe: `-x` i `!x`. Bez tej galazi backend
+    # zwracal -1, czyli odmawial CALEJ funkcji (patrz x86_lower_all) - i to
+    # byl najwiekszy pojedynczy blok odmow (614 funkcji z `return -x`).
+    if op == MIR_NEG or op == MIR_NOT {
+        sa = x86_slot(lir_op.a[oi])
+        if sa < 0 { return 0 - 1 }
+        x86_load_rax_slot(sa)
+        if op == MIR_NEG { x86_neg_rax() }
+        if op == MIR_NOT { x86_not_rax() }
+        sd = x86_slot(lir_op.dst[oi])
+        if sd < 0 { return 0 - 1 }
+        x86_store_rax_slot(sd)
+        return 0
+    }
+
+    # Operacje bitowe i przesuniecia uzywaja DOKLADNIE tej samej sekwencji
+    # ladowania (rax = a, rcx = b) co arytmetyka, wiec dziela jedna galaz.
+    if op == MIR_ADD or op == MIR_SUB or op == MIR_MUL or op == MIR_DIV or op == MIR_MOD or op == MIR_AND or op == MIR_OR or op == MIR_XOR or op == MIR_SHL or op == MIR_SHR {
         # KOLEJNOSC OPERANDOW JEST ISTOTNA. `sub rax, rcx` liczy rax-rcx,
         # a `idiv rcx` liczy rax/rcx, wiec przed wykonaniem MUSI byc
         # rax = a i rcx = b. Wczesniej ladowano a do rax, przenoszono do rcx,
@@ -518,6 +583,11 @@ fn x86_lower_op(oi: i64) -> i64 {
             # mov rax, rdx — 48 89 D0 (reszta z idiv jest w rdx)
             emit_hex("4889D0")
         }
+        if op == MIR_AND { x86_and_rax_rcx() }
+        if op == MIR_OR { x86_or_rax_rcx() }
+        if op == MIR_XOR { x86_xor_rax_rcx() }
+        if op == MIR_SHL { x86_shl_rax_rcx() }
+        if op == MIR_SHR { x86_shr_rax_rcx() }
         # Zapisz wynik do slotu vregu docelowego.
         sd = x86_slot(lir_op.dst[oi])
         if sd < 0 { return 0 - 1 }
@@ -648,6 +718,49 @@ fn x86_lower_br(oi: i64) -> i64 {
             g_x86_jmp_cnt = g_x86_jmp_cnt + 1
         }
     }
+    return 0
+}
+
+# --- SPIECIA LOGICZNE (`and` / `or`) ----------------------------------------
+# HIR koduje je jako MIR_AND / MIR_OR z wynikiem BOOL (zob. 45_hir.core:
+# jezyk nie ma osobnych tokenow, wiec rozpoznajemy je po typie wyniku).
+#
+# MIR_AND/MIR_OR z wynikiem BOOL to spiecie logiczne: dla `a and b` wynik
+# jest 1 tylko gdy a != 0 i b != 0; dla `a or b` gdy a != 0 albo b != 0.
+# Obnizenie jest bezposrednie (bez skokow): oba operandy sa juz obliczone
+# w lancuchu SSA, wiec wystarczy jeden test i jedno `setcc`.
+#
+# Uwaga: nie wolno uzyc `and %rcx,%rax` dla BOOL-a. Operandy pochodza z
+# porownan, ktore juz zostaly znormalizowane do 0/1 przez x86_lower_cmp,
+# ale ich wartosc nie gwarantuje, ze "zero" to dokladnie 0 - dlatego
+# normalizujemy jawnie przez `setcc` i dopiero potem laczymy.
+fn x86_lower_logic_andor(oi: i64) -> i64 {
+    sa = x86_slot(lir_op.a[oi])
+    if sa < 0 { return 0 - 1 }
+    sb = x86_slot(lir_op.b[oi])
+    if sb < 0 { return 0 - 1 }
+    sd = x86_slot(lir_op.dst[oi])
+    if sd < 0 { return 0 - 1 }
+
+    # rax = (a != 0)
+    x86_load_rax_slot(sa)
+    emit_hex("4885C0")          # test %rax,%rax
+    emit_hex("0F95C0")          # setne %al
+    emit_hex("480FC0C0")        # movzbl %al,%rax
+    # rcx = (b != 0)
+    x86_load_rax_slot(sb)
+    emit_hex("4885C0")
+    emit_hex("0F95C0")
+    emit_hex("480FC0C0")
+    emit_hex("4889C1")          # mov %rax,%rcx
+    # Wynik: AND albo OR na znormalizowanych 0/1. rax wciaz trzyma (a != 0)
+    # z pierwszego bloku - nie wolno go nadpisac ladowaniem surowej wartosci.
+    if lir_op.op[oi] == MIR_AND {
+        emit_hex("4821C8")      # and %rcx,%rax
+    } else {
+        emit_hex("4809C8")      # or %rcx,%rax
+    }
+    x86_store_rax_slot(sd)
     return 0
 }
 

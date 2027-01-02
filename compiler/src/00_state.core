@@ -120,6 +120,10 @@ var g_irp_tir_nodes: i64
 # 1 = backend IR ma REALNIE dostarczyc kod zamiast byc wyrzuconym.
 # Domyslnie 0: sciezka produkcyjna nie jest naruszona.
 var g_ir_emit: i64
+# Flaga --ir-stats: po obnizeniu wypisuje na stderr statystyki sciezki IR
+# (funkcje, odmowy, operacje MIR/LIR). Sluzy do mierzenia postepu Fazy 6 -
+# liczby odmow backendu IR, ktora ma spasc do 0 na wszystkich przykladach.
+var g_ir_stats: i64
 # 1 = wypisac graf TIR (tir_dump) po etapie 4 pipeline'u. Flaga --tir-dump.
 var g_tir_dump: i64
 # 1 = wypisac szereg jader TIR (tir_emit_dump) zamiast grafu wezlow.
@@ -815,6 +819,10 @@ table lir_vreg[131072] {
 }
 table lir_op[131072] {
     op: i64
+    # Typ wyniku operacji (HIR_TY_*). Bez niego backend nie moze
+    # rozroznic `a & b` (wynik i64) od `a and b` (wynik BOOL): HIR koduje
+    # oba jako MIR_AND/MIR_OR, bo jezyk nie ma osobnych tokenow.
+    ty: i64
     dst: i64
     a: i64
     b: i64
@@ -944,6 +952,15 @@ table irp_orig_fn_code_off[4096] { v: i64 }
 # funkcji, zeby nie nadpisac fns.code_off niepelna kopia - legacy juz ja
 # wyemitowalo i pozostaje aktywne.
 table irp_fn_incomplete[4096] { v: i64 }
+# Powod odmowy funkcji przez backend IR (--ir-stats). 0 = brak, 1 = core1 fn,
+# 2 = print, 3 = token spoza podzbioru, 4 = return, 5 = przypisanie,
+# 6 = if, 7 = for, 8 = loop, 9 = wyrazenie. Wraz z off/len pozwala zliczyc,
+# ktore konstrukcje jezyka realnie blokuja pokrycie Fazy 6.
+table irp_fn_reason[4096] { v: i64 }
+table irp_fn_tok[4096] { off: i64, len: i64 }
+# Bufor roboczy do wypisania tekstu tokenu (--ir-stats). Musi byc `buf`,
+# nie `table`: file_write_buf przyjmuje adres bufora bajtow.
+buf g_irp_stats_buf[128]
 var g_irp_snap_fn_cnt: i64
 var g_irp_snap_valid: i64
 # 0 = brak flagi GPU (domyslny CPU), 1 = --vulkan, 2 = --cuda.
