@@ -1167,14 +1167,32 @@ so the dead state is observable from outside instead of only the correct one.
   register a `call_relocs` entry — the legacy resolver has no symbol for them
   and would report `E2002`.
 
-  **Compiling is not the same as running.** A spot check of hand-written
-  programs shows the IR backend still miscompiles constructs the 42 examples
-  do not exercise: a `core1 fn` (`slice_ptr`) plus a print segfaults, and a
-  stack array with indexed assignment segfaults. The 42 examples agree with
-  the legacy binary on exit status, which is a weak signal — several exit
-  early or crash identically. **Treat `--ir-emit` as a coverage report, not a
-  supported path.** The honest next step is differential *stdout* comparison,
-  not more examples.
+  **Compiling is not the same as running, and the reason is structural.**
+  `ir_pipeline_run()` is called from `40_stmt_fn.core` *after* the legacy
+  codegen has already emitted every function body into the shared code buffer.
+  With `--ir-emit`, `x86_lower_all()` then appends the IR copies and repoints
+  `fns.code_off[fid]` at them. So the artifact contains **both** copies of
+  every function, and the entry stub calls whichever `fns.code_off` says.
+  That works exactly when the IR can represent the function — and silently
+  produces a broken binary when it cannot, because the IR copy simply lacks
+  the construct.
+
+  Four constructs are known to be missing, each now a named case in
+  `scripts/ir_diff_exec.sh` (reported as `GAP`, not `FAIL`, so the gate stays
+  green without hiding the hole):
+
+  | construct | why the IR copy is wrong |
+  |---|---|
+  | `print` | parser-level builtin (`41_stmt_parts.core`), not a call — produces no HIR, so the write syscall is absent |
+  | `core1 fn` | inline assembly has no HIR representation; the body is an empty stub |
+  | `a[i] = v` / `a[i]` | `HIR_INDEX` is not lowered; store and load both disappear |
+  | (any construct outside the vertical slice) | same shape: dropped, not refused |
+
+  The 42 examples agree with the legacy binary on exit status, which is a weak
+  signal — several exit early or crash identically. **Treat `--ir-emit` as a
+  coverage report, not a supported path.** The fix is not more examples: it is
+  making the IR backend *refuse* a function it cannot lower (so the legacy copy
+  stays the one that is called) instead of emitting a partial copy.
 - Differential execution: 30/30 cases pass (`scripts/ir_diff_exec.sh`).
 - Self-tests: 211/211 pass.
 - Bootstrap: fixed point reached after 2 stages.

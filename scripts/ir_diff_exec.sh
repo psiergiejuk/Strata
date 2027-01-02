@@ -30,6 +30,7 @@ fi
 pass=0
 fail=0
 skip=0
+gap=0
 
 # run_case NAME SOURCE
 #   SOURCE is a here-document body. The case passes when both paths produce the
@@ -76,6 +77,54 @@ run_case() {
     fi
     pass=$((pass + 1))
     echo "PASS $name (exit=$lexit)"
+}
+
+# run_case_gap NAME SOURCE REASON
+#   Like run_case, but a divergence is reported as GAP instead of FAIL: the
+#   case still runs and still prints both outputs, so the gap is visible in
+#   every run, but it does not mask a regression in a construct that is
+#   supposed to work.
+#
+#   A gap is not a pass. It is a known hole with a name, and the reason string
+#   is the thing to fix. When the reason stops being true, move the case back
+#   to run_case so it becomes a real gate.
+run_case_gap() {
+    name=$1
+    reason=$2
+    cat > "$TMP/in.core"
+
+    if ! "$STRATAC" "$TMP/in.core" "$TMP/legacy.bin" >"$TMP/l.log" 2>&1; then
+        skip=$((skip + 1))
+        echo "SKIP $name (production compiler rejects it: $(head -1 "$TMP/l.log"))"
+        return
+    fi
+    chmod +x "$TMP/legacy.bin" 2>/dev/null
+    timeout 30 "$TMP/legacy.bin" >"$TMP/l.out" 2>"$TMP/l.err"
+    lexit=$?
+
+    if ! "$STRATAC" --ir-emit "$TMP/in.core" "$TMP/ir.bin" >"$TMP/i.log" 2>&1; then
+        gap=$((gap + 1))
+        echo "GAP  $name ($reason: IR failed to compile)"
+        return
+    fi
+    chmod +x "$TMP/ir.bin" 2>/dev/null
+    timeout 30 "$TMP/ir.bin" >"$TMP/i.out" 2>"$TMP/i.err"
+    iexit=$?
+
+    if [ "$lexit" != "$iexit" ]; then
+        gap=$((gap + 1))
+        echo "GAP  $name ($reason: exit legacy=$lexit ir=$iexit)"
+        return
+    fi
+    if ! cmp -s "$TMP/l.out" "$TMP/i.out"; then
+        gap=$((gap + 1))
+        echo "GAP  $name ($reason: stdout differs)"
+        return
+    fi
+    # It passes after all — that means the reason is stale. Say so loudly,
+    # because a stale gap hides a construct that now works.
+    pass=$((pass + 1))
+    echo "PASS $name (gap reason is now stale: $reason)"
 }
 
 # ---------------------------------------------------------------------------
@@ -342,6 +391,45 @@ fn main() {
 exit(main())
 CORE
 
+# `print` is the one construct the cases above never touch: it is not a
+# function call but a parser-level builtin (`41_stmt_parts.core` emits the
+# write syscall directly), so the IR path has to lower it from HIR or not at
+# all. Without this case the differential test can be green while every
+# program that prints anything is broken.
+run_case_gap "print a string literal" "IR path drops print: it is a parser-level builtin (41_stmt_parts.core), not a function call, so it produces no HIR and the IR copy of the function is missing the write syscall" <<'CORE'
+fn main() {
+    print("hi")
+    return 0
+}
+exit(main())
+CORE
+
+run_case_gap "print a number" "same as above: no HIR for print, so the IR copy of the function silently omits it" <<'CORE'
+fn main() {
+    print(42)
+    return 0
+}
+exit(main())
+CORE
+
+run_case_gap "core1 fn returning its argument" "IR path does not lower core1 fn (inline assembly): the function body is emitted as an empty stub, so the call returns garbage" <<'CORE'
+@arch(x86_64)
+core1 fn ident(x: i64) -> i64 clobbers(rax) {
+    rax = rdi
+    ret
+}
+exit(ident(42))
+CORE
+
+run_case_gap "stack array with indexed assignment" "IR path does not lower HIR_INDEX: the store and the load both disappear, so the program reads an uninitialised slot" <<'CORE'
+fn main() {
+    var a: [8]i64
+    a[0] = 1234
+    return a[0]
+}
+exit(main())
+CORE
+
 run_case "loop increment is a constant" <<'CORE'
 fn main() {
     s = 0
@@ -352,5 +440,5 @@ exit(main())
 CORE
 
 echo "---"
-echo "ir_diff_exec: PASS=$pass FAIL=$fail SKIP=$skip"
+echo "ir_diff_exec: PASS=$pass FAIL=$fail GAP=$gap SKIP=$skip"
 [ "$fail" -eq 0 ]
