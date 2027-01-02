@@ -246,6 +246,18 @@ fn x86_intrinsic_id(off: i64) -> i64 {
     # syscall 231 sam. Bez tego kazde `exit()` w ciele `if` odmawialo cala
     # funkcje, a to jest w kazdym przykladzie.
     if tok_is(off, l, "exit") == 1 { return 12 }
+    # Rzutowania i reinterpretacje. W modelu slotowym wartosc f64 lezy w
+    # slocie jako 64-bitowy wzorzec (movsd zapisuje bity), wiec
+    # `f64_bits`/`f64_from_bits` sa identycznoscia, a `f64`/`i64` robia
+    # tylko konwersje, gdy typ argumentu faktycznie sie rozni.
+    if tok_is(off, l, "f64") == 1 { return 13 }
+    if tok_is(off, l, "i64") == 1 { return 14 }
+    if tok_is(off, l, "f64_bits") == 1 { return 15 }
+    if tok_is(off, l, "f64_from_bits") == 1 { return 16 }
+    if tok_is(off, l, "__mem_ld8") == 1 { return 17 }
+    if tok_is(off, l, "__mem_ld32") == 1 { return 18 }
+    if tok_is(off, l, "__mem_st8") == 1 { return 19 }
+    if tok_is(off, l, "__mem_st32") == 1 { return 20 }
     return 0
 }
 
@@ -435,6 +447,68 @@ fn x86_lower_intrinsic(iid: i64, oi: i64) -> i64 {
         x86_load_arg_rcx(0)
         x86_load_arg_rax(1)
         emit_hex("488901")
+        emit_hex("31C0")
+        return 0
+    }
+    if iid == 13 {
+        # f64(x): jesli x juz jest f64, kopiujemy bity; inaczej cvtsi2sd.
+        sd = x86_slot(lir_op.dst[oi])
+        if sd < 0 { return 0 - 1 }
+        x86_load_arg_rax(0)
+        if g_x86_intr_nargs > 0 and lir_vreg.ty[x86_intr_args.v[0]] == HIR_TY_F64 {
+            x86_store_rax_slot(sd)
+        } else {
+            emit_hex("F2480F2AC0")   # cvtsi2sd xmm0, rax
+            x86_store_xmm0_slot(sd)
+        }
+        return 0
+    }
+    if iid == 14 {
+        # i64(x): jesli x jest f64, cvttsd2si; inaczej kopia bitow.
+        sd = x86_slot(lir_op.dst[oi])
+        if sd < 0 { return 0 - 1 }
+        x86_load_arg_rax(0)
+        if g_x86_intr_nargs > 0 and lir_vreg.ty[x86_intr_args.v[0]] == HIR_TY_F64 {
+            emit_hex("66480F6EC0")   # movq xmm0, rax
+            emit_hex("F2480F2CC0")   # cvttsd2si rax, xmm0
+        }
+        x86_store_rax_slot(sd)
+        return 0
+    }
+    if iid == 15 or iid == 16 {
+        # f64_bits / f64_from_bits: reinterpretacja. W modelu slotowym
+        # wartosc jest juz wzorcem bitowym, wiec to jest kopia.
+        sd = x86_slot(lir_op.dst[oi])
+        if sd < 0 { return 0 - 1 }
+        x86_load_arg_rax(0)
+        x86_store_rax_slot(sd)
+        return 0
+    }
+    if iid == 17 {
+        # __mem_ld8(ptr): movzx rax, byte [rax]
+        x86_load_arg_rax(0)
+        emit_hex("0FB600")
+        return 0
+    }
+    if iid == 18 {
+        # __mem_ld32(ptr): mov eax, [rax] (zero-rozszerza do rax)
+        x86_load_arg_rax(0)
+        emit_hex("8B00")
+        return 0
+    }
+    if iid == 19 {
+        # __mem_st8(ptr, val): mov [rcx], al; xor eax,eax
+        x86_load_arg_rcx(0)
+        x86_load_arg_rax(1)
+        emit_hex("8801")
+        emit_hex("31C0")
+        return 0
+    }
+    if iid == 20 {
+        # __mem_st32(ptr, val): mov [rcx], eax; xor eax,eax
+        x86_load_arg_rcx(0)
+        x86_load_arg_rax(1)
+        emit_hex("8901")
         emit_hex("31C0")
         return 0
     }
@@ -1313,6 +1387,15 @@ fn x86_lower_all() -> i64 {
                             diag_write_u64(lir_op.b[oi])
                             file_write(2, " vregs=")
                             diag_write_u64(g_lir_vreg_cnt)
+                            file_write(2, " name=")
+                            nl3 = _x86_name_len(lir_op.b[oi])
+                            if nl3 > 120 { nl3 = 120 }
+                            i3 = 0
+                            loop i3 < nl3 {
+                                g_irp_stats_buf[i3] = src[lir_op.b[oi] + i3]
+                                i3 += 1
+                            }
+                            if nl3 > 0 { file_write_buf(2, g_irp_stats_buf, nl3) }
                             file_write(2, "\n")
                         }
                         ok = 0

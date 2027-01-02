@@ -339,6 +339,15 @@ fn mir_build_value(hir_n: i64, block: i64) -> i64 {
         if lhs_v < 0 { return MIR_NONE }
         rhs_v = mir_build_value(hir_node.b[hir_n], block)
         if rhs_v < 0 { return MIR_NONE }
+        # TYP ZMIENNEJ WYNIKA Z JEJ INICJALIZACJI. HIR_VAR dostaje
+        # HIR_TY_I64 zawsze (hir_build_primary nie zna typu z nazwy), wiec
+        # `g = 7.0` dawalo zmiennej typ calkowity i `i64(g)` nie robilo
+        # konwersji - czytalo surowe bity 7.0 jako liczbe calkowita.
+        # Aktualizujemy typ WSPOLNEGO vregu zmiennej, zeby kazde kolejne
+        # uzycie `g` widzialo ten sam typ.
+        if mir_value.ty[lhs_v] != mir_value.ty[rhs_v] {
+            mir_value.ty[lhs_v] = mir_value.ty[rhs_v]
+        }
         oi = mir_new_op(MIR_COPY, ty, lhs_v, rhs_v, MIR_NONE, block, hir_node.src_tok[hir_n])
         if oi < 0 { return MIR_NONE }
         mir_block_add_op(block, oi)

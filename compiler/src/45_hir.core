@@ -807,6 +807,25 @@ fn _hir_tok_is_kw(ti: i64, kw: []u8) -> i64 {
 # w 10_emit_helpers.core). Backend MUSI to odwzorowac - uzycie rdi/rsi dla
 # wlasnych funkcji daloby kod, ktory sie kompiluje i nie dziala.
 
+# Typ wyniku wywolania wbudowanego kompilatora. `f64(...)` i
+# `f64_from_bits(...)` produkują wartosc zmiennoprzecinkowa, reszta -
+# calkowita. Bez tego `f64(7) + f64(8)` bylo obnizane jako ADD calkowity
+# (wynik 15 zamiast 15.0), bo HIR_CALL zawsze dostawalo HIR_TY_I64.
+# Sprawdzenie po nazwie jest tu bezpieczne: wbudowane nie moga byc
+# zastapione przez uzytkownika (legacy tez je obsluguje z parsera).
+fn hir_call_result_ty(name: i64) -> i64 {
+    if name < 0 { return HIR_TY_I64 }
+    no = hir_node.aux[name]
+    if no < 0 { return HIR_TY_I64 }
+    l = 0
+    loop l < 24 and src[no + l] != 0 and src[no + l] != 32 and src[no + l] != 40 and src[no + l] != 10 {
+        l += 1
+    }
+    if l == 3 and tok_is(no, l, "f64") == 1 { return HIR_TY_F64 }
+    if l == 13 and tok_is(no, l, "f64_from_bits") == 1 { return HIR_TY_F64 }
+    return HIR_TY_I64
+}
+
 # Buduje listę argumentów wywołania: `ti` to token `(`. Uzywane przez
 # hir_build_call i przez wywolanie czlonu modulu (`mod.fn(...)`).
 fn hir_build_call_args(ti: i64, name: i64) -> i64 {
@@ -839,7 +858,7 @@ fn hir_build_call_args(ti: i64, name: i64) -> i64 {
 
     g_hir_end = cur
     if last_arg != HIR_NO_OPERAND { hir_node.next[last_arg] = HIR_NO_OPERAND }
-    node = hir_new(HIR_CALL, HIR_TY_I64, name, first_arg, nargs, ti - 2, 0)
+    node = hir_new(HIR_CALL, hir_call_result_ty(name), name, first_arg, nargs, ti - 2, 0)
     if node < 0 { return 0 - 1 }
     hir_node.aux[node] = nargs
     return node
@@ -907,7 +926,7 @@ fn hir_build_call(ti: i64) -> i64 {
 
     if last_arg != HIR_NO_OPERAND { hir_node.next[last_arg] = HIR_NO_OPERAND }
 
-    node = hir_new(HIR_CALL, HIR_TY_I64, name, first_arg, nargs, ti, 0)
+    node = hir_new(HIR_CALL, hir_call_result_ty(name), name, first_arg, nargs, ti, 0)
     if node < 0 { return 0 - 1 }
     hir_node.aux[node] = nargs
     return node
