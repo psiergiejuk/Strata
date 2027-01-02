@@ -345,7 +345,14 @@ function file_limit(p) {
     # -> `lea rax, [rip+off]` z relokacja ro). Obie sciezki sa wlasnymi
     # funkcjami, zeby nie rozdmuchac `x86_lower_op` (limit 340 linii). Plik ma
     # 2946 linii.
-    if (p == "compiler/src/61_x86_backend.core") return 3000
+    # 3040 (było 3000, wcześniej 2900/2810): `x86_is_builtin_name` rozpoznaje
+    # teraz wszystkie wbudowane legacy obnizane SYNTAKTYCZNIE (`Ok`/`Err`/
+    # `is_ok`/`unwrap`/`expect`, `file_open`/`file_read`/`file_close`,
+    # `thread_spawn`/`thread_join`, agregaty tabel, `not`, `slice_ptr`) - bez
+    # tego backend rejestrowal relokacje, ktorych resolver legacy nie potrafi
+    # rozwiazac, i CAŁY program padal `E2002`. Plus poprawione zlecenie zapisu
+    # do bufora/kolumny (`48 89 14 C1` zamiast `48 89 04 D1`).
+    if (p == "compiler/src/61_x86_backend.core") return 3040
     # 1600 (było 1550, czyli limit domyślny): `57_ir_pipeline.core` dostał
     # rozpoznanie parametru-slicy (`_irp_slice_param_count`) i odmowę dla funkcji
     # z nim przy wiecej niz jednym parametrze. Sciezka IR nie obsluguje tlustych

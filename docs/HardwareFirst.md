@@ -1199,7 +1199,7 @@ so the dead state is observable from outside instead of only the correct one.
   | `match`, `expr?`, `s.f += v` | poza podzbiorem — odmawiane do legacy |
   | (any construct outside the vertical slice) | marked incomplete in HIR builder and refused cleanly to legacy |
 
-- Differential execution: **50/50 cases pass** (`scripts/ir_diff_exec.sh`, 0 FAIL, 0 GAP).
+- Differential execution: **55/55 cases pass** (`scripts/ir_diff_exec.sh`, 0 FAIL, 0 GAP).
 - Self-tests: **224/224 pass**.
 - Bootstrap: fixed point reached after 2 stages.
 - Example corpus under `--ir-emit` (42 examples, `fns_total=9383`): `emitted=7338`,
@@ -1243,12 +1243,34 @@ Sprawdzone na `f(a: i64, s: []u8)`: `a + s[0]` = 107, `a + s.len` = 13,
 `f(_b[0..3])` — wszystkie IR == legacy. Efekt w roznicy wykonan 42 przykladow:
 PASS 17 -> 19.
 
-**Zostalo (ciche zle wyniki, nie odmowy) — kolumna tabeli `t.a[i]`.**
-`t.a[0] = 42; rd(0)` zwraca 0 zamiast 42 pod `--ir-emit`, a funkcja NIE jest
-odmawiana (`refused=0`), wiec program liczy zle bez diagnozy. To jest dokladnie
-ten rodzaj bledu, ktory odmowa zamienia na widoczna decyzje. Blad istnial
-przed krokiem 31 (sprawdzone na stashu) i wymaga osobnej naprawy w
-`mir_build_value(HIR_INDEX)` / obnizaniu `MIR_INDEX` dla kolumny.
+**Krok 32 zamknal dziewiaty cichy blad — zapis do bufora/kolumny o elem 8
+emitowal ZŁĄ INSTRUKCJĘ.**
+
+```c
+emit_hex("488904D1")   // komentarz mowi: "mov [rcx + rax*8], rdx"
+```
+
+`48 89 04 D1` rozkodowuje sie jako `mov [rcx + rdx*8], rax` — ModRM 0x04 to
+reg=rax, rm=SIB; SIB 0xD1 to skala 8, index=rdx, base=rcx. Czyli **zapis
+INDEKSU pod adres obliczony z WARTOŚCI**. Dla `t.a[0] = 42` pisalo pod
+`t + 42*8 = t + 336`, czyli poza tablica 8 wierszy (64 bajty), a `t.a[0]`
+zostawalo 0. Kod sie kompilowal i program liczyl zle BEZ diagnozy, a funkcja
+NIE byla odmawiana (`refused=0`).
+
+Poprawne zlecenie: `48 89 14 C1` (ModRM 0x14 = reg=rdx / rm=SIB,
+SIB 0xC1 = skala 8 / index=rax / base=rcx).
+
+Dotyczy KAZDEGO zapisu do bufora/kolumny o elem 8. Bajtowy (elem 1) szedl
+inna sciezka (`add rcx, rax; mov [rcx], dl`) i byl poprawny — dlatego blad
+przetwal tak dlugo: wszystkie istniejace sody uzywaly `_b[i] = bajt`.
+
+Komentarz przy zlym zleceniu byl POPRAWNY. Tylko bajty byly zle. To jest
+wlasnie ten rodzaj bledu, ktorego nie lapie zadna analiza zrodlownika —
+trzeba rozkodowac zlecenie bajt po bajcie.
+
+Dodane 5 testow regresyjnych do `scripts/ir_diff_exec.sh` (50 -> 55 PASS):
+`s.len` + `s[i]` w jednej funkcji, `for`/`loop` indeksujace parametr-slic,
+zapis do bufora elem 8, zapis do kolumny tabeli.
 
 **Kroki 23-27 zamknęly trzy klasy cichego bledu, ktore zadna odmowa nie lapala.**
 Wszystkie trzy emitowaly kod, ktory sie kompilowal, startowal i liczyl zle:

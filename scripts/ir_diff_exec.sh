@@ -639,6 +639,68 @@ fn g() -> i64 { return f(_b[8..24]) }
 exit(g())
 CORE
 
+# --- Krok 31: osierocony wezel HIR (`s.len` + `s[0]` w jednej funkcji) ---------
+# `s.len` i `s` mialy ten sam klucz w mapie nazwa->wartosc MIR, wiec `s[0]`
+# dostawalo slot dlugosci i czytalo pamiec pod adresem 3 -> SIGSEGV.
+run_case "s.len and s[i] in the same function" <<'CORE'
+fn f(a: i64, s: []u8) -> i64 {
+    L = s.len
+    return a + s[0] + L
+}
+fn main() -> i64 { return f(10, "abc") }
+exit(main())
+CORE
+
+run_case "for loop indexing a slice parameter" <<'CORE'
+fn f(s: []u8) -> i64 {
+    n = 0
+    for i in 0..s.len { n = n + s[i] }
+    return n
+}
+fn main() -> i64 { return f("hello") }
+exit(main())
+CORE
+
+run_case "loop indexing a slice parameter" <<'CORE'
+fn f(s: []u8) -> i64 {
+    n = 0
+    i = 0
+    loop i < s.len { n = n + s[i]; i += 1 }
+    return n
+}
+fn main() -> i64 { return f("abc") }
+exit(main())
+CORE
+
+# --- Krok 31: zapis do bufora/kolumny o elem 8 --------------------------------
+# `48 89 04 D1` to `mov [rcx + rdx*8], rax`, czyli zapis INDEKSU pod adres
+# obliczony z WARTOŚCI. Poprawne zlecenie to `48 89 14 C1` =
+# `mov [rcx + rax*8], rdx`. Kod sie kompilowal i liczyc zle BEZ diagnozy.
+run_case "write to an 8-byte buffer element" <<'CORE'
+buf _b[8]
+fn main() -> i64 {
+    _b[0] = 42
+    _b[1] = 7
+    return _b[0] + _b[1]
+}
+exit(main())
+CORE
+
+run_case "write to a table column, 8-byte elements" <<'CORE'
+table t[8] {
+    a: i64
+}
+fn setv(i: i64, v: i64) -> i64 {
+    t.a[i] = v
+    return t.a[i]
+}
+fn main() -> i64 {
+    x = setv(0, 42)
+    return x
+}
+exit(main())
+CORE
+
 echo "---"
 echo "ir_diff_exec: PASS=$pass FAIL=$fail GAP=$gap SKIP=$skip"
 [ "$fail" -eq 0 ]

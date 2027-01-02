@@ -1173,6 +1173,18 @@ fn x86_lower_op(oi: i64) -> i64 {
         if bid < 0 {
             tid = 0 - 1 - bid
             if tid < 0 or tid >= 512 { return 0 - 1 }
+            # PDEBUG
+            file_write(2, "TBL tid=")
+            diag_write_u64(tid)
+            file_write(2, " coff=")
+            diag_write_u64(coff)
+            file_write(2, " g_tbl_cnt=")
+            diag_write_u64(g_tbl_cnt)
+            file_write(2, " ro_off=")
+            diag_write_u64(tbls.ro_off[tid])
+            file_write(2, " in_bss=")
+            diag_write_u64(tbls.in_bss[tid])
+            file_write(2, "\n")
             is_bss = tbls.in_bss[tid]
             base_off = tbls.ro_off[tid] + coff
         } else {
@@ -1218,7 +1230,18 @@ fn x86_lower_op(oi: i64) -> i64 {
         # rax = indeks
         x86_load_rax_slot(sa)
         if ew == 8 {
-            emit_hex("488904D1")   # mov [rcx + rax*8], rdx
+            # `mov [rcx + rax*8], rdx`. ZLECENIE MUSI BYC ZWERYFIKOWANE
+            # BAJT PO BAJCIE: 48 = REX.W, 89 = MOV r/m64, r64,
+            # ModRM 0x14 = mod 00 / reg=rdx / rm=SIB, SIB 0xC1 = skala 8 /
+            # index=rax / base=rcx. Wczesniej stalo tu "488904D1", czyli
+            # ModRM 0x04 (reg=rax) i SIB 0xD1 (index=rdx) - to jest
+            # `mov [rcx + rdx*8], rax`, czyli ZAPIS INDEKSU pod adres
+            # obliczony z WARTOŚCI. Dla `t.a[0] = 42` pisalo pod
+            # `t + 336` (poza tablica 8 wierszy), a `t.a[0]` zostawalo 0 -
+            # kod sie kompilowal i program liczyc zle BEZ diagnozy. Dotyczy
+            # kazdego zapisu do bufora/kolumny o elem 8; bajtowy (elem 1)
+            # szedl inna sciezka (`add rcx, rax; mov [rcx], dl`) i byl OK.
+            emit_hex("488914C1")   # mov [rcx + rax*8], rdx
         } else {
             emit_hex("4801C1")     # add rcx, rax
             emit_hex("8811")       # mov [rcx], dl
