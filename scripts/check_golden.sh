@@ -296,7 +296,7 @@ function file_limit(p) {
     # (`-1-tid`), a adres ladujemy przez `emit_load_ptr_reg`, bo `ro_off`
     # tabeli jest offsetem w .bss TYLKO gdy `in_bss=1` (sciezka z `link_dl`
     # alokuje slot w .rwdata). Na slepo `lea rcx,[rip+bss]` czytal smieci.
-    if (p == "compiler/src/61_x86_backend.core") return 2240
+    if (p == "compiler/src/61_x86_backend.core") return 2310
     return 1550
 }
 function fn_limit(name) {

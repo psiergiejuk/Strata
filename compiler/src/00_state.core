@@ -112,6 +112,12 @@ var g_cur_mod, g_mod_cnt, g_req_mod, g_fn_ret_sl, g_protect, g_gvar_cnt, g_check
 var g_ir_pipeline: i64
 # Rozmiar MIR przed i po optymalizacjach - do pomiaru, czy etap cos robi.
 var g_irp_mir_before: i64
+# Ile funkcji backend IR faktycznie WYEMITOWAL. To jest uczciwy miernik
+# pokrycia: `refused` liczy tylko funkcje, ktore backend W OGÓLE zobaczyl,
+# a funkcja bez MIR nie jest liczona wcale - przez co `refused` bywa
+# mniejsze niz prawdziwa luka i moze rosnac, gdy budowniczy MIR zacznie
+# dzialac. Pokrycie = `emitted`, luka = `fns_total - emitted - core1`.
+var g_irp_emitted: i64
 # Ile funkcji NIE dostalo MIR (budowniczy zwrocil -1). Bez tego `refused`
 # z `IR-STATS` zaniża lukę: funkcja bez MIR nie jest liczona jako odmowa,
 # bo backend nie ma dla niej zadnego wpisu w `mir_fn[]`. Prawdziwa luka to
@@ -712,7 +718,11 @@ table enums[1024] {
 # Schemat zamrozony w docs/HardwareFirst_IR_Spec.md. Tabele SoA jak tok/fns: zero heapu,
 # bootstrapowalne. `ty`/`vclass` zamiast `type`/`class` (slowa kluczowe STRATY).
 # HIR: typowana reprezentacja semantyczna (IR_Spec §4)
-table hir_node[32768] {
+# 131072 (bylo 32768): przyklady z wieloma importami (std/cuda.core,
+# std/vulkan.core, std/tensor*) przekraczaly 32768 wezlow HIR, a `hir_new`
+# zwracal wtedy -1 i CALA funkcja odmawiala z reason=9 na przypadkowym
+# tokenie. To byl najwiekszy pojedynczy blok odmow w przykladach.
+table hir_node[131072] {
     kind: i64
     ty: i64
     a: i64

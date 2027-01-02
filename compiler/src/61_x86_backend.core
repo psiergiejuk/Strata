@@ -163,13 +163,26 @@ var g_x86_slot_cnt: i64
 # PRZED funkcjami, ktore ich uzywaja - inaczej E2001 "undeclared variable".
 var g_x86_br_cnt: i64
 var g_x86_refused_fn_cnt: i64
+# Rozbicie odmow na dwa zrodla: `hir` = funkcja niekompletna w HIR (cala lub
+# czesc konstrukcji poza podzbiorem), `lir` = HIR/MIR sa kompletne, ale backend
+# nie umie obnizyc ktorejs operacji LIR (np. nieznany wbudowany). Bez tego
+# rozbicia jedna liczba nie mowi, ktora warstwe naprawiac.
+var g_x86_hir_refused: i64
+var g_x86_lir_refused: i64
 var g_x86_jmp_cnt: i64
 
 # Alokuje slot dla vregu. Zwraca numer slotu (0-based) albo -1.
 fn x86_slot(v: i64) -> i64 {
     if v < 0 or v >= g_lir_vreg_cnt { return 0 - 1 }
     if x86_slot_of.v[v] >= 0 { return x86_slot_of.v[v] }
-    if g_x86_slot_cnt >= 4096 { return 0 - 1 }
+    # 65536 (bylo 4096). Slot jest 8-bajtowym miejscem w ramce, a `x86_lower_all`
+    # rezerwuje slot dla KAZDEGO vregu programu (nie tylko biezacej funkcji),
+    # wiec 4096 wyczerpywalo sie juz przy kilku duzych funkcjach i kazda kolejna
+    # funkcja odmawiala cala, bo `x86_slot` zwracal -1. Ramka rośnie do
+    # `g_x86_slot_cnt * 8`, wiec 65536 slotow to 512 KB - mieszczace sie w
+    # domyslnym stosie 8 MB, a limit 4096 (32 KB) byl za maly dla realnych
+    # programow. `x86_slot_of[]` jest juz zadeklarowane na 65536.
+    if g_x86_slot_cnt >= 65536 { return 0 - 1 }
     x86_slot_of.v[v] = g_x86_slot_cnt
     g_x86_slot_cnt = g_x86_slot_cnt + 1
     return x86_slot_of.v[v]
@@ -677,6 +690,17 @@ fn x86_lower_op(oi: i64) -> i64 {
     # Poza podzbiorem: odmawiamy zamiast zgadywac. To jest wazne - emitowanie
     # nieprawidlowego kodu byloby gorsze niz odmowa, bo wynik wygladalby na
     # dzialajacy.
+    if g_ir_stats == 1 {
+        file_write(2, "NOOP op=")
+        diag_write_u64(op)
+        file_write(2, " dst=")
+        diag_write_u64(lir_op.dst[oi])
+        file_write(2, " a=")
+        diag_write_u64(lir_op.a[oi])
+        file_write(2, " b=")
+        diag_write_u64(lir_op.b[oi])
+        file_write(2, "\n")
+    }
     return 0 - 1
 }
 
@@ -1027,7 +1051,10 @@ fn x86_lower_all() -> i64 {
 
     fi = 0
     lowered = 0
+    emitted = 0
     g_x86_refused_fn_cnt = 0
+    g_x86_hir_refused = 0
+    g_x86_lir_refused = 0
     loop fi < g_mir_fn_cnt {
         fid = mir_fn.src_fid[fi]
         if fid >= 0 and fid < g_fn_cnt {
@@ -1054,6 +1081,7 @@ fn x86_lower_all() -> i64 {
                     continue
                 }
                 g_x86_refused_fn_cnt = g_x86_refused_fn_cnt + 1
+                g_x86_hir_refused = g_x86_hir_refused + 1
                 fi += 1
                 continue
             }
@@ -1111,7 +1139,25 @@ fn x86_lower_all() -> i64 {
                         if x86_block_off.v[bi] < 0 { x86_block_off.v[bi] = g_code_len }
                     }
                     r = x86_lower_op(oi)
-                    if r < 0 { ok = 0 }
+                    if r < 0 {
+                        # Raportujemy TYLKO pierwsza nieudaną operacje funkcji:
+                        # kolejne sa juz martwe (funkcja i tak odmowiona), a ich
+                        # liczba zalezalaby od dlugosci ciala, nie od przyczyny.
+                        if ok == 1 and g_ir_stats == 1 {
+                            file_write(2, "FAIL op=")
+                            diag_write_u64(lir_op.op[oi])
+                            file_write(2, " dst=")
+                            diag_write_u64(lir_op.dst[oi])
+                            file_write(2, " a=")
+                            diag_write_u64(lir_op.a[oi])
+                            file_write(2, " b=")
+                            diag_write_u64(lir_op.b[oi])
+                            file_write(2, " vregs=")
+                            diag_write_u64(g_lir_vreg_cnt)
+                            file_write(2, "\n")
+                        }
+                        ok = 0
+                    }
                     if ok == 1 { lowered = lowered + 1 }
                 }
                 oi += 1
@@ -1148,6 +1194,7 @@ fn x86_lower_all() -> i64 {
                     bi2 += 1
                 }
                 g_x86_refused_fn_cnt = g_x86_refused_fn_cnt + 1
+                g_x86_lir_refused = g_x86_lir_refused + 1
             } else {
             # Epilog TYLKO gdy ostatnia operacja funkcji nie jest RET.
             # RET juz emituje C3; dodanie epilogu daje drugi C3 i `ret` w
@@ -1160,6 +1207,10 @@ fn x86_lower_all() -> i64 {
             # Publikujemy offset w fns[], zeby call_relocs wola kod IR.
             fns.code_off[fid] = fn_start
             mir_fn.code_off[fi] = fn_start
+            # Licznik WYEMITOWANYCH FUNKCJI (nie operacji). Uzywany przez
+            # `emitted` w IR-STATS jako uczciwy miernik pokrycia: `lowered`
+            # liczy operacje, a jedna funkcja ma ich dziesiatki.
+            emitted = emitted + 1
             }
         }
         fi += 1
@@ -1171,7 +1222,7 @@ fn x86_lower_all() -> i64 {
     # patchowania, bo bloki sa numerowane wczesniej. Zadnych placeholderów.
     x86_patch_jumps()
 
-    return lowered
+    return emitted
 }
 
 # Patchuje wszystkie skoki warunkowe i bezposrednie do offsetow bloków.
