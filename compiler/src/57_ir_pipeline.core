@@ -485,6 +485,24 @@ fn _irp_build_fn_hir(fi: i64) -> i64 {
             ti += 1
             continue
         }
+        # `match`: lancuch galazi na stalych calkowitych. Rozpoznajemy tutaj,
+        # bo `_irp_is_outside_subset` zalicza `match` do slow kluczowych, ktore
+        # funkcje oznaczaja jako niekompletna - bez tej galazki kazda funkcja
+        # z `match` (std/datetime.core:days_in_month, examples/
+        # breakout_2d.core:row_color) odmawiala cala sciezke IR.
+        if _irp_tok_is(ti, "match") == 1 {
+            mt = hir_build_match(ti)
+            if mt < 0 {
+                g_irp_skipped = g_irp_skipped + 1
+                irp_mark_incomplete(fi, 12, tok.start[ti], tok.length[ti])
+                ti += 1
+                continue
+            }
+            built += 1
+            g_irp_exprs = g_irp_exprs + 1
+            if g_hir_end > ti { ti = g_hir_end } else { ti += 1 }
+            continue
+        }
         if _irp_is_outside_subset(ti) == 1 {
             # Konstrukcja spoza podzbioru: biale znaki i nawiasy blokowe nie
             # czynia funkcji niekompletna, ale slowa kluczowe (`var`, `match`,

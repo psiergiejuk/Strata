@@ -1202,8 +1202,32 @@ so the dead state is observable from outside instead of only the correct one.
 - Differential execution: **50/50 cases pass** (`scripts/ir_diff_exec.sh`, 0 FAIL, 0 GAP).
 - Self-tests: **224/224 pass**.
 - Bootstrap: fixed point reached after 2 stages.
-- Example corpus under `--ir-emit` (42 examples, `fns_total=9383`): `emitted=7477`,
-  `hir_refused=38`, `lir_refused=147`, `gap=38`.
+- Example corpus under `--ir-emit` (42 examples, `fns_total=9383`): `emitted=7338`,
+  `hir_refused=36`, `lir_refused=288`, `gap=36`.
+
+  **`lir_refused` ROSNIE celowo.** Krok 30 odkryl, ze backend IR rejestrowal
+  relokacje wywolan dla nazw, ktorych legacy NIE traktuje jako funkcji, tylko
+  obniza syntaktycznie: `Ok`/`Err`/`Some`/`None`, `is_ok`/`unwrap`/`expect`,
+  `file_open`/`file_read`/`file_close`, `thread_spawn`/`thread_join`,
+  agregaty tabel (`sum`/`avg`/`min`/`max`/`count`/`filter`), `not`, `slice_ptr`.
+  Resolver legacy szuka takiej nazwy w `fns[]` i nie znajduje, wiec caly program
+  padal `E2002 undefined function` - nie jedna funkcja, a cale 42 przyklady.
+  Teraz `x86_is_builtin_name` rozpoznaje je wszystkie i ODMawia cala funkcje,
+  cofa sie do kopii legacy. Dlatego `emitted` spada (7477 -> 7338), a
+  `lir_refused` rosnie (147 -> 288): to jest zamiana bledu calego programu na
+  poprawna odmowe pojedynczej funkcji.
+
+  Efekt mierzalny, ktory jest wazniejszy niz licznik odmow: w
+  `scripts/ir_diff_exec.sh` i w roznicy wykonan 42 przykladow kompilacja
+  przestala padac. Z 42 przykladow poprawnie kompiluje sie teraz 27 (bylo 20),
+  a `E2002` zniknal calkowicie.
+
+- **Zostalo: `s[i]` na parametrze-slicy, gdy ta sama funkcja uzywa tez `s.len`.**
+  `x86_param_index` rozpoznaje indeks slotu po NAZWIE parametru w strumieniu
+  tokenow, a `s.len` i `s` maja ten sam offset `s`. Sprawdzone na `f(a: i64, s: []u8)`:
+  `a + s[0]` = 107 (dobrze), `a + s.len` = 13 (dobrze), `a + s[0] + s.len` =
+  SIGSEGV (IR) vs 110 (legacy). Rozbior kodu pokazuje, ze przy obu uzyciach
+  `s` jest ladowane z niektorego disp32 - `s[0]` czyta wskaznik `a`.
 
 **Kroki 23-27 zamknęly trzy klasy cichego bledu, ktore zadna odmowa nie lapala.**
 Wszystkie trzy emitowaly kod, ktory sie kompilowal, startowal i liczyl zle:

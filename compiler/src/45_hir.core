@@ -1446,6 +1446,155 @@ fn _hir_scan_body(brace_tok: i64) -> i64 {
     return 0
 }
 
+# ---------------------------------------------------------------------------
+# `match <wyrazenie> { case <stala>, ... { <cialo> } else { <cialo> } }`
+# ---------------------------------------------------------------------------
+
+# Jedna pozycja na galaz `match`. `cond` = -1 dla galazi domyslnej (`else`).
+table hir_match_arm[128] {
+    cond: i64
+    first: i64
+    cnt: i64
+}
+
+# Ostatni wezel lancucha ciala o dlugosci `cnt`.
+fn _hir_last_node(first: i64, cnt: i64) -> i64 {
+    n = first
+    i = 0
+    loop i < cnt - 1 {
+        if n < 0 { return 0 - 1 }
+        n = hir_node.next[n]
+        i += 1
+    }
+    return n
+}
+
+# Buduje `match` jako lancuch HIR_IF.
+#
+# Sedno: `match` na stalych calkowitych to NIC INNEGO jak
+# `if x == a { A } else { if x == b { B } else { E } }` - dokladnie ten sam
+# ksztalt wezlow, ktory `hir_build_if` juz produkuje dla `else if`, wiec
+# backend MIR nie dostaje zadnej nowej reprezentacji do obslugi. To jest
+# celowe: kazda nowa reprezentacja to nowe miejsce, w ktorym moga zniknac
+# instrukcje albo przestac dzialac `return` wewnatrz galazi.
+#
+# Lancuch jest budowany OD TYLNIKA: galaz ostatnia dostaje `next = -1`, a
+# kazda poprzednia dostaje jako zagniezdzenie galaz, ktora wlasnie
+# powstala. To jest dokladnie to, co `mir_build_if` czyta: po przejsciu
+# `n_then` razy po `next` znajduje poczatek galazi `else`.
+#
+# Ograniczenie: TYLKO stale calkowite. `case "tekst"` w legacy porownuje
+# dlugosc I bajty (40_stmt_fn.core:parse_match_stmt) - porownanie slca
+# z literalem nie ma reprezentacji w HIR, a zgadywanie daloby ZLY wynik
+# bez diagnozy. Odmowa cofa taka funkcje do kopii legacy, ktora liczy dobrze.
+fn hir_build_match(ti: i64) -> i64 {
+    if ti < 0 or ti >= g_tok_cnt { return 0 - 1 }
+    subj = hir_build_expr(ti + 1)
+    if subj < 0 { return 0 - 1 }
+    # Wycinek nie moze byc przedmiotem porownania po stalej calkowitej.
+    if hir_node.ty[subj] == HIR_TY_SLICE { return 0 - 1 }
+
+    brace = g_hir_end
+    if brace >= g_tok_cnt { return 0 - 1 }
+    if tok.kind[brace] != TOK_LBRACE { return 0 - 1 }
+
+    bt = brace + 1
+    narms = 0
+    has_else = 0
+    loop bt < g_tok_cnt {
+        if tok.kind[bt] == TOK_NEWLINE { bt += 1; continue }
+        if tok.kind[bt] == TOK_RBRACE { bt += 1; break }
+        if tok.kind[bt] != TOK_IDENT { return 0 - 1 }
+        if _hir_tok_is_kw(bt, "case") == 1 {
+            # `else` jest galazia domyslna, wiec MUSI byc ostatnia. Inaczej
+            # lancuch budowany od tylka dawalby galaz po niej przed nią.
+            if has_else == 1 { return 0 - 1 }
+            if narms >= 128 { return 0 - 1 }
+            # Warunek: OR z `subj == stala` dla kazdej stalej z listy
+            # (`case 1, 3, 5 {` to jedna galaz na trzy wartosci).
+            cond = 0 - 1
+            ct = bt + 1
+            loop 1 == 1 {
+                neg = 0
+                if ct < g_tok_cnt and tok.kind[ct] == TOK_MINUS { neg = 1; ct += 1 }
+                if ct >= g_tok_cnt { return 0 - 1 }
+                if tok.kind[ct] != TOK_INT { return 0 - 1 }
+                lit = hir_new(HIR_CONST, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, tok.ival[ct], ct, HIR_F_PURE)
+                if lit < 0 { return 0 - 1 }
+                if neg == 1 { hir_node.aux[lit] = 0 - tok.ival[ct] }
+                c = hir_new(HIR_CMP, HIR_TY_BOOL, subj, lit, 1, ct, HIR_F_PURE)
+                if c < 0 { return 0 - 1 }
+                if cond < 0 {
+                    cond = c
+                } else {
+                    cond = hir_new(HIR_BINOP, HIR_TY_BOOL, cond, c, 7, ct, HIR_F_PURE)
+                    if cond < 0 { return 0 - 1 }
+                }
+                ct += 1
+                # Separator listy wartosci: legacy akceptuje TYLKO `|`
+                # (40_stmt_fn.core:parse_match_stmt sprawdza peek_kind() == 25).
+                # Przecinek dodany jako nadzbiór, ale `|` musi byc obsluzony,
+                # bo to jest forma uzywana w zrodle.
+                if ct < g_tok_cnt and (tok.kind[ct] == TOK_PIPE or tok.kind[ct] == TOK_COMMA) { ct += 1; continue }
+                break
+            }
+            if ct >= g_tok_cnt { return 0 - 1 }
+            if tok.kind[ct] != TOK_LBRACE { return 0 - 1 }
+            if _hir_scan_body(ct) != 0 { return 0 - 1 }
+            if g_hir_body_cnt == 0 { return 0 - 1 }
+            hir_match_arm.cond[narms] = cond
+            hir_match_arm.first[narms] = g_hir_body_first
+            hir_match_arm.cnt[narms] = g_hir_body_cnt
+            narms = narms + 1
+            bt = g_hir_body_end
+            continue
+        }
+        if _hir_tok_is_kw(bt, "else") == 1 {
+            if has_else == 1 { return 0 - 1 }
+            if narms >= 128 { return 0 - 1 }
+            et = bt + 1
+            if et >= g_tok_cnt { return 0 - 1 }
+            if tok.kind[et] != TOK_LBRACE { return 0 - 1 }
+            if _hir_scan_body(et) != 0 { return 0 - 1 }
+            if g_hir_body_cnt == 0 { return 0 - 1 }
+            hir_match_arm.cond[narms] = 0 - 1
+            hir_match_arm.first[narms] = g_hir_body_first
+            hir_match_arm.cnt[narms] = g_hir_body_cnt
+            narms = narms + 1
+            has_else = 1
+            bt = g_hir_body_end
+            continue
+        }
+        # `case`/`else` to jedyne slowa kluczowe galazi. Cokolwiek innego
+        # oznacza, ze nie rozumiemy tej konstrukcji - odmawiamy cala funkcje.
+        return 0 - 1
+    }
+    if narms == 0 { return 0 - 1 }
+
+    cur = 0 - 1
+    k = narms - 1
+    loop k >= 0 {
+        last = _hir_last_node(hir_match_arm.first[k], hir_match_arm.cnt[k])
+        if last < 0 { return 0 - 1 }
+        if cur >= 0 {
+            hir_node.next[last] = cur
+        } else {
+            hir_node.next[last] = HIR_NO_OPERAND
+        }
+        if hir_match_arm.cond[k] >= 0 {
+            nst = hir_new(HIR_IF, HIR_TY_VOID, hir_match_arm.cond[k], hir_match_arm.first[k], hir_match_arm.cnt[k], ti, 0)
+            if nst < 0 { return 0 - 1 }
+            cur = nst
+        } else {
+            # Galaz domyslna nie ma warunku - to jest zwykly blok ciala.
+            cur = hir_match_arm.first[k]
+        }
+        k -= 1
+    }
+    g_hir_end = bt
+    return cur
+}
+
 # --- Petla `for`: `for <ident> in <lo> .. <hi> { <body> }` --------------------
 #
 # `for` jest dokladnie `loop` z jawnym licznikiem: ten sam uklad blokow

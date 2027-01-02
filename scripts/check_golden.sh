@@ -289,7 +289,11 @@ function file_limit(p) {
     # w .rodata (`HIR_STR_ADDR` + `hir_str_rodata`), indeksowanie stalej tablicy
     # bajtow (`const T = [..]`), rejestracje parametrow-slic (`hir_slice_param`)
     # oraz obsluge `for` wewnatrz `if`/`else` (`hir_build_if`). Plik ma 2410 linii.
-    if (p == "compiler/src/45_hir.core") return 2500
+    # 2600 (było 2500, wcześniej 2110): `match` z galaziami `case` na stalych
+    # calkowitych (`hir_build_match` + tabela `hir_match_arm`), obnizany do
+    # lancucha HIR_IF - dokladnie tego samego ksztaltu, ktory `hir_build_if`
+    # produkuje dla `else if`, wiec backend MIR nie dostaje nowej reprezentacji.
+    if (p == "compiler/src/45_hir.core") return 2600
     # 2100 (było 1900, wcześniej 1800/1550): `61_x86_backend.core` dostał obniżanie
     # wbudowanych funkcji kompilatora (`x86_intrinsic_id`,
     # `x86_lower_intrinsic`, `x86_load_arg_rax/rcx/r8`) oraz - w Fazie 6 -
@@ -352,7 +356,10 @@ function file_limit(p) {
     # funkcje do kopii legacy, ktora liczy dobrze - to zamiana cichego bledu na
     # widoczna decyzje. Plik ma 1575 linii; pelna obsluga tlustych wskaznikow
     # to osobny krok i nie powinna tu rosnac.
-    if (p == "compiler/src/57_ir_pipeline.core") return 1600
+    # 1620 (było 1600): rozpoznanie `match` w przejsciu po tokenach funkcji
+    # (galaz `hir_build_match`), ktorego brak sprawial, ze kazda funkcja z
+    # `match` odmawiala cala sciezke IR (reason=3).
+    if (p == "compiler/src/57_ir_pipeline.core") return 1620
     return 1550
 }
 function fn_limit(name) {
