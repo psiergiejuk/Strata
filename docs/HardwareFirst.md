@@ -1202,8 +1202,8 @@ so the dead state is observable from outside instead of only the correct one.
 - Differential execution: **50/50 cases pass** (`scripts/ir_diff_exec.sh`, 0 FAIL, 0 GAP).
 - Self-tests: **224/224 pass**.
 - Bootstrap: fixed point reached after 2 stages.
-- Example corpus under `--ir-emit` (42 examples, `fns_total=9383`): `emitted=7459`,
-  `hir_refused=46`, `lir_refused=157`, `gap=46`.
+- Example corpus under `--ir-emit` (42 examples, `fns_total=9383`): `emitted=7477`,
+  `hir_refused=38`, `lir_refused=147`, `gap=38`.
 
 **Kroki 23-27 zamknęly trzy klasy cichego bledu, ktore zadna odmowa nie lapala.**
 Wszystkie trzy emitowaly kod, ktory sie kompilowal, startowal i liczyl zle:
@@ -1237,6 +1237,19 @@ czytala 0. Zmienne lokalne przezywaly ten blad przypadkiem (zapis przed odczytem
 w tej samej funkcji nadpisuje wspolny slot), dlatego ukrywal sie tak dlugo.
 Parametry nie mialy takiej obrony: `fill(s: []u8, n: i64)` po funkcji z
 parametrem `n` pisalo do `s[i]` dla `i < 0`, czyli wcale.
+
+**Krok 29 zamknal siódmy cichy blad — lancuch operatorow logicznych
+wchodzil TYLKO po porownaniu po lewej stronie.** W `hir_build_expr` petla
+budujaca `and`/`or` byla wewnatrz galezi `if ck > 0`. Dla warunku
+`if (a >= 0 and b < 0) or (a < 0 and b >= 0)` lewa strona jest NAWIASEM,
+a nie porownaniem, wiec `or` gubilo sie CALKIEM: `hir_build_if` szukal `{`
+na miejscu `or` i odmawial cala funkcje (reason=6). To jest dokladnie
+warunek detekcji przejscia przez zero ze `std/audio.core:zcr`. Petla
+wyszla z galezi porownania i teraz dziala dla kazdego typu lewej strony.
+Dodatkowo `__cpu_has_avx512` mialo probe CPUID w legacy, ale w backendzie
+IR nie bylo jej wcale — kazda funkcja pytająca o AVX-512 odmawiala cala
+sciezke (`lir_refused`). Odzyskalo to 10 funkcji (`emitted` 7459 -> 7477,
+`gap` 46 -> 38).
 
 Krok 28 dodal tez: `HIR_SLICE_INDEX`/`HIR_SLICE_SUB`/`HIR_STR_ADDR`, obsluge
 `for` wewnatrz `if`/`else` (`hir_build_if` znal `loop`, ale nie `for` — kazdy

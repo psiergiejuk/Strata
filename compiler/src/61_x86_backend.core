@@ -267,6 +267,7 @@ fn x86_intrinsic_id(off: i64) -> i64 {
     if tok_is(off, l, "__f32_set_at") == 1 { return 27 }
     if tok_is(off, l, "__ccall_arr") == 1 { return 28 }
     if tok_is(off, l, "__cpu_has_avx2_fma") == 1 { return 29 }
+    if tok_is(off, l, "__cpu_has_avx512") == 1 { return 31 }
     # `sys.slice_ptr(s)` zwraca wskaznik wycinka. W modelu IR wartosc
     # wycinka JUZ jest wskaznikiem (dlugosc siedzi w osobnej wartosci), wiec
     # to jest identycznosc. Bez tego kazde `sys.slice_ptr(buf[0..N])`
@@ -742,6 +743,15 @@ fn x86_lower_intrinsic(iid: i64, oi: i64) -> i64 {
     if iid == 30 {
         # slice_ptr(s) -> ptr. Identycznosc: wartosc wycinka to juz wskaznik.
         x86_load_arg_rax(0)
+        return 0
+    }
+    if iid == 31 {
+        # __cpu_has_avx512(): probe CPUID z XGETBV. Bajty IDENTYCZNE z legacy
+        # (35_simd_kernels.core). Bez tej galazki kazda funkcja, ktora pyta o
+        # AVX-512, odmawiala calej sciezki IR (lir_refused).
+        emit_hex("53B80100000031C90FA281E10010001881F900100018752F31C90F01D025E600")
+        emit_hex("00003DE6000000751EB80700000031C90FA281E3200003C081FB200003C07507")
+        emit_hex("B801000000EB0231C05B")
         return 0
     }
     return 0 - 1

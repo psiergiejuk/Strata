@@ -735,6 +735,12 @@ fn hir_build_aug_assign(tidx: i64) -> i64 {
     if tok.kind[tidx] != TOK_IDENT { return 0 - 1 }
     ak = hir_aug_kind(tidx + 1)
     if ak == 0 { return 0 - 1 }
+    # UWAGA: `s.f += v` (pole struktury) NIE jest obslugiwane i nie wolno go
+    # tu dodac. Backend nie ma reprezentacji struktur - `s.f` jest zwykla
+    # zmienna o takiej nazwie, wiec dziala tylko w obrebie JEDNEJ funkcji.
+    # Przekazanie struktury do innej funkcji i odczyt `s.f` tam daje ZLY
+    # wynik bez diagnozy (sprawdzone: `mv(p, 10)` zwracalo 1 zamiast 11).
+    # Odmowa cofa taka funkcje do kopii legacy, ktora liczy dobrze.
     lhs = hir_build_primary(tidx)
     if lhs < 0 { return 0 - 1 }
     rhs = hir_build_expr(tidx + 2)
@@ -834,25 +840,31 @@ fn hir_build_expr(tidx: i64) -> i64 {
         # petli pierwsze porownanie bylo jedyne, a reszta wyrazenia ladowala
         # sie jako osobny wezel - warunek `if` byl wtedy nieprawdziwy, a
         # funkcja odmawiala (to byla najwieksza pojedyncza przyczyna odmow).
-        if hir_logop_kind(op_t) == 0 { return lhs }
-        loop {
-            lk = hir_logop_kind(g_hir_end)
-            if lk == 0 { return lhs }
-            rop_t = g_hir_end
-            rhs = hir_build_arith(rop_t + 1)
-            if rhs < 0 { return 0 - 1 }
-            ck2 = hir_cmp_kind(g_hir_end)
-            if ck2 > 0 {
-                rhs2 = hir_build_arith(g_hir_end + 1)
-                if rhs2 < 0 { return 0 - 1 }
-                rhs = hir_new(HIR_CMP, HIR_TY_BOOL, rhs, rhs2, ck2, g_hir_end, HIR_F_PURE)
-            }
-            bk = 6
-            if lk == 2 { bk = 7 }
-            lhs = hir_new(HIR_BINOP, HIR_TY_BOOL, lhs, rhs, bk, rop_t, HIR_F_PURE)
-        }
     }
-    return lhs
+    # Lancuch operatorow logicznych. Wczesniej ta petla byla wewnatrz galezi
+    # `ck > 0`, czyli wchodzila TYLKO po porownaniu po lewej stronie. Dla
+    # `(a) or (b)` - lewa strona w nawiasach, a nie porownanie - `or` gubilo
+    # sie CALKIEM: hir_build_if szukal `{` na miejscu `or` i odmawial cala
+    # funkcje (reason=6). To jest warunek typu
+    # `if (prev >= 0.0 and cur < 0.0) or (prev < 0.0 and cur >= 0.0)`
+    # ze std/audio.core:zcr.
+    if hir_logop_kind(op_t) == 0 { return lhs }
+    loop {
+        lk = hir_logop_kind(g_hir_end)
+        if lk == 0 { return lhs }
+        rop_t = g_hir_end
+        rhs = hir_build_arith(rop_t + 1)
+        if rhs < 0 { return 0 - 1 }
+        ck2 = hir_cmp_kind(g_hir_end)
+        if ck2 > 0 {
+            rhs2 = hir_build_arith(g_hir_end + 1)
+            if rhs2 < 0 { return 0 - 1 }
+            rhs = hir_new(HIR_CMP, HIR_TY_BOOL, rhs, rhs2, ck2, g_hir_end, HIR_F_PURE)
+        }
+        bk = 6
+        if lk == 2 { bk = 7 }
+        lhs = hir_new(HIR_BINOP, HIR_TY_BOOL, lhs, rhs, bk, rop_t, HIR_F_PURE)
+    }
 }
 
 # Operatory logiczne: `and` (nr 1) i `or` (nr 2), po slowie kluczowym.
