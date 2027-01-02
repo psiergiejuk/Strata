@@ -605,6 +605,40 @@ fn driver() -> i64 {
 exit(driver())
 CORE
 
+# --- ZNANY GAP: argument-slica pushowany jako sam wskaznik -------------------
+# Krok 24 odmawial funkcje z parametrem-slica, ale odmowa wywolywanego NIE
+# wystarcza: to WYWOLUJACY pushuje argument. Sciezka IR pushuje dla argumentu-
+# slicy JEDEN slot ze WSKAZNIKIEM, a legacy pushuje DWA (ptr, len). Wywolywany
+# czyta wtedy niski bajt adresu zamiast dlugosci.
+#
+#   buf _b[64]
+#   fn f(s: []u8) -> i64 { return s.len }
+#   fn g() -> i64 { return f(_b[0..32]) }   legacy 32,  IR 192
+#   fn g() -> i64 { return f(_b[8..24]) }   legacy 16,  IR 200
+#
+# 192 i 200 roznia sie o 8 - dokladnie o przesuniecie wewnatrz bufora, czyli
+# odczytuje sie WSKAZNIK. Wariant z wywolujacym legacy (kod na poziomie skryptu)
+# dzialal i maskowal blad.
+#
+# Pelna naprawa wymaga propagacji (ptr, len) przez MIR -> LIR -> backend:
+# wywolujacy pushuje dwa sloty, wywolywany liczy slice jako dwa parametry
+# (x86_param_count) i indeksuje sloty z uwzglednieniem szerokosci
+# (x86_param_index), a `s.len` czyta slot+1. Do tego czasu to GAP, nie FAIL.
+
+run_case_gap "slice argument: caller pushes only the pointer" "argument-slica jest pushowany jako sam wskaznik, a nie (ptr, len)" <<'CORE'
+buf _b[64]
+fn f(s: []u8) -> i64 { return s.len }
+fn g() -> i64 { return f(_b[0..32]) }
+exit(g())
+CORE
+
+run_case_gap "slice argument at an offset: caller pushes only the pointer" "argument-slica jest pushowany jako sam wskaznik, a nie (ptr, len)" <<'CORE'
+buf _b[64]
+fn f(s: []u8) -> i64 { return s.len }
+fn g() -> i64 { return f(_b[8..24]) }
+exit(g())
+CORE
+
 echo "---"
 echo "ir_diff_exec: PASS=$pass FAIL=$fail GAP=$gap SKIP=$skip"
 [ "$fail" -eq 0 ]
