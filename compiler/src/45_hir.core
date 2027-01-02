@@ -190,6 +190,15 @@ fn hir_build_primary(tidx: i64) -> i64 {
         # String literal to slice (ptr + len) w tym jezyku; w podzbiorze vertical-slice
         # traktujemy go jako slice - pelna obsluga stringow to pozniejsza faza.
         g_hir_end = tidx + 1
+        # `"abc".len` to dlugosc stringa: budujemy stala z tok.length[tidx].
+        # Uwaga: string literal nie moze byc sam w wyrazeniu (E8025 w legacy),
+        # wiec ta galaz jest osiagalna tylko w kontekstach, w ktorych literal
+        # jest dozwolony (np. jako argument wywolania). Zostawiamy ja, bo
+        # bez niej backend zwracal 0 zamiast dlugosci.
+        if g_hir_end < g_tok_cnt and tok.kind[g_hir_end] == TOK_DOT and g_hir_end + 1 < g_tok_cnt and tok.kind[g_hir_end + 1] == TOK_IDENT and _hir_tok_is_kw(g_hir_end + 1, "len") == 1 {
+            g_hir_end = g_hir_end + 2
+            return hir_new(HIR_CONST, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, tok.length[tidx], tidx, HIR_F_PURE)
+        }
         return hir_new(HIR_CONST, HIR_TY_SLICE, HIR_NO_OPERAND, HIR_NO_OPERAND, tok.start[tidx], tidx, HIR_F_PURE)
     }
     # Nawiasy: `( wyrazenie )`. Bez tej galazi kazde wyrazenie w nawiasach

@@ -266,7 +266,7 @@ function file_limit(p) {
     # porównań z `and`/`or` oraz przypisania złożone (`+=`, `-=`, `*=`).
     # Bez nich 2060 odmów na `if` i 2791 na wyrażeniu (`.`/`[`/`&`/`|`)
     # zostawało na poziomie IR.
-    if (p == "compiler/src/45_hir.core") return 1750
+    if (p == "compiler/src/45_hir.core") return 1760
     # 2100 (było 1900, wcześniej 1800/1550): `61_x86_backend.core` dostał obniżanie
     # wbudowanych funkcji kompilatora (`x86_intrinsic_id`,
     # `x86_lower_intrinsic`, `x86_load_arg_rax/rcx/r8`) oraz - w Fazie 6 -
