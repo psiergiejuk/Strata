@@ -311,6 +311,10 @@ fn _irp_build_fn_hir(fi: i64) -> i64 {
     irp_fn_tok.off[fi] = 0
     irp_fn_tok.len[fi] = 0
     g_hir_skipped = 0
+    # Zakres wezlow HIR tej funkcji. Ustawiamy PRZED parsowaniem naglowka,
+    # bo galaz ciala-wyrazenia (`fn f() = wyrazenie`) wychodzi wczesniej i
+    # potrzebuje tej wartosci do policzenia zbudowanych wezlow.
+    hir_from = g_hir_cnt
     ti = ts
     # `core1 fn` jest wykrywany TYLKO gdy slowo `core1` stoi BEZPOSREDNIO
     # przed `fn`, a `fn` jest pozycja ts (`parse_core1_fn` ustawia
@@ -342,9 +346,42 @@ fn _irp_build_fn_hir(fi: i64) -> i64 {
         irp_mark_incomplete(fi, 1, 0, 0)
     }
     if ts < te and tok.kind[ts] == TOK_IDENT and _irp_tok_is(ts, "fn") == 1 {
+        # Dwie formy ciala: blok `{ ... }` i wyrazenie `= wyrazenie`.
+        # Bez rozroznienia drugiej pętla szukala `{`, nie znalazla jej i
+        # pochlaniała CAŁĄ funkcję, wiec `fn f(x) -> i64 = x + 1` nie
+        # budowalo zadnego wezla i zwracalo smieci z rax (SIGSEGV w
+        # kazdym przykladzie z funkcja wyrazeniowa - std/ui.core ma
+        # `__sys_ui_present(...) -> i64 = -1`).
+        expr_body = 0
         loop ti < te {
             if tok.kind[ti] == TOK_LBRACE { ti += 1; break }
+            if tok.kind[ti] == TOK_ASSIGN { ti += 1; expr_body = 1; break }
             ti += 1
+        }
+        if expr_body == 1 {
+            # Cialo to pojedyncze wyrazenie: budujemy je jako HIR_RET,
+            # zeby mir_build_fn_body mial terminatorem.
+            rv = hir_build_expr(ti)
+            if rv < 0 {
+                irp_mark_incomplete(fi, 4, tok.start[ti], tok.length[ti])
+            } else {
+                ret = hir_new(HIR_RET, hir_node.ty[rv], rv, HIR_NO_OPERAND, 0, ti, 0)
+                if ret < 0 {
+                    irp_mark_incomplete(fi, 4, tok.start[ti], tok.length[ti])
+                }
+                if g_hir_end > ti { ti = g_hir_end } else { ti += 1 }
+            }
+            # Zakres wezlow tej funkcji MUSI byc zapisany tutaj: galaz
+            # wychodzi wczesniej, a mir_build_program_fid czyta
+            # fns.hir_first/hir_last. Bez tego budowniczy MIR dostawal
+            # zakres poprzedniej funkcji i wyrazenie ciala ginelo.
+            fns.hir_first[fi] = hir_from
+            if g_hir_cnt - 1 >= hir_from {
+                fns.hir_last[fi] = g_hir_cnt - 1
+            } else {
+                fns.hir_last[fi] = hir_from - 1
+            }
+            return g_hir_cnt - hir_from
         }
     } else {
         if ts < te and tok.kind[ts] == TOK_IDENT and _irp_tok_is(ts, "core1") == 1 {
@@ -357,8 +394,6 @@ fn _irp_build_fn_hir(fi: i64) -> i64 {
     # `mir_build_program_fid` buduje MIR dla wszystkich wezlow naraz, a
     # wywolanie go w petli po funkcjach wyrzuciloby wynik poprzedniej
     # (funkcja zeruje liczniki MIR na starcie).
-    hir_from = g_hir_cnt
-
     built = 0
     loop ti < te {
         # Return jest terminatorem funkcji, a jego operand musi zostac
