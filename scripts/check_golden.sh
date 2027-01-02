@@ -261,7 +261,7 @@ function file_limit(p) {
     # Plik ma 1556 linii; limit podniesiony z zapasem, bo komentarz opisujący
     # tę pułapkę jest dłuższy niż sam kod — i to on jest cenną częścią.
     if (p == "compiler/src/45_hir.core") return 1600
-    # 1900 (było 1800, wcześniej 1550): `61_x86_backend.core` dostał obniżanie
+    # 2100 (było 1900, wcześniej 1800/1550): `61_x86_backend.core` dostał obniżanie
     # wbudowanych funkcji kompilatora (`x86_intrinsic_id`,
     # `x86_lower_intrinsic`, `x86_load_arg_rax/rcx/r8`) oraz - w Fazie 6 -
     # materializacje parametrow i starych (`x86_param_index`), zapis wyniku
@@ -271,8 +271,10 @@ function file_limit(p) {
     # skakal pod 0x0 i padal z SIGSEGV przy kazdym wywolaniu. Plik ma 1863
     # linie; limit podniesiony z zapasem, bo kolejne wbudowane funkcje
     # (`__sys_wx_exec`, `__sys_subprocess_run`, `__mem_copy`) beda dochodzic
-    # do tej samej warstwy.
-    if (p == "compiler/src/61_x86_backend.core") return 1900
+    # do tej samej warstwy. Dodatkowo: `x86_lower_intrinsic` (11 wbudowanych)
+    # i `MIR_COPY` (przypisanie `lhs = rhs`, bez ktorego petle z akumulatorem
+    # nie mialy ciala). Plik ma 1919 linii.
+    if (p == "compiler/src/61_x86_backend.core") return 2100
     return 1550
 }
 function fn_limit(name) {

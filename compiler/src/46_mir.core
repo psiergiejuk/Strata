@@ -50,6 +50,11 @@ var MIR_VK_CONST: i64 = 2
 # --- Operandy/cele nieobecne ---
 var MIR_NONE: i64 = 0 - 1
 
+# Operacja martwa po DCE. Wartosc 0 jest celowa: tabele mir_op zeruja sie
+# same, wiec "nie ustawiona" i "martwa" wygladaja identycznie. Deklarowane
+# TUTAJ, a nie w 49_mir_opt.core, bo 47_lir.core jest skladane wczesniej i
+# musi znac te stala, zeby pomijac martwe operacje.
+var MIR_NOP: i64 = 0
 # --- Liczniki (wspoldzielone z 48_verify przez 00_state) ---
 
 # --- Mapowanie rodzajow wezlow HIR (45_hir.core) na opcode'y MIR ---
@@ -206,6 +211,27 @@ fn mir_build_value(hir_n: i64, block: i64) -> i64 {
 
     if k == HIR_CALL {
         return mir_build_call(hir_n, block)
+    }
+
+    # PRZYPISANIE: `lhs = rhs`. Bez tej galezi HIR_ASSIGN byl kompletnie
+    # pomijany - wartosc lewa i prawa budowaly sie jako osobne wezly, a
+    # zapis NIGDY nie powstawal. W praktyce: `s = s + 1` w ciele petli
+    # dawalo pusta petle, ktora nie wychodzila nigdy (inkrement tez byl
+    # przypisaniem, wiec licznik nie ruszal sie z miejsca).
+    #
+    # MIR_COPY przenosi wartosc rhs do vregu lhs. Nie ustawiamy
+    # def_op[lhs_v]: zmienna jest "parametrem" w sensie SSA, a jej vreg
+    # jest wspolny dla definicji i uzyc - optymalizator nie ma prawa
+    # uznac jej za martwa.
+    if k == HIR_ASSIGN {
+        lhs_v = mir_build_value(hir_node.a[hir_n], block)
+        if lhs_v < 0 { return MIR_NONE }
+        rhs_v = mir_build_value(hir_node.b[hir_n], block)
+        if rhs_v < 0 { return MIR_NONE }
+        oi = mir_new_op(MIR_COPY, ty, lhs_v, rhs_v, MIR_NONE, block, hir_node.src_tok[hir_n])
+        if oi < 0 { return MIR_NONE }
+        mir_block_add_op(block, oi)
+        return lhs_v
     }
 
     if k == HIR_CMP {
@@ -1190,11 +1216,11 @@ test "verify_mir: a MIR_BR with a block index in b is not a value error" {
 
 #
 
+# Uwaga: HIR_ASSIGN jest OBSLUZIWANY w mir_build_value, wiec jako przyklad
+# "niebudowanego wyrazenia" sluzy tu wezel o niezanej rodzu.
 test "mir_build_fn: an unbuildable expression leaves a terminated block, not an empty one" {
     g_hir_cnt = 0
-    a = hir_new(HIR_VAR, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, 0, 0, 0)
-    b = hir_new(HIR_CONST, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, 1, 1, HIR_F_PURE)
-    asg = hir_new(HIR_ASSIGN, HIR_TY_I64, a, b, 0, 2, HIR_F_MUT)
+    asg = hir_new(99, HIR_TY_I64, HIR_NO_OPERAND, HIR_NO_OPERAND, 0, 2, HIR_F_MUT)
     assert(asg >= 0)
 
     g_mir_fn_cnt = 0

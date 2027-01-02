@@ -480,17 +480,34 @@ fn x86_lower_op(oi: i64) -> i64 {
         return x86_lower_jump(oi)
     }
 
-    if op == MIR_ADD or op == MIR_SUB or op == MIR_MUL or op == MIR_DIV {
-        # Lepsza kolejnośc: zaladuj a do rcx, b do rax, wykonaj.
+    # Kopiowanie miedzy slotami: `s = s + 1` ladow wynik do vregu lewej
+    # strony. Bez tego przypisanie nie mialo reprezentacji w kodzie.
+    if op == MIR_COPY {
         sa = x86_slot(lir_op.a[oi])
         if sa < 0 { return 0 - 1 }
         x86_load_rax_slot(sa)
-        # Przenies a z rax do rcx, zeby b moglo wejsc do rax.
-        # mov rcx, rax — 48 89 C1
-        emit_hex("4889C1")
+        sd = x86_slot(lir_op.dst[oi])
+        if sd < 0 { return 0 - 1 }
+        x86_store_rax_slot(sd)
+        return 0
+    }
+
+    if op == MIR_ADD or op == MIR_SUB or op == MIR_MUL or op == MIR_DIV {
+        # KOLEJNOSC OPERANDOW JEST ISTOTNA. `sub rax, rcx` liczy rax-rcx,
+        # a `idiv rcx` liczy rax/rcx, wiec przed wykonaniem MUSI byc
+        # rax = a i rcx = b. Wczesniej ladowano a do rax, przenoszono do rcx,
+        # i potem ladowano b do rax - czyli wynik byl b-a i b/a. Dla ADD i MUL
+        # roznica byla niewidoczna (dzialania przemienne), ale SUB i DIV
+        # zwracaly odwrotny znak / odwrotny iloraz: `f(10,3)` dawalo -7
+        # zamiast 7. Ladujemy wiec b do rax, przenosimy do rcx, potem a.
         sb = x86_slot(lir_op.b[oi])
         if sb < 0 { return 0 - 1 }
         x86_load_rax_slot(sb)
+        # mov rcx, rax — 48 89 C1
+        emit_hex("4889C1")
+        sa = x86_slot(lir_op.a[oi])
+        if sa < 0 { return 0 - 1 }
+        x86_load_rax_slot(sa)
         if op == MIR_ADD { x86_add_rax_rcx() }
         if op == MIR_SUB { x86_sub_rax_rcx() }
         if op == MIR_MUL { x86_imul_rax_rcx() }
@@ -564,9 +581,14 @@ fn x86_lower_cmp(oi: i64) -> i64 {
 
     x86_cmp_rax_rcx()
 
-    # setcc al — 0F 9x C0 (x = cc - 0x80)
+    # setcc al — 0F 9x C0, gdzie x to MLOWA polowka kodu warunku.
+    # `x86_cc_for_cmp` zwraca pelny kod (0x8C dla SLT), wiec opcode to
+    # 0x90 + (cc - 0x80) = cc + 0x10. Wczesniej bylo cc - 0x80 + 0x10,
+    # czyli o 0x80 za malo: dla SLT wychodzilo 0x1C zamiast 0x9C, a to
+    # jest NOP, nie SETL. Wynik porownania nigdy nie trafial do al, wiec
+    # warunek petli byl losowy i petla nie wychodzila.
     emit_u8(0x0F)
-    emit_u8(cc - 0x80 + 0x10)   # 0F 9x
+    emit_u8(cc + 0x10)   # 0F 9x
     emit_u8(0xC0)
     # movzx rax, al — 48 0F B6 C0
     emit_hex("480FB6C0")
