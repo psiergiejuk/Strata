@@ -1210,11 +1210,10 @@ so the dead state is observable from outside instead of only the correct one.
   | `match`, `expr?`, `s.f += v` | poza podzbiorem — odmawiane do legacy |
   | (any construct outside the vertical slice) | marked incomplete in HIR builder and refused cleanly to legacy |
 
-- Differential execution: **55/55 cases pass** (`scripts/ir_diff_exec.sh`, 0 FAIL, 0 GAP).
-- Self-tests: **224/224 pass**.
+- Differential execution: **57/57 cases pass** (`scripts/ir_diff_exec.sh`, 0 FAIL, 0 GAP).
+- Self-tests: **228/228 pass**.
 - Bootstrap: fixed point reached after 2 stages.
-- Example corpus under `--ir-emit` (42 examples, `fns_total=9383`): `emitted=7338`,
-  `hir_refused=36`, `lir_refused=288`, `gap=36`.
+- Example corpus under `--ir-emit`: **42/42 examples compile** (0 `E2002` after adding `fmt` to `x86_is_builtin_name`), **0 SIGILL** (fixed `g_reloc_cnt` rollback on refused functions and in `irp_discard_end`), and fixed `4C89C0`→`4989C0` (`mov r8, rax`) + `x86_load_arg_rcx` clobbering `rax` in `__atomic_cas` (unblocking `log_audit_pipeline`, `log_service_demo`, `log_rate_budget_demo`, `log_retry_backoff`).
 
   **`lir_refused` ROSNIE celowo.** Krok 30 odkryl, ze backend IR rejestrowal
   relokacje wywolan dla nazw, ktorych legacy NIE traktuje jako funkcji, tylko

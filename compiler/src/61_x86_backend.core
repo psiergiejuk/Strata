@@ -393,6 +393,7 @@ fn x86_is_builtin_name(off: i64) -> i64 {
     if tok_is(off, l, "f64_from_bits") == 1 { return 1 }
     if tok_is(off, l, "f64_sqrt") == 1 { return 1 }
     if tok_is(off, l, "print") == 1 { return 1 }
+    if tok_is(off, l, "fmt") == 1 { return 1 }
     if tok_is(off, l, "exit") == 1 { return 1 }
     # Reszta wbudowanych, ktore legacy obniza SYNTAKTYCZNIE, a nie jako
     # wywolanie funkcji. Kazda z nich to byl blad E2002 "undefined function"
@@ -569,11 +570,7 @@ fn x86_load_arg_rcx(i: i64) {
     if g_x86_intr_arg_mode == 1 {
         if i < g_x86_intr_nargs {
             sl = x86_slot(x86_intr_args.v[i])
-            if sl >= 0 {
-                x86_load_rax_slot(sl)
-                emit_hex("4889C1")   # mov rcx, rax
-                return
-            }
+            if sl >= 0 { x86_load_rcx_slot(sl); return }
         }
         return
     }
@@ -587,7 +584,7 @@ fn x86_load_arg_r8(i: i64) {
             sl = x86_slot(x86_intr_args.v[i])
             if sl >= 0 {
                 x86_load_rax_slot(sl)
-                emit_hex("4C89C0")   # mov r8, rax
+                emit_hex("4989C0")   # mov r8, rax (49 = REX.W+B; 4C bylo mov rax, r8!)
                 return
             }
         }
@@ -625,10 +622,10 @@ fn x86_lower_intrinsic(iid: i64, oi: i64) -> i64 {
         return 0
     }
     if iid == 4 {
-        # __atomic_cas(ptr, exp, des): lock cmpxchg [r8], rcx
+        # __atomic_cas(ptr, exp, des): lock cmpxchg [r8], rcx (rax=exp ladowany na koncu)
         x86_load_arg_r8(0)
-        x86_load_arg_rax(1)
         x86_load_arg_rcx(2)
+        x86_load_arg_rax(1)
         emit_hex("F0490FB108")
         return 0
     }
@@ -2028,6 +2025,7 @@ fn x86_lower_all() -> i64 {
             br_before = g_x86_br_cnt
             jmp_before = g_x86_jmp_cnt
             cr_before = g_creloc_cnt
+            rel_before = g_reloc_cnt
             blk_before = 0
             ok = 1
 
@@ -2176,6 +2174,10 @@ fn x86_lower_all() -> i64 {
                 # nie ma, i raportowal E2002 z imionami, ktorych nigdy nie
                 # powinien byl zobaczyc.
                 g_creloc_cnt = cr_before
+                # Relokacje ro/rw/bss z odmowionej funkcji tez MUSZA zniknac:
+                # inaczej linker spatchuje 4 bajty w srodek kolejnej funkcji
+                # (SIGILL / uszkodzony kod maszynowy).
+                g_reloc_cnt = rel_before
                 # Bloki tej funkcji wrocic do stanu "nie wyemitowany".
                 bi2 = 0
                 loop bi2 < 8192 {
@@ -3302,4 +3304,18 @@ test "x86 backend: compact imm, direct reg-reg op, and cmp+jcc fusion" {
     x86_cmp_rax_slot(100001)
     x86_push_slot(100002)
     assert(g_code_len == 8)
+}
+
+test "x86 backend: x86_load_arg_r8 emits mov r8, rax (49 89 C0, not 4C 89 C0)" {
+    g_lir_vreg_cnt = 1
+    x86_slot_of.v[0] = 100000
+    g_x86_intr_arg_mode = 1
+    g_x86_intr_nargs = 1
+    x86_intr_args.v[0] = 0
+    g_code_len = 0
+    x86_load_arg_r8(0)
+    g_x86_intr_arg_mode = 0
+    # 4C 89 E0 (mov rax, r12) + 49 89 C0 (mov r8, rax)
+    assert(g_code_len == 6)
+    assert(code[3] == 0x49 and code[4] == 0x89 and code[5] == 0xC0)
 }
